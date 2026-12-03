@@ -1,6 +1,8 @@
 #pragma once
 #include <cctype>
+#include <cmath>
 #include <cstdint>
+#include <limits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -195,7 +197,9 @@ class JsonParser {
         JsonVal v; v.type = JsonVal::Number;
         v.num = std::strtod(tok.c_str(), nullptr);
         if (tok.find('.') != std::string::npos || tok.find('e') != std::string::npos || tok.find('E') != std::string::npos) {
-            v.i64 = (int64_t)v.num;
+            if (!std::isfinite(v.num) || v.num >= 9223372036854775808.0) v.i64 = std::numeric_limits<int64_t>::max();
+            else if (v.num <= -9223372036854775808.0) v.i64 = std::numeric_limits<int64_t>::min();
+            else v.i64 = (int64_t)v.num;
         } else {
             v.i64 = std::strtoll(tok.c_str(), nullptr, 10);
         }

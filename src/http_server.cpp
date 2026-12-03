@@ -358,6 +358,9 @@ public:
         size_t hold = max_len_ - 1;
         if (buf_.size() <= hold) return "";
         size_t emit_len = buf_.size() - hold;
+        // Back up to a UTF-8 character boundary so multi-byte glyphs are never split across SSE chunks
+        while (emit_len > 0 && ((unsigned char)buf_[emit_len] & 0xC0) == 0x80) --emit_len;
+        if (emit_len == 0) return "";
         std::string safe = buf_.substr(0, emit_len);
         buf_.erase(0, emit_len);
         return safe;
