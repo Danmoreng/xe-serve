@@ -1,0 +1,211 @@
+#pragma once
+#include <cctype>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+struct JsonVal {
+    enum Type { Null, Bool, Number, String, Array, Object } type = Null;
+    bool b = false;
+    double num = 0.0;
+    int64_t i64 = 0;
+    std::string str;
+    std::vector<JsonVal> arr;
+    std::map<std::string, JsonVal> obj;
+
+    bool has(const std::string& k) const { return type == Object && obj.count(k) > 0; }
+    const JsonVal& at(const std::string& k) const {
+        auto it = obj.find(k);
+        if (it == obj.end()) throw std::runtime_error("JSON missing key: " + k);
+        return it->second;
+    }
+    int64_t as_int(int64_t def = 0) const { return type == Number ? i64 : def; }
+    double as_double(double def = 0.0) const { return type == Number ? num : def; }
+    bool as_bool(bool def = false) const { return type == Bool ? b : def; }
+    const std::string& as_str() const { return str; }
+};
+
+inline void json_append_utf8(std::string& out, uint32_t cp) {
+    // Replace lone UTF-16 surrogates or out-of-range codepoints with U+FFFD
+    if ((cp >= 0xD800 && cp <= 0xDFFF) || cp > 0x10FFFF) cp = 0xFFFD;
+    if (cp < 0x80) {
+        out.push_back((char)cp);
+    } else if (cp < 0x800) {
+        out.push_back((char)(0xC0 | (cp >> 6)));
+        out.push_back((char)(0x80 | (cp & 0x3F)));
+    } else if (cp < 0x10000) {
+        out.push_back((char)(0xE0 | (cp >> 12)));
+        out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back((char)(0x80 | (cp & 0x3F)));
+    } else {
+        out.push_back((char)(0xF0 | (cp >> 18)));
+        out.push_back((char)(0x80 | ((cp >> 12) & 0x3F)));
+        out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back((char)(0x80 | (cp & 0x3F)));
+    }
+}
+
+inline std::string json_escape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    out.push_back('"');
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", (unsigned)c);
+                    out += buf;
+                } else {
+                    out.push_back((char)c);
+                }
+                break;
+        }
+    }
+    out.push_back('"');
+    return out;
+}
+
+class JsonParser {
+    static constexpr int kMaxDepth = 128;
+
+    JsonParser(const char* s, size_t n) : s_(s), n_(n), p_(0) {}
+    const char* s_;
+    size_t n_, p_ = 0;
+
+    void skip_ws() {
+        while (p_ < n_ && (s_[p_] == ' ' || s_[p_] == '\n' || s_[p_] == '\r' || s_[p_] == '\t')) ++p_;
+    }
+    char peek() { skip_ws(); return p_ < n_ ? s_[p_] : '\0'; }
+
+    static uint32_t parse_hex4(const char* ptr) {
+        uint32_t v = 0;
+        for (int i = 0; i < 4; ++i) {
+            char c = ptr[i];
+            v <<= 4;
+            if (c >= '0' && c <= '9') v |= (uint32_t)(c - '0');
+            else if (c >= 'a' && c <= 'f') v |= (uint32_t)(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') v |= (uint32_t)(c - 'A' + 10);
+            else throw std::runtime_error("JSON invalid hex digit in \\u escape");
+        }
+        return v;
+    }
+
+    std::string parse_str() {
+        skip_ws();
+        if (p_ >= n_ || s_[p_] != '"') throw std::runtime_error("JSON expected string");
+        ++p_;
+        std::string out;
+        while (p_ < n_ && s_[p_] != '"') {
+            if (s_[p_] == '\\') {
+                ++p_;
+                if (p_ >= n_) throw std::runtime_error("JSON unterminated escape");
+                char c = s_[p_++];
+                switch (c) {
+                    case '"': out.push_back('"'); break;
+                    case '\\': out.push_back('\\'); break;
+                    case '/': out.push_back('/'); break;
+                    case 'b': out.push_back('\b'); break;
+                    case 'f': out.push_back('\f'); break;
+                    case 'n': out.push_back('\n'); break;
+                    case 'r': out.push_back('\r'); break;
+                    case 't': out.push_back('\t'); break;
+                    case 'u': {
+                        if (p_ + 4 > n_) throw std::runtime_error("JSON bad \\u");
+                        uint32_t cp = parse_hex4(s_ + p_);
+                        p_ += 4;
+                        if (cp >= 0xD800 && cp <= 0xDBFF && p_ + 6 <= n_ && s_[p_] == '\\' && s_[p_ + 1] == 'u') {
+                            uint32_t lo = parse_hex4(s_ + p_ + 2);
+                            if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                                p_ += 6;
+                                cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+                            } else {
+                                cp = 0xFFFD;
+                            }
+                        } else if (cp >= 0xD800 && cp <= 0xDFFF) {
+                            cp = 0xFFFD;
+                        }
+                        json_append_utf8(out, cp);
+                        break;
+                    }
+                    default: out.push_back(c); break;
+                }
+            } else {
+                out.push_back(s_[p_++]);
+            }
+        }
+        if (p_ >= n_ || s_[p_] != '"') throw std::runtime_error("JSON unterminated string");
+        ++p_;
+        return out;
+    }
+
+    JsonVal parse_val(int depth) {
+        if (depth > kMaxDepth) throw std::runtime_error("JSON maximum nesting depth exceeded");
+        char c = peek();
+        if (c == '"') { JsonVal v; v.type = JsonVal::String; v.str = parse_str(); return v; }
+        if (c == '{') {
+            ++p_;
+            JsonVal v; v.type = JsonVal::Object;
+            if (peek() == '}') { ++p_; return v; }
+            while (true) {
+                std::string k = parse_str();
+                if (peek() != ':') throw std::runtime_error("JSON expected :");
+                ++p_;
+                v.obj.emplace(std::move(k), parse_val(depth + 1));
+                char sep = peek();
+                if (sep == ',') { ++p_; continue; }
+                if (sep == '}') { ++p_; break; }
+                throw std::runtime_error("JSON expected , or }");
+            }
+            return v;
+        }
+        if (c == '[') {
+            ++p_;
+            JsonVal v; v.type = JsonVal::Array;
+            if (peek() == ']') { ++p_; return v; }
+            while (true) {
+                v.arr.push_back(parse_val(depth + 1));
+                char sep = peek();
+                if (sep == ',') { ++p_; continue; }
+                if (sep == ']') { ++p_; break; }
+                throw std::runtime_error("JSON expected , or ]");
+            }
+            return v;
+        }
+        if (c == 't' && p_ + 4 <= n_ && std::memcmp(s_ + p_, "true", 4) == 0) { p_ += 4; JsonVal v; v.type = JsonVal::Bool; v.b = true; return v; }
+        if (c == 'f' && p_ + 5 <= n_ && std::memcmp(s_ + p_, "false", 5) == 0) { p_ += 5; JsonVal v; v.type = JsonVal::Bool; v.b = false; return v; }
+        if (c == 'n' && p_ + 4 <= n_ && std::memcmp(s_ + p_, "null", 4) == 0) { p_ += 4; return JsonVal{}; }
+        size_t start = p_;
+        if (p_ < n_ && s_[p_] == '-') ++p_;
+        while (p_ < n_ && (std::isdigit((unsigned char)s_[p_]) || s_[p_] == '.' || s_[p_] == 'e' || s_[p_] == 'E' || s_[p_] == '+' || s_[p_] == '-')) ++p_;
+        if (p_ == start) throw std::runtime_error("JSON unexpected char");
+        std::string tok(s_ + start, p_ - start);
+        JsonVal v; v.type = JsonVal::Number;
+        v.num = std::strtod(tok.c_str(), nullptr);
+        if (tok.find('.') != std::string::npos || tok.find('e') != std::string::npos || tok.find('E') != std::string::npos) {
+            v.i64 = (int64_t)v.num;
+        } else {
+            v.i64 = std::strtoll(tok.c_str(), nullptr, 10);
+        }
+        return v;
+    }
+
+public:
+    static JsonVal parse(const char* data, size_t len) {
+        JsonParser jp(data, len);
+        return jp.parse_val(0);
+    }
+    static JsonVal parse(const std::string& s) { return parse(s.data(), s.size()); }
+};

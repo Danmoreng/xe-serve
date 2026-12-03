@@ -1,0 +1,6 @@
+build/
+kernels/build/
+kernels/*.bin
+kernels/*.spv
+__pycache__/
+*.pyc

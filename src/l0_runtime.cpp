@@ -1,0 +1,343 @@
+#include "l0_runtime.hpp"
+#include <fstream>
+#include <iostream>
+
+namespace xe2 {
+
+L0Runtime::L0Runtime(int device_idx) {
+    ze_check(zeInit(ZE_INIT_FLAG_GPU_ONLY), "zeInit");
+    uint32_t drv_count = 0;
+    ze_check(zeDriverGet(&drv_count, nullptr), "zeDriverGet(count)");
+    if (drv_count == 0) throw std::runtime_error("No Level Zero GPU drivers found");
+    std::vector<ze_driver_handle_t> drivers(drv_count);
+    ze_check(zeDriverGet(&drv_count, drivers.data()), "zeDriverGet");
+
+    std::vector<std::pair<ze_driver_handle_t, ze_device_handle_t>> all_gpus;
+    for (auto drv : drivers) {
+        uint32_t dc = 0;
+        if (zeDeviceGet(drv, &dc, nullptr) != ZE_RESULT_SUCCESS || dc == 0) continue;
+        std::vector<ze_device_handle_t> devs(dc);
+        ze_check(zeDeviceGet(drv, &dc, devs.data()), "zeDeviceGet");
+        for (auto dev : devs) {
+            ze_device_properties_t props{}; props.stype = ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES;
+            ze_check(zeDeviceGetProperties(dev, &props), "zeDeviceGetProperties");
+            if (props.type == ZE_DEVICE_TYPE_GPU) {
+                all_gpus.emplace_back(drv, dev);
+            }
+        }
+    }
+    if (all_gpus.empty()) throw std::runtime_error("No Level Zero GPU devices found");
+    if (device_idx < 0 || device_idx >= (int)all_gpus.size()) {
+        throw std::runtime_error("Invalid device_idx " + std::to_string(device_idx) +
+                                 " (found " + std::to_string(all_gpus.size()) + " GPUs)");
+    }
+    driver_ = all_gpus[device_idx].first;
+    device_ = all_gpus[device_idx].second;
+
+    ze_device_ip_version_ext_t ip_ext{};
+    ip_ext.stype = ZE_STRUCTURE_TYPE_DEVICE_IP_VERSION_EXT;
+    ze_device_properties_t props{};
+    props.stype = ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES;
+    props.pNext = &ip_ext;
+    ze_check(zeDeviceGetProperties(device_, &props), "zeDeviceGetProperties");
+    device_name_ = props.name;
+    device_id_ = props.deviceId;
+    max_alloc_bytes_ = props.maxMemAllocSize;
+    ip_version_ = ip_ext.ipVersion;
+    uint32_t ip_major = (ip_version_ >> 22) & 0x3FFu;
+    uint32_t ip_minor = (ip_version_ >> 14) & 0xFFu;
+    if (ip_major == 20 && ip_minor == 1) {
+        arch_tag_ = "bmg_g21"; // Intel Arc Pro B50 / B60 / Arc B580 / B570
+    } else if (ip_major == 20 && ip_minor == 2) {
+        arch_tag_ = "bmg_g31"; // Intel Arc Pro B65 / B70
+    } else if ((device_id_ & 0xFFF0u) == 0xE200u || (device_id_ & 0xFFF0u) == 0xE210u) {
+        arch_tag_ = "bmg_g21";
+    } else if ((device_id_ & 0xFFF0u) == 0xE220u) {
+        arch_tag_ = "bmg_g31";
+    } else {
+        arch_tag_.clear(); // Unknown Intel Xe stepping -> portable SPIR-V JIT fallback
+    }
+
+    uint32_t mem_cnt = 0;
+    zeDeviceGetMemoryProperties(device_, &mem_cnt, nullptr);
+    if (mem_cnt > 0) {
+        std::vector<ze_device_memory_properties_t> mp(mem_cnt);
+        for (auto& m : mp) m.stype = ZE_STRUCTURE_TYPE_DEVICE_MEMORY_PROPERTIES;
+        zeDeviceGetMemoryProperties(device_, &mem_cnt, mp.data());
+        total_vram_bytes_ = mp[0].totalSize;
+    }
+    std::printf("[L0] Device %d: %s [0x%04x] (ip=%u.%u.%u, arch=%s, VRAM=%.2f GiB)\n",
+                device_idx, device_name_.c_str(), device_id_,
+                (ip_version_ >> 22) & 0x3FFu, (ip_version_ >> 14) & 0xFFu, ip_version_ & 0x3FFFu,
+                arch_tag_.empty() ? "spirv-jit" : arch_tag_.c_str(),
+                total_vram_bytes_ / 1073741824.0);
+
+    ze_context_desc_t cdesc{}; cdesc.stype = ZE_STRUCTURE_TYPE_CONTEXT_DESC;
+    ze_check(zeContextCreate(driver_, &cdesc, &context_), "zeContextCreate");
+
+    // Pick compute queue group
+    uint32_t qg_cnt = 0;
+    ze_check(zeDeviceGetCommandQueueGroupProperties(device_, &qg_cnt, nullptr), "zeDeviceGetCommandQueueGroupProperties");
+    std::vector<ze_command_queue_group_properties_t> qgp(qg_cnt);
+    for (auto& p : qgp) p.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_GROUP_PROPERTIES;
+    ze_check(zeDeviceGetCommandQueueGroupProperties(device_, &qg_cnt, qgp.data()), "zeDeviceGetCommandQueueGroupProperties");
+    uint32_t compute_ord = 0;
+    for (uint32_t i = 0; i < qg_cnt; ++i) {
+        if (qgp[i].flags & ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COMPUTE) {
+            compute_ord = i;
+            break;
+        }
+    }
+
+    ze_command_queue_desc_t qdesc{}; qdesc.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC;
+    compute_ord_ = compute_ord;
+    qdesc.ordinal = compute_ord;
+    qdesc.index = 0;
+    qdesc.flags = 0;
+    qdesc.mode = ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS;
+    qdesc.priority = ZE_COMMAND_QUEUE_PRIORITY_NORMAL;
+
+    // Fail-closed: every kernel dependency relies on IN_ORDER execution without explicit barriers!
+    qdesc.flags = ZE_COMMAND_QUEUE_FLAG_IN_ORDER;
+    ze_check(zeCommandListCreateImmediate(context_, device_, &qdesc, &cmdlist_),
+             "zeCommandListCreateImmediate(IN_ORDER required)");
+    active_cl_ = cmdlist_;
+    // Also create a regular command queue for recorded graph replay!
+    ze_command_queue_desc_t rq{}; rq.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC;
+    rq.ordinal = compute_ord_;
+    rq.index = 0;
+    rq.flags = 0;
+    rq.mode = ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS;
+    rq.priority = ZE_COMMAND_QUEUE_PRIORITY_NORMAL;
+    ze_check(zeCommandQueueCreate(context_, device_, &rq, &queue_), "zeCommandQueueCreate");
+}
+
+L0Runtime::~L0Runtime() {
+    if (cmdlist_) zeCommandListHostSynchronize(cmdlist_, UINT64_MAX);
+    if (queue_) zeCommandQueueSynchronize(queue_, UINT64_MAX);
+    // Destroy command lists & queues BEFORE kernels, modules, and device memory!
+    for (auto rc : recorded_cls_) zeCommandListDestroy(rc);
+    if (queue_) zeCommandQueueDestroy(queue_);
+    if (cmdlist_) zeCommandListDestroy(cmdlist_);
+    for (auto& kv : kernels_) zeKernelDestroy(kv.second);
+    for (auto m : modules_) zeModuleDestroy(m);
+    for (auto p : device_allocs_) zeMemFree(context_, p);
+    for (auto p : host_allocs_) zeMemFree(context_, p);
+    if (context_) zeContextDestroy(context_);
+}
+
+ze_module_handle_t L0Runtime::load_zebin(const std::string& path) {
+    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+    if (!ifs) throw std::runtime_error("Cannot open zebin: " + path);
+    size_t sz = (size_t)ifs.tellg();
+    ifs.seekg(0);
+    std::vector<uint8_t> bin(sz);
+    ifs.read(reinterpret_cast<char*>(bin.data()), (std::streamsize)sz);
+
+    ze_module_desc_t mdesc{}; mdesc.stype = ZE_STRUCTURE_TYPE_MODULE_DESC;
+    mdesc.format = ZE_MODULE_FORMAT_NATIVE;
+    mdesc.inputSize = bin.size();
+    mdesc.pInputModule = bin.data();
+    ze_module_handle_t mod = nullptr;
+    ze_module_build_log_handle_t log = nullptr;
+    ze_result_t r = zeModuleCreate(context_, device_, &mdesc, &mod, &log);
+    if (r != ZE_RESULT_SUCCESS) {
+        std::string msg = "zeModuleCreate failed for " + path;
+        if (log) {
+            size_t lsz = 0;
+            zeModuleBuildLogGetString(log, &lsz, nullptr);
+            if (lsz > 0) {
+                std::string s(lsz, '\0');
+                zeModuleBuildLogGetString(log, &lsz, s.data());
+                msg += ": " + s;
+            }
+            zeModuleBuildLogDestroy(log);
+        }
+        throw std::runtime_error(msg);
+    }
+    if (log) zeModuleBuildLogDestroy(log);
+    modules_.push_back(mod);
+    return mod;
+}
+
+
+ze_module_handle_t L0Runtime::load_spirv(const std::string& path, const std::string& build_flags) {
+    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+    if (!ifs) throw std::runtime_error("Cannot open SPIR-V module: " + path);
+    size_t sz = (size_t)ifs.tellg();
+    ifs.seekg(0);
+    std::vector<uint8_t> spv(sz);
+    ifs.read(reinterpret_cast<char*>(spv.data()), (std::streamsize)sz);
+
+    ze_module_desc_t mdesc{};
+    mdesc.stype = ZE_STRUCTURE_TYPE_MODULE_DESC;
+    mdesc.format = ZE_MODULE_FORMAT_IL_SPIRV;
+    mdesc.inputSize = spv.size();
+    mdesc.pInputModule = spv.data();
+    mdesc.pBuildFlags = build_flags.empty() ? nullptr : build_flags.c_str();
+    ze_module_handle_t mod = nullptr;
+    ze_module_build_log_handle_t log = nullptr;
+    ze_result_t r = zeModuleCreate(context_, device_, &mdesc, &mod, &log);
+    if (r != ZE_RESULT_SUCCESS) {
+        std::string msg = "zeModuleCreate(SPIR-V) failed for " + path;
+        if (log) {
+            size_t lsz = 0;
+            zeModuleBuildLogGetString(log, &lsz, nullptr);
+            if (lsz > 0) {
+                std::string ls(lsz, '\0');
+                zeModuleBuildLogGetString(log, &lsz, ls.data());
+                msg += ": " + ls;
+            }
+            zeModuleBuildLogDestroy(log);
+        }
+        throw std::runtime_error(msg);
+    }
+    if (log) zeModuleBuildLogDestroy(log);
+    modules_.push_back(mod);
+    return mod;
+}
+
+ze_module_handle_t L0Runtime::load_module(const std::string& kernel_dir, const std::string& stem,
+                                          const std::string& jit_build_flags) {
+    if (!force_spirv_ && !arch_tag_.empty()) {
+        std::string aot = kernel_dir + "/" + stem + "_" + arch_tag_ + ".bin";
+        std::ifstream test(aot, std::ios::binary);
+        if (test.good()) {
+            try {
+                return load_zebin(aot);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "[L0] AOT load failed for %s (%s); falling back to SPIR-V JIT\n",
+                             aot.c_str(), e.what());
+            }
+        }
+    }
+    std::string spv = kernel_dir + "/" + stem + ".spv";
+    {
+        std::ifstream test(spv, std::ios::binary);
+        if (test.good()) {
+            std::printf("[L0] JIT-compiling portable SPIR-V: %s\n", spv.c_str());
+            return load_spirv(spv, jit_build_flags);
+        }
+    }
+    throw std::runtime_error("No compatible AOT (.bin) or SPIR-V (.spv) kernel module found for " + stem + " in " + kernel_dir);
+}
+
+void L0Runtime::check_vram_budget(size_t extra_bytes, const char* what) const {
+    if (total_vram_bytes_ == 0) return;
+    constexpr uint64_t kMargin = 1024ULL * 1024ULL * 1024ULL; // 1.00 GiB driver residency reserve
+    uint64_t projected = alloc_device_bytes_ + extra_bytes;
+    if (projected + kMargin > total_vram_bytes_) {
+        char buf[384];
+        std::snprintf(buf, sizeof(buf),
+                      "VRAM budget exceeded for %s: need %.2f GiB (+1.00 GiB reserve) > %.2f GiB available on %s. Reduce --max-seq or use a compressed KV mode.",
+                      what, projected / 1073741824.0, total_vram_bytes_ / 1073741824.0, device_name_.c_str());
+        throw std::runtime_error(buf);
+    }
+}
+
+ze_kernel_handle_t L0Runtime::get_kernel(ze_module_handle_t mod, const std::string& name) {
+    std::string key = std::to_string(reinterpret_cast<uintptr_t>(mod)) + ":" + name;
+    auto it = kernels_.find(key);
+    if (it != kernels_.end()) return it->second;
+    ze_kernel_desc_t kdesc{}; kdesc.stype = ZE_STRUCTURE_TYPE_KERNEL_DESC;
+    kdesc.pKernelName = name.c_str();
+    ze_kernel_handle_t k = nullptr;
+    ze_result_t r = zeKernelCreate(mod, &kdesc, &k);
+    if (r != ZE_RESULT_SUCCESS) {
+        throw std::runtime_error("zeKernelCreate failed for " + name);
+    }
+    kernels_[key] = k;
+    return k;
+}
+
+void* L0Runtime::alloc_device(size_t bytes, size_t align) {
+    if (bytes == 0) bytes = 64;
+    if (max_alloc_bytes_ > 0 && bytes > max_alloc_bytes_) {
+        char buf[256];
+        std::snprintf(buf, sizeof(buf),
+                      "Single GPU allocation %.2f GiB exceeds device maxMemAllocSize (%.2f GiB) on %s. Reduce --max-seq.",
+                      bytes / 1073741824.0, max_alloc_bytes_ / 1073741824.0, device_name_.c_str());
+        throw std::runtime_error(buf);
+    }
+    ze_device_mem_alloc_desc_t ddesc{}; ddesc.stype = ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC;
+    ddesc.flags = 0;
+    ddesc.ordinal = 0;
+    void* ptr = nullptr;
+    ze_check(zeMemAllocDevice(context_, &ddesc, bytes, align, device_, &ptr), "zeMemAllocDevice");
+    device_allocs_.push_back(ptr);
+    alloc_device_bytes_ += bytes;
+    return ptr;
+}
+
+void* L0Runtime::alloc_host(size_t bytes, size_t align) {
+    if (bytes == 0) bytes = 64;
+    ze_host_mem_alloc_desc_t hdesc{}; hdesc.stype = ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC;
+    void* ptr = nullptr;
+    ze_check(zeMemAllocHost(context_, &hdesc, bytes, align, &ptr), "zeMemAllocHost");
+    host_allocs_.push_back(ptr);
+    return ptr;
+}
+
+void L0Runtime::h2d(void* dst_dev, const void* src_host, size_t bytes) {
+    if (bytes == 0) return;
+    ze_check(zeCommandListAppendMemoryCopy(active_cl_, dst_dev, src_host, bytes, nullptr, 0, nullptr), "h2d");
+}
+
+void L0Runtime::d2h(void* dst_host, const void* src_dev, size_t bytes) {
+    if (bytes == 0) return;
+    ze_check(zeCommandListAppendMemoryCopy(active_cl_, dst_host, src_dev, bytes, nullptr, 0, nullptr), "d2h");
+}
+
+void L0Runtime::d2d(void* dst_dev, const void* src_dev, size_t bytes) {
+    if (bytes == 0) return;
+    ze_check(zeCommandListAppendMemoryCopy(active_cl_, dst_dev, src_dev, bytes, nullptr, 0, nullptr), "d2d");
+}
+
+void L0Runtime::memset_zero(void* dst_dev, size_t bytes) {
+    if (bytes == 0) return;
+    uint8_t zero = 0;
+    ze_check(zeCommandListAppendMemoryFill(active_cl_, dst_dev, &zero, 1, bytes, nullptr, 0, nullptr), "memset_zero");
+}
+
+void L0Runtime::barrier() {
+    ze_check(zeCommandListAppendBarrier(active_cl_, nullptr, 0, nullptr), "barrier");
+}
+
+void L0Runtime::sync() {
+    ze_check(zeCommandListHostSynchronize(cmdlist_, UINT64_MAX), "sync");
+}
+
+ze_command_list_handle_t L0Runtime::begin_record() {
+    ze_command_list_desc_t desc{}; desc.stype = ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC;
+    desc.commandQueueGroupOrdinal = compute_ord_;
+    desc.flags = ZE_COMMAND_LIST_FLAG_IN_ORDER;
+    ze_command_list_handle_t cl = nullptr;
+    ze_check(zeCommandListCreate(context_, device_, &desc, &cl), "zeCommandListCreate(record)");
+    recorded_cls_.push_back(cl);
+    active_cl_ = cl;
+    return cl;
+}
+
+
+ze_command_list_handle_t L0Runtime::begin_record_ooo() {
+    ze_command_list_desc_t desc{}; desc.stype = ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC;
+    desc.commandQueueGroupOrdinal = compute_ord_;
+    desc.flags = 0; // Out-of-order: caller places explicit barriers only at true dependencies!
+    ze_command_list_handle_t cl = nullptr;
+    ze_check(zeCommandListCreate(context_, device_, &desc, &cl), "zeCommandListCreate(record_ooo)");
+    recorded_cls_.push_back(cl);
+    active_cl_ = cl;
+    return cl;
+}
+
+void L0Runtime::end_record(ze_command_list_handle_t cl) {
+    ze_check(zeCommandListClose(cl), "zeCommandListClose");
+    active_cl_ = cmdlist_;
+}
+
+void L0Runtime::execute_recorded(ze_command_list_handle_t cl) {
+    ze_check(zeCommandQueueExecuteCommandLists(queue_, 1, &cl, nullptr), "zeCommandQueueExecuteCommandLists");
+    ze_check(zeCommandQueueSynchronize(queue_, UINT64_MAX), "zeCommandQueueSynchronize");
+}
+
+} // namespace xe2

@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+# Build ALL xe-serve OpenCL kernels for:
+#   - bmg_g21 (Intel Arc Pro B50 / B60 / Arc B580 / B570)
+#   - bmg_g31 (Intel Arc Pro B65 / B70)
+#   - Portable SPIR-V (.spv) fallback for any other Intel Xe2/Xe3 GPU
+# Enforces hard 0-spill + exact kernel count gate via .ze_info on BOTH bmg_g21 and bmg_g31!
+set -euo pipefail
+cd "$(dirname "$0")"
+mkdir -p build
+
+python3 - << "INNER_PY"
+import re, struct, subprocess, shutil
+from pathlib import Path
+
+root = Path(".")
+outdir = root / "build"
+
+# (stem, cl_file, options, expected_kernel_count, check_all_zero_spill, dispatched_prefixes)
+TARGETS = [
+    ("xe2_ops", "xe2_ops.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
+     30, True, None),
+    ("inkling2_ops", "inkling2_ops.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
+     41, True, None),
+    ("qwen3_gdn", "qwen3_gdn.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
+     7, True, None),
+    ("inkling2_dspark", "inkling2_dspark.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
+     14, True, None),
+    ("hf_int4_kernels", "hf_int4_kernels.cl",
+     "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
+     71, True, None),
+    ("hf_int4_kernels_decode128", "hf_int4_kernels.cl",
+     "-cl-std=CL3.0 -cl-mad-enable",
+     71, False, (
+         "hf_decode_fused", "hf_moe_pair", "fused_fwht",
+         "hf_moe_bucket", "hf_moe_rotate", "hf_moe_tile",
+         "hf_moe_actq16_scatter", "hf_moe_dpas_tile",
+         "hf_dpas_m8", "hf_dpas_m16", "hf_dpas_m32", "hf_dpas_m64",
+         "hf_digit_combine", "hf_moe_i8_scatter", "hf_moe_weighted_sum", "hf_moe_act_mul",
+         "hf_tq_decode", "hf_tq_dequant", "hf_tq_row_softmax", "hf_tq_lse_merge",
+         "mlx_decode",
+     )),
+]
+
+def ze_info_text(payload: bytes) -> str:
+    shoff = struct.unpack_from("<Q", payload, 0x28)[0]
+    shentsize, shnum, shstrndx = struct.unpack_from("<HHH", payload, 0x3A)
+    secs = [struct.unpack_from("<IIQQQQIIQQ", payload, shoff + i * shentsize) for i in range(shnum)]
+    stro = secs[shstrndx][4]
+    for sec in secs:
+        name = payload[stro + sec[0]:payload.index(b"\0", stro + sec[0])].decode()
+        if name == ".ze_info":
+            return payload[sec[4]:sec[4] + sec[5]].decode()
+    raise SystemExit(".ze_info section not found")
+
+def parse_stats(ze_yaml: str) -> dict[str, tuple[int, int]]:
+    kblock = ze_yaml.split("kernels_misc_info:", 1)[0]
+    stats = {}
+    for m in re.finditer(r"- name:\s+([A-Za-z0-9_]+)\n(.*?)(?=\n  - name:|\Z)", kblock, re.S):
+        kname, sec = m.group(1), m.group(2)
+        grf = re.search(r"grf_count:\s+(\d+)", sec)
+        spill = re.search(r"spill_size:\s+(\d+)", sec)
+        if grf:
+            stats[kname] = (int(grf.group(1)), int(spill.group(1)) if spill else 0)
+    return stats
+
+for stem, cl_file, opts, expected_n, check_all, dec_prefixes in TARGETS:
+    spv_saved = False
+    for dev in ("bmg_g21", "bmg_g31"):
+        out_name = f"{stem}_{dev}"
+        r = subprocess.run(
+            ["ocloc", "compile", "-file", cl_file, "-device", dev, "-64",
+             "--format", "zebin", "-output", out_name, "-output_no_suffix",
+             "-out_dir", str(outdir), "-options", opts],
+            capture_output=True, text=True
+        )
+        if r.returncode != 0:
+            raise SystemExit(f"ocloc FAILED for {stem} on {dev}:\n{r.stdout}\n{r.stderr}")
+        bin_path = outdir / f"{out_name}.bin"
+        spv_path = outdir / f"{out_name}.spv"
+        stats = parse_stats(ze_info_text(bin_path.read_bytes()))
+        if len(stats) != expected_n:
+            raise SystemExit(f"KERNEL COUNT GATE FAILED on {stem} ({dev}): got {len(stats)}, expected {expected_n}")
+        if check_all:
+            checked = len(stats)
+            spills = {k: sp for k, (_, sp) in stats.items() if sp != 0}
+        else:
+            checked_keys = [k for k in stats if k.startswith(dec_prefixes)]
+            if len(checked_keys) == 0:
+                raise SystemExit(f"DISPATCHED KERNEL FILTER EMPTY on {stem} ({dev})")
+            checked = len(checked_keys)
+            spills = {k: sp for k, (g, sp) in stats.items()
+                      if k.startswith(dec_prefixes) and (g != 128 or sp != 0)}
+        if spills:
+            raise SystemExit(f"HARD 0-SPILL GATE FAILED on {stem} ({dev}): {spills}")
+        shutil.copy2(bin_path, root / f"{out_name}.bin")
+        if spv_path.exists() and not spv_saved:
+            shutil.copy2(spv_path, root / f"{stem}.spv")
+            spv_saved = True
+        print(f"  [PASS] {stem:26s} | {dev} | {checked:2d}/{len(stats):2d} checked kernels | 0 spills | {bin_path.stat().st_size // 1024:4d} KiB")
+    assert spv_saved, f"SPIR-V not emitted for {stem}"
+    spv_kb = (root / (stem + ".spv")).stat().st_size // 1024
+    print(f"  [SPV ] {stem}.spv ({spv_kb} KiB)")
+
+print("\nALL 6 MODULES BUILT & DISPATCHED-KERNEL 0-SPILL VERIFIED FOR bmg_g21 + bmg_g31 + SPIR-V!")
+INNER_PY

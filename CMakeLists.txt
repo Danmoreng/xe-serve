@@ -1,0 +1,22 @@
+cmake_minimum_required(VERSION 3.20)
+project(xe_serve VERSION 0.1.0 LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+find_package(Threads REQUIRED)
+
+add_executable(xe-serve
+    src/l0_runtime.cpp
+    src/safetensors.cpp
+    src/tokenizer.cpp
+    src/http_server.cpp
+    src/gemma4_model.cpp
+    src/llama_model.cpp
+    src/qwen3_hybrid_model.cpp
+    src/inkling2_model.cpp
+    src/inkling2_dspark.cpp
+    src/main.cpp
+)
+target_include_directories(xe-serve PRIVATE src)
+target_compile_options(xe-serve PRIVATE -O3 -Wall -Wextra)
+target_link_libraries(xe-serve PRIVATE ze_loader Threads::Threads)

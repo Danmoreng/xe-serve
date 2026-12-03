@@ -1,0 +1,107 @@
+#pragma once
+#include <array>
+#include <cstdint>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+struct ChatMessage {
+    std::string role;
+    std::string content;
+};
+
+struct ReasoningDelta {
+    std::string reasoning;
+    std::string content;
+};
+
+class Tokenizer {
+public:
+    enum class Mode {
+        ByteLevelQwen2,
+        ByteLevelO200k,
+        MetaspaceFirst,
+        ReplaceSpace,
+    };
+
+    bool load(const std::string& model_dir);
+    bool is_loaded() const { return loaded_; }
+    size_t vocab_size() const { return id_to_token_.size(); }
+    Mode mode() const { return mode_; }
+
+    std::vector<int32_t> encode(const std::string& text, bool add_bos = false) const;
+    std::string decode(const std::vector<int32_t>& ids, bool skip_special = true) const;
+    std::string decode_token_raw(int32_t id, bool skip_special = false) const;
+    bool is_special_token(int32_t id) const;
+    int32_t token_to_id(const std::string& tok) const;
+
+    // Built-in chat templates matching HF apply_chat_template for all supported families
+    std::string apply_chat_template(
+        const std::string& model_family,
+        const std::vector<ChatMessage>& messages,
+        bool add_generation_prompt = true,
+        bool enable_thinking = true) const;
+
+    // Stateful UTF-8 streaming decoder (buffers incomplete multi-byte UTF-8 across tokens)
+    class StreamDecoder {
+    public:
+        explicit StreamDecoder(const Tokenizer& tok, bool skip_special = true)
+            : tok_(tok), skip_special_(skip_special) {}
+        std::string push(int32_t id);
+        std::string finish();
+    private:
+        const Tokenizer& tok_;
+        bool skip_special_ = true;
+        bool first_emitted_ = false;
+        std::string pending_bytes_;
+    };
+
+    // Stateful reasoning/content splitter for OpenAI chat completions
+    class ReasoningSplitter {
+    public:
+        explicit ReasoningSplitter(const std::string& model_family, bool starts_in_thinking);
+        ReasoningDelta push(int32_t id, const std::string& decoded_piece);
+        ReasoningDelta finish();
+    private:
+        std::string family_;
+        bool in_thinking_ = false;
+        bool seen_end_ = false;
+        bool trim_nl_after_end_ = false;
+        std::string hold_;
+        std::string end_tag_;
+        std::string start_tag_;
+    };
+
+private:
+    struct AddedToken {
+        int32_t id = -1;
+        std::string content;
+        bool special = false;
+        bool lstrip = false;
+        bool rstrip = false;
+    };
+
+    bool loaded_ = false;
+    Mode mode_ = Mode::ByteLevelQwen2;
+    bool byte_fallback_ = false;
+    bool strip_leading_space_ = false;
+    int32_t bos_id_ = -1;
+
+    std::vector<std::string> id_to_token_;
+    std::unordered_map<std::string, int32_t> vocab_;
+    std::unordered_map<uint64_t, uint32_t> merges_; // (id_a << 32) | id_b -> rank
+    std::unordered_set<int32_t> special_ids_;
+    std::vector<AddedToken> added_tokens_;
+    std::array<std::vector<size_t>, 256> added_by_first_byte_;
+
+    // GPT-2 ByteLevel tables
+    std::array<std::string, 256> byte_to_utf8_;
+    std::unordered_map<uint32_t, uint8_t> cp_to_byte_;
+
+    void init_byte_level_tables();
+    void bpe_encode_piece(const std::string& piece, std::vector<int32_t>& out) const;
+    void encode_segment_bytelevel(const std::string& seg, std::vector<int32_t>& out) const;
+    void encode_segment_metaspace(const std::string& seg, bool prepend_space, std::vector<int32_t>& out) const;
+    std::string decode_token_bytes(int32_t id, bool skip_special) const;
+};
