@@ -2237,11 +2237,11 @@ kernel void qwen4_qsa_xmx_prefill(
     }
 
     #define Q4_SOFTMAX_ROW(R) { \
-        float s_r = ((am >> (R)) & 1u) ? sc.s##R : -1e30f; \
+        float s_r = ((_qsa_am >> (R)) & 1u) ? sc.s##R : -1e30f; \
         float rmx = sub_group_reduce_max(s_r); \
         float nm  = fmax(m_max.s##R, rmx); \
         float al  = (nm > -1e29f) ? exp2((m_max.s##R - nm) * LOG2E) : 1.0f; \
-        float pv  = (((am >> (R)) & 1u) && (nm > -1e29f)) ? exp2((s_r - nm) * LOG2E) : 0.0f; \
+        float pv  = (((_qsa_am >> (R)) & 1u) && (nm > -1e29f)) ? exp2((s_r - nm) * LOG2E) : 0.0f; \
         l_sum.s##R = fma(l_sum.s##R, al, sub_group_reduce_add(pv)); \
         m_max.s##R = nm; \
         alpha.s##R = al; \
@@ -2304,7 +2304,7 @@ kernel void qwen4_qsa_xmx_prefill(
             sc.s4 = sc_half[gqa_h][4][lane]; sc.s5 = sc_half[gqa_h][5][lane]; \
             sc.s6 = sc_half[gqa_h][6][lane]; sc.s7 = sc_half[gqa_h][7][lane]; \
         } \
-        uint am = (ALLOW_MASK_8B); \
+        uint _qsa_am = (ALLOW_MASK_8B); \
         float8 alpha; \
         short8 p_bf; \
         Q4_SOFTMAX_ROW(0); Q4_SOFTMAX_ROW(1); Q4_SOFTMAX_ROW(2); Q4_SOFTMAX_ROW(3); \
@@ -4208,11 +4208,11 @@ kernel void qwen4_qsa_xmx_prefill_v2(
     }
 
     #define V2_SOFTMAX_ROW(R) { \
-        float s_r = ((am >> (R)) & 1u) ? sc.s##R : -1e30f; \
+        float s_r = ((_qsa_am >> (R)) & 1u) ? sc.s##R : -1e30f; \
         float rmx = sub_group_reduce_max(s_r); \
         float nm  = fmax(m_max.s##R, rmx); \
-        float al  = (nm > -1e29f) ? native_exp2((m_max.s##R - nm) * LOG2E) : 1.0f; \
-        float pv  = (((am >> (R)) & 1u) && (nm > -1e29f)) ? native_exp2((s_r - nm) * LOG2E) : 0.0f; \
+        float al  = (nm > -1e29f) ? exp2((m_max.s##R - nm) * LOG2E) : 1.0f; \
+        float pv  = (((_qsa_am >> (R)) & 1u) && (nm > -1e29f)) ? exp2((s_r - nm) * LOG2E) : 0.0f; \
         l_sum.s##R = fma(l_sum.s##R, al, sub_group_reduce_add(pv)); \
         m_max.s##R = nm; \
         alpha.s##R = al; \
@@ -4250,7 +4250,7 @@ kernel void qwen4_qsa_xmx_prefill_v2(
             ); \
             sc = intel_sub_group_bf16_bf16_matrix_mad_k16(a_q, b_k, sc); \
         } \
-        uint am = (ALLOW_MASK_8B); \
+        uint _qsa_am = (ALLOW_MASK_8B); \
         float8 alpha; \
         short8 p_bf; \
         V2_SOFTMAX_ROW(0); V2_SOFTMAX_ROW(1); V2_SOFTMAX_ROW(2); V2_SOFTMAX_ROW(3); \
