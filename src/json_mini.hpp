@@ -14,6 +14,7 @@
 struct JsonVal {
     enum Type { Null, Bool, Number, String, Array, Object } type = Null;
     bool b = false;
+    bool is_int = false;
     double num = 0.0;
     int64_t i64 = 0;
     std::string str;
@@ -197,10 +198,12 @@ class JsonParser {
         JsonVal v; v.type = JsonVal::Number;
         v.num = std::strtod(tok.c_str(), nullptr);
         if (tok.find('.') != std::string::npos || tok.find('e') != std::string::npos || tok.find('E') != std::string::npos) {
+            v.is_int = false;
             if (!std::isfinite(v.num) || v.num >= 9223372036854775808.0) v.i64 = std::numeric_limits<int64_t>::max();
             else if (v.num <= -9223372036854775808.0) v.i64 = std::numeric_limits<int64_t>::min();
             else v.i64 = (int64_t)v.num;
         } else {
+            v.is_int = true;
             v.i64 = std::strtoll(tok.c_str(), nullptr, 10);
         }
         return v;
@@ -212,4 +215,114 @@ public:
         return jp.parse_val(0);
     }
     static JsonVal parse(const std::string& s) { return parse(s.data(), s.size()); }
+    static bool try_parse_strict(const std::string& s, JsonVal& out) {
+        try {
+            JsonParser jp(s.data(), s.size());
+            JsonVal v = jp.parse_val(0);
+            if (jp.peek() != '\0') return false;
+            out = std::move(v);
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
 };
+
+inline std::string json_stringify(const JsonVal& v) {
+    switch (v.type) {
+        case JsonVal::Null:
+            return "null";
+        case JsonVal::Bool:
+            return v.b ? "true" : "false";
+        case JsonVal::Number: {
+            if (v.is_int) return std::to_string(v.i64);
+            if (!std::isfinite(v.num)) return "null";
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "%.17g", v.num);
+            return std::string(buf);
+        }
+        case JsonVal::String:
+            return json_escape(v.str);
+        case JsonVal::Array: {
+            std::string out = "[";
+            for (size_t i = 0; i < v.arr.size(); ++i) {
+                if (i) out.push_back(',');
+                out += json_stringify(v.arr[i]);
+            }
+            out.push_back(']');
+            return out;
+        }
+        case JsonVal::Object: {
+            std::string out = "{";
+            bool first = true;
+            for (const auto& kv : v.obj) {
+                if (!first) out.push_back(',');
+                first = false;
+                out += json_escape(kv.first);
+                out.push_back(':');
+                out += json_stringify(kv.second);
+            }
+            out.push_back('}');
+            return out;
+        }
+    }
+    return "null";
+}
+
+inline std::string json_stringify_py(const JsonVal& v) {
+    switch (v.type) {
+        case JsonVal::Null:
+            return "null";
+        case JsonVal::Bool:
+            return v.b ? "true" : "false";
+        case JsonVal::Number: {
+            if (v.is_int) return std::to_string(v.i64);
+            if (!std::isfinite(v.num)) return "null";
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "%.17g", v.num);
+            return std::string(buf);
+        }
+        case JsonVal::String:
+            return json_escape(v.str);
+        case JsonVal::Array: {
+            std::string out = "[";
+            for (size_t i = 0; i < v.arr.size(); ++i) {
+                if (i) out += ", ";
+                out += json_stringify_py(v.arr[i]);
+            }
+            out.push_back(']');
+            return out;
+        }
+        case JsonVal::Object: {
+            // Match standard OpenAI / Python dict insertion order for tool & JSON Schema objects
+            // so BPE tokens and Qwen4 PLE N-gram hashes match encoding_qwen4.py's json.dumps().
+            static const char* kPreferredOrder[] = {
+                "type", "function", "name", "description", "parameters",
+                "properties", "items", "enum", "required", "additionalProperties"
+            };
+            std::string out = "{";
+            bool first = true;
+            auto emit_kv = [&](const std::string& k, const JsonVal& val) {
+                if (!first) out += ", ";
+                first = false;
+                out += json_escape(k);
+                out += ": ";
+                out += json_stringify_py(val);
+            };
+            for (const char* pk : kPreferredOrder) {
+                auto it = v.obj.find(pk);
+                if (it != v.obj.end()) emit_kv(it->first, it->second);
+            }
+            for (const auto& kv : v.obj) {
+                bool listed = false;
+                for (const char* pk : kPreferredOrder) {
+                    if (kv.first == pk) { listed = true; break; }
+                }
+                if (!listed) emit_kv(kv.first, kv.second);
+            }
+            out.push_back('}');
+            return out;
+        }
+    }
+    return "null";
+}

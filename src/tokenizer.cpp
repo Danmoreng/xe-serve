@@ -1093,30 +1093,120 @@ void Tokenizer::build_chat_spans(const std::string& model_family, const std::vec
         return;
     }
 
+    auto append_tool_choice_note = [&](std::string& dst) {
+        if (opt.tool_choice_mode == "required") {
+            dst += "\n\nYou MUST call at least one of the provided functions in your response.";
+        } else if (opt.tool_choice_mode == "function" && !opt.tool_choice_name.empty()) {
+            dst += "\n\nYou MUST call the function named \"" + opt.tool_choice_name + "\" in your response.";
+        }
+    };
+
     if (model_family == "qwen4_moe" || model_family == "qwen4_moe_text" || model_family == "qwen4") {
-        // Matches Qwen/Qwen4-35B-A3B encoding_qwen4.py (no trailing newline after <think>/<think></think>)
+        // Matches Qwen/Qwen4-35B-A3B chat_template.jinja & encoding_qwen4.py byte-for-byte
         const char* effort_word = !thinking ? "off"
                                : (opt.effort == ThinkEffort::Low)   ? "low"
                                : (opt.effort == ThinkEffort::XHigh) ? "xhigh"
                                                                     : "high";
         sp("<|im_start|>system\n");
         dt(std::string("Reasoning effort is set to ") + effort_word + ".");
+        if (!opt.tools_json.empty()) {
+            sp("\n\n");
+            sp("# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+               "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
+            for (const auto& tj : opt.tools_json) {
+                dt(tj);
+                sp("\n");
+            }
+            sp("</tools>\n\nIf you choose to call a function, use exactly this format:\n");
+            sp("<tool_call>\n");
+            dt("<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n");
+            sp("</tool_call>");
+            std::string choice_note;
+            append_tool_choice_note(choice_note);
+            dt(choice_note);
+        }
         sp("<|im_end|>\n");
-        int last_user = -1;
-        if (!opt.preserve_thinking) {
-            for (size_t i = 0; i < messages.size(); ++i) {
-                if (messages[i].role == "user") last_user = (int)i;
+
+        // Reorder consecutive role=="tool" runs to match the preceding assistant.tool_calls[].id
+        // order when every explicit tool_call_id resolves (matches chat_template.jinja lines 127-174).
+        std::vector<const ChatMessage*> ordered;
+        ordered.reserve(messages.size());
+        std::vector<std::string> last_call_ids;
+        struct PendingTool { int pos; const ChatMessage* msg; };
+        std::vector<PendingTool> pending;
+        bool unresolved = false;
+        auto flush_pending = [&]() {
+            if (pending.empty()) return;
+            if (!unresolved) {
+                std::stable_sort(pending.begin(), pending.end(),
+                                 [](const PendingTool& a, const PendingTool& b) { return a.pos < b.pos; });
+            }
+            for (const auto& item : pending) ordered.push_back(item.msg);
+            pending.clear();
+            unresolved = false;
+        };
+        for (const auto& m : messages) {
+            if (m.role != "tool") {
+                flush_pending();
+                if (m.role == "assistant") {
+                    last_call_ids.clear();
+                    for (const auto& tc : m.tool_calls) {
+                        if (!tc.id.empty()) last_call_ids.push_back(tc.id);
+                    }
+                }
+                ordered.push_back(&m);
+            } else {
+                int match_pos = -1;
+                if (!m.tool_call_id.empty()) {
+                    for (size_t ci = 0; ci < last_call_ids.size(); ++ci) {
+                        if (last_call_ids[ci] == m.tool_call_id) {
+                            match_pos = (int)ci;
+                            break;
+                        }
+                    }
+                }
+                if (match_pos < 0) unresolved = true;
+                pending.push_back({match_pos, &m});
             }
         }
-        for (size_t i = 0; i < messages.size(); ++i) {
-            const auto& m = messages[i];
+        flush_pending();
+
+        int last_user = -1;
+        if (!opt.preserve_thinking) {
+            for (size_t i = 0; i < ordered.size(); ++i) {
+                if (ordered[i]->role == "user") last_user = (int)i;
+            }
+        }
+        for (size_t i = 0; i < ordered.size(); ++i) {
+            const auto& m = *ordered[i];
             if (m.role == "assistant") {
-                // Assistant turn is "<think>{reasoning}</think>{content}"; prior-turn reasoning is
-                // dropped only with preserve_thinking=false (kept from the last user turn on).
+                // Assistant turn is "<think>{reasoning}</think>{content}{tool_calls}"; prior-turn
+                // reasoning is dropped only with preserve_thinking=false (kept from last user turn on).
                 sp("<|im_start|>assistant\n<think>");
                 if (opt.preserve_thinking || (int)i >= last_user) dt(py_strip(m.reasoning));
                 sp("</think>");
                 dt(py_strip(m.content));
+                for (const auto& tc : m.tool_calls) {
+                    sp("<tool_call>\n");
+                    std::string body = "<function=" + tc.name + ">\n";
+                    JsonVal args;
+                    if (!tc.arguments_json.empty() &&
+                        JsonParser::try_parse_strict(tc.arguments_json, args) &&
+                        args.type == JsonVal::Object) {
+                        for (const auto& kv : args.obj) {
+                            body += "<parameter=" + kv.first + ">\n";
+                            body += (kv.second.type == JsonVal::String) ? kv.second.str : json_stringify_py(kv.second);
+                            body += "\n</parameter>\n";
+                        }
+                    }
+                    body += "</function>\n";
+                    dt(body);
+                    sp("</tool_call>");
+                }
+            } else if (m.role == "tool") {
+                sp("<|im_start|>tool\n");
+                dt(m.content);
+                sp("\n");
             } else {
                 std::string role = (m.role == "developer") ? "system" : m.role;
                 sp("<|im_start|>" + role + "\n");
@@ -1126,24 +1216,88 @@ void Tokenizer::build_chat_spans(const std::string& model_family, const std::vec
         }
         if (add_gen) {
             sp("<|im_start|>assistant\n<think>");
-            if (!thinking) sp("</think>");
+            if (!thinking) {
+                sp("</think>");
+                if (!opt.tools_json.empty()) {
+                    if (opt.tool_choice_mode == "function" && !opt.tool_choice_name.empty()) {
+                        sp("<tool_call>\n");
+                        dt("<function=" + opt.tool_choice_name + ">\n");
+                    } else if (opt.tool_choice_mode == "required") {
+                        sp("<tool_call>\n");
+                    }
+                }
+            }
         }
         return;
     }
 
+    auto emit_chatml_tools_block = [&](bool need_leading_gap) {
+        if (opt.tools_json.empty()) return;
+        std::string block = need_leading_gap ? "\n\n" : "";
+        block += "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+                 "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n";
+        for (const auto& tj : opt.tools_json) {
+            block += tj;
+            block.push_back('\n');
+        }
+        block += "</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n";
+        dt(block);
+        const bool has_tc_tok = (token_to_id("<tool_call>") >= 0 && token_to_id("</tool_call>") >= 0);
+        if (has_tc_tok) {
+            sp("<tool_call>");
+            dt("\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n");
+            sp("</tool_call>");
+        } else {
+            dt("<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>");
+        }
+        std::string choice_note;
+        append_tool_choice_note(choice_note);
+        dt(choice_note);
+    };
+
+    auto emit_chatml_assistant_calls = [&](const ChatMessage& m) {
+        const bool has_tc_tok = (token_to_id("<tool_call>") >= 0 && token_to_id("</tool_call>") >= 0);
+        bool first_call = true;
+        for (const auto& tc : m.tool_calls) {
+            if (!m.content.empty() || !first_call) dt("\n");
+            first_call = false;
+            std::string json_call = "{\"name\":" + json_escape(tc.name) +
+                                    ",\"arguments\":" + (tc.arguments_json.empty() ? "{}" : tc.arguments_json) + "}";
+            if (has_tc_tok) {
+                sp("<tool_call>");
+                dt("\n" + json_call + "\n");
+                sp("</tool_call>");
+            } else {
+                dt("<tool_call>\n" + json_call + "\n</tool_call>");
+            }
+        }
+    };
+
+    auto emit_chatml_tool_turn = [&](const ChatMessage& m) {
+        const bool has_tr_tok = (token_to_id("<tool_response>") >= 0 && token_to_id("</tool_response>") >= 0);
+        sp("<|im_start|>user\n");
+        if (has_tr_tok) {
+            sp("<tool_response>");
+            dt("\n" + m.content + "\n");
+            sp("</tool_response>");
+        } else {
+            dt("<tool_response>\n" + m.content + "\n</tool_response>");
+        }
+        sp("<|im_end|>\n");
+    };
+
     if (model_family == "qwen3_5" || model_family == "qwen3_5_text" || model_family == "qwen3_next") {
         std::vector<const ChatMessage*> sys;
         for (const auto& m : messages) {
-            if (m.role == "system") sys.push_back(&m);
+            if (m.role == "system" || m.role == "developer") sys.push_back(&m);
         }
         bool any_sys_text = false;
         for (const auto* m : sys) any_sys_text = any_sys_text || !m->content.empty();
         const bool fixed = thinking;
-        if (fixed || any_sys_text) {
+        const bool has_tools = !opt.tools_json.empty();
+        if (fixed || any_sys_text || has_tools) {
             sp("<|im_start|>system\n");
             if (fixed) sp(kQwen35XHighSentence);
-            // The sentence and the joined system contents each get their own "\n\n", but no
-            // separator is added while the text joined so far is still empty.
             if (fixed && any_sys_text) sp("\n\n");
             bool joined_nonempty = false;
             for (const auto* m : sys) {
@@ -1151,17 +1305,32 @@ void Tokenizer::build_chat_spans(const std::string& model_family, const std::vec
                 dt(m->content);
                 joined_nonempty = joined_nonempty || !m->content.empty();
             }
+            if (has_tools) emit_chatml_tools_block(fixed || joined_nonempty);
             sp("<|im_end|>\n");
         }
         for (const auto& m : messages) {
-            if (m.role == "system") continue;
+            if (m.role == "system" || m.role == "developer") continue;
+            if (m.role == "tool") {
+                emit_chatml_tool_turn(m);
+                continue;
+            }
             sp("<|im_start|>" + m.role + "\n");
             dt(m.content);
+            if (m.role == "assistant" && !m.tool_calls.empty()) emit_chatml_assistant_calls(m);
             sp("<|im_end|>\n");
         }
         if (add_gen) {
             sp("<|im_start|>assistant\n");
             sp(thinking ? "<think>\n" : "<think>\n\n</think>\n\n");
+            if (!thinking && !opt.tools_json.empty()) {
+                const bool has_tc_tok = (token_to_id("<tool_call>") >= 0 && token_to_id("</tool_call>") >= 0);
+                if (opt.tool_choice_mode == "function" && !opt.tool_choice_name.empty()) {
+                    if (has_tc_tok) sp("<tool_call>\n"); else dt("<tool_call>\n");
+                    dt("{\"name\": " + json_escape(opt.tool_choice_name) + ", \"arguments\": ");
+                } else if (opt.tool_choice_mode == "required") {
+                    if (has_tc_tok) sp("<tool_call>\n"); else dt("<tool_call>\n");
+                }
+            }
         }
         return;
     }
@@ -1169,20 +1338,50 @@ void Tokenizer::build_chat_spans(const std::string& model_family, const std::vec
     // Generic Llama / Qwen2 / Qwen3 / Nanbeige / Mistral
     if (token_to_id("<|im_start|>") >= 0) {
         bool has_sys = false;
-        for (const auto& m : messages) if (m.role == "system") has_sys = true;
-        if (!has_sys && token_to_id("直聘") >= 0) {
-            sp("<|im_start|>system\n你是南北阁，一款由BOSS直聘自主研发并训练的专业大语言模型。<|im_end|>\n");
+        for (const auto& m : messages) if (m.role == "system" || m.role == "developer") has_sys = true;
+        if (!has_sys) {
+            if (token_to_id("直聘") >= 0 || !opt.tools_json.empty()) {
+                sp("<|im_start|>system\n");
+                bool has_prefix = false;
+                if (token_to_id("直聘") >= 0) {
+                    dt("你是南北阁，一款由BOSS直聘自主研发并训练的专业大语言模型。");
+                    has_prefix = true;
+                }
+                emit_chatml_tools_block(has_prefix);
+                sp("<|im_end|>\n");
+            }
         }
+        bool tools_injected = !has_sys;
         for (const auto& m : messages) {
-            sp("<|im_start|>" + m.role + "\n");
+            if (m.role == "tool") {
+                emit_chatml_tool_turn(m);
+                continue;
+            }
+            std::string role = (m.role == "developer") ? "system" : m.role;
+            sp("<|im_start|>" + role + "\n");
             dt(m.content);
+            if (role == "system" && !tools_injected && !opt.tools_json.empty()) {
+                emit_chatml_tools_block(!m.content.empty());
+                tools_injected = true;
+            }
+            if (m.role == "assistant" && !m.tool_calls.empty()) emit_chatml_assistant_calls(m);
             sp("<|im_end|>\n");
         }
         if (add_gen) {
             sp("<|im_start|>assistant\n");
+            const bool opens_think = (token_to_id("<think>") >= 0) && thinking;
             if (token_to_id("<think>") >= 0) {
                 if (thinking) sp("<think>\n");
                 else if (model_family == "qwen3") sp("<think>\n\n</think>\n\n");
+            }
+            if (!opens_think && !opt.tools_json.empty()) {
+                const bool has_tc_tok = (token_to_id("<tool_call>") >= 0 && token_to_id("</tool_call>") >= 0);
+                if (opt.tool_choice_mode == "function" && !opt.tool_choice_name.empty()) {
+                    if (has_tc_tok) sp("<tool_call>\n"); else dt("<tool_call>\n");
+                    dt("{\"name\": " + json_escape(opt.tool_choice_name) + ", \"arguments\": ");
+                } else if (opt.tool_choice_mode == "required") {
+                    if (has_tc_tok) sp("<tool_call>\n"); else dt("<tool_call>\n");
+                }
             }
         }
         return;
@@ -1218,6 +1417,30 @@ bool Tokenizer::chat_prompt_opens_thinking(const std::string& model_family, cons
     // Generic ChatML branch only opens a reasoning block when the tokenizer actually has <think>.
     if (token_to_id("<|im_start|>") >= 0) return token_to_id("<think>") >= 0;
     return false;
+}
+
+std::string Tokenizer::chat_tool_choice_prefill(const std::string& model_family, const ChatTemplateOptions& opt) const {
+    if (!opt.add_generation_prompt || opt.tools_json.empty()) return "";
+    if (chat_prompt_opens_thinking(model_family, opt)) return "";
+    if (model_family == "qwen4_moe" || model_family == "qwen4_moe_text" || model_family == "qwen4") {
+        if (opt.tool_choice_mode == "function" && !opt.tool_choice_name.empty()) {
+            return "<tool_call>\n<function=" + opt.tool_choice_name + ">\n";
+        }
+        if (opt.tool_choice_mode == "required") {
+            return "<tool_call>\n";
+        }
+        return "";
+    }
+    if (model_family == "qwen3_5" || model_family == "qwen3_5_text" || model_family == "qwen3_next" ||
+        token_to_id("<|im_start|>") >= 0) {
+        if (opt.tool_choice_mode == "function" && !opt.tool_choice_name.empty()) {
+            return "<tool_call>\n{\"name\": " + json_escape(opt.tool_choice_name) + ", \"arguments\": ";
+        }
+        if (opt.tool_choice_mode == "required") {
+            return "<tool_call>\n";
+        }
+    }
+    return "";
 }
 
 std::string Tokenizer::apply_chat_template(

@@ -6,10 +6,18 @@
 #include <unordered_set>
 #include <vector>
 
+struct ChatToolCall {
+    std::string id;
+    std::string name;
+    std::string arguments_json; // canonical JSON object string, e.g. "{"city":"Madrid"}"
+};
+
 struct ChatMessage {
     std::string role;
     std::string content;
-    std::string reasoning; // assistant turns only: rendered inside the template's reasoning block
+    std::string reasoning = {};                // assistant turns only: rendered inside the template's reasoning block
+    std::string tool_call_id = {};             // tool turns only: correlates with preceding assistant.tool_calls[].id
+    std::vector<ChatToolCall> tool_calls = {}; // assistant turns only
 };
 
 struct ReasoningDelta {
@@ -25,6 +33,9 @@ struct ChatTemplateOptions {
     bool enable_thinking = true;
     ThinkEffort effort = ThinkEffort::High; // only meaningful while enable_thinking is true
     bool preserve_thinking = true;          // Qwen4: keep the reasoning of every assistant turn
+    std::vector<std::string> tools_json;    // canonical compact JSON strings for each OpenAI tool spec
+    std::string tool_choice_mode;           // "", "auto", "none", "required", "function"
+    std::string tool_choice_name;           // required when tool_choice_mode == "function"
 };
 
 class Tokenizer {
@@ -59,6 +70,8 @@ public:
     // True when the generation prompt leaves the assistant INSIDE an open reasoning block, so the
     // generated text starts as reasoning. Single source of truth for the HTTP reasoning splitter.
     bool chat_prompt_opens_thinking(const std::string& model_family, const ChatTemplateOptions& opt) const;
+    // Assistant prefix forced by tool_choice="required" / {"type":"function",...} when thinking is off.
+    std::string chat_tool_choice_prefill(const std::string& model_family, const ChatTemplateOptions& opt) const;
     std::string decode(const std::vector<int32_t>& ids, bool skip_special = true) const;
     std::string decode_token_raw(int32_t id, bool skip_special = false) const;
     bool is_special_token(int32_t id) const;
