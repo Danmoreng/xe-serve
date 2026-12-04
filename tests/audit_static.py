@@ -117,10 +117,35 @@ def check_privacy():
     print("[PASS] Public hygiene & privacy scan (0 leaks)")
 
 
+
+def check_h2d_lifetimes():
+    bad = []
+    for p in sorted(glob.glob(f"{ROOT}/src/*.cpp")):
+        lines = open(p).read().splitlines()
+        for i, l in enumerate(lines, 1):
+            if "h2d(" in l and ".data()" in l:
+                window = lines[i - 1 : min(len(lines), i + 8)]
+                has_sync = False
+                brace_before_sync = False
+                for w in window[1:]:
+                    if "sync()" in w:
+                        has_sync = True
+                        break
+                    if w.strip().startswith("}"):
+                        brace_before_sync = True
+                        break
+                if brace_before_sync or not has_sync:
+                    bad.append(f"{os.path.basename(p)}:{i}: {l.strip()}")
+    if bad:
+        raise AssertionError("Unsynced async h2d(.data()) local-vector upload(s):\n  " + "\n  ".join(bad))
+    print("[PASS] Async h2d(.data()) lifetime check (0 unsynced local-vector DMA uploads)")
+
+
 if __name__ == "__main__":
     check_macro_self_shadowing()
     check_kernel_abi()
     check_cpp_warnings()
     check_install_sh()
     check_privacy()
+    check_h2d_lifetimes()
     print("ALL STATIC STABILITY GATES PASSED!")

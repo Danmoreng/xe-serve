@@ -13,6 +13,9 @@ struct GenerateRequest {
     xe2::SamplingParams sampling;
     std::vector<std::string> stop_strings;
     bool stop_on_eos = true;
+    // Polled by backends on their owning thread between prefill chunks / queue waits: true means the
+    // client is gone or the server is stopping, so the slot can be released before the first token.
+    std::function<bool()> abort_probe;
 };
 
 struct GenerateStats {

@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <csignal>
 #include <cstdio>
@@ -27,10 +28,18 @@
 
 namespace {
 
-volatile sig_atomic_t g_stop_server = 0;
+// Shutdown flag written from a signal handler and read from every connection thread. It must be a
+// lock-free atomic: that is the only object the C++ standard lets a handler and other threads share
+// without a data race, and a plain volatile integer gives no such guarantee.
+std::atomic<int> g_stop_server{0};
+static_assert(std::atomic<int>::is_always_lock_free, "stop flag must be lock-free to be signal-safe");
 
 void handle_signal(int) {
-    g_stop_server = 1;
+    g_stop_server.store(1, std::memory_order_relaxed);
+}
+
+bool stop_requested() {
+    return g_stop_server.load(std::memory_order_relaxed) != 0;
 }
 
 std::string to_lower_ascii(std::string s) {
@@ -100,17 +109,43 @@ struct HttpRequest {
 constexpr size_t kMaxHeaderBytes = 64 * 1024;
 constexpr size_t kMaxBodyBytes = 16 * 1024 * 1024;
 constexpr int kMaxConcurrentConns = 16;
+// Total budget for reading one request (headers + body). The per-recv socket timeout alone lets a
+// trickle feed hold a worker thread for as long as it likes; this bounds it.
+constexpr double kMaxRequestReadSeconds = 300.0;
 
-// Returns 0 on success, or HTTP status code (400/413) on error.
+// Returns 0 on success, or HTTP status code (400/408/413, 503 while the server is stopping) on error.
 int read_http_request(int fd, HttpRequest& req) {
     std::string raw;
     raw.reserve(4096);
     char buf[4096];
     size_t hdr_end = std::string::npos;
+    const auto t_start = std::chrono::steady_clock::now();
+    auto read_expired = [&]() {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count() > kMaxRequestReadSeconds;
+    };
+    // Waits for the next bytes in short slices so a shutdown is noticed even when the peer never
+    // sends anything (a blocking recv would hold its thread, and the drain, for the socket timeout).
+    // Returns 0 with n > 0 on data, otherwise the HTTP status to reply with.
+    auto recv_step = [&](ssize_t& n) -> int {
+        while (true) {
+            if (stop_requested()) return 503;
+            if (read_expired()) return 408;
+            pollfd pfd{fd, POLLIN, 0};
+            int pr = ::poll(&pfd, 1, 200);
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                return 400;
+            }
+            if (pr == 0) continue;
+            n = ::recv(fd, buf, sizeof(buf), 0);
+            return n > 0 ? 0 : 400;
+        }
+    };
 
     while (hdr_end == std::string::npos) {
-        ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
-        if (n <= 0) return 400;
+        ssize_t n = 0;
+        int st = recv_step(n);
+        if (st != 0) return st;
         raw.append(buf, (size_t)n);
         if (raw.size() > kMaxHeaderBytes) return 413;
         hdr_end = raw.find("\r\n\r\n");
@@ -140,22 +175,36 @@ int read_http_request(int fd, HttpRequest& req) {
             std::string v = line.substr(colon + 1);
             size_t vs = 0;
             while (vs < v.size() && (v[vs] == ' ' || v[vs] == '\t')) ++vs;
-            req.headers[k] = v.substr(vs);
+            v = v.substr(vs);
+            // Two different Content-Length values describe two different messages: refuse (smuggling).
+            if (k == "content-length" && req.headers.count(k) > 0 && req.headers[k] != v) return 400;
+            req.headers[k] = v;
         }
     }
 
     auto te_it = req.headers.find("transfer-encoding");
     bool is_chunked = (te_it != req.headers.end() && to_lower_ascii(te_it->second).find("chunked") != std::string::npos);
+    // Chunked framing together with Content-Length is ambiguous: refuse rather than pick one.
+    if (is_chunked && req.headers.count("content-length") > 0) return 400;
+    auto ex_it = req.headers.find("expect");
+    const bool wants_continue = (ex_it != req.headers.end() &&
+                                 to_lower_ascii(ex_it->second).find("100-continue") != std::string::npos);
+    // A client that sent Expect: 100-continue waits for this before uploading its body.
+    auto send_continue = [&]() -> bool {
+        return !wants_continue || send_str(fd, "HTTP/1.1 100 Continue\r\n\r\n");
+    };
 
     if (is_chunked) {
+        if (!send_continue()) return 400;
         std::string decoded;
         std::string stream = std::move(rest);
         if (stream.size() > kMaxBodyBytes) return 413;
         auto ensure_bytes = [&](size_t need) -> int {
             if (need > kMaxBodyBytes) return 413;
             while (stream.size() < need) {
-                ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
-                if (n <= 0) return 400;
+                ssize_t n = 0;
+                int st = recv_step(n);
+                if (st != 0) return st;
                 if ((size_t)n > kMaxBodyBytes - stream.size()) return 413;
                 stream.append(buf, (size_t)n);
                 if (decoded.size() > kMaxBodyBytes - stream.size()) return 413;
@@ -166,8 +215,9 @@ int read_http_request(int fd, HttpRequest& req) {
             size_t crlf = stream.find("\r\n");
             while (crlf == std::string::npos) {
                 if (stream.size() > 64) return 400; // chunk-size line too long
-                ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
-                if (n <= 0) return 400;
+                ssize_t n = 0;
+                int st = recv_step(n);
+                if (st != 0) return st;
                 if ((size_t)n > kMaxBodyBytes - stream.size()) return 413;
                 stream.append(buf, (size_t)n);
                 crlf = stream.find("\r\n");
@@ -223,9 +273,11 @@ int read_http_request(int fd, HttpRequest& req) {
         }
         if (content_len > kMaxBodyBytes) return 413;
         if (rest.size() > kMaxBodyBytes) return 413;
+        if (content_len > rest.size() && !send_continue()) return 400;
         while (rest.size() < content_len) {
-            ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
-            if (n <= 0) return 400;
+            ssize_t n = 0;
+            int st = recv_step(n);
+            if (st != 0) return st;
             if ((size_t)n > kMaxBodyBytes - rest.size()) return 413;
             rest.append(buf, (size_t)n);
         }
@@ -252,24 +304,109 @@ bool is_reasoning_tag_token(const std::string& raw) {
         || raw == "<|content_thinking|>" || raw == "<|content_text|>";
 }
 
-std::string extract_message_content(const JsonVal& content_val) {
-    if (content_val.type == JsonVal::String) return content_val.str;
+// Message content -> text. On failure returns false with a client-facing reason (this server is
+// text-only: a media part must not be dropped silently and answered as if it never existed).
+bool extract_message_content(const JsonVal& content_val, std::string& out, std::string& err) {
+    if (content_val.type == JsonVal::String) {
+        out = content_val.str;
+        return true;
+    }
     if (content_val.type == JsonVal::Array) {
-        std::string out;
         for (const auto& part : content_val.arr) {
-            if (part.type == JsonVal::Object && part.has("text") && part.at("text").type == JsonVal::String) {
-                out += part.at("text").str;
+            if (part.type == JsonVal::String) {
+                out += part.str;
+                continue;
+            }
+            if (part.type == JsonVal::Object) {
+                if (part.has("type") && part.at("type").type == JsonVal::String) {
+                    const std::string& ty = part.at("type").str;
+                    if (ty != "text" && ty != "refusal") {
+                        err = "Chat content part type '" + ty.substr(0, 32) + "' is not supported (this server is text only)";
+                        return false;
+                    }
+                    if (ty == "refusal" && part.has("refusal") && part.at("refusal").type == JsonVal::String) {
+                        out += part.at("refusal").str;
+                        continue;
+                    }
+                }
+                if (part.has("text") && part.at("text").type == JsonVal::String) out += part.at("text").str;
             }
         }
-        return out;
+        return true;
     }
-    return "";
+    return true;
 }
 
-xe2::SamplingParams parse_sampling_overrides(const JsonVal& body, const xe2::SamplingParams& defaults) {
-    xe2::SamplingParams s = defaults;
+// Resolves a request's thinking controls into chat-template options. Any explicit "off" wins over any
+// "on": a client that disables thinking never pays for it because of an effort word, and an effort of
+// off/none/false/0 wins over enable_thinking=true.
+//   effort source : reasoning_effort > reasoning.effort (OpenRouter style) > chat_template_kwargs.reasoning_effort
+//   switch source : enable_thinking > chat_template_kwargs.enable_thinking (JSON booleans only)
+void parse_thinking_options(const JsonVal& body, bool default_thinking, ChatTemplateOptions& opt) {
+    const JsonVal* ctk = (body.has("chat_template_kwargs") && body.at("chat_template_kwargs").type == JsonVal::Object)
+                             ? &body.at("chat_template_kwargs") : nullptr;
+    const JsonVal* eff = nullptr;
+    if (body.has("reasoning_effort") && body.at("reasoning_effort").type != JsonVal::Null) {
+        eff = &body.at("reasoning_effort");
+    } else if (body.has("reasoning") && body.at("reasoning").type == JsonVal::Object &&
+               body.at("reasoning").has("effort") && body.at("reasoning").at("effort").type != JsonVal::Null) {
+        eff = &body.at("reasoning").at("effort");
+    } else if (ctk && ctk->has("reasoning_effort") && ctk->at("reasoning_effort").type != JsonVal::Null) {
+        eff = &ctk->at("reasoning_effort");
+    }
+
+    bool eff_off = false;
+    bool eff_on = false;
+    ThinkEffort level = ThinkEffort::High;
+    if (eff) {
+        if (eff->type == JsonVal::Bool) {
+            if (eff->b) eff_on = true; else eff_off = true;
+        } else if (eff->type == JsonVal::Number) {
+            if (eff->num == 0.0) eff_off = true; else eff_on = true;
+        } else if (eff->type == JsonVal::String) {
+            std::string k = to_lower_ascii(eff->str);
+            size_t a = k.find_first_not_of(" \t\r\n"), b = k.find_last_not_of(" \t\r\n");
+            k = (a == std::string::npos) ? "" : k.substr(a, b - a + 1);
+            if (k == "off" || k == "none" || k == "false" || k == "0" || k == "disabled") eff_off = true;
+            else if (k == "minimal" || k == "low") { eff_on = true; level = ThinkEffort::Low; }
+            else if (k == "medium" || k == "high") { eff_on = true; level = ThinkEffort::High; }
+            else if (k == "xhigh" || k == "max" || k == "ultra") { eff_on = true; level = ThinkEffort::XHigh; }
+            // anything else ("auto", "default", unknown) carries no signal: the switch decides
+        }
+    }
+
+    bool have_et = false;
+    bool et = false;
+    if (body.has("enable_thinking") && body.at("enable_thinking").type == JsonVal::Bool) {
+        et = body.at("enable_thinking").b;
+        have_et = true;
+    } else if (ctk && ctk->has("enable_thinking") && ctk->at("enable_thinking").type == JsonVal::Bool) {
+        et = ctk->at("enable_thinking").b;
+        have_et = true;
+    }
+
+    bool thinking;
+    if (eff_off) thinking = false;
+    else if (have_et) thinking = et;
+    else if (eff_on) thinking = true;
+    else thinking = default_thinking;
+
+    opt.enable_thinking = thinking;
+    opt.effort = thinking ? level : ThinkEffort::Off;
+    if (ctk && ctk->has("preserve_thinking") && ctk->at("preserve_thinking").type == JsonVal::Bool) {
+        opt.preserve_thinking = ctk->at("preserve_thinking").b;
+    }
+}
+
+// Applies per-request sampling overrides. Returns false (with a client-facing reason) on values the
+// sampler could not honour, instead of silently substituting a different distribution.
+bool parse_sampling_overrides(const JsonVal& body, const xe2::SamplingParams& defaults, xe2::SamplingParams& s,
+                              std::string& err) {
+    s = defaults;
     if (body.has("temperature") && body.at("temperature").type == JsonVal::Number) {
-        s.temperature = (float)body.at("temperature").as_double(defaults.temperature);
+        double t = body.at("temperature").as_double(defaults.temperature);
+        if (!std::isfinite(t)) { err = "temperature must be a finite number"; return false; }
+        s.temperature = (float)t;
         if (s.temperature < 0.0f) s.temperature = 0.0f;
         if (s.temperature == 0.0f) {
             s.top_k = 0;
@@ -277,13 +414,18 @@ xe2::SamplingParams parse_sampling_overrides(const JsonVal& body, const xe2::Sam
         }
     }
     if (body.has("top_p") && body.at("top_p").type == JsonVal::Number) {
-        s.top_p = (float)body.at("top_p").as_double(defaults.top_p);
+        double p = body.at("top_p").as_double(defaults.top_p);
+        if (!std::isfinite(p)) { err = "top_p must be a finite number"; return false; }
+        s.top_p = (float)p;
         if (s.top_p <= 0.0f) s.top_p = 0.01f;
         if (s.top_p > 1.0f) s.top_p = 1.0f;
     }
     if (body.has("top_k") && body.at("top_k").type == JsonVal::Number) {
-        s.top_k = (int)body.at("top_k").as_int(defaults.top_k);
-        if (s.top_k < 0) s.top_k = 0;
+        int64_t k = body.at("top_k").as_int(defaults.top_k);
+        // Out-of-int values used to wrap through the (int) cast (2^32 became 0 = "disabled").
+        if (k < 0) k = 0;
+        if (k > 2147483647LL) k = 2147483647LL;
+        s.top_k = (int)k;
     }
     if (body.has("seed") && body.at("seed").type == JsonVal::Number) {
         s.seed = (uint64_t)body.at("seed").as_int((int64_t)defaults.seed);
@@ -291,7 +433,7 @@ xe2::SamplingParams parse_sampling_overrides(const JsonVal& body, const xe2::Sam
         auto now = std::chrono::high_resolution_clock::now().time_since_epoch().count();
         s.seed = (uint64_t)now ^ 0x9E3779B97F4A7C15ULL;
     }
-    return s;
+    return true;
 }
 
 std::vector<std::string> parse_stop_strings(const JsonVal& body) {
@@ -385,7 +527,7 @@ int run_openai_http_server(
     const HttpServerConfig& cfg,
     const Tokenizer& tok,
     GenerateFn generate_fn) {
-    g_stop_server = 0;
+    g_stop_server.store(0, std::memory_order_relaxed);
     ::signal(SIGPIPE, SIG_IGN);
     ::signal(SIGINT, handle_signal);
     ::signal(SIGTERM, handle_signal);
@@ -438,10 +580,11 @@ int run_openai_http_server(
             int& count;
             ~ConnGuard() {
                 ::close(fd);
-                {
-                    std::lock_guard<std::mutex> lk(mu);
-                    --count;
-                }
+                // Notify while still holding the mutex: the drain waiter must not wake, see a zero
+                // count, return and destroy the condition variable while this thread is still inside
+                // notify_all() on it.
+                std::lock_guard<std::mutex> lk(mu);
+                --count;
                 cv.notify_all();
             }
         } guard{cfd, conn_mu, drain_cv, active_conns};
@@ -457,6 +600,8 @@ int run_openai_http_server(
             int rc = read_http_request(cfd, req);
             if (rc != 0) {
                 if (rc == 413) send_http_error(cfd, 413, "Payload Too Large", "Request exceeds 16 MiB limit", cfg.cors_origin);
+                else if (rc == 408) send_http_error(cfd, 408, "Request Timeout", "Timed out while reading the request", cfg.cors_origin);
+                else if (rc == 503) send_http_error(cfd, 503, "Service Unavailable", "Server is shutting down", cfg.cors_origin);
                 else send_http_error(cfd, 400, "Bad Request", "Malformed HTTP request", cfg.cors_origin);
                 return;
             }
@@ -509,26 +654,19 @@ int run_openai_http_server(
                     if (so.has("include_usage")) include_usage = so.at("include_usage").as_bool(false);
                 }
 
-                bool enable_thinking = cfg.default_thinking;
-                if (jbody.has("enable_thinking") && jbody.at("enable_thinking").type == JsonVal::Bool) {
-                    enable_thinking = jbody.at("enable_thinking").as_bool(cfg.default_thinking);
-                } else if (jbody.has("reasoning_effort") && jbody.at("reasoning_effort").type == JsonVal::String) {
-                    const std::string& eff = jbody.at("reasoning_effort").str;
-                    if (eff == "off" || eff == "none") enable_thinking = false;
-                    else if (eff == "low" || eff == "medium" || eff == "high" || eff == "xhigh") enable_thinking = true;
-                } else if (jbody.has("chat_template_kwargs") && jbody.at("chat_template_kwargs").type == JsonVal::Object) {
-                    const auto& ctk = jbody.at("chat_template_kwargs");
-                    if (ctk.has("enable_thinking")) enable_thinking = ctk.at("enable_thinking").as_bool(cfg.default_thinking);
-                    else if (ctk.has("reasoning_effort") && ctk.at("reasoning_effort").type == JsonVal::String) {
-                        const std::string& eff = ctk.at("reasoning_effort").str;
-                        if (eff == "off" || eff == "none") enable_thinking = false;
-                        else if (eff == "low" || eff == "medium" || eff == "high" || eff == "xhigh") enable_thinking = true;
-                    }
-                }
+                ChatTemplateOptions chat_opt;
+                chat_opt.add_generation_prompt = true;
+                parse_thinking_options(jbody, cfg.default_thinking, chat_opt);
                 // P1-8: Fail closed on structured OpenAI 'tools' instead of silently dropping tool schemas
                 if (is_chat && jbody.has("tools") && jbody.at("tools").type == JsonVal::Array && !jbody.at("tools").arr.empty()) {
                     send_http_error(cfd, 400, "Bad Request",
                         "Structured OpenAI 'tools' / tool_calls are not yet supported by xe-serve; omit 'tools' or use plain chat prompts.",
+                        cfg.cors_origin);
+                    return;
+                }
+                if (is_chat && jbody.has("functions") && jbody.at("functions").type == JsonVal::Array && !jbody.at("functions").arr.empty()) {
+                    send_http_error(cfd, 400, "Bad Request",
+                        "Legacy 'functions' / 'function_call' are not supported by xe-serve; omit them or use plain chat prompts.",
                         cfg.cors_origin);
                     return;
                 }
@@ -540,17 +678,43 @@ int run_openai_http_server(
                         return;
                     }
                     std::vector<ChatMessage> msgs;
-                    for (const auto& jm : jbody.at("messages").arr) {
-                        if (jm.type != JsonVal::Object || !jm.has("role")) {
-                            send_http_error(cfd, 400, "Bad Request", "Each message must have a 'role' string", cfg.cors_origin);
+                    const auto& jmsgs = jbody.at("messages");
+                    for (size_t mi = 0; mi < jmsgs.arr.size(); ++mi) {
+                        const auto& jm = jmsgs.arr[mi];
+                        if (jm.type != JsonVal::Object || !jm.has("role") || jm.at("role").type != JsonVal::String) {
+                            send_http_error(cfd, 400, "Bad Request", "messages[" + std::to_string(mi) + "] must be an object with a string 'role'", cfg.cors_origin);
                             return;
                         }
                         ChatMessage m;
-                        m.role = jm.at("role").as_str();
-                        if (jm.has("content")) m.content = extract_message_content(jm.at("content"));
+                        m.role = jm.at("role").str;
+                        // The role name is spliced into control-token scaffolding, so only known roles
+                        // may pass: anything else could open or close turns of its own.
+                        if (!Tokenizer::is_supported_role(m.role)) {
+                            send_http_error(cfd, 400, "Bad Request",
+                                "Unsupported message role at messages[" + std::to_string(mi) + "]: expected system, user, assistant, tool or developer",
+                                cfg.cors_origin);
+                            return;
+                        }
+                        if (jm.has("content")) {
+                            std::string cerr;
+                            if (!extract_message_content(jm.at("content"), m.content, cerr)) {
+                                send_http_error(cfd, 400, "Bad Request",
+                                    "messages[" + std::to_string(mi) + "]." + cerr, cfg.cors_origin);
+                                return;
+                            }
+                        }
+                        if (m.role == "assistant") {
+                            // Prior-turn reasoning is rendered back into the template; `reasoning` wins
+                            // over the deprecated `reasoning_content` spelling.
+                            if (jm.has("reasoning") && jm.at("reasoning").type == JsonVal::String) {
+                                m.reasoning = jm.at("reasoning").str;
+                            } else if (jm.has("reasoning_content") && jm.at("reasoning_content").type == JsonVal::String) {
+                                m.reasoning = jm.at("reasoning_content").str;
+                            }
+                        }
                         msgs.push_back(std::move(m));
                     }
-                    greq.prompt_ids = tok.encode_chat(cfg.model_family, msgs, true, enable_thinking);
+                    greq.prompt_ids = tok.encode_chat(cfg.model_family, msgs, chat_opt);
                 } else {
                     if (!jbody.has("prompt") || jbody.at("prompt").type != JsonVal::String) {
                         send_http_error(cfd, 400, "Bad Request", "Missing 'prompt' string", cfg.cors_origin);
@@ -582,7 +746,11 @@ int run_openai_http_server(
                 }
                 int max_tok = (max_tok64 > (int64_t)avail) ? avail : (int)max_tok64;
                 greq.max_tokens = max_tok;
-                greq.sampling = parse_sampling_overrides(jbody, cfg.default_sampling);
+                std::string serr;
+                if (!parse_sampling_overrides(jbody, cfg.default_sampling, greq.sampling, serr)) {
+                    send_http_error(cfd, 400, "Bad Request", serr, cfg.cors_origin);
+                    return;
+                }
                 greq.stop_strings = parse_stop_strings(jbody);
                 greq.stop_on_eos = true;
 
@@ -605,16 +773,9 @@ int run_openai_http_server(
                     if (!send_str(cfd, init_chunk)) return;
                 }
 
-                bool starts_in_thinking = false;
-                if (is_chat && enable_thinking) {
-                    if (cfg.model_family == "qwen3_5" || cfg.model_family == "qwen3_5_text" || cfg.model_family == "qwen4_moe") {
-                        starts_in_thinking = true;
-                    } else if (cfg.model_family == "gemma4") {
-                        starts_in_thinking = true;
-                    } else if (cfg.model_family == "llama" || cfg.model_family == "qwen3") {
-                        starts_in_thinking = true;
-                    }
-                }
+                // Derived from the code that actually builds the prompt (not a hardcoded family list):
+                // true only when the generation prompt leaves an open reasoning block.
+                const bool starts_in_thinking = is_chat && tok.chat_prompt_opens_thinking(cfg.model_family, chat_opt);
 
                 Tokenizer::StreamDecoder sdec(tok, /*skip_special=*/false);
                 Tokenizer::ReasoningSplitter rsplit(cfg.model_family, starts_in_thinking);
@@ -688,11 +849,13 @@ int run_openai_http_server(
                     }
                     return false;
                 };
+                // Backends poll this while a slot is queued or prefilling (before any token exists).
+                greq.abort_probe = [&]() { return stop_requested() || peer_disconnected(); };
 
                 GenerateStats stats;
                 try {
                     stats = generate_fn(greq, [&](int32_t tid) -> bool {
-                        if (g_stop_server) return false;
+                        if (stop_requested()) return false;
                         if ((++cb_tok_count & 3) == 0 && peer_disconnected()) return false;
                         std::string raw_tok = tok.decode_token_raw(tid, /*skip_special=*/false);
                         if (tok.is_special_token(tid) && !is_reasoning_tag_token(raw_tok)) {
@@ -812,7 +975,7 @@ int run_openai_http_server(
         }
     };
 
-    while (!g_stop_server) {
+    while (!stop_requested()) {
         pollfd pfd{srv_fd, POLLIN, 0};
         int pr = ::poll(&pfd, 1, 200);
         if (pr <= 0) continue;
@@ -820,6 +983,10 @@ int run_openai_http_server(
         socklen_t clen = sizeof(caddr);
         int cfd = ::accept(srv_fd, (sockaddr*)&caddr, &clen);
         if (cfd < 0) continue;
+        if (stop_requested()) {
+            ::close(cfd);
+            continue;
+        }
 
         {
             std::lock_guard<std::mutex> lk(conn_mu);
@@ -831,7 +998,17 @@ int run_openai_http_server(
             }
             ++active_conns;
         }
-        std::thread(handle_client, cfd).detach();
+        // The count is raised before the thread exists: a failed spawn must undo it here, or the
+        // drain below waits forever for a connection that never runs.
+        try {
+            std::thread(handle_client, cfd).detach();
+        } catch (...) {
+            try { send_http_error(cfd, 503, "Service Unavailable", "Server is busy", cfg.cors_origin); } catch (...) {}
+            ::close(cfd);
+            std::lock_guard<std::mutex> lk(conn_mu);
+            --active_conns;
+            drain_cv.notify_all();
+        }
     }
 
     ::close(srv_fd);

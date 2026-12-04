@@ -9,11 +9,22 @@
 struct ChatMessage {
     std::string role;
     std::string content;
+    std::string reasoning; // assistant turns only: rendered inside the template's reasoning block
 };
 
 struct ReasoningDelta {
     std::string reasoning;
     std::string content;
+};
+
+// Thinking-effort levels the chat templates can express (Qwen4: "Reasoning effort is set to <x>.").
+enum class ThinkEffort { Off = 0, Low = 1, High = 2, XHigh = 3 };
+
+struct ChatTemplateOptions {
+    bool add_generation_prompt = true;
+    bool enable_thinking = true;
+    ThinkEffort effort = ThinkEffort::High; // only meaningful while enable_thinking is true
+    bool preserve_thinking = true;          // Qwen4: keep the reasoning of every assistant turn
 };
 
 class Tokenizer {
@@ -30,12 +41,24 @@ public:
     size_t vocab_size() const { return id_to_token_.size(); }
     Mode mode() const { return mode_; }
 
+    // Message roles a request may carry. Anything else is refused by the HTTP layer before it can
+    // reach a template: the role name is spliced into control-token scaffolding.
+    static bool is_supported_role(const std::string& role);
+
     std::vector<int32_t> encode(const std::string& text, bool add_bos = false, bool allow_special = true) const;
     std::vector<int32_t> encode_chat(
         const std::string& model_family,
         const std::vector<ChatMessage>& messages,
-        bool add_generation_prompt = true,
-        bool enable_thinking = true) const;
+        const ChatTemplateOptions& opt) const;
+    // Legacy convenience overload: thinking on at the default (high) effort, or off.
+    std::vector<int32_t> encode_chat(
+        const std::string& model_family,
+        const std::vector<ChatMessage>& messages,
+        bool add_generation_prompt,
+        bool enable_thinking) const;
+    // True when the generation prompt leaves the assistant INSIDE an open reasoning block, so the
+    // generated text starts as reasoning. Single source of truth for the HTTP reasoning splitter.
+    bool chat_prompt_opens_thinking(const std::string& model_family, const ChatTemplateOptions& opt) const;
     std::string decode(const std::vector<int32_t>& ids, bool skip_special = true) const;
     std::string decode_token_raw(int32_t id, bool skip_special = false) const;
     bool is_special_token(int32_t id) const;
@@ -47,6 +70,10 @@ public:
         const std::vector<ChatMessage>& messages,
         bool add_generation_prompt = true,
         bool enable_thinking = true) const;
+    std::string apply_chat_template(
+        const std::string& model_family,
+        const std::vector<ChatMessage>& messages,
+        const ChatTemplateOptions& opt) const;
 
     // Stateful UTF-8 streaming decoder (buffers incomplete multi-byte UTF-8 across tokens)
     class StreamDecoder {
@@ -99,6 +126,16 @@ private:
     std::unordered_set<int32_t> special_ids_;
     std::vector<AddedToken> added_tokens_;
     std::array<std::vector<size_t>, 256> added_by_first_byte_;
+
+    // One piece of a rendered chat prompt. `scaffold` text is template-owned and may contain
+    // control tokens; request text (message content / reasoning) is encoded with special tokens
+    // disabled so chat markup typed by a user can never become a control token.
+    struct ChatSpan {
+        std::string text;
+        bool scaffold;
+    };
+    void build_chat_spans(const std::string& model_family, const std::vector<ChatMessage>& messages,
+                          const ChatTemplateOptions& opt, std::vector<ChatSpan>& spans) const;
 
     // GPT-2 ByteLevel tables
     std::array<std::string, 256> byte_to_utf8_;

@@ -4,10 +4,10 @@ set -euo pipefail
 # xe-serve installer — zero Python runtime required, zero Docker, zero PyTorch.
 # Checks toolchain + Intel Level Zero + GPU permissions, prepares Xe2 kernels
 # (reusing complete local kernels, building with ocloc+python3, or downloading
-# the SHA-256-verified v0.3.1 kernel pack), builds Release binary, and checks GPUs.
+# the SHA-256-verified v0.3.2 kernel pack), builds Release binary, and checks GPUs.
 
-XE_SERVE_VERSION="v0.3.1"
-KERNELS_SHA256="05b1e496f845b87b4e1616ff376eb748eefaf5cf9a7dbd42534ef16b3af58e06"
+XE_SERVE_VERSION="v0.3.2"
+KERNELS_SHA256="dd135d69c22fd82d215c10ac24af3e6f99a6f8b803169f16b6bab94c8424db6b"
 INSTALL_BIN=0
 
 for arg in "$@"; do
@@ -59,7 +59,7 @@ fi
 
 echo "==> Checking Xe2 kernel binaries (AOT bmg_g21 + bmg_g31 + portable SPIR-V)..."
 need_kernels=0
-for stem in xe2_ops inkling2_ops qwen3_gdn qwen3_dflash2 inkling2_dspark xebit3_kernels xebit3_kernels_decode128 hf_int4_kernels hf_int4_kernels_decode128 qwen4_ops qwen4_ops_decode128 qwen4_moe_kernels qwen4_moe_kernels_decode128; do
+for stem in xe2_ops inkling2_ops qwen3_gdn qwen3_dflash2 qwen4_dflash2 inkling2_dspark xebit3_kernels xebit3_kernels_decode128 hf_int4_kernels hf_int4_kernels_decode128 qwen4_ops qwen4_ops_decode128 qwen4_moe_kernels qwen4_moe_kernels_decode128; do
   if [ ! -f "kernels/${stem}.spv" ] || [ ! -f "kernels/${stem}_bmg_g21.bin" ] || [ ! -f "kernels/${stem}_bmg_g31.bin" ]; then
     need_kernels=1
     break

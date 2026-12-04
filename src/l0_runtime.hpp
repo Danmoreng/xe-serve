@@ -39,6 +39,15 @@ public:
     uint64_t max_alloc_bytes_ = 0;
     uint64_t alloc_device_bytes_ = 0;
 
+    // Compression policy for device buffers that a peer GPU writes (TP all-reduce / all-gather targets).
+    // Compute-runtime 26.35+ on kernel 7.2.7+ may compress Xe2 device memory; residency made with
+    // zeContextMakeMemoryResident never decompresses, so peer stores can read back wrong.
+    // XE_UNCOMPRESSED=peer (default) hints UNCOMPRESSED on peer-written buffers, all = every device
+    // buffer, none = driver default.
+    enum class UncompressedPolicy { Peer, All, None };
+    UncompressedPolicy uncompressed_policy_ = UncompressedPolicy::Peer;
+    bool has_compression_hints_ext_ = false;
+
     std::vector<ze_module_handle_t> modules_;
     std::unordered_map<std::string, ze_kernel_handle_t> kernels_;
     std::unordered_map<ze_kernel_handle_t, std::string> kernel_names_;
@@ -76,6 +85,7 @@ public:
     ze_kernel_handle_t get_kernel(ze_module_handle_t mod, const std::string& name);
 
     void* alloc_device(size_t bytes, size_t align = 64);
+    void* alloc_device_peer(size_t bytes, size_t align = 64); // peer-written: UNCOMPRESSED unless XE_UNCOMPRESSED=none
     void* alloc_host(size_t bytes, size_t align = 64);
 
     void h2d(void* dst_dev, const void* src_host, size_t bytes);
@@ -120,6 +130,9 @@ public:
         ze_check(zeCommandListAppendLaunchKernel(active_cl_, k, &gc, sig_ev, 0, nullptr),
                  "zeCommandListAppendLaunchKernel");
     }
+
+private:
+    void* alloc_device_impl(size_t bytes, size_t align, bool uncompressed);
 };
 
 } // namespace xe2

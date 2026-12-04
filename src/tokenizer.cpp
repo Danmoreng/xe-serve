@@ -501,6 +501,30 @@ std::vector<std::string> pretokenize_o200k(const std::string& s) {
     return out;
 }
 
+// Python str.strip() semantics (the reference templates trim with it): Unicode whitespace, not just ASCII.
+inline bool is_py_space(uint32_t cp) {
+    return (cp >= 0x09 && cp <= 0x0D) || (cp >= 0x1C && cp <= 0x20) || cp == 0x85 || cp == 0xA0 ||
+           cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200A) || cp == 0x2028 || cp == 0x2029 ||
+           cp == 0x202F || cp == 0x205F || cp == 0x3000;
+}
+
+inline std::string py_strip(const std::string& s) {
+    size_t i = 0, end = 0, k = 0;
+    while (k < s.size()) {
+        size_t j = k;
+        uint32_t cp = utf8_next(s, j);
+        if (!is_py_space(cp)) end = j;
+        k = j;
+    }
+    while (i < end) {
+        size_t j = i;
+        uint32_t cp = utf8_next(s, j);
+        if (!is_py_space(cp)) break;
+        i = j;
+    }
+    return s.substr(i, end - i);
+}
+
 } // namespace
 
 void Tokenizer::init_byte_level_tables() {
@@ -1010,107 +1034,136 @@ std::string Tokenizer::StreamDecoder::finish() {
     return std::string("\xEF\xBF\xBD", 3);
 }
 
-std::string Tokenizer::apply_chat_template(
-    const std::string& model_family,
-    const std::vector<ChatMessage>& messages,
-    bool add_generation_prompt,
-    bool enable_thinking) const {
-    std::string out;
+// Fixed first system sentence of the Qwen3.5 / Qwen3-Next template while thinking is enabled.
+static const char* kQwen35XHighSentence =
+    "Reasoning effort is set to xhigh. Please think carefully through the task, "
+    "validate key assumptions, consider plausible alternatives, and prioritize "
+    "correctness, consistency, and clarity in the final answer.";
+
+bool Tokenizer::is_supported_role(const std::string& role) {
+    return role == "system" || role == "user" || role == "assistant" || role == "tool" || role == "developer";
+}
+
+void Tokenizer::build_chat_spans(const std::string& model_family, const std::vector<ChatMessage>& messages,
+                                 const ChatTemplateOptions& opt, std::vector<ChatSpan>& spans) const {
+    const bool thinking = opt.enable_thinking && opt.effort != ThinkEffort::Off;
+    const bool add_gen = opt.add_generation_prompt;
+    spans.clear();
+    // sp(): template-owned text, control tokens allowed. dt(): request text, control tokens disabled.
+    auto sp = [&](std::string s) { if (!s.empty()) spans.push_back({std::move(s), true}); };
+    auto dt = [&](const std::string& s) { if (!s.empty()) spans.push_back({s, false}); };
 
     if (model_family == "inkling2_loop" || model_family == "inkling2") {
-        bool has_sys = false;
         for (const auto& m : messages) {
             if (m.role == "system") {
-                has_sys = true;
-                out += "<|message_system|><|content_text|>" + m.content + "<|end_message|>";
+                sp("<|message_system|><|content_text|>");
+                dt(m.content);
+                sp("<|end_message|>");
             }
         }
-        (void)has_sys;
-        out += "<|message_system|><|content_text|>Thinking effort level: ";
-        out += enable_thinking ? "0.9" : "0.0";
-        out += "<|end_message|>";
+        sp(std::string("<|message_system|><|content_text|>Thinking effort level: ") + (thinking ? "0.9" : "0.0") +
+           "<|end_message|>");
         for (const auto& m : messages) {
             if (m.role == "system") continue;
             if (m.role == "user") {
-                out += "<|message_user|><|content_text|>" + m.content + "<|end_message|>";
+                sp("<|message_user|><|content_text|>");
+                dt(m.content);
+                sp("<|end_message|>");
             } else if (m.role == "assistant") {
-                out += "<|message_model|><|content_text|>" + m.content + "<|end_message|>";
+                sp("<|message_model|><|content_text|>");
+                dt(m.content);
+                sp("<|end_message|>");
             }
         }
-        return out;
+        return;
     }
 
     if (model_family == "gemma4") {
-        out += "<bos>";
+        sp("<bos>");
         for (const auto& m : messages) {
             std::string role = (m.role == "assistant") ? "model" : m.role;
-            out += "<|turn>" + role + "\n" + m.content + "<turn|>\n";
+            sp("<|turn>" + role + "\n");
+            dt(m.content);
+            sp("<turn|>\n");
         }
-        if (add_generation_prompt) {
-            out += "<|turn>model\n";
-            if (enable_thinking) {
-                out += "<|channel>thought\n";
-            } else {
-                out += "<|channel>thought\n<channel|>";
-            }
+        if (add_gen) {
+            sp("<|turn>model\n");
+            sp(thinking ? "<|channel>thought\n" : "<|channel>thought\n<channel|>");
         }
-        return out;
+        return;
     }
 
     if (model_family == "qwen4_moe" || model_family == "qwen4_moe_text" || model_family == "qwen4") {
         // Matches Qwen/Qwen4-35B-A3B encoding_qwen4.py (no trailing newline after <think>/<think></think>)
-        out += "<|im_start|>system\n";
-        out += enable_thinking ? "Reasoning effort is set to high." : "Reasoning effort is set to off.";
-        out += "<|im_end|>\n";
-        for (const auto& m : messages) {
-            if (m.role == "assistant") {
-                size_t a = m.content.find_first_not_of(" \t\r\n\f\v");
-                size_t b = m.content.find_last_not_of(" \t\r\n\f\v");
-                std::string trimmed = (a == std::string::npos) ? "" : m.content.substr(a, b - a + 1);
-                out += "<|im_start|>assistant\n<think></think>" + trimmed + "<|im_end|>\n";
-            } else {
-                out += "<|im_start|>" + m.role + "\n" + m.content + "<|im_end|>\n";
+        const char* effort_word = !thinking ? "off"
+                               : (opt.effort == ThinkEffort::Low)   ? "low"
+                               : (opt.effort == ThinkEffort::XHigh) ? "xhigh"
+                                                                    : "high";
+        sp("<|im_start|>system\n");
+        dt(std::string("Reasoning effort is set to ") + effort_word + ".");
+        sp("<|im_end|>\n");
+        int last_user = -1;
+        if (!opt.preserve_thinking) {
+            for (size_t i = 0; i < messages.size(); ++i) {
+                if (messages[i].role == "user") last_user = (int)i;
             }
         }
-        if (add_generation_prompt) {
-            out += "<|im_start|>assistant\n<think>";
-            if (!enable_thinking) out += "</think>";
+        for (size_t i = 0; i < messages.size(); ++i) {
+            const auto& m = messages[i];
+            if (m.role == "assistant") {
+                // Assistant turn is "<think>{reasoning}</think>{content}"; prior-turn reasoning is
+                // dropped only with preserve_thinking=false (kept from the last user turn on).
+                sp("<|im_start|>assistant\n<think>");
+                if (opt.preserve_thinking || (int)i >= last_user) dt(py_strip(m.reasoning));
+                sp("</think>");
+                dt(py_strip(m.content));
+            } else {
+                std::string role = (m.role == "developer") ? "system" : m.role;
+                sp("<|im_start|>" + role + "\n");
+                dt(m.content);
+            }
+            sp("<|im_end|>\n");
         }
-        return out;
+        if (add_gen) {
+            sp("<|im_start|>assistant\n<think>");
+            if (!thinking) sp("</think>");
+        }
+        return;
     }
 
     if (model_family == "qwen3_5" || model_family == "qwen3_5_text" || model_family == "qwen3_next") {
-        std::string sys_text;
-        if (enable_thinking) {
-            sys_text =
-                "Reasoning effort is set to xhigh. Please think carefully through the task, "
-                "validate key assumptions, consider plausible alternatives, and prioritize "
-                "correctness, consistency, and clarity in the final answer.";
-        }
-        std::string user_sys;
+        std::vector<const ChatMessage*> sys;
         for (const auto& m : messages) {
-            if (m.role == "system") {
-                if (!user_sys.empty()) user_sys += "\n\n";
-                user_sys += m.content;
+            if (m.role == "system") sys.push_back(&m);
+        }
+        bool any_sys_text = false;
+        for (const auto* m : sys) any_sys_text = any_sys_text || !m->content.empty();
+        const bool fixed = thinking;
+        if (fixed || any_sys_text) {
+            sp("<|im_start|>system\n");
+            if (fixed) sp(kQwen35XHighSentence);
+            // The sentence and the joined system contents each get their own "\n\n", but no
+            // separator is added while the text joined so far is still empty.
+            if (fixed && any_sys_text) sp("\n\n");
+            bool joined_nonempty = false;
+            for (const auto* m : sys) {
+                if (joined_nonempty) sp("\n\n");
+                dt(m->content);
+                joined_nonempty = joined_nonempty || !m->content.empty();
             }
-        }
-        if (!user_sys.empty()) {
-            if (!sys_text.empty()) sys_text += "\n\n";
-            sys_text += user_sys;
-        }
-        if (!sys_text.empty()) {
-            out += "<|im_start|>system\n" + sys_text + "<|im_end|>\n";
+            sp("<|im_end|>\n");
         }
         for (const auto& m : messages) {
             if (m.role == "system") continue;
-            out += "<|im_start|>" + m.role + "\n" + m.content + "<|im_end|>\n";
+            sp("<|im_start|>" + m.role + "\n");
+            dt(m.content);
+            sp("<|im_end|>\n");
         }
-        if (add_generation_prompt) {
-            out += "<|im_start|>assistant\n";
-            if (enable_thinking) out += "<think>\n";
-            else out += "<think>\n\n</think>\n\n";
+        if (add_gen) {
+            sp("<|im_start|>assistant\n");
+            sp(thinking ? "<think>\n" : "<think>\n\n</think>\n\n");
         }
-        return out;
+        return;
     }
 
     // Generic Llama / Qwen2 / Qwen3 / Nanbeige / Mistral
@@ -1118,35 +1171,75 @@ std::string Tokenizer::apply_chat_template(
         bool has_sys = false;
         for (const auto& m : messages) if (m.role == "system") has_sys = true;
         if (!has_sys && token_to_id("直聘") >= 0) {
-            out += "<|im_start|>system\n你是南北阁，一款由BOSS直聘自主研发并训练的专业大语言模型。<|im_end|>\n";
+            sp("<|im_start|>system\n你是南北阁，一款由BOSS直聘自主研发并训练的专业大语言模型。<|im_end|>\n");
         }
         for (const auto& m : messages) {
-            out += "<|im_start|>" + m.role + "\n" + m.content + "<|im_end|>\n";
+            sp("<|im_start|>" + m.role + "\n");
+            dt(m.content);
+            sp("<|im_end|>\n");
         }
-        if (add_generation_prompt) {
-            out += "<|im_start|>assistant\n";
+        if (add_gen) {
+            sp("<|im_start|>assistant\n");
             if (token_to_id("<think>") >= 0) {
-                if (enable_thinking) out += "<think>\n";
-                else if (model_family == "qwen3") out += "<think>\n\n</think>\n\n";
+                if (thinking) sp("<think>\n");
+                else if (model_family == "qwen3") sp("<think>\n\n</think>\n\n");
             }
         }
-        return out;
+        return;
     }
 
     if (token_to_id("<|start_header_id|>") >= 0) {
-        out += "<|begin_of_text|>";
+        sp("<|begin_of_text|>");
         for (const auto& m : messages) {
-            out += "<|start_header_id|>" + m.role + "<|end_header_id|>\n\n" + m.content + "<|eot_id|>";
+            sp("<|start_header_id|>" + m.role + "<|end_header_id|>\n\n");
+            dt(m.content);
+            sp("<|eot_id|>");
         }
-        if (add_generation_prompt) out += "<|start_header_id|>assistant<|end_header_id|>\n\n";
-        return out;
+        if (add_gen) sp("<|start_header_id|>assistant<|end_header_id|>\n\n");
+        return;
     }
 
-    // Plain fallback
+    // Plain fallback: no control tokens in the template, so role and content share one data span
+    // (identical tokenization to the old flat render, control tokens still disabled).
     for (const auto& m : messages) {
-        out += m.role + ": " + m.content + "\n";
+        dt(m.role + ": " + m.content);
+        sp("\n");
     }
-    if (add_generation_prompt) out += "assistant: ";
+    if (add_gen) sp("assistant: ");
+}
+
+bool Tokenizer::chat_prompt_opens_thinking(const std::string& model_family, const ChatTemplateOptions& opt) const {
+    const bool thinking = opt.enable_thinking && opt.effort != ThinkEffort::Off;
+    if (!thinking || !opt.add_generation_prompt) return false;
+    if (model_family == "inkling2_loop" || model_family == "inkling2") return false;
+    if (model_family == "gemma4") return true;
+    if (model_family == "qwen4_moe" || model_family == "qwen4_moe_text" || model_family == "qwen4") return true;
+    if (model_family == "qwen3_5" || model_family == "qwen3_5_text" || model_family == "qwen3_next") return true;
+    // Generic ChatML branch only opens a reasoning block when the tokenizer actually has <think>.
+    if (token_to_id("<|im_start|>") >= 0) return token_to_id("<think>") >= 0;
+    return false;
+}
+
+std::string Tokenizer::apply_chat_template(
+    const std::string& model_family,
+    const std::vector<ChatMessage>& messages,
+    bool add_generation_prompt,
+    bool enable_thinking) const {
+    ChatTemplateOptions opt;
+    opt.add_generation_prompt = add_generation_prompt;
+    opt.enable_thinking = enable_thinking;
+    opt.effort = enable_thinking ? ThinkEffort::High : ThinkEffort::Off;
+    return apply_chat_template(model_family, messages, opt);
+}
+
+std::string Tokenizer::apply_chat_template(
+    const std::string& model_family,
+    const std::vector<ChatMessage>& messages,
+    const ChatTemplateOptions& opt) const {
+    std::vector<ChatSpan> spans;
+    build_chat_spans(model_family, messages, opt, spans);
+    std::string out;
+    for (const auto& s : spans) out += s.text;
     return out;
 }
 
@@ -1155,45 +1248,27 @@ std::vector<int32_t> Tokenizer::encode_chat(
     const std::vector<ChatMessage>& messages,
     bool add_generation_prompt,
     bool enable_thinking) const {
-    if (model_family == "qwen4_moe" || model_family == "qwen4_moe_text" || model_family == "qwen4") {
-        // Exact segment-wise anti-injection encoding matching encoding_qwen4.py:
-        // scaffolding uses allow_special=true, message content uses allow_special=false.
-        std::vector<int32_t> out;
-        auto push_sp = [&](const std::string& s) {
-            auto v = encode(s, /*add_bos=*/false, /*allow_special=*/true);
-            out.insert(out.end(), v.begin(), v.end());
-        };
-        auto push_dt = [&](const std::string& s) {
-            if (s.empty()) return;
-            auto v = encode(s, /*add_bos=*/false, /*allow_special=*/false);
-            out.insert(out.end(), v.begin(), v.end());
-        };
-        push_sp("<|im_start|>system\n");
-        push_dt(enable_thinking ? "Reasoning effort is set to high." : "Reasoning effort is set to off.");
-        push_sp("<|im_end|>\n");
-        for (const auto& m : messages) {
-            push_sp("<|im_start|>" + m.role + "\n");
-            if (m.role == "assistant") {
-                size_t a = m.content.find_first_not_of(" \t\r\n\f\v");
-                size_t b = m.content.find_last_not_of(" \t\r\n\f\v");
-                std::string trimmed = (a == std::string::npos) ? "" : m.content.substr(a, b - a + 1);
-                push_sp("<think>");
-                push_sp("</think>");
-                push_dt(trimmed);
-            } else {
-                push_dt(m.content);
-            }
-            push_sp("<|im_end|>\n");
-        }
-        if (add_generation_prompt) {
-            push_sp("<|im_start|>assistant\n");
-            push_sp("<think>");
-            if (!enable_thinking) push_sp("</think>");
-        }
-        return out;
+    ChatTemplateOptions opt;
+    opt.add_generation_prompt = add_generation_prompt;
+    opt.enable_thinking = enable_thinking;
+    opt.effort = enable_thinking ? ThinkEffort::High : ThinkEffort::Off;
+    return encode_chat(model_family, messages, opt);
+}
+
+std::vector<int32_t> Tokenizer::encode_chat(
+    const std::string& model_family,
+    const std::vector<ChatMessage>& messages,
+    const ChatTemplateOptions& opt) const {
+    // Span-wise anti-injection encoding for every family: template scaffolding may use control
+    // tokens, request text (content and reasoning) is always encoded as plain text.
+    std::vector<ChatSpan> spans;
+    build_chat_spans(model_family, messages, opt, spans);
+    std::vector<int32_t> out;
+    for (const auto& s : spans) {
+        auto v = encode(s.text, /*add_bos=*/false, /*allow_special=*/s.scaffold);
+        out.insert(out.end(), v.begin(), v.end());
     }
-    std::string rendered = apply_chat_template(model_family, messages, add_generation_prompt, enable_thinking);
-    return encode(rendered, /*add_bos=*/false, /*allow_special=*/true);
+    return out;
 }
 
 Tokenizer::ReasoningSplitter::ReasoningSplitter(const std::string& model_family, bool starts_in_thinking)

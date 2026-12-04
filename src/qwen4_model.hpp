@@ -78,6 +78,10 @@ struct Q4Linear {
     int N = 0;
 };
 
+// Row-wise symmetric INT8 of BF16 rows [N, K] (host), packed VNNI [N/16, K/32, 8, 16] for the
+// i8 DPAS kernels: bits = 8, q_pack = VNNI weights, d_row = per-row FP32 scale. N % 16 == 0, K % 32 == 0.
+Q4Linear upload_bf16_rows_as_int8_vnni(L0Runtime& l0, const uint16_t* rows, int N, int K);
+
 struct Q4MoE {
     int bits = 4;             // 4 = XeBit4, 3 = XeBit3
     void* q_pack = nullptr;
@@ -162,9 +166,11 @@ struct Q4SlotState {
 };
 
 class Qwen4TPGroup;
+class Qwen4DFlash2Drafter;
 
 class Qwen4Engine {
     friend class Qwen4TPGroup;
+    friend class Qwen4DFlash2Drafter;
 public:
     L0Runtime& l0_;
     Qwen4Config cfg_;
@@ -238,13 +244,20 @@ public:
     ze_kernel_handle_t k_moe_x4_dn_red_       = nullptr;
     ze_kernel_handle_t k_moe_x4_gu_sh_    = nullptr;
     ze_kernel_handle_t k_moe_x4_dn_sh_    = nullptr;
+    ze_kernel_handle_t k_moe_group_m8_    = nullptr;
+    ze_kernel_handle_t k_moe_x4_gu_grp_   = nullptr;
+    ze_kernel_handle_t k_moe_x4_dn_grp_   = nullptr;
+    bool moe_grp_verify_ = true;  // XE_MOE_GRP_VERIFY=0: M = 2..8 steps keep the per-pair _sh kernels
     ze_kernel_handle_t k_moe_x3_gu_prerot_    = nullptr;
     ze_kernel_handle_t k_moe_x3_dn_red_       = nullptr;
-    ze_kernel_handle_t k_x4_dec_prerot_[5]    = {};
-    ze_kernel_handle_t k_x4_dec_prerot_s16_[5] = {};
-    ze_kernel_handle_t k_x4_dec_prerot_s8_[5]  = {};
-    ze_kernel_handle_t k_bf16_gemv_s8_[5]      = {};
-    ze_kernel_handle_t k_bf16_gemv_s16_[5]     = {};
+    ze_kernel_handle_t k_x4_dec_prerot_[9]    = {};
+    ze_kernel_handle_t k_x4_dec_prerot_s16_[9] = {};
+    ze_kernel_handle_t k_x4_dec_prerot_s8_[9]  = {};
+    ze_kernel_handle_t k_bf16_gemv_s8_[9]      = {};
+    ze_kernel_handle_t k_bf16_gemv_s16_[9]     = {};
+    // Largest M routed through the per-row M-invariant decode kernels above (and the serial GDN step).
+    // 8 (default): M=1..8 verify rows are bit-identical to M=1 serial steps. XE_VERIFY_MINV=0 -> 4 (v0.3.1 routing).
+    int minv_m_max_ = 8;
     ze_kernel_handle_t k_moe_w4a8_tile64_     = nullptr;
     ze_kernel_handle_t k_moe_w3a8_tile64_     = nullptr;
     ze_kernel_handle_t k_moe_gather_i8_       = nullptr;
@@ -300,6 +313,8 @@ public:
     ze_kernel_handle_t k_argmax_s2_ = nullptr;
     ze_kernel_handle_t k_topk_s1_ = nullptr;
     ze_kernel_handle_t k_topk_s2_ = nullptr;
+    ze_kernel_handle_t k_topk64_s1_ = nullptr;
+    ze_kernel_handle_t k_topk64_s2_ = nullptr;
 
     // Dense XeBit4 / XeBit3 kernels
     ze_kernel_handle_t k_dec128_[9]{};
@@ -450,6 +465,7 @@ public:
     void* d_moe_counts_ = nullptr;  // [257] I32
     void* d_moe_perm_ = nullptr;    // [M*8] I32
     void* d_moe_tiles_ = nullptr;   // [max_tiles*3] I32
+    void* d_moe_grp_ = nullptr;     // [3 * 64] I32 unique-expert groups (qwen4_moe_group_m8)
     void* d_moe_ntiles_ = nullptr;  // [16] I32
     void* d_moe_xi8_ = nullptr;     // [M*8, 2048] I8
     void* d_moe_sx_ = nullptr;      // [M*8] FP32
@@ -482,8 +498,9 @@ public:
     bool      profile_enabled_ = false;
 
     // Recorded Level-Zero graphs (6 depth buckets: <128, <2051 dense; <8K, <32K, <64K, >=64K sparse)
-    ze_command_list_handle_t graph_m1_[8][6]{};
-    ze_command_list_handle_t graph_verify_[8][9][6]{};
+    // [slot][M][bucket][compute_topk]: greedy steps replay a graph without the top-64 pass.
+    ze_command_list_handle_t graph_m1_[8][6][2]{};
+    ze_command_list_handle_t graph_verify_[8][9][6][2]{};
     ze_command_list_handle_t graph_commit_[8][9]{};
     ze_command_list_handle_t graph_mtp1_[6]{};
     ze_command_list_handle_t graph_mtp0_[9][6] = {};
@@ -524,9 +541,11 @@ public:
 
     // Forward a batch of M tokens starting at positions[0] (must be contiguous!).
     // Updates token_history_ automatically when !is_verify; for verify, caller commits via commit_accepted().
+    // compute_topk=false skips the GPU top-64 (greedy callers); read_topk_logits then recomputes it.
     void forward_batch(const int* tok_ids, const int* positions, int M,
                        int* out_next_tokens, bool compute_lm_head = true,
-                       float* dump_last_logits = nullptr, bool is_verify = false);
+                       float* dump_last_logits = nullptr, bool is_verify = false,
+                       bool compute_topk = true);
 
     // Commit n_commit accepted tokens (1 <= n_commit <= M_verify) onto GDN S_state, GDN conv_ring, PLE ring, and token_history_!
     void commit_verify(const int* tok_ids, int pos0, int n_commit);
@@ -541,6 +560,16 @@ public:
         l0_.d2h(dst, d_logits_, (size_t)rows * cfg_.vocab_size * sizeof(float));
         l0_.sync();
     }
+    // Full-vocab FP32 logits of ONE row of the most recent LM-head result (row < M), without copying
+    // the other rows. Rows are vocab_local_-strided, exactly as topk_f32_stage1 indexes them.
+    void read_logits_row(int row, float* dst);
+
+    // DFlash-2 drafter context (TP rank 0): after the attention HC of layer L+1, copy the HC-mixed rows
+    // d_mixed_ [M, H] into tap slot j of dflash_taps_ [n_taps][max_batch_][H] BF16 for target layer
+    // target_layer_ids[j] (feat_tap=1). Must run before the first forward so every recorded graph copies taps.
+    void enable_dflash_taps(const std::vector<int>& target_layer_ids);
+    void* dflash_taps_ = nullptr;
+    std::vector<int> dflash_tap_slot_; // [num_layers]: slot copied after layer l's attention HC, -1 = none
 
 private:
     void load_kernels(const std::string& kernel_dir);
@@ -569,11 +598,11 @@ private:
     }
     void launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M, int bucket);
     void enqueue_lm_head(void* h_final, int M, bool use_shadow_draft, bool compute_topk);
-    void enqueue_step_body(int M, int bucket, bool compute_lm_head, bool is_verify);
+    void enqueue_step_body(int M, int bucket, bool compute_lm_head, bool is_verify, bool compute_topk);
     void enqueue_commit_body(int n_commit);
     void enqueue_mtp_body(int M, int bucket, bool from_target_h, bool compute_lm_head, bool compute_topk);
-    ze_command_list_handle_t get_or_record_m1_graph(int bucket);
-    ze_command_list_handle_t get_or_record_verify_graph(int M, int bucket);
+    ze_command_list_handle_t get_or_record_m1_graph(int bucket, bool compute_topk);
+    ze_command_list_handle_t get_or_record_verify_graph(int M, int bucket, bool compute_topk);
     ze_command_list_handle_t get_or_record_commit_graph(int n_commit);
     ze_command_list_handle_t get_or_record_mtp1_graph(int bucket);
     ze_command_list_handle_t get_or_record_mtp0_graph(int M, int bucket);
@@ -616,13 +645,15 @@ public:
                              int* out_next_tokens, bool compute_topk = true);
     void forward_batch(const int* tok_ids, const int* positions, int M,
                        int* out_next_tokens, bool compute_lm_head = true,
-                       float* dump_last_logits = nullptr, bool is_verify = false);
+                       float* dump_last_logits = nullptr, bool is_verify = false,
+                       bool compute_topk = true);
     void commit_verify(const int* tok_ids, int pos0, int n_commit);
     void mtp_forward(const int* tok_ids, const int* positions, int M,
                      bool from_target_h, int* out_next_token,
                      bool compute_lm_head = true, bool compute_topk = true);
     void read_topk_logits(int M, int K, float* out_vals, int* out_idxs);
     void read_all_logits(float* dst, int rows);
+    void read_logits_row(int row, float* dst);
 };
 
 } // namespace xe2

@@ -1302,6 +1302,15 @@ DEFINE_Q4_BF16_GEMV_FAST(qwen4_bf16_gemv_s16_m1, 1, 16)
 DEFINE_Q4_BF16_GEMV_FAST(qwen4_bf16_gemv_s16_m2, 2, 16)
 DEFINE_Q4_BF16_GEMV_FAST(qwen4_bf16_gemv_s16_m3, 3, 16)
 DEFINE_Q4_BF16_GEMV_FAST(qwen4_bf16_gemv_s16_m4, 4, 16)
+// M=5..8: same per-row K order as m1..m4, so M<=8 verify rows equal M=1 decode bit for bit.
+DEFINE_Q4_BF16_GEMV_FAST(qwen4_bf16_gemv_s8_m5, 5, 8)
+DEFINE_Q4_BF16_GEMV_FAST(qwen4_bf16_gemv_s8_m6, 6, 8)
+DEFINE_Q4_BF16_GEMV_FAST(qwen4_bf16_gemv_s8_m7, 7, 8)
+DEFINE_Q4_BF16_GEMV_FAST(qwen4_bf16_gemv_s8_m8, 8, 8)
+DEFINE_Q4_BF16_GEMV_FAST(qwen4_bf16_gemv_s16_m5, 5, 16)
+DEFINE_Q4_BF16_GEMV_FAST(qwen4_bf16_gemv_s16_m6, 6, 16)
+DEFINE_Q4_BF16_GEMV_FAST(qwen4_bf16_gemv_s16_m7, 7, 16)
+DEFINE_Q4_BF16_GEMV_FAST(qwen4_bf16_gemv_s16_m8, 8, 16)
 
 // 11b. Fast MoE Router Top-8 from precomputed BF16 logits [M, 256] + vectorized Shared Gate
 //      Grid: (M, 1, 1), Local: (256, 1, 1)
@@ -5522,5 +5531,273 @@ kernel void qwen4_tp_ag_rows_bf16(
     for (int dst = 0; dst < tp; ++dst) {
         if (dst == rank) continue;
         ((global uint4*)(uintptr_t)peer_dst[dst])[v0 + v] = val;
+    }
+}
+
+// =========================================================================
+// Exact top-64 in two passes, all in registers: no per-round barriers.
+//   Order: value descending, then index ascending. Non-finite logits count as -INF.
+//   Slots holding -INF are written as (-INF, 0), the topk_f32_stage1/2 contract.
+//   A sub-group holds a sorted 64-entry list as 4 entries per lane: entry p = 4 * lane + j.
+// =========================================================================
+inline bool q4tk_better(const float av, const int ai, const float bv, const int bi) {
+    return av > bv || (av == bv && ai < bi);
+}
+
+// One compare-exchange stage of a bitonic network: partner p ^ d, block size k.
+// Entry p keeps the better of the pair when ((p & d) == 0) == ((p & k) == 0). k = 64 sorts descending.
+inline void q4tk_stage(float v[4], int ix[4], const int k, const int d, const int lane) {
+    if (d >= 4) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float ov = sub_group_shuffle_xor(v[j], d >> 2);
+            const int   oi = sub_group_shuffle_xor(ix[j], d >> 2);
+            const int p = 4 * lane + j;
+            const bool keep_better = ((p & d) == 0) == ((p & k) == 0);
+            const bool take = keep_better ? q4tk_better(ov, oi, v[j], ix[j]) : q4tk_better(v[j], ix[j], ov, oi);
+            if (take) { v[j] = ov; ix[j] = oi; }
+        }
+    } else {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            if ((j & d) == 0) {
+                const int q = j | d;
+                const bool desc = ((4 * lane + j) & k) == 0;
+                const bool swap = desc ? q4tk_better(v[q], ix[q], v[j], ix[j]) : q4tk_better(v[j], ix[j], v[q], ix[q]);
+                if (swap) {
+                    const float tv = v[j]; v[j] = v[q]; v[q] = tv;
+                    const int   ti = ix[j]; ix[j] = ix[q]; ix[q] = ti;
+                }
+            }
+        }
+    }
+}
+
+// Descending bitonic merge of a bitonic 64-sequence.
+inline void q4tk_clean64(float v[4], int ix[4], const int lane) {
+    q4tk_stage(v, ix, 64, 32, lane); q4tk_stage(v, ix, 64, 16, lane); q4tk_stage(v, ix, 64, 8, lane);
+    q4tk_stage(v, ix, 64, 4, lane);  q4tk_stage(v, ix, 64, 2, lane);  q4tk_stage(v, ix, 64, 1, lane);
+}
+
+// Full descending bitonic sort of 64 entries.
+inline void q4tk_sort64(float v[4], int ix[4], const int lane) {
+    q4tk_stage(v, ix, 2, 1, lane);
+    q4tk_stage(v, ix, 4, 2, lane);   q4tk_stage(v, ix, 4, 1, lane);
+    q4tk_stage(v, ix, 8, 4, lane);   q4tk_stage(v, ix, 8, 2, lane);   q4tk_stage(v, ix, 8, 1, lane);
+    q4tk_stage(v, ix, 16, 8, lane);  q4tk_stage(v, ix, 16, 4, lane);  q4tk_stage(v, ix, 16, 2, lane);
+    q4tk_stage(v, ix, 16, 1, lane);
+    q4tk_stage(v, ix, 32, 16, lane); q4tk_stage(v, ix, 32, 8, lane);  q4tk_stage(v, ix, 32, 4, lane);
+    q4tk_stage(v, ix, 32, 2, lane);  q4tk_stage(v, ix, 32, 1, lane);
+    q4tk_clean64(v, ix, lane);
+}
+
+// Top 64 of two descending lists, into A: A[p] vs B[63 - p] (lane ^ 15, slot 3 - j), then merge.
+inline void q4tk_merge64(float av[4], int ai[4], const float bv[4], const int bi[4], const int lane) {
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float rv = sub_group_shuffle_xor(bv[3 - j], 15);
+        const int   ri = sub_group_shuffle_xor(bi[3 - j], 15);
+        if (q4tk_better(rv, ri, av[j], ai[j])) { av[j] = rv; ai[j] = ri; }
+    }
+    q4tk_clean64(av, ai, lane);
+}
+
+// Pass 1: top-64 of each 2048-logit chunk. One sub-group per chunk; the 4 sub-groups of a WG
+// work alone. Blocks of 64 that cannot beat the current 64th entry are skipped.
+// Grid: (ceil(n_chunks / 4), M, 1), Local: (64, 1, 1). part: [M, n_chunks, 64], each list sorted.
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void qwen4_topk64_s1(
+    global const float* restrict logits,   // [M, V]
+    global float*       restrict part_val, // [M, n_chunks * 64]
+    global int*         restrict part_idx, // [M, n_chunks * 64]
+    const int V,
+    const int n_chunks
+) {
+    const int lane  = (int)get_sub_group_local_id();
+    const int chunk = (int)get_group_id(0) * 4 + (int)get_sub_group_id();
+    const int m     = (int)get_group_id(1);
+    if (chunk >= n_chunks) return;
+    global const float* row = logits + (long)m * V;
+    const int c0 = chunk * 2048;
+    const int c1 = min(c0 + 2048, V);
+
+    float lv[4];
+    int   li[4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) { lv[j] = -INFINITY; li[j] = INT_MAX; }
+    for (int b0 = c0; b0 < c1; b0 += 64) {
+        const int i0 = b0 + 4 * lane;
+        float bv[4];
+        int   bi[4];
+        if (i0 + 3 < V) {
+            const float4 x = vload4(0, row + i0);
+            bv[0] = x.s0; bv[1] = x.s1; bv[2] = x.s2; bv[3] = x.s3;
+        } else {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) bv[j] = (i0 + j < V) ? row[i0 + j] : -INFINITY;
+        }
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            bi[j] = i0 + j;
+            if (!isfinite(bv[j])) bv[j] = -INFINITY;
+        }
+        const float tv = sub_group_broadcast(lv[3], 15);
+        const int   ti = sub_group_broadcast(li[3], 15);
+        const bool enters = q4tk_better(bv[0], bi[0], tv, ti) || q4tk_better(bv[1], bi[1], tv, ti) ||
+                            q4tk_better(bv[2], bi[2], tv, ti) || q4tk_better(bv[3], bi[3], tv, ti);
+        if (sub_group_any(enters)) {
+            q4tk_sort64(bv, bi, lane);
+            q4tk_merge64(lv, li, bv, bi, lane);
+        }
+    }
+    const long o = ((long)m * n_chunks + chunk) * 64 + 4 * lane;
+    vstore4((float4)(lv[0], lv[1], lv[2], lv[3]), 0, part_val + o);
+    vstore4((int4)(li[0], li[1], li[2], li[3]), 0, part_idx + o);
+}
+
+// Pass 2: merges one row's chunk lists (SG s takes chunks s, s+16, ..., then a 4-level SLM tree)
+// and writes the first k_out <= 64 entries. Grid: (1, M, 1), Local: (256, 1, 1). out: [M, k_out].
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void qwen4_topk64_s2(
+    global const float* restrict part_val, // [M, n_chunks * 64]
+    global const int*   restrict part_idx, // [M, n_chunks * 64]
+    global float*       restrict out_val,  // [M, k_out]
+    global int*         restrict out_idx,  // [M, k_out]
+    const int n_chunks,
+    const int k_out
+) {
+    local float s_v[8][64];
+    local int   s_i[8][64];
+    const int lane = (int)get_sub_group_local_id();
+    const int sg   = (int)get_sub_group_id();
+    const int m    = (int)get_group_id(1);
+
+    float lv[4];
+    int   li[4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) { lv[j] = -INFINITY; li[j] = INT_MAX; }
+    for (int c = sg; c < n_chunks; c += 16) {
+        const long o = ((long)m * n_chunks + c) * 64 + 4 * lane;
+        const float4 x = vload4(0, part_val + o);
+        const int4   y = vload4(0, part_idx + o);
+        const float bv[4] = { x.s0, x.s1, x.s2, x.s3 };
+        const int   bi[4] = { y.s0, y.s1, y.s2, y.s3 };
+        q4tk_merge64(lv, li, bv, bi, lane);
+    }
+    for (int step = 1; step < 16; step <<= 1) {
+        if ((sg & (2 * step - 1)) == step) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) { s_v[sg >> 1][4 * lane + j] = lv[j]; s_i[sg >> 1][4 * lane + j] = li[j]; }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if ((sg & (2 * step - 1)) == 0) {
+            const int src = (sg + step) >> 1;
+            float bv[4];
+            int   bi[4];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) { bv[j] = s_v[src][4 * lane + j]; bi[j] = s_i[src][4 * lane + j]; }
+            q4tk_merge64(lv, li, bv, bi, lane);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (sg == 0) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int p = 4 * lane + j;
+            if (p < k_out) {
+                out_val[(long)m * k_out + p] = lv[j];
+                out_idx[(long)m * k_out + p] = (lv[j] > -INFINITY) ? li[j] : 0;
+            }
+        }
+    }
+}
+
+// =========================================================================
+// Row-wise INT8 linear for M <= 8 rows (DFlash2 drafter projections).
+// =========================================================================
+
+// X [M, K] BF16 -> X_i8 [M, K] INT8 + X_sx [M] = amax / 127 (the qwen4_lm_head_actq8 rounding).
+// K % 128 == 0, any size. Grid: (M, 1, 1), Local: (256, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void qwen4_actq8_rows(
+    global const ushort* restrict X,    // [M, K] BF16
+    global char*         restrict X_i8, // [M, K] INT8
+    global float*        restrict X_sx, // [M] FP32
+    const int K
+) {
+    local float s_max[16];
+    const int m    = (int)get_group_id(0);
+    const int lid  = (int)get_local_id(0);
+    const int sg   = lid >> 4;
+    const int lane = lid & 15;
+    global const ushort* xr = X + (long)m * K;
+
+    float lmax = 0.0f;
+    for (int b = sg * 128; b < K; b += 16 * 128) {
+        const ushort8 xv = intel_sub_group_block_read_us8(xr + b);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) lmax = fmax(lmax, fabs(bf16_to_f32(xv[j])));
+    }
+    lmax = sub_group_reduce_max(lmax);
+    if (lane == 0) s_max[sg] = lmax;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float amax = s_max[0];
+    #pragma unroll
+    for (int i = 1; i < 16; ++i) amax = fmax(amax, s_max[i]);
+    amax = fmax(amax, 1e-12f);
+    if (lid == 0) X_sx[m] = amax / 127.0f;
+    const float inv_s = 127.0f / amax;
+
+    global char* dr = X_i8 + (long)m * K;
+    for (int b = sg * 128; b < K; b += 16 * 128) {
+        const ushort8 xv = intel_sub_group_block_read_us8(xr + b);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            dr[b + j * 16 + lane] = (char)(int)rint(clamp(bf16_to_f32(xv[j]) * inv_s, -127.0f, 127.0f));
+        }
+    }
+}
+
+// Y [M, N] = bf16( (sum_k X_i8[m, k] * W[n, k]) * X_sx[m] * W_sc[n] ), M <= 8.
+// One WG per 16 columns; its sub-groups split K in 64-wide steps (XMX i8 DPAS) and the int32
+// partials meet in SLM. Integer sums are exact, so the result does not depend on the split.
+// Grid: (N / 16, 1, 1), Local: (16 * nsg, 1, 1) with nsg in 8..16 (SG r writes row r). N % 16 == 0, K % 64 == 0.
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void qwen4_i8_vnni_dpas_m8(
+    global const char*  restrict X_i8,   // [M, K] INT8
+    global const float* restrict X_sx,   // [M] FP32
+    global const uint*  restrict W_vnni, // [N/16, K/32, 8, 16] uint32
+    global const float* restrict W_sc,   // [N] FP32
+    global ushort*      restrict Y,      // [M, N] BF16
+    const int M,
+    const int N,
+    const int K
+) {
+    local int slm[16][8][16];
+    const int nb   = (int)get_group_id(0);
+    const int sg   = (int)get_sub_group_id();
+    const int nsg  = (int)get_num_sub_groups();
+    const int lane = (int)get_sub_group_local_id();
+    global const uint* w_nb = W_vnni + (long)nb * (K >> 5) * 128;
+
+    int8 acc = (int8)(0);
+    for (int j = sg; j < (K >> 6); j += nsg) {
+        const int8 b0 = as_int8(intel_sub_group_block_read8(w_nb + (long)(j * 2 + 0) * 128));
+        const int8 b1 = as_int8(intel_sub_group_block_read8(w_nb + (long)(j * 2 + 1) * 128));
+        ushort ab[16];
+        intel_sub_group_2d_block_read_16b_8r16x2c((global void*)X_i8, K, M, K, (int2)(j * 32, 0), ab);
+        acc = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[0])), b0, acc);
+        acc = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[8])), b1, acc);
+    }
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) slm[sg][r][lane] = acc[r];
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    const int r = sg;
+    const int col = nb * 16 + lane;
+    if (r < M && r < 8) {
+        int s = 0;
+        for (int i = 0; i < nsg; ++i) s += slm[i][r][lane];
+        Y[(long)r * N + col] = f32_to_bf16((float)s * X_sx[r] * W_sc[col]);
     }
 }

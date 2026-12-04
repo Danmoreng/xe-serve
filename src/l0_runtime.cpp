@@ -1,5 +1,7 @@
 #include <algorithm>
 #include "l0_runtime.hpp"
+#include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 
@@ -128,6 +130,27 @@ L0Runtime::L0Runtime(int device_idx, ze_context_handle_t shared_ctx) {
     driver_ = all_gpus[device_idx].first;
     device_ = all_gpus[device_idx].second;
 
+    if (const char* up = std::getenv("XE_UNCOMPRESSED")) {
+        const std::string v(up);
+        if (v == "peer")      uncompressed_policy_ = UncompressedPolicy::Peer;
+        else if (v == "all")  uncompressed_policy_ = UncompressedPolicy::All;
+        else if (v == "none") uncompressed_policy_ = UncompressedPolicy::None;
+        else throw std::runtime_error("XE_UNCOMPRESSED must be peer, all or none (got '" + v + "')");
+    }
+    {
+        uint32_t ext_cnt = 0;
+        if (zeDriverGetExtensionProperties(driver_, &ext_cnt, nullptr) == ZE_RESULT_SUCCESS && ext_cnt > 0) {
+            std::vector<ze_driver_extension_properties_t> exts(ext_cnt);
+            if (zeDriverGetExtensionProperties(driver_, &ext_cnt, exts.data()) == ZE_RESULT_SUCCESS) {
+                for (uint32_t i = 0; i < ext_cnt; ++i) {
+                    if (std::strcmp(exts[i].name, ZE_MEMORY_COMPRESSION_HINTS_EXT_NAME) == 0) {
+                        has_compression_hints_ext_ = true;
+                    }
+                }
+            }
+        }
+    }
+
     ze_device_ip_version_ext_t ip_ext{};
     ip_ext.stype = ZE_STRUCTURE_TYPE_DEVICE_IP_VERSION_EXT;
     ze_device_properties_t props{};
@@ -175,6 +198,10 @@ L0Runtime::L0Runtime(int device_idx, ze_context_handle_t shared_ctx) {
                 (ip_version_ >> 22) & 0x3FFu, (ip_version_ >> 14) & 0xFFu, ip_version_ & 0x3FFFu,
                 arch_tag_.empty() ? "spirv-jit" : arch_tag_.c_str(),
                 total_vram_bytes_ / 1073741824.0);
+    std::printf("[L0] Device %d: uncompressed policy=%s, compression-hints extension=%s\n", device_idx,
+                uncompressed_policy_ == UncompressedPolicy::Peer ? "peer" :
+                (uncompressed_policy_ == UncompressedPolicy::All ? "all" : "none"),
+                has_compression_hints_ext_ ? "yes" : "NO (hint not applied)");
 
     if (shared_ctx != nullptr) {
         context_ = shared_ctx;
@@ -373,6 +400,14 @@ ze_kernel_handle_t L0Runtime::get_kernel(ze_module_handle_t mod, const std::stri
 }
 
 void* L0Runtime::alloc_device(size_t bytes, size_t align) {
+    return alloc_device_impl(bytes, align, uncompressed_policy_ == UncompressedPolicy::All);
+}
+
+void* L0Runtime::alloc_device_peer(size_t bytes, size_t align) {
+    return alloc_device_impl(bytes, align, uncompressed_policy_ != UncompressedPolicy::None);
+}
+
+void* L0Runtime::alloc_device_impl(size_t bytes, size_t align, bool uncompressed) {
     if (bytes == 0) bytes = 64;
     if (max_alloc_bytes_ > 0 && bytes > max_alloc_bytes_) {
         char buf[256];
@@ -381,7 +416,11 @@ void* L0Runtime::alloc_device(size_t bytes, size_t align) {
                       bytes / 1073741824.0, max_alloc_bytes_ / 1073741824.0, device_name_.c_str());
         throw std::runtime_error(buf);
     }
+    ze_memory_compression_hints_ext_desc_t hint{};
+    hint.stype = ZE_STRUCTURE_TYPE_MEMORY_COMPRESSION_HINTS_EXT_DESC;
+    hint.flags = ZE_MEMORY_COMPRESSION_HINTS_EXT_FLAG_UNCOMPRESSED;
     ze_device_mem_alloc_desc_t ddesc{}; ddesc.stype = ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC;
+    ddesc.pNext = (uncompressed && has_compression_hints_ext_) ? &hint : nullptr;
     ddesc.flags = 0;
     ddesc.ordinal = 0;
     void* ptr = nullptr;

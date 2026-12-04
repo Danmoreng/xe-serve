@@ -50,6 +50,12 @@ class Sampler {
         }
         const float inv_t = 1.0f / p.temperature;
         const float cutoff = mx - 30.0f * p.temperature;
+        // A denormal temperature overflows 1/T to inf and (v - mx) * inf is NaN at v == mx, which would
+        // poison every weight: that is greedy in practice, so sample greedily.
+        if (!std::isfinite(inv_t)) {
+            active_.emplace_back(argmax_finite(logits, V), 1.0f);
+            return;
+        }
         for (int i = 0; i < V; ++i) {
             float v = logits[i];
             if (std::isfinite(v) && v > cutoff) {
@@ -91,7 +97,8 @@ class Sampler {
     int draw_from_active() {
         double tot = 0.0;
         for (const auto& kv : active_) tot += kv.second;
-        if (tot <= 0.0) return active_[0].first;
+        // !(x > 0) also rejects NaN, which would otherwise make the uniform draw undefined.
+        if (!(tot > 0.0) || !std::isfinite(tot)) return active_[0].first;
         std::uniform_real_distribution<double> uni(0.0, tot);
         double r = uni(rng_);
         double acc = 0.0;
@@ -114,6 +121,7 @@ class Sampler {
         if (!std::isfinite(mx)) { active_.emplace_back(idxs[0], 1.0f); return; }
         const float inv_t = 1.0f / p.temperature;
         const float cutoff = mx - 30.0f * p.temperature;
+        if (!std::isfinite(inv_t)) { active_.emplace_back(idxs[0], 1.0f); return; } // see build_dist()
         for (int i = 0; i < K; ++i) {
             float v = vals[i];
             if (std::isfinite(v) && v > cutoff) {
