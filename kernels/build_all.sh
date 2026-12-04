@@ -70,11 +70,11 @@ TARGETS = [
      )),
     ("qwen4_moe_kernels", "qwen4_moe_kernels.cl",
      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
-     13, True, None),
+     20, True, None),
     ("qwen4_moe_kernels_decode128", "qwen4_moe_kernels.cl",
      "-cl-std=CL3.0 -cl-mad-enable",
-     13, False, (
-         "qwen4_moe_",
+     20, False, (
+         "qwen4_moe_x4_", "qwen4_moe_x3_", "qwen4_moe_xebit3_", "qwen4_fwht128_", "qwen4_x4_dec_prerot_",
      )),
 ]
 

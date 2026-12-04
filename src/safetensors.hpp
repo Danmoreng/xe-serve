@@ -31,6 +31,7 @@ public:
     void open_dir(const std::string& model_dir);
     void open_file(const std::string& file_path);
     void close_all();
+    void drop_pages() const;
     bool has(const std::string& name) const { return tensors_.count(name) > 0; }
     const TensorView& get(const std::string& name) const;
     size_t num_tensors() const { return tensors_.size(); }

@@ -24,6 +24,14 @@ size_t dtype_itemsize(const std::string& dt) {
 
 SafetensorsStore::~SafetensorsStore() { close_all(); }
 
+void SafetensorsStore::drop_pages() const {
+    for (auto& mf : files_) {
+        if (mf.base && mf.base != MAP_FAILED) {
+            madvise(mf.base, mf.size, MADV_DONTNEED);
+        }
+    }
+}
+
 void SafetensorsStore::close_all() {
     const bool evict = (std::getenv("XE_EVICT_WEIGHTS") != nullptr);
     for (auto& mf : files_) {

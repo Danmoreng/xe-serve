@@ -11,7 +11,7 @@ Single binary · zero Python runtime · zero PyTorch · zero Docker · OpenAI-co
 
 ## Quick Start (3 Commands)
 
-**Requirements:** Linux with Intel GPU compute runtime (`intel-level-zero-gpu` / `libze-dev`), `cmake >= 3.20`, and `g++` (C++20). `./install.sh` compiles all 9 Xe2 kernel modules locally with `ocloc` + `python3` (0-spill verified) or automatically downloads the SHA-256-verified prebuilt kernel pack (`bmg_g21`, `bmg_g31`, and portable `.spv`) from the GitHub Release.
+**Requirements:** Linux with Intel GPU compute runtime (`intel-level-zero-gpu` / `libze-dev`), `cmake >= 3.20`, and `g++` (C++20). `./install.sh` compiles all 13 Xe2 kernel modules locally with `ocloc` + `python3` (0-spill verified) or automatically downloads the SHA-256-verified prebuilt kernel pack (`bmg_g21`, `bmg_g31`, and portable `.spv`) from the GitHub Release.
 
 ```bash
 # 1. Clone and build (checks dependencies, prepares kernels, builds Release binary, checks GPUs)
@@ -42,6 +42,61 @@ Or run a quick single-turn CLI chat without starting a server:
 > **Linux GPU permissions:** If `./install.sh` warns about `/dev/dri/renderD128`, run `sudo usermod -aG render,video $USER && newgrp render`.
 
 ---
+
+---
+
+## Qwen4-35B-A3B Native Xe2 Engine (`v0.3.0-preview`) — `1× B70`, `2× B70 (--tp 2)`, & Continuous Batching
+
+`xe-serve` includes day-0 native Intel Xe2 support for **`Qwen/Qwen4-35B-A3B`** (40L hybrid Gated DeltaNet + native Query-Aware Sparse Attention + 256-expert MoE + Hyper-Connections + 160M-row PLE N-gram table + built-in MTP speculative decoding), multi-GPU **`--tp N`**, OpenAI HTTP/SSE **`--max-concurrent C`** continuous batching (with automatic single-user MTP), and **Low-RAM `--ngram-residency auto`** (`O_DIRECT` NVMe streaming + bounded row cache so **8–16 GB RAM hosts** run at full INT8 N-gram fidelity with only **`4.15 GiB` peak host RAM**).
+
+### Published `Qwen4-35B-A3B` XeBit Checkpoints (Apache 2.0)
+
+| Tier | Hugging Face Checkpoint | Safetensors | VRAM (`0K` → `128K`, `1× B70`) | VRAM/GPU (`0K` → `128K`, `TP=2`) |
+|---|---|---:|---:|---:|
+| **`XeBit4`** (Quality) | [`SergiioB/Qwen4-35B-A3B-XeBit4`](https://huggingface.co/SergiioB/Qwen4-35B-A3B-XeBit4) | `20.08 GiB` | `19.77 → 22.00 GiB` | `10.31 → 11.36 GiB` |
+| **`XeBit3.6m`** (Balanced) | [`SergiioB/Qwen4-35B-A3B-XeBit3.6m`](https://huggingface.co/SergiioB/Qwen4-35B-A3B-XeBit3.6m) | `17.49 GiB` | `17.17 → 19.40 GiB` | `9.06 → 10.11 GiB` |
+| **`XeBit3`** (Compact) | [`SergiioB/Qwen4-35B-A3B-XeBit3`](https://huggingface.co/SergiioB/Qwen4-35B-A3B-XeBit3) | `16.24 GiB` | `15.92 → 18.15 GiB` | `8.44 → 9.49 GiB` |
+
+```bash
+# Download & serve on 1× B60/B70 (8–16 GB RAM hosts automatically use O_DIRECT NVMe streaming!)
+hf download SergiioB/Qwen4-35B-A3B-XeBit4 --local-dir ./models/qwen4-xebit4
+./build/xe-serve serve --model ./models/qwen4-xebit4 --mtp-k 1 --prefill-chunk 2048 --max-seq 16384 --max-concurrent 8 --port 8000
+
+# Or serve on 2× B70 with Tensor Parallelism (--tp 2)
+./build/xe-serve serve --model ./models/qwen4-xebit4 --tp 2 --mtp-k 1 --prefill-chunk 2048 --max-seq 32768 --max-concurrent 8 --port 8000
+```
+
+### Full Context-Length Sweep (`0K` → `128K`, Official Sampling `T=1.0, top_p=0.95, top_k=20`, Cold Prefill `ch=2048`)
+
+All rates measured live on **Intel Arc Pro B70 (`bmg_g31`, 230 W / 2,800 MHz)** with same-session serial (`--mtp-k 0`) controls. Greedy `MTP K=2` vs serial passes **`64/64 ndiff=0`** across all 3 tiers on both `TP=1` and `TP=2`.
+
+| Setup | Tier | `0K` Decode (`K1` / `K0`) | `2K` Prefill / Dec | `8K` Prefill / Dec (`K1` / `K0`) | `32K` Prefill / Dec (`K1` / `K0`) | `64K` Prefill / Dec | `128K` Prefill / Dec (`K1` / `K0`) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **1× B70** | **`XeBit4`** | `171.8` / `127.0` | **`7,771`** / `160.2` | **`7,174`** / `162.0` (`113.8`) | `6,338` / `154.7` (`107.8`) | `5,782` / `146.0` | **`5,168`** / **`130.7`** (`89.5`) |
+| **1× B70** | **`XeBit3.6m`** | `173.1` / `124.8` | — | `6,088` / `155.8` (`113.0`) | `6,256` / `146.3` (`100.0`) | — | **`5,156`** / **`129.2`** (`88.9`) |
+| **1× B70** | **`XeBit3`** | **`179.8`** / `125.0` | — | `7,010` / `162.9` (`112.7`) | `6,240` / `155.7` (`106.7`) | — | **`5,132`** / **`129.3`** (`88.3`) |
+| **2× B70 (`TP=2`)** | **`XeBit4`** | **`201.1`** / `148.5` | `5,654` / `192.4` | `6,704` / **`191.2`** (`131.3`) | `6,590` / **`178.9`** (`123.3`) | `6,214` / `163.9` | **`5,629`** / **`146.9`** (`99.3`) |
+| **2× B70 (`TP=2`)** | **`XeBit3.6m`** | `186.1` / `139.8` | — | **`7,010`** / `186.9` (`127.2`) | **`6,679`** / `176.8` (`119.7`) | — | **`5,612`** / **`143.4`** (`96.9`) |
+| **2× B70 (`TP=2`)** | **`XeBit3`** | `186.2` / `143.1` | — | `6,816` / `185.2` (`126.6`) | `6,570` / `175.9` (`118.9`) | — | **`5,609`** / **`145.2`** (`96.6`) |
+
+### Live OpenAI HTTP/SSE Continuous Batching (`XeBit4`, `T=1.0, top_p=0.95, top_k=20`, `--mtp-k 1`)
+
+| Setup | `C=1` (Single User + MTP) | `C=2` Aggregate | `C=4` Aggregate | `C=8` Aggregate |
+|---|---:|---:|---:|---:|
+| **1× B70 (`--max-seq 16384`)** | **`176.6 tok/s`** (`40 ms` TTFT) | `185.7 tok/s` (`97.0`/user) | `251.0 tok/s` (`66.5`/user) | **`295.3 tok/s`** (`39.8`/user) |
+| **2× B70 `TP=2` (`--max-seq 32768`)** | **`139.7–201.5 tok/s`** | `173.3 tok/s` (`86.2`/user) | `226.0 tok/s` (`56.5`/user) | **`335.8 tok/s`** (`42.4`/user) |
+
+### Low-RAM Host Support (`--ngram-residency auto|ram|nvme|mmap`)
+
+`Qwen4-35B-A3B` includes a 160M-row (`19.37 GiB` INT8) PLE N-gram table. `--ngram-residency auto` (the default) automatically selects:
+- **`ram`** when `MemAvailable >= table + 4 GiB` (`mmap` + THP + prefault + `mlock`), or
+- **`nvme`** (`O_DIRECT` aligned `pread` + bounded sharded row cache, `--ngram-cache-mb 256`) on **8–16 GB RAM hosts** — verified **`64/64 ndiff=0`** bit-exact vs `ram`, **`4.15 GiB` peak host RSS** (vs `26.35 GiB` in `ram` mode), **`7,005 tok/s`** cold 8K prefill, and **`171.9 tok/s`** decode (`98.7%` of full-RAM speed!).
+- Compact **Format 3 (`LM4_GLOBAL_ROW128`, `9.54 GiB`, `64 B/row`, `20.12 dB` SQNR)** is also supported natively (`tools/convert_ngram_lm4.py`), cutting disk footprint in half with zero weight folding.
+
+### Public Roadmap (Active Work)
+- **Wave 4 Prefill & Decode Kernels:** LPT-sorted persistent weight-stationary MoE, `M=4096` prefill chunks, load-time Had128 folding + producer-epilogue rotation (eliminating 200 rotation launches/step), and `TP=2` sequence-parallel Hyper-Connections.
+- **Serving & Memory:** Shared paged KV pool (`--kv-pool-tokens`) for 16-slot high-concurrency serving on single cards, dynamic prefix caching + live hybrid state snapshots, compressed `INT8` KV cache for `Qwen4-35B-A3B`, and `TP=2` VRAM-sharded PLE (`0` bytes host RAM).
+- **Standalone Shared PLE Table Repo:** Hosting `ngram_int8_row128.bin` (`19.37 GiB`) and `ngram_lm4_row128.bin` (`9.54 GiB`) once so users switching between `XeBit4`/`3.6m`/`3` never re-download the table.
 
 ## Performance on 1× Intel Arc Pro B70 (32 GB, 230 W)
 
@@ -103,6 +158,7 @@ XeBit (`XeBit4`, `XeBit3.6m`, `XeBit3`) is a family of **Hadamard-rotated, group
 
 | Family | `model_type` | Formats Accepted | Checkpoints |
 |---|---|---|---|
+| **Qwen4-35B-A3B** (GDN + QSA + 256E MoE + PLE + MTP) | `qwen4_moe` | `XeBit4`, `XeBit3.6m`, `XeBit3` (+ `--tp N`, `--max-concurrent C`, `--ngram-residency auto\|nvme`) | [`XeBit4`](https://huggingface.co/SergiioB/Qwen4-35B-A3B-XeBit4), [`XeBit3.6m`](https://huggingface.co/SergiioB/Qwen4-35B-A3B-XeBit3.6m), [`XeBit3`](https://huggingface.co/SergiioB/Qwen4-35B-A3B-XeBit3) |
 | **Qwen3.5 / Qwen3.8 Hybrid** (GDN + FullAttn) | `qwen3_5`, `qwen3_5_text` | `XeBit4`, `XeBit3.6m`, `XeBit3` (+ optional `DFlash-2`) | [`XeBit4-GPTQ`](https://huggingface.co/SergiioB/Qwen3.8-27B-HF-INT4-G16-GPTQ), [`XeBit4-BC`](https://huggingface.co/SergiioB/Qwen3.8-27B-HF-INT4-G16-BC), [`XeBit3.6m`](https://huggingface.co/SergiioB/Qwen3.8-27B-XeBit3.6m), [`XeBit3`](https://huggingface.co/SergiioB/Qwen3.8-27B-XeBit3), and [`DFlash-2 + C-INT4`](https://huggingface.co/SergiioB/Qwen3.8-27B-DFlash2-XeBit4) (format & `vLLM` plugin in [`vllm-hf-int4-g16-xpu@v0.8.0`](https://github.com/SergiioB/vllm-hf-int4-g16-xpu/releases/tag/v0.8.0)). |
 | **Gemma-4-26B-A4B** (MoE, 4B active) | `gemma4` | `XeBit4` (`bf16`, `bf16-shared`, `int8-shared` KV) | Published: [`SergiioB/gemma-4-26B-A4B-it-HF-INT4-G16-GPTQ`](https://huggingface.co/SergiioB/gemma-4-26B-A4B-it-HF-INT4-G16-GPTQ) |
 | **Nanbeige4.3-33B / Llama Dense** | `llama` *(no RoPE scaling, no sliding window, `silu`, no biases)* | `XeBit4` | Published: [`SergiioB/Nanbeige4.3-33B-HF-INT4-G16-GPTQ`](https://huggingface.co/SergiioB/Nanbeige4.3-33B-HF-INT4-G16-GPTQ) |
@@ -114,7 +170,7 @@ XeBit (`XeBit4`, `XeBit3.6m`, `XeBit3`) is a family of **Hadamard-rotated, group
 |---|---|---|
 | **GGUF** (`Q4_K_M`, `UD-Q4_K_XL`, `IQ4_XS`, etc.) | **No** (rejected fail-closed at load time) | [`llama.cpp`](https://github.com/ggml-org/llama.cpp) (SYCL / Vulkan) |
 | **Unquantized BF16 / FP16 / FP8 / AWQ / EXL2 / GPTQ-G128** | **No** (except Inkling-2-Mini's native `NVFP4/MXFP8`) | [`vLLM XPU`](https://github.com/SergiioB/intel-arc-pro-b70-inference-cookbook) |
-| **Multi-GPU Tensor Parallelism (`TP >= 2`) or High-Concurrency Batch Serving** | **No** (`xe-serve` is single-GPU interactive serving) | [`vLLM XPU` + `vllm-hf-int4-g16-xpu`](https://github.com/SergiioB/vllm-hf-int4-g16-xpu) |
+| **Multi-GPU Tensor Parallelism (`TP >= 2`) & Concurrent Batching** | **Yes for `Qwen4-35B-A3B`** (`--tp N`, `--max-concurrent 1..8`); single-GPU for older families | `xe-serve` (`Qwen4-35B-A3B`) or [`vLLM XPU`](https://github.com/SergiioB/vllm-hf-int4-g16-xpu) |
 | **Vision / Multimodal image inputs** | **No** (text-only decoder; vision towers are skipped safely) | `vLLM XPU` |
 
 > **Summary:** Use `llama.cpp` for community GGUFs. Use `vLLM XPU` for general BF16/FP8/AWQ, multi-GPU TP=2, high-batch serving, or peak Inkling-2-Mini throughput. Use `xe-serve` for a **single-binary, zero-Python, 3.6–9 s warm NVMe load Intel Arc Xe2 engine** with native `XeBit4`/`XeBit3.6m`/`XeBit3` + `DFlash-2` / `Suffix-4` / `DSpark` serving.

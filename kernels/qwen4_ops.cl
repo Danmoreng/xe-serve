@@ -1251,65 +1251,67 @@ kernel void qwen4_router_topk8_from_logits(
     global float*        restrict sh_gate,       // [M]
     const int H
 ) {
+    // Wave 3B: ZERO-barrier, ZERO-SLM 1-SG (16-lane) parallel softmax + exact-tie-break top-8!
+    // Grid: (M, 1, 1), Local: (16, 1, 1)
     int m    = (int)get_group_id(0);
-    int lid  = (int)get_local_id(0);
-    int sg   = lid >> 4;
-    int lane = lid & 15;
-    local float logits[256];
-    local float sg_max[16];
-    local float sg_sum[16];
-
+    int lane = (int)get_sub_group_local_id();
     long row_off = (long)m * 257;
-    float lg = bf16_to_f32(router_logits[row_off + lid]);
-    if (lid == 0) {
+
+    if (lane == 0) {
         float sh_l = bf16_to_f32(router_logits[row_off + 256]);
         sh_gate[m] = 1.0f / (1.0f + native_exp(-sh_l));
     }
 
-    float mx = sub_group_reduce_max(lg);
-    if (lane == 0) sg_max[sg] = mx;
-    barrier(CLK_LOCAL_MEM_FENCE);
-    if (sg == 0) {
-        float t = sub_group_reduce_max(sg_max[lane]);
-        if (lane == 0) sg_max[0] = t;
+    float v[16];
+    float lmax = -1e30f;
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        float x = bf16_to_f32(router_logits[row_off + j * 16 + lane]);
+        v[j] = x;
+        lmax = fmax(lmax, x);
     }
-    barrier(CLK_LOCAL_MEM_FENCE);
-    float p = exp(lg - sg_max[0]);
-    float sm = sub_group_reduce_add(p);
-    if (lane == 0) sg_sum[sg] = sm;
-    barrier(CLK_LOCAL_MEM_FENCE);
-    if (sg == 0) {
-        float t = sub_group_reduce_add(sg_sum[lane]);
-        if (lane == 0) sg_sum[0] = t;
-    }
-    barrier(CLK_LOCAL_MEM_FENCE);
-    logits[lid] = p / sg_sum[0];
-    barrier(CLK_LOCAL_MEM_FENCE);
+    float gmax = sub_group_reduce_max(lmax);
 
-    if (lid == 0) {
-        int best_i[8];
-        float best_v[8];
-        for (int k = 0; k < 8; ++k) { best_i[k] = -1; best_v[k] = -1.0f; }
-        for (int e = 0; e < 256; ++e) {
-            float v = logits[e];
-            if (v > best_v[7]) {
-                int pos = 7;
-                while (pos > 0 && v > best_v[pos - 1]) {
-                    best_v[pos] = best_v[pos - 1];
-                    best_i[pos] = best_i[pos - 1];
-                    --pos;
-                }
-                best_v[pos] = v;
-                best_i[pos] = e;
-            }
+    float lsum = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        float p = exp(v[j] - gmax);
+        v[j] = p;
+        lsum += p;
+    }
+    float inv_sum = 1.0f / sub_group_reduce_add(lsum);
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) v[j] *= inv_sum;
+
+    int   best_i[8];
+    float best_v[8];
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        float cm = -1.0f;
+        int   ci = 9999;
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            int idx = j * 16 + lane;
+            if (v[j] > cm) { cm = v[j]; ci = idx; }
         }
-        float wsum = 0.0f;
-        for (int k = 0; k < 8; ++k) wsum += best_v[k];
+        float win_v = sub_group_reduce_max(cm);
+        int   cand  = (cm == win_v) ? ci : 9999;
+        int   win_i = sub_group_reduce_min(cand);
+        best_i[k] = win_i;
+        best_v[k] = win_v;
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            if (j * 16 + lane == win_i) v[j] = -1.0f;
+        }
+    }
+
+    if (lane < 8) {
+        float wsum = best_v[0] + best_v[1] + best_v[2] + best_v[3]
+                   + best_v[4] + best_v[5] + best_v[6] + best_v[7];
         float inv_w = (wsum > 0.0f) ? (1.0f / wsum) : 0.0f;
-        for (int k = 0; k < 8; ++k) {
-            topk_ids[(long)m * 8 + k] = best_i[k];
-            topk_w[(long)m * 8 + k] = bf16_to_f32(f32_to_bf16(best_v[k] * inv_w));
-        }
+        float bv = best_v[lane];
+        topk_ids[(long)m * 8 + lane] = best_i[lane];
+        topk_w[(long)m * 8 + lane]   = bf16_to_f32(f32_to_bf16(bv * inv_w));
     }
 }
 
@@ -2191,18 +2193,15 @@ kernel void qwen4_qsa_xmx_prefill(
 
     for (int r = 0; r < 8; ++r) {
         int m = m0 + r;
+        local uint* qsu = (local uint*)&q_slm[gqa_h][r][d_off];
         if (m < M && hq < Hq) {
-            global const uint4* q4 = (global const uint4*)(q_in + ((long)m * Hq + hq) * 256 + d_off);
-            uint4 p0 = q4[lane];
-            uint4 s0 = (uint4)(
-                (uint)f32_to_bf16(as_float((p0.x & 0xFFFFu) << 16) * scale) | ((uint)f32_to_bf16(as_float(p0.x & 0xFFFF0000u) * scale) << 16),
-                (uint)f32_to_bf16(as_float((p0.y & 0xFFFFu) << 16) * scale) | ((uint)f32_to_bf16(as_float(p0.y & 0xFFFF0000u) * scale) << 16),
-                (uint)f32_to_bf16(as_float((p0.z & 0xFFFFu) << 16) * scale) | ((uint)f32_to_bf16(as_float(p0.z & 0xFFFF0000u) * scale) << 16),
-                (uint)f32_to_bf16(as_float((p0.w & 0xFFFFu) << 16) * scale) | ((uint)f32_to_bf16(as_float(p0.w & 0xFFFF0000u) * scale) << 16)
-            );
-            ((local uint4*)&q_slm[gqa_h][r][d_off])[lane] = s0;
+            uint4 p0 = intel_sub_group_block_read4((global const uint*)(q_in + ((long)m * Hq + hq) * 256 + d_off));
+            qsu[ 0 + lane] = (uint)f32_to_bf16(as_float((p0.x & 0xFFFFu) << 16) * scale) | ((uint)f32_to_bf16(as_float(p0.x & 0xFFFF0000u) * scale) << 16);
+            qsu[16 + lane] = (uint)f32_to_bf16(as_float((p0.y & 0xFFFFu) << 16) * scale) | ((uint)f32_to_bf16(as_float(p0.y & 0xFFFF0000u) * scale) << 16);
+            qsu[32 + lane] = (uint)f32_to_bf16(as_float((p0.z & 0xFFFFu) << 16) * scale) | ((uint)f32_to_bf16(as_float(p0.z & 0xFFFF0000u) * scale) << 16);
+            qsu[48 + lane] = (uint)f32_to_bf16(as_float((p0.w & 0xFFFFu) << 16) * scale) | ((uint)f32_to_bf16(as_float(p0.w & 0xFFFF0000u) * scale) << 16);
         } else {
-            ((local uint4*)&q_slm[gqa_h][r][d_off])[lane] = (uint4)(0u);
+            qsu[ 0 + lane] = 0u; qsu[16 + lane] = 0u; qsu[32 + lane] = 0u; qsu[48 + lane] = 0u;
         }
     }
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -4185,26 +4184,26 @@ kernel void qwen4_qsa_xmx_prefill_v2(
     const float LOG2E = 1.4426950408889634f;
 
     #define LOAD_KV_V2(TOK_POS) { \
+        local uint* vsu = (local uint*)&v_slm[sg][0]; \
         if ((TOK_POS) >= 0) { \
             long kv_off = ((long)(TOK_POS) * Hkv + hk) * 256; \
-            global const uint4* k4 = (global const uint4*)(k_cache + kv_off); \
-            global const uint4* v4 = (global const uint4*)(v_cache + kv_off); \
-            uint4 ka = k4[lane]; \
-            uint4 kb = k4[16 + lane]; \
-            int dp0 = lane * 4; \
-            k_slm_t[dp0 +  0][sg] = ka.x; k_slm_t[dp0 +  1][sg] = ka.y; \
-            k_slm_t[dp0 +  2][sg] = ka.z; k_slm_t[dp0 +  3][sg] = ka.w; \
-            int dp1 = (16 + lane) * 4; \
-            k_slm_t[dp1 +  0][sg] = kb.x; k_slm_t[dp1 +  1][sg] = kb.y; \
-            k_slm_t[dp1 +  2][sg] = kb.z; k_slm_t[dp1 +  3][sg] = kb.w; \
-            ((local uint4*)&v_slm[sg][0])[lane]      = v4[lane]; \
-            ((local uint4*)&v_slm[sg][0])[16 + lane] = v4[16 + lane]; \
+            uint8 k8 = intel_sub_group_block_read8((global const uint*)(k_cache + kv_off)); \
+            uint8 v8 = intel_sub_group_block_read8((global const uint*)(v_cache + kv_off)); \
+            k_slm_t[  0 + lane][sg] = k8.s0; k_slm_t[ 16 + lane][sg] = k8.s1; \
+            k_slm_t[ 32 + lane][sg] = k8.s2; k_slm_t[ 48 + lane][sg] = k8.s3; \
+            k_slm_t[ 64 + lane][sg] = k8.s4; k_slm_t[ 80 + lane][sg] = k8.s5; \
+            k_slm_t[ 96 + lane][sg] = k8.s6; k_slm_t[112 + lane][sg] = k8.s7; \
+            vsu[  0 + lane] = v8.s0; vsu[ 16 + lane] = v8.s1; \
+            vsu[ 32 + lane] = v8.s2; vsu[ 48 + lane] = v8.s3; \
+            vsu[ 64 + lane] = v8.s4; vsu[ 80 + lane] = v8.s5; \
+            vsu[ 96 + lane] = v8.s6; vsu[112 + lane] = v8.s7; \
         } else { \
-            int dp0 = lane * 4, dp1 = (16 + lane) * 4; \
-            k_slm_t[dp0+0][sg] = 0u; k_slm_t[dp0+1][sg] = 0u; k_slm_t[dp0+2][sg] = 0u; k_slm_t[dp0+3][sg] = 0u; \
-            k_slm_t[dp1+0][sg] = 0u; k_slm_t[dp1+1][sg] = 0u; k_slm_t[dp1+2][sg] = 0u; k_slm_t[dp1+3][sg] = 0u; \
-            ((local uint4*)&v_slm[sg][0])[lane]      = (uint4)(0u); \
-            ((local uint4*)&v_slm[sg][0])[16 + lane] = (uint4)(0u); \
+            k_slm_t[  0 + lane][sg] = 0u; k_slm_t[ 16 + lane][sg] = 0u; \
+            k_slm_t[ 32 + lane][sg] = 0u; k_slm_t[ 48 + lane][sg] = 0u; \
+            k_slm_t[ 64 + lane][sg] = 0u; k_slm_t[ 80 + lane][sg] = 0u; \
+            k_slm_t[ 96 + lane][sg] = 0u; k_slm_t[112 + lane][sg] = 0u; \
+            vsu[  0 + lane] = 0u; vsu[ 16 + lane] = 0u; vsu[ 32 + lane] = 0u; vsu[ 48 + lane] = 0u; \
+            vsu[ 64 + lane] = 0u; vsu[ 80 + lane] = 0u; vsu[ 96 + lane] = 0u; vsu[112 + lane] = 0u; \
         } \
     }
 
@@ -4356,13 +4355,12 @@ kernel void qwen4_qsa_xmx_prefill_v2(
 }
 
 // =========================================================================
-// 20. Wave 2C: Chunked WY Gated DeltaNet Prefill (C = 64, Exact FP32 State + XMX BF16!)
-//     Replaces 2048 sequential token steps with 32 chunk matrix steps (~4-6x faster!)
-//     Numerically guaranteed overflow-free: g_m <= 0 => G[i] - G[j] <= 0 for all j <= i!
+// 37. Wave 3A-final: XMX BF16 DPAS + Exact-FP32 Block-16 Inversion Chunked WY GDN Prep
+//     Grid: (n_chunks, Hv, 1), Local: (128, 1, 1) [8 SGs]
+//     - Exact FP32 diagonal + off-diagonal 16x16 block triangular inversion (zero 32-chunk drift!)
+//     - Packed uint SLM (2xBF16) eliminates 2,600 scalar 16-bit SLM pack ops per SG!
+//     - Coalesced block_read8 for k_norm, q_norm, and V!
 // =========================================================================
-
-// 20a. Parallel Chunk WY Prep (C = 64): computes G, A=(I+A)^-1=T, W, U, K_dec, Q_dec, QK_causal
-//      Grid: (n_chunks, Hv, 1), Local: (64, 1, 1) [4 SGs, lid = 0..63]
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_gdn_wy_prep_c64(
     global const ushort* restrict qkv_conv,    // [M, 2*Hk*128 + Hv*128] BF16
@@ -4370,10 +4368,10 @@ kernel void qwen4_gdn_wy_prep_c64(
     global const float*  restrict k_norm,      // [M, Hk, 128] FP32
     global const float*  restrict dec_in,      // [M, Hv] FP32
     global const float*  restrict bet_in,      // [M, Hv] FP32
-    global ushort*       restrict wy_w,        // [Hv, M, 128] BF16
-    global ushort*       restrict wy_u,        // [Hv, M, 128] BF16
-    global ushort*       restrict wy_kd,       // [Hv, M, 128] BF16
-    global ushort*       restrict wy_qd,       // [Hv, M, 128] BF16
+    global ushort*       restrict wy_w,        // [Hv, n_chunks, 64, 128] BF16
+    global ushort*       restrict wy_u,        // [Hv, n_chunks, 64, 128] BF16
+    global ushort*       restrict wy_kd,       // [Hv, n_chunks, 128, 64] BF16 (TRANSPOSED!)
+    global ushort*       restrict wy_qd,       // [Hv, n_chunks, 64, 128] BF16
     global ushort*       restrict wy_qk,       // [Hv, n_chunks, 64, 64] BF16
     global float*        restrict chunk_g_end, // [Hv, n_chunks] FP32
     const int M,
@@ -4383,8 +4381,8 @@ kernel void qwen4_gdn_wy_prep_c64(
 ) {
     int c    = (int)get_group_id(0);
     int hv   = (int)get_group_id(1);
-    int lid  = (int)get_local_id(0); // 0..63
-    int sg   = lid >> 4;             // 0..3
+    int lid  = (int)get_local_id(0); // 0..127
+    int sg   = lid >> 4;             // 0..7
     int lane = lid & 15;             // 0..15
     int hk   = hv / (Hv / Hk);
     int t0   = c * 64;
@@ -4395,180 +4393,440 @@ kernel void qwen4_gdn_wy_prep_c64(
     local float G_slm[64];
     local float bet_slm[64];
     local float sg_sum[4];
-    local float A_slm[64][65]; // 16.6 KiB: first holds A (strict lower), then T = (I+A)^-1!
-    local float B_slm[64][33]; // 8.4 KiB: 32-dim tile of K / Q / V in exact FP32!
+    local float T_slm[64][65];     // 16.64 KiB: exact FP32 A -> T = (I+A)^-1
+    local uint  Xp_row[64][65];    // 16.64 KiB: [t][k_pair 0..63] packed 2xBF16 (for K@K^T & Q@K^T!)
+    local uint  Xp_col[32][129];   // 16.51 KiB: [t_pair 0..31][d 0..127] packed 2xBF16 (for T@K & T@V!)
+    // Total SLM: 50.3 KiB (fits cleanly in 64 KiB Xe2 SLM!)
 
-    // 1. Cumulative log-decay G[0..L-1] (exact FP32, guaranteed <= 0!)
-    float g_i = (lid < L) ? log(fmax(dec_in[(long)(t0 + lid) * Hv + hv], 1e-30f)) : 0.0f;
-    float g_scan = sub_group_scan_inclusive_add(g_i);
-    if (lane == 15) sg_sum[sg] = g_scan;
+    // 1. Exact FP32 cumulative log-decay G[0..L-1] (guaranteed <= 0)
+    if (lid < 64) {
+        float g_i = (lid < L) ? log(fmax(dec_in[(long)(t0 + lid) * Hv + hv], 1e-30f)) : 0.0f;
+        float g_scan = sub_group_scan_inclusive_add(g_i);
+        if (lane == 15) sg_sum[sg] = g_scan;
+        G_slm[lid] = g_scan;
+        bet_slm[lid] = (lid < L) ? bet_in[(long)(t0 + lid) * Hv + hv] : 0.0f;
+    }
     barrier(CLK_LOCAL_MEM_FENCE);
-    float prefix = 0.0f;
-    if (sg > 0) prefix += sg_sum[0];
-    if (sg > 1) prefix += sg_sum[1];
-    if (sg > 2) prefix += sg_sum[2];
-    float G_val = g_scan + prefix;
-    G_slm[lid] = G_val;
-    bet_slm[lid] = (lid < L) ? bet_in[(long)(t0 + lid) * Hv + hv] : 0.0f;
+    if (lid < 64) {
+        float prefix = 0.0f;
+        if (sg > 0) prefix += sg_sum[0];
+        if (sg > 1) prefix += sg_sum[1];
+        if (sg > 2) prefix += sg_sum[2];
+        G_slm[lid] += prefix;
+    }
     barrier(CLK_LOCAL_MEM_FENCE);
 
     float G_end = G_slm[L - 1];
     if (lid == 0) chunk_g_end[(long)hv * n_chunks + c] = exp(G_end);
 
-    // 2. Build strict lower-triangular A[i, j] = bet[i] * exp(G[i] - G[j]) * (k_i . k_j) for j < i
-    //    Initialize A_slm[i][j] = 0 for all i, j
-    for (int i = 0; i < 64; ++i) A_slm[i][lid] = 0.0f;
-    barrier(CLK_LOCAL_MEM_FENCE);
+    long chunk_128_base = ((long)hv * n_chunks + c) * (64 * 128);
+    long chunk_64_base  = ((long)hv * n_chunks + c) * (64 * 64);
+    int i0 = sg * 8;
 
-    // Accumulate K @ K^T across 4 slices of 32 dims in exact FP32!
-    for (int d0 = 0; d0 < 128; d0 += 32) {
-        if (lid < L) {
-            global const float* kp = k_norm + ((long)(t0 + lid) * Hk + hk) * 128 + d0;
-            #pragma unroll
-            for (int d = 0; d < 32; ++d) B_slm[lid][d] = kp[d];
+    // 2. Coalesced block_read8 of K -> pack BOTH Xp_row[t][kp] AND Xp_col[tp][d] in ONE pass!
+    for (int r2 = 0; r2 < 4; ++r2) {
+        int tp = sg * 4 + r2; // 0..31 (pair of rows 2*tp, 2*tp+1)
+        int i_ev = 2 * tp;
+        int i_od = 2 * tp + 1;
+        ushort ke[8], ko[8];
+        if (i_ev < L) {
+            uint8 raw = intel_sub_group_block_read8((global const uint*)(k_norm + ((long)(t0 + i_ev) * Hk + hk) * 128));
+            ke[0] = f32_to_bf16(as_float(raw.s0)); ke[1] = f32_to_bf16(as_float(raw.s1));
+            ke[2] = f32_to_bf16(as_float(raw.s2)); ke[3] = f32_to_bf16(as_float(raw.s3));
+            ke[4] = f32_to_bf16(as_float(raw.s4)); ke[5] = f32_to_bf16(as_float(raw.s5));
+            ke[6] = f32_to_bf16(as_float(raw.s6)); ke[7] = f32_to_bf16(as_float(raw.s7));
         } else {
             #pragma unroll
-            for (int d = 0; d < 32; ++d) B_slm[lid][d] = 0.0f;
+            for (int j = 0; j < 8; ++j) ke[j] = (ushort)0;
         }
-        barrier(CLK_LOCAL_MEM_FENCE);
-        // Thread lid = row i computes dot(K[i], K[j]) for all j < i
-        if (lid < L) {
-            for (int j = 0; j < lid; ++j) {
-                float dot = A_slm[lid][j];
-                #pragma unroll
-                for (int d = 0; d < 32; ++d) dot = fma(B_slm[lid][d], B_slm[j][d], dot);
-                A_slm[lid][j] = dot;
+        if (i_od < L) {
+            uint8 raw = intel_sub_group_block_read8((global const uint*)(k_norm + ((long)(t0 + i_od) * Hk + hk) * 128));
+            ko[0] = f32_to_bf16(as_float(raw.s0)); ko[1] = f32_to_bf16(as_float(raw.s1));
+            ko[2] = f32_to_bf16(as_float(raw.s2)); ko[3] = f32_to_bf16(as_float(raw.s3));
+            ko[4] = f32_to_bf16(as_float(raw.s4)); ko[5] = f32_to_bf16(as_float(raw.s5));
+            ko[6] = f32_to_bf16(as_float(raw.s6)); ko[7] = f32_to_bf16(as_float(raw.s7));
+        } else {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) ko[j] = (ushort)0;
+        }
+        // Store Xp_col[tp][j*16 + lane] = (ke[j] | ko[j]<<16) AND Xp_row[i][kp] via shuffle!
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            Xp_col[tp][j * 16 + lane] = (uint)ke[j] | ((uint)ko[j] << 16);
+            // Pair adjacent lanes (2*p, 2*p+1) for Xp_row!
+            ushort ke_hi = sub_group_shuffle_down(ke[j], 1);
+            ushort ko_hi = sub_group_shuffle_down(ko[j], 1);
+            if ((lane & 1) == 0) {
+                int kp = j * 8 + (lane >> 1);
+                Xp_row[i_ev][kp] = (uint)ke[j] | ((uint)ke_hi << 16);
+                Xp_row[i_od][kp] = (uint)ko[j] | ((uint)ko_hi << 16);
             }
         }
-        barrier(CLK_LOCAL_MEM_FENCE);
-    }
-
-    if (lid < L) {
-        float bi = bet_slm[lid];
-        float gi = G_slm[lid];
-        for (int j = 0; j < lid; ++j) {
-            A_slm[lid][j] = bi * exp(gi - G_slm[j]) * A_slm[lid][j];
-        }
-        A_slm[lid][lid] = 1.0f;
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    // 3. Invert unit lower-triangular (I + A) in-place -> T = (I + A)^-1 in A_slm!
-    //    For i = 1..L-1, all columns j = lid < i read row i BEFORE anyone writes row i (WAR-race-free!).
-    for (int i = 1; i < L; ++i) {
-        float s = 0.0f;
-        if (lid < i) {
-            s = -A_slm[i][lid];
-            for (int m = lid + 1; m < i; ++m) {
-                s = fma(-A_slm[i][m], A_slm[m][lid], s);
+    // 2b. Emit TRANSPOSED wy_kd[hv, c, k, t] = exp(G_end - G[t]) * K[t, k] using packed uint Xp_col!
+    {
+        float sc_e[2], sc_o[2];
+        #pragma unroll
+        for (int jb = 0; jb < 2; ++jb) {
+            int tp = jb * 16 + lane;
+            int ie = 2 * tp, io = 2 * tp + 1;
+            sc_e[jb] = (ie < L) ? exp(G_end - G_slm[ie]) : 0.0f;
+            sc_o[jb] = (io < L) ? exp(G_end - G_slm[io]) : 0.0f;
+        }
+        int k_sg0 = sg * 16;
+        for (int r = 0; r < 16; ++r) {
+            int k = k_sg0 + r;
+            global uint* kdp = (global uint*)(wy_kd + chunk_128_base + (long)k * 64);
+            #pragma unroll
+            for (int jb = 0; jb < 2; ++jb) {
+                int tp = jb * 16 + lane;
+                uint pk = Xp_col[tp][k];
+                ushort ve = (2 * tp     < L) ? f32_to_bf16(bf16_to_f32((ushort)(pk & 0xFFFFu)) * sc_e[jb]) : (ushort)0;
+                ushort vo = (2 * tp + 1 < L) ? f32_to_bf16(bf16_to_f32((ushort)(pk >> 16))     * sc_o[jb]) : (ushort)0;
+                kdp[tp] = (uint)ve | ((uint)vo << 16);
             }
         }
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (lid < i) A_slm[i][lid] = s;
-        barrier(CLK_LOCAL_MEM_FENCE);
     }
 
-    // 4. Emit W = T @ (bet * exp(G) * K), K_dec = exp(G_end - G) * K, U = T @ (bet * V) in 32-dim slices!
-    long head_base = (long)hv * M * 128;
-    for (int d0 = 0; d0 < 128; d0 += 32) {
-        // 4a. K -> W & K_dec
-        if (lid < L) {
-            float sc_w = bet_slm[lid] * exp(G_slm[lid]);
-            float sc_kd = exp(G_end - G_slm[lid]);
-            global const float* kp = k_norm + ((long)(t0 + lid) * Hk + hk) * 128 + d0;
-            global ushort* kdp = wy_kd + head_base + (long)(t0 + lid) * 128 + d0;
+    // 3. Strict lower-triangular A = bet[i]*exp(G[i]-G[j])*(K @ K^T) via XMX DPAS + packed Xp_row!
+    for (int jb = 0; jb < 4; ++jb) {
+        int j0 = jb * 16;
+        int jj = j0 + lane;
+        if (j0 > i0 + 7) {
             #pragma unroll
-            for (int d = 0; d < 32; ++d) {
-                float kv = kp[d];
-                B_slm[lid][d] = kv * sc_w;
-                kdp[d] = f32_to_bf16(kv * sc_kd);
-            }
+            for (int r = 0; r < 8; ++r) T_slm[i0 + r][jj] = 0.0f;
+            continue;
         }
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (lid < L) {
-            global ushort* wp = wy_w + head_base + (long)(t0 + lid) * 128 + d0;
-            for (int d = 0; d < 32; ++d) {
-                float acc = B_slm[lid][d]; // T[lid][lid] == 1.0
-                for (int j = 0; j < lid; ++j) acc = fma(A_slm[lid][j], B_slm[j][d], acc);
-                wp[d] = f32_to_bf16(acc);
-            }
+        float8 acc = (float8)(0.0f);
+        for (int kb = 0; kb < 8; ++kb) {
+            int kp0 = kb * 8;
+            int kp_lane = kp0 + (lane >> 1);
+            int hi_shift = (lane & 1) << 4;
+            short8 a_k = (short8)(
+                (short)((Xp_row[i0 + 0][kp_lane] >> hi_shift) & 0xFFFFu),
+                (short)((Xp_row[i0 + 1][kp_lane] >> hi_shift) & 0xFFFFu),
+                (short)((Xp_row[i0 + 2][kp_lane] >> hi_shift) & 0xFFFFu),
+                (short)((Xp_row[i0 + 3][kp_lane] >> hi_shift) & 0xFFFFu),
+                (short)((Xp_row[i0 + 4][kp_lane] >> hi_shift) & 0xFFFFu),
+                (short)((Xp_row[i0 + 5][kp_lane] >> hi_shift) & 0xFFFFu),
+                (short)((Xp_row[i0 + 6][kp_lane] >> hi_shift) & 0xFFFFu),
+                (short)((Xp_row[i0 + 7][kp_lane] >> hi_shift) & 0xFFFFu)
+            );
+            int8 b_k = (int8)(
+                as_int(Xp_row[jj][kp0 + 0]), as_int(Xp_row[jj][kp0 + 1]),
+                as_int(Xp_row[jj][kp0 + 2]), as_int(Xp_row[jj][kp0 + 3]),
+                as_int(Xp_row[jj][kp0 + 4]), as_int(Xp_row[jj][kp0 + 5]),
+                as_int(Xp_row[jj][kp0 + 6]), as_int(Xp_row[jj][kp0 + 7])
+            );
+            acc = intel_sub_group_bf16_bf16_matrix_mad_k16(a_k, b_k, acc);
         }
-        barrier(CLK_LOCAL_MEM_FENCE);
-
-        // 4b. V -> U
-        if (lid < L) {
-            float bi = bet_slm[lid];
-            global const ushort* vp = qkv_conv + (long)(t0 + lid) * c_qkv + qk_dim + hv * 128 + d0;
-            #pragma unroll
-            for (int d = 0; d < 32; ++d) B_slm[lid][d] = bf16_to_f32(vp[d]) * bi;
+        float gj = G_slm[jj];
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            int ii = i0 + r;
+            float v = 0.0f;
+            if (ii < L && jj < ii) v = bet_slm[ii] * exp(G_slm[ii] - gj) * acc[r];
+            else if (ii == jj)     v = 1.0f;
+            T_slm[ii][jj] = v;
         }
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (lid < L) {
-            global ushort* up = wy_u + head_base + (long)(t0 + lid) * 128 + d0;
-            for (int d = 0; d < 32; ++d) {
-                float acc = B_slm[lid][d]; // T[lid][lid] == 1.0
-                for (int j = 0; j < lid; ++j) acc = fma(A_slm[lid][j], B_slm[j][d], acc);
-                up[d] = f32_to_bf16(acc);
-            }
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
     }
-
-    // 5. Emit Q_dec = exp(G) * Q and QK_causal[i, j] = (j <= i) ? exp(G[i] - G[j]) * (Q_i . K_j) : 0
-    for (int i = 0; i < 64; ++i) A_slm[i][lid] = 0.0f;
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    for (int d0 = 0; d0 < 128; d0 += 32) {
-        if (lid < L) {
-            global const float* kp = k_norm + ((long)(t0 + lid) * Hk + hk) * 128 + d0;
-            #pragma unroll
-            for (int d = 0; d < 32; ++d) B_slm[lid][d] = kp[d];
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (lid < L) {
-            float q_loc[32];
-            float sc_qd = exp(G_slm[lid]);
-            global const float* qp = q_norm + ((long)(t0 + lid) * Hk + hk) * 128 + d0;
-            global ushort* qdp = wy_qd + head_base + (long)(t0 + lid) * 128 + d0;
-            #pragma unroll
-            for (int d = 0; d < 32; ++d) {
-                float qv = qp[d];
-                q_loc[d] = qv;
-                qdp[d] = f32_to_bf16(qv * sc_qd);
+    // 4. EXACT FP32 Block-16 Parallel Triangular Inversion T = (I + A)^-1 (ZERO BF16 rounding drift!)
+    // 4a. Invert four 16x16 diagonal blocks in registers (ZERO barriers!)
+    if (sg < 4) {
+        int b0 = sg * 16;
+        float col_t[16];
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) col_t[i] = T_slm[b0 + i][b0 + lane];
+        for (int i = 1; i < 16; ++i) {
+            float s = (lane < i) ? -col_t[i] : ((lane == i) ? 1.0f : 0.0f);
+            for (int m = 0; m < i; ++m) {
+                float a_im = sub_group_broadcast(col_t[i], m);
+                if (lane < m) s = fma(-a_im, col_t[m], s);
             }
-            for (int j = 0; j <= lid; ++j) {
-                float dot = A_slm[lid][j];
-                #pragma unroll
-                for (int d = 0; d < 32; ++d) dot = fma(q_loc[d], B_slm[j][d], dot);
-                A_slm[lid][j] = dot;
-            }
+            col_t[i] = s;
         }
-        barrier(CLK_LOCAL_MEM_FENCE);
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) T_slm[b0 + i][b0 + lane] = col_t[i];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    // Helper: EXACT FP32 8x16 matmul C_acc += A[rA..+7, cA..+15] @ B[rB..+15, cB..+15] (16 FMAs/row, <0.5ms total!)
+    #define WY_B16_FP32(RA, CA, RB, CB, ACC) { \
+        for (int _k = 0; _k < 16; ++_k) { \
+            float _bk = T_slm[(RB) + _k][(CB) + lane]; \
+            (ACC).s0 = fma(T_slm[(RA) + 0][(CA) + _k], _bk, (ACC).s0); \
+            (ACC).s1 = fma(T_slm[(RA) + 1][(CA) + _k], _bk, (ACC).s1); \
+            (ACC).s2 = fma(T_slm[(RA) + 2][(CA) + _k], _bk, (ACC).s2); \
+            (ACC).s3 = fma(T_slm[(RA) + 3][(CA) + _k], _bk, (ACC).s3); \
+            (ACC).s4 = fma(T_slm[(RA) + 4][(CA) + _k], _bk, (ACC).s4); \
+            (ACC).s5 = fma(T_slm[(RA) + 5][(CA) + _k], _bk, (ACC).s5); \
+            (ACC).s6 = fma(T_slm[(RA) + 6][(CA) + _k], _bk, (ACC).s6); \
+            (ACC).s7 = fma(T_slm[(RA) + 7][(CA) + _k], _bk, (ACC).s7); \
+        } \
     }
 
-    long qk_base = ((long)hv * n_chunks + c) * 64 * 64;
-    global ushort* qk_row = wy_qk + qk_base + (long)lid * 64;
-    if (lid < L) {
-        float gi = G_slm[lid];
-        for (int j = 0; j < 64; ++j) {
-            float val = (j <= lid) ? (exp(gi - G_slm[j]) * A_slm[lid][j]) : 0.0f;
-            qk_row[j] = f32_to_bf16(val);
+    // 4b. Stage 1: subdiag 1 blocks (1,0), (2,1), (3,2) in parallel
+    if (sg < 6) {
+        int blk = sg >> 1; int bi = blk + 1, bj = blk; int rh = (sg & 1) * 8;
+        float8 m_acc = (float8)(0.0f);
+        WY_B16_FP32(bi * 16 + rh, bj * 16, bj * 16, bj * 16, m_acc);
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) T_slm[bj * 16 + rh + r][bi * 16 + lane] = m_acc[r];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    {
+        float8 t_acc = (float8)(0.0f);
+        if (sg < 6) {
+            int blk = sg >> 1; int bi = blk + 1, bj = blk; int rh = (sg & 1) * 8;
+            WY_B16_FP32(bi * 16 + rh, bi * 16, bj * 16, bi * 16, t_acc);
         }
-    } else {
-        for (int j = 0; j < 64; ++j) qk_row[j] = (ushort)0;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (sg < 6) {
+            int blk = sg >> 1; int bi = blk + 1, bj = blk; int rh = (sg & 1) * 8;
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) T_slm[bj * 16 + rh + r][bi * 16 + lane] = -t_acc[r];
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    // 4c. Stage 2: subdiag 2 blocks (2,0), (3,1) in parallel
+    if (sg < 4) {
+        int blk = sg >> 1; int bi = blk + 2, bj = blk, bm = blk + 1; int rh = (sg & 1) * 8;
+        float8 m_acc = (float8)(0.0f);
+        WY_B16_FP32(bi * 16 + rh, bj * 16, bj * 16, bj * 16, m_acc);
+        WY_B16_FP32(bi * 16 + rh, bm * 16, bj * 16, bm * 16, m_acc);
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) T_slm[bj * 16 + rh + r][bi * 16 + lane] = m_acc[r];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    {
+        float8 t_acc = (float8)(0.0f);
+        if (sg < 4) {
+            int blk = sg >> 1; int bi = blk + 2, bj = blk; int rh = (sg & 1) * 8;
+            WY_B16_FP32(bi * 16 + rh, bi * 16, bj * 16, bi * 16, t_acc);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (sg < 4) {
+            int blk = sg >> 1; int bi = blk + 2, bj = blk; int rh = (sg & 1) * 8;
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) T_slm[bj * 16 + rh + r][bi * 16 + lane] = -t_acc[r];
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    // 4d. Stage 3: subdiag 3 block (3,0)
+    if (sg < 2) {
+        int rh = (sg & 1) * 8;
+        float8 m_acc = (float8)(0.0f);
+        WY_B16_FP32(48 + rh,  0,  0,  0, m_acc);
+        WY_B16_FP32(48 + rh, 16,  0, 16, m_acc);
+        WY_B16_FP32(48 + rh, 32,  0, 32, m_acc);
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) T_slm[rh + r][48 + lane] = m_acc[r];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    {
+        float8 t_acc = (float8)(0.0f);
+        if (sg < 2) {
+            int rh = (sg & 1) * 8;
+            WY_B16_FP32(48 + rh, 48,  0, 48, t_acc);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (sg < 2) {
+            int rh = (sg & 1) * 8;
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) T_slm[rh + r][48 + lane] = -t_acc[r];
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    #undef WY_B16_FP32
+
+    // 4e. Move 6 off-diagonal blocks from upper (bj, bi) -> lower (bi, bj) & zero upper
+    {
+        int bi_l = i0 >> 4;
+        for (int jb = 0; jb < 4; ++jb) {
+            int j0 = jb * 16;
+            if (jb < bi_l) {
+                int rh = i0 & 15;
+                #pragma unroll
+                for (int r = 0; r < 8; ++r)
+                    T_slm[i0 + r][j0 + lane] = T_slm[j0 + rh + r][bi_l * 16 + lane];
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (int jb = 0; jb < 4; ++jb) {
+            int j0 = jb * 16;
+            if (jb > bi_l) {
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) T_slm[i0 + r][j0 + lane] = 0.0f;
+            }
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    // 5. Emit W = T @ (bet * exp(G) * K) via XMX DPAS + pre-packed uint Xp_col (8 SLM reads vs 32 ops!)
+    #define LOAD_XP_COL(JP0, D0) (int8)( \
+        as_int(Xp_col[(JP0)+0][(D0)+lane]), as_int(Xp_col[(JP0)+1][(D0)+lane]), \
+        as_int(Xp_col[(JP0)+2][(D0)+lane]), as_int(Xp_col[(JP0)+3][(D0)+lane]), \
+        as_int(Xp_col[(JP0)+4][(D0)+lane]), as_int(Xp_col[(JP0)+5][(D0)+lane]), \
+        as_int(Xp_col[(JP0)+6][(D0)+lane]), as_int(Xp_col[(JP0)+7][(D0)+lane])  \
+    )
+    {
+        short8 a_tw0 = (short8)(0), a_tw1 = (short8)(0), a_tw2 = (short8)(0), a_tw3 = (short8)(0);
+        float sc0 = (lane < L) ? (bet_slm[lane] * exp(G_slm[lane])) : 0.0f;
+        float sc1 = (16 + lane < L) ? (bet_slm[16 + lane] * exp(G_slm[16 + lane])) : 0.0f;
+        float sc2 = (32 + lane < L) ? (bet_slm[32 + lane] * exp(G_slm[32 + lane])) : 0.0f;
+        float sc3 = (48 + lane < L) ? (bet_slm[48 + lane] * exp(G_slm[48 + lane])) : 0.0f;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            int ii = i0 + r;
+            if (ii < L) {
+                a_tw0[r] = (short)f32_to_bf16(T_slm[ii][ 0 + lane] * sc0);
+                if (i0 + 7 >= 16) a_tw1[r] = (short)f32_to_bf16(T_slm[ii][16 + lane] * sc1);
+                if (i0 + 7 >= 32) a_tw2[r] = (short)f32_to_bf16(T_slm[ii][32 + lane] * sc2);
+                if (i0 + 7 >= 48) a_tw3[r] = (short)f32_to_bf16(T_slm[ii][48 + lane] * sc3);
+            }
+        }
+        for (int db = 0; db < 8; ++db) {
+            int d0 = db * 16;
+            float8 w_acc = (float8)(0.0f);
+            w_acc = intel_sub_group_bf16_bf16_matrix_mad_k16(a_tw0, LOAD_XP_COL( 0, d0), w_acc);
+            if (i0 + 7 >= 16) w_acc = intel_sub_group_bf16_bf16_matrix_mad_k16(a_tw1, LOAD_XP_COL( 8, d0), w_acc);
+            if (i0 + 7 >= 32) w_acc = intel_sub_group_bf16_bf16_matrix_mad_k16(a_tw2, LOAD_XP_COL(16, d0), w_acc);
+            if (i0 + 7 >= 48) w_acc = intel_sub_group_bf16_bf16_matrix_mad_k16(a_tw3, LOAD_XP_COL(24, d0), w_acc);
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                wy_w[chunk_128_base + (long)(i0 + r) * 128 + d0 + lane] = (i0 + r < L) ? f32_to_bf16(w_acc[r]) : (ushort)0;
+            }
+        }
+    }
+
+    // 6. Coalesced block_read8 of Q -> Emit Q_dec & causal QK via XMX DPAS + packed Xp_row!
+    {
+        float8 qk0 = (float8)(0.0f), qk1 = (float8)(0.0f), qk2 = (float8)(0.0f), qk3 = (float8)(0.0f);
+        short q_bf[8][8];
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            int ii = i0 + r;
+            if (ii < L) {
+                float eg = exp(G_slm[ii]);
+                uint8 raw = intel_sub_group_block_read8((global const uint*)(q_norm + ((long)(t0 + ii) * Hk + hk) * 128));
+                float q0 = as_float(raw.s0), q1 = as_float(raw.s1), q2 = as_float(raw.s2), q3 = as_float(raw.s3);
+                float q4 = as_float(raw.s4), q5 = as_float(raw.s5), q6 = as_float(raw.s6), q7 = as_float(raw.s7);
+                q_bf[r][0] = (short)f32_to_bf16(q0); q_bf[r][1] = (short)f32_to_bf16(q1);
+                q_bf[r][2] = (short)f32_to_bf16(q2); q_bf[r][3] = (short)f32_to_bf16(q3);
+                q_bf[r][4] = (short)f32_to_bf16(q4); q_bf[r][5] = (short)f32_to_bf16(q5);
+                q_bf[r][6] = (short)f32_to_bf16(q6); q_bf[r][7] = (short)f32_to_bf16(q7);
+                ushort8 qd8 = (ushort8)(
+                    f32_to_bf16(q0 * eg), f32_to_bf16(q1 * eg), f32_to_bf16(q2 * eg), f32_to_bf16(q3 * eg),
+                    f32_to_bf16(q4 * eg), f32_to_bf16(q5 * eg), f32_to_bf16(q6 * eg), f32_to_bf16(q7 * eg)
+                );
+                intel_sub_group_block_write_us8(wy_qd + chunk_128_base + (long)ii * 128, qd8);
+            } else {
+                #pragma unroll
+                for (int kb = 0; kb < 8; ++kb) q_bf[r][kb] = (short)0;
+                intel_sub_group_block_write_us8(wy_qd + chunk_128_base + (long)ii * 128, (ushort8)(0));
+            }
+        }
+        for (int kb = 0; kb < 8; ++kb) {
+            int kp0 = kb * 8;
+            short8 a_q = (short8)(
+                q_bf[0][kb], q_bf[1][kb], q_bf[2][kb], q_bf[3][kb],
+                q_bf[4][kb], q_bf[5][kb], q_bf[6][kb], q_bf[7][kb]
+            );
+            #define QK_STEP_P(J0, ACC) { \
+                int jj = (J0) + lane; \
+                int8 _bk = (int8)( \
+                    as_int(Xp_row[jj][kp0+0]), as_int(Xp_row[jj][kp0+1]), \
+                    as_int(Xp_row[jj][kp0+2]), as_int(Xp_row[jj][kp0+3]), \
+                    as_int(Xp_row[jj][kp0+4]), as_int(Xp_row[jj][kp0+5]), \
+                    as_int(Xp_row[jj][kp0+6]), as_int(Xp_row[jj][kp0+7])  \
+                ); \
+                (ACC) = intel_sub_group_bf16_bf16_matrix_mad_k16(a_q, _bk, (ACC)); \
+            }
+            QK_STEP_P(0, qk0);
+            if (i0 + 7 >= 16) QK_STEP_P(16, qk1);
+            if (i0 + 7 >= 32) QK_STEP_P(32, qk2);
+            if (i0 + 7 >= 48) QK_STEP_P(48, qk3);
+            #undef QK_STEP_P
+        }
+        #define STORE_QK_P(J0, ACC) { \
+            int jj = (J0) + lane; \
+            float gj = G_slm[jj]; \
+            for (int r = 0; r < 8; ++r) { \
+                int ii = i0 + r; \
+                wy_qk[chunk_64_base + (long)ii * 64 + jj] = (ii < L && jj <= ii) ? f32_to_bf16(exp(G_slm[ii] - gj) * (ACC)[r]) : (ushort)0; \
+            } \
+        }
+        STORE_QK_P( 0, qk0); STORE_QK_P(16, qk1); STORE_QK_P(32, qk2); STORE_QK_P(48, qk3);
+        #undef STORE_QK_P
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    // 7. Coalesced block_read_us8 of V -> pack Xp_col & Emit U = T @ (bet * V) via XMX DPAS!
+    for (int r2 = 0; r2 < 4; ++r2) {
+        int tp = sg * 4 + r2;
+        int i_ev = 2 * tp, i_od = 2 * tp + 1;
+        ushort8 ve = (i_ev < L) ? intel_sub_group_block_read_us8(qkv_conv + (long)(t0 + i_ev) * c_qkv + qk_dim + hv * 128) : (ushort8)(0);
+        ushort8 vo = (i_od < L) ? intel_sub_group_block_read_us8(qkv_conv + (long)(t0 + i_od) * c_qkv + qk_dim + hv * 128) : (ushort8)(0);
+        Xp_col[tp][  0 + lane] = (uint)ve.s0 | ((uint)vo.s0 << 16);
+        Xp_col[tp][ 16 + lane] = (uint)ve.s1 | ((uint)vo.s1 << 16);
+        Xp_col[tp][ 32 + lane] = (uint)ve.s2 | ((uint)vo.s2 << 16);
+        Xp_col[tp][ 48 + lane] = (uint)ve.s3 | ((uint)vo.s3 << 16);
+        Xp_col[tp][ 64 + lane] = (uint)ve.s4 | ((uint)vo.s4 << 16);
+        Xp_col[tp][ 80 + lane] = (uint)ve.s5 | ((uint)vo.s5 << 16);
+        Xp_col[tp][ 96 + lane] = (uint)ve.s6 | ((uint)vo.s6 << 16);
+        Xp_col[tp][112 + lane] = (uint)ve.s7 | ((uint)vo.s7 << 16);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    {
+        short8 a_tu0 = (short8)(0), a_tu1 = (short8)(0), a_tu2 = (short8)(0), a_tu3 = (short8)(0);
+        float b0 = (lane < L) ? bet_slm[lane] : 0.0f;
+        float b1 = (16 + lane < L) ? bet_slm[16 + lane] : 0.0f;
+        float b2 = (32 + lane < L) ? bet_slm[32 + lane] : 0.0f;
+        float b3 = (48 + lane < L) ? bet_slm[48 + lane] : 0.0f;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            int ii = i0 + r;
+            if (ii < L) {
+                a_tu0[r] = (short)f32_to_bf16(T_slm[ii][ 0 + lane] * b0);
+                if (i0 + 7 >= 16) a_tu1[r] = (short)f32_to_bf16(T_slm[ii][16 + lane] * b1);
+                if (i0 + 7 >= 32) a_tu2[r] = (short)f32_to_bf16(T_slm[ii][32 + lane] * b2);
+                if (i0 + 7 >= 48) a_tu3[r] = (short)f32_to_bf16(T_slm[ii][48 + lane] * b3);
+            }
+        }
+        for (int db = 0; db < 8; ++db) {
+            int d0 = db * 16;
+            float8 u_acc = (float8)(0.0f);
+            u_acc = intel_sub_group_bf16_bf16_matrix_mad_k16(a_tu0, LOAD_XP_COL( 0, d0), u_acc);
+            if (i0 + 7 >= 16) u_acc = intel_sub_group_bf16_bf16_matrix_mad_k16(a_tu1, LOAD_XP_COL( 8, d0), u_acc);
+            if (i0 + 7 >= 32) u_acc = intel_sub_group_bf16_bf16_matrix_mad_k16(a_tu2, LOAD_XP_COL(16, d0), u_acc);
+            if (i0 + 7 >= 48) u_acc = intel_sub_group_bf16_bf16_matrix_mad_k16(a_tu3, LOAD_XP_COL(24, d0), u_acc);
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                wy_u[chunk_128_base + (long)(i0 + r) * 128 + d0 + lane] = (i0 + r < L) ? f32_to_bf16(u_acc[r]) : (ushort)0;
+            }
+        }
+        #undef LOAD_XP_COL
     }
 }
 
-// 20b. Inter-Chunk XMX FP32-State WY Recurrence (C = 64, 256-GRF, 0-spill!)
-//      S_fp32[16 v-rows, 128 k-dims] stays in native DPAS register layout (s0, s1 = 16 floats/lane)
-//      across ALL chunks! Only 28 XMX DPAS per 64 tokens!
-//      Grid: (Hv, 8, 1), Local: (128, 1, 1) [8 SGs]
+// =========================================================================
+// 38. Wave 3A: 32-v-row 2D-Block-Read Exact-FP32-State XMX Chunked WY Recurrence
+//     Grid: (Hv, 4, 1), Local: (128, 1, 1) [8 SGs]
+//     2x DRAM reuse of wy_w, wy_qd, wy_qk, wy_kd_t + ZERO scalar strided loads!
+// =========================================================================
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_gdn_wy_recur_c64(
-    global const ushort* restrict wy_w,        // [Hv, M, 128] BF16
-    global const ushort* restrict wy_u,        // [Hv, M, 128] BF16
-    global const ushort* restrict wy_kd,       // [Hv, M, 128] BF16
-    global const ushort* restrict wy_qd,       // [Hv, M, 128] BF16
+    global const ushort* restrict wy_w,        // [Hv, n_chunks, 64, 128] BF16
+    global const ushort* restrict wy_u,        // [Hv, n_chunks, 64, 128] BF16
+    global const ushort* restrict wy_kd,       // [Hv, n_chunks, 128, 64] BF16 (TRANSPOSED!)
+    global const ushort* restrict wy_qd,       // [Hv, n_chunks, 64, 128] BF16
     global const ushort* restrict wy_qk,       // [Hv, n_chunks, 64, 64] BF16
     global const float*  restrict chunk_g_end, // [Hv, n_chunks] FP32
     global float*        restrict S_state,     // [Hv, 128, 128] FP32
@@ -4580,161 +4838,180 @@ kernel void qwen4_gdn_wy_recur_c64(
     const int write_out
 ) {
     int hv   = (int)get_group_id(0);
-    int vblk = (int)get_group_id(1); // 0..7 -> 16 v-rows per WG!
+    int vblk = (int)get_group_id(1); // 0..3 -> 32 v-rows per WG!
     int lid  = (int)get_local_id(0); // 0..127
     int sg   = lid >> 4;             // 0..7
     int lane = lid & 15;             // 0..15
-    int v0   = vblk * 16;
+    int v0   = vblk * 32;
 
-    // SG sg owns k = sg*16 .. sg*16+15; lane owns v = v0 + lane!
-    // s0[r] = S[v0 + lane, sg*16 + r] (r=0..7), s1[r] = S[v0 + lane, sg*16 + 8 + r] (r=0..7)!
-    global float* s_row = S_state + ((long)hv * 128 + (v0 + lane)) * 128 + sg * 16;
-    float8 s0 = (float8)(s_row[0], s_row[1], s_row[2], s_row[3], s_row[4], s_row[5], s_row[6], s_row[7]);
-    float8 s1 = (float8)(s_row[8], s_row[9], s_row[10], s_row[11], s_row[12], s_row[13], s_row[14], s_row[15]);
+    global float* sA_row = S_state + ((long)hv * 128 + (v0 +      lane)) * 128 + sg * 16;
+    global float* sB_row = S_state + ((long)hv * 128 + (v0 + 16 + lane)) * 128 + sg * 16;
+    float8 sA0 = (float8)(sA_row[0], sA_row[1], sA_row[2], sA_row[3], sA_row[4], sA_row[5], sA_row[6], sA_row[7]);
+    float8 sA1 = (float8)(sA_row[8], sA_row[9], sA_row[10], sA_row[11], sA_row[12], sA_row[13], sA_row[14], sA_row[15]);
+    float8 sB0 = (float8)(sB_row[0], sB_row[1], sB_row[2], sB_row[3], sB_row[4], sB_row[5], sB_row[6], sB_row[7]);
+    float8 sB1 = (float8)(sB_row[8], sB_row[9], sB_row[10], sB_row[11], sB_row[12], sB_row[13], sB_row[14], sB_row[15]);
 
-    local uint   S_bf16_t[64][17]; // 4.35 KiB: [k_pair 0..63][v 0..15] packed 2xBF16!
-    local ushort U_corr[64][17];   // 2.18 KiB: [t 0..63][v 0..15] BF16!
-    local ushort K_slm[64][17];    // 2.18 KiB? No, K_dec is [64, 128] -> use 16x128 tile or load directly!
+    local uint   S_bf16_t[64][33]; // 8.45 KiB: [k_pair 0..63][v 0..31]
+    local ushort U_corr[64][33];   // 4.22 KiB: [t 0..63][v 0..31]
 
-    long head_base = (long)hv * M * 128;
+    int i0 = sg * 8;
+    int kp0 = sg * 8;
 
     for (int c = 0; c < n_chunks; ++c) {
         int t0 = c * 64;
         int L  = min(64, M - t0);
+        long c128 = ((long)hv * n_chunks + c) * (64 * 128);
+        long c64  = ((long)hv * n_chunks + c) * (64 * 64);
 
-        // 1. Pack FP32 (s0, s1) -> S_bf16_t[sg*8 + 0..7][lane] (ZERO bank conflicts, 0 shuffles!)
-        int kp0 = sg * 8;
-        S_bf16_t[kp0 + 0][lane] = (uint)f32_to_bf16(s0.s0) | ((uint)f32_to_bf16(s0.s1) << 16);
-        S_bf16_t[kp0 + 1][lane] = (uint)f32_to_bf16(s0.s2) | ((uint)f32_to_bf16(s0.s3) << 16);
-        S_bf16_t[kp0 + 2][lane] = (uint)f32_to_bf16(s0.s4) | ((uint)f32_to_bf16(s0.s5) << 16);
-        S_bf16_t[kp0 + 3][lane] = (uint)f32_to_bf16(s0.s6) | ((uint)f32_to_bf16(s0.s7) << 16);
-        S_bf16_t[kp0 + 4][lane] = (uint)f32_to_bf16(s1.s0) | ((uint)f32_to_bf16(s1.s1) << 16);
-        S_bf16_t[kp0 + 5][lane] = (uint)f32_to_bf16(s1.s2) | ((uint)f32_to_bf16(s1.s3) << 16);
-        S_bf16_t[kp0 + 6][lane] = (uint)f32_to_bf16(s1.s4) | ((uint)f32_to_bf16(s1.s5) << 16);
-        S_bf16_t[kp0 + 7][lane] = (uint)f32_to_bf16(s1.s6) | ((uint)f32_to_bf16(s1.s7) << 16);
+        // 1. Pack exact FP32 (sA, sB) -> S_bf16_t
+        S_bf16_t[kp0 + 0][     lane] = (uint)f32_to_bf16(sA0.s0) | ((uint)f32_to_bf16(sA0.s1) << 16);
+        S_bf16_t[kp0 + 1][     lane] = (uint)f32_to_bf16(sA0.s2) | ((uint)f32_to_bf16(sA0.s3) << 16);
+        S_bf16_t[kp0 + 2][     lane] = (uint)f32_to_bf16(sA0.s4) | ((uint)f32_to_bf16(sA0.s5) << 16);
+        S_bf16_t[kp0 + 3][     lane] = (uint)f32_to_bf16(sA0.s6) | ((uint)f32_to_bf16(sA0.s7) << 16);
+        S_bf16_t[kp0 + 4][     lane] = (uint)f32_to_bf16(sA1.s0) | ((uint)f32_to_bf16(sA1.s1) << 16);
+        S_bf16_t[kp0 + 5][     lane] = (uint)f32_to_bf16(sA1.s2) | ((uint)f32_to_bf16(sA1.s3) << 16);
+        S_bf16_t[kp0 + 6][     lane] = (uint)f32_to_bf16(sA1.s4) | ((uint)f32_to_bf16(sA1.s5) << 16);
+        S_bf16_t[kp0 + 7][     lane] = (uint)f32_to_bf16(sA1.s6) | ((uint)f32_to_bf16(sA1.s7) << 16);
+        S_bf16_t[kp0 + 0][16 + lane] = (uint)f32_to_bf16(sB0.s0) | ((uint)f32_to_bf16(sB0.s1) << 16);
+        S_bf16_t[kp0 + 1][16 + lane] = (uint)f32_to_bf16(sB0.s2) | ((uint)f32_to_bf16(sB0.s3) << 16);
+        S_bf16_t[kp0 + 2][16 + lane] = (uint)f32_to_bf16(sB0.s4) | ((uint)f32_to_bf16(sB0.s5) << 16);
+        S_bf16_t[kp0 + 3][16 + lane] = (uint)f32_to_bf16(sB0.s6) | ((uint)f32_to_bf16(sB0.s7) << 16);
+        S_bf16_t[kp0 + 4][16 + lane] = (uint)f32_to_bf16(sB1.s0) | ((uint)f32_to_bf16(sB1.s1) << 16);
+        S_bf16_t[kp0 + 5][16 + lane] = (uint)f32_to_bf16(sB1.s2) | ((uint)f32_to_bf16(sB1.s3) << 16);
+        S_bf16_t[kp0 + 6][16 + lane] = (uint)f32_to_bf16(sB1.s4) | ((uint)f32_to_bf16(sB1.s5) << 16);
+        S_bf16_t[kp0 + 7][16 + lane] = (uint)f32_to_bf16(sB1.s6) | ((uint)f32_to_bf16(sB1.s7) << 16);
         barrier(CLK_LOCAL_MEM_FENCE);
 
-        // 2. Compute U_corr[i0..i0+7, 0..15] = U - W @ S^T (8 SGs x 8 rows = 64 rows!)
-        int i0 = sg * 8;
-        float8 ws = (float8)(0.0f);
-        for (int kb = 0; kb < 8; ++kb) {
-            int k0 = kb * 16;
-            int kp = kb * 8;
-            short8 a_w;
-            #pragma unroll
-            for (int r = 0; r < 8; ++r) {
-                int ii = i0 + r;
-                a_w[r] = (ii < L) ? (short)wy_w[head_base + (long)(t0 + ii) * 128 + k0 + lane] : (short)0;
-            }
-            int8 b_s = (int8)(
-                as_int(S_bf16_t[kp + 0][lane]), as_int(S_bf16_t[kp + 1][lane]),
-                as_int(S_bf16_t[kp + 2][lane]), as_int(S_bf16_t[kp + 3][lane]),
-                as_int(S_bf16_t[kp + 4][lane]), as_int(S_bf16_t[kp + 5][lane]),
-                as_int(S_bf16_t[kp + 6][lane]), as_int(S_bf16_t[kp + 7][lane])
-            );
-            ws = intel_sub_group_bf16_bf16_matrix_mad_k16(a_w, b_s, ws);
+        #define LOAD_BS(KP, VOFF) (int8)( \
+            as_int(S_bf16_t[(KP)+0][(VOFF)+lane]), as_int(S_bf16_t[(KP)+1][(VOFF)+lane]), \
+            as_int(S_bf16_t[(KP)+2][(VOFF)+lane]), as_int(S_bf16_t[(KP)+3][(VOFF)+lane]), \
+            as_int(S_bf16_t[(KP)+4][(VOFF)+lane]), as_int(S_bf16_t[(KP)+5][(VOFF)+lane]), \
+            as_int(S_bf16_t[(KP)+6][(VOFF)+lane]), as_int(S_bf16_t[(KP)+7][(VOFF)+lane])  \
+        )
+        #define LOAD_BU(TOFF, VOFF) (int8)( \
+            (int)((uint)U_corr[(TOFF)+ 0][(VOFF)+lane] | ((uint)U_corr[(TOFF)+ 1][(VOFF)+lane] << 16)), \
+            (int)((uint)U_corr[(TOFF)+ 2][(VOFF)+lane] | ((uint)U_corr[(TOFF)+ 3][(VOFF)+lane] << 16)), \
+            (int)((uint)U_corr[(TOFF)+ 4][(VOFF)+lane] | ((uint)U_corr[(TOFF)+ 5][(VOFF)+lane] << 16)), \
+            (int)((uint)U_corr[(TOFF)+ 6][(VOFF)+lane] | ((uint)U_corr[(TOFF)+ 7][(VOFF)+lane] << 16)), \
+            (int)((uint)U_corr[(TOFF)+ 8][(VOFF)+lane] | ((uint)U_corr[(TOFF)+ 9][(VOFF)+lane] << 16)), \
+            (int)((uint)U_corr[(TOFF)+10][(VOFF)+lane] | ((uint)U_corr[(TOFF)+11][(VOFF)+lane] << 16)), \
+            (int)((uint)U_corr[(TOFF)+12][(VOFF)+lane] | ((uint)U_corr[(TOFF)+13][(VOFF)+lane] << 16)), \
+            (int)((uint)U_corr[(TOFF)+14][(VOFF)+lane] | ((uint)U_corr[(TOFF)+15][(VOFF)+lane] << 16))  \
+        )
+
+        // 2. U_corr = U - W @ S^T using 2D block reads (4x 8r16x2c = 128 K-dims, 2x reuse across vA/vB!)
+        float8 wsA = (float8)(0.0f), wsB = (float8)(0.0f);
+        global const ushort* w_ptr = wy_w + c128;
+        for (int kb2 = 0; kb2 < 4; ++kb2) {
+            ushort wb[16];
+            intel_sub_group_2d_block_read_16b_8r16x2c((global void*)w_ptr, 128 * 2, 64, 128 * 2, (int2)(kb2 * 32, i0), wb);
+            short8 a0 = as_short8(vload8(0, &wb[0]));
+            short8 a1 = as_short8(vload8(0, &wb[8]));
+            int kp = kb2 * 16;
+            wsA = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, LOAD_BS(kp,      0), wsA);
+            wsB = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, LOAD_BS(kp,     16), wsB);
+            wsA = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, LOAD_BS(kp + 8,  0), wsA);
+            wsB = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, LOAD_BS(kp + 8, 16), wsB);
         }
+        ushort ub[16];
+        intel_sub_group_2d_block_read_16b_8r16x2c((global void*)(wy_u + c128), 128 * 2, 64, 128 * 2, (int2)(v0, i0), ub);
         #pragma unroll
         for (int r = 0; r < 8; ++r) {
             int ii = i0 + r;
             if (ii < L) {
-                float u_v = bf16_to_f32(wy_u[head_base + (long)(t0 + ii) * 128 + v0 + lane]);
-                U_corr[ii][lane] = f32_to_bf16(u_v - ws[r]);
+                U_corr[ii][     lane] = f32_to_bf16(bf16_to_f32(ub[    r]) - wsA[r]);
+                U_corr[ii][16 + lane] = f32_to_bf16(bf16_to_f32(ub[8 + r]) - wsB[r]);
             } else {
-                U_corr[ii][lane] = (ushort)0;
+                U_corr[ii][     lane] = (ushort)0;
+                U_corr[ii][16 + lane] = (ushort)0;
             }
         }
         barrier(CLK_LOCAL_MEM_FENCE);
 
-        // 3. Compute O_c = Q_dec @ S^T + QK_causal @ U_corr (8 + 4 = 12 DPAS!)
+        // 3. O_c = Q_dec @ S^T + QK_causal @ U_corr using 2D block reads!
         if (write_out) {
-            float8 o_acc = (float8)(0.0f);
-            for (int kb = 0; kb < 8; ++kb) {
-                int k0 = kb * 16;
-                int kp = kb * 8;
-                short8 a_q;
-                #pragma unroll
-                for (int r = 0; r < 8; ++r) {
-                    int ii = i0 + r;
-                    a_q[r] = (ii < L) ? (short)wy_qd[head_base + (long)(t0 + ii) * 128 + k0 + lane] : (short)0;
-                }
-                int8 b_s = (int8)(
-                    as_int(S_bf16_t[kp + 0][lane]), as_int(S_bf16_t[kp + 1][lane]),
-                    as_int(S_bf16_t[kp + 2][lane]), as_int(S_bf16_t[kp + 3][lane]),
-                    as_int(S_bf16_t[kp + 4][lane]), as_int(S_bf16_t[kp + 5][lane]),
-                    as_int(S_bf16_t[kp + 6][lane]), as_int(S_bf16_t[kp + 7][lane])
-                );
-                o_acc = intel_sub_group_bf16_bf16_matrix_mad_k16(a_q, b_s, o_acc);
+            float8 oA = (float8)(0.0f), oB = (float8)(0.0f);
+            global const ushort* qd_ptr = wy_qd + c128;
+            for (int kb2 = 0; kb2 < 4; ++kb2) {
+                ushort qb[16];
+                intel_sub_group_2d_block_read_16b_8r16x2c((global void*)qd_ptr, 128 * 2, 64, 128 * 2, (int2)(kb2 * 32, i0), qb);
+                short8 a0 = as_short8(vload8(0, &qb[0]));
+                short8 a1 = as_short8(vload8(0, &qb[8]));
+                int kp = kb2 * 16;
+                oA = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, LOAD_BS(kp,      0), oA);
+                oB = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, LOAD_BS(kp,     16), oB);
+                oA = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, LOAD_BS(kp + 8,  0), oA);
+                oB = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, LOAD_BS(kp + 8, 16), oB);
             }
-            long qk_base = ((long)hv * n_chunks + c) * 64 * 64;
-            for (int tb = 0; tb < 4; ++tb) {
-                int t_off = tb * 16;
-                if (t_off > i0 + 7) break; // strict causal skip!
-                short8 a_qk;
-                #pragma unroll
-                for (int r = 0; r < 8; ++r) {
-                    int ii = i0 + r;
-                    a_qk[r] = (ii < L) ? (short)wy_qk[qk_base + (long)ii * 64 + t_off + lane] : (short)0;
+            global const ushort* qk_ptr = wy_qk + c64;
+            for (int tb2 = 0; tb2 < 2; ++tb2) {
+                int t_off = tb2 * 32;
+                if (t_off > i0 + 7) break;
+                ushort qkb[16];
+                intel_sub_group_2d_block_read_16b_8r16x2c((global void*)qk_ptr, 64 * 2, 64, 64 * 2, (int2)(t_off, i0), qkb);
+                short8 a0 = as_short8(vload8(0, &qkb[0]));
+                oA = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, LOAD_BU(t_off,       0), oA);
+                oB = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, LOAD_BU(t_off,      16), oB);
+                if (t_off + 16 <= i0 + 7) {
+                    short8 a1 = as_short8(vload8(0, &qkb[8]));
+                    oA = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, LOAD_BU(t_off + 16,  0), oA);
+                    oB = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, LOAD_BU(t_off + 16, 16), oB);
                 }
-                int8 b_u = (int8)(
-                    (int)((uint)U_corr[t_off +  0][lane] | ((uint)U_corr[t_off +  1][lane] << 16)),
-                    (int)((uint)U_corr[t_off +  2][lane] | ((uint)U_corr[t_off +  3][lane] << 16)),
-                    (int)((uint)U_corr[t_off +  4][lane] | ((uint)U_corr[t_off +  5][lane] << 16)),
-                    (int)((uint)U_corr[t_off +  6][lane] | ((uint)U_corr[t_off +  7][lane] << 16)),
-                    (int)((uint)U_corr[t_off +  8][lane] | ((uint)U_corr[t_off +  9][lane] << 16)),
-                    (int)((uint)U_corr[t_off + 10][lane] | ((uint)U_corr[t_off + 11][lane] << 16)),
-                    (int)((uint)U_corr[t_off + 12][lane] | ((uint)U_corr[t_off + 13][lane] << 16)),
-                    (int)((uint)U_corr[t_off + 14][lane] | ((uint)U_corr[t_off + 15][lane] << 16))
-                );
-                o_acc = intel_sub_group_bf16_bf16_matrix_mad_k16(a_qk, b_u, o_acc);
             }
             #pragma unroll
             for (int r = 0; r < 8; ++r) {
                 int ii = i0 + r;
                 if (ii < L) {
-                    o_out[(long)(t0 + ii) * (Hv * 128) + hv * 128 + v0 + lane] = f32_to_bf16(o_acc[r]);
+                    long base_o = (long)(t0 + ii) * (Hv * 128) + hv * 128 + v0;
+                    o_out[base_o +      lane] = f32_to_bf16(oA[r]);
+                    o_out[base_o + 16 + lane] = f32_to_bf16(oB[r]);
                 }
             }
         }
 
-        // 4. Update S_fp32 in EXACT FP32: s0, s1 = g_end * (s0, s1) + K_dec^T @ U_corr!
-        //    SG sg owns k = sg*16 .. sg*16+15, lane owns v = v0 + lane!
+        // 4. Exact FP32 State Update: S = g_end * S + K_dec^T @ U_corr via 2x 16r16x2c 2D block reads!
         float g_end = chunk_g_end[(long)hv * n_chunks + c];
-        s0 *= g_end;
-        s1 *= g_end;
+        sA0 *= g_end; sA1 *= g_end;
+        sB0 *= g_end; sB1 *= g_end;
+        global const ushort* kd_ptr = wy_kd + c128;
         int k_sg = sg * 16;
-        for (int tb = 0; tb < 4; ++tb) {
-            int t_off = tb * 16;
+        for (int tb2 = 0; tb2 < 2; ++tb2) {
+            int t_off = tb2 * 32;
             if (t_off >= L) break;
-            int tt = t_off + lane;
-            short8 a_k0 = (short8)(0), a_k1 = (short8)(0);
-            if (tt < L) {
-                global const ushort* kp = wy_kd + head_base + (long)(t0 + tt) * 128 + k_sg;
-                a_k0 = (short8)((short)kp[0], (short)kp[1], (short)kp[2], (short)kp[3],
-                                (short)kp[4], (short)kp[5], (short)kp[6], (short)kp[7]);
-                a_k1 = (short8)((short)kp[8], (short)kp[9], (short)kp[10], (short)kp[11],
-                                (short)kp[12], (short)kp[13], (short)kp[14], (short)kp[15]);
+            ushort kb_arr[32];
+            intel_sub_group_2d_block_read_16b_16r16x2c((global void*)kd_ptr, 64 * 2, 128, 64 * 2, (int2)(t_off, k_sg), kb_arr);
+            short8 ak0_0 = as_short8(vload8(0, &kb_arr[ 0]));
+            short8 ak1_0 = as_short8(vload8(0, &kb_arr[ 8]));
+            int8 buA0 = LOAD_BU(t_off,  0);
+            int8 buB0 = LOAD_BU(t_off, 16);
+            sA0 = intel_sub_group_bf16_bf16_matrix_mad_k16(ak0_0, buA0, sA0);
+            sA1 = intel_sub_group_bf16_bf16_matrix_mad_k16(ak1_0, buA0, sA1);
+            sB0 = intel_sub_group_bf16_bf16_matrix_mad_k16(ak0_0, buB0, sB0);
+            sB1 = intel_sub_group_bf16_bf16_matrix_mad_k16(ak1_0, buB0, sB1);
+            if (t_off + 16 < L) {
+                short8 ak0_1 = as_short8(vload8(0, &kb_arr[16]));
+                short8 ak1_1 = as_short8(vload8(0, &kb_arr[24]));
+                int8 buA1 = LOAD_BU(t_off + 16,  0);
+                int8 buB1 = LOAD_BU(t_off + 16, 16);
+                sA0 = intel_sub_group_bf16_bf16_matrix_mad_k16(ak0_1, buA1, sA0);
+                sA1 = intel_sub_group_bf16_bf16_matrix_mad_k16(ak1_1, buA1, sA1);
+                sB0 = intel_sub_group_bf16_bf16_matrix_mad_k16(ak0_1, buB1, sB0);
+                sB1 = intel_sub_group_bf16_bf16_matrix_mad_k16(ak1_1, buB1, sB1);
             }
-            int8 b_u = (int8)(
-                (int)((uint)U_corr[t_off +  0][lane] | ((uint)U_corr[t_off +  1][lane] << 16)),
-                (int)((uint)U_corr[t_off +  2][lane] | ((uint)U_corr[t_off +  3][lane] << 16)),
-                (int)((uint)U_corr[t_off +  4][lane] | ((uint)U_corr[t_off +  5][lane] << 16)),
-                (int)((uint)U_corr[t_off +  6][lane] | ((uint)U_corr[t_off +  7][lane] << 16)),
-                (int)((uint)U_corr[t_off +  8][lane] | ((uint)U_corr[t_off +  9][lane] << 16)),
-                (int)((uint)U_corr[t_off + 10][lane] | ((uint)U_corr[t_off + 11][lane] << 16)),
-                (int)((uint)U_corr[t_off + 12][lane] | ((uint)U_corr[t_off + 13][lane] << 16)),
-                (int)((uint)U_corr[t_off + 14][lane] | ((uint)U_corr[t_off + 15][lane] << 16))
-            );
-            s0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a_k0, b_u, s0);
-            s1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a_k1, b_u, s1);
         }
+        #undef LOAD_BS
+        #undef LOAD_BU
         barrier(CLK_LOCAL_MEM_FENCE);
     }
 
     if (commit_state) {
-        s_row[ 0] = s0.s0; s_row[ 1] = s0.s1; s_row[ 2] = s0.s2; s_row[ 3] = s0.s3;
-        s_row[ 4] = s0.s4; s_row[ 5] = s0.s5; s_row[ 6] = s0.s6; s_row[ 7] = s0.s7;
-        s_row[ 8] = s1.s0; s_row[ 9] = s1.s1; s_row[10] = s1.s2; s_row[11] = s1.s3;
-        s_row[12] = s1.s4; s_row[13] = s1.s5; s_row[14] = s1.s6; s_row[15] = s1.s7;
+        sA_row[ 0] = sA0.s0; sA_row[ 1] = sA0.s1; sA_row[ 2] = sA0.s2; sA_row[ 3] = sA0.s3;
+        sA_row[ 4] = sA0.s4; sA_row[ 5] = sA0.s5; sA_row[ 6] = sA0.s6; sA_row[ 7] = sA0.s7;
+        sA_row[ 8] = sA1.s0; sA_row[ 9] = sA1.s1; sA_row[10] = sA1.s2; sA_row[11] = sA1.s3;
+        sA_row[12] = sA1.s4; sA_row[13] = sA1.s5; sA_row[14] = sA1.s6; sA_row[15] = sA1.s7;
+        sB_row[ 0] = sB0.s0; sB_row[ 1] = sB0.s1; sB_row[ 2] = sB0.s2; sB_row[ 3] = sB0.s3;
+        sB_row[ 4] = sB0.s4; sB_row[ 5] = sB0.s5; sB_row[ 6] = sB0.s6; sB_row[ 7] = sB0.s7;
+        sB_row[ 8] = sB1.s0; sB_row[ 9] = sB1.s1; sB_row[10] = sB1.s2; sB_row[11] = sB1.s3;
+        sB_row[12] = sB1.s4; sB_row[13] = sB1.s5; sB_row[14] = sB1.s6; sB_row[15] = sB1.s7;
     }
 }

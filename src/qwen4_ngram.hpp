@@ -1,22 +1,29 @@
 #pragma once
-// Host-resident Qwen4 Per-Layer N-gram Embedding (PLE) table & O(1) exact hasher (ADR-008 §3).
+// Host-resident & Low-RAM NVMe-backed Qwen4 Per-Layer N-gram Embedding (PLE) table & O(1) exact hasher.
 // Supports:
-//   Format 0: BF16              (256 B/row -> 38.15 GiB for 160,003,584 rows)
-//   Format 1: INT8_ROW128       (130 B/row: 128 int8 + 1 bf16 scale -> 19.37 GiB)
-//   Format 2: INT4_HAD128_ROW128(66 B/row:  64 packed nibbles + 1 bf16 scale -> 9.83 GiB,
-//                                Had128 folded into key_proj/value_proj input columns -> 0 runtime FWHT)
+//   Format 0: BF16               (256 B/row -> 38.15 GiB for 160,003,584 rows)
+//   Format 1: INT8_ROW128        (130 B/row: 128 int8 + 1 bf16 scale -> 19.37 GiB)
+//   Format 2: INT4_HAD128_ROW128 ( 66 B/row:  64 packed nibbles + 1 bf16 scale -> 9.83 GiB)
+//   Format 3: LM4_GLOBAL_ROW128  ( 64 B/row:  64 packed nibbles, 16-entry FP32 Lloyd-Max codebook
+//                                 in header reserved[0..7] -> 9.54 GiB, 20.12 dB SQNR, 0 weight folding!)
 //
-// Zero VRAM footprint. Startup checks /proc/meminfo MemAvailable >= table + 4 GiB,
-// faults in on THP hugepages, and mlocks to prevent decode page-fault stalls.
+// Residency modes (--ngram-residency auto|ram|nvme|mmap, or XE_NGRAM_RESIDENCY):
+//   - ram:  mmap + MADV_HUGEPAGE + prefault + mlock (requires MemAvailable >= table + 4 GiB)
+//   - nvme: O_DIRECT aligned pread() + bounded sharded row cache (default 256 MiB -> runs on 8-16 GB RAM!)
+//   - mmap: demand-paged mmap + MADV_RANDOM (NO prefault, NO mlock, NO MADV_HUGEPAGE) + high-QD gather
+//   - auto: ram when MemAvailable >= table + 4 GiB, otherwise nvme (fallback mmap if O_DIRECT unavailable)
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <cstdlib>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
 #include <iostream>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <sys/mman.h>
@@ -28,9 +35,17 @@
 namespace xe2 {
 
 enum class Qwen4NgramFormat : uint32_t {
-    BF16              = 0,
-    INT8_ROW128       = 1,
+    BF16               = 0,
+    INT8_ROW128        = 1,
     INT4_HAD128_ROW128 = 2,
+    LM4_GLOBAL_ROW128  = 3,
+};
+
+enum class Qwen4NgramResidency : uint32_t {
+    AUTO = 0,
+    RAM  = 1,
+    NVME = 2,
+    MMAP = 3,
 };
 
 struct Qwen4NgramHeader {
@@ -39,19 +54,21 @@ struct Qwen4NgramHeader {
     uint32_t format;            // Qwen4NgramFormat
     uint64_t num_rows;          // 160,003,584
     uint32_t head_dim;          // 128
-    uint32_t row_bytes;         // 256, 130, or 66
+    uint32_t row_bytes;         // 256, 130, 66, or 64
     int64_t  eos_token_id;      // 248044
     int64_t  multipliers[3];    // layer_multipliers[0..2]
     uint64_t vocab_sizes[16];   // ngram_heads_vocab_sizes[0..15]
     uint64_t offsets[16];       // ngram_heads_offsets[0..15]
-    uint64_t reserved[8];       // zero padding to 4096-byte data alignment? Data starts at offset 4096!
+    uint64_t reserved[8];       // Format 3 (LM4): 16x FP32 centroids (64 bytes); else zero
 };
 
 class Qwen4NgramTable {
 public:
     static constexpr size_t kDataOffset = 4096;
+    static constexpr size_t kNumCacheShards = 64;
 
     Qwen4NgramFormat format = Qwen4NgramFormat::BF16;
+    Qwen4NgramResidency active_residency = Qwen4NgramResidency::RAM;
     uint64_t num_rows = 0;
     uint32_t head_dim = 128;
     uint32_t row_bytes = 256;
@@ -59,6 +76,7 @@ public:
     int64_t  multipliers[3]{};
     uint64_t vocab_sizes[16]{};
     uint64_t offsets[16]{};
+    uint16_t lm4_lut_bf16[16]{};
 
     ~Qwen4NgramTable() { close(); }
 
@@ -71,6 +89,11 @@ public:
         data_ = nullptr;
         mapped_size_ = 0;
         mlocked_ = false;
+        cache_keys_.clear();
+        cache_keys_.shrink_to_fit();
+        cache_vals_.clear();
+        cache_vals_.shrink_to_fit();
+        cache_slots_ = 0;
         if (fd_ >= 0) { ::close(fd_); fd_ = -1; }
     }
 
@@ -85,8 +108,42 @@ public:
         return 0;
     }
 
-    void load(const std::string& path, bool require_mlock = true) {
+    static Qwen4NgramResidency parse_residency(const std::string& s) {
+        if (s.empty() || s == "auto") return Qwen4NgramResidency::AUTO;
+        if (s == "ram")  return Qwen4NgramResidency::RAM;
+        if (s == "nvme") return Qwen4NgramResidency::NVME;
+        if (s == "mmap") return Qwen4NgramResidency::MMAP;
+        throw std::runtime_error("Qwen4NgramTable: unknown --ngram-residency '" + s +
+                                 "' (expected auto|ram|nvme|mmap)");
+    }
+
+    static inline uint16_t f32_to_bf16_rn(float f) {
+        uint32_t u;
+        std::memcpy(&u, &f, 4);
+        uint32_t lsb = (u >> 16) & 1u;
+        return (uint16_t)((u + 0x7FFFu + lsb) >> 16);
+    }
+
+    static inline float bf16_to_f32(uint16_t b) {
+        uint32_t u = ((uint32_t)b) << 16;
+        float f;
+        std::memcpy(&f, &u, 4);
+        return f;
+    }
+
+    void load(const std::string& path, bool require_mlock = true,
+              const std::string& residency_opt = "", size_t cache_mb = 256) {
         close();
+        std::string rmode = residency_opt;
+        if (rmode.empty()) {
+            if (const char* env_r = std::getenv("XE_NGRAM_RESIDENCY")) rmode = env_r;
+        }
+        if (const char* env_c = std::getenv("XE_NGRAM_CACHE_MB")) {
+            long v = std::strtol(env_c, nullptr, 10);
+            if (v >= 16 && v <= 16384) cache_mb = (size_t)v;
+        }
+        Qwen4NgramResidency req_mode = parse_residency(rmode);
+
         fd_ = ::open(path.c_str(), O_RDONLY);
         if (fd_ < 0) {
             throw std::runtime_error("Qwen4NgramTable: failed to open " + path);
@@ -105,7 +162,7 @@ public:
             close();
             throw std::runtime_error("Qwen4NgramTable: invalid magic/version in " + path);
         }
-        if (hdr.format > 2 || hdr.head_dim != 128) {
+        if (hdr.format > 3 || hdr.head_dim != 128) {
             close();
             throw std::runtime_error("Qwen4NgramTable: unsupported format or head_dim in " + path);
         }
@@ -129,25 +186,71 @@ public:
             close();
             throw std::runtime_error("Qwen4NgramTable: head offset+vocab exceeds num_rows");
         }
+        if (format == Qwen4NgramFormat::LM4_GLOBAL_ROW128) {
+            if (row_bytes != 64) {
+                close();
+                throw std::runtime_error("Qwen4NgramTable: LM4 format requires row_bytes==64");
+            }
+            float centroids[16];
+            std::memcpy(centroids, hdr.reserved, sizeof(centroids));
+            for (int i = 0; i < 16; ++i) lm4_lut_bf16[i] = f32_to_bf16_rn(centroids[i]);
+        }
         uint64_t expected_bytes = kDataOffset + num_rows * (uint64_t)row_bytes;
         if ((uint64_t)st.st_size < expected_bytes) {
             close();
             throw std::runtime_error("Qwen4NgramTable: truncated file " + path);
         }
 
-        // ADR-008 §3.3 fail-closed RAM residency check
         size_t avail = read_mem_available_bytes();
         size_t table_bytes = (size_t)(num_rows * (uint64_t)row_bytes);
-        if (require_mlock && avail > 0 && avail < table_bytes + (4ULL << 30)) {
-            std::string hint = (format == Qwen4NgramFormat::BF16)
-                ? " Use ngram_int8_row128.bin (~19.4 GiB) or ngram_int4_had128.bin (~9.8 GiB)."
-                : (format == Qwen4NgramFormat::INT8_ROW128)
-                    ? " Use ngram_int4_had128.bin (~9.8 GiB)."
-                    : " Host has insufficient RAM.";
-            close();
-            throw std::runtime_error(
-                "Qwen4NgramTable: MemAvailable (" + std::to_string(avail >> 20) + " MiB) < table (" +
-                std::to_string(table_bytes >> 20) + " MiB) + 4096 MiB reserve." + hint);
+        bool fits_ram = (avail == 0) || (avail >= table_bytes + (4ULL << 30));
+
+        if (req_mode == Qwen4NgramResidency::RAM) {
+            if (require_mlock && !fits_ram) {
+                close();
+                throw std::runtime_error(
+                    "Qwen4NgramTable: --ngram-residency ram requires MemAvailable >= table + 4 GiB "
+                    "(available=" + std::to_string(avail >> 20) + " MiB, table=" +
+                    std::to_string(table_bytes >> 20) + " MiB). Use --ngram-residency auto or nvme.");
+            }
+            active_residency = Qwen4NgramResidency::RAM;
+        } else if (req_mode == Qwen4NgramResidency::AUTO) {
+            active_residency = fits_ram ? Qwen4NgramResidency::RAM : Qwen4NgramResidency::NVME;
+        } else {
+            active_residency = req_mode;
+        }
+
+        const char* fname = (format == Qwen4NgramFormat::BF16) ? "BF16"
+                          : (format == Qwen4NgramFormat::INT8_ROW128) ? "INT8_ROW128"
+                          : (format == Qwen4NgramFormat::INT4_HAD128_ROW128) ? "INT4_HAD128_ROW128"
+                          : "LM4_GLOBAL_ROW128";
+
+        if (active_residency == Qwen4NgramResidency::NVME) {
+            // Re-open with O_DIRECT so NVMe reads bypass OS page cache completely (hard-capped RAM!)
+            int dfd = ::open(path.c_str(), O_RDONLY | O_DIRECT);
+            if (dfd >= 0) {
+                ::close(fd_);
+                fd_ = dfd;
+                use_o_direct_ = true;
+            } else {
+                use_o_direct_ = false;
+            }
+            // Power-of-two direct-mapped sharded row cache sized to cache_mb MiB
+            size_t slot_stride = row_bytes + sizeof(uint64_t);
+            size_t raw_slots = (cache_mb << 20) / std::max<size_t>(slot_stride, 64);
+            size_t p2 = 65536;
+            while ((p2 << 1) <= raw_slots && p2 < (1ULL << 24)) p2 <<= 1;
+            cache_slots_ = p2;
+            cache_mask_ = p2 - 1;
+            cache_keys_.assign(cache_slots_, UINT64_MAX);
+            cache_vals_.assign(cache_slots_ * (size_t)row_bytes, 0);
+            double cache_actual_mb = (double)(cache_keys_.size() * 8 + cache_vals_.size()) / (1024.0 * 1024.0);
+            std::fprintf(stderr,
+                         "[Qwen4-PLE] Loaded %s (%s, %.2f GiB, %llu rows, residency=nvme, o_direct=%s, cache=%.0f MiB / %zu slots)\n",
+                         path.c_str(), fname, (double)table_bytes / (1024.0 * 1024.0 * 1024.0),
+                         (unsigned long long)num_rows, use_o_direct_ ? "yes" : "fallback-pread",
+                         cache_actual_mb, cache_slots_);
+            return;
         }
 
         mapped_size_ = (size_t)expected_bytes;
@@ -157,11 +260,21 @@ public:
             close();
             throw std::runtime_error("Qwen4NgramTable: mmap failed for " + path);
         }
-        madvise(mapped_, mapped_size_, MADV_HUGEPAGE);
-        madvise(mapped_, mapped_size_, MADV_RANDOM);
         data_ = static_cast<const uint8_t*>(mapped_) + kDataOffset;
 
-        // Fault in pages in parallel across 8 threads to avoid decode page-fault stalls
+        if (active_residency == Qwen4NgramResidency::MMAP) {
+            // Demand-paged low-RAM mmap: MADV_RANDOM only, NO MADV_HUGEPAGE (avoids 2 MiB fault amp!), NO prefault, NO mlock!
+            madvise(mapped_, mapped_size_, MADV_RANDOM);
+            std::fprintf(stderr,
+                         "[Qwen4-PLE] Loaded %s (%s, %.2f GiB, %llu rows, residency=mmap-demand, mlock=no)\n",
+                         path.c_str(), fname, (double)table_bytes / (1024.0 * 1024.0 * 1024.0),
+                         (unsigned long long)num_rows);
+            return;
+        }
+
+        // Full RAM residency: THP hugepages + 8-thread prefault + mlock
+        madvise(mapped_, mapped_size_, MADV_HUGEPAGE);
+        madvise(mapped_, mapped_size_, MADV_RANDOM);
         const int n_thr = 8;
         std::vector<std::thread> workers;
         size_t chunk = (mapped_size_ + n_thr - 1) / n_thr;
@@ -184,15 +297,11 @@ public:
         if (mlock(mapped_, mapped_size_) == 0) {
             mlocked_ = true;
         }
-        const char* fname = (format == Qwen4NgramFormat::BF16) ? "BF16"
-                          : (format == Qwen4NgramFormat::INT8_ROW128) ? "INT8_ROW128"
-                          : "INT4_HAD128_ROW128";
-        std::fprintf(stderr, "[Qwen4-PLE] Loaded %s (%s, %.2f GiB, %llu rows, mlock=%s)\n",
+        std::fprintf(stderr, "[Qwen4-PLE] Loaded %s (%s, %.2f GiB, %llu rows, residency=ram, mlock=%s)\n",
                      path.c_str(), fname, (double)table_bytes / (1024.0 * 1024.0 * 1024.0),
                      (unsigned long long)num_rows, mlocked_ ? "yes" : "no-rlimit");
     }
 
-    // Exact ADR-008 §3.2 O(1) hash for token at index `pos` inside full history `tok_hist`
     inline void hash_at(const int32_t* tok_hist, int pos, uint64_t out_rows[16]) const {
         int64_t t0 = (int64_t)tok_hist[pos];
         int64_t t1 = (pos >= 1) ? (int64_t)tok_hist[pos - 1] : eos_token_id;
@@ -206,22 +315,7 @@ public:
         for (int h = 8; h < 16; ++h) out_rows[h] = (b3 % vocab_sizes[h]) + offsets[h];
     }
 
-    static inline uint16_t f32_to_bf16_rn(float f) {
-        uint32_t u;
-        std::memcpy(&u, &f, 4);
-        uint32_t lsb = (u >> 16) & 1u;
-        return (uint16_t)((u + 0x7FFFu + lsb) >> 16);
-    }
-
-    static inline float bf16_to_f32(uint16_t b) {
-        uint32_t u = ((uint32_t)b) << 16;
-        float f;
-        std::memcpy(&f, &u, 4);
-        return f;
-    }
-
-    inline void decode_row_to_bf16(uint64_t row_id, uint16_t* dst128) const {
-        const uint8_t* src = data_ + row_id * (uint64_t)row_bytes;
+    inline void decode_raw_to_bf16(const uint8_t* src, uint16_t* dst128) const {
         if (format == Qwen4NgramFormat::BF16) {
             std::memcpy(dst128, src, 256);
         } else if (format == Qwen4NgramFormat::INT8_ROW128) {
@@ -232,8 +326,7 @@ public:
             for (int i = 0; i < 128; ++i) {
                 dst128[i] = f32_to_bf16_rn((float)q[i] * sc);
             }
-        } else {
-            // INT4_HAD128_ROW128: 64 bytes of packed signed 4-bit nibbles (lo=even, hi=odd, stored +8) + 2B bf16 scale
+        } else if (format == Qwen4NgramFormat::INT4_HAD128_ROW128) {
             uint16_t sb;
             std::memcpy(&sb, src + 64, 2);
             float sc = bf16_to_f32(sb);
@@ -244,12 +337,63 @@ public:
                 dst128[2 * i + 0] = f32_to_bf16_rn((float)q0 * sc);
                 dst128[2 * i + 1] = f32_to_bf16_rn((float)q1 * sc);
             }
+        } else {
+            // Format 3: LM4_GLOBAL_ROW128 (64 B/row -> L1 BF16 LUT decode, 0 float ops!)
+            for (int i = 0; i < 64; ++i) {
+                uint8_t pk = src[i];
+                dst128[2 * i + 0] = lm4_lut_bf16[pk & 0x0Fu];
+                dst128[2 * i + 1] = lm4_lut_bf16[pk >> 4];
+            }
         }
+    }
+
+    inline void decode_row_to_bf16(uint64_t row_id, uint16_t* dst128) const {
+        if (active_residency != Qwen4NgramResidency::NVME) {
+            decode_raw_to_bf16(data_ + row_id * (uint64_t)row_bytes, dst128);
+            return;
+        }
+        // Sharded direct-mapped row cache + O_DIRECT aligned 4K/8K NVMe read on miss
+        uint64_t h = (row_id * 0x9E3779B97F4A7C15ULL) >> 16;
+        size_t slot = (size_t)(h & cache_mask_);
+        size_t shard = slot & (kNumCacheShards - 1);
+        alignas(4096) uint8_t local_row[256];
+        {
+            std::lock_guard<std::mutex> lk(cache_mu_[shard]);
+            if (cache_keys_[slot] == row_id) {
+                std::memcpy(local_row, cache_vals_.data() + slot * (size_t)row_bytes, row_bytes);
+                decode_raw_to_bf16(local_row, dst128);
+                return;
+            }
+        }
+        // Cache miss: aligned O_DIRECT pread outside lock
+        off_t file_off = (off_t)(kDataOffset + row_id * (uint64_t)row_bytes);
+        if (use_o_direct_) {
+            off_t aligned_off = file_off & ~(off_t)4095;
+            size_t delta = (size_t)(file_off - aligned_off);
+            size_t read_len = ((delta + row_bytes + 4095) & ~(size_t)4095);
+            alignas(4096) uint8_t io_buf[8192];
+            ssize_t got = ::pread(fd_, io_buf, read_len, aligned_off);
+            if (got < (ssize_t)(delta + row_bytes)) {
+                throw std::runtime_error("Qwen4NgramTable: O_DIRECT pread failed");
+            }
+            std::memcpy(local_row, io_buf + delta, row_bytes);
+        } else {
+            ssize_t got = ::pread(fd_, local_row, row_bytes, file_off);
+            if (got != (ssize_t)row_bytes) {
+                throw std::runtime_error("Qwen4NgramTable: pread failed");
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(cache_mu_[shard]);
+            cache_keys_[slot] = row_id;
+            std::memcpy(cache_vals_.data() + slot * (size_t)row_bytes, local_row, row_bytes);
+        }
+        decode_raw_to_bf16(local_row, dst128);
     }
 
     // Gather M consecutive tokens starting at `pos0` inside `tok_hist` -> `dst_bf16 [M, 2048]`.
     void gather_batch(const int32_t* tok_hist, int pos0, int M, uint16_t* dst_bf16) const {
-        if (M <= 16) {
+        if (M <= 16 && active_residency == Qwen4NgramResidency::RAM) {
             uint64_t rows[16];
             for (int m = 0; m < M; ++m) {
                 hash_at(tok_hist, pos0 + m, rows);
@@ -260,8 +404,25 @@ public:
             }
             return;
         }
-        // Multi-threaded gather for prefill chunks (M=128..1024)
-        const int n_thr = std::min(8, (M + 15) / 16);
+        // Higher thread concurrency for NVMe/demand-mmap to saturate NVMe queue depth!
+        int max_thr = (active_residency == Qwen4NgramResidency::RAM) ? 8 : 32;
+        if (M <= 4 && active_residency != Qwen4NgramResidency::RAM) {
+            // Parallelize across the 16 heads for single-token decode (~1 NVMe RTT total!)
+            uint64_t rows[16];
+            for (int m = 0; m < M; ++m) {
+                hash_at(tok_hist, pos0 + m, rows);
+                uint16_t* out_row = dst_bf16 + (size_t)m * 2048;
+                std::array<std::thread, 16> hw;
+                for (int h = 0; h < 16; ++h) {
+                    hw[h] = std::thread([this, r = rows[h], dst = out_row + h * 128]() {
+                        decode_row_to_bf16(r, dst);
+                    });
+                }
+                for (auto& w : hw) w.join();
+            }
+            return;
+        }
+        const int n_thr = std::min(max_thr, std::max(1, (M + 7) / 8));
         std::vector<std::thread> workers;
         workers.reserve(n_thr);
         int per = (M + n_thr - 1) / n_thr;
@@ -289,6 +450,12 @@ private:
     size_t mapped_size_ = 0;
     const uint8_t* data_ = nullptr;
     bool mlocked_ = false;
+    bool use_o_direct_ = false;
+    size_t cache_slots_ = 0;
+    size_t cache_mask_ = 0;
+    mutable std::vector<uint64_t> cache_keys_;
+    mutable std::vector<uint8_t> cache_vals_;
+    mutable std::array<std::mutex, kNumCacheShards> cache_mu_;
 };
 
 } // namespace xe2

@@ -235,7 +235,11 @@ public:
     ze_kernel_handle_t k_fwht128_bf16_        = nullptr;
     ze_kernel_handle_t k_moe_x4_gu_prerot_    = nullptr;
     ze_kernel_handle_t k_moe_x4_dn_red_       = nullptr;
+    ze_kernel_handle_t k_moe_x3_gu_prerot_    = nullptr;
+    ze_kernel_handle_t k_moe_x3_dn_red_       = nullptr;
+    ze_kernel_handle_t k_x4_dec_prerot_[5]    = {};
     ze_kernel_handle_t k_moe_w4a8_tile64_     = nullptr;
+    ze_kernel_handle_t k_moe_w3a8_tile64_     = nullptr;
     ze_kernel_handle_t k_moe_gather_i8_       = nullptr;
     ze_kernel_handle_t k_moe_silu_actq8_      = nullptr;
     ze_kernel_handle_t k_moe_x4_gu_silu_      = nullptr;
@@ -347,7 +351,8 @@ public:
     void* d_hc_lr_sx_   = nullptr; // [M] FP32
     void* d_lm_xi8_     = nullptr; // [max_decode_batch_, H] INT8
     void* d_lm_sx_      = nullptr; // [max_decode_batch_] FP32
-    void* d_moe_x_rot_  = nullptr; // [max_decode_batch_, H] BF16 (pre-rotated once!)
+    void* d_moe_x_rot_  = nullptr;
+    void* d_dense_x_rot_= nullptr; // [8, 8192] BF16 pre-rotated dense decode input // [max_decode_batch_, H] BF16 (pre-rotated once!)
     void* d_moe_act_rot_= nullptr; // [max_decode_batch_ * 8, 512] BF16 (pre-rotated once!)
     // General --tp N peer-store AllReduce buffers
     void* d_tp_recv_       = nullptr; // [2 * tp_size * max_batch * H] BF16
@@ -518,7 +523,7 @@ private:
     void alloc_scratch_and_kv();
     void gather_host_inputs(const int* tok_ids, int pos0, int M, bool commit_hist);
     void launch_bf16_linear(void* x, void* w, void* out, int M, int N, int K);
-    void launch_linear(const Q4Linear& lin, void* x, void* out, int M);
+    void launch_linear(const Q4Linear& lin, void* x, void* out, int M, void* x_prerot = nullptr);
     void launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_blk, void* prev_inj,
                    bool has_prev, void* mixed_out, void* inj_out, int M);
     void launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M);

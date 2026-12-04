@@ -1421,6 +1421,10 @@ public:
         int completion_tokens = 0;
         bool prefilling = true;
         bool finished = false;
+        bool mtp_ready = false;
+        bool mtp_primed = false;
+        std::vector<int> mtp_last_toks;
+        std::vector<int> mtp_last_pos;
         std::string finish_reason = "stop";
         std::chrono::steady_clock::time_point t_start;
         std::chrono::steady_clock::time_point t_dec0;
@@ -1507,13 +1511,18 @@ private:
                     free_slots.pop_back();
                     job->t_start = std::chrono::steady_clock::now();
                     engine_.reset_slot(job->slot_id);
+                    job->mtp_ready = (active.empty() && mtp_k_ > 0 && engine_.cfg_.has_mtp);
                     active.push_back(job);
+                    if (active.size() > 1) {
+                        for (auto& a : active) a->mtp_ready = false;
+                    }
                 }
             }
 
             // 1. Progress one prefill chunk for any prefilling job (cap to 512 while decoding slots exist!)
             bool has_decoding = false;
             for (auto& j : active) if (!j->prefilling) { has_decoding = true; break; }
+            std::vector<int> mtp_tok_buf(std::max(prefill_chunk_, 16));
 
             for (size_t i = 0; i < active.size(); ) {
                 auto& j = active[i];
@@ -1527,7 +1536,6 @@ private:
                 int out_tok = 0;
                 engine_.forward_batch(&j->req.prompt_ids[j->prefill_pos], pos_buf.data(), ch,
                                       is_last ? &out_tok : nullptr, is_last, nullptr, false);
-                j->prefill_pos += ch;
                 if (is_last) {
                     auto t1 = std::chrono::steady_clock::now();
                     j->prefill_ms = std::chrono::duration<double, std::milli>(t1 - j->t_start).count();
@@ -1537,6 +1545,12 @@ private:
                         engine_.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
                         first_tok = j->sampler.sample_from_topk(topk_vals.data(), topk_idxs.data(), 64, j->req.sampling);
                     }
+                    if (j->mtp_ready) {
+                        for (int k = 0; k < ch - 1; ++k) mtp_tok_buf[k] = j->req.prompt_ids[j->prefill_pos + k + 1];
+                        mtp_tok_buf[ch - 1] = first_tok;
+                        engine_.mtp_forward(mtp_tok_buf.data(), pos_buf.data(), ch, true, nullptr, false, false);
+                    }
+                    j->prefill_pos += ch;
                     j->cur_tok = first_tok;
                     j->cur_pos = n_prompt;
                     j->prefilling = false;
@@ -1549,11 +1563,17 @@ private:
                         active.erase(active.begin() + i);
                         continue;
                     }
+                } else {
+                    if (j->mtp_ready) {
+                        for (int k = 0; k < ch; ++k) mtp_tok_buf[k] = j->req.prompt_ids[j->prefill_pos + k + 1];
+                        engine_.mtp_forward(mtp_tok_buf.data(), pos_buf.data(), ch, true, nullptr, false, false);
+                    }
+                    j->prefill_pos += ch;
                 }
                 break; // Interleave 1 prefill chunk per decode step so active users get smooth SSE latency!
             }
 
-            // 2. Collect all decoding slots and run ONE batched multi-slot decode step!
+            // 2. Collect all decoding slots and run ONE batched multi-slot decode step (or C=1 MTP!)
             slot_ids.clear(); tok_ids.clear(); cur_positions.clear();
             std::vector<size_t> dec_indices;
             for (size_t i = 0; i < active.size(); ++i) {
@@ -1567,9 +1587,124 @@ private:
             if (dec_indices.empty()) continue;
 
             int M = (int)dec_indices.size();
+            // Wave 3B: Single-user HTTP server gets FULL built-in MTP (--mtp-k) speed!
+            if (M == 1 && active.size() == 1 && active[0]->mtp_ready && mtp_k_ > 0) {
+                auto& j = active[0];
+                engine_.select_slot(j->slot_id);
+                const bool do_sample = (j->req.sampling.temperature > 0.0f);
+                int remaining = j->req.max_tokens - j->completion_tokens;
+                int k_want = std::min(mtp_k_, std::min(remaining - 1, engine_.max_seq_ - j->cur_pos - 2));
+                if (!j->mtp_primed || k_want <= 0) {
+                    int next_tok = 0;
+                    engine_.forward_batch(&j->cur_tok, &j->cur_pos, 1, &next_tok, true, nullptr, false);
+                    if (do_sample) {
+                        engine_.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
+                        next_tok = j->sampler.sample_from_topk(topk_vals.data(), topk_idxs.data(), 64, j->req.sampling);
+                    }
+                    j->mtp_primed = true;
+                    j->mtp_last_toks = {next_tok};
+                    j->mtp_last_pos  = {j->cur_pos};
+                    j->cur_tok = next_tok;
+                    j->cur_pos += 1;
+                    j->completion_tokens += 1;
+                    bool eos = (j->req.stop_on_eos && eos_ids_.count(next_tok) > 0);
+                    bool keep = !eos && (!j->on_token || j->on_token(next_tok));
+                    if (eos || !keep || j->completion_tokens >= j->req.max_tokens || j->cur_pos >= engine_.max_seq_) {
+                        j->finish_reason = (j->completion_tokens >= j->req.max_tokens) ? "length" : "stop";
+                        finish_job(j, free_slots);
+                        active.erase(active.begin());
+                    }
+                    continue;
+                }
+                // Full MTP draft + verify + commit step!
+                std::vector<int> draft_toks(k_want);
+                std::vector<std::vector<int>> q_ids(k_want);
+                std::vector<std::vector<float>> q_probs(k_want);
+                int d0_g = 0;
+                engine_.mtp_forward(j->mtp_last_toks.data(), j->mtp_last_pos.data(),
+                                    (int)j->mtp_last_toks.size(), true, &d0_g, true, do_sample);
+                if (!do_sample) {
+                    draft_toks[0] = d0_g;
+                } else {
+                    engine_.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
+                    draft_toks[0] = j->sampler.sample_topk_with_probs(topk_vals.data(), topk_idxs.data(), 64,
+                                                                      j->req.sampling, q_ids[0], q_probs[0]);
+                }
+                for (int d = 1; d < k_want; ++d) {
+                    int dp = j->cur_pos + d - 1, dt = draft_toks[d - 1], dg = 0;
+                    engine_.mtp_forward(&dt, &dp, 1, false, &dg, true, do_sample);
+                    if (!do_sample) {
+                        draft_toks[d] = dg;
+                    } else {
+                        engine_.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
+                        draft_toks[d] = j->sampler.sample_topk_with_probs(topk_vals.data(), topk_idxs.data(), 64,
+                                                                          j->req.sampling, q_ids[d], q_probs[d]);
+                    }
+                }
+                int M_ver = 1 + k_want;
+                std::vector<int> v_toks(M_ver), v_pos(M_ver), v_next(M_ver);
+                v_toks[0] = j->cur_tok; v_pos[0] = j->cur_pos;
+                for (int d = 0; d < k_want; ++d) { v_toks[1 + d] = draft_toks[d]; v_pos[1 + d] = j->cur_pos + 1 + d; }
+                engine_.forward_batch(v_toks.data(), v_pos.data(), M_ver, v_next.data(), true, nullptr, true);
+                int n_acc = 0, bonus = 0;
+                if (!do_sample) {
+                    for (int d = 0; d < k_want; ++d) { if (v_next[d] == draft_toks[d]) ++n_acc; else break; }
+                    bonus = v_next[n_acc];
+                } else {
+                    engine_.read_topk_logits(M_ver, 64, topk_vals.data(), topk_idxs.data());
+                    bool rejected = false;
+                    for (int d = 0; d < k_want; ++d) {
+                        int repl = 0;
+                        if (j->sampler.verify_draft_token_dist_topk(topk_vals.data() + (size_t)d * 64,
+                                                                    topk_idxs.data() + (size_t)d * 64, 64,
+                                                                    draft_toks[d], q_ids[d].data(), q_probs[d].data(),
+                                                                    (int)q_ids[d].size(), j->req.sampling, repl)) {
+                            ++n_acc;
+                        } else {
+                            bonus = repl; rejected = true; break;
+                        }
+                    }
+                    if (!rejected) {
+                        bonus = j->sampler.sample_from_topk(topk_vals.data() + (size_t)k_want * 64,
+                                                            topk_idxs.data() + (size_t)k_want * 64, 64, j->req.sampling);
+                    }
+                }
+                engine_.commit_verify(v_toks.data(), j->cur_pos, 1 + n_acc);
+                j->mtp_last_toks.clear(); j->mtp_last_pos.clear();
+                bool done_job = false;
+                for (int d = 0; d < n_acc; ++d) {
+                    int tk = draft_toks[d];
+                    j->mtp_last_toks.push_back(tk); j->mtp_last_pos.push_back(j->cur_pos + d);
+                    j->completion_tokens += 1;
+                    bool eos = (j->req.stop_on_eos && eos_ids_.count(tk) > 0);
+                    bool keep = !eos && (!j->on_token || j->on_token(tk));
+                    if (eos || !keep || j->completion_tokens >= j->req.max_tokens) {
+                        j->finish_reason = (j->completion_tokens >= j->req.max_tokens) ? "length" : "stop";
+                        done_job = true; break;
+                    }
+                }
+                if (!done_job) {
+                    j->mtp_last_toks.push_back(bonus); j->mtp_last_pos.push_back(j->cur_pos + n_acc);
+                    j->completion_tokens += 1;
+                    bool eos = (j->req.stop_on_eos && eos_ids_.count(bonus) > 0);
+                    bool keep = !eos && (!j->on_token || j->on_token(bonus));
+                    if (eos || !keep || j->completion_tokens >= j->req.max_tokens || j->cur_pos + 1 + n_acc >= engine_.max_seq_) {
+                        j->finish_reason = (j->completion_tokens >= j->req.max_tokens) ? "length" : "stop";
+                        done_job = true;
+                    }
+                }
+                j->cur_tok = bonus;
+                j->cur_pos += 1 + n_acc;
+                if (done_job) {
+                    finish_job(j, free_slots);
+                    active.erase(active.begin());
+                }
+                continue;
+            }
+
             next_toks.assign(M, 0);
             if (M == 1) {
-                // Single active user: fast recorded-graph M=1 step!
+                // Single active user fallback (serial recorded-graph M=1 step)
                 engine_.select_slot(slot_ids[0]);
                 engine_.forward_batch(&tok_ids[0], &cur_positions[0], 1, &next_toks[0], true, nullptr, false);
             } else {
@@ -2053,6 +2188,8 @@ static int run_main(int argc, char** argv) {
         else if (a == "--dflash2-lmhead") dflash2_lmhead_path = next_val(a, i);
         else if (a == "--draft-k") { draft_k = parse_int(a, next_val(a, i)); set_draft_k = true; }
         else if (a == "--ngram-table") ngram_table_path = next_val(a, i);
+        else if (a == "--ngram-residency") setenv("XE_NGRAM_RESIDENCY", next_val(a, i).c_str(), 1);
+        else if (a == "--ngram-cache-mb") setenv("XE_NGRAM_CACHE_MB", next_val(a, i).c_str(), 1);
         else if (a == "--mtp-k") mtp_k = parse_int(a, next_val(a, i));
         else if (a == "--verify-w4a8") verify_w4a8 = true;
         else if (a == "--dpas-m1") dpas_m1 = true;
