@@ -20,6 +20,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cerrno>
+#include <exception>
 #include <fcntl.h>
 #include <fstream>
 #include <iostream>
@@ -165,6 +167,13 @@ public:
         if (hdr.format > 3 || hdr.head_dim != 128) {
             close();
             throw std::runtime_error("Qwen4NgramTable: unsupported format or head_dim in " + path);
+        }
+        static constexpr uint32_t kExpectedRowBytes[4] = {256u, 130u, 66u, 64u};
+        if (hdr.row_bytes != kExpectedRowBytes[hdr.format]) {
+            close();
+            throw std::runtime_error("Fail-closed: Qwen4NgramTable row_bytes mismatch (format=" +
+                                     std::to_string(hdr.format) + ", got=" + std::to_string(hdr.row_bytes) +
+                                     ", expected=" + std::to_string(kExpectedRowBytes[hdr.format]) + ")");
         }
         format = static_cast<Qwen4NgramFormat>(hdr.format);
         num_rows = hdr.num_rows;
@@ -372,15 +381,17 @@ public:
             size_t delta = (size_t)(file_off - aligned_off);
             size_t read_len = ((delta + row_bytes + 4095) & ~(size_t)4095);
             alignas(4096) uint8_t io_buf[8192];
-            ssize_t got = ::pread(fd_, io_buf, read_len, aligned_off);
+            ssize_t got;
+            do { got = ::pread(fd_, io_buf, read_len, aligned_off); } while (got < 0 && errno == EINTR);
             if (got < (ssize_t)(delta + row_bytes)) {
-                throw std::runtime_error("Qwen4NgramTable: O_DIRECT pread failed");
+                throw std::runtime_error("Qwen4NgramTable: O_DIRECT pread failed (errno=" + std::to_string(errno) + ")");
             }
             std::memcpy(local_row, io_buf + delta, row_bytes);
         } else {
-            ssize_t got = ::pread(fd_, local_row, row_bytes, file_off);
+            ssize_t got;
+            do { got = ::pread(fd_, local_row, row_bytes, file_off); } while (got < 0 && errno == EINTR);
             if (got != (ssize_t)row_bytes) {
-                throw std::runtime_error("Qwen4NgramTable: pread failed");
+                throw std::runtime_error("Qwen4NgramTable: pread failed (errno=" + std::to_string(errno) + ")");
             }
         }
         {
@@ -409,39 +420,55 @@ public:
         if (M <= 4 && active_residency != Qwen4NgramResidency::RAM) {
             // Parallelize across the 16 heads for single-token decode (~1 NVMe RTT total!)
             uint64_t rows[16];
+            std::exception_ptr first_err = nullptr;
+            std::mutex err_mu;
             for (int m = 0; m < M; ++m) {
                 hash_at(tok_hist, pos0 + m, rows);
                 uint16_t* out_row = dst_bf16 + (size_t)m * 2048;
                 std::array<std::thread, 16> hw;
                 for (int h = 0; h < 16; ++h) {
-                    hw[h] = std::thread([this, r = rows[h], dst = out_row + h * 128]() {
-                        decode_row_to_bf16(r, dst);
+                    hw[h] = std::thread([this, r = rows[h], dst = out_row + h * 128, &first_err, &err_mu]() {
+                        try {
+                            decode_row_to_bf16(r, dst);
+                        } catch (...) {
+                            std::lock_guard<std::mutex> lk(err_mu);
+                            if (!first_err) first_err = std::current_exception();
+                        }
                     });
                 }
                 for (auto& w : hw) w.join();
+                if (first_err) std::rethrow_exception(first_err);
             }
             return;
         }
         const int n_thr = std::min(max_thr, std::max(1, (M + 7) / 8));
         std::vector<std::thread> workers;
         workers.reserve(n_thr);
+        std::exception_ptr first_err = nullptr;
+        std::mutex err_mu;
         int per = (M + n_thr - 1) / n_thr;
         for (int t = 0; t < n_thr; ++t) {
             int m0 = t * per;
             int m1 = std::min(M, m0 + per);
             if (m0 >= m1) break;
-            workers.emplace_back([this, tok_hist, pos0, m0, m1, dst_bf16]() {
-                uint64_t rows[16];
-                for (int m = m0; m < m1; ++m) {
-                    hash_at(tok_hist, pos0 + m, rows);
-                    uint16_t* out_row = dst_bf16 + (size_t)m * 2048;
-                    for (int h = 0; h < 16; ++h) {
-                        decode_row_to_bf16(rows[h], out_row + h * 128);
+            workers.emplace_back([this, tok_hist, pos0, m0, m1, dst_bf16, &first_err, &err_mu]() {
+                try {
+                    uint64_t rows[16];
+                    for (int m = m0; m < m1; ++m) {
+                        hash_at(tok_hist, pos0 + m, rows);
+                        uint16_t* out_row = dst_bf16 + (size_t)m * 2048;
+                        for (int h = 0; h < 16; ++h) {
+                            decode_row_to_bf16(rows[h], out_row + h * 128);
+                        }
                     }
+                } catch (...) {
+                    std::lock_guard<std::mutex> lk(err_mu);
+                    if (!first_err) first_err = std::current_exception();
                 }
             });
         }
         for (auto& w : workers) w.join();
+        if (first_err) std::rethrow_exception(first_err);
     }
 
 private:

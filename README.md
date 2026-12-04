@@ -45,7 +45,7 @@ Or run a quick single-turn CLI chat without starting a server:
 
 ---
 
-## Qwen4-35B-A3B Native Xe2 Engine (`v0.3.0`) — `1× B70`, `2× B70 (--tp 2)`, & Continuous Batching
+## Qwen4-35B-A3B Native Xe2 Engine (`v0.3.1`) — `1× B70`, `2× B70 (--tp 2)`, & Continuous Batching
 
 `xe-serve` includes day-0 native Intel Xe2 support for **`Qwen/Qwen4-35B-A3B`** (40L hybrid Gated DeltaNet + native Query-Aware Sparse Attention + 256-expert MoE + Hyper-Connections + 160M-row PLE N-gram table + built-in MTP speculative decoding), multi-GPU **`--tp N`**, OpenAI HTTP/SSE **`--max-concurrent C`** continuous batching (with automatic single-user MTP), and **Low-RAM `--ngram-residency auto`** (`O_DIRECT` NVMe streaming + bounded row cache so **8–16 GB RAM hosts** run at full INT8 N-gram fidelity with only **`4.15 GiB` peak host RAM**).
 
@@ -93,11 +93,12 @@ All rates measured live on **Intel Arc Pro B70 (`bmg_g31`, 230 W / 2,800 MHz)** 
 - **`nvme`** (`O_DIRECT` aligned `pread` + bounded sharded row cache, `--ngram-cache-mb 256`) on **8–16 GB RAM hosts** — verified **`64/64 ndiff=0`** bit-exact vs `ram`, **`4.15 GiB` peak host RSS** (vs `26.35 GiB` in `ram` mode), **`7,005 tok/s`** cold 8K prefill, and **`171.9 tok/s`** decode (`98.7%` of full-RAM speed!).
 - Compact **Format 3 (`LM4_GLOBAL_ROW128`, `9.54 GiB`, `64 B/row`, `20.09 dB` SQNR)** is published standalone at [`SergiioB/Qwen4-35B-A3B-PLE-Table`](https://huggingface.co/SergiioB/Qwen4-35B-A3B-PLE-Table) and supported natively (`tools/convert_ngram_lm4.py`), cutting table download size in half with zero weight folding.
 
-### What Shipped in `v0.3.0` (Wave 4 + Stability & Cross-IGC Fixes)
+### What Shipped in `v0.3.0` / `v0.3.1` (Wave 4 + Deep Stability Audit & Cross-IGC Fixes)
 - **QSA Prefill Macro Fix + Cross-IGC 0-Spill Gate:** Fixed the `uint am = am` macro self-shadowing bug in `qwen4_qsa_xmx_prefill` / `qwen4_qsa_xmx_prefill_v2` (restoring deterministic prefill and **`3/3` 80K 3-code NIAH** retrieval across Intel compute-runtime `26.05`, `26.18`, and `26.44`) and added `opencl_unroll_hint(1)` so **all 13/13 kernel packs pass 0-spill on both `ocloc 26.05 (IGC 2.28)` and `ocloc 26.44 (IGC 2.43.9)`**.
 - **Wave 4 Decode & Prefill Kernels (Bit-Exact Verified):**
   - Folded shared-expert MoE decode (`D1-a`, `-160` launches/step, `KL=0.000000`), producer-fused Had128 (`D1-b`, `-40` launches/step, `KL=0.000000`), high-occupancy `s16`/`s8` `dec_prerot` + branchless `bf16_gemv` (`D3`): pushes `1× B70` `XeBit4` (`T=1.0, top_p=0.95, top_k=20`) from `125.4 → 143.1 tok/s` (`K=0`) / `168.2 → 186.1 tok/s` (`K=1`), and **`2× B70 TP=2` `XeBit4`** (with `D2` fused decode AR, `-78` launches/step, bit-exact) to **`172.9 tok/s` (`K=0`) / `236.8 tok/s` (`K=1`)**!
   - N-slice-fastest MoE tile dispatch (`P1-a`), 1-WG parallel bucket scan (`P1-b`), contiguous `Perm==NULL` `gate_up` (`-2.68 GiB`/chunk scatter/gather), and `TP=2` sequence-parallel Hyper-Connections (`T1`, bit-exact, `6,253 → 6,578 tok/s` @ 16K).
+- **Deep Stability & Production Hardening (`v0.3.1`):** Fixed full-vocab `topk_f32_stage1` coverage (`nwg=64/128` so tokens `>= 98,304` including `</think>` and `<|im_end|>` are always sampled cleanly in normal sampling and `TP=2`), per-slot recorded graph caches (`8` isolated slots for `--max-concurrent`), fail-closed `d_tp_err_` host check + 2-phase TP record-then-submit + bounded prefill CL cache, OpenAI `max_tokens` default + `ReasoningSplitter`-before-`StopStringFilter` + `reasoning_effort` + fail-closed `tools` + decoupled SSE queue + `POLLRDHUP` disconnect abort + `tests/audit_static.py` ABI/macro gate.
 - **Standalone Shared PLE Table Repo:** Published [`SergiioB/Qwen4-35B-A3B-PLE-Table`](https://huggingface.co/SergiioB/Qwen4-35B-A3B-PLE-Table) (`ngram_lm4_row128.bin`, `9.54 GiB`) so users switching tiers never re-download the PLE table.
 
 ### Public Roadmap (Next)

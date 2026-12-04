@@ -512,9 +512,25 @@ int run_openai_http_server(
                 bool enable_thinking = cfg.default_thinking;
                 if (jbody.has("enable_thinking") && jbody.at("enable_thinking").type == JsonVal::Bool) {
                     enable_thinking = jbody.at("enable_thinking").as_bool(cfg.default_thinking);
+                } else if (jbody.has("reasoning_effort") && jbody.at("reasoning_effort").type == JsonVal::String) {
+                    const std::string& eff = jbody.at("reasoning_effort").str;
+                    if (eff == "off" || eff == "none") enable_thinking = false;
+                    else if (eff == "low" || eff == "medium" || eff == "high" || eff == "xhigh") enable_thinking = true;
                 } else if (jbody.has("chat_template_kwargs") && jbody.at("chat_template_kwargs").type == JsonVal::Object) {
                     const auto& ctk = jbody.at("chat_template_kwargs");
                     if (ctk.has("enable_thinking")) enable_thinking = ctk.at("enable_thinking").as_bool(cfg.default_thinking);
+                    else if (ctk.has("reasoning_effort") && ctk.at("reasoning_effort").type == JsonVal::String) {
+                        const std::string& eff = ctk.at("reasoning_effort").str;
+                        if (eff == "off" || eff == "none") enable_thinking = false;
+                        else if (eff == "low" || eff == "medium" || eff == "high" || eff == "xhigh") enable_thinking = true;
+                    }
+                }
+                // P1-8: Fail closed on structured OpenAI 'tools' instead of silently dropping tool schemas
+                if (is_chat && jbody.has("tools") && jbody.at("tools").type == JsonVal::Array && !jbody.at("tools").arr.empty()) {
+                    send_http_error(cfd, 400, "Bad Request",
+                        "Structured OpenAI 'tools' / tool_calls are not yet supported by xe-serve; omit 'tools' or use plain chat prompts.",
+                        cfg.cors_origin);
+                    return;
                 }
 
                 GenerateRequest greq;
@@ -553,17 +569,17 @@ int run_openai_http_server(
                     return;
                 }
 
-                int64_t max_tok64 = 512;
+                int avail = cfg.max_seq - (int)greq.prompt_ids.size();
+                int64_t max_tok64 = avail;
                 if (jbody.has("max_completion_tokens") && jbody.at("max_completion_tokens").type == JsonVal::Number) {
-                    max_tok64 = jbody.at("max_completion_tokens").as_int(512);
+                    max_tok64 = jbody.at("max_completion_tokens").as_int(avail);
                 } else if (jbody.has("max_tokens") && jbody.at("max_tokens").type == JsonVal::Number) {
-                    max_tok64 = jbody.at("max_tokens").as_int(512);
+                    max_tok64 = jbody.at("max_tokens").as_int(avail);
                 }
                 if (max_tok64 < 1) {
                     send_http_error(cfd, 400, "Bad Request", "max_tokens must be >= 1", cfg.cors_origin);
                     return;
                 }
-                int avail = cfg.max_seq - (int)greq.prompt_ids.size();
                 int max_tok = (max_tok64 > (int64_t)avail) ? avail : (int)max_tok64;
                 greq.max_tokens = max_tok;
                 greq.sampling = parse_sampling_overrides(jbody, cfg.default_sampling);
@@ -645,32 +661,49 @@ int run_openai_http_server(
                     return true;
                 };
 
+                // P1-7: Split reasoning BEFORE stop-string filtering so stop strings only match visible content!
                 auto feed_visible = [&](int32_t tid, const std::string& text) -> bool {
                     if (text.empty()) return true;
-                    std::string safe = stop_filter.push(text);
-                    if (!safe.empty()) {
-                        ReasoningDelta d = is_chat ? rsplit.push(tid, safe) : ReasoningDelta{"", safe};
-                        if (!emit_delta(d)) return false;
+                    ReasoningDelta d = is_chat ? rsplit.push(tid, text) : ReasoningDelta{"", text};
+                    if (!d.reasoning.empty()) {
+                        if (!emit_delta(ReasoningDelta{d.reasoning, ""})) return false;
+                    }
+                    if (!d.content.empty()) {
+                        std::string safe = stop_filter.push(d.content);
+                        if (!safe.empty()) {
+                            if (!emit_delta(ReasoningDelta{"", safe})) return false;
+                        }
                     }
                     return !stop_filter.stopped();
+                };
+
+                int cb_tok_count = 0;
+                auto peer_disconnected = [&]() -> bool {
+                    struct pollfd pfd{};
+                    pfd.fd = cfd;
+                    pfd.events = POLLRDHUP | POLLHUP | POLLERR;
+                    if (::poll(&pfd, 1, 0) > 0 && (pfd.revents & (POLLRDHUP | POLLHUP | POLLERR))) {
+                        client_disconnected = true;
+                        return true;
+                    }
+                    return false;
                 };
 
                 GenerateStats stats;
                 try {
                     stats = generate_fn(greq, [&](int32_t tid) -> bool {
                         if (g_stop_server) return false;
+                        if ((++cb_tok_count & 3) == 0 && peer_disconnected()) return false;
                         std::string raw_tok = tok.decode_token_raw(tid, /*skip_special=*/false);
                         if (tok.is_special_token(tid) && !is_reasoning_tag_token(raw_tok)) {
                             return true;
                         }
                         if (is_reasoning_tag_token(raw_tok)) {
-                            // Pass reasoning tag straight to ReasoningSplitter without stop-string delay
+                            // P2-9: Flush pending UTF-8 bytes from StreamDecoder BEFORE the reasoning tag!
                             if (is_chat) {
-                                std::string pending = stop_filter.finish();
-                                if (!pending.empty()) {
-                                    if (!emit_delta(rsplit.push(-1, pending))) return false;
-                                }
-                                if (!emit_delta(rsplit.push(tid, raw_tok))) return false;
+                                std::string pre = sdec.finish();
+                                if (!pre.empty() && !feed_visible(-1, pre)) return false;
+                                if (!feed_visible(tid, raw_tok)) return false;
                             }
                             return true;
                         }
@@ -694,15 +727,18 @@ int run_openai_http_server(
                     if (!tail.empty() && !stop_filter.stopped()) {
                         feed_visible(-1, tail);
                     }
-                    if (!stop_filter.stopped()) {
-                        std::string rem = stop_filter.finish();
-                        if (!rem.empty()) {
-                            ReasoningDelta d = is_chat ? rsplit.push(-1, rem) : ReasoningDelta{"", rem};
-                            emit_delta(d);
+                    if (is_chat && !stop_filter.stopped()) {
+                        ReasoningDelta rd = rsplit.finish();
+                        if (!rd.reasoning.empty()) emit_delta(ReasoningDelta{rd.reasoning, ""});
+                        if (!rd.content.empty()) {
+                            std::string safe = stop_filter.push(rd.content);
+                            if (!safe.empty()) emit_delta(ReasoningDelta{"", safe});
                         }
                     }
-                    if (is_chat) {
-                        emit_delta(rsplit.finish());
+                    if (stop_filter.stopped()) stats.finish_reason = "stop";
+                    if (!stop_filter.stopped()) {
+                        std::string rem = stop_filter.finish();
+                        if (!rem.empty()) emit_delta(ReasoningDelta{"", rem});
                     }
                 }
 

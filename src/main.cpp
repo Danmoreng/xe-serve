@@ -1430,6 +1430,38 @@ public:
         std::chrono::steady_clock::time_point t_dec0;
         double prefill_ms = 0.0;
         xe2::Sampler sampler;
+        // P1-9: Decoupled per-job token queue so slow HTTP SSE sockets NEVER block the GPU worker thread!
+        std::mutex q_mu;
+        std::condition_variable q_cv;
+        std::deque<int> tok_queue;
+        bool stream_closed = false;
+        std::atomic<bool> cancelled{false};
+        std::exception_ptr err;
+        GenerateStats final_stats;
+        bool has_stats = false;
+
+        bool enqueue_token(int tid) {
+            if (cancelled.load(std::memory_order_relaxed)) return false;
+            std::lock_guard<std::mutex> lk(q_mu);
+            if (cancelled.load(std::memory_order_relaxed)) return false;
+            tok_queue.push_back(tid);
+            q_cv.notify_one();
+            return true;
+        }
+        void finish_with_stats(const GenerateStats& st) {
+            std::lock_guard<std::mutex> lk(q_mu);
+            final_stats = st;
+            has_stats = true;
+            stream_closed = true;
+            q_cv.notify_one();
+        }
+        void finish_with_error(std::exception_ptr ep) {
+            std::lock_guard<std::mutex> lk(q_mu);
+            err = ep;
+            stream_closed = true;
+            q_cv.notify_one();
+        }
+
         Job(const GenerateRequest& r, TokenCallback cb)
             : req(r), on_token(std::move(cb)), sampler(r.sampling.seed) {}
     };
@@ -1464,13 +1496,45 @@ public:
 
     GenerateStats submit(const GenerateRequest& req, TokenCallback cb) {
         auto job = std::make_shared<Job>(req, std::move(cb));
-        auto fut = job->done.get_future();
         {
             std::lock_guard<std::mutex> lk(mu_);
             pending_.push_back(job);
         }
         cv_.notify_one();
-        return fut.get();
+        // Drain token queue on the HTTP thread so slow network writes never stall the GPU thread (P1-9)!
+        while (true) {
+            int tid = -1;
+            bool got_tok = false;
+            {
+                std::unique_lock<std::mutex> lk(job->q_mu);
+                job->q_cv.wait(lk, [&]() { return !job->tok_queue.empty() || job->stream_closed; });
+                if (!job->tok_queue.empty()) {
+                    tid = job->tok_queue.front();
+                    job->tok_queue.pop_front();
+                    got_tok = true;
+                } else if (job->stream_closed) {
+                    if (job->err) std::rethrow_exception(job->err);
+                    return job->final_stats;
+                }
+            }
+            if (got_tok && job->on_token) {
+                bool keep = false;
+                try {
+                    keep = job->on_token(tid);
+                } catch (...) {
+                    job->cancelled.store(true, std::memory_order_relaxed);
+                    throw;
+                }
+                if (!keep) {
+                    job->cancelled.store(true, std::memory_order_relaxed);
+                    // Wait for GPU thread to release slot cleanly before returning!
+                    std::unique_lock<std::mutex> lk(job->q_mu);
+                    job->q_cv.wait(lk, [&]() { return job->stream_closed; });
+                    if (job->err) std::rethrow_exception(job->err);
+                    return job->final_stats;
+                }
+            }
+        }
     }
 
 private:
@@ -1485,7 +1549,7 @@ private:
                        : 0.0;
         st.finish_reason = j->finish_reason;
         free_slots.push_back(j->slot_id);
-        j->done.set_value(st);
+        j->finish_with_stats(st);
     }
 
     void run_loop() {
@@ -1507,10 +1571,20 @@ private:
                 while (!pending_.empty() && !free_slots.empty()) {
                     auto job = pending_.front();
                     pending_.pop_front();
+                    if (active.empty()) {
+                        auto it0 = std::find(free_slots.begin(), free_slots.end(), 0);
+                        if (it0 != free_slots.end()) std::swap(*it0, free_slots.back());
+                    }
                     job->slot_id = free_slots.back();
                     free_slots.pop_back();
                     job->t_start = std::chrono::steady_clock::now();
-                    engine_.reset_slot(job->slot_id);
+                    try {
+                        engine_.reset_slot(job->slot_id);
+                    } catch (...) {
+                        free_slots.push_back(job->slot_id);
+                        job->finish_with_error(std::current_exception());
+                        continue;
+                    }
                     job->mtp_ready = (active.empty() && mtp_k_ > 0 && engine_.cfg_.has_mtp);
                     active.push_back(job);
                     if (active.size() > 1) {
@@ -1518,6 +1592,7 @@ private:
                     }
                 }
             }
+            try {
 
             // 1. Progress one prefill chunk for any prefilling job (cap to 512 while decoding slots exist!)
             bool has_decoding = false;
@@ -1527,6 +1602,12 @@ private:
             for (size_t i = 0; i < active.size(); ) {
                 auto& j = active[i];
                 if (!j->prefilling) { ++i; continue; }
+                if (j->cancelled.load(std::memory_order_relaxed)) {
+                    j->finish_reason = "stop";
+                    finish_job(j, free_slots);
+                    active.erase(active.begin() + i);
+                    continue;
+                }
                 engine_.select_slot(j->slot_id);
                 int n_prompt = (int)j->req.prompt_ids.size();
                 int eff_chunk = has_decoding ? std::min(prefill_chunk_, 512) : prefill_chunk_;
@@ -1556,7 +1637,7 @@ private:
                     j->prefilling = false;
                     j->completion_tokens = 1;
                     bool eos = (j->req.stop_on_eos && eos_ids_.count(first_tok) > 0);
-                    bool keep = !eos && (!j->on_token || j->on_token(first_tok));
+                    bool keep = !eos && j->enqueue_token(first_tok);
                     if (eos || !keep || j->completion_tokens >= j->req.max_tokens || j->cur_pos >= engine_.max_seq_) {
                         j->finish_reason = (j->completion_tokens >= j->req.max_tokens) ? "length" : "stop";
                         finish_job(j, free_slots);
@@ -1608,7 +1689,7 @@ private:
                     j->cur_pos += 1;
                     j->completion_tokens += 1;
                     bool eos = (j->req.stop_on_eos && eos_ids_.count(next_tok) > 0);
-                    bool keep = !eos && (!j->on_token || j->on_token(next_tok));
+                    bool keep = !eos && j->enqueue_token(next_tok);
                     if (eos || !keep || j->completion_tokens >= j->req.max_tokens || j->cur_pos >= engine_.max_seq_) {
                         j->finish_reason = (j->completion_tokens >= j->req.max_tokens) ? "length" : "stop";
                         finish_job(j, free_slots);
@@ -1677,7 +1758,7 @@ private:
                     j->mtp_last_toks.push_back(tk); j->mtp_last_pos.push_back(j->cur_pos + d);
                     j->completion_tokens += 1;
                     bool eos = (j->req.stop_on_eos && eos_ids_.count(tk) > 0);
-                    bool keep = !eos && (!j->on_token || j->on_token(tk));
+                    bool keep = !eos && j->enqueue_token(tk);
                     if (eos || !keep || j->completion_tokens >= j->req.max_tokens) {
                         j->finish_reason = (j->completion_tokens >= j->req.max_tokens) ? "length" : "stop";
                         done_job = true; break;
@@ -1687,7 +1768,7 @@ private:
                     j->mtp_last_toks.push_back(bonus); j->mtp_last_pos.push_back(j->cur_pos + n_acc);
                     j->completion_tokens += 1;
                     bool eos = (j->req.stop_on_eos && eos_ids_.count(bonus) > 0);
-                    bool keep = !eos && (!j->on_token || j->on_token(bonus));
+                    bool keep = !eos && j->enqueue_token(bonus);
                     if (eos || !keep || j->completion_tokens >= j->req.max_tokens || j->cur_pos + 1 + n_acc >= engine_.max_seq_) {
                         j->finish_reason = (j->completion_tokens >= j->req.max_tokens) ? "length" : "stop";
                         done_job = true;
@@ -1725,7 +1806,7 @@ private:
                 j->cur_pos += 1;
                 j->completion_tokens += 1;
                 bool eos = (j->req.stop_on_eos && eos_ids_.count(tok) > 0);
-                bool keep = !eos && (!j->on_token || j->on_token(tok));
+                bool keep = !eos && j->enqueue_token(tok);
                 if (eos || !keep || j->completion_tokens >= j->req.max_tokens || j->cur_pos >= engine_.max_seq_) {
                     j->finish_reason = (j->completion_tokens >= j->req.max_tokens) ? "length" : "stop";
                     to_remove.push_back(dec_indices[m]);
@@ -1735,6 +1816,18 @@ private:
                 size_t idx = to_remove[k];
                 finish_job(active[idx], free_slots);
                 active.erase(active.begin() + idx);
+            }
+            } catch (...) {
+                // P0-3: Fail closed cleanly on all active jobs without crashing the server!
+                std::exception_ptr ep = std::current_exception();
+                for (auto& aj : active) {
+                    free_slots.push_back(aj->slot_id);
+                    aj->finish_with_error(ep);
+                }
+                active.clear();
+                for (int s : free_slots) {
+                    try { engine_.reset_slot(s); } catch (...) {}
+                }
             }
         }
     }
@@ -2166,7 +2259,7 @@ static int run_main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--help" || a == "-h") { print_usage(); return 0; }
-        else if (a == "--version" || a == "-V") { std::printf("xe-serve 0.3.0\n"); return 0; }
+        else if (a == "--version" || a == "-V") { std::printf("xe-serve 0.3.1\n"); return 0; }
         else if (a == "--list-devices") { xe2::L0Runtime::list_devices(); return 0; }
         else if (a == "--cors-origin") cors_origin = next_val(a, i);
         else if (a == "serve" && i == 1) serve_mode = true;

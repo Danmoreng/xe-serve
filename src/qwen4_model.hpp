@@ -381,6 +381,9 @@ public:
     int active_slot_ = 0;
     std::vector<void*> tp_peer_recv_host_;
     ze_command_list_handle_t transient_cl_ = nullptr;
+    ze_command_list_handle_t pending_cl_   = nullptr;
+    bool last_used_recorded_               = false;
+    bool last_commit_recorded_             = false;
     std::unordered_map<uint64_t, ze_command_list_handle_t> graph_tp_prefill_;
     std::unordered_map<uint64_t, ze_command_list_handle_t> graph_multi_slot_;     // [M, 8192] BF16
     void* d_hc_lr_ = nullptr;       // [M, 256]  BF16
@@ -479,9 +482,9 @@ public:
     bool      profile_enabled_ = false;
 
     // Recorded Level-Zero graphs (6 depth buckets: <128, <2051 dense; <8K, <32K, <64K, >=64K sparse)
-    ze_command_list_handle_t graph_m1_[6]{};
-    ze_command_list_handle_t graph_verify_[9][6]{};
-    ze_command_list_handle_t graph_commit_[9]{};
+    ze_command_list_handle_t graph_m1_[8][6]{};
+    ze_command_list_handle_t graph_verify_[8][9][6]{};
+    ze_command_list_handle_t graph_commit_[8][9]{};
     ze_command_list_handle_t graph_mtp1_[6]{};
     ze_command_list_handle_t graph_mtp0_[9][6] = {};
     bool imm_dirty_ = false;
@@ -499,10 +502,14 @@ public:
     void tp_reduce_scatter_rows(void* buf, int M);
     void tp_all_gather_rows(void* src, void* peer_table, int M, int row_elems);
     void copy_host_stage_from(const Qwen4Engine& src, int M);
+    void prepare_forward_batch_cl(int M, int bucket, bool compute_lm_head, bool is_verify);
+    void submit_prepared_forward_cl();
     void submit_forward_batch_async(int M, int bucket, bool compute_lm_head, bool is_verify);
     void finish_forward_batch_sync(int M, bool compute_lm_head, bool is_verify, int* out_next_tokens, float* dump_last_logits);
     void submit_commit_async(int n_commit);
     void finish_commit_sync();
+    uint32_t read_tp_err() const;
+    void reset_tp_sync_state();
 
     void reset_state();
     void init_slot_pool(int max_slots);
@@ -600,6 +607,7 @@ public:
 
     ~Qwen4TPGroup();
     void set_use_graph_replay(bool v);
+    void check_tp_errors();
     void reset_state();
     void init_slot_pool(int max_slots);
     void select_slot(int slot_id);
