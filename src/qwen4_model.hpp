@@ -218,6 +218,7 @@ public:
     ze_kernel_handle_t k_lm_head_i8_gemv_     = nullptr;
     ze_kernel_handle_t k_idx_score_xmx_       = nullptr;
     ze_kernel_handle_t k_hc_comb_norm_q8_inj_ = nullptr;
+    ze_kernel_handle_t k_hc_comb_norm_q8_inj_ar_ = nullptr;
     ze_kernel_handle_t k_hc_down_i8_xmx_silu_ = nullptr;
     ze_kernel_handle_t k_hc_up_i8_xmx_mix_    = nullptr;
     ze_kernel_handle_t k_gdn_conv_pre_        = nullptr;
@@ -235,9 +236,15 @@ public:
     ze_kernel_handle_t k_fwht128_bf16_        = nullptr;
     ze_kernel_handle_t k_moe_x4_gu_prerot_    = nullptr;
     ze_kernel_handle_t k_moe_x4_dn_red_       = nullptr;
+    ze_kernel_handle_t k_moe_x4_gu_sh_    = nullptr;
+    ze_kernel_handle_t k_moe_x4_dn_sh_    = nullptr;
     ze_kernel_handle_t k_moe_x3_gu_prerot_    = nullptr;
     ze_kernel_handle_t k_moe_x3_dn_red_       = nullptr;
     ze_kernel_handle_t k_x4_dec_prerot_[5]    = {};
+    ze_kernel_handle_t k_x4_dec_prerot_s16_[5] = {};
+    ze_kernel_handle_t k_x4_dec_prerot_s8_[5]  = {};
+    ze_kernel_handle_t k_bf16_gemv_s8_[5]      = {};
+    ze_kernel_handle_t k_bf16_gemv_s16_[5]     = {};
     ze_kernel_handle_t k_moe_w4a8_tile64_     = nullptr;
     ze_kernel_handle_t k_moe_w3a8_tile64_     = nullptr;
     ze_kernel_handle_t k_moe_gather_i8_       = nullptr;
@@ -248,6 +255,9 @@ public:
     ze_kernel_handle_t k_tp_ar_scatter_       = nullptr;
     ze_kernel_handle_t k_tp_barrier_          = nullptr;
     ze_kernel_handle_t k_tp_ar_reduce_        = nullptr;
+    ze_kernel_handle_t k_tp_rs_scatter_       = nullptr;
+    ze_kernel_handle_t k_tp_rs_reduce_        = nullptr;
+    ze_kernel_handle_t k_tp_ag_rows_          = nullptr;
     ze_kernel_handle_t k_bf16_lin_ = nullptr;
     ze_kernel_handle_t k_bf16_lin_xmx_ = nullptr;
     ze_kernel_handle_t k_bf16_gemm_fast_ = nullptr;
@@ -258,6 +268,8 @@ public:
     ze_kernel_handle_t k_ple_gate_norm_ = nullptr;
     ze_kernel_handle_t k_ple_conv_add_ = nullptr;
     ze_kernel_handle_t k_gdn_norm_sig_ = nullptr;
+    ze_kernel_handle_t k_gdn_norm_had_ = nullptr;
+    ze_kernel_handle_t k_attn_gate_had_= nullptr;
     ze_kernel_handle_t k_gdn_prep_qkab_= nullptr;
     ze_kernel_handle_t k_gdn_step_pipe_= nullptr;
     ze_kernel_handle_t k_idx_qk_prep_ = nullptr;
@@ -361,6 +373,8 @@ public:
     void* d_tp_err_        = nullptr; // [1] uint
     void* d_tp_peer_bufs_  = nullptr; // [tp_size] uint64_t device ptrs
     void* d_tp_peer_flags_ = nullptr; // [tp_size] uint64_t device ptrs
+    void* d_tp_peer_mixed_ = nullptr; // [tp_size] uint64_t: peer d_mixed_
+    void* d_tp_peer_state_ = nullptr; // [tp_size] uint64_t: peer d_hc_state_
     int   tp_slot_stride_  = 0;       // max_batch * H ushorts
     int   tp_large_slot_   = 0;
     std::vector<Q4SlotState> slots_;
@@ -478,8 +492,12 @@ public:
 
     void setup_tp_peers(const std::vector<void*>& peer_recv_ptrs,
                         const std::vector<void*>& peer_flag_ptrs,
+                        const std::vector<void*>& peer_mixed_ptrs,
+                        const std::vector<void*>& peer_state_ptrs,
                         bool use_peer_p2p);
     void enqueue_tp_allreduce(void* buf, int M);
+    void tp_reduce_scatter_rows(void* buf, int M);
+    void tp_all_gather_rows(void* src, void* peer_table, int M, int row_elems);
     void copy_host_stage_from(const Qwen4Engine& src, int M);
     void submit_forward_batch_async(int M, int bucket, bool compute_lm_head, bool is_verify);
     void finish_forward_batch_sync(int M, bool compute_lm_head, bool is_verify, int* out_next_tokens, float* dump_last_logits);
@@ -525,7 +543,7 @@ private:
     void launch_bf16_linear(void* x, void* w, void* out, int M, int N, int K);
     void launch_linear(const Q4Linear& lin, void* x, void* out, int M, void* x_prerot = nullptr);
     void launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_blk, void* prev_inj,
-                   bool has_prev, void* mixed_out, void* inj_out, int M);
+                   bool has_prev, void* mixed_out, void* inj_out, int M, bool ar_in = false);
     void launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M);
     int depth_bucket(int pos_max) const {
         if (pos_max < 128)   return 0;

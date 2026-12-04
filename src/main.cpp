@@ -2166,7 +2166,7 @@ static int run_main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--help" || a == "-h") { print_usage(); return 0; }
-        else if (a == "--version" || a == "-V") { std::printf("xe-serve 0.2.0\n"); return 0; }
+        else if (a == "--version" || a == "-V") { std::printf("xe-serve 0.3.0\n"); return 0; }
         else if (a == "--list-devices") { xe2::L0Runtime::list_devices(); return 0; }
         else if (a == "--cors-origin") cors_origin = next_val(a, i);
         else if (a == "serve" && i == 1) serve_mode = true;

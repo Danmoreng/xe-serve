@@ -4,10 +4,10 @@ set -euo pipefail
 # xe-serve installer — zero Python runtime required, zero Docker, zero PyTorch.
 # Checks toolchain + Intel Level Zero + GPU permissions, prepares Xe2 kernels
 # (reusing complete local kernels, building with ocloc+python3, or downloading
-# the SHA-256-verified v0.2.0 kernel pack), builds Release binary, and checks GPUs.
+# the SHA-256-verified v0.3.0 kernel pack), builds Release binary, and checks GPUs.
 
-XE_SERVE_VERSION="v0.3.0-preview"
-KERNELS_SHA256="9443596ca889f1512e990faa22b6f2da96939c3e2b43623937a9a8980d58820b"
+XE_SERVE_VERSION="v0.3.0"
+KERNELS_SHA256="05b1e496f845b87b4e1616ff376eb748eefaf5cf9a7dbd42534ef16b3af58e06"
 INSTALL_BIN=0
 
 for arg in "$@"; do
@@ -65,6 +65,17 @@ for stem in xe2_ops inkling2_ops qwen3_gdn qwen3_dflash2 inkling2_dspark xebit3_
     break
   fi
 done
+if [ "$need_kernels" -eq 0 ]; then
+  stamp_sha="$(cat kernels/.pack_sha256 2>/dev/null || true)"
+  if [ "$stamp_sha" != "$KERNELS_SHA256" ]; then
+    for cl in kernels/*.cl; do
+      if [ "$cl" -nt "kernels/qwen4_ops_bmg_g31.bin" ] || [ -z "$stamp_sha" ]; then
+        need_kernels=1
+        break
+      fi
+    done
+  fi
+fi
 
 download_kernels() {
   local tarball="xe-serve-kernels-${XE_SERVE_VERSION}.tar.gz"
@@ -89,13 +100,16 @@ download_kernels() {
     exit 1
   fi
   tar -xzf "$tmp_tar" -C kernels/
+  echo "$KERNELS_SHA256" > kernels/.pack_sha256
   rm -f "$tmp_tar"
 }
 
 if [ "$need_kernels" -eq 1 ]; then
   if command -v ocloc >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
     echo "==> Building all 13 Xe2 kernel modules locally with ocloc (0-spill verified)..."
-    if ! bash kernels/build_all.sh; then
+    if bash kernels/build_all.sh; then
+      echo "$KERNELS_SHA256" > kernels/.pack_sha256
+    else
       echo "[Notice] Local ocloc build failed (e.g. older ocloc without bmg_g31); falling back to prebuilt kernel pack..." >&2
       download_kernels
     fi
