@@ -40,6 +40,7 @@ struct HttpServerConfig {
     std::string device_name;
     double vram_gib = 0.0;
     int max_seq = 4096;
+    int max_concurrent = 1;
     xe2::SamplingParams default_sampling;
     bool default_thinking = true;
 };

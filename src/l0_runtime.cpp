@@ -1,3 +1,4 @@
+#include <algorithm>
 #include "l0_runtime.hpp"
 #include <fstream>
 #include <iostream>
@@ -57,7 +58,37 @@ void L0Runtime::list_devices() {
     }
 }
 
-L0Runtime::L0Runtime(int device_idx) {
+int L0Runtime::device_count() {
+    ze_result_t zr = zeInit(ZE_INIT_FLAG_GPU_ONLY);
+    if (zr != ZE_RESULT_SUCCESS) return 0;
+    uint32_t drv_count = 0;
+    if (zeDriverGet(&drv_count, nullptr) != ZE_RESULT_SUCCESS || drv_count == 0) return 0;
+    std::vector<ze_driver_handle_t> drivers(drv_count);
+    ze_check(zeDriverGet(&drv_count, drivers.data()), "zeDriverGet");
+    int count = 0;
+    for (auto drv : drivers) {
+        uint32_t dc = 0;
+        if (zeDeviceGet(drv, &dc, nullptr) != ZE_RESULT_SUCCESS || dc == 0) continue;
+        std::vector<ze_device_handle_t> devs(dc);
+        ze_check(zeDeviceGet(drv, &dc, devs.data()), "zeDeviceGet");
+        for (auto dev : devs) {
+            ze_device_properties_t props{}; props.stype = ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES;
+            if (zeDeviceGetProperties(dev, &props) == ZE_RESULT_SUCCESS && props.type == ZE_DEVICE_TYPE_GPU) {
+                ++count;
+            }
+        }
+    }
+    return count;
+}
+
+bool L0Runtime::can_access_peer(const L0Runtime& a, const L0Runtime& b) {
+    if (a.device_ == b.device_) return true;
+    ze_bool_t can = 0;
+    ze_result_t r = zeDeviceCanAccessPeer(a.device_, b.device_, &can);
+    return (r == ZE_RESULT_SUCCESS && can != 0);
+}
+
+L0Runtime::L0Runtime(int device_idx, ze_context_handle_t shared_ctx) {
     ze_result_t zr = zeInit(ZE_INIT_FLAG_GPU_ONLY);
     if (zr != ZE_RESULT_SUCCESS) {
         throw std::runtime_error(
@@ -106,6 +137,16 @@ L0Runtime::L0Runtime(int device_idx) {
     device_name_ = props.name;
     device_id_ = props.deviceId;
     max_alloc_bytes_ = props.maxMemAllocSize;
+    // Level Zero 1.2+: timerResolution is clock frequency in Hz when >= 1e5, else ns/tick
+    if (props.timerResolution >= 100000ULL) {
+        ts_ns_per_tick_ = 1e9 / static_cast<double>(props.timerResolution);
+    } else if (props.timerResolution > 0) {
+        ts_ns_per_tick_ = static_cast<double>(props.timerResolution);
+    } else {
+        ts_ns_per_tick_ = 1.0;
+    }
+    ts_mask_ = (props.kernelTimestampValidBits >= 64) ? UINT64_MAX : ((1ULL << props.kernelTimestampValidBits) - 1ULL);
+
     ip_version_ = ip_ext.ipVersion;
     uint32_t ip_major = (ip_version_ >> 22) & 0x3FFu;
     uint32_t ip_minor = (ip_version_ >> 14) & 0xFFu;
@@ -135,8 +176,14 @@ L0Runtime::L0Runtime(int device_idx) {
                 arch_tag_.empty() ? "spirv-jit" : arch_tag_.c_str(),
                 total_vram_bytes_ / 1073741824.0);
 
-    ze_context_desc_t cdesc{}; cdesc.stype = ZE_STRUCTURE_TYPE_CONTEXT_DESC;
-    ze_check(zeContextCreate(driver_, &cdesc, &context_), "zeContextCreate");
+    if (shared_ctx != nullptr) {
+        context_ = shared_ctx;
+        owns_context_ = false;
+    } else {
+        ze_context_desc_t cdesc{}; cdesc.stype = ZE_STRUCTURE_TYPE_CONTEXT_DESC;
+        ze_check(zeContextCreate(driver_, &cdesc, &context_), "zeContextCreate");
+        owns_context_ = true;
+    }
 
     // Pick compute queue group
     uint32_t qg_cnt = 0;
@@ -173,12 +220,17 @@ L0Runtime::L0Runtime(int device_idx) {
     rq.mode = ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS;
     rq.priority = ZE_COMMAND_QUEUE_PRIORITY_NORMAL;
     ze_check(zeCommandQueueCreate(context_, device_, &rq, &queue_), "zeCommandQueueCreate");
+    if (const char* e = std::getenv("XE_SERVE_TS_PROFILE")) {
+        if (e[0] == '1') ts_init(4096);
+    }
 }
 
 L0Runtime::~L0Runtime() {
     if (cmdlist_) zeCommandListHostSynchronize(cmdlist_, UINT64_MAX);
     if (queue_) zeCommandQueueSynchronize(queue_, UINT64_MAX);
     // Destroy command lists & queues BEFORE kernels, modules, and device memory!
+    for (auto ev : ts_events_) zeEventDestroy(ev);
+    if (ts_pool_) zeEventPoolDestroy(ts_pool_);
     for (auto rc : recorded_cls_) zeCommandListDestroy(rc);
     if (queue_) zeCommandQueueDestroy(queue_);
     if (cmdlist_) zeCommandListDestroy(cmdlist_);
@@ -186,7 +238,7 @@ L0Runtime::~L0Runtime() {
     for (auto m : modules_) zeModuleDestroy(m);
     for (auto p : device_allocs_) zeMemFree(context_, p);
     for (auto p : host_allocs_) zeMemFree(context_, p);
-    if (context_) zeContextDestroy(context_);
+    if (owns_context_ && context_) zeContextDestroy(context_);
 }
 
 ze_module_handle_t L0Runtime::load_zebin(const std::string& path) {
@@ -316,6 +368,7 @@ ze_kernel_handle_t L0Runtime::get_kernel(ze_module_handle_t mod, const std::stri
         throw std::runtime_error("zeKernelCreate failed for " + name);
     }
     kernels_[key] = k;
+    kernel_names_[k] = name;
     return k;
 }
 
@@ -404,9 +457,88 @@ void L0Runtime::end_record(ze_command_list_handle_t cl) {
     active_cl_ = cmdlist_;
 }
 
-void L0Runtime::execute_recorded(ze_command_list_handle_t cl) {
+void L0Runtime::submit_recorded(ze_command_list_handle_t cl) {
     ze_check(zeCommandQueueExecuteCommandLists(queue_, 1, &cl, nullptr), "zeCommandQueueExecuteCommandLists");
+}
+
+void L0Runtime::sync_queue() {
     ze_check(zeCommandQueueSynchronize(queue_, UINT64_MAX), "zeCommandQueueSynchronize");
+}
+
+void L0Runtime::destroy_recorded(ze_command_list_handle_t cl) {
+    if (!cl) return;
+    for (auto it = recorded_cls_.begin(); it != recorded_cls_.end(); ++it) {
+        if (*it == cl) { recorded_cls_.erase(it); break; }
+    }
+    zeCommandListDestroy(cl);
+}
+
+void L0Runtime::execute_recorded(ze_command_list_handle_t cl) {
+    submit_recorded(cl);
+    sync_queue();
+}
+
+
+void L0Runtime::ts_init(size_t max_events) {
+    if (ts_pool_) return;
+    ze_event_pool_desc_t pdesc{};
+    pdesc.stype = ZE_STRUCTURE_TYPE_EVENT_POOL_DESC;
+    pdesc.flags = ZE_EVENT_POOL_FLAG_KERNEL_TIMESTAMP | ZE_EVENT_POOL_FLAG_HOST_VISIBLE;
+    pdesc.count = (uint32_t)max_events;
+    ze_check(zeEventPoolCreate(context_, &pdesc, 1, &device_, &ts_pool_), "zeEventPoolCreate(ts)");
+    ts_events_.resize(max_events, nullptr);
+    for (size_t i = 0; i < max_events; ++i) {
+        ze_event_desc_t edesc{};
+        edesc.stype = ZE_STRUCTURE_TYPE_EVENT_DESC;
+        edesc.index = (uint32_t)i;
+        edesc.signal = ZE_EVENT_SCOPE_FLAG_HOST;
+        edesc.wait = 0;
+        ze_check(zeEventCreate(ts_pool_, &edesc, &ts_events_[i]), "zeEventCreate(ts)");
+    }
+    ts_enabled_ = true;
+}
+
+void L0Runtime::ts_begin() {
+    if (!ts_enabled_) return;
+    for (size_t i = 0; i < ts_cursor_; ++i) {
+        zeEventHostReset(ts_events_[i]);
+    }
+    ts_cursor_ = 0;
+    ts_launch_names_.clear();
+    ts_recording_ = true;
+}
+
+void L0Runtime::ts_dump(const char* tag, double wall_ms) {
+    if (!ts_enabled_ || !ts_recording_) return;
+    ts_recording_ = false;
+    struct Stat { int count = 0; double ms = 0.0; };
+    std::unordered_map<std::string, Stat> agg;
+    double total_gpu_ms = 0.0;
+    uint64_t min_start = UINT64_MAX, max_end = 0;
+    for (size_t i = 0; i < ts_cursor_; ++i) {
+        ze_kernel_timestamp_result_t tr{};
+        if (zeEventQueryKernelTimestamp(ts_events_[i], &tr) == ZE_RESULT_SUCCESS) {
+            uint64_t dt = (tr.global.kernelEnd - tr.global.kernelStart) & ts_mask_;
+            double ms = static_cast<double>(dt) * ts_ns_per_tick_ * 1e-6;
+            auto& st = agg[ts_launch_names_[i]];
+            st.count += 1;
+            st.ms += ms;
+            total_gpu_ms += ms;
+            if (tr.global.kernelStart < min_start) min_start = tr.global.kernelStart;
+            if (tr.global.kernelEnd > max_end) max_end = tr.global.kernelEnd;
+        }
+    }
+    double span_ms = (max_end > min_start) ? static_cast<double>((max_end - min_start) & ts_mask_) * ts_ns_per_tick_ * 1e-6 : 0.0;
+    std::vector<std::pair<std::string, Stat>> rows(agg.begin(), agg.end());
+    std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.second.ms > b.second.ms; });
+    std::fprintf(stderr, "\n[TS-PROFILE %s] launches=%zu | gpu_active=%.3fms | gpu_span=%.3fms | gaps=%.3fms | host_wall=%.3fms\n",
+                 tag, ts_cursor_, total_gpu_ms, span_ms, span_ms - total_gpu_ms, wall_ms);
+    for (const auto& kv : rows) {
+        std::fprintf(stderr, "  %-42s x%4d  %8.3f ms  (%5.1f%%)  avg=%6.1f us\n",
+                     kv.first.c_str(), kv.second.count, kv.second.ms,
+                     total_gpu_ms > 0 ? 100.0 * kv.second.ms / total_gpu_ms : 0.0,
+                     kv.second.count > 0 ? kv.second.ms * 1000.0 / kv.second.count : 0.0);
+    }
 }
 
 } // namespace xe2

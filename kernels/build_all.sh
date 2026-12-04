@@ -9,7 +9,7 @@ cd "$(dirname "$0")"
 mkdir -p build
 
 python3 - << "INNER_PY"
-import re, struct, subprocess, shutil
+import os, re, struct, subprocess, shutil
 from pathlib import Path
 
 root = Path(".")
@@ -54,6 +54,28 @@ TARGETS = [
          "hf_tq_decode", "hf_tq_dequant", "hf_tq_row_softmax", "hf_tq_lse_merge",
          "mlx_decode",
      )),
+    ("qwen4_ops", "qwen4_ops.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
+     55, True, None),
+    ("qwen4_ops_decode128", "qwen4_ops.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
+     55, False, (
+         "qwen4_embed_", "qwen4_hc_combine", "qwen4_hc_silu", "qwen4_hc_up_gate",
+         "qwen4_hc_comb_norm_", "qwen4_hc_down_silu_", "qwen4_hc_up_mix_", "qwen4_hc_lr_actq8", "qwen4_hc_down_i8_vnni_dec", "qwen4_hc_up_i8_vnni_dec", "qwen4_lm_head_actq8", "qwen4_lm_head_i8_vnni_dpas",
+         "qwen4_bf16_gemv", "qwen4_ple_",
+         "qwen4_gdn_norm_", "qwen4_gdn_prep_", "qwen4_gdn_step_pipelined", "qwen4_gdn_conv_silu_prefill",
+         "qwen4_qsa_indexer_qk", "qwen4_qsa_indexer_pool", "qwen4_qsa_indexer_score_f32",
+         "qwen4_qsa_topk512", "qwen4_router_",
+         "qwen4_moe_reduce", "qwen4_mtp_", "qwen4_bf16_to_f32", "qwen4_lm_head_i8_", "qwen4_tp_",
+     )),
+    ("qwen4_moe_kernels", "qwen4_moe_kernels.cl",
+     "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
+     13, True, None),
+    ("qwen4_moe_kernels_decode128", "qwen4_moe_kernels.cl",
+     "-cl-std=CL3.0 -cl-mad-enable",
+     13, False, (
+         "qwen4_moe_",
+     )),
 ]
 
 def ze_info_text(payload: bytes) -> str:
@@ -78,7 +100,9 @@ def parse_stats(ze_yaml: str) -> dict[str, tuple[int, int]]:
             stats[kname] = (int(grf.group(1)), int(spill.group(1)) if spill else 0)
     return stats
 
+only = {x.strip() for x in os.environ.get("ONLY_STEMS", "").split(",") if x.strip()}
 for stem, cl_file, opts, expected_n, check_all, dec_prefixes in TARGETS:
+    if only and stem not in only: continue
     spv_saved = False
     for dev in ("bmg_g21", "bmg_g31"):
         out_name = f"{stem}_{dev}"
@@ -116,5 +140,5 @@ for stem, cl_file, opts, expected_n, check_all, dec_prefixes in TARGETS:
     spv_kb = (root / (stem + ".spv")).stat().st_size // 1024
     print(f"  [SPV ] {stem}.spv ({spv_kb} KiB)")
 
-print("\nALL 9 KERNEL ARTIFACTS BUILT & DISPATCHED-KERNEL 0-SPILL VERIFIED FOR bmg_g21 + bmg_g31 + SPIR-V!")
+print("\nALL 13 KERNEL ARTIFACTS BUILT & DISPATCHED-KERNEL 0-SPILL VERIFIED FOR bmg_g21 + bmg_g31 + SPIR-V!")
 INNER_PY

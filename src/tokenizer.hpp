@@ -30,7 +30,12 @@ public:
     size_t vocab_size() const { return id_to_token_.size(); }
     Mode mode() const { return mode_; }
 
-    std::vector<int32_t> encode(const std::string& text, bool add_bos = false) const;
+    std::vector<int32_t> encode(const std::string& text, bool add_bos = false, bool allow_special = true) const;
+    std::vector<int32_t> encode_chat(
+        const std::string& model_family,
+        const std::vector<ChatMessage>& messages,
+        bool add_generation_prompt = true,
+        bool enable_thinking = true) const;
     std::string decode(const std::vector<int32_t>& ids, bool skip_special = true) const;
     std::string decode_token_raw(int32_t id, bool skip_special = false) const;
     bool is_special_token(int32_t id) const;

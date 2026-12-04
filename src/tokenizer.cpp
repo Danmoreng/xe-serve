@@ -523,7 +523,11 @@ bool Tokenizer::load(const std::string& model_dir) {
     init_byte_level_tables();
     std::string path = model_dir + "/tokenizer.json";
     std::ifstream f(path, std::ios::binary | std::ios::ate);
-    if (!f) return false;
+    if (!f) {
+        path = model_dir + "/tokenizer-compat/tokenizer.json";
+        f.open(path, std::ios::binary | std::ios::ate);
+        if (!f) return false;
+    }
     size_t fsz = (size_t)f.tellg();
     f.seekg(0);
     std::string buf(fsz, '\0');
@@ -811,7 +815,7 @@ void Tokenizer::encode_segment_metaspace(const std::string& seg, bool prepend_sp
     bpe_encode_piece(norm, out);
 }
 
-std::vector<int32_t> Tokenizer::encode(const std::string& text, bool add_bos) const {
+std::vector<int32_t> Tokenizer::encode(const std::string& text, bool add_bos, bool allow_special) const {
     std::vector<int32_t> out;
     if (!loaded_) return out;
     if (add_bos && bos_id_ >= 0) out.push_back(bos_id_);
@@ -833,6 +837,10 @@ std::vector<int32_t> Tokenizer::encode(const std::string& text, bool add_bos) co
         }
     };
 
+    if (!allow_special) {
+        flush_seg(0, n);
+        return out;
+    }
     while (pos < n) {
         unsigned char b0 = (unsigned char)text[pos];
         const auto& cands = added_by_first_byte_[b0];
@@ -1049,6 +1057,28 @@ std::string Tokenizer::apply_chat_template(
         return out;
     }
 
+    if (model_family == "qwen4_moe" || model_family == "qwen4_moe_text" || model_family == "qwen4") {
+        // Matches Qwen/Qwen4-35B-A3B encoding_qwen4.py (no trailing newline after <think>/<think></think>)
+        out += "<|im_start|>system\n";
+        out += enable_thinking ? "Reasoning effort is set to high." : "Reasoning effort is set to off.";
+        out += "<|im_end|>\n";
+        for (const auto& m : messages) {
+            if (m.role == "assistant") {
+                size_t a = m.content.find_first_not_of(" \t\r\n\f\v");
+                size_t b = m.content.find_last_not_of(" \t\r\n\f\v");
+                std::string trimmed = (a == std::string::npos) ? "" : m.content.substr(a, b - a + 1);
+                out += "<|im_start|>assistant\n<think></think>" + trimmed + "<|im_end|>\n";
+            } else {
+                out += "<|im_start|>" + m.role + "\n" + m.content + "<|im_end|>\n";
+            }
+        }
+        if (add_generation_prompt) {
+            out += "<|im_start|>assistant\n<think>";
+            if (!enable_thinking) out += "</think>";
+        }
+        return out;
+    }
+
     if (model_family == "qwen3_5" || model_family == "qwen3_5_text" || model_family == "qwen3_next") {
         std::string sys_text;
         if (enable_thinking) {
@@ -1118,6 +1148,52 @@ std::string Tokenizer::apply_chat_template(
     }
     if (add_generation_prompt) out += "assistant: ";
     return out;
+}
+
+std::vector<int32_t> Tokenizer::encode_chat(
+    const std::string& model_family,
+    const std::vector<ChatMessage>& messages,
+    bool add_generation_prompt,
+    bool enable_thinking) const {
+    if (model_family == "qwen4_moe" || model_family == "qwen4_moe_text" || model_family == "qwen4") {
+        // Exact segment-wise anti-injection encoding matching encoding_qwen4.py:
+        // scaffolding uses allow_special=true, message content uses allow_special=false.
+        std::vector<int32_t> out;
+        auto push_sp = [&](const std::string& s) {
+            auto v = encode(s, /*add_bos=*/false, /*allow_special=*/true);
+            out.insert(out.end(), v.begin(), v.end());
+        };
+        auto push_dt = [&](const std::string& s) {
+            if (s.empty()) return;
+            auto v = encode(s, /*add_bos=*/false, /*allow_special=*/false);
+            out.insert(out.end(), v.begin(), v.end());
+        };
+        push_sp("<|im_start|>system\n");
+        push_dt(enable_thinking ? "Reasoning effort is set to high." : "Reasoning effort is set to off.");
+        push_sp("<|im_end|>\n");
+        for (const auto& m : messages) {
+            push_sp("<|im_start|>" + m.role + "\n");
+            if (m.role == "assistant") {
+                size_t a = m.content.find_first_not_of(" \t\r\n\f\v");
+                size_t b = m.content.find_last_not_of(" \t\r\n\f\v");
+                std::string trimmed = (a == std::string::npos) ? "" : m.content.substr(a, b - a + 1);
+                push_sp("<think>");
+                push_sp("</think>");
+                push_dt(trimmed);
+            } else {
+                push_dt(m.content);
+            }
+            push_sp("<|im_end|>\n");
+        }
+        if (add_generation_prompt) {
+            push_sp("<|im_start|>assistant\n");
+            push_sp("<think>");
+            if (!enable_thinking) push_sp("</think>");
+        }
+        return out;
+    }
+    std::string rendered = apply_chat_template(model_family, messages, add_generation_prompt, enable_thinking);
+    return encode(rendered, /*add_bos=*/false, /*allow_special=*/true);
 }
 
 Tokenizer::ReasoningSplitter::ReasoningSplitter(const std::string& model_family, bool starts_in_thinking)

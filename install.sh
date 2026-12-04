@@ -6,8 +6,8 @@ set -euo pipefail
 # (reusing complete local kernels, building with ocloc+python3, or downloading
 # the SHA-256-verified v0.2.0 kernel pack), builds Release binary, and checks GPUs.
 
-XE_SERVE_VERSION="v0.2.0"
-KERNELS_SHA256="6e48586303cde1185310c2381f7cc4e87aae0cfcd930a5a2b438b840552023b6"
+XE_SERVE_VERSION="v0.3.0-preview"
+KERNELS_SHA256="cfb899f0fda9c375879f7a8e608616941729344126f8817dc2f274b4459049c6"
 INSTALL_BIN=0
 
 for arg in "$@"; do
@@ -59,7 +59,7 @@ fi
 
 echo "==> Checking Xe2 kernel binaries (AOT bmg_g21 + bmg_g31 + portable SPIR-V)..."
 need_kernels=0
-for stem in xe2_ops inkling2_ops qwen3_gdn qwen3_dflash2 inkling2_dspark xebit3_kernels xebit3_kernels_decode128 hf_int4_kernels hf_int4_kernels_decode128; do
+for stem in xe2_ops inkling2_ops qwen3_gdn qwen3_dflash2 inkling2_dspark xebit3_kernels xebit3_kernels_decode128 hf_int4_kernels hf_int4_kernels_decode128 qwen4_ops qwen4_ops_decode128 qwen4_moe_kernels qwen4_moe_kernels_decode128; do
   if [ ! -f "kernels/${stem}.spv" ] || [ ! -f "kernels/${stem}_bmg_g21.bin" ] || [ ! -f "kernels/${stem}_bmg_g31.bin" ]; then
     need_kernels=1
     break
@@ -94,7 +94,7 @@ download_kernels() {
 
 if [ "$need_kernels" -eq 1 ]; then
   if command -v ocloc >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
-    echo "==> Building all 9 Xe2 kernel modules locally with ocloc (0-spill verified)..."
+    echo "==> Building all 13 Xe2 kernel modules locally with ocloc (0-spill verified)..."
     if ! bash kernels/build_all.sh; then
       echo "[Notice] Local ocloc build failed (e.g. older ocloc without bmg_g31); falling back to prebuilt kernel pack..." >&2
       download_kernels
@@ -103,7 +103,7 @@ if [ "$need_kernels" -eq 1 ]; then
     download_kernels
   fi
 else
-  echo "    Found all 9 compiled kernel modules (bmg_g21 + bmg_g31 + SPIR-V) in kernels/."
+  echo "    Found all 13 compiled kernel modules (bmg_g21 + bmg_g31 + SPIR-V) in kernels/."
 fi
 
 echo "==> Building xe-serve (Release)..."

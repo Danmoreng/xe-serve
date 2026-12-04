@@ -23,6 +23,7 @@ public:
     ze_driver_handle_t driver_ = nullptr;
     ze_device_handle_t device_ = nullptr;
     ze_context_handle_t context_ = nullptr;
+    bool owns_context_ = true;
     uint32_t compute_ord_ = 0;
     ze_command_queue_handle_t queue_ = nullptr;
     ze_command_list_handle_t cmdlist_ = nullptr;
@@ -40,11 +41,28 @@ public:
 
     std::vector<ze_module_handle_t> modules_;
     std::unordered_map<std::string, ze_kernel_handle_t> kernels_;
+    std::unordered_map<ze_kernel_handle_t, std::string> kernel_names_;
     std::vector<void*> device_allocs_;
     std::vector<void*> host_allocs_;
 
+    // Zero-skew GPU kernel timestamp profiler (enabled via XE_SERVE_TS_PROFILE=1)
+    bool ts_enabled_ = false;
+    bool ts_recording_ = false;
+    double ts_ns_per_tick_ = 0.0;
+    uint64_t ts_mask_ = UINT64_MAX;
+    ze_event_pool_handle_t ts_pool_ = nullptr;
+    std::vector<ze_event_handle_t> ts_events_;
+    std::vector<std::string> ts_launch_names_;
+    size_t ts_cursor_ = 0;
+
+    void ts_init(size_t max_events = 4096);
+    void ts_begin();
+    void ts_dump(const char* tag, double wall_ms);
+
     static void list_devices();
-    explicit L0Runtime(int device_idx = 0);
+    static int device_count();
+    static bool can_access_peer(const L0Runtime& a, const L0Runtime& b);
+    explicit L0Runtime(int device_idx = 0, ze_context_handle_t shared_ctx = nullptr);
     ~L0Runtime();
 
     L0Runtime(const L0Runtime&) = delete;
@@ -70,6 +88,9 @@ public:
     ze_command_list_handle_t begin_record_ooo();
     void end_record(ze_command_list_handle_t cl);
     void execute_recorded(ze_command_list_handle_t cl);
+    void submit_recorded(ze_command_list_handle_t cl);
+    void sync_queue();
+    void destroy_recorded(ze_command_list_handle_t cl);
 
     template <typename T>
     static void set_one_arg(ze_kernel_handle_t k, uint32_t idx, const T& v) {
@@ -90,7 +111,13 @@ public:
         uint32_t idx = 0;
         (set_one_arg(k, idx++, args), ...);
         ze_group_count_t gc{gx, gy, gz};
-        ze_check(zeCommandListAppendLaunchKernel(active_cl_, k, &gc, nullptr, 0, nullptr),
+        ze_event_handle_t sig_ev = nullptr;
+        if (ts_recording_ && ts_cursor_ < ts_events_.size()) {
+            sig_ev = ts_events_[ts_cursor_++];
+            auto it = kernel_names_.find(k);
+            ts_launch_names_.push_back(it != kernel_names_.end() ? it->second : "unknown");
+        }
+        ze_check(zeCommandListAppendLaunchKernel(active_cl_, k, &gc, sig_ev, 0, nullptr),
                  "zeCommandListAppendLaunchKernel");
     }
 };

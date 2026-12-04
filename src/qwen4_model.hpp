@@ -1,0 +1,597 @@
+#pragma once
+// Native Qwen4-35B-A3B Xe2 Level-Zero Inference Engine (ADR-008)
+// Supports XeBit4, XeBit3.6m, XeBit3, and R0 (BF16 dense) checkpoints,
+// host-resident N-gram PLE (BF16 / INT8-row128 / INT4-Had128),
+// Hyper-Connections (hc_count=4), Sigmoid-GDN (30L), QSA Sparse Attention (10L),
+// 256-Expert MoE + Gated Shared Expert (40L), and Native Lossless MTP + XeBit4 Shadow Head.
+
+#include "l0_runtime.hpp"
+#include "qwen4_ngram.hpp"
+#include "safetensors.hpp"
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace xe2 {
+
+struct Qwen4Config {
+    int hidden_size = 2048;
+    int hc_count = 4;
+    int hc_lowrank = 256;
+    int num_layers = 40;
+    int num_heads = 16;
+    int num_kv_heads = 2;
+    int head_dim = 256;
+    int rotary_dim = 64;
+    int vocab_size = 248320;
+    float rms_norm_eps = 1e-6f;
+    double rope_theta = 10000000.0;
+
+    // GDN linear attention
+    int gdn_num_k_heads = 16;
+    int gdn_k_head_dim = 128;
+    int gdn_num_v_heads = 32;
+    int gdn_v_head_dim = 128;
+    int gdn_conv_kernel = 4;
+
+    // QSA sparse attention indexer
+    int indexer_n_heads = 4;
+    int indexer_kv_heads = 1;
+    int indexer_head_dim = 128;
+    int indexer_budget = 2048;
+    int indexer_compress_ratio = 4;
+
+    // MoE
+    int num_experts = 256;
+    int top_k = 8;
+    int moe_intermediate_size = 512;
+    int shared_expert_intermediate_size = 512;
+
+    // PLE (0-based layer index; ple_layer_ids=[2] => layer 1)
+    int ple_layer_idx = 1;
+    int ple_embed_dim = 2048;
+    int ple_conv_kernel = 4;
+    int ngram_size = 3;
+    int heads_per_ngram = 8;
+    int eos_token_id = 248044;
+
+    // MTP
+    bool has_mtp = false;
+    bool mtp_grouped_2048 = true; // locked by Phase 0 probe
+    int  mtp_pos_shift = 1;        // locked by Phase 0 probe
+
+    uint64_t had_seed = 101;
+    std::vector<bool> is_linear;
+};
+
+struct Q4Linear {
+    int bits = 16;            // 16 = BF16 [N, K], 4 = XeBit4, 3 = XeBit3
+    void* bf16_w = nullptr;   // [N, K] BF16 (when bits==16)
+    void* q_pack = nullptr;   // [K/8, N] or [3*(K/32), N] int32
+    void* u_pack = nullptr;   // [K/64, N] uint16
+    void* d_row  = nullptr;   // [N] fp32
+    void* bias_corr = nullptr;// [N] fp32 or nullptr
+    void* signs = nullptr;    // optional Hadamard signs offset (for TP row-slices!)
+    int K = 0;
+    int N = 0;
+};
+
+struct Q4MoE {
+    int bits = 4;             // 4 = XeBit4, 3 = XeBit3
+    void* q_pack = nullptr;
+    void* u_pack = nullptr;
+    void* d_row  = nullptr;
+    void* bias_corr = nullptr;
+    void* signs = nullptr;
+    int E = 256;
+    int K = 0;
+    int N = 0;
+};
+
+struct Q4HyperConn {
+    void* hc_norm = nullptr;  // [4*H] BF16 (1+w)
+    Q4Linear down_proj;       // [4*H -> 256]
+    Q4Linear up_proj;         // [256 -> 4*H]
+    void* inject_w = nullptr; // [4, 4*H] BF16 (nullptr for final mixer)
+};
+
+struct Q4LayerWeights {
+    bool is_linear = false;
+    Q4HyperConn attn_hc;
+    Q4HyperConn mlp_hc;
+
+    // PLE (only on layer 1)
+    bool has_ple = false;
+    void* ple_key_proj = nullptr;   // [4*H, 2048] BF16
+    void* ple_val_proj = nullptr;   // [H, 2048] BF16
+    void* ple_norm_key = nullptr;   // [4*H] BF16 (1+w)
+    void* ple_norm_query = nullptr; // [4*H] BF16 (1+w)
+    void* ple_norm_conv = nullptr;  // [4*H] BF16 (1+w)
+    void* ple_conv1d_w = nullptr;   // [4*H, 4] BF16
+    void* ple_conv_ring = nullptr;  // [32, 4*H] BF16
+
+    // GDN linear attention
+    Q4Linear in_proj_qkvz;          // fused [H -> 8192 + 4096]
+    void* in_proj_ab_w = nullptr;   // fused [64, H] BF16 (a[0..31], b[32..63])
+    Q4Linear gdn_out_proj;          // [4096 -> H]
+    void* conv1d_w = nullptr;       // [8192, 4] BF16
+    void* A_log = nullptr;          // [32] FP32
+    void* dt_bias = nullptr;        // [32] FP32
+    void* gdn_norm_w = nullptr;     // [128] BF16 (plain w!)
+    void* S_state = nullptr;        // [32, 128, 128] FP32
+    void* conv_ring = nullptr;      // [16, 8192] BF16
+    void* raw_qkv_save = nullptr;   // [8, 8192] BF16
+    void* ab_save = nullptr;        // [8, 64] BF16
+
+    // QSA sparse attention
+    Q4Linear qkv_gate_proj;         // fused [H -> 16*512 + 2*256 + 2*256 = 9216]
+    Q4Linear attn_o_proj;           // [4096 -> H]
+    void* q_norm = nullptr;         // [256] BF16 (1+w)
+    void* k_norm = nullptr;         // [256] BF16 (1+w)
+    void* idx_qk_w = nullptr;       // [640, H] BF16
+    void* idx_q_ln = nullptr;       // [128] BF16 (1+w)
+    void* idx_k_ln = nullptr;       // [128] BF16 (1+w)
+    void* k_cache = nullptr;        // [max_seq, 2, 256] BF16
+    void* v_cache = nullptr;        // [max_seq, 2, 256] BF16
+    void* idx_raw_k_ring = nullptr; // [64, 128] BF16
+    void* idx_k_pool = nullptr;     // [max_seq/4, 128] BF16
+
+    // MoE + gated shared expert
+    void* router_w = nullptr;       // [256, H] BF16
+    void* sh_gate_w = nullptr;      // [H] BF16
+    Q4Linear sh_gate_up;            // fused [H -> 1024]
+    Q4Linear sh_down;               // [512 -> H]
+    Q4MoE exp_gate_up;              // [256, H -> 1024]
+    Q4MoE exp_down;                 // [256, 512 -> H]
+};
+
+
+struct Q4SlotState {
+    void* ple_conv_ring = nullptr;
+    std::vector<void*> S_state;        // [num_layers] (non-null for linear layers)
+    std::vector<void*> conv_ring;      // [num_layers]
+    std::vector<void*> raw_qkv_save;   // [num_layers]
+    std::vector<void*> ab_save;        // [num_layers]
+    std::vector<void*> k_cache;        // [num_layers] (non-null for QSA layers)
+    std::vector<void*> v_cache;        // [num_layers]
+    std::vector<void*> idx_raw_k_ring; // [num_layers]
+    std::vector<void*> idx_k_pool;     // [num_layers]
+    std::vector<int32_t> token_history;
+};
+
+class Qwen4TPGroup;
+
+class Qwen4Engine {
+    friend class Qwen4TPGroup;
+public:
+    L0Runtime& l0_;
+    Qwen4Config cfg_;
+    int max_seq_ = 32768;
+    int max_batch_ = 1024;
+    int max_decode_batch_ = 8;
+    int max_splits_ = 128;
+    bool use_graph_replay_ = true;
+    bool use_dpas_m1_ = false;
+    bool has_shadow_lm_head_ = false;
+    int tp_rank_ = 0;
+    int tp_size_ = 1;
+    int gdn_hk_local_ = 16;
+    int gdn_hv_local_ = 32;
+    int qsa_hq_local_ = 16;
+    int qsa_hkv_local_ = 2;
+    int moe_i_local_ = 512;
+    int vocab_start_ = 0;
+    int vocab_local_ = 248320;
+    bool tp_peer_p2p_ = false;
+
+    // Host-resident embeddings (saves 1.02 GiB VRAM!) + Host-resident N-gram PLE table
+    std::vector<uint16_t> h_embed_tokens_; // [vocab_size, 2048] BF16
+    Qwen4NgramTable ngram_table_;
+    std::vector<int32_t> token_history_;   // committed + active tokens for O(1) N-gram hashing
+
+    // OpenCL Modules & Kernels
+    ze_module_handle_t mod_ops_ = nullptr;
+    ze_module_handle_t mod_gdn_ = nullptr;
+    ze_module_handle_t mod_q4_  = nullptr;
+    ze_module_handle_t mod_q4_128_  = nullptr;
+    ze_module_handle_t mod_q4m_ = nullptr;
+    ze_module_handle_t mod_q4m128_ = nullptr;
+    ze_module_handle_t mod_dpas_ = nullptr;
+    ze_module_handle_t mod_dec_  = nullptr;
+    ze_module_handle_t mod_x3_   = nullptr;
+    ze_module_handle_t mod_x3_128_ = nullptr;
+
+    // Kernels from qwen4_ops.cl
+    ze_kernel_handle_t k_embed_rep4_ = nullptr;
+    ze_kernel_handle_t k_hc_comb_norm_ = nullptr;
+    ze_kernel_handle_t k_hc_comb_only_ = nullptr;
+    ze_kernel_handle_t k_hc_silu_inj_ = nullptr;
+    ze_kernel_handle_t k_hc_up_mix_ = nullptr;
+    ze_kernel_handle_t k_hc_comb_norm_inj_ = nullptr;
+    ze_kernel_handle_t k_hc_down_silu_inj_ = nullptr;
+    ze_kernel_handle_t k_hc_up_mix_fused_  = nullptr;
+    ze_kernel_handle_t k_hc_down_silu_inj_i8_ = nullptr;
+    ze_kernel_handle_t k_hc_up_mix_fused_i8_  = nullptr;
+    ze_kernel_handle_t k_i8_gemm_fast_        = nullptr;
+    ze_kernel_handle_t k_lm_head_i8_gemv_     = nullptr;
+    ze_kernel_handle_t k_idx_score_xmx_       = nullptr;
+    ze_kernel_handle_t k_hc_comb_norm_q8_inj_ = nullptr;
+    ze_kernel_handle_t k_hc_down_i8_xmx_silu_ = nullptr;
+    ze_kernel_handle_t k_hc_up_i8_xmx_mix_    = nullptr;
+    ze_kernel_handle_t k_gdn_conv_pre_        = nullptr;
+    ze_kernel_handle_t k_gdn_conv_commit_     = nullptr;
+    ze_kernel_handle_t k_hc_lr_actq8_         = nullptr;
+    ze_kernel_handle_t k_hc_down_vnni_pre_    = nullptr;
+    ze_kernel_handle_t k_hc_up_vnni_pre_      = nullptr;
+    ze_kernel_handle_t k_hc_down_vnni_dec_    = nullptr;
+    ze_kernel_handle_t k_hc_up_vnni_dec_      = nullptr;
+    ze_kernel_handle_t k_lm_head_actq8_       = nullptr;
+    ze_kernel_handle_t k_lm_head_i8_vnni_     = nullptr;
+    ze_kernel_handle_t k_qsa_xmx_pre_v2_      = nullptr;
+    ze_kernel_handle_t k_gdn_wy_prep_         = nullptr;
+    ze_kernel_handle_t k_gdn_wy_recur_        = nullptr;
+    ze_kernel_handle_t k_fwht128_bf16_        = nullptr;
+    ze_kernel_handle_t k_moe_x4_gu_prerot_    = nullptr;
+    ze_kernel_handle_t k_moe_x4_dn_red_       = nullptr;
+    ze_kernel_handle_t k_moe_w4a8_tile64_     = nullptr;
+    ze_kernel_handle_t k_moe_gather_i8_       = nullptr;
+    ze_kernel_handle_t k_moe_silu_actq8_      = nullptr;
+    ze_kernel_handle_t k_moe_x4_gu_silu_      = nullptr;
+    ze_kernel_handle_t k_moe_x3_gu_silu_      = nullptr;
+    ze_kernel_handle_t k_tp_ar_small_         = nullptr;
+    ze_kernel_handle_t k_tp_ar_scatter_       = nullptr;
+    ze_kernel_handle_t k_tp_barrier_          = nullptr;
+    ze_kernel_handle_t k_tp_ar_reduce_        = nullptr;
+    ze_kernel_handle_t k_bf16_lin_ = nullptr;
+    ze_kernel_handle_t k_bf16_lin_xmx_ = nullptr;
+    ze_kernel_handle_t k_bf16_gemm_fast_ = nullptr;
+    ze_kernel_handle_t k_qsa_xmx_pre_    = nullptr;
+    ze_kernel_handle_t k_bf16_gemv_m_    = nullptr;
+    ze_kernel_handle_t k_router_from_lg_ = nullptr;
+    ze_kernel_handle_t k_lm_head_gemv_   = nullptr;
+    ze_kernel_handle_t k_ple_gate_norm_ = nullptr;
+    ze_kernel_handle_t k_ple_conv_add_ = nullptr;
+    ze_kernel_handle_t k_gdn_norm_sig_ = nullptr;
+    ze_kernel_handle_t k_gdn_prep_qkab_= nullptr;
+    ze_kernel_handle_t k_gdn_step_pipe_= nullptr;
+    ze_kernel_handle_t k_idx_qk_prep_ = nullptr;
+    ze_kernel_handle_t k_idx_pool_ = nullptr;
+    ze_kernel_handle_t k_idx_score_ = nullptr;
+    ze_kernel_handle_t k_idx_topk512_ = nullptr;
+    ze_kernel_handle_t k_qsa_sparse_s1_ = nullptr;
+    ze_kernel_handle_t k_qsa_tile8_union_  = nullptr;
+    ze_kernel_handle_t k_qsa_sparse_pre8_  = nullptr;
+    ze_kernel_handle_t k_router_topk8_ = nullptr;
+    ze_kernel_handle_t k_moe_red_sh_ = nullptr;
+    ze_kernel_handle_t k_mtp_pre_norms_ = nullptr;
+    ze_kernel_handle_t k_mtp_add_emb_ = nullptr;
+    ze_kernel_handle_t k_bf16_to_f32_ = nullptr;
+
+    // Reused kernels from qwen3_gdn.cl, xe2_ops.cl, hf_int4_kernels.cl, xebit3_kernels.cl, qwen4_moe_kernels.cl
+    ze_kernel_handle_t k_gdn_conv_ = nullptr;
+    ze_kernel_handle_t k_gdn_step_ = nullptr;
+    ze_kernel_handle_t k_qkv_gate_rope_ = nullptr;
+    ze_kernel_handle_t k_attn_gate_mul_ = nullptr;
+    ze_kernel_handle_t k_attn_dec_s1_ = nullptr;
+    ze_kernel_handle_t k_attn_dec_s2_ = nullptr;
+    ze_kernel_handle_t k_attn_pre_ = nullptr;
+    ze_kernel_handle_t k_silu_mul_ = nullptr;
+    ze_kernel_handle_t k_lm_head_ = nullptr;
+    ze_kernel_handle_t k_lm_head_xmx_ = nullptr;
+    ze_kernel_handle_t k_argmax_s1_ = nullptr;
+    ze_kernel_handle_t k_argmax_s2_ = nullptr;
+    ze_kernel_handle_t k_topk_s1_ = nullptr;
+    ze_kernel_handle_t k_topk_s2_ = nullptr;
+
+    // Dense XeBit4 / XeBit3 kernels
+    ze_kernel_handle_t k_dec128_[9]{};
+    ze_kernel_handle_t k_fwht128_actq_ = nullptr;
+    ze_kernel_handle_t k_fwht128_actq16_ = nullptr;
+    ze_kernel_handle_t k_dpas_m8_sk4_128_ = nullptr;
+    ze_kernel_handle_t k_dpas_m16_sk4_128_ = nullptr;
+    ze_kernel_handle_t k_dpas_m32_sk4_ = nullptr;
+    ze_kernel_handle_t k_dpas_m64_ = nullptr;
+    ze_kernel_handle_t k_dpas_m128_wg8_ = nullptr;
+    ze_kernel_handle_t k_dpas_m128_ = nullptr;
+    ze_kernel_handle_t k_x3_dec128_m1_ = nullptr;
+    ze_kernel_handle_t k_x3_dpas_m8_128_ = nullptr;
+    ze_kernel_handle_t k_x3_dpas_m16_128_ = nullptr;
+    ze_kernel_handle_t k_x3_dpas_m32_ = nullptr;
+    ze_kernel_handle_t k_x3_dpas_m64_ = nullptr;
+    ze_kernel_handle_t k_x3_dpas_m128_wg8_ = nullptr;
+    ze_kernel_handle_t k_x3_dpas_m128_ = nullptr;
+
+    // MoE kernels (XeBit4 + XeBit3 M=1..8 M-invariant AND W4A8/W3A8 32-tok prefill!)
+    ze_kernel_handle_t k_moe_x4_pair_ = nullptr;
+    ze_kernel_handle_t k_moe_x3_pair_ = nullptr;
+    ze_kernel_handle_t k_moe_bzero_ = nullptr;
+    ze_kernel_handle_t k_moe_bcount_ = nullptr;
+    ze_kernel_handle_t k_moe_bscan32_ = nullptr;
+    ze_kernel_handle_t k_moe_bscatter_ = nullptr;
+    ze_kernel_handle_t k_moe_actq8_ = nullptr;
+    ze_kernel_handle_t k_moe_w4a8_dpas_ = nullptr;
+    ze_kernel_handle_t k_moe_w3a8_dpas_ = nullptr;
+
+    std::unordered_map<int, void*> signs_by_k_;
+    void* lm_head_bf16_ = nullptr;   // [V, 2048] BF16 (exact target!)
+    void* lm_head_i8_w_  = nullptr;
+    void* lm_head_i8_sc_ = nullptr;
+    bool use_int8_hc_    = true;
+    bool use_int8_lmh_   = true;
+    int  draft_vocab_n_  = 32768;
+    Q4Linear lm_head_draft_;         // [2048 -> V] XeBit4 shadow draft head (lossless MTP!)
+    Q4HyperConn final_mixer_;
+    void* d_inv_freq_ = nullptr;
+    void* d_dummy_ = nullptr;
+    std::vector<Q4LayerWeights> layers_;
+
+    // Native MTP layer weights & states
+    void* mtp_pre_emb_norm_ = nullptr;
+    void* mtp_pre_hid_norm_ = nullptr;
+    Q4Linear mtp_fc_emb_;
+    Q4Linear mtp_fc_hid_;
+    Q4LayerWeights mtp_layer_;
+    Q4HyperConn mtp_mixer_;
+
+    // Reusable Device Scratch Arena
+    void* d_positions_ = nullptr;
+    void* d_emb_in_ = nullptr;      // [M, 2048] BF16 (H2D from host embed lookup)
+    void* d_ple_in_ = nullptr;      // [M, 2048] BF16 (H2D from host N-gram gather)
+    void* d_hc_state_ = nullptr;    // [M, 8192] BF16
+    void* d_hc_norm_ = nullptr;
+    void* d_hc_norm_i8_ = nullptr;
+    void* d_hc_norm_sx_ = nullptr;
+    void* d_hc_lr_i8_   = nullptr; // [M, 256] INT8
+    void* d_hc_lr_sx_   = nullptr; // [M] FP32
+    void* d_lm_xi8_     = nullptr; // [max_decode_batch_, H] INT8
+    void* d_lm_sx_      = nullptr; // [max_decode_batch_] FP32
+    void* d_moe_x_rot_  = nullptr; // [max_decode_batch_, H] BF16 (pre-rotated once!)
+    void* d_moe_act_rot_= nullptr; // [max_decode_batch_ * 8, 512] BF16 (pre-rotated once!)
+    // General --tp N peer-store AllReduce buffers
+    void* d_tp_recv_       = nullptr; // [2 * tp_size * max_batch * H] BF16
+    void* d_tp_flags_      = nullptr; // [tp_size] atomic_uint
+    void* d_tp_epoch_      = nullptr; // [1] uint
+    void* d_tp_err_        = nullptr; // [1] uint
+    void* d_tp_peer_bufs_  = nullptr; // [tp_size] uint64_t device ptrs
+    void* d_tp_peer_flags_ = nullptr; // [tp_size] uint64_t device ptrs
+    int   tp_slot_stride_  = 0;       // max_batch * H ushorts
+    int   tp_large_slot_   = 0;
+    std::vector<Q4SlotState> slots_;
+    int active_slot_ = 0;
+    std::vector<void*> tp_peer_recv_host_;
+    ze_command_list_handle_t transient_cl_ = nullptr;
+    std::unordered_map<uint64_t, ze_command_list_handle_t> graph_tp_prefill_;
+    std::unordered_map<uint64_t, ze_command_list_handle_t> graph_multi_slot_;     // [M, 8192] BF16
+    void* d_hc_lr_ = nullptr;       // [M, 256]  BF16
+    void* d_hc_up_ = nullptr;       // [M, 8192] BF16
+    void* d_hc_inj_ = nullptr;
+    void* d_hc_partial_inj_ = nullptr;      // [M, 4]    FP32
+    void* d_mixed_ = nullptr;       // [M, 2048] BF16
+    void* d_blk_out_ = nullptr;     // [M, 2048] BF16
+    void* d_h_pre_mixer_ = nullptr; // [max_decode_batch_, 8192] BF16 (fed to MTP step 0!)
+    void* d_mtp_h_ = nullptr;       // [max_decode_batch_, 8192] BF16 (chained MTP state!)
+    void* d_mtp_en_ = nullptr;      // [max_decode_batch_, 2048] BF16
+    void* d_mtp_hn_ = nullptr;      // [max_decode_batch_, 8192] BF16
+    void* d_mtp_fe_ = nullptr;      // [max_decode_batch_, 2048] BF16
+
+    // PLE scratch
+    void* d_ple_key_ = nullptr;     // [M, 8192] BF16
+    void* d_ple_val_ = nullptr;     // [M, 2048] BF16
+    void* d_ple_gv_ = nullptr;      // [M, 8192] BF16
+    void* d_ple_gvn_ = nullptr;     // [M, 8192] BF16
+
+    // GDN scratch
+    void* d_qkvz_ = nullptr;        // [M, 12288] BF16
+    void* d_qkv_conv_ = nullptr;    // [M, 8192]  BF16
+    void* d_ab_ = nullptr;          // [M, 64]    BF16
+    void* d_gdn_o_ = nullptr;       // [M, 4096]  BF16
+    void* d_gdn_y_ = nullptr;       // [M, 4096]  BF16
+    void* d_gdn_qn_   = nullptr;
+    void* d_gdn_kn_   = nullptr;
+    void* d_gdn_dec_  = nullptr;
+    void* d_gdn_bet_  = nullptr;
+    void* d_wy_w_     = nullptr; // [Hv_local, M, 128] BF16
+    void* d_wy_u_     = nullptr; // [Hv_local, M, 128] BF16
+    void* d_wy_kd_    = nullptr; // [Hv_local, M, 128] BF16
+    void* d_wy_qd_    = nullptr; // [Hv_local, M, 128] BF16
+    void* d_wy_qk_    = nullptr; // [Hv_local, ceil(M/64), 64, 64] BF16
+    void* d_wy_gend_  = nullptr; // [Hv_local, ceil(M/64)] FP32
+
+    // QSA scratch
+    void* d_qkv_gate_ = nullptr;    // [M, 9216] BF16
+    void* d_q_ = nullptr;           // [M, 4096] BF16
+    void* d_gate_ = nullptr;        // [M, 4096] BF16
+    void* d_attn_out_ = nullptr;    // [M, 4096] BF16
+    void* d_mid_o_ = nullptr;       // [max_batch_, 16, max_splits_, 256] -> wait: sized for decode/sparse!
+    void* d_mid_ml_ = nullptr;
+    void* d_idx_qk_ = nullptr;      // [M, 640] BF16
+    void* d_idx_q_ = nullptr;       // [M, 512] BF16
+    void* d_idx_scores_ = nullptr;  // [max_batch_, max_seq_/4] FP32 (capped cleanly)
+    void* d_idx_sel_ = nullptr;     // [max_batch_, 512] I32
+    void* d_qsa_union_g_    = nullptr;
+    void* d_qsa_union_mask_ = nullptr;
+    void* d_qsa_union_cnt_  = nullptr;
+
+    // MoE scratch
+    void* d_router_logits_ = nullptr;
+    void* d_topk_ids_ = nullptr;    // [M, 8] I32
+    void* d_topk_w_ = nullptr;      // [M, 8] FP32
+    void* d_sh_gate_ = nullptr;     // [M] FP32
+    void* d_sh_gu_ = nullptr;       // [M, 1024] BF16
+    void* d_sh_act_ = nullptr;      // [M, 512]  BF16
+    void* d_sh_out_ = nullptr;      // [M, 2048] BF16
+    void* d_exp_gu_ = nullptr;      // [M*8, 1024] BF16
+    void* d_exp_act_ = nullptr;     // [M*8, 512]  BF16
+    void* d_exp_out_ = nullptr;     // [M*8, 2048] BF16
+    void* d_moe_counts_ = nullptr;  // [257] I32
+    void* d_moe_perm_ = nullptr;    // [M*8] I32
+    void* d_moe_tiles_ = nullptr;   // [max_tiles*3] I32
+    void* d_moe_ntiles_ = nullptr;  // [16] I32
+    void* d_moe_xi8_ = nullptr;     // [M*8, 2048] I8
+    void* d_moe_sx_ = nullptr;      // [M*8] FP32
+
+    // Dense DPAS scratch
+    void* d_xi8_ = nullptr;         // [2*M, 8192] I8
+    void* d_sx_ = nullptr;          // [M] FP32
+    void* d_ci32_dummy_ = nullptr;
+
+    // LM head & top-K scratch
+    void* d_logits_ = nullptr;
+    void* d_draft_logits_bf16_ = nullptr;      // [max_decode_batch_, V] FP32
+    void* d_wg_max_val_ = nullptr;
+    void* d_wg_max_idx_ = nullptr;
+    void* d_out_tok_ = nullptr;
+    void* d_topk_part_val_ = nullptr;
+    void* d_topk_part_idx_ = nullptr;
+    void* d_topk_val_ = nullptr;
+    void* d_topk_idx_ = nullptr;
+    int num_lm_wg_ = 0;
+
+    // Pinned host staging buffers
+    uint16_t* h_emb_stage_ = nullptr; // [max_batch_, 2048] BF16
+    uint16_t* h_ple_stage_ = nullptr; // [max_batch_, 2048] BF16
+    int*      h_pos_stage_ = nullptr; // [max_batch_] I32
+    int*      h_out_tok_ = nullptr;   // [max_decode_batch_] I32
+    float*    h_topk_val_ = nullptr;  // [max_decode_batch_ * 64] FP32
+    int*      h_topk_idx_ = nullptr;  // [max_decode_batch_ * 64] I32
+    bool      topk_ready_ = false;
+    bool      profile_enabled_ = false;
+
+    // Recorded Level-Zero graphs (6 depth buckets: <128, <2051 dense; <8K, <32K, <64K, >=64K sparse)
+    ze_command_list_handle_t graph_m1_[6]{};
+    ze_command_list_handle_t graph_verify_[9][6]{};
+    ze_command_list_handle_t graph_commit_[9]{};
+    ze_command_list_handle_t graph_mtp1_[6]{};
+    ze_command_list_handle_t graph_mtp0_[9][6] = {};
+    bool imm_dirty_ = false;
+
+    Qwen4Engine(L0Runtime& l0, const std::string& kernel_dir, const std::string& model_dir,
+                const std::string& ngram_path = "", int max_seq = 32768, int max_batch = 1024,
+                int tp_rank = 0, int tp_size = 1, const SafetensorsStore* shared_st = nullptr);
+
+    void setup_tp_peers(const std::vector<void*>& peer_recv_ptrs,
+                        const std::vector<void*>& peer_flag_ptrs,
+                        bool use_peer_p2p);
+    void enqueue_tp_allreduce(void* buf, int M);
+    void copy_host_stage_from(const Qwen4Engine& src, int M);
+    void submit_forward_batch_async(int M, int bucket, bool compute_lm_head, bool is_verify);
+    void finish_forward_batch_sync(int M, bool compute_lm_head, bool is_verify, int* out_next_tokens, float* dump_last_logits);
+    void submit_commit_async(int n_commit);
+    void finish_commit_sync();
+
+    void reset_state();
+    void init_slot_pool(int max_slots);
+    void select_slot(int slot_id);
+    void reset_slot(int slot_id);
+    void forward_slots_batch(const int* slot_ids, const int* tok_ids, const int* positions, int M,
+                             int* out_next_tokens, bool compute_topk = true);
+    void enqueue_multi_slot_step_body(const int* slot_ids, const int* positions, int M, bool compute_topk);
+    void gather_multi_slot_host_inputs(const int* slot_ids, const int* tok_ids, const int* positions, int M);
+    void submit_multi_slot_async(const int* slot_ids, const int* positions, int M, bool compute_topk);
+    void finish_multi_slot_sync(int M, int* out_next_tokens);
+
+    // Forward a batch of M tokens starting at positions[0] (must be contiguous!).
+    // Updates token_history_ automatically when !is_verify; for verify, caller commits via commit_accepted().
+    void forward_batch(const int* tok_ids, const int* positions, int M,
+                       int* out_next_tokens, bool compute_lm_head = true,
+                       float* dump_last_logits = nullptr, bool is_verify = false);
+
+    // Commit n_commit accepted tokens (1 <= n_commit <= M_verify) onto GDN S_state, GDN conv_ring, PLE ring, and token_history_!
+    void commit_verify(const int* tok_ids, int pos0, int n_commit);
+
+    // Native MTP step (M >= 1 for step 0 feeding accepted tokens, M=1 for chained draft steps 1..K-1)
+    // Uses XeBit4 shadow lm_head for fast drafting (~0.99 ms/step) while target stays exact BF16!
+    void mtp_forward(const int* tok_ids, const int* positions, int M, bool from_target_h,
+                     int* out_next_tok, bool compute_lm_head = true, bool compute_topk = true);
+
+    void read_topk_logits(int rows, int K, float* out_val, int* out_idx);
+    void read_all_logits(float* dst, int rows) {
+        l0_.d2h(dst, d_logits_, (size_t)rows * cfg_.vocab_size * sizeof(float));
+        l0_.sync();
+    }
+
+private:
+    void load_kernels(const std::string& kernel_dir);
+    void load_config_and_weights(const std::string& model_dir, const std::string& ngram_path, const SafetensorsStore* shared_st = nullptr);
+    void alloc_scratch_and_kv();
+    void gather_host_inputs(const int* tok_ids, int pos0, int M, bool commit_hist);
+    void launch_bf16_linear(void* x, void* w, void* out, int M, int N, int K);
+    void launch_linear(const Q4Linear& lin, void* x, void* out, int M);
+    void launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_blk, void* prev_inj,
+                   bool has_prev, void* mixed_out, void* inj_out, int M);
+    void launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M);
+    int depth_bucket(int pos_max) const {
+        if (pos_max < 128)   return 0;
+        if (pos_max < 2051)  return 1;
+        if (pos_max < 8192)  return 2;
+        if (pos_max < 32768) return 3;
+        if (pos_max < 65536) return 4;
+        return 5;
+    }
+    int bucket_splits(int b) const { return (b == 0) ? 1 : ((b == 1) ? 8 : 16); }
+    int bucket_score_stride(int b) const {
+        int max_g = (max_seq_ + 3) / 4;
+        static const int caps[6] = {512, 512, 2048, 8192, 16384, 262144};
+        int s = std::min(caps[b], max_g);
+        return std::max(s, 1);
+    }
+    void launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M, int bucket);
+    void enqueue_lm_head(void* h_final, int M, bool use_shadow_draft, bool compute_topk);
+    void enqueue_step_body(int M, int bucket, bool compute_lm_head, bool is_verify);
+    void enqueue_commit_body(int n_commit);
+    void enqueue_mtp_body(int M, int bucket, bool from_target_h, bool compute_lm_head, bool compute_topk);
+    ze_command_list_handle_t get_or_record_m1_graph(int bucket);
+    ze_command_list_handle_t get_or_record_verify_graph(int M, int bucket);
+    ze_command_list_handle_t get_or_record_commit_graph(int n_commit);
+    ze_command_list_handle_t get_or_record_mtp1_graph(int bucket);
+    ze_command_list_handle_t get_or_record_mtp0_graph(int M, int bucket);
+};
+
+
+// =========================================================================
+// General Multi-GPU Tensor Parallelism Coordinator (--tp N, verified live on TP=2)
+// Exposes the exact same interface as Qwen4Engine so run_qwen4_session works verbatim!
+// =========================================================================
+class Qwen4TPGroup {
+public:
+    std::vector<std::unique_ptr<L0Runtime>> l0s_;
+    std::vector<std::unique_ptr<Qwen4Engine>> ranks_;
+    Qwen4Config cfg_;
+    int tp_size_ = 1;
+    int max_seq_ = 32768;
+    bool use_graph_replay_ = true;
+    bool peer_p2p_ = false;
+    bool last_was_mtp_ = false;
+    std::vector<float> h_merged_topk_val_;
+    std::vector<int>   h_merged_topk_idx_;
+
+    Qwen4TPGroup(const std::vector<int>& device_indices,
+                 bool force_spirv,
+                 const std::string& kernel_dir,
+                 const std::string& model_dir,
+                 const std::string& ngram_path = "",
+                 int max_seq = 32768,
+                 int max_batch = 1024);
+
+    ~Qwen4TPGroup();
+    void set_use_graph_replay(bool v);
+    void reset_state();
+    void init_slot_pool(int max_slots);
+    void select_slot(int slot_id);
+    void reset_slot(int slot_id);
+    void forward_slots_batch(const int* slot_ids, const int* tok_ids, const int* positions, int M,
+                             int* out_next_tokens, bool compute_topk = true);
+    void forward_batch(const int* tok_ids, const int* positions, int M,
+                       int* out_next_tokens, bool compute_lm_head = true,
+                       float* dump_last_logits = nullptr, bool is_verify = false);
+    void commit_verify(const int* tok_ids, int pos0, int n_commit);
+    void mtp_forward(const int* tok_ids, const int* positions, int M,
+                     bool from_target_h, int* out_next_token,
+                     bool compute_lm_head = true, bool compute_topk = true);
+    void read_topk_logits(int M, int K, float* out_vals, int* out_idxs);
+    void read_all_logits(float* dst, int rows);
+};
+
+} // namespace xe2

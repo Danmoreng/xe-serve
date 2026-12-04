@@ -420,7 +420,8 @@ int run_openai_http_server(
     std::cout << "[http] Listening on http://" << cfg.host << ":" << cfg.port
               << " | model=" << cfg.model_id
               << " | family=" << cfg.model_family
-              << " | max_seq=" << cfg.max_seq << "\n"
+              << " | max_seq=" << cfg.max_seq
+              << " | max_concurrent=" << cfg.max_concurrent << "\n"
               << "[http] Endpoints: GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions\n"
               << std::flush;
 
@@ -516,7 +517,7 @@ int run_openai_http_server(
                     if (ctk.has("enable_thinking")) enable_thinking = ctk.at("enable_thinking").as_bool(cfg.default_thinking);
                 }
 
-                std::string prompt_str;
+                GenerateRequest greq;
                 if (is_chat) {
                     if (!jbody.has("messages") || jbody.at("messages").type != JsonVal::Array || jbody.at("messages").arr.empty()) {
                         send_http_error(cfd, 400, "Bad Request", "Missing non-empty 'messages' array", cfg.cors_origin);
@@ -533,17 +534,14 @@ int run_openai_http_server(
                         if (jm.has("content")) m.content = extract_message_content(jm.at("content"));
                         msgs.push_back(std::move(m));
                     }
-                    prompt_str = tok.apply_chat_template(cfg.model_family, msgs, true, enable_thinking);
+                    greq.prompt_ids = tok.encode_chat(cfg.model_family, msgs, true, enable_thinking);
                 } else {
                     if (!jbody.has("prompt") || jbody.at("prompt").type != JsonVal::String) {
                         send_http_error(cfd, 400, "Bad Request", "Missing 'prompt' string", cfg.cors_origin);
                         return;
                     }
-                    prompt_str = jbody.at("prompt").as_str();
+                    greq.prompt_ids = tok.encode(jbody.at("prompt").as_str(), /*add_bos=*/false);
                 }
-
-                GenerateRequest greq;
-                greq.prompt_ids = tok.encode(prompt_str, /*add_bos=*/false);
                 if (greq.prompt_ids.empty()) {
                     send_http_error(cfd, 400, "Bad Request", "Prompt encoded to 0 tokens", cfg.cors_origin);
                     return;
@@ -575,7 +573,8 @@ int run_openai_http_server(
                 std::string req_id = make_request_id(is_chat ? "chatcmpl" : "cmpl");
                 long long created = (long long)std::time(nullptr);
 
-                std::lock_guard<std::mutex> lock(gpu_mu);
+                std::unique_lock<std::mutex> lock(gpu_mu, std::defer_lock);
+                if (cfg.max_concurrent <= 1) lock.lock();
 
                 if (stream && !send_sse_headers(cfd, cfg.cors_origin)) {
                     return;
@@ -592,11 +591,11 @@ int run_openai_http_server(
 
                 bool starts_in_thinking = false;
                 if (is_chat && enable_thinking) {
-                    if (cfg.model_family == "qwen3_5" || cfg.model_family == "qwen3_5_text") {
+                    if (cfg.model_family == "qwen3_5" || cfg.model_family == "qwen3_5_text" || cfg.model_family == "qwen4_moe") {
                         starts_in_thinking = true;
                     } else if (cfg.model_family == "gemma4") {
                         starts_in_thinking = true;
-                    } else if (prompt_str.size() >= 8 && prompt_str.compare(prompt_str.size() - 8, 8, "<think>\n") == 0) {
+                    } else if (cfg.model_family == "llama" || cfg.model_family == "qwen3") {
                         starts_in_thinking = true;
                     }
                 }
@@ -788,8 +787,9 @@ int run_openai_http_server(
 
         {
             std::lock_guard<std::mutex> lk(conn_mu);
-            if (active_conns >= kMaxConcurrentConns) {
-                send_http_error(cfd, 503, "Service Unavailable", "Server connection limit reached", cfg.cors_origin, "server_error");
+            int conn_limit = std::max(kMaxConcurrentConns, cfg.max_concurrent * 4);
+            if (active_conns >= conn_limit) {
+                send_http_error(cfd, 429, "Too Many Requests", "Server concurrency limit reached", cfg.cors_origin, "rate_limit_error");
                 ::close(cfd);
                 continue;
             }
