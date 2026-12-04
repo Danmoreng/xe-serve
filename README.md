@@ -49,14 +49,14 @@ All `xe-serve v0.2.0` rates below were measured live on **1× Intel Arc Pro B70 
 
 | Model | `(W / A / KV)` | Sampling | Warm Load (NVMe) | `xe-serve v0.2.0` Serial | `xe-serve v0.2.0` Peak (Speculative) | Strongest 1× B70 Incumbent (`cookbook@a2ff0ea`) | Comparison Notes |
 |---|---|---|---:|---:|---:|---:|---|
-| **Qwen3.8-27B** (`XeBit3.6m`)† | `XeBit3.6m / A16 / BF16` | `T=1.0, p=0.95, k=20`‡ | ~5 s | `31.1 tok/s` | **`152.2 tok/s`** Code (`--no-think`) · **`107.1`** Math (`+ DFlash-2`†) | **`73.4 tok/s`** `vLLM XPU` MTP4 (`GPTQ-G128`, `qwen38-27-draft-int4-p512-g128-c1`, *official-lab*) · `31.5` `vLLM` BF16-KV serial (`qwen38-27b-vllm-hf-int4-g16-v050-k8v4-sampled-32k-20261203` BF16-KV control, *provisional*) | **2.07×** vs MTP4 on Code, **1.46×** on Math; serial matches `vLLM` BF16-KV (`0.99×`) |
-| **Qwen3.8-27B** (`XeBit4`) | `XeBit4 / A16 / BF16` | `T=1.0, p=0.95, k=20`‡ | ~5–9 s | `30.5 tok/s` | **`145.2 tok/s`** Code (`--no-think`) · **`109.6`** Math (`+ DFlash-2`†) | **`73.4 tok/s`** `vLLM XPU` MTP4 (*official-lab*) · `31.5` `vLLM` BF16-KV serial (`qwen38-27b-vllm-hf-int4-g16-v050-k8v4-sampled-32k-20261203` BF16-KV control, *provisional*) | **1.98×** vs MTP4 on Code, **1.49×** on Math; ~10× faster load |
-| **Qwen3.8-27B** (`XeBit3`)† | `XeBit3 / A16 / BF16` | `T=1.0, p=0.95, k=20`‡ | ~4.4 s | `30.5 tok/s` | **`145.6 tok/s`** Code (`--no-think`) · **`109.2`** Math (`+ DFlash-2`†) | **`73.4 tok/s`** `vLLM XPU` MTP4 (*official-lab*) · `31.5` `vLLM` BF16-KV serial (`qwen38-27b-vllm-hf-int4-g16-v050-k8v4-sampled-32k-20261203` BF16-KV control, *provisional*) | **1.98×** vs MTP4 on Code, **1.49×** on Math; smallest 27B footprint |
+| **Qwen3.8-27B** ([`XeBit3.6m`](https://huggingface.co/SergiioB/Qwen3.8-27B-XeBit3.6m)) | `XeBit3.6m / A16 / BF16` | `T=1.0, p=0.95, k=20`‡ | ~5 s | `31.1 tok/s` | **`152.2 tok/s`** Code (`--no-think`) · **`107.1`** Math ([`+ DFlash-2`](https://huggingface.co/SergiioB/Qwen3.8-27B-DFlash2-XeBit4)) | **`73.4 tok/s`** `vLLM XPU` MTP4 (`GPTQ-G128`, `qwen38-27-draft-int4-p512-g128-c1`, *official-lab*) · `31.5` `vLLM` BF16-KV serial (`qwen38-27b-vllm-hf-int4-g16-v050-k8v4-sampled-32k-20261203` BF16-KV control, *provisional*) | **2.07×** vs MTP4 on Code, **1.46×** on Math; serial matches `vLLM` BF16-KV (`0.99×`) |
+| **Qwen3.8-27B** ([`XeBit4`](https://huggingface.co/SergiioB/Qwen3.8-27B-HF-INT4-G16-GPTQ)) | `XeBit4 / A16 / BF16` | `T=1.0, p=0.95, k=20`‡ | ~5–9 s | `30.5 tok/s` | **`145.2 tok/s`** Code (`--no-think`) · **`109.6`** Math ([`+ DFlash-2`](https://huggingface.co/SergiioB/Qwen3.8-27B-DFlash2-XeBit4)) | **`73.4 tok/s`** `vLLM XPU` MTP4 (*official-lab*) · `31.5` `vLLM` BF16-KV serial (`qwen38-27b-vllm-hf-int4-g16-v050-k8v4-sampled-32k-20261203` BF16-KV control, *provisional*) | **1.98×** vs MTP4 on Code, **1.49×** on Math; ~10× faster load |
+| **Qwen3.8-27B** ([`XeBit3`](https://huggingface.co/SergiioB/Qwen3.8-27B-XeBit3)) | `XeBit3 / A16 / BF16` | `T=1.0, p=0.95, k=20`‡ | ~4.4 s | `30.5 tok/s` | **`145.6 tok/s`** Code (`--no-think`) · **`109.2`** Math ([`+ DFlash-2`](https://huggingface.co/SergiioB/Qwen3.8-27B-DFlash2-XeBit4)) | **`73.4 tok/s`** `vLLM XPU` MTP4 (*official-lab*) · `31.5` `vLLM` BF16-KV serial (`qwen38-27b-vllm-hf-int4-g16-v050-k8v4-sampled-32k-20261203` BF16-KV control, *provisional*) | **1.98×** vs MTP4 on Code, **1.49×** on Math; smallest 27B footprint |
 | **Gemma-4-26B-A4B** (`XeBit4`) | `XeBit4 / A16 / BF16` | `T=1.0, p=0.95, k=64` | **3.6 s** | **`98.1 tok/s`** | **`118.9 tok/s`** Math · **`108.4`** Code (`+ Suffix-4`) | **`88.1 tok/s`** `vLLM XPU` BF16-KV serial (`gemma4-26b-a4b-vllm-hf-int4-g16-v050-k8v4-sampled-32k-20261203` BF16-KV control, *provisional*) | **1.11×** serial, **1.35×** peak Math (`+ Suffix-4`); 3.6 s warm NVMe load |
 | **Inkling-2-Mini**† | `NVFP4+MXFP8 / BF16 / BF16` | `T=1.0, p=1.0` *(exact `generation_config.json`)* | ~4 s | `52.2 tok/s` | **`68.5 tok/s`** Code · **`68.3`** Math (`+ DSpark K=5`) | **`80.4 tok/s`** `vLLM XPU` DSpark k=7 (`inkling2-mini-vllm-xpu-cutlass-dspark-106k-20261122`, *validated*) · `54.5` serial (`inkling2-mini-vllm-xpu-pr69186-90k-20261122`, *validated*) · `29.1` `llama.cpp SYCL` `UD-Q4_K_XL` (`inkling2-mini-llamacpp-p0001-0006-decode-cardsampling-20261121`, *provisional*) | **0.85×–0.96×** of `vLLM XPU` native (with zero Python stack & ~4 s warm NVMe load); **2.35×** vs `llama.cpp SYCL` `UD-Q4_K_XL` |
 | **Nanbeige4.3-33B** (`XeBit4`) | `XeBit4 / A16 / BF16` | `T=0.6, p=0.95` | **6.3 s** | `26.3 tok/s` | **`29.8 tok/s`** Explain · **`27.7`** Code (`+ Suffix-4`) | **`28.1 tok/s`** `vLLM XPU` BF16-KV serial (`nanbeige43-33b-vllm-hf-int4-g16-v050-k8v4-sampled-16k-20261203` BF16-KV control, *provisional*, ~70 s load) | **0.94×** serial, **1.06×** peak Explain (`+ Suffix-4`); ~11× faster load |
 
-- **† Artifact status:** `Qwen3.8-27B-XeBit4`, `Gemma-4-26B-A4B`, and `Nanbeige4.3-33B` checkpoints are published on Hugging Face (links below). `Qwen3.8-27B-XeBit3`, `Qwen3.8-27B-XeBit3.6m`, `dflash2_hfg16`, `lm_head_hfg16_int4_k32768.safetensors`, and the native `Inkling-2-Mini` checkpoint rows are **author-measured; public artifact links/uploads pending**.
+- **† Artifact status:** All XeBit checkpoints (`XeBit4`, `XeBit3.6m`, `XeBit3`) and the `DFlash-2` + `C-INT4` 32K draft `lm_head` bundle ([`SergiioB/Qwen3.8-27B-DFlash2-XeBit4`](https://huggingface.co/SergiioB/Qwen3.8-27B-DFlash2-XeBit4)) are published on Hugging Face (links below). Only the native `Inkling-2-Mini` checkpoint is not redistributed here.
 - **‡ Sampling disclosure:** Qwen3.8 Code rows run with `--no-think` and thinking-mode sampling (`T=1.0, top_p=0.95, top_k=20`) with **no presence/repetition penalty** (`xe-serve`'s sampler does not yet implement presence or repetition penalties). The `vLLM XPU` MTP4 incumbent (`73.4 tok/s`, `qwen38-27-draft-int4-p512-g128-c1`) ran at `T=0.7, top_p=0.8, presence_penalty=1.5` with `128` output tokens. `Explain` (thinking ON) rates: `63.4 tok/s` (`XeBit4`), `56.7 tok/s` (`XeBit3.6m`), `64.4 tok/s` (`XeBit3`), `103.8 tok/s` (`Gemma-4`), `52.4 tok/s` (`Inkling-2`).
 - **Long-context depth (`Gemma-4-26B-A4B`, serial, `max_seq=32768`, model-card sampling):** `98.1 tok/s` (0K) → `87.6 tok/s` (8K) → `74.5 tok/s` (28K fill via `--bench-depth 28000`).
 
@@ -85,11 +85,11 @@ XeBit (`XeBit4`, `XeBit3.6m`, `XeBit3`) is a family of **Hadamard-rotated, group
 
 > **Important VRAM note on `Qwen3.8-27B`:** Qwen3.8-27B has untied BF16 `embed_tokens` + `lm_head` (`4.74 GiB` combined) in addition to the quantized decoder weights, and `xe-serve` enforces a **1.00 GiB driver residency reserve** (`check_vram_budget`) before loading. As a result, all three `Qwen3.8-27B` tiers are recommended for **24–32 GB GPUs (`Arc Pro B60 / B65 / B70`)**; on a **16 GB `Arc Pro B50`**, **`Gemma-4-26B-A4B` (`--kv-dtype int8-shared`, `13.91 GiB` @ 8K)** fits cleanly, while standalone `Qwen3.8-27B-XeBit3` (`14.45 GiB` @ 4K + `1.00 GiB` reserve = `15.45 GiB`) is borderline depending on OS-reported usable VRAM.
 
-| Tier | Bits / Weight | Decoder Weights | Measured Total GPU Alloc (`@4K` / `@32K`) | WT2 KL ↓ | WT2 Top-1 ↑ | Code KL ↓ | Code + DFlash-2† (`1× B70`) | When to Choose |
+| Tier | Bits / Weight | Decoder Weights | Measured Total GPU Alloc (`@4K` / `@32K`) | WT2 KL ↓ | WT2 Top-1 ↑ | Code KL ↓ | Code + DFlash-2 (`1× B70`) | When to Choose |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
-| **`XeBit4`** (Tier 1 · Quality) | `4.26 bpw` | `12.06 GiB` | `17.3` / `19.05 GiB` (`20.52` @ 32K + DF2) | **`0.0164`** | **95.0%** | **`0.0897`** | `145.2 tok/s` | **24–32 GB GPUs (`B60` / `B65` / `B70`)** for near-BF16 fidelity. |
-| **`XeBit3.6m`**† (Tier 2 · Sweet Spot) | `3.60 bpw` | `10.19 GiB` | `15.41` / `17.16 GiB` (`18.64` @ 32K + DF2) | **`0.0436`** *(beats 4-bit GPTQ-G128 `0.0494`)* | **91.5%** | **`0.2370`** *(beats GPTQ-G128 `0.3020`)* | **`152.2 tok/s`** | **24–32 GB GPUs (`B60` / `B65` / `B70`)** — beats 4-bit GPTQ-G128 in quality, fastest 27B speed, saves ~1.9 GiB vs `XeBit4`. |
-| **`XeBit3`**† (Tier 3 · Compact) | `3.26 bpw` | `9.23 GiB` | `14.45` / `16.20 GiB` (`17.67` @ 32K + DF2) | `0.0652` | 89.4% | `0.3245` | `145.6 tok/s` | **24 GB `B60` maximum KV headroom** (`16 GB B50` @ 4K standalone is borderline at `14.45 + 1.00 = 15.45 GiB`). |
+| [**`XeBit4`**](https://huggingface.co/SergiioB/Qwen3.8-27B-HF-INT4-G16-GPTQ) (Tier 1 · Quality) | `4.26 bpw` | `12.06 GiB` | `17.3` / `19.05 GiB` (`20.52` @ 32K + DF2) | **`0.0164`** | **95.0%** | **`0.0897`** | `145.2 tok/s` | **24–32 GB GPUs (`B60` / `B65` / `B70`)** for near-BF16 fidelity. |
+| [**`XeBit3.6m`**](https://huggingface.co/SergiioB/Qwen3.8-27B-XeBit3.6m) (Tier 2 · Sweet Spot) | `3.60 bpw` | `10.19 GiB` | `15.41` / `17.16 GiB` (`18.64` @ 32K + DF2) | **`0.0436`** *(beats 4-bit GPTQ-G128 `0.0494`)* | **91.5%** | **`0.2370`** *(beats GPTQ-G128 `0.3020`)* | **`152.2 tok/s`** | **24–32 GB GPUs (`B60` / `B65` / `B70`)** — beats 4-bit GPTQ-G128 in quality, fastest 27B speed, saves ~1.9 GiB vs `XeBit4`. |
+| [**`XeBit3`**](https://huggingface.co/SergiioB/Qwen3.8-27B-XeBit3) (Tier 3 · Compact) | `3.26 bpw` | `9.23 GiB` | `14.45` / `16.20 GiB` (`17.67` @ 32K + DF2) | `0.0652` | 89.4% | `0.3245` | `145.6 tok/s` | **24 GB `B60` maximum KV headroom** (`16 GB B50` @ 4K standalone is borderline at `14.45 + 1.00 = 15.45 GiB`). |
 
 *Note: `XeBit3.6m` keeps the highest-sensitivity layers (`L00, L01, L62, L63`, `mlp.down_proj`, `linear_attn.out_proj`) in `XeBit4` (136 modules) and packs the remaining 360 modules in `XeBit3`, keeping every fused projection homogeneous.*
 
@@ -103,7 +103,7 @@ XeBit (`XeBit4`, `XeBit3.6m`, `XeBit3`) is a family of **Hadamard-rotated, group
 
 | Family | `model_type` | Formats Accepted | Checkpoints |
 |---|---|---|---|
-| **Qwen3.5 / Qwen3.8 Hybrid** (GDN + FullAttn) | `qwen3_5`, `qwen3_5_text` | `XeBit4`, `XeBit3.6m`, `XeBit3` (+ optional `DFlash-2`) | Published `XeBit4`: [`SergiioB/Qwen3.8-27B-HF-INT4-G16-GPTQ`](https://huggingface.co/SergiioB/Qwen3.8-27B-HF-INT4-G16-GPTQ), [`SergiioB/Qwen3.8-27B-HF-INT4-G16-BC`](https://huggingface.co/SergiioB/Qwen3.8-27B-HF-INT4-G16-BC). `XeBit3` / `XeBit3.6m` / `DFlash-2` HF uploads pending (`vllm-hf-int4-g16-xpu@v0.7.0` defines the `xebit3_g16_v1` / `xebit_mixed_v1` format). |
+| **Qwen3.5 / Qwen3.8 Hybrid** (GDN + FullAttn) | `qwen3_5`, `qwen3_5_text` | `XeBit4`, `XeBit3.6m`, `XeBit3` (+ optional `DFlash-2`) | [`XeBit4-GPTQ`](https://huggingface.co/SergiioB/Qwen3.8-27B-HF-INT4-G16-GPTQ), [`XeBit4-BC`](https://huggingface.co/SergiioB/Qwen3.8-27B-HF-INT4-G16-BC), [`XeBit3.6m`](https://huggingface.co/SergiioB/Qwen3.8-27B-XeBit3.6m), [`XeBit3`](https://huggingface.co/SergiioB/Qwen3.8-27B-XeBit3), and [`DFlash-2 + C-INT4`](https://huggingface.co/SergiioB/Qwen3.8-27B-DFlash2-XeBit4) (format & `vLLM` plugin in [`vllm-hf-int4-g16-xpu@v0.8.0`](https://github.com/SergiioB/vllm-hf-int4-g16-xpu/releases/tag/v0.8.0)). |
 | **Gemma-4-26B-A4B** (MoE, 4B active) | `gemma4` | `XeBit4` (`bf16`, `bf16-shared`, `int8-shared` KV) | Published: [`SergiioB/gemma-4-26B-A4B-it-HF-INT4-G16-GPTQ`](https://huggingface.co/SergiioB/gemma-4-26B-A4B-it-HF-INT4-G16-GPTQ) |
 | **Nanbeige4.3-33B / Llama Dense** | `llama` *(no RoPE scaling, no sliding window, `silu`, no biases)* | `XeBit4` | Published: [`SergiioB/Nanbeige4.3-33B-HF-INT4-G16-GPTQ`](https://huggingface.co/SergiioB/Nanbeige4.3-33B-HF-INT4-G16-GPTQ) |
 | **Inkling-2-Mini** *(Non-XeBit)* | `inkling2_loop` | **Native `NVFP4` + `MXFP8`** (unmodified official weights + built-in `DSpark`) | Native Inkling-2-Mini checkpoint (author-measured; not redistributed here) |
@@ -126,15 +126,19 @@ XeBit (`XeBit4`, `XeBit3.6m`, `XeBit3`) is a family of **Hadamard-rotated, group
 ### 1. Qwen3.8-27B (`XeBit4` / `XeBit3.6m` / `XeBit3`) + DFlash-2
 
 ```bash
-# With DFlash-2 + C-INT4 32K draft head (145-152 tok/s Code --no-think, 107-110 tok/s Math)
+# Download Qwen3.8-27B-XeBit3.6m (or XeBit4 / XeBit3) + DFlash-2 bundle (includes C-INT4 32K lm_head)
+hf download SergiioB/Qwen3.8-27B-XeBit3.6m --local-dir ./models/qwen38-xebit3.6m
+hf download SergiioB/Qwen3.8-27B-DFlash2-XeBit4 --local-dir ./models/qwen38-dflash2
+
+# Serve with DFlash-2 + C-INT4 32K draft head (145-152 tok/s Code --no-think, 107-110 tok/s Math)
 ./build/xe-serve serve \
-  --model /path/to/Qwen3.8-27B-XeBit3.6m \
-  --dflash2 /path/to/dflash2_hfg16 \
-  --dflash2-lmhead /path/to/lm_head_hfg16_int4_k32768.safetensors \
+  --model ./models/qwen38-xebit3.6m \
+  --dflash2 ./models/qwen38-dflash2 \
+  --dflash2-lmhead ./models/qwen38-dflash2/lm_head_hfg16_int4_k32768.safetensors \
   --port 8000
 
 # Standalone (no drafter — 30.5-31.1 tok/s serial)
-./build/xe-serve serve --model /path/to/Qwen3.8-27B-HF-INT4-G16-GPTQ --max-seq 32768 --port 8000
+./build/xe-serve serve --model ./models/qwen38-xebit3.6m --max-seq 32768 --port 8000
 ```
 
 *Tip:* Thinking mode (`<think>...</think>`) is ON by default and exposed via `reasoning_content` in OpenAI responses. Pass `--no-think` (CLI) or `"chat_template_kwargs": {"enable_thinking": false}` (HTTP API) for direct-answer mode.
