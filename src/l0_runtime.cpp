@@ -4,11 +4,74 @@
 
 namespace xe2 {
 
-L0Runtime::L0Runtime(int device_idx) {
-    ze_check(zeInit(ZE_INIT_FLAG_GPU_ONLY), "zeInit");
+void L0Runtime::list_devices() {
+    ze_result_t zr = zeInit(ZE_INIT_FLAG_GPU_ONLY);
+    if (zr != ZE_RESULT_SUCCESS) {
+        throw std::runtime_error(
+            "Level Zero zeInit failed (code " + std::to_string((int)zr) + "). "
+            "Check that Intel compute runtime (intel-level-zero-gpu) is installed and your user can access /dev/dri/renderD* "
+            "(try: sudo usermod -aG render,video $USER && newgrp render).");
+    }
     uint32_t drv_count = 0;
     ze_check(zeDriverGet(&drv_count, nullptr), "zeDriverGet(count)");
-    if (drv_count == 0) throw std::runtime_error("No Level Zero GPU drivers found");
+    if (drv_count == 0) {
+        std::printf("No Level Zero GPU drivers found.\n");
+        return;
+    }
+    std::vector<ze_driver_handle_t> drivers(drv_count);
+    ze_check(zeDriverGet(&drv_count, drivers.data()), "zeDriverGet");
+    int idx = 0;
+    for (auto drv : drivers) {
+        uint32_t dc = 0;
+        if (zeDeviceGet(drv, &dc, nullptr) != ZE_RESULT_SUCCESS || dc == 0) continue;
+        std::vector<ze_device_handle_t> devs(dc);
+        ze_check(zeDeviceGet(drv, &dc, devs.data()), "zeDeviceGet");
+        for (auto dev : devs) {
+            ze_device_ip_version_ext_t ip_ext{}; ip_ext.stype = ZE_STRUCTURE_TYPE_DEVICE_IP_VERSION_EXT;
+            ze_device_properties_t props{}; props.stype = ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES;
+            props.pNext = &ip_ext;
+            ze_check(zeDeviceGetProperties(dev, &props), "zeDeviceGetProperties");
+            if (props.type != ZE_DEVICE_TYPE_GPU) continue;
+            uint32_t ip_major = (ip_ext.ipVersion >> 22) & 0x3FFu;
+            uint32_t ip_minor = (ip_ext.ipVersion >> 14) & 0xFFu;
+            const char* arch = "spirv-jit";
+            if ((ip_major == 20 && ip_minor == 1) || (props.deviceId & 0xFFF0u) == 0xE200u || (props.deviceId & 0xFFF0u) == 0xE210u) arch = "bmg_g21";
+            else if ((ip_major == 20 && ip_minor == 2) || (props.deviceId & 0xFFF0u) == 0xE220u) arch = "bmg_g31";
+            uint64_t vram = 0;
+            uint32_t mc = 0;
+            zeDeviceGetMemoryProperties(dev, &mc, nullptr);
+            if (mc > 0) {
+                std::vector<ze_device_memory_properties_t> mp(mc);
+                for (auto& m : mp) m.stype = ZE_STRUCTURE_TYPE_DEVICE_MEMORY_PROPERTIES;
+                zeDeviceGetMemoryProperties(dev, &mc, mp.data());
+                vram = mp[0].totalSize;
+            }
+            std::printf("  [%d] %s | pci=0x%04x | ip=%u.%u.%u | arch=%s | VRAM=%.2f GiB\n",
+                        idx++, props.name, props.deviceId,
+                        ip_major, ip_minor, ip_ext.ipVersion & 0x3FFFu,
+                        arch, vram / 1073741824.0);
+        }
+    }
+    if (idx == 0) {
+        std::printf("No Intel GPU devices found. Check /dev/dri/renderD* permissions (sudo usermod -aG render,video $USER).\n");
+    }
+}
+
+L0Runtime::L0Runtime(int device_idx) {
+    ze_result_t zr = zeInit(ZE_INIT_FLAG_GPU_ONLY);
+    if (zr != ZE_RESULT_SUCCESS) {
+        throw std::runtime_error(
+            "Level Zero zeInit failed (code " + std::to_string((int)zr) + "). "
+            "Ensure Intel compute runtime (intel-level-zero-gpu) is installed and /dev/dri/renderD* is accessible "
+            "(try: sudo usermod -aG render,video $USER && newgrp render).");
+    }
+    uint32_t drv_count = 0;
+    ze_check(zeDriverGet(&drv_count, nullptr), "zeDriverGet(count)");
+    if (drv_count == 0) {
+        throw std::runtime_error(
+            "No Level Zero GPU drivers found. Install Intel compute runtime (intel-level-zero-gpu) "
+            "and ensure your user is in the render/video groups.");
+    }
     std::vector<ze_driver_handle_t> drivers(drv_count);
     ze_check(zeDriverGet(&drv_count, drivers.data()), "zeDriverGet");
 
@@ -66,7 +129,7 @@ L0Runtime::L0Runtime(int device_idx) {
         zeDeviceGetMemoryProperties(device_, &mem_cnt, mp.data());
         total_vram_bytes_ = mp[0].totalSize;
     }
-    std::printf("[L0] Device %d: %s [0x%04x] (ip=%u.%u.%u, arch=%s, VRAM=%.2f GiB)\n",
+    std::printf("[L0] Device %d: %s (pci=0x%04x, ip=%u.%u.%u, arch=%s, VRAM=%.2f GiB)\n",
                 device_idx, device_name_.c_str(), device_id_,
                 (ip_version_ >> 22) & 0x3FFu, (ip_version_ >> 14) & 0xFFu, ip_version_ & 0x3FFFu,
                 arch_tag_.empty() ? "spirv-jit" : arch_tag_.c_str(),
@@ -215,7 +278,11 @@ ze_module_handle_t L0Runtime::load_module(const std::string& kernel_dir, const s
     {
         std::ifstream test(spv, std::ios::binary);
         if (test.good()) {
-            std::printf("[L0] JIT-compiling portable SPIR-V: %s\n", spv.c_str());
+            if (!spirv_notified_) {
+                std::printf("[L0] Notice: using portable SPIR-V JIT (%s); first compile takes a few seconds.\n",
+                            force_spirv_ ? "--force-spirv requested" : "no prebuilt AOT for this GPU arch");
+                spirv_notified_ = true;
+            }
             return load_spirv(spv, jit_build_flags);
         }
     }
@@ -227,9 +294,11 @@ void L0Runtime::check_vram_budget(size_t extra_bytes, const char* what) const {
     constexpr uint64_t kMargin = 1024ULL * 1024ULL * 1024ULL; // 1.00 GiB driver residency reserve
     uint64_t projected = alloc_device_bytes_ + extra_bytes;
     if (projected + kMargin > total_vram_bytes_) {
-        char buf[384];
+        char buf[640];
         std::snprintf(buf, sizeof(buf),
-                      "VRAM budget exceeded for %s: need %.2f GiB (+1.00 GiB reserve) > %.2f GiB available on %s. Reduce --max-seq or use a compressed KV mode.",
+                      "VRAM budget exceeded for %s: need %.2f GiB (+1.00 GiB reserve) > %.2f GiB available on %s. "
+                      "Tips: reduce --max-seq (e.g. --max-seq 4096), use --kv-dtype int8-shared (Gemma-4), "
+                      "or use a smaller XeBit tier (e.g. Qwen3.8-27B XeBit3 ~14.45 GiB @ 4K or Gemma-4-26B int8-shared ~13.91 GiB @ 8K).",
                       what, projected / 1073741824.0, total_vram_bytes_ / 1073741824.0, device_name_.c_str());
         throw std::runtime_error(buf);
     }

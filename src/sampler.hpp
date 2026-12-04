@@ -34,8 +34,8 @@ class Sampler {
         return best;
     }
 
-    // Build normalized target distribution over finite logits > max - 20*T
-    // (exp(-20) = 2.06e-9, well below FP32 mantissa precision).
+    // Build normalized target distribution over finite logits > max - 30*T
+    // (exp(-30) ~= 9.36e-14, well below FP32 mantissa precision).
     // Applies optional top_k and top_p filtering identically to HuggingFace/vLLM.
     void build_dist(const float* logits, int V, const SamplingParams& p) {
         active_.clear();
@@ -49,7 +49,7 @@ class Sampler {
             return;
         }
         const float inv_t = 1.0f / p.temperature;
-        const float cutoff = mx - 20.0f * p.temperature;
+        const float cutoff = mx - 30.0f * p.temperature;
         for (int i = 0; i < V; ++i) {
             float v = logits[i];
             if (std::isfinite(v) && v > cutoff) {
@@ -104,6 +104,90 @@ class Sampler {
         return last;
     }
 
+    void build_dist_from_topk(const float* vals, const int* idxs, int K, const SamplingParams& p) {
+        active_.clear();
+        if (K <= 0) { active_.emplace_back(0, 1.0f); return; }
+        float mx = -std::numeric_limits<float>::infinity();
+        for (int i = 0; i < K; ++i) {
+            if (std::isfinite(vals[i]) && vals[i] > mx) mx = vals[i];
+        }
+        if (!std::isfinite(mx)) { active_.emplace_back(idxs[0], 1.0f); return; }
+        const float inv_t = 1.0f / p.temperature;
+        const float cutoff = mx - 30.0f * p.temperature;
+        for (int i = 0; i < K; ++i) {
+            float v = vals[i];
+            if (std::isfinite(v) && v > cutoff) {
+                active_.emplace_back(idxs[i], std::exp((v - mx) * inv_t));
+            }
+        }
+        if (active_.empty()) { active_.emplace_back(idxs[0], 1.0f); return; }
+        std::sort(active_.begin(), active_.end(),
+                  [](const auto& a, const auto& b) {
+                      return (a.second != b.second) ? (a.second > b.second) : (a.first < b.first);
+                  });
+        if (p.top_k > 0 && p.top_k < (int)active_.size()) active_.resize((size_t)p.top_k);
+        double sum = 0.0;
+        for (const auto& kv : active_) sum += kv.second;
+        if (p.top_p < 1.0f && active_.size() > 1) {
+            double cum = 0.0;
+            size_t keep = 0;
+            const double thresh = (double)p.top_p * sum;
+            for (size_t i = 0; i < active_.size(); ++i) {
+                cum += active_[i].second;
+                keep = i + 1;
+                if (cum >= thresh) break;
+            }
+            active_.resize(keep);
+            sum = cum;
+        }
+        const float inv_sum = (sum > 0.0) ? (float)(1.0 / sum) : 1.0f;
+        for (auto& kv : active_) kv.second *= inv_sum;
+    }
+
+    bool reject_sample_active(int draft_tok, const int* q_ids, const float* q_probs, int n_q,
+                              int& replacement_tok) {
+        double p_d = 0.0;
+        for (const auto& kv : active_) {
+            if (kv.first == draft_tok) { p_d = kv.second; break; }
+        }
+        double q_d = 0.0;
+        for (int j = 0; j < n_q; ++j) {
+            if (q_ids[j] == draft_tok) { q_d = q_probs[j]; break; }
+        }
+        std::uniform_real_distribution<double> uni(0.0, 1.0);
+        double u = uni(rng_);
+        if (q_d > 0.0 && u * q_d < p_d) {
+            return true;
+        }
+        // Residual distribution: r(t) = max(0, p(t) - q(t))
+        double r_tot = 0.0;
+        for (auto& kv : active_) {
+            double qv = 0.0;
+            for (int j = 0; j < n_q; ++j) {
+                if (q_ids[j] == kv.first) { qv = q_probs[j]; break; }
+            }
+            double rv = (double)kv.second - qv;
+            kv.second = (rv > 0.0) ? (float)rv : 0.0f;
+            r_tot += kv.second;
+        }
+        if (r_tot <= 1e-12) {
+            // Degenerate FP rounding boundary (p == q): accept/emit draft_tok
+            replacement_tok = draft_tok;
+            return true;
+        }
+        double r = uni(rng_) * r_tot;
+        double acc = 0.0;
+        int last = active_[0].first;
+        for (const auto& kv : active_) {
+            if (kv.second <= 0.0f) continue;
+            last = kv.first;
+            acc += kv.second;
+            if (r < acc) { replacement_tok = kv.first; return false; }
+        }
+        replacement_tok = last;
+        return false;
+    }
+
 public:
     explicit Sampler(uint64_t seed = 42) : rng_(seed) { active_.reserve(1024); }
 
@@ -132,6 +216,103 @@ public:
         if (sampled == draft_tok) return true;
         replacement_tok = sampled;
         return false;
+    }
+
+    // Exact sampling from pre-extracted GPU top-K pairs (exact whenever p.top_k > 0 && p.top_k <= K).
+    int sample_from_topk(const float* vals, const int* idxs, int K, const SamplingParams& p) {
+        if (p.temperature <= 0.0f) return (K > 0) ? idxs[0] : 0;
+        build_dist_from_topk(vals, idxs, K, p);
+        return draw_from_active();
+    }
+
+    bool verify_draft_token_topk(const float* vals, const int* idxs, int K, int draft_tok,
+                                 const SamplingParams& p, int& replacement_tok) {
+        int sampled = sample_from_topk(vals, idxs, K, p);
+        if (sampled == draft_tok) return true;
+        replacement_tok = sampled;
+        return false;
+    }
+
+    // Build filtered (temp/top_k/top_p) distribution over GPU top-K pairs, export (out_ids, out_probs)
+    // summing to 1.0, and draw one token from it (for lossless Leviathan/Chen proposal sampling).
+    int sample_topk_with_probs(const float* vals, const int* idxs, int K, const SamplingParams& p,
+                               std::vector<int>& out_ids, std::vector<float>& out_probs) {
+        out_ids.clear();
+        out_probs.clear();
+        if (p.temperature <= 0.0f || K <= 0) {
+            int tok = (K > 0) ? idxs[0] : 0;
+            out_ids.push_back(tok);
+            out_probs.push_back(1.0f);
+            return tok;
+        }
+        build_dist_from_topk(vals, idxs, K, p);
+        out_ids.reserve(active_.size());
+        out_probs.reserve(active_.size());
+        for (const auto& kv : active_) {
+            out_ids.push_back(kv.first);
+            out_probs.push_back(kv.second);
+        }
+        return draw_from_active();
+    }
+
+    // Standard Leviathan/Chen (2023) lossless speculative rejection sampling against a sparse
+    // realized draft distribution q = {(q_ids[j], q_probs[j]), j=0..n_q-1}.
+    // Guarantees exact marginal output distribution == p_target (zero bias).
+    bool verify_draft_token_dist(const float* logits, int V, int draft_tok,
+                                 const int* q_ids, const float* q_probs, int n_q,
+                                 const SamplingParams& p, int& replacement_tok) {
+        if (p.temperature <= 0.0f) {
+            int g = argmax_finite(logits, V);
+            if (g == draft_tok) return true;
+            replacement_tok = g;
+            return false;
+        }
+        build_dist(logits, V, p);
+        return reject_sample_active(draft_tok, q_ids, q_probs, n_q, replacement_tok);
+    }
+
+    bool verify_draft_token_dist_topk(const float* vals, const int* idxs, int K, int draft_tok,
+                                      const int* q_ids, const float* q_probs, int n_q,
+                                      const SamplingParams& p, int& replacement_tok) {
+        if (p.temperature <= 0.0f) {
+            int g = (K > 0) ? idxs[0] : 0;
+            if (g == draft_tok) return true;
+            replacement_tok = g;
+            return false;
+        }
+        build_dist_from_topk(vals, idxs, K, p);
+        return reject_sample_active(draft_tok, q_ids, q_probs, n_q, replacement_tok);
+    }
+
+    // Sample a token from a small candidate score vector (e.g. 16 DFlash-2 candidates) and
+    // return the normalized probabilities q_probs[0..n-1].
+    int sample_small_logits(const float* scores, int n, float temp, float* out_probs) {
+        float mx = -std::numeric_limits<float>::infinity();
+        int best = 0;
+        for (int i = 0; i < n; ++i) {
+            if (std::isfinite(scores[i]) && scores[i] > mx) { mx = scores[i]; best = i; }
+        }
+        if (temp <= 0.0f || !std::isfinite(mx)) {
+            for (int i = 0; i < n; ++i) out_probs[i] = (i == best) ? 1.0f : 0.0f;
+            return best;
+        }
+        double sum = 0.0;
+        float inv_t = 1.0f / temp;
+        for (int i = 0; i < n; ++i) {
+            float v = std::isfinite(scores[i]) ? std::exp((scores[i] - mx) * inv_t) : 0.0f;
+            out_probs[i] = v;
+            sum += v;
+        }
+        double inv_s = (sum > 0.0) ? (1.0 / sum) : 1.0;
+        for (int i = 0; i < n; ++i) out_probs[i] = (float)(out_probs[i] * inv_s);
+        std::uniform_real_distribution<double> uni(0.0, 1.0);
+        double r = uni(rng_);
+        double acc = 0.0;
+        for (int i = 0; i < n; ++i) {
+            acc += out_probs[i];
+            if (r < acc) return i;
+        }
+        return n - 1;
     }
 };
 

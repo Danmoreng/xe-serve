@@ -1050,10 +1050,13 @@ std::string Tokenizer::apply_chat_template(
     }
 
     if (model_family == "qwen3_5" || model_family == "qwen3_5_text" || model_family == "qwen3_next") {
-        std::string sys_text =
-            "Reasoning effort is set to xhigh. Please think carefully through the task, "
-            "validate key assumptions, consider plausible alternatives, and prioritize "
-            "correctness, consistency, and clarity in the final answer.";
+        std::string sys_text;
+        if (enable_thinking) {
+            sys_text =
+                "Reasoning effort is set to xhigh. Please think carefully through the task, "
+                "validate key assumptions, consider plausible alternatives, and prioritize "
+                "correctness, consistency, and clarity in the final answer.";
+        }
         std::string user_sys;
         for (const auto& m : messages) {
             if (m.role == "system") {
@@ -1061,8 +1064,13 @@ std::string Tokenizer::apply_chat_template(
                 user_sys += m.content;
             }
         }
-        if (!user_sys.empty()) sys_text += "\n\n" + user_sys;
-        out += "<|im_start|>system\n" + sys_text + "<|im_end|>\n";
+        if (!user_sys.empty()) {
+            if (!sys_text.empty()) sys_text += "\n\n";
+            sys_text += user_sys;
+        }
+        if (!sys_text.empty()) {
+            out += "<|im_start|>system\n" + sys_text + "<|im_end|>\n";
+        }
         for (const auto& m : messages) {
             if (m.role == "system") continue;
             out += "<|im_start|>" + m.role + "\n" + m.content + "<|im_end|>\n";

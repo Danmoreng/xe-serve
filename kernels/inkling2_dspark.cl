@@ -642,3 +642,50 @@ __kernel void dsp_markov_argmax_stage2(
         draft_slot[0] = si[0];
     }
 }
+
+// ============================================================================
+// 13. FUSED INT8 Markov Bias + Base Logits + Softcap -> Full FP32 Logits (Sampled SpecDecode!)
+// Grid: (ceil(V / 64)) WGs of 256 threads (16 subgroups * 4 rows = 64 rows/WG)
+// ============================================================================
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void dsp_markov_bias_logits_i8(
+    __global const ushort* latent,      // [256] BF16
+    __global const char*   fold_w_i8,   // [V, 256] INT8
+    __global const float*  fold_sc,     // [V] FP32
+    __global const ushort* fold_bias,   // [V] BF16
+    __global const ushort* base_logits, // [V] BF16
+    __global float*        out_logits,  // [V] FP32
+    const int V,
+    const float softcap
+) {
+    int wg = get_group_id(0);
+    int lid = get_local_id(0);
+    int sg = lid >> 4;
+    int lane = lid & 15;
+
+    __local float s_lat[256];
+    s_lat[lid] = bf16_to_f32(latent[lid]);
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    int k0 = lane * 16;
+    float8 la = (float8)(s_lat[k0+0], s_lat[k0+1], s_lat[k0+2], s_lat[k0+3],
+                         s_lat[k0+4], s_lat[k0+5], s_lat[k0+6], s_lat[k0+7]);
+    float8 lb = (float8)(s_lat[k0+8], s_lat[k0+9], s_lat[k0+10], s_lat[k0+11],
+                         s_lat[k0+12], s_lat[k0+13], s_lat[k0+14], s_lat[k0+15]);
+
+    float inv_cap = 1.0f / softcap;
+    int v_base = wg * 64 + sg * 4;
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        int v = v_base + r;
+        if (v < V) {
+            __global const uint4* wp = (__global const uint4*)(fold_w_i8 + (long)v * 256);
+            float d = dot16_i8(la, lb, wp[lane]);
+            float bias = sub_group_reduce_add(d) * fold_sc[v] + bf16_to_f32(fold_bias[v]);
+            if (lane == 0) {
+                float x = bf16_round(bf16_to_f32(base_logits[v]) + bf16_round(bias));
+                out_logits[v] = bf16_round(softcap * tanh(x * inv_cap));
+            }
+        }
+    }
+}

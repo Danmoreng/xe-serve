@@ -33,6 +33,7 @@ struct LlamaPackedLinear {
     int K = 0;
     int N = 0;
     int had_block = 128;
+    int bits = 4;
 };
 
 struct LlamaLayerWeights {
@@ -74,13 +75,20 @@ public:
     ze_kernel_handle_t k_attn_pre_ = nullptr;
     ze_kernel_handle_t k_attn_s2_ = nullptr;
     ze_kernel_handle_t k_silu_mul_ = nullptr;
-    ze_kernel_handle_t k_lm_head_ = nullptr;
+    ze_kernel_handle_t k_lm_head_xmx_ = nullptr;
+    ze_kernel_handle_t k_argmax_s1_ = nullptr;
     ze_kernel_handle_t k_argmax_s2_ = nullptr;
+    ze_kernel_handle_t k_topk_s1_ = nullptr;
+    ze_kernel_handle_t k_topk_s2_ = nullptr;
 
     ze_kernel_handle_t k_dec128_[9]{};
     ze_kernel_handle_t k_dec64_[9]{};
     ze_kernel_handle_t k_fwht128_actq_ = nullptr;
     ze_kernel_handle_t k_fwht64_actq_ = nullptr;
+    ze_kernel_handle_t k_fwht128_actq16_ = nullptr;
+    ze_kernel_handle_t k_fwht64_actq16_ = nullptr;
+    ze_kernel_handle_t k_dpas_m8_sk4_128_ = nullptr;
+    ze_kernel_handle_t k_dpas_m16_sk4_128_ = nullptr;
     ze_kernel_handle_t k_dpas_m16_sk4_ = nullptr;
     ze_kernel_handle_t k_dpas_m32_sk4_ = nullptr;
     ze_kernel_handle_t k_dpas_m64_ = nullptr;
@@ -124,6 +132,12 @@ public:
     int host_ring_idx_ = 0;
 
     ze_command_list_handle_t graph_m1_[6]{};
+    ze_command_list_handle_t graph_verify_[9][6]{};
+    bool verify_w4a8_ = false;
+    void* d_topk_part_val_ = nullptr;
+    void* d_topk_part_idx_ = nullptr;
+    void* d_topk_val_ = nullptr;
+    void* d_topk_idx_ = nullptr;
     int* h_graph_tok_ = nullptr;
     int* h_graph_pos_ = nullptr;
     int* h_graph_out_ = nullptr;
@@ -136,6 +150,7 @@ public:
                        int* out_next_tokens, bool compute_lm_head = true,
                        float* dump_last_logits = nullptr);
 
+    void read_topk_logits(int rows, int K, float* out_val, int* out_idx);
     void read_all_logits(float* dst, int rows) {
         l0_.d2h(dst, d_logits_, (size_t)rows * cfg_.vocab_size * sizeof(float));
         l0_.sync();
@@ -146,6 +161,7 @@ private:
     void load_config_and_weights(const std::string& model_dir);
     void alloc_scratch_and_kv();
     void record_m1_graphs();
+    ze_command_list_handle_t get_or_record_verify_graph(int M, int bucket);
     void launch_dense_linear(const LlamaPackedLinear& lin, void* x, void* out, int M);
     void enqueue_step_body(int M, int num_splits, bool compute_lm_head, void* logits_ptr);
 };

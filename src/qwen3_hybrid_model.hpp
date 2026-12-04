@@ -42,6 +42,7 @@ struct Q3PackedLinear {
     int K = 0;
     int N = 0;
     int had_block = 128;
+    int bits = 4;
 };
 
 struct Q3LayerWeights {
@@ -50,8 +51,9 @@ struct Q3LayerWeights {
     void* post_attention_layernorm = nullptr; // (1+w) BF16 [H]
 
     // GDN linear_attention weights & persistent states
-    Q3PackedLinear in_proj_qkvz; // [H -> C_qkv + Hv*Dv] (256-aligned)
-    Q3PackedLinear in_proj_ab;   // [H -> 2*Hv]
+    Q3PackedLinear in_proj_qkvz; // [H -> C_qkv + Hv*Dv (+ 2*Hv if ab_fused)]
+    Q3PackedLinear in_proj_ab;   // [H -> 2*Hv] (unused when ab_fused)
+    bool ab_fused = false;
     Q3PackedLinear gdn_out_proj; // [Hv*Dv -> H]
     void* conv1d_w = nullptr;    // BF16 [C_qkv, 4]
     void* A_log = nullptr;       // FP32 [Hv]
@@ -91,10 +93,14 @@ public:
     ze_module_handle_t mod_gdn_ = nullptr;
     ze_module_handle_t mod_dec_ = nullptr;
     ze_module_handle_t mod_xmx_ = nullptr;
+    ze_module_handle_t mod_x3_dec_ = nullptr;
+    ze_module_handle_t mod_x3_xmx_ = nullptr;
+    std::string xebit_tier_ = "XeBit4";
 
     ze_kernel_handle_t k_embed_ = nullptr;
     ze_kernel_handle_t k_rmsnorm_1pw_ = nullptr;
     ze_kernel_handle_t k_add_rmsnorm_1pw_ = nullptr;
+    ze_kernel_handle_t k_add_rmsnorm_1pw_tap_ = nullptr;
     ze_kernel_handle_t k_res_add_ = nullptr;
     ze_kernel_handle_t k_gdn_conv_ = nullptr;
     ze_kernel_handle_t k_gdn_step_ = nullptr;
@@ -105,18 +111,33 @@ public:
     ze_kernel_handle_t k_attn_pre_ = nullptr;
     ze_kernel_handle_t k_attn_s2_ = nullptr;
     ze_kernel_handle_t k_silu_mul_ = nullptr;
-    ze_kernel_handle_t k_lm_head_ = nullptr;
+    ze_kernel_handle_t k_lm_head_xmx_ = nullptr;
+    ze_kernel_handle_t k_argmax_s1_ = nullptr;
     ze_kernel_handle_t k_argmax_s2_ = nullptr;
+    ze_kernel_handle_t k_topk_s1_ = nullptr;
+    ze_kernel_handle_t k_topk_s2_ = nullptr;
 
     ze_kernel_handle_t k_dec128_[9]{};
     ze_kernel_handle_t k_dec64_[9]{};
     ze_kernel_handle_t k_fwht128_actq_ = nullptr;
     ze_kernel_handle_t k_fwht64_actq_ = nullptr;
+    ze_kernel_handle_t k_fwht128_actq16_ = nullptr;
+    ze_kernel_handle_t k_fwht64_actq16_ = nullptr;
+    ze_kernel_handle_t k_dpas_m8_sk4_128_ = nullptr;
+    ze_kernel_handle_t k_dpas_m16_sk4_128_ = nullptr;
     ze_kernel_handle_t k_dpas_m16_sk4_ = nullptr;
     ze_kernel_handle_t k_dpas_m32_sk4_ = nullptr;
     ze_kernel_handle_t k_dpas_m64_ = nullptr;
     ze_kernel_handle_t k_dpas_m128_wg8_ = nullptr;
     ze_kernel_handle_t k_dpas_m128_ = nullptr;
+    ze_kernel_handle_t k_x3_dec128_m1_ = nullptr;
+    ze_kernel_handle_t k_x3_dec64_m1_ = nullptr;
+    ze_kernel_handle_t k_x3_dpas_m8_128_ = nullptr;
+    ze_kernel_handle_t k_x3_dpas_m16_128_ = nullptr;
+    ze_kernel_handle_t k_x3_dpas_m32_ = nullptr;
+    ze_kernel_handle_t k_x3_dpas_m64_ = nullptr;
+    ze_kernel_handle_t k_x3_dpas_m128_wg8_ = nullptr;
+    ze_kernel_handle_t k_x3_dpas_m128_ = nullptr;
 
     std::unordered_map<int, void*> signs_by_k_;
     void* embed_tokens_ = nullptr;
@@ -161,6 +182,15 @@ public:
     int host_ring_idx_ = 0;
 
     ze_command_list_handle_t graph_m1_[6]{};
+    ze_command_list_handle_t graph_verify_[9][6]{}; // lazy-recorded verify graphs for M=2..8 x 6 split buckets
+    bool verify_w4a8_ = false;                      // opt-in W4A8 verify arm (default: W4A16 16-bit digit-split DPAS)
+    bool use_dpas_m1_ = false;                      // match verify DPAS numerics at M=1 for exact ndiff=0 parity
+    std::vector<int> aux_tap_layers_;               // 0-based post-layer residual tap IDs (e.g. {5,19,33,47,61})
+    void* d_aux_taps_ = nullptr;                    // BF16 [max_batch_, num_taps * H]
+    void* d_topk_part_val_ = nullptr;               // FP32 [max_decode_batch_, 128 * 64]
+    void* d_topk_part_idx_ = nullptr;               // I32  [max_decode_batch_, 128 * 64]
+    void* d_topk_val_ = nullptr;                    // FP32 [max_decode_batch_, 64]
+    void* d_topk_idx_ = nullptr;                    // I32  [max_decode_batch_, 64]
     int* h_graph_tok_ = nullptr;
     int* h_graph_pos_ = nullptr;
     int* h_graph_out_ = nullptr;
@@ -179,6 +209,8 @@ public:
     // Commit n_commit accepted tokens from speculative verify scratch onto S_state & conv_ring
     void commit_gdn_state(int pos0, int n_commit);
 
+    void enable_aux_taps(const std::vector<int>& layer_ids);
+    void read_topk_logits(int rows, int K, float* out_val, int* out_idx);
     void read_all_logits(float* dst, int rows) {
         l0_.d2h(dst, d_logits_, (size_t)rows * cfg_.vocab_size * sizeof(float));
         l0_.sync();
@@ -189,6 +221,7 @@ private:
     void load_config_and_weights(const std::string& model_dir);
     void alloc_scratch_and_kv();
     void record_m1_graphs();
+    ze_command_list_handle_t get_or_record_verify_graph(int M, int bucket);
     void launch_dense_linear(const Q3PackedLinear& lin, void* x, void* out, int M);
     void enqueue_step_body(int M, int num_splits, bool compute_lm_head, void* logits_ptr, bool is_verify);
 };

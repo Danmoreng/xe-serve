@@ -130,7 +130,14 @@ public:
     ze_kernel_handle_t k_moe_reduce_ = nullptr;
     ze_kernel_handle_t k_post_ffn_ = nullptr;
     ze_kernel_handle_t k_lm_head_ = nullptr;
+    ze_kernel_handle_t k_lm_head_xmx_ = nullptr;
+    ze_kernel_handle_t k_argmax_s1_ = nullptr;
     ze_kernel_handle_t k_argmax_s2_ = nullptr;
+    ze_kernel_handle_t k_topk_s1_ = nullptr;
+    ze_kernel_handle_t k_topk_s2_ = nullptr;
+    ze_kernel_handle_t k_dpas_m8_sk4_128_ = nullptr;
+    ze_kernel_handle_t k_dpas_m16_sk4_128_ = nullptr;
+    ze_kernel_handle_t k_fwht64_actq16_ = nullptr;
 
     ze_kernel_handle_t k_dec128_[9] = {};
     ze_kernel_handle_t k_dec64_[9] = {};
@@ -151,7 +158,6 @@ public:
     ze_kernel_handle_t k_moe_bscan_ = nullptr;
     ze_kernel_handle_t k_moe_bscatter_ = nullptr;
     ze_kernel_handle_t k_fwht128_actq16_ = nullptr;
-    ze_kernel_handle_t k_fwht64_actq16_ = nullptr;
     ze_kernel_handle_t k_moe_i8_scatter_ = nullptr;
     ze_kernel_handle_t k_moe_actq16_had128_ = nullptr;
     ze_kernel_handle_t k_moe_actq16_had64_ = nullptr;
@@ -189,7 +195,11 @@ public:
     void* d_wg_max_val_ = nullptr;   // fp32[max_batch, num_lm_wg]
     void* d_wg_max_idx_ = nullptr;   // int[max_batch, num_lm_wg]
     void* d_out_tok_ = nullptr;      // int[max_batch]
-    void* d_logits_ = nullptr;       // fp32[V] (allocated lazily only if dump_logits requested)
+    void* d_logits_ = nullptr;       // fp32[max_decode_batch, V]
+    void* d_topk_part_val_ = nullptr;
+    void* d_topk_part_idx_ = nullptr;
+    void* d_topk_val_ = nullptr;
+    void* d_topk_idx_ = nullptr;
 
     // Pre-allocated XMX prefill & bucketed-MoE scratch (zero per-chunk allocs!)
     void* d_xi8_ = nullptr;          // int8[max_batch, 8192]
@@ -216,6 +226,7 @@ public:
     // bucket 2: 2048..8191 (ns_sliding=4, ns_full=16)
     // bucket 3: >= 8192 (ns_sliding=4, ns_full=32)
     ze_command_list_handle_t graph_m1_[6] = {};
+    ze_command_list_handle_t graph_verify_[9][6] = {};
     int* h_graph_tok_ = nullptr;
     int* h_graph_pos_ = nullptr;
     int* h_graph_out_ = nullptr;
@@ -224,6 +235,7 @@ public:
 
     int max_splits_ = 128;
     int num_lm_wg_ = 0;
+    int num_lm_wg_xmx_ = 0;
 
     Gemma4Engine(L0Runtime& l0, const std::string& kernel_dir, const std::string& model_dir,
                  int max_seq = 32768, KvDtype kv_dtype = KvDtype::BF16);
@@ -234,6 +246,7 @@ public:
     void forward_batch(const int* tok_ids, const int* positions, int M,
                        int* out_next_tokens, bool compute_lm_head = true,
                        float* dump_last_logits = nullptr, bool force_prefill_w4a8 = false);
+    void read_topk_logits(int rows, int K, float* out_val, int* out_idx);
     void read_all_logits(float* dst, int rows) {
         l0_.d2h(dst, d_logits_, (size_t)rows * cfg_.vocab_size * sizeof(float));
         l0_.sync();
@@ -245,6 +258,7 @@ private:
     void alloc_scratch_and_kv();
     void launch_dense_linear(const PackedLinear& lin, void* x, void* out, int M, bool force_w4a8 = false);
     void record_m1_graphs();
+    ze_command_list_handle_t get_or_record_verify_graph(int M, int bucket);
     void enqueue_step_body(int M, int ns_sliding, int ns_full, bool compute_lm_head, void* logits_ptr, bool force_w4a8 = false);
 };
 

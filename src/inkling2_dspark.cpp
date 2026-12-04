@@ -70,7 +70,7 @@ Inkling2DSparkDrafter::Inkling2DSparkDrafter(Inkling2Engine& engine,
     if (D_ != 2304) {
         throw std::runtime_error("Inkling2DSparkDrafter requires hidden_size == 2304");
     }
-    // Fail-closed mtp_config validation (DNR-014 / Opus 5.5 audit)
+    // Fail-closed mtp_config validation (DNR-014 / ADR-005)
     {
         std::ifstream ifs(model_dir + "/config.json");
         if (!ifs) throw std::runtime_error("DSpark cannot open config.json");
@@ -108,6 +108,10 @@ Inkling2DSparkDrafter::Inkling2DSparkDrafter(Inkling2Engine& engine,
     k_quant_row_i8_         = l0_.get_kernel(mod_, "dsp_quant_row_i8");
     k_markov_argmax_i8_s1_  = l0_.get_kernel(mod_, "dsp_markov_bias_argmax_i8_stage1");
     k_markov_argmax_s2_     = l0_.get_kernel(mod_, "dsp_markov_argmax_stage2");
+    k_markov_logits_i8_     = l0_.get_kernel(mod_, "dsp_markov_bias_logits_i8");
+    mod_xe2_                = l0_.load_module(kernel_dir, "xe2_ops", "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
+    k_topk_s1_              = l0_.get_kernel(mod_xe2_, "topk_f32_stage1");
+    k_topk_s2_              = l0_.get_kernel(mod_xe2_, "topk_f32_stage2");
 
     SafetensorsStore st;
     st.open_file(model_dir + "/mtp.safetensors");
@@ -264,6 +268,11 @@ Inkling2DSparkDrafter::Inkling2DSparkDrafter(Inkling2Engine& engine,
     n_parts_ = (V_ + 63) / 64;
     part_val_buf_ = l0_.alloc_device((size_t)n_parts_ * sizeof(float));
     part_idx_buf_ = l0_.alloc_device((size_t)n_parts_ * sizeof(int));
+    draft_logits_f32_ = l0_.alloc_device((size_t)V_ * sizeof(float));
+    topk_part_val_    = l0_.alloc_device((size_t)128 * 64 * sizeof(float));
+    topk_part_idx_    = l0_.alloc_device((size_t)128 * 64 * sizeof(int));
+    topk_val_         = l0_.alloc_device((size_t)64 * sizeof(float));
+    topk_idx_         = l0_.alloc_device((size_t)64 * sizeof(int));
 
     fold_w_i8_ = l0_.alloc_device((size_t)V_ * 256);
     fold_sc_   = l0_.alloc_device((size_t)V_ * sizeof(float));
@@ -330,7 +339,7 @@ void Inkling2DSparkDrafter::ingest_taps(int n_tokens, int pos0) {
     l0_.sync();
 }
 
-void Inkling2DSparkDrafter::encode_propose(int K) {
+void Inkling2DSparkDrafter::encode_propose_prefix(int K) {
     l0_.launch(k_embed_block_, 8, 1, 1, 256, 1, 1,
                meta_dev_, engine_.w_embed_, engine_.w_embed_norm_, mask_embed_,
                x_buf_, rnn_state_buf_, prev_tok_dev_, D_, eps_);
@@ -369,7 +378,10 @@ void Inkling2DSparkDrafter::encode_propose(int K) {
 
     l0_.launch(k_markov_ctx_, 768 / 4, (uint32_t)K, 1, 64, 1, 1,
                h_spec, f_rnn_buf_, w_ctx_, rnn_bias_f32_, markov_ctx_buf_, D_);
+}
 
+void Inkling2DSparkDrafter::encode_propose(int K) {
+    encode_propose_prefix(K);
     for (int s = 0; s < K; ++s) {
         void* ctx_s  = static_cast<uint8_t*>(markov_ctx_buf_) + (size_t)s * 768 * sizeof(float);
         void* base_s = static_cast<uint8_t*>(base_logits_buf_) + (size_t)s * V_ * 2;
@@ -409,6 +421,68 @@ void Inkling2DSparkDrafter::propose(int anchor_tok, int pos_anchor, int K, int* 
 
     l0_.d2h(draft_out, draft_toks_dev_, (size_t)K * sizeof(int));
     l0_.sync();
+}
+
+void Inkling2DSparkDrafter::propose_sampled(int anchor_tok, int pos_anchor, int K,
+                                            const SamplingParams& sp, Sampler& sampler,
+                                            int* draft_out,
+                                            std::vector<int>* q_ids_out,
+                                            std::vector<float>* q_probs_out) {
+    if (K <= 0 || K > 7) {
+        throw std::runtime_error("DSpark propose_sampled requires 1 <= K <= 7");
+    }
+    int meta[2] = {anchor_tok, pos_anchor};
+    l0_.h2d(meta_dev_, meta, sizeof(meta));
+    l0_.sync();
+
+    if (engine_.use_graph_replay_) {
+        auto it = propose_prefix_graphs_.find(K);
+        if (it == propose_prefix_graphs_.end()) {
+            ze_command_list_handle_t cl = l0_.begin_record();
+            encode_propose_prefix(K);
+            l0_.end_record(cl);
+            it = propose_prefix_graphs_.emplace(K, cl).first;
+        }
+        l0_.execute_recorded(it->second);
+    } else {
+        encode_propose_prefix(K);
+        l0_.sync();
+    }
+
+    if (V_ > 128 * 256 * 12) {
+        throw std::runtime_error("DSpark GPU top-K supports vocab_size <= 393216 (got " + std::to_string(V_) + ")");
+    }
+    const int K_top = (sp.top_k > 0 && sp.top_k <= 64) ? sp.top_k : 64;
+    const int num_wg = 128;
+    const int n_cand = num_wg * K_top;
+    float h_vals[64];
+    int   h_idxs[64];
+
+    for (int s = 0; s < K; ++s) {
+        void* ctx_s  = static_cast<uint8_t*>(markov_ctx_buf_) + (size_t)s * 768 * sizeof(float);
+        void* base_s = static_cast<uint8_t*>(base_logits_buf_) + (size_t)s * V_ * 2;
+
+        l0_.launch(k_markov_step_gate_, 1, 1, 1, 256, 1, 1,
+                   ctx_s, rnn_state_buf_, prev_tok_dev_, markov_w1_, w_rec_, latent_buf_);
+        l0_.launch(k_markov_logits_i8_, (uint32_t)n_parts_, 1, 1, 256, 1, 1,
+                   latent_buf_, fold_w_i8_, fold_sc_, fold_bias_, base_s,
+                   draft_logits_f32_, V_, softcap_);
+        l0_.launch(k_topk_s1_, (uint32_t)num_wg, 1, 1, 256, 1, 1,
+                   draft_logits_f32_, topk_part_val_, topk_part_idx_, V_, K_top, num_wg);
+        l0_.launch(k_topk_s2_, 1, 1, 1, 256, 1, 1,
+                   topk_part_val_, topk_part_idx_, topk_val_, topk_idx_,
+                   n_cand, K_top, V_);
+        l0_.d2h(h_vals, topk_val_, (size_t)K_top * sizeof(float));
+        l0_.d2h(h_idxs, topk_idx_, (size_t)K_top * sizeof(int));
+        l0_.sync();
+
+        int tok = sampler.sample_topk_with_probs(h_vals, h_idxs, K_top, sp, q_ids_out[s], q_probs_out[s]);
+        draft_out[s] = tok;
+        if (s + 1 < K) {
+            l0_.h2d(prev_tok_dev_, &tok, sizeof(int));
+            l0_.sync();
+        }
+    }
 }
 
 } // namespace xe2

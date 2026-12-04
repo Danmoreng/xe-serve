@@ -1,5 +1,6 @@
 #pragma once
 #include "inkling2_model.hpp"
+#include "sampler.hpp"
 #include <cstdint>
 #include <string>
 #include <unordered_map>
@@ -55,6 +56,10 @@ public:
     ze_kernel_handle_t k_quant_row_i8_ = nullptr;
     ze_kernel_handle_t k_markov_argmax_i8_s1_ = nullptr;
     ze_kernel_handle_t k_markov_argmax_s2_ = nullptr;
+    ze_kernel_handle_t k_markov_logits_i8_ = nullptr;
+    ze_module_handle_t mod_xe2_ = nullptr;
+    ze_kernel_handle_t k_topk_s1_ = nullptr;
+    ze_kernel_handle_t k_topk_s2_ = nullptr;
 
     // Weights
     void* fuse_alpha_ = nullptr;             // F32  [4, 4]
@@ -96,8 +101,14 @@ public:
     void* part_val_buf_ = nullptr;           // F32  [n_parts]
     void* part_idx_buf_ = nullptr;           // I32  [n_parts]
     int n_parts_ = 0;
+    void* draft_logits_f32_ = nullptr;       // F32  [V]
+    void* topk_part_val_ = nullptr;          // F32  [128 * 64]
+    void* topk_part_idx_ = nullptr;          // I32  [128 * 64]
+    void* topk_val_ = nullptr;               // F32  [64]
+    void* topk_idx_ = nullptr;               // I32  [64]
 
     std::unordered_map<int, ze_command_list_handle_t> propose_graphs_;
+    std::unordered_map<int, ze_command_list_handle_t> propose_prefix_graphs_;
 
     Inkling2DSparkDrafter(Inkling2Engine& engine,
                           const std::string& kernel_dir,
@@ -105,8 +116,14 @@ public:
 
     void ingest_taps(int n_tokens, int pos0);
     void propose(int anchor_tok, int pos_anchor, int K, int* draft_out);
+    void propose_sampled(int anchor_tok, int pos_anchor, int K,
+                         const SamplingParams& sp, Sampler& sampler,
+                         int* draft_out,
+                         std::vector<int>* q_ids_out,
+                         std::vector<float>* q_probs_out);
 
 private:
+    void encode_propose_prefix(int K);
     void encode_propose(int K);
 };
 

@@ -555,15 +555,18 @@ int run_openai_http_server(
                     return;
                 }
 
-                int max_tok = 512;
+                int64_t max_tok64 = 512;
                 if (jbody.has("max_completion_tokens") && jbody.at("max_completion_tokens").type == JsonVal::Number) {
-                    max_tok = (int)jbody.at("max_completion_tokens").as_int(512);
+                    max_tok64 = jbody.at("max_completion_tokens").as_int(512);
                 } else if (jbody.has("max_tokens") && jbody.at("max_tokens").type == JsonVal::Number) {
-                    max_tok = (int)jbody.at("max_tokens").as_int(512);
+                    max_tok64 = jbody.at("max_tokens").as_int(512);
+                }
+                if (max_tok64 < 1) {
+                    send_http_error(cfd, 400, "Bad Request", "max_tokens must be >= 1", cfg.cors_origin);
+                    return;
                 }
                 int avail = cfg.max_seq - (int)greq.prompt_ids.size();
-                if (max_tok < 1) max_tok = 1;
-                if (max_tok > avail) max_tok = avail;
+                int max_tok = (max_tok64 > (int64_t)avail) ? avail : (int)max_tok64;
                 greq.max_tokens = max_tok;
                 greq.sampling = parse_sampling_overrides(jbody, cfg.default_sampling);
                 greq.stop_strings = parse_stop_strings(jbody);

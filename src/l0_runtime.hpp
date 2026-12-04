@@ -33,6 +33,7 @@ public:
     uint32_t ip_version_ = 0;
     std::string arch_tag_; // "bmg_g21" (B50/B60/B580), "bmg_g31" (B65/B70), or "" (SPIR-V JIT)
     bool force_spirv_ = false;
+    mutable bool spirv_notified_ = false;
     uint64_t total_vram_bytes_ = 0;
     uint64_t max_alloc_bytes_ = 0;
     uint64_t alloc_device_bytes_ = 0;
@@ -42,6 +43,7 @@ public:
     std::vector<void*> device_allocs_;
     std::vector<void*> host_allocs_;
 
+    static void list_devices();
     explicit L0Runtime(int device_idx = 0);
     ~L0Runtime();
 

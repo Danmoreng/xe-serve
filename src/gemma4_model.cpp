@@ -315,7 +315,14 @@ void Gemma4Engine::load_kernels(const std::string& kdir) {
     k_moe_reduce_  = l0_.get_kernel(mod_ops_, "moe_weighted_reduce_bf16");
     k_post_ffn_    = l0_.get_kernel(mod_ops_, "gemma4_post_ffn_combine_bf16");
     k_lm_head_     = l0_.get_kernel(mod_ops_, "lm_head_bf16_gemv_softcap");
+    k_lm_head_xmx_ = l0_.get_kernel(mod_ops_, "lm_head_bf16_xmx_f32");
+    k_topk_s1_     = l0_.get_kernel(mod_ops_, "topk_f32_stage1");
+    k_topk_s2_     = l0_.get_kernel(mod_ops_, "topk_f32_stage2");
+    k_argmax_s1_   = l0_.get_kernel(mod_ops_, "argmax_f32_stage1");
     k_argmax_s2_   = l0_.get_kernel(mod_ops_, "argmax_reduce_stage2");
+    k_dpas_m8_sk4_128_  = l0_.get_kernel(mod_dec_, "hf_dpas_m8_sk4");
+    k_dpas_m16_sk4_128_ = l0_.get_kernel(mod_dec_, "hf_dpas_m16_sk4");
+    k_fwht64_actq16_    = l0_.get_kernel(mod_dec_, "fused_fwht64_actq16");
 
     for (int m = 1; m <= 8; ++m) {
         k_dec128_[m] = l0_.get_kernel(mod_dec_, "hf_decode_fused_m" + std::to_string(m));
@@ -574,11 +581,16 @@ void Gemma4Engine::alloc_scratch_and_kv() {
     d_exp_down_  = l0_.alloc_device((size_t)M * cfg_.top_k * H * 2, 64);
     d_moe_out_   = l0_.alloc_device((size_t)M * H * 2, 64);
 
-    num_lm_wg_   = (cfg_.vocab_size + 7) / 8;
+    num_lm_wg_     = (cfg_.vocab_size + 7) / 8;
+    num_lm_wg_xmx_ = (cfg_.vocab_size + 1023) / 1024;
     d_wg_max_val_ = l0_.alloc_device((size_t)max_decode_batch_ * num_lm_wg_ * sizeof(float), 64);
     d_wg_max_idx_ = l0_.alloc_device((size_t)max_decode_batch_ * num_lm_wg_ * sizeof(int), 64);
     d_out_tok_    = l0_.alloc_device((size_t)max_decode_batch_ * sizeof(int), 64);
     d_logits_     = l0_.alloc_device((size_t)max_decode_batch_ * cfg_.vocab_size * sizeof(float), 64);
+    d_topk_part_val_ = l0_.alloc_device((size_t)max_decode_batch_ * 128 * 64 * sizeof(float), 64);
+    d_topk_part_idx_ = l0_.alloc_device((size_t)max_decode_batch_ * 128 * 64 * sizeof(int), 64);
+    d_topk_val_      = l0_.alloc_device((size_t)max_decode_batch_ * 64 * sizeof(float), 64);
+    d_topk_idx_      = l0_.alloc_device((size_t)max_decode_batch_ * 64 * sizeof(int), 64);
 
     // XMX prefill (W4A8 dense + bucketed W4A16 Digit-DPAS MoE) static scratch arena
     int P_max = M * cfg_.top_k;
@@ -606,11 +618,22 @@ void Gemma4Engine::alloc_scratch_and_kv() {
 
 void Gemma4Engine::launch_dense_linear(const PackedLinear& lin, void* x, void* out, int M, bool force_w4a8) {
     void* signs = signs_by_k_.at(lin.K);
-    if (M <= 8 && !force_w4a8) {
-        ze_kernel_handle_t k = (lin.had_block == 64) ? k_dec64_[M] : k_dec128_[M];
+    if (M == 1 && !force_w4a8) {
+        ze_kernel_handle_t k = (lin.had_block == 64) ? k_dec64_[1] : k_dec128_[1];
         uint32_t gx = (uint32_t)((lin.N + 31) / 32);
         l0_.launch(k, gx, 1, 1, 128, 1, 1,
                    x, signs, lin.q_pack, lin.u_pack, lin.d_row, lin.bias_corr, out, lin.N, lin.K);
+        return;
+    }
+    if (M <= 8 && !force_w4a8) {
+        uint32_t gx = (uint32_t)((lin.N + 31) / 32);
+        ze_kernel_handle_t k_act16 = (lin.had_block == 64) ? k_fwht64_actq16_ : k_fwht128_actq16_;
+        l0_.launch(k_act16, (uint32_t)M, 1, 1, 256, 1, 1, x, signs, d_xi8_, d_sx_, lin.K);
+        int M2 = 2 * M, dump2 = 2;
+        ze_kernel_handle_t k_d = (M2 <= 8) ? k_dpas_m8_sk4_128_ : k_dpas_m16_sk4_128_;
+        l0_.launch(k_d, gx, 1, 1, 128, 1, 1,
+                   d_xi8_, lin.q_pack, lin.u_pack, d_sx_, lin.d_row, lin.bias_corr,
+                   out, d_ci32_dummy_, M2, lin.N, lin.K, dump2);
         return;
     }
     // W4A8 XMX DPAS prefill path (DNR-052: 1.6x-1.7x faster than Digit-DPAS on dense!)
@@ -798,11 +821,23 @@ void Gemma4Engine::enqueue_step_body(int M, int ns_sliding, int ns_full,
                       : static_cast<void*>(static_cast<uint16_t*>(d_hidden_) + (size_t)(M - 1) * H);
     l0_.launch(k_rmsnorm_, (uint32_t)lm_M, 1, 1, 256, 1, 1,
                lm_hidden, final_norm_, d_norm_, H, cfg_.rms_norm_eps);
-    l0_.launch(k_lm_head_, (uint32_t)num_lm_wg_, 1, 1, 128, 1, 1,
-               d_norm_, embed_tokens_, logits_ptr, d_wg_max_val_, d_wg_max_idx_,
-               lm_M, cfg_.vocab_size, H, cfg_.final_logit_softcapping);
-    l0_.launch(k_argmax_s2_, (uint32_t)lm_M, 1, 1, 256, 1, 1,
-               d_wg_max_val_, d_wg_max_idx_, d_out_tok_, num_lm_wg_);
+    if (lm_M == 1) {
+        void* lp = logits_ptr ? logits_ptr : d_logits_;
+        l0_.launch(k_lm_head_, (uint32_t)num_lm_wg_, 1, 1, 128, 1, 1,
+                   d_norm_, embed_tokens_, lp, d_wg_max_val_, d_wg_max_idx_,
+                   lm_M, cfg_.vocab_size, H, cfg_.final_logit_softcapping);
+        l0_.launch(k_argmax_s2_, 1, 1, 1, 256, 1, 1,
+                   d_wg_max_val_, d_wg_max_idx_, d_out_tok_, num_lm_wg_);
+    } else {
+        uint32_t gx_xmx = (uint32_t)((cfg_.vocab_size + 127) / 128);
+        uint32_t gy_xmx = (uint32_t)((lm_M + 15) / 16);
+        l0_.launch(k_lm_head_xmx_, gx_xmx, gy_xmx, 1, 64, 1, 1,
+                   d_norm_, embed_tokens_, d_logits_, lm_M, cfg_.vocab_size, H, cfg_.final_logit_softcapping);
+        l0_.launch(k_argmax_s1_, (uint32_t)num_lm_wg_xmx_, (uint32_t)lm_M, 1, 256, 1, 1,
+                   d_logits_, d_wg_max_val_, d_wg_max_idx_, cfg_.vocab_size, num_lm_wg_xmx_);
+        l0_.launch(k_argmax_s2_, (uint32_t)lm_M, 1, 1, 256, 1, 1,
+                   d_wg_max_val_, d_wg_max_idx_, d_out_tok_, num_lm_wg_xmx_);
+    }
 }
 
 void Gemma4Engine::record_m1_graphs() {
@@ -853,6 +888,27 @@ void Gemma4Engine::forward_batch(const int* tok_ids, const int* positions, int M
         }
         return;
     }
+    if (use_graph_replay_ && M >= 2 && M <= max_decode_batch_ && compute_lm_head && !force_prefill_w4a8) {
+        if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
+        int pmax = positions[M - 1];
+        int b = (pmax < 128) ? 0 : ((pmax < 2048) ? 1 : ((pmax < 8192) ? 2 : ((pmax < 32768) ? 3 : ((pmax < 65536) ? 4 : 5))));
+        ze_command_list_handle_t cl = get_or_record_verify_graph(M, b);
+        for (int i = 0; i < M; ++i) {
+            h_graph_tok_[i] = tok_ids[i];
+            h_graph_pos_[i] = positions[i];
+        }
+        l0_.execute_recorded(cl);
+        if (out_next_tokens) {
+            for (int i = 0; i < M; ++i) out_next_tokens[i] = h_graph_out_[i];
+        }
+        if (dump_last_logits != nullptr) {
+            l0_.d2h(dump_last_logits,
+                    static_cast<float*>(d_logits_) + (size_t)(M - 1) * cfg_.vocab_size,
+                    (size_t)cfg_.vocab_size * sizeof(float));
+            l0_.sync();
+        }
+        return;
+    }
 
     int max_pos = positions[M - 1];
     int rslot = (host_ring_idx_++ & 255) * max_batch_;
@@ -893,6 +949,39 @@ void Gemma4Engine::forward_batch(const int* tok_ids, const int* positions, int M
             out_next_tokens[M - 1] = h_out_tok_[0];
         }
     }
+}
+
+ze_command_list_handle_t Gemma4Engine::get_or_record_verify_graph(int M, int bucket) {
+    if (graph_verify_[M][bucket] != nullptr) return graph_verify_[M][bucket];
+    const int ns_sl[6] = {1, 16, 16, 16, 16, 16};
+    const int ns_fl[6] = {1, 8, 16, 32, 64, 128};
+    auto cl = l0_.begin_record();
+    l0_.h2d(d_tok_ids_,   h_graph_tok_, (size_t)M * sizeof(int));
+    l0_.h2d(d_positions_, h_graph_pos_, (size_t)M * sizeof(int));
+    enqueue_step_body(M, ns_sl[bucket], ns_fl[bucket], true, d_logits_, false);
+    l0_.d2h(h_graph_out_, d_out_tok_, (size_t)M * sizeof(int));
+    l0_.end_record(cl);
+    graph_verify_[M][bucket] = cl;
+    return cl;
+}
+
+void Gemma4Engine::read_topk_logits(int rows, int K, float* out_val, int* out_idx) {
+    if (rows < 1 || rows > max_decode_batch_ || K < 1 || K > 64) {
+        throw std::runtime_error("Gemma4 read_topk_logits invalid rows/K");
+    }
+    if (cfg_.vocab_size > 128 * 256 * 12) {
+        throw std::runtime_error("GPU top-K supports vocab_size <= 393216 (got " + std::to_string(cfg_.vocab_size) + ")");
+    }
+    const int num_wg = 128;
+    l0_.launch(k_topk_s1_, (uint32_t)num_wg, (uint32_t)rows, 1, 256, 1, 1,
+               d_logits_, d_topk_part_val_, d_topk_part_idx_, cfg_.vocab_size, K, num_wg);
+    int n_cand = num_wg * K;
+    l0_.launch(k_topk_s2_, 1, (uint32_t)rows, 1, 256, 1, 1,
+               d_topk_part_val_, d_topk_part_idx_, d_topk_val_, d_topk_idx_,
+               n_cand, K, cfg_.vocab_size);
+    l0_.d2h(out_val, d_topk_val_, (size_t)rows * K * sizeof(float));
+    l0_.d2h(out_idx, d_topk_idx_, (size_t)rows * K * sizeof(int));
+    l0_.sync();
 }
 
 } // namespace xe2

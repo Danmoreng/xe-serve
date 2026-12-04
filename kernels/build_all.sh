@@ -19,16 +19,27 @@ outdir = root / "build"
 TARGETS = [
     ("xe2_ops", "xe2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     30, True, None),
+     34, True, None),
     ("inkling2_ops", "inkling2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      41, True, None),
     ("qwen3_gdn", "qwen3_gdn.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     7, True, None),
+     8, True, None),
+    ("qwen3_dflash2", "qwen3_dflash2.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
+     11, True, None),
     ("inkling2_dspark", "inkling2_dspark.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     14, True, None),
+     15, True, None),
+    ("xebit3_kernels", "xebit3_kernels.cl",
+     "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
+     8, True, None),
+    ("xebit3_kernels_decode128", "xebit3_kernels.cl",
+     "-cl-std=CL3.0 -cl-mad-enable",
+     8, False, (
+         "xebit3_decode_fused", "xebit3_dpas_m8", "xebit3_dpas_m16", "xebit3_dpas_m32", "xebit3_dpas_m64",
+     )),
     ("hf_int4_kernels", "hf_int4_kernels.cl",
      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
      71, True, None),
@@ -105,5 +116,5 @@ for stem, cl_file, opts, expected_n, check_all, dec_prefixes in TARGETS:
     spv_kb = (root / (stem + ".spv")).stat().st_size // 1024
     print(f"  [SPV ] {stem}.spv ({spv_kb} KiB)")
 
-print("\nALL 6 MODULES BUILT & DISPATCHED-KERNEL 0-SPILL VERIFIED FOR bmg_g21 + bmg_g31 + SPIR-V!")
+print("\nALL 9 KERNEL ARTIFACTS BUILT & DISPATCHED-KERNEL 0-SPILL VERIFIED FOR bmg_g21 + bmg_g31 + SPIR-V!")
 INNER_PY

@@ -97,6 +97,56 @@ kernel void qwen3_add_rmsnorm_1pw_bf16(
     }
 }
 
+
+// 2b. Fused residual add + (1+w) RMSNorm + DFlash-2 aux hidden tap write (ADR-007 B1)
+//     Writes post-residual hidden (bf16(hr[i] + dr[i])) into aux_taps[m * num_taps * H + tap_idx * H + i].
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void qwen3_add_rmsnorm_1pw_tap_bf16(
+    global ushort*       restrict hidden,
+    global const ushort* restrict delta,
+    global const ushort* restrict w,
+    global ushort*       restrict norm_out,
+    global ushort*       restrict aux_taps,
+    const int H,
+    const int tap_idx,
+    const int num_taps,
+    const float eps
+) {
+    int m = (int)get_group_id(0);
+    int lid = (int)get_local_id(0);
+    int sg = lid >> 4;
+    int lane = lid & 15;
+    local float sg_sums[16];
+
+    global ushort* hr = hidden + (long)m * H;
+    global const ushort* dr = delta + (long)m * H;
+    global ushort* orow = norm_out + (long)m * H;
+    global ushort* trow = aux_taps + ((long)m * num_taps + tap_idx) * H;
+
+    float sum_sq = 0.0f;
+    for (int i = lid; i < H; i += 256) {
+        ushort hb = f32_to_bf16(bf16_to_f32(hr[i]) + bf16_to_f32(dr[i]));
+        hr[i] = hb;
+        trow[i] = hb;
+        float v = bf16_to_f32(hb);
+        sum_sq = fma(v, v, sum_sq);
+    }
+    sum_sq = sub_group_reduce_add(sum_sq);
+    if (lane == 0) sg_sums[sg] = sum_sq;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg == 0) {
+        float t = sub_group_reduce_add(sg_sums[lane]);
+        if (lane == 0) sg_sums[0] = rsqrt(t / (float)H + eps);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float inv_rms = sg_sums[0];
+
+    for (int i = lid; i < H; i += 256) {
+        float scale = 1.0f + bf16_to_f32(w[i]);
+        orow[i] = f32_to_bf16(bf16_to_f32(hr[i]) * inv_rms * scale);
+    }
+}
+
 // 3. Causal depthwise conv1d (kernel=4, no bias) + SiLU, safe for arbitrary M & rollback!
 //    Reads raw_in[m * in_stride + c], uses ONLY pre-batch history (pos0-3..pos0-1) from conv_ring[16, C].
 //    If save_raw != 0: writes raw_save[m * C + c] = raw_in[m * in_stride + c] (for speculative commit).
@@ -107,10 +157,13 @@ kernel void qwen3_gdn_conv_silu_bf16(
     global ushort*       restrict conv_ring, // [16, C] BF16
     global ushort*       restrict qkv_conv,  // [M, C] BF16
     global ushort*       restrict raw_save,  // [M, C] BF16 or dummy
+    global ushort*       restrict ab_save,   // [M, ab_dim] BF16 or dummy (copied when save_raw && ab_dim > 0)
     global const int*    restrict positions, // [M] (contiguous from pos0)
     const int M,
     const int C,
     const int in_stride,
+    const int ab_offset,
+    const int ab_dim,
     const int commit_ring,
     const int save_raw
 ) {
@@ -132,6 +185,9 @@ kernel void qwen3_gdn_conv_silu_bf16(
         ushort cur_b = raw_in[(long)m * in_stride + c];
         if (save_raw) {
             raw_save[(long)m * C + c] = cur_b;
+            if (c < ab_dim) {
+                ab_save[(long)m * ab_dim + c] = raw_in[(long)m * in_stride + ab_offset + c];
+            }
         }
         float cur = bf16_to_f32(cur_b);
         float acc = w0 * p3;
@@ -164,6 +220,7 @@ kernel void qwen3_gdn_step_f32(
     const int M,
     const int Hk,
     const int Hv,
+    const int ab_stride,
     const int commit_state,
     const int write_out
 ) {
@@ -213,8 +270,8 @@ kernel void qwen3_gdn_step_f32(
         qv *= (rsqrt(q_sq + 1e-6f) * q_scale);
         kv *= rsqrt(k_sq + 1e-6f);
 
-        float a_val = bf16_to_f32(ab_in[(long)t * (2 * Hv) + hv]);
-        float b_val = bf16_to_f32(ab_in[(long)t * (2 * Hv) + Hv + hv]);
+        float a_val = bf16_to_f32(ab_in[(long)t * ab_stride + hv]);
+        float b_val = bf16_to_f32(ab_in[(long)t * ab_stride + Hv + hv]);
         float x_a   = a_val + dt_b;
         float sp    = (x_a <= 20.0f) ? log(1.0f + exp(x_a)) : x_a;
         float decay = exp(-a_exp * sp);
@@ -250,6 +307,7 @@ kernel void qwen3_gdn_norm_gate_bf16(
     global const ushort* restrict norm_w,    // [128] BF16 (plain w!)
     global ushort*       restrict y_out,     // [M, Hv * 128]
     const int C_qkv,
+    const int z_stride,
     const int Hv,
     const float eps
 ) {
@@ -261,7 +319,7 @@ kernel void qwen3_gdn_norm_gate_bf16(
     local float sg_sq[8];
 
     long o_off = (long)m * (Hv * 128) + hv * 128 + lid;
-    long z_off = (long)m * (C_qkv + Hv * 128) + C_qkv + hv * 128 + lid;
+    long z_off = (long)m * z_stride + C_qkv + hv * 128 + lid;
 
     float ov = bf16_to_f32(o_in[o_off]);
     float zv = bf16_to_f32(qkvz_in[z_off]);
