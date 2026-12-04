@@ -2515,7 +2515,7 @@ static int run_qwen4_any(EngineT& engine, xe2::Qwen4DFlash2Drafter* dflash, int 
 
 static void print_usage() {
     std::fprintf(stderr,
-        "xe-serve 0.3.3 — Native Intel Xe2 Level-Zero Inference Engine\n\n"
+        "xe-serve 0.3.4 — Native Intel Xe2 Level-Zero Inference Engine\n\n"
         "Usage:\n"
         "  xe-serve --list-devices\n"
         "  xe-serve [serve] --model <dir> [--serve] [--host 127.0.0.1] [--port 8000] [--served-model-name <id>]\n"
@@ -2608,7 +2608,7 @@ static int run_main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--help" || a == "-h") { print_usage(); return 0; }
-        else if (a == "--version" || a == "-V") { std::printf("xe-serve 0.3.3\n"); return 0; }
+        else if (a == "--version" || a == "-V") { std::printf("xe-serve 0.3.4\n"); return 0; }
         else if (a == "--list-devices") { xe2::L0Runtime::list_devices(); return 0; }
         else if (a == "--cors-origin") cors_origin = next_val(a, i);
         else if (a == "serve" && i == 1) serve_mode = true;

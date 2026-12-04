@@ -59,8 +59,8 @@ struct Qwen4Config {
 
     // MTP
     bool has_mtp = false;
-    bool mtp_grouped_2048 = true; // locked by Phase 0 probe
-    int  mtp_pos_shift = 1;        // locked by Phase 0 probe
+    bool mtp_grouped_2048 = false; // vLLM qwen4_exp single 4*H RMSNorm (+4-5.6 pp MTP acceptance)
+    int  mtp_pos_shift = 0;        // vLLM qwen4_exp unshifted RoPE position
 
     uint64_t had_seed = 101;
     std::vector<bool> is_linear;

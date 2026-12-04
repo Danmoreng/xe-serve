@@ -79,7 +79,8 @@ Qwen4DFlash2Drafter::Qwen4DFlash2Drafter(Qwen4Engine& target, const std::string&
     }
 
     // Draft head: XeBit4 shadow head when the target ships one (no TP exchange), else rank 0's target head.
-    if (target_.has_shadow_lm_head_ && std::getenv("XE_DFLASH_FULL_HEAD") == nullptr) {
+    const char* sh_env = std::getenv("XE_DFLASH_SHADOW_HEAD");
+    if (target_.has_shadow_lm_head_ && sh_env && std::string(sh_env) == "1") {
         head_ = Head::Shadow;
         head_v_ = target_.lm_head_draft_.N;
     } else {

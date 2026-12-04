@@ -1484,14 +1484,14 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
                d_q_, d_gate_, lw.k_cache, lw.v_cache, Hq, Hkv, cfg_.rms_norm_eps);
 
     // 2. Always maintain QSA Indexer compressed keys (even when pos < 2051!)
+    // Pool first: k_idx_pool_ reads prior-chunk boundary keys from idx_raw_k_ring before k_idx_qk_prep_ overwrites it.
     launch_bf16_linear(x, lw.idx_qk_w, d_idx_qk_, M, 640, H);
-    l0_.launch(k_idx_qk_prep_, 5u, (uint32_t)M, 1, 64, 1, 1,
-               d_idx_qk_, d_positions_, d_inv_freq_, lw.idx_q_ln, d_idx_q_, lw.idx_raw_k_ring, M, cfg_.rms_norm_eps);
-
     uint32_t pool_wgs = (uint32_t)((M + 3) / 4);
     l0_.launch(k_idx_pool_, pool_wgs, 1, 1, 64, 1, 1,
                d_idx_qk_, lw.idx_raw_k_ring, d_inv_freq_, lw.idx_k_ln, lw.idx_k_pool,
                d_positions_, M, cfg_.rms_norm_eps);
+    l0_.launch(k_idx_qk_prep_, 5u, (uint32_t)M, 1, 64, 1, 1,
+               d_idx_qk_, d_positions_, d_inv_freq_, lw.idx_q_ln, d_idx_q_, lw.idx_raw_k_ring, M, cfg_.rms_norm_eps);
 
     // 3. Attention: exact dense shortcut for pos_max < 2051, exact QSA sparse beyond!
     if (!use_sparse) {
@@ -2920,11 +2920,11 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
                 l0_.launch(k_qkv_gate_rope_, (uint32_t)(Hq + Hkv), 1u, 1, 128, 1, 1,
                            qkvg_m, pos_m, d_inv_freq_, lw.q_norm, lw.k_norm,
                            q_m, g_m, sl.k_cache[l], sl.v_cache[l], Hq, Hkv, cfg_.rms_norm_eps);
-                l0_.launch(k_idx_qk_prep_, 5u, 1u, 1, 64, 1, 1,
-                           iqk_m, pos_m, d_inv_freq_, lw.idx_q_ln, iq_m, sl.idx_raw_k_ring[l], 1, cfg_.rms_norm_eps);
                 l0_.launch(k_idx_pool_, 1u, 1u, 1, 64, 1, 1,
                            iqk_m, sl.idx_raw_k_ring[l], d_inv_freq_, lw.idx_k_ln, sl.idx_k_pool[l],
                            pos_m, 1, cfg_.rms_norm_eps);
+                l0_.launch(k_idx_qk_prep_, 5u, 1u, 1, 64, 1, 1,
+                           iqk_m, pos_m, d_inv_freq_, lw.idx_q_ln, iq_m, sl.idx_raw_k_ring[l], 1, cfg_.rms_norm_eps);
 
                 if (!use_sparse) {
                     l0_.launch(k_attn_dec_s1_, (uint32_t)num_splits, (uint32_t)Hkv, 1u,
