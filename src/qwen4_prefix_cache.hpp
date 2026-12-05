@@ -127,12 +127,16 @@ public:
     }
 
     Q4PrefixCache(bool enabled = true, int64_t budget_mb = -1) : enabled_(enabled) {
-        if (!enabled_) {
-            max_bytes_ = 0;
-        } else if (budget_mb < 0) {
-            max_bytes_ = auto_budget_bytes();
-        } else {
-            max_bytes_ = (size_t)budget_mb << 20;
+        if (!enabled_ || budget_mb == 0) return;
+        max_bytes_ = auto_budget_bytes();
+        if (budget_mb > 0) {
+            const size_t requested_bytes = (size_t)budget_mb << 20;
+            if (requested_bytes > max_bytes_) {
+                std::fprintf(stderr, "[prefix-cache] Clamping --prefix-cache-mb %lld to %zu MiB for available RAM\n",
+                             (long long)budget_mb, max_bytes_ >> 20);
+            } else {
+                max_bytes_ = requested_bytes;
+            }
         }
     }
 

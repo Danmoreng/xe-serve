@@ -1800,7 +1800,8 @@ private:
                         sl.has_dflash = false;
                         sl.valid = true;
                         sl.last_used_tick = ++slot_tick_;
-                        if (prefix_cache_ && prefix_cache_->should_save(n_prompt, j->cached_tokens)) {
+                        if (prefix_cache_ && prefix_cache_->should_save(n_prompt, j->cached_tokens) &&
+                            engine_.prefix_snapshot_bytes(n_prompt, j->mtp_ready) <= prefix_cache_->max_bytes()) {
                             try {
                                 prefix_cache_->put(engine_.capture_prefix_entry(j->req.prompt_ids, j->mtp_ready));
                             } catch (...) {}
@@ -2173,7 +2174,8 @@ static int run_qwen4_session(EngineT& engine,
         live_state->has_dflash = false;
         live_state->valid = true;
     }
-    if (pc_on && prefix_cache->should_save(n_prompt, cached_tokens)) {
+    if (pc_on && prefix_cache->should_save(n_prompt, cached_tokens) &&
+        engine.prefix_snapshot_bytes(n_prompt, use_mtp) <= prefix_cache->max_bytes()) {
         try {
             prefix_cache->put(engine.capture_prefix_entry(prompt, use_mtp));
         } catch (...) {}
@@ -2571,7 +2573,8 @@ static int run_qwen4_dflash2_session(EngineT& engine,
         live_state->has_dflash = true;
         live_state->valid = true;
     }
-    if (pc_on && prefix_cache->should_save(n_prompt, cached_tokens)) {
+    if (pc_on && prefix_cache->should_save(n_prompt, cached_tokens) &&
+        engine.prefix_snapshot_bytes(n_prompt, false) + df.kv_snapshot_bytes() <= prefix_cache->max_bytes()) {
         try {
             auto entry = engine.capture_prefix_entry(prompt, false);
             entry->has_dflash = true;

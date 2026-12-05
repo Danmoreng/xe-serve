@@ -64,6 +64,7 @@ public:
     bool async_commit() const { return async_commit_; } // XE_ASYNC_COMMIT (default 1; =0 disables): single-sync deferred commit + ingest + propose pipeline.
 
     void reset_state();
+    size_t kv_snapshot_bytes() const;
     void capture_kv_snapshot(std::vector<std::vector<uint8_t>>& k_out,
                              std::vector<std::vector<uint8_t>>& v_out);
     void restore_kv_snapshot(const std::vector<std::vector<uint8_t>>& k_in,
@@ -85,6 +86,8 @@ public:
                  int* draft_out, int* q_ids_out, float* q_probs_out, float* conf_out = nullptr);
 
 private:
+    size_t kv_ring_bytes() const;
+
     // CompactInt8: an INT8 head over a token subset. Rows [0, static_n_) hold fixed ids (the first ids, or a
     // --dflash-vocab-map prefix); rows [static_n_, head_v_) are a ring of the ids seen last (prompt and anchors)
     // outside the fixed rows, least recently seen evicted first. Every row is a bit copy of the target INT8 head

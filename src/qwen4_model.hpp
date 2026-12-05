@@ -558,6 +558,8 @@ public:
     void reset_tp_sync_state();
 
     void reset_state();
+    size_t rank_snapshot_bytes(int len, bool include_mtp) const;
+    size_t prefix_snapshot_bytes(int len, bool include_mtp) const;
     Q4RankSnapshot capture_rank_snapshot(int len, bool include_mtp);
     void restore_rank_snapshot(const Q4RankSnapshot& snap, const std::vector<int32_t>& tokens);
     std::shared_ptr<Q4PrefixEntry> capture_prefix_entry(const std::vector<int32_t>& tokens, bool include_mtp);
@@ -694,6 +696,7 @@ public:
     void set_use_graph_replay(bool v);
     void check_tp_errors();
     void reset_state();
+    size_t prefix_snapshot_bytes(int len, bool include_mtp) const;
     std::shared_ptr<Q4PrefixEntry> capture_prefix_entry(const std::vector<int32_t>& tokens, bool include_mtp);
     void restore_prefix_entry(const Q4PrefixEntry& entry);
     void init_slot_pool(int max_slots);

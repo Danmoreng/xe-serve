@@ -1391,6 +1391,42 @@ void Qwen4Engine::reset_state() {
     imm_dirty_ = false;
 }
 
+namespace {
+
+struct RankSnapshotSizes {
+    static constexpr size_t ple = 32ULL * 8192 * 2;
+    static constexpr size_t idx_ring = 64ULL * 128 * 2;
+    const size_t state, conv, kv, idx_pool, mtp_kv;
+    const bool has_mtp;
+
+    RankSnapshotSizes(const Qwen4Engine& engine, int len, bool include_mtp)
+        : state((size_t)engine.gdn_hv_local_ * 128 * 128 * 4),
+          conv(16ULL * (2 * engine.gdn_hk_local_ + engine.gdn_hv_local_) * 128 * 2),
+          kv((size_t)len * engine.qsa_hkv_local_ * 256 * 2),
+          idx_pool(((size_t)len + 3) / 4 * 128 * 2),
+          mtp_kv((size_t)len * engine.cfg_.num_kv_heads * 256 * 2),
+          has_mtp(include_mtp && engine.cfg_.has_mtp && engine.tp_rank_ == 0) {}
+};
+
+} // namespace
+
+size_t Qwen4Engine::rank_snapshot_bytes(int len, bool include_mtp) const {
+    const RankSnapshotSizes sizes(*this, len, include_mtp);
+    size_t bytes = 0;
+    bool has_ple = false;
+    for (const auto& layer : layers_) {
+        has_ple |= layer.has_ple;
+        bytes += layer.is_linear ? sizes.state + sizes.conv : 2 * sizes.kv + sizes.idx_ring + sizes.idx_pool;
+    }
+    if (has_ple) bytes += sizes.ple;
+    if (sizes.has_mtp) bytes += 2 * sizes.mtp_kv + sizes.idx_ring + sizes.idx_pool;
+    return bytes;
+}
+
+size_t Qwen4Engine::prefix_snapshot_bytes(int len, bool include_mtp) const {
+    return (size_t)len * sizeof(int32_t) + rank_snapshot_bytes(len, include_mtp);
+}
+
 Q4RankSnapshot Qwen4Engine::capture_rank_snapshot(int len, bool include_mtp) {
     if (len <= 0 || len > max_seq_) {
         throw std::runtime_error("capture_rank_snapshot: len out of range");
@@ -1399,9 +1435,10 @@ Q4RankSnapshot Qwen4Engine::capture_rank_snapshot(int len, bool include_mtp) {
     l0_.sync();
     imm_dirty_ = false;
 
+    const RankSnapshotSizes sizes(*this, len, include_mtp);
     Q4RankSnapshot snap;
     snap.len = len;
-    snap.has_mtp = (include_mtp && cfg_.has_mtp && tp_rank_ == 0);
+    snap.has_mtp = sizes.has_mtp;
     const int n_layers = cfg_.num_layers;
     snap.S_state.resize(n_layers);
     snap.conv_ring.resize(n_layers);
@@ -1410,45 +1447,37 @@ Q4RankSnapshot Qwen4Engine::capture_rank_snapshot(int len, bool include_mtp) {
     snap.idx_raw_k_ring.resize(n_layers);
     snap.idx_k_pool.resize(n_layers);
 
-    const size_t gdn_c_qkv = (size_t)(2 * gdn_hk_local_ + gdn_hv_local_) * 128;
-    const size_t s_bytes = (size_t)gdn_hv_local_ * 128 * 128 * 4;
-    const size_t conv_bytes = 16ULL * gdn_c_qkv * 2;
-    const size_t kv_bytes = (size_t)len * (size_t)qsa_hkv_local_ * 256ULL * 2ULL;
-    const size_t kpool_blocks = (size_t)((len + 3) / 4);
-    const size_t kpool_bytes = kpool_blocks * 128ULL * 2ULL;
-
     for (int l = 0; l < n_layers; ++l) {
         const auto& lw = layers_[l];
         if (lw.has_ple) {
-            snap.ple_conv_ring.resize(32ULL * 8192 * 2);
+            snap.ple_conv_ring.resize(sizes.ple);
             l0_.d2h(snap.ple_conv_ring.data(), lw.ple_conv_ring, snap.ple_conv_ring.size());
         }
         if (lw.is_linear) {
-            snap.S_state[l].resize(s_bytes);
-            snap.conv_ring[l].resize(conv_bytes);
-            l0_.d2h(snap.S_state[l].data(), lw.S_state, s_bytes);
-            l0_.d2h(snap.conv_ring[l].data(), lw.conv_ring, conv_bytes);
+            snap.S_state[l].resize(sizes.state);
+            snap.conv_ring[l].resize(sizes.conv);
+            l0_.d2h(snap.S_state[l].data(), lw.S_state, sizes.state);
+            l0_.d2h(snap.conv_ring[l].data(), lw.conv_ring, sizes.conv);
         } else {
-            snap.k_cache[l].resize(kv_bytes);
-            snap.v_cache[l].resize(kv_bytes);
-            snap.idx_raw_k_ring[l].resize(64ULL * 128 * 2);
-            snap.idx_k_pool[l].resize(kpool_bytes);
-            l0_.d2h(snap.k_cache[l].data(), lw.k_cache, kv_bytes);
-            l0_.d2h(snap.v_cache[l].data(), lw.v_cache, kv_bytes);
-            l0_.d2h(snap.idx_raw_k_ring[l].data(), lw.idx_raw_k_ring, snap.idx_raw_k_ring[l].size());
-            if (kpool_bytes > 0) l0_.d2h(snap.idx_k_pool[l].data(), lw.idx_k_pool, kpool_bytes);
+            snap.k_cache[l].resize(sizes.kv);
+            snap.v_cache[l].resize(sizes.kv);
+            snap.idx_raw_k_ring[l].resize(sizes.idx_ring);
+            snap.idx_k_pool[l].resize(sizes.idx_pool);
+            l0_.d2h(snap.k_cache[l].data(), lw.k_cache, sizes.kv);
+            l0_.d2h(snap.v_cache[l].data(), lw.v_cache, sizes.kv);
+            l0_.d2h(snap.idx_raw_k_ring[l].data(), lw.idx_raw_k_ring, sizes.idx_ring);
+            l0_.d2h(snap.idx_k_pool[l].data(), lw.idx_k_pool, sizes.idx_pool);
         }
     }
     if (snap.has_mtp) {
-        const size_t mtp_kv_bytes = (size_t)len * (size_t)cfg_.num_kv_heads * 256ULL * 2ULL;
-        snap.mtp_k_cache.resize(mtp_kv_bytes);
-        snap.mtp_v_cache.resize(mtp_kv_bytes);
-        snap.mtp_idx_raw_k_ring.resize(64ULL * 128 * 2);
-        snap.mtp_idx_k_pool.resize(kpool_bytes);
-        l0_.d2h(snap.mtp_k_cache.data(), mtp_layer_.k_cache, mtp_kv_bytes);
-        l0_.d2h(snap.mtp_v_cache.data(), mtp_layer_.v_cache, mtp_kv_bytes);
-        l0_.d2h(snap.mtp_idx_raw_k_ring.data(), mtp_layer_.idx_raw_k_ring, snap.mtp_idx_raw_k_ring.size());
-        if (kpool_bytes > 0) l0_.d2h(snap.mtp_idx_k_pool.data(), mtp_layer_.idx_k_pool, kpool_bytes);
+        snap.mtp_k_cache.resize(sizes.mtp_kv);
+        snap.mtp_v_cache.resize(sizes.mtp_kv);
+        snap.mtp_idx_raw_k_ring.resize(sizes.idx_ring);
+        snap.mtp_idx_k_pool.resize(sizes.idx_pool);
+        l0_.d2h(snap.mtp_k_cache.data(), mtp_layer_.k_cache, sizes.mtp_kv);
+        l0_.d2h(snap.mtp_v_cache.data(), mtp_layer_.v_cache, sizes.mtp_kv);
+        l0_.d2h(snap.mtp_idx_raw_k_ring.data(), mtp_layer_.idx_raw_k_ring, sizes.idx_ring);
+        l0_.d2h(snap.mtp_idx_k_pool.data(), mtp_layer_.idx_k_pool, sizes.idx_pool);
     }
     l0_.sync();
     return snap;
@@ -2957,6 +2986,12 @@ void Qwen4TPGroup::check_tp_errors() {
 
 void Qwen4TPGroup::reset_state() {
     for (auto& rk : ranks_) rk->reset_state();
+}
+
+size_t Qwen4TPGroup::prefix_snapshot_bytes(int len, bool include_mtp) const {
+    size_t bytes = (size_t)len * sizeof(int32_t);
+    for (const auto& rank : ranks_) bytes += rank->rank_snapshot_bytes(len, include_mtp);
+    return bytes;
 }
 
 std::shared_ptr<Q4PrefixEntry> Qwen4TPGroup::capture_prefix_entry(const std::vector<int32_t>& tokens, bool include_mtp) {

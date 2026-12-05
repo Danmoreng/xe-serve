@@ -663,11 +663,19 @@ void Qwen4DFlash2Drafter::alloc_scratch() {
     for (size_t r = 1; r < B; ++r) std::memcpy(h_blk_emb_ + r * H, mask_row, H * 2);
 }
 
+size_t Qwen4DFlash2Drafter::kv_ring_bytes() const {
+    return (size_t)ring_cap_ * cfg_.num_kv_heads * cfg_.head_dim * 2;
+}
+
+size_t Qwen4DFlash2Drafter::kv_snapshot_bytes() const {
+    return 2 * layers_.size() * kv_ring_bytes();
+}
+
 void Qwen4DFlash2Drafter::capture_kv_snapshot(std::vector<std::vector<uint8_t>>& k_out,
                                               std::vector<std::vector<uint8_t>>& v_out) {
     l0_.drain_deferred();
     l0_.sync();
-    const size_t kv_bytes = (size_t)ring_cap_ * (size_t)cfg_.num_kv_heads * (size_t)cfg_.head_dim * 2ULL;
+    const size_t kv_bytes = kv_ring_bytes();
     k_out.resize(layers_.size());
     v_out.resize(layers_.size());
     for (size_t l = 0; l < layers_.size(); ++l) {
