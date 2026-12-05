@@ -18,6 +18,7 @@
 #include "qwen4_dflash2.hpp"
 #include "sampler.hpp"
 #include "checkpoint_inspect.hpp"
+#include <optional>
 #include "tokenizer.hpp"
 
 #include <algorithm>
@@ -169,13 +170,14 @@ struct SessionIO {
     bool should_abort() const { return abort_probe && abort_probe(); }
 };
 
-static void emit_token_if_cb(const SessionIO& io, int tid, bool& hit_eos, bool is_eos_tok, bool stop_on_eos) {
+static void emit_token_if_cb(const SessionIO& io, int tid, bool& hit_eos, bool is_eos_tok, bool stop_on_eos,
+                            const xe2::TokenLogprobInfo* logprobs = nullptr) {
     if (stop_on_eos && is_eos_tok) {
         hit_eos = true;
         return;
     }
     if (io.on_token) {
-        if (!io.on_token(tid)) hit_eos = true;
+        if (!io.on_token(tid, logprobs)) hit_eos = true;
     }
 }
 
@@ -185,6 +187,7 @@ static void fill_stats(const SessionIO& io, int n_prompt, int n_gen,
     if (!io.stats) return;
     io.stats->prompt_tokens = n_prompt;
     io.stats->cached_tokens = cached_tokens;
+    io.stats->prefill_tokens = n_prompt - cached_tokens;
     io.stats->completion_tokens = n_gen;
     io.stats->prefill_ms = prefill_ms;
     io.stats->decode_ms = dec_ms;
@@ -196,10 +199,11 @@ static void fill_stats(const SessionIO& io, int n_prompt, int n_gen,
 // Top of every prefill loop: a client that left (or a server that is stopping) must not keep the
 // engine for the rest of a dead prefill. Returns true when the session should end here.
 static bool prefill_aborted(const SessionIO& io, int pos, int n_prompt,
-                            std::chrono::steady_clock::time_point t_pre0) {
+                            std::chrono::steady_clock::time_point t_pre0, int cached_tokens = 0) {
     if (!io.should_abort()) return false;
     double prefill_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pre0).count();
-    fill_stats(io, n_prompt, 0, prefill_ms, 0.0, true, 0, 0);
+    fill_stats(io, n_prompt, 0, prefill_ms, 0.0, true, 0, 0, cached_tokens);
+    if (io.stats) io.stats->prefill_tokens = pos - cached_tokens;
     if (!io.quiet) std::printf("[prefill] aborted after %d/%d tokens (client gone)\n", pos, n_prompt);
     return true;
 }
@@ -216,7 +220,7 @@ static int run_gemma4_session(xe2::Gemma4Engine& engine,
                               const SessionIO& io = {}) {
     auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
     const int vocab_size = engine.cfg_.vocab_size;
-    if (io.structured) suffix_k = 0;
+    if (io.structured || sp.reports_logprobs()) suffix_k = 0;
     const bool do_sample = (sp.needs_cpu_selection() || io.structured != nullptr);
     xe2::Sampler sampler(sp, prompt);
 
@@ -277,7 +281,7 @@ static int run_gemma4_session(xe2::Gemma4Engine& engine,
     int total_drafted = 0;
     int total_accepted = 0;
     bool hit_eos = false;
-    emit_token_if_cb(io, first_tok, hit_eos, is_eos(first_tok), stop_on_eos);
+    emit_token_if_cb(io, first_tok, hit_eos, is_eos(first_tok), stop_on_eos, sampler.logprobs(sp));
 
     auto t_dec0 = std::chrono::steady_clock::now();
     while (!hit_eos && (int)gen.size() < max_tokens && pos < engine.max_seq_) {
@@ -376,7 +380,7 @@ static int run_gemma4_session(xe2::Gemma4Engine& engine,
             gen.push_back(next_tok);
             drafter.ingest(&next_tok, 1);
             cur_tok = next_tok;
-            emit_token_if_cb(io, next_tok, hit_eos, is_eos(next_tok), stop_on_eos);
+            emit_token_if_cb(io, next_tok, hit_eos, is_eos(next_tok), stop_on_eos, sampler.logprobs(sp));
         }
     }
     auto t_dec1 = std::chrono::steady_clock::now();
@@ -416,7 +420,7 @@ static int run_llama_session(xe2::LlamaDenseEngine& engine,
                              const SessionIO& io = {}) {
     auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
     const int vocab_size = engine.cfg_.vocab_size;
-    if (io.structured) suffix_k = 0;
+    if (io.structured || sp.reports_logprobs()) suffix_k = 0;
     const bool do_sample = (sp.needs_cpu_selection() || io.structured != nullptr);
     xe2::Sampler sampler(sp, prompt);
 
@@ -476,7 +480,7 @@ static int run_llama_session(xe2::LlamaDenseEngine& engine,
     int total_drafted = 0;
     int total_accepted = 0;
     bool hit_eos = false;
-    emit_token_if_cb(io, first_tok, hit_eos, is_eos(first_tok), stop_on_eos);
+    emit_token_if_cb(io, first_tok, hit_eos, is_eos(first_tok), stop_on_eos, sampler.logprobs(sp));
 
     auto t_dec0 = std::chrono::steady_clock::now();
     while (!hit_eos && (int)gen.size() < max_tokens && pos < engine.max_seq_) {
@@ -575,7 +579,7 @@ static int run_llama_session(xe2::LlamaDenseEngine& engine,
             gen.push_back(next_tok);
             drafter.ingest(&next_tok, 1);
             cur_tok = next_tok;
-            emit_token_if_cb(io, next_tok, hit_eos, is_eos(next_tok), stop_on_eos);
+            emit_token_if_cb(io, next_tok, hit_eos, is_eos(next_tok), stop_on_eos, sampler.logprobs(sp));
         }
     }
     auto t_dec1 = std::chrono::steady_clock::now();
@@ -616,7 +620,7 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
     engine.reset_state();
     auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
     const int vocab_size = engine.cfg_.vocab_size;
-    if (io.structured) suffix_k = 0;
+    if (io.structured || sp.reports_logprobs()) suffix_k = 0;
     const bool do_sample = (sp.needs_cpu_selection() || io.structured != nullptr);
     xe2::Sampler sampler(sp, prompt);
 
@@ -677,7 +681,7 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
     int total_drafted = 0;
     int total_accepted = 0;
     bool hit_eos = false;
-    emit_token_if_cb(io, first_tok, hit_eos, is_eos(first_tok), stop_on_eos);
+    emit_token_if_cb(io, first_tok, hit_eos, is_eos(first_tok), stop_on_eos, sampler.logprobs(sp));
 
     auto t_dec0 = std::chrono::steady_clock::now();
     while (!hit_eos && (int)gen.size() < max_tokens && pos < engine.max_seq_) {
@@ -778,7 +782,7 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
             gen.push_back(next_tok);
             drafter.ingest(&next_tok, 1);
             cur_tok = next_tok;
-            emit_token_if_cb(io, next_tok, hit_eos, is_eos(next_tok), stop_on_eos);
+            emit_token_if_cb(io, next_tok, hit_eos, is_eos(next_tok), stop_on_eos, sampler.logprobs(sp));
         }
     }
     auto t_dec1 = std::chrono::steady_clock::now();
@@ -1072,7 +1076,7 @@ static int run_inkling2_session(xe2::Inkling2Engine& engine,
     engine.reset_state();
     auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
     const int vocab_size = engine.cfg_.unpadded_vocab_size;
-    if (io.structured) suffix_k = 0;
+    if (io.structured || sp.reports_logprobs()) suffix_k = 0;
     const bool do_sample = (sp.needs_cpu_selection() || io.structured != nullptr);
     xe2::Sampler sampler(sp, prompt);
 
@@ -1131,7 +1135,7 @@ static int run_inkling2_session(xe2::Inkling2Engine& engine,
     int total_drafted = 0;
     int total_accepted = 0;
     bool hit_eos = false;
-    emit_token_if_cb(io, first_tok, hit_eos, is_eos(first_tok), stop_on_eos);
+    emit_token_if_cb(io, first_tok, hit_eos, is_eos(first_tok), stop_on_eos, sampler.logprobs(sp));
 
     auto t_dec0 = std::chrono::steady_clock::now();
     while (!hit_eos && (int)gen.size() < max_tokens && pos < engine.max_seq_) {
@@ -1203,7 +1207,7 @@ static int run_inkling2_session(xe2::Inkling2Engine& engine,
             gen.push_back(next_tok);
             drafter.ingest(&next_tok, 1);
             cur_tok = next_tok;
-            emit_token_if_cb(io, next_tok, hit_eos, is_eos(next_tok), stop_on_eos);
+            emit_token_if_cb(io, next_tok, hit_eos, is_eos(next_tok), stop_on_eos, sampler.logprobs(sp));
         }
     }
     auto t_dec1 = std::chrono::steady_clock::now();
@@ -1608,9 +1612,12 @@ public:
         int slot_id = -1;
         int prefill_pos = 0;
         int cached_tokens = 0;
+        PrefixCacheResult prefix_result = PrefixCacheResult::Disabled;
         int cur_pos = 0;
         int cur_tok = 0;
         int completion_tokens = 0;
+        int spec_drafted = 0;
+        int spec_accepted = 0;
         bool prefilling = true;
         bool finished = false;
         bool mtp_ready = false;
@@ -1625,7 +1632,11 @@ public:
         // P1-9: Decoupled per-job token queue so slow HTTP SSE sockets NEVER block the GPU worker thread!
         std::mutex q_mu;
         std::condition_variable q_cv;
-        std::deque<int> tok_queue;
+        struct ReportedToken {
+            int id = -1;
+            std::optional<xe2::TokenLogprobInfo> logprobs;
+        };
+        std::deque<ReportedToken> tok_queue;
         bool stream_closed = false;
         std::atomic<bool> cancelled{false};
         std::exception_ptr err;
@@ -1640,7 +1651,9 @@ public:
             if (cancelled.load(std::memory_order_relaxed)) return false;
             std::lock_guard<std::mutex> lk(q_mu);
             if (cancelled.load(std::memory_order_relaxed)) return false;
-            tok_queue.push_back(tid);
+            auto& item = tok_queue.emplace_back();
+            item.id = tid;
+            if (const auto* report = sampler.logprobs(req.sampling)) item.logprobs = *report;
             q_cv.notify_one();
             return true;
         }
@@ -1717,7 +1730,7 @@ public:
         };
         // Drain token queue on the HTTP thread so slow network writes never stall the GPU thread (P1-9)!
         while (true) {
-            int tid = -1;
+            typename Job::ReportedToken token;
             bool got_tok = false;
             {
                 std::unique_lock<std::mutex> lk(job->q_mu);
@@ -1738,7 +1751,7 @@ public:
                     continue;
                 }
                 if (!job->tok_queue.empty()) {
-                    tid = job->tok_queue.front();
+                    token = std::move(job->tok_queue.front());
                     job->tok_queue.pop_front();
                     got_tok = true;
                 } else if (job->stream_closed) {
@@ -1749,7 +1762,7 @@ public:
             if (got_tok && job->on_token) {
                 bool keep = false;
                 try {
-                    keep = job->on_token(tid);
+                    keep = job->on_token(token.id, token.logprobs ? &*token.logprobs : nullptr);
                 } catch (...) {
                     job->cancelled.store(true, std::memory_order_relaxed);
                     throw;
@@ -1785,11 +1798,17 @@ private:
         GenerateStats st;
         st.prompt_tokens = (int)j->req.prompt_ids.size();
         st.cached_tokens = j->cached_tokens;
+        st.prefill_tokens = j->prefill_pos - j->cached_tokens;
+        st.prefix_result = j->prefix_result;
         st.completion_tokens = j->completion_tokens;
-        st.prefill_ms = j->prefill_ms;
+        st.prefill_ms = j->prefilling
+                        ? std::chrono::duration<double, std::milli>(now - j->t_start).count()
+                        : j->prefill_ms;
         st.decode_ms = (j->completion_tokens > 1)
                        ? std::chrono::duration<double, std::milli>(now - j->t_dec0).count()
                        : 0.0;
+        st.spec_drafted = j->spec_drafted;
+        st.spec_accepted = j->spec_accepted;
         st.finish_reason = j->finish_reason;
         free_slots.push_back(j->slot_id);
         j->finish_with_stats(st);
@@ -1832,7 +1851,7 @@ private:
                 while (!pending_.empty() && !free_slots.empty()) {
                     auto job = pending_.front();
                     pending_.pop_front();
-                    const bool want_mtp = (!job->req.structured && active.empty() && mtp_k_ > 0 && engine_.cfg_.has_mtp);
+                    const bool want_mtp = (!job->req.structured && !job->req.sampling.reports_logprobs() && active.empty() && mtp_k_ > 0 && engine_.cfg_.has_mtp);
                     const bool has_vis = !job->req.images.empty();
                     const bool pc_on = (!has_vis && prefix_cache_ != nullptr && prefix_cache_->enabled());
 
@@ -1881,6 +1900,7 @@ private:
                             engine_.select_slot(job->slot_id);
                             job->prefill_pos = best_live_len;
                             job->cached_tokens = best_live_len;
+                            job->prefix_result = PrefixCacheResult::Live;
                             prefix_cache_->hits_live += 1;
                             prefix_cache_->saved_tokens += (uint64_t)best_live_len;
                         } else if (snap && snap_len > 0) {
@@ -1888,13 +1908,17 @@ private:
                             engine_.restore_prefix_entry(*snap);
                             job->prefill_pos = snap_len;
                             job->cached_tokens = snap_len;
+                            job->prefix_result = PrefixCacheResult::Snapshot;
                             prefix_cache_->hits_snap += 1;
                             prefix_cache_->saved_tokens += (uint64_t)snap_len;
                         } else {
                             engine_.reset_slot(job->slot_id);
                             job->prefill_pos = 0;
                             job->cached_tokens = 0;
-                            if (pc_on) prefix_cache_->misses += 1;
+                            if (pc_on) {
+                                job->prefix_result = PrefixCacheResult::Miss;
+                                prefix_cache_->misses += 1;
+                            }
                         }
                         slot_live_[(size_t)job->slot_id].invalidate();
                     } catch (...) {
@@ -1916,6 +1940,7 @@ private:
                             continue;
                         }
                     }
+                    if (job->req.on_start) job->req.on_start();
                     job->mtp_ready = want_mtp;
                     job->tier2 = xe2::Tier2CheckpointPlan::make(
                         pc_on ? prefix_cache_ : nullptr, (int)job->req.prompt_ids.size(), job->cached_tokens,
@@ -2167,6 +2192,8 @@ private:
                     }
                 }
                 engine_.commit_verify(v_toks.data(), j->cur_pos, 1 + n_acc);
+                j->spec_drafted += k_want;
+                j->spec_accepted += n_acc;
                 if (slot_live_[(size_t)j->slot_id].valid) {
                     auto& stoks = slot_live_[(size_t)j->slot_id].tokens;
                     for (int cc = 0; cc < 1 + n_acc; ++cc) stoks.push_back(v_toks[cc]);
@@ -2299,7 +2326,7 @@ static int run_qwen4_session(EngineT& engine,
                              xe2::Q4LiveSlotState* live_state = nullptr,
                              const xe2::Qwen4VisionContext* vision_ctx = nullptr,
                              int system_prefix_tokens = 0) {
-    if (io.structured) mtp_k = 0;
+    if (io.structured || sp.reports_logprobs()) mtp_k = 0;
     const bool use_mtp_early = (mtp_k > 0 && engine.cfg_.has_mtp);
     const bool has_vision = (vision_ctx != nullptr && vision_ctx->active());
     const int n_prompt = (int)prompt.size();
@@ -2310,16 +2337,19 @@ static int run_qwen4_session(EngineT& engine,
         auto snap = prefix_cache->find_best(prompt, use_mtp_early, false, q4_request_split(prompt, system_prefix_tokens));
         int snap_len = snap ? (int)snap->tokens.size() : 0;
         if (live_len >= snap_len && live_len > 0) {
+            if (io.stats) io.stats->prefix_result = PrefixCacheResult::Live;
             cached_tokens = live_len;
             prefix_cache->hits_live += 1;
             prefix_cache->saved_tokens += (uint64_t)live_len;
         } else if (snap && snap_len > 0) {
             engine.restore_prefix_entry(*snap);
+            if (io.stats) io.stats->prefix_result = PrefixCacheResult::Snapshot;
             cached_tokens = snap_len;
             prefix_cache->hits_snap += 1;
             prefix_cache->saved_tokens += (uint64_t)snap_len;
         } else {
             engine.reset_state();
+            if (io.stats) io.stats->prefix_result = PrefixCacheResult::Miss;
             prefix_cache->misses += 1;
         }
     } else {
@@ -2351,7 +2381,7 @@ static int run_qwen4_session(EngineT& engine,
     std::vector<int> positions_buf(std::max(prefill_chunk, 16));
     std::vector<int> mtp_tok_buf(std::max(prefill_chunk, 16));
     while (pos < n_prompt) {
-        if (prefill_aborted(io, pos, n_prompt, t_pre0)) return 0;
+        if (prefill_aborted(io, pos, n_prompt, t_pre0, cached_tokens)) return 0;
         const int chunk = plan.clamp_chunk_end(pos, std::min(prefill_chunk, n_prompt - pos));
         bool is_last = (pos + chunk == n_prompt);
         for (int i = 0; i < chunk; ++i) positions_buf[i] = pos + i;
@@ -2415,7 +2445,7 @@ static int run_qwen4_session(EngineT& engine,
     int mtp_reached[8] = {0}, mtp_acc_d[8] = {0};
     double draft_ms = 0.0, verify_ms = 0.0, commit_ms = 0.0;
     bool hit_eos = false;
-    emit_token_if_cb(io, first_tok, hit_eos, is_eos(first_tok), stop_on_eos);
+    emit_token_if_cb(io, first_tok, hit_eos, is_eos(first_tok), stop_on_eos, sampler.logprobs(sp));
     if (live_state && pc_on) {
         live_state->tokens = prompt;
         live_state->has_mtp = use_mtp;
@@ -2481,7 +2511,7 @@ static int run_qwen4_session(EngineT& engine,
                 pos += 1;
                 gen.push_back(next_tok);
                 cur_tok = next_tok;
-                emit_token_if_cb(io, next_tok, hit_eos, is_eos(next_tok), stop_on_eos);
+                emit_token_if_cb(io, next_tok, hit_eos, is_eos(next_tok), stop_on_eos, sampler.logprobs(sp));
                 continue;
             }
 
@@ -2642,7 +2672,7 @@ static int run_qwen4_session(EngineT& engine,
             pos += 1;
             gen.push_back(next_tok);
             cur_tok = next_tok;
-            emit_token_if_cb(io, next_tok, hit_eos, is_eos(next_tok), stop_on_eos);
+            emit_token_if_cb(io, next_tok, hit_eos, is_eos(next_tok), stop_on_eos, sampler.logprobs(sp));
         }
     }
     auto t_dec1 = std::chrono::steady_clock::now();
@@ -2733,6 +2763,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
         auto snap = prefix_cache->find_best(prompt, false, true, q4_request_split(prompt, system_prefix_tokens));
         int snap_len = snap ? (int)snap->tokens.size() : 0;
         if (live_len >= snap_len && live_len > 0) {
+            if (io.stats) io.stats->prefix_result = PrefixCacheResult::Live;
             cached_tokens = live_len;
             prefix_cache->hits_live += 1;
             prefix_cache->saved_tokens += (uint64_t)live_len;
@@ -2741,6 +2772,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
             engine.restore_prefix_entry(*snap);
             df.restore_kv_snapshot(snap->df_k_cache, snap->df_v_cache);
             df.observe_tokens(prompt.data(), (int)prompt.size());
+            if (io.stats) io.stats->prefix_result = PrefixCacheResult::Snapshot;
             cached_tokens = snap_len;
             prefix_cache->hits_snap += 1;
             prefix_cache->saved_tokens += (uint64_t)snap_len;
@@ -2748,6 +2780,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
             engine.reset_state();
             df.reset_state();
             df.observe_tokens(prompt.data(), (int)prompt.size());
+            if (io.stats) io.stats->prefix_result = PrefixCacheResult::Miss;
             prefix_cache->misses += 1;
         }
     } else {
@@ -2779,6 +2812,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
     int first_tok = 0;
     std::vector<int> positions_buf(std::max(prefill_chunk, 16));
     while (pos < n_prompt) {
+        if (prefill_aborted(io, pos, n_prompt, t_pre0, cached_tokens)) return 0;
         const int chunk = plan.clamp_chunk_end(pos, std::min(prefill_chunk, n_prompt - pos));
         const bool is_last = (pos + chunk == n_prompt);
         for (int i = 0; i < chunk; ++i) positions_buf[i] = pos + i;
@@ -3046,7 +3080,7 @@ static int run_qwen4_any(EngineT& engine, xe2::Qwen4DFlash2Drafter* dflash, int 
             std::fprintf(stderr, "[dflash] note: sampled HTTP request has top_k=%d (DFlash sampling supports 1..64); falling back to serial decode for this request\n", sp.top_k);
         }
     }
-    if (dflash && !http_unsupp_topk && !io.structured) {
+    if (dflash && !http_unsupp_topk && !io.structured && !sp.reports_logprobs()) {
         return run_qwen4_dflash2_session(engine, *dflash, prompt, prefill_chunk, max_tokens, dflash_k,
                                          stop_on_eos, eos_ids, sp, dump_logits_path, io, prefix_cache, live_state,
                                          vision_ctx, system_prefix_tokens);
@@ -3614,7 +3648,7 @@ static int run_main(int argc, char** argv) {
         if (text_mode) {
             io.print_tokens = false;
             out_dec = new Tokenizer::StreamDecoder(tok, /*skip_special=*/true);
-            io.on_token = [out_dec](int32_t tid) -> bool {
+            io.on_token = [out_dec](int32_t tid, const xe2::TokenLogprobInfo*) -> bool {
                 std::string s = out_dec->push(tid);
                 if (!s.empty()) {
                     std::fwrite(s.data(), 1, s.size(), stdout);
@@ -3711,6 +3745,7 @@ static int run_main(int argc, char** argv) {
             hcfg.version = XE_SERVE_VERSION;
             xe2::Q4PrefixCache prefix_cache(prefix_cache_enabled, prefix_cache_mb);
             hcfg.prefix_cache = prefix_cache.enabled();
+            hcfg.prefix_cache_bytes = [&prefix_cache] { return prefix_cache.cur_bytes(); };
             hcfg.vision = (vision_enc != nullptr);
             hcfg.vision_vram_mib = vision_vram_mib;
             hcfg.loop_depth = tp_engine.ranks_[0]->has_loop_adapter() ? tp_engine.ranks_[0]->loop_depth() : 1;
@@ -3807,7 +3842,7 @@ static int run_main(int argc, char** argv) {
                     SessionIO io{cb, &st, true, false};
                     io.abort_probe = req.abort_probe;
                     io.structured = req.structured.get();
-                    if (io.structured)
+                    if (io.structured || req.sampling.reports_logprobs())
                         run_inkling2_session(engine, req.prompt_ids, chunk, req.max_tokens,
                             0, req.stop_on_eos, eos_ids, req.sampling, "", io);
                     else
@@ -3880,6 +3915,7 @@ static int run_main(int argc, char** argv) {
         hcfg.max_body_bytes = (size_t)max_body_mb * 1024ULL * 1024ULL;
             xe2::Q4PrefixCache prefix_cache(prefix_cache_enabled, prefix_cache_mb);
             hcfg.prefix_cache = prefix_cache.enabled();
+            hcfg.prefix_cache_bytes = [&prefix_cache] { return prefix_cache.cur_bytes(); };
             hcfg.vision = (vision_enc != nullptr);
             hcfg.vision_vram_mib = vision_vram_mib;
             hcfg.loop_depth = engine.has_loop_adapter() ? engine.loop_depth() : 1;
@@ -3956,7 +3992,7 @@ static int run_main(int argc, char** argv) {
                     SessionIO io{cb, &st, true, false};
                     io.abort_probe = req.abort_probe;
                     io.structured = req.structured.get();
-                    if (io.structured)
+                    if (io.structured || req.sampling.reports_logprobs())
                         run_qwen3_hybrid_session(engine, req.prompt_ids, chunk, req.max_tokens,
                             0, req.stop_on_eos, eos_ids, req.sampling, "", io);
                     else

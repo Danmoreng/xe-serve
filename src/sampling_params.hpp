@@ -21,13 +21,15 @@ struct SamplingParams {
     float presence_penalty = 0.0f;
     float frequency_penalty = 0.0f;
     float repetition_penalty = 1.0f;
+    int logprob_top = -1; // negative disables reporting, including for greedy decoding
 
+    bool reports_logprobs() const { return logprob_top >= 0; }
     bool has_penalties() const {
         return presence_penalty != 0.0f || frequency_penalty != 0.0f || repetition_penalty != 1.0f;
     }
-    bool needs_cpu_selection() const { return temperature > 0.0f || has_penalties(); }
+    bool needs_cpu_selection() const { return temperature > 0.0f || has_penalties() || reports_logprobs(); }
     bool uses_gpu_topk() const {
-        return temperature > 0.0f && !has_penalties() && top_k > 0 && top_k <= 64;
+        return temperature > 0.0f && !has_penalties() && !reports_logprobs() && top_k > 0 && top_k <= 64;
     }
 };
 

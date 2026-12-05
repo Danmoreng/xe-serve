@@ -2,6 +2,8 @@
 #include "qwen4_vision.hpp"
 #include "anthropic_api.hpp"
 #include "gemma_tool_format.hpp"
+#include "http_metrics.hpp"
+#include "http_observability.hpp"
 #include "sampling_filter_json.hpp"
 #include "json_mini.hpp"
 #include "responses_api.hpp"
@@ -75,16 +77,21 @@ std::string build_cors_headers(const std::string& cors_origin) {
            "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
 }
 
-void send_http_json(int fd, int status, const char* status_text, const std::string& body,
-                    const std::string& cors_origin) {
+void send_http_body(int fd, int status, const char* status_text, const std::string& body,
+                    const std::string& cors_origin, const char* content_type) {
     std::ostringstream oss;
     oss << "HTTP/1.1 " << status << " " << status_text << "\r\n"
-        << "Content-Type: application/json; charset=utf-8\r\n"
+        << "Content-Type: " << content_type << "\r\n"
         << "Content-Length: " << body.size() << "\r\n"
         << build_cors_headers(cors_origin)
         << "Connection: close\r\n\r\n"
         << body;
     send_str(fd, oss.str());
+}
+
+void send_http_json(int fd, int status, const char* status_text, const std::string& body,
+                    const std::string& cors_origin) {
+    send_http_body(fd, status, status_text, body, cors_origin, "application/json; charset=utf-8");
 }
 
 void send_http_error(int fd, int status, const char* status_text, const std::string& message,
@@ -1139,7 +1146,8 @@ struct StructuredVocabCache {
 
 bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, const JsonVal& jbody, bool is_chat,
                             bool count_only, PreparedChat& p, PrepError& e,
-                            StructuredVocabCache* vocab_cache = nullptr) {
+                            StructuredVocabCache* vocab_cache = nullptr,
+                            bool allow_prompt_ids = true, bool allow_empty_prompt = false) {
     p.is_chat = is_chat;
     p.stream = jbody.has("stream") && jbody.at("stream").as_bool(false);
     if (jbody.has("stream_options") && jbody.at("stream_options").type == JsonVal::Object) {
@@ -1216,13 +1224,11 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
         }
         greq.system_prefix_tokens = chat_system_prefix_tokens(tok, cfg.model_family, msgs, p.chat_opt, greq.prompt_ids);
     } else {
-        if (!jbody.has("prompt") || jbody.at("prompt").type != JsonVal::String) {
-            e.message = "Missing 'prompt' string";
+        if (!xe2::parse_completion_prompt(tok, jbody, allow_prompt_ids, greq.prompt_ids, e.message)) {
             return false;
         }
-        greq.prompt_ids = tok.encode(jbody.at("prompt").as_str(), /*add_bos=*/false);
     }
-    if (greq.prompt_ids.empty()) {
+    if (greq.prompt_ids.empty() && !allow_empty_prompt) {
         e.message = "Prompt encoded to 0 tokens";
         return false;
     }
@@ -1247,7 +1253,8 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
         return false;
     }
     greq.max_tokens = (max_tok64 > (int64_t)avail) ? avail : (int)max_tok64;
-    if (!parse_sampling_overrides(jbody, cfg.default_sampling, greq.sampling, e.message)) return false;
+    if (!parse_sampling_overrides(jbody, cfg.default_sampling, greq.sampling, e.message) ||
+        !xe2::parse_logprobs(jbody, is_chat, greq.sampling, e.message)) return false;
     greq.stop_strings = parse_stop_strings(jbody);
     greq.stop_on_eos = true;
     if (vocab_cache) {
@@ -1281,6 +1288,7 @@ struct GenSink {
     std::function<bool(const std::string&)> on_content;
     std::function<bool(const ParsedToolCall&)> on_tool_call;
     std::function<bool()> on_wait; // polled while the request is queued or prefilling (keep-alives)
+    std::function<void(const xe2::TokenLogprobInfo*, const std::string&)> on_token_logprob;
 };
 
 struct GenResult {
@@ -1390,7 +1398,7 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
     };
 
     try {
-        r.stats = generate_fn(p.greq, [&](int32_t tid) -> bool {
+        r.stats = generate_fn(p.greq, [&](int32_t tid, const xe2::TokenLogprobInfo* info) -> bool {
             if (stop_requested()) return false;
             if ((++cb_tok_count & 3) == 0) {
                 if (peer_disconnected()) return false;
@@ -1412,6 +1420,7 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
                 return true;
             }
             std::string piece = sdec.push(tid);
+            if (sink.on_token_logprob) sink.on_token_logprob(info, raw_tok);
             return feed_visible(tid, piece);
         });
     } catch (const std::exception& ex) {
@@ -1570,8 +1579,9 @@ int run_openai_http_server(
               << " | max_seq=" << cfg.max_seq
               << " | max_concurrent=" << cfg.max_concurrent
               << " | auth=" << (cfg.api_key.empty() ? "none" : "api-key") << "\n"
-              << "[http] Endpoints: GET /health, GET /v1/models, GET /v1/capabilities, POST /v1/chat/completions, "
-                 "POST /v1/completions, POST /v1/messages, POST /v1/messages/count_tokens, POST /v1/responses\n"
+              << "[http] Endpoints: GET /health, GET /metrics, GET /v1/models, GET /v1/capabilities, "
+                 "POST /tokenize, POST /detokenize, POST /v1/chat/completions, POST /v1/completions, "
+                 "POST /v1/messages, POST /v1/messages/count_tokens, POST /v1/responses\n"
               << std::flush;
     if (!cfg.api_key.empty()) {
         std::cout << "[http] API key required on all routes except /health (Authorization: Bearer <key> or x-api-key)\n" << std::flush;
@@ -1584,6 +1594,7 @@ int run_openai_http_server(
     }
 
     StructuredVocabCache structured_vocab_cache;
+    auto metrics = std::make_shared<xe2::HttpMetricsRegistry>(cfg.prefix_cache_bytes);
     std::mutex gpu_mu;
     std::mutex conn_mu;
     std::condition_variable drain_cv;
@@ -1683,21 +1694,44 @@ int run_openai_http_server(
                 return;
             }
 
-            if (req.method == "POST" && (req.path == "/v1/chat/completions" || req.path == "/v1/completions")) {
-                bool is_chat = (req.path == "/v1/chat/completions");
+            if (req.method == "GET" && req.path == "/metrics") {
+                send_http_body(cfd, 200, "OK", metrics->prometheus(), cfg.cors_origin,
+                               "text/plain; version=0.0.4; charset=utf-8");
+                return;
+            }
+
+            const bool tokenize = req.path == "/tokenize" || req.path == "/v1/tokenize";
+            const bool detokenize = req.path == "/detokenize" || req.path == "/v1/detokenize";
+            if (req.method == "POST" && (tokenize || detokenize || req.path == "/v1/chat/completions" ||
+                                         req.path == "/v1/completions")) {
                 JsonVal jbody;
                 try {
-                    jbody = JsonParser::parse(req.body);
-                    if (jbody.type != JsonVal::Object) throw std::runtime_error("Body must be a JSON object");
+                    if (!JsonParser::try_parse_strict(req.body, jbody) || jbody.type != JsonVal::Object)
+                        throw std::runtime_error("Body must be a JSON object");
                 } catch (const std::exception& e) {
                     send_http_error(cfd, 400, "Bad Request", std::string("Invalid JSON: ") + e.what(), cfg.cors_origin);
                     return;
                 }
 
+                if (detokenize) {
+                    std::string response, error;
+                    if (xe2::make_detokenize_response(tok, jbody, response, error))
+                        send_http_json(cfd, 200, "OK", response, cfg.cors_origin);
+                    else send_http_error(cfd, 400, "Bad Request", error, cfg.cors_origin);
+                    return;
+                }
+                const bool is_chat = (req.path == "/v1/chat/completions") || (tokenize && jbody.has("messages"));
+
                 PreparedChat prep;
                 PrepError perr;
-                if (!prepare_openai_request(cfg, tok, jbody, is_chat, /*count_only=*/false, prep, perr, &structured_vocab_cache)) {
+                if (!prepare_openai_request(cfg, tok, jbody, is_chat, /*count_only=*/tokenize, prep, perr,
+                                            tokenize ? nullptr : &structured_vocab_cache,
+                                            /*allow_prompt_ids=*/!tokenize, /*allow_empty_prompt=*/tokenize)) {
                     send_http_error(cfd, 400, "Bad Request", perr.message, cfg.cors_origin);
+                    return;
+                }
+                if (tokenize) {
+                    send_http_json(cfd, 200, "OK", xe2::tokenize_result(prep.greq.prompt_ids, cfg.max_seq), cfg.cors_origin);
                     return;
                 }
                 const bool stream = prep.stream;
@@ -1705,8 +1739,13 @@ int run_openai_http_server(
                 std::string req_id = make_request_id(is_chat ? "chatcmpl" : "cmpl");
                 long long created = (long long)std::time(nullptr);
 
+                auto metric_request = std::make_shared<xe2::HttpMetricsRegistry::Request>(metrics);
+                prep.greq.on_start = [metric_request] { metric_request->start(); };
                 std::unique_lock<std::mutex> lock(gpu_mu, std::defer_lock);
-                if (cfg.max_concurrent <= 1) lock.lock();
+                if (cfg.max_concurrent <= 1) {
+                    lock.lock();
+                    prep.greq.on_start();
+                }
 
                 if (stream && !send_sse_headers(cfd, cfg.cors_origin)) {
                     return;
@@ -1721,22 +1760,28 @@ int run_openai_http_server(
                     if (!send_str(cfd, init_chunk)) return;
                 }
 
+                xe2::HttpLogprobReports token_reports;
                 auto last_send = std::chrono::steady_clock::now();
                 auto chat_chunk = [&](const std::string& delta_obj) -> bool {
                     last_send = std::chrono::steady_clock::now();
+                    const auto logprobs_field = token_reports.deliver(tok, true, true);
                     return send_str(cfd, "data: {\"id\":" + json_escape(req_id) +
                                          ",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(created) +
                                          ",\"model\":" + json_escape(cfg.model_id) +
-                                         ",\"choices\":[{\"index\":0,\"delta\":" + delta_obj + ",\"finish_reason\":null}]}\n\n");
+                                         ",\"choices\":[{\"index\":0,\"delta\":" + delta_obj + ",\"finish_reason\":null" + logprobs_field + "}]}\n\n");
                 };
                 auto text_chunk = [&](const std::string& txt) -> bool {
                     last_send = std::chrono::steady_clock::now();
+                    const auto logprobs_field = token_reports.deliver(tok, false, true);
                     return send_str(cfd, "data: {\"id\":" + json_escape(req_id) +
                                          ",\"object\":\"text_completion\",\"created\":" + std::to_string(created) +
                                          ",\"model\":" + json_escape(cfg.model_id) +
-                                         ",\"choices\":[{\"index\":0,\"text\":" + json_escape(txt) + ",\"finish_reason\":null}]}\n\n");
+                                         ",\"choices\":[{\"index\":0,\"text\":" + json_escape(txt) + ",\"finish_reason\":null" + logprobs_field + "}]}\n\n");
                 };
                 GenSink sink;
+                sink.on_token_logprob = [&](const xe2::TokenLogprobInfo* info, const std::string& raw_tok) {
+                    token_reports.record(info, raw_tok);
+                };
                 if (stream) {
                     sink.on_reasoning = [&](const std::string& s) -> bool {
                         return is_chat ? chat_chunk("{\"reasoning_content\":" + json_escape(s) + "}") : text_chunk(s);
@@ -1753,6 +1798,19 @@ int run_openai_http_server(
                         last_send = now;
                         return send_str(cfd, ": keep-alive\n\n");
                     };
+                } else {
+                    sink.on_reasoning = [&](const std::string&) -> bool {
+                        token_reports.deliver(tok, is_chat, false);
+                        return true;
+                    };
+                    sink.on_content = [&](const std::string&) -> bool {
+                        token_reports.deliver(tok, is_chat, false);
+                        return true;
+                    };
+                    sink.on_tool_call = [&](const ParsedToolCall&) -> bool {
+                        token_reports.deliver(tok, is_chat, false);
+                        return true;
+                    };
                 }
 
                 GenResult gen = run_generation(cfg, tok, generate_fn, prep, cfd, sink);
@@ -1765,6 +1823,9 @@ int run_openai_http_server(
                     }
                     return;
                 }
+                metrics->record(gen.stats);
+                prep.greq.on_start = {};
+                metric_request.reset();
                 GenerateStats& stats = gen.stats;
                 const bool client_disconnected = gen.client_disconnected;
                 const std::string& full_reasoning = gen.full_reasoning;
@@ -1806,6 +1867,8 @@ int run_openai_http_server(
                         send_str(cfd, "data: [DONE]\n\n");
                     }
                 } else {
+                    const std::string logprobs_field = prep.greq.sampling.reports_logprobs()
+                        ? token_reports.response_field(tok, is_chat) : "";
                     std::string body;
                     if (is_chat) {
                         std::string content_json = (!all_tool_calls.empty() && full_content.empty())
@@ -1828,7 +1891,7 @@ int run_openai_http_server(
                                ",\"object\":\"chat.completion\",\"created\":" + std::to_string(created) +
                                ",\"model\":" + json_escape(cfg.model_id) +
                                ",\"choices\":[{\"index\":0,\"message\":" + msg +
-                               ",\"finish_reason\":" + json_escape(stats.finish_reason) + "}]," +
+                               ",\"finish_reason\":" + json_escape(stats.finish_reason) + logprobs_field + "}]," +
                                "\"usage\":{\"prompt_tokens\":" + std::to_string(stats.prompt_tokens) +
                                ",\"completion_tokens\":" + std::to_string(stats.completion_tokens) +
                                ",\"total_tokens\":" + std::to_string(stats.prompt_tokens + stats.completion_tokens) +
@@ -1839,7 +1902,7 @@ int run_openai_http_server(
                                ",\"object\":\"text_completion\",\"created\":" + std::to_string(created) +
                                ",\"model\":" + json_escape(cfg.model_id) +
                                ",\"choices\":[{\"index\":0,\"text\":" + json_escape(full_content) +
-                               ",\"finish_reason\":" + json_escape(stats.finish_reason) + "}]," +
+                               ",\"finish_reason\":" + json_escape(stats.finish_reason) + logprobs_field + "}]," +
                                "\"usage\":{\"prompt_tokens\":" + std::to_string(stats.prompt_tokens) +
                                ",\"completion_tokens\":" + std::to_string(stats.completion_tokens) +
                                ",\"total_tokens\":" + std::to_string(stats.prompt_tokens + stats.completion_tokens) +
@@ -1886,8 +1949,13 @@ int run_openai_http_server(
                 const bool stream = prep.stream;
                 xe2::anthropic::MessageAssembler asm_msg(xe2::proto::make_id("msg_"), cfg.model_id);
 
+                auto metric_request = std::make_shared<xe2::HttpMetricsRegistry::Request>(metrics);
+                prep.greq.on_start = [metric_request] { metric_request->start(); };
                 std::unique_lock<std::mutex> lock(gpu_mu, std::defer_lock);
-                if (cfg.max_concurrent <= 1) lock.lock();
+                if (cfg.max_concurrent <= 1) {
+                    lock.lock();
+                    prep.greq.on_start();
+                }
 
                 auto last_send = std::chrono::steady_clock::now();
                 auto send_ev = [&](const std::string& s) -> bool {
@@ -1964,8 +2032,13 @@ int run_openai_http_server(
                 xe2::responses::ResponseAssembler asm_resp(xe2::proto::make_id("resp_"), cfg.model_id,
                                                            (long long)std::time(nullptr), custom_tools);
 
+                auto metric_request = std::make_shared<xe2::HttpMetricsRegistry::Request>(metrics);
+                prep.greq.on_start = [metric_request] { metric_request->start(); };
                 std::unique_lock<std::mutex> lock(gpu_mu, std::defer_lock);
-                if (cfg.max_concurrent <= 1) lock.lock();
+                if (cfg.max_concurrent <= 1) {
+                    lock.lock();
+                    prep.greq.on_start();
+                }
 
                 auto last_send = std::chrono::steady_clock::now();
                 auto send_ev = [&](const std::string& s) -> bool {

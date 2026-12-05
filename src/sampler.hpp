@@ -1,5 +1,6 @@
 #pragma once
 #include "sampling_params.hpp"
+#include "sampler_logprobs.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -10,12 +11,14 @@
 
 namespace xe2 {
 
+
 class Sampler {
     std::mt19937_64 rng_;
     std::vector<std::pair<int, float>> active_;
 
     TokenPenaltyState penalties_;
     std::vector<float> adjusted_logits_;
+    TokenLogprobInfo report_;
 
     const float* adjusted(const float* logits, int vocab, const SamplingParams& p) {
         if (!p.has_penalties()) return logits;
@@ -218,11 +221,22 @@ public:
         if (p.repetition_penalty != 1.0f) penalties_.seed_prompt(prompt);
     }
 
+    const TokenLogprobInfo* logprobs(const SamplingParams& p) const {
+        return p.reports_logprobs() ? &report_ : nullptr;
+    }
+
     int sample_one(const float* logits, int V, const SamplingParams& p) {
         logits = adjusted(logits, V, p);
-        if (p.temperature <= 0.0f) return record(argmax_finite(logits, V), p);
-        build_dist(logits, V, p);
-        return record(draw_from_active(), p);
+        const bool greedy = p.temperature <= 0.0f;
+        int choice;
+        if (greedy) {
+            choice = argmax_finite(logits, V);
+        } else {
+            build_dist(logits, V, p);
+            choice = draw_from_active();
+        }
+        if (p.reports_logprobs()) set_token_logprobs(report_, choice, p.logprob_top, logits, V);
+        return record(choice, p);
     }
 
     // Exact lossless Target-Sample Matching against a point-mass draft candidate:
