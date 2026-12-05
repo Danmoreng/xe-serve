@@ -1042,6 +1042,8 @@ int run_openai_http_server(
               << "[http] Endpoints: GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions\n"
               << std::flush;
 
+    std::once_flag vocabulary_once;
+    std::shared_ptr<const xe2::StructuredVocabulary> structured_vocabulary;
     std::mutex gpu_mu;
     std::mutex conn_mu;
     std::condition_variable drain_cv;
@@ -1242,6 +1244,26 @@ int run_openai_http_server(
                 }
                 greq.stop_strings = parse_stop_strings(jbody);
                 greq.stop_on_eos = true;
+                const bool starts_in_thinking = is_chat && tok.chat_prompt_opens_thinking(cfg.model_family, chat_opt);
+                Tokenizer::ReasoningSplitter rsplit(cfg.model_family, starts_in_thinking);
+                try {
+                    const auto format = xe2::parse_response_format(jbody);
+                    if (format.grammar) {
+                        if (tools_enabled || !greq.stop_strings.empty())
+                            throw std::invalid_argument("structured response_format cannot be combined with tools or stop strings");
+                        std::call_once(vocabulary_once, [&] {
+                            structured_vocabulary = xe2::build_structured_vocabulary(tok);
+                        });
+                        const bool inkling = cfg.model_family == "inkling2" || cfg.model_family == "inkling2_loop";
+                        const int thinking_start = is_chat && inkling && chat_opt.enable_thinking &&
+                            chat_opt.effort != ThinkEffort::Off ? tok.token_to_id(rsplit.start_tag()) : -1;
+                        greq.structured = std::make_shared<xe2::StructuredOutput>(format, tok,
+                            structured_vocabulary, starts_in_thinking, rsplit.end_tag(), thinking_start);
+                    }
+                } catch (const std::invalid_argument& e) {
+                    send_http_error(cfd, 400, "Bad Request", e.what(), cfg.cors_origin);
+                    return;
+                }
 
                 std::string req_id = make_request_id(is_chat ? "chatcmpl" : "cmpl");
                 long long created = (long long)std::time(nullptr);
@@ -1262,12 +1284,7 @@ int run_openai_http_server(
                     if (!send_str(cfd, init_chunk)) return;
                 }
 
-                // Derived from the code that actually builds the prompt (not a hardcoded family list):
-                // true only when the generation prompt leaves an open reasoning block.
-                const bool starts_in_thinking = is_chat && tok.chat_prompt_opens_thinking(cfg.model_family, chat_opt);
-
                 Tokenizer::StreamDecoder sdec(tok, /*skip_special=*/false);
-                Tokenizer::ReasoningSplitter rsplit(cfg.model_family, starts_in_thinking);
                 StopStringFilter stop_filter(greq.stop_strings);
                 ToolCallStreamParser tool_parser(tool_schemas);
                 if (tools_enabled) {

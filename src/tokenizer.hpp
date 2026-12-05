@@ -106,6 +106,8 @@ public:
     class ReasoningSplitter {
     public:
         explicit ReasoningSplitter(const std::string& model_family, bool starts_in_thinking);
+        const std::string& start_tag() const { return start_tag_; }
+        const std::string& end_tag() const { return end_tag_; }
         ReasoningDelta push(int32_t id, const std::string& decoded_piece);
         ReasoningDelta finish();
     private:

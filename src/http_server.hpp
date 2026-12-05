@@ -1,5 +1,6 @@
 #pragma once
 #include "sampler.hpp"
+#include "structured_output.hpp"
 #include "tokenizer.hpp"
 
 #include <cstdint>
@@ -11,6 +12,7 @@ struct GenerateRequest {
     std::vector<int32_t> prompt_ids;
     int max_tokens = 512;
     xe2::SamplingParams sampling;
+    std::shared_ptr<xe2::StructuredOutput> structured;
     std::vector<std::string> stop_strings;
     bool stop_on_eos = true;
     // Polled by backends on their owning thread between prefill chunks / queue waits: true means the

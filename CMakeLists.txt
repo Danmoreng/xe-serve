@@ -10,6 +10,7 @@ add_executable(xe-serve
     src/safetensors.cpp
     src/tokenizer.cpp
     src/http_server.cpp
+    src/structured_output.cpp
     src/gemma4_model.cpp
     src/llama_model.cpp
     src/qwen3_hybrid_model.cpp

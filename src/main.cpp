@@ -158,6 +158,7 @@ struct SessionIO {
     // Polled between prefill chunks: true = client gone / server stopping. Without it a dropped
     // client's whole prefill would still run before the first token callback could notice.
     std::function<bool()> abort_probe = nullptr;
+    xe2::StructuredOutput* structured = nullptr;
 
     bool should_abort() const { return abort_probe && abort_probe(); }
 };
@@ -209,7 +210,8 @@ static int run_gemma4_session(xe2::Gemma4Engine& engine,
                               const SessionIO& io = {}) {
     auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
     const int vocab_size = engine.cfg_.vocab_size;
-    const bool do_sample = (sp.temperature > 0.0f);
+    if (io.structured) suffix_k = 0;
+    const bool do_sample = (sp.temperature > 0.0f || io.structured);
     xe2::Sampler sampler(sp.seed);
 
     auto t_pre0 = std::chrono::steady_clock::now();
@@ -235,7 +237,7 @@ static int run_gemma4_session(xe2::Gemma4Engine& engine,
                              need_logits ? logits_host.data() : nullptr,
                              false);
         if (is_last) {
-            first_tok = do_sample ? sampler.sample_one(logits_host.data(), vocab_size, sp)
+            first_tok = do_sample ? xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids)
                                   : prefill_out_toks[chunk - 1];
         }
         pos += chunk;
@@ -352,7 +354,7 @@ static int run_gemma4_session(xe2::Gemma4Engine& engine,
             cur_tok = bonus;
         } else {
             int next_tok = 0;
-            bool gpu_tk = do_sample && (sp.top_k > 0 && sp.top_k <= 64);
+            bool gpu_tk = do_sample && !io.structured && (sp.top_k > 0 && sp.top_k <= 64);
             engine.forward_batch(&cur_tok, &pos, 1, &next_tok, true,
                                  (do_sample && !gpu_tk) ? logits_host.data() : nullptr, false);
             if (gpu_tk) {
@@ -361,7 +363,7 @@ static int run_gemma4_session(xe2::Gemma4Engine& engine,
                 engine.read_topk_logits(1, sp.top_k, tk_v, tk_i);
                 next_tok = sampler.sample_from_topk(tk_v, tk_i, sp.top_k, sp);
             } else if (do_sample) {
-                next_tok = sampler.sample_one(logits_host.data(), vocab_size, sp);
+                next_tok = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
             }
             decode_steps += 1;
             pos += 1;
@@ -408,7 +410,8 @@ static int run_llama_session(xe2::LlamaDenseEngine& engine,
                              const SessionIO& io = {}) {
     auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
     const int vocab_size = engine.cfg_.vocab_size;
-    const bool do_sample = (sp.temperature > 0.0f);
+    if (io.structured) suffix_k = 0;
+    const bool do_sample = (sp.temperature > 0.0f || io.structured);
     xe2::Sampler sampler(sp.seed);
 
     auto t_pre0 = std::chrono::steady_clock::now();
@@ -433,7 +436,7 @@ static int run_llama_session(xe2::LlamaDenseEngine& engine,
                              is_last,
                              need_logits ? logits_host.data() : nullptr);
         if (is_last) {
-            first_tok = do_sample ? sampler.sample_one(logits_host.data(), vocab_size, sp)
+            first_tok = do_sample ? xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids)
                                   : prefill_out_toks[chunk - 1];
         }
         pos += chunk;
@@ -550,7 +553,7 @@ static int run_llama_session(xe2::LlamaDenseEngine& engine,
             cur_tok = bonus;
         } else {
             int next_tok = 0;
-            bool gpu_tk = do_sample && (sp.top_k > 0 && sp.top_k <= 64);
+            bool gpu_tk = do_sample && !io.structured && (sp.top_k > 0 && sp.top_k <= 64);
             engine.forward_batch(&cur_tok, &pos, 1, &next_tok, true,
                                  (do_sample && !gpu_tk) ? logits_host.data() : nullptr);
             if (gpu_tk) {
@@ -559,7 +562,7 @@ static int run_llama_session(xe2::LlamaDenseEngine& engine,
                 engine.read_topk_logits(1, sp.top_k, tk_v, tk_i);
                 next_tok = sampler.sample_from_topk(tk_v, tk_i, sp.top_k, sp);
             } else if (do_sample) {
-                next_tok = sampler.sample_one(logits_host.data(), vocab_size, sp);
+                next_tok = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
             }
             decode_steps += 1;
             pos += 1;
@@ -607,7 +610,8 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
     engine.reset_state();
     auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
     const int vocab_size = engine.cfg_.vocab_size;
-    const bool do_sample = (sp.temperature > 0.0f);
+    if (io.structured) suffix_k = 0;
+    const bool do_sample = (sp.temperature > 0.0f || io.structured);
     xe2::Sampler sampler(sp.seed);
 
     auto t_pre0 = std::chrono::steady_clock::now();
@@ -633,7 +637,7 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
                              need_logits ? logits_host.data() : nullptr,
                              false);
         if (is_last) {
-            first_tok = do_sample ? sampler.sample_one(logits_host.data(), vocab_size, sp)
+            first_tok = do_sample ? xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids)
                                   : prefill_out_toks[chunk - 1];
         }
         pos += chunk;
@@ -752,7 +756,7 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
             cur_tok = bonus;
         } else {
             int next_tok = 0;
-            bool gpu_tk = do_sample && (sp.top_k > 0 && sp.top_k <= 64);
+            bool gpu_tk = do_sample && !io.structured && (sp.top_k > 0 && sp.top_k <= 64);
             engine.forward_batch(&cur_tok, &pos, 1, &next_tok, true,
                                  (do_sample && !gpu_tk) ? logits_host.data() : nullptr, false);
             if (gpu_tk) {
@@ -761,7 +765,7 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
                 engine.read_topk_logits(1, sp.top_k, tk_v, tk_i);
                 next_tok = sampler.sample_from_topk(tk_v, tk_i, sp.top_k, sp);
             } else if (do_sample) {
-                next_tok = sampler.sample_one(logits_host.data(), vocab_size, sp);
+                next_tok = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
             }
             decode_steps += 1;
             pos += 1;
@@ -1062,7 +1066,8 @@ static int run_inkling2_session(xe2::Inkling2Engine& engine,
     engine.reset_state();
     auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
     const int vocab_size = engine.cfg_.unpadded_vocab_size;
-    const bool do_sample = (sp.temperature > 0.0f);
+    if (io.structured) suffix_k = 0;
+    const bool do_sample = (sp.temperature > 0.0f || io.structured);
     xe2::Sampler sampler(sp.seed);
 
     auto t_pre0 = std::chrono::steady_clock::now();
@@ -1087,7 +1092,7 @@ static int run_inkling2_session(xe2::Inkling2Engine& engine,
                              need_logits ? logits_host.data() : nullptr,
                              false, false);
         if (is_last) {
-            first_tok = do_sample ? sampler.sample_one(logits_host.data(), vocab_size, sp) : out_tok;
+            first_tok = do_sample ? xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids) : out_tok;
         }
         pos += chunk;
     }
@@ -1186,7 +1191,7 @@ static int run_inkling2_session(xe2::Inkling2Engine& engine,
             int next_tok = 0;
             engine.forward_batch(&cur_tok, &pos, 1, &next_tok, false,
                                  do_sample ? logits_host.data() : nullptr, false, false);
-            if (do_sample) next_tok = sampler.sample_one(logits_host.data(), vocab_size, sp);
+            if (do_sample) next_tok = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
             decode_steps += 1;
             pos += 1;
             gen.push_back(next_tok);
@@ -1498,7 +1503,7 @@ public:
         Job(const GenerateRequest& r, TokenCallback cb)
             : req(r), on_token(std::move(cb)), sampler(r.sampling.seed) {
             // top_k 0 (disabled) or > 64 must not be silently truncated to the top 64 candidates.
-            full_vocab = (r.sampling.temperature > 0.0f) && !(r.sampling.top_k > 0 && r.sampling.top_k <= 64);
+            full_vocab = r.structured || ((r.sampling.temperature > 0.0f) && !(r.sampling.top_k > 0 && r.sampling.top_k <= 64));
         }
     };
 
@@ -1594,7 +1599,13 @@ public:
     }
 
 private:
-    void finish_job(std::shared_ptr<Job>& j, std::vector<int>& free_slots) {
+    void finish_job(std::shared_ptr<Job>& j, std::vector<int>& free_slots, std::exception_ptr error = {}) {
+        if (error) {
+            slot_live_[(size_t)j->slot_id].invalidate();
+            free_slots.push_back(j->slot_id);
+            j->finish_with_error(error);
+            return;
+        }
         auto now = std::chrono::steady_clock::now();
         if (j->slot_id >= 0 && j->slot_id < (int)slot_live_.size()) {
             slot_live_[(size_t)j->slot_id].last_used_tick = ++slot_tick_;
@@ -1660,7 +1671,7 @@ private:
                 while (!pending_.empty() && !free_slots.empty()) {
                     auto job = pending_.front();
                     pending_.pop_front();
-                    const bool want_mtp = (active.empty() && mtp_k_ > 0 && engine_.cfg_.has_mtp);
+                    const bool want_mtp = (!job->req.structured && active.empty() && mtp_k_ > 0 && engine_.cfg_.has_mtp);
                     const bool pc_on = (prefix_cache_ != nullptr && prefix_cache_->enabled());
 
                     int best_live_idx = -1;
@@ -1771,11 +1782,18 @@ private:
                     j->prefill_ms = std::chrono::duration<double, std::milli>(t1 - j->t_start).count();
                     j->t_dec0 = t1;
                     int first_tok = out_tok;
-                    if (j->req.sampling.temperature > 0.0f) {
+                    if (j->req.sampling.temperature > 0.0f || j->req.structured) {
                         if (j->full_vocab) {
                             ensure_full_rows(1);
                             engine_.read_all_logits(full_logits.data(), 1);
-                            first_tok = j->sampler.sample_one(full_logits.data(), vocab_size, j->req.sampling);
+                            try {
+                                first_tok = xe2::sample_structured_target(j->sampler, full_logits.data(), vocab_size,
+                                                      j->req.sampling, j->req.structured.get(), eos_ids_);
+                            } catch (...) {
+                                finish_job(j, free_slots, std::current_exception());
+                                active.erase(active.begin() + i);
+                                break;
+                            }
                         } else {
                             engine_.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
                             first_tok = j->sampler.sample_from_topk(topk_vals.data(), topk_idxs.data(), 64, j->req.sampling);
@@ -2000,16 +2018,22 @@ private:
             }
             engine_.read_topk_logits(M, 64, topk_vals.data(), topk_idxs.data());
 
-            std::vector<size_t> to_remove;
+            std::vector<std::pair<size_t, std::exception_ptr>> to_remove;
             for (int m = 0; m < M; ++m) {
                 auto& j = active[dec_indices[m]];
                 if (slot_live_[(size_t)j->slot_id].valid) slot_live_[(size_t)j->slot_id].tokens.push_back(tok_ids[m]);
                 int tok = next_toks[m];
-                if (j->req.sampling.temperature > 0.0f) {
+                if (j->req.sampling.temperature > 0.0f || j->req.structured) {
                     if (j->full_vocab) {
                         ensure_full_rows(1);
                         engine_.read_logits_row(m, full_logits.data());
-                        tok = j->sampler.sample_one(full_logits.data(), vocab_size, j->req.sampling);
+                        try {
+                            tok = xe2::sample_structured_target(j->sampler, full_logits.data(), vocab_size,
+                                                j->req.sampling, j->req.structured.get(), eos_ids_);
+                        } catch (...) {
+                            to_remove.emplace_back(dec_indices[m], std::current_exception());
+                            continue;
+                        }
                     } else {
                         tok = j->sampler.sample_from_topk(topk_vals.data() + (size_t)m * 64,
                                                           topk_idxs.data() + (size_t)m * 64, 64, j->req.sampling);
@@ -2022,12 +2046,12 @@ private:
                 bool keep = !eos && j->enqueue_token(tok);
                 if (eos || !keep || j->completion_tokens >= j->req.max_tokens || j->cur_pos >= engine_.max_seq_) {
                     j->finish_reason = (j->completion_tokens >= j->req.max_tokens || j->cur_pos >= engine_.max_seq_) ? "length" : "stop";
-                    to_remove.push_back(dec_indices[m]);
+                    to_remove.emplace_back(dec_indices[m], std::exception_ptr{});
                 }
             }
             for (int k = (int)to_remove.size() - 1; k >= 0; --k) {
-                size_t idx = to_remove[k];
-                finish_job(active[idx], free_slots);
+                const auto& [idx, error] = to_remove[k];
+                finish_job(active[idx], free_slots, error);
                 active.erase(active.begin() + idx);
             }
             } catch (...) {
@@ -2060,6 +2084,7 @@ static int run_qwen4_session(EngineT& engine,
                              const SessionIO& io = {},
                              xe2::Q4PrefixCache* prefix_cache = nullptr,
                              xe2::Q4LiveSlotState* live_state = nullptr) {
+    if (io.structured) mtp_k = 0;
     const bool use_mtp_early = (mtp_k > 0 && engine.cfg_.has_mtp);
     int cached_tokens = 0;
     const bool pc_on = (prefix_cache != nullptr && prefix_cache->enabled() && dump_logits_path.empty());
@@ -2086,8 +2111,8 @@ static int run_qwen4_session(EngineT& engine,
     if (live_state) live_state->invalidate();
     auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
     const int vocab_size = engine.cfg_.vocab_size;
-    const bool do_sample = (sp.temperature > 0.0f);
-    const bool use_gpu_topk = do_sample && (sp.top_k > 0 && sp.top_k <= 64);
+    const bool do_sample = (sp.temperature > 0.0f || io.structured);
+    const bool use_gpu_topk = do_sample && !io.structured && (sp.top_k > 0 && sp.top_k <= 64);
     const bool use_mtp = (mtp_k > 0 && engine.cfg_.has_mtp);
     xe2::Sampler sampler(sp.seed);
 
@@ -2127,7 +2152,7 @@ static int run_qwen4_session(EngineT& engine,
                 engine.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
                 first_tok = sampler.sample_from_topk(topk_vals.data(), topk_idxs.data(), 64, sp);
             } else {
-                first_tok = sampler.sample_one(logits_host.data(), vocab_size, sp);
+                first_tok = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
             }
             if (use_mtp) {
                 for (int i = 0; i < chunk - 1; ++i) mtp_tok_buf[i] = prompt[pos + i + 1];
@@ -2219,7 +2244,7 @@ static int run_qwen4_session(EngineT& engine,
                         engine.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
                         next_tok = sampler.sample_from_topk(topk_vals.data(), topk_idxs.data(), 64, sp);
                     } else {
-                        next_tok = sampler.sample_one(logits_host.data(), vocab_size, sp);
+                        next_tok = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
                     }
                 }
                 if (live_state && live_state->valid) live_state->tokens.push_back(cur_tok);
@@ -2381,7 +2406,7 @@ static int run_qwen4_session(EngineT& engine,
                     engine.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
                     next_tok = sampler.sample_from_topk(topk_vals.data(), topk_idxs.data(), 64, sp);
                 } else {
-                    next_tok = sampler.sample_one(logits_host.data(), vocab_size, sp);
+                    next_tok = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
                 }
             }
             if (live_state && live_state->valid) live_state->tokens.push_back(cur_tok);
@@ -2746,7 +2771,7 @@ static int run_qwen4_any(EngineT& engine, xe2::Qwen4DFlash2Drafter* dflash, int 
     // CLI fails closed in run_main if --dflash has sampled top_k outside 1..64.
     // For HTTP requests (io.quiet) where OpenAI clients omit top_k (top_k == 0), fall back cleanly to non-spec decode.
     const bool http_unsupp_topk = io.quiet && sp.temperature > 0.0f && (sp.top_k < 1 || sp.top_k > 64);
-    if (dflash && !http_unsupp_topk) {
+    if (dflash && !http_unsupp_topk && !io.structured) {
         return run_qwen4_dflash2_session(engine, *dflash, prompt, prefill_chunk, max_tokens, dflash_k,
                                          stop_on_eos, eos_ids, sp, dump_logits_path, io, prefix_cache, live_state);
     }
@@ -3163,6 +3188,7 @@ static int run_main(int argc, char** argv) {
                 GenerateStats st;
                 SessionIO io{cb, &st, true, false};
                 io.abort_probe = req.abort_probe;
+                io.structured = req.structured.get();
                 run_qwen4_any(tp_engine, dflash.get(), dflash_k, req.prompt_ids, chunk, req.max_tokens,
                               mtp_k, req.stop_on_eos, eos_ids, req.sampling, "", io, &prefix_cache, &live_state);
                 return st;
@@ -3210,7 +3236,12 @@ static int run_main(int argc, char** argv) {
                     GenerateStats st;
                     SessionIO io{cb, &st, true, false};
                     io.abort_probe = req.abort_probe;
-                    run_inkling2_dspark_session(engine, dspark, req.prompt_ids, chunk, req.max_tokens,
+                    io.structured = req.structured.get();
+                    if (io.structured)
+                        run_inkling2_session(engine, req.prompt_ids, chunk, req.max_tokens,
+                            0, req.stop_on_eos, eos_ids, req.sampling, "", io);
+                    else
+                        run_inkling2_dspark_session(engine, dspark, req.prompt_ids, chunk, req.max_tokens,
                                                 dspark_k, req.stop_on_eos, eos_ids, req.sampling, "", io);
                     return st;
                 });
@@ -3227,6 +3258,7 @@ static int run_main(int argc, char** argv) {
                 GenerateStats st;
                 SessionIO io{cb, &st, true, false};
                 io.abort_probe = req.abort_probe;
+                io.structured = req.structured.get();
                 run_inkling2_session(engine, req.prompt_ids, chunk, req.max_tokens,
                                      suffix_k, req.stop_on_eos, eos_ids, req.sampling, "", io);
                 return st;
@@ -3272,6 +3304,7 @@ static int run_main(int argc, char** argv) {
                 GenerateStats st;
                 SessionIO io{cb, &st, true, false};
                 io.abort_probe = req.abort_probe;
+                io.structured = req.structured.get();
                 run_qwen4_any(engine, dflash.get(), dflash_k, req.prompt_ids, chunk, req.max_tokens,
                               mtp_k, req.stop_on_eos, eos_ids, req.sampling, "", io, &prefix_cache, &live_state);
                 return st;
@@ -3303,7 +3336,12 @@ static int run_main(int argc, char** argv) {
                     GenerateStats st;
                     SessionIO io{cb, &st, true, false};
                     io.abort_probe = req.abort_probe;
-                    run_qwen3_dflash2_session(engine, dflash2, req.prompt_ids, chunk, req.max_tokens,
+                    io.structured = req.structured.get();
+                    if (io.structured)
+                        run_qwen3_hybrid_session(engine, req.prompt_ids, chunk, req.max_tokens,
+                            0, req.stop_on_eos, eos_ids, req.sampling, "", io);
+                    else
+                        run_qwen3_dflash2_session(engine, dflash2, req.prompt_ids, chunk, req.max_tokens,
                                               draft_k, req.stop_on_eos, eos_ids, req.sampling, "", io);
                     return st;
                 });
@@ -3320,6 +3358,7 @@ static int run_main(int argc, char** argv) {
                 GenerateStats st;
                 SessionIO io{cb, &st, true, false};
                 io.abort_probe = req.abort_probe;
+                io.structured = req.structured.get();
                 run_qwen3_hybrid_session(engine, req.prompt_ids, chunk, req.max_tokens,
                                          suffix_k, req.stop_on_eos, eos_ids, req.sampling, "", io);
                 return st;
@@ -3346,6 +3385,7 @@ static int run_main(int argc, char** argv) {
                 GenerateStats st;
                 SessionIO io{cb, &st, true, false};
                 io.abort_probe = req.abort_probe;
+                io.structured = req.structured.get();
                 run_llama_session(engine, req.prompt_ids, chunk, req.max_tokens,
                                   suffix_k, req.stop_on_eos, eos_ids, req.sampling, "", io);
                 return st;
@@ -3378,6 +3418,7 @@ static int run_main(int argc, char** argv) {
             GenerateStats st;
             SessionIO io{cb, &st, true, false};
             io.abort_probe = req.abort_probe;
+            io.structured = req.structured.get();
             run_gemma4_session(engine, req.prompt_ids, chunk, req.max_tokens,
                                suffix_k, req.stop_on_eos, eos_ids, req.sampling, "", io);
             return st;

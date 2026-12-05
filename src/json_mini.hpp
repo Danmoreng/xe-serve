@@ -87,6 +87,7 @@ class JsonParser {
     JsonParser(const char* s, size_t n) : s_(s), n_(n), p_(0) {}
     const char* s_;
     size_t n_, p_ = 0;
+    bool unique_fields_ = false;
 
     void skip_ws() {
         while (p_ < n_ && (s_[p_] == ' ' || s_[p_] == '\n' || s_[p_] == '\r' || s_[p_] == '\t')) ++p_;
@@ -166,7 +167,8 @@ class JsonParser {
                 std::string k = parse_str();
                 if (peek() != ':') throw std::runtime_error("JSON expected :");
                 ++p_;
-                v.obj.emplace(std::move(k), parse_val(depth + 1));
+                const bool new_field = v.obj.emplace(std::move(k), parse_val(depth + 1)).second;
+                if (unique_fields_ && !new_field) throw std::runtime_error("JSON duplicate object key");
                 char sep = peek();
                 if (sep == ',') { ++p_; continue; }
                 if (sep == '}') { ++p_; break; }
@@ -215,11 +217,13 @@ public:
         return jp.parse_val(0);
     }
     static JsonVal parse(const std::string& s) { return parse(s.data(), s.size()); }
-    static bool try_parse_strict(const std::string& s, JsonVal& out) {
+    static bool try_parse_strict(const std::string& s, JsonVal& out, bool unique_fields = false) {
         try {
             JsonParser jp(s.data(), s.size());
+            jp.unique_fields_ = unique_fields;
             JsonVal v = jp.parse_val(0);
-            if (jp.peek() != '\0') return false;
+            jp.skip_ws();
+            if (jp.p_ != jp.n_) return false;
             out = std::move(v);
             return true;
         } catch (...) {
