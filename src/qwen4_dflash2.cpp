@@ -663,13 +663,21 @@ void Qwen4DFlash2Drafter::alloc_scratch() {
     for (size_t r = 1; r < B; ++r) std::memcpy(h_blk_emb_ + r * H, mask_row, H * 2);
 }
 
+size_t Qwen4DFlash2Drafter::kv_ring_bytes(int valid_tokens) const {
+    const int n_pos = (valid_tokens >= 0) ? std::min(valid_tokens, ring_cap_) : ring_cap_;
+    return (size_t)n_pos * (size_t)cfg_.num_kv_heads * (size_t)cfg_.head_dim * 2ULL;
+}
+
+size_t Qwen4DFlash2Drafter::kv_snapshot_bytes(int valid_tokens) const {
+    return 2ULL * layers_.size() * kv_ring_bytes(valid_tokens);
+}
+
 void Qwen4DFlash2Drafter::capture_kv_snapshot(std::vector<std::vector<uint8_t>>& k_out,
                                               std::vector<std::vector<uint8_t>>& v_out,
                                               int valid_tokens) {
     l0_.drain_deferred();
     l0_.sync();
-    const int n_pos = (valid_tokens >= 0) ? std::min(valid_tokens, ring_cap_) : ring_cap_;
-    const size_t kv_bytes = (size_t)n_pos * (size_t)cfg_.num_kv_heads * (size_t)cfg_.head_dim * 2ULL;
+    const size_t kv_bytes = kv_ring_bytes(valid_tokens);
     k_out.resize(layers_.size());
     v_out.resize(layers_.size());
     for (size_t l = 0; l < layers_.size(); ++l) {

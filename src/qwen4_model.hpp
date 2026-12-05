@@ -646,6 +646,8 @@ public:
     void reset_state();
     void set_vision_context(const Qwen4VisionContext& ctx);
     void clear_vision_context();
+    size_t rank_snapshot_bytes(int len, bool include_mtp) const;
+    size_t prefix_snapshot_bytes(int len, bool include_mtp) const;
     Q4RankSnapshot capture_rank_snapshot(int len, bool include_mtp);
     void restore_rank_snapshot(const Q4RankSnapshot& snap, const std::vector<int32_t>& tokens);
     std::shared_ptr<Q4PrefixEntry> capture_prefix_entry(const std::vector<int32_t>& tokens, bool include_mtp);
@@ -800,6 +802,7 @@ public:
     void reset_state();
     void set_vision_context(const Qwen4VisionContext& ctx);
     void clear_vision_context();
+    size_t prefix_snapshot_bytes(int len, bool include_mtp) const;
     std::shared_ptr<Q4PrefixEntry> capture_prefix_entry(const std::vector<int32_t>& tokens, bool include_mtp);
     void restore_prefix_entry(const Q4PrefixEntry& entry);
     // Tier-2 mid-prompt checkpoint: the snapshot capture_prefix_entry takes at the end of a prompt, at the

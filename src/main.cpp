@@ -1979,7 +1979,8 @@ private:
                         sl.has_dflash = false;
                         sl.valid = true;
                         sl.last_used_tick = ++slot_tick_;
-                        if (prefix_cache_ && prefix_cache_->should_save(n_prompt, j->cached_tokens) && j->tier2.keep_end_entry(n_prompt)) {
+                        if (prefix_cache_ && prefix_cache_->should_save(n_prompt, j->cached_tokens) && j->tier2.keep_end_entry(n_prompt) &&
+                            engine_.prefix_snapshot_bytes(n_prompt, j->mtp_ready) <= prefix_cache_->max_bytes()) {
                             try {
                                 auto entry = engine_.capture_prefix_entry(j->req.prompt_ids, j->mtp_ready);
                                 entry->split_len = j->tier2.split_len_for(n_prompt);
@@ -2003,7 +2004,8 @@ private:
                     // Skipped when vision is active so multimodal prompts never alias text prefixes.
                     if (!j->vision_ctx.active()) {
                         const int take = j->tier2.checkpoint_len(j->prefill_pos + ch, eff_chunk);
-                        if (take > 0 && prefix_cache_ && prefix_cache_->len_possible(take, j->mtp_ready, false)) {
+                        if (take > 0 && prefix_cache_ && prefix_cache_->len_possible(take, j->mtp_ready, false) &&
+                            engine_.prefix_snapshot_bytes(take, j->mtp_ready) <= prefix_cache_->max_bytes()) {
                             try {
                                 auto entry = engine_.capture_prefix_prefix(j->req.prompt_ids, take, j->mtp_ready);
                                 entry->split_len = j->tier2.split_len_for(take);
@@ -2248,7 +2250,7 @@ template <typename EngineT>
 static void put_midprompt_snapshot(xe2::Q4PrefixCache& cache, EngineT& engine, xe2::Tier2CheckpointPlan& plan,
                                    const std::vector<int>& prompt, int len, int chunk_cap, bool with_mtp) {
     const int take = plan.checkpoint_len(len, chunk_cap);
-    if (take <= 0 || !cache.len_possible(take, with_mtp, false)) return;
+    if (take <= 0 || !cache.len_possible(take, with_mtp, false) || engine.prefix_snapshot_bytes(take, with_mtp) > cache.max_bytes()) return;
     try {
         auto entry = engine.capture_prefix_prefix(prompt, take, with_mtp);
         entry->split_len = plan.split_len_for(take);
@@ -2393,7 +2395,8 @@ static int run_qwen4_session(EngineT& engine,
         live_state->has_dflash = false;
         live_state->valid = true;
     }
-    if (pc_on && prefix_cache->should_save(n_prompt, cached_tokens) && plan.keep_end_entry(n_prompt)) {
+    if (pc_on && prefix_cache->should_save(n_prompt, cached_tokens) && plan.keep_end_entry(n_prompt) &&
+        engine.prefix_snapshot_bytes(n_prompt, use_mtp) <= prefix_cache->max_bytes()) {
         try {
             auto entry = engine.capture_prefix_entry(prompt, use_mtp);
             entry->split_len = plan.split_len_for(n_prompt);
@@ -2772,7 +2775,8 @@ static int run_qwen4_dflash2_session(EngineT& engine,
         } else if (pc_on) {
             // Mid-prompt checkpoint with the drafter's KV window (ingest_context above has run).
             const int take = plan.checkpoint_len(pos + chunk, prefill_chunk);
-            if (take > 0 && prefix_cache->len_possible(take, false, true)) {
+            if (take > 0 && prefix_cache->len_possible(take, false, true) &&
+                engine.prefix_snapshot_bytes(take, false) + df.kv_snapshot_bytes(take) <= prefix_cache->max_bytes()) {
                 try {
                     auto entry = engine.capture_prefix_prefix(prompt, take, false);
                     entry->has_dflash = true;
@@ -2812,7 +2816,8 @@ static int run_qwen4_dflash2_session(EngineT& engine,
         live_state->has_dflash = true;
         live_state->valid = true;
     }
-    if (pc_on && prefix_cache->should_save(n_prompt, cached_tokens) && plan.keep_end_entry(n_prompt)) {
+    if (pc_on && prefix_cache->should_save(n_prompt, cached_tokens) && plan.keep_end_entry(n_prompt) &&
+        engine.prefix_snapshot_bytes(n_prompt, false) + df.kv_snapshot_bytes(n_prompt) <= prefix_cache->max_bytes()) {
         try {
             auto entry = engine.capture_prefix_entry(prompt, false);
             entry->has_dflash = true;
