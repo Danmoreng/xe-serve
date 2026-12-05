@@ -169,6 +169,11 @@ Q4Linear load_q4_linear(L0Runtime& l0, const SafetensorsStore& st,
     std::vector<int32_t> q_all((size_t)q_rows * expected_N);
     std::vector<uint16_t> u_all((size_t)u_rows * expected_N);
     std::vector<float> d_all((size_t)expected_N);
+    bool any_bc = false;
+    for (const auto& p : prefixes) {
+        if (st.has(p + ".bias_corr")) any_bc = true;
+    }
+    std::vector<float> bc_all(any_bc ? (size_t)expected_N : 0, 0.0f);
 
     int n_off = 0;
     for (const auto& p : prefixes) {
@@ -188,6 +193,13 @@ Q4Linear load_q4_linear(L0Runtime& l0, const SafetensorsStore& st,
             std::memcpy(u_all.data() + (size_t)r * expected_N + n_off, su + (size_t)r * rn, (size_t)rn * 2);
         }
         std::memcpy(d_all.data() + n_off, tvd.data, (size_t)rn * 4);
+        if (st.has(p + ".bias_corr")) {
+            const auto& tvb = st.get(p + ".bias_corr");
+            if (tvb.dtype != "F32" || tvb.shape.size() != 1 || tvb.shape[0] != rn) {
+                throw std::runtime_error("Fail-closed bias_corr shape/dtype mismatch for " + p);
+            }
+            std::memcpy(bc_all.data() + n_off, tvb.data, (size_t)rn * 4);
+        }
         n_off += rn;
     }
     if (n_off != expected_N) {
@@ -196,9 +208,11 @@ Q4Linear load_q4_linear(L0Runtime& l0, const SafetensorsStore& st,
     lin.q_pack = l0.alloc_device(q_all.size() * 4, 64);
     lin.u_pack = l0.alloc_device(u_all.size() * 2, 64);
     lin.d_row  = l0.alloc_device(d_all.size() * 4, 64);
+    if (any_bc) lin.bias_corr = l0.alloc_device(bc_all.size() * 4, 64);
     l0.h2d(lin.q_pack, q_all.data(), q_all.size() * 4);
     l0.h2d(lin.u_pack, u_all.data(), u_all.size() * 2);
     l0.h2d(lin.d_row,  d_all.data(), d_all.size() * 4);
+    if (any_bc) l0.h2d(lin.bias_corr, bc_all.data(), bc_all.size() * 4);
     l0.sync();
     return lin;
 }
@@ -227,6 +241,14 @@ Q4MoE load_q4_moe(L0Runtime& l0, const SafetensorsStore& st, const std::string& 
     l0.h2d(m.q_pack, tvq.data, tvq.nbytes);
     l0.h2d(m.u_pack, tvu.data, tvu.nbytes);
     l0.h2d(m.d_row,  tvd.data, tvd.nbytes);
+    if (st.has(prefix + ".bias_corr")) {
+        const auto& tvb = st.get(prefix + ".bias_corr");
+        if (tvb.dtype != "F32" || tvb.shape.size() != 2 || tvb.shape[0] != E || tvb.shape[1] != N) {
+            throw std::runtime_error("Fail-closed MoE bias_corr shape/dtype for " + prefix);
+        }
+        m.bias_corr = l0.alloc_device(tvb.nbytes, 64);
+        l0.h2d(m.bias_corr, tvb.data, tvb.nbytes);
+    }
     l0.sync();
     return m;
 }
@@ -346,6 +368,11 @@ Q4Linear load_q4_linear_col_slices(L0Runtime& l0, const SafetensorsStore& st,
     std::vector<int32_t>  q_all((size_t)q_rows * total_N);
     std::vector<uint16_t> u_all((size_t)u_rows * total_N);
     std::vector<float>    d_all((size_t)total_N);
+    bool any_bc = false;
+    for (const auto& sp : specs) {
+        if (st.has(sp.prefix + ".bias_corr")) any_bc = true;
+    }
+    std::vector<float> bc_all(any_bc ? (size_t)total_N : 0, 0.0f);
 
     int n_off = 0;
     for (const auto& sp : specs) {
@@ -367,14 +394,24 @@ Q4Linear load_q4_linear_col_slices(L0Runtime& l0, const SafetensorsStore& st,
                         su + (size_t)r * full_N + sp.col_start, (size_t)sp.col_len * 2);
         }
         std::memcpy(d_all.data() + n_off, sd + sp.col_start, (size_t)sp.col_len * 4);
+        if (st.has(sp.prefix + ".bias_corr")) {
+            const auto& tvb = st.get(sp.prefix + ".bias_corr");
+            if (tvb.dtype != "F32" || tvb.shape.size() != 1 || tvb.shape[0] != full_N) {
+                throw std::runtime_error("Fail-closed col-slice bias_corr shape/dtype: " + sp.prefix);
+            }
+            const float* sb = reinterpret_cast<const float*>(tvb.data);
+            std::memcpy(bc_all.data() + n_off, sb + sp.col_start, (size_t)sp.col_len * 4);
+        }
         n_off += sp.col_len;
     }
     lin.q_pack = l0.alloc_device(q_all.size() * 4, 64);
     lin.u_pack = l0.alloc_device(u_all.size() * 2, 64);
     lin.d_row  = l0.alloc_device(d_all.size() * 4, 64);
+    if (any_bc) lin.bias_corr = l0.alloc_device(bc_all.size() * 4, 64);
     l0.h2d(lin.q_pack, q_all.data(), q_all.size() * 4);
     l0.h2d(lin.u_pack, u_all.data(), u_all.size() * 2);
     l0.h2d(lin.d_row,  d_all.data(), d_all.size() * 4);
+    if (any_bc) l0.h2d(lin.bias_corr, bc_all.data(), bc_all.size() * 4);
     l0.sync();
     return lin;
 }
@@ -420,6 +457,17 @@ Q4Linear load_q4_linear_row_slice(L0Runtime& l0, const SafetensorsStore& st,
     l0.h2d(lin.q_pack, sq, q_bytes);
     l0.h2d(lin.u_pack, su, u_bytes);
     l0.h2d(lin.d_row,  tvd.data, tvd.nbytes);
+    if (st.has(prefix + ".bias_corr")) {
+        const auto& tvb = st.get(prefix + ".bias_corr");
+        if (tvb.dtype != "F32" || tvb.shape.size() != 1 || tvb.shape[0] != expected_N) {
+            throw std::runtime_error("Fail-closed row-slice bias_corr shape/dtype: " + prefix);
+        }
+        // Only the k_start==0 rank adds bias_corr so TP all-reduce sums it exactly once.
+        if (k_start == 0) {
+            lin.bias_corr = l0.alloc_device(tvb.nbytes, 64);
+            l0.h2d(lin.bias_corr, tvb.data, tvb.nbytes);
+        }
+    }
     l0.sync();
     return lin;
 }
@@ -475,10 +523,27 @@ Q4MoE load_q4_moe_tp(L0Runtime& l0, const SafetensorsStore& st, const std::strin
         m.q_pack = l0.alloc_device(qo.size() * 4, 64);
         m.u_pack = l0.alloc_device(uo.size() * 2, 64);
         m.d_row  = l0.alloc_device(do_.size() * 4, 64);
+        std::vector<float> bo_;
+        if (st.has(prefix + ".bias_corr")) {
+            const auto& tvb = st.get(prefix + ".bias_corr");
+            if (tvb.dtype != "F32" || tvb.shape.size() != 2 || tvb.shape[0] != E || tvb.shape[1] != full_N) {
+                throw std::runtime_error("Fail-closed TP MoE bias_corr shape/dtype: " + prefix);
+            }
+            const float* sb = reinterpret_cast<const float*>(tvb.data);
+            bo_.resize((size_t)E * n_loc);
+            for (int e = 0; e < E; ++e) {
+                const float* sf = sb + (size_t)e * full_N;
+                float* df = bo_.data() + (size_t)e * n_loc;
+                std::memcpy(df,         sf + g0, (size_t)I_loc * 4);
+                std::memcpy(df + I_loc, sf + u0, (size_t)I_loc * 4);
+            }
+            m.bias_corr = l0.alloc_device(bo_.size() * 4, 64);
+        }
         l0.h2d(m.q_pack, qo.data(), qo.size() * 4);
         l0.h2d(m.u_pack, uo.data(), uo.size() * 2);
         l0.h2d(m.d_row,  do_.data(), do_.size() * 4);
-        l0.sync(); // Keep qo, uo, do_ alive until async DMA uploads finish.
+        if (m.bias_corr) l0.h2d(m.bias_corr, bo_.data(), bo_.size() * 4);
+        l0.sync(); // Keep qo, uo, do_, bo_ alive until async DMA uploads finish.
     } else {
         int k_loc  = full_K / tp_size;
         int k0     = tp_rank * k_loc;
@@ -499,6 +564,16 @@ Q4MoE load_q4_moe_tp(L0Runtime& l0, const SafetensorsStore& st, const std::strin
         m.q_pack = l0.alloc_device(qo.size() * 4, 64);
         m.u_pack = l0.alloc_device(uo.size() * 2, 64);
         m.d_row  = l0.alloc_device(tvd.nbytes, 64);
+        if (st.has(prefix + ".bias_corr")) {
+            const auto& tvb = st.get(prefix + ".bias_corr");
+            if (tvb.dtype != "F32" || tvb.shape.size() != 2 || tvb.shape[0] != E || tvb.shape[1] != full_N) {
+                throw std::runtime_error("Fail-closed TP MoE down bias_corr shape/dtype: " + prefix);
+            }
+            if (tp_rank == 0) {
+                m.bias_corr = l0.alloc_device(tvb.nbytes, 64);
+                l0.h2d(m.bias_corr, tvb.data, tvb.nbytes);
+            }
+        }
         l0.h2d(m.q_pack, qo.data(), qo.size() * 4);
         l0.h2d(m.u_pack, uo.data(), uo.size() * 2);
         l0.h2d(m.d_row,  tvd.data, tvd.nbytes);
@@ -570,6 +645,14 @@ static Q4Linear load_q4_linear_sliced(L0Runtime& l0, const SafetensorsStore& st,
     lin.q_pack = l0.alloc_device(q_sl.size() * 4, 64);
     lin.u_pack = l0.alloc_device(u_sl.size() * 2, 64);
     lin.d_row  = l0.alloc_device((size_t)slice_N * 4, 64);
+    if (st.has(p + ".bias_corr")) {
+        const auto& tvb = st.get(p + ".bias_corr");
+        if (tvb.dtype != "F32" || tvb.shape.size() != 1 || tvb.shape[0] != full_N) {
+            throw std::runtime_error("Fail-closed sliced bias_corr shape/dtype for " + p);
+        }
+        lin.bias_corr = l0.alloc_device((size_t)slice_N * 4, 64);
+        l0.h2d(lin.bias_corr, tvb.data, (size_t)slice_N * 4);
+    }
     l0.h2d(lin.q_pack, q_sl.data(), q_sl.size() * 4);
     l0.h2d(lin.u_pack, u_sl.data(), u_sl.size() * 2);
     l0.h2d(lin.d_row,  tvd.data, (size_t)slice_N * 4);
@@ -887,6 +970,8 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
     }
     if (tp_rank_ == 0) {
         ngram_table_.load(ng_p, /*require_mlock=*/true);
+    } else {
+        ngram_table_.format = Qwen4NgramTable::peek_format(ng_p);
     }
 
     // Precompute Hadamard signs for every K width (all multiples of 128, including TP=4 K=128!)
@@ -2117,7 +2202,7 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
     // Final Hyper-Connection mixer -> [lm_M, 2048]
     launch_hc(final_mixer_, src_hc, nullptr, nullptr, false, d_mixed_, nullptr, lm_M);
 
-    // Exact BF16 target lm_head
+    // Target lm_head (per-row INT8 by default; exact BF16 with --bf16-head / XE_BF16_LMH=1)
     enqueue_lm_head(d_mixed_, lm_M, /*use_shadow_draft=*/false, compute_topk);
     l0_.d2h(h_out_tok_, d_out_tok_, (size_t)lm_M * sizeof(int));
     prof_mark(t_lmh_ms, tp);

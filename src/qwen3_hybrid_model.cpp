@@ -447,7 +447,17 @@ void Qwen3HybridEngine::load_config_and_weights(const std::string& model_dir) {
             }
             mm.had_block = mv.has("had_block") ? (int)mv.at("had_block").as_int()
                          : (mv.has("hadamard_block") ? (int)mv.at("hadamard_block").as_int() : default_hb);
+            if (mm.had_block != 128 && mm.had_block != 64) {
+                throw std::runtime_error("Fail-closed: unsupported per-module had_block=" +
+                                         std::to_string(mm.had_block) + " for " + kv.first +
+                                         " (require 128 or 64)");
+            }
             mm.bits = mv.has("bits") ? (int)mv.at("bits").as_int() : default_bits;
+            if (mm.bits != 3 && mm.bits != 4) {
+                throw std::runtime_error("Fail-closed: unsupported per-module bits=" +
+                                         std::to_string(mm.bits) + " for " + kv.first +
+                                         " (require 3 or 4)");
+            }
             mm.has_bias_corr = mv.has("bias_corr") ? mv.at("bias_corr").as_bool() : false;
             manifest[strip_model_prefix(kv.first)] = mm;
         }

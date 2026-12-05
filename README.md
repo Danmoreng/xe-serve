@@ -45,7 +45,7 @@ Or run a quick single-turn CLI chat without starting a server:
 
 ---
 
-## Qwen4-35B-A3B Native Xe2 Engine (`v0.4.0`) — `1× B70`, `2× B70 (--tp 2)`, & Continuous Batching
+## Qwen4-35B-A3B Native Xe2 Engine (`v0.4.1`) — `1× B70`, `2× B70 (--tp 2)`, & Continuous Batching
 
 `xe-serve` includes day-0 native Intel Xe2 support for **`Qwen/Qwen4-35B-A3B`** (40L hybrid Gated DeltaNet + native Query-Aware Sparse Attention + 256-expert MoE + Hyper-Connections + 160M-row PLE N-gram table + built-in MTP speculative decoding), multi-GPU **`--tp N`**, OpenAI HTTP/SSE **`--max-concurrent C`** continuous batching (with automatic single-user MTP), and **Low-RAM `--ngram-residency auto`** (`O_DIRECT` NVMe streaming + bounded row cache so **8–16 GB RAM hosts** run at full INT8 N-gram fidelity with only **`4.15 GiB` peak host RAM**).
 
@@ -115,6 +115,34 @@ Same-session head-to-head on **Intel Arc Pro B70 (`bmg_g31`, 230 W)** (`Qwen4-35
   - **Async Single-Sync Pipeline & Exact Adaptive `K`:** Level-Zero queue-ordered `commit_verify + ingest_context + propose` (`XE_ASYNC_COMMIT=1`) overlaps Rank 1 commit with Rank 0 drafting under `--tp 2`. Confidence-calibrated Adaptive `K` (`XE_DFLASH_ADAPTIVE_K=1`, pre-draw `max(q_probs)` + EMA acceptance + online `verify(M)` cost curve) preserves exact target distributions (`chi2/df = 0.928`) while delivering **`+52.7%` Prose** speedup on `1× B70`.
   - **Sampler & Speculative Correctness Guards:** Denormal-temperature guard in `sample_small_logits` (`T <= 1e-39` argmax fallback); CLI `--dflash` fails closed if sampled `--top-k` is outside `1..64` (OpenAI HTTP server transparently falls back to non-speculative decode when clients omit `top_k`).
   - **Verified End-to-End:** All **15/15 kernel modules** pass 0-spill AOT compilation on `bmg_g21` + `bmg_g31` + SPIR-V; `tests/audit_static.py` `6/6`; `tests/test_wave3_cpu.cpp` `33/33`; `tests/test_tool_calling.py` `10/10` on both `1×` and `TP=2 + DFlash-2`; long-context needle retrieval (`OMEGA-4917`) pass at `8K`/`32K`/`64K` (`1×` & `TP=2`) and `128K` (`TP=2`, `5,478 tok/s` prefill, `162.3 tok/s` decode); `10/10` cold-start SHA-256 determinism.
+
+### `v0.4.1` Community Audit Fixes, `--bf16-head`, B60 Receipts & Quantization Fidelity
+
+- **Correctness & Fail-Closed Fixes (Issue #5, thanks `@Danmoreng`!):**
+  - **Multi-GPU (`--tp > 1`) `INT4_HAD128_ROW128` PLE folding:** Non-zero TP ranks now probe the 32-byte N-gram header (`Qwen4NgramTable::peek_format()`) so every rank agrees on `fold_had128` without mapping the 10–20 GiB table.
+  - **`bias_corr` loader support across Qwen4:** All Qwen4 quantized linear & MoE loaders (single-GPU, sliced, and TP col/row-parallel) now validate and load optional `.bias_corr` tensors (`F32`, rank-0-only on row-parallel all-reduce layers).
+  - **Fail-closed per-module validation (Qwen3):** Rejects unsupported per-module `had_block` (require `64|128`) and `bits` (require `3|4`) in `config.json`.
+  - **Fail-closed HTTP sampling penalties:** OpenAI `/v1/chat/completions` now returns HTTP `400` when non-default `presence_penalty`, `frequency_penalty`, or `repetition_penalty` are requested instead of silently ignoring them (default `0.0` / `1.0` pass through as `200`).
+  - **Exact BF16 Head & Hyper-Connections (`--bf16-head`):** New CLI flag enables exact BF16 `lm_head` + BF16 Hyper-Connections (`XE_BF16_LMH=1 XE_BF16_HC=1`) with no env vars. Measured trade-off on `Qwen4-35B-A3B-XeBit4`: default per-row INT8 `lm_head` adds only **`+0.00013` WT2 KL** (`0.07072 → 0.07084`) and **`-0.00026` Code KL** (`0.13780 → 0.13754`) vs BF16 `lm_head` (`143.4` vs `107.2 tok/s` serial on `1× B70`); INT8 HC improves WT2 KL from `0.07944 → 0.07072` vs 4-bit HC.
+  - **Precision disclosure:** Decode/verify activations are `A16`/`BF16` (`W4A16` / BF16 XMX); large-batch prefill (`M > 8` on Qwen4, `M >= 16` on Qwen3) uses `A8` activation quantization for XMX throughput. On `Qwen3.8`, `--dpas-m1` aligns `M=1` with `M=2..8` digit-split DPAS for greedy M-invariance (`ndiff=0`).
+- **Community `Arc Pro B60 (bmg_g21)` Receipts (Issue #3, thanks `@jds1-ai`!):**
+  - `1× Arc Pro B60` (`Qwen4-35B-A3B-XeBit3.6m`, `--max-seq 65536`): **`94.75 tok/s`** serial (`--mtp-k 0`, `0.76×` of B70 matching `456/608 = 0.75` bandwidth ratio), **`119.85 tok/s`** (`--mtp-k 2`), `3,922 / 3,312 tok/s` prefill at `4K / 32K`, and **`3/3` 32K 3-needle retrieval** on both `1× B60` and `2× B60 (--tp 2)`.
+
+### `Qwen4-35B-A3B` Quantization Fidelity (`XeBit4` vs `BF16` vs `UD-Q4_K_XL`)
+
+All `XeBit` KL/PPL numbers below were measured true-causally against the exact `BF16` reference (`WT2 PPL = 7.3107`, `Code PPL = 2.1167`). `UD-Q4_K_XL` tensor sizes were read directly from `unsloth/Qwen4-35B-A3B-GGUF` (`UD-Q4_K_XL-00001-of-00002.gguf` + `engram-IQ4_NL`):
+
+| Quantization | Decoder + MTP Size / `bpw` | PLE Engram | MoE Experts (`32.2B`) | Dense GDN/QSA/Shared (`1.3B`) | `embed` / `lm_head` / HC | WT2 KL ↓ (`PPL` / `Top-1`) | Code KL ↓ (`PPL` / `Top-1`) |
+|---|---:|---:|---|---|---|---|---|
+| **`BF16` Reference** | `~70 GiB` (`16.0 bpw`) | `38.15 GiB` (`BF16`) | `BF16` | `BF16` | `BF16` / `BF16` / `BF16` | `0.0000` (`7.311` / `100%`) | `0.0000` (`2.117` / `100%`) |
+| **`XeBit4` (Shipped)** | **`20.08 GiB`** (`4.67 bpw`) | **`19.37 GiB` (`INT8`)** *(or `9.54 GiB` LM4)* | `4.26 bpw` Had128 G16 | `4.26 bpw` Had128 G16 | `BF16` / `INT8`† / `INT8`† | **`0.0708`** (`7.306` / `88.7%`) | **`0.1375`** (`2.210` / `91.5%`) |
+| **`XeBit4` MoE + `BF16` Dense** *(ablation `R0`)* | `~21.9 GiB` (`~5.1 bpw`) | `19.37 GiB` (`INT8`) | `4.26 bpw` Had128 G16 | **`BF16`** | `BF16` / `BF16` / `BF16` | **`0.0584`** (`7.317` / `90.1%`) | **`0.1075`** (`2.146` / `92.6%`) |
+| **`XeBit3.6m`** | `17.49 GiB` (`4.07 bpw`) | `19.37 GiB` (`INT8`) | `3.60 bpw` mixed 4/3b | `4.26 bpw` | `BF16` / `INT8`† / `INT8`† | `0.1225` (`7.397` / `86.7%`) | `0.2036` (`2.308` / `89.9%`) |
+| **`XeBit3`** | `16.24 GiB` (`3.78 bpw`) | `19.37 GiB` (`INT8`) | `3.26 bpw` Had128 G16 | `4.26 bpw` | `BF16` / `INT8`† / `INT8`† | `0.1525` (`7.422` / `84.7%`) | `0.2573` (`2.418` / `89.5%`) |
+| **Unsloth `UD-Q4_K_XL`** *(header audit)* | `23.01 GiB` (`5.51 bpw`, excl. MTP) | `10.73 GiB` (`IQ4_NL` 4-bit) | `5.45 bpw` (`Q4_K`/`Q5_K`/`Q6_K`) | **`Q8_0`** (8-bit) | `IQ4_NL` (4b) / `Q6_K` / `Q8_0` | — *(external GGUF)* | — *(external GGUF)* |
+
+*† Pass `--bf16-head` to keep `lm_head` and Hyper-Connections in exact `BF16` at runtime.*  
+*Higher-precision roadmap: `XeBit4-HiFi` (`INT8` dense GDN/QSA/Shared + `XeBit4` MoE, `~20.8 GiB`, `-22%` Code KL, fits `1× B70` + 128K + DFlash-2), `XeBit6` (`~27.5 GiB`, fits `1× B70` 32 GB), and `XeBit8` (`INT8` VNNI DPAS MoE + dense, `~36.5 GiB` -> `18.8 GiB/GPU` on `2× B70 --tp 2`, near-lossless vs BF16).*
 
 ### What Shipped in `v0.3.0` → `v0.3.4` (Wave 4, DFlash-2, Stability Hardening & Native Tool Calling)
 - **QSA Prefill Macro Fix + Cross-IGC 0-Spill Gate:** Fixed the `uint am = am` macro self-shadowing bug in `qwen4_qsa_xmx_prefill` / `qwen4_qsa_xmx_prefill_v2` (restoring deterministic prefill and **`3/3` 80K 3-code NIAH** retrieval across Intel compute-runtime `26.05`, `26.18`, and `26.44`) and added `opencl_unroll_hint(1)` so **all 13/13 kernel packs pass 0-spill on both `ocloc 26.05 (IGC 2.28)` and `ocloc 26.44 (IGC 2.43.9)`**.
@@ -276,7 +304,7 @@ hf download SergiioB/Qwen3.8-27B-DFlash2-XeBit4 --local-dir ./models/qwen38-dfla
 
 ## Rebuilding Kernels (Optional — Only If Editing `kernels/*.cl`)
 
-Kernel binaries (`.bin` and `.spv`) are gitignored and distributed via GitHub Releases (`xe-serve-kernels-v0.4.0.tar.gz`, SHA-256 verified by `./install.sh`) or built locally with Intel `ocloc` + `python3`:
+Kernel binaries (`.bin` and `.spv`) are gitignored and distributed via GitHub Releases (`xe-serve-kernels-v0.4.1.tar.gz`, SHA-256 verified by `./install.sh`) or built locally with Intel `ocloc` + `python3`:
 
 ```bash
 bash kernels/build_all.sh

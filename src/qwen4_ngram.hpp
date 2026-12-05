@@ -133,6 +133,29 @@ public:
         return f;
     }
 
+    // Lightweight header-only format probe for non-zero TP ranks (avoids mapping the 10-20 GiB table).
+    static Qwen4NgramFormat peek_format(const std::string& path) {
+        int fd = ::open(path.c_str(), O_RDONLY);
+        if (fd < 0) throw std::runtime_error("Qwen4NgramTable: failed to open " + path);
+        Qwen4NgramHeader hdr{};
+        ssize_t n = ::pread(fd, &hdr, sizeof(hdr), 0);
+        ::close(fd);
+        if (n != (ssize_t)sizeof(hdr)) {
+            throw std::runtime_error("Qwen4NgramTable: failed to read header: " + path);
+        }
+        if (std::memcmp(hdr.magic, "XE4NGR1\0", 8) != 0 || hdr.version != 1) {
+            throw std::runtime_error("Qwen4NgramTable: invalid magic/version in " + path);
+        }
+        if (hdr.format > 3 || hdr.head_dim != 128) {
+            throw std::runtime_error("Qwen4NgramTable: unsupported format or head_dim in " + path);
+        }
+        static constexpr uint32_t kExpectedRowBytes[4] = {256u, 130u, 66u, 64u};
+        if (hdr.row_bytes != kExpectedRowBytes[hdr.format]) {
+            throw std::runtime_error("Fail-closed: Qwen4NgramTable row_bytes mismatch in " + path);
+        }
+        return static_cast<Qwen4NgramFormat>(hdr.format);
+    }
+
     void load(const std::string& path, bool require_mlock = true,
               const std::string& residency_opt = "", size_t cache_mb = 256) {
         close();
