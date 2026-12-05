@@ -2059,13 +2059,14 @@ static int run_qwen4_session(EngineT& engine,
                              const std::string& dump_logits_path,
                              const SessionIO& io = {},
                              xe2::Q4PrefixCache* prefix_cache = nullptr,
-                             xe2::Q4LiveSlotState* live_state = nullptr) {
+                             xe2::Q4LiveSlotState* live_state = nullptr,
+                             const std::vector<xe2::Qwen4ImageKey>& image_keys = {}) {
     const bool use_mtp_early = (mtp_k > 0 && engine.cfg_.has_mtp);
     int cached_tokens = 0;
     const bool pc_on = (prefix_cache != nullptr && prefix_cache->enabled() && dump_logits_path.empty());
     if (pc_on) {
-        int live_len = live_state ? live_state->match_strict_prefix(prompt, use_mtp_early, false) : 0;
-        auto snap = prefix_cache->find_best(prompt, use_mtp_early, false);
+        int live_len = live_state ? live_state->match_strict_prefix(prompt, use_mtp_early, false, image_keys) : 0;
+        auto snap = prefix_cache->find_best(prompt, use_mtp_early, false, image_keys);
         int snap_len = snap ? (int)snap->tokens.size() : 0;
         if (live_len >= snap_len && live_len > 0) {
             cached_tokens = live_len;
@@ -2169,13 +2170,16 @@ static int run_qwen4_session(EngineT& engine,
     emit_token_if_cb(io, first_tok, hit_eos, is_eos(first_tok), stop_on_eos);
     if (live_state && pc_on) {
         live_state->tokens = prompt;
+        live_state->images = image_keys;
         live_state->has_mtp = use_mtp;
         live_state->has_dflash = false;
         live_state->valid = true;
     }
     if (pc_on && prefix_cache->should_save(n_prompt, cached_tokens)) {
         try {
-            prefix_cache->put(engine.capture_prefix_entry(prompt, use_mtp));
+            auto snapshot = engine.capture_prefix_entry(prompt, use_mtp);
+            snapshot->images = image_keys;
+            prefix_cache->put(std::move(snapshot));
         } catch (...) {}
     }
 
@@ -2763,6 +2767,7 @@ static void print_usage() {
         "           [--kernels <dir>] [--device 0] [--max-seq 32768] [--kv-dtype bf16|bf16-shared|int8-shared]\n"
         "           [--dflash2 <drafter_dir> [--dflash2-lmhead <c_int4.safetensors>] [--draft-k 1..7]]\n"
         "           [--dflash <qwen4_drafter_dir> [--dflash-k 1..7] [--dflash-vocab-map <ids.i32>]] (alias --dflash-model; Qwen4 MoE only)\n"
+        "           [--vision-weights <Qwen4 BF16 vision checkpoint dir>] (serve, TP=1, one slot)\n"
         "           [--dspark 1..7] [--suffix-draft 1..7] [--prefill-chunk 64|128] [--bf16-head] [--prefix-cache-mb N] [--no-prefix-cache] [--no-update-check] [--no-think]\n"
         "           [--chat <text> [--system <text>] | --prompt <text> | --prompt-ids <csv> | --prompt-file <path>]\n"
         "           [--max-tokens 128] [--greedy | --temp T --top-p P --top-k K --seed S]\n"
@@ -2778,6 +2783,7 @@ static void print_usage() {
 
 static int run_main(int argc, char** argv) {
     std::string model_dir;
+    std::string vision_weights;
     std::string kernel_dir;
     std::string kv_dtype_str = "bf16";
     std::string prompt_csv;
@@ -2862,6 +2868,7 @@ static int run_main(int argc, char** argv) {
         else if (a == "--port") port = parse_int(a, next_val(a, i));
         else if (a == "--served-model-name") served_model_name = next_val(a, i);
         else if (a == "--model") model_dir = next_val(a, i);
+        else if (a == "--vision-weights") vision_weights = next_val(a, i);
         else if (a == "--kernels") { kernel_dir = next_val(a, i); explicit_kernels = true; }
         else if (a == "--device") device_idx = parse_int(a, next_val(a, i));
         else if (a == "--tp") tp_size = parse_int(a, next_val(a, i));
@@ -2931,6 +2938,10 @@ static int run_main(int argc, char** argv) {
 
     kernel_dir = resolve_kernel_dir(kernel_dir, explicit_kernels);
     std::string model_type = detect_model_type(model_dir);
+    if (!vision_weights.empty() &&
+        (!serve_mode || model_type != "qwen4_moe" || tp_size != 1 || max_concurrent != 1 || !dflash_dir.empty())) {
+        throw std::runtime_error("--vision-weights requires a Qwen4 server with one GPU, one slot and no DFlash");
+    }
     if (max_concurrent > 1 && model_type != "qwen4_moe") {
         throw std::runtime_error("--max-concurrent > 1 is currently supported on qwen4_moe only (got model_type=" +
                                  model_type + "); it would be silently ignored");
@@ -3255,6 +3266,12 @@ static int run_main(int argc, char** argv) {
         if (serve_mode) {
             auto hcfg = make_http_cfg();
             hcfg.max_concurrent = max_concurrent;
+            std::unique_ptr<xe2::Qwen4VisionEncoder> vision_encoder;
+            if (!vision_weights.empty()) {
+                engine.enable_vision(kernel_dir);
+                vision_encoder = std::make_unique<xe2::Qwen4VisionEncoder>(l0, kernel_dir, vision_weights);
+                hcfg.vision_encoder = vision_encoder.get();
+            }
             xe2::Q4PrefixCache prefix_cache(prefix_cache_enabled, prefix_cache_mb);
             std::printf("[prefix-cache] %s (live-slot reuse%s)\n",
                         prefix_cache.enabled() ? "enabled" : "disabled",
@@ -3272,6 +3289,17 @@ static int run_main(int argc, char** argv) {
                 GenerateStats st;
                 SessionIO io{cb, &st, true, false};
                 io.abort_probe = req.abort_probe;
+                if (!req.vision.images.empty()) {
+                    struct VisionSession {
+                        xe2::Qwen4Engine& engine;
+                        ~VisionSession() { engine.set_vision(nullptr); }
+                    } guard{engine};
+                    engine.set_vision(&req.vision);
+                    run_qwen4_session(engine, req.prompt_ids, chunk, req.max_tokens, mtp_k,
+                                      req.stop_on_eos, eos_ids, req.sampling, "", io,
+                                      &prefix_cache, &live_state, req.vision.image_keys());
+                    return st;
+                }
                 run_qwen4_any(engine, dflash.get(), dflash_k, req.prompt_ids, chunk, req.max_tokens,
                               mtp_k, req.stop_on_eos, eos_ids, req.sampling, "", io, &prefix_cache, &live_state);
                 return st;

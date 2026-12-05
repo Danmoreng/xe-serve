@@ -4,6 +4,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 struct ChatToolCall {
@@ -18,6 +19,8 @@ struct ChatMessage {
     std::string reasoning = {};                // assistant turns only: rendered inside the template's reasoning block
     std::string tool_call_id = {};             // tool turns only: correlates with preceding assistant.tool_calls[].id
     std::vector<ChatToolCall> tool_calls = {}; // assistant turns only
+    // At each byte offset insert the referenced image as template-owned tokens.
+    std::vector<std::pair<size_t, size_t>> image_parts = {};
 };
 
 struct ReasoningDelta {
@@ -60,7 +63,8 @@ public:
     std::vector<int32_t> encode_chat(
         const std::string& model_family,
         const std::vector<ChatMessage>& messages,
-        const ChatTemplateOptions& opt) const;
+        const ChatTemplateOptions& opt,
+        std::vector<size_t>* image_order = nullptr) const;
     // Legacy convenience overload: thinking on at the default (high) effort, or off.
     std::vector<int32_t> encode_chat(
         const std::string& model_family,
@@ -146,6 +150,7 @@ private:
     struct ChatSpan {
         std::string text;
         bool scaffold;
+        size_t image_index = static_cast<size_t>(-1);
     };
     void build_chat_spans(const std::string& model_family, const std::vector<ChatMessage>& messages,
                           const ChatTemplateOptions& opt, std::vector<ChatSpan>& spans) const;

@@ -1103,6 +1103,15 @@ void Tokenizer::build_chat_spans(const std::string& model_family, const std::vec
 
     if (model_family == "qwen4_moe" || model_family == "qwen4_moe_text" || model_family == "qwen4") {
         // Matches Qwen/Qwen4-35B-A3B chat_template.jinja & encoding_qwen4.py byte-for-byte
+        auto emit_content = [&](const ChatMessage& message) {
+            size_t start = 0;
+            for (const auto& [offset, index] : message.image_parts) {
+                dt(message.content.substr(start, offset - start));
+                spans.push_back({"<|vision_start|><|image_pad|><|vision_end|>", true, index});
+                start = offset;
+            }
+            dt(message.content.substr(start));
+        };
         const char* effort_word = !thinking ? "off"
                                : (opt.effort == ThinkEffort::Low)   ? "low"
                                : (opt.effort == ThinkEffort::XHigh) ? "xhigh"
@@ -1185,7 +1194,8 @@ void Tokenizer::build_chat_spans(const std::string& model_family, const std::vec
                 sp("<|im_start|>assistant\n<think>");
                 if (opt.preserve_thinking || (int)i >= last_user) dt(py_strip(m.reasoning));
                 sp("</think>");
-                dt(py_strip(m.content));
+                if (m.image_parts.empty()) dt(py_strip(m.content));
+                else emit_content(m);
                 for (const auto& tc : m.tool_calls) {
                     sp("<tool_call>\n");
                     std::string body = "<function=" + tc.name + ">\n";
@@ -1205,12 +1215,12 @@ void Tokenizer::build_chat_spans(const std::string& model_family, const std::vec
                 }
             } else if (m.role == "tool") {
                 sp("<|im_start|>tool\n");
-                dt(m.content);
+                emit_content(m);
                 sp("\n");
             } else {
                 std::string role = (m.role == "developer") ? "system" : m.role;
                 sp("<|im_start|>" + role + "\n");
-                dt(m.content);
+                emit_content(m);
             }
             sp("<|im_end|>\n");
         }
@@ -1481,13 +1491,16 @@ std::vector<int32_t> Tokenizer::encode_chat(
 std::vector<int32_t> Tokenizer::encode_chat(
     const std::string& model_family,
     const std::vector<ChatMessage>& messages,
-    const ChatTemplateOptions& opt) const {
+    const ChatTemplateOptions& opt,
+    std::vector<size_t>* image_order) const {
     // Span-wise anti-injection encoding for every family: template scaffolding may use control
     // tokens, request text (content and reasoning) is always encoded as plain text.
     std::vector<ChatSpan> spans;
     build_chat_spans(model_family, messages, opt, spans);
     std::vector<int32_t> out;
     for (const auto& s : spans) {
+        if (image_order && s.image_index != static_cast<size_t>(-1))
+            image_order->push_back(s.image_index);
         auto v = encode(s.text, /*add_bos=*/false, /*allow_special=*/s.scaffold);
         out.insert(out.end(), v.begin(), v.end());
     }

@@ -8,6 +8,7 @@
 #include <mutex>
 #include <string>
 #include <vector>
+#include "qwen4_vision.hpp"
 
 namespace xe2 {
 
@@ -47,6 +48,7 @@ struct Q4RankSnapshot {
 
 struct Q4PrefixEntry {
     std::vector<int32_t> tokens;
+    std::vector<Qwen4ImageKey> images;
     bool has_mtp = false;
     bool has_dflash = false;
     std::vector<Q4RankSnapshot> ranks;
@@ -56,7 +58,7 @@ struct Q4PrefixEntry {
     size_t total_bytes = 0;
 
     void recompute_bytes() {
-        size_t tot = tokens.size() * sizeof(int32_t);
+        size_t tot = tokens.size() * sizeof(int32_t) + images.size() * sizeof(Qwen4ImageKey);
         for (const auto& r : ranks) tot += r.bytes();
         for (const auto& v : df_k_cache) tot += v.size();
         for (const auto& v : df_v_cache) tot += v.size();
@@ -64,9 +66,17 @@ struct Q4PrefixEntry {
     }
 };
 
+inline bool match_image_prefix(const std::vector<Qwen4ImageKey>& cached,
+                               const std::vector<Qwen4ImageKey>& requested, size_t n) {
+    const auto end = std::lower_bound(requested.begin(), requested.end(), (int)n,
+                                      [](const Qwen4ImageKey& image, int pos) { return image.start < pos; });
+    return std::equal(cached.begin(), cached.end(), requested.begin(), end);
+}
+
 // Tracks the exact committed token sequence currently resident in a live GPU slot (Tier-1 zero-copy reuse).
 struct Q4LiveSlotState {
     std::vector<int32_t> tokens;
+    std::vector<Qwen4ImageKey> images;
     bool has_mtp = false;
     bool has_dflash = false;
     bool valid = false;
@@ -74,18 +84,21 @@ struct Q4LiveSlotState {
 
     void invalidate() {
         tokens.clear();
+        images.clear();
         has_mtp = false;
         has_dflash = false;
         valid = false;
     }
 
     // Returns exact strict-prefix match length (always < prompt.size() so >= 1 fresh token runs for logits), or 0.
-    int match_strict_prefix(const std::vector<int>& prompt, bool need_mtp, bool need_dflash) const {
+    int match_strict_prefix(const std::vector<int>& prompt, bool need_mtp, bool need_dflash,
+                            const std::vector<Qwen4ImageKey>& requested_images = {}) const {
         if (!valid || tokens.empty()) return 0;
         if (need_mtp && !has_mtp) return 0;
         if (need_dflash && !has_dflash) return 0;
         const size_t n = tokens.size();
         if (n >= prompt.size()) return 0;
+        if (!match_image_prefix(images, requested_images, n)) return 0;
         if (std::memcmp(tokens.data(), prompt.data(), n * sizeof(int32_t)) != 0) return 0;
         return (int)n;
     }
@@ -154,7 +167,8 @@ public:
     }
 
     std::shared_ptr<const Q4PrefixEntry> find_best(const std::vector<int>& prompt,
-                                                   bool need_mtp, bool need_dflash) {
+                                                   bool need_mtp, bool need_dflash,
+                                                   const std::vector<Qwen4ImageKey>& requested_images = {}) {
         if (!enabled_ || max_bytes_ == 0 || prompt.size() < 2) return nullptr;
         std::lock_guard<std::mutex> lk(mu_);
         std::shared_ptr<Q4PrefixEntry> best;
@@ -164,6 +178,7 @@ public:
             if (need_dflash && !e->has_dflash) continue;
             const size_t n = e->tokens.size();
             if (n == 0 || n >= prompt.size() || n <= best_len) continue;
+            if (!match_image_prefix(e->images, requested_images, n)) continue;
             if (std::memcmp(e->tokens.data(), prompt.data(), n * sizeof(int32_t)) == 0) {
                 best_len = n;
                 best = e;
@@ -182,6 +197,7 @@ public:
         for (size_t i = 0; i < entries_.size(); ++i) {
             const auto& e = entries_[i];
             if (e->has_mtp == entry->has_mtp && e->has_dflash == entry->has_dflash &&
+                e->images == entry->images &&
                 e->tokens.size() == entry->tokens.size() &&
                 std::memcmp(e->tokens.data(), entry->tokens.data(), e->tokens.size() * sizeof(int32_t)) == 0) {
                 cur_bytes_ -= e->total_bytes;

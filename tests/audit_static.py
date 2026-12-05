@@ -86,7 +86,7 @@ def check_kernel_abi():
 
 def check_cpp_warnings():
     r = subprocess.run(
-        ["bash", "-c", f"cd {ROOT} && g++ -std=c++20 -O2 -Wall -Wextra -Wuninitialized -Wno-unused-parameter -Isrc -fsyntax-only src/*.cpp 2>&1"],
+        ["bash", "-c", f"cd {ROOT} && g++ -std=c++20 -O2 -Wall -Wextra -Wuninitialized -Wno-unused-parameter -Isrc -isystem third_party -fsyntax-only src/*.cpp 2>&1"],
         capture_output=True,
         text=True,
     )

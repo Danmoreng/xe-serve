@@ -1,6 +1,7 @@
 #pragma once
 #include "sampler.hpp"
 #include "tokenizer.hpp"
+#include "qwen4_vision.hpp"
 
 #include <cstdint>
 #include <functional>
@@ -9,6 +10,7 @@
 
 struct GenerateRequest {
     std::vector<int32_t> prompt_ids;
+    xe2::Qwen4VisionPrompt vision;
     int max_tokens = 512;
     xe2::SamplingParams sampling;
     std::vector<std::string> stop_strings;
@@ -45,6 +47,7 @@ struct HttpServerConfig {
     double vram_gib = 0.0;
     int max_seq = 4096;
     int max_concurrent = 1;
+    xe2::Qwen4VisionEncoder* vision_encoder = nullptr;
     xe2::SamplingParams default_sampling;
     bool default_thinking = true;
 };

@@ -8,6 +8,7 @@
 #include "l0_runtime.hpp"
 #include "qwen4_ngram.hpp"
 #include "qwen4_prefix_cache.hpp"
+#include "qwen4_vision.hpp"
 #include "safetensors.hpp"
 #include <cstdint>
 #include <memory>
@@ -326,6 +327,9 @@ public:
     ze_kernel_handle_t k_gdn_conv_ = nullptr;
     ze_kernel_handle_t k_gdn_step_ = nullptr;
     ze_kernel_handle_t k_qkv_gate_rope_ = nullptr;
+    ze_kernel_handle_t k_vision_qkv_ = nullptr;
+    ze_kernel_handle_t k_vision_idx_pool_ = nullptr;
+    ze_kernel_handle_t k_vision_idx_qk_ = nullptr;
     ze_kernel_handle_t k_attn_gate_mul_ = nullptr;
     ze_kernel_handle_t k_attn_dec_s1_ = nullptr;
     ze_kernel_handle_t k_attn_dec_s2_ = nullptr;
@@ -392,6 +396,8 @@ public:
 
     // Reusable Device Scratch Arena
     void* d_positions_ = nullptr;
+    void* d_vision_rope_ = nullptr;
+    const Qwen4VisionPrompt* vision_ = nullptr;
     void* d_emb_in_ = nullptr;      // [M, 2048] BF16 (H2D from host embed lookup)
     void* d_ple_in_ = nullptr;      // [M, 2048] BF16 (H2D from host N-gram gather)
     void* d_hc_state_ = nullptr;    // [M, 8192] BF16
@@ -533,6 +539,11 @@ public:
     ze_command_list_handle_t graph_commit_[8][9]{};
     ze_command_list_handle_t graph_mtp1_[6]{};
     ze_command_list_handle_t graph_mtp0_[9][6] = {};
+    // The multimodal graphs record a different QSA kernel and a stable rotary buffer.
+    ze_command_list_handle_t graph_vision_m1_[8][6][2]{};
+    ze_command_list_handle_t graph_vision_verify_[8][9][6][2]{};
+    ze_command_list_handle_t graph_vision_mtp1_[6]{};
+    ze_command_list_handle_t graph_vision_mtp0_[9][6]{};
     bool imm_dirty_ = false;
 
     Qwen4Engine(L0Runtime& l0, const std::string& kernel_dir, const std::string& model_dir,
@@ -564,6 +575,8 @@ public:
     void restore_prefix_entry(const Q4PrefixEntry& entry);
     void init_slot_pool(int max_slots);
     void select_slot(int slot_id);
+    void enable_vision(const std::string& kernel_dir);
+    void set_vision(const Qwen4VisionPrompt* vision);
     void reset_slot(int slot_id);
     void forward_slots_batch(const int* slot_ids, const int* tok_ids, const int* positions, int M,
                              int* out_next_tokens, bool compute_topk = true);

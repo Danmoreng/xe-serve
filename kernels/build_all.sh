@@ -69,6 +69,12 @@ TARGETS = [
     ("qwen4_ops", "qwen4_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      92, True, None),
+    ("qwen4_vision_rope", "qwen4_vision_rope.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
+     3, True, None),
+    ("qwen4_vision_encoder", "qwen4_vision_encoder.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
+     7, True, None),
     ("qwen4_ops_decode128", "qwen4_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
      92, False, (
@@ -132,8 +138,13 @@ for stem, cl_file, opts, expected_n, check_all, dec_prefixes in TARGETS:
         bin_path = outdir / f"{out_name}.bin"
         spv_path = outdir / f"{out_name}.spv"
         stats = parse_stats(ze_info_text(bin_path.read_bytes()))
-        if len(stats) != expected_n:
-            raise SystemExit(f"KERNEL COUNT GATE FAILED on {stem} ({dev}): got {len(stats)}, expected {expected_n}")
+        # Device-library calls (e.g. precise erf) can add an IGC symbol-table
+        # entry. Audit its spill metadata too, but do not count it as a kernel.
+        kernel_count = len(stats)
+        if stem == "qwen4_vision_encoder" and "Intel_Symbol_Table_Void_Program" in stats:
+            kernel_count -= 1
+        if kernel_count != expected_n:
+            raise SystemExit(f"KERNEL COUNT GATE FAILED on {stem} ({dev}): got {kernel_count}, expected {expected_n}")
         if check_all:
             checked = len(stats)
             spills = {k: sp for k, (_, sp) in stats.items() if sp != 0}

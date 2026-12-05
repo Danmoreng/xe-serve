@@ -757,9 +757,9 @@ std::string format_tool_call_json(const ParsedToolCall& tc, bool include_index) 
     return out;
 }
 
-// Message content -> text. On failure returns false with a client-facing reason (this server is
-// text-only: a media part must not be dropped silently and answered as if it never existed).
-bool extract_message_content(const JsonVal& content_val, std::string& out, std::string& err) {
+bool extract_message_content(const JsonVal& content_val, ChatMessage& message, std::string& err,
+                             std::vector<std::string>* image_urls) {
+    auto& out = message.content;
     if (content_val.type == JsonVal::String) {
         out = content_val.str;
         return true;
@@ -773,6 +773,21 @@ bool extract_message_content(const JsonVal& content_val, std::string& out, std::
             if (part.type == JsonVal::Object) {
                 if (part.has("type") && part.at("type").type == JsonVal::String) {
                     const std::string& ty = part.at("type").str;
+                    if (ty == "image_url" && image_urls) {
+                        if (!part.has("image_url") || part.at("image_url").type != JsonVal::Object ||
+                            !part.at("image_url").has("url") ||
+                            part.at("image_url").at("url").type != JsonVal::String) {
+                            err = "image_url must contain a string URL";
+                            return false;
+                        }
+                        if (image_urls->size() >= 32) {
+                            err = "Image limit for this request is 32";
+                            return false;
+                        }
+                        message.image_parts.emplace_back(out.size(), image_urls->size());
+                        image_urls->push_back(part.at("image_url").at("url").str);
+                        continue;
+                    }
                     if (ty != "text" && ty != "refusal") {
                         err = "Chat content part type '" + ty.substr(0, 32) + "' is not supported (this server is text only)";
                         return false;
@@ -1112,7 +1127,7 @@ int run_openai_http_server(
             }
 
             if (req.method == "POST" && (req.path == "/v1/chat/completions" || req.path == "/v1/completions")) {
-                bool is_chat = (req.path == "/v1/chat/completions");
+                const bool is_chat = req.path == "/v1/chat/completions";
                 JsonVal jbody;
                 try {
                     jbody = JsonParser::parse(req.body);
@@ -1148,6 +1163,7 @@ int run_openai_http_server(
                 }
                 const bool tools_enabled = is_chat && !chat_opt.tools_json.empty();
 
+                std::unique_lock<std::mutex> lock(gpu_mu, std::defer_lock);
                 GenerateRequest greq;
                 if (is_chat) {
                     if (!jbody.has("messages") || jbody.at("messages").type != JsonVal::Array || jbody.at("messages").arr.empty()) {
@@ -1155,6 +1171,7 @@ int run_openai_http_server(
                         return;
                     }
                     std::vector<ChatMessage> msgs;
+                    std::vector<std::string> image_urls;
                     const auto& jmsgs = jbody.at("messages");
                     for (size_t mi = 0; mi < jmsgs.arr.size(); ++mi) {
                         const auto& jm = jmsgs.arr[mi];
@@ -1174,7 +1191,8 @@ int run_openai_http_server(
                         }
                         if (jm.has("content")) {
                             std::string cerr;
-                            if (!extract_message_content(jm.at("content"), m.content, cerr)) {
+                            if (!extract_message_content(jm.at("content"), m, cerr,
+                                                         cfg.vision_encoder ? &image_urls : nullptr)) {
                                 send_http_error(cfd, 400, "Bad Request",
                                     "messages[" + std::to_string(mi) + "]." + cerr, cfg.cors_origin);
                                 return;
@@ -1203,7 +1221,23 @@ int run_openai_http_server(
                         }
                         msgs.push_back(std::move(m));
                     }
-                    greq.prompt_ids = tok.encode_chat(cfg.model_family, msgs, chat_opt);
+                    std::vector<size_t> image_order;
+                    greq.prompt_ids = tok.encode_chat(cfg.model_family, msgs, chat_opt, &image_order);
+                    if (!image_urls.empty()) {
+                        try {
+                            std::vector<xe2::Qwen4Image> images;
+                            images.reserve(image_urls.size());
+                            if (image_order.size() != image_urls.size())
+                                throw std::runtime_error("The chat template did not retain all image parts");
+                            lock.lock();
+                            for (const auto index : image_order)
+                                images.push_back(cfg.vision_encoder->encode(image_urls.at(index)));
+                            greq.vision = xe2::expand_qwen4_images(greq.prompt_ids, std::move(images), cfg.max_seq);
+                        } catch (const std::exception& e) {
+                            send_http_error(cfd, 400, "Bad Request", e.what(), cfg.cors_origin);
+                            return;
+                        }
+                    }
                 } else {
                     if (!jbody.has("prompt") || jbody.at("prompt").type != JsonVal::String) {
                         send_http_error(cfd, 400, "Bad Request", "Missing 'prompt' string", cfg.cors_origin);
@@ -1246,8 +1280,7 @@ int run_openai_http_server(
                 std::string req_id = make_request_id(is_chat ? "chatcmpl" : "cmpl");
                 long long created = (long long)std::time(nullptr);
 
-                std::unique_lock<std::mutex> lock(gpu_mu, std::defer_lock);
-                if (cfg.max_concurrent <= 1) lock.lock();
+                if (cfg.max_concurrent <= 1 && !lock.owns_lock()) lock.lock();
 
                 if (stream && !send_sse_headers(cfd, cfg.cors_origin)) {
                     return;
