@@ -11,7 +11,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-334155?style=flat-square" alt="License" /></a>
 </p>
 
-**`xe-serve`** is a standalone C++20 inference engine written directly on Intel **Level-Zero** and custom 0-spill **Xe2 (Battlemage)** kernels for **Intel Arc Pro B50, B60, B65, and B70** GPUs — no Python runtime, no PyTorch, no Docker required.
+**`xe-serve`** is a standalone C++20 inference engine written directly on Intel **Level-Zero** and custom 0-spill **Xe2 (Battlemage)** kernels for **Intel Arc B570, B580, and Arc Pro B50, B60, B65, and B70** GPUs — no Python runtime, no PyTorch, no Docker required.
 
 > **Upgrading from `v0.4.x` to `v0.5.0`?** Start with **[`docs/AGENT-UPGRADE-v0.5.0.md`](docs/AGENT-UPGRADE-v0.5.0.md)** for the mandatory 3-command kernel pack rebuild, behavioral changes, and 60-second verification checklist.
 
