@@ -1,3 +1,4 @@
+#include "addons.hpp"
 #include "agent_launcher.hpp"
 #include "drafter.hpp"
 #include "gemma4_model.hpp"
@@ -2989,6 +2990,12 @@ static int run_qwen4_any(EngineT& engine, xe2::Qwen4DFlash2Drafter* dflash, int 
     // CLI fails closed in run_main if --dflash has sampled top_k outside 1..64.
     // For HTTP requests (io.quiet) where OpenAI clients omit top_k (top_k == 0), fall back cleanly to non-spec decode.
     const bool http_unsupp_topk = io.quiet && sp.temperature > 0.0f && (sp.top_k < 1 || sp.top_k > 64);
+    if (dflash && http_unsupp_topk) {
+        static std::atomic<bool> logged_topk_fb{false};
+        if (!logged_topk_fb.exchange(true)) {
+            std::fprintf(stderr, "[dflash] note: sampled HTTP request has top_k=%d (DFlash sampling supports 1..64); falling back to serial decode for this request\n", sp.top_k);
+        }
+    }
     if (dflash && !http_unsupp_topk) {
         return run_qwen4_dflash2_session(engine, *dflash, prompt, prefill_chunk, max_tokens, dflash_k,
                                          stop_on_eos, eos_ids, sp, dump_logits_path, io, prefix_cache, live_state,
@@ -3024,7 +3031,7 @@ static int run_qwen4_eval_seq_logits(EngineT& engine, const std::string& in_path
         uint32_t mant = u & 0x7FFFFFu;
         if (exp <= 0) return (uint16_t)sign;
         if (exp >= 31) return (uint16_t)(sign | 0x7C00u);
-        return (uint16_t)(sign | ((uint32_t)exp << 10) | ((mant + 0x1000u) >> 13));
+        return (uint16_t)(sign | (((uint32_t)exp << 10) + ((mant + 0x1000u) >> 13)));
     };
 
     std::vector<int> pos_buf(8), out_tok(8);
@@ -3059,14 +3066,16 @@ static void print_usage() {
         "  xe-serve agent|launch <harness> [--model <dir>] [--port 8000] [--max-seq N] [--idle-exit 15m | --keep] [--sync] [-- <args...>]\n"
         "  xe-serve env <harness|openai> [--port 8000] [--api-key <key>]\n"
         "  xe-serve stop [--port 8000] [--all]\n"
+        "  xe-serve addon list | path|install|remove <loop|dflash> [--model <dir>] [--depth 2|3]\n"
         "  xe-serve [serve] --model <dir> [--serve] [--host 127.0.0.1] [--port 8000] [--served-model-name <id>]\n"
         "           [--api-key <key>] [--idle-exit <duration>] [--cors-origin <origin>]\n"
-        "           [--loop <adapter_dir> [--loop-depth 1|2|3]] (Looped-Qwen4-35B-A3B)\n"
+        "           [--loop [DIR] [--loop-depth 2|3]] (experimental third-party Looped-Qwen4 add-on: layers 12-27 run 2-3x/tok;\n"
+        "                                             T=3 ~half tok/s & +16.5 KiB VRAM/tok; install: xe-serve addon install loop)\n"
         "           [--vision <file_or_dir> | --no-vision] [--image <path>] (Native Qwen4 Vision)\n"
         "           [--kernels <dir>] [--device 0] [--max-seq 32768] [--kv-dtype bf16|bf16-shared|int8-shared]\n"
         "           [--dflash2 <drafter_dir> [--dflash2-lmhead <c_int4.safetensors>] [--draft-k 1..7]]\n"
-        "           [--dflash <qwen4_drafter_dir> [--dflash-k 1..7] [--dflash-vocab-map <ids.i32>]] (alias --dflash-model; Qwen4 MoE only)\n"
-        "           [--dspark 1..7] [--suffix-draft 1..7] [--prefill-chunk 64|128] [--bf16-head] [--no-mtp] [--vram-cap <GiB>] [--prefix-cache-mb N] [--no-prefix-cache] [--no-update-check]\n           [--reasoning-effort off|low|high|xhigh] [--no-think]\n"
+        "           [--dflash [qwen4_drafter_dir] [--dflash-k 1..7] [--dflash-vocab-map <ids.i32>]] (alias --dflash-model; Qwen4 MoE only)\n"
+        "           [--dspark 1..7] [--suffix-draft 1..7] [--prefill-chunk 64|128] [--bf16-hc] [--bf16-head] [--no-mtp] [--vram-cap <GiB>] [--prefix-cache-mb N] [--no-prefix-cache] [--no-update-check]\n           [--reasoning-effort off|low|high|xhigh] [--no-think]\n"
         "           [--chat <text> [--system <text>] | --prompt <text> | --prompt-ids <csv> | --prompt-file <path>]\n"
         "           [--max-tokens 128] [--greedy | --temp T --top-p P --top-k K --seed S]\n"
         "           [--cors-origin <origin>] [--force-spirv] [--stop-on-eos] [--version]\n\n"
@@ -3092,6 +3101,7 @@ static int run_main(int argc, char** argv) {
         if (cmd == "agent" || cmd == "launch") return xe2::agent::run_agent_subcommand(argc, argv, probe_gpus);
         if (cmd == "env") return xe2::agent::run_env_subcommand(argc, argv, probe_gpus);
         if (cmd == "stop") return xe2::agent::run_stop_subcommand(argc, argv);
+        if (cmd == "addon" || cmd == "addons") return xe2::addons::run_addon_subcommand(argc, argv);
     }
 
     std::string model_dir;
@@ -3107,9 +3117,11 @@ static int run_main(int argc, char** argv) {
     std::string eval_seq_out;
     std::string dflash2_dir;
     std::string dflash2_lmhead_path;
-    std::string dflash_dir; // Qwen4 DFlash-2 drafter (--dflash / --dflash-model)
-    std::string loop_dir;   // Looped-Qwen4-35B-A3B adapter dir (--loop)
-    int loop_depth = 0;     // --loop-depth {1,2,3} (defaults to 3 when --loop is set)
+    bool want_dflash = false;
+    std::string dflash_dir; // Qwen4 DFlash-2 drafter (--dflash [DIR] / --dflash-model)
+    bool want_loop = false;
+    std::string loop_dir;   // Looped-Qwen4-35B-A3B adapter dir (--loop [DIR])
+    int loop_depth = 0;     // --loop-depth {1,2,3} (defaults to bundle num_passes or 3 when --loop is set)
     std::string vision_path; // --vision [<file_or_dir>] (Qwen4 Vision ViT weights)
     bool want_vision = false;
     bool no_vision = false;  // --no-vision (explicitly disable vision to save ~1.0 GiB VRAM)
@@ -3215,9 +3227,15 @@ static int run_main(int argc, char** argv) {
         else if (a == "--dspark") dspark_k = parse_int(a, next_val(a, i));
         else if (a == "--dflash2") dflash2_dir = next_val(a, i);
         else if (a == "--dflash2-lmhead") dflash2_lmhead_path = next_val(a, i);
-        else if (a == "--dflash" || a == "--dflash-model") dflash_dir = next_val(a, i);
-        else if (a == "--loop" || a == "--loop-adapter") loop_dir = next_val(a, i);
-        else if (a == "--loop-depth") loop_depth = std::stoi(next_val(a, i));
+        else if (a == "--dflash" || a == "--dflash-model") {
+            want_dflash = true;
+            if (i + 1 < argc && argv[i + 1][0] != '-') dflash_dir = argv[++i];
+        }
+        else if (a == "--loop" || a == "--loop-adapter") {
+            want_loop = true;
+            if (i + 1 < argc && argv[i + 1][0] != '-') loop_dir = argv[++i];
+        }
+        else if (a == "--loop-depth") loop_depth = parse_int(a, next_val(a, i));
         else if (a == "--vision") {
             want_vision = true;
             if (i + 1 < argc && argv[i + 1][0] != '-') vision_path = argv[++i];
@@ -3245,6 +3263,7 @@ static int run_main(int argc, char** argv) {
         else if (a == "--prompt") prompt_text = next_val(a, i);
         else if (a == "--chat") { chat_text = next_val(a, i); if (chat_text.rfind("--", 0) == 0) throw std::runtime_error("--chat expects a prompt string, got flag '" + chat_text + "'. Put flags like --no-think before --chat."); }
         else if (a == "--system") system_text = next_val(a, i);
+        else if (a == "--bf16-hc") setenv("XE_BF16_HC", "1", 1);
         else if (a == "--bf16-head") { setenv("XE_BF16_LMH", "1", 1); setenv("XE_BF16_HC", "1", 1); }
         else if (a == "--no-mtp") setenv("XE_NO_MTP", "1", 1);
         else if (a == "--vram-cap") {
@@ -3293,11 +3312,10 @@ static int run_main(int argc, char** argv) {
     if (prefill_chunk < 0 || prefill_chunk > 2048) throw std::runtime_error("--prefill-chunk must be in 0..2048 (0 = auto)");
     if (mtp_k < 0 || mtp_k > 7) throw std::runtime_error("--mtp-k must be in 0..7");
     if (dflash_k < 1 || dflash_k > 7) throw std::runtime_error("--dflash-k must be in 1..7");
-    if (set_dflash_k && dflash_dir.empty()) throw std::runtime_error("--dflash-k needs --dflash <drafter_dir>");
-    if (!loop_dir.empty() && loop_depth == 0) loop_depth = 3;
-    if (loop_depth > 1 && loop_dir.empty()) throw std::runtime_error("--loop-depth > 1 requires --loop <adapter_dir>");
-    if (!loop_dir.empty() && (loop_depth < 1 || loop_depth > 3)) throw std::runtime_error("--loop-depth must be 1, 2, or 3");
-    if (!loop_dir.empty() && loop_depth > 1 && max_concurrent > 1) throw std::runtime_error("--loop currently requires --max-concurrent 1");
+    if (set_dflash_k && !want_dflash) throw std::runtime_error("--dflash-k needs --dflash [drafter_dir]");
+    if (loop_depth != 0 && (loop_depth < 1 || loop_depth > 3)) throw std::runtime_error("--loop-depth must be 1, 2, or 3");
+    if (loop_depth > 1 && !want_loop) throw std::runtime_error("--loop-depth > 1 requires --loop [adapter_dir]");
+    if (want_loop && (loop_depth == 0 || loop_depth > 1) && max_concurrent > 1) throw std::runtime_error("--loop currently requires --max-concurrent 1");
     if ((want_vision || !vision_path.empty()) && no_vision) throw std::runtime_error("--vision and --no-vision cannot both be specified");
     if (!verify_vision_png.empty()) {
         kernel_dir = resolve_kernel_dir(kernel_dir, explicit_kernels);
@@ -3306,7 +3324,7 @@ static int run_main(int argc, char** argv) {
         return run_verify_vision_ref(device_idx, force_spirv, kernel_dir, vpath, model_dir,
                                      verify_vision_png, verify_vision_ref);
     }
-    if (!dflash_vocab_map.empty() && dflash_dir.empty()) throw std::runtime_error("--dflash-vocab-map needs --dflash <drafter_dir>");
+    if (!dflash_vocab_map.empty() && !want_dflash) throw std::runtime_error("--dflash-vocab-map needs --dflash [drafter_dir]");
     if (max_concurrent < 1 || max_concurrent > 8)
         throw std::runtime_error("--max-concurrent must be in 1..8 (the Qwen4 slot pool holds at most 8 concurrent slots)");
     if (serve_mode) xe2::check_for_updates_async(XE_SERVE_VERSION, check_updates);
@@ -3334,11 +3352,26 @@ static int run_main(int argc, char** argv) {
         std::fprintf(stderr, "Error: --dflash2 is currently supported on Qwen3.5/Qwen3.8 hybrid models (got model_type=%s)\n", model_type.c_str());
         return 1;
     }
-    if (!dflash_dir.empty()) {
+    if (want_loop) {
+        if (model_type != "qwen4_moe") {
+            std::fprintf(stderr, "Error: --loop is supported on Qwen4 MoE only (got model_type=%s)\n", model_type.c_str());
+            return 1;
+        }
+        if (loop_depth == 1) {
+            std::printf("[loop] disabled (--loop-depth 1 control arm; base model only, no adapter loaded)\n");
+            loop_dir.clear();
+        } else {
+            xe2::addons::LoopChoice lc = xe2::addons::resolve_loop(loop_dir, loop_depth, model_dir);
+            loop_dir = lc.dir;
+            loop_depth = lc.depth;
+        }
+    }
+    if (want_dflash) {
         if (model_type != "qwen4_moe") {
             std::fprintf(stderr, "Error: --dflash is for Qwen4 MoE (got model_type=%s); Qwen3.5/3.8 use --dflash2\n", model_type.c_str());
             return 1;
         }
+        if (dflash_dir.empty()) dflash_dir = xe2::addons::resolve_dir("dflash", model_dir);
         if (mtp_k > 0) {
             std::fprintf(stderr, "Error: --dflash and --mtp-k are mutually exclusive\n");
             return 1;
@@ -3540,7 +3573,7 @@ static int run_main(int argc, char** argv) {
         if ((int)dev_list.size() != tp_size) {
             throw std::runtime_error("--devices count must match --tp " + std::to_string(tp_size));
         }
-        int chunk = (prefill_chunk > 0) ? prefill_chunk : 1024;
+        int chunk = (prefill_chunk > 0) ? prefill_chunk : ((max_seq >= 2048) ? 2048 : 1024);
         xe2::Qwen4TPGroup tp_engine(dev_list, force_spirv, kernel_dir, model_dir, ngram_table_path, max_seq, std::max(chunk, 1024));
         if (no_graph) tp_engine.set_use_graph_replay(false);
         if (!loop_dir.empty() && loop_depth > 1) tp_engine.attach_loop_adapter(kernel_dir, loop_dir, loop_depth);
@@ -3566,6 +3599,10 @@ static int run_main(int argc, char** argv) {
                 std::printf("[vision] enabled (%.1f MiB weights + ~0.15 GiB scratch = ~1.0 GiB VRAM)\n", wt_mib);
             }
         }
+        if (eval_seq_in.empty()) {
+            const int wm = dflash ? (dflash_k + 1) : (mtp_k > 0 ? (mtp_k + 1) : 1);
+            tp_engine.warmup_graphs(wm, /*include_topk=*/true);
+        }
         if (!eval_seq_in.empty()) return run_qwen4_eval_seq_logits(tp_engine, eval_seq_in, eval_seq_out);
         if (serve_mode) {
             HttpServerConfig hcfg;
@@ -3589,6 +3626,12 @@ static int run_main(int argc, char** argv) {
             hcfg.prefix_cache = prefix_cache.enabled();
             hcfg.vision = (vision_enc != nullptr);
             hcfg.vision_vram_mib = vision_vram_mib;
+            hcfg.loop_depth = tp_engine.ranks_[0]->has_loop_adapter() ? tp_engine.ranks_[0]->loop_depth() : 1;
+            if (tp_engine.ranks_[0]->has_loop_adapter()) {
+                hcfg.loop_sha256 = tp_engine.ranks_[0]->loop_sha256();
+                hcfg.loop_zero_gates = tp_engine.ranks_[0]->loop_zero_gates();
+            }
+            hcfg.drafter = dflash ? "dflash" : (mtp_k > 0 ? "mtp" : "none");
             if (vision_enc) {
                 xe2::Qwen4VisionEncoder* vp = vision_enc.get();
                 hcfg.vision_probe = [vp](const uint8_t* b, size_t n, int& gh, int& gw, int& nt, std::string& e) {
@@ -3710,7 +3753,7 @@ static int run_main(int argc, char** argv) {
             std::fprintf(stderr, "Qwen4 MoE engine currently supports --kv-dtype bf16 only (got %s)\n", kv_dtype_str.c_str());
             return 1;
         }
-        int chunk = (prefill_chunk > 0) ? prefill_chunk : 1024;
+        int chunk = (prefill_chunk > 0) ? prefill_chunk : ((max_seq >= 2048) ? 2048 : 1024);
         xe2::Qwen4Engine engine(l0, kernel_dir, model_dir, ngram_table_path, max_seq, std::max(chunk, 1024));
         if (no_graph) engine.use_graph_replay_ = false;
         if (!loop_dir.empty() && loop_depth > 1) engine.attach_loop_adapter(kernel_dir, loop_dir, loop_depth);
@@ -3732,6 +3775,10 @@ static int run_main(int argc, char** argv) {
                 std::printf("[vision] enabled (%.1f MiB weights + ~0.15 GiB scratch = ~1.0 GiB VRAM)\n", wt_mib);
             }
         }
+        if (eval_seq_in.empty()) {
+            const int wm = dflash ? (dflash_k + 1) : (mtp_k > 0 ? (mtp_k + 1) : 1);
+            engine.warmup_graphs(wm, /*include_topk=*/serve_mode || (sp.temperature > 0.0f));
+        }
         if (!eval_seq_in.empty()) return run_qwen4_eval_seq_logits(engine, eval_seq_in, eval_seq_out);
         if (serve_mode) {
             auto hcfg = make_http_cfg();
@@ -3741,6 +3788,12 @@ static int run_main(int argc, char** argv) {
             hcfg.prefix_cache = prefix_cache.enabled();
             hcfg.vision = (vision_enc != nullptr);
             hcfg.vision_vram_mib = vision_vram_mib;
+            hcfg.loop_depth = engine.has_loop_adapter() ? engine.loop_depth() : 1;
+            if (engine.has_loop_adapter()) {
+                hcfg.loop_sha256 = engine.loop_sha256();
+                hcfg.loop_zero_gates = engine.loop_zero_gates();
+            }
+            hcfg.drafter = dflash ? "dflash" : (mtp_k > 0 ? "mtp" : "none");
             if (vision_enc) {
                 xe2::Qwen4VisionEncoder* vp = vision_enc.get();
                 hcfg.vision_probe = [vp](const uint8_t* b, size_t n, int& gh, int& gw, int& nt, std::string& e) {

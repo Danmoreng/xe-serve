@@ -83,30 +83,31 @@ TARGETS = [
          "qwen4_bf16_gemv", "qwen4_ple_",
          "qwen4_gdn_norm_", "qwen4_attn_gate_mul_", "qwen4_gdn_prep_", "qwen4_gdn_step_pipelined", "qwen4_gdn_conv_silu_prefill",
          "qwen4_qsa_indexer_qk", "qwen4_qsa_indexer_pool", "qwen4_qsa_indexer_score_f32",
-         "qwen4_qsa_topk512", "qwen4_router_",
+         "qwen4_qsa_topk512", "qwen4_qsa_sparse_attn_stage1", "qwen4_router_",
          "qwen4_moe_reduce", "qwen4_mtp_", "qwen4_bf16_to_f32", "qwen4_lm_head_i8_", "qwen4_tp_",
          "qwen4_topk64_", "qwen4_actq8_rows", "qwen4_i8_vnni_dpas_m8",
          "qwen4_x4_bf16_dpas_", "qwen4_gdn_step_m8", "qwen4_gdn_conv_silu_m8",
      )),
     ("qwen4_moe_kernels", "qwen4_moe_kernels.cl",
      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
-     48, True, None),
+     53, True, None),
     ("qwen4_moe_kernels_decode128", "qwen4_moe_kernels.cl",
      "-cl-std=CL3.0 -cl-mad-enable",
-     48, False, (
+     53, False, (
          "qwen4_moe_x4_", "qwen4_moe_x3_", "qwen4_moe_xebit3_", "qwen4_fwht128_", "qwen4_x4_dec_prerot_",
-         "qwen4_moe_group_",
+         "qwen4_moe_group_", "qwen4_moe_bucket_slm", "qwen4_moe_gather_bf16", "qwen4_silu_mul_vec_bf16",
      )),
     # W8A16 INT8 tiers (XeBit4.9 / 5.5 / 6.2 / 8.3): one source, two GRF budgets. The prefill GEMMs are
     # dispatched from the 256-GRF build, the M-invariant decode kernels from the 128-GRF build.
     ("qwen4_i8_tiers", "qwen4_i8_tiers.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread -ze-opt-large-register-file",
-     8, True, None),
+     14, True, None),
     ("qwen4_i8_tiers_decode128", "qwen4_i8_tiers.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
-     8, False, (
+     14, False, (
          "qwen4_i8_g128_decode", "qwen4_i8_row_decode", "qwen4_i8_moe_decode", "qwen4_i8_silu_mul_had128",
          "qwen4_i8_lm_head_row_w8a16",
+         "qwen4_hc_down_w8a16_dec_sk", "qwen4_hc_up_w8a16_dec_f",
      )),
 ]
 

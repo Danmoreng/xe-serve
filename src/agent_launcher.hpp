@@ -11,6 +11,7 @@
 //   tracked by `${XDG_RUNTIME_DIR:-/tmp}/xe-serve/agent-<port>.pid`, and launch the
 //   chosen harness using environment variables and CLI flags only (no config file
 //   writes unless `--sync` is explicitly passed for `pi` or `omp`).
+#include "addons.hpp"
 #include "json_mini.hpp"
 #include "proto_common.hpp"
 #include "version.hpp"
@@ -76,6 +77,7 @@ struct ContextSizingInput {
     uint64_t total_weights_bytes = 0;
     ModelKvSpec kv;
     uint64_t vision_vram_bytes = 0; // Rank-0 vision encoder weights + scratch (~1.0 GiB when enabled; 0 when disabled)
+    int loop_depth = 1;             // 1 = off; 2 or 3 = Looped-Qwen4 extra passes (+8.25 / +16.5 KiB/tok + fixed states)
 };
 
 struct ContextSizingResult {
@@ -243,9 +245,13 @@ inline ContextSizingResult compute_auto_max_seq(const ContextSizingInput& in) {
     // Fixed runtime overhead per rank (activations scratch, GDN recurrent states, driver headroom).
     const uint64_t min_overhead = (uint64_t)(1.25 * (double)kGiB);
     const uint64_t pct_overhead = (uint64_t)((double)in.per_gpu_vram_bytes * 0.05);
-    r.overhead_bytes = std::max(min_overhead, pct_overhead) + in.vision_vram_bytes;
+    const uint64_t loop_fixed = (in.kv.model_type == "qwen4_moe" && in.loop_depth > 1)
+        ? addons::loop_fixed_bytes(in.loop_depth, 1024, tp) : 0ULL;
+    const uint64_t loop_kv = (in.kv.model_type == "qwen4_moe" && in.loop_depth > 1)
+        ? addons::loop_kv_bytes_per_token(in.loop_depth, tp) : 0ULL;
+    r.overhead_bytes = std::max(min_overhead, pct_overhead) + in.vision_vram_bytes + loop_fixed;
 
-    r.kv_bytes_per_token = std::max<uint64_t>(1, kv_bytes_per_token_rank0(in.kv, tp, slots));
+    r.kv_bytes_per_token = std::max<uint64_t>(1, kv_bytes_per_token_rank0(in.kv, tp, slots) + loop_kv);
 
     const uint64_t fixed = r.per_rank_weight_bytes + r.overhead_bytes;
     if (in.per_gpu_vram_bytes > fixed) {
@@ -976,10 +982,12 @@ inline int run_agent_or_env_subcommand(int argc, char** argv, bool env_only_mode
     std::string api_key;
     std::string idle_exit = "15m";
     std::string devices_csv;
+    bool want_dflash = false;
     std::string dflash_dir;
     std::string dflash_vocab_map;
     std::string dflash2_dir;
     std::string ngram_table;
+    bool want_loop = false;
     std::string loop_dir;
     int loop_depth = 0;
     std::string vision_path;
@@ -1047,13 +1055,19 @@ inline int run_agent_or_env_subcommand(int argc, char** argv, bool env_only_mode
             reasoning_effort = next_val(a, i);
             if (proto::lower_ascii(reasoning_effort) == "off" || proto::lower_ascii(reasoning_effort) == "none") no_think = true;
         }
-        else if (a == "--loop") loop_dir = next_val(a, i);
+        else if (a == "--loop" || a == "--loop-adapter") {
+            want_loop = true;
+            if (i + 1 < argc && argv[i + 1][0] != '-') loop_dir = argv[++i];
+        }
         else if (a == "--loop-depth") loop_depth = std::stoi(next_val(a, i));
         else if (a == "--vision") vision_path = next_val(a, i);
         else if (a == "--no-vision") no_vision = true;
         else if (a == "--no-prefix-cache") no_prefix_cache = true;
         else if (a == "--prefix-cache-mb") prefix_cache_mb = std::stoll(next_val(a, i));
-        else if (a == "--dflash" || a == "--dflash-model") dflash_dir = next_val(a, i);
+        else if (a == "--dflash" || a == "--dflash-model") {
+            want_dflash = true;
+            if (i + 1 < argc && argv[i + 1][0] != '-') dflash_dir = argv[++i];
+        }
         else if (a == "--dflash-k") dflash_k = std::stoi(next_val(a, i));
         else if (a == "--dflash-vocab-map") dflash_vocab_map = next_val(a, i);
         else if (a == "--dflash2") dflash2_dir = next_val(a, i);
@@ -1214,7 +1228,13 @@ inline int run_agent_or_env_subcommand(int argc, char** argv, bool env_only_mode
                 csi.tp_size = chosen_tp;
                 csi.max_concurrent = max_concurrent;
                 csi.total_weights_bytes = im.total_weights_bytes;
+                const int eff_loop_depth = want_loop ? (loop_depth > 0 ? loop_depth : 3) : 1;
+                if (want_loop && eff_loop_depth > 1 && max_concurrent > 1) {
+                    std::fprintf(stderr, "Error: --loop currently requires --max-concurrent 1\n");
+                    return 1;
+                }
                 csi.vision_vram_bytes = vision_enabled ? (1024ULL * 1024ULL * 1024ULL) : 0ULL;
+                csi.loop_depth = eff_loop_depth;
                 csi.kv = im.kv;
                 ContextSizingResult csr = compute_auto_max_seq(csi);
                 chosen_max_seq = csr.max_seq;
@@ -1249,13 +1269,13 @@ inline int run_agent_or_env_subcommand(int argc, char** argv, bool env_only_mode
         if (!keep_running) { srv_args.push_back("--idle-exit"); srv_args.push_back(idle_exit); }
         if (!reasoning_effort.empty()) { srv_args.push_back("--reasoning-effort"); srv_args.push_back(reasoning_effort); }
         else if (no_think) srv_args.push_back("--no-think");
-        if (!loop_dir.empty()) { srv_args.push_back("--loop"); srv_args.push_back(loop_dir); }
+        if (want_loop) { srv_args.push_back("--loop"); if (!loop_dir.empty()) srv_args.push_back(loop_dir); }
         if (loop_depth > 0) { srv_args.push_back("--loop-depth"); srv_args.push_back(std::to_string(loop_depth)); }
         if (no_vision) { srv_args.push_back("--no-vision"); }
         else if (!vision_path.empty()) { srv_args.push_back("--vision"); srv_args.push_back(vision_path); }
         if (no_prefix_cache) srv_args.push_back("--no-prefix-cache");
         if (prefix_cache_mb >= 0) { srv_args.push_back("--prefix-cache-mb"); srv_args.push_back(std::to_string(prefix_cache_mb)); }
-        if (!dflash_dir.empty()) { srv_args.push_back("--dflash"); srv_args.push_back(dflash_dir); }
+        if (want_dflash) { srv_args.push_back("--dflash"); if (!dflash_dir.empty()) srv_args.push_back(dflash_dir); }
         if (dflash_k > 0) { srv_args.push_back("--dflash-k"); srv_args.push_back(std::to_string(dflash_k)); }
         if (!dflash_vocab_map.empty()) { srv_args.push_back("--dflash-vocab-map"); srv_args.push_back(dflash_vocab_map); }
         if (!dflash2_dir.empty()) { srv_args.push_back("--dflash2"); srv_args.push_back(dflash2_dir); }

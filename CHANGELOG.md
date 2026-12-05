@@ -19,31 +19,48 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [0.5.0] - 2026-12-05
 
+> **Upgrading from `v0.4.x`?** Follow [`docs/AGENT-UPGRADE-v0.5.0.md`](docs/AGENT-UPGRADE-v0.5.0.md) (mandatory `bash kernels/build_all.sh` kernel pack rebuild + 60-second verification checklist).
+
 ### Added
-- **4-Tier Opus-Audited Qwen4-35B-A3B W8A16 INT8 Ladder (`XeBit4.3`, `XeBit4.9`, `XeBit6.1`, `XeBit8.6`)** + unified shared PLE repository (`SergiioB/Qwen4-35B-A3B-PLE`, 19.4 GiB INT8 + 9.54 GiB LM4):
+- **4-Tier Verified Qwen4-35B-A3B W8A16 INT8 Ladder (`XeBit4.3`, `XeBit4.9`, `XeBit6.1`, `XeBit8.6`)** + unified shared PLE repository ([`SergiioB/Qwen4-35B-A3B-PLE`](https://huggingface.co/SergiioB/Qwen4-35B-A3B-PLE), `19.4 GiB` INT8 + `9.54 GiB` LM4):
   - New 0-spill W8A16 coalesced VNNI INT8 kernels (`kernels/qwen4_i8_tiers.cl`, 19/19 AOT modules 0-spill on `bmg_g21` & `bmg_g31`), hardware `intel_sub_group_2d_block_read_16b_8r16x2c` for `M=2..16`, and 3 fused Had128 paths (`-120` launches/step).
-  - **Per-row W8A16 `lm_head`** (`qwen4_i8_lm_head_row_w8a16`): keeps activations in lossless BF16 while sharing standard per-row INT8 VNNI weights (`-84%` RMSE vs W8A8 `actq8`, `0` extra VRAM, `100%` DFlash-2 compatible).
-  - Runtime-faithful `4,096`-token KL / Top-1 / Top-5 / Top-10 vs BF16 reference (`--eval-seq-logits`, 1,000-resample paired bootstrap 95% CIs):
-    - **`XeBit4.3` Compact** (`16.24 GiB` VRAM): WT2 KL `0.1165` (`85.5% / 98.9% / 99.5%`), Code KL `0.1915` (`90.6% / 98.7% / 99.4%`)
-    - **`XeBit4.9` Standard** (`18.74 GiB` VRAM, recommended): WT2 KL `0.0749` (`88.1% / 99.5% / 99.8%`), Code KL `0.1351` (`91.9% / 99.4% / 99.8%`), `221.5 tok/s` MTP-2 / `214.8 tok/s` DFlash-2 (`2× B70 TP=2`, `ndiff=0`)
-    - **`XeBit6.1` Ultra** (`23.66 GiB` VRAM): WT2 KL `0.0660` (`89.5% / 99.3% / 99.7%`), Code KL `0.1208` (`92.6% / 99.2% / 99.6%`), fits **`1M + Vision`** on `2× B65/B70`
-    - **`XeBit8.6` Max** (`33.58 GiB` VRAM, `TP=2`): WT2 KL `0.0455` (`0.0318` / `99.95%` Top-10 with `--bf16-head`), Code KL `0.0930` (`0.0683` / `94.3%` Top-1 with `--bf16-head`), fits **`896K`** on `2× B65/B70`
+  - **Lossless W8A16 VNNI Hyper-Connections (HC) & Per-Row W8A16 `lm_head` by default** (`qwen4_i8_lm_head_row_w8a16`): keeps activations in BF16 against per-row INT8 VNNI weights (`-84%` RMSE vs W8A8 `actq8`, `0` extra VRAM, `100%` DFlash-2 compatible; legacy `--bf16-head` and `--bf16-hc` flags remain available).
+  - Runtime-faithful `--eval-seq-logits` mean KL & Top-1 / Top-5 / Top-10 on **`n = 2,048 (4×512 windows)` per domain** (`4,096` tokens total across WikiText-2 + Code) vs unquantized **BF16 gold reference** (not directly comparable across different eval harnesses):
+    - **`XeBit4.3` Compact** (`16.24 GiB` weight VRAM, `16.98 GiB` @ 12K): WT2 KL `0.11106` (`85.99% / 98.93% / 99.56%`), Code KL `0.18396` (`90.82% / 98.73% / 99.37%`)
+    - **`XeBit4.9` Standard** (`18.74 GiB` weight VRAM, `19.48 GiB` @ 12K `TP=1` / `10.44 GiB/GPU` `TP=2`, recommended): WT2 KL `0.06581` (`89.16% / 99.66% / 99.95%`), Code KL `0.11622` (`92.58% / 99.46% / 99.76%`)
+    - **`XeBit6.1` Ultra** (`23.66 GiB` weight VRAM, `24.40 GiB` @ 12K): WT2 KL `0.05206` (`90.53% / 99.71% / 99.90%`), Code KL `0.10755` (`92.38% / 99.56% / 99.76%`), fits **`1M + Vision`** on `2× B65/B70`
+    - **`XeBit8.6` Max** (`32.22 GiB` weight VRAM `TP=2`, `17.84 GiB/GPU` @ 12K): WT2 KL `0.03194` (`91.55% / 99.80% / 99.95%`), Code KL `0.06848` (`94.09% / 99.51% / 99.85%`), fits **`896K`** on `2× B65/B70`
+- **Turbo Kernel & Systems Pack (Waves 1, 2A, 2B)**:
+  - `mmap-fast` PLE startup (`~6.86s` cold CLI load on `XeBit4.9 TP=1` without `mlock` rlimit; probes `mlock()` before `MADV_HUGEPAGE` to avoid Linux 7.0 THP collapse), persistent 8-thread `NgramWorkerPool` (`0.76 ms → 0.06–0.07 ms`, `11×`), and 32 pre-recorded Level-Zero replay graphs (`warmup_graphs` in `~37 ms`).
+  - `2.2–2.6×` Prefill Pack: auto `prefill_chunk=2048` (`+0.43 GiB` arena), `tile128` MoE prefill (`qwen4_moe_w4a8_dpas_tile128_bf16`, `qwen4_i8_moe_prefill_tile128`), fused SLM MoE bucketing (`qwen4_moe_bucket_slm`), native W8A8 INT8 DPAS dense prefill (`qwen4_i8_row_w8a8_prefill`, opt-out `XE_I8_PREFILL_BF16=1`), 128-GRF 0-spill `qwen4_qsa_sparse_attn_stage1`, `routed_grp_x4` for INT8-shared tiers, and `TP=2` standalone `M > 1` all-reduce.
+  - **Quiet-host `n=3` verified speeds** (`1×`/`2× Arc Pro B70`, `--max-seq 12288`, `chunk=2048`, `--no-vision`, `--no-prefix-cache`, warm `n=3` median, prompts: Python A* `54/512` `0K`, `1,999/16` `2K`, `8,075/128` `8K`, all 5 configs `96/96` bit-exact `Serial == MTP-2 == DFlash-2`, `ndiff = 0`):
+    - **`2K / 8K` Prefill:** up to **`7,728.6 / 6,419.8 tok/s`** (`1× B70`, `XeBit4.9`) and **`8,642.6 / 7,775.0 tok/s`** (`2× B70 TP=2`, `XeBit4.9`); `XeBit8.6 TP=2` reaches `7,943.1 / 7,253.2 tok/s`.
+    - **Serial `0K` (`8K`) Decode:** **`116.93 tok/s`** (`106.08`) on `1× B70 XeBit4.9` (`115.59` `XeBit4.3`, `114.12` `XeBit6.1`) and **`140.64 tok/s`** (`124.84`) on `2× B70 TP=2 XeBit4.9` (`134.40` on `XeBit8.6`).
+    - **DFlash-K7 `0K` (`8K`) Decode:** **`199.23–224.67 tok/s`** on `1× B70` (`224.67` `XeBit4.3`, `199.23` `XeBit4.9`, `197.83` `XeBit6.1`) and **`218.20–221.87 tok/s`** on `2× B70 TP=2` (`221.87` `XeBit4.9`, `218.20` `XeBit8.6`).
+    - **Looped `T=3` (`XeBit4.9`, `1× B70 TP=1`, `54/512`):** **`60.19 tok/s`** Serial / **`123.90 tok/s`** DFlash-K7 (`695.7 tok/s` prefill, `ndiff = 0`).
+- **First-Class Add-On Manager (`xe-serve addon list | install | path | remove`)**: Pinned commit + SHA-256 verification for optional third-party add-ons (`dflash`, `loop`), plus fixed bare `--dflash --dflash-k 7` CLI resolution. Upstream `RadixArk/Qwen4-35B-A3B-Dflash2` declares no license file, is strictly an optional third-party add-on, and is **not bundled** with `xe-serve`.
 - **Native Qwen4 Vision (`--vision` / `--no-vision`)**: 27-layer BF16 ViT + merger in native Level Zero (`kernels/qwen4_vision.cl`, `851.8 MiB` bundled `qwen4_vision.safetensors` inside every tier), OpenAI `image_url` & Anthropic `image` blocks, and live-verified two-different-images same-text prefix-cache isolation.
-- **Native Multi-Protocol APIs**: `POST /v1/messages` + `POST /v1/messages/count_tokens` (Anthropic Messages API for Claude Code), `POST /v1/responses` (OpenAI Responses API for Codex), `GET /v1/capabilities`, `GET /v1/models/<id>`, and `max_model_len` on `GET /v1/models`.
+- **Native Multi-Protocol APIs & Agent Launcher**: `POST /v1/messages` + `POST /v1/messages/count_tokens` (Anthropic Messages API), `POST /v1/responses` (OpenAI Responses API), `GET /v1/capabilities`, `GET /v1/models/<id>`, `max_model_len` on `GET /v1/models`, and `xe-serve agent <harness>` / `env` / `stop`.
 - **Hardware-Cap Simulation & Smaller-GPU Controls (`--vram-cap <GiB>`, `--no-mtp`)**: Hard Level-Zero allocator cap (`--vram-cap`) used to verify `1× B60` (`224K` Compact / `112K` Standard / `256K` Compact `--no-mtp`), `2× B580` (`128K` Compact `--no-mtp`), and `2× B50` (`256K` Standard) before release.
-- **Experimental Recurrent-Depth Looping (`--loop <dir> --loop-depth 1|2|3`)** (`kernels/qwen4_loop.cl`, Issue #8): Opt-in runtime for `sliderforthewin/Looped-Qwen4-35B-A3B` (`+22.8 MiB` VRAM, 0-spill). Honest claim boundary: 4,096-token WT2/Code KL deltas vs `T=1` are within benchmark noise; `T=1` stays default.
-- **HTTP / Serving Hardening**: `--api-key` / `XE_SERVE_API_KEY`, `--max-body-mb <N>` (default raised `16 MiB → 64 MiB` for Vision & 256K+ prompts), `--host localhost` / `getaddrinfo()` binding, 5s SSE `: keep-alive` & Anthropic `ping` during cold prefills, and `POLLRDHUP` prefill disconnect abort.
+- **Experimental Recurrent-Depth Looping (`--loop [--loop-depth 1|2|3]`)** (`kernels/qwen4_loop.cl`, Issue `#8`): Opt-in third-party add-on runtime for `sliderforthewin/Looped-Qwen4-35B-A3B` (MIT). Exact VRAM overhead for `T=3` on `TP=1`: **`+0.2 GiB weights/buffers + 16.5 KiB/tok` KV** (`+2.27 GiB` at `128K`). Bit-exact with `--dflash` (`ndiff = 0`); `T=1` stays default.
+- **HTTP / Serving Hardening**:
+  - `--api-key` / `XE_SERVE_API_KEY`, `--max-body-mb <N>` (default raised `16 MiB → 64 MiB` for Vision & 256K+ prompts), and `--host localhost` / `getaddrinfo()` binding.
+  - **Fail-closed sampling validation (Issue `#11`, `@onzaro`):** HTTP `400` on non-default `min_p != 0` and `typical_p != 1.0`.
+  - **End-to-end streaming keep-alives (Issue `#14`, `@onzaro`):** 5 s SSE `: keep-alive` comments and Anthropic `ping` heartbeats across queue-wait (`submit()`), cold prefill, and tool-call buffering, plus `POLLRDHUP` client disconnect abort.
 - **Tier-2 Prefix-Cache Upgrades**: `Tier2CheckpointPlan` (64-row natural boundary alignment + system+tools boundary mid-prompt snapshots) and clamped `Qwen4DFlash2Drafter::capture_kv_snapshot()` (`min(valid_tokens, ring_cap_)`).
 
 ### Community Credits
-Huge thanks to everyone who contributed real hardware receipts, bug reports, and architecture feedback for `v0.5.0`:
-- **`@jds1-ai`** (#3): `1×` & `2× Arc Pro B60` (`bmg_g21`) receipts + Tier-2 prefix-cache boundary & DFlash KV snapshot diagnostics.
-- **`@maxious`** (#3, `vllm-hf-int4-g16-xpu#21`): `2× Arc Pro B60` TP=2 validation (`142.3 / 211.1 tok/s`) and IGC `bmg_g21` spill diagnostics.
-- **`@timnevits`** (#7): First `1× Arc Pro B65` (`bmg_g31`, 32 GB) 262K validation sweep (`115.3 / 156.2 tok/s`, `15/15` retrieval).
-- **`@Danmoreng`** (#5): Static audit items, HTTP API parity quick wins (`--max-body-mb`, `max_model_len`, `--host localhost`), and `v0.6.0` serving roadmap proposals.
-- **`@CDC6600`** (#8): `Looped-Qwen4-35B-A3B` recurrent-depth feature proposal & architecture notes.
-- **`@VisorDTE`** (`vllm-hf-int4-g16-xpu#15`) & **`@Captain-Tripps`** (`vllm-hf-int4-g16-xpu#8`): `1× Arc Pro B50 (16 GB)` hardware report and `4× B70` multi-GPU Level Zero exchange guardrails.
-- Upstream/community artifacts: **`RadixArk`** (`Qwen4-35B-A3B-Dflash2`) and **`sliderforthewin`** (`Looped-Qwen4-35B-A3B`).
+Huge thanks to everyone who contributed real hardware receipts, bug reports, tests, and architecture feedback for `v0.5.0`:
+- **`@jds1-ai`** (`#2`, `#3`, `#6`): `1×` & `2× Arc Pro B60` (`bmg_g21`) receipts + `RLIMIT_MEMLOCK`, Tier-2 prefix-cache boundary & DFlash KV snapshot diagnostics.
+- **`@maxious`** (`#3`, `vllm-hf-int4-g16-xpu#21`): `2× Arc Pro B60` `TP=2` validation (`142.3 / 211.1 tok/s`) and IGC `bmg_g21` spill diagnostics.
+- **`@timnevits`** (`#7`): First `1× Arc Pro B65` (`bmg_g31`, 32 GB) `262K` validation sweep (`115.3 / 156.2 tok/s`, `15/15` retrieval) and `v0.4.2` 32K hybrid prefix-cache receipt (`10,410.7 ms → 61.3 ms` ~170× immediate, `153.2 ms` ~68× revisit, `15/15` byte-identical + `6/6` exact code revisits).
+- **`@Danmoreng`** (`#5`): Static audit items, HTTP API parity quick wins (`--max-body-mb`, `max_model_len`, `--host localhost`), and `v0.6.0` serving roadmap proposals.
+- **`@CDC6600`** (`#8`): `Looped-Qwen4-35B-A3B` recurrent-depth feature proposal & architecture notes.
+- **`@VisorDTE`** (`vllm-hf-int4-g16-xpu#15`) & **`@Captain-Tripps`** (`vllm-hf-int4-g16-xpu#8`): `1× Arc Pro B50 (16 GB)` hardware report and `4× B70` multi-GPU Level-Zero exchange guardrails.
+- **`@onzaro`** (`#11`, `#14`): Fail-closed `min_p`/`typical_p` validation and streaming heartbeat reports across queue-wait, prefill, and tool-call buffering.
+- **`@hnasheralneam`** (`#9`, PR `#10`/`#12`): Qwen4 host RAM startup accounting, bounded prefix-cache snapshots, and metrics proposals.
+- **`@harpsychord`** (PR `#13`): Dynamic hybrid prefix-cache bit-exactness test suite and verification feedback.
+- Upstream/community artifacts: **`RadixArk`** (`Qwen4-35B-A3B-Dflash2`, optional third-party add-on with no license file, not bundled) and **`sliderforthewin`** (`Looped-Qwen4-35B-A3B`, MIT).
 
 ---
 

@@ -952,6 +952,8 @@ bool parse_sampling_overrides(const JsonVal& body, const xe2::SamplingParams& de
     if (!check_unsupported_penalty("presence_penalty", 0.0)) return false;
     if (!check_unsupported_penalty("frequency_penalty", 0.0)) return false;
     if (!check_unsupported_penalty("repetition_penalty", 1.0)) return false;
+    if (!check_unsupported_penalty("min_p", 0.0)) return false;
+    if (!check_unsupported_penalty("typical_p", 1.0)) return false;
     if (body.has("seed") && body.at("seed").type == JsonVal::Number) {
         s.seed = (uint64_t)body.at("seed").as_int((int64_t)defaults.seed);
     } else {
@@ -1456,6 +1458,12 @@ std::string build_capabilities_json(const HttpServerConfig& cfg, const Tokenizer
            ",\"prefix_cache\":" + (cfg.prefix_cache ? "true" : "false") +
            ",\"vision\":" + (cfg.vision ? "true" : "false") +
            ",\"vision_vram_mib\":" + std::to_string(cfg.vision ? cfg.vision_vram_mib : 0) +
+           ",\"loop_depth\":" + std::to_string(cfg.loop_depth > 1 ? cfg.loop_depth : 1) +
+           ",\"loop\":" + (cfg.loop_depth > 1
+               ? (std::string("{\"sha256\":") + json_escape(cfg.loop_sha256) +
+                  ",\"zero_gates\":" + (cfg.loop_zero_gates ? "true" : "false") + "}")
+               : std::string("null")) +
+           ",\"drafter\":" + json_escape(cfg.drafter.empty() ? "none" : cfg.drafter) +
            ",\"auth\":" + (cfg.api_key.empty() ? "false" : "true") +
            ",\"idle_exit_seconds\":" + idle +
            ",\"version\":" + json_escape(cfg.version) + "}";
@@ -1600,6 +1608,7 @@ int run_openai_http_server(
                                    ",\"device\":" + json_escape(cfg.device_name) +
                                    ",\"vram_gib\":" + std::string(vbuf) +
                                    ",\"max_seq\":" + std::to_string(cfg.max_seq) +
+                                   ",\"loop_depth\":" + std::to_string(cfg.loop_depth > 1 ? cfg.loop_depth : 1) +
                                    ",\"version\":" + json_escape(cfg.version) + "}";
                 send_http_json(cfd, 200, "OK", body, cfg.cors_origin);
                 return;

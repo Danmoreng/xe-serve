@@ -44,8 +44,8 @@ public:
     static constexpr int kWarmupSteps = 3;
 
     explicit Qwen4AdaptiveK(bool tp) {
-        static constexpr double v1[kMaxK + 1] = {6.9, 8.2, 9.1, 9.8, 10.3, 10.8, 11.3, 11.7};   // 1x B70, M = 1..8
-        static constexpr double v2[kMaxK + 1] = {5.7, 6.5, 7.1, 7.6, 8.1, 8.5, 8.85, 9.15};     // TP=2
+        static constexpr double v1[kMaxK + 1] = {9.0, 10.2, 11.4, 12.8, 14.4, 16.0, 17.5, 18.8}; // 1x B70 W8A16 HC, M = 1..8
+        static constexpr double v2[kMaxK + 1] = {7.0, 7.6, 8.4, 9.8, 11.8, 13.4, 14.8, 16.2};   // TP=2 W8A16 HC, M = 1..8
         for (int m = 1; m <= kMaxK + 1; ++m) ver_ms_[m] = tp ? v2[m - 1] : v1[m - 1];
         for (int d = 0; d < kMaxK; ++d) ema_acc_[d] = kAccPrior;
     }
@@ -89,6 +89,14 @@ public:
     void observe_time(int m_ver, double verify_ms, double fixed_ms, bool clean) {
         if (!clean || m_ver < 2 || m_ver > kMaxK + 1) return;
         ema_time(ver_ms_[m_ver], verify_ms);
+        ++time_obs_[m_ver];
+        for (int m = m_ver + 1; m <= kMaxK + 1; ++m) {
+            if (time_obs_[m] == 0) {
+                const double slope = (ver_ms_[m_ver] - ver_ms_[1]) / (double)(m_ver - 1);
+                const double est = ver_ms_[m_ver] + std::max(0.25, slope) * (double)(m - m_ver);
+                if (est < ver_ms_[m]) ver_ms_[m] = est;
+            }
+        }
         ema_time(fixed_ms_, fixed_ms);
     }
 
@@ -112,6 +120,7 @@ private:
     double fixed_ms_ = 2.0;
     double ema_acc_[kMaxK] = {};
     int n_obs_[kMaxK] = {};
+    int time_obs_[kMaxK + 2] = {};
     int steps_ = 0;
 };
 

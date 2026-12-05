@@ -72,6 +72,10 @@ struct HttpServerConfig {
     bool prefix_cache = false;
     bool vision = false;
     int vision_vram_mib = 0;
+    int loop_depth = 1;
+    std::string loop_sha256;
+    bool loop_zero_gates = false;
+    std::string drafter = "none";
     // CPU-only image header + smart_resize probe (validates image and computes exact merged token count
     // before touching the GPU, so /v1/messages/count_tokens and 400 validation need no GPU lock).
     using VisionProbeFn = std::function<bool(const uint8_t* bytes, size_t len,

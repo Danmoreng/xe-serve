@@ -240,10 +240,18 @@ public:
     ze_kernel_handle_t k_i8_row_dec_  = nullptr;   // qwen4_i8_row_decode:  int8_had128 dense, M = 1..16 (VNNI)
     ze_kernel_handle_t k_i8_g128_pre_ = nullptr;   // qwen4_i8_g128_prefill: int8_g128 dense, M > 16 (VNNI)
     ze_kernel_handle_t k_i8_row_pre_  = nullptr;   // qwen4_i8_row_prefill:  int8_had128 dense, M > 16 (VNNI)
+    ze_kernel_handle_t k_i8_row_w8a8_pre_ = nullptr; // qwen4_i8_row_w8a8_prefill: W8A8 INT8 DPAS (314 TOPS)
+    ze_kernel_handle_t k_actq8_rows_      = nullptr; // qwen4_actq8_rows: per-row BF16 -> INT8+scale
     ze_kernel_handle_t k_i8_moe_dec_  = nullptr;   // qwen4_i8_moe_decode:  routed experts, M = 1..8 (VNNI)
     ze_kernel_handle_t k_i8_moe_pre_  = nullptr;   // qwen4_i8_moe_prefill: routed experts, M > 8 (VNNI)
+    ze_kernel_handle_t k_i8_moe_pre_t128_ = nullptr; // qwen4_i8_moe_prefill_tile128 (zero-A_slm, 0-barrier)
     ze_kernel_handle_t k_i8_silu_had_ = nullptr;   // qwen4_i8_silu_mul_had128: fused shared silu_mul + FWHT128
     ze_kernel_handle_t k_i8_lmh_row_  = nullptr;   // qwen4_i8_lm_head_row_w8a16: lossless BF16-act per-row VNNI lm_head
+    ze_kernel_handle_t k_hc_down_w8a16_dec_sk_ = nullptr; // qwen4_hc_down_w8a16_dec_sk (128-GRF, 0-spill)
+    ze_kernel_handle_t k_hc_up_w8a16_dec_f_    = nullptr; // qwen4_hc_up_w8a16_dec_f (128-GRF, 0-spill)
+    ze_kernel_handle_t k_hc_down_w8a16_pre_    = nullptr; // qwen4_hc_down_w8a16_pre (256-GRF, 0-spill)
+    ze_kernel_handle_t k_hc_up_w8a16_pre_      = nullptr; // qwen4_hc_up_w8a16_pre (256-GRF, 0-spill)
+    bool use_w8a16_hc_ = true;
     std::string kernel_dir_;
     bool i8_tiers_needed_ = false;    // a loaded tensor is a checkpoint INT8 tier
     bool i8_tiers_loaded_ = false;
@@ -297,6 +305,7 @@ public:
     ze_kernel_handle_t k_moe_group_m8_    = nullptr;
     ze_kernel_handle_t k_moe_x4_gu_grp_   = nullptr;
     ze_kernel_handle_t k_moe_x4_dn_grp_   = nullptr;
+    ze_kernel_handle_t k_moe_x4_dn_grp_routed_ = nullptr;
     ze_kernel_handle_t k_moe_x4_gu_bf16_xmx_grp_ = nullptr;
     ze_kernel_handle_t k_moe_x4_dn_bf16_xmx_grp_ = nullptr;
     bool moe_grp_verify_ = true;  // XE_MOE_GRP_VERIFY=0: M = 2..8 steps keep the per-pair _sh kernels
@@ -404,6 +413,10 @@ public:
     ze_kernel_handle_t k_moe_bzero_ = nullptr;
     ze_kernel_handle_t k_moe_bcount_ = nullptr;
     ze_kernel_handle_t k_moe_bscan32_ = nullptr;
+    ze_kernel_handle_t k_moe_bucket_slm_   = nullptr;
+    ze_kernel_handle_t k_moe_gather_bf16_  = nullptr;
+    ze_kernel_handle_t k_silu_mul_vec_     = nullptr;
+    ze_kernel_handle_t k_moe_w4a8_tile128_ = nullptr;
     ze_kernel_handle_t k_moe_bscatter_ = nullptr;
     ze_kernel_handle_t k_moe_actq8_ = nullptr;
     ze_kernel_handle_t k_moe_w4a8_dpas_ = nullptr;
@@ -625,8 +638,11 @@ public:
     void reset_tp_sync_state();
 
     void attach_loop_adapter(const std::string& kernel_dir, const std::string& loop_dir, int loop_depth);
+    void warmup_graphs(int max_verify_m, bool include_topk);
     bool has_loop_adapter() const { return loop_.enabled; }
     int loop_depth() const { return loop_.num_passes; }
+    const std::string& loop_sha256() const { return loop_.sha256; }
+    bool loop_zero_gates() const { return loop_.zero_gates; }
     void reset_state();
     void set_vision_context(const Qwen4VisionContext& ctx);
     void clear_vision_context();
@@ -779,6 +795,7 @@ public:
     ~Qwen4TPGroup();
     void set_use_graph_replay(bool v);
     void attach_loop_adapter(const std::string& kernel_dir, const std::string& loop_dir, int loop_depth);
+    void warmup_graphs(int max_verify_m, bool include_topk);
     void check_tp_errors();
     void reset_state();
     void set_vision_context(const Qwen4VisionContext& ctx);

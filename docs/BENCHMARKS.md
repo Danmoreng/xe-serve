@@ -45,6 +45,50 @@ Or run a quick single-turn CLI chat without starting a server:
 
 ---
 
+## `v0.5.0` Quiet-Host `n=3` Verified Matrix (`Qwen4-35B-A3B` 4-Tier + `Looped T=3`)
+
+> **Upgrading from `v0.4.x`?** See [`docs/AGENT-UPGRADE-v0.5.0.md`](AGENT-UPGRADE-v0.5.0.md) for the mandatory kernel rebuild and 60-second verification checklist. For GPU fit & context limits across `B570 → 2× B70`, see [`docs/QUANTIZATION-TIERS.md`](QUANTIZATION-TIERS.md).
+
+### Benchmark Shape (Exact)
+- **Hardware:** `1×` or `2× Intel Arc Pro B70` (`bmg_g31`, 32 GB, 230 W), quiet host.
+- **Engine & Flags:** `xe-serve v0.5.0` (lossless W8A16 VNNI Hyper-Connections + per-row W8A16 `lm_head` default, Turbo Waves 1/2A/2B), `--max-seq 12288`, `--prefill-chunk 2048` (`chunk=2048`), `--no-vision`, `--no-prefix-cache`, warm **`n=3` median** (`spread% = (max - min) / med × 100`).
+- **Prompts:**
+  - `0K` decode (`Serial` / `DFlash-K7`): Python A* prompt (`54` prompt tokens, `512` completion tokens)
+  - `2K` prefill: `1,999` prompt tokens, `16` completion tokens
+  - `8K` context (`Serial` / `DFlash-K7`): `8,075` prompt tokens, `128` completion tokens
+- **Greedy Parity Gate:** All 5 base configs verified **`96/96` bit-exact** (`Serial == MTP-2 == DFlash-2`, `ndiff_mtp2 = 0`, `ndiff_dflash = 0`); `Looped T=3` verified bit-exact with `--dflash` (`ndiff = 0`).
+- **Cold CLI Load:** **`~6.86s`** with `mmap-fast` PLE (no `mlock` rlimit, `XeBit4.9 TP=1`), plus **32 pre-recorded Level-Zero replay graphs** in **`~37 ms`**.
+
+### Quiet-Host `n=3` Throughput Table (`tok/s`, Median & Spread%)
+
+| Config | Weight VRAM (`12K` Alloc) | `2K` Prefill (`spread%`) | `8K` Prefill (`spread%`) | Serial `0K` Dec (`spread%`) | Serial `8K` Dec (`spread%`) | DFlash-K7 `0K` Dec (`spread%`) | DFlash-K7 `8K` Dec (`spread%`) | Parity |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| **`XeBit4.3`** (`1× B70 TP=1`) | `16.24` (`16.98 GiB`) | `7,392.0` (`0.18%`) | `6,175.7` (`0.16%`) | `115.59` (`3.62%`) | `104.11` (`2.21%`) | **`224.67`** (`3.07%`) | **`189.72`** (`3.86%`) | `96/96 ndiff=0` |
+| **`XeBit4.9`** (`1× B70 TP=1`) | `18.74` (`19.48 GiB`) | **`7,728.6`** (`0.03%`) | **`6,419.8`** (`0.08%`) | **`116.93`** (`2.44%`) | **`106.08`** (`3.70%`) | `199.23` (`4.50%`) | `165.76` (`3.37%`) | `96/96 ndiff=0` |
+| **`XeBit6.1`** (`1× B70 TP=1`) | `23.66` (`24.40 GiB`) | `7,504.7` (`0.07%`) | `6,256.9` (`0.24%`) | `114.12` (`3.23%`) | `103.20` (`3.25%`) | `197.83` (`1.22%`) | `158.17` (`7.42%`) | `96/96 ndiff=0` |
+| **`XeBit4.9`** (`2× B70 TP=2`) | `18.74` (`10.44 GiB/GPU`) | **`8,642.6`** (`0.30%`) | **`7,775.0`** (`4.09%`) | **`140.64`** (`3.26%`) | **`124.84`** (`4.73%`) | **`221.87`** (`2.54%`) | **`205.26`** (`3.40%`) | `96/96 ndiff=0` |
+| **`XeBit8.6`** (`2× B70 TP=2`) | `32.22` (`17.84 GiB/GPU`) | `7,943.1` (`0.17%`) | `7,253.2` (`0.02%`) | `134.40` (`2.28%`) | `121.43` (`2.56%`) | `218.20` (`3.02%`) | `183.62` (`0.56%`) | `96/96 ndiff=0` |
+| **`Looped T=3`** (`XeBit4.9`, `1× B70`) | `+0.2 GiB + 16.5 KiB/tok`* | `695.7` (`0.03%`, 54-tok) | — | `60.19` (`2.72%`) | — | **`123.90`** (`2.36%`) | — | `ndiff=0` |
+
+*\*`Looped T=3` (`sliderforthewin/Looped-Qwen4-35B-A3B`, experimental third-party add-on) adds `+0.2 GiB weights/buffers + 16.5 KiB/tok` KV on `TP=1` (`+2.27 GiB` at `128K`). DFlash-2 (`RadixArk/Qwen4-35B-A3B-Dflash2`) is an optional third-party add-on with no upstream license file and is not bundled with `xe-serve`.*
+
+### Runtime-Faithful 4-Tier Quality (`v0.5.0` W8A16-HC + W8A16 `lm_head` Default)
+
+Measured directly via `xe-serve v0.5.0 --eval-seq-logits` on **`n = 2,048 (4×512 windows)` per domain** (`4,096` tokens total across WikiText-2 + Code) against the unquantized **BF16 gold reference**. Do not rank raw KL figures directly against other harnesses/token slices (e.g., `4×512` vs `80×4096`); quantization approximates BF16 and never claims to beat it.
+
+| Tier | Rung | Weight VRAM | WT2 Mean KL ↓ | WT2 Top-1 / 5 / 10 | Code Mean KL ↓ | Code Top-1 / 5 / 10 |
+|---|---|---:|---:|---|---:|---|
+| **`XeBit4.3`** | Compact | `16.24 GiB` | `0.11106` | `85.99% / 98.93% / 99.56%` | `0.18396` | `90.82% / 98.73% / 99.37%` |
+| **`XeBit4.9`** | **Standard** | `18.74 GiB` | **`0.06581`** | **`89.16% / 99.66% / 99.95%`** | **`0.11622`** | **`92.58% / 99.46% / 99.76%`** |
+| **`XeBit6.1`** | Ultra | `23.66 GiB` | **`0.05206`** | **`90.53% / 99.71% / 99.90%`** | **`0.10755`** | **`92.38% / 99.56% / 99.76%`** |
+| **`XeBit8.6`** | Max (`TP=2`) | `32.22 GiB` | **`0.03194`** | **`91.55% / 99.80% / 99.95%`** | **`0.06848`** | **`94.09% / 99.51% / 99.85%`** |
+
+### Community Hardware Receipts (`Arc Pro B65` 32K Hybrid Prefix Cache)
+
+- **`1× Arc Pro B65 (bmg_g31, 32 GB)` (`v0.4.2`, Issue `#7`, `@timnevits`):** 32K hybrid prefix-cache TTFT dropped **`10,410.7 ms → 61.3 ms`** (**`~170×`** immediate hit) and **`153.2 ms`** (**`~68×`** revisit), with **`15/15` byte-identical** outputs and **`6/6` exact code revisits** (building on `@timnevits`'s earlier `v0.3.4` `43K–262K` sweep with `15/15` retrieval).
+
+---
+
 ## Qwen4-35B-A3B Native Xe2 Engine (`v0.4.2`) — `1× B70`, `2× B70 (--tp 2)`, & Continuous Batching
 
 `xe-serve` includes day-0 native Intel Xe2 support for **`Qwen/Qwen4-35B-A3B`** (40L hybrid Gated DeltaNet + native Query-Aware Sparse Attention + 256-expert MoE + Hyper-Connections + 160M-row PLE N-gram table + built-in MTP speculative decoding), multi-GPU **`--tp N`**, OpenAI HTTP/SSE **`--max-concurrent C`** continuous batching (with automatic single-user MTP), and **Low-RAM `--ngram-residency auto`** (`O_DIRECT` NVMe streaming + bounded row cache so **8–16 GB RAM hosts** run at full INT8 N-gram fidelity with only **`4.15 GiB` peak host RAM**).
@@ -145,6 +189,7 @@ Same-session head-to-head on **Intel Arc Pro B70 (`bmg_g31`, 230 W)** (`Qwen4-35
   - `1× & 2× Arc Pro B60` (`v0.4.1/v0.4.2`, Issue #3, `@jds1-ai` & `@maxious`): **`105.1 / 170.6 tok/s`** (`1× B60`), **`126.3 / 219.8 tok/s`** (`2× B60 TP=2 + DFlash-2`, 32K warm TTFT `10.65 s → 87 ms / 197 ms`), and **`142.3 / 211.1 tok/s`** (`2× B60 XeBit4`, `@maxious`).
 - **Community `Arc Pro B65 (bmg_g31, 32 GB)` Receipt (Issue #7, thanks `@timnevits`!):**
   - `1× Arc Pro B65` (`v0.3.4`, `Qwen4-35B-A3B-XeBit3.6m` & `XeBit4`): **`115.3 / 156.2 tok/s`** (serial / MTP-1), **`124.8 → 63.4 tok/s`** across `43K–262K` context sweep with **`15/15` retrieval** and `24.91 GiB` peak VRAM.
+  - `1× Arc Pro B65` (`v0.4.2`, 32K hybrid prefix cache, `@timnevits`): **`10,410.7 ms → 61.3 ms`** (**`~170×`** immediate) and **`153.2 ms`** (**`~68×`** revisit), **`15/15` byte-identical** + **`6/6` exact code revisits**.
 
 ### `Qwen4-35B-A3B` Quantization Fidelity (`XeBit4` vs `BF16` vs `UD-Q4_K_XL`)
 
