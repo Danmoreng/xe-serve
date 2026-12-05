@@ -20,6 +20,7 @@ struct GenerateRequest {
 
 struct GenerateStats {
     int prompt_tokens = 0;
+    int cached_tokens = 0;
     int completion_tokens = 0;
     double prefill_ms = 0.0;
     double decode_ms = 0.0;

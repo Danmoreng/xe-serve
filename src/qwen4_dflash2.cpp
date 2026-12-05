@@ -663,6 +663,37 @@ void Qwen4DFlash2Drafter::alloc_scratch() {
     for (size_t r = 1; r < B; ++r) std::memcpy(h_blk_emb_ + r * H, mask_row, H * 2);
 }
 
+void Qwen4DFlash2Drafter::capture_kv_snapshot(std::vector<std::vector<uint8_t>>& k_out,
+                                              std::vector<std::vector<uint8_t>>& v_out) {
+    l0_.drain_deferred();
+    l0_.sync();
+    const size_t kv_bytes = (size_t)ring_cap_ * (size_t)cfg_.num_kv_heads * (size_t)cfg_.head_dim * 2ULL;
+    k_out.resize(layers_.size());
+    v_out.resize(layers_.size());
+    for (size_t l = 0; l < layers_.size(); ++l) {
+        k_out[l].resize(kv_bytes);
+        v_out[l].resize(kv_bytes);
+        l0_.d2h(k_out[l].data(), layers_[l].k_cache, kv_bytes);
+        l0_.d2h(v_out[l].data(), layers_[l].v_cache, kv_bytes);
+    }
+    l0_.sync();
+}
+
+void Qwen4DFlash2Drafter::restore_kv_snapshot(const std::vector<std::vector<uint8_t>>& k_in,
+                                              const std::vector<std::vector<uint8_t>>& v_in) {
+    if (k_in.size() != layers_.size() || v_in.size() != layers_.size()) {
+        throw std::runtime_error("Qwen4DFlash2Drafter::restore_kv_snapshot: layer count mismatch");
+    }
+    l0_.drain_deferred();
+    for (size_t l = 0; l < layers_.size(); ++l) {
+        const void* kp = k_in[l].data();
+        const void* vp = v_in[l].data();
+        l0_.h2d(layers_[l].k_cache, kp, k_in[l].size());
+        l0_.h2d(layers_[l].v_cache, vp, v_in[l].size());
+    }
+    l0_.sync();
+}
+
 void Qwen4DFlash2Drafter::reset_state() {
     const size_t kv_bytes = (size_t)ring_cap_ * cfg_.num_kv_heads * 128 * 2;
     for (auto& lw : layers_) {

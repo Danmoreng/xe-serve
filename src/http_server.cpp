@@ -925,7 +925,8 @@ std::vector<std::string> parse_stop_strings(const JsonVal& body) {
 }
 
 std::string build_timings_json(const GenerateStats& st) {
-    double pre_tps = (st.prefill_ms > 0.0) ? (1000.0 * st.prompt_tokens / st.prefill_ms) : 0.0;
+    int new_prompt_toks = std::max(0, st.prompt_tokens - st.cached_tokens);
+    double pre_tps = (st.prefill_ms > 0.0) ? (1000.0 * (new_prompt_toks > 0 ? new_prompt_toks : st.prompt_tokens) / st.prefill_ms) : 0.0;
     double dec_tps = (st.decode_ms > 0.0) ? (1000.0 * st.completion_tokens / st.decode_ms) : 0.0;
     char buf[512];
     if (st.spec_drafted > 0) {
@@ -1464,7 +1465,8 @@ int run_openai_http_server(
                                 ",\"choices\":[],\"usage\":{\"prompt_tokens\":" + std::to_string(stats.prompt_tokens) +
                                 ",\"completion_tokens\":" + std::to_string(stats.completion_tokens) +
                                 ",\"total_tokens\":" + std::to_string(stats.prompt_tokens + stats.completion_tokens) +
-                                "},\"timings\":" + build_timings_json(stats) + "}\n\n";
+                                ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(stats.cached_tokens) +
+                                "}},\"timings\":" + build_timings_json(stats) + "}\n\n";
                             send_str(cfd, uch);
                         }
                         send_str(cfd, "data: [DONE]\n\n");
@@ -1495,7 +1497,8 @@ int run_openai_http_server(
                                ",\"finish_reason\":" + json_escape(stats.finish_reason) + "}]," +
                                "\"usage\":{\"prompt_tokens\":" + std::to_string(stats.prompt_tokens) +
                                ",\"completion_tokens\":" + std::to_string(stats.completion_tokens) +
-                               ",\"total_tokens\":" + std::to_string(stats.prompt_tokens + stats.completion_tokens) + "}," +
+                               ",\"total_tokens\":" + std::to_string(stats.prompt_tokens + stats.completion_tokens) +
+                               ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(stats.cached_tokens) + "}}," +
                                "\"timings\":" + build_timings_json(stats) + "}";
                     } else {
                         body = "{\"id\":" + json_escape(req_id) +
@@ -1505,7 +1508,8 @@ int run_openai_http_server(
                                ",\"finish_reason\":" + json_escape(stats.finish_reason) + "}]," +
                                "\"usage\":{\"prompt_tokens\":" + std::to_string(stats.prompt_tokens) +
                                ",\"completion_tokens\":" + std::to_string(stats.completion_tokens) +
-                               ",\"total_tokens\":" + std::to_string(stats.prompt_tokens + stats.completion_tokens) + "}," +
+                               ",\"total_tokens\":" + std::to_string(stats.prompt_tokens + stats.completion_tokens) +
+                               ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(stats.cached_tokens) + "}}," +
                                "\"timings\":" + build_timings_json(stats) + "}";
                     }
                     send_http_json(cfd, 200, "OK", body, cfg.cors_origin);

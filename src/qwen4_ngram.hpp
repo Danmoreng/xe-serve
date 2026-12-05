@@ -29,6 +29,7 @@
 #include <stdexcept>
 #include <string>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
@@ -84,7 +85,8 @@ public:
 
     void close() {
         if (mapped_ && mapped_ != MAP_FAILED) {
-            if (mlocked_) munlock(mapped_, mapped_size_);
+            if (mlocked_ && mlocked_bytes_ > 0) munlock(mapped_, mlocked_bytes_);
+            mlocked_bytes_ = 0;
             munmap(mapped_, mapped_size_);
         }
         mapped_ = nullptr;
@@ -326,12 +328,52 @@ public:
         for (uint64_t a : accs) sink ^= a;
         (void)sink;
 
+        struct rlimit rl{};
+        bool have_rl = (getrlimit(RLIMIT_MEMLOCK, &rl) == 0);
+        if (have_rl && rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur < mapped_size_ &&
+            (rl.rlim_max == RLIM_INFINITY || rl.rlim_max > rl.rlim_cur)) {
+            struct rlimit up{rl.rlim_max, rl.rlim_max};
+            if (setrlimit(RLIMIT_MEMLOCK, &up) == 0) rl.rlim_cur = rl.rlim_max;
+        }
         if (mlock(mapped_, mapped_size_) == 0) {
             mlocked_ = true;
+            mlocked_bytes_ = mapped_size_;
+        } else {
+            // Partial mlock fallback: pin as much of the table as RLIMIT_MEMLOCK allows (leaving 64 MiB headroom for L0 staging).
+            size_t lockable = 0;
+            if (have_rl && rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur > (128ULL << 20)) {
+                lockable = std::min(mapped_size_, (size_t)(rl.rlim_cur - (64ULL << 20)));
+                lockable &= ~((2ULL << 20) - 1); // 2 MiB hugepage alignment
+            }
+            if (lockable > 0 && mlock(mapped_, lockable) == 0) {
+                mlocked_ = true;
+                mlocked_bytes_ = lockable;
+            }
+        }
+        std::string mlock_status;
+        if (mlocked_ && mlocked_bytes_ == mapped_size_) {
+            mlock_status = "yes";
+        } else if (mlocked_ && mlocked_bytes_ > 0) {
+            char mbuf[64];
+            std::snprintf(mbuf, sizeof(mbuf), "partial-%.2f/%.2fGiB",
+                          (double)mlocked_bytes_ / 1073741824.0, (double)mapped_size_ / 1073741824.0);
+            mlock_status = mbuf;
+        } else {
+            mlock_status = "no-rlimit";
         }
         std::fprintf(stderr, "[Qwen4-PLE] Loaded %s (%s, %.2f GiB, %llu rows, residency=ram, mlock=%s)\n",
                      path.c_str(), fname, (double)table_bytes / (1024.0 * 1024.0 * 1024.0),
-                     (unsigned long long)num_rows, mlocked_ ? "yes" : "no-rlimit");
+                     (unsigned long long)num_rows, mlock_status.c_str());
+        if (mlocked_bytes_ < mapped_size_) {
+            double need_gib = (double)mapped_size_ / 1073741824.0;
+            double cur_gib  = (have_rl && rl.rlim_cur != RLIM_INFINITY) ? ((double)rl.rlim_cur / 1073741824.0) : -1.0;
+            std::fprintf(stderr,
+                         "[WARNING] RLIMIT_MEMLOCK (%.2f GiB) is below PLE table size (%.2f GiB); "
+                         "unpinned pages may cause a slower cold-start warm-up (~2K tokens).\n"
+                         "          Fix: run with `prlimit --memlock=unlimited:unlimited ...`, `ulimit -l unlimited`, "
+                         "or systemd `LimitMEMLOCK=infinity`.\n",
+                         cur_gib, need_gib);
+        }
     }
 
     inline void hash_at(const int32_t* tok_hist, int pos, uint64_t out_rows[16]) const {
@@ -500,6 +542,7 @@ private:
     size_t mapped_size_ = 0;
     const uint8_t* data_ = nullptr;
     bool mlocked_ = false;
+    size_t mlocked_bytes_ = 0;
     bool use_o_direct_ = false;
     size_t cache_slots_ = 0;
     size_t cache_mask_ = 0;

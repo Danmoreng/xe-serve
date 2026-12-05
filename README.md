@@ -45,7 +45,7 @@ Or run a quick single-turn CLI chat without starting a server:
 
 ---
 
-## Qwen4-35B-A3B Native Xe2 Engine (`v0.4.1`) — `1× B70`, `2× B70 (--tp 2)`, & Continuous Batching
+## Qwen4-35B-A3B Native Xe2 Engine (`v0.4.2`) — `1× B70`, `2× B70 (--tp 2)`, & Continuous Batching
 
 `xe-serve` includes day-0 native Intel Xe2 support for **`Qwen/Qwen4-35B-A3B`** (40L hybrid Gated DeltaNet + native Query-Aware Sparse Attention + 256-expert MoE + Hyper-Connections + 160M-row PLE N-gram table + built-in MTP speculative decoding), multi-GPU **`--tp N`**, OpenAI HTTP/SSE **`--max-concurrent C`** continuous batching (with automatic single-user MTP), and **Low-RAM `--ngram-residency auto`** (`O_DIRECT` NVMe streaming + bounded row cache so **8–16 GB RAM hosts** run at full INT8 N-gram fidelity with only **`4.15 GiB` peak host RAM**).
 
@@ -115,6 +115,21 @@ Same-session head-to-head on **Intel Arc Pro B70 (`bmg_g31`, 230 W)** (`Qwen4-35
   - **Async Single-Sync Pipeline & Exact Adaptive `K`:** Level-Zero queue-ordered `commit_verify + ingest_context + propose` (`XE_ASYNC_COMMIT=1`) overlaps Rank 1 commit with Rank 0 drafting under `--tp 2`. Confidence-calibrated Adaptive `K` (`XE_DFLASH_ADAPTIVE_K=1`, pre-draw `max(q_probs)` + EMA acceptance + online `verify(M)` cost curve) preserves exact target distributions (`chi2/df = 0.928`) while delivering **`+52.7%` Prose** speedup on `1× B70`.
   - **Sampler & Speculative Correctness Guards:** Denormal-temperature guard in `sample_small_logits` (`T <= 1e-39` argmax fallback); CLI `--dflash` fails closed if sampled `--top-k` is outside `1..64` (OpenAI HTTP server transparently falls back to non-speculative decode when clients omit `top_k`).
   - **Verified End-to-End:** All **15/15 kernel modules** pass 0-spill AOT compilation on `bmg_g21` + `bmg_g31` + SPIR-V; `tests/audit_static.py` `6/6`; `tests/test_wave3_cpu.cpp` `33/33`; `tests/test_tool_calling.py` `10/10` on both `1×` and `TP=2 + DFlash-2`; long-context needle retrieval (`OMEGA-4917`) pass at `8K`/`32K`/`64K` (`1×` & `TP=2`) and `128K` (`TP=2`, `5,478 tok/s` prefill, `162.3 tok/s` decode); `10/10` cold-start SHA-256 determinism.
+
+### `v0.4.2` Dynamic Hybrid Prefix Caching (`140×` Multi-Turn TTFT), `mlock` Hardening & Update Banner
+
+- **Dynamic Hybrid Prefix Caching (`--prefix-cache-mb N`, `--no-prefix-cache`):** Cross-request prefix caching is now **ON by default** across all `Qwen4-35B-A3B` `serve` modes (`1× B70`, `2× B70 --tp 2`, Serial, MTP, DFlash-2, and `--max-concurrent C`):
+  - **Tier 1 (Zero-Copy Live GPU Slot Reuse, 0 bytes extra RAM):** Keeps committed GDN recurrent state (`30 × S_state` + `conv_ring`), PLE conv1d ring, QSA KV + indexer state, MTP KV, and DFlash-2 sliding KV live in-place across consecutive turns (`0 ms` restore).
+  - **Tier 2 (Host-RAM LRU Hybrid State Snapshots):** Automatically snapshots complete hybrid states (`--prefix-cache-mb auto` uses `min(4096 MiB, 25% MemAvailable)` when `>= 8 GiB` RAM free, `0` on low-RAM hosts) at prefill boundaries so stripped `<think>` turns, regenerated turns, and multi-conversation switching restore in milliseconds instead of re-prefilling.
+  - **OpenAI API Reporting:** Returns standard `usage.prompt_tokens_details.cached_tokens` on both JSON and SSE streaming responses.
+  - **Verified Live on Intel Arc Pro B70 (`Qwen4-35B-A3B-XeBit4`, `--prefill-chunk 2048`):**
+    - Chunk-aligned Tier-2 restore vs `--no-prefix-cache` cold control: **100% bit-exact identical output** on `1× B70`, `2× B70 TP=2 + DFlash-2`, and `C=4 + MTP-1`.
+    - `1× B70` @ `12K` (`12,029` tok): Cold `1,917.7 ms` → **`38.6 ms` (`49.6×`)** Tier-1 live / **`38.8 ms` (`49.4×`)** Tier-2 snapshot.
+    - `1× B70` @ `32K` (`31,830` tok): Cold `5,685.1 ms` → **`41.4 ms` (`137.5×`)** Tier-1 live / **`40.5 ms` (`140.5×`)** Tier-2 snapshot.
+    - `2× B70 TP=2` + `DFlash-2` @ `32K`: Cold `4,774.6 ms` → **`39.6 ms` (`120.5×`, `393.5 tok/s` decode)** Tier-1 / **`40.3 ms` (`118.4×`, `298.3 tok/s` decode)** Tier-2.
+    - `1× B70` Concurrent `--max-concurrent 4 --mtp-k 1`: **`10/10`** official tool-calling suite PASS with prefix caching active.
+- **`residency=ram` `RLIMIT_MEMLOCK` Hardening (Issue #6, thanks `@jds1-ai`!):** Opportunistically raises soft `RLIMIT_MEMLOCK` up to hard limit, falls back to 2 MiB-aligned **partial `mlock()`** when `RLIMIT_MEMLOCK < table_size` (leaving 64 MiB headroom for Level-Zero staging), and logs an actionable `[WARNING]` recommending `prlimit --memlock=unlimited:unlimited`, `ulimit -l unlimited`, or systemd `LimitMEMLOCK=infinity` for flat cold-start decode from token 0.
+- **Non-Blocking Startup Update Banner (`--no-update-check` / `XE_NO_UPDATE_CHECK=1`):** 24h-cached async GitHub release check in `serve` mode notifies users when a newer `xe-serve` release is available without slowing startup or touching automated CLI benchmarks.
 
 ### `v0.4.1` Community Audit Fixes, `--bf16-head`, B60 Receipts & Quantization Fidelity
 
@@ -304,7 +319,7 @@ hf download SergiioB/Qwen3.8-27B-DFlash2-XeBit4 --local-dir ./models/qwen38-dfla
 
 ## Rebuilding Kernels (Optional — Only If Editing `kernels/*.cl`)
 
-Kernel binaries (`.bin` and `.spv`) are gitignored and distributed via GitHub Releases (`xe-serve-kernels-v0.4.1.tar.gz`, SHA-256 verified by `./install.sh`) or built locally with Intel `ocloc` + `python3`:
+Kernel binaries (`.bin` and `.spv`) are gitignored and distributed via GitHub Releases (`xe-serve-kernels-v0.4.2.tar.gz`, SHA-256 verified by `./install.sh`) or built locally with Intel `ocloc` + `python3`:
 
 ```bash
 bash kernels/build_all.sh

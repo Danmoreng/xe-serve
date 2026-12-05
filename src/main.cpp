@@ -1,6 +1,7 @@
 #include "drafter.hpp"
 #include "gemma4_model.hpp"
 #include "http_server.hpp"
+#include "update_check.hpp"
 #include "inkling2_dspark.hpp"
 #include "inkling2_model.hpp"
 #include "json_mini.hpp"
@@ -173,9 +174,10 @@ static void emit_token_if_cb(const SessionIO& io, int tid, bool& hit_eos, bool i
 
 static void fill_stats(const SessionIO& io, int n_prompt, int n_gen,
                        double prefill_ms, double dec_ms, bool hit_eos,
-                       int drafted, int accepted) {
+                       int drafted, int accepted, int cached_tokens = 0) {
     if (!io.stats) return;
     io.stats->prompt_tokens = n_prompt;
+    io.stats->cached_tokens = cached_tokens;
     io.stats->completion_tokens = n_gen;
     io.stats->prefill_ms = prefill_ms;
     io.stats->decode_ms = dec_ms;
@@ -1444,6 +1446,7 @@ public:
         std::promise<GenerateStats> done;
         int slot_id = -1;
         int prefill_pos = 0;
+        int cached_tokens = 0;
         int cur_pos = 0;
         int cur_tok = 0;
         int completion_tokens = 0;
@@ -1504,6 +1507,9 @@ public:
     int prefill_chunk_;
     int mtp_k_;
     std::set<int> eos_ids_;
+    xe2::Q4PrefixCache* prefix_cache_ = nullptr;
+    std::vector<xe2::Q4LiveSlotState> slot_live_;
+    uint64_t slot_tick_ = 0;
     std::mutex mu_;
     std::condition_variable cv_;
     std::deque<std::shared_ptr<Job>> pending_;
@@ -1511,9 +1517,10 @@ public:
     std::thread worker_;
 
     Qwen4BatchScheduler(EngineT& engine, int max_slots, int prefill_chunk, int mtp_k,
-                        const std::set<int>& eos_ids)
+                        const std::set<int>& eos_ids, xe2::Q4PrefixCache* prefix_cache = nullptr)
         : engine_(engine), max_slots_(std::min(max_slots, 8)),
-          prefill_chunk_(prefill_chunk), mtp_k_(mtp_k), eos_ids_(eos_ids) {
+          prefill_chunk_(prefill_chunk), mtp_k_(mtp_k), eos_ids_(eos_ids),
+          prefix_cache_(prefix_cache), slot_live_((size_t)std::min(max_slots, 8)) {
         engine_.init_slot_pool(max_slots_);
         worker_ = std::thread([this]() { run_loop(); });
     }
@@ -1589,8 +1596,23 @@ public:
 private:
     void finish_job(std::shared_ptr<Job>& j, std::vector<int>& free_slots) {
         auto now = std::chrono::steady_clock::now();
+        if (j->slot_id >= 0 && j->slot_id < (int)slot_live_.size()) {
+            slot_live_[(size_t)j->slot_id].last_used_tick = ++slot_tick_;
+            if (j->prefilling) {
+                slot_live_[(size_t)j->slot_id].invalidate();
+            } else if (j->mtp_ready && !j->mtp_last_toks.empty() && slot_live_[(size_t)j->slot_id].valid) {
+                try {
+                    engine_.select_slot(j->slot_id);
+                    engine_.mtp_forward(j->mtp_last_toks.data(), j->mtp_last_pos.data(),
+                                        (int)j->mtp_last_toks.size(), true, nullptr, false, false);
+                } catch (...) {
+                    slot_live_[(size_t)j->slot_id].has_mtp = false;
+                }
+            }
+        }
         GenerateStats st;
         st.prompt_tokens = (int)j->req.prompt_ids.size();
+        st.cached_tokens = j->cached_tokens;
         st.completion_tokens = j->completion_tokens;
         st.prefill_ms = j->prefill_ms;
         st.decode_ms = (j->completion_tokens > 1)
@@ -1638,21 +1660,76 @@ private:
                 while (!pending_.empty() && !free_slots.empty()) {
                     auto job = pending_.front();
                     pending_.pop_front();
-                    if (active.empty()) {
-                        auto it0 = std::find(free_slots.begin(), free_slots.end(), 0);
-                        if (it0 != free_slots.end()) std::swap(*it0, free_slots.back());
+                    const bool want_mtp = (active.empty() && mtp_k_ > 0 && engine_.cfg_.has_mtp);
+                    const bool pc_on = (prefix_cache_ != nullptr && prefix_cache_->enabled());
+
+                    int best_live_idx = -1;
+                    int best_live_len = 0;
+                    if (pc_on) {
+                        for (size_t fi = 0; fi < free_slots.size(); ++fi) {
+                            int sid = free_slots[fi];
+                            int mlen = slot_live_[(size_t)sid].match_strict_prefix(job->req.prompt_ids, want_mtp, false);
+                            if (mlen > best_live_len) {
+                                best_live_len = mlen;
+                                best_live_idx = (int)fi;
+                            }
+                        }
                     }
+
+                    std::shared_ptr<const xe2::Q4PrefixEntry> snap;
+                    int snap_len = 0;
+                    if (pc_on) {
+                        snap = prefix_cache_->find_best(job->req.prompt_ids, want_mtp, false);
+                        if (snap) snap_len = (int)snap->tokens.size();
+                    }
+
+                    int chosen_fi = (int)free_slots.size() - 1;
+                    bool use_live = (best_live_idx >= 0 && best_live_len >= snap_len && best_live_len > 0);
+                    if (use_live) {
+                        chosen_fi = best_live_idx;
+                    } else if (active.empty() && !pc_on) {
+                        auto it0 = std::find(free_slots.begin(), free_slots.end(), 0);
+                        if (it0 != free_slots.end()) chosen_fi = (int)(it0 - free_slots.begin());
+                    } else if (pc_on) {
+                        uint64_t best_tick = UINT64_MAX;
+                        for (size_t fi = 0; fi < free_slots.size(); ++fi) {
+                            int sid = free_slots[fi];
+                            uint64_t tk = slot_live_[(size_t)sid].valid ? slot_live_[(size_t)sid].last_used_tick : 0;
+                            if (tk < best_tick) { best_tick = tk; chosen_fi = (int)fi; }
+                        }
+                    }
+                    std::swap(free_slots[(size_t)chosen_fi], free_slots.back());
                     job->slot_id = free_slots.back();
                     free_slots.pop_back();
                     job->t_start = std::chrono::steady_clock::now();
                     try {
-                        engine_.reset_slot(job->slot_id);
+                        if (use_live) {
+                            engine_.select_slot(job->slot_id);
+                            job->prefill_pos = best_live_len;
+                            job->cached_tokens = best_live_len;
+                            prefix_cache_->hits_live += 1;
+                            prefix_cache_->saved_tokens += (uint64_t)best_live_len;
+                        } else if (snap && snap_len > 0) {
+                            engine_.select_slot(job->slot_id);
+                            engine_.restore_prefix_entry(*snap);
+                            job->prefill_pos = snap_len;
+                            job->cached_tokens = snap_len;
+                            prefix_cache_->hits_snap += 1;
+                            prefix_cache_->saved_tokens += (uint64_t)snap_len;
+                        } else {
+                            engine_.reset_slot(job->slot_id);
+                            job->prefill_pos = 0;
+                            job->cached_tokens = 0;
+                            if (pc_on) prefix_cache_->misses += 1;
+                        }
+                        slot_live_[(size_t)job->slot_id].invalidate();
                     } catch (...) {
+                        slot_live_[(size_t)job->slot_id].invalidate();
                         free_slots.push_back(job->slot_id);
                         job->finish_with_error(std::current_exception());
                         continue;
                     }
-                    job->mtp_ready = (active.empty() && mtp_k_ > 0 && engine_.cfg_.has_mtp);
+                    job->mtp_ready = want_mtp;
                     active.push_back(job);
                     if (active.size() > 1) {
                         for (auto& a : active) a->mtp_ready = false;
@@ -1716,6 +1793,19 @@ private:
                     j->completion_tokens = 1;
                     bool eos = (j->req.stop_on_eos && eos_ids_.count(first_tok) > 0);
                     bool keep = !eos && j->enqueue_token(first_tok);
+                    {
+                        auto& sl = slot_live_[(size_t)j->slot_id];
+                        sl.tokens = j->req.prompt_ids;
+                        sl.has_mtp = j->mtp_ready;
+                        sl.has_dflash = false;
+                        sl.valid = true;
+                        sl.last_used_tick = ++slot_tick_;
+                        if (prefix_cache_ && prefix_cache_->should_save(n_prompt, j->cached_tokens)) {
+                            try {
+                                prefix_cache_->put(engine_.capture_prefix_entry(j->req.prompt_ids, j->mtp_ready));
+                            } catch (...) {}
+                        }
+                    }
                     if (eos || !keep || j->completion_tokens >= j->req.max_tokens || j->cur_pos >= engine_.max_seq_) {
                         // Running out of context is a length finish, not a natural stop.
                         j->finish_reason = (j->completion_tokens >= j->req.max_tokens || j->cur_pos >= engine_.max_seq_) ? "length" : "stop";
@@ -1767,6 +1857,7 @@ private:
                             next_tok = j->sampler.sample_from_topk(topk_vals.data(), topk_idxs.data(), 64, j->req.sampling);
                         }
                     }
+                    if (slot_live_[(size_t)j->slot_id].valid) slot_live_[(size_t)j->slot_id].tokens.push_back(j->cur_tok);
                     j->mtp_primed = true;
                     j->mtp_last_toks = {next_tok};
                     j->mtp_last_pos  = {j->cur_pos};
@@ -1861,6 +1952,10 @@ private:
                     }
                 }
                 engine_.commit_verify(v_toks.data(), j->cur_pos, 1 + n_acc);
+                if (slot_live_[(size_t)j->slot_id].valid) {
+                    auto& stoks = slot_live_[(size_t)j->slot_id].tokens;
+                    for (int cc = 0; cc < 1 + n_acc; ++cc) stoks.push_back(v_toks[cc]);
+                }
                 j->mtp_last_toks.clear(); j->mtp_last_pos.clear();
                 bool done_job = false;
                 for (int d = 0; d < n_acc; ++d) {
@@ -1908,6 +2003,7 @@ private:
             std::vector<size_t> to_remove;
             for (int m = 0; m < M; ++m) {
                 auto& j = active[dec_indices[m]];
+                if (slot_live_[(size_t)j->slot_id].valid) slot_live_[(size_t)j->slot_id].tokens.push_back(tok_ids[m]);
                 int tok = next_toks[m];
                 if (j->req.sampling.temperature > 0.0f) {
                     if (j->full_vocab) {
@@ -1943,6 +2039,7 @@ private:
                 }
                 active.clear();
                 for (int s : free_slots) {
+                    if (s >= 0 && s < (int)slot_live_.size()) slot_live_[(size_t)s].invalidate();
                     try { engine_.reset_slot(s); } catch (...) {}
                 }
             }
@@ -1960,8 +2057,33 @@ static int run_qwen4_session(EngineT& engine,
                              const std::set<int>& eos_ids,
                              const xe2::SamplingParams& sp,
                              const std::string& dump_logits_path,
-                             const SessionIO& io = {}) {
-    engine.reset_state();
+                             const SessionIO& io = {},
+                             xe2::Q4PrefixCache* prefix_cache = nullptr,
+                             xe2::Q4LiveSlotState* live_state = nullptr) {
+    const bool use_mtp_early = (mtp_k > 0 && engine.cfg_.has_mtp);
+    int cached_tokens = 0;
+    const bool pc_on = (prefix_cache != nullptr && prefix_cache->enabled() && dump_logits_path.empty());
+    if (pc_on) {
+        int live_len = live_state ? live_state->match_strict_prefix(prompt, use_mtp_early, false) : 0;
+        auto snap = prefix_cache->find_best(prompt, use_mtp_early, false);
+        int snap_len = snap ? (int)snap->tokens.size() : 0;
+        if (live_len >= snap_len && live_len > 0) {
+            cached_tokens = live_len;
+            prefix_cache->hits_live += 1;
+            prefix_cache->saved_tokens += (uint64_t)live_len;
+        } else if (snap && snap_len > 0) {
+            engine.restore_prefix_entry(*snap);
+            cached_tokens = snap_len;
+            prefix_cache->hits_snap += 1;
+            prefix_cache->saved_tokens += (uint64_t)snap_len;
+        } else {
+            engine.reset_state();
+            prefix_cache->misses += 1;
+        }
+    } else {
+        engine.reset_state();
+    }
+    if (live_state) live_state->invalidate();
     auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
     const int vocab_size = engine.cfg_.vocab_size;
     const bool do_sample = (sp.temperature > 0.0f);
@@ -1977,7 +2099,7 @@ static int run_qwen4_session(EngineT& engine,
     std::vector<float> topk_vals((size_t)(1 + std::max(mtp_k, 1)) * 64);
     std::vector<int>   topk_idxs((size_t)(1 + std::max(mtp_k, 1)) * 64);
 
-    int pos = 0;
+    int pos = cached_tokens;
     int first_tok = 0;
     int n_prompt = (int)prompt.size();
     std::vector<int> positions_buf(std::max(prefill_chunk, 16));
@@ -2045,6 +2167,17 @@ static int run_qwen4_session(EngineT& engine,
     double draft_ms = 0.0, verify_ms = 0.0, commit_ms = 0.0;
     bool hit_eos = false;
     emit_token_if_cb(io, first_tok, hit_eos, is_eos(first_tok), stop_on_eos);
+    if (live_state && pc_on) {
+        live_state->tokens = prompt;
+        live_state->has_mtp = use_mtp;
+        live_state->has_dflash = false;
+        live_state->valid = true;
+    }
+    if (pc_on && prefix_cache->should_save(n_prompt, cached_tokens)) {
+        try {
+            prefix_cache->put(engine.capture_prefix_entry(prompt, use_mtp));
+        } catch (...) {}
+    }
 
     // For MTP step 0 right after prefill: we already fed prompt[n_prompt-1] + first_tok into MTP
     // above, and saved d_mtp_h_! Actually to predict draft[0] for pos=n_prompt from prefill's
@@ -2089,6 +2222,7 @@ static int run_qwen4_session(EngineT& engine,
                         next_tok = sampler.sample_one(logits_host.data(), vocab_size, sp);
                     }
                 }
+                if (live_state && live_state->valid) live_state->tokens.push_back(cur_tok);
                 last_accepted_toks = {next_tok};
                 last_accepted_pos  = {pos};
                 decode_steps += 1;
@@ -2203,6 +2337,9 @@ static int run_qwen4_session(EngineT& engine,
             // Commit the (1 + n_acc) accepted input tokens to PLE conv ring, GDN S_state & token_history_!
             auto tc0 = std::chrono::steady_clock::now();
             engine.commit_verify(v_toks.data(), pos, 1 + n_acc);
+            if (live_state && live_state->valid) {
+                for (int cc = 0; cc < 1 + n_acc; ++cc) live_state->tokens.push_back(v_toks[cc]);
+            }
             auto tc1 = std::chrono::steady_clock::now();
             commit_ms += std::chrono::duration<double, std::milli>(tc1 - tc0).count();
 
@@ -2247,6 +2384,7 @@ static int run_qwen4_session(EngineT& engine,
                     next_tok = sampler.sample_one(logits_host.data(), vocab_size, sp);
                 }
             }
+            if (live_state && live_state->valid) live_state->tokens.push_back(cur_tok);
             decode_steps += 1;
             pos += 1;
             gen.push_back(next_tok);
@@ -2259,7 +2397,16 @@ static int run_qwen4_session(EngineT& engine,
     int gen_after_first = (int)gen.size() - 1;
     double tok_s = (gen_after_first > 0 && dec_ms > 0.0) ? (gen_after_first * 1000.0 / dec_ms) : 0.0;
 
-    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, total_drafted, total_accepted);
+    if (use_mtp && live_state && live_state->valid && !last_accepted_toks.empty()) {
+        try {
+            engine.mtp_forward(last_accepted_toks.data(), last_accepted_pos.data(),
+                               (int)last_accepted_toks.size(), /*from_target_h=*/true,
+                               nullptr, /*compute_lm_head=*/false, /*compute_topk=*/false);
+        } catch (...) {
+            live_state->has_mtp = false;
+        }
+    }
+    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, total_drafted, total_accepted, cached_tokens);
     if (!io.quiet) {
         std::printf("\n[decode] %d tokens (%d steps) in %.2f ms -> %.2f tok/s",
                     gen_after_first, decode_steps, dec_ms, tok_s);
@@ -2313,15 +2460,44 @@ static int run_qwen4_dflash2_session(EngineT& engine,
                                      const std::set<int>& eos_ids,
                                      const xe2::SamplingParams& sp,
                                      const std::string& dump_logits_path,
-                                     const SessionIO& io = {}) {
+                                     const SessionIO& io = {},
+                                     xe2::Q4PrefixCache* prefix_cache = nullptr,
+                                     xe2::Q4LiveSlotState* live_state = nullptr) {
     const bool do_sample = (sp.temperature > 0.0f);
     if (do_sample && (sp.top_k < 1 || sp.top_k > 64)) {
         throw std::runtime_error("DFlash-2 sampled decoding needs top_k in 1..64 (got " + std::to_string(sp.top_k) +
                                  "): drafts are verified against the exact GPU top-64 list. Use greedy or set top_k");
     }
-    engine.reset_state();
-    df.reset_state();
-    df.observe_tokens(prompt.data(), (int)prompt.size()); // compact draft head: prompt ids join the ring
+    int cached_tokens = 0;
+    const bool pc_on = (prefix_cache != nullptr && prefix_cache->enabled() && dump_logits_path.empty());
+    if (pc_on) {
+        int live_len = live_state ? live_state->match_strict_prefix(prompt, false, true) : 0;
+        auto snap = prefix_cache->find_best(prompt, false, true);
+        int snap_len = snap ? (int)snap->tokens.size() : 0;
+        if (live_len >= snap_len && live_len > 0) {
+            cached_tokens = live_len;
+            prefix_cache->hits_live += 1;
+            prefix_cache->saved_tokens += (uint64_t)live_len;
+            df.observe_tokens(prompt.data() + live_len, (int)prompt.size() - live_len);
+        } else if (snap && snap_len > 0) {
+            engine.restore_prefix_entry(*snap);
+            df.restore_kv_snapshot(snap->df_k_cache, snap->df_v_cache);
+            df.observe_tokens(prompt.data(), (int)prompt.size());
+            cached_tokens = snap_len;
+            prefix_cache->hits_snap += 1;
+            prefix_cache->saved_tokens += (uint64_t)snap_len;
+        } else {
+            engine.reset_state();
+            df.reset_state();
+            df.observe_tokens(prompt.data(), (int)prompt.size());
+            prefix_cache->misses += 1;
+        }
+    } else {
+        engine.reset_state();
+        df.reset_state();
+        df.observe_tokens(prompt.data(), (int)prompt.size()); // compact draft head: prompt ids join the ring
+    }
+    if (live_state) live_state->invalidate();
     auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
     const int vocab_size = engine.cfg_.vocab_size;
     xe2::Sampler sampler(sp.seed);
@@ -2336,7 +2512,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
 
     const int n_prompt = (int)prompt.size();
     const int ingest_from = std::max(0, n_prompt - df.cfg().sliding_window); // drafter attends to the last window only
-    int pos = 0;
+    int pos = cached_tokens;
     int first_tok = 0;
     std::vector<int> positions_buf(std::max(prefill_chunk, 16));
     while (pos < n_prompt) {
@@ -2389,6 +2565,20 @@ static int run_qwen4_dflash2_session(EngineT& engine,
     double draft_ms = 0.0, verify_ms = 0.0, commit_ms = 0.0;
     bool hit_eos = false;
     emit_token_if_cb(io, first_tok, hit_eos, is_eos(first_tok), stop_on_eos);
+    if (live_state && pc_on) {
+        live_state->tokens = prompt;
+        live_state->has_mtp = false;
+        live_state->has_dflash = true;
+        live_state->valid = true;
+    }
+    if (pc_on && prefix_cache->should_save(n_prompt, cached_tokens)) {
+        try {
+            auto entry = engine.capture_prefix_entry(prompt, false);
+            entry->has_dflash = true;
+            df.capture_kv_snapshot(entry->df_k_cache, entry->df_v_cache);
+            prefix_cache->put(std::move(entry));
+        } catch (...) {}
+    }
 
     std::vector<int> draft_toks((size_t)k_max), q_ids((size_t)k_max * sel_k);
     std::vector<float> q_probs((size_t)k_max * sel_k), conf((size_t)k_max);
@@ -2411,6 +2601,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
                 next_tok = sampler.sample_from_topk(topk_vals.data(), topk_idxs.data(), 64, sp);
             }
             df.ingest_context(pos, 1, 0);
+            if (live_state && live_state->valid) live_state->tokens.push_back(cur_tok);
             decode_steps += 1;
             pos += 1;
             gen.push_back(next_tok);
@@ -2466,6 +2657,9 @@ static int run_qwen4_dflash2_session(EngineT& engine,
 
         engine.commit_verify(v_toks.data(), pos, 1 + n_acc, defer);
         df.ingest_context(pos, 1 + n_acc, 0, defer); // taps of the committed verify rows 0..n_acc
+        if (live_state && live_state->valid) {
+            for (int cc = 0; cc < 1 + n_acc; ++cc) live_state->tokens.push_back(v_toks[cc]);
+        }
         auto tc1 = std::chrono::steady_clock::now();
         commit_ms += std::chrono::duration<double, std::milli>(tc1 - tv1).count();
         if (adaptive) {
@@ -2502,7 +2696,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
     int gen_after_first = (int)gen.size() - 1;
     double tok_s = (gen_after_first > 0 && dec_ms > 0.0) ? (gen_after_first * 1000.0 / dec_ms) : 0.0;
 
-    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, total_drafted, total_accepted);
+    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, total_drafted, total_accepted, cached_tokens);
     if (!io.quiet) {
         std::printf("\n[decode] %d tokens (%d steps) in %.2f ms -> %.2f tok/s",
                     gen_after_first, decode_steps, dec_ms, tok_s);
@@ -2546,28 +2740,30 @@ template <typename EngineT>
 static int run_qwen4_any(EngineT& engine, xe2::Qwen4DFlash2Drafter* dflash, int dflash_k,
                          const std::vector<int>& prompt, int prefill_chunk, int max_tokens, int mtp_k,
                          bool stop_on_eos, const std::set<int>& eos_ids, const xe2::SamplingParams& sp,
-                         const std::string& dump_logits_path, const SessionIO& io = {}) {
+                         const std::string& dump_logits_path, const SessionIO& io = {},
+                         xe2::Q4PrefixCache* prefix_cache = nullptr,
+                         xe2::Q4LiveSlotState* live_state = nullptr) {
     // CLI fails closed in run_main if --dflash has sampled top_k outside 1..64.
     // For HTTP requests (io.quiet) where OpenAI clients omit top_k (top_k == 0), fall back cleanly to non-spec decode.
     const bool http_unsupp_topk = io.quiet && sp.temperature > 0.0f && (sp.top_k < 1 || sp.top_k > 64);
     if (dflash && !http_unsupp_topk) {
         return run_qwen4_dflash2_session(engine, *dflash, prompt, prefill_chunk, max_tokens, dflash_k,
-                                         stop_on_eos, eos_ids, sp, dump_logits_path, io);
+                                         stop_on_eos, eos_ids, sp, dump_logits_path, io, prefix_cache, live_state);
     }
     return run_qwen4_session(engine, prompt, prefill_chunk, max_tokens, mtp_k, stop_on_eos, eos_ids, sp,
-                             dump_logits_path, io);
+                             dump_logits_path, io, prefix_cache, live_state);
 }
 
 static void print_usage() {
     std::fprintf(stderr,
-        "xe-serve 0.4.1 — Native Intel Xe2 Level-Zero Inference Engine\n\n"
+        "xe-serve 0.4.2 — Native Intel Xe2 Level-Zero Inference Engine\n\n"
         "Usage:\n"
         "  xe-serve --list-devices\n"
         "  xe-serve [serve] --model <dir> [--serve] [--host 127.0.0.1] [--port 8000] [--served-model-name <id>]\n"
         "           [--kernels <dir>] [--device 0] [--max-seq 32768] [--kv-dtype bf16|bf16-shared|int8-shared]\n"
         "           [--dflash2 <drafter_dir> [--dflash2-lmhead <c_int4.safetensors>] [--draft-k 1..7]]\n"
         "           [--dflash <qwen4_drafter_dir> [--dflash-k 1..7] [--dflash-vocab-map <ids.i32>]] (alias --dflash-model; Qwen4 MoE only)\n"
-        "           [--dspark 1..7] [--suffix-draft 1..7] [--prefill-chunk 64|128] [--bf16-head] [--no-think]\n"
+        "           [--dspark 1..7] [--suffix-draft 1..7] [--prefill-chunk 64|128] [--bf16-head] [--prefix-cache-mb N] [--no-prefix-cache] [--no-update-check] [--no-think]\n"
         "           [--chat <text> [--system <text>] | --prompt <text> | --prompt-ids <csv> | --prompt-file <path>]\n"
         "           [--max-tokens 128] [--greedy | --temp T --top-p P --top-k K --seed S]\n"
         "           [--cors-origin <origin>] [--force-spirv] [--stop-on-eos] [--version]\n\n"
@@ -2623,6 +2819,9 @@ static int run_main(int argc, char** argv) {
     bool stop_on_eos = false;
     bool force_greedy = false;
     bool enable_thinking = true;
+    bool prefix_cache_enabled = true;
+    bool check_updates = true;
+    int64_t prefix_cache_mb = -1; // -1 => auto (min(4096 MiB, 25% MemAvailable) when >= 8 GiB free, else 0)
     bool set_temp = false, set_top_p = false, set_top_k = false;
     float cli_temp = 0.0f, cli_top_p = 1.0f;
     int cli_top_k = 0;
@@ -2654,7 +2853,7 @@ static int run_main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--help" || a == "-h") { print_usage(); return 0; }
-        else if (a == "--version" || a == "-V") { std::printf("xe-serve 0.4.1\n"); return 0; }
+        else if (a == "--version" || a == "-V") { std::printf("xe-serve 0.4.2\n"); return 0; }
         else if (a == "--list-devices") { xe2::L0Runtime::list_devices(); return 0; }
         else if (a == "--cors-origin") cors_origin = next_val(a, i);
         else if (a == "serve" && i == 1) serve_mode = true;
@@ -2693,6 +2892,13 @@ static int run_main(int argc, char** argv) {
         else if (a == "--chat") { chat_text = next_val(a, i); if (chat_text.rfind("--", 0) == 0) throw std::runtime_error("--chat expects a prompt string, got flag '" + chat_text + "'. Put flags like --no-think before --chat."); }
         else if (a == "--system") system_text = next_val(a, i);
         else if (a == "--bf16-head") { setenv("XE_BF16_LMH", "1", 1); setenv("XE_BF16_HC", "1", 1); }
+        else if (a == "--no-prefix-cache") { prefix_cache_enabled = false; prefix_cache_mb = 0; }
+        else if (a == "--no-update-check") { check_updates = false; }
+        else if (a == "--prefix-cache-mb") {
+            long long mb = std::stoll(next_val(a, i));
+            if (mb < 0 || mb > 262144) throw std::runtime_error("--prefix-cache-mb must be 0..262144");
+            prefix_cache_mb = (int64_t)mb;
+        }
         else if (a == "--no-think") enable_thinking = false;
         else if (a == "--dump-logits") dump_logits_path = next_val(a, i);
         else if (a == "--temp") { cli_temp = parse_f32(a, next_val(a, i)); set_temp = true; }
@@ -2720,6 +2926,7 @@ static int run_main(int argc, char** argv) {
     if (!dflash_vocab_map.empty() && dflash_dir.empty()) throw std::runtime_error("--dflash-vocab-map needs --dflash <drafter_dir>");
     if (max_concurrent < 1 || max_concurrent > 8)
         throw std::runtime_error("--max-concurrent must be in 1..8 (the Qwen4 slot pool holds at most 8 concurrent slots)");
+    if (serve_mode) xe2::check_for_updates_async("0.4.2", check_updates);
     if (model_dir.empty()) { print_usage(); return 1; }
 
     kernel_dir = resolve_kernel_dir(kernel_dir, explicit_kernels);
@@ -2939,18 +3146,25 @@ static int run_main(int argc, char** argv) {
             hcfg.max_concurrent = max_concurrent;
             hcfg.default_sampling = sp;
             hcfg.default_thinking = enable_thinking;
+            xe2::Q4PrefixCache prefix_cache(prefix_cache_enabled, prefix_cache_mb);
+            std::printf("[prefix-cache] %s (live-slot reuse%s)\n",
+                        prefix_cache.enabled() ? "enabled" : "disabled",
+                        (prefix_cache.enabled() && prefix_cache.max_bytes() > 0)
+                            ? (" + host LRU budget=" + std::to_string(prefix_cache.max_bytes() >> 20) + " MiB").c_str()
+                            : (prefix_cache.enabled() ? " only, host LRU=0 MiB" : ""));
             if (max_concurrent > 1) {
-                Qwen4BatchScheduler<xe2::Qwen4TPGroup> sched(tp_engine, max_concurrent, chunk, mtp_k, eos_ids);
+                Qwen4BatchScheduler<xe2::Qwen4TPGroup> sched(tp_engine, max_concurrent, chunk, mtp_k, eos_ids, &prefix_cache);
                 return run_openai_http_server(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
                     return sched.submit(req, std::move(cb));
                 });
             }
+            xe2::Q4LiveSlotState live_state;
             return run_openai_http_server(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
                 GenerateStats st;
                 SessionIO io{cb, &st, true, false};
                 io.abort_probe = req.abort_probe;
                 run_qwen4_any(tp_engine, dflash.get(), dflash_k, req.prompt_ids, chunk, req.max_tokens,
-                              mtp_k, req.stop_on_eos, eos_ids, req.sampling, "", io);
+                              mtp_k, req.stop_on_eos, eos_ids, req.sampling, "", io, &prefix_cache, &live_state);
                 return st;
             });
         }
@@ -3041,18 +3255,25 @@ static int run_main(int argc, char** argv) {
         if (serve_mode) {
             auto hcfg = make_http_cfg();
             hcfg.max_concurrent = max_concurrent;
+            xe2::Q4PrefixCache prefix_cache(prefix_cache_enabled, prefix_cache_mb);
+            std::printf("[prefix-cache] %s (live-slot reuse%s)\n",
+                        prefix_cache.enabled() ? "enabled" : "disabled",
+                        (prefix_cache.enabled() && prefix_cache.max_bytes() > 0)
+                            ? (" + host LRU budget=" + std::to_string(prefix_cache.max_bytes() >> 20) + " MiB").c_str()
+                            : (prefix_cache.enabled() ? " only, host LRU=0 MiB" : ""));
             if (max_concurrent > 1) {
-                Qwen4BatchScheduler<xe2::Qwen4Engine> sched(engine, max_concurrent, chunk, mtp_k, eos_ids);
+                Qwen4BatchScheduler<xe2::Qwen4Engine> sched(engine, max_concurrent, chunk, mtp_k, eos_ids, &prefix_cache);
                 return run_openai_http_server(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
                     return sched.submit(req, std::move(cb));
                 });
             }
+            xe2::Q4LiveSlotState live_state;
             return run_openai_http_server(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
                 GenerateStats st;
                 SessionIO io{cb, &st, true, false};
                 io.abort_probe = req.abort_probe;
                 run_qwen4_any(engine, dflash.get(), dflash_k, req.prompt_ids, chunk, req.max_tokens,
-                              mtp_k, req.stop_on_eos, eos_ids, req.sampling, "", io);
+                              mtp_k, req.stop_on_eos, eos_ids, req.sampling, "", io, &prefix_cache, &live_state);
                 return st;
             });
         }

@@ -4,9 +4,9 @@ set -euo pipefail
 # xe-serve installer — zero Python runtime required, zero Docker, zero PyTorch.
 # Checks toolchain + Intel Level Zero + GPU permissions, prepares Xe2 kernels
 # (reusing complete local kernels, building with ocloc+python3, or downloading
-# the SHA-256-verified v0.4.1 kernel pack), builds Release binary, and checks GPUs.
+# the SHA-256-verified v0.4.2 kernel pack), builds Release binary, and checks GPUs.
 
-XE_SERVE_VERSION="v0.4.1"
+XE_SERVE_VERSION="v0.4.2"
 KERNELS_SHA256="477db01313a82644eec0128a982aa076fd3999ba90f8580e1adb8a59ecf51b40"
 INSTALL_BIN=0
 

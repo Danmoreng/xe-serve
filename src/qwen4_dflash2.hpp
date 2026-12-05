@@ -64,6 +64,10 @@ public:
     bool async_commit() const { return async_commit_; } // XE_ASYNC_COMMIT (default 1; =0 disables): single-sync deferred commit + ingest + propose pipeline.
 
     void reset_state();
+    void capture_kv_snapshot(std::vector<std::vector<uint8_t>>& k_out,
+                             std::vector<std::vector<uint8_t>>& v_out);
+    void restore_kv_snapshot(const std::vector<std::vector<uint8_t>>& k_in,
+                             const std::vector<std::vector<uint8_t>>& v_in);
     // Compact head only: put the ids of a new prompt into the context ring (a no-op for the other heads).
     // Call after reset_state(). propose() adds each anchor token itself.
     void observe_tokens(const int* ids, int n);
