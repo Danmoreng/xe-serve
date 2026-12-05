@@ -17,6 +17,7 @@
 #include "qwen4_adaptive_k.hpp"
 #include "qwen4_dflash2.hpp"
 #include "sampler.hpp"
+#include "checkpoint_inspect.hpp"
 #include "tokenizer.hpp"
 
 #include <algorithm>
@@ -3111,10 +3112,12 @@ static void print_usage() {
     std::fprintf(stderr,
         "xe-serve 0.5.0 — Native Intel Xe2 Level-Zero Inference Engine\n\n"
         "Usage:\n"
+        "  xe-serve inspect <model_dir> [--verify-sha256] [--json]\n"
         "  xe-serve --list-devices\n"
         "  xe-serve agent|launch <harness> [--model <dir>] [--port 8000] [--max-seq N] [--idle-exit 15m | --keep] [--sync] [-- <args...>]\n"
         "  xe-serve env <harness|openai> [--port 8000] [--api-key <key>]\n"
         "  xe-serve stop [--port 8000] [--all]\n"
+        "  xe-serve inspect <model_dir> [--verify-sha256] [--json]\n"
         "  xe-serve addon list | path|install|remove <loop|dflash> [--model <dir>] [--depth 2|3]\n"
         "  xe-serve [serve] --model <dir> [--serve] [--host 127.0.0.1] [--port 8000] [--served-model-name <id>]\n"
         "           [--api-key <key>] (or XE_API_KEY / XE_SERVE_API_KEY) [--idle-exit <duration>] [--cors-origin <origin>]\n"
@@ -3141,6 +3144,7 @@ static void print_usage() {
 static int run_main(int argc, char** argv) {
     if (argc >= 2) {
         const std::string cmd = argv[1];
+        if (cmd == "inspect") return xe2::run_checkpoint_inspect(argc, argv);
         auto probe_gpus = []() -> std::vector<xe2::agent::GpuInfo> {
             std::vector<xe2::agent::GpuInfo> out;
             for (const auto& d : xe2::L0Runtime::probe_devices()) {
@@ -3153,7 +3157,6 @@ static int run_main(int argc, char** argv) {
         if (cmd == "stop") return xe2::agent::run_stop_subcommand(argc, argv);
         if (cmd == "addon" || cmd == "addons") return xe2::addons::run_addon_subcommand(argc, argv);
     }
-
     std::string model_dir;
     std::string kernel_dir;
     std::string kv_dtype_str = "bf16";

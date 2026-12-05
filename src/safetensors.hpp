@@ -34,6 +34,7 @@ public:
     void drop_pages() const;
     bool has(const std::string& name) const { return tensors_.count(name) > 0; }
     const TensorView& get(const std::string& name) const;
+    const auto& tensors() const { return tensors_; }
     size_t num_tensors() const { return tensors_.size(); }
 };
 

@@ -1,6 +1,7 @@
 #include "http_server.hpp"
 #include "qwen4_vision.hpp"
 #include "anthropic_api.hpp"
+#include "gemma_tool_format.hpp"
 #include "sampling_filter_json.hpp"
 #include "json_mini.hpp"
 #include "responses_api.hpp"
@@ -327,8 +328,10 @@ bool is_reasoning_tag_token(const std::string& raw) {
         || raw == "<|content_thinking|>" || raw == "<|content_text|>";
 }
 
-bool is_tool_tag_token(const std::string& raw) {
-    return raw == "<tool_call>" || raw == "</tool_call>";
+bool is_tool_tag_token(const std::string& raw, bool gemma) {
+    if (!gemma) return raw == "<tool_call>" || raw == "</tool_call>";
+    return raw == "<|tool_call>" || raw == "<tool_call|>" || raw == "<|call>" ||
+           raw == "<call|>" || raw == xe2::gemma_quote;
 }
 
 std::string make_tool_call_id() {
@@ -519,25 +522,26 @@ bool parse_tool_call_body(const std::string& body,
 
 class ToolCallStreamParser {
 public:
-    explicit ToolCallStreamParser(const std::unordered_map<std::string, ToolParamSchema>& schemas)
-        : schemas_(schemas) {}
+    explicit ToolCallStreamParser(const std::unordered_map<std::string, ToolParamSchema>& schemas,
+                                  bool gemma = false, bool legacy_gemma = false)
+        : schemas_(schemas), gemma_(gemma),
+          open_(gemma ? (legacy_gemma ? "<|call>" : "<|tool_call>") : "<tool_call>"),
+          close_(gemma ? (legacy_gemma ? "<call|>" : "<tool_call|>") : "</tool_call>") {}
 
     ToolParseOut push(const std::string& text) {
         ToolParseOut out;
         if (text.empty()) return out;
         hold_ += text;
-        static const std::string kOpen = "<tool_call>";
-        static const std::string kClose = "</tool_call>";
 
         while (true) {
             if (!in_call_) {
-                size_t pos = hold_.find(kOpen);
+                size_t pos = hold_.find(open_);
                 if (pos != std::string::npos) {
                     std::string pre = hold_.substr(0, pos);
                     if (!pre.empty() && !(next_index_ > 0 && is_all_ascii_ws(pre))) {
                         out.content += pre;
                     }
-                    hold_.erase(0, pos + kOpen.size());
+                    hold_.erase(0, pos + open_.size());
                     in_call_ = true;
                     continue;
                 }
@@ -547,8 +551,8 @@ public:
                     break;
                 }
                 size_t keep = 0;
-                for (size_t k = std::min(hold_.size(), kOpen.size() - 1); k > 0; --k) {
-                    if (hold_.compare(hold_.size() - k, k, kOpen, 0, k) == 0) { keep = k; break; }
+                for (size_t k = std::min(hold_.size(), open_.size() - 1); k > 0; --k) {
+                    if (hold_.compare(hold_.size() - k, k, open_, 0, k) == 0) { keep = k; break; }
                 }
                 if (hold_.size() > keep) {
                     out.content += hold_.substr(0, hold_.size() - keep);
@@ -556,18 +560,21 @@ public:
                 }
                 break;
             } else {
-                size_t pos = hold_.find(kClose);
+                size_t pos = gemma_ ? xe2::find_gemma_call_end(hold_, close_) : hold_.find(close_);
                 if (pos != std::string::npos) {
                     std::string body = hold_.substr(0, pos);
-                    hold_.erase(0, pos + kClose.size());
+                    hold_.erase(0, pos + close_.size());
                     in_call_ = false;
                     ParsedToolCall tc;
-                    if (parse_tool_call_body(body, schemas_, tc)) {
+                    const bool valid = gemma_
+                        ? xe2::parse_gemma_tool_call(body, tc.name, tc.arguments_json) && schemas_.contains(tc.name)
+                        : parse_tool_call_body(body, schemas_, tc);
+                    if (valid) {
                         tc.index = next_index_++;
                         tc.id = make_tool_call_id();
                         out.calls.push_back(std::move(tc));
                     } else {
-                        out.content += kOpen + body + kClose;
+                        out.content += open_ + body + close_;
                     }
                     continue;
                 }
@@ -581,12 +588,12 @@ public:
         ToolParseOut out;
         if (in_call_) {
             ParsedToolCall tc;
-            if (hold_.find("</function>") != std::string::npos && parse_tool_call_body(hold_, schemas_, tc)) {
+            if (!gemma_ && hold_.find("</function>") != std::string::npos && parse_tool_call_body(hold_, schemas_, tc)) {
                 tc.index = next_index_++;
                 tc.id = make_tool_call_id();
                 out.calls.push_back(std::move(tc));
             } else {
-                out.content += "<tool_call>" + hold_;
+                out.content += open_ + hold_;
             }
             hold_.clear();
             in_call_ = false;
@@ -601,6 +608,8 @@ public:
 
 private:
     const std::unordered_map<std::string, ToolParamSchema>& schemas_;
+    bool gemma_;
+    std::string open_, close_;
     bool in_call_ = false;
     std::string hold_;
     int next_index_ = 0;
@@ -608,9 +617,7 @@ private:
 
 // Families whose chat template renders OpenAI tools and whose output the tool-call parser understands.
 bool family_supports_tools(const std::string& model_family, const Tokenizer& tok) {
-    return model_family == "qwen4_moe" || model_family == "qwen4_moe_text" || model_family == "qwen4" ||
-           model_family == "qwen3_5" || model_family == "qwen3_5_text" || model_family == "qwen3_next" ||
-           tok.token_to_id("<|im_start|>") >= 0;
+    return tok.supports_tool_calling(model_family);
 }
 
 bool parse_tools_and_choice(const JsonVal& jbody,
@@ -698,6 +705,10 @@ bool parse_tools_and_choice(const JsonVal& jbody,
         }
     }
 
+    if (!chat_opt.tools_json.empty() && !tok.supports_tool_calling(model_family)) {
+        err = "Tool calling is unavailable for model family '" + model_family + "'";
+        return false;
+    }
     if (chat_opt.tool_choice_mode == "none") {
         chat_opt.tools_json.clear();
         tool_schemas.clear();
@@ -716,12 +727,7 @@ bool parse_tools_and_choice(const JsonVal& jbody,
         return false;
     }
 
-    if (!chat_opt.tools_json.empty()) {
-        if (!family_supports_tools(model_family, tok)) {
-            err = "OpenAI 'tools' are currently supported on Qwen4 and ChatML models (not '" + model_family + "')";
-            return false;
-        }
-    }
+
     return true;
 }
 
@@ -1202,7 +1208,12 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
             }
             msgs.push_back(std::move(m));
         }
-        greq.prompt_ids = tok.encode_chat(cfg.model_family, msgs, p.chat_opt);
+        try {
+            greq.prompt_ids = tok.encode_chat(cfg.model_family, msgs, p.chat_opt);
+        } catch (const std::invalid_argument& ex) {
+            e.message = ex.what();
+            return false;
+        }
         greq.system_prefix_tokens = chat_system_prefix_tokens(tok, cfg.model_family, msgs, p.chat_opt, greq.prompt_ids);
     } else {
         if (!jbody.has("prompt") || jbody.at("prompt").type != JsonVal::String) {
@@ -1297,7 +1308,9 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
     Tokenizer::StreamDecoder sdec(tok, /*skip_special=*/false);
     Tokenizer::ReasoningSplitter rsplit(cfg.model_family, starts_in_thinking);
     StopStringFilter stop_filter(p.greq.stop_strings);
-    ToolCallStreamParser tool_parser(p.tool_schemas);
+    const bool gemma = (cfg.model_family == "gemma4");
+    ToolCallStreamParser tool_parser(p.tool_schemas, gemma,
+        gemma && tok.token_to_id("<|tool_call>") < 0 && tok.token_to_id("<|call>") >= 0);
     if (tools_enabled) {
         const std::string tc_prefill = tok.chat_tool_choice_prefill(cfg.model_family, p.chat_opt);
         if (!tc_prefill.empty()) tool_parser.push(tc_prefill);
@@ -1385,7 +1398,7 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
             }
             std::string raw_tok = tok.decode_token_raw(tid, /*skip_special=*/false);
             const bool keep_reason = is_reasoning_tag_token(raw_tok);
-            const bool keep_tool = tools_enabled && is_tool_tag_token(raw_tok);
+            const bool keep_tool = tools_enabled && is_tool_tag_token(raw_tok, gemma);
             if (tok.is_special_token(tid) && !keep_reason && !keep_tool) {
                 return true;
             }
