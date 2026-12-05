@@ -87,6 +87,56 @@ void send_http_error(int fd, int status, const char* status_text, const std::str
     send_http_json(fd, status, status_text, body, cors_origin);
 }
 
+// 401 for a missing or wrong API key. One message for both cases: the response must not tell a
+// caller whether a key was close.
+void send_http_unauthorized(int fd, const std::string& cors_origin) {
+    const std::string body =
+        "{\"error\":{\"message\":\"Missing or invalid API key (expected 'Authorization: Bearer <key>')\","
+        "\"type\":\"authentication_error\",\"code\":\"invalid_api_key\"}}";
+    std::ostringstream oss;
+    oss << "HTTP/1.1 401 Unauthorized\r\n"
+        << "Content-Type: application/json; charset=utf-8\r\n"
+        << "Content-Length: " << body.size() << "\r\n"
+        << "WWW-Authenticate: Bearer\r\n"
+        << build_cors_headers(cors_origin)
+        << "Connection: close\r\n\r\n"
+        << body;
+    send_str(fd, oss.str());
+}
+
+// Compares in time that depends only on the lengths, never on where the first difference is.
+bool constant_time_equal(const std::string& a, const std::string& b) {
+    unsigned char diff = (unsigned char)(a.size() != b.size());
+    const size_t n = std::max(a.size(), b.size());
+    for (size_t i = 0; i < n; ++i) {
+        const unsigned char ca = i < a.size() ? (unsigned char)a[i] : 0;
+        const unsigned char cb = i < b.size() ? (unsigned char)b[i] : 0;
+        diff |= (unsigned char)(ca ^ cb);
+    }
+    return diff == 0;
+}
+
+// True when the request carries "Authorization: Bearer <api_key>". The scheme is case-insensitive
+// (RFC 7235); the key itself is compared byte for byte.
+bool bearer_key_matches(const std::unordered_map<std::string, std::string>& headers, const std::string& api_key) {
+    auto it = headers.find("authorization");
+    if (it == headers.end()) return false;
+    const std::string& v = it->second;
+    static const char kScheme[] = "bearer";
+    const size_t scheme_len = sizeof(kScheme) - 1;
+    if (v.size() <= scheme_len || to_lower_ascii(v.substr(0, scheme_len)) != kScheme) return false;
+    size_t b = scheme_len;
+    if (v[b] != ' ' && v[b] != '\t') return false;
+    while (b < v.size() && (v[b] == ' ' || v[b] == '\t')) ++b;
+    size_t e = v.size();
+    while (e > b && (v[e - 1] == ' ' || v[e - 1] == '\t')) --e;
+    return constant_time_equal(v.substr(b, e - b), api_key);
+}
+
+bool is_loopback_host(const std::string& host) {
+    return host == "localhost" || host == "::1" || host.rfind("127.", 0) == 0;
+}
+
 bool send_sse_headers(int fd, const std::string& cors_origin) {
     std::string hdr =
         "HTTP/1.1 200 OK\r\n"
@@ -1038,9 +1088,14 @@ int run_openai_http_server(
               << " | model=" << cfg.model_id
               << " | family=" << cfg.model_family
               << " | max_seq=" << cfg.max_seq
-              << " | max_concurrent=" << cfg.max_concurrent << "\n"
+              << " | max_concurrent=" << cfg.max_concurrent
+              << " | auth=" << (cfg.api_key.empty() ? "none" : "api-key") << "\n"
               << "[http] Endpoints: GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions\n"
               << std::flush;
+    if (cfg.api_key.empty() && !is_loopback_host(cfg.host)) {
+        std::cerr << "[WARNING] --host " << cfg.host << " without --api-key: anyone who can reach port "
+                  << cfg.port << " can use this server. Set --api-key <key> or XE_API_KEY.\n";
+    }
 
     std::mutex gpu_mu;
     std::mutex conn_mu;
@@ -1099,6 +1154,14 @@ int run_openai_http_server(
                                    ",\"vram_gib\":" + std::string(vbuf) +
                                    ",\"max_seq\":" + std::to_string(cfg.max_seq) + "}";
                 send_http_json(cfd, 200, "OK", body, cfg.cors_origin);
+                return;
+            }
+
+            // Everything below is gated by --api-key when one is set: the health probe above stays
+            // open for container healthchecks, CORS preflight never carries credentials. Unknown
+            // paths are refused here too, so an unauthenticated caller cannot enumerate routes.
+            if (!cfg.api_key.empty() && !bearer_key_matches(req.headers, cfg.api_key)) {
+                send_http_unauthorized(cfd, cfg.cors_origin);
                 return;
             }
 

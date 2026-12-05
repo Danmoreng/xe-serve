@@ -39,6 +39,9 @@ struct HttpServerConfig {
     std::string host = "127.0.0.1";
     int port = 8000;
     std::string cors_origin; // Empty by default (no wildcard CORS on localhost); opt-in via --cors-origin
+    // Empty = no authentication. Otherwise every route except GET /health, GET /v1/health and CORS
+    // preflight requires "Authorization: Bearer <api_key>" (--api-key / XE_API_KEY).
+    std::string api_key;
     std::string model_id;
     std::string model_family;
     std::string device_name;

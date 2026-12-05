@@ -2760,6 +2760,7 @@ static void print_usage() {
         "Usage:\n"
         "  xe-serve --list-devices\n"
         "  xe-serve [serve] --model <dir> [--serve] [--host 127.0.0.1] [--port 8000] [--served-model-name <id>]\n"
+        "           [--api-key <key>] (or XE_API_KEY; required as 'Authorization: Bearer <key>' on every route except /health)\n"
         "           [--kernels <dir>] [--device 0] [--max-seq 32768] [--kv-dtype bf16|bf16-shared|int8-shared]\n"
         "           [--dflash2 <drafter_dir> [--dflash2-lmhead <c_int4.safetensors>] [--draft-k 1..7]]\n"
         "           [--dflash <qwen4_drafter_dir> [--dflash-k 1..7] [--dflash-vocab-map <ids.i32>]] (alias --dflash-model; Qwen4 MoE only)\n"
@@ -2797,6 +2798,8 @@ static int run_main(int argc, char** argv) {
     std::string served_model_name;
     std::string host = "127.0.0.1";
     std::string cors_origin;
+    std::string api_key;
+    bool api_key_flag = false;
     bool explicit_kernels = false;
     int port = 8000;
     int device_idx = 0;
@@ -2856,6 +2859,7 @@ static int run_main(int argc, char** argv) {
         else if (a == "--version" || a == "-V") { std::printf("xe-serve 0.4.2\n"); return 0; }
         else if (a == "--list-devices") { xe2::L0Runtime::list_devices(); return 0; }
         else if (a == "--cors-origin") cors_origin = next_val(a, i);
+        else if (a == "--api-key") { api_key = next_val(a, i); api_key_flag = true; }
         else if (a == "serve" && i == 1) serve_mode = true;
         else if (a == "--serve") serve_mode = true;
         else if (a == "--host") host = next_val(a, i);
@@ -2913,6 +2917,30 @@ static int run_main(int argc, char** argv) {
     }
 
     if (device_idx < 0) throw std::runtime_error("--device must be >= 0");
+    // API key (--api-key wins over XE_API_KEY). Fail closed: a key that is set but empty or malformed
+    // must never start an unauthenticated server (e.g. XE_API_KEY=${UNSET_VAR} in a compose file).
+    if (api_key_flag && !serve_mode) {
+        std::fprintf(stderr, "Error: --api-key requires --serve / serve\n");
+        return 1;
+    }
+    if (serve_mode) {
+        const char* api_key_env = std::getenv("XE_API_KEY");
+        const bool api_key_set = api_key_flag || api_key_env != nullptr;
+        if (!api_key_flag && api_key_env != nullptr) api_key = api_key_env;
+        if (api_key_set) {
+            const char* src = api_key_flag ? "--api-key" : "XE_API_KEY";
+            if (api_key.empty()) {
+                std::fprintf(stderr, "Error: %s is set but empty (refusing to serve without authentication; unset it to disable)\n", src);
+                return 1;
+            }
+            for (unsigned char c : api_key) {
+                if (c <= 0x20 || c == 0x7f) {
+                    std::fprintf(stderr, "Error: %s must not contain whitespace or control characters\n", src);
+                    return 1;
+                }
+            }
+        }
+    }
     if (max_seq <= 0) throw std::runtime_error("--max-seq must be > 0");
     if (max_tokens <= 0) throw std::runtime_error("--max-tokens must be > 0");
     if (port <= 0 || port > 65535) throw std::runtime_error("--port must be in 1..65535");
@@ -3135,7 +3163,7 @@ static int run_main(int argc, char** argv) {
         }
         if (serve_mode) {
             HttpServerConfig hcfg;
-            hcfg.host = host; hcfg.port = port; hcfg.cors_origin = cors_origin;
+            hcfg.host = host; hcfg.port = port; hcfg.cors_origin = cors_origin; hcfg.api_key = api_key;
             hcfg.model_id = served_model_name.empty() ? default_model_name(model_dir) : served_model_name;
             hcfg.model_family = model_type;
             hcfg.device_name = tp_engine.l0s_[0]->device_name_ + " x" + std::to_string(tp_size) + " (TP=" + std::to_string(tp_size) + ")";
@@ -3184,6 +3212,7 @@ static int run_main(int argc, char** argv) {
         hc.host = host;
         hc.port = port;
         hc.cors_origin = cors_origin;
+        hc.api_key = api_key;
         hc.model_id = served_model_name.empty() ? default_model_name(model_dir) : served_model_name;
         hc.model_family = model_type;
         hc.device_name = l0.device_name_;
