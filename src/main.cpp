@@ -18,6 +18,9 @@
 #include "qwen4_dflash2.hpp"
 #include "sampler.hpp"
 #include "checkpoint_inspect.hpp"
+#include "cli_config.hpp"
+#include "cli_repl.hpp"
+#include "qwen4_prefill_checkpoint.hpp"
 #include <optional>
 #include "tokenizer.hpp"
 
@@ -1976,7 +1979,12 @@ private:
                 if (j->vision_ctx.active()) engine_.set_vision_context(j->vision_ctx);
                 int n_prompt = (int)j->req.prompt_ids.size();
                 int eff_chunk = has_decoding ? std::min(prefill_chunk_, 512) : prefill_chunk_;
-                int ch = j->tier2.clamp_chunk_end(j->prefill_pos, std::min(eff_chunk, n_prompt - j->prefill_pos));
+                const xe2::Q4PrefillCheckpoint checkpoint(
+                    (!j->vision_ctx.active() && j->tier2.system_len == 0) ? prefix_cache_ : nullptr,
+                    j->req.prompt_ids, j->cached_tokens);
+                int ch = (j->tier2.system_len > 0)
+                    ? j->tier2.clamp_chunk_end(j->prefill_pos, std::min(eff_chunk, n_prompt - j->prefill_pos))
+                    : checkpoint.chunk_size(j->prefill_pos, eff_chunk);
                 bool is_last = (j->prefill_pos + ch == n_prompt);
                 for (int k = 0; k < ch; ++k) pos_buf[k] = j->prefill_pos + k;
                 int out_tok = 0;
@@ -2023,13 +2031,17 @@ private:
                         sl.has_dflash = false;
                         sl.valid = true;
                         sl.last_used_tick = ++slot_tick_;
-                        if (prefix_cache_ && prefix_cache_->should_save(n_prompt, j->cached_tokens) && j->tier2.keep_end_entry(n_prompt) &&
-                            engine_.prefix_snapshot_bytes(n_prompt, j->mtp_ready) <= prefix_cache_->max_bytes()) {
-                            try {
-                                auto entry = engine_.capture_prefix_entry(j->req.prompt_ids, j->mtp_ready);
-                                entry->split_len = j->tier2.split_len_for(n_prompt);
-                                prefix_cache_->put(std::move(entry));
-                            } catch (...) {}
+                        if (j->tier2.system_len > 0) {
+                            if (prefix_cache_ && prefix_cache_->should_save(n_prompt, j->cached_tokens) && j->tier2.keep_end_entry(n_prompt) &&
+                                engine_.prefix_snapshot_bytes(n_prompt, j->mtp_ready) <= prefix_cache_->max_bytes()) {
+                                try {
+                                    auto entry = engine_.capture_prefix_entry(j->req.prompt_ids, j->mtp_ready);
+                                    entry->split_len = j->tier2.split_len_for(n_prompt);
+                                    prefix_cache_->put(std::move(entry));
+                                } catch (...) {}
+                            }
+                        } else {
+                            checkpoint.save(n_prompt, engine_, j->mtp_ready);
                         }
                     }
                     if (eos || !keep || j->completion_tokens >= j->req.max_tokens || j->cur_pos >= engine_.max_seq_) {
@@ -2058,6 +2070,7 @@ private:
                         }
                     }
                     j->prefill_pos += ch;
+                    checkpoint.save(j->prefill_pos, engine_, j->mtp_ready);
                 }
                 break; // Interleave 1 prefill chunk per decode step so active users get smooth SSE latency!
             }
@@ -2380,9 +2393,12 @@ static int run_qwen4_session(EngineT& engine,
     int first_tok = 0;
     std::vector<int> positions_buf(std::max(prefill_chunk, 16));
     std::vector<int> mtp_tok_buf(std::max(prefill_chunk, 16));
+    const xe2::Q4PrefillCheckpoint checkpoint((pc_on && plan.system_len == 0) ? prefix_cache : nullptr, prompt, cached_tokens);
     while (pos < n_prompt) {
         if (prefill_aborted(io, pos, n_prompt, t_pre0, cached_tokens)) return 0;
-        const int chunk = plan.clamp_chunk_end(pos, std::min(prefill_chunk, n_prompt - pos));
+        const int chunk = (plan.system_len > 0)
+            ? plan.clamp_chunk_end(pos, std::min(prefill_chunk, n_prompt - pos))
+            : checkpoint.chunk_size(pos, prefill_chunk);
         bool is_last = (pos + chunk == n_prompt);
         for (int i = 0; i < chunk; ++i) positions_buf[i] = pos + i;
         int out_tok = 0;
@@ -2422,6 +2438,7 @@ static int run_qwen4_session(EngineT& engine,
             put_midprompt_snapshot(*prefix_cache, engine, plan, prompt, pos + chunk, prefill_chunk, use_mtp);
         }
         pos += chunk;
+        checkpoint.save(pos, engine, use_mtp);
     }
     auto t_pre1 = std::chrono::steady_clock::now();
     double prefill_ms = std::chrono::duration<double, std::milli>(t_pre1 - t_pre0).count();
@@ -2452,7 +2469,7 @@ static int run_qwen4_session(EngineT& engine,
         live_state->has_dflash = false;
         live_state->valid = true;
     }
-    if (pc_on && prefix_cache->should_save(n_prompt, cached_tokens) && plan.keep_end_entry(n_prompt) &&
+    if (pc_on && plan.system_len > 0 && prefix_cache->should_save(n_prompt, cached_tokens) && plan.keep_end_entry(n_prompt) &&
         engine.prefix_snapshot_bytes(n_prompt, use_mtp) <= prefix_cache->max_bytes()) {
         try {
             auto entry = engine.capture_prefix_entry(prompt, use_mtp);
@@ -2811,9 +2828,12 @@ static int run_qwen4_dflash2_session(EngineT& engine,
     int pos = cached_tokens;
     int first_tok = 0;
     std::vector<int> positions_buf(std::max(prefill_chunk, 16));
+    const xe2::Q4PrefillCheckpoint checkpoint((pc_on && plan.system_len == 0) ? prefix_cache : nullptr, prompt, cached_tokens);
     while (pos < n_prompt) {
         if (prefill_aborted(io, pos, n_prompt, t_pre0, cached_tokens)) return 0;
-        const int chunk = plan.clamp_chunk_end(pos, std::min(prefill_chunk, n_prompt - pos));
+        const int chunk = (plan.system_len > 0)
+            ? plan.clamp_chunk_end(pos, std::min(prefill_chunk, n_prompt - pos))
+            : checkpoint.chunk_size(pos, prefill_chunk);
         const bool is_last = (pos + chunk == n_prompt);
         for (int i = 0; i < chunk; ++i) positions_buf[i] = pos + i;
         int out_tok = 0;
@@ -2855,6 +2875,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
             }
         }
         pos += chunk;
+        checkpoint.save_dflash(pos, engine, df);
     }
     auto t_pre1 = std::chrono::steady_clock::now();
     double prefill_ms = std::chrono::duration<double, std::milli>(t_pre1 - t_pre0).count();
@@ -2884,7 +2905,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
         live_state->has_dflash = true;
         live_state->valid = true;
     }
-    if (pc_on && prefix_cache->should_save(n_prompt, cached_tokens) && plan.keep_end_entry(n_prompt) &&
+    if (pc_on && plan.system_len > 0 && prefix_cache->should_save(n_prompt, cached_tokens) && plan.keep_end_entry(n_prompt) &&
         engine.prefix_snapshot_bytes(n_prompt, false) + df.kv_snapshot_bytes(n_prompt) <= prefix_cache->max_bytes()) {
         try {
             auto entry = engine.capture_prefix_entry(prompt, false);
@@ -3146,12 +3167,12 @@ static void print_usage() {
     std::fprintf(stderr,
         "xe-serve 0.5.0 — Native Intel Xe2 Level-Zero Inference Engine\n\n"
         "Usage:\n"
-        "  xe-serve inspect <model_dir> [--verify-sha256] [--json]\n"
         "  xe-serve --list-devices\n"
+        "  xe-serve inspect <model_dir> [--verify-sha256] [--json]\n"
+        "  xe-serve repl --model <dir> [--system <text>] [--no-think] [--config <file.json>]\n"
         "  xe-serve agent|launch <harness> [--model <dir>] [--port 8000] [--max-seq N] [--idle-exit 15m | --keep] [--sync] [-- <args...>]\n"
         "  xe-serve env <harness|openai> [--port 8000] [--api-key <key>]\n"
         "  xe-serve stop [--port 8000] [--all]\n"
-        "  xe-serve inspect <model_dir> [--verify-sha256] [--json]\n"
         "  xe-serve addon list | path|install|remove <loop|dflash> [--model <dir>] [--depth 2|3]\n"
         "  xe-serve [serve] --model <dir> [--serve] [--host 127.0.0.1] [--port 8000] [--served-model-name <id>]\n"
         "           [--api-key <key>] (or XE_API_KEY / XE_SERVE_API_KEY) [--idle-exit <duration>] [--cors-origin <origin>]\n"
@@ -3176,10 +3197,10 @@ static void print_usage() {
         "  - Nanbeige4.3-33B / Llama dense (XeBit4) + optional --suffix-draft 1..7\n");
 }
 
-static int run_main(int argc, char** argv) {
+static int run_main(int argc, char** original_argv) {
     if (argc >= 2) {
-        const std::string cmd = argv[1];
-        if (cmd == "inspect") return xe2::run_checkpoint_inspect(argc, argv);
+        const std::string cmd = original_argv[1];
+        if (cmd == "inspect") return xe2::run_checkpoint_inspect(argc, original_argv);
         auto probe_gpus = []() -> std::vector<xe2::agent::GpuInfo> {
             std::vector<xe2::agent::GpuInfo> out;
             for (const auto& d : xe2::L0Runtime::probe_devices()) {
@@ -3187,11 +3208,13 @@ static int run_main(int argc, char** argv) {
             }
             return out;
         };
-        if (cmd == "agent" || cmd == "launch") return xe2::agent::run_agent_subcommand(argc, argv, probe_gpus);
-        if (cmd == "env") return xe2::agent::run_env_subcommand(argc, argv, probe_gpus);
-        if (cmd == "stop") return xe2::agent::run_stop_subcommand(argc, argv);
-        if (cmd == "addon" || cmd == "addons") return xe2::addons::run_addon_subcommand(argc, argv);
+        if (cmd == "agent" || cmd == "launch") return xe2::agent::run_agent_subcommand(argc, original_argv, probe_gpus);
+        if (cmd == "env") return xe2::agent::run_env_subcommand(argc, original_argv, probe_gpus);
+        if (cmd == "stop") return xe2::agent::run_stop_subcommand(argc, original_argv);
+        if (cmd == "addon" || cmd == "addons") return xe2::addons::run_addon_subcommand(argc, original_argv);
     }
+    const auto argv = xe2::merge_cli_config(argc, original_argv);
+    argc = (int)argv.size();
     std::string model_dir;
     std::string kernel_dir;
     std::string kv_dtype_str = "bf16";
@@ -3244,6 +3267,7 @@ static int run_main(int argc, char** argv) {
     int bench_depth = 0;
     int prefill_chunk = 0;
     bool serve_mode = false;
+    bool repl_mode = false;
     bool no_graph = false;
     bool verify_w4a8 = false;
     bool dpas_m1 = false;
@@ -3298,6 +3322,7 @@ static int run_main(int argc, char** argv) {
             }
         }
         else if (a == "serve" && i == 1) serve_mode = true;
+        else if ((a == "repl" && i == 1) || a == "--repl") repl_mode = true;
         else if (a == "--serve") serve_mode = true;
         else if (a == "--host") host = next_val(a, i);
         else if (a == "--port") port = parse_int(a, next_val(a, i));
@@ -3354,16 +3379,26 @@ static int run_main(int argc, char** argv) {
         else if (a == "--prompt-ids") prompt_csv = next_val(a, i);
         else if (a == "--prompt-file") prompt_file = next_val(a, i);
         else if (a == "--prompt") prompt_text = next_val(a, i);
-        else if (a == "--chat") { chat_text = next_val(a, i); if (chat_text.rfind("--", 0) == 0) throw std::runtime_error("--chat expects a prompt string, got flag '" + chat_text + "'. Put flags like --no-think before --chat."); }
+        else if (a == "--chat") {
+            if (i + 1 < argc && xe2::cli_chat_has_text(argv[i + 1])) chat_text = next_val(a, i);
+            else repl_mode = true;
+        }
         else if (a == "--system") system_text = next_val(a, i);
         else if (a == "--bf16-hc") setenv("XE_BF16_HC", "1", 1);
         else if (a == "--bf16-head") { setenv("XE_BF16_LMH", "1", 1); setenv("XE_BF16_HC", "1", 1); }
+        else if (a == "--no-bf16-hc") unsetenv("XE_BF16_HC");
+        else if (a == "--bf16-lmh") setenv("XE_BF16_LMH", "1", 1);
+        else if (a == "--no-bf16-lmh") unsetenv("XE_BF16_LMH");
         else if (a == "--no-mtp") setenv("XE_NO_MTP", "1", 1);
         else if (a == "--vram-cap") {
             std::string cv = next_val(a, i);
             if (std::stod(cv) <= 0.0) throw std::runtime_error("--vram-cap must be > 0 GiB");
             setenv("XE_VRAM_CAP_GIB", cv.c_str(), 1);
         }
+        else if (a == "--prefix-cache") { prefix_cache_enabled = true; if (prefix_cache_mb == 0) prefix_cache_mb = -1; }
+        else if (a == "--update-check") check_updates = true;
+        else if (a == "--think") enable_thinking = true;
+        else if (a == "--no-greedy") force_greedy = false;
         else if (a == "--no-prefix-cache") { prefix_cache_enabled = false; prefix_cache_mb = 0; }
         else if (a == "--no-update-check") { check_updates = false; }
         else if (a == "--prefix-cache-mb") {
@@ -3399,6 +3434,9 @@ static int run_main(int argc, char** argv) {
         }
         else throw std::runtime_error("Unknown CLI flag: " + a);
     }
+
+    if (repl_mode && serve_mode) throw std::invalid_argument("Cannot combine repl with serve");
+    if (repl_mode) serve_mode = true;
 
     if (device_idx < 0) throw std::runtime_error("--device must be >= 0");
     // API key (--api-key wins over XE_API_KEY). Fail closed: a key that is set but empty or malformed
@@ -3649,6 +3687,12 @@ static int run_main(int argc, char** argv) {
 
     auto eos_ids = load_eos_ids(model_dir, model_type);
 
+    const auto serve_or_repl = [&](const HttpServerConfig& cfg, const Tokenizer& tokenizer, GenerateFn generate) {
+        if (repl_mode)
+            return xe2::run_cli_repl(cfg, tokenizer, generate, system_text, max_tokens, std::cin, std::cout);
+        return run_openai_http_server(cfg, tokenizer, std::move(generate));
+    };
+
     // Helper for streaming text CLI output (--chat / --prompt)
     auto make_cli_io = [&](Tokenizer::StreamDecoder*& out_dec) -> SessionIO {
         SessionIO io;
@@ -3776,12 +3820,12 @@ static int run_main(int argc, char** argv) {
             if (max_concurrent > 1) {
                 Qwen4BatchScheduler<xe2::Qwen4TPGroup> sched(tp_engine, max_concurrent, chunk, mtp_k, eos_ids,
                                                              &prefix_cache, vision_enc.get());
-                return run_openai_http_server(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
+                return serve_or_repl(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
                     return sched.submit(req, std::move(cb));
                 });
             }
             xe2::Q4LiveSlotState live_state;
-            return run_openai_http_server(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
+            return serve_or_repl(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
                 GenerateStats st;
                 SessionIO io{cb, &st, true, false};
                 io.abort_probe = req.abort_probe;
@@ -3846,7 +3890,7 @@ static int run_main(int argc, char** argv) {
         if (dspark_k > 0) {
             xe2::Inkling2DSparkDrafter dspark(engine, kernel_dir, model_dir);
             if (serve_mode) {
-                return run_openai_http_server(make_http_cfg(), tok, [&](const GenerateRequest& req, TokenCallback cb) {
+                return serve_or_repl(make_http_cfg(), tok, [&](const GenerateRequest& req, TokenCallback cb) {
                     GenerateStats st;
                     SessionIO io{cb, &st, true, false};
                     io.abort_probe = req.abort_probe;
@@ -3868,7 +3912,7 @@ static int run_main(int argc, char** argv) {
             return rc;
         }
         if (serve_mode) {
-            return run_openai_http_server(make_http_cfg(), tok, [&](const GenerateRequest& req, TokenCallback cb) {
+            return serve_or_repl(make_http_cfg(), tok, [&](const GenerateRequest& req, TokenCallback cb) {
                 GenerateStats st;
                 SessionIO io{cb, &st, true, false};
                 io.abort_probe = req.abort_probe;
@@ -3947,12 +3991,12 @@ static int run_main(int argc, char** argv) {
             if (max_concurrent > 1) {
                 Qwen4BatchScheduler<xe2::Qwen4Engine> sched(engine, max_concurrent, chunk, mtp_k, eos_ids,
                                                           &prefix_cache, vision_enc.get());
-                return run_openai_http_server(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
+                return serve_or_repl(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
                     return sched.submit(req, std::move(cb));
                 });
             }
             xe2::Q4LiveSlotState live_state;
-            return run_openai_http_server(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
+            return serve_or_repl(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
                 GenerateStats st;
                 SessionIO io{cb, &st, true, false};
                 io.abort_probe = req.abort_probe;
@@ -3996,7 +4040,7 @@ static int run_main(int argc, char** argv) {
             if (draft_k < 1 || draft_k > 7) throw std::runtime_error("--draft-k must be in 1..7");
             xe2::Qwen3DFlash2Drafter dflash2(engine, kernel_dir, dflash2_dir, dflash2_lmhead_path);
             if (serve_mode) {
-                return run_openai_http_server(make_http_cfg(), tok, [&](const GenerateRequest& req, TokenCallback cb) {
+                return serve_or_repl(make_http_cfg(), tok, [&](const GenerateRequest& req, TokenCallback cb) {
                     GenerateStats st;
                     SessionIO io{cb, &st, true, false};
                     io.abort_probe = req.abort_probe;
@@ -4018,7 +4062,7 @@ static int run_main(int argc, char** argv) {
             return rc;
         }
         if (serve_mode) {
-            return run_openai_http_server(make_http_cfg(), tok, [&](const GenerateRequest& req, TokenCallback cb) {
+            return serve_or_repl(make_http_cfg(), tok, [&](const GenerateRequest& req, TokenCallback cb) {
                 GenerateStats st;
                 SessionIO io{cb, &st, true, false};
                 io.abort_probe = req.abort_probe;
@@ -4045,7 +4089,7 @@ static int run_main(int argc, char** argv) {
         xe2::LlamaDenseEngine engine(l0, kernel_dir, model_dir, max_seq);
         if (no_graph) engine.use_graph_replay_ = false;
         if (serve_mode) {
-            return run_openai_http_server(make_http_cfg(), tok, [&](const GenerateRequest& req, TokenCallback cb) {
+            return serve_or_repl(make_http_cfg(), tok, [&](const GenerateRequest& req, TokenCallback cb) {
                 GenerateStats st;
                 SessionIO io{cb, &st, true, false};
                 io.abort_probe = req.abort_probe;
@@ -4078,7 +4122,7 @@ static int run_main(int argc, char** argv) {
     xe2::Gemma4Engine engine(l0, kernel_dir, model_dir, max_seq, kv_dtype);
     if (no_graph) engine.use_graph_replay_ = false;
     if (serve_mode) {
-        return run_openai_http_server(make_http_cfg(), tok, [&](const GenerateRequest& req, TokenCallback cb) {
+        return serve_or_repl(make_http_cfg(), tok, [&](const GenerateRequest& req, TokenCallback cb) {
             GenerateStats st;
             SessionIO io{cb, &st, true, false};
             io.abort_probe = req.abort_probe;

@@ -281,7 +281,7 @@ public:
     // Longest stored entry whose tokens are a strict prefix of `prompt` and that `req_split` (the
     // request's Tier2CheckpointPlan::system_len, 0 when none) may restore bit-exactly.
     std::shared_ptr<const Q4PrefixEntry> find_best(const std::vector<int>& prompt,
-                                                   bool need_mtp, bool need_dflash, int req_split) {
+                                                   bool need_mtp, bool need_dflash, int req_split = 0) {
         if (!enabled_ || max_bytes_ == 0 || prompt.size() < 2) return nullptr;
         std::lock_guard<std::mutex> lk(mu_);
         std::shared_ptr<Q4PrefixEntry> best;
