@@ -118,8 +118,9 @@ xe-serve addon list              # verify resolved install paths
 | **Dense `int8_had128` prefill** | BF16 dequant | Native **W8A8 INT8 DPAS** (`314 TOPS`) | Set `XE_I8_PREFILL_BF16=1` to force BF16 prefill |
 | **`TP=2` all-reduce (`M > 1`)** | Fused AR across batch sizes | Standalone AR for `M > 1` by default | `XE_TP_FUSED_AR_M8=1` to opt into fused AR at `M=8`; `XE_NO_TP_FUSED_AR=1` to disable fused AR completely |
 | **HTTP body limit** | `16 MiB` | `64 MiB` (for Vision + `256K+` prompts) | Override with `--max-body-mb <N>` |
-| **`min_p` / `typical_p` (Issue `#11`)** | Silently ignored | **Fail-closed HTTP `400`** when `min_p != 0` or `typical_p != 1.0` | Omit or pass default values (`0` / `1.0`) until native support lands |
-| **Streaming keep-alive (Issue `#14`)** | Silent during queue-wait / prefill / tool buffering | **5 s SSE `: keep-alive` / Anthropic `ping`** + `POLLRDHUP` abort | Automatic on all streaming requests |
+| **`min_p` / penalties / `typical_p` (PR `#15`, `#11`)** | Silently ignored / 400 | **`min_p`, `presence/frequency/repetition_penalty` work end-to-end**; `typical_p != 1.0` stays fail-closed HTTP `400` | Pass `--min-p` / penalties freely in CLI & HTTP |
+| **Streaming keep-alive & HTTP/1.1 (PR `#19`, `#14`)** | Silent during queue-wait / prefill / tool buffering | **HTTP/1.1 keep-alive, bounded worker pool & SSE/Anthropic heartbeats** (`--sse-keep-alive-interval`, default `30s`) | Set `--sse-keep-alive-interval 5` for aggressive proxies or `0` to disable |
+| **Serving APIs, CLI & Auth (PRs `#10`, `#16`–`#21`)** | Basic OpenAI chat/completions only | **`response_format` (`json_object`/`json_schema`), `GET /metrics`, `/tokenize`, `/detokenize`, `logprobs`, `--api-key`/`XE_API_KEY`, `xe-serve inspect`, `xe-serve repl`, `--config`, pre-capture prefix-cache RAM guard** | See `xe-serve --help` and `CHANGELOG.md` for full flags |
 | **DFlash + `top_k=0` (HTTP)** | Silent fallback | One-time `stderr` notice on fallback | Pass `top_k > 0` (or omit `top_k`) to keep DFlash active |
 | **Add-ons (`--dflash` / `--loop`)** | Manual directory path | Bare flags resolve via `xe-serve addon install <name>` | Explicit `--dflash <dir>` / `--loop <dir>` still supported |
 
@@ -171,7 +172,7 @@ Thanks to everyone whose hardware receipts, bug reports, tests, and upstream art
 - **`@jds1-ai`** (`#2`, `#3`, `#6`) — `1×` & `2× Arc Pro B60` (`bmg_g21`) receipts, `RLIMIT_MEMLOCK` edge case, Tier-2 prefix-cache boundary & DFlash KV snapshot diagnostics.
 - **`@maxious`** (`#3`) — `2× Arc Pro B60` `TP=2` validation and IGC `bmg_g21` spill diagnostics.
 - **`@timnevits`** (`#7`) — `1× Arc Pro B65` (`bmg_g31`) `262K` validation sweep and `v0.4.2` 32K hybrid prefix-cache receipt (`10,410.7 ms → 61.3 ms` ~170× immediate, `153.2 ms` ~68× revisit, `15/15` byte-identical + `6/6` exact code revisits).
-- **`@Danmoreng`** (`#5`) — Multi-GPU TP PLE Hadamard format probe, fail-closed module validation, and HTTP API parity proposals.
+- **`@Danmoreng`** (`#5`, PRs `#15`–`#20`) — Sampling penalties & `min_p`, JSON structured outputs, `xe-serve inspect` & Gemma 4 tool calling, `/metrics` + `/tokenize`/`/detokenize` + `logprobs`, HTTP/1.1 keep-alive & bounded worker pool, exact-repeat prefix restore, CLI REPL & `--config`.
 - **`@CDC6600`** (`#8`) — `Looped-Qwen4-35B-A3B` recurrent-depth feature proposal and hardware validation feedback.
 - **`@VisorDTE`** — `1× Arc Pro B50` (`16 GB`) hardware report.
 - **`@Captain-Tripps`** — `4× B70` multi-GPU Level-Zero guardrails feedback.
@@ -179,4 +180,5 @@ Thanks to everyone whose hardware receipts, bug reports, tests, and upstream art
 - **`@hnasheralneam`** (`#9`, PR `#10`/`#12`) — Host RAM startup accounting, bounded prefix-cache snapshots, and observability feedback.
 - **`@harpsychord`** (PR `#13`) — Dynamic hybrid prefix-cache bit-exactness test suite and verification feedback.
 - **`RadixArk`** — `Qwen4-35B-A3B-Dflash2` speculative drafter artifact (optional third-party add-on; upstream repo has no license file and is not bundled).
-- **`sliderforthewin`** — `Looped-Qwen4-35B-A3B` recurrent-depth adapter artifact (MIT).
+- **`@vogeligor-oss`** (PR `#21`, Issue `#22`) — Constant-time `--api-key` / `XE_API_KEY` authentication + `tests/test_http_auth.py` and IGC `2.42.6` 0-spill diagnostics.
+- **`@jasontitus` (`sliderforthewin`)** — `Looped-Qwen4-35B-A3B` recurrent-depth adapter artifact (MIT).

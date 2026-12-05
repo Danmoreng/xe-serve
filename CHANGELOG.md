@@ -12,7 +12,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Host-RAM MoE layer split (`--moe-host-layers`) for single-card `1× Arc B570 (10 GB)` and `1× Arc B580 (12 GB)` 35B MoE serving.
 - Async GPU→GPU Tier-2 snapshot staging + post-`[DONE]` `d2h` drain (#3).
 - LoopCD-Hidden (`--loop-cd-omega`) & looped speculative acceptance calibration (#8).
-- `GET /metrics` (Prometheus), `POST /tokenize` & `/detokenize`, `presence_penalty`/`min_p`, structured outputs (`json_schema`), HTTP/1.1 keep-alive + bounded worker pool, and dynamic/paged KV pool (#5).
+- Dynamic/paged KV pool (#5).
 - IGC `26.35/26.40` `bmg_g21` register-pressure tuning for `qwen4_qsa_xmx_prefill` (#3).
 
 ---
@@ -43,24 +43,30 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Native Multi-Protocol APIs & Agent Launcher**: `POST /v1/messages` + `POST /v1/messages/count_tokens` (Anthropic Messages API), `POST /v1/responses` (OpenAI Responses API), `GET /v1/capabilities`, `GET /v1/models/<id>`, `max_model_len` on `GET /v1/models`, and `xe-serve agent <harness>` / `env` / `stop`.
 - **Hardware-Cap Simulation & Smaller-GPU Controls (`--vram-cap <GiB>`, `--no-mtp`)**: Hard Level-Zero allocator cap (`--vram-cap`) used to verify `1× B60` (`224K` Compact / `112K` Standard / `256K` Compact `--no-mtp`), `2× B580` (`128K` Compact `--no-mtp`), and `2× B50` (`256K` Standard) before release.
 - **Experimental Recurrent-Depth Looping (`--loop [--loop-depth 1|2|3]`)** (`kernels/qwen4_loop.cl`, Issue `#8`): Opt-in third-party add-on runtime for `sliderforthewin/Looped-Qwen4-35B-A3B` (MIT). Exact VRAM overhead for `T=3` on `TP=1`: **`+0.2 GiB weights/buffers + 16.5 KiB/tok` KV** (`+2.27 GiB` at `128K`). Bit-exact with `--dflash` (`ndiff = 0`); `T=1` stays default.
-- **HTTP / Serving Hardening**:
-  - `--api-key` / `XE_SERVE_API_KEY`, `--max-body-mb <N>` (default raised `16 MiB → 64 MiB` for Vision & 256K+ prompts), and `--host localhost` / `getaddrinfo()` binding.
-  - **Fail-closed sampling validation (Issue `#11`, `@onzaro`):** HTTP `400` on non-default `min_p != 0` and `typical_p != 1.0`.
-  - **End-to-end streaming keep-alives (Issue `#14`, `@onzaro`):** 5 s SSE `: keep-alive` comments and Anthropic `ping` heartbeats across queue-wait (`submit()`), cold prefill, and tool-call buffering, plus `POLLRDHUP` client disconnect abort.
-- **Tier-2 Prefix-Cache Upgrades**: `Tier2CheckpointPlan` (64-row natural boundary alignment + system+tools boundary mid-prompt snapshots) and clamped `Qwen4DFlash2Drafter::capture_kv_snapshot()` (`min(valid_tokens, ring_cap_)`).
+- **HTTP / Serving, Observability & CLI Upgrades (Community PRs `#10`, `#13`, `#15`–`#21` + Issue `#22`)**:
+  - **API key authentication (PR `#21`, `@vogeligor-oss`):** `--api-key <key>` / `XE_API_KEY` (with `XE_SERVE_API_KEY` alias), constant-time comparison, `WWW-Authenticate: Bearer` on `401`, fail-closed empty/whitespace key checks, non-loopback `[WARNING]`, and `tests/test_http_auth.py`.
+  - **Sampling penalties & `min_p` (PR `#15`, `@Danmoreng`; Issue `#11`, `@onzaro`):** Full `min_p`, `presence_penalty`, `frequency_penalty`, and `repetition_penalty` in CLI & HTTP (including speculative verification history); `typical_p != 1.0` stays fail-closed HTTP `400`.
+  - **Structured JSON outputs (PR `#16`, `@Danmoreng`):** `response_format` for `json_object` and `json_schema` with reasoning-to-JSON handoff across `/v1/chat/completions`, `/v1/completions`, and `/v1/responses`.
+  - **Offline checkpoint inspection & Gemma 4 tool calling (PR `#17`, `@Danmoreng`):** `xe-serve inspect <model_dir> [--verify-sha256] [--json]` (recognizing `v0.5.0` W8A16 `.i8_weight`/`.i8_scale` tensors) and Gemma 4 OpenAI tool calling.
+  - **Prometheus `/metrics`, `/tokenize`, `/detokenize` & `logprobs` (PR `#18`, `@Danmoreng`):** `GET /metrics` (`xe_serve_*` counters & gauges), `POST /tokenize` & `/detokenize` (`skip_special_tokens`), token-ID array prompts on `/v1/completions`, and full-vocabulary `logprobs` / `top_logprobs`.
+  - **HTTP/1.1 keep-alive, bounded worker pool & streaming heartbeats (PR `#19`, `@Danmoreng`; Issue `#14`, `@onzaro`):** Persistent HTTP/1.1 connections, bounded worker pool, disconnect-aware GPU request gating, and configurable `--sse-keep-alive-interval <N>` (default `30s`, `0` disables) emitting `: keep-alive` (OpenAI/Responses) and `event: ping` (Anthropic `/v1/messages`).
+  - **Exact-repeat prefix restore, CLI chat REPL & JSON config (PR `#20`, `@Danmoreng`):** Last-1 prefix checkpointing for exact repeats, `xe-serve repl` interactive multi-turn CLI, and `--config <file.json>` (CLI flags override config).
+  - **Pre-capture host prefix snapshot budgeting & parity suite (PR `#10`, `@hnasheralneam`; PR `#13`, `@harpsychord`):** Checks exact snapshot byte payload before GPU→Host D2H copy, clamps `--prefix-cache-mb` to available host RAM, adds `tests/test_prefix_cache_parity.py`, plus `Tier2CheckpointPlan` 64-row boundary alignment and clamped `Qwen4DFlash2Drafter::capture_kv_snapshot()`.
+  - **`--max-body-mb <N>`** (default raised `16 MiB → 64 MiB` for Vision & 256K+ prompts), `--host localhost` / `getaddrinfo()` binding, and clearer `install.sh` fallback message for IGC 0-spill gate failures such as IGC `2.42.6` (Issue `#22`, `@vogeligor-oss`).
 
 ### Community Credits
 Huge thanks to everyone who contributed real hardware receipts, bug reports, tests, and architecture feedback for `v0.5.0`:
 - **`@jds1-ai`** (`#2`, `#3`, `#6`): `1×` & `2× Arc Pro B60` (`bmg_g21`) receipts + `RLIMIT_MEMLOCK`, Tier-2 prefix-cache boundary & DFlash KV snapshot diagnostics.
 - **`@maxious`** (`#3`, `vllm-hf-int4-g16-xpu#21`): `2× Arc Pro B60` `TP=2` validation (`142.3 / 211.1 tok/s`) and IGC `bmg_g21` spill diagnostics.
 - **`@timnevits`** (`#7`): First `1× Arc Pro B65` (`bmg_g31`, 32 GB) `262K` validation sweep (`115.3 / 156.2 tok/s`, `15/15` retrieval) and `v0.4.2` 32K hybrid prefix-cache receipt (`10,410.7 ms → 61.3 ms` ~170× immediate, `153.2 ms` ~68× revisit, `15/15` byte-identical + `6/6` exact code revisits).
-- **`@Danmoreng`** (`#5`): Static audit items, HTTP API parity quick wins (`--max-body-mb`, `max_model_len`, `--host localhost`), and `v0.6.0` serving roadmap proposals.
+- **`@Danmoreng`** (`#5`, PRs `#15`–`#20`): Sampling penalties & `min_p`, JSON structured outputs, `xe-serve inspect` & Gemma 4 tool calling, Prometheus `/metrics` + `/tokenize`/`/detokenize` + `logprobs`, HTTP/1.1 keep-alive & bounded worker pool, exact-repeat prefix restore, CLI REPL & `--config`.
 - **`@CDC6600`** (`#8`): `Looped-Qwen4-35B-A3B` recurrent-depth feature proposal & architecture notes.
 - **`@VisorDTE`** (`vllm-hf-int4-g16-xpu#15`) & **`@Captain-Tripps`** (`vllm-hf-int4-g16-xpu#8`): `1× Arc Pro B50 (16 GB)` hardware report and `4× B70` multi-GPU Level-Zero exchange guardrails.
 - **`@onzaro`** (`#11`, `#14`): Fail-closed `min_p`/`typical_p` validation and streaming heartbeat reports across queue-wait, prefill, and tool-call buffering.
 - **`@hnasheralneam`** (`#9`, PR `#10`/`#12`): Qwen4 host RAM startup accounting, bounded prefix-cache snapshots, and metrics proposals.
 - **`@harpsychord`** (PR `#13`): Dynamic hybrid prefix-cache bit-exactness test suite and verification feedback.
-- Upstream/community artifacts: **`RadixArk`** (`Qwen4-35B-A3B-Dflash2`, optional third-party add-on with no license file, not bundled) and **`sliderforthewin`** (`Looped-Qwen4-35B-A3B`, MIT).
+- **`@vogeligor-oss`** (PR `#21`, Issue `#22`): Constant-time `--api-key` / `XE_API_KEY` authentication with `tests/test_http_auth.py` and IGC `2.42.6` (`ocloc 26.40`) 0-spill diagnostics + `install.sh` notice.
+- Upstream/community artifacts: **`RadixArk`** (`Qwen4-35B-A3B-Dflash2`, optional third-party add-on with no license file, not bundled) and **`@jasontitus` (`sliderforthewin`)** (`Looped-Qwen4-35B-A3B`, MIT).
 
 ---
 
