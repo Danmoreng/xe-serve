@@ -3166,6 +3166,7 @@ static void print_usage() {
         "           [--max-tokens 128] [--greedy | --temp T --top-p P --top-k K --seed S]\n"
         "           [--min-p P] [--presence-penalty P] [--frequency-penalty P] [--repetition-penalty P]\n"
         "           [--cors-origin <origin>] [--force-spirv] [--stop-on-eos] [--version]\n\n"
+        "  --sse-keep-alive-interval N   Idle streaming heartbeat in seconds (default: 30, 0 disables)\n\n"
         "Supported models (fail-closed DNR-014):\n"
         "  - Qwen3.5 / Qwen3.8 Hybrid (XeBit4, XeBit3.6m, XeBit3) + optional --dflash2\n"
         "  - Inkling-2-Mini (native NVFP4 / MXFP8) + built-in --dspark 1..7\n"
@@ -3232,6 +3233,7 @@ static int run_main(int argc, char** argv) {
     int tp_size = 1;
     int max_concurrent = 1;
     int max_body_mb = 64;
+    auto sse_keep_alive_interval = HttpServerConfig{}.sse_keep_alive_interval;
     std::string devices_csv;
     int max_seq = 32768;
     int max_tokens = 128;
@@ -3307,6 +3309,11 @@ static int run_main(int argc, char** argv) {
         else if (a == "--devices") devices_csv = next_val(a, i);
         else if (a == "--max-concurrent") max_concurrent = parse_int(a, next_val(a, i));
         else if (a == "--max-body-mb") max_body_mb = std::max(1, parse_int(a, next_val(a, i)));
+        else if (a == "--sse-keep-alive-interval") {
+            const int seconds = parse_int(a, next_val(a, i));
+            if (seconds < 0) throw std::runtime_error("--sse-keep-alive-interval must be non-negative");
+            sse_keep_alive_interval = std::chrono::seconds(seconds);
+        }
         else if (a == "--max-seq") max_seq = parse_int(a, next_val(a, i));
         else if (a == "--max-tokens") max_tokens = parse_int(a, next_val(a, i));
         else if (a == "--suffix-draft") suffix_k = parse_int(a, next_val(a, i));
@@ -3736,7 +3743,8 @@ static int run_main(int argc, char** argv) {
             hcfg.vram_gib = vram_tot;
             hcfg.max_seq = max_seq;
             hcfg.max_concurrent = max_concurrent;
-        hcfg.max_body_bytes = (size_t)max_body_mb * 1024ULL * 1024ULL;
+            hcfg.max_body_bytes = (size_t)max_body_mb * 1024ULL * 1024ULL;
+            hcfg.sse_keep_alive_interval = sse_keep_alive_interval;
             hcfg.default_sampling = sp;
             hcfg.default_thinking = enable_thinking;
             hcfg.default_reasoning_effort = default_reasoning_effort;
@@ -3816,6 +3824,7 @@ static int run_main(int argc, char** argv) {
         hc.device_name = l0.device_name_;
         hc.vram_gib = (double)l0.alloc_device_bytes_ / (1024.0 * 1024.0 * 1024.0);
         hc.max_seq = max_seq;
+        hc.sse_keep_alive_interval = sse_keep_alive_interval;
         hc.default_sampling = sp;
         hc.default_thinking = (model_type != "gemma4") ? enable_thinking : false;
         hc.default_reasoning_effort = hc.default_thinking ? default_reasoning_effort : ThinkEffort::Off;

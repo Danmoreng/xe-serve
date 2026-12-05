@@ -1,0 +1,145 @@
+#pragma once
+
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <mutex>
+#include <set>
+#include <thread>
+#include <vector>
+
+#include <cerrno>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+namespace xe2 {
+
+inline bool peer_disconnected(int fd) {
+    constexpr short gone = POLLRDHUP | POLLHUP | POLLERR | POLLNVAL;
+    pollfd pfd{fd, gone, 0};
+    return ::poll(&pfd, 1, 0) > 0 && (pfd.revents & gone);
+}
+
+template <class Stop>
+bool wait_keepalive(int fd, const Stop& stop) {
+    using namespace std::chrono;
+    const auto deadline = steady_clock::now() + seconds(15);
+    while (!stop() && steady_clock::now() < deadline) {
+        pollfd pfd{fd, POLLIN | POLLRDHUP, 0};
+        const int ready = ::poll(&pfd, 1, 200);
+        if (ready > 0) return (pfd.revents & POLLIN) != 0;
+        if (ready < 0 && errno != EINTR) return false;
+    }
+    return false;
+}
+
+class HttpWorkerPool {
+    using Handle = std::function<void(int)>;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<int> pending_;
+    std::set<int> active_;
+    std::vector<std::thread> threads_;
+    Handle handle_;
+    size_t max_pending_;
+    bool stopping_ = false;
+
+    void run() {
+        for (;;) {
+            int fd;
+            {
+                std::unique_lock lock(mu_);
+                cv_.wait(lock, [&] { return stopping_ || !pending_.empty(); });
+                if (stopping_) return;
+                fd = pending_.front();
+                pending_.pop_front();
+                active_.insert(fd);
+            }
+            try { handle_(fd); } catch (...) {}
+            {
+                std::lock_guard lock(mu_);
+                active_.erase(fd);
+                ::close(fd);
+            }
+        }
+    }
+
+public:
+    HttpWorkerPool(size_t workers, size_t max_pending, Handle handle)
+        : handle_(std::move(handle)), max_pending_(max_pending) {
+        try {
+            threads_.reserve(workers);
+            for (size_t i = 0; i < workers; ++i) threads_.emplace_back([this] { run(); });
+        } catch (...) {
+            stop();
+            throw;
+        }
+    }
+    HttpWorkerPool(const HttpWorkerPool&) = delete;
+    HttpWorkerPool& operator=(const HttpWorkerPool&) = delete;
+    ~HttpWorkerPool() { stop(); }
+
+    // Ownership transfers to the pool on success only.
+    bool enqueue(int fd) {
+        {
+            std::lock_guard lock(mu_);
+            if (stopping_ || pending_.size() >= max_pending_) return false;
+            pending_.push_back(fd);
+        }
+        cv_.notify_one();
+        return true;
+    }
+
+    void stop() {
+        {
+            std::lock_guard lock(mu_);
+            stopping_ = true;
+            for (int fd : pending_) ::close(fd);
+            pending_.clear();
+            for (int fd : active_) ::shutdown(fd, SHUT_RDWR);
+        }
+        cv_.notify_all();
+        for (auto& worker : threads_) if (worker.joinable()) worker.join();
+    }
+};
+
+class GpuRequestGate {
+    std::mutex mu_;
+    std::condition_variable cv_;
+    bool busy_ = false;
+
+public:
+    class Lease {
+        GpuRequestGate* owner_ = nullptr;
+    public:
+        template <class Stop>
+        Lease(GpuRequestGate& gate, bool serialize, int fd, const Stop& stop) {
+            if (!serialize) {
+                allowed = !stop() && !peer_disconnected(fd);
+                return;
+            }
+            std::unique_lock lock(gate.mu_);
+            while (gate.busy_ && !stop() && !peer_disconnected(fd))
+                gate.cv_.wait_for(lock, std::chrono::milliseconds(200));
+            if (stop() || peer_disconnected(fd)) return;
+            gate.busy_ = true;
+            owner_ = &gate;
+            allowed = true;
+        }
+        Lease(const Lease&) = delete;
+        Lease& operator=(const Lease&) = delete;
+        ~Lease() {
+            if (!owner_) return;
+            {
+                std::lock_guard lock(owner_->mu_);
+                owner_->busy_ = false;
+            }
+            owner_->cv_.notify_one();
+        }
+        bool allowed = false;
+    };
+};
+
+} // namespace xe2

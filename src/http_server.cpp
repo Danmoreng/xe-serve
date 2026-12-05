@@ -2,8 +2,11 @@
 #include "qwen4_vision.hpp"
 #include "anthropic_api.hpp"
 #include "gemma_tool_format.hpp"
+#include "http_connection.hpp"
 #include "http_metrics.hpp"
 #include "http_observability.hpp"
+#include "http_sse.hpp"
+#include "http_worker_pool.hpp"
 #include "sampling_filter_json.hpp"
 #include "json_mini.hpp"
 #include "responses_api.hpp"
@@ -29,7 +32,9 @@
 #include <ctime>
 #include <iomanip>
 #include <iostream>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <thread>
@@ -51,10 +56,7 @@ bool stop_requested() {
     return g_stop_server.load(std::memory_order_relaxed) != 0;
 }
 
-std::string to_lower_ascii(std::string s) {
-    for (char& c : s) c = (char)std::tolower((unsigned char)c);
-    return s;
-}
+using xe2::to_lower_ascii;
 
 bool send_all(int fd, const char* data, size_t len) {
     size_t sent = 0;
@@ -77,21 +79,21 @@ std::string build_cors_headers(const std::string& cors_origin) {
            "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
 }
 
-void send_http_body(int fd, int status, const char* status_text, const std::string& body,
-                    const std::string& cors_origin, const char* content_type) {
+bool send_http_body(int fd, int status, const char* status_text, const std::string& body,
+                    const std::string& cors_origin, const char* content_type, bool keep_alive = false) {
     std::ostringstream oss;
     oss << "HTTP/1.1 " << status << " " << status_text << "\r\n"
         << "Content-Type: " << content_type << "\r\n"
         << "Content-Length: " << body.size() << "\r\n"
         << build_cors_headers(cors_origin)
-        << "Connection: close\r\n\r\n"
-        << body;
-    send_str(fd, oss.str());
+        << (keep_alive ? "Connection: keep-alive\r\nKeep-Alive: timeout=15, max=100\r\n" : "Connection: close\r\n")
+        << "\r\n" << body;
+    return send_str(fd, oss.str());
 }
 
-void send_http_json(int fd, int status, const char* status_text, const std::string& body,
-                    const std::string& cors_origin) {
-    send_http_body(fd, status, status_text, body, cors_origin, "application/json; charset=utf-8");
+bool send_http_json(int fd, int status, const char* status_text, const std::string& body,
+                    const std::string& cors_origin, bool keep_alive = false) {
+    return send_http_body(fd, status, status_text, body, cors_origin, "application/json; charset=utf-8", keep_alive);
 }
 
 void send_http_error(int fd, int status, const char* status_text, const std::string& message,
@@ -123,33 +125,28 @@ bool send_sse_headers(int fd, const std::string& cors_origin) {
         "HTTP/1.1 200 OK\r\n"
         "Content-Type: text/event-stream; charset=utf-8\r\n"
         "Cache-Control: no-cache\r\n"
-        "Connection: keep-alive\r\n"
+        "Connection: close\r\n"
         "X-Accel-Buffering: no\r\n" +
         build_cors_headers(cors_origin) +
         "\r\n";
     return send_str(fd, hdr);
 }
 
-struct HttpRequest {
-    std::string method;
-    std::string path;
-    std::unordered_map<std::string, std::string> headers;
-    std::string body;
-};
+using xe2::HttpRequest;
 
 constexpr size_t kMaxHeaderBytes = 64 * 1024;
 constexpr size_t kMaxBodyBytes = 16 * 1024 * 1024;
-constexpr int kMaxConcurrentConns = 16;
 // Total budget for reading one request (headers + body). The per-recv socket timeout alone lets a
 // trickle feed hold a worker thread for as long as it likes; this bounds it.
 constexpr double kMaxRequestReadSeconds = 300.0;
 
 // Returns 0 on success, or HTTP status code (400/408/413, 503 while the server is stopping) on error.
-int read_http_request(int fd, HttpRequest& req, size_t max_body_bytes = kMaxBodyBytes) {
+int read_http_request(int fd, HttpRequest& req, std::string& read_ahead, size_t max_body_bytes = kMaxBodyBytes) {
     std::string raw;
+    raw.swap(read_ahead);
     raw.reserve(4096);
     char buf[4096];
-    size_t hdr_end = std::string::npos;
+    size_t hdr_end = raw.find("\r\n\r\n");
     const auto t_start = std::chrono::steady_clock::now();
     auto read_expired = [&]() {
         return std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count() > kMaxRequestReadSeconds;
@@ -178,9 +175,10 @@ int read_http_request(int fd, HttpRequest& req, size_t max_body_bytes = kMaxBody
         int st = recv_step(n);
         if (st != 0) return st;
         raw.append(buf, (size_t)n);
-        if (raw.size() > kMaxHeaderBytes) return 413;
         hdr_end = raw.find("\r\n\r\n");
+        if (hdr_end == std::string::npos && raw.size() > kMaxHeaderBytes) return 413;
     }
+    if (hdr_end > kMaxHeaderBytes) return 413;
 
     std::string hdr_block = raw.substr(0, hdr_end);
     std::string rest = raw.substr(hdr_end + 4);
@@ -189,8 +187,10 @@ int read_http_request(int fd, HttpRequest& req, size_t max_body_bytes = kMaxBody
     std::string req_line = (line_end == std::string::npos) ? hdr_block : hdr_block.substr(0, line_end);
     {
         std::istringstream iss(req_line);
-        std::string version;
-        if (!(iss >> req.method >> req.path >> version)) return 400;
+        std::string version, extra;
+        if (!(iss >> req.method >> req.path >> version) || iss >> extra) return 400;
+        if (version != "HTTP/1.1" && version != "HTTP/1.0") return 400;
+        req.keep_alive = version == "HTTP/1.1";
         size_t qpos = req.path.find('?');
         if (qpos != std::string::npos) req.path = req.path.substr(0, qpos);
     }
@@ -200,23 +200,15 @@ int read_http_request(int fd, HttpRequest& req, size_t max_body_bytes = kMaxBody
         size_t next = hdr_block.find("\r\n", pos);
         std::string line = (next == std::string::npos) ? hdr_block.substr(pos) : hdr_block.substr(pos, next - pos);
         pos = (next == std::string::npos) ? hdr_block.size() : next + 2;
-        size_t colon = line.find(':');
-        if (colon != std::string::npos) {
-            std::string k = to_lower_ascii(line.substr(0, colon));
-            std::string v = line.substr(colon + 1);
-            size_t vs = 0;
-            while (vs < v.size() && (v[vs] == ' ' || v[vs] == '\t')) ++vs;
-            v = v.substr(vs);
-            // Two different Content-Length values describe two different messages: refuse (smuggling).
-            if (k == "content-length" && req.headers.count(k) > 0 && req.headers[k] != v) return 400;
-            req.headers[k] = v;
-        }
+        if (!xe2::add_request_header(req.headers, line)) return 400;
     }
+    if (auto it = req.headers.find("connection"); it != req.headers.end())
+        req.keep_alive = req.keep_alive && !xe2::connection_closes(it->second);
 
     auto te_it = req.headers.find("transfer-encoding");
-    bool is_chunked = (te_it != req.headers.end() && to_lower_ascii(te_it->second).find("chunked") != std::string::npos);
-    // Chunked framing together with Content-Length is ambiguous: refuse rather than pick one.
-    if (is_chunked && req.headers.count("content-length") > 0) return 400;
+    bool is_chunked = te_it != req.headers.end();
+    if (is_chunked && (to_lower_ascii(te_it->second) != "chunked" || req.headers.contains("content-length")))
+        return 400;
     auto ex_it = req.headers.find("expect");
     const bool wants_continue = (ex_it != req.headers.end() &&
                                  to_lower_ascii(ex_it->second).find("100-continue") != std::string::npos);
@@ -229,16 +221,13 @@ int read_http_request(int fd, HttpRequest& req, size_t max_body_bytes = kMaxBody
         if (!send_continue()) return 400;
         std::string decoded;
         std::string stream = std::move(rest);
-        if (stream.size() > max_body_bytes) return 413;
         auto ensure_bytes = [&](size_t need) -> int {
-            if (need > max_body_bytes) return 413;
+            if (need > max_body_bytes + 2) return 413;
             while (stream.size() < need) {
                 ssize_t n = 0;
                 int st = recv_step(n);
                 if (st != 0) return st;
-                if ((size_t)n > max_body_bytes - stream.size()) return 413;
                 stream.append(buf, (size_t)n);
-                if (decoded.size() > max_body_bytes - stream.size()) return 413;
             }
             return 0;
         };
@@ -249,10 +238,11 @@ int read_http_request(int fd, HttpRequest& req, size_t max_body_bytes = kMaxBody
                 ssize_t n = 0;
                 int st = recv_step(n);
                 if (st != 0) return st;
-                if ((size_t)n > max_body_bytes - stream.size()) return 413;
+
                 stream.append(buf, (size_t)n);
                 crlf = stream.find("\r\n");
             }
+            if (crlf > 64) return 400;
             std::string hex = stream.substr(0, crlf);
             size_t semi = hex.find(';');
             if (semi != std::string::npos) hex = hex.substr(0, semi);
@@ -277,13 +267,14 @@ int read_http_request(int fd, HttpRequest& req, size_t max_body_bytes = kMaxBody
             if (chunk_len == 0) break;
             // Overflow-safe body limit check
             if (chunk_len > max_body_bytes || decoded.size() > max_body_bytes - chunk_len) return 413;
-            if (chunk_len > max_body_bytes - 2) return 413;
+
             int erc = ensure_bytes(chunk_len + 2);
             if (erc != 0) return erc;
             if (stream[chunk_len] != '\r' || stream[chunk_len + 1] != '\n') return 400;
             decoded.append(stream.data(), chunk_len);
             stream.erase(0, chunk_len + 2);
         }
+        if (const int st = xe2::read_chunk_trailers(stream, read_ahead, kMaxHeaderBytes, ensure_bytes)) return st;
         req.body = std::move(decoded);
         return 0;
     }
@@ -303,19 +294,18 @@ int read_http_request(int fd, HttpRequest& req, size_t max_body_bytes = kMaxBody
             return 400;
         }
         if (content_len > max_body_bytes) return 413;
-        if (rest.size() > max_body_bytes) return 413;
         if (content_len > rest.size() && !send_continue()) return 400;
         while (rest.size() < content_len) {
             ssize_t n = 0;
             int st = recv_step(n);
             if (st != 0) return st;
-            if ((size_t)n > max_body_bytes - rest.size()) return 413;
+
             rest.append(buf, (size_t)n);
         }
-        req.body = rest.substr(0, content_len);
+        req.body.assign(rest, 0, content_len);
+        read_ahead = rest.substr(content_len);
     } else {
-        if (rest.size() > max_body_bytes) return 413;
-        req.body = std::move(rest);
+        read_ahead = std::move(rest);
     }
     return 0;
 }
@@ -1595,50 +1585,40 @@ int run_openai_http_server(
 
     StructuredVocabCache structured_vocab_cache;
     auto metrics = std::make_shared<xe2::HttpMetricsRegistry>(cfg.prefix_cache_bytes);
-    std::mutex gpu_mu;
+    xe2::GpuRequestGate gpu_gate;
     std::mutex conn_mu;
-    std::condition_variable drain_cv;
     int active_conns = 0;
     // Last time a non-health request finished (guarded by conn_mu); drives --idle-exit.
     auto last_activity = std::chrono::steady_clock::now();
 
-    auto handle_client = [&](int cfd) {
-        struct ConnGuard {
-            int fd;
+    auto handle_request = [&](int cfd, const HttpRequest& req, bool keep_alive, bool& reused) {
+        struct ActivityGuard {
             std::mutex& mu;
-            std::condition_variable& cv;
             int& count;
             std::chrono::steady_clock::time_point& last_activity;
             bool touch = true; // false for health probes: they must not keep an idle server alive
-            ~ConnGuard() {
-                ::close(fd);
-                // Notify while still holding the mutex: the drain waiter must not wake, see a zero
-                // count, return and destroy the condition variable while this thread is still inside
-                // notify_all() on it.
+            ActivityGuard(std::mutex& m, int& c, std::chrono::steady_clock::time_point& t)
+                : mu(m), count(c), last_activity(t) {
+                std::lock_guard<std::mutex> lk(mu);
+                ++count;
+            }
+            ~ActivityGuard() {
                 std::lock_guard<std::mutex> lk(mu);
                 if (touch) last_activity = std::chrono::steady_clock::now();
                 --count;
-                cv.notify_all();
             }
-        } guard{cfd, conn_mu, drain_cv, active_conns, last_activity};
+        } guard{conn_mu, active_conns, last_activity};
 
+        bool sse_started = false;
+        const auto send_server_error = [&](const std::string& message) {
+            if (sse_started) {
+                send_str(cfd, "data: {\"error\":{\"message\":" + json_escape(message) +
+                              ",\"type\":\"server_error\"}}\n\ndata: [DONE]\n\n");
+            } else {
+                send_http_error(cfd, 500, "Internal Server Error", message, cfg.cors_origin, "server_error");
+            }
+        };
         try {
-            struct timeval tv{30, 0};
-            ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-            ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-            int one = 1;
-            ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-
-            HttpRequest req;
-            int rc = read_http_request(cfd, req, cfg.max_body_bytes);
-            if (rc != 0) {
-                if (rc == 413) send_http_error(cfd, 413, "Payload Too Large", "Request exceeds 16 MiB limit", cfg.cors_origin);
-                else if (rc == 408) send_http_error(cfd, 408, "Request Timeout", "Timed out while reading the request", cfg.cors_origin);
-                else if (rc == 503) send_http_error(cfd, 503, "Service Unavailable", "Server is shutting down", cfg.cors_origin);
-                else send_http_error(cfd, 400, "Bad Request", "Malformed HTTP request", cfg.cors_origin);
-                return;
-            }
-
             if (req.method == "OPTIONS") {
                 std::string resp =
                     "HTTP/1.1 204 No Content\r\n" +
@@ -1660,7 +1640,7 @@ int run_openai_http_server(
                                    ",\"max_seq\":" + std::to_string(cfg.max_seq) +
                                    ",\"loop_depth\":" + std::to_string(cfg.loop_depth > 1 ? cfg.loop_depth : 1) +
                                    ",\"version\":" + json_escape(cfg.version) + "}";
-                send_http_json(cfd, 200, "OK", body, cfg.cors_origin);
+                reused = send_http_json(cfd, 200, "OK", body, cfg.cors_origin, keep_alive) && keep_alive;
                 return;
             }
 
@@ -1685,18 +1665,18 @@ int run_openai_http_server(
                 std::string body = (req.path == "/v1/models")
                     ? ("{\"object\":\"list\",\"data\":[" + item + "],\"has_more\":false}")
                     : item;
-                send_http_json(cfd, 200, "OK", body, cfg.cors_origin);
+                reused = send_http_json(cfd, 200, "OK", body, cfg.cors_origin, keep_alive) && keep_alive;
                 return;
             }
 
             if (req.method == "GET" && req.path == "/v1/capabilities") {
-                send_http_json(cfd, 200, "OK", build_capabilities_json(cfg, tok), cfg.cors_origin);
+                reused = send_http_json(cfd, 200, "OK", build_capabilities_json(cfg, tok), cfg.cors_origin, keep_alive) && keep_alive;
                 return;
             }
 
             if (req.method == "GET" && req.path == "/metrics") {
-                send_http_body(cfd, 200, "OK", metrics->prometheus(), cfg.cors_origin,
-                               "text/plain; version=0.0.4; charset=utf-8");
+                reused = send_http_body(cfd, 200, "OK", metrics->prometheus(), cfg.cors_origin,
+                                        "text/plain; version=0.0.4; charset=utf-8", keep_alive) && keep_alive;
                 return;
             }
 
@@ -1716,7 +1696,7 @@ int run_openai_http_server(
                 if (detokenize) {
                     std::string response, error;
                     if (xe2::make_detokenize_response(tok, jbody, response, error))
-                        send_http_json(cfd, 200, "OK", response, cfg.cors_origin);
+                        reused = send_http_json(cfd, 200, "OK", response, cfg.cors_origin, keep_alive) && keep_alive;
                     else send_http_error(cfd, 400, "Bad Request", error, cfg.cors_origin);
                     return;
                 }
@@ -1731,7 +1711,7 @@ int run_openai_http_server(
                     return;
                 }
                 if (tokenize) {
-                    send_http_json(cfd, 200, "OK", xe2::tokenize_result(prep.greq.prompt_ids, cfg.max_seq), cfg.cors_origin);
+                    reused = send_http_json(cfd, 200, "OK", xe2::tokenize_result(prep.greq.prompt_ids, cfg.max_seq), cfg.cors_origin, keep_alive) && keep_alive;
                     return;
                 }
                 const bool stream = prep.stream;
@@ -1741,14 +1721,17 @@ int run_openai_http_server(
 
                 auto metric_request = std::make_shared<xe2::HttpMetricsRegistry::Request>(metrics);
                 prep.greq.on_start = [metric_request] { metric_request->start(); };
-                std::unique_lock<std::mutex> lock(gpu_mu, std::defer_lock);
-                if (cfg.max_concurrent <= 1) {
-                    lock.lock();
-                    prep.greq.on_start();
+                const auto heartbeat_interval = stream ? cfg.sse_keep_alive_interval : std::chrono::milliseconds(0);
+                std::optional<xe2::GpuRequestGate::Lease> lease;
+                if (heartbeat_interval.count() == 0) {
+                    lease.emplace(gpu_gate, cfg.max_concurrent <= 1, cfd, stop_requested);
+                    if (!lease->allowed) return;
+                    if (cfg.max_concurrent <= 1) prep.greq.on_start();
                 }
 
-                if (stream && !send_sse_headers(cfd, cfg.cors_origin)) {
-                    return;
+                if (stream) {
+                    if (!send_sse_headers(cfd, cfg.cors_origin)) return;
+                    sse_started = true;
                 }
 
                 if (stream && is_chat) {
@@ -1760,43 +1743,46 @@ int run_openai_http_server(
                     if (!send_str(cfd, init_chunk)) return;
                 }
 
+                xe2::HttpSseHeartbeat heartbeat(cfd, heartbeat_interval);
+                if (!lease) {
+                    // Send the streaming headers before waiting for a model slot so
+                    // the idle timer can cover both that wait and model prefill.
+                    lease.emplace(gpu_gate, cfg.max_concurrent <= 1, cfd, stop_requested);
+                    if (!lease->allowed) return;
+                    if (cfg.max_concurrent <= 1) prep.greq.on_start();
+                }
+                const auto send_sse_frame = [&](const std::string& frame) {
+                    return heartbeat.write([&] { return send_str(cfd, frame); });
+                };
+
                 xe2::HttpLogprobReports token_reports;
-                auto last_send = std::chrono::steady_clock::now();
                 auto chat_chunk = [&](const std::string& delta_obj) -> bool {
-                    last_send = std::chrono::steady_clock::now();
                     const auto logprobs_field = token_reports.deliver(tok, true, true);
-                    return send_str(cfd, "data: {\"id\":" + json_escape(req_id) +
-                                         ",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(created) +
-                                         ",\"model\":" + json_escape(cfg.model_id) +
-                                         ",\"choices\":[{\"index\":0,\"delta\":" + delta_obj + ",\"finish_reason\":null" + logprobs_field + "}]}\n\n");
+                    return send_sse_frame("data: {\"id\":" + json_escape(req_id) +
+                                          ",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(created) +
+                                          ",\"model\":" + json_escape(cfg.model_id) +
+                                          ",\"choices\":[{\"index\":0,\"delta\":" + delta_obj + ",\"finish_reason\":null" + logprobs_field + "}]}\n\n");
                 };
                 auto text_chunk = [&](const std::string& txt) -> bool {
-                    last_send = std::chrono::steady_clock::now();
                     const auto logprobs_field = token_reports.deliver(tok, false, true);
-                    return send_str(cfd, "data: {\"id\":" + json_escape(req_id) +
-                                         ",\"object\":\"text_completion\",\"created\":" + std::to_string(created) +
-                                         ",\"model\":" + json_escape(cfg.model_id) +
-                                         ",\"choices\":[{\"index\":0,\"text\":" + json_escape(txt) + ",\"finish_reason\":null" + logprobs_field + "}]}\n\n");
+                    return send_sse_frame("data: {\"id\":" + json_escape(req_id) +
+                                          ",\"object\":\"text_completion\",\"created\":" + std::to_string(created) +
+                                          ",\"model\":" + json_escape(cfg.model_id) +
+                                          ",\"choices\":[{\"index\":0,\"text\":" + json_escape(txt) + ",\"finish_reason\":null" + logprobs_field + "}]}\n\n");
                 };
                 GenSink sink;
                 sink.on_token_logprob = [&](const xe2::TokenLogprobInfo* info, const std::string& raw_tok) {
                     token_reports.record(info, raw_tok);
                 };
                 if (stream) {
-                    sink.on_reasoning = [&](const std::string& s) -> bool {
-                        return is_chat ? chat_chunk("{\"reasoning_content\":" + json_escape(s) + "}") : text_chunk(s);
+                    sink.on_reasoning = [&](const std::string& st) -> bool {
+                        return is_chat ? chat_chunk("{\"reasoning_content\":" + json_escape(st) + "}") : text_chunk(st);
                     };
-                    sink.on_content = [&](const std::string& s) -> bool {
-                        return is_chat ? chat_chunk("{\"content\":" + json_escape(s) + "}") : text_chunk(s);
+                    sink.on_content = [&](const std::string& st) -> bool {
+                        return is_chat ? chat_chunk("{\"content\":" + json_escape(st) + "}") : text_chunk(st);
                     };
                     sink.on_tool_call = [&](const ParsedToolCall& tc) -> bool {
                         return chat_chunk("{\"tool_calls\":[" + format_tool_call_json(tc, /*include_index=*/true) + "]}");
-                    };
-                    sink.on_wait = [&]() -> bool {
-                        auto now = std::chrono::steady_clock::now();
-                        if (now - last_send < std::chrono::seconds(5)) return true;
-                        last_send = now;
-                        return send_str(cfd, ": keep-alive\n\n");
                     };
                 } else {
                     sink.on_reasoning = [&](const std::string&) -> bool {
@@ -1814,13 +1800,9 @@ int run_openai_http_server(
                 }
 
                 GenResult gen = run_generation(cfg, tok, generate_fn, prep, cfd, sink);
+                heartbeat.stop();
                 if (gen.failed) {
-                    if (!stream) {
-                        send_http_error(cfd, 500, "Internal Server Error", gen.error, cfg.cors_origin, "server_error");
-                    } else {
-                        send_str(cfd, "data: {\"error\":{\"message\":" + json_escape(gen.error) + ",\"type\":\"server_error\"}}\n\n");
-                        send_str(cfd, "data: [DONE]\n\n");
-                    }
+                    send_server_error(gen.error);
                     return;
                 }
                 metrics->record(gen.stats);
@@ -1837,7 +1819,7 @@ int run_openai_http_server(
                 }
 
                 if (stream) {
-                    if (!client_disconnected) {
+                    if (!client_disconnected && !xe2::peer_disconnected(cfd)) {
                         std::string fin_chunk;
                         if (is_chat) {
                             fin_chunk = "data: {\"id\":" + json_escape(req_id) +
@@ -1909,7 +1891,7 @@ int run_openai_http_server(
                                ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(stats.cached_tokens) + "}}," +
                                "\"timings\":" + build_timings_json(stats) + "}";
                     }
-                    send_http_json(cfd, 200, "OK", body, cfg.cors_origin);
+                    reused = send_http_json(cfd, 200, "OK", body, cfg.cors_origin, keep_alive) && keep_alive;
                 }
                 return;
             }
@@ -1942,8 +1924,8 @@ int run_openai_http_server(
                     return;
                 }
                 if (count_only) {
-                    send_http_json(cfd, 200, "OK", "{\"input_tokens\":" + std::to_string(prep.greq.prompt_ids.size()) + "}",
-                                   cfg.cors_origin);
+                    reused = send_http_json(cfd, 200, "OK", "{\"input_tokens\":" + std::to_string(prep.greq.prompt_ids.size()) + "}",
+                                            cfg.cors_origin, keep_alive) && keep_alive;
                     return;
                 }
                 const bool stream = prep.stream;
@@ -1951,41 +1933,47 @@ int run_openai_http_server(
 
                 auto metric_request = std::make_shared<xe2::HttpMetricsRegistry::Request>(metrics);
                 prep.greq.on_start = [metric_request] { metric_request->start(); };
-                std::unique_lock<std::mutex> lock(gpu_mu, std::defer_lock);
-                if (cfg.max_concurrent <= 1) {
-                    lock.lock();
-                    prep.greq.on_start();
+                const auto heartbeat_interval = stream ? cfg.sse_keep_alive_interval : std::chrono::milliseconds(0);
+                std::optional<xe2::GpuRequestGate::Lease> lease;
+                if (heartbeat_interval.count() == 0) {
+                    lease.emplace(gpu_gate, cfg.max_concurrent <= 1, cfd, stop_requested);
+                    if (!lease->allowed) return;
+                    if (cfg.max_concurrent <= 1) prep.greq.on_start();
                 }
 
-                auto last_send = std::chrono::steady_clock::now();
-                auto send_ev = [&](const std::string& s) -> bool {
-                    if (!stream || s.empty()) return true;
-                    last_send = std::chrono::steady_clock::now();
-                    return send_str(cfd, s);
-                };
-                if (stream && (!send_sse_headers(cfd, cfg.cors_origin) ||
-                               !send_ev(asm_msg.start((int)prep.greq.prompt_ids.size())))) {
-                    return;
+                if (stream) {
+                    if (!send_sse_headers(cfd, cfg.cors_origin)) return;
+                    sse_started = true;
+                    if (!send_str(cfd, asm_msg.start((int)prep.greq.prompt_ids.size()))) return;
                 }
+                xe2::HttpSseHeartbeat heartbeat(cfd, heartbeat_interval,
+                                                xe2::anthropic::MessageAssembler::ping_event());
+                if (!lease) {
+                    lease.emplace(gpu_gate, cfg.max_concurrent <= 1, cfd, stop_requested);
+                    if (!lease->allowed) return;
+                    if (cfg.max_concurrent <= 1) prep.greq.on_start();
+                }
+                auto send_ev = [&](const std::string& ev) -> bool {
+                    if (!stream || ev.empty()) return true;
+                    return heartbeat.write([&] { return send_str(cfd, ev); });
+                };
                 GenSink sink;
-                sink.on_reasoning = [&](const std::string& s) { return send_ev(asm_msg.thinking(s)); };
-                sink.on_content = [&](const std::string& s) { return send_ev(asm_msg.text(s)); };
+                sink.on_reasoning = [&](const std::string& st) { return send_ev(asm_msg.thinking(st)); };
+                sink.on_content = [&](const std::string& st) { return send_ev(asm_msg.text(st)); };
                 sink.on_tool_call = [&](const ParsedToolCall& tc) {
                     return send_ev(asm_msg.tool_use(xe2::proto::ToolCallOut{tc.id, tc.name, tc.arguments_json}));
                 };
-                // Long prefills: keep proxies and client read timeouts alive with ping events.
-                sink.on_wait = [&]() -> bool {
-                    if (!stream) return true;
-                    if (std::chrono::steady_clock::now() - last_send < std::chrono::seconds(5)) return true;
-                    return send_ev(xe2::anthropic::MessageAssembler::ping_event());
-                };
 
                 GenResult gen = run_generation(cfg, tok, generate_fn, prep, cfd, sink);
+                heartbeat.stop();
                 if (gen.failed) {
                     if (stream) send_str(cfd, xe2::anthropic::MessageAssembler::error_event("api_error", gen.error));
                     else send_anthropic_error(cfd, 500, gen.error, cfg.cors_origin);
                     return;
                 }
+                metrics->record(gen.stats);
+                prep.greq.on_start = {};
+                metric_request.reset();
                 if (gen.client_disconnected) return;
                 const xe2::proto::UsageCounts usage = usage_from(gen.stats);
                 const std::string stop_reason = xe2::anthropic::stop_reason_for(
@@ -1994,7 +1982,8 @@ int run_openai_http_server(
                 if (stream) {
                     send_str(cfd, asm_msg.finish(stop_reason, stop_seq, usage));
                 } else {
-                    send_http_json(cfd, 200, "OK", asm_msg.message_json(stop_reason, stop_seq, usage), cfg.cors_origin);
+                    reused = send_http_json(cfd, 200, "OK", asm_msg.message_json(stop_reason, stop_seq, usage),
+                                            cfg.cors_origin, keep_alive) && keep_alive;
                 }
                 return;
             }
@@ -2034,39 +2023,46 @@ int run_openai_http_server(
 
                 auto metric_request = std::make_shared<xe2::HttpMetricsRegistry::Request>(metrics);
                 prep.greq.on_start = [metric_request] { metric_request->start(); };
-                std::unique_lock<std::mutex> lock(gpu_mu, std::defer_lock);
-                if (cfg.max_concurrent <= 1) {
-                    lock.lock();
-                    prep.greq.on_start();
+                const auto heartbeat_interval = stream ? cfg.sse_keep_alive_interval : std::chrono::milliseconds(0);
+                std::optional<xe2::GpuRequestGate::Lease> lease;
+                if (heartbeat_interval.count() == 0) {
+                    lease.emplace(gpu_gate, cfg.max_concurrent <= 1, cfd, stop_requested);
+                    if (!lease->allowed) return;
+                    if (cfg.max_concurrent <= 1) prep.greq.on_start();
                 }
 
-                auto last_send = std::chrono::steady_clock::now();
-                auto send_ev = [&](const std::string& s) -> bool {
-                    if (!stream || s.empty()) return true;
-                    last_send = std::chrono::steady_clock::now();
-                    return send_str(cfd, s);
+                if (stream) {
+                    if (!send_sse_headers(cfd, cfg.cors_origin)) return;
+                    sse_started = true;
+                    if (!send_str(cfd, asm_resp.begin())) return;
+                }
+                xe2::HttpSseHeartbeat heartbeat(cfd, heartbeat_interval);
+                if (!lease) {
+                    lease.emplace(gpu_gate, cfg.max_concurrent <= 1, cfd, stop_requested);
+                    if (!lease->allowed) return;
+                    if (cfg.max_concurrent <= 1) prep.greq.on_start();
+                }
+                auto send_ev = [&](const std::string& ev) -> bool {
+                    if (!stream || ev.empty()) return true;
+                    return heartbeat.write([&] { return send_str(cfd, ev); });
                 };
-                if (stream && (!send_sse_headers(cfd, cfg.cors_origin) || !send_ev(asm_resp.begin()))) return;
                 GenSink sink;
-                sink.on_reasoning = [&](const std::string& s) { return send_ev(asm_resp.reasoning(s)); };
-                sink.on_content = [&](const std::string& s) { return send_ev(asm_resp.text(s)); };
+                sink.on_reasoning = [&](const std::string& st) { return send_ev(asm_resp.reasoning(st)); };
+                sink.on_content = [&](const std::string& st) { return send_ev(asm_resp.text(st)); };
                 sink.on_tool_call = [&](const ParsedToolCall& tc) {
                     return send_ev(asm_resp.tool_call(xe2::proto::ToolCallOut{tc.id, tc.name, tc.arguments_json}));
                 };
-                sink.on_wait = [&]() -> bool {
-                    if (!stream) return true;
-                    auto now = std::chrono::steady_clock::now();
-                    if (now - last_send < std::chrono::seconds(5)) return true;
-                    last_send = now;
-                    return send_str(cfd, ": keep-alive\n\n");
-                };
 
                 GenResult gen = run_generation(cfg, tok, generate_fn, prep, cfd, sink);
+                heartbeat.stop();
                 if (gen.failed) {
                     if (stream) send_str(cfd, asm_resp.failed(gen.error));
                     else send_openai_error(cfd, 500, gen.error, "server_error", "", cfg.cors_origin);
                     return;
                 }
+                metrics->record(gen.stats);
+                prep.greq.on_start = {};
+                metric_request.reset();
                 if (gen.client_disconnected) return;
                 xe2::proto::UsageCounts usage = usage_from(gen.stats);
                 if (!gen.full_reasoning.empty()) {
@@ -2077,20 +2073,40 @@ int run_openai_http_server(
                 if (stream) {
                     send_str(cfd, asm_resp.finish(usage, truncated));
                 } else {
-                    send_http_json(cfd, 200, "OK",
-                                   asm_resp.response_json(truncated ? "incomplete" : "completed", &usage, truncated),
-                                   cfg.cors_origin);
+                    reused = send_http_json(cfd, 200, "OK",
+                                            asm_resp.response_json(truncated ? "incomplete" : "completed", &usage, truncated),
+                                            cfg.cors_origin, keep_alive) && keep_alive;
                 }
                 return;
             }
 
             send_http_error(cfd, 404, "Not Found", "Unknown endpoint: " + req.method + " " + req.path, cfg.cors_origin);
         } catch (const std::exception& e) {
-            try { send_http_error(cfd, 500, "Internal Server Error", e.what(), cfg.cors_origin, "server_error"); } catch (...) {}
+            try { send_server_error(e.what()); } catch (...) {}
         } catch (...) {
-            try { send_http_error(cfd, 500, "Internal Server Error", "Unhandled internal error", cfg.cors_origin, "server_error"); } catch (...) {}
+            try { send_server_error("Unhandled internal error"); } catch (...) {}
         }
     };
+
+    auto handle_client = [&](int cfd) {
+        xe2::run_http_connection(cfd, stop_requested,
+            [&](int fd, HttpRequest& req, std::string& ra) { return read_http_request(fd, req, ra, cfg.max_body_bytes); },
+            handle_request, [&](int rc) {
+            if (rc == 413) send_http_error(cfd, 413, "Payload Too Large", "Request exceeds size limit", cfg.cors_origin);
+            else if (rc == 408) send_http_error(cfd, 408, "Request Timeout", "Timed out while reading the request", cfg.cors_origin);
+            else send_http_error(cfd, 400, "Bad Request", "Malformed HTTP request", cfg.cors_origin);
+        });
+    };
+
+    const size_t workers = (size_t)std::max(8, cfg.max_concurrent * 4);
+    std::unique_ptr<xe2::HttpWorkerPool> pool;
+    try {
+        pool = std::make_unique<xe2::HttpWorkerPool>(workers, workers, handle_client);
+    } catch (const std::exception& e) {
+        ::close(srv_fd);
+        std::cerr << "[http] Cannot start worker pool: " << e.what() << '\n';
+        return 1;
+    }
 
     while (!stop_requested()) {
         if (cfg.idle_exit_seconds > 0) {
@@ -2113,35 +2129,17 @@ int run_openai_http_server(
             continue;
         }
 
-        {
-            std::lock_guard<std::mutex> lk(conn_mu);
-            int conn_limit = std::max(kMaxConcurrentConns, cfg.max_concurrent * 4);
-            if (active_conns >= conn_limit) {
-                send_http_error(cfd, 429, "Too Many Requests", "Server concurrency limit reached", cfg.cors_origin, "rate_limit_error");
-                ::close(cfd);
-                continue;
-            }
-            ++active_conns;
-        }
-        // The count is raised before the thread exists: a failed spawn must undo it here, or the
-        // drain below waits forever for a connection that never runs.
-        try {
-            std::thread(handle_client, cfd).detach();
-        } catch (...) {
-            try { send_http_error(cfd, 503, "Service Unavailable", "Server is busy", cfg.cors_origin); } catch (...) {}
+        if (!pool->enqueue(cfd)) {
+            timeval write_timeout{0, 200000};
+            ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &write_timeout, sizeof(write_timeout));
+            send_http_error(cfd, 429, "Too Many Requests", "Server concurrency limit reached",
+                            cfg.cors_origin, "rate_limit_error");
             ::close(cfd);
-            std::lock_guard<std::mutex> lk(conn_mu);
-            --active_conns;
-            drain_cv.notify_all();
         }
     }
 
     ::close(srv_fd);
-    // Drain all in-flight worker threads cleanly before returning and destroying engine/gpu_mu
-    {
-        std::unique_lock<std::mutex> lk(conn_mu);
-        drain_cv.wait(lk, [&]() { return active_conns == 0; });
-    }
+    pool->stop();
     std::cout << "\n[http] Shutdown complete.\n" << std::flush;
     return 0;
 }

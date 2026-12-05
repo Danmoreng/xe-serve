@@ -39,7 +39,7 @@ def free_port() -> int:
 
 def request(port: int, method: str, path: str, headers=None, body: bytes = b""):
     """One raw HTTP/1.1 exchange. Returns (status, header dict with lower-case names, body text)."""
-    lines = [f"{method} {path} HTTP/1.1", "Host: 127.0.0.1"]
+    lines = [f"{method} {path} HTTP/1.1", "Host: 127.0.0.1", "Connection: close"]
     for k, v in (headers or {}).items():
         lines.append(f"{k}: {v}")
     if body:

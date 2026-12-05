@@ -4,6 +4,7 @@
 #include "tokenizer.hpp"
 #include "version.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -67,6 +68,7 @@ struct HttpServerConfig {
     int max_seq = 4096;
     int max_concurrent = 1;
     size_t max_body_bytes = 64ULL * 1024ULL * 1024ULL; // --max-body-mb (default 64 MiB for Vision & 256K+ prompts)
+    std::chrono::milliseconds sse_keep_alive_interval{std::chrono::seconds(30)};
     xe2::SamplingParams default_sampling;
     bool default_thinking = true;
     ThinkEffort default_reasoning_effort = ThinkEffort::High;
