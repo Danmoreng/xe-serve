@@ -107,7 +107,7 @@ if [ "$need_kernels" -eq 1 ]; then
     if bash kernels/build_all.sh; then
       echo "$SRC_SHA" > kernels/.src_sha256
     else
-      echo "[Notice] Local ocloc build failed (e.g. older ocloc without bmg_g31); falling back to prebuilt kernel pack..." >&2
+      echo "[Notice] Local ocloc build failed (e.g. older ocloc without bmg_g31, or IGC 0-spill gate failure on some toolchains such as IGC 2.42.6); falling back to prebuilt kernel pack..." >&2
       download_kernels
     fi
   else
