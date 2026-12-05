@@ -209,8 +209,8 @@ static int run_gemma4_session(xe2::Gemma4Engine& engine,
                               const SessionIO& io = {}) {
     auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
     const int vocab_size = engine.cfg_.vocab_size;
-    const bool do_sample = (sp.temperature > 0.0f);
-    xe2::Sampler sampler(sp.seed);
+    const bool do_sample = sp.needs_cpu_selection();
+    xe2::Sampler sampler(sp, prompt);
 
     auto t_pre0 = std::chrono::steady_clock::now();
     std::vector<float> logits_host;
@@ -259,7 +259,7 @@ static int run_gemma4_session(xe2::Gemma4Engine& engine,
     if (!io.quiet) {
         std::printf("[sampling] temp=%.2f top_p=%.2f top_k=%d seed=%llu (%s)\n",
                     sp.temperature, sp.top_p, sp.top_k, (unsigned long long)sp.seed,
-                    do_sample ? "model-card/sampled" : "greedy/exactness-only");
+                    sp.temperature > 0.0f ? "model-card/sampled" : "greedy/exactness-only");
         std::printf("[prefill] %d tokens in %.2f ms (%.1f tok/s), first_tok=%d\n",
                     n_prompt, prefill_ms, n_prompt * 1000.0 / prefill_ms, first_tok);
     }
@@ -296,7 +296,7 @@ static int run_gemma4_session(xe2::Gemma4Engine& engine,
                     else break;
                 }
                 bonus = next_toks[n_acc];
-            } else if (sp.top_k > 0 && sp.top_k <= 64) {
+            } else if (sp.uses_gpu_topk()) {
                 float tk_v[8 * 64];
                 int   tk_i[8 * 64];
                 engine.read_topk_logits(1 + k, sp.top_k, tk_v, tk_i);
@@ -352,7 +352,7 @@ static int run_gemma4_session(xe2::Gemma4Engine& engine,
             cur_tok = bonus;
         } else {
             int next_tok = 0;
-            bool gpu_tk = do_sample && (sp.top_k > 0 && sp.top_k <= 64);
+            bool gpu_tk = sp.uses_gpu_topk();
             engine.forward_batch(&cur_tok, &pos, 1, &next_tok, true,
                                  (do_sample && !gpu_tk) ? logits_host.data() : nullptr, false);
             if (gpu_tk) {
@@ -408,8 +408,8 @@ static int run_llama_session(xe2::LlamaDenseEngine& engine,
                              const SessionIO& io = {}) {
     auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
     const int vocab_size = engine.cfg_.vocab_size;
-    const bool do_sample = (sp.temperature > 0.0f);
-    xe2::Sampler sampler(sp.seed);
+    const bool do_sample = sp.needs_cpu_selection();
+    xe2::Sampler sampler(sp, prompt);
 
     auto t_pre0 = std::chrono::steady_clock::now();
     std::vector<float> logits_host;
@@ -457,7 +457,7 @@ static int run_llama_session(xe2::LlamaDenseEngine& engine,
     if (!io.quiet) {
         std::printf("[sampling] temp=%.2f top_p=%.2f top_k=%d seed=%llu (%s)\n",
                     sp.temperature, sp.top_p, sp.top_k, (unsigned long long)sp.seed,
-                    do_sample ? "model-card/sampled" : "greedy/exactness-only");
+                    sp.temperature > 0.0f ? "model-card/sampled" : "greedy/exactness-only");
         std::printf("[prefill] %d tokens in %.2f ms (%.1f tok/s), first_tok=%d\n",
                     n_prompt, prefill_ms, n_prompt * 1000.0 / prefill_ms, first_tok);
     }
@@ -494,7 +494,7 @@ static int run_llama_session(xe2::LlamaDenseEngine& engine,
                     else break;
                 }
                 bonus = next_toks[n_acc];
-            } else if (sp.top_k > 0 && sp.top_k <= 64) {
+            } else if (sp.uses_gpu_topk()) {
                 float tk_v[8 * 64];
                 int   tk_i[8 * 64];
                 engine.read_topk_logits(1 + k, sp.top_k, tk_v, tk_i);
@@ -550,7 +550,7 @@ static int run_llama_session(xe2::LlamaDenseEngine& engine,
             cur_tok = bonus;
         } else {
             int next_tok = 0;
-            bool gpu_tk = do_sample && (sp.top_k > 0 && sp.top_k <= 64);
+            bool gpu_tk = sp.uses_gpu_topk();
             engine.forward_batch(&cur_tok, &pos, 1, &next_tok, true,
                                  (do_sample && !gpu_tk) ? logits_host.data() : nullptr);
             if (gpu_tk) {
@@ -607,8 +607,8 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
     engine.reset_state();
     auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
     const int vocab_size = engine.cfg_.vocab_size;
-    const bool do_sample = (sp.temperature > 0.0f);
-    xe2::Sampler sampler(sp.seed);
+    const bool do_sample = sp.needs_cpu_selection();
+    xe2::Sampler sampler(sp, prompt);
 
     auto t_pre0 = std::chrono::steady_clock::now();
     std::vector<float> logits_host;
@@ -657,7 +657,7 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
     if (!io.quiet) {
         std::printf("[sampling] temp=%.2f top_p=%.2f top_k=%d seed=%llu (%s)\n",
                     sp.temperature, sp.top_p, sp.top_k, (unsigned long long)sp.seed,
-                    do_sample ? "model-card/sampled" : "greedy/exactness-only");
+                    sp.temperature > 0.0f ? "model-card/sampled" : "greedy/exactness-only");
         std::printf("[prefill] %d tokens in %.2f ms (%.1f tok/s), first_tok=%d\n",
                     n_prompt, prefill_ms, n_prompt * 1000.0 / prefill_ms, first_tok);
     }
@@ -694,7 +694,7 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
                     else break;
                 }
                 bonus = next_toks[n_acc];
-            } else if (sp.top_k > 0 && sp.top_k <= 64) {
+            } else if (sp.uses_gpu_topk()) {
                 float tk_v[8 * 64];
                 int   tk_i[8 * 64];
                 engine.read_topk_logits(1 + k, sp.top_k, tk_v, tk_i);
@@ -752,7 +752,7 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
             cur_tok = bonus;
         } else {
             int next_tok = 0;
-            bool gpu_tk = do_sample && (sp.top_k > 0 && sp.top_k <= 64);
+            bool gpu_tk = sp.uses_gpu_topk();
             engine.forward_batch(&cur_tok, &pos, 1, &next_tok, true,
                                  (do_sample && !gpu_tk) ? logits_host.data() : nullptr, false);
             if (gpu_tk) {
@@ -812,10 +812,10 @@ static int run_qwen3_dflash2_session(xe2::Qwen3HybridEngine& engine,
     dflash2.reset_state();
     auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
     const int vocab_size = engine.cfg_.vocab_size;
-    const bool do_sample = (sp.temperature > 0.0f);
-    const bool use_gpu_topk = do_sample && (sp.top_k > 0 && sp.top_k <= 64);
+    const bool do_sample = sp.needs_cpu_selection();
+    const bool use_gpu_topk = sp.uses_gpu_topk();
     const int top_k_df = dflash2.cfg_.selector_top_k;
-    xe2::Sampler sampler(sp.seed);
+    xe2::Sampler sampler(sp, prompt);
 
     auto t_pre0 = std::chrono::steady_clock::now();
     std::vector<float> logits_host;
@@ -871,7 +871,7 @@ static int run_qwen3_dflash2_session(xe2::Qwen3HybridEngine& engine,
     if (!io.quiet) {
         std::printf("[sampling] temp=%.2f top_p=%.2f top_k=%d seed=%llu (%s)\n",
                     sp.temperature, sp.top_p, sp.top_k, (unsigned long long)sp.seed,
-                    do_sample ? "model-card/sampled" : "greedy/exactness-only");
+                    sp.temperature > 0.0f ? "model-card/sampled" : "greedy/exactness-only");
         std::printf("[prefill] %d tokens in %.2f ms (%.1f tok/s), first_tok=%d\n",
                     n_prompt, prefill_ms, n_prompt * 1000.0 / prefill_ms, first_tok);
     }
@@ -1062,8 +1062,8 @@ static int run_inkling2_session(xe2::Inkling2Engine& engine,
     engine.reset_state();
     auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
     const int vocab_size = engine.cfg_.unpadded_vocab_size;
-    const bool do_sample = (sp.temperature > 0.0f);
-    xe2::Sampler sampler(sp.seed);
+    const bool do_sample = sp.needs_cpu_selection();
+    xe2::Sampler sampler(sp, prompt);
 
     auto t_pre0 = std::chrono::steady_clock::now();
     std::vector<float> logits_host;
@@ -1110,7 +1110,7 @@ static int run_inkling2_session(xe2::Inkling2Engine& engine,
     if (!io.quiet) {
         std::printf("[sampling] temp=%.2f top_p=%.2f top_k=%d seed=%llu (%s)\n",
                     sp.temperature, sp.top_p, sp.top_k, (unsigned long long)sp.seed,
-                    do_sample ? "model-card/sampled" : "greedy/exactness-only");
+                    sp.temperature > 0.0f ? "model-card/sampled" : "greedy/exactness-only");
         std::printf("[prefill] %d tokens in %.2f ms (%.1f tok/s), first_tok=%d\n",
                     n_prompt, prefill_ms, n_prompt * 1000.0 / prefill_ms, first_tok);
     }
@@ -1234,8 +1234,8 @@ static int run_inkling2_dspark_session(xe2::Inkling2Engine& engine,
     engine.reset_state();
     auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
     const int vocab_size = engine.cfg_.unpadded_vocab_size;
-    const bool do_sample = (sp.temperature > 0.0f);
-    xe2::Sampler sampler(sp.seed);
+    const bool do_sample = sp.needs_cpu_selection();
+    xe2::Sampler sampler(sp, prompt);
 
     auto t_pre0 = std::chrono::steady_clock::now();
     std::vector<float> logits_host;
@@ -1279,7 +1279,7 @@ static int run_inkling2_dspark_session(xe2::Inkling2Engine& engine,
     if (!io.quiet) {
         std::printf("[sampling] temp=%.2f top_p=%.2f top_k=%d seed=%llu (%s)\n",
                     sp.temperature, sp.top_p, sp.top_k, (unsigned long long)sp.seed,
-                    do_sample ? "model-card/sampled" : "greedy/exactness-only");
+                    sp.temperature > 0.0f ? "model-card/sampled" : "greedy/exactness-only");
         std::printf("[prefill] %d tokens in %.2f ms (%.1f tok/s), first_tok=%d\n",
                     n_prompt, prefill_ms, n_prompt * 1000.0 / prefill_ms, first_tok);
     }
@@ -1496,9 +1496,9 @@ public:
         }
 
         Job(const GenerateRequest& r, TokenCallback cb)
-            : req(r), on_token(std::move(cb)), sampler(r.sampling.seed) {
+            : req(r), on_token(std::move(cb)), sampler(r.sampling, r.prompt_ids) {
             // top_k 0 (disabled) or > 64 must not be silently truncated to the top 64 candidates.
-            full_vocab = (r.sampling.temperature > 0.0f) && !(r.sampling.top_k > 0 && r.sampling.top_k <= 64);
+            full_vocab = r.sampling.needs_cpu_selection() && !r.sampling.uses_gpu_topk();
         }
     };
 
@@ -1771,7 +1771,7 @@ private:
                     j->prefill_ms = std::chrono::duration<double, std::milli>(t1 - j->t_start).count();
                     j->t_dec0 = t1;
                     int first_tok = out_tok;
-                    if (j->req.sampling.temperature > 0.0f) {
+                    if (j->req.sampling.needs_cpu_selection()) {
                         if (j->full_vocab) {
                             ensure_full_rows(1);
                             engine_.read_all_logits(full_logits.data(), 1);
@@ -1841,7 +1841,7 @@ private:
             if (M == 1 && active.size() == 1 && active[0]->mtp_ready && mtp_k_ > 0) {
                 auto& j = active[0];
                 engine_.select_slot(j->slot_id);
-                const bool do_sample = (j->req.sampling.temperature > 0.0f);
+                const bool do_sample = j->req.sampling.needs_cpu_selection();
                 int remaining = j->req.max_tokens - j->completion_tokens;
                 int k_want = std::min(mtp_k_, std::min(remaining - 1, engine_.max_seq_ - j->cur_pos - 2));
                 if (!j->mtp_primed || k_want <= 0) {
@@ -1877,10 +1877,11 @@ private:
                 std::vector<int> draft_toks(k_want);
                 std::vector<std::vector<int>> q_ids(k_want);
                 std::vector<std::vector<float>> q_probs(k_want);
+                const bool sample_draft = do_sample && !j->req.sampling.has_penalties();
                 int d0_g = 0;
                 engine_.mtp_forward(j->mtp_last_toks.data(), j->mtp_last_pos.data(),
-                                    (int)j->mtp_last_toks.size(), true, &d0_g, true, do_sample);
-                if (!do_sample) {
+                                    (int)j->mtp_last_toks.size(), true, &d0_g, true, sample_draft);
+                if (!sample_draft) {
                     draft_toks[0] = d0_g;
                 } else if (j->full_vocab) {
                     // Draft from the shadow head's full logits; verification below is target-sample matching.
@@ -1894,8 +1895,8 @@ private:
                 }
                 for (int d = 1; d < k_want; ++d) {
                     int dp = j->cur_pos + d - 1, dt = draft_toks[d - 1], dg = 0;
-                    engine_.mtp_forward(&dt, &dp, 1, false, &dg, true, do_sample);
-                    if (!do_sample) {
+                    engine_.mtp_forward(&dt, &dp, 1, false, &dg, true, sample_draft);
+                    if (!sample_draft) {
                         draft_toks[d] = dg;
                     } else if (j->full_vocab) {
                         engine_.read_all_logits(full_logits.data(), 1);
@@ -2005,7 +2006,7 @@ private:
                 auto& j = active[dec_indices[m]];
                 if (slot_live_[(size_t)j->slot_id].valid) slot_live_[(size_t)j->slot_id].tokens.push_back(tok_ids[m]);
                 int tok = next_toks[m];
-                if (j->req.sampling.temperature > 0.0f) {
+                if (j->req.sampling.needs_cpu_selection()) {
                     if (j->full_vocab) {
                         ensure_full_rows(1);
                         engine_.read_logits_row(m, full_logits.data());
@@ -2086,10 +2087,10 @@ static int run_qwen4_session(EngineT& engine,
     if (live_state) live_state->invalidate();
     auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
     const int vocab_size = engine.cfg_.vocab_size;
-    const bool do_sample = (sp.temperature > 0.0f);
-    const bool use_gpu_topk = do_sample && (sp.top_k > 0 && sp.top_k <= 64);
+    const bool do_sample = sp.needs_cpu_selection();
+    const bool use_gpu_topk = sp.uses_gpu_topk();
     const bool use_mtp = (mtp_k > 0 && engine.cfg_.has_mtp);
-    xe2::Sampler sampler(sp.seed);
+    xe2::Sampler sampler(sp, prompt);
 
     auto t_pre0 = std::chrono::steady_clock::now();
     std::vector<float> logits_host;
@@ -2154,7 +2155,7 @@ static int run_qwen4_session(EngineT& engine,
     if (!io.quiet) {
         std::printf("[sampling] temp=%.2f top_p=%.2f top_k=%d seed=%llu (%s)\n",
                     sp.temperature, sp.top_p, sp.top_k, (unsigned long long)sp.seed,
-                    do_sample ? "model-card/sampled" : "greedy/exactness-only");
+                    sp.temperature > 0.0f ? "model-card/sampled" : "greedy/exactness-only");
         std::printf("[prefill] %d tokens in %.2f ms (%.1f tok/s), first_tok=%d\n",
                     n_prompt, prefill_ms, n_prompt * 1000.0 / prefill_ms, first_tok);
     }
@@ -2234,11 +2235,12 @@ static int run_qwen4_session(EngineT& engine,
             }
 
             // Produce draft_toks[0] from target's d_h_pre_mixer_[0..n_feed-1] + last_accepted_toks
+            const bool sample_draft = do_sample && !sp.has_penalties();
             int d0_greedy = 0;
             engine.mtp_forward(last_accepted_toks.data(), last_accepted_pos.data(),
                                (int)last_accepted_toks.size(), /*from_target_h=*/true,
                                &d0_greedy, /*compute_lm_head=*/true, /*compute_topk=*/use_gpu_topk);
-            if (!do_sample) {
+            if (!sample_draft) {
                 draft_toks[0] = d0_greedy;
             } else if (use_gpu_topk) {
                 engine.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
@@ -2256,7 +2258,7 @@ static int run_qwen4_session(EngineT& engine,
                 int dg = 0;
                 engine.mtp_forward(&dt, &dp, 1, /*from_target_h=*/false,
                                    &dg, /*compute_lm_head=*/true, /*compute_topk=*/use_gpu_topk);
-                if (!do_sample) {
+                if (!sample_draft) {
                     draft_toks[d] = dg;
                 } else if (use_gpu_topk) {
                     engine.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
@@ -2463,8 +2465,9 @@ static int run_qwen4_dflash2_session(EngineT& engine,
                                      const SessionIO& io = {},
                                      xe2::Q4PrefixCache* prefix_cache = nullptr,
                                      xe2::Q4LiveSlotState* live_state = nullptr) {
-    const bool do_sample = (sp.temperature > 0.0f);
-    if (do_sample && (sp.top_k < 1 || sp.top_k > 64)) {
+    const bool do_sample = sp.needs_cpu_selection();
+    const bool use_gpu_topk = sp.uses_gpu_topk();
+    if (sp.temperature > 0.0f && !sp.has_penalties() && (sp.top_k < 1 || sp.top_k > 64)) {
         throw std::runtime_error("DFlash-2 sampled decoding needs top_k in 1..64 (got " + std::to_string(sp.top_k) +
                                  "): drafts are verified against the exact GPU top-64 list. Use greedy or set top_k");
     }
@@ -2500,13 +2503,15 @@ static int run_qwen4_dflash2_session(EngineT& engine,
     if (live_state) live_state->invalidate();
     auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
     const int vocab_size = engine.cfg_.vocab_size;
-    xe2::Sampler sampler(sp.seed);
+    xe2::Sampler sampler(sp, prompt);
     const int sel_k = df.cfg().selector_top_k;
     const int k_max = std::min(dflash_k, df.max_draft());
 
     auto t_pre0 = std::chrono::steady_clock::now();
     std::vector<float> logits_host;
-    if (!dump_logits_path.empty()) logits_host.resize((size_t)vocab_size);
+    if ((do_sample && !use_gpu_topk) || !dump_logits_path.empty()) {
+        logits_host.resize((size_t)(1 + k_max) * vocab_size);
+    }
     std::vector<float> topk_vals((size_t)(1 + k_max) * 64);
     std::vector<int>   topk_idxs((size_t)(1 + k_max) * 64);
 
@@ -2523,8 +2528,9 @@ static int run_qwen4_dflash2_session(EngineT& engine,
         engine.forward_batch(&prompt[pos], positions_buf.data(), chunk,
                              is_last ? &out_tok : nullptr,
                              /*compute_lm_head=*/is_last,
-                             (is_last && !dump_logits_path.empty()) ? logits_host.data() : nullptr,
-                             /*is_verify=*/false, /*compute_topk=*/do_sample);
+                             (is_last && ((do_sample && !use_gpu_topk) || !dump_logits_path.empty()))
+                                 ? logits_host.data() : nullptr,
+                             /*is_verify=*/false, /*compute_topk=*/use_gpu_topk);
         if (pos + chunk > ingest_from) {
             const int r0 = std::max(0, ingest_from - pos);
             df.ingest_context(pos + r0, chunk - r0, r0);
@@ -2536,9 +2542,11 @@ static int run_qwen4_dflash2_session(EngineT& engine,
             }
             if (!do_sample) {
                 first_tok = out_tok;
-            } else {
+            } else if (use_gpu_topk) {
                 engine.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
                 first_tok = sampler.sample_from_topk(topk_vals.data(), topk_idxs.data(), 64, sp);
+            } else {
+                first_tok = sampler.sample_one(logits_host.data(), vocab_size, sp);
             }
         }
         pos += chunk;
@@ -2595,10 +2603,13 @@ static int run_qwen4_dflash2_session(EngineT& engine,
         if (k_cap <= 0) {
             int next_tok = 0;
             engine.forward_batch(&cur_tok, &pos, 1, &next_tok, true, nullptr, /*is_verify=*/false,
-                                 /*compute_topk=*/do_sample);
-            if (do_sample) {
+                                 /*compute_topk=*/use_gpu_topk);
+            if (use_gpu_topk) {
                 engine.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
                 next_tok = sampler.sample_from_topk(topk_vals.data(), topk_idxs.data(), 64, sp);
+            } else if (do_sample) {
+                engine.read_all_logits(logits_host.data(), 1);
+                next_tok = sampler.sample_one(logits_host.data(), vocab_size, sp);
             }
             df.ingest_context(pos, 1, 0);
             if (live_state && live_state->valid) live_state->tokens.push_back(cur_tok);
@@ -2627,20 +2638,26 @@ static int run_qwen4_dflash2_session(EngineT& engine,
             v_pos[1 + d] = pos + 1 + d;
         }
         engine.forward_batch(v_toks.data(), v_pos.data(), m_ver, next_toks.data(),
-                             /*compute_lm_head=*/true, nullptr, /*is_verify=*/true, /*compute_topk=*/do_sample);
+                             /*compute_lm_head=*/true, nullptr, /*is_verify=*/true, /*compute_topk=*/use_gpu_topk);
         int n_acc = 0;
         int bonus = 0;
         if (!do_sample) {
             while (n_acc < k && next_toks[n_acc] == draft_toks[n_acc]) ++n_acc;
             bonus = next_toks[n_acc];
         } else {
-            engine.read_topk_logits(m_ver, 64, topk_vals.data(), topk_idxs.data());
+            if (use_gpu_topk) engine.read_topk_logits(m_ver, 64, topk_vals.data(), topk_idxs.data());
+            else engine.read_all_logits(logits_host.data(), m_ver);
             bool rejected = false;
             for (int d = 0; d < k; ++d) {
                 int repl = 0;
-                if (sampler.verify_draft_token_dist_topk(topk_vals.data() + (size_t)d * 64, topk_idxs.data() + (size_t)d * 64, 64,
-                                                         draft_toks[d], q_ids.data() + (size_t)d * sel_k,
-                                                         q_probs.data() + (size_t)d * sel_k, sel_k, sp, repl)) {
+                const auto* ids = q_ids.data() + (size_t)d * sel_k;
+                const auto* probs = q_probs.data() + (size_t)d * sel_k;
+                const bool accepted = use_gpu_topk
+                    ? sampler.verify_draft_token_dist_topk(topk_vals.data() + (size_t)d * 64,
+                          topk_idxs.data() + (size_t)d * 64, 64, draft_toks[d], ids, probs, sel_k, sp, repl)
+                    : sampler.verify_draft_token_dist(logits_host.data() + (size_t)d * vocab_size,
+                          vocab_size, draft_toks[d], ids, probs, sel_k, sp, repl);
+                if (accepted) {
                     ++n_acc;
                 } else {
                     bonus = repl;
@@ -2649,7 +2666,9 @@ static int run_qwen4_dflash2_session(EngineT& engine,
                 }
             }
             if (!rejected) {
-                bonus = sampler.sample_from_topk(topk_vals.data() + (size_t)k * 64, topk_idxs.data() + (size_t)k * 64, 64, sp);
+                bonus = use_gpu_topk
+                    ? sampler.sample_from_topk(topk_vals.data() + (size_t)k * 64, topk_idxs.data() + (size_t)k * 64, 64, sp)
+                    : sampler.sample_one(logits_host.data() + (size_t)k * vocab_size, vocab_size, sp);
             }
         }
         auto tv1 = std::chrono::steady_clock::now();
@@ -2745,7 +2764,7 @@ static int run_qwen4_any(EngineT& engine, xe2::Qwen4DFlash2Drafter* dflash, int 
                          xe2::Q4LiveSlotState* live_state = nullptr) {
     // CLI fails closed in run_main if --dflash has sampled top_k outside 1..64.
     // For HTTP requests (io.quiet) where OpenAI clients omit top_k (top_k == 0), fall back cleanly to non-spec decode.
-    const bool http_unsupp_topk = io.quiet && sp.temperature > 0.0f && (sp.top_k < 1 || sp.top_k > 64);
+    const bool http_unsupp_topk = io.quiet && sp.temperature > 0.0f && !sp.has_penalties() && (sp.top_k < 1 || sp.top_k > 64);
     if (dflash && !http_unsupp_topk) {
         return run_qwen4_dflash2_session(engine, *dflash, prompt, prefill_chunk, max_tokens, dflash_k,
                                          stop_on_eos, eos_ids, sp, dump_logits_path, io, prefix_cache, live_state);
@@ -2766,6 +2785,7 @@ static void print_usage() {
         "           [--dspark 1..7] [--suffix-draft 1..7] [--prefill-chunk 64|128] [--bf16-head] [--prefix-cache-mb N] [--no-prefix-cache] [--no-update-check] [--no-think]\n"
         "           [--chat <text> [--system <text>] | --prompt <text> | --prompt-ids <csv> | --prompt-file <path>]\n"
         "           [--max-tokens 128] [--greedy | --temp T --top-p P --top-k K --seed S]\n"
+        "           [--min-p P] [--presence-penalty P] [--frequency-penalty P] [--repetition-penalty P]\n"
         "           [--cors-origin <origin>] [--force-spirv] [--stop-on-eos] [--version]\n\n"
         "Supported models (fail-closed DNR-014):\n"
         "  - Qwen3.5 / Qwen3.8 Hybrid (XeBit4, XeBit3.6m, XeBit3) + optional --dflash2\n"
@@ -2826,6 +2846,7 @@ static int run_main(int argc, char** argv) {
     float cli_temp = 0.0f, cli_top_p = 1.0f;
     int cli_top_k = 0;
     uint64_t seed = 42;
+    xe2::SamplingParams cli_sampling;
 
     auto parse_int = [](const std::string& flag, const std::string& s) -> int {
         size_t idx = 0;
@@ -2909,6 +2930,11 @@ static int run_main(int argc, char** argv) {
         else if (a == "--no-graph") no_graph = true;
         else if (a == "--force-spirv") force_spirv = true;
         else if (a == "--stop-on-eos") stop_on_eos = true;
+        else if (const auto* option = xe2::sampling_filter_for_flag(a)) {
+            const float value = parse_f32(a, next_val(a, i));
+            if (!option->accepts(value)) throw std::runtime_error(a + " must be in " + option->interval);
+            cli_sampling.*option->field = value;
+        }
         else throw std::runtime_error("Unknown CLI flag: " + a);
     }
 
@@ -3056,6 +3082,7 @@ static int run_main(int argc, char** argv) {
 
     xe2::SamplingParams sp = load_model_card_sampling(model_dir);
     sp.seed = seed;
+    xe2::copy_sampling_filters(cli_sampling, sp);
     if (force_greedy) { sp.temperature = 0.0f; sp.top_p = 1.0f; sp.top_k = 0; }
     else {
         if (set_temp) sp.temperature = cli_temp;
@@ -3065,7 +3092,7 @@ static int run_main(int argc, char** argv) {
     if (sp.temperature < 0.0f) throw std::runtime_error("--temp must be >= 0");
     if (sp.top_p <= 0.0f || sp.top_p > 1.0f) throw std::runtime_error("--top-p must be in (0, 1]");
     if (sp.top_k < 0) throw std::runtime_error("--top-k must be >= 0");
-    if (!dflash_dir.empty() && sp.temperature > 0.0f && (sp.top_k < 1 || sp.top_k > 64)) {
+    if (!dflash_dir.empty() && sp.temperature > 0.0f && !sp.has_penalties() && (sp.top_k < 1 || sp.top_k > 64)) {
         throw std::runtime_error("--dflash with sampled decoding (temperature " + std::to_string(sp.temperature) +
                                  ") needs --top-k 1..64 (got " + std::to_string(sp.top_k) +
                                  "): drafts are verified against the exact GPU top-64 list. Use --greedy or set --top-k");

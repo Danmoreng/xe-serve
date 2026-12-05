@@ -113,6 +113,22 @@ def main():
         m1 = r1["choices"][0]["message"]
         print(f"[PASS] non-stream: content={m1.get('content', '')[:80]!r} usage={r1['usage']}")
 
+        filtered = dict(p1, max_tokens=8, temperature=0.7,
+                        presence_penalty=1.5, frequency_penalty=0.25,
+                        repetition_penalty=1.15, min_p=0.05)
+        st, out = http_post_json(base, "/v1/chat/completions", filtered)
+        assert st == 200 and out["usage"]["completion_tokens"] > 0
+        for field, value in [("min_p", -0.01), ("min_p", 1.01),
+                             ("frequency_penalty", -2.01), ("presence_penalty", "1.5"),
+                             ("repetition_penalty", 0), ("repetition_penalty", 10.1)]:
+            try:
+                http_post_json(base, "/v1/chat/completions", dict(filtered, **{field: value}))
+            except urllib.error.HTTPError as error:
+                assert error.code == 400
+            else:
+                raise AssertionError(f"accepted invalid {field}={value!r}")
+        print("[PASS] sampling filters honored and invalid values rejected")
+
         p2 = {
             "model": mid,
             "messages": [{"role": "user", "content": "¿Cuál es la capital de España? Responde en una frase corta."}],
