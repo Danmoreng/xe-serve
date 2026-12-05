@@ -1,4 +1,6 @@
 #include "http_server.hpp"
+#include "http_connection.hpp"
+#include "http_worker_pool.hpp"
 #include "json_mini.hpp"
 
 #include <arpa/inet.h>
@@ -21,6 +23,7 @@
 #include <ctime>
 #include <iomanip>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <thread>
@@ -42,10 +45,7 @@ bool stop_requested() {
     return g_stop_server.load(std::memory_order_relaxed) != 0;
 }
 
-std::string to_lower_ascii(std::string s) {
-    for (char& c : s) c = (char)std::tolower((unsigned char)c);
-    return s;
-}
+using xe2::to_lower_ascii;
 
 bool send_all(int fd, const char* data, size_t len) {
     size_t sent = 0;
@@ -68,16 +68,16 @@ std::string build_cors_headers(const std::string& cors_origin) {
            "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
 }
 
-void send_http_json(int fd, int status, const char* status_text, const std::string& body,
-                    const std::string& cors_origin) {
+bool send_http_json(int fd, int status, const char* status_text, const std::string& body,
+                    const std::string& cors_origin, bool keep_alive = false) {
     std::ostringstream oss;
     oss << "HTTP/1.1 " << status << " " << status_text << "\r\n"
         << "Content-Type: application/json; charset=utf-8\r\n"
         << "Content-Length: " << body.size() << "\r\n"
         << build_cors_headers(cors_origin)
-        << "Connection: close\r\n\r\n"
-        << body;
-    send_str(fd, oss.str());
+        << (keep_alive ? "Connection: keep-alive\r\nKeep-Alive: timeout=15, max=100\r\n" : "Connection: close\r\n")
+        << "\r\n" << body;
+    return send_str(fd, oss.str());
 }
 
 void send_http_error(int fd, int status, const char* status_text, const std::string& message,
@@ -92,33 +92,28 @@ bool send_sse_headers(int fd, const std::string& cors_origin) {
         "HTTP/1.1 200 OK\r\n"
         "Content-Type: text/event-stream; charset=utf-8\r\n"
         "Cache-Control: no-cache\r\n"
-        "Connection: keep-alive\r\n"
+        "Connection: close\r\n"
         "X-Accel-Buffering: no\r\n" +
         build_cors_headers(cors_origin) +
         "\r\n";
     return send_str(fd, hdr);
 }
 
-struct HttpRequest {
-    std::string method;
-    std::string path;
-    std::unordered_map<std::string, std::string> headers;
-    std::string body;
-};
+using xe2::HttpRequest;
 
 constexpr size_t kMaxHeaderBytes = 64 * 1024;
 constexpr size_t kMaxBodyBytes = 16 * 1024 * 1024;
-constexpr int kMaxConcurrentConns = 16;
 // Total budget for reading one request (headers + body). The per-recv socket timeout alone lets a
 // trickle feed hold a worker thread for as long as it likes; this bounds it.
 constexpr double kMaxRequestReadSeconds = 300.0;
 
 // Returns 0 on success, or HTTP status code (400/408/413, 503 while the server is stopping) on error.
-int read_http_request(int fd, HttpRequest& req) {
+int read_http_request(int fd, HttpRequest& req, std::string& read_ahead) {
     std::string raw;
+    raw.swap(read_ahead);
     raw.reserve(4096);
     char buf[4096];
-    size_t hdr_end = std::string::npos;
+    size_t hdr_end = raw.find("\r\n\r\n");
     const auto t_start = std::chrono::steady_clock::now();
     auto read_expired = [&]() {
         return std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count() > kMaxRequestReadSeconds;
@@ -147,9 +142,10 @@ int read_http_request(int fd, HttpRequest& req) {
         int st = recv_step(n);
         if (st != 0) return st;
         raw.append(buf, (size_t)n);
-        if (raw.size() > kMaxHeaderBytes) return 413;
         hdr_end = raw.find("\r\n\r\n");
+        if (hdr_end == std::string::npos && raw.size() > kMaxHeaderBytes) return 413;
     }
+    if (hdr_end > kMaxHeaderBytes) return 413;
 
     std::string hdr_block = raw.substr(0, hdr_end);
     std::string rest = raw.substr(hdr_end + 4);
@@ -158,8 +154,10 @@ int read_http_request(int fd, HttpRequest& req) {
     std::string req_line = (line_end == std::string::npos) ? hdr_block : hdr_block.substr(0, line_end);
     {
         std::istringstream iss(req_line);
-        std::string version;
-        if (!(iss >> req.method >> req.path >> version)) return 400;
+        std::string version, extra;
+        if (!(iss >> req.method >> req.path >> version) || iss >> extra) return 400;
+        if (version != "HTTP/1.1" && version != "HTTP/1.0") return 400;
+        req.keep_alive = version == "HTTP/1.1";
         size_t qpos = req.path.find('?');
         if (qpos != std::string::npos) req.path = req.path.substr(0, qpos);
     }
@@ -169,23 +167,15 @@ int read_http_request(int fd, HttpRequest& req) {
         size_t next = hdr_block.find("\r\n", pos);
         std::string line = (next == std::string::npos) ? hdr_block.substr(pos) : hdr_block.substr(pos, next - pos);
         pos = (next == std::string::npos) ? hdr_block.size() : next + 2;
-        size_t colon = line.find(':');
-        if (colon != std::string::npos) {
-            std::string k = to_lower_ascii(line.substr(0, colon));
-            std::string v = line.substr(colon + 1);
-            size_t vs = 0;
-            while (vs < v.size() && (v[vs] == ' ' || v[vs] == '\t')) ++vs;
-            v = v.substr(vs);
-            // Two different Content-Length values describe two different messages: refuse (smuggling).
-            if (k == "content-length" && req.headers.count(k) > 0 && req.headers[k] != v) return 400;
-            req.headers[k] = v;
-        }
+        if (!xe2::add_request_header(req.headers, line)) return 400;
     }
+    if (auto it = req.headers.find("connection"); it != req.headers.end())
+        req.keep_alive = req.keep_alive && !xe2::connection_closes(it->second);
 
     auto te_it = req.headers.find("transfer-encoding");
-    bool is_chunked = (te_it != req.headers.end() && to_lower_ascii(te_it->second).find("chunked") != std::string::npos);
-    // Chunked framing together with Content-Length is ambiguous: refuse rather than pick one.
-    if (is_chunked && req.headers.count("content-length") > 0) return 400;
+    bool is_chunked = te_it != req.headers.end();
+    if (is_chunked && (to_lower_ascii(te_it->second) != "chunked" || req.headers.contains("content-length")))
+        return 400;
     auto ex_it = req.headers.find("expect");
     const bool wants_continue = (ex_it != req.headers.end() &&
                                  to_lower_ascii(ex_it->second).find("100-continue") != std::string::npos);
@@ -198,16 +188,13 @@ int read_http_request(int fd, HttpRequest& req) {
         if (!send_continue()) return 400;
         std::string decoded;
         std::string stream = std::move(rest);
-        if (stream.size() > kMaxBodyBytes) return 413;
         auto ensure_bytes = [&](size_t need) -> int {
-            if (need > kMaxBodyBytes) return 413;
+            if (need > kMaxBodyBytes + 2) return 413;
             while (stream.size() < need) {
                 ssize_t n = 0;
                 int st = recv_step(n);
                 if (st != 0) return st;
-                if ((size_t)n > kMaxBodyBytes - stream.size()) return 413;
                 stream.append(buf, (size_t)n);
-                if (decoded.size() > kMaxBodyBytes - stream.size()) return 413;
             }
             return 0;
         };
@@ -218,10 +205,10 @@ int read_http_request(int fd, HttpRequest& req) {
                 ssize_t n = 0;
                 int st = recv_step(n);
                 if (st != 0) return st;
-                if ((size_t)n > kMaxBodyBytes - stream.size()) return 413;
                 stream.append(buf, (size_t)n);
                 crlf = stream.find("\r\n");
             }
+            if (crlf > 64) return 400;
             std::string hex = stream.substr(0, crlf);
             size_t semi = hex.find(';');
             if (semi != std::string::npos) hex = hex.substr(0, semi);
@@ -246,13 +233,14 @@ int read_http_request(int fd, HttpRequest& req) {
             if (chunk_len == 0) break;
             // Overflow-safe body limit check
             if (chunk_len > kMaxBodyBytes || decoded.size() > kMaxBodyBytes - chunk_len) return 413;
-            if (chunk_len > kMaxBodyBytes - 2) return 413;
+
             int erc = ensure_bytes(chunk_len + 2);
             if (erc != 0) return erc;
             if (stream[chunk_len] != '\r' || stream[chunk_len + 1] != '\n') return 400;
             decoded.append(stream.data(), chunk_len);
             stream.erase(0, chunk_len + 2);
         }
+        if (const int st = xe2::read_chunk_trailers(stream, read_ahead, kMaxHeaderBytes, ensure_bytes)) return st;
         req.body = std::move(decoded);
         return 0;
     }
@@ -272,19 +260,17 @@ int read_http_request(int fd, HttpRequest& req) {
             return 400;
         }
         if (content_len > kMaxBodyBytes) return 413;
-        if (rest.size() > kMaxBodyBytes) return 413;
         if (content_len > rest.size() && !send_continue()) return 400;
         while (rest.size() < content_len) {
             ssize_t n = 0;
             int st = recv_step(n);
             if (st != 0) return st;
-            if ((size_t)n > kMaxBodyBytes - rest.size()) return 413;
             rest.append(buf, (size_t)n);
         }
-        req.body = rest.substr(0, content_len);
+        req.body.assign(rest, 0, content_len);
+        read_ahead = rest.substr(content_len);
     } else {
-        if (rest.size() > kMaxBodyBytes) return 413;
-        req.body = std::move(rest);
+        read_ahead = std::move(rest);
     }
     return 0;
 }
@@ -1042,45 +1028,10 @@ int run_openai_http_server(
               << "[http] Endpoints: GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions\n"
               << std::flush;
 
-    std::mutex gpu_mu;
-    std::mutex conn_mu;
-    std::condition_variable drain_cv;
-    int active_conns = 0;
+    xe2::GpuRequestGate gpu_gate;
 
-    auto handle_client = [&](int cfd) {
-        struct ConnGuard {
-            int fd;
-            std::mutex& mu;
-            std::condition_variable& cv;
-            int& count;
-            ~ConnGuard() {
-                ::close(fd);
-                // Notify while still holding the mutex: the drain waiter must not wake, see a zero
-                // count, return and destroy the condition variable while this thread is still inside
-                // notify_all() on it.
-                std::lock_guard<std::mutex> lk(mu);
-                --count;
-                cv.notify_all();
-            }
-        } guard{cfd, conn_mu, drain_cv, active_conns};
-
+    auto handle_request = [&](int cfd, const HttpRequest& req, bool keep_alive, bool& reused) {
         try {
-            struct timeval tv{30, 0};
-            ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-            ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-            int one = 1;
-            ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-
-            HttpRequest req;
-            int rc = read_http_request(cfd, req);
-            if (rc != 0) {
-                if (rc == 413) send_http_error(cfd, 413, "Payload Too Large", "Request exceeds 16 MiB limit", cfg.cors_origin);
-                else if (rc == 408) send_http_error(cfd, 408, "Request Timeout", "Timed out while reading the request", cfg.cors_origin);
-                else if (rc == 503) send_http_error(cfd, 503, "Service Unavailable", "Server is shutting down", cfg.cors_origin);
-                else send_http_error(cfd, 400, "Bad Request", "Malformed HTTP request", cfg.cors_origin);
-                return;
-            }
-
             if (req.method == "OPTIONS") {
                 std::string resp =
                     "HTTP/1.1 204 No Content\r\n" +
@@ -1098,7 +1049,7 @@ int run_openai_http_server(
                                    ",\"device\":" + json_escape(cfg.device_name) +
                                    ",\"vram_gib\":" + std::string(vbuf) +
                                    ",\"max_seq\":" + std::to_string(cfg.max_seq) + "}";
-                send_http_json(cfd, 200, "OK", body, cfg.cors_origin);
+                reused = send_http_json(cfd, 200, "OK", body, cfg.cors_origin, keep_alive) && keep_alive;
                 return;
             }
 
@@ -1107,7 +1058,7 @@ int run_openai_http_server(
                 std::string body = "{\"object\":\"list\",\"data\":[{\"id\":" + json_escape(cfg.model_id) +
                                    ",\"object\":\"model\",\"created\":" + std::to_string(created) +
                                    ",\"owned_by\":\"xe-serve\"}]}";
-                send_http_json(cfd, 200, "OK", body, cfg.cors_origin);
+                reused = send_http_json(cfd, 200, "OK", body, cfg.cors_origin, keep_alive) && keep_alive;
                 return;
             }
 
@@ -1246,8 +1197,8 @@ int run_openai_http_server(
                 std::string req_id = make_request_id(is_chat ? "chatcmpl" : "cmpl");
                 long long created = (long long)std::time(nullptr);
 
-                std::unique_lock<std::mutex> lock(gpu_mu, std::defer_lock);
-                if (cfg.max_concurrent <= 1) lock.lock();
+                xe2::GpuRequestGate::Lease lease(gpu_gate, cfg.max_concurrent <= 1, cfd, stop_requested);
+                if (!lease.allowed) return;
 
                 if (stream && !send_sse_headers(cfd, cfg.cors_origin)) {
                     return;
@@ -1365,14 +1316,8 @@ int run_openai_http_server(
 
                 int cb_tok_count = 0;
                 auto peer_disconnected = [&]() -> bool {
-                    struct pollfd pfd{};
-                    pfd.fd = cfd;
-                    pfd.events = POLLRDHUP | POLLHUP | POLLERR;
-                    if (::poll(&pfd, 1, 0) > 0 && (pfd.revents & (POLLRDHUP | POLLHUP | POLLERR))) {
-                        client_disconnected = true;
-                        return true;
-                    }
-                    return false;
+                    client_disconnected = client_disconnected || xe2::peer_disconnected(cfd);
+                    return client_disconnected;
                 };
                 // Backends poll this while a slot is queued or prefilling (before any token exists).
                 greq.abort_probe = [&]() { return stop_requested() || peer_disconnected(); };
@@ -1512,7 +1457,7 @@ int run_openai_http_server(
                                ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(stats.cached_tokens) + "}}," +
                                "\"timings\":" + build_timings_json(stats) + "}";
                     }
-                    send_http_json(cfd, 200, "OK", body, cfg.cors_origin);
+                    reused = send_http_json(cfd, 200, "OK", body, cfg.cors_origin, keep_alive) && keep_alive;
                 }
                 return;
             }
@@ -1524,6 +1469,24 @@ int run_openai_http_server(
             try { send_http_error(cfd, 500, "Internal Server Error", "Unhandled internal error", cfg.cors_origin, "server_error"); } catch (...) {}
         }
     };
+
+    auto handle_client = [&](int cfd) {
+        xe2::run_http_connection(cfd, stop_requested, read_http_request, handle_request, [&](int rc) {
+            if (rc == 413) send_http_error(cfd, 413, "Payload Too Large", "Request exceeds size limit", cfg.cors_origin);
+            else if (rc == 408) send_http_error(cfd, 408, "Request Timeout", "Timed out while reading the request", cfg.cors_origin);
+            else send_http_error(cfd, 400, "Bad Request", "Malformed HTTP request", cfg.cors_origin);
+        });
+    };
+
+    const size_t workers = (size_t)std::max(8, cfg.max_concurrent * 4);
+    std::unique_ptr<xe2::HttpWorkerPool> pool;
+    try {
+        pool = std::make_unique<xe2::HttpWorkerPool>(workers, workers, handle_client);
+    } catch (const std::exception& e) {
+        ::close(srv_fd);
+        std::cerr << "[http] Cannot start worker pool: " << e.what() << '\n';
+        return 1;
+    }
 
     while (!stop_requested()) {
         pollfd pfd{srv_fd, POLLIN, 0};
@@ -1538,35 +1501,17 @@ int run_openai_http_server(
             continue;
         }
 
-        {
-            std::lock_guard<std::mutex> lk(conn_mu);
-            int conn_limit = std::max(kMaxConcurrentConns, cfg.max_concurrent * 4);
-            if (active_conns >= conn_limit) {
-                send_http_error(cfd, 429, "Too Many Requests", "Server concurrency limit reached", cfg.cors_origin, "rate_limit_error");
-                ::close(cfd);
-                continue;
-            }
-            ++active_conns;
-        }
-        // The count is raised before the thread exists: a failed spawn must undo it here, or the
-        // drain below waits forever for a connection that never runs.
-        try {
-            std::thread(handle_client, cfd).detach();
-        } catch (...) {
-            try { send_http_error(cfd, 503, "Service Unavailable", "Server is busy", cfg.cors_origin); } catch (...) {}
+        if (!pool->enqueue(cfd)) {
+            timeval write_timeout{0, 200000};
+            ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &write_timeout, sizeof(write_timeout));
+            send_http_error(cfd, 429, "Too Many Requests", "Server concurrency limit reached",
+                            cfg.cors_origin, "rate_limit_error");
             ::close(cfd);
-            std::lock_guard<std::mutex> lk(conn_mu);
-            --active_conns;
-            drain_cv.notify_all();
         }
     }
 
     ::close(srv_fd);
-    // Drain all in-flight worker threads cleanly before returning and destroying engine/gpu_mu
-    {
-        std::unique_lock<std::mutex> lk(conn_mu);
-        drain_cv.wait(lk, [&]() { return active_conns == 0; });
-    }
+    pool->stop();
     std::cout << "\n[http] Shutdown complete.\n" << std::flush;
     return 0;
 }
