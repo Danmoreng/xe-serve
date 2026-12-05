@@ -41,6 +41,8 @@ Or run a quick single-turn CLI chat without starting a server:
 
 > **Linux GPU permissions:** If `./install.sh` warns about `/dev/dri/renderD128`, run `sudo usermod -aG render,video $USER && newgrp render`.
 
+Streaming chat and completion responses send an SSE comment after 30 seconds without output, including while waiting for a model slot or processing the prompt. Set `--sse-keep-alive-interval N` to change the interval in seconds or use `0` to disable it.
+
 ---
 
 ---

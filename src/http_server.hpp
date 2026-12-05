@@ -2,6 +2,7 @@
 #include "sampler.hpp"
 #include "tokenizer.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -45,6 +46,7 @@ struct HttpServerConfig {
     double vram_gib = 0.0;
     int max_seq = 4096;
     int max_concurrent = 1;
+    std::chrono::milliseconds sse_keep_alive_interval{std::chrono::seconds(30)};
     xe2::SamplingParams default_sampling;
     bool default_thinking = true;
 };

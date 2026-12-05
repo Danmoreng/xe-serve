@@ -1,5 +1,6 @@
 #include "http_server.hpp"
 #include "http_connection.hpp"
+#include "http_sse.hpp"
 #include "http_worker_pool.hpp"
 #include "json_mini.hpp"
 
@@ -25,6 +26,7 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <thread>
 #include <unordered_map>
@@ -1031,6 +1033,15 @@ int run_openai_http_server(
     xe2::GpuRequestGate gpu_gate;
 
     auto handle_request = [&](int cfd, const HttpRequest& req, bool keep_alive, bool& reused) {
+        bool sse_started = false;
+        const auto send_server_error = [&](const std::string& message) {
+            if (sse_started) {
+                send_str(cfd, "data: {\"error\":{\"message\":" + json_escape(message) +
+                              ",\"type\":\"server_error\"}}\n\ndata: [DONE]\n\n");
+            } else {
+                send_http_error(cfd, 500, "Internal Server Error", message, cfg.cors_origin, "server_error");
+            }
+        };
         try {
             if (req.method == "OPTIONS") {
                 std::string resp =
@@ -1197,11 +1208,16 @@ int run_openai_http_server(
                 std::string req_id = make_request_id(is_chat ? "chatcmpl" : "cmpl");
                 long long created = (long long)std::time(nullptr);
 
-                xe2::GpuRequestGate::Lease lease(gpu_gate, cfg.max_concurrent <= 1, cfd, stop_requested);
-                if (!lease.allowed) return;
+                const auto heartbeat_interval = stream ? cfg.sse_keep_alive_interval : std::chrono::milliseconds(0);
+                std::optional<xe2::GpuRequestGate::Lease> lease;
+                if (heartbeat_interval.count() == 0) {
+                    lease.emplace(gpu_gate, cfg.max_concurrent <= 1, cfd, stop_requested);
+                    if (!lease->allowed) return;
+                }
 
-                if (stream && !send_sse_headers(cfd, cfg.cors_origin)) {
-                    return;
+                if (stream) {
+                    if (!send_sse_headers(cfd, cfg.cors_origin)) return;
+                    sse_started = true;
                 }
 
                 if (stream && is_chat) {
@@ -1212,6 +1228,17 @@ int run_openai_http_server(
                         ",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n";
                     if (!send_str(cfd, init_chunk)) return;
                 }
+
+                xe2::HttpSseHeartbeat heartbeat(cfd, heartbeat_interval);
+                if (!lease) {
+                    // Send the streaming headers before waiting for a model slot so
+                    // the idle timer can cover both that wait and model prefill.
+                    lease.emplace(gpu_gate, cfg.max_concurrent <= 1, cfd, stop_requested);
+                    if (!lease->allowed) return;
+                }
+                const auto send_sse_frame = [&](const std::string& frame) {
+                    return heartbeat.write([&] { return send_str(cfd, frame); });
+                };
 
                 // Derived from the code that actually builds the prompt (not a hardcoded family list):
                 // true only when the generation prompt leaves an open reasoning block.
@@ -1261,7 +1288,7 @@ int run_openai_http_server(
                               ",\"model\":" + json_escape(cfg.model_id) +
                               ",\"choices\":[{\"index\":0,\"text\":" + json_escape(txt) + ",\"finish_reason\":null}]}\n\n";
                     }
-                    if (!send_str(cfd, sse)) {
+                    if (!send_sse_frame(sse)) {
                         client_disconnected = true;
                         return false;
                     }
@@ -1279,7 +1306,7 @@ int run_openai_http_server(
                             ",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[" +
                             format_tool_call_json(tc, /*include_index=*/true) +
                             "]},\"finish_reason\":null}]}\n\n";
-                        if (!send_str(cfd, sse)) {
+                        if (!send_sse_frame(sse)) {
                             client_disconnected = true;
                             return false;
                         }
@@ -1346,12 +1373,8 @@ int run_openai_http_server(
                         return feed_visible(tid, piece);
                     });
                 } catch (const std::exception& e) {
-                    if (!stream) {
-                        send_http_error(cfd, 500, "Internal Server Error", e.what(), cfg.cors_origin, "server_error");
-                    } else {
-                        send_str(cfd, "data: {\"error\":{\"message\":" + json_escape(e.what()) + ",\"type\":\"server_error\"}}\n\n");
-                        send_str(cfd, "data: [DONE]\n\n");
-                    }
+                    heartbeat.stop();
+                    send_server_error(e.what());
                     return;
                 }
 
@@ -1387,7 +1410,8 @@ int run_openai_http_server(
                 }
 
                 if (stream) {
-                    if (!client_disconnected) {
+                    heartbeat.stop();
+                    if (!peer_disconnected()) {
                         std::string fin_chunk;
                         if (is_chat) {
                             fin_chunk = "data: {\"id\":" + json_escape(req_id) +
@@ -1464,9 +1488,9 @@ int run_openai_http_server(
 
             send_http_error(cfd, 404, "Not Found", "Unknown endpoint: " + req.method + " " + req.path, cfg.cors_origin);
         } catch (const std::exception& e) {
-            try { send_http_error(cfd, 500, "Internal Server Error", e.what(), cfg.cors_origin, "server_error"); } catch (...) {}
+            try { send_server_error(e.what()); } catch (...) {}
         } catch (...) {
-            try { send_http_error(cfd, 500, "Internal Server Error", "Unhandled internal error", cfg.cors_origin, "server_error"); } catch (...) {}
+            try { send_server_error("Unhandled internal error"); } catch (...) {}
         }
     };
 
