@@ -15,6 +15,7 @@ add_executable(xe-serve
     src/qwen3_hybrid_model.cpp
     src/qwen3_dflash2.cpp
     src/qwen4_model.cpp
+    src/qwen4_vision.cpp
     src/qwen4_dflash2.cpp
     src/inkling2_model.cpp
     src/inkling2_dspark.cpp

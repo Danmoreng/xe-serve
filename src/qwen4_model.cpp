@@ -853,6 +853,13 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_gdn_conv_     = l0_.get_kernel(mod_gdn_, "qwen3_gdn_conv_silu_bf16");
     k_gdn_step_     = l0_.get_kernel(mod_gdn_, "qwen3_gdn_step_f32");
     k_qkv_gate_rope_= l0_.get_kernel(mod_gdn_, "qwen3_qkv_gate_norm_rope_store_bf16");
+    if (const char* socket = std::getenv("XE_QWEN4_VISION_SOCKET"); socket && *socket) {
+        auto module = l0_.load_module(kdir, "qwen4_vision_rope",
+            "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
+        k_vision_qkv_ = l0_.get_kernel(module, "qwen4_qkv_gate_norm_mrope_store_bf16");
+        k_vision_idx_pool_ = l0_.get_kernel(module, "qwen4_qsa_indexer_pool_mrope_bf16");
+        k_vision_idx_qk_ = l0_.get_kernel(module, "qwen4_qsa_indexer_qk_mrope_bf16");
+    }
     k_attn_gate_mul_= l0_.get_kernel(mod_gdn_, "qwen3_attn_gate_mul_bf16");
     k_attn_dec_s1_  = l0_.get_kernel(mod_ops_, "attn_gqa_bf16_d256");
     if (attn_pf_) k_attn_dec_s1_ = l0_.get_kernel(mod_ops_, "attn_gqa_bf16_d256_pf");
@@ -1512,6 +1519,19 @@ void Qwen4Engine::restore_prefix_entry(const Q4PrefixEntry& entry) {
     restore_rank_snapshot(entry.ranks[0], entry.tokens);
 }
 
+void Qwen4Engine::set_vision(const Qwen4VisionPrompt* vision) {
+    if (vision) {
+        if (cfg_.hidden_size != Qwen4VisionPrompt::hidden_size)
+            throw std::runtime_error("Vision embeddings are incompatible with this text model");
+        auto rope_positions = vision->rope_positions(max_seq_);
+        const auto bytes = rope_positions.size() * sizeof(int);
+        if (!d_vision_rope_) d_vision_rope_ = l0_.alloc_device(bytes);
+        l0_.h2d(d_vision_rope_, rope_positions.data(), bytes);
+        l0_.sync();
+    }
+    vision_ = vision;
+}
+
 void Qwen4Engine::gather_host_inputs(const int* tok_ids, int pos0, int M, bool commit_hist) {
     l0_.wait_submission(stage_seq_); // a deferred commit graph still reads h_pos_stage_
     // Ensure token_history_ holds [0 .. pos0 + M - 1]
@@ -1520,9 +1540,10 @@ void Qwen4Engine::gather_host_inputs(const int* tok_ids, int pos0, int M, bool c
         int tid = tok_ids[m];
         if (tid < 0 || tid >= cfg_.vocab_size) throw std::runtime_error("Token ID out of range");
         token_history_[pos0 + m] = tid;
-        std::memcpy(h_emb_stage_ + (size_t)m * cfg_.hidden_size,
-                    h_embed_tokens_.data() + (size_t)tid * cfg_.hidden_size,
-                    (size_t)cfg_.hidden_size * 2);
+        const auto* embedding = vision_ ? vision_->embedding_at(pos0 + m) : nullptr;
+        if (!embedding) embedding = h_embed_tokens_.data() + (size_t)tid * cfg_.hidden_size;
+        std::memcpy(h_emb_stage_ + (size_t)m * cfg_.hidden_size, embedding,
+                    (size_t)cfg_.hidden_size * sizeof(uint16_t));
         h_pos_stage_[m] = pos0 + m;
     }
     ngram_table_.gather_batch(token_history_.data(), pos0, M, h_ple_stage_);
@@ -1787,22 +1808,26 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
         throw std::runtime_error("Fail-closed: QSA XMX prefill requires Hq/Hkv == 8 (got " + std::to_string(gqa) + ")");
     }
     const float scale = 1.0f / std::sqrt((float)D);
-
-    // 1. QKV+Gate projection + (1+w) QK-norm + partial RoPE + KV store
-    launch_linear(lw.qkv_gate_proj, x, d_qkv_gate_, M, x_prerot);
-    l0_.launch(k_qkv_gate_rope_, (uint32_t)(Hq + Hkv), (uint32_t)M, 1, 128, 1, 1,
-               d_qkv_gate_, d_positions_, d_inv_freq_, lw.q_norm, lw.k_norm,
-               d_q_, d_gate_, lw.k_cache, lw.v_cache, Hq, Hkv, cfg_.rms_norm_eps);
-
-    // 2. Always maintain QSA Indexer compressed keys (even when pos < 2051!)
-    // Pool first: k_idx_pool_ reads prior-chunk boundary keys from idx_raw_k_ring before k_idx_qk_prep_ overwrites it.
-    launch_bf16_linear(x, lw.idx_qk_w, d_idx_qk_, M, 640, H);
-    uint32_t pool_wgs = (uint32_t)((M + 3) / 4);
-    l0_.launch(k_idx_pool_, pool_wgs, 1, 1, 64, 1, 1,
-               d_idx_qk_, lw.idx_raw_k_ring, d_inv_freq_, lw.idx_k_ln, lw.idx_k_pool,
-               d_positions_, M, cfg_.rms_norm_eps);
-    l0_.launch(k_idx_qk_prep_, 5u, (uint32_t)M, 1, 64, 1, 1,
-               d_idx_qk_, d_positions_, d_inv_freq_, lw.idx_q_ln, d_idx_q_, lw.idx_raw_k_ring, M, cfg_.rms_norm_eps);
+    auto prepare_qsa = [&](auto... mrope) {
+        constexpr bool vision = sizeof...(mrope) > 0;
+        // QKV+Gate projection, QK-norm, partial RoPE and KV store.
+        launch_linear(lw.qkv_gate_proj, x, d_qkv_gate_, M, x_prerot);
+        l0_.launch(vision ? k_vision_qkv_ : k_qkv_gate_rope_,
+                   (uint32_t)(Hq + Hkv), (uint32_t)M, 1, 128, 1, 1,
+                   d_qkv_gate_, d_positions_, d_inv_freq_, lw.q_norm, lw.k_norm,
+                   d_q_, d_gate_, lw.k_cache, lw.v_cache, Hq, Hkv, cfg_.rms_norm_eps, mrope...);
+        // Pool boundary keys before the projection overwrites the raw key ring.
+        launch_bf16_linear(x, lw.idx_qk_w, d_idx_qk_, M, 640, H);
+        uint32_t pool_wgs = (uint32_t)((M + 3) / 4);
+        l0_.launch(vision ? k_vision_idx_pool_ : k_idx_pool_, pool_wgs, 1, 1, 64, 1, 1,
+                   d_idx_qk_, lw.idx_raw_k_ring, d_inv_freq_, lw.idx_k_ln, lw.idx_k_pool,
+                   d_positions_, M, cfg_.rms_norm_eps, mrope...);
+        l0_.launch(vision ? k_vision_idx_qk_ : k_idx_qk_prep_, 5u, (uint32_t)M, 1, 64, 1, 1,
+                   d_idx_qk_, d_positions_, d_inv_freq_, lw.idx_q_ln, d_idx_q_, lw.idx_raw_k_ring,
+                   M, cfg_.rms_norm_eps, mrope...);
+    };
+    if (vision_) prepare_qsa(d_vision_rope_);
+    else prepare_qsa();
 
     // 3. Attention: exact dense shortcut for pos_max < 2051, exact QSA sparse beyond!
     if (!use_sparse) {
@@ -2360,7 +2385,8 @@ void Qwen4Engine::enable_dflash_taps(const std::vector<int>& target_layer_ids) {
 
 ze_command_list_handle_t Qwen4Engine::get_or_record_m1_graph(int bucket, bool compute_topk) {
     int s = active_slot_;
-    auto& g = graph_m1_[s][bucket][compute_topk ? 1 : 0];
+    auto& graphs = vision_ ? graph_vision_m1_ : graph_m1_;
+    auto& g = graphs[s][bucket][compute_topk ? 1 : 0];
     if (g != nullptr) return g;
     auto cl = l0_.begin_record();
     enqueue_step_body(1, bucket, /*compute_lm_head=*/true, /*is_verify=*/false, compute_topk);
@@ -2371,7 +2397,8 @@ ze_command_list_handle_t Qwen4Engine::get_or_record_m1_graph(int bucket, bool co
 
 ze_command_list_handle_t Qwen4Engine::get_or_record_verify_graph(int M, int bucket, bool compute_topk) {
     int s = active_slot_;
-    auto& g = graph_verify_[s][M][bucket][compute_topk ? 1 : 0];
+    auto& graphs = vision_ ? graph_vision_verify_ : graph_verify_;
+    auto& g = graphs[s][M][bucket][compute_topk ? 1 : 0];
     if (g != nullptr) return g;
     auto cl = l0_.begin_record();
     enqueue_step_body(M, bucket, /*compute_lm_head=*/true, /*is_verify=*/true, compute_topk);
@@ -2554,20 +2581,22 @@ void Qwen4Engine::enqueue_mtp_body(int M, int bucket, bool from_target_h, bool c
 }
 
 ze_command_list_handle_t Qwen4Engine::get_or_record_mtp1_graph(int bucket) {
-    if (graph_mtp1_[bucket] != nullptr) return graph_mtp1_[bucket];
+    auto& graphs = vision_ ? graph_vision_mtp1_ : graph_mtp1_;
+    if (graphs[bucket] != nullptr) return graphs[bucket];
     auto cl = l0_.begin_record();
     enqueue_mtp_body(1, bucket, /*from_target_h=*/false, /*compute_lm_head=*/true, /*compute_topk=*/true);
     l0_.end_record(cl);
-    graph_mtp1_[bucket] = cl;
+    graphs[bucket] = cl;
     return cl;
 }
 
 ze_command_list_handle_t Qwen4Engine::get_or_record_mtp0_graph(int M, int bucket) {
-    if (graph_mtp0_[M][bucket] != nullptr) return graph_mtp0_[M][bucket];
+    auto& graphs = vision_ ? graph_vision_mtp0_ : graph_mtp0_;
+    if (graphs[M][bucket] != nullptr) return graphs[M][bucket];
     auto cl = l0_.begin_record();
     enqueue_mtp_body(M, bucket, /*from_target_h=*/true, /*compute_lm_head=*/true, /*compute_topk=*/true);
     l0_.end_record(cl);
-    graph_mtp0_[M][bucket] = cl;
+    graphs[M][bucket] = cl;
     return cl;
 }
 
@@ -2579,8 +2608,12 @@ void Qwen4Engine::mtp_forward(const int* tok_ids, const int* positions, int M, b
     l0_.wait_submission(stage_seq_); // a deferred commit graph still reads h_pos_stage_
     const int H = cfg_.hidden_size;
     for (int m = 0; m < M; ++m) {
-        std::memcpy(h_emb_stage_ + (size_t)m * H,
-                    h_embed_tokens_.data() + (size_t)tok_ids[m] * H, (size_t)H * 2);
+        // The drafter consumes the next token's embedding with the current
+        // target hidden state. Its logical rotary index can be shifted separately.
+        const auto* embedding = vision_ && from_target_h && tok_ids[m] == Qwen4VisionPrompt::image_token
+                              ? vision_->embedding_at(positions[m] + 1) : nullptr;
+        if (!embedding) embedding = h_embed_tokens_.data() + (size_t)tok_ids[m] * H;
+        std::memcpy(h_emb_stage_ + (size_t)m * H, embedding, (size_t)H * sizeof(uint16_t));
         int mp = positions[m] + cfg_.mtp_pos_shift;
         if (mp < 0 || mp >= max_seq_) throw std::runtime_error("mtp_forward position exceeds max_seq");
         h_pos_stage_[m] = mp;
@@ -3379,7 +3412,8 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
                            iqk_m, sl.idx_raw_k_ring[l], d_inv_freq_, lw.idx_k_ln, sl.idx_k_pool[l],
                            pos_m, 1, cfg_.rms_norm_eps);
                 l0_.launch(k_idx_qk_prep_, 5u, 1u, 1, 64, 1, 1,
-                           iqk_m, pos_m, d_inv_freq_, lw.idx_q_ln, iq_m, sl.idx_raw_k_ring[l], 1, cfg_.rms_norm_eps);
+                           iqk_m, pos_m, d_inv_freq_, lw.idx_q_ln, iq_m, sl.idx_raw_k_ring[l], 1,
+                           cfg_.rms_norm_eps);
 
                 if (!use_sparse) {
                     l0_.launch(k_attn_dec_s1_, (uint32_t)num_splits, (uint32_t)Hkv, 1u,
