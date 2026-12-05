@@ -11,7 +11,7 @@ Single binary · zero Python runtime · zero PyTorch · zero Docker · OpenAI-co
 
 ## Quick Start (3 Commands)
 
-**Requirements:** Linux with Intel GPU compute runtime (`intel-level-zero-gpu` / `libze-dev`), `cmake >= 3.20`, and `g++` (C++20). `./install.sh` compiles all 13 Xe2 kernel modules locally with `ocloc` + `python3` (0-spill verified) or automatically downloads the SHA-256-verified prebuilt kernel pack (`bmg_g21`, `bmg_g31`, and portable `.spv`) from the GitHub Release.
+**Requirements:** Linux with Intel GPU compute runtime (`intel-level-zero-gpu` / `libze-dev`), `cmake >= 3.20`, and `g++` (C++20). `./install.sh` compiles all 15 Xe2 kernel modules locally with `ocloc` + `python3` (0-spill verified) or automatically downloads the SHA-256-verified prebuilt kernel pack (`bmg_g21`, `bmg_g31`, and portable `.spv`) from the GitHub Release.
 
 ```bash
 # 1. Clone and build (checks dependencies, prepares kernels, builds Release binary, checks GPUs)
@@ -45,7 +45,7 @@ Or run a quick single-turn CLI chat without starting a server:
 
 ---
 
-## Qwen4-35B-A3B Native Xe2 Engine (`v0.3.4`) — `1× B70`, `2× B70 (--tp 2)`, & Continuous Batching
+## Qwen4-35B-A3B Native Xe2 Engine (`v0.4.0`) — `1× B70`, `2× B70 (--tp 2)`, & Continuous Batching
 
 `xe-serve` includes day-0 native Intel Xe2 support for **`Qwen/Qwen4-35B-A3B`** (40L hybrid Gated DeltaNet + native Query-Aware Sparse Attention + 256-expert MoE + Hyper-Connections + 160M-row PLE N-gram table + built-in MTP speculative decoding), multi-GPU **`--tp N`**, OpenAI HTTP/SSE **`--max-concurrent C`** continuous batching (with automatic single-user MTP), and **Low-RAM `--ngram-residency auto`** (`O_DIRECT` NVMe streaming + bounded row cache so **8–16 GB RAM hosts** run at full INT8 N-gram fidelity with only **`4.15 GiB` peak host RAM**).
 
@@ -92,6 +92,29 @@ All rates measured live on **Intel Arc Pro B70 (`bmg_g31`, 230 W / 2,800 MHz)** 
 - **`ram`** when `MemAvailable >= table + 4 GiB` (`mmap` + THP + prefault + `mlock`), or
 - **`nvme`** (`O_DIRECT` aligned `pread` + bounded sharded row cache, `--ngram-cache-mb 256`) on **8–16 GB RAM hosts** — verified **`64/64 ndiff=0`** bit-exact vs `ram`, **`4.15 GiB` peak host RSS** (vs `26.35 GiB` in `ram` mode), **`7,005 tok/s`** cold 8K prefill, and **`171.9 tok/s`** decode (`98.7%` of full-RAM speed!).
 - Compact **Format 3 (`LM4_GLOBAL_ROW128`, `9.54 GiB`, `64 B/row`, `20.09 dB` SQNR)** is published standalone at [`SergiioB/Qwen4-35B-A3B-PLE-Table`](https://huggingface.co/SergiioB/Qwen4-35B-A3B-PLE-Table) and supported natively (`tools/convert_ngram_lm4.py`), cutting table download size in half with zero weight folding.
+
+### `v0.4.0` Xe2 Drafting, BF16 XMX Dense, Fast GDN & Adaptive `K` (`1×` & `2× B70`)
+
+Same-session head-to-head on **Intel Arc Pro B70 (`bmg_g31`, 230 W)** (`Qwen4-35B-A3B-XeBit4` + `RadixArk/Qwen4-35B-A3B-Dflash2`, zero environment flags, official sampling `T=1.0, top_p=0.95, top_k=20`, `256` output tokens, greedy parity **`8/8` bit-exact `0` diffs** across both `1×` and `TP=2`, logit drift **`max_abs=0.000e+00`, `KL=0.000e+00`** vs `v0.3.4`):
+
+| Benchmark Suite (`Qwen4-35B-A3B-XeBit4`) | `1× B70` `v0.3.4` | `1× B70` **`v0.4.0`** | Gain | `2× B70 (TP=2)` `v0.3.4` | `2× B70 (TP=2)` **`v0.4.0`** | Gain |
+|---|---:|---:|---:|---:|---:|---:|
+| **Serial (`K=0`, 4-domain mean)** | `141.7 tok/s` | **`143.4 tok/s`** | `+1.2%` | `170.7 tok/s` | **`175.9 tok/s`** | `+3.0%` |
+| **MTP (`--mtp-k 1`, 4-domain mean)** | `185.3 tok/s` | **`195.9 tok/s`** | **`+5.7%`** | `248.1 tok/s` | **`254.4 tok/s`** | `+2.5%` |
+| **DFlash-2 — 4-Domain Gate Mean** | `188.1 tok/s` | **`246.9 tok/s`** | **`+31.3%`** | `280.1 tok/s` | **`315.4 tok/s`** | **`+12.6%`** |
+| ↳ DFlash-2 **Code** | `232.1 tok/s` | **`277.8 tok/s`** | **`+19.7%`** | `317.8 tok/s` | `308.8 tok/s` | `-2.8%` |
+| ↳ DFlash-2 **Edit / Refactor** | `172.1 tok/s` | **`253.9 tok/s`** | **`+47.5%`** | `276.4 tok/s` | **`360.9 tok/s`** | **`+30.6%`** |
+| ↳ DFlash-2 **Math** | `212.2 tok/s` | **`248.4 tok/s`** | **`+17.1%`** | `312.6 tok/s` | **`346.3 tok/s`** | **`+10.8%`** |
+| ↳ DFlash-2 **Prose** | `135.9 tok/s` | **`207.4 tok/s`** | **`+52.7%`** | `213.8 tok/s` | **`245.6 tok/s`** | **`+14.9%`** |
+| **DFlash-2 — 6-Prompt Suite (`1,536 tok`)** | `153.9 tok/s` | **`227.4 tok/s`** | **`+47.8%`** | `243.9 tok/s` | **`284.2 tok/s`** | **`+16.5%`** |
+| ↳ 6-Prompt **Peak** (`Code` / `Edit`) | `206.7 tok/s` | **`295.4 tok/s`** | **`+42.9%`** | `295.0 tok/s` | **`352.5 tok/s`** | **`+19.5%`** |
+
+- **What shipped in `v0.4.0`:**
+  - **DFlash-2 Ultra Drafting (`2.60 → 1.38 ms`):** Level-Zero command-list graph replay for both `propose()` and INT8 `ingest_context()`, fused `q4df_topk16`, 128-GRF pipelined INT8 DPAS kernels (`qwen4_dflash2_decode128`), zero-copy `kv_i8`, and a **Compact INT8 Draft Head + 4,096-Token LRU Context Ring** (`69,632` rows default when target uses INT8 `lm_head`; set `XE_DFLASH_COMPACT_V=0` for full 248K head). Under `--tp 2`, rank 0 allocates `~254 MB` for far-row compact-head lookup.
+  - **Native 128-GRF BF16 XMX Dense XeBit4 + Fast GDN + Fused Router:** Branchless BF16 XMX DPAS (`M=1..16`, `XE_QWEN4_XMX_DENSE=1`), bit-exact `2.14×` faster `M=2..16` GDN recurrence + 2D Conv (`XE_GDN_FAST_M8=1`), fused router Top-8 + MoE `group_m8` (`-40` launches/verify), fast Top-64 witness scan (`XE_TOPK_FAST=1`), decode K/V prefetch (`XE_ATTN_PF=1`), and fast PLE BF16 GEMV routing (`XE_PLE_FAST_GEMV=1`). Opt-in uniform 128-GRF BF16 XMX Grouped MoE available via `XE_MOE_BF16_XMX=2`.
+  - **Async Single-Sync Pipeline & Exact Adaptive `K`:** Level-Zero queue-ordered `commit_verify + ingest_context + propose` (`XE_ASYNC_COMMIT=1`) overlaps Rank 1 commit with Rank 0 drafting under `--tp 2`. Confidence-calibrated Adaptive `K` (`XE_DFLASH_ADAPTIVE_K=1`, pre-draw `max(q_probs)` + EMA acceptance + online `verify(M)` cost curve) preserves exact target distributions (`chi2/df = 0.928`) while delivering **`+52.7%` Prose** speedup on `1× B70`.
+  - **Sampler & Speculative Correctness Guards:** Denormal-temperature guard in `sample_small_logits` (`T <= 1e-39` argmax fallback); CLI `--dflash` fails closed if sampled `--top-k` is outside `1..64` (OpenAI HTTP server transparently falls back to non-speculative decode when clients omit `top_k`).
+  - **Verified End-to-End:** All **15/15 kernel modules** pass 0-spill AOT compilation on `bmg_g21` + `bmg_g31` + SPIR-V; `tests/audit_static.py` `6/6`; `tests/test_wave3_cpu.cpp` `33/33`; `tests/test_tool_calling.py` `10/10` on both `1×` and `TP=2 + DFlash-2`; long-context needle retrieval (`OMEGA-4917`) pass at `8K`/`32K`/`64K` (`1×` & `TP=2`) and `128K` (`TP=2`, `5,478 tok/s` prefill, `162.3 tok/s` decode); `10/10` cold-start SHA-256 determinism.
 
 ### What Shipped in `v0.3.0` → `v0.3.4` (Wave 4, DFlash-2, Stability Hardening & Native Tool Calling)
 - **QSA Prefill Macro Fix + Cross-IGC 0-Spill Gate:** Fixed the `uint am = am` macro self-shadowing bug in `qwen4_qsa_xmx_prefill` / `qwen4_qsa_xmx_prefill_v2` (restoring deterministic prefill and **`3/3` 80K 3-code NIAH** retrieval across Intel compute-runtime `26.05`, `26.18`, and `26.44`) and added `opencl_unroll_hint(1)` so **all 13/13 kernel packs pass 0-spill on both `ocloc 26.05 (IGC 2.28)` and `ocloc 26.44 (IGC 2.43.9)`**.
@@ -253,7 +276,7 @@ hf download SergiioB/Qwen3.8-27B-DFlash2-XeBit4 --local-dir ./models/qwen38-dfla
 
 ## Rebuilding Kernels (Optional — Only If Editing `kernels/*.cl`)
 
-Kernel binaries (`.bin` and `.spv`) are gitignored and distributed via GitHub Releases (`xe-serve-kernels-v0.2.0.tar.gz`, SHA-256 verified by `./install.sh`) or built locally with Intel `ocloc` + `python3`:
+Kernel binaries (`.bin` and `.spv`) are gitignored and distributed via GitHub Releases (`xe-serve-kernels-v0.4.0.tar.gz`, SHA-256 verified by `./install.sh`) or built locally with Intel `ocloc` + `python3`:
 
 ```bash
 bash kernels/build_all.sh

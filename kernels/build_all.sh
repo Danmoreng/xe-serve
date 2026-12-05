@@ -19,7 +19,7 @@ outdir = root / "build"
 TARGETS = [
     ("xe2_ops", "xe2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     34, True, None),
+     35, True, None),
     ("inkling2_ops", "inkling2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      41, True, None),
@@ -31,7 +31,16 @@ TARGETS = [
      11, True, None),
     ("qwen4_dflash2", "qwen4_dflash2.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     3, True, None),
+     19, True, None),
+    ("qwen4_dflash2_decode128", "qwen4_dflash2.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
+     19, False, (
+         "q4df_taps_gather_dev_bf16", "q4df_ctx_kv_norm_rope_store_dev_bf16",
+         "q4df_taps_gather_actq8_dev", "q4df_rmsnorm_actq8",
+         "q4df_gconv_pre_actq8", "q4df_silu_mul_actq8",
+         "q4df_attn_merge_actq8", "q4df_gconv_post_add_rmsnorm_bf16",
+         "q4df_i8_dpas_m8_",
+     )),
     ("inkling2_dspark", "inkling2_dspark.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      15, True, None),
@@ -59,10 +68,10 @@ TARGETS = [
      )),
     ("qwen4_ops", "qwen4_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     81, True, None),
+     92, True, None),
     ("qwen4_ops_decode128", "qwen4_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
-     81, False, (
+     92, False, (
          "qwen4_embed_", "qwen4_hc_combine", "qwen4_hc_silu", "qwen4_hc_up_gate",
          "qwen4_hc_comb_norm_", "qwen4_hc_down_silu_", "qwen4_hc_up_mix_", "qwen4_hc_lr_actq8", "qwen4_hc_down_i8_vnni_dec", "qwen4_hc_up_i8_vnni_dec", "qwen4_lm_head_actq8", "qwen4_lm_head_i8_vnni_dpas",
          "qwen4_bf16_gemv", "qwen4_ple_",
@@ -71,13 +80,14 @@ TARGETS = [
          "qwen4_qsa_topk512", "qwen4_router_",
          "qwen4_moe_reduce", "qwen4_mtp_", "qwen4_bf16_to_f32", "qwen4_lm_head_i8_", "qwen4_tp_",
          "qwen4_topk64_", "qwen4_actq8_rows", "qwen4_i8_vnni_dpas_m8",
+         "qwen4_x4_bf16_dpas_", "qwen4_gdn_step_m8", "qwen4_gdn_conv_silu_m8",
      )),
     ("qwen4_moe_kernels", "qwen4_moe_kernels.cl",
      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
-     46, True, None),
+     48, True, None),
     ("qwen4_moe_kernels_decode128", "qwen4_moe_kernels.cl",
      "-cl-std=CL3.0 -cl-mad-enable",
-     46, False, (
+     48, False, (
          "qwen4_moe_x4_", "qwen4_moe_x3_", "qwen4_moe_xebit3_", "qwen4_fwht128_", "qwen4_x4_dec_prerot_",
          "qwen4_moe_group_",
      )),
@@ -145,5 +155,5 @@ for stem, cl_file, opts, expected_n, check_all, dec_prefixes in TARGETS:
     spv_kb = (root / (stem + ".spv")).stat().st_size // 1024
     print(f"  [SPV ] {stem}.spv ({spv_kb} KiB)")
 
-print("\nALL 14 KERNEL ARTIFACTS BUILT & DISPATCHED-KERNEL 0-SPILL VERIFIED FOR bmg_g21 + bmg_g31 + SPIR-V!")
+print(f"\nALL {len(TARGETS)} KERNEL ARTIFACTS BUILT & DISPATCHED-KERNEL 0-SPILL VERIFIED FOR bmg_g21 + bmg_g31 + SPIR-V!")
 INNER_PY

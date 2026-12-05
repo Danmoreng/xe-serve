@@ -102,6 +102,19 @@ public:
     void sync_queue();
     void destroy_recorded(ze_command_list_handle_t cl);
 
+    // Replay-queue bookkeeping. submit_seq_ counts submit_recorded() calls and synced_seq_ is the count the
+    // last sync_queue() covered. A caller that leaves its last submission in flight on purpose (XE_ASYNC_COMMIT)
+    // marks it deferred and keeps the returned number; before it rewrites a pinned host buffer that submission
+    // reads, it calls wait_submission() with that number. While deferred work is pending, every append to the
+    // immediate list first drains the replay queue: the two queues are not ordered against each other.
+    uint64_t submit_seq_ = 0;
+    uint64_t synced_seq_ = 0;
+    uint64_t deferred_seq_ = 0;
+    uint64_t records_ = 0; // begin_record*() calls: a step that recorded a graph is not a clean timing sample
+    uint64_t defer_last_submission() { deferred_seq_ = submit_seq_; return submit_seq_; }
+    void wait_submission(uint64_t seq) { if (seq > synced_seq_) sync_queue(); }
+    void drain_deferred() { wait_submission(deferred_seq_); }
+
     template <typename T>
     static void set_one_arg(ze_kernel_handle_t k, uint32_t idx, const T& v) {
         if constexpr (std::is_pointer_v<T>) {
@@ -117,6 +130,7 @@ public:
                 uint32_t gx, uint32_t gy, uint32_t gz,
                 uint32_t lx, uint32_t ly, uint32_t lz,
                 const Args&... args) {
+        drain_before_imm_append();
         ze_check(zeKernelSetGroupSize(k, lx, ly, lz), "zeKernelSetGroupSize");
         uint32_t idx = 0;
         (set_one_arg(k, idx++, args), ...);
@@ -133,6 +147,9 @@ public:
 
 private:
     void* alloc_device_impl(size_t bytes, size_t align, bool uncompressed);
+    void drain_before_imm_append() {
+        if (deferred_seq_ > synced_seq_ && active_cl_ == cmdlist_) sync_queue();
+    }
 };
 
 } // namespace xe2

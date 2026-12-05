@@ -441,26 +441,31 @@ void* L0Runtime::alloc_host(size_t bytes, size_t align) {
 
 void L0Runtime::h2d(void* dst_dev, const void* src_host, size_t bytes) {
     if (bytes == 0) return;
+    drain_before_imm_append();
     ze_check(zeCommandListAppendMemoryCopy(active_cl_, dst_dev, src_host, bytes, nullptr, 0, nullptr), "h2d");
 }
 
 void L0Runtime::d2h(void* dst_host, const void* src_dev, size_t bytes) {
     if (bytes == 0) return;
+    drain_before_imm_append();
     ze_check(zeCommandListAppendMemoryCopy(active_cl_, dst_host, src_dev, bytes, nullptr, 0, nullptr), "d2h");
 }
 
 void L0Runtime::d2d(void* dst_dev, const void* src_dev, size_t bytes) {
     if (bytes == 0) return;
+    drain_before_imm_append();
     ze_check(zeCommandListAppendMemoryCopy(active_cl_, dst_dev, src_dev, bytes, nullptr, 0, nullptr), "d2d");
 }
 
 void L0Runtime::memset_zero(void* dst_dev, size_t bytes) {
     if (bytes == 0) return;
+    drain_before_imm_append();
     uint8_t zero = 0;
     ze_check(zeCommandListAppendMemoryFill(active_cl_, dst_dev, &zero, 1, bytes, nullptr, 0, nullptr), "memset_zero");
 }
 
 void L0Runtime::barrier() {
+    drain_before_imm_append();
     ze_check(zeCommandListAppendBarrier(active_cl_, nullptr, 0, nullptr), "barrier");
 }
 
@@ -474,6 +479,7 @@ ze_command_list_handle_t L0Runtime::begin_record() {
     desc.flags = ZE_COMMAND_LIST_FLAG_IN_ORDER;
     ze_command_list_handle_t cl = nullptr;
     ze_check(zeCommandListCreate(context_, device_, &desc, &cl), "zeCommandListCreate(record)");
+    ++records_;
     recorded_cls_.push_back(cl);
     active_cl_ = cl;
     return cl;
@@ -486,6 +492,7 @@ ze_command_list_handle_t L0Runtime::begin_record_ooo() {
     desc.flags = 0; // Out-of-order: caller places explicit barriers only at true dependencies!
     ze_command_list_handle_t cl = nullptr;
     ze_check(zeCommandListCreate(context_, device_, &desc, &cl), "zeCommandListCreate(record_ooo)");
+    ++records_;
     recorded_cls_.push_back(cl);
     active_cl_ = cl;
     return cl;
@@ -498,10 +505,13 @@ void L0Runtime::end_record(ze_command_list_handle_t cl) {
 
 void L0Runtime::submit_recorded(ze_command_list_handle_t cl) {
     ze_check(zeCommandQueueExecuteCommandLists(queue_, 1, &cl, nullptr), "zeCommandQueueExecuteCommandLists");
+    ++submit_seq_;
 }
 
 void L0Runtime::sync_queue() {
+    const uint64_t seq = submit_seq_;
     ze_check(zeCommandQueueSynchronize(queue_, UINT64_MAX), "zeCommandQueueSynchronize");
+    synced_seq_ = seq;
 }
 
 void L0Runtime::destroy_recorded(ze_command_list_handle_t cl) {

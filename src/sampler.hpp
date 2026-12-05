@@ -300,12 +300,14 @@ public:
         for (int i = 0; i < n; ++i) {
             if (std::isfinite(scores[i]) && scores[i] > mx) { mx = scores[i]; best = i; }
         }
-        if (temp <= 0.0f || !std::isfinite(mx)) {
+        // A denormal or NaN temperature overflows 1/T to inf or NaN, and (best - mx) * inf is NaN; T < 1e-6 is
+        // greedy in practice. All of them draw the argmax and report the one-hot law they drew from.
+        const float inv_t = 1.0f / temp;
+        if (temp <= 0.0f || !std::isfinite(mx) || !std::isfinite(inv_t) || inv_t > 1e6f) {
             for (int i = 0; i < n; ++i) out_probs[i] = (i == best) ? 1.0f : 0.0f;
             return best;
         }
         double sum = 0.0;
-        float inv_t = 1.0f / temp;
         for (int i = 0; i < n; ++i) {
             float v = std::isfinite(scores[i]) ? std::exp((scores[i] - mx) * inv_t) : 0.0f;
             out_probs[i] = v;
@@ -320,7 +322,9 @@ public:
             acc += out_probs[i];
             if (r < acc) return i;
         }
-        return n - 1;
+        // float rounding left r above the summed mass: take the argmax, which always has q > 0 (the last
+        // candidate may have q = 0, and a draft with q = 0 is never accepted).
+        return best;
     }
 };
 

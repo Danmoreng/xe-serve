@@ -234,6 +234,16 @@ public:
     ze_kernel_handle_t k_hc_up_vnni_pre_      = nullptr;
     ze_kernel_handle_t k_hc_down_vnni_dec_    = nullptr;
     ze_kernel_handle_t k_hc_up_vnni_dec_      = nullptr;
+    // XE_HC_FAST=1: split-K hc_down + early-load hc_up that also writes the FWHT-128 of its output for
+    // the next XeBit4 consumer. XE_ATTN_PF=1: decode attention with a K/V prefetch ring.
+    // XE_TOPK_FAST=1: per-lane top-5 chunk scan with an exact witness check. XE_ATTN_PF and XE_TOPK_FAST default on (=0 disables); XE_HC_FAST defaults off.
+    bool hc_fast_   = false;
+    bool attn_pf_   = true;
+    bool topk_fast_ = true;
+    ze_kernel_handle_t k_hc_down_vnni_dec_sk_ = nullptr;
+    ze_kernel_handle_t k_hc_up_vnni_dec_f_    = nullptr;
+    ze_kernel_handle_t k_topk64_s1_fast_      = nullptr;
+    ze_kernel_handle_t k_topk64_s2_fast_      = nullptr;
     ze_kernel_handle_t k_lm_head_actq8_       = nullptr;
     ze_kernel_handle_t k_lm_head_i8_vnni_     = nullptr;
     ze_kernel_handle_t k_qsa_xmx_pre_v2_      = nullptr;
@@ -247,7 +257,10 @@ public:
     ze_kernel_handle_t k_moe_group_m8_    = nullptr;
     ze_kernel_handle_t k_moe_x4_gu_grp_   = nullptr;
     ze_kernel_handle_t k_moe_x4_dn_grp_   = nullptr;
+    ze_kernel_handle_t k_moe_x4_gu_bf16_xmx_grp_ = nullptr;
+    ze_kernel_handle_t k_moe_x4_dn_bf16_xmx_grp_ = nullptr;
     bool moe_grp_verify_ = true;  // XE_MOE_GRP_VERIFY=0: M = 2..8 steps keep the per-pair _sh kernels
+    int  moe_bf16_xmx_   = 0;     // XE_MOE_BF16_XMX: 0=off, 1=M=2..8, 2=M=1..8 native BF16 XMX grouped MoE
     ze_kernel_handle_t k_moe_x3_gu_prerot_    = nullptr;
     ze_kernel_handle_t k_moe_x3_dn_red_       = nullptr;
     ze_kernel_handle_t k_x4_dec_prerot_[9]    = {};
@@ -258,6 +271,12 @@ public:
     // Largest M routed through the per-row M-invariant decode kernels above (and the serial GDN step).
     // 8 (default): M=1..8 verify rows are bit-identical to M=1 serial steps. XE_VERIFY_MINV=0 -> 4 (v0.3.1 routing).
     int minv_m_max_ = 8;
+    bool ple_fast_gemv_ = true;  // XE_PLE_FAST_GEMV (default 1): see launch_ple_linear
+    bool use_xmx_dense_ = true; // XE_QWEN4_XMX_DENSE (default 1; =0 disables): native BF16 XMX DPAS on pre-rotated XeBit4 dense projections (M=1..16)
+    ze_kernel_handle_t k_x4_bf16_dpas_m8_sk16_  = nullptr;
+    ze_kernel_handle_t k_x4_bf16_dpas_m8_sk4_   = nullptr;
+    ze_kernel_handle_t k_x4_bf16_dpas_m16_sk16_ = nullptr;
+    ze_kernel_handle_t k_x4_bf16_dpas_m16_sk4_  = nullptr;
     ze_kernel_handle_t k_moe_w4a8_tile64_     = nullptr;
     ze_kernel_handle_t k_moe_w3a8_tile64_     = nullptr;
     ze_kernel_handle_t k_moe_gather_i8_       = nullptr;
@@ -277,6 +296,7 @@ public:
     ze_kernel_handle_t k_qsa_xmx_pre_    = nullptr;
     ze_kernel_handle_t k_bf16_gemv_m_    = nullptr;
     ze_kernel_handle_t k_router_from_lg_ = nullptr;
+    ze_kernel_handle_t k_router_group_m8_ = nullptr;
     ze_kernel_handle_t k_lm_head_gemv_   = nullptr;
     ze_kernel_handle_t k_ple_gate_norm_ = nullptr;
     ze_kernel_handle_t k_ple_conv_add_ = nullptr;
@@ -285,6 +305,9 @@ public:
     ze_kernel_handle_t k_attn_gate_had_= nullptr;
     ze_kernel_handle_t k_gdn_prep_qkab_= nullptr;
     ze_kernel_handle_t k_gdn_step_pipe_= nullptr;
+    ze_kernel_handle_t k_gdn_step_m8_  = nullptr;
+    ze_kernel_handle_t k_gdn_conv_m8_  = nullptr;
+    bool use_gdn_fast_m8_ = true; // XE_GDN_FAST_M8 (default 1; =0 disables): 128-GRF bit-exact SLM GDN recurrence + 2D conv for M=2..16
     ze_kernel_handle_t k_idx_qk_prep_ = nullptr;
     ze_kernel_handle_t k_idx_pool_ = nullptr;
     ze_kernel_handle_t k_idx_score_ = nullptr;
@@ -376,6 +399,8 @@ public:
     void* d_hc_norm_sx_ = nullptr;
     void* d_hc_lr_i8_   = nullptr; // [M, 256] INT8
     void* d_hc_lr_sx_   = nullptr; // [M] FP32
+    void* d_hc_dn_part_ = nullptr; // XE_HC_FAST: [hc_lowrank/16, 16, 8, 16] FP32 split-K partials
+    void* d_hc_cnt_     = nullptr; // XE_HC_FAST: [hc_lowrank/16 + H/128] arrival counters (zeroed once)
     void* d_lm_xi8_     = nullptr; // [max_decode_batch_, H] INT8
     void* d_lm_sx_      = nullptr; // [max_decode_batch_] FP32
     void* d_moe_x_rot_  = nullptr;
@@ -399,6 +424,7 @@ public:
     ze_command_list_handle_t pending_cl_   = nullptr;
     bool last_used_recorded_               = false;
     bool last_commit_recorded_             = false;
+    uint64_t stage_seq_                    = 0; // newest deferred submission that reads h_pos_stage_ (commit graph)
     std::unordered_map<uint64_t, ze_command_list_handle_t> graph_tp_prefill_;
     std::unordered_map<uint64_t, ze_command_list_handle_t> graph_multi_slot_;     // [M, 8192] BF16
     void* d_hc_lr_ = nullptr;       // [M, 256]  BF16
@@ -483,6 +509,8 @@ public:
     void* d_out_tok_ = nullptr;
     void* d_topk_part_val_ = nullptr;
     void* d_topk_part_idx_ = nullptr;
+    void* d_topk_wit_val_  = nullptr; // XE_TOPK_FAST: [max_decode_batch_, 128] chunk witnesses
+    void* d_topk_wit_idx_  = nullptr;
     void* d_topk_val_ = nullptr;
     void* d_topk_idx_ = nullptr;
     int num_lm_wg_ = 0;
@@ -548,7 +576,11 @@ public:
                        bool compute_topk = true);
 
     // Commit n_commit accepted tokens (1 <= n_commit <= M_verify) onto GDN S_state, GDN conv_ring, PLE ring, and token_history_!
-    void commit_verify(const int* tok_ids, int pos0, int n_commit);
+    // defer (XE_ASYNC_COMMIT): a commit that replays its graph is left in flight; the next sync of the replay
+    // queue completes it, and the next write to the host stage waits for it. Without graph replay it runs eagerly.
+    void commit_verify(const int* tok_ids, int pos0, int n_commit, bool defer = false);
+    // Waits for every deferred replay-queue submission (session end).
+    void drain_deferred() { l0_.drain_deferred(); }
 
     // Native MTP step (M >= 1 for step 0 feeding accepted tokens, M=1 for chained draft steps 1..K-1)
     // Uses XeBit4 shadow lm_head for fast drafting (~0.99 ms/step) while target stays exact BF16!
@@ -577,10 +609,29 @@ private:
     void alloc_scratch_and_kv();
     void gather_host_inputs(const int* tok_ids, int pos0, int M, bool commit_hist);
     void launch_bf16_linear(void* x, void* w, void* out, int M, int N, int K);
+    void launch_ple_linear(void* x, void* w, void* out, int M, int N, int K);
     void launch_linear(const Q4Linear& lin, void* x, void* out, int M, void* x_prerot = nullptr);
-    void launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_blk, void* prev_inj,
-                   bool has_prev, void* mixed_out, void* inj_out, int M, bool ar_in = false);
-    void launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M);
+    // Returns rot_out when the INT8 decode HC also wrote FWHT-128(rot_signs * mixed_out) there, else nullptr.
+    void* launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_blk, void* prev_inj,
+                    bool has_prev, void* mixed_out, void* inj_out, int M, bool ar_in = false,
+                    void* rot_out = nullptr, void* rot_signs = nullptr);
+    void launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M, bool x_rot_ready = false);
+    // launch_linear's XeBit4 decode path, which reads x FWHT-128-rotated (from x_prerot or its own rotation).
+    bool linear_takes_prerot(const Q4Linear& lin, int M) const {
+        return lin.bits == 4 && M >= 1 && M <= minv_m_max_ && !use_dpas_m1_ && (lin.K & 127) == 0 && lin.K <= 8192;
+    }
+    // XE_HC_FAST: signs of the rotation the attention HC should fuse (the block's first XeBit4 linear), or nullptr.
+    void* attn_hc_rot_signs(const Q4LayerWeights& lw, int M) const {
+        const Q4Linear& first = lw.is_linear ? lw.in_proj_qkvz : lw.qkv_gate_proj;
+        if (!hc_fast_ || !linear_takes_prerot(first, M) || first.K != cfg_.hidden_size) return nullptr;
+        return first.signs ? first.signs : signs_by_k_.at(first.K);
+    }
+    // XE_HC_FAST: signs of the rotation launch_moe applies to x (into d_moe_x_rot_), or nullptr.
+    void* mlp_hc_rot_signs(const Q4LayerWeights& lw, int M) const {
+        const Q4MoE& eg = lw.exp_gate_up;
+        if (!hc_fast_ || M > max_decode_batch_ || !(eg.bits == 4 || eg.bits == 3) || eg.K != cfg_.hidden_size) return nullptr;
+        return eg.signs ? eg.signs : signs_by_k_.at(eg.K);
+    }
     int depth_bucket(int pos_max) const {
         if (pos_max < 128)   return 0;
         if (pos_max < 2051)  return 1;
@@ -596,7 +647,7 @@ private:
         int s = std::min(caps[b], max_g);
         return std::max(s, 1);
     }
-    void launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M, int bucket);
+    void launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M, int bucket, void* x_prerot = nullptr);
     void enqueue_lm_head(void* h_final, int M, bool use_shadow_draft, bool compute_topk);
     void enqueue_step_body(int M, int bucket, bool compute_lm_head, bool is_verify, bool compute_topk);
     void enqueue_commit_body(int n_commit);
@@ -647,7 +698,10 @@ public:
                        int* out_next_tokens, bool compute_lm_head = true,
                        float* dump_last_logits = nullptr, bool is_verify = false,
                        bool compute_topk = true);
-    void commit_verify(const int* tok_ids, int pos0, int n_commit);
+    // defer: every rank whose commit replays its graph leaves it in flight. Rank 0's completes under the
+    // drafter's next queue sync; each rank waits for its own before its host stage is rewritten (next forward).
+    void commit_verify(const int* tok_ids, int pos0, int n_commit, bool defer = false);
+    void drain_deferred() { for (auto& rk : ranks_) rk->drain_deferred(); }
     void mtp_forward(const int* tok_ids, const int* positions, int M,
                      bool from_target_h, int* out_next_token,
                      bool compute_lm_head = true, bool compute_topk = true);
