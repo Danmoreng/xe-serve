@@ -1,0 +1,888 @@
+// CPU golden test for the W8A16 INT8 checkpoint tiers (src/qwen4_i8_tiers.hpp) and the Tier-2
+// system-boundary prefix-cache checkpoints (src/qwen4_prefix_cache.hpp). No GPU, no Level Zero: it
+// exercises the same tag validation, config declaration, TP slicing and reference math that
+// src/qwen4_model.cpp loads with, and the chunk plan the sessions in src/main.cpp prefill with.
+//
+//   g++ -std=c++20 -O2 -Wall -Wextra -Isrc -o /tmp/test_i8_tiers_and_prefix tests/test_i8_tiers_and_prefix.cpp
+//   /tmp/test_i8_tiers_and_prefix
+#include "../src/qwen4_i8_tiers.hpp"
+#include "../src/qwen4_prefix_cache.hpp"
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <functional>
+#include <random>
+#include <string>
+#include <vector>
+
+using xe2::i8tiers::I8TierTable;
+using xe2::i8tiers::Meta;
+using xe2::i8tiers::TensorInfo;
+using xe2::Q4PrefixCache;
+using xe2::Q4PrefixEntry;
+using xe2::Tier2CheckpointPlan;
+using xe2::q4_natural_boundary;
+using xe2::q4_split_compatible;
+
+static int g_pass = 0, g_fail = 0, g_section = 0;
+
+#define CHECK(cond)                                                       \
+    do {                                                                  \
+        if (cond) {                                                       \
+            ++g_pass;                                                     \
+        } else {                                                          \
+            ++g_fail;                                                     \
+            std::printf("  FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        }                                                                 \
+    } while (0)
+
+#define SECTION(name, fn)                                                  \
+    do {                                                                   \
+        const int p0 = g_pass, f0 = g_fail;                                \
+        ++g_section;                                                       \
+        fn();                                                              \
+        std::printf("PASS %d: %s (%d checks%s)\n", g_section, name, g_pass - p0, \
+                    g_fail == f0 ? "" : ", WITH FAILURES");                \
+    } while (0)
+
+// True when `f` throws a std::exception whose message contains `needle`.
+static bool throws_with(const std::function<void()>& f, const char* needle) {
+    try {
+        f();
+    } catch (const std::exception& e) {
+        return std::string(e.what()).find(needle) != std::string::npos;
+    }
+    return false;
+}
+
+static TensorInfo ti(const char* dtype, std::vector<int64_t> shape, bool exact_bytes = true) {
+    TensorInfo t;
+    t.dtype = dtype;
+    t.shape = std::move(shape);
+    const int64_t n = xe2::i8tiers::i8_numel(t.shape);
+    t.nbytes = exact_bytes ? (size_t)n * (t.dtype == "I8" ? 1 : 4) : (size_t)n + 999;
+    return t;
+}
+
+// ---------------------------------------------------------------------------
+// 1. Storage tags
+// ---------------------------------------------------------------------------
+static void test_tags() {
+    using namespace xe2::i8tiers;
+    CHECK(i8_is_g128(Meta{128, 0}));
+    CHECK(i8_is_had128(Meta{0, 128}));
+    CHECK(i8_is_known(Meta{128, 0}));
+    CHECK(i8_is_known(Meta{0, 128}));
+    // The runtime row-INT8 VNNI tag (0, 0) and every other pair are not checkpoint tiers.
+    CHECK(!i8_is_known(Meta{0, 0}));
+    CHECK(!i8_is_known(Meta{128, 128}));
+    CHECK(!i8_is_known(Meta{64, 0}));
+    CHECK(!i8_is_known(Meta{0, 64}));
+    CHECK(!i8_is_known(Meta{-1, 0}));
+    CHECK(i8_describe(Meta{128, 0}) == "int8_g128");
+    CHECK(i8_describe(Meta{0, 128}) == "int8_had128");
+    CHECK(i8_describe(Meta{64, 64}) == "unsupported (group_size=64, had_block=64)");
+    CHECK((Meta{128, 0}.same(Meta{128, 0})));
+    CHECK(!(Meta{128, 0}.same(Meta{0, 128})));
+    CHECK(kGroup == 128 && kHadBlock == 128 && kColTile == 16);
+}
+
+// ---------------------------------------------------------------------------
+// 2. Fail-closed module validation
+// ---------------------------------------------------------------------------
+static void test_validation() {
+    using namespace xe2::i8tiers;
+    const Meta g128{128, 0}, had{0, 128}, bad{64, 0};
+    // Accept matrix: the three stored layouts, nothing inferred from a shape.
+    CHECK(i8_validate_module(g128, ti("I8", {64, 256}), ti("F32", {64, 2}), false, 0, 256, 64) == "");
+    CHECK(i8_validate_module(had, ti("I8", {64, 256}), ti("F32", {64}), false, 0, 256, 64) == "");
+    CHECK(i8_validate_module(g128, ti("I8", {4, 64, 256}), ti("F32", {4, 64, 2}), true, 4, 256, 64) == "");
+    // A per-row scale never passes for a g128 declaration, nor a group scale for had128.
+    CHECK(i8_validate_module(g128, ti("I8", {64, 256}), ti("F32", {64}), false, 0, 256, 64).find("i8_scale shape must be [64, 2] for int8_g128") != std::string::npos);
+    CHECK(i8_validate_module(had, ti("I8", {64, 256}), ti("F32", {64, 2}), false, 0, 256, 64).find("i8_scale shape must be [64] for int8_had128") != std::string::npos);
+    const auto msg = [](const Meta& m, const TensorInfo& w, const TensorInfo& s, bool moe, int E, int K, int N) {
+        return i8_validate_module(m, w, s, moe, E, K, N);
+    };
+    const auto has = [](const std::string& reason, const char* needle) {
+        return reason.find(needle) != std::string::npos;
+    };
+    // Reject matrix: one reason per contract violation.
+    CHECK(has(msg(bad, ti("I8", {64, 256}), ti("F32", {64}), false, 0, 256, 64), "unsupported INT8 tier"));
+    CHECK(has(msg(Meta{0, 0}, ti("I8", {64, 256}), ti("F32", {64}), false, 0, 256, 64), "unsupported INT8 tier"));
+    CHECK(has(msg(had, ti("I8", {4, 64, 256}), ti("F32", {4, 64, 2}), true, 4, 256, 64), "int8_g128 only"));
+    CHECK(has(msg(g128, ti("I8", {64, 200}), ti("F32", {64, 2}), false, 0, 200, 64), "multiple of 128"));
+    CHECK(has(msg(g128, ti("I8", {64, 0}), ti("F32", {64, 0}), false, 0, 0, 64), "multiple of 128"));
+    CHECK(has(msg(g128, ti("I8", {50, 256}), ti("F32", {50, 2}), false, 0, 256, 50), "multiple of 16"));
+    CHECK(has(msg(g128, ti("I8", {0, 64, 256}), ti("F32", {0, 64, 2}), true, 0, 256, 64), "E must be positive"));
+    CHECK(has(msg(g128, ti("BF16", {64, 256}), ti("F32", {64, 2}), false, 0, 256, 64), "i8_weight dtype must be I8"));
+    CHECK(has(msg(g128, ti("I8", {64, 256}), ti("BF16", {64, 2}), false, 0, 256, 64), "i8_scale dtype must be F32"));
+    // The same byte count in another shape is still the wrong shape.
+    CHECK(has(msg(g128, ti("I8", {32, 512}), ti("F32", {64, 2}), false, 0, 256, 64), "i8_weight shape must be [64, 256]"));
+    CHECK(has(msg(g128, ti("I8", {64, 256}), ti("F32", {2, 64}), false, 0, 256, 64), "i8_scale shape must be"));
+    CHECK(has(msg(g128, ti("I8", {256, 64}), ti("F32", {4, 64, 2}), true, 4, 256, 64), "i8_weight shape must be [4, 64, 256]"));
+    CHECK(has(msg(g128, ti("I8", {64, 256}, false), ti("F32", {64, 2}), false, 0, 256, 64), "i8_weight byte count"));
+    CHECK(has(msg(g128, ti("I8", {64, 256}), ti("F32", {64, 2}, false), false, 0, 256, 64), "i8_scale byte count"));
+}
+
+// ---------------------------------------------------------------------------
+// 3. config.json declaration (I8TierTable)
+// ---------------------------------------------------------------------------
+static void test_tier_table() {
+    using namespace xe2::i8tiers;
+    // Checkpoint-wide default.
+    const I8TierTable dflt = I8TierTable::from_config(JsonParser::parse(
+        R"({"int8": {"group_size": 128, "had_block": 0}})"));
+    CHECK(dflt.has_default());
+    CHECK(!dflt.has_module("anything"));
+    CHECK(dflt.resolve("model.layers.0.mlp").same(Meta{128, 0}));
+    // Per-module tiers, no default: undeclared modules that ship .i8_weight fail closed.
+    const I8TierTable per = I8TierTable::from_config(JsonParser::parse(
+        R"({"quantized_modules": {
+              "dense.a": {"bits": 8, "group_size": 0, "had_block": 128},
+              "moe.b":   {"bits": 8, "group_size": 128, "had_block": 0},
+              "x4.c":    {"bits": 4, "group_size": 32},
+              "x3.d":    {},
+              "x4.e":    {"bits": 3}
+            }})"));
+    CHECK(!per.has_default());
+    CHECK(per.has_module("dense.a") && per.has_module("moe.b"));
+    CHECK(per.resolve("dense.a").same(Meta{0, 128}));
+    CHECK(per.resolve("moe.b").same(Meta{128, 0}));
+    CHECK(!per.has_module("x4.c") && !per.has_module("x3.d") && !per.has_module("x4.e"));
+    CHECK(throws_with([&] { per.resolve("not.declared"); }, "does not declare its INT8 tier"));
+    // A module declared 4-bit that carries .i8_weight reports the contradiction.
+    CHECK(throws_with([&] { per.resolve("x4.c"); }, "declares bits=4 for it"));
+    CHECK(throws_with([&] { per.resolve("x4.e"); }, "declares bits=3 for it"));
+    CHECK(throws_with([&] { per.resolve("x3.d"); }, "does not declare its INT8 tier"));
+    // Per-module entries override the default; the default still serves the rest.
+    const I8TierTable both = I8TierTable::from_config(JsonParser::parse(
+        R"({"int8": {"group_size": 128, "had_block": 0},
+            "quantized_modules": {"a": {"bits": 8, "group_size": 0, "had_block": 128}}})"));
+    CHECK(both.resolve("a").same(Meta{0, 128}));
+    CHECK(both.resolve("zzz").same(Meta{128, 0}));
+    // Empty / absent config: nothing is INT8.
+    const I8TierTable none = I8TierTable::from_config(JsonVal());
+    CHECK(!none.has_default());
+    CHECK(throws_with([&] { none.resolve("a"); }, "does not declare its INT8 tier"));
+    // Malformed declarations.
+    CHECK(throws_with([&] { I8TierTable::from_config(JsonParser::parse(R"({"int8": 128})")); }, "must be an object"));
+    CHECK(throws_with([&] { I8TierTable::from_config(JsonParser::parse(R"({"int8": {"group_size": 128}})")); }, "had_block"));
+    CHECK(throws_with([&] { I8TierTable::from_config(JsonParser::parse(R"({"int8": {"group_size": 128, "had_block": 128}})")); },
+                      "unsupported INT8 tier"));
+    CHECK(throws_with([&] { I8TierTable::from_config(JsonParser::parse(R"({"int8": {"group_size": -1, "had_block": 0}})")); },
+                      "out of range"));
+    CHECK(throws_with([&] { I8TierTable::from_config(JsonParser::parse(R"({"int8": {"group_size": 1000000000, "had_block": 0}})")); },
+                      "out of range"));
+    CHECK(throws_with([&] { I8TierTable::from_config(JsonParser::parse(R"({"int8": {"group_size": "128", "had_block": 0}})")); },
+                      "integer \"group_size\""));
+    CHECK(throws_with([&] { I8TierTable::from_config(JsonParser::parse(R"({"quantized_modules": []})")); }, "must be an object"));
+    CHECK(throws_with([&] { I8TierTable::from_config(JsonParser::parse(R"({"quantized_modules": {"a": 8}})")); }, "must be an object"));
+    CHECK(throws_with([&] { I8TierTable::from_config(JsonParser::parse(R"({"quantized_modules": {"a": {"bits": "8"}}})")); },
+                      "integer \"bits\""));
+}
+
+// ---------------------------------------------------------------------------
+// 4. Quantisation math
+// ---------------------------------------------------------------------------
+static void test_quant_math() {
+    using namespace xe2::i8tiers;
+    // BF16 round-to-nearest-even, including both tie cases.
+    CHECK(i8_f32_to_bf16(1.0f) == 0x3F80);
+    CHECK(i8_f32_to_bf16(1.00390625f) == 0x3F80);  // 1 + 2^-8: tie towards even
+    CHECK(i8_f32_to_bf16(1.0078125f) == 0x3F81);
+    CHECK(i8_f32_to_bf16(1.01171875f) == 0x3F82);  // tie away from the odd 0x3F81
+    CHECK(i8_f32_to_bf16(-2.0f) == 0xC000);
+    CHECK(i8_f32_to_bf16(0.0f) == 0x0000);
+    CHECK(i8_bf16_round(1.00390625f) == 1.0f);
+    CHECK(i8_bf16_round(-1.0078125f) == -1.0078125f);
+    // rint in the default rounding mode, clamped to +-127.
+    CHECK(i8_quantize_one(0.5f, 1.0f) == 0);
+    CHECK(i8_quantize_one(1.5f, 1.0f) == 2);
+    CHECK(i8_quantize_one(2.5f, 1.0f) == 2);
+    CHECK(i8_quantize_one(200.0f, 1.0f) == 127);
+    CHECK(i8_quantize_one(-200.0f, 1.0f) == -127);
+    CHECK(i8_quantize_one(-0.4f, 1.0f) == 0);
+
+    std::mt19937 rng(1234);
+    std::uniform_real_distribution<float> uni(-1.0f, 1.0f);
+    const int N = 16, K = 256, G = K / 128;
+    std::vector<float> w((size_t)N * K);
+    for (auto& v : w) v = uni(rng);
+    std::vector<int8_t> q((size_t)N * K);
+    std::vector<float> s((size_t)N * G), back((size_t)N * K);
+    i8_quant_g128(w.data(), N, K, q.data(), s.data());
+    i8_dequant_g128(q.data(), s.data(), N, K, back.data());
+    float max_err = 0.0f, max_sc = 0.0f;
+    for (int n = 0; n < N; ++n) {
+        for (int g = 0; g < G; ++g) {
+            float amax = 0.0f;
+            for (int i = 0; i < 128; ++i) amax = std::max(amax, std::fabs(w[(size_t)n * K + g * 128 + i]));
+            CHECK(std::fabs(s[(size_t)n * G + g] - amax / 127.0f) <= 1e-7f * amax);
+            max_sc = std::max(max_sc, s[(size_t)n * G + g]);
+            for (int i = 0; i < 128; ++i) {
+                const int8_t qq = q[(size_t)n * K + g * 128 + i];
+                CHECK(qq >= -127 && qq <= 127);
+                max_err = std::max(max_err, std::fabs(w[(size_t)n * K + g * 128 + i] - back[(size_t)n * K + g * 128 + i]));
+            }
+        }
+    }
+    CHECK(max_err <= 0.5f * max_sc * (1.0f + 1e-5f));  // rint(w / s): at most half a step off
+    // A row of exact multiples of its own scale round-trips bit for bit; an all-zero row gets a floor
+    // scale and zeros.
+    std::vector<float> ex((size_t)2 * K, 0.0f), s2(2), b2((size_t)2 * K);
+    std::vector<int8_t> q2((size_t)2 * K);
+    for (int k = 0; k < K; ++k) ex[(size_t)k] = 0.25f * (float)((k % 255) - 127);  // absmax 127 * 0.25
+    i8_quant_row(ex.data(), 2, K, q2.data(), s2.data());
+    i8_dequant_row(q2.data(), s2.data(), 2, K, b2.data());
+    for (int k = 0; k < K; ++k) CHECK(b2[(size_t)k] == ex[(size_t)k]);
+    CHECK(s2[0] == 0.25f);
+    for (int k = 0; k < K; ++k) CHECK(q2[(size_t)(K + k)] == 0 && b2[(size_t)(K + k)] == 0.0f);
+    CHECK(s2[1] > 0.0f);
+    // Row scale is the row absmax / 127, and the largest weight lands on +-127.
+    std::vector<float> w3((size_t)N * K), s3((size_t)N), b3((size_t)N * K);
+    std::vector<int8_t> q3((size_t)N * K);
+    for (auto& v : w3) v = uni(rng);
+    i8_quant_row(w3.data(), N, K, q3.data(), s3.data());
+    i8_dequant_row(q3.data(), s3.data(), N, K, b3.data());
+    for (int n = 0; n < N; ++n) {
+        float amax = 0.0f;
+        for (int k = 0; k < K; ++k) amax = std::max(amax, std::fabs(w3[(size_t)n * K + k]));
+        CHECK(std::fabs(s3[(size_t)n] - amax / 127.0f) <= 1e-7f * amax);
+        int qmax = 0;
+        for (int k = 0; k < K; ++k) {
+            qmax = std::max(qmax, std::abs((int)q3[(size_t)n * K + k]));
+            CHECK(std::fabs(w3[(size_t)n * K + k] - b3[(size_t)n * K + k]) <= 0.5f * s3[(size_t)n] * (1.0f + 1e-5f));
+        }
+        CHECK(qmax == 127);
+    }
+    CHECK(throws_with([&] { i8_quant_g128(w.data(), N, 100, q.data(), s.data()); }, "multiple of 128"));
+    CHECK(throws_with([&] { i8_quant_row(w.data(), 0, K, q.data(), s.data()); }, "empty matrix"));
+}
+
+// ---------------------------------------------------------------------------
+// 5. Hadamard rotation: Sylvester definition, involution, weight-fold identity
+// ---------------------------------------------------------------------------
+static void test_hadamard() {
+    using namespace xe2::i8tiers;
+    std::mt19937 rng(99);
+    std::uniform_real_distribution<float> uni(-1.0f, 1.0f);
+    float a[128], y[128], z[128];
+    for (int i = 0; i < 128; ++i) a[i] = uni(rng);
+    std::memcpy(y, a, sizeof(a));
+    i8_fwht128(y);
+    // H[i][j] = (-1)^popcount(i & j) / sqrt(128), natural index order.
+    for (int i = 0; i < 128; ++i) {
+        float ref = 0.0f;
+        for (int j = 0; j < 128; ++j) {
+            const int pc = __builtin_popcount((unsigned)(i & j));
+            ref += (pc & 1 ? -1.0f : 1.0f) * a[j];
+        }
+        ref *= 0.08838834764831845f;
+        CHECK(std::fabs(ref - y[i]) <= 2e-5f * (1.0f + std::fabs(ref)));
+    }
+    std::memcpy(z, y, sizeof(y));
+    i8_fwht128(z);
+    for (int i = 0; i < 128; ++i) CHECK(std::fabs(z[i] - a[i]) <= 2e-5f * (1.0f + std::fabs(a[i])));
+
+    // Fold identity: w' = w * diag(signs) * H and x' = FWHT128(signs * x) give w' . x' == w . x
+    // block by block, i.e. for any K that is a multiple of 128.
+    const int N = 8, K = 256;
+    std::vector<float> w((size_t)N * K), x((size_t)K), wr((size_t)N * K), xr((size_t)K);
+    std::vector<int8_t> signs((size_t)K);
+    std::uniform_int_distribution<int> sgn(0, 1);
+    for (auto& v : w) v = i8_bf16_round(uni(rng));
+    for (auto& v : x) v = i8_bf16_round(uni(rng));
+    for (auto& v : signs) v = (int8_t)(sgn(rng) ? 1 : -1);
+    i8_had128_fold_weights(w.data(), N, K, signs.data(), wr.data());
+    i8_had128_rotate(x.data(), K, signs.data(), xr.data());
+    for (int n = 0; n < N; ++n) {
+        float ref = 0.0f, folded = 0.0f;
+        for (int k = 0; k < K; ++k) {
+            ref += w[(size_t)n * K + k] * x[(size_t)k];
+            folded += wr[(size_t)n * K + k] * xr[(size_t)k];
+        }
+        CHECK(std::fabs(ref - folded) <= 2e-5f * (1.0f + std::fabs(ref)));
+    }
+    // The fold is block local, so a TP row-parallel K shard folded with the offset signs is exactly
+    // the matching columns of the full fold (load_i8_linear_row_slice + lin.signs rely on it).
+    std::vector<float> wcol((size_t)N * 128), part((size_t)N * 128);
+    for (int n = 0; n < N; ++n) std::memcpy(&wcol[(size_t)n * 128], &w[(size_t)n * K + 128], 128 * sizeof(float));
+    i8_had128_fold_weights(wcol.data(), N, 128, signs.data() + 128, part.data());
+    for (int n = 0; n < N; ++n) {
+        for (int k = 0; k < 128; ++k) CHECK(part[(size_t)n * 128 + k] == wr[(size_t)n * K + 128 + k]);
+    }
+    CHECK(throws_with([&] { std::vector<float> o(100); i8_had128_rotate(x.data(), 100, signs.data(), o.data()); },
+                      "multiple of 128"));
+    CHECK(throws_with([&] { i8_had128_fold_weights(w.data(), N, 100, signs.data(), wr.data()); }, "multiple of 128"));
+}
+
+// ---------------------------------------------------------------------------
+// 6. TP sharding of stored tensors
+// ---------------------------------------------------------------------------
+static void test_tp_sharding() {
+    using namespace xe2::i8tiers;
+    std::mt19937 rng(7);
+    std::uniform_int_distribution<int> qi(-8, 8);
+    const int N = 64, K = 256, G = K / 128, M = 3;
+    // Unit scales and small integers keep every reference sum exact, so shard and full results must
+    // compare bitwise.
+    std::vector<int8_t> q((size_t)N * K);
+    for (auto& v : q) v = (int8_t)qi(rng);
+    std::vector<float> s((size_t)N * G, 1.0f);
+    std::vector<float> x((size_t)M * K);
+    for (auto& v : x) v = (float)qi(rng);
+    // y[m][n] over the shard's K range [row0, +k_len): sum_g s[n][g] * sum_{k in g} x[m][k] q[n][k].
+    const auto gemm = [&](const int8_t* qq, const float* ss, int rows, int k_len, int row0) {
+        std::vector<float> y((size_t)M * (size_t)rows, 0.0f);
+        for (int m = 0; m < M; ++m) {
+            for (int n = 0; n < rows; ++n) {
+                float acc = 0.0f;
+                for (int g = 0; g < k_len / 128; ++g) {
+                    float part = 0.0f;
+                    for (int i = 0; i < 128; ++i) {
+                        part += x[(size_t)m * K + (size_t)row0 + (size_t)g * 128 + (size_t)i] *
+                                (float)qq[(size_t)n * (size_t)k_len + (size_t)g * 128 + (size_t)i];
+                    }
+                    acc += part * ss[(size_t)n * (size_t)(k_len / 128) + (size_t)g];
+                }
+                y[(size_t)m * (size_t)rows + (size_t)n] = acc;
+            }
+        }
+        return y;
+    };
+    const std::vector<float> y_full = gemm(q.data(), s.data(), N, K, 0);
+
+    // Column-parallel (TP = 2): rank r holds output rows [r * N/2, +N/2), weights and scales alike.
+    const int NL = i8_shard_len(N, 2);
+    CHECK(NL == 32);
+    for (int r = 0; r < 2; ++r) {
+        std::vector<int8_t> qs((size_t)NL * (size_t)K);
+        std::vector<float> ss((size_t)NL * (size_t)G);
+        i8_copy_rows(q.data(), N, K, r * NL, NL, qs.data());
+        i8_copy_rows(s.data(), N, G, r * NL, NL, ss.data());
+        CHECK(std::memcmp(qs.data(), q.data() + (size_t)r * (size_t)NL * (size_t)K, qs.size()) == 0);
+        CHECK(std::memcmp(ss.data(), s.data() + (size_t)r * (size_t)NL * (size_t)G, ss.size() * sizeof(float)) == 0);
+        const std::vector<float> y_shard = gemm(qs.data(), ss.data(), NL, K, 0);
+        for (int m = 0; m < M; ++m) {
+            for (int n = 0; n < NL; ++n) CHECK(y_shard[(size_t)m * (size_t)NL + (size_t)n] == y_full[(size_t)m * (size_t)N + (size_t)(r * NL + n)]);
+        }
+    }
+    // gate | up column shard: rank r gets gate rows [r * I_loc, +I_loc) then the matching up rows.
+    const int I_full = 32, I_loc = i8_shard_len(I_full, 2);
+    CHECK(I_loc == 16);
+    std::vector<int8_t> gu((size_t)2 * (size_t)I_full * (size_t)K);
+    for (auto& v : gu) v = (int8_t)qi(rng);
+    for (int r = 0; r < 2; ++r) {
+        std::vector<int8_t> shard((size_t)2 * (size_t)I_loc * (size_t)K);
+        i8_copy_gate_up_rows(gu.data(), 2 * I_full, I_full, I_loc, r, K, shard.data());
+        for (int i = 0; i < I_loc; ++i) {
+            CHECK(std::memcmp(&shard[(size_t)i * (size_t)K], &gu[(size_t)(r * I_loc + i) * (size_t)K], (size_t)K) == 0);
+            CHECK(std::memcmp(&shard[(size_t)(I_loc + i) * (size_t)K], &gu[(size_t)(I_full + r * I_loc + i) * (size_t)K], (size_t)K) == 0);
+        }
+    }
+    // Row-parallel (TP = 2): rank r holds K columns [r * K/2, +K/2); partial sums add up to the full result.
+    const int KL = i8_shard_len(K, 2);
+    const int GL = KL / 128;
+    std::vector<std::vector<float>> partial(2);
+    for (int r = 0; r < 2; ++r) {
+        std::vector<int8_t> qs((size_t)N * (size_t)KL);
+        std::vector<float> ss((size_t)N * (size_t)GL);
+        i8_copy_k_slice_i8(q.data(), N, K, r * KL, KL, qs.data());
+        i8_copy_k_slice_scale(s.data(), N, K, r * KL, KL, ss.data());
+        for (int n = 0; n < N; ++n) {
+            CHECK(std::memcmp(qs.data() + (size_t)n * (size_t)KL, q.data() + (size_t)n * (size_t)K + (size_t)r * (size_t)KL, (size_t)KL) == 0);
+            CHECK(std::memcmp(ss.data() + (size_t)n * (size_t)GL, s.data() + (size_t)n * (size_t)G + (size_t)r * (size_t)GL, (size_t)GL * sizeof(float)) == 0);
+        }
+        partial[(size_t)r] = gemm(qs.data(), ss.data(), N, KL, r * KL);
+    }
+    for (size_t i = 0; i < y_full.size(); ++i) CHECK(partial[0][i] + partial[1][i] == y_full[i]);
+    // Fail-closed slicing.
+    CHECK(throws_with([&] { i8_shard_len(65, 2); }, "cannot split 65 rows"));
+    CHECK(throws_with([&] { i8_shard_len(64, 0); }, "cannot split"));
+    CHECK(throws_with([&] { i8_shard_len(64, 3); }, "cannot split 64 rows over tp=3"));
+    std::vector<int8_t> scratch((size_t)N * 128);
+    std::vector<float> sscratch((size_t)N * GL);
+    CHECK(throws_with([&] { i8_copy_k_slice_i8(q.data(), N, K, 64, 128, scratch.data()); }, "128-aligned"));
+    CHECK(throws_with([&] { i8_copy_k_slice_i8(q.data(), N, K, 0, 100, scratch.data()); }, "128-aligned"));
+    CHECK(throws_with([&] { i8_copy_k_slice_i8(q.data(), N, K, 256, 128, scratch.data()); }, "128-aligned"));
+    CHECK(throws_with([&] { i8_copy_rows(q.data(), N, K, 48, 32, scratch.data()); }, "out of bounds"));
+    CHECK(throws_with([&] { i8_copy_gate_up_rows(gu.data(), 2 * I_full, I_full, 24, 1, K, scratch.data()); }, "inconsistent"));
+    CHECK(!throws_with([&] { i8_copy_k_slice_scale(s.data(), N, K, KL, KL, sscratch.data()); }, "x"));
+    CHECK(throws_with([&] { i8_copy_k_slice_scale(s.data(), N, K, 64, 128, sscratch.data()); }, "out of bounds") == false);
+    CHECK(throws_with([&] { i8_copy_k_slice_scale(s.data(), N, K, 256, 128, sscratch.data()); }, "out of bounds"));
+}
+
+// ---------------------------------------------------------------------------
+// 7. Tier-2 checkpoint plan
+// ---------------------------------------------------------------------------
+struct Step { int begin, end, take; };
+
+// The prefill loop of run_qwen4_session: chunk ends and the mid-prompt checkpoint after each.
+static std::vector<Step> simulate(Tier2CheckpointPlan plan, int cap, int cached_tokens) {
+    std::vector<Step> steps;
+    int pos = cached_tokens;
+    while (pos < plan.n_prompt) {
+        const int ch = plan.clamp_chunk_end(pos, std::min(cap, plan.n_prompt - pos));
+        const bool last = (pos + ch == plan.n_prompt);
+        steps.push_back({pos, pos + ch, last ? 0 : plan.checkpoint_len(pos + ch, cap)});
+        pos += ch;
+    }
+    return steps;
+}
+
+static bool ends_with(const std::vector<Step>& steps, int len) {
+    for (const auto& s : steps) {
+        if (s.end == len) return true;
+    }
+    return false;
+}
+
+static std::vector<int> takes_of(const std::vector<Step>& steps) {
+    std::vector<int> t;
+    for (const auto& s : steps) {
+        if (s.take) t.push_back(s.take);
+    }
+    return t;
+}
+
+static std::vector<int> ends_of(const std::vector<Step>& steps) {
+    std::vector<int> e;
+    for (const auto& s : steps) e.push_back(s.end);
+    return e;
+}
+
+static void test_plan() {
+    Q4PrefixCache cache(true, 256);
+    const int S = 300, nA = 320;
+    // System boundary: every prefill of the prompt ends a chunk at S, whatever the cap or the restore
+    // point, and the request that passes S first checkpoints exactly there, nowhere else.
+    for (int cap : {128, 512, 1024}) {
+        Tier2CheckpointPlan p = Tier2CheckpointPlan::make(&cache, nA, 0, S);
+        CHECK(p.can_save && p.system_len == S && p.split_at == S);
+        const auto steps = simulate(p, cap, 0);
+        CHECK(ends_with(steps, S));
+        CHECK((takes_of(steps) == std::vector<int>{S}));
+        CHECK(p.split_len_for(S) == S);
+        CHECK(p.split_len_for(S - 1) == 0);
+        CHECK(!p.tail_on);  // 320 = S + 20 is not a natural end, but no boundary is left before it
+    }
+    // Restored on a natural boundary at or after S: no split, entries still carry S.
+    for (int cached : {S, S + 64, 812}) {
+        Tier2CheckpointPlan p = Tier2CheckpointPlan::make(&cache, 1000, cached, S);
+        CHECK(p.system_len == S && p.split_at == 0 && p.can_save);
+        CHECK(p.tail_on);  // 1000 - 300 = 700 is not a multiple of 64
+        const auto steps = simulate(p, 512, cached);
+        CHECK(steps.front().begin == cached);
+        for (const auto& s : steps) CHECK(s.end == 1000 || q4_natural_boundary(s.end, S));
+    }
+    // A run that starts off the 64-row grid (a live slot or a legacy snapshot at an arbitrary length)
+    // is not reproducible: it forces the split but captures nothing.
+    for (int cached : {20, 150, S + 20}) {
+        Tier2CheckpointPlan p = Tier2CheckpointPlan::make(&cache, 1500, cached, S);
+        CHECK(!p.can_save && !p.tail_on && p.next_ladder == 0);
+        CHECK(p.system_len == S);
+        CHECK(p.split_at == (cached < S ? S : 0));
+        for (const auto& s : simulate(p, 512, cached)) CHECK(s.take == 0);
+        CHECK(p.checkpoint_len(8192, 512) == 0);
+        CHECK(!p.keep_end_entry(1324) && !p.keep_end_entry(1500));
+    }
+    // Too short a system block, or none: nothing is forced, historical behaviour.
+    for (int sys : {0, 255, -5}) {
+        Tier2CheckpointPlan p = Tier2CheckpointPlan::make(&cache, nA, 0, sys);
+        CHECK(p.system_len == 0 && p.split_at == 0 && p.can_save && !p.tail_on);
+        CHECK(p.split_len_for(nA) == 0);
+        CHECK(p.keep_end_entry(317));  // any end-of-prompt length is still stored
+        CHECK(p.next_ladder == 8192);
+    }
+    // A system block that is not a strict prefix of the prompt is not a boundary.
+    CHECK(Tier2CheckpointPlan::make(&cache, 300, 0, 300).system_len == 0);
+    CHECK(Tier2CheckpointPlan::make(&cache, 300, 0, 400).system_len == 0);
+    CHECK(Tier2CheckpointPlan::make(&cache, 256, 0, 256).system_len == 0);
+    CHECK(Tier2CheckpointPlan::make(&cache, 257, 0, 256).split_at == 256);
+    // Inactive cache (disabled, or no host-RAM budget): no split, no checkpoint, no tail.
+    Q4PrefixCache off(false, 256), nobudget(true, 0);
+    for (const Q4PrefixCache* c : {(const Q4PrefixCache*)&off, (const Q4PrefixCache*)&nobudget, (const Q4PrefixCache*)nullptr}) {
+        Tier2CheckpointPlan p = Tier2CheckpointPlan::make(c, 9000, 0, S);
+        CHECK(!p.can_save && p.system_len == 0 && p.split_at == 0 && p.next_ladder == 0 && !p.tail_on);
+        CHECK(p.checkpoint_len(8192, 1024) == 0);
+        CHECK(p.keep_end_entry(9000));
+    }
+    CHECK(!Tier2CheckpointPlan::make(&cache, 0, 0, S).can_save);
+
+    // Ladder: a snapshot at the first natural boundary at or past each 8192 * 2^j rung.
+    {
+        Tier2CheckpointPlan p = Tier2CheckpointPlan::make(&cache, 20000, 0, 0);
+        CHECK(p.system_len == 0 && p.split_at == 0 && p.can_save && !p.tail_on);
+        const auto steps = simulate(p, 1024, 0);
+        CHECK((takes_of(steps) == std::vector<int>{8192, 16384}));
+        // Past the last rung, nothing is taken near the end of a request without a system boundary.
+        CHECK(p.keep_end_entry(19456));
+        Tier2CheckpointPlan q = Tier2CheckpointPlan::make(&cache, 20000, 0, 0);
+        CHECK(q.checkpoint_len(4096, 1024) == 0);
+        CHECK(q.checkpoint_len(8192, 1024) == 8192);
+        CHECK(q.checkpoint_len(9216, 1024) == 0);
+        CHECK(q.checkpoint_len(16384, 1024) == 16384);
+        CHECK(q.checkpoint_len(17408, 1024) == 0);
+        CHECK(q.checkpoint_len(19456, 1024) == 0);
+        CHECK(q.split_len_for(8192) == 0);
+    }
+    // A ladder rung never fires from a non-reproducible run.
+    {
+        Tier2CheckpointPlan p = Tier2CheckpointPlan::make(&cache, 20000, 1500, 0);
+        CHECK(!p.can_save && p.checkpoint_len(8192, 1024) == 0);
+    }
+    // System boundary + tail (S = 300, cap 512, 1500 tokens): 300, then 1324 (= S + 16 * 64).
+    {
+        Tier2CheckpointPlan p = Tier2CheckpointPlan::make(&cache, 1500, 0, S);
+        CHECK(p.tail_on);
+        const auto steps = simulate(p, 512, 0);
+        CHECK((ends_of(steps) == std::vector<int>{300, 812, 1324, 1500}));
+        CHECK((takes_of(steps) == std::vector<int>{300, 1324}));
+        CHECK(p.split_len_for(300) == 300 && p.split_len_for(1324) == 300);
+        // The prompt ends off the grid: its own end-of-prompt snapshot would not be reproducible.
+        CHECK(!p.keep_end_entry(1500));
+        // Same prompt restored at S: no system snapshot, the tail only.
+        Tier2CheckpointPlan r = Tier2CheckpointPlan::make(&cache, 1500, S, S);
+        CHECK(r.split_at == 0 && r.tail_on && r.keep_end_entry(1500) == false);
+        CHECK((takes_of(simulate(r, 512, S)) == std::vector<int>{1324}));
+        // ... and under the scheduler's 512 / 1024 caps alike.
+        Tier2CheckpointPlan r2 = Tier2CheckpointPlan::make(&cache, 1500, S, S);
+        CHECK((takes_of(simulate(r2, 1024, S)) == std::vector<int>{1324}));
+    }
+    // A prompt that ends on a natural boundary is served by its end-of-prompt snapshot: no tail.
+    for (int n : {S + 64, S + 1024, S + 4096}) {
+        Tier2CheckpointPlan p = Tier2CheckpointPlan::make(&cache, n, 0, S);
+        CHECK(!p.tail_on);
+        CHECK(p.keep_end_entry(n));
+        for (const auto& s : simulate(p, 512, 0)) CHECK(s.take != n);
+    }
+    // The tail keeps >= 64 tokens of margin: with exactly 64 left the end snapshot is natural instead.
+    {
+        Tier2CheckpointPlan p = Tier2CheckpointPlan::make(&cache, 1388, S, S);  // S + 1024 + 64
+        CHECK(!p.tail_on && p.keep_end_entry(1388));
+        Tier2CheckpointPlan q = Tier2CheckpointPlan::make(&cache, 1389, S, S);  // one past it
+        CHECK(q.tail_on && !q.keep_end_entry(1389));
+        CHECK((takes_of(simulate(q, 512, S)) == std::vector<int>{1324}));
+        CHECK(q.checkpoint_len(812, 512) == 0);  // 1325 - 812 = 513 is a full chunk away
+    }
+    // Short prompt right after the system block: only the system snapshot exists.
+    {
+        Tier2CheckpointPlan p = Tier2CheckpointPlan::make(&cache, 400, 0, S);
+        CHECK((takes_of(simulate(p, 512, 0)) == std::vector<int>{300}));
+        CHECK(!p.keep_end_entry(400));
+    }
+    // clamp_chunk_end never lengthens a chunk and never splits twice.
+    {
+        Tier2CheckpointPlan p = Tier2CheckpointPlan::make(&cache, 1500, 0, S);
+        CHECK(p.clamp_chunk_end(0, 512) == 300);
+        CHECK(p.clamp_chunk_end(0, 300) == 300);
+        CHECK(p.clamp_chunk_end(0, 200) == 200);
+        CHECK(p.clamp_chunk_end(300, 812) == 812);
+        CHECK(p.clamp_chunk_end(0, 0) == 0);
+        const Tier2CheckpointPlan z = Tier2CheckpointPlan::make(&cache, 1500, 0, 0);
+        CHECK(z.clamp_chunk_end(0, 512) == 512 && z.clamp_chunk_end(0, 200) == 200);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. Chunking invariant: every boundary is a 64-row GDN boundary
+// ---------------------------------------------------------------------------
+static void test_chunk_invariant() {
+    Q4PrefixCache cache(true, 256);
+    // Without a system split, every non-final chunk end is a multiple of 64 for every cap xe-serve uses.
+    for (int n : {65, 1000, 2049, 8193, 12000}) {
+        for (int cap : {128, 512, 1024, 2048}) {
+            const auto steps = simulate(Tier2CheckpointPlan::make(&cache, n, 0, 0), cap, 0);
+            for (const auto& s : steps) {
+                if (s.end != n) CHECK(s.end % 64 == 0);
+            }
+        }
+    }
+    // With a system split S: ends before S are plain multiples of 64, S itself is an end, and every
+    // later end is S + 64k, for any cap and any natural restore point. That is what makes a restore
+    // at S, at the tail or at a rung bit-exact against the request's own cold run under another cap.
+    for (int S : {256, 300, 517, 1023, 1024, 2049, 3000}) {
+        for (int n : {S + 1, S + 63, S + 64, S + 65, S + 1000, S + 8192}) {
+            for (int cap : {128, 512, 1024, 2048}) {
+                for (int cached : {0, 64, 128, 192, 256, S, S + 512, S + 1024}) {
+                    if (cached >= n) continue;
+                    Tier2CheckpointPlan plan = Tier2CheckpointPlan::make(&cache, n, cached, S);
+                    CHECK(plan.can_save);
+                    CHECK(plan.split_at == (cached < S ? S : 0));
+                    const auto steps = simulate(plan, cap, cached);
+                    if (cached < S) CHECK(ends_with(steps, S));
+                    for (const auto& s : steps) {
+                        if (s.end == n) continue;  // the prompt end is wherever the user stopped typing
+                        if (s.end < S) {
+                            CHECK(s.end % 64 == 0);
+                        } else {
+                            CHECK((s.end - S) % 64 == 0);
+                        }
+                        if (s.take) {
+                            CHECK(ends_with(steps, s.take));
+                            CHECK(q4_natural_boundary(s.take, S));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Every checkpoint length is a chunk end of the run that takes it.
+    for (int S : {0, 300}) {
+        for (int n : {1500, 3000, 9000, 17000}) {
+            for (int cap : {512, 1024}) {
+                const auto steps = simulate(Tier2CheckpointPlan::make(&cache, n, 0, S), cap, 0);
+                for (const auto& s : steps) {
+                    if (s.take) CHECK(ends_with(steps, s.take));
+                }
+            }
+        }
+    }
+    // Natural-boundary predicate: multiples of 64, or S + 64k once a split is declared.
+    CHECK(q4_natural_boundary(0, 0) && q4_natural_boundary(64, 0) && q4_natural_boundary(8192, 0));
+    CHECK(!q4_natural_boundary(1, 0) && !q4_natural_boundary(1500, 0) && !q4_natural_boundary(63, 0));
+    CHECK(q4_natural_boundary(300, 300) && q4_natural_boundary(1324, 300) && q4_natural_boundary(256, 300));
+    CHECK(!q4_natural_boundary(1325, 300) && !q4_natural_boundary(1500, 300) && !q4_natural_boundary(320, 300));
+}
+
+// ---------------------------------------------------------------------------
+// 9. Prefix cache: branching chat requests hit the system-boundary snapshot and restore it byte-exact
+// ---------------------------------------------------------------------------
+// Stand-in for the engine state after `tokens`: a byte pattern that depends on every token, so a
+// restored snapshot can be compared against what the restoring request expects for its own prefix.
+static std::vector<uint8_t> fake_kv(const std::vector<int32_t>& tokens) {
+    std::vector<uint8_t> b(tokens.size() * 16u + 64u);
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        h = (h ^ (uint32_t)tokens[i]) * 16777619u;
+        for (int j = 0; j < 16; ++j) b[i * 16u + (size_t)j] = (uint8_t)((h >> (8 * (j & 3))) + j);
+    }
+    for (size_t j = 0; j < 64; ++j) b[tokens.size() * 16u + j] = (uint8_t)h;
+    return b;
+}
+
+static std::vector<int32_t> first(const std::vector<int32_t>& v, int len) {
+    return std::vector<int32_t>(v.begin(), v.begin() + len);
+}
+
+static std::shared_ptr<Q4PrefixEntry> fake_entry(const std::vector<int32_t>& tokens, int len, bool mtp,
+                                                 bool dflash, int split_len) {
+    auto e = std::make_shared<Q4PrefixEntry>();
+    e->tokens = first(tokens, len);
+    e->has_mtp = mtp;
+    e->has_dflash = dflash;
+    e->split_len = split_len;
+    e->ranks.resize(1);
+    e->ranks[0].len = len;
+    e->ranks[0].has_mtp = mtp;
+    e->ranks[0].k_cache = {fake_kv(e->tokens)};
+    e->ranks[0].v_cache = {fake_kv(e->tokens)};
+    e->recompute_bytes();
+    return e;
+}
+
+static std::vector<int32_t> seq(int base, int n) {
+    std::vector<int32_t> v((size_t)n);
+    for (int i = 0; i < n; ++i) v[(size_t)i] = base + i * 7;
+    return v;
+}
+
+static void test_cache_branching() {
+    Q4PrefixCache cache(true, 64);
+    const int S = 300;
+    // Chat turns sharing a 300-token system prompt + tool definitions, with different user turns.
+    const std::vector<int32_t> sys = seq(1000, S);
+    std::vector<int32_t> prompt_a = sys, prompt_b = sys, prompt_c = sys;
+    const std::vector<int32_t> ua = seq(9000, 20), ub = seq(7000, 20), uc = seq(5000, 1200);
+    prompt_a.insert(prompt_a.end(), ua.begin(), ua.end());
+    prompt_b.insert(prompt_b.end(), ub.begin(), ub.end());
+    prompt_c.insert(prompt_c.end(), uc.begin(), uc.end());
+
+    // Turn A (cold): nothing to restore; the plan splits the prefill at S and checkpoints there.
+    CHECK(cache.find_best(prompt_a, false, false, S) == nullptr);
+    Tier2CheckpointPlan pa = Tier2CheckpointPlan::make(&cache, (int)prompt_a.size(), 0, S);
+    CHECK(pa.split_at == S);
+    auto entry_s = fake_entry(prompt_a, S, false, false, pa.split_len_for(S));
+    CHECK(entry_s->split_len == S);
+    CHECK(cache.put(entry_s));
+    CHECK(cache.contains(prompt_a, S, false, false));
+    // A request that declares no system boundary (raw completion of the same text) is not served the
+    // split snapshot: its own rows below S would not have been grouped that way.
+    CHECK(cache.find_best(prompt_b, false, false, 0) == nullptr);
+
+    // Turn B: shares only the system block. It hits the S snapshot with cached_tokens == S, and what it
+    // restores is byte-identical to the state of its own first S tokens.
+    auto snap_b = cache.find_best(prompt_b, false, false, S);
+    CHECK(snap_b != nullptr);
+    CHECK(snap_b && (int)snap_b->tokens.size() == S);
+    CHECK(snap_b && snap_b->tokens == sys);
+    CHECK(snap_b && snap_b->split_len == S);
+    CHECK(snap_b && snap_b->ranks[0].len == S && !snap_b->has_mtp && !snap_b->has_dflash);
+    CHECK(snap_b && snap_b->ranks[0].k_cache[0] == fake_kv(sys));
+    CHECK(snap_b && snap_b->ranks[0].v_cache[0] == fake_kv(first(prompt_b, S)));
+    const int cached_b = snap_b ? (int)snap_b->tokens.size() : 0;
+    Tier2CheckpointPlan pb = Tier2CheckpointPlan::make(&cache, (int)prompt_b.size(), cached_b, S);
+    CHECK(cached_b == S && cached_b > 0);
+    CHECK(pb.split_at == 0 && pb.system_len == S);
+    const auto steps_b = simulate(pb, 512, cached_b);
+    CHECK(steps_b.size() == 1 && steps_b[0].begin == S);
+    // ... where its cold run had to prefill everything up to S first.
+    const auto cold_b = simulate(Tier2CheckpointPlan::make(&cache, (int)prompt_b.size(), 0, S), 512, 0);
+    CHECK(cold_b.size() == 2 && cold_b[0].begin == 0 && cold_b[0].end == S);
+    // The stats the HTTP layer reports move with it.
+    cache.hits_snap += 1;
+    cache.saved_tokens += (uint64_t)cached_b;
+    CHECK(cache.hits_snap == 1 && cache.saved_tokens == (uint64_t)S);
+
+    // A third turn (long user message) restores at S and adds a tail snapshot for the turn after it.
+    auto snap_c = cache.find_best(prompt_c, false, false, S);
+    CHECK(snap_c && (int)snap_c->tokens.size() == S);
+    Tier2CheckpointPlan pc = Tier2CheckpointPlan::make(&cache, (int)prompt_c.size(), S, S);
+    // 1500 tokens: S = 300, then 812, 1324 (tail: 1436 - 1324 = 112 < 512), 1500.
+    CHECK((takes_of(simulate(pc, 512, S)) == std::vector<int>{1324}));
+    CHECK(cache.put(fake_entry(prompt_c, 1324, false, false, pc.split_len_for(1324))));
+    CHECK(!pc.keep_end_entry(1500));  // its end-of-prompt length is off the grid: not stored
+    // Turn D extends turn C: it restores from the tail boundary (1324 = S + 16 * 64), not from S.
+    std::vector<int32_t> prompt_d = prompt_c;
+    const std::vector<int32_t> ud = seq(3000, 20);
+    prompt_d.insert(prompt_d.end(), ud.begin(), ud.end());
+    auto snap_d = cache.find_best(prompt_d, false, false, S);
+    CHECK(snap_d && (int)snap_d->tokens.size() == 1324);
+    CHECK(snap_d && snap_d->ranks[0].k_cache[0] == fake_kv(first(prompt_d, 1324)));
+    CHECK(snap_d && snap_d->split_len == S);
+    // An unrelated system prompt never matches (strict token prefix required).
+    std::vector<int32_t> other = seq(1000, S);
+    other[(size_t)(S - 1)] += 1;
+    const std::vector<int32_t> ue = seq(9000, 20);
+    other.insert(other.end(), ue.begin(), ue.end());
+    CHECK(cache.find_best(other, false, false, S) == nullptr);
+    // Flags: an MTP or DFlash session never restores a plain snapshot.
+    CHECK(cache.find_best(prompt_b, true, false, S) == nullptr);
+    CHECK(cache.find_best(prompt_b, false, true, S) == nullptr);
+    // An entry equal to the whole prompt is not a prefix hit (>= 1 token must still run for logits).
+    auto snap_w = cache.find_best(sys, false, false, S);
+    CHECK(snap_w == nullptr);
+    // A legacy end-of-prompt snapshot at an arbitrary length is not served to a system-boundary request.
+    std::vector<int32_t> prompt_e = sys;
+    const std::vector<int32_t> ue2 = seq(6000, 241);  // ends at 541 = S + 241: off the grid
+    prompt_e.insert(prompt_e.end(), ue2.begin(), ue2.end());
+    CHECK(cache.put(fake_entry(prompt_e, 541, false, false, S)));
+    auto snap_e = cache.find_best(prompt_e, false, false, S);
+    CHECK(snap_e && (int)snap_e->tokens.size() == S);
+    // ... but it still is to a request without a system boundary (historical behaviour).
+    CHECK(cache.put(fake_entry(prompt_e, 541, false, false, 0)));
+    auto prompt_e2 = prompt_e; prompt_e2.push_back(9999);
+    auto snap_e0 = cache.find_best(prompt_e2, false, false, 0);
+    CHECK(snap_e0 && (int)snap_e0->tokens.size() == 541);
+    // The longest compatible prefix wins.
+    std::vector<int32_t> prompt_f = prompt_c;
+    const std::vector<int32_t> uf = seq(8000, 300);
+    prompt_f.insert(prompt_f.end(), uf.begin(), uf.end());
+    auto snap_f = cache.find_best(prompt_f, false, false, S);
+    CHECK(snap_f && (int)snap_f->tokens.size() == 1324);
+}
+
+// ---------------------------------------------------------------------------
+// 10. Split compatibility across different system boundaries
+// ---------------------------------------------------------------------------
+static void test_split_compat() {
+    // Same split, none on both sides: any length (historical end-of-prompt snapshots).
+    CHECK(q4_split_compatible(1500, 0, 0));
+    CHECK(q4_split_compatible(317, 0, 0));
+    // Same system split: only at a natural boundary of that split.
+    CHECK(q4_split_compatible(300, 300, 300));
+    CHECK(q4_split_compatible(1324, 300, 300));
+    CHECK(!q4_split_compatible(1500, 300, 300));
+    CHECK(!q4_split_compatible(320, 300, 300));
+    CHECK(!q4_split_compatible(301, 300, 300));
+    // Different splits: only a 64-row boundary inside the region both processed as plain 64-row blocks.
+    CHECK(q4_split_compatible(256, 300, 512));    // 256 <= floor(300 / 64) * 64 and <= floor(512 / 64) * 64
+    CHECK(!q4_split_compatible(300, 300, 512));   // not 64-aligned
+    CHECK(!q4_split_compatible(320, 300, 512));   // past the plain region of the 300 split
+    CHECK(q4_split_compatible(256, 300, 0));      // an unsplit request is plain everywhere
+    CHECK(!q4_split_compatible(320, 300, 0));     // ... but these rows were split at 300
+    CHECK(q4_split_compatible(256, 0, 300));
+    CHECK(!q4_split_compatible(320, 0, 300));     // the request's rows would be split at 300
+    CHECK(q4_split_compatible(1024, 0, 3000));
+    CHECK(!q4_split_compatible(3000, 0, 3000));
+    CHECK(q4_split_compatible(2944, 0, 3000));
+    CHECK(!q4_split_compatible(2945, 0, 3000));
+
+    Q4PrefixCache cache(true, 64);
+    const std::vector<int32_t> sys = seq(1000, 300);
+    std::vector<int32_t> big = sys;
+    const std::vector<int32_t> more = seq(4000, 212);
+    big.insert(big.end(), more.begin(), more.end());  // a 512-token "system" that extends the first one
+    const std::vector<int32_t> u = seq(9000, 20);
+    big.insert(big.end(), u.begin(), u.end());
+    CHECK(cache.put(fake_entry(big, 300, false, false, 300)));
+    CHECK(cache.put(fake_entry(big, 256, false, false, 0)));
+    // A request whose boundary is 512 gets the plain-region snapshot (256), not the 300-token state that
+    // was taken under the 300 split ...
+    auto hit512 = cache.find_best(big, false, false, 512);
+    CHECK(hit512 && (int)hit512->tokens.size() == 256);
+    // ... while a request with the 300 boundary gets the longer one.
+    auto hit300 = cache.find_best(big, false, false, 300);
+    CHECK(hit300 && (int)hit300->tokens.size() == 300);
+}
+
+// ---------------------------------------------------------------------------
+// 11. Budget: oversized snapshots are refused once and never captured again at that length
+// ---------------------------------------------------------------------------
+static void test_budget() {
+    Q4PrefixCache tiny(true, 1);  // 1 MiB
+    CHECK(tiny.enabled() && tiny.max_bytes() == ((size_t)1 << 20));
+    CHECK(tiny.len_possible(300000, false, false));
+    std::vector<int32_t> big(300000, 7);
+    CHECK(!tiny.put(fake_entry(big, 300000, false, false, 0)));
+    CHECK(!tiny.contains(big, 300000, false, false));
+    CHECK(!tiny.len_possible(300000, false, false));
+    CHECK(!tiny.len_possible(400000, false, false));
+    CHECK(tiny.len_possible(299999, false, false));
+    CHECK(tiny.len_possible(300000, true, false));    // hints are per (has_mtp, has_dflash)
+    CHECK(tiny.len_possible(300000, false, true));
+    CHECK(!tiny.put(fake_entry(big, 300000, true, false, 0)));
+    CHECK(!tiny.len_possible(300000, true, false));
+    // A snapshot that fits is stored, and an identical key replaces it.
+    Q4PrefixCache roomy(true, 4);
+    std::vector<int32_t> p(20000, 7);
+    CHECK(roomy.put(fake_entry(p, 20000, false, false, 0)));
+    CHECK(roomy.size() == 1);
+    CHECK(roomy.put(fake_entry(p, 20000, true, false, 0)));  // different flags: a different key
+    CHECK(roomy.size() == 2);
+    CHECK(roomy.put(fake_entry(p, 20000, false, false, 128)));
+    CHECK(roomy.size() == 2);
+    CHECK(roomy.contains(p, 20000, false, false));
+    CHECK(roomy.contains(p, 20000, true, false));
+    CHECK(!roomy.contains(p, 19999, false, false));
+    CHECK(!roomy.contains(p, 20001, false, false));
+    // Disabled cache: nothing is stored or matched.
+    Q4PrefixCache off(false, 64);
+    CHECK(!off.put(fake_entry(p, 1000, false, false, 0)));
+    CHECK(off.find_best(p, false, false, 0) == nullptr);
+    CHECK(!off.should_save(5000, 0));
+    roomy.clear();
+    CHECK(roomy.size() == 0 && !roomy.contains(p, 20000, false, false));
+    // The end-of-prompt gate is unchanged.
+    CHECK(roomy.should_save(5000, 0));
+    CHECK(!roomy.should_save(5000, 4990));
+    CHECK(!roomy.should_save(31, 0));
+}
+
+int main() {
+    SECTION("INT8 tier tags: int8_g128 / int8_had128, VNNI (0,0) and unknown pairs rejected", test_tags);
+    SECTION("fail-closed module validation: accept matrix + one reason per contract violation", test_validation);
+    SECTION("config.json declaration: checkpoint default, per-module tiers, bits contradictions, malformed", test_tier_table);
+    SECTION("quantisation math: BF16 RNE, rint/clamp, int8_g128 and per-row round trips", test_quant_math);
+    SECTION("Hadamard: Sylvester definition, involution, weight-fold identity, block-local TP shard", test_hadamard);
+    SECTION("TP sharding: column, gate|up and row-parallel shards equal the full tensor bit for bit", test_tp_sharding);
+    SECTION("Tier-2 plan: system split, ladder rungs, tail boundary, off-grid runs, inactive cache", test_plan);
+    SECTION("chunking invariant: every boundary and checkpoint is a 64-row GDN boundary", test_chunk_invariant);
+    SECTION("prefix cache: branching chat turns hit the system snapshot and restore it byte-exact", test_cache_branching);
+    SECTION("split compatibility across different system boundaries", test_split_compat);
+    SECTION("budget: oversized snapshots refused once, never captured again at that length", test_budget);
+
+    std::printf("%s: %d checks passed, %d failed\n", g_fail ? "FAILED" : "ALL PASSED", g_pass, g_fail);
+    return g_fail ? 1 : 0;
+}

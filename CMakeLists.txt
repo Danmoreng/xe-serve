@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(xe_serve VERSION 0.4.2 LANGUAGES CXX)
+project(xe_serve VERSION 0.5.0 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
@@ -15,6 +15,7 @@ add_executable(xe-serve
     src/qwen3_hybrid_model.cpp
     src/qwen3_dflash2.cpp
     src/qwen4_model.cpp
+    src/qwen4_vision.cpp
     src/qwen4_dflash2.cpp
     src/inkling2_model.cpp
     src/inkling2_dspark.cpp

@@ -8,6 +8,8 @@
 #include "l0_runtime.hpp"
 #include "qwen4_ngram.hpp"
 #include "qwen4_prefix_cache.hpp"
+#include "qwen4_loop_adapter.hpp"
+#include "qwen4_vision.hpp"
 #include "safetensors.hpp"
 #include <cstdint>
 #include <memory>
@@ -68,7 +70,15 @@ struct Qwen4Config {
 };
 
 struct Q4Linear {
-    int bits = 16;            // 16 = BF16 [N, K], 4 = XeBit4, 3 = XeBit3
+    int bits = 16;            // 16 = BF16 [N, K], 4 = XeBit4, 3 = XeBit3, 8 = INT8 (see the two tags below)
+    // bits == 8 storage tags, set by the loader and never inferred at launch (Q4MoE carries the same pair):
+    //   (0, 0)   runtime row-INT8 VNNI of upload_bf16_rows_as_int8_vnni: q_pack = VNNI [N/16, K/32, 8, 16],
+    //            d_row = [N]. Read by the fused VNNI HC kernels and qwen4_i8_gemm_xmx_fast (q4_is_vnni_row_i8).
+    //   (128, 0) int8_g128 checkpoint tensor: q_pack = I8 [N, K] row-major, d_row = F32 [N, K/128].
+    //   (0, 128) int8_had128 checkpoint tensor: q_pack = I8 [N, K] row-major (FWHT-128 folded), d_row = F32 [N].
+    //   Both checkpoint tiers (q4_is_i8_tier) run on the qwen4_i8_tiers kernels; src/qwen4_i8_tiers.hpp owns the contract.
+    int group_size = 0;
+    int had_block = 0;
     void* bf16_w = nullptr;   // [N, K] BF16 (when bits==16)
     void* q_pack = nullptr;   // [K/8, N] or [3*(K/32), N] int32
     void* u_pack = nullptr;   // [K/64, N] uint16
@@ -84,7 +94,9 @@ struct Q4Linear {
 Q4Linear upload_bf16_rows_as_int8_vnni(L0Runtime& l0, const uint16_t* rows, int N, int K);
 
 struct Q4MoE {
-    int bits = 4;             // 4 = XeBit4, 3 = XeBit3
+    int bits = 4;             // 4 = XeBit4, 3 = XeBit3, 8 = INT8 (group_size 128 / had_block 0 = int8_g128 only)
+    int group_size = 0;       // same meaning as Q4Linear::group_size
+    int had_block = 0;        // same meaning as Q4Linear::had_block
     void* q_pack = nullptr;
     void* u_pack = nullptr;
     void* d_row  = nullptr;
@@ -94,6 +106,13 @@ struct Q4MoE {
     int K = 0;
     int N = 0;
 };
+
+// Checkpoint W8A16 INT8 tensor (int8_g128 or int8_had128): served by the qwen4_i8_tiers kernels.
+inline bool q4_is_i8_tier(const Q4Linear& l) { return l.bits == 8 && (l.group_size != 0 || l.had_block != 0); }
+inline bool q4_is_i8_tier(const Q4MoE& m)   { return m.bits == 8 && (m.group_size != 0 || m.had_block != 0); }
+// Runtime row-INT8 VNNI weights: the only bits == 8 layout the fused VNNI HC kernels and
+// qwen4_i8_gemm_xmx_fast read. A checkpoint INT8 tensor must never reach those kernels.
+inline bool q4_is_vnni_row_i8(const Q4Linear& l) { return l.bits == 8 && l.group_size == 0 && l.had_block == 0; }
 
 struct Q4HyperConn {
     void* hc_norm = nullptr;  // [4*H] BF16 (1+w)
@@ -164,6 +183,7 @@ struct Q4SlotState {
     std::vector<void*> idx_raw_k_ring; // [num_layers]
     std::vector<void*> idx_k_pool;     // [num_layers]
     std::vector<int32_t> token_history;
+    int mrope_delta = 0;
 };
 
 class Qwen4TPGroup;
@@ -209,6 +229,25 @@ public:
     ze_module_handle_t mod_dec_  = nullptr;
     ze_module_handle_t mod_x3_   = nullptr;
     ze_module_handle_t mod_x3_128_ = nullptr;
+    ze_module_handle_t mod_vis_ = nullptr;
+
+    // W8A16 INT8 tiers (qwen4_i8_tiers.cl). Both modules load lazily, only when a checkpoint actually
+    // ships an i8_weight tensor (load_i8_tier_kernels): XeBit3 / XeBit3.6m / XeBit4 never pay for them.
+    // Decode kernels come from the 128-GRF build, prefill GEMMs from the 256-GRF build.
+    ze_module_handle_t mod_i8_tiers_    = nullptr;
+    ze_module_handle_t mod_i8_tiers128_ = nullptr;
+    ze_kernel_handle_t k_i8_g128_dec_ = nullptr;   // qwen4_i8_g128_decode: int8_g128 dense, M = 1..16 (VNNI)
+    ze_kernel_handle_t k_i8_row_dec_  = nullptr;   // qwen4_i8_row_decode:  int8_had128 dense, M = 1..16 (VNNI)
+    ze_kernel_handle_t k_i8_g128_pre_ = nullptr;   // qwen4_i8_g128_prefill: int8_g128 dense, M > 16 (VNNI)
+    ze_kernel_handle_t k_i8_row_pre_  = nullptr;   // qwen4_i8_row_prefill:  int8_had128 dense, M > 16 (VNNI)
+    ze_kernel_handle_t k_i8_moe_dec_  = nullptr;   // qwen4_i8_moe_decode:  routed experts, M = 1..8 (VNNI)
+    ze_kernel_handle_t k_i8_moe_pre_  = nullptr;   // qwen4_i8_moe_prefill: routed experts, M > 8 (VNNI)
+    ze_kernel_handle_t k_i8_silu_had_ = nullptr;   // qwen4_i8_silu_mul_had128: fused shared silu_mul + FWHT128
+    ze_kernel_handle_t k_i8_lmh_row_  = nullptr;   // qwen4_i8_lm_head_row_w8a16: lossless BF16-act per-row VNNI lm_head
+    std::string kernel_dir_;
+    bool i8_tiers_needed_ = false;    // a loaded tensor is a checkpoint INT8 tier
+    bool i8_tiers_loaded_ = false;
+    bool has_i8_had128_ = false;      // at least one int8_had128 tensor: prefill needs d_i8_x_rot_
 
     // Kernels from qwen4_ops.cl
     ze_kernel_handle_t k_embed_rep4_ = nullptr;
@@ -326,6 +365,7 @@ public:
     ze_kernel_handle_t k_gdn_conv_ = nullptr;
     ze_kernel_handle_t k_gdn_step_ = nullptr;
     ze_kernel_handle_t k_qkv_gate_rope_ = nullptr;
+    ze_kernel_handle_t k_qkv_gate_mrope_ = nullptr;
     ze_kernel_handle_t k_attn_gate_mul_ = nullptr;
     ze_kernel_handle_t k_attn_dec_s1_ = nullptr;
     ze_kernel_handle_t k_attn_dec_s2_ = nullptr;
@@ -381,6 +421,26 @@ public:
     void* d_inv_freq_ = nullptr;
     void* d_dummy_ = nullptr;
     std::vector<Q4LayerWeights> layers_;
+    // Optional Looped-Qwen4-35B-A3B extra pass states (16*(T-1) instances aliasing layers_[12..27] weights)
+    std::vector<Q4LayerWeights> loop_pass_layers_;
+    Q4LoopGpuWeights loop_;
+    ze_module_handle_t mod_loop_ = nullptr;
+    ze_kernel_handle_t k_loop_entry_prep_  = nullptr;
+    ze_kernel_handle_t k_loop_mixer_prep_  = nullptr;
+    ze_kernel_handle_t k_loop_lr_down_     = nullptr;
+    ze_kernel_handle_t k_loop_lr_up_       = nullptr;
+    ze_kernel_handle_t k_loop_entry_fin_   = nullptr;
+    ze_kernel_handle_t k_loop_mixer_fin_   = nullptr;
+    void* d_loop_anchor_ = nullptr; // [max_batch_, 8192] BF16
+    void* d_loop_sp_     = nullptr; // [max_batch_, 8192] BF16
+    void* d_loop_cat_    = nullptr; // [max_batch_, 16384] F32
+    void* d_loop_u128_   = nullptr; // [max_batch_, 128] F32
+    void* d_loop_delta_  = nullptr; // [max_batch_, 8192] F32
+    void* d_loop_rms_a_  = nullptr; // [max_batch_, 4] F32
+    void* d_loop_rms_ns_ = nullptr; // [max_batch_, 4] F32
+    int total_state_layers() const { return cfg_.num_layers + (int)loop_pass_layers_.size(); }
+    Q4LayerWeights& state_layer(int idx) { return idx < cfg_.num_layers ? layers_[idx] : loop_pass_layers_[idx - cfg_.num_layers]; }
+    const Q4LayerWeights& state_layer(int idx) const { return idx < cfg_.num_layers ? layers_[idx] : loop_pass_layers_[idx - cfg_.num_layers]; }
 
     // Native MTP layer weights & states
     void* mtp_pre_emb_norm_ = nullptr;
@@ -392,6 +452,7 @@ public:
 
     // Reusable Device Scratch Arena
     void* d_positions_ = nullptr;
+    void* d_mrope_pos_ = nullptr;   // [max_batch_, 3] I32 (T, H, W) M-RoPE positions
     void* d_emb_in_ = nullptr;      // [M, 2048] BF16 (H2D from host embed lookup)
     void* d_ple_in_ = nullptr;      // [M, 2048] BF16 (H2D from host N-gram gather)
     void* d_hc_state_ = nullptr;    // [M, 8192] BF16
@@ -501,6 +562,9 @@ public:
     void* d_xi8_ = nullptr;         // [2*M, 8192] I8
     void* d_sx_ = nullptr;          // [M] FP32
     void* d_ci32_dummy_ = nullptr;
+    // int8_had128 prefill (M > 16) rotations: [max_batch_, 8192] BF16 (4 * max_batch_ rows of K = 2048 for
+    // mtp_fc_hid). Only allocated for a checkpoint that ships int8_had128 tensors.
+    void* d_i8_x_rot_ = nullptr;
 
     // LM head & top-K scratch
     void* d_logits_ = nullptr;
@@ -520,6 +584,9 @@ public:
     uint16_t* h_emb_stage_ = nullptr; // [max_batch_, 2048] BF16
     uint16_t* h_ple_stage_ = nullptr; // [max_batch_, 2048] BF16
     int*      h_pos_stage_ = nullptr; // [max_batch_] I32
+    int*      h_mrope_stage_ = nullptr; // [max_batch_ * 3] I32
+    Qwen4VisionContext vision_ctx_;
+    bool      mrope_step_active_ = false;
     int*      h_out_tok_ = nullptr;   // [max_decode_batch_] I32
     float*    h_topk_val_ = nullptr;  // [max_decode_batch_ * 64] FP32
     int*      h_topk_idx_ = nullptr;  // [max_decode_batch_ * 64] I32
@@ -557,11 +624,21 @@ public:
     uint32_t read_tp_err() const;
     void reset_tp_sync_state();
 
+    void attach_loop_adapter(const std::string& kernel_dir, const std::string& loop_dir, int loop_depth);
+    bool has_loop_adapter() const { return loop_.enabled; }
+    int loop_depth() const { return loop_.num_passes; }
     void reset_state();
+    void set_vision_context(const Qwen4VisionContext& ctx);
+    void clear_vision_context();
     Q4RankSnapshot capture_rank_snapshot(int len, bool include_mtp);
     void restore_rank_snapshot(const Q4RankSnapshot& snap, const std::vector<int32_t>& tokens);
     std::shared_ptr<Q4PrefixEntry> capture_prefix_entry(const std::vector<int32_t>& tokens, bool include_mtp);
     void restore_prefix_entry(const Q4PrefixEntry& entry);
+    // Tier-2 mid-prompt checkpoint: the snapshot capture_prefix_entry takes at the end of a prompt, at the
+    // exact interior prefix prompt[0 .. len) (0 < len < prompt.size()) instead. Restoring it and prefilling
+    // from `len` continues the same chunk sequence a cold prefill that splits at `len` runs, so the result
+    // is bit-identical to that cold run.
+    std::shared_ptr<Q4PrefixEntry> capture_prefix_prefix(const std::vector<int32_t>& prompt, int len, bool include_mtp);
     void init_slot_pool(int max_slots);
     void select_slot(int slot_id);
     void reset_slot(int slot_id);
@@ -610,12 +687,16 @@ public:
 
 private:
     void load_kernels(const std::string& kernel_dir);
+    void load_i8_tier_kernels();
     void load_config_and_weights(const std::string& model_dir, const std::string& ngram_path, const SafetensorsStore* shared_st = nullptr);
     void alloc_scratch_and_kv();
     void gather_host_inputs(const int* tok_ids, int pos0, int M, bool commit_hist);
     void launch_bf16_linear(void* x, void* w, void* out, int M, int N, int K);
     void launch_ple_linear(void* x, void* w, void* out, int M, int N, int K);
     void launch_linear(const Q4Linear& lin, void* x, void* out, int M, void* x_prerot = nullptr);
+    // launch_linear's W8A16 INT8 tier path (q4_is_i8_tier): rotates x itself for int8_had128 unless x_prerot
+    // already holds FWHT128(signs * x). M <= 16 decode, M > 16 prefill. K % 128 == 0, N % 16 == 0.
+    void launch_i8_tier_linear(const Q4Linear& lin, void* x, void* out, int M, void* x_prerot);
     // Returns rot_out when the INT8 decode HC also wrote FWHT-128(rot_signs * mixed_out) there, else nullptr.
     void* launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_blk, void* prev_inj,
                     bool has_prev, void* mixed_out, void* inj_out, int M, bool ar_in = false,
@@ -623,6 +704,9 @@ private:
     void launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M, bool x_rot_ready = false);
     // launch_linear's XeBit4 decode path, which reads x FWHT-128-rotated (from x_prerot or its own rotation).
     bool linear_takes_prerot(const Q4Linear& lin, int M) const {
+        if (q4_is_i8_tier(lin) && lin.had_block == 128) {
+            return M >= 1 && M <= 16 && (lin.K & 127) == 0 && lin.K <= 8192;
+        }
         return lin.bits == 4 && M >= 1 && M <= minv_m_max_ && !use_dpas_m1_ && (lin.K & 127) == 0 && lin.K <= 8192;
     }
     // XE_HC_FAST: signs of the rotation the attention HC should fuse (the block's first XeBit4 linear), or nullptr.
@@ -654,6 +738,8 @@ private:
     }
     void launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M, int bucket, void* x_prerot = nullptr);
     void enqueue_lm_head(void* h_final, int M, bool use_shadow_draft, bool compute_topk);
+    void launch_loop_entry(int pass_idx, void* A, void* S_prev, void* out_bf16, int rows);
+    void launch_loop_mixer(int pass_idx, int mixer_idx, void* X_inout, void* S_prev, int rows);
     void enqueue_step_body(int M, int bucket, bool compute_lm_head, bool is_verify, bool compute_topk);
     void enqueue_commit_body(int n_commit);
     void enqueue_mtp_body(int M, int bucket, bool from_target_h, bool compute_lm_head, bool compute_topk);
@@ -692,10 +778,18 @@ public:
 
     ~Qwen4TPGroup();
     void set_use_graph_replay(bool v);
+    void attach_loop_adapter(const std::string& kernel_dir, const std::string& loop_dir, int loop_depth);
     void check_tp_errors();
     void reset_state();
+    void set_vision_context(const Qwen4VisionContext& ctx);
+    void clear_vision_context();
     std::shared_ptr<Q4PrefixEntry> capture_prefix_entry(const std::vector<int32_t>& tokens, bool include_mtp);
     void restore_prefix_entry(const Q4PrefixEntry& entry);
+    // Tier-2 mid-prompt checkpoint: the snapshot capture_prefix_entry takes at the end of a prompt, at the
+    // exact interior prefix prompt[0 .. len) (0 < len < prompt.size()) instead. Restoring it and prefilling
+    // from `len` continues the same chunk sequence a cold prefill that splits at `len` runs, so the result
+    // is bit-identical to that cold run.
+    std::shared_ptr<Q4PrefixEntry> capture_prefix_prefix(const std::vector<int32_t>& prompt, int len, bool include_mtp);
     void init_slot_pool(int max_slots);
     void select_slot(int slot_id);
     void reset_slot(int slot_id);

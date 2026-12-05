@@ -12,12 +12,20 @@ struct ChatToolCall {
     std::string arguments_json; // canonical JSON object string, e.g. "{"city":"Madrid"}"
 };
 
+struct ChatContentPart {
+    enum class Kind { Text, Image };
+    Kind kind = Kind::Text;
+    std::string text;
+    int num_image_tokens = 0; // for Kind::Image: (grid_h / 2) * (grid_w / 2)
+};
+
 struct ChatMessage {
     std::string role;
     std::string content;
     std::string reasoning = {};                // assistant turns only: rendered inside the template's reasoning block
     std::string tool_call_id = {};             // tool turns only: correlates with preceding assistant.tool_calls[].id
     std::vector<ChatToolCall> tool_calls = {}; // assistant turns only
+    std::vector<ChatContentPart> parts = {};   // optional multimodal content parts (text + image placeholders)
 };
 
 struct ReasoningDelta {
@@ -27,6 +35,32 @@ struct ReasoningDelta {
 
 // Thinking-effort levels the chat templates can express (Qwen4: "Reasoning effort is set to <x>.").
 enum class ThinkEffort { Off = 0, Low = 1, High = 2, XHigh = 3 };
+
+inline const char* think_effort_name(ThinkEffort e) {
+    switch (e) {
+        case ThinkEffort::Off:   return "off";
+        case ThinkEffort::Low:   return "low";
+        case ThinkEffort::High:  return "high";
+        case ThinkEffort::XHigh: return "xhigh";
+    }
+    return "high";
+}
+
+// Parses CLI/API reasoning-effort tier strings (off|none|low|minimal|medium|high|xhigh|max|ultra).
+// Qwen4 native tiers are: off, low, high, xhigh (medium maps to high; minimal->low; max/ultra->xhigh).
+inline bool parse_think_effort_str(const std::string& raw, ThinkEffort& out) {
+    std::string k;
+    k.reserve(raw.size());
+    for (unsigned char c : raw) {
+        if (c <= ' ') continue;
+        k.push_back((c >= 'A' && c <= 'Z') ? char(c - 'A' + 'a') : char(c));
+    }
+    if (k == "off" || k == "none" || k == "false" || k == "0" || k == "disabled") { out = ThinkEffort::Off; return true; }
+    if (k == "low" || k == "minimal") { out = ThinkEffort::Low; return true; }
+    if (k == "high" || k == "medium") { out = ThinkEffort::High; return true; }
+    if (k == "xhigh" || k == "max" || k == "ultra") { out = ThinkEffort::XHigh; return true; }
+    return false;
+}
 
 struct ChatTemplateOptions {
     bool add_generation_prompt = true;
@@ -145,7 +179,9 @@ private:
     // disabled so chat markup typed by a user can never become a control token.
     struct ChatSpan {
         std::string text;
-        bool scaffold;
+        bool scaffold = false;
+        int32_t direct_token = -1;
+        int direct_count = 0;
     };
     void build_chat_spans(const std::string& model_family, const std::vector<ChatMessage>& messages,
                           const ChatTemplateOptions& opt, std::vector<ChatSpan>& spans) const;

@@ -43,7 +43,7 @@ inline void print_update_banner_if_newer(const std::string& current_ver, const s
         "  [xe-serve] Update available: v%s -> %s\n"
         "  Upgrade:  git pull && ./install.sh\n"
         "  Release:  https://github.com/SergiioB/xe-serve/releases/tag/%s\n"
-        "  (Disable with --no-update-check or XE_NO_UPDATE_CHECK=1)\n"
+        "  (Disable with --no-update-check, XE_SERVE_NO_UPDATE_CHECK=1, or DO_NOT_TRACK=1)\n"
         "======================================================================\n\n",
         current_ver.c_str(), tag.c_str(), tag.c_str());
 }
@@ -62,12 +62,27 @@ inline std::string update_cache_path() {
     return base + "/latest_version";
 }
 
+inline bool env_truthy(const char* name) {
+    const char* v = std::getenv(name);
+    if (!v || v[0] == '\0') return false;
+    if (std::strcmp(v, "0") == 0) return false;
+    if (std::strcmp(v, "false") == 0 || std::strcmp(v, "FALSE") == 0 || std::strcmp(v, "False") == 0) return false;
+    return true;
+}
+
+inline bool update_check_opted_out() {
+    return env_truthy("XE_NO_UPDATE_CHECK") ||
+           env_truthy("XE_SERVE_NO_UPDATE_CHECK") ||
+           env_truthy("DO_NOT_TRACK") ||
+           env_truthy("CI");
+}
+
 // Non-blocking, 24h-cached GitHub release version check.
 // - Never blocks startup on network I/O; never fails offline.
-// - Silenced automatically when XE_NO_UPDATE_CHECK=1 or disabled via --no-update-check.
+// - Silenced automatically when DO_NOT_TRACK=1, CI is set, XE_SERVE_NO_UPDATE_CHECK=1,
+//   XE_NO_UPDATE_CHECK=1, or --no-update-check is passed.
 inline void check_for_updates_async(const std::string& current_ver, bool enabled) {
-    if (!enabled) return;
-    if (const char* no = std::getenv("XE_NO_UPDATE_CHECK"); no && no[0] != '\0' && no[0] != '0') return;
+    if (!enabled || update_check_opted_out()) return;
 
     const std::string cache_file = update_cache_path();
     const std::time_t now = std::time(nullptr);

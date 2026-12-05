@@ -29,6 +29,12 @@ TARGETS = [
     ("qwen3_dflash2", "qwen3_dflash2.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      11, True, None),
+    ("qwen4_loop", "qwen4_loop.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
+     6, True, None),
+    ("qwen4_vision", "qwen4_vision.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
+     8, True, None),
     ("qwen4_dflash2", "qwen4_dflash2.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      19, True, None),
@@ -90,6 +96,17 @@ TARGETS = [
      48, False, (
          "qwen4_moe_x4_", "qwen4_moe_x3_", "qwen4_moe_xebit3_", "qwen4_fwht128_", "qwen4_x4_dec_prerot_",
          "qwen4_moe_group_",
+     )),
+    # W8A16 INT8 tiers (XeBit4.9 / 5.5 / 6.2 / 8.3): one source, two GRF budgets. The prefill GEMMs are
+    # dispatched from the 256-GRF build, the M-invariant decode kernels from the 128-GRF build.
+    ("qwen4_i8_tiers", "qwen4_i8_tiers.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread -ze-opt-large-register-file",
+     8, True, None),
+    ("qwen4_i8_tiers_decode128", "qwen4_i8_tiers.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
+     8, False, (
+         "qwen4_i8_g128_decode", "qwen4_i8_row_decode", "qwen4_i8_moe_decode", "qwen4_i8_silu_mul_had128",
+         "qwen4_i8_lm_head_row_w8a16",
      )),
 ]
 

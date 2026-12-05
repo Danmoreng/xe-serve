@@ -664,10 +664,12 @@ void Qwen4DFlash2Drafter::alloc_scratch() {
 }
 
 void Qwen4DFlash2Drafter::capture_kv_snapshot(std::vector<std::vector<uint8_t>>& k_out,
-                                              std::vector<std::vector<uint8_t>>& v_out) {
+                                              std::vector<std::vector<uint8_t>>& v_out,
+                                              int valid_tokens) {
     l0_.drain_deferred();
     l0_.sync();
-    const size_t kv_bytes = (size_t)ring_cap_ * (size_t)cfg_.num_kv_heads * (size_t)cfg_.head_dim * 2ULL;
+    const int n_pos = (valid_tokens >= 0) ? std::min(valid_tokens, ring_cap_) : ring_cap_;
+    const size_t kv_bytes = (size_t)n_pos * (size_t)cfg_.num_kv_heads * (size_t)cfg_.head_dim * 2ULL;
     k_out.resize(layers_.size());
     v_out.resize(layers_.size());
     for (size_t l = 0; l < layers_.size(); ++l) {

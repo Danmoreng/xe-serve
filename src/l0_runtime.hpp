@@ -36,6 +36,7 @@ public:
     bool force_spirv_ = false;
     mutable bool spirv_notified_ = false;
     uint64_t total_vram_bytes_ = 0;
+    bool vram_capped_ = false;
     uint64_t max_alloc_bytes_ = 0;
     uint64_t alloc_device_bytes_ = 0;
 
@@ -68,7 +69,15 @@ public:
     void ts_begin();
     void ts_dump(const char* tag, double wall_ms);
 
+    struct GpuDeviceInfo {
+        std::string name;
+        uint64_t vram_bytes = 0;
+        uint32_t device_id = 0;
+        std::string arch_tag;
+    };
+
     static void list_devices();
+    static std::vector<GpuDeviceInfo> probe_devices();
     static int device_count();
     static bool can_access_peer(const L0Runtime& a, const L0Runtime& b);
     explicit L0Runtime(int device_idx = 0, ze_context_handle_t shared_ctx = nullptr);

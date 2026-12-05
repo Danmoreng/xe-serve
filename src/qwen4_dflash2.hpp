@@ -65,7 +65,8 @@ public:
 
     void reset_state();
     void capture_kv_snapshot(std::vector<std::vector<uint8_t>>& k_out,
-                             std::vector<std::vector<uint8_t>>& v_out);
+                             std::vector<std::vector<uint8_t>>& v_out,
+                             int valid_tokens = -1);
     void restore_kv_snapshot(const std::vector<std::vector<uint8_t>>& k_in,
                              const std::vector<std::vector<uint8_t>>& v_in);
     // Compact head only: put the ids of a new prompt into the context ring (a no-op for the other heads).

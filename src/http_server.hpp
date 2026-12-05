@@ -1,14 +1,24 @@
 #pragma once
 #include "sampler.hpp"
 #include "tokenizer.hpp"
+#include "version.hpp"
 
 #include <cstdint>
 #include <functional>
 #include <string>
 #include <vector>
 
+struct RequestImage {
+    std::vector<uint8_t> bytes;
+    int grid_h = 0;
+    int grid_w = 0;
+    int num_tokens = 0;
+    uint64_t content_hash = 0;
+};
+
 struct GenerateRequest {
     std::vector<int32_t> prompt_ids;
+    std::vector<RequestImage> images;
     int max_tokens = 512;
     xe2::SamplingParams sampling;
     std::vector<std::string> stop_strings;
@@ -16,6 +26,10 @@ struct GenerateRequest {
     // Polled by backends on their owning thread between prefill chunks / queue waits: true means the
     // client is gone or the server is stopping, so the slot can be released before the first token.
     std::function<bool()> abort_probe;
+    // Chat requests only: token length of the leading system / developer block (system prompt + tool
+    // definitions). The engine ends a prefill chunk there so requests sharing the block restore the
+    // Tier-2 prefix-cache state at that boundary; 0 = none (raw completions, CLI prompts).
+    int system_prefix_tokens = 0;
 };
 
 struct GenerateStats {
@@ -45,8 +59,26 @@ struct HttpServerConfig {
     double vram_gib = 0.0;
     int max_seq = 4096;
     int max_concurrent = 1;
+    size_t max_body_bytes = 64ULL * 1024ULL * 1024ULL; // --max-body-mb (default 64 MiB for Vision & 256K+ prompts)
     xe2::SamplingParams default_sampling;
     bool default_thinking = true;
+    ThinkEffort default_reasoning_effort = ThinkEffort::High;
+    // Optional shared secret for /v1/* (Authorization: Bearer <key> or x-api-key: <key>).
+    // Empty = no authentication. /health stays open so liveness probes need no secret.
+    std::string api_key;
+    // Exit the serve loop after this many seconds with no requests in flight (0 = never).
+    double idle_exit_seconds = 0.0;
+    // True when the backend restores prompt prefixes (reported via GenerateStats::cached_tokens).
+    bool prefix_cache = false;
+    bool vision = false;
+    int vision_vram_mib = 0;
+    // CPU-only image header + smart_resize probe (validates image and computes exact merged token count
+    // before touching the GPU, so /v1/messages/count_tokens and 400 validation need no GPU lock).
+    using VisionProbeFn = std::function<bool(const uint8_t* bytes, size_t len,
+                                             int& out_grid_h, int& out_grid_w, int& out_num_tokens,
+                                             std::string& err)>;
+    VisionProbeFn vision_probe;
+    std::string version = XE_SERVE_VERSION;
 };
 
 int run_openai_http_server(

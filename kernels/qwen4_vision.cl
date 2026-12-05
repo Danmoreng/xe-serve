@@ -1,0 +1,490 @@
+#pragma OPENCL FP_CONTRACT OFF
+// Native Qwen4 Vision (27L ViT + 2x2 Merger) & Interleaved 3D M-RoPE OpenCL Kernels
+// Target: Intel Arc Pro B50/B60 (bmg_g21), B65/B70 (bmg_g31), portable SPIR-V
+
+inline float bf16_to_f32(ushort b) {
+    return as_float(((uint)b) << 16);
+}
+inline ushort f32_to_bf16(float f) {
+    uint u = as_uint(f);
+    uint lsb = (u >> 16) & 1u;
+    return (ushort)((u + 0x7FFFu + lsb) >> 16);
+}
+inline float vis_gelu_tanh(float x) {
+    float inner = 0.7978845608028654f * x * fma(0.044715f * x, x, 1.0f);
+    return 0.5f * x * (1.0f + tanh(inner));
+}
+inline float vis_gelu_exact(float x) {
+    return 0.5f * x * (1.0f + erf(x * 0.7071067811865475f));
+}
+
+// 1. Bilinear 48x48 learned pos_embed interpolation + in-place add into hidden [N, D]
+//    Patches are in 2x2 spatial-merge block-major order: (bh, bw, mh, mw).
+//    Matches Qwen3_5VisionModel (mode="bilinear", align_corners=True, padding="border").
+//    Grid: (ceil(D / 128), N, 1), Local: (128, 1, 1)
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void vis_pos_embed_add_bf16(
+    global ushort*       restrict hidden,    // [N, D] BF16 (in-place += pos_embed)
+    global const ushort* restrict pos_table, // [side*side, D] BF16
+    const int N,
+    const int D,
+    const int grid_h,
+    const int grid_w,
+    const int side
+) {
+    int d = (int)get_global_id(0);
+    int p = (int)get_group_id(1);
+    if (d >= D || p >= N) return;
+
+    int blocks_w = grid_w >> 1;
+    int mw = p & 1;
+    int mh = (p >> 1) & 1;
+    int blk = p >> 2;
+    int bw = blk % blocks_w;
+    int bh = blk / blocks_w;
+    int row = (bh << 1) + mh;
+    int col = (bw << 1) + mw;
+
+    float src_h = (grid_h > 1) ? ((float)row * (float)(side - 1) / (float)(grid_h - 1)) : 0.0f;
+    float src_w = (grid_w > 1) ? ((float)col * (float)(side - 1) / (float)(grid_w - 1)) : 0.0f;
+    float fh = floor(src_h);
+    float fw = floor(src_w);
+    float dh = src_h - fh;
+    float dw = src_w - fw;
+
+    int h0 = clamp((int)fh, 0, side - 1);
+    int h1 = clamp(h0 + 1,  0, side - 1);
+    int w0 = clamp((int)fw, 0, side - 1);
+    int w1 = clamp(w0 + 1,  0, side - 1);
+
+    float wh0 = 1.0f - dh, wh1 = dh;
+    float ww0 = 1.0f - dw, ww1 = dw;
+
+    float v00 = bf16_to_f32(pos_table[(long)(h0 * side + w0) * D + d]);
+    float v01 = bf16_to_f32(pos_table[(long)(h0 * side + w1) * D + d]);
+    float v10 = bf16_to_f32(pos_table[(long)(h1 * side + w0) * D + d]);
+    float v11 = bf16_to_f32(pos_table[(long)(h1 * side + w1) * D + d]);
+
+    float pe = fma(wh0 * ww0, v00, fma(wh0 * ww1, v01, fma(wh1 * ww0, v10, (wh1 * ww1) * v11)));
+    // Match PyTorch: pos_embeds.to(hidden_states.dtype) before adding
+    float pe_bf = bf16_to_f32(f32_to_bf16(pe));
+    long off = (long)p * D + d;
+    hidden[off] = f32_to_bf16(bf16_to_f32(hidden[off]) + pe_bf);
+}
+
+// 2. Standard LayerNorm with weight + bias (eps=1e-6), FP32 two-pass mean & variance
+//    Grid: (N, 1, 1), Local: (256, 1, 1)
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void vis_layernorm_bf16(
+    global const ushort* restrict x,    // [N, D] BF16
+    global const ushort* restrict w,    // [D] BF16
+    global const ushort* restrict b,    // [D] BF16
+    global ushort*       restrict out,  // [N, D] BF16
+    const int D,
+    const float eps
+) {
+    int row  = (int)get_group_id(0);
+    int lid  = (int)get_local_id(0);
+    int sg   = lid >> 4;
+    int lane = lid & 15;
+    local float sg_buf[16];
+
+    global const ushort* xr = x + (long)row * D;
+    global ushort*       yr = out + (long)row * D;
+
+    float sum = 0.0f;
+    for (int i = lid; i < D; i += 256) {
+        sum += bf16_to_f32(xr[i]);
+    }
+    sum = sub_group_reduce_add(sum);
+    if (lane == 0) sg_buf[sg] = sum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg == 0) {
+        float t = sub_group_reduce_add(sg_buf[lane]);
+        if (lane == 0) sg_buf[0] = t / (float)D;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float mean = sg_buf[0];
+
+    float var_sum = 0.0f;
+    for (int i = lid; i < D; i += 256) {
+        float d = bf16_to_f32(xr[i]) - mean;
+        var_sum = fma(d, d, var_sum);
+    }
+    var_sum = sub_group_reduce_add(var_sum);
+    if (lane == 0) sg_buf[sg] = var_sum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg == 0) {
+        float t = sub_group_reduce_add(sg_buf[lane]);
+        if (lane == 0) sg_buf[0] = rsqrt(t / (float)D + eps);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float inv_std = sg_buf[0];
+
+    for (int i = lid; i < D; i += 256) {
+        float norm = (bf16_to_f32(xr[i]) - mean) * inv_std;
+        float val  = fma(norm, bf16_to_f32(w[i]), bf16_to_f32(b[i]));
+        yr[i] = f32_to_bf16(val);
+    }
+}
+
+// 3. Bank-Conflict-Free 64x64 XMX BF16 DPAS GEMM + Bias (supports ANY K % 8 == 0, incl. K=4304!)
+//    Y[M, N] = A[M, K] @ W[N, K]^T + bias[N]
+//    Grid: (ceil(N / 64), ceil(M / 64), 1), Local: (128, 1, 1)
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void vis_gemm_bf16_bias(
+    global const ushort* restrict A,    // [M, K] BF16
+    global const ushort* restrict W,    // [N, K] BF16
+    global const ushort* restrict bias, // [N] BF16
+    global ushort*       restrict Y,    // [M, N] BF16
+    const int M,
+    const int N,
+    const int K
+) {
+    int n_wg = (int)get_group_id(0) * 64;
+    int m_wg = (int)get_group_id(1) * 64;
+    int lid  = (int)get_local_id(0); // 0..127
+    int sg   = lid >> 4;             // 0..7
+    int lane = lid & 15;             // 0..15
+    int sg_m = sg >> 2;              // 0..1 (32 rows each)
+    int sg_n = sg & 3;               // 0..3 (16 cols each)
+
+    local ushort A_slm[64][32];
+    local uint   W_slm_t[16][65];
+
+    float8 c0 = (float8)(0.0f), c1 = (float8)(0.0f), c2 = (float8)(0.0f), c3 = (float8)(0.0f);
+
+    int l_row0 = lid >> 2; // 0..31
+    int l_vec  = lid & 3;  // 0..3 (each uint4 = 8 BF16)
+    int rm0 = sg_m * 32;
+    int rn  = sg_n * 16 + lane;
+
+    for (int k0 = 0; k0 < K; k0 += 32) {
+        int in_k = (k0 + l_vec * 8) < K;
+        #pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            int r = l_row0 + p * 32;
+            int gm = m_wg + r;
+            uint4 av = (gm < M && in_k) ? ((global const uint4*)(A + (long)gm * K + k0))[l_vec] : (uint4)(0u);
+            ((local uint4*)&A_slm[r][0])[l_vec] = av;
+
+            int gn = n_wg + r;
+            uint4 wv = (gn < N && in_k) ? ((global const uint4*)(W + (long)gn * K + k0))[l_vec] : (uint4)(0u);
+            int kp0 = l_vec * 4;
+            W_slm_t[kp0 + 0][r] = wv.x;
+            W_slm_t[kp0 + 1][r] = wv.y;
+            W_slm_t[kp0 + 2][r] = wv.z;
+            W_slm_t[kp0 + 3][r] = wv.w;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        #pragma unroll
+        for (int kh = 0; kh < 2; ++kh) {
+            int kk = kh * 16;
+            int kp = kh * 8;
+            int8 b_w = (int8)(
+                as_int(W_slm_t[kp + 0][rn]), as_int(W_slm_t[kp + 1][rn]),
+                as_int(W_slm_t[kp + 2][rn]), as_int(W_slm_t[kp + 3][rn]),
+                as_int(W_slm_t[kp + 4][rn]), as_int(W_slm_t[kp + 5][rn]),
+                as_int(W_slm_t[kp + 6][rn]), as_int(W_slm_t[kp + 7][rn])
+            );
+            short8 a0 = (short8)(
+                (short)A_slm[rm0 +  0][kk + lane], (short)A_slm[rm0 +  1][kk + lane],
+                (short)A_slm[rm0 +  2][kk + lane], (short)A_slm[rm0 +  3][kk + lane],
+                (short)A_slm[rm0 +  4][kk + lane], (short)A_slm[rm0 +  5][kk + lane],
+                (short)A_slm[rm0 +  6][kk + lane], (short)A_slm[rm0 +  7][kk + lane]
+            );
+            short8 a1 = (short8)(
+                (short)A_slm[rm0 +  8][kk + lane], (short)A_slm[rm0 +  9][kk + lane],
+                (short)A_slm[rm0 + 10][kk + lane], (short)A_slm[rm0 + 11][kk + lane],
+                (short)A_slm[rm0 + 12][kk + lane], (short)A_slm[rm0 + 13][kk + lane],
+                (short)A_slm[rm0 + 14][kk + lane], (short)A_slm[rm0 + 15][kk + lane]
+            );
+            short8 a2 = (short8)(
+                (short)A_slm[rm0 + 16][kk + lane], (short)A_slm[rm0 + 17][kk + lane],
+                (short)A_slm[rm0 + 18][kk + lane], (short)A_slm[rm0 + 19][kk + lane],
+                (short)A_slm[rm0 + 20][kk + lane], (short)A_slm[rm0 + 21][kk + lane],
+                (short)A_slm[rm0 + 22][kk + lane], (short)A_slm[rm0 + 23][kk + lane]
+            );
+            short8 a3 = (short8)(
+                (short)A_slm[rm0 + 24][kk + lane], (short)A_slm[rm0 + 25][kk + lane],
+                (short)A_slm[rm0 + 26][kk + lane], (short)A_slm[rm0 + 27][kk + lane],
+                (short)A_slm[rm0 + 28][kk + lane], (short)A_slm[rm0 + 29][kk + lane],
+                (short)A_slm[rm0 + 30][kk + lane], (short)A_slm[rm0 + 31][kk + lane]
+            );
+            c0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, b_w, c0);
+            c1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, b_w, c1);
+            c2 = intel_sub_group_bf16_bf16_matrix_mad_k16(a2, b_w, c2);
+            c3 = intel_sub_group_bf16_bf16_matrix_mad_k16(a3, b_w, c3);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    int col = n_wg + rn;
+    if (col < N) {
+        float bv = bf16_to_f32(bias[col]);
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (m_wg + rm0 +      r < M) Y[(long)(m_wg + rm0 +      r) * N + col] = f32_to_bf16(c0[r] + bv);
+            if (m_wg + rm0 +  8 + r < M) Y[(long)(m_wg + rm0 +  8 + r) * N + col] = f32_to_bf16(c1[r] + bv);
+            if (m_wg + rm0 + 16 + r < M) Y[(long)(m_wg + rm0 + 16 + r) * N + col] = f32_to_bf16(c2[r] + bv);
+            if (m_wg + rm0 + 24 + r < M) Y[(long)(m_wg + rm0 + 24 + r) * N + col] = f32_to_bf16(c3[r] + bv);
+        }
+    }
+}
+
+// 4. Elementwise activation or residual add on BF16 tensor of length total_elems:
+//    mode 0: x[i] = gelu_pytorch_tanh(x[i])
+//    mode 1: x[i] = gelu_exact(x[i])
+//    mode 2: x[i] = x[i] + aux[i]
+//    Grid: (ceil(total_elems / 256), 1, 1), Local: (256, 1, 1)
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void vis_act_or_add_bf16(
+    global ushort*       restrict x,
+    global const ushort* restrict aux,
+    const int total_elems,
+    const int mode
+) {
+    int i = (int)get_global_id(0);
+    if (i >= total_elems) return;
+    float v = bf16_to_f32(x[i]);
+    if (mode == 0) {
+        v = vis_gelu_tanh(v);
+    } else if (mode == 1) {
+        v = vis_gelu_exact(v);
+    } else {
+        v += bf16_to_f32(aux[i]);
+    }
+    x[i] = f32_to_bf16(v);
+}
+
+// 5. Axial 2D RoPE on Q and K + split QKV [N, 3, 16, 72] -> head-major Q, K, V [16, N, 72]
+//    Grid: (16, N, 1), Local: (64, 1, 1) (lanes 0..35 active: pair (lid, lid+36))
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void vis_rope_2d_bf16(
+    global const ushort* restrict qkv,      // [N, 3, 16, 72] BF16
+    global const float*  restrict inv_freq, // [18] FP32 (1 / 10000^(2j/36))
+    global ushort*       restrict q_out,    // [16, N, 72] BF16
+    global ushort*       restrict k_out,    // [16, N, 72] BF16
+    global ushort*       restrict v_out,    // [16, N, 72] BF16
+    const int N,
+    const int grid_h,
+    const int grid_w
+) {
+    int h   = (int)get_group_id(0); // 0..15
+    int p   = (int)get_group_id(1); // 0..N-1
+    int lid = (int)get_local_id(0); // 0..63
+    if (lid >= 36 || p >= N) return;
+
+    int blocks_w = grid_w >> 1;
+    int mw  = p & 1;
+    int mh  = (p >> 1) & 1;
+    int blk = p >> 2;
+    int bw  = blk % blocks_w;
+    int bh  = blk / blocks_w;
+    int row = (bh << 1) + mh;
+    int col = (bw << 1) + mw;
+
+    int pos = (lid < 18) ? row : col;
+    int fi  = (lid < 18) ? lid : (lid - 18);
+    float angle = (float)pos * inv_freq[fi];
+    float cs = cos(angle);
+    float sn = sin(angle);
+
+    long qkv_base = (long)p * 3456;
+    global const ushort* qs = qkv + qkv_base + (long)(0 * 16 + h) * 72;
+    global const ushort* ks = qkv + qkv_base + (long)(1 * 16 + h) * 72;
+    global const ushort* vs = qkv + qkv_base + (long)(2 * 16 + h) * 72;
+
+    float q0 = bf16_to_f32(qs[lid]);
+    float q1 = bf16_to_f32(qs[lid + 36]);
+    float k0 = bf16_to_f32(ks[lid]);
+    float k1 = bf16_to_f32(ks[lid + 36]);
+
+    long dst_off = ((long)h * N + p) * 72;
+    q_out[dst_off + lid]      = f32_to_bf16(fma(q0, cs, -q1 * sn));
+    q_out[dst_off + lid + 36] = f32_to_bf16(fma(q1, cs,  q0 * sn));
+    k_out[dst_off + lid]      = f32_to_bf16(fma(k0, cs, -k1 * sn));
+    k_out[dst_off + lid + 36] = f32_to_bf16(fma(k1, cs,  k0 * sn));
+    v_out[dst_off + lid]      = vs[lid];
+    v_out[dst_off + lid + 36] = vs[lid + 36];
+}
+
+// 6. Full Bidirectional ViT Attention (FlashAttention-style online softmax, head_dim=72, O(N) memory!)
+//    Inputs Q, K, V: [16, N, 72] BF16 -> Output attn_out: [N, 1152] BF16 ([N, 16, 72])
+//    8 subgroups (128 threads) process 8 query tokens in parallel, tiling 16 K/V rows in SLM.
+//    Grid: (ceil(N / 8), 16, 1), Local: (128, 1, 1)
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void vis_sdpa_bf16(
+    global const ushort* restrict Q,        // [16, N, 72] BF16
+    global const ushort* restrict K,        // [16, N, 72] BF16
+    global const ushort* restrict V,        // [16, N, 72] BF16
+    global ushort*       restrict attn_out, // [N, 1152] BF16
+    const int N,
+    const float scale
+) {
+    int q_base = (int)get_group_id(0) * 8;
+    int h      = (int)get_group_id(1);
+    int lid    = (int)get_local_id(0); // 0..127
+    int sg     = lid >> 4;             // 0..7 -> query offset within block
+    int lane   = lid & 15;             // 0..15 -> covers dims lane + 16*r (r=0..4, < 72)
+    int q_idx  = q_base + sg;
+
+    local ushort k_slm[16 * 72]; // 2.3 KiB
+    local ushort v_slm[16 * 72]; // 2.3 KiB
+
+    global const ushort* q_head = Q + (long)h * N * 72;
+    global const ushort* k_head = K + (long)h * N * 72;
+    global const ushort* v_head = V + (long)h * N * 72;
+
+    float q0 = 0.0f, q1 = 0.0f, q2 = 0.0f, q3 = 0.0f, q4 = 0.0f;
+    if (q_idx < N) {
+        global const ushort* qr = q_head + (long)q_idx * 72;
+        q0 = bf16_to_f32(qr[lane +  0]) * scale;
+        q1 = bf16_to_f32(qr[lane + 16]) * scale;
+        q2 = bf16_to_f32(qr[lane + 32]) * scale;
+        q3 = bf16_to_f32(qr[lane + 48]) * scale;
+        if (lane < 8) q4 = bf16_to_f32(qr[lane + 64]) * scale;
+    }
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f;
+    float m_i = -1.0e30f;
+    float l_i = 0.0f;
+
+    for (int k0 = 0; k0 < N; k0 += 16) {
+        int tile_len = min(16, N - k0);
+        int total_el = tile_len * 72;
+        for (int idx = lid; idx < total_el; idx += 128) {
+            int tr = idx / 72;
+            int td = idx - tr * 72;
+            long goff = (long)(k0 + tr) * 72 + td;
+            k_slm[idx] = k_head[goff];
+            v_slm[idx] = v_head[goff];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        if (q_idx < N) {
+            for (int t = 0; t < tile_len; ++t) {
+                int off = t * 72;
+                float dot = fma(q0, bf16_to_f32(k_slm[off + lane +  0]),
+                            fma(q1, bf16_to_f32(k_slm[off + lane + 16]),
+                            fma(q2, bf16_to_f32(k_slm[off + lane + 32]),
+                                q3 * bf16_to_f32(k_slm[off + lane + 48]))));
+                if (lane < 8) dot = fma(q4, bf16_to_f32(k_slm[off + lane + 64]), dot);
+                float score = sub_group_reduce_add(dot);
+
+                float m_new = fmax(m_i, score);
+                float alpha = exp(m_i - m_new);
+                float p     = exp(score - m_new);
+                l_i = fma(l_i, alpha, p);
+                a0  = fma(a0, alpha, p * bf16_to_f32(v_slm[off + lane +  0]));
+                a1  = fma(a1, alpha, p * bf16_to_f32(v_slm[off + lane + 16]));
+                a2  = fma(a2, alpha, p * bf16_to_f32(v_slm[off + lane + 32]));
+                a3  = fma(a3, alpha, p * bf16_to_f32(v_slm[off + lane + 48]));
+                if (lane < 8) a4 = fma(a4, alpha, p * bf16_to_f32(v_slm[off + lane + 64]));
+                m_i = m_new;
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    if (q_idx < N) {
+        float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+        global ushort* dst = attn_out + (long)q_idx * 1152 + (long)h * 72;
+        dst[lane +  0] = f32_to_bf16(a0 * inv_l);
+        dst[lane + 16] = f32_to_bf16(a1 * inv_l);
+        dst[lane + 32] = f32_to_bf16(a2 * inv_l);
+        dst[lane + 48] = f32_to_bf16(a3 * inv_l);
+        if (lane < 8) dst[lane + 64] = f32_to_bf16(a4 * inv_l);
+    }
+}
+
+// 7. Qwen4 QSA FullAttn QKV+Gate split + (1+w) QK-RMSNorm + Interleaved 3D M-RoPE [11, 11, 10] + KV Store
+//    kv_positions[m]: sequence slot index (0..max_seq-1) for k_cache / v_cache
+//    mrope_pos[m*3 + {0,1,2}]: (pos_t, pos_h, pos_w) for interleaved M-RoPE on rotary pairs 0..31!
+//    Grid: (Hq + Hkv, M, 1), Local: (128, 1, 1)
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void qwen4_qkv_gate_norm_mrope_store_bf16(
+    global const ushort* restrict qkv_gate_in, // [M, Hq*512 + 2*Hkv*256]
+    global const int*    restrict kv_positions,// [M] KV cache slot index
+    global const int*    restrict mrope_pos,   // [M * 3] (T, H, W) positions
+    global const float*  restrict inv_freq,    // [32]
+    global const ushort* restrict q_norm_w,    // [256] (1+w)
+    global const ushort* restrict k_norm_w,    // [256] (1+w)
+    global ushort*       restrict q_out,       // [M, Hq, 256]
+    global ushort*       restrict gate_out,    // [M, Hq, 256]
+    global ushort*       restrict k_cache,     // [max_seq, Hkv, 256]
+    global ushort*       restrict v_cache,     // [max_seq, Hkv, 256]
+    const int Hq,
+    const int Hkv,
+    const float eps
+) {
+    int h    = (int)get_group_id(0);
+    int m    = (int)get_group_id(1);
+    int lid  = (int)get_local_id(0); // 0..127
+    int sg   = lid >> 4;
+    int lane = lid & 15;
+    local float sg_sq[8];
+
+    int kv_pos = kv_positions[m];
+    long row_stride = (long)Hq * 512 + (long)2 * Hkv * 256;
+    global const ushort* row = qkv_gate_in + (long)m * row_stride;
+
+    int is_q = (h < Hq);
+    int hk   = h - Hq;
+    global const ushort* src = is_q ? (row + (long)h * 512)
+                                    : (row + (long)Hq * 512 + (long)hk * 256);
+
+    int idx0 = (lid < 32) ? lid : (64 + (lid - 32) * 2);
+    int idx1 = (lid < 32) ? (lid + 32) : (idx0 + 1);
+
+    float x0 = bf16_to_f32(src[idx0]);
+    float x1 = bf16_to_f32(src[idx1]);
+
+    float sq = sub_group_reduce_add(fma(x0, x0, x1 * x1));
+    if (lane == 0) sg_sq[sg] = sq;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg == 0) {
+        float t = (lane < 8) ? sg_sq[lane] : 0.0f;
+        t = sub_group_reduce_add(t);
+        if (lane == 0) sg_sq[0] = rsqrt(t / 256.0f + eps);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float inv_r = sg_sq[0];
+
+    global const ushort* nw = is_q ? q_norm_w : k_norm_w;
+    x0 = bf16_to_f32(f32_to_bf16(x0 * inv_r * (1.0f + bf16_to_f32(nw[idx0]))));
+    x1 = bf16_to_f32(f32_to_bf16(x1 * inv_r * (1.0f + bf16_to_f32(nw[idx1]))));
+
+    float y0 = x0, y1 = x1;
+    if (lid < 32) {
+        // Interleaved M-RoPE [11, 11, 10] across 32 pairs:
+        // lid % 3 == 0 -> T (11 pairs: 0,3,...,30)
+        // lid % 3 == 1 -> H (11 pairs: 1,4,...,31)
+        // lid % 3 == 2 -> W (10 pairs: 2,5,...,29)
+        int dim_idx  = lid % 3;
+        int rope_pos = mrope_pos[m * 3 + dim_idx];
+        float angle  = (float)rope_pos * inv_freq[lid];
+        float cs     = cos(angle);
+        float sn     = sin(angle);
+        y0 = fma(x0, cs, -x1 * sn);
+        y1 = fma(x1, cs,  x0 * sn);
+    }
+
+    if (is_q) {
+        global ushort* qd = q_out + ((long)m * Hq + h) * 256;
+        qd[idx0] = f32_to_bf16(y0);
+        qd[idx1] = f32_to_bf16(y1);
+        global const ushort* gs = row + (long)h * 512 + 256;
+        global ushort* gd = gate_out + ((long)m * Hq + h) * 256;
+        gd[idx0] = gs[idx0];
+        gd[idx1] = gs[idx1];
+    } else {
+        long kv_off = ((long)kv_pos * Hkv + hk) * 256;
+        k_cache[kv_off + idx0] = f32_to_bf16(y0);
+        k_cache[kv_off + idx1] = f32_to_bf16(y1);
+        global const ushort* vs = row + (long)Hq * 512 + (long)(Hkv + hk) * 256;
+        v_cache[kv_off + idx0] = vs[idx0];
+        v_cache[kv_off + idx1] = vs[idx1];
+    }
+}

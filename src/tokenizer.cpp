@@ -1050,8 +1050,34 @@ void Tokenizer::build_chat_spans(const std::string& model_family, const std::vec
     const bool add_gen = opt.add_generation_prompt;
     spans.clear();
     // sp(): template-owned text, control tokens allowed. dt(): request text, control tokens disabled.
-    auto sp = [&](std::string s) { if (!s.empty()) spans.push_back({std::move(s), true}); };
-    auto dt = [&](const std::string& s) { if (!s.empty()) spans.push_back({s, false}); };
+    auto sp = [&](std::string s) { if (!s.empty()) spans.push_back({std::move(s), true, -1, 0}); };
+    auto dt = [&](const std::string& s) { if (!s.empty()) spans.push_back({s, false, -1, 0}); };
+    auto emit_qwen4_content = [&](const ChatMessage& msg) {
+        if (msg.parts.empty()) {
+            dt(msg.content);
+            return;
+        }
+        const int32_t vs_id = token_to_id("<|vision_start|>");
+        const int32_t im_id = token_to_id("<|image_pad|>");
+        const int32_t ve_id = token_to_id("<|vision_end|>");
+        for (const auto& part : msg.parts) {
+            if (part.kind == ChatContentPart::Kind::Text) {
+                dt(part.text);
+            } else if (part.kind == ChatContentPart::Kind::Image) {
+                if (vs_id >= 0 && im_id >= 0 && ve_id >= 0) {
+                    spans.push_back({"<|vision_start|>", true, vs_id, 1});
+                    if (part.num_image_tokens > 0) {
+                        spans.push_back({"<|image_pad|>", true, im_id, part.num_image_tokens});
+                    }
+                    spans.push_back({"<|vision_end|>", true, ve_id, 1});
+                } else {
+                    sp("<|vision_start|>");
+                    for (int k = 0; k < part.num_image_tokens; ++k) sp("<|image_pad|>");
+                    sp("<|vision_end|>");
+                }
+            }
+        }
+    };
 
     if (model_family == "inkling2_loop" || model_family == "inkling2") {
         for (const auto& m : messages) {
@@ -1210,7 +1236,7 @@ void Tokenizer::build_chat_spans(const std::string& model_family, const std::vec
             } else {
                 std::string role = (m.role == "developer") ? "system" : m.role;
                 sp("<|im_start|>" + role + "\n");
-                dt(m.content);
+                emit_qwen4_content(m);
             }
             sp("<|im_end|>\n");
         }
@@ -1462,7 +1488,13 @@ std::string Tokenizer::apply_chat_template(
     std::vector<ChatSpan> spans;
     build_chat_spans(model_family, messages, opt, spans);
     std::string out;
-    for (const auto& s : spans) out += s.text;
+    for (const auto& s : spans) {
+        if (s.direct_count > 1) {
+            for (int k = 0; k < s.direct_count; ++k) out += s.text;
+        } else {
+            out += s.text;
+        }
+    }
     return out;
 }
 
@@ -1488,6 +1520,10 @@ std::vector<int32_t> Tokenizer::encode_chat(
     build_chat_spans(model_family, messages, opt, spans);
     std::vector<int32_t> out;
     for (const auto& s : spans) {
+        if (s.direct_count > 0 && s.direct_token >= 0) {
+            out.insert(out.end(), (size_t)s.direct_count, s.direct_token);
+            continue;
+        }
         auto v = encode(s.text, /*add_bos=*/false, /*allow_special=*/s.scaffold);
         out.insert(out.end(), v.begin(), v.end());
     }

@@ -60,6 +60,46 @@ void L0Runtime::list_devices() {
     }
 }
 
+std::vector<L0Runtime::GpuDeviceInfo> L0Runtime::probe_devices() {
+    std::vector<GpuDeviceInfo> out;
+    if (zeInit(ZE_INIT_FLAG_GPU_ONLY) != ZE_RESULT_SUCCESS) return out;
+    uint32_t drv_count = 0;
+    if (zeDriverGet(&drv_count, nullptr) != ZE_RESULT_SUCCESS || drv_count == 0) return out;
+    std::vector<ze_driver_handle_t> drivers(drv_count);
+    if (zeDriverGet(&drv_count, drivers.data()) != ZE_RESULT_SUCCESS) return out;
+    for (auto drv : drivers) {
+        uint32_t dc = 0;
+        if (zeDeviceGet(drv, &dc, nullptr) != ZE_RESULT_SUCCESS || dc == 0) continue;
+        std::vector<ze_device_handle_t> devs(dc);
+        if (zeDeviceGet(drv, &dc, devs.data()) != ZE_RESULT_SUCCESS) continue;
+        for (auto dev : devs) {
+            ze_device_ip_version_ext_t ip_ext{};
+            ip_ext.stype = ZE_STRUCTURE_TYPE_DEVICE_IP_VERSION_EXT;
+            ze_device_properties_t props{};
+            props.stype = ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES;
+            props.pNext = &ip_ext;
+            if (zeDeviceGetProperties(dev, &props) != ZE_RESULT_SUCCESS) continue;
+            if (props.type != ZE_DEVICE_TYPE_GPU) continue;
+            uint32_t ip_major = (ip_ext.ipVersion >> 22) & 0x3FFu;
+            uint32_t ip_minor = (ip_ext.ipVersion >> 14) & 0xFFu;
+            std::string arch = "spirv-jit";
+            if ((ip_major == 20 && ip_minor == 1) || (props.deviceId & 0xFFF0u) == 0xE200u || (props.deviceId & 0xFFF0u) == 0xE210u) arch = "bmg_g21";
+            else if ((ip_major == 20 && ip_minor == 2) || (props.deviceId & 0xFFF0u) == 0xE220u) arch = "bmg_g31";
+            uint64_t vram = 0;
+            uint32_t mc = 0;
+            if (zeDeviceGetMemoryProperties(dev, &mc, nullptr) == ZE_RESULT_SUCCESS && mc > 0) {
+                std::vector<ze_device_memory_properties_t> mp(mc);
+                for (auto& m : mp) m.stype = ZE_STRUCTURE_TYPE_DEVICE_MEMORY_PROPERTIES;
+                if (zeDeviceGetMemoryProperties(dev, &mc, mp.data()) == ZE_RESULT_SUCCESS) {
+                    vram = mp[0].totalSize;
+                }
+            }
+            out.push_back(GpuDeviceInfo{props.name, vram, props.deviceId, arch});
+        }
+    }
+    return out;
+}
+
 int L0Runtime::device_count() {
     ze_result_t zr = zeInit(ZE_INIT_FLAG_GPU_ONLY);
     if (zr != ZE_RESULT_SUCCESS) return 0;
@@ -192,6 +232,18 @@ L0Runtime::L0Runtime(int device_idx, ze_context_handle_t shared_ctx) {
         for (auto& m : mp) m.stype = ZE_STRUCTURE_TYPE_DEVICE_MEMORY_PROPERTIES;
         zeDeviceGetMemoryProperties(device_, &mem_cnt, mp.data());
         total_vram_bytes_ = mp[0].totalSize;
+    }
+    if (const char* cap_env = std::getenv("XE_VRAM_CAP_GIB")) {
+        double cap_gib = std::atof(cap_env);
+        if (cap_gib > 0.0) {
+            uint64_t cap_bytes = (uint64_t)(cap_gib * 1073741824.0);
+            if (total_vram_bytes_ == 0 || cap_bytes < total_vram_bytes_) {
+                total_vram_bytes_ = cap_bytes;
+                vram_capped_ = true;
+                std::printf("[L0] Device %d: simulated VRAM cap active -> %.2f GiB (hard-enforced)\n",
+                            device_idx, total_vram_bytes_ / 1073741824.0);
+            }
+        }
     }
     std::printf("[L0] Device %d: %s (pci=0x%04x, ip=%u.%u.%u, arch=%s, VRAM=%.2f GiB)\n",
                 device_idx, device_name_.c_str(), device_id_,
@@ -409,6 +461,7 @@ void* L0Runtime::alloc_device_peer(size_t bytes, size_t align) {
 
 void* L0Runtime::alloc_device_impl(size_t bytes, size_t align, bool uncompressed) {
     if (bytes == 0) bytes = 64;
+    if (vram_capped_) check_vram_budget(bytes, "simulated --vram-cap");
     if (max_alloc_bytes_ > 0 && bytes > max_alloc_bytes_) {
         char buf[256];
         std::snprintf(buf, sizeof(buf),
