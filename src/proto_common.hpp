@@ -177,8 +177,9 @@ inline bool is_authorized_headers(const std::unordered_map<std::string, std::str
     auto it = headers.find("authorization");
     if (it != headers.end()) {
         const std::string v = trim_ascii(it->second);
-        if (v.size() > 7 && lower_ascii(v.substr(0, 7)) == "bearer ") {
-            if (constant_time_equal(trim_ascii(v.substr(7)), api_key)) return true;
+        if (v.size() > 7 && lower_ascii(v.substr(0, 6)) == "bearer" && (v[6] == ' ' || v[6] == '	')) {
+            const std::string tok = trim_ascii(v.substr(7));
+            if (!tok.empty() && constant_time_equal(tok, api_key)) return true;
         }
     }
     it = headers.find("x-api-key");

@@ -65,6 +65,8 @@ struct HttpServerConfig {
     ThinkEffort default_reasoning_effort = ThinkEffort::High;
     // Optional shared secret for /v1/* (Authorization: Bearer <key> or x-api-key: <key>).
     // Empty = no authentication. /health stays open so liveness probes need no secret.
+    // Empty = no authentication. Otherwise every route except GET /health, GET /v1/health and CORS
+    // preflight requires "Authorization: Bearer <api_key>" or "x-api-key: <api_key>" (--api-key / XE_API_KEY / XE_SERVE_API_KEY).
     std::string api_key;
     // Exit the serve loop after this many seconds with no requests in flight (0 = never).
     double idle_exit_seconds = 0.0;

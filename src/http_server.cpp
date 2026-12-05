@@ -92,6 +92,23 @@ void send_http_error(int fd, int status, const char* status_text, const std::str
     send_http_json(fd, status, status_text, body, cors_origin);
 }
 
+// 401 for a missing or wrong API key. One message for both cases: the response must not tell a
+// caller whether a key was close.
+void send_http_unauthorized(int fd, const std::string& cors_origin) {
+    const std::string body =
+        "{\"error\":{\"message\":\"Missing or invalid API key (expected 'Authorization: Bearer <key>')\","
+        "\"type\":\"authentication_error\",\"code\":\"invalid_api_key\"}}";
+    std::ostringstream oss;
+    oss << "HTTP/1.1 401 Unauthorized\r\n"
+        << "Content-Type: application/json; charset=utf-8\r\n"
+        << "Content-Length: " << body.size() << "\r\n"
+        << "WWW-Authenticate: Bearer\r\n"
+        << build_cors_headers(cors_origin)
+        << "Connection: close\r\n\r\n"
+        << body;
+    send_str(fd, oss.str());
+}
+
 bool send_sse_headers(int fd, const std::string& cors_origin) {
     std::string hdr =
         "HTTP/1.1 200 OK\r\n"
@@ -1521,15 +1538,16 @@ int run_openai_http_server(
               << " | model=" << cfg.model_id
               << " | family=" << cfg.model_family
               << " | max_seq=" << cfg.max_seq
-              << " | max_concurrent=" << cfg.max_concurrent << "\n"
+              << " | max_concurrent=" << cfg.max_concurrent
+              << " | auth=" << (cfg.api_key.empty() ? "none" : "api-key") << "\n"
               << "[http] Endpoints: GET /health, GET /v1/models, GET /v1/capabilities, POST /v1/chat/completions, "
                  "POST /v1/completions, POST /v1/messages, POST /v1/messages/count_tokens, POST /v1/responses\n"
               << std::flush;
     if (!cfg.api_key.empty()) {
-        std::cout << "[http] API key required on /v1/* (Authorization: Bearer <key> or x-api-key)\n" << std::flush;
+        std::cout << "[http] API key required on all routes except /health (Authorization: Bearer <key> or x-api-key)\n" << std::flush;
     } else if (!is_loopback_host(cfg.host)) {
-        std::cerr << "[http] WARNING: bound to non-loopback host " << cfg.host
-                  << " without an API key; anyone who can reach this port can use the model (set --api-key or XE_SERVE_API_KEY)\n";
+        std::cerr << "[WARNING] --host " << cfg.host << " without --api-key: anyone who can reach port "
+                  << cfg.port << " can use this server. Set --api-key <key>, XE_API_KEY, or XE_SERVE_API_KEY.\n";
     }
     if (cfg.idle_exit_seconds > 0) {
         std::cout << "[http] Idle exit after " << (long long)cfg.idle_exit_seconds << " s without requests\n" << std::flush;
@@ -1590,16 +1608,6 @@ int run_openai_http_server(
 
             const bool is_health = (req.path == "/health" || req.path == "/v1/health");
             if (is_health) guard.touch = false;
-            if (!cfg.api_key.empty() && !is_health && req.path.rfind("/v1/", 0) == 0 &&
-                !request_authorized(req, cfg.api_key)) {
-                if (req.path.rfind("/v1/messages", 0) == 0) {
-                    send_anthropic_error(cfd, 401, "invalid x-api-key", cfg.cors_origin);
-                } else {
-                    send_openai_error(cfd, 401, "Invalid API key", "invalid_request_error", "invalid_api_key", cfg.cors_origin);
-                }
-                return;
-            }
-
             if (req.method == "GET" && is_health) {
                 char vbuf[32];
                 std::snprintf(vbuf, sizeof(vbuf), "%.2f", cfg.vram_gib);
@@ -1611,6 +1619,18 @@ int run_openai_http_server(
                                    ",\"loop_depth\":" + std::to_string(cfg.loop_depth > 1 ? cfg.loop_depth : 1) +
                                    ",\"version\":" + json_escape(cfg.version) + "}";
                 send_http_json(cfd, 200, "OK", body, cfg.cors_origin);
+                return;
+            }
+
+            // Everything below is gated by --api-key when one is set: the health probe above stays
+            // open for container healthchecks, CORS preflight never carries credentials. Unknown
+            // paths are refused here too, so an unauthenticated caller cannot enumerate routes.
+            if (!cfg.api_key.empty() && !request_authorized(req, cfg.api_key)) {
+                if (req.path.rfind("/v1/messages", 0) == 0) {
+                    send_anthropic_error(cfd, 401, "invalid x-api-key", cfg.cors_origin);
+                } else {
+                    send_http_unauthorized(cfd, cfg.cors_origin);
+                }
                 return;
             }
 

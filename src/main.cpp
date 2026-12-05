@@ -3073,7 +3073,7 @@ static void print_usage() {
         "  xe-serve stop [--port 8000] [--all]\n"
         "  xe-serve addon list | path|install|remove <loop|dflash> [--model <dir>] [--depth 2|3]\n"
         "  xe-serve [serve] --model <dir> [--serve] [--host 127.0.0.1] [--port 8000] [--served-model-name <id>]\n"
-        "           [--api-key <key>] [--idle-exit <duration>] [--cors-origin <origin>]\n"
+        "           [--api-key <key>] (or XE_API_KEY / XE_SERVE_API_KEY) [--idle-exit <duration>] [--cors-origin <origin>]\n"
         "           [--loop [DIR] [--loop-depth 2|3]] (experimental third-party Looped-Qwen4 add-on: layers 12-27 run 2-3x/tok;\n"
         "                                             T=3 ~half tok/s & +16.5 KiB VRAM/tok; install: xe-serve addon install loop)\n"
         "           [--vision <file_or_dir> | --no-vision] [--image <path>] (Native Qwen4 Vision)\n"
@@ -3142,9 +3142,7 @@ static int run_main(int argc, char** argv) {
     std::string host = "127.0.0.1";
     std::string cors_origin;
     std::string api_key;
-    if (const char* env_key = std::getenv("XE_SERVE_API_KEY"); env_key && env_key[0] != '\0') {
-        api_key = env_key;
-    }
+    bool api_key_flag = false;
     double idle_exit_seconds = 0.0;
     bool explicit_kernels = false;
     int port = 8000;
@@ -3207,7 +3205,7 @@ static int run_main(int argc, char** argv) {
         else if (a == "--version" || a == "-V") { std::printf("xe-serve %s\n", XE_SERVE_VERSION); return 0; }
         else if (a == "--list-devices") { xe2::L0Runtime::list_devices(); return 0; }
         else if (a == "--cors-origin") cors_origin = next_val(a, i);
-        else if (a == "--api-key") api_key = next_val(a, i);
+        else if (a == "--api-key") { api_key = next_val(a, i); api_key_flag = true; }
         else if (a == "--idle-exit") {
             std::string derr;
             if (!xe2::proto::parse_duration_seconds(next_val(a, i), idle_exit_seconds, derr)) {
@@ -3308,6 +3306,35 @@ static int run_main(int argc, char** argv) {
     }
 
     if (device_idx < 0) throw std::runtime_error("--device must be >= 0");
+    // API key (--api-key wins over XE_API_KEY). Fail closed: a key that is set but empty or malformed
+    // must never start an unauthenticated server (e.g. XE_API_KEY=${UNSET_VAR} in a compose file).
+    if (api_key_flag && !serve_mode) {
+        std::fprintf(stderr, "Error: --api-key requires --serve / serve\n");
+        return 1;
+    }
+    if (serve_mode) {
+        const char* api_key_env = std::getenv("XE_API_KEY");
+        const char* legacy_env = std::getenv("XE_SERVE_API_KEY");
+        const char* env_src = nullptr;
+        const char* env_val = nullptr;
+        if (api_key_env != nullptr) { env_src = "XE_API_KEY"; env_val = api_key_env; }
+        else if (legacy_env != nullptr) { env_src = "XE_SERVE_API_KEY"; env_val = legacy_env; }
+        const bool api_key_set = api_key_flag || env_val != nullptr;
+        if (!api_key_flag && env_val != nullptr) api_key = env_val;
+        if (api_key_set) {
+            const char* src = api_key_flag ? "--api-key" : env_src;
+            if (api_key.empty()) {
+                std::fprintf(stderr, "Error: %s is set but empty (refusing to serve without authentication; unset it to disable)\n", src);
+                return 1;
+            }
+            for (unsigned char c : api_key) {
+                if (c <= 0x20 || c == 0x7f) {
+                    std::fprintf(stderr, "Error: %s must not contain whitespace or control characters\n", src);
+                    return 1;
+                }
+            }
+        }
+    }
     if (max_seq <= 0) throw std::runtime_error("--max-seq must be > 0");
     if (max_tokens <= 0) throw std::runtime_error("--max-tokens must be > 0");
     if (port <= 0 || port > 65535) throw std::runtime_error("--port must be in 1..65535");

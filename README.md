@@ -153,7 +153,7 @@ Prefer a desktop GUI, model downloader, and multi-engine manager? Use **[`b70-la
 | | `--host` / `--port` | Bind address (default `127.0.0.1:8000`) |
 | | `--max-concurrent <1..8>` | Concurrent request slots (`Qwen4`) |
 | | `--prefix-cache-mb <N>` / `--no-prefix-cache` | Dynamic Hybrid Prefix Cache host-RAM LRU cap (`auto` by default) |
-| | `--api-key <key>` | Require `Authorization: Bearer` / `x-api-key` on `/v1/*` (`XE_SERVE_API_KEY`) |
+| | `--api-key <key>` | Require `Authorization: Bearer` / `x-api-key` on all non-health routes (`XE_API_KEY` or `XE_SERVE_API_KEY`) |
 | | `--idle-exit <duration>` | Auto-exit after idle period (e.g. `15m`, `900`) |
 | | `--no-update-check` | Disable 24h-cached startup update check (`XE_NO_UPDATE_CHECK=1`, `DO_NOT_TRACK=1`, `CI`) |
 
