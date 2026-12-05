@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+"""Bit-exactness suite for the v0.4.2 dynamic hybrid prefix cache (Qwen4-35B-A3B).
+
+The prefix cache must never change model outputs: a request served from a cache
+hit (live-slot reuse or host-RAM snapshot restore) has to be bit-identical to
+the same request computed from scratch with --no-prefix-cache. This script
+verifies that, plus the surrounding behavioral gates:
+
+  G1 parity             every prompt, cache phase vs no-cache baseline
+  G2 prefix sharing     P2 = P1 + suffix reuses P1's state and matches baseline;
+                        also FAILS if the hit did not visibly fire, so a silent
+                        miss can never pass the suite vacuously
+  G3 suffix divergence  P2/P3 share a prefix, differ after it; each matches
+                        its own baseline (and are sanity-checked to differ)
+  G4 repeat             the same prompt sent twice is identical (note: v0.4.2
+                        only ever reuses STRICT prefixes, so an exact repeat
+                        of a saved prompt is a miss and recomputes in full)
+  G5 eviction           a tiny --prefix-cache-mb budget forces LRU eviction;
+                        re-requests after eviction pressure still match
+  G6 concurrency        two jobs sharing a prefix fired simultaneously both
+                        match baseline
+
+Each phase boots a fresh server on its own port (server state is per-process),
+runs the same master prompt sequence, and compares against the baseline:
+
+  phase 1  baseline   --no-prefix-cache            (ground truth)
+  phase 2  cache      default budget (auto)        (gates G1-G4, G6)
+  phase 3  evict      --prefix-cache-mb 250        (gate G5)
+
+Usage (needs a GPU and the model, e.g. on a Xe2 box):
+
+  python3 tests/test_prefix_cache_parity.py --model /path/to/qwen4-35b-a3b-xebit4 --device 1
+
+Server logs are kept in a /tmp directory printed at the end. Exits 0 on
+success, 1 on any gate failure.
+"""
+import argparse
+import json
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.request
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+
+# ---------------------------------------------------------------------------
+# Deterministic prompt set (server-side tokenization; greedy sampling makes
+# outputs reproducible, so plain text comparisons are exact).
+# ---------------------------------------------------------------------------
+
+def _rep(sentence: str, n: int) -> str:
+    return sentence * n
+
+_FOX = "The quick brown fox jumps over the lazy dog while numbers 0123456789 keep streaming past the window. "
+_ZEBRA = "Zebra questions fizz and buzz while wallabies jinx the midnight barometer quietly. "
+_GRAPE = "Grapefruit moonlight cascades over velvet thunder while penguins march in orderly circles. "
+_COPP = "Copper canyons whisper at dawn and umbrellas orbit the slowly turning Saturn rings. "
+# Prefix pairs MUST survive the tokenizer seam: encode(base) has to be an exact
+# token prefix of encode(base + suffix), or the cache's strict-prefix memcmp
+# misses and the hit paths go untested. Bases are newline-terminated because a
+# trailing space merges with the next word (" Z" is one token in this vocab),
+# which breaks the seam. Verified with the repo's C++ tokenizer (same code
+# path as the server); the G2 hit-exercised check re-verifies at runtime.
+P1 = _rep(_FOX, 50) + "\n"
+P2 = P1 + _rep(_ZEBRA, 8) + "Suffix A: what happens next in the mountains?\n"
+P3 = P1 + _rep(_GRAPE, 8) + "Suffix B: what happens next in the ocean?\n"
+E1 = _rep(_ZEBRA, 50)                                 # distinct, no shared prefix
+E2 = _rep(_GRAPE, 50)
+E3 = _rep(_COPP, 50)
+E4 = _rep(_FOX, 47) + " an unrelated ending about harbor lights and slow trains.\n"
+C1 = _rep(_COPP, 34) + "\n"
+C2 = C1 + _rep(_ZEBRA, 6) + "concurrent suffix: what else?\n"
+
+# Master sequence run against every phase, in this order.
+SEQUENCE = [
+    ("P1", P1),
+    ("P2", P2),          # shares P1's full state -> cache hit path
+    ("P3", P3),          # shares P1 again after P2 (suffix divergence)
+    ("P1", P1),          # exact repeat -> miss by design, must still match
+    ("E1", E1),
+    ("E2", E2),
+    ("E3", E3),          # eviction pressure under the tiny budget
+    ("E4", E4),
+    ("E1", E1),          # re-request after eviction
+    ("C1", C1),
+    ("C2", C2),          # shares C1's state
+]
+
+
+# ---------------------------------------------------------------------------
+# Server management
+# ---------------------------------------------------------------------------
+
+class Server:
+    def __init__(self, binary, model, kernels, device, port, extra_args, log_path, max_seq, max_concurrent, mtp_k):
+        cmd = [
+            str(binary), "--serve",
+            "--model", str(model),
+            "--kernels", str(kernels),
+            "--device", str(device),
+            "--host", "127.0.0.1",
+            "--port", str(port),
+            "--max-seq", str(max_seq),
+            "--max-concurrent", str(max_concurrent),
+            "--mtp-k", str(mtp_k),
+            "--no-update-check",
+        ] + list(extra_args)
+        self.port = port
+        self.log_path = Path(log_path)
+        self._log = open(self.log_path, "w")
+        self.proc = subprocess.Popen(cmd, stdout=self._log, stderr=subprocess.STDOUT, cwd=str(REPO))
+
+    def wait_ready(self, timeout_s):
+        url = f"http://127.0.0.1:{self.port}/health"
+        deadline = time.time() + timeout_s
+        while time.time() < deadline:
+            if self.proc.poll() is not None:
+                raise RuntimeError(f"server exited early (rc={self.proc.returncode}); see {self.log_path}")
+            try:
+                with urllib.request.urlopen(url, timeout=3) as r:
+                    if r.status == 200:
+                        return
+            except Exception:
+                time.sleep(2.0)
+        raise RuntimeError(f"server not healthy after {timeout_s}s; see {self.log_path}")
+
+    def log_text(self):
+        try:
+            return self.log_path.read_text(errors="replace")
+        except OSError:
+            return ""
+
+    def stop(self):
+        if self.proc.poll() is None:
+            self.proc.send_signal(signal.SIGTERM)
+            try:
+                self.proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=10)
+        try:
+            self._log.close()
+        except OSError:
+            pass
+
+
+def generate(port, prompt, max_tokens, timeout_s=600):
+    body = json.dumps({"prompt": prompt, "temperature": 0, "max_tokens": max_tokens}).encode()
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}/v1/completions",
+        data=body, headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout_s) as r:
+        resp = json.load(r)
+    return {
+        "text": resp["choices"][0]["text"],
+        "prompt_tokens": resp.get("usage", {}).get("prompt_tokens", 0),
+        "prompt_ms": resp.get("timings", {}).get("prompt_ms", 0.0),
+    }
+
+
+def run_phase(name, args, port, extra_args, logdir):
+    print(f"\n=== phase '{name}': port {port} {' '.join(extra_args)}")
+    srv = Server(args.bin, args.model, args.kernels, args.device, port, extra_args,
+                 Path(logdir) / f"{name}.log", args.max_seq, args.max_concurrent, args.mtp_k)
+    try:
+        srv.wait_ready(args.load_timeout)
+        results = []
+        for label, prompt in SEQUENCE:
+            t0 = time.time()
+            r = generate(port, prompt, args.max_tokens)
+            r["label"] = label
+            r["wall_s"] = time.time() - t0
+            results.append(r)
+            print(f"  {label:3s} prompt_tokens={r['prompt_tokens']:5d} "
+                  f"prompt_ms={r['prompt_ms']:8.1f} wall={r['wall_s']:6.1f}s")
+        return srv, results
+    except Exception:
+        srv.stop()
+        raise
+
+
+def assert_startup_mode(srv, expect_substr, phase):
+    line = next((l for l in srv.log_text().splitlines() if l.startswith("[prefix-cache]")), "")
+    if expect_substr not in line:
+        raise RuntimeError(f"phase '{phase}': expected '[prefix-cache] ...{expect_substr}...' in startup log, got: {line!r}")
+    print(f"  startup: {line.strip()}")
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+def main():
+    ap = argparse.ArgumentParser(description="Bit-exactness suite for the v0.4.2 hybrid prefix cache")
+    ap.add_argument("--model", required=True, help="Path to the Qwen4-35B-A3B model directory")
+    ap.add_argument("--bin", default=str(REPO / "build" / "xe-serve"))
+    ap.add_argument("--kernels", default=str(REPO / "kernels"))
+    ap.add_argument("--device", type=int, default=0)
+    ap.add_argument("--port-base", type=int, default=8100, help="phases use port-base, +1, +2")
+    ap.add_argument("--max-seq", type=int, default=4096)
+    ap.add_argument("--max-concurrent", type=int, default=2,
+                    help="2 exercises the batch scheduler path; 1 the single-session path")
+    ap.add_argument("--mtp-k", type=int, default=1, help="MTP width (1 exercises MTP state in the cache)")
+    ap.add_argument("--max-tokens", type=int, default=32)
+    ap.add_argument("--cache-mb", type=int, default=-1,
+                    help="host LRU budget for the cache phase (-1 = auto, as in production)")
+    ap.add_argument("--evict-mb", type=int, default=250,
+                    help="tiny budget for the eviction phase (forces LRU eviction)")
+    ap.add_argument("--load-timeout", type=int, default=300)
+    args = ap.parse_args()
+
+    failures = []
+    notes = []
+    logdir = Path(tempfile.mkdtemp(prefix="pcparity-"))
+    print(f"server logs: {logdir}")
+
+    try:
+        # ---- phase 1: baseline (no cache) --------------------------------
+        srv_b, base = run_phase("baseline", args, args.port_base, ["--no-prefix-cache"], logdir)
+        assert_startup_mode(srv_b, "disabled", "baseline")
+        srv_b.stop()
+        base_by_label = {}
+        for r in base:
+            base_by_label.setdefault(r["label"], []).append(r)
+
+        # ---- phase 2: cache enabled --------------------------------------
+        cache_args = [] if args.cache_mb < 0 else ["--prefix-cache-mb", str(args.cache_mb)]
+        srv_c, cached = run_phase("cache", args, args.port_base + 1, cache_args, logdir)
+        assert_startup_mode(srv_c, "enabled", "cache")
+
+        # G1 parity: every response bit-identical to baseline.
+        g1_ok = True
+        for r in cached:
+            b = base_by_label[r["label"]][0]  # first occurrence is ground truth for repeats
+            if r["text"] != b["text"]:
+                g1_ok = False
+                failures.append(f"G1 parity: '{r['label']}' differs from baseline")
+        print(f"\n[G1 parity         ] {'PASS' if g1_ok else 'FAIL'} ({len(cached)} responses vs baseline)")
+
+        # G2 prefix sharing: P2/P3 match baseline AND the hit path must actually
+        # fire (cached P2 prefill at least 30% faster than baseline), else the
+        # gate is vacuous.
+        p2, p3 = cached[1], cached[2]
+        g2_ok = (p2["text"] == base_by_label["P2"][0]["text"] and
+                 p3["text"] == base_by_label["P3"][0]["text"])
+        b_p2 = base_by_label["P2"][0]
+        hit_fired = b_p2["prompt_ms"] > 0 and p2["prompt_ms"] <= 0.7 * b_p2["prompt_ms"]
+        if b_p2["prompt_ms"] > 0:
+            notes.append(f"G2 info: P2 prefill baseline={b_p2['prompt_ms']:.1f}ms cached={p2['prompt_ms']:.1f}ms "
+                         f"({b_p2['prompt_ms'] / max(p2['prompt_ms'], 0.001):.1f}x speedup)")
+        print(f"[G2 prefix sharing ] {'PASS' if g2_ok else 'FAIL'} | hit-exercised "
+              f"{'PASS' if hit_fired else 'FAIL'}")
+        if not g2_ok:
+            failures.append("G2 prefix sharing: P2/P3 differ from baseline")
+        if not hit_fired:
+            failures.append("G2 hit-exercised: cached P2 was not faster than baseline -- "
+                            "cache hit path did not fire (check prompt tokenizer seams / cache budget)")
+
+        # G3 suffix divergence: sanity that P2/P3 actually diverge (warn only).
+        if p2["text"] == p3["text"]:
+            notes.append("G3 warn: P2 and P3 produced identical text; suffix divergence not exercised")
+        print(f"[G3 suffix diverg. ] {'WARN' if p2['text'] == p3['text'] else 'PASS'} (correctness covered by G1)")
+
+        # G4 repeat: second P1 identical to first and to baseline (miss by design).
+        p1_first, p1_repeat = cached[0], cached[3]
+        g4_ok = p1_first["text"] == p1_repeat["text"] == base_by_label["P1"][0]["text"]
+        print(f"[G4 repeat         ] {'PASS' if g4_ok else 'FAIL'} "
+              "(exact repeats miss by design: v0.4.2 reuses strict prefixes only)")
+
+        # G6 concurrency: C1 and C2 fired simultaneously.
+        results = {}
+        def fire(label, prompt):
+            results[label] = generate(srv_c.port, prompt, args.max_tokens)
+        th = [threading.Thread(target=fire, args=(l, p)) for l, p in (("C1", C1), ("C2", C2))]
+        t0 = time.time()
+        for t in th: t.start()
+        for t in th: t.join()
+        conc_wall = time.time() - t0
+        g6_ok = (results["C1"]["text"] == base_by_label["C1"][0]["text"] and
+                 results["C2"]["text"] == base_by_label["C2"][0]["text"])
+        print(f"[G6 concurrency    ] {'PASS' if g6_ok else 'FAIL'} (C1+C2 simultaneous in {conc_wall:.1f}s)")
+        if not g6_ok:
+            failures.append("G6 concurrency: simultaneous prefix-sharing jobs differ from baseline")
+        srv_c.stop()
+
+        # ---- phase 3: eviction (tiny budget) ------------------------------
+        srv_e, evicted = run_phase("evict", args, args.port_base + 2,
+                                   ["--prefix-cache-mb", str(args.evict_mb)], logdir)
+        assert_startup_mode(srv_e, f"budget={args.evict_mb} MiB", "evict")
+        g5_ok = True
+        for r in evicted:
+            b = base_by_label[r["label"]][0]
+            if r["text"] != b["text"]:
+                g5_ok = False
+                failures.append(f"G5 eviction: '{r['label']}' differs from baseline after eviction pressure")
+        print(f"[G5 eviction       ] {'PASS' if g5_ok else 'FAIL'} (budget={args.evict_mb} MiB, "
+              "re-requests after LRU eviction still exact)")
+        srv_e.stop()
+    finally:
+        print(f"\nserver logs kept in: {logdir}")
+
+    print()
+    for n in notes:
+        print(n)
+    if failures:
+        print("\nFAILURES:")
+        for f in failures:
+            print("  -", f)
+        sys.exit(1)
+    print("ALL PREFIX-CACHE BIT-EXACTNESS CHECKS PASSED")
+
+
+if __name__ == "__main__":
+    main()
