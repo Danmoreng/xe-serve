@@ -8,6 +8,7 @@ find_package(Threads REQUIRED)
 add_executable(xe-serve
     src/l0_runtime.cpp
     src/safetensors.cpp
+    src/checkpoint_inspect.cpp
     src/tokenizer.cpp
     src/http_server.cpp
     src/gemma4_model.cpp

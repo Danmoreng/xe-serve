@@ -12,6 +12,7 @@
 #include "qwen4_adaptive_k.hpp"
 #include "qwen4_dflash2.hpp"
 #include "sampler.hpp"
+#include "checkpoint_inspect.hpp"
 #include "tokenizer.hpp"
 
 #include <algorithm>
@@ -2758,6 +2759,7 @@ static void print_usage() {
     std::fprintf(stderr,
         "xe-serve 0.4.2 — Native Intel Xe2 Level-Zero Inference Engine\n\n"
         "Usage:\n"
+        "  xe-serve inspect <model_dir> [--verify-sha256] [--json]\n"
         "  xe-serve --list-devices\n"
         "  xe-serve [serve] --model <dir> [--serve] [--host 127.0.0.1] [--port 8000] [--served-model-name <id>]\n"
         "           [--kernels <dir>] [--device 0] [--max-seq 32768] [--kv-dtype bf16|bf16-shared|int8-shared]\n"
@@ -2777,6 +2779,7 @@ static void print_usage() {
 }
 
 static int run_main(int argc, char** argv) {
+    if (argc > 1 && std::string_view(argv[1]) == "inspect") return xe2::run_checkpoint_inspect(argc, argv);
     std::string model_dir;
     std::string kernel_dir;
     std::string kv_dtype_str = "bf16";

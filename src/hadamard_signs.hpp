@@ -23,17 +23,20 @@ inline std::string sha256_hex(const uint8_t* data, size_t len) {
     };
     uint32_t H[8] = {0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19};
     auto rotr = [](uint32_t x, uint32_t n) { return (x >> n) | (x << (32 - n)); };
-    size_t padded = ((len + 9 + 63) / 64) * 64;
-    std::vector<uint8_t> buf(padded, 0);
-    std::memcpy(buf.data(), data, len);
-    buf[len] = 0x80;
-    uint64_t bitlen = (uint64_t)len * 8;
-    for (int i = 0; i < 8; ++i) buf[padded - 1 - i] = (uint8_t)(bitlen >> (8 * i));
-    for (size_t off = 0; off < padded; off += 64) {
+    const size_t full = len / 64;
+    const size_t remainder = len % 64;
+    std::array<uint8_t, 128> tail{};
+    if (remainder) std::memcpy(tail.data(), data + full * 64, remainder);
+    tail[remainder] = 0x80;
+    const size_t tail_size = remainder < 56 ? 64 : 128;
+    const uint64_t bitlen = (uint64_t)len * 8;
+    for (int i = 0; i < 8; ++i) tail[tail_size - 1 - i] = (uint8_t)(bitlen >> (8 * i));
+    for (size_t block = 0; block < full + tail_size / 64; ++block) {
+        const uint8_t* buf = block < full ? data + block * 64 : tail.data() + (block - full) * 64;
         uint32_t w[64];
         for (int i = 0; i < 16; ++i)
-            w[i] = ((uint32_t)buf[off + 4*i] << 24) | ((uint32_t)buf[off + 4*i + 1] << 16) |
-                   ((uint32_t)buf[off + 4*i + 2] << 8) | (uint32_t)buf[off + 4*i + 3];
+            w[i] = ((uint32_t)buf[4*i] << 24) | ((uint32_t)buf[4*i + 1] << 16) |
+                   ((uint32_t)buf[4*i + 2] << 8) | (uint32_t)buf[4*i + 3];
         for (int i = 16; i < 64; ++i) {
             uint32_t s0 = rotr(w[i-15], 7) ^ rotr(w[i-15], 18) ^ (w[i-15] >> 3);
             uint32_t s1 = rotr(w[i-2], 17) ^ rotr(w[i-2], 19) ^ (w[i-2] >> 10);

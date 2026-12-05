@@ -1,4 +1,5 @@
 #include "tokenizer.hpp"
+#include "gemma_tool_format.hpp"
 #include "json_mini.hpp"
 
 #include <algorithm>
@@ -1044,6 +1045,13 @@ bool Tokenizer::is_supported_role(const std::string& role) {
     return role == "system" || role == "user" || role == "assistant" || role == "tool" || role == "developer";
 }
 
+bool Tokenizer::supports_tool_calling(const std::string& model_family) const {
+    if (model_family == "inkling2_loop" || model_family == "inkling2") return false;
+    return model_family == "gemma4" || model_family == "qwen4_moe" || model_family == "qwen4_moe_text" ||
+           model_family == "qwen4" || model_family == "qwen3_5" || model_family == "qwen3_5_text" ||
+           model_family == "qwen3_next" || token_to_id("<|im_start|>") >= 0;
+}
+
 void Tokenizer::build_chat_spans(const std::string& model_family, const std::vector<ChatMessage>& messages,
                                  const ChatTemplateOptions& opt, std::vector<ChatSpan>& spans) const {
     const bool thinking = opt.enable_thinking && opt.effort != ThinkEffort::Off;
@@ -1053,18 +1061,22 @@ void Tokenizer::build_chat_spans(const std::string& model_family, const std::vec
     auto sp = [&](std::string s) { if (!s.empty()) spans.push_back({std::move(s), true}); };
     auto dt = [&](const std::string& s) { if (!s.empty()) spans.push_back({s, false}); };
 
+    if (!supports_tool_calling(model_family) && (!opt.tools_json.empty() ||
+        std::ranges::any_of(messages, [](const auto& m) { return m.role == "tool" || !m.tool_calls.empty(); }))) {
+        throw std::invalid_argument("tool calling is unavailable for model family '" + model_family + "'");
+    }
     if (model_family == "inkling2_loop" || model_family == "inkling2") {
         for (const auto& m : messages) {
-            if (m.role == "system") {
+            if (m.role == "system" || m.role == "developer") {
                 sp("<|message_system|><|content_text|>");
                 dt(m.content);
                 sp("<|end_message|>");
             }
         }
-        sp(std::string("<|message_system|><|content_text|>Thinking effort level: ") + (thinking ? "0.9" : "0.0") +
-           "<|end_message|>");
+        const char* effort = !thinking ? "0.0" : opt.effort == ThinkEffort::Low ? "0.3" :
+                             opt.effort == ThinkEffort::XHigh ? "1.0" : "0.9";
+        sp(std::string("<|message_system|><|content_text|>Thinking effort level: ") + effort + "<|end_message|>");
         for (const auto& m : messages) {
-            if (m.role == "system") continue;
             if (m.role == "user") {
                 sp("<|message_user|><|content_text|>");
                 dt(m.content);
@@ -1079,17 +1091,10 @@ void Tokenizer::build_chat_spans(const std::string& model_family, const std::vec
     }
 
     if (model_family == "gemma4") {
-        sp("<bos>");
-        for (const auto& m : messages) {
-            std::string role = (m.role == "assistant") ? "model" : m.role;
-            sp("<|turn>" + role + "\n");
-            dt(m.content);
-            sp("<turn|>\n");
-        }
-        if (add_gen) {
-            sp("<|turn>model\n");
-            sp(thinking ? "<|channel>thought\n" : "<|channel>thought\n<channel|>");
-        }
+        const auto tags = token_to_id("<|tool_call>") < 0 && token_to_id("<|call>") >= 0
+            ? xe2::GemmaToolTags{"<|call>", "<call|>", "<|response>", "<response|>"}
+            : xe2::GemmaToolTags{};
+        xe2::render_gemma_chat(messages, opt, tags, thinking, sp, dt);
         return;
     }
 
@@ -1422,6 +1427,12 @@ bool Tokenizer::chat_prompt_opens_thinking(const std::string& model_family, cons
 std::string Tokenizer::chat_tool_choice_prefill(const std::string& model_family, const ChatTemplateOptions& opt) const {
     if (!opt.add_generation_prompt || opt.tools_json.empty()) return "";
     if (chat_prompt_opens_thinking(model_family, opt)) return "";
+    if (model_family == "gemma4" && (opt.tool_choice_mode == "required" || opt.tool_choice_mode == "function")) {
+        const bool legacy = token_to_id("<|tool_call>") < 0 && token_to_id("<|call>") >= 0;
+        std::string prefix = legacy ? "<|call>call:" : "<|tool_call>call:";
+        if (opt.tool_choice_mode == "function") prefix += opt.tool_choice_name + "{";
+        return prefix;
+    }
     if (model_family == "qwen4_moe" || model_family == "qwen4_moe_text" || model_family == "qwen4") {
         if (opt.tool_choice_mode == "function" && !opt.tool_choice_name.empty()) {
             return "<tool_call>\n<function=" + opt.tool_choice_name + ">\n";

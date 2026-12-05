@@ -54,6 +54,7 @@ public:
 
     // Message roles a request may carry. Anything else is refused by the HTTP layer before it can
     // reach a template: the role name is spliced into control-token scaffolding.
+    bool supports_tool_calling(const std::string& model_family) const;
     static bool is_supported_role(const std::string& role);
 
     std::vector<int32_t> encode(const std::string& text, bool add_bos = false, bool allow_special = true) const;
