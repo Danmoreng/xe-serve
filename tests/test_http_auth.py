@@ -90,7 +90,7 @@ def build_mock(out_dir: Path) -> Path:
     binary = out_dir / "http_mock_server"
     cmd = ["g++", "-std=c++20", "-O1", "-Wall", "-Wextra", f"-I{ROOT / 'src'}",
            str(ROOT / "tests" / "http_mock_server.cpp"), str(ROOT / "src" / "http_server.cpp"),
-           str(ROOT / "src" / "tokenizer.cpp"), "-o", str(binary), "-lpthread"]
+           str(ROOT / "src" / "tokenizer.cpp"), str(ROOT / "src" / "structured_output.cpp"), "-o", str(binary), "-lpthread"]
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
         sys.exit(f"building the mock server failed:\n{r.stderr}")

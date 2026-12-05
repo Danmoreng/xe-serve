@@ -1126,8 +1126,14 @@ static int chat_system_prefix_tokens(const Tokenizer& tok, const std::string& mo
 
 // Validates an OpenAI-shaped body and renders its prompt. All failures are client errors (HTTP 400).
 // `count_only` stops once the prompt is rendered (token counting needs no generation limits).
+struct StructuredVocabCache {
+    std::once_flag once;
+    std::shared_ptr<const xe2::StructuredVocabulary> vocab;
+};
+
 bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, const JsonVal& jbody, bool is_chat,
-                            bool count_only, PreparedChat& p, PrepError& e) {
+                            bool count_only, PreparedChat& p, PrepError& e,
+                            StructuredVocabCache* vocab_cache = nullptr) {
     p.is_chat = is_chat;
     p.stream = jbody.has("stream") && jbody.at("stream").as_bool(false);
     if (jbody.has("stream_options") && jbody.at("stream_options").type == JsonVal::Object) {
@@ -1233,6 +1239,28 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
     if (!parse_sampling_overrides(jbody, cfg.default_sampling, greq.sampling, e.message)) return false;
     greq.stop_strings = parse_stop_strings(jbody);
     greq.stop_on_eos = true;
+    if (vocab_cache) {
+        const bool starts_in_thinking = is_chat && tok.chat_prompt_opens_thinking(cfg.model_family, p.chat_opt);
+        Tokenizer::ReasoningSplitter rsplit(cfg.model_family, starts_in_thinking);
+        try {
+            const auto format = xe2::parse_response_format(jbody);
+            if (format.grammar) {
+                if (p.tools_enabled || !greq.stop_strings.empty())
+                    throw std::invalid_argument("structured response_format cannot be combined with tools or stop strings");
+                std::call_once(vocab_cache->once, [&] {
+                    vocab_cache->vocab = xe2::build_structured_vocabulary(tok);
+                });
+                const bool inkling = cfg.model_family == "inkling2" || cfg.model_family == "inkling2_loop";
+                const int thinking_start = is_chat && inkling && p.chat_opt.enable_thinking &&
+                    p.chat_opt.effort != ThinkEffort::Off ? tok.token_to_id(rsplit.start_tag()) : -1;
+                greq.structured = std::make_shared<xe2::StructuredOutput>(format, tok,
+                    vocab_cache->vocab, starts_in_thinking, rsplit.end_tag(), thinking_start);
+            }
+        } catch (const std::invalid_argument& ex) {
+            e.message = ex.what();
+            return false;
+        }
+    }
     return true;
 }
 
@@ -1542,6 +1570,7 @@ int run_openai_http_server(
         std::cout << "[http] Idle exit after " << (long long)cfg.idle_exit_seconds << " s without requests\n" << std::flush;
     }
 
+    StructuredVocabCache structured_vocab_cache;
     std::mutex gpu_mu;
     std::mutex conn_mu;
     std::condition_variable drain_cv;
@@ -1654,7 +1683,7 @@ int run_openai_http_server(
 
                 PreparedChat prep;
                 PrepError perr;
-                if (!prepare_openai_request(cfg, tok, jbody, is_chat, /*count_only=*/false, prep, perr)) {
+                if (!prepare_openai_request(cfg, tok, jbody, is_chat, /*count_only=*/false, prep, perr, &structured_vocab_cache)) {
                     send_http_error(cfd, 400, "Bad Request", perr.message, cfg.cors_origin);
                     return;
                 }
@@ -1909,7 +1938,7 @@ int run_openai_http_server(
                 log_warnings("responses", warnings);
                 PreparedChat prep;
                 PrepError perr;
-                if (!prepare_openai_request(cfg, tok, chat_body, /*is_chat=*/true, /*count_only=*/false, prep, perr)) {
+                if (!prepare_openai_request(cfg, tok, chat_body, /*is_chat=*/true, /*count_only=*/false, prep, perr, &structured_vocab_cache)) {
                     if (perr.context_overflow) {
                         send_openai_error(cfd, 400, xe2::responses::context_exceeded_message(perr.prompt_tokens, cfg.max_seq - 1),
                                           "invalid_request_error", "context_length_exceeded", cfg.cors_origin);
