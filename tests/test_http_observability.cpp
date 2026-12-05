@@ -1,0 +1,152 @@
+#include "../src/http_metrics.hpp"
+#include "../src/http_observability.hpp"
+
+#include <cassert>
+#include <filesystem>
+#include <fstream>
+#include <unistd.h>
+
+using namespace xe2;
+
+int main() {
+    auto metrics = std::make_shared<HttpMetricsRegistry>([] { return 99; });
+    {
+        HttpMetricsRegistry::Request a(metrics);
+        a.start();
+        HttpMetricsRegistry::Request b(metrics);
+        for (const char* line : {"xe_serve_num_requests_running 1\n", "xe_serve_num_requests_waiting 1\n"})
+            assert(metrics->prometheus().find(line) != std::string::npos);
+    }
+    GenerateStats s;
+    s.prompt_tokens = 20;
+    s.cached_tokens = 12;
+    s.prefill_tokens = 8;
+    s.completion_tokens = 4;
+    s.prefill_ms = 250;
+    s.decode_ms = 125;
+    s.spec_drafted = 4;
+    s.spec_accepted = 2;
+    s.prefix_result = PrefixCacheResult::Snapshot;
+    metrics->record(s);
+    const auto first_scrape = metrics->prometheus();
+    metrics->record(GenerateStats{}); // A cancelled request that never acquired a slot.
+    assert(metrics->prometheus() == first_scrape);
+    GenerateStats partial_prefill;
+    partial_prefill.prompt_tokens = 30;
+    partial_prefill.cached_tokens = 10;
+    partial_prefill.prefill_tokens = 3;
+    partial_prefill.prefill_ms = 125;
+    metrics->record(partial_prefill);
+    GenerateStats one_token;
+    one_token.prompt_tokens = 2;
+    one_token.prefill_tokens = 2;
+    one_token.completion_tokens = 1;
+    one_token.prefill_ms = 125;
+    one_token.decode_ms = 0.001; // Clock overhead with an empty decode loop.
+    metrics->record(one_token);
+    for (const char* line : {"xe_serve_num_requests_running 0\n", "xe_serve_num_requests_waiting 0\n",
+                             "xe_serve_prompt_tokens_total 52\n", "xe_serve_cached_tokens_total 22\n",
+                             "xe_serve_prefill_tokens_total 13\n", "xe_serve_generation_tokens_total 5\n",
+                             "xe_serve_decode_tokens_total 3\n", "xe_serve_prefill_seconds_total 0.5\n",
+                             "xe_serve_decode_seconds_total 0.125\n",
+                             "xe_serve_spec_drafted_tokens_total 4\n", "xe_serve_spec_accepted_tokens_total 2\n",
+                             "xe_serve_prefix_cache_hits_total{tier=\"snapshot\"} 1\n",
+                             "xe_serve_prefix_cache_bytes 99\n"})
+        assert(metrics->prometheus().find(line) != std::string::npos);
+
+    const auto dir = std::filesystem::temp_directory_path() / ("xe-observability-" + std::to_string(getpid()));
+    std::filesystem::create_directory(dir);
+    std::ofstream(dir / "tokenizer.json") << R"({
+      "model":{"type":"BPE","vocab":{"a":0,"b":1,"c":2,"Ã©":3},"merges":[]},
+      "added_tokens":[{"id":4,"content":"<special>","special":true}],
+      "decoder":{"type":"Replace","pattern":{"String":"▁"},"content":" "}
+    })";
+    Tokenizer tok;
+    assert(tok.load(dir.string()));
+    std::filesystem::remove_all(dir);
+    std::vector<int32_t> ids;
+    std::string error;
+    assert(parse_token_ids(JsonParser::parse("[0,3]"), tok.vocab_size(), ids, error));
+    assert((ids == std::vector<int32_t>{0, 3}));
+    assert(JsonParser::parse(tokenize_result(ids, 8192)).at("count").as_int() == 2);
+    assert(JsonParser::parse(detokenize_result(tok, ids)).at("prompt").str == "aé");
+    for (const char* bad : {"[1.0]", "[-1]", "[5]", "[true]", "[\"0\"]"})
+        assert(!parse_token_ids(JsonParser::parse(bad), tok.vocab_size(), ids, error));
+    const auto token_prompt = JsonParser::parse(R"({"prompt":[0,3]})");
+    assert(parse_completion_prompt(tok, token_prompt, true, ids, error));
+    assert((ids == std::vector<int32_t>{0, 3}));
+    assert(!parse_completion_prompt(tok, token_prompt, false, ids, error));
+    assert(parse_completion_prompt(tok, JsonParser::parse(R"({"prompt":"ab"})"), false, ids, error));
+    assert((ids == std::vector<int32_t>{0, 1}));
+    std::string response;
+    assert(make_detokenize_response(tok, JsonParser::parse(R"({"tokens":[0,3]})"), response, error));
+    assert(JsonParser::parse(response).at("prompt").str == "aé");
+    for (const char* req : {R"({"tokens":[0,4,3]})",
+                            R"({"tokens":[0,4,3],"skip_special_tokens":false})"}) {
+        assert(make_detokenize_response(tok, JsonParser::parse(req), response, error));
+        assert(JsonParser::parse(response).at("prompt").str == "a<special>é");
+    }
+    assert(make_detokenize_response(tok, JsonParser::parse(
+        R"({"tokens":[0,4,3],"skip_special_tokens":true})"), response, error));
+    assert(JsonParser::parse(response).at("prompt").str == "aé");
+    assert(!make_detokenize_response(tok, JsonParser::parse(
+        R"({"tokens":[0],"skip_special_tokens":1})"), response, error));
+    assert(!make_detokenize_response(tok, JsonParser::parse("{}"), response, error));
+    JsonVal unused;
+    assert(!JsonParser::try_parse_strict("[--1]", unused));
+
+    SamplingParams p;
+    assert(parse_logprobs(JsonParser::parse(R"({"logprobs":true,"top_logprobs":20})"), true, p, error));
+    assert(p.logprob_top == 20);
+    assert(parse_logprobs(JsonParser::parse(R"({"logprobs":2})"), false, p, error));
+    assert(p.logprob_top == 2);
+    assert(!parse_logprobs(JsonParser::parse(R"({"logprobs":true,"top_logprobs":21})"), true, p, error));
+    assert(!parse_logprobs(JsonParser::parse(R"({"logprobs":2})"), true, p, error));
+
+    p.temperature = 0.3f;
+    p.top_k = 1;
+    p.top_p = 0.05f;
+    p.logprob_top = 4;
+    constexpr float logits[]{0.0f, 1.0f, 2.0f, 3.0f};
+    Sampler sampler(42);
+    const int id = sampler.sample_one(logits, 4, p);
+    assert(id == 3);
+    const auto info = *sampler.logprobs(p);
+    const double normalizer = std::log(1.0 + std::exp(1.0) + std::exp(2.0) + std::exp(3.0));
+    assert(info.token == id && std::abs(info.logprob - logits[id] + normalizer) < 1e-6);
+    assert(info.top.size() == 4 && info.top[0].first == 3);
+    double sum = 0.0;
+    for (const auto& [token, value] : info.top) {
+        assert(std::abs(value - logits[token] + normalizer) < 1e-6);
+        sum += std::exp(value);
+    }
+    assert(std::abs(sum - 1.0) < 1e-8);
+    const HttpLogprob row{info, 6};
+    auto chat = JsonParser::parse(format_logprobs(tok, {&row, 1}, true));
+    const auto& alt = chat.at("content").arr[0].at("top_logprobs").arr[0];
+    assert(alt.at("token").str == "é" && alt.at("bytes").arr[0].as_int() == 195 &&
+           alt.at("bytes").arr[1].as_int() == 169);
+    auto completion = JsonParser::parse(format_logprobs(tok, {&row, 1}, false));
+    assert(completion.at("text_offset").arr[0].as_int() == 6);
+
+    HttpLogprobReports stream_reports;
+    stream_reports.record(&info, "é");
+    assert(stream_reports.deliver(tok, true, true) == ",\"logprobs\":" + format_logprobs(tok, {&row, 1}, true));
+    assert(stream_reports.deliver(tok, true, true).empty());
+    HttpLogprobReports buffered_reports;
+    buffered_reports.record(&info, "é");
+    buffered_reports.record(&info, "é");
+    assert(buffered_reports.deliver(tok, false, false).empty());
+    const HttpLogprob rows[]{{info, 0}, {info, 1}};
+    assert(buffered_reports.response_field(tok, false) == ",\"logprobs\":" + format_logprobs(tok, rows, false));
+
+    p.temperature = 0.0f;
+    assert(sampler.sample_one(logits, 4, p) == 3);
+    assert(sampler.logprobs(p)->logprob == info.logprob);
+    assert(sampler.logprobs(p)->top == info.top);
+    const float extreme[]{1e30f, 1e30f, -1e30f, -std::numeric_limits<float>::infinity()};
+    assert(sampler.sample_one(extreme, 4, p) == 0);
+    const auto& ties = *sampler.logprobs(p);
+    assert(ties.top.size() == 3 && ties.top[0].first == 0 && ties.top[1].first == 1);
+    assert(std::abs(ties.logprob + std::log(2.0)) < 1e-8);
+}

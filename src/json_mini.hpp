@@ -190,10 +190,25 @@ class JsonParser {
         if (c == 't' && p_ + 4 <= n_ && std::memcmp(s_ + p_, "true", 4) == 0) { p_ += 4; JsonVal v; v.type = JsonVal::Bool; v.b = true; return v; }
         if (c == 'f' && p_ + 5 <= n_ && std::memcmp(s_ + p_, "false", 5) == 0) { p_ += 5; JsonVal v; v.type = JsonVal::Bool; v.b = false; return v; }
         if (c == 'n' && p_ + 4 <= n_ && std::memcmp(s_ + p_, "null", 4) == 0) { p_ += 4; return JsonVal{}; }
-        size_t start = p_;
-        if (p_ < n_ && s_[p_] == '-') ++p_;
-        while (p_ < n_ && (std::isdigit((unsigned char)s_[p_]) || s_[p_] == '.' || s_[p_] == 'e' || s_[p_] == 'E' || s_[p_] == '+' || s_[p_] == '-')) ++p_;
-        if (p_ == start) throw std::runtime_error("JSON unexpected char");
+        const size_t start = p_;
+        const auto current = [&] { return p_ < n_ ? s_[p_] : '\0'; };
+        const auto digits = [&] {
+            const size_t start_digits = p_;
+            while (current() >= '0' && current() <= '9') ++p_;
+            if (p_ == start_digits) throw std::runtime_error("JSON expected number digit");
+        };
+        if (current() == '-') ++p_;
+        if (current() == '0') ++p_;
+        else digits();
+        if (current() == '.') {
+            ++p_;
+            digits();
+        }
+        if (current() == 'e' || current() == 'E') {
+            ++p_;
+            if (current() == '+' || current() == '-') ++p_;
+            digits();
+        }
         std::string tok(s_ + start, p_ - start);
         JsonVal v; v.type = JsonVal::Number;
         v.num = std::strtod(tok.c_str(), nullptr);
@@ -219,7 +234,8 @@ public:
         try {
             JsonParser jp(s.data(), s.size());
             JsonVal v = jp.parse_val(0);
-            if (jp.peek() != '\0') return false;
+            jp.skip_ws();
+            if (jp.p_ != jp.n_) return false;
             out = std::move(v);
             return true;
         } catch (...) {

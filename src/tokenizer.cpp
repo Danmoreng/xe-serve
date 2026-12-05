@@ -966,7 +966,7 @@ std::string Tokenizer::StreamDecoder::push(int32_t id) {
     std::string chunk = tok_.decode_token_bytes(id, skip_special_);
     if (chunk.empty()) return "";
     pending_bytes_ += chunk;
-    if (!first_emitted_ && tok_.strip_leading_space_ && !pending_bytes_.empty() && pending_bytes_[0] == ' ') {
+    if (strip_initial_space_ && !first_emitted_ && tok_.strip_leading_space_ && !pending_bytes_.empty() && pending_bytes_[0] == ' ') {
         pending_bytes_.erase(0, 1);
     }
     if (pending_bytes_.empty()) return "";

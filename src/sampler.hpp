@@ -1,4 +1,5 @@
 #pragma once
+#include "sampler_logprobs.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -14,11 +15,15 @@ struct SamplingParams {
     float top_p = 1.0f;       // (0, 1]
     int   top_k = 0;          // 0 => disabled
     uint64_t seed = 42;
+    int logprob_top = -1; // negative disables reporting, including for greedy decoding
+    bool reports_logprobs() const { return logprob_top >= 0; }
 };
 
 class Sampler {
     std::mt19937_64 rng_;
     std::vector<std::pair<int, float>> active_;
+
+    TokenLogprobInfo report_;
 
     // Exact argmax matching GPU kernels (strictly finite preference, tie-break lowest index).
     static int argmax_finite(const float* logits, int V) {
@@ -199,12 +204,21 @@ class Sampler {
 public:
     explicit Sampler(uint64_t seed = 42) : rng_(seed) { active_.reserve(1024); }
 
+    const TokenLogprobInfo* logprobs(const SamplingParams& p) const {
+        return p.reports_logprobs() ? &report_ : nullptr;
+    }
+
     int sample_one(const float* logits, int V, const SamplingParams& p) {
-        if (p.temperature <= 0.0f) {
-            return argmax_finite(logits, V);
+        const bool greedy = p.temperature <= 0.0f;
+        int choice;
+        if (greedy) {
+            choice = argmax_finite(logits, V);
+        } else {
+            build_dist(logits, V, p);
+            choice = draw_from_active();
         }
-        build_dist(logits, V, p);
-        return draw_from_active();
+        if (p.reports_logprobs()) set_token_logprobs(report_, choice, p.logprob_top, logits, V);
+        return choice;
     }
 
     // Exact lossless Target-Sample Matching against a point-mass draft candidate:

@@ -91,13 +91,14 @@ public:
     // Stateful UTF-8 streaming decoder (buffers incomplete multi-byte UTF-8 across tokens)
     class StreamDecoder {
     public:
-        explicit StreamDecoder(const Tokenizer& tok, bool skip_special = true)
-            : tok_(tok), skip_special_(skip_special) {}
+        explicit StreamDecoder(const Tokenizer& tok, bool skip_special = true, bool strip_initial_space = true)
+            : tok_(tok), skip_special_(skip_special), strip_initial_space_(strip_initial_space) {}
         std::string push(int32_t id);
         std::string finish();
     private:
         const Tokenizer& tok_;
         bool skip_special_ = true;
+        bool strip_initial_space_ = true;
         bool first_emitted_ = false;
         std::string pending_bytes_;
     };

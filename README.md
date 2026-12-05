@@ -41,6 +41,27 @@ Or run a quick single-turn CLI chat without starting a server:
 
 > **Linux GPU permissions:** If `./install.sh` warns about `/dev/dri/renderD128`, run `sudo usermod -aG render,video $USER && newgrp render`.
 
+### Prometheus metrics
+
+Scrape `GET /metrics` on the HTTP server. Counters reset on process restart.
+
+| Metric | Meaning |
+|---|---|
+| `xe_serve_prompt_tokens_total` | Full prompt length, including reused tokens |
+| `xe_serve_cached_tokens_total`, `xe_serve_prefill_tokens_total` | Prompt tokens reused from the cache and tokens newly computed in prefill |
+| `xe_serve_generation_tokens_total`, `xe_serve_decode_tokens_total` | All generated tokens and tokens generated after the first token of each request |
+| `xe_serve_prefill_seconds_total`, `xe_serve_decode_seconds_total` | Summed per-request phase durations. Durations can overlap under continuous batching |
+| `xe_serve_spec_drafted_tokens_total`, `xe_serve_spec_accepted_tokens_total` | Draft tokens submitted for target verification and accepted draft tokens |
+| `xe_serve_num_requests_running`, `xe_serve_num_requests_waiting` | Requests occupying a model slot and requests waiting for one |
+| `xe_serve_prefix_cache_hits_total`, `xe_serve_prefix_cache_misses_total` | Prefix reuse by tier (`live` or `snapshot`) and cache misses |
+| `xe_serve_prefix_cache_bytes` | Current host snapshot memory usage in bytes |
+
+A request cancelled before it starts contributes no work. If prefill is cancelled after it starts, its work counters reflect the prefix reused and the tokens computed so far.
+
+- Aggregate output tokens/s is `rate(xe_serve_generation_tokens_total[5m])`.
+- Prefill tokens per second of measured prefill time is `rate(xe_serve_prefill_tokens_total[5m]) / rate(xe_serve_prefill_seconds_total[5m])`. For decode, divide the corresponding `decode_tokens_total` and `decode_seconds_total` rates.
+- Draft acceptance is `rate(xe_serve_spec_accepted_tokens_total[5m]) / rate(xe_serve_spec_drafted_tokens_total[5m])` in windows with speculative activity.
+
 ---
 
 ---
