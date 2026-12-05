@@ -1,6 +1,7 @@
 #include "http_server.hpp"
 #include "qwen4_vision.hpp"
 #include "anthropic_api.hpp"
+#include "sampling_filter_json.hpp"
 #include "json_mini.hpp"
 #include "responses_api.hpp"
 
@@ -948,29 +949,17 @@ bool parse_sampling_overrides(const JsonVal& body, const xe2::SamplingParams& de
         if (k > 2147483647LL) k = 2147483647LL;
         s.top_k = (int)k;
     }
-    auto check_unsupported_penalty = [&](const char* name, double noop_val) -> bool {
-        if (!body.has(name) || body.at(name).type == JsonVal::Null) return true;
-        if (body.at(name).type != JsonVal::Number) {
-            err = std::string(name) + " must be a finite number";
+    if (!xe2::parse_sampling_filters(body, s, err)) return false;
+    if (body.has("typical_p") && body.at("typical_p").type != JsonVal::Null) {
+        if (body.at("typical_p").type != JsonVal::Number || !std::isfinite(body.at("typical_p").as_double(1.0))) {
+            err = "typical_p must be a finite number";
             return false;
         }
-        double v = body.at(name).as_double(noop_val);
-        if (!std::isfinite(v)) {
-            err = std::string(name) + " must be a finite number";
+        if (std::fabs(body.at("typical_p").as_double(1.0) - 1.0) > 1e-6) {
+            err = "typical_p is not supported by xe-serve (omit or pass 1.0)";
             return false;
         }
-        if (std::fabs(v - noop_val) > 1e-6) {
-            err = std::string(name) + " is not supported by xe-serve (omit or pass " +
-                  (noop_val == 0.0 ? "0" : "1.0") + ")";
-            return false;
-        }
-        return true;
-    };
-    if (!check_unsupported_penalty("presence_penalty", 0.0)) return false;
-    if (!check_unsupported_penalty("frequency_penalty", 0.0)) return false;
-    if (!check_unsupported_penalty("repetition_penalty", 1.0)) return false;
-    if (!check_unsupported_penalty("min_p", 0.0)) return false;
-    if (!check_unsupported_penalty("typical_p", 1.0)) return false;
+    }
     if (body.has("seed") && body.at("seed").type == JsonVal::Number) {
         s.seed = (uint64_t)body.at("seed").as_int((int64_t)defaults.seed);
     } else {

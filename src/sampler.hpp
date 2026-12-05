@@ -1,4 +1,5 @@
 #pragma once
+#include "sampling_params.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -9,16 +10,24 @@
 
 namespace xe2 {
 
-struct SamplingParams {
-    float temperature = 0.0f; // 0.0 => greedy argmax (exactness checks only)
-    float top_p = 1.0f;       // (0, 1]
-    int   top_k = 0;          // 0 => disabled
-    uint64_t seed = 42;
-};
-
 class Sampler {
     std::mt19937_64 rng_;
     std::vector<std::pair<int, float>> active_;
+
+    TokenPenaltyState penalties_;
+    std::vector<float> adjusted_logits_;
+
+    const float* adjusted(const float* logits, int vocab, const SamplingParams& p) {
+        if (!p.has_penalties()) return logits;
+        adjusted_logits_.assign(logits, logits + vocab);
+        penalties_.apply_to_logits(adjusted_logits_.data(), vocab, p);
+        return adjusted_logits_.data();
+    }
+
+    int record(int token, const SamplingParams& p) {
+        if (p.has_penalties()) penalties_.push_generated(token);
+        return token;
+    }
 
     // Exact argmax matching GPU kernels (strictly finite preference, tie-break lowest index).
     static int argmax_finite(const float* logits, int V) {
@@ -50,6 +59,9 @@ class Sampler {
         }
         const float inv_t = 1.0f / p.temperature;
         const float cutoff = mx - 30.0f * p.temperature;
+        const bool min_p_enabled = p.min_p > 0.0f;
+        const float threshold = min_p_enabled
+            ? std::max(cutoff, mx + p.temperature * std::log(p.min_p)) : cutoff;
         // A denormal temperature overflows 1/T to inf and (v - mx) * inf is NaN at v == mx, which would
         // poison every weight: that is greedy in practice, so sample greedily.
         if (!std::isfinite(inv_t)) {
@@ -58,7 +70,7 @@ class Sampler {
         }
         for (int i = 0; i < V; ++i) {
             float v = logits[i];
-            if (std::isfinite(v) && v > cutoff) {
+            if (std::isfinite(v) && (min_p_enabled ? v >= threshold : v > threshold)) {
                 active_.emplace_back(i, std::exp((v - mx) * inv_t));
             }
         }
@@ -121,10 +133,13 @@ class Sampler {
         if (!std::isfinite(mx)) { active_.emplace_back(idxs[0], 1.0f); return; }
         const float inv_t = 1.0f / p.temperature;
         const float cutoff = mx - 30.0f * p.temperature;
+        const bool min_p_enabled = p.min_p > 0.0f;
+        const float threshold = min_p_enabled
+            ? std::max(cutoff, mx + p.temperature * std::log(p.min_p)) : cutoff;
         if (!std::isfinite(inv_t)) { active_.emplace_back(idxs[0], 1.0f); return; } // see build_dist()
         for (int i = 0; i < K; ++i) {
             float v = vals[i];
-            if (std::isfinite(v) && v > cutoff) {
+            if (std::isfinite(v) && (min_p_enabled ? v >= threshold : v > threshold)) {
                 active_.emplace_back(idxs[i], std::exp((v - mx) * inv_t));
             }
         }
@@ -199,12 +214,15 @@ class Sampler {
 public:
     explicit Sampler(uint64_t seed = 42) : rng_(seed) { active_.reserve(1024); }
 
+    Sampler(const SamplingParams& p, const std::vector<int>& prompt) : Sampler(p.seed) {
+        if (p.repetition_penalty != 1.0f) penalties_.seed_prompt(prompt);
+    }
+
     int sample_one(const float* logits, int V, const SamplingParams& p) {
-        if (p.temperature <= 0.0f) {
-            return argmax_finite(logits, V);
-        }
+        logits = adjusted(logits, V, p);
+        if (p.temperature <= 0.0f) return record(argmax_finite(logits, V), p);
         build_dist(logits, V, p);
-        return draw_from_active();
+        return record(draw_from_active(), p);
     }
 
     // Exact lossless Target-Sample Matching against a point-mass draft candidate:
@@ -269,14 +287,11 @@ public:
     bool verify_draft_token_dist(const float* logits, int V, int draft_tok,
                                  const int* q_ids, const float* q_probs, int n_q,
                                  const SamplingParams& p, int& replacement_tok) {
-        if (p.temperature <= 0.0f) {
-            int g = argmax_finite(logits, V);
-            if (g == draft_tok) return true;
-            replacement_tok = g;
-            return false;
-        }
-        build_dist(logits, V, p);
-        return reject_sample_active(draft_tok, q_ids, q_probs, n_q, replacement_tok);
+        if (p.temperature <= 0.0f) return verify_draft_token(logits, V, draft_tok, p, replacement_tok);
+        build_dist(adjusted(logits, V, p), V, p);
+        const bool accepted = reject_sample_active(draft_tok, q_ids, q_probs, n_q, replacement_tok);
+        record(accepted ? draft_tok : replacement_tok, p);
+        return accepted;
     }
 
     bool verify_draft_token_dist_topk(const float* vals, const int* idxs, int K, int draft_tok,
