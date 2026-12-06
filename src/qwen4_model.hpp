@@ -9,6 +9,7 @@
 #include "qwen4_moe_residency.hpp"
 #include "qwen4_moe_tiers.hpp"
 #include "qwen4_ngram.hpp"
+#include "qwen4_pp_split.hpp"
 #include "qwen4_prefix_cache.hpp"
 #include "qwen4_loop_adapter.hpp"
 #include "qwen4_vision.hpp"
@@ -210,10 +211,12 @@ struct Q4SlotState {
 };
 
 class Qwen4TPGroup;
+class Qwen4PPGroup;
 class Qwen4DFlash2Drafter;
 
 class Qwen4Engine {
     friend class Qwen4TPGroup;
+    friend class Qwen4PPGroup;
     friend class Qwen4DFlash2Drafter;
 public:
     L0Runtime& l0_;
@@ -493,9 +496,19 @@ public:
     void* d_loop_delta_  = nullptr; // [max_batch_, 8192] F32
     void* d_loop_rms_a_  = nullptr; // [max_batch_, 4] F32
     void* d_loop_rms_ns_ = nullptr; // [max_batch_, 4] F32
-    int total_state_layers() const { return cfg_.num_layers + (int)loop_pass_layers_.size(); }
-    Q4LayerWeights& state_layer(int idx) { return idx < cfg_.num_layers ? layers_[idx] : loop_pass_layers_[idx - cfg_.num_layers]; }
-    const Q4LayerWeights& state_layer(int idx) const { return idx < cfg_.num_layers ? layers_[idx] : loop_pass_layers_[idx - cfg_.num_layers]; }
+    // Pipeline-parallel stage range [layer_begin_, layer_end_). A stand-alone engine owns every layer. Only owned layers
+    // hold weights, KV and state; the first stage owns the embedding / n-gram table, the last owns the final mixer and
+    // the lm_head. state_layer(i) indexes the owned layers (then the loop passes), so every state loop is stage-local.
+    int layer_begin_ = 0;
+    int layer_end_   = -1;
+    int  local_layers() const { return layer_end_ - layer_begin_; }
+    bool owns_layer(int l) const { return l >= layer_begin_ && l < layer_end_; }
+    bool pp_front() const { return layer_begin_ == 0; }
+    bool pp_back() const { return layer_end_ == cfg_.num_layers; }
+    bool pp_stage() const { return !(pp_front() && pp_back()); }
+    int total_state_layers() const { return local_layers() + (int)loop_pass_layers_.size(); }
+    Q4LayerWeights& state_layer(int idx) { return idx < local_layers() ? layers_[layer_begin_ + idx] : loop_pass_layers_[idx - local_layers()]; }
+    const Q4LayerWeights& state_layer(int idx) const { return idx < local_layers() ? layers_[layer_begin_ + idx] : loop_pass_layers_[idx - local_layers()]; }
 
     // Native MTP layer weights & states
     void* mtp_pre_emb_norm_ = nullptr;
@@ -730,7 +743,8 @@ public:
     Qwen4Engine(L0Runtime& l0, const std::string& kernel_dir, const std::string& model_dir,
                 const std::string& ngram_path = "", int max_seq = 32768, int max_batch = 1024,
                 int tp_rank = 0, int tp_size = 1, const SafetensorsStore* shared_st = nullptr,
-                const MoeCacheOptions& moe_cache = MoeCacheOptions{}, bool kv_int8 = false);
+                const MoeCacheOptions& moe_cache = MoeCacheOptions{}, bool kv_int8 = false,
+                int layer_begin = 0, int layer_end = -1);
     ~Qwen4Engine();
     Qwen4Engine(const Qwen4Engine&) = delete;
     Qwen4Engine& operator=(const Qwen4Engine&) = delete;
@@ -978,6 +992,76 @@ public:
     void read_topk_logits(int M, int K, float* out_vals, int* out_idxs);
     void read_all_logits(float* dst, int rows);
     void read_logits_row(int row, float* dst);
+};
+
+// Two-or-more-stage pipeline parallelism (--pp N): stage s runs layers [bounds_[s], bounds_[s+1]) on its own GPU. The only
+// data crossing a stage boundary is the flushed Hyper-Connection state [M, hc_count * H] BF16 (20 KiB per row at H = 2560),
+// copied P2P (zeCommandListAppendMemoryCopy between devices of one context) or through a pinned host buffer when the
+// devices cannot reach each other. Stages run one after another per step: this is memory capacity, not throughput, scaling.
+// The public surface mirrors Qwen4TPGroup so the serving templates in main.cpp take either group.
+class Qwen4PPGroup {
+public:
+    std::vector<std::unique_ptr<L0Runtime>> l0s_;
+    std::vector<std::unique_ptr<Qwen4Engine>> ranks_;   // one engine per stage; the name keeps template parity with Qwen4TPGroup
+    Qwen4Config cfg_;
+    int pp_size_ = 1;
+    int tp_size_ = 1;
+    int max_seq_ = 32768;
+    bool use_graph_replay_ = false;                     // stages run the immediate (non-recorded) step body
+    bool peer_p2p_ = false;
+    bool last_was_mtp_ = false;
+    std::vector<int> bounds_;                           // pp_size_ + 1 layer boundaries, bounds_[0] = 0, bounds_.back() = num_layers
+    void* h_hop_ = nullptr;                             // pinned host bounce buffer for the no-P2P hop
+    uint64_t hop_count_ = 0;
+    double hop_ms_total_ = 0.0;                         // XE_PP_HOP_STATS=1 only (adds a sync per hop)
+
+    // `split` holds the first layer of stages 1..pp-1 (--pp-split); empty picks the split that balances resident bytes.
+    // `moe_cache` applies to every stage (its slot sizing and host budget are divided per stage).
+    Qwen4PPGroup(const std::vector<int>& device_indices, bool force_spirv, const std::string& kernel_dir,
+                 const std::string& model_dir, const std::string& ngram_path, int max_seq, int max_batch, bool kv_int8,
+                 const std::vector<int>& split, const MoeCacheOptions& moe_cache);
+    ~Qwen4PPGroup();
+
+    // Hop timing: copies M rows of hc state stage 0 -> 1 `iters` times, each followed by a sync; microseconds.
+    void bench_hop(int M, int iters, double& mean_us, double& min_us);
+    void hop(int from_stage, int M);
+
+    void set_use_graph_replay(bool) {}
+    void warmup_graphs(int, bool) {}
+    void check_tp_errors() {}
+    void attach_loop_adapter(const std::string&, const std::string&, int) {
+        throw std::runtime_error("Fail-closed: --loop cannot combine with --pp");
+    }
+    void reset_state();
+    void set_vision_context(const Qwen4VisionContext& ctx);
+    void clear_vision_context();
+    size_t prefix_snapshot_bytes(int len, bool include_mtp) const;
+    std::shared_ptr<Q4PrefixEntry> capture_prefix_entry(const std::vector<int32_t>& tokens, bool include_mtp);
+    void restore_prefix_entry(const Q4PrefixEntry& entry);
+    std::shared_ptr<Q4PrefixEntry> capture_prefix_prefix(const std::vector<int32_t>& prompt, int len, bool include_mtp);
+    void init_slot_pool(int max_slots);
+    void select_slot(int slot_id);
+    void reset_slot(int slot_id);
+    void forward_slots_batch(const int* slot_ids, const int* tok_ids, const int* positions, int M,
+                             int* out_next_tokens, bool compute_topk = true);
+    void forward_batch(const int* tok_ids, const int* positions, int M, int* out_next_tokens,
+                       bool compute_lm_head = true, float* dump_last_logits = nullptr, bool is_verify = false,
+                       bool compute_topk = true);
+    bool can_layer_major_prefill() const { return false; }
+    int forward_prefill_layer_major(const int*, int, int, int, int*, bool, float*, bool = false,
+                                    const std::function<bool()>& = nullptr) { return 0; }
+    // Speculative decoding (MTP / DFlash) needs the embedding on the first stage and the pre-mixer residual on the last:
+    // not available across a pipeline. The stage engines load without the MTP layer, so cfg_.has_mtp is false.
+    void commit_verify(const int*, int, int, bool = false) {
+        throw std::runtime_error("Fail-closed: speculative verify/commit is not supported with --pp");
+    }
+    void drain_deferred() {}
+    void mtp_forward(const int*, const int*, int, bool, int*, bool = true, bool = true) {
+        throw std::runtime_error("Fail-closed: MTP is not supported with --pp");
+    }
+    void read_topk_logits(int M, int K, float* out_vals, int* out_idxs) { ranks_.back()->read_topk_logits(M, K, out_vals, out_idxs); }
+    void read_all_logits(float* dst, int rows) { ranks_.back()->read_all_logits(dst, rows); }
+    void read_logits_row(int row, float* dst) { ranks_.back()->read_logits_row(row, dst); }
 };
 
 } // namespace xe2

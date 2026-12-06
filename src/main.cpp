@@ -2753,6 +2753,11 @@ static uint64_t graph_records(const xe2::Qwen4TPGroup& g) {
     for (const auto& l : g.l0s_) n += l->records_;
     return n;
 }
+static uint64_t graph_records(const xe2::Qwen4PPGroup& g) {
+    uint64_t n = 0;
+    for (const auto& l : g.l0s_) n += l->records_;
+    return n;
+}
 
 // DFlash-2 block drafting for Qwen4 (RadixArk/Qwen4-35B-A3B-Dflash2). Each step: the drafter proposes K tokens
 // after cur_tok, one M=1+K target pass verifies them, commit_verify keeps the accepted prefix (GDN state, conv and
@@ -3219,7 +3224,7 @@ static void print_usage() {
         "           [--loop [DIR] [--loop-depth 2|3]] (experimental third-party Looped-Qwen4 add-on: layers 12-27 run 2-3x/tok;\n"
         "                                             T=3 ~half tok/s & +16.5 KiB VRAM/tok; install: xe-serve addon install loop)\n"
         "           [--vision <file_or_dir> | --no-vision] [--image <path>] (Native Qwen4 Vision)\n"
-        "           [--kernels <dir>] [--device 0] [--max-seq 32768] [--kv-dtype bf16|bf16-shared|int8-shared]\n"
+        "           [--kernels <dir>] [--device 0] [--pp N [--pp-split a[,b..]] [--devices csv]] [--max-seq 32768] [--kv-dtype bf16|bf16-shared|int8-shared]\n"
         "           [--kv-quant bf16|int8] (Qwen4 MoE full-attention KV cache; default bf16)\n"
         "           [--dflash2 <drafter_dir> [--dflash2-lmhead <c_int4.safetensors>] [--draft-k 1..7]]\n"
         "           [--dflash [qwen4_drafter_dir] [--dflash-k 1..7] [--dflash-vocab-map <ids.i32>]] (alias --dflash-model; Qwen4 MoE only)\n"
@@ -3242,7 +3247,13 @@ static void print_usage() {
         "  --moe-host-gb GiB|auto        Qwen4 MoE only: pinned host RAM for the routed experts (with --moe-cache-slots). auto (default):\n"
         "                                the full set when MemAvailable covers it plus 4 GiB, else all the RAM that is free. A value below the\n"
         "                                routed size caps tier 2; the rest is read from the checkpoint on a miss (O_DIRECT where the disk allows it;\n"
-        "                                bit-exact). Needs room for 320 experts. Env: XE_MOE_HOST_GB.\n\n"
+        "                                bit-exact). Needs room for 320 experts. Env: XE_MOE_HOST_GB.\n"
+        "  --pp N                        Qwen4 MoE only: pipeline parallelism, N stages on N GPUs (--devices csv, default 0..N-1). Stage s runs a\n"
+        "                                layer range and passes the 4H hyper-connection state to stage s+1 (P2P copy, pinned-host fallback). Gives\n"
+        "                                capacity, not speed: stages run one after another. Output is bit-identical to --pp 1. Works with resident\n"
+        "                                weights, --moe-cache-slots (per stage), --kv-quant int8, the prefix cache and --max-concurrent. Rejects --tp > 1,\n"
+        "                                --loop, --dflash and --mtp-k > 0. Default split balances resident bytes (non-expert bytes with the cache on).\n"
+        "  --pp-split a[,b..]            First layer of stages 1..N-1 (N-1 increasing indices) instead of the balanced split.\n\n"
         "Supported models (fail-closed DNR-014):\n"
         "  - Qwen3.5 / Qwen3.8 Hybrid (XeBit4, XeBit3.6m, XeBit3) + optional --dflash2\n"
         "  - Inkling-2-Mini (native NVFP4 / MXFP8) + built-in --dspark 1..7\n"
@@ -3310,6 +3321,8 @@ static int run_main(int argc, char** original_argv) {
     int port = 8000;
     int device_idx = 0;
     int tp_size = 1;
+    int pp_size = 1;            // --pp N: pipeline stages, one per GPU
+    std::string pp_split_arg;   // --pp-split a[,b..]: first layer of stages 1..pp-1; empty = balance resident bytes
     int max_concurrent = 1;
     int decode_steps_per_prefill = 1;
     int max_body_mb = 64;
@@ -3392,6 +3405,8 @@ static int run_main(int argc, char** original_argv) {
         else if (a == "--kernels") { kernel_dir = next_val(a, i); explicit_kernels = true; }
         else if (a == "--device") device_idx = parse_int(a, next_val(a, i));
         else if (a == "--tp") tp_size = parse_int(a, next_val(a, i));
+        else if (a == "--pp") pp_size = parse_int(a, next_val(a, i));
+        else if (a == "--pp-split") pp_split_arg = next_val(a, i);
         else if (a == "--devices") devices_csv = next_val(a, i);
         else if (a == "--max-concurrent") max_concurrent = parse_int(a, next_val(a, i));
         else if (a == "--decode-steps-per-prefill") decode_steps_per_prefill = parse_int(a, next_val(a, i));
@@ -3581,6 +3596,10 @@ static int run_main(int argc, char** original_argv) {
         if (moe_cache.enabled && tp_size > 1) {
             throw std::runtime_error("--moe-cache-slots supports --tp 1 only: the cache plans expert residency per card");
         }
+        if (pp_size < 1 || pp_size > 8) throw std::runtime_error("--pp must be in 1..8 (got " + std::to_string(pp_size) + ")");
+        if (pp_size > 1 && tp_size > 1) throw std::runtime_error("--pp > 1 cannot combine with --tp > 1: a pipeline stage is one GPU");
+        if (pp_size > 1 && want_loop) throw std::runtime_error("--pp > 1 cannot combine with --loop: the loop adapter re-runs layers across the whole stack");
+        if (pp_size == 1 && !pp_split_arg.empty()) throw std::runtime_error("--pp-split needs --pp N with N >= 2");
         if (moe_cache.enabled && want_loop) {
             throw std::runtime_error("--moe-cache-slots cannot combine with --loop: the loop adapter re-runs layers on the recorded graph path");
         }
@@ -3884,33 +3903,10 @@ static int run_main(int argc, char** original_argv) {
         }
     };
 
-    if (tp_size > 1) {
-        if (model_type != "qwen4_moe") {
-            std::fprintf(stderr, "Error: --tp > 1 is currently supported on qwen4_moe (got %s)\n", model_type.c_str());
-            return 1;
-        }
-        if (kv_dtype_str != "bf16") {
-            std::fprintf(stderr, "Qwen4 MoE engine supports --kv-dtype bf16 only\n");
-            return 1;
-        }
-        std::vector<int> dev_list;
-        if (!devices_csv.empty()) {
-            size_t p = 0;
-            while (p < devices_csv.size()) {
-                size_t c = devices_csv.find(',', p);
-                std::string tok_s = (c == std::string::npos) ? devices_csv.substr(p) : devices_csv.substr(p, c - p);
-                dev_list.push_back(std::stoi(tok_s));
-                if (c == std::string::npos) break;
-                p = c + 1;
-            }
-        } else {
-            for (int r = 0; r < tp_size; ++r) dev_list.push_back(r);
-        }
-        if ((int)dev_list.size() != tp_size) {
-            throw std::runtime_error("--devices count must match --tp " + std::to_string(tp_size));
-        }
-        int chunk = (prefill_chunk > 0) ? prefill_chunk : ((max_seq >= 2048) ? 2048 : 1024);
-        xe2::Qwen4TPGroup tp_engine(dev_list, force_spirv, kernel_dir, model_dir, ngram_table_path, max_seq, chunk, kv_int8);
+    // Serving body shared by the tensor-parallel and pipeline-parallel groups: both expose the surface the Qwen4
+    // serving templates use (forward_batch, slots, prefix snapshots, logits readback).
+    auto serve_qwen4_group = [&](auto& tp_engine, int chunk, const char* par_label, int par_size) -> int {
+        using GroupT = std::remove_reference_t<decltype(tp_engine)>;
         if (no_graph) tp_engine.set_use_graph_replay(false);
         if (!loop_dir.empty() && loop_depth > 1) tp_engine.attach_loop_adapter(kernel_dir, loop_dir, loop_depth);
         std::unique_ptr<xe2::Qwen4DFlash2Drafter> dflash;
@@ -3945,7 +3941,7 @@ static int run_main(int argc, char** original_argv) {
             hcfg.host = host; hcfg.port = port; hcfg.cors_origin = cors_origin;
             hcfg.model_id = served_model_name.empty() ? default_model_name(model_dir) : served_model_name;
             hcfg.model_family = model_type;
-            hcfg.device_name = tp_engine.l0s_[0]->device_name_ + " x" + std::to_string(tp_size) + " (TP=" + std::to_string(tp_size) + ")";
+            hcfg.device_name = tp_engine.l0s_[0]->device_name_ + " x" + std::to_string(par_size) + " (" + par_label + "=" + std::to_string(par_size) + ")";
             double vram_tot = 0.0;
             for (const auto& l : tp_engine.l0s_) vram_tot += (double)l->alloc_device_bytes_ / 1073741824.0;
             hcfg.vram_gib = vram_tot;
@@ -3982,8 +3978,8 @@ static int run_main(int argc, char** original_argv) {
                             ? (" + host LRU budget=" + std::to_string(prefix_cache.max_bytes() >> 20) + " MiB").c_str()
                             : (prefix_cache.enabled() ? " only, host LRU=0 MiB" : ""));
             if (max_concurrent > 1) {
-                Qwen4BatchScheduler<xe2::Qwen4TPGroup> sched(tp_engine, max_concurrent, chunk, mtp_k, eos_ids,
-                                                             &prefix_cache, vision_enc.get(), decode_steps_per_prefill);
+                Qwen4BatchScheduler<GroupT> sched(tp_engine, max_concurrent, chunk, mtp_k, eos_ids,
+                                                  &prefix_cache, vision_enc.get(), decode_steps_per_prefill);
                 return serve_or_repl(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
                     return sched.submit(req, std::move(cb));
                 });
@@ -4017,6 +4013,69 @@ static int run_main(int argc, char** original_argv) {
                                nullptr, nullptr, cli_vis_ctx.active() ? &cli_vis_ctx : nullptr);
         finish_cli_io(dec);
         return rc;
+    };
+
+    if (tp_size > 1) {
+        if (model_type != "qwen4_moe") {
+            std::fprintf(stderr, "Error: --tp > 1 is currently supported on qwen4_moe (got %s)\n", model_type.c_str());
+            return 1;
+        }
+        if (kv_dtype_str != "bf16") {
+            std::fprintf(stderr, "Qwen4 MoE engine supports --kv-dtype bf16 only\n");
+            return 1;
+        }
+        std::vector<int> dev_list;
+        if (!devices_csv.empty()) {
+            size_t p = 0;
+            while (p < devices_csv.size()) {
+                size_t c = devices_csv.find(',', p);
+                std::string tok_s = (c == std::string::npos) ? devices_csv.substr(p) : devices_csv.substr(p, c - p);
+                dev_list.push_back(std::stoi(tok_s));
+                if (c == std::string::npos) break;
+                p = c + 1;
+            }
+        } else {
+            for (int r = 0; r < tp_size; ++r) dev_list.push_back(r);
+        }
+        if ((int)dev_list.size() != tp_size) {
+            throw std::runtime_error("--devices count must match --tp " + std::to_string(tp_size));
+        }
+        int chunk = (prefill_chunk > 0) ? prefill_chunk : ((max_seq >= 2048) ? 2048 : 1024);
+        xe2::Qwen4TPGroup tp_engine(dev_list, force_spirv, kernel_dir, model_dir, ngram_table_path, max_seq, chunk, kv_int8);
+        return serve_qwen4_group(tp_engine, chunk, "TP", tp_size);
+    }
+
+    if (pp_size > 1) {
+        if (!qwen4_moe_type) {
+            std::fprintf(stderr, "Error: --pp > 1 is currently supported on Qwen4 MoE model types (got %s)\n", model_type.c_str());
+            return 1;
+        }
+        if (kv_dtype_str != "bf16") {
+            std::fprintf(stderr, "Qwen4 MoE engine supports --kv-dtype bf16 only\n");
+            return 1;
+        }
+        if (!dflash_dir.empty()) throw std::runtime_error("--pp > 1 cannot combine with --dflash: speculative verify needs one engine");
+        if (mtp_k > 0) throw std::runtime_error("--pp > 1 cannot combine with --mtp-k > 0: the MTP head needs the embedding and the last hidden state on one GPU");
+        std::vector<int> dev_list;
+        auto split_csv = [](const std::string& csv, const char* what) {
+            std::vector<int> out;
+            size_t p = 0;
+            while (p < csv.size()) {
+                size_t c = csv.find(',', p);
+                const std::string tok_s = (c == std::string::npos) ? csv.substr(p) : csv.substr(p, c - p);
+                try { out.push_back(std::stoi(tok_s)); } catch (...) { throw std::runtime_error(std::string(what) + " expects comma-separated integers (got '" + csv + "')"); }
+                if (c == std::string::npos) break;
+                p = c + 1;
+            }
+            return out;
+        };
+        if (!devices_csv.empty()) dev_list = split_csv(devices_csv, "--devices");
+        else for (int r = 0; r < pp_size; ++r) dev_list.push_back(r);
+        if ((int)dev_list.size() != pp_size) throw std::runtime_error("--devices count must match --pp " + std::to_string(pp_size));
+        const std::vector<int> pp_split = pp_split_arg.empty() ? std::vector<int>{} : split_csv(pp_split_arg, "--pp-split");
+        int chunk = (prefill_chunk > 0) ? prefill_chunk : ((max_seq >= 2048) ? 2048 : 1024);
+        xe2::Qwen4PPGroup pp_engine(dev_list, force_spirv, kernel_dir, model_dir, ngram_table_path, max_seq, chunk, kv_int8, pp_split, moe_cache);
+        return serve_qwen4_group(pp_engine, chunk, "PP", pp_size);
     }
 
     xe2::L0Runtime l0(device_idx);

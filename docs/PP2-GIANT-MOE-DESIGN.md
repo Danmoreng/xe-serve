@@ -1,14 +1,14 @@
 # Two-stage pipeline parallelism for giant MoE on 2 x B70 (design)
 
-Design for `--pp 2` in xe-serve, aimed at `Qwen3.8-Flash-Next` (180B total, 120.8B routed) on two Arc Pro B70 cards with 60 GiB of host RAM. Nothing here was run on silicon except the kernels it depends on. Every number is labeled **measured**, **[I]** (inferred from arithmetic on stated inputs) or **assumed**. The arithmetic is reproducible from the script in the last section.
+Design for `--pp 2` in xe-serve, aimed at `Qwen3.8-Flash-Next` (180B total, 120.8B routed) on two Arc Pro B70 cards with 60 GiB of host RAM. The `--pp N` engine (P1, P2) is implemented and was run live on Qwen4-35B-A3B XeBit4.3 (section 9). The Flash-Next numbers in sections 3-5 remain models: no Flash-Next checkpoint was loadable on the test host. Every number is labeled **measured**, **[I]** (inferred from arithmetic on stated inputs) or **assumed**. The arithmetic is reproducible from the script in the last section.
 
 ## 1. Status
 
 | Goal | Ready | Missing |
 |---|---|---|
 | Kernels for the Flash-Next geometry | Yes. E=512, top_k=10, I=640, H=2560 kernels are complete, 0 B spill on `bmg_g21` and `bmg_g31` (`docs/QWEN38-FLASH-NEXT-PORT-CHECKLIST.md`, section D) | Whole-model run needs a checkpoint and the PLE guard (`ple_embed_dim != 2048`) |
-| `--pp 2` engine | No. No layer-range partition, no two-device engine, no hop | P1-P3 below |
-| Hop transport | Partly. `L0Runtime::can_access_peer` and `alloc_device_peer` exist for TP; P2P bandwidth measured at 14.32 GB/s | Latency of one hop was **not measured** (10-25 us is **[I]**) |
+| `--pp N` engine | Yes (P1, P2). Layer-range stages, balanced auto split or `--pp-split`, P2P hop with pinned-host fallback, resident weights or the 3-tier MoE cache. `--pp 2` against `--pp 1` gives identical tokens and logits on Qwen4-35B-A3B XeBit4.3 (section 9) | P3 two windows; layer-major prefill, MTP, DFlash and `--loop` are rejected under `--pp` |
+| Hop transport | Yes. P2P copy measured: 9.5 us mean for 16 KiB (M=1, H=2048), 650 us for 8 MiB (M=512, 12.9 GB/s) | Hop at H=2560 (20 KiB) not measured; it moves the same way (inferred) |
 | XeBit3 fully resident on 2 x 30.3 GiB | Yes on paper, **[I]**: 0.26 GiB free on GPU 1 | Needs a measured non-expert footprint from xe-serve, not XeStrata's |
 | XeBit4.3 | No. 20.9 percent of the experts must live in host RAM **[I]** | Residency work (Track B v2) and a measured miss rate |
 | Drafter for Flash-Next | MTP head only | No DFlash drafter exists for this model |
@@ -87,8 +87,8 @@ Each step ends in a check. Nothing starts on GPU 0 unless the step says so.
 
 | # | Step | Check |
 |---|---|---|
-| P1 | Layer-range engine. Add `--pp 2` and a layer split (default 24/24). One `Qwen4Engine` per card owns layers `[a, b)`, its own KV and its own expert cache. Stage 1 owns the final HC norm, lm_head and the MTP head | `top_k=8`, E=256 model, `--pp 2` against `--pp 1`: tokens and logits SHA-256 identical (the same bit-exact contract as the TP=2 tests) |
-| P2 | Hop. Write the 20 KiB x M HC state from stage 0 into a peer-written buffer on stage 1 (`alloc_device_peer`), signal with an epoch flag as the TP all-reduce does. Measure latency with a ping-pong test on two idle cards | Ping-pong latency for 20 KiB and 160 KiB, 10000 round trips, p50 and p99. Replaces every **[I]** latency in this document |
+| P1 (done) | Layer-range engine. Add `--pp 2` and a layer split (default 24/24). One `Qwen4Engine` per card owns layers `[a, b)`, its own KV and its own expert cache. Stage 1 owns the final HC norm, lm_head and the MTP head | `top_k=8`, E=256 model, `--pp 2` against `--pp 1`: tokens and logits SHA-256 identical (the same bit-exact contract as the TP=2 tests) |
+| P2 (done) | Hop. Write the 20 KiB x M HC state from stage 0 into a peer-written buffer on stage 1 (`alloc_device_peer`), signal with an epoch flag as the TP all-reduce does. Measure latency with a ping-pong test on two idle cards | Ping-pong latency for 20 KiB and 160 KiB, 10000 round trips, p50 and p99. Replaces every **[I]** latency in this document |
 | P3 | Two windows. Split a verify batch of M tokens into two windows and overlap stage 0 of window 2 with stage 1 of window 1 | Same tokens as P1; step time at M=5 and M=8 against the table in section 4 |
 | P4 | Plain-decode benchmark, XeBit3, resident, M=1 | Kill criterion: below 60 tok/s means the engine overhead, not the architecture, is the problem. Stop and profile before P5 |
 | P5 | MTP4 on top of P3, then residency for XeBit4.3 | Measured miss rate per layer; accepted tokens per step; compare with the break-even in section 5 |
@@ -97,11 +97,13 @@ Order reason: P1 and P2 are independent of the checkpoint (the E=256 control mod
 
 ## 7. Not tested
 
-- Hop latency (all 10-25 us figures), all-reduce latency, the 300 and 500 GB/s bandwidths on the full model.
+- Hop latency at H=2560, all-reduce latency, the 300 and 500 GB/s bandwidths on the full model.
 - Non-expert VRAM of xe-serve on Flash-Next (taken from XeStrata), KV size at other contexts.
 - XeBit3 bits per weight on a real checkpoint (3.25 is arithmetic from the tensor layout).
 - Routing skew: every miss and unique-expert figure assumes uniform routing.
-- Any end-to-end run of Flash-Next in xe-serve: no checkpoint is on this host.
+- Any end-to-end run of Flash-Next in xe-serve: the XeBit3 checkpoint was still being written on the test host.
+- `--pp` with the 3-tier cache at `top_k=10`, `I=640` (guards lifted from the source audit, no silicon run).
+- Two-GPU runs on any other model type or `--kv-dtype` other than bf16 (rejected under `--pp`).
 
 ## 8. Reproduce the numbers
 
@@ -124,3 +126,36 @@ T = lambda m, b, bw: (1.43 * GiB + L * (U(m) + 1) * W * b / 8) / bw
 tp = lambda m, b, bw: T(m, b, bw) / 2 + 48 * (2 * 25e-6 + H * 2 * m / 14.32e9)
 pp_win = lambda m, b, bw: 1.5 * T(m // 2, b, bw) + 2 * 25e-6
 ```
+
+## 9. Measured: `--pp 2` on Qwen4-35B-A3B XeBit4.3
+
+Setup, **measured**. Two Arc Pro B70 on the test host (PCIe Gen4 x8), `Qwen4-35B-A3B-XeBit4.3`, `--max-seq 8192`, prompt 3000 tokens, 48 greedy tokens, same binary for every cell. Auto split 21/19 layers (`pp_balanced_bounds`, lm_head weight added to the back stage). `--pp 1` is the control in every pair.
+
+Hop latency (startup bench, `XE_PP_HOP_STATS=1` adds a sync per hop):
+
+| Hop | Payload | Mean | Min | Rate |
+|---|---|---|---|---|
+| P2P, M=1 | 16 KiB | 9.5 us | 8.7 us | n/a (latency-bound) |
+| P2P, M=512 | 8 MiB | 650 us | 647 us | 12.9 GB/s |
+| Pinned-host fallback (`XE_PP_NO_P2P=1`), M=1 | 16 KiB | 21 us | n/a | n/a |
+| Pinned-host fallback, M=512 | 8 MiB | 1341 us | n/a | 6.3 GB/s |
+
+At M=1 the hop costs about 10 us per token against a step of about 8.5 ms (0.1 percent). A 20 KiB Flash-Next hop is the same order **[I]**.
+
+Parity, tokens and logits (full-vocabulary logit dump compared byte for byte), all `ndiff == 0`:
+
+| Pair | Result |
+|---|---|
+| `--pp 1` graph against `--pp 1` immediate | identical |
+| `--pp 1` against `--pp 2` (auto 21/19) | identical |
+| `--pp 2 --pp-split 10` | identical |
+| `--pp 2` host-bounce hop | identical |
+| `--kv-quant int8`, pp1 against pp2 | identical |
+| Chat (120 tokens), short prompt (64 tokens) | identical |
+| Sampled (temp 0.8, top-p 0.9, top-k 40, seed 3), with and without repetition and presence penalties | identical |
+| MoE cache 64 slots: pp1, pp2 full host mirror, pp2 `--moe-host-gb 4` (tier-3 O_DIRECT reads) | identical to the resident pp1 reference |
+| HTTP `/v1/chat/completions`, prefix cache on: sequential, repeat, 4132-token shared prefix, 2 concurrent (`--max-concurrent 2` and `1`) | identical content, usage and `cached_tokens` |
+
+Decode speed, **measured**, n=6 interleaved (pp1, pp2, pp1, ...), warm, 40-token prompt, 127 decode steps: pp1 116.1-117.4 tok/s, pp2 116.8-118.0 tok/s. PP gives capacity, not speed: the stages run one after the other, so the step time is the one-card time plus the hop. An earlier sweep showed three pp2 runs at 36-53 tok/s while a 4-core Python job ran on the host. Six interleaved reruns did not reproduce it, with a Python job still using 120-300 percent CPU in five of them (load average about 4.4, against about 9 during the slow runs). Cause **unexplained**; load is a guess, not a finding. The slow runs are not in the range above.
+
+Not covered by this evidence: P3 (two windows), prefill speed gains (3000-token prefill 4936-6033 tok/s on pp2 against 2694-6822 on pp1, spread dominated by a cold n-gram page cache), and any Flash-Next shape.

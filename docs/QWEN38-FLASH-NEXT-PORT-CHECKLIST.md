@@ -169,25 +169,32 @@ Gate for every row marked closed: `kernels/build_all.sh` 0-spill on `bmg_g21` an
 | B4.14 `comb_norm_actq8_inj` (+`_ar`) | Open, specialised to H = 2048 | Opt-in W8A8 family (`XE_LEGACY_W8A8_HC`, `XE_HC_FAST`) and the TP fused all-reduce. Other widths take the generic chain; `--tp > 1` with H != 2048 is rejected by the guard |
 | B4.15 BF16 HC 3-kernel chain, `up_mix_fused` | Closed | the audit found these H-generic: K loops, tile counts and strides derive from runtime `H`. Only the host gate (`hc_std`) blocked them. H = 2048 and 2560, M = 1, 2, 5, 8 against CPU |
 | B4.16 W8A16 HC (decode Split-K, prefill) | Closed | already H-generic (K loops, `K/32` tile count, scratch `[N/16,16,8,16]` with `N = 256`, arrival counters `N/16 + H/128`). The "high spill risk, hand-scheduled for 8192" entry in section B4 was not measured: the kernels needed no change and spill 0 B at both GRF modes. H = 2048 and 2560, decode M = 1, 2, 5, 8 (second launch on unreset counters, fused FWHT128 `rot_out`), prefill M = 40 and 100 against CPU |
-| B5.17 n-gram table | Closed | header v2 (`num_heads`, `heads_per_ngram`), `check_geometry` against `config.json`, `convert_ngram_lm4.py` writes the codebook at the v1 or v2 offset (pinned by `static_assert`); 116 CPU checks |
+| B5.17 n-gram table | Closed | header v2 (`num_heads`, `heads_per_ngram`), `check_geometry` against `config.json`, `convert_ngram_lm4.py` writes the codebook at the v1 or v2 offset (pinned by `static_assert`). Flash-Next table geometry: 16 heads x 160 (`head_dim` 160, `row_bytes` 80, `heads_per_ngram` 8, `ngram_lm4_row160.bin`), `ple_embed_dim` 2560. The loader always reads the 16 FP32 centroids from the header (v2 offset 584), never the 35B constants; the test uses non-35B centroids and checks the decode against them (3683 CPU checks in `test_qwen4_ngram_geometry`) |
 | B5.18, B5.19 | Closed by audit | no change needed for `hc_count = 4`, `ple_dim = H` |
+| PLE projection at `ple_embed_dim` 2560 (and any `H % 128 == 0`, `H <= 4096`) | Closed | PLE chain kernels take the width at runtime; `ple_embed_dim == 2048` stays bit-identical to the pre-change binary. Silicon: PLE chain at 2048 (regression) and 2560, section [12] of `test_qwen38_kernels_gpu` |
+| `hc_lowrank` 320 (was 256) | Closed | new kernel arguments keep the `K_lr = 256` behaviour for the 35B control; silicon at `hc_lowrank` 320 in the HC tests |
+| `ple_layer_ids` | Closed | read from `config.json` as 1-based (`[2]` means `layers.1.ple.*`), not hardcoded. Both cached Flash-Next configs (BF16 and FP8) carry `[2]`; an earlier note that FP8 uses `[1]` is wrong. The PLE step runs when `l == ple_layer_idx`, so layer 0 and a PLE layer in the second pipeline stage both work |
+| `--pp N` (B6.21, engine part) | Closed, live parity on Qwen4-35B-A3B | `docs/PP2-GIANT-MOE-DESIGN.md` section 9: `--pp 2` against `--pp 1` identical tokens and logits (resident, int8 KV, split override, host-bounce hop, sampled, MoE cache, HTTP), hop 9.5 us (16 KiB), decode 116.8-118.0 against 116.1-117.4 tok/s. Rejected under `--pp`: `--tp > 1`, `--loop`, MTP, DFlash, layer-major prefill |
+| MoE cache at `top_k = 10`, `I = 640` | Guards lifted, not run on silicon | the cache required `top_k == 8` and `I` in {128, 256, 512}; it now accepts `top_k` 1-16 and `I % 128 == 0`, `I <= 2048`, from a source audit (`silu_actq8_had128` already handles I = 640). The Qwen4-35B-A3B cache runs (E = 256, top_k = 8) are bit-identical under `--pp 2`; the top_k = 10 cache path is untested |
 | B6.20 `K <= 8192` | Closed for the INT8 tier | envelope is `max(4H, GDN value dim, QSA q dim, H)` from the config. The dense XMX route keeps its own `K <= 8192` condition and falls through to the GEMV kernels (slower, not wrong) |
-| B6.21 memory envelope | Open | design belongs with Track B v2 residency |
+| B6.21 memory envelope | Engine closed, real weights unmeasured | `--pp N` and the per-stage 3-tier MoE cache are implemented (`docs/PP2-GIANT-MOE-DESIGN.md` section 9); VRAM and RAM fit on the real checkpoint is still arithmetic |
 
 ### Kernel-complete, not model-complete
 
 Every kernel in section B now runs at the Flash-Next geometry on silicon at 0 B spill, or is not on the Flash-Next path (B1.1, B4.14). Evidence for this revision:
 
 - `kernels/build_all.sh`: 19 artifacts, 0 spills on `bmg_g21` and `bmg_g31`, kernel counts unchanged (94/53/14 checked kernels; the 128-GRF decode builds check 78/43/7).
-- `tests/audit_static.py` 6/6, host build with 0 warnings, `tests/test_qwen4_ngram_geometry.cpp` 116 checks.
-- `tests/test_qwen38_kernels_gpu.cpp` on GPU 1: 1090 checks, 0 failed (131 before this change). Negative controls: the `cae1aad` bucket kernel fails the E = 512 check; the `cae1aad` grouped family differs from the `_sh` reference on 34,811 of 45,056 elements of a top_k = 10 batch; a mutant with the old 8-way shared split fails the shared-split check.
+- `tests/audit_static.py` 6/6, host build with 0 warnings, `tests/test_qwen4_ngram_geometry.cpp` 3683 checks, `tests/test_qwen4_pp_split_cpu.cpp` 807 checks.
+- `tests/test_qwen38_kernels_gpu.cpp` on GPU 1: 1152 checks, 0 failed (1090 before the PLE-2560 and HC-320 tests, 131 before the kernel port). Negative controls: the `cae1aad` bucket kernel fails the E = 512 check; the `cae1aad` grouped family differs from the `_sh` reference on 34,811 of 45,056 elements of a top_k = 10 batch; a mutant with the old 8-way shared split fails the shared-split check.
 - Whole-model old-versus-new regression on Qwen4-35B-A3B (E = 256, top_k = 8, `cae1aad` binary against this branch): x43 serial, evalseq, 2k prefill and DFlash K=7 tokens, x49 serial, 2k prefill and evalseq: tokens and logits SHA-256 identical in every cell.
 
-The itemized guard in `load_config_and_weights` now rejects only: `ple_embed_dim != 2048` (the PLE projection and hash fan-out are not qualified), `hidden_size != 2048` with `--tp > 1` (fused all-reduce), `hidden_size % 128 != 0` or `> 4096`, and the geometry items that did not change (`hc_count`, `head_dim`, GDN dims, `num_experts > 512`, `top_k > 16`, `moe_intermediate_size % 128`). What still blocks a Flash-Next run:
+The itemized guard in `load_config_and_weights` now rejects only: `hidden_size != 2048` with `--tp > 1` (fused all-reduce), `hidden_size % 128 != 0` or `> 4096`, and the geometry items that did not change (`hc_count`, `head_dim`, GDN dims, `num_experts > 512`, `top_k > 16`, `moe_intermediate_size % 128`). What still blocks a Flash-Next run:
 
 | Blocker | Owner | Note |
 |---|---|---|
-| `ple_embed_dim != 2048` | PLE port (B5) | table layout and header v2 are done; the projection kernels are not run at the new width |
-| B6.21 memory envelope | Track B v2 residency and `docs/PP2-GIANT-MOE-DESIGN.md` | XeBit3 fits on 2 x 30.3 GiB with 0.26 GiB free on GPU 1 (inferred); XeBit4.3 needs 12.6 GiB of offload |
-| No Flash-Next checkpoint on the test host | storage | the grouped and HC paths are tested with random weights, not end to end |
+| No loadable Flash-Next checkpoint on the test host | storage | the XeBit3 directory was still being written (config, index and 131 shards); the grouped, HC, PLE-2560 and `--pp` paths are tested with random weights and on Qwen4-35B-A3B, not end to end on Flash-Next |
+| MoE cache at `top_k = 10`, `I = 640` | silicon run | guards lifted from a source audit; needs a run on the real checkpoint with `--vram-cap` / `--moe-host-gb` on 1 x B70 |
+| B6.21 memory envelope on real weights | measurement | XeBit3 fits on 2 x 30.3 GiB with 0.26 GiB free on GPU 1 (inferred, not measured); XeBit4.3 needs 12.6 GiB of offload |
 | TP with H != 2048 | optional | the fused all-reduce is hand-scheduled for H = 2048; `--pp 2` needs no kernel change |
+
+Known gap outside this port: `test_wave3_cpu` reports 5 failed checks. The same 5 fail on the base commit `004687c` (built from `git archive`), so they predate this branch.

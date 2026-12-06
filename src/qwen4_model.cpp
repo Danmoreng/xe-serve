@@ -1030,9 +1030,14 @@ Q4Linear upload_bf16_rows_as_int8_vnni(L0Runtime& l0, const uint16_t* rows, int 
 Qwen4Engine::Qwen4Engine(L0Runtime& l0, const std::string& kernel_dir, const std::string& model_dir,
                          const std::string& ngram_path, int max_seq, int max_batch,
                          int tp_rank, int tp_size, const SafetensorsStore* shared_st,
-                         const MoeCacheOptions& moe_cache, bool kv_int8)
+                         const MoeCacheOptions& moe_cache, bool kv_int8, int layer_begin, int layer_end)
     : l0_(l0), max_seq_(max_seq), max_batch_(max_batch), tp_rank_(tp_rank), tp_size_(tp_size), kv_int8_(kv_int8), kernel_dir_(kernel_dir),
       moe_opt_(moe_cache) {
+    layer_begin_ = layer_begin;
+    layer_end_ = layer_end;
+    if (tp_size_ != 1 && (layer_begin != 0 || layer_end >= 0)) {
+        throw std::runtime_error("Fail-closed: a pipeline stage (--pp) cannot also be a tensor-parallel rank (--tp)");
+    }
     if (max_batch_ < 8) max_batch_ = 8;
     if (max_batch_ > 2048) max_batch_ = 2048;
     if (moe_opt_.enabled && tp_size_ != 1) {
@@ -1340,6 +1345,11 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
     cfg_.hc_count = tc.has("hc_count") ? (int)tc.at("hc_count").as_int() : 4;
     cfg_.hc_lowrank = tc.has("hc_lowrank") ? (int)tc.at("hc_lowrank").as_int() : 256;
     cfg_.num_layers = (int)tc.at("num_hidden_layers").as_int();
+    if (layer_end_ < 0) layer_end_ = cfg_.num_layers;
+    if (layer_begin_ < 0 || layer_begin_ >= layer_end_ || layer_end_ > cfg_.num_layers) {
+        throw std::runtime_error("Fail-closed: pipeline stage layers [" + std::to_string(layer_begin_) + ", " + std::to_string(layer_end_) +
+                                 ") outside 0.." + std::to_string(cfg_.num_layers));
+    }
     cfg_.num_heads = (int)tc.at("num_attention_heads").as_int();
     cfg_.num_kv_heads = (int)tc.at("num_key_value_heads").as_int();
     cfg_.head_dim = (int)tc.at("head_dim").as_int();
@@ -1362,7 +1372,10 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
     cfg_.ple_embed_dim = tc.has("ple_embed_dim") ? (int)tc.at("ple_embed_dim").as_int() : 2048;
     cfg_.ple_conv_kernel = tc.has("ple_conv_kernel_size") ? (int)tc.at("ple_conv_kernel_size").as_int() : 4;
     if (tc.has("ple_layer_ids") && !tc.at("ple_layer_ids").arr.empty()) {
-        cfg_.ple_layer_idx = (int)tc.at("ple_layer_ids").arr[0].as_int() - 1; // config ids are 1-based
+        // Config ids are 1-based ([2] -> layer 1, the checkpoint's `layers.1.ple.*`). Exactly one PLE layer is supported.
+        if (tc.at("ple_layer_ids").arr.size() != 1) throw std::runtime_error("Fail-closed: ple_layer_ids has " + std::to_string(tc.at("ple_layer_ids").arr.size()) + " entries; the engine holds one PLE layer");
+        cfg_.ple_layer_idx = (int)tc.at("ple_layer_ids").arr[0].as_int() - 1;
+        if (cfg_.ple_layer_idx < 0 || cfg_.ple_layer_idx >= cfg_.num_layers) throw std::runtime_error("Fail-closed: ple_layer_ids " + std::to_string(cfg_.ple_layer_idx + 1) + " outside 1.." + std::to_string(cfg_.num_layers));
     }
     cfg_.ngram_size = tc.has("ngram_size") ? (int)tc.at("ngram_size").as_int() : 3;
     cfg_.heads_per_ngram = tc.has("heads_per_ngram") ? (int)tc.at("heads_per_ngram").as_int() : 8;
@@ -1407,11 +1420,17 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
         if ((cfg_.moe_intermediate_size % 128) != 0) bad.push_back("moe_intermediate_size % 128 != 0: needs a non-128-row MoE activation kernel");
         if (cfg_.indexer_n_heads != 4 || cfg_.indexer_kv_heads != 1 || cfg_.indexer_head_dim != 128) bad.push_back("QSA indexer geometry != 4 query heads / 1 KV head / dim 128: indexer kernels hardcode those strides");
         if (cfg_.rotary_dim != 64) bad.push_back("rotary_dim != 64: RoPE kernels assume 32 inverse-frequency pairs");
-        if (cfg_.hc_lowrank != 256) bad.push_back("hc_lowrank != 256: fused Hyper-Connection kernels assume a 256-wide low-rank projection");
+        // hc_lowrank: 256 (Qwen4-35B-A3B) and 320 (Flash-Next). The BF16 up_mix_fused and the W8A16 up decode/prefill kernels take
+        // K_lr at launch (32 or 40 uint4 chunks, 8 or 10 VNNI tiles); the down kernels and the generic chain already took N at launch.
+        if (cfg_.hc_lowrank != 256 && cfg_.hc_lowrank != 320) bad.push_back("hc_lowrank not in {256, 320}: the HC up-projection kernels are qualified for K_lr = 256 and 320 only");
         if (cfg_.gdn_conv_kernel != 4) bad.push_back("linear_conv_kernel_dim != 4: GDN convolution kernels assume kernel width 4");
         if (cfg_.ple_conv_kernel != 4) bad.push_back("ple_conv_kernel_size != 4: PLE convolution kernels assume kernel width 4");
         if (cfg_.indexer_compress_ratio != 4 || cfg_.indexer_budget != 2048) bad.push_back("QSA indexer compression/budget != 4x/2048: pooling and topk512 kernels assume those constants");
-        if (cfg_.ple_embed_dim != 2048) bad.push_back("ple_embed_dim != 2048: the n-gram table gather is width-parameterized (header v2, num_heads x 128), but PLE key/value projection shapes and the 20-head table hash fan-out are not qualified end to end");
+        // PLE: key/value projections are BF16 GEMVs with K = ple_embed_dim (gemv_s8: K % 128 == 0, any N) and an M > 8 GEMM
+        // (K % 32 == 0); the gate/norm/conv kernels run on H and 4H only. ple_embed_dim 2048 and 2560 run on silicon in
+        // tests/test_qwen38_kernels_gpu.cpp.
+        if ((cfg_.ple_embed_dim & 127) != 0 || cfg_.ple_embed_dim > 4096) bad.push_back("ple_embed_dim % 128 != 0 or > 4096: the PLE key/value BF16 GEMV needs K % 128 == 0");
+        if (cfg_.ple_conv_kernel != 4) bad.push_back("ple_conv_kernel_size != 4: qwen4_ple_dilated_conv_add_bf16 is a 4-tap, dilation-3 kernel");
         if (!bad.empty()) {
             std::string msg = "Fail-closed: Qwen4 checkpoint geometry exceeds the compiled kernel specializations:";
             for (const auto& b : bad) msg += "\n  - " + b;
@@ -1419,6 +1438,9 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
             throw std::runtime_error(msg);
         }
     }
+    // The routed-expert cache plans P = M * top_k <= 64 decode pairs (MoeDecodePlan::kMaxPairs): cap the decode batch to fit.
+    if (moe_opt_.enabled && max_decode_batch_ * cfg_.top_k > MoeDecodePlan::kMaxPairs)
+        max_decode_batch_ = std::max(1, MoeDecodePlan::kMaxPairs / cfg_.top_k);
     if (tp_size_ < 1 || tp_rank_ < 0 || tp_rank_ >= tp_size_ ||
         (cfg_.gdn_num_k_heads % tp_size_) != 0 || (cfg_.gdn_num_v_heads % tp_size_) != 0 ||
         (cfg_.num_heads % tp_size_) != 0 || (cfg_.moe_intermediate_size % (tp_size_ * 128)) != 0) {
@@ -1451,7 +1473,10 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
     // Load host-resident flat N-gram PLE table (auto-discover if path omitted)
     std::string ng_p = ngram_path;
     if (ng_p.empty()) {
-        for (const char* cand : {"ngram_int8_row128.bin", "ngram_lm4_row128.bin", "ngram_bf16.bin", "ngram_int4_had128.bin"}) {
+        // head_dim-160 (Flash-Next) names first: no 128-wide table can share them. The geometry check against config.json
+        // rejects a table of the wrong width, so a stale 128-wide file next to a Flash-Next checkpoint fails closed.
+        for (const char* cand : {"ngram_lm4_row160.bin", "ngram_int8_row160.bin", "ngram_lm4.bin",
+                                 "ngram_int8_row128.bin", "ngram_lm4_row128.bin", "ngram_bf16.bin", "ngram_int4_had128.bin"}) {
             std::string full = model_dir + "/" + cand;
             std::ifstream tf(full);
             if (tf.good()) { ng_p = full; break; }
@@ -1461,7 +1486,7 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
         throw std::runtime_error("Fail-closed: no host N-gram table found in " + model_dir +
                                  " (pass --ngram-table <path>)");
     }
-    if (tp_rank_ == 0) {
+    if (tp_rank_ == 0 && pp_front()) {
         // The routed-expert mirror competes with the n-gram table for host RAM. The experts move MBs per miss, the table moves
         // 130 B rows (and runs from NVMe on 8-16 GB hosts), so with the cache on `auto` keeps the table in RAM only when both fit.
         size_t ngram_ram_reserve = 0;
@@ -1473,12 +1498,12 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
             ngram_ram_reserve = (size_t)(routed + (4ULL << 30));
         }
         ngram_table_.load(ng_p, /*require_mlock=*/true, "", 256, ngram_ram_reserve);
-        Qwen4NgramTable::check_geometry(ngram_table_.num_heads, ngram_table_.heads_per_ngram,
+        Qwen4NgramTable::check_geometry(ngram_table_.num_heads, ngram_table_.heads_per_ngram, ngram_table_.head_dim,
                                         cfg_.ple_embed_dim, cfg_.heads_per_ngram, cfg_.ngram_size);
     } else {
         ngram_table_.format = Qwen4NgramTable::peek_format(ng_p);
         const auto geo = Qwen4NgramTable::peek_geometry(ng_p);
-        Qwen4NgramTable::check_geometry(geo.first, geo.second, cfg_.ple_embed_dim, cfg_.heads_per_ngram, cfg_.ngram_size);
+        Qwen4NgramTable::check_geometry(geo.num_heads, geo.heads_per_ngram, geo.head_dim, cfg_.ple_embed_dim, cfg_.heads_per_ngram, cfg_.ngram_size);
     }
 
     // Precompute Hadamard signs for every projection-input width the checkpoint can reference.
@@ -1512,8 +1537,8 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
     l0_.sync(); // Keep inv_freq alive until async DMA upload completes.
     d_dummy_ = l0_.alloc_device(64, 64);
 
-    // Host-resident embed_tokens [vocab_size, 2048] BF16 (Rank 0 only in TP mode!)
-    if (tp_rank_ == 0) {
+    // Host-resident embed_tokens [vocab_size, 2048] BF16 (Rank 0 only in TP mode, first stage only in PP mode!)
+    if (tp_rank_ == 0 && pp_front()) {
         const auto& emb_tv = st.get("model.language_model.embed_tokens.weight");
         if (emb_tv.dtype != "BF16" || emb_tv.nbytes != (size_t)cfg_.vocab_size * cfg_.hidden_size * 2) {
             throw std::runtime_error("Fail-closed embed_tokens shape/dtype mismatch");
@@ -1533,8 +1558,10 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
         draft_vocab_n_ = std::min(32768, cfg_.vocab_size);
     }
 
-    // Vocab-Parallel target lm_head on GPU (Rank r holds [vocab_start_ .. vocab_start_ + vocab_local_))
-    if (use_int8_lmh_) {
+    // Vocab-Parallel target lm_head on GPU (Rank r holds [vocab_start_ .. vocab_start_ + vocab_local_)); last PP stage only
+    if (!pp_back()) {
+        // no lm_head on this stage
+    } else if (use_int8_lmh_) {
         auto lmi = load_bf16_as_int8_linear_slice(l0_, st, "lm_head.weight", cfg_.hidden_size, vocab_start_, vocab_local_);
         lm_head_i8_w_  = lmi.q_pack;
         lm_head_i8_sc_ = lmi.d_row;
@@ -1545,7 +1572,7 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
 
     // Lossless Slim XeBit4 shadow draft lm_head (Rank 0 only in TP mode -> 0 exchanges during draft!)
     const bool no_mtp = (std::getenv("XE_NO_MTP") != nullptr);
-    if (!no_mtp && tp_rank_ == 0 && st.has("lm_head_draft.q_pack")) {
+    if (!no_mtp && tp_rank_ == 0 && !pp_stage() && st.has("lm_head_draft.q_pack")) {
         if (draft_vocab_n_ < cfg_.vocab_size) {
             lm_head_draft_ = load_q4_linear_sliced(l0_, st, "lm_head_draft", cfg_.hidden_size, cfg_.vocab_size, draft_vocab_n_);
         } else {
@@ -1569,13 +1596,13 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
     const int I_moe = cfg_.moe_intermediate_size;
     const int I_sh = cfg_.shared_expert_intermediate_size;
     // Final HC mixer
-    final_mixer_ = load_hc(l0_, st, "model.language_model.hyper_connection_mixer", hc_dim, hc_lr, false, use_int8_hc_, i8tab);
+    if (pp_back()) final_mixer_ = load_hc(l0_, st, "model.language_model.hyper_connection_mixer", hc_dim, hc_lr, false, use_int8_hc_, i8tab);
 
     // 40 Decoder Layers
     layers_.resize(cfg_.num_layers);
     const int H = cfg_.hidden_size;
-    for (int l = 0; l < cfg_.num_layers; ++l) {
-        if (l > 0 && tp_size_ == 1) st.drop_pages();
+    for (int l = layer_begin_; l < layer_end_; ++l) {
+        if (l > layer_begin_ && tp_size_ == 1) st.drop_pages();
         auto& lw = layers_[l];
         lw.is_linear = cfg_.is_linear[l];
         std::string lp = "model.language_model.layers." + std::to_string(l);
@@ -1686,7 +1713,8 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
     }
 
     // Native MTP layer (Rank 0 only in TP mode -> 0 exchanges during draft!)
-    if (!no_mtp && st.has("mtp.pre_fc_norm_embedding.weight")) {
+    // MTP needs the embedding (first stage) and the pre-mixer residual (last stage): not supported across a pipeline.
+    if (!no_mtp && !pp_stage() && st.has("mtp.pre_fc_norm_embedding.weight")) {
         cfg_.has_mtp = true;
     }
     if (cfg_.has_mtp && tp_rank_ == 0) {
@@ -1741,7 +1769,7 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
     auto t1 = std::chrono::steady_clock::now();
     double dt = std::chrono::duration<double>(t1 - t0).count();
     std::fprintf(stderr, "[Qwen4] Loaded %dL (dense=%db, moe=%d/%db, hc=%db, lmh=%db, mtp=%s, draftV=%d) in %.2fs | VRAM weights=%.2f GiB\n",
-                 cfg_.num_layers, layers_[0].in_proj_qkvz.bits, layers_[0].exp_gate_up.bits, layers_[0].exp_down.bits,
+                 local_layers(), layers_[layer_begin_].in_proj_qkvz.bits, layers_[layer_begin_].exp_gate_up.bits, layers_[layer_begin_].exp_down.bits,
                  use_int8_hc_ ? 8 : 16, use_int8_lmh_ ? 8 : 16, cfg_.has_mtp ? "yes" : "no", has_shadow_lm_head_ ? lm_head_draft_.N : 0,
                  dt, (double)l0_.alloc_device_bytes_ / (1024.0 * 1024.0 * 1024.0));
 }
@@ -1775,7 +1803,8 @@ void Qwen4Engine::alloc_scratch_and_kv() {
     size_t kv_scale_full    = (size_t)max_seq_ * cfg_.num_kv_heads * sizeof(float);
     size_t kpool_bytes = (size_t)((max_seq_ + cfg_.indexer_compress_ratio - 1) / cfg_.indexer_compress_ratio) * cfg_.indexer_head_dim * 2;
     size_t gdn_c_qkv   = (size_t)(2 * gdn_k_dim_loc + gdn_v_dim_loc);
-    for (auto& lw : layers_) {
+    for (int l = layer_begin_; l < layer_end_; ++l) {
+        auto& lw = layers_[l];
         if (lw.has_ple) {
             lw.ple_conv_ring = l0_.alloc_device(32ULL * hc_dim * 2, 64);
         }
@@ -1826,7 +1855,7 @@ void Qwen4Engine::alloc_scratch_and_kv() {
     d_emb_in_      = l0_.alloc_device((size_t)M * H * 2, 64);
     d_ple_in_      = l0_.alloc_device((size_t)M * ple_dim * 2, 64);
     // d_hc_state_ / d_mixed_ are all-gather targets written by peer ranks under TP (setup_tp_peers).
-    d_hc_state_    = (tp_size_ > 1) ? l0_.alloc_device_peer((size_t)M * hc_dim * 2, 64)
+    d_hc_state_    = (tp_size_ > 1 || pp_stage()) ? l0_.alloc_device_peer((size_t)M * hc_dim * 2, 64)
                                     : l0_.alloc_device((size_t)M * hc_dim * 2, 64);
     d_hc_norm_     = l0_.alloc_device((size_t)M * hc_dim * 2, 64);
     d_hc_norm_i8_  = l0_.alloc_device((size_t)M * hc_dim, 64);
@@ -2257,7 +2286,7 @@ void Qwen4Engine::launch_bf16_linear(void* x, void* w, void* out, int M, int N, 
             return;
         }
     }
-    if (M <= 8 && (K % 8) == 0) {
+    if (M <= 8 && (K & 127) == 0) {   // gemv_m reads 128-wide K blocks per subgroup
         l0_.launch(k_bf16_gemv_m_, (uint32_t)N, 1, 1, 64, 1, 1,
                    x, w, out, M, N, K);
     } else if (M > 8 && (K % 32) == 0) {
@@ -2468,9 +2497,9 @@ void* Qwen4Engine::launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_b
     // (q4_is_i8_tier) takes the generic path through launch_linear instead.
     // Fused HC geometry. The BF16 3-kernel path and the W8A16 decode/prefill kernels take H and 4H as runtime
     // values (K loops, stream tile counts, split-K scratch and arrival counters all derive from them); their only
-    // fixed width is hc_lowrank = 256. qwen4_hc_comb_norm_inj_bf16 runs one uint4 per thread (H/8 threads) for
+    // fixed width is hc_lowrank = 256 or 320 (K_lr is a launch argument of the two up kernels). qwen4_hc_comb_norm_inj_bf16 runs one uint4 per thread (H/8 threads) for
     // H % 128 == 0, H <= 4096. Anything else takes the generic launch chain at the end of this function.
-    const bool hc_fused = ((cfg_.hidden_size & 127) == 0 && cfg_.hidden_size <= 4096 && cfg_.hc_lowrank == 256);
+    const bool hc_fused = ((cfg_.hidden_size & 127) == 0 && cfg_.hidden_size <= 4096 && (cfg_.hc_lowrank == 256 || cfg_.hc_lowrank == 320));
     // The W8A8 (actq8) / VNNI-q8 family and the TP fused all-reduce HC are hand-scheduled for 4H = 8192 (H = 2048,
     // 256 uint4 chunks per stream, 64 VNNI tiles per stream) and stay specialised to it.
     const bool hc_std = (cfg_.hidden_size == 2048 && cfg_.hc_lowrank == 256);
@@ -2517,7 +2546,7 @@ void* Qwen4Engine::launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_b
             l0_.launch(k_hc_up_w8a16_dec_f_, (uint32_t)(cfg_.hidden_size / 16), 1, 1, 64, 1, 1,
                        d_hc_lr_, hc.up_proj.q_pack, hc.up_proj.d_row,
                        d_hc_norm_, mixed_out, M, cfg_.hidden_size,
-                       rot ? rot_signs : nullptr, rot ? rot_out : nullptr, up_cnt);
+                       rot ? rot_signs : nullptr, rot ? rot_out : nullptr, up_cnt, cfg_.hc_lowrank);
             return rot ? rot_out : nullptr;
         }
         if (hc_fast_) {
@@ -2553,7 +2582,7 @@ void* Qwen4Engine::launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_b
                    d_hc_norm_, hc.down_proj.bf16_w, d_hc_partial_inj_, d_hc_lr_,
                    hi ? inj_out : d_dummy_, M, hc.down_proj.N, hc.down_proj.K, hi);
         l0_.launch(k_hc_up_mix_fused_, (uint32_t)((cfg_.hidden_size + 15) / 16), 1, 1, 64, 1, 1,
-                   d_hc_lr_, hc.up_proj.bf16_w, d_hc_norm_, mixed_out, M, cfg_.hidden_size);
+                   d_hc_lr_, hc.up_proj.bf16_w, d_hc_norm_, mixed_out, M, cfg_.hidden_size, cfg_.hc_lowrank);
         return nullptr;
     }
     if (M > 8 && q4_is_vnni_row_i8(hc.down_proj) && q4_is_vnni_row_i8(hc.up_proj) && (w8a16_pre ? hc_fused : hc_std)) {
@@ -2577,7 +2606,7 @@ void* Qwen4Engine::launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_b
                            ms, hc.down_proj.N, hc.down_proj.K, hi);
                 l0_.launch(k_hc_up_w8a16_pre_, (uint32_t)((H + 63) / 64), (uint32_t)((ms + 63) / 64), 1, 64, 1, 1,
                            d_hc_lr_, hc.up_proj.q_pack, hc.up_proj.d_row,
-                           d_hc_norm_, mo_s, ms, H);
+                           d_hc_norm_, mo_s, ms, H, cfg_.hc_lowrank);
             }
             return nullptr;
         }
@@ -3164,7 +3193,7 @@ std::string Qwen4Engine::moe_cache_summary() const {
     std::snprintf(buf, sizeof(buf),
         "[moe-cache] slots=%d/%d VRAM=%.2f GiB pinned-host=%.2f GiB policy=%s classes=%zu | decode: hit %.1f%% (%llu/%llu) %.2f misses/token "
         "(all layers) over %llu tokens | prefill: %llu chunks %llu waves hit %.1f%% (%llu/%llu) | H2D %.2f GiB (decode %.2f, prefill %.2f) | stage %.1f ms route %.1f ms",
-        moe_slots_, (int)layers_.size() * cfg_.num_experts, moe_slot_vram_bytes_ / gib, moe_pinned_bytes_ / gib,
+        moe_slots_, local_layers() * cfg_.num_experts, moe_slot_vram_bytes_ / gib, moe_pinned_bytes_ / gib,
         moe_rrip_ ? "rrip" : (moe_global_ ? "global" : "per-layer"), moe_classes_.size(),
         dec_total > 0 ? 100.0 * (double)s.hits / dec_total : 0.0, (unsigned long long)s.hits, (unsigned long long)dec_total,
         s.dec_tokens > 0 ? (double)s.misses / (double)s.dec_tokens : 0.0,
@@ -3194,25 +3223,29 @@ void Qwen4Engine::init_moe_cache() {
     const int E = cfg_.num_experts;
     const int H = cfg_.hidden_size;
     const SafetensorsStore& st = *moe_store_;
-    const int n_layers = (int)layers_.size();
+    const int n_layers = local_layers();   // this stage's layers; per-layer arrays below are indexed locally (0 = layer_begin_)
+    const int L0 = layer_begin_;
 
     // 1. Fail-closed census. Verified formats: XeBit4.3 (3-bit gate_up, 4-bit down) and XeBit4.9 (4-bit / 4-bit).
-    if (cfg_.top_k != 8) throw std::runtime_error("Fail-closed: --moe-cache-slots needs top_k == 8 (got " + std::to_string(cfg_.top_k) + ")");
+    // top_k: the decode planner holds P = M * top_k <= MoeDecodePlan::kMaxPairs (64) pairs, so the engine caps max_decode_batch_
+    // at 64 / top_k when the cache is on (6 rows for top_k = 10). Larger steps take the prefill planner. The routed decode and
+    // prefill kernels, the router and the group tables take top_k at launch (top_k <= 16).
+    if (cfg_.top_k < 1 || cfg_.top_k > 16) throw std::runtime_error("Fail-closed: --moe-cache-slots needs 1 <= top_k <= 16 (got " + std::to_string(cfg_.top_k) + ")");
     for (int l = 0; l < n_layers; ++l) {
-        const auto& lw = layers_[l];
+        const auto& lw = layers_[L0 + l];
         const int I = lw.sh_down.K;
         const bool ok_bits = (lw.exp_gate_up.bits == 3 || lw.exp_gate_up.bits == 4) && lw.exp_down.bits == 4;
         if (!ok_bits || lw.exp_gate_up.E != E || lw.exp_down.E != E || lw.exp_gate_up.K != H || lw.exp_gate_up.N != 2 * I ||
-            (I != 128 && I != 256 && I != 512)) {
+            (I & 127) != 0 || I > 2048) {   // qwen4_moe_silu_actq8_had128: one 128-block per sub-group, I/8 threads, I <= 2048
             throw std::runtime_error("Fail-closed: --moe-cache-slots supports XeBit4.3 (3b/4b) and XeBit4.9 (4b/4b) routed experts only; layer " +
-                                     std::to_string(l) + " has gate_up bits=" + std::to_string(lw.exp_gate_up.bits) +
+                                     std::to_string(L0 + l) + " has gate_up bits=" + std::to_string(lw.exp_gate_up.bits) +
                                      " down bits=" + std::to_string(lw.exp_down.bits));
         }
         const bool fold = std::getenv("XE_NO_MOE_SH_FOLD") == nullptr && lw.exp_gate_up.bits == 4 && lw.exp_down.bits == 4 &&
                           lw.sh_gate_up.bits == 4 && lw.sh_down.bits == 4;
         if (fold) {
             throw std::runtime_error("Fail-closed: --moe-cache-slots does not support the shared-expert-fold tier (4-bit shared expert) at layer " +
-                                     std::to_string(l) + "; its fused kernels are not verified on slot ids");
+                                     std::to_string(L0 + l) + "; its fused kernels are not verified on slot ids");
         }
     }
 
@@ -3223,8 +3256,8 @@ void Qwen4Engine::init_moe_cache() {
     std::vector<std::string> sig(n_layers);
     uint64_t bytes_per_expert_all_layers = 0;
     for (int l = 0; l < n_layers; ++l) {
-        const std::string lp = "model.language_model.layers." + std::to_string(l) + ".mlp.experts.";
-        auto& lw = layers_[l];
+        const std::string lp = "model.language_model.layers." + std::to_string(L0 + l) + ".mlp.experts.";
+        auto& lw = layers_[L0 + l];
         for (int which = 0; which < 2; ++which) {
             Q4MoE& m = which == 0 ? lw.exp_gate_up : lw.exp_down;
             const std::string base = lp + (which == 0 ? "gate_up_proj" : "down_proj");
@@ -3274,10 +3307,10 @@ void Qwen4Engine::init_moe_cache() {
         // Everything fits: load the stock monolithic layout. Zero overhead, graph replay stays on.
         const i8tiers::I8TierTable no_i8;
         for (int l = 0; l < n_layers; ++l) {
-            const std::string lp = "model.language_model.layers." + std::to_string(l) + ".mlp.experts.";
+            const std::string lp = "model.language_model.layers." + std::to_string(L0 + l) + ".mlp.experts.";
             if (l > 0) st.drop_pages();
-            layers_[l].exp_gate_up = load_q4_moe(l0_, st, lp + "gate_up_proj", E, H, 2 * cfg_.moe_intermediate_size, no_i8);
-            layers_[l].exp_down    = load_q4_moe(l0_, st, lp + "down_proj",    E, cfg_.moe_intermediate_size, H,  no_i8);
+            layers_[L0 + l].exp_gate_up = load_q4_moe(l0_, st, lp + "gate_up_proj", E, H, 2 * cfg_.moe_intermediate_size, no_i8);
+            layers_[L0 + l].exp_down    = load_q4_moe(l0_, st, lp + "down_proj",    E, cfg_.moe_intermediate_size, H,  no_i8);
         }
         moe_slots_ = 0;
         moe_owned_store_.reset();
@@ -3543,11 +3576,11 @@ void Qwen4Engine::moe_build_classes(const std::vector<std::vector<int>>& groups,
         for (size_t i = 0; i < mc.layers.size(); ++i) {
             const int l = mc.layers[i];
             for (size_t t = 0; t < mc.tensors.size(); ++t) *moe_tensors_[l][t].dev = mc.tensors[t].dev;
-            layers_[l].exp_gate_up.E = mc.S;
-            layers_[l].exp_down.E = mc.S;
-            layers_[l].moe_cache_idx = (int)c;
-            layers_[l].moe_local = (int)i;
-            layers_[l].moe_layer = l;
+            layers_[layer_begin_ + l].exp_gate_up.E = mc.S;
+            layers_[layer_begin_ + l].exp_down.E = mc.S;
+            layers_[layer_begin_ + l].moe_cache_idx = (int)c;
+            layers_[layer_begin_ + l].moe_local = (int)i;
+            layers_[layer_begin_ + l].moe_layer = l;   // stage-local index: 0 opens a forward call, and keys the tier store
         }
         mc.res = std::make_unique<MoeResidency>((int)mc.layers.size(), E, mc.S, moe_wave_, global, -1, rrip);
         moe_slots_ += mc.S;
@@ -3587,7 +3620,7 @@ bool Qwen4Engine::moe_canary(std::string& why) {
         if (big <= kSlabLimit) continue;
         if (mc.S < 2 * E) { why = "class " + std::to_string(c) + " has fewer than 2*E slots"; return false; }
         const int rep = mc.layers[0];
-        const Q4LayerWeights& lw = layers_[rep];
+        const Q4LayerWeights& lw = layers_[layer_begin_ + rep];
         const int bases[2] = {0, mc.S - E};
         // Load all E experts of the representative layer into both windows.
         for (int w = 0; w < 2; ++w) {
@@ -3881,7 +3914,7 @@ void Qwen4Engine::moe_cache_prefill(const Q4LayerWeights& lw, void* x, int M, in
     static const bool no_t2_prefill_warm = (std::getenv("XE_NO_TIER2_PREFILL_WARM") != nullptr);
     std::vector<uint8_t> warm_admit;
     if (moe_tier_ != nullptr && !no_t2_prefill_warm) {
-        const int fair_cap = std::max(1, moe_tier_->host_slots() / cfg_.num_layers);
+        const int fair_cap = std::max(1, moe_tier_->host_slots() / local_layers());
         const int budget = std::min(moe_tier_->free_slots(), std::max(0, fair_cap - moe_tier_->layer_resident(lw.moe_layer)));
         if (budget > 0) {
             struct WarmCand { int e, wave; };
@@ -4034,7 +4067,7 @@ void Qwen4Engine::moe_cache_prefill(const Q4LayerWeights& lw, void* x, int M, in
 bool Qwen4Engine::can_layer_major_prefill() const {
     const char* env = std::getenv("XE_NO_LAYER_MAJOR_PREFILL");
     if (env != nullptr && std::string(env) == "1") return false;
-    return moe_slots_ > 0 && tp_size_ == 1 && !loop_.enabled && !vision_ctx_.active() &&
+    return moe_slots_ > 0 && tp_size_ == 1 && !pp_stage() && !loop_.enabled && !vision_ctx_.active() &&
            dflash_tap_slot_.empty() && !l0_.ts_enabled_;
 }
 
@@ -4411,7 +4444,7 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                     static const bool no_t2_prefill_warm = (std::getenv("XE_NO_TIER2_PREFILL_WARM") != nullptr);
                     std::vector<uint8_t> warm_admit;
                     if (moe_tier_ != nullptr && !no_t2_prefill_warm) {
-                        const int fair_cap = std::max(1, moe_tier_->host_slots() / cfg_.num_layers);
+                        const int fair_cap = std::max(1, moe_tier_->host_slots() / local_layers());
                         const int budget = std::min(moe_tier_->free_slots(), std::max(0, fair_cap - moe_tier_->layer_resident(lw.moe_layer)));
                         if (budget > 0) {
                             struct WarmCand { int e, wave; };
@@ -4890,12 +4923,13 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
     const int H = cfg_.hidden_size;
     l0_.h2d(d_positions_, h_pos_stage_, (size_t)M * sizeof(int));
     if (mrope_step_active_) l0_.h2d(d_mrope_pos_, h_mrope_stage_, (size_t)M * 3u * sizeof(int));
-    l0_.h2d(d_emb_in_,    h_emb_stage_, (size_t)M * H * 2);
-    l0_.h2d(d_ple_in_,    h_ple_stage_, (size_t)M * cfg_.ple_embed_dim * 2);
-
-    // 2. Broadcast [M, 2048] -> [M, 8192]
-    l0_.launch(k_embed_rep4_, (uint32_t)((H + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
-               d_emb_in_, d_hc_state_, H);
+    if (owns_layer(cfg_.ple_layer_idx)) l0_.h2d(d_ple_in_, h_ple_stage_, (size_t)M * cfg_.ple_embed_dim * 2);
+    if (pp_front()) {
+        l0_.h2d(d_emb_in_,    h_emb_stage_, (size_t)M * H * 2);
+        // 2. Broadcast [M, 2048] -> [M, 8192]
+        l0_.launch(k_embed_rep4_, (uint32_t)((H + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
+                   d_emb_in_, d_hc_state_, H);
+    }
 
     int commit_flag = is_verify ? 0 : 1;
     int save_flag   = is_verify ? 1 : 0;
@@ -4903,8 +4937,8 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
     // Wave 4 D2 (fused decode TP AR) & T1 (prefill sequence-parallel HC) — default ON for TP > 1!
     static const bool no_fused_ar = (std::getenv("XE_NO_TP_FUSED_AR") != nullptr);
     static const bool no_tp_sp    = (std::getenv("XE_NO_TP_SP") != nullptr);
-    const bool i8_hc_ok = (!layers_.empty() && q4_is_vnni_row_i8(layers_[0].attn_hc.down_proj) &&
-                           q4_is_vnni_row_i8(layers_[0].attn_hc.up_proj) &&
+    const bool i8_hc_ok = (!layers_.empty() && q4_is_vnni_row_i8(layers_[layer_begin_].attn_hc.down_proj) &&
+                           q4_is_vnni_row_i8(layers_[layer_begin_].attn_hc.up_proj) &&
                            cfg_.hidden_size == 2048 && cfg_.hc_lowrank == 256);
     static const bool force_fused_ar_m8 = (std::getenv("XE_TP_FUSED_AR_M8") != nullptr);
     // Fused AR uses WG (0,0) to push M*2048 over P2P: optimal for M=1, +3.3ms/step slower at M>1.
@@ -4942,10 +4976,14 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
 
     auto run_layer = [&](const Q4LayerWeights& lw, int l, bool has_prev, bool next_will_flush, bool allow_dflash_tap) {
         const bool sp_l = sp && l >= sp_start;
-        if (l == cfg_.ple_layer_idx && has_prev) {
-            l0_.launch(k_hc_comb_only_, (uint32_t)((H + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
-                       d_hc_state_, d_blk_out_, d_hc_inj_, H);
-            has_prev = false;
+        if (l == cfg_.ple_layer_idx) {
+            // Flush the previous layer's MLP combine. At layer 0 or the first layer of a pipeline stage the state is
+            // already flushed (embedding broadcast / hop payload), so only the PLE add runs.
+            if (has_prev) {
+                l0_.launch(k_hc_comb_only_, (uint32_t)((H + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
+                           d_hc_state_, d_blk_out_, d_hc_inj_, H);
+                has_prev = false;
+            }
 
             // PLE Layer 1!
             launch_ple_linear(d_ple_in_, lw.ple_key_proj, d_ple_key_, M, cfg_.hc_dim(), cfg_.ple_embed_dim);
@@ -5099,9 +5137,9 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
     };
 
     if (!loop_.enabled) {
-        for (int l = 0; l < cfg_.num_layers; ++l) {
-            bool next_flush = (l + 1 == cfg_.num_layers) || (l + 1 == cfg_.ple_layer_idx);
-            run_layer(layers_[l], l, l > 0, next_flush, true);
+        for (int l = layer_begin_; l < layer_end_; ++l) {
+            bool next_flush = (l + 1 == layer_end_) || (l + 1 == cfg_.ple_layer_idx);
+            run_layer(layers_[l], l, l > layer_begin_, next_flush, true);
         }
     } else {
         static const bool tap_last = (std::getenv("XE_LOOP_DFLASH_TAP_LAST") != nullptr &&
@@ -5173,7 +5211,8 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
         l0_.d2d(d_h_pre_mixer_, d_hc_state_, (size_t)M * cfg_.hc_dim() * 2);
     }
 
-    if (!compute_lm_head) {
+    // A non-final pipeline stage ends here: d_hc_state_ [M, hc_dim] BF16, flushed, is the hop payload.
+    if (!compute_lm_head || !pp_back()) {
         if (profile_enabled_) {
             double tot = t_ple_ms + t_hc_ms + t_gdn_ms + t_qsa_ms + t_moe_ms;
             std::fprintf(stderr, "[PROFILE M=%d b=%d NO-LMH] tot=%.2fms | PLE=%.2f HC=%.2f GDN=%.2f QSA=%.2f MoE=%.2f\n",
@@ -6380,19 +6419,22 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
     const int H = cfg_.hidden_size;
     l0_.h2d(d_positions_, h_pos_stage_, (size_t)M * sizeof(int));
     if (mrope_step_active_) l0_.h2d(d_mrope_pos_, h_mrope_stage_, (size_t)M * 3u * sizeof(int));
-    l0_.h2d(d_emb_in_,    h_emb_stage_, (size_t)M * H * 2);
-    l0_.h2d(d_ple_in_,    h_ple_stage_, (size_t)M * cfg_.ple_embed_dim * 2);
-
-    l0_.launch(k_embed_rep4_, (uint32_t)((H + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
-               d_emb_in_, d_hc_state_, H);
+    if (owns_layer(cfg_.ple_layer_idx)) l0_.h2d(d_ple_in_, h_ple_stage_, (size_t)M * cfg_.ple_embed_dim * 2);
+    if (pp_front()) {
+        l0_.h2d(d_emb_in_,    h_emb_stage_, (size_t)M * H * 2);
+        l0_.launch(k_embed_rep4_, (uint32_t)((H + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
+                   d_emb_in_, d_hc_state_, H);
+    }
 
     int commit1 = 1, save0 = 0, commit_only0 = 0;
 
     auto run_ms_layer = [&](const Q4LayerWeights& lw, int l, int state_l, bool has_prev) {
-        if (l == cfg_.ple_layer_idx && has_prev) {
-            l0_.launch(k_hc_comb_only_, (uint32_t)((H + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
-                       d_hc_state_, d_blk_out_, d_hc_inj_, H);
-            has_prev = false;
+        if (l == cfg_.ple_layer_idx) {
+            if (has_prev) {
+                l0_.launch(k_hc_comb_only_, (uint32_t)((H + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
+                           d_hc_state_, d_blk_out_, d_hc_inj_, H);
+                has_prev = false;
+            }
 
             launch_ple_linear(d_ple_in_, lw.ple_key_proj, d_ple_key_, M, cfg_.hc_dim(), cfg_.ple_embed_dim);
             launch_ple_linear(d_ple_in_, lw.ple_val_proj, d_ple_val_, M, H, cfg_.ple_embed_dim);
@@ -6553,8 +6595,8 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
     };
 
     if (!loop_.enabled) {
-        for (int l = 0; l < cfg_.num_layers; ++l) {
-            run_ms_layer(layers_[l], l, l, l > 0);
+        for (int l = layer_begin_; l < layer_end_; ++l) {
+            run_ms_layer(layers_[l], l, l - layer_begin_, l > layer_begin_);
         }
     } else {
         const size_t hc_bytes = (size_t)M * 8192ULL * 2ULL;
@@ -6577,7 +6619,7 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
             bool has_prev_l = false;
             for (int k = 0; k < 16; ++k) {
                 const int l = 12 + k;
-                const int state_l = cfg_.num_layers + pi * 16 + k;
+                const int state_l = local_layers() + pi * 16 + k;
                 const int mi = Q4LoopGpuWeights::mixer_index(l);
                 if (mi >= 0) {
                     if (has_prev_l) flush_ms_hc();
@@ -6598,9 +6640,10 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
         }
     }
 
-    // Final combine + Final Mixer + Batched LM Head across ALL M slots!
+    // Final combine (the hop payload on a non-final pipeline stage) + Final Mixer + Batched LM Head across ALL M slots!
     l0_.launch(k_hc_comb_only_, (uint32_t)((H + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
                d_hc_state_, d_blk_out_, d_hc_inj_, H);
+    if (!pp_back()) return;
     launch_hc(final_mixer_, d_hc_state_, nullptr, nullptr, false, d_mixed_, nullptr, M);
     enqueue_lm_head(d_mixed_, M, /*use_shadow_draft=*/false, compute_topk);
     l0_.d2h(h_out_tok_, d_out_tok_, (size_t)M * sizeof(int));
@@ -6756,6 +6799,307 @@ void Qwen4TPGroup::forward_slots_batch(const int* slot_ids, const int* tok_ids, 
         }
         if (out_next_tokens) out_next_tokens[m] = cand[0].second;
     }
+}
+
+// =========================================================================
+// Qwen4PPGroup Implementation (--pp N)
+// =========================================================================
+Qwen4PPGroup::Qwen4PPGroup(const std::vector<int>& device_indices, bool force_spirv, const std::string& kernel_dir,
+                           const std::string& model_dir, const std::string& ngram_path, int max_seq, int max_batch,
+                           bool kv_int8, const std::vector<int>& split, const MoeCacheOptions& moe_cache)
+    : pp_size_((int)device_indices.size()), max_seq_(max_seq) {
+    if (pp_size_ < 2) throw std::runtime_error("Qwen4PPGroup requires >= 2 devices (--pp N with N >= 2)");
+    for (size_t i = 0; i < device_indices.size(); ++i)
+        for (size_t j = i + 1; j < device_indices.size(); ++j)
+            if (device_indices[i] == device_indices[j]) throw std::runtime_error("Fail-closed: --pp stages need distinct devices (--devices)");
+
+    // 1. Per-layer resident bytes and routed-expert bytes from the checkpoint headers (nothing is copied).
+    std::vector<uint64_t> layer_bytes, expert_bytes;
+    uint64_t front_extra = 0, back_extra = 0;
+    {
+        SafetensorsStore census;
+        census.open_dir(model_dir);
+        const std::string lp = "model.language_model.layers.";
+        int L = 0;
+        for (const auto& kv : census.tensors()) {
+            if (kv.first.compare(0, lp.size(), lp) != 0) continue;
+            L = std::max(L, std::atoi(kv.first.c_str() + lp.size()) + 1);
+        }
+        if (L < pp_size_) throw std::runtime_error("Fail-closed: --pp " + std::to_string(pp_size_) + " exceeds the checkpoint's " + std::to_string(L) + " layers");
+        layer_bytes.assign((size_t)L, 0);
+        expert_bytes.assign((size_t)L, 0);
+        for (const auto& kv : census.tensors()) {
+            if (kv.first.compare(0, lp.size(), lp) == 0) {
+                const int l = std::atoi(kv.first.c_str() + lp.size());
+                layer_bytes[(size_t)l] += kv.second.nbytes;
+                if (kv.first.find(".mlp.experts.") != std::string::npos) expert_bytes[(size_t)l] += kv.second.nbytes;
+            }
+        }
+        // lm_head runs as per-row INT8 by default (half the BF16 file); the final mixer is small.
+        if (census.has("lm_head.weight")) back_extra = census.get("lm_head.weight").nbytes / (std::getenv("XE_BF16_LMH") ? 1 : 2);
+    }
+    // With the routed-expert cache on, experts live in host RAM and the VRAM slab is sized per stage: balance the rest.
+    std::vector<uint64_t> w = layer_bytes;
+    if (moe_cache.enabled) for (size_t l = 0; l < w.size(); ++l) w[l] -= expert_bytes[l];
+    const int L = (int)layer_bytes.size();
+    if (split.empty()) {
+        bounds_ = pp_balanced_bounds(w, front_extra, back_extra, pp_size_);
+    } else {
+        if ((int)split.size() != pp_size_ - 1) throw std::runtime_error("Fail-closed: --pp-split needs " + std::to_string(pp_size_ - 1) + " layer index(es) for --pp " + std::to_string(pp_size_));
+        bounds_.assign(1, 0);
+        for (int s : split) bounds_.push_back(s);
+        bounds_.push_back(L);
+        for (int k = 0; k < pp_size_; ++k)
+            if (bounds_[k + 1] <= bounds_[k]) throw std::runtime_error("Fail-closed: --pp-split must be strictly increasing and inside 1.." + std::to_string(L - 1));
+    }
+    uint64_t exp_total = 0;
+    for (uint64_t e : expert_bytes) exp_total += e;
+    for (int k = 0; k < pp_size_; ++k) {
+        uint64_t b = 0;
+        for (int l = bounds_[k]; l < bounds_[k + 1]; ++l) b += w[(size_t)l];
+        if (k == 0) b += front_extra;
+        if (k == pp_size_ - 1) b += back_extra;
+        std::fprintf(stderr, "[Qwen4-PP%d] stage %d: layers [%d, %d) on device %d, %.2f GiB resident weights%s\n", pp_size_, k, bounds_[k],
+                     bounds_[k + 1], device_indices[(size_t)k], (double)b / 1073741824.0, split.empty() ? " (auto split)" : "");
+    }
+
+    // 2. One shared L0 context, one runtime per device, P2P reachability.
+    l0s_.resize((size_t)pp_size_);
+    for (int s = 0; s < pp_size_; ++s) {
+        l0s_[(size_t)s] = std::make_unique<L0Runtime>(device_indices[(size_t)s], s == 0 ? nullptr : l0s_[0]->context_);
+        if (force_spirv) l0s_[(size_t)s]->force_spirv_ = true;
+    }
+    peer_p2p_ = true;
+    for (int s = 0; s + 1 < pp_size_; ++s)
+        if (!L0Runtime::can_access_peer(*l0s_[(size_t)s + 1], *l0s_[(size_t)s])) peer_p2p_ = false;
+    if (std::getenv("XE_PP_NO_P2P")) peer_p2p_ = false;
+    std::fprintf(stderr, "[Qwen4-PP%d] hop path: %s\n", pp_size_, peer_p2p_ ? "P2P device-to-device copy" : "pinned-host bounce (no peer access)");
+
+    // 3. Stage engines load in parallel, each from its own checkpoint mapping (it reads only its layers).
+    ranks_.resize((size_t)pp_size_);
+    std::vector<MoeCacheOptions> mo((size_t)pp_size_, moe_cache);
+    if (moe_cache.enabled && moe_cache.host_gb > 0.0 && exp_total > 0) {
+        for (int k = 0; k < pp_size_; ++k) {
+            uint64_t eb = 0;
+            for (int l = bounds_[k]; l < bounds_[k + 1]; ++l) eb += expert_bytes[(size_t)l];
+            mo[(size_t)k].host_gb = moe_cache.host_gb * (double)eb / (double)exp_total;
+        }
+    }
+    // With the routed-expert cache every stage sizes its pinned host mirror from MemAvailable, so the stages load one after
+    // another and each sees the RAM the previous one pinned. Resident weights load in parallel.
+    std::vector<std::thread> loaders;
+    std::exception_ptr load_err = nullptr;
+    std::mutex err_mu;
+    auto load_stage = [&](int s) {
+        try {
+            ranks_[(size_t)s] = std::make_unique<Qwen4Engine>(*l0s_[(size_t)s], kernel_dir, model_dir, ngram_path, max_seq, max_batch,
+                                                              0, 1, nullptr, mo[(size_t)s], kv_int8, bounds_[(size_t)s], bounds_[(size_t)s + 1]);
+        } catch (...) {
+            std::lock_guard<std::mutex> lk(err_mu);
+            if (!load_err) load_err = std::current_exception();
+        }
+    };
+    for (int s = 0; s < pp_size_; ++s) {
+        if (moe_cache.enabled) { load_stage(s); if (load_err) break; }
+        else loaders.emplace_back(load_stage, s);
+    }
+    for (auto& th : loaders) th.join();
+    if (load_err) std::rethrow_exception(load_err);
+    cfg_ = ranks_[0]->cfg_;
+    cfg_.has_mtp = false;
+    for (auto& rk : ranks_) rk->use_graph_replay_ = false;
+
+    // 4. Hop buffers: the source stage's hc_state must be resident on the next device for the peer copy.
+    const size_t hop_max = (size_t)ranks_[0]->max_batch_ * (size_t)cfg_.hc_dim() * 2;
+    if (peer_p2p_) {
+        for (int s = 0; s + 1 < pp_size_; ++s)
+            ze_check(zeContextMakeMemoryResident(l0s_[(size_t)s + 1]->context_, l0s_[(size_t)s + 1]->device_, ranks_[(size_t)s]->d_hc_state_, hop_max),
+                     "zeContextMakeMemoryResident(pp hop source)");
+    } else {
+        h_hop_ = l0s_[0]->alloc_host(hop_max, 64);
+    }
+    {
+        double mean1 = 0, min1 = 0, meanM = 0, minM = 0;
+        const int Mbig = std::min(ranks_[0]->max_batch_, 512);
+        bench_hop(1, 200, mean1, min1);
+        bench_hop(Mbig, 50, meanM, minM);
+        std::fprintf(stderr, "[Qwen4-PP%d] hop stage0->1: M=1 (%.1f KiB) mean %.1f us min %.1f us | M=%d (%.2f MiB) mean %.1f us min %.1f us\n",
+                     pp_size_, (double)cfg_.hc_dim() * 2 / 1024.0, mean1, min1, Mbig, (double)Mbig * cfg_.hc_dim() * 2 / 1048576.0, meanM, minM);
+    }
+}
+
+Qwen4PPGroup::~Qwen4PPGroup() {
+    ranks_.clear();
+    for (int s = (int)l0s_.size() - 1; s >= 0; --s) l0s_[(size_t)s].reset();
+    l0s_.clear();
+}
+
+// Stage `from` has finished its layers (its state is flushed); stage from+1 starts by taking that state. The copy is
+// appended to the next stage's immediate list, so its layers follow on the same in-order list with no host round trip.
+void Qwen4PPGroup::hop(int from, int M) {
+    Qwen4Engine& a = *ranks_[(size_t)from];
+    Qwen4Engine& b = *ranks_[(size_t)from + 1];
+    const size_t bytes = (size_t)M * (size_t)cfg_.hc_dim() * 2;
+    a.l0_.sync();
+    if (peer_p2p_) {
+        b.l0_.d2d(b.d_hc_state_, a.d_hc_state_, bytes);
+    } else {
+        a.l0_.d2h(h_hop_, a.d_hc_state_, bytes);
+        a.l0_.sync();
+        b.l0_.h2d(b.d_hc_state_, h_hop_, bytes);
+    }
+    ++hop_count_;
+    static const bool stats = std::getenv("XE_PP_HOP_STATS") != nullptr;
+    if (stats) {
+        const auto t0 = std::chrono::steady_clock::now();
+        b.l0_.sync();
+        hop_ms_total_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    }
+}
+
+void Qwen4PPGroup::bench_hop(int M, int iters, double& mean_us, double& min_us) {
+    const size_t bytes = (size_t)M * (size_t)cfg_.hc_dim() * 2;
+    Qwen4Engine& a = *ranks_[0];
+    Qwen4Engine& b = *ranks_[1];
+    a.l0_.memset_zero(a.d_hc_state_, bytes);
+    a.l0_.sync();
+    double sum = 0, mn = 1e30;
+    for (int i = -3; i < iters; ++i) {   // 3 warm-up copies
+        const auto t0 = std::chrono::steady_clock::now();
+        if (peer_p2p_) {
+            b.l0_.d2d(b.d_hc_state_, a.d_hc_state_, bytes);
+            b.l0_.sync();
+        } else {
+            a.l0_.d2h(h_hop_, a.d_hc_state_, bytes);
+            a.l0_.sync();
+            b.l0_.h2d(b.d_hc_state_, h_hop_, bytes);
+            b.l0_.sync();
+        }
+        const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+        if (i >= 0) { sum += us; mn = std::min(mn, us); }
+    }
+    mean_us = sum / iters;
+    min_us = mn;
+}
+
+void Qwen4PPGroup::reset_state() { for (auto& rk : ranks_) rk->reset_state(); }
+
+void Qwen4PPGroup::set_vision_context(const Qwen4VisionContext& ctx) {
+    ranks_[0]->set_vision_context(ctx);
+    for (size_t s = 1; s < ranks_.size(); ++s) {
+        Qwen4VisionContext peer_ctx;
+        peer_ctx.mrope_delta = ctx.mrope_delta;
+        ranks_[s]->set_vision_context(peer_ctx);
+    }
+}
+
+void Qwen4PPGroup::clear_vision_context() { for (auto& rk : ranks_) rk->clear_vision_context(); }
+
+size_t Qwen4PPGroup::prefix_snapshot_bytes(int len, bool include_mtp) const {
+    size_t bytes = (size_t)len * sizeof(int32_t);
+    for (const auto& rk : ranks_) bytes += rk->rank_snapshot_bytes(len, include_mtp);
+    return bytes;
+}
+
+std::shared_ptr<Q4PrefixEntry> Qwen4PPGroup::capture_prefix_entry(const std::vector<int32_t>& tokens, bool include_mtp) {
+    auto entry = std::make_shared<Q4PrefixEntry>();
+    entry->tokens = tokens;
+    entry->has_mtp = false;
+    entry->ranks.resize(ranks_.size());
+    std::vector<std::thread> ths;
+    std::vector<std::exception_ptr> errs(ranks_.size());
+    for (size_t s = 0; s < ranks_.size(); ++s) {
+        ths.emplace_back([&, s]() {
+            try { entry->ranks[s] = ranks_[s]->capture_rank_snapshot((int)tokens.size(), false); }
+            catch (...) { errs[s] = std::current_exception(); }
+        });
+    }
+    for (auto& t : ths) t.join();
+    for (auto& e : errs) if (e) std::rethrow_exception(e);
+    entry->recompute_bytes();
+    (void)include_mtp;
+    return entry;
+}
+
+void Qwen4PPGroup::restore_prefix_entry(const Q4PrefixEntry& entry) {
+    if (entry.ranks.size() != ranks_.size()) throw std::runtime_error("Qwen4PPGroup::restore_prefix_entry: stage count mismatch");
+    std::vector<std::thread> ths;
+    std::vector<std::exception_ptr> errs(ranks_.size());
+    for (size_t s = 0; s < ranks_.size(); ++s) {
+        ths.emplace_back([&, s]() {
+            try { ranks_[s]->restore_rank_snapshot(entry.ranks[s], entry.tokens); }
+            catch (...) { errs[s] = std::current_exception(); }
+        });
+    }
+    for (auto& t : ths) t.join();
+    for (auto& e : errs) if (e) std::rethrow_exception(e);
+}
+
+std::shared_ptr<Q4PrefixEntry> Qwen4PPGroup::capture_prefix_prefix(const std::vector<int32_t>& prompt, int len, bool include_mtp) {
+    if (len <= 0 || len >= (int)prompt.size()) throw std::runtime_error("capture_prefix_prefix: len must be a strict prefix length");
+    return capture_prefix_entry(std::vector<int32_t>(prompt.begin(), prompt.begin() + len), include_mtp);
+}
+
+void Qwen4PPGroup::forward_batch(const int* tok_ids, const int* positions, int M, int* out_next_tokens,
+                                 bool compute_lm_head, float* dump_last_logits, bool is_verify, bool compute_topk) {
+    if (is_verify) throw std::runtime_error("Fail-closed: speculative verify rows are not supported with --pp");
+    Qwen4Engine& front = *ranks_[0];
+    Qwen4Engine& back = *ranks_.back();
+    if (M < 1 || M > front.max_batch_) throw std::runtime_error("Qwen4PPGroup::forward_batch M out of range");
+    if (positions[M - 1] >= max_seq_) throw std::runtime_error("Position exceeds max_seq");
+    // Host embedding + n-gram PLE gather happen once, on the first stage; the staging rows are copied to the others.
+    front.gather_host_inputs(tok_ids, positions[0], M, /*commit_hist=*/true);
+    for (size_t s = 1; s < ranks_.size(); ++s) ranks_[s]->copy_host_stage_from(front, M);
+    const int bucket = front.depth_bucket(positions[M - 1]);
+    size_t s = 0;
+    try {
+        for (; s < ranks_.size(); ++s) {
+            Qwen4Engine& e = *ranks_[s];
+            if (s > 0) hop((int)s - 1, M);
+            const bool last = (s + 1 == ranks_.size());
+            e.enqueue_step_body(M, bucket, last && compute_lm_head, false, compute_topk);
+            if (last && compute_lm_head && dump_last_logits != nullptr) {
+                void* last_lg = static_cast<float*>(e.d_logits_);
+                e.l0_.d2h(dump_last_logits, last_lg, (size_t)cfg_.vocab_size * sizeof(float));
+            }
+        }
+        back.l0_.sync();
+    } catch (...) {
+        for (auto& rk : ranks_) rk->recover_step_on_error(false);
+        throw;
+    }
+    for (auto& rk : ranks_) rk->imm_dirty_ = false;
+    back.topk_ready_ = compute_lm_head && compute_topk;
+    if (compute_lm_head && out_next_tokens) out_next_tokens[0] = back.h_out_tok_[0];
+}
+
+void Qwen4PPGroup::init_slot_pool(int max_slots) { for (auto& rk : ranks_) rk->init_slot_pool(max_slots); }
+void Qwen4PPGroup::select_slot(int slot_id) { for (auto& rk : ranks_) rk->select_slot(slot_id); }
+void Qwen4PPGroup::reset_slot(int slot_id) { for (auto& rk : ranks_) rk->reset_slot(slot_id); }
+
+void Qwen4PPGroup::forward_slots_batch(const int* slot_ids, const int* tok_ids, const int* positions, int M,
+                                       int* out_next_tokens, bool compute_topk) {
+    Qwen4Engine& front = *ranks_[0];
+    Qwen4Engine& back = *ranks_.back();
+    if (M <= 0 || M > front.max_decode_batch_) throw std::runtime_error("forward_slots_batch M must be in 1..8 (chunk higher concurrency in batches of 8)");
+    front.gather_multi_slot_host_inputs(slot_ids, tok_ids, positions, M);
+    for (size_t s = 1; s < ranks_.size(); ++s) ranks_[s]->copy_host_stage_from(front, M);
+    try {
+        for (size_t s = 0; s < ranks_.size(); ++s) {
+            if (s > 0) hop((int)s - 1, M);
+            ranks_[s]->enqueue_multi_slot_step_body(slot_ids, positions, M, compute_topk);
+        }
+        back.l0_.sync();
+    } catch (...) {
+        for (auto& rk : ranks_) {
+            try { rk->l0_.sync(); } catch (...) {}
+            try { if (rk->d_router_cnt_) { rk->l0_.memset_zero(rk->d_router_cnt_, 64); rk->l0_.sync(); } } catch (...) {}
+        }
+        throw;
+    }
+    for (auto& rk : ranks_) rk->imm_dirty_ = false;
+    back.topk_ready_ = true;
+    if (out_next_tokens) for (int i = 0; i < M; ++i) out_next_tokens[i] = back.h_out_tok_[i];
 }
 
 } // namespace xe2

@@ -234,8 +234,8 @@ kernel void qwen4_hc_combine_only_bf16(
 //    Grid: (M, 1, 1), Local: (256, 1, 1)
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_hc_silu_and_inject_bf16(
-    global ushort*       restrict lowrank,  // [M, 256]
-    global const ushort* restrict hn,       // [M, 8192]
+    global ushort*       restrict lowrank,  // [M, hc_lr] (256 or 320)
+    global const ushort* restrict hn,       // [M, 4*H]
     global const ushort* restrict w_inj,    // [4, 8192] BF16 (unused if has_inj==0)
     global float*        restrict inj_out,  // [M, 4] FP32 (unused if has_inj==0)
     const int hc_dim,
@@ -248,10 +248,10 @@ kernel void qwen4_hc_silu_and_inject_bf16(
     int lane = lid & 15;
     local float sg_acc[4][16];
 
-    if (lid < hc_lr) {
-        float x = bf16_to_f32(lowrank[(long)m * hc_lr + lid]) * 0.25f;
+    for (int i = lid; i < hc_lr; i += 256) {   // hc_lr = 256 (Qwen4-35B-A3B): one element per thread; 320 (Flash-Next): two passes
+        float x = bf16_to_f32(lowrank[(long)m * hc_lr + i]) * 0.25f;
         float y = x / (1.0f + exp(-x));
-        lowrank[(long)m * hc_lr + lid] = f32_to_bf16(y);
+        lowrank[(long)m * hc_lr + i] = f32_to_bf16(y);
     }
 
     if (has_inj) {
@@ -1921,45 +1921,50 @@ kernel void qwen4_hc_down_silu_inj_bf16(
     }
 }
 
-// 2e. Fused HC Part 3 (for M<=8, K_lr=256): SLM-cached lowrank @ W_up[4*H, 256]^T + sigmoid gate + 4-stream mix!
+// 2e. Fused HC Part 3 (for M<=8, K_lr = 256 or 320): SLM-cached lowrank @ W_up[4*H, K_lr]^T + sigmoid gate + 4-stream mix!
 //     ZERO dynamic array indexing (pure GRF registers!), 128 WGs total!
 //     Grid: (ceil(H / 16), 1, 1), Local: (64, 1, 1) [4 subgroups x 4 output dims each]
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_hc_up_mix_fused_bf16(
-    global const ushort* restrict Y_lr,      // [M, 256] BF16
-    global const ushort* restrict W_up,      // [4*H, 256] BF16
+    global const ushort* restrict Y_lr,      // [M, K_lr] BF16
+    global const ushort* restrict W_up,      // [4*H, K_lr] BF16
     global const ushort* restrict hn,        // [M, 4*H] BF16
     global ushort*       restrict mixed_out, // [M, H] BF16
     const int M,
-    const int H
+    const int H,
+    const int K_lr                           // 256 (Qwen4-35B-A3B) or 320 (Flash-Next); chunk 2 (lanes 0..7) only when 320
 ) {
     int wg   = (int)get_group_id(0);
     int lid  = (int)get_local_id(0);
     int sg   = lid >> 4;
     int lane = lid & 15;
-    local uint4 lr_slm[8][32];
+    local uint4 lr_slm[8][40];
+    const int nch  = K_lr >> 3;              // uint4 chunks per low-rank row: 32 or 40
+    const bool has3 = (K_lr > 256);          // work-group uniform
 
-    int total_c = M * 32;
+    int total_c = M * nch;
     global const uint4* lrv = (global const uint4*)Y_lr;
     for (int idx = lid; idx < total_c; idx += 64) {
-        lr_slm[idx >> 5][idx & 31] = lrv[idx];
+        lr_slm[idx / nch][idx % nch] = lrv[idx];
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 
     int d_base = wg * 16 + sg * 4;
-    #define DOT16_PAIR(XP0, XP1, WP0, WP1, OUT) {         float a = 0.0f;         a = fma(as_float((XP0.x & 0xFFFFu) << 16), as_float((WP0.x & 0xFFFFu) << 16), a);         a = fma(as_float(XP0.x & 0xFFFF0000u),      as_float(WP0.x & 0xFFFF0000u),      a);         a = fma(as_float((XP0.y & 0xFFFFu) << 16), as_float((WP0.y & 0xFFFFu) << 16), a);         a = fma(as_float(XP0.y & 0xFFFF0000u),      as_float(WP0.y & 0xFFFF0000u),      a);         a = fma(as_float((XP0.z & 0xFFFFu) << 16), as_float((WP0.z & 0xFFFFu) << 16), a);         a = fma(as_float(XP0.z & 0xFFFF0000u),      as_float(WP0.z & 0xFFFF0000u),      a);         a = fma(as_float((XP0.w & 0xFFFFu) << 16), as_float((WP0.w & 0xFFFFu) << 16), a);         a = fma(as_float(XP0.w & 0xFFFF0000u),      as_float(WP0.w & 0xFFFF0000u),      a);         a = fma(as_float((XP1.x & 0xFFFFu) << 16), as_float((WP1.x & 0xFFFFu) << 16), a);         a = fma(as_float(XP1.x & 0xFFFF0000u),      as_float(WP1.x & 0xFFFF0000u),      a);         a = fma(as_float((XP1.y & 0xFFFFu) << 16), as_float((WP1.y & 0xFFFFu) << 16), a);         a = fma(as_float(XP1.y & 0xFFFF0000u),      as_float(WP1.y & 0xFFFF0000u),      a);         a = fma(as_float((XP1.z & 0xFFFFu) << 16), as_float((WP1.z & 0xFFFFu) << 16), a);         a = fma(as_float(XP1.z & 0xFFFF0000u),      as_float(WP1.z & 0xFFFF0000u),      a);         a = fma(as_float((XP1.w & 0xFFFFu) << 16), as_float((WP1.w & 0xFFFFu) << 16), a);         a = fma(as_float(XP1.w & 0xFFFF0000u),      as_float(WP1.w & 0xFFFF0000u),      a);         OUT = sub_group_reduce_add(a);     }
+    #define DOT16_PAIR(XP0, XP1, XP2, WP0, WP1, WP2, OUT) {         float a = 0.0f;         a = fma(as_float((XP0.x & 0xFFFFu) << 16), as_float((WP0.x & 0xFFFFu) << 16), a);         a = fma(as_float(XP0.x & 0xFFFF0000u),      as_float(WP0.x & 0xFFFF0000u),      a);         a = fma(as_float((XP0.y & 0xFFFFu) << 16), as_float((WP0.y & 0xFFFFu) << 16), a);         a = fma(as_float(XP0.y & 0xFFFF0000u),      as_float(WP0.y & 0xFFFF0000u),      a);         a = fma(as_float((XP0.z & 0xFFFFu) << 16), as_float((WP0.z & 0xFFFFu) << 16), a);         a = fma(as_float(XP0.z & 0xFFFF0000u),      as_float(WP0.z & 0xFFFF0000u),      a);         a = fma(as_float((XP0.w & 0xFFFFu) << 16), as_float((WP0.w & 0xFFFFu) << 16), a);         a = fma(as_float(XP0.w & 0xFFFF0000u),      as_float(WP0.w & 0xFFFF0000u),      a);         a = fma(as_float((XP1.x & 0xFFFFu) << 16), as_float((WP1.x & 0xFFFFu) << 16), a);         a = fma(as_float(XP1.x & 0xFFFF0000u),      as_float(WP1.x & 0xFFFF0000u),      a);         a = fma(as_float((XP1.y & 0xFFFFu) << 16), as_float((WP1.y & 0xFFFFu) << 16), a);         a = fma(as_float(XP1.y & 0xFFFF0000u),      as_float(WP1.y & 0xFFFF0000u),      a);         a = fma(as_float((XP1.z & 0xFFFFu) << 16), as_float((WP1.z & 0xFFFFu) << 16), a);         a = fma(as_float(XP1.z & 0xFFFF0000u),      as_float(WP1.z & 0xFFFF0000u),      a);         a = fma(as_float((XP1.w & 0xFFFFu) << 16), as_float((WP1.w & 0xFFFFu) << 16), a);         a = fma(as_float(XP1.w & 0xFFFF0000u),      as_float(WP1.w & 0xFFFF0000u),      a);         if (has3) {             a = fma(as_float((XP2.x & 0xFFFFu) << 16), as_float((WP2.x & 0xFFFFu) << 16), a);             a = fma(as_float(XP2.x & 0xFFFF0000u),      as_float(WP2.x & 0xFFFF0000u),      a);             a = fma(as_float((XP2.y & 0xFFFFu) << 16), as_float((WP2.y & 0xFFFFu) << 16), a);             a = fma(as_float(XP2.y & 0xFFFF0000u),      as_float(WP2.y & 0xFFFF0000u),      a);             a = fma(as_float((XP2.z & 0xFFFFu) << 16), as_float((WP2.z & 0xFFFFu) << 16), a);             a = fma(as_float(XP2.z & 0xFFFF0000u),      as_float(WP2.z & 0xFFFF0000u),      a);             a = fma(as_float((XP2.w & 0xFFFFu) << 16), as_float((WP2.w & 0xFFFFu) << 16), a);             a = fma(as_float(XP2.w & 0xFFFF0000u),      as_float(WP2.w & 0xFFFF0000u),      a);         }         OUT = sub_group_reduce_add(a);     }
 
     for (int di = 0; di < 4; ++di) {
         int d = d_base + di;
         if (d >= H) return;
         if (M == 1) {
             uint4 x0a = lr_slm[0][lane], x0b = lr_slm[0][lane + 16];
+            uint4 x0c = (has3 && lane < 8) ? lr_slm[0][lane + 32] : (uint4)(0u);
             float mix = 0.0f;
             for (int s = 0; s < 4; ++s) {
-                global const uint4* wv = (global const uint4*)(W_up + (long)(s * H + d) * 256);
+                global const uint4* wv = (global const uint4*)(W_up + (long)(s * H + d) * K_lr);
                 uint4 wp0 = wv[lane], wp1 = wv[lane + 16];
+                uint4 wp2 = (has3 && lane < 8) ? wv[lane + 32] : (uint4)(0u);
                 float sum;
-                DOT16_PAIR(x0a, x0b, wp0, wp1, sum);
+                DOT16_PAIR(x0a, x0b, x0c, wp0, wp1, wp2, sum);
                 if (lane == 0) {
                     float u = bf16_to_f32(f32_to_bf16(sum));
                     mix = fma(1.0f / (1.0f + exp(-u)), bf16_to_f32(hn[(long)s * H + d]), mix);
@@ -1970,10 +1975,11 @@ kernel void qwen4_hc_up_mix_fused_bf16(
             float m0 = 0.0f, m1 = 0.0f, m2 = 0.0f, m3 = 0.0f;
             float m4 = 0.0f, m5 = 0.0f, m6 = 0.0f, m7 = 0.0f;
             for (int s = 0; s < 4; ++s) {
-                global const uint4* wv = (global const uint4*)(W_up + (long)(s * H + d) * 256);
+                global const uint4* wv = (global const uint4*)(W_up + (long)(s * H + d) * K_lr);
                 uint4 wp0 = wv[lane], wp1 = wv[lane + 16];
+                uint4 wp2 = (has3 && lane < 8) ? wv[lane + 32] : (uint4)(0u);
                 float sm;
-                #define DO_M(MI, MIX) {                     uint4 xa = lr_slm[MI][lane], xb = lr_slm[MI][lane + 16];                     DOT16_PAIR(xa, xb, wp0, wp1, sm);                     if (lane == 0) {                         float u = bf16_to_f32(f32_to_bf16(sm));                         MIX = fma(1.0f / (1.0f + exp(-u)), bf16_to_f32(hn[(long)(MI) * (4 * H) + (long)s * H + d]), MIX);                     }                 }
+                #define DO_M(MI, MIX) {                     uint4 xa = lr_slm[MI][lane], xb = lr_slm[MI][lane + 16];                     uint4 xc = (has3 && lane < 8) ? lr_slm[MI][lane + 32] : (uint4)(0u);                     DOT16_PAIR(xa, xb, xc, wp0, wp1, wp2, sm);                     if (lane == 0) {                         float u = bf16_to_f32(f32_to_bf16(sm));                         MIX = fma(1.0f / (1.0f + exp(-u)), bf16_to_f32(hn[(long)(MI) * (4 * H) + (long)s * H + d]), MIX);                     }                 }
                 DO_M(0, m0);
                 DO_M(1, m1);
                 if (M > 2) DO_M(2, m2);

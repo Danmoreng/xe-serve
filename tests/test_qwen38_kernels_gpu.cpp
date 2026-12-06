@@ -13,6 +13,7 @@
 //   9. qwen4_moe_group_m8              (M <= 8, top_k <= 16, gs = 64 / 128) vs a CPU compaction; top_k = 8 vs the pre-port binary
 //  10. grouped verify family (x4 + XMX gate_up / down / routed-only down): bit-identical to the per-pair _sh kernels
 //      (x4), token-in-batch == token-alone (x4 and XMX), top_k = 8 bit-identical to the pre-port binary, XMX vs x4 within 2 ulp
+//  12. PLE chain (key/value projections, gate + grouped norms, dilated conv ring across chunks) at P = 2048 and 2560
 //  11. HC kernels at H = 2560 (4H = 10240) and the H = 2048 control: comb_norm_inj (uint4 fast path, H/8 threads), BF16 3-kernel
 //      chain, W8A16 decode (Split-K, fused rot_out, arrival counters launched twice) and prefill M = 40 / 100, all vs CPU
 //
@@ -540,8 +541,8 @@ static void test_hc_tail(Dev& d, ze_module_handle_t ops) {
     ze_kernel_handle_t km = d.rt.get_kernel(ops, "qwen4_hc_up_gate_mix_bf16");
     std::mt19937 rng(21);
     std::normal_distribution<float> nd(0.f, 1.f);
-    const int hc_lr = 256, M = 3;
-    for (int H : {2048, 2560}) {
+    const int M = 3;
+    for (int hc_lr : {256, 320}) for (int H : {2048, 2560}) {
         const int hc_dim = 4 * H;
         std::vector<uint16_t> lr((size_t)M * hc_lr), hn((size_t)M * hc_dim), wi((size_t)4 * hc_dim), up((size_t)M * hc_dim);
         for (auto& x : lr) x = f2bf(2.f * nd(rng));
@@ -567,7 +568,7 @@ static void test_hc_tail(Dev& d, ze_module_handle_t ops) {
                     inj_err = std::max(inj_err, std::fabs(inj_out[(size_t)m * 4 + s] - want) / want);
                 }
             }
-            CHECK(lb == 0 && inj_err < 1e-4, "hc silu_inject H=%d has_inj=%d: %zu lowrank words beyond 1 ulp, inject rel err %.2e", H, has_inj, lb, inj_err);
+            CHECK(lb == 0 && inj_err < 1e-4, "hc silu_inject lr=%d H=%d has_inj=%d: %zu lowrank words beyond 1 ulp, inject rel err %.2e", hc_lr, H, has_inj, lb, inj_err);
         }
         void *dup = d.up(up), *dhn2 = d.up(hn), *dmix = d.alloc((size_t)M * H * 2);
         d.rt.launch(km, (uint32_t)((H + 255) / 256), (uint32_t)M, 1u, 256u, 1u, 1u, dup, dhn2, dmix, H);
@@ -583,7 +584,7 @@ static void test_hc_tail(Dev& d, ze_module_handle_t ops) {
             const float a = bf2f(mix[(size_t)m * H + c]), b = bf2f(f2bf(acc * 0.25f));
             if (std::fabs(a - b) > 0.0079f * std::fabs(b) + 1e-6f) ++mb;
         }
-        CHECK(mb == 0, "hc up_gate_mix H=%d: %zu outputs beyond 1 ulp", H, mb);
+        CHECK(mb == 0, "hc up_gate_mix lr=%d H=%d: %zu outputs beyond 1 ulp", hc_lr, H, mb);
     }
 }
 
@@ -930,11 +931,11 @@ static void test_hc_bf16_chain(Dev& d, ze_module_handle_t mod) {
     ze_kernel_handle_t ku = d.rt.get_kernel(mod, "qwen4_hc_up_mix_fused_bf16");
     std::mt19937 rng(1717);
     std::normal_distribution<float> nd(0.f, 1.f);
-    const float eps = 1e-6f; const int N = 256;
-    for (int H : {2048, 2560}) {
+    const float eps = 1e-6f;
+    for (int N : {256, 320}) for (int H : {2048, 2560}) {   // N = hc_lowrank
         for (int M : {1, 2, 5, 8}) {
             const int K = 4 * H;
-            std::vector<uint16_t> st((size_t)M * K), pb((size_t)M * H), nw((size_t)K), wi((size_t)4 * K), Wd((size_t)N * K), Wu((size_t)K * 256);
+            std::vector<uint16_t> st((size_t)M * K), pb((size_t)M * H), nw((size_t)K), wi((size_t)4 * K), Wd((size_t)N * K), Wu((size_t)K * N);
             std::vector<float> inj((size_t)M * 4);
             for (auto& x : st) x = f2bf(nd(rng));
             for (auto& x : pb) x = f2bf(nd(rng));
@@ -949,7 +950,7 @@ static void test_hc_bf16_chain(Dev& d, ze_module_handle_t mod) {
             void *dio = d.alloc((size_t)M * 4 * 4), *dmix = d.alloc((size_t)M * H * 2);
             d.rt.launch(kc, 4u, (uint32_t)M, 1u, (uint32_t)(H / 8), 1u, 1u, dst, dpb, dinj, dnw, dwi, dn, dp, H, 1, 1, eps);
             d.rt.launch(kd, (uint32_t)N, 1u, 1u, 64u, 1u, 1u, dn, dWd, dp, dlr, dio, M, N, K, 1);
-            d.rt.launch(ku, (uint32_t)((H + 15) / 16), 1u, 1u, 64u, 1u, 1u, dlr, dWu, dn, dmix, M, H);
+            d.rt.launch(ku, (uint32_t)((H + 15) / 16), 1u, 1u, 64u, 1u, 1u, dlr, dWu, dn, dmix, M, H, N);
             auto hn = d.down<uint16_t>(dn, (size_t)M * K);
             auto part = d.down<float>(dp, (size_t)M * 16);
             auto lr = d.down<uint16_t>(dlr, (size_t)M * N);
@@ -972,7 +973,7 @@ static void test_hc_bf16_chain(Dev& d, ze_module_handle_t mod) {
                 for (int c = 0; c < H; ++c) {
                     float acc = 0.f;
                     for (int s = 0; s < 4; ++s) {
-                        double u = 0; for (int j = 0; j < 256; ++j) u += (double)bf2f(lr[(size_t)m * N + j]) * bf2f(Wu[((size_t)s * H + c) * 256 + j]);
+                        double u = 0; for (int j = 0; j < N; ++j) u += (double)bf2f(lr[(size_t)m * N + j]) * bf2f(Wu[((size_t)s * H + c) * N + j]);
                         const float ub = bf2f(f2bf((float)u));
                         acc = std::fmaf(1.0f / (1.0f + std::exp(-ub)), bf2f(hn[(size_t)m * K + (size_t)s * H + c]), acc);
                     }
@@ -980,7 +981,7 @@ static void test_hc_bf16_chain(Dev& d, ze_module_handle_t mod) {
                     if (std::fabs(got - want) > 0.0157f * std::fabs(want) + 1e-5f) ++mb;
                 }
             }
-            CHECK(lb == 0 && ib == 0 && mb == 0 && nzl > (size_t)M * N / 2, "hc bf16 chain H=%d M=%d: lowrank %zu / inj %zu / mix %zu elements beyond tolerance (%zu nonzero lowrank words)", H, M, lb, ib, mb, nzl);
+            CHECK(lb == 0 && ib == 0 && mb == 0 && nzl > (size_t)M * N / 2, "hc bf16 chain lr=%d H=%d M=%d: lowrank %zu / inj %zu / mix %zu elements beyond tolerance (%zu nonzero lowrank words)", N, H, M, lb, ib, mb, nzl);
             (void)ref;
         }
     }
@@ -1004,17 +1005,16 @@ static void test_hc_w8a16(Dev& d, ze_module_handle_t mod128, ze_module_handle_t 
     ze_kernel_handle_t kup = d.rt.get_kernel(mod256, "qwen4_hc_up_w8a16_pre");
     std::mt19937 rng(8128);
     std::normal_distribution<float> nd(0.f, 1.f);
-    const int N = 256;
-    for (int H : {2048, 2560}) {
+    for (int N : {256, 320}) for (int H : {2048, 2560}) {   // N = hc_lowrank
         const int K = 4 * H;
-        std::vector<int8_t> Wd((size_t)N * K), Wu((size_t)K * 256), signs(H);
+        std::vector<int8_t> Wd((size_t)N * K), Wu((size_t)K * N), signs(H);
         for (auto& x : Wd) x = (int8_t)((int)(rng() % 255) - 127);
         for (auto& x : Wu) x = (int8_t)((int)(rng() % 255) - 127);
         for (auto& x : signs) x = (rng() & 1) ? 1 : -1;
         std::vector<float> Wdsc(N), Wusc(K);
         for (auto& x : Wdsc) x = 2e-4f + 1e-4f * std::fabs(nd(rng));
         for (auto& x : Wusc) x = 1e-3f + 5e-4f * std::fabs(nd(rng));
-        void *dWd = d.up(pack_vnni_i8(Wd, N, K)), *dWu = d.up(pack_vnni_i8(Wu, K, 256)), *dWdsc = d.up(Wdsc), *dWusc = d.up(Wusc), *dsign = d.up(signs);
+        void *dWd = d.up(pack_vnni_i8(Wd, N, K)), *dWu = d.up(pack_vnni_i8(Wu, K, N)), *dWdsc = d.up(Wdsc), *dWusc = d.up(Wusc), *dsign = d.up(signs);
         for (int M : {1, 2, 5, 8, 40, 100}) {
             const bool dec = M <= 8;
             std::vector<uint16_t> hn((size_t)M * K);
@@ -1024,15 +1024,15 @@ static void test_hc_w8a16(Dev& d, ze_module_handle_t mod128, ze_module_handle_t 
             void *dhn = d.up(hn), *dpart = d.up(part);
             void *dlr = d.alloc((size_t)M * N * 2), *dio = d.alloc((size_t)M * 4 * 4), *dmix = d.alloc((size_t)M * H * 2);
             void* dnull = nullptr;
-            void *dscr = d.alloc((size_t)16 * 2048 * 4), *dcnt = d.alloc(256 * 4), *drot = d.alloc((size_t)M * H * 2);
+            void *dscr = d.alloc((size_t)(N / 16) * 2048 * 4), *dcnt = d.alloc(256 * 4), *drot = d.alloc((size_t)M * H * 2);
             const int reps = dec ? 2 : 1;   // arrival counters are never reset: the second launch must still be correct
             for (int rep = 0; rep < reps; ++rep) {
                 if (dec) {
                     d.rt.launch(kdd, (uint32_t)(4 * (N / 16)), 1u, 1u, 256u, 1u, 1u, dhn, dWd, dWdsc, dpart, dlr, dio, M, N, K, 1, dnull, dscr, dcnt);
-                    d.rt.launch(kud, (uint32_t)(H / 16), 1u, 1u, 64u, 1u, 1u, dlr, dWu, dWusc, dhn, dmix, M, H, dsign, drot, (void*)((uint32_t*)dcnt + N / 16));
+                    d.rt.launch(kud, (uint32_t)(H / 16), 1u, 1u, 64u, 1u, 1u, dlr, dWu, dWusc, dhn, dmix, M, H, dsign, drot, (void*)((uint32_t*)dcnt + N / 16), N);
                 } else {
                     d.rt.launch(kdp, (uint32_t)((N + 63) / 64), (uint32_t)((M + 31) / 32), 1u, 128u, 1u, 1u, dhn, dWd, dWdsc, dpart, dlr, dio, M, N, K, 1);
-                    d.rt.launch(kup, (uint32_t)((H + 63) / 64), (uint32_t)((M + 63) / 64), 1u, 64u, 1u, 1u, dlr, dWu, dWusc, dhn, dmix, M, H);
+                    d.rt.launch(kup, (uint32_t)((H + 63) / 64), (uint32_t)((M + 63) / 64), 1u, 64u, 1u, 1u, dlr, dWu, dWusc, dhn, dmix, M, H, N);
                 }
                 auto lr = d.down<uint16_t>(dlr, (size_t)M * N);
                 auto io = d.down<float>(dio, (size_t)M * 4);
@@ -1054,7 +1054,7 @@ static void test_hc_w8a16(Dev& d, ze_module_handle_t mod128, ze_module_handle_t 
                     for (int c = 0; c < H; ++c) {
                         float tot = 0.f;
                         for (int s = 0; s < 4; ++s) {
-                            double u = 0; for (int j = 0; j < 256; ++j) u += (double)bf2f(lr[(size_t)m * N + j]) * (double)Wu[((size_t)s * H + c) * 256 + j];
+                            double u = 0; for (int j = 0; j < N; ++j) u += (double)bf2f(lr[(size_t)m * N + j]) * (double)Wu[((size_t)s * H + c) * N + j];
                             const float g = 1.0f / (1.0f + std::exp(-((float)u * Wusc[(size_t)s * H + c])));
                             tot += g * bf2f(hn[(size_t)m * K + (size_t)s * H + c]);
                         }
@@ -1077,9 +1077,150 @@ static void test_hc_w8a16(Dev& d, ze_module_handle_t mod128, ze_module_handle_t 
                     }
                 }
                 CHECK(lb == 0 && ib == 0 && mb == 0 && rb == 0 && nzl > (size_t)M * N / 2,
-                      "hc w8a16 %s H=%d M=%d rep=%d: lowrank %zu / inj %zu / mix %zu / rot %zu elements beyond tolerance (%zu nonzero lowrank words)",
-                      dec ? "decode" : "prefill", H, M, rep, lb, ib, mb, rb, nzl);
+                      "hc w8a16 %s lr=%d H=%d M=%d rep=%d: lowrank %zu / inj %zu / mix %zu / rot %zu elements beyond tolerance (%zu nonzero lowrank words)",
+                      dec ? "decode" : "prefill", N, H, M, rep, lb, ib, mb, rb, nzl);
             }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// [12] PLE chain at (hidden H, ple_embed_dim P): key / value projections (decode GEMV for M <= 8, XMX GEMM above), gate +
+// grouped norms, causal dilated conv with a 32-position ring carried across chunks, add into the HC state. (2048, 2048) is the
+// Qwen4-35B-A3B regression; (2560, 2560) is Flash-Next (16 heads x 160). The projection K is the only place P enters.
+static void test_ple_chain(Dev& d, ze_module_handle_t ops128, ze_module_handle_t ops256) {
+    ze_kernel_handle_t kgate = d.rt.get_kernel(ops256, "qwen4_ple_gate_norm_bf16");
+    ze_kernel_handle_t kconv = d.rt.get_kernel(ops256, "qwen4_ple_dilated_conv_add_bf16");
+    ze_kernel_handle_t kgemm = d.rt.get_kernel(ops256, "qwen4_bf16_gemm_xmx_fast");
+    ze_kernel_handle_t kgemv[9];
+    for (int m = 1; m <= 8; ++m) kgemv[m] = d.rt.get_kernel(ops128, ("qwen4_bf16_gemv_s8_m" + std::to_string(m)).c_str());
+    std::mt19937 rng(2560);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    const float eps = 1e-6f;
+    auto fb = [](float x) { return bf2f(f2bf(x)); };
+    for (auto hp : {std::pair<int, int>{2048, 2048}, std::pair<int, int>{2560, 2560}}) {
+        const int H = hp.first, P = hp.second, C = 4 * H;
+        std::vector<uint16_t> Wk((size_t)C * P), Wv((size_t)H * P), nk(C), nq(C), nc(C), cw((size_t)C * 4);
+        for (auto& x : Wk) x = f2bf(nd(rng) / std::sqrt((float)P));
+        for (auto& x : Wv) x = f2bf(nd(rng) / std::sqrt((float)P));
+        for (auto& x : nk) x = f2bf(0.1f * nd(rng));
+        for (auto& x : nq) x = f2bf(0.1f * nd(rng));
+        for (auto& x : nc) x = f2bf(0.1f * nd(rng));
+        for (auto& x : cw) x = f2bf(0.5f * nd(rng));
+        void *dWk = d.up(Wk), *dWv = d.up(Wv), *dnk = d.up(nk), *dnq = d.up(nq), *dnc = d.up(nc), *dcw = d.up(cw);
+        void* dring = d.alloc((size_t)32 * C * 2);                      // zero ring, persists across chunks
+        std::vector<uint16_t> gvn_all;                                  // GPU gvn of every position so far (conv taps)
+        int pos0 = 0;
+        for (int M : {20, 7, 1, 1, 9, 40}) {                            // chunk, verify-sized, two decode steps, XMX chunk, long chunk
+            std::vector<uint16_t> in((size_t)M * P), hc((size_t)M * C);
+            for (auto& x : in) x = f2bf(nd(rng));
+            for (auto& x : hc) x = f2bf(nd(rng));
+            std::vector<int> posv((size_t)M);
+            for (int m = 0; m < M; ++m) posv[(size_t)m] = pos0 + m;
+            void *din = d.up(in), *dhc = d.up(hc), *dpos = d.up(posv);
+            void *dkey = d.alloc((size_t)M * C * 2), *dval = d.alloc((size_t)M * H * 2);
+            void *dgv = d.alloc((size_t)M * C * 2), *dgvn = d.alloc((size_t)M * C * 2);
+            auto proj = [&](void* w, void* out, int N) {
+                if (M <= 8) d.rt.launch(kgemv[M], (uint32_t)N, 1u, 1u, 128u, 1u, 1u, din, w, out, N, P);
+                else d.rt.launch(kgemm, (uint32_t)((N + 63) / 64), (uint32_t)((M + 63) / 64), 1u, 128u, 1u, 1u, din, w, out, M, N, P);
+            };
+            proj(dWk, dkey, C); proj(dWv, dval, H);
+            d.rt.launch(kgate, 4u, (uint32_t)M, 1u, 256u, 1u, 1u, dkey, dval, dhc, dnk, dnq, dnc, dgv, dgvn, H, eps);
+            d.rt.launch(kconv, (uint32_t)((C + 255) / 256), 1u, 1u, 256u, 1u, 1u, dgv, dgvn, dcw, dring, dhc, dpos, M, C, 1, 0);
+            auto key = d.down<uint16_t>(dkey, (size_t)M * C), val = d.down<uint16_t>(dval, (size_t)M * H);
+            auto gv = d.down<uint16_t>(dgv, (size_t)M * C), gvn = d.down<uint16_t>(dgvn, (size_t)M * C);
+            auto out = d.down<uint16_t>(dhc, (size_t)M * C);
+            // projections against double-precision CPU
+            size_t pb = 0;
+            for (int m = 0; m < M; ++m) {
+                for (int j : {0, 1, C / 3, C - 2, C - 1}) {
+                    double t = 0; for (int k = 0; k < P; ++k) t += (double)bf2f(in[(size_t)m * P + k]) * bf2f(Wk[(size_t)j * P + k]);
+                    if (std::fabs(bf2f(key[(size_t)m * C + j]) - (float)t) > 0.0157f * std::fabs((float)t) + 2e-3f) ++pb;
+                }
+                for (int j : {0, 1, H / 2, H - 1}) {
+                    double t = 0; for (int k = 0; k < P; ++k) t += (double)bf2f(in[(size_t)m * P + k]) * bf2f(Wv[(size_t)j * P + k]);
+                    if (std::fabs(bf2f(val[(size_t)m * H + j]) - (float)t) > 0.0157f * std::fabs((float)t) + 2e-3f) ++pb;
+                }
+            }
+            gvn_all.insert(gvn_all.end(), gvn.begin(), gvn.end());
+            // gate + norms + conv + add, from the GPU's own projection outputs
+            size_t gb = 0, cb = 0;
+            for (int m = 0; m < M; ++m) {
+                for (int st = 0; st < 4; ++st) {
+                    const size_t off = (size_t)m * C + (size_t)st * H;
+                    double ksq = 0, qsq = 0;
+                    for (int i = 0; i < H; ++i) { const float a = bf2f(key[off + i]), b = bf2f(hc[off + i]); ksq += (double)a * a; qsq += (double)b * b; }
+                    const float ik = (float)(1.0 / std::sqrt(ksq / H + eps)), iq = (float)(1.0 / std::sqrt(qsq / H + eps));
+                    double dot = 0;
+                    for (int i = 0; i < H; ++i) {
+                        const float kn = fb(bf2f(key[off + i]) * ik * (1.0f + bf2f(nk[(size_t)st * H + i])));
+                        const float qn = fb(bf2f(hc[off + i]) * iq * (1.0f + bf2f(nq[(size_t)st * H + i])));
+                        dot += (double)kn * qn;
+                    }
+                    const float g = (float)(dot / std::sqrt((double)H));
+                    const float gs = std::sqrt(std::max(std::fabs(g), 1e-6f)) * (g > 0 ? 1.f : (g < 0 ? -1.f : 0.f));
+                    const float gate = 1.0f / (1.0f + std::exp(-gs));
+                    std::vector<float> gvr(H);
+                    double gsq = 0;
+                    for (int i = 0; i < H; ++i) { gvr[i] = fb(gate * bf2f(val[(size_t)m * H + i])); gsq += (double)gvr[i] * gvr[i]; }
+                    const float ic = (float)(1.0 / std::sqrt(gsq / H + eps));
+                    for (int i = 0; i < H; ++i) {
+                        const float gvg = bf2f(gv[off + i]);
+                        if (std::fabs(gvg - gvr[i]) > 0.0157f * std::fabs(gvr[i]) + 1e-5f) ++gb;
+                        const float gvnw = fb(gvr[i] * ic * (1.0f + bf2f(nc[(size_t)st * H + i])));
+                        if (std::fabs(bf2f(gvn[off + i]) - gvnw) > 0.0157f * std::fabs(gvnw) + 1e-5f) ++gb;
+                    }
+                }
+                const int pos = pos0 + m;
+                for (int c = 0; c < C; c += (c < 8 ? 1 : 7)) {          // dense head of the row, then every 7th channel
+                    auto tap = [&](int t) { return t < 0 ? 0.0f : bf2f(gvn_all[(size_t)t * C + c]); };
+                    const float w0 = bf2f(cw[(size_t)c * 4]), w1 = bf2f(cw[(size_t)c * 4 + 1]), w2 = bf2f(cw[(size_t)c * 4 + 2]), w3 = bf2f(cw[(size_t)c * 4 + 3]);
+                    const float acc = w3 * tap(pos) + w2 * tap(pos - 3) + w1 * tap(pos - 6) + w0 * tap(pos - 9);
+                    const float cv = acc / (1.0f + std::exp(-acc));
+                    const float want = fb(bf2f(hc[(size_t)m * C + c]) + (bf2f(gv[(size_t)m * C + c]) + cv));
+                    if (std::fabs(bf2f(out[(size_t)m * C + c]) - want) > 0.0157f * std::fabs(want) + 2e-3f) ++cb;
+                }
+            }
+            CHECK(pb == 0 && gb == 0 && cb == 0, "PLE chain H=%d P=%d pos0=%d M=%d: projection %zu / gate+norm %zu / conv+add %zu elements beyond tolerance", H, P, pos0, M, pb, gb, cb);
+            pos0 += M;
+        }
+    }
+}
+
+// K_lr = 256 control: the two decode up-projection kernels that gained a K_lr argument must stay bit-identical to
+// the pre-port (cae1aad) binaries (same fma order; the third 8-element chunk only runs for K_lr = 320).
+static void test_hc_up_identity(Dev& d, ze_module_handle_t ops, ze_module_handle_t ops_old, ze_module_handle_t i8, ze_module_handle_t i8_old) {
+    ze_kernel_handle_t kn = d.rt.get_kernel(ops, "qwen4_hc_up_mix_fused_bf16"), ko = d.rt.get_kernel(ops_old, "qwen4_hc_up_mix_fused_bf16");
+    ze_kernel_handle_t wn = d.rt.get_kernel(i8, "qwen4_hc_up_w8a16_dec_f"), wo = d.rt.get_kernel(i8_old, "qwen4_hc_up_w8a16_dec_f");
+    std::mt19937 rng(256);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    const int LR = 256;
+    for (int H : {2048, 2560}) {
+        const int K = 4 * H;
+        std::vector<uint16_t> Wu((size_t)K * LR);
+        for (auto& x : Wu) x = f2bf(0.1f * nd(rng));
+        std::vector<int8_t> Wi((size_t)K * LR), signs(H);
+        for (auto& x : Wi) x = (int8_t)((int)(rng() % 255) - 127);
+        for (auto& x : signs) x = (rng() & 1) ? 1 : -1;
+        std::vector<float> sc(K);
+        for (auto& x : sc) x = 1e-3f + 5e-4f * std::fabs(nd(rng));
+        void *dWu = d.up(Wu), *dWi = d.up(pack_vnni_i8(Wi, K, LR)), *dsc = d.up(sc), *dsg = d.up(signs);
+        for (int M : {1, 2, 5, 8}) {
+            std::vector<uint16_t> lr((size_t)M * LR), hn((size_t)M * K);
+            for (auto& x : lr) x = f2bf(nd(rng));
+            for (auto& x : hn) x = f2bf(nd(rng));
+            void *dlr = d.up(lr), *dhn = d.up(hn);
+            void *a = d.alloc((size_t)M * H * 2), *b = d.alloc((size_t)M * H * 2);
+            d.rt.launch(kn, (uint32_t)((H + 15) / 16), 1u, 1u, 64u, 1u, 1u, dlr, dWu, dhn, a, M, H, LR);
+            d.rt.launch(ko, (uint32_t)((H + 15) / 16), 1u, 1u, 64u, 1u, 1u, dlr, dWu, dhn, b, M, H);
+            CHECK(d.down<uint16_t>(a, (size_t)M * H) == d.down<uint16_t>(b, (size_t)M * H), "up_mix_fused K_lr=256 vs pre-port H=%d M=%d", H, M);
+            void *c = d.alloc((size_t)M * H * 2), *e = d.alloc((size_t)M * H * 2);
+            void *rc = d.alloc((size_t)M * H * 2), *re = d.alloc((size_t)M * H * 2), *cn = d.alloc(256 * 4), *co = d.alloc(256 * 4);
+            d.rt.launch(wn, (uint32_t)(H / 16), 1u, 1u, 64u, 1u, 1u, dlr, dWi, dsc, dhn, c, M, H, dsg, rc, cn, LR);
+            d.rt.launch(wo, (uint32_t)(H / 16), 1u, 1u, 64u, 1u, 1u, dlr, dWi, dsc, dhn, e, M, H, dsg, re, co);
+            CHECK(d.down<uint16_t>(c, (size_t)M * H) == d.down<uint16_t>(e, (size_t)M * H) &&
+                  d.down<uint16_t>(rc, (size_t)M * H) == d.down<uint16_t>(re, (size_t)M * H),
+                  "up_w8a16_dec_f K_lr=256 vs pre-port H=%d M=%d", H, M);
         }
     }
 }
@@ -1150,6 +1291,9 @@ int main(int argc, char** argv) {
     test_hc_comb_inj(d, ops128, ops128_old, "128GRF"); test_hc_comb_inj(d, ops256, nullptr, "256GRF");
     test_hc_bf16_chain(d, ops128);
     test_hc_w8a16(d, i8_128, i8_256);
+    test_hc_up_identity(d, ops128, ops128_old, i8_128, i8_128_old);
+    std::printf("[12] PLE chain at ple_embed_dim 2048 (regression) and 2560\n");
+    test_ple_chain(d, ops128, ops256);
     std::printf("\n%d checks passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

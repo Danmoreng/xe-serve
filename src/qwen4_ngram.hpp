@@ -7,11 +7,18 @@
 //   Format 3: LM4_GLOBAL_ROW128  ( 64 B/row:  64 packed nibbles, 16-entry FP32 Lloyd-Max codebook
 //                                 in header reserved[0..7] -> 9.54 GiB, 20.12 dB SQNR, 0 weight folding!)
 //
-// Head geometry (row width = num_heads * 128 BF16 = ple_embed_dim):
-//   header v1 ("XE4NGR1\0", version 1): fixed 16 heads = 2 orders x 8 (Qwen4-35B-A3B, ple_embed_dim 2048).
-//   header v2 ("XE4NGR1\0", version 2): explicit num_heads <= 32 and heads_per_ngram (Flash-Next: 20 = 2 x 10,
-//     ple_embed_dim 2560). Heads [0, hpn) hash the bigram, heads [hpn, 2*hpn) hash the trigram.
-//   expect_geometry() cross-checks the table against config.json (ple_embed_dim / heads_per_ngram / ngram_size)
+// Head geometry (row width = num_heads * head_dim BF16 = ple_embed_dim; head_dim is 128 or 160):
+//   header v1 ("XE4NGR1\0", version 1): fixed 16 heads = 2 orders x 8, head_dim 128 (Qwen4-35B-A3B, ple_embed_dim 2048).
+//   header v2 ("XE4NGR1\0", version 2): explicit num_heads <= 32, heads_per_ngram and head_dim. Heads [0, hpn) hash the
+//     bigram, heads [hpn, 2*hpn) hash the trigram.
+//   Flash-Next table contract (file `ngram_lm4_row160.bin`, written by the FP8 -> LM4 converter):
+//     version 2, format 3 (LM4), head_dim 160, row_bytes 80 (160 packed nibbles, element 2i in the low nibble of byte i,
+//     element 2i+1 in the high nibble), num_heads 16 (2 x heads_per_ngram 8), ple_embed_dim 2560,
+//     the 16 FP32 Lloyd-Max centroids of THAT model at header byte offset 584 (reserved[0..7]); the loader decodes with
+//     exactly those centroids and never substitutes another model's codebook.
+//   Per-format row bytes: BF16 2*head_dim, INT8_ROW 130 (head_dim 128) or head_dim+2, INT4_HAD128 66 (head_dim 128 only),
+//   LM4 head_dim/2. head_dim 160 is not a Hadamard-128 multiple, so INT4_HAD128 rejects it.
+//   check_geometry() cross-checks the table against config.json (ple_embed_dim / heads_per_ngram / ngram_size)
 //   and fails closed on any mismatch instead of letting a wrong stride corrupt every PLE row.
 //
 // Residency modes (--ngram-residency auto|ram|nvme|mmap, or XE_NGRAM_RESIDENCY):
@@ -82,8 +89,8 @@ struct Qwen4NgramHeaderV2 {
     uint32_t version;           // 2
     uint32_t format;            // Qwen4NgramFormat
     uint64_t num_rows;
-    uint32_t head_dim;          // 128
-    uint32_t row_bytes;         // 256, 130, 66, or 64
+    uint32_t head_dim;          // 128 or 160
+    uint32_t row_bytes;         // function of (format, head_dim): see Qwen4NgramTable::expected_row_bytes
     int64_t  eos_token_id;
     int64_t  multipliers[3];
     uint32_t num_heads;         // 2 * heads_per_ngram, <= kMaxHeads
@@ -310,16 +317,31 @@ public:
             for (int i = 0; i < kMaxHeads; ++i) { h.vocab_sizes[i] = raw.v2.vocab_sizes[i]; h.offsets[i] = raw.v2.offsets[i]; }
             std::memcpy(h.reserved, raw.v2.reserved, sizeof(h.reserved));
         }
-        if (h.format > 3 || h.head_dim != 128) {
-            throw std::runtime_error("Qwen4NgramTable: unsupported format or head_dim in " + path);
+        const uint32_t want_rb = expected_row_bytes(h.format, h.head_dim);
+        if (want_rb == 0) {
+            throw std::runtime_error("Qwen4NgramTable: unsupported format or head_dim (format=" + std::to_string(h.format) +
+                                     ", head_dim=" + std::to_string(h.head_dim) + ") in " + path);
         }
-        static constexpr uint32_t kExpectedRowBytes[4] = {256u, 130u, 66u, 64u};
-        if (h.row_bytes != kExpectedRowBytes[h.format]) {
+        if (h.row_bytes != want_rb) {
             throw std::runtime_error("Fail-closed: Qwen4NgramTable row_bytes mismatch (format=" +
-                                     std::to_string(h.format) + ", got=" + std::to_string(h.row_bytes) +
-                                     ", expected=" + std::to_string(kExpectedRowBytes[h.format]) + ") in " + path);
+                                     std::to_string(h.format) + ", head_dim=" + std::to_string(h.head_dim) +
+                                     ", got=" + std::to_string(h.row_bytes) +
+                                     ", expected=" + std::to_string(want_rb) + ") in " + path);
         }
         return h;
+    }
+
+    // Bytes of one head row, or 0 when (format, head_dim) is not a supported combination. head_dim 128 keeps every
+    // original format; head_dim 160 (Flash-Next) supports BF16 / INT8_ROW / LM4. INT4_HAD128 needs 128-wide blocks.
+    static uint32_t expected_row_bytes(uint32_t format, uint32_t head_dim) {
+        if (head_dim != 128 && head_dim != 160) return 0;
+        switch (format) {
+            case 0: return 2u * head_dim;
+            case 1: return head_dim + 2u;
+            case 2: return head_dim == 128 ? 66u : 0u;
+            case 3: return head_dim / 2u;
+            default: return 0;
+        }
     }
 
     // Lightweight header-only format probe for non-zero TP ranks (avoids mapping the 10-30 GiB table).
@@ -332,14 +354,16 @@ public:
         return static_cast<Qwen4NgramFormat>(h.format);
     }
 
-    // Header-only geometry probe: {num_heads, heads_per_ngram}.
-    static std::pair<uint32_t, uint32_t> peek_geometry(const std::string& path) {
+    struct Geometry { uint32_t num_heads, heads_per_ngram, head_dim; };
+
+    // Header-only geometry probe.
+    static Geometry peek_geometry(const std::string& path) {
         int fd = ::open(path.c_str(), O_RDONLY);
         if (fd < 0) throw std::runtime_error("Qwen4NgramTable: failed to open " + path);
         ParsedHeader h;
         try { h = read_header(fd, path); } catch (...) { ::close(fd); throw; }
         ::close(fd);
-        return {h.num_heads, h.heads_per_ngram};
+        return {h.num_heads, h.heads_per_ngram, h.head_dim};
     }
 
     // Row width of one gathered PLE vector in BF16 elements (= config ple_embed_dim).
@@ -348,7 +372,7 @@ public:
     // Cross-check the table against config.json. The hasher only implements bigram + trigram orders
     // (ngram_size == 3), heads [0,hpn) = bigram and [hpn,2*hpn) = trigram; any other combination, or a table
     // whose width differs from ple_embed_dim, fails closed before a single row is gathered.
-    static void check_geometry(uint32_t tbl_heads, uint32_t tbl_hpn, int ple_embed_dim, int cfg_heads_per_ngram, int cfg_ngram_size) {
+    static void check_geometry(uint32_t tbl_heads, uint32_t tbl_hpn, uint32_t tbl_head_dim, int ple_embed_dim, int cfg_heads_per_ngram, int cfg_ngram_size) {
         if (cfg_ngram_size != 3) {
             throw std::runtime_error("Fail-closed: Qwen4NgramTable implements bigram+trigram hashing only (config ngram_size=" +
                                      std::to_string(cfg_ngram_size) + ", expected 3)");
@@ -357,10 +381,10 @@ public:
             throw std::runtime_error("Fail-closed: Qwen4NgramTable heads_per_ngram=" + std::to_string(tbl_hpn) +
                                      " != config heads_per_ngram=" + std::to_string(cfg_heads_per_ngram));
         }
-        if ((long)tbl_heads * 128 != (long)ple_embed_dim) {
-            throw std::runtime_error("Fail-closed: Qwen4NgramTable row width " + std::to_string((long)tbl_heads * 128) +
-                                     " (" + std::to_string(tbl_heads) + " heads x 128) != config ple_embed_dim " +
-                                     std::to_string(ple_embed_dim));
+        if ((long)tbl_heads * (long)tbl_head_dim != (long)ple_embed_dim) {
+            throw std::runtime_error("Fail-closed: Qwen4NgramTable row width " + std::to_string((long)tbl_heads * (long)tbl_head_dim) +
+                                     " (" + std::to_string(tbl_heads) + " heads x " + std::to_string(tbl_head_dim) +
+                                     ") != config ple_embed_dim " + std::to_string(ple_embed_dim));
         }
     }
 
@@ -418,9 +442,9 @@ public:
             throw std::runtime_error("Qwen4NgramTable: head offset+vocab exceeds num_rows");
         }
         if (format == Qwen4NgramFormat::LM4_GLOBAL_ROW128) {
-            if (row_bytes != 64) {
+            if (row_bytes != head_dim / 2) {
                 close();
-                throw std::runtime_error("Qwen4NgramTable: LM4 format requires row_bytes==64");
+                throw std::runtime_error("Qwen4NgramTable: LM4 format requires row_bytes == head_dim / 2");
             }
             float centroids[16];
             std::memcpy(centroids, hdr.reserved, sizeof(centroids));
@@ -455,7 +479,7 @@ public:
         const char* fname = (format == Qwen4NgramFormat::BF16) ? "BF16"
                           : (format == Qwen4NgramFormat::INT8_ROW128) ? "INT8_ROW128"
                           : (format == Qwen4NgramFormat::INT4_HAD128_ROW128) ? "INT4_HAD128_ROW128"
-                          : "LM4_GLOBAL_ROW128";
+                          : (head_dim == 160 ? "LM4_GLOBAL_ROW160" : "LM4_GLOBAL_ROW128");
 
         if (active_residency == Qwen4NgramResidency::NVME) {
             // Re-open with O_DIRECT so NVMe reads bypass OS page cache completely (hard-capped RAM!)
@@ -582,16 +606,18 @@ public:
         for (int h = hpn; h < (int)num_heads; ++h) out_rows[h] = (b3 % vocab_sizes[h]) + offsets[h];
     }
 
-    inline void decode_raw_to_bf16(const uint8_t* src, uint16_t* dst128) const {
+    // Decodes one head row (`head_dim` BF16 values) from `row_bytes` raw bytes.
+    inline void decode_raw_to_bf16(const uint8_t* src, uint16_t* dst) const {
+        const int hd = (int)head_dim;
         if (format == Qwen4NgramFormat::BF16) {
-            std::memcpy(dst128, src, 256);
+            std::memcpy(dst, src, (size_t)hd * 2);
         } else if (format == Qwen4NgramFormat::INT8_ROW128) {
             uint16_t sb;
-            std::memcpy(&sb, src + 128, 2);
+            std::memcpy(&sb, src + hd, 2);
             float sc = bf16_to_f32(sb);
             const int8_t* q = reinterpret_cast<const int8_t*>(src);
-            for (int i = 0; i < 128; ++i) {
-                dst128[i] = f32_to_bf16_rn((float)q[i] * sc);
+            for (int i = 0; i < hd; ++i) {
+                dst[i] = f32_to_bf16_rn((float)q[i] * sc);
             }
         } else if (format == Qwen4NgramFormat::INT4_HAD128_ROW128) {
             uint16_t sb;
@@ -601,34 +627,34 @@ public:
                 uint8_t pk = src[i];
                 int q0 = (int)(pk & 0x0Fu) - 8;
                 int q1 = (int)(pk >> 4) - 8;
-                dst128[2 * i + 0] = f32_to_bf16_rn((float)q0 * sc);
-                dst128[2 * i + 1] = f32_to_bf16_rn((float)q1 * sc);
+                dst[2 * i + 0] = f32_to_bf16_rn((float)q0 * sc);
+                dst[2 * i + 1] = f32_to_bf16_rn((float)q1 * sc);
             }
         } else {
-            // Format 3: LM4_GLOBAL_ROW128 (64 B/row -> L1 BF16 LUT decode, 0 float ops!)
-            for (int i = 0; i < 64; ++i) {
+            // Format 3: LM4 (head_dim / 2 B/row -> L1 BF16 LUT decode, 0 float ops!)
+            for (int i = 0; i < hd / 2; ++i) {
                 uint8_t pk = src[i];
-                dst128[2 * i + 0] = lm4_lut_bf16[pk & 0x0Fu];
-                dst128[2 * i + 1] = lm4_lut_bf16[pk >> 4];
+                dst[2 * i + 0] = lm4_lut_bf16[pk & 0x0Fu];
+                dst[2 * i + 1] = lm4_lut_bf16[pk >> 4];
             }
         }
     }
 
-    inline void decode_row_to_bf16(uint64_t row_id, uint16_t* dst128) const {
+    inline void decode_row_to_bf16(uint64_t row_id, uint16_t* dst) const {
         if (active_residency != Qwen4NgramResidency::NVME) {
-            decode_raw_to_bf16(data_ + row_id * (uint64_t)row_bytes, dst128);
+            decode_raw_to_bf16(data_ + row_id * (uint64_t)row_bytes, dst);
             return;
         }
         // Sharded direct-mapped row cache + O_DIRECT aligned 4K/8K NVMe read on miss
         uint64_t h = (row_id * 0x9E3779B97F4A7C15ULL) >> 16;
         size_t slot = (size_t)(h & cache_mask_);
         size_t shard = slot & (kNumCacheShards - 1);
-        alignas(4096) uint8_t local_row[256];
+        alignas(4096) uint8_t local_row[512];   // row_bytes <= 2 * 160 (BF16, head_dim 160)
         {
             std::lock_guard<std::mutex> lk(cache_mu_[shard]);
             if (cache_keys_[slot] == row_id) {
                 std::memcpy(local_row, cache_vals_.data() + slot * (size_t)row_bytes, row_bytes);
-                decode_raw_to_bf16(local_row, dst128);
+                decode_raw_to_bf16(local_row, dst);
                 return;
             }
         }
@@ -657,15 +683,16 @@ public:
             cache_keys_[slot] = row_id;
             std::memcpy(cache_vals_.data() + slot * (size_t)row_bytes, local_row, row_bytes);
         }
-        decode_raw_to_bf16(local_row, dst128);
+        decode_raw_to_bf16(local_row, dst);
     }
 
-    // Gather M consecutive tokens starting at `pos0` inside `tok_hist` -> `dst_bf16 [M, num_heads * 128]`
-    // (== [M, ple_embed_dim]; 2048 for Qwen4-35B-A3B, 2560 for Flash-Next).
+    // Gather M consecutive tokens starting at `pos0` inside `tok_hist` -> `dst_bf16 [M, num_heads * head_dim]`
+    // (== [M, ple_embed_dim]; 16 x 128 = 2048 for Qwen4-35B-A3B, 16 x 160 = 2560 for Flash-Next).
     void gather_batch(const int32_t* tok_hist, int pos0, int M, uint16_t* dst_bf16) const {
         if (M <= 0) return;
         const int nh = (int)num_heads;
-        const size_t row_w = (size_t)nh * 128;
+        const int hd = (int)head_dim;
+        const size_t row_w = (size_t)nh * hd;
         // Fast path: <= 16 tokens resident in RAM, no worker hand-off.
         if (M <= 16 && active_residency == Qwen4NgramResidency::RAM) {
             uint64_t rows[kMaxHeads];
@@ -673,7 +700,7 @@ public:
                 hash_at(tok_hist, pos0 + m, rows);
                 uint16_t* out_row = dst_bf16 + (size_t)m * row_w;
                 for (int h = 0; h < nh; ++h) {
-                    decode_row_to_bf16(rows[h], out_row + h * 128);
+                    decode_row_to_bf16(rows[h], out_row + (size_t)h * hd);
                 }
             }
             return;
@@ -690,18 +717,18 @@ public:
             const int total_h = M * nh;
             const int n_chunks = std::min(pool.size(), total_h);
             const int per = (total_h + n_chunks - 1) / n_chunks;
-            pool.parallel_for(n_chunks, [this, &rows_buf, dst_bf16, total_h, per](int c) {
+            pool.parallel_for(n_chunks, [this, &rows_buf, dst_bf16, total_h, per, hd](int c) {
                 const int i0 = c * per;
                 const int i1 = std::min(total_h, i0 + per);
                 for (int idx = i0; idx < i1; ++idx) {
-                    decode_row_to_bf16(rows_buf[(size_t)idx], dst_bf16 + (size_t)idx * 128);
+                    decode_row_to_bf16(rows_buf[(size_t)idx], dst_bf16 + (size_t)idx * hd);
                 }
             });
             return;
         }
         const int n_chunks = std::min(pool.size(), M);
         const int per = (M + n_chunks - 1) / n_chunks;
-        pool.parallel_for(n_chunks, [this, tok_hist, pos0, M, dst_bf16, per, nh, row_w](int c) {
+        pool.parallel_for(n_chunks, [this, tok_hist, pos0, M, dst_bf16, per, nh, row_w, hd](int c) {
             const int m0 = c * per;
             const int m1 = std::min(M, m0 + per);
             uint64_t rows[kMaxHeads];
@@ -709,7 +736,7 @@ public:
                 hash_at(tok_hist, pos0 + m, rows);
                 uint16_t* out_row = dst_bf16 + (size_t)m * row_w;
                 for (int h = 0; h < nh; ++h) {
-                    decode_row_to_bf16(rows[h], out_row + h * 128);
+                    decode_row_to_bf16(rows[h], out_row + (size_t)h * hd);
                 }
             }
         });
