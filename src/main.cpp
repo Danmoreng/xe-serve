@@ -1,6 +1,7 @@
 #include "addons.hpp"
 #include "agent_launcher.hpp"
 #include "drafter.hpp"
+#include "eos_ids.hpp"
 #include "gemma4_model.hpp"
 #include "http_server.hpp"
 #include "proto_common.hpp"
@@ -114,33 +115,6 @@ static std::string detect_model_type(const std::string& model_dir) {
         throw std::runtime_error("Missing string model_type in " + cfg_path);
     }
     return j.at("model_type").as_str();
-}
-
-static std::set<int> load_eos_ids(const std::string& model_dir, const std::string& model_type) {
-    std::set<int> eos = (model_type == "inkling2_loop") ? std::set<int>{200006} : std::set<int>{1, 106, 50};
-    auto try_file = [&](const std::string& path) -> bool {
-        std::ifstream ifs(path);
-        if (!ifs) return false;
-        try {
-            std::string txt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-            JsonVal j = JsonParser::parse(txt);
-            if (j.has("eos_token_id")) {
-                eos.clear();
-                const auto& v = j.at("eos_token_id");
-                if (v.type == JsonVal::Array) {
-                    for (const auto& e : v.arr) eos.insert((int)e.as_int());
-                } else if (v.type == JsonVal::Number) {
-                    eos.insert((int)v.as_int());
-                }
-                return !eos.empty();
-            }
-        } catch (...) {}
-        return false;
-    };
-    if (!try_file(model_dir + "/generation_config.json")) {
-        try_file(model_dir + "/config.json");
-    }
-    return eos;
 }
 
 static xe2::SamplingParams load_model_card_sampling(const std::string& model_dir) {
@@ -3820,7 +3794,25 @@ static int run_main(int argc, char** original_argv) {
                                  "): drafts are verified against the exact GPU top-64 list. Use --greedy or set --top-k");
     }
 
-    auto eos_ids = load_eos_ids(model_dir, model_type);
+    // EOS ids: generation_config.json, else config.json / tokenizer_config.json (src/eos_ids.hpp).
+    // Fail closed when nothing names one: generating until EOS with another family's ids never stops.
+    const xe2::EosIds eos_info = xe2::load_eos_ids(model_dir, model_type, [&](const std::string& t) -> int {
+        return tok.is_loaded() ? (int)tok.token_to_id(t) : -1;
+    });
+    if (eos_info.ids.empty() && (serve_mode || stop_on_eos)) {
+        std::fprintf(stderr,
+                     "Error: no EOS token id found for %s (fail-closed). Add generation_config.json with \"eos_token_id\", "
+                     "or \"eos_token_id\" to config.json, or \"eos_token\" to tokenizer_config.json.\n",
+                     model_dir.c_str());
+        return 1;
+    }
+    if (!eos_info.ids.empty() && eos_info.source != "generation_config.json") {
+        std::string list;
+        for (int id : eos_info.ids) list += (list.empty() ? "" : ", ") + std::to_string(id);
+        std::fprintf(stderr, "[sampling] Notice: no eos_token_id in generation_config.json; using %s from %s.\n",
+                     list.c_str(), eos_info.source.c_str());
+    }
+    auto eos_ids = eos_info.ids;
 
     const auto serve_or_repl = [&](const HttpServerConfig& cfg, const Tokenizer& tokenizer, GenerateFn generate) {
         if (repl_mode)

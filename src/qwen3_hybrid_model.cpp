@@ -22,6 +22,14 @@ inline float bf16_to_f32_host(uint16_t b) {
     return f;
 }
 
+// Round to nearest even, as torch / numpy do when casting float32 to bfloat16.
+inline uint16_t f32_to_bf16_host(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    uint32_t lsb = (u >> 16) & 1u;
+    return (uint16_t)((u + 0x7FFFu + lsb) >> 16);
+}
+
 struct StagingBuf {
     L0Runtime& l0;
     uint8_t* ptr = nullptr;
@@ -74,6 +82,33 @@ void* upload_bf16(L0Runtime& l0, const SafetensorsStore& st, const std::string& 
     }
     void* dev = l0.alloc_device(tv.nbytes, 64);
     l0.h2d(dev, tv.data, tv.nbytes);
+    return dev;
+}
+
+// BF16 device buffer from a BF16 or F32 tensor. Qwen3.5-0.8B/2B/4B/9B store the GDN output norm weight
+// (linear_attn.norm.weight) in F32 (mamba_ssm_dtype=float32), Qwen3.8-27B in BF16; the kernels read BF16.
+// F32 is rounded to nearest even, the same value a BF16 export of the checkpoint would hold.
+void* upload_as_bf16(L0Runtime& l0, const SafetensorsStore& st, const std::string& name, size_t expected_elems) {
+    const auto& tv = st.get(name);
+    if (tv.dtype == "BF16") return upload_bf16(l0, st, name, expected_elems);
+    if (tv.dtype != "F32") {
+        throw std::runtime_error("Fail-closed dtype mismatch for " + name + ": expected BF16 or F32, got " + tv.dtype);
+    }
+    size_t elems = 1;
+    for (int64_t s : tv.shape) elems *= (size_t)s;
+    if (elems != expected_elems || tv.nbytes != expected_elems * 4) {
+        throw std::runtime_error("Fail-closed element count mismatch for " + name);
+    }
+    std::vector<uint16_t> tmp(expected_elems);
+    for (size_t i = 0; i < expected_elems; ++i) {
+        float f;
+        std::memcpy(&f, tv.data + i * 4, 4);
+        if (!std::isfinite(f)) throw std::runtime_error("Fail-closed non-finite value in " + name);
+        tmp[i] = f32_to_bf16_host(f);
+    }
+    void* dev = l0.alloc_device(expected_elems * 2, 64);
+    l0.h2d(dev, tmp.data(), expected_elems * 2);
+    l0.sync();
     return dev;
 }
 
@@ -597,7 +632,7 @@ void Qwen3HybridEngine::load_config_and_weights(const std::string& model_dir) {
             lw.conv1d_w   = upload_bf16(l0_, st, lp + ".linear_attn.conv1d.weight", (size_t)c_qkv_ * 4);
             lw.A_log      = upload_as_f32(l0_, st, lp + ".linear_attn.A_log", (size_t)cfg_.gdn_num_v_heads);
             lw.dt_bias    = upload_as_f32(l0_, st, lp + ".linear_attn.dt_bias", (size_t)cfg_.gdn_num_v_heads);
-            lw.gdn_norm_w = upload_bf16(l0_, st, lp + ".linear_attn.norm.weight", (size_t)cfg_.gdn_v_head_dim);
+            lw.gdn_norm_w = upload_as_bf16(l0_, st, lp + ".linear_attn.norm.weight", (size_t)cfg_.gdn_v_head_dim);
         } else {
             lw.q_norm = upload_bf16(l0_, st, lp + ".self_attn.q_norm.weight", (size_t)cfg_.head_dim);
             lw.k_norm = upload_bf16(l0_, st, lp + ".self_attn.k_norm.weight", (size_t)cfg_.head_dim);
