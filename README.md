@@ -46,7 +46,7 @@ Quiet-host `n=3` medians on **Intel Arc Pro B70 (`bmg_g31`, 32 GB, 230 W)** (`xe
 
 ## Models & Pick-Your-Card Tiers (`v0.5.0`)
 
-Every checkpoint uses **one honest effective bits-per-weight** (`tools/xe_census.py`), bundles `qwen4_vision.safetensors` (`851.8 MiB`), shares one PLE table (`SergiioB/Qwen4-35B-A3B-PLE`), and is hardware-verified on B70 silicon + `--vram-cap`. Full 4-tier specs, runtime-faithful `n = 2,048 (4×512)`/domain KL & Top-1/5/10 tables, and `B570–B70` details live in **[`docs/QUANTIZATION-TIERS.md`](docs/QUANTIZATION-TIERS.md)**.
+Every checkpoint uses **one honest effective bits-per-weight** (`tools/xe_census.py`), bundles `qwen4_vision.safetensors` (`851.8 MiB`), shares one PLE table (`SergiioB/Qwen4-35B-A3B-PLE`), and is hardware-verified on B70 silicon + `--vram-cap`. Full 4-tier specs, runtime-faithful `n = 2,048 (4×512)`/domain KL & Top-1/5/10 tables, and `B570–B70` details live in **[`docs/QUANTIZATION-TIERS.md`](docs/QUANTIZATION-TIERS.md)**. Want to quantize and cut checkpoints yourself from upstream BF16? See **[`docs/QUANTIZING-MODELS.md`](docs/QUANTIZING-MODELS.md)** and [`tools/`](tools/).
 
 | Your Rig | Total VRAM | Recommended Tier (`Qwen4-35B-A3B`) | Verified Max Context (BF16 KV) |
 |---|---:|---|---:|
@@ -170,5 +170,6 @@ Built with hardware receipts, bug reports, tests, and upstream artifacts from **
 - **[`docs/AGENT-UPGRADE-v0.5.0.md`](docs/AGENT-UPGRADE-v0.5.0.md)** — Fast-path `v0.5.0` upgrade guide, behavioral delta matrix, and 60-second verification checklist.
 - **[`CHANGELOG.md`](CHANGELOG.md)** — Full version history (`v0.1.0` → `v0.5.0`) and upcoming features.
 - **[`docs/QUANTIZATION-TIERS.md`](docs/QUANTIZATION-TIERS.md)** — 4-tier XeBit ladder, GPU picker (`1× B50` → `2× B70`), and `4×512` BF16-ref KL measurements.
+- **[`docs/QUANTIZING-MODELS.md`](docs/QUANTIZING-MODELS.md)** — End-to-end XeBit quantization, 4-tier cutting, PLE N-gram export (`INT8`/`LM4`), Vision bundling, and SHA-256 verification pipeline (`tools/`).
 - **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)** — Quiet-host `n=3` `v0.5.0` matrix, historical depth sweeps, B60/B65/B70 community receipts, and parity methodology.
 - **[`docs/DRAFTING-ARCHITECTURE.md`](docs/DRAFTING-ARCHITECTURE.md)** — Speculative decoding & Xe2 kernel design notes.

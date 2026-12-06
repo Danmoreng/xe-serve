@@ -34,6 +34,7 @@ python3 tests/audit_static.py    # 6/6 static, kernel ABI, -Wall/-Wextra, DMA & 
 All four tiers share **one** PLE table ([`SergiioB/Qwen4-35B-A3B-PLE`](https://huggingface.co/SergiioB/Qwen4-35B-A3B-PLE)) and bundle `qwen4_vision.safetensors` (`851.8 MiB`) inside each checkpoint.
 
 - **Hugging Face Collection:** [`SergiioB/xe-serve-qwen4-35b-a3b-intel-arc-battlemage-6b13db5dbb20ee56eb44363f`](https://huggingface.co/collections/SergiioB/xe-serve-qwen4-35b-a3b-intel-arc-battlemage-6b13db5dbb20ee56eb44363f)
+- **Reproduce / Build Checkpoints from BF16:** [`docs/QUANTIZING-MODELS.md`](QUANTIZING-MODELS.md) + [`tools/`](../tools/)
 
 | Tier (Placement) | Rung | Weight VRAM (`12K` Alloc) | Hugging Face Repo | `2K / 8K` Prefill (`tok/s`) | Serial `0K / 8K` (`tok/s`) | DFlash-K7 `0K / 8K` (`tok/s`) | WT2 / Code KL ↓ |
 |---|---|---:|---|---:|---:|---:|---:|

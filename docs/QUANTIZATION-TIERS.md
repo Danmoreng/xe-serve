@@ -2,7 +2,7 @@
 
 `xe-serve v0.5.0` ships **4 verified, one-variable Qwen4-35B-A3B tiers** (`Compact → Standard → Ultra → Max`), all sharing **one** host/NVMe PLE table ([`SergiioB/Qwen4-35B-A3B-PLE`](https://huggingface.co/SergiioB/Qwen4-35B-A3B-PLE)) and bundling `qwen4_vision.safetensors` (`851.8 MiB`) inside every checkpoint.
 
-> **Upgrading from `v0.4.x`?** See [`docs/AGENT-UPGRADE-v0.5.0.md`](AGENT-UPGRADE-v0.5.0.md) for the 3-command upgrade checklist, behavioral changes, and 60-second verification flow. Full quiet-host `n=3` speed tables live in [`docs/BENCHMARKS.md`](BENCHMARKS.md).
+> **Upgrading from `v0.4.x`?** See [`docs/AGENT-UPGRADE-v0.5.0.md`](AGENT-UPGRADE-v0.5.0.md) for the 3-command upgrade checklist, behavioral changes, and 60-second verification flow. Full quiet-host `n=3` speed tables live in [`docs/BENCHMARKS.md`](BENCHMARKS.md). To reproduce or build these checkpoints yourself from upstream BF16, see **[`docs/QUANTIZING-MODELS.md`](QUANTIZING-MODELS.md)** and [`tools/`](../tools/).
 
 ---
 
