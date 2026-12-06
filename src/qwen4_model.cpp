@@ -5164,9 +5164,7 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
 
     int commit1 = 1, save0 = 0, commit_only0 = 0;
 
-    for (int l = 0; l < cfg_.num_layers; ++l) {
-        const auto& lw = layers_[l];
-        bool has_prev = (l > 0);
+    auto run_ms_layer = [&](const Q4LayerWeights& lw, int l, int state_l, bool has_prev) {
         if (l == cfg_.ple_layer_idx && has_prev) {
             l0_.launch(k_hc_comb_only_, (uint32_t)((H + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
                        d_hc_state_, d_blk_out_, d_hc_inj_, H);
@@ -5208,10 +5206,10 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
                 void* go_m   = static_cast<uint16_t*>(d_gdn_o_)    + (size_t)m * (Hv * 128);
                 void* pos_m  = static_cast<int*>(d_positions_)     + m;
                 l0_.launch(k_gdn_conv_, (uint32_t)((c_qkv + 255) / 256), 1, 1, 256, 1, 1,
-                           qkvz_m, lw.conv1d_w, sl.conv_ring[l], qkvc_m, d_dummy_, d_dummy_,
+                           qkvz_m, lw.conv1d_w, sl.conv_ring[state_l], qkvc_m, d_dummy_, d_dummy_,
                            pos_m, 1, c_qkv, in_stride, 0, 0, commit1, save0);
                 l0_.launch(k_gdn_step_, (uint32_t)Hv, 16u, 1, 128, 1, 1,
-                           qkvc_m, ab_m, lw.A_log, lw.dt_bias, sl.S_state[l], go_m,
+                           qkvc_m, ab_m, lw.A_log, lw.dt_bias, sl.S_state[state_l], go_m,
                            1, Hk, Hv, ab_stride, commit1, write1);
             }
             // Batched norm_sigmoid_gate + out_proj + TP AllReduce across ALL M slots!
@@ -5249,22 +5247,22 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
                     void* mr_m = static_cast<int*>(d_mrope_pos_) + (size_t)m * 3u;
                     l0_.launch(k_qkv_gate_mrope_, (uint32_t)(Hq + Hkv), 1u, 1, 128, 1, 1,
                                qkvg_m, pos_m, mr_m, d_inv_freq_, lw.q_norm, lw.k_norm,
-                               q_m, g_m, sl.k_cache[l], sl.v_cache[l], Hq, Hkv, cfg_.rms_norm_eps);
+                               q_m, g_m, sl.k_cache[state_l], sl.v_cache[state_l], Hq, Hkv, cfg_.rms_norm_eps);
                 } else {
                     l0_.launch(k_qkv_gate_rope_, (uint32_t)(Hq + Hkv), 1u, 1, 128, 1, 1,
                                qkvg_m, pos_m, d_inv_freq_, lw.q_norm, lw.k_norm,
-                               q_m, g_m, sl.k_cache[l], sl.v_cache[l], Hq, Hkv, cfg_.rms_norm_eps);
+                               q_m, g_m, sl.k_cache[state_l], sl.v_cache[state_l], Hq, Hkv, cfg_.rms_norm_eps);
                 }
                 l0_.launch(k_idx_pool_, 1u, 1u, 1, 64, 1, 1,
-                           iqk_m, sl.idx_raw_k_ring[l], d_inv_freq_, lw.idx_k_ln, sl.idx_k_pool[l],
+                           iqk_m, sl.idx_raw_k_ring[state_l], d_inv_freq_, lw.idx_k_ln, sl.idx_k_pool[state_l],
                            pos_m, 1, cfg_.rms_norm_eps);
                 l0_.launch(k_idx_qk_prep_, 5u, 1u, 1, 64, 1, 1,
-                           iqk_m, pos_m, d_inv_freq_, lw.idx_q_ln, iq_m, sl.idx_raw_k_ring[l], 1, cfg_.rms_norm_eps);
+                           iqk_m, pos_m, d_inv_freq_, lw.idx_q_ln, iq_m, sl.idx_raw_k_ring[state_l], 1, cfg_.rms_norm_eps);
 
                 if (!use_sparse) {
                     l0_.launch(k_attn_dec_s1_, (uint32_t)num_splits, (uint32_t)Hkv, 1u,
                                (uint32_t)(gqa * 16), 1, 1,
-                               q_m, sl.k_cache[l], sl.v_cache[l], pos_m,
+                               q_m, sl.k_cache[state_l], sl.v_cache[state_l], pos_m,
                                d_mid_o_, d_mid_ml_, ao_m, Hq, Hkv, D, num_splits, 0, 0, scale);
                     if (num_splits > 1) {
                         l0_.launch(k_attn_dec_s2_, (uint32_t)Hq, 1u, 1, 256, 1, 1,
@@ -5273,12 +5271,12 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
                 } else {
                     int score_stride = bucket_score_stride(b_m);
                     l0_.launch(k_idx_score_, (uint32_t)((score_stride + 15) / 16), 1u, 1, 256, 1, 1,
-                               iq_m, sl.idx_k_pool[l], pos_m, d_idx_scores_, score_stride);
+                               iq_m, sl.idx_k_pool[state_l], pos_m, d_idx_scores_, score_stride);
                     l0_.launch(k_idx_topk512_, 1u, 1u, 1, 256, 1, 1,
                                d_idx_scores_, pos_m, d_idx_sel_, score_stride);
                     int sp_splits = std::min(num_splits, 32);
                     l0_.launch(k_qsa_sparse_s1_, (uint32_t)Hkv, (uint32_t)sp_splits, 1u, 128, 1, 1,
-                               q_m, sl.k_cache[l], sl.v_cache[l], d_idx_sel_, pos_m,
+                               q_m, sl.k_cache[state_l], sl.v_cache[state_l], d_idx_sel_, pos_m,
                                d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale);
                     l0_.launch(k_attn_dec_s2_, (uint32_t)Hq, 1u, 1, 256, 1, 1,
                                d_mid_o_, d_mid_ml_, ao_m, Hq, D, sp_splits);
@@ -5297,6 +5295,58 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
                                rs_m ? d_moe_x_rot_ : nullptr, rs_m);
         launch_moe(lw, d_mixed_, d_blk_out_, M, xr_m != nullptr);
         enqueue_tp_allreduce(d_blk_out_, M);
+    };
+
+
+    auto flush_ms_hc = [&]() {
+        l0_.launch(k_hc_comb_only_, (uint32_t)((H + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
+                   d_hc_state_, d_blk_out_, d_hc_inj_, H);
+    };
+
+    if (!loop_.enabled) {
+        for (int l = 0; l < cfg_.num_layers; ++l) {
+            run_ms_layer(layers_[l], l, l, l > 0);
+        }
+    } else {
+        const size_t hc_bytes = (size_t)M * 8192ULL * 2ULL;
+
+        for (int l = 0; l < 12; ++l) {
+            run_ms_layer(layers_[l], l, l, l > 0);
+        }
+        flush_ms_hc();
+        l0_.d2d(d_loop_anchor_, d_hc_state_, hc_bytes);
+
+        for (int l = 12; l < 28; ++l) {
+            run_ms_layer(layers_[l], l, l, l > 12);
+        }
+        flush_ms_hc();
+        l0_.d2d(d_loop_sp_, d_hc_state_, hc_bytes);
+
+        for (int p = 1; p < loop_.num_passes; ++p) {
+            const int pi = p - 1;
+            launch_loop_entry(pi, d_loop_anchor_, d_loop_sp_, d_hc_state_, M);
+            bool has_prev_l = false;
+            for (int k = 0; k < 16; ++k) {
+                const int l = 12 + k;
+                const int state_l = cfg_.num_layers + pi * 16 + k;
+                const int mi = Q4LoopGpuWeights::mixer_index(l);
+                if (mi >= 0) {
+                    if (has_prev_l) flush_ms_hc();
+                    launch_loop_mixer(pi, mi, d_hc_state_, d_loop_sp_, M);
+                    has_prev_l = false;
+                }
+                run_ms_layer(loop_pass_layers_[(size_t)pi * 16u + (size_t)k], l, state_l, has_prev_l);
+                has_prev_l = true;
+            }
+            flush_ms_hc();
+            if (p + 1 < loop_.num_passes) {
+                l0_.d2d(d_loop_sp_, d_hc_state_, hc_bytes);
+            }
+        }
+
+        for (int l = 28; l < cfg_.num_layers; ++l) {
+            run_ms_layer(layers_[l], l, l, l > 28);
+        }
     }
 
     // Final combine + Final Mixer + Batched LM Head across ALL M slots!
@@ -5363,6 +5413,15 @@ void Qwen4Engine::forward_slots_batch(const int* slot_ids, const int* tok_ids, c
                                       int* out_next_tokens, bool compute_topk) {
     if (M <= 0 || M > max_decode_batch_)
         throw std::runtime_error("forward_slots_batch M must be in 1..8 (chunk higher concurrency in batches of 8)");
+    static const bool batch_stats = (std::getenv("XE_Q4_BATCH_STATS") != nullptr &&
+                                     std::string(std::getenv("XE_Q4_BATCH_STATS")) == "1");
+    if (batch_stats) {
+        std::fprintf(stderr, "[q4-batch] multi_slot_step M=%d slots=", M);
+        for (int m = 0; m < M; ++m) std::fprintf(stderr, "%s%d", m ? "," : "", slot_ids[m]);
+        std::fprintf(stderr, " positions=");
+        for (int m = 0; m < M; ++m) std::fprintf(stderr, "%s%d", m ? "," : "", positions[m]);
+        std::fprintf(stderr, "\n");
+    }
     gather_multi_slot_host_inputs(slot_ids, tok_ids, positions, M);
     submit_multi_slot_async(slot_ids, positions, M, compute_topk);
     finish_multi_slot_sync(M, out_next_tokens);
