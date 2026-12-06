@@ -1,0 +1,46 @@
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -1454,8 +1454,9 @@
+ // cache's find_best must hold stored snapshots to for a bit-exact restore (qwen4_prefix_cache.hpp).
+ static int q4_request_split(const std::vector<int>& prompt, int system_prefix_tokens) {
+     const int n_prompt = (int)prompt.size();
+-    return (system_prefix_tokens >= xe2::Tier2CheckpointPlan::kMinSystemPrefix && system_prefix_tokens < n_prompt)
+-               ? system_prefix_tokens
++    const int aligned = system_prefix_tokens & ~63;
++    return (aligned >= xe2::Tier2CheckpointPlan::kMinSystemPrefix && system_prefix_tokens < n_prompt)
++               ? aligned
+                : 0;
+ }
+ 
+--- a/src/qwen4_prefix_cache.hpp
++++ b/src/qwen4_prefix_cache.hpp
+@@ -360,7 +360,6 @@
+     static const bool disabled = (std::getenv("XE_NO_TIER2_MID") != nullptr);
+     if (disabled || !cache || !cache->enabled() || cache->max_bytes() == 0 || n_prompt <= 0) return p;
+     if (system_prefix_tokens >= kMinSystemPrefix && system_prefix_tokens < n_prompt) {
+-        p.system_len = system_prefix_tokens;
+         // The GDN WY recurrence quantises the linear-attention state to BF16 once per 64-row block,
+         // and the block grid runs from the launch start. A split at an arbitrary token count therefore
+         // shifts every subsequent block boundary and changes the rounding the state sees, which changes
+--- a/tests/test_i8_tiers_and_prefix.cpp
++++ b/tests/test_i8_tiers_and_prefix.cpp
+@@ -809,6 +809,19 @@
+     CHECK(q4_split_compatible(2944, 0, 3000));
+     CHECK(!q4_split_compatible(2945, 0, 3000));
+ 
++    // Regression for the PR #30 system boundary: a raw 1039-token system prompt is checkpointed
++    // and served at the numerically neutral 64-row boundary 1024. If the request keeps the raw
++    // boundary, every ladder or tail snapshot beyond 1024 is rejected as crossing the split.
++    const int raw_system = 1039;
++    const int aligned_system = raw_system & ~63;
++    CHECK(aligned_system == 1024);
++    CHECK(aligned_system >= Tier2CheckpointPlan::kMinSystemPrefix);
++    CHECK(q4_split_compatible(1024, aligned_system, aligned_system));
++    CHECK(q4_split_compatible(8192, aligned_system, aligned_system));
++    CHECK(q4_split_compatible(1088, aligned_system, aligned_system));
++    CHECK(!q4_split_compatible(8192, aligned_system, raw_system));
++    CHECK(!q4_split_compatible(1088, aligned_system, raw_system));
++
+     Q4PrefixCache cache(true, 64);
+     const std::vector<int32_t> sys = seq(1000, 300);
+     std::vector<int32_t> big = sys;
