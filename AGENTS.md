@@ -52,3 +52,7 @@ Run before every commit or release:
 python3 tests/audit_static.py       # 6/6 static, ABI, warning, DMA & hygiene gates
 python3 tests/release_smoke_matrix.py --model <dir> [--dflash <dir>] [--tp2]
 ```
+
+## Community
+
+- **Discord:** https://discord.gg/VvJ5urCfva (discussion, support, native B570/B580/B50/B60/B65 benchmarks, and contributor coordination for `xe-serve`).

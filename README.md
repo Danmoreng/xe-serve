@@ -8,6 +8,7 @@
   <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/changelog-Keep%20a%20Changelog-1E3A5F?style=flat-square" alt="Changelog" /></a>
   <a href="docs/QUANTIZATION-TIERS.md"><img src="https://img.shields.io/badge/tiers-4%20XeBit%20Tiers%20(B50%E2%86%922%C3%97B70)-2563EB?style=flat-square" alt="Quantization Tiers" /></a>
   <a href="https://huggingface.co/collections/SergiioB/xe-serve-qwen4-35b-a3b-intel-arc-battlemage-6b13db5dbb20ee56eb44363f"><img src="https://img.shields.io/badge/Hugging%20Face-Collections-F59E0B?style=flat-square" alt="Hugging Face Collections" /></a>
+  <a href="https://discord.gg/VvJ5urCfva"><img src="https://img.shields.io/badge/Discord-Join%20Community-5865F2?style=flat-square&logo=discord&logoColor=white" alt="Discord Community" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-334155?style=flat-square" alt="License" /></a>
 </p>
 

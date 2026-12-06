@@ -3,3 +3,6 @@ contact_links:
   - name: Hardware Setup Guide (B570 -> B70 & 16 GB RAM)
     url: https://github.com/SergiioB/xe-serve/blob/main/docs/HARDWARE-SETUP-GUIDE.md
     about: Card-by-card launch commands and memory budgets for Intel Arc Xe2 GPUs.
+  - name: Discord Community
+    url: https://discord.gg/VvJ5urCfva
+    about: Join the xe-serve Discord to chat about Intel Arc setups, share benchmarks, and coordinate PRs.
