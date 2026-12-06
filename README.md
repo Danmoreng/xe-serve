@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://github.com/SergiioB/xe-serve/releases"><img src="https://img.shields.io/github/v/release/SergiioB/xe-serve?style=flat-square&color=0EA5E9" alt="Latest Release" /></a>
-  <a href="docs/AGENT-UPGRADE-v0.5.0.md"><img src="https://img.shields.io/badge/upgrade-v0.5.0%20Agent%20%26%20Operator%20Guide-10B981?style=flat-square" alt="v0.5.0 Upgrade Guide" /></a>
+  <a href="docs/AGENT-UPGRADE-v0.6.0.md"><img src="https://img.shields.io/badge/upgrade-v0.6.0%20Agent%20%26%20Operator%20Guide-10B981?style=flat-square" alt="v0.6.0 Upgrade Guide" /></a>
   <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/changelog-Keep%20a%20Changelog-1E3A5F?style=flat-square" alt="Changelog" /></a>
   <a href="docs/QUANTIZATION-TIERS.md"><img src="https://img.shields.io/badge/tiers-4%20XeBit%20Tiers%20(B50%E2%86%922%C3%97B70)-2563EB?style=flat-square" alt="Quantization Tiers" /></a>
   <a href="https://huggingface.co/collections/SergiioB/xe-serve-qwen4-35b-a3b-intel-arc-battlemage-6b13db5dbb20ee56eb44363f"><img src="https://img.shields.io/badge/Hugging%20Face-Collections-F59E0B?style=flat-square" alt="Hugging Face Collections" /></a>
@@ -13,7 +13,7 @@
 
 **`xe-serve`** is a standalone C++20 inference engine written directly on Intel **Level-Zero** and custom 0-spill **Xe2 (Battlemage)** kernels for **Intel Arc B570, B580, and Arc Pro B50, B60, B65, and B70** GPUs — no Python runtime, no PyTorch, no Docker required.
 
-> **Upgrading from `v0.4.x` to `v0.5.0`?** Start with **[`docs/AGENT-UPGRADE-v0.5.0.md`](docs/AGENT-UPGRADE-v0.5.0.md)** for the mandatory 3-command kernel pack rebuild, behavioral changes, and 60-second verification checklist.
+> **Upgrading from `v0.5.0` to `v0.6.0` (or setting up a `10–16 GB` B570/B580/B50 or `16 GB RAM` PC)?** Start with **[`docs/AGENT-UPGRADE-v0.6.0.md`](docs/AGENT-UPGRADE-v0.6.0.md)** and **[`docs/HARDWARE-SETUP-GUIDE.md`](docs/HARDWARE-SETUP-GUIDE.md)** for the mandatory kernel pack rebuild, card-by-card launch commands, and 60-second verification checklist.
 
 ---
 
@@ -175,8 +175,11 @@ Built with hardware receipts, bug reports, tests, and upstream artifacts from **
 
 ## Changelog & Documentation
 
-- **[`docs/AGENT-UPGRADE-v0.5.0.md`](docs/AGENT-UPGRADE-v0.5.0.md)** — Fast-path `v0.5.0` upgrade guide, behavioral delta matrix, and 60-second verification checklist.
-- **[`CHANGELOG.md`](CHANGELOG.md)** — Full version history (`v0.1.0` → `v0.5.0`) and upcoming features.
+- **[`docs/AGENT-UPGRADE-v0.6.0.md`](docs/AGENT-UPGRADE-v0.6.0.md)** — Fast-path `v0.6.0` agent & operator upgrade guide, card-by-card setup matrix (`B570` → `B70`), behavioral delta, and 60-second verification checklist.
+- **[`docs/HARDWARE-SETUP-GUIDE.md`](docs/HARDWARE-SETUP-GUIDE.md)** — Copy-paste setup commands and measured/derived expectations per Arc card tier & RAM budget.
+- **[`docs/CASCADIA.md`](docs/CASCADIA.md)** — Open-source `labscommunity/cascadia` integration route guide.
+- **[`docs/AGENT-UPGRADE-v0.5.0.md`](docs/AGENT-UPGRADE-v0.5.0.md)** — Archived `v0.5.0` upgrade guide.
+- **[`CHANGELOG.md`](CHANGELOG.md)** — Full version history (`v0.1.0` → `v0.6.0`) and upcoming features.
 - **[`docs/QUANTIZATION-TIERS.md`](docs/QUANTIZATION-TIERS.md)** — 4-tier XeBit ladder, GPU picker (`1× B50` → `2× B70`), and `4×512` BF16-ref KL measurements.
 - **[`docs/QUANTIZING-MODELS.md`](docs/QUANTIZING-MODELS.md)** — End-to-end XeBit quantization, 4-tier cutting, PLE N-gram export (`INT8`/`LM4`), Vision bundling, and SHA-256 verification pipeline (`tools/`).
 - **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)** — Quiet-host `n=3` `v0.5.0` matrix, historical depth sweeps, B60/B65/B70 community receipts, and parity methodology.

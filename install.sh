@@ -7,7 +7,7 @@ set -euo pipefail
 # the SHA-256-verified v0.6.0 kernel pack), builds Release binary, and checks GPUs.
 
 XE_SERVE_VERSION="v0.6.0"
-KERNELS_SHA256=""
+KERNELS_SHA256="f84615b84094b174e87df2e8484cf459d35fd82d9ad54dbbd406110696a2686e"
 INSTALL_BIN=0
 
 for arg in "$@"; do

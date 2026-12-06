@@ -18,6 +18,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [0.6.0] - 2026-12-06
 
+> **Upgrading from `v0.5.0` or running on a `10–16 GB` Arc B570/B580/B50 / `16 GB RAM` PC?** Follow [`docs/AGENT-UPGRADE-v0.6.0.md`](docs/AGENT-UPGRADE-v0.6.0.md) and [`docs/HARDWARE-SETUP-GUIDE.md`](docs/HARDWARE-SETUP-GUIDE.md) (mandatory kernel pack rebuild + card-by-card launch commands + 60-second verification checklist).
+
 > **Upgrading from `v0.5.0`?** `v0.6.0` updates the MoE kernel ABI (`top_k`/stride arguments across `kernels/qwen4_moe_kernels.cl` and `kernels/qwen4_ops.cl`) and requires rebuilding the kernel pack with `bash kernels/build_all.sh` (`install.sh` fails closed if no matching `v0.6.0` pack is pinned rather than falling back to ABI-incompatible `v0.5.0` kernels).
 
 ### Added
