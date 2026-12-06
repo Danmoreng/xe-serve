@@ -1123,6 +1123,17 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_moe_x4_dn_bf16_xmx_grp_ = l0_.get_kernel(mod_q4m128_, "qwen4_moe_x4_down_bf16_xmx_grp");
     k_moe_x3_gu_prerot_    = l0_.get_kernel(mod_q4m128_, "qwen4_moe_x3_gu_silu_prerot");
     k_moe_x3_dn_red_       = l0_.get_kernel(mod_q4m128_, "qwen4_moe_x3_down_red_prerot");
+    k_moe_x3_gu_fast_      = l0_.try_get_kernel(mod_q4m128_, "qwen4_moe_x3_gu_silu_prerot_fast");
+    k_moe_x4_gu_fast_      = l0_.try_get_kernel(mod_q4m128_, "qwen4_moe_x4_gu_silu_prerot_fast");
+    k_moe_x4_dn_fast_      = l0_.try_get_kernel(mod_q4m128_, "qwen4_moe_x4_down_red_prerot_fast");
+    k_moe_x3_dn_fast_      = l0_.try_get_kernel(mod_q4m128_, "qwen4_moe_x3_down_red_prerot_fast");
+    k_moe_x4_dn_fast_m2_             = l0_.try_get_kernel(mod_q4m128_, "qwen4_moe_x4_down_red_prerot_fast_m2");
+    k_moe_x4_gu_bf16_xmx_grp_routed_ = l0_.try_get_kernel(mod_q4m128_, "qwen4_moe_x4_gu_silu_bf16_xmx_grp_routed");
+    k_moe_x4_dn_bf16_xmx_grp_routed_ = l0_.try_get_kernel(mod_q4m128_, "qwen4_moe_x4_down_bf16_xmx_grp_routed");
+    {
+        const char* e = std::getenv("XE_NO_MOE_DEC_FAST");
+        moe_dec_fast_ = !(e != nullptr && e[0] != '\0' && std::strcmp(e, "0") != 0);
+    }
     moe_grp_verify_ = env_switch("XE_MOE_GRP_VERIFY", true);
     minv_m_max_     = env_switch("XE_VERIFY_MINV", true) ? 8 : 4;
     {
@@ -2724,7 +2735,10 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
         (lw.sh_down.signs ? lw.sh_down.signs : signs_by_k_.at(lw.sh_down.K)) ==
         (lw.exp_down.signs ? lw.exp_down.signs : signs_by_k_.at(lw.exp_down.K)));
     const bool routed_grp_x4 = (!fold_sh_cand && moe_grp_verify_ && cfg_.top_k == 8 && M >= 2 && M <= 8 &&
-                                lw.exp_gate_up.bits == 4 && lw.exp_gate_up.K == H && lw.exp_gate_up.N == 2 * I);
+                                lw.exp_gate_up.bits == 4 &&
+                                lw.exp_gate_up.K == H && lw.exp_gate_up.N == 2 * I &&
+                                (I & 15) == 0 && (lw.exp_down.N & 15) == 0 &&
+                                (lw.exp_gate_up.K & 127) == 0 && (lw.exp_down.K & 127) == 0);
     const bool will_group = (cfg_.top_k == 8) && (
         (fold_sh_cand && ((moe_bf16_xmx_ > 0 && M >= (moe_bf16_xmx_ >= 2 ? 1 : 2) && M <= 8) ||
                           (moe_grp_verify_ && M >= 2 && M <= 8))) ||
@@ -2872,23 +2886,45 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
     // XeBit5.5 / 6.2 pair an XeBit4 gate_up with an int8_g128 down_proj, XeBit8.3 is int8_g128 throughout.
     // Wave 2A: Grouped routed XeBit4 verify for INT8-shared tiers (XeBit4.9 & XeBit6.1 gate_up; +10-12% DFlash!)
     if (routed_grp_x4 && !eg_i8) {
-        l0_.launch(k_moe_x4_gu_grp_, (uint32_t)((I + 15) / 16), (uint32_t)P, 1, 128, 1, 1,
-                   d_moe_x_rot_, eg.q_pack, eg.u_pack, eg.d_row, eg.bias_corr,
-                   d_dummy_, d_dummy_, d_dummy_, nullptr,
-                   d_moe_grp_, d_exp_act_, I, eg.K, M);
-        if (!ed_i8 && ed.bits == 4) {
-            l0_.launch(k_fwht128_bf16_, (uint32_t)(ed.K / 128), (uint32_t)P, 1, 16, 1, 1,
-                       d_exp_act_, ed_signs, d_moe_act_rot_, ed.K);
-            l0_.launch(k_moe_x4_dn_grp_routed_, (uint32_t)((ed.N + 15) / 16), 1, 1, 256, 1, 1,
-                       d_moe_act_rot_, ed.q_pack, ed.u_pack, ed.d_row, ed.bias_corr,
-                       d_sh_out_, d_moe_grp_, d_topk_w_, d_sh_gate_, out, ed.N, ed.K, M);
-            return;
-        }
-        if (ed_i8) {
-            l0_.launch(k_i8_moe_dec_, (uint32_t)((ed.N + 15) / 16), (uint32_t)M, 1, 128, 1, 1,
-                       d_exp_act_, ed.q_pack, ed.d_row, d_topk_ids_, d_topk_w_, d_sh_out_, d_sh_gate_, out,
-                       M, ed.N, ed.K, ed.E, cfg_.top_k, 1);
-            return;
+        const bool use_fast_grp = moe_dec_fast_ && k_moe_x4_gu_bf16_xmx_grp_routed_ != nullptr &&
+                                  (!(!ed_i8 && ed.bits == 4) || k_moe_x4_dn_bf16_xmx_grp_routed_ != nullptr);
+        if (use_fast_grp) {
+            l0_.launch(k_moe_x4_gu_bf16_xmx_grp_routed_, (uint32_t)((I + 15) / 16), (uint32_t)P, 1, 128, 1, 1,
+                       d_moe_x_rot_, eg.q_pack, eg.u_pack, eg.d_row, eg.bias_corr,
+                       d_moe_grp_, d_exp_act_, I, eg.K, M);
+            if (!ed_i8 && ed.bits == 4) {
+                l0_.launch(k_fwht128_bf16_, (uint32_t)(ed.K / 128), (uint32_t)P, 1, 16, 1, 1,
+                           d_exp_act_, ed_signs, d_moe_act_rot_, ed.K);
+                l0_.launch(k_moe_x4_dn_bf16_xmx_grp_routed_, (uint32_t)((ed.N + 15) / 16), 1, 1, 256, 1, 1,
+                           d_moe_act_rot_, ed.q_pack, ed.u_pack, ed.d_row, ed.bias_corr,
+                           d_sh_out_, ids_p, d_moe_grp_, d_topk_w_, d_sh_gate_, out, ed.N, ed.K, ed.E, M);
+                return;
+            }
+            if (ed_i8) {
+                l0_.launch(k_i8_moe_dec_, (uint32_t)((ed.N + 15) / 16), (uint32_t)M, 1, 128, 1, 1,
+                           d_exp_act_, ed.q_pack, ed.d_row, d_topk_ids_, d_topk_w_, d_sh_out_, d_sh_gate_, out,
+                           M, ed.N, ed.K, ed.E, cfg_.top_k, 1);
+                return;
+            }
+        } else {
+            l0_.launch(k_moe_x4_gu_grp_, (uint32_t)((I + 15) / 16), (uint32_t)P, 1, 128, 1, 1,
+                       d_moe_x_rot_, eg.q_pack, eg.u_pack, eg.d_row, eg.bias_corr,
+                       d_dummy_, d_dummy_, d_dummy_, nullptr,
+                       d_moe_grp_, d_exp_act_, I, eg.K, M);
+            if (!ed_i8 && ed.bits == 4) {
+                l0_.launch(k_fwht128_bf16_, (uint32_t)(ed.K / 128), (uint32_t)P, 1, 16, 1, 1,
+                           d_exp_act_, ed_signs, d_moe_act_rot_, ed.K);
+                l0_.launch(k_moe_x4_dn_grp_routed_, (uint32_t)((ed.N + 15) / 16), 1, 1, 256, 1, 1,
+                           d_moe_act_rot_, ed.q_pack, ed.u_pack, ed.d_row, ed.bias_corr,
+                           d_sh_out_, d_moe_grp_, d_topk_w_, d_sh_gate_, out, ed.N, ed.K, M);
+                return;
+            }
+            if (ed_i8) {
+                l0_.launch(k_i8_moe_dec_, (uint32_t)((ed.N + 15) / 16), (uint32_t)M, 1, 128, 1, 1,
+                           d_exp_act_, ed.q_pack, ed.d_row, d_topk_ids_, d_topk_w_, d_sh_out_, d_sh_gate_, out,
+                           M, ed.N, ed.K, ed.E, cfg_.top_k, 1);
+                return;
+            }
         }
     }
 
@@ -2899,8 +2935,10 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
                        M, eg.N, eg.K, eg.E, cfg_.top_k, 0);
         } else {
             // d_moe_x_rot_ was already FWHT-128 rotated once above for the shared expert; reuse it!
-            ze_kernel_handle_t kg = (eg.bits == 3) ? k_moe_x3_gu_prerot_ : k_moe_x4_gu_prerot_;
-            l0_.launch(kg, (uint32_t)((I + 15) / 16), (uint32_t)P, 1, 64, 1, 1,
+            ze_kernel_handle_t kf_gu = (eg.bits == 3) ? k_moe_x3_gu_fast_ : k_moe_x4_gu_fast_;
+            const bool use_fast_gu = moe_dec_fast_ && kf_gu != nullptr && (I & 15) == 0 && (eg.K & 127) == 0;
+            ze_kernel_handle_t kg = use_fast_gu ? kf_gu : ((eg.bits == 3) ? k_moe_x3_gu_prerot_ : k_moe_x4_gu_prerot_);
+            l0_.launch(kg, (uint32_t)((I + 15) / 16), (uint32_t)P, 1, use_fast_gu ? 128u : 64u, 1, 1,
                        d_moe_x_rot_, eg.q_pack, eg.u_pack, eg.d_row, eg.bias_corr,
                        d_topk_ids_, d_exp_act_, I, eg.K, eg.E, cfg_.top_k);
         }
@@ -2917,14 +2955,21 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
                    d_exp_act_, ed_signs, ed.q_pack, ed.u_pack, ed.d_row, ed.bias_corr,
                    d_topk_ids_, d_exp_out_, ed.N, ed.K, ed.E, div1);
     } else if (M <= max_decode_batch_ && (eg.bits == 4 || eg.bits == 3) && (ed.bits == 4 || ed.bits == 3)) {
-        ze_kernel_handle_t kg = (eg.bits == 3) ? k_moe_x3_gu_prerot_ : k_moe_x4_gu_prerot_;
-        l0_.launch(kg, (uint32_t)((I + 15) / 16), (uint32_t)P, 1, 64, 1, 1,
+        ze_kernel_handle_t kf_gu = (eg.bits == 3) ? k_moe_x3_gu_fast_ : k_moe_x4_gu_fast_;
+        ze_kernel_handle_t kf_dn = (ed.bits == 3) ? k_moe_x3_dn_fast_ : (M >= 2 ? k_moe_x4_dn_fast_m2_ : k_moe_x4_dn_fast_);
+        const bool use_fast_gu = moe_dec_fast_ && kf_gu != nullptr && (I & 15) == 0 && (eg.K & 127) == 0;
+        const bool use_fast_dn = moe_dec_fast_ && kf_dn != nullptr && (ed.N & 15) == 0 && (ed.K & 127) == 0;
+        ze_kernel_handle_t kg = use_fast_gu ? kf_gu : ((eg.bits == 3) ? k_moe_x3_gu_prerot_ : k_moe_x4_gu_prerot_);
+        l0_.launch(kg, (uint32_t)((I + 15) / 16), (uint32_t)P, 1, use_fast_gu ? 128u : 64u, 1, 1,
                    d_moe_x_rot_, eg.q_pack, eg.u_pack, eg.d_row, eg.bias_corr,
                    ids_p, d_exp_act_, I, eg.K, eg.E, cfg_.top_k);
         l0_.launch(k_fwht128_bf16_, (uint32_t)(ed.K / 128), (uint32_t)P, 1, 16, 1, 1,
                    d_exp_act_, (ed.signs ? ed.signs : signs_by_k_.at(ed.K)), d_moe_act_rot_, ed.K);
-        ze_kernel_handle_t kd = (ed.bits == 3) ? k_moe_x3_dn_red_ : k_moe_x4_dn_red_;
-        l0_.launch(kd, (uint32_t)((ed.N + 15) / 16), (uint32_t)M, 1, 128, 1, 1,
+        const bool use_fast_dn_m2 = use_fast_dn && ed.bits == 4 && M >= 2;
+        ze_kernel_handle_t kd = use_fast_dn
+            ? kf_dn
+            : ((ed.bits == 3) ? k_moe_x3_dn_red_ : k_moe_x4_dn_red_);
+        l0_.launch(kd, (uint32_t)((ed.N + 15) / 16), (uint32_t)M, 1, (use_fast_dn && !use_fast_dn_m2) ? 256u : 128u, 1, 1,
                    d_moe_act_rot_, ed.q_pack, ed.u_pack, ed.d_row, ed.bias_corr,
                    ids_p, d_topk_w_, d_sh_out_, d_sh_gate_, out, ed.N, ed.K, ed.E);
         return;

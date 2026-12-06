@@ -338,6 +338,14 @@ public:
     int  moe_bf16_xmx_   = 0;     // XE_MOE_BF16_XMX: 0=off, 1=M=2..8, 2=M=1..8 native BF16 XMX grouped MoE
     ze_kernel_handle_t k_moe_x3_gu_prerot_    = nullptr;
     ze_kernel_handle_t k_moe_x3_dn_red_       = nullptr;
+    ze_kernel_handle_t k_moe_x3_gu_fast_      = nullptr;
+    ze_kernel_handle_t k_moe_x4_gu_fast_      = nullptr;
+    ze_kernel_handle_t k_moe_x4_dn_fast_      = nullptr;
+    ze_kernel_handle_t k_moe_x3_dn_fast_      = nullptr;
+    ze_kernel_handle_t k_moe_x4_dn_fast_m2_             = nullptr;
+    ze_kernel_handle_t k_moe_x4_gu_bf16_xmx_grp_routed_ = nullptr;
+    ze_kernel_handle_t k_moe_x4_dn_bf16_xmx_grp_routed_ = nullptr;
+    bool moe_dec_fast_ = true; // XE_NO_MOE_DEC_FAST=1 disables Wave-5 128-GRF DPAS MoE decode/verify kernels
     ze_kernel_handle_t k_x4_dec_prerot_[9]    = {};
     ze_kernel_handle_t k_x4_dec_prerot_s16_[9] = {};
     ze_kernel_handle_t k_x4_dec_prerot_s8_[9]  = {};
