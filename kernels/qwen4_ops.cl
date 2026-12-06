@@ -930,7 +930,7 @@ kernel void qwen4_qsa_topk512_select(
 }
 
 // 10. QSA Sparse FlashAttention over selected 512 groups (2048 tokens) + tail (<=3 tokens), D=256, GQA 16/2
-//     Grid: (Hq, num_splits, M), Local: (128, 1, 1)
+//     Grid: (Hkv, num_splits, M), Local: (128, 1, 1) = 8 heads per launch; Hq/Hkv > 8 needs ceil(Hq/Hkv / 8) launches (head_base)
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_qsa_sparse_attn_stage1(
     global const ushort* restrict Q,          // [M, Hq, 256]
@@ -943,7 +943,8 @@ kernel void qwen4_qsa_sparse_attn_stage1(
     const int Hq,
     const int Hkv,
     const int num_splits,
-    const float scale
+    const float scale,
+    const int head_base   // first GQA head of this pass (8 subgroups per pass): 0, then 8 when Hq/Hkv > 8
 ) {
     // Wave 2A GQA-8 sparse QSA FlashAttention (128-GRF, 0-spill, double-buffered SLM, uint2 coalesced K/V):
     const int hkv  = (int)get_group_id(0);
@@ -953,7 +954,7 @@ kernel void qwen4_qsa_sparse_attn_stage1(
     const int sg   = lid >> 4;   // 0..7
     const int lane = lid & 15;   // 0..15 (16 dims per lane -> 256 dims total)
     const int gqa  = Hq / Hkv;
-    const int hq   = hkv * gqa + min(sg, gqa - 1);
+    const int hq   = hkv * gqa + min(head_base + sg, gqa - 1);   // lanes past the group repeat the last head (same value, same address)
 
     // Double-buffered SLM: 2 x (4 x 256 x 2B) x 2 = 8 KiB -> 1 barrier per block instead of 2!
     local uint2 k_slm[2][4][64];
@@ -5036,7 +5037,8 @@ kernel void qwen4_qsa_xmx_prefill_v2(
     const int Hq,
     const int Hkv,
     const float scale,
-    const int is_sparse
+    const int is_sparse,
+    const int head_base   // first GQA head of this pass: 0 for Hq/Hkv <= 8, 8 for the second pass of Hq/Hkv in 9..16
 ) {
     const int wg_q  = (int)get_group_id(0);
     const int hk    = (int)get_group_id(1);
@@ -5046,7 +5048,9 @@ kernel void qwen4_qsa_xmx_prefill_v2(
     const int gqa_h = sg >> 1;              // 0..7
     const int dh    = sg & 1;               // 0..1
     const int d_off = dh * 128;
-    const int hq    = hk * (Hq / Hkv) + gqa_h;
+    const int gqa_n = Hq / Hkv;
+    const int hvalid = (head_base + gqa_h) < gqa_n;   // heads past the group are computed on zeros and never stored
+    const int hq    = hk * gqa_n + head_base + gqa_h;
     const int m0    = wg_q * 8;
     const int q_cnt = min(8, M - m0);
 
@@ -5059,7 +5063,7 @@ kernel void qwen4_qsa_xmx_prefill_v2(
 
     for (int r = 0; r < 8; ++r) {
         int m = m0 + r;
-        if (m < M && hq < Hq) {
+        if (m < M && hvalid) {
             global const uint4* q4 = (global const uint4*)(q_in + ((long)m * Hq + hq) * 256 + d_off);
             uint4 p0 = q4[lane];
             uint4 s0 = (uint4)(
@@ -5212,7 +5216,7 @@ kernel void qwen4_qsa_xmx_prefill_v2(
     #undef V2_SOFTMAX_ROW
     #undef LOAD_KV_V2
 
-    if (hq < Hq) {
+    if (hvalid) {
         float8 inv_l = (float8)(
             (l_sum.s0 > 0.0f) ? (1.0f / l_sum.s0) : 0.0f,
             (l_sum.s1 > 0.0f) ? (1.0f / l_sum.s1) : 0.0f,
@@ -7430,7 +7434,8 @@ kernel void qwen4_qsa_sparse_attn_stage1_i8(
     const int Hq,
     const int Hkv,
     const int num_splits,
-    const float scale
+    const float scale,
+    const int head_base   // first GQA head of this pass (8 subgroups per pass): 0, then 8 when Hq/Hkv > 8
 ) {
     const int hkv  = (int)get_group_id(0);
     const int sid  = (int)get_group_id(1);
@@ -7439,7 +7444,7 @@ kernel void qwen4_qsa_sparse_attn_stage1_i8(
     const int sg   = lid >> 4;
     const int lane = lid & 15;
     const int gqa  = Hq / Hkv;
-    const int hq   = hkv * gqa + min(sg, gqa - 1);
+    const int hq   = hkv * gqa + min(head_base + sg, gqa - 1);   // lanes past the group repeat the last head (same value, same address)
 
     local uint  k_slm[2][4][64];
     local uint  v_slm[2][4][64];
@@ -7580,7 +7585,8 @@ kernel void qwen4_qsa_xmx_prefill_v2_i8(
     const int Hq,
     const int Hkv,
     const float scale,
-    const int is_sparse
+    const int is_sparse,
+    const int head_base   // first GQA head of this pass: 0 for Hq/Hkv <= 8, 8 for the second pass of Hq/Hkv in 9..16
 ) {
     const int wg_q  = (int)get_group_id(0);
     const int hk    = (int)get_group_id(1);
@@ -7590,7 +7596,9 @@ kernel void qwen4_qsa_xmx_prefill_v2_i8(
     const int gqa_h = sg >> 1;              // 0..7
     const int dh    = sg & 1;               // 0..1
     const int d_off = dh * 128;
-    const int hq    = hk * (Hq / Hkv) + gqa_h;
+    const int gqa_n = Hq / Hkv;
+    const int hvalid = (head_base + gqa_h) < gqa_n;   // heads past the group are computed on zeros and never stored
+    const int hq    = hk * gqa_n + head_base + gqa_h;
     const int m0    = wg_q * 8;
     const int q_cnt = min(8, M - m0);
 
@@ -7605,7 +7613,7 @@ kernel void qwen4_qsa_xmx_prefill_v2_i8(
 
     for (int r = 0; r < 8; ++r) {
         int m = m0 + r;
-        if (m < M && hq < Hq) {
+        if (m < M && hvalid) {
             global const uint4* q4 = (global const uint4*)(q_in + ((long)m * Hq + hq) * 256 + d_off);
             uint4 p0 = q4[lane];
             uint4 s0 = (uint4)(
@@ -7782,7 +7790,7 @@ kernel void qwen4_qsa_xmx_prefill_v2_i8(
     #undef QWEN4_I8_STORE_V
     #undef QWEN4_I8_STORE_K
 
-    if (hq < Hq) {
+    if (hvalid) {
         float8 inv_l = (float8)(
             (l_sum.s0 > 0.0f) ? (1.0f / l_sum.s0) : 0.0f,
             (l_sum.s1 > 0.0f) ? (1.0f / l_sum.s1) : 0.0f,

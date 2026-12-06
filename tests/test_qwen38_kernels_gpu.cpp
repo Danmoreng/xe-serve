@@ -14,6 +14,7 @@
 //  10. grouped verify family (x4 + XMX gate_up / down / routed-only down): bit-identical to the per-pair _sh kernels
 //      (x4), token-in-batch == token-alone (x4 and XMX), top_k = 8 bit-identical to the pre-port binary, XMX vs x4 within 2 ulp
 //  12. PLE chain (key/value projections, gate + grouped norms, dilated conv ring across chunks) at P = 2048 and 2560
+//  13. QSA attention (XMX prefill v2, sparse decode stage 1; bf16 and int8 KV) at GQA 8 / 12 / 16 vs CPU; GQA 8 bit-identical to the pre-change binary
 //  11. HC kernels at H = 2560 (4H = 10240) and the H = 2048 control: comb_norm_inj (uint4 fast path, H/8 threads), BF16 3-kernel
 //      chain, W8A16 decode (Split-K, fused rot_out, arrival counters launched twice) and prefill M = 40 / 100, all vs CPU
 //
@@ -1225,6 +1226,148 @@ static void test_hc_up_identity(Dev& d, ze_module_handle_t ops, ze_module_handle
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------
+// [13] QSA attention at GQA 8 (35B control) and GQA 12 / 16 (Flash-Next: Hq 24, Hkv 2). Both kernels carry 8 query heads per launch
+// and take `head_base`, so Hq/Hkv > 8 runs ceil(gqa / 8) passes. CPU reference in double precision on the same BF16 / INT8 inputs.
+//   XMX prefill v2 (dense): bf16 P and Q are rounded inside the kernel, so the tolerance is 3e-2 of the row maximum; at GQA 8 the output must
+//   also be bit-identical to the pre-change binary (launched without head_base). Sparse stage 1 (selected groups + tail): FP32 math, 2e-4.
+struct QsaCase { int Hq, Hkv; bool i8; };
+
+static void test_qsa(Dev& d, ze_module_handle_t ops256, ze_module_handle_t ops128, ze_module_handle_t ops256_old, ze_module_handle_t ops128_old) {
+    std::mt19937 rng(777);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    const int D = 256, MAXS = 160, M = 21, P0 = 41;   // positions 41..61: the last tile is partial (21 = 2 x 8 + 5)
+    const float scale = 1.0f / 16.0f;
+    for (QsaCase c : {QsaCase{16, 2, false}, QsaCase{24, 2, false}, QsaCase{32, 2, false}, QsaCase{24, 2, true}, QsaCase{16, 2, true}, QsaCase{12, 1, false}}) {
+        const int Hq = c.Hq, Hkv = c.Hkv, gqa = Hq / Hkv;
+#ifdef QSA_ONE_PASS   // negative control (-DQSA_ONE_PASS): drop the second head pass; every GQA > 8 check must fail
+        const int hb_end = std::min(gqa, 8);
+#else
+        const int hb_end = gqa;
+#endif
+        const std::string tag = "Hq=" + std::to_string(Hq) + "/Hkv=" + std::to_string(Hkv) + (c.i8 ? " int8" : " bf16");
+        std::vector<uint16_t> q((size_t)M * Hq * D);
+        for (auto& x : q) x = f2bf(0.5f * nd(rng));
+        std::vector<float> kf((size_t)MAXS * Hkv * D), vf(kf.size());
+        std::vector<uint16_t> kb(kf.size()), vb(kf.size());
+        std::vector<int8_t> ki(kf.size()), vi(kf.size());
+        std::vector<float> ksc((size_t)MAXS * Hkv), vsc(ksc.size());
+        for (int t = 0; t < MAXS; ++t) for (int h = 0; h < Hkv; ++h) {
+            const size_t row = ((size_t)t * Hkv + h);
+            ksc[row] = 0.004f + 0.002f * std::fabs(nd(rng)); vsc[row] = 0.01f + 0.004f * std::fabs(nd(rng));
+            for (int e = 0; e < D; ++e) {
+                const float kx = 0.5f * nd(rng), vx = nd(rng);
+                if (c.i8) {
+                    const int a = std::max(-127, std::min(127, (int)std::lrintf(kx / ksc[row]))), b = std::max(-127, std::min(127, (int)std::lrintf(vx / vsc[row])));
+                    ki[row * D + e] = (int8_t)a; vi[row * D + e] = (int8_t)b;
+                    kf[row * D + e] = a * ksc[row]; vf[row * D + e] = b * vsc[row];
+                } else {
+                    kb[row * D + e] = f2bf(kx); vb[row * D + e] = f2bf(vx);
+                    kf[row * D + e] = bf2f(kb[row * D + e]); vf[row * D + e] = bf2f(vb[row * D + e]);
+                }
+            }
+        }
+        std::vector<int> pos(M); for (int m = 0; m < M; ++m) pos[m] = P0 + m;
+        void *dq = d.up(q), *dpos = d.up(pos);
+        void *dk = c.i8 ? d.up(ki) : d.up(kb), *dv = c.i8 ? d.up(vi) : d.up(vb), *dks = d.up(ksc), *dvs = d.up(vsc);
+        // ---- XMX prefill v2, dense (is_sparse = 0)
+        {
+            const char* kname = c.i8 ? "qwen4_qsa_xmx_prefill_v2_i8" : "qwen4_qsa_xmx_prefill_v2";
+            ze_kernel_handle_t kn = d.rt.get_kernel(ops256, kname);
+            std::vector<int> ug(4096, 0); std::vector<uint8_t> um(4096, 0); std::vector<int> uc(8, 0);
+            void *dug = d.up(ug), *dum = d.up(um), *duc = d.up(uc);
+            std::vector<uint16_t> out((size_t)M * Hq * D);
+            void* dout = d.alloc(out.size() * 2);
+            for (int hb = 0; hb < hb_end; hb += 8) {
+                if (c.i8) d.rt.launch(kn, (uint32_t)((M + 7) / 8), (uint32_t)Hkv, 1u, 256u, 1u, 1u, dq, dk, dv, dks, dvs, dug, dum, duc, dpos, dout, M, Hq, Hkv, scale, 0, hb);
+                else      d.rt.launch(kn, (uint32_t)((M + 7) / 8), (uint32_t)Hkv, 1u, 256u, 1u, 1u, dq, dk, dv, dug, dum, duc, dpos, dout, M, Hq, Hkv, scale, 0, hb);
+            }
+            const auto got = d.down<uint16_t>(dout, out.size());
+            double worst = 0.0; size_t unwritten = 0;
+            for (int m = 0; m < M; ++m) for (int hq = 0; hq < Hq; ++hq) {
+                const int hk = hq / gqa;
+                std::vector<double> sc(pos[m] + 1);
+                double mx = -1e300;
+                for (int t = 0; t <= pos[m]; ++t) {
+                    double a = 0; for (int e = 0; e < D; ++e) a += (double)bf2f(q[((size_t)m * Hq + hq) * D + e]) * kf[((size_t)t * Hkv + hk) * D + e];
+                    sc[t] = a * scale; mx = std::max(mx, sc[t]);
+                }
+                double den = 0; for (auto& x : sc) { x = std::exp(x - mx); den += x; }
+                double rowmax = 0; std::vector<double> ref(D, 0.0);
+                for (int t = 0; t <= pos[m]; ++t) for (int e = 0; e < D; ++e) ref[e] += sc[t] / den * vf[((size_t)t * Hkv + hk) * D + e];
+                for (int e = 0; e < D; ++e) rowmax = std::max(rowmax, std::fabs(ref[e]));
+                for (int e = 0; e < D; ++e) {
+                    const uint16_t g = got[((size_t)m * Hq + hq) * D + e];
+                    if (g == 0 && ref[e] != 0.0 && std::fabs(ref[e]) > 1e-3 * rowmax) ++unwritten;
+                    { const double er = std::fabs(bf2f(g) - ref[e]) / (rowmax + 1e-9); if (!(er <= worst)) worst = er; }   // NaN propagates
+                }
+            }
+            CHECK(worst < 3e-2 && unwritten == 0, "%s xmx dense %s: worst error %.3e of row max, %zu unwritten elements", kname, tag.c_str(), worst, unwritten);
+            if (gqa == 8 && !c.i8 && ops256_old) {   // the pre-change binary has no head_base argument
+                ze_kernel_handle_t ko = d.rt.get_kernel(ops256_old, kname);
+                void* dout2 = d.alloc(out.size() * 2);
+                d.rt.launch(ko, (uint32_t)((M + 7) / 8), (uint32_t)Hkv, 1u, 256u, 1u, 1u, dq, dk, dv, dug, dum, duc, dpos, dout2, M, Hq, Hkv, scale, 0);
+                expect_equal_u16(got, d.down<uint16_t>(dout2, out.size()), kname, "GQA 8 head_base=0 vs pre-change binary " + tag);
+            }
+        }
+        // ---- sparse decode stage 1 (selected groups + tail), then CPU split combine
+        {
+            const char* kname = c.i8 ? "qwen4_qsa_sparse_attn_stage1_i8" : "qwen4_qsa_sparse_attn_stage1";
+            ze_kernel_handle_t kn = d.rt.get_kernel(ops128, kname);
+            const int S = 3;
+            std::vector<int> sel((size_t)M * 512, -1);
+            std::vector<std::vector<int>> chosen(M);
+            for (int m = 0; m < M; ++m) {
+                const int comp = (pos[m] + 1) >> 2;
+                std::vector<int> g(comp); for (int i = 0; i < comp; ++i) g[i] = i;
+                std::shuffle(g.begin(), g.end(), rng);
+                const int n = std::min(comp, 9);
+                for (int i = 0; i < n; ++i) { sel[(size_t)m * 512 + 2 * i] = g[i]; chosen[m].push_back(g[i]); }   // holes (-1) between picks
+            }
+            void* dsel = d.up(sel);
+            void* dmo = d.alloc((size_t)M * Hq * S * D * 4); void* dml = d.alloc((size_t)M * Hq * S * 2 * 4);
+            for (int hb = 0; hb < hb_end; hb += 8) {
+                if (c.i8) d.rt.launch(kn, (uint32_t)Hkv, (uint32_t)S, (uint32_t)M, 128u, 1u, 1u, dq, dk, dv, dks, dvs, dsel, dpos, dmo, dml, Hq, Hkv, S, scale, hb);
+                else      d.rt.launch(kn, (uint32_t)Hkv, (uint32_t)S, (uint32_t)M, 128u, 1u, 1u, dq, dk, dv, dsel, dpos, dmo, dml, Hq, Hkv, S, scale, hb);
+            }
+            const auto mo = d.down<float>(dmo, (size_t)M * Hq * S * D), ml = d.down<float>(dml, (size_t)M * Hq * S * 2);
+            double worst = 0.0;
+            for (int m = 0; m < M; ++m) for (int hq = 0; hq < Hq; ++hq) {
+                const int hk = hq / gqa;
+                std::vector<int> toks;
+                for (int g : chosen[m]) for (int j = 0; j < 4; ++j) toks.push_back(4 * g + j);
+                for (int t = (((pos[m] + 1) >> 2) * 4); t <= pos[m]; ++t) toks.push_back(t);
+                std::vector<double> sc(toks.size()); double mx = -1e300;
+                for (size_t i = 0; i < toks.size(); ++i) {
+                    double a = 0; for (int e = 0; e < D; ++e) a += (double)bf2f(q[((size_t)m * Hq + hq) * D + e]) * scale * kf[((size_t)toks[i] * Hkv + hk) * D + e];
+                    sc[i] = a; mx = std::max(mx, a);
+                }
+                double den = 0; for (auto& x : sc) { x = std::exp(x - mx); den += x; }
+                std::vector<double> ref(D, 0.0), got(D, 0.0);
+                for (size_t i = 0; i < toks.size(); ++i) for (int e = 0; e < D; ++e) ref[e] += sc[i] / den * vf[((size_t)toks[i] * Hkv + hk) * D + e];
+                double gm = -1e300; for (int s = 0; s < S; ++s) gm = std::max(gm, (double)ml[(((size_t)m * Hq + hq) * S + s) * 2]);
+                double gden = 0;
+                for (int s = 0; s < S; ++s) {
+                    const size_t b = ((size_t)m * Hq + hq) * S + s;
+                    const double w = std::exp((double)ml[b * 2] - gm);
+                    gden += w * ml[b * 2 + 1];
+                    for (int e = 0; e < D; ++e) got[e] += w * mo[b * D + e];
+                }
+                double rowmax = 0; for (int e = 0; e < D; ++e) rowmax = std::max(rowmax, std::fabs(ref[e]));
+                for (int e = 0; e < D; ++e) { const double er = std::fabs(got[e] / gden - ref[e]) / (rowmax + 1e-9); if (!(er <= worst)) worst = er; }   // NaN propagates
+            }
+            CHECK(worst < 2e-4, "%s %s: worst error %.3e of row max", kname, tag.c_str(), worst);
+            if (gqa == 8 && !c.i8 && ops128_old) {
+                ze_kernel_handle_t ko = d.rt.get_kernel(ops128_old, kname);
+                void* dmo2 = d.alloc((size_t)M * Hq * S * D * 4); void* dml2 = d.alloc((size_t)M * Hq * S * 2 * 4);
+                d.rt.launch(ko, (uint32_t)Hkv, (uint32_t)S, (uint32_t)M, 128u, 1u, 1u, dq, dk, dv, dsel, dpos, dmo2, dml2, Hq, Hkv, S, scale);
+                const auto a = d.down<float>(dmo, (size_t)M * Hq * S * D), b = d.down<float>(dmo2, (size_t)M * Hq * S * D);
+                CHECK(std::memcmp(a.data(), b.data(), a.size() * 4) == 0, "%s GQA 8 head_base=0 vs pre-change binary: Mid_o differs", kname);
+            }
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc < 3) { std::fprintf(stderr, "usage: %s <kernel_dir> <baseline_dir> [device_idx=1]\n", argv[0]); return 2; }
     const std::string kdir = argv[1], bdir = argv[2];
@@ -1242,6 +1385,7 @@ int main(int argc, char** argv) {
     auto moe256_old = base("qwen4_moe_kernels_bmg_g31.bin");
     auto i8_128_old = base("qwen4_i8_tiers_decode128_bmg_g31.bin");
     auto ops128_old = base("qwen4_ops_decode128_bmg_g31.bin");
+    auto ops256_old = base("qwen4_ops_bmg_g31.bin");
 
     if (argc > 4 && std::string(argv[4]) == "neg") {
         // Negative control: the SAME bucket_slm checks against the pre-port binary must FAIL for E = 512
@@ -1294,6 +1438,8 @@ int main(int argc, char** argv) {
     test_hc_up_identity(d, ops128, ops128_old, i8_128, i8_128_old);
     std::printf("[12] PLE chain at ple_embed_dim 2048 (regression) and 2560\n");
     test_ple_chain(d, ops128, ops256);
+    std::printf("[13] QSA attention at GQA 8 / 12 / 16 (head passes)\n");
+    test_qsa(d, ops256, ops128, ops256_old, ops128_old);
     std::printf("\n%d checks passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
