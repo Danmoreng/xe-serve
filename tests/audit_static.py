@@ -46,7 +46,7 @@ def check_kernel_abi():
         bn = os.path.basename(path)
         txt = open(path).read()
         k_map = {}
-        for m in re.finditer(r"(\w+(?:\[\w+\])?)\s*=\s*l0_\.get_kernel\s*\([^,]+,\s*\"([^\"]+)\"", txt):
+        for m in re.finditer(r"(\w+(?:\[\w+\])?)\s*=\s*l0_\.(?:try_)?get_kernel\s*\([^,]+,\s*\"([^\"]+)\"", txt):
             k_map[m.group(1)] = m.group(2)
         txt_nc = re.sub(r"//.*", "", txt)
         txt_nc = re.sub(r"/\*.*?\*/", "", txt_nc, flags=re.S)

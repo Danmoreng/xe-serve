@@ -108,6 +108,7 @@ public:
                                    const std::string& jit_build_flags = "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
     void check_vram_budget(size_t extra_bytes, const char* what) const;
     ze_kernel_handle_t get_kernel(ze_module_handle_t mod, const std::string& name);
+    ze_kernel_handle_t try_get_kernel(ze_module_handle_t mod, const std::string& name);
 
     void* alloc_device(size_t bytes, size_t align = 64);
     void* alloc_device_peer(size_t bytes, size_t align = 64); // peer-written: UNCOMPRESSED unless XE_UNCOMPRESSED=none

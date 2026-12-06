@@ -1,20 +1,67 @@
 --- a/src/main.cpp
 +++ b/src/main.cpp
-@@ -1454,8 +1454,9 @@
- // cache's find_best must hold stored snapshots to for a bit-exact restore (qwen4_prefix_cache.hpp).
- static int q4_request_split(const std::vector<int>& prompt, int system_prefix_tokens) {
-     const int n_prompt = (int)prompt.size();
+@@ -1451,15 +1451,6 @@
+ // How often a waiting HTTP thread re-checks whether its client is still there (see submit()).
+ static constexpr std::chrono::milliseconds kAbortProbeInterval{250};
+ 
+-// The system-boundary split a request's own prefill runs with (0: none), i.e. what the Tier-2 prefix
+-// cache's find_best must hold stored snapshots to for a bit-exact restore (qwen4_prefix_cache.hpp).
+-static int q4_request_split(const std::vector<int>& prompt, int system_prefix_tokens) {
+-    const int n_prompt = (int)prompt.size();
 -    return (system_prefix_tokens >= xe2::Tier2CheckpointPlan::kMinSystemPrefix && system_prefix_tokens < n_prompt)
 -               ? system_prefix_tokens
-+    const int aligned = system_prefix_tokens & ~63;
-+    return (aligned >= xe2::Tier2CheckpointPlan::kMinSystemPrefix && system_prefix_tokens < n_prompt)
-+               ? aligned
-                : 0;
- }
+-               : 0;
+-}
+-
+ // =========================================================================
  
+ // Builds prompt-level Qwen4VisionContext on the GPU-owning thread for multimodal requests.
+@@ -1876,7 +1867,7 @@
+                     int snap_len = 0;
+                     if (pc_on) {
+                         snap = prefix_cache_->find_best(job->req.prompt_ids, want_mtp, false,
+-                                                        q4_request_split(job->req.prompt_ids, job->req.system_prefix_tokens));
++                                                        xe2::q4_request_split(job->req.prompt_ids, job->req.system_prefix_tokens));
+                         if (snap) snap_len = (int)snap->tokens.size();
+                     }
+ 
+@@ -2348,7 +2339,7 @@
+     const bool pc_on = (!has_vision && prefix_cache != nullptr && prefix_cache->enabled() && dump_logits_path.empty());
+     if (pc_on) {
+         int live_len = live_state ? live_state->match_strict_prefix(prompt, use_mtp_early, false) : 0;
+-        auto snap = prefix_cache->find_best(prompt, use_mtp_early, false, q4_request_split(prompt, system_prefix_tokens));
++        auto snap = prefix_cache->find_best(prompt, use_mtp_early, false, xe2::q4_request_split(prompt, system_prefix_tokens));
+         int snap_len = snap ? (int)snap->tokens.size() : 0;
+         if (live_len >= snap_len && live_len > 0) {
+             if (io.stats) io.stats->prefix_result = PrefixCacheResult::Live;
+@@ -2778,7 +2769,7 @@
+     const bool pc_on = (!has_vision && prefix_cache != nullptr && prefix_cache->enabled() && dump_logits_path.empty());
+     if (pc_on) {
+         int live_len = live_state ? live_state->match_strict_prefix(prompt, false, true) : 0;
+-        auto snap = prefix_cache->find_best(prompt, false, true, q4_request_split(prompt, system_prefix_tokens));
++        auto snap = prefix_cache->find_best(prompt, false, true, xe2::q4_request_split(prompt, system_prefix_tokens));
+         int snap_len = snap ? (int)snap->tokens.size() : 0;
+         if (live_len >= snap_len && live_len > 0) {
+             if (io.stats) io.stats->prefix_result = PrefixCacheResult::Live;
 --- a/src/qwen4_prefix_cache.hpp
 +++ b/src/qwen4_prefix_cache.hpp
-@@ -360,7 +360,6 @@
+@@ -191,6 +191,15 @@
+     return (entry_len % 64) == 0 && entry_len <= plain_limit(entry_split) && entry_len <= plain_limit(req_split);
+ }
+ 
++// The system-boundary split a request's own prefill runs with (0: none), i.e. what find_best must
++// hold stored snapshots to for a bit-exact restore. Raw system boundaries are checkpointed and served
++// at the numerically neutral 64-row boundary at or below the declared boundary.
++inline int q4_request_split(const std::vector<int>& prompt, int system_prefix_tokens) {
++    const int n_prompt = (int)prompt.size();
++    const int aligned = system_prefix_tokens & ~63;
++    return (aligned >= Tier2CheckpointPlan::kMinSystemPrefix && system_prefix_tokens < n_prompt) ? aligned : 0;
++}
++
+ class Q4PrefixCache {
+     mutable std::mutex mu_;
+     bool enabled_ = true;
+@@ -360,7 +369,6 @@
      static const bool disabled = (std::getenv("XE_NO_TIER2_MID") != nullptr);
      if (disabled || !cache || !cache->enabled() || cache->max_bytes() == 0 || n_prompt <= 0) return p;
      if (system_prefix_tokens >= kMinSystemPrefix && system_prefix_tokens < n_prompt) {
@@ -24,22 +71,26 @@
          // shifts every subsequent block boundary and changes the rounding the state sees, which changes
 --- a/tests/test_i8_tiers_and_prefix.cpp
 +++ b/tests/test_i8_tiers_and_prefix.cpp
-@@ -809,6 +809,19 @@
+@@ -809,6 +809,23 @@
      CHECK(q4_split_compatible(2944, 0, 3000));
      CHECK(!q4_split_compatible(2945, 0, 3000));
  
 +    // Regression for the PR #30 system boundary: a raw 1039-token system prompt is checkpointed
-+    // and served at the numerically neutral 64-row boundary 1024. If the request keeps the raw
-+    // boundary, every ladder or tail snapshot beyond 1024 is rejected as crossing the split.
-+    const int raw_system = 1039;
-+    const int aligned_system = raw_system & ~63;
++    // and served at the numerically neutral 64-row boundary 1024. Exercise the production helper,
++    // not a duplicated inline mask.
++    const std::vector<int> prompt2048(2048, 0);
++    CHECK(xe2::q4_request_split(prompt2048, 1039) == 1024);
++    CHECK(xe2::q4_request_split(prompt2048, 2048) == 0);
++    CHECK(xe2::q4_request_split(prompt2048, 255) == 0);
++    CHECK(xe2::q4_request_split(prompt2048, 256) == 256);
++    CHECK(xe2::q4_request_split(prompt2048, 0) == 0);
++    const int aligned_system = xe2::q4_request_split(prompt2048, 1039);
 +    CHECK(aligned_system == 1024);
-+    CHECK(aligned_system >= Tier2CheckpointPlan::kMinSystemPrefix);
 +    CHECK(q4_split_compatible(1024, aligned_system, aligned_system));
 +    CHECK(q4_split_compatible(8192, aligned_system, aligned_system));
 +    CHECK(q4_split_compatible(1088, aligned_system, aligned_system));
-+    CHECK(!q4_split_compatible(8192, aligned_system, raw_system));
-+    CHECK(!q4_split_compatible(1088, aligned_system, raw_system));
++    CHECK(!q4_split_compatible(8192, aligned_system, 1039));
++    CHECK(!q4_split_compatible(1088, aligned_system, 1039));
 +
      Q4PrefixCache cache(true, 64);
      const std::vector<int32_t> sys = seq(1000, 300);

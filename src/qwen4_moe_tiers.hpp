@@ -54,13 +54,22 @@ public:
         if (n_keys <= 0 || n_slots <= 0) throw std::invalid_argument("MoeHostTier: needs keys and slots");
         for (int s = 0; s < n_slots; ++s) push_tail(s);
     }
+    void reset() {
+        std::fill(slot_of_key_.begin(), slot_of_key_.end(), -1);
+        std::fill(key_of_slot_.begin(), key_of_slot_.end(), -1);
+        std::fill(prev_.begin(), prev_.end(), -1);
+        std::fill(next_.begin(), next_.end(), -1);
+        std::fill(pin_.begin(), pin_.end(), 0);
+        head_ = tail_ = -1;
+        for (int s = 0; s < slots(); ++s) push_tail(s);
+    }
     int slots() const { return (int)key_of_slot_.size(); }
     int lookup(int key) const { return slot_of_key_.at(key); }
     int key_of(int slot) const { return key_of_slot_.at(slot); }
     void touch(int slot) { unlink(slot); push_tail(slot); }
-    void pin(int slot, uint32_t epoch) { pin_.at(slot) = epoch; }
+    void pin(int slot, uint64_t epoch) { pin_.at(slot) = epoch; }
     // Oldest slot not pinned by `epoch`; its previous key is unmapped. -1 when every slot is pinned.
-    int take_victim(uint32_t epoch) {
+    int take_victim(uint64_t epoch) {
         for (int s = head_; s >= 0; s = next_[s]) {
             if (pin_[s] == epoch) continue;
             if (key_of_slot_[s] >= 0) { slot_of_key_[key_of_slot_[s]] = -1; key_of_slot_[s] = -1; }
@@ -92,7 +101,7 @@ public:
 
 private:
     std::vector<int> slot_of_key_, key_of_slot_, prev_, next_;
-    std::vector<uint32_t> pin_;
+    std::vector<uint64_t> pin_;
     int head_ = -1, tail_ = -1;
     void unlink(int s) {
         if (prev_[s] >= 0) next_[prev_[s]] = next_[s]; else head_ = next_[s];
@@ -245,6 +254,7 @@ public:
     const MoeHostTier& host() const { return host_; }
     const MoeTierStats& stats_decode() const { return dec_; }
     const MoeTierStats& stats_prefill() const { return pre_; }
+    void reset() { host_.reset(); epoch_ = 0; }
 
     // Decode: sources for `n` distinct experts of one layer (out[i * T + t]). Tier-2 hits are touched and pinned for this
     // epoch; misses take unpinned victims and are read in parallel before returning. Pinned slots are never victims, so
@@ -259,16 +269,22 @@ public:
             const int s = host_.lookup(key);
             if (s >= 0) { host_.touch(s); host_.pin(s, epoch_); hs[i] = s; ++dec_.t2_hits; } else miss.push_back(i);
         }
-        std::vector<MoePreadPool::Job> jobs;
-        for (int i : miss) {
-            const int s = host_.take_victim(epoch_);
-            if (s < 0) throw std::runtime_error("Fail-closed: every tier-2 host slot is pinned by this decode step");
-            host_.assign(s, layer * E_ + experts[i]);
-            host_.pin(s, epoch_);
-            hs[i] = s;
-            add_jobs(jobs, layer, experts[i], slot_base(s));
+        try {
+            std::vector<MoePreadPool::Job> jobs;
+            for (int i : miss) {
+                const int s = host_.take_victim(epoch_);
+                if (s < 0) throw std::runtime_error("Fail-closed: every tier-2 host slot is pinned by this decode step");
+                host_.assign(s, layer * E_ + experts[i]);
+                host_.pin(s, epoch_);
+                hs[i] = s;
+                add_jobs(jobs, layer, experts[i], slot_base(s));
+            }
+            timed_run(jobs, dec_, miss.size());
+        } catch (...) {
+            host_.reset();
+            epoch_ = 0;
+            throw;
         }
-        timed_run(jobs, dec_, miss.size());
         for (int i = 0; i < n; ++i) fill_out(layer, experts[i], slot_base(hs[i]), out + (size_t)i * T);
     }
 
@@ -305,7 +321,7 @@ private:
     uint8_t* ring_ = nullptr;
     MoeIoMode mode_ = MoeIoMode::Buffered;
     std::string note_;
-    uint32_t epoch_ = 0;
+    uint64_t epoch_ = 0;
     MoeTierStats dec_, pre_;
 
     uint8_t* slot_base(int s) const { return chunks_[(size_t)s / kChunk] + (size_t)(s % kChunk) * slot_bytes_; }

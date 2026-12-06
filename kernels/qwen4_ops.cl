@@ -7965,7 +7965,7 @@ kernel void qwen4_router_gemv_topk8_m1(
             atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_release, memory_scope_device);
         }
     }
-    barrier(CLK_LOCAL_MEM_FENCE);
+    work_group_barrier(CLK_GLOBAL_MEM_FENCE | CLK_LOCAL_MEM_FENCE, memory_scope_device);
     if (sg != 0) return;
 
     int is_last = 0;

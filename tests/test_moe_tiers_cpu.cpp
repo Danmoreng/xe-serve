@@ -21,9 +21,9 @@ static void test_host_tier() {
     const int K = 200, S = 24;
     MoeHostTier t(K, S);
     std::vector<uint64_t> last(S, 0);        // 0 = free
-    std::vector<uint32_t> pin(S, 0);
+    std::vector<uint64_t> pin(S, 0);
     uint64_t clock = 1;
-    uint32_t epoch = 1;
+    uint64_t epoch = 1;
     for (int it = 0; it < 20000; ++it) {
         const int op = (int)(rng() % 4);
         if (op == 0 && it % 7 == 0) { ++epoch; continue; }
@@ -205,6 +205,43 @@ static void test_probe_and_failures(const std::string& dir) {
     std::puts("probe and fail-closed checks pass");
 }
 
+
+static void test_fault_injection_rollback(const std::string& dir) {
+    Shard sh = make_shard(dir, 2, 8, {4096, 8192}, 777, true);
+    MoeTierStore st(8, sh.cold, {sh.path}, 8, 4, heap_alloc, nullptr, 2, "buffered");
+    std::vector<const uint8_t*> out(2 * sh.T);
+    const int warm[2] = {0, 1};
+    st.resolve_decode(1, warm, 2, out.data());
+    for (int i = 0; i < 2; ++i) check_expert(sh, 1, warm[i], &out[(size_t)i * sh.T]);
+    CHECK(st.host().resident() > 0);
+
+    const auto& row = sh.cold[1][1];
+    const uint64_t keep = row.base_off + 2ULL * row.per_expert;   // experts 0..1 of the last tensor stay whole
+    std::ofstream(sh.path, std::ios::binary | std::ios::trunc).write(reinterpret_cast<const char*>(sh.bytes.data()), (std::streamsize)keep);
+    const int mixed[2] = {0, 7};   // hit in tier 2 + tier-3 read truncated inside expert 7
+    bool threw = false;
+    try {
+        st.resolve_decode(1, mixed, 2, out.data());
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    CHECK(threw);
+    CHECK(st.host().resident() == 0);
+    for (int l = 0; l < sh.L; ++l)
+        for (int e = 0; e < sh.E; ++e)
+            CHECK(st.host().lookup(l * sh.E + e) == -1);
+    st.host().check_invariants();
+
+    const int valid[1] = {1};
+    std::vector<const uint8_t*> good(sh.T);
+    st.resolve_decode(1, valid, 1, good.data());
+    check_expert(sh, 1, valid[0], good.data());
+    CHECK(st.host().resident() == 1);
+    st.host().check_invariants();
+    std::remove(sh.path.c_str());
+    std::puts("fault-injection rollback: tier-2 reset is total and later valid reads are exact");
+}
+
 int main() {
     const char* d = std::getenv("XE_TIER_TEST_DIR");
     const std::string dir = d && *d ? d : ".";
@@ -217,6 +254,7 @@ int main() {
     test_mode(dir, "buffered", false);
     if (direct) { test_mode(dir, "direct", true); test_mode(dir, "bounce", true); }
     test_probe_and_failures(dir);
+    test_fault_injection_rollback(dir);
     std::puts("MOE-TIERS-PASS");
     return 0;
 }

@@ -816,6 +816,7 @@ private:
     void init_moe_cache();
     void moe_cache_route(const Q4LayerWeights& lw, int M);
     void moe_cache_wait_loads();
+    void moe_cache_rollback_on_error() noexcept;
     void moe_cache_begin_forward(const Q4LayerWeights& lw, int M);
     void moe_cache_issue_loads(MoeClass& mc, const std::vector<MoeLoad>& loads, bool via_bcs, bool prefill, ze_event_handle_t signal,
                                const uint8_t* const* src_tbl = nullptr);

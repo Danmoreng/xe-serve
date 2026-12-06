@@ -82,6 +82,7 @@ struct Model {
             const MoeWave& wv = plan.waves[j];
             CHECK(wv.experts.size() == wv.slots.size(), "%s: wave %d experts/slots size", what, j);
             if (j > 0) {
+                CHECK(!wv.loads.empty(), "%s: wave %d must have loads", what, j);
                 CHECK(wv.fence < j, "%s: wave %d fence %d is not < j (deadlock)", what, j, wv.fence);
                 CHECK(wv.loads.size() == wv.experts.size(), "%s: wave %d loads != experts", what, j);
             }
@@ -173,6 +174,31 @@ static void test_random_decode(bool global, int L, int E, int S, int F, int step
         if (step % 16 == 0) r.check_invariants();
     }
     r.check_invariants();
+}
+
+
+static void test_reset() {
+    MoeResidency r(2, 256, 192, 32, true);
+    std::mt19937 rng(17);
+    std::vector<int32_t> ids;
+    for (int step = 0; step < 8; ++step) {
+        for (int l = 0; l < 2; ++l) {
+            distinct8(rng, l, 256, ids);
+            (void)r.route_decode(l, ids.data(), 8, 8, (uint64_t)step);
+        }
+    }
+    CHECK(r.free_count() < r.slots(), "reset test setup must populate the cache");
+    r.reset();
+    r.check_invariants();
+    CHECK(r.free_count() == r.slots(), "reset must restore every slot to the free list");
+    for (int l = 0; l < 2; ++l)
+        for (int e = 0; e < 256; ++e)
+            CHECK(r.slot_of(l, e) == -1, "reset left key (%d,%d) mapped", l, e);
+    distinct8(rng, 0, 256, ids);
+    const auto plan = r.route_decode(0, ids.data(), 8, 8, 0);
+    CHECK(plan.n_distinct == 8 && plan.loads.size() == 8, "post-reset cold decode must load every distinct expert");
+    r.check_invariants();
+    std::puts("  reset: pristine free list, mappings and invariants restored");
 }
 
 // Random prefill chunks interleaved with decode steps. Checks the race proof on every plan, float >= F at every
@@ -436,6 +462,7 @@ static void test_trace_prefill_chunks(const Traces& tr) {
 int main() {
     std::printf("== fail-closed\n");
     test_fail_closed();
+    test_reset();
     std::printf("== random decode (bijection, no pinned eviction, content model)\n");
     test_random_decode(true, 4, 256, 192, -1, 400, 1);
     test_random_decode(true, 40, 256, 40 * 24, -1, 60, 2);

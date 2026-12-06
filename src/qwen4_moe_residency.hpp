@@ -123,6 +123,31 @@ public:
     int quota() const { return quota_; }
     bool global() const { return global_; }
     int free_count() const { return (int)free_.size(); }
+
+    // Restore the pristine post-construction state after a device or host-I/O error. Statistics are cumulative and intentionally retained.
+    void reset() {
+        std::fill(slot_of_.begin(), slot_of_.end(), -1);
+        std::fill(key_of_.begin(), key_of_.end(), -1);
+        std::fill(prev_.begin(), prev_.end(), -1);
+        std::fill(next_.begin(), next_.end(), -1);
+        std::fill(stamp_.begin(), stamp_.end(), 0);
+        std::fill(pin_.begin(), pin_.end(), 0);
+        std::fill(ref_epoch_.begin(), ref_epoch_.end(), 0);
+        std::fill(ltok_epoch_.begin(), ltok_epoch_.end(), 0);
+        std::fill(ref_wave_.begin(), ref_wave_.end(), -1);
+        std::fill(ltok_.begin(), ltok_.end(), -1);
+        std::fill(linked_.begin(), linked_.end(), 0);
+        std::fill(head_.begin(), head_.end(), -1);
+        std::fill(tail_.begin(), tail_.end(), -1);
+        std::fill(owned_.begin(), owned_.end(), 0);
+        free_.clear();
+        for (int s = S_ - 1; s >= 0; --s) free_.push_back(s);
+        epoch_ = 0;
+        std::fill(seen_.begin(), seen_.end(), 0);
+        std::fill(last_.begin(), last_.end(), -1);
+        std::fill(cnt_.begin(), cnt_.end(), 0);
+        uniq_.clear(); hits_.clear(); miss_.clear(); touched_.clear();
+    }
     int owned(int layer) const { return owned_[layer]; }
     int slot_of(int layer, int expert) const { return slot_of_[(size_t)layer * E_ + expert]; }
     bool resident(int layer, int expert) const { return slot_of(layer, expert) >= 0; }
@@ -431,20 +456,20 @@ private:
     // per slot [S]
     std::vector<int32_t>  key_of_, prev_, next_;
     std::vector<uint64_t> stamp_;      // token-time stamp of the last use
-    std::vector<uint32_t> pin_;        // epoch of the decode call that pinned the slot
+    std::vector<uint64_t> pin_;        // epoch of the decode call that pinned the slot
     std::vector<int32_t>  ref_wave_;   // last wave of the current plan that reads the slot (valid when ref_epoch_ == epoch_)
-    std::vector<uint32_t> ref_epoch_;
+    std::vector<uint64_t> ref_epoch_;
     std::vector<int32_t>  ltok_;       // last token of the current plan that routes to the slot's expert (valid when ltok_epoch_ == epoch_)
-    std::vector<uint32_t> ltok_epoch_;
+    std::vector<uint64_t> ltok_epoch_;
     std::vector<uint8_t>  linked_;
     // per key [L*E]
     std::vector<int32_t> slot_of_;
     // per layer [L]: intrusive list, head = least recently used
     std::vector<int32_t> head_, tail_, owned_;
     std::vector<int32_t> free_;        // stack of slots with no key
-    uint32_t epoch_ = 0;
+    uint64_t epoch_ = 0;
     // per-call scratch [E]
-    std::vector<uint32_t> seen_;
+    std::vector<uint64_t> seen_;
     std::vector<int32_t>  last_, cnt_;
     std::vector<int32_t>  uniq_, hits_, miss_, touched_;
     MoeResidencyStats stats_;

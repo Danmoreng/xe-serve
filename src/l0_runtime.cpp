@@ -459,6 +459,19 @@ ze_kernel_handle_t L0Runtime::get_kernel(ze_module_handle_t mod, const std::stri
     return k;
 }
 
+ze_kernel_handle_t L0Runtime::try_get_kernel(ze_module_handle_t mod, const std::string& name) {
+    std::string key = std::to_string(reinterpret_cast<uintptr_t>(mod)) + ":" + name;
+    auto it = kernels_.find(key);
+    if (it != kernels_.end()) return it->second;
+    ze_kernel_desc_t kdesc{}; kdesc.stype = ZE_STRUCTURE_TYPE_KERNEL_DESC;
+    kdesc.pKernelName = name.c_str();
+    ze_kernel_handle_t k = nullptr;
+    if (zeKernelCreate(mod, &kdesc, &k) != ZE_RESULT_SUCCESS) return nullptr;
+    kernels_[key] = k;
+    kernel_names_[k] = name;
+    return k;
+}
+
 void* L0Runtime::alloc_device(size_t bytes, size_t align) {
     return alloc_device_impl(bytes, align, uncompressed_policy_ == UncompressedPolicy::All);
 }

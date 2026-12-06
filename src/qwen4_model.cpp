@@ -1107,7 +1107,7 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
         k_topk64_s2_fast_ = l0_.get_kernel(mod_q4_128_, "qwen4_topk64_s2_fast");
     }
     k_qsa_xmx_pre_v2_      = l0_.get_kernel(mod_q4_,     "qwen4_qsa_xmx_prefill_v2");
-    k_qsa_xmx_pre_v2_i8_   = l0_.get_kernel(mod_q4_,     "qwen4_qsa_xmx_prefill_v2_i8");
+    k_qsa_xmx_pre_v2_i8_   = l0_.try_get_kernel(mod_q4_,     "qwen4_qsa_xmx_prefill_v2_i8");
     k_gdn_wy_prep_         = l0_.get_kernel(mod_q4_,     "qwen4_gdn_wy_prep_c64");
     k_gdn_wy_recur_        = l0_.get_kernel(mod_q4_,     "qwen4_gdn_wy_recur_c64");
     k_fwht128_bf16_        = l0_.get_kernel(mod_q4m128_, "qwen4_fwht128_bf16");
@@ -1175,7 +1175,7 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_bf16_gemv_m_  = l0_.get_kernel(mod_q4_, "qwen4_bf16_gemv_m");
     k_router_from_lg_= l0_.get_kernel(mod_q4_128_, "qwen4_router_topk8_from_logits");
     k_router_group_m8_= l0_.get_kernel(mod_q4_128_, "qwen4_router_topk8_group_m8");
-    k_router_gemv_m1_ = l0_.get_kernel(mod_q4_128_, "qwen4_router_gemv_topk8_m1");
+    k_router_gemv_m1_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_router_gemv_topk8_m1");
     k_lm_head_gemv_ = l0_.get_kernel(mod_ops_, "lm_head_bf16_gemv_softcap");
     k_ple_gate_norm_= l0_.get_kernel(mod_q4_, "qwen4_ple_gate_norm_bf16");
     k_ple_conv_add_ = l0_.get_kernel(mod_q4_, "qwen4_ple_dilated_conv_add_bf16");
@@ -1186,14 +1186,14 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_gdn_step_pipe_= l0_.get_kernel(mod_q4_128_, "qwen4_gdn_step_pipelined_f32");
     k_gdn_step_m8_  = l0_.get_kernel(mod_q4_128_, "qwen4_gdn_step_m8_f32");
     k_gdn_conv_m8_  = l0_.get_kernel(mod_q4_128_, "qwen4_gdn_conv_silu_m8_bf16");
-    k_gdn_core_m1_  = l0_.get_kernel(mod_q4_128_, "qwen4_gdn_decode_core_m1");
+    k_gdn_core_m1_  = l0_.try_get_kernel(mod_q4_128_, "qwen4_gdn_decode_core_m1");
     use_gdn_fast_m8_ = env_switch("XE_GDN_FAST_M8", true);
     k_idx_qk_prep_  = l0_.get_kernel(mod_q4_, "qwen4_qsa_indexer_qk_prep_bf16");
     k_idx_pool_     = l0_.get_kernel(mod_q4_, "qwen4_qsa_indexer_pool_groups_bf16");
     k_idx_score_    = l0_.get_kernel(mod_q4_, "qwen4_qsa_indexer_score_f32");
     k_idx_topk512_  = l0_.get_kernel(mod_q4_, "qwen4_qsa_topk512_select");
     k_qsa_sparse_s1_= l0_.get_kernel(mod_q4_128_, "qwen4_qsa_sparse_attn_stage1");
-    k_qsa_sparse_s1_i8_= l0_.get_kernel(mod_q4_128_, "qwen4_qsa_sparse_attn_stage1_i8");
+    k_qsa_sparse_s1_i8_= l0_.try_get_kernel(mod_q4_128_, "qwen4_qsa_sparse_attn_stage1_i8");
     k_qsa_tile8_union_ = l0_.get_kernel(mod_q4_, "qwen4_qsa_tile8_union");
     k_qsa_sparse_pre8_ = l0_.get_kernel(mod_q4_, "qwen4_qsa_sparse_prefill_tile8");
     k_router_topk8_ = l0_.get_kernel(mod_q4_, "qwen4_router_topk8_bf16");
@@ -1206,14 +1206,28 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_gdn_conv_     = l0_.get_kernel(mod_gdn_, "qwen3_gdn_conv_silu_bf16");
     k_gdn_step_     = l0_.get_kernel(mod_gdn_, "qwen3_gdn_step_f32");
     k_qkv_gate_rope_= l0_.get_kernel(mod_gdn_, "qwen3_qkv_gate_norm_rope_store_bf16");
-    k_qkv_gate_rope_i8_= l0_.get_kernel(mod_q4_128_, "qwen4_qkv_gate_norm_rope_store_i8");
+    k_qkv_gate_rope_i8_= l0_.try_get_kernel(mod_q4_128_, "qwen4_qkv_gate_norm_rope_store_i8");
     mod_vis_        = l0_.load_module(kdir, "qwen4_vision");
     k_qkv_gate_mrope_= l0_.get_kernel(mod_vis_, "qwen4_qkv_gate_norm_mrope_store_bf16");
-    k_qkv_gate_mrope_i8_= l0_.get_kernel(mod_q4_128_, "qwen4_qkv_gate_norm_mrope_store_i8");
+    k_qkv_gate_mrope_i8_= l0_.try_get_kernel(mod_q4_128_, "qwen4_qkv_gate_norm_mrope_store_i8");
     k_attn_gate_mul_= l0_.get_kernel(mod_gdn_, "qwen3_attn_gate_mul_bf16");
     k_attn_dec_s1_  = l0_.get_kernel(mod_ops_, "attn_gqa_bf16_d256");
     if (attn_pf_) k_attn_dec_s1_ = l0_.get_kernel(mod_ops_, "attn_gqa_bf16_d256_pf");
-    k_attn_dec_s1_i8_ = l0_.get_kernel(mod_q4_128_, "qwen4_attn_gqa_i8_d256");
+    k_attn_dec_s1_i8_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_attn_gqa_i8_d256");
+    if (kv_int8_) {
+        std::vector<std::string> missing_i8;
+        if (k_qsa_xmx_pre_v2_i8_ == nullptr) missing_i8.push_back("qwen4_qsa_xmx_prefill_v2_i8");
+        if (k_qsa_sparse_s1_i8_ == nullptr) missing_i8.push_back("qwen4_qsa_sparse_attn_stage1_i8");
+        if (k_qkv_gate_rope_i8_ == nullptr) missing_i8.push_back("qwen4_qkv_gate_norm_rope_store_i8");
+        if (k_qkv_gate_mrope_i8_ == nullptr) missing_i8.push_back("qwen4_qkv_gate_norm_mrope_store_i8");
+        if (k_attn_dec_s1_i8_ == nullptr) missing_i8.push_back("qwen4_attn_gqa_i8_d256");
+        if (!missing_i8.empty()) {
+            std::string msg = "Fail-closed: --kv-quant int8 requires v0.6.0 kernel(s) missing from the loaded kernel pack:";
+            for (const auto& k : missing_i8) msg += " " + k;
+            msg += ". Rebuild the v0.6.0 kernel pack with ./kernels/build_all.sh or use --kv-quant bf16.";
+            throw std::runtime_error(msg);
+        }
+    }
     k_attn_dec_s2_  = l0_.get_kernel(mod_ops_, "attn_gqa_bf16_stage2");
     k_attn_pre_     = l0_.get_kernel(mod_ops_, "attn_prefill_gqa_bf16_d256");
     k_silu_mul_     = l0_.get_kernel(mod_ops_, "silu_mul_bf16");
@@ -1359,7 +1373,12 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
         if (cfg_.gdn_v_head_dim != 128) bad.push_back("linear_value_head_dim != 128: needs a non-Dv128 GDN recurrence specialization");
         if (cfg_.num_experts != 256) bad.push_back("num_experts != 256: needs E-parameterized router/MoE bucket kernels");
         if (cfg_.top_k != 8) bad.push_back("num_experts_per_tok != 8: needs top_k-parameterized router/reduction kernels");
-        if ((cfg_.moe_intermediate_size % 128) != 0) bad.push_back("moe_intermediate_size % 128 != 0: needs a non-128-row MoE activation kernel");
+        if (cfg_.moe_intermediate_size != 512) bad.push_back("moe_intermediate_size != 512: qwen4_moe_silu_actq8_had128 assumes I_moe == 512");
+        if (cfg_.indexer_n_heads != 4 || cfg_.indexer_kv_heads != 1 || cfg_.indexer_head_dim != 128) bad.push_back("QSA indexer geometry != 4 query heads / 1 KV head / dim 128: indexer kernels hardcode those strides");
+        if (cfg_.rotary_dim != 64) bad.push_back("rotary_dim != 64: RoPE kernels assume 32 inverse-frequency pairs");
+        if (cfg_.hc_lowrank != 256) bad.push_back("hc_lowrank != 256: fused Hyper-Connection kernels assume a 256-wide low-rank projection");
+        if (cfg_.gdn_conv_kernel != 4) bad.push_back("linear_conv_kernel_dim != 4: GDN convolution kernels assume kernel width 4");
+        if (cfg_.indexer_compress_ratio != 4 || cfg_.indexer_budget != 2048) bad.push_back("QSA indexer compression/budget != 4x/2048: pooling and topk512 kernels assume those constants");
         if (cfg_.ple_embed_dim != 2048) bad.push_back("ple_embed_dim != 2048: needs PLE table/stride-parameterized kernels");
         if (!bad.empty()) {
             std::string msg = "Fail-closed: Qwen4 checkpoint geometry exceeds the compiled kernel specializations:";
@@ -1942,6 +1961,7 @@ void Qwen4Engine::reset_state() {
     if (cfg_.has_mtp && tp_rank_ == 0) {
         l0_.memset_zero(mtp_layer_.idx_raw_k_ring, 64ULL * cfg_.indexer_head_dim * 2);
     }
+    if (d_router_cnt_) l0_.memset_zero(d_router_cnt_, 64);
     l0_.sync();
     imm_dirty_ = false;
 }
@@ -2694,6 +2714,7 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
     // 1. Wave 3B + W2 + T1b: Fused 257-row Router + Top-8 + X FWHT-128 rot (M=1 single-launch, -80 launches/tok!)
     static const bool disable_router_fuse = (std::getenv("XE_NO_MOE_ROUTER_FUSE") != nullptr);
     static const bool disable_bf16_fast_r = (std::getenv("XE_NO_BF16_FAST") != nullptr);
+    static const bool moe_debug_env = (std::getenv("XE_MOE_DEBUG") != nullptr && std::string(std::getenv("XE_MOE_DEBUG")) == "1");
     const bool fold_sh_cand = (std::getenv("XE_NO_MOE_SH_FOLD") == nullptr && M <= max_decode_batch_ && lw.exp_gate_up.bits == 4 && lw.exp_down.bits == 4 &&
         lw.sh_gate_up.bits == 4 && lw.sh_down.bits == 4 &&
         lw.sh_gate_up.K == lw.exp_gate_up.K && lw.sh_gate_up.N == lw.exp_gate_up.N &&
@@ -2719,6 +2740,12 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
         l0_.launch(k_router_gemv_m1_, 65u, 1u, 1u, 256u, 1u, 1u,
                    x, lw.router_w, d_router_logits_, d_topk_ids_, d_topk_w_, d_sh_gate_,
                    d_router_cnt_, rsigns, rx_dst, H);
+        if (moe_debug_env && l0_.active_cl_ == l0_.cmdlist_) {
+            uint32_t cnt_val = 0xdeadbeefu;
+            l0_.d2h(&cnt_val, d_router_cnt_, sizeof(uint32_t));
+            l0_.sync();
+            if (cnt_val != 0u) throw std::runtime_error("Fail-closed: qwen4_router_gemv_topk8_m1 left router counter non-zero (" + std::to_string(cnt_val) + ")");
+        }
         if (fuse_x_rot) x_rot_ready = true;
     } else {
         launch_bf16_linear(x, lw.router_w, d_router_logits_, M, cfg_.num_experts + 1, H);
@@ -3297,20 +3324,37 @@ void Qwen4Engine::init_moe_cache() {
                          force_groups ? "skipped (XE_MOE_FORCE_LAYER_GROUPS)" : ("failed (" + why + ")").c_str());
             std::vector<std::vector<int>> g2;
             std::vector<int> s2;
+            uint64_t new_vram = 0;
             for (const auto& mc : moe_classes_) {
                 const uint64_t big = slab_bytes(mc);
                 const int G = (int)std::max<uint64_t>(1, (big + kSlabLimit - 1) / kSlabLimit);
                 const int Lc = (int)mc.layers.size();
                 if (G > Lc) throw std::runtime_error("Fail-closed: a class of " + std::to_string(Lc) + " layers cannot be split into " + std::to_string(G) + " slab groups");
+                const int F_grp = 2 * moe_wave_;
+                uint64_t pe = 0;
+                for (const auto& t : mc.tensors) pe = std::max<uint64_t>(pe, t.per_expert);
+                const int cap_slots = (int)std::min<uint64_t>((uint64_t)INT32_MAX, kSlabLimit / pe);
                 for (int g = 0; g < G; ++g) {
                     const int a = Lc * g / G, b = Lc * (g + 1) / G;
+                    const int Lg = b - a;
                     g2.emplace_back(mc.layers.begin() + a, mc.layers.begin() + b);
-                    int sg = mc.S / G;
-                    uint64_t pe = 0;
-                    for (const auto& t : mc.tensors) pe = std::max<uint64_t>(pe, t.per_expert);
-                    sg = (int)std::min<uint64_t>((uint64_t)sg, kSlabLimit / pe);
+                    int sg = 0;
+                    if (global) {
+                        sg = (int)((int64_t)mc.S * Lg / Lc);
+                    } else {
+                        const int K_split = (mc.S > G * F_grp) ? (mc.S - G * F_grp) / Lc : 0;
+                        const int K_eff = std::max(K_split, MoeResidency::kMaxDecodePairs);
+                        sg = K_eff * Lg + F_grp;
+                    }
+                    sg = std::min(sg, cap_slots);
                     s2.push_back(sg);
+                    for (const auto& t : mc.tensors) new_vram += (uint64_t)sg * t.per_expert;
                 }
+            }
+            if (new_vram > free_bytes) {
+                throw std::runtime_error("Fail-closed: MoE layer-group fallback needs " + std::to_string(new_vram / (1ULL << 20)) +
+                                         " MiB of VRAM, exceeding the " + std::to_string(free_bytes / (1ULL << 20)) +
+                                         " MiB free before cache allocation");
             }
             for (size_t c = 0; c < g2.size(); ++c) {
                 try { MoeResidency probe((int)g2[c].size(), E, s2[c], moe_wave_, global); }
@@ -3526,10 +3570,31 @@ const uint8_t* const* Qwen4Engine::moe_tier_sources(const MoeClass& mc, const st
     return moe_src_buf_.data();
 }
 
+void Qwen4Engine::moe_cache_rollback_on_error() noexcept {
+    try { l0_.sync(); } catch (...) {}
+    try { if (l0_.has_copy_engine()) l0_.sync_bcs(); } catch (...) {}
+    for (auto& mc : moe_classes_) {
+        try { if (mc.res) mc.res->reset(); } catch (...) {}
+    }
+    try { if (moe_tier_) moe_tier_->reset(); } catch (...) {}
+    moe_loads_pending_ = false;
+    try {
+        if (d_router_cnt_) {
+            l0_.memset_zero(d_router_cnt_, 64);
+            l0_.sync();
+        }
+    } catch (...) {}
+}
+
 void Qwen4Engine::moe_cache_wait_loads() {
     if (!moe_loads_pending_) return;
-    l0_.ccs_wait(moe_ev_load(l0_, 0));
-    moe_loads_pending_ = false;
+    try {
+        l0_.ccs_wait(moe_ev_load(l0_, 0));
+        moe_loads_pending_ = false;
+    } catch (...) {
+        moe_cache_rollback_on_error();
+        throw;
+    }
 }
 
 // Decode / verify (M <= max_decode_batch_): at most 64 distinct experts; the planner pins this step's resident experts
@@ -3545,6 +3610,7 @@ void Qwen4Engine::moe_cache_route(const Q4LayerWeights& lw, int M) {
     const auto t1 = clk::now();
 
     MoeDecodePlan plan;
+    try {
     if (moe_canary_base_ >= 0) {   // >4 GiB canary: every expert e is already in slot base + e
         plan.n_pairs = P;
         for (int p = 0; p < P; ++p) {
@@ -3556,7 +3622,10 @@ void Qwen4Engine::moe_cache_route(const Q4LayerWeights& lw, int M) {
     }
     moe_stats_.hits += (uint64_t)(plan.n_distinct - (int)plan.loads.size());
     moe_stats_.misses += plan.loads.size();
-    for (int p = 0; p < P; ++p) h_slot_ids_[p] = plan.slot_ids[p];
+    for (int p = 0; p < P; ++p) {
+        if (plan.slot_ids[p] < 0 || plan.slot_ids[p] >= mc.S) throw std::runtime_error("Fail-closed: MoE decode plan produced invalid slot id " + std::to_string(plan.slot_ids[p]) + " outside [0, " + std::to_string(mc.S) + ")");
+        h_slot_ids_[p] = plan.slot_ids[p];
+    }
     if (lw.moe_layer == 0) { ++moe_stats_.dec_steps; moe_stats_.dec_tokens += (uint64_t)M; }
 
     if (!plan.loads.empty()) {
@@ -3567,6 +3636,10 @@ void Qwen4Engine::moe_cache_route(const Q4LayerWeights& lw, int M) {
         moe_loads_pending_ = via_bcs;
     }
     l0_.h2d(d_slot_ids_, h_slot_ids_, (size_t)P * sizeof(int));
+    } catch (...) {
+        moe_cache_rollback_on_error();
+        throw;
+    }
     const auto t2 = clk::now();
     moe_stats_.route_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
     moe_stats_.stage_ms += std::chrono::duration<double, std::milli>(t2 - t1).count();
@@ -3599,6 +3672,7 @@ void Qwen4Engine::moe_cache_prefill(const Q4LayerWeights& lw, void* x, int M, in
         ++cnt[e];
     }
     MoePrefillPlan plan;
+    try {
     if (moe_canary_base_ >= 0) {   // >4 GiB canary: one wave, every routed expert e is already in slot base + e
         plan.waves.resize(1);
         for (int e = 0; e < E; ++e) {
@@ -3626,6 +3700,7 @@ void Qwen4Engine::moe_cache_prefill(const Q4LayerWeights& lw, void* x, int M, in
             const int e = pw.experts[i];
             row_of[e] = row;
             for (int j = 0; j < cnt[e]; j += tile_sz) {
+                if (pw.slots[i] < 0 || pw.slots[i] >= mc.S) throw std::runtime_error("Fail-closed: MoE prefill plan produced invalid slot id " + std::to_string(pw.slots[i]) + " outside [0, " + std::to_string(mc.S) + ")");
                 h_moe_tiles_[3 * ntiles + 0] = pw.slots[i];
                 h_moe_tiles_[3 * ntiles + 1] = row + j;
                 h_moe_tiles_[3 * ntiles + 2] = std::min(tile_sz, cnt[e] - j);
@@ -3656,6 +3731,8 @@ void Qwen4Engine::moe_cache_prefill(const Q4LayerWeights& lw, void* x, int M, in
     const bool via_bcs = l0_.has_copy_engine();
     for (int w = 0; w < nw; ++w) {
         const auto& wv = moe_waves_[w];
+        if (w == 0 && !wv.loads.empty()) throw std::runtime_error("Fail-closed: MoE prefill wave 0 must have no loads");
+        if (w >= 1 && wv.loads.empty())  throw std::runtime_error("Fail-closed: MoE prefill wave " + std::to_string(w) + " must have loads");
         if (!wv.loads.empty() && wv.rows1 == wv.rows0) throw std::runtime_error("Fail-closed: MoE prefill wave loads experts no row uses");
         if (wv.fence >= w) throw std::runtime_error("Fail-closed: MoE prefill wave fence is not before its wave");
     }
@@ -3721,6 +3798,10 @@ void Qwen4Engine::moe_cache_prefill(const Q4LayerWeights& lw, void* x, int M, in
     } else {
         // No copy engine: the copies queue on the in-order compute list right before their wave.
         for (int j = 0; j < nw; ++j) { stage(j); gather(j); expert_gemms(j); wave_done(j); }
+    }
+    } catch (...) {
+        moe_cache_rollback_on_error();
+        throw;
     }
     const auto t3 = clk::now();
     moe_stats_.route_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -4410,13 +4491,24 @@ void Qwen4Engine::forward_batch(const int* tok_ids, const int* positions, int M,
 
     auto t_ts0 = std::chrono::steady_clock::now();
     if (l0_.ts_enabled_) l0_.ts_begin();
-    enqueue_step_body(M, bucket, compute_lm_head, is_verify, topk);
-    if (compute_lm_head && dump_last_logits != nullptr) {
-        int lm_M = is_verify ? M : 1;
-        void* last_lg = static_cast<float*>(d_logits_) + (size_t)(lm_M - 1) * cfg_.vocab_size;
-        l0_.d2h(dump_last_logits, last_lg, (size_t)cfg_.vocab_size * sizeof(float));
+    try {
+        enqueue_step_body(M, bucket, compute_lm_head, is_verify, topk);
+        if (compute_lm_head && dump_last_logits != nullptr) {
+            int lm_M = is_verify ? M : 1;
+            void* last_lg = static_cast<float*>(d_logits_) + (size_t)(lm_M - 1) * cfg_.vocab_size;
+            l0_.d2h(dump_last_logits, last_lg, (size_t)cfg_.vocab_size * sizeof(float));
+        }
+        l0_.sync();
+    } catch (...) {
+        try { l0_.sync(); } catch (...) {}
+        try {
+            if (d_router_cnt_) {
+                l0_.memset_zero(d_router_cnt_, 64);
+                l0_.sync();
+            }
+        } catch (...) {}
+        throw;
     }
-    l0_.sync();
     if (l0_.ts_enabled_) {
         double wms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ts0).count();
         char tag[96];
@@ -5670,8 +5762,19 @@ void Qwen4Engine::forward_slots_batch(const int* slot_ids, const int* tok_ids, c
         std::fprintf(stderr, "\n");
     }
     gather_multi_slot_host_inputs(slot_ids, tok_ids, positions, M);
-    submit_multi_slot_async(slot_ids, positions, M, compute_topk);
-    finish_multi_slot_sync(M, out_next_tokens);
+    try {
+        submit_multi_slot_async(slot_ids, positions, M, compute_topk);
+        finish_multi_slot_sync(M, out_next_tokens);
+    } catch (...) {
+        try { l0_.sync(); } catch (...) {}
+        try {
+            if (d_router_cnt_) {
+                l0_.memset_zero(d_router_cnt_, 64);
+                l0_.sync();
+            }
+        } catch (...) {}
+        throw;
+    }
 }
 
 void Qwen4TPGroup::init_slot_pool(int max_slots) {
