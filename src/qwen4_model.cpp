@@ -1196,7 +1196,6 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_bf16_lin_     = l0_.get_kernel(mod_q4_, "qwen4_bf16_linear");
     k_bf16_lin_xmx_ = l0_.get_kernel(mod_q4_, "qwen4_bf16_linear_xmx_bf16");
     k_bf16_gemm_fast_ = l0_.get_kernel(mod_q4_, "qwen4_bf16_gemm_xmx_fast");
-    k_qsa_xmx_pre_    = l0_.get_kernel(mod_q4_, "qwen4_qsa_xmx_prefill");
     k_bf16_gemv_m_  = l0_.get_kernel(mod_q4_, "qwen4_bf16_gemv_m");
     k_router_from_lg_= l0_.get_kernel(mod_q4_128_, "qwen4_router_topk8_from_logits");
     k_router_group_m8_= l0_.get_kernel(mod_q4_128_, "qwen4_router_topk8_group_m8");

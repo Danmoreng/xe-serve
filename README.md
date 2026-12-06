@@ -126,7 +126,7 @@ xe-serve stop
 | Category | Flag | Description |
 |---|---|---|
 | **Model & GPU** | `--model <dir>` | Checkpoint directory (auto-detects architecture & XeBit tier fail-closed) |
-| | `--device <id>` / `--tp <N>` | Single GPU index or multi-GPU tensor parallelism (`--devices 0,1`) |
+| | `--device <id>` / `--tp <N>` / `--pp <N\|auto>` | Single GPU, tensor parallelism, or VRAM-weighted pipeline parallelism (`--devices all`) |
 | | `--max-seq <tokens>` | Context window (up to `1048576` on Qwen4) |
 | | `--ngram-table <file>` | Shared Qwen4 PLE table (`ngram_int8_row128.bin` or `ngram_lm4_row128.bin`) |
 | **Low-VRAM & KV** | `--moe-cache-slots <N\|auto\|off>` | Cache hot MoE experts in VRAM; stream misses from RAM or NVMe (`ndiff = 0`) |
