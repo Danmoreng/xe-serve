@@ -51,9 +51,8 @@ public:
 
     ze_command_list_handle_t copy_cl_   = nullptr; // immediate list on the copy-only queue group (BCS)
     ze_event_pool_handle_t   copy_pool_ = nullptr;
-    ze_event_handle_t        bcs_ev_    = nullptr;
+    std::vector<ze_event_handle_t> copy_events_;   // host-visible events shared by the compute (CCS) and copy (BCS) lists
     bool                     copy_probed_ = false;
-    bool                     bcs_signaled_ = false; // a copy flagged `last` is queued and bcs_ev_ is not yet waited on
 
     std::vector<ze_module_handle_t> modules_;
     std::unordered_map<std::string, ze_kernel_handle_t> kernels_;
@@ -105,16 +104,23 @@ public:
     void free_device(void* ptr, size_t bytes);   // returns a device allocation (and its bytes in alloc_device_bytes_) made by alloc_device*
 
     // Dedicated copy engine (BCS, a copy-only queue group): an immediate list that runs host->device
-    // copies beside the compute list. init_copy_engine() returns false when the device has no copy-only
+    // copies beside the compute list (CCS). init_copy_engine() returns false when the device has no copy-only
     // group; callers then fall back to h2d() on the compute list, which orders itself.
-    //   bcs_begin()           resets bcs_ev_ (call only after the compute list last waited on it was synced)
-    //   h2d_bcs_async(...)    queues one copy; the copy flagged `last` signals bcs_ev_ (the list is in order)
-    //   wait_bcs_on_ccs()     queues a wait on bcs_ev_ on the compute list: later kernels see the copies
-    bool init_copy_engine();
+    // The caller owns the event protocol; both lists are in order, so one event covers every earlier command:
+    //   h2d_bcs(dst, src, n, ev)   queues a copy on the BCS list; `ev` (or null) is signalled when that copy finishes
+    //   bcs_wait(ev)               the BCS list stalls until `ev` is signalled (typically by ccs_barrier_signal)
+    //   ccs_wait(ev)               the CCS list stalls until `ev` is signalled (typically by an h2d_bcs copy)
+    //   ccs_barrier_signal(ev)     `ev` is signalled once every earlier CCS command has finished
+    //   event_host_reset(ev)       only while no queued command still refers to `ev` (both lists idle or drained past it)
+    // Waiting on an event before its signal is queued is legal. Events 0..n_events-1 are copy_event(i).
+    bool init_copy_engine(uint32_t n_events);
     bool has_copy_engine() const { return copy_cl_ != nullptr; }
-    void bcs_begin();
-    void h2d_bcs_async(void* dst_dev, const void* src_host, size_t bytes, bool last);
-    void wait_bcs_on_ccs();
+    ze_event_handle_t copy_event(uint32_t i) const { return copy_events_.at(i); }
+    void event_host_reset(ze_event_handle_t ev);
+    void h2d_bcs(void* dst_dev, const void* src_host, size_t bytes, ze_event_handle_t signal_or_null);
+    void bcs_wait(ze_event_handle_t ev);
+    void ccs_wait(ze_event_handle_t ev);
+    void ccs_barrier_signal(ze_event_handle_t ev);
     void sync_bcs();
 
     void h2d(void* dst_dev, const void* src_host, size_t bytes);

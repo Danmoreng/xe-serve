@@ -642,7 +642,7 @@ public:
         std::vector<int> layers;                            // model layer index of each class-local layer
         int S = 0;
     };
-    struct MoeWave { int rows0 = 0, rows1 = 0, tiles0 = 0, tiles1 = 0; std::vector<MoeLoad> loads; };
+    struct MoeWave { int rows0 = 0, rows1 = 0, tiles0 = 0, tiles1 = 0, fence = -1; std::vector<MoeLoad> loads; };
     struct MoeStats {
         uint64_t hits = 0, misses = 0;           // unique (layer, step, expert) lookups
         uint64_t dec_steps = 0, dec_tokens = 0;  // decode / verify steps (M <= max_decode_batch_) seen by layer 0
@@ -662,7 +662,8 @@ public:
     const SafetensorsStore* moe_store_ = nullptr;
     uint64_t moe_clock_ = 0;              // token clock: advances by M after every forward call (not the sequence position)
     uint64_t moe_clock_cur_ = 0;          // clock of the forward call in progress
-    bool moe_loads_pending_ = false;      // BCS copies queued for this layer whose wait is not yet on the compute list
+    bool moe_loads_pending_ = false;      // decode: BCS copies queued for this layer whose wait is not yet on the compute list
+    bool moe_debug_ = false;              // XE_MOE_DEBUG=1: drain both engines after every prefill wave (serialised control run)
     uint64_t moe_pinned_bytes_ = 0, moe_slot_vram_bytes_ = 0;
     void* d_slot_ids_ = nullptr;          // [P_max] I32: slot id per routed pair (replaces d_topk_ids_ for the routed kernels)
     int*  h_topk_ids_ = nullptr;          // pinned [P_max] router ids, read back after the router
@@ -793,7 +794,7 @@ private:
     void moe_cache_route(const Q4LayerWeights& lw, int M);
     void moe_cache_wait_loads();
     void moe_cache_begin_forward(const Q4LayerWeights& lw, int M);
-    void moe_cache_issue_loads(MoeClass& mc, const std::vector<MoeLoad>& loads, bool via_bcs, bool prefill = false);
+    void moe_cache_issue_loads(MoeClass& mc, const std::vector<MoeLoad>& loads, bool via_bcs, bool prefill, ze_event_handle_t signal);
     void moe_build_classes(const std::vector<std::vector<int>>& groups, const std::vector<int>& slots, bool global);
     bool moe_canary(std::string& why);
     void moe_cache_prefill(const Q4LayerWeights& lw, void* x, int M, int I, bool use_t128);

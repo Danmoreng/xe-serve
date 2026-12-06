@@ -2998,9 +2998,10 @@ void Qwen4Engine::init_moe_cache() {
         if (l > 0) st.drop_pages();
     }
     moe_global_ = global;
+    moe_debug_ = std::getenv("XE_MOE_DEBUG") != nullptr && std::string(std::getenv("XE_MOE_DEBUG")) == "1";
     moe_build_classes(groups, S_cls, global);
     use_graph_replay_ = false; // slot ids depend on this step's router output: every step runs on the immediate list
-    if (!l0_.init_copy_engine()) {
+    if (!l0_.init_copy_engine(2 * MoeResidency::kMaxWaves)) {
         std::fprintf(stderr, "[moe-cache] no copy-only engine on this device: expert uploads run on the compute list (no overlap)\n");
     }
 
@@ -3206,7 +3207,14 @@ void Qwen4Engine::moe_cache_begin_forward(const Q4LayerWeights& lw, int M) {
     moe_clock_ += (uint64_t)M;
 }
 
-void Qwen4Engine::moe_cache_issue_loads(MoeClass& mc, const std::vector<MoeLoad>& loads, bool via_bcs, bool prefill) {
+// Copy event slots: ev_load[w] = copy_event(w) is signalled by the last BCS copy of wave w; ev_done[w] =
+// copy_event(kMaxWaves + w) is signalled on the compute list once wave w's kernels finished. Decode uses ev_load(0).
+static ze_event_handle_t moe_ev_load(const L0Runtime& l0, int w) { return l0.copy_event((uint32_t)w); }
+static ze_event_handle_t moe_ev_done(const L0Runtime& l0, int w) { return l0.copy_event((uint32_t)(MoeResidency::kMaxWaves + w)); }
+
+// Queues the copies of `loads`. via_bcs: on the copy engine, the last copy signals `signal`. Otherwise on the compute list.
+void Qwen4Engine::moe_cache_issue_loads(MoeClass& mc, const std::vector<MoeLoad>& loads, bool via_bcs, bool prefill,
+                                        ze_event_handle_t signal) {
     if (loads.empty()) return;
     const int E = cfg_.num_experts;
     size_t n_copies = loads.size() * mc.tensors.size(), done = 0;
@@ -3217,7 +3225,7 @@ void Qwen4Engine::moe_cache_issue_loads(MoeClass& mc, const std::vector<MoeLoad>
             void* dst = static_cast<uint8_t*>(ct.dev) + (size_t)ld.slot * ct.per_expert;
             const void* src = moe_host_[mc.layers[local]][t] + (size_t)e * ct.per_expert;
             ++done;
-            if (via_bcs) l0_.h2d_bcs_async(dst, src, ct.per_expert, done == n_copies);
+            if (via_bcs) l0_.h2d_bcs(dst, src, ct.per_expert, done == n_copies ? signal : nullptr);
             else l0_.h2d(dst, src, ct.per_expert);
             moe_stats_.bytes_h2d += ct.per_expert;
             if (prefill) moe_stats_.bytes_h2d_pre += ct.per_expert;
@@ -3227,7 +3235,7 @@ void Qwen4Engine::moe_cache_issue_loads(MoeClass& mc, const std::vector<MoeLoad>
 
 void Qwen4Engine::moe_cache_wait_loads() {
     if (!moe_loads_pending_) return;
-    l0_.wait_bcs_on_ccs();
+    l0_.ccs_wait(moe_ev_load(l0_, 0));
     moe_loads_pending_ = false;
 }
 
@@ -3260,8 +3268,8 @@ void Qwen4Engine::moe_cache_route(const Q4LayerWeights& lw, int M) {
 
     if (!plan.loads.empty()) {
         const bool via_bcs = l0_.has_copy_engine();
-        if (via_bcs) l0_.bcs_begin();
-        moe_cache_issue_loads(mc, plan.loads, via_bcs);
+        if (via_bcs) l0_.event_host_reset(moe_ev_load(l0_, 0));   // the step was drained (l0_.sync above): nothing refers to it
+        moe_cache_issue_loads(mc, plan.loads, via_bcs, false, via_bcs ? moe_ev_load(l0_, 0) : nullptr);
         moe_loads_pending_ = via_bcs;
     }
     l0_.h2d(d_slot_ids_, h_slot_ids_, (size_t)P * sizeof(int));
@@ -3287,6 +3295,7 @@ void Qwen4Engine::moe_cache_prefill(const Q4LayerWeights& lw, void* x, int M, in
 
     l0_.d2h(h_topk_ids_, d_topk_ids_, (size_t)P * sizeof(int));
     l0_.sync();
+    if (l0_.has_copy_engine()) l0_.sync_bcs();   // both engines idle: the plan may reuse any slot, the events may be reset
     const auto t1 = clk::now();
 
     std::vector<int> cnt(E, 0);
@@ -3318,7 +3327,7 @@ void Qwen4Engine::moe_cache_prefill(const Q4LayerWeights& lw, void* x, int M, in
     for (size_t w = 0; w < plan.waves.size(); ++w) {
         auto& wv = moe_waves_[w];
         const auto& pw = plan.waves[w];
-        wv.rows0 = row; wv.tiles0 = ntiles; wv.loads = pw.loads;
+        wv.rows0 = row; wv.tiles0 = ntiles; wv.loads = pw.loads; wv.fence = pw.fence;
         for (size_t i = 0; i < pw.experts.size(); ++i) {
             const int e = pw.experts[i];
             row_of[e] = row;
@@ -3349,18 +3358,39 @@ void Qwen4Engine::moe_cache_prefill(const Q4LayerWeights& lw, void* x, int M, in
     char* const gu8 = static_cast<char*>(d_exp_gu_);
     ze_kernel_handle_t kmg = (eg.bits == 3) ? k_moe_w3a8_tile64_ : (use_t128 ? k_moe_w4a8_tile128_ : k_moe_w4a8_tile64_);
     ze_kernel_handle_t kmd = (ed.bits == 3) ? k_moe_w3a8_tile64_ : (use_t128 ? k_moe_w4a8_tile128_ : k_moe_w4a8_tile64_);
-    for (size_t w = 0; w < moe_waves_.size(); ++w) {
+    const int nw = (int)moe_waves_.size();
+    const bool via_bcs = l0_.has_copy_engine();
+    for (int w = 0; w < nw; ++w) {
         const auto& wv = moe_waves_[w];
-        moe_stats_.pre_waves++;
-        moe_cache_issue_loads(mc, wv.loads, false, true);
+        if (!wv.loads.empty() && wv.rows1 == wv.rows0) throw std::runtime_error("Fail-closed: MoE prefill wave loads experts no row uses");
+        if (wv.fence >= w) throw std::runtime_error("Fail-closed: MoE prefill wave fence is not before its wave");
+    }
+    if (via_bcs) {   // both engines were drained at the top of this call: no queued command refers to these events
+        for (int w = 0; w < nw; ++w) { l0_.event_host_reset(moe_ev_load(l0_, w)); l0_.event_host_reset(moe_ev_done(l0_, w)); }
+    }
+    // BCS(j): wave j's copies. WAR: the copy engine waits until wave `fence` (newest earlier wave that still reads a victim
+    // slot) has finished on the compute list. RAW: the last copy signals ev_load[j], which the compute list waits on.
+    auto stage = [&](int j) {
+        if (j >= nw || moe_waves_[j].loads.empty()) return;
+        const auto& wv = moe_waves_[j];
+        if (via_bcs && wv.fence >= 0) l0_.bcs_wait(moe_ev_done(l0_, wv.fence));
+        moe_cache_issue_loads(mc, wv.loads, via_bcs, true, via_bcs ? moe_ev_load(l0_, j) : nullptr);
+    };
+    auto gather = [&](int j) {   // reads activations only: safe before the wave's experts have landed
+        const auto& wv = moe_waves_[j];
         const int rows = wv.rows1 - wv.rows0;
-        const int nt = wv.tiles1 - wv.tiles0;
-        if (rows == 0 || nt == 0) continue;
-        void* tiles_w = static_cast<char*>(d_moe_tiles_) + (size_t)wv.tiles0 * 3 * sizeof(int);
-        void* nt_w    = static_cast<char*>(d_moe_ntiles_) + w * sizeof(int);
-        void* perm_w  = static_cast<char*>(d_moe_perm_) + (size_t)wv.rows0 * sizeof(int);
+        if (rows == 0) return;
+        void* perm_w = static_cast<char*>(d_moe_perm_) + (size_t)wv.rows0 * sizeof(int);
         l0_.launch(k_moe_gather_i8_, (uint32_t)rows, 1, 1, 128, 1, 1,
                    d_xi8_, d_sx_, perm_w, xi8 + (size_t)wv.rows0 * eg.K, sx8 + (size_t)wv.rows0 * sizeof(float), eg.K, top_k);
+    };
+    auto expert_gemms = [&](int j) {
+        const auto& wv = moe_waves_[j];
+        const int rows = wv.rows1 - wv.rows0;
+        const int nt = wv.tiles1 - wv.tiles0;
+        if (rows == 0 || nt == 0) return;
+        void* tiles_w = static_cast<char*>(d_moe_tiles_) + (size_t)wv.tiles0 * 3 * sizeof(int);
+        void* nt_w    = static_cast<char*>(d_moe_ntiles_) + (size_t)j * sizeof(int);
         l0_.launch(kmg, (uint32_t)(nt * ((eg.N + 127) / 128)), 1, 1, 128, 1, 1,
                    d_moe_xi8_, d_moe_sx_, eg.q_pack, eg.u_pack, eg.d_row, eg.bias_corr,
                    (void*)nullptr, tiles_w, nt_w, d_exp_gu_, P, eg.N, eg.K, eg.E);
@@ -3370,6 +3400,26 @@ void Qwen4Engine::moe_cache_prefill(const Q4LayerWeights& lw, void* x, int M, in
         l0_.launch(kmd, (uint32_t)(nt * ((ed.N + 127) / 128)), 1, 1, 128, 1, 1,
                    d_moe_xi8_, d_moe_sx_, ed.q_pack, ed.u_pack, ed.d_row, ed.bias_corr,
                    d_moe_perm_, tiles_w, nt_w, d_exp_out_, P, ed.N, ed.K, ed.E);
+    };
+    auto wave_done = [&](int j) {
+        if (via_bcs) l0_.ccs_barrier_signal(moe_ev_done(l0_, j));
+        if (moe_debug_) { l0_.sync(); l0_.sync_bcs(); }   // serialised control run: the result must not change
+    };
+    moe_stats_.pre_waves += (uint64_t)nw;
+    if (via_bcs) {
+        // Wave 0 (hits) needs no copy. The copy engine stays one wave ahead of the compute list.
+        stage(1);
+        gather(0); expert_gemms(0); wave_done(0);
+        for (int j = 1; j < nw; ++j) {
+            stage(j + 1);
+            gather(j);
+            if (!moe_waves_[j].loads.empty()) l0_.ccs_wait(moe_ev_load(l0_, j));
+            expert_gemms(j);
+            wave_done(j);
+        }
+    } else {
+        // No copy engine: the copies queue on the in-order compute list right before their wave.
+        for (int j = 0; j < nw; ++j) { stage(j); gather(j); expert_gemms(j); wave_done(j); }
     }
     const auto t3 = clk::now();
     moe_stats_.route_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();

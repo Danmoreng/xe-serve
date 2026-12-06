@@ -312,7 +312,7 @@ L0Runtime::~L0Runtime() {
     if (ts_pool_) zeEventPoolDestroy(ts_pool_);
     if (copy_cl_) zeCommandListHostSynchronize(copy_cl_, UINT64_MAX);
     if (copy_cl_) zeCommandListDestroy(copy_cl_);
-    if (bcs_ev_) zeEventDestroy(bcs_ev_);
+    for (auto ev : copy_events_) zeEventDestroy(ev);
     if (copy_pool_) zeEventPoolDestroy(copy_pool_);
     for (auto rc : recorded_cls_) zeCommandListDestroy(rc);
     if (queue_) zeCommandQueueDestroy(queue_);
@@ -511,8 +511,9 @@ void* L0Runtime::alloc_host(size_t bytes, size_t align) {
     return ptr;
 }
 
-bool L0Runtime::init_copy_engine() {
-    if (copy_cl_ != nullptr) return true;
+bool L0Runtime::init_copy_engine(uint32_t n_events) {
+    if (n_events == 0) throw std::runtime_error("init_copy_engine needs at least one event");
+    if (copy_cl_ != nullptr) return n_events <= copy_events_.size();
     if (copy_probed_) return false;
     copy_probed_ = true;
     uint32_t qg_cnt = 0;
@@ -534,36 +535,48 @@ bool L0Runtime::init_copy_engine() {
     ze_command_list_handle_t cl = nullptr;
     if (zeCommandListCreateImmediate(context_, device_, &qd, &cl) != ZE_RESULT_SUCCESS) return false;
     ze_event_pool_desc_t pd{}; pd.stype = ZE_STRUCTURE_TYPE_EVENT_POOL_DESC;
-    pd.flags = ZE_EVENT_POOL_FLAG_HOST_VISIBLE; pd.count = 1;
+    pd.flags = ZE_EVENT_POOL_FLAG_HOST_VISIBLE; pd.count = n_events;
     ze_event_pool_handle_t pool = nullptr;
     if (zeEventPoolCreate(context_, &pd, 1, &device_, &pool) != ZE_RESULT_SUCCESS) { zeCommandListDestroy(cl); return false; }
-    ze_event_desc_t ed{}; ed.stype = ZE_STRUCTURE_TYPE_EVENT_DESC;
-    ed.index = 0; ed.signal = ZE_EVENT_SCOPE_FLAG_HOST; ed.wait = ZE_EVENT_SCOPE_FLAG_HOST;
-    ze_event_handle_t ev = nullptr;
-    if (zeEventCreate(pool, &ed, &ev) != ZE_RESULT_SUCCESS) { zeEventPoolDestroy(pool); zeCommandListDestroy(cl); return false; }
-    copy_cl_ = cl; copy_pool_ = pool; bcs_ev_ = ev;
+    std::vector<ze_event_handle_t> evs;
+    for (uint32_t i = 0; i < n_events; ++i) {
+        ze_event_desc_t ed{}; ed.stype = ZE_STRUCTURE_TYPE_EVENT_DESC;
+        ed.index = i; ed.signal = ZE_EVENT_SCOPE_FLAG_HOST; ed.wait = ZE_EVENT_SCOPE_FLAG_HOST;
+        ze_event_handle_t ev = nullptr;
+        if (zeEventCreate(pool, &ed, &ev) != ZE_RESULT_SUCCESS) {
+            for (auto e : evs) zeEventDestroy(e);
+            zeEventPoolDestroy(pool); zeCommandListDestroy(cl);
+            return false;
+        }
+        evs.push_back(ev);
+    }
+    copy_cl_ = cl; copy_pool_ = pool; copy_events_ = std::move(evs);
     return true;
 }
 
-void L0Runtime::bcs_begin() {
-    if (!copy_cl_) return;
-    ze_check(zeEventHostReset(bcs_ev_), "zeEventHostReset(bcs)");
-    bcs_signaled_ = false;
+void L0Runtime::event_host_reset(ze_event_handle_t ev) {
+    ze_check(zeEventHostReset(ev), "zeEventHostReset");
 }
 
-void L0Runtime::h2d_bcs_async(void* dst_dev, const void* src_host, size_t bytes, bool last) {
-    if (bytes == 0) return;
-    if (!copy_cl_) throw std::runtime_error("h2d_bcs_async without a copy engine (call init_copy_engine first)");
-    ze_check(zeCommandListAppendMemoryCopy(copy_cl_, dst_dev, src_host, bytes, last ? bcs_ev_ : nullptr, 0, nullptr),
-             "h2d_bcs_async");
-    if (last) bcs_signaled_ = true;
+void L0Runtime::h2d_bcs(void* dst_dev, const void* src_host, size_t bytes, ze_event_handle_t signal_or_null) {
+    if (bytes == 0) throw std::runtime_error("h2d_bcs of zero bytes cannot signal its event");
+    if (!copy_cl_) throw std::runtime_error("h2d_bcs without a copy engine (call init_copy_engine first)");
+    ze_check(zeCommandListAppendMemoryCopy(copy_cl_, dst_dev, src_host, bytes, signal_or_null, 0, nullptr), "h2d_bcs");
 }
 
-void L0Runtime::wait_bcs_on_ccs() {
-    if (!copy_cl_ || !bcs_signaled_) return;
+void L0Runtime::bcs_wait(ze_event_handle_t ev) {
+    if (!copy_cl_) throw std::runtime_error("bcs_wait without a copy engine (call init_copy_engine first)");
+    ze_check(zeCommandListAppendWaitOnEvents(copy_cl_, 1, &ev), "bcs_wait");
+}
+
+void L0Runtime::ccs_wait(ze_event_handle_t ev) {
     drain_before_imm_append();
-    ze_check(zeCommandListAppendWaitOnEvents(active_cl_, 1, &bcs_ev_), "wait_bcs_on_ccs");
-    bcs_signaled_ = false;
+    ze_check(zeCommandListAppendWaitOnEvents(active_cl_, 1, &ev), "ccs_wait");
+}
+
+void L0Runtime::ccs_barrier_signal(ze_event_handle_t ev) {
+    drain_before_imm_append();
+    ze_check(zeCommandListAppendBarrier(active_cl_, ev, 0, nullptr), "ccs_barrier_signal");
 }
 
 void L0Runtime::sync_bcs() {
