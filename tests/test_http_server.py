@@ -166,7 +166,9 @@ def main():
         assert "\ufffd" not in reas2 and "\ufffd" not in cont2
         print(f"[PASS] SSE stream ({chunks} chunks, UTF-8 clean): content={cont2[:80]!r} usage={u2}")
         assert u2 is not None
-        assert_http_metrics(metrics_before, http_metrics(base), [r1["usage"], u2])
+        # Every completion served since metrics_before counts: the JSON request, the sampling-filter
+        # request above (its rejected variants return 400 before any token is processed) and the stream.
+        assert_http_metrics(metrics_before, http_metrics(base), [r1["usage"], out["usage"], u2])
         print("[PASS] Prometheus accounting for JSON and SSE")
 
         st, r3 = http_post_json(base, "/v1/chat/completions", p1)
