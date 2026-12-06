@@ -31,6 +31,9 @@ struct MoeCacheOptions {
 
 class L0Runtime {
 public:
+    using ZexImportExtPtrFn  = ze_result_t (*)(ze_driver_handle_t, void*, size_t);
+    using ZexReleaseExtPtrFn = ze_result_t (*)(ze_driver_handle_t, void*);
+
     ze_driver_handle_t driver_ = nullptr;
     ze_device_handle_t device_ = nullptr;
     ze_context_handle_t context_ = nullptr;
@@ -70,6 +73,10 @@ public:
     std::unordered_map<ze_kernel_handle_t, std::string> kernel_names_;
     std::vector<void*> device_allocs_;
     std::vector<void*> host_allocs_;
+    ZexImportExtPtrFn  zex_import_ext_ptr_  = nullptr;
+    ZexReleaseExtPtrFn zex_release_ext_ptr_ = nullptr;
+    bool               zex_import_probed_   = false;
+    std::vector<std::pair<void*, size_t>> imported_host_allocs_;
 
     // Zero-skew GPU kernel timestamp profiler (enabled via XE_SERVE_TS_PROFILE=1)
     bool ts_enabled_ = false;
@@ -114,6 +121,8 @@ public:
     void* alloc_device_peer(size_t bytes, size_t align = 64); // peer-written: UNCOMPRESSED unless XE_UNCOMPRESSED=none
     void* alloc_host(size_t bytes, size_t align = 64);
     void free_device(void* ptr, size_t bytes);   // returns a device allocation (and its bytes in alloc_device_bytes_) made by alloc_device*
+    void* alloc_imported_host(size_t bytes);
+    void  free_imported_host(void* ptr, size_t bytes = 0);
 
     // Dedicated copy engine (BCS, a copy-only queue group): an immediate list that runs host->device
     // copies beside the compute list (CCS). init_copy_engine() returns false when the device has no copy-only

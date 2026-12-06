@@ -133,6 +133,31 @@ static uint8_t* heap_alloc(size_t n) {
     return static_cast<uint8_t*>(p);
 }
 
+struct ImportedAllocMock {
+    int fail_call = 0;   // 1-based allocation call that returns nullptr; 0 = never fail
+    int calls = 0, alloc_count = 0, freed_count = 0;
+    bool bad_release = false;
+    std::vector<std::pair<uint8_t*, size_t>> live;
+
+    uint8_t* alloc(size_t n) {
+        ++calls;
+        if (fail_call == calls) return nullptr;
+        void* p = nullptr;
+        if (posix_memalign(&p, kMoeIoAlign, n) != 0 || p == nullptr) return nullptr;
+        std::memset(p, 0xA5, n);
+        ++alloc_count;
+        live.push_back({static_cast<uint8_t*>(p), n});
+        return static_cast<uint8_t*>(p);
+    }
+    void release(uint8_t* p, size_t n) {
+        auto it = std::find_if(live.begin(), live.end(), [p](const auto& b) { return b.first == p; });
+        if (it == live.end() || it->second != n) bad_release = true;
+        else live.erase(it);
+        ++freed_count;
+        std::free(p);
+    }
+};
+
 static bool o_direct_ok(const std::string& path) {
     const int fd = ::open(path.c_str(), O_RDONLY | O_DIRECT);
     if (fd < 0) return false;
@@ -441,6 +466,81 @@ static void test_bad_alloc_partial_admission_rollback(const std::string& dir) {
     std::puts("bad_alloc warm-admission rollback: first and second admission faults reset tier 2 totally");
 }
 
+
+static void test_imported_host_lifecycle(const std::string& dir) {
+    // Case 1: every tier-2 chunk and the ring import successfully; destruction releases exactly those allocations.
+    {
+        Shard sh = make_shard(dir, 2, 8, {4096, 8192}, 777, true);
+        ImportedAllocMock mock;
+        MoeTierStore::AllocHost ai = [&mock](size_t n) { return mock.alloc(n); };
+        MoeTierStore::FreeHost fi = [&mock](uint8_t* p, size_t n) { mock.release(p, n); };
+        const bool direct = o_direct_ok(sh.path);
+        {
+            MoeTierStore st(8, sh.cold, {sh.path}, 4, 4, heap_alloc,
+                            sh.bytes.data() + sh.cold[0][0].base_off, 2, nullptr, ai, fi);
+            CHECK(st.using_imported_host());
+            CHECK(mock.alloc_count == 2);   // one host-slot chunk plus the bounce ring
+            CHECK(st.mode() == (direct ? MoeIoMode::Direct : MoeIoMode::Buffered));
+            if (direct) CHECK(st.mode_note().find("zero-bounce") != std::string::npos);
+            const int ex[1] = {6};
+            std::vector<const uint8_t*> out((size_t)sh.T);
+            st.resolve_decode(1, ex, 1, out.data());
+            check_expert(sh, 1, ex[0], out.data());
+        }
+        CHECK(mock.freed_count == mock.alloc_count);
+        CHECK(mock.live.empty());
+        CHECK(!mock.bad_release);
+        std::remove(sh.path.c_str());
+    }
+
+    // Case 2: the second imported allocation fails; the first is released before the stock allocator fallback.
+    {
+        Shard sh = make_shard(dir, 2, 8, {4096, 8192}, 777, true);
+        ImportedAllocMock mock;
+        mock.fail_call = 2;
+        MoeTierStore::AllocHost ai = [&mock](size_t n) { return mock.alloc(n); };
+        MoeTierStore::FreeHost fi = [&mock](uint8_t* p, size_t n) { mock.release(p, n); };
+        {
+            MoeTierStore st(8, sh.cold, {sh.path}, 300, 4, heap_alloc,
+                            sh.bytes.data() + sh.cold[0][0].base_off, 2, nullptr, ai, fi);
+            CHECK(mock.calls == 2);
+            CHECK(mock.alloc_count == 1);
+            CHECK(mock.freed_count == 1);
+            CHECK(mock.live.empty());
+            CHECK(!st.using_imported_host());
+            const int ex[1] = {2};
+            std::vector<const uint8_t*> out((size_t)sh.T);
+            st.resolve_decode(1, ex, 1, out.data());
+            check_expert(sh, 1, ex[0], out.data());
+        }
+        CHECK(mock.freed_count == mock.alloc_count);
+        CHECK(!mock.bad_release);
+        std::remove(sh.path.c_str());
+    }
+
+    // Case 3: import is immediately unavailable; the stock allocation path still reads exact bytes.
+    {
+        Shard sh = make_shard(dir, 2, 8, {4096, 8192}, 777, true);
+        ImportedAllocMock mock;
+        mock.fail_call = 1;
+        MoeTierStore::AllocHost ai = [&mock](size_t n) { return mock.alloc(n); };
+        MoeTierStore::FreeHost fi = [&mock](uint8_t* p, size_t n) { mock.release(p, n); };
+        MoeTierStore st(8, sh.cold, {sh.path}, 4, 4, heap_alloc,
+                        sh.bytes.data() + sh.cold[0][0].base_off, 2, nullptr, ai, fi);
+        CHECK(mock.calls == 1);
+        CHECK(mock.alloc_count == 0);
+        CHECK(mock.freed_count == 0);
+        CHECK(!st.using_imported_host());
+        const int ex[1] = {7};
+        std::vector<const uint8_t*> out((size_t)sh.T);
+        st.resolve_decode(1, ex, 1, out.data());
+        check_expert(sh, 1, ex[0], out.data());
+        CHECK(!mock.bad_release);
+        std::remove(sh.path.c_str());
+    }
+    std::puts("imported host lifecycle: success, partial-failure fallback, and unavailable fallback all pass");
+}
+
 int main() {
     const char* d = std::getenv("XE_TIER_TEST_DIR");
     const std::string dir = d && *d ? d : ".";
@@ -456,6 +556,7 @@ int main() {
     test_fault_injection_rollback(dir);
     test_prefill_warm_fill(dir);
     test_bad_alloc_partial_admission_rollback(dir);
+    test_imported_host_lifecycle(dir);
     std::puts("MOE-TIERS-PASS");
     return 0;
 }

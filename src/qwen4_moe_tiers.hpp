@@ -227,13 +227,16 @@ struct MoeTierStats {
 class MoeTierStore {
 public:
     using AllocHost = std::function<uint8_t*(size_t bytes)>;   // pinned host allocation, 4 KiB aligned, lives for the process
+    using FreeHost = std::function<void(uint8_t* ptr, size_t bytes)>;
 
     // cold[l][t]: checkpoint rows of model layer l. probe_expect: the mapped bytes of expert 0 of cold[0][0] (content check
     // for the I/O probe). force_mode: "direct"|"bounce"|"buffered" skips the probe (tests, debugging); null/empty = probe.
     MoeTierStore(int E, std::vector<std::vector<MoeColdRow>> cold, const std::vector<std::string>& shard_paths,
                  int host_slots, int ring_slots, const AllocHost& alloc, const uint8_t* probe_expect,
-                 int threads = 8, const char* force_mode = nullptr)
-        : E_(E), cold_(std::move(cold)), host_(E * (int)cold_.size(), host_slots), ring_slots_(ring_slots), pool_(threads) {
+                 int threads = 8, const char* force_mode = nullptr,
+                 const AllocHost& alloc_imported = nullptr, const FreeHost& free_imported = nullptr)
+        : E_(E), cold_(std::move(cold)), host_(E * (int)cold_.size(), host_slots), ring_slots_(ring_slots), pool_(threads),
+          free_imported_(free_imported) {
         try {
         if (E_ <= 0 || cold_.empty() || ring_slots_ < 2 || ring_slots_ % 2 != 0) throw std::invalid_argument("MoeTierStore: bad geometry");
         size_t max_slot = 0;
@@ -258,11 +261,49 @@ public:
         }
         for (const auto& l : cold_) for (const auto& row : l) if (row.file_idx >= fd_buf_.size()) throw std::invalid_argument("MoeTierStore: row names an unknown shard");
         // Host slots in chunks of 256 slots, then the bounce ring (two halves of ring_slots / 2).
-        for (int done = 0; done < host_slots; done += kChunk) {
-            const int n = std::min(kChunk, host_slots - done);
-            chunks_.push_back(alloc((size_t)n * slot_bytes_));
+        // Imported host memory is all-or-nothing: a partial import falls back to the stock pinned-host path.
+        if (alloc_imported) {
+            bool imported_failed = false;
+            for (int done = 0; done < host_slots; done += kChunk) {
+                const int n = std::min(kChunk, host_slots - done);
+                const size_t sz = (size_t)n * slot_bytes_;
+                uint8_t* p = alloc_imported(sz);
+                if (p == nullptr) { imported_failed = true; break; }
+                try { imported_bufs_.push_back({p, sz}); } catch (...) {
+                    if (free_imported_) free_imported_(p, sz);
+                    throw;
+                }
+                chunks_.push_back(p);
+            }
+            if (!imported_failed) {
+                const size_t sz = (size_t)ring_slots_ * slot_bytes_;
+                uint8_t* p = alloc_imported(sz);
+                if (p == nullptr) {
+                    imported_failed = true;
+                } else {
+                    try { imported_bufs_.push_back({p, sz}); } catch (...) {
+                        if (free_imported_) free_imported_(p, sz);
+                        throw;
+                    }
+                    ring_ = p;
+                }
+            }
+            if (imported_failed) {
+                for (const auto& b : imported_bufs_) if (free_imported_) free_imported_(b.first, b.second);
+                imported_bufs_.clear();
+                chunks_.clear();
+                ring_ = nullptr;
+            } else {
+                using_imported_host_ = true;
+            }
         }
-        ring_ = alloc((size_t)ring_slots_ * slot_bytes_);
+        if (!using_imported_host_) {
+            for (int done = 0; done < host_slots; done += kChunk) {
+                const int n = std::min(kChunk, host_slots - done);
+                chunks_.push_back(alloc((size_t)n * slot_bytes_));
+            }
+            ring_ = alloc((size_t)ring_slots_ * slot_bytes_);
+        }
         // Pre-fault pinned host buffers once at load time so first-touch page pinning never stalls prefill or decode.
         {
             std::vector<std::pair<uint8_t*, size_t>> bufs;
@@ -290,18 +331,30 @@ public:
         }
         choose_mode(aligned_rows, probe_expect, force_mode);
         } catch (...) {
+            for (const auto& b : imported_bufs_) {
+                try { if (free_imported_) free_imported_(b.first, b.second); } catch (...) {}
+            }
+            imported_bufs_.clear();
             for (int fd : fd_buf_) ::close(fd);
             for (int fd : fd_dir_) if (fd >= 0) ::close(fd);
             throw;
         }
     }
-    ~MoeTierStore() { for (int fd : fd_buf_) ::close(fd); for (int fd : fd_dir_) if (fd >= 0) ::close(fd); }
+    ~MoeTierStore() {
+        for (const auto& b : imported_bufs_) {
+            try { if (free_imported_) free_imported_(b.first, b.second); } catch (...) {}
+        }
+        imported_bufs_.clear();
+        for (int fd : fd_buf_) ::close(fd);
+        for (int fd : fd_dir_) if (fd >= 0) ::close(fd);
+    }
     MoeTierStore(const MoeTierStore&) = delete;
     MoeTierStore& operator=(const MoeTierStore&) = delete;
 
     MoeIoMode mode() const { return mode_; }
     const std::string& mode_note() const { return note_; }
     size_t slot_bytes() const { return slot_bytes_; }
+    bool using_imported_host() const { return using_imported_host_; }
     int host_slots() const { return host_.slots(); }
     int tensors(int layer) const { return (int)cold_.at(layer).size(); }
     const MoeHostTier& host() const { return host_; }
@@ -396,6 +449,9 @@ private:
     MoePreadPool pool_;
     size_t slot_bytes_ = 0;
     std::vector<int> fd_buf_, fd_dir_;
+    FreeHost free_imported_;
+    std::vector<std::pair<uint8_t*, size_t>> imported_bufs_;
+    bool using_imported_host_ = false;
     std::vector<uint8_t*> chunks_;
     uint8_t* ring_ = nullptr;
     MoeIoMode mode_ = MoeIoMode::Buffered;
@@ -454,7 +510,8 @@ private:
         const ssize_t n = ::pread(fd_dir_[row.file_idx], scratch, len, (off_t)(off - skew));
         if (n >= (ssize_t)(skew + row.per_expert)) {
             if (expect && std::memcmp(scratch + skew, expect, row.per_expert) != 0) throw std::runtime_error("Fail-closed: O_DIRECT probe read different bytes than the mapped file");
-            mode_ = MoeIoMode::Direct; note_ = "O_DIRECT into pinned memory";
+            mode_ = MoeIoMode::Direct;
+            note_ = using_imported_host_ ? "O_DIRECT into imported host memory (zero-bounce)" : "O_DIRECT into pinned memory";
             return;
         }
         const int err = n < 0 ? errno : 0;

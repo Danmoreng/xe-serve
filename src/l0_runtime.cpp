@@ -321,6 +321,17 @@ L0Runtime::~L0Runtime() {
     for (auto m : modules_) zeModuleDestroy(m);
     for (auto p : device_allocs_) zeMemFree(context_, p);
     for (auto p : host_allocs_) zeMemFree(context_, p);
+    for (const auto& ip : imported_host_allocs_) {
+        if (zex_release_ext_ptr_ && driver_) {
+            ze_result_t r = zex_release_ext_ptr_(driver_, ip.first);
+            if (r != ZE_RESULT_SUCCESS) {
+                std::fprintf(stderr, "[L0] warning: zexDriverReleaseImportedPointer failed (0x%x)\n", (unsigned)r);
+                continue;
+            }
+        }
+        std::free(ip.first);
+    }
+    imported_host_allocs_.clear();
     if (owns_context_ && context_) zeContextDestroy(context_);
 }
 
@@ -522,6 +533,52 @@ void* L0Runtime::alloc_host(size_t bytes, size_t align) {
     ze_check(zeMemAllocHost(context_, &hdesc, bytes, align, &ptr), "zeMemAllocHost");
     host_allocs_.push_back(ptr);
     return ptr;
+}
+
+void* L0Runtime::alloc_imported_host(size_t bytes) {
+    if (!zex_import_probed_) {
+        zex_import_probed_ = true;
+        ZexImportExtPtrFn imp = nullptr;
+        ZexReleaseExtPtrFn rel = nullptr;
+        const ze_result_t ri = zeDriverGetExtensionFunctionAddress(driver_, "zexDriverImportExternalPointer", reinterpret_cast<void**>(&imp));
+        const ze_result_t rr = zeDriverGetExtensionFunctionAddress(driver_, "zexDriverReleaseImportedPointer", reinterpret_cast<void**>(&rel));
+        if (ri == ZE_RESULT_SUCCESS && rr == ZE_RESULT_SUCCESS && imp != nullptr && rel != nullptr) {
+            zex_import_ext_ptr_ = imp;
+            zex_release_ext_ptr_ = rel;
+        }
+    }
+    if (!zex_import_ext_ptr_ || !zex_release_ext_ptr_) return nullptr;
+
+    const size_t alloc_bytes = ((bytes == 0 ? 4096u : bytes) + 4095u) & ~size_t(4095u);
+    void* ptr = nullptr;
+    if (::posix_memalign(&ptr, 4096, alloc_bytes) != 0 || ptr == nullptr) return nullptr;
+    uint8_t* p = static_cast<uint8_t*>(ptr);
+    for (size_t off = 0; off < alloc_bytes; off += 4096) p[off] = 0;
+    const ze_result_t r = zex_import_ext_ptr_(driver_, ptr, alloc_bytes);
+    if (r != ZE_RESULT_SUCCESS) {
+        std::free(ptr);
+        return nullptr;
+    }
+    try { imported_host_allocs_.push_back({ptr, alloc_bytes}); } catch (...) {
+        zex_release_ext_ptr_(driver_, ptr);
+        std::free(ptr);
+        throw;
+    }
+    return ptr;
+}
+
+void L0Runtime::free_imported_host(void* ptr, size_t bytes) {
+    (void)bytes;
+    if (ptr == nullptr) return;
+    auto it = std::find_if(imported_host_allocs_.begin(), imported_host_allocs_.end(),
+                           [ptr](const auto& ip) { return ip.first == ptr; });
+    if (it == imported_host_allocs_.end()) throw std::runtime_error("free_imported_host: pointer was not allocated by alloc_imported_host");
+    sync();
+    if (copy_cl_) sync_bcs();
+    if (queue_) sync_queue();
+    ze_check(zex_release_ext_ptr_(driver_, ptr), "zexDriverReleaseImportedPointer");
+    imported_host_allocs_.erase(it);
+    std::free(ptr);
 }
 
 bool L0Runtime::init_copy_engine(uint32_t n_events) {

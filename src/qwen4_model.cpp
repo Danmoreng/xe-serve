@@ -3278,10 +3278,19 @@ void Qwen4Engine::init_moe_cache() {
             }
         std::vector<std::string> shards;
         for (size_t i = 0; i < st.num_files(); ++i) shards.push_back(st.file_path((uint32_t)i));
+        const char* no_zex_env = std::getenv("XE_MOE_NO_ZEX_IMPORT");
+        const bool use_zex_import = !(no_zex_env != nullptr && std::string(no_zex_env) == "1");
+        MoeTierStore::AllocHost alloc_imported;
+        MoeTierStore::FreeHost free_imported;
+        if (use_zex_import) {
+            alloc_imported = [this](size_t n) { return static_cast<uint8_t*>(l0_.alloc_imported_host(n)); };
+            free_imported = [this](uint8_t* p, size_t n) { l0_.free_imported_host(p, n); };
+        }
         moe_tier_ = std::make_unique<MoeTierStore>(
             E, std::move(cold), shards, host_slots, ring_slots,
             [this](size_t n) { return static_cast<uint8_t*>(l0_.alloc_host(n, 4096)); },
-            st.get(plan[0][0].name).data, 8, std::getenv("XE_MOE_IO_MODE"));
+            st.get(plan[0][0].name).data, 8, std::getenv("XE_MOE_IO_MODE"),
+            alloc_imported, free_imported);
         moe_pinned_bytes_ += (uint64_t)(host_slots + ring_slots) * slot_bytes;
     }
     moe_global_ = global;
