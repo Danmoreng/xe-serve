@@ -50,6 +50,7 @@ public:
     std::string arch_tag_; // "bmg_g21" (B50/B60/B580), "bmg_g31" (B65/B70), or "" (SPIR-V JIT)
     bool force_spirv_ = false;
     bool dma_fault_poisoned_ = false;
+    bool try_drain_for_teardown() noexcept;
     mutable bool spirv_notified_ = false;
     uint64_t total_vram_bytes_ = 0;
     bool vram_capped_ = false;

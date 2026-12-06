@@ -304,12 +304,18 @@ L0Runtime::L0Runtime(int device_idx, ze_context_handle_t shared_ctx) {
     }
 }
 
-L0Runtime::~L0Runtime() {
-    bool drained = !dma_fault_poisoned_;
+bool L0Runtime::try_drain_for_teardown() noexcept {
+    if (dma_fault_poisoned_) return false;
+    bool drained = true;
     if (cmdlist_ && zeCommandListHostSynchronize(cmdlist_, UINT64_MAX) != ZE_RESULT_SUCCESS) drained = false;
     if (queue_ && zeCommandQueueSynchronize(queue_, UINT64_MAX) != ZE_RESULT_SUCCESS) drained = false;
     if (copy_cl_ && zeCommandListHostSynchronize(copy_cl_, UINT64_MAX) != ZE_RESULT_SUCCESS) drained = false;
-    if (!drained) {
+    if (!drained) dma_fault_poisoned_ = true;
+    return drained;
+}
+
+L0Runtime::~L0Runtime() {
+    if (!try_drain_for_teardown()) {
         std::fprintf(stderr, "[L0] warning: skipping destruction of unconfirmed GPU command lists and buffers after DMA drain fault\n");
         return;
     }

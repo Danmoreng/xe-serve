@@ -659,6 +659,15 @@ public:
     ze_command_list_handle_t graph_mtp0_[9][6] = {};
     bool imm_dirty_ = false;
     bool fatal_dma_fault_ = false;
+    void poison_for_teardown() noexcept {
+        fatal_dma_fault_ = true;
+        l0_.dma_fault_poisoned_ = true;
+        if (moe_tier_) (void)moe_tier_.release();
+        if (logits_d2h_stage_) {
+            (void)logits_d2h_stage_.release();
+            logits_d2h_stage_cap_ = 0;
+        }
+    }
     std::unique_ptr<float[]> logits_d2h_stage_;
     size_t logits_d2h_stage_cap_ = 0;
     float* ensure_logits_d2h_stage(size_t n) {

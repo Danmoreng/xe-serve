@@ -5923,6 +5923,22 @@ Qwen4TPGroup::Qwen4TPGroup(const std::vector<int>& device_indices,
 }
 
 Qwen4TPGroup::~Qwen4TPGroup() {
+    // Group teardown decision: confirm EVERY rank drained before destroying ANY peer-visible allocation or shared context.
+    bool all_drained = true;
+    for (auto& rk : ranks_) {
+        if (rk && rk->fatal_dma_fault_) all_drained = false;
+    }
+    for (auto& rt : l0s_) {
+        if (rt && !rt->try_drain_for_teardown()) all_drained = false;
+    }
+    if (!all_drained) {
+        for (auto& rk : ranks_) {
+            if (rk) rk->poison_for_teardown();
+        }
+        for (auto& rt : l0s_) {
+            if (rt) rt->dma_fault_poisoned_ = true;
+        }
+    }
     ranks_.clear();
     for (int r = (int)l0s_.size() - 1; r >= 0; --r) {
         l0s_[r].reset();
