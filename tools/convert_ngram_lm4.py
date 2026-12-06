@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 import numpy as np
 
-# Exact 16-centroid Lloyd-Max codebook (Opus 5.5 held-out measurement, 20.12 dB SQNR)
+# Exact 16-centroid Lloyd-Max codebook (held-out PLE measurement, 20.12 dB SQNR)
 LM4_CENTROIDS = np.array([
     -0.66562, -0.49589, -0.38245, -0.29305, -0.21850, -0.15233, -0.09076, -0.03113,
      0.02766,  0.08718,  0.14870,  0.21456,  0.28931,  0.37771,  0.48943,  0.65762,
