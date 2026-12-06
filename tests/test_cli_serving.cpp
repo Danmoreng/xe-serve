@@ -42,6 +42,18 @@ int main() {
             std::vector<std::string>{"exe", "--vram-cap", "9.5", "--moe-cache-slots", "128"}));
     assert((merge({"exe", "--moe-cache-slots", "off", "--prompt", "hi"}) ==
             std::vector<std::string>{"exe", "--moe-cache-slots", "off", "--prompt", "hi"}));
+    // --pp takes an integer or the word auto; --devices takes csv or all.
+    std::ofstream(config) << R"({"pp":2,"devices":"0,1"})";
+    assert((merge({"exe", "--config", config}) == std::vector<std::string>{"exe", "--devices", "0,1", "--pp", "2"}));
+    std::ofstream(config) << R"({"pp":"auto","devices":"all"})";
+    assert((merge({"exe", "--config", config}) == std::vector<std::string>{"exe", "--devices", "all", "--pp", "auto"}));
+    assert((merge({"exe", "--config", config, "--pp", "3"}) == std::vector<std::string>{"exe", "--devices", "all", "--pp", "3"}));
+    std::ofstream(config) << R"({"pp":"fast"})";
+    {
+        bool rejected = false;
+        try { merge({"exe", "--config", config}); } catch (const std::invalid_argument&) { rejected = true; }
+        assert(rejected);
+    }
     std::ofstream(config) << R"({"kv_quant":"int8"})";
     assert((merge({"exe", "--config", config}) ==
             std::vector<std::string>{"exe", "--kv-quant", "int8"}));

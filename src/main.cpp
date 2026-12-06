@@ -3224,7 +3224,7 @@ static void print_usage() {
         "           [--loop [DIR] [--loop-depth 2|3]] (experimental third-party Looped-Qwen4 add-on: layers 12-27 run 2-3x/tok;\n"
         "                                             T=3 ~half tok/s & +16.5 KiB VRAM/tok; install: xe-serve addon install loop)\n"
         "           [--vision <file_or_dir> | --no-vision] [--image <path>] (Native Qwen4 Vision)\n"
-        "           [--kernels <dir>] [--device 0] [--pp N [--pp-split a[,b..]] [--devices csv]] [--max-seq 32768] [--kv-dtype bf16|bf16-shared|int8-shared]\n"
+        "           [--kernels <dir>] [--device 0] [--pp N|auto [--pp-split a[,b..]] [--devices csv|all]] [--max-seq 32768] [--kv-dtype bf16|bf16-shared|int8-shared]\n"
         "           [--kv-quant bf16|int8] (Qwen4 MoE full-attention KV cache; default bf16)\n"
         "           [--dflash2 <drafter_dir> [--dflash2-lmhead <c_int4.safetensors>] [--draft-k 1..7]]\n"
         "           [--dflash [qwen4_drafter_dir] [--dflash-k 1..7] [--dflash-vocab-map <ids.i32>]] (alias --dflash-model; Qwen4 MoE only)\n"
@@ -3248,12 +3248,18 @@ static void print_usage() {
         "                                the full set when MemAvailable covers it plus 4 GiB, else all the RAM that is free. A value below the\n"
         "                                routed size caps tier 2; the rest is read from the checkpoint on a miss (O_DIRECT where the disk allows it;\n"
         "                                bit-exact). Needs room for 320 experts. Env: XE_MOE_HOST_GB.\n"
-        "  --pp N                        Qwen4 MoE only: pipeline parallelism, N stages on N GPUs (--devices csv, default 0..N-1). Stage s runs a\n"
+        "  --pp N|auto                   Qwen4 MoE only: pipeline parallelism, N stages on N GPUs (--devices csv|all, default 0..N-1). Stage s runs a\n"
         "                                layer range and passes the 4H hyper-connection state to stage s+1 (P2P copy, pinned-host fallback). Gives\n"
         "                                capacity, not speed: stages run one after another. Output is bit-identical to --pp 1. Works with resident\n"
         "                                weights, --moe-cache-slots (per stage), --kv-quant int8, the prefix cache and --max-concurrent. Rejects --tp > 1,\n"
         "                                --loop, --dflash and --mtp-k > 0. Default split balances resident bytes (non-expert bytes with the cache on).\n"
-        "  --pp-split a[,b..]            First layer of stages 1..N-1 (N-1 increasing indices) instead of the balanced split.\n\n"
+        "  --pp-split a[,b..]            First layer of stages 1..N-1 (N-1 increasing indices) instead of the balanced split.\n"
+        "  --pp auto                     Zero-config topology for Qwen4 MoE, picked from each GPU's real VRAM (the candidates are --devices, default\n"
+        "                                all visible GPUs): pp 1 when the model fits one GPU; else the fewest GPUs that hold it resident, split in\n"
+        "                                proportion to usable VRAM (a 30.3 GiB and a 22.5 GiB card get 57 : 43); else every candidate GPU runs a\n"
+        "                                stage and --moe-cache-slots auto turns on (--moe-cache-slots off forbids that and fails closed). An explicit\n"
+        "                                --moe-cache-slots keeps your setting. Prints one 'topology' line. Ignores --device. Rejects --pp-split, --tp > 1, --loop.\n"
+        "  --devices csv|all             GPUs for --tp / --pp. all = every visible GPU (0..n-1). `--devices all` alone means --pp auto.\n\n"
         "Supported models (fail-closed DNR-014):\n"
         "  - Qwen3.5 / Qwen3.8 Hybrid (XeBit4, XeBit3.6m, XeBit3) + optional --dflash2\n"
         "  - Inkling-2-Mini (native NVFP4 / MXFP8) + built-in --dspark 1..7\n"
@@ -3322,6 +3328,8 @@ static int run_main(int argc, char** original_argv) {
     int device_idx = 0;
     int tp_size = 1;
     int pp_size = 1;            // --pp N: pipeline stages, one per GPU
+    bool pp_set = false;        // --pp was given
+    bool pp_auto = false;       // --pp auto (or --devices all without --pp/--tp): the planner picks pp, the split and the expert cache
     std::string pp_split_arg;   // --pp-split a[,b..]: first layer of stages 1..pp-1; empty = balance resident bytes
     int max_concurrent = 1;
     int decode_steps_per_prefill = 1;
@@ -3405,7 +3413,11 @@ static int run_main(int argc, char** original_argv) {
         else if (a == "--kernels") { kernel_dir = next_val(a, i); explicit_kernels = true; }
         else if (a == "--device") device_idx = parse_int(a, next_val(a, i));
         else if (a == "--tp") tp_size = parse_int(a, next_val(a, i));
-        else if (a == "--pp") pp_size = parse_int(a, next_val(a, i));
+        else if (a == "--pp") {
+            const std::string v = next_val(a, i);
+            if (v == "auto") { pp_auto = true; pp_set = true; }
+            else { pp_size = parse_int(a, v); pp_auto = false; pp_set = true; }
+        }
         else if (a == "--pp-split") pp_split_arg = next_val(a, i);
         else if (a == "--devices") devices_csv = next_val(a, i);
         else if (a == "--max-concurrent") max_concurrent = parse_int(a, next_val(a, i));
@@ -3596,6 +3608,10 @@ static int run_main(int argc, char** original_argv) {
         if (moe_cache.enabled && tp_size > 1) {
             throw std::runtime_error("--moe-cache-slots supports --tp 1 only: the cache plans expert residency per card");
         }
+        if (devices_csv == "all" && !pp_set && tp_size == 1) pp_auto = true;   // `--devices all` alone: use every GPU the model needs
+        if (pp_auto && tp_size > 1) throw std::runtime_error("--pp auto cannot combine with --tp > 1: a pipeline stage is one GPU");
+        if (pp_auto && want_loop) throw std::runtime_error("--pp auto cannot combine with --loop: the loop adapter needs one engine (use --pp 1)");
+        if (pp_auto && !pp_split_arg.empty()) throw std::runtime_error("--pp-split needs --pp N with N >= 2 (--pp auto computes the split)");
         if (pp_size < 1 || pp_size > 8) throw std::runtime_error("--pp must be in 1..8 (got " + std::to_string(pp_size) + ")");
         if (pp_size > 1 && tp_size > 1) throw std::runtime_error("--pp > 1 cannot combine with --tp > 1: a pipeline stage is one GPU");
         if (pp_size > 1 && want_loop) throw std::runtime_error("--pp > 1 cannot combine with --loop: the loop adapter re-runs layers across the whole stack");
@@ -4015,6 +4031,72 @@ static int run_main(int argc, char** original_argv) {
         return rc;
     };
 
+    auto split_csv = [](const std::string& csv, const char* what) {
+        std::vector<int> out;
+        size_t p = 0;
+        while (p < csv.size()) {
+            size_t c = csv.find(',', p);
+            const std::string tok_s = (c == std::string::npos) ? csv.substr(p) : csv.substr(p, c - p);
+            try { out.push_back(std::stoi(tok_s)); } catch (...) { throw std::runtime_error(std::string(what) + " expects comma-separated integers (got '" + csv + "')"); }
+            if (c == std::string::npos) break;
+            p = c + 1;
+        }
+        return out;
+    };
+    auto join_csv = [](const std::vector<int>& v) {
+        std::string out;
+        for (size_t i = 0; i < v.size(); ++i) out += (i ? "," : "") + std::to_string(v[i]);
+        return out;
+    };
+    // --devices all expands to every visible GPU; --pp auto asks the planner (src/qwen4_pp_split.hpp) for the topology.
+    if (devices_csv == "all" || pp_auto) {
+        std::vector<xe2::L0Runtime::GpuDeviceInfo> visible = xe2::L0Runtime::probe_devices();
+        if (visible.empty()) throw std::runtime_error("--devices all / --pp auto found no Level Zero GPU (check /dev/dri/renderD* permissions)");
+        if (const char* cap_env = std::getenv("XE_VRAM_CAP_GIB")) {   // same simulated cap L0Runtime applies per device
+            const double cap_gib = std::atof(cap_env);
+            if (cap_gib > 0.0)
+                for (auto& d : visible) d.vram_bytes = std::min<uint64_t>(d.vram_bytes ? d.vram_bytes : UINT64_MAX, (uint64_t)(cap_gib * 1073741824.0));
+        }
+        std::vector<int> pool;
+        if (devices_csv.empty() || devices_csv == "all") for (int r = 0; r < (int)visible.size(); ++r) pool.push_back(r);
+        else pool = split_csv(devices_csv, "--devices");
+        for (int d : pool)
+            if (d < 0 || d >= (int)visible.size())
+                throw std::runtime_error("--devices lists GPU " + std::to_string(d) + " but only " + std::to_string((int)visible.size()) + " are visible (0.." + std::to_string((int)visible.size() - 1) + ")");
+        if (devices_csv == "all") devices_csv = join_csv(pool);
+        if (pp_auto && !qwen4_moe_type) {
+            std::fprintf(stderr, "[xe-serve] --pp auto: model_type=%s runs on one GPU (pipeline stages are Qwen4 MoE only)\n", model_type.c_str());
+            pp_auto = false;
+            pp_size = 1;
+        } else if (pp_auto) {
+            std::vector<xe2::PPDevice> cand;
+            for (int d : pool) cand.push_back({d, visible[(size_t)d].vram_bytes});
+            const xe2::PPCacheMode mode = (moe_cache_arg == "off" || moe_cache_arg == "0") ? xe2::PPCacheMode::Off
+                                          : (moe_cache.enabled ? xe2::PPCacheMode::On : xe2::PPCacheMode::Auto);
+            const xe2::PPCensus census = xe2::qwen4_pp_census(model_dir);
+            const xe2::PPPlan plan = xe2::pp_auto_plan(census, cand, mode);
+            pp_size = plan.pp();
+            if (plan.moe_cache) moe_cache.enabled = true;   // slots stay auto (0) and --moe-host-gb stays auto unless the user set them
+            if (pp_size == 1) device_idx = plan.devices[0];
+            else {
+                devices_csv = join_csv(plan.devices);
+                pp_split_arg = join_csv(std::vector<int>(plan.bounds.begin() + 1, plan.bounds.end() - 1));
+            }
+            auto g = [](uint64_t b) { char t[32]; std::snprintf(t, sizeof(t), "%.1f", (double)b / 1073741824.0); return std::string(t); };
+            std::string gpus, stages;
+            for (size_t i = 0; i < pool.size(); ++i)
+                gpus += (i ? ", " : "") + std::to_string(pool[i]) + ":" + g(visible[(size_t)pool[i]].vram_bytes) + " GiB " + visible[(size_t)pool[i]].arch_tag;
+            for (int k = 0; k < plan.pp(); ++k)
+                stages += (k ? " + " : "") + std::string("gpu") + std::to_string(plan.devices[(size_t)k]) + " layers [" + std::to_string(plan.bounds[(size_t)k]) + "," +
+                          std::to_string(plan.bounds[(size_t)k + 1]) + ") " + g(plan.stage_bytes[(size_t)k]) + "/" + g(plan.stage_usable[(size_t)k]) + " GiB";
+            const char* experts = plan.moe_cache ? (mode == xe2::PPCacheMode::On ? "experts: cached per --moe-cache-slots"
+                                                                                 : "experts: streamed from host RAM (--moe-cache-slots auto, --moe-host-gb auto)")
+                                                 : "experts: resident in VRAM";
+            std::fprintf(stderr, "[xe-serve] topology (--pp auto): %zu GPU%s [%s] -> pp=%d | %s | %s\n", pool.size(), pool.size() == 1 ? "" : "s",
+                         gpus.c_str(), pp_size, stages.c_str(), experts);
+        }
+    }
+
     if (tp_size > 1) {
         if (model_type != "qwen4_moe") {
             std::fprintf(stderr, "Error: --tp > 1 is currently supported on qwen4_moe (got %s)\n", model_type.c_str());
@@ -4057,18 +4139,6 @@ static int run_main(int argc, char** original_argv) {
         if (!dflash_dir.empty()) throw std::runtime_error("--pp > 1 cannot combine with --dflash: speculative verify needs one engine");
         if (mtp_k > 0) throw std::runtime_error("--pp > 1 cannot combine with --mtp-k > 0: the MTP head needs the embedding and the last hidden state on one GPU");
         std::vector<int> dev_list;
-        auto split_csv = [](const std::string& csv, const char* what) {
-            std::vector<int> out;
-            size_t p = 0;
-            while (p < csv.size()) {
-                size_t c = csv.find(',', p);
-                const std::string tok_s = (c == std::string::npos) ? csv.substr(p) : csv.substr(p, c - p);
-                try { out.push_back(std::stoi(tok_s)); } catch (...) { throw std::runtime_error(std::string(what) + " expects comma-separated integers (got '" + csv + "')"); }
-                if (c == std::string::npos) break;
-                p = c + 1;
-            }
-            return out;
-        };
         if (!devices_csv.empty()) dev_list = split_csv(devices_csv, "--devices");
         else for (int r = 0; r < pp_size; ++r) dev_list.push_back(r);
         if ((int)dev_list.size() != pp_size) throw std::runtime_error("--devices count must match --pp " + std::to_string(pp_size));

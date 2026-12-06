@@ -6813,6 +6813,29 @@ void Qwen4TPGroup::forward_slots_batch(const int* slot_ids, const int* tok_ids, 
     }
 }
 
+PPCensus qwen4_pp_census(const std::string& model_dir) {
+    PPCensus c;
+    SafetensorsStore store;
+    store.open_dir(model_dir);
+    const std::string lp = "model.language_model.layers.";
+    int L = 0;
+    for (const auto& kv : store.tensors()) {
+        if (kv.first.compare(0, lp.size(), lp) != 0) continue;
+        L = std::max(L, std::atoi(kv.first.c_str() + lp.size()) + 1);
+    }
+    c.layer_bytes.assign((size_t)L, 0);
+    c.expert_bytes.assign((size_t)L, 0);
+    for (const auto& kv : store.tensors()) {
+        if (kv.first.compare(0, lp.size(), lp) != 0) continue;
+        const int l = std::atoi(kv.first.c_str() + lp.size());
+        c.layer_bytes[(size_t)l] += kv.second.nbytes;
+        if (kv.first.find(".mlp.experts.") != std::string::npos) c.expert_bytes[(size_t)l] += kv.second.nbytes;
+    }
+    // lm_head runs as per-row INT8 by default (half the BF16 file); the final mixer is small.
+    if (store.has("lm_head.weight")) c.back_extra = store.get("lm_head.weight").nbytes / (std::getenv("XE_BF16_LMH") ? 1 : 2);
+    return c;
+}
+
 // =========================================================================
 // Qwen4PPGroup Implementation (--pp N)
 // =========================================================================
@@ -6826,30 +6849,11 @@ Qwen4PPGroup::Qwen4PPGroup(const std::vector<int>& device_indices, bool force_sp
             if (device_indices[i] == device_indices[j]) throw std::runtime_error("Fail-closed: --pp stages need distinct devices (--devices)");
 
     // 1. Per-layer resident bytes and routed-expert bytes from the checkpoint headers (nothing is copied).
-    std::vector<uint64_t> layer_bytes, expert_bytes;
-    uint64_t front_extra = 0, back_extra = 0;
-    {
-        SafetensorsStore census;
-        census.open_dir(model_dir);
-        const std::string lp = "model.language_model.layers.";
-        int L = 0;
-        for (const auto& kv : census.tensors()) {
-            if (kv.first.compare(0, lp.size(), lp) != 0) continue;
-            L = std::max(L, std::atoi(kv.first.c_str() + lp.size()) + 1);
-        }
-        if (L < pp_size_) throw std::runtime_error("Fail-closed: --pp " + std::to_string(pp_size_) + " exceeds the checkpoint's " + std::to_string(L) + " layers");
-        layer_bytes.assign((size_t)L, 0);
-        expert_bytes.assign((size_t)L, 0);
-        for (const auto& kv : census.tensors()) {
-            if (kv.first.compare(0, lp.size(), lp) == 0) {
-                const int l = std::atoi(kv.first.c_str() + lp.size());
-                layer_bytes[(size_t)l] += kv.second.nbytes;
-                if (kv.first.find(".mlp.experts.") != std::string::npos) expert_bytes[(size_t)l] += kv.second.nbytes;
-            }
-        }
-        // lm_head runs as per-row INT8 by default (half the BF16 file); the final mixer is small.
-        if (census.has("lm_head.weight")) back_extra = census.get("lm_head.weight").nbytes / (std::getenv("XE_BF16_LMH") ? 1 : 2);
-    }
+    const PPCensus census = qwen4_pp_census(model_dir);
+    const std::vector<uint64_t>& layer_bytes = census.layer_bytes;
+    const std::vector<uint64_t>& expert_bytes = census.expert_bytes;
+    const uint64_t front_extra = census.front_extra, back_extra = census.back_extra;
+    if ((int)layer_bytes.size() < pp_size_) throw std::runtime_error("Fail-closed: --pp " + std::to_string(pp_size_) + " exceeds the checkpoint's " + std::to_string(layer_bytes.size()) + " layers");
     // With the routed-expert cache on, experts live in host RAM and the VRAM slab is sized per stage: balance the rest.
     std::vector<uint64_t> w = layer_bytes;
     if (moe_cache.enabled) for (size_t l = 0; l < w.size(); ++l) w[l] -= expert_bytes[l];

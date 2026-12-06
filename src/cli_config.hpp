@@ -154,6 +154,7 @@ inline std::vector<std::string> merge_cli_config(int argc, char** argv) {
                     value = val.str;
                     break;
                 case CliValue::Integer:
+                    if (flag == "pp" && val.type == JsonVal::String && val.str == "auto") { value = "auto"; break; }   // --pp N|auto
                     if (val.type != JsonVal::Number || !val.is_int || !std::isfinite(val.num)) wrong_type();
                     value = std::to_string(val.i64);
                     break;

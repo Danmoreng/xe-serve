@@ -235,3 +235,23 @@ Why 72.4 and not the 115 tok/s of section 5, **[I]**: the section 5 model used 1
 **Regression check on the shared kernels.** Qwen4-35B-A3B XeBit4.3, one GPU, 3000-token prompt, 48 greedy tokens (crosses the 2051-token dense-to-sparse switch, so XMX dense, XMX sparse and sparse decode all run at GQA 8): the build before the QSA change (binary and kernels from `060c8f3`) and this build give identical logits (SHA-256 `809814903bb14f85...`, ndiff 0 of 248,320) and identical tokens.
 
 Not covered: accuracy against the BF16 model, MTP, vision, `--max-concurrent > 1` (rejected for `qwen4_exp` by the CLI), contexts above 4712 tokens on the real model.
+
+## 12. `--pp auto` and `--devices all`: zero-config topology
+
+Code: `src/qwen4_pp_split.hpp` (`pp_capacity_bounds`, `pp_auto_plan`), wired in `src/main.cpp`. Explicit `--pp N`, `--devices csv` and `--pp-split` behave as before (byte-balanced split, no planner).
+
+**What it decides.** `--devices all` is every visible Level Zero GPU (`0..n-1`); `--devices all` alone means `--pp auto`. `--pp auto` reads the total VRAM of each GPU (`L0Runtime::probe_devices()`, with `XE_VRAM_CAP_GIB` applied) and takes 3 GiB per card off for the driver reserve, the prefill arena and KV. Then, in order:
+
+| Step | Condition | Result |
+|---|---|---|
+| 1 | The whole model fits the biggest candidate card | `pp 1` on that card, no streaming |
+| 2 | The fewest cards that hold it resident (k = 2, 3, ...; the k biggest, in device order) | `pp k`, split in proportion to usable VRAM |
+| 3 | Nothing fits | every candidate card runs a stage; `--moe-cache-slots auto` and `--moe-host-gb auto` turn on; `--moe-cache-slots off` fails closed and prints both numbers |
+
+An explicit `--moe-cache-slots N|auto` keeps your setting and skips step 2 (every candidate card gets a stage, so there are more slots). The split minimises the fullest stage as a fraction of its own card, so a 30.3 GiB and a 22.5 GiB card get about 57 : 43 of a 52 GiB model (28 and 20 layers, 98.2 and 98.9 percent full). The lm_head (INT8, half the BF16 bytes) counts on the last stage. Embeddings and the n-gram PLE table live in host RAM, so stage 0 adds no VRAM for them. One `[xe-serve] topology (--pp auto)` line prints the cards, `pp`, layer ranges, stage bytes against usable bytes, and the expert mode.
+
+**Boundary, inferred.** The 3 GiB reserve is a fixed number: allocated minus census weights was 0.93 GiB per stage at `--max-seq 8192`, chunk 2048 (Flash-Next XeBit3, measured), plus the 1 GiB driver margin, plus slack for KV at the 32768 default. A very large `--max-seq` can still overflow a stage that the planner called resident; the engine then stops with its own VRAM budget error. Cards under 3 GiB are ignored.
+
+**Checks (measured).** `tests/test_qwen4_pp_split_cpu.cpp`: 1156 checks. Capacity splits for `[30.3, 22.5]`, `[22.5]*3`, `[30.3]*4`, `[30.3]*8` and `[30.3, 22.5, 22.5]`; an exhaustive optimality search over 300 random capacity sets; planner cases for 1x B70 resident, 1x B70 with the 52 GiB model (offload), 2x B70 resident, 2x B70 with a 65.5 GiB model (offload), 4x B60 resident, 8x B70 (picks 2 cards), B70 + B60 split and offload, pool-order independence, and the fail-closed cases.
+
+**Live (Qwen3.8-Flash-Next-XeBit3, 2 x B70, `--pp auto --devices all --max-seq 8192`).** Topology line: `2 GPUs [0:30.3 GiB bmg_g31, 1:30.3 GiB bmg_g31] -> pp=2 | gpu0 layers [0,24) 24.5/27.3 GiB + gpu1 layers [24,48) 25.0/27.3 GiB | experts: resident in VRAM`. `code64`, 128 greedy tokens: decode 71.21 tok/s (n = 1), last-step logits SHA-256 `67029ebc47397e6c`, byte-identical (`cmp`) to the explicit `--pp 2 --devices 0,1` run. One visible card (`ZE_AFFINITY_MASK=0`): `1 GPU [0:30.3 GiB bmg_g31] -> pp=1 | gpu0 layers [0,48) 3.5/27.3 GiB | experts: streamed from host RAM (--moe-cache-slots auto, --moe-host-gb auto)`, stopped after the load line. With `--moe-cache-slots off`: `Fail-closed: the model needs 49.50 GiB resident but the selected GPUs offer 27.29 GiB usable`. Not tested: a heterogeneous B70 + B60 rig (no B60 on this host; covered by the CPU tests only), 4 or 8 cards.

@@ -999,6 +999,9 @@ public:
 // copied P2P (zeCommandListAppendMemoryCopy between devices of one context) or through a pinned host buffer when the
 // devices cannot reach each other. Stages run one after another per step: this is memory capacity, not throughput, scaling.
 // The public surface mirrors Qwen4TPGroup so the serving templates in main.cpp take either group.
+// Per-layer resident bytes from the checkpoint headers (nothing is copied). Shared by Qwen4PPGroup and the --pp auto planner.
+PPCensus qwen4_pp_census(const std::string& model_dir);
+
 class Qwen4PPGroup {
 public:
     std::vector<std::unique_ptr<L0Runtime>> l0s_;
