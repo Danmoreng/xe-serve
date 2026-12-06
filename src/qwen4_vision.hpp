@@ -270,9 +270,10 @@ private:
     ze_kernel_handle_t k_pos_add_ = nullptr;
     ze_kernel_handle_t k_ln_ = nullptr;
     ze_kernel_handle_t k_gemm_ = nullptr;
-    ze_kernel_handle_t k_act_add_ = nullptr;
     ze_kernel_handle_t k_rope_2d_ = nullptr;
-    ze_kernel_handle_t k_sdpa_ = nullptr;
+    ze_kernel_handle_t k_qk_ = nullptr;
+    ze_kernel_handle_t k_softmax_ = nullptr;
+    ze_kernel_handle_t k_pv_ = nullptr;
 
     // Device weights (~852 MiB total BF16)
     void* d_patch_w_ = nullptr;
@@ -289,25 +290,25 @@ private:
 
     // Lazily grown scratch buffers
     int scratch_cap_patches_ = 0;
-    void* d_patches_    = nullptr;
     void* d_hidden_     = nullptr;
     void* d_norm_       = nullptr;
     void* d_qkv_        = nullptr;
     void* d_q_          = nullptr;
     void* d_k_          = nullptr;
     void* d_v_          = nullptr;
-    void* d_attn_out_   = nullptr;
-    void* d_proj_out_   = nullptr;
     void* d_mlp_mid_    = nullptr;
-    void* d_merger_mid_ = nullptr;
-    void* d_merger_out_ = nullptr;
+    void* d_scores_     = nullptr;
+    void* d_probs_      = nullptr;
+    void* d_reciprocals_ = nullptr;
     std::vector<void*> weight_allocs_;
     std::vector<void*> scratch_allocs_;
 
     void* upload_bf16_tensor(const SafetensorsStore& st, const std::string& name);
     void ensure_scratch(int n_patches);
     void free_scratch();
-    void launch_gemm(void* A, void* W, void* bias, void* Y, int M, int N, int K);
+    enum class Epilogue { Projection = 0, GeluTanh = 1, GeluErf = 2, Residual = 3 };
+    void launch_gemm(void* A, void* W, void* bias, void* Y, int M, int N, int K,
+                     Epilogue epilogue = Epilogue::Projection);
 };
 
 } // namespace xe2

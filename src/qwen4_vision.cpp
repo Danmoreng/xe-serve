@@ -533,9 +533,12 @@ Qwen4VisionEncoder::Qwen4VisionEncoder(L0Runtime& l0,
     k_pos_add_ = l0_.get_kernel(mod_vis_, "vis_pos_embed_add_bf16");
     k_ln_      = l0_.get_kernel(mod_vis_, "vis_layernorm_bf16");
     k_gemm_    = l0_.get_kernel(mod_vis_, "vis_gemm_bf16_bias");
-    k_act_add_ = l0_.get_kernel(mod_vis_, "vis_act_or_add_bf16");
     k_rope_2d_ = l0_.get_kernel(mod_vis_, "vis_rope_2d_bf16");
-    k_sdpa_    = l0_.get_kernel(mod_vis_, "vis_sdpa_bf16");
+    k_qk_      = l0_.get_kernel(mod_vis_, "vis_qk_xmx");
+    // A previous experimental pack used a second probability plane.
+    // Version the matching pair so it cannot load against one-plane scratch.
+    k_softmax_ = l0_.get_kernel(mod_vis_, "vis_softmax_bf16_single");
+    k_pv_      = l0_.get_kernel(mod_vis_, "vis_pv_xmx_bf16_single");
 
     SafetensorsStore st;
     vision::open_vision_safetensors(st, vision_path);
@@ -597,22 +600,25 @@ void Qwen4VisionEncoder::free_scratch() {
     }
     scratch_allocs_.clear();
     scratch_cap_patches_ = 0;
-    d_patches_ = d_hidden_ = d_norm_ = d_qkv_ = nullptr;
-    d_q_ = d_k_ = d_v_ = d_attn_out_ = d_proj_out_ = nullptr;
-    d_mlp_mid_ = d_merger_mid_ = d_merger_out_ = nullptr;
+    d_hidden_ = d_norm_ = d_qkv_ = nullptr;
+    d_q_ = d_k_ = d_v_ = d_mlp_mid_ = nullptr;
+    d_scores_ = d_probs_ = d_reciprocals_ = nullptr;
 }
+
+static constexpr int kVisionHeadWidth = 96;
+static constexpr int kVisionQueryBatch = 64;
 
 void Qwen4VisionEncoder::ensure_scratch(int n_patches) {
     if (n_patches <= scratch_cap_patches_) return;
     l0_.sync();
     free_scratch();
     const int cap = std::max(n_patches, 1024);
-    const int cap_m = cap / 4;
-    const int D = cfg_.hidden_size;      // 1152
-    const int I = cfg_.intermediate_size;// 4304
-    const int P = cfg_.in_channels * cfg_.temporal_patch_size * cfg_.patch_size * cfg_.patch_size; // 1536
-    const int M_in = D * 4;              // 4608
-    const int O = cfg_.out_hidden_size;  // 2048
+    const int padded_cap = (cap + 31) & ~31;
+    const int D = cfg_.hidden_size;
+    const int I = cfg_.intermediate_size;
+    const int heads = cfg_.num_heads;
+    const size_t padded_head_elements = static_cast<size_t>(padded_cap) * heads * kVisionHeadWidth;
+    const size_t score_elements = static_cast<size_t>(padded_cap) * heads * kVisionQueryBatch;
 
     auto alloc_s = [&](size_t bytes) -> void* {
         ze_device_mem_alloc_desc_t desc{ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC, nullptr, 0, 0};
@@ -623,24 +629,23 @@ void Qwen4VisionEncoder::ensure_scratch(int n_patches) {
         return ptr;
     };
 
-    d_patches_    = alloc_s((size_t)cap * P * 2u);
     d_hidden_     = alloc_s((size_t)cap * D * 2u);
     d_norm_       = alloc_s((size_t)cap * D * 2u);
     d_qkv_        = alloc_s((size_t)cap * (3 * D) * 2u);
-    d_q_          = alloc_s((size_t)cap * D * 2u);
-    d_k_          = alloc_s((size_t)cap * D * 2u);
-    d_v_          = alloc_s((size_t)cap * D * 2u);
-    d_attn_out_   = alloc_s((size_t)cap * D * 2u);
-    d_proj_out_   = alloc_s((size_t)cap * D * 2u);
+    d_q_          = alloc_s((size_t)cap * heads * kVisionHeadWidth * 2u);
+    d_k_          = alloc_s((size_t)cap * heads * kVisionHeadWidth * 2u);
+    d_v_          = alloc_s(padded_head_elements * 2u);
     d_mlp_mid_    = alloc_s((size_t)cap * I * 2u);
-    d_merger_mid_ = alloc_s((size_t)cap_m * M_in * 2u);
-    d_merger_out_ = alloc_s((size_t)cap_m * O * 2u);
+    d_scores_     = alloc_s(score_elements * sizeof(float));
+    d_probs_      = alloc_s(score_elements * sizeof(uint16_t));
+    d_reciprocals_ = alloc_s(kVisionQueryBatch * heads * sizeof(float));
     scratch_cap_patches_ = cap;
 }
 
-void Qwen4VisionEncoder::launch_gemm(void* A, void* W, void* bias, void* Y, int M, int N, int K) {
+void Qwen4VisionEncoder::launch_gemm(void* A, void* W, void* bias, void* Y, int M, int N, int K,
+                                     Epilogue epilogue) {
     l0_.launch(k_gemm_, (uint32_t)((N + 63) / 64), (uint32_t)((M + 63) / 64), 1, 128, 1, 1,
-               A, W, bias, Y, M, N, K);
+               A, W, bias, Y, M, N, K, static_cast<int>(epilogue));
 }
 
 void Qwen4VisionEncoder::encode_patches(const uint16_t* patches_bf16, int grid_h, int grid_w,
@@ -658,15 +663,17 @@ void Qwen4VisionEncoder::encode_patches(const uint16_t* patches_bf16, int grid_h
     const int M_in = D * 4;               // 4608
     const int O = cfg_.out_hidden_size;   // 2048
     const float eps = cfg_.layernorm_eps;
-    const float scale = 1.0f / std::sqrt((float)cfg_.head_dim);
+    const int heads = cfg_.num_heads;
+    const int padded_n = (N + 31) & ~31;
 
     ensure_scratch(N);
 
-    // 1. Upload patch tensor [N, 1536] BF16 -> patch_embed linear -> pos_embed add
-    l0_.h2d(d_patches_, patches_bf16, (size_t)N * P * 2u);
+    // The QKV scratch can hold the patch input until the first transformer block.
+    l0_.h2d(d_qkv_, patches_bf16, (size_t)N * P * 2u);
     l0_.sync();
+    l0_.memset_zero(d_v_, static_cast<size_t>(heads) * kVisionHeadWidth * padded_n * 2u);
 
-    launch_gemm(d_patches_, d_patch_w_, d_patch_b_, d_hidden_, N, D, P);
+    launch_gemm(d_qkv_, d_patch_w_, d_patch_b_, d_hidden_, N, D, P);
     l0_.launch(k_pos_add_, (uint32_t)((D + 127) / 128), (uint32_t)N, 1, 128, 1, 1,
                d_hidden_, d_pos_emb_, N, D, grid_h, grid_w, cfg_.pos_grid_side);
 
@@ -679,12 +686,6 @@ void Qwen4VisionEncoder::encode_patches(const uint16_t* patches_bf16, int grid_h
     }
 
     // 2. 27 Vision Transformer blocks
-    const int mode_gelu_tanh = 0;
-    const int mode_gelu_exact = 1;
-    const int mode_add = 2;
-    const int nd_elems = N * D;
-    const int ni_elems = N * I;
-
     for (int b = 0; b < cfg_.depth; ++b) {
         const auto& bw = blocks_[(size_t)b];
         // Pre-attention LayerNorm -> QKV -> 2D Axial RoPE -> Full Bidirectional SDPA -> Proj -> Residual
@@ -692,22 +693,23 @@ void Qwen4VisionEncoder::encode_patches(const uint16_t* patches_bf16, int grid_h
                    d_hidden_, bw.norm1_w, bw.norm1_b, d_norm_, D, eps);
         launch_gemm(d_norm_, bw.qkv_w, bw.qkv_b, d_qkv_, N, 3 * D, D);
         l0_.launch(k_rope_2d_, (uint32_t)cfg_.num_heads, (uint32_t)N, 1, 64, 1, 1,
-                   d_qkv_, d_inv_freq_, d_q_, d_k_, d_v_, N, grid_h, grid_w);
-        l0_.launch(k_sdpa_, (uint32_t)((N + 7) / 8), (uint32_t)cfg_.num_heads, 1, 128, 1, 1,
-                   d_q_, d_k_, d_v_, d_attn_out_, N, scale);
-        launch_gemm(d_attn_out_, bw.proj_w, bw.proj_b, d_proj_out_, N, D, D);
-        l0_.launch(k_act_add_, (uint32_t)((nd_elems + 255) / 256), 1, 1, 256, 1, 1,
-                   d_hidden_, d_proj_out_, nd_elems, mode_add);
+                   d_qkv_, d_inv_freq_, d_q_, d_k_, d_v_, N, grid_h, grid_w, padded_n);
+        for (int start = 0; start < N; start += kVisionQueryBatch) {
+            const int count = std::min(kVisionQueryBatch, N - start);
+            l0_.launch(k_qk_, (uint32_t)((N + 127) / 128), (uint32_t)((count + 15) / 16),
+                       (uint32_t)heads, 64, 1, 1, d_q_, d_k_, d_scores_, N, padded_n, start, count);
+            l0_.launch(k_softmax_, (uint32_t)count, (uint32_t)heads, 1, 128, 1, 1,
+                       d_scores_, d_probs_, d_reciprocals_, N, padded_n);
+            l0_.launch(k_pv_, 1, (uint32_t)((count + 15) / 16), (uint32_t)heads, 64, 1, 1,
+                       d_probs_, d_v_, d_norm_, d_reciprocals_, padded_n, start, count, heads);
+        }
+        launch_gemm(d_norm_, bw.proj_w, bw.proj_b, d_hidden_, N, D, D, Epilogue::Residual);
 
-        // Pre-MLP LayerNorm -> fc1 -> gelu_pytorch_tanh -> fc2 -> Residual
+        // Pre-MLP LayerNorm -> fc1+GELU -> fc2+residual
         l0_.launch(k_ln_, (uint32_t)N, 1, 1, 256, 1, 1,
                    d_hidden_, bw.norm2_w, bw.norm2_b, d_norm_, D, eps);
-        launch_gemm(d_norm_, bw.fc1_w, bw.fc1_b, d_mlp_mid_, N, I, D);
-        l0_.launch(k_act_add_, (uint32_t)((ni_elems + 255) / 256), 1, 1, 256, 1, 1,
-                   d_mlp_mid_, d_mlp_mid_, ni_elems, mode_gelu_tanh);
-        launch_gemm(d_mlp_mid_, bw.fc2_w, bw.fc2_b, d_proj_out_, N, D, I);
-        l0_.launch(k_act_add_, (uint32_t)((nd_elems + 255) / 256), 1, 1, 256, 1, 1,
-                   d_hidden_, d_proj_out_, nd_elems, mode_add);
+        launch_gemm(d_norm_, bw.fc1_w, bw.fc1_b, d_mlp_mid_, N, I, D, Epilogue::GeluTanh);
+        launch_gemm(d_mlp_mid_, bw.fc2_w, bw.fc2_b, d_hidden_, N, D, I, Epilogue::Residual);
 
         if (b == 0 && dbg_after_b0) {
             std::vector<uint16_t> tmp((size_t)N * D);
@@ -721,14 +723,11 @@ void Qwen4VisionEncoder::encode_patches(const uint16_t* patches_bf16, int grid_h
     // 3. PatchMerger: LayerNorm(1152) -> reinterpret [N/4, 4608] -> fc1 -> exact GELU -> fc2 -> [N/4, 2048]
     l0_.launch(k_ln_, (uint32_t)N, 1, 1, 256, 1, 1,
                d_hidden_, d_merger_norm_w_, d_merger_norm_b_, d_norm_, D, eps);
-    launch_gemm(d_norm_, d_merger_fc1_w_, d_merger_fc1_b_, d_merger_mid_, N_merged, M_in, M_in);
-    const int nm_elems = N_merged * M_in;
-    l0_.launch(k_act_add_, (uint32_t)((nm_elems + 255) / 256), 1, 1, 256, 1, 1,
-               d_merger_mid_, d_merger_mid_, nm_elems, mode_gelu_exact);
-    launch_gemm(d_merger_mid_, d_merger_fc2_w_, d_merger_fc2_b_, d_merger_out_, N_merged, O, M_in);
+    launch_gemm(d_norm_, d_merger_fc1_w_, d_merger_fc1_b_, d_mlp_mid_, N_merged, M_in, M_in, Epilogue::GeluErf);
+    launch_gemm(d_mlp_mid_, d_merger_fc2_w_, d_merger_fc2_b_, d_norm_, N_merged, O, M_in);
 
     out_embeds_bf16.resize((size_t)N_merged * (size_t)O);
-    l0_.d2h(out_embeds_bf16.data(), d_merger_out_, out_embeds_bf16.size() * 2u);
+    l0_.d2h(out_embeds_bf16.data(), d_norm_, out_embeds_bf16.size() * 2u);
     l0_.sync();
 }
 

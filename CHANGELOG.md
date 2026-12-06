@@ -8,6 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+- Qwen4 vision uses XMX matrix operations for attention and fuses projection epilogues to reduce encoding latency.
+
 ### Planned for v0.6.0
 - Host-RAM MoE layer split (`--moe-host-layers`) for single-card `1× Arc B570 (10 GB)` and `1× Arc B580 (12 GB)` 35B MoE serving.
 - Async GPU→GPU Tier-2 snapshot staging + post-`[DONE]` `d2h` drain (#3).
