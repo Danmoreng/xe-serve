@@ -833,7 +833,7 @@ void Gemma4Engine::init_moe_cache() {
 
     moe_slots_ = K;
     use_graph_replay_ = false;
-    if (!l0_.init_copy_engine()) {
+    if (!l0_.init_copy_engine(1)) {
         std::fprintf(stderr, "[moe-cache] no copy-only engine on this device: expert uploads run on the compute list (no overlap)\n");
     }
 
@@ -873,7 +873,7 @@ void Gemma4Engine::moe_cache_issue_loads(MoeLayerCache& lc, const std::vector<st
             void* dst = static_cast<uint8_t*>(t.dev) + (size_t)slot * t.per_expert;
             const void* src = t.host + (size_t)e * t.per_expert;
             ++done;
-            if (via_bcs) l0_.h2d_bcs_async(dst, src, t.per_expert, done == n_copies);
+            if (via_bcs) l0_.h2d_bcs(dst, src, t.per_expert, done == n_copies ? l0_.copy_event(0) : nullptr);
             else l0_.h2d(dst, src, t.per_expert);
             moe_stats_.bytes_h2d += t.per_expert;
         }
@@ -882,7 +882,7 @@ void Gemma4Engine::moe_cache_issue_loads(MoeLayerCache& lc, const std::vector<st
 
 void Gemma4Engine::moe_cache_wait_loads() {
     if (!moe_loads_pending_) return;
-    l0_.wait_bcs_on_ccs();
+    l0_.ccs_wait(l0_.copy_event(0));
     moe_loads_pending_ = false;
 }
 
@@ -938,7 +938,7 @@ bool Gemma4Engine::moe_cache_route_range(const Gemma4LayerWeights& lw, int pair0
     for (int p = 0; p < pairs; ++p) h_slot_ids_[p] = lc.slot_of[h_topk_ids_[p]];
     if (!loads.empty()) {
         const bool use_bcs = via_bcs && l0_.has_copy_engine();
-        if (use_bcs) l0_.bcs_begin();
+        if (use_bcs) l0_.event_host_reset(l0_.copy_event(0));
         moe_cache_issue_loads(lc, loads, use_bcs);
         moe_loads_pending_ = use_bcs;
     }

@@ -4043,7 +4043,7 @@ static int run_main(int argc, char** original_argv) {
         return rc;
     }
 
-    if (model_type == "qwen4_moe") {
+    if (model_type == "qwen4_moe" || model_type == "qwen4_moe_text" || model_type == "qwen4_exp" || model_type == "qwen4_exp_text") {
         if (kv_dtype_str != "bf16") {
             std::fprintf(stderr, "Qwen4 MoE engine currently supports --kv-dtype bf16 only (got %s)\n", kv_dtype_str.c_str());
             return 1;

@@ -69,6 +69,19 @@ struct Qwen4Config {
 
     uint64_t had_seed = 101;
     std::vector<bool> is_linear;
+
+    int hc_dim() const { return hc_count * hidden_size; }
+    int gdn_k_dim() const { return gdn_num_k_heads * gdn_k_head_dim; }
+    int gdn_v_dim() const { return gdn_num_v_heads * gdn_v_head_dim; }
+    int gdn_qkv_dim() const { return 2 * gdn_k_dim() + gdn_v_dim(); }
+    int gdn_qkvz_dim() const { return gdn_qkv_dim() + gdn_v_dim(); }
+    int gdn_ab_dim() const { return 2 * gdn_num_v_heads; }
+    int qsa_q_dim() const { return num_heads * head_dim; }
+    int qsa_kv_dim() const { return num_kv_heads * head_dim; }
+    int qsa_qkvg_dim() const { return 2 * qsa_q_dim() + 2 * qsa_kv_dim(); }
+    int idx_q_dim() const { return indexer_n_heads * indexer_head_dim; }
+    int idx_qk_dim() const { return (indexer_n_heads + indexer_kv_heads) * indexer_head_dim; }
+    int idx_sel_groups() const { return indexer_budget / indexer_compress_ratio; }
 };
 
 struct Q4Linear {
@@ -218,6 +231,7 @@ public:
     int qsa_hq_local_ = 16;
     int qsa_hkv_local_ = 2;
     int moe_i_local_ = 512;
+    int shared_i_local_ = 512;
     int vocab_start_ = 0;
     int vocab_local_ = 248320;
     bool tp_peer_p2p_ = false;
@@ -839,7 +853,7 @@ private:
     }
     int bucket_splits(int b) const { return (b == 0) ? 1 : ((b == 1) ? 8 : 16); }
     int bucket_score_stride(int b) const {
-        int max_g = (max_seq_ + 3) / 4;
+        int max_g = (max_seq_ + cfg_.indexer_compress_ratio - 1) / cfg_.indexer_compress_ratio;
         static const int caps[6] = {512, 512, 2048, 8192, 16384, 262144};
         int s = std::min(caps[b], max_g);
         return std::max(s, 1);
