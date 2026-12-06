@@ -3841,6 +3841,545 @@ void Qwen4Engine::moe_cache_prefill(const Q4LayerWeights& lw, void* x, int M, in
     moe_stats_.stage_ms += std::chrono::duration<double, std::milli>(t3 - t1).count();
 }
 
+bool Qwen4Engine::can_layer_major_prefill() const {
+    const char* env = std::getenv("XE_NO_LAYER_MAJOR_PREFILL");
+    if (env != nullptr && std::string(env) == "1") return false;
+    return moe_slots_ > 0 && tp_size_ == 1 && !loop_.enabled && !vision_ctx_.active() &&
+           dflash_tap_slot_.empty() && !l0_.ts_enabled_;
+}
+
+int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n_tokens, int chunk_size,
+                                             int* out_next_token, bool compute_lm_head, float* dump_last_logits,
+                                             bool compute_topk) {
+    if (!can_layer_major_prefill() || tok_ids == nullptr || n_tokens <= 0) return 0;
+    if (pos0 < 0 || pos0 + n_tokens > max_seq_) throw std::runtime_error("Position exceeds max_seq");
+    if (chunk_size <= max_decode_batch_ || chunk_size > max_batch_) return 0;
+
+    std::vector<int> cand_len;
+    for (int off = 0; off < n_tokens;) {
+        const int len = std::min(chunk_size, n_tokens - off);
+        if (len <= max_decode_batch_) break;
+        cand_len.push_back(len);
+        off += len;
+    }
+    const int n_cand = (int)cand_len.size();
+    if (n_cand < 2) return 0;
+
+    const int H = cfg_.hidden_size;
+    const int E = cfg_.num_experts;
+    const int top_k = cfg_.top_k;
+    const int hc_dim = cfg_.hc_dim();
+    const uint64_t hc_b    = (uint64_t)chunk_size * hc_dim * 2;
+    const uint64_t blk_b   = (uint64_t)chunk_size * H * 2;
+    const uint64_t inj_b   = (uint64_t)chunk_size * cfg_.hc_count * sizeof(float);
+    const uint64_t topkw_b = (uint64_t)chunk_size * top_k * sizeof(float);
+    const uint64_t shg_b   = (uint64_t)chunk_size * sizeof(float);
+    const uint64_t exp_b   = (uint64_t)chunk_size * top_k * H * 2;
+    const uint64_t xi8_b   = (uint64_t)chunk_size * H;
+    const uint64_t sx_b    = (uint64_t)chunk_size * sizeof(float);
+    const uint64_t p_chunk = (uint64_t)chunk_size * top_k;
+    const uint64_t tiles_one_b = (p_chunk / 32 + E + 1) * 3 * sizeof(int);
+    auto sc_bytes = [&](int sc) -> uint64_t {
+        const uint64_t p_sc = (uint64_t)sc * p_chunk;
+        return (uint64_t)(sc - 1) * (hc_b + blk_b + inj_b + topkw_b + shg_b + exp_b) +
+               (uint64_t)sc * (xi8_b + sx_b) +
+               (uint64_t)sc * chunk_size * sizeof(int) +       // positions
+               p_sc * sizeof(int) +                            // topk ids
+               p_sc * sizeof(int) +                            // permutation
+               (uint64_t)sc * tiles_one_b +                    // wave tiles
+               (uint64_t)sc * 64 * sizeof(int);                // wave tile counts
+    };
+
+    constexpr uint64_t kL0Margin = 1024ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kExtraSlack = 8ULL * 1024ULL * 1024ULL;
+    const uint64_t avail_vram = (l0_.total_vram_bytes_ == 0)
+        ? UINT64_MAX / 4
+        : ((l0_.total_vram_bytes_ > l0_.alloc_device_bytes_ + kL0Margin + kExtraSlack)
+           ? (l0_.total_vram_bytes_ - l0_.alloc_device_bytes_ - kL0Margin - kExtraSlack)
+           : 0);
+    int max_sc = 0;
+    for (int sc = n_cand; sc >= 2; --sc) {
+        if (sc_bytes(sc) <= avail_vram) { max_sc = sc; break; }
+    }
+    if (max_sc < 2) return 0;
+
+    struct TempDevs {
+        L0Runtime& l0;
+        std::vector<std::pair<void*, size_t>> ptrs;
+        explicit TempDevs(L0Runtime& r) : l0(r) {}
+        ~TempDevs() {
+            for (auto it = ptrs.rbegin(); it != ptrs.rend(); ++it) {
+                try { l0.free_device(it->first, it->second); } catch (...) {}
+            }
+        }
+        void* alloc(size_t bytes) {
+            void* p = l0.alloc_device(bytes, 64);
+            ptrs.push_back({p, bytes});
+            return p;
+        }
+    };
+
+    int done = 0;
+    // The candidate chunks are contiguous and evenly sized except for a possible final partial chunk.
+    // Process them in groups of at least two; a single leftover chunk intentionally falls back to forward_batch.
+    int chunk_pos = 0;
+    done = 0;
+    while (chunk_pos < n_cand) {
+        const int sc = std::min(max_sc, n_cand - chunk_pos);
+        if (sc < 2) break;
+        std::vector<int> c_off((size_t)sc), c_len((size_t)sc);
+        int P_sc = 0;
+        for (int c = 0; c < sc; ++c) {
+            c_off[(size_t)c] = P_sc;
+            c_len[(size_t)c] = cand_len[(size_t)chunk_pos + c];
+            P_sc += c_len[(size_t)c];
+        }
+        const int sc_tok0 = done;
+        const bool finishes_input = (done + P_sc == n_tokens);
+        const bool run_lm = compute_lm_head && finishes_input;
+
+        const size_t hc_bytes    = hc_b;
+        const size_t blk_bytes   = blk_b;
+        const size_t inj_bytes   = inj_b;
+        const size_t topkw_bytes = topkw_b;
+        const size_t shg_bytes   = shg_b;
+        const size_t exp_bytes   = exp_b;
+        const size_t xi8_bytes   = xi8_b;
+        const size_t sx_bytes    = sx_b;
+        const size_t pos_bytes   = (size_t)P_sc * sizeof(int);
+        const size_t ids_bytes   = (size_t)P_sc * top_k * sizeof(int);
+        const size_t tiles_cap   = (size_t)sc * ((size_t)chunk_size * top_k / 32 + E + 1) * 3 * sizeof(int);
+        const size_t nt_bytes    = (size_t)sc * 64 * sizeof(int);
+
+        TempDevs td(l0_);
+        std::vector<void*> hc_buf((size_t)sc), blk_buf((size_t)sc), inj_buf((size_t)sc), topk_w_buf((size_t)sc),
+                           sh_gate_buf((size_t)sc), exp_out_buf((size_t)sc), xi8_buf((size_t)sc), sx_buf((size_t)sc);
+        hc_buf[0] = d_hc_state_; blk_buf[0] = d_blk_out_; inj_buf[0] = d_hc_inj_;
+        topk_w_buf[0] = d_topk_w_; sh_gate_buf[0] = d_sh_gate_; exp_out_buf[0] = d_exp_out_;
+        for (int c = 1; c < sc; ++c) {
+            hc_buf[(size_t)c] = td.alloc(hc_bytes);
+            blk_buf[(size_t)c] = td.alloc(blk_bytes);
+            inj_buf[(size_t)c] = td.alloc(inj_bytes);
+            topk_w_buf[(size_t)c] = td.alloc(topkw_bytes);
+            sh_gate_buf[(size_t)c] = td.alloc(shg_bytes);
+            exp_out_buf[(size_t)c] = td.alloc(exp_bytes);
+        }
+        for (int c = 0; c < sc; ++c) {
+            xi8_buf[(size_t)c] = td.alloc(xi8_bytes);
+            sx_buf[(size_t)c] = td.alloc(sx_bytes);
+        }
+        void* d_lm_positions_ = td.alloc(pos_bytes);
+        void* d_lm_topk_ids_  = td.alloc(ids_bytes);
+        void* d_lm_perm_      = td.alloc(ids_bytes);
+        void* d_lm_tiles_     = td.alloc(tiles_cap);
+        void* d_lm_nt_        = td.alloc(nt_bytes);
+
+        try {
+            std::vector<int> pos_vec((size_t)P_sc);
+            for (int i = 0; i < P_sc; ++i) pos_vec[(size_t)i] = pos0 + sc_tok0 + i;
+            l0_.h2d(d_lm_positions_, pos_vec.data(), pos_bytes);
+            l0_.sync();
+
+            std::vector<std::vector<uint16_t>> h_lm_ple_in((size_t)sc);
+            for (int c = 0; c < sc; ++c) {
+                const int Mc = c_len[(size_t)c];
+                gather_host_inputs(&tok_ids[sc_tok0 + c_off[(size_t)c]], pos0 + sc_tok0 + c_off[(size_t)c], Mc, true);
+                uint16_t* dst = h_emb_stage_;
+                h_lm_ple_in[(size_t)c].assign(h_ple_stage_, h_ple_stage_ + (size_t)Mc * cfg_.ple_embed_dim);
+                l0_.h2d(d_emb_in_, dst, (size_t)Mc * H * 2);
+                l0_.launch(k_embed_rep4_, (uint32_t)((H + 255) / 256), (uint32_t)Mc, 1, 256, 1, 1,
+                           d_emb_in_, hc_buf[(size_t)c], H);
+                l0_.sync();
+            }
+
+            auto run_chunk_layer = [&](const Q4LayerWeights& lw, int l, int c) {
+                const int Mc = c_len[(size_t)c];
+                void* hc_state = hc_buf[(size_t)c];
+                void* blk_out  = blk_buf[(size_t)c];
+                void* hc_inj   = inj_buf[(size_t)c];
+                const int bucket = depth_bucket(pos0 + sc_tok0 + c_off[(size_t)c] + Mc - 1);
+                l0_.d2d(d_positions_, static_cast<int*>(d_lm_positions_) + c_off[(size_t)c], (size_t)Mc * sizeof(int));
+                const int commit_flag = 1;
+                bool has_prev = (l > 0);
+
+                if (l == cfg_.ple_layer_idx && has_prev) {
+                    l0_.launch(k_hc_comb_only_, (uint32_t)((H + 255) / 256), (uint32_t)Mc, 1, 256, 1, 1,
+                               hc_state, blk_out, hc_inj, H);
+                    has_prev = false;
+                    std::memcpy(h_ple_stage_, h_lm_ple_in[(size_t)c].data(), (size_t)Mc * cfg_.ple_embed_dim * 2);
+                    l0_.h2d(d_ple_in_, h_ple_stage_, (size_t)Mc * cfg_.ple_embed_dim * 2);
+                    l0_.sync();
+                    launch_ple_linear(d_ple_in_, lw.ple_key_proj, d_ple_key_, Mc, cfg_.hc_dim(), cfg_.ple_embed_dim);
+                    launch_ple_linear(d_ple_in_, lw.ple_val_proj, d_ple_val_, Mc, H, cfg_.ple_embed_dim);
+                    l0_.launch(k_ple_gate_norm_, 4u, (uint32_t)Mc, 1, 256, 1, 1,
+                               d_ple_key_, d_ple_val_, hc_state, lw.ple_norm_key, lw.ple_norm_query, lw.ple_norm_conv,
+                               d_ple_gv_, d_ple_gvn_, H, cfg_.rms_norm_eps);
+                    int commit_only_0 = 0;
+                    l0_.launch(k_ple_conv_add_, (uint32_t)((cfg_.hc_dim() + 255) / 256), 1, 1, 256, 1, 1,
+                               d_ple_gv_, d_ple_gvn_, lw.ple_conv1d_w, lw.ple_conv_ring, hc_state,
+                               d_positions_, Mc, cfg_.hc_dim(), commit_flag, commit_only_0);
+                }
+
+                void* rs = attn_hc_rot_signs(lw, Mc);
+                void* attn_xr = launch_hc(lw.attn_hc, hc_state, blk_out, hc_inj, has_prev, d_mixed_, hc_inj, Mc,
+                                          false, rs ? d_dense_x_rot_ : nullptr, rs);
+
+                if (lw.is_linear) {
+                    int Hk = gdn_hk_local_, Hv = gdn_hv_local_, ab_stride = 2 * Hv;
+                    int c_qkv = 2 * Hk * cfg_.gdn_k_head_dim + Hv * cfg_.gdn_v_head_dim;
+                    int in_stride = c_qkv + Hv * cfg_.gdn_v_head_dim, z_off = c_qkv;
+                    launch_linear(lw.in_proj_qkvz, d_mixed_, d_qkvz_, Mc, attn_xr);
+                    launch_bf16_linear(d_mixed_, lw.in_proj_ab_w, d_ab_, Mc, ab_stride, H);
+                    int no_commit = 0;
+                    l0_.launch(k_gdn_conv_pre_, (uint32_t)((c_qkv + 255) / 256), (uint32_t)((Mc + 15) / 16), 1, 256, 1, 1,
+                               d_qkvz_, lw.conv1d_w, lw.conv_ring, d_qkv_conv_, d_positions_,
+                               Mc, c_qkv, in_stride, no_commit);
+                    l0_.launch(k_gdn_conv_commit_, (uint32_t)((c_qkv + 255) / 256), 3u, 1, 256, 1, 1,
+                               d_qkvz_, lw.conv_ring, d_positions_, Mc, c_qkv, in_stride);
+                    int write_out = 1;
+                    if (Mc >= 64 && std::getenv("XE_NO_WY_GDN") == nullptr) {
+                        int n_chunks = (Mc + 63) / 64;
+                        l0_.launch(k_gdn_prep_qkab_, (uint32_t)Mc, (uint32_t)Hk, 1, 16, 1, 1,
+                                   d_qkv_conv_, d_ab_, lw.A_log, lw.dt_bias,
+                                   d_gdn_qn_, d_gdn_kn_, d_gdn_dec_, d_gdn_bet_, Hk, Hv, ab_stride);
+                        l0_.launch(k_gdn_wy_prep_, (uint32_t)n_chunks, (uint32_t)Hv, 1, 128, 1, 1,
+                                   d_qkv_conv_, d_gdn_qn_, d_gdn_kn_, d_gdn_dec_, d_gdn_bet_,
+                                   d_wy_w_, d_wy_u_, d_wy_kd_, d_wy_qd_, d_wy_qk_, d_wy_gend_,
+                                   Mc, Hk, Hv, n_chunks);
+                        l0_.launch(k_gdn_wy_recur_, 4u, (uint32_t)Hv, 1, 128, 1, 1,
+                                   d_wy_w_, d_wy_u_, d_wy_kd_, d_wy_qd_, d_wy_qk_, d_wy_gend_,
+                                   lw.S_state, d_gdn_o_, Mc, Hv, n_chunks, commit_flag, write_out);
+                    } else if (use_gdn_fast_m8_ && Mc >= 2 && Mc <= 16) {
+                        l0_.launch(k_gdn_step_m8_, (uint32_t)Hv, 8u, 1, 128, 1, 1,
+                                   d_qkv_conv_, d_ab_, lw.A_log, lw.dt_bias, lw.S_state, d_gdn_o_,
+                                   Mc, Hk, Hv, ab_stride, commit_flag, write_out);
+                    } else if (Mc >= 8 && Mc > minv_m_max_) {
+                        l0_.launch(k_gdn_prep_qkab_, (uint32_t)Mc, (uint32_t)Hk, 1, 16, 1, 1,
+                                   d_qkv_conv_, d_ab_, lw.A_log, lw.dt_bias,
+                                   d_gdn_qn_, d_gdn_kn_, d_gdn_dec_, d_gdn_bet_, Hk, Hv, ab_stride);
+                        l0_.launch(k_gdn_step_pipe_, (uint32_t)Hv, 4u, 1, 128, 1, 1,
+                                   d_qkv_conv_, d_gdn_qn_, d_gdn_kn_, d_gdn_dec_, d_gdn_bet_,
+                                   lw.S_state, d_gdn_o_, Mc, Hk, Hv, commit_flag, write_out);
+                    } else {
+                        l0_.launch(k_gdn_step_, (uint32_t)Hv, 16u, 1, 128, 1, 1,
+                                   d_qkv_conv_, d_ab_, lw.A_log, lw.dt_bias, lw.S_state, d_gdn_o_,
+                                   Mc, Hk, Hv, ab_stride, commit_flag, write_out);
+                    }
+                    const bool g_is_i8_had = q4_is_i8_tier(lw.gdn_out_proj) && lw.gdn_out_proj.had_block == 128;
+                    const int g_had_m_max = (g_is_i8_had && d_i8_x_rot_ != nullptr) ? max_batch_ : ((use_xmx_dense_ || g_is_i8_had) ? 16 : minv_m_max_);
+                    if (Mc >= 1 && Mc <= g_had_m_max && (g_is_i8_had || ((!use_dpas_m1_ || use_xmx_dense_) && lw.gdn_out_proj.bits == 4)) &&
+                        (Hv * cfg_.gdn_v_head_dim) == lw.gdn_out_proj.K && std::getenv("XE_NO_D1B") == nullptr) {
+                        void* gsigns = lw.gdn_out_proj.signs ? lw.gdn_out_proj.signs : signs_by_k_.at(lw.gdn_out_proj.K);
+                        void* grot_dst = (Mc <= 16) ? d_dense_x_rot_ : d_i8_x_rot_;
+                        l0_.launch(k_gdn_norm_had_, (uint32_t)Hv, (uint32_t)Mc, 1, 128, 1, 1,
+                                   d_gdn_o_, d_qkvz_, lw.gdn_norm_w, gsigns, grot_dst, z_off, in_stride, Hv, cfg_.rms_norm_eps);
+                        launch_linear(lw.gdn_out_proj, d_gdn_y_, blk_out, Mc, grot_dst);
+                    } else {
+                        l0_.launch(k_gdn_norm_sig_, (uint32_t)Hv, (uint32_t)Mc, 1, 128, 1, 1,
+                                   d_gdn_o_, d_qkvz_, lw.gdn_norm_w, d_gdn_y_, z_off, in_stride, Hv, cfg_.rms_norm_eps);
+                        launch_linear(lw.gdn_out_proj, d_gdn_y_, blk_out, Mc);
+                    }
+                } else {
+                    launch_qsa(lw, d_mixed_, blk_out, Mc, bucket, attn_xr);
+                }
+
+                void* mrs = mlp_hc_rot_signs(lw, Mc);
+                launch_hc(lw.mlp_hc, hc_state, blk_out, hc_inj, true, d_mixed_, hc_inj, Mc, false,
+                          mrs ? d_moe_x_rot_ : nullptr, mrs);
+
+                const int I = lw.sh_down.K;
+                launch_bf16_linear(d_mixed_, lw.router_w, d_router_logits_, Mc, E + 1, H);
+                l0_.launch(k_router_from_lg_, (uint32_t)Mc, 1, 1, 16, 1, 1,
+                           d_router_logits_, d_mixed_, lw.sh_gate_w, d_topk_ids_, topk_w_buf[(size_t)c], sh_gate_buf[(size_t)c], H);
+                l0_.d2d(static_cast<int*>(d_lm_topk_ids_) + (size_t)c_off[(size_t)c] * top_k,
+                        d_topk_ids_, (size_t)Mc * top_k * sizeof(int));
+
+                launch_linear(lw.sh_gate_up, d_mixed_, d_sh_gu_, Mc, nullptr);
+                if (q4_is_i8_tier(lw.sh_down) && lw.sh_down.had_block == 128 && (I & 127) == 0 && k_i8_silu_had_) {
+                    void* shd_signs = lw.sh_down.signs ? lw.sh_down.signs : signs_by_k_.at(lw.sh_down.K);
+                    l0_.launch(k_i8_silu_had_, (uint32_t)(I / 128), (uint32_t)Mc, 1, 16, 1, 1, d_sh_gu_, shd_signs, d_sh_act_, I);
+                    launch_linear(lw.sh_down, d_sh_act_, blk_out, Mc, d_sh_act_);
+                } else {
+                    l0_.launch(k_silu_mul_, (uint32_t)((I + 255) / 256), (uint32_t)Mc, 1, 256, 1, 1, d_sh_gu_, d_sh_act_, I);
+                    launch_linear(lw.sh_down, d_sh_act_, blk_out, Mc);
+                }
+
+                const auto& eg0 = lw.exp_gate_up;
+                void* eg_signs = eg0.signs ? eg0.signs : signs_by_k_.at(eg0.K);
+                l0_.launch(k_fwht128_actq_, (uint32_t)Mc, 1, 1, 256, 1, 1,
+                           d_mixed_, eg_signs, xi8_buf[(size_t)c], sx_buf[(size_t)c], eg0.K);
+            };
+
+            for (int l = 0; l < cfg_.num_layers; ++l) {
+                const auto& lw = layers_[(size_t)l];
+                const int I = lw.sh_down.K;
+                for (int c = 0; c < sc; ++c) run_chunk_layer(lw, l, c);
+                if (l == cfg_.ple_layer_idx) {
+                    h_lm_ple_in.clear();
+                    h_lm_ple_in.shrink_to_fit();
+                }
+
+                auto& mc = moe_classes_[(size_t)lw.moe_cache_idx];
+                moe_cache_begin_forward(lw, P_sc);
+                std::vector<int> all_topk((size_t)P_sc * top_k);
+                l0_.d2h(all_topk.data(), d_lm_topk_ids_, ids_bytes);
+                l0_.sync();
+                if (l0_.has_copy_engine()) l0_.sync_bcs();
+
+                std::vector<int> cnt_tot((size_t)E, 0);
+                std::vector<std::vector<int>> cnt_c((size_t)sc, std::vector<int>((size_t)E, 0));
+                for (int p = 0; p < P_sc * top_k; ++p) {
+                    const int e = all_topk[(size_t)p];
+                    if (e < 0 || e >= E) throw std::runtime_error("Fail-closed: router produced expert id " + std::to_string(e) + " outside [0, " + std::to_string(E) + ")");
+                    ++cnt_tot[(size_t)e];
+                }
+                for (int c = 0; c < sc; ++c) {
+                    const int base = c_off[(size_t)c] * top_k;
+                    const int np = c_len[(size_t)c] * top_k;
+                    for (int p = 0; p < np; ++p) ++cnt_c[(size_t)c][(size_t)all_topk[(size_t)base + p]];
+                }
+
+                try {
+                    MoePrefillPlan plan;
+                    if (moe_canary_base_ >= 0) {
+                        plan.waves.resize(1);
+                        for (int e = 0; e < E; ++e) {
+                            if (cnt_tot[(size_t)e] == 0) continue;
+                            plan.waves[0].experts.push_back(e);
+                            plan.waves[0].slots.push_back(moe_canary_base_ + e);
+                        }
+                        plan.n_hits = (int)plan.waves[0].experts.size();
+                    } else {
+                        plan = mc.res->plan_prefill(lw.moe_local, all_topk.data(), P_sc * top_k, top_k, moe_clock_cur_);
+                    }
+                    moe_stats_.pre_hits += (uint64_t)plan.n_hits;
+                    moe_stats_.pre_misses += (uint64_t)plan.n_misses;
+                    ++moe_stats_.pre_chunks;
+                    moe_stats_.pre_waves += (uint64_t)plan.waves.size();
+
+                    static const bool no_t2_prefill_warm = (std::getenv("XE_NO_TIER2_PREFILL_WARM") != nullptr);
+                    std::vector<uint8_t> warm_admit;
+                    if (moe_tier_ != nullptr && !no_t2_prefill_warm) {
+                        const int fair_cap = std::max(1, moe_tier_->host_slots() / cfg_.num_layers);
+                        const int budget = std::min(moe_tier_->free_slots(), std::max(0, fair_cap - moe_tier_->layer_resident(lw.moe_layer)));
+                        if (budget > 0) {
+                            struct WarmCand { int e, wave; };
+                            std::vector<WarmCand> cands;
+                            for (int w = 1; w < (int)plan.waves.size(); ++w) {
+                                for (const auto& ld : plan.waves[(size_t)w].loads) {
+                                    const int e = ld.key % E;
+                                    if (moe_tier_->host().lookup(lw.moe_layer * E + e) < 0) cands.push_back({e, w});
+                                }
+                            }
+                            std::sort(cands.begin(), cands.end(), [&](const WarmCand& x, const WarmCand& y) {
+                                const bool xr = mc.res->resident(lw.moe_local, x.e), yr = mc.res->resident(lw.moe_local, y.e);
+                                if (xr != yr) return !xr;
+                                if (cnt_tot[(size_t)x.e] != cnt_tot[(size_t)y.e]) return cnt_tot[(size_t)x.e] > cnt_tot[(size_t)y.e];
+                                if (x.wave != y.wave) return x.wave > y.wave;
+                                return x.e < y.e;
+                            });
+                            warm_admit.assign((size_t)E, 0);
+                            const size_t n_admit = std::min<size_t>((size_t)budget, cands.size());
+                            for (size_t i = 0; i < n_admit; ++i) warm_admit[(size_t)cands[i].e] = 1;
+                        }
+                    }
+
+                    const int nw = (int)plan.waves.size();
+                    struct SCWave { std::vector<MoeLoad> loads; int fence = -1; };
+                    std::vector<SCWave> waves((size_t)nw);
+                    for (int w = 0; w < nw; ++w) {
+                        waves[(size_t)w].loads = plan.waves[(size_t)w].loads;
+                        waves[(size_t)w].fence = plan.waves[(size_t)w].fence;
+                        if (w == 0 && !waves[(size_t)w].loads.empty()) throw std::runtime_error("Fail-closed: MoE prefill wave 0 must have no loads");
+                        if (w >= 1 && waves[(size_t)w].loads.empty()) throw std::runtime_error("Fail-closed: MoE prefill wave " + std::to_string(w) + " must have loads");
+                        if (waves[(size_t)w].fence >= w) throw std::runtime_error("Fail-closed: MoE prefill wave fence is not before its wave");
+                    }
+
+                    std::vector<std::vector<int>> wave_rows0((size_t)sc, std::vector<int>((size_t)nw, 0));
+                    std::vector<std::vector<int>> wave_rows1((size_t)sc, std::vector<int>((size_t)nw, 0));
+                    std::vector<std::vector<int>> wave_tiles0((size_t)sc, std::vector<int>((size_t)nw, 0));
+                    std::vector<std::vector<int>> tile_sz_c((size_t)sc, std::vector<int>(1, 64));
+                    std::vector<int> perm_all((size_t)P_sc * top_k, 0);
+                    std::vector<int> tiles_all;
+                    std::vector<int> nt_all((size_t)sc * 64, 0);
+                    std::vector<int> tile_base((size_t)sc, 0);
+                    tiles_all.reserve((size_t)sc * ((size_t)chunk_size * top_k / 32 + E + 1) * 3);
+
+                    for (int c = 0; c < sc; ++c) {
+                        const auto& eg = lw.exp_gate_up;
+                        const auto& ed = lw.exp_down;
+                        const bool use_t128_c = (c_len[(size_t)c] >= 256 && eg.bits != 3 && ed.bits != 3 && k_moe_w4a8_tile128_ != nullptr);
+                        tile_sz_c[(size_t)c][0] = use_t128_c ? 128 : 64;
+                        const int tile_sz = tile_sz_c[(size_t)c][0];
+                        tile_base[(size_t)c] = (int)tiles_all.size() / 3;
+                        std::vector<int> row_of((size_t)E, -1), fill((size_t)E, 0);
+                        int row = 0;
+                        for (int w = 0; w < nw; ++w) {
+                            const auto& pw = plan.waves[(size_t)w];
+                            wave_rows0[(size_t)c][(size_t)w] = row;
+                            wave_tiles0[(size_t)c][(size_t)w] = (int)tiles_all.size() / 3 - tile_base[(size_t)c];
+                            const int wave_row0 = row;
+                            int ntiles_wave = 0;
+                            for (size_t ie = 0; ie < pw.experts.size(); ++ie) {
+                                const int e = pw.experts[ie];
+                                const int cnt = cnt_c[(size_t)c][(size_t)e];
+                                if (cnt == 0) continue;
+                                row_of[(size_t)e] = row;
+                                for (int j = 0; j < cnt; j += tile_sz) {
+                                    const int slot = pw.slots[ie];
+                                    if (slot < 0 || slot >= mc.S) throw std::runtime_error("Fail-closed: MoE prefill plan produced invalid slot id " + std::to_string(slot) + " outside [0, " + std::to_string(mc.S) + ")");
+                                    tiles_all.push_back(slot);
+                                    tiles_all.push_back((row - wave_row0) + j);
+                                    tiles_all.push_back(std::min(tile_sz, cnt - j));
+                                    ++ntiles_wave;
+                                }
+                                row += cnt;
+                            }
+                            wave_rows1[(size_t)c][(size_t)w] = row;
+                            nt_all[(size_t)c * 64 + w] = ntiles_wave;
+                        }
+                        const int pair0 = c_off[(size_t)c] * top_k;
+                        const int npair = c_len[(size_t)c] * top_k;
+                        for (int p = 0; p < npair; ++p) {
+                            const int e = all_topk[(size_t)pair0 + p];
+                            const int dst = pair0 + row_of[(size_t)e] + fill[(size_t)e]++;
+                            if (row_of[(size_t)e] < 0 || dst < pair0 || dst >= pair0 + npair) throw std::runtime_error("Fail-closed: layer-major MoE permutation row out of range");
+                            perm_all[(size_t)dst] = p;
+                        }
+                    }
+
+                    const size_t tiles_bytes = tiles_all.size() * sizeof(int);
+                    if (tiles_bytes > tiles_cap) throw std::runtime_error("Fail-closed: layer-major MoE tile metadata exceeds its allocation");
+                    l0_.h2d(d_lm_perm_, perm_all.data(), ids_bytes);
+                    l0_.h2d(d_lm_tiles_, tiles_all.data(), tiles_bytes);
+                    l0_.h2d(d_lm_nt_, nt_all.data(), nt_bytes);
+                    l0_.sync();
+
+                    const bool via_bcs = l0_.has_copy_engine();
+                    if (via_bcs) {
+                        for (int w = 0; w < nw; ++w) { l0_.event_host_reset(moe_ev_load(l0_, w)); l0_.event_host_reset(moe_ev_done(l0_, w)); }
+                    }
+                    auto stage = [&](int j) {
+                        if (j >= nw || waves[(size_t)j].loads.empty()) return;
+                        const auto& wv = waves[(size_t)j];
+                        const uint8_t* const* srcs = nullptr;
+                        if (moe_tier_) {
+                            if (j >= 2 && !waves[(size_t)j - 2].loads.empty()) {
+                                if (via_bcs) l0_.event_host_sync(moe_ev_load(l0_, j - 2)); else l0_.sync();
+                            }
+                            if (!warm_admit.empty()) {
+                                std::vector<uint8_t> admit_w(wv.loads.size(), 0);
+                                for (size_t i = 0; i < wv.loads.size(); ++i) admit_w[i] = warm_admit[(size_t)(wv.loads[i].key % E)];
+                                srcs = moe_tier_sources(mc, wv.loads, j & 1, admit_w.data());
+                            } else {
+                                srcs = moe_tier_sources(mc, wv.loads, j & 1);
+                            }
+                        }
+                        if (via_bcs && wv.fence >= 0) l0_.bcs_wait(moe_ev_done(l0_, wv.fence));
+                        moe_cache_issue_loads(mc, wv.loads, via_bcs, true, via_bcs ? moe_ev_load(l0_, j) : nullptr, srcs);
+                    };
+                    auto gather_c = [&](int j, int c) {
+                        const int rows = wave_rows1[(size_t)c][(size_t)j] - wave_rows0[(size_t)c][(size_t)j];
+                        if (rows == 0) return;
+                        void* perm_w = static_cast<char*>(d_lm_perm_) + ((size_t)c_off[(size_t)c] * top_k + wave_rows0[(size_t)c][(size_t)j]) * sizeof(int);
+                        l0_.launch(k_moe_gather_i8_, (uint32_t)rows, 1, 1, 128, 1, 1,
+                                   xi8_buf[(size_t)c], sx_buf[(size_t)c], perm_w, d_moe_xi8_, d_moe_sx_, lw.exp_gate_up.K, top_k);
+                    };
+                    auto expert_gemms_c = [&](int j, int c) {
+                        const int rows = wave_rows1[(size_t)c][(size_t)j] - wave_rows0[(size_t)c][(size_t)j];
+                        const int nt = nt_all[(size_t)c * 64 + j];
+                        if (rows == 0 || nt == 0) return;
+                        const auto& eg = lw.exp_gate_up;
+                        const auto& ed = lw.exp_down;
+                        const bool use_t128_c = (tile_sz_c[(size_t)c][0] == 128);
+                        ze_kernel_handle_t kmg = (eg.bits == 3) ? k_moe_w3a8_tile64_ : (use_t128_c ? k_moe_w4a8_tile128_ : k_moe_w4a8_tile64_);
+                        ze_kernel_handle_t kmd = (ed.bits == 3) ? k_moe_w3a8_tile64_ : (use_t128_c ? k_moe_w4a8_tile128_ : k_moe_w4a8_tile64_);
+                        void* perm_w = static_cast<char*>(d_lm_perm_) + ((size_t)c_off[(size_t)c] * top_k + wave_rows0[(size_t)c][(size_t)j]) * sizeof(int);
+                        void* tiles_w = static_cast<char*>(d_lm_tiles_) + ((size_t)tile_base[(size_t)c] + wave_tiles0[(size_t)c][(size_t)j]) * 3 * sizeof(int);
+                        void* nt_w = static_cast<char*>(d_lm_nt_) + ((size_t)c * 64 + j) * sizeof(int);
+                        void* sgn_d = ed.signs ? ed.signs : signs_by_k_.at(ed.K);
+                        l0_.launch(kmg, (uint32_t)(nt * ((eg.N + 127) / 128)), 1, 1, 128, 1, 1,
+                                   d_moe_xi8_, d_moe_sx_, eg.q_pack, eg.u_pack, eg.d_row, eg.bias_corr,
+                                   (void*)nullptr, tiles_w, nt_w, d_exp_gu_, rows, eg.N, eg.K, eg.E);
+                        l0_.launch(k_moe_silu_actq8_, (uint32_t)rows, 1, 1, (uint32_t)(I / 8), 1, 1,
+                                   d_exp_gu_, sgn_d, (void*)nullptr, d_moe_xi8_, d_moe_sx_, I);
+                        l0_.launch(kmd, (uint32_t)(nt * ((ed.N + 127) / 128)), 1, 1, 128, 1, 1,
+                                   d_moe_xi8_, d_moe_sx_, ed.q_pack, ed.u_pack, ed.d_row, ed.bias_corr,
+                                   perm_w, tiles_w, nt_w, exp_out_buf[(size_t)c], rows, ed.N, ed.K, ed.E);
+                    };
+                    auto wave_done = [&](int j) {
+                        if (via_bcs) l0_.ccs_barrier_signal(moe_ev_done(l0_, j));
+                        if (moe_debug_) { l0_.sync(); l0_.sync_bcs(); }
+                    };
+                    if (via_bcs) {
+                        stage(1);
+                        for (int c = 0; c < sc; ++c) { gather_c(0, c); expert_gemms_c(0, c); }
+                        wave_done(0);
+                        for (int j = 1; j < nw; ++j) {
+                            stage(j + 1);
+                            int c0 = -1;
+                            for (int c = 0; c < sc; ++c) {
+                                if (wave_rows1[(size_t)c][(size_t)j] > wave_rows0[(size_t)c][(size_t)j]) { c0 = c; break; }
+                            }
+                            if (c0 >= 0) gather_c(j, c0);
+                            if (!waves[(size_t)j].loads.empty()) l0_.ccs_wait(moe_ev_load(l0_, j));
+                            if (c0 >= 0) expert_gemms_c(j, c0);
+                            for (int c = c0 + 1; c < sc; ++c) { gather_c(j, c); expert_gemms_c(j, c); }
+                            wave_done(j);
+                        }
+                    } else {
+                        for (int j = 0; j < nw; ++j) {
+                            stage(j);
+                            for (int c = 0; c < sc; ++c) { gather_c(j, c); expert_gemms_c(j, c); }
+                            wave_done(j);
+                        }
+                    }
+                } catch (...) {
+                    moe_cache_rollback_on_error();
+                    throw;
+                }
+
+                for (int c = 0; c < sc; ++c) {
+                    const int Mc = c_len[(size_t)c];
+                    l0_.launch(k_moe_red_sh_, (uint32_t)((H + 255) / 256), (uint32_t)Mc, 1, 256, 1, 1,
+                               exp_out_buf[(size_t)c], topk_w_buf[(size_t)c], blk_buf[(size_t)c], sh_gate_buf[(size_t)c], d_sh_out_, H);
+                    l0_.d2d(blk_buf[(size_t)c], d_sh_out_, (size_t)Mc * H * 2);
+                }
+            }
+
+            if (run_lm) {
+                const int c = sc - 1;
+                const int M_last = c_len[(size_t)c];
+                l0_.launch(k_hc_comb_only_, (uint32_t)((H + 255) / 256), (uint32_t)M_last, 1, 256, 1, 1,
+                           hc_buf[(size_t)c], blk_buf[(size_t)c], inj_buf[(size_t)c], H);
+                void* src_hc = static_cast<uint16_t*>(hc_buf[(size_t)c]) + (size_t)(M_last - 1) * cfg_.hc_dim();
+                launch_hc(final_mixer_, src_hc, nullptr, nullptr, false, d_mixed_, nullptr, 1);
+                enqueue_lm_head(d_mixed_, 1, false, compute_topk);
+                l0_.d2h(h_out_tok_, d_out_tok_, sizeof(int));
+                if (dump_last_logits != nullptr) l0_.d2h(dump_last_logits, d_logits_, (size_t)cfg_.vocab_size * sizeof(float));
+            }
+            l0_.sync();
+            imm_dirty_ = false;
+            topk_ready_ = run_lm && compute_topk;
+            if (run_lm && out_next_token) *out_next_token = h_out_tok_[0];
+        } catch (...) {
+            try { l0_.sync(); } catch (...) {}
+            try {
+                if (d_router_cnt_) {
+                    l0_.memset_zero(d_router_cnt_, 64);
+                    l0_.sync();
+                }
+            } catch (...) {}
+            throw;
+        }
+
+        done += P_sc;
+        chunk_pos += sc;
+    }
+    return done;
+}
+
+
 void Qwen4Engine::enqueue_lm_head(void* h_final, int M, bool use_shadow_draft, bool compute_topk) {
     int eff_V = (use_shadow_draft && has_shadow_lm_head_ && M == 1) ? lm_head_draft_.N : vocab_local_;
     if (tp_size_ > 1 && !use_shadow_draft) compute_topk = true;

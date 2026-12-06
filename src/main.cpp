@@ -2397,6 +2397,31 @@ static int run_qwen4_session(EngineT& engine,
     const xe2::Q4PrefillCheckpoint checkpoint((pc_on && plan.system_len == 0) ? prefix_cache : nullptr, prompt, cached_tokens);
     while (pos < n_prompt) {
         if (prefill_aborted(io, pos, n_prompt, t_pre0, cached_tokens)) return 0;
+        if (engine.can_layer_major_prefill() && !use_mtp && !has_vision && !pc_on) {
+            const bool want_full_logits = (!dump_logits_path.empty() || (do_sample && !use_gpu_topk));
+            int lm_out_tok = 0;
+            const int lm_done = engine.forward_prefill_layer_major(&prompt[pos], pos, n_prompt - pos, prefill_chunk,
+                                                                   &lm_out_tok, /*compute_lm_head=*/true,
+                                                                   want_full_logits ? logits_host.data() : nullptr,
+                                                                   /*compute_topk=*/use_gpu_topk);
+            if (lm_done > 0) {
+                pos += lm_done;
+                if (pos < n_prompt) continue;
+                if (!dump_logits_path.empty()) {
+                    std::ofstream ofs(dump_logits_path, std::ios::binary);
+                    ofs.write(reinterpret_cast<const char*>(logits_host.data()), (size_t)vocab_size * sizeof(float));
+                }
+                if (!do_sample) {
+                    first_tok = lm_out_tok;
+                } else if (use_gpu_topk) {
+                    engine.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
+                    first_tok = sampler.sample_from_topk(topk_vals.data(), topk_idxs.data(), 64, sp);
+                } else {
+                    first_tok = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
+                }
+                break;
+            }
+        }
         const int chunk = (plan.system_len > 0)
             ? plan.clamp_chunk_end(pos, std::min(prefill_chunk, n_prompt - pos))
             : checkpoint.chunk_size(pos, prefill_chunk);

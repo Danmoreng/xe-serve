@@ -764,6 +764,10 @@ public:
                        int* out_next_tokens, bool compute_lm_head = true,
                        float* dump_last_logits = nullptr, bool is_verify = false,
                        bool compute_topk = true);
+    bool can_layer_major_prefill() const;
+    int forward_prefill_layer_major(const int* tok_ids, int pos0, int n_tokens, int chunk_size,
+                                    int* out_next_token, bool compute_lm_head, float* dump_last_logits,
+                                    bool compute_topk = false);
 
     // Commit n_commit accepted tokens (1 <= n_commit <= M_verify) onto GDN S_state, GDN conv_ring, PLE ring, and token_history_!
     // defer (XE_ASYNC_COMMIT): a commit that replays its graph is left in flight; the next sync of the replay
@@ -925,6 +929,8 @@ public:
                        int* out_next_tokens, bool compute_lm_head = true,
                        float* dump_last_logits = nullptr, bool is_verify = false,
                        bool compute_topk = true);
+    bool can_layer_major_prefill() const { return false; }
+    int forward_prefill_layer_major(const int*, int, int, int, int*, bool, float*, bool = false) { return 0; }
     // defer: every rank whose commit replays its graph leaves it in flight. Rank 0's completes under the
     // drafter's next queue sync; each rank waits for its own before its host stage is rewritten (next forward).
     void commit_verify(const int* tok_ids, int pos0, int n_commit, bool defer = false);
