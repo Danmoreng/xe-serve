@@ -5,6 +5,7 @@
 #include <cstring>
 #include <fstream>
 #include <cstdlib>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -120,9 +121,12 @@ struct Q4LiveSlotState {
 //                      S, and the continuation is chunked like a cold run.
 //   ladder checkpoint  prompts reaching 8192 tokens: at the first natural boundary at or past each
 //                      8192 * 2^j rung (no forced split).
-//   tail checkpoint    a request with a system boundary whose prompt does not end on a natural boundary:
-//                      the last natural boundary >= 64 tokens before the end, so the next turn resumes
-//                      from a boundary a cold run also has.
+//   tail checkpoint    a request whose prompt does not end on a natural boundary: the last natural
+//                      boundary >= 64 tokens before the end, so the next turn resumes from a boundary
+//                      a cold run also has. Applies with and without a system boundary.
+//   end checkpoint     a prompt that ends on a natural boundary is served by its own end-of-prompt
+//                      snapshot (taken by the system path, or by Q4PrefillCheckpoint without a system
+//                      boundary), so it needs no tail.
 //
 // "Natural" means 64-row aligned: a multiple of 64 before the system split, S + 64k after it
 // (q4_natural_boundary). A run that itself started from a non-natural length (a live slot or a legacy
@@ -149,8 +153,13 @@ struct Tier2CheckpointPlan {
     bool tail_on = false;
     int64_t next_ladder = 0;
 
+    // `snapshot_fits` answers whether a capture of `len` tokens would actually be stored. Forcing a
+    // chunk boundary regroups the GDN recurrence, so it is only worth doing when a snapshot will really
+    // be taken there; a request whose snapshot cannot fit the budget runs unperturbed instead of paying
+    // for a boundary nothing will reuse. Unset: the boundary is always forced (historical behaviour).
     static Tier2CheckpointPlan make(const Q4PrefixCache* cache, int n_prompt, int cached_tokens,
-                                    int system_prefix_tokens); // defined below Q4PrefixCache
+                                    int system_prefix_tokens,
+                                    const std::function<bool(int)>& snapshot_fits = {}); // defined below Q4PrefixCache
 
     // End of the chunk that starts at `pos` when the caller's cap allows `max_end`.
     int clamp_chunk_end(int pos, int max_len) const {
@@ -361,7 +370,8 @@ public:
 };
 
 inline Tier2CheckpointPlan Tier2CheckpointPlan::make(const Q4PrefixCache* cache, int n_prompt,
-                                                     int cached_tokens, int system_prefix_tokens) {
+                                                     int cached_tokens, int system_prefix_tokens,
+                                                     const std::function<bool(int)>& snapshot_fits) {
     Tier2CheckpointPlan p;
     p.n_prompt = n_prompt;
     // XE_NO_TIER2_MID keeps the pre-split numerics and the end-of-prompt-only snapshots of earlier
@@ -375,12 +385,18 @@ inline Tier2CheckpointPlan Tier2CheckpointPlan::make(const Q4PrefixCache* cache,
         const int aligned = system_prefix_tokens & ~63;
         if (aligned >= kMinSystemPrefix) {
             p.system_len = aligned;
-            if (cached_tokens < aligned) p.split_at = aligned;
+            // An unset predicate never silently disables the system checkpoint.
+            const bool will_store = !snapshot_fits || snapshot_fits(aligned);
+            if (cached_tokens < aligned && will_store) p.split_at = aligned;
         }
     }
     p.can_save = q4_natural_boundary(cached_tokens, p.system_len);
-    // A prompt that ends on a natural boundary is served by its own end-of-prompt snapshot.
-    p.tail_on = p.can_save && p.system_len > 0 && (n_prompt > p.system_len + kTailMargin) && !q4_natural_boundary(n_prompt, p.system_len);
+    // A prompt that ends on a natural boundary is served by its own end-of-prompt snapshot. Any other
+    // prompt gets the tail checkpoint, with or without a system boundary: Q4PrefillCheckpoint no longer
+    // forces the final chunk to end at n_prompt - 1 (that regrouped the GDN recurrence on every request
+    // with a cache budget and changed cold-run outputs), so the tail provides the reuse at a natural
+    // 64-row boundary and the chunking stays whatever the caller's cap produces.
+    p.tail_on = p.can_save && (n_prompt > p.system_len + kTailMargin) && !q4_natural_boundary(n_prompt, p.system_len);
     p.next_ladder = p.can_save ? kLadderBase : 0;
     return p;
 }

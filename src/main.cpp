@@ -1915,7 +1915,12 @@ private:
                     job->mtp_ready = want_mtp;
                     job->tier2 = xe2::Tier2CheckpointPlan::make(
                         pc_on ? prefix_cache_ : nullptr, (int)job->req.prompt_ids.size(), job->cached_tokens,
-                        job->req.system_prefix_tokens);
+                        job->req.system_prefix_tokens,
+                        [this, &job, pc_on](int len) {
+                            if (!pc_on || len <= 0) return false;
+                            if (!prefix_cache_->len_possible(len, job->mtp_ready, false)) return false;
+                            return engine_.prefix_snapshot_bytes(len, job->mtp_ready) <= prefix_cache_->max_bytes();
+                        });
                     active.push_back(job);
                     if (active.size() > 1) {
                         for (auto& a : active) a->mtp_ready = false;
@@ -2343,9 +2348,16 @@ static int run_qwen4_session(EngineT& engine,
     }
     if (has_vision) engine.set_vision_context(*vision_ctx);
     // Chunk split + mid-prompt checkpoints of this prefill (bit-exact only on a chunk end: see the header).
-    // pc_on is false when has_vision is true, so multimodal prompts never create or restore Tier-2 snapshots.
+    // Forcing a chunk boundary regroups the GDN recurrence and changes the run, so the system split is
+    // only forced when a snapshot of it would actually be stored; a request whose capture cannot fit
+    // the budget runs unperturbed rather than paying for a boundary nothing will reuse.
+    auto snapshot_fits = [&](int len) {
+        if (!pc_on || len <= 0) return false;
+        if (!prefix_cache->len_possible(len, use_mtp_early, false)) return false;
+        return engine.prefix_snapshot_bytes(len, use_mtp_early) <= prefix_cache->max_bytes();
+    };
     xe2::Tier2CheckpointPlan plan = xe2::Tier2CheckpointPlan::make(
-        pc_on ? prefix_cache : nullptr, n_prompt, cached_tokens, system_prefix_tokens);
+        pc_on ? prefix_cache : nullptr, n_prompt, cached_tokens, system_prefix_tokens, snapshot_fits);
     if (live_state) live_state->invalidate();
     auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
     const int vocab_size = engine.cfg_.vocab_size;
@@ -2822,8 +2834,15 @@ static int run_qwen4_dflash2_session(EngineT& engine,
     std::vector<int>   topk_idxs((size_t)(1 + k_max) * 64);
 
     // Chunk split + mid-prompt checkpoints of this prefill (bit-exact only on a chunk end: see the header).
+    // The system split is only forced when a snapshot of it would actually be stored, so a request
+    // whose capture cannot fit the budget runs unperturbed instead of regrouping its GDN rows.
+    auto snapshot_fits = [&](int len) {
+        if (!pc_on || len <= 0) return false;
+        if (!prefix_cache->len_possible(len, false, true)) return false;
+        return engine.prefix_snapshot_bytes(len, false) + df.kv_snapshot_bytes(len) <= prefix_cache->max_bytes();
+    };
     xe2::Tier2CheckpointPlan plan = xe2::Tier2CheckpointPlan::make(
-        pc_on ? prefix_cache : nullptr, n_prompt, cached_tokens, system_prefix_tokens);
+        pc_on ? prefix_cache : nullptr, n_prompt, cached_tokens, system_prefix_tokens, snapshot_fits);
     const int ingest_from = std::max(0, n_prompt - df.cfg().sliding_window); // drafter attends to the last window only
     int pos = cached_tokens;
     int first_tok = 0;

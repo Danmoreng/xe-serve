@@ -4,12 +4,13 @@
 
 namespace xe2 {
 
-// At least one token must be forwarded after restoring a strict prefix to produce fresh
-// logits. Save before that token while the target and the optional drafter agree on a position.
+// End-of-prompt snapshot of a request without a Tier-2 system boundary. The target and the optional
+// drafter must agree on the snapshot position when it is taken.
 class Q4PrefillCheckpoint {
     Q4PrefixCache* cache_;
     const std::vector<int>& prompt_;
-    int position_ = 0;
+    int position_ = 0;          // snapshot length (0: none)
+    bool clamp_for_save_ = false;
 
     template <class Capture>
     void maybe_save(int pos, Capture capture) const {
@@ -23,15 +24,34 @@ class Q4PrefillCheckpoint {
     }
 
 public:
+    // Where the snapshot goes, and whether the chunking has to bend to reach it:
+    //   - a prompt that ends on a natural 64-row boundary: the whole prompt. The end of the last chunk is
+    //     already a natural boundary, nothing is forced, and a later prompt that extends this one restores
+    //     it. (A strict prefix is required, so an identical repeat of such a prompt cannot use it.)
+    //   - a prompt of at most Tier2CheckpointPlan::kTailMargin tokens that does not end on one: the prompt
+    //     minus its final token (a restore must forward at least one token for fresh logits), with the last
+    //     chunk forced to start there. Such a prompt fits in one chunk, so no other boundary exists.
+    //   - any other prompt: no snapshot here. Forcing the last chunk to end at n_prompt - 1 regrouped the
+    //     GDN recurrence on every request with a cache budget and changed cold-run outputs that restore
+    //     nothing. The Tier-2 tail checkpoint gives the same reuse at a natural boundary instead.
     Q4PrefillCheckpoint(Q4PrefixCache* cache, const std::vector<int>& prompt, int cached_tokens)
         : cache_(cache), prompt_(prompt) {
         const int length = static_cast<int>(prompt.size());
-        if (cache_ && cache_->should_save(length, cached_tokens)) position_ = length >= 33 ? length - 1 : length;
+        if (!cache_ || !cache_->should_save(length, cached_tokens)) return;
+        if (q4_natural_boundary(length, 0)) {
+            position_ = length;
+        } else if (length <= Tier2CheckpointPlan::kTailMargin) {
+            position_ = length >= 33 ? length - 1 : length;
+            clamp_for_save_ = true;
+        }
     }
 
+    // Chunk size for the chunk starting at `pos`: natural (the caller's cap, bounded by the prompt end)
+    // except for a short prompt that still needs its forced save boundary.
     int chunk_size(int pos, int limit) const {
-        const int end = position_ > pos ? position_ : static_cast<int>(prompt_.size());
-        return std::min(limit, end - pos);
+        const int natural = std::min(limit, static_cast<int>(prompt_.size()) - pos);
+        if (!clamp_for_save_ || position_ <= pos) return natural;
+        return std::min(natural, position_ - pos);
     }
 
     template <class Engine>

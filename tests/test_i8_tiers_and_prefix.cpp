@@ -490,7 +490,8 @@ static void test_plan() {
     // Too short a system block, or none: nothing is forced, historical behaviour.
     for (int sys : {0, 255, -5}) {
         Tier2CheckpointPlan p = Tier2CheckpointPlan::make(&cache, nA, 0, sys);
-        CHECK(p.system_len == 0 && p.split_at == 0 && p.can_save && !p.tail_on);
+        // No system boundary: nothing is forced. The tail checkpoint applies (nA is not a natural end).
+        CHECK(p.system_len == 0 && p.split_at == 0 && p.can_save && p.tail_on);
         CHECK(p.split_len_for(nA) == 0);
         CHECK(p.keep_end_entry(317));  // any end-of-prompt length is still stored
         CHECK(p.next_ladder == 8192);
@@ -513,10 +514,11 @@ static void test_plan() {
     // Ladder: a snapshot at the first natural boundary at or past each 8192 * 2^j rung.
     {
         Tier2CheckpointPlan p = Tier2CheckpointPlan::make(&cache, 20000, 0, 0);
-        CHECK(p.system_len == 0 && p.split_at == 0 && p.can_save && !p.tail_on);
+        CHECK(p.system_len == 0 && p.split_at == 0 && p.can_save && p.tail_on);
         const auto steps = simulate(p, 1024, 0);
-        CHECK((takes_of(steps) == std::vector<int>{8192, 16384}));
-        // Past the last rung, nothing is taken near the end of a request without a system boundary.
+        // Two rungs, then the tail: 20000 is not a natural end, so the last chunk end more than 64 tokens
+        // before it (19456) is taken, a boundary a cold run of any longer prompt also has.
+        CHECK((takes_of(steps) == std::vector<int>{8192, 16384, 19456}));
         CHECK(p.keep_end_entry(19456));
         Tier2CheckpointPlan q = Tier2CheckpointPlan::make(&cache, 20000, 0, 0);
         CHECK(q.checkpoint_len(4096, 1024) == 0);
@@ -524,8 +526,42 @@ static void test_plan() {
         CHECK(q.checkpoint_len(9216, 1024) == 0);
         CHECK(q.checkpoint_len(16384, 1024) == 16384);
         CHECK(q.checkpoint_len(17408, 1024) == 0);
-        CHECK(q.checkpoint_len(19456, 1024) == 0);
+        CHECK(q.checkpoint_len(19456, 1024) == 19456);  // the tail
         CHECK(q.split_len_for(8192) == 0);
+    }
+    // Without a system boundary the tail follows the same rule as with one: only a prompt that does not
+    // end on a natural boundary, and only when more than kTailMargin tokens follow the system boundary
+    // (0 here). A prompt that does end on one is served by its own end-of-prompt snapshot instead.
+    for (int n : {65, 127, 1000, 2049, 20000}) {
+        Tier2CheckpointPlan p = Tier2CheckpointPlan::make(&cache, n, 0, 0);
+        CHECK(p.tail_on == (n % 64 != 0));
+    }
+    for (int n : {64, 128, 1024, 8192, 20032}) CHECK(!Tier2CheckpointPlan::make(&cache, n, 0, 0).tail_on);
+    for (int n : {1, 33, 63, 64}) CHECK(!Tier2CheckpointPlan::make(&cache, n, 0, 0).tail_on);
+    // A run that starts off the 64-row grid never takes a tail, with or without a system boundary.
+    CHECK(!Tier2CheckpointPlan::make(&cache, 1500, 37, 0).tail_on);
+    // snapshot_fits: the system boundary is forced only when a snapshot of it would be stored. The
+    // predicate is asked about the aligned boundary, the plan keeps that boundary as system_len either way,
+    // and an unset predicate keeps the historical forced split.
+    {
+        int asked = -1;
+        const auto fits = [&](bool answer) {
+            return [&asked, answer](int len) { asked = len; return answer; };
+        };
+        Tier2CheckpointPlan yes = Tier2CheckpointPlan::make(&cache, 1500, 0, 300, fits(true));
+        CHECK(asked == 256 && yes.system_len == 256 && yes.split_at == 256);
+        asked = -1;
+        Tier2CheckpointPlan no = Tier2CheckpointPlan::make(&cache, 1500, 0, 300, fits(false));
+        CHECK(asked == 256 && no.system_len == 256 && no.split_at == 0 && no.can_save);
+        CHECK(no.clamp_chunk_end(0, 512) == 512);  // the run is not split at 256
+        CHECK(Tier2CheckpointPlan::make(&cache, 1500, 0, 300).split_at == 256);
+        // Resuming at or past the boundary needs no split and never asks.
+        asked = -1;
+        Tier2CheckpointPlan past = Tier2CheckpointPlan::make(&cache, 1500, 256, 300, fits(false));
+        CHECK(past.split_at == 0 && past.system_len == 256);
+        // Below the minimum system prefix there is no boundary to ask about.
+        asked = -1;
+        CHECK(Tier2CheckpointPlan::make(&cache, 1500, 0, 255, fits(true)).system_len == 0 && asked == -1);
     }
     // A ladder rung never fires from a non-reproducible run.
     {
@@ -637,6 +673,7 @@ static void test_chunk_invariant() {
                 const auto steps = simulate(Tier2CheckpointPlan::make(&cache, n, 0, S), cap, 0);
                 for (const auto& s : steps) {
                     if (s.take) CHECK(ends_with(steps, s.take));
+                    if (s.take && S == 0) CHECK(q4_natural_boundary(s.take, 0));
                 }
             }
         }

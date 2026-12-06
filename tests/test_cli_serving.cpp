@@ -129,16 +129,47 @@ int main() {
     assert(turns == 3 && lengths[0] < lengths[1] && lengths[0] == lengths[2]);
     assert(output.str().find("cached=1 generated=1") != std::string::npos);
 
+    // Q4PrefillCheckpoint: chunking stays natural (no forced n_prompt - 1 boundary, which regrouped the GDN
+    // rows of every cold run with a cache budget). A prompt ending on a 64-row boundary snapshots itself at
+    // the end of its last chunk; a short prompt keeps its forced boundary; any other prompt takes no
+    // snapshot here (the Tier-2 tail checkpoint covers it).
     Q4PrefixCache cache(true, 4);
     std::vector<int> prompt(8192, 12);
     const Q4PrefillCheckpoint cold(&cache, prompt, 0);
     const Q4PrefillCheckpoint restored(&cache, prompt, 8191);
     const Q4PrefillCheckpoint disabled(nullptr, prompt, 0);
     assert(cold.chunk_size(0, 2048) == 2048);
-    assert(cold.chunk_size(6144, 2048) == 2047);
+    assert(cold.chunk_size(6144, 2048) == 2048);
     assert(cold.chunk_size(8191, 2048) == 1);
     assert(restored.chunk_size(6144, 2048) == 2048);
     assert(disabled.chunk_size(6144, 2048) == 2048);
+    {
+        // Off the 64-row grid and long: never clamped to n_prompt - 1, never saved here.
+        std::vector<int> odd(8200, 12);
+        const Q4PrefillCheckpoint c(&cache, odd, 0);
+        assert(c.chunk_size(6144, 2048) == 2048 && c.chunk_size(8192, 2048) == 8);
+        struct Probe {
+            int snapshots = 0;
+            size_t prefix_snapshot_bytes(int, bool) const { return 0; }
+            std::shared_ptr<Q4PrefixEntry> capture_prefix_entry(const std::vector<int>&, bool) {
+                ++snapshots;
+                return std::make_shared<Q4PrefixEntry>();
+            }
+        } probe;
+        for (int pos = 0; pos < (int)odd.size();) {
+            pos += c.chunk_size(pos, 2048);
+            c.save(pos, probe, false);
+        }
+        assert(probe.snapshots == 0);
+        // A short prompt keeps the forced boundary: its only chunk ends one token early.
+        std::vector<int> shorty(50, 12);
+        const Q4PrefillCheckpoint s(&cache, shorty, 0);
+        assert(s.chunk_size(0, 2048) == 49 && s.chunk_size(49, 2048) == 1);
+        // A 64-token prompt is natural: one chunk, snapshot at its end.
+        std::vector<int> natural64(64, 12);
+        const Q4PrefillCheckpoint n64(&cache, natural64, 0);
+        assert(n64.chunk_size(0, 2048) == 64);
+    }
 
     struct Target {
         int committed = 0;
@@ -156,11 +187,15 @@ int main() {
         int committed = 0;
         void capture_kv_snapshot(std::vector<std::vector<uint8_t>>& keys,
                                  std::vector<std::vector<uint8_t>>& values) {
-            assert(committed == 8191);
+            assert(committed == 8192);
             keys = {{1, 2}};
             values = {{3, 4}};
         }
     };
+    // The next turn extends the prompt, so the end-of-prompt snapshot is a strict prefix of it. An identical
+    // repeat is not (a restore must forward at least one token), which is why the lookup uses `extended`.
+    std::vector<int> extended = prompt;
+    extended.insert(extended.end(), {7, 8, 9});
 
     Target mtp_target;
     for (int pos = 0; pos < (int)prompt.size();) {
@@ -168,19 +203,22 @@ int main() {
         mtp_target.committed = pos;
         cold.save(pos, mtp_target, true);
     }
-    const auto mtp_match = cache.find_best(prompt, true, false);
-    assert(mtp_target.snapshots == 1 && mtp_match && mtp_match->tokens.size() == prompt.size() - 1);
+    assert(mtp_target.snapshots == 1);
+    assert(!cache.find_best(prompt, true, false));
+    const auto mtp_match = cache.find_best(extended, true, false);
+    assert(mtp_match && mtp_match->tokens.size() == prompt.size());
 
+    cache.clear();
     Target dflash_target;
     Drafter dflash;
     for (int pos = 0; pos < (int)prompt.size();) {
-        // This last prefill chunk could otherwise step over the checkpoint.
         pos += cold.chunk_size(pos, 1024);
         dflash_target.committed = dflash.committed = pos;
         cold.save_dflash(pos, dflash_target, dflash);
     }
-    const auto dflash_match = cache.find_best(prompt, false, true);
-    assert(dflash_target.snapshots == 1 && dflash_match && dflash_match->tokens.size() == prompt.size() - 1);
+    assert(dflash_target.snapshots == 1);
+    const auto dflash_match = cache.find_best(extended, false, true);
+    assert(dflash_match && dflash_match->tokens.size() == prompt.size());
     assert(dflash_match->df_k_cache.at(0).at(1) == 2 && dflash_match->df_v_cache.at(0).at(1) == 4);
     std::printf("TEST-CLI-SERVING-PASS\n");
 }
