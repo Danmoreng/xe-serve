@@ -1133,7 +1133,15 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_moe_x4_dn_bf16_xmx_grp_routed_ = l0_.try_get_kernel(mod_q4m128_, "qwen4_moe_x4_down_bf16_xmx_grp_routed");
     {
         const char* e = std::getenv("XE_NO_MOE_DEC_FAST");
-        moe_dec_fast_ = !(e != nullptr && e[0] != '\0' && std::strcmp(e, "0") != 0);
+        const bool all_fast_present =
+            k_moe_x3_gu_fast_ != nullptr &&
+            k_moe_x4_gu_fast_ != nullptr &&
+            k_moe_x4_dn_fast_ != nullptr &&
+            k_moe_x3_dn_fast_ != nullptr &&
+            k_moe_x4_dn_fast_m2_ != nullptr &&
+            k_moe_x4_gu_bf16_xmx_grp_routed_ != nullptr &&
+            k_moe_x4_dn_bf16_xmx_grp_routed_ != nullptr;
+        moe_dec_fast_ = all_fast_present && !(e != nullptr && e[0] != '\0' && std::strcmp(e, "0") != 0);
     }
     moe_grp_verify_ = env_switch("XE_MOE_GRP_VERIFY", true);
     minv_m_max_     = env_switch("XE_VERIFY_MINV", true) ? 8 : 4;
@@ -1401,6 +1409,7 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
         if (cfg_.rotary_dim != 64) bad.push_back("rotary_dim != 64: RoPE kernels assume 32 inverse-frequency pairs");
         if (cfg_.hc_lowrank != 256) bad.push_back("hc_lowrank != 256: fused Hyper-Connection kernels assume a 256-wide low-rank projection");
         if (cfg_.gdn_conv_kernel != 4) bad.push_back("linear_conv_kernel_dim != 4: GDN convolution kernels assume kernel width 4");
+        if (cfg_.ple_conv_kernel != 4) bad.push_back("ple_conv_kernel_size != 4: PLE convolution kernels assume kernel width 4");
         if (cfg_.indexer_compress_ratio != 4 || cfg_.indexer_budget != 2048) bad.push_back("QSA indexer compression/budget != 4x/2048: pooling and topk512 kernels assume those constants");
         if (cfg_.ple_embed_dim != 2048) bad.push_back("ple_embed_dim != 2048: the n-gram table gather is width-parameterized (header v2, num_heads x 128), but PLE key/value projection shapes and the 20-head table hash fan-out are not qualified end to end");
         if (!bad.empty()) {
@@ -2993,7 +3002,7 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
         } else {
             // d_moe_x_rot_ was already FWHT-128 rotated once above for the shared expert; reuse it!
             ze_kernel_handle_t kf_gu = (eg.bits == 3) ? k_moe_x3_gu_fast_ : k_moe_x4_gu_fast_;
-            const bool use_fast_gu = moe_dec_fast_ && kf_gu != nullptr && (I & 15) == 0 && (eg.K & 127) == 0;
+            const bool use_fast_gu = moe_dec_fast_ && cfg_.top_k == 8 && kf_gu != nullptr && (I & 15) == 0 && (eg.K & 127) == 0;
             ze_kernel_handle_t kg = use_fast_gu ? kf_gu : ((eg.bits == 3) ? k_moe_x3_gu_prerot_ : k_moe_x4_gu_prerot_);
             l0_.launch(kg, (uint32_t)((I + 15) / 16), (uint32_t)P, 1, use_fast_gu ? 128u : 64u, 1, 1,
                        d_moe_x_rot_, eg.q_pack, eg.u_pack, eg.d_row, eg.bias_corr,
@@ -3014,7 +3023,7 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
     } else if (M <= max_decode_batch_ && (eg.bits == 4 || eg.bits == 3) && (ed.bits == 4 || ed.bits == 3)) {
         ze_kernel_handle_t kf_gu = (eg.bits == 3) ? k_moe_x3_gu_fast_ : k_moe_x4_gu_fast_;
         ze_kernel_handle_t kf_dn = (ed.bits == 3) ? k_moe_x3_dn_fast_ : (M >= 2 ? k_moe_x4_dn_fast_m2_ : k_moe_x4_dn_fast_);
-        const bool use_fast_gu = moe_dec_fast_ && kf_gu != nullptr && (I & 15) == 0 && (eg.K & 127) == 0;
+        const bool use_fast_gu = moe_dec_fast_ && cfg_.top_k == 8 && kf_gu != nullptr && (I & 15) == 0 && (eg.K & 127) == 0;
         const bool use_fast_dn = moe_dec_fast_ && cfg_.top_k == 8 && kf_dn != nullptr && (ed.N & 15) == 0 && (ed.K & 127) == 0;
         ze_kernel_handle_t kg = use_fast_gu ? kf_gu : ((eg.bits == 3) ? k_moe_x3_gu_prerot_ : k_moe_x4_gu_prerot_);
         l0_.launch(kg, (uint32_t)((I + 15) / 16), (uint32_t)P, 1, use_fast_gu ? 128u : 64u, 1, 1,
@@ -3690,8 +3699,15 @@ const uint8_t* const* Qwen4Engine::moe_tier_sources(const MoeClass& mc, const st
 
 void Qwen4Engine::moe_cache_rollback_on_error() noexcept {
     l0_.active_cl_ = l0_.cmdlist_;
-    try { l0_.sync(); } catch (...) {}
-    try { if (l0_.has_copy_engine()) l0_.sync_bcs(); } catch (...) {}
+    bool drain_failed = false;
+    try { l0_.sync(); } catch (...) { drain_failed = true; }
+    try { if (l0_.has_copy_engine()) l0_.sync_bcs(); } catch (...) { drain_failed = true; }
+    if (drain_failed) {
+        fatal_dma_fault_ = true;
+        if (moe_tier_) (void)moe_tier_.release();
+        moe_loads_pending_ = false;
+        return;
+    }
     for (auto& mc : moe_classes_) {
         try { if (mc.res) mc.res->reset(); } catch (...) {}
     }
@@ -3702,26 +3718,41 @@ void Qwen4Engine::moe_cache_rollback_on_error() noexcept {
             l0_.memset_zero(d_router_cnt_, 64);
             l0_.sync();
         }
-    } catch (...) {}
+    } catch (...) { fatal_dma_fault_ = true; }
 }
 
 void Qwen4Engine::recover_step_on_error(bool sync_replay_queue) noexcept {
     l0_.active_cl_ = l0_.cmdlist_;
     if (sync_replay_queue) {
-        try { l0_.sync_queue(); } catch (...) {}
+        try { l0_.sync_queue(); } catch (...) { fatal_dma_fault_ = true; }
     }
     if (moe_slots_ > 0) {
         moe_cache_rollback_on_error();
     } else {
-        try { l0_.sync(); } catch (...) {}
-        try {
-            if (d_router_cnt_) {
-                l0_.memset_zero(d_router_cnt_, 64);
-                l0_.sync();
-            }
-        } catch (...) {}
+        bool sync_ok = true;
+        try { l0_.sync(); } catch (...) { fatal_dma_fault_ = true; sync_ok = false; }
+        if (sync_ok) {
+            try {
+                if (d_router_cnt_) {
+                    l0_.memset_zero(d_router_cnt_, 64);
+                    l0_.sync();
+                }
+            } catch (...) { fatal_dma_fault_ = true; }
+        }
     }
     imm_dirty_ = false;
+}
+
+void Qwen4Engine::recover_multi_slot_on_error() noexcept {
+    if (transient_cl_) {
+        bool q_ok = true;
+        try { l0_.sync_queue(); } catch (...) { fatal_dma_fault_ = true; q_ok = false; }
+        if (q_ok) {
+            try { l0_.destroy_recorded(transient_cl_); } catch (...) {}
+        }
+        transient_cl_ = nullptr;
+    }
+    recover_step_on_error(true);
 }
 
 void Qwen4Engine::moe_cache_wait_loads() {
@@ -3986,9 +4017,14 @@ bool Qwen4Engine::can_layer_major_prefill() const {
            dflash_tap_slot_.empty() && !l0_.ts_enabled_;
 }
 
+void Qwen4Engine::check_not_poisoned() const {
+    if (fatal_dma_fault_) throw std::runtime_error("Fail-closed: engine poisoned after unrecoverable GPU DMA drain failure; restart process");
+}
+
 int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n_tokens, int chunk_size,
                                              int* out_next_token, bool compute_lm_head, float* dump_last_logits,
                                              bool compute_topk, const std::function<bool()>& should_abort) {
+    check_not_poisoned();
     if (!can_layer_major_prefill() || tok_ids == nullptr || n_tokens <= 0) return 0;
     if (pos0 < 0 || pos0 + n_tokens > max_seq_) throw std::runtime_error("Position exceeds max_seq");
     if (chunk_size <= max_decode_batch_ || chunk_size > max_batch_) return 0;
@@ -4030,11 +4066,10 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
 
     constexpr uint64_t kL0Margin = 1024ULL * 1024ULL * 1024ULL;
     constexpr uint64_t kExtraSlack = 8ULL * 1024ULL * 1024ULL;
-    const uint64_t avail_vram = (l0_.total_vram_bytes_ == 0)
-        ? UINT64_MAX / 4
-        : ((l0_.total_vram_bytes_ > l0_.alloc_device_bytes_ + kL0Margin + kExtraSlack)
-           ? (l0_.total_vram_bytes_ - l0_.alloc_device_bytes_ - kL0Margin - kExtraSlack)
-           : 0);
+    if (l0_.total_vram_bytes_ == 0) return 0; // fail closed: unknown VRAM falls back to chunk-major prefill
+    const uint64_t avail_vram = (l0_.total_vram_bytes_ > l0_.alloc_device_bytes_ + kL0Margin + kExtraSlack)
+        ? (l0_.total_vram_bytes_ - l0_.alloc_device_bytes_ - kL0Margin - kExtraSlack)
+        : 0;
     int max_sc = 0;
     for (int sc = n_cand; sc >= 2; --sc) {
         if (sc_bytes(sc) <= avail_vram) { max_sc = sc; break; }
@@ -4043,11 +4078,16 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
 
     struct TempDevs {
         L0Runtime& l0;
+        bool& fatal_fault;
         std::vector<std::pair<void*, size_t>> ptrs;
-        explicit TempDevs(L0Runtime& r) : l0(r) {}
+        explicit TempDevs(L0Runtime& r, bool& fatal) : l0(r), fatal_fault(fatal) {}
         ~TempDevs() {
+            if (fatal_fault) return;
             for (auto it = ptrs.rbegin(); it != ptrs.rend(); ++it) {
-                try { l0.free_device(it->first, it->second); } catch (...) {}
+                try { l0.free_device(it->first, it->second); } catch (...) {
+                    fatal_fault = true;
+                    break;
+                }
             }
         }
         void* alloc(size_t bytes) {
@@ -4062,13 +4102,23 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
 
     struct DmaDrainGuard {
         L0Runtime& l0;
+        bool& fatal_fault;
         bool armed = true;
-        explicit DmaDrainGuard(L0Runtime& r) : l0(r) {}
+        std::vector<std::unique_ptr<std::vector<int>>*> pinned;
+        explicit DmaDrainGuard(L0Runtime& r, bool& fatal) : l0(r), fatal_fault(fatal) {}
         void disarm() noexcept { armed = false; }
-        ~DmaDrainGuard() {
+        void pin(std::unique_ptr<std::vector<int>>& v) { pinned.push_back(&v); }
+        ~DmaDrainGuard() noexcept {
             if (!armed) return;
-            try { l0.sync(); } catch (...) {}
-            try { if (l0.has_copy_engine()) l0.sync_bcs(); } catch (...) {}
+            bool drain_failed = false;
+            try { l0.sync(); } catch (...) { drain_failed = true; }
+            try { if (l0.has_copy_engine()) l0.sync_bcs(); } catch (...) { drain_failed = true; }
+            if (drain_failed) {
+                fatal_fault = true;
+                for (auto* p : pinned) {
+                    if (p != nullptr && *p) (void)p->release();
+                }
+            }
         }
     };
 
@@ -4105,7 +4155,7 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
         const size_t tiles_cap   = (size_t)sc * ((size_t)chunk_size * top_k / 32 + E + 1) * 3 * sizeof(int);
         const size_t nt_bytes    = (size_t)sc * 64 * sizeof(int);
 
-        TempDevs td(l0_);
+        TempDevs td(l0_, fatal_dma_fault_);
         std::vector<void*> hc_buf((size_t)sc), blk_buf((size_t)sc), inj_buf((size_t)sc), topk_w_buf((size_t)sc),
                            sh_gate_buf((size_t)sc), exp_out_buf((size_t)sc), xi8_buf((size_t)sc), sx_buf((size_t)sc);
         hc_buf[0] = d_hc_state_; blk_buf[0] = d_blk_out_; inj_buf[0] = d_hc_inj_;
@@ -4129,10 +4179,12 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
         void* d_lm_nt_        = td.alloc(nt_bytes);
 
         try {
-            std::vector<int> pos_vec((size_t)P_sc);
+            auto pos_vec_owner = std::make_unique<std::vector<int>>((size_t)P_sc);
+            std::vector<int>& pos_vec = *pos_vec_owner;
             for (int i = 0; i < P_sc; ++i) pos_vec[(size_t)i] = pos0 + sc_tok0 + i;
             {
-                DmaDrainGuard dma_guard(l0_);
+                DmaDrainGuard dma_guard(l0_, fatal_dma_fault_);
+                dma_guard.pin(pos_vec_owner);
                 l0_.h2d(d_lm_positions_, pos_vec.data(), pos_bytes);
                 l0_.sync();
                 dma_guard.disarm();
@@ -4293,9 +4345,11 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
 
                 auto& mc = moe_classes_[(size_t)lw.moe_cache_idx];
                 moe_cache_begin_forward(lw, P_sc);
-                std::vector<int> all_topk((size_t)P_sc * top_k);
+                auto all_topk_owner = std::make_unique<std::vector<int>>((size_t)P_sc * top_k);
+                std::vector<int>& all_topk = *all_topk_owner;
                 {
-                    DmaDrainGuard dma_guard(l0_);
+                    DmaDrainGuard dma_guard(l0_, fatal_dma_fault_);
+                    dma_guard.pin(all_topk_owner);
                     l0_.d2h(all_topk.data(), d_lm_topk_ids_, ids_bytes);
                     l0_.sync();
                     if (l0_.has_copy_engine()) l0_.sync_bcs();
@@ -4375,9 +4429,12 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                     std::vector<std::vector<int>> wave_rows1((size_t)sc, std::vector<int>((size_t)nw, 0));
                     std::vector<std::vector<int>> wave_tiles0((size_t)sc, std::vector<int>((size_t)nw, 0));
                     std::vector<std::vector<int>> tile_sz_c((size_t)sc, std::vector<int>(1, 64));
-                    std::vector<int> perm_all((size_t)P_sc * top_k, 0);
-                    std::vector<int> tiles_all;
-                    std::vector<int> nt_all((size_t)sc * 64, 0);
+                    auto perm_all_owner = std::make_unique<std::vector<int>>((size_t)P_sc * top_k, 0);
+                    auto tiles_all_owner = std::make_unique<std::vector<int>>();
+                    auto nt_all_owner = std::make_unique<std::vector<int>>((size_t)sc * 64, 0);
+                    std::vector<int>& perm_all = *perm_all_owner;
+                    std::vector<int>& tiles_all = *tiles_all_owner;
+                    std::vector<int>& nt_all = *nt_all_owner;
                     std::vector<int> tile_base((size_t)sc, 0);
                     tiles_all.reserve((size_t)sc * ((size_t)chunk_size * top_k / 32 + E + 1) * 3);
 
@@ -4427,7 +4484,10 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                     const size_t tiles_bytes = tiles_all.size() * sizeof(int);
                     if (tiles_bytes > tiles_cap) throw std::runtime_error("Fail-closed: layer-major MoE tile metadata exceeds its allocation");
                     {
-                        DmaDrainGuard dma_guard(l0_);
+                        DmaDrainGuard dma_guard(l0_, fatal_dma_fault_);
+                        dma_guard.pin(perm_all_owner);
+                        dma_guard.pin(tiles_all_owner);
+                        dma_guard.pin(nt_all_owner);
                         l0_.h2d(d_lm_perm_, perm_all.data(), ids_bytes);
                         l0_.h2d(d_lm_tiles_, tiles_all.data(), tiles_bytes);
                         l0_.h2d(d_lm_nt_, nt_all.data(), nt_bytes);
@@ -5199,6 +5259,7 @@ void Qwen4Engine::warmup_graphs(int max_verify_m, bool include_topk) {
 void Qwen4Engine::forward_batch(const int* tok_ids, const int* positions, int M,
                                 int* out_next_tokens, bool compute_lm_head,
                                 float* dump_last_logits, bool is_verify, bool compute_topk) {
+    check_not_poisoned();
     if (M < 1 || M > max_batch_) throw std::runtime_error("Qwen4Engine::forward_batch M out of range");
     int pos0 = positions[0];
     int pos_max = positions[M - 1];
@@ -5330,6 +5391,7 @@ ze_command_list_handle_t Qwen4Engine::get_or_record_commit_graph(int n_commit) {
 }
 
 void Qwen4Engine::commit_verify(const int* tok_ids, int pos0, int n_commit, bool defer) {
+    check_not_poisoned();
     if (n_commit <= 0 || n_commit > max_decode_batch_) {
         throw std::runtime_error("commit_verify n_commit out of range");
     }
@@ -5406,6 +5468,7 @@ ze_command_list_handle_t Qwen4Engine::get_or_record_mtp0_graph(int M, int bucket
 
 void Qwen4Engine::mtp_forward(const int* tok_ids, const int* positions, int M, bool from_target_h,
                               int* out_next_tok, bool compute_lm_head, bool compute_topk) {
+    check_not_poisoned();
     if (!cfg_.has_mtp || M < 1 || M > max_batch_) {
         throw std::runtime_error("mtp_forward invalid state/M");
     }
@@ -5612,6 +5675,7 @@ void Qwen4Engine::copy_host_stage_from(const Qwen4Engine& src, int M) {
 }
 
 void Qwen4Engine::prepare_forward_batch_cl(int M, int bucket, bool compute_lm_head, bool is_verify) {
+    check_not_poisoned();
     try {
     pending_cl_ = nullptr;
     last_used_recorded_ = false;
@@ -5671,6 +5735,7 @@ void Qwen4Engine::prepare_forward_batch_cl(int M, int bucket, bool compute_lm_he
 }
 
 void Qwen4Engine::submit_prepared_forward_cl() {
+    check_not_poisoned();
     try {
     if (pending_cl_ != nullptr) {
         l0_.submit_recorded(pending_cl_);
@@ -5689,12 +5754,14 @@ void Qwen4Engine::submit_prepared_forward_cl() {
 }
 
 void Qwen4Engine::submit_forward_batch_async(int M, int bucket, bool compute_lm_head, bool is_verify) {
+    check_not_poisoned();
     prepare_forward_batch_cl(M, bucket, compute_lm_head, is_verify);
     submit_prepared_forward_cl();
 }
 
 void Qwen4Engine::finish_forward_batch_sync(int M, bool compute_lm_head, bool is_verify,
                                             int* out_next_tokens, float* dump_last_logits) {
+    check_not_poisoned();
     try {
     if (transient_cl_ != nullptr) {
         l0_.sync_queue();
@@ -5730,6 +5797,7 @@ void Qwen4Engine::finish_forward_batch_sync(int M, bool compute_lm_head, bool is
 }
 
 void Qwen4Engine::submit_commit_async(int n_commit) {
+    check_not_poisoned();
     if (use_graph_replay_ && !l0_.ts_enabled_ && active_slot_ >= 0 && active_slot_ < 8) {
         if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
         l0_.submit_recorded(get_or_record_commit_graph(n_commit));
@@ -5742,6 +5810,7 @@ void Qwen4Engine::submit_commit_async(int n_commit) {
 }
 
 void Qwen4Engine::finish_commit_sync() {
+    check_not_poisoned();
     if (last_commit_recorded_) l0_.sync_queue();
     else { l0_.sync(); imm_dirty_ = false; }
 }
@@ -6496,6 +6565,7 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
 }
 
 void Qwen4Engine::submit_multi_slot_async(const int* slot_ids, const int* positions, int M, bool compute_topk) {
+    check_not_poisoned();
     if (use_graph_replay_ && !mrope_step_active_ && !l0_.ts_enabled_) {
         if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
         // Pack (M, slot_ids[0..7], depth_buckets[0..7], compute_topk) into 64-bit cache key!
@@ -6510,9 +6580,18 @@ void Qwen4Engine::submit_multi_slot_async(const int* slot_ids, const int* positi
             return;
         }
         if (graph_multi_slot_.size() < 64) {
-            ze_command_list_handle_t cl = l0_.begin_record();
-            enqueue_multi_slot_step_body(slot_ids, positions, M, compute_topk);
-            l0_.end_record(cl);
+            ze_command_list_handle_t cl = nullptr;
+            try {
+                cl = l0_.begin_record();
+                enqueue_multi_slot_step_body(slot_ids, positions, M, compute_topk);
+                l0_.end_record(cl);
+            } catch (...) {
+                l0_.active_cl_ = l0_.cmdlist_;
+                if (cl != nullptr) {
+                    try { l0_.destroy_recorded(cl); } catch (...) {}
+                }
+                throw;
+            }
             graph_multi_slot_[key] = cl;
             l0_.submit_recorded(cl);
             return;
@@ -6520,9 +6599,20 @@ void Qwen4Engine::submit_multi_slot_async(const int* slot_ids, const int* positi
     }
     if (tp_size_ > 1) {
         if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
-        transient_cl_ = l0_.begin_record();
-        enqueue_multi_slot_step_body(slot_ids, positions, M, compute_topk);
-        l0_.end_record(transient_cl_);
+        ze_command_list_handle_t cl = nullptr;
+        try {
+            cl = l0_.begin_record();
+            enqueue_multi_slot_step_body(slot_ids, positions, M, compute_topk);
+            l0_.end_record(cl);
+        } catch (...) {
+            l0_.active_cl_ = l0_.cmdlist_;
+            if (cl != nullptr) {
+                try { l0_.destroy_recorded(cl); } catch (...) {}
+            }
+            transient_cl_ = nullptr;
+            throw;
+        }
+        transient_cl_ = cl;
         l0_.submit_recorded(transient_cl_);
         return;
     }
@@ -6531,6 +6621,7 @@ void Qwen4Engine::submit_multi_slot_async(const int* slot_ids, const int* positi
 }
 
 void Qwen4Engine::finish_multi_slot_sync(int M, int* out_next_tokens) {
+    check_not_poisoned();
     if (transient_cl_ != nullptr) {
         l0_.sync_queue();
         l0_.destroy_recorded(transient_cl_);
@@ -6549,6 +6640,7 @@ void Qwen4Engine::finish_multi_slot_sync(int M, int* out_next_tokens) {
 
 void Qwen4Engine::forward_slots_batch(const int* slot_ids, const int* tok_ids, const int* positions, int M,
                                       int* out_next_tokens, bool compute_topk) {
+    check_not_poisoned();
     if (M <= 0 || M > max_decode_batch_)
         throw std::runtime_error("forward_slots_batch M must be in 1..8 (chunk higher concurrency in batches of 8)");
     static const bool batch_stats = (std::getenv("XE_Q4_BATCH_STATS") != nullptr &&
@@ -6565,13 +6657,7 @@ void Qwen4Engine::forward_slots_batch(const int* slot_ids, const int* tok_ids, c
         submit_multi_slot_async(slot_ids, positions, M, compute_topk);
         finish_multi_slot_sync(M, out_next_tokens);
     } catch (...) {
-        try { l0_.sync(); } catch (...) {}
-        try {
-            if (d_router_cnt_) {
-                l0_.memset_zero(d_router_cnt_, 64);
-                l0_.sync();
-            }
-        } catch (...) {}
+        recover_multi_slot_on_error();
         throw;
     }
 }
@@ -6595,11 +6681,16 @@ void Qwen4TPGroup::forward_slots_batch(const int* slot_ids, const int* tok_ids, 
         ranks_[0]->forward_slots_batch(slot_ids, tok_ids, positions, M, out_next_tokens, compute_topk);
         return;
     }
-    ranks_[0]->gather_multi_slot_host_inputs(slot_ids, tok_ids, positions, M);
-    for (int r = 1; r < tp_size_; ++r) ranks_[r]->copy_host_stage_from(*ranks_[0], M);
-    for (int r = 0; r < tp_size_; ++r) ranks_[r]->submit_multi_slot_async(slot_ids, positions, M, true);
-    for (int r = 0; r < tp_size_; ++r) ranks_[r]->finish_multi_slot_sync(M, nullptr);
-    check_tp_errors();
+    try {
+        ranks_[0]->gather_multi_slot_host_inputs(slot_ids, tok_ids, positions, M);
+        for (int r = 1; r < tp_size_; ++r) ranks_[r]->copy_host_stage_from(*ranks_[0], M);
+        for (int r = 0; r < tp_size_; ++r) ranks_[r]->submit_multi_slot_async(slot_ids, positions, M, true);
+        for (int r = 0; r < tp_size_; ++r) ranks_[r]->finish_multi_slot_sync(M, nullptr);
+        check_tp_errors();
+    } catch (...) {
+        for (int r = 0; r < tp_size_; ++r) ranks_[r]->recover_multi_slot_on_error();
+        throw;
+    }
 
     std::vector<std::pair<float, int>> cand;
     cand.reserve((size_t)tp_size_ * 64);

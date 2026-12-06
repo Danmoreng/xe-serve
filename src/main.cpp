@@ -3203,7 +3203,7 @@ static int run_qwen4_eval_seq_logits(EngineT& engine, const std::string& in_path
 
 static void print_usage() {
     std::fprintf(stderr,
-        "xe-serve 0.5.0 — Native Intel Xe2 Level-Zero Inference Engine\n\n"
+        "xe-serve " XE_SERVE_VERSION " — Native Intel Xe2 Level-Zero Inference Engine\n\n"
         "Usage:\n"
         "  xe-serve --list-devices\n"
         "  xe-serve inspect <model_dir> [--verify-sha256] [--json]\n"

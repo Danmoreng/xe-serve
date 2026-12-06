@@ -477,7 +477,9 @@ ze_kernel_handle_t L0Runtime::try_get_kernel(ze_module_handle_t mod, const std::
     ze_kernel_desc_t kdesc{}; kdesc.stype = ZE_STRUCTURE_TYPE_KERNEL_DESC;
     kdesc.pKernelName = name.c_str();
     ze_kernel_handle_t k = nullptr;
-    if (zeKernelCreate(mod, &kdesc, &k) != ZE_RESULT_SUCCESS) return nullptr;
+    ze_result_t r = zeKernelCreate(mod, &kdesc, &k);
+    if (r == ZE_RESULT_ERROR_INVALID_KERNEL_NAME) return nullptr;
+    if (r != ZE_RESULT_SUCCESS) ze_check(r, ("zeKernelCreate(" + name + ")").c_str());
     kernels_[key] = k;
     kernel_names_[k] = name;
     return k;
@@ -550,6 +552,7 @@ void* L0Runtime::alloc_imported_host(size_t bytes) {
     if (!zex_import_ext_ptr_ || !zex_release_ext_ptr_) return nullptr;
 
     const size_t alloc_bytes = ((bytes == 0 ? 4096u : bytes) + 4095u) & ~size_t(4095u);
+    imported_host_allocs_.reserve(imported_host_allocs_.size() + 1);
     void* ptr = nullptr;
     if (::posix_memalign(&ptr, 4096, alloc_bytes) != 0 || ptr == nullptr) return nullptr;
     uint8_t* p = static_cast<uint8_t*>(ptr);
@@ -560,8 +563,7 @@ void* L0Runtime::alloc_imported_host(size_t bytes) {
         return nullptr;
     }
     try { imported_host_allocs_.push_back({ptr, alloc_bytes}); } catch (...) {
-        zex_release_ext_ptr_(driver_, ptr);
-        std::free(ptr);
+        if (zex_release_ext_ptr_(driver_, ptr) == ZE_RESULT_SUCCESS) std::free(ptr);
         throw;
     }
     return ptr;

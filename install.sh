@@ -4,10 +4,10 @@ set -euo pipefail
 # xe-serve installer — zero Python runtime required, zero Docker, zero PyTorch.
 # Checks toolchain + Intel Level Zero + GPU permissions, prepares Xe2 kernels
 # (reusing complete local kernels, building with ocloc+python3, or downloading
-# the SHA-256-verified v0.5.0 kernel pack), builds Release binary, and checks GPUs.
+# the SHA-256-verified v0.6.0 kernel pack), builds Release binary, and checks GPUs.
 
-XE_SERVE_VERSION="v0.5.0"
-KERNELS_SHA256="bbe419b25d15a02f7140f6135a823588c7c0a7b48dc604223b21c7b5bdbaba3c"
+XE_SERVE_VERSION="v0.6.0"
+KERNELS_SHA256=""
 INSTALL_BIN=0
 
 for arg in "$@"; do
@@ -74,6 +74,12 @@ if [ "$need_kernels" -eq 0 ]; then
 fi
 
 download_kernels() {
+  if [ -z "$KERNELS_SHA256" ]; then
+    echo "Error: No prebuilt ${XE_SERVE_VERSION} kernel pack is published/pinned yet, and older v0.5.0 kernel packs are ABI-incompatible with ${XE_SERVE_VERSION}." >&2
+    echo "Install intel-ocloc (and python3) and rebuild kernels locally via:" >&2
+    echo "  bash kernels/build_all.sh" >&2
+    exit 1
+  fi
   local tarball="xe-serve-kernels-${XE_SERVE_VERSION}.tar.gz"
   local url="https://github.com/SergiioB/xe-serve/releases/download/${XE_SERVE_VERSION}/${tarball}"
   if ! command -v curl >/dev/null 2>&1; then
@@ -86,6 +92,9 @@ download_kernels() {
   echo "==> Downloading SHA-256-verified kernel pack (${tarball})..."
   if ! curl -fL "$url" -o "$tmp_tar"; then
     rm -f "$tmp_tar"
+    echo "Error: failed to download ${url}." >&2
+    echo "Rebuild kernels locally via: bash kernels/build_all.sh" >&2
+    echo "This requires intel-ocloc (and python3)." >&2
     exit 1
   fi
   local got_sha
@@ -107,7 +116,9 @@ if [ "$need_kernels" -eq 1 ]; then
     if bash kernels/build_all.sh; then
       echo "$SRC_SHA" > kernels/.src_sha256
     else
-      echo "[Notice] Local ocloc build failed (e.g. older ocloc without bmg_g31, or IGC 0-spill gate failure on some toolchains such as IGC 2.42.6); falling back to prebuilt kernel pack..." >&2
+      if [ -n "$KERNELS_SHA256" ]; then
+        echo "[Notice] Local ocloc build failed (e.g. older ocloc without bmg_g31, or IGC 0-spill gate failure on some toolchains such as IGC 2.42.6); falling back to prebuilt kernel pack..." >&2
+      fi
       download_kernels
     fi
   else

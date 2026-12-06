@@ -3,6 +3,7 @@
 #include "../src/qwen4_prefill_checkpoint.hpp"
 
 #include <cassert>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -165,4 +166,5 @@ int main() {
     const auto dflash_match = cache.find_best(prompt, false, true);
     assert(dflash_target.snapshots == 1 && dflash_match && dflash_match->tokens.size() == prompt.size() - 1);
     assert(dflash_match->df_k_cache.at(0).at(1) == 2 && dflash_match->df_v_cache.at(0).at(1) == 4);
+    std::printf("TEST-CLI-SERVING-PASS\n");
 }
