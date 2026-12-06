@@ -1174,6 +1174,7 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_bf16_gemv_m_  = l0_.get_kernel(mod_q4_, "qwen4_bf16_gemv_m");
     k_router_from_lg_= l0_.get_kernel(mod_q4_128_, "qwen4_router_topk8_from_logits");
     k_router_group_m8_= l0_.get_kernel(mod_q4_128_, "qwen4_router_topk8_group_m8");
+    k_router_gemv_m1_ = l0_.get_kernel(mod_q4_128_, "qwen4_router_gemv_topk8_m1");
     k_lm_head_gemv_ = l0_.get_kernel(mod_ops_, "lm_head_bf16_gemv_softcap");
     k_ple_gate_norm_= l0_.get_kernel(mod_q4_, "qwen4_ple_gate_norm_bf16");
     k_ple_conv_add_ = l0_.get_kernel(mod_q4_, "qwen4_ple_dilated_conv_add_bf16");
@@ -1720,6 +1721,8 @@ void Qwen4Engine::alloc_scratch_and_kv() {
         d_hc_cnt_     = l0_.alloc_device((n_dn + n_up) * sizeof(uint32_t), 64);
         l0_.memset_zero(d_hc_cnt_, (n_dn + n_up) * sizeof(uint32_t));
     }
+    d_router_cnt_ = l0_.alloc_device(64, 64);
+    l0_.memset_zero(d_router_cnt_, 64);
     d_mixed_       = (tp_size_ > 1) ? l0_.alloc_device_peer((size_t)M * H * 2, 64)
                                     : l0_.alloc_device((size_t)M * H * 2, 64);
     d_blk_out_     = l0_.alloc_device((size_t)M * H * 2, 64);
@@ -2612,8 +2615,9 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
     }
     const void* ids_p = d_topk_ids_;
 
-    // 1. Wave 3B + W2: Fused 257-row Router + (when grouped MoE runs) Fused Top-8 + Group-M8 (-40 launches/step!)
-    launch_bf16_linear(x, lw.router_w, d_router_logits_, M, cfg_.num_experts + 1, H);
+    // 1. Wave 3B + W2 + T1b: Fused 257-row Router + Top-8 + X FWHT-128 rot (M=1 single-launch, -80 launches/tok!)
+    static const bool disable_router_fuse = (std::getenv("XE_NO_MOE_ROUTER_FUSE") != nullptr);
+    static const bool disable_bf16_fast_r = (std::getenv("XE_NO_BF16_FAST") != nullptr);
     const bool fold_sh_cand = (std::getenv("XE_NO_MOE_SH_FOLD") == nullptr && M <= max_decode_batch_ && lw.exp_gate_up.bits == 4 && lw.exp_down.bits == 4 &&
         lw.sh_gate_up.bits == 4 && lw.sh_down.bits == 4 &&
         lw.sh_gate_up.K == lw.exp_gate_up.K && lw.sh_gate_up.N == lw.exp_gate_up.N &&
@@ -2629,12 +2633,26 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
                           (moe_grp_verify_ && M >= 2 && M <= 8))) ||
         routed_grp_x4
     );
-    if (will_group) {
-        l0_.launch(k_router_group_m8_, 1u, 1u, 1u, 128u, 1u, 1u,
-                   d_router_logits_, d_topk_ids_, d_topk_w_, d_sh_gate_, d_moe_grp_, M, cfg_.num_experts);
+    if (M == 1 && !will_group && !disable_router_fuse && !disable_bf16_fast_r &&
+        k_router_gemv_m1_ != nullptr && d_router_cnt_ != nullptr &&
+        cfg_.num_experts == 256 && (H & 127) == 0 && H >= 1024 && H <= 8192) {
+        const bool fuse_x_rot = (!x_rot_ready && (lw.exp_gate_up.bits == 4 || lw.exp_gate_up.bits == 3) &&
+                                 lw.exp_gate_up.K == H);
+        void* rsigns = fuse_x_rot ? (lw.exp_gate_up.signs ? lw.exp_gate_up.signs : signs_by_k_.at(H)) : nullptr;
+        void* rx_dst = fuse_x_rot ? d_moe_x_rot_ : nullptr;
+        l0_.launch(k_router_gemv_m1_, 65u, 1u, 1u, 256u, 1u, 1u,
+                   x, lw.router_w, d_router_logits_, d_topk_ids_, d_topk_w_, d_sh_gate_,
+                   d_router_cnt_, rsigns, rx_dst, H);
+        if (fuse_x_rot) x_rot_ready = true;
     } else {
-        l0_.launch(k_router_from_lg_, (uint32_t)M, 1, 1, 16, 1, 1,
-                   d_router_logits_, x, lw.sh_gate_w, d_topk_ids_, d_topk_w_, d_sh_gate_, H);
+        launch_bf16_linear(x, lw.router_w, d_router_logits_, M, cfg_.num_experts + 1, H);
+        if (will_group) {
+            l0_.launch(k_router_group_m8_, 1u, 1u, 1u, 128u, 1u, 1u,
+                       d_router_logits_, d_topk_ids_, d_topk_w_, d_sh_gate_, d_moe_grp_, M, cfg_.num_experts);
+        } else {
+            l0_.launch(k_router_from_lg_, (uint32_t)M, 1, 1, 16, 1, 1,
+                       d_router_logits_, x, lw.sh_gate_w, d_topk_ids_, d_topk_w_, d_sh_gate_, H);
+        }
     }
     if (mc && M <= max_decode_batch_) {
         // Decode / verify: read the ids back, map experts to slots, queue the missing experts on the copy engine.
@@ -4774,6 +4792,7 @@ void Qwen4Engine::reset_tp_sync_state() {
     if (d_tp_flags_) l0_.memset_zero(d_tp_flags_, (size_t)tp_size_ * sizeof(uint32_t));
     if (d_tp_epoch_) l0_.memset_zero(d_tp_epoch_, 64);
     if (d_hc_cnt_)   l0_.memset_zero(d_hc_cnt_, ((size_t)cfg_.hc_lowrank / 16 + (size_t)cfg_.hidden_size / 128) * sizeof(uint32_t));
+    if (d_router_cnt_) l0_.memset_zero(d_router_cnt_, 64);
     if (d_tp_err_)   std::memset(d_tp_err_, 0, 64);
     tp_large_slot_ = 0;
     l0_.sync();

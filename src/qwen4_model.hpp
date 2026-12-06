@@ -367,6 +367,7 @@ public:
     ze_kernel_handle_t k_bf16_gemv_m_    = nullptr;
     ze_kernel_handle_t k_router_from_lg_ = nullptr;
     ze_kernel_handle_t k_router_group_m8_ = nullptr;
+    ze_kernel_handle_t k_router_gemv_m1_  = nullptr;
     ze_kernel_handle_t k_lm_head_gemv_   = nullptr;
     ze_kernel_handle_t k_ple_gate_norm_ = nullptr;
     ze_kernel_handle_t k_ple_conv_add_ = nullptr;
@@ -502,6 +503,7 @@ public:
     void* d_hc_lr_sx_   = nullptr; // [M] FP32
     void* d_hc_dn_part_ = nullptr; // XE_HC_FAST: [hc_lowrank/16, 16, 8, 16] FP32 split-K partials
     void* d_hc_cnt_     = nullptr; // XE_HC_FAST: [hc_lowrank/16 + H/128] arrival counters (zeroed once)
+    void* d_router_cnt_ = nullptr; // T1b: [1] arrival counter for 65-WG fused M=1 router + rot
     void* d_lm_xi8_     = nullptr; // [max_decode_batch_, H] INT8
     void* d_lm_sx_      = nullptr; // [max_decode_batch_] FP32
     void* d_moe_x_rot_  = nullptr;
