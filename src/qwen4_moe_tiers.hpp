@@ -60,6 +60,7 @@ public:
         std::fill(prev_.begin(), prev_.end(), -1);
         std::fill(next_.begin(), next_.end(), -1);
         std::fill(pin_.begin(), pin_.end(), 0);
+        resident_ = 0;
         head_ = tail_ = -1;
         for (int s = 0; s < slots(); ++s) push_tail(s);
     }
@@ -72,7 +73,7 @@ public:
     int take_victim(uint64_t epoch) {
         for (int s = head_; s >= 0; s = next_[s]) {
             if (pin_[s] == epoch) continue;
-            if (key_of_slot_[s] >= 0) { slot_of_key_[key_of_slot_[s]] = -1; key_of_slot_[s] = -1; }
+            if (key_of_slot_[s] >= 0) { slot_of_key_[key_of_slot_[s]] = -1; key_of_slot_[s] = -1; --resident_; }
             return s;
         }
         return -1;
@@ -81,9 +82,18 @@ public:
         if (key_of_slot_.at(slot) >= 0 || slot_of_key_.at(key) >= 0) throw std::logic_error("MoeHostTier::assign: slot or key already mapped");
         key_of_slot_[slot] = key;
         slot_of_key_[key] = slot;
+        ++resident_;
         touch(slot);
     }
-    int resident() const { int n = 0; for (int k : key_of_slot_) n += k >= 0; return n; }
+    int resident() const { return resident_; }
+    int free_count() const { return slots() - resident_; }
+    int take_free() {
+        if (resident_ >= slots()) return -1;
+        for (int s = head_; s >= 0; s = next_[s]) {
+            if (key_of_slot_[s] < 0) return s;
+        }
+        return -1;
+    }
     // bijection + list covers every slot exactly once
     void check_invariants() const {
         int n = 0, last = -1;
@@ -97,11 +107,15 @@ public:
             const int s = slot_of_key_[k];
             if (s >= 0 && key_of_slot_[s] != k) throw std::logic_error("MoeHostTier: slot/key maps disagree");
         }
+        int resident = 0;
+        for (int k : key_of_slot_) resident += k >= 0;
+        if (resident != resident_) throw std::logic_error("MoeHostTier: resident count disagrees with the key map");
     }
 
 private:
     std::vector<int> slot_of_key_, key_of_slot_, prev_, next_;
     std::vector<uint64_t> pin_;
+    int resident_ = 0;
     int head_ = -1, tail_ = -1;
     void unlink(int s) {
         if (prev_[s] >= 0) next_[prev_[s]] = next_[s]; else head_ = next_[s];
@@ -240,6 +254,31 @@ public:
             chunks_.push_back(alloc((size_t)n * slot_bytes_));
         }
         ring_ = alloc((size_t)ring_slots_ * slot_bytes_);
+        // Pre-fault pinned host buffers once at load time so first-touch page pinning never stalls prefill or decode.
+        {
+            std::vector<std::pair<uint8_t*, size_t>> bufs;
+            for (int done = 0, idx = 0; done < host_slots; done += kChunk, ++idx) {
+                const int n = std::min(kChunk, host_slots - done);
+                bufs.push_back({chunks_[(size_t)idx], (size_t)n * slot_bytes_});
+            }
+            bufs.push_back({ring_, (size_t)ring_slots_ * slot_bytes_});
+            const int nw = std::max(1, std::min(threads, (int)bufs.size()));
+            std::atomic<size_t> next_buf{0};
+            std::vector<std::thread> prefault_threads;
+            prefault_threads.reserve((size_t)nw);
+            for (int w = 0; w < nw; ++w) {
+                prefault_threads.emplace_back([&] {
+                    for (;;) {
+                        const size_t i = next_buf.fetch_add(1);
+                        if (i >= bufs.size()) return;
+                        uint8_t* p = bufs[i].first;
+                        const size_t len = bufs[i].second;
+                        for (size_t off = 0; off < len; off += kMoeIoAlign) p[off] = 0;
+                    }
+                });
+            }
+            for (auto& t : prefault_threads) t.join();
+        }
         choose_mode(aligned_rows, probe_expect, force_mode);
     }
     ~MoeTierStore() { for (int fd : fd_buf_) ::close(fd); for (int fd : fd_dir_) if (fd >= 0) ::close(fd); }
@@ -254,6 +293,13 @@ public:
     const MoeHostTier& host() const { return host_; }
     const MoeTierStats& stats_decode() const { return dec_; }
     const MoeTierStats& stats_prefill() const { return pre_; }
+    int free_slots() const { return host_.free_count(); }
+    int layer_resident(int layer) const {
+        int n = 0;
+        const int base = layer * E_;
+        for (int e = 0; e < E_; ++e) n += host_.lookup(base + e) >= 0;
+        return n;
+    }
     void reset() { host_.reset(); epoch_ = 0; }
 
     // Decode: sources for `n` distinct experts of one layer (out[i * T + t]). Tier-2 hits are touched and pinned for this
@@ -288,22 +334,39 @@ public:
         for (int i = 0; i < n; ++i) fill_out(layer, experts[i], slot_base(hs[i]), out + (size_t)i * T);
     }
 
-    // Prefill: tier-2 hits are sources as they are (no LRU touch). Misses are read into ring half `half` (slots
-    // [half * ring_slots / 2, ...)) and never enter tier 2. The caller guarantees no queued copy still reads that half.
-    void resolve_prefill(int layer, const int* experts, int n, int half, const uint8_t** out) {
+    // Prefill: tier-2 hits are sources as they are (no LRU touch). Admitted misses with a free tier-2 slot are read
+    // directly into that slot; other misses use ring half `half` and never enter tier 2. The caller guarantees no
+    // queued copy still reads that half.
+    void resolve_prefill(int layer, const int* experts, int n, int half, const uint8_t** out, const uint8_t* admit_to_t2 = nullptr) {
         const int T = tensors(layer);
         const int half_slots = ring_slots_ / 2;
         std::vector<MoePreadPool::Job> jobs;
-        int used = 0;
+        int used = 0, admitted = 0;
         std::vector<uint8_t*> base(n, nullptr);
-        for (int i = 0; i < n; ++i) {
-            const int s = host_.lookup(layer * E_ + experts[i]);
-            if (s >= 0) { base[i] = slot_base(s); ++pre_.t2_hits; continue; }
-            if (used >= half_slots) throw std::runtime_error("Fail-closed: prefill wave has more tier-3 misses than a bounce-ring half holds");
-            base[i] = ring_ + (size_t)(half * half_slots + used++) * slot_bytes_;
-            add_jobs(jobs, layer, experts[i], base[i]);
+        try {
+            for (int i = 0; i < n; ++i) {
+                const int key = layer * E_ + experts[i];
+                const int s = host_.lookup(key);
+                if (s >= 0) { base[i] = slot_base(s); ++pre_.t2_hits; continue; }
+                if (admit_to_t2 != nullptr && admit_to_t2[i] != 0) {
+                    const int fs = host_.take_free();
+                    if (fs >= 0) {
+                        host_.assign(fs, key);
+                        base[i] = slot_base(fs);
+                        add_jobs(jobs, layer, experts[i], base[i]);
+                        ++admitted;
+                        continue;
+                    }
+                }
+                if (used >= half_slots) throw std::runtime_error("Fail-closed: prefill wave has more tier-3 misses than a bounce-ring half holds");
+                base[i] = ring_ + (size_t)(half * half_slots + used++) * slot_bytes_;
+                add_jobs(jobs, layer, experts[i], base[i]);
+            }
+            timed_run(jobs, pre_, (size_t)(used + admitted));
+        } catch (...) {
+            if (admitted > 0) { host_.reset(); epoch_ = 0; }
+            throw;
         }
-        timed_run(jobs, pre_, (size_t)used);
         for (int i = 0; i < n; ++i) fill_out(layer, experts[i], base[i], out + (size_t)i * T);
     }
 

@@ -821,7 +821,7 @@ private:
     void moe_cache_issue_loads(MoeClass& mc, const std::vector<MoeLoad>& loads, bool via_bcs, bool prefill, ze_event_handle_t signal,
                                const uint8_t* const* src_tbl = nullptr);
     // Tier 2 / tier 3 sources for the loads of one decode step (ring_half < 0) or one prefill wave; null when the full mirror serves them.
-    const uint8_t* const* moe_tier_sources(const MoeClass& mc, const std::vector<MoeLoad>& loads, int ring_half);
+    const uint8_t* const* moe_tier_sources(const MoeClass& mc, const std::vector<MoeLoad>& loads, int ring_half, const uint8_t* admit_to_t2 = nullptr);
     void moe_build_classes(const std::vector<std::vector<int>>& groups, const std::vector<int>& slots, bool global);
     bool moe_canary(std::string& why);
     void moe_cache_prefill(const Q4LayerWeights& lw, void* x, int M, int I, bool use_t128);

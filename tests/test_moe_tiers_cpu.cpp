@@ -242,6 +242,86 @@ static void test_fault_injection_rollback(const std::string& dir) {
     std::puts("fault-injection rollback: tier-2 reset is total and later valid reads are exact");
 }
 
+static void test_prefill_warm_fill(const std::string& dir) {
+    // Cold tier 2: admitted prefill misses read straight into free pinned slots and become decode hits.
+    {
+        Shard sh = make_shard(dir, 2, 8, {4096, 8192}, 777, true);
+        MoeTierStore st(8, sh.cold, {sh.path}, 6, 4, heap_alloc, nullptr, 2, "buffered");
+        const int ex[4] = {0, 1, 2, 3};
+        const uint8_t admit[4] = {1, 1, 1, 1};
+        std::vector<const uint8_t*> out(4 * sh.T);
+        st.resolve_prefill(1, ex, 4, 0, out.data(), admit);
+        for (int i = 0; i < 4; ++i) check_expert(sh, 1, ex[i], &out[(size_t)i * sh.T]);
+        CHECK(st.host().resident() == 4);
+        CHECK(st.free_slots() == 2);
+        CHECK(st.layer_resident(1) == 4);
+        CHECK(st.stats_prefill().t3_reads == 4);
+        st.host().check_invariants();
+
+        const auto dec_reads_before = st.stats_decode().t3_reads;
+        const auto dec_hits_before = st.stats_decode().t2_hits;
+        std::vector<const uint8_t*> dec(4 * sh.T);
+        st.resolve_decode(1, ex, 4, dec.data());
+        CHECK(st.stats_decode().t3_reads == dec_reads_before);
+        CHECK(st.stats_decode().t2_hits == dec_hits_before + 4);
+        for (int i = 0; i < 4; ++i) check_expert(sh, 1, ex[i], &dec[(size_t)i * sh.T]);
+        std::remove(sh.path.c_str());
+    }
+
+    // Full tier 2: admission requests fall back to the bounce ring and never evict warm residents.
+    {
+        Shard sh = make_shard(dir, 2, 8, {4096, 8192}, 777, true);
+        MoeTierStore st(8, sh.cold, {sh.path}, 4, 4, heap_alloc, nullptr, 2, "buffered");
+        const int warm[4] = {0, 1, 2, 3};
+        std::vector<const uint8_t*> dec(4 * sh.T);
+        st.resolve_decode(1, warm, 4, dec.data());
+        CHECK(st.host().resident() == 4);
+        CHECK(st.free_slots() == 0);
+        std::map<int, int> before;
+        for (int e : warm) before[e] = st.host().lookup(8 + e);
+
+        const int ex[2] = {4, 5};
+        const uint8_t admit[2] = {1, 1};
+        std::vector<const uint8_t*> out(2 * sh.T);
+        st.resolve_prefill(1, ex, 2, 1, out.data(), admit);
+        for (int i = 0; i < 2; ++i) check_expert(sh, 1, ex[i], &out[(size_t)i * sh.T]);
+        CHECK(st.host().resident() == 4);
+        CHECK(st.free_slots() == 0);
+        for (int e : warm) {
+            CHECK(st.host().lookup(8 + e) == before[e]);
+            CHECK(st.host().lookup(8 + e) >= 0);
+        }
+        CHECK(st.host().lookup(8 + 4) == -1);
+        CHECK(st.host().lookup(8 + 5) == -1);
+        st.host().check_invariants();
+        std::remove(sh.path.c_str());
+    }
+
+    // A failed tier-3 warm-fill read discards every partial tier-2 admission.
+    {
+        Shard sh = make_shard(dir, 2, 8, {4096, 8192}, 777, true);
+        MoeTierStore st(8, sh.cold, {sh.path}, 4, 4, heap_alloc, nullptr, 2, "buffered");
+        const auto& row = sh.cold[1][1];
+        const uint64_t keep = row.base_off + 2ULL * row.per_expert;
+        std::ofstream(sh.path, std::ios::binary | std::ios::trunc).write(reinterpret_cast<const char*>(sh.bytes.data()), (std::streamsize)keep);
+        const int ex[2] = {0, 7};
+        const uint8_t admit[2] = {1, 1};
+        std::vector<const uint8_t*> out(2 * sh.T);
+        bool threw = false;
+        try {
+            st.resolve_prefill(1, ex, 2, 0, out.data(), admit);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        CHECK(threw);
+        CHECK(st.host().resident() == 0);
+        CHECK(st.free_slots() == st.host_slots());
+        st.host().check_invariants();
+        std::remove(sh.path.c_str());
+    }
+    std::puts("prefill warm-fill: cold admissions hit later, full tiers use the ring without eviction, faults reset totally");
+}
+
 int main() {
     const char* d = std::getenv("XE_TIER_TEST_DIR");
     const std::string dir = d && *d ? d : ".";
@@ -255,6 +335,7 @@ int main() {
     if (direct) { test_mode(dir, "direct", true); test_mode(dir, "bounce", true); }
     test_probe_and_failures(dir);
     test_fault_injection_rollback(dir);
+    test_prefill_warm_fill(dir);
     std::puts("MOE-TIERS-PASS");
     return 0;
 }

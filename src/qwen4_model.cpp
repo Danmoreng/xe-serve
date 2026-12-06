@@ -3554,7 +3554,7 @@ void Qwen4Engine::moe_cache_issue_loads(MoeClass& mc, const std::vector<MoeLoad>
 // Capped host RAM: the bytes of every load of one layer, from tier 2 or read from the checkpoint (tier 3). All loads of a
 // decode step or a prefill wave belong to one layer. ring_half < 0: decode (misses enter tier 2); else prefill (misses
 // land in that half of the bounce ring and never enter tier 2).
-const uint8_t* const* Qwen4Engine::moe_tier_sources(const MoeClass& mc, const std::vector<MoeLoad>& loads, int ring_half) {
+const uint8_t* const* Qwen4Engine::moe_tier_sources(const MoeClass& mc, const std::vector<MoeLoad>& loads, int ring_half, const uint8_t* admit_to_t2) {
     if (!moe_tier_ || loads.empty()) return nullptr;
     const int E = cfg_.num_experts;
     const int local = loads[0].key / E;
@@ -3566,7 +3566,7 @@ const uint8_t* const* Qwen4Engine::moe_tier_sources(const MoeClass& mc, const st
     const int layer = mc.layers[local];
     moe_src_buf_.resize(loads.size() * mc.tensors.size());
     if (ring_half < 0) moe_tier_->resolve_decode(layer, experts.data(), (int)experts.size(), moe_src_buf_.data());
-    else moe_tier_->resolve_prefill(layer, experts.data(), (int)experts.size(), ring_half, moe_src_buf_.data());
+    else moe_tier_->resolve_prefill(layer, experts.data(), (int)experts.size(), ring_half, moe_src_buf_.data(), admit_to_t2);
     return moe_src_buf_.data();
 }
 
@@ -3688,6 +3688,33 @@ void Qwen4Engine::moe_cache_prefill(const Q4LayerWeights& lw, void* x, int M, in
     moe_stats_.pre_misses += (uint64_t)plan.n_misses;
     ++moe_stats_.pre_chunks;
 
+    static const bool no_t2_prefill_warm = (std::getenv("XE_NO_TIER2_PREFILL_WARM") != nullptr);
+    std::vector<uint8_t> warm_admit;
+    if (moe_tier_ != nullptr && !no_t2_prefill_warm) {
+        const int fair_cap = std::max(1, moe_tier_->host_slots() / cfg_.num_layers);
+        const int budget = std::min(moe_tier_->free_slots(), std::max(0, fair_cap - moe_tier_->layer_resident(lw.moe_layer)));
+        if (budget > 0) {
+            struct WarmCand { int e, wave; };
+            std::vector<WarmCand> cands;
+            for (int w = 1; w < (int)plan.waves.size(); ++w) {
+                for (const auto& ld : plan.waves[w].loads) {
+                    const int e = ld.key % E;
+                    if (moe_tier_->host().lookup(lw.moe_layer * E + e) < 0) cands.push_back({e, w});
+                }
+            }
+            std::sort(cands.begin(), cands.end(), [&](const WarmCand& x, const WarmCand& y) {
+                const bool xr = mc.res->resident(lw.moe_local, x.e), yr = mc.res->resident(lw.moe_local, y.e);
+                if (xr != yr) return !xr;
+                if (cnt[x.e] != cnt[y.e]) return cnt[x.e] > cnt[y.e];
+                if (x.wave != y.wave) return x.wave > y.wave;
+                return x.e < y.e;
+            });
+            warm_admit.assign(E, 0);
+            const size_t n_admit = std::min<size_t>((size_t)budget, cands.size());
+            for (size_t i = 0; i < n_admit; ++i) warm_admit[cands[i].e] = 1;
+        }
+    }
+
     // Sorted-row layout: waves in order, experts within a wave in plan order, pairs within an expert in pair order.
     std::vector<int> row_of(E, -1), fill(E, 0);
     moe_waves_.assign(plan.waves.size(), MoeWave{});
@@ -3749,7 +3776,13 @@ void Qwen4Engine::moe_cache_prefill(const Q4LayerWeights& lw, void* x, int M, in
             if (j >= 2 && !moe_waves_[j - 2].loads.empty()) {
                 if (via_bcs) l0_.event_host_sync(moe_ev_load(l0_, j - 2)); else l0_.sync();
             }
-            srcs = moe_tier_sources(mc, wv.loads, j & 1);
+            if (!warm_admit.empty()) {
+                std::vector<uint8_t> admit_w(wv.loads.size(), 0);
+                for (size_t i = 0; i < wv.loads.size(); ++i) admit_w[i] = warm_admit[wv.loads[i].key % E];
+                srcs = moe_tier_sources(mc, wv.loads, j & 1, admit_w.data());
+            } else {
+                srcs = moe_tier_sources(mc, wv.loads, j & 1);
+            }
         }
         if (via_bcs && wv.fence >= 0) l0_.bcs_wait(moe_ev_done(l0_, wv.fence));
         moe_cache_issue_loads(mc, wv.loads, via_bcs, true, via_bcs ? moe_ev_load(l0_, j) : nullptr, srcs);
