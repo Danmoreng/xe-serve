@@ -6,6 +6,7 @@
 // 256-Expert MoE + Gated Shared Expert (40L), and Native Lossless MTP + XeBit4 Shadow Head.
 
 #include "l0_runtime.hpp"
+#include "qwen4_moe_residency.hpp"
 #include "qwen4_ngram.hpp"
 #include "qwen4_prefix_cache.hpp"
 #include "qwen4_loop_adapter.hpp"
@@ -177,7 +178,9 @@ struct Q4LayerWeights {
     Q4Linear sh_down;               // [512 -> H]
     Q4MoE exp_gate_up;              // [256, H -> 1024]; with a MoE cache: [K slots, ...] and E == K
     Q4MoE exp_down;                 // [256, 512 -> H]; with a MoE cache: [K slots, ...] and E == K
-    int moe_cache_idx = -1;         // index into Qwen4Engine::moe_caches_ when this layer's experts are cached, else -1
+    int moe_cache_idx = -1;         // index into Qwen4Engine::moe_classes_ when this layer's experts are cached, else -1
+    int moe_local = 0;              // this layer's index inside that class (the planner's `layer`)
+    int moe_layer = -1;             // model layer index (layer 0 marks the start of a forward call)
 };
 
 
@@ -628,15 +631,17 @@ public:
     // moe_slots_ == K < num_experts: each layer keeps K expert slots on the GPU, the full set lives in pinned
     // host RAM, and the immediate command list serves every step (graph replay is off: the slot ids depend
     // on this step's router output).
-    struct MoeCacheTensor { uint8_t* host = nullptr; void* dev = nullptr; size_t per_expert = 0; };
-    struct MoeLayerCache {
-        std::vector<MoeCacheTensor> tensors; // one entry per non-null Q4MoE tensor (gate_up, then down)
-        std::vector<int16_t>  slot_of;       // [num_experts] -> slot, -1 = not resident
-        std::vector<int16_t>  expert_of;     // [K] -> expert, -1 = empty
-        std::vector<uint64_t> stamp;         // [K] tick of last use
-        std::vector<uint64_t> mark;          // [num_experts] tick that last counted this expert in a step
+    // One residency class = layers whose routed experts share one shape, one slab per tensor kind and one planner.
+    // Slot ids are class-wide. Commit 1 layout: one class per layer (L = 1, S = K, per-layer policy, no float).
+    struct MoeCacheTensor { void* dev = nullptr; size_t per_expert = 0; };   // slab: S * per_expert bytes
+    struct MoeClass {
+        std::vector<MoeCacheTensor> tensors;                // one entry per non-null Q4MoE tensor (gate_up, then down)
+        std::vector<std::vector<uint8_t*>> host;            // [class-local layer][tensor]: pinned expert-major mirror
+        std::unique_ptr<MoeResidency> res;
+        std::vector<int> layers;                            // model layer index of each class-local layer
+        int S = 0;
     };
-    struct MoeWave { int rows0 = 0, rows1 = 0, tiles0 = 0, tiles1 = 0; std::vector<std::pair<int,int>> loads; };
+    struct MoeWave { int rows0 = 0, rows1 = 0, tiles0 = 0, tiles1 = 0; std::vector<MoeLoad> loads; };
     struct MoeStats {
         uint64_t hits = 0, misses = 0;           // unique (layer, step, expert) lookups
         uint64_t dec_steps = 0, dec_tokens = 0;  // decode / verify steps (M <= max_decode_batch_) seen by layer 0
@@ -647,10 +652,12 @@ public:
     };
     // MoE cache state (moe_slots_ == 0: every expert resident)
     MoeCacheOptions moe_opt_;
-    std::vector<MoeLayerCache> moe_caches_;
+    std::vector<MoeClass> moe_classes_;
+    int moe_wave_ = 32;                   // prefill wave size W (XE_MOE_WAVE 16|32|64)
     std::unique_ptr<SafetensorsStore> moe_owned_store_;
     const SafetensorsStore* moe_store_ = nullptr;
-    uint64_t moe_tick_ = 0;
+    uint64_t moe_clock_ = 0;              // token clock: advances by M after every forward call (not the sequence position)
+    uint64_t moe_clock_cur_ = 0;          // clock of the forward call in progress
     bool moe_loads_pending_ = false;      // BCS copies queued for this layer whose wait is not yet on the compute list
     uint64_t moe_pinned_bytes_ = 0, moe_slot_vram_bytes_ = 0;
     void* d_slot_ids_ = nullptr;          // [P_max] I32: slot id per routed pair (replaces d_topk_ids_ for the routed kernels)
@@ -780,9 +787,9 @@ private:
     void init_moe_cache();
     void moe_cache_route(const Q4LayerWeights& lw, int M);
     void moe_cache_wait_loads();
-    void moe_cache_issue_loads(MoeLayerCache& lc, const std::vector<std::pair<int,int>>& loads, bool via_bcs);
+    void moe_cache_begin_forward(const Q4LayerWeights& lw, int M);
+    void moe_cache_issue_loads(MoeClass& mc, const std::vector<MoeLoad>& loads, bool via_bcs);
     void moe_cache_prefill(const Q4LayerWeights& lw, void* x, int M, int I, bool use_t128);
-    int  moe_cache_victim(MoeLayerCache& lc) const;
     // launch_linear's XeBit4 decode path, which reads x FWHT-128-rotated (from x_prerot or its own rotation).
     bool linear_takes_prerot(const Q4Linear& lin, int M) const {
         if (q4_is_i8_tier(lin) && lin.had_block == 128) {

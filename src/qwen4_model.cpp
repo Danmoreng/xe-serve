@@ -2938,24 +2938,33 @@ void Qwen4Engine::init_moe_cache() {
         throw std::runtime_error(buf);
     }
 
-    // 4. Pinned host mirror (6 tensors kept separate: each is one contiguous expert-major array) + K-slot device buffers.
-    moe_caches_.resize(n_layers);
+    // 4. Pinned host mirror (tensors kept separate: each is one contiguous expert-major array) + K-slot device buffers.
+    //    One residency class per layer: its planner owns the layer's K slots (per-layer policy, no float).
+    if (const char* w = std::getenv("XE_MOE_WAVE")) {
+        const int v = std::atoi(w);
+        if (v != 16 && v != 32 && v != 64) throw std::runtime_error("XE_MOE_WAVE must be 16, 32 or 64 (got '" + std::string(w) + "')");
+        moe_wave_ = v;
+    }
+    moe_classes_.resize(n_layers);
     for (int l = 0; l < n_layers; ++l) {
-        auto& lc = moe_caches_[l];
+        auto& mc = moe_classes_[l];
         layers_[l].moe_cache_idx = l;
-        lc.slot_of.assign(E, -1);
-        lc.expert_of.assign(K, -1);
-        lc.stamp.assign(K, 0);
-        lc.mark.assign(E, 0);
+        layers_[l].moe_local = 0;
+        layers_[l].moe_layer = l;
+        mc.layers = {l};
+        mc.S = K;
+        mc.res = std::make_unique<MoeResidency>(1, E, K, moe_wave_, false, 0);
+        mc.host.resize(1);
         for (const auto& t : plan[l]) {
             const auto& tv = st.get(t.name);
+            uint8_t* host = static_cast<uint8_t*>(l0_.alloc_host(tv.nbytes, 4096));
+            std::memcpy(host, tv.data, tv.nbytes);
+            mc.host[0].push_back(host);
             MoeCacheTensor ct;
             ct.per_expert = t.per_expert;
-            ct.host = static_cast<uint8_t*>(l0_.alloc_host(tv.nbytes, 4096));
-            std::memcpy(ct.host, tv.data, tv.nbytes);
             ct.dev = l0_.alloc_device(t.per_expert * (size_t)K, 64);
             *t.dev = ct.dev;
-            lc.tensors.push_back(ct);
+            mc.tensors.push_back(ct);
             moe_pinned_bytes_ += tv.nbytes;
             moe_slot_vram_bytes_ += t.per_expert * (size_t)K;
         }
@@ -2989,28 +2998,27 @@ void Qwen4Engine::init_moe_cache() {
         l0_.has_copy_engine() ? "BCS" : "no", l0_.alloc_device_bytes_ / (double)GiB, total / (double)GiB);
 }
 
-int Qwen4Engine::moe_cache_victim(MoeLayerCache& lc) const {
-    // Least recently used slot not touched this step (stamp < the current tick). Empty slots carry stamp 0.
-    int best = -1;
-    uint64_t best_stamp = UINT64_MAX;
-    for (int s = 0; s < moe_slots_; ++s) {
-        if (lc.stamp[s] >= moe_tick_) continue; // pinned: used by this step
-        if (lc.stamp[s] < best_stamp) { best_stamp = lc.stamp[s]; best = s; }
-    }
-    return best;
+// Layer 0 opens a forward call: every layer of the call stamps with the same clock, then the clock advances by M.
+void Qwen4Engine::moe_cache_begin_forward(const Q4LayerWeights& lw, int M) {
+    if (lw.moe_layer != 0) return;
+    moe_clock_cur_ = moe_clock_;
+    moe_clock_ += (uint64_t)M;
 }
 
-void Qwen4Engine::moe_cache_issue_loads(MoeLayerCache& lc, const std::vector<std::pair<int,int>>& loads, bool via_bcs) {
+void Qwen4Engine::moe_cache_issue_loads(MoeClass& mc, const std::vector<MoeLoad>& loads, bool via_bcs) {
     if (loads.empty()) return;
-    size_t n_copies = loads.size() * lc.tensors.size(), done = 0;
-    for (const auto& [e, slot] : loads) {
-        for (const auto& t : lc.tensors) {
-            void* dst = static_cast<uint8_t*>(t.dev) + (size_t)slot * t.per_expert;
-            const void* src = t.host + (size_t)e * t.per_expert;
+    const int E = cfg_.num_experts;
+    size_t n_copies = loads.size() * mc.tensors.size(), done = 0;
+    for (const auto& ld : loads) {
+        const int local = ld.key / E, e = ld.key % E;
+        for (size_t t = 0; t < mc.tensors.size(); ++t) {
+            const auto& ct = mc.tensors[t];
+            void* dst = static_cast<uint8_t*>(ct.dev) + (size_t)ld.slot * ct.per_expert;
+            const void* src = mc.host[local][t] + (size_t)e * ct.per_expert;
             ++done;
-            if (via_bcs) l0_.h2d_bcs_async(dst, src, t.per_expert, done == n_copies);
-            else l0_.h2d(dst, src, t.per_expert);
-            moe_stats_.bytes_h2d += t.per_expert;
+            if (via_bcs) l0_.h2d_bcs_async(dst, src, ct.per_expert, done == n_copies);
+            else l0_.h2d(dst, src, ct.per_expert);
+            moe_stats_.bytes_h2d += ct.per_expert;
         }
     }
 }
@@ -3021,49 +3029,28 @@ void Qwen4Engine::moe_cache_wait_loads() {
     moe_loads_pending_ = false;
 }
 
-// Decode / verify (M <= max_decode_batch_): at most 64 distinct experts, K >= 64 slots, so every step finds a slot.
+// Decode / verify (M <= max_decode_batch_): at most 64 distinct experts; the planner pins this step's resident experts
+// and picks an unpinned victim for every miss.
 void Qwen4Engine::moe_cache_route(const Q4LayerWeights& lw, int M) {
     using clk = std::chrono::steady_clock;
     const auto t0 = clk::now();
-    const int E = cfg_.num_experts;
     const int P = M * cfg_.top_k;
-    auto& lc = moe_caches_[lw.moe_cache_idx];
+    auto& mc = moe_classes_[lw.moe_cache_idx];
+    moe_cache_begin_forward(lw, M);
     l0_.d2h(h_topk_ids_, d_topk_ids_, (size_t)P * sizeof(int));
     l0_.sync(); // drains the step so far: the ids are only valid after the router ran
     const auto t1 = clk::now();
 
-    const uint64_t tick = ++moe_tick_;
-    int uniq[64], n_uniq = 0; // <= 8 tokens x top_k 8
-    for (int p = 0; p < P; ++p) {
-        const int e = h_topk_ids_[p];
-        if (e < 0 || e >= E) throw std::runtime_error("Fail-closed: router produced expert id " + std::to_string(e) + " outside [0, " + std::to_string(E) + ")");
-        if (lc.mark[e] != tick) { lc.mark[e] = tick; uniq[n_uniq++] = e; }
-    }
-    // Pin every resident expert of this step first, so a miss never evicts an expert the step still needs.
-    for (int i = 0; i < n_uniq; ++i) {
-        const int s = lc.slot_of[uniq[i]];
-        if (s >= 0) { lc.stamp[s] = tick; ++moe_stats_.hits; }
-    }
-    std::vector<std::pair<int,int>> loads;
-    for (int i = 0; i < n_uniq; ++i) {
-        const int e = uniq[i];
-        if (lc.slot_of[e] >= 0) continue;
-        const int s = moe_cache_victim(lc);
-        if (s < 0) throw std::runtime_error("Fail-closed: MoE cache has no free slot for a decode step (K=" + std::to_string(moe_slots_) + ")");
-        if (lc.expert_of[s] >= 0) lc.slot_of[lc.expert_of[s]] = -1;
-        lc.expert_of[s] = (int16_t)e;
-        lc.slot_of[e] = (int16_t)s;
-        lc.stamp[s] = tick;
-        loads.emplace_back(e, s);
-        ++moe_stats_.misses;
-    }
-    for (int p = 0; p < P; ++p) h_slot_ids_[p] = lc.slot_of[h_topk_ids_[p]];
-    if (lw.moe_cache_idx == 0) { ++moe_stats_.dec_steps; moe_stats_.dec_tokens += (uint64_t)M; }
+    const MoeDecodePlan plan = mc.res->route_decode(lw.moe_local, h_topk_ids_, P, cfg_.top_k, moe_clock_cur_);
+    moe_stats_.hits += (uint64_t)(plan.n_distinct - (int)plan.loads.size());
+    moe_stats_.misses += plan.loads.size();
+    for (int p = 0; p < P; ++p) h_slot_ids_[p] = plan.slot_ids[p];
+    if (lw.moe_layer == 0) { ++moe_stats_.dec_steps; moe_stats_.dec_tokens += (uint64_t)M; }
 
-    if (!loads.empty()) {
+    if (!plan.loads.empty()) {
         const bool via_bcs = l0_.has_copy_engine();
         if (via_bcs) l0_.bcs_begin();
-        moe_cache_issue_loads(lc, loads, via_bcs);
+        moe_cache_issue_loads(mc, plan.loads, via_bcs);
         moe_loads_pending_ = via_bcs;
     }
     l0_.h2d(d_slot_ids_, h_slot_ids_, (size_t)P * sizeof(int));
@@ -3072,102 +3059,49 @@ void Qwen4Engine::moe_cache_route(const Q4LayerWeights& lw, int M) {
     moe_stats_.stage_ms += std::chrono::duration<double, std::milli>(t2 - t1).count();
 }
 
-// Prefill (M > max_decode_batch_): the host plans waves of <= K experts. Wave 0 holds the experts already resident
-// (no copy). Each later wave stages a block of missing experts into the least recently used slots; the in-order
-// compute list guarantees the previous wave's kernels finished before those slots are overwritten.
+// Prefill (M > max_decode_batch_): the planner returns wave 0 = resident hits (no copy) and waves of <= W missing
+// experts, misses ordered by last token so the tail of the chunk stays resident for decode. Loads queue on the
+// in-order compute list right before their wave's kernels, so no fence is needed here.
 void Qwen4Engine::moe_cache_prefill(const Q4LayerWeights& lw, void* x, int M, int I, bool use_t128) {
     using clk = std::chrono::steady_clock;
     const auto t0 = clk::now();
     const int E = cfg_.num_experts;
     const int top_k = cfg_.top_k;
     const int P = M * top_k;
-    const int K = moe_slots_;
     const auto& eg = lw.exp_gate_up;
     const auto& ed = lw.exp_down;
-    auto& lc = moe_caches_[lw.moe_cache_idx];
+    auto& mc = moe_classes_[lw.moe_cache_idx];
     const int tile_sz = use_t128 ? 128 : 64;
+    moe_cache_begin_forward(lw, M);
 
     l0_.d2h(h_topk_ids_, d_topk_ids_, (size_t)P * sizeof(int));
     l0_.sync();
     const auto t1 = clk::now();
 
-    std::vector<int> cnt(E, 0), last_tok(E, -1);
+    std::vector<int> cnt(E, 0);
     for (int p = 0; p < P; ++p) {
         const int e = h_topk_ids_[p];
         if (e < 0 || e >= E) throw std::runtime_error("Fail-closed: router produced expert id " + std::to_string(e) + " outside [0, " + std::to_string(E) + ")");
         ++cnt[e];
-        last_tok[e] = p / top_k;
     }
-    const uint64_t base = moe_tick_ + 1; // token order: the expert last used by token t gets stamp base + t
-    std::vector<int> hits, miss, hit_slots;
-    for (int e = 0; e < E; ++e) {
-        if (cnt[e] == 0) continue;
-        if (lc.slot_of[e] >= 0) {
-            hits.push_back(e);
-            hit_slots.push_back(lc.slot_of[e]);
-            lc.stamp[lc.slot_of[e]] = base; // used by this chunk: evict stale experts first
-        } else {
-            miss.push_back(e);
-        }
-    }
-    moe_tick_ += (uint64_t)M + 1;
-    moe_stats_.pre_hits += hits.size();
-    moe_stats_.pre_misses += miss.size();
+    const MoePrefillPlan plan = mc.res->plan_prefill(lw.moe_local, h_topk_ids_, P, top_k, moe_clock_cur_);
+    moe_stats_.pre_hits += (uint64_t)plan.n_hits;
+    moe_stats_.pre_misses += (uint64_t)plan.n_misses;
     ++moe_stats_.pre_chunks;
-
-    // Waves. needed <= K: one wave, misses go to slots no needed expert holds. Otherwise wave 0 = resident hits,
-    // then the misses in blocks of K.
-    struct Plan { std::vector<int> experts, slots; std::vector<std::pair<int,int>> loads; };
-    std::vector<Plan> plans;
-    const auto lru_order = [&](const std::vector<uint8_t>* exclude) {
-        std::vector<int> order;
-        for (int s = 0; s < K; ++s) if (!exclude || !(*exclude)[s]) order.push_back(s);
-        std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return lc.stamp[a] < lc.stamp[b]; });
-        return order;
-    };
-    const auto assign = [&](Plan& pl, const std::vector<int>& block, const std::vector<int>& order) {
-        for (size_t i = 0; i < block.size(); ++i) {
-            const int e = block[i], s = order[i];
-            if (lc.expert_of[s] >= 0) lc.slot_of[lc.expert_of[s]] = -1;
-            lc.expert_of[s] = (int16_t)e;
-            lc.slot_of[e] = (int16_t)s;
-            lc.stamp[s] = base; // fresh for the rest of this chunk's planning; final stamps are set below
-            pl.loads.emplace_back(e, s);
-            pl.experts.push_back(e);
-            pl.slots.push_back(s);
-        }
-    };
-    if ((int)(hits.size() + miss.size()) <= K) {
-        Plan pl;
-        pl.experts = hits;
-        pl.slots = hit_slots;
-        std::vector<uint8_t> keep(K, 0);
-        for (int s : hit_slots) keep[s] = 1;
-        assign(pl, miss, lru_order(&keep));
-        plans.push_back(std::move(pl));
-    } else {
-        if (!hits.empty()) { Plan pl; pl.experts = hits; pl.slots = hit_slots; plans.push_back(std::move(pl)); }
-        for (size_t i = 0; i < miss.size(); i += (size_t)K) {
-            const std::vector<int> block(miss.begin() + i, miss.begin() + std::min(miss.size(), i + (size_t)K));
-            Plan pl;
-            assign(pl, block, lru_order(nullptr));
-            plans.push_back(std::move(pl));
-        }
-    }
-    if (plans.size() > 64) throw std::runtime_error("Fail-closed: MoE cache prefill needs more than 64 waves");
 
     // Sorted-row layout: waves in order, experts within a wave in plan order, pairs within an expert in pair order.
     std::vector<int> row_of(E, -1), fill(E, 0);
-    moe_waves_.assign(plans.size(), MoeWave{});
+    moe_waves_.assign(plan.waves.size(), MoeWave{});
     int row = 0, ntiles = 0;
-    for (size_t w = 0; w < plans.size(); ++w) {
+    for (size_t w = 0; w < plan.waves.size(); ++w) {
         auto& wv = moe_waves_[w];
-        wv.rows0 = row; wv.tiles0 = ntiles; wv.loads = plans[w].loads;
-        for (size_t i = 0; i < plans[w].experts.size(); ++i) {
-            const int e = plans[w].experts[i];
+        const auto& pw = plan.waves[w];
+        wv.rows0 = row; wv.tiles0 = ntiles; wv.loads = pw.loads;
+        for (size_t i = 0; i < pw.experts.size(); ++i) {
+            const int e = pw.experts[i];
             row_of[e] = row;
             for (int j = 0; j < cnt[e]; j += tile_sz) {
-                h_moe_tiles_[3 * ntiles + 0] = plans[w].slots[i];
+                h_moe_tiles_[3 * ntiles + 0] = pw.slots[i];
                 h_moe_tiles_[3 * ntiles + 1] = row + j;
                 h_moe_tiles_[3 * ntiles + 2] = std::min(tile_sz, cnt[e] - j);
                 ++ntiles;
@@ -3183,7 +3117,7 @@ void Qwen4Engine::moe_cache_prefill(const Q4LayerWeights& lw, void* x, int M, in
     }
     l0_.h2d(d_moe_perm_, h_moe_perm_, (size_t)P * sizeof(int));
     l0_.h2d(d_moe_tiles_, h_moe_tiles_, (size_t)ntiles * 3 * sizeof(int));
-    l0_.h2d(d_moe_ntiles_, h_moe_nt_, plans.size() * sizeof(int));
+    l0_.h2d(d_moe_ntiles_, h_moe_nt_, plan.waves.size() * sizeof(int));
 
     // x -> INT8 once per layer, then one gather->gu->silu->dn pass per wave.
     l0_.launch(k_fwht128_actq_, (uint32_t)M, 1, 1, 256, 1, 1, x, (eg.signs ? eg.signs : signs_by_k_.at(eg.K)), d_xi8_, d_sx_, eg.K);
@@ -3196,7 +3130,7 @@ void Qwen4Engine::moe_cache_prefill(const Q4LayerWeights& lw, void* x, int M, in
     for (size_t w = 0; w < moe_waves_.size(); ++w) {
         const auto& wv = moe_waves_[w];
         moe_stats_.pre_waves++;
-        moe_cache_issue_loads(lc, wv.loads, false);
+        moe_cache_issue_loads(mc, wv.loads, false);
         const int rows = wv.rows1 - wv.rows0;
         const int nt = wv.tiles1 - wv.tiles0;
         if (rows == 0 || nt == 0) continue;
@@ -3214,13 +3148,6 @@ void Qwen4Engine::moe_cache_prefill(const Q4LayerWeights& lw, void* x, int M, in
         l0_.launch(kmd, (uint32_t)(nt * ((ed.N + 127) / 128)), 1, 1, 128, 1, 1,
                    d_moe_xi8_, d_moe_sx_, ed.q_pack, ed.u_pack, ed.d_row, ed.bias_corr,
                    d_moe_perm_, tiles_w, nt_w, d_exp_out_, P, ed.N, ed.K, ed.E);
-    }
-
-    // Final LRU stamps in token order for experts still resident.
-    for (int e = 0; e < E; ++e) {
-        if (cnt[e] == 0) continue;
-        const int s = lc.slot_of[e];
-        if (s >= 0) lc.stamp[s] = base + (uint64_t)last_tok[e];
     }
     const auto t3 = clk::now();
     moe_stats_.route_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
