@@ -135,6 +135,7 @@ static void test_fail_closed() {
     CHECK(throws([] { MoeResidency(40, 256, 150, 32, true); }), "global S < 64 + F + 64 must throw");
     CHECK(throws([] { MoeResidency(40, 256, 40 * 63 + 64, 32, false); }), "per-layer quota < 64 must throw");
     CHECK(throws([] { MoeResidency(40, 4096, 9999, 16, true); }), "more than 64 waves must throw");
+    CHECK(throws([] { MoeResidency(40, 256, 40 * 128, 32, false, -1, true); }), "rrip without the global pool must throw");
     CHECK(!throws([] { MoeResidency(1, 256, 64, 32, false, 0); }), "one 64-slot layer with no float is the v1 minimum");
     MoeResidency r(2, 256, 2 * 64 + 64, 32, false);
     std::vector<int32_t> ids(8, 3);
@@ -144,8 +145,8 @@ static void test_fail_closed() {
     CHECK(throws([&] { r.route_decode(0, ids72.data(), 72, 8, 0); }), "more than 64 decode pairs must throw");
 }
 
-static void test_random_decode(bool global, int L, int E, int S, int F, int steps, unsigned seed) {
-    MoeResidency r(L, E, S, 32, global, F);
+static void test_random_decode(bool global, int L, int E, int S, int F, int steps, unsigned seed, bool rrip = false) {
+    MoeResidency r(L, E, S, 32, global, F, rrip);
     Model model(L, E, S);
     std::mt19937 rng(seed);
     uint64_t clock = 0;
@@ -178,33 +179,36 @@ static void test_random_decode(bool global, int L, int E, int S, int F, int step
 
 
 static void test_reset() {
-    MoeResidency r(2, 256, 192, 32, true);
-    std::mt19937 rng(17);
-    std::vector<int32_t> ids;
-    for (int step = 0; step < 8; ++step) {
-        for (int l = 0; l < 2; ++l) {
-            distinct8(rng, l, 256, ids);
-            (void)r.route_decode(l, ids.data(), 8, 8, (uint64_t)step);
+    for (bool rrip : {false, true}) {
+        MoeResidency r(2, 256, 192, 32, true, -1, rrip);
+        std::mt19937 rng(17);
+        std::vector<int32_t> ids;
+        for (int step = 0; step < 8; ++step) {
+            for (int l = 0; l < 2; ++l) {
+                distinct8(rng, l, 256, ids);
+                (void)r.route_decode(l, ids.data(), 8, 8, (uint64_t)step);
+            }
         }
+        r.check_invariants();
+        CHECK(r.free_count() < r.slots(), "reset test setup must populate the cache");
+        r.reset();
+        r.check_invariants();
+        CHECK(r.free_count() == r.slots(), "reset must restore every slot to the free list");
+        for (int l = 0; l < 2; ++l)
+            for (int e = 0; e < 256; ++e)
+                CHECK(r.slot_of(l, e) == -1, "reset left key (%d,%d) mapped", l, e);
+        distinct8(rng, 0, 256, ids);
+        const auto plan = r.route_decode(0, ids.data(), 8, 8, 0);
+        CHECK(plan.n_distinct == 8 && plan.loads.size() == 8, "post-reset cold decode must load every distinct expert");
+        r.check_invariants();
     }
-    CHECK(r.free_count() < r.slots(), "reset test setup must populate the cache");
-    r.reset();
-    r.check_invariants();
-    CHECK(r.free_count() == r.slots(), "reset must restore every slot to the free list");
-    for (int l = 0; l < 2; ++l)
-        for (int e = 0; e < 256; ++e)
-            CHECK(r.slot_of(l, e) == -1, "reset left key (%d,%d) mapped", l, e);
-    distinct8(rng, 0, 256, ids);
-    const auto plan = r.route_decode(0, ids.data(), 8, 8, 0);
-    CHECK(plan.n_distinct == 8 && plan.loads.size() == 8, "post-reset cold decode must load every distinct expert");
-    r.check_invariants();
-    std::puts("  reset: pristine free list, mappings and invariants restored");
+    std::puts("  reset: pristine free list, mappings and invariants restored (global LRU + rrip)");
 }
 
 // Random prefill chunks interleaved with decode steps. Checks the race proof on every plan, float >= F at every
 // plan start, and the cross-layer eviction bound per chunk.
-static void test_random_prefill(bool global, int L, int E, int S, int W, int chunks, unsigned seed, int M_chunk, const char* label) {
-    MoeResidency r(L, E, S, W, global);
+static void test_random_prefill(bool global, int L, int E, int S, int W, int chunks, unsigned seed, int M_chunk, const char* label, bool rrip = false) {
+    MoeResidency r(L, E, S, W, global, -1, rrip);
     const int F = r.float_slots();
     Model model(L, E, S);
     std::mt19937 rng(seed);
@@ -367,6 +371,26 @@ static void test_trace_decode(const Traces& tr) {
     }
 }
 
+// Deterministic WT2 decode comparison at K=93: RRIP-FP must beat global LRU on the real routing trace.
+static void test_trace_rrip_decode(const Traces& tr) {
+    constexpr int K = 93;
+    double global_mpt = 0.0, rrip_mpt = 0.0;
+    {
+        MoeResidency r(40, 256, 40 * K, 32, true);
+        Model model(40, 256, r.slots());
+        global_mpt = replay_decode(r, model, tr, 0);
+        r.check_invariants();
+    }
+    {
+        MoeResidency r(40, 256, 40 * K, 32, true, -1, true);
+        Model model(40, 256, r.slots());
+        rrip_mpt = replay_decode(r, model, tr, 0);
+        r.check_invariants();
+    }
+    std::printf("  rrip K=%d wt2: %.2f misses/token vs global LRU %.2f misses/token\n", K, rrip_mpt, global_mpt);
+    CHECK(rrip_mpt < global_mpt - 1.0, "rrip %.2f must beat global LRU %.2f by more than 1 miss/token", rrip_mpt, global_mpt);
+}
+
 // WT2 warm cache -> 512-token Code prefill chunk -> 64 Code decode tokens. The planner's end state after the chunk
 // must equal full-prefill LRU: the K experts with the latest last token.
 static void test_trace_prefill_then_decode(const Traces& tr) {
@@ -469,12 +493,14 @@ int main() {
     test_random_decode(false, 4, 256, 4 * 64 + 64, -1, 400, 3);
     test_random_decode(false, 3, 256, 3 * 70, 0, 400, 4);          // engine layout: F = 0
     test_random_decode(true, 2, 1024, 300, 16, 300, 5);            // E = 1024 (large-expert-count checkpoints)
+    test_random_decode(true, 4, 256, 192, -1, 400, 6, true);       // RRIP-FP over the global pool
     std::printf("== random prefill + decode (WAR/RAW proof, fence < j, float >= F, bounded cross-layer evictions)\n");
     test_random_prefill(true, 8, 256, 8 * 100, 32, 12, 11, 600, "global L=8 W=32");
     test_random_prefill(false, 8, 256, 8 * 100 + 64, 32, 12, 12, 600, "per-layer L=8 W=32");
     test_random_prefill(true, 8, 256, 8 * 64 + 64 + 64, 16, 12, 13, 300, "global tiny S W=16");
     test_random_prefill(true, 6, 256, 6 * 120, 64, 12, 14, 1024, "global W=64");
     test_random_prefill(true, 5, 1024, 5 * 200, 32, 8, 15, 1024, "global E=1024");
+    test_random_prefill(true, 8, 256, 8 * 100, 32, 12, 16, 600, "rrip L=8 W=32", true);
     std::printf("== all-touching chunks: copies = L*E - residents +- F\n");
     test_all_touching(true);
     test_all_touching(false);
@@ -487,6 +513,7 @@ int main() {
         if (!load_traces(tr, dir)) return 1;
         std::printf("== trace replay (%s)\n", dir);
         test_trace_decode(tr);
+        test_trace_rrip_decode(tr);
         test_trace_prefill_then_decode(tr);
         std::printf("trace chunks (8 x 512-token chunks of real routing):\n");
         test_trace_prefill_chunks(tr);

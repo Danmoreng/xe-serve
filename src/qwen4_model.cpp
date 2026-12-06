@@ -3155,7 +3155,7 @@ std::string Qwen4Engine::moe_cache_summary() const {
         "[moe-cache] slots=%d/%d VRAM=%.2f GiB pinned-host=%.2f GiB policy=%s classes=%zu | decode: hit %.1f%% (%llu/%llu) %.2f misses/token "
         "(all layers) over %llu tokens | prefill: %llu chunks %llu waves hit %.1f%% (%llu/%llu) | H2D %.2f GiB (decode %.2f, prefill %.2f) | stage %.1f ms route %.1f ms",
         moe_slots_, (int)layers_.size() * cfg_.num_experts, moe_slot_vram_bytes_ / gib, moe_pinned_bytes_ / gib,
-        moe_global_ ? "global" : "per-layer", moe_classes_.size(),
+        moe_rrip_ ? "rrip" : (moe_global_ ? "global" : "per-layer"), moe_classes_.size(),
         dec_total > 0 ? 100.0 * (double)s.hits / dec_total : 0.0, (unsigned long long)s.hits, (unsigned long long)dec_total,
         s.dec_tokens > 0 ? (double)s.misses / (double)s.dec_tokens : 0.0,
         (unsigned long long)s.dec_tokens, (unsigned long long)s.pre_chunks, (unsigned long long)s.pre_waves,
@@ -3252,6 +3252,7 @@ void Qwen4Engine::init_moe_cache() {
     const uint64_t free_bytes = total > used + margin ? total - used - margin : 0;
     const bool full_fits = free_bytes >= pinned_store_bytes;
     const bool global = moe_opt_.global;
+    const bool rrip = moe_opt_.rrip;
     int N = moe_opt_.slots;
     if (N == 0 && full_fits) N = E;
     if (N >= E) {
@@ -3298,7 +3299,7 @@ void Qwen4Engine::init_moe_cache() {
             }
         }
         try {
-            MoeResidency probe(Lc, E, S_cls[c], moe_wave_, global);   // validates the minimum for this policy
+            MoeResidency probe(Lc, E, S_cls[c], moe_wave_, global, -1, rrip);   // validates the minimum for this policy
         } catch (const std::invalid_argument& ex) {
             char buf[1024];
             std::snprintf(buf, sizeof(buf),
@@ -3307,7 +3308,7 @@ void Qwen4Engine::init_moe_cache() {
                 "Free more VRAM: --no-vision, --no-mtp, a smaller --max-seq, --prefill-chunk 1024 (or 512), or --tp 2. "
                 "See docs/CASCADIA.md.",
                 moe_opt_.slots == 0 ? "auto" : std::to_string(moe_opt_.slots).c_str(), S_cls[c], Lc, (double)S_cls[c] / Lc,
-                global ? "global" : "per-layer", ex.what(), free_bytes / (double)GiB, n_layers, bytes_per_expert_all_layers / 1048576.0);
+                rrip ? "rrip" : (global ? "global" : "per-layer"), ex.what(), free_bytes / (double)GiB, n_layers, bytes_per_expert_all_layers / 1048576.0);
             throw std::runtime_error(buf);
         }
     }
@@ -3401,8 +3402,9 @@ void Qwen4Engine::init_moe_cache() {
         moe_pinned_bytes_ += (uint64_t)(host_slots + ring_slots) * slot_bytes;
     }
     moe_global_ = global;
+    moe_rrip_ = rrip;
     moe_debug_ = std::getenv("XE_MOE_DEBUG") != nullptr && std::string(std::getenv("XE_MOE_DEBUG")) == "1";
-    moe_build_classes(groups, S_cls, global);
+    moe_build_classes(groups, S_cls, global, rrip);
     use_graph_replay_ = false; // slot ids depend on this step's router output: every step runs on the immediate list
     if (!l0_.init_copy_engine(2 * MoeResidency::kMaxWaves)) {
         std::fprintf(stderr, "[moe-cache] no copy-only engine on this device: expert uploads run on the compute list (no overlap)\n");
@@ -3473,12 +3475,12 @@ void Qwen4Engine::init_moe_cache() {
                                          " MiB free before cache allocation");
             }
             for (size_t c = 0; c < g2.size(); ++c) {
-                try { MoeResidency probe((int)g2[c].size(), E, s2[c], moe_wave_, global); }
+                try { MoeResidency probe((int)g2[c].size(), E, s2[c], moe_wave_, global, -1, rrip); }
                 catch (const std::invalid_argument& ex) {
                     throw std::runtime_error(std::string("Fail-closed: layer-group fallback slab too small: ") + ex.what());
                 }
             }
-            moe_build_classes(g2, s2, global);
+            moe_build_classes(g2, s2, global, rrip);
         }
         moe_stats_ = MoeStats{};
         moe_clock_ = moe_clock_cur_ = 0;
@@ -3491,7 +3493,7 @@ void Qwen4Engine::init_moe_cache() {
     std::fprintf(stderr,
         "[moe-cache] K=%d of %d slots/layer x %d layers (policy %s, S=%d slots in %zu class%s, wave %d, float %d): VRAM %.2f GiB (free before %.2f GiB), "
         "pinned host %.2f GiB, %s copy engine; device total %.2f GiB of %.2f GiB\n",
-        moe_slots_ / n_layers, E, n_layers, global ? "global" : "per-layer", moe_slots_, moe_classes_.size(), moe_classes_.size() == 1 ? "" : "es",
+        moe_slots_ / n_layers, E, n_layers, rrip ? "rrip" : (global ? "global" : "per-layer"), moe_slots_, moe_classes_.size(), moe_classes_.size() == 1 ? "" : "es",
         moe_wave_, moe_classes_[0].res->float_slots(), moe_slot_vram_bytes_ / (double)GiB, free_bytes / (double)GiB,
         moe_pinned_bytes_ / (double)GiB, l0_.has_copy_engine() ? "BCS" : "no", l0_.alloc_device_bytes_ / (double)GiB, total / (double)GiB);
     if (moe_tier_) {
@@ -3507,7 +3509,7 @@ void Qwen4Engine::init_moe_cache() {
 
 // (Re)build the residency classes: one slab per tensor kind and one planner per group of layers. Any previous slabs are
 // returned first, so the >4 GiB fallback can rebuild with smaller groups.
-void Qwen4Engine::moe_build_classes(const std::vector<std::vector<int>>& groups, const std::vector<int>& slots, bool global) {
+void Qwen4Engine::moe_build_classes(const std::vector<std::vector<int>>& groups, const std::vector<int>& slots, bool global, bool rrip) {
     const int E = cfg_.num_experts;
     for (auto& mc : moe_classes_) {
         for (auto& ct : mc.tensors) l0_.free_device(ct.dev, (size_t)mc.S * ct.per_expert);
@@ -3537,7 +3539,7 @@ void Qwen4Engine::moe_build_classes(const std::vector<std::vector<int>>& groups,
             layers_[l].moe_local = (int)i;
             layers_[l].moe_layer = l;
         }
-        mc.res = std::make_unique<MoeResidency>((int)mc.layers.size(), E, mc.S, moe_wave_, global);
+        mc.res = std::make_unique<MoeResidency>((int)mc.layers.size(), E, mc.S, moe_wave_, global, -1, rrip);
         moe_slots_ += mc.S;
     }
 }

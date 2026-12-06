@@ -24,6 +24,7 @@ inline void ze_check(ze_result_t r, const char* what) {
 struct MoeCacheOptions {
     bool enabled = false;
     bool global = true;           // --moe-cache-policy global (default) | per-layer (Qwen4)
+    bool rrip = false;            // --moe-cache-policy rrip (RRIP-FP M=5 over the global pool; Qwen4)
     int  slots = 0;               // slots per layer-equivalent N; 0 = size from free VRAM
     uint64_t reserve_bytes = 0;   // VRAM auto-sizing leaves free for allocations made after the engine
     double host_gb = -1.0;        // --moe-host-gb: pinned host RAM for routed experts, in GiB; < 0 = auto

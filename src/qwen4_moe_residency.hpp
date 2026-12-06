@@ -71,8 +71,9 @@ public:
 
     // L layers x E experts share S slots. W = prefill wave size, F = float (free slots a prefill plan starts with;
     // -1 = 2W, 0 = none: the engine's one-buffer-per-layer layout, where loads queue on the in-order compute list).
-    MoeResidency(int L, int E, int S, int W, bool global, int float_slots = -1)
-        : L_(L), E_(E), S_(S), W_(W), global_(global) {
+    MoeResidency(int L, int E, int S, int W, bool global, int float_slots = -1, bool rrip = false)
+        : L_(L), E_(E), S_(S), W_(W), global_(global), rrip_(rrip) {
+        if (rrip && !global) throw std::invalid_argument("MoeResidency: rrip replacement needs the global pool");
         if (L < 1 || E < 1 || S < 1 || W < 1) throw std::invalid_argument("MoeResidency: L, E, S, W must be >= 1");
         F_ = float_slots < 0 ? 2 * W : float_slots;
         if ((int64_t)L * E > INT32_MAX) throw std::invalid_argument("MoeResidency: L*E exceeds int32");
@@ -105,6 +106,11 @@ public:
         ltok_.assign(S, -1);
         ltok_epoch_.assign(S, 0);
         linked_.assign(S, 0);
+        rprev_.assign(S, -1);
+        rnext_.assign(S, -1);
+        rring_.assign(S, -1);
+        std::fill(rhead_, rhead_ + kRripR, -1);
+        std::fill(rtail_, rtail_ + kRripR, -1);
         head_.assign(L, -1);
         tail_.assign(L, -1);
         owned_.assign(L, 0);
@@ -122,6 +128,7 @@ public:
     int float_slots() const { return F_; }
     int quota() const { return quota_; }
     bool global() const { return global_; }
+    bool rrip() const { return rrip_; }
     int free_count() const { return (int)free_.size(); }
 
     // Restore the pristine post-construction state after a device or host-I/O error. Statistics are cumulative and intentionally retained.
@@ -137,6 +144,12 @@ public:
         std::fill(ref_wave_.begin(), ref_wave_.end(), -1);
         std::fill(ltok_.begin(), ltok_.end(), -1);
         std::fill(linked_.begin(), linked_.end(), 0);
+        std::fill(rprev_.begin(), rprev_.end(), -1);
+        std::fill(rnext_.begin(), rnext_.end(), -1);
+        std::fill(rring_.begin(), rring_.end(), -1);
+        std::fill(rhead_, rhead_ + kRripR, -1);
+        std::fill(rtail_, rtail_ + kRripR, -1);
+        rbase_ = 0;
         std::fill(head_.begin(), head_.end(), -1);
         std::fill(tail_.begin(), tail_.end(), -1);
         std::fill(owned_.begin(), owned_.end(), 0);
@@ -172,15 +185,16 @@ public:
         // Pass 1: pin every resident expert of this step and take it off the list, so no miss can evict it.
         for (int e : uniq_) {
             const int s = slot_of_[(size_t)layer * E_ + e];
-            if (s >= 0) { pin_[s] = epoch_; unlink(s); ++stats_.dec_hits; }
+            if (s >= 0) { pin_[s] = epoch_; unlink(s); ++stats_.dec_hits; if (rrip_) r_hit(s); }
         }
         // Pass 2: re-append in ascending last-use token, so every list stays ordered by stamp.
         for (int e : uniq_) {
             const int32_t key = layer * E_ + e;
             int s = slot_of_[key];
             if (s < 0) {
-                s = decode_victim(layer);
+                s = rrip_ ? rrip_victim() : decode_victim(layer);
                 assign(layer, key, s);
+                if (rrip_) r_link(s, kRripIns);
                 pin_[s] = epoch_;
                 plan.loads.push_back({key, s});
                 ++stats_.dec_misses;
@@ -261,6 +275,7 @@ public:
                 wv.fence = std::max(wv.fence, fence);
                 const int32_t key = layer * E_ + e;
                 assign(layer, key, s);
+                if (rrip_) r_link(s, kRripIns);
                 ref_wave_[s] = j;
                 ref_epoch_[s] = epoch_;
                 ltok_[s] = last_[e];
@@ -328,6 +343,19 @@ public:
             if (key_of_[s] >= 0 || linked_[s]) fail("free slot still keyed or linked");
         }
         if ((int)free_.size() + n_keyed != S_) fail("free + keyed != S");
+        if (rrip_) {
+            int n_ring = 0;
+            for (int r = 0; r < kRripR; ++r) {
+                int prev = -1;
+                for (int s = rhead_[r]; s >= 0; s = rnext_[s]) {
+                    if (key_of_[s] < 0 || rring_[s] != r || rprev_[s] != prev) fail("rrip ring list broken");
+                    prev = s;
+                    if (++n_ring > S_) fail("rrip ring cycle");
+                }
+                if (rtail_[r] != prev) fail("rrip ring tail does not match the last node");
+            }
+            if (n_ring != n_keyed) fail("rrip ring holds " + std::to_string(n_ring) + " slots, keyed " + std::to_string(n_keyed));
+        }
     }
 
     static constexpr int kMaxDecodePairs = 64;
@@ -364,6 +392,7 @@ private:
     }
     // A slot leaves its key: it must already be unlinked. Ownership of the layer drops by one.
     void disown(int s) {
+        if (rrip_) r_unlink(s);
         const int k = key_of_[s];
         slot_of_[k] = -1;
         key_of_[s] = -1;
@@ -373,6 +402,48 @@ private:
         key_of_[s] = key;
         slot_of_[key] = s;
         ++owned_[layer];
+    }
+
+    // RRIP-FP (frequency-priority RRIP). Each keyed slot has a re-reference level 0..M (M = evict next), held as one
+    // FIFO list per level. Lists sit in a ring so that aging every slot by d levels is one rotation of rbase_.
+    int ring_of(int lv) const { return (lv + rbase_) % kRripR; }
+    int level_of(int s) const { return ((rring_[s] - rbase_) % kRripR + kRripR) % kRripR; }
+    void r_link(int s, int lv) {
+        const int r = ring_of(lv);
+        rring_[s] = (int8_t)r;
+        rnext_[s] = -1;
+        rprev_[s] = rtail_[r];
+        if (rtail_[r] >= 0) rnext_[rtail_[r]] = s; else rhead_[r] = s;
+        rtail_[r] = s;
+    }
+    void r_unlink(int s) {
+        const int r = rring_[s];
+        if (r < 0) return;
+        if (rprev_[s] >= 0) rnext_[rprev_[s]] = rnext_[s]; else rhead_[r] = rnext_[s];
+        if (rnext_[s] >= 0) rprev_[rnext_[s]] = rprev_[s]; else rtail_[r] = rprev_[s];
+        rring_[s] = -1;
+        rprev_[s] = rnext_[s] = -1;
+    }
+    void r_hit(int s) {
+        if (rring_[s] < 0) throw std::logic_error("MoeResidency: rrip hit on a slot that is on no ring list");
+        const int lv = level_of(s);
+        if (lv > 0) { r_unlink(s); r_link(s, lv - 1); }
+    }
+    // Oldest unpinned slot of level M. None: age every slot so the highest level that holds an unpinned slot becomes M.
+    int rrip_victim() {
+        if (!free_.empty()) { const int s = free_.back(); free_.pop_back(); return s; }
+        for (int round = 0; round < 2; ++round) {
+            for (int s = rhead_[ring_of(kRripM)]; s >= 0; s = rnext_[s]) {
+                if (pin_[s] != epoch_) { unlink(s); disown(s); return s; }
+            }
+            int mx = -1;
+            for (int lv = kRripM - 1; lv >= 0 && mx < 0; --lv) {
+                for (int s = rhead_[ring_of(lv)]; s >= 0; s = rnext_[s]) if (pin_[s] != epoch_) { mx = lv; break; }
+            }
+            if (mx < 0) break;
+            rbase_ = ((rbase_ - (kRripM - mx)) % kRripR + kRripR) % kRripR;
+        }
+        throw std::runtime_error("Fail-closed: MoE cache (rrip) has no evictable slot for a decode step (S=" + std::to_string(S_) + ")");
     }
 
     // Decode victim: a slot that carries no key and is on no list.
@@ -453,6 +524,15 @@ private:
 
     int L_, E_, S_, W_, F_ = 0, quota_ = 0;
     bool global_;
+#ifndef XE2_RRIP_M
+#define XE2_RRIP_M 5
+#endif
+    static constexpr int kRripM = XE2_RRIP_M, kRripIns = XE2_RRIP_M - 1, kRripR = XE2_RRIP_M + 1;
+    bool rrip_ = false;
+    std::vector<int32_t> rprev_, rnext_;   // per slot [S]: ring-list links (head = oldest)
+    std::vector<int8_t>  rring_;           // per slot [S]: ring index of the slot's list, -1 = on no list
+    int32_t rhead_[kRripR], rtail_[kRripR];
+    int rbase_ = 0;
     // per slot [S]
     std::vector<int32_t>  key_of_, prev_, next_;
     std::vector<uint64_t> stamp_;      // token-time stamp of the last use

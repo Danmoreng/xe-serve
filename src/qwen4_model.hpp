@@ -718,6 +718,7 @@ public:
 
     int moe_slots_ = 0;                   // total slots over all classes (0: every expert resident)
     bool moe_global_ = true;
+    bool moe_rrip_ = false;
     MoeStats moe_stats_;
     std::string moe_cache_summary() const;
 
@@ -840,7 +841,7 @@ private:
                                const uint8_t* const* src_tbl = nullptr);
     // Tier 2 / tier 3 sources for the loads of one decode step (ring_half < 0) or one prefill wave; null when the full mirror serves them.
     const uint8_t* const* moe_tier_sources(const MoeClass& mc, const std::vector<MoeLoad>& loads, int ring_half, const uint8_t* admit_to_t2 = nullptr);
-    void moe_build_classes(const std::vector<std::vector<int>>& groups, const std::vector<int>& slots, bool global);
+    void moe_build_classes(const std::vector<std::vector<int>>& groups, const std::vector<int>& slots, bool global, bool rrip);
     bool moe_canary(std::string& why);
     void moe_cache_prefill(const Q4LayerWeights& lw, void* x, int M, int I, bool use_t128);
     // launch_linear's XeBit4 decode path, which reads x FWHT-128-rotated (from x_prerot or its own rotation).

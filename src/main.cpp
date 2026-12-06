@@ -3230,7 +3230,7 @@ static void print_usage() {
         "           [--kv-quant bf16|int8] (Qwen4 MoE full-attention KV cache; default bf16)\n"
         "           [--dflash2 <drafter_dir> [--dflash2-lmhead <c_int4.safetensors>] [--draft-k 1..7]]\n"
         "           [--dflash [qwen4_drafter_dir] [--dflash-k 1..7] [--dflash-vocab-map <ids.i32>]] (alias --dflash-model; Qwen4 MoE only)\n"
-        "           [--dspark 1..7] [--suffix-draft 1..7] [--prefill-chunk 64|128] [--bf16-hc] [--bf16-head] [--no-mtp] [--vram-cap <GiB>] [--moe-cache-slots <N|auto|off>] [--moe-cache-policy global|per-layer] [--moe-host-gb <GiB|auto>] [--prefix-cache-mb N] [--no-prefix-cache] [--no-update-check]\n           [--reasoning-effort off|low|high|xhigh] [--no-think]\n"
+        "           [--dspark 1..7] [--suffix-draft 1..7] [--prefill-chunk 64|128] [--bf16-hc] [--bf16-head] [--no-mtp] [--vram-cap <GiB>] [--moe-cache-slots <N|auto|off>] [--moe-cache-policy global|per-layer|rrip] [--moe-host-gb <GiB|auto>] [--prefix-cache-mb N] [--no-prefix-cache] [--no-update-check]\n           [--reasoning-effort off|low|high|xhigh] [--no-think]\n"
         "           [--chat <text> [--system <text>] | --prompt <text> | --prompt-ids <csv> | --prompt-file <path>]\n"
         "           [--max-tokens 128] [--greedy | --temp T --top-p P --top-k K --seed S]\n"
         "           [--min-p P] [--presence-penalty P] [--frequency-penalty P] [--repetition-penalty P]\n"
@@ -3239,10 +3239,11 @@ static void print_usage() {
         "  --print-tokens               Print numeric token IDs in --prompt/--chat instead of decoded text\n"
         "  --moe-cache-slots N|auto|off  Qwen4 MoE / Gemma-4-26B-A4B: keep N routed experts per layer-equivalent on the GPU and the rest\n"
         "                                in pinned host RAM or checkpoint-backed tiers (LRU, bit-exact). auto sizes N from free VRAM and keeps\n"
-        "                                every expert resident when all fit. Qwen4 global accepts 5..512, per-layer 64..512; Gemma-4 accepts\n"
+        "                                every expert resident when all fit. Qwen4 global/rrip accepts 5..512, per-layer 64..512; Gemma-4 accepts\n"
         "                                16..128. Single card. Env: XE_MOE_CACHE_SLOTS. Default off.\n"
-        "  --moe-cache-policy global|per-layer   Qwen4: global (default) decode evicts the least recently used expert of ANY layer;\n"
-        "                                per-layer: every layer keeps its own N slots. Prefill is per-layer in both. Env: XE_MOE_CACHE_POLICY.\n"
+        "  --moe-cache-policy global|per-layer|rrip   Qwen4: global (default) decode evicts the least recently used expert of ANY layer;\n"
+        "                                per-layer: every layer keeps its own N slots; rrip: RRIP-FP M=5 frequency-priority replacement\n"
+        "                                over the global pool. Prefill is per-layer in all three. Env: XE_MOE_CACHE_POLICY.\n"
         "  --moe-host-gb GiB|auto        Qwen4 MoE only: pinned host RAM for the routed experts (with --moe-cache-slots). auto (default):\n"
         "                                the full set when MemAvailable covers it plus 4 GiB, else all the RAM that is free. A value below the\n"
         "                                routed size caps tier 2; the rest is read from the checkpoint on a miss (O_DIRECT where the disk allows it;\n"
@@ -3327,7 +3328,7 @@ static int run_main(int argc, char** original_argv) {
     int bench_depth = 0;
     int prefill_chunk = 0;
     std::string moe_cache_arg; // --moe-cache-slots <N|auto|off>; XE_MOE_CACHE_SLOTS when the flag is absent
-    std::string moe_policy_arg; // --moe-cache-policy <global|per-layer>; XE_MOE_CACHE_POLICY when the flag is absent
+    std::string moe_policy_arg; // --moe-cache-policy <global|per-layer|rrip>; XE_MOE_CACHE_POLICY when the flag is absent
     std::string moe_host_arg;   // --moe-host-gb <GiB|auto>; XE_MOE_HOST_GB when the flag is absent
     bool serve_mode = false;
     bool repl_mode = false;
@@ -3552,9 +3553,10 @@ static int run_main(int argc, char** original_argv) {
         if (moe_policy_arg.empty()) {
             if (const char* env = std::getenv("XE_MOE_CACHE_POLICY")) moe_policy_arg = env;
         }
-        if (moe_policy_arg.empty() || moe_policy_arg == "global") moe_cache.global = true;
-        else if (moe_policy_arg == "per-layer") moe_cache.global = false;
-        else throw std::runtime_error("--moe-cache-policy must be global or per-layer (got '" + moe_policy_arg + "')");
+        if (moe_policy_arg.empty() || moe_policy_arg == "global") { moe_cache.global = true; moe_cache.rrip = false; }
+        else if (moe_policy_arg == "per-layer") { moe_cache.global = false; moe_cache.rrip = false; }
+        else if (moe_policy_arg == "rrip") { moe_cache.global = true; moe_cache.rrip = true; }
+        else throw std::runtime_error("--moe-cache-policy must be global, per-layer, or rrip (got '" + moe_policy_arg + "')");
         if (moe_cache_arg == "auto") {
             moe_cache.enabled = true;
         } else if (!moe_cache_arg.empty() && moe_cache_arg != "off" && moe_cache_arg != "0") {
@@ -3615,7 +3617,7 @@ static int run_main(int argc, char** original_argv) {
         const int n_min = moe_cache.global ? 5 : 64;
         if (moe_cache.slots < n_min || moe_cache.slots > 512) {
             throw std::runtime_error("--moe-cache-slots must be in " + std::to_string(n_min) +
-                                     "..512 for Qwen4 --moe-cache-policy " + (moe_cache.global ? "global" : "per-layer") +
+                                     "..512 for Qwen4 --moe-cache-policy " + (moe_cache.rrip ? "rrip" : (moe_cache.global ? "global" : "per-layer")) +
                                      " (got " + std::to_string(moe_cache.slots) + ")");
         }
     }
@@ -3623,8 +3625,8 @@ static int run_main(int argc, char** original_argv) {
         throw std::runtime_error("--moe-host-gb needs --moe-cache-slots <N|auto>: it sizes the host side of the expert cache");
     }
     if (model_type == "gemma4") {
-        if (!moe_policy_arg.empty() && moe_policy_arg == "global") {
-            throw std::runtime_error("--moe-cache-policy global is Qwen4 MoE only; Gemma-4 uses per-layer expert cache slots");
+        if (!moe_policy_arg.empty() && (moe_policy_arg == "global" || moe_policy_arg == "rrip")) {
+            throw std::runtime_error("--moe-cache-policy global/rrip is Qwen4 MoE only; Gemma-4 uses per-layer expert cache slots");
         }
         if (!moe_host_arg.empty() && moe_host_arg != "auto") {
             throw std::runtime_error("--moe-host-gb is Qwen4 MoE only; Gemma-4 does not use the Qwen4 host expert tier");
