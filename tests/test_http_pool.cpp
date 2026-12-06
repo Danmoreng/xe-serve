@@ -206,6 +206,11 @@ int main() {
         const auto with_tools = send_responses(body + R"(,"tools":[{"type":"function","name":"lookup"}]})");
         assert(with_tools.starts_with("HTTP/1.1 400"));
         assert(with_tools.find("structured response_format cannot be combined with tools") != std::string::npos);
+        for (const char* bad_text : {R"("json_object")", "7", "[]", "true"}) {
+            const auto bad = send_responses(std::string(R"({"input":"a","text":)") + bad_text + "}");
+            assert(bad.starts_with("HTTP/1.1 400"));
+            assert(bad.find("text must be an object") != std::string::npos);
+        }
         for (const char* key : {"temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty",
                                 "repetition_penalty", "typical_p", "seed"}) {
             const auto bad = send_responses(std::string(R"({"input":"a",")") + key + R"(":"bad"})");

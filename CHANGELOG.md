@@ -12,7 +12,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - JSON CLI configs accept booleans and paths for optional DFlash, Vision, and Loop switches, and respect CLI overrides.
 - Qwen4 tensor-parallel speculative verification uses the MRoPE path for vision requests, and DFlash-2 skips mid-prompt snapshots when the drafter skipped part of the prefix.
 - `/v1/capabilities` lists `/metrics`, `/tokenize`, and `/detokenize`.
-- `/v1/responses` enforces JSON output formats through `text.format`, forwards sampling options to the shared validator.
+- `/v1/responses` enforces JSON output formats through `text.format`, forwards sampling options to the shared validator, and rejects a non-object `text` with HTTP 400.
 
 ### Planned
 - Async GPU→GPU Tier-2 snapshot staging + post-`[DONE]` `d2h` drain (#3).

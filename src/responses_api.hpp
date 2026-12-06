@@ -106,7 +106,8 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
         ro.obj["effort"] = *jget(*r, "effort");
         out.obj["reasoning"] = std::move(ro);
     }
-    if (const JsonVal* t = jget(in, "text")) {
+    if (const JsonVal* t = jget(in, "text"); t && t->type != JsonVal::Null) {
+        if (t->type != JsonVal::Object) { err = "text must be an object"; return false; }
         if (const JsonVal* f = jget(*t, "format"); f && f->type != JsonVal::Null) {
             const std::string type = jget_str(*f, "type");
             if (type != "text" && type != "json_object" && type != "json_schema") {

@@ -698,6 +698,14 @@ static void test_responses_format_and_sampling() {
         check(!translate(body) && has_substr(err, "text.format"), "responses: reject invalid text.format");
     }
 
+    // A non-object `text` must fail closed instead of silently dropping the requested format.
+    for (const char* body : {R"({"input":"hi","text":"json_object"})", R"({"input":"hi","text":7})",
+                             R"({"input":"hi","text":[]})", R"({"input":"hi","text":true})"}) {
+        check(!translate(body) && has_substr(err, "text must be an object"), "responses: reject non-object text");
+    }
+    check(translate(R"({"input":"hi","text":null})") && !out.has("response_format") && warnings.empty(),
+          "responses: null text is the same as no text");
+
     check(translate(R"({"input":"hi","temperature":0.5,"top_p":0.9,"top_k":12,"min_p":0.1,
                       "presence_penalty":0.25,"frequency_penalty":0.125,"repetition_penalty":1.25,
                       "typical_p":1.0,"seed":9007199254740993})") &&
