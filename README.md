@@ -64,6 +64,20 @@ xe-serve --list-devices
 
 > **Tip (`RLIMIT_MEMLOCK`):** `xe-serve` runs out of the box even under default memlock limits (`mmap-fast` PLE). Raising `ulimit -l unlimited` (or `LimitMEMLOCK=infinity` in systemd) pins the full table in RAM for zero page faults.
 
+### Docker (GHCR, Prebuilt Intel Level Zero Runtime)
+Pull the official multi-stage container (`~116 MB` compressed, Ubuntu 26.04 LTS + Intel Level Zero `26.05` + all 57 Xe2 AOT & SPIR-V kernels — zero Python, zero PyTorch):
+
+```bash
+docker pull ghcr.io/sergiiob/xe-serve:latest
+
+docker run --rm --device /dev/dri --group-add "$(stat -c %g /dev/dri/renderD128)" \
+  --ulimit memlock=-1:-1 -p 8000:8000 -v ~/models:/models:ro \
+  ghcr.io/sergiiob/xe-serve:latest \
+  serve --model /models/Qwen4-35B-A3B-XeBit4.9 \
+  --ngram-table /models/Qwen4-35B-A3B-PLE/ngram_int8_row128.bin \
+  --host 0.0.0.0 --port 8000
+```
+
 ### Windows & WSL2
 - **Native Windows:** Not yet supported (`xe-serve` uses POSIX sockets, `mmap`, and Linux Level-Zero headers).
 - **WSL2 (Ubuntu on Windows 11):** Experimental and dependent on Windows Intel GPU driver support; native Linux is the verified target.
@@ -136,6 +150,7 @@ xe-serve stop
 | | `--mtp-k <0..5>` | Native MTP draft depth (`0` = serial; ignored when `--dflash` is set) |
 | | `--loop [dir] --loop-depth 2\|3` | Optional experimental `Looped-Qwen4-35B-A3B` add-on |
 | | `--reasoning-effort <tier>` | Native thinking tier: `off`, `low`, `high` (default), `xhigh` (`--no-think` = `off`) |
+| | `--thinking-token-budget <N>` | Hard cap on reasoning tokens before forcing `</think>` (`-1` unlimited, `0` disable; also via HTTP `thinking_token_budget` / Anthropic `thinking.budget_tokens`) |
 | | `--vision <path>` / `--no-vision` | Toggle native Qwen4 Vision (`27L ViT`) |
 | **Serving** | `--serve` / `serve` | HTTP/SSE server (`/v1/chat/completions`, `/v1/messages`, `/v1/responses`, `/v1/capabilities`) |
 | | `--host` / `--port` | Bind address (default `127.0.0.1:8000`) |

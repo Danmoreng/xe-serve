@@ -9,11 +9,33 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Planned
-- Async GPU->GPU Tier-2 snapshot staging + post-`[DONE]` `d2h` drain (Issue #34 async capture path).
-- Vision M-RoPE, image-keyed prefix cache, and XMX vision prefill (PRs #27, #28, #33).
-- Reasoning token budget (`--thinking-token-budget`, RFC #24).
 - Dynamic/paged KV pool (RFC #25) and DeepSeek-V4.1-Flash (748B) end-to-end support (`v0.8.0`).
 - LoopCD-Hidden (`--loop-cd-omega`) & looped speculative acceptance calibration (#8).
+
+---
+
+## [0.7.1] - 2026-12-07
+
+> **Upgrading from `v0.7.0` or running via Docker?** Follow [`docs/AGENT-UPGRADE-v0.7.1.md`](docs/AGENT-UPGRADE-v0.7.1.md) and [`docs/HARDWARE-SETUP-GUIDE.md`](docs/HARDWARE-SETUP-GUIDE.md).
+
+> **Kernel Pack Upgrade (`v0.7.0` -> `v0.7.1`):** `v0.7.1` adds the Battlemage XMX DPAS vision-attention kernel (`qwen4_vision.cl`: `10 -> 11` kernels, `0 B` spill across all `19/19` modules on `bmg_g21` and `bmg_g31` + SPIR-V, `57` files). Run `./install.sh` or `bash kernels/build_all.sh` to refresh `kernels/`.
+
+### Added
+- **Native Multimodal Vision on `Qwen3.8-Flash-Next (180B)` + Battlemage XMX Vision Attention + Vision Prefix Cache:**
+  - **XMX DPAS Vision Attention (PR #33, contributed by `@Danmoreng`):** Accelerates Qwen4 ViT self-attention using Battlemage Xe2 XMX matrix engines (`11/11` `qwen4_vision` kernels `0 B` spill, `~4.5×` faster ViT encode on high-res inputs).
+  - **M-RoPE on Qwen4 Sparse-Attention Indexer (PR #27, contributed by `@Danmoreng`):** Applies full 3D M-RoPE (`mrope_t`, `mrope_h`, `mrope_w`) to the QSA sparse-attention indexer so multimodal prompts crossing the `2,051`-token sparse boundary attend accurately to image tokens (`2,568`-token live B70 proof PASS).
+  - **Content-Hashed Vision Prefix Cache (PR #28, contributed by `@Danmoreng`):** Keys Qwen4 vision prefix-cache entries by image content hash + span positions (`33/33` CPU tests + live B70 proof: `cached=2048` bit-exact hit on same image, `cached=0` miss on distinct image with identical dimensions and token IDs).
+  - **Native `Qwen3.8-Flash-Next (180B)` Vision (`out_hidden_size=2560`) & `qwen4_exp` Chat/Tool/Vision Template Parity:** Removed the `out_hidden_size=2560` fail-closed block (`856.3 MiB` vision encoder loads on stage 0 in `--pp auto`), added fail-closed `vision_enc->cfg_.out_hidden_size == engine.cfg_.hidden_size` guard, propagated `rotary_tail` across PP stages, and wired `qwen4_exp`/`qwen4_exp_text` across tokenizer, HTTP server, and prefill chunking. Verified live on `2× Arc Pro B70` (`--pp auto --devices all`, NO `--no-vision`): `64.3 tok/s` decode, `1,384–1,848 tok/s` prefill on `576×576` (`N=1,296`, `N % 32 == 16`) inputs.
+- **Opt-In Reasoning Token Budget (`--thinking-token-budget`, RFC #24):**
+  - Hard upper bound on thinking tokens before forcing `</think>` across CLI (`--thinking-token-budget <N>`), OpenAI `/v1/chat/completions` (`thinking_token_budget`), OpenAI `/v1/responses` (`thinking_token_budget`), and Anthropic `/v1/messages` (`thinking.budget_tokens`). Rejects `< -1` fail-closed (HTTP `400`).
+  - Wired identically across Serial, MTP, DFlash-2, `Qwen4BatchScheduler`, single-GPU, TP, and PP (`154/154` CPU tests + live B70 silicon parity: **Serial `118.1 tok/s` == MTP-1 `172.2 tok/s` == DFlash-K7 `290.9 tok/s`, `ndiff = 0 / 94` tokens**).
+- **Async GPU D2D + Cached BCS DMA Prefix-Cache Capture (Issue #34):**
+  - Replaces synchronous host-stalling `d2h` snapshot capture with a 2-phase pipeline: fast GPU-side D2D staging of mutable recurrent states (`~68 MiB` + any partial `idx_k_pool` tail row) on CCS, followed by asynchronous BCS DMA of the staged block + append-only `[0..len)` KV into `ZE_HOST_MEM_ALLOC_FLAG_BIAS_CACHED` pinned host RAM overlapping prefill/decode, with post-decode drain (`XE_NO_ASYNC_PREFIX_CAPTURE=1` switches back to sync control; automatic fallback when VRAM cap is tight).
+  - Measured on live Arc Pro B70 (`Qwen4-35B-A3B-XeBit4.9`): cuts cold prefix-capture TTFT overhead by **44% at 8K** (`1,576.9 ms -> 1,454.0 ms`, `-122.9 ms`) and **56% at 15K** (`3,024.6 ms -> 2,826.6 ms`, `-198.0 ms`), while preserving **bit-exact** Tier-2 split parity (`test_tier2_split_parity.py` G0/G1/G2 `4/4` identical) and user-only `8K+` parity (`14,491` tokens, `cached=14,336`, `ndiff = 0` vs `--no-prefix-cache`).
+- **Official Container Image (`ghcr.io/sergiiob/xe-serve`):**
+  - Added multi-stage `Dockerfile` (Ubuntu 26.04 LTS + Intel Level Zero `26.05` + native `xe-serve` + all `57` Xe2 AOT & SPIR-V kernels, `~116 MB` compressed), `.dockerignore`, and `.github/workflows/docker.yml` auto-publishing `:vX.Y.Z`, `:vX.Y`, and `:latest` to GHCR on every release. Verified live on Arc Pro B70 GPU 0 inside Docker.
+- **Native Intel Arc Pro B65 Community Hardware Receipts (`docs/HARDWARE-SETUP-GUIDE.md`):**
+  - Added verified native `Arc Pro B65 (32 GB, bmg_g31, 0xe222, 200 W)` measurements for `Qwen4-35B-A3B-XeBit4.9`, capped `XeBit4.3`, and `Gemma-4-26B-A4B` contributed by `@timnevits` (Issue #36).
 
 ---
 

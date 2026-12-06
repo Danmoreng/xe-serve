@@ -4,11 +4,11 @@ set -euo pipefail
 # xe-serve installer — zero Python runtime required, zero Docker, zero PyTorch.
 # Checks toolchain + Intel Level Zero + GPU permissions, prepares Xe2 kernels
 # (reusing complete local kernels, building with ocloc+python3, or downloading
-# the SHA-256-verified v0.7.0 kernel pack), builds Release binary, and checks GPUs.
+# the SHA-256-verified v0.7.1 kernel pack), builds Release binary, and checks GPUs.
 
-# Prebuilt v0.7.0 kernel pack SHA-256 (57 files across 19 modules, 0 B spill on bmg_g21 and bmg_g31 + SPIR-V).
-XE_SERVE_VERSION="v0.7.0"
-KERNELS_SHA256="343a92430a1207faea6a4e261ee70d6aa6d9198eb0068207df0f4f706529052c"
+# Prebuilt v0.7.1 kernel pack SHA-256 (57 files across 19 modules, 0 B spill on bmg_g21 and bmg_g31 + SPIR-V).
+XE_SERVE_VERSION="v0.7.1"
+KERNELS_SHA256="e51ede8161cfae421ef97c84f6d2f834b104772812dc81d273a7fb94ce523a9e"
 INSTALL_BIN=0
 
 for arg in "$@"; do
@@ -66,7 +66,7 @@ for stem in xe2_ops inkling2_ops qwen3_gdn qwen3_dflash2 qwen4_dflash2 qwen4_dfl
     break
   fi
 done
-SRC_SHA="v0.7.0-abi1:$(cat kernels/*.cl kernels/build_all.sh | sha256sum | awk '{print $1}')"
+SRC_SHA="v0.7.1-abi1:$(cat kernels/*.cl kernels/build_all.sh | sha256sum | awk '{print $1}')"
 if [ "$need_kernels" -eq 0 ]; then
   stamp_src="$(cat kernels/.src_sha256 2>/dev/null || true)"
   if [ "$stamp_src" != "$SRC_SHA" ]; then
