@@ -6,6 +6,7 @@
 #include "safetensors.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -60,6 +61,16 @@ struct Qwen4ImageInput {
 
 // Prompt-level multimodal attachment passed into Qwen4Engine / Qwen4TPGroup.
 struct Qwen4VisionContext {
+    struct RotaryTail {
+        int pos = -1;
+        std::array<int, 3> coords{};
+
+        std::array<int, 3> position(int logical, int delta) const {
+            const int shifted = logical + delta;
+            return logical == pos ? coords : std::array<int, 3>{shifted, shifted, shifted};
+        }
+    };
+
     // One entry per image occurrence in prompt_ids:
     // prompt_pos is the starting token index of the <|image_pad|> run,
     // num_tokens == embeds_bf16.size() / 2048.
@@ -73,8 +84,22 @@ struct Qwen4VisionContext {
     std::vector<int32_t> pos_h; // [prompt_len]
     std::vector<int32_t> pos_w; // [prompt_len]
     int32_t mrope_delta = 0;
+    RotaryTail rotary_tail;
 
-    bool active() const { return !spans.empty() || !pos_t.empty() || mrope_delta != 0; }
+    bool active() const { return !spans.empty() || !pos_t.empty() || mrope_delta != 0 || rotary_tail.pos >= 0; }
+
+    std::array<int, 3> rotary_position(int pos) const {
+        if (pos >= 0 && pos < static_cast<int>(pos_t.size()))
+            return {pos_t[pos], pos_h[pos], pos_w[pos]};
+        return rotary_tail.position(pos, mrope_delta);
+    }
+
+    RotaryTail decode_tail() const {
+        const int end = static_cast<int>(pos_t.size());
+        if ((end & 3) == 0) return rotary_tail;
+        const int start = end & ~3;
+        return {start, rotary_position(start)};
+    }
 };
 
 namespace vision {
