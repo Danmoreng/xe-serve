@@ -1341,6 +1341,17 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
         vocab_local_ = std::min(chunk_v, cfg_.vocab_size - vocab_start_);
     }
 
+    // With --moe-cache-slots the routed experts load after the arena is sized (init_moe_cache), so the store stays open.
+    SafetensorsStore local_st;
+    if (moe_opt_.enabled && shared_st == nullptr) {
+        moe_owned_store_ = std::make_unique<SafetensorsStore>();
+        moe_owned_store_->open_dir(model_dir);
+    } else if (shared_st == nullptr) {
+        local_st.open_dir(model_dir);
+    }
+    const SafetensorsStore& st = shared_st ? *shared_st : (moe_owned_store_ ? *moe_owned_store_ : local_st);
+    if (moe_opt_.enabled) moe_store_ = &st;
+
     // Load host-resident flat N-gram PLE table (auto-discover if path omitted)
     std::string ng_p = ngram_path;
     if (ng_p.empty()) {
@@ -1355,7 +1366,17 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
                                  " (pass --ngram-table <path>)");
     }
     if (tp_rank_ == 0) {
-        ngram_table_.load(ng_p, /*require_mlock=*/true);
+        // The routed-expert mirror competes with the n-gram table for host RAM. The experts move MBs per miss, the table moves
+        // 130 B rows (and runs from NVMe on 8-16 GB hosts), so with the cache on `auto` keeps the table in RAM only when both fit.
+        size_t ngram_ram_reserve = 0;
+        if (moe_opt_.enabled) {
+            uint64_t routed = 0;
+            for (const auto& kv : st.tensors()) {
+                if (kv.first.find(".mlp.experts.") != std::string::npos) routed += kv.second.nbytes;
+            }
+            ngram_ram_reserve = (size_t)(routed + (4ULL << 30));
+        }
+        ngram_table_.load(ng_p, /*require_mlock=*/true, "", 256, ngram_ram_reserve);
     } else {
         ngram_table_.format = Qwen4NgramTable::peek_format(ng_p);
     }
@@ -1384,17 +1405,6 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
     l0_.h2d(d_inv_freq_, inv_freq.data(), 32 * sizeof(float));
     l0_.sync(); // Keep inv_freq alive until async DMA upload completes.
     d_dummy_ = l0_.alloc_device(64, 64);
-
-    // With --moe-cache-slots the routed experts load after the arena is sized (init_moe_cache), so the store stays open.
-    SafetensorsStore local_st;
-    if (moe_opt_.enabled && shared_st == nullptr) {
-        moe_owned_store_ = std::make_unique<SafetensorsStore>();
-        moe_owned_store_->open_dir(model_dir);
-    } else if (shared_st == nullptr) {
-        local_st.open_dir(model_dir);
-    }
-    const SafetensorsStore& st = shared_st ? *shared_st : (moe_owned_store_ ? *moe_owned_store_ : local_st);
-    if (moe_opt_.enabled) moe_store_ = &st;
 
     // Host-resident embed_tokens [vocab_size, 2048] BF16 (Rank 0 only in TP mode!)
     if (tp_rank_ == 0) {
@@ -2837,7 +2847,21 @@ std::string Qwen4Engine::moe_cache_summary() const {
         (unsigned long long)s.dec_tokens, (unsigned long long)s.pre_chunks, (unsigned long long)s.pre_waves,
         pre_total > 0 ? 100.0 * (double)s.pre_hits / pre_total : 0.0, (unsigned long long)s.pre_hits, (unsigned long long)pre_total,
         s.bytes_h2d / gib, (s.bytes_h2d - s.bytes_h2d_pre) / gib, s.bytes_h2d_pre / gib, s.stage_ms, s.route_ms);
-    return buf;
+    std::string out = buf;
+    if (moe_tier_) {
+        const auto& d = moe_tier_->stats_decode();
+        const auto& p = moe_tier_->stats_prefill();
+        char tb[768];
+        std::snprintf(tb, sizeof(tb),
+            "\n[moe-cache] tiers (%s I/O): decode tier-2 hits %llu, tier-3 reads %llu (%.2f/token, %.2f GiB, %.0f ms) | prefill tier-2 hits %llu, "
+            "tier-3 reads %llu (%.2f GiB, %.3f GiB/chunk, %.0f ms)",
+            moe_io_mode_name(moe_tier_->mode()), (unsigned long long)d.t2_hits, (unsigned long long)d.t3_reads,
+            s.dec_tokens > 0 ? (double)d.t3_reads / (double)s.dec_tokens : 0.0, d.t3_bytes / gib, d.t3_ms,
+            (unsigned long long)p.t2_hits, (unsigned long long)p.t3_reads, p.t3_bytes / gib,
+            s.pre_chunks > 0 ? p.t3_bytes / gib / (double)s.pre_chunks : 0.0, p.t3_ms);
+        out += tb;
+    }
+    return out;
 }
 
 void Qwen4Engine::init_moe_cache() {
@@ -2973,29 +2997,85 @@ void Qwen4Engine::init_moe_cache() {
             throw std::runtime_error(buf);
         }
     }
+    // 4. Host side. Full mirror: every routed expert pinned in host RAM, one array per (layer, tensor). Capped (--moe-host-gb
+    //    below the routed size, or auto without the RAM for a mirror): tier 2 = a pinned LRU of whole experts filled by decode
+    //    misses, tier 3 = reads from the checkpoint shards, and a bounce ring of 2W slots for prefill misses.
     const uint64_t mem_avail = mem_available_bytes();
-    if (mem_avail < pinned_store_bytes + 4 * GiB) {
+    const uint64_t mirror_need = pinned_store_bytes + 4 * GiB;
+    const double host_gb = moe_opt_.host_gb;
+    const bool full_mirror = host_gb < 0 ? mem_avail >= mirror_need : (uint64_t)(host_gb * (double)GiB) >= pinned_store_bytes;
+    if (full_mirror && mem_avail < mirror_need) {
         char buf[384];
         std::snprintf(buf, sizeof(buf),
-            "Fail-closed: --moe-cache-slots needs the routed experts mirrored in pinned host RAM (%.2f GiB) plus 4 GiB headroom, "
-            "but MemAvailable is %.2f GiB. Free host RAM or use a card with more VRAM.",
-            pinned_store_bytes / (double)GiB, mem_avail / (double)GiB);
+            "Fail-closed: --moe-host-gb %.2f keeps the full routed mirror (%.2f GiB) but MemAvailable is %.2f GiB and the mirror needs 4 GiB headroom. "
+            "Lower --moe-host-gb to cap tier 2 (the rest is read from the checkpoint) or free host RAM.",
+            host_gb, pinned_store_bytes / (double)GiB, mem_avail / (double)GiB);
         throw std::runtime_error(buf);
     }
-
-    // 4. Pinned host mirror (tensors kept separate: each is one contiguous expert-major array), then the class slabs.
+    const int ring_slots = 2 * moe_wave_;
+    int host_slots = 0;
+    size_t slot_bytes = 0;
+    if (!full_mirror) {
+        size_t slot_max = 0;
+        for (int l = 0; l < n_layers; ++l) {
+            size_t b = 0;
+            for (const auto& t : plan[l]) b += t.per_expert + kMoeIoAlign;
+            slot_max = std::max(slot_max, b);
+        }
+        slot_bytes = moe_align_up(slot_max);
+        const uint64_t ring_bytes = (uint64_t)ring_slots * slot_bytes;
+        const uint64_t avail_t2 = mem_avail > 4 * GiB + ring_bytes ? mem_avail - 4 * GiB - ring_bytes : 0;
+        if (host_gb >= 0 && (uint64_t)(host_gb * (double)GiB) > avail_t2) {
+            char buf[384];
+            std::snprintf(buf, sizeof(buf),
+                "Fail-closed: --moe-host-gb %.2f needs more pinned host RAM than is available: MemAvailable %.2f GiB minus 4 GiB headroom minus the %.2f GiB bounce ring leaves %.2f GiB.",
+                host_gb, mem_avail / (double)GiB, ring_bytes / (double)GiB, avail_t2 / (double)GiB);
+            throw std::runtime_error(buf);
+        }
+        const uint64_t want = host_gb < 0 ? avail_t2 : (uint64_t)(host_gb * (double)GiB);
+        host_slots = (int)std::min<uint64_t>(want / slot_bytes, (uint64_t)n_layers * E);
+        if (host_slots < E + 64) {
+            char buf[384];
+            std::snprintf(buf, sizeof(buf),
+                "Fail-closed: tier 2 would hold %d experts (%.2f GiB of %.2f MiB slots) but needs at least %d (one layer of sources plus one decode step). "
+                "Raise --moe-host-gb or free host RAM (MemAvailable %.2f GiB).",
+                host_slots, want / (double)GiB, slot_bytes / 1048576.0, E + 64, mem_avail / (double)GiB);
+            throw std::runtime_error(buf);
+        }
+    }
     moe_host_.assign(n_layers, {});
     moe_tensors_.assign(n_layers, {});
+    moe_init_src_.assign(n_layers, {});
     for (int l = 0; l < n_layers; ++l) {
         for (const auto& t : plan[l]) {
             const auto& tv = st.get(t.name);
-            uint8_t* host = static_cast<uint8_t*>(l0_.alloc_host(tv.nbytes, 4096));
-            std::memcpy(host, tv.data, tv.nbytes);
-            moe_host_[l].push_back(host);
+            if (full_mirror) {
+                uint8_t* host = static_cast<uint8_t*>(l0_.alloc_host(tv.nbytes, 4096));
+                std::memcpy(host, tv.data, tv.nbytes);
+                moe_host_[l].push_back(host);
+                moe_init_src_[l].push_back(host);
+                moe_pinned_bytes_ += tv.nbytes;
+            } else {
+                moe_init_src_[l].push_back(tv.data);   // the mapped checkpoint, valid until the store is released below
+            }
             moe_tensors_[l].push_back({t.dev, t.per_expert});
-            moe_pinned_bytes_ += tv.nbytes;
         }
-        if (l > 0) st.drop_pages();
+        if (full_mirror && l > 0) st.drop_pages();
+    }
+    if (!full_mirror) {
+        std::vector<std::vector<MoeColdRow>> cold(n_layers);
+        for (int l = 0; l < n_layers; ++l)
+            for (const auto& t : plan[l]) {
+                const auto& tv = st.get(t.name);
+                cold[l].push_back({tv.file_idx, tv.file_off, t.per_expert});
+            }
+        std::vector<std::string> shards;
+        for (size_t i = 0; i < st.num_files(); ++i) shards.push_back(st.file_path((uint32_t)i));
+        moe_tier_ = std::make_unique<MoeTierStore>(
+            E, std::move(cold), shards, host_slots, ring_slots,
+            [this](size_t n) { return static_cast<uint8_t*>(l0_.alloc_host(n, 4096)); },
+            st.get(plan[0][0].name).data, 8, std::getenv("XE_MOE_IO_MODE"));
+        moe_pinned_bytes_ += (uint64_t)(host_slots + ring_slots) * slot_bytes;
     }
     moe_global_ = global;
     moe_debug_ = std::getenv("XE_MOE_DEBUG") != nullptr && std::string(std::getenv("XE_MOE_DEBUG")) == "1";
@@ -3064,7 +3144,8 @@ void Qwen4Engine::init_moe_cache() {
         moe_clock_ = moe_clock_cur_ = 0;
     }
 
-    // The checkpoint mapping is no longer needed: the pinned mirror holds every routed expert.
+    // The checkpoint mapping is no longer needed: the pinned mirror holds every routed expert, or tier 3 reads the shards by fd.
+    moe_init_src_.clear();
     moe_owned_store_.reset();
     moe_store_ = nullptr;
     std::fprintf(stderr,
@@ -3073,6 +3154,15 @@ void Qwen4Engine::init_moe_cache() {
         moe_slots_ / n_layers, E, n_layers, global ? "global" : "per-layer", moe_slots_, moe_classes_.size(), moe_classes_.size() == 1 ? "" : "es",
         moe_wave_, moe_classes_[0].res->float_slots(), moe_slot_vram_bytes_ / (double)GiB, free_bytes / (double)GiB,
         moe_pinned_bytes_ / (double)GiB, l0_.has_copy_engine() ? "BCS" : "no", l0_.alloc_device_bytes_ / (double)GiB, total / (double)GiB);
+    if (moe_tier_) {
+        std::fprintf(stderr,
+            "[moe-cache] tiers: tier 2 = %d pinned host slots (%.2f GiB, %.2f MiB each) + %d-slot prefill bounce ring; tier 3 = checkpoint reads "
+            "via %s I/O (%s), 8 threads; routed experts total %.2f GiB\n",
+            moe_tier_->host_slots(), (double)host_slots * slot_bytes / (double)GiB, slot_bytes / 1048576.0, ring_slots,
+            moe_io_mode_name(moe_tier_->mode()), moe_tier_->mode_note().c_str(), pinned_store_bytes / (double)GiB);
+    } else {
+        std::fprintf(stderr, "[moe-cache] tiers: full pinned mirror (%.2f GiB), no tier-3 reads\n", pinned_store_bytes / (double)GiB);
+    }
 }
 
 // (Re)build the residency classes: one slab per tensor kind and one planner per group of layers. Any previous slabs are
@@ -3153,7 +3243,7 @@ bool Qwen4Engine::moe_canary(std::string& why) {
                 const auto& ct = mc.tensors[t];
                 for (int e = 0; e < E; ++e) {
                     l0_.h2d(static_cast<uint8_t*>(ct.dev) + (size_t)(bases[w] + e) * ct.per_expert,
-                            moe_host_[rep][t] + (size_t)e * ct.per_expert, ct.per_expert);
+                            moe_init_src_[rep][t] + (size_t)e * ct.per_expert, ct.per_expert);
                 }
             }
         }
@@ -3214,16 +3304,20 @@ static ze_event_handle_t moe_ev_done(const L0Runtime& l0, int w) { return l0.cop
 
 // Queues the copies of `loads`. via_bcs: on the copy engine, the last copy signals `signal`. Otherwise on the compute list.
 void Qwen4Engine::moe_cache_issue_loads(MoeClass& mc, const std::vector<MoeLoad>& loads, bool via_bcs, bool prefill,
-                                        ze_event_handle_t signal) {
+                                        ze_event_handle_t signal, const uint8_t* const* src_tbl) {
     if (loads.empty()) return;
+    if (moe_tier_ && !src_tbl) throw std::logic_error("moe_cache_issue_loads: capped host RAM needs tier sources (no full mirror to read)");
     const int E = cfg_.num_experts;
-    size_t n_copies = loads.size() * mc.tensors.size(), done = 0;
-    for (const auto& ld : loads) {
+    const size_t T = mc.tensors.size();
+    const size_t n_copies = loads.size() * T;
+    size_t done = 0;
+    for (size_t i = 0; i < loads.size(); ++i) {
+        const auto& ld = loads[i];
         const int local = ld.key / E, e = ld.key % E;
-        for (size_t t = 0; t < mc.tensors.size(); ++t) {
+        for (size_t t = 0; t < T; ++t) {
             const auto& ct = mc.tensors[t];
             void* dst = static_cast<uint8_t*>(ct.dev) + (size_t)ld.slot * ct.per_expert;
-            const void* src = moe_host_[mc.layers[local]][t] + (size_t)e * ct.per_expert;
+            const void* src = src_tbl ? src_tbl[i * T + t] : moe_host_[mc.layers[local]][t] + (size_t)e * ct.per_expert;
             ++done;
             if (via_bcs) l0_.h2d_bcs(dst, src, ct.per_expert, done == n_copies ? signal : nullptr);
             else l0_.h2d(dst, src, ct.per_expert);
@@ -3231,6 +3325,25 @@ void Qwen4Engine::moe_cache_issue_loads(MoeClass& mc, const std::vector<MoeLoad>
             if (prefill) moe_stats_.bytes_h2d_pre += ct.per_expert;
         }
     }
+}
+
+// Capped host RAM: the bytes of every load of one layer, from tier 2 or read from the checkpoint (tier 3). All loads of a
+// decode step or a prefill wave belong to one layer. ring_half < 0: decode (misses enter tier 2); else prefill (misses
+// land in that half of the bounce ring and never enter tier 2).
+const uint8_t* const* Qwen4Engine::moe_tier_sources(const MoeClass& mc, const std::vector<MoeLoad>& loads, int ring_half) {
+    if (!moe_tier_ || loads.empty()) return nullptr;
+    const int E = cfg_.num_experts;
+    const int local = loads[0].key / E;
+    std::vector<int> experts(loads.size());
+    for (size_t i = 0; i < loads.size(); ++i) {
+        if (loads[i].key / E != local) throw std::runtime_error("Fail-closed: loads of one MoE step span two layers");
+        experts[i] = loads[i].key % E;
+    }
+    const int layer = mc.layers[local];
+    moe_src_buf_.resize(loads.size() * mc.tensors.size());
+    if (ring_half < 0) moe_tier_->resolve_decode(layer, experts.data(), (int)experts.size(), moe_src_buf_.data());
+    else moe_tier_->resolve_prefill(layer, experts.data(), (int)experts.size(), ring_half, moe_src_buf_.data());
+    return moe_src_buf_.data();
 }
 
 void Qwen4Engine::moe_cache_wait_loads() {
@@ -3269,7 +3382,8 @@ void Qwen4Engine::moe_cache_route(const Q4LayerWeights& lw, int M) {
     if (!plan.loads.empty()) {
         const bool via_bcs = l0_.has_copy_engine();
         if (via_bcs) l0_.event_host_reset(moe_ev_load(l0_, 0));   // the step was drained (l0_.sync above): nothing refers to it
-        moe_cache_issue_loads(mc, plan.loads, via_bcs, false, via_bcs ? moe_ev_load(l0_, 0) : nullptr);
+        const uint8_t* const* srcs = moe_tier_sources(mc, plan.loads, -1);
+        moe_cache_issue_loads(mc, plan.loads, via_bcs, false, via_bcs ? moe_ev_load(l0_, 0) : nullptr, srcs);
         moe_loads_pending_ = via_bcs;
     }
     l0_.h2d(d_slot_ids_, h_slot_ids_, (size_t)P * sizeof(int));
@@ -3373,8 +3487,15 @@ void Qwen4Engine::moe_cache_prefill(const Q4LayerWeights& lw, void* x, int M, in
     auto stage = [&](int j) {
         if (j >= nw || moe_waves_[j].loads.empty()) return;
         const auto& wv = moe_waves_[j];
+        const uint8_t* const* srcs = nullptr;
+        if (moe_tier_) {   // tier-3 reads land in ring half j & 1: wait until the copies of wave j - 2 (same half) have read it
+            if (j >= 2 && !moe_waves_[j - 2].loads.empty()) {
+                if (via_bcs) l0_.event_host_sync(moe_ev_load(l0_, j - 2)); else l0_.sync();
+            }
+            srcs = moe_tier_sources(mc, wv.loads, j & 1);
+        }
         if (via_bcs && wv.fence >= 0) l0_.bcs_wait(moe_ev_done(l0_, wv.fence));
-        moe_cache_issue_loads(mc, wv.loads, via_bcs, true, via_bcs ? moe_ev_load(l0_, j) : nullptr);
+        moe_cache_issue_loads(mc, wv.loads, via_bcs, true, via_bcs ? moe_ev_load(l0_, j) : nullptr, srcs);
     };
     auto gather = [&](int j) {   // reads activations only: safe before the wave's experts have landed
         const auto& wv = moe_waves_[j];

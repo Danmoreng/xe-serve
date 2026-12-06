@@ -11,7 +11,7 @@
 //   - ram:  mmap + MADV_HUGEPAGE + prefault + mlock (requires MemAvailable >= table + 4 GiB)
 //   - nvme: O_DIRECT aligned pread() + bounded sharded row cache (default 256 MiB -> runs on 8-16 GB RAM!)
 //   - mmap: demand-paged mmap + MADV_RANDOM (NO prefault, NO mlock, NO MADV_HUGEPAGE) + high-QD gather
-//   - auto: ram when MemAvailable >= table + 4 GiB, otherwise nvme (fallback mmap if O_DIRECT unavailable)
+//   - auto: ram when MemAvailable >= table + 4 GiB (+ the routed-expert mirror when --moe-cache-slots is on), otherwise nvme (fallback mmap if O_DIRECT unavailable)
 
 #include <algorithm>
 #include <array>
@@ -250,8 +250,10 @@ public:
         return static_cast<Qwen4NgramFormat>(hdr.format);
     }
 
+    // ram_reserve_bytes: host RAM another consumer needs (the MoE expert mirror). `auto` keeps the table in RAM only when
+    // MemAvailable covers table + 4 GiB + that reserve; an explicit --ngram-residency ram ignores it.
     void load(const std::string& path, bool require_mlock = true,
-              const std::string& residency_opt = "", size_t cache_mb = 256) {
+              const std::string& residency_opt = "", size_t cache_mb = 256, size_t ram_reserve_bytes = 0) {
         close();
         std::string rmode = residency_opt;
         if (rmode.empty()) {
@@ -341,7 +343,8 @@ public:
             }
             active_residency = Qwen4NgramResidency::RAM;
         } else if (req_mode == Qwen4NgramResidency::AUTO) {
-            active_residency = fits_ram ? Qwen4NgramResidency::RAM : Qwen4NgramResidency::NVME;
+            const bool fits_with_reserve = fits_ram && (avail == 0 || avail >= table_bytes + (4ULL << 30) + ram_reserve_bytes);
+            active_residency = fits_with_reserve ? Qwen4NgramResidency::RAM : Qwen4NgramResidency::NVME;
         } else {
             active_residency = req_mode;
         }

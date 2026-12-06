@@ -11,10 +11,13 @@ struct TensorView {
     size_t nbytes = 0;
     std::string dtype;
     std::vector<int64_t> shape;
+    uint32_t file_idx = 0;   // shard index: SafetensorsStore::file_path(file_idx)
+    uint64_t file_off = 0;   // absolute byte offset of the tensor data inside that shard (8 + header length + data_offsets[0])
 };
 
 class SafetensorsStore {
     struct MappedFile {
+        std::string path;
         int fd = -1;
         void* base = nullptr;
         size_t size = 0;
@@ -36,6 +39,8 @@ public:
     const TensorView& get(const std::string& name) const;
     const auto& tensors() const { return tensors_; }
     size_t num_tensors() const { return tensors_.size(); }
+    size_t num_files() const { return files_.size(); }
+    const std::string& file_path(uint32_t idx) const { return files_.at(idx).path; }
 };
 
 } // namespace xe2

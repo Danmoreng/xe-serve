@@ -1,0 +1,222 @@
+// GPU-free test of the host tiers of the routed-expert cache (src/qwen4_moe_tiers.hpp).
+//   g++ -std=c++20 -O2 -Wall -Wextra -Isrc -pthread tests/test_moe_tiers_cpu.cpp -o test_moe_tiers_cpu
+//   XE_TIER_TEST_DIR=<dir on a real disk> ./test_moe_tiers_cpu     (default: the current directory; tmpfs has no O_DIRECT)
+#include "../src/qwen4_moe_tiers.hpp"
+
+#include <cassert>
+#include <fstream>
+#include <map>
+#include <random>
+#include <set>
+
+using namespace xe2;
+
+#define CHECK(c) do { if (!(c)) { std::fprintf(stderr, "CHECK failed %s:%d: %s\n", __FILE__, __LINE__, #c); std::exit(1); } } while (0)
+
+static bool throws(const std::function<void()>& f) { try { f(); } catch (const std::exception&) { return true; } return false; }
+
+// ---- MoeHostTier against a naive model -------------------------------------------------------------------------------
+static void test_host_tier() {
+    std::mt19937 rng(7);
+    const int K = 200, S = 24;
+    MoeHostTier t(K, S);
+    std::vector<uint64_t> last(S, 0);        // 0 = free
+    std::vector<uint32_t> pin(S, 0);
+    uint64_t clock = 1;
+    uint32_t epoch = 1;
+    for (int it = 0; it < 20000; ++it) {
+        const int op = (int)(rng() % 4);
+        if (op == 0 && it % 7 == 0) { ++epoch; continue; }
+        if (op <= 1) {   // miss path: victim then assign
+            const int key = (int)(rng() % K);
+            if (t.lookup(key) >= 0) continue;
+            // model: oldest slot not pinned by this epoch; free slots (last == 0) are oldest, in slot order
+            int want = -1;
+            uint64_t best = UINT64_MAX;
+            for (int s = 0; s < S; ++s) if (pin[s] != epoch && last[s] < best) { best = last[s]; want = s; }
+            const int got = t.take_victim(epoch);
+            CHECK(got == want);
+            if (got < 0) { ++epoch; continue; }
+            t.assign(got, key); last[got] = clock++; t.pin(got, epoch); pin[got] = epoch;
+        } else if (op == 2) {   // hit path: touch and pin
+            const int key = (int)(rng() % K);
+            const int s = t.lookup(key);
+            if (s < 0) continue;
+            t.touch(s); last[s] = clock++; t.pin(s, epoch); pin[s] = epoch;
+        } else if (it % 11 == 0) t.check_invariants();
+    }
+    t.check_invariants();
+    // every slot pinned: no victim
+    ++epoch;
+    for (int s = 0; s < S; ++s) t.pin(s, epoch);
+    CHECK(t.take_victim(epoch) == -1);
+    CHECK(throws([&] { t.assign(0, 0); t.assign(1, 0); }));   // double map of one key
+    CHECK(throws([] { MoeHostTier(0, 4); }));
+    std::puts("host tier: model match over 20000 ops, invariants hold");
+}
+
+// ---- tier-3 reads over a synthetic shard -------------------------------------------------------------------------------
+struct Shard {
+    std::string path;
+    std::vector<uint8_t> bytes;
+    std::vector<std::vector<MoeColdRow>> cold;
+    int L, E, T;
+};
+
+static Shard make_shard(const std::string& dir, int L, int E, std::vector<size_t> per_expert, uint64_t first_off, bool aligned) {
+    Shard s;
+    s.L = L; s.E = E; s.T = (int)per_expert.size();
+    s.path = dir + "/xe_tier_test_shard.bin";
+    uint64_t off = first_off;
+    s.cold.assign(L, {});
+    for (int l = 0; l < L; ++l)
+        for (int t = 0; t < s.T; ++t) {
+            const size_t pe = aligned ? per_expert[t] : per_expert[t] + 8;   // unaligned strides force buffered mode
+            s.cold[l].push_back({0, off, pe});
+            off += (uint64_t)E * pe + 40;   // odd gap: every row starts at a different skew
+        }
+    s.bytes.resize(off);
+    std::mt19937_64 rng(11);
+    for (auto& b : s.bytes) b = (uint8_t)rng();
+    std::ofstream(s.path, std::ios::binary).write(reinterpret_cast<const char*>(s.bytes.data()), (std::streamsize)s.bytes.size());
+    return s;
+}
+
+static uint8_t* heap_alloc(size_t n) {
+    void* p = nullptr;
+    CHECK(posix_memalign(&p, kMoeIoAlign, n) == 0);
+    std::memset(p, 0xA5, n);
+    return static_cast<uint8_t*>(p);
+}
+
+static bool o_direct_ok(const std::string& path) {
+    const int fd = ::open(path.c_str(), O_RDONLY | O_DIRECT);
+    if (fd < 0) return false;
+    void* b = nullptr; CHECK(posix_memalign(&b, 4096, 4096) == 0);
+    const ssize_t n = ::pread(fd, b, 4096, 0);
+    std::free(b); ::close(fd);
+    return n > 0;
+}
+
+static void check_expert(const Shard& s, int layer, int e, const uint8_t* const* src) {
+    for (int t = 0; t < s.T; ++t) {
+        const auto& row = s.cold[layer][t];
+        const uint64_t off = row.base_off + (uint64_t)e * row.per_expert;
+        CHECK(std::memcmp(src[t], s.bytes.data() + off, row.per_expert) == 0);
+    }
+}
+
+static void test_mode(const std::string& dir, const char* mode, bool aligned) {
+    const int L = 3, E = 16;
+    Shard sh = make_shard(dir, L, E, {8192, 4096, 12288}, 1234, aligned);
+    const int host_slots = 20, ring_slots = 8;
+    MoeTierStore st(E, sh.cold, {sh.path}, host_slots, ring_slots, heap_alloc, sh.bytes.data() + sh.cold[0][0].base_off, 4, mode);
+    if (mode) CHECK(std::string(moe_io_mode_name(st.mode())) == mode);
+    std::printf("  mode %-8s (%s): slot %zu B\n", moe_io_mode_name(st.mode()), st.mode_note().c_str(), st.slot_bytes());
+    std::mt19937 rng(3);
+    std::vector<const uint8_t*> out(8 * sh.T);
+    // decode: all sources of one call stay valid together (a later miss never evicts an earlier source of the same call)
+    for (int it = 0; it < 400; ++it) {
+        const int layer = (int)(rng() % L);
+        std::set<int> pick;
+        while ((int)pick.size() < 8) pick.insert((int)(rng() % E));
+        std::vector<int> ex(pick.begin(), pick.end());
+        std::shuffle(ex.begin(), ex.end(), rng);
+        st.resolve_decode(layer, ex.data(), 8, out.data());
+        for (int i = 0; i < 8; ++i) check_expert(sh, layer, ex[i], &out[(size_t)i * sh.T]);
+        if (it % 50 == 0) st.host().check_invariants();
+    }
+    CHECK(st.stats_decode().t2_hits > 0 && st.stats_decode().t3_reads > 0);
+    // a repeat of the same call is all tier-2 hits
+    {
+        const int ex[4] = {1, 5, 9, 13};
+        std::vector<const uint8_t*> a(4 * sh.T);
+        st.resolve_decode(0, ex, 4, a.data());
+        const auto before = st.stats_decode().t3_reads;
+        st.resolve_decode(0, ex, 4, a.data());
+        CHECK(st.stats_decode().t3_reads == before);
+        for (int i = 0; i < 4; ++i) check_expert(sh, 0, ex[i], &a[(size_t)i * sh.T]);
+    }
+    // prefill: misses go through the ring, tier 2 is not touched
+    const int resident = st.host().resident();
+    for (int half = 0; half < 2; ++half) {
+        const int ex[4] = {2, 3, 7, 11};
+        std::vector<const uint8_t*> a(4 * sh.T);
+        st.resolve_prefill(1, ex, 4, half, a.data());
+        for (int i = 0; i < 4; ++i) check_expert(sh, 1, ex[i], &a[(size_t)i * sh.T]);
+    }
+    CHECK(st.host().resident() == resident);
+    CHECK(st.stats_prefill().t3_bytes > 0);
+    std::vector<int> big(E);
+    for (int i = 0; i < E; ++i) big[i] = i;
+    std::vector<const uint8_t*> a((size_t)E * sh.T);
+    int lay = 0, misses = 0;   // the layer with the fewest tier-2 residents has at least 16 - 20/3 misses
+    for (int l = 0, best = -1; l < L; ++l) {
+        int m = 0;
+        for (int e : big) m += st.host().lookup(l * E + e) < 0;
+        if (m > best) { best = m; lay = l; misses = m; }
+    }
+    CHECK(misses > ring_slots / 2);
+    CHECK(throws([&] { st.resolve_prefill(lay, big.data(), E, 0, a.data()); }));   // more misses than a ring half holds
+    // the last expert of the last tensor: the aligned superset runs past the end of the file
+    {
+        const int ex[1] = {E - 1};
+        std::vector<const uint8_t*> b(sh.T);
+        st.resolve_decode(L - 1, ex, 1, b.data());
+        check_expert(sh, L - 1, E - 1, b.data());
+    }
+    std::remove(sh.path.c_str());
+}
+
+static void test_probe_and_failures(const std::string& dir) {
+    Shard sh = make_shard(dir, 2, 8, {4096, 8192}, 777, true);
+    {
+        MoeTierStore st(8, sh.cold, {sh.path}, 4, 4, heap_alloc, sh.bytes.data() + sh.cold[0][0].base_off, 2);
+        std::printf("  probe chose %s: %s\n", moe_io_mode_name(st.mode()), st.mode_note().c_str());
+        CHECK(st.mode() == (o_direct_ok(sh.path) ? MoeIoMode::Direct : MoeIoMode::Buffered));
+    }
+    std::remove(sh.path.c_str());
+    Shard un = make_shard(dir, 2, 8, {4096, 8192}, 777, false);
+    {
+        MoeTierStore st(8, un.cold, {un.path}, 4, 4, heap_alloc, un.bytes.data() + un.cold[0][0].base_off, 2);
+        CHECK(st.mode() == MoeIoMode::Buffered);   // per-expert bytes are not 4 KiB multiples
+        CHECK(throws([&] { MoeTierStore bad(8, un.cold, {un.path}, 4, 4, heap_alloc, nullptr, 2, "direct"); }));
+    }
+    CHECK(throws([&] { MoeTierStore bad(8, un.cold, {un.path}, 4, 4, heap_alloc, nullptr, 2, "nonsense"); }));
+    CHECK(throws([&] { MoeTierStore bad(8, un.cold, {un.path + ".missing"}, 4, 4, heap_alloc, nullptr, 2); }));
+    {   // wrong expected bytes: the probe must refuse to continue
+        if (o_direct_ok(un.path)) {
+            Shard ok = make_shard(dir, 2, 8, {4096, 8192}, 777, true);
+            std::vector<uint8_t> wrong(ok.cold[0][0].per_expert, 0x11);
+            CHECK(throws([&] { MoeTierStore bad(8, ok.cold, {ok.path}, 4, 4, heap_alloc, wrong.data(), 2); }));
+        }
+    }
+    // short file: a row that points past the end fails closed instead of returning stale bytes
+    {
+        Shard cut = make_shard(dir, 2, 8, {4096, 8192}, 777, true);
+        std::ofstream(cut.path, std::ios::binary | std::ios::trunc).write(reinterpret_cast<const char*>(cut.bytes.data()), 5000);
+        MoeTierStore st(8, cut.cold, {cut.path}, 4, 4, heap_alloc, nullptr, 2, "buffered");
+        const int ex[1] = {7};
+        std::vector<const uint8_t*> o(2);
+        CHECK(throws([&] { st.resolve_decode(1, ex, 1, o.data()); }));
+        std::remove(cut.path.c_str());
+    }
+    std::remove(un.path.c_str());
+    std::puts("probe and fail-closed checks pass");
+}
+
+int main() {
+    const char* d = std::getenv("XE_TIER_TEST_DIR");
+    const std::string dir = d && *d ? d : ".";
+    test_host_tier();
+    Shard probe = make_shard(dir, 1, 4, {4096}, 0, true);
+    const bool direct = o_direct_ok(probe.path);
+    std::remove(probe.path.c_str());
+    std::printf("tier-3 reads over %s (O_DIRECT %s)\n", dir.c_str(), direct ? "available" : "NOT available: direct and bounce modes skipped");
+    test_mode(dir, "buffered", true);
+    test_mode(dir, "buffered", false);
+    if (direct) { test_mode(dir, "direct", true); test_mode(dir, "bounce", true); }
+    test_probe_and_failures(dir);
+    std::puts("MOE-TIERS-PASS");
+    return 0;
+}

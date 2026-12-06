@@ -558,6 +558,10 @@ void L0Runtime::event_host_reset(ze_event_handle_t ev) {
     ze_check(zeEventHostReset(ev), "zeEventHostReset");
 }
 
+void L0Runtime::event_host_sync(ze_event_handle_t ev) {
+    ze_check(zeEventHostSynchronize(ev, UINT64_MAX), "zeEventHostSynchronize");
+}
+
 void L0Runtime::h2d_bcs(void* dst_dev, const void* src_host, size_t bytes, ze_event_handle_t signal_or_null) {
     if (bytes == 0) throw std::runtime_error("h2d_bcs of zero bytes cannot signal its event");
     if (!copy_cl_) throw std::runtime_error("h2d_bcs without a copy engine (call init_copy_engine first)");

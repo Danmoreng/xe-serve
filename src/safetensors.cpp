@@ -79,7 +79,7 @@ void SafetensorsStore::open_file(const std::string& path) {
         void* base = mmap(nullptr, fsz, PROT_READ, MAP_PRIVATE, fd, 0);
         if (base == MAP_FAILED) { close(fd); throw std::runtime_error("mmap failed: " + path); }
         madvise(base, fsz, MADV_SEQUENTIAL);
-        files_.push_back({fd, base, fsz});
+        files_.push_back({path, fd, base, fsz});
 
         const uint8_t* ptr = static_cast<const uint8_t*>(base);
         uint64_t hlen = 0;
@@ -126,6 +126,8 @@ void SafetensorsStore::open_file(const std::string& path) {
             uint64_t off1 = (uint64_t)off1_s;
             tv.data = data_base + off0;
             tv.nbytes = (size_t)(off1 - off0);
+            tv.file_idx = (uint32_t)(files_.size() - 1);
+            tv.file_off = 8 + hlen + off0;
             if (tv.nbytes != expected_bytes) {
                 throw std::runtime_error("Byte size mismatch in tensor " + kv.first +
                                          ": offsets=" + std::to_string(tv.nbytes) +

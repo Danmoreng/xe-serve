@@ -21,6 +21,7 @@
 #include "cli_config.hpp"
 #include "cli_repl.hpp"
 #include "qwen4_prefill_checkpoint.hpp"
+#include <cmath>
 #include <optional>
 #include "tokenizer.hpp"
 
@@ -3182,7 +3183,7 @@ static void print_usage() {
         "           [--kernels <dir>] [--device 0] [--max-seq 32768] [--kv-dtype bf16|bf16-shared|int8-shared]\n"
         "           [--dflash2 <drafter_dir> [--dflash2-lmhead <c_int4.safetensors>] [--draft-k 1..7]]\n"
         "           [--dflash [qwen4_drafter_dir] [--dflash-k 1..7] [--dflash-vocab-map <ids.i32>]] (alias --dflash-model; Qwen4 MoE only)\n"
-        "           [--dspark 1..7] [--suffix-draft 1..7] [--prefill-chunk 64|128] [--bf16-hc] [--bf16-head] [--no-mtp] [--vram-cap <GiB>] [--moe-cache-slots <N|auto|off>] [--moe-cache-policy global|per-layer] [--prefix-cache-mb N] [--no-prefix-cache] [--no-update-check]\n           [--reasoning-effort off|low|high|xhigh] [--no-think]\n"
+        "           [--dspark 1..7] [--suffix-draft 1..7] [--prefill-chunk 64|128] [--bf16-hc] [--bf16-head] [--no-mtp] [--vram-cap <GiB>] [--moe-cache-slots <N|auto|off>] [--moe-cache-policy global|per-layer] [--moe-host-gb <GiB|auto>] [--prefix-cache-mb N] [--no-prefix-cache] [--no-update-check]\n           [--reasoning-effort off|low|high|xhigh] [--no-think]\n"
         "           [--chat <text> [--system <text>] | --prompt <text> | --prompt-ids <csv> | --prompt-file <path>]\n"
         "           [--max-tokens 128] [--greedy | --temp T --top-p P --top-k K --seed S]\n"
         "           [--min-p P] [--presence-penalty P] [--frequency-penalty P] [--repetition-penalty P]\n"
@@ -3193,7 +3194,11 @@ static void print_usage() {
         "                                all 256 resident when they fit. N: 5..256 (global) or 64..256 (per-layer). Single card,\n"
         "                                XeBit4.3 / XeBit4.9 only. Env: XE_MOE_CACHE_SLOTS. Default off.\n"
         "  --moe-cache-policy global|per-layer   global (default): decode evicts the least recently used expert of ANY layer;\n"
-        "                                per-layer: every layer keeps its own N slots. Prefill is per-layer in both. Env: XE_MOE_CACHE_POLICY.\n\n"
+        "                                per-layer: every layer keeps its own N slots. Prefill is per-layer in both. Env: XE_MOE_CACHE_POLICY.\n"
+        "  --moe-host-gb GiB|auto        Pinned host RAM for the routed experts (with --moe-cache-slots). auto (default): the full set when\n"
+        "                                MemAvailable covers it plus 4 GiB, else all the RAM that is free. A value below the routed size caps\n"
+        "                                tier 2 (an LRU of experts in pinned RAM); the rest is read from the checkpoint on a miss (O_DIRECT\n"
+        "                                where the disk allows it; bit-exact). Needs room for 320 experts. Env: XE_MOE_HOST_GB.\n\n"
         "Supported models (fail-closed DNR-014):\n"
         "  - Qwen3.5 / Qwen3.8 Hybrid (XeBit4, XeBit3.6m, XeBit3) + optional --dflash2\n"
         "  - Inkling-2-Mini (native NVFP4 / MXFP8) + built-in --dspark 1..7\n"
@@ -3274,6 +3279,7 @@ static int run_main(int argc, char** original_argv) {
     int prefill_chunk = 0;
     std::string moe_cache_arg; // --moe-cache-slots <N|auto|off>; XE_MOE_CACHE_SLOTS when the flag is absent
     std::string moe_policy_arg; // --moe-cache-policy <global|per-layer>; XE_MOE_CACHE_POLICY when the flag is absent
+    std::string moe_host_arg;   // --moe-host-gb <GiB|auto>; XE_MOE_HOST_GB when the flag is absent
     bool serve_mode = false;
     bool repl_mode = false;
     bool no_graph = false;
@@ -3385,6 +3391,7 @@ static int run_main(int argc, char** original_argv) {
         else if (a == "--prefill-chunk") prefill_chunk = parse_int(a, next_val(a, i));
         else if (a == "--moe-cache-slots") moe_cache_arg = next_val(a, i);
         else if (a == "--moe-cache-policy") moe_policy_arg = next_val(a, i);
+        else if (a == "--moe-host-gb") moe_host_arg = next_val(a, i);
         else if (a == "--kv-dtype") kv_dtype_str = next_val(a, i);
         else if (a == "--prompt-ids") prompt_csv = next_val(a, i);
         else if (a == "--prompt-file") prompt_file = next_val(a, i);
@@ -3509,6 +3516,19 @@ static int run_main(int argc, char** original_argv) {
             }
             moe_cache.enabled = true;
             moe_cache.slots = n;
+        }
+        if (moe_host_arg.empty()) {
+            if (const char* env = std::getenv("XE_MOE_HOST_GB")) moe_host_arg = env;
+        }
+        if (!moe_host_arg.empty() && moe_host_arg != "auto") {
+            size_t idx = 0;
+            double gb = 0.0;
+            try { gb = std::stod(moe_host_arg, &idx); } catch (...) { idx = 0; }
+            if (idx != moe_host_arg.size() || !std::isfinite(gb) || gb <= 0.0) {
+                throw std::runtime_error("--moe-host-gb must be auto or a positive number of GiB (got '" + moe_host_arg + "')");
+            }
+            moe_cache.host_gb = gb;
+            if (!moe_cache.enabled) throw std::runtime_error("--moe-host-gb needs --moe-cache-slots <N|auto>: it sizes the host side of the expert cache");
         }
         if (moe_cache.enabled && tp_size > 1) {
             throw std::runtime_error("--moe-cache-slots supports --tp 1 only: the cache plans expert residency per card");

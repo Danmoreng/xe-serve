@@ -7,6 +7,7 @@
 
 #include "l0_runtime.hpp"
 #include "qwen4_moe_residency.hpp"
+#include "qwen4_moe_tiers.hpp"
 #include "qwen4_ngram.hpp"
 #include "qwen4_prefix_cache.hpp"
 #include "qwen4_loop_adapter.hpp"
@@ -122,6 +123,7 @@ struct MoeCacheOptions {
     bool global = true;           // --moe-cache-policy global (default) | per-layer
     int  slots = 0;               // slots per layer-equivalent N (S = N * layers; global 5..256, per-layer 64..256); 0 = size from free VRAM
     uint64_t reserve_bytes = 0;   // VRAM auto-sizing leaves free for allocations made after the engine (Vision, DFlash drafter)
+    double host_gb = -1.0;        // --moe-host-gb: pinned host RAM for routed experts, in GiB; < 0 = auto (full mirror when it fits, else tier 2 + tier 3)
 };
 
 struct Q4HyperConn {
@@ -663,6 +665,10 @@ public:
     uint64_t moe_clock_ = 0;              // token clock: advances by M after every forward call (not the sequence position)
     uint64_t moe_clock_cur_ = 0;          // clock of the forward call in progress
     bool moe_loads_pending_ = false;      // decode: BCS copies queued for this layer whose wait is not yet on the compute list
+    // Host tiers (--moe-host-gb below the routed size): null = every routed expert is mirrored in pinned host RAM (moe_host_)
+    std::unique_ptr<MoeTierStore> moe_tier_;
+    std::vector<std::vector<const uint8_t*>> moe_init_src_;   // [model layer][tensor]: expert-major bytes valid during init (mirror or mapped checkpoint)
+    std::vector<const uint8_t*> moe_src_buf_;                 // sources of the loads being issued: [load * T + tensor]
     bool moe_debug_ = false;              // XE_MOE_DEBUG=1: drain both engines after every prefill wave (serialised control run)
     uint64_t moe_pinned_bytes_ = 0, moe_slot_vram_bytes_ = 0;
     void* d_slot_ids_ = nullptr;          // [P_max] I32: slot id per routed pair (replaces d_topk_ids_ for the routed kernels)
@@ -794,7 +800,10 @@ private:
     void moe_cache_route(const Q4LayerWeights& lw, int M);
     void moe_cache_wait_loads();
     void moe_cache_begin_forward(const Q4LayerWeights& lw, int M);
-    void moe_cache_issue_loads(MoeClass& mc, const std::vector<MoeLoad>& loads, bool via_bcs, bool prefill, ze_event_handle_t signal);
+    void moe_cache_issue_loads(MoeClass& mc, const std::vector<MoeLoad>& loads, bool via_bcs, bool prefill, ze_event_handle_t signal,
+                               const uint8_t* const* src_tbl = nullptr);
+    // Tier 2 / tier 3 sources for the loads of one decode step (ring_half < 0) or one prefill wave; null when the full mirror serves them.
+    const uint8_t* const* moe_tier_sources(const MoeClass& mc, const std::vector<MoeLoad>& loads, int ring_half);
     void moe_build_classes(const std::vector<std::vector<int>>& groups, const std::vector<int>& slots, bool global);
     bool moe_canary(std::string& why);
     void moe_cache_prefill(const Q4LayerWeights& lw, void* x, int M, int I, bool use_t128);

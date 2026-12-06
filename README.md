@@ -67,7 +67,7 @@ Every checkpoint uses **one honest effective bits-per-weight** (`tools/xe_census
 ### Model too big for your card?
 
 1. **Two matching Arc GPUs in one host:** add `--tp 2`. On `2× B70` it beats one card for a single stream (`140.64` vs `116.93 tok/s`, table above).
-2. **One 10–16 GB card (B570, B580, B50) with at least 32 GB host RAM:** `--moe-cache-slots auto` keeps the most-used MoE experts in VRAM and the rest in host RAM. Experimental and not in a release yet.
+2. **One 10–16 GB card (B570, B580, B50) with at least 32 GB host RAM:** `--moe-cache-slots auto` keeps the most-used MoE experts in VRAM and the rest in host RAM; `--moe-host-gb <GiB>` caps that RAM and reads the remainder from the checkpoint. Experimental and not in a release yet.
 3. **No Battlemage GPU, Windows, or several PCs on one LAN:** use open-source [Cascadia](https://github.com/labscommunity/cascadia). It adds reach and capacity, not single-stream speed.
 
 Route flowchart, shared files, and the LAN-only security note: **[`docs/CASCADIA.md`](docs/CASCADIA.md)**.
