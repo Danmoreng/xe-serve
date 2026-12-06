@@ -15,6 +15,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Dynamic/paged KV pool (#5).
 - IGC `26.35/26.40` `bmg_g21` register-pressure tuning for `qwen4_qsa_xmx_prefill` (#3).
 
+### Fixed
+- Apply M-RoPE to Qwen4's sparse-attention indexer for long vision prompts, including KV groups that span prefill chunks.
+
 ---
 
 ## [0.5.0] - 2026-12-05

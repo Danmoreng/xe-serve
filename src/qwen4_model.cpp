@@ -1168,6 +1168,8 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_qkv_gate_rope_= l0_.get_kernel(mod_gdn_, "qwen3_qkv_gate_norm_rope_store_bf16");
     mod_vis_        = l0_.load_module(kdir, "qwen4_vision");
     k_qkv_gate_mrope_= l0_.get_kernel(mod_vis_, "qwen4_qkv_gate_norm_mrope_store_bf16");
+    k_idx_qk_mrope_ = l0_.get_kernel(mod_vis_, "qwen4_qsa_indexer_qk_mrope_bf16");
+    k_idx_pool_mrope_ = l0_.get_kernel(mod_vis_, "qwen4_qsa_indexer_pool_mrope_bf16");
     k_attn_gate_mul_= l0_.get_kernel(mod_gdn_, "qwen3_attn_gate_mul_bf16");
     k_attn_dec_s1_  = l0_.get_kernel(mod_ops_, "attn_gqa_bf16_d256");
     if (attn_pf_) k_attn_dec_s1_ = l0_.get_kernel(mod_ops_, "attn_gqa_bf16_d256_pf");
@@ -1758,6 +1760,7 @@ void Qwen4Engine::set_vision_context(const Qwen4VisionContext& ctx) {
     vision_ctx_ = ctx;
     if (!slots_.empty() && active_slot_ >= 0 && active_slot_ < (int)slots_.size()) {
         slots_[active_slot_].mrope_delta = ctx.mrope_delta;
+        slots_[active_slot_].mrope_tail = ctx.decode_tail();
     }
 }
 
@@ -1766,6 +1769,7 @@ void Qwen4Engine::clear_vision_context() {
     mrope_step_active_ = false;
     if (!slots_.empty() && active_slot_ >= 0 && active_slot_ < (int)slots_.size()) {
         slots_[active_slot_].mrope_delta = 0;
+        slots_[active_slot_].mrope_tail = {};
     }
 }
 
@@ -1962,6 +1966,7 @@ void Qwen4Engine::gather_host_inputs(const int* tok_ids, int pos0, int M, bool c
     if ((int)token_history_.size() < pos0 + M) token_history_.resize((size_t)(pos0 + M), cfg_.eos_token_id);
     const bool use_vis = vision_ctx_.active();
     mrope_step_active_ = use_vis;
+    if (use_vis) mrope_pool_prev_ = vision_ctx_.rotary_position(pos0 & ~3);
     for (int m = 0; m < M; ++m) {
         int tid = tok_ids[m];
         if (tid < 0 || tid >= cfg_.vocab_size) throw std::runtime_error("Token ID out of range");
@@ -1981,16 +1986,8 @@ void Qwen4Engine::gather_host_inputs(const int* tok_ids, int pos0, int M, bool c
                     (size_t)cfg_.hidden_size * 2);
         h_pos_stage_[m] = pos;
         if (use_vis) {
-            if (pos >= 0 && pos < (int)vision_ctx_.pos_t.size()) {
-                h_mrope_stage_[m * 3 + 0] = vision_ctx_.pos_t[(size_t)pos];
-                h_mrope_stage_[m * 3 + 1] = vision_ctx_.pos_h[(size_t)pos];
-                h_mrope_stage_[m * 3 + 2] = vision_ctx_.pos_w[(size_t)pos];
-            } else {
-                int rp = pos + vision_ctx_.mrope_delta;
-                h_mrope_stage_[m * 3 + 0] = rp;
-                h_mrope_stage_[m * 3 + 1] = rp;
-                h_mrope_stage_[m * 3 + 2] = rp;
-            }
+            const auto rp = vision_ctx_.rotary_position(pos);
+            std::copy(rp.begin(), rp.end(), h_mrope_stage_ + m * 3);
         }
     }
     ngram_table_.gather_batch(token_history_.data(), pos0, M, h_ple_stage_);
@@ -2375,11 +2372,22 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
     // Pool first: k_idx_pool_ reads prior-chunk boundary keys from idx_raw_k_ring before k_idx_qk_prep_ overwrites it.
     launch_bf16_linear(x, lw.idx_qk_w, d_idx_qk_, M, 640, H);
     uint32_t pool_wgs = (uint32_t)((M + 3) / 4);
-    l0_.launch(k_idx_pool_, pool_wgs, 1, 1, 64, 1, 1,
-               d_idx_qk_, lw.idx_raw_k_ring, d_inv_freq_, lw.idx_k_ln, lw.idx_k_pool,
-               d_positions_, M, cfg_.rms_norm_eps);
-    l0_.launch(k_idx_qk_prep_, 5u, (uint32_t)M, 1, 64, 1, 1,
-               d_idx_qk_, d_positions_, d_inv_freq_, lw.idx_q_ln, d_idx_q_, lw.idx_raw_k_ring, M, cfg_.rms_norm_eps);
+    if (mrope_step_active_) {
+        const auto [t, h, w] = mrope_pool_prev_;
+        l0_.launch(k_idx_pool_mrope_, pool_wgs, 1, 1, 64, 1, 1,
+                   d_idx_qk_, lw.idx_raw_k_ring, d_inv_freq_, lw.idx_k_ln, lw.idx_k_pool,
+                   d_positions_, M, cfg_.rms_norm_eps, d_mrope_pos_, t, h, w);
+        l0_.launch(k_idx_qk_mrope_, 5u, (uint32_t)M, 1, 64, 1, 1,
+                   d_idx_qk_, d_positions_, d_inv_freq_, lw.idx_q_ln, d_idx_q_, lw.idx_raw_k_ring,
+                   M, cfg_.rms_norm_eps, d_mrope_pos_);
+    } else {
+        l0_.launch(k_idx_pool_, pool_wgs, 1, 1, 64, 1, 1,
+                   d_idx_qk_, lw.idx_raw_k_ring, d_inv_freq_, lw.idx_k_ln, lw.idx_k_pool,
+                   d_positions_, M, cfg_.rms_norm_eps);
+        l0_.launch(k_idx_qk_prep_, 5u, (uint32_t)M, 1, 64, 1, 1,
+                   d_idx_qk_, d_positions_, d_inv_freq_, lw.idx_q_ln, d_idx_q_, lw.idx_raw_k_ring,
+                   M, cfg_.rms_norm_eps);
+    }
 
     // 3. Attention: exact dense shortcut for pos_max < 2051, exact QSA sparse beyond!
     if (!use_sparse) {
@@ -3563,18 +3571,11 @@ void Qwen4Engine::mtp_forward(const int* tok_ids, const int* positions, int M, b
         if (mp < 0 || mp >= max_seq_) throw std::runtime_error("mtp_forward position exceeds max_seq");
         h_pos_stage_[m] = mp;
         if (use_vis) {
-            if (mp >= 0 && mp < (int)vision_ctx_.pos_t.size()) {
-                h_mrope_stage_[m * 3 + 0] = vision_ctx_.pos_t[(size_t)mp];
-                h_mrope_stage_[m * 3 + 1] = vision_ctx_.pos_h[(size_t)mp];
-                h_mrope_stage_[m * 3 + 2] = vision_ctx_.pos_w[(size_t)mp];
-            } else {
-                int rp = mp + vision_ctx_.mrope_delta;
-                h_mrope_stage_[m * 3 + 0] = rp;
-                h_mrope_stage_[m * 3 + 1] = rp;
-                h_mrope_stage_[m * 3 + 2] = rp;
-            }
+            const auto rp = vision_ctx_.rotary_position(mp);
+            std::copy(rp.begin(), rp.end(), h_mrope_stage_ + m * 3);
         }
     }
+    if (use_vis) mrope_pool_prev_ = vision_ctx_.rotary_position(h_pos_stage_[0] & ~3);
     int bucket = depth_bucket(h_pos_stage_[M - 1]);
     if (use_graph_replay_ && !mrope_step_active_ && !from_target_h && M == 1 && compute_lm_head) {
         if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
@@ -3727,6 +3728,7 @@ void Qwen4Engine::copy_host_stage_from(const Qwen4Engine& src, int M) {
     mrope_step_active_ = src.mrope_step_active_;
     if (mrope_step_active_) {
         std::memcpy(h_mrope_stage_, src.h_mrope_stage_, (size_t)M * 3u * sizeof(int));
+        mrope_pool_prev_ = src.mrope_pool_prev_;
     }
 }
 
@@ -3739,7 +3741,7 @@ void Qwen4Engine::prepare_forward_batch_cl(int M, int bucket, bool compute_lm_he
         last_used_recorded_ = true;
         return;
     }
-    if (use_graph_replay_ && !l0_.ts_enabled_ && active_slot_ >= 0 && active_slot_ < 8 && compute_lm_head && is_verify && M >= 1 && M <= max_decode_batch_) {
+    if (use_graph_replay_ && !mrope_step_active_ && !l0_.ts_enabled_ && active_slot_ >= 0 && active_slot_ < 8 && compute_lm_head && is_verify && M >= 1 && M <= max_decode_batch_) {
         if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
         pending_cl_ = get_or_record_verify_graph(M, bucket, /*compute_topk=*/true);
         last_used_recorded_ = true;
@@ -3972,6 +3974,7 @@ void Qwen4TPGroup::set_vision_context(const Qwen4VisionContext& ctx) {
     for (int r = 1; r < tp_size_; ++r) {
         Qwen4VisionContext peer_ctx;
         peer_ctx.mrope_delta = ctx.mrope_delta;
+        peer_ctx.rotary_tail = ctx.decode_tail();
         ranks_[(size_t)r]->set_vision_context(peer_ctx);
     }
 }
@@ -4273,6 +4276,7 @@ void Qwen4Engine::select_slot(int slot_id) {
     token_history_ = std::move(st.token_history);
     vision_ctx_ = Qwen4VisionContext{};
     vision_ctx_.mrope_delta = st.mrope_delta;
+    vision_ctx_.rotary_tail = st.mrope_tail;
     for (int l = 0; l < total_state_layers(); ++l) {
         auto& lw = state_layer(l);
         if (lw.has_ple) lw.ple_conv_ring = st.ple_conv_ring;
@@ -4318,7 +4322,8 @@ void Qwen4Engine::gather_multi_slot_host_inputs(const int* slot_ids, const int* 
     }
     bool any_mrope = false;
     for (int m = 0; m < M; ++m) {
-        if (slots_[slot_ids[m]].mrope_delta != 0) { any_mrope = true; break; }
+        const auto& slot = slots_[slot_ids[m]];
+        if (slot.mrope_delta != 0 || slot.mrope_tail.pos >= 0) { any_mrope = true; break; }
     }
     mrope_step_active_ = any_mrope;
     if (any_mrope) {
@@ -4432,16 +4437,24 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
                     l0_.launch(k_qkv_gate_mrope_, (uint32_t)(Hq + Hkv), 1u, 1, 128, 1, 1,
                                qkvg_m, pos_m, mr_m, d_inv_freq_, lw.q_norm, lw.k_norm,
                                q_m, g_m, sl.k_cache[l], sl.v_cache[l], Hq, Hkv, cfg_.rms_norm_eps);
+                    const auto [t, h, w] = sl.mrope_tail.position(positions[m] & ~3, sl.mrope_delta);
+                    l0_.launch(k_idx_pool_mrope_, 1u, 1u, 1, 64, 1, 1,
+                               iqk_m, sl.idx_raw_k_ring[l], d_inv_freq_, lw.idx_k_ln, sl.idx_k_pool[l],
+                               pos_m, 1, cfg_.rms_norm_eps, mr_m, t, h, w);
+                    l0_.launch(k_idx_qk_mrope_, 5u, 1u, 1, 64, 1, 1,
+                               iqk_m, pos_m, d_inv_freq_, lw.idx_q_ln, iq_m, sl.idx_raw_k_ring[l],
+                               1, cfg_.rms_norm_eps, mr_m);
                 } else {
                     l0_.launch(k_qkv_gate_rope_, (uint32_t)(Hq + Hkv), 1u, 1, 128, 1, 1,
                                qkvg_m, pos_m, d_inv_freq_, lw.q_norm, lw.k_norm,
                                q_m, g_m, sl.k_cache[l], sl.v_cache[l], Hq, Hkv, cfg_.rms_norm_eps);
+                    l0_.launch(k_idx_pool_, 1u, 1u, 1, 64, 1, 1,
+                               iqk_m, sl.idx_raw_k_ring[l], d_inv_freq_, lw.idx_k_ln, sl.idx_k_pool[l],
+                               pos_m, 1, cfg_.rms_norm_eps);
+                    l0_.launch(k_idx_qk_prep_, 5u, 1u, 1, 64, 1, 1,
+                               iqk_m, pos_m, d_inv_freq_, lw.idx_q_ln, iq_m, sl.idx_raw_k_ring[l],
+                               1, cfg_.rms_norm_eps);
                 }
-                l0_.launch(k_idx_pool_, 1u, 1u, 1, 64, 1, 1,
-                           iqk_m, sl.idx_raw_k_ring[l], d_inv_freq_, lw.idx_k_ln, sl.idx_k_pool[l],
-                           pos_m, 1, cfg_.rms_norm_eps);
-                l0_.launch(k_idx_qk_prep_, 5u, 1u, 1, 64, 1, 1,
-                           iqk_m, pos_m, d_inv_freq_, lw.idx_q_ln, iq_m, sl.idx_raw_k_ring[l], 1, cfg_.rms_norm_eps);
 
                 if (!use_sparse) {
                     l0_.launch(k_attn_dec_s1_, (uint32_t)num_splits, (uint32_t)Hkv, 1u,

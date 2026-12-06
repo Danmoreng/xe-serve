@@ -184,6 +184,7 @@ struct Q4SlotState {
     std::vector<void*> idx_k_pool;     // [num_layers]
     std::vector<int32_t> token_history;
     int mrope_delta = 0;
+    Qwen4VisionContext::RotaryTail mrope_tail;
 };
 
 class Qwen4TPGroup;
@@ -359,6 +360,8 @@ public:
     bool use_gdn_fast_m8_ = true; // XE_GDN_FAST_M8 (default 1; =0 disables): 128-GRF bit-exact SLM GDN recurrence + 2D conv for M=2..16
     ze_kernel_handle_t k_idx_qk_prep_ = nullptr;
     ze_kernel_handle_t k_idx_pool_ = nullptr;
+    ze_kernel_handle_t k_idx_qk_mrope_ = nullptr;
+    ze_kernel_handle_t k_idx_pool_mrope_ = nullptr;
     ze_kernel_handle_t k_idx_score_ = nullptr;
     ze_kernel_handle_t k_idx_topk512_ = nullptr;
     ze_kernel_handle_t k_qsa_sparse_s1_ = nullptr;
@@ -600,6 +603,7 @@ public:
     int*      h_mrope_stage_ = nullptr; // [max_batch_ * 3] I32
     Qwen4VisionContext vision_ctx_;
     bool      mrope_step_active_ = false;
+    std::array<int, 3> mrope_pool_prev_{};
     int*      h_out_tok_ = nullptr;   // [max_decode_batch_] I32
     float*    h_topk_val_ = nullptr;  // [max_decode_batch_ * 64] FP32
     int*      h_topk_idx_ = nullptr;  // [max_decode_batch_ * 64] I32
