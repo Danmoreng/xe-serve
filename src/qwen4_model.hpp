@@ -743,6 +743,28 @@ public:
     int*  h_moe_nt_ = nullptr;            // pinned [64] prefill: tiles per wave
     std::vector<MoeWave> moe_waves_;
 
+    // Async Tier-2 prefix-cache capture (Issue #34): D2D stage mutable recurrent states (~68 MiB) on CCS,
+    // then stream mutable + append-only [0..len) KV via BCS DMA into pinned host RAM in parallel with decode.
+    struct PendingAsyncSnap {
+        bool active = false;
+        int len = 0;
+        bool has_mtp = false;
+        size_t total_bytes = 0;
+        Q4PrefixCache* cache = nullptr;
+        std::vector<int32_t> tokens;
+        int split_len = 0;
+        std::vector<Qwen4ImageKey> images;
+    };
+    void* d_snap_mutable_ = nullptr;
+    size_t d_snap_mutable_cap_ = 0;
+    uint8_t* h_snap_pinned_ = nullptr;
+    size_t h_snap_pinned_cap_ = 0;
+    ze_event_pool_handle_t snap_ev_pool_ = nullptr;
+    ze_event_handle_t snap_ccs_ev_ = nullptr;
+    ze_event_handle_t snap_bcs_ev_ = nullptr;
+    bool snap_async_disabled_ = false;
+    PendingAsyncSnap pending_snap_;
+
     Qwen4Engine(L0Runtime& l0, const std::string& kernel_dir, const std::string& model_dir,
                 const std::string& ngram_path = "", int max_seq = 32768, int max_batch = 1024,
                 int tp_rank = 0, int tp_size = 1, const SafetensorsStore* shared_st = nullptr,
@@ -796,6 +818,12 @@ public:
     // from `len` continues the same chunk sequence a cold prefill that splits at `len` runs, so the result
     // is bit-identical to that cold run.
     std::shared_ptr<Q4PrefixEntry> capture_prefix_prefix(const std::vector<int32_t>& prompt, int len, bool include_mtp);
+    bool begin_async_rank_snapshot(int len, bool include_mtp);
+    Q4RankSnapshot finish_async_rank_snapshot();
+    void cancel_async_rank_snapshot() noexcept;
+    void enqueue_async_prefix_entry(Q4PrefixCache& cache, std::vector<int32_t> tokens, bool include_mtp,
+                                    int split_len = 0, std::vector<Qwen4ImageKey> images = {});
+    void flush_async_prefix_entry();
     void init_slot_pool(int max_slots);
     void select_slot(int slot_id);
     void reset_slot(int slot_id);
@@ -945,6 +973,14 @@ public:
     bool use_graph_replay_ = true;
     bool peer_p2p_ = false;
     bool last_was_mtp_ = false;
+    struct PendingGroupSnap {
+        bool active = false;
+        Q4PrefixCache* cache = nullptr;
+        std::vector<int32_t> tokens;
+        bool include_mtp = false;
+        int split_len = 0;
+        std::vector<Qwen4ImageKey> images;
+    } pending_group_snap_;
     std::vector<float> h_merged_topk_val_;
     std::vector<int>   h_merged_topk_idx_;
 
@@ -973,6 +1009,9 @@ public:
     // from `len` continues the same chunk sequence a cold prefill that splits at `len` runs, so the result
     // is bit-identical to that cold run.
     std::shared_ptr<Q4PrefixEntry> capture_prefix_prefix(const std::vector<int32_t>& prompt, int len, bool include_mtp);
+    void enqueue_async_prefix_entry(Q4PrefixCache& cache, std::vector<int32_t> tokens, bool include_mtp,
+                                    int split_len = 0, std::vector<Qwen4ImageKey> images = {});
+    void flush_async_prefix_entry();
     void init_slot_pool(int max_slots);
     void select_slot(int slot_id);
     void reset_slot(int slot_id);
@@ -1019,6 +1058,14 @@ public:
     std::vector<int> bounds_;                           // pp_size_ + 1 layer boundaries, bounds_[0] = 0, bounds_.back() = num_layers
     void* h_hop_ = nullptr;                             // pinned host bounce buffer for the no-P2P hop
     uint64_t hop_count_ = 0;
+    struct PendingGroupSnap {
+        bool active = false;
+        Q4PrefixCache* cache = nullptr;
+        std::vector<int32_t> tokens;
+        bool include_mtp = false;
+        int split_len = 0;
+        std::vector<Qwen4ImageKey> images;
+    } pending_group_snap_;
     double hop_ms_total_ = 0.0;                         // XE_PP_HOP_STATS=1 only (adds a sync per hop)
 
     // `split` holds the first layer of stages 1..pp-1 (--pp-split); empty picks the split that balances resident bytes.
@@ -1045,6 +1092,9 @@ public:
     std::shared_ptr<Q4PrefixEntry> capture_prefix_entry(const std::vector<int32_t>& tokens, bool include_mtp);
     void restore_prefix_entry(const Q4PrefixEntry& entry);
     std::shared_ptr<Q4PrefixEntry> capture_prefix_prefix(const std::vector<int32_t>& prompt, int len, bool include_mtp);
+    void enqueue_async_prefix_entry(Q4PrefixCache& cache, std::vector<int32_t> tokens, bool include_mtp,
+                                    int split_len = 0, std::vector<Qwen4ImageKey> images = {});
+    void flush_async_prefix_entry();
     void init_slot_pool(int max_slots);
     void select_slot(int slot_id);
     void reset_slot(int slot_id);

@@ -548,6 +548,29 @@ void* L0Runtime::alloc_host(size_t bytes, size_t align) {
     return ptr;
 }
 
+void* L0Runtime::alloc_host_cached(size_t bytes, size_t align) {
+    if (bytes == 0) bytes = 64;
+    ze_host_mem_alloc_desc_t hdesc{}; hdesc.stype = ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC;
+    hdesc.flags = ZE_HOST_MEM_ALLOC_FLAG_BIAS_CACHED;
+    void* ptr = nullptr;
+    if (zeMemAllocHost(context_, &hdesc, bytes, align, &ptr) != ZE_RESULT_SUCCESS) {
+        hdesc.flags = 0;
+        ze_check(zeMemAllocHost(context_, &hdesc, bytes, align, &ptr), "zeMemAllocHost");
+    }
+    host_allocs_.push_back(ptr);
+    return ptr;
+}
+
+void L0Runtime::free_host(void* ptr) {
+    if (ptr == nullptr) return;
+    auto it = std::find(host_allocs_.begin(), host_allocs_.end(), ptr);
+    if (it == host_allocs_.end()) throw std::runtime_error("free_host: pointer was not allocated by alloc_host");
+    sync();
+    if (copy_cl_) sync_bcs();
+    ze_check(zeMemFree(context_, ptr), "zeMemFree(host)");
+    host_allocs_.erase(it);
+}
+
 void* L0Runtime::alloc_imported_host(size_t bytes) {
     if (!zex_import_probed_) {
         zex_import_probed_ = true;
@@ -649,6 +672,33 @@ void L0Runtime::h2d_bcs(void* dst_dev, const void* src_host, size_t bytes, ze_ev
     if (bytes == 0) throw std::runtime_error("h2d_bcs of zero bytes cannot signal its event");
     if (!copy_cl_) throw std::runtime_error("h2d_bcs without a copy engine (call init_copy_engine first)");
     ze_check(zeCommandListAppendMemoryCopy(copy_cl_, dst_dev, src_host, bytes, signal_or_null, 0, nullptr), "h2d_bcs");
+}
+
+void L0Runtime::d2h_bcs(void* dst_host, const void* src_dev, size_t bytes, ze_event_handle_t signal_or_null) {
+    if (bytes == 0) return;
+    if (!copy_cl_) throw std::runtime_error("d2h_bcs without a copy engine (call init_copy_engine first)");
+    ze_check(zeCommandListAppendMemoryCopy(copy_cl_, dst_host, src_dev, bytes, signal_or_null, 0, nullptr), "d2h_bcs");
+}
+
+void L0Runtime::bcs_barrier_signal(ze_event_handle_t ev) {
+    if (!copy_cl_) throw std::runtime_error("bcs_barrier_signal without a copy engine");
+    ze_check(zeCommandListAppendBarrier(copy_cl_, ev, 0, nullptr), "bcs_barrier_signal");
+}
+
+bool L0Runtime::create_host_event_pair(ze_event_pool_handle_t& pool, ze_event_handle_t& ev0, ze_event_handle_t& ev1) {
+    pool = nullptr; ev0 = nullptr; ev1 = nullptr;
+    ze_event_pool_desc_t epd{}; epd.stype = ZE_STRUCTURE_TYPE_EVENT_POOL_DESC;
+    epd.flags = ZE_EVENT_POOL_FLAG_HOST_VISIBLE;
+    epd.count = 2;
+    if (zeEventPoolCreate(context_, &epd, 1, &device_, &pool) != ZE_RESULT_SUCCESS) return false;
+    ze_event_desc_t ed{}; ed.stype = ZE_STRUCTURE_TYPE_EVENT_DESC;
+    ed.signal = ZE_EVENT_SCOPE_FLAG_HOST;
+    ed.wait   = ZE_EVENT_SCOPE_FLAG_DEVICE | ZE_EVENT_SCOPE_FLAG_HOST;
+    ed.index = 0;
+    if (zeEventCreate(pool, &ed, &ev0) != ZE_RESULT_SUCCESS) { zeEventPoolDestroy(pool); pool = nullptr; return false; }
+    ed.index = 1;
+    if (zeEventCreate(pool, &ed, &ev1) != ZE_RESULT_SUCCESS) { zeEventDestroy(ev0); zeEventPoolDestroy(pool); pool = nullptr; ev0 = nullptr; return false; }
+    return true;
 }
 
 void L0Runtime::bcs_wait(ze_event_handle_t ev) {

@@ -1513,11 +1513,10 @@ static void put_qwen4_midprompt_snapshot(xe2::Q4PrefixCache& cache, EngineT& eng
         !cache.len_possible(take, with_mtp, false) || engine.prefix_snapshot_bytes(take, with_mtp) > cache.max_bytes())
         return;
     try {
-        auto entry = engine.capture_prefix_prefix(prompt, take, with_mtp);
+        std::vector<int32_t> prefix(prompt.begin(), prompt.begin() + take);
         const auto prefix_images = xe2::q4_prefix_images(images, take);
-        entry->images.assign(prefix_images.begin(), prefix_images.end());
-        entry->split_len = plan.split_len_for(take);
-        cache.put(std::move(entry));
+        std::vector<xe2::Qwen4ImageKey> imgs(prefix_images.begin(), prefix_images.end());
+        engine.enqueue_async_prefix_entry(cache, std::move(prefix), with_mtp, plan.split_len_for(take), std::move(imgs));
     } catch (...) {}
 }
 
@@ -1789,6 +1788,7 @@ public:
 
 private:
     void finish_job(std::shared_ptr<Job>& j, std::vector<int>& free_slots, std::exception_ptr error = {}) {
+        engine_.flush_async_prefix_entry();
         if (error) {
             slot_live_[(size_t)j->slot_id].invalidate();
             free_slots.push_back(j->slot_id);
@@ -2057,10 +2057,8 @@ private:
                             if (prefix_cache_ && prefix_cache_->should_save(n_prompt, j->cached_tokens) && j->tier2.keep_end_entry(n_prompt) &&
                                 engine_.prefix_snapshot_bytes(n_prompt, j->mtp_ready) <= prefix_cache_->max_bytes()) {
                                 try {
-                                    auto entry = engine_.capture_prefix_entry(j->req.prompt_ids, j->mtp_ready);
-                                    entry->images = j->vision.keys;
-                                    entry->split_len = j->tier2.split_len_for(n_prompt);
-                                    prefix_cache_->put(std::move(entry));
+                                    engine_.enqueue_async_prefix_entry(*prefix_cache_, j->req.prompt_ids, j->mtp_ready,
+                                                                       j->tier2.split_len_for(n_prompt), j->vision.keys);
                                 } catch (...) {}
                             }
                         } else {
@@ -2537,10 +2535,8 @@ static int run_qwen4_session(EngineT& engine,
     if (pc_on && plan.system_len > 0 && prefix_cache->should_save(n_prompt, cached_tokens) && plan.keep_end_entry(n_prompt) &&
         engine.prefix_snapshot_bytes(n_prompt, use_mtp) <= prefix_cache->max_bytes()) {
         try {
-            auto entry = engine.capture_prefix_entry(prompt, use_mtp);
-            entry->images.assign(image_keys.begin(), image_keys.end());
-            entry->split_len = plan.split_len_for(n_prompt);
-            prefix_cache->put(std::move(entry));
+            std::vector<xe2::Qwen4ImageKey> imgs(image_keys.begin(), image_keys.end());
+            engine.enqueue_async_prefix_entry(*prefix_cache, prompt, use_mtp, plan.split_len_for(n_prompt), std::move(imgs));
         } catch (...) {}
     }
 
@@ -2776,6 +2772,7 @@ static int run_qwen4_session(EngineT& engine,
     int gen_after_first = (int)gen.size() - 1;
     double tok_s = (gen_after_first > 0 && dec_ms > 0.0) ? (gen_after_first * 1000.0 / dec_ms) : 0.0;
 
+    engine.flush_async_prefix_entry();
     if (use_mtp && live_state && live_state->valid && !last_accepted_toks.empty()) {
         try {
             engine.mtp_forward(last_accepted_toks.data(), last_accepted_pos.data(),
