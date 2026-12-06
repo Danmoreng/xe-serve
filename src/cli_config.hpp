@@ -24,7 +24,7 @@ inline CliValue cli_value(std::string_view flag) {
         "port", "device", "tp", "pp", "max-concurrent", "max-seq", "max-tokens", "suffix-draft",
         "dspark", "dflash-k", "draft-k", "ngram-cache-mb", "mtp-k", "bench-depth",
         "prefill-chunk", "prefix-cache-mb", "top-k", "seed", "max-body-mb", "sse-keep-alive-interval", "loop-depth",
-        "decode-steps-per-prefill"
+        "decode-steps-per-prefill", "thinking-token-budget"
     };
     constexpr std::string_view numbers[]{"temp", "top-p", "min-p", "presence-penalty", "frequency-penalty", "repetition-penalty", "vram-cap"};
     constexpr std::string_view flags[]{

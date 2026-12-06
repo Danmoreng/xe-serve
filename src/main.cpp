@@ -4,6 +4,7 @@
 #include "eos_ids.hpp"
 #include "gemma4_model.hpp"
 #include "http_server.hpp"
+#include "thinking_budget.hpp"
 #include "proto_common.hpp"
 #include "update_check.hpp"
 #include "version.hpp"
@@ -145,6 +146,7 @@ struct SessionIO {
     // client's whole prefill would still run before the first token callback could notice.
     std::function<bool()> abort_probe = nullptr;
     xe2::StructuredOutput* structured = nullptr;
+    xe2::ThinkingBudget* thinking_budget = nullptr;
 
     bool should_abort() const { return abort_probe && abort_probe(); }
 };
@@ -1653,6 +1655,7 @@ public:
         bool has_stats = false;
         // Sampling needs the whole vocabulary: the GPU top-64 path is exact only for 0 < top_k <= 64.
         bool full_vocab = false;
+        xe2::ThinkingBudget thinking_budget;
         // Chunk split + mid-prompt checkpoints of this job's prefill (Tier-2 prefix cache).
         xe2::Tier2CheckpointPlan tier2;
 
@@ -1684,6 +1687,8 @@ public:
             : req(r), on_token(std::move(cb)), sampler(r.sampling, r.prompt_ids) {
             // top_k 0 (disabled) or > 64 must not be silently truncated to the top 64 candidates.
             full_vocab = (r.structured != nullptr) || (r.sampling.needs_cpu_selection() && !r.sampling.uses_gpu_topk());
+            thinking_budget = xe2::ThinkingBudget(r.thinking_token_budget, r.starts_in_thinking,
+                                                  r.thinking_open_id, r.thinking_close_id);
         }
     };
 
@@ -2007,7 +2012,10 @@ private:
                     j->prefill_ms = std::chrono::duration<double, std::milli>(t1 - j->t_start).count();
                     j->t_dec0 = t1;
                     int first_tok = out_tok;
-                    if (j->req.sampling.needs_cpu_selection() || j->req.structured) {
+                    if (j->thinking_budget.must_force_close()) {
+                        first_tok = j->thinking_budget.apply_step(first_tok);
+                        if (j->req.structured) j->req.structured->accept(first_tok);
+                    } else if (j->req.sampling.needs_cpu_selection() || j->req.structured) {
                         if (j->full_vocab) {
                             ensure_full_rows(1);
                             engine_.read_all_logits(full_logits.data(), 1);
@@ -2024,6 +2032,7 @@ private:
                             first_tok = j->sampler.sample_from_topk(topk_vals.data(), topk_idxs.data(), 64, j->req.sampling);
                         }
                     }
+                    if (!j->thinking_budget.forced()) j->thinking_budget.on_token(first_tok);
                     if (j->mtp_ready) {
                         for (int k = 0; k < ch - 1; ++k) mtp_tok_buf[k] = j->req.prompt_ids[j->prefill_pos + k + 1];
                         mtp_tok_buf[ch - 1] = first_tok;
@@ -2210,6 +2219,7 @@ private:
                                                             topk_idxs.data() + (size_t)k_want * 64, 64, j->req.sampling);
                     }
                 }
+                j->thinking_budget.apply_verify(draft_toks.data(), n_acc, bonus);
                 engine_.commit_verify(v_toks.data(), j->cur_pos, 1 + n_acc);
                 j->spec_drafted += k_want;
                 j->spec_accepted += n_acc;
@@ -2266,7 +2276,11 @@ private:
                 auto& j = active[dec_indices[m]];
                 if (slot_live_[(size_t)j->slot_id].valid) slot_live_[(size_t)j->slot_id].tokens.push_back(tok_ids[m]);
                 int tok = next_toks[m];
-                if (j->req.sampling.needs_cpu_selection() || j->req.structured) {
+                const bool tb_forced_now = j->thinking_budget.must_force_close();
+                if (tb_forced_now) {
+                    tok = j->thinking_budget.apply_step(tok);
+                    if (j->req.structured) j->req.structured->accept(tok);
+                } else if (j->req.sampling.needs_cpu_selection() || j->req.structured) {
                     if (j->full_vocab) {
                         ensure_full_rows(1);
                         engine_.read_logits_row(m, full_logits.data());
@@ -2282,6 +2296,7 @@ private:
                                                           topk_idxs.data() + (size_t)m * 64, 64, j->req.sampling);
                     }
                 }
+                if (!tb_forced_now) j->thinking_budget.on_token(tok);
                 j->cur_tok = tok;
                 j->cur_pos += 1;
                 j->completion_tokens += 1;
@@ -2422,13 +2437,19 @@ static int run_qwen4_session(EngineT& engine,
                     std::ofstream ofs(dump_logits_path, std::ios::binary);
                     ofs.write(reinterpret_cast<const char*>(logits_host.data()), (size_t)vocab_size * sizeof(float));
                 }
-                if (!do_sample) {
-                    first_tok = lm_out_tok;
-                } else if (use_gpu_topk) {
-                    engine.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
-                    first_tok = sampler.sample_from_topk(topk_vals.data(), topk_idxs.data(), 64, sp);
+                if (io.thinking_budget && io.thinking_budget->must_force_close()) {
+                    first_tok = io.thinking_budget->apply_step(lm_out_tok);
+                    if (io.structured) io.structured->accept(first_tok);
                 } else {
-                    first_tok = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
+                    if (!do_sample) {
+                        first_tok = lm_out_tok;
+                    } else if (use_gpu_topk) {
+                        engine.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
+                        first_tok = sampler.sample_from_topk(topk_vals.data(), topk_idxs.data(), 64, sp);
+                    } else {
+                        first_tok = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
+                    }
+                    if (io.thinking_budget) io.thinking_budget->on_token(first_tok);
                 }
                 break;
             }
@@ -2450,13 +2471,19 @@ static int run_qwen4_session(EngineT& engine,
                 std::ofstream ofs(dump_logits_path, std::ios::binary);
                 ofs.write(reinterpret_cast<const char*>(logits_host.data()), (size_t)vocab_size * sizeof(float));
             }
-            if (!do_sample) {
-                first_tok = out_tok;
-            } else if (use_gpu_topk) {
-                engine.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
-                first_tok = sampler.sample_from_topk(topk_vals.data(), topk_idxs.data(), 64, sp);
+            if (io.thinking_budget && io.thinking_budget->must_force_close()) {
+                first_tok = io.thinking_budget->apply_step(out_tok);
+                if (io.structured) io.structured->accept(first_tok);
             } else {
-                first_tok = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
+                if (!do_sample) {
+                    first_tok = out_tok;
+                } else if (use_gpu_topk) {
+                    engine.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
+                    first_tok = sampler.sample_from_topk(topk_vals.data(), topk_idxs.data(), 64, sp);
+                } else {
+                    first_tok = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
+                }
+                if (io.thinking_budget) io.thinking_budget->on_token(first_tok);
             }
             if (use_mtp) {
                 for (int i = 0; i < chunk - 1; ++i) mtp_tok_buf[i] = prompt[pos + i + 1];
@@ -2552,13 +2579,19 @@ static int run_qwen4_session(EngineT& engine,
                 engine.forward_batch(&cur_tok, &pos, 1, &next_tok, true,
                                      (do_sample && !use_gpu_topk) ? logits_host.data() : nullptr,
                                      /*is_verify=*/false);
-                if (do_sample) {
-                    if (use_gpu_topk) {
-                        engine.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
-                        next_tok = sampler.sample_from_topk(topk_vals.data(), topk_idxs.data(), 64, sp);
-                    } else {
-                        next_tok = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
+                if (io.thinking_budget && io.thinking_budget->must_force_close()) {
+                    next_tok = io.thinking_budget->apply_step(next_tok);
+                    if (io.structured) io.structured->accept(next_tok);
+                } else {
+                    if (do_sample) {
+                        if (use_gpu_topk) {
+                            engine.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
+                            next_tok = sampler.sample_from_topk(topk_vals.data(), topk_idxs.data(), 64, sp);
+                        } else {
+                            next_tok = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
+                        }
                     }
+                    if (io.thinking_budget) io.thinking_budget->on_token(next_tok);
                 }
                 if (live_state && live_state->valid) live_state->tokens.push_back(cur_tok);
                 last_accepted_toks = {next_tok};
@@ -2675,6 +2708,7 @@ static int run_qwen4_session(EngineT& engine,
 
             // Commit the (1 + n_acc) accepted input tokens to PLE conv ring, GDN S_state & token_history_!
             auto tc0 = std::chrono::steady_clock::now();
+            if (io.thinking_budget) io.thinking_budget->apply_verify(draft_toks.data(), n_acc, bonus);
             engine.commit_verify(v_toks.data(), pos, 1 + n_acc);
             if (live_state && live_state->valid) {
                 for (int cc = 0; cc < 1 + n_acc; ++cc) live_state->tokens.push_back(v_toks[cc]);
@@ -2715,13 +2749,19 @@ static int run_qwen4_session(EngineT& engine,
             engine.forward_batch(&cur_tok, &pos, 1, &next_tok, true,
                                  (do_sample && !use_gpu_topk) ? logits_host.data() : nullptr,
                                  /*is_verify=*/false);
-            if (do_sample) {
-                if (use_gpu_topk) {
-                    engine.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
-                    next_tok = sampler.sample_from_topk(topk_vals.data(), topk_idxs.data(), 64, sp);
-                } else {
-                    next_tok = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
+            if (io.thinking_budget && io.thinking_budget->must_force_close()) {
+                next_tok = io.thinking_budget->apply_step(next_tok);
+                if (io.structured) io.structured->accept(next_tok);
+            } else {
+                if (do_sample) {
+                    if (use_gpu_topk) {
+                        engine.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
+                        next_tok = sampler.sample_from_topk(topk_vals.data(), topk_idxs.data(), 64, sp);
+                    } else {
+                        next_tok = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
+                    }
                 }
+                if (io.thinking_budget) io.thinking_budget->on_token(next_tok);
             }
             if (live_state && live_state->valid) live_state->tokens.push_back(cur_tok);
             decode_steps += 1;
@@ -2958,6 +2998,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
     auto t_pre1 = std::chrono::steady_clock::now();
     double prefill_ms = std::chrono::duration<double, std::milli>(t_pre1 - t_pre0).count();
 
+    if (io.thinking_budget) first_tok = io.thinking_budget->apply_step(first_tok);
     std::vector<int> gen;
     gen.reserve(max_tokens);
     gen.push_back(first_tok);
@@ -3023,6 +3064,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
                 engine.read_all_logits(logits_host.data(), 1);
                 next_tok = sampler.sample_one(logits_host.data(), vocab_size, sp);
             }
+            if (io.thinking_budget) next_tok = io.thinking_budget->apply_step(next_tok);
             df.ingest_context(pos, 1, 0);
             if (live_state && live_state->valid) live_state->tokens.push_back(cur_tok);
             decode_steps += 1;
@@ -3087,6 +3129,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
         auto tv1 = std::chrono::steady_clock::now();
         verify_ms += std::chrono::duration<double, std::milli>(tv1 - td1).count();
 
+        if (io.thinking_budget) io.thinking_budget->apply_verify(draft_toks.data(), n_acc, bonus);
         engine.commit_verify(v_toks.data(), pos, 1 + n_acc, defer);
         df.ingest_context(pos, 1 + n_acc, 0, defer); // taps of the committed verify rows 0..n_acc
         if (live_state && live_state->valid) {
@@ -3268,7 +3311,7 @@ static void print_usage() {
         "           [--kv-quant bf16|int8] (Qwen4 MoE full-attention KV cache; default bf16)\n"
         "           [--dflash2 <drafter_dir> [--dflash2-lmhead <c_int4.safetensors>] [--draft-k 1..7]]\n"
         "           [--dflash [qwen4_drafter_dir] [--dflash-k 1..7] [--dflash-vocab-map <ids.i32>]] (alias --dflash-model; Qwen4 MoE only)\n"
-        "           [--dspark 1..7] [--suffix-draft 1..7] [--prefill-chunk 64|128] [--bf16-hc] [--bf16-head] [--no-mtp] [--vram-cap <GiB>] [--moe-cache-slots <N|auto|off>] [--moe-cache-policy global|per-layer|rrip] [--moe-host-gb <GiB|auto>] [--prefix-cache-mb N] [--no-prefix-cache] [--no-update-check]\n           [--reasoning-effort off|low|high|xhigh] [--no-think]\n"
+        "           [--dspark 1..7] [--suffix-draft 1..7] [--prefill-chunk 64|128] [--bf16-hc] [--bf16-head] [--no-mtp] [--vram-cap <GiB>] [--moe-cache-slots <N|auto|off>] [--moe-cache-policy global|per-layer|rrip] [--moe-host-gb <GiB|auto>] [--prefix-cache-mb N] [--no-prefix-cache] [--no-update-check]\n           [--reasoning-effort off|low|high|xhigh] [--thinking-token-budget <N>] [--no-think]\n"
         "           [--chat <text> [--system <text>] | --prompt <text> | --prompt-ids <csv> | --prompt-file <path>]\n"
         "           [--max-tokens 128] [--greedy | --temp T --top-p P --top-k K --seed S]\n"
         "           [--min-p P] [--presence-penalty P] [--frequency-penalty P] [--repetition-penalty P]\n"
@@ -3398,6 +3441,7 @@ static int run_main(int argc, char** original_argv) {
     bool print_token_ids = false;
     bool enable_thinking = true;
     ThinkEffort default_reasoning_effort = ThinkEffort::High;
+    int thinking_token_budget = -1;
     bool prefix_cache_enabled = true;
     bool check_updates = true;
     int64_t prefix_cache_mb = -1; // -1 => auto (min(4096 MiB, 25% MemAvailable) when >= 8 GiB free, else 0)
@@ -3540,6 +3584,17 @@ static int run_main(int argc, char** original_argv) {
             prefix_cache_mb = (int64_t)mb;
         }
         else if (a == "--no-think") { enable_thinking = false; default_reasoning_effort = ThinkEffort::Off; }
+        else if (a == "--thinking-token-budget" && i + 1 < argc) {
+            thinking_token_budget = std::stoi(argv[++i]);
+            if (thinking_token_budget < -1) {
+                std::fprintf(stderr, "Error: --thinking-token-budget must be >= -1 (got %d)\n", thinking_token_budget);
+                return 1;
+            }
+            if (thinking_token_budget == 0) {
+                enable_thinking = false;
+                default_reasoning_effort = ThinkEffort::Off;
+            }
+        }
         else if (a == "--reasoning-effort" || a == "--thinking") {
             std::string val = next_val(a, i);
             if (!parse_think_effort_str(val, default_reasoning_effort)) {
@@ -4012,6 +4067,7 @@ static int run_main(int argc, char** original_argv) {
             hcfg.default_sampling = sp;
             hcfg.default_thinking = enable_thinking;
             hcfg.default_reasoning_effort = default_reasoning_effort;
+            hcfg.default_thinking_token_budget = thinking_token_budget;
             hcfg.api_key = api_key;
             hcfg.idle_exit_seconds = idle_exit_seconds;
             hcfg.version = XE_SERVE_VERSION;
@@ -4050,6 +4106,9 @@ static int run_main(int argc, char** original_argv) {
                 SessionIO io{cb, &st, true, false};
                 io.abort_probe = req.abort_probe;
                 io.structured = req.structured.get();
+                xe2::ThinkingBudget tb(req.thinking_token_budget, req.starts_in_thinking,
+                                       req.thinking_open_id, req.thinking_close_id);
+                if (tb.enabled()) io.thinking_budget = &tb;
                 Qwen4PromptVision vision(vision_enc.get(), req.prompt_ids, req.images);
                 run_qwen4_any(tp_engine, dflash.get(), dflash_k, req.prompt_ids, chunk, req.max_tokens,
                               mtp_k, req.stop_on_eos, eos_ids, req.sampling, "", io, &prefix_cache, &live_state,
@@ -4059,6 +4118,16 @@ static int run_main(int argc, char** original_argv) {
         }
         Tokenizer::StreamDecoder* dec = nullptr;
         SessionIO io = make_cli_io(dec);
+        ChatTemplateOptions cli_copt;
+        cli_copt.add_generation_prompt = true;
+        cli_copt.enable_thinking = enable_thinking;
+        cli_copt.effort = enable_thinking ? default_reasoning_effort : ThinkEffort::Off;
+        const bool cli_starts_think = !chat_text.empty() && tok.chat_prompt_opens_thinking(model_type, cli_copt);
+        Tokenizer::ReasoningSplitter cli_rs(model_type, cli_starts_think);
+        xe2::ThinkingBudget cli_tb(thinking_token_budget, cli_starts_think,
+                                   cli_rs.start_tag().empty() ? -1 : tok.token_to_id(cli_rs.start_tag()),
+                                   cli_rs.end_tag().empty() ? -1 : tok.token_to_id(cli_rs.end_tag()));
+        if (cli_tb.enabled()) io.thinking_budget = &cli_tb;
         Qwen4PromptVision vision(vision_enc.get(), prompt, cli_images);
         int rc = run_qwen4_any(tp_engine, dflash.get(), dflash_k, prompt, chunk, max_tokens,
                                mtp_k, stop_on_eos, eos_ids, sp, dump_logits_path, io,
@@ -4201,6 +4270,7 @@ static int run_main(int argc, char** original_argv) {
         hc.default_sampling = sp;
         hc.default_thinking = (model_type != "gemma4") ? enable_thinking : false;
         hc.default_reasoning_effort = hc.default_thinking ? default_reasoning_effort : ThinkEffort::Off;
+        hc.default_thinking_token_budget = thinking_token_budget;
         hc.api_key = api_key;
         hc.idle_exit_seconds = idle_exit_seconds;
         hc.version = XE_SERVE_VERSION;
@@ -4353,6 +4423,9 @@ static int run_main(int argc, char** original_argv) {
                 SessionIO io{cb, &st, true, false};
                 io.abort_probe = req.abort_probe;
                 io.structured = req.structured.get();
+                xe2::ThinkingBudget tb(req.thinking_token_budget, req.starts_in_thinking,
+                                       req.thinking_open_id, req.thinking_close_id);
+                if (tb.enabled()) io.thinking_budget = &tb;
                 Qwen4PromptVision vision(vision_enc.get(), req.prompt_ids, req.images);
                 run_qwen4_any(engine, dflash.get(), dflash_k, req.prompt_ids, chunk, req.max_tokens,
                               mtp_k, req.stop_on_eos, eos_ids, req.sampling, "", io, &prefix_cache, &live_state,
@@ -4362,6 +4435,16 @@ static int run_main(int argc, char** original_argv) {
         }
         Tokenizer::StreamDecoder* dec = nullptr;
         SessionIO io = make_cli_io(dec);
+        ChatTemplateOptions cli_copt;
+        cli_copt.add_generation_prompt = true;
+        cli_copt.enable_thinking = enable_thinking;
+        cli_copt.effort = enable_thinking ? default_reasoning_effort : ThinkEffort::Off;
+        const bool cli_starts_think = !chat_text.empty() && tok.chat_prompt_opens_thinking(model_type, cli_copt);
+        Tokenizer::ReasoningSplitter cli_rs(model_type, cli_starts_think);
+        xe2::ThinkingBudget cli_tb(thinking_token_budget, cli_starts_think,
+                                   cli_rs.start_tag().empty() ? -1 : tok.token_to_id(cli_rs.start_tag()),
+                                   cli_rs.end_tag().empty() ? -1 : tok.token_to_id(cli_rs.end_tag()));
+        if (cli_tb.enabled()) io.thinking_budget = &cli_tb;
         Qwen4PromptVision vision(vision_enc.get(), prompt, cli_images);
         int rc = run_qwen4_any(engine, dflash.get(), dflash_k, prompt, chunk, max_tokens,
                                mtp_k, stop_on_eos, eos_ids, sp, dump_logits_path, io,

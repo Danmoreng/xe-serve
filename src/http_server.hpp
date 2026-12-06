@@ -34,6 +34,11 @@ struct GenerateRequest {
     // Tier-2 prefix-cache state at that boundary; 0 = none (raw completions, CLI prompts).
     int system_prefix_tokens = 0;
     std::function<void()> on_start;
+    // Opt-in hard token budget for reasoning blocks (RFC #24); -1 = uncapped.
+    int thinking_token_budget = -1;
+    bool starts_in_thinking = false;
+    int thinking_open_id = -1;
+    int thinking_close_id = -1;
 };
 
 enum class PrefixCacheResult { Disabled, Live, Snapshot, Miss };
@@ -72,6 +77,7 @@ struct HttpServerConfig {
     xe2::SamplingParams default_sampling;
     bool default_thinking = true;
     ThinkEffort default_reasoning_effort = ThinkEffort::High;
+    int default_thinking_token_budget = -1;
     // Empty = no authentication. Otherwise every route except GET /health, GET /v1/health and CORS
     // preflight requires "Authorization: Bearer <api_key>" or "x-api-key: <api_key>" (--api-key / XE_API_KEY / XE_SERVE_API_KEY).
     std::string api_key;

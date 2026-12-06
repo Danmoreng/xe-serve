@@ -1,4 +1,5 @@
 #include "http_server.hpp"
+#include "thinking_budget.hpp"
 #include "qwen4_vision.hpp"
 #include "anthropic_api.hpp"
 #include "gemma_tool_format.hpp"
@@ -1156,6 +1157,14 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
 
     p.chat_opt.add_generation_prompt = true;
     parse_thinking_options(jbody, cfg.default_thinking, cfg.default_reasoning_effort, p.chat_opt);
+    int req_think_budget = -1;
+    if (!xe2::parse_thinking_token_budget(jbody, cfg.default_thinking_token_budget, req_think_budget, e.message)) {
+        return false;
+    }
+    if (req_think_budget == 0) {
+        p.chat_opt.enable_thinking = false;
+        p.chat_opt.effort = ThinkEffort::Off;
+    }
     if (is_chat && jbody.has("functions") && jbody.at("functions").type == JsonVal::Array && !jbody.at("functions").arr.empty()) {
         e.message = "Legacy 'functions' / 'function_call' are not supported by xe-serve; use OpenAI 'tools' / 'tool_choice' instead.";
         return false;
@@ -1256,6 +1265,14 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
         !xe2::parse_logprobs(jbody, is_chat, greq.sampling, e.message)) return false;
     greq.stop_strings = parse_stop_strings(jbody);
     greq.stop_on_eos = true;
+    {
+        const bool starts_in_thinking = is_chat && tok.chat_prompt_opens_thinking(cfg.model_family, p.chat_opt);
+        Tokenizer::ReasoningSplitter rsplit_tb(cfg.model_family, starts_in_thinking);
+        greq.thinking_token_budget = req_think_budget;
+        greq.starts_in_thinking = starts_in_thinking;
+        greq.thinking_open_id = rsplit_tb.start_tag().empty() ? -1 : tok.token_to_id(rsplit_tb.start_tag());
+        greq.thinking_close_id = rsplit_tb.end_tag().empty() ? -1 : tok.token_to_id(rsplit_tb.end_tag());
+    }
     if (vocab_cache) {
         const bool starts_in_thinking = is_chat && tok.chat_prompt_opens_thinking(cfg.model_family, p.chat_opt);
         Tokenizer::ReasoningSplitter rsplit(cfg.model_family, starts_in_thinking);

@@ -10,6 +10,7 @@
 #include "proto_common.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <string>
 #include <vector>
 
@@ -163,7 +164,17 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
         if (ty == "enabled") {
             out.obj["enable_thinking"] = jv_bool(true);
             const JsonVal* b = jget(*th, "budget_tokens");
-            out.obj["reasoning_effort"] = jv_str((b && b->type == JsonVal::Number) ? effort_for_budget(b->as_int()) : "high");
+            if (b && b->type != JsonVal::Null) {
+                if (b->type != JsonVal::Number || !std::isfinite(b->num) || std::floor(b->num) != b->num || b->as_int() < -1) {
+                    err = "thinking.budget_tokens: must be an integer >= -1";
+                    return false;
+                }
+                const int64_t bv = b->as_int();
+                out.obj["reasoning_effort"] = jv_str(bv >= 0 ? effort_for_budget(bv) : "high");
+                out.obj["thinking_token_budget"] = *b;
+            } else {
+                out.obj["reasoning_effort"] = jv_str("high");
+            }
         } else if (ty == "disabled") {
             out.obj["enable_thinking"] = jv_bool(false);
         } else if (ty == "adaptive") {
