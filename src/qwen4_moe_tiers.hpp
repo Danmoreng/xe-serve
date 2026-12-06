@@ -143,7 +143,14 @@ public:
         bool drop_cache = false;    // buffered mode: posix_fadvise(DONTNEED) after the read
     };
     explicit MoePreadPool(int threads) {
-        for (int i = 0; i < threads; ++i) workers_.emplace_back([this] { loop(); });
+        for (int i = 0; i < threads; ++i) {
+            try { workers_.emplace_back([this] { loop(); }); } catch (...) {
+                { std::lock_guard<std::mutex> g(m_); stop_ = true; }
+                cv_.notify_all();
+                for (auto& t : workers_) if (t.joinable()) t.join();
+                throw;
+            }
+        }
     }
     ~MoePreadPool() {
         { std::lock_guard<std::mutex> g(m_); stop_ = true; }
@@ -227,6 +234,7 @@ public:
                  int host_slots, int ring_slots, const AllocHost& alloc, const uint8_t* probe_expect,
                  int threads = 8, const char* force_mode = nullptr)
         : E_(E), cold_(std::move(cold)), host_(E * (int)cold_.size(), host_slots), ring_slots_(ring_slots), pool_(threads) {
+        try {
         if (E_ <= 0 || cold_.empty() || ring_slots_ < 2 || ring_slots_ % 2 != 0) throw std::invalid_argument("MoeTierStore: bad geometry");
         size_t max_slot = 0;
         bool aligned_rows = true;
@@ -244,8 +252,9 @@ public:
         for (const auto& path : shard_paths) {
             const int fb = ::open(path.c_str(), O_RDONLY);
             if (fb < 0) throw std::runtime_error("MoeTierStore: cannot open " + path + ": " + std::strerror(errno));
-            fd_buf_.push_back(fb);
-            fd_dir_.push_back(::open(path.c_str(), O_RDONLY | O_DIRECT));   // -1 on tmpfs and some FUSE mounts
+            try { fd_buf_.push_back(fb); } catch (...) { ::close(fb); throw; }
+            const int fd = ::open(path.c_str(), O_RDONLY | O_DIRECT);   // -1 on tmpfs and some FUSE mounts
+            try { fd_dir_.push_back(fd); } catch (...) { if (fd >= 0) ::close(fd); throw; }
         }
         for (const auto& l : cold_) for (const auto& row : l) if (row.file_idx >= fd_buf_.size()) throw std::invalid_argument("MoeTierStore: row names an unknown shard");
         // Host slots in chunks of 256 slots, then the bounce ring (two halves of ring_slots / 2).
@@ -264,7 +273,7 @@ public:
             bufs.push_back({ring_, (size_t)ring_slots_ * slot_bytes_});
             const int nw = std::max(1, std::min(threads, (int)bufs.size()));
             std::atomic<size_t> next_buf{0};
-            std::vector<std::thread> prefault_threads;
+            std::vector<std::jthread> prefault_threads;
             prefault_threads.reserve((size_t)nw);
             for (int w = 0; w < nw; ++w) {
                 prefault_threads.emplace_back([&] {
@@ -280,6 +289,11 @@ public:
             for (auto& t : prefault_threads) t.join();
         }
         choose_mode(aligned_rows, probe_expect, force_mode);
+        } catch (...) {
+            for (int fd : fd_buf_) ::close(fd);
+            for (int fd : fd_dir_) if (fd >= 0) ::close(fd);
+            throw;
+        }
     }
     ~MoeTierStore() { for (int fd : fd_buf_) ::close(fd); for (int fd : fd_dir_) if (fd >= 0) ::close(fd); }
     MoeTierStore(const MoeTierStore&) = delete;
@@ -342,6 +356,7 @@ public:
         const int half_slots = ring_slots_ / 2;
         std::vector<MoePreadPool::Job> jobs;
         int used = 0, admitted = 0;
+        bool host_mutated = false;
         std::vector<uint8_t*> base(n, nullptr);
         try {
             for (int i = 0; i < n; ++i) {
@@ -351,9 +366,10 @@ public:
                 if (admit_to_t2 != nullptr && admit_to_t2[i] != 0) {
                     const int fs = host_.take_free();
                     if (fs >= 0) {
+                        add_jobs(jobs, layer, experts[i], slot_base(fs));
                         host_.assign(fs, key);
+                        host_mutated = true;
                         base[i] = slot_base(fs);
-                        add_jobs(jobs, layer, experts[i], base[i]);
                         ++admitted;
                         continue;
                     }
@@ -364,7 +380,7 @@ public:
             }
             timed_run(jobs, pre_, (size_t)(used + admitted));
         } catch (...) {
-            if (admitted > 0) { host_.reset(); epoch_ = 0; }
+            if (host_mutated) { host_.reset(); epoch_ = 0; }
             throw;
         }
         for (int i = 0; i < n; ++i) fill_out(layer, experts[i], base[i], out + (size_t)i * T);

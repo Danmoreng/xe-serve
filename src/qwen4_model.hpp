@@ -14,6 +14,7 @@
 #include "qwen4_vision.hpp"
 #include "safetensors.hpp"
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -767,7 +768,8 @@ public:
     bool can_layer_major_prefill() const;
     int forward_prefill_layer_major(const int* tok_ids, int pos0, int n_tokens, int chunk_size,
                                     int* out_next_token, bool compute_lm_head, float* dump_last_logits,
-                                    bool compute_topk = false);
+                                    bool compute_topk = false,
+                                    const std::function<bool()>& should_abort = nullptr);
 
     // Commit n_commit accepted tokens (1 <= n_commit <= M_verify) onto GDN S_state, GDN conv_ring, PLE ring, and token_history_!
     // defer (XE_ASYNC_COMMIT): a commit that replays its graph is left in flight; the next sync of the replay
@@ -821,6 +823,7 @@ private:
     void moe_cache_route(const Q4LayerWeights& lw, int M);
     void moe_cache_wait_loads();
     void moe_cache_rollback_on_error() noexcept;
+    void recover_step_on_error(bool sync_replay_queue = false) noexcept;
     void moe_cache_begin_forward(const Q4LayerWeights& lw, int M);
     void moe_cache_issue_loads(MoeClass& mc, const std::vector<MoeLoad>& loads, bool via_bcs, bool prefill, ze_event_handle_t signal,
                                const uint8_t* const* src_tbl = nullptr);
@@ -930,7 +933,8 @@ public:
                        float* dump_last_logits = nullptr, bool is_verify = false,
                        bool compute_topk = true);
     bool can_layer_major_prefill() const { return false; }
-    int forward_prefill_layer_major(const int*, int, int, int, int*, bool, float*, bool = false) { return 0; }
+    int forward_prefill_layer_major(const int*, int, int, int, int*, bool, float*, bool = false,
+                                    const std::function<bool()>& = nullptr) { return 0; }
     // defer: every rank whose commit replays its graph leaves it in flight. Rank 0's completes under the
     // drafter's next queue sync; each rank waits for its own before its host stage is rewritten (next forward).
     void commit_verify(const int* tok_ids, int pos0, int n_commit, bool defer = false);

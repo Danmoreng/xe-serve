@@ -6,12 +6,56 @@
 #include <cassert>
 #include <fstream>
 #include <map>
+#include <new>
 #include <random>
 #include <set>
 
 using namespace xe2;
 
 #define CHECK(c) do { if (!(c)) { std::fprintf(stderr, "CHECK failed %s:%d: %s\n", __FILE__, __LINE__, #c); std::exit(1); } } while (0)
+
+static size_t g_fail_alloc_size = 0;
+static int g_fail_alloc_skip = 0;
+static size_t g_alloc_log[64];
+static size_t g_alloc_log_count = 0;
+
+void* operator new(std::size_t n) {
+    if (g_fail_alloc_size != 0) {
+        if (g_alloc_log_count < sizeof(g_alloc_log) / sizeof(g_alloc_log[0])) g_alloc_log[g_alloc_log_count] = n;
+        ++g_alloc_log_count;
+    }
+    if (n == g_fail_alloc_size) {
+        if (g_fail_alloc_skip > 0) {
+            --g_fail_alloc_skip;
+        } else {
+            throw std::bad_alloc();
+        }
+    }
+    void* p = std::malloc(n == 0 ? 1 : n);
+    if (p == nullptr) throw std::bad_alloc();
+    return p;
+}
+
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+void operator delete(void* p) noexcept { std::free(p); }
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+
+struct AllocFailScope {
+    explicit AllocFailScope(size_t n, int skip = 0) {
+        g_fail_alloc_size = n;
+        g_fail_alloc_skip = skip;
+        g_alloc_log_count = 0;
+    }
+    ~AllocFailScope() {
+        g_fail_alloc_size = 0;
+        g_fail_alloc_skip = 0;
+    }
+};
 
 static bool throws(const std::function<void()>& f) { try { f(); } catch (const std::exception&) { return true; } return false; }
 
@@ -322,6 +366,81 @@ static void test_prefill_warm_fill(const std::string& dir) {
     std::puts("prefill warm-fill: cold admissions hit later, full tiers use the ring without eviction, faults reset totally");
 }
 
+
+static void test_bad_alloc_partial_admission_rollback(const std::string& dir) {
+    const size_t job_bytes = sizeof(MoePreadPool::Job);
+
+    // A: the first warm admission fails inside add_jobs, before host_.assign mutates tier 2.
+    {
+        Shard sh = make_shard(dir, 2, 8, {4096, 8192}, 777, true);
+        MoeTierStore st(8, sh.cold, {sh.path}, 4, 4, heap_alloc, nullptr, 2, "buffered");
+        const int e = 5;
+        const int ex[1] = {e};
+        const uint8_t admit[1] = {1};
+        std::vector<const uint8_t*> out((size_t)sh.T);
+        bool bad_alloc = false;
+        {
+            AllocFailScope fail(job_bytes);
+            try {
+                st.resolve_prefill(1, ex, 1, 0, out.data(), admit);
+            } catch (const std::bad_alloc&) {
+                bad_alloc = true;
+            }
+        }
+        CHECK(bad_alloc);
+        CHECK(st.host().resident() == 0);
+        CHECK(st.host().lookup(8 + e) == -1);
+        st.host().check_invariants();
+
+        st.resolve_decode(1, ex, 1, out.data());
+        CHECK(st.stats_decode().t2_hits == 0);
+        CHECK(st.stats_decode().t3_reads == 1);
+        check_expert(sh, 1, e, out.data());
+        st.host().check_invariants();
+        std::remove(sh.path.c_str());
+    }
+
+    // B: the second warm admission throws during the jobs-vector reallocation after expert 3 was assigned.
+    {
+        Shard sh = make_shard(dir, 2, 8, {4096, 8192}, 777, true);
+        MoeTierStore st(8, sh.cold, {sh.path}, 4, 4, heap_alloc, nullptr, 2, "buffered");
+        const int ex[2] = {3, 4};
+        const uint8_t admit[2] = {1, 1};
+        std::vector<const uint8_t*> out((size_t)2 * sh.T);
+        bool bad_alloc = false;
+        {
+            AllocFailScope fail(4 * job_bytes);
+            try {
+                st.resolve_prefill(1, ex, 2, 0, out.data(), admit);
+            } catch (const std::bad_alloc&) {
+                bad_alloc = true;
+            }
+        }
+        CHECK(bad_alloc);
+        size_t job_sizes[8], n_job_allocs = 0;
+        for (size_t i = 0; i < std::min(g_alloc_log_count, sizeof(g_alloc_log) / sizeof(g_alloc_log[0])); ++i) {
+            if (g_alloc_log[i] >= job_bytes && g_alloc_log[i] % job_bytes == 0 && n_job_allocs < 8)
+                job_sizes[n_job_allocs++] = g_alloc_log[i];
+        }
+        CHECK(n_job_allocs == 3);
+        CHECK(job_sizes[0] == job_bytes);
+        CHECK(job_sizes[1] == 2 * job_bytes);
+        CHECK(job_sizes[2] == 4 * job_bytes);   // expert 3's two jobs were appended before this throw
+        CHECK(st.host().resident() == 0);
+        CHECK(st.host().lookup(8 + 3) == -1);
+        CHECK(st.host().lookup(8 + 4) == -1);
+        st.host().check_invariants();
+
+        st.resolve_decode(1, ex, 2, out.data());
+        CHECK(st.stats_decode().t2_hits == 0);
+        CHECK(st.stats_decode().t3_reads == 2);
+        for (int i = 0; i < 2; ++i) check_expert(sh, 1, ex[i], &out[(size_t)i * sh.T]);
+        st.host().check_invariants();
+        std::remove(sh.path.c_str());
+    }
+    std::puts("bad_alloc warm-admission rollback: first and second admission faults reset tier 2 totally");
+}
+
 int main() {
     const char* d = std::getenv("XE_TIER_TEST_DIR");
     const std::string dir = d && *d ? d : ".";
@@ -336,6 +455,7 @@ int main() {
     test_probe_and_failures(dir);
     test_fault_injection_rollback(dir);
     test_prefill_warm_fill(dir);
+    test_bad_alloc_partial_admission_rollback(dir);
     std::puts("MOE-TIERS-PASS");
     return 0;
 }

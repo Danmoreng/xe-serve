@@ -3571,6 +3571,7 @@ const uint8_t* const* Qwen4Engine::moe_tier_sources(const MoeClass& mc, const st
 }
 
 void Qwen4Engine::moe_cache_rollback_on_error() noexcept {
+    l0_.active_cl_ = l0_.cmdlist_;
     try { l0_.sync(); } catch (...) {}
     try { if (l0_.has_copy_engine()) l0_.sync_bcs(); } catch (...) {}
     for (auto& mc : moe_classes_) {
@@ -3584,6 +3585,25 @@ void Qwen4Engine::moe_cache_rollback_on_error() noexcept {
             l0_.sync();
         }
     } catch (...) {}
+}
+
+void Qwen4Engine::recover_step_on_error(bool sync_replay_queue) noexcept {
+    l0_.active_cl_ = l0_.cmdlist_;
+    if (sync_replay_queue) {
+        try { l0_.sync_queue(); } catch (...) {}
+    }
+    if (moe_slots_ > 0) {
+        moe_cache_rollback_on_error();
+    } else {
+        try { l0_.sync(); } catch (...) {}
+        try {
+            if (d_router_cnt_) {
+                l0_.memset_zero(d_router_cnt_, 64);
+                l0_.sync();
+            }
+        } catch (...) {}
+    }
+    imm_dirty_ = false;
 }
 
 void Qwen4Engine::moe_cache_wait_loads() {
@@ -3850,7 +3870,7 @@ bool Qwen4Engine::can_layer_major_prefill() const {
 
 int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n_tokens, int chunk_size,
                                              int* out_next_token, bool compute_lm_head, float* dump_last_logits,
-                                             bool compute_topk) {
+                                             bool compute_topk, const std::function<bool()>& should_abort) {
     if (!can_layer_major_prefill() || tok_ids == nullptr || n_tokens <= 0) return 0;
     if (pos0 < 0 || pos0 + n_tokens > max_seq_) throw std::runtime_error("Position exceeds max_seq");
     if (chunk_size <= max_decode_batch_ || chunk_size > max_batch_) return 0;
@@ -3914,8 +3934,23 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
         }
         void* alloc(size_t bytes) {
             void* p = l0.alloc_device(bytes, 64);
-            ptrs.push_back({p, bytes});
+            try { ptrs.push_back({p, bytes}); } catch (...) {
+                try { l0.free_device(p, bytes); } catch (...) {}
+                throw;
+            }
             return p;
+        }
+    };
+
+    struct DmaDrainGuard {
+        L0Runtime& l0;
+        bool armed = true;
+        explicit DmaDrainGuard(L0Runtime& r) : l0(r) {}
+        void disarm() noexcept { armed = false; }
+        ~DmaDrainGuard() {
+            if (!armed) return;
+            try { l0.sync(); } catch (...) {}
+            try { if (l0.has_copy_engine()) l0.sync_bcs(); } catch (...) {}
         }
     };
 
@@ -3925,6 +3960,7 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
     int chunk_pos = 0;
     done = 0;
     while (chunk_pos < n_cand) {
+        if (should_abort && should_abort()) break;
         const int sc = std::min(max_sc, n_cand - chunk_pos);
         if (sc < 2) break;
         std::vector<int> c_off((size_t)sc), c_len((size_t)sc);
@@ -3977,8 +4013,12 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
         try {
             std::vector<int> pos_vec((size_t)P_sc);
             for (int i = 0; i < P_sc; ++i) pos_vec[(size_t)i] = pos0 + sc_tok0 + i;
-            l0_.h2d(d_lm_positions_, pos_vec.data(), pos_bytes);
-            l0_.sync();
+            {
+                DmaDrainGuard dma_guard(l0_);
+                l0_.h2d(d_lm_positions_, pos_vec.data(), pos_bytes);
+                l0_.sync();
+                dma_guard.disarm();
+            }
 
             std::vector<std::vector<uint16_t>> h_lm_ple_in((size_t)sc);
             for (int c = 0; c < sc; ++c) {
@@ -4111,6 +4151,12 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
             };
 
             for (int l = 0; l < cfg_.num_layers; ++l) {
+                if (l > 0 && should_abort && should_abort()) {
+                    l0_.sync();
+                    if (l0_.has_copy_engine()) l0_.sync_bcs();
+                    imm_dirty_ = false;
+                    return done;
+                }
                 const auto& lw = layers_[(size_t)l];
                 const int I = lw.sh_down.K;
                 for (int c = 0; c < sc; ++c) run_chunk_layer(lw, l, c);
@@ -4122,9 +4168,13 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                 auto& mc = moe_classes_[(size_t)lw.moe_cache_idx];
                 moe_cache_begin_forward(lw, P_sc);
                 std::vector<int> all_topk((size_t)P_sc * top_k);
-                l0_.d2h(all_topk.data(), d_lm_topk_ids_, ids_bytes);
-                l0_.sync();
-                if (l0_.has_copy_engine()) l0_.sync_bcs();
+                {
+                    DmaDrainGuard dma_guard(l0_);
+                    l0_.d2h(all_topk.data(), d_lm_topk_ids_, ids_bytes);
+                    l0_.sync();
+                    if (l0_.has_copy_engine()) l0_.sync_bcs();
+                    dma_guard.disarm();
+                }
 
                 std::vector<int> cnt_tot((size_t)E, 0);
                 std::vector<std::vector<int>> cnt_c((size_t)sc, std::vector<int>((size_t)E, 0));
@@ -4250,10 +4300,14 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
 
                     const size_t tiles_bytes = tiles_all.size() * sizeof(int);
                     if (tiles_bytes > tiles_cap) throw std::runtime_error("Fail-closed: layer-major MoE tile metadata exceeds its allocation");
-                    l0_.h2d(d_lm_perm_, perm_all.data(), ids_bytes);
-                    l0_.h2d(d_lm_tiles_, tiles_all.data(), tiles_bytes);
-                    l0_.h2d(d_lm_nt_, nt_all.data(), nt_bytes);
-                    l0_.sync();
+                    {
+                        DmaDrainGuard dma_guard(l0_);
+                        l0_.h2d(d_lm_perm_, perm_all.data(), ids_bytes);
+                        l0_.h2d(d_lm_tiles_, tiles_all.data(), tiles_bytes);
+                        l0_.h2d(d_lm_nt_, nt_all.data(), nt_bytes);
+                        l0_.sync();
+                        dma_guard.disarm();
+                    }
 
                     const bool via_bcs = l0_.has_copy_engine();
                     if (via_bcs) {
@@ -4363,13 +4417,7 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
             topk_ready_ = run_lm && compute_topk;
             if (run_lm && out_next_token) *out_next_token = h_out_tok_[0];
         } catch (...) {
-            try { l0_.sync(); } catch (...) {}
-            try {
-                if (d_router_cnt_) {
-                    l0_.memset_zero(d_router_cnt_, 64);
-                    l0_.sync();
-                }
-            } catch (...) {}
+            recover_step_on_error(false);
             throw;
         }
 
@@ -5036,29 +5084,39 @@ void Qwen4Engine::forward_batch(const int* tok_ids, const int* positions, int M,
     const bool topk = compute_topk || tp_size_ > 1;
 
     if (use_graph_replay_ && !mrope_step_active_ && !l0_.ts_enabled_ && active_slot_ >= 0 && active_slot_ < 8 && compute_lm_head && M == 1 && !is_verify) {
-        if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
-        l0_.execute_recorded(get_or_record_m1_graph(bucket, topk));
-        topk_ready_ = topk;
-        if (out_next_tokens) out_next_tokens[0] = h_out_tok_[0];
-        if (dump_last_logits != nullptr) {
-            l0_.d2h(dump_last_logits, d_logits_, (size_t)cfg_.vocab_size * sizeof(float));
-            l0_.sync();
+        try {
+            if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
+            l0_.execute_recorded(get_or_record_m1_graph(bucket, topk));
+            topk_ready_ = topk;
+            if (out_next_tokens) out_next_tokens[0] = h_out_tok_[0];
+            if (dump_last_logits != nullptr) {
+                l0_.d2h(dump_last_logits, d_logits_, (size_t)cfg_.vocab_size * sizeof(float));
+                l0_.sync();
+            }
+            return;
+        } catch (...) {
+            recover_step_on_error(true);
+            throw;
         }
-        return;
     }
     if (use_graph_replay_ && !mrope_step_active_ && !l0_.ts_enabled_ && active_slot_ >= 0 && active_slot_ < 8 && compute_lm_head && is_verify && M >= 1 && M <= max_decode_batch_) {
-        if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
-        l0_.execute_recorded(get_or_record_verify_graph(M, bucket, topk));
-        topk_ready_ = topk;
-        if (out_next_tokens) {
-            for (int i = 0; i < M; ++i) out_next_tokens[i] = h_out_tok_[i];
+        try {
+            if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
+            l0_.execute_recorded(get_or_record_verify_graph(M, bucket, topk));
+            topk_ready_ = topk;
+            if (out_next_tokens) {
+                for (int i = 0; i < M; ++i) out_next_tokens[i] = h_out_tok_[i];
+            }
+            if (dump_last_logits != nullptr) {
+                void* last_lg = static_cast<float*>(d_logits_) + (size_t)(M - 1) * cfg_.vocab_size;
+                l0_.d2h(dump_last_logits, last_lg, (size_t)cfg_.vocab_size * sizeof(float));
+                l0_.sync();
+            }
+            return;
+        } catch (...) {
+            recover_step_on_error(true);
+            throw;
         }
-        if (dump_last_logits != nullptr) {
-            void* last_lg = static_cast<float*>(d_logits_) + (size_t)(M - 1) * cfg_.vocab_size;
-            l0_.d2h(dump_last_logits, last_lg, (size_t)cfg_.vocab_size * sizeof(float));
-            l0_.sync();
-        }
-        return;
     }
 
     auto t_ts0 = std::chrono::steady_clock::now();
@@ -5072,13 +5130,7 @@ void Qwen4Engine::forward_batch(const int* tok_ids, const int* positions, int M,
         }
         l0_.sync();
     } catch (...) {
-        try { l0_.sync(); } catch (...) {}
-        try {
-            if (d_router_cnt_) {
-                l0_.memset_zero(d_router_cnt_, 64);
-                l0_.sync();
-            }
-        } catch (...) {}
+        recover_step_on_error(false);
         throw;
     }
     if (l0_.ts_enabled_) {
@@ -5264,21 +5316,36 @@ void Qwen4Engine::mtp_forward(const int* tok_ids, const int* positions, int M, b
     }
     int bucket = depth_bucket(h_pos_stage_[M - 1]);
     if (use_graph_replay_ && !mrope_step_active_ && !from_target_h && M == 1 && compute_lm_head) {
-        if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
-        l0_.execute_recorded(get_or_record_mtp1_graph(bucket));
-        topk_ready_ = true;
-        if (out_next_tok) *out_next_tok = h_out_tok_[0];
-        return;
+        try {
+            if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
+            l0_.execute_recorded(get_or_record_mtp1_graph(bucket));
+            topk_ready_ = true;
+            if (out_next_tok) *out_next_tok = h_out_tok_[0];
+            return;
+        } catch (...) {
+            recover_step_on_error(true);
+            throw;
+        }
     }
     if (use_graph_replay_ && !mrope_step_active_ && from_target_h && M >= 1 && M <= max_decode_batch_ && compute_lm_head) {
-        if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
-        l0_.execute_recorded(get_or_record_mtp0_graph(M, bucket));
-        topk_ready_ = true;
-        if (out_next_tok) *out_next_tok = h_out_tok_[0];
-        return;
+        try {
+            if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
+            l0_.execute_recorded(get_or_record_mtp0_graph(M, bucket));
+            topk_ready_ = true;
+            if (out_next_tok) *out_next_tok = h_out_tok_[0];
+            return;
+        } catch (...) {
+            recover_step_on_error(true);
+            throw;
+        }
     }
-    enqueue_mtp_body(M, bucket, from_target_h, compute_lm_head, compute_topk);
-    l0_.sync();
+    try {
+        enqueue_mtp_body(M, bucket, from_target_h, compute_lm_head, compute_topk);
+        l0_.sync();
+    } catch (...) {
+        recover_step_on_error(false);
+        throw;
+    }
     imm_dirty_ = false;
     topk_ready_ = (compute_lm_head && compute_topk);
     if (compute_lm_head && out_next_tok) *out_next_tok = h_out_tok_[0];
@@ -5418,6 +5485,7 @@ void Qwen4Engine::copy_host_stage_from(const Qwen4Engine& src, int M) {
 }
 
 void Qwen4Engine::prepare_forward_batch_cl(int M, int bucket, bool compute_lm_head, bool is_verify) {
+    try {
     pending_cl_ = nullptr;
     last_used_recorded_ = false;
     if (use_graph_replay_ && !mrope_step_active_ && !l0_.ts_enabled_ && active_slot_ >= 0 && active_slot_ < 8 && compute_lm_head && !is_verify && M == 1) {
@@ -5463,12 +5531,33 @@ void Qwen4Engine::prepare_forward_batch_cl(int M, int bucket, bool compute_lm_he
     }
     enqueue_step_body(M, bucket, compute_lm_head, is_verify, /*compute_topk=*/true);
     imm_dirty_ = true;
+    } catch (...) {
+        if (transient_cl_) {
+            try { l0_.sync_queue(); } catch (...) {}
+            try { l0_.destroy_recorded(transient_cl_); } catch (...) {}
+            transient_cl_ = nullptr;
+        }
+        pending_cl_ = nullptr;
+        recover_step_on_error(last_used_recorded_);
+        throw;
+    }
 }
 
 void Qwen4Engine::submit_prepared_forward_cl() {
+    try {
     if (pending_cl_ != nullptr) {
         l0_.submit_recorded(pending_cl_);
         pending_cl_ = nullptr;
+    }
+    } catch (...) {
+        if (transient_cl_) {
+            try { l0_.sync_queue(); } catch (...) {}
+            try { l0_.destroy_recorded(transient_cl_); } catch (...) {}
+            transient_cl_ = nullptr;
+        }
+        pending_cl_ = nullptr;
+        recover_step_on_error(last_used_recorded_);
+        throw;
     }
 }
 
@@ -5479,6 +5568,7 @@ void Qwen4Engine::submit_forward_batch_async(int M, int bucket, bool compute_lm_
 
 void Qwen4Engine::finish_forward_batch_sync(int M, bool compute_lm_head, bool is_verify,
                                             int* out_next_tokens, float* dump_last_logits) {
+    try {
     if (transient_cl_ != nullptr) {
         l0_.sync_queue();
         l0_.destroy_recorded(transient_cl_);
@@ -5499,6 +5589,16 @@ void Qwen4Engine::finish_forward_batch_sync(int M, bool compute_lm_head, bool is
     if (compute_lm_head && out_next_tokens != nullptr && tp_size_ == 1) {
         int lm_M = is_verify ? M : 1;
         for (int i = 0; i < lm_M; ++i) out_next_tokens[i] = h_out_tok_[i];
+    }
+    } catch (...) {
+        if (transient_cl_) {
+            try { l0_.sync_queue(); } catch (...) {}
+            try { l0_.destroy_recorded(transient_cl_); } catch (...) {}
+            transient_cl_ = nullptr;
+        }
+        pending_cl_ = nullptr;
+        recover_step_on_error(last_used_recorded_);
+        throw;
     }
 }
 

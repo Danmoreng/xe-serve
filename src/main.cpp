@@ -2403,9 +2403,11 @@ static int run_qwen4_session(EngineT& engine,
             const int lm_done = engine.forward_prefill_layer_major(&prompt[pos], pos, n_prompt - pos, prefill_chunk,
                                                                    &lm_out_tok, /*compute_lm_head=*/true,
                                                                    want_full_logits ? logits_host.data() : nullptr,
-                                                                   /*compute_topk=*/use_gpu_topk);
+                                                                   /*compute_topk=*/use_gpu_topk,
+                                                                   io.abort_probe);
+            if (lm_done > 0) pos += lm_done;
+            if (prefill_aborted(io, pos, n_prompt, t_pre0, cached_tokens)) return 0;
             if (lm_done > 0) {
-                pos += lm_done;
                 if (pos < n_prompt) continue;
                 if (!dump_logits_path.empty()) {
                     std::ofstream ofs(dump_logits_path, std::ios::binary);
