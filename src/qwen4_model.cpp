@@ -3723,9 +3723,20 @@ void Qwen4Engine::moe_cache_rollback_on_error() noexcept {
 
 void Qwen4Engine::recover_step_on_error(bool sync_replay_queue) noexcept {
     l0_.active_cl_ = l0_.cmdlist_;
-    if (sync_replay_queue) {
-        try { l0_.sync_queue(); } catch (...) { fatal_dma_fault_ = true; }
+    bool queue_drained = true;
+    if (sync_replay_queue || transient_cl_ != nullptr) {
+        try { l0_.sync_queue(); } catch (...) { fatal_dma_fault_ = true; queue_drained = false; }
     }
+    if (transient_cl_ != nullptr) {
+        if (queue_drained) {
+            try { l0_.destroy_recorded(transient_cl_); } catch (...) { fatal_dma_fault_ = true; }
+        } else {
+            // Queue drain unconfirmed: retain transient command list rather than destroying in-flight GPU state.
+            fatal_dma_fault_ = true;
+        }
+        transient_cl_ = nullptr;
+    }
+    pending_cl_ = nullptr;
     if (moe_slots_ > 0) {
         moe_cache_rollback_on_error();
     } else {
@@ -3740,7 +3751,12 @@ void Qwen4Engine::recover_step_on_error(bool sync_replay_queue) noexcept {
             } catch (...) { fatal_dma_fault_ = true; }
         }
     }
+    if (fatal_dma_fault_ && logits_d2h_stage_) {
+        (void)logits_d2h_stage_.release();
+        logits_d2h_stage_cap_ = 0;
+    }
     imm_dirty_ = false;
+    topk_ready_ = false;
 }
 
 void Qwen4Engine::recover_multi_slot_on_error() noexcept {
@@ -4596,11 +4612,16 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                 launch_hc(final_mixer_, src_hc, nullptr, nullptr, false, d_mixed_, nullptr, 1);
                 enqueue_lm_head(d_mixed_, 1, false, compute_topk);
                 l0_.d2h(h_out_tok_, d_out_tok_, sizeof(int));
-                if (dump_last_logits != nullptr) l0_.d2h(dump_last_logits, d_logits_, (size_t)cfg_.vocab_size * sizeof(float));
+                if (dump_last_logits != nullptr) {
+                    l0_.d2h(ensure_logits_d2h_stage((size_t)cfg_.vocab_size), d_logits_, (size_t)cfg_.vocab_size * sizeof(float));
+                }
             }
             l0_.sync();
             imm_dirty_ = false;
             topk_ready_ = run_lm && compute_topk;
+            if (run_lm && dump_last_logits != nullptr) {
+                std::memcpy(dump_last_logits, logits_d2h_stage_.get(), (size_t)cfg_.vocab_size * sizeof(float));
+            }
             if (run_lm && out_next_token) *out_next_token = h_out_tok_[0];
         } catch (...) {
             recover_step_on_error(false);
@@ -5278,8 +5299,9 @@ void Qwen4Engine::forward_batch(const int* tok_ids, const int* positions, int M,
             topk_ready_ = topk;
             if (out_next_tokens) out_next_tokens[0] = h_out_tok_[0];
             if (dump_last_logits != nullptr) {
-                l0_.d2h(dump_last_logits, d_logits_, (size_t)cfg_.vocab_size * sizeof(float));
+                l0_.d2h(ensure_logits_d2h_stage((size_t)cfg_.vocab_size), d_logits_, (size_t)cfg_.vocab_size * sizeof(float));
                 l0_.sync();
+                std::memcpy(dump_last_logits, logits_d2h_stage_.get(), (size_t)cfg_.vocab_size * sizeof(float));
             }
             return;
         } catch (...) {
@@ -5297,8 +5319,9 @@ void Qwen4Engine::forward_batch(const int* tok_ids, const int* positions, int M,
             }
             if (dump_last_logits != nullptr) {
                 void* last_lg = static_cast<float*>(d_logits_) + (size_t)(M - 1) * cfg_.vocab_size;
-                l0_.d2h(dump_last_logits, last_lg, (size_t)cfg_.vocab_size * sizeof(float));
+                l0_.d2h(ensure_logits_d2h_stage((size_t)cfg_.vocab_size), last_lg, (size_t)cfg_.vocab_size * sizeof(float));
                 l0_.sync();
+                std::memcpy(dump_last_logits, logits_d2h_stage_.get(), (size_t)cfg_.vocab_size * sizeof(float));
             }
             return;
         } catch (...) {
@@ -5314,9 +5337,12 @@ void Qwen4Engine::forward_batch(const int* tok_ids, const int* positions, int M,
         if (compute_lm_head && dump_last_logits != nullptr) {
             int lm_M = is_verify ? M : 1;
             void* last_lg = static_cast<float*>(d_logits_) + (size_t)(lm_M - 1) * cfg_.vocab_size;
-            l0_.d2h(dump_last_logits, last_lg, (size_t)cfg_.vocab_size * sizeof(float));
+            l0_.d2h(ensure_logits_d2h_stage((size_t)cfg_.vocab_size), last_lg, (size_t)cfg_.vocab_size * sizeof(float));
         }
         l0_.sync();
+        if (compute_lm_head && dump_last_logits != nullptr) {
+            std::memcpy(dump_last_logits, logits_d2h_stage_.get(), (size_t)cfg_.vocab_size * sizeof(float));
+        }
     } catch (...) {
         recover_step_on_error(false);
         throw;
@@ -5777,21 +5803,16 @@ void Qwen4Engine::finish_forward_batch_sync(int M, bool compute_lm_head, bool is
     if (compute_lm_head && dump_last_logits != nullptr) {
         int lm_M = is_verify ? M : 1;
         void* last_lg = static_cast<float*>(d_logits_) + (size_t)(lm_M - 1) * vocab_local_;
-        l0_.d2h(dump_last_logits + vocab_start_, last_lg, (size_t)vocab_local_ * sizeof(float));
+        l0_.d2h(ensure_logits_d2h_stage((size_t)vocab_local_), last_lg, (size_t)vocab_local_ * sizeof(float));
         l0_.sync();
+        std::memcpy(dump_last_logits + vocab_start_, logits_d2h_stage_.get(), (size_t)vocab_local_ * sizeof(float));
     }
     if (compute_lm_head && out_next_tokens != nullptr && tp_size_ == 1) {
         int lm_M = is_verify ? M : 1;
         for (int i = 0; i < lm_M; ++i) out_next_tokens[i] = h_out_tok_[i];
     }
     } catch (...) {
-        if (transient_cl_) {
-            try { l0_.sync_queue(); } catch (...) {}
-            try { l0_.destroy_recorded(transient_cl_); } catch (...) {}
-            transient_cl_ = nullptr;
-        }
-        pending_cl_ = nullptr;
-        recover_step_on_error(last_used_recorded_);
+        recover_step_on_error(last_used_recorded_ || transient_cl_ != nullptr);
         throw;
     }
 }
@@ -6046,19 +6067,26 @@ void Qwen4TPGroup::forward_batch(const int* tok_ids, const int* positions, int M
     int pos_max = positions[M - 1];
     int bucket  = ranks_[0]->depth_bucket(pos_max);
 
-    // 2. Phase 1: record/prepare CLs on ALL ranks BEFORE submitting any rank (P1-2: zero barrier spin during recording!)
-    for (int r = 0; r < tp_size_; ++r) {
-        ranks_[r]->prepare_forward_batch_cl(M, bucket, compute_lm_head, is_verify);
+    try {
+        // 2. Phase 1: record/prepare CLs on ALL ranks BEFORE submitting any rank (P1-2: zero barrier spin during recording!)
+        for (int r = 0; r < tp_size_; ++r) {
+            ranks_[r]->prepare_forward_batch_cl(M, bucket, compute_lm_head, is_verify);
+        }
+        // Phase 2: submit ALL ranks back-to-back asynchronously!
+        for (int r = 0; r < tp_size_; ++r) {
+            ranks_[r]->submit_prepared_forward_cl();
+        }
+        // 3. Synchronize all ranks and fail-closed on any TP barrier timeout (P0-2)
+        for (int r = 0; r < tp_size_; ++r) {
+            ranks_[r]->finish_forward_batch_sync(M, compute_lm_head, is_verify, nullptr, dump_last_logits);
+        }
+        check_tp_errors();
+    } catch (...) {
+        for (int r = 0; r < tp_size_; ++r) {
+            ranks_[r]->recover_step_on_error(true);
+        }
+        throw;
     }
-    // Phase 2: submit ALL ranks back-to-back asynchronously!
-    for (int r = 0; r < tp_size_; ++r) {
-        ranks_[r]->submit_prepared_forward_cl();
-    }
-    // 3. Synchronize all ranks and fail-closed on any TP barrier timeout (P0-2)
-    for (int r = 0; r < tp_size_; ++r) {
-        ranks_[r]->finish_forward_batch_sync(M, compute_lm_head, is_verify, nullptr, dump_last_logits);
-    }
-    check_tp_errors();
     if (!compute_lm_head) return;
 
     // 4. Merge N x 64 local top-K logits on host -> exact global top-64 AND exact global argmax!

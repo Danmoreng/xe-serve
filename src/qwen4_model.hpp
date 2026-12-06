@@ -659,6 +659,15 @@ public:
     ze_command_list_handle_t graph_mtp0_[9][6] = {};
     bool imm_dirty_ = false;
     bool fatal_dma_fault_ = false;
+    std::unique_ptr<float[]> logits_d2h_stage_;
+    size_t logits_d2h_stage_cap_ = 0;
+    float* ensure_logits_d2h_stage(size_t n) {
+        if (n > logits_d2h_stage_cap_) {
+            logits_d2h_stage_ = std::make_unique<float[]>(n);
+            logits_d2h_stage_cap_ = n;
+        }
+        return logits_d2h_stage_.get();
+    }
 
     // GPU LRU routed-expert cache. moe_slots_ == 0: every expert is resident (stock graph replay stays on).
     // moe_slots_ == K < num_experts: each layer keeps K expert slots on the GPU, the full set lives in pinned
