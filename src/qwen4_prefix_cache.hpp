@@ -1,4 +1,6 @@
 #pragma once
+#include "sha256.hpp"
+
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -12,6 +14,34 @@
 #include <vector>
 
 namespace xe2 {
+
+struct Qwen4ImageKey {
+    Sha256Digest digest{};
+    int prompt_pos = 0;
+    int num_tokens = 0;
+    int grid_h = 0;
+    int grid_w = 0;
+
+    bool operator==(const Qwen4ImageKey&) const = default;
+};
+
+inline std::span<const Qwen4ImageKey> q4_prefix_images(std::span<const Qwen4ImageKey> images, int len) {
+    const auto end = std::ranges::lower_bound(images, len, {}, &Qwen4ImageKey::prompt_pos);
+    return images.first(static_cast<size_t>(end - images.begin()));
+}
+
+inline bool q4_image_prefix_boundary(std::span<const Qwen4ImageKey> images, int len, bool with_mtp) {
+    const auto prefix = q4_prefix_images(images, len);
+    if (!prefix.empty() && prefix.back().num_tokens > len - prefix.back().prompt_pos) return false;
+    // MTP can consume the next token's embedding while prefilling the last token of a snapshot.
+    return !with_mtp || prefix.size() == images.size() || images[prefix.size()].prompt_pos != len;
+}
+
+inline bool q4_match_prefix_images(std::span<const Qwen4ImageKey> stored,
+                                    std::span<const Qwen4ImageKey> requested, int len, bool with_mtp) {
+    return q4_image_prefix_boundary(requested, len, with_mtp) &&
+           std::ranges::equal(stored, q4_prefix_images(requested, len));
+}
 
 // Complete per-rank hybrid state snapshot for Qwen4-35B-A3B at exact prefix length `len` (tokens [0..len-1]).
 // Covers every mutable GPU buffer read by subsequent forward_batch / mtp_forward calls:
@@ -49,6 +79,7 @@ struct Q4RankSnapshot {
 
 struct Q4PrefixEntry {
     std::vector<int32_t> tokens;
+    std::vector<Qwen4ImageKey> images;
     bool has_mtp = false;
     bool has_dflash = false;
     // System-boundary split (Tier2CheckpointPlan) that was in force when this state was computed, 0 when
@@ -62,7 +93,7 @@ struct Q4PrefixEntry {
     size_t total_bytes = 0;
 
     void recompute_bytes() {
-        size_t tot = tokens.size() * sizeof(int32_t);
+        size_t tot = tokens.size() * sizeof(int32_t) + images.size() * sizeof(Qwen4ImageKey);
         for (const auto& r : ranks) tot += r.bytes();
         for (const auto& v : df_k_cache) tot += v.size();
         for (const auto& v : df_v_cache) tot += v.size();
@@ -73,6 +104,7 @@ struct Q4PrefixEntry {
 // Tracks the exact committed token sequence currently resident in a live GPU slot (Tier-1 zero-copy reuse).
 struct Q4LiveSlotState {
     std::vector<int32_t> tokens;
+    std::vector<Qwen4ImageKey> images;
     bool has_mtp = false;
     bool has_dflash = false;
     bool valid = false;
@@ -80,19 +112,22 @@ struct Q4LiveSlotState {
 
     void invalidate() {
         tokens.clear();
+        images.clear();
         has_mtp = false;
         has_dflash = false;
         valid = false;
     }
 
     // Returns exact strict-prefix match length (always < prompt.size() so >= 1 fresh token runs for logits), or 0.
-    int match_strict_prefix(const std::vector<int>& prompt, bool need_mtp, bool need_dflash) const {
+    int match_strict_prefix(const std::vector<int>& prompt, bool need_mtp, bool need_dflash,
+                            std::span<const Qwen4ImageKey> requested = {}) const {
         if (!valid || tokens.empty()) return 0;
         if (need_mtp && !has_mtp) return 0;
         if (need_dflash && !has_dflash) return 0;
         const size_t n = tokens.size();
         if (n >= prompt.size()) return 0;
         if (std::memcmp(tokens.data(), prompt.data(), n * sizeof(int32_t)) != 0) return 0;
+        if (!q4_match_prefix_images(images, requested, static_cast<int>(n), need_mtp)) return 0;
         return (int)n;
     }
 };
@@ -266,12 +301,14 @@ public:
     }
 
     // Exact-key lookup: an entry whose first `len` tokens are `tokens` and whose flags match is stored.
-    bool contains(const std::vector<int32_t>& tokens, int len, bool with_mtp, bool with_dflash) const {
+    bool contains(const std::vector<int32_t>& tokens, int len, bool with_mtp, bool with_dflash,
+                  std::span<const Qwen4ImageKey> requested = {}) const {
         std::lock_guard<std::mutex> lk(mu_);
         if (len <= 0 || (size_t)len > tokens.size()) return false;
         for (const auto& e : entries_) {
             if (e->has_mtp == with_mtp && e->has_dflash == with_dflash && (int)e->tokens.size() == len &&
-                std::memcmp(e->tokens.data(), tokens.data(), (size_t)len * sizeof(int32_t)) == 0) {
+                std::memcmp(e->tokens.data(), tokens.data(), (size_t)len * sizeof(int32_t)) == 0 &&
+                q4_match_prefix_images(e->images, requested, len, with_mtp)) {
                 return true;
             }
         }
@@ -281,7 +318,8 @@ public:
     // Longest stored entry whose tokens are a strict prefix of `prompt` and that `req_split` (the
     // request's Tier2CheckpointPlan::system_len, 0 when none) may restore bit-exactly.
     std::shared_ptr<const Q4PrefixEntry> find_best(const std::vector<int>& prompt,
-                                                   bool need_mtp, bool need_dflash, int req_split = 0) {
+                                                   bool need_mtp, bool need_dflash, int req_split = 0,
+                                                   std::span<const Qwen4ImageKey> requested = {}) {
         if (!enabled_ || max_bytes_ == 0 || prompt.size() < 2) return nullptr;
         std::lock_guard<std::mutex> lk(mu_);
         std::shared_ptr<Q4PrefixEntry> best;
@@ -292,7 +330,8 @@ public:
             const size_t n = e->tokens.size();
             if (n == 0 || n >= prompt.size() || n <= best_len) continue;
             if (!q4_split_compatible((int)n, e->split_len, req_split)) continue;
-            if (std::memcmp(e->tokens.data(), prompt.data(), n * sizeof(int32_t)) == 0) {
+            if (std::memcmp(e->tokens.data(), prompt.data(), n * sizeof(int32_t)) == 0 &&
+                q4_match_prefix_images(e->images, requested, static_cast<int>(n), need_mtp)) {
                 best_len = n;
                 best = e;
             }
@@ -310,11 +349,11 @@ public:
             record_rejected(*entry);
             return false;
         }
-        // Replace existing entry with identical key (tokens, has_mtp, has_dflash)
+        // Distinct image bytes can share all token IDs, including the image placeholders.
         for (size_t i = 0; i < entries_.size(); ++i) {
             const auto& e = entries_[i];
             if (e->has_mtp == entry->has_mtp && e->has_dflash == entry->has_dflash &&
-                e->tokens.size() == entry->tokens.size() &&
+                e->tokens.size() == entry->tokens.size() && e->images == entry->images &&
                 std::memcmp(e->tokens.data(), entry->tokens.data(), e->tokens.size() * sizeof(int32_t)) == 0) {
                 cur_bytes_ -= e->total_bytes;
                 entries_.erase(entries_.begin() + (ptrdiff_t)i);

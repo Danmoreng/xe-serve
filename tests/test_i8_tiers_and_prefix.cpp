@@ -870,6 +870,64 @@ static void test_budget() {
     CHECK(!roomy.should_save(31, 0));
 }
 
+static void test_multimodal_cache() {
+    using namespace xe2;
+    const std::array<uint8_t, 3> abc{'a', 'b', 'c'};
+    CHECK(sha256_hex(sha256_bytes(abc)) ==
+          "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    std::array<uint8_t, 112> data{};
+    for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<uint8_t>(i);
+    Sha256 streamed;
+    streamed.update(std::span(data).first(31));
+    streamed.update(std::span(data).subspan(31, 42));
+    streamed.update(std::span(data).subspan(73));
+    CHECK(sha256_hex(streamed.finish()) ==
+          "09373f127d34e61dbbaa8bc4499c87074f2ddb10e1b465f506d7d70a15011979");
+    const std::array<uint8_t, 3> abd{'a', 'b', 'd'};
+    const Qwen4ImageKey a{sha256_bytes(abc), 3, 4, 4, 4};
+    Qwen4ImageKey b = a;
+    b.digest = sha256_bytes(abd);
+    const std::vector<int32_t> prompt(24, 42);
+    const std::vector<Qwen4ImageKey> image_a{a}, image_b{b};
+    Q4LiveSlotState live;
+    live.tokens.assign(prompt.begin(), prompt.begin() + 16);
+    live.images = image_a;
+    live.valid = true;
+    CHECK(live.match_strict_prefix(prompt, false, false, image_a) == 16);
+    CHECK(live.match_strict_prefix(prompt, false, false, image_b) == 0);
+    CHECK(live.match_strict_prefix(prompt, false, false) == 0);
+
+    Q4PrefixCache cache(true, 4);
+    auto first = fake_entry(prompt, 8, false, false, 0);
+    first->images = image_a;
+    CHECK(cache.put(first));
+    CHECK(cache.find_best(prompt, false, false, 0, image_a) == first);
+    CHECK(!cache.find_best(prompt, false, false, 0, image_b));
+    auto other = fake_entry(prompt, 8, false, false, 0);
+    other->images = image_b;
+    CHECK(cache.put(other));
+    CHECK(cache.size() == 2 && cache.find_best(prompt, false, false, 0, image_a) == first);
+    CHECK(cache.find_best(prompt, false, false, 0, image_b) == other);
+
+    Qwen4ImageKey next = a;
+    next.prompt_pos = 11;
+    const std::vector<Qwen4ImageKey> both{a, next};
+    auto longest = fake_entry(prompt, 16, false, false, 0);
+    longest->images = both;
+    CHECK(cache.put(longest));
+    CHECK(cache.find_best(prompt, false, false, 0, both) == longest);
+    next.digest = b.digest;
+    const std::vector<Qwen4ImageKey> substitution{a, next};
+    CHECK(cache.find_best(prompt, false, false, 0, substitution) == first);
+    CHECK(q4_image_prefix_boundary(both, 11, false));
+    CHECK(!q4_image_prefix_boundary(both, 11, true));
+    CHECK(!q4_image_prefix_boundary(both, 12, false));
+    CHECK(q4_image_prefix_boundary(both, 15, false));
+    CHECK(!q4_match_prefix_images(image_a, both, 12, false));
+    live.invalidate();
+    CHECK(live.images.empty());
+}
+
 int main() {
     SECTION("INT8 tier tags: int8_g128 / int8_had128, VNNI (0,0) and unknown pairs rejected", test_tags);
     SECTION("fail-closed module validation: accept matrix + one reason per contract violation", test_validation);
@@ -882,6 +940,7 @@ int main() {
     SECTION("prefix cache: branching chat turns hit the system snapshot and restore it byte-exact", test_cache_branching);
     SECTION("split compatibility across different system boundaries", test_split_compat);
     SECTION("budget: oversized snapshots refused once, never captured again at that length", test_budget);
+    SECTION("vision prefix cache keys: image identity, substitutions, and span boundaries", test_multimodal_cache);
 
     std::printf("%s: %d checks passed, %d failed\n", g_fail ? "FAILED" : "ALL PASSED", g_pass, g_fail);
     return g_fail ? 1 : 0;
