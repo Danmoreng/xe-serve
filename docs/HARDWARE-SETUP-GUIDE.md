@@ -1,4 +1,4 @@
-# Hardware Setup & Expectations Guide (`xe-serve v0.6.0`)
+# Hardware Setup & Expectations Guide (`xe-serve v0.7.0`)
 
 Quick-start routes, exact launch commands, and honest performance expectations for every Intel Arc Battlemage (`bmg_g21` / `bmg_g31`) card tier and host RAM budget.
 
@@ -13,7 +13,7 @@ Quick-start routes, exact launch commands, and honest performance expectations f
 
 1. **Driver & permissions:** Linux `xe` DRM + Intel Level Zero runtime; user in `render` and `video` groups (`/dev/dri/renderD128` readable).
 2. **Kernel ABI rebuild required (CRITICAL when upgrading from `v0.5.0`):**
-   `v0.6.0` changes kernel ABIs (including `qwen4_moe_reduce_add_shared_bf16`) and adds 5 `--kv-quant int8` kernels plus Wave-5 fast MoE decode kernels. Old `v0.5.0` kernel packs are **ABI-incompatible** and `install.sh` now fails closed rather than mixing them. Build kernels locally with `intel-ocloc` (or install the matching `v0.6.0` kernel pack once published):
+   `v0.7.0` changes kernel ABIs (including `qwen4_moe_reduce_add_shared_bf16`) and adds 5 `--kv-quant int8` kernels plus Wave-5 fast MoE decode kernels. Old `v0.5.0` kernel packs are **ABI-incompatible** and `install.sh` now fails closed rather than mixing them. Build kernels locally with `intel-ocloc` (or install the matching `v0.7.0` kernel pack once published):
    ```bash
    bash kernels/build_all.sh
    cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
@@ -23,7 +23,7 @@ Quick-start routes, exact launch commands, and honest performance expectations f
 
 ---
 
-## 2. Card-by-Card Setup Matrix (`v0.6.0`)
+## 2. Card-by-Card Setup Matrix (`v0.7.0`)
 
 ### A. `1× Intel Arc B570` (`10 GB` VRAM, `bmg_g21`)
 - **Best models:** `Qwen4-35B-A3B-XeBit4.3` (lossless MoE quality via 3-tier streaming), `Gemma-4-26B-A4B`, `Qwen3.8-27B-XeBit3`.
@@ -99,15 +99,43 @@ Quick-start routes, exact launch commands, and honest performance expectations f
 
 ---
 
-## 3. Agent Quick-Reference Flags (`v0.6.0`)
+### G. Running `Qwen3.8-Flash-Next (180B, XeBit3)` Across Every Card Tier
+
+Checkpoint: [`SergiioB/Qwen3.8-Flash-Next-XeBit3`](https://huggingface.co/SergiioB/Qwen3.8-Flash-Next-XeBit3) (`77.03 GiB` total: `53.2 GiB` GPU decoder + `23.8 GiB` NVMe PLE). Always pass `--no-vision` in `v0.7.0`.
+
+- **`2× Intel Arc Pro B70` (`64 GB` VRAM, 100% resident up to full `256K`):**
+  ```bash
+  ./build/xe-serve --model /path/to/Qwen3.8-Flash-Next-XeBit3 \
+    --pp auto --devices all --max-seq 262144 --no-vision --serve
+  ```
+  `[measured B70]`: **`70.89 tok/s`** (`0K`) -> **`61.96`** (`2K`) -> **`60.80`** (`8K`) -> **`60.11`** (`32K`) -> **`57.42`** (`64K`) -> **`53.87`** (`128K`) -> **`44.00 tok/s`** (`256K MAX` BF16 KV, `28.45 / 28.98 GiB`); prefill **`1,476–2,286 tok/s`** (`1,831.6 tok/s` at `256K`). With `--kv-quant int8` at `256K`: `42.97 tok/s`, `26.97 / 27.51 GiB`, **`ndiff = 0 / 64`** vs BF16.
+- **`1× Intel Arc Pro B70` (`32 GB` VRAM, 3-tier `VRAM -> RAM -> NVMe`):**
+  ```bash
+  ./build/xe-serve --model /path/to/Qwen3.8-Flash-Next-XeBit3 \
+    --moe-cache-slots auto --moe-host-gb 28 --max-seq 32768 --no-vision --serve
+  ```
+  `[measured B70]`: **`30.15 tok/s`** (`2K`, `98.1%` hit), **`15.85 tok/s`** (`8K`, `89.3%` hit), **`14.40 tok/s`** (`0K`, `93.3%` hit), all **`ndiff = 0`** vs `2× B70`. Also fits full `max_seq = 262144` (`14.57 tok/s` at `8K` BF16 KV `ndiff = 0`, or `8.79 tok/s` at `32K` INT8 KV).
+- **`1× Arc B570 (10 GB) / B580 (12 GB) / Pro B50 (16 GB)` + `16 GB RAM` PC:**
+  ```bash
+  ./build/xe-serve --model /path/to/Qwen3.8-Flash-Next-XeBit3 \
+    --moe-cache-slots auto --moe-host-gb 4 --max-seq 4096 --no-vision --serve
+  ```
+  `[fit-verified]` via B70 `--vram-cap` (`9.2 / 11.2 / 15.0 GiB` + `4 GiB` RAM): `63.0–86.0%` GPU cache hit, **`ndiff = 0 / 64`** vs `2× B70` resident. Native `bmg_g21` tok/s: **Needs native test** (please submit via the form below!).
+
+---
+
+## 3. Agent Quick-Reference Flags (`v0.7.0`)
 
 | Goal | Exact Flags | Notes |
 |---|---|---|
+| Zero-config multi-GPU topology | `--pp auto --devices all` | Picks minimum resident cards or auto-enables 3-tier offload |
+| Explicit pipeline parallelism | `--pp <N> [--pp-split i,j,...]` | P2P hop (`~9.5 us` `M=1`) with pinned-host fallback |
+| Keep short requests snappy during long prefill | `--decode-steps-per-prefill <N>` | Interleaves decode steps during prefill in `--serve` (PR #32) |
 | Low-VRAM auto MoE cache (`10–16 GB` cards) | `--moe-cache-slots auto` | Global cross-layer LRU default; bit-exact (`ndiff=0`) |
-| Cap host RAM usage (16 GB PCs) | `--moe-host-gb <GiB\|auto>` | Enables Tier-3 `O_DIRECT` zero-bounce NVMe reads |
-| Long context (`64K–128K`) on `10–16 GB` cards | `--kv-quant int8` | `1.969×` KV compression on Qwen4 full-attention layers |
+| Cap host RAM usage (16 GB PCs) | `--moe-host-gb <GiB\|auto>` | Enables Tier-3 NVMe offload (`O_DIRECT` when 4 KiB-aligned) |
+| Long context (`64K–256K`) VRAM savings | `--kv-quant int8` | `~2×` KV compression on Qwen4 / Flash-Next full-attention layers |
+| Run `Qwen3.8-Flash-Next (180B)` | `--no-vision` | Required in `v0.7.0` (`out_hidden_size=2560` vision fails closed) |
 | Speculative decode boost (Qwen4-35B) | `--dflash <dir> --dflash-k 7` | `XE_DFLASH_DEFER_CTX=1` is default (`-14.6%` `p8` TTFT) |
-| Strict bit-exact HTTP serving | `--no-prefix-cache` | Avoids pre-existing PR #20 prefix-cache divergence |
 | Looped-Qwen4 concurrent serving | `--loop [dir] --loop-depth 2\|3 --max-concurrent 4` | Rejects `--tp > 1` fail-closed |
 | Opt-in RRIP-FP cache policy | `--moe-cache-policy rrip` | `-8%` trace misses on synthetic replay; `global` remains default |
 | Disable Wave-5 fast MoE decode (control) | `XE_NO_MOE_DEC_FAST=1` | Reverts greedy decode output to pre-Wave-5 path |
@@ -118,7 +146,7 @@ Quick-start routes, exact launch commands, and honest performance expectations f
 
 Because we currently only own Arc Pro B70s, all `10-16 GB` and `B60` entries above are either `--vram-cap` fit verifications or bandwidth-scaled estimates until measured natively.
 
-If you run `xe-serve v0.6.0` on a real **Arc B570, B580, Pro B50, Pro B60, Pro B65**, multi-GPU setup, or **16 GB RAM PC**, please share your measured prefill and decode speeds across multiple context lengths (for example `0K`, `2K`, `8K`, `32K`) plus the `[MoE-Cache]` / `[MoE-Tier]` startup lines:
+If you run `xe-serve v0.7.0` on a real **Arc B570, B580, Pro B50, Pro B60, Pro B65**, multi-GPU setup, or **16 GB RAM PC**, please share your measured prefill and decode speeds across multiple context lengths (for example `0K`, `2K`, `8K`, `32K`) plus the `[MoE-Cache]` / `[MoE-Tier]` startup lines:
 
 - **Submit via Issue Form:** https://github.com/SergiioB/xe-serve/issues/new?template=native-hardware-benchmark.yml
 - **Or open a PR** updating this guide using the repository PR template (`.github/pull_request_template.md`).

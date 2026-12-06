@@ -3,7 +3,7 @@
 //   g++ -std=c++20 -O2 -Wall -Wextra -Isrc tests/test_wave3_cpu.cpp -o /tmp/test_wave3_cpu && /tmp/test_wave3_cpu
 //
 // 1. sample_small_logits: denormal / NaN / tiny temperature, T = 0, T = 1, ties (bug B1 of the drafting audit).
-// 2. Qwen4AdaptiveK: Code-like acceptance keeps k = 7, prose-like acceptance drops to k = 2..4 (closed loop).
+// 2. Qwen4AdaptiveK: Code-like acceptance stays at higher k (1x: 4..5, TP=2: 3 on the v0.5+ verify curve), prose drops to k = 2..4.
 // 3. Exactness: a Markov target verified chain-wise, as run_qwen4_dflash2_session does. Sampled output must follow
 //    the target law for every policy that is a stopping rule; the rule that peeks at each draft's own q (negative
 //    control) must be caught. Greedy output must equal serial greedy for every policy.
@@ -124,7 +124,7 @@ static void test_adaptive_k() {
         float code[7] = {0.85f, 0.84f, 0.83f, 0.82f, 0.81f, 0.80f, 0.80f};
         int k = 0;
         for (int t = 0; t <= Qwen4AdaptiveK::kWarmupSteps; ++t) k = pol.choose(code, 7);
-        check(k == 7, "prior history + Code confidence: k = 7 (got " + std::to_string(k) + ")");
+        check(k == 4, "prior history + Code confidence: k = 4 on v0.5+ curve (got " + std::to_string(k) + ")");
         Qwen4AdaptiveK pol2(false);
         float cap[7] = {0.85f, 0.84f, 0.83f, 0.82f, 0.81f, 0.80f, 0.80f};
         for (int t = 0; t < Qwen4AdaptiveK::kWarmupSteps; ++t) check(pol2.choose(cap, 5) == 5, "warm-up step verifies every draft");
@@ -139,11 +139,14 @@ static void test_adaptive_k() {
         for (const double* prof : {code80, code85}) {
             LoopResult r = run_loop(prof, tp, 20000, 11);
             long n = 0; for (long h : r.hist) n += h;
-            const double f7 = (double)r.hist[7] / n;
-            char buf[160];
-            std::snprintf(buf, sizeof(buf), "%s Code acc=%.2f: k=7 on %.1f%% of steps (k6 %.1f%%), modelled gain %+.1f%%",
-                          tag, prof[0], 100 * f7, 100.0 * r.hist[6] / n, 100 * r.gain);
-            check(f7 >= (prof[0] >= 0.85 ? 0.97 : 0.85) && r.gain > -0.01, buf);
+            int exp_k = tp ? 3 : (prof[0] >= 0.85 ? 5 : 4);
+            double min_frac = tp ? 0.95 : (prof[0] >= 0.85 ? 0.45 : 0.90);
+            double min_gain = tp ? 0.0 : (prof[0] >= 0.85 ? -0.02 : 0.01);
+            const double f_exp = (double)r.hist[exp_k] / n;
+            char buf[200];
+            std::snprintf(buf, sizeof(buf), "%s Code acc=%.2f: k=%d on %.1f%% of steps [k3..7: %ld %ld %ld %ld %ld], modelled gain %+.1f%%",
+                          tag, prof[0], exp_k, 100 * f_exp, r.hist[3], r.hist[4], r.hist[5], r.hist[6], r.hist[7], 100 * r.gain);
+            check(f_exp >= min_frac && r.gain > min_gain, buf);
         }
         for (const double* prof : {prose, prose_flat}) {
             LoopResult r = run_loop(prof, tp, 20000, 12);

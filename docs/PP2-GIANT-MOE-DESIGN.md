@@ -101,8 +101,8 @@ Order reason: P1 and P2 are independent of the checkpoint (the E=256 control mod
 - Non-expert VRAM of xe-serve on Flash-Next (taken from XeStrata), KV size at other contexts.
 - XeBit3 bits per weight on a real checkpoint (3.25 is arithmetic from the tensor layout).
 - Routing skew: every miss and unique-expert figure assumes uniform routing.
-- Any end-to-end run of Flash-Next in xe-serve: the XeBit3 checkpoint was still being written on the test host.
-- `--pp` with the 3-tier cache at `top_k=10`, `I=640` (guards lifted from the source audit, no silicon run).
+- Historical note (superseded by Sections 11-13): end-to-end Flash-Next XeBit3 runs on 2 x B70 (up to 256K max context), 1 x B70, and low-VRAM caps are now measured in Sections 11-13.
+- `--pp` combined with `--moe-cache-slots` at `top_k=10`, `I=640` (single-card `1 x B70` and `--vram-cap` 3-tier cache runs are measured in Sections 11 and 13; multi-card `--pp 2 --moe-cache-slots` on Flash-Next has not been run because 2 x B70 fits 100% resident).
 - Two-GPU runs on any other model type or `--kv-dtype` other than bf16 (rejected under `--pp`).
 
 ## 8. Reproduce the numbers
@@ -183,7 +183,7 @@ Setup, **measured**: GPU 0 (`ZE_AFFINITY_MASK=0`), `--max-seq 8192`, 200-token p
 
 The sampled run draws from the whole vocabulary at temperature 1.0, so a wrong expert, slot or byte would change tokens within a few steps. The HTTP texts are near-empty (model collapse), so that row is weaker evidence than the sampled one. Cache hit rate in the 64-slot runs was 97-99 percent at decode; tier 3 served 133 and 203 decode reads and 4442 and 2478 prefill reads in the two 4 GB-host runs.
 
-Not covered: a real XeBit3 checkpoint, `top_k = 10` / `I = 640` with the cache (the kernels are tested against the resident path on silicon, the cache with those shapes is not), and the (4,3) pair (rejected).
+Not covered by this synthetic section (superseded for real XeBit3 by Sections 11 and 13): the `(4,3)` pair remains rejected.
 
 ## 11. Measured: Qwen3.8-Flash-Next-XeBit3 on 2 x B70 and 1 x B70 (live)
 
@@ -234,7 +234,7 @@ Why 72.4 and not the 115 tok/s of section 5, **[I]**: the section 5 model used 1
 
 **Regression check on the shared kernels.** Qwen4-35B-A3B XeBit4.3, one GPU, 3000-token prompt, 48 greedy tokens (crosses the 2051-token dense-to-sparse switch, so XMX dense, XMX sparse and sparse decode all run at GQA 8): the build before the QSA change (binary and kernels from `060c8f3`) and this build give identical logits (SHA-256 `809814903bb14f85...`, ndiff 0 of 248,320) and identical tokens.
 
-Not covered: accuracy against the BF16 model, MTP, vision, `--max-concurrent > 1` (rejected for `qwen4_exp` by the CLI), contexts above 4712 tokens on the real model.
+Not covered in Section 11 (contexts up to 262,144 tokens are now measured in Section 13): accuracy against the BF16 model, MTP, vision (`--no-vision` required), and `--max-concurrent > 1` (rejected for `qwen4_exp` by the CLI).
 
 ## 12. `--pp auto` and `--devices all`: zero-config topology
 
@@ -255,3 +255,40 @@ An explicit `--moe-cache-slots N|auto` keeps your setting and skips step 2 (ever
 **Checks (measured).** `tests/test_qwen4_pp_split_cpu.cpp`: 1156 checks. Capacity splits for `[30.3, 22.5]`, `[22.5]*3`, `[30.3]*4`, `[30.3]*8` and `[30.3, 22.5, 22.5]`; an exhaustive optimality search over 300 random capacity sets; planner cases for 1x B70 resident, 1x B70 with the 52 GiB model (offload), 2x B70 resident, 2x B70 with a 65.5 GiB model (offload), 4x B60 resident, 8x B70 (picks 2 cards), B70 + B60 split and offload, pool-order independence, and the fail-closed cases.
 
 **Live (Qwen3.8-Flash-Next-XeBit3, 2 x B70, `--pp auto --devices all --max-seq 8192`).** Topology line: `2 GPUs [0:30.3 GiB bmg_g31, 1:30.3 GiB bmg_g31] -> pp=2 | gpu0 layers [0,24) 24.5/27.3 GiB + gpu1 layers [24,48) 25.0/27.3 GiB | experts: resident in VRAM`. `code64`, 128 greedy tokens: decode 71.21 tok/s (n = 1), last-step logits SHA-256 `67029ebc47397e6c`, byte-identical (`cmp`) to the explicit `--pp 2 --devices 0,1` run. One visible card (`ZE_AFFINITY_MASK=0`): `1 GPU [0:30.3 GiB bmg_g31] -> pp=1 | gpu0 layers [0,48) 3.5/27.3 GiB | experts: streamed from host RAM (--moe-cache-slots auto, --moe-host-gb auto)`, stopped after the load line. With `--moe-cache-slots off`: `Fail-closed: the model needs 49.50 GiB resident but the selected GPUs offer 27.29 GiB usable`. Not tested: a heterogeneous B70 + B60 rig (no B60 on this host; covered by the CPU tests only), 4 or 8 cards.
+
+## 13. Measured (`v0.7.0`): Full Context (`0K -> 256K MAX`) and Universal Low-VRAM Receipts
+
+Setup, **measured** (`release/v0.7.0-flashnext`, two Arc Pro B70 32 GB, `30.30 GiB` usable VRAM each, `Qwen3.8-Flash-Next-XeBit3`, `--no-vision --greedy`, 64 generated tokens per cell). Note that Flash-Next PLE streams from NVMe via `O_DIRECT` (`residency=nvme, o_direct=yes`), while MoE Tier-3 routed-expert reads fall back to 8-thread buffered I/O because Flash-Next XeBit3 per-expert byte sizes are not 4 KiB multiples.
+
+### 2 x Arc Pro B70 (`--pp 2` / `--pp auto --devices all`, 100% resident, `[0,24) / [24,48)`)
+
+| Context (`max_seq`) | KV Quant | Prompt Tokens | Prefill (tok/s) | Decode (tok/s) | VRAM GPU 0 / GPU 1 | Parity |
+|---|---|---:|---:|---:|---|---|
+| `0K` warm (`4096`) | `bf16` | 64 | `460.4` | **`70.89`** | `25.37 / 25.91 GiB` | `--pp auto` `ndiff = 0 / 64` vs `--pp 2` |
+| `2K` (`4096`) | `bf16` | 2,048 | `1,476.1` | **`61.96`** | `25.37 / 25.91 GiB` | reference |
+| `8K` (`8448`) | `bf16` | 8,192 | `1,823.6` | **`60.80`** | `25.42 / 25.96 GiB` | reference |
+| `32K` (`33024`) | `bf16` | 32,768 | **`2,286.4`** | **`60.11`** | `25.72 / 26.25 GiB` | reference |
+| `64K` (`65792`) | `bf16` | 65,536 | `2,146.3` | **`57.42`** | `26.11 / 26.64 GiB` | reference |
+| `128K` (`131328`) | `bf16` | 131,072 | `1,850.9` | **`53.87`** | `26.89 / 27.43 GiB` | reference |
+| **`256K MAX` (`262144`)** | `bf16` | 262,080 | `1,831.6` | **`44.00`** | `28.45 / 28.98 GiB` | full native `max_position_embeddings` (`62%` of 0K) |
+| **`256K MAX` (`262144`)** | `int8` | 262,080 | `1,752.6` | **`42.97`** | `26.97 / 27.51 GiB` | **`ndiff = 0 / 64`** vs `256K` BF16 (`-2.95 GiB` KV) |
+
+### 1 x Arc Pro B70 (`--moe-cache-slots auto --moe-host-gb 28 --no-vision`, 3-tier)
+
+| Context (`max_seq`) | KV Quant | Prompt Tokens | GPU Slots (`K / S`) | Decode VRAM Hit | Prefill (tok/s) | Decode (tok/s) | Parity vs `2 x B70` |
+|---|---|---:|---|---:|---:|---:|---|
+| `0K` (`4096`) | `bf16` | 64 | `K=272` (`13,089`) | `93.3%` | `7.9` | `14.40` | `ndiff = 0 / 64` |
+| `2K` (`4096`) | `bf16` | 2,048 | `K=272` (`13,089`) | `98.1%` | `86.6` | **`30.15`** | `ndiff = 0 / 64` |
+| `8K` (`8448`) | `bf16` | 8,192 | `K=271` (`13,030`) | `89.3%` | `147.8` | `15.85` | `ndiff = 0 / 64` |
+| **`256K` alloc (`262144`)** | `bf16` | 8,192 | `K=199` (`9,552`) | `86.9%` | `125.5` | `14.57` | **`ndiff = 0 / 64`** |
+| **`256K` alloc (`262144`)** | `int8` | 32,768 | `K=234` (`11,259`) | `88.1%` | `124.8` | `8.79` | `+1,707` GPU slots vs BF16 256K |
+
+### Universal Low-VRAM Fit & Parity (`--vram-cap` + `--moe-host-gb 4`, `16 GB RAM` PC budget, `max_seq=4096`)
+
+These runs verify VRAM allocation, GPU cache slot counts, cache hit rates, and bit-exact greedy parity (`ndiff = 0 / 64` vs `2 x B70` resident) on a VRAM-capped B70 (`Needs native test` on physical `bmg_g21` cards; capped-B70 tok/s are not reported as native B570/B580/B50 speeds).
+
+| VRAM Budget (`--vram-cap`) | Target Card Class | Allocated VRAM | GPU Slots (`K / S`) | Decode VRAM Hit (`0K / 2K`) | Parity vs `2 x B70` | Native Speed Status |
+|---|---|---:|---|---:|---|---|
+| `15.0 GiB` + `4 GiB` host | Arc Pro B50 (`16 GB`) | `13.94 GiB` | `K=102` (`4,927`) | `86.0% / 85.7%` | **`ndiff = 0 / 64`** | Needs native test |
+| `11.2 GiB` + `4 GiB` host | Arc B580 (`12 GB`) | `10.14 GiB` | `K=60` (`2,899`) | `71.3% / 73.2%` | **`ndiff = 0 / 64`** | Needs native test |
+| `9.2 GiB` + `4 GiB` host | Arc B570 (`10 GB`) | `8.14 GiB` | `K=41` (`1,982`) | `63.0% / 66.9%` | **`ndiff = 0 / 64`** | Needs native test |

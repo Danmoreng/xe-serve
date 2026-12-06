@@ -1249,7 +1249,6 @@ def finalize(done, fit, cfg, orig, *, tier_cfg, out_dir, state_dir, table_path, 
         if p.name in SOURCE_FILES_TO_COPY:
             atomic(out_dir / p.name, p.read_bytes())
             assert digest(out_dir / p.name) == digest(p)
-    writej(out_dir / "config.json", cfg)
 
     reader_out = None
     if not skip_engine_reader:
@@ -1268,20 +1267,28 @@ def finalize(done, fit, cfg, orig, *, tier_cfg, out_dir, state_dir, table_path, 
         atomic(state_dir / "engine-reader.log", (proc.stdout + proc.stderr).encode())
         reader_out = proc.stdout.strip()
 
-    census = REPO / "tools/xe_census.py"
-    cmd = [sys.executable, str(census), str(out_dir)]
-    cout = subprocess.check_output(cmd, text=True)
-    atomic(state_dir / "xe_census.log", cout.encode())
-    cj = json.loads(subprocess.check_output(cmd + ["--json"]))
-    assert sum(v["tensors"] for v in cj["categories"].values()) == len(actual)
-    assert cj["format"] == "safetensors" and cj["categories"]["routed_moe"]["params_b"] == 120.796
-    census_host_metadata = sum(
-        math.prod(shape) * BYTES_PER[dt]
-        for k, (dt, shape) in actual.items()
-        if k.startswith(LM4_BASE + "ngram_heads_")
-    )
-    assert cj["decoder_bytes"] == data_bytes["dense"] + data_bytes["routed"] - census_host_metadata
-    writej(state_dir / "xe_census.json", cj)
+    # Publish config.json only after engine-reader passes, and remove it if xe_census fails so
+    # an unverified checkpoint directory is never left servable.
+    cfg_out = out_dir / "config.json"
+    writej(cfg_out, cfg)
+    try:
+        census = REPO / "tools/xe_census.py"
+        cmd = [sys.executable, str(census), str(out_dir)]
+        cout = subprocess.check_output(cmd, text=True)
+        atomic(state_dir / "xe_census.log", cout.encode())
+        cj = json.loads(subprocess.check_output(cmd + ["--json"]))
+        assert sum(v["tensors"] for v in cj["categories"].values()) == len(actual)
+        assert cj["format"] == "safetensors" and cj["categories"]["routed_moe"]["params_b"] == 120.796
+        census_host_metadata = sum(
+            math.prod(shape) * BYTES_PER[dt]
+            for k, (dt, shape) in actual.items()
+            if k.startswith(LM4_BASE + "ngram_heads_")
+        )
+        assert cj["decoder_bytes"] == data_bytes["dense"] + data_bytes["routed"] - census_host_metadata
+        writej(state_dir / "xe_census.json", cj)
+    except BaseException:
+        cfg_out.unlink(missing_ok=True)
+        raise
 
     t1 = time.time()
     src_sizes = loadj(P.source / "files.json")

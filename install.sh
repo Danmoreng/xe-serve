@@ -6,11 +6,9 @@ set -euo pipefail
 # (reusing complete local kernels, building with ocloc+python3, or downloading
 # the SHA-256-verified v0.7.0 kernel pack), builds Release binary, and checks GPUs.
 
-# Empty until the v0.7.0 kernel pack is built, uploaded and its SHA-256 recorded here. While it is empty the
-# installer refuses to download a pack and tells the user to run kernels/build_all.sh: a v0.6.0 pack is
-# ABI-incompatible with v0.7.0 (Flash-Next QSA, i8-tier and PLE kernels changed).
+# Prebuilt v0.7.0 kernel pack SHA-256 (57 files across 19 modules, 0 B spill on bmg_g21 and bmg_g31 + SPIR-V).
 XE_SERVE_VERSION="v0.7.0"
-KERNELS_SHA256=""
+KERNELS_SHA256="343a92430a1207faea6a4e261ee70d6aa6d9198eb0068207df0f4f706529052c"
 INSTALL_BIN=0
 
 for arg in "$@"; do

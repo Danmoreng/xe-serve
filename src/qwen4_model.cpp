@@ -6921,6 +6921,10 @@ Qwen4PPGroup::Qwen4PPGroup(const std::vector<int>& device_indices, bool force_sp
     for (auto& th : loaders) th.join();
     if (load_err) std::rethrow_exception(load_err);
     cfg_ = ranks_[0]->cfg_;
+    if (!ranks_.back()->pp_back() || bounds_.back() != cfg_.num_layers) {
+        throw std::runtime_error("Fail-closed: --pp checkpoint layer count (" + std::to_string(bounds_.back()) +
+                                 ") does not match config num_hidden_layers (" + std::to_string(cfg_.num_layers) + ")");
+    }
     cfg_.has_mtp = false;
     for (auto& rk : ranks_) rk->use_graph_replay_ = false;
 

@@ -8,17 +8,57 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-### Fixed
-- JSON CLI configs accept booleans and paths for optional DFlash, Vision, and Loop switches, and respect CLI overrides.
-- Qwen4 tensor-parallel speculative verification uses the MRoPE path for vision requests, and DFlash-2 skips mid-prompt snapshots when the drafter skipped part of the prefix.
-- `/v1/capabilities` lists `/metrics`, `/tokenize`, and `/detokenize`.
-- `/v1/responses` enforces JSON output formats through `text.format`, forwards sampling options to the shared validator, and rejects a non-object `text` with HTTP 400.
-
 ### Planned
-- Async GPU→GPU Tier-2 snapshot staging + post-`[DONE]` `d2h` drain (#3).
+- Async GPU->GPU Tier-2 snapshot staging + post-`[DONE]` `d2h` drain (Issue #34 async capture path).
+- Vision M-RoPE, image-keyed prefix cache, and XMX vision prefill (PRs #27, #28, #33).
+- Reasoning token budget (`--thinking-token-budget`, RFC #24).
+- Dynamic/paged KV pool (RFC #25) and DeepSeek-V4.1-Flash (748B) end-to-end support (`v0.8.0`).
 - LoopCD-Hidden (`--loop-cd-omega`) & looped speculative acceptance calibration (#8).
-- Dynamic/paged KV pool (#5).
-- IGC `26.35/26.40` `bmg_g21` register-pressure tuning for `qwen4_qsa_xmx_prefill` (#3).
+
+---
+
+## [0.7.0] - 2026-12-06
+
+> **Upgrading from `v0.6.0` or running `Qwen3.8-Flash-Next (180B)` on `2× B70`, `1× B70`, or a `10–16 GB` Arc GPU?** Follow [`docs/AGENT-UPGRADE-v0.7.0.md`](docs/AGENT-UPGRADE-v0.7.0.md) and [`docs/HARDWARE-SETUP-GUIDE.md`](docs/HARDWARE-SETUP-GUIDE.md).
+
+> **Mandatory Kernel Pack Upgrade (`v0.6.0` -> `v0.7.0`):** `v0.7.0` updates the Qwen4 QSA (`GQA > 8`), PLE (`2560`), and i8-tier kernels and removes the dead unused v1 `qwen4_qsa_xmx_prefill` kernel (`101 -> 100` kernels in `qwen4_ops.cl`, `57` total kernel files across `19` modules). Older `v0.6.0` kernel packs are ABI-incompatible; run `./install.sh` or `bash kernels/build_all.sh`.
+
+### Added
+- **End-to-End `Qwen3.8-Flash-Next (180B, E=512, top_k=10, I=640, H=2560)` Native Intel Xe2 Inference:**
+  - Public quantized checkpoint published and verified on Hugging Face: [`SergiioB/Qwen3.8-Flash-Next-XeBit3`](https://huggingface.co/SergiioB/Qwen3.8-Flash-Next-XeBit3) (`77.03 GiB` total: `53.2 GiB` GPU decoder weights + `23.8 GiB` NVMe-streamed `LM4` PLE table).
+  - Full engine support for Flash-Next PLE `16×160` at `ple_embed_dim=2560`, `hc_lowrank=320`, dynamic `ple_layer_ids`, QSA attention at `GQA > 8` (`Hq=24, Hkv=2`) via per-launch head passes (zero regression on `Qwen4-35B-A3B`: `ndiff=0 / 248,320` logits), and 3-tier `--moe-cache-slots` support for `XeBit3` (`3-bit gate_up, 3-bit down`).
+  - **Reproducible Flash-Next Quantizer (`tools/quantize_qwen38_flashnext.py`):** Streaming quantizer supporting `XeBit3`, `XeBit4.3`, and `XeBit4` tiers with built-in engine-reader gather verification, `tools/xe_census.py` validation (fail-closed `config.json` publication), and `39/39` CPU unit checks (`tests/test_quantize_qwen38_flashnext_cpu.py`).
+  - **Live Silicon Results (`2× Arc Pro B70 32 GB`, `--pp auto --devices all --no-vision`, BF16 KV, full native `256K` = `262,144` max context):**
+    - Fits **100% resident** across both cards (`25.37 / 25.91 GiB` at `0K–2K`, `28.45 / 28.98 GiB` at full `256K` BF16 KV; `26.97 / 27.51 GiB` at `256K` INT8 KV).
+    - **Prefill (`2K -> 8K -> 32K -> 64K -> 128K -> 256K MAX`):** `1,476.1 -> 1,823.6 -> 2,286.4 -> 2,146.3 -> 1,850.9 -> 1,831.6 tok/s` (`1,752.6 tok/s` at `256K` INT8 KV).
+    - **Decode (`0K warm -> 2K -> 8K -> 32K -> 64K -> 128K -> 256K MAX`):** `70.89 -> 61.96 -> 60.80 -> 60.11 -> 57.42 -> 53.87 -> 44.00 tok/s` (`62%` speed retention at full `256K`; `42.97 tok/s` at `256K` INT8 KV with **`ndiff = 0 / 64`** vs `256K` BF16).
+  - **Live Silicon Results (`1× Arc Pro B70 32 GB`, `--moe-cache-slots auto --moe-host-gb 28 --no-vision`):**
+    - `0K`: `14.40 tok/s` (`93.3%` hit), `2K`: `30.15 tok/s` (`98.1%` hit), `8K`: `15.85 tok/s` (`89.3%` hit), all **`ndiff = 0`** vs `2× B70`.
+    - Also fits full native `max_seq = 262,144` (`256K`) on a single B70 in both BF16 KV (`K=199`, `8K` prompt: `14.57 tok/s`, `ndiff=0` vs `2× B70`) and INT8 KV (`K=234`, `+1,707` extra GPU expert slots, `32K` prompt: `8.79 tok/s`).
+  - **Universal Low-VRAM Fit & Bit-Exact Parity (`--vram-cap` + `--moe-host-gb 4` on `16 GB RAM` PC budget, `max_seq=4096`):**
+    - Simulated on a VRAM-capped B70 (`Needs native test` on physical `bmg_g21` cards; capped-B70 tok/s are not reported as native B570/B580/B50 speeds): **`15.0 GiB`** (Pro B50 budget: `13.94 GiB`, `K=102`, `85.7–86.0%` hit), **`11.2 GiB`** (Arc B580 budget: `10.14 GiB`, `K=60`, `71.3–73.2%` hit), **`9.2 GiB`** (Arc B570 budget: `8.14 GiB`, `K=41`, `63.0–66.9%` hit) — all **bit-exact `ndiff = 0 / 64`** vs `2× B70` resident.
+- **Zero-Config Pipeline Parallelism (`--pp N|auto`, `--pp-split`, `--devices all`):**
+  - Multi-stage layer pipeline parallelism (`Qwen4PPGroup`) with Level Zero P2P device-to-device hop (`~9.5 us` at `M=1`) and automatic pinned-host fallback (`XE_PP_NO_P2P=1`).
+  - `--pp auto` and `--devices all` probe real per-GPU VRAM, pick the fewest cards needed for full residency (proportionally balanced across heterogeneous capacities), or engage 3-tier `--moe-cache-slots auto --moe-host-gb auto` when a model exceeds combined VRAM (`tests/test_qwen4_pp_split_cpu.cpp`: `1,156` checks; live `--pp auto --devices all` bit-exact `ndiff = 0` vs explicit `--pp 2`).
+- **Interleaved Decode Scheduling (`--decode-steps-per-prefill N`, PR #32 — thanks `@ivogel`):**
+  - Bounds short-request latency while a long prefill is running in `--serve` mode; registered in `cli_config.hpp` so `--config` JSON accepts it cleanly.
+- **Small Qwen3.5 Checkpoint Support (PR #23 — thanks `@ivogel`):**
+  - Supports F32 GDN norm weights and `generation_config.json` / `config.json` EOS id fallback (`--serve` fails closed if no EOS token ID can be resolved).
+- **Serving Edge Cases & Responses API Parity (PR #26 — thanks `@Danmoreng`):**
+  - JSON CLI configs accept booleans and paths for optional DFlash, Vision, and Loop switches while preserving CLI overrides; Qwen4 TP speculative verification uses the MRoPE path for vision requests; `/v1/capabilities` advertises `/metrics`, `/tokenize`, and `/detokenize`; `/v1/responses` enforces `text.format`, forwards sampling parameters through the shared validator, and rejects non-object `text` fields with HTTP `400`.
+- **New Upgrade & Architecture Docs:** [`docs/AGENT-UPGRADE-v0.7.0.md`](docs/AGENT-UPGRADE-v0.7.0.md), updated [`docs/HARDWARE-SETUP-GUIDE.md`](docs/HARDWARE-SETUP-GUIDE.md), and live silicon sections in [`docs/PP2-GIANT-MOE-DESIGN.md`](docs/PP2-GIANT-MOE-DESIGN.md).
+
+### Fixed
+- **Prefix-Cache Cold-Run & Tier-2 Parity (PR #30 remaining half / Issue #34):** Stopped `Tier2CheckpointPlan` and the end-of-prompt checkpoint from perturbing cold runs; verified on live B70 (`tests/test_tier2_split_parity.py`: `G0` non-vacuous `cached=1024`, `G1` `4/4` bit-exact, `G2` `4/4` bit-exact).
+- **Dead v1 `qwen4_qsa_xmx_prefill` Removal (Issue #22):** Removed the unused v1 kernel from `kernels/qwen4_ops.cl`, `src/qwen4_model.hpp`, `src/qwen4_model.cpp`, and `kernels/build_all.sh` (`101 -> 100` kernels), resolving IGC `26.35/26.40` `bmg_g21` register-spill build failures on local `ocloc` builds (`19/19` modules `0 B` spill verified).
+- **HTTP Metrics Test Alignment (PR #31 — thanks `@ivogel`):** Counted the sampling-filter request in `tests/test_http_server.py` (`10/10` PASS on live server).
+- **Fail-Closed `--pp` Layer-Count Guard:** `Qwen4PPGroup` now rejects checkpoints whose indexed layer count does not cover `cfg_.num_layers` (`!ranks_.back()->pp_back()`), preventing silent garbage output on truncated checkpoints.
+- **`tests/test_wave3_cpu.cpp` Calibration:** Retargeted the 5 stale v0.4 verify-curve expectations in `test_wave3_cpu.cpp` to the `v0.5+` verify curve (`ALL PASSED`).
+
+### Known Limitations & Claim Boundaries (`v0.7.0`)
+- **`--no-vision` required on `Qwen3.8-Flash-Next`:** If `qwen4_vision.safetensors` is present, `xe-serve` fails closed on the `out_hidden_size=2560` vision geometry (`2048` on Qwen4-35B); pass `--no-vision` (vision support for Flash-Next is tracked for `v0.7.1`).
+- **`--pp` mode scope:** Layer-major prefill, MTP, DFlash, `--loop`, and `--max-concurrent > 1` on `qwen4_exp` remain explicitly rejected under `--pp`.
+- **Quantized fidelity & hardware coverage:** `Qwen3.8-Flash-Next-XeBit3` uses 3-bit routed MoE + 4-bit dense weights (not BF16); end-to-end BF16 KL/perplexity parity is not yet measured, and `10–16 GB` low-VRAM Flash-Next runs were verified on a `--vram-cap` B70 (native `bmg_g21` speeds await community measurements).
 
 ---
 
