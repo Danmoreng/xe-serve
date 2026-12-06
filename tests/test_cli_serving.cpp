@@ -62,6 +62,22 @@ int main() {
             std::vector<std::string>{"exe", "--moe-cache-slots", "auto", "--moe-cache-policy", "global", "--moe-host-gb", "auto"}));
     assert((merge({"exe", "--moe-cache-policy", "global", "--moe-host-gb", "8", "--prompt", "hi"}) ==
             std::vector<std::string>{"exe", "--moe-cache-policy", "global", "--moe-host-gb", "8", "--prompt", "hi"}));
+    // --decode-steps-per-prefill <1..64> is an integer option: a JSON config spells it as a number, the CLI overrides it,
+    // and a config that spells it as a string or a fraction is rejected like every other integer option.
+    std::ofstream(config) << R"({"decode_steps_per_prefill":4,"max_concurrent":3})";
+    assert((merge({"exe", "--config", config}) ==
+            std::vector<std::string>{"exe", "--decode-steps-per-prefill", "4", "--max-concurrent", "3"}));
+    assert((merge({"exe", "--config", config, "--decode-steps-per-prefill", "16"}) ==
+            std::vector<std::string>{"exe", "--max-concurrent", "3", "--decode-steps-per-prefill", "16"}));
+    assert((merge({"exe", "--decode-steps-per-prefill", "8", "--prompt", "hi"}) ==
+            std::vector<std::string>{"exe", "--decode-steps-per-prefill", "8", "--prompt", "hi"}));
+    for (const char* invalid : {R"({"decode_steps_per_prefill":"4"})", R"({"decode_steps_per_prefill":2.5})",
+                                R"({"decode_steps_per_prefill":true})"}) {
+        std::ofstream(config) << invalid;
+        bool rejected = false;
+        try { merge({"exe", "--config", config}); } catch (const std::invalid_argument&) { rejected = true; }
+        assert(rejected);
+    }
     std::ofstream(config) << R"({"moe_cache_policy":"rrip"})";
     assert((merge({"exe", "--config", config}) ==
             std::vector<std::string>{"exe", "--moe-cache-policy", "rrip"}));
