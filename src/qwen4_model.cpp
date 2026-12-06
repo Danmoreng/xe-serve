@@ -3739,7 +3739,7 @@ void Qwen4Engine::prepare_forward_batch_cl(int M, int bucket, bool compute_lm_he
         last_used_recorded_ = true;
         return;
     }
-    if (use_graph_replay_ && !l0_.ts_enabled_ && active_slot_ >= 0 && active_slot_ < 8 && compute_lm_head && is_verify && M >= 1 && M <= max_decode_batch_) {
+    if (use_graph_replay_ && !mrope_step_active_ && !l0_.ts_enabled_ && active_slot_ >= 0 && active_slot_ < 8 && compute_lm_head && is_verify && M >= 1 && M <= max_decode_batch_) {
         if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
         pending_cl_ = get_or_record_verify_graph(M, bucket, /*compute_topk=*/true);
         last_used_recorded_ = true;

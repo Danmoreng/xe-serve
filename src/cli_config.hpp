@@ -9,15 +9,16 @@
 
 namespace xe2 {
 
-enum class CliValue { Unknown, Flag, String, Integer, Number, Chat };
+enum class CliValue { Unknown, Flag, String, Integer, Number, Chat, OptionalString };
 
 inline CliValue cli_value(std::string_view flag) {
     constexpr std::string_view strings[]{
         "cors-origin", "host", "served-model-name", "model", "kernels", "devices",
-        "dflash2", "dflash2-lmhead", "dflash", "dflash-model", "dflash-vocab-map",
+        "dflash2", "dflash2-lmhead", "dflash-vocab-map",
         "ngram-table", "ngram-residency", "kv-dtype", "prompt-ids", "prompt-file",
-        "prompt", "system", "dump-logits", "api-key", "idle-exit", "reasoning-effort", "vision", "loop"
+        "prompt", "system", "dump-logits", "api-key", "idle-exit", "reasoning-effort"
     };
+    constexpr std::string_view optional_strings[]{"dflash", "dflash-model", "vision", "loop", "loop-adapter"};
     constexpr std::string_view integers[]{
         "port", "device", "tp", "max-concurrent", "max-seq", "max-tokens", "suffix-draft",
         "dspark", "dflash-k", "draft-k", "ngram-cache-mb", "mtp-k", "bench-depth",
@@ -31,6 +32,7 @@ inline CliValue cli_value(std::string_view flag) {
         "force-spirv", "stop-on-eos", "no-mtp", "no-vision"
     };
     if (flag == "chat") return CliValue::Chat;
+    if (std::ranges::find(optional_strings, flag) != std::end(optional_strings)) return CliValue::OptionalString;
     if (std::ranges::find(strings, flag) != std::end(strings)) return CliValue::String;
     if (std::ranges::find(integers, flag) != std::end(integers)) return CliValue::Integer;
     if (std::ranges::find(numbers, flag) != std::end(numbers)) return CliValue::Number;
@@ -40,6 +42,8 @@ inline CliValue cli_value(std::string_view flag) {
 
 inline std::string cli_option_group(std::string_view flag) {
     if (flag == "dflash-model") return "dflash";
+    if (flag == "loop-adapter") return "loop";
+    if (flag == "no-vision") return "vision";
     if (flag == "no-prefix-cache" || flag == "prefix-cache") return "prefix-cache-state";
     if (flag == "temp" || flag == "greedy" || flag == "no-greedy") return "temperature";
     if (flag == "prompt" || flag == "prompt-ids" || flag == "prompt-file" || flag == "chat" || flag == "repl") return "prompt";
@@ -80,7 +84,8 @@ inline std::vector<std::string> merge_cli_config(int argc, char** argv) {
         if (flag == "serve") selected.insert("prompt");
         const auto type = cli_value(flag);
         if (i + 1 < argc && (type == CliValue::String || type == CliValue::Integer || type == CliValue::Number ||
-                             (type == CliValue::Chat && cli_chat_has_text(argv[i + 1]))))
+                             ((type == CliValue::Chat || type == CliValue::OptionalString) &&
+                              cli_chat_has_text(argv[i + 1]))))
             explicit_args.emplace_back(argv[++i]);
     }
 
@@ -131,6 +136,14 @@ inline std::vector<std::string> merge_cli_config(int argc, char** argv) {
                         // Expand the optional-argument mode into a dedicated switch.
                         option = "--repl";
                         emit_value = false;
+                        break;
+                    }
+                    [[fallthrough]];
+                case CliValue::OptionalString:
+                    if (val.type == JsonVal::Bool) {
+                        emit_value = false;
+                        if (!val.b && flag == "vision") option = "--no-vision";
+                        else emit_flag = val.b;
                         break;
                     }
                     [[fallthrough]];

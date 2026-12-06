@@ -96,8 +96,9 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
     custom_tools.clear();
 
     if (const JsonVal* v = jget(in, "max_output_tokens"); v && v->type == JsonVal::Number) out.obj["max_tokens"] = *v;
-    for (const char* k : {"temperature", "top_p"}) {
-        if (const JsonVal* v = jget(in, k); v && v->type == JsonVal::Number) out.obj[k] = *v;
+    for (const char* k : {"temperature", "top_p", "top_k", "min_p", "presence_penalty",
+                          "frequency_penalty", "repetition_penalty", "typical_p", "seed"}) {
+        if (const JsonVal* v = jget(in, k); v && v->type != JsonVal::Null) out.obj[k] = *v;
     }
     if (const JsonVal* v = jget(in, "stream"); v && v->type == JsonVal::Bool) out.obj["stream"] = *v;
     if (const JsonVal* r = jget(in, "reasoning"); r && r->type == JsonVal::Object && jget(*r, "effort")) {
@@ -105,10 +106,25 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
         ro.obj["effort"] = *jget(*r, "effort");
         out.obj["reasoning"] = std::move(ro);
     }
-    if (const JsonVal* t = jget(in, "text"); t && t->type == JsonVal::Object) {
-        const JsonVal* f = jget(*t, "format");
-        if (f && jget_str(*f, "type") != "" && jget_str(*f, "type") != "text") {
-            warnings.push_back("text.format '" + jget_str(*f, "type") + "' is not enforced (output is unconstrained)");
+    if (const JsonVal* t = jget(in, "text")) {
+        if (const JsonVal* f = jget(*t, "format"); f && f->type != JsonVal::Null) {
+            const std::string type = jget_str(*f, "type");
+            if (type != "text" && type != "json_object" && type != "json_schema") {
+                err = "text.format must be an object with type \"text\", \"json_object\" or \"json_schema\"";
+                return false;
+            }
+            if (type != "text") {
+                JsonVal format = jv_obj();
+                format.obj["type"] = jv_str(type);
+                if (type == "json_schema") {
+                    JsonVal schema = jv_obj();
+                    for (const char* k : {"name", "schema", "strict", "description"}) {
+                        if (const JsonVal* v = jget(*f, k)) schema.obj[k] = *v;
+                    }
+                    format.obj["json_schema"] = std::move(schema);
+                }
+                out.obj["response_format"] = std::move(format);
+            }
         }
     }
 

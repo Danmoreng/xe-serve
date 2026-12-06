@@ -926,8 +926,16 @@ void parse_thinking_options(const JsonVal& body, bool default_thinking, ThinkEff
 // Applies per-request sampling overrides. Returns false (with a client-facing reason) on values the
 // sampler could not honour, instead of silently substituting a different distribution.
 bool parse_sampling_overrides(const JsonVal& body, const xe2::SamplingParams& defaults, xe2::SamplingParams& s,
-                              std::string& err) {
+                              std::string& err, bool strict_types) {
     s = defaults;
+    if (strict_types) {
+        for (const char* key : {"temperature", "top_p", "top_k", "seed"}) {
+            if (body.has(key) && body.at(key).type != JsonVal::Null && body.at(key).type != JsonVal::Number) {
+                err = std::string(key) + " must be a number";
+                return false;
+            }
+        }
+    }
     if (body.has("temperature") && body.at("temperature").type == JsonVal::Number) {
         double t = body.at("temperature").as_double(defaults.temperature);
         if (!std::isfinite(t)) { err = "temperature must be a finite number"; return false; }
@@ -1137,7 +1145,8 @@ struct StructuredVocabCache {
 bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, const JsonVal& jbody, bool is_chat,
                             bool count_only, PreparedChat& p, PrepError& e,
                             StructuredVocabCache* vocab_cache = nullptr,
-                            bool allow_prompt_ids = true, bool allow_empty_prompt = false) {
+                            bool allow_prompt_ids = true, bool allow_empty_prompt = false,
+                            bool strict_sampling_types = false) {
     p.is_chat = is_chat;
     p.stream = jbody.has("stream") && jbody.at("stream").as_bool(false);
     if (jbody.has("stream_options") && jbody.at("stream_options").type == JsonVal::Object) {
@@ -1243,7 +1252,7 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
         return false;
     }
     greq.max_tokens = (max_tok64 > (int64_t)avail) ? avail : (int)max_tok64;
-    if (!parse_sampling_overrides(jbody, cfg.default_sampling, greq.sampling, e.message) ||
+    if (!parse_sampling_overrides(jbody, cfg.default_sampling, greq.sampling, e.message, strict_sampling_types) ||
         !xe2::parse_logprobs(jbody, is_chat, greq.sampling, e.message)) return false;
     greq.stop_strings = parse_stop_strings(jbody);
     greq.stop_on_eos = true;
@@ -1492,7 +1501,8 @@ std::string build_capabilities_json(const HttpServerConfig& cfg, const Tokenizer
     const ThinkEffort eff_def = (!reasoning || !cfg.default_thinking) ? ThinkEffort::Off : cfg.default_reasoning_effort;
     return std::string("{\"object\":\"capabilities\"") +
            ",\"protocols\":[\"chat\",\"completions\",\"messages\",\"responses\"]" +
-           ",\"endpoints\":[\"/v1/chat/completions\",\"/v1/completions\",\"/v1/messages\",\"/v1/messages/count_tokens\",\"/v1/responses\",\"/v1/models\",\"/v1/capabilities\",\"/health\"]" +
+           ",\"endpoints\":[\"/v1/chat/completions\",\"/v1/completions\",\"/v1/messages\",\"/v1/messages/count_tokens\","
+           "\"/v1/responses\",\"/v1/models\",\"/v1/capabilities\",\"/health\",\"/metrics\",\"/tokenize\",\"/detokenize\"]" +
            ",\"model\":" + json_escape(cfg.model_id) +
            ",\"family\":" + json_escape(cfg.model_family) +
            ",\"max_seq\":" + std::to_string(cfg.max_seq) +
@@ -2008,7 +2018,9 @@ int run_openai_http_server(
                 log_warnings("responses", warnings);
                 PreparedChat prep;
                 PrepError perr;
-                if (!prepare_openai_request(cfg, tok, chat_body, /*is_chat=*/true, /*count_only=*/false, prep, perr, &structured_vocab_cache)) {
+                if (!prepare_openai_request(cfg, tok, chat_body, /*is_chat=*/true, /*count_only=*/false, prep, perr,
+                                            &structured_vocab_cache, /*allow_prompt_ids=*/true,
+                                            /*allow_empty_prompt=*/false, /*strict_sampling_types=*/true)) {
                     if (perr.context_overflow) {
                         send_openai_error(cfd, 400, xe2::responses::context_exceeded_message(perr.prompt_tokens, cfg.max_seq - 1),
                                           "invalid_request_error", "context_length_exceeded", cfg.cors_origin);

@@ -2860,8 +2860,8 @@ static int run_qwen4_dflash2_session(EngineT& engine,
             } else {
                 first_tok = sampler.sample_one(logits_host.data(), vocab_size, sp);
             }
-        } else if (pc_on) {
-            // Mid-prompt checkpoint with the drafter's KV window (ingest_context above has run).
+        } else if (pc_on && ingest_from == 0) {
+            // A shorter prefix can only be restored if the drafter ingested it from token zero.
             const int take = plan.checkpoint_len(pos + chunk, prefill_chunk);
             if (take > 0 && prefix_cache->len_possible(take, false, true) &&
                 engine.prefix_snapshot_bytes(take, false) + df.kv_snapshot_bytes(take) <= prefix_cache->max_bytes()) {
@@ -2875,7 +2875,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
             }
         }
         pos += chunk;
-        checkpoint.save_dflash(pos, engine, df);
+        if (ingest_from == 0 || is_last) checkpoint.save_dflash(pos, engine, df);
     }
     auto t_pre1 = std::chrono::steady_clock::now();
     double prefill_ms = std::chrono::duration<double, std::milli>(t_pre1 - t_pre0).count();
