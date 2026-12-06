@@ -8,8 +8,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Docs
+- New [`docs/CASCADIA.md`](docs/CASCADIA.md): when to use open-source Cascadia (`labscommunity/cascadia`) with `xe-serve` and when not to, a route flowchart, which files the two engines share (`tokenizer.json`, `chat_template.jinja`, the `ngram_int8_row128.bin` PLE table) and which they do not (weights, KV and prefix caches), a LAN-only security note, and the planned Cascadia-side `--engine xe-serve` adapter with its 3 Cascadia-side fixes.
+- README: new "Model too big for your card?" section and a docs link to `docs/CASCADIA.md`.
+- The single-card low-VRAM route in README, `docs/QUANTIZATION-TIERS.md` and the plan below now names the experimental `--moe-cache-slots auto` instead of `--moe-host-layers`.
+
 ### Planned for v0.6.0
-- Host-RAM MoE layer split (`--moe-host-layers`) for single-card `1× Arc B570 (10 GB)` and `1× Arc B580 (12 GB)` 35B MoE serving.
+- Host-RAM MoE expert cache (`--moe-cache-slots auto`) for single-card `1× Arc B570 (10 GB)`, `1× Arc B580 (12 GB)` and `1× Arc Pro B50 (16 GB)` 35B MoE serving with ≥32 GB host RAM.
 - Async GPU→GPU Tier-2 snapshot staging + post-`[DONE]` `d2h` drain (#3).
 - LoopCD-Hidden (`--loop-cd-omega`) & looped speculative acceptance calibration (#8).
 - Dynamic/paged KV pool (#5).

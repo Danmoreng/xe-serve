@@ -50,7 +50,7 @@ Every checkpoint uses **one honest effective bits-per-weight** (`tools/xe_census
 
 | Your Rig | Total VRAM | Recommended Tier (`Qwen4-35B-A3B`) | Verified Max Context (BF16 KV) |
 |---|---:|---|---:|
-| **1× Arc B570 / B580** | `10–12 GB` | *v0.6.0 `--moe-host-layers`* *(7B–14B dense today; pair 2× B580 below)* | — |
+| **1× Arc B570 / B580** | `10–12 GB` | *In development: `--moe-cache-slots auto` (≥32 GB host RAM)* *(7B–14B dense today; pair 2× B580 below)* | — |
 | **2× Arc B580 (`--tp 2`)** | `24 GB` | **Compact (`XeBit4.3` · `16.24 GiB` VRAM)** with `--no-mtp` | **`128K`** (`--vram-cap 11.2G`) |
 | **1× Arc Pro B50** | `16 GB` | Experimental **`XeBit3`** (`--no-mtp`) · or `Gemma-4-26B` (`8K int8`) | **`~24K`** |
 | **1× Arc Pro B60** | `24 GB` | **Compact (`XeBit4.3`)** or **Standard (`XeBit4.9`)** | **`224K`** (`256K --no-mtp`) · **`112K`** (`128K` headless / `144K --no-mtp`) |
@@ -63,6 +63,14 @@ Every checkpoint uses **one honest effective bits-per-weight** (`tools/xe_census
 - [Qwen4-35B-A3B (B50 / B60 / B65 / B70 + PLE + DFlash-2 + Looped)](https://huggingface.co/collections/SergiioB/xe-serve-qwen4-35b-a3b-intel-arc-battlemage-6b13db5dbb20ee56eb44363f)
 - [Qwen3.8-27B, Gemma-4-26B & Native Xe2 Models](https://huggingface.co/collections/SergiioB/xe-serve-qwen38-gemma-4-and-xe2-models-6b13db5e1608b0905bca833f)
 - [vLLM-XPU & OpenVINO Arc Pro Models](https://huggingface.co/collections/SergiioB/vllm-xpu-and-openvino-intel-arc-pro-models-6b13db5f63edf4f3aaaaa725)
+
+### Model too big for your card?
+
+1. **Two matching Arc GPUs in one host:** add `--tp 2`. On `2× B70` it beats one card for a single stream (`140.64` vs `116.93 tok/s`, table above).
+2. **One 10–16 GB card (B570, B580, B50) with at least 32 GB host RAM:** `--moe-cache-slots auto` keeps the most-used MoE experts in VRAM and the rest in host RAM. Experimental and not in a release yet.
+3. **No Battlemage GPU, Windows, or several PCs on one LAN:** use open-source [Cascadia](https://github.com/labscommunity/cascadia). It adds reach and capacity, not single-stream speed.
+
+Route flowchart, shared files, and the LAN-only security note: **[`docs/CASCADIA.md`](docs/CASCADIA.md)**.
 
 ---
 
@@ -172,3 +180,4 @@ Built with hardware receipts, bug reports, tests, and upstream artifacts from **
 - **[`docs/QUANTIZATION-TIERS.md`](docs/QUANTIZATION-TIERS.md)** — 4-tier XeBit ladder, GPU picker (`1× B50` → `2× B70`), and `4×512` BF16-ref KL measurements.
 - **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)** — Quiet-host `n=3` `v0.5.0` matrix, historical depth sweeps, B60/B65/B70 community receipts, and parity methodology.
 - **[`docs/DRAFTING-ARCHITECTURE.md`](docs/DRAFTING-ARCHITECTURE.md)** — Speculative decoding & Xe2 kernel design notes.
+- **[`docs/CASCADIA.md`](docs/CASCADIA.md)** — When to split a model across machines with open-source Cascadia, what the two engines share, and the planned Cascadia-side adapter.

@@ -10,8 +10,8 @@
 
 | GPU Configuration | VRAM & Bus | Arch | Recommended Qwen4 Tier | Verified Max Context (BF16 KV) | Notes |
 |---|---|---|---:|---|---|
-| **1× Arc B570** | `10 GB` · `380 GB/s` | `bmg_g21` | *v0.6.0 (`--moe-host-layers`)* | — | 7B–14B dense today; pair **2× B570** for experimental `XeBit3` (~110K) |
-| **1× Arc B580** | `12 GB` · `456 GB/s` | `bmg_g21` | *v0.6.0 (`--moe-host-layers`)* | — | 7B–14B dense today; pair **2× B580** below |
+| **1× Arc B570** | `10 GB` · `380 GB/s` | `bmg_g21` | *In development (`--moe-cache-slots auto`)* | — | 7B–14B dense today; pair **2× B570** for experimental `XeBit3` (~110K) |
+| **1× Arc B580** | `12 GB` · `456 GB/s` | `bmg_g21` | *In development (`--moe-cache-slots auto`)* | — | 7B–14B dense today; pair **2× B580** below |
 | **2× Arc B580 (`--tp 2`)** | `24 GB` · `2× 456 GB/s` | `bmg_g21` | **`XeBit4.3` Compact** (`--no-mtp`) | **`128K`** | Verified fail-closed via `--vram-cap 11.2` per GPU |
 | **1× Arc Pro B50** | `16 GB` · `224 GB/s` | `bmg_g21` | Experimental **`XeBit3`** (`--no-mtp`) | `~24K` BF16 KV | Best 16 GB daily driver: `Gemma-4-26B-A4B XeBit4` (`--kv-dtype int8-shared`, `8K`) |
 | **2× Arc Pro B50 (`--tp 2`)** | `32 GB` · `2× 224 GB/s` | `bmg_g21` | **`XeBit4.9` Standard** | **`256K`** (`320K` Compact) | Verified via `--vram-cap 15.0` per GPU |
@@ -43,7 +43,8 @@ All quality metrics below were measured directly from `xe-serve v0.5.0 --eval-se
 ## 3. Why Legacy Tiers & Draft Rungs Were Consolidated
 
 - **Dropped `High (Edge20 / XeBit5.5)`:** Upgrading only 20 of 40 MoE `down_proj` layers bought ~6% of the all-40 WT2 KL gain for 50% of the bytes; consolidating directly to `XeBit6.1` Ultra gives clean non-overlapping spacing.
-- **Kept `XeBit3` strictly as Experimental `1× B50 (16 GB)` Mini (`--no-mtp`):** Existing `SergiioB/Qwen4-35B-A3B-XeBit3` (`~13.95 GiB` GPU VRAM without MTP) fits `~24K` BF16 KV on 16 GB B50. Single-card `B570 (10 GB)` / `B580 (12 GB)` 35B MoE support will arrive in `v0.6.0` via static host-RAM MoE layers (`--moe-host-layers`), rather than destructive 2-bit quantization.
+- **Kept `XeBit3` strictly as Experimental `1× B50 (16 GB)` Mini (`--no-mtp`):** Existing `SergiioB/Qwen4-35B-A3B-XeBit3` (`~13.95 GiB` GPU VRAM without MTP) fits `~24K` BF16 KV on 16 GB B50. Single-card `B570 (10 GB)` / `B580 (12 GB)` / `B50 (16 GB)` 35B MoE support is in development as `--moe-cache-slots auto`: the most-used MoE experts stay in VRAM and the rest in host RAM (needs ≥32 GB host RAM; experimental, no published speed or quality numbers yet), rather than destructive 2-bit quantization.
+- **No Battlemage GPU, Windows, or several PCs on one LAN:** see [`CASCADIA.md`](CASCADIA.md) for when open-source Cascadia fits, why it adds capacity but not single-stream speed, and which files the two engines share (`ngram_int8_row128.bin` works in both; the `LM4` table is `xe-serve` only).
 - **Superseded `XeBit4`, `XeBit3.6m`, and `PLE-Table`:** Preserved on Hugging Face with top upgrade banners pointing to `XeBit4.9`, `XeBit4.3`, and unified `SergiioB/Qwen4-35B-A3B-PLE`.
 
 ---
