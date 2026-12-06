@@ -3209,16 +3209,17 @@ static void print_usage() {
         "           [--min-p P] [--presence-penalty P] [--frequency-penalty P] [--repetition-penalty P]\n"
         "           [--cors-origin <origin>] [--force-spirv] [--stop-on-eos] [--version]\n\n"
         "  --sse-keep-alive-interval N   Idle streaming heartbeat in seconds (default: 30, 0 disables)\n"
-        "  --moe-cache-slots N|auto|off  Qwen4 MoE: keep N routed experts per layer-equivalent (S = N * layers slots, shared by all layers)\n"
-        "                                on the GPU and the full set in pinned host RAM (LRU, bit-exact). auto spends the free VRAM and keeps\n"
-        "                                all 256 resident when they fit. N: 5..256 (global) or 64..256 (per-layer). Single card,\n"
-        "                                XeBit4.3 / XeBit4.9 only. Env: XE_MOE_CACHE_SLOTS. Default off.\n"
-        "  --moe-cache-policy global|per-layer   global (default): decode evicts the least recently used expert of ANY layer;\n"
+        "  --print-tokens               Print numeric token IDs in --prompt/--chat instead of decoded text\n"
+        "  --moe-cache-slots N|auto|off  Qwen4 MoE / Gemma-4-26B-A4B: keep N routed experts per layer-equivalent on the GPU and the rest\n"
+        "                                in pinned host RAM or checkpoint-backed tiers (LRU, bit-exact). auto sizes N from free VRAM and keeps\n"
+        "                                every expert resident when all fit. Qwen4 global accepts 5..512, per-layer 64..512; Gemma-4 accepts\n"
+        "                                16..128. Single card. Env: XE_MOE_CACHE_SLOTS. Default off.\n"
+        "  --moe-cache-policy global|per-layer   Qwen4: global (default) decode evicts the least recently used expert of ANY layer;\n"
         "                                per-layer: every layer keeps its own N slots. Prefill is per-layer in both. Env: XE_MOE_CACHE_POLICY.\n"
-        "  --moe-host-gb GiB|auto        Pinned host RAM for the routed experts (with --moe-cache-slots). auto (default): the full set when\n"
-        "                                MemAvailable covers it plus 4 GiB, else all the RAM that is free. A value below the routed size caps\n"
-        "                                tier 2 (an LRU of experts in pinned RAM); the rest is read from the checkpoint on a miss (O_DIRECT\n"
-        "                                where the disk allows it; bit-exact). Needs room for 320 experts. Env: XE_MOE_HOST_GB.\n\n"
+        "  --moe-host-gb GiB|auto        Qwen4 MoE only: pinned host RAM for the routed experts (with --moe-cache-slots). auto (default):\n"
+        "                                the full set when MemAvailable covers it plus 4 GiB, else all the RAM that is free. A value below the\n"
+        "                                routed size caps tier 2; the rest is read from the checkpoint on a miss (O_DIRECT where the disk allows it;\n"
+        "                                bit-exact). Needs room for 320 experts. Env: XE_MOE_HOST_GB.\n\n"
         "Supported models (fail-closed DNR-014):\n"
         "  - Qwen3.5 / Qwen3.8 Hybrid (XeBit4, XeBit3.6m, XeBit3) + optional --dflash2\n"
         "  - Inkling-2-Mini (native NVFP4 / MXFP8) + built-in --dspark 1..7\n"
@@ -3309,6 +3310,7 @@ static int run_main(int argc, char** original_argv) {
     bool force_spirv = false;
     bool stop_on_eos = false;
     bool force_greedy = false;
+    bool print_token_ids = false;
     bool enable_thinking = true;
     ThinkEffort default_reasoning_effort = ThinkEffort::High;
     bool prefix_cache_enabled = true;
@@ -3463,6 +3465,7 @@ static int run_main(int argc, char** original_argv) {
         else if (a == "--top-k") { cli_top_k = parse_int(a, next_val(a, i)); set_top_k = true; }
         else if (a == "--seed") seed = parse_u64(a, next_val(a, i));
         else if (a == "--greedy") force_greedy = true;
+        else if (a == "--print-tokens") print_token_ids = true;
         else if (a == "--no-graph") no_graph = true;
         else if (a == "--force-spirv") force_spirv = true;
         else if (a == "--stop-on-eos") stop_on_eos = true;
@@ -3531,10 +3534,8 @@ static int run_main(int argc, char** original_argv) {
             size_t idx = 0;
             int n = 0;
             try { n = std::stoi(moe_cache_arg, &idx); } catch (...) { idx = 0; }
-            const int n_min = moe_cache.global ? 5 : 64;   // global pool: S = N * layers >= 192; per-layer: a 64-expert decode step needs 64 slots per layer
-            if (idx != moe_cache_arg.size() || n < n_min || n > 256) {
-                throw std::runtime_error("--moe-cache-slots must be auto, off, or an integer in " + std::to_string(n_min) + "..256 for --moe-cache-policy " +
-                                         (moe_cache.global ? "global" : "per-layer") + " (got '" + moe_cache_arg + "')");
+            if (idx != moe_cache_arg.size() || n < 5 || n > 512) {
+                throw std::runtime_error("--moe-cache-slots must be auto, off, or an integer in 5..512 (got '" + moe_cache_arg + "')");
             }
             moe_cache.enabled = true;
             moe_cache.slots = n;
@@ -3550,7 +3551,6 @@ static int run_main(int argc, char** original_argv) {
                 throw std::runtime_error("--moe-host-gb must be auto or a positive number of GiB (got '" + moe_host_arg + "')");
             }
             moe_cache.host_gb = gb;
-            if (!moe_cache.enabled) throw std::runtime_error("--moe-host-gb needs --moe-cache-slots <N|auto>: it sizes the host side of the expert cache");
         }
         if (moe_cache.enabled && tp_size > 1) {
             throw std::runtime_error("--moe-cache-slots supports --tp 1 only: the cache plans expert residency per card");
@@ -3580,6 +3580,29 @@ static int run_main(int argc, char** original_argv) {
 
     kernel_dir = resolve_kernel_dir(kernel_dir, explicit_kernels);
     std::string model_type = detect_model_type(model_dir);
+    const bool qwen4_moe_type = (model_type == "qwen4_moe" || model_type == "qwen4_moe_text" ||
+                                 model_type == "qwen4_exp" || model_type == "qwen4_exp_text");
+    if (qwen4_moe_type && moe_cache.enabled && moe_cache.slots > 0) {
+        const int n_min = moe_cache.global ? 5 : 64;
+        if (moe_cache.slots < n_min || moe_cache.slots > 512) {
+            throw std::runtime_error("--moe-cache-slots must be in " + std::to_string(n_min) +
+                                     "..512 for Qwen4 --moe-cache-policy " + (moe_cache.global ? "global" : "per-layer") +
+                                     " (got " + std::to_string(moe_cache.slots) + ")");
+        }
+    }
+    if (qwen4_moe_type && moe_cache.host_gb >= 0.0 && !moe_cache.enabled) {
+        throw std::runtime_error("--moe-host-gb needs --moe-cache-slots <N|auto>: it sizes the host side of the expert cache");
+    }
+    if (model_type == "gemma4") {
+        if (!moe_policy_arg.empty() && moe_policy_arg == "global") {
+            throw std::runtime_error("--moe-cache-policy global is Qwen4 MoE only; Gemma-4 uses per-layer expert cache slots");
+        }
+        if (!moe_host_arg.empty() && moe_host_arg != "auto") {
+            throw std::runtime_error("--moe-host-gb is Qwen4 MoE only; Gemma-4 does not use the Qwen4 host expert tier");
+        }
+    } else if (!qwen4_moe_type && moe_cache.host_gb >= 0.0) {
+        throw std::runtime_error("--moe-host-gb is Qwen4 MoE only (got model_type=" + model_type + ")");
+    }
     if (max_concurrent > 1 && model_type != "qwen4_moe") {
         throw std::runtime_error("--max-concurrent > 1 is currently supported on qwen4_moe only (got model_type=" +
                                  model_type + "); it would be silently ignored");
@@ -3590,8 +3613,8 @@ static int run_main(int argc, char** original_argv) {
     if (kv_quant_str != "bf16" && kv_quant_str != "int8") {
         throw std::runtime_error("--kv-quant must be bf16 or int8 (got " + kv_quant_str + ")");
     }
-    if (kv_quant_str != "bf16" && model_type != "qwen4_moe") {
-        throw std::runtime_error("--kv-quant int8 is currently supported on qwen4_moe only (got model_type=" + model_type + ")");
+    if (kv_quant_str != "bf16" && !qwen4_moe_type) {
+        throw std::runtime_error("--kv-quant int8 is currently supported on Qwen4 MoE model types only (got model_type=" + model_type + ")");
     }
     const bool kv_int8 = (kv_quant_str == "int8");
 
@@ -3786,7 +3809,7 @@ static int run_main(int argc, char** original_argv) {
     // Helper for streaming text CLI output (--chat / --prompt)
     auto make_cli_io = [&](Tokenizer::StreamDecoder*& out_dec) -> SessionIO {
         SessionIO io;
-        if (text_mode) {
+        if (text_mode && !print_token_ids) {
             io.print_tokens = false;
             out_dec = new Tokenizer::StreamDecoder(tok, /*skip_special=*/true);
             io.on_token = [out_dec](int32_t tid, const xe2::TokenLogprobInfo*) -> bool {
@@ -4228,7 +4251,7 @@ static int run_main(int argc, char** original_argv) {
     else if (kv_dtype_str == "int8-shared") kv_dtype = xe2::KvDtype::INT8_SHARED;
     else { std::fprintf(stderr, "Unsupported --kv-dtype: %s\n", kv_dtype_str.c_str()); return 1; }
     int chunk = (prefill_chunk > 0) ? prefill_chunk : 128;
-    xe2::Gemma4Engine engine(l0, kernel_dir, model_dir, max_seq, kv_dtype);
+    xe2::Gemma4Engine engine(l0, kernel_dir, model_dir, max_seq, kv_dtype, moe_cache);
     if (no_graph) engine.use_graph_replay_ = false;
     if (serve_mode) {
         return serve_or_repl(make_http_cfg(), tok, [&](const GenerateRequest& req, TokenCallback cb) {

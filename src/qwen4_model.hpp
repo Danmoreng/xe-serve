@@ -116,16 +116,6 @@ inline bool q4_is_i8_tier(const Q4MoE& m)   { return m.bits == 8 && (m.group_siz
 // qwen4_i8_gemm_xmx_fast read. A checkpoint INT8 tensor must never reach those kernels.
 inline bool q4_is_vnni_row_i8(const Q4Linear& l) { return l.bits == 8 && l.group_size == 0 && l.had_block == 0; }
 
-// GPU LRU routed-expert cache (--moe-cache-slots <N|auto|off>, XE_MOE_CACHE_SLOTS). Opt-in: off keeps every
-// routed expert resident, exactly as before. enabled with slots == 0 means "auto".
-struct MoeCacheOptions {
-    bool enabled = false;
-    bool global = true;           // --moe-cache-policy global (default) | per-layer
-    int  slots = 0;               // slots per layer-equivalent N (S = N * layers; global 5..256, per-layer 64..256); 0 = size from free VRAM
-    uint64_t reserve_bytes = 0;   // VRAM auto-sizing leaves free for allocations made after the engine (Vision, DFlash drafter)
-    double host_gb = -1.0;        // --moe-host-gb: pinned host RAM for routed experts, in GiB; < 0 = auto (full mirror when it fits, else tier 2 + tier 3)
-};
-
 struct Q4HyperConn {
     void* hc_norm = nullptr;  // [4*H] BF16 (1+w)
     Q4Linear down_proj;       // [4*H -> 256]

@@ -159,6 +159,59 @@ PackedLinear load_fused_linear(L0Runtime& l0, const SafetensorsStore& st, Stagin
     return out;
 }
 
+
+// Pack one checkpoint expert into the contiguous expert-major q/u/d layout shared by the stock
+// monolithic upload and the pinned MoE-cache mirror. gate_up fuses gate|up along N.
+void pack_gemma4_moe_expert(const SafetensorsStore& st, const std::string& layer_pfx, int e,
+                            int K, int N_single, bool fuse_gate_up,
+                            int32_t* qd, int16_t* ud, float* dd) {
+    const int N_tot = fuse_gate_up ? (2 * N_single) : N_single;
+    const int q_rows = K / 8;
+    const int u_rows = K / 64;
+    const size_t per_e_q = (size_t)q_rows * N_tot * sizeof(int32_t);
+    const size_t per_e_u = (size_t)u_rows * N_tot * sizeof(int16_t);
+    const size_t per_e_d = (size_t)N_tot * sizeof(float);
+    const std::string ep = layer_pfx + ".experts." + std::to_string(e);
+    if (fuse_gate_up) {
+        const auto& gq = st.get(ep + ".gate_proj.qweight");
+        const auto& gu = st.get(ep + ".gate_proj.scales");
+        const auto& gd = st.get(ep + ".gate_proj.scale_super");
+        const auto& uq = st.get(ep + ".up_proj.qweight");
+        const auto& uu = st.get(ep + ".up_proj.scales");
+        const auto& ud_t = st.get(ep + ".up_proj.scale_super");
+        check_tensor(gq, ep + ".gate_proj.qweight",     "I32", {q_rows, N_single});
+        check_tensor(gu, ep + ".gate_proj.scales",      "I16", {u_rows, N_single});
+        check_tensor(gd, ep + ".gate_proj.scale_super", "F32", {N_single});
+        check_tensor(uq, ep + ".up_proj.qweight",       "I32", {q_rows, N_single});
+        check_tensor(uu, ep + ".up_proj.scales",        "I16", {u_rows, N_single});
+        check_tensor(ud_t, ep + ".up_proj.scale_super", "F32", {N_single});
+        const int32_t* gqs = reinterpret_cast<const int32_t*>(gq.data);
+        const int32_t* uqs = reinterpret_cast<const int32_t*>(uq.data);
+        for (int r = 0; r < q_rows; ++r) {
+            std::memcpy(qd + (size_t)r * N_tot,            gqs + (size_t)r * N_single, (size_t)N_single * sizeof(int32_t));
+            std::memcpy(qd + (size_t)r * N_tot + N_single, uqs + (size_t)r * N_single, (size_t)N_single * sizeof(int32_t));
+        }
+        const int16_t* gus = reinterpret_cast<const int16_t*>(gu.data);
+        const int16_t* uus = reinterpret_cast<const int16_t*>(uu.data);
+        for (int r = 0; r < u_rows; ++r) {
+            std::memcpy(ud + (size_t)r * N_tot,            gus + (size_t)r * N_single, (size_t)N_single * sizeof(int16_t));
+            std::memcpy(ud + (size_t)r * N_tot + N_single, uus + (size_t)r * N_single, (size_t)N_single * sizeof(int16_t));
+        }
+        std::memcpy(dd,            gd.data,   (size_t)N_single * sizeof(float));
+        std::memcpy(dd + N_single, ud_t.data, (size_t)N_single * sizeof(float));
+    } else {
+        const auto& dq = st.get(ep + ".down_proj.qweight");
+        const auto& du = st.get(ep + ".down_proj.scales");
+        const auto& dd_t = st.get(ep + ".down_proj.scale_super");
+        check_tensor(dq, ep + ".down_proj.qweight",       "I32", {q_rows, N_single});
+        check_tensor(du, ep + ".down_proj.scales",        "I16", {u_rows, N_single});
+        check_tensor(dd_t, ep + ".down_proj.scale_super", "F32", {N_single});
+        std::memcpy(qd, dq.data, per_e_q);
+        std::memcpy(ud, du.data, per_e_u);
+        std::memcpy(dd, dd_t.data, per_e_d);
+    }
+}
+
 PackedMoE load_moe_experts(L0Runtime& l0, const SafetensorsStore& st, StagingBuf& stage,
                            const std::string& layer_pfx, int E, int K, int N_single,
                            bool fuse_gate_up, int had_block) {
@@ -194,50 +247,11 @@ PackedMoE load_moe_experts(L0Runtime& l0, const SafetensorsStore& st, StagingBuf
 
         for (int j = 0; j < ec; ++j) {
             int e = e0 + j;
-            std::string ep = layer_pfx + ".experts." + std::to_string(e);
             int32_t* qd = reinterpret_cast<int32_t*>(sq_base + (size_t)j * per_e_q);
             int16_t* ud = reinterpret_cast<int16_t*>(su_base + (size_t)j * per_e_u);
             float*   dd = reinterpret_cast<float*>(sd_base + (size_t)j * per_e_d);
 
-            if (fuse_gate_up) {
-                const auto& gq = st.get(ep + ".gate_proj.qweight");
-                const auto& gu = st.get(ep + ".gate_proj.scales");
-                const auto& gd = st.get(ep + ".gate_proj.scale_super");
-                const auto& uq = st.get(ep + ".up_proj.qweight");
-                const auto& uu = st.get(ep + ".up_proj.scales");
-                const auto& ud_t = st.get(ep + ".up_proj.scale_super");
-                check_tensor(gq, ep + ".gate_proj.qweight",     "I32", {q_rows, N_single});
-                check_tensor(gu, ep + ".gate_proj.scales",      "I16", {u_rows, N_single});
-                check_tensor(gd, ep + ".gate_proj.scale_super", "F32", {N_single});
-                check_tensor(uq, ep + ".up_proj.qweight",       "I32", {q_rows, N_single});
-                check_tensor(uu, ep + ".up_proj.scales",        "I16", {u_rows, N_single});
-                check_tensor(ud_t, ep + ".up_proj.scale_super", "F32", {N_single});
-
-                const int32_t* gqs = reinterpret_cast<const int32_t*>(gq.data);
-                const int32_t* uqs = reinterpret_cast<const int32_t*>(uq.data);
-                for (int r = 0; r < q_rows; ++r) {
-                    std::memcpy(qd + (size_t)r * N_tot,            gqs + (size_t)r * N_single, (size_t)N_single * sizeof(int32_t));
-                    std::memcpy(qd + (size_t)r * N_tot + N_single, uqs + (size_t)r * N_single, (size_t)N_single * sizeof(int32_t));
-                }
-                const int16_t* gus = reinterpret_cast<const int16_t*>(gu.data);
-                const int16_t* uus = reinterpret_cast<const int16_t*>(uu.data);
-                for (int r = 0; r < u_rows; ++r) {
-                    std::memcpy(ud + (size_t)r * N_tot,            gus + (size_t)r * N_single, (size_t)N_single * sizeof(int16_t));
-                    std::memcpy(ud + (size_t)r * N_tot + N_single, uus + (size_t)r * N_single, (size_t)N_single * sizeof(int16_t));
-                }
-                std::memcpy(dd,            gd.data,   (size_t)N_single * sizeof(float));
-                std::memcpy(dd + N_single, ud_t.data, (size_t)N_single * sizeof(float));
-            } else {
-                const auto& dq = st.get(ep + ".down_proj.qweight");
-                const auto& du = st.get(ep + ".down_proj.scales");
-                const auto& dd_t = st.get(ep + ".down_proj.scale_super");
-                check_tensor(dq, ep + ".down_proj.qweight",     "I32", {q_rows, N_single});
-                check_tensor(du, ep + ".down_proj.scales",      "I16", {u_rows, N_single});
-                check_tensor(dd_t, ep + ".down_proj.scale_super", "F32", {N_single});
-                std::memcpy(qd, dq.data, per_e_q);
-                std::memcpy(ud, du.data, per_e_u);
-                std::memcpy(dd, dd_t.data, per_e_d);
-            }
+            pack_gemma4_moe_expert(st, layer_pfx, e, K, N_single, fuse_gate_up, qd, ud, dd);
         }
         l0.h2d(static_cast<uint8_t*>(out.q_pack) + (size_t)e0 * per_e_q, sq_base, (size_t)ec * per_e_q);
         l0.h2d(static_cast<uint8_t*>(out.u_pack) + (size_t)e0 * per_e_u, su_base, (size_t)ec * per_e_u);
@@ -268,16 +282,27 @@ void* upload_raw(L0Runtime& l0, const SafetensorsStore& st, const std::string& n
     return dev;
 }
 
+uint64_t mem_available_bytes() {
+    std::ifstream f("/proc/meminfo");
+    std::string line;
+    while (std::getline(f, line)) {
+        if (line.rfind("MemAvailable:", 0) == 0) return std::strtoull(line.c_str() + 13, nullptr, 10) * 1024ULL;
+    }
+    return 0;
+}
+
 } // namespace
 
 Gemma4Engine::Gemma4Engine(L0Runtime& l0, const std::string& kernel_dir,
-                           const std::string& model_dir, int max_seq, KvDtype kv_dtype)
-    : l0_(l0), max_seq_(max_seq), kv_dtype_(kv_dtype) {
+                           const std::string& model_dir, int max_seq, KvDtype kv_dtype,
+                           const MoeCacheOptions& moe_cache)
+    : l0_(l0), max_seq_(max_seq), kv_dtype_(kv_dtype), moe_opt_(moe_cache) {
     auto t0 = std::chrono::steady_clock::now();
     load_kernels(kernel_dir);
     load_config_and_weights(model_dir);
     alloc_scratch_and_kv();
-    record_m1_graphs();
+    init_moe_cache();
+    if (use_graph_replay_) record_m1_graphs();
     l0_.sync();
     auto t1 = std::chrono::steady_clock::now();
     double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -286,6 +311,29 @@ Gemma4Engine::Gemma4Engine(L0Runtime& l0, const std::string& kernel_dir,
                 l0_.alloc_device_bytes_ / (1024.0 * 1024.0 * 1024.0),
                 l0_.total_vram_bytes_ / (1024.0 * 1024.0 * 1024.0),
                 max_seq_);
+}
+
+Gemma4Engine::~Gemma4Engine() {
+    if (moe_slots_ > 0 && (moe_stats_.hits + moe_stats_.misses + moe_stats_.pre_hits + moe_stats_.pre_misses) > 0) {
+        std::fprintf(stderr, "%s\n", moe_cache_summary().c_str());
+    }
+}
+
+std::string Gemma4Engine::moe_cache_summary() const {
+    const auto& st = moe_stats_;
+    char buf[768];
+    const double dec_total = (double)(st.hits + st.misses);
+    const double pre_total = (double)(st.pre_hits + st.pre_misses);
+    std::snprintf(buf, sizeof(buf),
+        "[moe-cache] slots=%d/%d VRAM=%.2f GiB pinned-host=%.2f GiB | decode: hit %.1f%% (%llu/%llu) %.2f misses/token "
+        "(all layers) over %llu tokens | prefill: %llu chunks %llu waves hit %.1f%% (%llu/%llu) | H2D %.2f GiB | stage %.1f ms route %.1f ms",
+        moe_slots_, cfg_.num_experts, moe_slot_vram_bytes_ / 1073741824.0, moe_pinned_bytes_ / 1073741824.0,
+        dec_total > 0 ? 100.0 * (double)st.hits / dec_total : 0.0, (unsigned long long)st.hits, (unsigned long long)dec_total,
+        st.dec_tokens > 0 ? (double)st.misses / (double)st.dec_tokens : 0.0,
+        (unsigned long long)st.dec_tokens, (unsigned long long)st.pre_chunks, (unsigned long long)st.pre_waves,
+        pre_total > 0 ? 100.0 * (double)st.pre_hits / pre_total : 0.0, (unsigned long long)st.pre_hits, (unsigned long long)pre_total,
+        st.bytes_h2d / 1073741824.0, st.stage_ms, st.route_ms);
+    return buf;
 }
 
 void Gemma4Engine::load_kernels(const std::string& kdir) {
@@ -399,7 +447,7 @@ void Gemma4Engine::load_config_and_weights(const std::string& model_dir) {
     }
     // Pre-upload fail-closed VRAM budget check (protects 16GB B50 / 24GB B60 / B65 / B70 before weight upload)
     {
-        size_t est_weights = (size_t)(14.2 * 1073741824.0);
+        size_t est_weights = moe_opt_.enabled ? (size_t)(2.5 * 1073741824.0) : (size_t)(14.2 * 1073741824.0);
         int sliding_ring = cfg_.sliding_window + max_batch_ + 64;
         size_t est_kv = 0;
         for (int l = 0; l < cfg_.num_layers; ++l) {
@@ -435,10 +483,19 @@ void Gemma4Engine::load_config_and_weights(const std::string& model_dir) {
         signs_by_k_[K] = d_s;
     }
 
-    SafetensorsStore st;
-    st.open_dir(model_dir);
+    SafetensorsStore local_st;
+    SafetensorsStore* stp = &local_st;
+    if (moe_opt_.enabled) {
+        moe_owned_store_ = std::make_unique<SafetensorsStore>();
+        moe_owned_store_->open_dir(model_dir);
+        stp = moe_owned_store_.get();
+    } else {
+        local_st.open_dir(model_dir);
+    }
+    SafetensorsStore& st = *stp;
 
     std::string pfx = st.has("model.language_model.embed_tokens.weight") ? "model.language_model" : "model";
+    if (moe_opt_.enabled) moe_pfx_ = pfx;
     embed_tokens_ = upload_raw(l0_, st, pfx + ".embed_tokens.weight", "BF16", (size_t)cfg_.vocab_size * cfg_.hidden_size);
     final_norm_   = upload_raw(l0_, st, pfx + ".norm.weight", "BF16", (size_t)cfg_.hidden_size);
 
@@ -481,13 +538,19 @@ void Gemma4Engine::load_config_and_weights(const std::string& model_dir) {
         lw.mlp_gate_up = load_fused_linear(l0_, st, stage, {lp + ".mlp.gate_proj", lp + ".mlp.up_proj"}, 128, cfg_.hidden_size, 2 * cfg_.intermediate_size);
         lw.mlp_down    = load_fused_linear(l0_, st, stage, {lp + ".mlp.down_proj"}, 64, cfg_.intermediate_size, cfg_.hidden_size); // K=2112 -> Had64!
 
-        lw.exp_gate_up = load_moe_experts(l0_, st, stage, lp, cfg_.num_experts,
-                                          cfg_.hidden_size, cfg_.moe_intermediate_size, true, 128);
-        lw.exp_down    = load_moe_experts(l0_, st, stage, lp, cfg_.num_experts,
-                                          cfg_.moe_intermediate_size, cfg_.hidden_size, false, 64); // K=704 -> Had64!
+        if (moe_opt_.enabled) {
+            // Routed experts are sized after alloc_scratch_and_kv() so the cache can use the true free VRAM.
+            lw.exp_gate_up = {nullptr, nullptr, nullptr, nullptr, cfg_.num_experts, cfg_.hidden_size, 2 * cfg_.moe_intermediate_size, 128};
+            lw.exp_down    = {nullptr, nullptr, nullptr, nullptr, cfg_.num_experts, cfg_.moe_intermediate_size, cfg_.hidden_size, 64};
+        } else {
+            lw.exp_gate_up = load_moe_experts(l0_, st, stage, lp, cfg_.num_experts,
+                                              cfg_.hidden_size, cfg_.moe_intermediate_size, true, 128);
+            lw.exp_down    = load_moe_experts(l0_, st, stage, lp, cfg_.num_experts,
+                                              cfg_.moe_intermediate_size, cfg_.hidden_size, false, 64); // K=704 -> Had64!
+        }
     }
     l0_.sync();
-    st.close_all(); // Release mmap pages immediately!
+    if (!moe_opt_.enabled) st.close_all(); // Release mmap pages immediately when no pinned-mirror census follows.
 }
 
 void Gemma4Engine::alloc_scratch_and_kv() {
@@ -595,18 +658,19 @@ void Gemma4Engine::alloc_scratch_and_kv() {
     // XMX prefill (W4A8 dense + bucketed W4A16 Digit-DPAS MoE) static scratch arena
     int P_max = M * cfg_.top_k;
     int B_moe = cfg_.num_experts + 1;
-    int max_tiles = std::min(P_max, P_max / 16 + std::min(B_moe, P_max));
+    int max_tiles = P_max / 16 + B_moe;
     d_xi8_        = l0_.alloc_device((size_t)M * 8192, 64);
     d_sx_         = l0_.alloc_device((size_t)M * sizeof(float), 64);
     d_ci32_dummy_ = l0_.alloc_device(64, 64);
     d_moe_counts_ = l0_.alloc_device((size_t)B_moe * sizeof(int), 64);
     d_moe_perm_   = l0_.alloc_device((size_t)P_max * sizeof(int), 64);
     d_moe_tiles_  = l0_.alloc_device((size_t)max_tiles * 3 * sizeof(int), 64);
-    d_moe_ntiles_ = l0_.alloc_device(64, 64);
+    d_moe_ntiles_ = l0_.alloc_device(64 * sizeof(int), 64);
     d_moe_xi8_in_ = l0_.alloc_device((size_t)2 * M * H, 64);
     d_moe_sx_in_  = l0_.alloc_device((size_t)M * sizeof(float), 64);
     d_moe_xi8_    = l0_.alloc_device((size_t)2 * P_max * H, 64);
     d_moe_sx_     = l0_.alloc_device((size_t)P_max * sizeof(float), 64);
+    l0_.memset_zero(d_exp_gu_, (size_t)M * cfg_.top_k * 2 * cfg_.moe_intermediate_size * 2);
 
     h_tok_ids_   = static_cast<int*>(l0_.alloc_host((size_t)M * 256 * sizeof(int), 64));
     h_positions_ = static_cast<int*>(l0_.alloc_host((size_t)M * 256 * sizeof(int), 64));
@@ -656,6 +720,418 @@ void Gemma4Engine::launch_dense_linear(const PackedLinear& lin, void* x, void* o
     l0_.launch(k_dpas, gx, gy, 1, lx, 1, 1,
                d_xi8_, lin.q_pack, lin.u_pack, d_sx_, lin.d_row, lin.bias_corr,
                out, d_ci32_dummy_, M, lin.N, lin.K, dump);
+}
+
+// =========================================================================
+// GPU LRU routed-expert cache (--moe-cache-slots)
+// =========================================================================
+void Gemma4Engine::init_moe_cache() {
+    if (!moe_opt_.enabled) return;
+    constexpr uint64_t GiB = 1ULL << 30;
+    const int E = cfg_.num_experts;
+    const int H = cfg_.hidden_size;
+    const int I = cfg_.moe_intermediate_size;
+    const int L = cfg_.num_layers;
+    if (!moe_owned_store_) throw std::runtime_error("Fail-closed: Gemma-4 MoE cache lost its checkpoint store");
+    const SafetensorsStore& st = *moe_owned_store_;
+
+    const uint64_t eg_q = (uint64_t)(H / 8) * (2 * I) * 4;
+    const uint64_t eg_u = (uint64_t)(H / 64) * (2 * I) * 2;
+    const uint64_t eg_d = (uint64_t)(2 * I) * 4;
+    const uint64_t ed_q = (uint64_t)(I / 8) * H * 4;
+    const uint64_t ed_u = (uint64_t)(I / 64) * H * 2;
+    const uint64_t ed_d = (uint64_t)H * 4;
+    const uint64_t bytes_per_expert_all_layers = (uint64_t)L * ((eg_q + eg_u + eg_d) + (ed_q + ed_u + ed_d));
+    const uint64_t pinned_store_bytes = bytes_per_expert_all_layers * (uint64_t)E;
+
+    const uint64_t total = l0_.total_vram_bytes_;
+    const uint64_t used = l0_.alloc_device_bytes_;
+    const uint64_t margin = GiB + moe_opt_.reserve_bytes + (64ULL << 20);
+    const uint64_t free_bytes = (total > used + margin) ? (total - used - margin) : 0;
+    int K = moe_opt_.slots;
+    const bool full_fits = free_bytes >= pinned_store_bytes;
+    if (K == 0) K = full_fits ? E : (int)std::min<uint64_t>((uint64_t)(E - 1), free_bytes / bytes_per_expert_all_layers);
+
+    if (K >= E) {
+        if (!full_fits) {
+            throw std::runtime_error("Fail-closed: --moe-cache-slots " + std::to_string(K) + " keeps all " + std::to_string(E) +
+                                     " experts resident but they need " + std::to_string(pinned_store_bytes / (double)GiB).substr(0, 5) +
+                                     " GiB and only " + std::to_string(free_bytes / (double)GiB).substr(0, 5) + " GiB is free");
+        }
+        StagingBuf stage(l0_, 48ULL * 1024 * 1024);
+        for (int l = 0; l < L; ++l) {
+            if (l > 0) st.drop_pages();
+            const std::string lp = moe_pfx_ + ".layers." + std::to_string(l);
+            layers_[l].exp_gate_up = load_moe_experts(l0_, st, stage, lp, E, H, I, true, 128);
+            layers_[l].exp_down    = load_moe_experts(l0_, st, stage, lp, E, I, H, false, 64);
+        }
+        l0_.sync();
+        moe_owned_store_.reset();
+        moe_slots_ = 0;
+        use_graph_replay_ = true;
+        std::fprintf(stderr, "[moe-cache] all %d experts fit (%.2f GiB of %.2f GiB free): stock resident path, graph replay on\n",
+                     E, pinned_store_bytes / (double)GiB, free_bytes / (double)GiB);
+        return;
+    }
+
+    if (K < 16) {
+        char buf[768];
+        std::snprintf(buf, sizeof(buf),
+            "Fail-closed: --moe-cache-slots %s gives K=%d slots per layer; Gemma-4 needs K >= 16 so decode can micro-batch "
+            "at least one token per wave. Free VRAM after weights, KV and arena is %.2f GiB; one slot across %d layers costs %.1f MiB. "
+            "Free more VRAM: a smaller --max-seq, --kv-dtype int8-shared, or a larger --vram-cap/device.",
+            moe_opt_.slots == 0 ? "auto" : std::to_string(moe_opt_.slots).c_str(), K, free_bytes / (double)GiB, L,
+            bytes_per_expert_all_layers / 1048576.0);
+        throw std::runtime_error(buf);
+    }
+    const uint64_t mem_avail = mem_available_bytes();
+    if (mem_avail < pinned_store_bytes + 4 * GiB) {
+        char buf[384];
+        std::snprintf(buf, sizeof(buf),
+            "Fail-closed: --moe-cache-slots needs the routed experts mirrored in pinned host RAM (%.2f GiB) plus 4 GiB headroom, "
+            "but MemAvailable is %.2f GiB. Free host RAM or use a card with more VRAM.",
+            pinned_store_bytes / (double)GiB, mem_avail / (double)GiB);
+        throw std::runtime_error(buf);
+    }
+
+    moe_caches_.resize(L);
+    for (int l = 0; l < L; ++l) {
+        auto& lc = moe_caches_[l];
+        auto& lw = layers_[l];
+        lw.moe_cache_idx = l;
+        lc.slot_of.assign(E, -1);
+        lc.expert_of.assign(K, -1);
+        lc.stamp.assign(K, 0);
+        lc.mark.assign(E, 0);
+        lc.tensors.resize(6);
+        const std::string lp = moe_pfx_ + ".layers." + std::to_string(l);
+        const uint64_t per_e[6] = {eg_q, eg_u, eg_d, ed_q, ed_u, ed_d};
+        void** devslots[6] = {&lw.exp_gate_up.q_pack, &lw.exp_gate_up.u_pack, &lw.exp_gate_up.d_row,
+                              &lw.exp_down.q_pack,    &lw.exp_down.u_pack,    &lw.exp_down.d_row};
+        for (int t = 0; t < 6; ++t) {
+            lc.tensors[t].per_expert = per_e[t];
+            lc.tensors[t].host = static_cast<uint8_t*>(l0_.alloc_host((size_t)per_e[t] * E, 4096));
+            lc.tensors[t].dev = l0_.alloc_device((size_t)per_e[t] * K, 64);
+            *devslots[t] = lc.tensors[t].dev;
+            moe_pinned_bytes_ += (uint64_t)per_e[t] * E;
+            moe_slot_vram_bytes_ += (uint64_t)per_e[t] * K;
+        }
+        for (int e = 0; e < E; ++e) {
+            pack_gemma4_moe_expert(st, lp, e, H, I, true,
+                reinterpret_cast<int32_t*>(lc.tensors[0].host + (size_t)e * eg_q),
+                reinterpret_cast<int16_t*>(lc.tensors[1].host + (size_t)e * eg_u),
+                reinterpret_cast<float*>(lc.tensors[2].host + (size_t)e * eg_d));
+            pack_gemma4_moe_expert(st, lp, e, I, H, false,
+                reinterpret_cast<int32_t*>(lc.tensors[3].host + (size_t)e * ed_q),
+                reinterpret_cast<int16_t*>(lc.tensors[4].host + (size_t)e * ed_u),
+                reinterpret_cast<float*>(lc.tensors[5].host + (size_t)e * ed_d));
+        }
+        st.drop_pages();
+        lw.exp_gate_up.E = K;
+        lw.exp_down.E = K;
+    }
+
+    moe_slots_ = K;
+    use_graph_replay_ = false;
+    if (!l0_.init_copy_engine()) {
+        std::fprintf(stderr, "[moe-cache] no copy-only engine on this device: expert uploads run on the compute list (no overlap)\n");
+    }
+
+    const int P_max = max_batch_ * cfg_.top_k;
+    const int B_moe = E + 1;
+    const int max_tiles = P_max / 16 + B_moe;
+    d_slot_ids_  = l0_.alloc_device(64 * sizeof(int), 64);
+    h_topk_ids_  = static_cast<int*>(l0_.alloc_host((size_t)P_max * sizeof(int), 64));
+    h_slot_ids_  = static_cast<int*>(l0_.alloc_host(64 * sizeof(int), 64));
+    h_moe_perm_  = static_cast<int*>(l0_.alloc_host((size_t)P_max * sizeof(int), 64));
+    h_moe_tiles_ = static_cast<int*>(l0_.alloc_host((size_t)max_tiles * 3 * sizeof(int), 64));
+    h_moe_nt_    = static_cast<int*>(l0_.alloc_host(64 * sizeof(int), 64));
+
+    moe_owned_store_.reset();
+    std::fprintf(stderr,
+        "[moe-cache] Gemma-4 K=%d of %d slots/layer x %d layers: VRAM %.2f GiB (free before %.2f GiB), pinned host %.2f GiB, %s copy engine; device total %.2f GiB of %.2f GiB\n",
+        K, E, L, moe_slot_vram_bytes_ / (double)GiB, free_bytes / (double)GiB, moe_pinned_bytes_ / (double)GiB,
+        l0_.has_copy_engine() ? "BCS" : "no", l0_.alloc_device_bytes_ / (double)GiB, total / (double)GiB);
+}
+
+int Gemma4Engine::moe_cache_victim(MoeLayerCache& lc) const {
+    int best = -1;
+    uint64_t best_stamp = UINT64_MAX;
+    for (int s = 0; s < moe_slots_; ++s) {
+        if (lc.stamp[s] >= moe_tick_) continue;
+        if (lc.stamp[s] < best_stamp) { best_stamp = lc.stamp[s]; best = s; }
+    }
+    return best;
+}
+
+void Gemma4Engine::moe_cache_issue_loads(MoeLayerCache& lc, const std::vector<std::pair<int,int>>& loads, bool via_bcs) {
+    if (loads.empty()) return;
+    const size_t n_copies = loads.size() * lc.tensors.size();
+    size_t done = 0;
+    for (const auto& [e, slot] : loads) {
+        for (const auto& t : lc.tensors) {
+            void* dst = static_cast<uint8_t*>(t.dev) + (size_t)slot * t.per_expert;
+            const void* src = t.host + (size_t)e * t.per_expert;
+            ++done;
+            if (via_bcs) l0_.h2d_bcs_async(dst, src, t.per_expert, done == n_copies);
+            else l0_.h2d(dst, src, t.per_expert);
+            moe_stats_.bytes_h2d += t.per_expert;
+        }
+    }
+}
+
+void Gemma4Engine::moe_cache_wait_loads() {
+    if (!moe_loads_pending_) return;
+    l0_.wait_bcs_on_ccs();
+    moe_loads_pending_ = false;
+}
+
+bool Gemma4Engine::moe_cache_route_range(const Gemma4LayerWeights& lw, int pair0, int pairs, bool count_stats, bool via_bcs) {
+    using clk = std::chrono::steady_clock;
+    const auto t0 = clk::now();
+    const int E = cfg_.num_experts;
+    auto& lc = moe_caches_[lw.moe_cache_idx];
+    const void* d_ids = static_cast<const int*>(d_topk_ids_) + pair0;
+    l0_.d2h(h_topk_ids_, d_ids, (size_t)pairs * sizeof(int));
+    l0_.sync();
+    const auto t1 = clk::now();
+
+    std::vector<uint8_t> seen(E, 0);
+    int n_uniq = 0;
+    for (int p = 0; p < pairs; ++p) {
+        const int e = h_topk_ids_[p];
+        if (e < 0 || e >= E) throw std::runtime_error("Fail-closed: router produced expert id " + std::to_string(e) + " outside [0, " + std::to_string(E) + ")");
+        if (!seen[e]) { seen[e] = 1; ++n_uniq; }
+    }
+    if (count_stats && lw.moe_cache_idx == 0) {
+        ++moe_stats_.dec_steps;
+        moe_stats_.dec_tokens += (uint64_t)(pairs / cfg_.top_k);
+    }
+    if (n_uniq > moe_slots_) {
+        moe_stats_.route_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        return false;
+    }
+
+    const uint64_t tick = ++moe_tick_;
+    std::vector<int> uniq;
+    uniq.reserve((size_t)n_uniq);
+    for (int p = 0; p < pairs; ++p) {
+        const int e = h_topk_ids_[p];
+        if (lc.mark[e] != tick) { lc.mark[e] = tick; uniq.push_back(e); }
+    }
+    for (int e : uniq) {
+        const int sl = lc.slot_of[e];
+        if (sl >= 0) { lc.stamp[sl] = tick; ++moe_stats_.hits; }
+    }
+    std::vector<std::pair<int,int>> loads;
+    for (int e : uniq) {
+        if (lc.slot_of[e] >= 0) continue;
+        const int sl = moe_cache_victim(lc);
+        if (sl < 0) throw std::runtime_error("Fail-closed: Gemma-4 MoE cache has no free slot for a decode chunk (K=" + std::to_string(moe_slots_) + ")");
+        if (lc.expert_of[sl] >= 0) lc.slot_of[lc.expert_of[sl]] = -1;
+        lc.expert_of[sl] = e;
+        lc.slot_of[e] = sl;
+        lc.stamp[sl] = tick;
+        loads.emplace_back(e, sl);
+        ++moe_stats_.misses;
+    }
+    for (int p = 0; p < pairs; ++p) h_slot_ids_[p] = lc.slot_of[h_topk_ids_[p]];
+    if (!loads.empty()) {
+        const bool use_bcs = via_bcs && l0_.has_copy_engine();
+        if (use_bcs) l0_.bcs_begin();
+        moe_cache_issue_loads(lc, loads, use_bcs);
+        moe_loads_pending_ = use_bcs;
+    }
+    l0_.h2d(d_slot_ids_, h_slot_ids_, (size_t)pairs * sizeof(int));
+    const auto t2 = clk::now();
+    moe_stats_.route_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+    moe_stats_.stage_ms += std::chrono::duration<double, std::milli>(t2 - t1).count();
+    return (int)uniq.size() <= moe_slots_;
+}
+
+bool Gemma4Engine::moe_cache_route(const Gemma4LayerWeights& lw, int M) {
+    return moe_cache_route_range(lw, 0, M * cfg_.top_k, true, true);
+}
+
+void Gemma4Engine::moe_cache_decode_microbatched(const Gemma4LayerWeights& lw, int M) {
+    const int H = cfg_.hidden_size;
+    const int I = cfg_.moe_intermediate_size;
+    const int m_sub = std::max(1, moe_slots_ / cfg_.top_k);
+    const auto& eg = lw.exp_gate_up;
+    const auto& ed = lw.exp_down;
+    for (int t0 = 0; t0 < M; t0 += m_sub) {
+        const int mc = std::min(m_sub, M - t0);
+        const int pairs = mc * cfg_.top_k;
+        const int pair0 = t0 * cfg_.top_k;
+        moe_cache_route_range(lw, pair0, pairs, false, false); // CCS copies are in-order before these kernels
+        uint16_t* x = static_cast<uint16_t*>(d_moe_in_) + (size_t)t0 * H;
+        uint16_t* gu = static_cast<uint16_t*>(d_exp_gu_) + (size_t)pair0 * 2 * I;
+        uint16_t* act = static_cast<uint16_t*>(d_exp_act_) + (size_t)pair0 * I;
+        uint16_t* dn = static_cast<uint16_t*>(d_exp_down_) + (size_t)pair0 * H;
+        uint32_t gx = (uint32_t)((eg.N + 31) / 32);
+        l0_.launch(k_moe128_, gx, (uint32_t)pairs, 1, 128, 1, 1,
+                   x, signs_by_k_.at(eg.K), eg.q_pack, eg.u_pack, eg.d_row, eg.bias_corr,
+                   d_slot_ids_, gu, eg.N, eg.K, eg.E, cfg_.top_k);
+        l0_.launch(k_gelu_mul_, (uint32_t)((I + 255) / 256), (uint32_t)pairs, 1, 256, 1, 1,
+                   gu, act, I);
+        uint32_t gx2 = (uint32_t)((ed.N + 31) / 32);
+        int in_div_1 = 1;
+        l0_.launch(k_moe64_, gx2, (uint32_t)pairs, 1, 128, 1, 1,
+                   act, signs_by_k_.at(ed.K), ed.q_pack, ed.u_pack, ed.d_row, ed.bias_corr,
+                   d_slot_ids_, dn, ed.N, ed.K, ed.E, in_div_1);
+    }
+}
+
+void Gemma4Engine::moe_cache_prefill(const Gemma4LayerWeights& lw, int M) {
+    using clk = std::chrono::steady_clock;
+    const auto t0 = clk::now();
+    const int E = cfg_.num_experts;
+    const int top_k = cfg_.top_k;
+    const int P = M * top_k;
+    const int K = moe_slots_;
+    const int I = cfg_.moe_intermediate_size;
+    const auto& eg = lw.exp_gate_up;
+    const auto& ed = lw.exp_down;
+    auto& lc = moe_caches_[lw.moe_cache_idx];
+    constexpr int tile_sz = 16;
+
+    l0_.d2h(h_topk_ids_, d_topk_ids_, (size_t)P * sizeof(int));
+    l0_.sync();
+    const auto t1 = clk::now();
+
+    std::vector<int> cnt(E, 0), last_tok(E, -1);
+    for (int p = 0; p < P; ++p) {
+        const int e = h_topk_ids_[p];
+        if (e < 0 || e >= E) throw std::runtime_error("Fail-closed: router produced expert id " + std::to_string(e) + " outside [0, " + std::to_string(E) + ")");
+        ++cnt[e];
+        last_tok[e] = p / top_k;
+    }
+    const uint64_t base = moe_tick_ + 1;
+    std::vector<int> hits, miss, hit_slots;
+    for (int e = 0; e < E; ++e) {
+        if (cnt[e] == 0) continue;
+        if (lc.slot_of[e] >= 0) {
+            hits.push_back(e);
+            hit_slots.push_back(lc.slot_of[e]);
+            lc.stamp[lc.slot_of[e]] = base;
+        } else {
+            miss.push_back(e);
+        }
+    }
+    std::sort(miss.begin(), miss.end(), [&](int a, int b) {
+        return last_tok[a] != last_tok[b] ? last_tok[a] < last_tok[b] : a < b;
+    });
+    moe_tick_ += (uint64_t)M + 1;
+    moe_stats_.pre_hits += hits.size();
+    moe_stats_.pre_misses += miss.size();
+    ++moe_stats_.pre_chunks;
+
+    struct Plan { std::vector<int> experts, slots; std::vector<std::pair<int,int>> loads; };
+    std::vector<Plan> plans;
+    const auto lru_order = [&](const std::vector<uint8_t>* exclude) {
+        std::vector<int> order;
+        for (int sl = 0; sl < K; ++sl) if (!exclude || !(*exclude)[sl]) order.push_back(sl);
+        std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return lc.stamp[a] < lc.stamp[b]; });
+        return order;
+    };
+    const auto assign = [&](Plan& pl, const std::vector<int>& block, const std::vector<int>& order) {
+        for (size_t i = 0; i < block.size(); ++i) {
+            const int e = block[i], sl = order[i];
+            if (lc.expert_of[sl] >= 0) lc.slot_of[lc.expert_of[sl]] = -1;
+            lc.expert_of[sl] = e;
+            lc.slot_of[e] = sl;
+            lc.stamp[sl] = base;
+            pl.loads.emplace_back(e, sl);
+            pl.experts.push_back(e);
+            pl.slots.push_back(sl);
+        }
+    };
+    if ((int)(hits.size() + miss.size()) <= K) {
+        Plan pl;
+        pl.experts = hits;
+        pl.slots = hit_slots;
+        std::vector<uint8_t> keep(K, 0);
+        for (int sl : hit_slots) keep[sl] = 1;
+        assign(pl, miss, lru_order(&keep));
+        plans.push_back(std::move(pl));
+    } else {
+        if (!hits.empty()) { Plan pl; pl.experts = hits; pl.slots = hit_slots; plans.push_back(std::move(pl)); }
+        for (size_t i = 0; i < miss.size(); i += (size_t)K) {
+            const std::vector<int> block(miss.begin() + i, miss.begin() + std::min(miss.size(), i + (size_t)K));
+            Plan pl;
+            assign(pl, block, lru_order(nullptr));
+            plans.push_back(std::move(pl));
+        }
+    }
+    if (plans.size() > 64) throw std::runtime_error("Fail-closed: Gemma-4 MoE cache prefill needs more than 64 waves");
+
+    std::vector<int> row_of(E, -1), fill(E, 0);
+    moe_waves_.assign(plans.size(), MoeWave{});
+    int row = 0, ntiles = 0;
+    for (size_t w = 0; w < plans.size(); ++w) {
+        auto& wv = moe_waves_[w];
+        wv.rows0 = row; wv.tiles0 = ntiles; wv.loads = plans[w].loads;
+        for (size_t i = 0; i < plans[w].experts.size(); ++i) {
+            const int e = plans[w].experts[i];
+            row_of[e] = row;
+            for (int j = 0; j < cnt[e]; j += tile_sz) {
+                h_moe_tiles_[3 * ntiles + 0] = plans[w].slots[i];
+                h_moe_tiles_[3 * ntiles + 1] = row + j;
+                h_moe_tiles_[3 * ntiles + 2] = std::min(tile_sz, cnt[e] - j);
+                ++ntiles;
+            }
+            row += cnt[e];
+        }
+        wv.rows1 = row; wv.tiles1 = ntiles;
+        h_moe_nt_[w] = wv.tiles1 - wv.tiles0;
+    }
+    for (int p = 0; p < P; ++p) {
+        const int e = h_topk_ids_[p];
+        h_moe_perm_[row_of[e] + fill[e]++] = p;
+    }
+    l0_.h2d(d_moe_perm_, h_moe_perm_, (size_t)P * sizeof(int));
+    l0_.h2d(d_moe_tiles_, h_moe_tiles_, (size_t)ntiles * 3 * sizeof(int));
+    l0_.h2d(d_moe_ntiles_, h_moe_nt_, plans.size() * sizeof(int));
+
+    l0_.launch(k_fwht128_actq16_, (uint32_t)M, 1, 1, 256, 1, 1,
+               d_moe_in_, signs_by_k_.at(eg.K), d_moe_xi8_in_, d_moe_sx_in_, eg.K);
+    char* const xi8 = static_cast<char*>(d_moe_xi8_);
+    char* const sx8 = static_cast<char*>(d_moe_sx_);
+    for (size_t w = 0; w < moe_waves_.size(); ++w) {
+        const auto& wv = moe_waves_[w];
+        ++moe_stats_.pre_waves;
+        moe_cache_issue_loads(lc, wv.loads, false);
+        const int rows = wv.rows1 - wv.rows0;
+        const int nt = wv.tiles1 - wv.tiles0;
+        if (rows == 0 || nt == 0) continue;
+        void* tiles_w = static_cast<char*>(d_moe_tiles_) + (size_t)wv.tiles0 * 3 * sizeof(int);
+        void* nt_w = static_cast<char*>(d_moe_ntiles_) + w * sizeof(int);
+        void* perm_w = static_cast<char*>(d_moe_perm_) + (size_t)wv.rows0 * sizeof(int);
+        l0_.launch(k_moe_i8_scatter_, (uint32_t)rows, 1, 1, 128, 1, 1,
+                   d_moe_xi8_in_, d_moe_sx_in_, perm_w,
+                   xi8 + (size_t)2 * wv.rows0 * eg.K, sx8 + (size_t)wv.rows0 * sizeof(float), eg.K, top_k);
+        l0_.launch(k_moe_dpas_bf16_, (uint32_t)nt, (uint32_t)((eg.N + 127) / 128), 1, 128, 1, 1,
+                   d_moe_xi8_, d_moe_sx_, eg.q_pack, eg.u_pack, eg.d_row, eg.bias_corr,
+                   d_moe_perm_, tiles_w, nt_w, d_exp_gu_, P, eg.N, eg.K, eg.E);
+        l0_.launch(k_gelu_mul_, (uint32_t)((I + 255) / 256), (uint32_t)P, 1, 256, 1, 1,
+                   d_exp_gu_, d_exp_act_, I);
+        int in_div_1 = 1;
+        l0_.launch(k_moe_actq16_had64_, (uint32_t)rows, 1, 1, 256, 1, 1,
+                   d_exp_act_, signs_by_k_.at(ed.K), perm_w,
+                   xi8 + (size_t)2 * wv.rows0 * ed.K, sx8 + (size_t)wv.rows0 * sizeof(float), ed.K, in_div_1);
+        l0_.launch(k_moe_dpas_bf16_, (uint32_t)nt, (uint32_t)((ed.N + 127) / 128), 1, 128, 1, 1,
+                   d_moe_xi8_, d_moe_sx_, ed.q_pack, ed.u_pack, ed.d_row, ed.bias_corr,
+                   d_moe_perm_, tiles_w, nt_w, d_exp_down_, P, ed.N, ed.K, ed.E);
+    }
+
+    for (int e = 0; e < E; ++e) {
+        if (cnt[e] == 0) continue;
+        const int sl = lc.slot_of[e];
+        if (sl >= 0) lc.stamp[sl] = base + (uint64_t)last_tok[e];
+    }
+    const auto t3 = clk::now();
+    moe_stats_.route_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+    moe_stats_.stage_ms += std::chrono::duration<double, std::milli>(t3 - t1).count();
 }
 
 void Gemma4Engine::enqueue_step_body(int M, int ns_sliding, int ns_full,
@@ -747,18 +1223,59 @@ void Gemma4Engine::enqueue_step_body(int M, int ns_sliding, int ns_full,
                    d_hidden_, lw.pre_ffn_norm, lw.pre_ffn_norm_2, lw.router_scale,
                    d_norm_, d_moe_in_, d_router_in_, H, cfg_.rms_norm_eps);
 
+        const bool mc = lw.moe_cache_idx >= 0;
+        if (mc && l0_.active_cl_ != l0_.cmdlist_) {
+            throw std::runtime_error("Fail-closed: Gemma-4 --moe-cache-slots cannot run inside a recorded graph");
+        }
+        const bool cache_decode = mc && M <= max_decode_batch_ && !force_w4a8;
+        const bool cache_prefill = mc && (M > max_decode_batch_ || force_w4a8);
+        bool single_pass = false;
+
+        if (cache_decode) {
+            // The router depends only on d_router_in_; issue it before the dense MLP so the host-side
+            // cache plan and BCS expert copies overlap the dense gate/up -> activation -> down chain.
+            l0_.launch(k_router_gemv_, (uint32_t)((cfg_.num_experts + 7) / 8), (uint32_t)M, 1, 128, 1, 1,
+                       d_router_in_, lw.router_proj, d_router_logits_, H, cfg_.num_experts);
+            l0_.launch(k_router_topk_, (uint32_t)M, 1, 1, 128, 1, 1,
+                       d_router_logits_, lw.router_per_expert_scale, d_topk_ids_, d_topk_w_, cfg_.num_experts, cfg_.top_k);
+            single_pass = moe_cache_route(lw, M);
+        }
+
         launch_dense_linear(lw.mlp_gate_up, d_norm_, d_mlp_gu_, M, force_w4a8);
         l0_.launch(k_gelu_mul_, (uint32_t)((cfg_.intermediate_size + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
                    d_mlp_gu_, d_mlp_act_, cfg_.intermediate_size);
         launch_dense_linear(lw.mlp_down, d_mlp_act_, d_mlp_out_, M, force_w4a8);
 
-        l0_.launch(k_router_gemv_, (uint32_t)((cfg_.num_experts + 7) / 8), (uint32_t)M, 1, 128, 1, 1,
-                   d_router_in_, lw.router_proj, d_router_logits_, H, cfg_.num_experts);
-        l0_.launch(k_router_topk_, (uint32_t)M, 1, 1, 128, 1, 1,
-                   d_router_logits_, lw.router_per_expert_scale, d_topk_ids_, d_topk_w_, cfg_.num_experts, cfg_.top_k);
+        if (!cache_decode) {
+            l0_.launch(k_router_gemv_, (uint32_t)((cfg_.num_experts + 7) / 8), (uint32_t)M, 1, 128, 1, 1,
+                       d_router_in_, lw.router_proj, d_router_logits_, H, cfg_.num_experts);
+            l0_.launch(k_router_topk_, (uint32_t)M, 1, 1, 128, 1, 1,
+                       d_router_logits_, lw.router_per_expert_scale, d_topk_ids_, d_topk_w_, cfg_.num_experts, cfg_.top_k);
+        }
 
         int P = M * cfg_.top_k;
-        if (M <= max_decode_batch_ && !force_w4a8) {
+        if (cache_decode) {
+            if (single_pass) {
+                moe_cache_wait_loads();
+                const auto& eg = lw.exp_gate_up;
+                uint32_t gx = (uint32_t)((eg.N + 31) / 32);
+                l0_.launch(k_moe128_, gx, (uint32_t)P, 1, 128, 1, 1,
+                           d_moe_in_, signs_by_k_.at(eg.K), eg.q_pack, eg.u_pack, eg.d_row, eg.bias_corr,
+                           d_slot_ids_, d_exp_gu_, eg.N, eg.K, eg.E, cfg_.top_k);
+                l0_.launch(k_gelu_mul_, (uint32_t)((cfg_.moe_intermediate_size + 255) / 256), (uint32_t)P, 1, 256, 1, 1,
+                           d_exp_gu_, d_exp_act_, cfg_.moe_intermediate_size);
+                const auto& ed = lw.exp_down;
+                uint32_t gx2 = (uint32_t)((ed.N + 31) / 32);
+                int in_div_1 = 1;
+                l0_.launch(k_moe64_, gx2, (uint32_t)P, 1, 128, 1, 1,
+                           d_exp_act_, signs_by_k_.at(ed.K), ed.q_pack, ed.u_pack, ed.d_row, ed.bias_corr,
+                           d_slot_ids_, d_exp_down_, ed.N, ed.K, ed.E, in_div_1);
+            } else {
+                moe_cache_decode_microbatched(lw, M);
+            }
+        } else if (cache_prefill) {
+            moe_cache_prefill(lw, M);
+        } else if (M <= max_decode_batch_ && !force_w4a8) {
             const auto& eg = lw.exp_gate_up;
             uint32_t gx = (uint32_t)((eg.N + 31) / 32);
             l0_.launch(k_moe128_, gx, (uint32_t)P, 1, 128, 1, 1,

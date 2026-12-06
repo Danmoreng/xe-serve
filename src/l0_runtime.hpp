@@ -18,6 +18,17 @@ inline void ze_check(ze_result_t r, const char* what) {
     }
 }
 
+
+// GPU LRU routed-expert cache (--moe-cache-slots <N|auto|off>, XE_MOE_CACHE_SLOTS). Opt-in: off keeps every
+// routed expert resident. enabled with slots == 0 means auto-size from free VRAM.
+struct MoeCacheOptions {
+    bool enabled = false;
+    bool global = true;           // --moe-cache-policy global (default) | per-layer (Qwen4)
+    int  slots = 0;               // slots per layer-equivalent N; 0 = size from free VRAM
+    uint64_t reserve_bytes = 0;   // VRAM auto-sizing leaves free for allocations made after the engine
+    double host_gb = -1.0;        // --moe-host-gb: pinned host RAM for routed experts, in GiB; < 0 = auto
+};
+
 class L0Runtime {
 public:
     ze_driver_handle_t driver_ = nullptr;

@@ -433,7 +433,7 @@ void L0Runtime::check_vram_budget(size_t extra_bytes, const char* what) const {
         std::snprintf(buf, sizeof(buf),
                       "VRAM budget exceeded for %s: need %.2f GiB (+1.00 GiB driver reserve) > %.2f GiB %s on %s. "
                       "To make it fit, try in this order: "
-                      "--moe-cache-slots auto (Qwen4 MoE: keep a GPU LRU cache of routed experts, stream the rest from pinned host RAM), "
+                      "--moe-cache-slots auto (Qwen4 MoE / Gemma-4-26B-A4B: keep a GPU LRU cache of routed experts, stream the rest from pinned host RAM), "
                       "--no-vision (saves ~1.0 GiB), --no-mtp, --prefill-chunk 1024 (or 512: shrinks the prefill arena), "
                       "a smaller --max-seq, or --tp 2 on two cards. "
                       "To split the model across machines instead, see docs/CASCADIA.md.",
