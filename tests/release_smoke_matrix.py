@@ -8,12 +8,12 @@ xe-serve Release Smoke Matrix — one-command pre-release verification covering:
       Dynamic Hybrid Prefix Caching (Tier-1 & Tier-2 cached_tokens + bit-exactness),
       tool calling (10/10) with --max-concurrent 4
   S5. Long-context needle retrieval (32K / 128K / 256K)
-  S6. RLIMIT_MEMLOCK low-limit graceful fallback (prlimit --memlock=67108864)
+  S6. RLIMIT_MEMLOCK graceful fallback with a limit of at most 64 MiB
   S7. Optional Looped-Qwen4 (--loop) Gate G2 zero-gate & DFlash-2 parity
 
 Emits a structured JSON + Markdown release receipt suitable for GitHub Releases.
 """
-import argparse, json, os, re, signal, subprocess, sys, tempfile, time, urllib.request, urllib.error
+import argparse, json, os, re, resource, signal, subprocess, sys, tempfile, time, urllib.request, urllib.error
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -135,12 +135,12 @@ def main():
         ready = wait_health(args.port, timeout=90)
         record("S4a.serve_ready_c4", ready, f"port={args.port} C=4", 0.0)
         if ready:
-            # Penalty fail-closed 400 vs default 200
-            c400, _ = http_req(f"http://127.0.0.1:{args.port}/v1/chat/completions",
-                               {"model": "qwen4", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8, "presence_penalty": 0.5})
-            c200, _ = http_req(f"http://127.0.0.1:{args.port}/v1/chat/completions",
-                               {"model": "qwen4", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8, "presence_penalty": 0.0, "repetition_penalty": 1.0})
-            record("S4b.penalty_fail_closed", c400 == 400 and c200 == 200, f"non_default={c400}, default={c200}")
+            # A presence penalty in [-2, 2] is supported. Values outside that range are rejected.
+            chat_url = f"http://127.0.0.1:{args.port}/v1/chat/completions"
+            sample = {"model": "qwen4", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8}
+            c400, _ = http_req(chat_url, {**sample, "presence_penalty": 3.0})
+            c200, _ = http_req(chat_url, {**sample, "presence_penalty": 0.5})
+            record("S4b.penalty_fail_closed", c400 == 400 and c200 == 200, f"out_of_range={c400}, valid={c200}")
 
             # Prefix cache hit test
             sys_blob = ("Project Helios architecture note: each storage shard uses 64-byte alignment and deterministic checksums. " * 120)
@@ -158,7 +158,7 @@ def main():
             # Tool calling suite
             tc_script = ROOT / "tests" / "test_tool_calling.py"
             if tc_script.exists():
-                rc_tc, o_tc, e_tc, dt_tc = run_cmd([sys.executable, str(tc_script), "--url", f"http://127.0.0.1:{args.port}"])
+                rc_tc, o_tc, e_tc, dt_tc = run_cmd([sys.executable, str(tc_script), f"http://127.0.0.1:{args.port}"])
                 record("S4d.tool_calling_c4", rc_tc == 0, "PASS" if rc_tc == 0 else (o_tc + e_tc)[-180:], dt_tc)
     finally:
         srv.send_signal(signal.SIGTERM)
@@ -204,10 +204,19 @@ def main():
             s5_srv.kill()
 
     # S6: Low RLIMIT_MEMLOCK graceful fallback
-    rc_ml, o_ml, e_ml, dt_ml = run_cmd(["prlimit", "--memlock=67108864", str(BIN), "--model", args.model, "--kernels", str(KDIR),
-                                        "--max-seq", "8192", "--prompt", "Say hello.", "--max-tokens", "8", "--temp", "0", "--mtp-k", "0"])
-    has_warn = ("RLIMIT_MEMLOCK" in (o_ml + e_ml)) or ("mlock" in (o_ml + e_ml).lower())
-    record("S6.low_memlock_fallback", rc_ml == 0 and has_warn, f"rc={rc_ml}, warning_logged={has_warn}", dt_ml)
+    _, hard_limit = resource.getrlimit(resource.RLIMIT_MEMLOCK)
+    limit = 64 << 20
+    if hard_limit != resource.RLIM_INFINITY:
+        limit = min(limit, hard_limit)
+    rc_ml, o_ml, e_ml, dt_ml = run_cmd(
+        ["prlimit", f"--memlock={limit}", str(BIN), "--model", args.model, "--kernels", str(KDIR),
+         "--max-seq", "8192", "--prompt", "Say hello.", "--max-tokens", "8", "--temp", "0", "--mtp-k", "0"],
+        env={"XE_NGRAM_RESIDENCY": "auto"})
+    # Auto uses demand paging when locking is unavailable, or NVMe when the table cannot fit in RAM.
+    fallback = re.search(r"\[Qwen4-PLE\][^\n]*\bresidency=(mmap-fast|nvme)\b", o_ml + e_ml)
+    residency = fallback.group(1) if fallback else "unconfirmed"
+    record("S6.low_memlock_fallback", rc_ml == 0 and fallback is not None,
+           f"rc={rc_ml}, limit_bytes={limit}, residency={residency}", dt_ml)
 
     # S7: Optional Looped-Qwen4 G2
     if args.loop_t3:

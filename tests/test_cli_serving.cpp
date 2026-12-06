@@ -91,8 +91,31 @@ int main() {
         assert(rejected);
     }
     assert((merge({"exe", "--prompt", "--config"}) == std::vector<std::string>{"exe", "--prompt", "--config"}));
+    // --dflash / --vision / --loop take an optional value: a JSON config may spell them as a boolean or a path.
+    std::ofstream(config) << R"({"max_tokens":5,"dflash_k":3})";
+    assert((merge({"exe", "--dflash", "--config", config}) ==
+            std::vector<std::string>{"exe", "--dflash-k", "3", "--max-tokens", "5", "--dflash"}));
+    assert((merge({"exe", "--config", config, "--dflash", "--dflash-k", "7"}) ==
+            std::vector<std::string>{"exe", "--max-tokens", "5", "--dflash", "--dflash-k", "7"}));
+    std::ofstream(config) << R"({"dflash":true,"vision":false,"loop":true})";
+    assert((merge({"exe", "--config", config}) ==
+            std::vector<std::string>{"exe", "--dflash", "--loop", "--no-vision"}));
+    assert((merge({"exe", "--config", config, "--vision", "/vision", "--loop-adapter", "/loop"}) ==
+            std::vector<std::string>{"exe", "--dflash", "--vision", "/vision", "--loop-adapter", "/loop"}));
+    std::ofstream(config) << R"({"dflash":false,"vision":true,"loop":false})";
+    assert((merge({"exe", "--config", config, "--no-vision"}) == std::vector<std::string>{"exe", "--no-vision"}));
+    std::ofstream(config) << R"({"dflash_model":"/draft","loop_adapter":"/loop"})";
+    assert((merge({"exe", "--config", config}) ==
+            std::vector<std::string>{"exe", "--dflash-model", "/draft", "--loop-adapter", "/loop"}));
+    // The v0.6.0 options must keep their types next to the optional-value ones.
+    std::ofstream(config) << R"({"kv_quant":"int8","moe_cache_slots":"auto","moe_cache_policy":"rrip","moe_host_gb":"4","print_tokens":true,"decode_steps_per_prefill":2})";
+    assert((merge({"exe", "--config", config}) ==
+            std::vector<std::string>{"exe", "--decode-steps-per-prefill", "2", "--kv-quant", "int8", "--moe-cache-policy", "rrip",
+                                     "--moe-cache-slots", "auto", "--moe-host-gb", "4", "--print-tokens"}));
     for (const char* invalid : {R"({"max_tokens":"1"})", R"({"unknown":1})", R"({"think":true,"no_think":true})",
-                                R"({"max_tokens":3.5})", R"({"max_tokens":3} garbage)"}) {
+                                R"({"max_tokens":3.5})", R"({"max_tokens":3} garbage)",
+                                R"({"vision":true,"no_vision":true})", R"({"loop":true,"loop_adapter":"/loop"})",
+                                R"({"dflash":42})"}) {
         std::ofstream(config) << invalid;
         bool rejected = false;
         try { merge({"exe", "--config", config}); } catch (const std::invalid_argument&) { rejected = true; }

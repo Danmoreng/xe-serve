@@ -665,10 +665,58 @@ void test_vision_protocols_and_vram_sizing() {
     }
 }
 
+static void test_responses_format_and_sampling() {
+    JsonVal out;
+    std::string err;
+    std::vector<std::string> warnings;
+    std::set<std::string> custom_tools;
+    const auto translate = [&](const char* body) {
+        warnings.clear();
+        err.clear();
+        return responses::translate_request(JsonParser::parse(body), out, err, warnings, custom_tools);
+    };
+    for (const char* body : {R"({"input":"hi"})", R"({"input":"hi","text":{"format":null}})",
+                             R"({"input":"hi","text":{"format":{"type":"text"}}})"}) {
+        check(translate(body) && !out.has("response_format") && warnings.empty(),
+              "responses: plain text needs no response_format or warning");
+    }
+    check(translate(R"({"input":"hi","text":{"format":{"type":"json_object"}}})") &&
+              json_stringify(out.at("response_format")) == R"({"type":"json_object"})" && warnings.empty(),
+          "responses: json_object selects chat JSON mode");
+    check(translate(R"({"input":"hi","text":{"format":{
+              "type":"json_schema","name":"answer","schema":{"type":"object"},
+              "strict":true,"description":"An answer"
+          }}})") &&
+              json_stringify(out.at("response_format")) ==
+                  R"({"json_schema":{"description":"An answer","name":"answer","schema":{"type":"object"},"strict":true},"type":"json_schema"})" &&
+              warnings.empty(),
+          "responses: flat JSON schema maps to the chat schema wrapper");
+    for (const char* body : {R"({"input":"hi","text":{"format":{"type":"yaml"}}})",
+                             R"({"input":"hi","text":{"format":{"type":true}}})",
+                             R"({"input":"hi","text":{"format":{}}})",
+                             R"({"input":"hi","text":{"format":"json_object"}})"}) {
+        check(!translate(body) && has_substr(err, "text.format"), "responses: reject invalid text.format");
+    }
+
+    check(translate(R"({"input":"hi","temperature":0.5,"top_p":0.9,"top_k":12,"min_p":0.1,
+                      "presence_penalty":0.25,"frequency_penalty":0.125,"repetition_penalty":1.25,
+                      "typical_p":1.0,"seed":9007199254740993})") &&
+              out.at("temperature").as_double() == 0.5 && out.at("top_p").as_double() == 0.9 &&
+              out.at("top_k").as_int() == 12 && out.at("min_p").as_double() == 0.1 &&
+              out.at("presence_penalty").as_double() == 0.25 && out.at("frequency_penalty").as_double() == 0.125 &&
+              out.at("repetition_penalty").as_double() == 1.25 && out.at("typical_p").as_double() == 1.0 &&
+              out.at("seed").as_int() == 9007199254740993LL,
+          "responses: forward sampling values without losing seed precision");
+    check(translate(R"({"input":"hi","temperature":"bad","top_p":false,"seed":null})") &&
+              out.at("temperature").type == JsonVal::String && out.at("top_p").type == JsonVal::Bool && !out.has("seed"),
+          "responses: forward invalid sampling types for validation and omit nulls");
+}
+
 int main() {
     test_anthropic_request_translation();
     test_anthropic_sse_and_cache_tokens();
     test_responses_request_and_sse();
+    test_responses_format_and_sampling();
     test_capabilities_auth_duration_and_optouts();
     test_auto_max_seq_sizing();
     test_harness_plans();

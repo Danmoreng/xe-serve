@@ -1,4 +1,6 @@
 #include "../src/http_server.hpp"
+#include "../src/json_mini.hpp"
+#include "../src/structured_output.hpp"
 
 #include <arpa/inet.h>
 #include <poll.h>
@@ -6,6 +8,7 @@
 #include <signal.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cassert>
@@ -103,8 +106,8 @@ public:
     }
 };
 
-std::string post(std::string_view body) {
-    return "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
+std::string post(std::string_view body, std::string_view path = "/v1/completions") {
+    return "POST " + std::string(path) + " HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
            std::to_string(body.size()) + "\r\n\r\n" + std::string(body);
 }
 
@@ -115,7 +118,7 @@ constexpr std::string_view health = "GET /health HTTP/1.1\r\nHost: localhost\r\n
 int main() {
     const auto temp = std::filesystem::temp_directory_path() / ("xe-http-pool-" + std::to_string(getpid()));
     std::filesystem::create_directory(temp);
-    std::ofstream(temp / "tokenizer.json") << R"({"model":{"type":"BPE","vocab":{"a":0},"merges":[]}})";
+    std::ofstream(temp / "tokenizer.json") << R"({"model":{"type":"BPE","vocab":{"a":0,"{":1,"}":2},"merges":[]}})";
     Tokenizer tok;
     assert(tok.load(temp.string()));
     std::filesystem::remove_all(temp);
@@ -123,6 +126,8 @@ int main() {
     HttpServerConfig cfg;
     cfg.port = test_port();
     cfg.model_id = "stub";
+    cfg.model_family = "qwen4";
+    cfg.default_thinking = false;
     assert(cfg.sse_keep_alive_interval == 30s);
     cfg.sse_keep_alive_interval = 45ms;
     std::atomic<int> calls{0};
@@ -135,8 +140,20 @@ int main() {
         GenerateStats s;
         s.prompt_tokens = (int)req.prompt_ids.size();
         if (!req.abort_probe()) {
-            cb(0, nullptr);
-            s.completion_tokens = 1;
+            if (req.structured) {
+                assert(req.structured->prefix_is_valid("{}"));
+                assert(!req.structured->prefix_is_valid(R"({"extra":1})"));
+                assert(req.sampling.temperature == 0.5f && req.sampling.top_p == 0.75f &&
+                       req.sampling.top_k == 12 && req.sampling.min_p == 0.125f &&
+                       req.sampling.presence_penalty == 0.25f && req.sampling.frequency_penalty == 0.125f &&
+                       req.sampling.repetition_penalty == 1.25f && req.sampling.seed == 42);
+                cb(1, nullptr);
+                cb(2, nullptr);
+                s.completion_tokens = 2;
+            } else {
+                cb(0, nullptr);
+                s.completion_tokens = 1;
+            }
         }
         return s;
     };
@@ -161,6 +178,41 @@ int main() {
         c.send("GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: foo, CLOSE\r\n\r\n");
         assert(c.response().find("Connection: close") != std::string::npos);
         assert(c.until_closed().empty());
+    }
+    {
+        Client c(cfg.port);
+        c.send("GET /v1/capabilities HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        const auto response = c.response();
+        assert(response.starts_with("HTTP/1.1 200"));
+        const auto caps = JsonParser::parse(response.substr(response.find("\r\n\r\n") + 4));
+        const auto& endpoints = caps.at("endpoints").arr;
+        for (const char* path : {"/metrics", "/tokenize", "/detokenize"})
+            assert(std::ranges::any_of(endpoints, [path](const JsonVal& endpoint) { return endpoint.as_str() == path; }));
+    }
+    {
+        const auto send_responses = [&](std::string_view body) {
+            Client c(cfg.port);
+            c.send(post(body, "/v1/responses"));
+            return c.response();
+        };
+        const std::string body = R"({"input":"a","text":{"format":{"type":"json_schema","name":"empty",
+            "schema":{"type":"object","properties":{},"additionalProperties":false}}},
+            "temperature":0.5,"top_p":0.75,"top_k":12,"min_p":0.125,"presence_penalty":0.25,
+            "frequency_penalty":0.125,"repetition_penalty":1.25,"typical_p":1.0,"seed":42)";
+        const int before = calls;
+        const auto good = send_responses(body + "}");
+        assert(good.starts_with("HTTP/1.1 200"));
+        assert(good.find(R"("text":"{}")") != std::string::npos);
+        const auto with_tools = send_responses(body + R"(,"tools":[{"type":"function","name":"lookup"}]})");
+        assert(with_tools.starts_with("HTTP/1.1 400"));
+        assert(with_tools.find("structured response_format cannot be combined with tools") != std::string::npos);
+        for (const char* key : {"temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty",
+                                "repetition_penalty", "typical_p", "seed"}) {
+            const auto bad = send_responses(std::string(R"({"input":"a",")") + key + R"(":"bad"})");
+            assert(bad.starts_with("HTTP/1.1 400"));
+            assert(bad.find(std::string(key) + " must be") != std::string::npos);
+        }
+        assert(calls == before + 1);
     }
     {
         Client old(cfg.port);
