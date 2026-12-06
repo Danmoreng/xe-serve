@@ -7022,6 +7022,7 @@ void Qwen4PPGroup::set_vision_context(const Qwen4VisionContext& ctx) {
     for (size_t s = 1; s < ranks_.size(); ++s) {
         Qwen4VisionContext peer_ctx;
         peer_ctx.mrope_delta = ctx.mrope_delta;
+        peer_ctx.rotary_tail = ctx.decode_tail();
         ranks_[s]->set_vision_context(peer_ctx);
     }
 }

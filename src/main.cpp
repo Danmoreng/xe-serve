@@ -3715,7 +3715,7 @@ static int run_main(int argc, char** original_argv) {
         throw std::runtime_error("--max-concurrent > 1 is currently supported on qwen4_moe only (got model_type=" +
                                  model_type + "); it would be silently ignored");
     }
-    if (model_type != "qwen4_moe" && prefill_chunk > 128) {
+    if (!qwen4_moe_type && prefill_chunk > 128) {
         throw std::runtime_error("--prefill-chunk > 128 is only supported on qwen4_moe");
     }
     if (kv_quant_str != "bf16" && kv_quant_str != "int8") {
@@ -3982,6 +3982,10 @@ static int run_main(int argc, char** original_argv) {
             if (!resolved_vis.empty()) {
                 uint64_t vram_before = tp_engine.l0s_[0]->alloc_device_bytes_;
                 vision_enc = std::make_unique<xe2::Qwen4VisionEncoder>(*tp_engine.l0s_[0], kernel_dir, resolved_vis, model_dir);
+                if (vision_enc->cfg_.out_hidden_size != tp_engine.cfg_.hidden_size) {
+                    throw std::runtime_error("Fail-closed: vision out_hidden_size (" + std::to_string(vision_enc->cfg_.out_hidden_size) +
+                                             ") does not match decoder hidden_size (" + std::to_string(tp_engine.cfg_.hidden_size) + ")");
+                }
                 double wt_mib = (double)(tp_engine.l0s_[0]->alloc_device_bytes_ - vram_before) / (1024.0 * 1024.0);
                 vision_vram_mib = (int)std::lround(wt_mib);
                 std::printf("[vision] enabled (%.1f MiB weights + ~0.15 GiB scratch = ~1.0 GiB VRAM)\n", wt_mib);
@@ -4296,6 +4300,10 @@ static int run_main(int argc, char** original_argv) {
             if (!resolved_vis.empty()) {
                 uint64_t vram_before = l0.alloc_device_bytes_;
                 vision_enc = std::make_unique<xe2::Qwen4VisionEncoder>(l0, kernel_dir, resolved_vis, model_dir);
+                if (vision_enc->cfg_.out_hidden_size != engine.cfg_.hidden_size) {
+                    throw std::runtime_error("Fail-closed: vision out_hidden_size (" + std::to_string(vision_enc->cfg_.out_hidden_size) +
+                                             ") does not match decoder hidden_size (" + std::to_string(engine.cfg_.hidden_size) + ")");
+                }
                 double wt_mib = (double)(l0.alloc_device_bytes_ - vram_before) / (1024.0 * 1024.0);
                 vision_vram_mib = (int)std::lround(wt_mib);
                 std::printf("[vision] enabled (%.1f MiB weights + ~0.15 GiB scratch = ~1.0 GiB VRAM)\n", wt_mib);

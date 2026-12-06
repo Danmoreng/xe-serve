@@ -525,7 +525,7 @@ Qwen4VisionEncoder::Qwen4VisionEncoder(L0Runtime& l0,
     vision::load_vision_config_from_dir(model_dir, cfg_);
     if (cfg_.hidden_size != 1152 || cfg_.num_heads != 16 || cfg_.head_dim != 72 ||
         cfg_.patch_size != 16 || cfg_.spatial_merge_size != 2 || cfg_.temporal_patch_size != 2 ||
-        cfg_.out_hidden_size != 2048 || cfg_.pos_grid_side * cfg_.pos_grid_side != cfg_.num_position_embeddings) {
+        (cfg_.out_hidden_size != 2048 && cfg_.out_hidden_size != 2560) || cfg_.pos_grid_side * cfg_.pos_grid_side != cfg_.num_position_embeddings) {
         throw std::runtime_error("Fail-closed: unsupported Qwen4 vision_config geometry");
     }
 

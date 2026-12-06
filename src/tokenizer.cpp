@@ -1047,7 +1047,7 @@ bool Tokenizer::is_supported_role(const std::string& role) {
 
 bool Tokenizer::supports_tool_calling(const std::string& model_family) const {
     if (model_family == "inkling2_loop" || model_family == "inkling2") return false;
-    return model_family == "gemma4" || model_family == "qwen4_moe" || model_family == "qwen4_moe_text" ||
+    return model_family == "gemma4" || model_family == "qwen4_moe" || model_family == "qwen4_moe_text" || model_family == "qwen4_exp" || model_family == "qwen4_exp_text" ||
            model_family == "qwen4" || model_family == "qwen3_5" || model_family == "qwen3_5_text" ||
            model_family == "qwen3_next" || token_to_id("<|im_start|>") >= 0;
 }
@@ -1132,7 +1132,7 @@ void Tokenizer::build_chat_spans(const std::string& model_family, const std::vec
         }
     };
 
-    if (model_family == "qwen4_moe" || model_family == "qwen4_moe_text" || model_family == "qwen4") {
+    if (model_family == "qwen4_moe" || model_family == "qwen4_moe_text" || model_family == "qwen4_exp" || model_family == "qwen4_exp_text" || model_family == "qwen4") {
         // Matches Qwen/Qwen4-35B-A3B chat_template.jinja & encoding_qwen4.py byte-for-byte
         const char* effort_word = !thinking ? "off"
                                : (opt.effort == ThinkEffort::Low)   ? "low"
@@ -1443,7 +1443,7 @@ bool Tokenizer::chat_prompt_opens_thinking(const std::string& model_family, cons
     if (!thinking || !opt.add_generation_prompt) return false;
     if (model_family == "inkling2_loop" || model_family == "inkling2") return false;
     if (model_family == "gemma4") return true;
-    if (model_family == "qwen4_moe" || model_family == "qwen4_moe_text" || model_family == "qwen4") return true;
+    if (model_family == "qwen4_moe" || model_family == "qwen4_moe_text" || model_family == "qwen4_exp" || model_family == "qwen4_exp_text" || model_family == "qwen4") return true;
     if (model_family == "qwen3_5" || model_family == "qwen3_5_text" || model_family == "qwen3_next") return true;
     // Generic ChatML branch only opens a reasoning block when the tokenizer actually has <think>.
     if (token_to_id("<|im_start|>") >= 0) return token_to_id("<think>") >= 0;
@@ -1459,7 +1459,7 @@ std::string Tokenizer::chat_tool_choice_prefill(const std::string& model_family,
         if (opt.tool_choice_mode == "function") prefix += opt.tool_choice_name + "{";
         return prefix;
     }
-    if (model_family == "qwen4_moe" || model_family == "qwen4_moe_text" || model_family == "qwen4") {
+    if (model_family == "qwen4_moe" || model_family == "qwen4_moe_text" || model_family == "qwen4_exp" || model_family == "qwen4_exp_text" || model_family == "qwen4") {
         if (opt.tool_choice_mode == "function" && !opt.tool_choice_name.empty()) {
             return "<tool_call>\n<function=" + opt.tool_choice_name + ">\n";
         }
