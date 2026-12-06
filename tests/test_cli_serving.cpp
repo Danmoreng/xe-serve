@@ -41,6 +41,11 @@ int main() {
             std::vector<std::string>{"exe", "--vram-cap", "9.5", "--moe-cache-slots", "128"}));
     assert((merge({"exe", "--moe-cache-slots", "off", "--prompt", "hi"}) ==
             std::vector<std::string>{"exe", "--moe-cache-slots", "off", "--prompt", "hi"}));
+    std::ofstream(config) << R"({"kv_quant":"int8"})";
+    assert((merge({"exe", "--config", config}) ==
+            std::vector<std::string>{"exe", "--kv-quant", "int8"}));
+    assert((merge({"exe", "--config", config, "--kv-quant", "bf16"}) ==
+            std::vector<std::string>{"exe", "--kv-quant", "bf16"}));
     std::ofstream(config) << R"({"moe_cache_slots":128})";
     {
         bool rejected = false;

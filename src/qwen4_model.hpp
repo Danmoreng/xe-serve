@@ -169,8 +169,10 @@ struct Q4LayerWeights {
     void* idx_qk_w = nullptr;       // [640, H] BF16
     void* idx_q_ln = nullptr;       // [128] BF16 (1+w)
     void* idx_k_ln = nullptr;       // [128] BF16 (1+w)
-    void* k_cache = nullptr;        // [max_seq, 2, 256] BF16
-    void* v_cache = nullptr;        // [max_seq, 2, 256] BF16
+    void* k_cache = nullptr;        // [max_seq, 2, 256] BF16 or INT8
+    void* v_cache = nullptr;        // [max_seq, 2, 256] BF16 or INT8
+    void* k_scale = nullptr;        // [max_seq, 2] FP32 when kv_int8_
+    void* v_scale = nullptr;        // [max_seq, 2] FP32 when kv_int8_
     void* idx_raw_k_ring = nullptr; // [64, 128] BF16
     void* idx_k_pool = nullptr;     // [max_seq/4, 128] BF16
 
@@ -195,6 +197,8 @@ struct Q4SlotState {
     std::vector<void*> ab_save;        // [num_layers]
     std::vector<void*> k_cache;        // [num_layers] (non-null for QSA layers)
     std::vector<void*> v_cache;        // [num_layers]
+    std::vector<void*> k_scale;        // [num_layers]
+    std::vector<void*> v_scale;        // [num_layers]
     std::vector<void*> idx_raw_k_ring; // [num_layers]
     std::vector<void*> idx_k_pool;     // [num_layers]
     std::vector<int32_t> token_history;
@@ -227,6 +231,7 @@ public:
     int vocab_start_ = 0;
     int vocab_local_ = 248320;
     bool tp_peer_p2p_ = false;
+    bool kv_int8_ = false;
 
     // Host-resident embeddings (saves 1.02 GiB VRAM!) + Host-resident N-gram PLE table
     std::vector<uint16_t> h_embed_tokens_; // [vocab_size, 2048] BF16
@@ -310,6 +315,7 @@ public:
     ze_kernel_handle_t k_lm_head_actq8_       = nullptr;
     ze_kernel_handle_t k_lm_head_i8_vnni_     = nullptr;
     ze_kernel_handle_t k_qsa_xmx_pre_v2_      = nullptr;
+    ze_kernel_handle_t k_qsa_xmx_pre_v2_i8_   = nullptr;
     ze_kernel_handle_t k_gdn_wy_prep_         = nullptr;
     ze_kernel_handle_t k_gdn_wy_recur_        = nullptr;
     ze_kernel_handle_t k_fwht128_bf16_        = nullptr;
@@ -377,6 +383,7 @@ public:
     ze_kernel_handle_t k_idx_score_ = nullptr;
     ze_kernel_handle_t k_idx_topk512_ = nullptr;
     ze_kernel_handle_t k_qsa_sparse_s1_ = nullptr;
+    ze_kernel_handle_t k_qsa_sparse_s1_i8_ = nullptr;
     ze_kernel_handle_t k_qsa_tile8_union_  = nullptr;
     ze_kernel_handle_t k_qsa_sparse_pre8_  = nullptr;
     ze_kernel_handle_t k_router_topk8_ = nullptr;
@@ -390,8 +397,11 @@ public:
     ze_kernel_handle_t k_gdn_step_ = nullptr;
     ze_kernel_handle_t k_qkv_gate_rope_ = nullptr;
     ze_kernel_handle_t k_qkv_gate_mrope_ = nullptr;
+    ze_kernel_handle_t k_qkv_gate_rope_i8_ = nullptr;
+    ze_kernel_handle_t k_qkv_gate_mrope_i8_ = nullptr;
     ze_kernel_handle_t k_attn_gate_mul_ = nullptr;
     ze_kernel_handle_t k_attn_dec_s1_ = nullptr;
+    ze_kernel_handle_t k_attn_dec_s1_i8_ = nullptr;
     ze_kernel_handle_t k_attn_dec_s2_ = nullptr;
     ze_kernel_handle_t k_attn_pre_ = nullptr;
     ze_kernel_handle_t k_silu_mul_ = nullptr;
@@ -682,7 +692,7 @@ public:
     Qwen4Engine(L0Runtime& l0, const std::string& kernel_dir, const std::string& model_dir,
                 const std::string& ngram_path = "", int max_seq = 32768, int max_batch = 1024,
                 int tp_rank = 0, int tp_size = 1, const SafetensorsStore* shared_st = nullptr,
-                const MoeCacheOptions& moe_cache = MoeCacheOptions{});
+                const MoeCacheOptions& moe_cache = MoeCacheOptions{}, bool kv_int8 = false);
     ~Qwen4Engine();
     Qwen4Engine(const Qwen4Engine&) = delete;
     Qwen4Engine& operator=(const Qwen4Engine&) = delete;
@@ -879,7 +889,8 @@ public:
                  const std::string& model_dir,
                  const std::string& ngram_path = "",
                  int max_seq = 32768,
-                 int max_batch = 1024);
+                 int max_batch = 1024,
+                 bool kv_int8 = false);
 
     ~Qwen4TPGroup();
     void set_use_graph_replay(bool v);

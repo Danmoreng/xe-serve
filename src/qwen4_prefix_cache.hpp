@@ -27,20 +27,27 @@ struct Q4RankSnapshot {
     std::vector<std::vector<uint8_t>> conv_ring;      // [num_layers]
     std::vector<std::vector<uint8_t>> k_cache;        // [num_layers] (non-empty for QSA layers)
     std::vector<std::vector<uint8_t>> v_cache;        // [num_layers]
+    std::vector<std::vector<uint8_t>> k_scale;        // [num_layers] (non-empty for INT8 QSA layers)
+    std::vector<std::vector<uint8_t>> v_scale;        // [num_layers]
     std::vector<std::vector<uint8_t>> idx_raw_k_ring; // [num_layers]
     std::vector<std::vector<uint8_t>> idx_k_pool;     // [num_layers]
     std::vector<uint8_t> mtp_k_cache;
     std::vector<uint8_t> mtp_v_cache;
+    std::vector<uint8_t> mtp_k_scale;
+    std::vector<uint8_t> mtp_v_scale;
     std::vector<uint8_t> mtp_idx_raw_k_ring;
     std::vector<uint8_t> mtp_idx_k_pool;
 
     size_t bytes() const {
         size_t tot = ple_conv_ring.size() + mtp_k_cache.size() + mtp_v_cache.size() +
+                     mtp_k_scale.size() + mtp_v_scale.size() +
                      mtp_idx_raw_k_ring.size() + mtp_idx_k_pool.size();
         for (const auto& v : S_state) tot += v.size();
         for (const auto& v : conv_ring) tot += v.size();
         for (const auto& v : k_cache) tot += v.size();
         for (const auto& v : v_cache) tot += v.size();
+        for (const auto& v : k_scale) tot += v.size();
+        for (const auto& v : v_scale) tot += v.size();
         for (const auto& v : idx_raw_k_ring) tot += v.size();
         for (const auto& v : idx_k_pool) tot += v.size();
         return tot;
