@@ -7,6 +7,13 @@
 //   Format 3: LM4_GLOBAL_ROW128  ( 64 B/row:  64 packed nibbles, 16-entry FP32 Lloyd-Max codebook
 //                                 in header reserved[0..7] -> 9.54 GiB, 20.12 dB SQNR, 0 weight folding!)
 //
+// Head geometry (row width = num_heads * 128 BF16 = ple_embed_dim):
+//   header v1 ("XE4NGR1\0", version 1): fixed 16 heads = 2 orders x 8 (Qwen4-35B-A3B, ple_embed_dim 2048).
+//   header v2 ("XE4NGR1\0", version 2): explicit num_heads <= 32 and heads_per_ngram (Flash-Next: 20 = 2 x 10,
+//     ple_embed_dim 2560). Heads [0, hpn) hash the bigram, heads [hpn, 2*hpn) hash the trigram.
+//   expect_geometry() cross-checks the table against config.json (ple_embed_dim / heads_per_ngram / ngram_size)
+//   and fails closed on any mismatch instead of letting a wrong stride corrupt every PLE row.
+//
 // Residency modes (--ngram-residency auto|ram|nvme|mmap, or XE_NGRAM_RESIDENCY):
 //   - ram:  mmap + MADV_HUGEPAGE + prefault + mlock (requires MemAvailable >= table + 4 GiB)
 //   - nvme: O_DIRECT aligned pread() + bounded sharded row cache (default 256 MiB -> runs on 8-16 GB RAM!)
@@ -28,6 +35,8 @@
 #include <condition_variable>
 #include <functional>
 #include <mutex>
+#include <cstddef>
+#include <utility>
 #include <stdexcept>
 #include <string>
 #include <sys/mman.h>
@@ -66,6 +75,28 @@ struct Qwen4NgramHeader {
     uint64_t offsets[16];       // ngram_heads_offsets[0..15]
     uint64_t reserved[8];       // Format 3 (LM4): 16x FP32 centroids (64 bytes); else zero
 };
+
+// Version 2: explicit head geometry. Same magic; `version` selects the layout. Fits in kDataOffset (4096).
+struct Qwen4NgramHeaderV2 {
+    char     magic[8];          // "XE4NGR1\0"
+    uint32_t version;           // 2
+    uint32_t format;            // Qwen4NgramFormat
+    uint64_t num_rows;
+    uint32_t head_dim;          // 128
+    uint32_t row_bytes;         // 256, 130, 66, or 64
+    int64_t  eos_token_id;
+    int64_t  multipliers[3];
+    uint32_t num_heads;         // 2 * heads_per_ngram, <= kMaxHeads
+    uint32_t heads_per_ngram;   // heads hashed per n-gram order (order 2, then order 3)
+    uint64_t vocab_sizes[32];
+    uint64_t offsets[32];
+    uint64_t reserved[8];       // Format 3 (LM4): 16x FP32 centroids (64 bytes); else zero
+};
+static_assert(sizeof(Qwen4NgramHeader) <= 4096 && sizeof(Qwen4NgramHeaderV2) <= 4096,
+              "n-gram headers must fit before the 4096-byte data offset");
+// tools/convert_ngram_lm4.py writes the 16 LM4 centroids into `reserved` at these byte offsets (RESERVED_OFFSET there).
+static_assert(offsetof(Qwen4NgramHeader, reserved) == 320 && offsetof(Qwen4NgramHeaderV2, reserved) == 584,
+              "header layout changed: update RESERVED_OFFSET in tools/convert_ngram_lm4.py");
 
 
 class NgramWorkerPool {
@@ -169,8 +200,11 @@ public:
     uint32_t row_bytes = 256;
     int64_t  eos_token_id = 248044;
     int64_t  multipliers[3]{};
-    uint64_t vocab_sizes[16]{};
-    uint64_t offsets[16]{};
+    static constexpr int kMaxHeads = 32;
+    uint32_t num_heads = 16;          // row width = num_heads * head_dim
+    uint32_t heads_per_ngram = 8;     // heads per n-gram order (bigram, then trigram)
+    uint64_t vocab_sizes[kMaxHeads]{};
+    uint64_t offsets[kMaxHeads]{};
     uint16_t lm4_lut_bf16[16]{};
 
     ~Qwen4NgramTable() { close(); }
@@ -227,27 +261,107 @@ public:
         return f;
     }
 
-    // Lightweight header-only format probe for non-zero TP ranks (avoids mapping the 10-20 GiB table).
-    static Qwen4NgramFormat peek_format(const std::string& path) {
-        int fd = ::open(path.c_str(), O_RDONLY);
-        if (fd < 0) throw std::runtime_error("Qwen4NgramTable: failed to open " + path);
-        Qwen4NgramHeader hdr{};
-        ssize_t n = ::pread(fd, &hdr, sizeof(hdr), 0);
-        ::close(fd);
-        if (n != (ssize_t)sizeof(hdr)) {
+    // Parsed, version-normalised header (v1: 16 heads = 2 x 8; v2: explicit geometry).
+    struct ParsedHeader {
+        uint32_t format = 0, head_dim = 0, row_bytes = 0, num_heads = 0, heads_per_ngram = 0;
+        uint64_t num_rows = 0;
+        int64_t  eos_token_id = 0;
+        int64_t  multipliers[3]{};
+        uint64_t vocab_sizes[kMaxHeads]{};
+        uint64_t offsets[kMaxHeads]{};
+        uint64_t reserved[8]{};
+    };
+
+    // Reads and validates the header of `path` (magic, version 1|2, format, head_dim, row_bytes, head counts).
+    // Throws std::runtime_error (fail-closed) on anything it does not recognise.
+    static ParsedHeader read_header(int fd, const std::string& path) {
+        union { Qwen4NgramHeader v1; Qwen4NgramHeaderV2 v2; } raw;
+        std::memset(&raw, 0, sizeof(raw));
+        ssize_t n = ::pread(fd, &raw, sizeof(raw), 0);
+        if (n < (ssize_t)sizeof(Qwen4NgramHeader)) {
             throw std::runtime_error("Qwen4NgramTable: failed to read header: " + path);
         }
-        if (std::memcmp(hdr.magic, "XE4NGR1\0", 8) != 0 || hdr.version != 1) {
+        if (std::memcmp(raw.v1.magic, "XE4NGR1\0", 8) != 0 || (raw.v1.version != 1 && raw.v1.version != 2)) {
             throw std::runtime_error("Qwen4NgramTable: invalid magic/version in " + path);
         }
-        if (hdr.format > 3 || hdr.head_dim != 128) {
+        ParsedHeader h;
+        if (raw.v1.version == 1) {
+            h.format = raw.v1.format; h.head_dim = raw.v1.head_dim; h.row_bytes = raw.v1.row_bytes;
+            h.num_rows = raw.v1.num_rows; h.eos_token_id = raw.v1.eos_token_id;
+            for (int i = 0; i < 3; ++i) h.multipliers[i] = raw.v1.multipliers[i];
+            h.num_heads = 16; h.heads_per_ngram = 8;
+            for (int i = 0; i < 16; ++i) { h.vocab_sizes[i] = raw.v1.vocab_sizes[i]; h.offsets[i] = raw.v1.offsets[i]; }
+            std::memcpy(h.reserved, raw.v1.reserved, sizeof(h.reserved));
+        } else {
+            if (n < (ssize_t)sizeof(Qwen4NgramHeaderV2)) {
+                throw std::runtime_error("Qwen4NgramTable: truncated v2 header: " + path);
+            }
+            h.format = raw.v2.format; h.head_dim = raw.v2.head_dim; h.row_bytes = raw.v2.row_bytes;
+            h.num_rows = raw.v2.num_rows; h.eos_token_id = raw.v2.eos_token_id;
+            for (int i = 0; i < 3; ++i) h.multipliers[i] = raw.v2.multipliers[i];
+            h.num_heads = raw.v2.num_heads; h.heads_per_ngram = raw.v2.heads_per_ngram;
+            if (h.num_heads < 2 || h.num_heads > (uint32_t)kMaxHeads || h.heads_per_ngram == 0 ||
+                h.num_heads != 2 * h.heads_per_ngram) {
+                throw std::runtime_error("Fail-closed: Qwen4NgramTable v2 head geometry (num_heads=" +
+                                         std::to_string(h.num_heads) + ", heads_per_ngram=" +
+                                         std::to_string(h.heads_per_ngram) + ") must satisfy num_heads == 2 * heads_per_ngram <= " +
+                                         std::to_string(kMaxHeads));
+            }
+            for (int i = 0; i < kMaxHeads; ++i) { h.vocab_sizes[i] = raw.v2.vocab_sizes[i]; h.offsets[i] = raw.v2.offsets[i]; }
+            std::memcpy(h.reserved, raw.v2.reserved, sizeof(h.reserved));
+        }
+        if (h.format > 3 || h.head_dim != 128) {
             throw std::runtime_error("Qwen4NgramTable: unsupported format or head_dim in " + path);
         }
         static constexpr uint32_t kExpectedRowBytes[4] = {256u, 130u, 66u, 64u};
-        if (hdr.row_bytes != kExpectedRowBytes[hdr.format]) {
-            throw std::runtime_error("Fail-closed: Qwen4NgramTable row_bytes mismatch in " + path);
+        if (h.row_bytes != kExpectedRowBytes[h.format]) {
+            throw std::runtime_error("Fail-closed: Qwen4NgramTable row_bytes mismatch (format=" +
+                                     std::to_string(h.format) + ", got=" + std::to_string(h.row_bytes) +
+                                     ", expected=" + std::to_string(kExpectedRowBytes[h.format]) + ") in " + path);
         }
-        return static_cast<Qwen4NgramFormat>(hdr.format);
+        return h;
+    }
+
+    // Lightweight header-only format probe for non-zero TP ranks (avoids mapping the 10-30 GiB table).
+    static Qwen4NgramFormat peek_format(const std::string& path) {
+        int fd = ::open(path.c_str(), O_RDONLY);
+        if (fd < 0) throw std::runtime_error("Qwen4NgramTable: failed to open " + path);
+        ParsedHeader h;
+        try { h = read_header(fd, path); } catch (...) { ::close(fd); throw; }
+        ::close(fd);
+        return static_cast<Qwen4NgramFormat>(h.format);
+    }
+
+    // Header-only geometry probe: {num_heads, heads_per_ngram}.
+    static std::pair<uint32_t, uint32_t> peek_geometry(const std::string& path) {
+        int fd = ::open(path.c_str(), O_RDONLY);
+        if (fd < 0) throw std::runtime_error("Qwen4NgramTable: failed to open " + path);
+        ParsedHeader h;
+        try { h = read_header(fd, path); } catch (...) { ::close(fd); throw; }
+        ::close(fd);
+        return {h.num_heads, h.heads_per_ngram};
+    }
+
+    // Row width of one gathered PLE vector in BF16 elements (= config ple_embed_dim).
+    int row_width() const { return (int)(num_heads * head_dim); }
+
+    // Cross-check the table against config.json. The hasher only implements bigram + trigram orders
+    // (ngram_size == 3), heads [0,hpn) = bigram and [hpn,2*hpn) = trigram; any other combination, or a table
+    // whose width differs from ple_embed_dim, fails closed before a single row is gathered.
+    static void check_geometry(uint32_t tbl_heads, uint32_t tbl_hpn, int ple_embed_dim, int cfg_heads_per_ngram, int cfg_ngram_size) {
+        if (cfg_ngram_size != 3) {
+            throw std::runtime_error("Fail-closed: Qwen4NgramTable implements bigram+trigram hashing only (config ngram_size=" +
+                                     std::to_string(cfg_ngram_size) + ", expected 3)");
+        }
+        if (tbl_hpn != (uint32_t)cfg_heads_per_ngram) {
+            throw std::runtime_error("Fail-closed: Qwen4NgramTable heads_per_ngram=" + std::to_string(tbl_hpn) +
+                                     " != config heads_per_ngram=" + std::to_string(cfg_heads_per_ngram));
+        }
+        if ((long)tbl_heads * 128 != (long)ple_embed_dim) {
+            throw std::runtime_error("Fail-closed: Qwen4NgramTable row width " + std::to_string((long)tbl_heads * 128) +
+                                     " (" + std::to_string(tbl_heads) + " heads x 128) != config ple_embed_dim " +
+                                     std::to_string(ple_embed_dim));
+        }
     }
 
     // ram_reserve_bytes: host RAM another consumer needs (the MoE expert mirror). `auto` keeps the table in RAM only when
@@ -274,34 +388,23 @@ public:
             close();
             throw std::runtime_error("Qwen4NgramTable: file too small: " + path);
         }
-        Qwen4NgramHeader hdr{};
-        if (::pread(fd_, &hdr, sizeof(hdr), 0) != (ssize_t)sizeof(hdr)) {
+        ParsedHeader hdr;
+        try {
+            hdr = read_header(fd_, path);
+        } catch (...) {
             close();
-            throw std::runtime_error("Qwen4NgramTable: failed to read header: " + path);
-        }
-        if (std::memcmp(hdr.magic, "XE4NGR1\0", 8) != 0 || hdr.version != 1) {
-            close();
-            throw std::runtime_error("Qwen4NgramTable: invalid magic/version in " + path);
-        }
-        if (hdr.format > 3 || hdr.head_dim != 128) {
-            close();
-            throw std::runtime_error("Qwen4NgramTable: unsupported format or head_dim in " + path);
-        }
-        static constexpr uint32_t kExpectedRowBytes[4] = {256u, 130u, 66u, 64u};
-        if (hdr.row_bytes != kExpectedRowBytes[hdr.format]) {
-            close();
-            throw std::runtime_error("Fail-closed: Qwen4NgramTable row_bytes mismatch (format=" +
-                                     std::to_string(hdr.format) + ", got=" + std::to_string(hdr.row_bytes) +
-                                     ", expected=" + std::to_string(kExpectedRowBytes[hdr.format]) + ")");
+            throw;
         }
         format = static_cast<Qwen4NgramFormat>(hdr.format);
         num_rows = hdr.num_rows;
         head_dim = hdr.head_dim;
         row_bytes = hdr.row_bytes;
         eos_token_id = hdr.eos_token_id;
+        num_heads = hdr.num_heads;
+        heads_per_ngram = hdr.heads_per_ngram;
         for (int i = 0; i < 3; ++i) multipliers[i] = hdr.multipliers[i];
         uint64_t max_end = 0;
-        for (int h = 0; h < 16; ++h) {
+        for (uint32_t h = 0; h < num_heads; ++h) {
             vocab_sizes[h] = hdr.vocab_sizes[h];
             offsets[h] = hdr.offsets[h];
             if (vocab_sizes[h] == 0) {
@@ -465,7 +568,7 @@ public:
                      (unsigned long long)num_rows);
     }
 
-    inline void hash_at(const int32_t* tok_hist, int pos, uint64_t out_rows[16]) const {
+    inline void hash_at(const int32_t* tok_hist, int pos, uint64_t out_rows[kMaxHeads]) const {
         int64_t t0 = (int64_t)tok_hist[pos];
         int64_t t1 = (pos >= 1) ? (int64_t)tok_hist[pos - 1] : eos_token_id;
         int64_t t2 = (pos >= 2) ? (int64_t)tok_hist[pos - 2] : eos_token_id;
@@ -474,8 +577,9 @@ public:
         }
         uint64_t b2 = (uint64_t)((t0 * multipliers[0]) ^ (t1 * multipliers[1]));
         uint64_t b3 = (uint64_t)((int64_t)b2 ^ (t2 * multipliers[2]));
-        for (int h = 0; h < 8; ++h) out_rows[h] = (b2 % vocab_sizes[h]) + offsets[h];
-        for (int h = 8; h < 16; ++h) out_rows[h] = (b3 % vocab_sizes[h]) + offsets[h];
+        const int hpn = (int)heads_per_ngram;
+        for (int h = 0; h < hpn; ++h) out_rows[h] = (b2 % vocab_sizes[h]) + offsets[h];
+        for (int h = hpn; h < (int)num_heads; ++h) out_rows[h] = (b3 % vocab_sizes[h]) + offsets[h];
     }
 
     inline void decode_raw_to_bf16(const uint8_t* src, uint16_t* dst128) const {
@@ -556,31 +660,34 @@ public:
         decode_raw_to_bf16(local_row, dst128);
     }
 
-    // Gather M consecutive tokens starting at `pos0` inside `tok_hist` -> `dst_bf16 [M, 2048]`.
+    // Gather M consecutive tokens starting at `pos0` inside `tok_hist` -> `dst_bf16 [M, num_heads * 128]`
+    // (== [M, ple_embed_dim]; 2048 for Qwen4-35B-A3B, 2560 for Flash-Next).
     void gather_batch(const int32_t* tok_hist, int pos0, int M, uint16_t* dst_bf16) const {
         if (M <= 0) return;
-        // RAM-pinned (mlock=yes): 100% resident in RAM, ~10-30 us inline without thread wakeups.
+        const int nh = (int)num_heads;
+        const size_t row_w = (size_t)nh * 128;
+        // Fast path: <= 16 tokens resident in RAM, no worker hand-off.
         if (M <= 16 && active_residency == Qwen4NgramResidency::RAM) {
-            uint64_t rows[16];
+            uint64_t rows[kMaxHeads];
             for (int m = 0; m < M; ++m) {
                 hash_at(tok_hist, pos0 + m, rows);
-                uint16_t* out_row = dst_bf16 + (size_t)m * 2048;
-                for (int h = 0; h < 16; ++h) {
+                uint16_t* out_row = dst_bf16 + (size_t)m * row_w;
+                for (int h = 0; h < nh; ++h) {
                     decode_row_to_bf16(rows[h], out_row + h * 128);
                 }
             }
             return;
         }
         // Persistent worker pool (zero per-token std::thread creation!):
-        // Parallelizes all M*16 lookups concurrently across persistent workers so even cold
+        // Parallelizes all M*num_heads lookups concurrently across persistent workers so even cold
         // demand-mmap or O_DIRECT NVMe reads run at full queue depth (~0.1-0.4 ms instead of ~1-50 ms).
         auto& pool = worker_pool();
         if (M <= 16) {
-            std::array<uint64_t, 16 * 16> rows_buf{};
+            std::array<uint64_t, 16 * kMaxHeads> rows_buf{};
             for (int m = 0; m < M; ++m) {
-                hash_at(tok_hist, pos0 + m, rows_buf.data() + m * 16);
+                hash_at(tok_hist, pos0 + m, rows_buf.data() + (size_t)m * nh);
             }
-            const int total_h = M * 16;
+            const int total_h = M * nh;
             const int n_chunks = std::min(pool.size(), total_h);
             const int per = (total_h + n_chunks - 1) / n_chunks;
             pool.parallel_for(n_chunks, [this, &rows_buf, dst_bf16, total_h, per](int c) {
@@ -594,14 +701,14 @@ public:
         }
         const int n_chunks = std::min(pool.size(), M);
         const int per = (M + n_chunks - 1) / n_chunks;
-        pool.parallel_for(n_chunks, [this, tok_hist, pos0, M, dst_bf16, per](int c) {
+        pool.parallel_for(n_chunks, [this, tok_hist, pos0, M, dst_bf16, per, nh, row_w](int c) {
             const int m0 = c * per;
             const int m1 = std::min(M, m0 + per);
-            uint64_t rows[16];
+            uint64_t rows[kMaxHeads];
             for (int m = m0; m < m1; ++m) {
                 hash_at(tok_hist, pos0 + m, rows);
-                uint16_t* out_row = dst_bf16 + (size_t)m * 2048;
-                for (int h = 0; h < 16; ++h) {
+                uint16_t* out_row = dst_bf16 + (size_t)m * row_w;
+                for (int h = 0; h < nh; ++h) {
                     decode_row_to_bf16(rows[h], out_row + h * 128);
                 }
             }

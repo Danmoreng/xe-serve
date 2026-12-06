@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
-"""Convert Qwen4-35B-A3B ngram_int8_row128.bin (19.37 GiB, Format 1)
--> ngram_lm4_row128.bin (9.54 GiB, Format 3: LM4_GLOBAL_ROW128, 64 B/row).
+"""Convert a Qwen4 ngram_int8_row128.bin (Format 1) -> ngram_lm4_row128.bin
+(Format 3: LM4_GLOBAL_ROW128, 64 B/row). Qwen4-35B-A3B: 19.37 GiB -> 9.54 GiB (header v1, 16 heads).
+Flash-Next (header v2, 20 heads, ple_embed_dim 2560) converts the same way: the row format is per 128-wide head,
+so only the position of the codebook inside the header differs between header versions.
 
 Uses the 16-centroid global Lloyd-Max Gaussian codebook measured on held-out PLE rows
 (20.12 dB SQNR — +1.5 dB better and 0.29 GiB smaller than INT4-Had128, zero weight folding).
@@ -19,6 +21,10 @@ LM4_CENTROIDS = np.array([
 ], dtype=np.float32)
 LM4_THRESH = ((LM4_CENTROIDS[:-1] + LM4_CENTROIDS[1:]) * 0.5).astype(np.float32)
 
+# Byte offset of `reserved[8]` (the 16 FP32 centroids) per header version. Pinned by
+# static_assert(offsetof(Qwen4NgramHeader[V2], reserved) == ...) in src/qwen4_ngram.hpp.
+RESERVED_OFFSET = {1: 320, 2: 584}
+
 
 def main():
     ap = argparse.ArgumentParser()
@@ -34,16 +40,15 @@ def main():
     with inp.open("rb") as fi, out.open("wb") as fo:
         hdr = bytearray(fi.read(4096))
         magic, ver, fmt, num_rows, head_dim, row_bytes = struct.unpack_from("<8sIIQII", hdr, 0)
-        assert magic == b"XE4NGR1\x00" and ver == 1 and fmt == 1 and head_dim == 128 and row_bytes == 130, (
+        assert magic == b"XE4NGR1\x00" and ver in RESERVED_OFFSET and fmt == 1 and head_dim == 128 and row_bytes == 130, (
             f"Unexpected header: {magic} v={ver} fmt={fmt} d={head_dim} rb={row_bytes}"
         )
-        # Patch header: format=3, row_bytes=64, reserved[0..7] = 16x float32 centroids (offset 328..392)
+        # Patch header: format=3, row_bytes=64, reserved[0..7] = 16x float32 centroids.
         struct.pack_into("<I", hdr, 12, 3)   # format = 3 (LM4_GLOBAL_ROW128)
         struct.pack_into("<I", hdr, 28, 64)  # row_bytes = 64
-        # Compute exact byte offset of reserved[8]:
-        # magic(8) + ver(4) + fmt(4) + num_rows(8) + head_dim(4) + row_bytes(4) = 32
-        # + eos(8) + multipliers(24) + vocab_sizes(128) + offsets(128) = 320
-        struct.pack_into("<16f", hdr, 320, *LM4_CENTROIDS.tolist())
+        # v1: magic(8) ver(4) fmt(4) rows(8) head_dim(4) row_bytes(4) eos(8) mult(24) vocab[16](128) offs[16](128) -> 320
+        # v2: same 64-byte prefix, then num_heads(4) heads_per_ngram(4) vocab[32](256) offs[32](256)       -> 584
+        struct.pack_into("<16f", hdr, RESERVED_OFFSET[ver], *LM4_CENTROIDS.tolist())
         fo.write(hdr)
 
         h = hashlib.sha256()

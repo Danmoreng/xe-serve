@@ -112,6 +112,106 @@ kernel void qwen4_hc_combine_grouped_rmsnorm_bf16(
     );
 }
 
+// 2a. Width-generic fused delayed HC combine + per-stream GemmaRMSNorm (1+w): any H % 8 == 0, H <= 4096.
+//     The H = 2048 kernel above maps 256 threads x ONE uint4 onto a stream; Flash-Next (H = 2560, 4H = 10240)
+//     has 320 uint4 chunks per stream, so each thread owns chunks {lid, lid + 256} (<= 2 uint4 in registers,
+//     second chunk predicated). Per-element math (fma(prev, inj, x) -> BF16 round -> sum of squares ->
+//     rsqrt(mean + eps) -> (x * inv_r) * (1 + w)) is the 2048 kernel's expression for each chunk.
+//     Grid: (4, M, 1), Local: (256, 1, 1)  [hc_count = 4 streams of H each]
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void qwen4_hc_combine_grouped_rmsnorm_gen_bf16(
+    global ushort*       restrict hc_state,  // [M, 4*H] in-place updated if has_prev!=0
+    global const ushort* restrict prev_blk,  // [M, H] (unused if has_prev==0)
+    global const float*  restrict prev_inj,  // [M, 4] (unused if has_prev==0)
+    global const ushort* restrict norm_w,    // [4*H] BF16 (1+w)
+    global ushort*       restrict hc_normed, // [M, 4*H] BF16
+    const int H,
+    const int has_prev,
+    const float eps
+) {
+    int s    = (int)get_group_id(0); // 0..3
+    int m    = (int)get_group_id(1);
+    int lid  = (int)get_local_id(0);
+    int sg   = lid >> 4;
+    int lane = lid & 15;
+    local float sg_sq[16];
+
+    const int n_chunks = H >> 3;
+    long off = (long)m * (4 * H) + (long)s * H;
+    global ushort*       hr = hc_state + off;
+    global const ushort* wr = norm_w + (long)s * H;
+    global ushort*       orow = hc_normed + off;
+    const float inj_s = has_prev ? prev_inj[(long)m * 4 + s] : 0.0f;
+    global const ushort* pb = has_prev ? (prev_blk + (long)m * H) : (global const ushort*)0;
+    global uint4*       hr4 = (global uint4*)hr;
+    global const uint4* wr4 = (global const uint4*)wr;
+    global uint4*       or4 = (global uint4*)orow;
+
+    float8 vf[2];
+    float sum_sq = 0.0f;
+    #pragma unroll
+    for (int t = 0; t < 2; ++t) {
+        const int c = lid + t * 256;
+        vf[t] = (float8)(0.0f);
+        if (c < n_chunks) {
+            uint4 hv = hr4[c];
+            float8 v = (float8)(
+                as_float((hv.x & 0xFFFFu) << 16), as_float(hv.x & 0xFFFF0000u),
+                as_float((hv.y & 0xFFFFu) << 16), as_float(hv.y & 0xFFFF0000u),
+                as_float((hv.z & 0xFFFFu) << 16), as_float(hv.z & 0xFFFF0000u),
+                as_float((hv.w & 0xFFFFu) << 16), as_float(hv.w & 0xFFFF0000u)
+            );
+            if (has_prev) {
+                uint4 pv = ((global const uint4*)pb)[c];
+                float8 pf = (float8)(
+                    as_float((pv.x & 0xFFFFu) << 16), as_float(pv.x & 0xFFFF0000u),
+                    as_float((pv.y & 0xFFFFu) << 16), as_float(pv.y & 0xFFFF0000u),
+                    as_float((pv.z & 0xFFFFu) << 16), as_float(pv.z & 0xFFFF0000u),
+                    as_float((pv.w & 0xFFFFu) << 16), as_float(pv.w & 0xFFFF0000u)
+                );
+                v = fma(pf, (float8)(inj_s), v);
+                ushort b0=f32_to_bf16(v.s0), b1=f32_to_bf16(v.s1), b2=f32_to_bf16(v.s2), b3=f32_to_bf16(v.s3);
+                ushort b4=f32_to_bf16(v.s4), b5=f32_to_bf16(v.s5), b6=f32_to_bf16(v.s6), b7=f32_to_bf16(v.s7);
+                hr4[c] = (uint4)((uint)b0|((uint)b1<<16), (uint)b2|((uint)b3<<16), (uint)b4|((uint)b5<<16), (uint)b6|((uint)b7<<16));
+                v = (float8)(bf16_to_f32(b0), bf16_to_f32(b1), bf16_to_f32(b2), bf16_to_f32(b3),
+                             bf16_to_f32(b4), bf16_to_f32(b5), bf16_to_f32(b6), bf16_to_f32(b7));
+            }
+            vf[t] = v;
+            sum_sq += (v.s0*v.s0 + v.s1*v.s1) + (v.s2*v.s2 + v.s3*v.s3)
+                    + (v.s4*v.s4 + v.s5*v.s5) + (v.s6*v.s6 + v.s7*v.s7);
+        }
+    }
+    sum_sq = sub_group_reduce_add(sum_sq);
+    if (lane == 0) sg_sq[sg] = sum_sq;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg == 0) {
+        float t = sub_group_reduce_add(sg_sq[lane]);
+        if (lane == 0) sg_sq[0] = rsqrt(t / (float)H + eps);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const float inv_r = sg_sq[0];
+    #pragma unroll
+    for (int t = 0; t < 2; ++t) {
+        const int c = lid + t * 256;
+        if (c < n_chunks) {
+            uint4 wv = wr4[c];
+            float8 wf = (float8)(
+                1.0f + as_float((wv.x & 0xFFFFu) << 16), 1.0f + as_float(wv.x & 0xFFFF0000u),
+                1.0f + as_float((wv.y & 0xFFFFu) << 16), 1.0f + as_float(wv.y & 0xFFFF0000u),
+                1.0f + as_float((wv.z & 0xFFFFu) << 16), 1.0f + as_float(wv.z & 0xFFFF0000u),
+                1.0f + as_float((wv.w & 0xFFFFu) << 16), 1.0f + as_float(wv.w & 0xFFFF0000u)
+            );
+            float8 yv = vf[t] * inv_r * wf;
+            or4[c] = (uint4)(
+                (uint)f32_to_bf16(yv.s0) | ((uint)f32_to_bf16(yv.s1) << 16),
+                (uint)f32_to_bf16(yv.s2) | ((uint)f32_to_bf16(yv.s3) << 16),
+                (uint)f32_to_bf16(yv.s4) | ((uint)f32_to_bf16(yv.s5) << 16),
+                (uint)f32_to_bf16(yv.s6) | ((uint)f32_to_bf16(yv.s7) << 16)
+            );
+        }
+    }
+}
+
 // 2b. Standalone HC combine (used at end of layer 39 when saving pre-mixer residual for MTP)
 kernel void qwen4_hc_combine_only_bf16(
     global ushort*       restrict hc_state, // [M, 4*H]
@@ -1070,22 +1170,24 @@ kernel void qwen4_router_topk8_bf16(
     }
 }
 
-// 12. MoE Weighted Reduce (8 routed experts) + Gated Shared Expert Add
+// 12. MoE Weighted Reduce (top_k routed experts) + Gated Shared Expert Add
+//     top_k = 8 (Qwen4-35B-A3B) keeps the exact ordered FP32 fma chain; top_k = 10 serves Flash-Next.
 kernel void qwen4_moe_reduce_add_shared_bf16(
-    global const ushort* restrict routed_out, // [M * 8, H]
-    global const float*  restrict topk_w,     // [M, 8]
+    global const ushort* restrict routed_out, // [M * top_k, H]
+    global const float*  restrict topk_w,     // [M, top_k]
     global const ushort* restrict shared_out, // [M, H]
     global const float*  restrict sh_gate,    // [M]
     global ushort*       restrict out,        // [M, H]
-    const int H
+    const int H,
+    const int top_k
 ) {
     int d = (int)get_global_id(0);
     int m = (int)get_group_id(1);
     if (d >= H) return;
     float acc = 0.0f;
-    for (int k = 0; k < 8; ++k) {
-        float w = topk_w[(long)m * 8 + k];
-        float v = bf16_to_f32(routed_out[((long)m * 8 + k) * H + d]);
+    for (int k = 0; k < top_k; ++k) {
+        float w = topk_w[(long)m * top_k + k];
+        float v = bf16_to_f32(routed_out[((long)m * top_k + k) * H + d]);
         acc = fma(w, v, acc);
     }
     acc = fma(sh_gate[m], bf16_to_f32(shared_out[(long)m * H + d]), acc);
@@ -1414,8 +1516,107 @@ kernel void qwen4_router_topk8_from_logits(
     }
 }
 
+// 11c. Parameterized MoE Router Top-K from precomputed BF16 logits [M, E+1] (E <= 512, top_k <= 16).
+//      Qwen3.8-Flash-Next: E = 512, top_k = 10. Same selection semantics as qwen4_router_topk8_from_logits
+//      (FP32 softmax over the E routed logits, exact tie-break = lowest expert index, sequential FP32 sum of
+//      the selected probabilities, BF16-rounded renormalised weights, sigmoid shared gate from column E),
+//      but one 256-thread workgroup per token: each thread owns experts {lid, lid + 256} (2 FP32 registers),
+//      so no per-lane v[E/16] array exists and nothing can spill on 128-GRF or 256-GRF builds.
+//      top_k rounds of one workgroup arg-max (SG reduce -> double-buffered SLM -> redundant 16-way fold).
+//      Grid: (M, 1, 1), Local: (256, 1, 1). Writes topk_ids [M, top_k], topk_w [M, top_k], sh_gate [M].
+//      The E = 256 / top_k = 8 model keeps using qwen4_router_topk8_from_logits (bit-identical control).
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void qwen4_router_topk_from_logits_gen(
+    global const ushort* restrict router_logits, // [M, E+1] BF16 (col E = shared-gate logit)
+    global int*          restrict topk_ids,      // [M, top_k]
+    global float*        restrict topk_w,        // [M, top_k]
+    global float*        restrict sh_gate,       // [M]
+    const int E,
+    const int top_k
+) {
+    local float sg_val[2][16];
+    local int   sg_idx[2][16];
+    local float sg_sum[16];
+    local int   sel_i[16];
+    local float sel_v[16];
+    const int m    = (int)get_group_id(0);
+    const int lid  = (int)get_local_id(0);
+    const int sg   = lid >> 4;
+    const int lane = lid & 15;
+    const long row_off = (long)m * (E + 1);
+
+    if (lid == 0) {
+        const float sh_l = bf16_to_f32(router_logits[row_off + E]);
+        sh_gate[m] = 1.0f / (1.0f + native_exp(-sh_l));
+    }
+
+    const int i0 = lid, i1 = lid + 256;
+    float v0 = (i0 < E) ? bf16_to_f32(router_logits[row_off + i0]) : -1e30f;
+    float v1 = (i1 < E) ? bf16_to_f32(router_logits[row_off + i1]) : -1e30f;
+
+    // softmax max
+    float lmax = sub_group_reduce_max(fmax(v0, v1));
+    if (lane == 0) sg_sum[sg] = lmax;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float gmax = sg_sum[0];
+    #pragma unroll
+    for (int s2 = 1; s2 < 16; ++s2) gmax = fmax(gmax, sg_sum[s2]);
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    // softmax sum (invalid slots contribute exactly 0)
+    float p0 = (i0 < E) ? exp(v0 - gmax) : 0.0f;
+    float p1 = (i1 < E) ? exp(v1 - gmax) : 0.0f;
+    float lsum = sub_group_reduce_add(p0 + p1);
+    if (lane == 0) sg_sum[sg] = lsum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float tsum = sg_sum[0];
+    #pragma unroll
+    for (int s2 = 1; s2 < 16; ++s2) tsum += sg_sum[s2];
+    const float inv_sum = 1.0f / tsum;
+    v0 = (i0 < E) ? p0 * inv_sum : -1.0f;
+    v1 = (i1 < E) ? p1 * inv_sum : -1.0f;
+
+    for (int k = 0; k < top_k; ++k) {
+        // thread-local winner: first index wins ties (i0 < i1), strictly-greater compare as in the 8-way kernel
+        float cm = -1.0f;
+        int   ci = 9999;
+        if (v0 > cm) { cm = v0; ci = i0; }
+        if (v1 > cm) { cm = v1; ci = i1; }
+        const float win_v = sub_group_reduce_max(cm);
+        const int   cand  = (cm == win_v) ? ci : 9999;
+        const int   win_i = sub_group_reduce_min(cand);
+        const int   buf   = k & 1;
+        if (lane == 0) { sg_val[buf][sg] = win_v; sg_idx[buf][sg] = win_i; }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        float gv = sg_val[buf][0];
+        #pragma unroll
+        for (int s2 = 1; s2 < 16; ++s2) gv = fmax(gv, sg_val[buf][s2]);
+        int gi = 9999;
+        #pragma unroll
+        for (int s2 = 0; s2 < 16; ++s2) {
+            const int ci2 = (sg_val[buf][s2] == gv) ? sg_idx[buf][s2] : 9999;
+            gi = min(gi, ci2);
+        }
+        if (lid == 0) { sel_i[k] = gi; sel_v[k] = gv; }
+        if (i0 == gi) v0 = -1.0f;
+        if (i1 == gi) v1 = -1.0f;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (lid < top_k) {
+        float wsum = sel_v[0];
+        for (int k = 1; k < top_k; ++k) wsum += sel_v[k];
+        const float inv_w = (wsum > 0.0f) ? (1.0f / wsum) : 0.0f;
+        topk_ids[(long)m * top_k + lid] = sel_i[lid];
+        topk_w[(long)m * top_k + lid]   = bf16_to_f32(f32_to_bf16(sel_v[lid] * inv_w));
+    }
+}
+
 // 2c. Fused HC Part 1 (for M<=8): delayed residual combine + per-stream GemmaRMSNorm + partial block_inject dot
-//     Grid: (4, M, 1), Local: (256, 1, 1)
+//     Grid: (4, M, 1). Local: (H/8, 1, 1) for any H % 128 == 0, H <= 4096 (one uint4 per thread: 256 threads
+//     for H = 2048, 320 for Flash-Next H = 2560), or (256, 1, 1) for any other H (strided scalar loop).
+//     The kernel selects the uint4 path from get_local_size(0) * 8 == H, so launch and body cannot disagree.
+//     At H = 2048 (16 subgroups) every expression, and the reduction order, is the original kernel's.
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_hc_comb_norm_inj_bf16(
     global ushort*       restrict hc_state,    // [M, 4*H] in-place updated if has_prev!=0
@@ -1435,8 +1636,10 @@ kernel void qwen4_hc_comb_norm_inj_bf16(
     const int lid  = (int)get_local_id(0);
     const int sg   = lid >> 4;
     const int lane = lid & 15;
-    local float sg_sq[16];
-    local float sg_inj[4][16];
+    const int nthr = (int)get_local_size(0);
+    const int n_sg = nthr >> 4;
+    local float sg_sq[32];
+    local float sg_inj[4][32];
 
     const long off = (long)m * (4 * H) + (long)s * H;
     global ushort*       hr   = hc_state + off;
@@ -1445,8 +1648,8 @@ kernel void qwen4_hc_comb_norm_inj_bf16(
     const float inj_s = has_prev ? prev_inj[(long)m * 4 + s] : 0.0f;
     global const ushort* pb = has_prev ? (prev_blk + (long)m * H) : (global const ushort*)0;
 
-    if (H == 2048) {
-        // Fast path: 256 threads x 8 BF16 (1 uint4 = 16B) = 2048 elems.
+    if (nthr * 8 == H) {
+        // Fast path: H/8 threads x 8 BF16 (1 uint4 = 16B) = H elems (256 threads for H = 2048).
         // Single DRAM read of hr/pb, cached in registers across pass 1 & pass 2, vectorized uint4 stores & w_inj loads!
         const uint4 hv_u = ((global const uint4*)hr)[lid];
         float v0 = as_float((hv_u.x & 0xFFFFu) << 16);
@@ -1492,7 +1695,8 @@ kernel void qwen4_hc_comb_norm_inj_bf16(
         if (lane == 0) sg_sq[sg] = sum_sq;
         barrier(CLK_LOCAL_MEM_FENCE);
         if (sg == 0) {
-            float t = sub_group_reduce_add(sg_sq[lane]);
+            float t = sub_group_reduce_add(sg_sq[lane]);                       // subgroups 0..15
+            if (n_sg > 16) t += sub_group_reduce_add((16 + lane < n_sg) ? sg_sq[16 + lane] : 0.0f);
             if (lane == 0) sg_sq[0] = rsqrt(t / (float)H + eps);
         }
         barrier(CLK_LOCAL_MEM_FENCE);
@@ -1514,9 +1718,9 @@ kernel void qwen4_hc_comb_norm_inj_bf16(
             (uint)f32_to_bf16(nv6) | ((uint)f32_to_bf16(nv7) << 16));
 
         if (has_inj) {
-            const long woff = (long)s * 2048;
+            const long woff = (long)s * H;
             #define Q4_INJ_DOT8(ROW_IDX, ACC_VAR) { \
-                const uint4 wu = ((global const uint4*)(w_inj + (long)(ROW_IDX) * 8192 + woff))[lid]; \
+                const uint4 wu = ((global const uint4*)(w_inj + (long)(ROW_IDX) * (4L * H) + woff))[lid]; \
                 ACC_VAR = fma(nv0, as_float((wu.x & 0xFFFFu) << 16), 0.0f); \
                 ACC_VAR = fma(nv1, as_float(wu.x & 0xFFFF0000u),      ACC_VAR); \
                 ACC_VAR = fma(nv2, as_float((wu.y & 0xFFFFu) << 16), ACC_VAR); \
@@ -1542,13 +1746,15 @@ kernel void qwen4_hc_comb_norm_inj_bf16(
             }
             barrier(CLK_LOCAL_MEM_FENCE);
             if (sg < 4) {
-                float t = sub_group_reduce_add(sg_inj[sg][lane]);
+                float t = sub_group_reduce_add(sg_inj[sg][lane]);              // subgroups 0..15
+                if (n_sg > 16) t += sub_group_reduce_add((16 + lane < n_sg) ? sg_inj[sg][16 + lane] : 0.0f);
                 if (lane == 0) partial_inj[((long)m * 4 + s) * 4 + sg] = t;
             }
         }
         return;
     }
 
+    // Generic path: launched with 256 threads (16 subgroups), strided scalar loops over any H.
     float sum_sq = 0.0f;
     for (int i = lid; i < H; i += 256) {
         float v = bf16_to_f32(hr[i]);

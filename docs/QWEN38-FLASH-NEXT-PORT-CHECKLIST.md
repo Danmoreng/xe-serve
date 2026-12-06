@@ -1,6 +1,6 @@
 # Qwen3.8-Flash-Next Kernel Port Checklist
 
-Audit target: `qwen4_exp_text` with `H=2560`, `4*H=10240`, `I_moe=640`, `E=512`, `top_k=10`, `gdn_hv=48`, 64 layers, and the 25.6 GiB LM4 PLE table. The host-side loader and scratch sizing are dimension-parameterized, but serving remains fail-closed until every item in section B is ported and recompiled with zero spills on both `bmg_g21` and `bmg_g31`.
+Audit target: `qwen4_exp_text` with `H=2560`, `4*H=10240`, `I_moe=640`, `E=512`, `top_k=10`, `gdn_hv=48`, 48 layers, and the 25.6 GiB LM4 PLE table. (An earlier revision said 64 layers. 48 layers x 512 experts x 3 x 2560 x 640 = 120.8B routed-expert parameters, which matches the 120.8B figure in the project notes, and the published XeStrata layer map is 0-47. Confirm against `config.json` before the first load.) The host-side loader and scratch sizing are dimension-parameterized, but serving remains fail-closed until every item in section B is ported and recompiled with zero spills on both `bmg_g21` and `bmg_g31`.
 
 Line numbers below were checked directly against the files in this branch. They are source-line references for the port, not stable API contracts.
 
@@ -91,6 +91,8 @@ These kernels already take the dimensions that change at Flash-Next scale as run
 
 ### B4. Hyper-Connection kernels (`H=2560`, `4H=10240`)
 
+Status (section D): items 13, 15 and 16 are closed. The audit found 15 and 16 already H-generic; the text below is the pre-port assumption list and is kept as the audit record. Item 14 stays specialised to H = 2048.
+
 13. `kernels/qwen4_ops.cl:1420` `qwen4_hc_comb_norm_inj_bf16`
     - Hardcoded assumptions: `if (H == 2048)` fast path at `:1448`; injection row stride uses `2048` at `:1517` and total HC stride `8192` in the macro use at `:1519`.
     - Required change: derive the vector width and injection strides from runtime `H`/`4H`; add a `10240` stride path or make the uint4 loop dynamic. If `hc_lowrank` changes, the low-rank inject width also becomes runtime-sized.
@@ -134,8 +136,8 @@ These kernels already take the dimensions that change at Flash-Next scale as run
     - Flash-Next HC projections have `K=10240`, so they cannot use the current fast INT8/XMX paths even after the kernels are widened.
     - Required change: enlarge device partial buffers (`d_hc_dn_part_` and any per-tile partials), audit atomic ordering, then raise or parameterize the guard only after zero-spill kernels exist. Keep the fail-closed error until that memory envelope is proven.
 
-21. Whole-model memory envelope (`E=512`, 64 layers, 25.6 GiB PLE)
-    - The routed-expert weight footprint doubles per layer and the layer count grows from 40 to 64. A single 32 GB card cannot use the current all-resident weight policy.
+21. Whole-model memory envelope (`E=512`, 48 layers, 25.6 GiB PLE)
+    - The routed-expert weight footprint doubles per layer and the layer count grows from 40 to 48. A single 32 GB card cannot use the current all-resident weight policy.
     - Required change: design this together with the Track B v2 three-tier residency plan: hot device slots, pinned host expert mirror, and demand/NVMe or 3-tier fallback. The existing MoE-cache sizing logic is the correct control plane, but `K` must remain below `E` and the copy engine must be overlapped with dense work.
 
 ## C. Enablement order
@@ -146,3 +148,46 @@ These kernels already take the dimensions that change at Flash-Next scale as run
 4. Port HC (`B4`) and the host K envelope (`B6.20`) as one measured arm.
 5. Port PLE (`B5`) only after the LM4 table layout is independently inspected.
 6. Remove one item at a time from the host fail-closed guard in `src/qwen4_model.cpp`; do not replace the itemized guard with a geometry bypass.
+
+## D. Status on branch `research/qwen38-flashnext-kernels`
+
+Gate for every row marked closed: `kernels/build_all.sh` 0-spill on `bmg_g21` and `bmg_g31` (128-GRF decode and 256-GRF builds), `tests/audit_static.py` 6/6, 0 compiler warnings, and a silicon test (`tests/test_qwen38_kernels_gpu.cpp`) with the E=256 / top_k=8 case compared bit-for-bit against binaries rebuilt from `cae1aad`.
+
+| Item | Status | Evidence |
+|---|---|---|
+| B1.1 `qwen4_router_topk8_bf16` | Not on the serving path | The engine loads the handle and never launches it; routing is `launch_bf16_linear` plus `from_logits` |
+| B1.2 router from logits | Closed | `qwen4_router_topk_from_logits_gen`: E <= 512, top_k <= 16, one 256-thread group per token, no per-lane arrays; E=512/top_k=10 against a CPU double-precision reference including ties; E=256/top_k=8 against the old kernel. The E=256 / top_k=8 model keeps the old kernel (bit-identical control) |
+| B1.3 `router_topk8_group_m8` | Closed by design, kept E=256 / top_k=8 only | The fused router writes the stride-64 table of the 35B geometry and stays untouched (bit-identical control). Every other geometry routes with `qwen4_router_topk_from_logits_gen` and builds the table with `qwen4_moe_group_m8` (one extra launch per layer, about 0.42 us of launch gap). Performance note: at M=8 the expected distinct experts are 74.7 of 80 pairs (6.6 percent weight-read saving under uniform routing) |
+| B2.4 reduce-add | Closed | `top_k` argument, same ordered FP32 fma chain; top_k = 8 bit-exact, top_k = 10 against CPU |
+| B2.5, B2.6 `x4/x3_down_red_prerot` | Closed | `top_k` argument, 16 * top_k threads, fixed left-to-right order; top_k = 8 bit-identical to the `cae1aad` binary |
+| B2.7 `_sh` | Closed | same |
+| B2.7 `_grp`, `_grp_routed`; B2.8 `group_m8`; B2.9 `xmx_grp` | Closed | `top_k` and the table stride `gs` (64 or 128) are runtime arguments; the slot field stays 4 bits per token (`top_k <= 16`), `P = M * top_k <= 128`. The grouped down kernel splits the shared expert over `top_k` sub-groups like `_sh`, so FP32 partial sums match for any `top_k` (the 8-way split it replaced differs once K/64 > 8; mutation check: the old split fails 124 of 4.1M elements at I = 640). Silicon: group table vs CPU compaction (72 cases: 12 configs x 3 draws x 2 GRF builds), `_grp` bit-identical to `_sh` (x4) for top_k 8, 10, 16 at E = 512 and E = 32, token alone == token in batch (x4 and XMX), XMX within 2 ulp of x4, top_k = 8 bit-identical to the `cae1aad` binary for all five grouped kernels |
+| B2.10 `qwen4_i8_moe_decode` | Closed | `Q4_TOPK_MAX` 16; top_k = 8 bit-identical |
+| B3.11 `qwen4_moe_bucket_slm` | Closed | `hist[513]`. Negative control: the `cae1aad` binary fails the E=512 check on silicon |
+| B3.12 `qwen4_moe_silu_actq8_had128` | Closed | 16 block maxima; I = 512 bit-identical, I = 640 against CPU. I > 2048 stays on the unfused host path |
+| B4.13 `comb_norm_inj` | Closed | uint4 fast path runs `H/8` threads for `H % 128 == 0`, `H <= 4096` and reduces over any subgroup count; the path is chosen from `get_local_size(0) * 8 == H`. H = 2048 bit-identical to the `cae1aad` binary; H = 1024, 2560, 3200, 4096 against CPU |
+| B4.14 `comb_norm_actq8_inj` (+`_ar`) | Open, specialised to H = 2048 | Opt-in W8A8 family (`XE_LEGACY_W8A8_HC`, `XE_HC_FAST`) and the TP fused all-reduce. Other widths take the generic chain; `--tp > 1` with H != 2048 is rejected by the guard |
+| B4.15 BF16 HC 3-kernel chain, `up_mix_fused` | Closed | the audit found these H-generic: K loops, tile counts and strides derive from runtime `H`. Only the host gate (`hc_std`) blocked them. H = 2048 and 2560, M = 1, 2, 5, 8 against CPU |
+| B4.16 W8A16 HC (decode Split-K, prefill) | Closed | already H-generic (K loops, `K/32` tile count, scratch `[N/16,16,8,16]` with `N = 256`, arrival counters `N/16 + H/128`). The "high spill risk, hand-scheduled for 8192" entry in section B4 was not measured: the kernels needed no change and spill 0 B at both GRF modes. H = 2048 and 2560, decode M = 1, 2, 5, 8 (second launch on unreset counters, fused FWHT128 `rot_out`), prefill M = 40 and 100 against CPU |
+| B5.17 n-gram table | Closed | header v2 (`num_heads`, `heads_per_ngram`), `check_geometry` against `config.json`, `convert_ngram_lm4.py` writes the codebook at the v1 or v2 offset (pinned by `static_assert`); 116 CPU checks |
+| B5.18, B5.19 | Closed by audit | no change needed for `hc_count = 4`, `ple_dim = H` |
+| B6.20 `K <= 8192` | Closed for the INT8 tier | envelope is `max(4H, GDN value dim, QSA q dim, H)` from the config. The dense XMX route keeps its own `K <= 8192` condition and falls through to the GEMV kernels (slower, not wrong) |
+| B6.21 memory envelope | Open | design belongs with Track B v2 residency |
+
+### Kernel-complete, not model-complete
+
+Every kernel in section B now runs at the Flash-Next geometry on silicon at 0 B spill, or is not on the Flash-Next path (B1.1, B4.14). Evidence for this revision:
+
+- `kernels/build_all.sh`: 19 artifacts, 0 spills on `bmg_g21` and `bmg_g31`, kernel counts unchanged (94/53/14 checked kernels; the 128-GRF decode builds check 78/43/7).
+- `tests/audit_static.py` 6/6, host build with 0 warnings, `tests/test_qwen4_ngram_geometry.cpp` 116 checks.
+- `tests/test_qwen38_kernels_gpu.cpp` on GPU 1: 1090 checks, 0 failed (131 before this change). Negative controls: the `cae1aad` bucket kernel fails the E = 512 check; the `cae1aad` grouped family differs from the `_sh` reference on 34,811 of 45,056 elements of a top_k = 10 batch; a mutant with the old 8-way shared split fails the shared-split check.
+- Whole-model old-versus-new regression on Qwen4-35B-A3B (E = 256, top_k = 8, `cae1aad` binary against this branch): x43 serial, evalseq, 2k prefill and DFlash K=7 tokens, x49 serial, 2k prefill and evalseq: tokens and logits SHA-256 identical in every cell.
+
+The itemized guard in `load_config_and_weights` now rejects only: `ple_embed_dim != 2048` (the PLE projection and hash fan-out are not qualified), `hidden_size != 2048` with `--tp > 1` (fused all-reduce), `hidden_size % 128 != 0` or `> 4096`, and the geometry items that did not change (`hc_count`, `head_dim`, GDN dims, `num_experts > 512`, `top_k > 16`, `moe_intermediate_size % 128`). What still blocks a Flash-Next run:
+
+| Blocker | Owner | Note |
+|---|---|---|
+| `ple_embed_dim != 2048` | PLE port (B5) | table layout and header v2 are done; the projection kernels are not run at the new width |
+| B6.21 memory envelope | Track B v2 residency and `docs/PP2-GIANT-MOE-DESIGN.md` | XeBit3 fits on 2 x 30.3 GiB with 0.26 GiB free on GPU 1 (inferred); XeBit4.3 needs 12.6 GiB of offload |
+| No Flash-Next checkpoint on the test host | storage | the grouped and HC paths are tested with random weights, not end to end |
+| TP with H != 2048 | optional | the fused all-reduce is hand-scheduled for H = 2048; `--pp 2` needs no kernel change |

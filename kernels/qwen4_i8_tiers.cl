@@ -1,6 +1,10 @@
 #pragma OPENCL FP_CONTRACT OFF
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
+
+// Upper bound on routed experts per token for qwen4_i8_moe_decode mode 1 (one subgroup per expert,
+// Local = 16 * top_k <= 256 threads). Qwen4-35B-A3B top_k = 8, Flash-Next top_k = 10.
+#define Q4_TOPK_MAX 16
 // =========================================================================
 // Qwen4-35B-A3B W8A16 INT8 tier kernels (XeBit4.3 Compact / 4.9 Standard / 6.2 Ultra / 8.3 Max)
 // Target: Intel Arc Pro B50/B60 (bmg_g21), B65/B70 (bmg_g31), portable SPIR-V
@@ -532,9 +536,9 @@ kernel void qwen4_i8_row_w8a8_prefill(
 #undef DEFINE_Q4T_I8_PREFILL
 
 // -------------------------------------------------------------------------
-// 4. VNNI Coalesced Routed MoE Decode, M = 1..8, top-8 experts, int8_g128 (128-GRF, 0-spill)
+// 4. VNNI Coalesced Routed MoE Decode, M = 1..8, top_k experts (<= 16; 8 or 10), int8_g128 (128-GRF, 0-spill)
 //   mode 0 (gate_up + SiLU*up):  Grid: (ceil(I / 16), P), Local: (64, 1, 1), P = M * top_k.
-//   mode 1 (down + weighted reduce + shared add): Grid: (ceil(N / 16), M), Local: (128, 1, 1).
+//   mode 1 (down + weighted reduce + shared add): Grid: (ceil(N / 16), M), Local: (16 * top_k, 1, 1) = 128 for top_k = 8.
 // -------------------------------------------------------------------------
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_i8_moe_decode(
@@ -559,7 +563,7 @@ kernel void qwen4_i8_moe_decode(
     const int kb_tot = K >> 5;
     const long exp_stride = (long)nb_tot * kb_tot * 128;
     local float slm[4][2][16];
-    local float slm_exp[8][16];
+    local float slm_exp[Q4_TOPK_MAX][16];
 
     if (mode == 0) {
         const int nb_g  = (int)get_group_id(0);
@@ -616,7 +620,7 @@ kernel void qwen4_i8_moe_decode(
 
     const int nb  = (int)get_group_id(0);
     const int m   = (int)get_group_id(1);
-    const int j   = (int)get_sub_group_id(); // expert slot 0..7
+    const int j   = (int)get_sub_group_id(); // expert slot 0..top_k-1 (Local = 16 * top_k)
     const int col = nb * 16 + lane;
     if (nb * 16 >= N) return;
     const int p   = m * top_k + j;
@@ -647,8 +651,9 @@ kernel void qwen4_i8_moe_decode(
     slm_exp[j][lane] = val;
     barrier(CLK_LOCAL_MEM_FENCE);
     if (j == 0) {
-        const float sum = slm_exp[0][lane] + slm_exp[1][lane] + slm_exp[2][lane] + slm_exp[3][lane]
-                        + slm_exp[4][lane] + slm_exp[5][lane] + slm_exp[6][lane] + slm_exp[7][lane];
+        // Fixed left-to-right expert order (identical to the unrolled 8-term chain when top_k == 8).
+        float sum = slm_exp[0][lane];
+        for (int k = 1; k < top_k; ++k) sum += slm_exp[k][lane];
         const float sh = q4t_bf16_to_f32(ShOut[(long)m * N + col]) * ShGate[m];
         Out[(long)m * N + col] = q4t_f32_to_bf16(sum + sh);
     }

@@ -2,6 +2,10 @@
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
 
+// Upper bound on routed experts per token for the one-subgroup-per-expert decode reducers
+// (local size = 16 * top_k <= 256 threads). Qwen4-35B-A3B runs top_k = 8, Flash-Next top_k = 10.
+#define Q4_TOPK_MAX 16
+
 // =========================================================================
 // Qwen4-35B-A3B High-Throughput Grouped MoE Kernels (ADR-008)
 //   - Single-pass W4A8 XMX DPAS grouped MoE (32 tokens/tile -> 2x faster prefill!)
@@ -568,6 +572,7 @@ kernel void qwen4_moe_gather_i8(
 // =========================================================================
 // 7. Wave C2: Fused Single-Pass Register SiLU(gate)*up + FWHT128 + ActQ8 for MoE down
 //    For I=512: 64 threads = 4 subgroups x 128 elems -> ENTIRE row stays in registers!
+//    Any I % 128 == 0 up to 2048 (n_sg = I/128 <= 16 subgroups): Flash-Next I_moe=640 is 5 SGs / 80 threads.
 //    Eliminates d_exp_act_ DRAM write+read, eliminates 2nd read pass, saves 40 launches!
 //    Grid: (P, 1, 1), Local: (64, 1, 1)
 // =========================================================================
@@ -580,16 +585,16 @@ kernel void qwen4_moe_silu_actq8_had128(
     global float*        restrict Sx,    // [P] FP32
     const int I
 ) {
-    local float slm_max[4];
+    local float slm_max[16];              // one slot per 128-block; n_sg = I/128 <= 16
     int idx  = (int)get_group_id(0);
-    int sg   = (int)get_sub_group_id();   // 0..3
+    int sg   = (int)get_sub_group_id();   // 0..n_sg-1
     int lane = (int)get_sub_group_local_id();
     int in_row = (Perm != 0) ? Perm[idx] : idx;
     global const ushort* g_row = ExpGU + (long)in_row * (2 * I);
     global const ushort* u_row = g_row + I;
     global char*         d_row = Xi8 + (long)idx * I;
 
-    // Single-pass for I in {128, 256, 512} (1..4 blocks of 128 = 1 block per SG, Local = (I/8) threads!)
+    // Single-pass for I % 128 == 0, I <= 2048 (1 block of 128 per SG, Local = (I/8) threads)!
     int n_sg = I >> 7;
     int base = sg << 7;
     ushort8 graw = intel_sub_group_block_read_us8(g_row + base);
@@ -974,31 +979,32 @@ kernel void qwen4_moe_x4_gu_silu_prerot(
 
 // =========================================================================
 // 12. Wave 2A: Fused 8-SG XeBit4 Decode/Verify MoE Down + Weighted Reduce + Shared Add (128-GRF!)
-//     8 SGs = 8 active experts k=0..7 of token m! Fixed 0..7 reduction order!
+//     top_k SGs = top_k active experts of token m (8 for Qwen4-35B, 10 for Flash-Next)! Fixed 0..top_k-1 order!
+//     Local = (16 * top_k, 1, 1).
 //     ELIMINATES d_exp_out_ DRAM + 40 reduce launches + ALL 64x redundant FWHTs!
 //     Grid: (ceil(N / 16), M, 1), Local: (128, 1, 1)
 // =========================================================================
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_moe_x4_down_red_prerot(
-    global const ushort* Act_rot, // [M*8, K] BF16 (already FWHT128-rotated!)
+    global const ushort* Act_rot, // [M*top_k, K] BF16 (already FWHT128-rotated!)
     global const uint*   W,       // [E, K/8, N] uint32
     global const ushort* U,       // [E, K/64, N] uint16
     global const float*  D,       // [E, N] fp32
     global const float*  Bias,    // [E, N] fp32 or 0
-    global const int*    Ids,     // [M, 8]
-    global const float*  Weights, // [M, 8]
+    global const int*    Ids,     // [M, top_k]
+    global const float*  Weights, // [M, top_k]
     global const ushort* ShOut,   // [M, N] BF16
     global const float*  ShGate,  // [M] FP32
     global ushort*       Out,     // [M, N] BF16
-    const int N, const int K, const int E
+    const int N, const int K, const int E, const int top_k
 ) {
-    local float slm_exp[8][16];
+    local float slm_exp[Q4_TOPK_MAX][16];
     const int n0   = (int)get_group_id(0) * 16;
     const int m    = (int)get_group_id(1);
     const int sg   = (int)get_sub_group_id();   // 0..7 = top-k expert k!
     const int lane = (int)get_sub_group_local_id();
     const int col  = n0 + lane;
-    const int p    = m * 8 + sg;
+    const int p    = m * top_k + sg;
     const int e    = Ids[p];
 
     float val = 0.0f;
@@ -1056,8 +1062,9 @@ kernel void qwen4_moe_x4_down_red_prerot(
     barrier(CLK_LOCAL_MEM_FENCE);
 
     if (sg == 0 && col < N) {
-        float sum = slm_exp[0][lane] + slm_exp[1][lane] + slm_exp[2][lane] + slm_exp[3][lane]
-                  + slm_exp[4][lane] + slm_exp[5][lane] + slm_exp[6][lane] + slm_exp[7][lane];
+        // Fixed left-to-right expert order 0..top_k-1 (identical to the unrolled 8-term chain when top_k == 8).
+        float sum = slm_exp[0][lane];
+        for (int k = 1; k < top_k; ++k) sum += slm_exp[k][lane];
         float sh = intel_convert_as_bfloat16_float(ShOut[(long)m * N + col]) * ShGate[m];
         Out[(long)m * N + col] = intel_convert_bfloat16_as_ushort(sum + sh);
     }
@@ -1404,25 +1411,25 @@ kernel void qwen4_moe_x3_gu_silu_prerot(
 // =========================================================================
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_moe_x3_down_red_prerot(
-    global const ushort* Act_rot, // [M*8, K] BF16 (already FWHT128-rotated!)
+    global const ushort* Act_rot, // [M*top_k, K] BF16 (already FWHT128-rotated!)
     global const uint*   W,       // [E, 3*(K/32), N] uint32
     global const ushort* U,       // [E, K/64, N] uint16
     global const float*  D,       // [E, N] fp32
     global const float*  Bias,    // [E, N] fp32 or 0
-    global const int*    Ids,     // [M, 8]
-    global const float*  Weights, // [M, 8]
+    global const int*    Ids,     // [M, top_k]
+    global const float*  Weights, // [M, top_k]
     global const ushort* ShOut,   // [M, N] BF16
     global const float*  ShGate,  // [M] FP32
     global ushort*       Out,     // [M, N] BF16
-    const int N, const int K, const int E
+    const int N, const int K, const int E, const int top_k
 ) {
-    local float slm_exp[8][16];
+    local float slm_exp[Q4_TOPK_MAX][16];
     const int n0   = (int)get_group_id(0) * 16;
     const int m    = (int)get_group_id(1);
     const int sg   = (int)get_sub_group_id();
     const int lane = (int)get_sub_group_local_id();
     const int col  = n0 + lane;
-    const int p    = m * 8 + sg;
+    const int p    = m * top_k + sg;
     const int e    = Ids[p];
 
     float val = 0.0f;
@@ -1469,8 +1476,9 @@ kernel void qwen4_moe_x3_down_red_prerot(
     barrier(CLK_LOCAL_MEM_FENCE);
 
     if (sg == 0 && col < N) {
-        float sum = slm_exp[0][lane] + slm_exp[1][lane] + slm_exp[2][lane] + slm_exp[3][lane]
-                  + slm_exp[4][lane] + slm_exp[5][lane] + slm_exp[6][lane] + slm_exp[7][lane];
+        // Fixed left-to-right expert order 0..top_k-1 (identical to the unrolled 8-term chain when top_k == 8).
+        float sum = slm_exp[0][lane];
+        for (int k = 1; k < top_k; ++k) sum += slm_exp[k][lane];
         float sh = intel_convert_as_bfloat16_float(ShOut[(long)m * N + col]) * ShGate[m];
         Out[(long)m * N + col] = intel_convert_bfloat16_as_ushort(sum + sh);
     }
@@ -1904,20 +1912,20 @@ kernel void qwen4_moe_x4_down_red_prerot_sh(
     global const ushort* Ush,     // [K/64, N] uint16
     global const float*  Dsh,     // [N] fp32
     global const float*  Bsh,     // [N] fp32 or 0
-    global const int*    Ids,     // [M, 8]
-    global const float*  Weights, // [M, 8]
+    global const int*    Ids,     // [M, top_k]
+    global const float*  Weights, // [M, top_k]
     global const float*  ShGate,  // [M] FP32
     global ushort*       Out,     // [M, N] BF16
-    const int N, const int K, const int E, const int P
+    const int N, const int K, const int E, const int P, const int top_k
 ) {
-    local float slm_exp[8][16];
-    local float slm_sh[8][16];
+    local float slm_exp[Q4_TOPK_MAX][16];
+    local float slm_sh[Q4_TOPK_MAX][16];
     const int n0   = (int)get_group_id(0) * 16;
     const int m    = (int)get_group_id(1);
     const int sg   = (int)get_sub_group_id();   // 0..7 = top-k expert k
     const int lane = (int)get_sub_group_local_id();
     const int col  = n0 + lane;
-    const int p    = m * 8 + sg;
+    const int p    = m * top_k + sg;
     const int e    = Ids[p];
     const int k8   = K >> 3;
     const int k64  = K >> 6;
@@ -1972,12 +1980,12 @@ kernel void qwen4_moe_x4_down_red_prerot_sh(
         val = out_e * Weights[p];
     }
 
-    // Shared expert: SG sg owns K/64-groups kb = sg, sg + 8, ... (K=512 -> 1 group per SG; TP=2 K=256 -> SGs 0..3)
+    // Shared expert: SG sg owns K/64-groups kb = sg, sg + top_k, ... (top_k=8: K=512 -> 1 group per SG; TP=2 K=256 -> SGs 0..3)
     float acc_sh = 0.0f;
     if (n0 < N) {
         global const ushort* xs = Act_rot + (long)(P + m) * K;
         const int n_kb = K >> 6;
-        for (int kb = sg; kb < n_kb; kb += 8) {
+        for (int kb = sg; kb < n_kb; kb += top_k) {
             ushort8 xraw = intel_sub_group_block_read_us8(xs + ((kb >> 1) << 7));
             const int half_i = kb & 1;
             uint w[8];
@@ -2016,10 +2024,11 @@ kernel void qwen4_moe_x4_down_red_prerot_sh(
     barrier(CLK_LOCAL_MEM_FENCE);
 
     if (sg == 0 && col < N) {
-        float sum = slm_exp[0][lane] + slm_exp[1][lane] + slm_exp[2][lane] + slm_exp[3][lane]
-                  + slm_exp[4][lane] + slm_exp[5][lane] + slm_exp[6][lane] + slm_exp[7][lane];
-        float tsh = slm_sh[0][lane] + slm_sh[1][lane] + slm_sh[2][lane] + slm_sh[3][lane]
-                  + slm_sh[4][lane] + slm_sh[5][lane] + slm_sh[6][lane] + slm_sh[7][lane];
+        // Fixed left-to-right expert order 0..top_k-1 (identical to the unrolled 8-term chain when top_k == 8).
+        float sum = slm_exp[0][lane];
+        for (int k = 1; k < top_k; ++k) sum += slm_exp[k][lane];
+        float tsh = slm_sh[0][lane];
+        for (int k = 1; k < top_k; ++k) tsh += slm_sh[k][lane];
         float bsh = (Bsh != 0) ? Bsh[col] : 0.0f;
         float out_sh = intel_convert_as_bfloat16_float(intel_convert_bfloat16_as_ushort(fma(tsh, Dsh[col], bsh)));
         Out[(long)m * N + col] = intel_convert_bfloat16_as_ushort(sum + out_sh * ShGate[m]);
@@ -2027,26 +2036,35 @@ kernel void qwen4_moe_x4_down_red_prerot_sh(
 }
 
 // =========================================================================
-// Grouped XeBit4 verify MoE (M = 2..8, top_k = 8): read each UNIQUE routed expert's weights once.
-//   At M = 8 the 64 routed pairs hit ~22-28 unique experts, so the _sh kernels read ~2.5x the
-//   weight bytes they need. Every token's FP32 chain below is the _sh chain: same blocks, same fma
+// Grouped XeBit4 verify MoE (M = 2..8, any top_k <= 16): read each UNIQUE routed expert's weights once.
+//   At M = 8 and top_k = 8 the 64 routed pairs hit ~22-28 unique experts, so the _sh kernels read ~2.5x
+//   the weight bytes they need. Every token's FP32 chain below is the _sh chain: same blocks, same fma
 //   order, same partial-sum order, same epilogue expressions. So a row's result does not depend
 //   on which kernel or which M computed it (greedy K=0 == K=7 parity).
+//
+//   The group table is [3 * gs] int32 with stride gs >= P = M * top_k:
+//     gs = 64 for the Qwen4-35B-A3B geometry (top_k = 8: P <= 64; the fused router writes this layout),
+//     gs = 128 for any other geometry (M <= 8 and top_k <= 16: P <= 128; Flash-Next top_k = 10: P <= 80).
+//   Every grouped kernel takes (top_k, gs) as runtime arguments: top_k = 8, gs = 64 reproduces the
+//   original expressions.
 // =========================================================================
+#define Q4_GRP_PAIRS_MAX 128   // M(8) * top_k(16): largest P and largest group-table stride
+#define Q4_GRP_TOPK_MAX  16    // slot id is 4 bits, so top_k <= 16
 
-// Compacts the P = 8*M routed pairs into unique experts, in first-occurrence order.
-//   Grp[u]       expert id of group u, or -1 for u >= U (U = unique valid experts)
-//   Grp[64 + u]  bitmask of the tokens routed to it
-//   Grp[128 + u] top-k slot of each token, 4 bits per token
+// Compacts the P = top_k*M routed pairs into unique experts, in first-occurrence order.
+//   Grp[u]          expert id of group u, or -1 for u >= U (U = unique valid experts)
+//   Grp[gs + u]     bitmask of the tokens routed to it
+//   Grp[2*gs + u]   top-k slot of each token, 4 bits per token
 // Ids outside [0, E) join no group. A token never routes to the same expert twice.
-// Grid: (1, 1, 1), Local: (64, 1, 1).
+// Grid: (1, 1, 1), Local: (gs, 1, 1) with P <= gs <= Q4_GRP_PAIRS_MAX.
 kernel void qwen4_moe_group_m8(
     global const int* Ids,  // [P]
-    global int*       Grp,  // [3 * 64]
-    const int P, const int E
+    global int*       Grp,  // [3 * gs]
+    const int P, const int E, const int top_k
 ) {
-    local int s_e[64];
-    local int s_lead[64];
+    local int s_e[Q4_GRP_PAIRS_MAX];
+    local int s_lead[Q4_GRP_PAIRS_MAX];
+    const int gs = (int)get_local_size(0);
     const int q = (int)get_local_id(0);
     int e = -1;
     if (q < P) {
@@ -2062,7 +2080,7 @@ kernel void qwen4_moe_group_m8(
     s_lead[q] = lead;
     barrier(CLK_LOCAL_MEM_FENCE);
     int u = 0, n_groups = 0;
-    for (int j = 0; j < 64; ++j) {
+    for (int j = 0; j < gs; ++j) {
         n_groups += s_lead[j];
         if (j < q) u += s_lead[j];
     }
@@ -2070,18 +2088,19 @@ kernel void qwen4_moe_group_m8(
         uint mask = 0u, slot = 0u;
         for (int j = q; j < P; ++j) {
             if (s_e[j] == e) {
-                mask |= 1u << (j >> 3);
-                slot |= (uint)(j & 7) << (4 * (j >> 3));
+                const int t = j / top_k;
+                mask |= 1u << t;
+                slot |= (uint)(j - t * top_k) << (4 * t);
             }
         }
         Grp[u] = e;
-        Grp[64 + u] = (int)mask;
-        Grp[128 + u] = (int)slot;
+        Grp[gs + u] = (int)mask;
+        Grp[2 * gs + u] = (int)slot;
     }
     if (q >= n_groups) {
         Grp[q] = -1;
-        Grp[64 + q] = 0;
-        Grp[128 + q] = 0;
+        Grp[gs + q] = 0;
+        Grp[2 * gs + q] = 0;
     }
 }
 
@@ -2107,11 +2126,11 @@ inline float q4_dot16_f(const float xl, const float wf[16]) {
 }
 
 // Grouped gate+up+SiLU. WG = 16 columns x one group u.
-//   u <  P: routed group Grp[u] (the WG exits when it is -1); output row t*8 + slot.
+//   u <  P: routed group Grp[u] (the WG exits when it is -1); output row t*top_k + slot.
 //   u == P: the shared expert for all M tokens; output row P + t.
 //   SG s < 4 accumulates the gate over blk = s, s+4, ...; SG s+4 the up over the same blocks,
 //   which is the per-row chain and partial order of qwen4_moe_x4_gu_silu_prerot_sh.
-// Grid: (ceil(I / 16), P + 1, 1), Local: (128, 1, 1). OutAct: [P + M, I] BF16.
+// Grid: (ceil(I / 16), P + 1, 1) with P = M * top_k, Local: (128, 1, 1). OutAct: [P + M, I] BF16.
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_moe_x4_gu_silu_prerot_grp(
     global const ushort* X_rot,  // [M, K] BF16 (already FWHT128-rotated)
@@ -2123,12 +2142,12 @@ kernel void qwen4_moe_x4_gu_silu_prerot_grp(
     global const ushort* Ush,    // [K/64, 2*I] uint16
     global const float*  Dsh,    // [2*I] fp32
     global const float*  Bsh,    // [2*I] fp32 or 0
-    global const int*    Grp,    // [3 * 64] from qwen4_moe_group_m8
+    global const int*    Grp,    // [3 * gs] from qwen4_moe_group_m8
     global ushort*       OutAct, // [P + M, I] BF16
-    const int I, const int K, const int M
+    const int I, const int K, const int M, const int top_k, const int gs
 ) {
     local float slm_part[4][2][8][16];
-    const int P    = M * 8;
+    const int P    = M * top_k;
     const int n0   = (int)get_group_id(0) * 16;
     const int u    = (int)get_group_id(1);
     const int sg   = (int)get_sub_group_id();
@@ -2147,8 +2166,8 @@ kernel void qwen4_moe_x4_gu_silu_prerot_grp(
     if (u < P) {
         const int e = Grp[u];
         if (e < 0) return;
-        mask = (uint)Grp[64 + u];
-        slot = (uint)Grp[128 + u];
+        mask = (uint)Grp[gs + u];
+        slot = (uint)Grp[2 * gs + u];
         We = W + (long)e * k8 * N2;
         Ue = U + (long)e * k64 * N2;
         De = D + (long)e * N2;
@@ -2215,17 +2234,18 @@ kernel void qwen4_moe_x4_gu_silu_prerot_grp(
             row = P + t;
         } else {
             act = (g_val / (1.0f + native_exp(-g_val))) * u_val;
-            row = t * 8 + (int)((slot >> (4 * t)) & 0xFu);
+            row = t * top_k + (int)((slot >> (4 * t)) & 0xFu);
         }
         OutAct[(long)row * I + col_g] = intel_convert_bfloat16_as_ushort(act);
     }
 }
 
-// Grouped down + weighted top-8 reduce + shared-expert down. WG = 16 columns, all groups.
-//   SG 0..7 first run the shared expert split of qwen4_moe_x4_down_red_prerot_sh (kb = sg, sg+8, ...)
-//   for every token. Routed groups then go to SGs in claim order: SG 8..15 start on groups 0..7,
-//   the rest come from an SLM counter. Each routed token keeps the _sh full-K chain.
-//   Values meet in SLM and SG t sums token t in slot order 0..7, as the _sh kernel does.
+// Grouped down + weighted top-k reduce + shared-expert down. WG = 16 columns, all groups.
+//   SG 0..top_k-1 first run the shared expert split of qwen4_moe_x4_down_red_prerot_sh (kb = sg, sg+top_k, ...)
+//   for every token, so the shared partial sums and their order match _sh for every top_k. Routed groups
+//   then go to SGs in claim order: SG top_k..15 start on groups 0..15-top_k, the rest come from an SLM
+//   counter (top_k = 8: SG 8..15 start on groups 0..7, as before). Each routed token keeps the _sh
+//   full-K chain. Values meet in SLM and SG t sums token t in slot order 0..top_k-1, as the _sh kernel does.
 // Grid: (ceil(N / 16), 1, 1), Local: (256, 1, 1).
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_moe_x4_down_red_prerot_grp(
@@ -2238,16 +2258,16 @@ kernel void qwen4_moe_x4_down_red_prerot_grp(
     global const ushort* Ush,     // [K/64, N] uint16
     global const float*  Dsh,     // [N] fp32
     global const float*  Bsh,     // [N] fp32 or 0
-    global const int*    Grp,     // [3 * 64] from qwen4_moe_group_m8
-    global const float*  Weights, // [M, 8]
+    global const int*    Grp,     // [3 * gs] from qwen4_moe_group_m8
+    global const float*  Weights, // [M, top_k]
     global const float*  ShGate,  // [M] FP32
     global ushort*       Out,     // [M, N] BF16
-    const int N, const int K, const int M
+    const int N, const int K, const int M, const int top_k, const int gs
 ) {
-    local float slm_val[8][8][16];  // [token][top-k slot][lane]; stays 0 for invalid pairs
-    local float slm_sh[8][8][16];   // [token][shared K-split SG][lane]
+    local float slm_val[8][Q4_GRP_TOPK_MAX][16];  // [token][top-k slot][lane]; stays 0 for invalid pairs
+    local float slm_sh[8][Q4_GRP_TOPK_MAX][16];   // [token][shared K-split SG][lane]
     local int   s_next;
-    const int P    = M * 8;
+    const int P    = M * top_k;
     const int n0   = (int)get_group_id(0) * 16;
     const int lid  = (int)get_local_id(0);
     const int sg   = (int)get_sub_group_id();
@@ -2256,17 +2276,17 @@ kernel void qwen4_moe_x4_down_red_prerot_grp(
     const int k8   = K >> 3;
     const int k64  = K >> 6;
 
-    for (int i = lid; i < 8 * 8 * 16; i += 256) ((local float*)slm_val)[i] = 0.0f;
-    if (lid == 0) s_next = 8;
+    for (int i = lid; i < 8 * Q4_GRP_TOPK_MAX * 16; i += 256) ((local float*)slm_val)[i] = 0.0f;
+    if (lid == 0) s_next = 16 - top_k;
     barrier(CLK_LOCAL_MEM_FENCE);
 
     float acc[8];
     ushort4 xv[8];
     int u;
-    if (sg < 8) {
+    if (sg < top_k) {
         #pragma unroll
         for (int t = 0; t < 8; ++t) acc[t] = 0.0f;
-        for (int kb = sg; kb < k64; kb += 8) {
+        for (int kb = sg; kb < k64; kb += top_k) {
             uint w[8];
             intel_sub_group_2d_block_read_32b_8r16x1c((global void*)Wsh, N * 4, k8, N * 4, (int2)(n0, kb * 8), w);
             const uint u4 = q4_load_u4_safe(Ush, kb, N, n0, lane);
@@ -2294,14 +2314,14 @@ kernel void qwen4_moe_x4_down_red_prerot_grp(
         if (lane == 0) nu = atomic_inc(&s_next);
         u = sub_group_broadcast(nu, 0);
     } else {
-        u = sg - 8;
+        u = sg - top_k;
     }
 
     while (u < P) {
         const int e = Grp[u];
         if (e < 0) break;
-        const uint mask = (uint)Grp[64 + u];
-        const uint slot = (uint)Grp[128 + u];
+        const uint mask = (uint)Grp[gs + u];
+        const uint slot = (uint)Grp[2 * gs + u];
         global const uint*   We = W + (long)e * k8 * N;
         global const ushort* Ue = U + (long)e * k64 * N;
         global const float*  De = D + (long)e * N;
@@ -2316,7 +2336,7 @@ kernel void qwen4_moe_x4_down_red_prerot_grp(
             #pragma unroll
             for (int t = 0; t < 8; ++t) {
                 if ((mask >> t) & 1u) {
-                    const int p = t * 8 + (int)((slot >> (4 * t)) & 0xFu);
+                    const int p = t * top_k + (int)((slot >> (4 * t)) & 0xFu);
                     xv[t] = intel_sub_group_block_read_us4(Act_rot + (long)p * K + kb * 64);
                 }
             }
@@ -2341,7 +2361,7 @@ kernel void qwen4_moe_x4_down_red_prerot_grp(
             if ((mask >> t) & 1u) {
                 const int k = (int)((slot >> (4 * t)) & 0xFu);
                 const float out_e = intel_convert_as_bfloat16_float(intel_convert_bfloat16_as_ushort(fma(acc[t], de, b)));
-                slm_val[t][k][lane] = out_e * Weights[t * 8 + k];
+                slm_val[t][k][lane] = out_e * Weights[t * top_k + k];
             }
         }
         int nu = 0;
@@ -2352,10 +2372,10 @@ kernel void qwen4_moe_x4_down_red_prerot_grp(
 
     if (sg < M && col < N) {
         const int t = sg;
-        float sum = slm_val[t][0][lane] + slm_val[t][1][lane] + slm_val[t][2][lane] + slm_val[t][3][lane]
-                  + slm_val[t][4][lane] + slm_val[t][5][lane] + slm_val[t][6][lane] + slm_val[t][7][lane];
-        float tsh = slm_sh[t][0][lane] + slm_sh[t][1][lane] + slm_sh[t][2][lane] + slm_sh[t][3][lane]
-                  + slm_sh[t][4][lane] + slm_sh[t][5][lane] + slm_sh[t][6][lane] + slm_sh[t][7][lane];
+        float sum = slm_val[t][0][lane];
+        for (int k = 1; k < top_k; ++k) sum += slm_val[t][k][lane];   // left-to-right: the _sh order
+        float tsh = slm_sh[t][0][lane];
+        for (int k = 1; k < top_k; ++k) tsh += slm_sh[t][k][lane];    // left-to-right: the _sh order
         float bsh = (Bsh != 0) ? Bsh[col] : 0.0f;
         float out_sh = intel_convert_as_bfloat16_float(intel_convert_bfloat16_as_ushort(fma(tsh, Dsh[col], bsh)));
         Out[(long)t * N + col] = intel_convert_bfloat16_as_ushort(sum + out_sh * ShGate[t]);
@@ -2374,15 +2394,15 @@ kernel void qwen4_moe_x4_down_red_prerot_grp_routed(
     global const float*  D,       // [E, N] fp32
     global const float*  Bias,    // [E, N] fp32 or 0
     global const ushort* ShOut,   // [M, N] BF16 precomputed shared expert output
-    global const int*    Grp,     // [3 * 64] from qwen4_moe_group_m8
-    global const float*  Weights, // [M, 8]
+    global const int*    Grp,     // [3 * gs] from qwen4_moe_group_m8
+    global const float*  Weights, // [M, top_k]
     global const float*  ShGate,  // [M] FP32
     global ushort*       Out,     // [M, N] BF16
-    const int N, const int K, const int M
+    const int N, const int K, const int M, const int top_k, const int gs
 ) {
-    local float slm_val[8][8][16];  // [token][top-k slot][lane]; stays 0 for invalid pairs
+    local float slm_val[8][Q4_GRP_TOPK_MAX][16];  // [token][top-k slot][lane]; stays 0 for invalid pairs
     local int   s_next;
-    const int P    = M * 8;
+    const int P    = M * top_k;
     const int n0   = (int)get_group_id(0) * 16;
     const int lid  = (int)get_local_id(0);
     const int sg   = (int)get_sub_group_id();
@@ -2391,7 +2411,7 @@ kernel void qwen4_moe_x4_down_red_prerot_grp_routed(
     const int k8   = K >> 3;
     const int k64  = K >> 6;
 
-    for (int i = lid; i < 8 * 8 * 16; i += 256) ((local float*)slm_val)[i] = 0.0f;
+    for (int i = lid; i < 8 * Q4_GRP_TOPK_MAX * 16; i += 256) ((local float*)slm_val)[i] = 0.0f;
     if (lid == 0) s_next = 16;
     barrier(CLK_LOCAL_MEM_FENCE);
 
@@ -2402,8 +2422,8 @@ kernel void qwen4_moe_x4_down_red_prerot_grp_routed(
     while (u < P) {
         const int e = Grp[u];
         if (e < 0) break;
-        const uint mask = (uint)Grp[64 + u];
-        const uint slot = (uint)Grp[128 + u];
+        const uint mask = (uint)Grp[gs + u];
+        const uint slot = (uint)Grp[2 * gs + u];
         global const uint*   We = W + (long)e * k8 * N;
         global const ushort* Ue = U + (long)e * k64 * N;
         global const float*  De = D + (long)e * N;
@@ -2418,7 +2438,7 @@ kernel void qwen4_moe_x4_down_red_prerot_grp_routed(
             #pragma unroll
             for (int t = 0; t < 8; ++t) {
                 if ((mask >> t) & 1u) {
-                    const int p = t * 8 + (int)((slot >> (4 * t)) & 0xFu);
+                    const int p = t * top_k + (int)((slot >> (4 * t)) & 0xFu);
                     xv[t] = intel_sub_group_block_read_us4(Act_rot + (long)p * K + kb * 64);
                 }
             }
@@ -2443,7 +2463,7 @@ kernel void qwen4_moe_x4_down_red_prerot_grp_routed(
             if ((mask >> t) & 1u) {
                 const int k = (int)((slot >> (4 * t)) & 0xFu);
                 const float out_e = intel_convert_as_bfloat16_float(intel_convert_bfloat16_as_ushort(fma(acc[t], de, b)));
-                slm_val[t][k][lane] = out_e * Weights[t * 8 + k];
+                slm_val[t][k][lane] = out_e * Weights[t * top_k + k];
             }
         }
         int nu = 0;
@@ -2454,8 +2474,8 @@ kernel void qwen4_moe_x4_down_red_prerot_grp_routed(
 
     if (sg < M && col < N) {
         const int t = sg;
-        float sum = slm_val[t][0][lane] + slm_val[t][1][lane] + slm_val[t][2][lane] + slm_val[t][3][lane]
-                  + slm_val[t][4][lane] + slm_val[t][5][lane] + slm_val[t][6][lane] + slm_val[t][7][lane];
+        float sum = slm_val[t][0][lane];
+        for (int k = 1; k < top_k; ++k) sum += slm_val[t][k][lane];   // left-to-right: the _sh order
         float out_sh = intel_convert_as_bfloat16_float(ShOut[(long)t * N + col]);
         Out[(long)t * N + col] = intel_convert_bfloat16_as_ushort(sum + out_sh * ShGate[t]);
     }
@@ -2486,8 +2506,8 @@ inline int8 q4m_unpack_k16_bf16_plus16(const uint wa, const uint wb) {
 //   b_m24 DPAS across gate & up (2x fewer X_rot reads and 2x fewer b_m24 DPAS!).
 //   u == 0: shared expert for all M tokens (contiguous with active routed groups 1..n_grp);
 //           output row P + t.
-//   u >= 1: routed group Grp[u - 1] (exits immediately when -1); output row t*8 + slot.
-// Grid: (ceil(I / 16), P + 1, 1), Local: (128, 1, 1). OutAct: [P + M, I] BF16.
+//   u >= 1: routed group Grp[u - 1] (exits immediately when -1); output row t*top_k + slot.
+// Grid: (ceil(I / 16), P + 1, 1) with P = M * top_k, Local: (128, 1, 1). OutAct: [P + M, I] BF16.
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_moe_x4_gu_silu_bf16_xmx_grp(
     global const ushort* X_rot,  // [M, K] BF16 (already FWHT128-rotated)
@@ -2499,12 +2519,12 @@ kernel void qwen4_moe_x4_gu_silu_bf16_xmx_grp(
     global const ushort* Ush,    // [K/64, 2*I] uint16
     global const float*  Dsh,    // [2*I] fp32
     global const float*  Bsh,    // [2*I] fp32 or 0
-    global const int*    Grp,    // [3 * 64] from qwen4_moe_group_m8
+    global const int*    Grp,    // [3 * gs] from qwen4_moe_group_m8
     global ushort*       OutAct, // [P + M, I] BF16
-    const int I, const int K, const int M
+    const int I, const int K, const int M, const int top_k, const int gs
 ) {
     local float slm_part[8][2][8][16];
-    const int P    = M * 8;
+    const int P    = M * top_k;
     const int n0   = (int)get_group_id(0) * 16;
     const int u    = (int)get_group_id(1);
     const int sg   = (int)get_sub_group_id();
@@ -2526,8 +2546,8 @@ kernel void qwen4_moe_x4_gu_silu_bf16_xmx_grp(
         const int gu = u - 1;
         e = Grp[gu];
         if (e < 0) return;
-        mask = (uint)Grp[64 + gu];
-        slot = (uint)Grp[128 + gu];
+        mask = (uint)Grp[gs + gu];
+        slot = (uint)Grp[2 * gs + gu];
         We = W + (long)e * k8 * N2;
         Ue = U + (long)e * k64 * N2;
     }
@@ -2615,16 +2635,16 @@ kernel void qwen4_moe_x4_gu_silu_bf16_xmx_grp(
             row = P + t;
         } else {
             act = (g_val / (1.0f + native_exp(-g_val))) * u_val;
-            row = t * 8 + (int)((slot >> (4 * t)) & 0xFu);
+            row = t * top_k + (int)((slot >> (4 * t)) & 0xFu);
         }
         OutAct[(long)row * I + col_g] = intel_convert_bfloat16_as_ushort(act);
     }
 }
 
-// Native BF16 XMX grouped down + weighted top-8 reduce + shared-expert down.
+// Native BF16 XMX grouped down + weighted top-k reduce + shared-expert down.
 //   WG = 16 columns, 16 SGs (128 WGs x 16 SGs = 2048 SGs = 1 full wave on B70).
 //   K-split = 2 across (n_grp + 1) items (shared expert first, then routed groups 0..n_grp-1)
-//   gives ~54 balanced tasks across 16 SGs with ZERO atomics, fixed 0..7 slot reduction,
+//   gives ~54 balanced tasks across 16 SGs with ZERO atomics, fixed 0..top_k-1 slot reduction,
 //   exact expert-wise BF16 rounding, and bit-for-bit M-invariance across M=1..8.
 // Grid: (ceil(N / 16), 1, 1), Local: (256, 1, 1).
 __attribute__((intel_reqd_sub_group_size(16)))
@@ -2638,15 +2658,15 @@ kernel void qwen4_moe_x4_down_bf16_xmx_grp(
     global const ushort* Ush,     // [K/64, N] uint16
     global const float*  Dsh,     // [N] fp32
     global const float*  Bsh,     // [N] fp32 or 0
-    global const int*    Grp,     // [3 * 64] from qwen4_moe_group_m8
-    global const float*  Weights, // [M, 8]
+    global const int*    Grp,     // [3 * gs] from qwen4_moe_group_m8
+    global const float*  Weights, // [M, top_k]
     global const float*  ShGate,  // [M] FP32
     global ushort*       Out,     // [M, N] BF16
-    const int N, const int K, const int M
+    const int N, const int K, const int M, const int top_k, const int gs
 ) {
-    local float slm_val[2][8][8][16]; // [ks][token][top-k slot][lane] = 8 KiB
+    local float slm_val[2][8][Q4_GRP_TOPK_MAX][16]; // [ks][token][top-k slot][lane] = 16 KiB
     local float slm_sh[2][8][16];     // [ks][token][lane] = 1 KiB
-    const int P    = M * 8;
+    const int P    = M * top_k;
     const int n0   = (int)get_group_id(0) * 16;
     const int lid  = (int)get_local_id(0);
     const int sg   = (int)get_sub_group_id();
@@ -2656,16 +2676,12 @@ kernel void qwen4_moe_x4_down_bf16_xmx_grp(
     const int k64  = K >> 6;
 
     #pragma unroll
-    for (int i = 0; i < 8; ++i) ((local float*)slm_val)[i * 256 + lid] = 0.0f;
+    for (int i = 0; i < 2 * 8 * Q4_GRP_TOPK_MAX * 16 / 256; ++i) ((local float*)slm_val)[i * 256 + lid] = 0.0f;
     ((local float*)slm_sh)[lid] = 0.0f;
     barrier(CLK_LOCAL_MEM_FENCE);
 
     int n_grp = 0;
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const int idx = i * 16 + lane;
-        n_grp += (idx < P && Grp[idx] >= 0) ? 1 : 0;
-    }
+    for (int idx = lane; idx < P; idx += 16) n_grp += (Grp[idx] >= 0) ? 1 : 0;
     n_grp = sub_group_reduce_add(n_grp);
 
     const int k_splits = (k64 >= 2) ? 2 : 1;
@@ -2693,8 +2709,8 @@ kernel void qwen4_moe_x4_down_bf16_xmx_grp(
         } else {
             const int gu = item - 1;
             e = Grp[gu];
-            mask = (uint)Grp[64 + gu];
-            slot = (uint)Grp[128 + gu];
+            mask = (uint)Grp[gs + gu];
+            slot = (uint)Grp[2 * gs + gu];
             We = W + (long)e * k8 * N;
             Ue = U + (long)e * k64 * N;
         }
@@ -2725,7 +2741,7 @@ kernel void qwen4_moe_x4_down_bf16_xmx_grp(
             } else {
                 #define Q4M_LOAD_ACT_T(T, COMP)                                                             \
                     if ((mask >> (T)) & 1u) {                                                               \
-                        const int p = (T) * 8 + (int)((slot >> (4 * (T))) & 0xFu);                          \
+                        const int p = (T) * top_k + (int)((slot >> (4 * (T))) & 0xFu);                      \
                         const ushort4 xv = intel_sub_group_block_read_us4(Act_rot + (long)p * K + kb * 64); \
                         a0.COMP = as_short(xv.s0); a1.COMP = as_short(xv.s1);                               \
                         a2.COMP = as_short(xv.s2); a3.COMP = as_short(xv.s3);                               \
@@ -2775,11 +2791,10 @@ kernel void qwen4_moe_x4_down_bf16_xmx_grp(
     if (sg < M && col < N) {
         const int t = sg;
         float sum = 0.0f;
-        #pragma unroll
-        for (int k = 0; k < 8; ++k) {
+        for (int k = 0; k < top_k; ++k) {
             const float raw = slm_val[0][t][k][lane] + slm_val[1][t][k][lane];
             const float out_e = intel_convert_as_bfloat16_float(intel_convert_bfloat16_as_ushort(raw));
-            sum = fma(out_e, Weights[t * 8 + k], sum);
+            sum = fma(out_e, Weights[t * top_k + k], sum);
         }
         const float raw_sh = slm_sh[0][t][lane] + slm_sh[1][t][lane];
         const float out_sh = intel_convert_as_bfloat16_float(intel_convert_bfloat16_as_ushort(raw_sh));
@@ -2966,8 +2981,11 @@ kernel void qwen4_moe_w4a8_dpas_tile128_bf16(
 // =========================================================================
 // Wave 2B: Fused 4-in-1 SLM MoE Bucketing (Zero + Count + Scan/Tiles + Scatter)
 //   Replaces 4 global-atomic launches (-120 launches/step, -2.6 ms at M=1024!).
-//   Grid: (1, 1, 1), Local: (256, 1, 1). Requires B = E + 1 <= 512.
+//   Grid: (1, 1, 1), Local: (256, 1, 1). Requires B = E + 1 <= Q4_BUCKET_SLM_MAX (513: E <= 512).
+//   Qwen4-35B-A3B (E=256, B=257) and Qwen3.8-Flash-Next (E=512, B=513) share this exact body; the
+//   histogram is sized for the largest supported B so E=512 can never write past the end of SLM.
 // =========================================================================
+#define Q4_BUCKET_SLM_MAX 513
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_moe_bucket_slm(
     global const int* TopkIds, // [P]
@@ -2978,7 +2996,7 @@ kernel void qwen4_moe_bucket_slm(
     const int P,
     const int tile_size
 ) {
-    local int hist[512];
+    local int hist[Q4_BUCKET_SLM_MAX];
     local int sg_c[16];
     local int sg_t[16];
     local int carry_c;

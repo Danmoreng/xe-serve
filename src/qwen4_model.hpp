@@ -381,6 +381,8 @@ public:
     ze_kernel_handle_t k_router_from_lg_ = nullptr;
     ze_kernel_handle_t k_router_group_m8_ = nullptr;
     ze_kernel_handle_t k_router_gemv_m1_  = nullptr;
+    ze_kernel_handle_t k_hc_comb_norm_gen_ = nullptr; // width-generic combine + grouped RMSNorm (H % 8 == 0, H <= 4096)
+    ze_kernel_handle_t k_router_gen_      = nullptr; // E<=512, top_k<=16 router from logits
     ze_kernel_handle_t k_lm_head_gemv_   = nullptr;
     ze_kernel_handle_t k_ple_gate_norm_ = nullptr;
     ze_kernel_handle_t k_ple_conv_add_ = nullptr;
@@ -595,8 +597,8 @@ public:
 
     // MoE scratch
     void* d_router_logits_ = nullptr;
-    void* d_topk_ids_ = nullptr;    // [M, 8] I32
-    void* d_topk_w_ = nullptr;      // [M, 8] FP32
+    void* d_topk_ids_ = nullptr;    // [M, top_k] I32
+    void* d_topk_w_ = nullptr;      // [M, top_k] FP32
     void* d_sh_gate_ = nullptr;     // [M] FP32
     void* d_sh_gu_ = nullptr;       // [M, 1024] BF16
     void* d_sh_act_ = nullptr;      // [M, 512]  BF16
@@ -607,7 +609,8 @@ public:
     void* d_moe_counts_ = nullptr;  // [257] I32
     void* d_moe_perm_ = nullptr;    // [M*8] I32
     void* d_moe_tiles_ = nullptr;   // [max_tiles*3] I32
-    void* d_moe_grp_ = nullptr;     // [3 * 64] I32 unique-expert groups (qwen4_moe_group_m8)
+    void* d_moe_grp_ = nullptr;     // [3 * moe_grp_stride_] I32 unique-expert groups (qwen4_moe_group_m8)
+    int   moe_grp_stride_ = 64;     // group-table stride: 64 for top_k <= 8, 128 for top_k <= 16
     void* d_moe_ntiles_ = nullptr;  // [16] I32
     void* d_moe_xi8_ = nullptr;     // [M*8, 2048] I8
     void* d_moe_sx_ = nullptr;      // [M*8] FP32
