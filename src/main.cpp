@@ -1451,15 +1451,6 @@ static int run_inkling2_dspark_session(xe2::Inkling2Engine& engine,
 // How often a waiting HTTP thread re-checks whether its client is still there (see submit()).
 static constexpr std::chrono::milliseconds kAbortProbeInterval{250};
 
-// The system-boundary split a request's own prefill runs with (0: none), i.e. what the Tier-2 prefix
-// cache's find_best must hold stored snapshots to for a bit-exact restore (qwen4_prefix_cache.hpp).
-static int q4_request_split(const std::vector<int>& prompt, int system_prefix_tokens) {
-    const int n_prompt = (int)prompt.size();
-    return (system_prefix_tokens >= xe2::Tier2CheckpointPlan::kMinSystemPrefix && system_prefix_tokens < n_prompt)
-               ? system_prefix_tokens
-               : 0;
-}
-
 // =========================================================================
 
 // Builds prompt-level Qwen4VisionContext on the GPU-owning thread for multimodal requests.
@@ -1876,7 +1867,7 @@ private:
                     int snap_len = 0;
                     if (pc_on) {
                         snap = prefix_cache_->find_best(job->req.prompt_ids, want_mtp, false,
-                                                        q4_request_split(job->req.prompt_ids, job->req.system_prefix_tokens));
+                                                        xe2::q4_request_split(job->req.prompt_ids, job->req.system_prefix_tokens));
                         if (snap) snap_len = (int)snap->tokens.size();
                     }
 
@@ -2348,7 +2339,7 @@ static int run_qwen4_session(EngineT& engine,
     const bool pc_on = (!has_vision && prefix_cache != nullptr && prefix_cache->enabled() && dump_logits_path.empty());
     if (pc_on) {
         int live_len = live_state ? live_state->match_strict_prefix(prompt, use_mtp_early, false) : 0;
-        auto snap = prefix_cache->find_best(prompt, use_mtp_early, false, q4_request_split(prompt, system_prefix_tokens));
+        auto snap = prefix_cache->find_best(prompt, use_mtp_early, false, xe2::q4_request_split(prompt, system_prefix_tokens));
         int snap_len = snap ? (int)snap->tokens.size() : 0;
         if (live_len >= snap_len && live_len > 0) {
             if (io.stats) io.stats->prefix_result = PrefixCacheResult::Live;
@@ -2805,7 +2796,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
     const bool pc_on = (!has_vision && prefix_cache != nullptr && prefix_cache->enabled() && dump_logits_path.empty());
     if (pc_on) {
         int live_len = live_state ? live_state->match_strict_prefix(prompt, false, true) : 0;
-        auto snap = prefix_cache->find_best(prompt, false, true, q4_request_split(prompt, system_prefix_tokens));
+        auto snap = prefix_cache->find_best(prompt, false, true, xe2::q4_request_split(prompt, system_prefix_tokens));
         int snap_len = snap ? (int)snap->tokens.size() : 0;
         if (live_len >= snap_len && live_len > 0) {
             if (io.stats) io.stats->prefix_result = PrefixCacheResult::Live;

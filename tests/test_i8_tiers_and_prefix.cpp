@@ -454,7 +454,7 @@ static std::vector<int> ends_of(const std::vector<Step>& steps) {
 
 static void test_plan() {
     Q4PrefixCache cache(true, 256);
-    const int S = 300, nA = 320;
+    const int S = 320, nA = 340;
     // System boundary: every prefill of the prompt ends a chunk at S, whatever the cap or the restore
     // point, and the request that passes S first checkpoints exactly there, nowhere else.
     for (int cap : {128, 512, 1024}) {
@@ -465,13 +465,13 @@ static void test_plan() {
         CHECK((takes_of(steps) == std::vector<int>{S}));
         CHECK(p.split_len_for(S) == S);
         CHECK(p.split_len_for(S - 1) == 0);
-        CHECK(!p.tail_on);  // 320 = S + 20 is not a natural end, but no boundary is left before it
+        CHECK(!p.tail_on);  // 340 = S + 20 is not a natural end, but no boundary is left before it
     }
     // Restored on a natural boundary at or after S: no split, entries still carry S.
-    for (int cached : {S, S + 64, 812}) {
+    for (int cached : {S, S + 64, 832}) {
         Tier2CheckpointPlan p = Tier2CheckpointPlan::make(&cache, 1000, cached, S);
         CHECK(p.system_len == S && p.split_at == 0 && p.can_save);
-        CHECK(p.tail_on);  // 1000 - 300 = 700 is not a multiple of 64
+        CHECK(p.tail_on);  // 1000 - 320 = 680 is not a multiple of 64
         const auto steps = simulate(p, 512, cached);
         CHECK(steps.front().begin == cached);
         for (const auto& s : steps) CHECK(s.end == 1000 || q4_natural_boundary(s.end, S));
@@ -532,23 +532,23 @@ static void test_plan() {
         Tier2CheckpointPlan p = Tier2CheckpointPlan::make(&cache, 20000, 1500, 0);
         CHECK(!p.can_save && p.checkpoint_len(8192, 1024) == 0);
     }
-    // System boundary + tail (S = 300, cap 512, 1500 tokens): 300, then 1324 (= S + 16 * 64).
+    // System boundary + tail (S = 320, cap 512, 1500 tokens): 320, then 1344 (= S + 16 * 64).
     {
         Tier2CheckpointPlan p = Tier2CheckpointPlan::make(&cache, 1500, 0, S);
         CHECK(p.tail_on);
         const auto steps = simulate(p, 512, 0);
-        CHECK((ends_of(steps) == std::vector<int>{300, 812, 1324, 1500}));
-        CHECK((takes_of(steps) == std::vector<int>{300, 1324}));
-        CHECK(p.split_len_for(300) == 300 && p.split_len_for(1324) == 300);
+        CHECK((ends_of(steps) == std::vector<int>{320, 832, 1344, 1500}));
+        CHECK((takes_of(steps) == std::vector<int>{320, 1344}));
+        CHECK(p.split_len_for(320) == 320 && p.split_len_for(1344) == 320);
         // The prompt ends off the grid: its own end-of-prompt snapshot would not be reproducible.
         CHECK(!p.keep_end_entry(1500));
         // Same prompt restored at S: no system snapshot, the tail only.
         Tier2CheckpointPlan r = Tier2CheckpointPlan::make(&cache, 1500, S, S);
         CHECK(r.split_at == 0 && r.tail_on && r.keep_end_entry(1500) == false);
-        CHECK((takes_of(simulate(r, 512, S)) == std::vector<int>{1324}));
+        CHECK((takes_of(simulate(r, 512, S)) == std::vector<int>{1344}));
         // ... and under the scheduler's 512 / 1024 caps alike.
         Tier2CheckpointPlan r2 = Tier2CheckpointPlan::make(&cache, 1500, S, S);
-        CHECK((takes_of(simulate(r2, 1024, S)) == std::vector<int>{1324}));
+        CHECK((takes_of(simulate(r2, 1024, S)) == std::vector<int>{1344}));
     }
     // A prompt that ends on a natural boundary is served by its end-of-prompt snapshot: no tail.
     for (int n : {S + 64, S + 1024, S + 4096}) {
@@ -559,26 +559,26 @@ static void test_plan() {
     }
     // The tail keeps >= 64 tokens of margin: with exactly 64 left the end snapshot is natural instead.
     {
-        Tier2CheckpointPlan p = Tier2CheckpointPlan::make(&cache, 1388, S, S);  // S + 1024 + 64
-        CHECK(!p.tail_on && p.keep_end_entry(1388));
-        Tier2CheckpointPlan q = Tier2CheckpointPlan::make(&cache, 1389, S, S);  // one past it
-        CHECK(q.tail_on && !q.keep_end_entry(1389));
-        CHECK((takes_of(simulate(q, 512, S)) == std::vector<int>{1324}));
-        CHECK(q.checkpoint_len(812, 512) == 0);  // 1325 - 812 = 513 is a full chunk away
+        Tier2CheckpointPlan p = Tier2CheckpointPlan::make(&cache, 1408, S, S);  // S + 1024 + 64
+        CHECK(!p.tail_on && p.keep_end_entry(1408));
+        Tier2CheckpointPlan q = Tier2CheckpointPlan::make(&cache, 1409, S, S);  // one past it
+        CHECK(q.tail_on && !q.keep_end_entry(1409));
+        CHECK((takes_of(simulate(q, 512, S)) == std::vector<int>{1344}));
+        CHECK(q.checkpoint_len(832, 512) == 0);  // 1345 - 832 = 513 is a full chunk away
     }
     // Short prompt right after the system block: only the system snapshot exists.
     {
         Tier2CheckpointPlan p = Tier2CheckpointPlan::make(&cache, 400, 0, S);
-        CHECK((takes_of(simulate(p, 512, 0)) == std::vector<int>{300}));
+        CHECK((takes_of(simulate(p, 512, 0)) == std::vector<int>{320}));
         CHECK(!p.keep_end_entry(400));
     }
     // clamp_chunk_end never lengthens a chunk and never splits twice.
     {
         Tier2CheckpointPlan p = Tier2CheckpointPlan::make(&cache, 1500, 0, S);
-        CHECK(p.clamp_chunk_end(0, 512) == 300);
-        CHECK(p.clamp_chunk_end(0, 300) == 300);
+        CHECK(p.clamp_chunk_end(0, 512) == 320);
+        CHECK(p.clamp_chunk_end(0, 320) == 320);
         CHECK(p.clamp_chunk_end(0, 200) == 200);
-        CHECK(p.clamp_chunk_end(300, 812) == 812);
+        CHECK(p.clamp_chunk_end(320, 832) == 832);
         CHECK(p.clamp_chunk_end(0, 0) == 0);
         const Tier2CheckpointPlan z = Tier2CheckpointPlan::make(&cache, 1500, 0, 0);
         CHECK(z.clamp_chunk_end(0, 512) == 512 && z.clamp_chunk_end(0, 200) == 200);
@@ -602,13 +602,15 @@ static void test_chunk_invariant() {
     // With a system split S: ends before S are plain multiples of 64, S itself is an end, and every
     // later end is S + 64k, for any cap and any natural restore point. That is what makes a restore
     // at S, at the tail or at a rung bit-exact against the request's own cold run under another cap.
-    for (int S : {256, 300, 517, 1023, 1024, 2049, 3000}) {
-        for (int n : {S + 1, S + 63, S + 64, S + 65, S + 1000, S + 8192}) {
+    for (int raw_s : {256, 300, 517, 1023, 1024, 2049, 3000}) {
+        const int S = raw_s & ~63;  // effective split after the numerically neutral alignment
+        for (int n : {raw_s + 1, raw_s + 63, raw_s + 64, raw_s + 65, raw_s + 1000, raw_s + 8192}) {
             for (int cap : {128, 512, 1024, 2048}) {
                 for (int cached : {0, 64, 128, 192, 256, S, S + 512, S + 1024}) {
                     if (cached >= n) continue;
-                    Tier2CheckpointPlan plan = Tier2CheckpointPlan::make(&cache, n, cached, S);
+                    Tier2CheckpointPlan plan = Tier2CheckpointPlan::make(&cache, n, cached, raw_s);
                     CHECK(plan.can_save);
+                    CHECK(plan.system_len == S);
                     CHECK(plan.split_at == (cached < S ? S : 0));
                     const auto steps = simulate(plan, cap, cached);
                     if (cached < S) CHECK(ends_with(steps, S));
@@ -690,11 +692,11 @@ static std::vector<int32_t> seq(int base, int n) {
 
 static void test_cache_branching() {
     Q4PrefixCache cache(true, 64);
-    const int S = 300;
-    // Chat turns sharing a 300-token system prompt + tool definitions, with different user turns.
+    const int S = 320;
+    // Chat turns sharing a 320-token system prompt + tool definitions, with different user turns.
     const std::vector<int32_t> sys = seq(1000, S);
     std::vector<int32_t> prompt_a = sys, prompt_b = sys, prompt_c = sys;
-    const std::vector<int32_t> ua = seq(9000, 20), ub = seq(7000, 20), uc = seq(5000, 1200);
+    const std::vector<int32_t> ua = seq(9000, 20), ub = seq(7000, 20), uc = seq(5000, 1180);
     prompt_a.insert(prompt_a.end(), ua.begin(), ua.end());
     prompt_b.insert(prompt_b.end(), ub.begin(), ub.end());
     prompt_c.insert(prompt_c.end(), uc.begin(), uc.end());
@@ -707,9 +709,10 @@ static void test_cache_branching() {
     CHECK(entry_s->split_len == S);
     CHECK(cache.put(entry_s));
     CHECK(cache.contains(prompt_a, S, false, false));
-    // A request that declares no system boundary (raw completion of the same text) is not served the
-    // split snapshot: its own rows below S would not have been grouped that way.
-    CHECK(cache.find_best(prompt_b, false, false, 0) == nullptr);
+    // A request that declares no system boundary may restore the aligned split snapshot: both runs
+    // group those rows in the same plain 64-row blocks.
+    const auto unsplit_hit = cache.find_best(prompt_b, false, false, 0);
+    CHECK(unsplit_hit && (int)unsplit_hit->tokens.size() == S);
 
     // Turn B: shares only the system block. It hits the S snapshot with cached_tokens == S, and what it
     // restores is byte-identical to the state of its own first S tokens.
@@ -739,17 +742,17 @@ static void test_cache_branching() {
     auto snap_c = cache.find_best(prompt_c, false, false, S);
     CHECK(snap_c && (int)snap_c->tokens.size() == S);
     Tier2CheckpointPlan pc = Tier2CheckpointPlan::make(&cache, (int)prompt_c.size(), S, S);
-    // 1500 tokens: S = 300, then 812, 1324 (tail: 1436 - 1324 = 112 < 512), 1500.
-    CHECK((takes_of(simulate(pc, 512, S)) == std::vector<int>{1324}));
-    CHECK(cache.put(fake_entry(prompt_c, 1324, false, false, pc.split_len_for(1324))));
+    // 1500 tokens: S = 320, then 832, 1344 (tail: 1436 - 1344 = 92 < 512), 1500.
+    CHECK((takes_of(simulate(pc, 512, S)) == std::vector<int>{1344}));
+    CHECK(cache.put(fake_entry(prompt_c, 1344, false, false, pc.split_len_for(1344))));
     CHECK(!pc.keep_end_entry(1500));  // its end-of-prompt length is off the grid: not stored
-    // Turn D extends turn C: it restores from the tail boundary (1324 = S + 16 * 64), not from S.
+    // Turn D extends turn C: it restores from the tail boundary (1344 = S + 16 * 64), not from S.
     std::vector<int32_t> prompt_d = prompt_c;
     const std::vector<int32_t> ud = seq(3000, 20);
     prompt_d.insert(prompt_d.end(), ud.begin(), ud.end());
     auto snap_d = cache.find_best(prompt_d, false, false, S);
-    CHECK(snap_d && (int)snap_d->tokens.size() == 1324);
-    CHECK(snap_d && snap_d->ranks[0].k_cache[0] == fake_kv(first(prompt_d, 1324)));
+    CHECK(snap_d && (int)snap_d->tokens.size() == 1344);
+    CHECK(snap_d && snap_d->ranks[0].k_cache[0] == fake_kv(first(prompt_d, 1344)));
     CHECK(snap_d && snap_d->split_len == S);
     // An unrelated system prompt never matches (strict token prefix required).
     std::vector<int32_t> other = seq(1000, S);
@@ -765,7 +768,7 @@ static void test_cache_branching() {
     CHECK(snap_w == nullptr);
     // A legacy end-of-prompt snapshot at an arbitrary length is not served to a system-boundary request.
     std::vector<int32_t> prompt_e = sys;
-    const std::vector<int32_t> ue2 = seq(6000, 241);  // ends at 541 = S + 241: off the grid
+    const std::vector<int32_t> ue2 = seq(6000, 221);  // ends at 541 = S + 221: off the grid
     prompt_e.insert(prompt_e.end(), ue2.begin(), ue2.end());
     CHECK(cache.put(fake_entry(prompt_e, 541, false, false, S)));
     auto snap_e = cache.find_best(prompt_e, false, false, S);
@@ -780,7 +783,7 @@ static void test_cache_branching() {
     const std::vector<int32_t> uf = seq(8000, 300);
     prompt_f.insert(prompt_f.end(), uf.begin(), uf.end());
     auto snap_f = cache.find_best(prompt_f, false, false, S);
-    CHECK(snap_f && (int)snap_f->tokens.size() == 1324);
+    CHECK(snap_f && (int)snap_f->tokens.size() == 1344);
 }
 
 // ---------------------------------------------------------------------------
@@ -808,6 +811,23 @@ static void test_split_compat() {
     CHECK(!q4_split_compatible(3000, 0, 3000));
     CHECK(q4_split_compatible(2944, 0, 3000));
     CHECK(!q4_split_compatible(2945, 0, 3000));
+
+    // Regression for the PR #30 system boundary: a raw 1039-token system prompt is checkpointed
+    // and served at the numerically neutral 64-row boundary 1024. Exercise the production helper,
+    // not a duplicated inline mask.
+    const std::vector<int> prompt2048(2048, 0);
+    CHECK(xe2::q4_request_split(prompt2048, 1039) == 1024);
+    CHECK(xe2::q4_request_split(prompt2048, 2048) == 0);
+    CHECK(xe2::q4_request_split(prompt2048, 255) == 0);
+    CHECK(xe2::q4_request_split(prompt2048, 256) == 256);
+    CHECK(xe2::q4_request_split(prompt2048, 0) == 0);
+    const int aligned_system = xe2::q4_request_split(prompt2048, 1039);
+    CHECK(aligned_system == 1024);
+    CHECK(q4_split_compatible(1024, aligned_system, aligned_system));
+    CHECK(q4_split_compatible(8192, aligned_system, aligned_system));
+    CHECK(q4_split_compatible(1088, aligned_system, aligned_system));
+    CHECK(!q4_split_compatible(8192, aligned_system, 1039));
+    CHECK(!q4_split_compatible(1088, aligned_system, 1039));
 
     Q4PrefixCache cache(true, 64);
     const std::vector<int32_t> sys = seq(1000, 300);

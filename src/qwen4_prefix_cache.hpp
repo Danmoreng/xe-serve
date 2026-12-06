@@ -111,10 +111,10 @@ struct Q4LiveSlotState {
 // it bit for bit only if it was also taken at the END of a chunk there, with the GDN linear-attention
 // rows grouped the same way: the WY recurrence (M >= 64) works in 64-row chunks relative to the launch
 // start. Every chunk cap in xe-serve is a multiple of 64, so chunk boundaries are invisible to a
-// snapshot; the system boundary is not 64-aligned and has to be forced.
+// snapshot; a raw system boundary that is not 64-aligned is rounded down and the aligned boundary is forced.
 //
-//   system checkpoint  S = the request's system prompt + tool definitions (http_server.cpp), when Tier-2
-//                      is active and S >= 256: every prefill of that prompt ends a chunk exactly at S,
+//   system checkpoint  S = the 64-row boundary at or below the request's system prompt + tool definitions
+//                      (http_server.cpp), when Tier-2 is active and S >= 256: every prefill of that prompt ends a chunk exactly at S,
 //                      cached or not, and the request that passes S first snapshots there. Two requests
 //                      sharing the system prompt but diverging in the user turn then reuse the state at
 //                      S, and the continuation is chunked like a cold run.
@@ -143,7 +143,7 @@ struct Tier2CheckpointPlan {
     static constexpr int64_t kLadderBase  = 8192;  // first ladder rung, doubling afterwards
 
     int n_prompt = 0;
-    int system_len = 0;     // system boundary this request declares and its entries carry (0: none)
+    int system_len = 0;     // effective aligned system boundary this request uses and its entries carry (0: none)
     int split_at = 0;       // boundary clamp_chunk_end forces (0: none)
     bool can_save = false;  // Tier-2 active and this run started on a natural boundary: snapshots are reproducible
     bool tail_on = false;
@@ -189,6 +189,15 @@ inline bool q4_split_compatible(int entry_len, int entry_split, int req_split) {
     if (entry_split == req_split) return req_split == 0 || q4_natural_boundary(entry_len, req_split);
     const auto plain_limit = [](int s) { return s > 0 ? (s & ~63) : std::numeric_limits<int>::max(); };
     return (entry_len % 64) == 0 && entry_len <= plain_limit(entry_split) && entry_len <= plain_limit(req_split);
+}
+
+// The system-boundary split a request's own prefill runs with (0: none), i.e. what find_best must
+// hold stored snapshots to for a bit-exact restore. Raw system boundaries are checkpointed and served
+// at the numerically neutral 64-row boundary at or below the declared boundary.
+inline int q4_request_split(const std::vector<int>& prompt, int system_prefix_tokens) {
+    const int n_prompt = (int)prompt.size();
+    const int aligned = system_prefix_tokens & ~63;
+    return (aligned >= Tier2CheckpointPlan::kMinSystemPrefix && system_prefix_tokens < n_prompt) ? aligned : 0;
 }
 
 class Q4PrefixCache {
@@ -360,8 +369,14 @@ inline Tier2CheckpointPlan Tier2CheckpointPlan::make(const Q4PrefixCache* cache,
     static const bool disabled = (std::getenv("XE_NO_TIER2_MID") != nullptr);
     if (disabled || !cache || !cache->enabled() || cache->max_bytes() == 0 || n_prompt <= 0) return p;
     if (system_prefix_tokens >= kMinSystemPrefix && system_prefix_tokens < n_prompt) {
-        p.system_len = system_prefix_tokens;
-        if (cached_tokens < system_prefix_tokens) p.split_at = system_prefix_tokens;
+        // The GDN WY recurrence quantises the linear-attention state to BF16 once per 64-row block,
+        // and the block grid runs from the launch start. Rounding the split down keeps that grid aligned
+        // with an unsplit run; the remainder of the system prompt is simply re-prefilled on a restore.
+        const int aligned = system_prefix_tokens & ~63;
+        if (aligned >= kMinSystemPrefix) {
+            p.system_len = aligned;
+            if (cached_tokens < aligned) p.split_at = aligned;
+        }
     }
     p.can_save = q4_natural_boundary(cached_tokens, p.system_len);
     // A prompt that ends on a natural boundary is served by its own end-of-prompt snapshot.
