@@ -1184,6 +1184,7 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_gdn_step_pipe_= l0_.get_kernel(mod_q4_128_, "qwen4_gdn_step_pipelined_f32");
     k_gdn_step_m8_  = l0_.get_kernel(mod_q4_128_, "qwen4_gdn_step_m8_f32");
     k_gdn_conv_m8_  = l0_.get_kernel(mod_q4_128_, "qwen4_gdn_conv_silu_m8_bf16");
+    k_gdn_core_m1_  = l0_.get_kernel(mod_q4_128_, "qwen4_gdn_decode_core_m1");
     use_gdn_fast_m8_ = env_switch("XE_GDN_FAST_M8", true);
     k_idx_qk_prep_  = l0_.get_kernel(mod_q4_, "qwen4_qsa_indexer_qk_prep_bf16");
     k_idx_pool_     = l0_.get_kernel(mod_q4_, "qwen4_qsa_indexer_pool_groups_bf16");
@@ -3972,6 +3973,24 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
             int Hk = gdn_hk_local_, Hv = gdn_hv_local_, ab_stride = 2 * Hv;
             int c_qkv = (2 * Hk + Hv) * 128, in_stride = c_qkv + Hv * 128, z_off = c_qkv;
             launch_linear(lw.in_proj_qkvz, d_mixed_, d_qkvz_, M, attn_xr);
+            static const bool disable_gdn_fused_m1 = (std::getenv("XE_NO_GDN_FUSED_M1") != nullptr);
+            static const bool disable_bf16_fast_gdn = (std::getenv("XE_NO_BF16_FAST") != nullptr);
+            if (M == 1 && !save_flag && !disable_gdn_fused_m1 && !disable_bf16_fast_gdn &&
+                k_gdn_core_m1_ != nullptr && (H & 127) == 0 && H >= 2048 && ab_stride <= 128) {
+                const bool g_is_i8_had = q4_is_i8_tier(lw.gdn_out_proj) && lw.gdn_out_proj.had_block == 128;
+                const bool g_use_had = (g_is_i8_had || ((!use_dpas_m1_ || use_xmx_dense_) && lw.gdn_out_proj.bits == 4)) &&
+                                       (Hv * 128) == lw.gdn_out_proj.K && std::getenv("XE_NO_D1B") == nullptr;
+                void* gsigns = g_use_had ? (lw.gdn_out_proj.signs ? lw.gdn_out_proj.signs : signs_by_k_.at(lw.gdn_out_proj.K)) : nullptr;
+                void* gy_dst = g_use_had ? d_dense_x_rot_ : d_gdn_y_;
+                l0_.launch(k_gdn_core_m1_, (uint32_t)Hv, 1u, 1u, 512u, 1u, 1u,
+                           d_mixed_, lw.in_proj_ab_w, d_qkvz_, lw.conv1d_w, lw.conv_ring,
+                           lw.A_log, lw.dt_bias, lw.S_state, lw.gdn_norm_w, gsigns, gy_dst,
+                           d_positions_, H, Hk, Hv, commit_flag, cfg_.rms_norm_eps);
+                if (g_use_had) launch_linear(lw.gdn_out_proj, d_gdn_y_, d_blk_out_, 1, d_dense_x_rot_);
+                else           launch_linear(lw.gdn_out_proj, d_gdn_y_, d_blk_out_, 1);
+                if (fuse_ar) pending_ar = true; else if (!sp_l) enqueue_tp_allreduce(d_blk_out_, M);
+                prof_mark(t_gdn_ms, tp);
+            } else {
             launch_bf16_linear(d_mixed_, lw.in_proj_ab_w, d_ab_, M, ab_stride, H);
             bool conv_fused_ab = false;
             if (M > max_decode_batch_ && !save_flag) {
@@ -4046,6 +4065,7 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
             }
             if (fuse_ar) pending_ar = true; else if (!sp_l) enqueue_tp_allreduce(d_blk_out_, M);
             prof_mark(t_gdn_ms, tp);
+            }
         } else {
             launch_qsa(lw, d_mixed_, d_blk_out_, M, bucket, attn_xr);
             if (fuse_ar) pending_ar = true; else if (!sp_l) enqueue_tp_allreduce(d_blk_out_, M);

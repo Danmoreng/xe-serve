@@ -377,6 +377,7 @@ public:
     ze_kernel_handle_t k_gdn_step_pipe_= nullptr;
     ze_kernel_handle_t k_gdn_step_m8_  = nullptr;
     ze_kernel_handle_t k_gdn_conv_m8_  = nullptr;
+    ze_kernel_handle_t k_gdn_core_m1_  = nullptr;
     bool use_gdn_fast_m8_ = true; // XE_GDN_FAST_M8 (default 1; =0 disables): 128-GRF bit-exact SLM GDN recurrence + 2D conv for M=2..16
     ze_kernel_handle_t k_idx_qk_prep_ = nullptr;
     ze_kernel_handle_t k_idx_pool_ = nullptr;
