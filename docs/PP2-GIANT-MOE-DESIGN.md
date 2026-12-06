@@ -9,7 +9,7 @@ Design for `--pp 2` in xe-serve, aimed at `Qwen3.8-Flash-Next` (180B total, 120.
 | Kernels for the Flash-Next geometry | Yes. E=512, top_k=10, I=640, H=2560 kernels are complete, 0 B spill on `bmg_g21` and `bmg_g31` (`docs/QWEN38-FLASH-NEXT-PORT-CHECKLIST.md`, section D) | Whole-model run needs a checkpoint and the PLE guard (`ple_embed_dim != 2048`) |
 | `--pp N` engine | Yes (P1, P2). Layer-range stages, balanced auto split or `--pp-split`, P2P hop with pinned-host fallback, resident weights or the 3-tier MoE cache. `--pp 2` against `--pp 1` gives identical tokens and logits on Qwen4-35B-A3B XeBit4.3 (section 9) | P3 two windows; layer-major prefill, MTP, DFlash and `--loop` are rejected under `--pp` |
 | Hop transport | Yes. P2P copy measured: 9.5 us mean for 16 KiB (M=1, H=2048), 650 us for 8 MiB (M=512, 12.9 GB/s) | Hop at H=2560 (20 KiB) not measured; it moves the same way (inferred) |
-| XeBit3 fully resident on 2 x 30.3 GiB | Yes on paper, **[I]**: 0.26 GiB free on GPU 1 | Needs a measured non-expert footprint from xe-serve, not XeStrata's |
+| XeBit3 fully resident on 2 x 30.3 GiB | Yes, **measured** (section 11): 25.4 and 26.0 GiB allocated per card at `--max-seq 8192`, 4.3 GiB free on the fuller card | Longer context and MTP not run |
 | XeBit4.3 | No. 20.9 percent of the experts must live in host RAM **[I]** | Residency work (Track B v2) and a measured miss rate |
 | Drafter for Flash-Next | MTP head only | No DFlash drafter exists for this model |
 | Blog or paper claim | No | A measured PP2 plain-decode number (P4) |
@@ -185,3 +185,53 @@ The sampled run draws from the whole vocabulary at temperature 1.0, so a wrong e
 
 Not covered: a real XeBit3 checkpoint, `top_k = 10` / `I = 640` with the cache (the kernels are tested against the resident path on silicon, the cache with those shapes is not), and the (4,3) pair (rejected).
 
+## 11. Measured: Qwen3.8-Flash-Next-XeBit3 on 2 x B70 and 1 x B70 (live)
+
+Setup, **measured**: two Arc Pro B70 (30.30 GiB each, PCIe Gen4 x8), `Qwen3.8-Flash-Next-XeBit3` (config: 48 layers, H = 2560, E = 512, top_k = 10, I = 640, Hq 24 / Hkv 2, `ple_embed_dim` 2560, `hc_lowrank` 320), `--max-seq 8192 --greedy --no-vision --no-mtp`, bf16 KV. Prompt `code64` = the first 64 token ids of the lab code sample (a `difflib` docstring); `p512`, `p2k` and `p3000` = the first 512, 2048 and 3000 ids of the lab 4096-token sample. n = 3 per speed cell, medians. Raw logs, logit dumps and the receipt (`qwen38_flashnext_xebit3_live_receipt.json`) are on the lab host; the desktop rebooted mid-task (a host-RAM job outside this work) and wiped `/tmp`, so every file behind the numbers below was regenerated in a second run with the same commands.
+
+**Footprint (2 x B70, `--pp 2`, auto split 24 / 24 layers).**
+
+| | Stage 0 (GPU 0) | Stage 1 (GPU 1) |
+|---|---|---|
+| Layers | 0-23 | 24-47 |
+| VRAM weights | 24.20 GiB | 24.73 GiB |
+| Total allocated (weights + KV@8192 + M = 2048 arena) | 25.42 GiB | 25.96 GiB |
+| Free of 30.30 GiB | 4.88 GiB | 4.34 GiB |
+| Load time | 47.1 s | 46.6 s (the stages load in parallel) |
+
+`ngram_lm4_row160.bin` (23.84 GiB, 320,001,536 rows) loaded with `residency=mmap-fast`. Non-expert weights are 2.88 GiB (the 1 x B70 cache run, where the experts are not resident), twice the 1.43 GiB assumed from XeStrata in section 3.
+
+**Speed (2 x B70, `--pp 2`).**
+
+| Cell | Median | Runs |
+|---|---|---|
+| Decode `code64`, 127 steps after the first token | **72.4 tok/s** (13.8 ms per token) | 72.44, 57.11, 73.06 |
+| Prefill `code64` (64 tokens) = TTFT | 112.4 ms (569 tok/s) | 112.4, 112.8, 112.4 ms |
+| Prefill `p512` | 1436 tok/s, TTFT 357 ms | 1428, 1441, 1436 |
+| Prefill `p2k` | 1869 tok/s, TTFT 1096 ms | 1869, 561, 1873 |
+| Decode after `p2k` context (sparse attention active) | 63.9 tok/s | 63.45, 63.87, 64.21 |
+| Prefill 4712 tokens (needle prompt, n = 1) | 2406 tok/s | |
+| P2P hop, M = 1 (20 KiB) | about 10 us | startup bench |
+
+Two cells have an outlier (decode 57.11, `p2k` 561 tok/s). Another job was running on the host (load average 3.6-4.3; a `test_deepseek_v41_gpu` process was seen on the host); cause **unexplained**, load is a guess. A first run before the reboot, whose raw files were lost, gave 72.43, 72.51, 72.52 tok/s decode and 1832, 1838, 1866 tok/s `p2k` prefill, so the medians above are not outlier-driven.
+
+Why 72.4 and not the 115 tok/s of section 5, **[I]**: the section 5 model used 1.43 GiB of dense bytes. With the measured 2.88 GiB of non-expert weights plus 48 x 10 routed experts x 1.904 MiB = 0.89 GiB, one token reads about 3.77 GiB (4.05 GB). At the 300 GB/s of section 4 that is 13.5 ms; measured is 13.8 ms, an effective 293 GB/s. The decode rate is set by the dense bytes, not by the hop (10 us) or by PP overhead.
+
+**Coherence (`--greedy`, 128 tokens, chat template, full-vocabulary last-step logits dumped; SHA-256 in the receipt).** All outputs are on-topic and correct: a palindrome function with test cases (`b32ce08c0666eeb5`), the two-trains catch-up set-up with the 45-minute head start (`b652fccabb222064`), and "Canberra ... a compromise between Sydney and Melbourne" (`d13e3d6cb08e4a3d`). The model opens with a reasoning block (`--no-think` did not suppress it for this template, **unexplained**). A 4712-token prompt with one fact in the middle (sparse attention and the GQA 12 sparse kernels are in play) returned "The vault access code is **7391-ALPHA**, and it was set by **Marta** (on Tuesday)". HTTP `/v1/chat/completions` under `--pp 2 --max-concurrent 1`: "The capital of Australia is Canberra, not Sydney. It was chosen as a compromise in 1908 ...", usage `prompt_tokens 29, completion_tokens 127`; a streaming request returned a final usage chunk (`prompt_tokens 22, completion_tokens 120`). The streamed request ran at 26.7 tok/s in the filed run (73.2 tok/s in the lost earlier run; cause **unexplained**). The prefix cache hit 4109 of 4110 prompt tokens on a repeated long prompt and none on a repeated 29-token prompt (**[I]**: snapshot granularity).
+
+**1 x B70, 3-tier cache (`--device 0 --moe-cache-slots auto --moe-host-gb 40`).** 283 of 512 slots per layer resident (13,611 of 24,576 slots, 25.51 GiB of VRAM), 40.12 GiB pinned host, tier 3 by buffered I/O (per-expert bytes are 1.95 MiB, not a multiple of 4 KiB). With the pinned host memory taken, the n-gram table is read by O_DIRECT from the NVMe (`residency=nvme`).
+
+| Cell | Result |
+|---|---|
+| Decode `code64` | **15.9 tok/s** median (15.64, 15.91, 17.41); the lost earlier run gave 17.37, 17.76, 17.67 |
+| VRAM hit rate at decode | 93.3 percent (56,875 of 60,960), 32.2 misses per token over all 48 layers |
+| Tier-2 hits at decode | 0: tier 2 starts empty and a 127-token run never re-reads an evicted expert; every miss was a tier-3 read |
+| Prefill `code64` (64 tokens, 0 percent hit, all experts read from the checkpoint) | 7.4-7.9 s |
+| Prefill `p2k` (n = 1) | 89.6 tok/s (22.9 s), 36.7 percent hit |
+| Prefill 4712 tokens (n = 1) | 180 tok/s (26.1 s), 68.3 percent hit; decode 94.6 percent hit, 25.9 misses per token |
+
+**Parity of the two routes (the hard check).** Full-vocabulary last-step logits, `--pp 2` resident against 1 x B70 3-tier, ndiff = 0 of 248,320 and identical SHA-256 on four prompts: `code64` 128 tokens (`67029ebc47397e6c`, 128 of 128 tokens equal), `p2k` (`e7cf52292d60349d`), the palindrome chat (`b32ce08c0666eeb5`) and the 4712-token needle prompt (`d06f52c415b03113`). The 1 x B70 needle answer is the same text. Logit SHAs were identical across the two sessions (before and after the reboot).
+
+**Regression check on the shared kernels.** Qwen4-35B-A3B XeBit4.3, one GPU, 3000-token prompt, 48 greedy tokens (crosses the 2051-token dense-to-sparse switch, so XMX dense, XMX sparse and sparse decode all run at GQA 8): the build before the QSA change (binary and kernels from `060c8f3`) and this build give identical logits (SHA-256 `809814903bb14f85...`, ndiff 0 of 248,320) and identical tokens.
+
+Not covered: accuracy against the BF16 model, MTP, vision, `--max-concurrent > 1` (rejected for `qwen4_exp` by the CLI), contexts above 4712 tokens on the real model.

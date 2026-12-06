@@ -177,6 +177,7 @@ Gate for every row marked closed: `kernels/build_all.sh` 0-spill on `bmg_g21` an
 | `--pp N` (B6.21, engine part) | Closed, live parity on Qwen4-35B-A3B | `docs/PP2-GIANT-MOE-DESIGN.md` section 9: `--pp 2` against `--pp 1` identical tokens and logits (resident, int8 KV, split override, host-bounce hop, sampled, MoE cache, HTTP), hop 9.5 us (16 KiB), decode 116.8-118.0 against 116.1-117.4 tok/s. Rejected under `--pp`: `--tp > 1`, `--loop`, MTP, DFlash, layer-major prefill |
 | MoE cache at `top_k = 10`, `I = 640` | Guards lifted, not run on silicon | the cache required `top_k == 8` and `I` in {128, 256, 512}; it now accepts `top_k` 1-16 and `I % 128 == 0`, `I <= 2048`, from a source audit (`silu_actq8_had128` already handles I = 640). The Qwen4-35B-A3B cache runs (E = 256, top_k = 8) are bit-identical under `--pp 2`; the top_k = 10 cache path is untested |
 | MoE cache on `XeBit3` (3-bit gate_up and 3-bit down) | Closed on a synthetic 3b/3b checkpoint | `init_moe_cache` required 4-bit down; it now accepts (gate_up, down) bits (3,3), (3,4), (4,4) via `moe_cache_bits_supported` (unit-tested). The cache copies per-expert byte ranges from the checkpoint headers (`q_pack`, `u_pack`, `d_row`, `bias_corr`), so no copy code changed. Qwen4-35B-A3B has no XeBit3 checkpoint, so parity ran on a derived one (`docs/PP2-GIANT-MOE-DESIGN.md` section 10): cache against resident, identical logits SHA-256 and tokens, RAM mirror and tier-3 O_DIRECT, 1 GPU and `--pp 2` |
+| QSA attention at GQA 12 (`Hq` 24, `Hkv` 2) | Closed, found by the first live load | The first run on the real checkpoint stopped at `Fail-closed: QSA XMX prefill requires Hq/Hkv == 8 (got 12)`. The XMX prefill kernels (`qwen4_qsa_xmx_prefill_v2`, `_i8`) hold 8 GQA heads per launch (16 sub-groups = 8 heads x 2 halves of D) and the sparse decode kernels (`qwen4_qsa_sparse_attn_stage1`, `_i8`) hold 8 heads in 8 sub-groups; the sparse kernel did not fail closed, it clamped `min(sg, gqa - 1)` and would have left heads 8-11 unwritten. Both now take `head_base`, and the host runs `ceil(gqa / 8)` passes (GQA 8: one pass, `head_base` 0, bit-identical to the pre-change binary). `test_qwen38_kernels_gpu` section [13]: GQA 8, 12, 16 (and `Hq` 12 / `Hkv` 1), bf16 and int8 KV, against a CPU reference; negative control (`-DQSA_ONE_PASS`) fails all 8 GQA > 8 checks. The dense decode kernel (`attn_gqa_*`) was already GQA-generic |
 | B6.20 `K <= 8192` | Closed for the INT8 tier | envelope is `max(4H, GDN value dim, QSA q dim, H)` from the config. The dense XMX route keeps its own `K <= 8192` condition and falls through to the GEMV kernels (slower, not wrong) |
 | B6.21 memory envelope | Engine closed, real weights unmeasured | `--pp N` and the per-stage 3-tier MoE cache are implemented (`docs/PP2-GIANT-MOE-DESIGN.md` section 9); VRAM and RAM fit on the real checkpoint is still arithmetic |
 
@@ -193,9 +194,24 @@ The itemized guard in `load_config_and_weights` now rejects only: `hidden_size !
 
 | Blocker | Owner | Note |
 |---|---|---|
-| No loadable Flash-Next checkpoint on the test host | storage | the XeBit3 directory was still being written (config, index and 131 shards); the grouped, HC, PLE-2560 and `--pp` paths are tested with random weights and on Qwen4-35B-A3B, not end to end on Flash-Next |
-| MoE cache at `top_k = 10`, `I = 640` | silicon run | guards lifted from a source audit; needs a run on the real checkpoint with `--vram-cap` / `--moe-host-gb` on 1 x B70 |
-| B6.21 memory envelope on real weights | measurement | XeBit3 fits on 2 x 30.3 GiB with 0.26 GiB free on GPU 1 (inferred, not measured); XeBit4.3 needs 12.6 GiB of offload |
+| `--max-concurrent > 1` on `qwen4_exp` | `main.cpp` guard | the HTTP server rejects it (`supported on qwen4_moe only`); `--max-concurrent 1` works. The batched-decode path is covered for the 35B only |
+| MTP head, vision tower, DFlash drafter | not run | every live run used `--no-mtp --no-vision`; no Flash-Next drafter exists |
+| Quality against the BF16 model | not measured | live runs prove coherent output and cache-against-resident parity, not accuracy |
 | TP with H != 2048 | optional | the fused all-reduce is hand-scheduled for H = 2048; `--pp 2` needs no kernel change |
 
 Known gap outside this port: `test_wave3_cpu` reports 5 failed checks. The same 5 fail on the base commit `004687c` (built from `git archive`), so they predate this branch.
+
+## E. Live silicon, `Qwen3.8-Flash-Next-XeBit3` (2026-12-06)
+
+The checkpoint (77.0 GiB: 51.3 GiB decoder, 23.8 GiB `ngram_lm4_row160.bin`) loads and runs end to end on two Arc Pro B70 and on one B70 with the 3-tier cache. The first load stopped at the GQA 12 check (see the QSA row above); after that fix the first run produced coherent text.
+
+| Check | Result (measured) |
+|---|---|
+| `--pp 2` footprint, `--max-seq 8192` | 25.42 GiB (GPU 0) and 25.96 GiB (GPU 1) allocated of 30.30 GiB, split 24 / 24 layers |
+| `--pp 2` decode, `code64` | 72.4 tok/s median (n = 3; one run at 57.1 under host load) |
+| `--pp 2` prefill | `p512` 1436 tok/s (TTFT 357 ms), `p2k` 1869 tok/s (TTFT 1096 ms) |
+| 1 x B70, 3-tier (`--moe-cache-slots auto --moe-host-gb 40`) decode | 15.9 tok/s median, 93.3 percent VRAM hit, 32.2 misses per token |
+| 1 x B70 against `--pp 2`, logits | ndiff 0 and identical SHA-256 on `code64`, `p2k`, a chat prompt and a 4712-token prompt |
+| Coherence | three chat prompts (code, math, facts) and a 4712-token needle prompt answered correctly |
+
+Details, run lists and caveats: `docs/PP2-GIANT-MOE-DESIGN.md` section 11. Receipt with raw paths: `qwen38_flashnext_xebit3_live_receipt.json` (lab host).
