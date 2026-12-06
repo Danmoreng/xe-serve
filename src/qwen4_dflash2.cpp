@@ -131,6 +131,7 @@ Qwen4DFlash2Drafter::Qwen4DFlash2Drafter(Qwen4Engine& target, const std::string&
     use_topk16_    = !env_switch("XE_DFLASH_TOPK64") && cfg_.selector_top_k <= 16;
     adaptive_k_    = env_switch_default("XE_DFLASH_ADAPTIVE_K", true);
     async_commit_  = env_switch_default("XE_ASYNC_COMMIT", true);
+    defer_ctx_     = env_switch_default("XE_DFLASH_DEFER_CTX", true);
     if (adaptive_k_ && max_draft() > Qwen4AdaptiveK::kMaxK) df_fail("XE_DFLASH_ADAPTIVE_K=1 covers block_size <= 8");
 
     // Draft head: the compact INT8 head when asked for, the XeBit4 shadow head when the target ships one
@@ -183,8 +184,9 @@ Qwen4DFlash2Drafter::Qwen4DFlash2Drafter(Qwen4Engine& target, const std::string&
                 cfg_.block_size, cfg_.sliding_window, cfg_.is_causal ? 1 : 0, taps.c_str(), head_name, head_v_,
                 head_cover.c_str(), proj_name, ingest_name, use_topk16_ ? "q4df_topk16" : "qwen4_topk64",
                 use_graph_ ? "graph" : "eager", ms, l0_.alloc_device_bytes_ / 1073741824.0);
-    if (adaptive_k_ || async_commit_) {
-        std::printf("[dflash2-q4-flags] adaptive_k=%d async_commit=%d\n", adaptive_k_ ? 1 : 0, async_commit_ ? 1 : 0);
+    if (adaptive_k_ || async_commit_ || defer_ctx_) {
+        std::printf("[dflash2-q4-flags] adaptive_k=%d async_commit=%d defer_ctx=%d\n",
+                    adaptive_k_ ? 1 : 0, async_commit_ ? 1 : 0, defer_ctx_ ? 1 : 0);
     }
 }
 

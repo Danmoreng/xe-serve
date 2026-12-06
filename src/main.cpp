@@ -2830,6 +2830,16 @@ static int run_qwen4_dflash2_session(EngineT& engine,
     int first_tok = 0;
     std::vector<int> positions_buf(std::max(prefill_chunk, 16));
     const xe2::Q4PrefillCheckpoint checkpoint((pc_on && plan.system_len == 0) ? prefix_cache : nullptr, prompt, cached_tokens);
+    struct PendingDfCtx { bool armed = false; int pos0 = 0; int n = 0; int r0 = 0; };
+    PendingDfCtx pending_df_ctx;
+    const bool defer_ctx = df.defer_ctx();
+    const bool defer = df.async_commit();
+    auto flush_pending_df_ctx = [&](bool async_ok) {
+        if (!pending_df_ctx.armed) return;
+        const PendingDfCtx p = pending_df_ctx;
+        pending_df_ctx.armed = false;
+        df.ingest_context(p.pos0, p.n, p.r0, async_ok && defer);
+    };
     while (pos < n_prompt) {
         if (prefill_aborted(io, pos, n_prompt, t_pre0, cached_tokens)) return 0;
         const int chunk = (plan.system_len > 0)
@@ -2846,7 +2856,11 @@ static int run_qwen4_dflash2_session(EngineT& engine,
                              /*is_verify=*/false, /*compute_topk=*/use_gpu_topk);
         if (pos + chunk > ingest_from) {
             const int r0 = std::max(0, ingest_from - pos);
-            df.ingest_context(pos + r0, chunk - r0, r0);
+            if (is_last && defer_ctx) {
+                pending_df_ctx = {true, pos + r0, chunk - r0, r0};
+            } else {
+                df.ingest_context(pos + r0, chunk - r0, r0);
+            }
         }
         if (is_last) {
             if (!dump_logits_path.empty()) {
@@ -2876,7 +2890,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
             }
         }
         pos += chunk;
-        checkpoint.save_dflash(pos, engine, df);
+        if (!is_last || !defer_ctx) checkpoint.save_dflash(pos, engine, df);
     }
     auto t_pre1 = std::chrono::steady_clock::now();
     double prefill_ms = std::chrono::duration<double, std::milli>(t_pre1 - t_pre0).count();
@@ -2900,6 +2914,10 @@ static int run_qwen4_dflash2_session(EngineT& engine,
     double draft_ms = 0.0, verify_ms = 0.0, commit_ms = 0.0;
     bool hit_eos = false;
     emit_token_if_cb(io, first_tok, hit_eos, is_eos(first_tok), stop_on_eos);
+    if (pc_on && defer_ctx) {
+        flush_pending_df_ctx(false);
+        checkpoint.save_dflash(pos, engine, df);
+    }
     if (live_state && pc_on) {
         live_state->tokens = prompt;
         live_state->has_mtp = false;
@@ -2921,7 +2939,6 @@ static int run_qwen4_dflash2_session(EngineT& engine,
     std::vector<float> q_probs((size_t)k_max * sel_k), conf((size_t)k_max);
     std::vector<int> v_toks((size_t)k_max + 1), v_pos((size_t)k_max + 1), next_toks((size_t)k_max + 1);
     const bool adaptive = df.adaptive_k();
-    const bool defer = df.async_commit();
     xe2::Qwen4AdaptiveK policy(engine.tp_size_ > 1);
     int k_hist[8] = {0};
 
@@ -2930,6 +2947,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
         const int remaining = max_tokens - (int)gen.size();
         const int k_cap = std::min({k_max, remaining - 1, engine.max_seq_ - pos - 2});
         if (k_cap <= 0) {
+            flush_pending_df_ctx(false);
             int next_tok = 0;
             engine.forward_batch(&cur_tok, &pos, 1, &next_tok, true, nullptr, /*is_verify=*/false,
                                  /*compute_topk=*/use_gpu_topk);
@@ -2950,6 +2968,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
             continue;
         }
 
+        flush_pending_df_ctx(true);
         const uint64_t rec0 = adaptive ? graph_records(engine) : 0;
         auto td0 = std::chrono::steady_clock::now();
         // Always the k_cap-draft graph; adaptive K then verifies a prefix of the drafts.

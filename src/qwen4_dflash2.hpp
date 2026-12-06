@@ -62,6 +62,7 @@ public:
     int max_draft() const { return cfg_.block_size - 1; }
     bool adaptive_k() const { return adaptive_k_; }     // XE_DFLASH_ADAPTIVE_K (default 1; =0 disables): confidence-calibrated adaptive K stopping rule.
     bool async_commit() const { return async_commit_; } // XE_ASYNC_COMMIT (default 1; =0 disables): single-sync deferred commit + ingest + propose pipeline.
+    bool defer_ctx() const { return defer_ctx_; }
 
     void reset_state();
     size_t kv_snapshot_bytes(int valid_tokens = -1) const;
@@ -114,6 +115,7 @@ private:
     // XE_ASYNC_COMMIT (default 1; =0 disables): single-sync deferred commit + ingest + propose pipeline.
     // propose lists then start with a barrier, which orders them after all earlier work on the replay queue.
     bool async_commit_ = false;
+    bool defer_ctx_ = false;
     uint64_t ingest_seq_ = 0;   // newest deferred ingest submission (reads h_ingest_args_)
     int lm_wg_ = 0;             // target lm-head work-groups (TargetInt8 / TargetBf16)
     ze_command_list_handle_t graph_propose_[8][kMaxSplits + 1]{}; // [K][splits], recorded on first use
