@@ -213,7 +213,7 @@ Setup, **measured**: two Arc Pro B70 (30.30 GiB each, PCIe Gen4 x8), `Qwen3.8-Fl
 | Prefill 4712 tokens (needle prompt, n = 1) | 2406 tok/s | |
 | P2P hop, M = 1 (20 KiB) | about 10 us | startup bench |
 
-Two cells have an outlier (decode 57.11, `p2k` 561 tok/s). Another job was running on the host (load average 3.6-4.3; a `test_deepseek_v41_gpu` process was seen on the host); cause **unexplained**, load is a guess. A first run before the reboot, whose raw files were lost, gave 72.43, 72.51, 72.52 tok/s decode and 1832, 1838, 1866 tok/s `p2k` prefill, so the medians above are not outlier-driven.
+Two cells have an outlier (decode 57.11, `p2k` 561 tok/s). Another job was running on the host (load average 3.6-4.3; a GPU test process from another project was seen on the host); cause **unexplained**, load is a guess. A first run before the reboot, whose raw files were lost, gave 72.43, 72.51, 72.52 tok/s decode and 1832, 1838, 1866 tok/s `p2k` prefill, so the medians above are not outlier-driven.
 
 Why 72.4 and not the 115 tok/s of section 5, **[I]**: the section 5 model used 1.43 GiB of dense bytes. With the measured 2.88 GiB of non-expert weights plus 48 x 10 routed experts x 1.904 MiB = 0.89 GiB, one token reads about 3.77 GiB (4.05 GB). At the 300 GB/s of section 4 that is 13.5 ms; measured is 13.8 ms, an effective 293 GB/s. The decode rate is set by the dense bytes, not by the hop (10 us) or by PP overhead.
 
