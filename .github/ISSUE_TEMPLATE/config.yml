@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Hardware Setup Guide (B570 -> B70 & 16 GB RAM)
+    url: https://github.com/SergiioB/xe-serve/blob/main/docs/HARDWARE-SETUP-GUIDE.md
+    about: Card-by-card launch commands and memory budgets for Intel Arc Xe2 GPUs.

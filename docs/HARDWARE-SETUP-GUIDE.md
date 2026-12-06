@@ -111,3 +111,16 @@ Quick-start routes, exact launch commands, and honest performance expectations f
 | Looped-Qwen4 concurrent serving | `--loop [dir] --loop-depth 2\|3 --max-concurrent 4` | Rejects `--tp > 1` fail-closed |
 | Opt-in RRIP-FP cache policy | `--moe-cache-policy rrip` | `-8%` trace misses on synthetic replay; `global` remains default |
 | Disable Wave-5 fast MoE decode (control) | `XE_NO_MOE_DEC_FAST=1` | Reverts greedy decode output to pre-Wave-5 path |
+
+---
+
+## 4. Submit Your Native Hardware Results (B570 / B580 / Pro B50 / Pro B60 / B65)
+
+Because we currently only own Arc Pro B70s, all `10-16 GB` and `B60` entries above are either `--vram-cap` fit verifications or bandwidth-scaled estimates until measured natively.
+
+If you run `xe-serve v0.6.0` on a real **Arc B570, B580, Pro B50, Pro B60, Pro B65**, multi-GPU setup, or **16 GB RAM PC**, please share your measured prefill and decode speeds across multiple context lengths (for example `0K`, `2K`, `8K`, `32K`) plus the `[MoE-Cache]` / `[MoE-Tier]` startup lines:
+
+- **Submit via Issue Form:** https://github.com/SergiioB/xe-serve/issues/new?template=native-hardware-benchmark.yml
+- **Or open a PR** updating this guide using the repository PR template (`.github/pull_request_template.md`).
+
+All verified submissions are credited by GitHub handle.

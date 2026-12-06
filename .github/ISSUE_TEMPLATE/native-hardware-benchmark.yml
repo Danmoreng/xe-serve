@@ -1,0 +1,93 @@
+name: Native Hardware Benchmark Report (B570 / B580 / B50 / B60 / B65)
+description: Share real native measurements from your Intel Arc GPU so we can replace B70 --vram-cap estimates with verified community silicon numbers.
+title: "[Benchmark] <Card> - <Model> (xe-serve v0.6.0)"
+labels: ["benchmark", "community-hardware"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        We currently only own Intel Arc Pro B70s (32 GB), so all 10-16 GB numbers in the v0.6.0 docs came from B70 `--vram-cap` runs.
+        Real native measurements on **Arc B570, B580, Pro B50, Pro B60, Pro B65**, multi-card setups, and **16 GB RAM PCs** help everyone get accurate numbers (and we credit contributors in the docs and release cards).
+
+  - type: dropdown
+    id: gpu
+    attributes:
+      label: Intel Arc GPU(s)
+      options:
+        - "1x Intel Arc B570 (10 GB)"
+        - "1x Intel Arc B580 (12 GB)"
+        - "1x Intel Arc Pro B50 (16 GB)"
+        - "1x Intel Arc Pro B60 (24 GB)"
+        - "1x Intel Arc Pro B65 (32 GB)"
+        - "1x Intel Arc Pro B70 (32 GB)"
+        - "2x Intel Arc B580 / Pro B50 / Pro B60 (TP=2)"
+        - "Other Intel Arc Xe2 setup (describe below)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: ram_storage
+    attributes:
+      label: Host RAM & Storage
+      options:
+        - "16 GB RAM + NVMe SSD"
+        - "32 GB RAM + NVMe SSD"
+        - "64 GB+ RAM + NVMe SSD"
+        - "Other (describe below)"
+    validations:
+      required: true
+
+  - type: input
+    id: model
+    attributes:
+      label: Model & Quantization
+      placeholder: "e.g. Qwen4-35B-A3B-XeBit4.3 (+ DFlash-2) or Gemma-4-26B-A4B-it-HF-INT4-G16-GPTQ"
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: xe-serve Version, Kernel & Driver
+      placeholder: "e.g. xe-serve 0.6.0 (97a0b64), Linux 6.14, PCIe 4.0 x8, level-zero 1.21"
+    validations:
+      required: true
+
+  - type: textarea
+    id: command
+    attributes:
+      label: Exact Command(s) Run
+      description: Paste the exact xe-serve command(s) used (include --moe-cache-slots, --kv-quant, --moe-host-gb, --dflash, --max-seq).
+      render: bash
+    validations:
+      required: true
+
+  - type: textarea
+    id: results
+    attributes:
+      label: Measured Prefill & Decode Across Contexts (0K / 2K / 8K / 32K / 64K / 128K)
+      description: Please share numbers across at least two context depths if possible (e.g. short prompt + 8K or 32K), plus VRAM cache hit % and whether DFlash or INT8 KV was enabled.
+      placeholder: |
+        - 0K (short prompt): prefill ___ tok/s | decode ___ tok/s | cache hit ___%
+        - 2K context:        prefill ___ tok/s | decode ___ tok/s | cache hit ___%
+        - 8K context:        prefill ___ tok/s | decode ___ tok/s | cache hit ___%
+        - 32K context:       prefill ___ tok/s | decode ___ tok/s | cache hit ___%
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Startup & Timing Log Snippet
+      description: Paste the [MoE-Cache], [MoE-Tier] (showing io=direct or buffered), [prefill], and [decode] lines from stdout/stderr.
+      render: text
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: credit
+    attributes:
+      label: Attribution
+      options:
+        - label: You may credit my GitHub handle in docs/HARDWARE-SETUP-GUIDE.md and future release cards
+          required: false

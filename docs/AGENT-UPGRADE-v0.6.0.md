@@ -66,3 +66,18 @@ python3 tests/audit_static.py
 ```
 
 Expected on 10–16 GB cards / 16 GB RAM: startup log prints `[MoE-Cache]` (and `[MoE-Tier] ... io=direct` if Tier-3 NVMe is active), zero warnings/errors, coherent output.
+
+---
+
+## 5. Help Us Add Native B570 / B580 / Pro B50 / Pro B60 / B65 Results
+
+Right now we only own Intel Arc Pro B70s (32 GB), so all 10-16 GB numbers in this release come from B70 `--vram-cap` runs (which verify VRAM fit, cache hit rates, and `ndiff = 0` parity, not native `bmg_g21` tok/s).
+
+**If you (or your coding agent) run `xe-serve v0.6.0` on a native Arc B570, B580, Pro B50, Pro B60, Pro B65, multi-card rig, or 16 GB RAM PC, please report your real results!**
+
+1. Run a quick multi-context check (short prompt + an 8K or 32K prompt if your VRAM/RAM allows) with `--moe-cache-slots auto` (and `--kv-quant int8` / `--dflash` if used).
+2. Capture the `[MoE-Cache]`, `[MoE-Tier]`, `[prefill]`, and `[decode]` lines from the output.
+3. Submit them using the native hardware issue form (or open a PR):
+   - **Issue form:** https://github.com/SergiioB/xe-serve/issues/new?template=native-hardware-benchmark.yml
+
+Verified community results will be added directly to `docs/HARDWARE-SETUP-GUIDE.md` and credited in future release cards.
