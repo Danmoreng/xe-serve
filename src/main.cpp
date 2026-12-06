@@ -22,6 +22,7 @@
 #include "cli_config.hpp"
 #include "cli_repl.hpp"
 #include "qwen4_prefill_checkpoint.hpp"
+#include "qwen4_interleave_policy.hpp"
 #include <cmath>
 #include <optional>
 #include "tokenizer.hpp"
@@ -1651,6 +1652,7 @@ public:
     int max_slots_;
     int prefill_chunk_;
     int mtp_k_;
+    xe2::Qwen4InterleavePolicy interleave_;
     std::set<int> eos_ids_;
     xe2::Q4PrefixCache* prefix_cache_ = nullptr;
     xe2::Qwen4VisionEncoder* vision_encoder_ = nullptr;
@@ -1664,9 +1666,9 @@ public:
 
     Qwen4BatchScheduler(EngineT& engine, int max_slots, int prefill_chunk, int mtp_k,
                         const std::set<int>& eos_ids, xe2::Q4PrefixCache* prefix_cache = nullptr,
-                        xe2::Qwen4VisionEncoder* vision_encoder = nullptr)
+                        xe2::Qwen4VisionEncoder* vision_encoder = nullptr, int decode_steps_per_prefill = 1)
         : engine_(engine), max_slots_(std::min(max_slots, 8)),
-          prefill_chunk_(prefill_chunk), mtp_k_(mtp_k), eos_ids_(eos_ids),
+          prefill_chunk_(prefill_chunk), mtp_k_(mtp_k), interleave_{std::max(1, decode_steps_per_prefill)}, eos_ids_(eos_ids),
           prefix_cache_(prefix_cache), vision_encoder_(vision_encoder),
           slot_live_((size_t)std::min(max_slots, 8)) {
         engine_.init_slot_pool(max_slots_);
@@ -1925,12 +1927,16 @@ private:
             // 1. Progress ONE prefill chunk (cap to 512 while decoding slots exist!), taken in turn
             //    by the prefilling jobs. Advancing only the lowest-index one let a long prompt starve
             //    every later request's prefill until it had completely finished.
-            bool has_decoding = false;
-            for (auto& j : active) if (!j->prefilling) { has_decoding = true; break; }
+            //    While slots are decoding, --decode-steps-per-prefill N lets N decode steps run between two
+            //    prefill chunks (src/qwen4_interleave_policy.hpp); N = 1 keeps one chunk per decode step.
+            bool has_decoding = false, has_prefilling = false;
+            for (auto& j : active) (j->prefilling ? has_prefilling : has_decoding) = true;
             std::vector<int> mtp_tok_buf(std::max(prefill_chunk_, 16));
+            const bool run_prefill = interleave_.prefill_now(has_prefilling, has_decoding);
+            if (run_prefill) interleave_.on_prefill(has_decoding);
 
             // One pass from the cursor: the first prefilling job found takes this chunk.
-            for (size_t scan = 0; scan < active.size(); ++scan) {
+            for (size_t scan = 0; run_prefill && scan < active.size(); ++scan) {
                 size_t i = (prefill_cursor + scan) % active.size();
                 auto& j = active[i];
                 if (!j->prefilling) continue;
@@ -2053,6 +2059,7 @@ private:
                 }
             }
             if (dec_indices.empty()) continue;
+            interleave_.on_decode();
 
             int M = (int)dec_indices.size();
             // Wave 3B: Single-user HTTP server gets FULL built-in MTP (--mtp-k) speed!
@@ -3201,6 +3208,8 @@ static void print_usage() {
         "           [--min-p P] [--presence-penalty P] [--frequency-penalty P] [--repetition-penalty P]\n"
         "           [--cors-origin <origin>] [--force-spirv] [--stop-on-eos] [--version]\n\n"
         "  --sse-keep-alive-interval N   Idle streaming heartbeat in seconds (default: 30, 0 disables)\n"
+        "  --decode-steps-per-prefill N  With --max-concurrent > 1: decode steps between two prefill chunks while\n"
+        "                                slots are answering (1..64, default 1 = strict alternation)\n"
         "  --print-tokens               Print numeric token IDs in --prompt/--chat instead of decoded text\n"
         "  --moe-cache-slots N|auto|off  Qwen4 MoE / Gemma-4-26B-A4B: keep N routed experts per layer-equivalent on the GPU and the rest\n"
         "                                in pinned host RAM or checkpoint-backed tiers (LRU, bit-exact). auto sizes N from free VRAM and keeps\n"
@@ -3281,6 +3290,7 @@ static int run_main(int argc, char** original_argv) {
     int device_idx = 0;
     int tp_size = 1;
     int max_concurrent = 1;
+    int decode_steps_per_prefill = 1;
     int max_body_mb = 64;
     auto sse_keep_alive_interval = HttpServerConfig{}.sse_keep_alive_interval;
     std::string devices_csv;
@@ -3363,6 +3373,7 @@ static int run_main(int argc, char** original_argv) {
         else if (a == "--tp") tp_size = parse_int(a, next_val(a, i));
         else if (a == "--devices") devices_csv = next_val(a, i);
         else if (a == "--max-concurrent") max_concurrent = parse_int(a, next_val(a, i));
+        else if (a == "--decode-steps-per-prefill") decode_steps_per_prefill = parse_int(a, next_val(a, i));
         else if (a == "--max-body-mb") max_body_mb = std::max(1, parse_int(a, next_val(a, i)));
         else if (a == "--sse-keep-alive-interval") {
             const int seconds = parse_int(a, next_val(a, i));
@@ -3571,6 +3582,11 @@ static int run_main(int argc, char** original_argv) {
     if (!dflash_vocab_map.empty() && !want_dflash) throw std::runtime_error("--dflash-vocab-map needs --dflash [drafter_dir]");
     if (max_concurrent < 1 || max_concurrent > 8)
         throw std::runtime_error("--max-concurrent must be in 1..8 (the Qwen4 slot pool holds at most 8 concurrent slots)");
+    if (decode_steps_per_prefill < 1 || decode_steps_per_prefill > 64)
+        throw std::runtime_error("--decode-steps-per-prefill must be in 1..64");
+    if (decode_steps_per_prefill > 1 && max_concurrent < 2)
+        throw std::runtime_error("--decode-steps-per-prefill needs --max-concurrent >= 2 (it orders prefill and decode "
+                                 "of different slots); it would be silently ignored");
     if (serve_mode) xe2::check_for_updates_async(XE_SERVE_VERSION, check_updates);
     if (model_dir.empty()) { print_usage(); return 1; }
 
@@ -3946,7 +3962,7 @@ static int run_main(int argc, char** original_argv) {
                             : (prefix_cache.enabled() ? " only, host LRU=0 MiB" : ""));
             if (max_concurrent > 1) {
                 Qwen4BatchScheduler<xe2::Qwen4TPGroup> sched(tp_engine, max_concurrent, chunk, mtp_k, eos_ids,
-                                                             &prefix_cache, vision_enc.get());
+                                                             &prefix_cache, vision_enc.get(), decode_steps_per_prefill);
                 return serve_or_repl(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
                     return sched.submit(req, std::move(cb));
                 });
@@ -4136,7 +4152,7 @@ static int run_main(int argc, char** original_argv) {
                             : (prefix_cache.enabled() ? " only, host LRU=0 MiB" : ""));
             if (max_concurrent > 1) {
                 Qwen4BatchScheduler<xe2::Qwen4Engine> sched(engine, max_concurrent, chunk, mtp_k, eos_ids,
-                                                          &prefix_cache, vision_enc.get());
+                                                          &prefix_cache, vision_enc.get(), decode_steps_per_prefill);
                 return serve_or_repl(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
                     return sched.submit(req, std::move(cb));
                 });

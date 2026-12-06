@@ -140,6 +140,7 @@ xe-serve stop
 | **Serving** | `--serve` / `serve` | HTTP/SSE server (`/v1/chat/completions`, `/v1/messages`, `/v1/responses`, `/v1/capabilities`) |
 | | `--host` / `--port` | Bind address (default `127.0.0.1:8000`) |
 | | `--max-concurrent <1..8>` | Concurrent request slots |
+| | `--decode-steps-per-prefill <1..64>` | Decode steps interleaved per prefill chunk under concurrency (default `1`) |
 | | `--prefix-cache-mb <N>` / `--no-prefix-cache` | Dynamic Hybrid Prefix Cache cap (`--no-prefix-cache` for strict bit-exact serving) |
 | | `--api-key <key>` | Require Bearer / `x-api-key` auth (`XE_API_KEY` or `XE_SERVE_API_KEY`) |
 | | `--idle-exit <duration>` | Auto-exit after idle period (e.g. `15m`, `900`) |
