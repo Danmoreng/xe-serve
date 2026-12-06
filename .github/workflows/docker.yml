@@ -1,0 +1,73 @@
+name: Publish Container Image (GHCR)
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional version tag to publish (defaults to XE_SERVE_VERSION in install.sh)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version and kernel pack metadata
+        id: meta_vars
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver="${{ inputs.tag }}"
+          if [ -z "${ver}" ] && [ "${GITHUB_EVENT_NAME}" = "release" ]; then
+            ver="${{ github.event.release.tag_name }}"
+          fi
+          if [ -z "${ver}" ]; then
+            ver="$(sed -n 's/^XE_SERVE_VERSION="\([^"]*\)"/\1/p' install.sh)"
+          fi
+          sha="$(sed -n 's/^KERNELS_SHA256="\([^"]*\)"/\1/p' install.sh)"
+          image="ghcr.io/$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          echo "version=${ver}" >> "$GITHUB_OUTPUT"
+          echo "kernels_sha256=${sha}" >> "$GITHUB_OUTPUT"
+          echo "image=${image}" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Compute image tags and labels
+        id: docker_meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.meta_vars.outputs.image }}
+          tags: |
+            type=raw,value=${{ steps.meta_vars.outputs.version }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ steps.meta_vars.outputs.version }}
+            type=raw,value=latest,enable=${{ github.event_name == 'release' && !github.event.release.prerelease }}
+
+      - name: Build and push image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.docker_meta.outputs.tags }}
+          labels: ${{ steps.docker_meta.outputs.labels }}
+          build-args: |
+            XE_SERVE_VERSION=${{ steps.meta_vars.outputs.version }}
+            KERNELS_SHA256=${{ steps.meta_vars.outputs.kernels_sha256 }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

@@ -1,0 +1,12 @@
+.git
+.github
+.private
+build
+kernels/*.bin
+kernels/*.spv
+kernels/build
+tests
+docs
+*.log
+*.png
+*.tar.gz
