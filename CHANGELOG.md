@@ -8,25 +8,54 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-### Added
-- `--moe-cache-policy global|per-layer` (env `XE_MOE_CACHE_POLICY`, default `global`) for the experimental `--moe-cache-slots` expert cache. `global` keeps one slot pool for every layer that shares an expert shape, so decode evicts the least recently used expert of any layer. `per-layer` keeps the previous layout. Prefill stays per-layer in both. `--moe-cache-slots N` now counts slots per layer-equivalent (S = N × layers); `auto` spends all free VRAM.
-- Start-up canary for expert slabs above 4 GiB: the real decode, verify and prefill kernels must read an expert at the top of the slab bit-identically to the bottom, otherwise the layers are regrouped into slabs below 4 GiB (`XE_MOE_FORCE_LAYER_GROUPS=1` forces the fallback). A slab larger than the device's `maxMemAllocSize` is refused with a cache-specific message.
-- Expert-cache prefill copies run on the copy engine one wave ahead of the compute list, ordered by per-wave events (the copy engine waits for the last wave that still reads a victim slot; the compute list waits for the wave's last copy). `XE_MOE_DEBUG=1` drains both engines after every wave as a serialised control run. `L0Runtime` now exposes the event API (`init_copy_engine(n)`, `copy_event`, `h2d_bcs`, `bcs_wait`, `ccs_wait`, `ccs_barrier_signal`, `event_host_reset`) in place of `bcs_begin` / `wait_bcs_on_ccs`.
-
-- `--moe-host-gb <GiB|auto>` (env `XE_MOE_HOST_GB`, default `auto`) sizes the pinned host RAM of the expert cache. `auto` keeps the full routed set when MemAvailable covers it plus 4 GiB, otherwise all the RAM that is free. A smaller value caps tier 2, an LRU of whole experts in pinned RAM filled by decode misses; a missing expert is read from the checkpoint shards (tier 3) by an 8-thread pread pool, with O_DIRECT where the file system and the pinned memory allow it (probe: direct, else an aligned bounce buffer, else buffered preads). Prefill misses use a bounce ring and never enter tier 2. Fails closed below 320 host experts. Output is bit-exact against the full mirror.
-- With the cache on, `--ngram-residency auto` keeps the PLE n-gram table in RAM only when MemAvailable covers the table, the routed-expert mirror and 8 GiB; otherwise the table runs from NVMe so the experts get the RAM.
-
-### Docs
-- New [`docs/CASCADIA.md`](docs/CASCADIA.md): when to use open-source Cascadia (`labscommunity/cascadia`) with `xe-serve` and when not to, a route flowchart, which files the two engines share (`tokenizer.json`, `chat_template.jinja`, the `ngram_int8_row128.bin` PLE table) and which they do not (weights, KV and prefix caches), a LAN-only security note, and the planned Cascadia-side `--engine xe-serve` adapter with its 3 Cascadia-side fixes.
-- README: new "Model too big for your card?" section and a docs link to `docs/CASCADIA.md`.
-- The single-card low-VRAM route in README, `docs/QUANTIZATION-TIERS.md` and the plan below now names the experimental `--moe-cache-slots auto` instead of `--moe-host-layers`.
-
-### Planned for v0.6.0
-- Host-RAM MoE expert cache (`--moe-cache-slots auto`) for single-card `1× Arc B570 (10 GB)`, `1× Arc B580 (12 GB)` and `1× Arc Pro B50 (16 GB)` 35B MoE serving with ≥32 GB host RAM.
+### Planned
 - Async GPU→GPU Tier-2 snapshot staging + post-`[DONE]` `d2h` drain (#3).
 - LoopCD-Hidden (`--loop-cd-omega`) & looped speculative acceptance calibration (#8).
 - Dynamic/paged KV pool (#5).
 - IGC `26.35/26.40` `bmg_g21` register-pressure tuning for `qwen4_qsa_xmx_prefill` (#3).
+
+---
+
+## [0.6.0] - 2026-12-06
+
+### Added
+- **3-Tier MoE Expert Cache (`VRAM -> RAM -> NVMe`) with Zero-Bounce `O_DIRECT` & T3 Layer-Major Prefill:**
+  - `--moe-cache-policy global|per-layer|rrip` (env `XE_MOE_CACHE_POLICY`, default `global`) for `--moe-cache-slots <N|auto|off>`. `global` shares one slot pool across layers with identical expert shapes and evicts the global LRU; `per-layer` keeps fixed per-layer quotas; `rrip` enables opt-in RRIP-FP (`M=5`, `XE2_RRIP_M`) frequency-priority replacement over the global pool (cuts decode misses on the `K=93` WT2 routing trace from `18.94` to `16.94` misses/token while staying bit-exact). `--moe-cache-slots N` counts slots per layer-equivalent (`S = N × layers`); `auto` sizes from free VRAM.
+  - `--moe-host-gb <GiB|auto>` (env `XE_MOE_HOST_GB`, default `auto`) caps Tier-2 pinned host RAM for routed experts (fail-closed below 320 host experts); missing experts stream from Tier-3 checkpoint shards through an 8-thread `pread` pool with automatic zero-bounce `O_DIRECT` via `zexDriverImportExternalPointer` / `zexDriverReleaseImportedPointer` (`XE_MOE_NO_ZEX_IMPORT=1` opt-out; graceful fallback to aligned bounce or buffered reads), pre-faulted Tier-2 buffers, prefill warm-fill, and `--ngram-residency auto` RAM-reserve coordination.
+  - **T3 Layer-Major Super-Chunk Prefill** (`XE_NO_LAYER_MAJOR_PREFILL=1` opt-out): when `--moe-cache-slots` is active without intervening prefix checkpoints, DFlash taps, MTP, vision, loop, or `TP>1`, streams missing experts once per layer across VRAM-bounded super-chunks via double-buffered BCS copy-engine waves and per-wave Level-Zero events (`XE_MOE_DEBUG=1` serialised control).
+  - Start-up `>4 GiB` expert-slab canary (verifies top-of-slab vs bottom-of-slab bit-exactness through real decode/verify/prefill kernels, automatically regrouping below 4 GiB on failure; `XE_MOE_FORCE_LAYER_GROUPS=1` forces fallback) plus fail-closed recovery (`MoeResidency::reset()`, `uint64_t` epochs, DMA lifetime hardening).
+- **Wave-5 `XeBit3/XeBit4` Full-Occupancy `dpas.8x1` MoE Decode & T1a+T1b Launch Diet:**
+  - 7 new 128-GRF 0-spill bitselect (`bfn.0xCA`) BF16 `dpas.8x1` (`M=1`) and `dpas.8x8` (`M=2..8`) routed MoE decode and grouped-verify kernels (`kernels/qwen4_moe_kernels.cl`, loaded with `try_get_kernel` for graceful fallback on `v0.5.0` kernel packs; opt-out `XE_NO_MOE_DEC_FAST=1`).
+  - T1a fused `M=1` GDN decode core (`6 -> 3` launches/layer, `-90` launches/tok) and T1b fused `M=1` MoE router GEMV + top-8 + X FWHT-128 (`-80` launches/tok; opt-out `XE_NO_MOE_ROUTER_FUSE=1`), cutting Qwen4 `M=1` kernel launches from `914` to `744` (`-170/tok`).
+- **Compressed INT8 Full-Attention KV Cache (`--kv-quant int8`):**
+  - Opt-in per-(token, kv_head) symmetric INT8 KV cache (`~2×` KV VRAM reduction, default `bf16`) backed by 5 zero-spill kernels in `kernels/qwen4_ops.cl` across `TP=1` / `TP=2`, MTP, loop adapters, multi-slot serving, and prefix-cache snapshots.
+- **Deferred DFlash-2 Context Pass & Multi-Slot Looped Concurrency:**
+  - `XE_DFLASH_DEFER_CTX` defers the DFlash-2 last-chunk context pass off the first-token latency path.
+  - `--loop` adapters now support `--max-concurrent > 1` (`T=2` and `T=3` continuous batching up to `C=4`, bit-exact `ndiff = 0` vs serial).
+- **Gemma-4-26B-A4B MoE Expert Cache:**
+  - Per-layer GPU LRU routed-expert cache (`--moe-cache-slots <N|auto>`) for single-card Gemma-4-26B-A4B (bit-exact `ndiff = 0` vs resident).
+- **Qwen3.8-Flash-Next (`E=512, top_k=10, I=640, H=2560`) Complete 0-Spill Kernels & Architecture Docs:**
+  - Parameterized `qwen4_ops.cl`, `qwen4_moe_kernels.cl`, and `qwen4_i8_tiers.cl` for `E <= 512`, `top_k <= 16`, `I % 128 == 0 <= 2048`, and `H % 128 == 0 <= 4096` (including generic router, width-generic HC combine+RMSNorm, `hist[513]` SLM bucketing, runtime grouped-verify stride `64|128`, and n-gram header v2 geometry cross-checks in `src/qwen4_ngram.hpp` and `tools/convert_ngram_lm4.py`), verified by `test_qwen38_kernels_gpu` (`1,090/1,090` checks) and `test_qwen4_ngram_geometry` (`116/116` checks).
+  - New docs: [`docs/CASCADIA.md`](docs/CASCADIA.md) (open-source `labscommunity/cascadia` route guide), [`docs/QWEN38-FLASH-NEXT-PORT-CHECKLIST.md`](docs/QWEN38-FLASH-NEXT-PORT-CHECKLIST.md), [`docs/DEEPSEEK-V41-FLASH-ARCHITECTURE.md`](docs/DEEPSEEK-V41-FLASH-ARCHITECTURE.md), and [`docs/PP2-GIANT-MOE-DESIGN.md`](docs/PP2-GIANT-MOE-DESIGN.md).
+
+### Fixed
+- **Prefix-cache `q4_request_split` 64-row GDN alignment:** Moved system-boundary split calculation into `xe2::q4_request_split()` (`system_prefix_tokens & ~63`) shared by `Tier2CheckpointPlan::make()` and all `find_best()` call sites so unaligned system prompts stay on numerically neutral 64-row GDN WY boundaries (`26,182/26,182` checks in `test_i8_tiers_and_prefix`).
+
+### Verified Silicon Summary (Quiet Host, `1× Intel Arc Pro B70` `bmg_g31`, GPU 0)
+> **Claim boundary:** All runtime numbers below were measured on a single quiet `Intel Arc Pro B70` (`bmg_g31`, `30.30 GiB` VRAM, `--device 0`, `--no-vision --no-mtp`, `n=3` medians); low-VRAM rows use `--vram-cap` on B70 to simulate 10–16 GB VRAM budgets and are **not** native `bmg_g21` (Arc B570 / B580 / Pro B50) hardware measurements. All **19/19** AOT kernel packs compile with **0 B register spill** on both `bmg_g21` and `bmg_g31`, `tests/audit_static.py` passes **6/6**, and all 7 CPU/GPU test suites pass (`test_qwen38_kernels_gpu` `1,090/1,090`).
+
+- **`Qwen4-35B-A3B-XeBit4.3` Uncapped (`K=256`, T1a+T1b + Wave-5 fast MoE, `code64` / 128 tok):** **`118.73 tok/s`** greedy (`119.64 tok/s` sampled `T=0.6, p=0.95, k=20`); `4×512` `--eval-seq-logits` vs BF16 gold reference: **WT2 KL `0.11033`** (Top-1 `86.47%`), **Code KL `0.18095`** (Top-1 `90.92%`).
+- **`XeBit4.3` Capped-B70 Low-VRAM (`--moe-cache-slots auto`, `code64` / 128 tok, all `ndiff = 0` & exact logits SHA match vs uncapped):**
+  - `15.0 GiB / 64K` (`K=187`, `global`): **`104.51 tok/s`** greedy (`97.8%` hit, `7.04` misses/tok) / **`102.38 tok/s`** sampled.
+  - `11.2 GiB / 32K` (`K=128`, `global`): **`100.41 tok/s`** greedy (`97.7%` hit, `7.37` misses/tok) / **`101.06 tok/s`** sampled.
+  - `9.2 GiB / 32K` (`K=93`, `global`): **`101.40 tok/s`** greedy (`97.0%` hit, `9.56` misses/tok) / **`99.78 tok/s`** sampled.
+  - `9.2 GiB / 32K` (`K=93`, `rrip`): **`97.96 tok/s`** greedy / **`96.64 tok/s`** sampled (`ndiff = 0` & exact SHA match vs `global`; steady-state benefit appears on longer traces such as `16.94` vs `18.94` misses/tok on WT2).
+- **`XeBit4.3` `11.2 GiB / 32K + DFlash-2` (`K=104`, `XE_DFLASH_ADAPTIVE_K=0`):** **`174.58 tok/s`** (`avg_tok_step=3.85`, `95.1%` hit, **`ndiff = 0`** vs serial and uncapped).
+- **`XeBit4.3` `11.2 GiB / 128K --kv-quant int8` (`K=114`):** **`97.72 tok/s`** (`96.2%` hit, **`ndiff = 0`** & exact SHA match vs `115.62 tok/s` resident `int8`).
+- **`XeBit4.3` 8K Prefill T3 Layer-Major (`8,192` tokens, all `ndiff = 0` & exact SHA match vs `6,009.1 tok/s` uncapped):** **`3,537.8 tok/s`** (`K=128`, `13.29 GiB` H2D), **`1,696.2 tok/s`** (`9.2 GiB / 32K`, `K=93`, `41.63 GiB` H2D), and **`497.6 tok/s`** (`9.2 GiB / 32K` + `--moe-host-gb 4.0 --ngram-residency nvme`, zero-bounce `direct` I/O).
+- **`XeBit4.3` 3-Tier `4 GiB RAM` (`11.2 GiB / 32K`, `K=128`, `--moe-host-gb 4.0 --ngram-residency nvme`, zero-bounce `direct` I/O, `ndiff = 0` & exact SHA match):** **`66.61 tok/s`** on `code64` (`128` tok) and **`93.11 tok/s`** decode (`377.7 tok/s` prefill) on `p2k` (`2,048` prompt + `64` tok).
+- **Looped Concurrency (`XeBit4.3`, `tests/test_loop_concurrency.py`, `ndiff = 0` across `C=1/2/4`):** `T=2` **`67.05 / 94.26 / 126.58 tok/s`**; `T=3` **`52.50 / 76.41 / 104.04 tok/s`**.
+- **`Gemma-4-26B-A4B` (`max_seq=4096`, 64 tok greedy, all `ndiff = 0` & exact SHA match):** **`101.07 tok/s`** stock vs **`80.14 tok/s`** (`--vram-cap 11.2`, `K=85`, `96.5%` hit) vs **`79.96 tok/s`** (`--vram-cap 9.2`, `K=62`, `96.4%` hit).
 
 ---
 
