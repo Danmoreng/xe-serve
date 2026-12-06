@@ -3182,12 +3182,15 @@ static void print_usage() {
         "           [--kernels <dir>] [--device 0] [--max-seq 32768] [--kv-dtype bf16|bf16-shared|int8-shared]\n"
         "           [--dflash2 <drafter_dir> [--dflash2-lmhead <c_int4.safetensors>] [--draft-k 1..7]]\n"
         "           [--dflash [qwen4_drafter_dir] [--dflash-k 1..7] [--dflash-vocab-map <ids.i32>]] (alias --dflash-model; Qwen4 MoE only)\n"
-        "           [--dspark 1..7] [--suffix-draft 1..7] [--prefill-chunk 64|128] [--bf16-hc] [--bf16-head] [--no-mtp] [--vram-cap <GiB>] [--prefix-cache-mb N] [--no-prefix-cache] [--no-update-check]\n           [--reasoning-effort off|low|high|xhigh] [--no-think]\n"
+        "           [--dspark 1..7] [--suffix-draft 1..7] [--prefill-chunk 64|128] [--bf16-hc] [--bf16-head] [--no-mtp] [--vram-cap <GiB>] [--moe-cache-slots <N|auto|off>] [--prefix-cache-mb N] [--no-prefix-cache] [--no-update-check]\n           [--reasoning-effort off|low|high|xhigh] [--no-think]\n"
         "           [--chat <text> [--system <text>] | --prompt <text> | --prompt-ids <csv> | --prompt-file <path>]\n"
         "           [--max-tokens 128] [--greedy | --temp T --top-p P --top-k K --seed S]\n"
         "           [--min-p P] [--presence-penalty P] [--frequency-penalty P] [--repetition-penalty P]\n"
         "           [--cors-origin <origin>] [--force-spirv] [--stop-on-eos] [--version]\n\n"
-        "  --sse-keep-alive-interval N   Idle streaming heartbeat in seconds (default: 30, 0 disables)\n\n"
+        "  --sse-keep-alive-interval N   Idle streaming heartbeat in seconds (default: 30, 0 disables)\n"
+        "  --moe-cache-slots N|auto|off  Qwen4 MoE: keep N (64..255) routed experts per layer on the GPU and the rest in pinned host RAM\n"
+        "                                (LRU, bit-exact). auto sizes N from free VRAM and keeps all 256 resident when they fit. Single card,\n"
+        "                                XeBit4.3 / XeBit4.9 only. Env: XE_MOE_CACHE_SLOTS. Default off.\n\n"
         "Supported models (fail-closed DNR-014):\n"
         "  - Qwen3.5 / Qwen3.8 Hybrid (XeBit4, XeBit3.6m, XeBit3) + optional --dflash2\n"
         "  - Inkling-2-Mini (native NVFP4 / MXFP8) + built-in --dspark 1..7\n"
@@ -3266,6 +3269,7 @@ static int run_main(int argc, char** original_argv) {
     bool set_draft_k = false;
     int bench_depth = 0;
     int prefill_chunk = 0;
+    std::string moe_cache_arg; // --moe-cache-slots <N|auto|off>; XE_MOE_CACHE_SLOTS when the flag is absent
     bool serve_mode = false;
     bool repl_mode = false;
     bool no_graph = false;
@@ -3375,6 +3379,7 @@ static int run_main(int argc, char** original_argv) {
         else if (a == "--dpas-m1") dpas_m1 = true;
         else if (a == "--bench-depth") bench_depth = parse_int(a, next_val(a, i));
         else if (a == "--prefill-chunk") prefill_chunk = parse_int(a, next_val(a, i));
+        else if (a == "--moe-cache-slots") moe_cache_arg = next_val(a, i);
         else if (a == "--kv-dtype") kv_dtype_str = next_val(a, i);
         else if (a == "--prompt-ids") prompt_csv = next_val(a, i);
         else if (a == "--prompt-file") prompt_file = next_val(a, i);
@@ -3475,6 +3480,30 @@ static int run_main(int argc, char** original_argv) {
     if (dspark_k < 0) throw std::runtime_error("--dspark must be >= 0");
     if (bench_depth < 0) throw std::runtime_error("--bench-depth must be >= 0");
     if (prefill_chunk < 0 || prefill_chunk > 2048) throw std::runtime_error("--prefill-chunk must be in 0..2048 (0 = auto)");
+    xe2::MoeCacheOptions moe_cache;
+    {
+        if (moe_cache_arg.empty()) {
+            if (const char* env = std::getenv("XE_MOE_CACHE_SLOTS")) moe_cache_arg = env;
+        }
+        if (moe_cache_arg == "auto") {
+            moe_cache.enabled = true;
+        } else if (!moe_cache_arg.empty() && moe_cache_arg != "off" && moe_cache_arg != "0") {
+            size_t idx = 0;
+            int n = 0;
+            try { n = std::stoi(moe_cache_arg, &idx); } catch (...) { idx = 0; }
+            if (idx != moe_cache_arg.size() || n < 64 || n > 256) {
+                throw std::runtime_error("--moe-cache-slots must be auto, off, or an integer in 64..256 (got '" + moe_cache_arg + "')");
+            }
+            moe_cache.enabled = true;
+            moe_cache.slots = n;
+        }
+        if (moe_cache.enabled && tp_size > 1) {
+            throw std::runtime_error("--moe-cache-slots supports --tp 1 only: the cache plans expert residency per card");
+        }
+        if (moe_cache.enabled && want_loop) {
+            throw std::runtime_error("--moe-cache-slots cannot combine with --loop: the loop adapter re-runs layers on the recorded graph path");
+        }
+    }
     if (mtp_k < 0 || mtp_k > 7) throw std::runtime_error("--mtp-k must be in 0..7");
     if (dflash_k < 1 || dflash_k > 7) throw std::runtime_error("--dflash-k must be in 1..7");
     if (set_dflash_k && !want_dflash) throw std::runtime_error("--dflash-k needs --dflash [drafter_dir]");
@@ -3746,7 +3775,7 @@ static int run_main(int argc, char** original_argv) {
             throw std::runtime_error("--devices count must match --tp " + std::to_string(tp_size));
         }
         int chunk = (prefill_chunk > 0) ? prefill_chunk : ((max_seq >= 2048) ? 2048 : 1024);
-        xe2::Qwen4TPGroup tp_engine(dev_list, force_spirv, kernel_dir, model_dir, ngram_table_path, max_seq, std::max(chunk, 1024));
+        xe2::Qwen4TPGroup tp_engine(dev_list, force_spirv, kernel_dir, model_dir, ngram_table_path, max_seq, chunk);
         if (no_graph) tp_engine.set_use_graph_replay(false);
         if (!loop_dir.empty() && loop_depth > 1) tp_engine.attach_loop_adapter(kernel_dir, loop_dir, loop_depth);
         std::unique_ptr<xe2::Qwen4DFlash2Drafter> dflash;
@@ -3936,7 +3965,26 @@ static int run_main(int argc, char** original_argv) {
             return 1;
         }
         int chunk = (prefill_chunk > 0) ? prefill_chunk : ((max_seq >= 2048) ? 2048 : 1024);
-        xe2::Qwen4Engine engine(l0, kernel_dir, model_dir, ngram_table_path, max_seq, std::max(chunk, 1024));
+        if (moe_cache.enabled && prefill_chunk == 0) {
+            // Prefill scratch grows with the chunk; the cache wants the VRAM for expert slots instead.
+            const char* cap_env = std::getenv("XE_VRAM_CAP_GIB");
+            chunk = (cap_env != nullptr && std::atof(cap_env) <= 10.0) ? 512 : 1024;
+        }
+        if (moe_cache.enabled) {
+            // VRAM the slots must leave free for allocations made after the engine: Vision (~1.0 GiB) and the DFlash drafter.
+            if (!no_vision && !xe2::vision::discover_vision_weights_path(model_dir, vision_path).empty()) {
+                moe_cache.reserve_bytes += 1ULL << 30;
+            }
+            if (!dflash_dir.empty()) {
+                std::error_code ec;
+                uint64_t drafter_bytes = 0;
+                for (const auto& de : std::filesystem::recursive_directory_iterator(dflash_dir, ec)) {
+                    if (de.is_regular_file(ec) && de.path().extension() == ".safetensors") drafter_bytes += de.file_size(ec);
+                }
+                moe_cache.reserve_bytes += drafter_bytes + (512ULL << 20);
+            }
+        }
+        xe2::Qwen4Engine engine(l0, kernel_dir, model_dir, ngram_table_path, max_seq, chunk, 0, 1, nullptr, moe_cache);
         if (no_graph) engine.use_graph_replay_ = false;
         if (!loop_dir.empty() && loop_depth > 1) engine.attach_loop_adapter(kernel_dir, loop_dir, loop_depth);
         std::unique_ptr<xe2::Qwen4DFlash2Drafter> dflash;

@@ -16,7 +16,7 @@ inline CliValue cli_value(std::string_view flag) {
         "cors-origin", "host", "served-model-name", "model", "kernels", "devices",
         "dflash2", "dflash2-lmhead", "dflash", "dflash-model", "dflash-vocab-map",
         "ngram-table", "ngram-residency", "kv-dtype", "prompt-ids", "prompt-file",
-        "prompt", "system", "dump-logits", "api-key", "idle-exit", "reasoning-effort", "vision", "loop"
+        "prompt", "system", "dump-logits", "api-key", "idle-exit", "reasoning-effort", "vision", "loop", "moe-cache-slots"
     };
     constexpr std::string_view integers[]{
         "port", "device", "tp", "max-concurrent", "max-seq", "max-tokens", "suffix-draft",

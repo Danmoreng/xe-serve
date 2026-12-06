@@ -310,6 +310,10 @@ L0Runtime::~L0Runtime() {
     // Destroy command lists & queues BEFORE kernels, modules, and device memory!
     for (auto ev : ts_events_) zeEventDestroy(ev);
     if (ts_pool_) zeEventPoolDestroy(ts_pool_);
+    if (copy_cl_) zeCommandListHostSynchronize(copy_cl_, UINT64_MAX);
+    if (copy_cl_) zeCommandListDestroy(copy_cl_);
+    if (bcs_ev_) zeEventDestroy(bcs_ev_);
+    if (copy_pool_) zeEventPoolDestroy(copy_pool_);
     for (auto rc : recorded_cls_) zeCommandListDestroy(rc);
     if (queue_) zeCommandQueueDestroy(queue_);
     if (cmdlist_) zeCommandListDestroy(cmdlist_);
@@ -425,12 +429,16 @@ void L0Runtime::check_vram_budget(size_t extra_bytes, const char* what) const {
     constexpr uint64_t kMargin = 1024ULL * 1024ULL * 1024ULL; // 1.00 GiB driver residency reserve
     uint64_t projected = alloc_device_bytes_ + extra_bytes;
     if (projected + kMargin > total_vram_bytes_) {
-        char buf[640];
+        char buf[1024];
         std::snprintf(buf, sizeof(buf),
-                      "VRAM budget exceeded for %s: need %.2f GiB (+1.00 GiB reserve) > %.2f GiB available on %s. "
-                      "Tips: reduce --max-seq (e.g. --max-seq 4096), use --kv-dtype int8-shared (Gemma-4), "
-                      "or use a smaller XeBit tier (e.g. Qwen3.8-27B XeBit3 ~14.45 GiB @ 4K or Gemma-4-26B int8-shared ~13.91 GiB @ 8K).",
-                      what, projected / 1073741824.0, total_vram_bytes_ / 1073741824.0, device_name_.c_str());
+                      "VRAM budget exceeded for %s: need %.2f GiB (+1.00 GiB driver reserve) > %.2f GiB %s on %s. "
+                      "To make it fit, try in this order: "
+                      "--moe-cache-slots auto (Qwen4 MoE: keep a GPU LRU cache of routed experts, stream the rest from pinned host RAM), "
+                      "--no-vision (saves ~1.0 GiB), --no-mtp, --prefill-chunk 1024 (or 512: shrinks the prefill arena), "
+                      "a smaller --max-seq, or --tp 2 on two cards. "
+                      "To split the model across machines instead, see docs/CASCADIA.md.",
+                      what, projected / 1073741824.0, total_vram_bytes_ / 1073741824.0,
+                      vram_capped_ ? "available under --vram-cap" : "of device memory", device_name_.c_str());
         throw std::runtime_error(buf);
     }
 }
@@ -461,7 +469,7 @@ void* L0Runtime::alloc_device_peer(size_t bytes, size_t align) {
 
 void* L0Runtime::alloc_device_impl(size_t bytes, size_t align, bool uncompressed) {
     if (bytes == 0) bytes = 64;
-    if (vram_capped_) check_vram_budget(bytes, "simulated --vram-cap");
+    check_vram_budget(bytes, vram_capped_ ? "simulated --vram-cap" : "device allocation");
     if (max_alloc_bytes_ > 0 && bytes > max_alloc_bytes_) {
         char buf[256];
         std::snprintf(buf, sizeof(buf),
@@ -490,6 +498,65 @@ void* L0Runtime::alloc_host(size_t bytes, size_t align) {
     ze_check(zeMemAllocHost(context_, &hdesc, bytes, align, &ptr), "zeMemAllocHost");
     host_allocs_.push_back(ptr);
     return ptr;
+}
+
+bool L0Runtime::init_copy_engine() {
+    if (copy_cl_ != nullptr) return true;
+    if (copy_probed_) return false;
+    copy_probed_ = true;
+    uint32_t qg_cnt = 0;
+    if (zeDeviceGetCommandQueueGroupProperties(device_, &qg_cnt, nullptr) != ZE_RESULT_SUCCESS || qg_cnt == 0) return false;
+    std::vector<ze_command_queue_group_properties_t> qgp(qg_cnt);
+    for (auto& p : qgp) p.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_GROUP_PROPERTIES;
+    if (zeDeviceGetCommandQueueGroupProperties(device_, &qg_cnt, qgp.data()) != ZE_RESULT_SUCCESS) return false;
+    int copy_ord = -1;
+    for (uint32_t i = 0; i < qg_cnt; ++i) {
+        const auto f = qgp[i].flags;
+        if ((f & ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COPY) && !(f & ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COMPUTE)) { copy_ord = (int)i; break; }
+    }
+    if (copy_ord < 0) return false;
+    ze_command_queue_desc_t qd{}; qd.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC;
+    qd.ordinal = (uint32_t)copy_ord; qd.index = 0;
+    qd.mode = ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS;
+    qd.priority = ZE_COMMAND_QUEUE_PRIORITY_NORMAL;
+    qd.flags = ZE_COMMAND_QUEUE_FLAG_IN_ORDER;
+    ze_command_list_handle_t cl = nullptr;
+    if (zeCommandListCreateImmediate(context_, device_, &qd, &cl) != ZE_RESULT_SUCCESS) return false;
+    ze_event_pool_desc_t pd{}; pd.stype = ZE_STRUCTURE_TYPE_EVENT_POOL_DESC;
+    pd.flags = ZE_EVENT_POOL_FLAG_HOST_VISIBLE; pd.count = 1;
+    ze_event_pool_handle_t pool = nullptr;
+    if (zeEventPoolCreate(context_, &pd, 1, &device_, &pool) != ZE_RESULT_SUCCESS) { zeCommandListDestroy(cl); return false; }
+    ze_event_desc_t ed{}; ed.stype = ZE_STRUCTURE_TYPE_EVENT_DESC;
+    ed.index = 0; ed.signal = ZE_EVENT_SCOPE_FLAG_HOST; ed.wait = ZE_EVENT_SCOPE_FLAG_HOST;
+    ze_event_handle_t ev = nullptr;
+    if (zeEventCreate(pool, &ed, &ev) != ZE_RESULT_SUCCESS) { zeEventPoolDestroy(pool); zeCommandListDestroy(cl); return false; }
+    copy_cl_ = cl; copy_pool_ = pool; bcs_ev_ = ev;
+    return true;
+}
+
+void L0Runtime::bcs_begin() {
+    if (!copy_cl_) return;
+    ze_check(zeEventHostReset(bcs_ev_), "zeEventHostReset(bcs)");
+    bcs_signaled_ = false;
+}
+
+void L0Runtime::h2d_bcs_async(void* dst_dev, const void* src_host, size_t bytes, bool last) {
+    if (bytes == 0) return;
+    if (!copy_cl_) throw std::runtime_error("h2d_bcs_async without a copy engine (call init_copy_engine first)");
+    ze_check(zeCommandListAppendMemoryCopy(copy_cl_, dst_dev, src_host, bytes, last ? bcs_ev_ : nullptr, 0, nullptr),
+             "h2d_bcs_async");
+    if (last) bcs_signaled_ = true;
+}
+
+void L0Runtime::wait_bcs_on_ccs() {
+    if (!copy_cl_ || !bcs_signaled_) return;
+    drain_before_imm_append();
+    ze_check(zeCommandListAppendWaitOnEvents(active_cl_, 1, &bcs_ev_), "wait_bcs_on_ccs");
+    bcs_signaled_ = false;
+}
+
+void L0Runtime::sync_bcs() {
+    if (copy_cl_) ze_check(zeCommandListHostSynchronize(copy_cl_, UINT64_MAX), "sync_bcs");
 }
 
 void L0Runtime::h2d(void* dst_dev, const void* src_host, size_t bytes) {
