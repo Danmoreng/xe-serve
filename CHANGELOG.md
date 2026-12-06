@@ -8,6 +8,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- `--moe-cache-policy global|per-layer` (env `XE_MOE_CACHE_POLICY`, default `global`) for the experimental `--moe-cache-slots` expert cache. `global` keeps one slot pool for every layer that shares an expert shape, so decode evicts the least recently used expert of any layer. `per-layer` keeps the previous layout. Prefill stays per-layer in both. `--moe-cache-slots N` now counts slots per layer-equivalent (S = N × layers); `auto` spends all free VRAM.
+- Start-up canary for expert slabs above 4 GiB: the real decode, verify and prefill kernels must read an expert at the top of the slab bit-identically to the bottom, otherwise the layers are regrouped into slabs below 4 GiB (`XE_MOE_FORCE_LAYER_GROUPS=1` forces the fallback). A slab larger than the device's `maxMemAllocSize` is refused with a cache-specific message.
+
 ### Docs
 - New [`docs/CASCADIA.md`](docs/CASCADIA.md): when to use open-source Cascadia (`labscommunity/cascadia`) with `xe-serve` and when not to, a route flowchart, which files the two engines share (`tokenizer.json`, `chat_template.jinja`, the `ngram_int8_row128.bin` PLE table) and which they do not (weights, KV and prefix caches), a LAN-only security note, and the planned Cascadia-side `--engine xe-serve` adapter with its 3 Cascadia-side fixes.
 - README: new "Model too big for your card?" section and a docs link to `docs/CASCADIA.md`.

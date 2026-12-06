@@ -47,6 +47,21 @@ int main() {
         try { merge({"exe", "--config", config}); } catch (const std::invalid_argument&) { rejected = true; }
         assert(rejected);
     }
+    // --moe-cache-policy (global|per-layer) and --moe-host-gb (<GiB|auto>) take one value each; a JSON config spells
+    // --moe-host-gb as a string, like --moe-cache-slots.
+    std::ofstream(config) << R"({"moe_cache_slots":"auto","moe_cache_policy":"per-layer","moe_host_gb":"4.5"})";
+    assert((merge({"exe", "--config", config}) ==
+            std::vector<std::string>{"exe", "--moe-cache-policy", "per-layer", "--moe-cache-slots", "auto", "--moe-host-gb", "4.5"}));
+    assert((merge({"exe", "--config", config, "--moe-cache-policy", "global", "--moe-host-gb", "auto"}) ==
+            std::vector<std::string>{"exe", "--moe-cache-slots", "auto", "--moe-cache-policy", "global", "--moe-host-gb", "auto"}));
+    assert((merge({"exe", "--moe-cache-policy", "global", "--moe-host-gb", "8", "--prompt", "hi"}) ==
+            std::vector<std::string>{"exe", "--moe-cache-policy", "global", "--moe-host-gb", "8", "--prompt", "hi"}));
+    for (const char* invalid : {R"({"moe_cache_policy":3})", R"({"moe_host_gb":4})", R"({"moe_host_gb":true})"}) {
+        std::ofstream(config) << invalid;
+        bool rejected = false;
+        try { merge({"exe", "--config", config}); } catch (const std::invalid_argument&) { rejected = true; }
+        assert(rejected);
+    }
     assert((merge({"exe", "--prompt", "--config"}) == std::vector<std::string>{"exe", "--prompt", "--config"}));
     for (const char* invalid : {R"({"max_tokens":"1"})", R"({"unknown":1})", R"({"think":true,"no_think":true})",
                                 R"({"max_tokens":3.5})", R"({"max_tokens":3} garbage)"}) {

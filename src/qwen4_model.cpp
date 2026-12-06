@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <stdexcept>
 #include <mutex>
 #include <thread>
@@ -2822,18 +2823,20 @@ uint64_t mem_available_bytes() {
 
 std::string Qwen4Engine::moe_cache_summary() const {
     const auto& s = moe_stats_;
-    char buf[768];
+    char buf[1024];
     const double dec_total = (double)(s.hits + s.misses);
     const double pre_total = (double)(s.pre_hits + s.pre_misses);
+    const double gib = 1073741824.0;
     std::snprintf(buf, sizeof(buf),
-        "[moe-cache] slots=%d/%d VRAM=%.2f GiB pinned-host=%.2f GiB | decode: hit %.1f%% (%llu/%llu) %.2f misses/token "
-        "(all layers) over %llu tokens | prefill: %llu chunks %llu waves hit %.1f%% (%llu/%llu) | H2D %.2f GiB | stage %.1f ms route %.1f ms",
-        moe_slots_, cfg_.num_experts, moe_slot_vram_bytes_ / 1073741824.0, moe_pinned_bytes_ / 1073741824.0,
+        "[moe-cache] slots=%d/%d VRAM=%.2f GiB pinned-host=%.2f GiB policy=%s classes=%zu | decode: hit %.1f%% (%llu/%llu) %.2f misses/token "
+        "(all layers) over %llu tokens | prefill: %llu chunks %llu waves hit %.1f%% (%llu/%llu) | H2D %.2f GiB (decode %.2f, prefill %.2f) | stage %.1f ms route %.1f ms",
+        moe_slots_, (int)layers_.size() * cfg_.num_experts, moe_slot_vram_bytes_ / gib, moe_pinned_bytes_ / gib,
+        moe_global_ ? "global" : "per-layer", moe_classes_.size(),
         dec_total > 0 ? 100.0 * (double)s.hits / dec_total : 0.0, (unsigned long long)s.hits, (unsigned long long)dec_total,
         s.dec_tokens > 0 ? (double)s.misses / (double)s.dec_tokens : 0.0,
         (unsigned long long)s.dec_tokens, (unsigned long long)s.pre_chunks, (unsigned long long)s.pre_waves,
         pre_total > 0 ? 100.0 * (double)s.pre_hits / pre_total : 0.0, (unsigned long long)s.pre_hits, (unsigned long long)pre_total,
-        s.bytes_h2d / 1073741824.0, s.stage_ms, s.route_ms);
+        s.bytes_h2d / gib, (s.bytes_h2d - s.bytes_h2d_pre) / gib, s.bytes_h2d_pre / gib, s.stage_ms, s.route_ms);
     return buf;
 }
 
@@ -2865,9 +2868,11 @@ void Qwen4Engine::init_moe_cache() {
         }
     }
 
-    // 2. Per-expert byte census (read from the checkpoint headers, nothing is copied yet).
+    // 2. Per-expert byte census (read from the checkpoint headers, nothing is copied yet) and one signature per layer:
+    //    layers with equal signatures share one residency class (one slab set, one planner). Victims never cross classes.
     struct Tens { Q4MoE* m; void** dev; std::string name; size_t per_expert; };
     std::vector<std::vector<Tens>> plan(n_layers);
+    std::vector<std::string> sig(n_layers);
     uint64_t bytes_per_expert_all_layers = 0;
     for (int l = 0; l < n_layers; ++l) {
         const std::string lp = "model.language_model.layers." + std::to_string(l) + ".mlp.experts.";
@@ -2875,6 +2880,8 @@ void Qwen4Engine::init_moe_cache() {
         for (int which = 0; which < 2; ++which) {
             Q4MoE& m = which == 0 ? lw.exp_gate_up : lw.exp_down;
             const std::string base = lp + (which == 0 ? "gate_up_proj" : "down_proj");
+            sig[l] += std::string(which == 0 ? "gu" : "dn") + ":" + std::to_string(m.bits) + "/" + std::to_string(m.group_size) + "/" +
+                      std::to_string(m.had_block) + "/" + std::to_string(m.K) + "/" + std::to_string(m.N) + "|";
             const struct { const char* suffix; void** slot; } parts[] = {
                 {".q_pack", &m.q_pack}, {".u_pack", &m.u_pack}, {".d_row", &m.d_row}, {".bias_corr", &m.bias_corr}};
             for (const auto& part : parts) {
@@ -2882,23 +2889,36 @@ void Qwen4Engine::init_moe_cache() {
                 const auto& tv = st.get(base + part.suffix);
                 if (tv.nbytes % (size_t)E != 0) throw std::runtime_error("Fail-closed: " + base + part.suffix + " is not expert-major");
                 plan[l].push_back({&m, part.slot, base + part.suffix, tv.nbytes / (size_t)E});
+                sig[l] += std::string(part.suffix) + "=" + std::to_string(tv.nbytes / (size_t)E) + ";";
                 bytes_per_expert_all_layers += tv.nbytes / (size_t)E;
             }
         }
     }
     const uint64_t pinned_store_bytes = bytes_per_expert_all_layers * (uint64_t)E;
+    std::vector<std::vector<int>> groups;   // class -> model layers, in order of first appearance
+    {
+        std::map<std::string, size_t> by_sig;
+        for (int l = 0; l < n_layers; ++l) {
+            auto it = by_sig.find(sig[l]);
+            if (it == by_sig.end()) { it = by_sig.emplace(sig[l], groups.size()).first; groups.emplace_back(); }
+            groups[it->second].push_back(l);
+        }
+    }
 
-    // 3. Pick K. Everything allocated so far (non-MoE weights, KV, arena, MTP experts) is in alloc_device_bytes_.
+    // 3. Pick the slot count. Everything allocated so far (non-MoE weights, KV, arena, MTP experts) is in alloc_device_bytes_.
+    //    --moe-cache-slots N = slots per layer-equivalent: class c gets S = N * L_c (per-layer policy adds the float on top,
+    //    so quota == N exactly as in the one-buffer-per-layer layout). auto spends all free VRAM: S = floor(free / slot bytes).
     const uint64_t total = l0_.total_vram_bytes_;
     const uint64_t used = l0_.alloc_device_bytes_;
     const uint64_t margin = GiB + moe_opt_.reserve_bytes + (64ULL << 20); // check_vram_budget's 1 GiB + Vision/DFlash + slack
     const uint64_t free_bytes = total > used + margin ? total - used - margin : 0;
-    int K = moe_opt_.slots;
     const bool full_fits = free_bytes >= pinned_store_bytes;
-    if (K == 0) K = full_fits ? E : (int)std::min<uint64_t>((uint64_t)(E - 1), free_bytes / bytes_per_expert_all_layers);
-    if (K >= E) {
+    const bool global = moe_opt_.global;
+    int N = moe_opt_.slots;
+    if (N == 0 && full_fits) N = E;
+    if (N >= E) {
         if (!full_fits) {
-            throw std::runtime_error("Fail-closed: --moe-cache-slots " + std::to_string(K) + " keeps all " + std::to_string(E) +
+            throw std::runtime_error("Fail-closed: --moe-cache-slots " + std::to_string(N) + " keeps all " + std::to_string(E) +
                                      " experts resident but they need " + std::to_string(pinned_store_bytes / (double)GiB).substr(0, 5) +
                                      " GiB and only " + std::to_string(free_bytes / (double)GiB).substr(0, 5) + " GiB is free");
         }
@@ -2917,16 +2937,41 @@ void Qwen4Engine::init_moe_cache() {
                      E, pinned_store_bytes / (double)GiB, free_bytes / (double)GiB);
         return;
     }
-    if (K < 64) {
-        char buf[768];
-        std::snprintf(buf, sizeof(buf),
-            "Fail-closed: --moe-cache-slots %s gives K=%d slots per layer; the cache needs K >= 64 so a decode step of up to 8 tokens "
-            "(at most 64 distinct experts) always finds a victim. Free VRAM after weights, KV and arena is %.2f GiB; one slot across "
-            "%d layers costs %.1f MiB. Free more VRAM: --no-vision, --no-mtp, a smaller --max-seq, --prefill-chunk 1024 (or 512), "
-            "or --tp 2. See docs/CASCADIA.md.",
-            moe_opt_.slots == 0 ? "auto" : std::to_string(moe_opt_.slots).c_str(), K, free_bytes / (double)GiB, n_layers,
-            bytes_per_expert_all_layers / 1048576.0);
-        throw std::runtime_error(buf);
+    if (const char* w = std::getenv("XE_MOE_WAVE")) {
+        const int v = std::atoi(w);
+        if (v != 16 && v != 32 && v != 64) throw std::runtime_error("XE_MOE_WAVE must be 16, 32 or 64 (got '" + std::string(w) + "')");
+        moe_wave_ = v;
+    }
+    const int F = 2 * moe_wave_;
+    const double n_real = (double)free_bytes / (double)bytes_per_expert_all_layers;
+    std::vector<int> S_cls(groups.size());
+    for (size_t c = 0; c < groups.size(); ++c) {
+        const int Lc = (int)groups[c].size();
+        S_cls[c] = N > 0 ? N * Lc + (global ? 0 : F) : (int)std::floor(n_real * Lc);
+        // A slab is one allocation: S * per_expert must fit the device's maxMemAllocSize (L0, not clinfo).
+        if (l0_.max_alloc_bytes_ > 0) {
+            uint64_t cap = UINT64_MAX;
+            for (const auto& t : plan[groups[c][0]]) cap = std::min<uint64_t>(cap, l0_.max_alloc_bytes_ / t.per_expert);
+            if ((uint64_t)S_cls[c] > cap) {
+                std::fprintf(stderr, "[moe-cache] class %zu: slab limit: %d slots would need a %.2f GiB allocation, device maxMemAllocSize is %.2f GiB; "
+                                     "S capped to %llu\n", c, S_cls[c], (double)S_cls[c] * (double)plan[groups[c][0]][0].per_expert / (double)GiB,
+                             l0_.max_alloc_bytes_ / (double)GiB, (unsigned long long)cap);
+                S_cls[c] = (int)cap;
+            }
+        }
+        try {
+            MoeResidency probe(Lc, E, S_cls[c], moe_wave_, global);   // validates the minimum for this policy
+        } catch (const std::invalid_argument& ex) {
+            char buf[1024];
+            std::snprintf(buf, sizeof(buf),
+                "Fail-closed: --moe-cache-slots %s gives S=%d slots for %d layers (%.1f per layer) under --moe-cache-policy %s: %s. "
+                "Free VRAM after weights, KV and arena is %.2f GiB; one slot across %d layers costs %.1f MiB. "
+                "Free more VRAM: --no-vision, --no-mtp, a smaller --max-seq, --prefill-chunk 1024 (or 512), or --tp 2. "
+                "See docs/CASCADIA.md.",
+                moe_opt_.slots == 0 ? "auto" : std::to_string(moe_opt_.slots).c_str(), S_cls[c], Lc, (double)S_cls[c] / Lc,
+                global ? "global" : "per-layer", ex.what(), free_bytes / (double)GiB, n_layers, bytes_per_expert_all_layers / 1048576.0);
+            throw std::runtime_error(buf);
+        }
     }
     const uint64_t mem_avail = mem_available_bytes();
     if (mem_avail < pinned_store_bytes + 4 * GiB) {
@@ -2938,41 +2983,22 @@ void Qwen4Engine::init_moe_cache() {
         throw std::runtime_error(buf);
     }
 
-    // 4. Pinned host mirror (tensors kept separate: each is one contiguous expert-major array) + K-slot device buffers.
-    //    One residency class per layer: its planner owns the layer's K slots (per-layer policy, no float).
-    if (const char* w = std::getenv("XE_MOE_WAVE")) {
-        const int v = std::atoi(w);
-        if (v != 16 && v != 32 && v != 64) throw std::runtime_error("XE_MOE_WAVE must be 16, 32 or 64 (got '" + std::string(w) + "')");
-        moe_wave_ = v;
-    }
-    moe_classes_.resize(n_layers);
+    // 4. Pinned host mirror (tensors kept separate: each is one contiguous expert-major array), then the class slabs.
+    moe_host_.assign(n_layers, {});
+    moe_tensors_.assign(n_layers, {});
     for (int l = 0; l < n_layers; ++l) {
-        auto& mc = moe_classes_[l];
-        layers_[l].moe_cache_idx = l;
-        layers_[l].moe_local = 0;
-        layers_[l].moe_layer = l;
-        mc.layers = {l};
-        mc.S = K;
-        mc.res = std::make_unique<MoeResidency>(1, E, K, moe_wave_, false, 0);
-        mc.host.resize(1);
         for (const auto& t : plan[l]) {
             const auto& tv = st.get(t.name);
             uint8_t* host = static_cast<uint8_t*>(l0_.alloc_host(tv.nbytes, 4096));
             std::memcpy(host, tv.data, tv.nbytes);
-            mc.host[0].push_back(host);
-            MoeCacheTensor ct;
-            ct.per_expert = t.per_expert;
-            ct.dev = l0_.alloc_device(t.per_expert * (size_t)K, 64);
-            *t.dev = ct.dev;
-            mc.tensors.push_back(ct);
+            moe_host_[l].push_back(host);
+            moe_tensors_[l].push_back({t.dev, t.per_expert});
             moe_pinned_bytes_ += tv.nbytes;
-            moe_slot_vram_bytes_ += t.per_expert * (size_t)K;
         }
         if (l > 0) st.drop_pages();
-        layers_[l].exp_gate_up.E = K;
-        layers_[l].exp_down.E = K;
     }
-    moe_slots_ = K;
+    moe_global_ = global;
+    moe_build_classes(groups, S_cls, global);
     use_graph_replay_ = false; // slot ids depend on this step's router output: every step runs on the immediate list
     if (!l0_.init_copy_engine()) {
         std::fprintf(stderr, "[moe-cache] no copy-only engine on this device: expert uploads run on the compute list (no overlap)\n");
@@ -2988,14 +3014,189 @@ void Qwen4Engine::init_moe_cache() {
     h_moe_tiles_ = static_cast<int*>(l0_.alloc_host((size_t)max_tiles * 3 * sizeof(int), 64));
     h_moe_nt_    = static_cast<int*>(l0_.alloc_host(64 * sizeof(int), 64));
 
+    // 6. Slabs above 4 GiB - 64 KiB are new for these AOT kernel modules (built without
+    //    -cl-intel-greater-than-4GB-buffer-required). Prove the top of every such slab reads the same as the bottom
+    //    through the real decode / verify / prefill kernels; otherwise regroup the layers so each slab fits below 4 GiB.
+    constexpr uint64_t kSlabLimit = (4ULL << 30) - (64ULL << 10);
+    auto slab_bytes = [&](const MoeClass& mc) {
+        uint64_t m = 0;
+        for (const auto& t : mc.tensors) m = std::max<uint64_t>(m, (uint64_t)mc.S * t.per_expert);
+        return m;
+    };
+    bool any_big = false;
+    for (const auto& mc : moe_classes_) any_big = any_big || slab_bytes(mc) > kSlabLimit;
+    const bool force_groups = std::getenv("XE_MOE_FORCE_LAYER_GROUPS") != nullptr;
+    if (any_big || force_groups) {
+        std::string why;
+        const bool ok = !force_groups && moe_canary(why);
+        if (ok) {
+            std::fprintf(stderr, "[moe-cache] >4 GiB canary passed: %s\n", why.c_str());
+        } else {
+            std::fprintf(stderr, "[moe-cache] >4 GiB canary %s: regrouping layers so every slab is <= 4 GiB - 64 KiB\n",
+                         force_groups ? "skipped (XE_MOE_FORCE_LAYER_GROUPS)" : ("failed (" + why + ")").c_str());
+            std::vector<std::vector<int>> g2;
+            std::vector<int> s2;
+            for (const auto& mc : moe_classes_) {
+                const uint64_t big = slab_bytes(mc);
+                const int G = (int)std::max<uint64_t>(1, (big + kSlabLimit - 1) / kSlabLimit);
+                const int Lc = (int)mc.layers.size();
+                if (G > Lc) throw std::runtime_error("Fail-closed: a class of " + std::to_string(Lc) + " layers cannot be split into " + std::to_string(G) + " slab groups");
+                for (int g = 0; g < G; ++g) {
+                    const int a = Lc * g / G, b = Lc * (g + 1) / G;
+                    g2.emplace_back(mc.layers.begin() + a, mc.layers.begin() + b);
+                    int sg = mc.S / G;
+                    uint64_t pe = 0;
+                    for (const auto& t : mc.tensors) pe = std::max<uint64_t>(pe, t.per_expert);
+                    sg = (int)std::min<uint64_t>((uint64_t)sg, kSlabLimit / pe);
+                    s2.push_back(sg);
+                }
+            }
+            for (size_t c = 0; c < g2.size(); ++c) {
+                try { MoeResidency probe((int)g2[c].size(), E, s2[c], moe_wave_, global); }
+                catch (const std::invalid_argument& ex) {
+                    throw std::runtime_error(std::string("Fail-closed: layer-group fallback slab too small: ") + ex.what());
+                }
+            }
+            moe_build_classes(g2, s2, global);
+        }
+        moe_stats_ = MoeStats{};
+        moe_clock_ = moe_clock_cur_ = 0;
+    }
+
     // The checkpoint mapping is no longer needed: the pinned mirror holds every routed expert.
     moe_owned_store_.reset();
     moe_store_ = nullptr;
     std::fprintf(stderr,
-        "[moe-cache] K=%d of %d slots/layer x %d layers: VRAM %.2f GiB (free before %.2f GiB), pinned host %.2f GiB, %s copy engine; "
-        "device total %.2f GiB of %.2f GiB\n",
-        K, E, n_layers, moe_slot_vram_bytes_ / (double)GiB, free_bytes / (double)GiB, moe_pinned_bytes_ / (double)GiB,
-        l0_.has_copy_engine() ? "BCS" : "no", l0_.alloc_device_bytes_ / (double)GiB, total / (double)GiB);
+        "[moe-cache] K=%d of %d slots/layer x %d layers (policy %s, S=%d slots in %zu class%s, wave %d, float %d): VRAM %.2f GiB (free before %.2f GiB), "
+        "pinned host %.2f GiB, %s copy engine; device total %.2f GiB of %.2f GiB\n",
+        moe_slots_ / n_layers, E, n_layers, global ? "global" : "per-layer", moe_slots_, moe_classes_.size(), moe_classes_.size() == 1 ? "" : "es",
+        moe_wave_, moe_classes_[0].res->float_slots(), moe_slot_vram_bytes_ / (double)GiB, free_bytes / (double)GiB,
+        moe_pinned_bytes_ / (double)GiB, l0_.has_copy_engine() ? "BCS" : "no", l0_.alloc_device_bytes_ / (double)GiB, total / (double)GiB);
+}
+
+// (Re)build the residency classes: one slab per tensor kind and one planner per group of layers. Any previous slabs are
+// returned first, so the >4 GiB fallback can rebuild with smaller groups.
+void Qwen4Engine::moe_build_classes(const std::vector<std::vector<int>>& groups, const std::vector<int>& slots, bool global) {
+    const int E = cfg_.num_experts;
+    for (auto& mc : moe_classes_) {
+        for (auto& ct : mc.tensors) l0_.free_device(ct.dev, (size_t)mc.S * ct.per_expert);
+    }
+    moe_classes_.clear();
+    moe_slot_vram_bytes_ = 0;
+    moe_slots_ = 0;
+    moe_classes_.resize(groups.size());
+    for (size_t c = 0; c < groups.size(); ++c) {
+        auto& mc = moe_classes_[c];
+        mc.layers = groups[c];
+        mc.S = slots[c];
+        const auto& ref0 = moe_tensors_[mc.layers[0]];
+        for (const auto& r : ref0) {
+            MoeCacheTensor ct;
+            ct.per_expert = r.per_expert;
+            ct.dev = l0_.alloc_device((size_t)mc.S * r.per_expert, 64);
+            mc.tensors.push_back(ct);
+            moe_slot_vram_bytes_ += (uint64_t)mc.S * r.per_expert;
+        }
+        for (size_t i = 0; i < mc.layers.size(); ++i) {
+            const int l = mc.layers[i];
+            for (size_t t = 0; t < mc.tensors.size(); ++t) *moe_tensors_[l][t].dev = mc.tensors[t].dev;
+            layers_[l].exp_gate_up.E = mc.S;
+            layers_[l].exp_down.E = mc.S;
+            layers_[l].moe_cache_idx = (int)c;
+            layers_[l].moe_local = (int)i;
+            layers_[l].moe_layer = l;
+        }
+        mc.res = std::make_unique<MoeResidency>((int)mc.layers.size(), E, mc.S, moe_wave_, global);
+        moe_slots_ += mc.S;
+    }
+}
+
+// Init canary for slabs above 4 GiB - 64 KiB. Per class, the real routed path (router -> shared expert -> routed
+// kernels, decode M=1, verify M=8, prefill tile64 M=16 and tile128 M=256) runs twice on one fixed BF16 input: once with
+// expert e read from slot e (bottom of the slab), once from slot S-E+e (top of the slab). Slot contents are identical,
+// so the outputs must be bit-identical. A mismatch means addressing above 4 GiB is broken for these kernel modules.
+bool Qwen4Engine::moe_canary(std::string& why) {
+    const int E = cfg_.num_experts;
+    const int H = cfg_.hidden_size;
+    constexpr uint64_t kSlabLimit = (4ULL << 30) - (64ULL << 10);
+    std::vector<int> Ms = {1, 8, 16};
+    if (max_batch_ >= 256) Ms.push_back(256);
+    const int Mmax = Ms.back();
+    std::vector<uint16_t> hx((size_t)Mmax * H);
+    uint32_t r = 12345u;
+    for (auto& v : hx) {   // deterministic BF16 in [-0.5, 0.5)
+        r = r * 1664525u + 1013904223u;
+        const float f = ((int)(r >> 8) / 16777216.0f - 0.5f);
+        uint32_t bits; std::memcpy(&bits, &f, 4);
+        v = (uint16_t)(bits >> 16);
+    }
+    void* d_x = l0_.alloc_device(hx.size() * 2, 64);
+    void* d_o = l0_.alloc_device(hx.size() * 2, 64);
+    l0_.h2d(d_x, hx.data(), hx.size() * 2);
+    l0_.sync();
+    bool ok = true;
+    char note[256];
+    int tested = 0;
+    for (size_t c = 0; c < moe_classes_.size() && ok; ++c) {
+        auto& mc = moe_classes_[c];
+        uint64_t big = 0;
+        for (const auto& t : mc.tensors) big = std::max<uint64_t>(big, (uint64_t)mc.S * t.per_expert);
+        if (big <= kSlabLimit) continue;
+        if (mc.S < 2 * E) { why = "class " + std::to_string(c) + " has fewer than 2*E slots"; return false; }
+        const int rep = mc.layers[0];
+        const Q4LayerWeights& lw = layers_[rep];
+        const int bases[2] = {0, mc.S - E};
+        // Load all E experts of the representative layer into both windows.
+        for (int w = 0; w < 2; ++w) {
+            for (size_t t = 0; t < mc.tensors.size(); ++t) {
+                const auto& ct = mc.tensors[t];
+                for (int e = 0; e < E; ++e) {
+                    l0_.h2d(static_cast<uint8_t*>(ct.dev) + (size_t)(bases[w] + e) * ct.per_expert,
+                            moe_host_[rep][t] + (size_t)e * ct.per_expert, ct.per_expert);
+                }
+            }
+        }
+        l0_.sync();
+        for (int M : Ms) {
+            std::vector<uint8_t> res[2];
+            for (int w = 0; w < 2 && ok; ++w) {
+                moe_canary_base_ = bases[w];
+                try {
+                    launch_moe(lw, d_x, d_o, M);
+                    l0_.sync();
+                    res[w].resize((size_t)M * H * 2);
+                    l0_.d2h(res[w].data(), d_o, res[w].size());
+                    l0_.sync();
+                } catch (const std::exception& ex) {
+                    moe_canary_base_ = -1;
+                    why = std::string("class ") + std::to_string(c) + " M=" + std::to_string(M) + " window " + std::to_string(w) + " raised: " + ex.what();
+                    ok = false;
+                }
+            }
+            moe_canary_base_ = -1;
+            if (!ok) break;
+            bool nonzero = false;
+            for (uint8_t b : res[0]) { if (b) { nonzero = true; break; } }
+            if (!nonzero) { why = "class " + std::to_string(c) + " M=" + std::to_string(M) + " produced an all-zero output (vacuous canary)"; ok = false; break; }
+            if (res[0] != res[1]) {
+                size_t first = 0;
+                while (first < res[0].size() && res[0][first] == res[1][first]) ++first;
+                why = "class " + std::to_string(c) + " M=" + std::to_string(M) + ": slot window [" + std::to_string(bases[1]) + "," + std::to_string(mc.S) +
+                      ") differs from [0," + std::to_string(E) + ") at byte " + std::to_string(first);
+                ok = false;
+                break;
+            }
+            ++tested;
+        }
+    }
+    moe_canary_base_ = -1;
+    l0_.free_device(d_x, hx.size() * 2);
+    l0_.free_device(d_o, hx.size() * 2);
+    if (ok) {
+        std::snprintf(note, sizeof(note), "%d class/M checks bit-identical between slot windows at the bottom and the top of the slab", tested);
+        why = note;
+    }
+    return ok;
 }
 
 // Layer 0 opens a forward call: every layer of the call stamps with the same clock, then the clock advances by M.
@@ -3005,7 +3206,7 @@ void Qwen4Engine::moe_cache_begin_forward(const Q4LayerWeights& lw, int M) {
     moe_clock_ += (uint64_t)M;
 }
 
-void Qwen4Engine::moe_cache_issue_loads(MoeClass& mc, const std::vector<MoeLoad>& loads, bool via_bcs) {
+void Qwen4Engine::moe_cache_issue_loads(MoeClass& mc, const std::vector<MoeLoad>& loads, bool via_bcs, bool prefill) {
     if (loads.empty()) return;
     const int E = cfg_.num_experts;
     size_t n_copies = loads.size() * mc.tensors.size(), done = 0;
@@ -3014,11 +3215,12 @@ void Qwen4Engine::moe_cache_issue_loads(MoeClass& mc, const std::vector<MoeLoad>
         for (size_t t = 0; t < mc.tensors.size(); ++t) {
             const auto& ct = mc.tensors[t];
             void* dst = static_cast<uint8_t*>(ct.dev) + (size_t)ld.slot * ct.per_expert;
-            const void* src = mc.host[local][t] + (size_t)e * ct.per_expert;
+            const void* src = moe_host_[mc.layers[local]][t] + (size_t)e * ct.per_expert;
             ++done;
             if (via_bcs) l0_.h2d_bcs_async(dst, src, ct.per_expert, done == n_copies);
             else l0_.h2d(dst, src, ct.per_expert);
             moe_stats_.bytes_h2d += ct.per_expert;
+            if (prefill) moe_stats_.bytes_h2d_pre += ct.per_expert;
         }
     }
 }
@@ -3041,7 +3243,16 @@ void Qwen4Engine::moe_cache_route(const Q4LayerWeights& lw, int M) {
     l0_.sync(); // drains the step so far: the ids are only valid after the router ran
     const auto t1 = clk::now();
 
-    const MoeDecodePlan plan = mc.res->route_decode(lw.moe_local, h_topk_ids_, P, cfg_.top_k, moe_clock_cur_);
+    MoeDecodePlan plan;
+    if (moe_canary_base_ >= 0) {   // >4 GiB canary: every expert e is already in slot base + e
+        plan.n_pairs = P;
+        for (int p = 0; p < P; ++p) {
+            if (h_topk_ids_[p] < 0 || h_topk_ids_[p] >= cfg_.num_experts) throw std::runtime_error("Fail-closed: router produced expert id outside [0, E)");
+            plan.slot_ids[p] = moe_canary_base_ + h_topk_ids_[p];
+        }
+    } else {
+        plan = mc.res->route_decode(lw.moe_local, h_topk_ids_, P, cfg_.top_k, moe_clock_cur_);
+    }
     moe_stats_.hits += (uint64_t)(plan.n_distinct - (int)plan.loads.size());
     moe_stats_.misses += plan.loads.size();
     for (int p = 0; p < P; ++p) h_slot_ids_[p] = plan.slot_ids[p];
@@ -3084,7 +3295,18 @@ void Qwen4Engine::moe_cache_prefill(const Q4LayerWeights& lw, void* x, int M, in
         if (e < 0 || e >= E) throw std::runtime_error("Fail-closed: router produced expert id " + std::to_string(e) + " outside [0, " + std::to_string(E) + ")");
         ++cnt[e];
     }
-    const MoePrefillPlan plan = mc.res->plan_prefill(lw.moe_local, h_topk_ids_, P, top_k, moe_clock_cur_);
+    MoePrefillPlan plan;
+    if (moe_canary_base_ >= 0) {   // >4 GiB canary: one wave, every routed expert e is already in slot base + e
+        plan.waves.resize(1);
+        for (int e = 0; e < E; ++e) {
+            if (cnt[e] == 0) continue;
+            plan.waves[0].experts.push_back(e);
+            plan.waves[0].slots.push_back(moe_canary_base_ + e);
+        }
+        plan.n_hits = (int)plan.waves[0].experts.size();
+    } else {
+        plan = mc.res->plan_prefill(lw.moe_local, h_topk_ids_, P, top_k, moe_clock_cur_);
+    }
     moe_stats_.pre_hits += (uint64_t)plan.n_hits;
     moe_stats_.pre_misses += (uint64_t)plan.n_misses;
     ++moe_stats_.pre_chunks;
@@ -3130,7 +3352,7 @@ void Qwen4Engine::moe_cache_prefill(const Q4LayerWeights& lw, void* x, int M, in
     for (size_t w = 0; w < moe_waves_.size(); ++w) {
         const auto& wv = moe_waves_[w];
         moe_stats_.pre_waves++;
-        moe_cache_issue_loads(mc, wv.loads, false);
+        moe_cache_issue_loads(mc, wv.loads, false, true);
         const int rows = wv.rows1 - wv.rows0;
         const int nt = wv.tiles1 - wv.tiles0;
         if (rows == 0 || nt == 0) continue;

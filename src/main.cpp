@@ -3182,15 +3182,18 @@ static void print_usage() {
         "           [--kernels <dir>] [--device 0] [--max-seq 32768] [--kv-dtype bf16|bf16-shared|int8-shared]\n"
         "           [--dflash2 <drafter_dir> [--dflash2-lmhead <c_int4.safetensors>] [--draft-k 1..7]]\n"
         "           [--dflash [qwen4_drafter_dir] [--dflash-k 1..7] [--dflash-vocab-map <ids.i32>]] (alias --dflash-model; Qwen4 MoE only)\n"
-        "           [--dspark 1..7] [--suffix-draft 1..7] [--prefill-chunk 64|128] [--bf16-hc] [--bf16-head] [--no-mtp] [--vram-cap <GiB>] [--moe-cache-slots <N|auto|off>] [--prefix-cache-mb N] [--no-prefix-cache] [--no-update-check]\n           [--reasoning-effort off|low|high|xhigh] [--no-think]\n"
+        "           [--dspark 1..7] [--suffix-draft 1..7] [--prefill-chunk 64|128] [--bf16-hc] [--bf16-head] [--no-mtp] [--vram-cap <GiB>] [--moe-cache-slots <N|auto|off>] [--moe-cache-policy global|per-layer] [--prefix-cache-mb N] [--no-prefix-cache] [--no-update-check]\n           [--reasoning-effort off|low|high|xhigh] [--no-think]\n"
         "           [--chat <text> [--system <text>] | --prompt <text> | --prompt-ids <csv> | --prompt-file <path>]\n"
         "           [--max-tokens 128] [--greedy | --temp T --top-p P --top-k K --seed S]\n"
         "           [--min-p P] [--presence-penalty P] [--frequency-penalty P] [--repetition-penalty P]\n"
         "           [--cors-origin <origin>] [--force-spirv] [--stop-on-eos] [--version]\n\n"
         "  --sse-keep-alive-interval N   Idle streaming heartbeat in seconds (default: 30, 0 disables)\n"
-        "  --moe-cache-slots N|auto|off  Qwen4 MoE: keep N (64..255) routed experts per layer on the GPU and the rest in pinned host RAM\n"
-        "                                (LRU, bit-exact). auto sizes N from free VRAM and keeps all 256 resident when they fit. Single card,\n"
-        "                                XeBit4.3 / XeBit4.9 only. Env: XE_MOE_CACHE_SLOTS. Default off.\n\n"
+        "  --moe-cache-slots N|auto|off  Qwen4 MoE: keep N routed experts per layer-equivalent (S = N * layers slots, shared by all layers)\n"
+        "                                on the GPU and the full set in pinned host RAM (LRU, bit-exact). auto spends the free VRAM and keeps\n"
+        "                                all 256 resident when they fit. N: 5..256 (global) or 64..256 (per-layer). Single card,\n"
+        "                                XeBit4.3 / XeBit4.9 only. Env: XE_MOE_CACHE_SLOTS. Default off.\n"
+        "  --moe-cache-policy global|per-layer   global (default): decode evicts the least recently used expert of ANY layer;\n"
+        "                                per-layer: every layer keeps its own N slots. Prefill is per-layer in both. Env: XE_MOE_CACHE_POLICY.\n\n"
         "Supported models (fail-closed DNR-014):\n"
         "  - Qwen3.5 / Qwen3.8 Hybrid (XeBit4, XeBit3.6m, XeBit3) + optional --dflash2\n"
         "  - Inkling-2-Mini (native NVFP4 / MXFP8) + built-in --dspark 1..7\n"
@@ -3270,6 +3273,7 @@ static int run_main(int argc, char** original_argv) {
     int bench_depth = 0;
     int prefill_chunk = 0;
     std::string moe_cache_arg; // --moe-cache-slots <N|auto|off>; XE_MOE_CACHE_SLOTS when the flag is absent
+    std::string moe_policy_arg; // --moe-cache-policy <global|per-layer>; XE_MOE_CACHE_POLICY when the flag is absent
     bool serve_mode = false;
     bool repl_mode = false;
     bool no_graph = false;
@@ -3380,6 +3384,7 @@ static int run_main(int argc, char** original_argv) {
         else if (a == "--bench-depth") bench_depth = parse_int(a, next_val(a, i));
         else if (a == "--prefill-chunk") prefill_chunk = parse_int(a, next_val(a, i));
         else if (a == "--moe-cache-slots") moe_cache_arg = next_val(a, i);
+        else if (a == "--moe-cache-policy") moe_policy_arg = next_val(a, i);
         else if (a == "--kv-dtype") kv_dtype_str = next_val(a, i);
         else if (a == "--prompt-ids") prompt_csv = next_val(a, i);
         else if (a == "--prompt-file") prompt_file = next_val(a, i);
@@ -3485,14 +3490,22 @@ static int run_main(int argc, char** original_argv) {
         if (moe_cache_arg.empty()) {
             if (const char* env = std::getenv("XE_MOE_CACHE_SLOTS")) moe_cache_arg = env;
         }
+        if (moe_policy_arg.empty()) {
+            if (const char* env = std::getenv("XE_MOE_CACHE_POLICY")) moe_policy_arg = env;
+        }
+        if (moe_policy_arg.empty() || moe_policy_arg == "global") moe_cache.global = true;
+        else if (moe_policy_arg == "per-layer") moe_cache.global = false;
+        else throw std::runtime_error("--moe-cache-policy must be global or per-layer (got '" + moe_policy_arg + "')");
         if (moe_cache_arg == "auto") {
             moe_cache.enabled = true;
         } else if (!moe_cache_arg.empty() && moe_cache_arg != "off" && moe_cache_arg != "0") {
             size_t idx = 0;
             int n = 0;
             try { n = std::stoi(moe_cache_arg, &idx); } catch (...) { idx = 0; }
-            if (idx != moe_cache_arg.size() || n < 64 || n > 256) {
-                throw std::runtime_error("--moe-cache-slots must be auto, off, or an integer in 64..256 (got '" + moe_cache_arg + "')");
+            const int n_min = moe_cache.global ? 5 : 64;   // global pool: S = N * layers >= 192; per-layer: a 64-expert decode step needs 64 slots per layer
+            if (idx != moe_cache_arg.size() || n < n_min || n > 256) {
+                throw std::runtime_error("--moe-cache-slots must be auto, off, or an integer in " + std::to_string(n_min) + "..256 for --moe-cache-policy " +
+                                         (moe_cache.global ? "global" : "per-layer") + " (got '" + moe_cache_arg + "')");
             }
             moe_cache.enabled = true;
             moe_cache.slots = n;

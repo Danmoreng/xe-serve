@@ -491,6 +491,17 @@ void* L0Runtime::alloc_device_impl(size_t bytes, size_t align, bool uncompressed
     return ptr;
 }
 
+void L0Runtime::free_device(void* ptr, size_t bytes) {
+    if (ptr == nullptr) return;
+    if (bytes == 0) bytes = 64;
+    auto it = std::find(device_allocs_.begin(), device_allocs_.end(), ptr);
+    if (it == device_allocs_.end()) throw std::runtime_error("free_device: pointer was not allocated by alloc_device*");
+    sync(); // nothing queued may still read the allocation
+    ze_check(zeMemFree(context_, ptr), "zeMemFree");
+    device_allocs_.erase(it);
+    alloc_device_bytes_ = alloc_device_bytes_ >= bytes ? alloc_device_bytes_ - bytes : 0;
+}
+
 void* L0Runtime::alloc_host(size_t bytes, size_t align) {
     if (bytes == 0) bytes = 64;
     ze_host_mem_alloc_desc_t hdesc{}; hdesc.stype = ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC;

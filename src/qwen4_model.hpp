@@ -119,7 +119,8 @@ inline bool q4_is_vnni_row_i8(const Q4Linear& l) { return l.bits == 8 && l.group
 // routed expert resident, exactly as before. enabled with slots == 0 means "auto".
 struct MoeCacheOptions {
     bool enabled = false;
-    int  slots = 0;               // per-layer slots K (64..256); 0 = size from free VRAM
+    bool global = true;           // --moe-cache-policy global (default) | per-layer
+    int  slots = 0;               // slots per layer-equivalent N (S = N * layers; global 5..256, per-layer 64..256); 0 = size from free VRAM
     uint64_t reserve_bytes = 0;   // VRAM auto-sizing leaves free for allocations made after the engine (Vision, DFlash drafter)
 };
 
@@ -632,11 +633,11 @@ public:
     // host RAM, and the immediate command list serves every step (graph replay is off: the slot ids depend
     // on this step's router output).
     // One residency class = layers whose routed experts share one shape, one slab per tensor kind and one planner.
-    // Slot ids are class-wide. Commit 1 layout: one class per layer (L = 1, S = K, per-layer policy, no float).
+    // Slot ids are class-wide. Classes are built from the per-layer expert shape signature; the global policy pools every layer of a class.
     struct MoeCacheTensor { void* dev = nullptr; size_t per_expert = 0; };   // slab: S * per_expert bytes
+    struct MoeTensorRef { void** dev = nullptr; size_t per_expert = 0; };   // the Q4MoE pointer a slab is bound to
     struct MoeClass {
         std::vector<MoeCacheTensor> tensors;                // one entry per non-null Q4MoE tensor (gate_up, then down)
-        std::vector<std::vector<uint8_t*>> host;            // [class-local layer][tensor]: pinned expert-major mirror
         std::unique_ptr<MoeResidency> res;
         std::vector<int> layers;                            // model layer index of each class-local layer
         int S = 0;
@@ -646,13 +647,16 @@ public:
         uint64_t hits = 0, misses = 0;           // unique (layer, step, expert) lookups
         uint64_t dec_steps = 0, dec_tokens = 0;  // decode / verify steps (M <= max_decode_batch_) seen by layer 0
         uint64_t pre_hits = 0, pre_misses = 0, pre_waves = 0, pre_chunks = 0;
-        uint64_t bytes_h2d = 0;
+        uint64_t bytes_h2d = 0, bytes_h2d_pre = 0; // all copies / the prefill share
         double   stage_ms = 0.0;                 // host time in LRU planning + copy issue (+ prefill copy stalls)
         double   route_ms = 0.0;                 // host time in the router D2H + sync (includes draining the step so far)
     };
     // MoE cache state (moe_slots_ == 0: every expert resident)
     MoeCacheOptions moe_opt_;
     std::vector<MoeClass> moe_classes_;
+    std::vector<std::vector<uint8_t*>> moe_host_;        // [model layer][tensor]: pinned expert-major mirror
+    std::vector<std::vector<MoeTensorRef>> moe_tensors_; // [model layer][tensor]
+    int moe_canary_base_ = -1;            // >= 0 only inside the >4 GiB canary: expert e is read from slot base + e
     int moe_wave_ = 32;                   // prefill wave size W (XE_MOE_WAVE 16|32|64)
     std::unique_ptr<SafetensorsStore> moe_owned_store_;
     const SafetensorsStore* moe_store_ = nullptr;
@@ -676,7 +680,8 @@ public:
     Qwen4Engine(const Qwen4Engine&) = delete;
     Qwen4Engine& operator=(const Qwen4Engine&) = delete;
 
-    int moe_slots_ = 0;
+    int moe_slots_ = 0;                   // total slots over all classes (0: every expert resident)
+    bool moe_global_ = true;
     MoeStats moe_stats_;
     std::string moe_cache_summary() const;
 
@@ -788,7 +793,9 @@ private:
     void moe_cache_route(const Q4LayerWeights& lw, int M);
     void moe_cache_wait_loads();
     void moe_cache_begin_forward(const Q4LayerWeights& lw, int M);
-    void moe_cache_issue_loads(MoeClass& mc, const std::vector<MoeLoad>& loads, bool via_bcs);
+    void moe_cache_issue_loads(MoeClass& mc, const std::vector<MoeLoad>& loads, bool via_bcs, bool prefill = false);
+    void moe_build_classes(const std::vector<std::vector<int>>& groups, const std::vector<int>& slots, bool global);
+    bool moe_canary(std::string& why);
     void moe_cache_prefill(const Q4LayerWeights& lw, void* x, int M, int I, bool use_t128);
     // launch_linear's XeBit4 decode path, which reads x FWHT-128-rotated (from x_prerot or its own rotation).
     bool linear_takes_prerot(const Q4Linear& lin, int M) const {

@@ -102,6 +102,7 @@ public:
     void* alloc_device(size_t bytes, size_t align = 64);
     void* alloc_device_peer(size_t bytes, size_t align = 64); // peer-written: UNCOMPRESSED unless XE_UNCOMPRESSED=none
     void* alloc_host(size_t bytes, size_t align = 64);
+    void free_device(void* ptr, size_t bytes);   // returns a device allocation (and its bytes in alloc_device_bytes_) made by alloc_device*
 
     // Dedicated copy engine (BCS, a copy-only queue group): an immediate list that runs host->device
     // copies beside the compute list. init_copy_engine() returns false when the device has no copy-only
