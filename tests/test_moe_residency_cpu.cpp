@@ -129,6 +129,14 @@ static std::vector<int32_t> to_i32(const int16_t* a, int n) { return std::vector
 // ---------------------------------------------------------------------------------------------------------------
 // Synthetic sections
 // ---------------------------------------------------------------------------------------------------------------
+static void test_cache_bits() {
+    for (int g : {0, 2, 3, 4, 5, 8, 16}) for (int d : {0, 2, 3, 4, 5, 8, 16}) {
+        const bool want = (g == 3 && d == 3) || (g == 3 && d == 4) || (g == 4 && d == 4);
+        CHECK(moe_cache_bits_supported(g, d) == want, "moe_cache_bits_supported(%d, %d) = %d, want %d", g, d, (int)moe_cache_bits_supported(g, d), (int)want);
+    }
+    std::printf("cache bit pairs: ok\n");
+}
+
 static void test_fail_closed() {
     auto throws = [](auto&& f) { try { f(); } catch (const std::exception&) { return true; } return false; };
     CHECK(throws([] { MoeResidency(40, 256, 100, 32, true); }), "S below float + pins must throw");
@@ -484,6 +492,7 @@ static void test_trace_prefill_chunks(const Traces& tr) {
 }
 
 int main() {
+    test_cache_bits();
     std::printf("== fail-closed\n");
     test_fail_closed();
     test_reset();

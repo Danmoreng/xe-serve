@@ -270,7 +270,7 @@ static Q4MoE q4_moe_meta(const SafetensorsStore& st, const std::string& prefix, 
 static Q4MoE peek_q4_moe_for_cache(const SafetensorsStore& st, const std::string& prefix, int E, int K, int N) {
     if (st.has(prefix + ".i8_weight")) {
         throw std::runtime_error("Fail-closed: --moe-cache-slots does not support INT8 routed experts (" + prefix +
-                                 ".i8_weight); verified formats are XeBit4.3 (3b/4b) and XeBit4.9 (4b/4b)");
+                                 ".i8_weight); verified formats are XeBit3 (3b/3b), XeBit4.3 (3b/4b) and XeBit4.9 (4b/4b)");
     }
     return q4_moe_meta(st, prefix, E, K, N);
 }
@@ -3226,7 +3226,9 @@ void Qwen4Engine::init_moe_cache() {
     const int n_layers = local_layers();   // this stage's layers; per-layer arrays below are indexed locally (0 = layer_begin_)
     const int L0 = layer_begin_;
 
-    // 1. Fail-closed census. Verified formats: XeBit4.3 (3-bit gate_up, 4-bit down) and XeBit4.9 (4-bit / 4-bit).
+    // 1. Fail-closed census. Verified formats (gate_up bits / down bits): XeBit3 (3/3), XeBit4.3 (3/4), XeBit4.9 (4/4).
+    // Every tensor is moved as opaque per-expert byte ranges (q_pack, u_pack, d_row, bias_corr; sizes read from the checkpoint
+    // headers), so the 3-bit layout (q_pack [E, 3K/32, N], u_pack [E, K/64, N]) needs no format-specific copy code.
     // top_k: the decode planner holds P = M * top_k <= MoeDecodePlan::kMaxPairs (64) pairs, so the engine caps max_decode_batch_
     // at 64 / top_k when the cache is on (6 rows for top_k = 10). Larger steps take the prefill planner. The routed decode and
     // prefill kernels, the router and the group tables take top_k at launch (top_k <= 16).
@@ -3234,10 +3236,10 @@ void Qwen4Engine::init_moe_cache() {
     for (int l = 0; l < n_layers; ++l) {
         const auto& lw = layers_[L0 + l];
         const int I = lw.sh_down.K;
-        const bool ok_bits = (lw.exp_gate_up.bits == 3 || lw.exp_gate_up.bits == 4) && lw.exp_down.bits == 4;
+        const bool ok_bits = moe_cache_bits_supported(lw.exp_gate_up.bits, lw.exp_down.bits);
         if (!ok_bits || lw.exp_gate_up.E != E || lw.exp_down.E != E || lw.exp_gate_up.K != H || lw.exp_gate_up.N != 2 * I ||
             (I & 127) != 0 || I > 2048) {   // qwen4_moe_silu_actq8_had128: one 128-block per sub-group, I/8 threads, I <= 2048
-            throw std::runtime_error("Fail-closed: --moe-cache-slots supports XeBit4.3 (3b/4b) and XeBit4.9 (4b/4b) routed experts only; layer " +
+            throw std::runtime_error("Fail-closed: --moe-cache-slots supports XeBit3 (3b/3b), XeBit4.3 (3b/4b) and XeBit4.9 (4b/4b) routed experts only; layer " +
                                      std::to_string(L0 + l) + " has gate_up bits=" + std::to_string(lw.exp_gate_up.bits) +
                                      " down bits=" + std::to_string(lw.exp_down.bits));
         }

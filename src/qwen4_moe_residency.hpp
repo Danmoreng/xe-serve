@@ -555,4 +555,11 @@ private:
     MoeResidencyStats stats_;
 };
 
+// Routed-expert bit widths --moe-cache-slots has been verified on (gate_up bits, down bits): XeBit3 (3,3), XeBit4.3 (3,4),
+// XeBit4.9 (4,4). The cache moves per-expert byte ranges without looking at the layout, so the limit is the set of kernel
+// pairs checked against the resident path, not a copy-code constraint. (4,3) has no checkpoint and no parity run.
+inline bool moe_cache_bits_supported(int gate_up_bits, int down_bits) {
+    return (gate_up_bits == 3 && (down_bits == 3 || down_bits == 4)) || (gate_up_bits == 4 && down_bits == 4);
+}
+
 } // namespace xe2

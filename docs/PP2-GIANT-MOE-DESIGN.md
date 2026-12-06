@@ -159,3 +159,29 @@ Parity, tokens and logits (full-vocabulary logit dump compared byte for byte), a
 Decode speed, **measured**, n=6 interleaved (pp1, pp2, pp1, ...), warm, 40-token prompt, 127 decode steps: pp1 116.1-117.4 tok/s, pp2 116.8-118.0 tok/s. PP gives capacity, not speed: the stages run one after the other, so the step time is the one-card time plus the hop. An earlier sweep showed three pp2 runs at 36-53 tok/s while a 4-core Python job ran on the host. Six interleaved reruns did not reproduce it, with a Python job still using 120-300 percent CPU in five of them (load average about 4.4, against about 9 during the slow runs). Cause **unexplained**; load is a guess, not a finding. The slow runs are not in the range above.
 
 Not covered by this evidence: P3 (two windows), prefill speed gains (3000-token prefill 4936-6033 tok/s on pp2 against 2694-6822 on pp1, spread dominated by a cold n-gram page cache), and any Flash-Next shape.
+
+## 10. Measured: MoE cache on XeBit3 (3-bit gate_up, 3-bit down)
+
+`--moe-cache-slots` used to refuse any checkpoint whose routed `down_proj` is not 4-bit, which excluded `Qwen3.8-Flash-Next-XeBit3`. The guard is now the pair set (3,3), (3,4), (4,4). Nothing else in the cache path is bit-specific: slabs, host mirror, the tier-3 reader and `moe_cache_upload_slot` move `nbytes / E` bytes per tensor, taken from the safetensors headers. The Flash-Next tensors have the shapes the loader already derives `bits = 3` from: `q_pack` I32 `[512, 3K/32, N]`, `u_pack` U16 `[512, K/64, N]`, `d_row` F32 `[512, N]` (checked against the headers of the partial checkpoint on the test host).
+
+Test checkpoint, **not a quality model**. No Qwen4-35B-A3B XeBit3 exists on the test host (only XeBit4.3 and XeBit4.9). The test checkpoint is Qwen4-35B-A3B-XeBit4.3 with every routed `down_proj` replaced by a 3-bit-shaped tensor: `q_pack` and `u_pack` bytes copied from the same layer's real 3-bit `gate_up_proj`, the real `d_row` kept. It exercises the 3-bit down kernels and the cache; its outputs are not meaningful text (greedy decode collapses to one token).
+
+Setup, **measured**: GPU 0 (`ZE_AFFINITY_MASK=0`), `--max-seq 8192`, 200-token prompt for the sampled runs and 3000 tokens for the greedy runs, same binary. Reference = no cache flag (stock resident path). Logit files are the full-vocabulary last-step dump.
+
+| Run | Logits SHA-256 (first 16) | Tokens |
+|---|---|---|
+| Sampled (temp 1.0, top-k 0, seed 7, 150 tokens), resident | 25a52610a617e073 | reference |
+| `--moe-cache-slots 64`, full pinned mirror | 25a52610a617e073 | identical |
+| `--moe-cache-slots 64 --moe-host-gb 4` (tier 3, O_DIRECT) | 25a52610a617e073 | identical |
+| `--moe-cache-slots 16` | 25a52610a617e073 | identical |
+| `--pp 2` resident | 25a52610a617e073 | identical |
+| `--pp 2 --moe-cache-slots 64` | 25a52610a617e073 | identical |
+| `--pp 2 --moe-cache-slots 64 --moe-host-gb 4` | 25a52610a617e073 | identical |
+| Greedy, 3000-token prompt, 48 tokens: resident, cache 64, cache 64 + 4 GB host, cache 32 | 6731fd81b00e1b36 for all four | identical |
+| Greedy, 64-token prompt, 64 tokens: resident, cache 64, cache 64 + 4 GB host | 713df6c8b2142429 for all three | identical |
+| HTTP, `--max-concurrent 2`, 8 requests incl. 2 concurrent (batched decode), prefix cache: resident, cache 64, cache 64 + 4 GB host | n/a | content and usage identical in every request |
+
+The sampled run draws from the whole vocabulary at temperature 1.0, so a wrong expert, slot or byte would change tokens within a few steps. The HTTP texts are near-empty (model collapse), so that row is weaker evidence than the sampled one. Cache hit rate in the 64-slot runs was 97-99 percent at decode; tier 3 served 133 and 203 decode reads and 4442 and 2478 prefill reads in the two 4 GB-host runs.
+
+Not covered: a real XeBit3 checkpoint, `top_k = 10` / `I = 640` with the cache (the kernels are tested against the resident path on silicon, the cache with those shapes is not), and the (4,3) pair (rejected).
+
