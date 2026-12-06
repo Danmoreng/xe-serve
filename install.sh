@@ -4,10 +4,13 @@ set -euo pipefail
 # xe-serve installer — zero Python runtime required, zero Docker, zero PyTorch.
 # Checks toolchain + Intel Level Zero + GPU permissions, prepares Xe2 kernels
 # (reusing complete local kernels, building with ocloc+python3, or downloading
-# the SHA-256-verified v0.6.0 kernel pack), builds Release binary, and checks GPUs.
+# the SHA-256-verified v0.7.0 kernel pack), builds Release binary, and checks GPUs.
 
-XE_SERVE_VERSION="v0.6.0"
-KERNELS_SHA256="f84615b84094b174e87df2e8484cf459d35fd82d9ad54dbbd406110696a2686e"
+# Empty until the v0.7.0 kernel pack is built, uploaded and its SHA-256 recorded here. While it is empty the
+# installer refuses to download a pack and tells the user to run kernels/build_all.sh: a v0.6.0 pack is
+# ABI-incompatible with v0.7.0 (Flash-Next QSA, i8-tier and PLE kernels changed).
+XE_SERVE_VERSION="v0.7.0"
+KERNELS_SHA256=""
 INSTALL_BIN=0
 
 for arg in "$@"; do
@@ -65,7 +68,7 @@ for stem in xe2_ops inkling2_ops qwen3_gdn qwen3_dflash2 qwen4_dflash2 qwen4_dfl
     break
   fi
 done
-SRC_SHA="v0.6.0-abi2:$(cat kernels/*.cl kernels/build_all.sh | sha256sum | awk '{print $1}')"
+SRC_SHA="v0.7.0-abi1:$(cat kernels/*.cl kernels/build_all.sh | sha256sum | awk '{print $1}')"
 if [ "$need_kernels" -eq 0 ]; then
   stamp_src="$(cat kernels/.src_sha256 2>/dev/null || true)"
   if [ "$stamp_src" != "$SRC_SHA" ]; then
@@ -75,7 +78,7 @@ fi
 
 download_kernels() {
   if [ -z "$KERNELS_SHA256" ]; then
-    echo "Error: No prebuilt ${XE_SERVE_VERSION} kernel pack is published/pinned yet, and older v0.5.0 kernel packs are ABI-incompatible with ${XE_SERVE_VERSION}." >&2
+    echo "Error: No prebuilt ${XE_SERVE_VERSION} kernel pack is published/pinned yet, and older kernel packs are ABI-incompatible with ${XE_SERVE_VERSION}." >&2
     echo "Install intel-ocloc (and python3) and rebuild kernels locally via:" >&2
     echo "  bash kernels/build_all.sh" >&2
     exit 1
