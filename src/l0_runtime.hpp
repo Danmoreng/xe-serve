@@ -49,6 +49,7 @@ public:
     uint32_t ip_version_ = 0;
     std::string arch_tag_; // "bmg_g21" (B50/B60/B580), "bmg_g31" (B65/B70), or "" (SPIR-V JIT)
     bool force_spirv_ = false;
+    bool dma_fault_poisoned_ = false;
     mutable bool spirv_notified_ = false;
     uint64_t total_vram_bytes_ = 0;
     bool vram_capped_ = false;

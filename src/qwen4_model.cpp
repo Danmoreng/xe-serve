@@ -2202,6 +2202,7 @@ std::shared_ptr<Q4PrefixEntry> Qwen4Engine::capture_prefix_prefix(const std::vec
 }
 
 void Qwen4Engine::gather_host_inputs(const int* tok_ids, int pos0, int M, bool commit_hist) {
+    check_not_poisoned();
     l0_.wait_submission(stage_seq_); // a deferred commit graph still reads h_pos_stage_
     // Ensure token_history_ holds [0 .. pos0 + M - 1]
     if ((int)token_history_.size() < pos0 + M) token_history_.resize((size_t)(pos0 + M), cfg_.eos_token_id);
@@ -3704,6 +3705,7 @@ void Qwen4Engine::moe_cache_rollback_on_error() noexcept {
     try { if (l0_.has_copy_engine()) l0_.sync_bcs(); } catch (...) { drain_failed = true; }
     if (drain_failed) {
         fatal_dma_fault_ = true;
+        l0_.dma_fault_poisoned_ = true;
         if (moe_tier_) (void)moe_tier_.release();
         moe_loads_pending_ = false;
         return;
@@ -3751,9 +3753,12 @@ void Qwen4Engine::recover_step_on_error(bool sync_replay_queue) noexcept {
             } catch (...) { fatal_dma_fault_ = true; }
         }
     }
-    if (fatal_dma_fault_ && logits_d2h_stage_) {
-        (void)logits_d2h_stage_.release();
-        logits_d2h_stage_cap_ = 0;
+    if (fatal_dma_fault_) {
+        l0_.dma_fault_poisoned_ = true;
+        if (logits_d2h_stage_) {
+            (void)logits_d2h_stage_.release();
+            logits_d2h_stage_cap_ = 0;
+        }
     }
     imm_dirty_ = false;
     topk_ready_ = false;
@@ -5690,6 +5695,8 @@ void Qwen4Engine::enqueue_tp_allreduce(void* buf, int M) {
 }
 
 void Qwen4Engine::copy_host_stage_from(const Qwen4Engine& src, int M) {
+    check_not_poisoned();
+    src.check_not_poisoned();
     l0_.wait_submission(stage_seq_); // a deferred commit graph still reads h_pos_stage_
     std::memcpy(h_pos_stage_, src.h_pos_stage_, (size_t)M * sizeof(int));
     std::memcpy(h_emb_stage_, src.h_emb_stage_, (size_t)M * cfg_.hidden_size * 2);
@@ -5749,13 +5756,7 @@ void Qwen4Engine::prepare_forward_batch_cl(int M, int bucket, bool compute_lm_he
     enqueue_step_body(M, bucket, compute_lm_head, is_verify, /*compute_topk=*/true);
     imm_dirty_ = true;
     } catch (...) {
-        if (transient_cl_) {
-            try { l0_.sync_queue(); } catch (...) {}
-            try { l0_.destroy_recorded(transient_cl_); } catch (...) {}
-            transient_cl_ = nullptr;
-        }
-        pending_cl_ = nullptr;
-        recover_step_on_error(last_used_recorded_);
+        recover_step_on_error(last_used_recorded_ || transient_cl_ != nullptr);
         throw;
     }
 }
@@ -5768,13 +5769,7 @@ void Qwen4Engine::submit_prepared_forward_cl() {
         pending_cl_ = nullptr;
     }
     } catch (...) {
-        if (transient_cl_) {
-            try { l0_.sync_queue(); } catch (...) {}
-            try { l0_.destroy_recorded(transient_cl_); } catch (...) {}
-            transient_cl_ = nullptr;
-        }
-        pending_cl_ = nullptr;
-        recover_step_on_error(last_used_recorded_);
+        recover_step_on_error(last_used_recorded_ || transient_cl_ != nullptr);
         throw;
     }
 }
@@ -6058,6 +6053,8 @@ void Qwen4TPGroup::forward_batch(const int* tok_ids, const int* positions, int M
                                  compute_topk);
         return;
     }
+    // Fail-closed across ALL ranks before writing any shared host staging buffer.
+    for (int r = 0; r < tp_size_; ++r) ranks_[r]->check_not_poisoned();
     // tp_size_ > 1 ignores compute_topk: the argmax below comes from the per-rank top-64 lists.
     // 1. Gather host PLE + embeddings ONCE on Rank 0, copy tiny staging buffer to Ranks 1..N-1!
     ranks_[0]->gather_host_inputs(tok_ids, positions[0], M, /*commit_hist=*/!is_verify);
@@ -6325,6 +6322,7 @@ void Qwen4Engine::reset_slot(int slot_id) {
 
 void Qwen4Engine::gather_multi_slot_host_inputs(const int* slot_ids, const int* tok_ids,
                                                 const int* positions, int M) {
+    check_not_poisoned();
     l0_.wait_submission(stage_seq_); // a deferred commit graph still reads h_pos_stage_
     const int H = cfg_.hidden_size;
     // Sync active_slot_'s token_history back before reading across slots
@@ -6709,6 +6707,7 @@ void Qwen4TPGroup::forward_slots_batch(const int* slot_ids, const int* tok_ids, 
         ranks_[0]->forward_slots_batch(slot_ids, tok_ids, positions, M, out_next_tokens, compute_topk);
         return;
     }
+    for (int r = 0; r < tp_size_; ++r) ranks_[r]->check_not_poisoned();
     try {
         ranks_[0]->gather_multi_slot_host_inputs(slot_ids, tok_ids, positions, M);
         for (int r = 1; r < tp_size_; ++r) ranks_[r]->copy_host_stage_from(*ranks_[0], M);
