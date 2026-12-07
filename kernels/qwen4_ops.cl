@@ -7877,7 +7877,11 @@ kernel void qwen4_qsa_xmx_prefill_v2_i8(
         float s_r = ((_qsa_am >> (R)) & 1u) ? sc.s##R : -1e30f; \
         float rmx = sub_group_reduce_max(s_r); \
         float nm  = fmax(m_max.s##R, rmx); \
-        float al  = (nm > m_max.s##R && m_max.s##R > -1e29f) ? native_exp2((m_max.s##R - nm) * LOG2E) : 1.0f; \
+        float al  = 1.0f; \
+        if (nm > m_max.s##R && m_max.s##R > -1e29f) { \
+            al = native_exp2((m_max.s##R - nm) * LOG2E); \
+            _any_resc = 1; \
+        } \
         float pv  = (((_qsa_am >> (R)) & 1u) && (nm > -1e29f)) ? native_exp2((s_r - nm) * LOG2E) : 0.0f; \
         l_sum.s##R = fma(l_sum.s##R, al, sub_group_reduce_add(pv)); \
         m_max.s##R = nm; \
@@ -7891,7 +7895,7 @@ kernel void qwen4_qsa_xmx_prefill_v2_i8(
     #define V2_PV_BLK(OB, DB) { \
         int dc = d_off + (DB) * 16 + lane; \
         int8 b_v = vload8(0, (local const int*)&v_slm_t[dc][0]); \
-        OB = intel_sub_group_bf16_bf16_matrix_mad_k16(p_bf, b_v, OB * alpha); \
+        OB = intel_sub_group_bf16_bf16_matrix_mad_k16(p_bf, b_v, OB); \
     }
     #define V2_XMX_TILE_16(ALLOW_MASK_8B) { \
         float8 sc = (float8)(0.0f); \
@@ -7912,8 +7916,13 @@ kernel void qwen4_qsa_xmx_prefill_v2_i8(
         uint _qsa_am = (ALLOW_MASK_8B); \
         float8 alpha; \
         short8 p_bf; \
+        int _any_resc = 0; \
         V2_SOFTMAX_ROW(0); V2_SOFTMAX_ROW(1); V2_SOFTMAX_ROW(2); V2_SOFTMAX_ROW(3); \
         V2_SOFTMAX_ROW(4); V2_SOFTMAX_ROW(5); V2_SOFTMAX_ROW(6); V2_SOFTMAX_ROW(7); \
+        if (_any_resc) { \
+            o0 *= alpha; o1 *= alpha; o2 *= alpha; o3 *= alpha; \
+            o4 *= alpha; o5 *= alpha; o6 *= alpha; o7 *= alpha; \
+        } \
         V2_PV_BLK(o0, 0); V2_PV_BLK(o1, 1); V2_PV_BLK(o2, 2); V2_PV_BLK(o3, 3); \
         V2_PV_BLK(o4, 4); V2_PV_BLK(o5, 5); V2_PV_BLK(o6, 6); V2_PV_BLK(o7, 7); \
     }
