@@ -158,7 +158,11 @@ struct Q4LiveSlotState {
 //                      8192 * 2^j rung (no forced split).
 //   tail checkpoint    a request whose prompt does not end on a natural boundary: the last natural
 //                      boundary >= 64 tokens before the end, so the next turn resumes from a boundary
-//                      a cold run also has. Applies with and without a system boundary.
+//                      a cold run also has. Applies with and without a system boundary. A boundary that
+//                      falls inside an image is not usable (q4_image_prefix_boundary); the prefill then
+//                      stops at the latest image-safe natural boundary in that same window
+//                      (q4_vision_chunk_tokens). A prompt whose image covers every such boundary stores
+//                      no tail: cutting the image, or stopping off the 64-row grid, is not bit-exact.
 //   end checkpoint     a prompt that ends on a natural boundary is served by its own end-of-prompt
 //                      snapshot (taken by the system path, or by Q4PrefillCheckpoint without a system
 //                      boundary), so it needs no tail.
@@ -210,19 +214,62 @@ struct Tier2CheckpointPlan {
         return system_len == 0 || (can_save && q4_natural_boundary(len, system_len));
     }
 
+    // True when a non-last chunk ending at `len` is a snapshot point. Does not advance the ladder.
+    bool would_checkpoint(int len, int chunk_cap) const {
+        if (!can_save || len <= 0 || len >= n_prompt) return false;
+        if (split_at > 0 && len == split_at) return true;
+        if (next_ladder > 0 && len >= next_ladder) return true;
+        return tail_on && len < n_prompt - kTailMargin && (n_prompt - kTailMargin - len) < chunk_cap;
+    }
+
     // Snapshot length to take now that the non-last chunk ending at `len` has run (MTP / drafter
     // feed included), or 0. `chunk_cap` is the cap the next chunk would run under.
     int checkpoint_len(int len, int chunk_cap) {
-        if (!can_save || len <= 0 || len >= n_prompt) return 0;
-        if (split_at > 0 && len == split_at) return len;
-        if (len >= next_ladder) {
+        if (!would_checkpoint(len, chunk_cap)) return 0;
+        // The system split returns before the ladder advances; a rung at the same length still does.
+        if (next_ladder > 0 && len >= next_ladder && !(split_at > 0 && len == split_at)) {
             while (next_ladder <= len) next_ladder *= 2;
-            return len;
         }
-        if (tail_on && len < n_prompt - kTailMargin && (n_prompt - kTailMargin - len) < chunk_cap) return len;
-        return 0;
+        return len;
     }
 };
+
+// Shorten a prefill chunk so its end is an image-safe snapshot boundary.
+//
+// Text prompts (no image keys) are unchanged. A 64-row-aligned stop matches an unsplit cold run: the
+// GDN grid is relative to the launch, and every launch still starts on that grid. The chunk is pulled
+// back only when its natural end cannot be snapshotted (it cuts an image, or it is the prompt end, so
+// the tail window would be swallowed) and an earlier boundary in this chunk is one the plan would keep.
+// `snapshot_fits` empty means "a capture of any of these lengths would be stored".
+inline int q4_vision_chunk_tokens(int pos, int max_len, int chunk_cap,
+                                  std::span<const Qwen4ImageKey> images, bool with_mtp,
+                                  const Tier2CheckpointPlan& plan,
+                                  const std::function<bool(int)>& snapshot_fits = {}) {
+    if (images.empty() || max_len <= 0 || !plan.can_save) return max_len;
+    const int natural_end = pos + max_len;
+    const bool end_safe = natural_end > 0 && natural_end <= plan.n_prompt &&
+                          q4_image_prefix_boundary(images, natural_end, with_mtp);
+    // A non-final chunk that already ends outside every image keeps the caller's size.
+    if (end_safe && natural_end < plan.n_prompt) return max_len;
+    // The final chunk, and every image is already fully behind `pos`: the previous chunk stored
+    // that prefix. Stopping again would only split trailing text, which a text prompt does not do.
+    const bool images_complete = q4_image_prefix_boundary(images, pos, with_mtp) &&
+                                 q4_prefix_images(images, pos).size() == images.size();
+    if (natural_end == plan.n_prompt && pos > 0 && images_complete) return max_len;
+
+    int best = 0;
+    int L = natural_end & ~63; // largest multiple of 64 that is <= natural_end
+    if (L >= natural_end) L -= 64;
+    for (; L > pos; L -= 64) {
+        if (!q4_natural_boundary(L, plan.system_len)) continue;
+        if (!q4_image_prefix_boundary(images, L, with_mtp)) continue;
+        if (snapshot_fits && !snapshot_fits(L)) continue;
+        if (!plan.would_checkpoint(L, chunk_cap)) continue;
+        best = L;
+        break;
+    }
+    return best > pos ? (best - pos) : max_len;
+}
 
 // May a request whose prefill runs with system split `req_split` (0: none) restore a state of
 // `entry_len` tokens captured under `entry_split` and still be bit-exact against its own cold run?

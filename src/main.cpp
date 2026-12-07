@@ -2002,6 +2002,14 @@ private:
                 int ch = (j->tier2.system_len > 0)
                     ? j->tier2.clamp_chunk_end(j->prefill_pos, std::min(eff_chunk, n_prompt - j->prefill_pos))
                     : checkpoint.chunk_size(j->prefill_pos, eff_chunk);
+                if (prefix_cache_ && prefix_cache_->enabled()) {
+                    ch = xe2::q4_vision_chunk_tokens(
+                        j->prefill_pos, ch, eff_chunk, j->vision.keys, j->mtp_ready, j->tier2,
+                        [&](int len) {
+                            return prefix_cache_->len_possible(len, j->mtp_ready, false) &&
+                                   engine_.prefix_snapshot_bytes(len, j->mtp_ready) <= prefix_cache_->max_bytes();
+                        });
+                }
                 bool is_last = (j->prefill_pos + ch == n_prompt);
                 for (int k = 0; k < ch; ++k) pos_buf[k] = j->prefill_pos + k;
                 int out_tok = 0;
@@ -2452,9 +2460,10 @@ static int run_qwen4_session(EngineT& engine,
                 break;
             }
         }
-        const int chunk = (plan.system_len > 0)
+        int chunk = (plan.system_len > 0)
             ? plan.clamp_chunk_end(pos, std::min(prefill_chunk, n_prompt - pos))
             : checkpoint.chunk_size(pos, prefill_chunk);
+        if (pc_on) chunk = xe2::q4_vision_chunk_tokens(pos, chunk, prefill_chunk, image_keys, use_mtp, plan, snapshot_fits);
         bool is_last = (pos + chunk == n_prompt);
         for (int i = 0; i < chunk; ++i) positions_buf[i] = pos + i;
         int out_tok = 0;
@@ -2937,9 +2946,10 @@ static int run_qwen4_dflash2_session(EngineT& engine,
     };
     while (pos < n_prompt) {
         if (prefill_aborted(io, pos, n_prompt, t_pre0, cached_tokens)) return 0;
-        const int chunk = (plan.system_len > 0)
+        int chunk = (plan.system_len > 0)
             ? plan.clamp_chunk_end(pos, std::min(prefill_chunk, n_prompt - pos))
             : checkpoint.chunk_size(pos, prefill_chunk);
+        if (pc_on) chunk = xe2::q4_vision_chunk_tokens(pos, chunk, prefill_chunk, image_keys, false, plan, snapshot_fits);
         const bool is_last = (pos + chunk == n_prompt);
         for (int i = 0; i < chunk; ++i) positions_buf[i] = pos + i;
         int out_tok = 0;

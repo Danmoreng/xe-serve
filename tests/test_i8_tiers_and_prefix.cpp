@@ -27,6 +27,11 @@ using xe2::Q4PrefixEntry;
 using xe2::Tier2CheckpointPlan;
 using xe2::q4_natural_boundary;
 using xe2::q4_split_compatible;
+using xe2::q4_vision_chunk_tokens;
+using xe2::q4_image_prefix_boundary;
+using xe2::q4_prefix_images;
+using xe2::q4_match_prefix_images;
+using xe2::Qwen4ImageKey;
 
 static int g_pass = 0, g_fail = 0, g_section = 0;
 
@@ -1020,6 +1025,236 @@ static void test_multimodal_cache() {
     CHECK(live.images.empty());
 }
 
+// The fields Tier2CheckpointPlan::make sets once the host budget is non-zero. make() itself returns
+// an empty plan when MemAvailable is under 8 GiB (every explicit budget is clamped to 0), so the
+// chunk decision is checked against this plan directly.
+static Tier2CheckpointPlan funded_plan(int n, int cached, int system_prefix) {
+    Tier2CheckpointPlan p;
+    p.n_prompt = n;
+    if (system_prefix >= Tier2CheckpointPlan::kMinSystemPrefix && system_prefix < n) {
+        const int aligned = system_prefix & ~63;
+        if (aligned >= Tier2CheckpointPlan::kMinSystemPrefix) {
+            p.system_len = aligned;
+            if (cached < aligned) p.split_at = aligned;
+        }
+    }
+    p.can_save = q4_natural_boundary(cached, p.system_len);
+    p.tail_on = p.can_save && (n > p.system_len + Tier2CheckpointPlan::kTailMargin) &&
+                !q4_natural_boundary(n, p.system_len);
+    p.next_ladder = p.can_save ? Tier2CheckpointPlan::kLadderBase : 0;
+    return p;
+}
+
+static Qwen4ImageKey image_key(const char* bytes, int pos, int ntok) {
+    Qwen4ImageKey k;
+    k.digest = xe2::sha256_bytes(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(bytes), 3));
+    k.prompt_pos = pos;
+    k.num_tokens = ntok;
+    k.grid_h = 4;
+    k.grid_w = 4;
+    return k;
+}
+
+// End-of-prompt snapshot length from Q4PrefillCheckpoint, assuming should_save is true.
+static int end_snapshot_len(int n, std::span<const Qwen4ImageKey> images) {
+    int pos = 0;
+    if (q4_natural_boundary(n, 0)) pos = n;
+    else if (n <= Tier2CheckpointPlan::kTailMargin) pos = n >= 33 ? n - 1 : n;
+    if (pos > 0 && q4_image_prefix_boundary(images, pos, false)) return pos;
+    return 0;
+}
+
+// Lengths a funded cache would store for one prefill, using the same chunk rule as the sessions.
+static std::vector<int> prefill_snapshots(const std::vector<int32_t>& prompt,
+                                          std::span<const Qwen4ImageKey> images, int cap,
+                                          int system_prefix, bool mtp) {
+    Tier2CheckpointPlan plan = funded_plan((int)prompt.size(), 0, system_prefix);
+    std::vector<int> stored;
+    const int n = plan.n_prompt;
+    int pos = 0;
+    while (pos < n) {
+        int ch = plan.system_len > 0 ? plan.clamp_chunk_end(pos, std::min(cap, n - pos))
+                                     : std::min(cap, n - pos);
+        // Short prompts still force the end checkpoint one token early. No image list changes that
+        // unless the forced position itself cuts an image (then Q4PrefillCheckpoint stores nothing
+        // and chunk_size stays natural).
+        if (plan.system_len == 0) {
+            const int end_at = end_snapshot_len(n, images);
+            if (end_at > pos && end_at < n && n <= Tier2CheckpointPlan::kTailMargin) ch = std::min(ch, end_at - pos);
+        }
+        ch = q4_vision_chunk_tokens(pos, ch, cap, images, mtp, plan);
+        const bool last = (pos + ch == n);
+        if (!last) {
+            const int take = plan.checkpoint_len(pos + ch, cap);
+            if (take > 0 && q4_image_prefix_boundary(images, take, mtp)) stored.push_back(take);
+        }
+        pos += ch;
+    }
+    const int end_at = (plan.system_len == 0) ? end_snapshot_len(n, images) : 0;
+    if (end_at > 0 && end_at < n) stored.push_back(end_at);
+    if (plan.system_len > 0 && plan.keep_end_entry(n) && q4_image_prefix_boundary(images, n, mtp)) stored.push_back(n);
+    return stored;
+}
+
+// find_best's accept rule for one stored prefix of `prompt` (same tokens, image keys may differ).
+static int restore_len(const std::vector<int>& stored, const std::vector<int32_t>& base,
+                       std::span<const Qwen4ImageKey> stored_images, const std::vector<int32_t>& prompt,
+                       std::span<const Qwen4ImageKey> requested, bool mtp) {
+    int best = 0;
+    for (int len : stored) {
+        if (len <= 0 || len >= (int)prompt.size() || len > (int)base.size() || len <= best) continue;
+        if (std::memcmp(base.data(), prompt.data(), (size_t)len * sizeof(int32_t)) != 0) continue;
+        const auto prefix = q4_prefix_images(stored_images, len);
+        if (q4_match_prefix_images(prefix, requested, len, mtp)) best = len;
+    }
+    return best;
+}
+
+static void test_vision_cache_engagement() {
+    // Text chunking is untouched: an empty image list never pulls a chunk back.
+    {
+        Tier2CheckpointPlan once = funded_plan(3400, 0, 0);
+        std::vector<int> ends;
+        for (int pos = 0; pos < 3400;) {
+            int ch = std::min(2048, 3400 - pos);
+            ch = q4_vision_chunk_tokens(pos, ch, 2048, {}, false, once);
+            ends.push_back(pos + ch);
+            pos += ch;
+        }
+        CHECK((ends == ends_of(simulate(funded_plan(3400, 0, 0), 2048, 0))));
+    }
+
+    // Qwen vision tokens for a factor-32 grid: (side/32)^2. The probe's question is a short tail,
+    // so the image covers every 64-row boundary strictly inside the prompt. Nothing is stored, and
+    // an identical resend is not a strict prefix of the live slot (that slot holds prompt + generation).
+    struct ProbeShape { const char* name; int side_tokens; };
+    const ProbeShape probes[] = {{"576", 18 * 18}, {"1024", 32 * 32}, {"1536", 48 * 48}, {"2048", 64 * 64}};
+    for (const auto& shape : probes) {
+        const int header = 24;   // chat template before <|image_pad|>
+        const int trailer = 20;  // vision_end + question + generation prompt
+        const int image_at = header;
+        const int n = header + shape.side_tokens + trailer;
+        std::vector<int32_t> prompt = seq(11, n);
+        const Qwen4ImageKey red = image_key("red", image_at, shape.side_tokens);
+        const Qwen4ImageKey blue = image_key("blu", image_at, shape.side_tokens);
+        const std::vector<Qwen4ImageKey> keys{red};
+        const auto stored = prefill_snapshots(prompt, keys, 2048, 0, false);
+        CHECK(stored.empty());
+        CHECK(restore_len(stored, prompt, keys, prompt, keys, false) == 0);
+        CHECK(restore_len(stored, prompt, keys, prompt, std::vector<Qwen4ImageKey>{blue}, false) == 0);
+        // Live slot after generation is longer than the resend, so it misses. A true extension hits,
+        // and only for the same image bytes.
+        xe2::Q4LiveSlotState live;
+        live.tokens = prompt;
+        live.tokens.push_back(99);
+        live.images = keys;
+        live.valid = true;
+        CHECK(live.match_strict_prefix(prompt, false, false, keys) == 0);
+        std::vector<int32_t> extended = live.tokens;
+        extended.push_back(100);
+        CHECK(live.match_strict_prefix(extended, false, false, keys) == (int)live.tokens.size());
+        CHECK(live.match_strict_prefix(extended, false, false, std::vector<Qwen4ImageKey>{blue}) == 0);
+        (void)shape.name;
+    }
+
+    // A short system prompt is not a Tier-2 boundary (minimum 256). Same miss as the probe.
+    {
+        const int n = 24 + 324 + 20;
+        std::vector<int32_t> prompt = seq(11, n);
+        const std::vector<Qwen4ImageKey> keys{image_key("red", 24, 324)};
+        const auto stored = prefill_snapshots(prompt, keys, 2048, 100, false);
+        CHECK(stored.empty());
+        CHECK(xe2::q4_request_split(prompt, 100) == 0);
+        CHECK(restore_len(stored, prompt, keys, prompt, keys, false) == 0);
+    }
+
+    // A system block of at least 256 tokens snapshots before the image. The follow-up restores it.
+    {
+        const int n = 400;
+        std::vector<int32_t> prompt = seq(11, n);
+        const std::vector<Qwen4ImageKey> keys{image_key("red", 300, 40)};
+        const auto stored = prefill_snapshots(prompt, keys, 2048, 300, false);
+        CHECK((stored == std::vector<int>{256}));
+        CHECK(restore_len(stored, prompt, keys, prompt, keys, false) == 256);
+        const std::vector<Qwen4ImageKey> other{image_key("blu", 300, 40)};
+        // The system snapshot contains no image, so a different picture still restores the system block.
+        CHECK(restore_len(stored, prompt, keys, prompt, other, false) == 256);
+    }
+
+    // Changelog geometry: the image ends before token 2048 and the prompt is longer than 2112, so the
+    // first prefill chunk (2048) is an image-safe tail boundary. An identical resend restores 2048.
+    // A different image with the same token ids does not.
+    {
+        const int n = 2200;
+        std::vector<int32_t> prompt = seq(11, n);
+        const Qwen4ImageKey red = image_key("red", 24, 256);
+        const Qwen4ImageKey blue = image_key("blu", 24, 256);
+        const std::vector<Qwen4ImageKey> keys{red};
+        const auto stored = prefill_snapshots(prompt, keys, 2048, 0, false);
+        CHECK((stored == std::vector<int>{2048}));
+        CHECK(restore_len(stored, prompt, keys, prompt, keys, false) == 2048);
+        CHECK(restore_len(stored, prompt, keys, prompt, std::vector<Qwen4ImageKey>{blue}, false) == 0);
+        std::vector<int32_t> longer = prompt;
+        longer.push_back(5);
+        CHECK(restore_len(stored, prompt, keys, longer, keys, false) == 2048);
+    }
+
+    // One prefill chunk, but the image ends more than 64 tokens before the prompt. The tail boundary
+    // after the image is kept, so an identical resend restores it. A short trailer (the probe) has
+    // no such boundary; this is the same image with a longer question.
+    {
+        const int n = 800;
+        std::vector<int32_t> prompt = seq(11, n);
+        const Qwen4ImageKey red = image_key("red", 24, 256); // [24, 280)
+        const Qwen4ImageKey blue = image_key("blu", 24, 256);
+        const std::vector<Qwen4ImageKey> keys{red};
+        const auto stored = prefill_snapshots(prompt, keys, 2048, 0, false);
+        CHECK((stored == std::vector<int>{704}));
+        CHECK(restore_len(stored, prompt, keys, prompt, keys, false) == 704);
+        CHECK(restore_len(stored, prompt, keys, prompt, std::vector<Qwen4ImageKey>{blue}, false) == 0);
+    }
+
+    // The bug: a 2048-token chunk ends inside the image, and the last chunk would swallow the only
+    // image-safe tail boundary. The chunk stops on that boundary, so a resend restores the image.
+    {
+        const int image_at = 32;
+        const int image_tokens = 3000; // image occupies [32, 3032)
+        const int n = 3400;
+        std::vector<int32_t> prompt = seq(11, n);
+        const Qwen4ImageKey red = image_key("red", image_at, image_tokens);
+        const Qwen4ImageKey blue = image_key("blu", image_at, image_tokens);
+        const std::vector<Qwen4ImageKey> keys{red};
+        CHECK(!q4_image_prefix_boundary(keys, 2048, false));
+        // 3400 - 64 = 3336, so the latest 64-row boundary in the tail window is 3328.
+        CHECK(q4_image_prefix_boundary(keys, 3328, false));
+        const auto stored = prefill_snapshots(prompt, keys, 2048, 0, false);
+        CHECK((stored == std::vector<int>{3328}));
+        CHECK(restore_len(stored, prompt, keys, prompt, keys, false) == 3328);
+        CHECK(restore_len(stored, prompt, keys, prompt, std::vector<Qwen4ImageKey>{blue}, false) == 0);
+        // A question that diverges before the snapshot (right after the image) does not reuse it.
+        std::vector<int32_t> other_question = prompt;
+        other_question[3032] ^= 1;
+        CHECK(restore_len(stored, prompt, keys, other_question, keys, false) == 0);
+        // The same prefix extended past the snapshot does.
+        std::vector<int32_t> follow = prompt;
+        follow.push_back(8);
+        CHECK(restore_len(stored, prompt, keys, follow, keys, false) == 3328);
+    }
+
+    // Short prompt, image finished well before the forced n-1 snapshot: an identical resend hits.
+    // The same length with the image covering that token stores nothing.
+    {
+        std::vector<int32_t> prompt = seq(11, 50);
+        const std::vector<Qwen4ImageKey> early{image_key("red", 3, 4)};
+        const auto stored = prefill_snapshots(prompt, early, 2048, 0, false);
+        CHECK((stored == std::vector<int>{49}));
+        CHECK(restore_len(stored, prompt, early, prompt, early, false) == 49);
+        const std::vector<Qwen4ImageKey> late{image_key("red", 10, 40)}; // [10, 50) covers token 49
+        CHECK(prefill_snapshots(prompt, late, 2048, 0, false).empty());
+        CHECK(restore_len({}, prompt, late, prompt, late, false) == 0);
+    }
+}
+
 int main() {
     SECTION("INT8 tier tags: int8_g128 / int8_had128, VNNI (0,0) and unknown pairs rejected", test_tags);
     SECTION("fail-closed module validation: accept matrix + one reason per contract violation", test_validation);
@@ -1034,6 +1269,7 @@ int main() {
     SECTION("budget: oversized snapshots refused once, never captured again at that length", test_budget);
     SECTION("budget selection: auto 4096 MiB cap, explicit up to 25% MemAvailable, overflow-safe", test_budget_selection);
     SECTION("vision prefix cache keys: image identity, substitutions, and span boundaries", test_multimodal_cache);
+    SECTION("vision prefix engagement: probe shapes miss, image-safe tail hits, distinct images miss", test_vision_cache_engagement);
 
     std::printf("%s: %d checks passed, %d failed\n", g_fail ? "FAILED" : "ALL PASSED", g_pass, g_fail);
     return g_fail ? 1 : 0;
