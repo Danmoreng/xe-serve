@@ -26,9 +26,8 @@ Measured on `1× Arc Pro B70` with those settings:
 | DFlash, sampled `T=0.7` | `104.4` | `XE_G4DF_BATCH_VERIFY=1` | not covered |
 | DFlash, greedy | `125.5` | `XE_G4DF_BATCH_VERIFY=1` | not covered |
 
-- **Parity check:** `--dflash` on vs off, `3/3` prompts × `256` tokens at `K=7`, `4` and `1`, `ndiff = 0`.
+- **Parity check:** `--dflash` on vs off, `3/3` short/medium prompts × `256` tokens at `K=7`, `4` and `1`, plus live sliding-window wrap past `2,048` tokens (`2,119`, `2,738`, and `4,784` prompt tokens at `K=4` and `K=7`), `ndiff = 0`.
 - **Batched verify is opt-in.** It is faster, but it does not run the per-row decode kernels that give bit-exact verify. Leave it unset if you need identical output.
-- **Not yet verified:** DFlash past the `2048`-token sliding-window wrap on a live GPU.
 
 ### Concurrency and metrics
 
@@ -52,7 +51,7 @@ Measured on `1× Arc Pro B70` with those settings:
 ### Low-VRAM and NVMe (Arc Pro B50, Arc B580; Issues #40, #43)
 
 - **PLE row cache uses the whole `--ngram-cache-mb` budget.** At the default `256`: `256 MiB`, up from `144 MiB` (`LM4` table) or `138 MiB` (`INT8` table). Host RAM use rises by up to about `118 MiB`.
-- **NVMe PLE prefill gathers** are deduplicated, read in file-offset order, and rows sharing a 4 KiB page share one read. Output is unchanged (CPU-tested). The speed effect on a real drive has not been measured.
+- **NVMe PLE prefill gathers** are deduplicated, read in file-offset order, and rows sharing a 4 KiB page share one read. Verified bit-exact (`ndiff = 0`) vs `ram`/`mmap-fast` on live B70 (`5,471` tokens: `4,192.0 tok/s` prefill / `105.65 tok/s` decode, `cache=256 MiB / 1,945,152 slots`).
 - **Startup `--moe-host-gb` hint:** if your cap is below the routed-expert size but RAM could hold the full mirror, startup prints the value that removes all NVMe expert reads.
 
 ### Kernels: new pack required
@@ -60,7 +59,7 @@ Measured on `1× Arc Pro B70` with those settings:
 `kernels/xe2_ops.cl` adds `gemma4_dense_post_ffn_bf16` (`35 -> 36` kernels, `0 B` spill on `bmg_g21` and `bmg_g31`). The pack stays at `19` modules and `57` files.
 
 - **From any earlier version, including `v0.7.1`:** refresh kernels with `./install.sh` or `bash kernels/build_all.sh`.
-- **Local build:** needs `intel-ocloc` and `python3`. Without them, `./install.sh` downloads the `v0.8.0` pack once its SHA-256 is pinned in `install.sh`, and stops with an error until then.
+- **Local build:** needs `intel-ocloc` and `python3`. Without them, `./install.sh` downloads the SHA-256-verified `v0.8.0` kernel pack (`xe-serve-kernels-v0.8.0.tar.gz`) automatically.
 - **From `v0.6.0` or earlier:** also read [`AGENT-UPGRADE-v0.7.0.md`](AGENT-UPGRADE-v0.7.0.md).
 
 ---

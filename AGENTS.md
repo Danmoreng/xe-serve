@@ -23,18 +23,33 @@ cmake --build build -j              # incremental C++ rebuild
 ./kernels/build_all.sh              # rebuild all AOT kernel packs + enforce 0-spill gate (needs ocloc)
 ```
 
+## Quick Card Picker (Out-of-the-Box Recommendations)
+
+Use this table whenever recommending a model, context length, or launch command for an Intel Arc Battlemage rig (details & full tables in [`docs/HARDWARE-SETUP-GUIDE.md`](docs/HARDWARE-SETUP-GUIDE.md) and [`docs/QUANTIZATION-TIERS.md`](docs/QUANTIZATION-TIERS.md)):
+
+| If You Own... | Best Default Model | Context Window | Observed / Expected Speed | Ready-to-Run Flags (`xe-serve serve ...`) |
+|---|---|---|---|---|
+| **1× Arc B570** (`10 GB`) | `Gemma-4 12B Dense (XeBit4)` + DFlash *(100% resident, `8.82 GiB`)* or `Qwen4-35B-A3B-XeBit4.3` | `32K` (`64K–128K` Qwen4 w/ `--kv-quant int8`) | `~60–75 tok/s` derived (32 GB RAM) / `~45–60` (16 GB RAM) | `--moe-cache-slots auto --max-seq 32768 --no-vision --no-mtp` |
+| **1× Arc B580** (`12 GB`) | `Qwen4-35B-A3B-XeBit4.3` *(or `Gemma-4 12B Dense` resident)* | **`32K`** BF16 KV · **`128K`** w/ `--kv-quant int8` | **Native (`#43`):** **`68–72 tok/s`** (`0–32K`), **`59.2 tok/s`** @ `119K`, up to **`97.5 tok/s`** w/ DFlash-2 on predictable text | `--moe-cache-slots auto --kv-quant int8 --max-seq 131072 --no-vision --no-mtp` |
+| **1× Arc Pro B50** (`16 GB`, 70W LP) | `Qwen4-35B-A3B-XeBit4.3` *(or `Gemma-4 12B Dense` resident)* | **`64K`** BF16 KV (`128K+` w/ `--kv-quant int8`) | **Native (`#40`):** **`39–44 tok/s`** flat (`1.5K–64K`), **`4,017 tok/s`** eff. prefill on RAG (`84.9%` cache) | `--moe-cache-slots auto --moe-host-gb 14 --max-seq 65536 --no-vision --no-mtp` |
+| **1× Arc Pro B60** (`24 GB`) | `Qwen4-35B-A3B-XeBit4.3` or `XeBit4.9` *(100% resident)* | **`224K`** (`4.3`) / **`112–128K`** (`4.9`) | **Native (`#3`):** **`95–105 tok/s`** plain · **`170 tok/s`** DFlash-2 | `--dflash --dflash-k 7 --max-seq 131072` *(no `--moe-cache-slots` needed)* |
+| **1× Arc Pro B65 / B70** (`32 GB`) | `Qwen4-35B-A3B-XeBit4.9` *(default)* or `XeBit6.1` Ultra | **`384K`** (`4.9`) / **`192–224K`** (`6.1`) | **Native (`#36`/B70):** **`109–117 tok/s`** serial · **`183–247 tok/s`** DFlash-2 (`--max-concurrent 2` supported) | `--dflash --dflash-k 7 --max-seq 393216` |
+| **2× Arc Pro B50 / B60 / B70** (`--tp 2`) | `XeBit4.9` (`2× B50`) · `XeBit6.1` Ultra (`2× B60/B70`) · `XeBit8.6` Max | **`256K`** (`2× B50`) · **`768K`** (`2× B60`) · **`1M + Vision`** (`2× B70`) | **Native (`#3`/B70):** **`126–144 tok/s`** serial · **`220–315 tok/s`** DFlash-2 | `--tp 2 --dflash --dflash-k 7 --max-seq 1048576` |
+| **16 GB Host RAM PC** (any 10–16 GB Arc) | `Qwen4-35B-A3B-XeBit4.3` + `LM4` (`9.54 GiB`) NVMe PLE | `32K` (`64K–128K` w/ `--kv-quant int8`) | Zero-bounce 3-tier `VRAM → RAM → O_DIRECT NVMe` (`ndiff = 0`) | Add `--moe-host-gb 4 --ngram-table .../ngram_lm4_row128.bin` |
+
+> **Display tip (Issue #29):** Keep desktop monitors on the iGPU when possible — running a desktop compositor on the inference Arc card can cut decode throughput nearly in half.
+> **DFlash-2 on 12 GB B580:** Takes `~1.2 GiB` from the MoE cache (`K: 130 → 107`); great for code/edits (`+39–40%`), slower than plain when acceptance drops below `~25%`.
+
 ## Quantization tiers & context defaults
 
 One unified metric computed by `python3 tools/xe_census.py <dir|gguf> --int8-runtime-head`:
 `effective_bpw = 8 * decoder_weight_bytes / decoder_params` (host/NVMe PLE engram and MTP/shadow heads reported separately).
 
-6 final tiers (`docs/QUANTIZATION-TIERS.md`), zero overlap:
-- **Mini (`~2.8 bpw`)** — `1× B50 (16 GB)` (35B MoE; smaller models run Compact/Standard on B50).
-- **Compact (`4.1 bpw`)** — `1× B60 (24 GB)` (`192K` BF16 KV).
-- **Standard (`4.9 bpw`)** — `1× B70 (32 GB)` daily driver (`384K–448K`) / `2× B50` (`320K`).
-- **High (`5.5 bpw`)** — byte-matched to `UD-Q4_K_XL`; `1× B70` (`256K–320K`) / `2× B50` (`256K`).
-- **Ultra (`6.2 bpw`)** — max `1× B70` quality (`192K`) / `2× B60` (`768K`) / `2× B70` (`1M`).
-- **Max (`8.3 bpw`)** — all-INT8 near-lossless (`2× B60` `320K`, `2× B70` `768K–1M`).
+4 shipped `Qwen4-35B-A3B` tiers (`docs/QUANTIZATION-TIERS.md`), zero overlap:
+- **Compact (`XeBit4.3`, `4.29 bpw`, `16.24 GiB` VRAM)** — `1× B570/B580/B50` (`--moe-cache-slots auto`) or `1× B60` (`224K` resident).
+- **Standard (`XeBit4.9`, `4.91 bpw`, `18.74 GiB` VRAM)** — daily driver for `1× B65/B70` (`384K`) / `1× B60` (`112–128K`) / `2× B50` (`256K`).
+- **Ultra (`XeBit6.1`, `6.11 bpw`, `23.66 GiB` VRAM)** — max `1× B70` quality (`192–224K`) / `2× B60` (`768K`) / `2× B70` (`1M + Vision`).
+- **Max (`XeBit8.6`, `8.56 bpw`, `32.22 GiB` VRAM)** — all-W8A16 INT8 near-lossless (`2× B60` `256K`, `2× B70` `896K`).
 
 **Context rule:** Never default recipes or auto-sizers to `128K` or low contexts when GPU VRAM fits more. Default to the largest practical context window up to `max_position_embeddings` (`1,048,576` on Qwen4).
 

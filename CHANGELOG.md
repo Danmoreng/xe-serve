@@ -27,10 +27,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - **Drafter:** [`z-lab/gemma4-12B-it-DFlash`](https://huggingface.co/z-lab/gemma4-12B-it-DFlash) (`0.86 GiB`, 5-layer INT8 VNNI, 6 target hidden-state taps) via `--dflash <dir> --dflash-k 1..7`.
   - **Kernel:** `gemma4_dense_post_ffn_bf16`.
   - **Measured on `1× Arc Pro B70`** (`--max-seq 32768 --kv-dtype bf16-shared`, `7.96 + 0.86 = 8.82 GiB` VRAM):
-    - Greedy output with `--dflash` on and off is identical (`ndiff = 0`): `3/3` prompts × `256` tokens at `K=7`, `4` and `1`, default verify path (`m_invariant=true`).
+    - Greedy output with `--dflash` on and off is identical (`ndiff = 0`): `3/3` short/medium prompts × `256` tokens at `K=7`, `4` and `1`, plus live sliding-window wrap past `2,048` tokens (`2,119`, `2,738`, and `4,784` prompt tokens at `K=4` and `K=7`), default verify path (`m_invariant=true`).
     - Decode on an OpenCL 512-token prompt: `53.9 tok/s` serial, `77.3 tok/s` DFlash `K=4` (default verify path).
     - Opt-in batched verify (`XE_G4DF_BATCH_VERIFY=1`): `104.4 tok/s` sampled (`T=0.7`), `125.5 tok/s` greedy. It runs `m_invariant=false`, so the `ndiff = 0` result above does not cover it.
-  - **Not yet verified:** DFlash past the `2048`-token sliding-window wrap on a live GPU.
 - **Live generation throughput:** `xe_serve_live_generation_tokens_total` counts tokens as the backend produces them, including the first token and terminal EOS. Streaming, stop-string filtering, and a disconnected client do not drop tokens already counted. Tokens counted before a request fails stay in the live counter. `xe_serve_generation_tokens_total` is still updated only when the backend returns request statistics, and `xe_serve_decode_tokens_total` still excludes the prefill token (PR #44, `@Danmoreng`).
 - **Two-slot Qwen4 DFlash-2 (PR #47, `@Danmoreng`):** `--max-concurrent 2` on one GPU shares target verification across two requests. Each request keeps its own draft state, KV, image positions, accepted rows, cache entries, and thinking budget. `timings.spec_batched_steps` appears only when both requests contribute drafts to the same verify pass. `predicted_per_second` still uses `decode_tokens()` (PR #37). The server rejects any other concurrency, `--tp > 1`, `--pp > 1`, and `--loop` with `--dflash`. No kernel change.
 - **`--moe-host-gb` near-mirror hint (Issue #40):** when a value caps tier 2 below the routed-expert size but RAM could hold the full mirror, startup prints the value that removes all tier-3 NVMe reads.
@@ -42,7 +41,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 - **`--ngram-residency nvme` row cache uses the whole `--ngram-cache-mb` budget** (`src/qwen4_ngram.hpp`, Issue #40 reported by `@VisorDTE`): the slot count is no longer rounded down to a power of two. The default `256` now allocates `256 MiB` with 64 B rows (was `144 MiB`), so NVMe-mode host RAM rises by up to `112 MiB`.
-- **NVMe prefill gather reads in file order** (`M > 16`): missing rows are deduplicated, dispatched in file-offset order, and rows that share a 4 KiB page share one `pread`. Output is bit-identical to `ram` and `mmap` residency (CPU-tested). Drive throughput effect not measured yet.
+- **NVMe prefill gather reads in file order** (`M > 16`): missing rows are deduplicated, dispatched in file-offset order, and rows that share a 4 KiB page share one `pread`. Verified bit-exact (`ndiff = 0`) vs `ram`/`mmap-fast` on live B70 (`5,471`-token prompt, `cache=256 MiB / 1,945,152 slots`, `4,192.0 tok/s` prefill / `105.65 tok/s` decode).
 - **Documentation Refresh:** `AGENTS.md` now points at the `v0.7.x` upgrade guides and describes the optional GHCR image instead of claiming no Docker support. `docs/PP2-GIANT-MOE-DESIGN.md` status reflects that `Qwen3.8-Flash-Next` shipped and was measured in `v0.7.0`/`v0.7.1`. `docs/DEEPSEEK-V41-FLASH-ARCHITECTURE.md` section 6 uses dependency-ordered milestones instead of passed release tags.
 
 ### Fixed

@@ -205,10 +205,9 @@ Make the checkpoint with `tools/quantize_gemma4_12b_xebit4.py` (steps in [`AGENT
   --max-seq 32768 --kv-dtype bf16-shared --serve
 ```
 
-- **`[measured B70]`** (OpenCL 512-token prompt): `53.9 tok/s` serial, `77.3 tok/s` DFlash `K=4`; greedy `ndiff = 0` (`3/3` prompts × `256` tokens at `K=7/4/1`).
+- **`[measured B70]`** (OpenCL 512-token prompt): `53.9 tok/s` serial, `77.3 tok/s` DFlash `K=4`; greedy `ndiff = 0` (`3/3` short/medium prompts × `256` tokens at `K=7/4/1`, plus live sliding-window wrap past `2,048` tokens at `2,119`, `2,738`, and `4,784` prompt tokens).
 - **Opt-in `XE_G4DF_BATCH_VERIFY=1`:** `104.4 tok/s` sampled (`T=0.7`), `125.5 tok/s` greedy. Bit-exact parity is not verified on this path.
 - **Needs native test:** B570, B580, Pro B50, Pro B60 and B65. No speed or fit has been measured on them. The B570 has the least headroom, so keep the display off that card (Section 1, item 4).
-- **Not yet verified:** DFlash past the `2048`-token sliding-window wrap on a live GPU.
 
 ---
 

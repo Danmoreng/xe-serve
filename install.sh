@@ -9,8 +9,7 @@ set -euo pipefail
 # Release version and compatible prebuilt kernel pack (57 files across 19 modules, 0 B spill on bmg_g21 and bmg_g31 + SPIR-V).
 XE_SERVE_VERSION="v0.8.0"
 KERNEL_PACK_VERSION="v0.8.0"
-# Pin SHA-256 once xe-serve-kernels-v0.8.0.tar.gz is built & uploaded on release
-KERNELS_SHA256=""
+KERNELS_SHA256="fab5e69a73f725eb7a039cb37e28818496f356c5b293d3f882f38e23350c04e8"
 INSTALL_BIN=0
 
 for arg in "$@"; do
