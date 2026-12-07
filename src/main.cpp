@@ -1997,7 +1997,7 @@ private:
                 if (eos || !keep || length) {
                     // A client may stop in the middle of a verified span. Never reuse its undelivered suffix.
                     if (d < accepted || (!keep && !eos)) live.invalidate();
-                    j.finish_reason = length ? "length" : "stop";
+                    j.finish_reason = !eos && length ? "length" : "stop";
                     finished[i] = true;
                     break;
                 }
@@ -2273,9 +2273,10 @@ private:
                             checkpoint.save(n_prompt, engine_, j->mtp_ready);
                         }
                     }
-                    if (eos || !keep || j->completion_tokens >= j->req.max_tokens || j->cur_pos >= engine_.max_seq_) {
-                        // Running out of context is a length finish, not a natural stop.
-                        j->finish_reason = (j->completion_tokens >= j->req.max_tokens || j->cur_pos >= engine_.max_seq_) ? "length" : "stop";
+                    const bool length = j->completion_tokens >= j->req.max_tokens || j->cur_pos >= engine_.max_seq_;
+                    if (eos || !keep || length) {
+                        // Match single-slot DFlash if its first token is EOS at the limit.
+                        j->finish_reason = length && !(j->dflash && eos) ? "length" : "stop";
                         finish_job(j, free_slots);
                         active.erase(active.begin() + i);
                         break;
@@ -2296,6 +2297,7 @@ private:
                         }
                     }
                     j->prefill_pos = end;
+                    if (!j->dflash) checkpoint.save(end, engine_, j->mtp_ready);
                 }
                 break; // Interleave 1 prefill chunk per decode step so active users get smooth SSE latency!
             }

@@ -12,6 +12,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Dynamic/paged KV pool (RFC #25) and DeepSeek-V4.1-Flash (748B) end-to-end support (`v0.8.0`).
 - LoopCD-Hidden (`--loop-cd-omega`) & looped speculative acceptance calibration (#8).
 
+### Added
+- Share Qwen4 DFlash-2 target verification between two HTTP requests with `--max-concurrent 2` on a single GPU. Each request keeps its own draft and target state.
+
 ---
 
 ## [0.7.1] - 2026-12-07
