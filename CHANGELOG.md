@@ -8,6 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+- Synchronize Qwen4 multi-slot decode on the command list that ran the batch, including the immediate-list fallback after the replay cache fills.
+
 ### Planned
 - Dynamic/paged KV pool (RFC #25) and DeepSeek-V4.1-Flash (748B) end-to-end support (`v0.8.0`).
 - LoopCD-Hidden (`--loop-cd-omega`) & looped speculative acceptance calibration (#8).
