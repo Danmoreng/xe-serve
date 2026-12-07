@@ -3873,6 +3873,8 @@ void Qwen4Engine::init_moe_cache() {
             "via %s I/O (%s), 8 threads; routed experts total %.2f GiB\n",
             moe_tier_->host_slots(), (double)host_slots * slot_bytes / (double)GiB, slot_bytes / 1048576.0, ring_slots,
             moe_io_mode_name(moe_tier_->mode()), moe_tier_->mode_note().c_str(), pinned_store_bytes / (double)GiB);
+        const std::string hint = moe_mirror_hint(pinned_store_bytes, moe_opt_.host_share, host_gb, mem_avail);
+        if (!hint.empty()) std::fprintf(stderr, "%s\n", hint.c_str());
     } else {
         std::fprintf(stderr, "[moe-cache] tiers: full pinned mirror (%.2f GiB), no tier-3 reads\n", pinned_store_bytes / (double)GiB);
     }
@@ -7282,7 +7284,8 @@ Qwen4PPGroup::Qwen4PPGroup(const std::vector<int>& device_indices, bool force_sp
         for (int k = 0; k < pp_size_; ++k) {
             uint64_t eb = 0;
             for (int l = bounds_[k]; l < bounds_[k + 1]; ++l) eb += expert_bytes[(size_t)l];
-            mo[(size_t)k].host_gb = moe_cache.host_gb * (double)eb / (double)exp_total;
+            mo[(size_t)k].host_share = (double)eb / (double)exp_total;
+            mo[(size_t)k].host_gb = moe_cache.host_gb * mo[(size_t)k].host_share;
         }
     }
     // With the routed-expert cache every stage sizes its pinned host mirror from MemAvailable, so the stages load one after

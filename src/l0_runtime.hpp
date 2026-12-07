@@ -28,6 +28,7 @@ struct MoeCacheOptions {
     int  slots = 0;               // slots per layer-equivalent N; 0 = size from free VRAM
     uint64_t reserve_bytes = 0;   // VRAM auto-sizing leaves free for allocations made after the engine
     double host_gb = -1.0;        // --moe-host-gb: pinned host RAM for routed experts, in GiB; < 0 = auto
+    double host_share = 1.0;      // fraction of --moe-host-gb that host_gb is (--pp splits it by routed bytes)
 };
 
 class L0Runtime {

@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -32,6 +33,21 @@ namespace xe2 {
 
 constexpr size_t kMoeIoAlign = 4096;
 inline size_t moe_align_up(size_t v, size_t a = kMoeIoAlign) { return (v + a - 1) / a * a; }
+
+// --moe-host-gb capped below the routed size although RAM could hold the whole mirror: names the value that removes every
+// tier-3 read. host_share is the fraction of --moe-host-gb this engine receives (--pp splits it by routed bytes), so the
+// value printed is the one to type on the command line. Empty = nothing to suggest.
+inline std::string moe_mirror_hint(uint64_t routed_bytes, double host_share, double host_gb, uint64_t mem_avail) {
+    constexpr double GiB = 1073741824.0;
+    const double total = (double)routed_bytes / host_share;
+    if (host_gb < 0 || (double)mem_avail < total + 4 * GiB) return "";
+    char buf[256];
+    std::snprintf(buf, sizeof(buf),
+        "[moe-cache] hint: --moe-host-gb %.1f pins the full routed mirror (%.2f GiB) and removes all tier-3 NVMe reads "
+        "(MemAvailable %.2f GiB covers it plus 4 GiB headroom)",
+        std::ceil(total / GiB * 10.0) / 10.0, total / GiB, (double)mem_avail / GiB);
+    return buf;
+}
 
 enum class MoeIoMode { Direct, Bounce, Buffered };
 inline const char* moe_io_mode_name(MoeIoMode m) {

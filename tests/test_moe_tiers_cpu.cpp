@@ -541,10 +541,28 @@ static void test_imported_host_lifecycle(const std::string& dir) {
     std::puts("imported host lifecycle: success, partial-failure fallback, and unavailable fallback all pass");
 }
 
+// Issue #40: --moe-host-gb 12 against a 13.55 GiB routed set with enough RAM for the full mirror.
+static void test_mirror_hint() {
+    constexpr uint64_t GiB = 1ULL << 30;
+    const uint64_t routed = (uint64_t)(13.55 * (double)GiB);
+    const std::string h = moe_mirror_hint(routed, 1.0, 12.0, 24 * GiB);
+    CHECK(h.find("--moe-host-gb 13.6 ") != std::string::npos);
+    CHECK((uint64_t)(13.6 * (double)GiB) >= routed);                            // the printed value reaches the mirror
+    CHECK(moe_mirror_hint(routed, 1.0, 12.0, routed + 4 * GiB - 1).empty());    // mirror + headroom does not fit
+    CHECK(!moe_mirror_hint(routed, 1.0, 12.0, routed + 4 * GiB).empty());
+    CHECK(moe_mirror_hint(routed, 1.0, -1.0, 24 * GiB).empty());                // auto
+    // --pp: a stage holding half the routed bytes still names the command-line total.
+    CHECK(moe_mirror_hint(routed / 2, 0.5, 6.0, 24 * GiB).find("--moe-host-gb 13.6 ") != std::string::npos);
+    CHECK(moe_mirror_hint(routed / 2, 0.5, 6.0, routed / 2 + 4 * GiB).empty());
+    // An exact multiple of 0.1 GiB is not rounded up a step.
+    CHECK(moe_mirror_hint(13 * GiB + GiB / 2, 1.0, 12.0, 24 * GiB).find("--moe-host-gb 13.5 ") != std::string::npos);
+}
+
 int main() {
     const char* d = std::getenv("XE_TIER_TEST_DIR");
     const std::string dir = d && *d ? d : ".";
     test_host_tier();
+    test_mirror_hint();
     Shard probe = make_shard(dir, 1, 4, {4096}, 0, true);
     const bool direct = o_direct_ok(probe.path);
     std::remove(probe.path.c_str());

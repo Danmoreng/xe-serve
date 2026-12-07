@@ -8,6 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **`--moe-host-gb` near-mirror hint (Issue #40):** when a value caps tier 2 below the routed-expert size but RAM could hold the full mirror, startup prints the value that removes all tier-3 NVMe reads.
+
 ### Changed
 - **`--ngram-residency nvme` row cache uses the whole `--ngram-cache-mb` budget** (`src/qwen4_ngram.hpp`, Issue #40 reported by `@VisorDTE`): the slot count is no longer rounded down to a power of two. The default `256` now allocates `256 MiB` with 64 B rows (was `144 MiB`), so NVMe-mode host RAM rises by up to `112 MiB`.
 - **NVMe prefill gather reads in file order** (`M > 16`): missing rows are deduplicated, dispatched in file-offset order, and rows that share a 4 KiB page share one `pread`. Output is bit-identical to `ram` and `mmap` residency (CPU-tested). Drive throughput effect not measured yet.
