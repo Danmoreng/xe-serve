@@ -7,10 +7,9 @@ set -euo pipefail
 # a compatible SHA-256-verified release pack), builds Release binary, and checks GPUs.
 
 # Release version and compatible prebuilt kernel pack (57 files across 19 modules, 0 B spill on bmg_g21 and bmg_g31 + SPIR-V).
-XE_SERVE_VERSION="v0.8.1"
-# The Qwen4 kernel ABI changed after v0.8.1. Pin a pack built from these sources at release time.
-KERNEL_PACK_VERSION=""
-KERNELS_SHA256=""
+XE_SERVE_VERSION="v0.9.0"
+KERNEL_PACK_VERSION="v0.9.0"
+KERNELS_SHA256="3887ef0ce9f699bc9cbf836acd9efef8095e518862a6da2b95a762de9cfdaff2"
 INSTALL_BIN=0
 
 for arg in "$@"; do
@@ -68,7 +67,7 @@ for stem in xe2_ops inkling2_ops qwen3_gdn qwen3_dflash2 qwen4_dflash2 qwen4_dfl
     break
   fi
 done
-SRC_SHA="v0.8.1-abi2:$(cat kernels/*.cl kernels/build_all.sh | sha256sum | awk '{print $1}')"
+SRC_SHA="v0.9.0-abi2:$(cat kernels/*.cl kernels/build_all.sh | sha256sum | awk '{print $1}')"
 if [ "$need_kernels" -eq 0 ]; then
   stamp_src="$(cat kernels/.src_sha256 2>/dev/null || true)"
   if [ "$stamp_src" != "$SRC_SHA" ]; then

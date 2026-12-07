@@ -8,15 +8,45 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-### Changed
-- Optimize Qwen4 prefill and decode on Battlemage with tiled QSA indexing and INT8 attention, vectorized MoE and GDN operations, and specialized XeBit4 projections for small batches.
-- Reduce Qwen4 MTP verification overhead by staging commit positions separately and deferring replay completion.
-- Rebuild the Xe2 kernel pack for the updated Qwen4 dispatch and kernel ABI.
-
 ### Planned
-- Dynamic/paged KV pool (RFC #25).
 - DeepSeek-V4.1-Flash (748B) end-to-end breakthrough release.
 - LoopCD-Hidden (`--loop-cd-omega`) & looped speculative acceptance calibration (#8).
+
+---
+
+## [0.9.0] - 2026-12-07
+
+> **Upgrading from `v0.8.x` or running via Docker?** Follow [`docs/AGENT-UPGRADE-v0.9.0.md`](docs/AGENT-UPGRADE-v0.9.0.md).
+> **Kernel Pack Upgrade (`v0.8.0` -> `v0.9.0`):** `v0.9.0` ships a new 0-spill Xe2 kernel pack (`KERNEL_PACK_VERSION="v0.9.0"`, SHA-256 `3887ef0ce9f699bc9cbf836acd9efef8095e518862a6da2b95a762de9cfdaff2`, 57 files across 19 modules, `0 B` spill on `bmg_g21` and `bmg_g31`) incorporating PR `#53`'s Qwen4 kernel optimizations. Run `./install.sh --install-bin` or `bash kernels/build_all.sh` to refresh `kernels/`.
+
+### Added
+- **Hardware-MMU Unified Paged KV Pool (RFC #25, `--kv-unified` / `--no-kv-unified` / `--kv-pool-mb`):**
+  - Uses Level-Zero virtual memory (`zeVirtualMemReserve` / `zePhysicalMemCreate` / `zeVirtualMemMap` / `zeVirtualMemUnmap`) with 2 MiB hardware-TLB-aligned pages and strict 1-to-1 physical page ownership so recorded replay graphs keep fixed virtual base addresses while physical VRAM is shared dynamically across all serving slots.
+  - Auto-enabled when `--max-concurrent > 1` on resident Qwen4 (`TP=1`, `TP=2`, `PP`), eliminating static `C × max_seq` VRAM multiplication: `8 × 262,144` virtual slots (`2.1M` virtual tokens) boot in `20.23 GiB` base VRAM with a single `9.07 GiB` (`~409K` pooled BF16 tokens) pool, and dual-slot DFlash-2 (`C=2`) uses `20.56 GiB` (less than static `C=1`'s `21.71 GiB`).
+  - Includes LRU idle-slot KV reclamation and pool-aware admission control (verified under a tight `--kv-pool-mb 512` eviction stress test across `5 × 8.2K` requests: zero OOM, `ndiff = 0`).
+- **Priority Prefill Preemption (#25 mixed-latency serving):** Short prompts (`<= 4,096` remaining tokens) preempt long prefills (`> 16,384` remaining tokens) at chunk boundaries with `2 s` anti-starvation queuing. Verified on `1× B70`: a short request arriving `200 ms` into a `28K` cold prefill finishes in **`0.28 s` vs `8.15 s`** (`29×` faster TTFT).
+- **Batched Multi-Slot `1207` MTP (`C = 1..4`, `TP=1` & `TP=2`):** Eliminates the `v0.8.1` cliff where concurrent requests disabled MTP whenever `active.size() > 1`. Each slot keeps its own MTP KV/hidden state and recorded replay graphs; `C=2` batches `K=3` (`4+4=8` verify rows) and `C=3..4` batches `K=1` (`6..8` rows) in one `forward_slots_batch` call. Measured on `1× B70` (`XeBit4.9`, `8 × 256K` unified KV, `ndiff = 0` vs `C=1` across all concurrencies):
+  - `C=1`: **`211.2 tok/s`** · `C=2`: **`288.3 agg tok/s`** (`144–158/user`, **`+67.5%`** vs `v0.8.1`) · `C=4`: **`312.9 agg tok/s`** (`78–85/user`, **`+24.9%`**) · `C=8`: **`334.9 agg tok/s`** (`42–44/user`, `ndiff = 0`).
+- **COW Tier-2 KV Block Deduplication & Explicit Clamp Warning (#50):**
+  - Tier-2 host-RAM QSA KV / indexer snapshots now store immutable `1,024`-token `shared_ptr` blocks (`Q4CowBuf`) with refcounted budget accounting, sharing 100% of overlapping prefix blocks across ladder rungs (`8K / 16K / 32K / 64K`) and multi-turn chats (verified `20.8K` snapshot restore in `0.43 s` vs `4.10 s` cold = `9.62×` speedup, `ndiff = 0`).
+  - Startup prints an explicit `[WARNING]` whenever `--prefix-cache-mb` is clamped by the `25% MemAvailable` ceiling.
+- **Cache-Miss Inspector & Anthropic `cache_control` Breakpoint Pinning:**
+  - Non-streaming OpenAI & Anthropic responses emit `X-Xe-Cache-Status`, `X-Xe-Cache-Matched`, `X-Xe-Cache-Miss-Pos`, and `X-Xe-Cache-Miss-Reason` headers (plus `timings.cache_miss_*` JSON) pinpointing the exact diverging token index and reason (`empty`, `token_mismatch`, `mode_mismatch_*`, etc.).
+  - Anthropic `/v1/messages` `"cache_control": {"type": "ephemeral"}` pins exact Tier-2 checkpoint boundaries across `system`, `user`, `tool_result`, and `assistant` blocks (verified `3,904`-token off-grid pinned snapshot hit).
+- **Cross-Architecture Wins (Gemma-4 & Qwen3 Hybrid):**
+  - Wired `attn_gqa_bf16_d256_pf` (default ON, `XE_ATTN_PF=0` disables) into `Gemma4Engine` (`48.73 -> 49.46 tok/s`, `ndiff = 0`) and `Qwen3HybridEngine`.
+  - Added zero-copy Tier-1 live-slot prefix reuse (with sliding-ring rewind for Gemma-4 + DFlash, `+4 MiB` drafter ring slack) reporting `cached_tokens` and `X-Xe-Cache-Status: live` (verified Gemma-4 12B Dense + DFlash `K=4`: `3,864` cached tokens, `3.09 s -> 0.60 s` = `5.15×` faster, `ndiff = 0` vs cold `--no-prefix-cache`).
+- **Native Arc B580 Community Receipts (Issue #49, `@vogeligor-oss`):** Added native B580 `Qwen4-35B-A3B-XeBit4.3 + 1207 MTP` (`74.3 -> 113.2` code, `78.7 -> 113.4` prose, `70.2 -> 123.4` @ `8K`, `71.5 -> 98.4` @ `32K`, `ndiff = 0`) and `Gemma-4-12B-it-XeBit4 + DFlash` (`40.8 -> 73.2 tok/s` `K=4` `ndiff = 0`, `96.1` batched verify) receipts to `docs/HARDWARE-SETUP-GUIDE.md`, `README.md`, and `AGENTS.md`.
+- **Hardened CI & Release Regression Pipeline (Issue #40 follow-up):**
+  - Added `tests/test_ngram_nvme_cpu.cpp` (`O_DIRECT` NVMe vs RAM bit-exact fuzz for `LM4_GLOBAL_ROW128` and `INT8_ROW128`), `tools/check_kernel_pack_diff.py` (per-kernel `.text.*` diff gate on `bmg_g21` + `bmg_g31`), `.github/workflows/ci.yml` (static + 5 `-Werror` C++20 CPU suites on every PR/push), and `tests/release_smoke_matrix.py` upgrades (`--device`, S1b CPU suites, S4e inspector, S8 low-VRAM 3-tier MoE + NVMe PLE `ndiff = 0` gate, S9 cross-release baseline regression gate).
+
+### Changed
+- **Qwen4 Prefill & Speculative Decode Kernel Optimizations (PR #53, `@Danmoreng`):** Tiled QSA indexing (`qwen4_qsa_topk512_select` `4.78×` faster at `128K`: `2.193 -> 0.459 ms`), tiled INT8 attention, vectorized MoE/GDN operations, specialized small-batch XeBit4 projections, and staged/deferred MTP verify commits (`1× B70` `XeBit4.9` serial `+5.8%` `117.3 -> 124.1 tok/s`, `128K` `1207` MTP `K=3` `218.1 tok/s`, DFlash-2 `K=7` up to `395.8 tok/s` @ `8K`, `ndiff = 0`).
+- **Documentation & Build Fixes (PR #51, PR #52 `@vogeligor-oss`):** Synced `docs/HARDWARE-SETUP-GUIDE.md` & `README.md`, and fixed Qwen4 tool-call reasoning leak before `</think>` (`#48`).
+
+### Fixed
+- **Layer-Major Prefill with `--mtp-k > 0` under `--moe-cache-slots` (Issue #49, reported by `@vogeligor-oss`):** Previously, enabling MTP fell back to chunk-major prefill (`2×` chunks and nearly `2×` H2D traffic). `forward_prefill_layer_major` now feeds the MTP layer directly from the completed layer-39 superchunk hidden states — cutting prefill chunks `360 -> 200` (`-44%`), prefill H2D `36.23 -> 24.84 GiB` (`-31.4%`), and boosting `B580`-cap `8.5K` MTP prefill `1,867 -> 2,386 tok/s` (`+27.8%`) with `ndiff = 0`.
+- **Multi-slot `C=8` Fused-Hadamard Parity (`src/qwen4_model.cpp`):** `enqueue_multi_slot_step_body` now enables fused Hadamard output projection on non-verify multi-slot decode steps as well, restoring `ndiff = 0` vs `C=1` at `C=8` and lifting `C=8` aggregate decode from `319.1 -> 334.9 tok/s`.
 
 ---
 

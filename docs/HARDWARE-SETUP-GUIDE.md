@@ -6,7 +6,7 @@ Quick-start routes, exact launch commands, and honest performance expectations f
 > - **`[measured B70]`**: Measured directly on `1× Intel Arc Pro B70` (`bmg_g31`, `30.30 GiB` usable VRAM, `608 GB/s` HBM/GDDR, PCIe 4.0 x8).
 > - **`[measured capped-B70]`**: Measured on B70 using `--vram-cap` to enforce `15.0 / 11.2 / 9.2 GiB` VRAM budgets (validates VRAM residency, MoE slot count `K`, LRU hit rate, PCIe/NVMe transfer overhead, and `ndiff = 0` parity).
 > - **`[measured native B50]`**: Measured by the community on a real `1× Intel Arc Pro B50` (`bmg_g21`, PCI `8086:e212`) — `@VisorDTE`, Issue #40, `v0.6.0`. See Section C.
-> - **`[measured native B580]`**: Measured by the community on a real `1× Intel Arc B580` (`bmg_g21`, `12 GB`) — `@vogeligor-oss`, Issue #43, `v0.6.0`. See Section B.
+> - **`[measured native B580]`**: Measured by the community on a real `1× Intel Arc B580` (`bmg_g21`, `12 GB`) — `@vogeligor-oss`, Issues `#43` (`v0.6.0`) and `#49` (`v0.8.0` / `v0.8.1`). See Section B.
 > - **`[measured native B65]`**: Measured by the community on a real `1× Intel Arc Pro B65` (`bmg_g31`, `0xe222`) — `@timnevits`, Issue #36, `v0.6.0`. See Section D2.
 > - **`[derived bmg_g21]`**: Bandwidth-scaled estimate for native `Arc B570` (`380 GB/s`), `Arc B580` (`456 GB/s`), `Arc Pro B50` (`224 GB/s`), and `Arc Pro B60` (`456 GB/s`). A native receipt replaces the estimate for the model and shape it covers. All **19/19** AOT kernel modules compile with **0 B register spill** for both `bmg_g21` and `bmg_g31`.
 
@@ -101,6 +101,32 @@ The drafter takes about `1.2 GiB` of VRAM from the expert cache (`K` `130` → `
 > **Do not benchmark MoE offload with `--bench-depth` (found by `@vogeligor-oss`).** It repeats the short prompt, and the model keeps repeating it, so the same experts stay hot. On this B580 that reported `3,115–3,207 tok/s` prefill (`8K–32K`), `79–84 tok/s` decode at `99.9–100%` hit, and `189–273 tok/s` DFlash-2 at `71–87%` acceptance. Real text gave about half the prefill rate (decode hit `92.7–96.3%`, prefill hit `28–52%`). Use real-text prompts via `--prompt-file`.
 >
 > The desktop was rendering on the same card during these runs. That can lower decode speed (see Section 1, item 4); the size of the effect on a B580 was not measured.
+
+#### Native B580 `1207` MTP & `Gemma-4-12B-it-XeBit4 + DFlash` receipts `[measured native B580]` (`@vogeligor-oss`, Issue #49)
+
+**1. `Qwen4-35B-A3B-XeBit4.3` + `1207` MTP (`xe-serve v0.8.1`, `--moe-cache-slots auto --max-seq 32768 --no-vision`, greedy 256 tok, desktop on card, `n=1`):**
+All five variants produced identical tokens at every length (`ndiff = 0`). Decode `tok/s` (acceptance in parentheses):
+
+| Prompt | Plain (`K=130`) | DFlash-2 `K=7` (`K=107`) | Old MTP `K=3` (`K=119`) | **`1207` MTP `K=2`** (`K=119`) | **`1207` MTP `K=3`** (`K=119`) |
+|---|---:|---:|---:|---:|---:|
+| Code (`47` tok) | `74.3` | **`131.8`** (`65%`) | `99.0` (`52%`) | `109.7` (`70%`) | `113.2` (`63%`) |
+| Prose (`45` tok) | `78.7` | `92.2` (`24%`) | `98.8` (`35%`) | **`113.4`** (`55%`) | `112.0` (`43%`) |
+| `2K` real text | `74.4` | `77.0` (`25%`) | `90.6` (`37%`) | **`99.3`** (`52%`) | **`99.3`** (`42%`) |
+| `8K` real text | `70.2` | `100.6` (`46%`) | `100.5` (`54%`) | `113.3` (`83%`) | **`123.4`** (`77%`) |
+| `32K` real text | `71.5` | `69.8` (`21%`) | `84.6` (`37%`) | `97.3` (`56%`) | **`98.4`** (`46%`) |
+
+*(Note: in `v0.9.0`, layer-major prefill now runs with `--mtp-k > 0` under `--moe-cache-slots`, closing the `v0.8.1` MTP prefill chunk overhead observed in `#49` — verified `360 → 200` chunks, `-31.4%` H2D, `+27.8%` prefill speed with `ndiff = 0`.)*
+
+**2. `Gemma-4-12B-it-XeBit4` + DFlash (`xe-serve v0.8.0`, `--max-seq 32768 --kv-dtype bf16-shared`, `7.96 + 0.86 = 8.82 GiB` VRAM 100% resident, greedy 256 tok, desktop on card, `n=1`):**
+
+| Prompt length | Serial prefill | Serial decode | DFlash `K=4` (`ndiff = 0`) | DFlash `K=4` `XE_G4DF_BATCH_VERIFY=1` *(non-bit-exact)* |
+|---|---:|---:|---:|---:|
+| `0K` (`37` tok) | `954 tok/s` | `40.8 tok/s` | **`73.2 tok/s`** (`57.8%`, `3.27 tok/step`) | **`96.1 tok/s`** (`58.9%`) |
+| `2K` (`2,351`) | `1,290 tok/s` | `38.7 tok/s` | **`47.4 tok/s`** (`33.9%`, `2.34 tok/step`) | **`62.7 tok/s`** (`36.3%`) |
+| `8K` (`9,010`) | `862 tok/s` | `38.0 tok/s` | **`40.5 tok/s`** (`29.3%`, `2.16 tok/step`) | **`48.7 tok/s`** (`27.7%`) |
+| `32K` (`30,876`) | `423 tok/s` | `33.3 tok/s` | `28.3 tok/s` (`26.6%`, `2.06 tok/step`) | `33.2 tok/s` (`26.8%`) |
+
+`K=4` beats `K=7` at every length on native B580; at `32K`, serial decode (`33.3 tok/s`) edges out default `m_invariant` DFlash `K=4` (`28.3 tok/s`) because verify step latency grows to `59 ms`.
 
 #### Capped-B70 reference (not native B580 speeds)
 
