@@ -1873,6 +1873,7 @@ public:
         xe2::ThinkingBudget thinking_budget;
         // Chunk split + mid-prompt checkpoints of this job's prefill (Tier-2 prefix cache).
         xe2::Tier2CheckpointPlan tier2;
+        xe2::Q4DFlashIngestTracker df_ingest;
 
         void record_generated_token() {
             ++completion_tokens;
@@ -2350,6 +2351,8 @@ private:
                                 if (snap && snap_len > 0) df->restore_kv_snapshot(snap->df_k_cache, snap->df_v_cache);
                                 else df->reset_state();
                             }
+                            job->df_ingest = xe2::Q4DFlashIngestTracker::from_cached(
+                                job->cached_tokens, df->cfg().sliding_window);
                             const int observed = use_live ? job->cached_tokens : 0;
                             df->observe_tokens(job->req.prompt_ids.data() + observed,
                                                (int)job->req.prompt_ids.size() - observed);
@@ -2430,11 +2433,17 @@ private:
                 engine_.forward_batch(&j->req.prompt_ids[j->prefill_pos], pos_buf.data(), ch,
                                       is_last ? &out_tok : nullptr, is_last, nullptr, false);
                 if (auto* df = j->dflash) {
-                    const int ingest_from = std::max(0, n_prompt - df->cfg().sliding_window);
-                    const int first = std::max(j->prefill_pos, ingest_from);
                     const int end = j->prefill_pos + ch;
-                    if (end > first) df->ingest_context(first, end - first, first - j->prefill_pos);
-                    if (is_last || ingest_from == 0) checkpoint.save_dflash(end, engine_, *df);
+                    const bool df_cache = prefix_cache_ && prefix_cache_->enabled();
+                    int first = 0, last = 0;
+                    if (xe2::Q4DFlashIngestTracker::chunk_span(
+                            j->prefill_pos, end, j->tier2, n_prompt,
+                            df->cfg().sliding_window, prefill_chunk_, df_cache, first, last)) {
+                        df->ingest_context(first, last - first, first - j->prefill_pos);
+                        j->df_ingest.record_ingest(first, last);
+                    }
+                    if (is_last || j->df_ingest.ring_complete(end, df->cfg().sliding_window))
+                        checkpoint.save_dflash(end, engine_, *df);
                 }
                 if (is_last) {
                     auto t1 = std::chrono::steady_clock::now();
@@ -2514,8 +2523,9 @@ private:
                     const int end = j->prefill_pos + ch;
                     if (prefix_cache_) {
                         if (j->dflash) {
-                            if (n_prompt <= j->dflash->cfg().sliding_window)
-                                save_dflash_snapshot(*j, j->tier2.checkpoint_len(end, eff_chunk));
+                            const int take = j->tier2.checkpoint_len(end, eff_chunk);
+                            if (take > 0 && j->df_ingest.ring_complete(take, j->dflash->cfg().sliding_window))
+                                save_dflash_snapshot(*j, take);
                         } else {
                             put_qwen4_midprompt_snapshot(*prefix_cache_, engine_, j->tier2, j->req.prompt_ids,
                                                          end, eff_chunk, j->mtp_ready, j->vision.keys);
@@ -3367,7 +3377,8 @@ static int run_qwen4_dflash2_session(EngineT& engine,
     };
     xe2::Tier2CheckpointPlan plan = xe2::Tier2CheckpointPlan::make(
         pc_on ? prefix_cache : nullptr, n_prompt, cached_tokens, system_prefix_tokens, snapshot_fits);
-    const int ingest_from = std::max(0, n_prompt - df.cfg().sliding_window); // drafter attends to the last window only
+    xe2::Q4DFlashIngestTracker df_ingest = xe2::Q4DFlashIngestTracker::from_cached(
+        cached_tokens, df.cfg().sliding_window);
     int pos = cached_tokens;
     int first_tok = 0;
     std::vector<int> positions_buf(std::max(prefill_chunk, 16));
@@ -3397,12 +3408,17 @@ static int run_qwen4_dflash2_session(EngineT& engine,
                              (is_last && ((do_sample && !use_gpu_topk) || !dump_logits_path.empty()))
                                  ? logits_host.data() : nullptr,
                              /*is_verify=*/false, /*compute_topk=*/use_gpu_topk);
-        if (pos + chunk > ingest_from) {
-            const int r0 = std::max(0, ingest_from - pos);
+        int df_first = 0, df_last = 0;
+        if (xe2::Q4DFlashIngestTracker::chunk_span(
+                pos, pos + chunk, plan, n_prompt,
+                df.cfg().sliding_window, prefill_chunk, pc_on, df_first, df_last)) {
+            const int r0 = df_first - pos;
+            const int n_ing = df_last - df_first;
             if (is_last && defer_ctx) {
-                pending_df_ctx = {true, pos + r0, chunk - r0, r0};
+                pending_df_ctx = {true, df_first, n_ing, r0};
             } else {
-                df.ingest_context(pos + r0, chunk - r0, r0);
+                df.ingest_context(df_first, n_ing, r0);
+                df_ingest.record_ingest(df_first, df_last);
             }
         }
         if (is_last) {
@@ -3418,10 +3434,12 @@ static int run_qwen4_dflash2_session(EngineT& engine,
             } else {
                 first_tok = sampler.sample_one(logits_host.data(), vocab_size, sp);
             }
-        } else if (pc_on && ingest_from == 0) {
-            // A shorter prefix can only be restored if the drafter ingested it from token zero.
+        } else if (pc_on) {
+            // Save system / ladder / tail checkpoints whenever the drafter's sliding window is complete at `take`.
             const int take = plan.checkpoint_len(pos + chunk, prefill_chunk);
-            if (take > 0 && xe2::q4_image_prefix_boundary(image_keys, take, false) &&
+            if (take > 0 &&
+                df_ingest.ring_complete(take, df.cfg().sliding_window) &&
+                xe2::q4_image_prefix_boundary(image_keys, take, false) &&
                 prefix_cache->len_possible(take, false, true) &&
                 engine.prefix_snapshot_bytes(take, false) + df.kv_snapshot_bytes(take) <= prefix_cache->max_bytes()) {
                 try {
@@ -3436,9 +3454,10 @@ static int run_qwen4_dflash2_session(EngineT& engine,
             }
         }
         pos += chunk;
-        // A non-last end needs the drafter to have ingested from token zero (see above); the last end is saved
-        // here unless its drafter context is deferred, in which case it is saved after the flush below.
-        if (is_last ? !defer_ctx : ingest_from == 0) checkpoint.save_dflash(pos, engine, df);
+        // A non-last end needs a complete sliding window at `pos`; the last end is saved here unless its
+        // drafter context is deferred, in which case it is saved after the flush below.
+        if (is_last ? !defer_ctx : df_ingest.ring_complete(pos, df.cfg().sliding_window))
+            checkpoint.save_dflash(pos, engine, df);
     }
     auto t_pre1 = std::chrono::steady_clock::now();
     double prefill_ms = std::chrono::duration<double, std::milli>(t_pre1 - t_pre0).count();
@@ -3756,7 +3775,7 @@ static void print_usage() {
         "           [--kv-quant bf16|int8] (Qwen4 MoE full-attention KV cache; default bf16)\n"
         "           [--dflash2 <drafter_dir> [--dflash2-lmhead <c_int4.safetensors>] [--draft-k 1..7]]\n"
         "           [--dflash [qwen4_drafter_dir] [--dflash-k 1..7] [--dflash-vocab-map <ids.i32>]] (alias --dflash-model; Qwen4 MoE, dense Gemma-4)\n"
-        "           [--dspark 1..7] [--suffix-draft 1..7] [--prefill-chunk 64|128] [--bf16-hc] [--bf16-head] [--no-mtp] [--vram-cap <GiB>] [--moe-cache-slots <N|auto|off>] [--moe-cache-policy global|per-layer|rrip] [--moe-host-gb <GiB|auto>] [--prefix-cache-mb N] [--no-prefix-cache] [--no-update-check]\n           [--reasoning-effort off|low|high|xhigh] [--thinking-token-budget <N>] [--no-think]\n"
+        "           [--dspark 1..7] [--suffix-draft 1..7] [--prefill-chunk 64|128] [--bf16-hc] [--bf16-head] [--mtp-weights <file>] [--no-mtp] [--vram-cap <GiB>] [--moe-cache-slots <N|auto|off>] [--moe-cache-policy global|per-layer|rrip] [--moe-host-gb <GiB|auto>] [--prefix-cache-mb N] [--no-prefix-cache] [--no-update-check]\n           [--reasoning-effort off|low|high|xhigh] [--thinking-token-budget <N>] [--no-think]\n"
         "           [--chat <text> [--system <text>] | --prompt <text> | --prompt-ids <csv> | --prompt-file <path>]\n"
         "           [--max-tokens 128] [--greedy | --temp T --top-p P --top-k K --seed S]\n"
         "           [--min-p P] [--presence-penalty P] [--frequency-penalty P] [--repetition-penalty P]\n"
@@ -3990,6 +4009,10 @@ static int run_main(int argc, char** original_argv) {
         else if (a == "--ngram-residency") setenv("XE_NGRAM_RESIDENCY", next_val(a, i).c_str(), 1);
         else if (a == "--ngram-cache-mb") setenv("XE_NGRAM_CACHE_MB", next_val(a, i).c_str(), 1);
         else if (a == "--mtp-k") mtp_k = parse_int(a, next_val(a, i));
+        else if (a == "--mtp-weights") {
+            std::string mp = next_val(a, i);
+            setenv("XE_MTP_WEIGHTS", mp.c_str(), 1);
+        }
         else if (a == "--verify-w4a8") verify_w4a8 = true;
         else if (a == "--dpas-m1") dpas_m1 = true;
         else if (a == "--bench-depth") bench_depth = parse_int(a, next_val(a, i));
@@ -4296,6 +4319,25 @@ static int run_main(int argc, char** original_argv) {
     if (model_type != "inkling2_loop" && dspark_k > 0) {
         std::fprintf(stderr, "Error: --dspark is only supported on Inkling-2-Mini (got model_type=%s)\n", model_type.c_str());
         return 1;
+    }
+    const char* mtp_weights_cli = std::getenv("XE_MTP_WEIGHTS");
+    if (mtp_weights_cli && mtp_weights_cli[0] != '\0') {
+        if (!qwen4_moe_type) {
+            std::fprintf(stderr, "Error: --mtp-weights is only supported on Qwen4 MoE (got model_type=%s)\n", model_type.c_str());
+            return 1;
+        }
+        if (std::getenv("XE_NO_MTP") != nullptr) {
+            std::fprintf(stderr, "Error: --mtp-weights and --no-mtp cannot be combined\n");
+            return 1;
+        }
+        if (!dflash_dir.empty()) {
+            std::fprintf(stderr, "Error: --mtp-weights and --dflash cannot be combined\n");
+            return 1;
+        }
+        if (pp_size > 1) {
+            std::fprintf(stderr, "Error: --mtp-weights cannot combine with --pp > 1\n");
+            return 1;
+        }
     }
     if (qwen4_moe_type && suffix_k > 0) {
         std::fprintf(stderr, "Error: --suffix-draft is not supported on Qwen4 MoE (got model_type=%s); use --dflash or --mtp-k\n", model_type.c_str());

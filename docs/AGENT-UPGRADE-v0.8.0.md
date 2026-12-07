@@ -137,14 +137,13 @@ Full launch commands, desktop-display notes, and low-RAM (`16 GB`) recipes: [`HA
 
 ---
 
-## 4. Verification & Release Checklist
+## 4. Verification Checklist
 
 1. `xe-serve --version` prints `xe-serve 0.8.0`.
 2. `python3 tests/audit_static.py` passes all static gates.
 3. `python3 tests/release_smoke_matrix.py --model <dir> [--dflash <dir>]` passes on your GPU.
 4. If your agent returns images from tools: send one `image_url` part inside a `tool` message to a `--vision` server and expect HTTP `200`.
 5. If you benchmark MoE offload: use real-text prompts, not `--bench-depth`, which repeats a short prompt and overstates cache hit rate and DFlash acceptance.
-6. **Release maintainers:** whenever a new release changes default recommended models, context windows, tuning flags, or measured speeds, update the Quick Card Picker in `AGENTS.md`, `README.md`, `docs/HARDWARE-SETUP-GUIDE.md`, and the new `docs/AGENT-UPGRADE-vX.Y.Z.md` with the exact `xe-serve` version and receipt reference for every figure.
 
 ---
 

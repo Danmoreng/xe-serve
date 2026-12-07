@@ -34,14 +34,14 @@
 
 Full measured tables, multi-context scaling, and honest hardware claim boundaries live in **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)** and **[`docs/HARDWARE-SETUP-GUIDE.md`](docs/HARDWARE-SETUP-GUIDE.md)**.
 
-| Your Rig | VRAM | Best Default Pick (`v0.8.0`) | Verified Context & Speed *(Measured Version & Receipt)* |
+| Your Rig | VRAM | Best Default Pick (`v0.8.1`) | Verified Context & Speed *(Measured Version & Receipt)* |
 |---|---:|---|---|
 | **1× Arc B570** | `10 GB` | `Gemma-4 12B Dense` (`8.82 GiB` resident, `v0.8.0`) or `Qwen4-XeBit4.3` (`--moe-cache-slots auto`) | `32K` (`64K–128K` Qwen4 w/ `--kv-quant int8`); B70 `--vram-cap 9.2 GiB` fit (`v0.6.0`, needs native B570 receipt); add `--moe-host-gb 4` on `16 GB RAM` PCs |
-| **1× Arc B580** | `12 GB` | `Qwen4-35B-A3B-XeBit4.3` (`--moe-cache-slots auto`) or `Gemma-4 12B Dense` | **Native (`v0.6.0`, `#43`):** **`68–72 tok/s`** @ `32K` BF16 KV · **`59.2 tok/s`** @ `119K` (`128K` `--kv-quant int8`) · up to **`97.5 tok/s`** DFlash-2 |
-| **1× Arc Pro B50** | `16 GB` | `Qwen4-35B-A3B-XeBit4.3` (`--moe-cache-slots auto --moe-host-gb 14`) or `Gemma-4 12B Dense` | **Native (`v0.6.0`, `#40`):** **`39–44 tok/s`** flat to **`64K`** BF16 KV (`128K+` INT8 KV) · **`4,017 tok/s`** eff. prefill on 82-req RAG |
-| **1× Arc Pro B60** | `24 GB` | `Qwen4-XeBit4.3` or `XeBit4.9` *(100% VRAM-resident, no cache needed)* | **Native (`v0.4.1/v0.4.2`, `#3`):** **`224K`** (`4.3`) / **`112–128K`** (`4.9`) · **`95–105 tok/s`** plain · **`170 tok/s`** DFlash-2 |
-| **1× Arc Pro B65 / B70** | `32 GB` | `Qwen4-XeBit4.9` *(default)* or `XeBit6.1` Ultra + `--dflash` | **Native B65 (`v0.6.0`, `#36`) / B70 (`v0.5.0/v0.8.0`):** **`384K`** (`4.9`) / **`192–224K`** (`6.1`) · **`109–117 tok/s`** serial · **`183–247 tok/s`** DFlash-2 (`--max-concurrent 2` in `v0.8.0`) |
-| **2× Arc B50 / B60 / B70** | `32–64 GB` | Multi-GPU `--tp 2` (`XeBit4.9` / `XeBit6.1` Ultra / `XeBit8.6` Max) | **`256K`** (`2× B50`) · **`768K`** (`2× B60`, `v0.4.2` `#3`) · **`1M + Vision`** (`2× B65/B70`, `v0.5.0/v0.8.0`: **`140–144`** serial / **`222–315 tok/s`** DFlash-2) |
+| **1× Arc B580** | `12 GB` | `Qwen4-35B-A3B-XeBit4.3` (`--moe-cache-slots auto --mtp-k 2`) or `Gemma-4 12B Dense` | **Native plain (`v0.6.0`, `#43`):** **`68–72 tok/s`** @ `32K` · **`59.2`** @ `119K` (`128K` INT8 KV) · **Capped-B70 `11.2 GiB` (`v0.8.1`):** **`1207` MTP `K=2/3` beats DFlash-2 (`+35–54%` vs plain)** |
+| **1× Arc Pro B50** | `16 GB` | `Qwen4-35B-A3B-XeBit4.3` (`--moe-cache-slots auto --moe-host-gb 14 --mtp-k 2`) or `Gemma-4 12B Dense` | **Native plain (`v0.6.0`, `#40`):** **`39–44 tok/s`** flat to **`64K`** BF16 KV (`128K+` INT8 KV) · **`4,017 tok/s`** eff. prefill · **Capped-B70 `15.0 GiB` (`v0.8.1`):** **`1207` MTP `K=2/3` (`+40–70%` vs plain)** |
+| **1× Arc Pro B60** | `24 GB` | `Qwen4-XeBit4.3` or `XeBit4.9` *(100% VRAM-resident, no cache needed)* | **Native (`v0.4.1/v0.4.2`, `#3`):** **`224K`** (`4.3`) / **`112–128K`** (`4.9`) · **`95–105 tok/s`** plain · **`170 tok/s`** DFlash-2 (or built-in `1207` MTP `K=3`) |
+| **1× Arc Pro B65 / B70** | `32 GB` | `Qwen4-XeBit4.9` *(default)* or `XeBit6.1` Ultra + `--dflash` (or `--mtp-k 3`) | **Native B65 (`v0.6.0`, `#36`) / B70 (`v0.8.1`):** **`384K`** (`4.9`) / **`192–224K`** (`6.1`) · **`109–117 tok/s`** serial · **`202.2 tok/s`** mean (`223.4` edit) `1207` MTP `K=3` · **`183–247 tok/s`** DFlash-2 (`--max-concurrent 2` + `>2048` Tier-2 cache fixed) |
+| **2× Arc B50 / B60 / B70** | `32–64 GB` | Multi-GPU `--tp 2` (`XeBit4.9` / `XeBit6.1` Ultra / `XeBit8.6` Max) | **`256K`** (`2× B50`) · **`768K`** (`2× B60`, `v0.4.2` `#3`) · **`1M + Vision`** (`2× B65/B70`, `v0.8.1`: **`143`** serial · **`256.0`** `1207` MTP `K=3` · **`222–315 tok/s`** DFlash-2) |
 
 **Hugging Face Collections:**
 - [Qwen4-35B-A3B (XeBit Tiers + PLE + DFlash-2 + Looped)](https://huggingface.co/collections/SergiioB/xe-serve-qwen4-35b-a3b-intel-arc-battlemage-6b13db5dbb20ee56eb44363f)

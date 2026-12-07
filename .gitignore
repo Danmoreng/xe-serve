@@ -5,3 +5,4 @@ kernels/*.spv
 __pycache__/
 *.pyc
 .baseline_bins/
+*.local.md

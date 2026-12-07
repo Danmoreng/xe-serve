@@ -1719,33 +1719,56 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
 
     // Native MTP layer (Rank 0 only in TP mode -> 0 exchanges during draft!)
     // MTP needs the embedding (first stage) and the pre-mixer residual (last stage): not supported across a pipeline.
-    if (!no_mtp && !pp_stage() && st.has("mtp.pre_fc_norm_embedding.weight")) {
+    SafetensorsStore mtp_override_st;
+    const SafetensorsStore* mtp_src = &st;
+    const char* mtp_weights_env = std::getenv("XE_MTP_WEIGHTS");
+    if (!no_mtp && !pp_stage() && mtp_weights_env && mtp_weights_env[0] != '\0') {
+        mtp_override_st.open_file(mtp_weights_env);
+        if (mtp_override_st.num_tensors() == 0) {
+            throw std::runtime_error("MTP weights override file is empty: " + std::string(mtp_weights_env));
+        }
+        for (const auto& kv : mtp_override_st.tensors()) {
+            if (kv.first.rfind("mtp.", 0) != 0) {
+                throw std::runtime_error("MTP weights override contains non-MTP tensor '" + kv.first + "'");
+            }
+        }
+        if (!mtp_override_st.has("mtp.pre_fc_norm_embedding.weight")) {
+            throw std::runtime_error("MTP weights override missing mtp.pre_fc_norm_embedding.weight: " + std::string(mtp_weights_env));
+        }
+        mtp_src = &mtp_override_st;
+        if (tp_rank_ == 0) {
+            std::fprintf(stderr, "[Qwen4-MTP] Loaded MTP weights override from %s (%zu tensors)\n",
+                         mtp_weights_env, mtp_override_st.num_tensors());
+        }
+    }
+    if (!no_mtp && !pp_stage() && mtp_src->has("mtp.pre_fc_norm_embedding.weight")) {
         cfg_.has_mtp = true;
     }
     if (cfg_.has_mtp && tp_rank_ == 0) {
-        mtp_pre_emb_norm_ = upload_bf16(l0_, st, "mtp.pre_fc_norm_embedding.weight", H);
-        mtp_pre_hid_norm_ = upload_bf16(l0_, st, "mtp.pre_fc_norm_hidden.weight", hc_dim);
-        mtp_fc_emb_       = load_q4_linear(l0_, st, {"mtp.fc_embedding"}, H, H, i8tab);
-        mtp_fc_hid_       = load_q4_linear(l0_, st, {"mtp.fc_hidden"}, H, H, i8tab);
-        mtp_mixer_        = load_hc(l0_, st, "mtp.hyper_connection_mixer", hc_dim, hc_lr, false, use_int8_hc_, i8tab);
+        const SafetensorsStore& mst = *mtp_src;
+        mtp_pre_emb_norm_ = upload_bf16(l0_, mst, "mtp.pre_fc_norm_embedding.weight", H);
+        mtp_pre_hid_norm_ = upload_bf16(l0_, mst, "mtp.pre_fc_norm_hidden.weight", hc_dim);
+        mtp_fc_emb_       = load_q4_linear(l0_, mst, {"mtp.fc_embedding"}, H, H, i8tab);
+        mtp_fc_hid_       = load_q4_linear(l0_, mst, {"mtp.fc_hidden"}, H, H, i8tab);
+        mtp_mixer_        = load_hc(l0_, mst, "mtp.hyper_connection_mixer", hc_dim, hc_lr, false, use_int8_hc_, i8tab);
 
         std::string mp = "mtp.layers.0";
         mtp_layer_.is_linear     = false;
-        mtp_layer_.attn_hc       = load_hc(l0_, st, mp + ".attn_hyper_connection", hc_dim, hc_lr, true, use_int8_hc_, i8tab);
-        mtp_layer_.mlp_hc        = load_hc(l0_, st, mp + ".mlp_hyper_connection",  hc_dim, hc_lr, true, use_int8_hc_, i8tab);
-        mtp_layer_.qkv_gate_proj = load_q4_linear(l0_, st, {mp + ".self_attn.q_proj", mp + ".self_attn.k_proj", mp + ".self_attn.v_proj"}, H, qsa_qkvg_dim, i8tab);
-        mtp_layer_.attn_o_proj   = load_q4_linear(l0_, st, {mp + ".self_attn.o_proj"}, qsa_q_dim, H, i8tab);
-        mtp_layer_.q_norm        = upload_bf16(l0_, st, mp + ".self_attn.q_norm.weight", cfg_.head_dim);
-        mtp_layer_.k_norm        = upload_bf16(l0_, st, mp + ".self_attn.k_norm.weight", cfg_.head_dim);
-        mtp_layer_.idx_qk_w      = upload_bf16(l0_, st, mp + ".self_attn.indexer.index_qk_proj.weight", (size_t)idx_qk_dim * H);
-        mtp_layer_.idx_q_ln      = upload_bf16(l0_, st, mp + ".self_attn.indexer.q_layernorm.weight", cfg_.indexer_head_dim);
-        mtp_layer_.idx_k_ln      = upload_bf16(l0_, st, mp + ".self_attn.indexer.k_layernorm.weight", cfg_.indexer_head_dim);
-        mtp_layer_.router_w      = upload_fused_bf16_rows(l0_, st, {mp + ".mlp.gate.weight", mp + ".mlp.shared_expert_gate.weight"}, H, E + 1);
+        mtp_layer_.attn_hc       = load_hc(l0_, mst, mp + ".attn_hyper_connection", hc_dim, hc_lr, true, use_int8_hc_, i8tab);
+        mtp_layer_.mlp_hc        = load_hc(l0_, mst, mp + ".mlp_hyper_connection",  hc_dim, hc_lr, true, use_int8_hc_, i8tab);
+        mtp_layer_.qkv_gate_proj = load_q4_linear(l0_, mst, {mp + ".self_attn.q_proj", mp + ".self_attn.k_proj", mp + ".self_attn.v_proj"}, H, qsa_qkvg_dim, i8tab);
+        mtp_layer_.attn_o_proj   = load_q4_linear(l0_, mst, {mp + ".self_attn.o_proj"}, qsa_q_dim, H, i8tab);
+        mtp_layer_.q_norm        = upload_bf16(l0_, mst, mp + ".self_attn.q_norm.weight", cfg_.head_dim);
+        mtp_layer_.k_norm        = upload_bf16(l0_, mst, mp + ".self_attn.k_norm.weight", cfg_.head_dim);
+        mtp_layer_.idx_qk_w      = upload_bf16(l0_, mst, mp + ".self_attn.indexer.index_qk_proj.weight", (size_t)idx_qk_dim * H);
+        mtp_layer_.idx_q_ln      = upload_bf16(l0_, mst, mp + ".self_attn.indexer.q_layernorm.weight", cfg_.indexer_head_dim);
+        mtp_layer_.idx_k_ln      = upload_bf16(l0_, mst, mp + ".self_attn.indexer.k_layernorm.weight", cfg_.indexer_head_dim);
+        mtp_layer_.router_w      = upload_fused_bf16_rows(l0_, mst, {mp + ".mlp.gate.weight", mp + ".mlp.shared_expert_gate.weight"}, H, E + 1);
         mtp_layer_.sh_gate_w     = mtp_layer_.router_w; // shared-expert gate is fused as row E
-        mtp_layer_.sh_gate_up    = load_q4_linear(l0_, st, {mp + ".mlp.shared_expert.gate_proj", mp + ".mlp.shared_expert.up_proj"}, H, 2 * I_sh, i8tab);
-        mtp_layer_.sh_down       = load_q4_linear(l0_, st, {mp + ".mlp.shared_expert.down_proj"}, I_sh, H, i8tab);
-        mtp_layer_.exp_gate_up   = load_q4_moe(l0_, st, mp + ".mlp.experts.gate_up_proj", E, H, 2 * I_moe, i8tab);
-        mtp_layer_.exp_down      = load_q4_moe(l0_, st, mp + ".mlp.experts.down_proj",    E, I_moe, H, i8tab);
+        mtp_layer_.sh_gate_up    = load_q4_linear(l0_, mst, {mp + ".mlp.shared_expert.gate_proj", mp + ".mlp.shared_expert.up_proj"}, H, 2 * I_sh, i8tab);
+        mtp_layer_.sh_down       = load_q4_linear(l0_, mst, {mp + ".mlp.shared_expert.down_proj"}, I_sh, H, i8tab);
+        mtp_layer_.exp_gate_up   = load_q4_moe(l0_, mst, mp + ".mlp.experts.gate_up_proj", E, H, 2 * I_moe, i8tab);
+        mtp_layer_.exp_down      = load_q4_moe(l0_, mst, mp + ".mlp.experts.down_proj",    E, I_moe, H, i8tab);
     }
 
     // W8A16 INT8 tier kernels load after this function (constructor) and only if a tensor above needed them.

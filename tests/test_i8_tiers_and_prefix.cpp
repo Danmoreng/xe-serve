@@ -1255,6 +1255,114 @@ static void test_vision_cache_engagement() {
     }
 }
 
+static void test_dflash_long_tier2_ingest() {
+    using namespace xe2;
+    constexpr int W = 2048;
+    Q4PrefixCache cache(true, 64, kHostRam);
+
+    auto simulate_dflash = [&](int n_prompt, int cached_tokens, int sys_raw, int chunk_cap, bool cache_on,
+                               std::vector<int>& saved_out, int& total_ingested_out) {
+        saved_out.clear();
+        total_ingested_out = 0;
+        Tier2CheckpointPlan plan = Tier2CheckpointPlan::make(cache_on ? &cache : nullptr, n_prompt, cached_tokens, sys_raw);
+        Q4DFlashIngestTracker tracker = Q4DFlashIngestTracker::from_cached(cached_tokens, W);
+        // Ground-truth ring buffer storing which token position sits in each ring slot `p % W`.
+        std::vector<int> ring(W, -1);
+        if (cached_tokens > 0) {
+            for (int p = std::max(0, cached_tokens - W); p < cached_tokens; ++p) ring[p % W] = p;
+        }
+        auto verify_ring = [&](int at_len) {
+            const int lo = std::max(0, at_len - W);
+            for (int p = lo; p < at_len; ++p) {
+                if (ring[p % W] != p) return false;
+            }
+            return true;
+        };
+
+        int pos = cached_tokens;
+        while (pos < n_prompt) {
+            const int ch = (plan.system_len > 0)
+                ? plan.clamp_chunk_end(pos, std::min(chunk_cap, n_prompt - pos))
+                : std::min(chunk_cap, n_prompt - pos);
+            const int end = pos + ch;
+            int first = 0, last = 0;
+            if (Q4DFlashIngestTracker::chunk_span(pos, end, plan, n_prompt, W, chunk_cap, cache_on, first, last)) {
+                CHECK(first >= pos && last <= end && first < last);
+                for (int p = first; p < last; ++p) ring[p % W] = p;
+                total_ingested_out += (last - first);
+                tracker.record_ingest(first, last);
+            }
+            if (end < n_prompt && cache_on) {
+                const int take = plan.checkpoint_len(end, chunk_cap);
+                if (take > 0) {
+                    CHECK(tracker.ring_complete(take, W));
+                    CHECK(verify_ring(take));
+                    saved_out.push_back(take);
+                }
+            }
+            pos = end;
+        }
+        CHECK(tracker.ring_complete(n_prompt, W));
+        CHECK(verify_ring(n_prompt));
+    };
+
+    // 1. 124K coding chat (non-64-aligned prompt + 12K system prompt): saves system, ladder, AND tail!
+    {
+        std::vector<int> saved;
+        int ingested = 0;
+        const int n_prompt = 124017;
+        const int sys_raw = 12000; // aligned S = 11968
+        simulate_dflash(n_prompt, 0, sys_raw, 512, true, saved, ingested);
+        // System split (11968), ladder rungs (16576, 32960, 65728), and tail (123648 or 123904) all captured!
+        CHECK(std::find(saved.begin(), saved.end(), 11968) != saved.end());
+        CHECK(!saved.empty() && saved.back() >= n_prompt - 512 - 64 && saved.back() < n_prompt - 64);
+        CHECK(ingested < 20000); // skips unused middle tokens while capturing every checkpoint!
+
+        // Follow-up turn (e.g., <think> stripped, prompt extended by 780 tokens) restores the tail checkpoint.
+        const int tail_len = saved.back();
+        std::vector<int> saved2;
+        int ingested2 = 0;
+        simulate_dflash(n_prompt + 780, tail_len, sys_raw, 512, true, saved2, ingested2);
+        CHECK(!saved2.empty() && saved2.back() >= (n_prompt + 780) - 512 - 64);
+        CHECK(ingested2 == (n_prompt + 780) - tail_len);
+    }
+
+    // 2. Unsplit (> 2048) prompt with no system boundary: saves ladder + tail checkpoints cleanly.
+    {
+        std::vector<int> saved;
+        int ingested = 0;
+        simulate_dflash(16500, 0, 0, 512, true, saved, ingested);
+        CHECK((saved == std::vector<int>{8192, 16384}));
+    }
+
+    // 3. Cache disabled: ingests only the final sliding_window tokens, saves nothing.
+    {
+        std::vector<int> saved;
+        int ingested = 0;
+        simulate_dflash(124017, 0, 12000, 512, false, saved, ingested);
+        CHECK(saved.empty());
+        CHECK(ingested == W);
+    }
+
+    // 4. Short prompt (< sliding_window) with system split: ingests all tokens, saves system checkpoint.
+    {
+        std::vector<int> saved;
+        int ingested = 0;
+        simulate_dflash(1500, 0, 320, 512, true, saved, ingested);
+        CHECK((saved == std::vector<int>{320, 1344}));
+        CHECK(ingested == 1500);
+    }
+
+    // 5. Restored just before prompt end (gap < chunk_cap): ring stays complete with no mid-prompt saves needed.
+    {
+        std::vector<int> saved;
+        int ingested = 0;
+        simulate_dflash(124017, 123968, 12000, 512, true, saved, ingested);
+        CHECK(saved.empty());
+        CHECK(ingested == 124017 - 123968);
+    }
+}
+
 int main() {
     SECTION("INT8 tier tags: int8_g128 / int8_had128, VNNI (0,0) and unknown pairs rejected", test_tags);
     SECTION("fail-closed module validation: accept matrix + one reason per contract violation", test_validation);
@@ -1270,6 +1378,7 @@ int main() {
     SECTION("budget selection: auto 4096 MiB cap, explicit up to 25% MemAvailable, overflow-safe", test_budget_selection);
     SECTION("vision prefix cache keys: image identity, substitutions, and span boundaries", test_multimodal_cache);
     SECTION("vision prefix engagement: probe shapes miss, image-safe tail hits, distinct images miss", test_vision_cache_engagement);
+    SECTION("DFlash-2 long (>2048) Tier-2 ingest: system, ladder, and tail rings stay bit-exact", test_dflash_long_tier2_ingest);
 
     std::printf("%s: %d checks passed, %d failed\n", g_fail ? "FAILED" : "ALL PASSED", g_pass, g_fail);
     return g_fail ? 1 : 0;

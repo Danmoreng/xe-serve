@@ -180,6 +180,46 @@ inline bool q4_natural_boundary(int len, int split) {
     return (split > 0 && len >= split) ? ((len - split) % 64) == 0 : (len % 64) == 0;
 }
 
+struct Tier2CheckpointPlan;
+
+// Tracks which token positions have been ingested into the DFlash-2 sliding KV ring during prefill
+// so Tier-2 system, ladder, and tail checkpoints at any prompt length (including > sliding_window)
+// capture a complete, bit-exact `sliding_window` KV ring without ingesting unused middle tokens.
+struct Q4DFlashIngestTracker {
+    int ring_lo = 0; // earliest contiguous position currently valid in the ring
+    int ring_hi = 0; // exclusive end of the contiguous valid range
+
+    static Q4DFlashIngestTracker from_cached(int cached_tokens, int sliding_window) {
+        Q4DFlashIngestTracker t;
+        if (cached_tokens > 0 && sliding_window > 0) {
+            t.ring_lo = std::max(0, cached_tokens - sliding_window);
+            t.ring_hi = cached_tokens;
+        }
+        return t;
+    }
+
+    // Defined below Tier2CheckpointPlan.
+    static bool chunk_span(int pos, int end, const Tier2CheckpointPlan& plan, int n_prompt,
+                           int sliding_window, int chunk_cap, bool cache_on,
+                           int& first_out, int& last_out);
+
+    void record_ingest(int first, int last) {
+        if (last <= first) return;
+        if (ring_hi > ring_lo && first <= ring_hi) {
+            ring_lo = std::min(ring_lo, first);
+            ring_hi = std::max(ring_hi, last);
+        } else {
+            ring_lo = first;
+            ring_hi = last;
+        }
+    }
+
+    bool ring_complete(int take, int sliding_window) const {
+        if (take <= 0 || sliding_window <= 0) return false;
+        return ring_hi == take && ring_lo <= std::max(0, take - sliding_window);
+    }
+};
+
 struct Tier2CheckpointPlan {
     static constexpr int kMinSystemPrefix = 256;   // shorter system prefixes: no system checkpoint
     static constexpr int kTailMargin      = 64;    // the tail stays at least this far from the end
@@ -233,6 +273,38 @@ struct Tier2CheckpointPlan {
         return len;
     }
 };
+
+inline bool Q4DFlashIngestTracker::chunk_span(int pos, int end, const Tier2CheckpointPlan& plan, int n_prompt,
+                                              int sliding_window, int chunk_cap, bool cache_on,
+                                              int& first_out, int& last_out) {
+    if (end <= pos || sliding_window <= 0) return false;
+    int lo = end;
+    int hi = pos;
+    auto include = [&](int w_lo, int w_hi) {
+        const int a = std::max(pos, std::max(0, w_lo));
+        const int b = std::min(end, std::min(n_prompt, w_hi));
+        if (a < b) {
+            lo = std::min(lo, a);
+            hi = std::max(hi, b);
+        }
+    };
+    const int tail_slack = (cache_on && plan.can_save && plan.tail_on)
+        ? (std::max(0, chunk_cap) + Tier2CheckpointPlan::kTailMargin) : 0;
+    include(n_prompt - sliding_window - tail_slack, n_prompt);
+    if (cache_on && plan.can_save) {
+        if (plan.split_at > 0 && plan.split_at < n_prompt) {
+            include(plan.split_at - sliding_window, plan.split_at);
+        }
+        if (plan.next_ladder > 0 && plan.next_ladder < n_prompt) {
+            const int rung = (int)std::min<int64_t>(plan.next_ladder, n_prompt);
+            include(rung - sliding_window, rung + std::max(0, chunk_cap));
+        }
+    }
+    if (lo >= hi) return false;
+    first_out = lo;
+    last_out = hi;
+    return true;
+}
 
 // Shorten a prefill chunk so its end is an image-safe snapshot boundary.
 //

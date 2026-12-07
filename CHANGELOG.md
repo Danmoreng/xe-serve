@@ -15,6 +15,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.8.1] - 2026-12-07
+
+> **Upgrading from `v0.8.0` or running via Docker?** Follow [`docs/AGENT-UPGRADE-v0.8.1.md`](docs/AGENT-UPGRADE-v0.8.1.md).
+> **Zero kernel changes:** `v0.8.1` reuses the `v0.8.0` kernel pack (`KERNEL_PACK_VERSION="v0.8.0"`, SHA-256 `fab5e69a73f725eb7a039cb37e28818496f356c5b293d3f882f38e23350c04e8`). No `kernels/build_all.sh` rebuild is required if you already have `v0.8.0` kernels.
+
+### Added
+- **Standalone `--mtp-weights <file.safetensors>` override (`src/main.cpp`, `src/qwen4_model.cpp`):** Lets existing Qwen4-35B-A3B XeBit users drop in the updated upstream `1207` MTP head (`SergiioB/Qwen4-35B-A3B-PLE/qwen4_mtp_1207_xebit4.safetensors`, `440.9 MiB`, SHA-256 `99c4643aded8363e8eaaf9c011ad9464730ca402bc4c99ece86346ee2e1a9229`) without re-downloading 4.3 GB model shards. Fresh downloads of `XeBit4.3`, `XeBit4.9`, `XeBit6.1`, and `XeBit8.6` already bundle the updated `1207` MTP head in-place.
+  - **Fail-closed validation:** Rejects non-Qwen4 models, `--no-mtp`, `--dflash`, `--pp > 1`, missing files, and safetensors containing non-`mtp.*` keys or missing `mtp.pre_fc_norm_embedding.weight`.
+  - **Measured `1207` MTP speedups (`xe-serve v0.8.1`, greedy 256 tok, bit-exact `ndiff = 0` vs serial):**
+    - **`1× Arc Pro B70` (`XeBit4.9`, 4-domain mean, Serial `117.1 tok/s`):** `K=2` `178.7 -> 189.6 tok/s` (`+6.1%`), **`K=3` `173.9 -> 202.2 tok/s` (`+16.3%`, peak `223.4 tok/s` on edit, `+45.0 tok/s`)**. `K=3` now beats `K=2` across every domain (`d1: ~51% -> 77–81%`, `d2: ~30–44% -> 64–86%`).
+    - **`2× Arc Pro B70 --tp 2` (`XeBit4.9`, code, Serial `142.7 tok/s`):** `K=2` `217.7 -> 240.5 tok/s`, **`K=3` `204.9 -> 256.0 tok/s` (`+51.1 tok/s`, `+24.9%`, `2.93 tok/step`)**.
+    - **`B580-cap 11.2 GiB` (`XeBit4.3`, `--moe-cache-slots auto`, capped-B70):** Code: Plain `92.0` (`K=128`) · DFlash-2 `131.2` (`K=104`) · **`1207` MTP `K=3` `141.7 tok/s` (`K=117`, `+54%` vs plain, `+10.5` faster than DFlash-2)**. Prose: Plain `97.3` · DFlash-2 `117.4` · **`1207` MTP `K=2` `131.3 tok/s` (`+35%` vs plain, `+13.9` faster than DFlash-2)**.
+    - **`B50-cap 15.0 GiB` (`XeBit4.3`, `--moe-cache-slots auto`, capped-B70):** Code: Plain `94.3` · DFlash-2 `163.2` · **`1207` MTP `K=3` `160.5 tok/s`**. Prose: Plain `97.3` · DFlash-2 `135.3` · **`1207` MTP `K=2` `136.7 tok/s`**.
+- **Upgrade guide:** [`docs/AGENT-UPGRADE-v0.8.1.md`](docs/AGENT-UPGRADE-v0.8.1.md) + refreshed Quick Card Picker (`AGENTS.md`, `README.md`, `docs/HARDWARE-SETUP-GUIDE.md`).
+
+### Fixed
+- **DFlash-2 Tier-2 prefix cache on prompts `> 2,048` tokens (`src/qwen4_prefix_cache.hpp`, `src/main.cpp`):** Both single-slot and `--max-concurrent 2` Qwen4 DFlash-2 previously skipped all Tier-2 mid-prompt checkpoints whenever `n_prompt > 2,048` (`sliding_window`), causing 0% context reuse on follow-ups in long coding chats when `<think>` was stripped. Replaced with `Q4DFlashIngestTracker`, which ingests only the `2,048`-token window before each active system split, ladder rung, and tail checkpoint (plus the prompt end), restoring full Tier-2 reuse at any context length with bit-exact greedy parity (`ndiff = 0` vs `--no-prefix-cache`).
+
+---
+
 ## [0.8.0] - 2026-12-07
 
 > **Upgrading from `v0.7.1` or running via Docker?** Follow [`docs/AGENT-UPGRADE-v0.8.0.md`](docs/AGENT-UPGRADE-v0.8.0.md) and [`docs/HARDWARE-SETUP-GUIDE.md`](docs/HARDWARE-SETUP-GUIDE.md).

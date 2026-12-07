@@ -1,4 +1,4 @@
-# Hardware Setup & Expectations Guide (`xe-serve v0.8.0`)
+# Hardware Setup & Expectations Guide (`xe-serve v0.8.1`)
 
 Quick-start routes, exact launch commands, and honest performance expectations for every Intel Arc Battlemage (`bmg_g21` / `bmg_g31`) card tier and host RAM budget.
 
@@ -16,13 +16,14 @@ Quick-start routes, exact launch commands, and honest performance expectations f
 
 1. **Driver & permissions:** Linux `xe` DRM + Intel Level Zero runtime; user in `render` and `video` groups (`/dev/dri/renderD128` readable).
 2. **Kernel pack compatibility:**
-   - **From `v0.7.1` -> `v0.8.0`:** **New kernel pack.** `kernels/xe2_ops.cl` adds `gemma4_dense_post_ffn_bf16` (`35 -> 36` kernels, `0 B` spill on `bmg_g21` and `bmg_g31`; still `19` modules and `57` files).
+   - **From `v0.8.0` -> `v0.8.1`:** **Zero kernel changes.** `v0.8.1` reuses the `v0.8.0` kernel pack (`KERNEL_PACK_VERSION="v0.8.0"`); only the C++ binary rebuilds.
+   - **From `v0.7.1` -> `v0.8.0+`:** **New kernel pack.** `kernels/xe2_ops.cl` adds `gemma4_dense_post_ffn_bf16` (`35 -> 36` kernels, `0 B` spill on `bmg_g21` and `bmg_g31`; still `19` modules and `57` files).
    - **From `v0.6.0` or earlier:** Kernel packs are **ABI-incompatible** (`install.sh` fails closed rather than mixing them).
    - Refresh via `./install.sh --install-bin` or rebuild locally with `intel-ocloc`:
      ```bash
      bash kernels/build_all.sh
      cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
-     ./build/xe-serve --version   # xe-serve 0.8.0
+     ./build/xe-serve --version   # xe-serve 0.8.1
      ```
 3. **Bit-exact serving note:** Default `--serve` enables the Tier-2 hybrid prefix cache (aligned to natural 64-row GDN boundaries since PR #30, with async GPU D2D+BCS capture in `v0.7.1`). Pass `--no-prefix-cache` if you need to disable caching altogether.
 4. **Keep the display off the inference GPU (Issue #29):** A desktop compositor (or browser) rendering on the same Arc card throttles decode. Reported symptom on `1× Arc Pro B70` (`Qwen4-35B-A3B-XeBit4.9`): GPU utilization stuck at `43–55%` and serial decode at about half speed. Fix: move all monitors to the iGPU (or run the card headless). Community result on `v0.7.1`: serial decode **`75.5 tok/s`** with the desktop on the card → **`107.8 tok/s`** after moving the display off it. One CPU core at `100%` during decode is normal (`L0Runtime::sync()` busy-waits on `zeCommandListHostSynchronize` for low-latency completion).
@@ -211,10 +212,12 @@ Make the checkpoint with `tools/quantize_gemma4_12b_xebit4.py` (steps in [`AGENT
 
 ---
 
-## 3. Agent Quick-Reference Flags (`v0.8.0`)
+## 3. Agent Quick-Reference Flags (`v0.8.1`)
 
 | Goal | Exact Flags | Notes |
 |---|---|---|
+| Drop-in `1207` MTP head upgrade (`v0.8.1`) | `--mtp-weights <file.safetensors> --mtp-k 3` | Standalone `440.9 MiB` upgrade for existing Qwen4 XeBit checkpoints (`SergiioB/Qwen4-35B-A3B-PLE`); fresh HF downloads already bundle it |
+| Dual concurrent `100K+` chats w/ DFlash-2 (`v0.8.1`) | `--dflash <dir> --dflash-k 7 --max-concurrent 2 --prefix-cache-mb 8192` | `v0.8.1` fixes Tier-2 prefix snapshots past `2,048` tokens; `8192 MiB` (or `--kv-quant int8`) fits two `124K` snapshots in RAM |
 | Zero-config multi-GPU topology | `--pp auto --devices all` | Picks minimum resident cards or auto-enables 3-tier offload |
 | Explicit pipeline parallelism | `--pp <N> [--pp-split i,j,...]` | P2P hop (`~9.5 us` `M=1`) with pinned-host fallback |
 | Keep short requests snappy during long prefill | `--decode-steps-per-prefill <N>` | Interleaves decode steps during prefill in `--serve` (PR #32) |
