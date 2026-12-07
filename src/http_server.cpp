@@ -1184,6 +1184,7 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
             return false;
         }
         std::vector<ChatMessage> msgs;
+        std::vector<std::pair<size_t, size_t>> msg_images; // per message: [first, count) into greq.images
         const auto& jmsgs = jbody.at("messages");
         for (size_t mi = 0; mi < jmsgs.arr.size(); ++mi) {
             const auto& jm = jmsgs.arr[mi];
@@ -1200,6 +1201,7 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
                             "]: expected system, user, assistant, tool or developer";
                 return false;
             }
+            const size_t first_image = greq.images.size();
             if (jm.has("content")) {
                 std::string cerr;
                 if (!extract_message_content(jm.at("content"), cfg.vision, cfg.vision_probe, m, greq.images, cerr)) {
@@ -1207,6 +1209,7 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
                     return false;
                 }
             }
+            msg_images.emplace_back(first_image, greq.images.size() - first_image);
             if (m.role == "assistant") {
                 // Prior-turn reasoning is rendered back into the template; `reasoning` wins
                 // over the deprecated `reasoning_content` spelling.
@@ -1234,6 +1237,17 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
         } catch (const std::invalid_argument& ex) {
             e.message = ex.what();
             return false;
+        }
+        if (!greq.images.empty()) {
+            // The vision encoder pairs images with <|image_pad|> runs by position, so images follow the
+            // rendered order (tool turns may be reordered to match assistant.tool_calls[].id).
+            std::vector<RequestImage> rendered;
+            rendered.reserve(greq.images.size());
+            for (size_t mi : tok.chat_image_message_order(cfg.model_family, msgs, p.chat_opt)) {
+                const auto [first, count] = msg_images[mi];
+                for (size_t k = 0; k < count; ++k) rendered.push_back(std::move(greq.images[first + k]));
+            }
+            greq.images = std::move(rendered);
         }
         greq.system_prefix_tokens = chat_system_prefix_tokens(tok, cfg.model_family, msgs, p.chat_opt, greq.prompt_ids);
     } else {

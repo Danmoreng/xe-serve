@@ -1054,6 +1054,25 @@ bool Tokenizer::supports_tool_calling(const std::string& model_family) const {
 
 void Tokenizer::build_chat_spans(const std::string& model_family, const std::vector<ChatMessage>& messages,
                                  const ChatTemplateOptions& opt, std::vector<ChatSpan>& spans) const {
+    std::vector<const ChatMessage*> image_msgs;
+    render_chat_spans(model_family, messages, opt, spans, image_msgs);
+    // The vision encoder pairs images with <|image_pad|> runs by count; an image the template dropped
+    // would surface later as an M-RoPE alignment failure, after the image was already decoded.
+    for (size_t i = 0; i < messages.size(); ++i) {
+        const auto& m = messages[i];
+        const bool has_image = std::ranges::any_of(m.parts, [](const ChatContentPart& p) {
+            return p.kind == ChatContentPart::Kind::Image;
+        });
+        if (has_image && std::ranges::find(image_msgs, &m) == image_msgs.end()) {
+            throw std::invalid_argument("messages[" + std::to_string(i) + "]: image content is not supported in '" +
+                                        m.role + "' messages for model family '" + model_family + "'");
+        }
+    }
+}
+
+void Tokenizer::render_chat_spans(const std::string& model_family, const std::vector<ChatMessage>& messages,
+                                  const ChatTemplateOptions& opt, std::vector<ChatSpan>& spans,
+                                  std::vector<const ChatMessage*>& image_msgs) const {
     const bool thinking = opt.enable_thinking && opt.effort != ThinkEffort::Off;
     const bool add_gen = opt.add_generation_prompt;
     spans.clear();
@@ -1065,6 +1084,7 @@ void Tokenizer::build_chat_spans(const std::string& model_family, const std::vec
             dt(msg.content);
             return;
         }
+        image_msgs.push_back(&msg);
         const int32_t vs_id = token_to_id("<|vision_start|>");
         const int32_t im_id = token_to_id("<|image_pad|>");
         const int32_t ve_id = token_to_id("<|vision_end|>");
@@ -1236,7 +1256,7 @@ void Tokenizer::build_chat_spans(const std::string& model_family, const std::vec
                 }
             } else if (m.role == "tool") {
                 sp("<|im_start|>tool\n");
-                dt(m.content);
+                emit_qwen4_content(m);
                 sp("\n");
             } else {
                 std::string role = (m.role == "developer") ? "system" : m.role;
@@ -1485,6 +1505,21 @@ std::string Tokenizer::chat_tool_choice_prefill(const std::string& model_family,
         }
     }
     return "";
+}
+
+std::vector<size_t> Tokenizer::chat_image_message_order(const std::string& model_family,
+                                                        const std::vector<ChatMessage>& messages,
+                                                        const ChatTemplateOptions& opt) const {
+    std::vector<ChatSpan> spans;
+    std::vector<const ChatMessage*> image_msgs;
+    render_chat_spans(model_family, messages, opt, spans, image_msgs);
+    std::vector<size_t> order;
+    for (const ChatMessage* m : image_msgs) {
+        if (std::ranges::any_of(m->parts, [](const ChatContentPart& p) { return p.kind == ChatContentPart::Kind::Image; })) {
+            order.push_back((size_t)(m - messages.data()));
+        }
+    }
+    return order;
 }
 
 std::string Tokenizer::apply_chat_template(

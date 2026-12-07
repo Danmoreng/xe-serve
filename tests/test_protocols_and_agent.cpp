@@ -653,6 +653,96 @@ void test_vision_protocols_and_vram_sizing() {
               "responses vision on: passes input_image as OpenAI image_url");
     }
 
+    // 3b. Issue #46: images inside tool results reach the chat body as image_url parts on vision
+    // servers, keep the text-only placeholder otherwise, and keep the text-only result unchanged.
+    {
+        JsonVal in = JsonParser::parse(R"({
+            "model": "qwen4",
+            "max_tokens": 64,
+            "messages": [
+                {"role": "user", "content": "Take a screenshot"},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_01", "name": "shot", "input": {}}]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_01", "content": [
+                        {"type": "text", "text": "Captured:"},
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}},
+                        {"type": "text", "text": "done"}
+                    ]},
+                    {"type": "text", "text": "What do you see?"}
+                ]}
+            ]
+        })");
+        JsonVal out_on, out_off;
+        std::string err;
+        std::vector<std::string> w_on, w_off;
+        check(anthropic::translate_request(in, out_on, err, w_on, true, /*vision_enabled=*/true),
+              "anthropic vision on: tool_result with image translates cleanly");
+        const auto& tool = out_on.at("messages").arr[2];
+        const auto& tc = tool.at("content");
+        check(tool.at("role").str == "tool" && tool.at("tool_call_id").str == "toolu_01" &&
+              tc.type == JsonVal::Array && tc.arr.size() == 3 &&
+              tc.arr[0].at("type").str == "text" && tc.arr[0].at("text").str == "Captured:\n" &&
+              tc.arr[1].at("type").str == "image_url" &&
+              tc.arr[1].at("image_url").at("url").str == "data:image/png;base64,iVBORw0KGgo=" &&
+              tc.arr[2].at("type").str == "text" && tc.arr[2].at("text").str == "\ndone" && w_on.empty(),
+              "anthropic vision on: tool_result image becomes an image_url part between its texts");
+        check(out_on.at("messages").arr[3].at("role").str == "user" &&
+              out_on.at("messages").arr[3].at("content").str == "What do you see?",
+              "anthropic vision on: user text after tool_result stays a separate user turn");
+        check(anthropic::translate_request(in, out_off, err, w_off, true, /*vision_enabled=*/false) &&
+                  out_off.at("messages").arr[2].at("content").type == JsonVal::String &&
+                  out_off.at("messages").arr[2].at("content").str ==
+                      std::string("Captured:\n") + proto::kImageOmitted + "\ndone",
+              "anthropic vision off: tool_result image keeps the text placeholder");
+
+        JsonVal bad = JsonParser::parse(R"({"model":"qwen4","max_tokens":8,"messages":[{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"t","content":[{"type":"image","source":{"type":"url","url":"https://x/y.png"}}]}]}]})");
+        check(!anthropic::translate_request(bad, out_on, err, w_on, true, /*vision_enabled=*/true) &&
+                  has_substr(err, "messages.0.content: image.source.url only supports inline data:image"),
+              "anthropic vision on: remote tool_result image URL fails closed");
+
+        JsonVal text_only = JsonParser::parse(R"({"model":"qwen4","max_tokens":8,"messages":[{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"t","content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]}]}]})");
+        check(anthropic::translate_request(text_only, out_on, err, w_on, true, /*vision_enabled=*/true) &&
+                  out_on.at("messages").arr[0].at("content").type == JsonVal::String &&
+                  out_on.at("messages").arr[0].at("content").str == "a\nb",
+              "anthropic vision on: text-only tool_result stays a plain string");
+    }
+    {
+        JsonVal in = JsonParser::parse(R"({
+            "model": "qwen4",
+            "input": [
+                {"type": "message", "role": "user", "content": "Take a screenshot"},
+                {"type": "function_call", "call_id": "call_1", "name": "shot", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_1", "output": [
+                    {"type": "input_text", "text": "Captured:"},
+                    {"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo="}
+                ]},
+                {"type": "function_call_output", "call_id": "call_2", "output": "plain"}
+            ]
+        })");
+        JsonVal out_on, out_off;
+        std::string err;
+        std::vector<std::string> warnings;
+        std::set<std::string> custom_tools;
+        check(responses::translate_request(in, out_on, err, warnings, custom_tools, /*vision_enabled=*/true),
+              "responses vision on: function_call_output with image translates cleanly");
+        const auto& tool = out_on.at("messages").arr[2];
+        const auto& tc = tool.at("content");
+        check(tool.at("role").str == "tool" && tool.at("tool_call_id").str == "call_1" &&
+              tc.type == JsonVal::Array && tc.arr.size() == 2 &&
+              tc.arr[0].at("text").str == "Captured:" && tc.arr[1].at("type").str == "image_url" &&
+              tc.arr[1].at("image_url").at("url").str == "data:image/png;base64,iVBORw0KGgo=",
+              "responses vision on: function_call_output image becomes an image_url part");
+        check(out_on.at("messages").arr[3].at("content").type == JsonVal::String &&
+              out_on.at("messages").arr[3].at("content").str == "plain",
+              "responses vision on: text-only function_call_output stays a plain string");
+        check(responses::translate_request(in, out_off, err, warnings, custom_tools, /*vision_enabled=*/false) &&
+                  out_off.at("messages").arr[2].at("content").type == JsonVal::String &&
+                  has_substr(out_off.at("messages").arr[2].at("content").str, proto::kImageOmitted),
+              "responses vision off: function_call_output image keeps the text placeholder");
+    }
+
     // 4. Capabilities parser reads vision & vision_vram_mib
     {
         agent::ServerCapabilities cap;

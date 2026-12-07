@@ -114,6 +114,12 @@ public:
     PromptReasoning chat_prompt_reasoning(const std::string& model_family, const ChatTemplateOptions& opt) const;
     // Assistant prefix forced by tool_choice="required" / {"type":"function",...} when thinking is off.
     std::string chat_tool_choice_prefill(const std::string& model_family, const ChatTemplateOptions& opt) const;
+    // Indices of the messages carrying image parts, in the order the template renders their
+    // <|image_pad|> runs. Tool turns may be reordered to match assistant.tool_calls[].id, so this can
+    // differ from request order; request images must be passed to the vision encoder in this order.
+    std::vector<size_t> chat_image_message_order(const std::string& model_family,
+                                                 const std::vector<ChatMessage>& messages,
+                                                 const ChatTemplateOptions& opt) const;
     std::string decode(const std::vector<int32_t>& ids, bool skip_special = true) const;
     std::string decode_token_raw(int32_t id, bool skip_special = false) const;
     bool is_special_token(int32_t id) const;
@@ -196,8 +202,14 @@ private:
         int32_t direct_token = -1;
         int direct_count = 0;
     };
+    // Renders the template, then fails closed (std::invalid_argument) when a message carries image
+    // parts the template did not render: every image must become exactly one <|image_pad|> run.
     void build_chat_spans(const std::string& model_family, const std::vector<ChatMessage>& messages,
                           const ChatTemplateOptions& opt, std::vector<ChatSpan>& spans) const;
+    // `image_msgs` receives every message whose image parts were rendered as vision spans.
+    void render_chat_spans(const std::string& model_family, const std::vector<ChatMessage>& messages,
+                           const ChatTemplateOptions& opt, std::vector<ChatSpan>& spans,
+                           std::vector<const ChatMessage*>& image_msgs) const;
 
     // GPT-2 ByteLevel tables
     std::array<std::string, 256> byte_to_utf8_;
