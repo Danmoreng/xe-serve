@@ -1163,6 +1163,10 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
         }
     }
     use_xmx_dense_  = env_switch("XE_QWEN4_XMX_DENSE", true);
+    k_x4_bf16_dpas_m1_sk16_  = l0_.get_kernel(mod_q4_128_, "qwen4_x4_bf16_dpas_m1_sk16_n1");
+    k_x4_bf16_dpas_m1_sk4_   = l0_.get_kernel(mod_q4_128_, "qwen4_x4_bf16_dpas_m1_sk4_n2");
+    k_x4_bf16_dpas_m4_sk16_  = l0_.get_kernel(mod_q4_128_, "qwen4_x4_bf16_dpas_m4_sk16_n1");
+    k_x4_bf16_dpas_m4_sk4_   = l0_.get_kernel(mod_q4_128_, "qwen4_x4_bf16_dpas_m4_sk4_n2");
     k_x4_bf16_dpas_m8_sk16_  = l0_.get_kernel(mod_q4_128_, "qwen4_x4_bf16_dpas_m8_sk16_n1");
     k_x4_bf16_dpas_m8_sk4_   = l0_.get_kernel(mod_q4_128_, "qwen4_x4_bf16_dpas_m8_sk4_n2");
     k_x4_bf16_dpas_m16_sk16_ = l0_.get_kernel(mod_q4_128_, "qwen4_x4_bf16_dpas_m16_sk16_n1");
@@ -2694,7 +2698,23 @@ void Qwen4Engine::launch_linear(const Q4Linear& lin, void* x, void* out, int M, 
             xr = d_dense_x_rot_;
         }
         const bool use_sk16 = (lin.N <= 4096 && lin.K >= 2048);
-        if (M <= 8) {
+        if (M == 1) {
+            if (use_sk16) {
+                l0_.launch(k_x4_bf16_dpas_m1_sk16_, (uint32_t)((lin.N + 15) / 16), 1u, 1u, 256u, 1u, 1u,
+                           xr, lin.q_pack, lin.u_pack, lin.d_row, lin.bias_corr, out, M, lin.N, lin.K);
+            } else {
+                l0_.launch(k_x4_bf16_dpas_m1_sk4_, (uint32_t)((lin.N + 31) / 32), 1u, 1u, 128u, 1u, 1u,
+                           xr, lin.q_pack, lin.u_pack, lin.d_row, lin.bias_corr, out, M, lin.N, lin.K);
+            }
+        } else if (M <= 4) {
+            if (use_sk16) {
+                l0_.launch(k_x4_bf16_dpas_m4_sk16_, (uint32_t)((lin.N + 15) / 16), 1u, 1u, 256u, 1u, 1u,
+                           xr, lin.q_pack, lin.u_pack, lin.d_row, lin.bias_corr, out, M, lin.N, lin.K);
+            } else {
+                l0_.launch(k_x4_bf16_dpas_m4_sk4_, (uint32_t)((lin.N + 31) / 32), 1u, 1u, 128u, 1u, 1u,
+                           xr, lin.q_pack, lin.u_pack, lin.d_row, lin.bias_corr, out, M, lin.N, lin.K);
+            }
+        } else if (M <= 8) {
             if (use_sk16) {
                 l0_.launch(k_x4_bf16_dpas_m8_sk16_, (uint32_t)((lin.N + 15) / 16), 1u, 1u, 256u, 1u, 1u,
                            xr, lin.q_pack, lin.u_pack, lin.d_row, lin.bias_corr, out, M, lin.N, lin.K);

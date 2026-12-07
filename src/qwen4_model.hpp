@@ -363,6 +363,10 @@ public:
     int minv_m_max_ = 8;
     bool ple_fast_gemv_ = true;  // XE_PLE_FAST_GEMV (default 1): see launch_ple_linear
     bool use_xmx_dense_ = true; // XE_QWEN4_XMX_DENSE (default 1; =0 disables): native BF16 XMX DPAS on pre-rotated XeBit4 dense projections (M=1..16)
+    ze_kernel_handle_t k_x4_bf16_dpas_m1_sk16_  = nullptr;
+    ze_kernel_handle_t k_x4_bf16_dpas_m1_sk4_   = nullptr;
+    ze_kernel_handle_t k_x4_bf16_dpas_m4_sk16_  = nullptr;
+    ze_kernel_handle_t k_x4_bf16_dpas_m4_sk4_   = nullptr;
     ze_kernel_handle_t k_x4_bf16_dpas_m8_sk16_  = nullptr;
     ze_kernel_handle_t k_x4_bf16_dpas_m8_sk4_   = nullptr;
     ze_kernel_handle_t k_x4_bf16_dpas_m16_sk16_ = nullptr;
