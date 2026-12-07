@@ -44,6 +44,20 @@ static Run feed(const std::string& family, PromptReasoning prompt, std::initiali
     return r;
 }
 
+// Token-level feed: each piece carries its token id (-1 = ordinary text), as the HTTP server passes them.
+static Run feed_ids(PromptReasoning prompt, int32_t tool_id, std::initializer_list<std::pair<int32_t, std::string>> pieces) {
+    Tokenizer::ReasoningSplitter s("qwen4_moe", prompt);
+    s.set_tool_call_token(tool_id);
+    Run r;
+    for (const auto& [id, p] : pieces) r.deltas.push_back(s.push(id, p));
+    r.deltas.push_back(s.finish());
+    for (const auto& d : r.deltas) {
+        r.reasoning += d.reasoning;
+        r.content += d.content;
+    }
+    return r;
+}
+
 static ChatTemplateOptions thinking_opts(bool enable, ThinkEffort effort) {
     ChatTemplateOptions o;
     o.enable_thinking = enable;
@@ -133,6 +147,47 @@ static void test_tag_edges() {
     CHECK(gemma_closed.reasoning == "plan" && gemma_closed.content == "ok");
 }
 
+// #48: with tools, a <tool_call> token inside the reasoning block ends it,
+// and the token is passed on as content so the tool-call parser sees the call.
+static void test_tool_call_ends_reasoning() {
+    constexpr int32_t TC = 248058;
+    const std::string body = "\n<function=get_weather>\n<parameter=city>\nMadrid\n</parameter>\n</function>\n";
+    // Open prompt, no </think>: reasoning stops at the call, the call is content.
+    const Run open = feed_ids(PromptReasoning::Open, TC, {{-1, "Let me check"}, {-1, " the weather.\n"},
+                                                         {TC, "<tool_call>"}, {-1, body}, {-1, "</tool_call>"}});
+    CHECK(open.reasoning == "Let me check the weather.\n");
+    CHECK(open.content == "<tool_call>" + body + "</tool_call>");
+    CHECK(open.deltas[2].reasoning.empty() && open.deltas[2].content == "<tool_call>");
+    // Without the tool token (no tools in the request) nothing changes: it all stays reasoning.
+    const Run off = feed_ids(PromptReasoning::Open, -1, {{-1, "plan "}, {TC, "<tool_call>"}, {-1, body}});
+    CHECK(off.reasoning == "plan <tool_call>" + body && off.content.empty());
+    // Only the special token counts: the same text spelled as ordinary tokens stays reasoning.
+    const Run text = feed_ids(PromptReasoning::Open, TC, {{-1, "I will emit "}, {-1, "<tool_call>"}, {-1, " next"}});
+    CHECK(text.reasoning == "I will emit <tool_call> next" && text.content.empty());
+    // A partial end tag held back at the call boundary is reasoning text, not lost.
+    const Run partial = feed_ids(PromptReasoning::Open, TC, {{-1, "a</th"}, {TC, "<tool_call>"}});
+    CHECK(partial.reasoning == "a</th" && partial.content == "<tool_call>");
+    // A </think> the model still emits after the call is dropped; other text after it is content.
+    const Run late = feed_ids(PromptReasoning::Open, TC, {{-1, "plan"}, {TC, "<tool_call>"}, {-1, body},
+                                                         {-1, "</tool_call>"}, {-1, "</think>"}, {-1, "\n"}});
+    CHECK(late.reasoning == "plan" && late.content == "<tool_call>" + body + "</tool_call>\n");
+    // The normal order (</think> first) is unchanged.
+    const Run normal = feed_ids(PromptReasoning::Open, TC, {{-1, "plan"}, {-1, "</think>"}, {-1, "\n\n"},
+                                                           {TC, "<tool_call>"}, {-1, body}});
+    CHECK(normal.reasoning == "plan" && normal.content == "<tool_call>" + body);
+    // A call straight after the prompt's <think> carries no reasoning.
+    const Run direct = feed_ids(PromptReasoning::Open, TC, {{TC, "<tool_call>"}, {-1, body}});
+    CHECK(direct.reasoning.empty() && direct.content == "<tool_call>" + body);
+    // Closed prompt, model-opened block: the held reasoning is released at the call; a blank block is dropped.
+    const Run held = feed_ids(PromptReasoning::Closed, TC, {{-1, "<think>"}, {-1, "\nplan\n"}, {TC, "<tool_call>"}});
+    CHECK(held.reasoning == "\nplan\n" && held.content == "<tool_call>");
+    const Run blank = feed_ids(PromptReasoning::Closed, TC, {{-1, "<think>"}, {-1, "\n\n"}, {TC, "<tool_call>"}});
+    CHECK(blank.reasoning.empty() && blank.content == "<tool_call>");
+    // Outside a reasoning block the token is ordinary content.
+    const Run none = feed_ids(PromptReasoning::None, TC, {{-1, "Sure. "}, {TC, "<tool_call>"}});
+    CHECK(none.reasoning.empty() && none.content == "Sure. <tool_call>");
+}
+
 // chat_prompt_reasoning must describe the generation prompt each template actually renders.
 static void check_family(const Tokenizer& tok, const std::string& fam, bool thinking) {
     const std::vector<ChatMessage> msgs{{"user", "hi"}};
@@ -187,6 +242,7 @@ int main() {
         {"--no-think: closed prompt keeps the answer in content", test_no_think_regression},
         {"thinking on: open prompt streams reasoning, then content", test_thinking_on},
         {"tag edges: split tags, text around blocks, other families", test_tag_edges},
+        {"tool call inside the reasoning block ends it (#48)", test_tool_call_ends_reasoning},
         {"family matrix: chat_prompt_reasoning matches the rendered prompt", test_family_matrix},
     };
     for (const auto& s : sections) {

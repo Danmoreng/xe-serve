@@ -23,8 +23,10 @@ public:
 
     ThinkingBudget() = default;
 
-    ThinkingBudget(int budget_tokens, bool starts_in_thinking, int open_id, int close_id)
-        : budget_(budget_tokens), open_id_(open_id), close_id_(close_id) {
+    // tool_call_id (optional, tool requests): a tool-call start token inside the block ends it too, so
+    // the budget never forces close_id_ into the middle of a tool call.
+    ThinkingBudget(int budget_tokens, bool starts_in_thinking, int open_id, int close_id, int tool_call_id = -1)
+        : budget_(budget_tokens), open_id_(open_id), close_id_(close_id), tool_call_id_(tool_call_id) {
         if (budget_ < 0 || close_id_ < 0) {
             phase_ = Phase::Disabled;
         } else if (starts_in_thinking) {
@@ -58,7 +60,7 @@ public:
             return;
         }
         // Phase::InThink
-        if (tok == close_id_) {
+        if (tok == close_id_ || (tool_call_id_ >= 0 && tok == tool_call_id_)) {
             phase_ = Phase::Closed;
         } else {
             ++thinking_tokens_;
@@ -103,6 +105,7 @@ private:
     int budget_ = -1;
     int open_id_ = -1;
     int close_id_ = -1;
+    int tool_call_id_ = -1;
     int thinking_tokens_ = 0;
     bool forced_ = false;
 };

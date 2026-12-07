@@ -1292,6 +1292,9 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
         greq.starts_in_thinking = starts_in_thinking;
         greq.thinking_open_id = rsplit_tb.start_tag().empty() ? -1 : tok.token_to_id(rsplit_tb.start_tag());
         greq.thinking_close_id = rsplit_tb.end_tag().empty() ? -1 : tok.token_to_id(rsplit_tb.end_tag());
+        // Tool requests: a tool call that starts before </think> also ends the reasoning block (#48).
+        greq.thinking_tool_call_id =
+            (p.tools_enabled && rsplit_tb.start_tag() == "<think>") ? tok.token_to_id("<tool_call>") : -1;
     }
     if (vocab_cache) {
         const PromptReasoning prompt_reasoning = is_chat ? tok.chat_prompt_reasoning(cfg.model_family, p.chat_opt) : PromptReasoning::None;
@@ -1351,6 +1354,7 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
 
     Tokenizer::StreamDecoder sdec(tok, /*skip_special=*/false);
     Tokenizer::ReasoningSplitter rsplit(cfg.model_family, prompt_reasoning);
+    rsplit.set_tool_call_token(p.greq.thinking_tool_call_id);
     StopStringFilter stop_filter(p.greq.stop_strings);
     const bool gemma = (cfg.model_family == "gemma4");
     ToolCallStreamParser tool_parser(p.tool_schemas, gemma,

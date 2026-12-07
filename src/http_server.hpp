@@ -41,6 +41,8 @@ struct GenerateRequest {
     bool starts_in_thinking = false;
     int thinking_open_id = -1;
     int thinking_close_id = -1;
+    // Tool requests on <think> families: the <tool_call> token, which also ends a reasoning block; -1 = none.
+    int thinking_tool_call_id = -1;
 };
 
 enum class PrefixCacheResult { Disabled, Live, Snapshot, Miss };

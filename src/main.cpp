@@ -1909,7 +1909,7 @@ public:
             // top_k 0 (disabled) or > 64 must not be silently truncated to the top 64 candidates.
             full_vocab = (r.structured != nullptr) || (r.sampling.needs_cpu_selection() && !r.sampling.uses_gpu_topk());
             thinking_budget = xe2::ThinkingBudget(r.thinking_token_budget, r.starts_in_thinking,
-                                                  r.thinking_open_id, r.thinking_close_id);
+                                                  r.thinking_open_id, r.thinking_close_id, r.thinking_tool_call_id);
         }
     };
 
@@ -4622,7 +4622,7 @@ static int run_main(int argc, char** original_argv) {
                 GenerateStats st;
                 SessionIO io = make_server_io(req, std::move(cb), st);
                 xe2::ThinkingBudget tb(req.thinking_token_budget, req.starts_in_thinking,
-                                       req.thinking_open_id, req.thinking_close_id);
+                                       req.thinking_open_id, req.thinking_close_id, req.thinking_tool_call_id);
                 if (tb.enabled()) io.thinking_budget = &tb;
                 Qwen4PromptVision vision(vision_enc.get(), req.prompt_ids, req.images);
                 run_qwen4_any(tp_engine, dflash.get(), dflash_k, req.prompt_ids, chunk, req.max_tokens,
@@ -4941,7 +4941,7 @@ static int run_main(int argc, char** original_argv) {
                 GenerateStats st;
                 SessionIO io = make_server_io(req, std::move(cb), st);
                 xe2::ThinkingBudget tb(req.thinking_token_budget, req.starts_in_thinking,
-                                       req.thinking_open_id, req.thinking_close_id);
+                                       req.thinking_open_id, req.thinking_close_id, req.thinking_tool_call_id);
                 if (tb.enabled()) io.thinking_budget = &tb;
                 Qwen4PromptVision vision(vision_enc.get(), req.prompt_ids, req.images);
                 run_qwen4_any(engine, dflash.get(), dflash_k, req.prompt_ids, chunk, req.max_tokens,
