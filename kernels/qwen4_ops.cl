@@ -561,6 +561,8 @@ kernel void qwen4_ple_dilated_conv_add_bf16(
 // 8. Qwen4 GDN Per-Head Gated RMSNorm with SIGMOID gate (Risk #1 & #2)
 //    y[v] = bf16(rmsnorm(o, eps)) * norm_w[v] * sigmoid(z[v])
 //    Grid: (Hv, M, 1), Local: (128, 1, 1)
+// 8b. GDN Gated RMSNorm + Sigmoid Gate: 1 SG per 128-dim head, 8 heads/WG, 0 barriers, 0 SLM!
+//     Grid: (ceil(Hv / 8), M, 1), Local: (128, 1, 1)
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_gdn_norm_sigmoid_gate_bf16(
     global const ushort* restrict o_in,    // [M, Hv*128]
@@ -572,34 +574,33 @@ kernel void qwen4_gdn_norm_sigmoid_gate_bf16(
     const int Hv,
     const float eps
 ) {
-    int hv   = (int)get_group_id(0);
-    int m    = (int)get_group_id(1);
-    int lid  = (int)get_local_id(0);
-    int sg   = lid >> 4;
-    int lane = lid & 15;
-    local float sg_sq[8];
+    const int hv = (int)get_group_id(0) * 8 + (int)get_sub_group_id();
+    const int m  = (int)get_group_id(1);
+    if (hv >= Hv) return;
 
-    long o_off = (long)m * (Hv * 128) + hv * 128 + lid;
-    long z_off = (long)m * z_stride + z_offset + hv * 128 + lid;
+    const long o_base = (long)m * (Hv * 128) + (long)hv * 128;
+    const long z_base = (long)m * z_stride + z_offset + (long)hv * 128;
 
-    float ov = bf16_to_f32(o_in[o_off]);
-    float zv = bf16_to_f32(z_in[z_off]);
+    const ushort8 ov_u = intel_sub_group_block_read_us8(o_in + o_base);
+    const ushort8 zv_u = intel_sub_group_block_read_us8(z_in + z_base);
+    const ushort8 nw_u = intel_sub_group_block_read_us8(norm_w);
 
-    float sq = sub_group_reduce_add(ov * ov);
-    if (lane == 0) sg_sq[sg] = sq;
-    barrier(CLK_LOCAL_MEM_FENCE);
-    if (sg == 0) {
-        float t = (lane < 8) ? sg_sq[lane] : 0.0f;
-        t = sub_group_reduce_add(t);
-        if (lane == 0) sg_sq[0] = rsqrt(t / 128.0f + eps);
-    }
-    barrier(CLK_LOCAL_MEM_FENCE);
-    float inv_r = sg_sq[0];
+    const float8 ov = (float8)(
+        bf16_to_f32(ov_u.s0), bf16_to_f32(ov_u.s1), bf16_to_f32(ov_u.s2), bf16_to_f32(ov_u.s3),
+        bf16_to_f32(ov_u.s4), bf16_to_f32(ov_u.s5), bf16_to_f32(ov_u.s6), bf16_to_f32(ov_u.s7));
+    const float sq_sum =
+        fma(ov.s0, ov.s0, fma(ov.s1, ov.s1, fma(ov.s2, ov.s2, fma(ov.s3, ov.s3,
+        fma(ov.s4, ov.s4, fma(ov.s5, ov.s5, fma(ov.s6, ov.s6, ov.s7 * ov.s7)))))));
+    const float inv_r = rsqrt(sub_group_reduce_add(sq_sum) / 128.0f + eps);
 
-    float xn = bf16_to_f32(f32_to_bf16(ov * inv_r));
-    float nw = bf16_to_f32(norm_w[lid]);
-    float gate = 1.0f / (1.0f + exp(-zv));
-    y_out[o_off] = f32_to_bf16((xn * nw) * gate);
+    #define Q4_GDN_NG_LANE(COMP) \
+        f32_to_bf16((bf16_to_f32(f32_to_bf16(ov.COMP * inv_r)) * bf16_to_f32(nw_u.COMP)) * \
+                    (1.0f / (1.0f + exp(-bf16_to_f32(zv_u.COMP)))))
+    const ushort8 yv = (ushort8)(
+        Q4_GDN_NG_LANE(s0), Q4_GDN_NG_LANE(s1), Q4_GDN_NG_LANE(s2), Q4_GDN_NG_LANE(s3),
+        Q4_GDN_NG_LANE(s4), Q4_GDN_NG_LANE(s5), Q4_GDN_NG_LANE(s6), Q4_GDN_NG_LANE(s7));
+    #undef Q4_GDN_NG_LANE
+    intel_sub_group_block_write_us8(y_out + o_base, yv);
 }
 
 // 9a. QSA Indexer Q norm + partial RoPE (64 dims) + Raw K 64-slot ring write
@@ -1417,8 +1418,9 @@ kernel void qwen4_router_topk8_bf16(
     }
 }
 
-// 12. MoE Weighted Reduce (top_k routed experts) + Gated Shared Expert Add
-//     top_k = 8 (Qwen4-35B-A3B) keeps the exact ordered FP32 fma chain; top_k = 10 serves Flash-Next.
+// 12. MoE Weighted Reduce (top_k routed experts) + Gated Shared Expert Add (vectorized uint4, 128-GRF)
+//     Grid: (ceil(ceil(H/8) / 256), M, 1), Local: (256, 1, 1) -> 1 WG/token for H=2048!
+//     Preserves exact ordered FP32 fma chain (bit-identical to scalar reference).
 kernel void qwen4_moe_reduce_add_shared_bf16(
     global const ushort* restrict routed_out, // [M * top_k, H]
     global const float*  restrict topk_w,     // [M, top_k]
@@ -1428,17 +1430,60 @@ kernel void qwen4_moe_reduce_add_shared_bf16(
     const int H,
     const int top_k
 ) {
-    int d = (int)get_global_id(0);
-    int m = (int)get_group_id(1);
-    if (d >= H) return;
-    float acc = 0.0f;
-    for (int k = 0; k < top_k; ++k) {
-        float w = topk_w[(long)m * top_k + k];
-        float v = bf16_to_f32(routed_out[((long)m * top_k + k) * H + d]);
-        acc = fma(w, v, acc);
+    const int d0 = (int)get_global_id(0) * 8;
+    const int m  = (int)get_group_id(1);
+    if (d0 >= H) return;
+
+    const long tk_base = (long)m * top_k;
+    const float sg = sh_gate[m];
+
+    if (d0 + 7 < H && ((H & 7) == 0)) {
+        const int h8 = H >> 3;
+        const int v  = d0 >> 3;
+        global const uint4* r4 = (global const uint4*)routed_out;
+        global const uint4* s4 = (global const uint4*)shared_out;
+        global uint4*       o4 = (global uint4*)out;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+        for (int k = 0; k < top_k; ++k) {
+            const float w = topk_w[tk_base + k];
+            const uint4 x = r4[(tk_base + k) * h8 + v];
+            a0 = fma(w, as_float((x.x & 0xFFFFu) << 16), a0);
+            a1 = fma(w, as_float(x.x & 0xFFFF0000u),     a1);
+            a2 = fma(w, as_float((x.y & 0xFFFFu) << 16), a2);
+            a3 = fma(w, as_float(x.y & 0xFFFF0000u),     a3);
+            a4 = fma(w, as_float((x.z & 0xFFFFu) << 16), a4);
+            a5 = fma(w, as_float(x.z & 0xFFFF0000u),     a5);
+            a6 = fma(w, as_float((x.w & 0xFFFFu) << 16), a6);
+            a7 = fma(w, as_float(x.w & 0xFFFF0000u),     a7);
+        }
+        const uint4 sx = s4[(long)m * h8 + v];
+        a0 = fma(sg, as_float((sx.x & 0xFFFFu) << 16), a0);
+        a1 = fma(sg, as_float(sx.x & 0xFFFF0000u),     a1);
+        a2 = fma(sg, as_float((sx.y & 0xFFFFu) << 16), a2);
+        a3 = fma(sg, as_float(sx.y & 0xFFFF0000u),     a3);
+        a4 = fma(sg, as_float((sx.z & 0xFFFFu) << 16), a4);
+        a5 = fma(sg, as_float(sx.z & 0xFFFF0000u),     a5);
+        a6 = fma(sg, as_float((sx.w & 0xFFFFu) << 16), a6);
+        a7 = fma(sg, as_float(sx.w & 0xFFFF0000u),     a7);
+        o4[(long)m * h8 + v] = (uint4)(
+            (uint)f32_to_bf16(a0) | ((uint)f32_to_bf16(a1) << 16),
+            (uint)f32_to_bf16(a2) | ((uint)f32_to_bf16(a3) << 16),
+            (uint)f32_to_bf16(a4) | ((uint)f32_to_bf16(a5) << 16),
+            (uint)f32_to_bf16(a6) | ((uint)f32_to_bf16(a7) << 16));
+    } else {
+        for (int j = 0; j < 8; ++j) {
+            const int d = d0 + j;
+            if (d >= H) break;
+            float acc = 0.0f;
+            for (int k = 0; k < top_k; ++k) {
+                const float w = topk_w[tk_base + k];
+                acc = fma(w, bf16_to_f32(routed_out[(tk_base + k) * H + d]), acc);
+            }
+            acc = fma(sg, bf16_to_f32(shared_out[(long)m * H + d]), acc);
+            out[(long)m * H + d] = f32_to_bf16(acc);
+        }
     }
-    acc = fma(sh_gate[m], bf16_to_f32(shared_out[(long)m * H + d]), acc);
-    out[(long)m * H + d] = f32_to_bf16(acc);
 }
 
 // 13. MTP Pre-FC Norms (parametrized grouped_2048 = 0 or 1) + Broadcast Add
@@ -5718,10 +5763,10 @@ kernel void qwen4_gdn_wy_recur_c64(
 
     global float* sA_row = S_state + ((long)hv * 128 + (v0 +      lane)) * 128 + sg * 16;
     global float* sB_row = S_state + ((long)hv * 128 + (v0 + 16 + lane)) * 128 + sg * 16;
-    float8 sA0 = (float8)(sA_row[0], sA_row[1], sA_row[2], sA_row[3], sA_row[4], sA_row[5], sA_row[6], sA_row[7]);
-    float8 sA1 = (float8)(sA_row[8], sA_row[9], sA_row[10], sA_row[11], sA_row[12], sA_row[13], sA_row[14], sA_row[15]);
-    float8 sB0 = (float8)(sB_row[0], sB_row[1], sB_row[2], sB_row[3], sB_row[4], sB_row[5], sB_row[6], sB_row[7]);
-    float8 sB1 = (float8)(sB_row[8], sB_row[9], sB_row[10], sB_row[11], sB_row[12], sB_row[13], sB_row[14], sB_row[15]);
+    float8 sA0 = vload8(0, sA_row);
+    float8 sA1 = vload8(1, sA_row);
+    float8 sB0 = vload8(0, sB_row);
+    float8 sB1 = vload8(1, sB_row);
 
     local uint   S_bf16_t[64][33]; // 8.45 KiB: [k_pair 0..63][v 0..31]
     local ushort U_corr[64][33];   // 4.22 KiB: [t 0..63][v 0..31]
@@ -5877,14 +5922,10 @@ kernel void qwen4_gdn_wy_recur_c64(
     }
 
     if (commit_state) {
-        sA_row[ 0] = sA0.s0; sA_row[ 1] = sA0.s1; sA_row[ 2] = sA0.s2; sA_row[ 3] = sA0.s3;
-        sA_row[ 4] = sA0.s4; sA_row[ 5] = sA0.s5; sA_row[ 6] = sA0.s6; sA_row[ 7] = sA0.s7;
-        sA_row[ 8] = sA1.s0; sA_row[ 9] = sA1.s1; sA_row[10] = sA1.s2; sA_row[11] = sA1.s3;
-        sA_row[12] = sA1.s4; sA_row[13] = sA1.s5; sA_row[14] = sA1.s6; sA_row[15] = sA1.s7;
-        sB_row[ 0] = sB0.s0; sB_row[ 1] = sB0.s1; sB_row[ 2] = sB0.s2; sB_row[ 3] = sB0.s3;
-        sB_row[ 4] = sB0.s4; sB_row[ 5] = sB0.s5; sB_row[ 6] = sB0.s6; sB_row[ 7] = sB0.s7;
-        sB_row[ 8] = sB1.s0; sB_row[ 9] = sB1.s1; sB_row[10] = sB1.s2; sB_row[11] = sB1.s3;
-        sB_row[12] = sB1.s4; sB_row[13] = sB1.s5; sB_row[14] = sB1.s6; sB_row[15] = sB1.s7;
+        vstore8(sA0, 0, sA_row);
+        vstore8(sA1, 1, sA_row);
+        vstore8(sB0, 0, sB_row);
+        vstore8(sB1, 1, sB_row);
     }
 }
 

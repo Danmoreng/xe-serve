@@ -1226,7 +1226,7 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_qsa_tile8_union_ = l0_.get_kernel(mod_q4_, "qwen4_qsa_tile8_union");
     k_qsa_sparse_pre8_ = l0_.get_kernel(mod_q4_, "qwen4_qsa_sparse_prefill_tile8");
     k_router_topk8_ = l0_.get_kernel(mod_q4_, "qwen4_router_topk8_bf16");
-    k_moe_red_sh_   = l0_.get_kernel(mod_q4_, "qwen4_moe_reduce_add_shared_bf16");
+    k_moe_red_sh_   = l0_.get_kernel(mod_q4_128_, "qwen4_moe_reduce_add_shared_bf16");
     k_mtp_pre_norms_= l0_.get_kernel(mod_q4_, "qwen4_mtp_pre_fc_norms_bf16");
     k_mtp_add_emb_  = l0_.get_kernel(mod_q4_, "qwen4_mtp_add_fc_embed_bf16");
     k_bf16_to_f32_  = l0_.get_kernel(mod_q4_, "qwen4_bf16_to_f32");
@@ -3165,7 +3165,7 @@ void Qwen4Engine::launch_gdn_output(const Q4LayerWeights& lw, int M, int z_off, 
                    d_gdn_o_, d_qkvz_, lw.gdn_norm_w, gsigns, grot_dst, z_off, in_stride, Hv, cfg_.rms_norm_eps);
         launch_linear(lw.gdn_out_proj, d_gdn_y_, d_blk_out_, M, grot_dst);
     } else {
-        l0_.launch(k_gdn_norm_sig_, (uint32_t)Hv, (uint32_t)M, 1, 128, 1, 1,
+        l0_.launch(k_gdn_norm_sig_, (uint32_t)((Hv + 7) / 8), (uint32_t)M, 1, 128, 1, 1,
                    d_gdn_o_, d_qkvz_, lw.gdn_norm_w, d_gdn_y_, z_off, in_stride, Hv, cfg_.rms_norm_eps);
         launch_linear(lw.gdn_out_proj, d_gdn_y_, d_blk_out_, M);
     }
@@ -3349,7 +3349,7 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
     if (mc) {
         if (M > max_decode_batch_) {
             moe_cache_prefill(lw, x, M, I, M >= 256 && eg.bits != 3 && ed.bits != 3 && k_moe_w4a8_tile128_ != nullptr);
-            l0_.launch(k_moe_red_sh_, (uint32_t)((H + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
+            l0_.launch(k_moe_red_sh_, (uint32_t)(((H + 7) / 8 + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
                        d_exp_out_, d_topk_w_, d_sh_out_, d_sh_gate_, out, H, cfg_.top_k);
             return;
         }
@@ -3546,7 +3546,7 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
     }
 
     // 4. Weighted reduce + gated shared add
-    l0_.launch(k_moe_red_sh_, (uint32_t)((H + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
+    l0_.launch(k_moe_red_sh_, (uint32_t)(((H + 7) / 8 + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
                d_exp_out_, d_topk_w_, d_sh_out_, d_sh_gate_, out, H, cfg_.top_k);
 }
 
@@ -4724,7 +4724,7 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                                    d_gdn_o_, d_qkvz_, lw.gdn_norm_w, gsigns, grot_dst, z_off, in_stride, Hv, cfg_.rms_norm_eps);
                         launch_linear(lw.gdn_out_proj, d_gdn_y_, blk_out, Mc, grot_dst);
                     } else {
-                        l0_.launch(k_gdn_norm_sig_, (uint32_t)Hv, (uint32_t)Mc, 1, 128, 1, 1,
+                        l0_.launch(k_gdn_norm_sig_, (uint32_t)((Hv + 7) / 8), (uint32_t)Mc, 1, 128, 1, 1,
                                    d_gdn_o_, d_qkvz_, lw.gdn_norm_w, d_gdn_y_, z_off, in_stride, Hv, cfg_.rms_norm_eps);
                         launch_linear(lw.gdn_out_proj, d_gdn_y_, blk_out, Mc);
                     }
@@ -5020,7 +5020,7 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
 
                 for (int c = 0; c < sc; ++c) {
                     const int Mc = c_len[(size_t)c];
-                    l0_.launch(k_moe_red_sh_, (uint32_t)((H + 255) / 256), (uint32_t)Mc, 1, 256, 1, 1,
+                    l0_.launch(k_moe_red_sh_, (uint32_t)(((H + 7) / 8 + 255) / 256), (uint32_t)Mc, 1, 256, 1, 1,
                                exp_out_buf[(size_t)c], topk_w_buf[(size_t)c], blk_buf[(size_t)c], sh_gate_buf[(size_t)c], d_sh_out_, H, cfg_.top_k);
                     l0_.d2d(blk_buf[(size_t)c], d_sh_out_, (size_t)Mc * H * 2);
                 }

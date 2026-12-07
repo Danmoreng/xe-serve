@@ -2864,6 +2864,14 @@ kernel void qwen4_moe_w4a8_dpas_tile128_bf16(
                 intel_sub_group_2d_block_prefetch_16b_32r16x2c(
                     (global void*)Xi8, K, P, K, (int2)((kb + 2) * 32, start + 32));
             }
+            if (len > 64) {
+                intel_sub_group_2d_block_prefetch_16b_32r16x2c(
+                    (global void*)Xi8, K, P, K, (int2)((kb + 2) * 32, start + 64));
+            }
+            if (len > 96) {
+                intel_sub_group_2d_block_prefetch_16b_32r16x2c(
+                    (global void*)Xi8, K, P, K, (int2)((kb + 2) * 32, start + 96));
+            }
         }
         uint w[8];
         intel_sub_group_2d_block_read_32b_8r16x1c(
