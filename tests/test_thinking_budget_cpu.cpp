@@ -96,7 +96,35 @@ int main() {
         }
     }
 
-    // 7. JSON parser validation
+    // 7. Tool requests (#48): a tool-call start token inside the block ends it like CLOSE, so the budget
+    //    never forces CLOSE into the middle of a tool call. Without tool_call_id it stays a thinking token.
+    {
+        constexpr int TOOL = 102;
+        xe2::ThinkingBudget b(3, true, OPEN, CLOSE, TOOL);
+        check(b.apply_step(10) == 10 && b.apply_step(11) == 11, "tool: 2 thinking tokens pass");
+        check(b.apply_step(TOOL) == TOOL, "tool: TOOL passes unchanged");
+        check(b.phase() == xe2::ThinkingBudget::Phase::Closed && !b.forced(), "tool: TOOL ends the block, unforced");
+        for (int i = 0; i < 10; ++i) check(b.apply_step(30 + i) == 30 + i, "tool: call body is never forced to CLOSE");
+
+        xe2::ThinkingBudget plain(3, true, OPEN, CLOSE);
+        check(plain.apply_step(10) == 10 && plain.apply_step(11) == 11, "no tool id: 2 thinking tokens pass");
+        check(plain.apply_step(TOOL) == TOOL && plain.thinking_tokens() == 3, "no tool id: TOOL counts as thinking");
+        check(plain.apply_step(30) == CLOSE, "no tool id: budget fires after TOOL (old behaviour)");
+
+        xe2::ThinkingBudget at_limit(2, true, OPEN, CLOSE, TOOL);
+        check(at_limit.apply_step(10) == 10 && at_limit.apply_step(11) == 11, "tool at limit: 2 thinking tokens pass");
+        check(at_limit.apply_step(TOOL) == CLOSE && at_limit.forced(), "tool at limit: the budget still forces CLOSE first");
+
+        // Speculative path: TOOL inside the accepted drafts closes the block at the same position as serial.
+        xe2::ThinkingBudget spec(3, true, OPEN, CLOSE, TOOL);
+        const int drafts[] = {10, TOOL, 31, 32};
+        int n_acc = 4, bonus = 33;
+        spec.apply_verify(drafts, n_acc, bonus);
+        check(n_acc == 4 && bonus == 33 && !spec.forced(), "tool: apply_verify keeps drafts after TOOL");
+        check(spec.phase() == xe2::ThinkingBudget::Phase::Closed, "tool: apply_verify ends the block at TOOL");
+    }
+
+    // 8. JSON parser validation
     {
         auto parse = [](const char* json_s, int def_b, int& out, std::string& err) {
             JsonVal j;

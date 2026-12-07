@@ -158,6 +158,9 @@ public:
         explicit ReasoningSplitter(const std::string& model_family, PromptReasoning prompt);
         const std::string& start_tag() const { return start_tag_; }
         const std::string& end_tag() const { return end_tag_; }
+        // Tool requests: this token (the <tool_call> special token) also ends an open reasoning block,
+        // and is passed on as content so the tool-call parser sees it. -1 (default) = only end_tag().
+        void set_tool_call_token(int32_t id) { tool_call_id_ = id; }
         ReasoningDelta push(int32_t id, const std::string& decoded_piece);
         ReasoningDelta finish();
     private:
@@ -166,6 +169,8 @@ public:
         bool seen_end_ = false;
         bool trim_nl_after_end_ = false;
         bool hold_block_ = false; // prompt closed reasoning: emit a model-opened block only once it closes
+        int32_t tool_call_id_ = -1;
+        bool ended_by_tool_call_ = false;
         std::string hold_;
         std::string end_tag_;
         std::string start_tag_;

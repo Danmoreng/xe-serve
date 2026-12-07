@@ -1597,10 +1597,12 @@ Tokenizer::ReasoningSplitter::ReasoningSplitter(const std::string& model_family,
     }
 }
 
-ReasoningDelta Tokenizer::ReasoningSplitter::push(int32_t /*id*/, const std::string& piece) {
+ReasoningDelta Tokenizer::ReasoningSplitter::push(int32_t id, const std::string& piece) {
     ReasoningDelta d;
     if (piece.empty()) return d;
     if (seen_end_) {
+        // The block already ended at a tool call; a close tag the model still emits is not content.
+        if (ended_by_tool_call_ && piece == end_tag_) return d;
         if (trim_nl_after_end_) {
             size_t nz = 0;
             while (nz < piece.size() && (piece[nz] == '\n' || piece[nz] == '\r')) ++nz;
@@ -1611,6 +1613,20 @@ ReasoningDelta Tokenizer::ReasoningSplitter::push(int32_t /*id*/, const std::str
         } else {
             d.content = piece;
         }
+        return d;
+    }
+    if (in_thinking_ && tool_call_id_ >= 0 && id == tool_call_id_) {
+        // A tool call that starts inside the reasoning block ends it (#48). The token itself is content,
+        // so the tool-call parser downstream receives the call instead of it staying in reasoning_content.
+        std::string reasoning = std::move(hold_);
+        hold_.clear();
+        // A held block that was blank ("<think>\n\n") carries no reasoning.
+        if (!hold_block_ || reasoning.find_first_not_of(" \t\r\n") != std::string::npos)
+            d.reasoning = std::move(reasoning);
+        d.content = piece;
+        in_thinking_ = false;
+        seen_end_ = true;
+        ended_by_tool_call_ = true;
         return d;
     }
     const bool was_thinking = in_thinking_;
