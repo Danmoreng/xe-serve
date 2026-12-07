@@ -339,7 +339,7 @@ public:
     ze_kernel_handle_t k_moe_x4_gu_bf16_xmx_grp_ = nullptr;
     ze_kernel_handle_t k_moe_x4_dn_bf16_xmx_grp_ = nullptr;
     bool moe_grp_verify_ = true;  // XE_MOE_GRP_VERIFY=0: M = 2..8 steps keep the per-pair _sh kernels
-    int  moe_bf16_xmx_   = 0;     // XE_MOE_BF16_XMX: 0=off, 1=M=2..8, 2=M=1..8 native BF16 XMX grouped MoE
+    int  moe_bf16_xmx_   = 1;     // XE_MOE_BF16_XMX: 0=off, 1=M=2..8, 2=M=1..8 native BF16 XMX grouped MoE
     ze_kernel_handle_t k_moe_x3_gu_prerot_    = nullptr;
     ze_kernel_handle_t k_moe_x3_dn_red_       = nullptr;
     ze_kernel_handle_t k_moe_x3_gu_fast_      = nullptr;

@@ -6833,16 +6833,18 @@ inline uint q4o_load_u4_safe(global const ushort* U, const int kb, const int N, 
 }
 
 inline int8 q4o_unpack_k16_bf16_plus16(const uint wa, const uint wb) {
-    const uint c = 0x41804180u;
+    const uint c   = 0x41804180u;
+    const uint mlo = 0x00000078u;
+    const uint mhi = 0x00780000u;
     return as_int8((uint8)(
-        c | ((wa & 0x0000000Fu) <<  3) | ((wa & 0x00000F00u) << 11),
-        c | ((wa & 0x000F0000u) >> 13) | ((wa & 0x0F000000u) >>  5),
-        c | ((wa & 0x000000F0u) >>  1) | ((wa & 0x0000F000u) <<  7),
-        c | ((wa & 0x00F00000u) >> 17) | ((wa & 0xF0000000u) >>  9),
-        c | ((wb & 0x0000000Fu) <<  3) | ((wb & 0x00000F00u) << 11),
-        c | ((wb & 0x000F0000u) >> 13) | ((wb & 0x0F000000u) >>  5),
-        c | ((wb & 0x000000F0u) >>  1) | ((wb & 0x0000F000u) <<  7),
-        c | ((wb & 0x00F00000u) >> 17) | ((wb & 0xF0000000u) >>  9)
+        bitselect(bitselect(c, wa <<  3, mlo), wa << 11, mhi),
+        bitselect(bitselect(c, wa >> 13, mlo), wa >>  5, mhi),
+        bitselect(bitselect(c, wa >>  1, mlo), wa <<  7, mhi),
+        bitselect(bitselect(c, wa >> 17, mlo), wa >>  9, mhi),
+        bitselect(bitselect(c, wb <<  3, mlo), wb << 11, mhi),
+        bitselect(bitselect(c, wb >> 13, mlo), wb >>  5, mhi),
+        bitselect(bitselect(c, wb >>  1, mlo), wb <<  7, mhi),
+        bitselect(bitselect(c, wb >> 17, mlo), wb >>  9, mhi)
     ));
 }
 

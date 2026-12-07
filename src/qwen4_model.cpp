@@ -3280,8 +3280,8 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
             (moe_bf16_xmx_ == 1 && M >= 2 && M <= 8);
         if (use_bf16_xmx && (eg.K & 127) == 0 && (ed.K & 127) == 0) {
             if (!will_group) l0_.launch(k_moe_group_m8_, 1, 1, 1, (uint32_t)gs, 1, 1, d_topk_ids_, d_moe_grp_, P, eg.E, cfg_.top_k);
-            l0_.launch(k_fwht128_bf16_, (uint32_t)(eg.K / 128), (uint32_t)M, 1, 16, 1, 1,
-                       x, eg_signs, d_moe_x_rot_, eg.K);
+            if (!x_rot_ready) l0_.launch(k_fwht128_bf16_, (uint32_t)(eg.K / 128), (uint32_t)M, 1, 16, 1, 1,
+                                         x, eg_signs, d_moe_x_rot_, eg.K);
             l0_.launch(k_moe_x4_gu_bf16_xmx_grp_, (uint32_t)((I + 15) / 16), (uint32_t)(P + 1), 1, 128, 1, 1,
                        d_moe_x_rot_, eg.q_pack, eg.u_pack, eg.d_row, eg.bias_corr,
                        lw.sh_gate_up.q_pack, lw.sh_gate_up.u_pack, lw.sh_gate_up.d_row, lw.sh_gate_up.bias_corr,
@@ -3320,8 +3320,8 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
                    d_topk_ids_, d_exp_act_, I, eg.K, eg.E, cfg_.top_k, P);
         l0_.launch(k_fwht128_bf16_, (uint32_t)(ed.K / 128), (uint32_t)R, 1, 16, 1, 1,
                    d_exp_act_, ed_signs, d_moe_act_rot_, ed.K);
-        // One subgroup per routed expert: local = 16 * top_k (128 threads for Qwen4-35B-A3B's top_k = 8).
-        l0_.launch(k_moe_x4_dn_sh_, (uint32_t)((ed.N + 15) / 16), (uint32_t)M, 1, (uint32_t)(16 * cfg_.top_k), 1, 1,
+        // 1 SG per expert (shared + top_k routed = 9 SGs = 144 threads -> 1 wave, 0 idle SGs!).
+        l0_.launch(k_moe_x4_dn_sh_, (uint32_t)((ed.N + 15) / 16), (uint32_t)M, 1, (uint32_t)(16 * (cfg_.top_k + 1)), 1, 1,
                    d_moe_act_rot_, ed.q_pack, ed.u_pack, ed.d_row, ed.bias_corr,
                    lw.sh_down.q_pack, lw.sh_down.u_pack, lw.sh_down.d_row, lw.sh_down.bias_corr,
                    d_topk_ids_, d_topk_w_, d_sh_gate_, out, ed.N, ed.K, ed.E, P, cfg_.top_k);
