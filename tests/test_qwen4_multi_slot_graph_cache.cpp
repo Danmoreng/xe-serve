@@ -52,13 +52,34 @@ int main(int argc, char** argv) {
         engine.reset_slot(slot);
         engine.use_graph_replay_ = true;
         const auto recordings = runtime.records_;
+        // Promote the oldest graph, proving eviction follows use order.
+        engine.forward_slots_batch(&slot, input.data(), positions.data(), 1, next.data(), true);
+        check(runtime.records_ == recordings, "Expected a cache hit on the first graph");
+        const int cold_slot = 1;
+        const auto one_row_topk = (uint64_t{1} << 60) | (uint64_t{1} << 59);
+        const auto hot_key = one_row_topk | slot;
+        const auto cold_key = one_row_topk | cold_slot;
+        check(engine.graph_multi_slot_.contains(hot_key) && engine.graph_multi_slot_.contains(cold_key),
+              "Expected the first two graphs to be cached");
+
+        engine.reset_slot(slot);
         int actual = -1;
         engine.h_out_tok_[0] = -1;
         // compute_topk=false gives a miss with replay enabled and all 64 entries present.
         engine.forward_slots_batch(&slot, input.data(), positions.data(), 1, &actual, false);
-        check(runtime.records_ == recordings, "Miss should use the immediate list at capacity");
-        check(actual == expected && !engine.imm_dirty_, "Immediate output was not synchronized");
-        std::printf("PASS: synchronized immediate fallback at 64 cached graph shapes\n");
+        check(runtime.records_ == recordings + 1, "The miss did not record its own graph");
+        check(actual == expected && !engine.imm_dirty_, "New graph diverged from immediate decode");
+        check(engine.graph_multi_slot_.size() == 64, "The cache exceeded its capacity");
+        check(engine.graph_multi_slot_.contains(hot_key), "Eviction dropped the recently reused graph");
+        check(!engine.graph_multi_slot_.contains(cold_key), "The least recently used graph was retained");
+
+        engine.reset_slot(slot);
+        actual = -1;
+        engine.h_out_tok_[0] = -1;
+        engine.forward_slots_batch(&slot, input.data(), positions.data(), 1, &actual, false);
+        check(runtime.records_ == recordings + 1 && actual == expected,
+              "The new graph did not replay the expected output");
+        std::printf("PASS: cache filled, touched the oldest graph, evicted the cold graph and replayed the replacement\n");
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL: %s\n", error.what());
         return 1;

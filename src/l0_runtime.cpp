@@ -797,10 +797,10 @@ void L0Runtime::sync_queue() {
 
 void L0Runtime::destroy_recorded(ze_command_list_handle_t cl) {
     if (!cl) return;
+    ze_check(zeCommandListDestroy(cl), "zeCommandListDestroy(recorded)");
     for (auto it = recorded_cls_.begin(); it != recorded_cls_.end(); ++it) {
         if (*it == cl) { recorded_cls_.erase(it); break; }
     }
-    zeCommandListDestroy(cl);
 }
 
 void L0Runtime::execute_recorded(ze_command_list_handle_t cl) {

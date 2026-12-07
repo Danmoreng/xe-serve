@@ -559,7 +559,12 @@ public:
     bool last_commit_recorded_             = false;
     uint64_t stage_seq_                    = 0; // newest deferred submission that reads h_pos_stage_ (commit graph)
     std::unordered_map<uint64_t, ze_command_list_handle_t> graph_tp_prefill_;
-    std::unordered_map<uint64_t, ze_command_list_handle_t> graph_multi_slot_;     // [M, 8192] BF16
+    struct MultiSlotGraph {
+        ze_command_list_handle_t commands;
+        uint64_t last_submission;
+    };
+    static constexpr size_t kMultiSlotGraphCacheSize = 64;
+    std::unordered_map<uint64_t, MultiSlotGraph> graph_multi_slot_;
     void* d_hc_lr_ = nullptr;       // [M, 256]  BF16
     void* d_hc_up_ = nullptr;       // [M, 8192] BF16
     void* d_hc_inj_ = nullptr;
