@@ -147,12 +147,26 @@ struct SessionIO {
     std::function<bool()> abort_probe = nullptr;
     xe2::StructuredOutput* structured = nullptr;
     xe2::ThinkingBudget* thinking_budget = nullptr;
+    std::function<void()> on_generated_token;
 
     bool should_abort() const { return abort_probe && abort_probe(); }
 };
 
+static SessionIO make_server_io(const GenerateRequest& req, TokenCallback cb, GenerateStats& stats) {
+    SessionIO io;
+    io.on_token = std::move(cb);
+    io.stats = &stats;
+    io.quiet = true;
+    io.print_tokens = false;
+    io.abort_probe = req.abort_probe;
+    io.structured = req.structured.get();
+    io.on_generated_token = req.on_generated_token;
+    return io;
+}
+
 static void emit_token_if_cb(const SessionIO& io, int tid, bool& hit_eos, bool is_eos_tok, bool stop_on_eos,
                             const xe2::TokenLogprobInfo* logprobs = nullptr) {
+    if (io.on_generated_token) io.on_generated_token();
     if (stop_on_eos && is_eos_tok) {
         hit_eos = true;
         return;
@@ -1658,6 +1672,11 @@ public:
         // Chunk split + mid-prompt checkpoints of this job's prefill (Tier-2 prefix cache).
         xe2::Tier2CheckpointPlan tier2;
 
+        void record_generated_token() {
+            ++completion_tokens;
+            if (req.on_generated_token) req.on_generated_token();
+        }
+
         bool enqueue_token(int tid) {
             if (cancelled.load(std::memory_order_relaxed)) return false;
             std::lock_guard<std::mutex> lk(q_mu);
@@ -2042,7 +2061,7 @@ private:
                     j->cur_tok = first_tok;
                     j->cur_pos = n_prompt;
                     j->prefilling = false;
-                    j->completion_tokens = 1;
+                    j->record_generated_token();
                     bool eos = (j->req.stop_on_eos && eos_ids_.count(first_tok) > 0);
                     bool keep = !eos && j->enqueue_token(first_tok);
                     if (prefix_cache_ && prefix_cache_->enabled()) {
@@ -2128,7 +2147,7 @@ private:
                     j->mtp_last_pos  = {j->cur_pos};
                     j->cur_tok = next_tok;
                     j->cur_pos += 1;
-                    j->completion_tokens += 1;
+                    j->record_generated_token();
                     bool eos = (j->req.stop_on_eos && eos_ids_.count(next_tok) > 0);
                     bool keep = !eos && j->enqueue_token(next_tok);
                     if (eos || !keep || j->completion_tokens >= j->req.max_tokens || j->cur_pos >= engine_.max_seq_) {
@@ -2230,7 +2249,7 @@ private:
                 for (int d = 0; d < n_acc; ++d) {
                     int tk = draft_toks[d];
                     j->mtp_last_toks.push_back(tk); j->mtp_last_pos.push_back(j->cur_pos + d);
-                    j->completion_tokens += 1;
+                    j->record_generated_token();
                     bool eos = (j->req.stop_on_eos && eos_ids_.count(tk) > 0);
                     bool keep = !eos && j->enqueue_token(tk);
                     if (eos || !keep || j->completion_tokens >= j->req.max_tokens) {
@@ -2240,7 +2259,7 @@ private:
                 }
                 if (!done_job) {
                     j->mtp_last_toks.push_back(bonus); j->mtp_last_pos.push_back(j->cur_pos + n_acc);
-                    j->completion_tokens += 1;
+                    j->record_generated_token();
                     bool eos = (j->req.stop_on_eos && eos_ids_.count(bonus) > 0);
                     bool keep = !eos && j->enqueue_token(bonus);
                     if (eos || !keep || j->completion_tokens >= j->req.max_tokens || j->cur_pos + 1 + n_acc >= engine_.max_seq_) {
@@ -2297,7 +2316,7 @@ private:
                 if (!tb_forced_now) j->thinking_budget.on_token(tok);
                 j->cur_tok = tok;
                 j->cur_pos += 1;
-                j->completion_tokens += 1;
+                j->record_generated_token();
                 bool eos = (j->req.stop_on_eos && eos_ids_.count(tok) > 0);
                 bool keep = !eos && j->enqueue_token(tok);
                 if (eos || !keep || j->completion_tokens >= j->req.max_tokens || j->cur_pos >= engine_.max_seq_) {
@@ -4100,9 +4119,7 @@ static int run_main(int argc, char** original_argv) {
             xe2::Q4LiveSlotState live_state;
             return serve_or_repl(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
                 GenerateStats st;
-                SessionIO io{cb, &st, true, false};
-                io.abort_probe = req.abort_probe;
-                io.structured = req.structured.get();
+                SessionIO io = make_server_io(req, std::move(cb), st);
                 xe2::ThinkingBudget tb(req.thinking_token_budget, req.starts_in_thinking,
                                        req.thinking_open_id, req.thinking_close_id);
                 if (tb.enabled()) io.thinking_budget = &tb;
@@ -4288,9 +4305,7 @@ static int run_main(int argc, char** original_argv) {
             if (serve_mode) {
                 return serve_or_repl(make_http_cfg(), tok, [&](const GenerateRequest& req, TokenCallback cb) {
                     GenerateStats st;
-                    SessionIO io{cb, &st, true, false};
-                    io.abort_probe = req.abort_probe;
-                    io.structured = req.structured.get();
+                    SessionIO io = make_server_io(req, std::move(cb), st);
                     if (io.structured || req.sampling.reports_logprobs())
                         run_inkling2_session(engine, req.prompt_ids, chunk, req.max_tokens,
                             0, req.stop_on_eos, eos_ids, req.sampling, "", io);
@@ -4310,9 +4325,7 @@ static int run_main(int argc, char** original_argv) {
         if (serve_mode) {
             return serve_or_repl(make_http_cfg(), tok, [&](const GenerateRequest& req, TokenCallback cb) {
                 GenerateStats st;
-                SessionIO io{cb, &st, true, false};
-                io.abort_probe = req.abort_probe;
-                io.structured = req.structured.get();
+                SessionIO io = make_server_io(req, std::move(cb), st);
                 run_inkling2_session(engine, req.prompt_ids, chunk, req.max_tokens,
                                      suffix_k, req.stop_on_eos, eos_ids, req.sampling, "", io);
                 return st;
@@ -4417,9 +4430,7 @@ static int run_main(int argc, char** original_argv) {
             xe2::Q4LiveSlotState live_state;
             return serve_or_repl(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
                 GenerateStats st;
-                SessionIO io{cb, &st, true, false};
-                io.abort_probe = req.abort_probe;
-                io.structured = req.structured.get();
+                SessionIO io = make_server_io(req, std::move(cb), st);
                 xe2::ThinkingBudget tb(req.thinking_token_budget, req.starts_in_thinking,
                                        req.thinking_open_id, req.thinking_close_id);
                 if (tb.enabled()) io.thinking_budget = &tb;
@@ -4466,9 +4477,7 @@ static int run_main(int argc, char** original_argv) {
             if (serve_mode) {
                 return serve_or_repl(make_http_cfg(), tok, [&](const GenerateRequest& req, TokenCallback cb) {
                     GenerateStats st;
-                    SessionIO io{cb, &st, true, false};
-                    io.abort_probe = req.abort_probe;
-                    io.structured = req.structured.get();
+                    SessionIO io = make_server_io(req, std::move(cb), st);
                     if (io.structured || req.sampling.reports_logprobs())
                         run_qwen3_hybrid_session(engine, req.prompt_ids, chunk, req.max_tokens,
                             0, req.stop_on_eos, eos_ids, req.sampling, "", io);
@@ -4488,9 +4497,7 @@ static int run_main(int argc, char** original_argv) {
         if (serve_mode) {
             return serve_or_repl(make_http_cfg(), tok, [&](const GenerateRequest& req, TokenCallback cb) {
                 GenerateStats st;
-                SessionIO io{cb, &st, true, false};
-                io.abort_probe = req.abort_probe;
-                io.structured = req.structured.get();
+                SessionIO io = make_server_io(req, std::move(cb), st);
                 run_qwen3_hybrid_session(engine, req.prompt_ids, chunk, req.max_tokens,
                                          suffix_k, req.stop_on_eos, eos_ids, req.sampling, "", io);
                 return st;
@@ -4515,9 +4522,7 @@ static int run_main(int argc, char** original_argv) {
         if (serve_mode) {
             return serve_or_repl(make_http_cfg(), tok, [&](const GenerateRequest& req, TokenCallback cb) {
                 GenerateStats st;
-                SessionIO io{cb, &st, true, false};
-                io.abort_probe = req.abort_probe;
-                io.structured = req.structured.get();
+                SessionIO io = make_server_io(req, std::move(cb), st);
                 run_llama_session(engine, req.prompt_ids, chunk, req.max_tokens,
                                   suffix_k, req.stop_on_eos, eos_ids, req.sampling, "", io);
                 return st;
@@ -4548,9 +4553,7 @@ static int run_main(int argc, char** original_argv) {
     if (serve_mode) {
         return serve_or_repl(make_http_cfg(), tok, [&](const GenerateRequest& req, TokenCallback cb) {
             GenerateStats st;
-            SessionIO io{cb, &st, true, false};
-            io.abort_probe = req.abort_probe;
-            io.structured = req.structured.get();
+            SessionIO io = make_server_io(req, std::move(cb), st);
             run_gemma4_session(engine, req.prompt_ids, chunk, req.max_tokens,
                                suffix_k, req.stop_on_eos, eos_ids, req.sampling, "", io);
             return st;

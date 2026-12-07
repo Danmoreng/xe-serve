@@ -8,6 +8,7 @@ import subprocess
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 
@@ -31,6 +32,7 @@ def assert_http_metrics(before: dict, after: dict, usages: list[dict]):
     assert delta["xe_serve_cached_tokens_total"] == cached
     assert delta["xe_serve_prefill_tokens_total"] == prompts - cached
     assert delta["xe_serve_generation_tokens_total"] == sum(u["completion_tokens"] for u in usages)
+    assert delta["xe_serve_live_generation_tokens_total"] == delta["xe_serve_generation_tokens_total"]
     assert delta["xe_serve_decode_tokens_total"] == sum(max(0, u["completion_tokens"] - 1) for u in usages)
     assert delta["xe_serve_prefill_seconds_total"] > 0
     if delta["xe_serve_decode_tokens_total"] > 0:
@@ -73,6 +75,74 @@ def http_post_sse(base: str, path: str, payload: dict):
                 if "content" in delta:
                     content.append(delta["content"])
     return chunks, saw_done, "".join(reasoning), "".join(content), usage
+
+
+def wait_for_metrics(base, predicate, timeout=15):
+    until = time.monotonic() + timeout
+    while time.monotonic() < until:
+        metrics = http_metrics(base)
+        if predicate(metrics):
+            return metrics
+        time.sleep(0.025)
+    raise AssertionError(f"Expected metric update, last scrape: {metrics}")
+
+
+def check_live_generation_metrics(base, model):
+    live = "xe_serve_live_generation_tokens_total"
+    completed = "xe_serve_generation_tokens_total"
+    running = "xe_serve_num_requests_running"
+    waiting = "xe_serve_num_requests_waiting"
+    payload = {
+        "model": model,
+        "messages": [{"role": "user", "content": (
+            "Write a detailed engineering handbook for a local photo archive. "
+            "Cover backups, indexing, search, importing, storage, and recovery, with worked examples."
+        )}],
+        "max_tokens": 768,
+        "temperature": 0,
+        "enable_thinking": False,
+    }
+    before = http_metrics(base)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(http_post_json, base, "/v1/chat/completions", payload)
+        wait_for_metrics(base, lambda m: m[running] == 1 and
+                         m[live] > before[live] and m[completed] == before[completed])
+        status, response = future.result()
+        assert status == 200
+    assert_http_metrics(before, http_metrics(base), [response["usage"]])
+
+    # The backend counts terminal EOS even though no chunk is emitted for it.
+    before = http_metrics(base)
+    status, response = http_post_json(base, "/v1/chat/completions", {
+        **payload, "messages": [{"role": "user", "content": "Reply with only the word OK."}],
+        "max_tokens": 128,
+    })
+    assert status == 200 and response["choices"][0]["finish_reason"] == "stop", response
+    assert_http_metrics(before, http_metrics(base), [response["usage"]])
+
+    # Close a stream after it has started. Count everything the backend
+    # accounted for, including any tokens buffered by the asynchronous scheduler.
+    before = http_metrics(base)
+    request = urllib.request.Request(
+        base + "/v1/chat/completions",
+        data=json.dumps({**payload, "stream": True}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(request, timeout=30) as stream:
+        for raw in stream:
+            if not raw.startswith(b"data: {"):
+                continue
+            choices = json.loads(raw[6:]).get("choices", [])
+            if choices and choices[0].get("delta", {}).get("content"):
+                break
+        else:
+            raise AssertionError("Stream did not emit any content")
+        during = http_metrics(base)
+        assert during[running] == 1 and during[completed] == before[completed], during
+    after = wait_for_metrics(base, lambda m: m[completed] > before[completed] and
+                             m[running] == 0 and m[waiting] == 0)
+    assert after[live] - before[live] == after[completed] - before[completed], (before, after)
+    print("[PASS] Live generation counter before completion, terminal EOS, and stream disconnect")
 
 
 def raw_http_status(port: int, raw_bytes: bytes) -> int:
@@ -170,6 +240,7 @@ def main():
         # request above (its rejected variants return 400 before any token is processed) and the stream.
         assert_http_metrics(metrics_before, http_metrics(base), [r1["usage"], out["usage"], u2])
         print("[PASS] Prometheus accounting for JSON and SSE")
+        check_live_generation_metrics(base, mid)
 
         st, r3 = http_post_json(base, "/v1/chat/completions", p1)
         assert st == 200 and r3["choices"][0]["message"] == m1, "State leak between consecutive requests!"

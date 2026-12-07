@@ -8,6 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- Live Prometheus generation throughput via `xe_serve_live_generation_tokens_total`. The backend counts tokens as it generates them, including the first token and terminal EOS, independently of HTTP streaming or a disconnected client. The live counter includes tokens counted before a request fails. The existing `xe_serve_generation_tokens_total` counter is updated when the backend returns request statistics.
+
 ### Planned
 - Dynamic/paged KV pool (RFC #25) and DeepSeek-V4.1-Flash (748B) end-to-end support (`v0.8.0`).
 - LoopCD-Hidden (`--loop-cd-omega`) & looped speculative acceptance calibration (#8).

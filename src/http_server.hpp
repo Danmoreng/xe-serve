@@ -34,6 +34,8 @@ struct GenerateRequest {
     // Tier-2 prefix-cache state at that boundary; 0 = none (raw completions, CLI prompts).
     int system_prefix_tokens = 0;
     std::function<void()> on_start;
+    // Reports each token counted in completion_tokens, before EOS or socket handling.
+    std::function<void()> on_generated_token;
     // Opt-in hard token budget for reasoning blocks (RFC #24); -1 = uncapped.
     int thinking_token_budget = -1;
     bool starts_in_thinking = false;
