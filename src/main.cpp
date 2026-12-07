@@ -526,8 +526,12 @@ static int run_gemma4_dflash_session(xe2::Gemma4Engine& engine,
                 v_toks[1 + i] = drafts[i];
                 v_pos[1 + i] = pos + 1 + i;
             }
+            // Default m_invariant=true guarantees bit-exact greedy parity (ndiff=0) vs serial M=1 decode.
+            // Opt-in XE_G4DF_BATCH_VERIFY=1 enables faster batched W4A8 verify (non-bit-exact).
+            static const bool g4df_batch_verify = (std::getenv("XE_G4DF_BATCH_VERIFY") != nullptr &&
+                                                   std::string(std::getenv("XE_G4DF_BATCH_VERIFY")) == "1");
             engine.forward_batch(v_toks.data(), v_pos.data(), 1 + k, next_toks.data(), true, nullptr, false,
-                                 /*m_invariant=*/true);
+                                 /*m_invariant=*/!g4df_batch_verify);
             bool rejected = false;
             if (!do_sample) {
                 while (n_acc < k && next_toks[n_acc] == drafts[n_acc]) ++n_acc;
