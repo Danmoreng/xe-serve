@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 """
 xe-serve Release Smoke Matrix — one-command pre-release verification covering:
-  S1. Static & CPU gates (audit_static.py, CPU unit tests)
+  S1. Static & CPU gates (audit_static.py + all 5 C++ CPU unit suites incl. NVMe PLE fuzz)
   S2. 1x GPU greedy parity (Serial == MTP K=2 == DFlash-2, --bf16-head)
   S3. 2x GPU TP=2 greedy parity (Serial == DFlash-2)
   S4. HTTP server: /health, /v1/models, /v1/capabilities, penalty fail-closed (400/200),
-      Dynamic Hybrid Prefix Caching (Tier-1 & Tier-2 cached_tokens + bit-exactness),
+      Dynamic Hybrid Prefix Caching (Tier-1 & Tier-2 cached_tokens + X-Xe-Cache-* inspector),
       tool calling (10/10) with --max-concurrent 4
   S5. Long-context needle retrieval (32K / 128K / 256K)
   S6. RLIMIT_MEMLOCK graceful fallback with a limit of at most 64 MiB
   S7. Optional Looped-Qwen4 (--loop) Gate G2 zero-gate & DFlash-2 parity
+  S8. Optional Low-VRAM 3-tier MoE + O_DIRECT NVMe PLE bit-exact parity vs resident (ndiff == 0)
+  S9. Optional Cross-release baseline regression gate (--baseline-bin: ndiff == 0, <=5% perf delta,
+      and per-kernel .text.* machine-code diff gate via tools/check_kernel_pack_diff.py)
 
 Emits a structured JSON + Markdown release receipt suitable for GitHub Releases.
 """
@@ -42,20 +45,36 @@ def extract_decode_tps(text: str) -> float:
     m = re.search(r"\[decode\].*?->\s*([0-9.]+)\s+tok/s", text)
     return float(m.group(1)) if m else 0.0
 
-def http_req(url, payload=None, method=None, timeout=120):
+def extract_prefill_tps(text: str) -> float:
+    m = re.search(r"\[prefill\].*?\(([0-9.]+)\s+tok/s\)", text)
+    return float(m.group(1)) if m else 0.0
+
+def extract_token_ids(text: str) -> list[int]:
+    m = re.search(r"\[tokens\]([^\n]*)", text)
+    if not m:
+        return []
+    return [int(x) for x in m.group(1).strip().split() if x.lstrip("-").isdigit()]
+
+def http_req_with_headers(url, payload=None, method=None, timeout=120):
     data = json.dumps(payload).encode() if payload is not None else None
     headers = {"Content-Type": "application/json"} if data is not None else {}
     req = urllib.request.Request(url, data=data, headers=headers, method=method or ("POST" if data else "GET"))
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            return r.status, json.loads(r.read().decode())
+            hdrs = {k.lower(): v for k, v in r.headers.items()}
+            return r.status, json.loads(r.read().decode()), hdrs
     except urllib.error.HTTPError as e:
         raw = e.read().decode(errors="replace")
         try:
             body = json.loads(raw)
         except Exception:
             body = {"raw": raw}
-        return e.code, body
+        hdrs = {k.lower(): v for k, v in (e.headers.items() if e.headers else [])}
+        return e.code, body, hdrs
+
+def http_req(url, payload=None, method=None, timeout=120):
+    code, body, _ = http_req_with_headers(url, payload, method, timeout)
+    return code, body
 
 def wait_health(port, timeout=90):
     t0 = time.time()
@@ -74,11 +93,19 @@ def main():
     ap.add_argument("--model", required=True, help="Path to Qwen4 XeBit checkpoint")
     ap.add_argument("--dflash", default="", help="Optional DFlash-2 drafter path")
     ap.add_argument("--loop-t3", default="", help="Optional Looped-Qwen4 T=3 adapter dir")
+    ap.add_argument("--device", type=int, default=0, help="GPU device index for single-GPU scenarios")
     ap.add_argument("--tp2", action="store_true", help="Run 2x GPU TP=2 scenarios")
     ap.add_argument("--max-needle-ctx", type=int, default=131072, help="Max needle context (e.g. 131072 or 262144)")
     ap.add_argument("--port", type=int, default=18942)
+    ap.add_argument("--low-vram-model", default="", help="Optional low-VRAM model (e.g. XeBit4.3) for S8 3-tier MoE + NVMe PLE gate")
+    ap.add_argument("--ngram-table", default="", help="Optional external PLE n-gram table (.bin) for S8 NVMe gate")
+    ap.add_argument("--baseline-bin", default="", help="Optional previous-release xe-serve binary for S9 cross-release regression gate")
+    ap.add_argument("--baseline-kernels", default="", help="Optional previous-release kernel dir/.tar.gz for S9 kernel-pack diff & baseline runs")
+    ap.add_argument("--allow-changed-kernels", default="", help="Comma-separated module:kernel patterns allowed to change vs --baseline-kernels")
+    ap.add_argument("--max-regression-pct", type=float, default=5.0, help="Max allowed prefill/decode regression %% vs --baseline-bin")
     ap.add_argument("--out-json", default="/tmp/xe_release_smoke_receipt.json")
     args = ap.parse_args()
+    dev_args = ["--device", str(args.device)]
 
     results = []
     def record(name, ok, detail, dt=0.0):
@@ -86,30 +113,59 @@ def main():
         tag = "PASS" if ok else "FAIL"
         print(f"[{tag}] {name:42s} ({dt:5.1f}s) | {detail}", flush=True)
 
-    # S1: Static audit
+    # S1a: Static audit
     rc, out, err, dt = run_cmd([sys.executable, str(ROOT / "tests" / "audit_static.py")])
-    record("S1.static_audit", rc == 0, "6/6 static gates" if rc == 0 else (err or out)[-200:], dt)
+    record("S1a.static_audit", rc == 0, "6/6 static gates" if rc == 0 else (err or out)[-200:], dt)
+
+    # S1b: All C++ CPU unit tests (including COW Tier-2, reasoning splitter, thinking budget, tool call, NVMe PLE fuzz)
+    t_cpu0 = time.time()
+    cpu_suites = [
+        ("test_i8_tiers_and_prefix", ["tests/test_i8_tiers_and_prefix.cpp"], ["-lpthread"]),
+        ("test_reasoning_splitter_cpu", ["tests/test_reasoning_splitter_cpu.cpp", "src/tokenizer.cpp"], []),
+        ("test_thinking_budget_cpu", ["tests/test_thinking_budget_cpu.cpp"], []),
+        ("test_tool_call_reasoning_cpu", ["tests/test_tool_call_reasoning_cpu.cpp", "src/tokenizer.cpp", "src/qwen4_vision.cpp", "src/structured_output.cpp"], ["-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections", "-lpthread"]),
+        ("test_ngram_nvme_cpu", ["tests/test_ngram_nvme_cpu.cpp"], ["-lpthread"]),
+    ]
+    cpu_ok = True
+    cpu_details = []
+    with tempfile.TemporaryDirectory(prefix="xe_cpu_tests_") as cdir:
+        for sname, srcs, extra_flags in cpu_suites:
+            out_bin = str(Path(cdir) / sname)
+            ccmd = ["g++", "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", f"-I{ROOT / 'src'}"] + \
+                   [str(ROOT / s) for s in srcs] + extra_flags + ["-o", out_bin]
+            rc_c, o_c, e_c, _ = run_cmd(ccmd, timeout=120)
+            if rc_c != 0:
+                cpu_ok = False
+                cpu_details.append(f"{sname}:compile_fail({(e_c or o_c)[-120:]})")
+                continue
+            rc_r, o_r, e_r, _ = run_cmd([out_bin], timeout=120)
+            if rc_r != 0:
+                cpu_ok = False
+                cpu_details.append(f"{sname}:run_fail({(e_r or o_r)[-120:]})")
+            else:
+                cpu_details.append(f"{sname}:OK")
+    record("S1b.cpu_unit_suites", cpu_ok, ", ".join(cpu_details), time.time() - t_cpu0)
 
     prompt = "Explain how a ring buffer avoids modulo division when its capacity is a power of two, and write a 10-line C++20 example."
 
     # S2: 1x GPU greedy parity (Serial == MTP K=2 == DFlash-2) + --bf16-head
-    rc1, o1, e1, dt1 = run_cmd([str(BIN), "--model", args.model, "--kernels", str(KDIR),
-                                "--max-seq", "16384", "--prompt", prompt, "--max-tokens", "96", "--temp", "0", "--mtp-k", "0"])
-    g1 = extract_gen(o1); tps1 = extract_decode_tps(o1 + "\n" + e1)
-    record("S2a.1x_serial", rc1 == 0 and len(g1) > 20, f"{tps1:.2f} tok/s", dt1)
+    rc1, o1, e1, dt1 = run_cmd([str(BIN), "--model", args.model, "--kernels", str(KDIR), *dev_args,
+                                "--max-seq", "16384", "--prompt", prompt, "--max-tokens", "96", "--temp", "0", "--mtp-k", "0", "--print-tokens"])
+    g1 = extract_token_ids(o1 + "\n" + e1); tps1 = extract_decode_tps(o1 + "\n" + e1); pre1 = extract_prefill_tps(o1 + "\n" + e1)
+    record("S2a.1x_serial", rc1 == 0 and len(g1) > 20, f"pre={pre1:.1f} dec={tps1:.2f} tok/s ({len(g1)} toks)", dt1)
 
-    rc2, o2, e2, dt2 = run_cmd([str(BIN), "--model", args.model, "--kernels", str(KDIR),
-                                "--max-seq", "16384", "--prompt", prompt, "--max-tokens", "96", "--temp", "0", "--mtp-k", "2"])
-    g2 = extract_gen(o2); tps2 = extract_decode_tps(o2 + "\n" + e2)
+    rc2, o2, e2, dt2 = run_cmd([str(BIN), "--model", args.model, "--kernels", str(KDIR), *dev_args,
+                                "--max-seq", "16384", "--prompt", prompt, "--max-tokens", "96", "--temp", "0", "--mtp-k", "2", "--print-tokens"])
+    g2 = extract_token_ids(o2 + "\n" + e2); tps2 = extract_decode_tps(o2 + "\n" + e2)
     record("S2b.1x_mtp_k2_parity", rc2 == 0 and g2 == g1, f"bit_exact={g2 == g1}, {tps2:.2f} tok/s", dt2)
 
     if args.dflash:
-        rc3, o3, e3, dt3 = run_cmd([str(BIN), "--model", args.model, "--kernels", str(KDIR),
-                                    "--max-seq", "16384", "--prompt", prompt, "--max-tokens", "96", "--temp", "0", "--dflash", args.dflash])
-        g3 = extract_gen(o3); tps3 = extract_decode_tps(o3 + "\n" + e3)
+        rc3, o3, e3, dt3 = run_cmd([str(BIN), "--model", args.model, "--kernels", str(KDIR), *dev_args,
+                                    "--max-seq", "16384", "--prompt", prompt, "--max-tokens", "96", "--temp", "0", "--dflash", args.dflash, "--print-tokens"])
+        g3 = extract_token_ids(o3 + "\n" + e3); tps3 = extract_decode_tps(o3 + "\n" + e3)
         record("S2c.1x_dflash2_parity", rc3 == 0 and g3 == g1, f"bit_exact={g3 == g1}, {tps3:.2f} tok/s", dt3)
 
-    rc4, o4, e4, dt4 = run_cmd([str(BIN), "--model", args.model, "--kernels", str(KDIR),
+    rc4, o4, e4, dt4 = run_cmd([str(BIN), "--model", args.model, "--kernels", str(KDIR), *dev_args,
                                 "--max-seq", "16384", "--prompt", prompt, "--max-tokens", "48", "--temp", "0", "--mtp-k", "0", "--bf16-head"])
     tps4 = extract_decode_tps(o4 + "\n" + e4)
     record("S2d.1x_bf16_head", rc4 == 0 and len(extract_gen(o4)) > 10, f"{tps4:.2f} tok/s", dt4)
@@ -126,8 +182,8 @@ def main():
             gtpd = extract_gen(o_tpd); t_tpd = extract_decode_tps(o_tpd + "\n" + e_tpd)
             record("S3b.tp2_dflash2_parity", r_tpd == 0 and gtpd == gtp1, f"bit_exact={gtpd == gtp1}, {t_tpd:.2f} tok/s", dt_tpd)
 
-    # S4: Serve mode (penalties, prefix cache Tier-1/Tier-2, tool calling C=4)
-    srv_cmd = [str(BIN), "--model", args.model, "--kernels", str(KDIR), "--serve",
+    # S4: Serve mode (penalties, prefix cache Tier-1/Tier-2, X-Xe-Cache-* inspector, tool calling C=4)
+    srv_cmd = [str(BIN), "--model", args.model, "--kernels", str(KDIR), *dev_args, "--serve",
                "--host", "127.0.0.1", "--port", str(args.port), "--max-seq", "32768",
                "--max-concurrent", "4", "--mtp-k", "1", "--no-update-check"]
     srv = subprocess.Popen(srv_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -142,18 +198,24 @@ def main():
             c200, _ = http_req(chat_url, {**sample, "presence_penalty": 0.5})
             record("S4b.penalty_fail_closed", c400 == 400 and c200 == 200, f"out_of_range={c400}, valid={c200}")
 
-            # Prefix cache hit test
+            # Prefix cache hit + Cache-Miss Inspector headers
             sys_blob = ("Project Helios architecture note: each storage shard uses 64-byte alignment and deterministic checksums. " * 120)
             t0 = time.time()
-            s1, b1 = http_req(f"http://127.0.0.1:{args.port}/v1/chat/completions",
+            s1, b1, h1 = http_req_with_headers(chat_url,
                               {"model": "qwen4", "messages": [{"role": "system", "content": sys_blob}, {"role": "user", "content": "Say OK."}], "max_tokens": 8, "temperature": 0})
             dt_cold = time.time() - t0
             t0 = time.time()
-            s2, b2 = http_req(f"http://127.0.0.1:{args.port}/v1/chat/completions",
+            s2, b2, h2 = http_req_with_headers(chat_url,
                               {"model": "qwen4", "messages": [{"role": "system", "content": sys_blob}, {"role": "user", "content": "Reply with one word: READY."}], "max_tokens": 8, "temperature": 0})
             dt_warm = time.time() - t0
             cached = b2.get("usage", {}).get("prompt_tokens_details", {}).get("cached_tokens", 0)
             record("S4c.prefix_cache_hit", s1 == 200 and s2 == 200 and cached > 1000, f"cached_tokens={cached}, cold={dt_cold*1000:.0f}ms, warm={dt_warm*1000:.0f}ms")
+            insp_ok = (h1.get("x-xe-cache-status") == "miss" and
+                       bool(h1.get("x-xe-cache-miss-reason")) and
+                       h2.get("x-xe-cache-status") in ("live", "snapshot") and
+                       int(h2.get("x-xe-cache-matched", "0")) > 1000)
+            record("S4e.cache_miss_inspector", insp_ok,
+                   f"cold=({h1.get('x-xe-cache-status')}/{h1.get('x-xe-cache-miss-reason')}), warm=({h2.get('x-xe-cache-status')}/{h2.get('x-xe-cache-matched')})")
 
             # Tool calling suite
             tc_script = ROOT / "tests" / "test_tool_calling.py"
@@ -171,7 +233,7 @@ def main():
     s5_port = args.port + 1
     s5_ctx = max(65536, args.max_needle_ctx)
     s5_srv = subprocess.Popen(
-        [str(BIN), "--serve", "--model", args.model, "--kernels", str(KDIR),
+        [str(BIN), "--serve", "--model", args.model, "--kernels", str(KDIR), *dev_args,
          "--max-seq", str(s5_ctx), "--port", str(s5_port), "--no-think", "--mtp-k", "0"],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
     )
@@ -209,7 +271,7 @@ def main():
     if hard_limit != resource.RLIM_INFINITY:
         limit = min(limit, hard_limit)
     rc_ml, o_ml, e_ml, dt_ml = run_cmd(
-        ["prlimit", f"--memlock={limit}", str(BIN), "--model", args.model, "--kernels", str(KDIR),
+        ["prlimit", f"--memlock={limit}", str(BIN), "--model", args.model, "--kernels", str(KDIR), *dev_args,
          "--max-seq", "8192", "--prompt", "Say hello.", "--max-tokens", "8", "--temp", "0", "--mtp-k", "0"],
         env={"XE_NGRAM_RESIDENCY": "auto"})
     # Auto uses demand paging when locking is unavailable, or NVMe when the table cannot fit in RAM.
@@ -225,6 +287,59 @@ def main():
             loop_cmd += ["--dflash", args.dflash]
         rc_lp, o_lp, e_lp, dt_lp = run_cmd(loop_cmd, timeout=300)
         record("S7.looped_qwen4_g2", rc_lp == 0, "ALL G2 PASS" if rc_lp == 0 else (o_lp + e_lp)[-200:], dt_lp)
+
+    # S8: Low-VRAM 3-tier MoE + O_DIRECT NVMe PLE bit-exactness gate (Issue #40 safeguard)
+    if args.low_vram_model:
+        lv_prompt = "CATALOG:\n" + "\n".join(
+            f"- {1000+i:04d} | Account_{i:04d} | standard ledger item {i*13%97}." for i in range(140)
+        ) + "\nINVOICE: 10x Paper ($50), 2x Ink ($80). Pick the exact account code."
+        ng_args = ["--ngram-table", args.ngram_table, "--ngram-residency", "nvme"] if args.ngram_table else []
+        rc_lr, o_lr, e_lr, dt_lr = run_cmd([
+            str(BIN), "--model", args.low_vram_model, "--kernels", str(KDIR), *dev_args, *ng_args,
+            "--moe-cache-slots", "off", "--prefill-chunk", "1024", "--max-seq", "65536", "--no-vision", "--no-mtp",
+            "--reasoning-effort", "low", "--greedy", "--max-tokens", "96", "--print-tokens", "--chat", lv_prompt
+        ], timeout=300)
+        toks_lr = extract_token_ids(o_lr + "\n" + e_lr)
+        rc_lc, o_lc, e_lc, dt_lc = run_cmd([
+            str(BIN), "--model", args.low_vram_model, "--kernels", str(KDIR), *dev_args, *ng_args,
+            "--vram-cap", "15.1", "--moe-cache-slots", "auto", "--moe-host-gb", "12", "--prefill-chunk", "1024",
+            "--max-seq", "65536", "--no-vision", "--no-mtp", "--reasoning-effort", "low",
+            "--greedy", "--max-tokens", "96", "--print-tokens", "--chat", lv_prompt
+        ], timeout=300)
+        toks_lc = extract_token_ids(o_lc + "\n" + e_lc)
+        ndiff_lv = sum(1 for a, b in zip(toks_lr, toks_lc) if a != b) + abs(len(toks_lr) - len(toks_lc))
+        pre_lc = extract_prefill_tps(o_lc + "\n" + e_lc)
+        dec_lc = extract_decode_tps(o_lc + "\n" + e_lc)
+        record("S8.low_vram_3tier_moe_nvme_parity", rc_lr == 0 and rc_lc == 0 and len(toks_lr) > 20 and ndiff_lv == 0,
+               f"ndiff={ndiff_lv} ({len(toks_lc)} toks), pre={pre_lc:.1f} dec={dec_lc:.2f} tok/s", dt_lr + dt_lc)
+
+    # S9: Cross-release baseline regression gate (bit-exact parity + perf floor + kernel pack .text.* diff)
+    if args.baseline_kernels:
+        kdiff_cmd = [sys.executable, str(ROOT / "tools" / "check_kernel_pack_diff.py"),
+                     args.baseline_kernels, str(KDIR)]
+        if args.allow_changed_kernels:
+            kdiff_cmd += ["--allow-changed", args.allow_changed_kernels]
+        rc_kd, o_kd, e_kd, dt_kd = run_cmd(kdiff_cmd, timeout=60)
+        record("S9a.kernel_pack_text_diff", rc_kd == 0, (o_kd.strip() or e_kd.strip())[-180:], dt_kd)
+
+    if args.baseline_bin:
+        bk = args.baseline_kernels if (args.baseline_kernels and Path(args.baseline_kernels).is_dir()) else str(KDIR)
+        rc_b, o_b, e_b, dt_b = run_cmd([
+            args.baseline_bin, "--model", args.model, "--kernels", bk, *dev_args,
+            "--max-seq", "16384", "--prompt", prompt, "--max-tokens", "96", "--temp", "0", "--mtp-k", "0", "--print-tokens"
+        ], timeout=180)
+        gb = extract_token_ids(o_b + "\n" + e_b)
+        tps_b = extract_decode_tps(o_b + "\n" + e_b)
+        pre_b = extract_prefill_tps(o_b + "\n" + e_b)
+        ndiff_b = sum(1 for a, b in zip(g1, gb) if a != b) + abs(len(g1) - len(gb))
+        dec_delta = ((tps1 - tps_b) / tps_b * 100.0) if tps_b > 0 else 0.0
+        pre_delta = ((pre1 - pre_b) / pre_b * 100.0) if pre_b > 0 else 0.0
+        # Strict cross-release ndiff == 0 whenever kernel pack is unchanged; intentional kernel upgrades
+        # (--allow-changed-kernels) still enforce the <= max_regression_pct perf floor & intra-release ndiff == 0.
+        parity_req = (ndiff_b == 0) if not args.allow_changed_kernels else (len(g1) == len(gb) and len(g1) > 20)
+        ok_b = (rc_b == 0 and parity_req and dec_delta >= -args.max_regression_pct and pre_delta >= -args.max_regression_pct)
+        record("S9b.baseline_regression_gate", ok_b,
+               f"ndiff={ndiff_b}{'(kernel-upgrade)' if args.allow_changed_kernels else ''}, dec={tps_b:.2f}->{tps1:.2f} ({dec_delta:+.1f}%), pre={pre_b:.1f}->{pre1:.1f} ({pre_delta:+.1f}%)", dt_b)
 
     passed = sum(1 for r in results if r["pass"])
     total = len(results)

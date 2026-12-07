@@ -1,0 +1,41 @@
+name: Static & CPU Regression Gates
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  static-and-cpu:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install toolchain & Level-Zero headers
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq g++ cmake libze-dev python3
+
+      - name: Run 6 static stability, ABI, DMA & hygiene gates
+        run: python3 tests/audit_static.py
+
+      - name: Build & run all C++20 CPU unit suites (-Werror)
+        run: |
+          set -euo pipefail
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Isrc tests/test_i8_tiers_and_prefix.cpp -lpthread -o /tmp/t_i8
+          /tmp/t_i8
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Isrc tests/test_reasoning_splitter_cpu.cpp src/tokenizer.cpp -o /tmp/t_rs
+          /tmp/t_rs
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Isrc tests/test_thinking_budget_cpu.cpp -o /tmp/t_tb
+          /tmp/t_tb
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Isrc \
+            tests/test_tool_call_reasoning_cpu.cpp src/tokenizer.cpp src/qwen4_vision.cpp src/structured_output.cpp \
+            -Wl,--gc-sections -lpthread -o /tmp/t_tcr
+          /tmp/t_tcr
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Isrc tests/test_ngram_nvme_cpu.cpp -lpthread -o /tmp/t_ng
+          /tmp/t_ng
+          rm -f /tmp/t_i8 /tmp/t_rs /tmp/t_tb /tmp/t_tcr /tmp/t_ng
