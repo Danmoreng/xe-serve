@@ -278,6 +278,9 @@ public:
     ze_kernel_handle_t k_i8_lmh_row_  = nullptr;   // qwen4_i8_lm_head_row_w8a16: lossless BF16-act per-row VNNI lm_head
     ze_kernel_handle_t k_hc_down_w8a16_dec_sk_ = nullptr; // qwen4_hc_down_w8a16_dec_sk (128-GRF, 0-spill)
     ze_kernel_handle_t k_hc_up_w8a16_dec_f_    = nullptr; // qwen4_hc_up_w8a16_dec_f (128-GRF, 0-spill)
+    ze_kernel_handle_t k_hc_down_w8a16_dec_sk8_ = nullptr; // qwen4_hc_down_w8a16_dec_sk8 (zero-atomic Split-K8)
+    ze_kernel_handle_t k_hc_up_w8a16_dec_f_sk8_ = nullptr; // qwen4_hc_up_w8a16_dec_f_sk8 (fused L2 reduce + up, M=1)
+    ze_kernel_handle_t k_hc_down_sk8_reduce_    = nullptr; // qwen4_hc_down_sk8_reduce (tiny M=2..8 reduce -> Y_lr)
     ze_kernel_handle_t k_hc_down_w8a16_pre_    = nullptr; // qwen4_hc_down_w8a16_pre (256-GRF, 0-spill)
     ze_kernel_handle_t k_hc_up_w8a16_pre_      = nullptr; // qwen4_hc_up_w8a16_pre (256-GRF, 0-spill)
     bool use_w8a16_hc_ = true;
@@ -339,7 +342,7 @@ public:
     ze_kernel_handle_t k_moe_x4_gu_bf16_xmx_grp_ = nullptr;
     ze_kernel_handle_t k_moe_x4_dn_bf16_xmx_grp_ = nullptr;
     bool moe_grp_verify_ = true;  // XE_MOE_GRP_VERIFY=0: M = 2..8 steps keep the per-pair _sh kernels
-    int  moe_bf16_xmx_   = 0;     // XE_MOE_BF16_XMX: 0=off, 1=M=2..8, 2=M=1..8 native BF16 XMX grouped MoE
+    int  moe_bf16_xmx_   = 1;     // XE_MOE_BF16_XMX: 0=off, 1=M=2..8, 2=M=1..8 native BF16 XMX grouped MoE
     ze_kernel_handle_t k_moe_x3_gu_prerot_    = nullptr;
     ze_kernel_handle_t k_moe_x3_dn_red_       = nullptr;
     ze_kernel_handle_t k_moe_x3_gu_fast_      = nullptr;
@@ -360,6 +363,10 @@ public:
     int minv_m_max_ = 8;
     bool ple_fast_gemv_ = true;  // XE_PLE_FAST_GEMV (default 1): see launch_ple_linear
     bool use_xmx_dense_ = true; // XE_QWEN4_XMX_DENSE (default 1; =0 disables): native BF16 XMX DPAS on pre-rotated XeBit4 dense projections (M=1..16)
+    ze_kernel_handle_t k_x4_bf16_dpas_m1_sk16_  = nullptr;
+    ze_kernel_handle_t k_x4_bf16_dpas_m1_sk4_   = nullptr;
+    ze_kernel_handle_t k_x4_bf16_dpas_m4_sk16_  = nullptr;
+    ze_kernel_handle_t k_x4_bf16_dpas_m4_sk4_   = nullptr;
     ze_kernel_handle_t k_x4_bf16_dpas_m8_sk16_  = nullptr;
     ze_kernel_handle_t k_x4_bf16_dpas_m8_sk4_   = nullptr;
     ze_kernel_handle_t k_x4_bf16_dpas_m16_sk16_ = nullptr;
@@ -557,7 +564,8 @@ public:
     ze_command_list_handle_t pending_cl_   = nullptr;
     bool last_used_recorded_               = false;
     bool last_commit_recorded_             = false;
-    uint64_t stage_seq_                    = 0; // newest deferred submission that reads h_pos_stage_ (commit graph)
+    uint64_t stage_seq_                    = 0; // newest deferred submission that reads h_pos_stage_
+    uint64_t commit_stage_seq_             = 0; // newest deferred submission that reads h_commit_pos_stage_
     std::unordered_map<uint64_t, ze_command_list_handle_t> graph_tp_prefill_;
     struct MultiSlotGraph {
         ze_command_list_handle_t commands;
@@ -661,6 +669,7 @@ public:
     uint16_t* h_emb_stage_ = nullptr; // [max_batch_, 2048] BF16
     uint16_t* h_ple_stage_ = nullptr; // [max_batch_, 2048] BF16
     int*      h_pos_stage_ = nullptr; // [max_batch_] I32
+    int*      h_commit_pos_stage_ = nullptr; // [max_decode_batch_] I32 (dedicated to commit_verify so defer never stalls h_pos_stage_)
     int*      h_mrope_stage_ = nullptr; // [max_batch_ * 3] I32
     Qwen4VisionContext vision_ctx_;
     bool      mrope_step_active_ = false;
@@ -886,6 +895,7 @@ private:
     void load_config_and_weights(const std::string& model_dir, const std::string& ngram_path, const SafetensorsStore* shared_st = nullptr);
     void alloc_scratch_and_kv();
     void gather_host_inputs(const int* tok_ids, int pos0, int M, bool commit_hist);
+    void stage_commit_positions(const int* tok_ids, int pos0, int n_commit);
     void launch_bf16_linear(void* x, void* w, void* out, int M, int N, int K);
     void launch_ple_linear(void* x, void* w, void* out, int M, int N, int K);
     void launch_linear(const Q4Linear& lin, void* x, void* out, int M, void* x_prerot = nullptr);
@@ -942,14 +952,14 @@ private:
         if (pos_max < 65536) return 4;
         return 5;
     }
-    int bucket_splits(int b) const { return (b == 0) ? 1 : ((b == 1) ? 8 : 16); }
+    int bucket_splits(int b) const { return (b == 0) ? 4 : ((b == 1) ? 16 : 32); }
     int bucket_score_stride(int b) const {
         int max_g = (max_seq_ + cfg_.indexer_compress_ratio - 1) / cfg_.indexer_compress_ratio;
         static const int caps[6] = {512, 512, 2048, 8192, 16384, 262144};
         int s = std::min(caps[b], max_g);
         return std::max(s, 1);
     }
-    void launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M, int bucket, void* x_prerot = nullptr);
+    void launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M, int bucket, void* x_prerot = nullptr, int pos_max_hint = -1);
     void launch_qsa_output(const Q4LayerWeights& lw, void* out, int M, int width, bool fuse_had);
     void launch_gdn_output(const Q4LayerWeights& lw, int M, int z_off, int in_stride, int Hv, bool fuse_had);
     void enqueue_lm_head(void* h_final, int M, bool use_shadow_draft, bool compute_topk);

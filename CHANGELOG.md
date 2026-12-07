@@ -8,6 +8,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+- Optimize Qwen4 prefill and decode on Battlemage with tiled QSA indexing and INT8 attention, vectorized MoE and GDN operations, and specialized XeBit4 projections for small batches.
+- Reduce Qwen4 MTP verification overhead by staging commit positions separately and deferring replay completion.
+- Rebuild the Xe2 kernel pack for the updated Qwen4 dispatch and kernel ABI.
+
 ### Planned
 - Dynamic/paged KV pool (RFC #25).
 - DeepSeek-V4.1-Flash (748B) end-to-end breakthrough release.

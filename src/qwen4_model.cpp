@@ -1163,6 +1163,10 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
         }
     }
     use_xmx_dense_  = env_switch("XE_QWEN4_XMX_DENSE", true);
+    k_x4_bf16_dpas_m1_sk16_  = l0_.get_kernel(mod_q4_128_, "qwen4_x4_bf16_dpas_m1_sk16_n1");
+    k_x4_bf16_dpas_m1_sk4_   = l0_.get_kernel(mod_q4_128_, "qwen4_x4_bf16_dpas_m1_sk4_n2");
+    k_x4_bf16_dpas_m4_sk16_  = l0_.get_kernel(mod_q4_128_, "qwen4_x4_bf16_dpas_m4_sk16_n1");
+    k_x4_bf16_dpas_m4_sk4_   = l0_.get_kernel(mod_q4_128_, "qwen4_x4_bf16_dpas_m4_sk4_n2");
     k_x4_bf16_dpas_m8_sk16_  = l0_.get_kernel(mod_q4_128_, "qwen4_x4_bf16_dpas_m8_sk16_n1");
     k_x4_bf16_dpas_m8_sk4_   = l0_.get_kernel(mod_q4_128_, "qwen4_x4_bf16_dpas_m8_sk4_n2");
     k_x4_bf16_dpas_m16_sk16_ = l0_.get_kernel(mod_q4_128_, "qwen4_x4_bf16_dpas_m16_sk16_n1");
@@ -1220,13 +1224,13 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_idx_qk_prep_  = l0_.get_kernel(mod_q4_, "qwen4_qsa_indexer_qk_prep_bf16");
     k_idx_pool_     = l0_.get_kernel(mod_q4_, "qwen4_qsa_indexer_pool_groups_bf16");
     k_idx_score_    = l0_.get_kernel(mod_q4_, "qwen4_qsa_indexer_score_f32");
-    k_idx_topk512_  = l0_.get_kernel(mod_q4_, "qwen4_qsa_topk512_select");
+    k_idx_topk512_  = l0_.get_kernel(mod_q4_128_, "qwen4_qsa_topk512_select");
     k_qsa_sparse_s1_= l0_.get_kernel(mod_q4_128_, "qwen4_qsa_sparse_attn_stage1");
     k_qsa_sparse_s1_i8_= l0_.try_get_kernel(mod_q4_128_, "qwen4_qsa_sparse_attn_stage1_i8");
     k_qsa_tile8_union_ = l0_.get_kernel(mod_q4_, "qwen4_qsa_tile8_union");
     k_qsa_sparse_pre8_ = l0_.get_kernel(mod_q4_, "qwen4_qsa_sparse_prefill_tile8");
     k_router_topk8_ = l0_.get_kernel(mod_q4_, "qwen4_router_topk8_bf16");
-    k_moe_red_sh_   = l0_.get_kernel(mod_q4_, "qwen4_moe_reduce_add_shared_bf16");
+    k_moe_red_sh_   = l0_.get_kernel(mod_q4_128_, "qwen4_moe_reduce_add_shared_bf16");
     k_mtp_pre_norms_= l0_.get_kernel(mod_q4_, "qwen4_mtp_pre_fc_norms_bf16");
     k_mtp_add_emb_  = l0_.get_kernel(mod_q4_, "qwen4_mtp_add_fc_embed_bf16");
     k_bf16_to_f32_  = l0_.get_kernel(mod_q4_, "qwen4_bf16_to_f32");
@@ -1319,6 +1323,9 @@ void Qwen4Engine::load_i8_tier_kernels() {
     k_i8_lmh_row_          = l0_.get_kernel(mod_i8_tiers128_, "qwen4_i8_lm_head_row_w8a16");
     k_hc_down_w8a16_dec_sk_= l0_.get_kernel(mod_i8_tiers128_, "qwen4_hc_down_w8a16_dec_sk");
     k_hc_up_w8a16_dec_f_   = l0_.get_kernel(mod_i8_tiers128_, "qwen4_hc_up_w8a16_dec_f");
+    k_hc_down_w8a16_dec_sk8_ = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_hc_down_w8a16_dec_sk8");
+    k_hc_up_w8a16_dec_f_sk8_ = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_hc_up_w8a16_dec_f_sk8");
+    k_hc_down_sk8_reduce_    = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_hc_down_sk8_reduce");
     k_hc_down_w8a16_pre_   = l0_.get_kernel(mod_i8_tiers_,    "qwen4_hc_down_w8a16_pre");
     k_hc_up_w8a16_pre_     = l0_.get_kernel(mod_i8_tiers_,    "qwen4_hc_up_w8a16_pre");
     k_i8_g128_pre_ = l0_.get_kernel(mod_i8_tiers_,    "qwen4_i8_g128_prefill");
@@ -2015,6 +2022,7 @@ void Qwen4Engine::alloc_scratch_and_kv() {
     h_emb_stage_ = static_cast<uint16_t*>(l0_.alloc_host((size_t)M * H * 2, 64));
     h_ple_stage_ = static_cast<uint16_t*>(l0_.alloc_host((size_t)M * ple_dim * 2, 64));
     h_pos_stage_ = static_cast<int*>(l0_.alloc_host((size_t)M * sizeof(int), 64));
+    h_commit_pos_stage_ = static_cast<int*>(l0_.alloc_host((size_t)max_decode_batch_ * sizeof(int), 64));
     h_mrope_stage_ = static_cast<int*>(l0_.alloc_host((size_t)M * 3u * sizeof(int), 64));
     h_out_tok_   = static_cast<int*>(l0_.alloc_host((size_t)max_decode_batch_ * sizeof(int), 64));
     h_topk_val_  = static_cast<float*>(l0_.alloc_host((size_t)max_decode_batch_ * 64 * sizeof(float), 64));
@@ -2603,6 +2611,21 @@ void Qwen4Engine::gather_host_inputs(const int* tok_ids, int pos0, int M, bool c
     }
 }
 
+void Qwen4Engine::stage_commit_positions(const int* tok_ids, int pos0, int n_commit) {
+    check_not_poisoned();
+    l0_.wait_submission(commit_stage_seq_); // previous deferred commit graph still reads h_commit_pos_stage_
+    if ((int)token_history_.size() < pos0 + n_commit) {
+        token_history_.resize((size_t)(pos0 + n_commit), cfg_.eos_token_id);
+    }
+    for (int m = 0; m < n_commit; ++m) {
+        int tid = tok_ids[m];
+        if (tid < 0 || tid >= cfg_.vocab_size) throw std::runtime_error("Token ID out of range");
+        int pos = pos0 + m;
+        token_history_[pos] = tid;
+        h_commit_pos_stage_[m] = pos;
+    }
+}
+
 void Qwen4Engine::launch_bf16_linear(void* x, void* w, void* out, int M, int N, int K) {
     static const bool disable_bf16_fast = (std::getenv("XE_NO_BF16_FAST") != nullptr);
     if (!disable_bf16_fast && M >= 1 && M <= minv_m_max_ && (K & 127) == 0) {
@@ -2691,7 +2714,23 @@ void Qwen4Engine::launch_linear(const Q4Linear& lin, void* x, void* out, int M, 
             xr = d_dense_x_rot_;
         }
         const bool use_sk16 = (lin.N <= 4096 && lin.K >= 2048);
-        if (M <= 8) {
+        if (M == 1) {
+            if (use_sk16) {
+                l0_.launch(k_x4_bf16_dpas_m1_sk16_, (uint32_t)((lin.N + 15) / 16), 1u, 1u, 256u, 1u, 1u,
+                           xr, lin.q_pack, lin.u_pack, lin.d_row, lin.bias_corr, out, M, lin.N, lin.K);
+            } else {
+                l0_.launch(k_x4_bf16_dpas_m1_sk4_, (uint32_t)((lin.N + 31) / 32), 1u, 1u, 128u, 1u, 1u,
+                           xr, lin.q_pack, lin.u_pack, lin.d_row, lin.bias_corr, out, M, lin.N, lin.K);
+            }
+        } else if (M <= 4) {
+            if (use_sk16) {
+                l0_.launch(k_x4_bf16_dpas_m4_sk16_, (uint32_t)((lin.N + 15) / 16), 1u, 1u, 256u, 1u, 1u,
+                           xr, lin.q_pack, lin.u_pack, lin.d_row, lin.bias_corr, out, M, lin.N, lin.K);
+            } else {
+                l0_.launch(k_x4_bf16_dpas_m4_sk4_, (uint32_t)((lin.N + 31) / 32), 1u, 1u, 128u, 1u, 1u,
+                           xr, lin.q_pack, lin.u_pack, lin.d_row, lin.bias_corr, out, M, lin.N, lin.K);
+            }
+        } else if (M <= 8) {
             if (use_sk16) {
                 l0_.launch(k_x4_bf16_dpas_m8_sk16_, (uint32_t)((lin.N + 15) / 16), 1u, 1u, 256u, 1u, 1u,
                            xr, lin.q_pack, lin.u_pack, lin.d_row, lin.bias_corr, out, M, lin.N, lin.K);
@@ -2868,14 +2907,34 @@ void* Qwen4Engine::launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_b
             const int n_dn = hc.down_proj.N / 16;
             void* up_cnt = static_cast<uint32_t*>(d_hc_cnt_) + cfg_.hc_lowrank / 16;
             const bool rot = (rot_out != nullptr && rot_signs != nullptr && (cfg_.hidden_size & 127) == 0);
-            l0_.launch(k_hc_down_w8a16_dec_sk_, (uint32_t)(4 * n_dn), 1, 1, 256, 1, 1,
-                       d_hc_norm_, hc.down_proj.q_pack, hc.down_proj.d_row,
-                       d_hc_partial_inj_, d_hc_lr_, hi ? inj_out : d_dummy_,
-                       M, hc.down_proj.N, hc.down_proj.K, hi, ep_bump, d_hc_dn_part_, d_hc_cnt_);
-            l0_.launch(k_hc_up_w8a16_dec_f_, (uint32_t)(cfg_.hidden_size / 16), 1, 1, 64, 1, 1,
-                       d_hc_lr_, hc.up_proj.q_pack, hc.up_proj.d_row,
-                       d_hc_norm_, mixed_out, M, cfg_.hidden_size,
-                       rot ? rot_signs : nullptr, rot ? rot_out : nullptr, up_cnt, cfg_.hc_lowrank);
+            if (k_hc_down_w8a16_dec_sk8_ != nullptr && k_hc_up_w8a16_dec_f_sk8_ != nullptr &&
+                k_hc_down_sk8_reduce_ != nullptr && ((hc.down_proj.K >> 5) & 7) == 0) {
+                l0_.launch(k_hc_down_w8a16_dec_sk8_, (uint32_t)(8 * n_dn), 1, 1, 256, 1, 1,
+                           d_hc_norm_, hc.down_proj.q_pack, d_hc_partial_inj_, d_hc_dn_part_,
+                           hi ? inj_out : d_dummy_, M, hc.down_proj.N, hc.down_proj.K, hi, ep_bump);
+                if (M == 1) {
+                    l0_.launch(k_hc_up_w8a16_dec_f_sk8_, (uint32_t)(cfg_.hidden_size / 16), 1, 1, 64, 1, 1,
+                               d_hc_dn_part_, hc.down_proj.d_row, hc.up_proj.q_pack, hc.up_proj.d_row,
+                               d_hc_norm_, mixed_out, M, cfg_.hidden_size,
+                               rot ? rot_signs : nullptr, rot ? rot_out : nullptr, up_cnt, cfg_.hc_lowrank);
+                } else {
+                    l0_.launch(k_hc_down_sk8_reduce_, (uint32_t)M, 1, 1, 64, 1, 1,
+                               d_hc_dn_part_, hc.down_proj.d_row, d_hc_lr_, cfg_.hc_lowrank);
+                    l0_.launch(k_hc_up_w8a16_dec_f_, (uint32_t)(cfg_.hidden_size / 16), 1, 1, 64, 1, 1,
+                               d_hc_lr_, hc.up_proj.q_pack, hc.up_proj.d_row,
+                               d_hc_norm_, mixed_out, M, cfg_.hidden_size,
+                               rot ? rot_signs : nullptr, rot ? rot_out : nullptr, up_cnt, cfg_.hc_lowrank);
+                }
+            } else {
+                l0_.launch(k_hc_down_w8a16_dec_sk_, (uint32_t)(4 * n_dn), 1, 1, 256, 1, 1,
+                           d_hc_norm_, hc.down_proj.q_pack, hc.down_proj.d_row,
+                           d_hc_partial_inj_, d_hc_lr_, hi ? inj_out : d_dummy_,
+                           M, hc.down_proj.N, hc.down_proj.K, hi, ep_bump, d_hc_dn_part_, d_hc_cnt_);
+                l0_.launch(k_hc_up_w8a16_dec_f_, (uint32_t)(cfg_.hidden_size / 16), 1, 1, 64, 1, 1,
+                           d_hc_lr_, hc.up_proj.q_pack, hc.up_proj.d_row,
+                           d_hc_norm_, mixed_out, M, cfg_.hidden_size,
+                           rot ? rot_signs : nullptr, rot ? rot_out : nullptr, up_cnt, cfg_.hc_lowrank);
+            }
             return rot ? rot_out : nullptr;
         }
         if (hc_fast_) {
@@ -2974,7 +3033,7 @@ void* Qwen4Engine::launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_b
     return nullptr;
 }
 
-void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M, int bucket, void* x_prerot) {
+void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M, int bucket, void* x_prerot, int pos_max_hint) {
     const int num_splits = bucket_splits(bucket);
     const bool use_sparse = (bucket >= 2);
     const int H = cfg_.hidden_size;
@@ -3072,9 +3131,19 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
         }
     } else {
         int score_stride = bucket_score_stride(bucket);
-        // C4: tile indexer score+topk512 in 128-query tiles -> 16 MiB even at 128K context!
-        for (int q0 = 0; q0 < M; q0 += 128) {
-            int qm = std::min(128, M - q0);
+        if (M > max_decode_batch_ && pos_max_hint >= 0) {
+            const int max_g = (max_seq_ + cfg_.indexer_compress_ratio - 1) / cfg_.indexer_compress_ratio;
+            const int exact_g = (pos_max_hint + 1) >> 2;
+            score_stride = std::min(max_g, std::max(64, (exact_g + 63) & ~63));
+        }
+        // Keep [q_tile, score_stride] FP32 inside B70's 24 MiB L2 (<= 12 MiB) so topk512 hits L2!
+        int q_tile = 128;
+        if (M > max_decode_batch_) {
+            if (score_stride > 49152) q_tile = 32;
+            else if (score_stride > 24576) q_tile = 64;
+        }
+        for (int q0 = 0; q0 < M; q0 += q_tile) {
+            int qm = std::min(q_tile, M - q0);
             void* iq_tile  = static_cast<uint16_t*>(d_idx_q_) + (size_t)q0 * cfg_.idx_q_dim();
             void* pos_tile = static_cast<int*>(d_positions_) + q0;
             void* sel_tile = static_cast<int*>(d_idx_sel_) + (size_t)q0 * cfg_.idx_sel_groups();
@@ -3106,7 +3175,7 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
                 }
             }
         } else {
-            int sp_splits = std::min(num_splits, 32);
+            int sp_splits = std::min(num_splits, 64);
             for (int hb = 0; hb < gqa; hb += 8) {
                 if (kv_int8_) {
                     l0_.launch(k_qsa_sparse_s1_i8_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)M, 128, 1, 1,
@@ -3155,7 +3224,7 @@ void Qwen4Engine::launch_gdn_output(const Q4LayerWeights& lw, int M, int z_off, 
                    d_gdn_o_, d_qkvz_, lw.gdn_norm_w, gsigns, grot_dst, z_off, in_stride, Hv, cfg_.rms_norm_eps);
         launch_linear(lw.gdn_out_proj, d_gdn_y_, d_blk_out_, M, grot_dst);
     } else {
-        l0_.launch(k_gdn_norm_sig_, (uint32_t)Hv, (uint32_t)M, 1, 128, 1, 1,
+        l0_.launch(k_gdn_norm_sig_, (uint32_t)((Hv + 7) / 8), (uint32_t)M, 1, 128, 1, 1,
                    d_gdn_o_, d_qkvz_, lw.gdn_norm_w, d_gdn_y_, z_off, in_stride, Hv, cfg_.rms_norm_eps);
         launch_linear(lw.gdn_out_proj, d_gdn_y_, d_blk_out_, M);
     }
@@ -3270,8 +3339,8 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
             (moe_bf16_xmx_ == 1 && M >= 2 && M <= 8);
         if (use_bf16_xmx && (eg.K & 127) == 0 && (ed.K & 127) == 0) {
             if (!will_group) l0_.launch(k_moe_group_m8_, 1, 1, 1, (uint32_t)gs, 1, 1, d_topk_ids_, d_moe_grp_, P, eg.E, cfg_.top_k);
-            l0_.launch(k_fwht128_bf16_, (uint32_t)(eg.K / 128), (uint32_t)M, 1, 16, 1, 1,
-                       x, eg_signs, d_moe_x_rot_, eg.K);
+            if (!x_rot_ready) l0_.launch(k_fwht128_bf16_, (uint32_t)(eg.K / 128), (uint32_t)M, 1, 16, 1, 1,
+                                         x, eg_signs, d_moe_x_rot_, eg.K);
             l0_.launch(k_moe_x4_gu_bf16_xmx_grp_, (uint32_t)((I + 15) / 16), (uint32_t)(P + 1), 1, 128, 1, 1,
                        d_moe_x_rot_, eg.q_pack, eg.u_pack, eg.d_row, eg.bias_corr,
                        lw.sh_gate_up.q_pack, lw.sh_gate_up.u_pack, lw.sh_gate_up.d_row, lw.sh_gate_up.bias_corr,
@@ -3310,8 +3379,8 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
                    d_topk_ids_, d_exp_act_, I, eg.K, eg.E, cfg_.top_k, P);
         l0_.launch(k_fwht128_bf16_, (uint32_t)(ed.K / 128), (uint32_t)R, 1, 16, 1, 1,
                    d_exp_act_, ed_signs, d_moe_act_rot_, ed.K);
-        // One subgroup per routed expert: local = 16 * top_k (128 threads for Qwen4-35B-A3B's top_k = 8).
-        l0_.launch(k_moe_x4_dn_sh_, (uint32_t)((ed.N + 15) / 16), (uint32_t)M, 1, (uint32_t)(16 * cfg_.top_k), 1, 1,
+        // 1 SG per expert (shared + top_k routed = 9 SGs = 144 threads -> 1 wave, 0 idle SGs!).
+        l0_.launch(k_moe_x4_dn_sh_, (uint32_t)((ed.N + 15) / 16), (uint32_t)M, 1, (uint32_t)(16 * (cfg_.top_k + 1)), 1, 1,
                    d_moe_act_rot_, ed.q_pack, ed.u_pack, ed.d_row, ed.bias_corr,
                    lw.sh_down.q_pack, lw.sh_down.u_pack, lw.sh_down.d_row, lw.sh_down.bias_corr,
                    d_topk_ids_, d_topk_w_, d_sh_gate_, out, ed.N, ed.K, ed.E, P, cfg_.top_k);
@@ -3339,7 +3408,7 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
     if (mc) {
         if (M > max_decode_batch_) {
             moe_cache_prefill(lw, x, M, I, M >= 256 && eg.bits != 3 && ed.bits != 3 && k_moe_w4a8_tile128_ != nullptr);
-            l0_.launch(k_moe_red_sh_, (uint32_t)((H + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
+            l0_.launch(k_moe_red_sh_, (uint32_t)(((H + 7) / 8 + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
                        d_exp_out_, d_topk_w_, d_sh_out_, d_sh_gate_, out, H, cfg_.top_k);
             return;
         }
@@ -3536,7 +3605,7 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
     }
 
     // 4. Weighted reduce + gated shared add
-    l0_.launch(k_moe_red_sh_, (uint32_t)((H + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
+    l0_.launch(k_moe_red_sh_, (uint32_t)(((H + 7) / 8 + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
                d_exp_out_, d_topk_w_, d_sh_out_, d_sh_gate_, out, H, cfg_.top_k);
 }
 
@@ -4689,7 +4758,7 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                                    d_wy_w_, d_wy_u_, d_wy_kd_, d_wy_qd_, d_wy_qk_, d_wy_gend_,
                                    lw.S_state, d_gdn_o_, Mc, Hv, n_chunks, commit_flag, write_out);
                     } else if (use_gdn_fast_m8_ && Mc >= 2 && Mc <= 16) {
-                        l0_.launch(k_gdn_step_m8_, (uint32_t)Hv, 8u, 1, 128, 1, 1,
+                        l0_.launch(k_gdn_step_m8_, (uint32_t)Hv, 16u, 1, 128, 1, 1,
                                    d_qkv_conv_, d_ab_, lw.A_log, lw.dt_bias, lw.S_state, d_gdn_o_,
                                    Mc, Hk, Hv, ab_stride, commit_flag, write_out);
                     } else if (Mc >= 8 && Mc > minv_m_max_) {
@@ -4714,12 +4783,12 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                                    d_gdn_o_, d_qkvz_, lw.gdn_norm_w, gsigns, grot_dst, z_off, in_stride, Hv, cfg_.rms_norm_eps);
                         launch_linear(lw.gdn_out_proj, d_gdn_y_, blk_out, Mc, grot_dst);
                     } else {
-                        l0_.launch(k_gdn_norm_sig_, (uint32_t)Hv, (uint32_t)Mc, 1, 128, 1, 1,
+                        l0_.launch(k_gdn_norm_sig_, (uint32_t)((Hv + 7) / 8), (uint32_t)Mc, 1, 128, 1, 1,
                                    d_gdn_o_, d_qkvz_, lw.gdn_norm_w, d_gdn_y_, z_off, in_stride, Hv, cfg_.rms_norm_eps);
                         launch_linear(lw.gdn_out_proj, d_gdn_y_, blk_out, Mc);
                     }
                 } else {
-                    launch_qsa(lw, d_mixed_, blk_out, Mc, bucket, attn_xr);
+                    launch_qsa(lw, d_mixed_, blk_out, Mc, bucket, attn_xr, pos0 + sc_tok0 + c_off[(size_t)c] + Mc - 1);
                 }
 
                 void* mrs = mlp_hc_rot_signs(lw, Mc);
@@ -5010,7 +5079,7 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
 
                 for (int c = 0; c < sc; ++c) {
                     const int Mc = c_len[(size_t)c];
-                    l0_.launch(k_moe_red_sh_, (uint32_t)((H + 255) / 256), (uint32_t)Mc, 1, 256, 1, 1,
+                    l0_.launch(k_moe_red_sh_, (uint32_t)(((H + 7) / 8 + 255) / 256), (uint32_t)Mc, 1, 256, 1, 1,
                                exp_out_buf[(size_t)c], topk_w_buf[(size_t)c], blk_buf[(size_t)c], sh_gate_buf[(size_t)c], d_sh_out_, H, cfg_.top_k);
                     l0_.d2d(blk_buf[(size_t)c], d_sh_out_, (size_t)Mc * H * 2);
                 }
@@ -5453,7 +5522,7 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
                            d_wy_w_, d_wy_u_, d_wy_kd_, d_wy_qd_, d_wy_qk_, d_wy_gend_,
                            lw.S_state, d_gdn_o_, M, Hv, n_chunks, commit_flag, write_out);
             } else if (use_gdn_fast_m8_ && M >= 2 && M <= 16) {
-                l0_.launch(k_gdn_step_m8_, (uint32_t)Hv, 8u, 1, 128, 1, 1,
+                l0_.launch(k_gdn_step_m8_, (uint32_t)Hv, 16u, 1, 128, 1, 1,
                            d_qkv_conv_, d_ab_, lw.A_log, lw.dt_bias, lw.S_state, d_gdn_o_,
                            M, Hk, Hv, ab_stride, commit_flag, write_out);
             } else if (M >= 8 && M > minv_m_max_) {
@@ -5475,7 +5544,8 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
             prof_mark(t_gdn_ms, tp);
             }
         } else {
-            launch_qsa(lw, d_mixed_, d_blk_out_, M, bucket, attn_xr);
+            const int qsa_pos_max = (M > max_decode_batch_) ? h_pos_stage_[M - 1] : -1;
+            launch_qsa(lw, d_mixed_, d_blk_out_, M, bucket, attn_xr, qsa_pos_max);
             if (fuse_ar) pending_ar = true; else if (!sp_l) enqueue_tp_allreduce(d_blk_out_, M);
             prof_mark(t_qsa_ms, tp);
         }
@@ -5778,7 +5848,7 @@ void Qwen4Engine::forward_batch(const int* tok_ids, const int* positions, int M,
 }
 
 void Qwen4Engine::enqueue_commit_body(int n_commit, int verify_row) {
-    l0_.h2d(d_positions_, h_pos_stage_, (size_t)n_commit * sizeof(int));
+    l0_.h2d(d_positions_, h_commit_pos_stage_, (size_t)n_commit * sizeof(int));
     {
         const auto& lw = layers_[cfg_.ple_layer_idx];
         int commit_only_1 = 1;
@@ -5801,7 +5871,7 @@ void Qwen4Engine::enqueue_commit_body(int n_commit, int verify_row) {
                        d_positions_, n_commit, c_qkv, c_qkv, z0, z0, commit_ring, save_raw);
         }
         if (use_gdn_fast_m8_ && n_commit >= 2 && n_commit <= 16) {
-            l0_.launch(k_gdn_step_m8_, (uint32_t)Hv, 8u, 1, 128, 1, 1,
+            l0_.launch(k_gdn_step_m8_, (uint32_t)Hv, 16u, 1, 128, 1, 1,
                        d_qkv_conv_, lw.ab_save, lw.A_log, lw.dt_bias, lw.S_state, d_gdn_o_,
                        n_commit, Hk, Hv, ab_stride, commit_state, write_out);
         } else {
@@ -5827,13 +5897,13 @@ void Qwen4Engine::commit_verify(const int* tok_ids, int pos0, int n_commit, bool
     if (n_commit <= 0 || verify_row < 0 || verify_row + n_commit > max_decode_batch_) {
         throw std::runtime_error("commit_verify n_commit out of range");
     }
-    gather_host_inputs(tok_ids, pos0, n_commit, /*commit_hist=*/true);
+    stage_commit_positions(tok_ids, pos0, n_commit);
     if (use_graph_replay_ && !l0_.ts_enabled_ && active_slot_ >= 0 && active_slot_ < 8) {
         if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
         ze_command_list_handle_t g = get_or_record_commit_graph(n_commit, verify_row);
         if (defer) {
             l0_.submit_recorded(g);
-            stage_seq_ = l0_.defer_last_submission();
+            commit_stage_seq_ = l0_.defer_last_submission();
         } else {
             l0_.execute_recorded(g);
         }
@@ -6589,14 +6659,13 @@ void Qwen4TPGroup::commit_verify(const int* tok_ids, int pos0, int n_commit, boo
         ranks_[0]->commit_verify(tok_ids, pos0, n_commit, defer);
         return;
     }
-    ranks_[0]->gather_host_inputs(tok_ids, pos0, n_commit, /*commit_hist=*/true);
-    for (int r = 1; r < tp_size_; ++r) {
-        ranks_[r]->copy_host_stage_from(*ranks_[0], n_commit);
+    for (int r = 0; r < tp_size_; ++r) {
+        ranks_[r]->stage_commit_positions(tok_ids, pos0, n_commit);
     }
     for (int r = 0; r < tp_size_; ++r) ranks_[r]->submit_commit_async(n_commit);
     for (int r = 0; r < tp_size_; ++r) {
         Qwen4Engine& rk = *ranks_[r];
-        if (defer && rk.last_commit_recorded_) rk.stage_seq_ = rk.l0_.defer_last_submission();
+        if (defer && rk.last_commit_recorded_) rk.commit_stage_seq_ = rk.l0_.defer_last_submission();
         else rk.finish_commit_sync();
     }
 }
@@ -6915,7 +6984,7 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
                                qkvz_m, lw.conv1d_w, sl.conv_ring[state_l], qkvc_m, raw,
                                ab_m, verify ? sl.ab_save[state_l] : d_dummy_, pos_m,
                                n, c_qkv, in_stride, ab_stride, commit, save);
-                    l0_.launch(k_gdn_step_m8_, (uint32_t)Hv, 8u, 1, 128, 1, 1,
+                    l0_.launch(k_gdn_step_m8_, (uint32_t)Hv, 16u, 1, 128, 1, 1,
                                qkvc_m, ab_m, lw.A_log, lw.dt_bias, sl.S_state[state_l], go_m,
                                n, Hk, Hv, ab_stride, commit, 1);
                 } else {
@@ -7023,7 +7092,7 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
                     }
                     l0_.launch(k_idx_topk512_, (uint32_t)n, 1u, 1, 256, 1, 1,
                                d_idx_scores_, pos_m, d_idx_sel_, score_stride);
-                    int sp_splits = std::min(num_splits, 32);
+                    int sp_splits = std::min(num_splits, 64);
                     for (int hb = 0; hb < gqa; hb += 8) {
                         if (kv_int8_) {
                             l0_.launch(k_qsa_sparse_s1_i8_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n, 128, 1, 1,

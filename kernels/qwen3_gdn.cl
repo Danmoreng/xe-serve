@@ -240,29 +240,22 @@ kernel void qwen3_gdn_step_f32(
     float dt_b  = dt_bias[hv];
     const float q_scale = 0.08838834764831845f; // 1 / sqrt(128)
 
-    // Load S[hv, v, 0..127] ONCE into registers (16 lanes x float8 = 128 floats)
+    // Load S[hv, v, 0..127] ONCE into registers via coalesced 512B block_read8 (j*16+lane bit-exact with m8/m1)
     long s_off = ((long)hv * 128 + v) * 128;
-    global float8* s_ptr = (global float8*)(S_state + s_off);
-    float8 s_row = s_ptr[lane];
+    global uint* s_ptr = (global uint*)(S_state + s_off);
+    float8 s_row = as_float8(intel_sub_group_block_read8(s_ptr));
 
     for (int t = 0; t < M; ++t) {
         global const ushort* row_qkv = qkv_conv + (long)t * c_qkv;
-        global const uint4* q4 = (global const uint4*)(row_qkv + (long)hk * 128);
-        global const uint4* k4 = (global const uint4*)(row_qkv + (long)(q_dim + hk * 128));
-
-        uint4 qp = q4[lane];
+        ushort8 qp = intel_sub_group_block_read_us8(row_qkv + (long)hk * 128);
         float8 qv = (float8)(
-            as_float((qp.x & 0xFFFFu) << 16), as_float(qp.x & 0xFFFF0000u),
-            as_float((qp.y & 0xFFFFu) << 16), as_float(qp.y & 0xFFFF0000u),
-            as_float((qp.z & 0xFFFFu) << 16), as_float(qp.z & 0xFFFF0000u),
-            as_float((qp.w & 0xFFFFu) << 16), as_float(qp.w & 0xFFFF0000u)
+            bf16_to_f32(qp.s0), bf16_to_f32(qp.s1), bf16_to_f32(qp.s2), bf16_to_f32(qp.s3),
+            bf16_to_f32(qp.s4), bf16_to_f32(qp.s5), bf16_to_f32(qp.s6), bf16_to_f32(qp.s7)
         );
-        uint4 kp = k4[lane];
+        ushort8 kp = intel_sub_group_block_read_us8(row_qkv + (long)(q_dim + hk * 128));
         float8 kv = (float8)(
-            as_float((kp.x & 0xFFFFu) << 16), as_float(kp.x & 0xFFFF0000u),
-            as_float((kp.y & 0xFFFFu) << 16), as_float(kp.y & 0xFFFF0000u),
-            as_float((kp.z & 0xFFFFu) << 16), as_float(kp.z & 0xFFFF0000u),
-            as_float((kp.w & 0xFFFFu) << 16), as_float(kp.w & 0xFFFF0000u)
+            bf16_to_f32(kp.s0), bf16_to_f32(kp.s1), bf16_to_f32(kp.s2), bf16_to_f32(kp.s3),
+            bf16_to_f32(kp.s4), bf16_to_f32(kp.s5), bf16_to_f32(kp.s6), bf16_to_f32(kp.s7)
         );
 
         float q_sq = sub_group_reduce_add(dot8(qv, qv));
@@ -293,7 +286,7 @@ kernel void qwen3_gdn_step_f32(
     }
 
     if (commit_state) {
-        s_ptr[lane] = s_row;
+        intel_sub_group_block_write8(s_ptr, as_uint8(s_row));
     }
 }
 
