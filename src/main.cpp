@@ -2008,7 +2008,7 @@ private:
             j.spec_batched_steps += shared_verify;
             for (int d = 0; d <= accepted; ++d) {
                 const int token = d < accepted ? tokens[draft.row + d + 1] : bonus;
-                ++j.completion_tokens;
+                j.record_generated_token();
                 const bool eos = j.req.stop_on_eos && eos_ids_.count(token) > 0;
                 const bool keep = !eos && j.enqueue_token(token);
                 const bool length = j.completion_tokens >= j.req.max_tokens ||
@@ -2222,8 +2222,9 @@ private:
                     ch = xe2::q4_vision_chunk_tokens(
                         j->prefill_pos, ch, eff_chunk, j->vision.keys, j->mtp_ready, j->tier2,
                         [&](int len) {
-                            return prefix_cache_->len_possible(len, j->mtp_ready, false) &&
-                                   engine_.prefix_snapshot_bytes(len, j->mtp_ready) <= prefix_cache_->max_bytes();
+                            if (!prefix_cache_->len_possible(len, j->mtp_ready, j->dflash != nullptr)) return false;
+                            const size_t draft_bytes = j->dflash ? j->dflash->kv_snapshot_bytes(len) : 0;
+                            return engine_.prefix_snapshot_bytes(len, j->mtp_ready) + draft_bytes <= prefix_cache_->max_bytes();
                         });
                 }
                 bool is_last = (j->prefill_pos + ch == n_prompt);

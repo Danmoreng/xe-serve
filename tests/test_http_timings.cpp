@@ -37,6 +37,21 @@ int main() {
         check(t.at("predicted_per_second").num == 24.0, "predicted_per_second excludes the prefill token");
         check(t.at("predicted_ms").num == 125.0, "predicted_ms unchanged");
         check(t.has("spec_drafted") == (drafted > 0), "spec fields only when drafting");
+        check(!t.has("spec_batched_steps"), "spec_batched_steps omitted when zero");
+    }
+    {
+        GenerateStats st;
+        st.prompt_tokens = 10;
+        st.prefill_ms = 20.0;
+        st.completion_tokens = 4;
+        st.decode_ms = 125.0;
+        st.spec_drafted = 4;
+        st.spec_accepted = 2;
+        st.spec_batched_steps = 3;
+        const JsonVal t = JsonParser::parse(build_timings_json(st));
+        check(t.at("predicted_n").as_int() == 4, "batched spec keeps predicted_n");
+        check(t.at("predicted_per_second").num == 24.0, "batched spec keeps the decode-token rate");
+        check(t.at("spec_batched_steps").as_int() == 3, "spec_batched_steps");
     }
     // The report from PR #37: 256 tokens in 1235.08 ms -> 255 / 1.23508 s = 206.46 tok/s.
     check(timings(256, 1235.08).at("predicted_per_second").num == 206.46, "256-token report");
@@ -61,6 +76,11 @@ int main() {
     const std::string prom = metrics.prometheus();
     check(prom.find("xe_serve_generation_tokens_total 4\n") != std::string::npos, "generated counter");
     check(prom.find("xe_serve_decode_tokens_total 3\n") != std::string::npos, "decoded counter");
+    check(prom.find("xe_serve_live_generation_tokens_total 0\n") != std::string::npos, "record() does not touch the live counter");
+    metrics.record_live_token();
+    metrics.record_live_token();
+    check(metrics.prometheus().find("xe_serve_live_generation_tokens_total 2\n") != std::string::npos, "live counter");
+    check(metrics.prometheus().find("xe_serve_generation_tokens_total 4\n") != std::string::npos, "live counter leaves the completion counter");
 
     if (g_fail) {
         std::fprintf(stderr, "test_http_timings: %d failure(s)\n", g_fail);
