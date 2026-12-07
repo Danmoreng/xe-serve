@@ -8,6 +8,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+- **`--ngram-residency nvme` row cache uses the whole `--ngram-cache-mb` budget** (`src/qwen4_ngram.hpp`, Issue #40 reported by `@VisorDTE`): the slot count is no longer rounded down to a power of two. The default `256` now allocates `256 MiB` with 64 B rows (was `144 MiB`), so NVMe-mode host RAM rises by up to `112 MiB`.
+- **NVMe prefill gather reads in file order** (`M > 16`): missing rows are deduplicated, dispatched in file-offset order, and rows that share a 4 KiB page share one `pread`. Output is bit-identical to `ram` and `mmap` residency (CPU-tested). Drive throughput effect not measured yet.
+
 ### Fixed
 - HTTP `timings.predicted_per_second` (JSON and SSE) now divides by the tokens generated inside `predicted_ms`, excluding the first token that prefill produces, matching the CLI `[decode]` line and `xe_serve_decode_tokens_total`. `predicted_n` and `usage` still count every generated token (PR #37, reported by `@chad-atexpedient`).
 - An explicit `--prefix-cache-mb N` above 4096 MiB is no longer clamped to the automatic 4096 MiB cap. Explicit budgets are limited to 25% of `MemAvailable` (overflow-safe), and Tier-2 stays off below 8 GiB available. The automatic budget is unchanged: `min(4096 MiB, 25% MemAvailable)` (PR #42, reported by `@chad-atexpedient`).

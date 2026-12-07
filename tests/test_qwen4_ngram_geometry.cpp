@@ -5,10 +5,14 @@
 //     for formats BF16 / INT8_ROW / LM4 under mmap-demand and NVMe(O_DIRECT or pread fallback) residency, decoding with
 //     the 16 centroids stored in THAT header (a codebook that differs from the Qwen4-35B-A3B one),
 //   - v2 header, 20 heads x 128 (generic width) still gathers,
-//   - the config cross-check (ple_embed_dim / heads_per_ngram / ngram_size / head_dim) and malformed headers fail closed.
+//   - the config cross-check (ple_embed_dim / heads_per_ngram / ngram_size / head_dim) and malformed headers fail closed,
+//   - the NVMe row cache fills its --ngram-cache-mb budget and keeps rows across batches,
+//   - NVMe gather_batch is bit-identical to RAM and mmap residency (duplicates, more unique rows than cache slots,
+//     page-straddling row sizes, concurrent callers), reads each 4 KiB page once per batch, and fails closed on a short read.
 //
 //   g++ -std=c++20 -O2 -Wall -Wextra -Isrc -o /tmp/test_qwen4_ngram_geometry tests/test_qwen4_ngram_geometry.cpp -lpthread
 //   /tmp/test_qwen4_ngram_geometry
+//   XE_NGRAM_TEST_DIR=<dir> puts the synthetic tables on that file system (default /tmp).
 #include "../src/qwen4_ngram.hpp"
 
 #include <cstdio>
@@ -16,7 +20,9 @@
 #include <cmath>
 #include <functional>
 #include <random>
+#include <set>
 #include <string>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -39,11 +45,12 @@ struct Spec {
     Qwen4NgramFormat fmt;
     int heads_per_ngram;       // 8 (v1, Flash-Next) or 10 (generic v2)
     int head_dim = 128;        // 128 or 160
+    uint64_t vocab_base = 1009;
 };
 
 static uint32_t row_bytes_of(const Spec& sp) { return Qwen4NgramTable::expected_row_bytes((uint32_t)sp.fmt, (uint32_t)sp.head_dim); }
 
-static uint64_t head_vocab(int h) { return 1009 + 37 * (uint64_t)h; }  // distinct small prime-ish vocab per head
+static uint64_t head_vocab(int h, uint64_t base = 1009) { return base + 37 * (uint64_t)h; }  // distinct vocab per head
 
 // Deterministic head_dim-element reference row for a global row id (values chosen exactly representable in BF16 / INT8*scale).
 static void ref_row_values(uint64_t row, float* out, int hd) {
@@ -53,7 +60,7 @@ static void ref_row_values(uint64_t row, float* out, int hd) {
 static std::string make_table(const std::string& dir, const Spec& sp, uint64_t& num_rows_out, float* lm4_centroids) {
     const int nh = 2 * sp.heads_per_ngram;
     uint64_t vocab[32], offs[32], rows = 0;
-    for (int h = 0; h < nh; ++h) { vocab[h] = head_vocab(h); offs[h] = rows; rows += vocab[h]; }
+    for (int h = 0; h < nh; ++h) { vocab[h] = head_vocab(h, sp.vocab_base); offs[h] = rows; rows += vocab[h]; }
     num_rows_out = rows;
     const uint32_t rb = row_bytes_of(sp);
     const int hd = sp.head_dim;
@@ -159,9 +166,137 @@ static void run_case(const std::string& dir, const Spec& sp, const char* residen
     ::unlink(path.c_str());
 }
 
+// ---- NVMe row cache and prefill gather -------------------------------------------------------------------------------
+
+static std::vector<uint16_t> gather(const Qwen4NgramTable& t, const std::vector<int32_t>& hist, int M) {
+    const size_t n = (size_t)M * (size_t)t.row_width();
+    std::vector<uint16_t> out(n + 64, 0xABCD);
+    t.gather_batch(hist.data(), 2, M, out.data());
+    for (size_t g = n; g < out.size(); ++g) CHECK(out[g] == 0xABCD);   // no write past the extent
+    out.resize(n);
+    return out;
+}
+
+// alphabet 3 = almost every row repeats; 150000 = almost every row is distinct
+static std::vector<int32_t> history(int M, uint32_t alphabet, uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::vector<int32_t> hist((size_t)M + 2);
+    for (auto& x : hist) x = (int32_t)(rng() % alphabet);
+    return hist;
+}
+
+static std::set<uint64_t> unique_rows(const Qwen4NgramTable& t, const std::vector<int32_t>& hist, int M) {
+    std::set<uint64_t> rows;
+    uint64_t r[Qwen4NgramTable::kMaxHeads];
+    for (int m = 0; m < M; ++m) { t.hash_at(hist.data(), 2 + m, r); rows.insert(r, r + t.num_heads); }
+    return rows;
+}
+
+static std::string synth(const std::string& dir, const Spec& sp) {
+    float lm4[16]; for (int i = 0; i < 16; ++i) lm4[i] = -1.5f + 0.2f * (float)i;
+    uint64_t rows = 0;
+    return make_table(dir, sp, rows, lm4);
+}
+
+static void run_cache_budget(const std::string& dir) {
+    const std::string lm4 = synth(dir, Spec{1, Qwen4NgramFormat::LM4_GLOBAL_ROW128, 8});   // 64 B rows
+    Qwen4NgramTable t;
+    t.load(lm4, false, "nvme", 256);
+    CHECK(t.cache_bytes() <= (256u << 20));
+    CHECK(t.cache_bytes() > (256u << 20) - 64 * 72);   // within one shard stride of the budget (was 144 MiB)
+    CHECK(t.cache_slots() % Qwen4NgramTable::kNumCacheShards == 0);
+    std::printf("  cache_mb=256, 64 B rows: %zu slots, %.2f MiB\n", t.cache_slots(), (double)t.cache_bytes() / 1048576.0);
+    // The slots are actually spread over: a batch gathered once is served from the cache the second time.
+    const auto hist = history(512, 150000, 7);
+    const auto a = gather(t, hist, 512);
+    const uint64_t cold = t.nvme_reads();
+    const auto b = gather(t, hist, 512);
+    const uint64_t warm = t.nvme_reads() - cold;
+    CHECK(a == b);
+    CHECK(cold > 100);
+    CHECK(warm * 50 < cold);
+    std::printf("  512-token batch: %llu preads cold, %llu warm\n", (unsigned long long)cold, (unsigned long long)warm);
+    ::unlink(lm4.c_str());
+
+    const std::string bf16 = synth(dir, Spec{2, Qwen4NgramFormat::BF16, 8, 160});          // 320 B rows
+    t.load(bf16, false, "nvme", 16);
+    CHECK(t.cache_slots() == 65536);                                                       // floor
+    ::unlink(bf16.c_str());
+}
+
+static void run_parity(const std::string& dir, const Spec& sp) {
+    const std::string path = synth(dir, sp);
+    Qwen4NgramTable ram, map, nvme;
+    ::setenv("XE_FORCE_RAM_PREFAULT", "1", 1);   // stay in RAM residency when RLIMIT_MEMLOCK is below the table
+    ram.load(path, false, "ram");
+    ::unsetenv("XE_FORCE_RAM_PREFAULT");
+    map.load(path, false, "mmap");
+    CHECK(ram.active_residency == Qwen4NgramResidency::RAM);
+    CHECK(map.active_residency == Qwen4NgramResidency::MMAP);
+    for (uint32_t alphabet : {3u, 40u, 150000u}) {
+        for (int M : {1, 8, 17, 64, 512}) {
+            nvme.load(path, false, "nvme", 16);   // cold cache for every shape
+            CHECK(nvme.active_residency == Qwen4NgramResidency::NVME);
+            const auto hist = history(M, alphabet, (uint32_t)M * 31 + alphabet);
+            const auto want = gather(ram, hist, M);
+            CHECK(gather(map, hist, M) == want);
+            CHECK(gather(nvme, hist, M) == want);   // cold
+            CHECK(gather(nvme, hist, M) == want);   // warm
+        }
+    }
+    // Partly warm cache: hits and misses mixed in one batch.
+    nvme.load(path, false, "nvme", 16);
+    auto hist = history(512, 150000, 5);
+    gather(nvme, hist, 100);
+    CHECK(gather(nvme, hist, 512) == gather(ram, hist, 512));
+    ::unlink(path.c_str());
+}
+
+static void run_eviction(const std::string& dir) {
+    const std::string path = synth(dir, Spec{1, Qwen4NgramFormat::LM4_GLOBAL_ROW128, 8, 128, 20011});
+    Qwen4NgramTable map, nvme;
+    map.load(path, false, "mmap");
+    nvme.load(path, false, "nvme", 1);   // floor: 65536 slots
+    const int M = 8192;
+    const auto hist = history(M, 150000, 11);
+    const auto rows = unique_rows(nvme, hist, M);
+    CHECK(nvme.cache_slots() == 65536);
+    CHECK(rows.size() > nvme.cache_slots());   // the batch cannot fit: rows are evicted while it runs
+    std::set<uint64_t> pages;
+    for (uint64_t r : rows) pages.insert((Qwen4NgramTable::kDataOffset + r * nvme.row_bytes) / 4096);
+    const auto want = gather(map, hist, M);
+    CHECK(gather(nvme, hist, M) == want);
+    CHECK(nvme.nvme_reads() == pages.size());   // one pread per touched page (64 B rows never straddle)
+    std::printf("  %d tokens: %zu unique rows > %zu slots, %zu pages, %llu preads\n", M, rows.size(), nvme.cache_slots(),
+                pages.size(), (unsigned long long)nvme.nvme_reads());
+    CHECK(gather(nvme, hist, M) == want);
+    CHECK(gather(nvme, hist, 8) == gather(map, hist, 8));
+
+    // Concurrent callers (prefill + decode) on one shared cache.
+    std::vector<std::vector<uint16_t>> got(4), exp(4);
+    std::vector<std::vector<int32_t>> hs;
+    const int Ms[4] = {1, 8, 512, 2048};
+    for (int i = 0; i < 4; ++i) { hs.push_back(history(Ms[i], 150000, 100u + (uint32_t)i)); exp[i] = gather(map, hs[i], Ms[i]); got[i].resize(exp[i].size()); }
+    std::vector<std::thread> callers;
+    for (int i = 0; i < 4; ++i)
+        callers.emplace_back([&, i] { for (int it = 0; it < 5; ++it) nvme.gather_batch(hs[i].data(), 2, Ms[i], got[i].data()); });
+    for (auto& c : callers) c.join();
+    for (int i = 0; i < 4; ++i) CHECK(got[i] == exp[i]);
+
+    // Short read fails closed on the prefill path.
+    nvme.load(path, false, "nvme", 16);
+    CHECK(::truncate(path.c_str(), 4096) == 0);
+    std::vector<uint16_t> out((size_t)64 * nvme.row_width());
+    CHECK(throws_with([&] { nvme.gather_batch(hist.data(), 2, 64, out.data()); }, "pread failed"));
+    ::unlink(path.c_str());
+}
+
 int main() {
-    char tmpl[] = "/tmp/q4ngram_XXXXXX";
-    const char* dir = mkdtemp(tmpl);
+    ::unsetenv("XE_NGRAM_RESIDENCY");
+    ::unsetenv("XE_NGRAM_CACHE_MB");
+    const char* base = std::getenv("XE_NGRAM_TEST_DIR");
+    std::string tmpl = std::string(base ? base : "/tmp") + "/q4ngram_XXXXXX";
+    const char* dir = mkdtemp(tmpl.data());
     if (!dir) { std::perror("mkdtemp"); return 2; }
     int section = 0;
     auto sec = [&](const char* name, const std::function<void()>& fn) {
@@ -229,6 +364,15 @@ int main() {
         CHECK(throws_with([&] { Qwen4NgramTable::peek_geometry(p); }, "unsupported format or head_dim"));
         ::unlink(p.c_str());
     });
+    sec("NVMe row cache fills its budget and keeps rows across batches", [&] { run_cache_budget(dir); });
+    sec("NVMe gather_batch == RAM == mmap, M in {1,8,17,64,512}, duplicate-heavy and distinct", [&] {
+        run_parity(dir, Spec{1, Qwen4NgramFormat::BF16, 8});
+        run_parity(dir, Spec{1, Qwen4NgramFormat::INT8_ROW128, 8});          // 130 B rows straddle pages
+        run_parity(dir, Spec{1, Qwen4NgramFormat::LM4_GLOBAL_ROW128, 8});
+        run_parity(dir, Spec{2, Qwen4NgramFormat::BF16, 8, 160});            // 320 B rows straddle pages
+        run_parity(dir, Spec{2, Qwen4NgramFormat::LM4_GLOBAL_ROW128, 8, 160});
+    });
+    sec("NVMe eviction mid-batch, one pread per page, concurrent callers, short read fails closed", [&] { run_eviction(dir); });
     ::rmdir(dir);
     std::printf("\n%d checks passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

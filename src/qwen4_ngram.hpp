@@ -24,6 +24,7 @@
 // Residency modes (--ngram-residency auto|ram|nvme|mmap, or XE_NGRAM_RESIDENCY):
 //   - ram:  mmap + MADV_HUGEPAGE + prefault + mlock (requires MemAvailable >= table + 4 GiB)
 //   - nvme: O_DIRECT aligned pread() + bounded sharded row cache (default 256 MiB -> runs on 8-16 GB RAM!)
+//           Prefill batches (M > 16) read only the missing rows, in ascending file offset, once per 4 KiB span.
 //   - mmap: demand-paged mmap + MADV_RANDOM (NO prefault, NO mlock, NO MADV_HUGEPAGE) + high-QD gather
 //   - auto: ram when MemAvailable >= table + 4 GiB (+ the routed-expert mirror when --moe-cache-slots is on), otherwise nvme (fallback mmap if O_DIRECT unavailable)
 
@@ -231,6 +232,7 @@ public:
         cache_vals_.clear();
         cache_vals_.shrink_to_fit();
         cache_slots_ = 0;
+        nvme_reads_.store(0, std::memory_order_relaxed);
         if (fd_ >= 0) { ::close(fd_); fd_ = -1; }
     }
 
@@ -491,13 +493,10 @@ public:
             } else {
                 use_o_direct_ = false;
             }
-            // Power-of-two direct-mapped sharded row cache sized to cache_mb MiB
-            size_t slot_stride = row_bytes + sizeof(uint64_t);
-            size_t raw_slots = (cache_mb << 20) / std::max<size_t>(slot_stride, 64);
-            size_t p2 = 65536;
-            while ((p2 << 1) <= raw_slots && p2 < (1ULL << 24)) p2 <<= 1;
-            cache_slots_ = p2;
-            cache_mask_ = p2 - 1;
+            // Direct-mapped sharded row cache that fills the cache_mb budget (8 B key + row per slot). The slot count is a
+            // multiple of kNumCacheShards, bounded to [2^16, 2^24] for tiny and huge budgets.
+            const size_t raw_slots = (cache_mb << 20) / (row_bytes + sizeof(uint64_t));
+            cache_slots_ = std::clamp<size_t>(raw_slots / kNumCacheShards * kNumCacheShards, size_t{1} << 16, size_t{1} << 24);
             cache_keys_.assign(cache_slots_, UINT64_MAX);
             cache_vals_.assign(cache_slots_ * (size_t)row_bytes, 0);
             double cache_actual_mb = (double)(cache_keys_.size() * 8 + cache_vals_.size()) / (1024.0 * 1024.0);
@@ -645,46 +644,22 @@ public:
             decode_raw_to_bf16(data_ + row_id * (uint64_t)row_bytes, dst);
             return;
         }
-        // Sharded direct-mapped row cache + O_DIRECT aligned 4K/8K NVMe read on miss
-        uint64_t h = (row_id * 0x9E3779B97F4A7C15ULL) >> 16;
-        size_t slot = (size_t)(h & cache_mask_);
-        size_t shard = slot & (kNumCacheShards - 1);
-        alignas(4096) uint8_t local_row[512];   // row_bytes <= 2 * 160 (BF16, head_dim 160)
-        {
-            std::lock_guard<std::mutex> lk(cache_mu_[shard]);
-            if (cache_keys_[slot] == row_id) {
-                std::memcpy(local_row, cache_vals_.data() + slot * (size_t)row_bytes, row_bytes);
-                decode_raw_to_bf16(local_row, dst);
-                return;
-            }
-        }
-        // Cache miss: aligned O_DIRECT pread outside lock
-        off_t file_off = (off_t)(kDataOffset + row_id * (uint64_t)row_bytes);
-        if (use_o_direct_) {
-            off_t aligned_off = file_off & ~(off_t)4095;
-            size_t delta = (size_t)(file_off - aligned_off);
-            size_t read_len = ((delta + row_bytes + 4095) & ~(size_t)4095);
-            alignas(4096) uint8_t io_buf[8192];
-            ssize_t got;
-            do { got = ::pread(fd_, io_buf, read_len, aligned_off); } while (got < 0 && errno == EINTR);
-            if (got < (ssize_t)(delta + row_bytes)) {
-                throw std::runtime_error("Qwen4NgramTable: O_DIRECT pread failed (errno=" + std::to_string(errno) + ")");
-            }
-            std::memcpy(local_row, io_buf + delta, row_bytes);
-        } else {
-            ssize_t got;
-            do { got = ::pread(fd_, local_row, row_bytes, file_off); } while (got < 0 && errno == EINTR);
-            if (got != (ssize_t)row_bytes) {
-                throw std::runtime_error("Qwen4NgramTable: pread failed (errno=" + std::to_string(errno) + ")");
-            }
-        }
-        {
-            std::lock_guard<std::mutex> lk(cache_mu_[shard]);
-            cache_keys_[slot] = row_id;
-            std::memcpy(cache_vals_.data() + slot * (size_t)row_bytes, local_row, row_bytes);
-        }
-        decode_raw_to_bf16(local_row, dst);
+        if (cache_decode(row_id, dst)) return;
+        // Cache miss: aligned O_DIRECT pread outside any lock
+        const uint64_t off = row_offset(row_id);
+        const uint64_t base = page_down(off);
+        const size_t need = (size_t)(off - base) + row_bytes;
+        alignas(kIoPage) uint8_t io_buf[kMaxSpan];
+        read_span(base, need, io_buf);
+        const uint8_t* raw = io_buf + (off - base);
+        cache_store(row_id, raw);
+        decode_raw_to_bf16(raw, dst);
     }
+
+    // NVMe row cache introspection (0 outside NVMe residency).
+    size_t cache_slots() const { return cache_slots_; }
+    size_t cache_bytes() const { return cache_keys_.size() * sizeof(uint64_t) + cache_vals_.size(); }
+    uint64_t nvme_reads() const { return nvme_reads_.load(std::memory_order_relaxed); }   // preads since load()
 
     // Gather M consecutive tokens starting at `pos0` inside `tok_hist` -> `dst_bf16 [M, num_heads * head_dim]`
     // (== [M, ple_embed_dim]; 16 x 128 = 2048 for Qwen4-35B-A3B, 16 x 160 = 2560 for Flash-Next).
@@ -726,6 +701,10 @@ public:
             });
             return;
         }
+        if (active_residency == Qwen4NgramResidency::NVME) {
+            gather_nvme_prefill(tok_hist, pos0, M, dst_bf16);
+            return;
+        }
         const int n_chunks = std::min(pool.size(), M);
         const int per = (M + n_chunks - 1) / n_chunks;
         pool.parallel_for(n_chunks, [this, tok_hist, pos0, M, dst_bf16, per, nh, row_w, hd](int c) {
@@ -743,6 +722,101 @@ public:
     }
 
 private:
+    static constexpr size_t kIoPage = 4096;
+    static constexpr size_t kMaxSpan = 2 * kIoPage;   // a row (<= 320 B) crosses at most one page boundary
+
+    static uint64_t page_down(uint64_t v) { return v & ~(uint64_t)(kIoPage - 1); }
+    static uint64_t page_up(uint64_t v) { return page_down(v + kIoPage - 1); }
+    uint64_t row_offset(uint64_t row_id) const { return kDataOffset + row_id * (uint64_t)row_bytes; }
+
+    // Lemire fastrange takes the HIGH bits of the Fibonacci hash, so the full 64-bit product goes in (no pre-shift).
+    // Result is < cache_slots_; a slot always maps to the same shard lock.
+    size_t cache_slot(uint64_t row_id) const {
+        const uint64_t h = row_id * 0x9E3779B97F4A7C15ULL;
+        return (size_t)(((__uint128_t)h * cache_slots_) >> 64);
+    }
+
+    bool cache_decode(uint64_t row_id, uint16_t* dst) const {
+        const size_t slot = cache_slot(row_id);
+        std::lock_guard<std::mutex> lk(cache_mu_[slot & (kNumCacheShards - 1)]);
+        if (cache_keys_[slot] != row_id) return false;
+        decode_raw_to_bf16(cache_vals_.data() + slot * (size_t)row_bytes, dst);
+        return true;
+    }
+
+    void cache_store(uint64_t row_id, const uint8_t* raw) const {
+        const size_t slot = cache_slot(row_id);
+        std::lock_guard<std::mutex> lk(cache_mu_[slot & (kNumCacheShards - 1)]);
+        cache_keys_[slot] = row_id;
+        std::memcpy(cache_vals_.data() + slot * (size_t)row_bytes, raw, row_bytes);
+    }
+
+    // One pread of the whole pages covering `need` bytes at page-aligned `base`. The last page of the file may be short.
+    void read_span(uint64_t base, size_t need, uint8_t* io_buf) const {
+        ssize_t got;
+        do { got = ::pread(fd_, io_buf, (size_t)page_up(need), (off_t)base); } while (got < 0 && errno == EINTR);
+        if (got < (ssize_t)need) {
+            throw std::runtime_error("Qwen4NgramTable: NVMe pread failed (got=" + std::to_string(got) + ", need=" +
+                                     std::to_string(need) + ", errno=" + std::to_string(got < 0 ? errno : 0) + ")");
+        }
+        nvme_reads_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    // Prefill gather under NVMe residency. Hits decode in place. Misses are sorted by row id (= file offset), rows that
+    // share a 4 KiB page share one pread, and every occurrence decodes straight from that read buffer. The batch never
+    // reads back its own cache inserts, so an eviction mid-batch cannot change the output.
+    void gather_nvme_prefill(const int32_t* tok_hist, int pos0, int M, uint16_t* dst_bf16) const {
+        constexpr uint64_t kHit = UINT64_MAX;
+        const int nh = (int)num_heads;
+        const size_t hd = head_dim;
+        std::vector<uint64_t> rows((size_t)M * nh);
+        auto& pool = worker_pool();
+        const int n_chunks = std::min(pool.size(), M);
+        const int per = (M + n_chunks - 1) / n_chunks;
+        pool.parallel_for(n_chunks, [&](int c) {
+            const int m1 = std::min(M, (c + 1) * per);
+            for (int m = c * per; m < m1; ++m) {
+                const size_t first = (size_t)m * nh;
+                uint64_t r[kMaxHeads];
+                hash_at(tok_hist, pos0 + m, r);
+                for (int h = 0; h < nh; ++h) rows[first + h] = cache_decode(r[h], dst_bf16 + (first + h) * hd) ? kHit : r[h];
+            }
+        });
+
+        std::vector<std::pair<uint64_t, size_t>> miss;   // (row id, output row index), sorted by file offset
+        for (size_t i = 0; i < rows.size(); ++i)
+            if (rows[i] != kHit) miss.emplace_back(rows[i], i);
+        std::sort(miss.begin(), miss.end());
+
+        struct Span { uint64_t base; size_t need, begin, end; };   // one pread serving miss[begin, end)
+        std::vector<Span> spans;
+        for (size_t i = 0; i < miss.size(); ++i) {
+            const uint64_t off = row_offset(miss[i].first);
+            const uint64_t row_end = off + row_bytes;
+            if (!spans.empty()) {
+                Span& s = spans.back();
+                if (off < s.base + page_up(s.need) && row_end <= s.base + kMaxSpan) {
+                    s.need = (size_t)(row_end - s.base);
+                    s.end = i + 1;
+                    continue;
+                }
+            }
+            spans.push_back({page_down(off), (size_t)(row_end - page_down(off)), i, i + 1});
+        }
+
+        // Workers claim spans in offset order. With pool.size() reads in flight the issue order is only approximately ascending.
+        pool.parallel_for((int)spans.size(), [&](int k) {
+            const Span& s = spans[(size_t)k];
+            alignas(kIoPage) uint8_t io_buf[kMaxSpan];
+            read_span(s.base, s.need, io_buf);
+            for (size_t i = s.begin; i < s.end; ++i) {
+                const uint8_t* raw = io_buf + (row_offset(miss[i].first) - s.base);
+                decode_raw_to_bf16(raw, dst_bf16 + miss[i].second * hd);
+                if (i == s.begin || miss[i].first != miss[i - 1].first) cache_store(miss[i].first, raw);
+            }
+        });
+    }
+
     static NgramWorkerPool& worker_pool() {
         static NgramWorkerPool pool(8);
         return pool;
@@ -755,10 +829,10 @@ private:
     size_t mlocked_bytes_ = 0;
     bool use_o_direct_ = false;
     size_t cache_slots_ = 0;
-    size_t cache_mask_ = 0;
     mutable std::vector<uint64_t> cache_keys_;
     mutable std::vector<uint8_t> cache_vals_;
     mutable std::array<std::mutex, kNumCacheShards> cache_mu_;
+    mutable std::atomic<uint64_t> nvme_reads_{0};
 };
 
 } // namespace xe2
