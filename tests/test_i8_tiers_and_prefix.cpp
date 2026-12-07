@@ -20,6 +20,9 @@ using xe2::i8tiers::I8TierTable;
 using xe2::i8tiers::Meta;
 using xe2::i8tiers::TensorInfo;
 using xe2::Q4PrefixCache;
+
+// Fixed host RAM for cache budgets, so the cache tests do not depend on this machine's MemAvailable.
+static constexpr size_t kHostRam = 64ULL << 30;
 using xe2::Q4PrefixEntry;
 using xe2::Tier2CheckpointPlan;
 using xe2::q4_natural_boundary;
@@ -453,7 +456,7 @@ static std::vector<int> ends_of(const std::vector<Step>& steps) {
 }
 
 static void test_plan() {
-    Q4PrefixCache cache(true, 256);
+    Q4PrefixCache cache(true, 256, kHostRam);
     const int S = 320, nA = 340;
     // System boundary: every prefill of the prompt ends a chunk at S, whatever the cap or the restore
     // point, and the request that passes S first checkpoints exactly there, nowhere else.
@@ -625,7 +628,7 @@ static void test_plan() {
 // 8. Chunking invariant: every boundary is a 64-row GDN boundary
 // ---------------------------------------------------------------------------
 static void test_chunk_invariant() {
-    Q4PrefixCache cache(true, 256);
+    Q4PrefixCache cache(true, 256, kHostRam);
     // Without a system split, every non-final chunk end is a multiple of 64 for every cap xe-serve uses.
     for (int n : {65, 1000, 2049, 8193, 12000}) {
         for (int cap : {128, 512, 1024, 2048}) {
@@ -728,7 +731,7 @@ static std::vector<int32_t> seq(int base, int n) {
 }
 
 static void test_cache_branching() {
-    Q4PrefixCache cache(true, 64);
+    Q4PrefixCache cache(true, 64, kHostRam);
     const int S = 320;
     // Chat turns sharing a 320-token system prompt + tool definitions, with different user turns.
     const std::vector<int32_t> sys = seq(1000, S);
@@ -866,7 +869,7 @@ static void test_split_compat() {
     CHECK(!q4_split_compatible(8192, aligned_system, 1039));
     CHECK(!q4_split_compatible(1088, aligned_system, 1039));
 
-    Q4PrefixCache cache(true, 64);
+    Q4PrefixCache cache(true, 64, kHostRam);
     const std::vector<int32_t> sys = seq(1000, 300);
     std::vector<int32_t> big = sys;
     const std::vector<int32_t> more = seq(4000, 212);
@@ -888,7 +891,7 @@ static void test_split_compat() {
 // 11. Budget: oversized snapshots are refused once and never captured again at that length
 // ---------------------------------------------------------------------------
 static void test_budget() {
-    Q4PrefixCache tiny(true, 1);  // 1 MiB
+    Q4PrefixCache tiny(true, 1, kHostRam);  // 1 MiB
     CHECK(tiny.enabled() && tiny.max_bytes() == ((size_t)1 << 20));
     CHECK(tiny.len_possible(300000, false, false));
     std::vector<int32_t> big(300000, 7);
@@ -902,7 +905,7 @@ static void test_budget() {
     CHECK(!tiny.put(fake_entry(big, 300000, true, false, 0)));
     CHECK(!tiny.len_possible(300000, true, false));
     // A snapshot that fits is stored, and an identical key replaces it.
-    Q4PrefixCache roomy(true, 4);
+    Q4PrefixCache roomy(true, 4, kHostRam);
     std::vector<int32_t> p(20000, 7);
     CHECK(roomy.put(fake_entry(p, 20000, false, false, 0)));
     CHECK(roomy.size() == 1);
@@ -986,7 +989,7 @@ static void test_multimodal_cache() {
     CHECK(live.match_strict_prefix(prompt, false, false, image_b) == 0);
     CHECK(live.match_strict_prefix(prompt, false, false) == 0);
 
-    Q4PrefixCache cache(true, 4);
+    Q4PrefixCache cache(true, 4, kHostRam);
     auto first = fake_entry(prompt, 8, false, false, 0);
     first->images = image_a;
     CHECK(cache.put(first));

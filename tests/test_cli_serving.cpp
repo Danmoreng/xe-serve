@@ -168,7 +168,7 @@ int main() {
     // rows of every cold run with a cache budget). A prompt ending on a 64-row boundary snapshots itself at
     // the end of its last chunk; a short prompt keeps its forced boundary; any other prompt takes no
     // snapshot here (the Tier-2 tail checkpoint covers it).
-    Q4PrefixCache cache(true, 4);
+    Q4PrefixCache cache(true, 4, 64ULL << 30); // fixed host RAM: independent of this machine's MemAvailable
     std::vector<int> prompt(8192, 12);
     const Q4PrefillCheckpoint cold(&cache, prompt, 0);
     const Q4PrefillCheckpoint restored(&cache, prompt, 8191);

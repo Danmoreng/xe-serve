@@ -291,9 +291,11 @@ public:
         return 0;
     }
 
-    Q4PrefixCache(bool enabled = true, int64_t budget_mb = -1) : enabled_(enabled) {
+    // avail_bytes: host RAM the budget is sized against (tests pass a fixed value).
+    explicit Q4PrefixCache(bool enabled = true, int64_t budget_mb = -1, size_t avail_bytes = mem_available_bytes())
+        : enabled_(enabled) {
         if (!enabled_ || budget_mb == 0) return;
-        max_bytes_ = select_budget_bytes(mem_available_bytes(), budget_mb);
+        max_bytes_ = select_budget_bytes(avail_bytes, budget_mb);
         if (budget_mb > 0 && (uint64_t)budget_mb > (max_bytes_ >> 20)) {
             std::fprintf(stderr, "[prefix-cache] Clamping --prefix-cache-mb %lld to %zu MiB for available RAM\n",
                          (long long)budget_mb, max_bytes_ >> 20);
