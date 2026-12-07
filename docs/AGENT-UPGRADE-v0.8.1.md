@@ -61,7 +61,7 @@ Upstream `Qwen/Qwen4-35B-A3B` refreshed its 65-tensor MTP head (`1207` weights),
 Previously (`v0.8.0`), Qwen4 DFlash-2 (both single-slot and `--max-concurrent 2`) skipped all Tier-2 mid-prompt checkpoints whenever `n_prompt > 2,048` (`sliding_window`). In long coding sessions (e.g. `124K`-token chats where the harness strips `<think>` on follow-up, forcing Tier-2 restore), DFlash-2 reused **0%** of prior turns while MTP reused `~124K`.
 
 - `v0.8.1` adds `Q4DFlashIngestTracker` (`src/qwen4_prefix_cache.hpp`): DFlash-2 ingests only the `2,048`-token window immediately preceding each active Tier-2 checkpoint (**system split**, **ladder rungs**, and **tail checkpoint**) plus the prompt end — skipping unused middle tokens while capturing bit-exact (`ndiff = 0`) snapshots at any context length (`8K` to `1M`).
-- **Dual 124K+ chat tip:** At `124K` tokens, one BF16 KV snapshot is `~2.48 GiB` (default auto `--prefix-cache-mb` is `4096 MiB`, which holds 1 snapshot and evicts the 2nd). For two concurrent `100K+` chats on a 32–64 GB RAM host, pass **`--prefix-cache-mb 8192`** (or `--kv-quant int8`, `~1.24 GiB` per 124K snapshot) so **both** chats stay resident in Tier-2!
+- **Dual 124K+ chat tip:** Prefer **`--kv-quant int8`** with the default `4096 MiB` cache (verified `4/4` follow-up hits on two concurrent `124K` chats in `5.1 s`, `0.16 s / 1.27 s` TTFT, `23.7 GiB` VRAM, `10.3 GiB` RAM). If you stay on BF16 KV and pass `--prefix-cache-mb 8192`, **check the effective cache budget in the startup log** — explicit budgets are capped at `25%` of `MemAvailable` at startup, so host page-cache variation can clamp `8192 MiB` below the `~7.7 GiB` needed to hold both `124K` chats plus ladder checkpoints without eviction.
 
 ---
 
