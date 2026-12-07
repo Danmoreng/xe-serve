@@ -16,8 +16,9 @@ Quick-start routes, exact launch commands, and honest performance expectations f
 
 1. **Driver & permissions:** Linux `xe` DRM + Intel Level Zero runtime; user in `render` and `video` groups (`/dev/dri/renderD128` readable).
 2. **Kernel pack compatibility:**
-   - **From `v0.7.1` -> `v0.8.0`:** **No kernel ABI changes** (`19/19` modules, `0 B` spill, `57` files). Existing `v0.7.1` kernel packs are reused automatically by `./install.sh`.
-   - **From `v0.6.0` or earlier:** Kernel packs are **ABI-incompatible** (`install.sh` fails closed rather than mixing them). Refresh via `./install.sh --install-bin` or rebuild locally with `intel-ocloc`:
+   - **From `v0.7.1` -> `v0.8.0`:** **New kernel pack.** `kernels/xe2_ops.cl` adds `gemma4_dense_post_ffn_bf16` (`35 -> 36` kernels, `0 B` spill on `bmg_g21` and `bmg_g31`; still `19` modules and `57` files).
+   - **From `v0.6.0` or earlier:** Kernel packs are **ABI-incompatible** (`install.sh` fails closed rather than mixing them).
+   - Refresh via `./install.sh --install-bin` or rebuild locally with `intel-ocloc`:
      ```bash
      bash kernels/build_all.sh
      cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
@@ -192,7 +193,26 @@ Checkpoint: [`SergiioB/Qwen3.8-Flash-Next-XeBit3`](https://huggingface.co/Sergii
 
 ---
 
-## 3. Agent Quick-Reference Flags (`v0.7.1`)
+### H. `Gemma-4 12B Dense (XeBit4)` + DFlash
+
+Uses **`8.82 GiB`** of VRAM (`7.96 GiB` model + `0.86 GiB` drafter) at `32K` context, measured on a B70. That is under the capacity of every card from the `10 GB` B570 up to the `32 GB` B65/B70.
+
+Make the checkpoint with `tools/quantize_gemma4_12b_xebit4.py` (steps in [`AGENT-UPGRADE-v0.8.0.md`](AGENT-UPGRADE-v0.8.0.md), Section 3), then:
+
+```bash
+./build/xe-serve --model /path/to/gemma-4-12B-it-XeBit4 \
+  --dflash /path/to/gemma4-12B-it-DFlash --dflash-k 4 \
+  --max-seq 32768 --kv-dtype bf16-shared --serve
+```
+
+- **`[measured B70]`** (OpenCL 512-token prompt): `53.9 tok/s` serial, `77.3 tok/s` DFlash `K=4`; greedy `ndiff = 0` (`3/3` prompts × `256` tokens at `K=7/4/1`).
+- **Opt-in `XE_G4DF_BATCH_VERIFY=1`:** `104.4 tok/s` sampled (`T=0.7`), `125.5 tok/s` greedy. Bit-exact parity is not verified on this path.
+- **Needs native test:** B570, B580, Pro B50, Pro B60 and B65. No speed or fit has been measured on them. The B570 has the least headroom, so keep the display off that card (Section 1, item 4).
+- **Not yet verified:** DFlash past the `2048`-token sliding-window wrap on a live GPU.
+
+---
+
+## 3. Agent Quick-Reference Flags (`v0.8.0`)
 
 | Goal | Exact Flags | Notes |
 |---|---|---|
@@ -207,6 +227,7 @@ Checkpoint: [`SergiioB/Qwen3.8-Flash-Next-XeBit3`](https://huggingface.co/Sergii
 | Disable async BCS prefix capture (control) | `XE_NO_ASYNC_PREFIX_CAPTURE=1` | Reverts to synchronous `d2h` snapshot capture for A/B debugging (Issue #34) |
 | Run via official GHCR container | `ghcr.io/sergiiob/xe-serve:latest` | `--device /dev/dri --group-add $(stat -c %g /dev/dri/renderD128) --ulimit memlock=-1:-1` |
 | Speculative decode boost (Qwen4-35B) | `--dflash <dir> --dflash-k 7` | `XE_DFLASH_DEFER_CTX=1` is default (`-14.6%` `p8` TTFT) |
+| Speculative decode boost (Gemma-4 12B Dense) | `--dflash <dir> --dflash-k 4` | Drafter directory is required; `XE_G4DF_BATCH_VERIFY=1` is faster but not verified bit-exact |
 | Looped-Qwen4 concurrent serving | `--loop [dir] --loop-depth 2\|3 --max-concurrent 4` | Rejects `--tp > 1` fail-closed |
 | Opt-in RRIP-FP cache policy | `--moe-cache-policy rrip` | `-8%` trace misses on synthetic replay; `global` remains default |
 | Disable Wave-5 fast MoE decode (control) | `XE_NO_MOE_DEC_FAST=1` | Reverts greedy decode output to pre-Wave-5 path |

@@ -24,6 +24,7 @@
 - **Auto Low-VRAM & 16 GB RAM Offload (`--moe-cache-slots auto`, `--moe-host-gb`):** Run `Qwen4-35B-A3B` (`XeBit4.3`) and `Gemma-4-26B-A4B` (`INT4-G16`) on `10–16 GB` Arc cards (`B570`, `B580`, `Pro B50`) and `16 GB RAM` PCs via 3-tier `VRAM -> RAM -> Direct NVMe` streaming with bit-exact output (`ndiff = 0` vs resident).
 - **Long native context & INT8 KV cache (`--kv-quant int8`):** Up to `128K` on `12 GB` cards with `--kv-quant int8`, and up to `1,048,576` native context on `2× B65/B70`.
 - **Bit-exact speculative decoding:** Built-in **MTP**, optional **DFlash-2** (`xe-serve addon install dflash`), and **DSpark** with `ndiff = 0` greedy parity vs serial decode.
+- **Gemma-4 12B Dense in `8.82 GiB` VRAM (new in `v0.8.0`):** quantize `google/gemma-4-12B-it` to `XeBit4` with `tools/quantize_gemma4_12b_xebit4.py` and add the [`z-lab/gemma4-12B-it-DFlash`](https://huggingface.co/z-lab/gemma4-12B-it-DFlash) drafter. Measured on `1× Arc Pro B70`: `53.9 -> 77.3 tok/s` with identical greedy output ([setup](docs/HARDWARE-SETUP-GUIDE.md)).
 - **Multi-GPU & Vision:** Native Qwen4 Vision (`--vision` / `--no-vision`), tensor parallelism (`--tp N`), concurrent serving (`--max-concurrent`), Dynamic Hybrid Prefix Caching, and optional `Looped-Qwen4` (`--loop`).
 - **Instant coding harness launch:** Connect **Pi**, **Droid**, **Claude Code**, **Codex**, **OpenCode**, **Aider**, or **Cline** with one command (`xe-serve agent <harness>`), or use the **[b70-launcher](https://github.com/SergiioB/b70-launcher)** GUI.
 
@@ -146,7 +147,7 @@ xe-serve stop
 | **Low-VRAM & KV** | `--moe-cache-slots <N\|auto\|off>` | Cache hot MoE experts in VRAM; stream misses from RAM or NVMe (`ndiff = 0`) |
 | | `--moe-host-gb <GiB\|auto>` | Cap pinned host RAM tier (enables direct zero-bounce NVMe reads on 16 GB RAM PCs) |
 | | `--kv-quant <bf16\|int8>` | Quantize Qwen4 full-attention KV cache (`int8` halves KV VRAM for 64K–128K context) |
-| **Speed & Reasoning** | `--dflash [dir]` | Optional third-party Qwen4 DFlash-2 lossless drafter (`--dflash-k 7`). On a single GPU, `--max-concurrent 2` shares target verification across two requests. |
+| **Speed & Reasoning** | `--dflash [dir]` | Optional third-party lossless drafter: Qwen4 DFlash-2 (`--dflash-k 7`; on a single GPU, `--max-concurrent 2` shares target verification across two requests) or Gemma-4 12B Dense DFlash (`dir` required). |
 | | `--mtp-k <0..5>` | Native MTP draft depth (`0` = serial; ignored when `--dflash` is set) |
 | | `--loop [dir] --loop-depth 2\|3` | Optional experimental `Looped-Qwen4-35B-A3B` add-on |
 | | `--reasoning-effort <tier>` | Native thinking tier: `off`, `low`, `high` (default), `xhigh` (`--no-think` = `off`) |

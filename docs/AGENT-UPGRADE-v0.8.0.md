@@ -2,11 +2,33 @@
 
 > Upgrade, Docker deployment, and verification guide for operators and coding agents running `xe-serve v0.8.0`.
 
-`v0.8.0` is a stability, community-fix and concurrency release. DeepSeek-V4.1-Flash is not part of it; it has its own later milestone.
+`v0.8.0` adds dense Gemma-4 12B (`XeBit4` + lossless DFlash) and ships community fixes and concurrency work. It needs a **new kernel pack**. DeepSeek-V4.1-Flash is not part of it; it has its own later milestone.
 
 ---
 
 ## 1. What Changed in `v0.8.0`
+
+### Gemma-4 Dense 12B (`XeBit4` + DFlash)
+
+| Part | What it is |
+|---|---|
+| **Model** | `google/gemma-4-12B-it`, quantized to `XeBit4` (`hf_int4_g16`, Hadamard-128, Group-16 RTN), `7.81 GB` on disk |
+| **Quantizer** | `tools/quantize_gemma4_12b_xebit4.py` (round-trip check `<= 1e-4`; `286 s` on an Intel XPU) |
+| **Drafter** | `z-lab/gemma4-12B-it-DFlash` (`0.86 GiB`, 5-layer INT8 VNNI, 6 target hidden-state taps), `--dflash-k 1..7` |
+| **VRAM** | `7.96 + 0.86 = 8.82 GiB` at `--max-seq 32768 --kv-dtype bf16-shared` |
+
+Measured on `1× Arc Pro B70` with those settings:
+
+| Decode, OpenCL 512-token prompt | tok/s | Verify path | Greedy `ndiff = 0` vs serial |
+|---|---:|---|---|
+| Serial | `53.9` | — | reference |
+| DFlash `K=4` | `77.3` | default (`m_invariant=true`) | verified |
+| DFlash, sampled `T=0.7` | `104.4` | `XE_G4DF_BATCH_VERIFY=1` | not covered |
+| DFlash, greedy | `125.5` | `XE_G4DF_BATCH_VERIFY=1` | not covered |
+
+- **Parity check:** `--dflash` on vs off, `3/3` prompts × `256` tokens at `K=7`, `4` and `1`, `ndiff = 0`.
+- **Batched verify is opt-in.** It is faster, but it does not run the per-row decode kernels that give bit-exact verify. Leave it unset if you need identical output.
+- **Not yet verified:** DFlash past the `2048`-token sliding-window wrap on a live GPU.
 
 ### Concurrency and metrics
 
@@ -33,12 +55,13 @@
 - **NVMe PLE prefill gathers** are deduplicated, read in file-offset order, and rows sharing a 4 KiB page share one read. Output is unchanged (CPU-tested). The speed effect on a real drive has not been measured.
 - **Startup `--moe-host-gb` hint:** if your cap is below the routed-expert size but RAM could hold the full mirror, startup prints the value that removes all NVMe expert reads.
 
-### Kernels: no ABI change
+### Kernels: new pack required
 
-No OpenCL kernel source changed since `v0.7.1` (`19/19` modules, `0 B` spill on `bmg_g21` and `bmg_g31`, `57` files).
+`kernels/xe2_ops.cl` adds `gemma4_dense_post_ffn_bf16` (`35 -> 36` kernels, `0 B` spill on `bmg_g21` and `bmg_g31`). The pack stays at `19` modules and `57` files.
 
-- **From `v0.7.1`:** your existing kernel pack stays compatible.
-- **From `v0.6.0` or earlier:** you must rebuild or refresh kernels with `./install.sh` or `bash kernels/build_all.sh`. See [`AGENT-UPGRADE-v0.7.0.md`](AGENT-UPGRADE-v0.7.0.md).
+- **From any earlier version, including `v0.7.1`:** refresh kernels with `./install.sh` or `bash kernels/build_all.sh`.
+- **Local build:** needs `intel-ocloc` and `python3`. Without them, `./install.sh` downloads the `v0.8.0` pack once its SHA-256 is pinned in `install.sh`, and stops with an error until then.
+- **From `v0.6.0` or earlier:** also read [`AGENT-UPGRADE-v0.7.0.md`](AGENT-UPGRADE-v0.7.0.md).
 
 ---
 
@@ -67,6 +90,23 @@ docker run --rm --device /dev/dri --group-add "$(stat -c %g /dev/dri/renderD128)
 ---
 
 ## 3. Ready-to-Run `v0.8.0` Commands
+
+### Gemma-4 12B Dense + DFlash (one GPU)
+```bash
+# 1. Download the BF16 model and the drafter
+hf download google/gemma-4-12B-it --local-dir ~/models/gemma-4-12B-it
+hf download z-lab/gemma4-12B-it-DFlash --local-dir ~/models/gemma4-12B-it-DFlash
+
+# 2. Quantize once (needs torch, safetensors, numpy; picks xpu:0, then cuda:0, then cpu)
+python3 tools/quantize_gemma4_12b_xebit4.py \
+  --src ~/models/gemma-4-12B-it --dst ~/models/gemma-4-12B-it-XeBit4
+
+# 3. Serve
+xe-serve serve --model ~/models/gemma-4-12B-it-XeBit4 \
+  --dflash ~/models/gemma4-12B-it-DFlash --dflash-k 4 \
+  --max-seq 32768 --kv-dtype bf16-shared --port 8000
+```
+Drop the `--dflash` and `--dflash-k` flags to decode serially. The `8.82 GiB` total was measured on a B70; see [`HARDWARE-SETUP-GUIDE.md`](HARDWARE-SETUP-GUIDE.md), Section H, for other cards.
 
 ### Two concurrent DFlash-2 requests (one GPU)
 ```bash

@@ -4,12 +4,13 @@ set -euo pipefail
 # xe-serve installer — native C++20 binary (no Python runtime or PyTorch required; optional GHCR Docker image available).
 # Checks toolchain + Intel Level Zero + GPU permissions, prepares Xe2 kernels
 # (reusing complete local kernels, building with ocloc+python3, or downloading
-# the SHA-256-verified v0.7.1 ABI-compatible kernel pack), builds Release binary, and checks GPUs.
+# the SHA-256-verified v0.8.0 kernel pack), builds Release binary, and checks GPUs.
 
 # Release version and compatible prebuilt kernel pack (57 files across 19 modules, 0 B spill on bmg_g21 and bmg_g31 + SPIR-V).
 XE_SERVE_VERSION="v0.8.0"
-KERNEL_PACK_VERSION="v0.7.1"
-KERNELS_SHA256="e51ede8161cfae421ef97c84f6d2f834b104772812dc81d273a7fb94ce523a9e"
+KERNEL_PACK_VERSION="v0.8.0"
+# Pin SHA-256 once xe-serve-kernels-v0.8.0.tar.gz is built & uploaded on release
+KERNELS_SHA256=""
 INSTALL_BIN=0
 
 for arg in "$@"; do
@@ -67,7 +68,7 @@ for stem in xe2_ops inkling2_ops qwen3_gdn qwen3_dflash2 qwen4_dflash2 qwen4_dfl
     break
   fi
 done
-SRC_SHA="v0.7.1-abi1:$(cat kernels/*.cl kernels/build_all.sh | sha256sum | awk '{print $1}')"
+SRC_SHA="v0.8.0-abi1:$(cat kernels/*.cl kernels/build_all.sh | sha256sum | awk '{print $1}')"
 if [ "$need_kernels" -eq 0 ]; then
   stamp_src="$(cat kernels/.src_sha256 2>/dev/null || true)"
   if [ "$stamp_src" != "$SRC_SHA" ]; then
