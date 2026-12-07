@@ -59,7 +59,7 @@ public:
         const int prompt = std::max(0, s.prompt_tokens);
         const int cached = std::clamp(s.cached_tokens, 0, prompt);
         const int generated = std::max(0, s.completion_tokens);
-        const int decoded = std::max(0, generated - 1); // The first token comes from prefill.
+        const int decoded = s.decode_tokens();
         const int drafted = std::max(0, s.spec_drafted);
         std::lock_guard lock(totals_mu_);
         totals_.prompt += prompt;

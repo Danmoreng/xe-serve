@@ -54,6 +54,9 @@ struct GenerateStats {
     int spec_drafted = 0;
     int spec_accepted = 0;
     PrefixCacheResult prefix_result = PrefixCacheResult::Disabled;
+
+    // Tokens produced inside decode_ms. The first completion token comes from prefill.
+    int decode_tokens() const { return completion_tokens > 1 ? completion_tokens - 1 : 0; }
 };
 
 // Callback invoked for each generated token id. Return false to abort early (e.g. client disconnect or stop string).

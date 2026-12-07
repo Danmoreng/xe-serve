@@ -998,7 +998,8 @@ std::vector<std::string> parse_stop_strings(const JsonVal& body) {
 std::string build_timings_json(const GenerateStats& st) {
     int new_prompt_toks = std::max(0, st.prompt_tokens - st.cached_tokens);
     double pre_tps = (st.prefill_ms > 0.0) ? (1000.0 * (new_prompt_toks > 0 ? new_prompt_toks : st.prompt_tokens) / st.prefill_ms) : 0.0;
-    double dec_tps = (st.decode_ms > 0.0) ? (1000.0 * st.completion_tokens / st.decode_ms) : 0.0;
+    const int decoded = st.decode_tokens();
+    double dec_tps = (decoded > 0 && st.decode_ms > 0.0) ? (1000.0 * decoded / st.decode_ms) : 0.0;
     char buf[512];
     if (st.spec_drafted > 0) {
         double acc = 100.0 * (double)st.spec_accepted / (double)st.spec_drafted;
