@@ -3441,7 +3441,7 @@ static int run_main(int argc, char** original_argv) {
     int thinking_token_budget = -1;
     bool prefix_cache_enabled = true;
     bool check_updates = true;
-    int64_t prefix_cache_mb = -1; // -1 => auto (min(4096 MiB, 25% MemAvailable) when >= 8 GiB free, else 0)
+    int64_t prefix_cache_mb = -1; // -1 => auto (min(4096 MiB, 25% MemAvailable) when >= 8 GiB free, else 0); N => min(N MiB, 25% MemAvailable)
     bool set_temp = false, set_top_p = false, set_top_k = false;
     float cli_temp = 0.0f, cli_top_p = 1.0f;
     int cli_top_k = 0;

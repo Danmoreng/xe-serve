@@ -266,38 +266,37 @@ public:
     uint64_t misses = 0;
     uint64_t saved_tokens = 0;
 
-    // Auto-select host-RAM LRU budget from /proc/meminfo MemAvailable:
-    //   - < 8 GiB available -> 0 MiB (safe on 8-16 GB RAM hosts; Tier-1 live GPU slot reuse still stays ON!)
-    //   - >= 8 GiB available -> min(4096 MiB, 25% of MemAvailable)
-    static size_t auto_budget_bytes() {
+    // Host-RAM LRU budget from MemAvailable (bytes):
+    //   - < 8 GiB available -> 0 (safe on 8-16 GB RAM hosts; Tier-1 live GPU slot reuse still stays ON!)
+    //   - auto (budget_mb < 0) -> min(4096 MiB, 25% of MemAvailable)
+    //   - explicit budget_mb   -> min(budget_mb MiB, 25% of MemAvailable); may exceed the 4096 MiB auto cap
+    static size_t select_budget_bytes(size_t avail_bytes, int64_t budget_mb) {
+        if (avail_bytes < (8ULL << 30)) return 0;
+        const size_t quarter = avail_bytes / 4;
+        const uint64_t requested_mb = budget_mb < 0 ? 4096 : (uint64_t)budget_mb;
+        // Compare in MiB before shifting so an oversized request cannot overflow.
+        return requested_mb > (quarter >> 20) ? quarter : (size_t)(requested_mb << 20);
+    }
+
+    static size_t mem_available_bytes() {
         std::ifstream f("/proc/meminfo");
         std::string line;
-        size_t avail_kb = 0;
         while (std::getline(f, line)) {
             if (line.rfind("MemAvailable:", 0) == 0) {
                 unsigned long long kb = 0;
-                if (std::sscanf(line.c_str() + 13, "%llu", &kb) == 1) avail_kb = (size_t)kb;
+                if (std::sscanf(line.c_str() + 13, "%llu", &kb) == 1) return (size_t)kb * 1024ULL;
                 break;
             }
         }
-        size_t avail_bytes = avail_kb * 1024ULL;
-        if (avail_bytes < (8ULL << 30)) return 0;
-        size_t quarter = avail_bytes / 4;
-        size_t cap = 4096ULL << 20;
-        return std::min(quarter, cap);
+        return 0;
     }
 
     Q4PrefixCache(bool enabled = true, int64_t budget_mb = -1) : enabled_(enabled) {
         if (!enabled_ || budget_mb == 0) return;
-        max_bytes_ = auto_budget_bytes();
-        if (budget_mb > 0) {
-            const size_t requested_bytes = (size_t)budget_mb << 20;
-            if (requested_bytes > max_bytes_) {
-                std::fprintf(stderr, "[prefix-cache] Clamping --prefix-cache-mb %lld to %zu MiB for available RAM\n",
-                             (long long)budget_mb, max_bytes_ >> 20);
-            } else {
-                max_bytes_ = requested_bytes;
-            }
+        max_bytes_ = select_budget_bytes(mem_available_bytes(), budget_mb);
+        if (budget_mb > 0 && (uint64_t)budget_mb > (max_bytes_ >> 20)) {
+            std::fprintf(stderr, "[prefix-cache] Clamping --prefix-cache-mb %lld to %zu MiB for available RAM\n",
+                         (long long)budget_mb, max_bytes_ >> 20);
         }
     }
 

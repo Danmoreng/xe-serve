@@ -927,6 +927,38 @@ static void test_budget() {
     CHECK(!roomy.should_save(31, 0));
 }
 
+// Tier-2 host-RAM budget: auto stays capped at 4096 MiB; an explicit --prefix-cache-mb may exceed
+// that cap up to 25% of MemAvailable. Pure function, so independent of this host's RAM.
+static void test_budget_selection() {
+    constexpr size_t MiB = 1ULL << 20, GiB = 1ULL << 30;
+    const auto sel = &Q4PrefixCache::select_budget_bytes;
+    // Auto: min(4096 MiB, 25%).
+    CHECK(sel(128 * GiB, -1) == 4096 * MiB);
+    CHECK(sel(8 * GiB, -1) == 2 * GiB);
+    // Explicit above the auto cap is honoured (the PR #42 report: 8192 MiB clamped to 4096 MiB).
+    CHECK(sel(128 * GiB, 8192) == 8192 * MiB);
+    CHECK(sel(128 * GiB, 1024) == 1024 * MiB);
+    // Explicit is still bounded by 25% of MemAvailable, exactly and with fractional MiB.
+    CHECK(sel(128 * GiB, 32768) == 32 * GiB);
+    CHECK(sel(128 * GiB, 32769) == 32 * GiB);
+    CHECK(sel(8 * GiB, 8192) == 2 * GiB);
+    CHECK(sel(8 * GiB + 1024, 8192) == 2 * GiB + 256);
+    CHECK(sel(8 * GiB + 4 * MiB + 1024, 2049) == 2049 * MiB);
+    // Oversized requests cannot overflow the MiB -> bytes shift.
+    CHECK(sel(128 * GiB, 262144) == 32 * GiB);
+    CHECK(sel(128 * GiB, std::numeric_limits<int64_t>::max()) == 32 * GiB);
+    CHECK(sel(std::numeric_limits<size_t>::max(), std::numeric_limits<int64_t>::max()) == std::numeric_limits<size_t>::max() / 4);
+    // Low-RAM guard: below 8 GiB available Tier-2 is off for auto and explicit budgets alike.
+    CHECK(sel(8 * GiB - 1, -1) == 0);
+    CHECK(sel(8 * GiB - 1, 8192) == 0);
+    CHECK(sel(0, 8192) == 0);
+    CHECK(sel(128 * GiB, 0) == 0);
+    // Constructor paths that never read /proc/meminfo.
+    Q4PrefixCache off(false, 8192), zero(true, 0);
+    CHECK(!off.enabled() && off.max_bytes() == 0);
+    CHECK(zero.enabled() && zero.max_bytes() == 0);  // Tier-1 live reuse stays on with no Tier-2 budget.
+}
+
 static void test_multimodal_cache() {
     using namespace xe2;
     const std::array<uint8_t, 3> abc{'a', 'b', 'c'};
@@ -997,6 +1029,7 @@ int main() {
     SECTION("prefix cache: branching chat turns hit the system snapshot and restore it byte-exact", test_cache_branching);
     SECTION("split compatibility across different system boundaries", test_split_compat);
     SECTION("budget: oversized snapshots refused once, never captured again at that length", test_budget);
+    SECTION("budget selection: auto 4096 MiB cap, explicit up to 25% MemAvailable, overflow-safe", test_budget_selection);
     SECTION("vision prefix cache keys: image identity, substitutions, and span boundaries", test_multimodal_cache);
 
     std::printf("%s: %d checks passed, %d failed\n", g_fail ? "FAILED" : "ALL PASSED", g_pass, g_fail);
