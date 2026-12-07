@@ -8,6 +8,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Planned
+- Dynamic/paged KV pool (RFC #25).
+- DeepSeek-V4.1-Flash (748B) end-to-end breakthrough release.
+- LoopCD-Hidden (`--loop-cd-omega`) & looped speculative acceptance calibration (#8).
+
+---
+
+## [0.8.0] - 2026-12-07
+
+> **Upgrading from `v0.7.1` or running via Docker?** Follow [`docs/AGENT-UPGRADE-v0.8.0.md`](docs/AGENT-UPGRADE-v0.8.0.md) and [`docs/HARDWARE-SETUP-GUIDE.md`](docs/HARDWARE-SETUP-GUIDE.md).
+
+> **Kernel Pack Compatibility (`v0.7.1` -> `v0.8.0`):** No OpenCL kernel sources changed since `v0.7.1` (`19/19` modules, `0 B` spill on `bmg_g21` and `bmg_g31` + SPIR-V, `57` files). Existing `v0.7.1` kernel packs remain 100% compatible (`./install.sh` reuses them automatically). Upgrading from `v0.6.0` or earlier still requires refreshing kernels via `./install.sh` or `bash kernels/build_all.sh`.
+
 ### Added
 - **Live generation throughput:** `xe_serve_live_generation_tokens_total` counts tokens as the backend produces them, including the first token and terminal EOS. Streaming, stop-string filtering, and a disconnected client do not drop tokens already counted. Tokens counted before a request fails stay in the live counter. `xe_serve_generation_tokens_total` is still updated only when the backend returns request statistics, and `xe_serve_decode_tokens_total` still excludes the prefill token (PR #44, `@Danmoreng`).
 - **Two-slot Qwen4 DFlash-2 (PR #47, `@Danmoreng`):** `--max-concurrent 2` on one GPU shares target verification across two requests. Each request keeps its own draft state, KV, image positions, accepted rows, cache entries, and thinking budget. `timings.spec_batched_steps` appears only when both requests contribute drafts to the same verify pass. `predicted_per_second` still uses `decode_tokens()` (PR #37). The server rejects any other concurrency, `--tp > 1`, `--pp > 1`, and `--loop` with `--dflash`. No kernel-pack change.
@@ -34,11 +47,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - On vision servers, Anthropic `/v1/messages` `tool_result` image blocks and Responses `/v1/responses` `function_call_output` `input_image` parts now reach the model as images instead of the `[image omitted: model is text-only]` placeholder. Text-only servers keep the placeholder.
 - **Fail-closed `--suffix-draft` on Qwen4 MoE:** Passing `--suffix-draft > 0` with `qwen4_moe` / `qwen4_exp` now exits with a clear error directing users to `--dflash` or `--mtp-k`, instead of silently ignoring the flag.
 - Qwen4 multi-slot decode waits on the command list that ran the batch. The replay cache stays at 64 graphs, keeps recently used batch shapes, and evicts the least recently used command list only after that submission retires (PR #45, `@Danmoreng`).
-
-### Planned
-- Dynamic/paged KV pool (RFC #25).
-- DeepSeek-V4.1-Flash (748B) end-to-end breakthrough release.
-- LoopCD-Hidden (`--loop-cd-omega`) & looped speculative acceptance calibration (#8).
 
 ---
 

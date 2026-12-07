@@ -20,7 +20,7 @@
 
 | Area | `v0.7.1` | `v0.8.0` |
 |---|---|---|
-| **Images in `tool` messages (Issue #46, `@idontneedonetho`)** | HTTP `500` (`M-RoPE alignment failed`), repeated on every later turn | Tool-role `image_url` parts are rendered into the prompt, so image count and image spans match |
+| **Images in `tool` messages (Issue #46, `@idontneedonetho`)** | HTTP `500` (`M-RoPE alignment failed`), repeated on every later turn; Anthropic/Responses omitted tool images | Qwen4 tool turns render `image_url` parts in order (including Anthropic `tool_result` & Responses `function_call_output` images, plus `tool_call_id` reordering alignment); unsupported roles/templates fail closed with HTTP `400` before ViT |
 | **Vision prefix cache (PR #38)** | Tail snapshot lost when a prefill chunk ended inside an image | Snapshot taken at the latest safe 64-row boundary |
 | **`--no-think` (PR #41, `@harpsychord`)** | `content` could be empty (Qwen3.5/3.8, Qwen4, Qwen3, Gemma 4) | Answer stays in `content` |
 | **`--prefix-cache-mb` (PR #42, `@chad-atexpedient`)** | Explicit values clamped to `4096 MiB` | Explicit values honoured up to 25% of `MemAvailable` |

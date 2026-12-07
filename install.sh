@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# xe-serve installer — zero Python runtime required, zero Docker, zero PyTorch.
+# xe-serve installer — native C++20 binary (no Python runtime or PyTorch required; optional GHCR Docker image available).
 # Checks toolchain + Intel Level Zero + GPU permissions, prepares Xe2 kernels
 # (reusing complete local kernels, building with ocloc+python3, or downloading
-# the SHA-256-verified v0.7.1 kernel pack), builds Release binary, and checks GPUs.
+# the SHA-256-verified v0.7.1 ABI-compatible kernel pack), builds Release binary, and checks GPUs.
 
-# Prebuilt v0.7.1 kernel pack SHA-256 (57 files across 19 modules, 0 B spill on bmg_g21 and bmg_g31 + SPIR-V).
-XE_SERVE_VERSION="v0.7.1"
+# Release version and compatible prebuilt kernel pack (57 files across 19 modules, 0 B spill on bmg_g21 and bmg_g31 + SPIR-V).
+XE_SERVE_VERSION="v0.8.0"
+KERNEL_PACK_VERSION="v0.7.1"
 KERNELS_SHA256="e51ede8161cfae421ef97c84f6d2f834b104772812dc81d273a7fb94ce523a9e"
 INSTALL_BIN=0
 
@@ -81,8 +82,9 @@ download_kernels() {
     echo "  bash kernels/build_all.sh" >&2
     exit 1
   fi
-  local tarball="xe-serve-kernels-${XE_SERVE_VERSION}.tar.gz"
-  local url="https://github.com/SergiioB/xe-serve/releases/download/${XE_SERVE_VERSION}/${tarball}"
+  local pack_ver="${KERNEL_PACK_VERSION:-$XE_SERVE_VERSION}"
+  local tarball="xe-serve-kernels-${pack_ver}.tar.gz"
+  local url="https://github.com/SergiioB/xe-serve/releases/download/${pack_ver}/${tarball}"
   if ! command -v curl >/dev/null 2>&1; then
     echo "Error: curl not found and local ocloc build unavailable. Download ${url} into kernels/." >&2
     exit 1

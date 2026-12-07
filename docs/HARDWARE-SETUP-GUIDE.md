@@ -1,4 +1,4 @@
-# Hardware Setup & Expectations Guide (`xe-serve v0.7.1`)
+# Hardware Setup & Expectations Guide (`xe-serve v0.8.0`)
 
 Quick-start routes, exact launch commands, and honest performance expectations for every Intel Arc Battlemage (`bmg_g21` / `bmg_g31`) card tier and host RAM budget.
 
@@ -12,22 +12,23 @@ Quick-start routes, exact launch commands, and honest performance expectations f
 
 ---
 
-## 1. Prerequisites & Upgrading from `v0.5.0`
+## 1. Prerequisites & Upgrading
 
 1. **Driver & permissions:** Linux `xe` DRM + Intel Level Zero runtime; user in `render` and `video` groups (`/dev/dri/renderD128` readable).
-2. **Kernel ABI rebuild required (CRITICAL when upgrading from `v0.5.0`):**
-   `v0.7.0` changes kernel ABIs (including `qwen4_moe_reduce_add_shared_bf16`) and adds 5 `--kv-quant int8` kernels plus Wave-5 fast MoE decode kernels. Old `v0.5.0` kernel packs are **ABI-incompatible** and `install.sh` now fails closed rather than mixing them. Build kernels locally with `intel-ocloc` (or install the matching `v0.7.0` kernel pack once published):
-   ```bash
-   bash kernels/build_all.sh
-   cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
-   ./build/xe-serve --version   # xe-serve 0.7.1
-   ```
+2. **Kernel pack compatibility:**
+   - **From `v0.7.1` -> `v0.8.0`:** **No kernel ABI changes** (`19/19` modules, `0 B` spill, `57` files). Existing `v0.7.1` kernel packs are reused automatically by `./install.sh`.
+   - **From `v0.6.0` or earlier:** Kernel packs are **ABI-incompatible** (`install.sh` fails closed rather than mixing them). Refresh via `./install.sh --install-bin` or rebuild locally with `intel-ocloc`:
+     ```bash
+     bash kernels/build_all.sh
+     cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
+     ./build/xe-serve --version   # xe-serve 0.8.0
+     ```
 3. **Bit-exact serving note:** Default `--serve` enables the Tier-2 hybrid prefix cache (aligned to natural 64-row GDN boundaries since PR #30, with async GPU D2D+BCS capture in `v0.7.1`). Pass `--no-prefix-cache` if you need to disable caching altogether.
 4. **Keep the display off the inference GPU (Issue #29):** A desktop compositor (or browser) rendering on the same Arc card throttles decode. Reported symptom on `1× Arc Pro B70` (`Qwen4-35B-A3B-XeBit4.9`): GPU utilization stuck at `43–55%` and serial decode at about half speed. Fix: move all monitors to the iGPU (or run the card headless). Community result on `v0.7.1`: serial decode **`75.5 tok/s`** with the desktop on the card → **`107.8 tok/s`** after moving the display off it. One CPU core at `100%` during decode is normal (`L0Runtime::sync()` busy-waits on `zeCommandListHostSynchronize` for low-latency completion).
 
 ---
 
-## 2. Card-by-Card Setup Matrix (`v0.7.1`)
+## 2. Card-by-Card Setup Matrix (`v0.8.0`)
 
 ### A. `1× Intel Arc B570` (`10 GB` VRAM, `bmg_g21`)
 - **Best models:** `Qwen4-35B-A3B-XeBit4.3` (lossless MoE quality via 3-tier streaming), `Gemma-4-26B-A4B`, `Qwen3.8-27B-XeBit3`.

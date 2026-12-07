@@ -33,9 +33,14 @@ jobs:
           if [ -z "${ver}" ]; then
             ver="$(sed -n 's/^XE_SERVE_VERSION="\([^"]*\)"/\1/p' install.sh)"
           fi
+          pack_ver="$(sed -n 's/^KERNEL_PACK_VERSION="\([^"]*\)"/\1/p' install.sh)"
+          if [ -z "${pack_ver}" ]; then
+            pack_ver="${ver}"
+          fi
           sha="$(sed -n 's/^KERNELS_SHA256="\([^"]*\)"/\1/p' install.sh)"
           image="ghcr.io/$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
           echo "version=${ver}" >> "$GITHUB_OUTPUT"
+          echo "kernel_pack_version=${pack_ver}" >> "$GITHUB_OUTPUT"
           echo "kernels_sha256=${sha}" >> "$GITHUB_OUTPUT"
           echo "image=${image}" >> "$GITHUB_OUTPUT"
 
@@ -68,6 +73,7 @@ jobs:
           labels: ${{ steps.docker_meta.outputs.labels }}
           build-args: |
             XE_SERVE_VERSION=${{ steps.meta_vars.outputs.version }}
+            KERNEL_PACK_VERSION=${{ steps.meta_vars.outputs.kernel_pack_version }}
             KERNELS_SHA256=${{ steps.meta_vars.outputs.kernels_sha256 }}
           cache-from: type=gha
           cache-to: type=gha,mode=max

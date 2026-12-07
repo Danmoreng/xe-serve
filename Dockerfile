@@ -6,6 +6,7 @@ FROM ubuntu:26.04 AS builder
 
 ARG DEBIAN_FRONTEND=noninteractive
 ARG XE_SERVE_VERSION=""
+ARG KERNEL_PACK_VERSION=""
 ARG KERNELS_SHA256=""
 ARG BUILD_KERNELS="auto"
 
@@ -33,8 +34,9 @@ RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
 
 RUN set -eux; \
     used_pack=0; \
-    if [ "${BUILD_KERNELS}" = "auto" ] && [ -n "${XE_SERVE_VERSION}" ] && [ -n "${KERNELS_SHA256}" ]; then \
-        url="https://github.com/SergiioB/xe-serve/releases/download/${XE_SERVE_VERSION}/xe-serve-kernels-${XE_SERVE_VERSION}.tar.gz"; \
+    pack_ver="${KERNEL_PACK_VERSION:-${XE_SERVE_VERSION}}"; \
+    if [ "${BUILD_KERNELS}" = "auto" ] && [ -n "${pack_ver}" ] && [ -n "${KERNELS_SHA256}" ]; then \
+        url="https://github.com/SergiioB/xe-serve/releases/download/${pack_ver}/xe-serve-kernels-${pack_ver}.tar.gz"; \
         if curl -fsSL "${url}" -o /tmp/kernels.tar.gz; then \
             echo "${KERNELS_SHA256}  /tmp/kernels.tar.gz" | sha256sum -c -; \
             tar -xzf /tmp/kernels.tar.gz -C kernels; \
