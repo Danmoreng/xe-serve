@@ -9,7 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Fixed
-- Synchronize Qwen4 multi-slot decode on the command list that ran the batch, including the immediate-list fallback after the replay cache fills.
+- Synchronize Qwen4 multi-slot decode on the command list that ran the batch, including the immediate-list path. The bounded replay cache now retains recently used batch shapes and evicts the least recently used command list after its GPU work completes.
 
 ### Planned
 - Dynamic/paged KV pool (RFC #25) and DeepSeek-V4.1-Flash (748B) end-to-end support (`v0.8.0`).

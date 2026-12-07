@@ -7054,17 +7054,24 @@ void Qwen4Engine::submit_multi_slot_async(const int* slot_ids, const int* positi
             key |= ((uint64_t)(slot_ids[m] & 7) << (m * 3));
             key |= ((uint64_t)(depth_bucket(positions[m]) & 7) << (24 + m * 3));
         }
-        auto it = graph_multi_slot_.find(key);
-        if (it != graph_multi_slot_.end()) {
-            l0_.submit_recorded(it->second);
-            return;
-        }
-        if (graph_multi_slot_.size() < 64) {
+        auto graph = graph_multi_slot_.find(key);
+        if (graph == graph_multi_slot_.end()) {
+            if (graph_multi_slot_.size() == kMultiSlotGraphCacheSize) {
+                auto oldest = std::min_element(graph_multi_slot_.begin(), graph_multi_slot_.end(),
+                    [](const auto& a, const auto& b) {
+                        return a.second.last_submission < b.second.last_submission;
+                    });
+                // The replay sequence orders use and tells us when the GPU has retired the list.
+                l0_.wait_submission(oldest->second.last_submission);
+                l0_.destroy_recorded(oldest->second.commands);
+                graph_multi_slot_.erase(oldest);
+            }
             ze_command_list_handle_t cl = nullptr;
             try {
                 cl = l0_.begin_record();
                 enqueue_multi_slot_step_body(slot_ids, positions, M, compute_topk);
                 l0_.end_record(cl);
+                graph = graph_multi_slot_.emplace(key, MultiSlotGraph{cl, 0}).first;
             } catch (...) {
                 l0_.active_cl_ = l0_.cmdlist_;
                 if (cl != nullptr) {
@@ -7072,10 +7079,10 @@ void Qwen4Engine::submit_multi_slot_async(const int* slot_ids, const int* positi
                 }
                 throw;
             }
-            graph_multi_slot_[key] = cl;
-            l0_.submit_recorded(cl);
-            return;
         }
+        l0_.submit_recorded(graph->second.commands);
+        graph->second.last_submission = l0_.submit_seq_;
+        return;
     }
     if (tp_size_ > 1) {
         if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
@@ -7107,7 +7114,7 @@ void Qwen4Engine::finish_multi_slot_sync(int M, int* out_next_tokens) {
         l0_.destroy_recorded(transient_cl_);
         transient_cl_ = nullptr;
     } else if (imm_dirty_) {
-        // A cache miss at capacity can use the immediate list even with replay enabled.
+        // Wait for the list that actually ran the batch before reading host output.
         l0_.sync();
         imm_dirty_ = false;
     } else {
