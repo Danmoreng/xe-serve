@@ -278,6 +278,9 @@ public:
     ze_kernel_handle_t k_i8_lmh_row_  = nullptr;   // qwen4_i8_lm_head_row_w8a16: lossless BF16-act per-row VNNI lm_head
     ze_kernel_handle_t k_hc_down_w8a16_dec_sk_ = nullptr; // qwen4_hc_down_w8a16_dec_sk (128-GRF, 0-spill)
     ze_kernel_handle_t k_hc_up_w8a16_dec_f_    = nullptr; // qwen4_hc_up_w8a16_dec_f (128-GRF, 0-spill)
+    ze_kernel_handle_t k_hc_down_w8a16_dec_sk8_ = nullptr; // qwen4_hc_down_w8a16_dec_sk8 (zero-atomic Split-K8)
+    ze_kernel_handle_t k_hc_up_w8a16_dec_f_sk8_ = nullptr; // qwen4_hc_up_w8a16_dec_f_sk8 (fused L2 reduce + up, M=1)
+    ze_kernel_handle_t k_hc_down_sk8_reduce_    = nullptr; // qwen4_hc_down_sk8_reduce (tiny M=2..8 reduce -> Y_lr)
     ze_kernel_handle_t k_hc_down_w8a16_pre_    = nullptr; // qwen4_hc_down_w8a16_pre (256-GRF, 0-spill)
     ze_kernel_handle_t k_hc_up_w8a16_pre_      = nullptr; // qwen4_hc_up_w8a16_pre (256-GRF, 0-spill)
     bool use_w8a16_hc_ = true;

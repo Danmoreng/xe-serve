@@ -103,13 +103,13 @@ TARGETS = [
     # dispatched from the 256-GRF build, the M-invariant decode kernels from the 128-GRF build.
     ("qwen4_i8_tiers", "qwen4_i8_tiers.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread -ze-opt-large-register-file",
-     14, True, None),
+     17, True, None),
     ("qwen4_i8_tiers_decode128", "qwen4_i8_tiers.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
-     14, False, (
+     17, False, (
          "qwen4_i8_g128_decode", "qwen4_i8_row_decode", "qwen4_i8_moe_decode", "qwen4_i8_silu_mul_had128",
          "qwen4_i8_lm_head_row_w8a16",
-         "qwen4_hc_down_w8a16_dec_sk", "qwen4_hc_up_w8a16_dec_f",
+         "qwen4_hc_down_w8a16_dec_sk", "qwen4_hc_up_w8a16_dec_f", "qwen4_hc_down_sk8_reduce",
      )),
 ]
 
