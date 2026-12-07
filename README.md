@@ -146,7 +146,7 @@ xe-serve stop
 | **Low-VRAM & KV** | `--moe-cache-slots <N\|auto\|off>` | Cache hot MoE experts in VRAM; stream misses from RAM or NVMe (`ndiff = 0`) |
 | | `--moe-host-gb <GiB\|auto>` | Cap pinned host RAM tier (enables direct zero-bounce NVMe reads on 16 GB RAM PCs) |
 | | `--kv-quant <bf16\|int8>` | Quantize Qwen4 full-attention KV cache (`int8` halves KV VRAM for 64K–128K context) |
-| **Speed & Reasoning** | `--dflash [dir]` | Optional third-party Qwen4 DFlash-2 lossless drafter (`--dflash-k 7`) |
+| **Speed & Reasoning** | `--dflash [dir]` | Optional third-party Qwen4 DFlash-2 lossless drafter (`--dflash-k 7`). On a single GPU, `--max-concurrent 2` shares target verification across two requests. |
 | | `--mtp-k <0..5>` | Native MTP draft depth (`0` = serial; ignored when `--dflash` is set) |
 | | `--loop [dir] --loop-depth 2\|3` | Optional experimental `Looped-Qwen4-35B-A3B` add-on |
 | | `--reasoning-effort <tier>` | Native thinking tier: `off`, `low`, `high` (default), `xhigh` (`--no-think` = `off`) |
