@@ -336,10 +336,16 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
         }
     }
 
-    // System prompt.
+    // System prompt (honor Anthropic cache_control: {"type": "ephemeral"} breakpoints for Tier-2 pinning).
+    auto has_ephemeral_cc = [](const JsonVal& obj) -> bool {
+        const JsonVal* cc = jget(obj, "cache_control");
+        return cc && cc->type == JsonVal::Object && jget_str(*cc, "type") == "ephemeral";
+    };
+    int cache_bp_msg_idx = -1;
     JsonVal msgs = jv_arr();
     if (const JsonVal* sys = jget(in, "system"); sys && sys->type != JsonVal::Null) {
         std::string text;
+        bool sys_cc = false;
         if (sys->type == JsonVal::String) {
             text = sys->str;
         } else if (sys->type == JsonVal::Array) {
@@ -353,14 +359,18 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
                     warnings.push_back("non-text system block skipped");
                     continue;
                 }
+                if (has_ephemeral_cc(b)) sys_cc = true;
                 if (!text.empty()) text += "\n";
-                text += jget_str(b, "text"); // cache_control is accepted and ignored
+                text += jget_str(b, "text");
             }
         } else {
             err = "system: must be a string or an array of text blocks";
             return false;
         }
-        if (!text.empty()) detail::push_msg(msgs, "system", text);
+        if (!text.empty()) {
+            detail::push_msg(msgs, "system", text);
+            if (sys_cc) cache_bp_msg_idx = (int)msgs.arr.size() - 1;
+        }
     }
 
     // Conversation.
@@ -421,12 +431,16 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
                 pending += t;
                 any_user_part = true;
             };
+            bool user_cc = false;
             for (const auto& b : content->arr) {
                 if (b.type == JsonVal::String) { add_text(b.str); continue; }
+                const bool block_cc = has_ephemeral_cc(b);
                 const std::string ty = jget_str(b, "type");
                 if (ty == "text") {
                     add_text(jget_str(b, "text"));
+                    if (block_cc) user_cc = true;
                 } else if (ty == "image") {
+                    if (block_cc) user_cc = true;
                     if (!vision_enabled) {
                         add_text(proto::kImageOmitted);
                         warnings.push_back("image block replaced with a text placeholder (model is text-only)");
@@ -439,6 +453,7 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
                     }
                 } else if (ty == "document") {
                     add_text(detail::document_text(b, warnings));
+                    if (block_cc) user_cc = true;
                 } else if (ty == "tool_result") {
                     flush();
                     const std::string tool_use_id = jget_str(b, "tool_use_id");
@@ -451,6 +466,7 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
                     t.obj["content"] = parts.type == JsonVal::Array ? std::move(parts)
                                                                     : jv_str(detail::tool_result_text(b, warnings));
                     msgs.arr.push_back(std::move(t));
+                    if (block_cc) cache_bp_msg_idx = (int)msgs.arr.size() - 1;
                 } else if (ty == "thinking" || ty == "redacted_thinking") {
                     // not meaningful on a user turn
                 } else {
@@ -458,13 +474,16 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
                 }
             }
             flush();
+            if (user_cc && !msgs.arr.empty()) cache_bp_msg_idx = (int)msgs.arr.size() - 1;
         } else {
             JsonVal a = jv_obj();
             a.obj["role"] = jv_str("assistant");
             std::string text, reasoning;
             JsonVal calls = jv_arr();
+            bool asst_cc = false;
             for (const auto& b : content->arr) {
                 if (b.type == JsonVal::String) { text += b.str; continue; }
+                if (has_ephemeral_cc(b)) asst_cc = true;
                 const std::string ty = jget_str(b, "type");
                 if (ty == "text") {
                     text += jget_str(b, "text");
@@ -495,7 +514,11 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
             if (!reasoning.empty()) a.obj["reasoning"] = jv_str(reasoning);
             if (!calls.arr.empty()) a.obj["tool_calls"] = std::move(calls);
             msgs.arr.push_back(std::move(a));
+            if (asst_cc) cache_bp_msg_idx = (int)msgs.arr.size() - 1;
         }
+    }
+    if (cache_bp_msg_idx >= 0) {
+        out.obj["_xe_cache_breakpoint_msg_idx"] = jv_int(cache_bp_msg_idx);
     }
     out.obj["messages"] = std::move(msgs);
     return true;

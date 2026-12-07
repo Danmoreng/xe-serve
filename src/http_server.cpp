@@ -81,20 +81,48 @@ std::string build_cors_headers(const std::string& cors_origin) {
 }
 
 bool send_http_body(int fd, int status, const char* status_text, const std::string& body,
-                    const std::string& cors_origin, const char* content_type, bool keep_alive = false) {
+                    const std::string& cors_origin, const char* content_type, bool keep_alive = false,
+                    const std::string& extra_headers = "") {
     std::ostringstream oss;
     oss << "HTTP/1.1 " << status << " " << status_text << "\r\n"
         << "Content-Type: " << content_type << "\r\n"
         << "Content-Length: " << body.size() << "\r\n"
         << build_cors_headers(cors_origin)
+        << extra_headers
         << (keep_alive ? "Connection: keep-alive\r\nKeep-Alive: timeout=15, max=100\r\n" : "Connection: close\r\n")
         << "\r\n" << body;
     return send_str(fd, oss.str());
 }
 
 bool send_http_json(int fd, int status, const char* status_text, const std::string& body,
-                    const std::string& cors_origin, bool keep_alive = false) {
-    return send_http_body(fd, status, status_text, body, cors_origin, "application/json; charset=utf-8", keep_alive);
+                    const std::string& cors_origin, bool keep_alive = false,
+                    const std::string& extra_headers = "") {
+    return send_http_body(fd, status, status_text, body, cors_origin, "application/json; charset=utf-8",
+                          keep_alive, extra_headers);
+}
+
+const char* prefix_cache_status_str(PrefixCacheResult r) {
+    switch (r) {
+        case PrefixCacheResult::Live:     return "live";
+        case PrefixCacheResult::Snapshot: return "snapshot";
+        case PrefixCacheResult::Miss:     return "miss";
+        default:                          return "disabled";
+    }
+}
+
+std::string build_cache_headers(const GenerateStats& st) {
+    if (st.prefix_result == PrefixCacheResult::Disabled) return "";
+    std::string h;
+    h += "X-Xe-Cache-Status: ";
+    h += prefix_cache_status_str(st.prefix_result);
+    h += "\r\nX-Xe-Cache-Matched: " + std::to_string(st.cached_tokens) + "\r\n";
+    if (st.prefix_result == PrefixCacheResult::Miss && st.cache_miss_pos >= 0) {
+        h += "X-Xe-Cache-Miss-Pos: " + std::to_string(st.cache_miss_pos) + "\r\n";
+        if (!st.cache_miss_reason.empty()) {
+            h += "X-Xe-Cache-Miss-Reason: " + st.cache_miss_reason + "\r\n";
+        }
+    }
+    return h;
 }
 
 void send_http_error(int fd, int status, const char* status_text, const std::string& message,
@@ -1001,6 +1029,7 @@ std::string build_timings_json(const GenerateStats& st) {
     const int decoded = st.decode_tokens();
     double dec_tps = (decoded > 0 && st.decode_ms > 0.0) ? (1000.0 * decoded / st.decode_ms) : 0.0;
     char buf[512];
+    std::string json;
     if (st.spec_drafted > 0) {
         double acc = 100.0 * (double)st.spec_accepted / (double)st.spec_drafted;
         std::snprintf(buf, sizeof(buf),
@@ -1010,18 +1039,29 @@ std::string build_timings_json(const GenerateStats& st) {
             st.prompt_tokens, st.prefill_ms, pre_tps,
             st.completion_tokens, st.decode_ms, dec_tps,
             st.spec_drafted, st.spec_accepted, acc);
-        std::string json(buf);
+        json = buf;
         if (st.spec_batched_steps > 0)
             json += ",\"spec_batched_steps\":" + std::to_string(st.spec_batched_steps);
-        return json + '}';
     } else {
         std::snprintf(buf, sizeof(buf),
             "{\"prompt_n\":%d,\"prompt_ms\":%.2f,\"prompt_per_second\":%.2f,"
-            "\"predicted_n\":%d,\"predicted_ms\":%.2f,\"predicted_per_second\":%.2f}",
+            "\"predicted_n\":%d,\"predicted_ms\":%.2f,\"predicted_per_second\":%.2f",
             st.prompt_tokens, st.prefill_ms, pre_tps,
             st.completion_tokens, st.decode_ms, dec_tps);
+        json = buf;
     }
-    return std::string(buf);
+    if (st.prefix_result != PrefixCacheResult::Disabled) {
+        json += ",\"cache_status\":\"";
+        json += prefix_cache_status_str(st.prefix_result);
+        json += "\",\"cache_matched\":" + std::to_string(st.cached_tokens);
+        if (st.prefix_result == PrefixCacheResult::Miss && st.cache_miss_pos >= 0) {
+            json += ",\"cache_miss_pos\":" + std::to_string(st.cache_miss_pos);
+            if (!st.cache_miss_reason.empty()) {
+                json += ",\"cache_miss_reason\":" + json_escape(st.cache_miss_reason);
+            }
+        }
+    }
+    return json + '}';
 }
 
 // Holdback filter ensuring stop strings spanning multiple tokens NEVER leak their prefix.
@@ -1128,17 +1168,24 @@ struct PrepError {
 // that share the block but differ in the user turn restore the Tier-2 prefix-cache state at the split.
 static int chat_system_prefix_tokens(const Tokenizer& tok, const std::string& model_family,
                                      const std::vector<ChatMessage>& msgs, const ChatTemplateOptions& opt,
-                                     const std::vector<int32_t>& full_ids) {
+                                     const std::vector<int32_t>& full_ids, int explicit_bp_msg_idx = -1) {
+    auto encode_prefix_n = [&](size_t n_msgs) -> int {
+        if (n_msgs == 0 || n_msgs >= msgs.size()) return 0;
+        ChatTemplateOptions head_opt = opt;
+        head_opt.add_generation_prompt = false;
+        const std::vector<int32_t> head = tok.encode_chat(
+            model_family, std::vector<ChatMessage>(msgs.begin(), msgs.begin() + (ptrdiff_t)n_msgs), head_opt);
+        if (head.empty() || head.size() >= full_ids.size()) return 0;
+        if (std::memcmp(head.data(), full_ids.data(), head.size() * sizeof(int32_t)) != 0) return 0;
+        return (int)head.size();
+    };
+    if (explicit_bp_msg_idx >= 0 && (size_t)(explicit_bp_msg_idx + 1) < msgs.size()) {
+        int bp_tok = encode_prefix_n((size_t)(explicit_bp_msg_idx + 1));
+        if (bp_tok > 0) return bp_tok;
+    }
     size_t n_sys = 0;
     while (n_sys < msgs.size() && (msgs[n_sys].role == "system" || msgs[n_sys].role == "developer")) ++n_sys;
-    if (n_sys == 0 || n_sys >= msgs.size()) return 0;
-    ChatTemplateOptions head_opt = opt;
-    head_opt.add_generation_prompt = false;
-    const std::vector<int32_t> head = tok.encode_chat(
-        model_family, std::vector<ChatMessage>(msgs.begin(), msgs.begin() + (ptrdiff_t)n_sys), head_opt);
-    if (head.empty() || head.size() >= full_ids.size()) return 0;
-    if (std::memcmp(head.data(), full_ids.data(), head.size() * sizeof(int32_t)) != 0) return 0;
-    return (int)head.size();
+    return encode_prefix_n(n_sys);
 }
 
 // Validates an OpenAI-shaped body and renders its prompt. All failures are client errors (HTTP 400).
@@ -1249,7 +1296,11 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
             }
             greq.images = std::move(rendered);
         }
-        greq.system_prefix_tokens = chat_system_prefix_tokens(tok, cfg.model_family, msgs, p.chat_opt, greq.prompt_ids);
+        int explicit_bp = -1;
+        if (jbody.has("_xe_cache_breakpoint_msg_idx") && jbody.at("_xe_cache_breakpoint_msg_idx").type == JsonVal::Number) {
+            explicit_bp = (int)jbody.at("_xe_cache_breakpoint_msg_idx").as_int(-1);
+        }
+        greq.system_prefix_tokens = chat_system_prefix_tokens(tok, cfg.model_family, msgs, p.chat_opt, greq.prompt_ids, explicit_bp);
     } else {
         if (!xe2::parse_completion_prompt(tok, jbody, allow_prompt_ids, greq.prompt_ids, e.message)) {
             return false;
@@ -1943,7 +1994,8 @@ int run_openai_http_server(
                                ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(stats.cached_tokens) + "}}," +
                                "\"timings\":" + build_timings_json(stats) + "}";
                     }
-                    reused = send_http_json(cfd, 200, "OK", body, cfg.cors_origin, keep_alive) && keep_alive;
+                    reused = send_http_json(cfd, 200, "OK", body, cfg.cors_origin, keep_alive,
+                                            build_cache_headers(stats)) && keep_alive;
                 }
                 return;
             }
@@ -2035,7 +2087,7 @@ int run_openai_http_server(
                     send_str(cfd, asm_msg.finish(stop_reason, stop_seq, usage));
                 } else {
                     reused = send_http_json(cfd, 200, "OK", asm_msg.message_json(stop_reason, stop_seq, usage),
-                                            cfg.cors_origin, keep_alive) && keep_alive;
+                                            cfg.cors_origin, keep_alive, build_cache_headers(gen.stats)) && keep_alive;
                 }
                 return;
             }

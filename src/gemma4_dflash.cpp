@@ -232,8 +232,9 @@ void Gemma4DFlashDrafter::load_weights(const std::string& draft_dir) {
     const int64_t Hq = cfg_.num_heads, Hkv = cfg_.num_kv_heads, D = cfg_.head_dim;
     // INT8 weights + scales and the per-layer K/V caches.
     size_t want = (size_t)(H * n_taps_ * H) + (size_t)cfg_.num_layers * (size_t)((Hq + 2 * Hkv) * D * H + H * Hq * D + 3 * I * H);
+    constexpr int kRingRewindSlack = 256; // +4 MiB: preserves sliding ring across multi-turn Tier-1 live prefix rewinds
     for (int l = 0; l < cfg_.num_layers; ++l) {
-        const int cap = cfg_.is_sliding[l] ? std::min(target_.max_seq_, cfg_.sliding_window) : target_.max_seq_;
+        const int cap = cfg_.is_sliding[l] ? std::min(target_.max_seq_, cfg_.sliding_window + kRingRewindSlack) : target_.max_seq_;
         want += (size_t)cap * Hkv * D * 2 * 2;
     }
     l0_.check_vram_budget(want, "DFlash (Gemma-4) drafter");
@@ -269,7 +270,7 @@ void Gemma4DFlashDrafter::load_weights(const std::string& draft_dir) {
         lw.causal = cfg_.is_causal[l] ? 1 : 0;
         if (cfg_.is_sliding[l]) {
             lw.window = cfg_.sliding_window;
-            lw.ring_cap = std::min(target_.max_seq_, cfg_.sliding_window);
+            lw.ring_cap = std::min(target_.max_seq_, cfg_.sliding_window + kRingRewindSlack);
         } else {
             lw.window = target_.max_seq_ + 64; // every context key
             lw.ring_cap = target_.max_seq_;

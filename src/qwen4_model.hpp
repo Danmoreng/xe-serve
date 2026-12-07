@@ -206,6 +206,26 @@ struct Q4SlotState {
     std::vector<void*> v_scale;        // [num_layers]
     std::vector<void*> idx_raw_k_ring; // [num_layers]
     std::vector<void*> idx_k_pool;     // [num_layers]
+    // Per-slot native MTP state (allocated on rank 0 when cfg_.has_mtp so C>1 & interleaved prefill keep MTP!)
+    void* mtp_k_cache = nullptr;
+    void* mtp_v_cache = nullptr;
+    void* mtp_k_scale = nullptr;
+    void* mtp_v_scale = nullptr;
+    void* mtp_idx_raw_k_ring = nullptr;
+    void* mtp_idx_k_pool = nullptr;
+    void* mtp_h_save = nullptr;        // [max_decode_batch_, hc_dim] BF16 (128 KiB)
+    // Hardware-MMU unified paged KV range IDs (L0Runtime::VmemRange indices; -1 when unpaged/linear)
+    std::vector<int> vm_k_cache;
+    std::vector<int> vm_v_cache;
+    std::vector<int> vm_k_scale;
+    std::vector<int> vm_v_scale;
+    std::vector<int> vm_idx_k_pool;
+    int vm_mtp_k_cache = -1;
+    int vm_mtp_v_cache = -1;
+    int vm_mtp_k_scale = -1;
+    int vm_mtp_v_scale = -1;
+    int vm_mtp_idx_k_pool = -1;
+    int mapped_kv_tokens = 0;          // guaranteed mapped KV capacity [0..mapped_kv_tokens-1]
     std::vector<int32_t> token_history;
     int mrope_delta = 0;
     Qwen4VisionContext::RotaryTail mrope_tail;
@@ -241,6 +261,22 @@ public:
     int vocab_local_ = 248320;
     bool tp_peer_p2p_ = false;
     bool kv_int8_ = false;
+    bool kv_unified_ = false;          // Hardware-MMU unified paged KV pool (--kv-unified, RFC #25)
+    size_t kv_pool_bytes_ = 0;         // Explicit physical KV pool budget in bytes (0 = auto from free VRAM)
+    size_t kv_bytes_per_token_ = 0;    // Approximate physical bytes per token per slot (for pool capacity stats)
+    std::function<bool()> kv_evict_idle_cb_; // Optional scheduler callback to evict an LRU idle slot when pool is full
+    // Slot-0 unified VMEM range handles populated during alloc_scratch_and_kv() and moved into slots_[0].
+    std::vector<int> slot0_vm_k_;
+    std::vector<int> slot0_vm_v_;
+    std::vector<int> slot0_vm_ks_;
+    std::vector<int> slot0_vm_vs_;
+    std::vector<int> slot0_vm_pool_;
+    int slot0_vm_mtp_k_ = -1;
+    int slot0_vm_mtp_v_ = -1;
+    int slot0_vm_mtp_ks_ = -1;
+    int slot0_vm_mtp_vs_ = -1;
+    int slot0_vm_mtp_pool_ = -1;
+    void* slot0_mtp_h_save_ = nullptr;
 
     // Host-resident embeddings (saves 1.02 GiB VRAM!) + Host-resident N-gram PLE table
     std::vector<uint16_t> h_embed_tokens_; // [vocab_size, 2048] BF16
@@ -685,8 +721,8 @@ public:
     ze_command_list_handle_t graph_m1_[8][6][2]{};
     ze_command_list_handle_t graph_verify_[8][9][6][2]{};
     ze_command_list_handle_t graph_commit_[8][8][9]{}; // slot, first verify row, committed rows
-    ze_command_list_handle_t graph_mtp1_[6]{};
-    ze_command_list_handle_t graph_mtp0_[9][6] = {};
+    ze_command_list_handle_t graph_mtp1_[8][6]{};
+    ze_command_list_handle_t graph_mtp0_[8][9][6] = {};
     bool imm_dirty_ = false;
     bool fatal_dma_fault_ = false;
     void poison_for_teardown() noexcept {
@@ -783,7 +819,8 @@ public:
                 const std::string& ngram_path = "", int max_seq = 32768, int max_batch = 1024,
                 int tp_rank = 0, int tp_size = 1, const SafetensorsStore* shared_st = nullptr,
                 const MoeCacheOptions& moe_cache = MoeCacheOptions{}, bool kv_int8 = false,
-                int layer_begin = 0, int layer_end = -1);
+                int layer_begin = 0, int layer_end = -1,
+                bool kv_unified = false, size_t kv_pool_bytes = 0);
     ~Qwen4Engine();
     Qwen4Engine(const Qwen4Engine&) = delete;
     Qwen4Engine& operator=(const Qwen4Engine&) = delete;
@@ -807,7 +844,7 @@ public:
     void submit_prepared_forward_cl();
     void submit_forward_batch_async(int M, int bucket, bool compute_lm_head, bool is_verify);
     void finish_forward_batch_sync(int M, bool compute_lm_head, bool is_verify, int* out_next_tokens, float* dump_last_logits);
-    void submit_commit_async(int n_commit);
+    void submit_commit_async(int n_commit, int verify_row = 0);
     void finish_commit_sync();
     uint32_t read_tp_err() const;
     void reset_tp_sync_state();
@@ -841,6 +878,17 @@ public:
     void init_slot_pool(int max_slots);
     void select_slot(int slot_id);
     void reset_slot(int slot_id);
+    bool kv_unified() const { return kv_unified_; }
+    void set_kv_evict_callback(std::function<bool()> cb) { kv_evict_idle_cb_ = std::move(cb); }
+    void ensure_slot_kv_capacity(int slot_id, int needed_tokens);
+    size_t reclaim_slot_kv(int slot_id);
+    int slot_mapped_kv_tokens(int slot_id) const {
+        if (!kv_unified_ || slot_id < 0 || slot_id >= (int)slots_.size()) return max_seq_;
+        return slots_[slot_id].mapped_kv_tokens;
+    }
+    int kv_pool_free_tokens() const;
+    int kv_pool_capacity_tokens() const;
+    void copy_slot_mtp_h(int slot_id, int n_rows);
     void forward_slots_batch(const int* slot_ids, const int* tok_ids, const int* positions, int M,
                              int* out_next_tokens, bool compute_topk = true, bool verify = false);
     void enqueue_multi_slot_step_body(const int* slot_ids, const int* positions, int M, bool compute_topk, bool verify);
@@ -859,7 +907,8 @@ public:
     int forward_prefill_layer_major(const int* tok_ids, int pos0, int n_tokens, int chunk_size,
                                     int* out_next_token, bool compute_lm_head, float* dump_last_logits,
                                     bool compute_topk = false,
-                                    const std::function<bool()>& should_abort = nullptr);
+                                    const std::function<bool()>& should_abort = nullptr,
+                                    bool feed_mtp = false);
 
     // Commit n_commit accepted tokens (1 <= n_commit <= M_verify) onto GDN S_state, GDN conv_ring, PLE ring, and token_history_!
     // defer (XE_ASYNC_COMMIT): a commit that replays its graph is left in flight; the next sync of the replay
@@ -987,6 +1036,7 @@ public:
     Qwen4Config cfg_;
     int tp_size_ = 1;
     int max_seq_ = 32768;
+    int max_decode_batch_ = 8;
     bool use_graph_replay_ = true;
     bool peer_p2p_ = false;
     bool last_was_mtp_ = false;
@@ -1008,7 +1058,9 @@ public:
                  const std::string& ngram_path = "",
                  int max_seq = 32768,
                  int max_batch = 1024,
-                 bool kv_int8 = false);
+                 bool kv_int8 = false,
+                 bool kv_unified = false,
+                 size_t kv_pool_bytes = 0);
 
     ~Qwen4TPGroup();
     void set_use_graph_replay(bool v);
@@ -1032,18 +1084,41 @@ public:
     void init_slot_pool(int max_slots);
     void select_slot(int slot_id);
     void reset_slot(int slot_id);
+    bool kv_unified() const { return !ranks_.empty() && ranks_[0]->kv_unified(); }
+    void set_kv_evict_callback(std::function<bool()> cb) {
+        for (auto& rk : ranks_) rk->set_kv_evict_callback(cb);
+    }
+    size_t reclaim_slot_kv(int slot_id) {
+        size_t freed = 0;
+        for (auto& rk : ranks_) freed += rk->reclaim_slot_kv(slot_id);
+        return freed;
+    }
+    int slot_mapped_kv_tokens(int slot_id) const {
+        return ranks_.empty() ? max_seq_ : ranks_[0]->slot_mapped_kv_tokens(slot_id);
+    }
+    int kv_pool_free_tokens() const {
+        int m = max_seq_;
+        for (const auto& rk : ranks_) m = std::min(m, rk->kv_pool_free_tokens());
+        return m;
+    }
+    int kv_pool_capacity_tokens() const {
+        int m = max_seq_;
+        for (const auto& rk : ranks_) m = std::min(m, rk->kv_pool_capacity_tokens());
+        return m;
+    }
+    void copy_slot_mtp_h(int slot_id, int n_rows) { ranks_[0]->copy_slot_mtp_h(slot_id, n_rows); }
     void forward_slots_batch(const int* slot_ids, const int* tok_ids, const int* positions, int M,
-                             int* out_next_tokens, bool compute_topk = true);
+                             int* out_next_tokens, bool compute_topk = true, bool verify = false);
     void forward_batch(const int* tok_ids, const int* positions, int M,
                        int* out_next_tokens, bool compute_lm_head = true,
                        float* dump_last_logits = nullptr, bool is_verify = false,
                        bool compute_topk = true);
     bool can_layer_major_prefill() const { return false; }
     int forward_prefill_layer_major(const int*, int, int, int, int*, bool, float*, bool = false,
-                                    const std::function<bool()>& = nullptr) { return 0; }
+                                    const std::function<bool()>& = nullptr, bool = false) { return 0; }
     // defer: every rank whose commit replays its graph leaves it in flight. Rank 0's completes under the
     // drafter's next queue sync; each rank waits for its own before its host stage is rewritten (next forward).
-    void commit_verify(const int* tok_ids, int pos0, int n_commit, bool defer = false);
+    void commit_verify(const int* tok_ids, int pos0, int n_commit, bool defer = false, int verify_row = 0);
     void drain_deferred() { for (auto& rk : ranks_) rk->drain_deferred(); }
     void mtp_forward(const int* tok_ids, const int* positions, int M,
                      bool from_target_h, int* out_next_token,
@@ -1069,6 +1144,7 @@ public:
     int pp_size_ = 1;
     int tp_size_ = 1;
     int max_seq_ = 32768;
+    int max_decode_batch_ = 8;
     bool use_graph_replay_ = false;                     // stages run the immediate (non-recorded) step body
     bool peer_p2p_ = false;
     bool last_was_mtp_ = false;
@@ -1089,7 +1165,8 @@ public:
     // `moe_cache` applies to every stage (its slot sizing and host budget are divided per stage).
     Qwen4PPGroup(const std::vector<int>& device_indices, bool force_spirv, const std::string& kernel_dir,
                  const std::string& model_dir, const std::string& ngram_path, int max_seq, int max_batch, bool kv_int8,
-                 const std::vector<int>& split, const MoeCacheOptions& moe_cache);
+                 const std::vector<int>& split, const MoeCacheOptions& moe_cache,
+                 bool kv_unified = false, size_t kv_pool_bytes = 0);
     ~Qwen4PPGroup();
 
     // Hop timing: copies M rows of hc state stage 0 -> 1 `iters` times, each followed by a sync; microseconds.
@@ -1115,17 +1192,40 @@ public:
     void init_slot_pool(int max_slots);
     void select_slot(int slot_id);
     void reset_slot(int slot_id);
+    bool kv_unified() const { return !ranks_.empty() && ranks_[0]->kv_unified(); }
+    void set_kv_evict_callback(std::function<bool()> cb) {
+        for (auto& rk : ranks_) rk->set_kv_evict_callback(cb);
+    }
+    size_t reclaim_slot_kv(int slot_id) {
+        size_t freed = 0;
+        for (auto& rk : ranks_) freed += rk->reclaim_slot_kv(slot_id);
+        return freed;
+    }
+    int slot_mapped_kv_tokens(int slot_id) const {
+        return ranks_.empty() ? max_seq_ : ranks_[0]->slot_mapped_kv_tokens(slot_id);
+    }
+    int kv_pool_free_tokens() const {
+        int m = max_seq_;
+        for (const auto& rk : ranks_) m = std::min(m, rk->kv_pool_free_tokens());
+        return m;
+    }
+    int kv_pool_capacity_tokens() const {
+        int m = max_seq_;
+        for (const auto& rk : ranks_) m = std::min(m, rk->kv_pool_capacity_tokens());
+        return m;
+    }
+    void copy_slot_mtp_h(int, int) {}
     void forward_slots_batch(const int* slot_ids, const int* tok_ids, const int* positions, int M,
-                             int* out_next_tokens, bool compute_topk = true);
+                             int* out_next_tokens, bool compute_topk = true, bool verify = false);
     void forward_batch(const int* tok_ids, const int* positions, int M, int* out_next_tokens,
                        bool compute_lm_head = true, float* dump_last_logits = nullptr, bool is_verify = false,
                        bool compute_topk = true);
     bool can_layer_major_prefill() const { return false; }
     int forward_prefill_layer_major(const int*, int, int, int, int*, bool, float*, bool = false,
-                                    const std::function<bool()>& = nullptr) { return 0; }
+                                    const std::function<bool()>& = nullptr, bool = false) { return 0; }
     // Speculative decoding (MTP / DFlash) needs the embedding on the first stage and the pre-mixer residual on the last:
     // not available across a pipeline. The stage engines load without the MTP layer, so cfg_.has_mtp is false.
-    void commit_verify(const int*, int, int, bool = false) {
+    void commit_verify(const int*, int, int, bool = false, int = 0) {
         throw std::runtime_error("Fail-closed: speculative verify/commit is not supported with --pp");
     }
     void drain_deferred() {}

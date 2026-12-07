@@ -82,6 +82,38 @@ public:
     bool               zex_import_probed_   = false;
     std::vector<std::pair<void*, size_t>> imported_host_allocs_;
 
+    // Hardware-MMU Unified Paged KV pool (Level-Zero virtual memory, 2 MiB chunks, strict 1-to-1 ownership).
+    // Each VirtualRange owns a fixed GPU virtual address [va_base, va_base + reserved_bytes) so recorded
+    // replay command lists never need re-recording when physical pages are mapped or reclaimed on idle slots.
+    struct VmemRange {
+        void* va_base = nullptr;
+        size_t reserved_bytes = 0;
+        size_t mapped_chunks = 0;
+        std::vector<int> chunk_ids; // -1 when unmapped, else index into vmem_phys_
+    };
+    bool vmem_ready_ = false;
+    size_t vmem_chunk_bytes_ = 0;
+    size_t vmem_max_chunks_ = 0;
+    std::vector<ze_physical_mem_handle_t> vmem_phys_;
+    std::vector<int> vmem_free_chunks_;
+    std::vector<VmemRange> vmem_ranges_;
+
+    bool vmem_init(size_t pool_bytes);
+    int vmem_reserve(size_t bytes, void** out_va);
+    size_t vmem_needed_chunks(int range_id, size_t byte_end) const;
+    size_t vmem_available_chunks() const {
+        if (!vmem_ready_) return 0;
+        size_t unalloc = (vmem_phys_.size() < vmem_max_chunks_) ? (vmem_max_chunks_ - vmem_phys_.size()) : 0;
+        return unalloc + vmem_free_chunks_.size();
+    }
+    size_t vmem_used_chunks() const {
+        return vmem_phys_.size() >= vmem_free_chunks_.size() ? (vmem_phys_.size() - vmem_free_chunks_.size()) : 0;
+    }
+    size_t vmem_max_chunks() const { return vmem_max_chunks_; }
+    size_t vmem_chunk_bytes() const { return vmem_chunk_bytes_; }
+    bool vmem_ensure_mapped(int range_id, size_t byte_end);
+    size_t vmem_unmap_all(int range_id);
+
     // Zero-skew GPU kernel timestamp profiler (enabled via XE_SERVE_TS_PROFILE=1)
     bool ts_enabled_ = false;
     bool ts_recording_ = false;

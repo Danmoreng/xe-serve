@@ -1363,6 +1363,71 @@ static void test_dflash_long_tier2_ingest() {
     }
 }
 
+static void test_cow_dedup_and_miss_inspector() {
+    // 1. COW block deduplication across ladder rungs (8K -> 16K -> 32K) shares 100% of prefix blocks!
+    constexpr size_t kHostRam = 64ULL << 30;
+    Q4PrefixCache cache(true, 64, kHostRam); // 64 MiB budget
+    constexpr size_t kBlkBytes = 65536;      // synthetic 64 KiB per 1024-token block (4 MiB @ 32K)
+    auto make_cow_entry = [&](int len, int tok_bias = 0) {
+        auto e = std::make_shared<Q4PrefixEntry>();
+        e->tokens.resize(len);
+        for (int i = 0; i < len; ++i) e->tokens[i] = 1000 + i + (i >= 4096 ? tok_bias : 0);
+        e->ranks.resize(1);
+        e->ranks[0].len = len;
+        e->ranks[0].k_cache.resize(1);
+        e->ranks[0].v_cache.resize(1);
+        std::vector<uint8_t> raw((size_t)(len / xe2::Q4CowBuf::kBlockTokens) * kBlkBytes, 0x5A);
+        e->ranks[0].k_cache[0].assign_flat(raw.data(), raw.size(), kBlkBytes);
+        e->ranks[0].v_cache[0].assign_flat(raw.data(), raw.size(), kBlkBytes);
+        return e;
+    };
+
+    auto e8  = make_cow_entry(8192);
+    auto e16 = make_cow_entry(16384);
+    auto e32 = make_cow_entry(32768);
+    CHECK(cache.put(e8));
+    const size_t bytes_after_8 = cache.cur_bytes();
+    CHECK(cache.put(e16));
+    CHECK(cache.put(e32));
+    // All 8 blocks of e8 and 16 blocks of e16 must share pointers with e32!
+    CHECK(e32->ranks[0].k_cache[0].blocks[0].get() == e8->ranks[0].k_cache[0].blocks[0].get());
+    CHECK(e32->ranks[0].k_cache[0].blocks[7].get() == e8->ranks[0].k_cache[0].blocks[7].get());
+    CHECK(e32->ranks[0].k_cache[0].blocks[15].get() == e16->ranks[0].k_cache[0].blocks[15].get());
+    // Exact COW accounting: only 32 unique K+V blocks + non-COW metadata (tokens) of e8+e16+e32!
+    const size_t expected_dedup = (size_t)32 * kBlkBytes * 2 + e8->non_cow_bytes() + e16->non_cow_bytes() + e32->non_cow_bytes();
+    const size_t naive_sum = e8->total_bytes + e16->total_bytes + e32->total_bytes;
+    CHECK(cache.cur_bytes() == expected_dedup);
+    CHECK(cache.cur_bytes() < naive_sum * 2 / 3);
+    CHECK(bytes_after_8 > 0 && cache.cur_bytes() >= e32->total_bytes);
+
+    // Diverging branch at token 4096 shares blocks [0..3] and keeps blocks [4..7] distinct!
+    auto e8_branch = make_cow_entry(8192, /*tok_bias=*/999);
+    CHECK(cache.put(e8_branch));
+    CHECK(e8_branch->ranks[0].k_cache[0].blocks[3].get() == e8->ranks[0].k_cache[0].blocks[3].get());
+    CHECK(e8_branch->ranks[0].k_cache[0].blocks[4].get() != e8->ranks[0].k_cache[0].blocks[4].get());
+
+    // 2. Cache-Miss Inspector: exact first diverging token index and reason!
+    int miss_pos = -1;
+    std::string miss_reason;
+    std::vector<int> q = e8->tokens;
+    q.push_back(777);
+    // Asking for MTP when only non-MTP entry is stored -> mode_mismatch_mtp at exact entry len!
+    cache.diagnose_miss(q, /*need_mtp=*/true, /*need_dflash=*/false, 0, {}, miss_pos, miss_reason);
+    CHECK(miss_pos == 8192 && miss_reason == "mode_mismatch_mtp");
+
+    // Mutate token 123 -> token_mismatch at exact pos 123!
+    std::vector<int> q2 = e8->tokens;
+    q2[123] = -999;
+    cache.diagnose_miss(q2, false, false, 0, {}, miss_pos, miss_reason);
+    CHECK(miss_pos == 123 && miss_reason == "token_mismatch");
+
+    // Empty cache -> empty at pos 0!
+    cache.clear();
+    CHECK(cache.cur_bytes() == 0);
+    cache.diagnose_miss(q2, false, false, 0, {}, miss_pos, miss_reason);
+    CHECK(miss_pos == 0 && miss_reason == "empty");
+}
+
 int main() {
     SECTION("INT8 tier tags: int8_g128 / int8_had128, VNNI (0,0) and unknown pairs rejected", test_tags);
     SECTION("fail-closed module validation: accept matrix + one reason per contract violation", test_validation);
@@ -1379,6 +1444,7 @@ int main() {
     SECTION("vision prefix cache keys: image identity, substitutions, and span boundaries", test_multimodal_cache);
     SECTION("vision prefix engagement: probe shapes miss, image-safe tail hits, distinct images miss", test_vision_cache_engagement);
     SECTION("DFlash-2 long (>2048) Tier-2 ingest: system, ladder, and tail rings stay bit-exact", test_dflash_long_tier2_ingest);
+    SECTION("COW Tier-2 KV block deduplication & Cache-Miss Inspector (#50)", test_cow_dedup_and_miss_inspector);
 
     std::printf("%s: %d checks passed, %d failed\n", g_fail ? "FAILED" : "ALL PASSED", g_pass, g_fail);
     return g_fail ? 1 : 0;

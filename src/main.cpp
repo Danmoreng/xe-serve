@@ -216,6 +216,73 @@ static bool prefill_aborted(const SessionIO& io, int pos, int n_prompt,
     return true;
 }
 
+// Zero-copy Tier-1 live-slot prefix state for single-slot engines (Gemma-4 & Qwen3 Hybrid).
+// Strict extension invariant: only reused when `tokens` is a strict prefix of the incoming prompt
+// (tokens.size() < prompt.size() and equal on [0..tokens.size())), so both full-attention KV and
+// sliding-window / GDN recurrent state are 100% bit-exact at position `tokens.size()`.
+struct SimpleLivePrefixState {
+    std::vector<int> tokens;
+    bool has_dflash = false;
+
+    int match_strict(const std::vector<int>& prompt, bool need_dflash, int& miss_pos, std::string& miss_reason) const {
+        if (tokens.empty()) {
+            miss_pos = 0;
+            miss_reason = "empty";
+            return 0;
+        }
+        if (has_dflash != need_dflash) {
+            miss_pos = 0;
+            miss_reason = "mode_mismatch_dflash";
+            return 0;
+        }
+        const size_t n_live = tokens.size();
+        const size_t lim = std::min(n_live, prompt.size());
+        size_t common = 0;
+        while (common < lim && tokens[common] == prompt[common]) ++common;
+        if (common == n_live && n_live < prompt.size()) {
+            miss_pos = -1;
+            miss_reason.clear();
+            return (int)n_live;
+        }
+        miss_pos = (int)common;
+        miss_reason = "token_mismatch";
+        return 0;
+    }
+
+    // Rewind-capable match for pure-KV engines (Gemma-4): safe whenever every sliding-window ring slot
+    // in [common - window .. common - 1] is still intact (either live_len <= ring_cap_min or live_len - common <= max_rewind).
+    int match_rewind(const std::vector<int>& prompt, bool need_dflash, int max_rewind, int ring_cap_min,
+                     int& miss_pos, std::string& miss_reason) const {
+        if (tokens.empty()) {
+            miss_pos = 0;
+            miss_reason = "empty";
+            return 0;
+        }
+        if (has_dflash != need_dflash) {
+            miss_pos = 0;
+            miss_reason = "mode_mismatch_dflash";
+            return 0;
+        }
+        const int n_live = (int)tokens.size();
+        const int lim = std::min(n_live, std::max(0, (int)prompt.size() - 1));
+        int common = 0;
+        while (common < lim && tokens[(size_t)common] == prompt[(size_t)common]) ++common;
+        if (common > 0 && (n_live <= ring_cap_min || (n_live - common) <= max_rewind)) {
+            miss_pos = -1;
+            miss_reason.clear();
+            return common;
+        }
+        miss_pos = common;
+        miss_reason = "token_mismatch";
+        return 0;
+    }
+
+    void clear() {
+        tokens.clear();
+        has_dflash = false;
+    }
+};
+
 static int run_gemma4_session(xe2::Gemma4Engine& engine,
                               const std::vector<int>& prompt,
                               int prefill_chunk,
@@ -225,7 +292,8 @@ static int run_gemma4_session(xe2::Gemma4Engine& engine,
                               const std::set<int>& eos_ids,
                               const xe2::SamplingParams& sp,
                               const std::string& dump_logits_path,
-                              const SessionIO& io = {}) {
+                              const SessionIO& io = {},
+                              SimpleLivePrefixState* live = nullptr) {
     auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
     const int vocab_size = engine.cfg_.vocab_size;
     if (io.structured || sp.reports_logprobs()) suffix_k = 0;
@@ -238,13 +306,30 @@ static int run_gemma4_session(xe2::Gemma4Engine& engine,
         logits_host.resize((size_t)std::max(1, suffix_k + 1) * vocab_size);
     }
 
-    int pos = 0;
+    int cached_tokens = 0;
+    int miss_pos = -1;
+    std::string miss_reason;
+    if (live) {
+        const int eng_ring = xe2::gemma4_sliding_ring_cap(engine.cfg_.sliding_window, engine.max_batch_);
+        const int eng_slack = std::max(0, eng_ring - engine.cfg_.sliding_window);
+        cached_tokens = live->match_rewind(prompt, /*need_dflash=*/false, eng_slack, eng_ring, miss_pos, miss_reason);
+        if (cached_tokens > 0) {
+            live->tokens.resize((size_t)cached_tokens);
+        } else {
+            live->clear();
+            live->has_dflash = false;
+        }
+    }
+    int pos = cached_tokens;
     int first_tok = 0;
     int n_prompt = (int)prompt.size();
     std::vector<int> positions_buf(std::max(prefill_chunk, 16));
     std::vector<int> prefill_out_toks(std::max(prefill_chunk, 16));
     while (pos < n_prompt) {
-        if (prefill_aborted(io, pos, n_prompt, t_pre0)) return 0;
+        if (prefill_aborted(io, pos, n_prompt, t_pre0, cached_tokens)) {
+            if (live) live->clear();
+            return 0;
+        }
         int chunk = std::min(prefill_chunk, n_prompt - pos);
         bool is_last = (pos + chunk == n_prompt);
         for (int i = 0; i < chunk; ++i) positions_buf[i] = pos + i;
@@ -254,6 +339,7 @@ static int run_gemma4_session(xe2::Gemma4Engine& engine,
                              is_last,
                              need_logits ? logits_host.data() : nullptr,
                              false);
+        if (live) live->tokens.insert(live->tokens.end(), prompt.begin() + pos, prompt.begin() + pos + chunk);
         if (is_last) {
             first_tok = do_sample ? xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids)
                                   : prefill_out_toks[chunk - 1];
@@ -368,6 +454,10 @@ static int run_gemma4_session(xe2::Gemma4Engine& engine,
                 drafter.ingest(&bonus, 1);
                 emit_token_if_cb(io, bonus, hit_eos, is_eos(bonus), stop_on_eos);
             }
+            if (live) {
+                live->tokens.push_back(cur_tok);
+                for (int i = 0; i < n_acc; ++i) live->tokens.push_back(tree.tokens[1 + i]);
+            }
             pos += 1 + n_acc;
             cur_tok = bonus;
         } else {
@@ -375,6 +465,7 @@ static int run_gemma4_session(xe2::Gemma4Engine& engine,
             bool gpu_tk = sp.uses_gpu_topk() && !io.structured;
             engine.forward_batch(&cur_tok, &pos, 1, &next_tok, true,
                                  (do_sample && !gpu_tk) ? logits_host.data() : nullptr, false);
+            if (live) live->tokens.push_back(cur_tok);
             if (gpu_tk) {
                 float tk_v[64];
                 int   tk_i[64];
@@ -396,7 +487,12 @@ static int run_gemma4_session(xe2::Gemma4Engine& engine,
     int gen_after_first = (int)gen.size() - 1;
     double tok_s = (gen_after_first > 0 && dec_ms > 0.0) ? (gen_after_first * 1000.0 / dec_ms) : 0.0;
 
-    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, total_drafted, total_accepted);
+    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, total_drafted, total_accepted, cached_tokens);
+    if (io.stats && live) {
+        io.stats->prefix_result = (cached_tokens > 0) ? PrefixCacheResult::Live : PrefixCacheResult::Miss;
+        io.stats->cache_miss_pos = miss_pos;
+        io.stats->cache_miss_reason = miss_reason;
+    }
     if (!io.quiet) {
         std::printf("\n[decode] %d tokens (%d steps) in %.2f ms -> %.2f tok/s",
                     gen_after_first, decode_steps, dec_ms, tok_s);
@@ -433,7 +529,8 @@ static int run_gemma4_dflash_session(xe2::Gemma4Engine& engine,
                                      bool stop_on_eos,
                                      const std::set<int>& eos_ids,
                                      const xe2::SamplingParams& sp,
-                                     const SessionIO& io = {}) {
+                                     const SessionIO& io = {},
+                                     SimpleLivePrefixState* live = nullptr) {
     auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
     const int vocab_size = engine.cfg_.vocab_size;
     const bool do_sample = sp.needs_cpu_selection();
@@ -445,13 +542,34 @@ static int run_gemma4_dflash_session(xe2::Gemma4Engine& engine,
     else if (do_sample) logits_host.resize((size_t)vocab_size);
 
     auto t_pre0 = std::chrono::steady_clock::now();
-    int pos = 0;
+    int cached_tokens = 0;
+    int miss_pos = -1;
+    std::string miss_reason;
+    if (live) {
+        const int eng_ring = xe2::gemma4_sliding_ring_cap(engine.cfg_.sliding_window, engine.max_batch_);
+        const int eng_slack = std::max(0, eng_ring - engine.cfg_.sliding_window);
+        const int df_ring = std::min(engine.max_seq_, df.cfg().sliding_window + 256);
+        const int df_slack = std::max(0, df_ring - df.cfg().sliding_window);
+        cached_tokens = live->match_rewind(prompt, /*need_dflash=*/true,
+                                           std::min(eng_slack, df_slack), std::min(eng_ring, df_ring),
+                                           miss_pos, miss_reason);
+        if (cached_tokens > 0) {
+            live->tokens.resize((size_t)cached_tokens);
+        } else {
+            live->clear();
+            live->has_dflash = true;
+        }
+    }
+    int pos = cached_tokens;
     int first_tok = 0;
     const int n_prompt = (int)prompt.size();
     std::vector<int> positions_buf(std::max(prefill_chunk, 16));
     std::vector<int> prefill_out_toks(std::max(prefill_chunk, 16));
     while (pos < n_prompt) {
-        if (prefill_aborted(io, pos, n_prompt, t_pre0)) return 0;
+        if (prefill_aborted(io, pos, n_prompt, t_pre0, cached_tokens)) {
+            if (live) live->clear();
+            return 0;
+        }
         const int chunk = std::min(prefill_chunk, n_prompt - pos);
         const bool is_last = (pos + chunk == n_prompt);
         for (int i = 0; i < chunk; ++i) positions_buf[i] = pos + i;
@@ -459,6 +577,7 @@ static int run_gemma4_dflash_session(xe2::Gemma4Engine& engine,
                              is_last ? prefill_out_toks.data() : nullptr, is_last,
                              (is_last && do_sample) ? logits_host.data() : nullptr, false);
         df.ingest_context(pos, chunk, 0);
+        if (live) live->tokens.insert(live->tokens.end(), prompt.begin() + pos, prompt.begin() + pos + chunk);
         if (is_last) {
             first_tok = do_sample ? xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, nullptr, eos_ids)
                                   : prefill_out_toks[chunk - 1];
@@ -572,6 +691,10 @@ static int run_gemma4_dflash_session(xe2::Gemma4Engine& engine,
         auto ti = now();
         df.ingest_context(pos, 1 + n_acc, 0);
         ingest_ms += ms_since(ti);
+        if (live) {
+            live->tokens.push_back(cur_tok);
+            for (int i = 0; i < n_acc; ++i) live->tokens.push_back(drafts[i]);
+        }
         for (int i = 0; i < n_acc && !hit_eos && (int)gen.size() < max_tokens; ++i) {
             gen.push_back(drafts[i]);
             emit_token_if_cb(io, drafts[i], hit_eos, is_eos(drafts[i]), stop_on_eos);
@@ -586,7 +709,12 @@ static int run_gemma4_dflash_session(xe2::Gemma4Engine& engine,
     const double dec_ms = ms_since(t_dec0);
     const int gen_after_first = (int)gen.size() - 1;
     const double tok_s = (gen_after_first > 0 && dec_ms > 0.0) ? (gen_after_first * 1000.0 / dec_ms) : 0.0;
-    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, total_drafted, total_accepted);
+    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, total_drafted, total_accepted, cached_tokens);
+    if (io.stats && live) {
+        io.stats->prefix_result = (cached_tokens > 0) ? PrefixCacheResult::Live : PrefixCacheResult::Miss;
+        io.stats->cache_miss_pos = miss_pos;
+        io.stats->cache_miss_reason = miss_reason;
+    }
     if (!io.quiet) {
         std::printf("\n[decode] %d tokens (%d steps) in %.2f ms -> %.2f tok/s", gen_after_first, steps, dec_ms, tok_s);
         std::printf(" [dflash-g4-K%d: drafted=%d accepted=%d accept_rate=%.1f%% tau=%.2f tok/step | draft=%.2fms verify=%.2fms ingest=%.2fms per step]\n",
@@ -810,8 +938,21 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
                                     const std::set<int>& eos_ids,
                                     const xe2::SamplingParams& sp,
                                     const std::string& dump_logits_path,
-                                    const SessionIO& io = {}) {
-    engine.reset_state();
+                                    const SessionIO& io = {},
+                                    SimpleLivePrefixState* live = nullptr) {
+    int cached_tokens = 0;
+    int miss_pos = -1;
+    std::string miss_reason;
+    if (live) {
+        cached_tokens = live->match_strict(prompt, /*need_dflash=*/false, miss_pos, miss_reason);
+        if (cached_tokens == 0) {
+            engine.reset_state();
+            live->clear();
+            live->has_dflash = false;
+        }
+    } else {
+        engine.reset_state();
+    }
     auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
     const int vocab_size = engine.cfg_.vocab_size;
     if (io.structured || sp.reports_logprobs()) suffix_k = 0;
@@ -824,13 +965,16 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
         logits_host.resize((size_t)std::max(1, suffix_k + 1) * vocab_size);
     }
 
-    int pos = 0;
+    int pos = cached_tokens;
     int first_tok = 0;
     int n_prompt = (int)prompt.size();
     std::vector<int> positions_buf(std::max(prefill_chunk, 16));
     std::vector<int> prefill_out_toks(std::max(prefill_chunk, 16));
     while (pos < n_prompt) {
-        if (prefill_aborted(io, pos, n_prompt, t_pre0)) return 0;
+        if (prefill_aborted(io, pos, n_prompt, t_pre0, cached_tokens)) {
+            if (live) live->clear();
+            return 0;
+        }
         int chunk = std::min(prefill_chunk, n_prompt - pos);
         bool is_last = (pos + chunk == n_prompt);
         for (int i = 0; i < chunk; ++i) positions_buf[i] = pos + i;
@@ -840,6 +984,7 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
                              is_last,
                              need_logits ? logits_host.data() : nullptr,
                              false);
+        if (live) live->tokens.insert(live->tokens.end(), prompt.begin() + pos, prompt.begin() + pos + chunk);
         if (is_last) {
             first_tok = do_sample ? xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids)
                                   : prefill_out_toks[chunk - 1];
@@ -956,6 +1101,10 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
                 drafter.ingest(&bonus, 1);
                 emit_token_if_cb(io, bonus, hit_eos, is_eos(bonus), stop_on_eos);
             }
+            if (live) {
+                live->tokens.push_back(cur_tok);
+                for (int i = 0; i < n_acc; ++i) live->tokens.push_back(tree.tokens[1 + i]);
+            }
             pos += 1 + n_acc;
             cur_tok = bonus;
         } else {
@@ -963,6 +1112,7 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
             bool gpu_tk = sp.uses_gpu_topk() && !io.structured;
             engine.forward_batch(&cur_tok, &pos, 1, &next_tok, true,
                                  (do_sample && !gpu_tk) ? logits_host.data() : nullptr, false);
+            if (live) live->tokens.push_back(cur_tok);
             if (gpu_tk) {
                 float tk_v[64];
                 int   tk_i[64];
@@ -984,7 +1134,12 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
     int gen_after_first = (int)gen.size() - 1;
     double tok_s = (gen_after_first > 0 && dec_ms > 0.0) ? (gen_after_first * 1000.0 / dec_ms) : 0.0;
 
-    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, total_drafted, total_accepted);
+    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, total_drafted, total_accepted, cached_tokens);
+    if (io.stats && live) {
+        io.stats->prefix_result = (cached_tokens > 0) ? PrefixCacheResult::Live : PrefixCacheResult::Miss;
+        io.stats->cache_miss_pos = miss_pos;
+        io.stats->cache_miss_reason = miss_reason;
+    }
     if (!io.quiet) {
         std::printf("\n[decode] %d tokens (%d steps) in %.2f ms -> %.2f tok/s",
                     gen_after_first, decode_steps, dec_ms, tok_s);
@@ -1015,9 +1170,23 @@ static int run_qwen3_dflash2_session(xe2::Qwen3HybridEngine& engine,
                                      const std::set<int>& eos_ids,
                                      const xe2::SamplingParams& sp,
                                      const std::string& dump_logits_path,
-                                     const SessionIO& io = {}) {
-    engine.reset_state();
-    dflash2.reset_state();
+                                     const SessionIO& io = {},
+                                     SimpleLivePrefixState* live = nullptr) {
+    int cached_tokens = 0;
+    int miss_pos = -1;
+    std::string miss_reason;
+    if (live) {
+        cached_tokens = live->match_strict(prompt, /*need_dflash=*/true, miss_pos, miss_reason);
+        if (cached_tokens == 0) {
+            engine.reset_state();
+            dflash2.reset_state();
+            live->clear();
+            live->has_dflash = true;
+        }
+    } else {
+        engine.reset_state();
+        dflash2.reset_state();
+    }
     auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
     const int vocab_size = engine.cfg_.vocab_size;
     const bool do_sample = sp.needs_cpu_selection();
@@ -1033,14 +1202,17 @@ static int run_qwen3_dflash2_session(xe2::Qwen3HybridEngine& engine,
     std::vector<float> tk_val(8ULL * 64);
     std::vector<int>   tk_idx(8ULL * 64);
 
-    int pos = 0;
+    int pos = cached_tokens;
     int first_tok = 0;
     int n_prompt = (int)prompt.size();
     int ingest_start = std::max(0, n_prompt - dflash2.cfg_.sliding_window);
     std::vector<int> positions_buf(std::max(prefill_chunk, 16));
 
     while (pos < n_prompt) {
-        if (prefill_aborted(io, pos, n_prompt, t_pre0)) return 0;
+        if (prefill_aborted(io, pos, n_prompt, t_pre0, cached_tokens)) {
+            if (live) live->clear();
+            return 0;
+        }
         int chunk = std::min(prefill_chunk, n_prompt - pos);
         bool is_last = (pos + chunk == n_prompt);
         for (int i = 0; i < chunk; ++i) positions_buf[i] = pos + i;
@@ -1050,9 +1222,10 @@ static int run_qwen3_dflash2_session(xe2::Qwen3HybridEngine& engine,
                              is_last ? out_toks.data() : nullptr, is_last,
                              need_full_logits ? logits_host.data() : nullptr,
                              false);
-        if (pos + chunk > ingest_start) {
+        if (cached_tokens > 0 || pos + chunk > ingest_start) {
             dflash2.ingest_context(pos, chunk);
         }
+        if (live) live->tokens.insert(live->tokens.end(), prompt.begin() + pos, prompt.begin() + pos + chunk);
         if (is_last) {
             if (!do_sample) {
                 first_tok = out_toks[chunk - 1];
@@ -1123,6 +1296,10 @@ static int run_qwen3_dflash2_session(xe2::Qwen3HybridEngine& engine,
                 }
             }
             decode_steps += 1;
+            if (live) {
+                live->tokens.push_back(cur_tok);
+                live->has_dflash = false; // k <= 0 serial step did not ingest into dflash2
+            }
             pos += 1;
             gen.push_back(next_tok);
             cur_tok = next_tok;
@@ -1214,6 +1391,10 @@ static int run_qwen3_dflash2_session(xe2::Qwen3HybridEngine& engine,
         dflash2.ingest_context(pos, n_commit);
         auto tc1 = std::chrono::steady_clock::now();
         commit_ms += std::chrono::duration<double, std::milli>(tc1 - tc0).count();
+        if (live) {
+            live->tokens.push_back(cur_tok);
+            for (int i = 0; i < n_acc; ++i) live->tokens.push_back(draft_toks[i]);
+        }
 
         for (int i = 0; i < n_acc && (int)gen.size() < max_tokens; ++i) {
             gen.push_back(draft_toks[i]);
@@ -1233,7 +1414,12 @@ static int run_qwen3_dflash2_session(xe2::Qwen3HybridEngine& engine,
     int gen_after_first = (int)gen.size() - 1;
     double tok_s = (gen_after_first > 0 && dec_ms > 0.0) ? (gen_after_first * 1000.0 / dec_ms) : 0.0;
 
-    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, total_drafted, total_accepted);
+    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, total_drafted, total_accepted, cached_tokens);
+    if (io.stats && live) {
+        io.stats->prefix_result = (cached_tokens > 0) ? PrefixCacheResult::Live : PrefixCacheResult::Miss;
+        io.stats->cache_miss_pos = miss_pos;
+        io.stats->cache_miss_reason = miss_reason;
+    }
     if (!io.quiet) {
         std::printf("\n[decode] %d tokens (%d steps) in %.2f ms -> %.2f tok/s",
                     gen_after_first, decode_steps, dec_ms, tok_s);
@@ -1836,6 +2022,8 @@ public:
         int prefill_pos = 0;
         int cached_tokens = 0;
         PrefixCacheResult prefix_result = PrefixCacheResult::Disabled;
+        int cache_miss_pos = -1;
+        std::string cache_miss_reason;
         int cur_pos = 0;
         int cur_tok = 0;
         int completion_tokens = 0;
@@ -1851,6 +2039,7 @@ public:
         std::vector<int> mtp_last_toks;
         std::vector<int> mtp_last_pos;
         std::string finish_reason = "stop";
+        std::chrono::steady_clock::time_point t_enqueued;
         std::chrono::steady_clock::time_point t_start;
         std::chrono::steady_clock::time_point t_dec0;
         double prefill_ms = 0.0;
@@ -1954,6 +2143,7 @@ public:
 
     GenerateStats submit(const GenerateRequest& req, TokenCallback cb) {
         auto job = std::make_shared<Job>(req, std::move(cb));
+        job->t_enqueued = std::chrono::steady_clock::now();
         {
             std::lock_guard<std::mutex> lk(mu_);
             pending_.push_back(job);
@@ -2028,6 +2218,7 @@ private:
             } else if (j->mtp_ready && !j->mtp_last_toks.empty() && slot_live_[(size_t)j->slot_id].valid) {
                 try {
                     engine_.select_slot(j->slot_id);
+                    engine_.copy_slot_mtp_h(j->slot_id, (int)j->mtp_last_toks.size());
                     engine_.mtp_forward(j->mtp_last_toks.data(), j->mtp_last_pos.data(),
                                         (int)j->mtp_last_toks.size(), true, nullptr, false, false);
                 } catch (...) {
@@ -2040,6 +2231,8 @@ private:
         st.cached_tokens = j->cached_tokens;
         st.prefill_tokens = j->prefill_pos - j->cached_tokens;
         st.prefix_result = j->prefix_result;
+        st.cache_miss_pos = j->cache_miss_pos;
+        st.cache_miss_reason = j->cache_miss_reason;
         st.completion_tokens = j->completion_tokens;
         st.prefill_ms = j->prefilling
                         ? std::chrono::duration<double, std::milli>(now - j->t_start).count()
@@ -2229,10 +2422,246 @@ private:
         return true;
     }
 
+    // Batched multi-slot native MTP (C = 1..4, TP=1 & TP=2): drafts K per MTP-ready slot
+    // (C=2 -> K=3 [4+4=8 rows], C=3..4 -> K=1 [6..8 rows]), verifies all slots in ONE
+    // forward_slots_batch(..., verify=true) call, and commits accepted spans bit-exactly!
+    bool run_mtp_round(std::vector<std::shared_ptr<Job>>& active, const std::vector<size_t>& indices,
+                       std::vector<int>& free_slots) {
+        if constexpr (std::is_same_v<EngineT, xe2::Qwen4PPGroup>) {
+            (void)active; (void)indices; (void)free_slots;
+            return false;
+        } else {
+        if (mtp_k_ <= 0 || !engine_.cfg_.has_mtp) return false;
+        const int slots = (int)indices.size();
+        if (slots < 1 || slots > 4) return false;
+        int mtp_slots = 0, primed_slots = 0;
+        for (size_t idx : indices) {
+            if (active[idx]->mtp_ready) {
+                ++mtp_slots;
+                if (active[idx]->mtp_primed) ++primed_slots;
+            }
+        }
+        if (mtp_slots == 0) return false;
+
+        constexpr int max_rows = 8;
+        struct Draft {
+            int row = 0;
+            int k = 0;
+            bool sample_draft = false;
+            std::array<std::vector<int>, max_rows - 1> q_ids;
+            std::array<std::vector<float>, max_rows - 1> q_probs;
+        };
+        std::array<Draft, 4> drafts;
+        std::array<int, max_rows> slot_ids{}, tokens{}, positions{}, next{};
+        std::array<int, max_rows * 64> topk_ids{};
+        std::array<float, max_rows * 64> topk_vals{};
+        const int vocab = engine_.cfg_.vocab_size;
+        std::vector<float> draft_full_logits;
+        const int cap = (primed_slots > 0) ? ((engine_.max_decode_batch_ - slots) / primed_slots) : 0;
+        int rows = 0;
+        bool need_topk = false, need_full_vocab = false;
+
+        for (int i = 0; i < slots; ++i) {
+            auto& j = *active[indices[i]];
+            auto& draft = drafts[i];
+            draft.row = rows;
+            tokens[rows] = j.cur_tok;
+            const bool do_sample = j.req.sampling.needs_cpu_selection();
+            if (j.mtp_ready && j.mtp_primed) {
+                const int remaining = j.req.max_tokens - j.completion_tokens;
+                const int k_want = (j.thinking_budget.must_force_close() || j.req.structured || j.req.sampling.reports_logprobs())
+                                   ? 0 : std::min({cap, mtp_k_, remaining - 1, engine_.max_seq_ - j.cur_pos - 2});
+                engine_.select_slot(j.slot_id);
+                engine_.copy_slot_mtp_h(j.slot_id, (int)j.mtp_last_toks.size());
+                if (k_want > 0) {
+                    draft.k = k_want;
+                    draft.sample_draft = do_sample && !j.req.sampling.has_penalties();
+                    int d0_g = 0;
+                    engine_.mtp_forward(j.mtp_last_toks.data(), j.mtp_last_pos.data(),
+                                        (int)j.mtp_last_toks.size(), true, &d0_g, true, draft.sample_draft);
+                    if (!draft.sample_draft) {
+                        tokens[rows + 1] = d0_g;
+                    } else if (j.full_vocab) {
+                        if ((int)draft_full_logits.size() < vocab) draft_full_logits.resize((size_t)vocab);
+                        engine_.read_all_logits(draft_full_logits.data(), 1);
+                        tokens[rows + 1] = j.sampler.sample_one(draft_full_logits.data(), vocab, j.req.sampling);
+                    } else {
+                        engine_.read_topk_logits(1, 64, topk_vals.data(), topk_ids.data());
+                        tokens[rows + 1] = j.sampler.sample_topk_with_probs(topk_vals.data(), topk_ids.data(), 64,
+                                                                            j.req.sampling, draft.q_ids[0], draft.q_probs[0]);
+                    }
+                    for (int d = 1; d < k_want; ++d) {
+                        int dp = j.cur_pos + d - 1, dt = tokens[rows + d], dg = 0;
+                        engine_.mtp_forward(&dt, &dp, 1, false, &dg, true, draft.sample_draft);
+                        if (!draft.sample_draft) {
+                            tokens[rows + 1 + d] = dg;
+                        } else if (j.full_vocab) {
+                            engine_.read_all_logits(draft_full_logits.data(), 1);
+                            tokens[rows + 1 + d] = j.sampler.sample_one(draft_full_logits.data(), vocab, j.req.sampling);
+                        } else {
+                            engine_.read_topk_logits(1, 64, topk_vals.data(), topk_ids.data());
+                            tokens[rows + 1 + d] = j.sampler.sample_topk_with_probs(topk_vals.data(), topk_ids.data(), 64,
+                                                                                    j.req.sampling, draft.q_ids[d], draft.q_probs[d]);
+                        }
+                    }
+                } else {
+                    // Keep MTP KV state synchronized even on a k=0 step.
+                    engine_.mtp_forward(j.mtp_last_toks.data(), j.mtp_last_pos.data(),
+                                        (int)j.mtp_last_toks.size(), true, nullptr, false, false);
+                }
+            }
+            for (int d = 0; d <= draft.k; ++d) {
+                slot_ids[rows + d] = j.slot_id;
+                positions[rows + d] = j.cur_pos + d;
+            }
+            rows += 1 + draft.k;
+            need_topk |= (do_sample || j.req.structured != nullptr) && !j.full_vocab;
+            need_full_vocab |= j.full_vocab;
+        }
+
+        if (slots == 1) {
+            engine_.select_slot(slot_ids[0]);
+            engine_.forward_batch(tokens.data(), positions.data(), rows, next.data(), true, nullptr, true, need_topk);
+        } else {
+            engine_.forward_slots_batch(slot_ids.data(), tokens.data(), positions.data(), rows, next.data(), need_topk, true);
+        }
+        if (need_topk) engine_.read_topk_logits(rows, 64, topk_vals.data(), topk_ids.data());
+        std::vector<float> logits;
+        if (need_full_vocab) {
+            logits.resize((size_t)rows * (size_t)vocab);
+            engine_.read_all_logits(logits.data(), rows);
+        }
+
+        const bool shared_verify = (slots > 1);
+        std::array<bool, 4> finished{};
+        std::array<std::exception_ptr, 4> errors{};
+        for (int i = 0; i < slots; ++i) {
+            auto& j = *active[indices[i]];
+            const auto& draft = drafts[i];
+            const auto& sp = j.req.sampling;
+            const bool do_sample = sp.needs_cpu_selection();
+            int accepted = 0;
+            int bonus = 0;
+            try {
+                for (; accepted < draft.k; ++accepted) {
+                    const int row = draft.row + accepted;
+                    const int candidate = tokens[row + 1];
+                    bool match = false;
+                    if (!do_sample) {
+                        bonus = next[row];
+                        match = (bonus == candidate);
+                    } else if (!draft.sample_draft) {
+                        int target = j.full_vocab
+                            ? j.sampler.sample_one(logits.data() + (size_t)row * vocab, vocab, sp)
+                            : j.sampler.sample_from_topk(topk_vals.data() + (size_t)row * 64,
+                                                         topk_ids.data() + (size_t)row * 64, 64, sp);
+                        bonus = target;
+                        match = (target == candidate);
+                    } else if (j.full_vocab) {
+                        int target = j.sampler.sample_one(logits.data() + (size_t)row * vocab, vocab, sp);
+                        bonus = target;
+                        match = (target == candidate);
+                    } else {
+                        match = j.sampler.verify_draft_token_dist_topk(
+                            topk_vals.data() + (size_t)row * 64, topk_ids.data() + (size_t)row * 64, 64,
+                            candidate, draft.q_ids[accepted].data(), draft.q_probs[accepted].data(),
+                            (int)draft.q_ids[accepted].size(), sp, bonus);
+                    }
+                    if (!match) break;
+                }
+                if (accepted == draft.k) {
+                    const int row = draft.row + accepted;
+                    if (j.thinking_budget.must_force_close()) {
+                        bonus = j.thinking_budget.forced_close_token();
+                        if (j.req.structured) j.req.structured->accept(bonus);
+                    } else if (j.req.structured) {
+                        bonus = xe2::sample_structured_target(j.sampler, logits.data() + (size_t)row * vocab,
+                                                             vocab, sp, j.req.structured.get(), eos_ids_);
+                    } else if (!do_sample) {
+                        bonus = next[row];
+                    } else if (j.full_vocab) {
+                        bonus = j.sampler.sample_one(logits.data() + (size_t)row * vocab, vocab, sp);
+                    } else {
+                        bonus = j.sampler.sample_from_topk(topk_vals.data() + (size_t)row * 64,
+                                                          topk_ids.data() + (size_t)row * 64, 64, sp);
+                    }
+                }
+            } catch (...) {
+                finished[i] = true;
+                errors[i] = std::current_exception();
+                continue;
+            }
+
+            j.thinking_budget.apply_verify(tokens.data() + draft.row + 1, accepted, bonus);
+            auto& live = slot_live_[j.slot_id];
+            const int n_commit = 1 + accepted;
+            engine_.select_slot(j.slot_id);
+            engine_.commit_verify(tokens.data() + draft.row, j.cur_pos, n_commit, /*defer=*/false, draft.row);
+            if (live.valid) live.tokens.insert(live.tokens.end(), tokens.data() + draft.row,
+                                               tokens.data() + draft.row + n_commit);
+            j.mtp_last_toks.clear();
+            j.mtp_last_pos.clear();
+            for (int d = 0; d < accepted; ++d) {
+                j.mtp_last_toks.push_back(tokens[draft.row + 1 + d]);
+                j.mtp_last_pos.push_back(j.cur_pos + d);
+            }
+            j.mtp_last_toks.push_back(bonus);
+            j.mtp_last_pos.push_back(j.cur_pos + accepted);
+            if (j.mtp_ready) j.mtp_primed = true;
+
+            j.cur_pos += n_commit;
+            j.cur_tok = bonus;
+            j.spec_drafted += draft.k;
+            j.spec_accepted += accepted;
+            j.spec_batched_steps += shared_verify ? 1 : 0;
+            for (int d = 0; d <= accepted; ++d) {
+                const int token = d < accepted ? tokens[draft.row + d + 1] : bonus;
+                j.record_generated_token();
+                const bool eos = j.req.stop_on_eos && eos_ids_.count(token) > 0;
+                const bool keep = !eos && j.enqueue_token(token);
+                const bool length = j.completion_tokens >= j.req.max_tokens ||
+                                    (d == accepted && j.cur_pos >= engine_.max_seq_);
+                if (eos || !keep || length) {
+                    if (d < accepted || (!keep && !eos)) live.invalidate();
+                    j.finish_reason = !eos && length ? "length" : "stop";
+                    finished[i] = true;
+                    break;
+                }
+            }
+        }
+        for (int i = slots - 1; i >= 0; --i) {
+            if (!finished[i]) continue;
+            finish_job(active[indices[i]], free_slots, errors[i]);
+            active.erase(active.begin() + indices[i]);
+        }
+        return true;
+        }
+    }
+
     void run_loop() {
         std::vector<int> free_slots;
         for (int s = max_slots_ - 1; s >= 0; --s) free_slots.push_back(s);
         std::vector<std::shared_ptr<Job>> active;
+        // Hardware-MMU unified KV eviction hook: evict LRU idle slot's mapped pages before rejecting growth.
+        struct EvictGuard {
+            EngineT& eng;
+            ~EvictGuard() { eng.set_kv_evict_callback({}); }
+        } evict_guard{engine_};
+        if (engine_.kv_unified()) {
+            engine_.set_kv_evict_callback([&]() -> bool {
+                int victim = -1;
+                uint64_t best_tick = UINT64_MAX;
+                for (int sid : free_slots) {
+                    if (engine_.slot_mapped_kv_tokens(sid) <= 0) continue;
+                    uint64_t tk = slot_live_[(size_t)sid].valid ? slot_live_[(size_t)sid].last_used_tick : 0;
+                    if (tk < best_tick) { best_tick = tk; victim = sid; }
+                }
+                if (victim < 0) return false;
+                size_t freed = engine_.reclaim_slot_kv(victim);
+                slot_live_[(size_t)victim].invalidate();
+                return freed > 0;
+            });
+        }
         std::vector<float> topk_vals(64 * 8);
         std::vector<int>   topk_idxs(64 * 8);
         std::vector<int>   pos_buf(std::max(prefill_chunk_, 16));
@@ -2264,9 +2693,30 @@ private:
                     }
                 }
                 while (!pending_.empty() && !free_slots.empty()) {
-                    auto job = pending_.front();
-                    pending_.pop_front();
-                    const bool want_mtp = (!job->req.structured && !job->req.sampling.reports_logprobs() && active.empty() && mtp_k_ > 0 && engine_.cfg_.has_mtp);
+                    // Priority admission: admit short prompts (<= 4096 tok) ahead of long queued prompts
+                    // unless the oldest queued request has waited > 2.0 s (anti-starvation).
+                    size_t pick_idx = 0;
+                    if (pending_.size() > 1) {
+                        const auto now_adm = std::chrono::steady_clock::now();
+                        const double head_wait_ms = std::chrono::duration<double, std::milli>(now_adm - pending_[0]->t_enqueued).count();
+                        if (head_wait_ms < 2000.0 && pending_[0]->req.prompt_ids.size() > 4096) {
+                            for (size_t pi = 1; pi < pending_.size(); ++pi) {
+                                if (pending_[pi]->req.prompt_ids.size() <= 4096) { pick_idx = pi; break; }
+                            }
+                        }
+                    }
+                    // Unified KV admission check: if slots are already active and free+reclaimable pool capacity
+                    // cannot fit this prompt, keep it queued until an active slot completes (prevents mid-run OOM).
+                    if (!active.empty() && engine_.kv_unified()) {
+                        int reclaimable = 0;
+                        for (int sid : free_slots) reclaimable += engine_.slot_mapped_kv_tokens(sid);
+                        const int need_tok = std::min((int)pending_[pick_idx]->req.prompt_ids.size() + 1024, engine_.max_seq_);
+                        if (engine_.kv_pool_free_tokens() + reclaimable < need_tok) break;
+                    }
+                    auto job = pending_[pick_idx];
+                    pending_.erase(pending_.begin() + (ptrdiff_t)pick_idx);
+                    const bool want_mtp = (!drafters_[0] && !job->req.structured && !job->req.sampling.reports_logprobs() &&
+                                           mtp_k_ > 0 && engine_.cfg_.has_mtp);
                     const auto& sampling = job->req.sampling;
                     const bool want_dflash = drafters_[0] && !job->req.structured && !sampling.reports_logprobs() &&
                         (!sampling.needs_cpu_selection() || sampling.has_penalties() || sampling.uses_gpu_topk());
@@ -2344,6 +2794,10 @@ private:
                             if (pc_on) {
                                 job->prefix_result = PrefixCacheResult::Miss;
                                 prefix_cache_->misses += 1;
+                                prefix_cache_->diagnose_miss(
+                                    job->req.prompt_ids, want_mtp, want_dflash,
+                                    xe2::q4_request_split(job->req.prompt_ids, job->req.system_prefix_tokens),
+                                    job->vision.keys, job->cache_miss_pos, job->cache_miss_reason);
                             }
                         }
                         if (auto* df = job->dflash) {
@@ -2376,9 +2830,6 @@ private:
                             return engine_.prefix_snapshot_bytes(len, job->mtp_ready) + draft_bytes <= prefix_cache_->max_bytes();
                         });
                     active.push_back(job);
-                    if (active.size() > 1) {
-                        for (auto& a : active) a->mtp_ready = false;
-                    }
                 }
             }
             try {
@@ -2394,12 +2845,30 @@ private:
             const bool run_prefill = interleave_.prefill_now(has_prefilling, has_decoding);
             if (run_prefill) interleave_.on_prefill(has_decoding);
 
+            // Priority prefill preemption: if a short prompt (<= 4096 remaining tokens) shares the
+            // GPU with a long prefill (> 16384 remaining), advance the short prompt first for < 1 s SLA.
+            size_t priority_prefill_idx = active.size();
+            if (run_prefill && active.size() > 1) {
+                bool has_long_pre = false;
+                size_t best_short = active.size();
+                int best_rem = 4097;
+                for (size_t idx = 0; idx < active.size(); ++idx) {
+                    if (!active[idx]->prefilling) continue;
+                    const int rem = (int)active[idx]->req.prompt_ids.size() - active[idx]->prefill_pos;
+                    if (rem > 16384) has_long_pre = true;
+                    if (rem > 0 && rem <= 4096 && rem < best_rem) { best_rem = rem; best_short = idx; }
+                }
+                if (has_long_pre && best_short < active.size()) priority_prefill_idx = best_short;
+            }
+
             // One pass from the cursor: the first prefilling job found takes this chunk.
             for (size_t scan = 0; run_prefill && scan < active.size(); ++scan) {
-                size_t i = (prefill_cursor + scan) % active.size();
+                size_t i = (priority_prefill_idx < active.size() && scan == 0)
+                           ? priority_prefill_idx
+                           : ((prefill_cursor + scan) % active.size());
                 auto& j = active[i];
                 if (!j->prefilling) continue;
-                prefill_cursor = (i + 1) % active.size();
+                if (priority_prefill_idx == active.size()) prefill_cursor = (i + 1) % active.size();
                 if (j->cancelled.load(std::memory_order_relaxed)) {
                     j->finish_reason = "stop";
                     finish_job(j, free_slots);
@@ -2711,6 +3180,16 @@ private:
                 continue;
             }
 
+            if (!drafters_[0] && mtp_k_ > 0 && run_mtp_round(active, dec_indices, free_slots)) continue;
+
+            // Non-MTP batched decode fallback (e.g. C=5..8): mark slots' MTP KV stale so we never read out-of-sync MTP state.
+            for (size_t idx : dec_indices) {
+                if (active[idx]->mtp_ready) {
+                    active[idx]->mtp_ready = false;
+                    slot_live_[(size_t)active[idx]->slot_id].has_mtp = false;
+                }
+            }
+
             next_toks.assign(M, 0);
             if (M == 1) {
                 // Single active user fallback (serial recorded-graph M=1 step)
@@ -2828,7 +3307,12 @@ static int run_qwen4_session(EngineT& engine,
             prefix_cache->saved_tokens += (uint64_t)snap_len;
         } else {
             engine.reset_state();
-            if (io.stats) io.stats->prefix_result = PrefixCacheResult::Miss;
+            if (io.stats) {
+                io.stats->prefix_result = PrefixCacheResult::Miss;
+                prefix_cache->diagnose_miss(prompt, use_mtp_early, false,
+                                            xe2::q4_request_split(prompt, system_prefix_tokens),
+                                            image_keys, io.stats->cache_miss_pos, io.stats->cache_miss_reason);
+            }
             prefix_cache->misses += 1;
         }
     } else {
@@ -2875,14 +3359,19 @@ static int run_qwen4_session(EngineT& engine,
     const xe2::Q4PrefillCheckpoint checkpoint((pc_on && plan.system_len == 0) ? prefix_cache : nullptr, prompt, cached_tokens, image_keys);
     while (pos < n_prompt) {
         if (prefill_aborted(io, pos, n_prompt, t_pre0, cached_tokens)) return 0;
-        if (engine.can_layer_major_prefill() && !use_mtp && !(vision && vision->context.active()) && !pc_on) {
-            const bool want_full_logits = (!dump_logits_path.empty() || (do_sample && !use_gpu_topk));
+        if (engine.can_layer_major_prefill() && !(vision && vision->context.active()) && !pc_on) {
+            const int lm_n = use_mtp ? (n_prompt - pos - 1) : (n_prompt - pos);
+            const bool lm_want_lm = !use_mtp;
+            const bool want_full_logits = lm_want_lm && (!dump_logits_path.empty() || (do_sample && !use_gpu_topk));
             int lm_out_tok = 0;
-            const int lm_done = engine.forward_prefill_layer_major(&prompt[pos], pos, n_prompt - pos, prefill_chunk,
-                                                                   &lm_out_tok, /*compute_lm_head=*/true,
-                                                                   want_full_logits ? logits_host.data() : nullptr,
-                                                                   /*compute_topk=*/use_gpu_topk,
-                                                                   io.abort_probe);
+            const int lm_done = (lm_n > 0)
+                ? engine.forward_prefill_layer_major(&prompt[pos], pos, lm_n, prefill_chunk,
+                                                     lm_want_lm ? &lm_out_tok : nullptr,
+                                                     /*compute_lm_head=*/lm_want_lm,
+                                                     want_full_logits ? logits_host.data() : nullptr,
+                                                     /*compute_topk=*/lm_want_lm && use_gpu_topk,
+                                                     io.abort_probe, /*feed_mtp=*/use_mtp)
+                : 0;
             if (lm_done > 0) pos += lm_done;
             if (prefill_aborted(io, pos, n_prompt, t_pre0, cached_tokens)) return 0;
             if (lm_done > 0) {
@@ -3781,6 +4270,9 @@ static void print_usage() {
         "           [--min-p P] [--presence-penalty P] [--frequency-penalty P] [--repetition-penalty P]\n"
         "           [--cors-origin <origin>] [--force-spirv] [--stop-on-eos] [--version]\n\n"
         "  --sse-keep-alive-interval N   Idle streaming heartbeat in seconds (default: 30, 0 disables)\n"
+        "  --kv-unified / --no-kv-unified  Qwen4 MoE: hardware-MMU 2 MiB paged unified KV pool shared across all\n"
+        "                                serving slots (Issue #25). Default ON when --max-concurrent > 1 (resident).\n"
+        "  --kv-pool-mb N                Cap unified paged KV pool size in MiB (0 = auto-size from free VRAM).\n"
         "  --decode-steps-per-prefill N  With --max-concurrent > 1: decode steps between two prefill chunks while\n"
         "                                slots are answering (1..64, default 1 = strict alternation)\n"
         "  --print-tokens               Print numeric token IDs in --prompt/--chat instead of decoded text\n"
@@ -3910,6 +4402,8 @@ static int run_main(int argc, char** original_argv) {
     bool prefix_cache_enabled = true;
     bool check_updates = true;
     int64_t prefix_cache_mb = -1; // -1 => auto (min(4096 MiB, 25% MemAvailable) when >= 8 GiB free, else 0); N => min(N MiB, 25% MemAvailable)
+    int kv_unified_flag = -1;     // -1 => auto (ON when max_concurrent > 1 without MoE cache / loop); 0 => off; 1 => on
+    int64_t kv_pool_mb = 0;       // --kv-pool-mb <MiB> (0 => auto from free VRAM)
     bool set_temp = false, set_top_p = false, set_top_k = false;
     float cli_temp = 0.0f, cli_top_p = 1.0f;
     int cli_top_k = 0;
@@ -3970,6 +4464,12 @@ static int run_main(int argc, char** original_argv) {
         else if (a == "--pp-split") pp_split_arg = next_val(a, i);
         else if (a == "--devices") devices_csv = next_val(a, i);
         else if (a == "--max-concurrent") max_concurrent = parse_int(a, next_val(a, i));
+        else if (a == "--kv-unified") kv_unified_flag = 1;
+        else if (a == "--no-kv-unified") kv_unified_flag = 0;
+        else if (a == "--kv-pool-mb") {
+            kv_pool_mb = std::max<int64_t>(0, (int64_t)parse_int(a, next_val(a, i)));
+            if (kv_pool_mb > 0 && kv_unified_flag < 0) kv_unified_flag = 1;
+        }
         else if (a == "--decode-steps-per-prefill") decode_steps_per_prefill = parse_int(a, next_val(a, i));
         else if (a == "--max-body-mb") max_body_mb = std::max(1, parse_int(a, next_val(a, i)));
         else if (a == "--sse-keep-alive-interval") {
@@ -4744,7 +5244,10 @@ static int run_main(int argc, char** original_argv) {
             throw std::runtime_error("--devices count must match --tp " + std::to_string(tp_size));
         }
         int chunk = (prefill_chunk > 0) ? prefill_chunk : ((max_seq >= 2048) ? 2048 : 1024);
-        xe2::Qwen4TPGroup tp_engine(dev_list, force_spirv, kernel_dir, model_dir, ngram_table_path, max_seq, chunk, kv_int8);
+        const bool kv_unified = (kv_unified_flag == 1) || (kv_unified_flag == -1 && max_concurrent > 1 && loop_depth <= 1);
+        const size_t kv_pool_bytes = (kv_pool_mb > 0) ? ((size_t)kv_pool_mb << 20) : 0;
+        xe2::Qwen4TPGroup tp_engine(dev_list, force_spirv, kernel_dir, model_dir, ngram_table_path, max_seq, chunk, kv_int8,
+                                    kv_unified, kv_pool_bytes);
         return serve_qwen4_group(tp_engine, chunk, "TP", tp_size);
     }
 
@@ -4765,7 +5268,10 @@ static int run_main(int argc, char** original_argv) {
         if ((int)dev_list.size() != pp_size) throw std::runtime_error("--devices count must match --pp " + std::to_string(pp_size));
         const std::vector<int> pp_split = pp_split_arg.empty() ? std::vector<int>{} : split_csv(pp_split_arg, "--pp-split");
         int chunk = (prefill_chunk > 0) ? prefill_chunk : ((max_seq >= 2048) ? 2048 : 1024);
-        xe2::Qwen4PPGroup pp_engine(dev_list, force_spirv, kernel_dir, model_dir, ngram_table_path, max_seq, chunk, kv_int8, pp_split, moe_cache);
+        const bool kv_unified = (kv_unified_flag == 1) || (kv_unified_flag == -1 && max_concurrent > 1 && !moe_cache.enabled);
+        const size_t kv_pool_bytes = (kv_pool_mb > 0) ? ((size_t)kv_pool_mb << 20) : 0;
+        xe2::Qwen4PPGroup pp_engine(dev_list, force_spirv, kernel_dir, model_dir, ngram_table_path, max_seq, chunk, kv_int8,
+                                    pp_split, moe_cache, kv_unified, kv_pool_bytes);
         return serve_qwen4_group(pp_engine, chunk, "PP", pp_size);
     }
 
@@ -4866,7 +5372,13 @@ static int run_main(int argc, char** original_argv) {
                 moe_cache.reserve_bytes += drafter_bytes + (512ULL << 20);
             }
         }
-        xe2::Qwen4Engine engine(l0, kernel_dir, model_dir, ngram_table_path, max_seq, chunk, 0, 1, nullptr, moe_cache, kv_int8);
+        const bool kv_unified = (kv_unified_flag == 1) || (kv_unified_flag == -1 && max_concurrent > 1 && !moe_cache.enabled && loop_depth <= 1);
+        const size_t kv_pool_bytes = (kv_pool_mb > 0) ? ((size_t)kv_pool_mb << 20) : 0;
+        if (kv_unified && moe_cache.enabled) {
+            moe_cache.reserve_bytes += (kv_pool_bytes > 0) ? kv_pool_bytes : (2ULL << 30);
+        }
+        xe2::Qwen4Engine engine(l0, kernel_dir, model_dir, ngram_table_path, max_seq, chunk, 0, 1, nullptr, moe_cache, kv_int8,
+                                0, -1, kv_unified, kv_pool_bytes);
         if (no_graph) engine.use_graph_replay_ = false;
         if (!loop_dir.empty() && loop_depth > 1) engine.attach_loop_adapter(kernel_dir, loop_dir, loop_depth);
         std::unique_ptr<xe2::Qwen4DFlash2Drafter> dflash;
@@ -4985,15 +5497,19 @@ static int run_main(int argc, char** original_argv) {
             if (draft_k < 1 || draft_k > 7) throw std::runtime_error("--draft-k must be in 1..7");
             xe2::Qwen3DFlash2Drafter dflash2(engine, kernel_dir, dflash2_dir, dflash2_lmhead_path);
             if (serve_mode) {
-                return serve_or_repl(make_http_cfg(), tok, [&](const GenerateRequest& req, TokenCallback cb) {
+                auto hcfg = make_http_cfg();
+                hcfg.prefix_cache = prefix_cache_enabled;
+                SimpleLivePrefixState live_state;
+                SimpleLivePrefixState* live_ptr = prefix_cache_enabled ? &live_state : nullptr;
+                return serve_or_repl(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
                     GenerateStats st;
                     SessionIO io = make_server_io(req, std::move(cb), st);
                     if (io.structured || req.sampling.reports_logprobs())
                         run_qwen3_hybrid_session(engine, req.prompt_ids, chunk, req.max_tokens,
-                            0, req.stop_on_eos, eos_ids, req.sampling, "", io);
+                            0, req.stop_on_eos, eos_ids, req.sampling, "", io, live_ptr);
                     else
                         run_qwen3_dflash2_session(engine, dflash2, req.prompt_ids, chunk, req.max_tokens,
-                                              draft_k, req.stop_on_eos, eos_ids, req.sampling, "", io);
+                                              draft_k, req.stop_on_eos, eos_ids, req.sampling, "", io, live_ptr);
                     return st;
                 });
             }
@@ -5005,11 +5521,15 @@ static int run_main(int argc, char** original_argv) {
             return rc;
         }
         if (serve_mode) {
-            return serve_or_repl(make_http_cfg(), tok, [&](const GenerateRequest& req, TokenCallback cb) {
+            auto hcfg = make_http_cfg();
+            hcfg.prefix_cache = prefix_cache_enabled;
+            SimpleLivePrefixState live_state;
+            SimpleLivePrefixState* live_ptr = prefix_cache_enabled ? &live_state : nullptr;
+            return serve_or_repl(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
                 GenerateStats st;
                 SessionIO io = make_server_io(req, std::move(cb), st);
                 run_qwen3_hybrid_session(engine, req.prompt_ids, chunk, req.max_tokens,
-                                         suffix_k, req.stop_on_eos, eos_ids, req.sampling, "", io);
+                                         suffix_k, req.stop_on_eos, eos_ids, req.sampling, "", io, live_ptr);
                 return st;
             });
         }
@@ -5064,17 +5584,21 @@ static int run_main(int argc, char** original_argv) {
     if (!dflash_dir.empty()) g4_dflash = std::make_unique<xe2::Gemma4DFlashDrafter>(engine, kernel_dir, dflash_dir);
     // DFlash covers every request except structured output, logprobs and --dump-logits (serial session).
     auto run_gemma4_any = [&](const std::vector<int>& p, int max_tok, bool stop_eos, const xe2::SamplingParams& s,
-                              const std::string& dump_path, const SessionIO& io) {
+                              const std::string& dump_path, const SessionIO& io, SimpleLivePrefixState* live = nullptr) {
         if (g4_dflash && !io.structured && !s.reports_logprobs() && dump_path.empty()) {
-            return run_gemma4_dflash_session(engine, *g4_dflash, p, chunk, max_tok, dflash_k, stop_eos, eos_ids, s, io);
+            return run_gemma4_dflash_session(engine, *g4_dflash, p, chunk, max_tok, dflash_k, stop_eos, eos_ids, s, io, live);
         }
-        return run_gemma4_session(engine, p, chunk, max_tok, suffix_k, stop_eos, eos_ids, s, dump_path, io);
+        return run_gemma4_session(engine, p, chunk, max_tok, suffix_k, stop_eos, eos_ids, s, dump_path, io, live);
     };
     if (serve_mode) {
-        return serve_or_repl(make_http_cfg(), tok, [&](const GenerateRequest& req, TokenCallback cb) {
+        auto hcfg = make_http_cfg();
+        hcfg.prefix_cache = prefix_cache_enabled;
+        SimpleLivePrefixState live_state;
+        SimpleLivePrefixState* live_ptr = prefix_cache_enabled ? &live_state : nullptr;
+        return serve_or_repl(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
             GenerateStats st;
             SessionIO io = make_server_io(req, std::move(cb), st);
-            run_gemma4_any(req.prompt_ids, req.max_tokens, req.stop_on_eos, req.sampling, "", io);
+            run_gemma4_any(req.prompt_ids, req.max_tokens, req.stop_on_eos, req.sampling, "", io, live_ptr);
             return st;
         });
     }

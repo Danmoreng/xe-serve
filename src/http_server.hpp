@@ -59,6 +59,8 @@ struct GenerateStats {
     int spec_accepted = 0;
     int spec_batched_steps = 0; // verify passes with drafts from two independent requests
     PrefixCacheResult prefix_result = PrefixCacheResult::Disabled;
+    int cache_miss_pos = -1;            // Cache-Miss Inspector: first diverging token index (-1 when hit/disabled)
+    std::string cache_miss_reason;      // Cache-Miss Inspector: empty/token_mismatch/mode_mismatch_*/split_mismatch/image_mismatch/budget_zero
 
     // Tokens produced inside decode_ms. The first completion token comes from prefill.
     int decode_tokens() const { return completion_tokens > 1 ? completion_tokens - 1 : 0; }

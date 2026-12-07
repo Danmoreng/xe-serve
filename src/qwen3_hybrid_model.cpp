@@ -321,7 +321,9 @@ void Qwen3HybridEngine::load_kernels(const std::string& kernel_dir) {
 
     k_embed_           = l0_.get_kernel(mod_xe2_, "embed_lookup_scale_bf16");
     k_res_add_         = l0_.get_kernel(mod_xe2_, "residual_add_bf16");
-    k_attn_dec_        = l0_.get_kernel(mod_xe2_, "attn_gqa_bf16_d256");
+    const char* pf_env = std::getenv("XE_ATTN_PF");
+    const bool use_attn_pf = !(pf_env != nullptr && std::string(pf_env) == "0");
+    k_attn_dec_        = l0_.get_kernel(mod_xe2_, use_attn_pf ? "attn_gqa_bf16_d256_pf" : "attn_gqa_bf16_d256");
     k_attn_pre_        = l0_.get_kernel(mod_xe2_, "attn_prefill_gqa_bf16_d256");
     k_attn_s2_         = l0_.get_kernel(mod_xe2_, "attn_gqa_bf16_stage2");
     k_silu_mul_        = l0_.get_kernel(mod_xe2_, "silu_mul_bf16");

@@ -345,7 +345,9 @@ void Gemma4Engine::load_kernels(const std::string& kdir) {
     k_rmsnorm_     = l0_.get_kernel(mod_ops_, "rmsnorm_bf16");
     k_rmsnorm_add_ = l0_.get_kernel(mod_ops_, "rmsnorm_add_bf16");
     k_qkv_rope_    = l0_.get_kernel(mod_ops_, "gemma4_qkv_norm_rope_store_bf16");
-    k_attn_d256_   = l0_.get_kernel(mod_ops_, "attn_gqa_bf16_d256");
+    const char* pf_env = std::getenv("XE_ATTN_PF");
+    const bool use_attn_pf = !(pf_env != nullptr && std::string(pf_env) == "0");
+    k_attn_d256_   = l0_.get_kernel(mod_ops_, use_attn_pf ? "attn_gqa_bf16_d256_pf" : "attn_gqa_bf16_d256");
     k_attn_d512_   = l0_.get_kernel(mod_ops_, "attn_gqa_bf16_d512");
     k_attn_pre_d256_ = l0_.get_kernel(mod_ops_, "attn_prefill_gqa_bf16_d256");
     k_attn_pre_d512_ = l0_.get_kernel(mod_ops_, "attn_prefill_gqa_bf16_d512");

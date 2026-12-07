@@ -12,6 +12,8 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace xe2 {
@@ -44,6 +46,57 @@ inline bool q4_match_prefix_images(std::span<const Qwen4ImageKey> stored,
            std::ranges::equal(stored, q4_prefix_images(requested, len));
 }
 
+// Copy-on-write 1024-token chunked buffer for Tier-2 QSA KV / indexer snapshots.
+// Snapshots sharing an identical prefix (tokens, images, split_len) share the exact immutable
+// shared_ptr blocks in host RAM, eliminating ladder & multi-turn KV duplication (#50).
+struct Q4CowBuf {
+    static constexpr int kBlockTokens = 1024;
+    std::vector<std::shared_ptr<const std::vector<uint8_t>>> blocks;
+    size_t block_bytes = 0; // bytes per full kBlockTokens block (0 => unsplit single block)
+    size_t total_bytes = 0;
+
+    Q4CowBuf() = default;
+    Q4CowBuf(const std::vector<uint8_t>& flat) { assign_flat(flat.data(), flat.size(), 0); }
+    Q4CowBuf& operator=(const std::vector<uint8_t>& flat) {
+        assign_flat(flat.data(), flat.size(), 0);
+        return *this;
+    }
+
+    bool empty() const { return total_bytes == 0; }
+    size_t size() const { return total_bytes; }
+
+    void clear() {
+        blocks.clear();
+        block_bytes = 0;
+        total_bytes = 0;
+    }
+
+    void assign_flat(const uint8_t* data, size_t nbytes, size_t blk_bytes = 0) {
+        blocks.clear();
+        total_bytes = nbytes;
+        block_bytes = blk_bytes;
+        if (nbytes == 0) return;
+        const size_t step = (blk_bytes > 0) ? blk_bytes : nbytes;
+        blocks.reserve((nbytes + step - 1) / step);
+        for (size_t off = 0; off < nbytes; off += step) {
+            const size_t len = std::min(step, nbytes - off);
+            auto blk = std::make_shared<std::vector<uint8_t>>(len);
+            if (data) std::memcpy(blk->data(), data + off, len);
+            blocks.push_back(std::move(blk));
+        }
+    }
+
+    bool operator==(const std::vector<uint8_t>& other) const {
+        if (other.size() != total_bytes) return false;
+        size_t off = 0;
+        for (const auto& b : blocks) {
+            if (!b || std::memcmp(other.data() + off, b->data(), b->size()) != 0) return false;
+            off += b->size();
+        }
+        return true;
+    }
+};
+
 // Complete per-rank hybrid state snapshot for Qwen4-35B-A3B at exact prefix length `len` (tokens [0..len-1]).
 // Covers every mutable GPU buffer read by subsequent forward_batch / mtp_forward calls:
 //   - Layer 1 PLE conv1d ring
@@ -56,30 +109,34 @@ struct Q4RankSnapshot {
     std::vector<uint8_t> ple_conv_ring;
     std::vector<std::vector<uint8_t>> S_state;        // [num_layers] (non-empty for linear layers)
     std::vector<std::vector<uint8_t>> conv_ring;      // [num_layers]
-    std::vector<std::vector<uint8_t>> k_cache;        // [num_layers] (non-empty for QSA layers)
-    std::vector<std::vector<uint8_t>> v_cache;        // [num_layers]
-    std::vector<std::vector<uint8_t>> k_scale;        // [num_layers] (non-empty for INT8 QSA layers)
-    std::vector<std::vector<uint8_t>> v_scale;        // [num_layers]
+    std::vector<Q4CowBuf> k_cache;                    // [num_layers] (non-empty for QSA layers)
+    std::vector<Q4CowBuf> v_cache;                    // [num_layers]
+    std::vector<Q4CowBuf> k_scale;                    // [num_layers] (non-empty for INT8 QSA layers)
+    std::vector<Q4CowBuf> v_scale;                    // [num_layers]
     std::vector<std::vector<uint8_t>> idx_raw_k_ring; // [num_layers]
-    std::vector<std::vector<uint8_t>> idx_k_pool;     // [num_layers]
-    std::vector<uint8_t> mtp_k_cache;
-    std::vector<uint8_t> mtp_v_cache;
-    std::vector<uint8_t> mtp_k_scale;
-    std::vector<uint8_t> mtp_v_scale;
+    std::vector<Q4CowBuf> idx_k_pool;                 // [num_layers]
+    Q4CowBuf mtp_k_cache;
+    Q4CowBuf mtp_v_cache;
+    Q4CowBuf mtp_k_scale;
+    Q4CowBuf mtp_v_scale;
     std::vector<uint8_t> mtp_idx_raw_k_ring;
-    std::vector<uint8_t> mtp_idx_k_pool;
+    Q4CowBuf mtp_idx_k_pool;
 
-    size_t bytes() const {
-        size_t tot = ple_conv_ring.size() + mtp_k_cache.size() + mtp_v_cache.size() +
-                     mtp_k_scale.size() + mtp_v_scale.size() +
-                     mtp_idx_raw_k_ring.size() + mtp_idx_k_pool.size();
+    size_t non_cow_bytes() const {
+        size_t tot = ple_conv_ring.size() + mtp_idx_raw_k_ring.size();
         for (const auto& v : S_state) tot += v.size();
         for (const auto& v : conv_ring) tot += v.size();
+        for (const auto& v : idx_raw_k_ring) tot += v.size();
+        return tot;
+    }
+
+    size_t bytes() const {
+        size_t tot = non_cow_bytes() + mtp_k_cache.size() + mtp_v_cache.size() +
+                     mtp_k_scale.size() + mtp_v_scale.size() + mtp_idx_k_pool.size();
         for (const auto& v : k_cache) tot += v.size();
         for (const auto& v : v_cache) tot += v.size();
         for (const auto& v : k_scale) tot += v.size();
         for (const auto& v : v_scale) tot += v.size();
-        for (const auto& v : idx_raw_k_ring) tot += v.size();
         for (const auto& v : idx_k_pool) tot += v.size();
         return tot;
     }
@@ -99,6 +156,14 @@ struct Q4PrefixEntry {
     std::vector<std::vector<uint8_t>> df_v_cache;
     uint64_t lru_tick = 0;
     size_t total_bytes = 0;
+
+    size_t non_cow_bytes() const {
+        size_t tot = tokens.size() * sizeof(int32_t) + images.size() * sizeof(Qwen4ImageKey);
+        for (const auto& r : ranks) tot += r.non_cow_bytes();
+        for (const auto& v : df_k_cache) tot += v.size();
+        for (const auto& v : df_v_cache) tot += v.size();
+        return tot;
+    }
 
     void recompute_bytes() {
         size_t tot = tokens.size() * sizeof(int32_t) + images.size() * sizeof(Qwen4ImageKey);
@@ -370,9 +435,123 @@ class Q4PrefixCache {
     size_t cur_bytes_ = 0;
     uint64_t tick_ = 0;
     std::vector<std::shared_ptr<Q4PrefixEntry>> entries_;
+    std::unordered_map<const void*, size_t> block_refs_;
     // Smallest prefix length whose snapshot exceeded max_bytes_, per (has_mtp, has_dflash).
     int min_rejected_len_[2][2] = {{std::numeric_limits<int>::max(), std::numeric_limits<int>::max()},
                                    {std::numeric_limits<int>::max(), std::numeric_limits<int>::max()}};
+
+    template <typename Fn>
+    static void for_each_cow_block(const Q4PrefixEntry& e, Fn&& fn) {
+        auto visit_buf = [&](const Q4CowBuf& cb) {
+            for (const auto& b : cb.blocks) {
+                if (b && !b->empty()) fn(b.get(), b->size());
+            }
+        };
+        for (const auto& r : e.ranks) {
+            for (const auto& cb : r.k_cache) visit_buf(cb);
+            for (const auto& cb : r.v_cache) visit_buf(cb);
+            for (const auto& cb : r.k_scale) visit_buf(cb);
+            for (const auto& cb : r.v_scale) visit_buf(cb);
+            for (const auto& cb : r.idx_k_pool) visit_buf(cb);
+            visit_buf(r.mtp_k_cache);
+            visit_buf(r.mtp_v_cache);
+            visit_buf(r.mtp_k_scale);
+            visit_buf(r.mtp_v_scale);
+            visit_buf(r.mtp_idx_k_pool);
+        }
+    }
+
+    size_t entry_new_bytes_locked(const Q4PrefixEntry& e) const {
+        size_t tot = e.non_cow_bytes();
+        std::unordered_set<const void*> seen;
+        for_each_cow_block(e, [&](const void* ptr, size_t sz) {
+            if (block_refs_.find(ptr) == block_refs_.end() && seen.insert(ptr).second) tot += sz;
+        });
+        return tot;
+    }
+
+    void account_add_locked(const Q4PrefixEntry& e) {
+        cur_bytes_ += e.non_cow_bytes();
+        for_each_cow_block(e, [&](const void* ptr, size_t sz) {
+            size_t& rc = block_refs_[ptr];
+            if (rc == 0) cur_bytes_ += sz;
+            ++rc;
+        });
+    }
+
+    void account_remove_locked(const Q4PrefixEntry& e) {
+        const size_t nc = e.non_cow_bytes();
+        cur_bytes_ = (cur_bytes_ >= nc) ? (cur_bytes_ - nc) : 0;
+        for_each_cow_block(e, [&](const void* ptr, size_t sz) {
+            auto it = block_refs_.find(ptr);
+            if (it == block_refs_.end()) return;
+            if (it->second <= 1) {
+                cur_bytes_ = (cur_bytes_ >= sz) ? (cur_bytes_ - sz) : 0;
+                block_refs_.erase(it);
+            } else {
+                --it->second;
+            }
+        });
+    }
+
+    void deduplicate_cow_locked(Q4PrefixEntry& entry) {
+        const int n_tok = (int)entry.tokens.size();
+        const int max_full_blks = n_tok / Q4CowBuf::kBlockTokens;
+        if (max_full_blks <= 0) return;
+
+        auto share_buf = [](Q4CowBuf& dst, const Q4CowBuf& src, int n_blks) {
+            if (dst.block_bytes == 0 || dst.block_bytes != src.block_bytes) return;
+            const int lim = std::min({n_blks, (int)dst.blocks.size(), (int)src.blocks.size()});
+            for (int b = 0; b < lim; ++b) {
+                if (src.blocks[b] && dst.blocks[b] && src.blocks[b]->size() == dst.blocks[b]->size()) {
+                    dst.blocks[b] = src.blocks[b];
+                }
+            }
+        };
+
+        for (const auto& ex : entries_) {
+            if (ex->split_len != entry.split_len || ex->ranks.size() != entry.ranks.size()) continue;
+            const int lim_tok = std::min(n_tok, (int)ex->tokens.size());
+            int common = 0;
+            while (common < lim_tok && ex->tokens[common] == entry.tokens[common]) ++common;
+            int shared_blks = common / Q4CowBuf::kBlockTokens;
+            while (shared_blks > 0) {
+                const int boundary = shared_blks * Q4CowBuf::kBlockTokens;
+                if (q4_match_prefix_images(q4_prefix_images(ex->images, boundary), entry.images, boundary, false) &&
+                    q4_image_prefix_boundary(ex->images, boundary, false)) {
+                    break;
+                }
+                --shared_blks;
+            }
+            if (shared_blks <= 0) continue;
+            const bool share_mtp = ex->has_mtp && entry.has_mtp &&
+                                   q4_match_prefix_images(q4_prefix_images(ex->images, shared_blks * Q4CowBuf::kBlockTokens),
+                                                          entry.images, shared_blks * Q4CowBuf::kBlockTokens, true);
+            for (size_t r = 0; r < entry.ranks.size(); ++r) {
+                auto& dr = entry.ranks[r];
+                const auto& sr = ex->ranks[r];
+                if (dr.k_cache.size() != sr.k_cache.size()) continue;
+                for (size_t l = 0; l < dr.k_cache.size(); ++l) {
+                    share_buf(dr.k_cache[l], sr.k_cache[l], shared_blks);
+                    share_buf(dr.v_cache[l], sr.v_cache[l], shared_blks);
+                    if (l < dr.k_scale.size() && l < sr.k_scale.size()) {
+                        share_buf(dr.k_scale[l], sr.k_scale[l], shared_blks);
+                        share_buf(dr.v_scale[l], sr.v_scale[l], shared_blks);
+                    }
+                    if (l < dr.idx_k_pool.size() && l < sr.idx_k_pool.size()) {
+                        share_buf(dr.idx_k_pool[l], sr.idx_k_pool[l], shared_blks);
+                    }
+                }
+                if (share_mtp) {
+                    share_buf(dr.mtp_k_cache, sr.mtp_k_cache, shared_blks);
+                    share_buf(dr.mtp_v_cache, sr.mtp_v_cache, shared_blks);
+                    share_buf(dr.mtp_k_scale, sr.mtp_k_scale, shared_blks);
+                    share_buf(dr.mtp_v_scale, sr.mtp_v_scale, shared_blks);
+                    share_buf(dr.mtp_idx_k_pool, sr.mtp_idx_k_pool, shared_blks);
+                }
+            }
+        }
+    }
 
     void record_rejected(const Q4PrefixEntry& e) {
         int& m = min_rejected_len_[e.has_mtp ? 1 : 0][e.has_dflash ? 1 : 0];
@@ -416,8 +595,10 @@ public:
         if (!enabled_ || budget_mb == 0) return;
         max_bytes_ = select_budget_bytes(avail_bytes, budget_mb);
         if (budget_mb > 0 && (uint64_t)budget_mb > (max_bytes_ >> 20)) {
-            std::fprintf(stderr, "[prefix-cache] Clamping --prefix-cache-mb %lld to %zu MiB for available RAM\n",
-                         (long long)budget_mb, max_bytes_ >> 20);
+            std::fprintf(stderr,
+                "[WARNING] [prefix-cache] --prefix-cache-mb %lld clamped to %zu MiB "
+                "(25%% of %.2f GiB MemAvailable; check effective budget or use --kv-quant int8 to halve snapshot RAM)\n",
+                (long long)budget_mb, max_bytes_ >> 20, avail_bytes / 1073741824.0);
         }
     }
 
@@ -485,6 +666,40 @@ public:
         return best;
     }
 
+    // Cache-Miss Inspector: finds the closest stored prefix and explains why a miss occurred.
+    void diagnose_miss(const std::vector<int>& prompt, bool need_mtp, bool need_dflash, int req_split,
+                       std::span<const Qwen4ImageKey> requested,
+                       int& out_miss_pos, std::string& out_reason) const {
+        out_miss_pos = 0;
+        if (!enabled_) { out_reason = "disabled"; return; }
+        if (max_bytes_ == 0) { out_reason = "budget_zero"; return; }
+        std::lock_guard<std::mutex> lk(mu_);
+        if (entries_.empty()) { out_reason = "empty"; return; }
+
+        int best_common = -1;
+        std::string best_reason = "token_mismatch";
+        for (const auto& e : entries_) {
+            const int lim = (int)std::min(e->tokens.size(), prompt.size());
+            int c = 0;
+            while (c < lim && e->tokens[c] == prompt[c]) ++c;
+            std::string r = "token_mismatch";
+            if (c == (int)e->tokens.size() && e->tokens.size() < prompt.size()) {
+                if (need_mtp && !e->has_mtp) r = "mode_mismatch_mtp";
+                else if (need_dflash && !e->has_dflash) r = "mode_mismatch_dflash";
+                else if (!q4_split_compatible((int)e->tokens.size(), e->split_len, req_split)) r = "split_mismatch";
+                else if (!q4_match_prefix_images(e->images, requested, (int)e->tokens.size(), need_mtp)) r = "image_mismatch";
+            } else if (c == (int)prompt.size()) {
+                r = "prompt_shorter_than_cached";
+            }
+            if (c > best_common) {
+                best_common = c;
+                best_reason = std::move(r);
+            }
+        }
+        out_miss_pos = std::max(0, best_common);
+        out_reason = best_reason;
+    }
+
     bool put(std::shared_ptr<Q4PrefixEntry> entry) {
         if (!enabled_ || max_bytes_ == 0 || !entry || entry->tokens.empty()) return false;
         entry->recompute_bytes();
@@ -500,23 +715,25 @@ public:
             if (e->has_mtp == entry->has_mtp && e->has_dflash == entry->has_dflash &&
                 e->tokens.size() == entry->tokens.size() && e->images == entry->images &&
                 std::memcmp(e->tokens.data(), entry->tokens.data(), e->tokens.size() * sizeof(int32_t)) == 0) {
-                cur_bytes_ -= e->total_bytes;
+                account_remove_locked(*e);
                 entries_.erase(entries_.begin() + (ptrdiff_t)i);
                 break;
             }
         }
-        // Evict LRU entries until entry fits within max_bytes_
-        while (!entries_.empty() && cur_bytes_ + entry->total_bytes > max_bytes_) {
+        // Deduplicate immutable 1024-token QSA KV & indexer prefix blocks against stored siblings (#50).
+        deduplicate_cow_locked(*entry);
+        // Evict LRU entries until the entry's deduplicated new bytes fit within max_bytes_.
+        while (!entries_.empty() && cur_bytes_ + entry_new_bytes_locked(*entry) > max_bytes_) {
             size_t victim = 0;
             for (size_t i = 1; i < entries_.size(); ++i) {
                 if (entries_[i]->lru_tick < entries_[victim]->lru_tick) victim = i;
             }
-            cur_bytes_ -= entries_[victim]->total_bytes;
+            account_remove_locked(*entries_[victim]);
             entries_.erase(entries_.begin() + (ptrdiff_t)victim);
         }
-        if (cur_bytes_ + entry->total_bytes > max_bytes_) return false;
+        if (cur_bytes_ + entry_new_bytes_locked(*entry) > max_bytes_) return false;
         entry->lru_tick = ++tick_;
-        cur_bytes_ += entry->total_bytes;
+        account_add_locked(*entry);
         entries_.push_back(std::move(entry));
         return true;
     }
@@ -524,6 +741,7 @@ public:
     void clear() {
         std::lock_guard<std::mutex> lk(mu_);
         entries_.clear();
+        block_refs_.clear();
         cur_bytes_ = 0;
     }
 };
