@@ -217,7 +217,7 @@ Make the checkpoint with `tools/quantize_gemma4_12b_xebit4.py` (steps in [`AGENT
 | Goal | Exact Flags | Notes |
 |---|---|---|
 | Drop-in `1207` MTP head upgrade (`v0.8.1`) | `--mtp-weights <file.safetensors> --mtp-k 3` | Standalone `440.9 MiB` upgrade for existing Qwen4 XeBit checkpoints (`SergiioB/Qwen4-35B-A3B-PLE`); fresh HF downloads already bundle it |
-| Dual concurrent `100K+` chats w/ DFlash-2 (`v0.8.1`) | `--dflash <dir> --dflash-k 7 --max-concurrent 2 --prefix-cache-mb 8192` | `v0.8.1` fixes Tier-2 prefix snapshots past `2,048` tokens; `8192 MiB` (or `--kv-quant int8`) fits two `124K` snapshots in RAM |
+| Dual concurrent `100K+` chats w/ DFlash-2 (`v0.8.1`) | `--dflash <dir> --dflash-k 7 --max-concurrent 2 --kv-quant int8` | `v0.8.1` fixes Tier-2 snapshots past `2,048` tok (`4/4` hits in `5.1 s` with default `4 GiB` cache); for BF16 KV + `--prefix-cache-mb 8192`, check the effective budget in the startup log (`25% MemAvailable` cap) |
 | Zero-config multi-GPU topology | `--pp auto --devices all` | Picks minimum resident cards or auto-enables 3-tier offload |
 | Explicit pipeline parallelism | `--pp <N> [--pp-split i,j,...]` | P2P hop (`~9.5 us` `M=1`) with pinned-host fallback |
 | Keep short requests snappy during long prefill | `--decode-steps-per-prefill <N>` | Interleaves decode steps during prefill in `--serve` (PR #32) |

@@ -39,7 +39,7 @@ Use this table whenever recommending a model, context length, or launch command 
 
 > **Display tip (Issue #29):** Keep desktop monitors on the iGPU when possible — running a desktop compositor on the inference Arc card can cut decode throughput nearly in half.
 > **`1207` MTP on 12–16 GB Arc cards (`v0.8.1`):** Uses only `11` MoE cache slots (`~0.5 GiB`, zero extra drafter repo) vs `24` slots (`~1.2 GiB`) for DFlash-2; on B70 `--vram-cap 11.2 GiB` (`B580`), `1207` MTP `K=2/3` beats both plain and DFlash-2 on code and prose (`ndiff = 0`). Existing XeBit downloads can add `--mtp-weights .../qwen4_mtp_1207_xebit4.safetensors`.
-> **Dual 124K+ chats (`v0.8.1`):** Pass `--prefix-cache-mb 8192` (or `--kv-quant int8`) so both concurrent long-context Tier-2 snapshots fit in host RAM (default auto budget is `4096 MiB`).
+> **Dual 124K+ chats (`v0.8.1`):** Prefer `--kv-quant int8` (fits both `124K` chats in the default `4096 MiB` cache: `4/4` follow-up hits in `5.1 s`, `23.7 GiB` VRAM). If using BF16 KV with `--prefix-cache-mb 8192`, check the effective budget printed in the startup log (`25%` of `MemAvailable` can clamp it below the `~7.7 GiB` needed for two `124K` chats + ladder snapshots).
 > **Gemma-4 12B Dense (`v0.8.0`):** `7.96 + 0.86 = 8.82 GiB` VRAM @ `32K` (`--kv-dtype bf16-shared`), `53.9 → 77.3 tok/s` on `1× B70` (`ndiff = 0` including `> 2048` wrap); native `bmg_g21` B570/B580/B50 speeds not yet measured.
 
 ## Quantization tiers & context defaults
