@@ -137,6 +137,8 @@ def compare(base, args, cases, serial):
         for j, (alone, shared) in enumerate(zip(serial[i:i+2], concurrent, strict=True)):
             assert shared['timings'].get('spec_batched_steps', 0) > 0, (i, j, shared)
             assert answer(alone) == answer(shared), (i, j, answer(alone), answer(shared))
+            for count in ('prompt_tokens', 'completion_tokens'):
+                assert alone['usage'][count] == shared['usage'][count], (i, j, count, alone['usage'], shared['usage'])
         if i >= 4:
             assert 'purple square' in answer(concurrent[0]).lower()[:140], answer(concurrent[0])
             assert 'green circle' in answer(concurrent[1]).lower()[:140], answer(concurrent[1])
@@ -157,11 +159,12 @@ def check_mixed_and_budget(base, cases):
     assert normal['timings']['spec_drafted'] > 0 and structured['timings'].get('spec_drafted', 0) == 0
     assert json.loads(answer(structured)) == {'item': 'branch'}, structured
 
-    logprobs = {'messages': [{'role': 'user', 'content': 'Say hello in one short sentence.'}],
-                'enable_thinking': False, 'logprobs': True, 'top_logprobs': 2, 'max_tokens': 16}
+    logprobs = {'messages': [{'role': 'user', 'content': 'Explain photo archives in twelve short sentences.'}],
+                'enable_thinking': False, 'logprobs': True, 'top_logprobs': 2, 'max_tokens': 96}
     drafted, reported = pair(base, [cases[1], ('/v1/chat/completions', logprobs)])
     assert drafted['timings']['spec_drafted'] > 0 and reported['timings'].get('spec_drafted', 0) == 0
-    assert reported['choices'][0]['logprobs']['content'], reported
+    token_reports = reported['choices'][0]['logprobs']['content']
+    assert len(token_reports) >= 16 and all(token['top_logprobs'] for token in token_reports), reported
 
     def reasoning(budget):
         return '/v1/responses', {'input': 'Work out how many integers from 1 to 1000 are divisible by 3 or 7 but not 5.',
@@ -172,6 +175,31 @@ def check_mixed_and_budget(base, cases):
     counts = [item['usage']['output_tokens_details']['reasoning_tokens'] for item in capped]
     assert counts == [4, 32], counts
     print(f'mixed sampled/JSON and logprobs passed, independent thinking budgets {counts}', flush=True)
+
+
+def check_short_checkpoint_and_terminal_eos(base):
+    # With logprobs, this request takes the ordinary Qwen4 scheduler path.
+    # An identical request cannot use the live full prompt as a strict prefix.
+    raw_route = '/v1/completions'
+    plain = {'prompt': ' inventory' * 40 + '\nReply with OK.', 'logprobs': 1, 'max_tokens': 8}
+    cold = call(base, raw_route, plain)
+    warm = call(base, raw_route, plain)
+    prompt_tokens = cold['usage']['prompt_tokens']
+    assert 33 <= prompt_tokens < 64, cold
+    assert cold['usage']['prompt_tokens_details']['cached_tokens'] == 0, cold
+    assert warm['usage']['prompt_tokens_details']['cached_tokens'] == prompt_tokens - 1, warm
+    assert answer(cold) == answer(warm), (cold, warm)
+
+    chat_route = '/v1/chat/completions'
+    terminal = {'messages': [{'role': 'user', 'content': 'Reply with only the word rainbow.'}],
+                'enable_thinking': False, 'max_tokens': 64}
+    natural = call(base, chat_route, terminal)
+    limit = natural['usage']['completion_tokens']
+    assert 1 < limit < terminal['max_tokens'] and natural['choices'][0]['finish_reason'] == 'stop', natural
+    capped = call(base, chat_route, {**terminal, 'max_tokens': limit})
+    assert capped['usage']['completion_tokens'] == limit, capped
+    assert answer(natural) == answer(capped) and capped['choices'][0]['finish_reason'] == 'stop', capped
+    print(f'ordinary short-prefix snapshot reused at {prompt_tokens - 1} tokens, EOS on limit {limit}', flush=True)
 
 
 def check_cache(base):
@@ -228,7 +256,7 @@ def main():
         serial_json.write_text(json.dumps(serial, indent=2))
     with serve(args, 2) as base:
         checks = [lambda: compare(base, args, cases, serial), lambda: check_mixed_and_budget(base, cases),
-                  lambda: check_cancel(base, cases, serial)]
+                  lambda: check_cancel(base, cases, serial), lambda: check_short_checkpoint_and_terminal_eos(base)]
         if args.vision:
             checks.append(lambda: check_cache(base))
         failures = []
