@@ -115,14 +115,21 @@ void* upload_rows(L0Runtime& l0, const std::vector<const TensorView*>& parts) {
 
 Qwen4DFlash2Drafter::Qwen4DFlash2Drafter(Qwen4Engine& target, const std::string& kernel_dir,
                                          const std::string& draft_dir, const std::string& target_dir,
-                                         const std::string& vocab_map)
+                                         const std::string& vocab_map, const Qwen4DFlash2Drafter* shared_weights)
     : target_(target), l0_(target.l0_) {
     auto t0 = std::chrono::steady_clock::now();
     if (target_.tp_rank_ != 0) df_fail("the drafter runs on TP rank 0 only");
     if (target_.h_embed_tokens_.size() != (size_t)target_.cfg_.vocab_size * target_.cfg_.hidden_size) {
         df_fail("target token embeddings are not resident on the host");
     }
-    load_config(draft_dir);
+    if (shared_weights) {
+        if (&shared_weights->target_ != &target_) df_fail("shared weights require the same target engine");
+        cfg_ = shared_weights->cfg_;
+        ring_cap_ = shared_weights->ring_cap_;
+        n_taps_ = shared_weights->n_taps_;
+    } else {
+        load_config(draft_dir);
+    }
     load_kernels(kernel_dir);
     use_i8_        = !env_switch("XE_DFLASH_BF16");
     use_ingest_i8_ = use_i8_ && !env_switch("XE_DFLASH_INGEST_BF16");
@@ -156,10 +163,30 @@ Qwen4DFlash2Drafter::Qwen4DFlash2Drafter(Qwen4Engine& target, const std::string&
     topk_chunks_ = (head_v_ + 2047) / 2048;
     topk16_chunks_ = (head_v_ + 1023) / 1024;
 
-    load_weights(draft_dir);
+    if (shared_weights) {
+        // The second slot has independent mutable K/V, compact vocab rows, scratch, and graphs.
+        // Immutable tensors belong to the same target runtime, so their device handles can be reused.
+        fc_w_ = shared_weights->fc_w_;
+        fc_i8_ = shared_weights->fc_i8_;
+        hidden_norm_w_ = shared_weights->hidden_norm_w_;
+        final_norm_w_ = shared_weights->final_norm_w_;
+        sel_hidden_proj_ = shared_weights->sel_hidden_proj_;
+        sel_pred_cb_ = shared_weights->sel_pred_cb_;
+        sel_succ_cb_ = shared_weights->sel_succ_cb_;
+        d_inv_freq_ = shared_weights->d_inv_freq_;
+        layers_ = shared_weights->layers_;
+        const size_t bytes = (size_t)ring_cap_ * cfg_.num_kv_heads * 128 * sizeof(uint16_t);
+        l0_.check_vram_budget(2 * bytes * layers_.size(), "DFlash2 slot KV");
+        for (auto& layer : layers_) {
+            layer.k_cache = l0_.alloc_device(bytes, 64);
+            layer.v_cache = l0_.alloc_device(bytes, 64);
+        }
+    } else {
+        load_weights(draft_dir);
+    }
     alloc_scratch();
     reset_state();
-    target_.enable_dflash_taps(cfg_.target_layer_ids);
+    if (!shared_weights) target_.enable_dflash_taps(cfg_.target_layer_ids);
 
     std::string taps;
     for (int L : cfg_.target_layer_ids) taps += (taps.empty() ? "" : ",") + std::to_string(L);

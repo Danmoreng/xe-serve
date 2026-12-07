@@ -55,6 +55,7 @@ struct GenerateStats {
     std::string finish_reason = "stop"; // "stop" or "length"
     int spec_drafted = 0;
     int spec_accepted = 0;
+    int spec_batched_steps = 0; // verify passes with drafts from two independent requests
     PrefixCacheResult prefix_result = PrefixCacheResult::Disabled;
 
     // Tokens produced inside decode_ms. The first completion token comes from prefill.

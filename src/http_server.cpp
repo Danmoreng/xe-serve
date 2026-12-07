@@ -1006,10 +1006,14 @@ std::string build_timings_json(const GenerateStats& st) {
         std::snprintf(buf, sizeof(buf),
             "{\"prompt_n\":%d,\"prompt_ms\":%.2f,\"prompt_per_second\":%.2f,"
             "\"predicted_n\":%d,\"predicted_ms\":%.2f,\"predicted_per_second\":%.2f,"
-            "\"spec_drafted\":%d,\"spec_accepted\":%d,\"spec_accept_rate\":%.2f}",
+            "\"spec_drafted\":%d,\"spec_accepted\":%d,\"spec_accept_rate\":%.2f",
             st.prompt_tokens, st.prefill_ms, pre_tps,
             st.completion_tokens, st.decode_ms, dec_tps,
             st.spec_drafted, st.spec_accepted, acc);
+        std::string json(buf);
+        if (st.spec_batched_steps > 0)
+            json += ",\"spec_batched_steps\":" + std::to_string(st.spec_batched_steps);
+        return json + '}';
     } else {
         std::snprintf(buf, sizeof(buf),
             "{\"prompt_n\":%d,\"prompt_ms\":%.2f,\"prompt_per_second\":%.2f,"

@@ -675,7 +675,7 @@ public:
     // [slot][M][bucket][compute_topk]: greedy steps replay a graph without the top-64 pass.
     ze_command_list_handle_t graph_m1_[8][6][2]{};
     ze_command_list_handle_t graph_verify_[8][9][6][2]{};
-    ze_command_list_handle_t graph_commit_[8][9]{};
+    ze_command_list_handle_t graph_commit_[8][8][9]{}; // slot, first verify row, committed rows
     ze_command_list_handle_t graph_mtp1_[6]{};
     ze_command_list_handle_t graph_mtp0_[9][6] = {};
     bool imm_dirty_ = false;
@@ -833,10 +833,10 @@ public:
     void select_slot(int slot_id);
     void reset_slot(int slot_id);
     void forward_slots_batch(const int* slot_ids, const int* tok_ids, const int* positions, int M,
-                             int* out_next_tokens, bool compute_topk = true);
-    void enqueue_multi_slot_step_body(const int* slot_ids, const int* positions, int M, bool compute_topk);
-    void gather_multi_slot_host_inputs(const int* slot_ids, const int* tok_ids, const int* positions, int M);
-    void submit_multi_slot_async(const int* slot_ids, const int* positions, int M, bool compute_topk);
+                             int* out_next_tokens, bool compute_topk = true, bool verify = false);
+    void enqueue_multi_slot_step_body(const int* slot_ids, const int* positions, int M, bool compute_topk, bool verify);
+    void gather_multi_slot_host_inputs(const int* slot_ids, const int* tok_ids, const int* positions, int M, bool verify = false);
+    void submit_multi_slot_async(const int* slot_ids, const int* positions, int M, bool compute_topk, bool verify = false);
     void finish_multi_slot_sync(int M, int* out_next_tokens);
 
     // Forward a batch of M tokens starting at positions[0] (must be contiguous!).
@@ -855,7 +855,7 @@ public:
     // Commit n_commit accepted tokens (1 <= n_commit <= M_verify) onto GDN S_state, GDN conv_ring, PLE ring, and token_history_!
     // defer (XE_ASYNC_COMMIT): a commit that replays its graph is left in flight; the next sync of the replay
     // queue completes it, and the next write to the host stage waits for it. Without graph replay it runs eagerly.
-    void commit_verify(const int* tok_ids, int pos0, int n_commit, bool defer = false);
+    void commit_verify(const int* tok_ids, int pos0, int n_commit, bool defer = false, int verify_row = 0);
     // Waits for every deferred replay-queue submission (session end).
     void drain_deferred() { l0_.drain_deferred(); }
 
@@ -950,15 +950,17 @@ private:
         return std::max(s, 1);
     }
     void launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M, int bucket, void* x_prerot = nullptr);
+    void launch_qsa_output(const Q4LayerWeights& lw, void* out, int M, int width, bool fuse_had);
+    void launch_gdn_output(const Q4LayerWeights& lw, int M, int z_off, int in_stride, int Hv, bool fuse_had);
     void enqueue_lm_head(void* h_final, int M, bool use_shadow_draft, bool compute_topk);
     void launch_loop_entry(int pass_idx, void* A, void* S_prev, void* out_bf16, int rows);
     void launch_loop_mixer(int pass_idx, int mixer_idx, void* X_inout, void* S_prev, int rows);
     void enqueue_step_body(int M, int bucket, bool compute_lm_head, bool is_verify, bool compute_topk);
-    void enqueue_commit_body(int n_commit);
+    void enqueue_commit_body(int n_commit, int verify_row = 0);
     void enqueue_mtp_body(int M, int bucket, bool from_target_h, bool compute_lm_head, bool compute_topk);
     ze_command_list_handle_t get_or_record_m1_graph(int bucket, bool compute_topk);
     ze_command_list_handle_t get_or_record_verify_graph(int M, int bucket, bool compute_topk);
-    ze_command_list_handle_t get_or_record_commit_graph(int n_commit);
+    ze_command_list_handle_t get_or_record_commit_graph(int n_commit, int verify_row = 0);
     ze_command_list_handle_t get_or_record_mtp1_graph(int bucket);
     ze_command_list_handle_t get_or_record_mtp0_graph(int M, int bucket);
 };

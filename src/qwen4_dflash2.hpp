@@ -56,7 +56,8 @@ public:
     // target_dir: the target checkpoint (BF16 lm_head.weight rows for compact-head ids beyond this rank's shard).
     // vocab_map: "" or a raw little-endian int32 token id file for the compact draft head (see CompactInt8).
     Qwen4DFlash2Drafter(Qwen4Engine& target, const std::string& kernel_dir, const std::string& draft_dir,
-                        const std::string& target_dir, const std::string& vocab_map);
+                        const std::string& target_dir, const std::string& vocab_map,
+                        const Qwen4DFlash2Drafter* shared_weights = nullptr);
 
     const Q4DFlash2Config& cfg() const { return cfg_; }
     int max_draft() const { return cfg_.block_size - 1; }

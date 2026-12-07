@@ -29,6 +29,7 @@
 #include "tokenizer.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
@@ -42,6 +43,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <type_traits>
 #include <unistd.h>
 #include <vector>
 
@@ -1642,6 +1644,9 @@ public:
         int completion_tokens = 0;
         int spec_drafted = 0;
         int spec_accepted = 0;
+        int spec_batched_steps = 0;
+        xe2::Qwen4DFlash2Drafter* dflash = nullptr;
+        xe2::Qwen4AdaptiveK dflash_policy{false};
         bool prefilling = true;
         bool finished = false;
         bool mtp_ready = false;
@@ -1718,6 +1723,8 @@ public:
     std::set<int> eos_ids_;
     xe2::Q4PrefixCache* prefix_cache_ = nullptr;
     xe2::Qwen4VisionEncoder* vision_encoder_ = nullptr;
+    std::array<xe2::Qwen4DFlash2Drafter*, 2> drafters_;
+    int dflash_k_;
     std::vector<xe2::Q4LiveSlotState> slot_live_;
     uint64_t slot_tick_ = 0;
     std::mutex mu_;
@@ -1728,11 +1735,12 @@ public:
 
     Qwen4BatchScheduler(EngineT& engine, int max_slots, int prefill_chunk, int mtp_k,
                         const std::set<int>& eos_ids, xe2::Q4PrefixCache* prefix_cache = nullptr,
-                        xe2::Qwen4VisionEncoder* vision_encoder = nullptr, int decode_steps_per_prefill = 1)
+                        xe2::Qwen4VisionEncoder* vision_encoder = nullptr, int decode_steps_per_prefill = 1,
+                        std::array<xe2::Qwen4DFlash2Drafter*, 2> drafters = {}, int dflash_k = 0)
         : engine_(engine), max_slots_(std::min(max_slots, 8)),
           prefill_chunk_(prefill_chunk), mtp_k_(mtp_k), interleave_{std::max(1, decode_steps_per_prefill)}, eos_ids_(eos_ids),
           prefix_cache_(prefix_cache), vision_encoder_(vision_encoder),
-          slot_live_((size_t)std::min(max_slots, 8)) {
+          drafters_(drafters), dflash_k_(dflash_k), slot_live_((size_t)std::min(max_slots, 8)) {
         engine_.init_slot_pool(max_slots_);
         worker_ = std::thread([this]() { run_loop(); });
     }
@@ -1843,9 +1851,184 @@ private:
                        : 0.0;
         st.spec_drafted = j->spec_drafted;
         st.spec_accepted = j->spec_accepted;
+        st.spec_batched_steps = j->spec_batched_steps;
         st.finish_reason = j->finish_reason;
         free_slots.push_back(j->slot_id);
         j->finish_with_stats(st);
+    }
+
+    void save_dflash_snapshot(Job& job, int len) {
+        auto& df = *job.dflash;
+        if (len <= 0 || !xe2::q4_image_prefix_boundary(job.vision.keys, len, false) ||
+            !prefix_cache_->len_possible(len, false, true) ||
+            engine_.prefix_snapshot_bytes(len, false) + df.kv_snapshot_bytes(len) > prefix_cache_->max_bytes()) return;
+        try {
+            auto entry = engine_.capture_prefix_prefix(job.req.prompt_ids, len, false);
+            const auto images = xe2::q4_prefix_images(job.vision.keys, len);
+            entry->images.assign(images.begin(), images.end());
+            entry->split_len = job.tier2.split_len_for(len);
+            entry->has_dflash = true;
+            df.capture_kv_snapshot(entry->df_k_cache, entry->df_v_cache, len);
+            prefix_cache_->put(std::move(entry));
+        } catch (...) {
+            // Snapshotting is opportunistic; the live request can still finish.
+        }
+    }
+
+    bool run_dflash_round(std::vector<std::shared_ptr<Job>>& active, const std::vector<size_t>& indices,
+                          std::vector<int>& free_slots) requires std::is_same_v<EngineT, xe2::Qwen4Engine> {
+        const int slots = (int)indices.size();
+        const int drafting_slots = (int)std::count_if(indices.begin(), indices.end(),
+                                                      [&](size_t i) { return active[i]->dflash != nullptr; });
+        if (!drafting_slots) return false;
+
+        constexpr int max_rows = 8;
+        struct Draft {
+            int row = 0;
+            int k = 0;
+            int selector_k = 0;
+            std::array<int, (max_rows - 1) * 64> ids;
+            std::array<float, (max_rows - 1) * 64> probs;
+        };
+        std::array<Draft, 2> drafts;
+        std::array<int, max_rows> slot_ids, tokens, positions, next;
+        std::array<int, max_rows * 64> topk_ids;
+        std::array<float, max_rows * 64> topk_vals;
+        const int cap = (engine_.max_decode_batch_ - slots) / drafting_slots;
+        int rows = 0;
+        bool need_topk = false, need_full_vocab = false;
+
+        for (int i = 0; i < slots; ++i) {
+            auto& j = *active[indices[i]];
+            auto& draft = drafts[i];
+            draft.row = rows;
+            tokens[rows] = j.cur_tok;
+            if (auto* df = j.dflash) {
+                const int k = std::min({cap, dflash_k_, df->max_draft(),
+                                        j.req.max_tokens - j.completion_tokens - 1,
+                                        engine_.max_seq_ - j.cur_pos - 2});
+                if (k > 0 && !j.thinking_budget.must_force_close()) {
+                    draft.selector_k = df->cfg().selector_top_k;
+                    std::array<float, max_rows - 1> confidence;
+                    df->propose(j.cur_tok, j.cur_pos, k, j.req.sampling, j.sampler, tokens.data() + rows + 1,
+                                draft.ids.data(), draft.probs.data(), df->adaptive_k() ? confidence.data() : nullptr);
+                    draft.k = df->adaptive_k() ? j.dflash_policy.choose(confidence.data(), k) : k;
+                }
+            }
+            for (int d = 0; d <= draft.k; ++d) {
+                slot_ids[rows + d] = j.slot_id;
+                positions[rows + d] = j.cur_pos + d;
+            }
+            rows += 1 + draft.k;
+            need_topk |= j.req.sampling.needs_cpu_selection() && !j.full_vocab;
+            need_full_vocab |= j.full_vocab;
+        }
+
+        if (slots == 1) {
+            engine_.select_slot(slot_ids[0]);
+            engine_.forward_batch(tokens.data(), positions.data(), rows, next.data(), true, nullptr, true, need_topk);
+        } else {
+            engine_.forward_slots_batch(slot_ids.data(), tokens.data(), positions.data(), rows, next.data(), need_topk, true);
+        }
+        if (need_topk) engine_.read_topk_logits(rows, 64, topk_vals.data(), topk_ids.data());
+        const int vocab = engine_.cfg_.vocab_size;
+        std::vector<float> logits;
+        if (need_full_vocab) {
+            logits.resize((size_t)rows * vocab);
+            engine_.read_all_logits(logits.data(), rows);
+        }
+
+        const bool shared_verify = slots == 2 && drafts[0].k > 0 && drafts[1].k > 0;
+        std::array<bool, 2> finished{};
+        std::array<std::exception_ptr, 2> errors{};
+        for (int i = 0; i < slots; ++i) {
+            auto& j = *active[indices[i]];
+            const auto& draft = drafts[i];
+            const auto& sp = j.req.sampling;
+            int accepted = 0;
+            int bonus = 0;
+            try {
+                for (; accepted < draft.k; ++accepted) {
+                    const int row = draft.row + accepted;
+                    const int candidate = tokens[row + 1];
+                    const size_t q = (size_t)accepted * draft.selector_k;
+                    bool match = false;
+                    if (!sp.needs_cpu_selection()) {
+                        bonus = next[row];
+                        match = bonus == candidate;
+                    } else if (j.full_vocab) {
+                        match = j.sampler.verify_draft_token_dist(logits.data() + (size_t)row * vocab,
+                            vocab, candidate, draft.ids.data() + q, draft.probs.data() + q, draft.selector_k, sp, bonus);
+                    } else {
+                        match = j.sampler.verify_draft_token_dist_topk(topk_vals.data() + (size_t)row * 64,
+                            topk_ids.data() + (size_t)row * 64, 64, candidate, draft.ids.data() + q,
+                            draft.probs.data() + q, draft.selector_k, sp, bonus);
+                    }
+                    if (!match) break;
+                }
+                if (accepted == draft.k) {
+                    const int row = draft.row + accepted;
+                    if (j.thinking_budget.must_force_close()) {
+                        bonus = j.thinking_budget.forced_close_token();
+                        if (j.req.structured) j.req.structured->accept(bonus);
+                    } else if (j.req.structured) {
+                        bonus = xe2::sample_structured_target(j.sampler, logits.data() + (size_t)row * vocab,
+                                                             vocab, sp, j.req.structured.get(), eos_ids_);
+                    } else if (!sp.needs_cpu_selection()) {
+                        bonus = next[row];
+                    } else if (j.full_vocab) {
+                        bonus = j.sampler.sample_one(logits.data() + (size_t)row * vocab, vocab, sp);
+                    } else {
+                        bonus = j.sampler.sample_from_topk(topk_vals.data() + (size_t)row * 64,
+                                                          topk_ids.data() + (size_t)row * 64, 64, sp);
+                    }
+                }
+            } catch (...) {
+                finished[i] = true;
+                errors[i] = std::current_exception();
+                continue;
+            }
+
+            j.thinking_budget.apply_verify(tokens.data() + draft.row + 1, accepted, bonus);
+            auto& live = slot_live_[j.slot_id];
+            const int n_commit = 1 + accepted;
+            engine_.select_slot(j.slot_id);
+            const bool defer = j.dflash && j.dflash->async_commit();
+            engine_.commit_verify(tokens.data() + draft.row, j.cur_pos, n_commit, defer, draft.row);
+            if (j.dflash) {
+                j.dflash->ingest_context(j.cur_pos, n_commit, draft.row, defer);
+                j.dflash_policy.observe(draft.k, accepted);
+            }
+            if (live.valid) live.tokens.insert(live.tokens.end(), tokens.data() + draft.row,
+                                               tokens.data() + draft.row + n_commit);
+            j.cur_pos += n_commit;
+            j.cur_tok = bonus;
+            j.spec_drafted += draft.k;
+            j.spec_accepted += accepted;
+            j.spec_batched_steps += shared_verify;
+            for (int d = 0; d <= accepted; ++d) {
+                const int token = d < accepted ? tokens[draft.row + d + 1] : bonus;
+                ++j.completion_tokens;
+                const bool eos = j.req.stop_on_eos && eos_ids_.count(token) > 0;
+                const bool keep = !eos && j.enqueue_token(token);
+                const bool length = j.completion_tokens >= j.req.max_tokens ||
+                                    (d == accepted && j.cur_pos >= engine_.max_seq_);
+                if (eos || !keep || length) {
+                    // A client may stop in the middle of a verified span. Never reuse its undelivered suffix.
+                    if (d < accepted || (!keep && !eos)) live.invalidate();
+                    j.finish_reason = length ? "length" : "stop";
+                    finished[i] = true;
+                    break;
+                }
+            }
+        }
+        engine_.drain_deferred();
+        for (int i = slots - 1; i >= 0; --i) {
+            if (!finished[i]) continue;
+            finish_job(active[indices[i]], free_slots, errors[i]);
+            active.erase(active.begin() + indices[i]);
+        }
+        return true;
     }
 
     void run_loop() {
@@ -1886,6 +2069,9 @@ private:
                     auto job = pending_.front();
                     pending_.pop_front();
                     const bool want_mtp = (!job->req.structured && !job->req.sampling.reports_logprobs() && active.empty() && mtp_k_ > 0 && engine_.cfg_.has_mtp);
+                    const auto& sampling = job->req.sampling;
+                    const bool want_dflash = drafters_[0] && !job->req.structured && !sampling.reports_logprobs() &&
+                        (!sampling.needs_cpu_selection() || sampling.has_penalties() || sampling.uses_gpu_topk());
                     const bool pc_on = prefix_cache_ && prefix_cache_->enabled();
                     try {
                         job->vision = Qwen4PromptVision(vision_encoder_, job->req.prompt_ids, job->req.images);
@@ -1900,7 +2086,7 @@ private:
                         for (size_t fi = 0; fi < free_slots.size(); ++fi) {
                             int sid = free_slots[fi];
                             int mlen = slot_live_[(size_t)sid].match_strict_prefix(
-                                job->req.prompt_ids, want_mtp, false, job->vision.keys);
+                                job->req.prompt_ids, want_mtp, want_dflash, job->vision.keys);
                             if (mlen > best_live_len) {
                                 best_live_len = mlen;
                                 best_live_idx = (int)fi;
@@ -1911,7 +2097,7 @@ private:
                     std::shared_ptr<const xe2::Q4PrefixEntry> snap;
                     int snap_len = 0;
                     if (pc_on) {
-                        snap = prefix_cache_->find_best(job->req.prompt_ids, want_mtp, false,
+                        snap = prefix_cache_->find_best(job->req.prompt_ids, want_mtp, want_dflash,
                                                         xe2::q4_request_split(job->req.prompt_ids, job->req.system_prefix_tokens),
                                                         job->vision.keys);
                         if (snap) snap_len = (int)snap->tokens.size();
@@ -1935,6 +2121,7 @@ private:
                     std::swap(free_slots[(size_t)chosen_fi], free_slots.back());
                     job->slot_id = free_slots.back();
                     free_slots.pop_back();
+                    if (want_dflash) job->dflash = drafters_[job->slot_id];
                     job->t_start = std::chrono::steady_clock::now();
                     try {
                         if (use_live) {
@@ -1961,13 +2148,20 @@ private:
                                 prefix_cache_->misses += 1;
                             }
                         }
+                        if (auto* df = job->dflash) {
+                            if (!use_live) {
+                                if (snap && snap_len > 0) df->restore_kv_snapshot(snap->df_k_cache, snap->df_v_cache);
+                                else df->reset_state();
+                            }
+                            const int observed = use_live ? job->cached_tokens : 0;
+                            df->observe_tokens(job->req.prompt_ids.data() + observed,
+                                               (int)job->req.prompt_ids.size() - observed);
+                        }
                         slot_live_[(size_t)job->slot_id].invalidate();
                         job->vision.encode_suffix(job->cached_tokens);
                         engine_.set_vision_context(job->vision.context);
                     } catch (...) {
-                        slot_live_[(size_t)job->slot_id].invalidate();
-                        free_slots.push_back(job->slot_id);
-                        job->finish_with_error(std::current_exception());
+                        finish_job(job, free_slots, std::current_exception());
                         continue;
                     }
                     if (job->req.on_start) job->req.on_start();
@@ -1977,8 +2171,9 @@ private:
                         job->req.system_prefix_tokens,
                         [this, &job, pc_on](int len) {
                             if (!pc_on || len <= 0) return false;
-                            if (!prefix_cache_->len_possible(len, job->mtp_ready, false)) return false;
-                            return engine_.prefix_snapshot_bytes(len, job->mtp_ready) <= prefix_cache_->max_bytes();
+                            if (!prefix_cache_->len_possible(len, job->mtp_ready, job->dflash != nullptr)) return false;
+                            const size_t draft_bytes = job->dflash ? job->dflash->kv_snapshot_bytes(len) : 0;
+                            return engine_.prefix_snapshot_bytes(len, job->mtp_ready) + draft_bytes <= prefix_cache_->max_bytes();
                         });
                     active.push_back(job);
                     if (active.size() > 1) {
@@ -1988,7 +2183,7 @@ private:
             }
             try {
 
-            // 1. Progress ONE prefill chunk (cap to 512 while decoding slots exist!), taken in turn
+            // 1. Progress one prefill chunk, taken in turn.
             //    by the prefilling jobs. Advancing only the lowest-index one let a long prompt starve
             //    every later request's prefill until it had completely finished.
             //    While slots are decoding, --decode-steps-per-prefill N lets N decode steps run between two
@@ -2014,7 +2209,9 @@ private:
                 engine_.select_slot(j->slot_id);
                 if (j->vision.context.active()) engine_.set_vision_context(j->vision.context);
                 int n_prompt = (int)j->req.prompt_ids.size();
-                int eff_chunk = has_decoding ? std::min(prefill_chunk_, 512) : prefill_chunk_;
+                // Keep DFlash prefill chunking stable across C=1 and C=2. Changing QSA
+                // prefill shapes when the other slot starts decoding can change vision logits.
+                const int eff_chunk = has_decoding && !j->dflash ? std::min(prefill_chunk_, 512) : prefill_chunk_;
                 const xe2::Q4PrefillCheckpoint checkpoint(
                     j->tier2.system_len == 0 ? prefix_cache_ : nullptr,
                     j->req.prompt_ids, j->cached_tokens, j->vision.keys);
@@ -2034,6 +2231,13 @@ private:
                 int out_tok = 0;
                 engine_.forward_batch(&j->req.prompt_ids[j->prefill_pos], pos_buf.data(), ch,
                                       is_last ? &out_tok : nullptr, is_last, nullptr, false);
+                if (auto* df = j->dflash) {
+                    const int ingest_from = std::max(0, n_prompt - df->cfg().sliding_window);
+                    const int first = std::max(j->prefill_pos, ingest_from);
+                    const int end = j->prefill_pos + ch;
+                    if (end > first) df->ingest_context(first, end - first, first - j->prefill_pos);
+                    if (is_last || ingest_from == 0) checkpoint.save_dflash(end, engine_, *df);
+                }
                 if (is_last) {
                     auto t1 = std::chrono::steady_clock::now();
                     j->prefill_ms = std::chrono::duration<double, std::milli>(t1 - j->t_start).count();
@@ -2077,10 +2281,14 @@ private:
                         sl.tokens = j->req.prompt_ids;
                         sl.images = j->vision.keys;
                         sl.has_mtp = j->mtp_ready;
-                        sl.has_dflash = false;
+                        sl.has_dflash = j->dflash != nullptr;
                         sl.valid = true;
                         sl.last_used_tick = ++slot_tick_;
-                        if (j->tier2.system_len > 0) {
+                        if (j->dflash) {
+                            if (j->tier2.system_len > 0 && j->tier2.keep_end_entry(n_prompt) &&
+                                prefix_cache_->should_save(n_prompt, j->cached_tokens))
+                                save_dflash_snapshot(*j, n_prompt);
+                        } else if (j->tier2.system_len > 0) {
                             if (prefix_cache_ && prefix_cache_->should_save(n_prompt, j->cached_tokens) && j->tier2.keep_end_entry(n_prompt) &&
                                 engine_.prefix_snapshot_bytes(n_prompt, j->mtp_ready) <= prefix_cache_->max_bytes()) {
                                 try {
@@ -2104,12 +2312,17 @@ private:
                         for (int k = 0; k < ch; ++k) mtp_tok_buf[k] = j->req.prompt_ids[j->prefill_pos + k + 1];
                         engine_.mtp_forward(mtp_tok_buf.data(), pos_buf.data(), ch, true, nullptr, false, false);
                     }
+                    const int end = j->prefill_pos + ch;
                     if (prefix_cache_) {
-                        put_qwen4_midprompt_snapshot(*prefix_cache_, engine_, j->tier2, j->req.prompt_ids,
-                                                     j->prefill_pos + ch, eff_chunk, j->mtp_ready, j->vision.keys);
+                        if (j->dflash) {
+                            if (n_prompt <= j->dflash->cfg().sliding_window)
+                                save_dflash_snapshot(*j, j->tier2.checkpoint_len(end, eff_chunk));
+                        } else {
+                            put_qwen4_midprompt_snapshot(*prefix_cache_, engine_, j->tier2, j->req.prompt_ids,
+                                                         end, eff_chunk, j->mtp_ready, j->vision.keys);
+                        }
                     }
-                    j->prefill_pos += ch;
-                    checkpoint.save(j->prefill_pos, engine_, j->mtp_ready);
+                    j->prefill_pos = end;
                 }
                 break; // Interleave 1 prefill chunk per decode step so active users get smooth SSE latency!
             }
@@ -2129,6 +2342,9 @@ private:
             interleave_.on_decode();
 
             int M = (int)dec_indices.size();
+            if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
+                if (drafters_[0] && run_dflash_round(active, dec_indices, free_slots)) continue;
+            }
             // Wave 3B: Single-user HTTP server gets FULL built-in MTP (--mtp-k) speed!
             if (M == 1 && active.size() == 1 && active[0]->mtp_ready && mtp_k_ > 0) {
                 auto& j = active[0];
@@ -2340,6 +2556,9 @@ private:
             } catch (...) {
                 // P0-3: Fail closed cleanly on all active jobs without crashing the server!
                 std::exception_ptr ep = std::current_exception();
+                if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
+                    try { engine_.drain_deferred(); } catch (...) {}
+                }
                 for (auto& aj : active) {
                     free_slots.push_back(aj->slot_id);
                     aj->finish_with_error(ep);
@@ -3843,8 +4062,8 @@ static int run_main(int argc, char** original_argv) {
             std::fprintf(stderr, "Error: --dflash and --mtp-k are mutually exclusive\n");
             return 1;
         }
-        if (serve_mode && max_concurrent > 1) {
-            std::fprintf(stderr, "Error: --dflash serves one stream at a time (use --max-concurrent 1)\n");
+        if (serve_mode && max_concurrent > 1 && (max_concurrent != 2 || tp_size != 1 || pp_size != 1 || !loop_dir.empty())) {
+            std::fprintf(stderr, "Error: batched --dflash requires exactly two slots on one GPU without --loop\n");
             return 1;
         }
     }
@@ -4436,8 +4655,15 @@ static int run_main(int argc, char** original_argv) {
                             ? (" + host LRU budget=" + std::to_string(prefix_cache.max_bytes() >> 20) + " MiB").c_str()
                             : (prefix_cache.enabled() ? " only, host LRU=0 MiB" : ""));
             if (max_concurrent > 1) {
+                std::unique_ptr<xe2::Qwen4DFlash2Drafter> second_dflash;
+                if (dflash) {
+                    second_dflash = std::make_unique<xe2::Qwen4DFlash2Drafter>(
+                        engine, kernel_dir, dflash_dir, model_dir, dflash_vocab_map, dflash.get());
+                }
                 Qwen4BatchScheduler<xe2::Qwen4Engine> sched(engine, max_concurrent, chunk, mtp_k, eos_ids,
-                                                          &prefix_cache, vision_enc.get(), decode_steps_per_prefill);
+                                                          &prefix_cache, vision_enc.get(), decode_steps_per_prefill,
+                                                          {dflash.get(), second_dflash.get()}, dflash_k);
+                hcfg.vram_gib = (double)l0.alloc_device_bytes_ / 1073741824.0;
                 return serve_or_repl(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
                     return sched.submit(req, std::move(cb));
                 });
