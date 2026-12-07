@@ -1,4 +1,5 @@
 #pragma once
+#include "gemma4_config.hpp"
 #include "l0_runtime.hpp"
 #include "safetensors.hpp"
 #include <cstdint>
@@ -75,27 +76,6 @@ struct Gemma4LayerWeights {
     int ring_cap = 0; // >0 for sliding ring buffer, 0 for linear full cache
 };
 
-struct Gemma4Config {
-    int hidden_size = 2816;
-    int num_layers = 30;
-    int num_heads = 16;
-    int num_kv_heads_sliding = 8;
-    int num_kv_heads_full = 2;
-    int head_dim_sliding = 256;
-    int head_dim_full = 512;
-    int sliding_window = 1024;
-    int intermediate_size = 2112;
-    int moe_intermediate_size = 704;
-    int num_experts = 128;
-    int top_k = 8;
-    int vocab_size = 262144;
-    float rms_norm_eps = 1e-6f;
-    float final_logit_softcapping = 30.0f;
-    bool attention_k_eq_v = true;
-    uint64_t had_seed = 101;
-    std::vector<bool> is_sliding;
-};
-
 class Gemma4Engine {
 public:
     L0Runtime& l0_;
@@ -131,6 +111,7 @@ public:
     ze_kernel_handle_t k_router_topk_ = nullptr;
     ze_kernel_handle_t k_moe_reduce_ = nullptr;
     ze_kernel_handle_t k_post_ffn_ = nullptr;
+    ze_kernel_handle_t k_dense_post_ffn_ = nullptr;
     ze_kernel_handle_t k_lm_head_ = nullptr;
     ze_kernel_handle_t k_lm_head_xmx_ = nullptr;
     ze_kernel_handle_t k_argmax_s1_ = nullptr;
@@ -229,6 +210,7 @@ public:
     // bucket 3: >= 8192 (ns_sliding=4, ns_full=32)
     ze_command_list_handle_t graph_m1_[6] = {};
     ze_command_list_handle_t graph_verify_[9][6] = {};
+    ze_command_list_handle_t graph_verify_inv_[9][6] = {}; // m_invariant verify graphs
     int* h_graph_tok_ = nullptr;
     int* h_graph_pos_ = nullptr;
     int* h_graph_out_ = nullptr;
@@ -275,6 +257,14 @@ public:
     std::vector<MoeWave> moe_waves_;
     MoeCacheStats moe_stats_;
 
+    // DFlash target taps (enable_dflash_taps): every forward copies the hidden state AFTER target layer L
+    // (HF hidden_states[L + 1]) of each tapped layer into d_tap_buf_ [n_taps, max_batch_, H] BF16, rows 0..M-1.
+    std::vector<int> tap_slot_; // [num_layers] -> tap slot or -1
+    int n_taps_ = 0;
+    void* d_tap_buf_ = nullptr;
+    // Allocates the tap buffer and re-records the step graphs so they carry the tap copies.
+    void enable_dflash_taps(const std::vector<int>& layer_ids);
+
     Gemma4Engine(L0Runtime& l0, const std::string& kernel_dir, const std::string& model_dir,
                  int max_seq = 32768, KvDtype kv_dtype = KvDtype::BF16,
                  const MoeCacheOptions& moe_cache = MoeCacheOptions{});
@@ -284,9 +274,15 @@ public:
     // Run M tokens (1 <= M <= 8) at given positions through all 30 layers + tied lm_head.
     // Returns argmax next-token IDs for all M positions in out_next_tokens[0..M-1].
     // If compute_lm_head == false (e.g. intermediate prefill chunks), skips lm_head completely!
+    // m_invariant (2 <= M <= 8 decode-sized batches only): every row runs the M=1 decode kernels (per-row W4A16 GEMV,
+    // GEMV lm-head + argmax), so a verify row gives the bits serial M=1 decode gives at the same position, as long as
+    // all rows share decode_bucket() (the split-KV bucket of the step).
     void forward_batch(const int* tok_ids, const int* positions, int M,
                        int* out_next_tokens, bool compute_lm_head = true,
-                       float* dump_last_logits = nullptr, bool force_prefill_w4a8 = false);
+                       float* dump_last_logits = nullptr, bool force_prefill_w4a8 = false,
+                       bool m_invariant = false);
+    // Split-KV bucket of a decode step whose last row sits at position p (graph_m1_ / graph_verify_ index).
+    static int decode_bucket(int p) { return gemma4_decode_bucket(p); }
     void read_topk_logits(int rows, int K, float* out_val, int* out_idx);
     void read_all_logits(float* dst, int rows) {
         l0_.d2h(dst, d_logits_, (size_t)rows * cfg_.vocab_size * sizeof(float));
@@ -297,7 +293,7 @@ private:
     void load_kernels(const std::string& kernel_dir);
     void load_config_and_weights(const std::string& model_dir);
     void alloc_scratch_and_kv();
-    void launch_dense_linear(const PackedLinear& lin, void* x, void* out, int M, bool force_w4a8 = false);
+    void launch_dense_linear(const PackedLinear& lin, void* x, void* out, int M, bool force_w4a8 = false, bool m_inv = false);
     void init_moe_cache();
     bool moe_cache_route(const Gemma4LayerWeights& lw, int M);
     bool moe_cache_route_range(const Gemma4LayerWeights& lw, int pair0, int pairs, bool count_stats, bool via_bcs);
@@ -307,8 +303,9 @@ private:
     void moe_cache_prefill(const Gemma4LayerWeights& lw, int M);
     int moe_cache_victim(MoeLayerCache& lc) const;
     void record_m1_graphs();
-    ze_command_list_handle_t get_or_record_verify_graph(int M, int bucket);
-    void enqueue_step_body(int M, int ns_sliding, int ns_full, bool compute_lm_head, void* logits_ptr, bool force_w4a8 = false);
+    ze_command_list_handle_t get_or_record_verify_graph(int M, int bucket, bool m_inv);
+    void enqueue_step_body(int M, int ns_sliding, int ns_full, bool compute_lm_head, void* logits_ptr, bool force_w4a8 = false,
+                           bool m_inv = false);
 };
 
 } // namespace xe2

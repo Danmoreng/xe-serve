@@ -71,7 +71,7 @@ void render_gemma_chat(const Messages& messages, const Options& opt, const Gemma
     const bool with_tools = !opt.tools_json.empty();
     const bool wants_tool = opt.tool_choice_mode == "required" || opt.tool_choice_mode == "function";
     size_t first = 0;
-    if (with_tools) {
+    if (with_tools || thinking) {
         sp("<|turn>system\n");
         if (thinking) sp("<|think|>\n");
         while (first < messages.size() && (messages[first].role == "system" || messages[first].role == "developer")) {

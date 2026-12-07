@@ -306,8 +306,8 @@ Gemma4Engine::Gemma4Engine(L0Runtime& l0, const std::string& kernel_dir,
     l0_.sync();
     auto t1 = std::chrono::steady_clock::now();
     double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-    std::printf("[xe2-serve] Gemma-4-26B loaded in %.2f s | VRAM allocated: %.2f GiB / %.2f GiB (max_seq=%d)\n",
-                ms / 1000.0,
+    std::printf("[xe2-serve] %s loaded in %.2f s | VRAM allocated: %.2f GiB / %.2f GiB (max_seq=%d)\n",
+                gemma4_model_label(cfg_).c_str(), ms / 1000.0,
                 l0_.alloc_device_bytes_ / (1024.0 * 1024.0 * 1024.0),
                 l0_.total_vram_bytes_ / (1024.0 * 1024.0 * 1024.0),
                 max_seq_);
@@ -361,7 +361,8 @@ void Gemma4Engine::load_kernels(const std::string& kdir) {
     k_router_gemv_    = l0_.get_kernel(mod_ops_, "gemma4_router_gemv_bf16");
     k_router_topk_    = l0_.get_kernel(mod_ops_, "gemma4_router_topk_only");
     k_moe_reduce_  = l0_.get_kernel(mod_ops_, "moe_weighted_reduce_bf16");
-    k_post_ffn_    = l0_.get_kernel(mod_ops_, "gemma4_post_ffn_combine_bf16");
+    k_post_ffn_       = l0_.get_kernel(mod_ops_, "gemma4_post_ffn_combine_bf16");
+    k_dense_post_ffn_ = l0_.get_kernel(mod_ops_, "gemma4_dense_post_ffn_bf16");
     k_lm_head_     = l0_.get_kernel(mod_ops_, "lm_head_bf16_gemv_softcap");
     k_lm_head_xmx_ = l0_.get_kernel(mod_ops_, "lm_head_bf16_xmx_f32");
     k_topk_s1_     = l0_.get_kernel(mod_ops_, "topk_f32_stage1");
@@ -402,25 +403,10 @@ void Gemma4Engine::load_kernels(const std::string& kdir) {
 void Gemma4Engine::load_config_and_weights(const std::string& model_dir) {
     JsonVal root_cfg = JsonParser::parse(read_file_str(model_dir + "/config.json"));
     const JsonVal& tc = root_cfg.has("text_config") ? root_cfg.at("text_config") : root_cfg;
-    cfg_.hidden_size           = (int)tc.at("hidden_size").as_int();
-    cfg_.num_layers            = (int)tc.at("num_hidden_layers").as_int();
-    cfg_.num_heads             = (int)tc.at("num_attention_heads").as_int();
-    cfg_.num_kv_heads_sliding  = (int)tc.at("num_key_value_heads").as_int();
-    cfg_.num_kv_heads_full     = (int)tc.at("num_global_key_value_heads").as_int();
-    cfg_.head_dim_sliding      = (int)tc.at("head_dim").as_int();
-    cfg_.head_dim_full         = (int)tc.at("global_head_dim").as_int();
-    cfg_.sliding_window        = (int)tc.at("sliding_window").as_int();
-    cfg_.intermediate_size     = (int)tc.at("intermediate_size").as_int();
-    cfg_.moe_intermediate_size = (int)tc.at("moe_intermediate_size").as_int();
-    cfg_.num_experts           = (int)tc.at("num_experts").as_int();
-    cfg_.top_k                 = (int)tc.at("top_k_experts").as_int();
-    cfg_.vocab_size            = (int)tc.at("vocab_size").as_int();
-    cfg_.rms_norm_eps          = (float)tc.at("rms_norm_eps").as_double(1e-6);
-    cfg_.final_logit_softcapping = (float)tc.at("final_logit_softcapping").as_double(30.0);
-    cfg_.attention_k_eq_v      = tc.at("attention_k_eq_v").as_bool(true);
-    cfg_.is_sliding.clear();
-    for (const auto& lt : tc.at("layer_types").arr) {
-        cfg_.is_sliding.push_back(lt.as_str() == "sliding_attention");
+    cfg_ = parse_gemma4_text_config(tc);
+    if (moe_opt_.enabled && !cfg_.enable_moe) {
+        throw std::runtime_error("Fail-closed: --moe-cache-slots / --moe-host-gb need Gemma-4 MoE; " +
+                                 gemma4_model_label(cfg_) + " has no routed experts");
     }
 
     // Read quantization_config.json and fail-closed verify Hadamard sign SHA-256!
@@ -430,25 +416,23 @@ void Gemma4Engine::load_config_and_weights(const std::string& model_dir) {
         throw std::runtime_error("Unsupported quant_method (fail-closed)");
     }
     cfg_.had_seed = (uint64_t)qc.at("had_seed").as_int(101);
-    // Validate architecture limits assumed by compiled kernels (P1-7)
-    if ((int)cfg_.is_sliding.size() != cfg_.num_layers) {
-        throw std::runtime_error("layer_types size mismatch with num_hidden_layers");
-    }
-    if (cfg_.hidden_size <= 0 || cfg_.hidden_size > 2816 || cfg_.num_heads != 16 ||
-        cfg_.num_kv_heads_sliding <= 0 || cfg_.num_kv_heads_sliding > 8 ||
-        cfg_.num_kv_heads_full <= 0 || cfg_.num_kv_heads_full > 8 ||
-        cfg_.head_dim_sliding != 256 || cfg_.head_dim_full != 512 ||
-        (cfg_.num_heads + 2 * cfg_.num_kv_heads_sliding) * cfg_.head_dim_sliding > 9216 ||
-        (cfg_.num_heads + (cfg_.attention_k_eq_v ? 1 : 2) * cfg_.num_kv_heads_full) * cfg_.head_dim_full > 9216 ||
-        cfg_.intermediate_size <= 0 || cfg_.intermediate_size > 8192 ||
-        cfg_.num_experts <= 0 || cfg_.num_experts > 128 ||
-        cfg_.top_k <= 0 || cfg_.top_k > 8) {
-        throw std::runtime_error("Unsupported Gemma-4 geometry for compiled kernels / static scratch");
+    // Dense checkpoints rotate every projection with one block size, stated in quantization_config.json; the MoE
+    // checkpoint layout fixes Had-64 for the K=2112 dense down and the K=704 expert down projections.
+    int dense_down_had = 64;
+    if (!cfg_.enable_moe) {
+        if (!qc.has("had_block") || qc.at("had_block").type != JsonVal::Number || qc.at("had_block").as_int() != 128) {
+            throw std::runtime_error("Fail-closed: dense Gemma-4 needs quantization_config.json had_block = 128");
+        }
+        if (cfg_.intermediate_size % 128 != 0) {
+            throw std::runtime_error("Fail-closed: dense Gemma-4 with had_block 128 needs intermediate_size % 128 == 0");
+        }
+        dense_down_had = 128;
     }
     // Pre-upload fail-closed VRAM budget check (protects 16GB B50 / 24GB B60 / B65 / B70 before weight upload)
     {
-        size_t est_weights = moe_opt_.enabled ? (size_t)(2.5 * 1073741824.0) : (size_t)(14.2 * 1073741824.0);
-        int sliding_ring = cfg_.sliding_window + max_batch_ + 64;
+        size_t est_weights = !cfg_.enable_moe ? (size_t)gemma4_dense_weight_bytes(cfg_)
+                           : moe_opt_.enabled ? (size_t)(2.5 * 1073741824.0) : (size_t)(14.2 * 1073741824.0);
+        int sliding_ring = gemma4_sliding_ring_cap(cfg_.sliding_window, max_batch_);
         size_t est_kv = 0;
         for (int l = 0; l < cfg_.num_layers; ++l) {
             if (cfg_.is_sliding[l]) {
@@ -461,10 +445,8 @@ void Gemma4Engine::load_config_and_weights(const std::string& model_dir) {
                 est_kv += 2ULL * (size_t)max_seq_ * cfg_.num_kv_heads_full * cfg_.head_dim_full * 2ULL;
             }
         }
-        l0_.check_vram_budget(est_weights + est_kv + (384ULL << 20), "Gemma-4-26B-A4B (weights + KV + scratch)");
-    }
-    if ((int)cfg_.is_sliding.size() != cfg_.num_layers) {
-        throw std::runtime_error("layer_types size mismatch with num_hidden_layers");
+        const std::string what = gemma4_model_label(cfg_) + " (weights + KV + scratch)";
+        l0_.check_vram_budget(est_weights + est_kv + (384ULL << 20), what.c_str());
     }
     const auto& sha_map = qc.at("sign_sha256_by_k").obj;
     for (const auto& kv : sha_map) {
@@ -518,15 +500,9 @@ void Gemma4Engine::load_config_and_weights(const std::string& model_dir) {
         lw.post_attention_layernorm = upload_raw(l0_, st, lp + ".post_attention_layernorm.weight", "BF16", H);
         lw.pre_ffn_norm             = upload_raw(l0_, st, lp + ".pre_feedforward_layernorm.weight", "BF16", H);
         lw.post_ffn_norm            = upload_raw(l0_, st, lp + ".post_feedforward_layernorm.weight", "BF16", H);
-        lw.post_ffn_norm_1          = upload_raw(l0_, st, lp + ".post_feedforward_layernorm_1.weight", "BF16", H);
-        lw.pre_ffn_norm_2           = upload_raw(l0_, st, lp + ".pre_feedforward_layernorm_2.weight", "BF16", H);
-        lw.post_ffn_norm_2          = upload_raw(l0_, st, lp + ".post_feedforward_layernorm_2.weight", "BF16", H);
         lw.layer_scalar             = upload_raw(l0_, st, lp + ".layer_scalar", "BF16", 1);
         lw.q_norm                   = upload_raw(l0_, st, lp + ".self_attn.q_norm.weight", "BF16", (size_t)lw.head_dim);
         lw.k_norm                   = upload_raw(l0_, st, lp + ".self_attn.k_norm.weight", "BF16", (size_t)lw.head_dim);
-        lw.router_scale             = upload_raw(l0_, st, lp + ".router.scale", "BF16", H);
-        lw.router_proj              = upload_raw(l0_, st, lp + ".router.proj.weight", "BF16", E * H);
-        lw.router_per_expert_scale  = upload_raw(l0_, st, lp + ".router.per_expert_scale", "BF16", E);
 
         std::vector<std::string> qkv_names = {lp + ".self_attn.q_proj", lp + ".self_attn.k_proj"};
         if (!lw.k_eq_v) qkv_names.push_back(lp + ".self_attn.v_proj");
@@ -536,8 +512,15 @@ void Gemma4Engine::load_config_and_weights(const std::string& model_dir) {
         lw.o_proj   = load_fused_linear(l0_, st, stage, {lp + ".self_attn.o_proj"}, 128, exp_o_k, cfg_.hidden_size);
 
         lw.mlp_gate_up = load_fused_linear(l0_, st, stage, {lp + ".mlp.gate_proj", lp + ".mlp.up_proj"}, 128, cfg_.hidden_size, 2 * cfg_.intermediate_size);
-        lw.mlp_down    = load_fused_linear(l0_, st, stage, {lp + ".mlp.down_proj"}, 64, cfg_.intermediate_size, cfg_.hidden_size); // K=2112 -> Had64!
+        lw.mlp_down    = load_fused_linear(l0_, st, stage, {lp + ".mlp.down_proj"}, dense_down_had, cfg_.intermediate_size, cfg_.hidden_size);
+        if (!cfg_.enable_moe) continue;
 
+        lw.post_ffn_norm_1          = upload_raw(l0_, st, lp + ".post_feedforward_layernorm_1.weight", "BF16", H);
+        lw.pre_ffn_norm_2           = upload_raw(l0_, st, lp + ".pre_feedforward_layernorm_2.weight", "BF16", H);
+        lw.post_ffn_norm_2          = upload_raw(l0_, st, lp + ".post_feedforward_layernorm_2.weight", "BF16", H);
+        lw.router_scale             = upload_raw(l0_, st, lp + ".router.scale", "BF16", H);
+        lw.router_proj              = upload_raw(l0_, st, lp + ".router.proj.weight", "BF16", E * H);
+        lw.router_per_expert_scale  = upload_raw(l0_, st, lp + ".router.per_expert_scale", "BF16", E);
         if (moe_opt_.enabled) {
             // Routed experts are sized after alloc_scratch_and_kv() so the cache can use the true free VRAM.
             lw.exp_gate_up = {nullptr, nullptr, nullptr, nullptr, cfg_.num_experts, cfg_.hidden_size, 2 * cfg_.moe_intermediate_size, 128};
@@ -557,7 +540,7 @@ void Gemma4Engine::alloc_scratch_and_kv() {
     // 1. KV cache per layer:
     //    - 25 sliding layers: ALWAYS lossless BF16 circular ring (ring_cap >= window + max_batch_ + 64)
     //    - 5 full k_eq_v layers: BF16 (20 KiB/tok), BF16_SHARED (10 KiB/tok), or INT8_SHARED (5.02 KiB/tok)
-    int sliding_ring = cfg_.sliding_window + max_batch_ + 64;
+    int sliding_ring = gemma4_sliding_ring_cap(cfg_.sliding_window, max_batch_);
     if (sliding_ring < cfg_.sliding_window + max_batch_) {
         throw std::runtime_error("Sliding ring capacity invariant violated");
     }
@@ -577,7 +560,8 @@ void Gemma4Engine::alloc_scratch_and_kv() {
             }
         }
         size_t est_scratch = (size_t)max_decode_batch_ * cfg_.vocab_size * sizeof(float) + (384ULL << 20);
-        l0_.check_vram_budget(est_kv + est_scratch, "Gemma-4-26B-A4B (KV + scratch)");
+        const std::string what = gemma4_model_label(cfg_) + " (KV + scratch)";
+        l0_.check_vram_budget(est_kv + est_scratch, what.c_str());
     }
     for (int l = 0; l < cfg_.num_layers; ++l) {
         auto& lw = layers_[l];
@@ -634,15 +618,17 @@ void Gemma4Engine::alloc_scratch_and_kv() {
     d_mlp_gu_    = l0_.alloc_device((size_t)M * 2 * cfg_.intermediate_size * 2, 64);
     d_mlp_act_   = l0_.alloc_device((size_t)M * cfg_.intermediate_size * 2, 64);
     d_mlp_out_   = l0_.alloc_device((size_t)M * H * 2, 64);
-    d_moe_in_    = l0_.alloc_device((size_t)M * H * 2, 64);
-    d_router_in_ = l0_.alloc_device((size_t)M * H * 2, 64);
-    d_router_logits_ = l0_.alloc_device((size_t)M * cfg_.num_experts * sizeof(float), 64);
-    d_topk_ids_  = l0_.alloc_device((size_t)M * cfg_.top_k * sizeof(int), 64);
-    d_topk_w_    = l0_.alloc_device((size_t)M * cfg_.top_k * sizeof(float), 64);
-    d_exp_gu_    = l0_.alloc_device((size_t)M * cfg_.top_k * 2 * cfg_.moe_intermediate_size * 2, 64);
-    d_exp_act_   = l0_.alloc_device((size_t)M * cfg_.top_k * cfg_.moe_intermediate_size * 2, 64);
-    d_exp_down_  = l0_.alloc_device((size_t)M * cfg_.top_k * H * 2, 64);
-    d_moe_out_   = l0_.alloc_device((size_t)M * H * 2, 64);
+    if (cfg_.enable_moe) {
+        d_moe_in_    = l0_.alloc_device((size_t)M * H * 2, 64);
+        d_router_in_ = l0_.alloc_device((size_t)M * H * 2, 64);
+        d_router_logits_ = l0_.alloc_device((size_t)M * cfg_.num_experts * sizeof(float), 64);
+        d_topk_ids_  = l0_.alloc_device((size_t)M * cfg_.top_k * sizeof(int), 64);
+        d_topk_w_    = l0_.alloc_device((size_t)M * cfg_.top_k * sizeof(float), 64);
+        d_exp_gu_    = l0_.alloc_device((size_t)M * cfg_.top_k * 2 * cfg_.moe_intermediate_size * 2, 64);
+        d_exp_act_   = l0_.alloc_device((size_t)M * cfg_.top_k * cfg_.moe_intermediate_size * 2, 64);
+        d_exp_down_  = l0_.alloc_device((size_t)M * cfg_.top_k * H * 2, 64);
+        d_moe_out_   = l0_.alloc_device((size_t)M * H * 2, 64);
+    }
 
     num_lm_wg_     = (cfg_.vocab_size + 7) / 8;
     num_lm_wg_xmx_ = (cfg_.vocab_size + 1023) / 1024;
@@ -656,21 +642,26 @@ void Gemma4Engine::alloc_scratch_and_kv() {
     d_topk_idx_      = l0_.alloc_device((size_t)max_decode_batch_ * 64 * sizeof(int), 64);
 
     // XMX prefill (W4A8 dense + bucketed W4A16 Digit-DPAS MoE) static scratch arena
-    int P_max = M * cfg_.top_k;
-    int B_moe = cfg_.num_experts + 1;
-    int max_tiles = P_max / 16 + B_moe;
-    d_xi8_        = l0_.alloc_device((size_t)M * 8192, 64);
+    // Activation INT8 rows: prefill writes [M, K] and the M <= 8 digit split writes [2M, K], for every K a
+    // dense projection reads (H, I, and Hq * head_dim_full = 8192 for the full-attention o_proj).
+    const size_t max_k_act = (size_t)std::max({8192, H, cfg_.intermediate_size});
+    d_xi8_        = l0_.alloc_device((size_t)M * max_k_act, 64);
     d_sx_         = l0_.alloc_device((size_t)M * sizeof(float), 64);
     d_ci32_dummy_ = l0_.alloc_device(64, 64);
-    d_moe_counts_ = l0_.alloc_device((size_t)B_moe * sizeof(int), 64);
-    d_moe_perm_   = l0_.alloc_device((size_t)P_max * sizeof(int), 64);
-    d_moe_tiles_  = l0_.alloc_device((size_t)max_tiles * 3 * sizeof(int), 64);
-    d_moe_ntiles_ = l0_.alloc_device(64 * sizeof(int), 64);
-    d_moe_xi8_in_ = l0_.alloc_device((size_t)2 * M * H, 64);
-    d_moe_sx_in_  = l0_.alloc_device((size_t)M * sizeof(float), 64);
-    d_moe_xi8_    = l0_.alloc_device((size_t)2 * P_max * H, 64);
-    d_moe_sx_     = l0_.alloc_device((size_t)P_max * sizeof(float), 64);
-    l0_.memset_zero(d_exp_gu_, (size_t)M * cfg_.top_k * 2 * cfg_.moe_intermediate_size * 2);
+    if (cfg_.enable_moe) {
+        int P_max = M * cfg_.top_k;
+        int B_moe = cfg_.num_experts + 1;
+        int max_tiles = P_max / 16 + B_moe;
+        d_moe_counts_ = l0_.alloc_device((size_t)B_moe * sizeof(int), 64);
+        d_moe_perm_   = l0_.alloc_device((size_t)P_max * sizeof(int), 64);
+        d_moe_tiles_  = l0_.alloc_device((size_t)max_tiles * 3 * sizeof(int), 64);
+        d_moe_ntiles_ = l0_.alloc_device(64 * sizeof(int), 64);
+        d_moe_xi8_in_ = l0_.alloc_device((size_t)2 * M * H, 64);
+        d_moe_sx_in_  = l0_.alloc_device((size_t)M * sizeof(float), 64);
+        d_moe_xi8_    = l0_.alloc_device((size_t)2 * P_max * H, 64);
+        d_moe_sx_     = l0_.alloc_device((size_t)P_max * sizeof(float), 64);
+        l0_.memset_zero(d_exp_gu_, (size_t)M * cfg_.top_k * 2 * cfg_.moe_intermediate_size * 2);
+    }
 
     h_tok_ids_   = static_cast<int*>(l0_.alloc_host((size_t)M * 256 * sizeof(int), 64));
     h_positions_ = static_cast<int*>(l0_.alloc_host((size_t)M * 256 * sizeof(int), 64));
@@ -680,10 +671,11 @@ void Gemma4Engine::alloc_scratch_and_kv() {
     h_graph_out_ = static_cast<int*>(l0_.alloc_host(64, 64));
 }
 
-void Gemma4Engine::launch_dense_linear(const PackedLinear& lin, void* x, void* out, int M, bool force_w4a8) {
+void Gemma4Engine::launch_dense_linear(const PackedLinear& lin, void* x, void* out, int M, bool force_w4a8, bool m_inv) {
     void* signs = signs_by_k_.at(lin.K);
-    if (M == 1 && !force_w4a8) {
-        ze_kernel_handle_t k = (lin.had_block == 64) ? k_dec64_[1] : k_dec128_[1];
+    if ((M == 1 || (m_inv && M <= max_decode_batch_)) && !force_w4a8) {
+        // hf_decode_fused_m<M>: every row runs the M=1 FMA chain and reduction (bit-identical per row).
+        ze_kernel_handle_t k = (lin.had_block == 64) ? k_dec64_[M] : k_dec128_[M];
         uint32_t gx = (uint32_t)((lin.N + 31) / 32);
         l0_.launch(k, gx, 1, 1, 128, 1, 1,
                    x, signs, lin.q_pack, lin.u_pack, lin.d_row, lin.bias_corr, out, lin.N, lin.K);
@@ -1135,18 +1127,24 @@ void Gemma4Engine::moe_cache_prefill(const Gemma4LayerWeights& lw, int M) {
 }
 
 void Gemma4Engine::enqueue_step_body(int M, int ns_sliding, int ns_full,
-                                     bool compute_lm_head, void* logits_ptr, bool force_w4a8) {
+                                     bool compute_lm_head, void* logits_ptr, bool force_w4a8, bool m_inv) {
+    m_inv = m_inv && M <= max_decode_batch_ && !force_w4a8;
     int H = cfg_.hidden_size;
     float emb_scale = round_f32_to_bf16_f32(std::sqrt((float)H)); // P1-1: BF16 53.0 matching HF/vLLM!
     l0_.launch(k_embed_, (uint32_t)((H + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
                embed_tokens_, d_tok_ids_, d_hidden_, H, emb_scale);
 
+    auto tap = [&](int l) {
+        if (n_taps_ > 0 && tap_slot_[l] >= 0) {
+            l0_.d2d(static_cast<uint16_t*>(d_tap_buf_) + (size_t)tap_slot_[l] * max_batch_ * H, d_hidden_, (size_t)M * H * 2);
+        }
+    };
     for (int l = 0; l < cfg_.num_layers; ++l) {
         const auto& lw = layers_[l];
         l0_.launch(k_rmsnorm_, (uint32_t)M, 1, 1, 256, 1, 1,
                    d_hidden_, lw.input_layernorm, d_norm_, H, cfg_.rms_norm_eps);
 
-        launch_dense_linear(lw.qkv_proj, d_norm_, d_qkv_, M, force_w4a8);
+        launch_dense_linear(lw.qkv_proj, d_norm_, d_qkv_, M, force_w4a8, m_inv);
 
         float attn_scale = 1.0f;
         if (!lw.is_sliding && lw.k_eq_v && kv_dtype_ == KvDtype::BF16_SHARED) {
@@ -1214,10 +1212,23 @@ void Gemma4Engine::enqueue_step_body(int M, int ns_sliding, int ns_full,
             }
         }
 
-        launch_dense_linear(lw.o_proj, d_attn_out_, d_o_out_, M, force_w4a8);
+        launch_dense_linear(lw.o_proj, d_attn_out_, d_o_out_, M, force_w4a8, m_inv);
 
         l0_.launch(k_rmsnorm_add_, (uint32_t)M, 1, 1, 256, 1, 1,
                    d_o_out_, lw.post_attention_layernorm, d_hidden_, d_hidden_, H, cfg_.rms_norm_eps);
+
+        if (!cfg_.enable_moe) {
+            l0_.launch(k_rmsnorm_, (uint32_t)M, 1, 1, 256, 1, 1,
+                       d_hidden_, lw.pre_ffn_norm, d_norm_, H, cfg_.rms_norm_eps);
+            launch_dense_linear(lw.mlp_gate_up, d_norm_, d_mlp_gu_, M, force_w4a8, m_inv);
+            l0_.launch(k_gelu_mul_, (uint32_t)((cfg_.intermediate_size + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
+                       d_mlp_gu_, d_mlp_act_, cfg_.intermediate_size);
+            launch_dense_linear(lw.mlp_down, d_mlp_act_, d_mlp_out_, M, force_w4a8, m_inv);
+            l0_.launch(k_dense_post_ffn_, (uint32_t)M, 1, 1, 256, 1, 1,
+                       d_mlp_out_, lw.post_ffn_norm, d_hidden_, lw.layer_scalar, d_hidden_, H, cfg_.rms_norm_eps);
+            tap(l);
+            continue;
+        }
 
         l0_.launch(k_pre_ffn_triple_, (uint32_t)M, 1, 1, 256, 1, 1,
                    d_hidden_, lw.pre_ffn_norm, lw.pre_ffn_norm_2, lw.router_scale,
@@ -1241,10 +1252,10 @@ void Gemma4Engine::enqueue_step_body(int M, int ns_sliding, int ns_full,
             single_pass = moe_cache_route(lw, M);
         }
 
-        launch_dense_linear(lw.mlp_gate_up, d_norm_, d_mlp_gu_, M, force_w4a8);
+        launch_dense_linear(lw.mlp_gate_up, d_norm_, d_mlp_gu_, M, force_w4a8, m_inv);
         l0_.launch(k_gelu_mul_, (uint32_t)((cfg_.intermediate_size + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
                    d_mlp_gu_, d_mlp_act_, cfg_.intermediate_size);
-        launch_dense_linear(lw.mlp_down, d_mlp_act_, d_mlp_out_, M, force_w4a8);
+        launch_dense_linear(lw.mlp_down, d_mlp_act_, d_mlp_out_, M, force_w4a8, m_inv);
 
         if (!cache_decode) {
             l0_.launch(k_router_gemv_, (uint32_t)((cfg_.num_experts + 7) / 8), (uint32_t)M, 1, 128, 1, 1,
@@ -1328,6 +1339,7 @@ void Gemma4Engine::enqueue_step_body(int M, int ns_sliding, int ns_full,
                    d_mlp_out_, d_moe_out_, d_hidden_,
                    lw.post_ffn_norm_1, lw.post_ffn_norm_2, lw.post_ffn_norm, lw.layer_scalar,
                    d_hidden_, H, cfg_.rms_norm_eps);
+        tap(l);
     }
 
     if (!compute_lm_head) return;
@@ -1338,12 +1350,12 @@ void Gemma4Engine::enqueue_step_body(int M, int ns_sliding, int ns_full,
                       : static_cast<void*>(static_cast<uint16_t*>(d_hidden_) + (size_t)(M - 1) * H);
     l0_.launch(k_rmsnorm_, (uint32_t)lm_M, 1, 1, 256, 1, 1,
                lm_hidden, final_norm_, d_norm_, H, cfg_.rms_norm_eps);
-    if (lm_M == 1) {
+    if (lm_M == 1 || m_inv) {
         void* lp = logits_ptr ? logits_ptr : d_logits_;
         l0_.launch(k_lm_head_, (uint32_t)num_lm_wg_, 1, 1, 128, 1, 1,
                    d_norm_, embed_tokens_, lp, d_wg_max_val_, d_wg_max_idx_,
                    lm_M, cfg_.vocab_size, H, cfg_.final_logit_softcapping);
-        l0_.launch(k_argmax_s2_, 1, 1, 1, 256, 1, 1,
+        l0_.launch(k_argmax_s2_, (uint32_t)lm_M, 1, 1, 256, 1, 1,
                    d_wg_max_val_, d_wg_max_idx_, d_out_tok_, num_lm_wg_);
     } else {
         uint32_t gx_xmx = (uint32_t)((cfg_.vocab_size + 127) / 128);
@@ -1355,6 +1367,32 @@ void Gemma4Engine::enqueue_step_body(int M, int ns_sliding, int ns_full,
         l0_.launch(k_argmax_s2_, (uint32_t)lm_M, 1, 1, 256, 1, 1,
                    d_wg_max_val_, d_wg_max_idx_, d_out_tok_, num_lm_wg_xmx_);
     }
+}
+
+void Gemma4Engine::enable_dflash_taps(const std::vector<int>& layer_ids) {
+    if (n_taps_ > 0) throw std::runtime_error("Gemma4 enable_dflash_taps called twice");
+    if (moe_slots_ > 0) throw std::runtime_error("Fail-closed: DFlash taps cannot run with the Gemma-4 MoE expert cache");
+    if (layer_ids.empty()) throw std::runtime_error("Gemma4 enable_dflash_taps needs at least one layer");
+    tap_slot_.assign(cfg_.num_layers, -1);
+    for (size_t i = 0; i < layer_ids.size(); ++i) {
+        const int L = layer_ids[i];
+        if (L < 0 || L >= cfg_.num_layers) throw std::runtime_error("Gemma4 DFlash tap layer " + std::to_string(L) + " out of range");
+        if (tap_slot_[L] >= 0) throw std::runtime_error("Gemma4 DFlash tap layer " + std::to_string(L) + " listed twice");
+        tap_slot_[L] = (int)i;
+    }
+    const size_t bytes = layer_ids.size() * (size_t)max_batch_ * cfg_.hidden_size * 2;
+    l0_.check_vram_budget(bytes, "Gemma4 DFlash tap buffer");
+    d_tap_buf_ = l0_.alloc_device(bytes, 64);
+    l0_.memset_zero(d_tap_buf_, bytes);
+    l0_.sync();
+    n_taps_ = (int)layer_ids.size();
+    // The step graphs were recorded without the tap copies: record them again (verify graphs record lazily).
+    for (auto& cl : graph_m1_) { l0_.destroy_recorded(cl); cl = nullptr; }
+    for (auto& row : graph_verify_) for (auto& cl : row) { l0_.destroy_recorded(cl); cl = nullptr; }
+    for (auto& row : graph_verify_inv_) for (auto& cl : row) { l0_.destroy_recorded(cl); cl = nullptr; }
+    if (use_graph_replay_) record_m1_graphs();
+    l0_.sync();
+    imm_dirty_ = false;
 }
 
 void Gemma4Engine::record_m1_graphs() {
@@ -1373,7 +1411,7 @@ void Gemma4Engine::record_m1_graphs() {
 
 void Gemma4Engine::forward_batch(const int* tok_ids, const int* positions, int M,
                                  int* out_next_tokens, bool compute_lm_head,
-                                 float* dump_last_logits, bool force_prefill_w4a8) {
+                                 float* dump_last_logits, bool force_prefill_w4a8, bool m_invariant) {
     if (M < 1 || M > max_batch_) {
         throw std::runtime_error("forward_batch M out of range [1..128]");
     }
@@ -1394,7 +1432,7 @@ void Gemma4Engine::forward_batch(const int* tok_ids, const int* positions, int M
     if (use_graph_replay_ && M == 1 && compute_lm_head && !force_prefill_w4a8) {
         if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
         int p = positions[0];
-        int b = (p < 128) ? 0 : ((p < 2048) ? 1 : ((p < 8192) ? 2 : ((p < 32768) ? 3 : ((p < 65536) ? 4 : 5))));
+        int b = decode_bucket(p);
         h_graph_tok_[0] = tok_ids[0];
         h_graph_pos_[0] = p;
         l0_.execute_recorded(graph_m1_[b]);
@@ -1408,8 +1446,8 @@ void Gemma4Engine::forward_batch(const int* tok_ids, const int* positions, int M
     if (use_graph_replay_ && M >= 2 && M <= max_decode_batch_ && compute_lm_head && !force_prefill_w4a8) {
         if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
         int pmax = positions[M - 1];
-        int b = (pmax < 128) ? 0 : ((pmax < 2048) ? 1 : ((pmax < 8192) ? 2 : ((pmax < 32768) ? 3 : ((pmax < 65536) ? 4 : 5))));
-        ze_command_list_handle_t cl = get_or_record_verify_graph(M, b);
+        int b = decode_bucket(pmax);
+        ze_command_list_handle_t cl = get_or_record_verify_graph(M, b, m_invariant);
         for (int i = 0; i < M; ++i) {
             h_graph_tok_[i] = tok_ids[i];
             h_graph_pos_[i] = positions[i];
@@ -1447,7 +1485,7 @@ void Gemma4Engine::forward_batch(const int* tok_ids, const int* positions, int M
     void* logits_ptr = compute_lm_head ? d_logits_ : nullptr;
 
     imm_dirty_ = true;
-    enqueue_step_body(M, ns_sl, ns_fl, compute_lm_head, logits_ptr, force_prefill_w4a8);
+    enqueue_step_body(M, ns_sl, ns_fl, compute_lm_head, logits_ptr, force_prefill_w4a8, m_invariant);
 
     if (!compute_lm_head) return;
 
@@ -1468,17 +1506,18 @@ void Gemma4Engine::forward_batch(const int* tok_ids, const int* positions, int M
     }
 }
 
-ze_command_list_handle_t Gemma4Engine::get_or_record_verify_graph(int M, int bucket) {
-    if (graph_verify_[M][bucket] != nullptr) return graph_verify_[M][bucket];
+ze_command_list_handle_t Gemma4Engine::get_or_record_verify_graph(int M, int bucket, bool m_inv) {
+    ze_command_list_handle_t& slot = m_inv ? graph_verify_inv_[M][bucket] : graph_verify_[M][bucket];
+    if (slot != nullptr) return slot;
     const int ns_sl[6] = {1, 16, 16, 16, 16, 16};
     const int ns_fl[6] = {1, 8, 16, 32, 64, 128};
     auto cl = l0_.begin_record();
     l0_.h2d(d_tok_ids_,   h_graph_tok_, (size_t)M * sizeof(int));
     l0_.h2d(d_positions_, h_graph_pos_, (size_t)M * sizeof(int));
-    enqueue_step_body(M, ns_sl[bucket], ns_fl[bucket], true, d_logits_, false);
+    enqueue_step_body(M, ns_sl[bucket], ns_fl[bucket], true, d_logits_, false, m_inv);
     l0_.d2h(h_graph_out_, d_out_tok_, (size_t)M * sizeof(int));
     l0_.end_record(cl);
-    graph_verify_[M][bucket] = cl;
+    slot = cl;
     return cl;
 }
 

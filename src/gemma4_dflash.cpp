@@ -1,0 +1,452 @@
+#include "gemma4_dflash.hpp"
+#include "json_mini.hpp"
+#include "safetensors.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <iterator>
+#include <stdexcept>
+
+namespace xe2 {
+
+namespace {
+
+[[noreturn]] void g4df_fail(const std::string& why) {
+    throw std::runtime_error("DFlash (Gemma-4): " + why + " (fail-closed)");
+}
+
+const TensorView& expect_bf16(const SafetensorsStore& st, const std::string& name, const std::vector<int64_t>& shape) {
+    if (!st.has(name)) g4df_fail("missing tensor " + name);
+    const auto& ti = st.get(name);
+    if (ti.dtype != "BF16") g4df_fail(name + " is " + ti.dtype + ", expected BF16");
+    if (ti.shape != shape) {
+        std::string got, want;
+        for (auto d : ti.shape) got += std::to_string(d) + ",";
+        for (auto d : shape) want += std::to_string(d) + ",";
+        g4df_fail(name + " has shape [" + got + "], expected [" + want + "]");
+    }
+    return ti;
+}
+
+void* upload_bf16(L0Runtime& l0, const TensorView& tv) {
+    void* d = l0.alloc_device(tv.nbytes, 64);
+    l0.h2d(d, tv.data, tv.nbytes);
+    return d;
+}
+
+// Row-wise INT8 VNNI of BF16 tensors [rows_i, K] concatenated along dim 0.
+Q4Linear int8_rows(L0Runtime& l0, const std::vector<const TensorView*>& parts, int64_t K) {
+    if (parts.size() == 1) {
+        const auto* p = parts[0];
+        return upload_bf16_rows_as_int8_vnni(l0, reinterpret_cast<const uint16_t*>(p->data), (int)(p->nbytes / 2 / K), (int)K);
+    }
+    std::vector<uint16_t> rows;
+    for (const auto* p : parts) {
+        const auto* src = reinterpret_cast<const uint16_t*>(p->data);
+        rows.insert(rows.end(), src, src + p->nbytes / 2);
+    }
+    return upload_bf16_rows_as_int8_vnni(l0, rows.data(), (int)(rows.size() / K), (int)K);
+}
+
+float bf16_round(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    u = (u + 0x7FFFu + ((u >> 16) & 1u)) & 0xFFFF0000u;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
+} // namespace
+
+Gemma4DFlashDrafter::Gemma4DFlashDrafter(Gemma4Engine& target, const std::string& kernel_dir,
+                                         const std::string& draft_dir)
+    : target_(target), l0_(target.l0_) {
+    auto t0 = std::chrono::steady_clock::now();
+    if (target_.cfg_.enable_moe) {
+        g4df_fail("the drafter needs a dense Gemma-4 target (got " + gemma4_model_label(target_.cfg_) + ")");
+    }
+    load_config(draft_dir);
+    load_kernels(kernel_dir);
+    if (const char* e = std::getenv("XE_G4DF_BLOCK")) {
+        const std::string v(e);
+        const bool digits = !v.empty() && v.size() <= 2 && std::all_of(v.begin(), v.end(), [](char c) { return c >= '0' && c <= '9'; });
+        draft_block_ = digits ? std::stoi(v) : -1;
+        if (draft_block_ != 0 && (draft_block_ < 2 || draft_block_ > std::min(kMaxBlock, cfg_.block_size))) {
+            g4df_fail("XE_G4DF_BLOCK must be 0 (anchor + K) or 2.." + std::to_string(std::min(kMaxBlock, cfg_.block_size)));
+        }
+    }
+    const size_t vram_before = l0_.alloc_device_bytes_;
+    load_weights(draft_dir);
+    alloc_scratch();
+    target_.enable_dflash_taps(cfg_.target_layer_ids);
+
+    std::string taps, kinds;
+    for (int L : cfg_.target_layer_ids) taps += (taps.empty() ? "" : ",") + std::to_string(L);
+    for (const auto& lw : layers_) {
+        kinds += (kinds.empty() ? "" : ",") + std::string(lw.causal ? "c" : "n") +
+                 (lw.window > cfg_.sliding_window ? "full" : std::to_string(lw.window));
+    }
+    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::printf("[dflash-g4] %d layers (H=%d I=%d Hq=%d Hkv=%d block=%d mask=%d attn=[%s]) taps=[%s] (output of layer L) "
+                "emb_scale=%.4f softcap=%.1f draft_block=%s proj=int8-vnni head=target-bf16 in %.1f ms | drafter VRAM %.2f GiB\n",
+                cfg_.num_layers, cfg_.hidden_size, cfg_.intermediate_size, cfg_.num_heads, cfg_.num_kv_heads,
+                cfg_.block_size, cfg_.mask_token_id, kinds.c_str(), taps.c_str(), cfg_.input_embedding_scale,
+                cfg_.final_logit_softcapping, draft_block_ ? std::to_string(draft_block_).c_str() : "1+K", ms,
+                (l0_.alloc_device_bytes_ - vram_before) / 1073741824.0);
+}
+
+void Gemma4DFlashDrafter::load_config(const std::string& draft_dir) {
+    std::ifstream ifs(draft_dir + "/config.json");
+    if (!ifs) g4df_fail("cannot open " + draft_dir + "/config.json");
+    std::string txt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    JsonVal root = JsonParser::parse(txt);
+    auto req_int = [](const JsonVal& o, const char* k) -> int {
+        if (!o.has(k) || o.at(k).type != JsonVal::Number) g4df_fail(std::string("config needs integer ") + k);
+        return (int)o.at(k).as_int();
+    };
+    auto req_num = [](const JsonVal& o, const char* k) -> double {
+        if (!o.has(k) || o.at(k).type != JsonVal::Number) g4df_fail(std::string("config needs number ") + k);
+        return o.at(k).as_double();
+    };
+    if (!root.has("architectures") || root.at("architectures").type != JsonVal::Array ||
+        root.at("architectures").arr.size() != 1 || root.at("architectures").arr[0].as_str() != "DFlashDraftModel") {
+        g4df_fail("architectures must be [\"DFlashDraftModel\"] (DFlash2 drafters need the selector / conv path)");
+    }
+    if (!root.has("hidden_act") || root.at("hidden_act").as_str() != "silu") g4df_fail("hidden_act must be silu");
+    if (root.has("attention_bias") && root.at("attention_bias").as_bool(true)) g4df_fail("attention_bias must be false");
+    if (!root.has("dflash_config") || root.at("dflash_config").type != JsonVal::Object) g4df_fail("config needs dflash_config");
+    const JsonVal& dc = root.at("dflash_config");
+
+    cfg_.hidden_size       = req_int(root, "hidden_size");
+    cfg_.intermediate_size = req_int(root, "intermediate_size");
+    cfg_.num_layers        = req_int(root, "num_hidden_layers");
+    cfg_.num_heads         = req_int(root, "num_attention_heads");
+    cfg_.num_kv_heads      = req_int(root, "num_key_value_heads");
+    cfg_.head_dim          = req_int(root, "head_dim");
+    cfg_.vocab_size        = req_int(root, "vocab_size");
+    cfg_.rms_norm_eps      = (float)req_num(root, "rms_norm_eps");
+    cfg_.block_size        = dc.has("block_size") ? req_int(dc, "block_size") : req_int(root, "block_size");
+    cfg_.mask_token_id     = req_int(dc, "mask_token_id");
+    if (root.has("rope_parameters") && root.at("rope_parameters").type == JsonVal::Object) {
+        const JsonVal& rp = root.at("rope_parameters");
+        if (rp.has("rope_type") && rp.at("rope_type").as_str() != "default") g4df_fail("rope_type must be default");
+        cfg_.rope_theta = req_num(rp, "rope_theta");
+    } else {
+        cfg_.rope_theta = req_num(root, "rope_theta");
+    }
+    if (root.has("rope_scaling") && root.at("rope_scaling").type != JsonVal::Null) g4df_fail("rope_scaling is not supported");
+    // z-lab/dflash _draft_value: dflash_config first, then the top-level key.
+    auto draft_num = [&](const char* k, double dflt) -> double {
+        if (dc.has(k) && dc.at(k).type != JsonVal::Null) return req_num(dc, k);
+        if (root.has(k) && root.at(k).type != JsonVal::Null) return req_num(root, k);
+        return dflt;
+    };
+    cfg_.final_logit_softcapping = (float)draft_num("final_logit_softcapping", 0.0);
+    if (draft_num("output_multiplier", 1.0) != 1.0) g4df_fail("output_multiplier != 1 is not supported");
+    // Block embeddings: the target's scaled embedding (Gemma: bf16(sqrt(H))) times input_embedding_scale, as in
+    // z-lab/dflash model_mlx.py (the backend that lists Gemma 4). The Transformers backend (Qwen3 / Llama only) reads
+    // the raw rows; XE_G4DF_EMB_SCALE=1 selects that for A/B (measured: lower acceptance on Gemma-4-12B).
+    const float target_scale = bf16_round(std::sqrt((float)target_.cfg_.hidden_size));
+    cfg_.input_embedding_scale = target_scale * (float)draft_num("input_embedding_scale", 1.0);
+    if (const char* e = std::getenv("XE_G4DF_EMB_SCALE")) {
+        const std::string s(e);
+        if (s == "1") cfg_.input_embedding_scale = (float)draft_num("input_embedding_scale", 1.0);
+        else if (s != "sqrt") g4df_fail("XE_G4DF_EMB_SCALE must be 1 or sqrt (got '" + s + "')");
+    }
+
+    if (!dc.has("target_layer_ids") || dc.at("target_layer_ids").type != JsonVal::Array) {
+        g4df_fail("dflash_config needs target_layer_ids");
+    }
+    for (const auto& v : dc.at("target_layer_ids").arr) {
+        if (v.type != JsonVal::Number) g4df_fail("target_layer_ids must be integers");
+        cfg_.target_layer_ids.push_back((int)v.as_int());
+    }
+    n_taps_ = (int)cfg_.target_layer_ids.size();
+
+    const bool use_sw = root.has("use_sliding_window") ? root.at("use_sliding_window").as_bool(false) : true;
+    cfg_.sliding_window = root.has("sliding_window") && root.at("sliding_window").type == JsonVal::Number
+                          ? (int)root.at("sliding_window").as_int() : 0;
+    const bool has_causal = root.has("is_causal") && root.at("is_causal").type == JsonVal::Bool;
+    const bool causal_all = has_causal && root.at("is_causal").as_bool();
+    std::vector<std::string> lt(cfg_.num_layers, "full_attention");
+    if (root.has("layer_types") && root.at("layer_types").type == JsonVal::Array) {
+        const auto& arr = root.at("layer_types").arr;
+        if ((int)arr.size() != cfg_.num_layers) g4df_fail("layer_types size != num_hidden_layers");
+        for (int i = 0; i < cfg_.num_layers; ++i) lt[i] = arr[i].as_str();
+    }
+    for (int i = 0; i < cfg_.num_layers; ++i) {
+        if (lt[i] != "sliding_attention" && lt[i] != "full_attention") g4df_fail("unknown layer type " + lt[i]);
+        const bool sl = (lt[i] == "sliding_attention") && use_sw;
+        // The context ring of a sliding layer holds exactly sliding_window keys, and one ingest launch stores up to
+        // 8 consecutive positions: a window below the block size would wrap inside one launch.
+        if (sl && cfg_.sliding_window < kMaxBlock) {
+            g4df_fail("sliding_attention layers need sliding_window >= " + std::to_string(kMaxBlock));
+        }
+        cfg_.is_sliding.push_back(sl);
+        cfg_.is_causal.push_back(has_causal ? causal_all : (lt[i] == "sliding_attention"));
+    }
+
+    const auto& tc = target_.cfg_;
+    if (cfg_.hidden_size != tc.hidden_size) g4df_fail("hidden_size differs from the target");
+    if (cfg_.vocab_size != tc.vocab_size) g4df_fail("vocab_size differs from the target");
+    if (cfg_.head_dim != 128) g4df_fail("head_dim must be 128");
+    if (cfg_.num_heads % cfg_.num_kv_heads != 0 || cfg_.num_heads / cfg_.num_kv_heads > 16) g4df_fail("unsupported GQA ratio");
+    if (cfg_.hidden_size % 128 != 0 || cfg_.intermediate_size % 128 != 0) g4df_fail("H and I must be multiples of 128");
+    if (cfg_.mask_token_id < 0 || cfg_.mask_token_id >= cfg_.vocab_size) g4df_fail("mask_token_id outside the vocabulary");
+    if (cfg_.block_size < 2) g4df_fail("block_size must be >= 2 (anchor + at least one mask)");
+    if (n_taps_ < 1) g4df_fail("target_layer_ids is empty");
+    for (int L : cfg_.target_layer_ids) {
+        if (L < 0 || L >= tc.num_layers) g4df_fail("target layer id " + std::to_string(L) + " outside the target");
+    }
+}
+
+void Gemma4DFlashDrafter::load_kernels(const std::string& kernel_dir) {
+    const std::string flags = "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread";
+    const std::string flags128 = "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt";
+    mod_df2_      = l0_.load_module(kernel_dir, "qwen3_dflash2", flags);
+    mod_q4df_     = l0_.load_module(kernel_dir, "qwen4_dflash2", flags);
+    mod_q4df_128_ = l0_.load_module(kernel_dir, "qwen4_dflash2_decode128", flags128);
+    mod_q4_128_   = l0_.load_module(kernel_dir, "qwen4_ops_decode128", flags128);
+    k_rmsnorm_     = l0_.get_kernel(mod_df2_, "dflash2_rmsnorm_plain_bf16");
+    k_add_rmsnorm_ = l0_.get_kernel(mod_df2_, "dflash2_add_rmsnorm_plain_bf16");
+    k_embed_blk_   = l0_.get_kernel(mod_df2_, "dflash2_embed_block_bf16");
+    k_ctx_kv_      = l0_.get_kernel(mod_df2_, "dflash2_ctx_kv_norm_rope_store_bf16");
+    k_taps_gather_ = l0_.get_kernel(mod_q4df_, "q4df_taps_gather_bf16");
+    k_qkv_rope_    = l0_.get_kernel(mod_q4df_, "q4df_qkv_norm_rope_bf16");
+    k_attn_split_  = l0_.get_kernel(mod_q4df_, "q4df_block_attn_split_bf16");
+    k_attn_merge_  = l0_.get_kernel(mod_q4df_, "q4df_attn_merge_bf16");
+    k_i8_nosplit_  = l0_.get_kernel(mod_q4df_128_, "q4df_i8_dpas_m8_nosplit");
+    k_i8_ks8_      = l0_.get_kernel(mod_q4df_128_, "q4df_i8_dpas_m8_ks8");
+    k_i8_ks16_     = l0_.get_kernel(mod_q4df_128_, "q4df_i8_dpas_m8_ks16");
+    k_actq8_       = l0_.get_kernel(mod_q4_128_, "qwen4_actq8_rows");
+    k_silu_mul_    = l0_.get_kernel(target_.mod_ops_, "silu_mul_bf16");
+}
+
+void Gemma4DFlashDrafter::load_weights(const std::string& draft_dir) {
+    const int64_t H = cfg_.hidden_size, I = cfg_.intermediate_size;
+    const int64_t Hq = cfg_.num_heads, Hkv = cfg_.num_kv_heads, D = cfg_.head_dim;
+    // INT8 weights + scales and the per-layer K/V caches.
+    size_t want = (size_t)(H * n_taps_ * H) + (size_t)cfg_.num_layers * (size_t)((Hq + 2 * Hkv) * D * H + H * Hq * D + 3 * I * H);
+    for (int l = 0; l < cfg_.num_layers; ++l) {
+        const int cap = cfg_.is_sliding[l] ? std::min(target_.max_seq_, cfg_.sliding_window) : target_.max_seq_;
+        want += (size_t)cap * Hkv * D * 2 * 2;
+    }
+    l0_.check_vram_budget(want, "DFlash (Gemma-4) drafter");
+
+    SafetensorsStore st;
+    st.open_dir(draft_dir);
+    fc_ = int8_rows(l0_, {&expect_bf16(st, "fc.weight", {H, n_taps_ * H})}, n_taps_ * H);
+    hidden_norm_w_ = upload_bf16(l0_, expect_bf16(st, "hidden_norm.weight", {H}));
+    final_norm_w_  = upload_bf16(l0_, expect_bf16(st, "norm.weight", {H}));
+
+    layers_.resize(cfg_.num_layers);
+    for (int l = 0; l < cfg_.num_layers; ++l) {
+        const std::string p = "layers." + std::to_string(l) + ".";
+        auto& lw = layers_[l];
+        lw.input_layernorm          = upload_bf16(l0_, expect_bf16(st, p + "input_layernorm.weight", {H}));
+        lw.post_attention_layernorm = upload_bf16(l0_, expect_bf16(st, p + "post_attention_layernorm.weight", {H}));
+        lw.q_norm = upload_bf16(l0_, expect_bf16(st, p + "self_attn.q_norm.weight", {D}));
+        lw.k_norm = upload_bf16(l0_, expect_bf16(st, p + "self_attn.k_norm.weight", {D}));
+        lw.qkv = int8_rows(l0_, {&expect_bf16(st, p + "self_attn.q_proj.weight", {Hq * D, H}),
+                                 &expect_bf16(st, p + "self_attn.k_proj.weight", {Hkv * D, H}),
+                                 &expect_bf16(st, p + "self_attn.v_proj.weight", {Hkv * D, H})}, H);
+        // K|V rows of the fused projection: VNNI blocks are [N/16][K/32][8][16] uint32, so row block q_rows/16 starts
+        // at uint32 offset (q_rows / 16) * (K / 32) * 128 (q_rows % 16 == 0).
+        lw.kv = lw.qkv;
+        lw.kv.N = (int)(2 * Hkv * D);
+        lw.kv.q_pack = static_cast<uint32_t*>(lw.qkv.q_pack) + (size_t)(Hq * D / 16) * (size_t)(H / 32) * 128;
+        lw.kv.d_row  = static_cast<float*>(lw.qkv.d_row) + (size_t)(Hq * D);
+        lw.o = int8_rows(l0_, {&expect_bf16(st, p + "self_attn.o_proj.weight", {H, Hq * D})}, Hq * D);
+        lw.gate_up = int8_rows(l0_, {&expect_bf16(st, p + "mlp.gate_proj.weight", {I, H}),
+                                     &expect_bf16(st, p + "mlp.up_proj.weight", {I, H})}, H);
+        lw.down = int8_rows(l0_, {&expect_bf16(st, p + "mlp.down_proj.weight", {H, I})}, I);
+
+        lw.causal = cfg_.is_causal[l] ? 1 : 0;
+        if (cfg_.is_sliding[l]) {
+            lw.window = cfg_.sliding_window;
+            lw.ring_cap = std::min(target_.max_seq_, cfg_.sliding_window);
+        } else {
+            lw.window = target_.max_seq_ + 64; // every context key
+            lw.ring_cap = target_.max_seq_;
+        }
+        const size_t kv_bytes = (size_t)lw.ring_cap * Hkv * D * 2;
+        lw.k_cache = l0_.alloc_device(kv_bytes, 64);
+        lw.v_cache = l0_.alloc_device(kv_bytes, 64);
+        l0_.memset_zero(lw.k_cache, kv_bytes);
+        l0_.memset_zero(lw.v_cache, kv_bytes);
+    }
+    l0_.sync();
+    st.close_all();
+
+    // Qwen3RotaryEmbedding default: inv_freq[i] = theta^(-2i / D)
+    std::vector<float> inv_f(D / 2);
+    for (int i = 0; i < D / 2; ++i) inv_f[i] = (float)(1.0 / std::pow(cfg_.rope_theta, (double)(2 * i) / (double)D));
+    d_inv_freq_ = l0_.alloc_device(inv_f.size() * sizeof(float), 64);
+    l0_.h2d(d_inv_freq_, inv_f.data(), inv_f.size() * sizeof(float));
+    l0_.sync();
+}
+
+void Gemma4DFlashDrafter::alloc_scratch() {
+    const size_t H = cfg_.hidden_size, I = cfg_.intermediate_size;
+    const size_t Hq = cfg_.num_heads, Hkv = cfg_.num_kv_heads, D = cfg_.head_dim, V = cfg_.vocab_size;
+    const size_t R = kMaxBlock;
+    num_lm_wg_ = (int)((V + 1023) / 1024);
+    d_ctx_in_   = l0_.alloc_device(R * n_taps_ * H * 2, 64);
+    d_fc_out_   = l0_.alloc_device(R * H * 2, 64);
+    d_ctx_norm_ = l0_.alloc_device(R * H * 2, 64);
+    d_ctx_kv_   = l0_.alloc_device(R * 2 * Hkv * D * 2, 64);
+    d_h_        = l0_.alloc_device(R * H * 2, 64);
+    d_norm_     = l0_.alloc_device(R * H * 2, 64);
+    d_qkv_      = l0_.alloc_device(R * (Hq + 2 * Hkv) * D * 2, 64);
+    d_q_        = l0_.alloc_device(R * Hq * D * 2, 64);
+    d_kb_       = l0_.alloc_device(R * Hkv * D * 2, 64);
+    d_vb_       = l0_.alloc_device(R * Hkv * D * 2, 64);
+    d_part_o_   = l0_.alloc_device(R * Hq * kMaxSplits * D * 4, 64);
+    d_part_ml_  = l0_.alloc_device(R * Hq * kMaxSplits * 2 * 4, 64);
+    d_attn_out_ = l0_.alloc_device(R * Hq * D * 2, 64);
+    d_o_out_    = l0_.alloc_device(R * H * 2, 64);
+    d_mlp_gu_   = l0_.alloc_device(R * 2 * I * 2, 64);
+    d_mlp_act_  = l0_.alloc_device(R * I * 2, 64);
+    d_mlp_out_  = l0_.alloc_device(R * H * 2, 64);
+    const size_t max_k = std::max<size_t>({n_taps_ * H, I, Hq * D, H});
+    d_xi8_      = l0_.alloc_device(R * max_k, 64);
+    d_xsx_      = l0_.alloc_device(R * sizeof(float), 64);
+    d_anchor_   = l0_.alloc_device(64, 64);
+    d_logits_   = l0_.alloc_device(8 * V * sizeof(float), 64);
+    d_wg_val_   = l0_.alloc_device(R * num_lm_wg_ * sizeof(float), 64);
+    d_wg_idx_   = l0_.alloc_device(R * num_lm_wg_ * sizeof(int), 64);
+    d_out_tok_  = l0_.alloc_device(R * sizeof(int), 64);
+    d_tk_part_val_ = l0_.alloc_device(R * 128 * 64 * sizeof(float), 64);
+    d_tk_part_idx_ = l0_.alloc_device(R * 128 * 64 * sizeof(int), 64);
+    d_tk_val_   = l0_.alloc_device(R * 64 * sizeof(float), 64);
+    d_tk_idx_   = l0_.alloc_device(R * 64 * sizeof(int), 64);
+    h_anchor_   = static_cast<int*>(l0_.alloc_host(64, 64));
+    h_out_tok_  = static_cast<int*>(l0_.alloc_host(R * sizeof(int), 64));
+    h_tk_val_   = static_cast<float*>(l0_.alloc_host(R * 64 * sizeof(float), 64));
+    h_tk_idx_   = static_cast<int*>(l0_.alloc_host(R * 64 * sizeof(int), 64));
+}
+
+// y[B, N] = x[B, K] W^T: row-wise INT8 activations, then XMX i8 DPAS with exact int32 sums, 8 rows per launch.
+void Gemma4DFlashDrafter::launch_proj(void* x, const Q4Linear& w, void* y, int B) {
+    const int N = w.N, K = w.K;
+    l0_.launch(k_actq8_, (uint32_t)B, 1, 1, 256, 1, 1, x, d_xi8_, d_xsx_, K);
+    for (int s = 0; s < B; s += 8) {
+        const int m = std::min(8, B - s);
+        void* xi = static_cast<int8_t*>(d_xi8_) + (size_t)s * K;
+        void* sx = static_cast<float*>(d_xsx_) + s;
+        void* ys = static_cast<uint16_t*>(y) + (size_t)s * N;
+        if (N >= 4096) {
+            l0_.launch(k_i8_nosplit_, (uint32_t)((N + 127) / 128), 1, 1, 128, 1, 1, xi, sx, w.q_pack, w.d_row, ys, m, N, K);
+        } else if (N >= 1024) {
+            l0_.launch(k_i8_ks8_, (uint32_t)((N + 31) / 32), 1, 1, 256, 1, 1, xi, sx, w.q_pack, w.d_row, ys, m, N, K);
+        } else {
+            l0_.launch(k_i8_ks16_, (uint32_t)(N / 16), 1, 1, 256, 1, 1, xi, sx, w.q_pack, w.d_row, ys, m, N, K);
+        }
+    }
+}
+
+void Gemma4DFlashDrafter::ingest_context(int pos0, int n, int r0) {
+    if (n < 1 || r0 < 0 || r0 + n > target_.max_batch_) g4df_fail("ingest_context rows out of range");
+    if (pos0 < 0 || pos0 + n > target_.max_seq_) g4df_fail("ingest_context positions out of range");
+    const int H = cfg_.hidden_size;
+    const int Hkv = cfg_.num_kv_heads;
+    const int tap_rows = target_.max_batch_;
+    for (int s = 0; s < n; s += 8) {
+        const int m = std::min(8, n - s);
+        l0_.launch(k_taps_gather_, (uint32_t)((n_taps_ * H / 8 + 63) / 64), (uint32_t)m, 1, 64, 1, 1,
+                   target_.d_tap_buf_, d_ctx_in_, H, n_taps_, tap_rows, r0 + s);
+        launch_proj(d_ctx_in_, fc_, d_fc_out_, m);
+        l0_.launch(k_rmsnorm_, (uint32_t)m, 1, 1, 256, 1, 1, d_fc_out_, hidden_norm_w_, d_ctx_norm_, H, cfg_.rms_norm_eps);
+        for (const auto& lw : layers_) {
+            launch_proj(d_ctx_norm_, lw.kv, d_ctx_kv_, m);
+            l0_.launch(k_ctx_kv_, (uint32_t)Hkv, (uint32_t)m, 1, 64, 1, 1,
+                       d_ctx_kv_, lw.k_norm, d_inv_freq_, lw.k_cache, lw.v_cache,
+                       pos0 + s, Hkv, lw.ring_cap, cfg_.rms_norm_eps);
+        }
+    }
+    target_.imm_dirty_ = true;
+}
+
+void Gemma4DFlashDrafter::propose(int anchor_tok, int anchor_pos, int K, int* draft_out,
+                                  const SamplingParams* sp, Sampler* sampler, int q_top_k,
+                                  std::vector<std::vector<int>>* q_ids, std::vector<std::vector<float>>* q_probs) {
+    if (K < 1 || K > max_draft()) g4df_fail("propose K must be in 1.." + std::to_string(max_draft()));
+    if (anchor_tok < 0 || anchor_tok >= cfg_.vocab_size) g4df_fail("anchor token outside the vocabulary");
+    if (anchor_pos < 0 || anchor_pos + K >= target_.max_seq_) g4df_fail("propose positions out of range");
+    if (q_top_k < 0 || q_top_k > 64 || (q_top_k > 0 && (!sp || !sampler || !q_ids || !q_probs))) {
+        g4df_fail("propose sampled drafting needs top_k in 1..64 and a sampler");
+    }
+    // The draft block: anchor + K masks, or a longer all-mask tail (XE_G4DF_BLOCK, up to the trained block_size)
+    // whose extra rows only shape attention; logits come from rows 1..K.
+    const int B = std::max(1 + K, draft_block_);
+    const int H = cfg_.hidden_size;
+    const int I = cfg_.intermediate_size;
+    const int Hq = cfg_.num_heads;
+    const int Hkv = cfg_.num_kv_heads;
+    const int G = Hq / Hkv;
+    const int V = cfg_.vocab_size;
+    const float attn_scale = 1.0f / std::sqrt((float)cfg_.head_dim);
+
+    h_anchor_[0] = anchor_pos;
+    h_anchor_[1] = anchor_tok;
+    l0_.h2d(d_anchor_, h_anchor_, 2 * sizeof(int));
+    l0_.launch(k_embed_blk_, (uint32_t)((H + 255) / 256), (uint32_t)B, 1, 256, 1, 1,
+               target_.embed_tokens_, d_h_, anchor_tok, cfg_.mask_token_id, H, cfg_.input_embedding_scale);
+    l0_.launch(k_rmsnorm_, (uint32_t)B, 1, 1, 256, 1, 1, d_h_, layers_[0].input_layernorm, d_norm_, H, cfg_.rms_norm_eps);
+
+    for (int l = 0; l < cfg_.num_layers; ++l) {
+        const auto& lw = layers_[l];
+        launch_proj(d_norm_, lw.qkv, d_qkv_, B);
+        l0_.launch(k_qkv_rope_, (uint32_t)(Hq + Hkv), (uint32_t)B, 1, 64, 1, 1,
+                   d_qkv_, lw.q_norm, lw.k_norm, d_inv_freq_, d_q_, d_kb_, d_vb_, d_anchor_, Hq, Hkv, cfg_.rms_norm_eps);
+        const int n_ctx = std::min(anchor_pos, lw.window - 1);
+        const int splits = std::max(1, std::min(kMaxSplits, (n_ctx + B + 127) / 128));
+        l0_.launch(k_attn_split_, (uint32_t)Hkv, (uint32_t)B, (uint32_t)splits, (uint32_t)(16 * G), 1, 1,
+                   d_q_, lw.k_cache, lw.v_cache, d_kb_, d_vb_, d_part_o_, d_part_ml_, d_anchor_,
+                   B, Hq, Hkv, lw.window, lw.ring_cap, lw.causal, attn_scale);
+        l0_.launch(k_attn_merge_, (uint32_t)Hq, (uint32_t)B, 1, 16, 1, 1, d_part_o_, d_part_ml_, d_attn_out_, Hq, splits);
+        launch_proj(d_attn_out_, lw.o, d_o_out_, B);
+        l0_.launch(k_add_rmsnorm_, (uint32_t)B, 1, 1, 256, 1, 1,
+                   d_h_, d_o_out_, lw.post_attention_layernorm, d_norm_, H, cfg_.rms_norm_eps);
+        launch_proj(d_norm_, lw.gate_up, d_mlp_gu_, B);
+        l0_.launch(k_silu_mul_, (uint32_t)((I + 255) / 256), (uint32_t)B, 1, 256, 1, 1, d_mlp_gu_, d_mlp_act_, I);
+        launch_proj(d_mlp_act_, lw.down, d_mlp_out_, B);
+        void* next_w = (l + 1 < cfg_.num_layers) ? layers_[l + 1].input_layernorm : final_norm_w_;
+        l0_.launch(k_add_rmsnorm_, (uint32_t)B, 1, 1, 256, 1, 1, d_h_, d_mlp_out_, next_w, d_norm_, H, cfg_.rms_norm_eps);
+    }
+
+    // Draft head over block rows 1..K: target tied embedding [V, H] + softcap.
+    void* norm_rows = static_cast<uint16_t*>(d_norm_) + (size_t)H;
+    l0_.launch(target_.k_lm_head_xmx_, (uint32_t)((V + 127) / 128), (uint32_t)((K + 15) / 16), 1, 64, 1, 1,
+               norm_rows, target_.embed_tokens_, d_logits_, K, V, H, cfg_.final_logit_softcapping);
+    if (q_top_k == 0) {
+        l0_.launch(target_.k_argmax_s1_, (uint32_t)num_lm_wg_, (uint32_t)K, 1, 256, 1, 1,
+                   d_logits_, d_wg_val_, d_wg_idx_, V, num_lm_wg_);
+        l0_.launch(target_.k_argmax_s2_, (uint32_t)K, 1, 1, 256, 1, 1, d_wg_val_, d_wg_idx_, d_out_tok_, num_lm_wg_);
+        l0_.d2h(h_out_tok_, d_out_tok_, (size_t)K * sizeof(int));
+        l0_.sync();
+        for (int i = 0; i < K; ++i) draft_out[i] = h_out_tok_[i];
+        return;
+    }
+    const int num_wg = 128;
+    l0_.launch(target_.k_topk_s1_, (uint32_t)num_wg, (uint32_t)K, 1, 256, 1, 1,
+               d_logits_, d_tk_part_val_, d_tk_part_idx_, V, q_top_k, num_wg);
+    l0_.launch(target_.k_topk_s2_, 1, (uint32_t)K, 1, 256, 1, 1,
+               d_tk_part_val_, d_tk_part_idx_, d_tk_val_, d_tk_idx_, num_wg * q_top_k, q_top_k, V);
+    l0_.d2h(h_tk_val_, d_tk_val_, (size_t)K * q_top_k * sizeof(float));
+    l0_.d2h(h_tk_idx_, d_tk_idx_, (size_t)K * q_top_k * sizeof(int));
+    l0_.sync();
+    q_ids->resize(K);
+    q_probs->resize(K);
+    for (int i = 0; i < K; ++i) {
+        draft_out[i] = sampler->sample_topk_with_probs(h_tk_val_ + (size_t)i * q_top_k, h_tk_idx_ + (size_t)i * q_top_k,
+                                                       q_top_k, *sp, (*q_ids)[i], (*q_probs)[i]);
+    }
+}
+
+} // namespace xe2

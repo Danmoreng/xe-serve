@@ -1046,6 +1046,51 @@ kernel void gemma4_post_ffn_combine_bf16(
     }
 }
 
+
+// 10b. Fused Dense Gemma-4 Post-FFN (RMSNorm + Residual Add + Layer Scalar, arbitrary H)
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void gemma4_dense_post_ffn_bf16(
+    global const ushort* restrict mlp_out,
+    global const ushort* restrict w_post,
+    global const ushort* restrict residual,
+    global const ushort* restrict layer_scalar_ptr,
+    global ushort* restrict out,
+    const int H,
+    const float eps
+) {
+    int m = (int)get_group_id(0);
+    int lid = (int)get_local_id(0);
+    int sg = lid >> 4;
+    int lane = lid & 15;
+
+    local float sg_sums[16];
+    global const ushort* x = mlp_out + (long)m * H;
+    global const ushort* res = residual + (long)m * H;
+    global ushort* dst = out + (long)m * H;
+
+    float s = 0.0f;
+    for (int i = lid; i < H; i += 256) {
+        float v = bf16_to_f32(x[i]);
+        s = fma(v, v, s);
+    }
+    s = sub_group_reduce_add(s);
+    if (lane == 0) sg_sums[sg] = s;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg == 0) {
+        float t = sub_group_reduce_add(sg_sums[lane]);
+        if (lane == 0) sg_sums[0] = rsqrt(t / (float)H + eps);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float inv = sg_sums[0];
+    float lscale = bf16_to_f32(layer_scalar_ptr[0]);
+
+    for (int i = lid; i < H; i += 256) {
+        float pn = bf16_to_f32(f32_to_bf16(bf16_to_f32(x[i]) * inv * bf16_to_f32(w_post[i])));
+        float added = bf16_to_f32(f32_to_bf16(pn + bf16_to_f32(res[i])));
+        dst[i] = f32_to_bf16(added * lscale);
+    }
+}
+
 // 11. High-bandwidth BF16 Tied LM-Head GEMV + Softcap (already hitting 525 GB/s = 100% silicon!)
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void lm_head_bf16_gemv_softcap(
