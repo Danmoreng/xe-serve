@@ -9,6 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
+- **Live generation throughput:** `xe_serve_live_generation_tokens_total` counts tokens as the backend produces them, including the first token and terminal EOS. Streaming, stop-string filtering, and a disconnected client do not drop tokens already counted. Tokens counted before a request fails stay in the live counter. `xe_serve_generation_tokens_total` is still updated only when the backend returns request statistics, and `xe_serve_decode_tokens_total` still excludes the prefill token (PR #44, `@Danmoreng`).
 - **`--moe-host-gb` near-mirror hint (Issue #40):** when a value caps tier 2 below the routed-expert size but RAM could hold the full mirror, startup prints the value that removes all tier-3 NVMe reads.
 - **Native Intel Arc Pro B50 Community Hardware Receipts (`docs/HARDWARE-SETUP-GUIDE.md`):**
   - Added the first native `Arc Pro B50 (16 GB, bmg_g21, 8086:e212)` measurements for `Qwen4-35B-A3B-XeBit4.3` contributed by `@VisorDTE` (Issue #40): the `6K–64K` synthetic sweep (`39.3–43.6 tok/s` decode, `1,603–1,797 tok/s` prefill), an `82`-request production workload (`42.3 tok/s` decode, `84.9%` prefix-cache reuse, `4,017 tok/s` effective prefill), and the `--moe-host-gb` `12 GiB` vs `8 GiB` comparison.

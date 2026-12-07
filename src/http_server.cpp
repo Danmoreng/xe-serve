@@ -1415,9 +1415,9 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
         return stop_requested() || peer_disconnected();
     };
 
+    p.greq.on_generated_token = [&metrics] { metrics.record_live_token(); };
     try {
         r.stats = generate_fn(p.greq, [&](int32_t tid, const xe2::TokenLogprobInfo* info) -> bool {
-            metrics.record_live_token();
             if (stop_requested()) return false;
             if ((++cb_tok_count & 3) == 0) {
                 if (peer_disconnected()) return false;
