@@ -5,6 +5,8 @@ Quick-start routes, exact launch commands, and honest performance expectations f
 > **Measurement & Claim Boundary:**
 > - **`[measured B70]`**: Measured directly on `1× Intel Arc Pro B70` (`bmg_g31`, `30.30 GiB` usable VRAM, `608 GB/s` HBM/GDDR, PCIe 4.0 x8).
 > - **`[measured capped-B70]`**: Measured on B70 using `--vram-cap` to enforce `15.0 / 11.2 / 9.2 GiB` VRAM budgets (validates VRAM residency, MoE slot count `K`, LRU hit rate, PCIe/NVMe transfer overhead, and `ndiff = 0` parity).
+> - **`[measured native B50]`**: Measured by the community on a real `1× Intel Arc Pro B50` (`bmg_g21`, PCI `8086:e212`) — `@VisorDTE`, Issue #40, `v0.6.0`. See Section C.
+> - **`[measured native B65]`**: Measured by the community on a real `1× Intel Arc Pro B65` (`bmg_g31`, `0xe222`) — `@timnevits`, Issue #36, `v0.6.0`. See Section D2.
 > - **`[derived bmg_g21]`**: Bandwidth-scaled estimate for native `Arc B570` (`380 GB/s`), `Arc B580` (`456 GB/s`), `Arc Pro B50` (`224 GB/s`), and `Arc Pro B60` (`456 GB/s`) until measured on native `bmg_g21` hardware. All **19/19** AOT kernel modules compile with **0 B register spill** for both `bmg_g21` and `bmg_g31`.
 
 ---
@@ -20,6 +22,7 @@ Quick-start routes, exact launch commands, and honest performance expectations f
    ./build/xe-serve --version   # xe-serve 0.7.1
    ```
 3. **Bit-exact serving note:** Default `--serve` enables the Tier-2 hybrid prefix cache (aligned to natural 64-row GDN boundaries since PR #30, with async GPU D2D+BCS capture in `v0.7.1`). Pass `--no-prefix-cache` if you need to disable caching altogether.
+4. **Keep the display off the inference GPU (Issue #29):** A desktop compositor (or browser) rendering on the same Arc card throttles decode. Reported symptom on `1× Arc Pro B70` (`Qwen4-35B-A3B-XeBit4.9`): GPU utilization stuck at `43–55%` and serial decode at about half speed. Fix: move all monitors to the iGPU (or run the card headless). Community result on `v0.7.1`: serial decode **`75.5 tok/s`** with the desktop on the card → **`107.8 tok/s`** after moving the display off it. One CPU core at `100%` during decode is normal (`L0Runtime::sync()` busy-waits on `zeCommandListHostSynchronize` for low-latency completion).
 
 ---
 
@@ -57,14 +60,23 @@ Quick-start routes, exact launch commands, and honest performance expectations f
   - `128K` with `--kv-quant int8`: **`97.7 tok/s`** (`+920` extra MoE slots vs BF16 KV, `ndiff=0`) `[measured capped-B70 @ 11.2 GiB]`.
   - `8K` prefill (prefix cache off, T3 layer-major automatic): **`3,538 tok/s`** (`1.91×` vs chunk-major, `-65.5%` H2D) `[measured capped-B70]`.
 
-### C. `1× Intel Arc Pro B50` (`16 GB` VRAM, `bmg_g21`)
+### C. `1× Intel Arc Pro B50` (`16 GB` VRAM, `bmg_g21`) — Native Community Verified (`@VisorDTE`)
 - **Best models:** `Qwen4-35B-A3B-XeBit4.3` (`64K` BF16 KV or `128K+` with `--kv-quant int8`, + DFlash-2), `Gemma-4-26B-A4B` (nearly resident).
 - **Copy-paste launch:**
   ```bash
   ./build/xe-serve --model /path/to/Qwen4-35B-A3B-XeBit4.3     --moe-cache-slots auto --max-seq 65536 --no-vision --no-mtp --serve
   ```
 - **What to expect:**
-  - `Qwen4-35B-A3B-XeBit4.3`: **`104.5 tok/s`** (`K=187`, `97.8%` hit, `ndiff=0`) `[measured capped-B70 @ 15.0 GiB]`. Note: Pro B50 has narrower memory bandwidth (`224 GB/s`) than B580 (`456 GB/s`) / B70 (`608 GB/s`), so native decode is bandwidth-proportional (`~40–50 tok/s` plain, `~65–85 tok/s` with DFlash-2 `[derived bmg_g21]`) while holding far larger context and higher VRAM hit rates.
+  - `Qwen4-35B-A3B-XeBit4.3`: **`104.5 tok/s`** (`K=187`, `97.8%` hit, `ndiff=0`) `[measured capped-B70 @ 15.0 GiB]`. Note: Pro B50 has narrower memory bandwidth (`224 GB/s`) than B580 (`456 GB/s`) / B70 (`608 GB/s`), so native decode is bandwidth-proportional (`~40–50 tok/s` plain, `~65–85 tok/s` with DFlash-2 `[derived bmg_g21]`; DFlash-2 not yet tested natively on B50) while holding far larger context and higher VRAM hit rates.
+  - **First native B50 receipt `[measured native B50]`** (`@VisorDTE`, Issue #40, `v0.6.0`). Measured launch (`64K` BF16 KV, `LM4` PLE table streamed from NVMe; `--host/--port` bindings omitted):
+    ```bash
+    ./build/xe-serve --model /path/to/Qwen4-35B-A3B-XeBit4.3     --ngram-table /path/to/Qwen4-35B-A3B-PLE/ngram_lm4_row128.bin     --moe-cache-slots auto --moe-host-gb 12 --max-seq 65536 --no-vision --no-mtp --serve
+    ```
+    - **Synthetic sweep** (single request, greedy, `64–128` new tokens; `prefill / decode tok/s`): `421` → `320.5 / 33.9` (prefill includes the one-time first-request warmup) · `1,534` → `1,023.3 / 43.6` · `5,970` → `1,797.5 / 39.6` · `23,728` → `1,714.1 / 39.3` · `42,957` → `1,634.3 / 42.5` · `63,851` → `1,603.5 / 41.7`. Setting that first row aside, decode holds at **`39.3–43.6 tok/s`** and prefill at **`1,603–1,797 tok/s`** from `6K` to `64K` prompts (**`41.7 tok/s`** decode at `64K`), matching the `~40–50 tok/s` derived band at its lower edge.
+    - **Real workload** (`82` requests from an accounting/RAG extraction job; avg `19,345`-token prompt, `124`-token output, `84.9%` prefix-cache reuse): **`42.3 tok/s`** decode, **`608 tok/s`** real prefill (**`4,017 tok/s`** effective with the prefix cache), **`7.8 s`** per request on average (`71` of `82` requests hit the cache).
+    - **Residency lines:** `K=190 of 256 slots/layer × 40 layers` (`10.06 GiB` VRAM), **`12.09 GiB` pinned host**, Tier-3 `O_DIRECT`; `device total 14.06 GiB of 15.13 GiB`; PLE `LM4_GLOBAL_ROW128, 9.54 GiB, residency=nvme, o_direct=yes`. Load `24.96 s`, health in ~`35 s` (warm page cache).
+    - **`--moe-host-gb` is the decisive knob on this card.** `12 GiB` vs `8 GiB`: decode `41.5–42.2` vs `34.2 tok/s`, cold prefill `702–847` vs `128–256 tok/s`, and a prefill-heavy 7-case run took `164.5–195.7 s` vs `361.0 s` (about **`2.2×`**). `8 GiB` pushes experts onto the NVMe tier.
+    - **Go further — pin the full mirror:** the routed-expert set of `XeBit4.3` is `~13.6 GiB` (`13.55 GiB` full pinned mirror reported on B65, Issue #36). `--moe-host-gb 12` caps Tier 2 below that, so the coldest experts still come from NVMe. Raise it to `--moe-host-gb 14` (or leave `auto`, which pins the full set whenever `MemAvailable` covers it plus `4 GiB`) to hold every routed expert in pinned host RAM and remove Tier-3 expert reads entirely (startup prints `[moe-cache] tiers: full pinned mirror (...), no tier-3 reads`; the PLE table keeps streaming from NVMe under `residency=nvme`). It fails closed with an actionable message when host RAM cannot hold the mirror.
 
 ### D. `1× Intel Arc Pro B60` (`24 GB` VRAM, `bmg_g21`)
 - **Best models:** `Qwen4-35B-A3B-XeBit4.3` and `Gemma-4-26B-A4B` fit **100% VRAM-resident** (no `--moe-cache-slots` needed!).
@@ -154,7 +166,7 @@ Checkpoint: [`SergiioB/Qwen3.8-Flash-Next-XeBit3`](https://huggingface.co/Sergii
 
 ## 4. Submit Your Native Hardware Results (B570 / B580 / Pro B50 / Pro B60 / B65)
 
-Because we currently only own Arc Pro B70s, all `10-16 GB` and `B60` entries above are either `--vram-cap` fit verifications or bandwidth-scaled estimates until measured natively.
+Because we currently only own Arc Pro B70s, the `10-16 GB` and `B60` entries above are `--vram-cap` fit verifications or bandwidth-scaled estimates until measured natively — except where a `[measured native B50]` (Issue #40) or `[measured native B65]` (Issue #36) receipt is cited.
 
 If you run `xe-serve v0.7.1` on a real **Arc B570, B580, Pro B50, Pro B60, Pro B65**, multi-GPU setup, or **16 GB RAM PC**, please share your measured prefill and decode speeds across multiple context lengths (for example `0K`, `2K`, `8K`, `32K`) plus the `[MoE-Cache]` / `[MoE-Tier]` startup lines:
 

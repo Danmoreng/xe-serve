@@ -160,19 +160,25 @@ What would falsify this section: a measured per-layer routing trace showing hit 
 
 ## 6. Roadmap (estimates are guesses, in engineer-hours)
 
-| Item | Work | Hours | Release |
+The milestones are ordered by dependency and carry no release number or date. An item counts as done only when its check passes.
+
+| Item | Work | Hours | Milestone |
 |---|---|---:|---|
-| A | Loader and `inspect` support, fail-closed on every unported feature; tensor-format census (DNR-014); FP8 block scales; budget planner CLI | 12 | v0.6.1 |
-| B | Engram table builder and reader: row width 256, orders 2-4, token map, primes, header v3, LM4 conversion; golden test against the llama.cpp hash | 20 | v0.6.1 |
-| C | Engram forward kernels (`engram_kv`, gate, injection) | 10 | v0.6.2 |
-| D | mHC Sinkhorn kernels with 0-spill gate on both targets | 14 | v0.6.2 |
-| F | Router scoring variant (6), MXFP4 exact W4A8 tile for decode and prefill (30), `swiglu_limit` (2), subgroup limit for I = 2304 (4) | 42 | v0.6.2 |
-| E | CSA2: compressors, indexer, candidate selection, sparse MQA-512, SWA ring, sinks, YaRN | 60 | v0.6.3 |
-| G | TP=2 expert sharding (half-expert slabs, balanced links); `MoeResidency` for L = 40, E = 384 with NVMe tier | 24 | v0.7.0 |
-| H | Layer-major prefill | 30 | v0.7.0 |
-| J | Per-layer parity against the llama.cpp CPU reference, per-item KL gate, soak | 40 | v0.7.0 |
-| I | CPU-in-place experts (AVX2 GEMV on MXFP4 and XeBit3) | 30 | v0.7.x |
-| K | DSpark drafter (block 5) | 40 | after v0.7.0 |
+| A | Loader and `inspect` support, fail-closed on every unported feature; tensor-format census (DNR-014); FP8 block scales; budget planner CLI | 12 | M1 Groundwork |
+| B | Engram table builder and reader: row width 256, orders 2-4, token map, primes, header v3, LM4 conversion; golden test against the llama.cpp hash | 20 | M1 Groundwork |
+| C | Engram forward kernels (`engram_kv`, gate, injection) | 10 | M2 Kernels |
+| D | mHC Sinkhorn kernels with 0-spill gate on both targets | 14 | M2 Kernels |
+| F | Router scoring variant (6), MXFP4 exact W4A8 tile for decode and prefill (30), `swiglu_limit` (2), subgroup limit for I = 2304 (4) | 42 | M2 Kernels |
+| E | CSA2: compressors, indexer, candidate selection, sparse MQA-512, SWA ring, sinks, YaRN | 60 | M3 Attention |
+| G | TP=2 expert sharding (half-expert slabs, balanced links); `MoeResidency` for L = 40, E = 384 with NVMe tier | 24 | M4 Systems |
+| H | Layer-major prefill | 30 | M4 Systems |
+| J | Per-layer parity against the llama.cpp CPU reference, per-item KL gate, soak | 40 | M4 Systems |
+| I | CPU-in-place experts (AVX2 GEMV on MXFP4 and XeBit3) | 30 | Later |
+| K | DSpark drafter (block 5) | 40 | Later |
+
+- **M1 to M3** together produce the first end-to-end token.
+- **M4** produces the first usable speed number (G), with H and J alongside.
+- **Later** items (I, K) do not block the first token.
 
 Items A to H and J total 252 hours; with I the total is 282 (K excluded). Each item ends in a check: 0-spill on `bmg_g21` and `bmg_g31`, `audit_static.py`, a CPU or GPU golden test, and a same-session control. First token needs A to F plus E; first usable speed number needs G.
 

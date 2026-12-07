@@ -1,18 +1,18 @@
 # Two-stage pipeline parallelism for giant MoE on 2 x B70 (design)
 
-Design for `--pp 2` in xe-serve, aimed at `Qwen3.8-Flash-Next` (180B total, 120.8B routed) on two Arc Pro B70 cards with 60 GiB of host RAM. The `--pp N` engine (P1, P2) is implemented and was run live on Qwen4-35B-A3B XeBit4.3 (section 9). The Flash-Next numbers in sections 3-5 remain models: no Flash-Next checkpoint was loadable on the test host. Every number is labeled **measured**, **[I]** (inferred from arithmetic on stated inputs) or **assumed**. The arithmetic is reproducible from the script in the last section.
+Design for `--pp 2` in xe-serve, aimed at `Qwen3.8-Flash-Next` (180B total, 120.8B routed) on two Arc Pro B70 cards with 60 GiB of host RAM. The `--pp N` engine (P1, P2) is implemented and was run live on Qwen4-35B-A3B XeBit4.3 (section 9) and on Qwen3.8-Flash-Next-XeBit3 (sections 11-13). The Flash-Next numbers in sections 3-5 remain models, written before a Flash-Next checkpoint was loadable on the test host. The checkpoint has since shipped (`SergiioB/Qwen3.8-Flash-Next-XeBit3`) and ran end to end in `v0.7.0` (sections 11 and 13); `v0.7.1` added native vision. Every number is labeled **measured**, **[I]** (inferred from arithmetic on stated inputs) or **assumed**. The arithmetic is reproducible from the script in the last section.
 
 ## 1. Status
 
 | Goal | Ready | Missing |
 |---|---|---|
-| Kernels for the Flash-Next geometry | Yes. E=512, top_k=10, I=640, H=2560 kernels are complete, 0 B spill on `bmg_g21` and `bmg_g31` (`docs/QWEN38-FLASH-NEXT-PORT-CHECKLIST.md`, section D) | Whole-model run needs a checkpoint and the PLE guard (`ple_embed_dim != 2048`) |
+| Kernels for the Flash-Next geometry | Yes. E=512, top_k=10, I=640, H=2560 kernels are complete, 0 B spill on `bmg_g21` and `bmg_g31` (`docs/QWEN38-FLASH-NEXT-PORT-CHECKLIST.md`, section D), and run end to end under the published checkpoint since `v0.7.0` (sections 11 and 13) | None known for this geometry |
 | `--pp N` engine | Yes (P1, P2). Layer-range stages, balanced auto split or `--pp-split`, P2P hop with pinned-host fallback, resident weights or the 3-tier MoE cache. `--pp 2` against `--pp 1` gives identical tokens and logits on Qwen4-35B-A3B XeBit4.3 (section 9) | P3 two windows; layer-major prefill, MTP, DFlash and `--loop` are rejected under `--pp` |
-| Hop transport | Yes. P2P copy measured: 9.5 us mean for 16 KiB (M=1, H=2048), 650 us for 8 MiB (M=512, 12.9 GB/s) | Hop at H=2560 (20 KiB) not measured; it moves the same way (inferred) |
-| XeBit3 fully resident on 2 x 30.3 GiB | Yes, **measured** (section 11): 25.4 and 26.0 GiB allocated per card at `--max-seq 8192`, 4.3 GiB free on the fuller card | Longer context and MTP not run |
+| Hop transport | Yes. P2P copy measured: 9.5 us mean for 16 KiB (M=1, H=2048), 650 us for 8 MiB (M=512, 12.9 GB/s); the 20 KiB hop at H=2560 measures about 10 us at M=1 (section 11) | The H=2560 hop at M > 1 not measured; it moves the same way (inferred) |
+| XeBit3 fully resident on 2 x 30.3 GiB | Yes, **measured** (sections 11 and 13): 25.4 and 26.0 GiB allocated per card at `--max-seq 8192`, 4.3 GiB free on the fuller card; 28.45 and 28.98 GiB at the full `256K` (`262,144`) BF16 KV, 26.97 and 27.51 GiB with `--kv-quant int8` | MTP not run (rejected under `--pp`) |
 | XeBit4.3 | No. 20.9 percent of the experts must live in host RAM **[I]** | Residency work (Track B v2) and a measured miss rate |
 | Drafter for Flash-Next | MTP head only | No DFlash drafter exists for this model |
-| Blog or paper claim | No | A measured PP2 plain-decode number (P4) |
+| Blog or paper claim | The numbers exist: PP2 plain decode **measured** at 72.4 tok/s (`--max-seq 8192`, section 11) and at 70.89 tok/s (`0K`) through 44.00 tok/s (`256K`) in section 13 (`v0.7.0`) | Accuracy against the BF16 model; MTP; a run from a second host (none reported so far) |
 | Upstream PR | No | Engine work is xe-serve-only; the kernel changes are the PR candidates |
 
 ## 2. What PP=2 is, in one picture
@@ -28,7 +28,7 @@ Tensor parallelism (TP=2) splits every layer across both cards and needs one all
 
 ## 3. VRAM and RAM budget
 
-Inputs. Routed parameters: 48 layers x 512 experts x 3 x 2560 x 640 = **120,795,955,200**; 4,915,200 weights per expert. VRAM per card: **30.30 GiB** (Level Zero, measured). Non-expert VRAM per card is taken from the XeStrata IQ3_S run (`docs/qwen38-flash-next/QWEN38-FLASH-NEXT-XESTRATA.md`: dashboard usage 27.7 / 31.7 GiB, expert cache 22.14 / 24.51 GiB): **5.56 GiB on GPU 0 and 7.19 GiB on GPU 1**, which includes dense weights, int8 KV at 262,144 tokens, MTP and scratch. xe-serve's own footprint is **assumed** equal until measured. Bits per weight: XeBit3 = 3 bits + a 16-bit scale per 64 K-elements = **3.25**; XeBit4.3 uses its label, **4.3**. PLE table: 25.6 GiB in host RAM. Host RAM: 60.7 GiB (engine memory guard in the XeStrata run).
+Inputs. Routed parameters: 48 layers x 512 experts x 3 x 2560 x 640 = **120,795,955,200**; 4,915,200 weights per expert. VRAM per card: **30.30 GiB** (Level Zero, measured). Non-expert VRAM per card is taken from the XeStrata IQ3_S run (`docs/qwen38-flash-next/QWEN38-FLASH-NEXT-XESTRATA.md`: dashboard usage 27.7 / 31.7 GiB, expert cache 22.14 / 24.51 GiB): **5.56 GiB on GPU 0 and 7.19 GiB on GPU 1**, which includes dense weights, int8 KV at 262,144 tokens, MTP and scratch. xe-serve's own footprint is **assumed** equal until measured (section 11 measured 2.88 GiB of non-expert weights, twice this figure). Bits per weight: XeBit3 = 3 bits + a 16-bit scale per 64 K-elements = **3.25**; XeBit4.3 uses its label, **4.3**. PLE table: 25.6 GiB in host RAM. Host RAM: 60.7 GiB (engine memory guard in the XeStrata run).
 
 | | XeBit3 (3.25 b/w) | XeBit4.3 |
 |---|---|---|
@@ -90,14 +90,14 @@ Each step ends in a check. Nothing starts on GPU 0 unless the step says so.
 | P1 (done) | Layer-range engine. Add `--pp 2` and a layer split (default 24/24). One `Qwen4Engine` per card owns layers `[a, b)`, its own KV and its own expert cache. Stage 1 owns the final HC norm, lm_head and the MTP head | `top_k=8`, E=256 model, `--pp 2` against `--pp 1`: tokens and logits SHA-256 identical (the same bit-exact contract as the TP=2 tests) |
 | P2 (done) | Hop. Write the 20 KiB x M HC state from stage 0 into a peer-written buffer on stage 1 (`alloc_device_peer`), signal with an epoch flag as the TP all-reduce does. Measure latency with a ping-pong test on two idle cards | Ping-pong latency for 20 KiB and 160 KiB, 10000 round trips, p50 and p99. Replaces every **[I]** latency in this document |
 | P3 | Two windows. Split a verify batch of M tokens into two windows and overlap stage 0 of window 2 with stage 1 of window 1 | Same tokens as P1; step time at M=5 and M=8 against the table in section 4 |
-| P4 | Plain-decode benchmark, XeBit3, resident, M=1 | Kill criterion: below 60 tok/s means the engine overhead, not the architecture, is the problem. Stop and profile before P5 |
+| P4 (done) | Plain-decode benchmark, XeBit3, resident, M=1 | **Measured** in sections 11 and 13: 72.4 tok/s at `--max-seq 8192` and 70.89 tok/s at `--max-seq 4096`, both above the kill line. Kill criterion kept for reference: below 60 tok/s means the engine overhead, not the architecture, is the problem. Stop and profile before P5. Decode at longer contexts is in section 13 (44.00 tok/s at `256K`) |
 | P5 | MTP4 on top of P3, then residency for XeBit4.3 | Measured miss rate per layer; accepted tokens per step; compare with the break-even in section 5 |
 
 Order reason: P1 and P2 are independent of the checkpoint (the E=256 control model runs them). P4 is the first step that produces a number worth publishing.
 
 ## 7. Not tested
 
-- Hop latency at H=2560, all-reduce latency, the 300 and 500 GB/s bandwidths on the full model.
+- Hop latency at H=2560 for M > 1 (M=1 is about 10 us, section 11), all-reduce latency, the 300 and 500 GB/s bandwidths on the full model.
 - Non-expert VRAM of xe-serve on Flash-Next (taken from XeStrata), KV size at other contexts.
 - XeBit3 bits per weight on a real checkpoint (3.25 is arithmetic from the tensor layout).
 - Routing skew: every miss and unique-expert figure assumes uniform routing.
@@ -234,7 +234,7 @@ Why 72.4 and not the 115 tok/s of section 5, **[I]**: the section 5 model used 1
 
 **Regression check on the shared kernels.** Qwen4-35B-A3B XeBit4.3, one GPU, 3000-token prompt, 48 greedy tokens (crosses the 2051-token dense-to-sparse switch, so XMX dense, XMX sparse and sparse decode all run at GQA 8): the build before the QSA change (binary and kernels from `060c8f3`) and this build give identical logits (SHA-256 `809814903bb14f85...`, ndiff 0 of 248,320) and identical tokens.
 
-Not covered in Section 11 (contexts up to 262,144 tokens are now measured in Section 13): accuracy against the BF16 model, MTP, vision (`--no-vision` required), and `--max-concurrent > 1` (rejected for `qwen4_exp` by the CLI).
+Not covered in Section 11 (contexts up to 262,144 tokens are now measured in Section 13): accuracy against the BF16 model, MTP, and `--max-concurrent > 1` (rejected for `qwen4_exp` by the CLI). Vision required `--no-vision` here; native `out_hidden_size=2560` vision shipped in `v0.7.1` (`64.3 tok/s` decode, `1,384–1,848 tok/s` prefill on 2 x B70, see `CHANGELOG.md`).
 
 ## 12. `--pp auto` and `--devices all`: zero-config topology
 

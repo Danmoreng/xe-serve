@@ -10,10 +10,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 - **`--moe-host-gb` near-mirror hint (Issue #40):** when a value caps tier 2 below the routed-expert size but RAM could hold the full mirror, startup prints the value that removes all tier-3 NVMe reads.
+- **Native Intel Arc Pro B50 Community Hardware Receipts (`docs/HARDWARE-SETUP-GUIDE.md`):**
+  - Added the first native `Arc Pro B50 (16 GB, bmg_g21, 8086:e212)` measurements for `Qwen4-35B-A3B-XeBit4.3` contributed by `@VisorDTE` (Issue #40): the `6K–64K` synthetic sweep (`39.3–43.6 tok/s` decode, `1,603–1,797 tok/s` prefill), an `82`-request production workload (`42.3 tok/s` decode, `84.9%` prefix-cache reuse, `4,017 tok/s` effective prefill), and the `--moe-host-gb` `12 GiB` vs `8 GiB` comparison.
+  - Added a setup tip from Issue #29: moving the desktop display off the inference GPU removes decode throttling (community B70: `75.5` -> `107.8 tok/s` on `v0.7.1`).
 
 ### Changed
 - **`--ngram-residency nvme` row cache uses the whole `--ngram-cache-mb` budget** (`src/qwen4_ngram.hpp`, Issue #40 reported by `@VisorDTE`): the slot count is no longer rounded down to a power of two. The default `256` now allocates `256 MiB` with 64 B rows (was `144 MiB`), so NVMe-mode host RAM rises by up to `112 MiB`.
 - **NVMe prefill gather reads in file order** (`M > 16`): missing rows are deduplicated, dispatched in file-offset order, and rows that share a 4 KiB page share one `pread`. Output is bit-identical to `ram` and `mmap` residency (CPU-tested). Drive throughput effect not measured yet.
+- **Documentation Refresh:** `AGENTS.md` now points at the `v0.7.x` upgrade guides and describes the optional GHCR image instead of claiming no Docker support. `docs/PP2-GIANT-MOE-DESIGN.md` status reflects that `Qwen3.8-Flash-Next` shipped and was measured in `v0.7.0`/`v0.7.1`. `docs/DEEPSEEK-V41-FLASH-ARCHITECTURE.md` section 6 uses dependency-ordered milestones instead of passed release tags.
 
 ### Fixed
 - HTTP `timings.predicted_per_second` (JSON and SSE) now divides by the tokens generated inside `predicted_ms`, excluding the first token that prefill produces, matching the CLI `[decode]` line and `xe_serve_decode_tokens_total`. `predicted_n` and `usage` still count every generated token (PR #37, reported by `@chad-atexpedient`).
@@ -22,7 +26,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Vision prefix cache when a prefill chunk ends inside an image (PR #38):** The tail checkpoint is taken at the latest 64-row boundary that does not cut an image and still sits at least 64 tokens before the prompt end, so a repeated or extended turn restores that prefix. A prompt whose image covers every such boundary still stores nothing (`cached_tokens` stays 0 on an identical resend): a snapshot inside the image, or off the 64-row grid, is not bit-exact. Distinct image bytes still miss.
 
 ### Planned
-- Dynamic/paged KV pool (RFC #25) and DeepSeek-V4.1-Flash (748B) end-to-end support (`v0.8.0`).
+- Dynamic/paged KV pool (RFC #25).
+- DeepSeek-V4.1-Flash (748B) end-to-end breakthrough release.
 - LoopCD-Hidden (`--loop-cd-omega`) & looped speculative acceptance calibration (#8).
 
 ---
