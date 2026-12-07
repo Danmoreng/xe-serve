@@ -23,22 +23,23 @@ cmake --build build -j              # incremental C++ rebuild
 ./kernels/build_all.sh              # rebuild all AOT kernel packs + enforce 0-spill gate (needs ocloc)
 ```
 
-## Quick Card Picker (Out-of-the-Box Recommendations)
+## Quick Card Picker (Out-of-the-Box Recommendations — `v0.8.0`)
 
-Use this table whenever recommending a model, context length, or launch command for an Intel Arc Battlemage rig (details & full tables in [`docs/HARDWARE-SETUP-GUIDE.md`](docs/HARDWARE-SETUP-GUIDE.md) and [`docs/QUANTIZATION-TIERS.md`](docs/QUANTIZATION-TIERS.md)):
+Use this table whenever recommending a model, context length, or launch command for an Intel Arc Battlemage rig (full measurement shapes, caveats, and receipts in [`docs/HARDWARE-SETUP-GUIDE.md`](docs/HARDWARE-SETUP-GUIDE.md) and [`docs/QUANTIZATION-TIERS.md`](docs/QUANTIZATION-TIERS.md)):
 
-| If You Own... | Best Default Model | Context Window | Observed / Expected Speed | Ready-to-Run Flags (`xe-serve serve ...`) |
+| If You Own... | Best Default Model | Context Window | Observed / Expected Speed *(Measured On)* | Ready-to-Run Flags (`xe-serve serve ...`) |
 |---|---|---|---|---|
-| **1× Arc B570** (`10 GB`) | `Gemma-4 12B Dense (XeBit4)` + DFlash *(100% resident, `8.82 GiB`)* or `Qwen4-35B-A3B-XeBit4.3` | `32K` (`64K–128K` Qwen4 w/ `--kv-quant int8`) | `~60–75 tok/s` derived (32 GB RAM) / `~45–60` (16 GB RAM) | `--moe-cache-slots auto --max-seq 32768 --no-vision --no-mtp` |
-| **1× Arc B580** (`12 GB`) | `Qwen4-35B-A3B-XeBit4.3` *(or `Gemma-4 12B Dense` resident)* | **`32K`** BF16 KV · **`128K`** w/ `--kv-quant int8` | **Native (`#43`):** **`68–72 tok/s`** (`0–32K`), **`59.2 tok/s`** @ `119K`, up to **`97.5 tok/s`** w/ DFlash-2 on predictable text | `--moe-cache-slots auto --kv-quant int8 --max-seq 131072 --no-vision --no-mtp` |
-| **1× Arc Pro B50** (`16 GB`, 70W LP) | `Qwen4-35B-A3B-XeBit4.3` *(or `Gemma-4 12B Dense` resident)* | **`64K`** BF16 KV (`128K+` w/ `--kv-quant int8`) | **Native (`#40`):** **`39–44 tok/s`** flat (`1.5K–64K`), **`4,017 tok/s`** eff. prefill on RAG (`84.9%` cache) | `--moe-cache-slots auto --moe-host-gb 14 --max-seq 65536 --no-vision --no-mtp` |
-| **1× Arc Pro B60** (`24 GB`) | `Qwen4-35B-A3B-XeBit4.3` or `XeBit4.9` *(100% resident)* | **`224K`** (`4.3`) / **`112–128K`** (`4.9`) | **Native (`#3`):** **`95–105 tok/s`** plain · **`170 tok/s`** DFlash-2 | `--dflash --dflash-k 7 --max-seq 131072` *(no `--moe-cache-slots` needed)* |
-| **1× Arc Pro B65 / B70** (`32 GB`) | `Qwen4-35B-A3B-XeBit4.9` *(default)* or `XeBit6.1` Ultra | **`384K`** (`4.9`) / **`192–224K`** (`6.1`) | **Native (`#36`/B70):** **`109–117 tok/s`** serial · **`183–247 tok/s`** DFlash-2 (`--max-concurrent 2` supported) | `--dflash --dflash-k 7 --max-seq 393216` |
-| **2× Arc Pro B50 / B60 / B70** (`--tp 2`) | `XeBit4.9` (`2× B50`) · `XeBit6.1` Ultra (`2× B60/B70`) · `XeBit8.6` Max | **`256K`** (`2× B50`) · **`768K`** (`2× B60`) · **`1M + Vision`** (`2× B70`) | **Native (`#3`/B70):** **`126–144 tok/s`** serial · **`220–315 tok/s`** DFlash-2 | `--tp 2 --dflash --dflash-k 7 --max-seq 1048576` |
-| **16 GB Host RAM PC** (any 10–16 GB Arc) | `Qwen4-35B-A3B-XeBit4.3` + `LM4` (`9.54 GiB`) NVMe PLE | `32K` (`64K–128K` w/ `--kv-quant int8`) | Zero-bounce 3-tier `VRAM → RAM → O_DIRECT NVMe` (`ndiff = 0`) | Add `--moe-host-gb 4 --ngram-table .../ngram_lm4_row128.bin` |
+| **1× Arc B570** (`10 GB`) | `Gemma-4 12B Dense (XeBit4)` + DFlash *(100% resident, `8.82 GiB` @ `32K`, `v0.8.0`)* or `Qwen4-35B-A3B-XeBit4.3` | `32K` (`64K–128K` Qwen4 w/ `--kv-quant int8`) | `~60–75 tok/s` derived (32 GB RAM) / `~45–60` (16 GB RAM) *(B70 `--vram-cap 9.2 GiB` fit, `v0.6.0`; needs native B570 test)* | `--moe-cache-slots auto --max-seq 32768 --no-vision --no-mtp` |
+| **1× Arc B580** (`12 GB`) | `Qwen4-35B-A3B-XeBit4.3` *(or `Gemma-4 12B Dense` resident)* | **`32K`** BF16 KV · **`128K`** w/ `--kv-quant int8` | **Native (`v0.6.0`, `#43`, `@vogeligor-oss`):** **`68–72 tok/s`** (`0–32K`), **`59.2 tok/s`** @ `119K`, up to **`97.5 tok/s`** w/ DFlash-2 on predictable text | `--moe-cache-slots auto --kv-quant int8 --max-seq 131072 --no-vision --no-mtp` |
+| **1× Arc Pro B50** (`16 GB`, 70W LP) | `Qwen4-35B-A3B-XeBit4.3` *(or `Gemma-4 12B Dense` resident)* | **`64K`** BF16 KV (`128K+` w/ `--kv-quant int8`) | **Native (`v0.6.0`, `#40`, `@VisorDTE`):** **`39–44 tok/s`** flat (`1.5K–64K`), **`4,017 tok/s`** eff. prefill on 82-req RAG (`84.9%` cache) | `--moe-cache-slots auto --moe-host-gb 14 --max-seq 65536 --no-vision --no-mtp` |
+| **1× Arc Pro B60** (`24 GB`) | `Qwen4-35B-A3B-XeBit4.3` or `XeBit4.9` *(100% resident)* | **`224K`** (`4.3`) / **`112–128K`** (`4.9`) | **Native (`v0.4.1/v0.4.2`, `#3`, `@jds1-ai`):** **`95–105 tok/s`** plain · **`170 tok/s`** DFlash-2 | `--dflash --dflash-k 7 --max-seq 131072` *(no `--moe-cache-slots` needed)* |
+| **1× Arc Pro B65 / B70** (`32 GB`) | `Qwen4-35B-A3B-XeBit4.9` *(default)* or `XeBit6.1` Ultra | **`384K`** (`4.9`) / **`192–224K`** (`6.1`) | **Native B65 (`v0.6.0`, `#36`, `@timnevits`):** **`109 tok/s`** · **B70 (`v0.5.0/v0.8.0`):** **`111–117 tok/s`** serial · **`183–247 tok/s`** DFlash-2 (`--max-concurrent 2` in `v0.8.0`) | `--dflash --dflash-k 7 --max-seq 393216` |
+| **2× Arc Pro B50 / B60 / B70** (`--tp 2`) | `XeBit4.9` (`2× B50`) · `XeBit6.1` Ultra (`2× B60/B70`) · `XeBit8.6` Max | **`256K`** (`2× B50`) · **`768K`** (`2× B60`) · **`1M + Vision`** (`2× B70`) | **Native `2× B60` (`v0.4.2`, `#3`):** `126–142` / `211–220 tok/s` · **`2× B70` (`v0.5.0/v0.8.0`):** **`140–144 tok/s`** serial · **`222–315 tok/s`** DFlash-2 | `--tp 2 --dflash --dflash-k 7 --max-seq 1048576` |
+| **16 GB Host RAM PC** (any 10–16 GB Arc) | `Qwen4-35B-A3B-XeBit4.3` + `LM4` (`9.54 GiB`) NVMe PLE | `32K` (`64K–128K` w/ `--kv-quant int8`) | Zero-bounce 3-tier `VRAM → RAM → O_DIRECT NVMe` (`ndiff = 0`, verified `v0.6.0/v0.8.0`) | Add `--moe-host-gb 4 --ngram-table .../ngram_lm4_row128.bin` |
 
 > **Display tip (Issue #29):** Keep desktop monitors on the iGPU when possible — running a desktop compositor on the inference Arc card can cut decode throughput nearly in half.
 > **DFlash-2 on 12 GB B580:** Takes `~1.2 GiB` from the MoE cache (`K: 130 → 107`); great for code/edits (`+39–40%`), slower than plain when acceptance drops below `~25%`.
+> **Gemma-4 12B Dense (`v0.8.0`):** `7.96 + 0.86 = 8.82 GiB` VRAM @ `32K` (`--kv-dtype bf16-shared`), `53.9 → 77.3 tok/s` on `1× B70` (`ndiff = 0` including `> 2048` wrap); native `bmg_g21` B570/B580/B50 speeds not yet measured.
 
 ## Quantization tiers & context defaults
 
@@ -60,6 +61,7 @@ One unified metric computed by `python3 tools/xe_census.py <dir|gguf> --int8-run
 - **DMA safety:** Never return or free a host vector before `l0_.sync()` after `l0_.h2d()`.
 - **Public hygiene:** No private host paths, LAN IPs, credentials, or tool/agent attribution in commits, code, or docs.
 - **Bit-exact speculative parity:** Greedy `--mtp-k > 0` and `--dflash` must match serial greedy (`ndiff = 0`). Opt-in `XE_G4DF_BATCH_VERIFY=1` (Gemma-4 dense) is outside this guarantee.
+- **Release recommendation & provenance gate:** On every release, review and update the **Quick Card Picker** in `AGENTS.md`, `README.md`, `docs/HARDWARE-SETUP-GUIDE.md`, and the release's `docs/AGENT-UPGRADE-vX.Y.Z.md` whenever default models, recommended flags, context limits, or measured speeds change. Every speed or context figure must cite the **`xe-serve` version** and hardware/issue receipt it was measured on (never pass old-version receipts or `--vram-cap` estimates off as fresh native silicon).
 
 Run before every commit or release:
 
