@@ -4,12 +4,13 @@ set -euo pipefail
 # xe-serve installer — native C++20 binary (no Python runtime or PyTorch required; optional GHCR Docker image available).
 # Checks toolchain + Intel Level Zero + GPU permissions, prepares Xe2 kernels
 # (reusing complete local kernels, building with ocloc+python3, or downloading
-# the SHA-256-verified v0.8.0 kernel pack), builds Release binary, and checks GPUs.
+# a compatible SHA-256-verified release pack), builds Release binary, and checks GPUs.
 
 # Release version and compatible prebuilt kernel pack (57 files across 19 modules, 0 B spill on bmg_g21 and bmg_g31 + SPIR-V).
 XE_SERVE_VERSION="v0.8.1"
-KERNEL_PACK_VERSION="v0.8.0"
-KERNELS_SHA256="fab5e69a73f725eb7a039cb37e28818496f356c5b293d3f882f38e23350c04e8"
+# The Qwen4 kernel ABI changed after v0.8.1. Pin a pack built from these sources at release time.
+KERNEL_PACK_VERSION=""
+KERNELS_SHA256=""
 INSTALL_BIN=0
 
 for arg in "$@"; do
@@ -67,7 +68,7 @@ for stem in xe2_ops inkling2_ops qwen3_gdn qwen3_dflash2 qwen4_dflash2 qwen4_dfl
     break
   fi
 done
-SRC_SHA="v0.8.0-abi1:$(cat kernels/*.cl kernels/build_all.sh | sha256sum | awk '{print $1}')"
+SRC_SHA="v0.8.1-abi2:$(cat kernels/*.cl kernels/build_all.sh | sha256sum | awk '{print $1}')"
 if [ "$need_kernels" -eq 0 ]; then
   stamp_src="$(cat kernels/.src_sha256 2>/dev/null || true)"
   if [ "$stamp_src" != "$SRC_SHA" ]; then
@@ -77,7 +78,7 @@ fi
 
 download_kernels() {
   if [ -z "$KERNELS_SHA256" ]; then
-    echo "Error: No prebuilt ${XE_SERVE_VERSION} kernel pack is published/pinned yet, and older kernel packs are ABI-incompatible with ${XE_SERVE_VERSION}." >&2
+    echo "Error: No compatible prebuilt kernel pack is pinned for this checkout." >&2
     echo "Install intel-ocloc (and python3) and rebuild kernels locally via:" >&2
     echo "  bash kernels/build_all.sh" >&2
     exit 1
