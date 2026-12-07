@@ -1,7 +1,7 @@
 # xe-serve
 
 **Native Level-Zero C++20 LLM inference engine for Intel Arc Xe2 GPUs.**
-Single binary · zero Python runtime · zero PyTorch · zero Docker · OpenAI-compatible HTTP/SSE server · 3.6–9 s warm NVMe model load.
+Single binary · zero Python runtime · zero PyTorch · Docker optional · OpenAI-compatible HTTP/SSE server · 3.6–9 s warm NVMe model load.
 
 <p align="center">
   <img src="docs/assets/xe-serve-hero-benchmarks.png" alt="xe-serve v0.2.0 single Intel Arc Pro B70 benchmarks across Qwen3.8-27B, Gemma-4-26B-A4B, Inkling-2-Mini, and Nanbeige4.3-33B" width="100%">
@@ -11,7 +11,7 @@ Single binary · zero Python runtime · zero PyTorch · zero Docker · OpenAI-co
 
 ## Quick Start (3 Commands)
 
-**Requirements:** Linux with Intel GPU compute runtime (`intel-level-zero-gpu` / `libze-dev`), `cmake >= 3.20`, and `g++` (C++20). `./install.sh` compiles all 15 Xe2 kernel modules locally with `ocloc` + `python3` (0-spill verified) or automatically downloads the SHA-256-verified prebuilt kernel pack (`bmg_g21`, `bmg_g31`, and portable `.spv`) from the GitHub Release.
+**Requirements:** Linux with Intel GPU compute runtime (`intel-level-zero-gpu` / `libze-dev`), `cmake >= 3.20`, and `g++` (C++20). `./install.sh` compiles all 19 Xe2 kernel modules locally with `ocloc` + `python3` (0-spill verified) or automatically downloads the SHA-256-verified prebuilt kernel pack (`bmg_g21`, `bmg_g31`, and portable `.spv`) from the GitHub Release.
 
 ```bash
 # 1. Clone and build (checks dependencies, prepares kernels, builds Release binary, checks GPUs)
@@ -47,7 +47,7 @@ Or run a quick single-turn CLI chat without starting a server:
 
 ## `v0.5.0` Quiet-Host `n=3` Verified Matrix (`Qwen4-35B-A3B` 4-Tier + `Looped T=3`)
 
-> **Upgrading from `v0.4.x`?** See [`docs/AGENT-UPGRADE-v0.5.0.md`](AGENT-UPGRADE-v0.5.0.md) for the mandatory kernel rebuild and 60-second verification checklist. For GPU fit & context limits across `B570 → 2× B70`, see [`docs/QUANTIZATION-TIERS.md`](QUANTIZATION-TIERS.md).
+> These numbers were measured on `v0.5.0`. **Upgrading?** See [`docs/AGENT-UPGRADE-v0.8.0.md`](AGENT-UPGRADE-v0.8.0.md). Newer native per-card receipts are in [`docs/HARDWARE-SETUP-GUIDE.md`](HARDWARE-SETUP-GUIDE.md). For GPU fit & context limits across `B570 → 2× B70`, see [`docs/QUANTIZATION-TIERS.md`](QUANTIZATION-TIERS.md).
 
 ### Benchmark Shape (Exact)
 - **Hardware:** `1×` or `2× Intel Arc Pro B70` (`bmg_g31`, 32 GB, 230 W), quiet host.

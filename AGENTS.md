@@ -2,14 +2,14 @@
 
 Standalone C++20 Level-Zero inference engine with custom 0-spill Xe2 (Battlemage) OpenCL kernels for Intel Arc Pro B50 / B60 / B70 GPUs. Native C++20 binary: no Python runtime or PyTorch required; an optional official Docker image is published at `ghcr.io/sergiiob/xe-serve` (since `v0.7.1`).
 
-> **Upgrading to `v0.7.x`?** Start with [`docs/AGENT-UPGRADE-v0.7.1.md`](docs/AGENT-UPGRADE-v0.7.1.md) (native or GHCR Docker upgrade commands, ready-to-run `v0.7.1` commands, control switches). Coming from `v0.6.0`, follow [`docs/AGENT-UPGRADE-v0.7.0.md`](docs/AGENT-UPGRADE-v0.7.0.md) first (mandatory `kernels/build_all.sh` kernel-pack rebuild — `v0.6.0` packs are ABI-incompatible — zero-surprise behavioral delta, and verification checklist). Older hops: [`docs/AGENT-UPGRADE-v0.6.0.md`](docs/AGENT-UPGRADE-v0.6.0.md) (`v0.5.0` -> `v0.6.0`) and [`docs/AGENT-UPGRADE-v0.5.0.md`](docs/AGENT-UPGRADE-v0.5.0.md) (`v0.4.x` -> `v0.5.0`).
+> **Upgrading to `v0.8.0`?** Start with [`docs/AGENT-UPGRADE-v0.8.0.md`](docs/AGENT-UPGRADE-v0.8.0.md). For the `v0.7.x` hop, see [`docs/AGENT-UPGRADE-v0.7.1.md`](docs/AGENT-UPGRADE-v0.7.1.md) (native or GHCR Docker upgrade commands, ready-to-run `v0.7.1` commands, control switches). Coming from `v0.6.0`, follow [`docs/AGENT-UPGRADE-v0.7.0.md`](docs/AGENT-UPGRADE-v0.7.0.md) first (mandatory `kernels/build_all.sh` kernel-pack rebuild — `v0.6.0` packs are ABI-incompatible — zero-surprise behavioral delta, and verification checklist). Older hops: [`docs/AGENT-UPGRADE-v0.6.0.md`](docs/AGENT-UPGRADE-v0.6.0.md) (`v0.5.0` -> `v0.6.0`) and [`docs/AGENT-UPGRADE-v0.5.0.md`](docs/AGENT-UPGRADE-v0.5.0.md) (`v0.4.x` -> `v0.5.0`).
 
 ## Repo map
 
 - `src/` — Engine, Level-Zero runtime (`l0_runtime.*`), model engines (`qwen4_model.*`, `qwen3_hybrid_model.*`, `gemma4_model.*`, `inkling2_model.*`, `llama_model.*`), HTTP protocols (`http_server.*`, `anthropic_api.hpp`, `responses_api.hpp`, `proto_common.hpp`), prefix cache (`qwen4_prefix_cache.hpp`), loop adapter (`qwen4_loop_adapter.hpp`), harness launcher (`agent_launcher.hpp`).
 - `kernels/` — OpenCL C sources + AOT packs (`*_bmg_g21.bin`, `*_bmg_g31.bin`, `*.spv`) built via `kernels/build_all.sh`.
 - `tools/` — `xe_census.py` (unified safetensors/GGUF effective-bpw census & fit table), `convert_ngram_lm4.py`.
-- `docs/` — `AGENT-UPGRADE-v0.5.0.md` to `AGENT-UPGRADE-v0.7.1.md` (per-version upgrade guides & checklists), `QUANTIZATION-TIERS.md` (4-tier ladder & GPU picker), `BENCHMARKS.md`, `DRAFTING-ARCHITECTURE.md`, `CASCADIA.md` (when to use open-source Cascadia, shared vs separate files, planned Cascadia-side adapter; OSS `labscommunity/cascadia` only).
+- `docs/` — `AGENT-UPGRADE-v0.5.0.md` to `AGENT-UPGRADE-v0.8.0.md` (per-version upgrade guides & checklists), `QUANTIZATION-TIERS.md` (4-tier ladder & GPU picker), `BENCHMARKS.md`, `DRAFTING-ARCHITECTURE.md`, `CASCADIA.md` (when to use open-source Cascadia, shared vs separate files, planned Cascadia-side adapter; OSS `labscommunity/cascadia` only).
 - `tests/` — `audit_static.py` (6 static gates), `release_smoke_matrix.py`, unit tests (`test_*.cpp`), `test_tool_calling.py`.
 - `CHANGELOG.md` — Keep-a-Changelog release history. Update on every user-visible change.
 

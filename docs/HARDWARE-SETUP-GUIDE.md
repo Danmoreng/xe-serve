@@ -6,8 +6,9 @@ Quick-start routes, exact launch commands, and honest performance expectations f
 > - **`[measured B70]`**: Measured directly on `1× Intel Arc Pro B70` (`bmg_g31`, `30.30 GiB` usable VRAM, `608 GB/s` HBM/GDDR, PCIe 4.0 x8).
 > - **`[measured capped-B70]`**: Measured on B70 using `--vram-cap` to enforce `15.0 / 11.2 / 9.2 GiB` VRAM budgets (validates VRAM residency, MoE slot count `K`, LRU hit rate, PCIe/NVMe transfer overhead, and `ndiff = 0` parity).
 > - **`[measured native B50]`**: Measured by the community on a real `1× Intel Arc Pro B50` (`bmg_g21`, PCI `8086:e212`) — `@VisorDTE`, Issue #40, `v0.6.0`. See Section C.
+> - **`[measured native B580]`**: Measured by the community on a real `1× Intel Arc B580` (`bmg_g21`, `12 GB`) — `@vogeligor-oss`, Issue #43, `v0.6.0`. See Section B.
 > - **`[measured native B65]`**: Measured by the community on a real `1× Intel Arc Pro B65` (`bmg_g31`, `0xe222`) — `@timnevits`, Issue #36, `v0.6.0`. See Section D2.
-> - **`[derived bmg_g21]`**: Bandwidth-scaled estimate for native `Arc B570` (`380 GB/s`), `Arc B580` (`456 GB/s`), `Arc Pro B50` (`224 GB/s`), and `Arc Pro B60` (`456 GB/s`) until measured on native `bmg_g21` hardware. All **19/19** AOT kernel modules compile with **0 B register spill** for both `bmg_g21` and `bmg_g31`.
+> - **`[derived bmg_g21]`**: Bandwidth-scaled estimate for native `Arc B570` (`380 GB/s`), `Arc B580` (`456 GB/s`), `Arc Pro B50` (`224 GB/s`), and `Arc Pro B60` (`456 GB/s`). A native receipt replaces the estimate for the model and shape it covers. All **19/19** AOT kernel modules compile with **0 B register spill** for both `bmg_g21` and `bmg_g31`.
 
 ---
 
@@ -44,9 +45,13 @@ Quick-start routes, exact launch commands, and honest performance expectations f
   - `Qwen4-35B-A3B-XeBit4.3`: **`101.4 tok/s`** `[measured capped-B70 @ 9.2 GiB, K=93, 97.0% hit, ndiff=0]`; **`~60–75 tok/s`** `[derived bmg_g21, 32 GB RAM]` or **`~45–60 tok/s`** `[derived bmg_g21, 16 GB RAM + fast NVMe]`.
   - `Gemma-4-26B-A4B`: **`80.0 tok/s`** `[measured capped-B70 @ 9.2 GiB, K=62, 96.4% hit, ndiff=0]`; **`~50–60 tok/s`** `[derived bmg_g21]`.
 
-### B. `1× Intel Arc B580` (`12 GB` VRAM, `bmg_g21`)
-- **Best models:** `Qwen4-35B-A3B-XeBit4.3` **+ DFlash-2 speculative drafter**, `Gemma-4-26B-A4B`, `Looped-Qwen4-35B-A3B`.
-- **Copy-paste launch (`Qwen4-35B-A3B-XeBit4.3` + DFlash-2):**
+### B. `1× Intel Arc B580` (`12 GB` VRAM, `bmg_g21`) — Native Community Verified (`@vogeligor-oss`)
+- **Best models:** `Qwen4-35B-A3B-XeBit4.3` (add the DFlash-2 drafter when outputs are predictable), `Gemma-4-26B-A4B`, `Looped-Qwen4-35B-A3B`.
+- **Copy-paste launch (`Qwen4-35B-A3B-XeBit4.3`, `32K`, plain):**
+  ```bash
+  ./build/xe-serve --model /path/to/Qwen4-35B-A3B-XeBit4.3     --moe-cache-slots auto --max-seq 32768 --no-vision --no-mtp --serve
+  ```
+- **Copy-paste launch (DFlash-2, for code edits and other predictable output):**
   ```bash
   ./build/xe-serve --model /path/to/Qwen4-35B-A3B-XeBit4.3     --dflash /path/to/Qwen4-35B-A3B-Dflash2 --dflash-k 7     --moe-cache-slots auto --max-seq 32768 --no-vision --no-mtp --serve
   ```
@@ -54,11 +59,54 @@ Quick-start routes, exact launch commands, and honest performance expectations f
   ```bash
   ./build/xe-serve --model /path/to/Qwen4-35B-A3B-XeBit4.3     --moe-cache-slots auto --kv-quant int8 --max-seq 131072 --no-vision --no-mtp --serve
   ```
-- **What to expect:**
-  - Plain decode (`32K`): **`101.1 tok/s`** `[measured capped-B70 @ 11.2 GiB, K=128, 97.3% hit]` → **`~75–85 tok/s`** `[derived bmg_g21]`.
-  - With DFlash-2 (`32K`): **`174.6 tok/s`** (`3.85 tok/step`) `[measured capped-B70 @ 11.2 GiB, K=104]` → **`~125–145 tok/s`** `[derived bmg_g21]`.
-  - `128K` with `--kv-quant int8`: **`97.7 tok/s`** (`+920` extra MoE slots vs BF16 KV, `ndiff=0`) `[measured capped-B70 @ 11.2 GiB]`.
-  - `8K` prefill (prefix cache off, T3 layer-major automatic): **`3,538 tok/s`** (`1.91×` vs chunk-major, `-65.5%` H2D) `[measured capped-B70]`.
+
+#### First native B580 receipt `[measured native B580]` (`@vogeligor-oss`, Issue #43)
+
+**Shape:** `1× Arc B580 12 GB` (PCIe 4.0 x8), `32 GB` RAM + NVMe, `xe-serve v0.6.0`, Ubuntu 26.04.1 (Linux 7.0.0-44), Level Zero loader `1.28.2`. `Qwen4-35B-A3B-XeBit4.3` with `ngram_int8_row128.bin`, `--moe-cache-slots auto --no-vision --no-mtp`. One-shot CLI (prefix cache off), real-text prompts, greedy, `128` new tokens, single run (`n=1`), desktop running on the same card. DFlash-2 ran with fixed `K=7` (`XE_DFLASH_ADAPTIVE_K=0`); the default adaptive `K` was not measured.
+
+**Plain, `--max-seq 32768`** (`K=130`, `6.92 GiB` of experts in VRAM):
+
+| Prompt tokens | Prefill tok/s | Decode tok/s | Decode cache hit |
+|---|---:|---:|---:|
+| `24` | `73` | **`69.8`** | `92.7%` |
+| `2,349` | `1,052` | **`72.2`** | `96.3%` |
+| `9,005` | `1,505` | **`68.0`** | `93.6%` |
+| `30,874` | `1,689` | **`68.8`** | `95.4%` |
+
+**DFlash-2 `K=7`, `--max-seq 32768`** (`K=107`, `5.68 GiB` of experts in VRAM; output tokens identical to plain at every length, `ndiff = 0`):
+
+| Prompt tokens | Prefill tok/s | Decode tok/s | vs plain decode | Acceptance | Tokens per step |
+|---|---:|---:|---:|---:|---:|
+| `24` | — | **`97.5`** | `+40%` | `45.5%` | `4.10` |
+| `2,349` | `855` | **`66.9`** | `-7%` | `21.0%` | `2.40` |
+| `9,005` | `1,099` | **`94.2`** | `+39%` | `48.3%` | `4.38` |
+| `30,874` | `1,147` | **`62.2`** | `-10%` | `17.9%` | `2.23` |
+
+The drafter takes about `1.2 GiB` of VRAM from the expert cache (`K` `130` → `107`), so prefill is `19–32%` slower. Use it when the output is predictable. At about `18–21%` acceptance it decodes slower than plain.
+
+**`--kv-quant int8`, `--max-seq 131072`** (`K=117`, `6.20 GiB` of experts in VRAM):
+
+| Prompt tokens | Prefill tok/s | Decode tok/s | Decode cache hit |
+|---|---:|---:|---:|
+| `24` | — | **`69.4`** | `92.4%` |
+| `30,874` | `1,591` | **`67.1`** | `94.7%` |
+| `67,786` | `1,602` | **`57.7`** | `89.7%` |
+| `118,704` | `1,548` | **`59.2`** | `94.1%` |
+
+**Host layout chosen automatically at `32 GB` RAM:** PLE table streamed from NVMe (`residency=nvme, o_direct=yes`), routed experts fully mirrored in pinned host RAM (`13.55 GiB`, no Tier-3 reads). Model load `3.7 s` with a warm page cache.
+
+> **Do not benchmark MoE offload with `--bench-depth` (found by `@vogeligor-oss`).** It repeats the short prompt, and the model keeps repeating it, so the same experts stay hot. On this B580 that reported `3,115–3,207 tok/s` prefill (`8K–32K`), `79–84 tok/s` decode at `99.9–100%` hit, and `189–273 tok/s` DFlash-2 at `71–87%` acceptance. Real text gave about half the prefill rate (decode hit `92.7–96.3%`, prefill hit `28–52%`). Use real-text prompts via `--prompt-file`.
+>
+> The desktop was rendering on the same card during these runs. That can lower decode speed (see Section 1, item 4); the size of the effect on a B580 was not measured.
+
+#### Capped-B70 reference (not native B580 speeds)
+
+These ran on a B70 limited to `11.2 GiB` and are faster than the native card. This guide does not record their prompt text, so do not compare them with the native tables above.
+
+- Plain decode (`32K`): `101.1 tok/s` `[measured capped-B70 @ 11.2 GiB, K=128, 97.3% hit]`.
+- DFlash-2 (`32K`): `174.6 tok/s` (`3.85 tok/step`) `[measured capped-B70 @ 11.2 GiB, K=104]`.
+- `128K` with `--kv-quant int8`: `97.7 tok/s` (`+920` extra MoE slots vs BF16 KV, `ndiff=0`) `[measured capped-B70 @ 11.2 GiB]`.
+- `8K` prefill (prefix cache off, T3 layer-major automatic): `3,538 tok/s` (`1.91×` vs chunk-major, `-65.5%` H2D) `[measured capped-B70]`.
 
 ### C. `1× Intel Arc Pro B50` (`16 GB` VRAM, `bmg_g21`) — Native Community Verified (`@VisorDTE`)
 - **Best models:** `Qwen4-35B-A3B-XeBit4.3` (`64K` BF16 KV or `128K+` with `--kv-quant int8`, + DFlash-2), `Gemma-4-26B-A4B` (nearly resident).
@@ -166,9 +214,9 @@ Checkpoint: [`SergiioB/Qwen3.8-Flash-Next-XeBit3`](https://huggingface.co/Sergii
 
 ## 4. Submit Your Native Hardware Results (B570 / B580 / Pro B50 / Pro B60 / B65)
 
-Because we currently only own Arc Pro B70s, the `10-16 GB` and `B60` entries above are `--vram-cap` fit verifications or bandwidth-scaled estimates until measured natively — except where a `[measured native B50]` (Issue #40) or `[measured native B65]` (Issue #36) receipt is cited.
+Because we currently only own Arc Pro B70s, the `10-16 GB` and `B60` entries above are `--vram-cap` fit verifications or bandwidth-scaled estimates until measured natively — except where a `[measured native B50]` (Issue #40), `[measured native B580]` (Issue #43) or `[measured native B65]` (Issue #36) receipt is cited.
 
-If you run `xe-serve v0.7.1` on a real **Arc B570, B580, Pro B50, Pro B60, Pro B65**, multi-GPU setup, or **16 GB RAM PC**, please share your measured prefill and decode speeds across multiple context lengths (for example `0K`, `2K`, `8K`, `32K`) plus the `[MoE-Cache]` / `[MoE-Tier]` startup lines:
+If you run `xe-serve v0.7.1` on a real **Arc B570, B580, Pro B50, Pro B60, Pro B65**, multi-GPU setup, or **16 GB RAM PC**, please share your measured prefill and decode speeds across multiple context lengths (for example `0K`, `2K`, `8K`, `32K`) plus the `[MoE-Cache]` / `[MoE-Tier]` startup lines. Use real-text prompts, not `--bench-depth` (see Section B):
 
 - **Submit via Issue Form:** https://github.com/SergiioB/xe-serve/issues/new?template=native-hardware-benchmark.yml
 - **Or open a PR** updating this guide using the repository PR template (`.github/pull_request_template.md`).
