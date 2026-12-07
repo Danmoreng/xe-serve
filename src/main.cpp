@@ -3833,6 +3833,10 @@ static int run_main(int argc, char** original_argv) {
         std::fprintf(stderr, "Error: --dspark is only supported on Inkling-2-Mini (got model_type=%s)\n", model_type.c_str());
         return 1;
     }
+    if (qwen4_moe_type && suffix_k > 0) {
+        std::fprintf(stderr, "Error: --suffix-draft is not supported on Qwen4 MoE (got model_type=%s); use --dflash or --mtp-k\n", model_type.c_str());
+        return 1;
+    }
     if (model_type != "inkling2_loop" && suffix_k > 7) {
         std::fprintf(stderr, "Model supports --suffix-draft <= 7 (got %d)\n", suffix_k);
         return 1;
