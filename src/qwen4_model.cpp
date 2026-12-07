@@ -3116,7 +3116,7 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
                 }
             }
         } else {
-            int sp_splits = std::min(num_splits, 32);
+            int sp_splits = std::min(num_splits, 64);
             for (int hb = 0; hb < gqa; hb += 8) {
                 if (kv_int8_) {
                     l0_.launch(k_qsa_sparse_s1_i8_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)M, 128, 1, 1,
@@ -7034,7 +7034,7 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
                     }
                     l0_.launch(k_idx_topk512_, (uint32_t)n, 1u, 1, 256, 1, 1,
                                d_idx_scores_, pos_m, d_idx_sel_, score_stride);
-                    int sp_splits = std::min(num_splits, 32);
+                    int sp_splits = std::min(num_splits, 64);
                     for (int hb = 0; hb < gqa; hb += 8) {
                         if (kv_int8_) {
                             l0_.launch(k_qsa_sparse_s1_i8_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n, 128, 1, 1,

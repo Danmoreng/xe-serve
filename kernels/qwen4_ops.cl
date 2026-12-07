@@ -7340,8 +7340,8 @@ kernel void qwen4_attn_gqa_i8_d256(
     if (sliding_window > 0) {
         row_splits = (pos < 128) ? 1 : 16;
     } else {
-        row_splits = (pos < 128) ? 1 : ((pos < 2048) ? 8 : ((pos < 8192) ? 16 :
-                     ((pos < 32768) ? 32 : ((pos < 65536) ? 64 : 128))));
+        row_splits = (pos < 16) ? 1 : ((pos < 128) ? 4 : ((pos < 2048) ? 16 :
+                     ((pos < 8192) ? 16 : ((pos < 32768) ? 32 : ((pos < 65536) ? 64 : 128)))));
     }
     if (row_splits > num_splits) row_splits = num_splits;
     if (sp >= row_splits) {
@@ -7383,32 +7383,33 @@ kernel void qwen4_attn_gqa_i8_d256(
         int slot = (ring_cap > 0) ? (t % ring_cap) : t;
         long kv_off = ((long)slot * Hkv + hkv) * D;
         global const char8* kptr = (global const char8*)(k_cache + kv_off);
+        global const char8* vptr = (global const char8*)(v_cache + kv_off);
+        // Issue K, V, and scales together so V cache fetch overlaps dot/reduce/exp2!
+        const char8 k0_c = kptr[lane];
+        const char8 k1_c = kptr[16 + lane];
+        const char8 v0_c = vptr[lane];
+        const char8 v1_c = vptr[16 + lane];
         float ks = k_scale[(long)slot * Hkv + hkv];
         float vs = v_scale[(long)slot * Hkv + hkv];
+        const float8 kf0 = convert_float8(k0_c);
+        const float8 kf1 = convert_float8(k1_c);
         float dot = 0.0f;
-        #pragma unroll
-        for (int v = 0; v < 2; ++v) {
-            float8 kf = convert_float8(kptr[v * 16 + lane]);
-            dot = fma(qv[v].s0, kf.s0, dot);
-            dot = fma(qv[v].s1, kf.s1, dot);
-            dot = fma(qv[v].s2, kf.s2, dot);
-            dot = fma(qv[v].s3, kf.s3, dot);
-            dot = fma(qv[v].s4, kf.s4, dot);
-            dot = fma(qv[v].s5, kf.s5, dot);
-            dot = fma(qv[v].s6, kf.s6, dot);
-            dot = fma(qv[v].s7, kf.s7, dot);
-        }
+        dot = fma(qv[0].s0, kf0.s0, dot); dot = fma(qv[0].s1, kf0.s1, dot);
+        dot = fma(qv[0].s2, kf0.s2, dot); dot = fma(qv[0].s3, kf0.s3, dot);
+        dot = fma(qv[0].s4, kf0.s4, dot); dot = fma(qv[0].s5, kf0.s5, dot);
+        dot = fma(qv[0].s6, kf0.s6, dot); dot = fma(qv[0].s7, kf0.s7, dot);
+        dot = fma(qv[1].s0, kf1.s0, dot); dot = fma(qv[1].s1, kf1.s1, dot);
+        dot = fma(qv[1].s2, kf1.s2, dot); dot = fma(qv[1].s3, kf1.s3, dot);
+        dot = fma(qv[1].s4, kf1.s4, dot); dot = fma(qv[1].s5, kf1.s5, dot);
+        dot = fma(qv[1].s6, kf1.s6, dot); dot = fma(qv[1].s7, kf1.s7, dot);
         float sc = sub_group_reduce_add(dot) * ks;
         float new_m = fmax(m_max, sc);
         float alpha = native_exp2((m_max - new_m) * LOG2E);
         float beta  = native_exp2((sc - new_m) * LOG2E);
 
-        global const char8* vptr = (global const char8*)(v_cache + kv_off);
         float pv = beta * vs;
-        #pragma unroll
-        for (int v = 0; v < 2; ++v) {
-            ov[v] = fma(convert_float8(vptr[v * 16 + lane]), (float8)(pv), ov[v] * alpha);
-        }
+        ov[0] = fma(convert_float8(v0_c), (float8)(pv), ov[0] * alpha);
+        ov[1] = fma(convert_float8(v1_c), (float8)(pv), ov[1] * alpha);
         l_sum = fma(l_sum, alpha, beta);
         m_max = new_m;
     }
@@ -7467,10 +7468,13 @@ kernel void qwen4_qsa_sparse_attn_stage1_i8(
     const int gqa  = Hq / Hkv;
     const int hq   = hkv * gqa + min(head_base + sg, gqa - 1);   // lanes past the group repeat the last head (same value, same address)
 
-    local uint  k_slm[2][4][64];
-    local uint  v_slm[2][4][64];
-    local float ks_slm[2][4];
-    local float vs_slm[2][4];
+    // Double-buffered 8-token (2-group) SLM staging:
+    //   8 SGs collaboratively load 8 tokens of K & V via 2x intel_sub_group_block_read4 each
+    //   (2x fewer barriers, full 256B coalesced bursts), then read char8 from SLM (8x fewer SLM loads, 0 conflicts!).
+    local uint  k_slm[2][8][64];  // 4 KiB
+    local uint  v_slm[2][8][64];  // 4 KiB
+    local float ks_slm[2][8];
+    local float vs_slm[2][8];
     local int   g_slm[64];
 
     const int pos = positions[m];
@@ -7479,9 +7483,8 @@ kernel void qwen4_qsa_sparse_attn_stage1_i8(
     const int tail_len = (pos + 1) - tail_start;
 
     const int total_blks = 512 + (tail_len > 0 ? 1 : 0);
-    const int per = (total_blks + num_splits - 1) / num_splits;
-    const int b0 = sid * per;
-    const int b1 = min(total_blks, b0 + per);
+    const int b0 = (sid * total_blks) / num_splits;
+    const int b1 = ((sid + 1) * total_blks) / num_splits;
     const int nb = max(0, b1 - b0);
 
     global const int* sgrp = sel_groups + (long)m * 512;
@@ -7490,99 +7493,104 @@ kernel void qwen4_qsa_sparse_attn_stage1_i8(
         g_slm[lid] = (blk < 512) ? sgrp[blk] : -2;
     }
 
-    global const ushort* qptr = Q + ((long)m * Hq + hq) * 256;
-    float qv[16];
-    float ov[16];
+    float8 qv[2];
+    float8 ov[2];
+    global const uint4* qptr = (global const uint4*)(Q + ((long)m * Hq + hq) * 256);
     #pragma unroll
-    for (int d = 0; d < 16; ++d) {
-        qv[d] = bf16_to_f32(qptr[d * 16 + lane]) * scale;
-        ov[d] = 0.0f;
+    for (int v = 0; v < 2; ++v) {
+        const uint4 pk = qptr[v * 16 + lane];
+        qv[v] = (float8)(
+            as_float((pk.x & 0xFFFFu) << 16), as_float(pk.x & 0xFFFF0000u),
+            as_float((pk.y & 0xFFFFu) << 16), as_float(pk.y & 0xFFFF0000u),
+            as_float((pk.z & 0xFFFFu) << 16), as_float(pk.z & 0xFFFF0000u),
+            as_float((pk.w & 0xFFFFu) << 16), as_float(pk.w & 0xFFFF0000u)
+        ) * scale;
+        ov[v] = (float8)(0.0f);
     }
+    const float LOG2E = 1.4426950408889634f;
     float m_max = -1e30f;
     float l_sum = 0.0f;
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    const int load_v   = lid >> 6;
-    const int v_lane64 = lid & 63;
-
-    int cur_ntok = 0;
-    int bi = 0;
-    while (bi < nb) {
-        const int g = (bi < 64) ? g_slm[bi] : ((b0 + bi < 512) ? sgrp[b0 + bi] : -2);
-        if (g == -1) { ++bi; continue; }
-        const int base_pos = (g == -2) ? tail_start : (g << 2);
-        cur_ntok = (g == -2) ? tail_len : 4;
-        for (int t = 0; t < cur_ntok; ++t) {
-            const long kv_off = ((long)(base_pos + t) * Hkv + hkv) * 64;
-            const long sc_off = (long)(base_pos + t) * Hkv + hkv;
-            if (load_v == 0) {
-                k_slm[0][t][v_lane64] = ((global const uint*)K_cache)[kv_off + v_lane64];
-                if (v_lane64 == 0) ks_slm[0][t] = K_scale[sc_off];
-            } else {
-                v_slm[0][t][v_lane64] = ((global const uint*)V_cache)[kv_off + v_lane64];
-                if (v_lane64 == 0) vs_slm[0][t] = V_scale[sc_off];
-            }
-        }
-        ++bi;
-        break;
+    // Load up to 2 valid groups (<= 8 tokens) into SLM buffer BUF: SG sg loads token sg's K and V.
+    #define Q4_SP_LOAD_BATCH(BUF, OUT_NTOK) { \
+        int _nt = 0; \
+        int _my_tp = -1; \
+        int _grps = 0; \
+        while (bi < nb && _grps < 2) { \
+            const int _g = (bi < 64) ? g_slm[bi] : ((b0 + bi < 512) ? sgrp[b0 + bi] : -2); \
+            ++bi; \
+            if (_g == -1) continue; \
+            const int _bp = (_g == -2) ? tail_start : (_g << 2); \
+            const int _gl = (_g == -2) ? tail_len : 4; \
+            if (sg >= _nt && sg < _nt + _gl) _my_tp = _bp + (sg - _nt); \
+            _nt += _gl; \
+            ++_grps; \
+        } \
+        (OUT_NTOK) = _nt; \
+        if (_my_tp >= 0) { \
+            const long _so = (long)_my_tp * Hkv + hkv; \
+            const long _ko = _so * 256; \
+            const uint4 _kv = intel_sub_group_block_read4((global const uint*)(K_cache + _ko)); \
+            const uint4 _vv = intel_sub_group_block_read4((global const uint*)(V_cache + _ko)); \
+            k_slm[(BUF)][sg][ 0 + lane] = _kv.s0; \
+            k_slm[(BUF)][sg][16 + lane] = _kv.s1; \
+            k_slm[(BUF)][sg][32 + lane] = _kv.s2; \
+            k_slm[(BUF)][sg][48 + lane] = _kv.s3; \
+            v_slm[(BUF)][sg][ 0 + lane] = _vv.s0; \
+            v_slm[(BUF)][sg][16 + lane] = _vv.s1; \
+            v_slm[(BUF)][sg][32 + lane] = _vv.s2; \
+            v_slm[(BUF)][sg][48 + lane] = _vv.s3; \
+            if (lane == 0) { \
+                ks_slm[(BUF)][sg] = K_scale[_so]; \
+                vs_slm[(BUF)][sg] = V_scale[_so]; \
+            } \
+        } \
     }
+
+    int bi = 0;
+    int cur_ntok = 0;
+    Q4_SP_LOAD_BATCH(0, cur_ntok);
 
     int cur_buf = 0;
     while (cur_ntok > 0) {
         barrier(CLK_LOCAL_MEM_FENCE);
         const int nxt_buf = cur_buf ^ 1;
         int nxt_ntok = 0;
-        while (bi < nb) {
-            const int g = (bi < 64) ? g_slm[bi] : ((b0 + bi < 512) ? sgrp[b0 + bi] : -2);
-            if (g == -1) { ++bi; continue; }
-            const int base_pos = (g == -2) ? tail_start : (g << 2);
-            nxt_ntok = (g == -2) ? tail_len : 4;
-            for (int t = 0; t < nxt_ntok; ++t) {
-                const long kv_off = ((long)(base_pos + t) * Hkv + hkv) * 64;
-                const long sc_off = (long)(base_pos + t) * Hkv + hkv;
-                if (load_v == 0) {
-                    k_slm[nxt_buf][t][v_lane64] = ((global const uint*)K_cache)[kv_off + v_lane64];
-                    if (v_lane64 == 0) ks_slm[nxt_buf][t] = K_scale[sc_off];
-                } else {
-                    v_slm[nxt_buf][t][v_lane64] = ((global const uint*)V_cache)[kv_off + v_lane64];
-                    if (v_lane64 == 0) vs_slm[nxt_buf][t] = V_scale[sc_off];
-                }
-            }
-            ++bi;
-            break;
-        }
+        Q4_SP_LOAD_BATCH(nxt_buf, nxt_ntok);
 
-        local const char* ks = (local const char*)&k_slm[cur_buf][0][0];
-        local const char* vs = (local const char*)&v_slm[cur_buf][0][0];
         for (int t = 0; t < cur_ntok; ++t) {
-            local const char* kt = ks + t * 256;
-            local const char* vt = vs + t * 256;
+            local const char8* kt8 = (local const char8*)k_slm[cur_buf][t];
+            local const char8* vt8 = (local const char8*)v_slm[cur_buf][t];
+            const float8 k0 = convert_float8(kt8[lane]);
+            const float8 k1 = convert_float8(kt8[16 + lane]);
             float dp = 0.0f;
-            #pragma unroll
-            for (int d = 0; d < 16; ++d) {
-                dp = fma(qv[d], (float)kt[d * 16 + lane], dp);
-            }
-            const float sc = sub_group_reduce_add(dp) * ks_slm[cur_buf][t];
+            dp = fma(qv[0].s0, k0.s0, dp); dp = fma(qv[0].s1, k0.s1, dp);
+            dp = fma(qv[0].s2, k0.s2, dp); dp = fma(qv[0].s3, k0.s3, dp);
+            dp = fma(qv[0].s4, k0.s4, dp); dp = fma(qv[0].s5, k0.s5, dp);
+            dp = fma(qv[0].s6, k0.s6, dp); dp = fma(qv[0].s7, k0.s7, dp);
+            dp = fma(qv[1].s0, k1.s0, dp); dp = fma(qv[1].s1, k1.s1, dp);
+            dp = fma(qv[1].s2, k1.s2, dp); dp = fma(qv[1].s3, k1.s3, dp);
+            dp = fma(qv[1].s4, k1.s4, dp); dp = fma(qv[1].s5, k1.s5, dp);
+            dp = fma(qv[1].s6, k1.s6, dp); dp = fma(qv[1].s7, k1.s7, dp);
+            const float sc    = sub_group_reduce_add(dp) * ks_slm[cur_buf][t];
             const float new_m = fmax(m_max, sc);
-            const float alpha = native_exp(m_max - new_m);
-            const float p_val = native_exp(sc - new_m);
-            const float pv_s = p_val * vs_slm[cur_buf][t];
-            #pragma unroll
-            for (int d = 0; d < 16; ++d) {
-                ov[d] = fma(pv_s, (float)vt[d * 16 + lane], ov[d] * alpha);
-            }
+            const float alpha = native_exp2((m_max - new_m) * LOG2E);
+            const float p_val = native_exp2((sc - new_m) * LOG2E);
+            const float pv_s  = p_val * vs_slm[cur_buf][t];
+            ov[0] = fma(convert_float8(vt8[lane]),      (float8)(pv_s), ov[0] * alpha);
+            ov[1] = fma(convert_float8(vt8[16 + lane]), (float8)(pv_s), ov[1] * alpha);
             l_sum = fma(l_sum, alpha, p_val);
             m_max = new_m;
         }
         cur_buf = nxt_buf;
         cur_ntok = nxt_ntok;
     }
+    #undef Q4_SP_LOAD_BATCH
 
     const long mo = (((long)m * Hq + hq) * num_splits + sid) * 256;
-    #pragma unroll
-    for (int d = 0; d < 16; ++d) {
-        Mid_o[mo + d * 16 + lane] = ov[d];
-    }
+    vstore8(ov[0], 0, Mid_o + mo + lane * 8);
+    vstore8(ov[1], 0, Mid_o + mo + 128 + lane * 8);
     if (lane == 0) {
         const long ml = (((long)m * Hq + hq) * num_splits + sid) * 2;
         Mid_ml[ml + 0] = m_max;

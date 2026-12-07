@@ -942,7 +942,7 @@ private:
         if (pos_max < 65536) return 4;
         return 5;
     }
-    int bucket_splits(int b) const { return (b == 0) ? 1 : ((b == 1) ? 8 : 16); }
+    int bucket_splits(int b) const { return (b == 0) ? 4 : ((b == 1) ? 16 : 32); }
     int bucket_score_stride(int b) const {
         int max_g = (max_seq_ + cfg_.indexer_compress_ratio - 1) / cfg_.indexer_compress_ratio;
         static const int caps[6] = {512, 512, 2048, 8192, 16384, 262144};
