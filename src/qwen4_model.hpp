@@ -564,7 +564,8 @@ public:
     ze_command_list_handle_t pending_cl_   = nullptr;
     bool last_used_recorded_               = false;
     bool last_commit_recorded_             = false;
-    uint64_t stage_seq_                    = 0; // newest deferred submission that reads h_pos_stage_ (commit graph)
+    uint64_t stage_seq_                    = 0; // newest deferred submission that reads h_pos_stage_
+    uint64_t commit_stage_seq_             = 0; // newest deferred submission that reads h_commit_pos_stage_
     std::unordered_map<uint64_t, ze_command_list_handle_t> graph_tp_prefill_;
     struct MultiSlotGraph {
         ze_command_list_handle_t commands;
@@ -668,6 +669,7 @@ public:
     uint16_t* h_emb_stage_ = nullptr; // [max_batch_, 2048] BF16
     uint16_t* h_ple_stage_ = nullptr; // [max_batch_, 2048] BF16
     int*      h_pos_stage_ = nullptr; // [max_batch_] I32
+    int*      h_commit_pos_stage_ = nullptr; // [max_decode_batch_] I32 (dedicated to commit_verify so defer never stalls h_pos_stage_)
     int*      h_mrope_stage_ = nullptr; // [max_batch_ * 3] I32
     Qwen4VisionContext vision_ctx_;
     bool      mrope_step_active_ = false;
@@ -893,6 +895,7 @@ private:
     void load_config_and_weights(const std::string& model_dir, const std::string& ngram_path, const SafetensorsStore* shared_st = nullptr);
     void alloc_scratch_and_kv();
     void gather_host_inputs(const int* tok_ids, int pos0, int M, bool commit_hist);
+    void stage_commit_positions(const int* tok_ids, int pos0, int n_commit);
     void launch_bf16_linear(void* x, void* w, void* out, int M, int N, int K);
     void launch_ple_linear(void* x, void* w, void* out, int M, int N, int K);
     void launch_linear(const Q4Linear& lin, void* x, void* out, int M, void* x_prerot = nullptr);

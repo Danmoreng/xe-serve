@@ -2022,6 +2022,7 @@ void Qwen4Engine::alloc_scratch_and_kv() {
     h_emb_stage_ = static_cast<uint16_t*>(l0_.alloc_host((size_t)M * H * 2, 64));
     h_ple_stage_ = static_cast<uint16_t*>(l0_.alloc_host((size_t)M * ple_dim * 2, 64));
     h_pos_stage_ = static_cast<int*>(l0_.alloc_host((size_t)M * sizeof(int), 64));
+    h_commit_pos_stage_ = static_cast<int*>(l0_.alloc_host((size_t)max_decode_batch_ * sizeof(int), 64));
     h_mrope_stage_ = static_cast<int*>(l0_.alloc_host((size_t)M * 3u * sizeof(int), 64));
     h_out_tok_   = static_cast<int*>(l0_.alloc_host((size_t)max_decode_batch_ * sizeof(int), 64));
     h_topk_val_  = static_cast<float*>(l0_.alloc_host((size_t)max_decode_batch_ * 64 * sizeof(float), 64));
@@ -2607,6 +2608,21 @@ void Qwen4Engine::gather_host_inputs(const int* tok_ids, int pos0, int M, bool c
     ngram_table_.gather_batch(token_history_.data(), pos0, M, h_ple_stage_);
     if (!commit_hist) {
         token_history_.resize((size_t)pos0);
+    }
+}
+
+void Qwen4Engine::stage_commit_positions(const int* tok_ids, int pos0, int n_commit) {
+    check_not_poisoned();
+    l0_.wait_submission(commit_stage_seq_); // previous deferred commit graph still reads h_commit_pos_stage_
+    if ((int)token_history_.size() < pos0 + n_commit) {
+        token_history_.resize((size_t)(pos0 + n_commit), cfg_.eos_token_id);
+    }
+    for (int m = 0; m < n_commit; ++m) {
+        int tid = tok_ids[m];
+        if (tid < 0 || tid >= cfg_.vocab_size) throw std::runtime_error("Token ID out of range");
+        int pos = pos0 + m;
+        token_history_[pos] = tid;
+        h_commit_pos_stage_[m] = pos;
     }
 }
 
@@ -4742,7 +4758,7 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                                    d_wy_w_, d_wy_u_, d_wy_kd_, d_wy_qd_, d_wy_qk_, d_wy_gend_,
                                    lw.S_state, d_gdn_o_, Mc, Hv, n_chunks, commit_flag, write_out);
                     } else if (use_gdn_fast_m8_ && Mc >= 2 && Mc <= 16) {
-                        l0_.launch(k_gdn_step_m8_, (uint32_t)Hv, 8u, 1, 128, 1, 1,
+                        l0_.launch(k_gdn_step_m8_, (uint32_t)Hv, 16u, 1, 128, 1, 1,
                                    d_qkv_conv_, d_ab_, lw.A_log, lw.dt_bias, lw.S_state, d_gdn_o_,
                                    Mc, Hk, Hv, ab_stride, commit_flag, write_out);
                     } else if (Mc >= 8 && Mc > minv_m_max_) {
@@ -5506,7 +5522,7 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
                            d_wy_w_, d_wy_u_, d_wy_kd_, d_wy_qd_, d_wy_qk_, d_wy_gend_,
                            lw.S_state, d_gdn_o_, M, Hv, n_chunks, commit_flag, write_out);
             } else if (use_gdn_fast_m8_ && M >= 2 && M <= 16) {
-                l0_.launch(k_gdn_step_m8_, (uint32_t)Hv, 8u, 1, 128, 1, 1,
+                l0_.launch(k_gdn_step_m8_, (uint32_t)Hv, 16u, 1, 128, 1, 1,
                            d_qkv_conv_, d_ab_, lw.A_log, lw.dt_bias, lw.S_state, d_gdn_o_,
                            M, Hk, Hv, ab_stride, commit_flag, write_out);
             } else if (M >= 8 && M > minv_m_max_) {
@@ -5832,7 +5848,7 @@ void Qwen4Engine::forward_batch(const int* tok_ids, const int* positions, int M,
 }
 
 void Qwen4Engine::enqueue_commit_body(int n_commit, int verify_row) {
-    l0_.h2d(d_positions_, h_pos_stage_, (size_t)n_commit * sizeof(int));
+    l0_.h2d(d_positions_, h_commit_pos_stage_, (size_t)n_commit * sizeof(int));
     {
         const auto& lw = layers_[cfg_.ple_layer_idx];
         int commit_only_1 = 1;
@@ -5855,7 +5871,7 @@ void Qwen4Engine::enqueue_commit_body(int n_commit, int verify_row) {
                        d_positions_, n_commit, c_qkv, c_qkv, z0, z0, commit_ring, save_raw);
         }
         if (use_gdn_fast_m8_ && n_commit >= 2 && n_commit <= 16) {
-            l0_.launch(k_gdn_step_m8_, (uint32_t)Hv, 8u, 1, 128, 1, 1,
+            l0_.launch(k_gdn_step_m8_, (uint32_t)Hv, 16u, 1, 128, 1, 1,
                        d_qkv_conv_, lw.ab_save, lw.A_log, lw.dt_bias, lw.S_state, d_gdn_o_,
                        n_commit, Hk, Hv, ab_stride, commit_state, write_out);
         } else {
@@ -5881,13 +5897,13 @@ void Qwen4Engine::commit_verify(const int* tok_ids, int pos0, int n_commit, bool
     if (n_commit <= 0 || verify_row < 0 || verify_row + n_commit > max_decode_batch_) {
         throw std::runtime_error("commit_verify n_commit out of range");
     }
-    gather_host_inputs(tok_ids, pos0, n_commit, /*commit_hist=*/true);
+    stage_commit_positions(tok_ids, pos0, n_commit);
     if (use_graph_replay_ && !l0_.ts_enabled_ && active_slot_ >= 0 && active_slot_ < 8) {
         if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
         ze_command_list_handle_t g = get_or_record_commit_graph(n_commit, verify_row);
         if (defer) {
             l0_.submit_recorded(g);
-            stage_seq_ = l0_.defer_last_submission();
+            commit_stage_seq_ = l0_.defer_last_submission();
         } else {
             l0_.execute_recorded(g);
         }
@@ -6643,14 +6659,13 @@ void Qwen4TPGroup::commit_verify(const int* tok_ids, int pos0, int n_commit, boo
         ranks_[0]->commit_verify(tok_ids, pos0, n_commit, defer);
         return;
     }
-    ranks_[0]->gather_host_inputs(tok_ids, pos0, n_commit, /*commit_hist=*/true);
-    for (int r = 1; r < tp_size_; ++r) {
-        ranks_[r]->copy_host_stage_from(*ranks_[0], n_commit);
+    for (int r = 0; r < tp_size_; ++r) {
+        ranks_[r]->stage_commit_positions(tok_ids, pos0, n_commit);
     }
     for (int r = 0; r < tp_size_; ++r) ranks_[r]->submit_commit_async(n_commit);
     for (int r = 0; r < tp_size_; ++r) {
         Qwen4Engine& rk = *ranks_[r];
-        if (defer && rk.last_commit_recorded_) rk.stage_seq_ = rk.l0_.defer_last_submission();
+        if (defer && rk.last_commit_recorded_) rk.commit_stage_seq_ = rk.l0_.defer_last_submission();
         else rk.finish_commit_sync();
     }
 }
@@ -6969,7 +6984,7 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
                                qkvz_m, lw.conv1d_w, sl.conv_ring[state_l], qkvc_m, raw,
                                ab_m, verify ? sl.ab_save[state_l] : d_dummy_, pos_m,
                                n, c_qkv, in_stride, ab_stride, commit, save);
-                    l0_.launch(k_gdn_step_m8_, (uint32_t)Hv, 8u, 1, 128, 1, 1,
+                    l0_.launch(k_gdn_step_m8_, (uint32_t)Hv, 16u, 1, 128, 1, 1,
                                qkvc_m, ab_m, lw.A_log, lw.dt_bias, sl.S_state[state_l], go_m,
                                n, Hk, Hv, ab_stride, commit, 1);
                 } else {

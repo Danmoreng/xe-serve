@@ -6617,10 +6617,11 @@ kernel void qwen4_i8_vnni_dpas_m8(
 // 26. Fast M=2..16 Bit-Exact FP32 GDN Recurrence (128-GRF, 0-spill, 1-wave B70!)
 //     Fuses q/k L2-norm + decay/beta prep collaboratively into SLM (zero extra
 //     kernel launch, 16x fewer SFU ops vs qwen3_gdn_step_f32, skips q completely
-//     when write_out==0), holds 2 v-rows/SG (256 WGs x 8 SGs = 2048 SGs = 100%
-//     B70 128-GRF wave), overlaps S_state global load with SLM prep, and keeps
-//     100% bit-exact FP32 order with M=1 serial qwen3_gdn_step_f32!
-//     Grid: (Hv, 8, 1), Local: (128, 1, 1) [8 subgroups x 2 rows of S each]
+//     when write_out==0), holds 1 v-row/SG (256 WGs x 8 SGs = 2048 SGs = 100%
+//     B70 128-GRF wave for Hv=16), uses coalesced 512B block_read8/block_write8
+//     for S_state and block_read_us8 for q/k, and keeps 100% bit-exact FP32
+//     order with M=1 qwen4_gdn_decode_core_m1 and qwen3_gdn_step_f32!
+//     Grid: (Hv, 16, 1), Local: (128, 1, 1) [8 subgroups x 1 row of S each]
 // =========================================================================
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_gdn_step_m8_f32(
@@ -6638,11 +6639,11 @@ kernel void qwen4_gdn_step_m8_f32(
     const int write_out
 ) {
     int hv   = (int)get_group_id(0);
-    int vblk = (int)get_group_id(1); // 0..7 -> 16 v-rows per WG
+    int vblk = (int)get_group_id(1); // 0..15 -> 8 v-rows per WG
     int lid  = (int)get_local_id(0);
     int sg   = lid >> 4;             // 0..7
     int lane = lid & 15;             // 0..15
-    int v0   = vblk * 16 + sg * 2;
+    int v0   = vblk * 8 + sg;
     int hk   = hv / (Hv / Hk);
 
     int q_dim = Hk * 128;
@@ -6653,13 +6654,11 @@ kernel void qwen4_gdn_step_m8_f32(
     local float8 k_slm[8][16]; // 4 KiB
     local float  d_slm[8];     // 32 B
     local float  b_slm[8];     // 32 B
-    local ushort v_slm[8][16]; // 256 B (Total SLM = 8.3 KiB)
+    local ushort v_slm[8][8];  // 128 B (Total SLM = 8.2 KiB)
 
-    // Issue S[hv, v0..v0+1, 0..127] DRAM loads early to overlap with SLM prep!
-    global float8* sp0 = (global float8*)(S_state + ((long)hv * 128 + v0 + 0) * 128);
-    global float8* sp1 = (global float8*)(S_state + ((long)hv * 128 + v0 + 1) * 128);
-    float8 s0 = sp0[lane];
-    float8 s1 = sp1[lane];
+    // Issue coalesced 512B S[hv, v0, 0..127] DRAM load early to overlap with SLM prep!
+    global uint* sp0 = (global uint*)(S_state + ((long)hv * 128 + v0) * 128);
+    float8 s0 = as_float8(intel_sub_group_block_read8(sp0));
 
     float a_exp = exp(A_log[hv]);
     float dt_b  = dt_bias[hv];
@@ -6674,33 +6673,29 @@ kernel void qwen4_gdn_step_m8_f32(
         if (sg < lim) {
             int t = t0 + sg;
             global const ushort* row_qkv = qkv_conv + (long)t * c_qkv;
-            global const uint4* k4 = (global const uint4*)(row_qkv + (long)(q_dim + hk * 128));
-            uint4 kp = k4[lane];
+            ushort8 kp = intel_sub_group_block_read_us8(row_qkv + (long)(q_dim + hk * 128));
             float8 kv = (float8)(
-                as_float((kp.x & 0xFFFFu) << 16), as_float(kp.x & 0xFFFF0000u),
-                as_float((kp.y & 0xFFFFu) << 16), as_float(kp.y & 0xFFFF0000u),
-                as_float((kp.z & 0xFFFFu) << 16), as_float(kp.z & 0xFFFF0000u),
-                as_float((kp.w & 0xFFFFu) << 16), as_float(kp.w & 0xFFFF0000u)
+                bf16_to_f32(kp.s0), bf16_to_f32(kp.s1), bf16_to_f32(kp.s2), bf16_to_f32(kp.s3),
+                bf16_to_f32(kp.s4), bf16_to_f32(kp.s5), bf16_to_f32(kp.s6), bf16_to_f32(kp.s7)
             );
             float k_sq = sub_group_reduce_add(q4_dot8(kv, kv));
             kv *= rsqrt(k_sq + 1e-6f);
             k_slm[sg][lane] = kv;
 
             if (write_out) {
-                global const uint4* q4 = (global const uint4*)(row_qkv + (long)hk * 128);
-                uint4 qp = q4[lane];
+                ushort8 qp = intel_sub_group_block_read_us8(row_qkv + (long)hk * 128);
                 float8 qv = (float8)(
-                    as_float((qp.x & 0xFFFFu) << 16), as_float(qp.x & 0xFFFF0000u),
-                    as_float((qp.y & 0xFFFFu) << 16), as_float(qp.y & 0xFFFF0000u),
-                    as_float((qp.z & 0xFFFFu) << 16), as_float(qp.z & 0xFFFF0000u),
-                    as_float((qp.w & 0xFFFFu) << 16), as_float(qp.w & 0xFFFF0000u)
+                    bf16_to_f32(qp.s0), bf16_to_f32(qp.s1), bf16_to_f32(qp.s2), bf16_to_f32(qp.s3),
+                    bf16_to_f32(qp.s4), bf16_to_f32(qp.s5), bf16_to_f32(qp.s6), bf16_to_f32(qp.s7)
                 );
                 float q_sq = sub_group_reduce_add(q4_dot8(qv, qv));
                 qv *= (rsqrt(q_sq + 1e-6f) * q_scale);
                 q_slm[sg][lane] = qv;
             }
 
-            v_slm[sg][lane] = row_qkv[q_dim + k_dim + hv * 128 + vblk * 16 + lane];
+            if (lane < 8) {
+                v_slm[sg][lane] = row_qkv[q_dim + k_dim + hv * 128 + vblk * 8 + lane];
+            }
 
             if (lane == 0) {
                 float a_val = bf16_to_f32(ab_in[(long)t * ab_stride + hv]);
@@ -6713,33 +6708,24 @@ kernel void qwen4_gdn_step_m8_f32(
         }
         barrier(CLK_LOCAL_MEM_FENCE);
 
-        // Phase 2: Pure SLM + GRF FP32 recurrence (zero global stalls, 2-row ILP, bit-exact!)
-        int v_loc = sg * 2;
+        // Phase 2: Pure SLM + GRF FP32 recurrence (zero global stalls, 100% B70 wave, bit-exact!)
         __attribute__((opencl_unroll_hint(1)))
         for (int j = 0; j < lim; ++j) {
             float8 kv = k_slm[j][lane];
             float dec = d_slm[j];
             float bet = b_slm[j];
-            float vv0 = bf16_to_f32(v_slm[j][v_loc + 0]);
-            float vv1 = bf16_to_f32(v_slm[j][v_loc + 1]);
+            float vv0 = bf16_to_f32(v_slm[j][sg]);
 
             s0 *= dec;
-            s1 *= dec;
             float m0 = sub_group_reduce_add(q4_dot8(s0, kv));
-            float m1 = sub_group_reduce_add(q4_dot8(s1, kv));
             float del0 = (vv0 - m0) * bet;
-            float del1 = (vv1 - m1) * bet;
             s0 = fma((float8)(del0), kv, s0);
-            s1 = fma((float8)(del1), kv, s1);
 
             if (write_out) {
                 float8 qv = q_slm[j][lane];
                 float o0 = sub_group_reduce_add(q4_dot8(s0, qv));
-                float o1 = sub_group_reduce_add(q4_dot8(s1, qv));
                 if (lane == 0) {
-                    long oo = (long)(t0 + j) * (Hv * 128) + hv * 128 + v0;
-                    o_out[oo + 0] = f32_to_bf16(o0);
-                    o_out[oo + 1] = f32_to_bf16(o1);
+                    o_out[(long)(t0 + j) * (Hv * 128) + hv * 128 + v0] = f32_to_bf16(o0);
                 }
             }
         }
@@ -6749,8 +6735,7 @@ kernel void qwen4_gdn_step_m8_f32(
     }
 
     if (commit_state) {
-        sp0[lane] = s0;
-        sp1[lane] = s1;
+        intel_sub_group_block_write8(sp0, as_uint8(s0));
     }
 }
 
@@ -8095,15 +8080,15 @@ kernel void qwen4_gdn_decode_core_m1(
     local float o_slm[128];
     local float dec_bet[2];
 
-    // Issue S_state DRAM loads up front so 2 MiB state read overlaps with in_proj_ab + conv1d!
-    global float8* sp0 = (global float8*)(S_state + ((long)hv * 128 + v0 + 0) * 128);
-    global float8* sp1 = (global float8*)(S_state + ((long)hv * 128 + v0 + 1) * 128);
-    global float8* sp2 = (global float8*)(S_state + ((long)hv * 128 + v0 + 2) * 128);
-    global float8* sp3 = (global float8*)(S_state + ((long)hv * 128 + v0 + 3) * 128);
-    float8 s0 = sp0[lane];
-    float8 s1 = sp1[lane];
-    float8 s2 = sp2[lane];
-    float8 s3 = sp3[lane];
+    // Issue coalesced 512B S_state DRAM loads up front so 2 MiB state read overlaps with in_proj_ab + conv1d!
+    global uint* sp0 = (global uint*)(S_state + ((long)hv * 128 + v0 + 0) * 128);
+    global uint* sp1 = (global uint*)(S_state + ((long)hv * 128 + v0 + 1) * 128);
+    global uint* sp2 = (global uint*)(S_state + ((long)hv * 128 + v0 + 2) * 128);
+    global uint* sp3 = (global uint*)(S_state + ((long)hv * 128 + v0 + 3) * 128);
+    float8 s0 = as_float8(intel_sub_group_block_read8(sp0));
+    float8 s1 = as_float8(intel_sub_group_block_read8(sp1));
+    float8 s2 = as_float8(intel_sub_group_block_read8(sp2));
+    float8 s3 = as_float8(intel_sub_group_block_read8(sp3));
 
     // Phase 1a: in_proj_ab (sg 0..15 -> a[hv], sg 16..31 -> b[hv]), exact s16_m1 K-order.
     {
@@ -8169,18 +8154,30 @@ kernel void qwen4_gdn_decode_core_m1(
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    // Phase 2: Exact L2-norm(q), L2-norm(k), and decay/beta in parallel across SG 0, 1, 2.
+    // Phase 2: Exact L2-norm(q), L2-norm(k), and decay/beta in parallel across SG 0, 1, 2 (j*16+lane bank-free!).
     if (sg == 0) {
         const float q_scale = 0.08838834764831845f; // 1 / sqrt(128)
-        float8 qv = vload8((size_t)lane, q_slm);
+        float8 qv = (float8)(
+            q_slm[0 * 16 + lane], q_slm[1 * 16 + lane], q_slm[2 * 16 + lane], q_slm[3 * 16 + lane],
+            q_slm[4 * 16 + lane], q_slm[5 * 16 + lane], q_slm[6 * 16 + lane], q_slm[7 * 16 + lane]
+        );
         float q_sq = sub_group_reduce_add(q4_dot8(qv, qv));
         qv *= (rsqrt(q_sq + 1e-6f) * q_scale);
-        vstore8(qv, (size_t)lane, q_slm);
+        q_slm[0 * 16 + lane] = qv.s0; q_slm[1 * 16 + lane] = qv.s1;
+        q_slm[2 * 16 + lane] = qv.s2; q_slm[3 * 16 + lane] = qv.s3;
+        q_slm[4 * 16 + lane] = qv.s4; q_slm[5 * 16 + lane] = qv.s5;
+        q_slm[6 * 16 + lane] = qv.s6; q_slm[7 * 16 + lane] = qv.s7;
     } else if (sg == 1) {
-        float8 kv = vload8((size_t)lane, k_slm);
+        float8 kv = (float8)(
+            k_slm[0 * 16 + lane], k_slm[1 * 16 + lane], k_slm[2 * 16 + lane], k_slm[3 * 16 + lane],
+            k_slm[4 * 16 + lane], k_slm[5 * 16 + lane], k_slm[6 * 16 + lane], k_slm[7 * 16 + lane]
+        );
         float k_sq = sub_group_reduce_add(q4_dot8(kv, kv));
         kv *= rsqrt(k_sq + 1e-6f);
-        vstore8(kv, (size_t)lane, k_slm);
+        k_slm[0 * 16 + lane] = kv.s0; k_slm[1 * 16 + lane] = kv.s1;
+        k_slm[2 * 16 + lane] = kv.s2; k_slm[3 * 16 + lane] = kv.s3;
+        k_slm[4 * 16 + lane] = kv.s4; k_slm[5 * 16 + lane] = kv.s5;
+        k_slm[6 * 16 + lane] = kv.s6; k_slm[7 * 16 + lane] = kv.s7;
     } else if (sg == 2 && lane == 0) {
         float sum_a = 0.0f, sum_b = 0.0f;
         #pragma unroll
@@ -8198,10 +8195,16 @@ kernel void qwen4_gdn_decode_core_m1(
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    // Phase 3: FP32 DeltaNet recurrence (32 SGs x 4 v-rows = 128 rows), exact bit order.
+    // Phase 3: FP32 DeltaNet recurrence (32 SGs x 4 v-rows = 128 rows), exact j*16+lane bit order.
     {
-        float8 qv = vload8((size_t)lane, q_slm);
-        float8 kv = vload8((size_t)lane, k_slm);
+        float8 qv = (float8)(
+            q_slm[0 * 16 + lane], q_slm[1 * 16 + lane], q_slm[2 * 16 + lane], q_slm[3 * 16 + lane],
+            q_slm[4 * 16 + lane], q_slm[5 * 16 + lane], q_slm[6 * 16 + lane], q_slm[7 * 16 + lane]
+        );
+        float8 kv = (float8)(
+            k_slm[0 * 16 + lane], k_slm[1 * 16 + lane], k_slm[2 * 16 + lane], k_slm[3 * 16 + lane],
+            k_slm[4 * 16 + lane], k_slm[5 * 16 + lane], k_slm[6 * 16 + lane], k_slm[7 * 16 + lane]
+        );
         float dec = dec_bet[0];
         float bet = dec_bet[1];
 
@@ -8236,10 +8239,10 @@ kernel void qwen4_gdn_decode_core_m1(
             o_slm[v0 + 3] = bf16_to_f32(f32_to_bf16(o3));
         }
         if (commit_state) {
-            sp0[lane] = s0;
-            sp1[lane] = s1;
-            sp2[lane] = s2;
-            sp3[lane] = s3;
+            intel_sub_group_block_write8(sp0, as_uint8(s0));
+            intel_sub_group_block_write8(sp1, as_uint8(s1));
+            intel_sub_group_block_write8(sp2, as_uint8(s2));
+            intel_sub_group_block_write8(sp3, as_uint8(s3));
         }
     }
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -8413,7 +8416,7 @@ kernel void qwen4_router_gemv_topk8_m1(
             atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_release, memory_scope_device);
         }
     }
-    work_group_barrier(CLK_GLOBAL_MEM_FENCE | CLK_LOCAL_MEM_FENCE, memory_scope_device);
+    barrier(CLK_LOCAL_MEM_FENCE);
     if (sg != 0) return;
 
     int is_last = 0;

@@ -2671,7 +2671,7 @@ private:
                     }
                 }
                 j->thinking_budget.apply_verify(draft_toks.data(), n_acc, bonus);
-                engine_.commit_verify(v_toks.data(), j->cur_pos, 1 + n_acc);
+                engine_.commit_verify(v_toks.data(), j->cur_pos, 1 + n_acc, /*defer=*/true);
                 j->spec_drafted += k_want;
                 j->spec_accepted += n_acc;
                 if (slot_live_[(size_t)j->slot_id].valid) {
@@ -3162,7 +3162,7 @@ static int run_qwen4_session(EngineT& engine,
             // Commit the (1 + n_acc) accepted input tokens to PLE conv ring, GDN S_state & token_history_!
             auto tc0 = std::chrono::steady_clock::now();
             if (io.thinking_budget) io.thinking_budget->apply_verify(draft_toks.data(), n_acc, bonus);
-            engine.commit_verify(v_toks.data(), pos, 1 + n_acc);
+            engine.commit_verify(v_toks.data(), pos, 1 + n_acc, /*defer=*/true);
             if (live_state && live_state->valid) {
                 for (int cc = 0; cc < 1 + n_acc; ++cc) live_state->tokens.push_back(v_toks[cc]);
             }
