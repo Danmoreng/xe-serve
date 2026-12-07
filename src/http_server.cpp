@@ -1324,7 +1324,7 @@ struct GenResult {
 // Runs generation for a prepared request: token stream -> UTF-8 decode -> reasoning split ->
 // stop strings (visible text only) -> tool-call parsing -> sink events.
 GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, const GenerateFn& generate_fn,
-                         PreparedChat& p, int cfd, const GenSink& sink) {
+                         PreparedChat& p, int cfd, const GenSink& sink, xe2::HttpMetricsRegistry& metrics) {
     GenResult r;
     const bool is_chat = p.is_chat;
     const bool tools_enabled = p.tools_enabled;
@@ -1417,6 +1417,7 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
 
     try {
         r.stats = generate_fn(p.greq, [&](int32_t tid, const xe2::TokenLogprobInfo* info) -> bool {
+            metrics.record_live_token();
             if (stop_requested()) return false;
             if ((++cb_tok_count & 3) == 0) {
                 if (peer_disconnected()) return false;
@@ -1828,7 +1829,7 @@ int run_openai_http_server(
                     };
                 }
 
-                GenResult gen = run_generation(cfg, tok, generate_fn, prep, cfd, sink);
+                GenResult gen = run_generation(cfg, tok, generate_fn, prep, cfd, sink, *metrics);
                 heartbeat.stop();
                 if (gen.failed) {
                     send_server_error(gen.error);
@@ -1993,7 +1994,7 @@ int run_openai_http_server(
                     return send_ev(asm_msg.tool_use(xe2::proto::ToolCallOut{tc.id, tc.name, tc.arguments_json}));
                 };
 
-                GenResult gen = run_generation(cfg, tok, generate_fn, prep, cfd, sink);
+                GenResult gen = run_generation(cfg, tok, generate_fn, prep, cfd, sink, *metrics);
                 heartbeat.stop();
                 if (gen.failed) {
                     if (stream) send_str(cfd, xe2::anthropic::MessageAssembler::error_event("api_error", gen.error));
@@ -2084,7 +2085,7 @@ int run_openai_http_server(
                     return send_ev(asm_resp.tool_call(xe2::proto::ToolCallOut{tc.id, tc.name, tc.arguments_json}));
                 };
 
-                GenResult gen = run_generation(cfg, tok, generate_fn, prep, cfd, sink);
+                GenResult gen = run_generation(cfg, tok, generate_fn, prep, cfd, sink, *metrics);
                 heartbeat.stop();
                 if (gen.failed) {
                     if (stream) send_str(cfd, asm_resp.failed(gen.error));
