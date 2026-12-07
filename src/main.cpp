@@ -4119,8 +4119,9 @@ static int run_main(int argc, char** original_argv) {
         cli_copt.add_generation_prompt = true;
         cli_copt.enable_thinking = enable_thinking;
         cli_copt.effort = enable_thinking ? default_reasoning_effort : ThinkEffort::Off;
-        const bool cli_starts_think = !chat_text.empty() && tok.chat_prompt_opens_thinking(model_type, cli_copt);
-        Tokenizer::ReasoningSplitter cli_rs(model_type, cli_starts_think);
+        const PromptReasoning cli_prompt_reasoning = chat_text.empty() ? PromptReasoning::None : tok.chat_prompt_reasoning(model_type, cli_copt);
+        const bool cli_starts_think = cli_prompt_reasoning == PromptReasoning::Open;
+        Tokenizer::ReasoningSplitter cli_rs(model_type, cli_prompt_reasoning);
         xe2::ThinkingBudget cli_tb(thinking_token_budget, cli_starts_think,
                                    cli_rs.start_tag().empty() ? -1 : tok.token_to_id(cli_rs.start_tag()),
                                    cli_rs.end_tag().empty() ? -1 : tok.token_to_id(cli_rs.end_tag()));
@@ -4436,8 +4437,9 @@ static int run_main(int argc, char** original_argv) {
         cli_copt.add_generation_prompt = true;
         cli_copt.enable_thinking = enable_thinking;
         cli_copt.effort = enable_thinking ? default_reasoning_effort : ThinkEffort::Off;
-        const bool cli_starts_think = !chat_text.empty() && tok.chat_prompt_opens_thinking(model_type, cli_copt);
-        Tokenizer::ReasoningSplitter cli_rs(model_type, cli_starts_think);
+        const PromptReasoning cli_prompt_reasoning = chat_text.empty() ? PromptReasoning::None : tok.chat_prompt_reasoning(model_type, cli_copt);
+        const bool cli_starts_think = cli_prompt_reasoning == PromptReasoning::Open;
+        Tokenizer::ReasoningSplitter cli_rs(model_type, cli_prompt_reasoning);
         xe2::ThinkingBudget cli_tb(thinking_token_budget, cli_starts_think,
                                    cli_rs.start_tag().empty() ? -1 : tok.token_to_id(cli_rs.start_tag()),
                                    cli_rs.end_tag().empty() ? -1 : tok.token_to_id(cli_rs.end_tag()));

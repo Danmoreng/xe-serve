@@ -1,0 +1,199 @@
+// CPU-only tests for the chat reasoning state (Tokenizer::chat_prompt_reasoning) and the
+// reasoning/content splitter that the HTTP server and CLI feed generated text through.
+//
+// Regression (PR #41): with --no-think (or enable_thinking=false / reasoning_effort=off) the qwen3_5
+// template already closes an empty block ("<think>\n\n</think>\n\n"). A "<think>" the model emits
+// anyway used to open a reasoning block that never closed, so every token went to
+// reasoning_content and `content` came back empty.
+//
+// Build & run:
+//   g++ -std=c++20 -O2 -Wall -Wextra -Isrc tests/test_reasoning_splitter_cpu.cpp src/tokenizer.cpp -o /tmp/test_reasoning_splitter_cpu
+//   /tmp/test_reasoning_splitter_cpu
+#include "tokenizer.hpp"
+
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <initializer_list>
+#include <string>
+#include <unistd.h>
+#include <vector>
+
+static int g_pass = 0, g_fail = 0;
+
+#define CHECK(cond)                                                       \
+    do {                                                                  \
+        if (cond) ++g_pass;                                               \
+        else { ++g_fail; std::fprintf(stderr, "  FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); } \
+    } while (0)
+
+struct Run {
+    std::string reasoning, content;
+    std::vector<ReasoningDelta> deltas; // one per pushed piece, then finish()
+};
+
+static Run feed(const std::string& family, PromptReasoning prompt, std::initializer_list<std::string> pieces) {
+    Tokenizer::ReasoningSplitter s(family, prompt);
+    Run r;
+    for (const auto& p : pieces) r.deltas.push_back(s.push(-1, p));
+    r.deltas.push_back(s.finish());
+    for (const auto& d : r.deltas) {
+        r.reasoning += d.reasoning;
+        r.content += d.content;
+    }
+    return r;
+}
+
+static ChatTemplateOptions thinking_opts(bool enable, ThinkEffort effort) {
+    ChatTemplateOptions o;
+    o.enable_thinking = enable;
+    o.effort = effort;
+    return o;
+}
+
+static void test_no_think_regression() {
+    const Tokenizer tok; // built-in templates render without a loaded vocabulary
+    const ChatTemplateOptions off = thinking_opts(false, ThinkEffort::Off);
+    const std::vector<ChatMessage> msgs{{"user", "Say hello"}};
+    for (const char* fam : {"qwen3_5", "qwen3_5_text", "qwen3_next"}) {
+        CHECK(tok.apply_chat_template(fam, msgs, off).ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"));
+        CHECK(tok.chat_prompt_reasoning(fam, off) == PromptReasoning::Closed);
+    }
+
+    // The reported failure: the model ignores the closed block, opens another one and never closes it
+    // (max_tokens ends the turn). Before the fix every piece went to reasoning and content was "".
+    const Run unclosed = feed("qwen3_5", PromptReasoning::Closed,
+                              {"<think>", "\n", "Thinking Process:", "\n1. Greet", " the user."});
+    CHECK(unclosed.reasoning.empty());
+    CHECK(unclosed.content == "Thinking Process:\n1. Greet the user.");
+    // Same stream when the prompt had no block (the state the splitter used to start in): reasoning.
+    const Run old_state = feed("qwen3_5", PromptReasoning::None,
+                               {"<think>", "\n", "Thinking Process:", "\n1. Greet", " the user."});
+    CHECK(old_state.content.empty() && old_state.reasoning == "\nThinking Process:\n1. Greet the user.");
+
+    // The model repeats the empty block: no "<think>\n\n</think>" prefix in content, no blank reasoning.
+    const Run empty_block = feed("qwen3_5", PromptReasoning::Closed, {"<think>", "\n\n", "</think>", "\n\n", "Hello", "!"});
+    CHECK(empty_block.content == "Hello!");
+    CHECK(empty_block.reasoning.empty());
+
+    // The model opens and closes a real block: it is still reasoning, released once it closes.
+    const Run closed = feed("qwen3_5", PromptReasoning::Closed, {"<think>", "\nplan", "\n", "</think>", "\n\n", "Hi"});
+    CHECK(closed.reasoning == "\nplan\n" && closed.content == "Hi");
+    CHECK(closed.deltas[1].reasoning.empty() && closed.deltas[2].reasoning.empty()); // held until </think>
+    CHECK(closed.deltas[3].reasoning == "\nplan\n");
+
+    // A model that follows the template streams content piece by piece, exactly as with no block.
+    const Run plain = feed("qwen3_5", PromptReasoning::Closed, {"Hel", "lo", " world"});
+    const Run plain_none = feed("qwen3_5", PromptReasoning::None, {"Hel", "lo", " world"});
+    CHECK(plain.content == "Hello world" && plain.reasoning.empty());
+    CHECK(plain.deltas.size() == plain_none.deltas.size());
+    for (size_t i = 0; i < plain.deltas.size() && i < plain_none.deltas.size(); ++i)
+        CHECK(plain.deltas[i].content == plain_none.deltas[i].content);
+    CHECK(plain.deltas[0].content == "Hel"); // streamed, not held
+
+    // Request-level switches resolve to the same Closed prompt as --no-think.
+    CHECK(tok.chat_prompt_reasoning("qwen3_5", thinking_opts(true, ThinkEffort::Off)) == PromptReasoning::Closed);
+    CHECK(tok.chat_prompt_reasoning("qwen3_5", thinking_opts(false, ThinkEffort::High)) == PromptReasoning::Closed);
+}
+
+static void test_thinking_on() {
+    const Tokenizer tok;
+    CHECK(tok.chat_prompt_reasoning("qwen3_5", thinking_opts(true, ThinkEffort::High)) == PromptReasoning::Open);
+    // Reasoning streams piece by piece; the answer follows </think> without its leading newlines.
+    const Run r = feed("qwen3_5", PromptReasoning::Open, {"Let me", " think.", "</think>", "\n\n", "Answer", "."});
+    CHECK(r.reasoning == "Let me think." && r.content == "Answer.");
+    CHECK(r.deltas[0].reasoning == "Let me" && r.deltas[1].reasoning == " think.");
+    // max_tokens inside the block: what was generated stays reasoning.
+    const Run cut = feed("qwen3_5", PromptReasoning::Open, {"Let me", " think"});
+    CHECK(cut.reasoning == "Let me think" && cut.content.empty());
+}
+
+static void test_tag_edges() {
+    // End tag split across pieces, in Open and in held (Closed) blocks.
+    const Run open = feed("qwen3_5", PromptReasoning::Open, {"a</th", "ink>b"});
+    CHECK(open.reasoning == "a" && open.content == "b");
+    const Run held = feed("qwen3_5", PromptReasoning::Closed, {"<thi", "nk>a</", "think", ">b"});
+    CHECK(held.reasoning == "a" && held.content == "b");
+    // Text before a model-opened block stays content; the unclosed block joins it.
+    const Run before = feed("qwen3_5", PromptReasoning::Closed, {"Sure. ", "<think>", "\nmore"});
+    CHECK(before.content == "Sure. more" && before.reasoning.empty());
+    // After the reasoning phase ends, later tags are plain content (unchanged behaviour).
+    const Run after = feed("qwen3_5", PromptReasoning::Closed, {"<think>x</think>", "y <think> z"});
+    CHECK(after.reasoning == "x" && after.content == "y <think> z");
+    // A partial start tag at the end of the stream is content.
+    const Run partial = feed("qwen3_5", PromptReasoning::Closed, {"x <thi"});
+    CHECK(partial.content == "x <thi" && partial.reasoning.empty());
+    // Empty pieces and an empty stream produce nothing.
+    const Run empty = feed("qwen3_5", PromptReasoning::Closed, {"", ""});
+    CHECK(empty.content.empty() && empty.reasoning.empty());
+    // Other families use their own tags.
+    const Run gemma = feed("gemma4", PromptReasoning::Closed, {"<|channel>thought\n", "plan"});
+    CHECK(gemma.content == "plan" && gemma.reasoning.empty());
+    const Run gemma_closed = feed("gemma4", PromptReasoning::Closed, {"<|channel>thought\nplan<channel|>", "ok"});
+    CHECK(gemma_closed.reasoning == "plan" && gemma_closed.content == "ok");
+}
+
+// chat_prompt_reasoning must describe the generation prompt each template actually renders.
+static void check_family(const Tokenizer& tok, const std::string& fam, bool thinking) {
+    const std::vector<ChatMessage> msgs{{"user", "hi"}};
+    ChatTemplateOptions opt = thinking_opts(thinking, thinking ? ThinkEffort::High : ThinkEffort::Off);
+    ChatTemplateOptions no_gen = opt;
+    no_gen.add_generation_prompt = false;
+    const std::string full = tok.apply_chat_template(fam, msgs, opt);
+    const std::string head = tok.apply_chat_template(fam, msgs, no_gen);
+    CHECK(full.starts_with(head));
+    const std::string gen = full.substr(head.size());
+    const Tokenizer::ReasoningSplitter tags(fam, PromptReasoning::None);
+    const size_t open_at = gen.find(tags.start_tag());
+    const PromptReasoning got = tok.chat_prompt_reasoning(fam, opt);
+    PromptReasoning want = PromptReasoning::None;
+    if (open_at != std::string::npos)
+        want = gen.find(tags.end_tag(), open_at + tags.start_tag().size()) != std::string::npos ? PromptReasoning::Closed
+                                                                                               : PromptReasoning::Open;
+    if (got != want) std::fprintf(stderr, "  family %s thinking=%d: state %d, prompt says %d\n", fam.c_str(), thinking, (int)got, (int)want);
+    CHECK(got == want);
+    // Open: only whitespace follows the start tag, so generation begins inside the block.
+    CHECK(want != PromptReasoning::Open ||
+          gen.find_first_not_of(" \n", open_at + tags.start_tag().size()) == std::string::npos);
+    no_gen.enable_thinking = thinking;
+    CHECK(tok.chat_prompt_reasoning(fam, no_gen) == PromptReasoning::None);
+}
+
+static void test_family_matrix() {
+    const Tokenizer bare;
+    for (const char* fam : {"gemma4", "qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text", "qwen4",
+                            "qwen3_5", "qwen3_5_text", "qwen3_next", "inkling2", "inkling2_loop", "llama"})
+        for (bool thinking : {true, false}) check_family(bare, fam, thinking);
+
+    // Generic ChatML depends on the vocabulary: build one with <|im_start|> and <think>.
+    const auto dir = std::filesystem::temp_directory_path() / ("xe-reasoning-" + std::to_string(getpid()));
+    std::filesystem::create_directory(dir);
+    std::ofstream(dir / "tokenizer.json") << R"({
+      "model":{"type":"BPE","vocab":{"h":0,"i":1},"merges":[]},
+      "added_tokens":[{"id":2,"content":"<|im_start|>","special":true},{"id":3,"content":"<|im_end|>","special":true},
+        {"id":4,"content":"<think>","special":true},{"id":5,"content":"</think>","special":true}]
+    })";
+    Tokenizer chatml;
+    CHECK(chatml.load(dir.string()));
+    std::filesystem::remove_all(dir);
+    for (const char* fam : {"qwen3", "qwen2"})
+        for (bool thinking : {true, false}) check_family(chatml, fam, thinking);
+    CHECK(chatml.chat_prompt_reasoning("qwen3", thinking_opts(false, ThinkEffort::Off)) == PromptReasoning::Closed);
+    CHECK(chatml.chat_prompt_reasoning("qwen2", thinking_opts(false, ThinkEffort::Off)) == PromptReasoning::None);
+}
+
+int main() {
+    const struct { const char* name; void (*fn)(); } sections[] = {
+        {"--no-think: closed prompt keeps the answer in content", test_no_think_regression},
+        {"thinking on: open prompt streams reasoning, then content", test_thinking_on},
+        {"tag edges: split tags, text around blocks, other families", test_tag_edges},
+        {"family matrix: chat_prompt_reasoning matches the rendered prompt", test_family_matrix},
+    };
+    for (const auto& s : sections) {
+        const int before = g_fail;
+        s.fn();
+        std::printf("%s: %s\n", g_fail == before ? "PASS" : "FAIL", s.name);
+    }
+    std::printf("%s: %d checks passed, %d failed\n", g_fail ? "FAILED" : "ALL PASSED", g_pass, g_fail);
+    return g_fail ? 1 : 0;
+}

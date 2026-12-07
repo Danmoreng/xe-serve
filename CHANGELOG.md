@@ -11,6 +11,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Fixed
 - HTTP `timings.predicted_per_second` (JSON and SSE) now divides by the tokens generated inside `predicted_ms`, excluding the first token that prefill produces, matching the CLI `[decode]` line and `xe_serve_decode_tokens_total`. `predicted_n` and `usage` still count every generated token (PR #37, reported by `@chad-atexpedient`).
 - An explicit `--prefix-cache-mb N` above 4096 MiB is no longer clamped to the automatic 4096 MiB cap. Explicit budgets are limited to 25% of `MemAvailable` (overflow-safe), and Tier-2 stays off below 8 GiB available. The automatic budget is unchanged: `min(4096 MiB, 25% MemAvailable)` (PR #42, reported by `@chad-atexpedient`).
+- `--no-think` (and `enable_thinking=false` / `reasoning_effort=off`) no longer returns an empty `content` when the model opens a `<think>` block after the template already closed one (`qwen3_5`, `qwen3_next`, `qwen4*`, `qwen3`, `gemma4`). The splitter now knows the prompt closed reasoning: such a block is reported as `reasoning_content` only if the model closes it, and as `content` if it never does. A repeated empty `<think>\n\n</think>` block no longer leaks into either field. Output from models that follow the template is unchanged (PR #41, reported by `@harpsychord`).
 
 ### Planned
 - Dynamic/paged KV pool (RFC #25) and DeepSeek-V4.1-Flash (748B) end-to-end support (`v0.8.0`).

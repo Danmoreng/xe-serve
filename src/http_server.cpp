@@ -1267,16 +1267,18 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
     greq.stop_strings = parse_stop_strings(jbody);
     greq.stop_on_eos = true;
     {
-        const bool starts_in_thinking = is_chat && tok.chat_prompt_opens_thinking(cfg.model_family, p.chat_opt);
-        Tokenizer::ReasoningSplitter rsplit_tb(cfg.model_family, starts_in_thinking);
+        const PromptReasoning prompt_reasoning = is_chat ? tok.chat_prompt_reasoning(cfg.model_family, p.chat_opt) : PromptReasoning::None;
+        const bool starts_in_thinking = prompt_reasoning == PromptReasoning::Open;
+        Tokenizer::ReasoningSplitter rsplit_tb(cfg.model_family, prompt_reasoning);
         greq.thinking_token_budget = req_think_budget;
         greq.starts_in_thinking = starts_in_thinking;
         greq.thinking_open_id = rsplit_tb.start_tag().empty() ? -1 : tok.token_to_id(rsplit_tb.start_tag());
         greq.thinking_close_id = rsplit_tb.end_tag().empty() ? -1 : tok.token_to_id(rsplit_tb.end_tag());
     }
     if (vocab_cache) {
-        const bool starts_in_thinking = is_chat && tok.chat_prompt_opens_thinking(cfg.model_family, p.chat_opt);
-        Tokenizer::ReasoningSplitter rsplit(cfg.model_family, starts_in_thinking);
+        const PromptReasoning prompt_reasoning = is_chat ? tok.chat_prompt_reasoning(cfg.model_family, p.chat_opt) : PromptReasoning::None;
+        const bool starts_in_thinking = prompt_reasoning == PromptReasoning::Open;
+        Tokenizer::ReasoningSplitter rsplit(cfg.model_family, prompt_reasoning);
         try {
             const auto format = xe2::parse_response_format(jbody);
             if (format.grammar) {
@@ -1326,12 +1328,11 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
     GenResult r;
     const bool is_chat = p.is_chat;
     const bool tools_enabled = p.tools_enabled;
-    // Derived from the code that actually builds the prompt (not a hardcoded family list):
-    // true only when the generation prompt leaves an open reasoning block.
-    const bool starts_in_thinking = is_chat && tok.chat_prompt_opens_thinking(cfg.model_family, p.chat_opt);
+    // Open: generation starts inside a reasoning block. Closed: the prompt already closed it (thinking off).
+    const PromptReasoning prompt_reasoning = is_chat ? tok.chat_prompt_reasoning(cfg.model_family, p.chat_opt) : PromptReasoning::None;
 
     Tokenizer::StreamDecoder sdec(tok, /*skip_special=*/false);
-    Tokenizer::ReasoningSplitter rsplit(cfg.model_family, starts_in_thinking);
+    Tokenizer::ReasoningSplitter rsplit(cfg.model_family, prompt_reasoning);
     StopStringFilter stop_filter(p.greq.stop_strings);
     const bool gemma = (cfg.model_family == "gemma4");
     ToolCallStreamParser tool_parser(p.tool_schemas, gemma,
@@ -1509,7 +1510,7 @@ std::string build_capabilities_json(const HttpServerConfig& cfg, const Tokenizer
     ChatTemplateOptions think_opt;
     think_opt.enable_thinking = true;
     think_opt.effort = ThinkEffort::High;
-    const bool reasoning = tok.chat_prompt_opens_thinking(cfg.model_family, think_opt);
+    const bool reasoning = tok.chat_prompt_reasoning(cfg.model_family, think_opt) == PromptReasoning::Open;
     const bool tools = family_supports_tools(cfg.model_family, tok);
     char idle[32];
     std::snprintf(idle, sizeof(idle), "%.0f", cfg.idle_exit_seconds > 0 ? cfg.idle_exit_seconds : 0.0);

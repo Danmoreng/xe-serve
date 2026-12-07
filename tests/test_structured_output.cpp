@@ -74,7 +74,7 @@ int main() {
     assert(split.complete());
 
     for (const char* family : {"inkling2", "inkling2_loop"}) {
-        Tokenizer::ReasoningSplitter splitter(family, false);
+        Tokenizer::ReasoningSplitter splitter(family, PromptReasoning::None);
         const int start = tok.token_to_id(splitter.start_tag());
         const int end = tok.token_to_id(splitter.end_tag());
         assert(start == 17 && end == 18);

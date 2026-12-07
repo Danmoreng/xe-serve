@@ -75,7 +75,7 @@ inline int run_cli_repl(const HttpServerConfig& cfg, const Tokenizer& tok, const
         request.max_tokens = std::min(max_tokens, cfg.max_seq - (int)request.prompt_ids.size());
         request.sampling = cfg.default_sampling;
         Tokenizer::StreamDecoder stream(tok, false);
-        Tokenizer::ReasoningSplitter splitter(cfg.model_family, tok.chat_prompt_opens_thinking(cfg.model_family, opt));
+        Tokenizer::ReasoningSplitter splitter(cfg.model_family, tok.chat_prompt_reasoning(cfg.model_family, opt));
         ChatMessage assistant{"assistant", ""};
         const auto append = [&](const ReasoningDelta& part) {
             assistant.reasoning += part.reasoning;

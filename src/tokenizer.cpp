@@ -1438,21 +1438,28 @@ void Tokenizer::build_chat_spans(const std::string& model_family, const std::vec
     if (add_gen) sp("assistant: ");
 }
 
-bool Tokenizer::chat_prompt_opens_thinking(const std::string& model_family, const ChatTemplateOptions& opt) const {
+PromptReasoning Tokenizer::chat_prompt_reasoning(const std::string& model_family, const ChatTemplateOptions& opt) const {
+    if (!opt.add_generation_prompt) return PromptReasoning::None;
+    if (model_family == "inkling2_loop" || model_family == "inkling2") return PromptReasoning::None;
     const bool thinking = opt.enable_thinking && opt.effort != ThinkEffort::Off;
-    if (!thinking || !opt.add_generation_prompt) return false;
-    if (model_family == "inkling2_loop" || model_family == "inkling2") return false;
-    if (model_family == "gemma4") return true;
-    if (model_family == "qwen4_moe" || model_family == "qwen4_moe_text" || model_family == "qwen4_exp" || model_family == "qwen4_exp_text" || model_family == "qwen4") return true;
-    if (model_family == "qwen3_5" || model_family == "qwen3_5_text" || model_family == "qwen3_next") return true;
-    // Generic ChatML branch only opens a reasoning block when the tokenizer actually has <think>.
-    if (token_to_id("<|im_start|>") >= 0) return token_to_id("<think>") >= 0;
-    return false;
+    const PromptReasoning on_off = thinking ? PromptReasoning::Open : PromptReasoning::Closed;
+    // gemma4: "<|channel>thought\n" / "<|channel>thought\n<channel|>"
+    if (model_family == "gemma4") return on_off;
+    // qwen4: "<think>" / "<think></think>"
+    if (model_family == "qwen4_moe" || model_family == "qwen4_moe_text" || model_family == "qwen4_exp" || model_family == "qwen4_exp_text" || model_family == "qwen4") return on_off;
+    // qwen3_5: "<think>\n" / "<think>\n\n</think>\n\n"
+    if (model_family == "qwen3_5" || model_family == "qwen3_5_text" || model_family == "qwen3_next") return on_off;
+    // Generic ChatML emits a block only when the tokenizer has <think>; only qwen3 closes an empty one.
+    if (token_to_id("<|im_start|>") >= 0 && token_to_id("<think>") >= 0) {
+        if (thinking) return PromptReasoning::Open;
+        return model_family == "qwen3" ? PromptReasoning::Closed : PromptReasoning::None;
+    }
+    return PromptReasoning::None;
 }
 
 std::string Tokenizer::chat_tool_choice_prefill(const std::string& model_family, const ChatTemplateOptions& opt) const {
     if (!opt.add_generation_prompt || opt.tools_json.empty()) return "";
-    if (chat_prompt_opens_thinking(model_family, opt)) return "";
+    if (chat_prompt_reasoning(model_family, opt) == PromptReasoning::Open) return "";
     if (model_family == "gemma4" && (opt.tool_choice_mode == "required" || opt.tool_choice_mode == "function")) {
         const bool legacy = token_to_id("<|tool_call>") < 0 && token_to_id("<|call>") >= 0;
         std::string prefix = legacy ? "<|call>call:" : "<|tool_call>call:";
@@ -1541,8 +1548,8 @@ std::vector<int32_t> Tokenizer::encode_chat(
     return out;
 }
 
-Tokenizer::ReasoningSplitter::ReasoningSplitter(const std::string& model_family, bool starts_in_thinking)
-    : family_(model_family), in_thinking_(starts_in_thinking) {
+Tokenizer::ReasoningSplitter::ReasoningSplitter(const std::string& model_family, PromptReasoning prompt)
+    : family_(model_family), in_thinking_(prompt == PromptReasoning::Open), hold_block_(prompt == PromptReasoning::Closed) {
     if (family_ == "gemma4") {
         start_tag_ = "<|channel>thought\n";
         end_tag_ = "<channel|>";
@@ -1571,6 +1578,8 @@ ReasoningDelta Tokenizer::ReasoningSplitter::push(int32_t /*id*/, const std::str
         }
         return d;
     }
+    const bool was_thinking = in_thinking_;
+    const size_t prev_size = hold_.size();
     hold_ += piece;
 
     if (!in_thinking_) {
@@ -1594,9 +1603,13 @@ ReasoningDelta Tokenizer::ReasoningSplitter::push(int32_t /*id*/, const std::str
     }
 
     if (in_thinking_) {
-        size_t pos = hold_.find(end_tag_);
+        // Only the new piece, plus a partial tag just before it, can complete the end tag.
+        const size_t from = (was_thinking && prev_size >= end_tag_.size()) ? prev_size - end_tag_.size() + 1 : 0;
+        size_t pos = hold_.find(end_tag_, from);
         if (pos != std::string::npos) {
-            d.reasoning += hold_.substr(0, pos);
+            std::string reasoning = hold_.substr(0, pos);
+            // A held block that closed empty ("<think>\n\n</think>") carries no reasoning.
+            if (!hold_block_ || reasoning.find_first_not_of(" \t\r\n") != std::string::npos) d.reasoning += reasoning;
             std::string after = hold_.substr(pos + end_tag_.size());
             size_t nz = 0;
             while (nz < after.size() && (after[nz] == '\n' || after[nz] == '\r')) ++nz;
@@ -1606,7 +1619,7 @@ ReasoningDelta Tokenizer::ReasoningSplitter::push(int32_t /*id*/, const std::str
             in_thinking_ = false;
             seen_end_ = true;
             trim_nl_after_end_ = rem.empty();
-        } else {
+        } else if (!hold_block_) {
             size_t keep = 0;
             for (size_t k = std::min(hold_.size(), end_tag_.size() - 1); k > 0; --k) {
                 if (hold_.compare(hold_.size() - k, k, end_tag_, 0, k) == 0) { keep = k; break; }
@@ -1623,8 +1636,16 @@ ReasoningDelta Tokenizer::ReasoningSplitter::push(int32_t /*id*/, const std::str
 ReasoningDelta Tokenizer::ReasoningSplitter::finish() {
     ReasoningDelta d;
     if (!hold_.empty()) {
-        if (in_thinking_) d.reasoning = std::move(hold_);
-        else d.content = std::move(hold_);
+        if (in_thinking_ && !hold_block_) {
+            d.reasoning = std::move(hold_);
+        } else if (in_thinking_) {
+            // The model opened a block after the prompt closed reasoning and never closed it: with
+            // reasoning off, this text is the answer.
+            const size_t nz = hold_.find_first_not_of("\r\n");
+            if (nz != std::string::npos) d.content = hold_.substr(nz);
+        } else {
+            d.content = std::move(hold_);
+        }
         hold_.clear();
     }
     return d;
