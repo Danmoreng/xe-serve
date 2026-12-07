@@ -7108,11 +7108,12 @@ void Qwen4Engine::finish_multi_slot_sync(int M, int* out_next_tokens) {
         l0_.sync_queue();
         l0_.destroy_recorded(transient_cl_);
         transient_cl_ = nullptr;
-    } else if ((use_graph_replay_ && !mrope_step_active_ && !l0_.ts_enabled_) || tp_size_ > 1) {
-        l0_.sync_queue();
-    } else {
+    } else if (imm_dirty_) {
+        // A cache miss at capacity can use the immediate list even with replay enabled.
         l0_.sync();
         imm_dirty_ = false;
+    } else {
+        l0_.sync_queue();
     }
     topk_ready_ = true;
     if (out_next_tokens != nullptr && tp_size_ == 1) {
