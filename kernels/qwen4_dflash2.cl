@@ -138,7 +138,7 @@ kernel void q4df_block_attn_split_bf16(
     }
 }
 
-// 2b. Wave 7A: XMX BF16 DPAS sliding-window block attention (split-KV stage 1, 128-GRF 0-spill).
+// 2b. XMX BF16 DPAS sliding-window block attention (split-KV stage 1). Dispatched from the 256-GRF build.
 //     Drop-in replacement for q4df_block_attn_split_bf16 (same 15-arg ABI; feeds q4df_attn_merge_actq8 /
 //     q4df_attn_merge_bf16). Processes all B <= 8 query rows in one 16-SG WG per (8-head GQA group, split):
 //       - Compute: 2 SGs per query head (gqa_h = sg >> 1 in 0..7, dh = sg & 1 owns 64 of the 128 dims).

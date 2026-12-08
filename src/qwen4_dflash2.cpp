@@ -281,7 +281,9 @@ void Qwen4DFlash2Drafter::load_kernels(const std::string& kernel_dir) {
     k_i8_dpas_nosplit_    = l0_.get_kernel(mod_q4df_128_, "q4df_i8_dpas_m8_nosplit");
     k_i8_dpas_ks8_        = l0_.get_kernel(mod_q4df_128_, "q4df_i8_dpas_m8_ks8");
     k_i8_dpas_ks16_       = l0_.get_kernel(mod_q4df_128_, "q4df_i8_dpas_m8_ks16");
-    k_block_attn_xmx_     = l0_.get_kernel(mod_q4df_128_, "q4df_block_attn_xmx_bf16");
+    // 256-GRF build: IGC 2.41 and 2.43 spill this kernel at 128 GRF. The drafter launches at most 32 of its
+    // 16-thread work-groups, so the smaller thread count per Xe-core costs no occupancy.
+    k_block_attn_xmx_     = l0_.get_kernel(mod_q4df_, "q4df_block_attn_xmx_bf16");
     k_attn_split_         = l0_.get_kernel(mod_q4df_, "q4df_block_attn_split_bf16");
     k_attn_merge_         = l0_.get_kernel(mod_q4df_, "q4df_attn_merge_bf16");
     k_qkv_rope_           = l0_.get_kernel(mod_q4df_, "q4df_qkv_norm_rope_bf16");
