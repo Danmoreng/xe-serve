@@ -1181,7 +1181,9 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     hc_fast_   = env_switch("XE_HC_FAST", false);
     const char* hc_fast_env = std::getenv("XE_HC_FAST");
     const bool hc_fast_zero = (hc_fast_env != nullptr && std::atoi(hc_fast_env) == 0);
-    hc_rot_fuse_ = hc_fast_ || (env_switch("XE_HC_ROT_FUSE", true) && !hc_fast_zero);
+    // Live B70 A/B (2x B70 NO_P2P): XE_HC_ROT_FUSE=1 regressed M=1 serial (-6.1 tok/s) and M=8 verify (+0.84 ms).
+    // Keep opt-in via XE_HC_ROT_FUSE=1 (or XE_HC_FAST=1) for A/B testing.
+    hc_rot_fuse_ = hc_fast_ || (env_switch("XE_HC_ROT_FUSE", false) && !hc_fast_zero);
     attn_pf_   = env_switch("XE_ATTN_PF", true);
     topk_fast_ = env_switch("XE_TOPK_FAST", true);
     mod_ops_    = l0_.load_module(kdir, "xe2_ops", "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
@@ -4216,8 +4218,9 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
     void* ed_signs = ed.signs ? ed.signs : signs_by_k_.at(ed.K);
     void* sd_signs = lw.sh_down.signs ? lw.sh_down.signs : signs_by_k_.at(lw.sh_down.K);
     static const bool enable_sh_fold = (std::getenv("XE_NO_MOE_SH_FOLD") == nullptr);
-    static const bool disable_moe_gu_had = (std::getenv("XE_NO_MOE_GU_HAD_FUSE") != nullptr);
-    const bool fuse_moe_gu_had = (!disable_moe_gu_had && (I & 127) == 0 && d_moe_gu_cnt_ != nullptr);
+    // Live B70 A/B: fused MoE GU+Had128 regressed M=1 (-3.0 tok/s) and M=8 verify (+0.24 ms); opt-in XE_MOE_GU_HAD_FUSE=1.
+    static const bool enable_moe_gu_had = env_switch("XE_MOE_GU_HAD_FUSE", false);
+    const bool fuse_moe_gu_had = (enable_moe_gu_had && (I & 127) == 0 && d_moe_gu_cnt_ != nullptr);
     if (enable_sh_fold && M <= 8 &&
         eg.bits == 4 && ed.bits == 4 && lw.sh_gate_up.bits == 4 && lw.sh_down.bits == 4 &&
         lw.sh_gate_up.K == eg.K && lw.sh_gate_up.N == 2 * I &&
@@ -4340,7 +4343,8 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
 
     if (q4_is_i8_tier(lw.sh_down) && lw.sh_down.had_block == 128 && (I & 127) == 0 && k_i8_silu_had_) {
         void* shd_signs = lw.sh_down.signs ? lw.sh_down.signs : signs_by_k_.at(lw.sh_down.K);
-        static const bool no_silu_row_fuse = (std::getenv("XE_NO_SILU_ROW_FUSE") != nullptr);
+        // Live B70 A/B: fused SiLU+Had128 row decode regressed M=1 (-3.2 tok/s); opt-in XE_SILU_ROW_FUSE=1.
+        static const bool no_silu_row_fuse = !env_switch("XE_SILU_ROW_FUSE", false);
         if (i8_tier_uses_w8a8_pre(lw.sh_down, M) && I <= 2048 && k_i8_silu_had_actq8_ != nullptr) {
             l0_.launch(k_i8_silu_had_actq8_, (uint32_t)M, 1, 1, (uint32_t)((I / 128) * 16), 1, 1,
                        d_sh_gu_, shd_signs, d_xi8_, d_sx_, I);
@@ -6843,15 +6847,14 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
                            q4_is_vnni_row_i8(layers_[layer_begin_].attn_hc.up_proj) &&
                            cfg_.hidden_size == 2048 && cfg_.hc_lowrank == 256);
     static const bool force_fused_ar_m8   = (std::getenv("XE_TP_FUSED_AR_M8") != nullptr);
-    static const bool force_host_fused_ar = (std::getenv("XE_TP_HOST_FUSED_AR") != nullptr &&
-                                             std::atoi(std::getenv("XE_TP_HOST_FUSED_AR")) != 0);
+    static const bool force_host_fused_ar = env_switch("XE_TP_HOST_FUSED_AR", false);
+    static const bool no_host_fused_m8    = (std::getenv("XE_TP_HOST_FUSED_AR") != nullptr && !force_host_fused_ar);
     // P2P fused AR uses WG(0,0) for all M rows (optimal at M=1).
-    // Non-P2P Host-USM defaults to unfused (ar_host_small + 4-WG hc_comb_norm_inj): on live BMG
-    // hardware, 4-WG HC + parallel per-row AR beats 1-WG fused across every M=1..8 (0.459 vs 0.576 ms
-    // for 80L @ M=1; 0.812 vs 0.919 ms @ M=8). Opt-in via XE_TP_HOST_FUSED_AR=1 for A/B testing.
+    // Non-P2P Host-USM: 4-WG parallel qwen4_hc_comb_norm_inj_ar_host_bf16 wins at M=2..8 (-0.11 ms verify on B70),
+    // while M=1 serial prefers unfused ar_host_small + 4-WG HC (+1.8 tok/s). XE_TP_HOST_FUSED_AR=0|1 overrides.
     const bool fuse_ar  = !no_fused_ar && i8_hc_ok && tp_size_ > 1 &&
                           (tp_peer_p2p_ ? (M == 1 || (force_fused_ar_m8 && M <= 8))
-                                        : (force_host_fused_ar && M <= 8));
+                                        : ((force_host_fused_ar && M <= 8) || (!no_host_fused_m8 && M >= 2 && M <= 8)));
     const bool sp       = !no_tp_sp && tp_size_ > 1 && M > max_decode_batch_ && (M / tp_size_) > 8;
     const int  sp_r0    = (M * tp_rank_) / tp_size_;
     const int  sp_rows  = (M * (tp_rank_ + 1)) / tp_size_ - sp_r0;
@@ -6950,7 +6953,7 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
                 prof_mark(t_gdn_ms, tp);
             } else if (use_gdn_fast_m8_ && M >= 1 && M <= 8 && !disable_gdn_fused_m1 && !disable_bf16_fast_gdn &&
                        k_gdn_core_m8_ != nullptr && (H & 127) == 0 && H >= 2048 && ab_stride <= 128 &&
-                       std::getenv("XE_NO_GDN_FUSED_M8") == nullptr) {
+                       env_switch("XE_GDN_FUSED_M8", false)) {
                 const bool g_is_i8_had = q4_is_i8_tier(lw.gdn_out_proj) && lw.gdn_out_proj.had_block == 128;
                 const bool g_use_had = (g_is_i8_had || ((!use_dpas_m1_ || use_xmx_dense_) && lw.gdn_out_proj.bits == 4)) &&
                                        (Hv * 128) == lw.gdn_out_proj.K && std::getenv("XE_NO_D1B") == nullptr;
