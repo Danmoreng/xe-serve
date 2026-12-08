@@ -7390,10 +7390,6 @@ void Qwen4Engine::gather_multi_slot_host_inputs(const int* slot_ids, const int* 
     active_stage_bank_ = 0;
     if (prefetch_ready_bank_ == 0) prefetch_ready_bank_ = -1; // bank 0 (h_emb_stage_/h_pos_stage_) is overwritten below
     const int H = cfg_.hidden_size;
-    // Sync active_slot_'s token_history back before reading across slots
-    if (!slots_.empty()) {
-        slots_[active_slot_].token_history = token_history_;
-    }
     for (int m = 0; m < M; ++m) {
         int s   = slot_ids[m];
         int tid = tok_ids[m];
@@ -7401,7 +7397,11 @@ void Qwen4Engine::gather_multi_slot_host_inputs(const int* slot_ids, const int* 
         h_pos_stage_[m] = pos;
         std::memcpy(h_emb_stage_ + (size_t)m * H,
                     h_embed_tokens_.data() + (size_t)tid * H, (size_t)H * 2);
-        auto& hist = slots_[s].token_history;
+        // The active slot's durable history lives in token_history_ for the
+        // legacy single-slot paths. Other slots keep theirs in SlotState.
+        // Use that owner directly instead of copying the full history vector
+        // into and back out of SlotState on every batched decode step.
+        auto& hist = (s == active_slot_) ? token_history_ : slots_[s].token_history;
         if ((int)hist.size() < pos) hist.resize(pos, cfg_.eos_token_id);
         if ((int)hist.size() == pos) hist.push_back(tid);
         else hist[pos] = tid;
@@ -7412,7 +7412,8 @@ void Qwen4Engine::gather_multi_slot_host_inputs(const int* slot_ids, const int* 
     if (verify) {
         for (int m = 0; m < M; ++m) {
             if (m == 0 || slot_ids[m] != slot_ids[m - 1])
-                slots_[slot_ids[m]].token_history.resize((size_t)positions[m]);
+                (slot_ids[m] == active_slot_ ? token_history_ : slots_[slot_ids[m]].token_history)
+                    .resize((size_t)positions[m]);
         }
     }
     bool any_mrope = false;
@@ -7427,9 +7428,6 @@ void Qwen4Engine::gather_multi_slot_host_inputs(const int* slot_ids, const int* 
             const auto rp = slot.mrope_tail.position(positions[m], slot.mrope_delta);
             std::copy(rp.begin(), rp.end(), h_mrope_stage_ + m * 3);
         }
-    }
-    if (!slots_.empty()) {
-        token_history_ = slots_[active_slot_].token_history;
     }
 }
 
