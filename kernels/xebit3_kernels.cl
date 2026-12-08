@@ -551,5 +551,122 @@ kernel void NAME(                                                               
 }
 
 DEFINE_XEBIT3_DPAS_TALL(xebit3_dpas_m64_n16_wg16,  64, 16)
-DEFINE_XEBIT3_DPAS_TALL(xebit3_dpas_m128_n16_wg8, 128,  8)
-DEFINE_XEBIT3_DPAS_TALL(xebit3_dpas_m128_n16,     128, 16)
+
+// M=65..128 per tile, 256-GRF only: the same integer DPAS and epilogue expression as above with the memory pattern of
+// the INT4 prefill kernel: 32-row activation reads, one 128-K block of W and A prefetched ahead, 2D block writes, and
+// tiles ordered in panels of PANEL_N columns so neighbouring threads share activation rows.
+#define XEBIT3_MAD_HALF32(KB, B0, B1)                                                            \
+    _Pragma("unroll") for (int r = 0; r < (XEBIT3_SG_M) / 32; r++) {                             \
+        ushort ab[64];                                                                           \
+        intel_sub_group_2d_block_read_16b_32r16x2c(                                              \
+            (global void*)A_i8, K, M, K, (int2)((KB) * 32, m0 + 32 * r), ab);                    \
+        _Pragma("unroll") for (int q = 0; q < 4; q++) {                                          \
+            acc[r * 4 + q] = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[q * 8])),      B0, acc[r * 4 + q]); \
+            acc[r * 4 + q] = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[32 + q * 8])), B1, acc[r * 4 + q]); \
+        }                                                                                        \
+    }
+#define XEBIT3_SG_M 128
+#define DEFINE_XEBIT3_DPAS_TALL128(NAME, WG_N, PANEL_N)                                          \
+__attribute__((intel_reqd_sub_group_size(16)))                                                   \
+kernel void NAME(                                                                                \
+    global const char*   A_i8,                                                                   \
+    global const uint*   W_packed,                                                               \
+    global const ushort* U_packed,                                                               \
+    global const float*  Sx,                                                                     \
+    global const float*  D_row,                                                                  \
+    global const float*  Bias,                                                                   \
+    global ushort*       C_bf16,                                                                 \
+    global int*          C_i32,                                                                  \
+    const int M, const int N, const int K, const int dump_i32                                    \
+) {                                                                                              \
+    const int lane = get_sub_group_local_id();                                                   \
+    const int sg = get_sub_group_id();                                                           \
+    const int nx = get_num_groups(0), ny = get_num_groups(1);                                    \
+    const int flat = get_group_id(1) * nx + get_group_id(0);                                     \
+    const int panel = flat / ((PANEL_N) * ny);                                                   \
+    const int rem = flat % ((PANEL_N) * ny);                                                     \
+    const int x0 = panel * (PANEL_N);                                                            \
+    const int pw = min((PANEL_N), nx - x0);                                                      \
+    const int gy = rem / pw, gx = x0 + (rem % pw);                                               \
+    const int m0 = gy * (XEBIT3_SG_M);                                                           \
+    const int n0 = (gx * (WG_N) + sg) * 16;                                                      \
+    if (m0 >= M || n0 >= N) return;                                                              \
+    const int total_rows = (K >> 5) * 3;                                                         \
+    int8 acc[(XEBIT3_SG_M) / 8];                                                                 \
+    _Pragma("unroll") for (int i = 0; i < (XEBIT3_SG_M) / 8; i++) acc[i] = (int8)(0);            \
+    const int n_k128 = K >> 7;                                                                   \
+    for (int blk = 0; blk < n_k128; blk++) {                                                     \
+        if (blk + 1 < n_k128) {                                                                  \
+            intel_sub_group_2d_block_prefetch_32b_8r16x1c(                                       \
+                (global void*)W_packed, N * 4, total_rows, N * 4, (int2)(n0, (blk + 1) * 12));   \
+            intel_sub_group_2d_block_prefetch_32b_8r16x1c(                                       \
+                (global void*)W_packed, N * 4, total_rows, N * 4, (int2)(n0, (blk + 1) * 12 + 4)); \
+            _Pragma("unroll") for (int r = 0; r < (XEBIT3_SG_M) / 32; r++) {                     \
+                intel_sub_group_2d_block_prefetch_16b_32r16x2c(                                  \
+                    (global void*)A_i8, K, M, K, (int2)((2 * blk + 2) * 32, m0 + 32 * r));       \
+                intel_sub_group_2d_block_prefetch_16b_32r16x2c(                                  \
+                    (global void*)A_i8, K, M, K, (int2)((2 * blk + 3) * 32, m0 + 32 * r));       \
+            }                                                                                    \
+        }                                                                                        \
+        uint w[12];                                                                              \
+        load_xebit3_12r(W_packed, N, total_rows, n0, blk * 12, w);                               \
+        const int kb0 = blk * 2;                                                                 \
+        {                                                                                        \
+            const uint u4a = load_u4_safe_x3(U_packed, kb0, N, n0, lane);                        \
+            const int8 b0 = unpack_k32_xebit3_s8(w[0], w[1], w[2],                               \
+                                                 ( u4a        & 0xFu) + 1u,                      \
+                                                 ((u4a >>  4) & 0xFu) + 1u);                     \
+            const int8 b1 = unpack_k32_xebit3_s8(w[3], w[4], w[5],                               \
+                                                 ((u4a >>  8) & 0xFu) + 1u,                      \
+                                                 ((u4a >> 12) & 0xFu) + 1u);                     \
+            XEBIT3_MAD_HALF32(kb0, b0, b1)                                                       \
+        }                                                                                        \
+        {                                                                                        \
+            const uint u4b = load_u4_safe_x3(U_packed, kb0 + 1, N, n0, lane);                    \
+            const int8 b2 = unpack_k32_xebit3_s8(w[6], w[7], w[8],                               \
+                                                 ( u4b        & 0xFu) + 1u,                      \
+                                                 ((u4b >>  4) & 0xFu) + 1u);                     \
+            const int8 b3 = unpack_k32_xebit3_s8(w[9], w[10], w[11],                             \
+                                                 ((u4b >>  8) & 0xFu) + 1u,                      \
+                                                 ((u4b >> 12) & 0xFu) + 1u);                     \
+            XEBIT3_MAD_HALF32(kb0 + 1, b2, b3)                                                   \
+        }                                                                                        \
+    }                                                                                            \
+    if (((K >> 6) & 1) != 0) {                                                                   \
+        const int kb = (K >> 6) - 1;                                                             \
+        uint w[6];                                                                               \
+        load_xebit3_6r(W_packed, N, total_rows, n0, kb * 6, w);                                  \
+        const uint u4 = load_u4_safe_x3(U_packed, kb, N, n0, lane);                              \
+        const int8 b0 = unpack_k32_xebit3_s8(w[0], w[1], w[2],                                   \
+                                             ( u4        & 0xFu) + 1u,                           \
+                                             ((u4 >>  4) & 0xFu) + 1u);                          \
+        const int8 b1 = unpack_k32_xebit3_s8(w[3], w[4], w[5],                                   \
+                                             ((u4 >>  8) & 0xFu) + 1u,                           \
+                                             ((u4 >> 12) & 0xFu) + 1u);                          \
+        XEBIT3_MAD_HALF32(kb, b0, b1)                                                            \
+    }                                                                                            \
+    const int col = n0 + lane;                                                                   \
+    const float dc = (col < N) ? D_row[col] : 0.0f;                                              \
+    const float bc = (Bias != 0 && col < N) ? Bias[col] : 0.0f;                                  \
+    _Pragma("unroll") for (int i = 0; i < (XEBIT3_SG_M) / 8; i++) {                              \
+        float8 sx_v;                                                                             \
+        _Pragma("unroll") for (int r = 0; r < 8; r++)                                            \
+            sx_v[r] = (m0 + 8 * i + r < M) ? Sx[m0 + 8 * i + r] : 0.0f;                          \
+        const float8 fv = convert_float8(acc[i]) * (sx_v * dc) + bc;                             \
+        ushort8 out_bf;                                                                          \
+        _Pragma("unroll") for (int r = 0; r < 8; r++)                                            \
+            out_bf[r] = intel_convert_bfloat16_as_ushort(fv[r]);                                 \
+        if (n0 + 16 <= N && m0 + 8 * i + 8 <= M) {                                               \
+            intel_sub_group_2d_block_write_16b_8r16x1c(                                          \
+                (global void*)C_bf16, N * 2, M, N * 2, (int2)(n0, m0 + 8 * i), (private ushort*)&out_bf); \
+        } else if (col < N) {                                                                    \
+            _Pragma("unroll") for (int r = 0; r < 8; r++) {                                      \
+                const int row = m0 + 8 * i + r;                                                  \
+                if (row < M) C_bf16[(long)row * N + col] = out_bf[r];                            \
+            }                                                                                    \
+        }                                                                                        \
+    }                                                                                            \
+}
+
+DEFINE_XEBIT3_DPAS_TALL128(xebit3_dpas_m128_n16_wg8,  8, 8)
+DEFINE_XEBIT3_DPAS_TALL128(xebit3_dpas_m128_n16,     16, 8)

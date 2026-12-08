@@ -8,6 +8,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+> The XeBit3 kernel change below has passed a syntax check only. The 0-spill build and GPU runs are pending.
+
+### Changed
+- **XeBit3 `M=128` prefill kernels** (`xebit3_dpas_m128_n16`, `_wg8`): wider activation reads, next-block prefetch and
+  2D block writes. Same integer arithmetic and kernel signature. Qwen4 XeBit3 checkpoints use these kernels too.
+
 ### Added
 - **Pipelined W8A16 dense decode for every projection (`qwen4_i8_row_decode_pf`):** all 4 dense W8A16 decode projections per layer now load the next 64-K step's two `W_vnni` tiles before the current DPAS chain and keep `PD` more steps in flight with a 2D-block L1 prefetch (`PD = 4` by default). The K-split count comes from `(N, K)` only, never from `M`, so serial decode and `M = 2..8` verify run one reduction tree: `KS = 1` for `N >= 4096` (`in_proj_qkvz`, `qkv_gate`; bit-identical to `qwen4_i8_row_decode_nosplit`), `KS = 8` for `N < 4096` (bit-identical to `qwen4_i8_row_decode`), `KS = 4`/`2` when `K / 64 < 8` (e.g. TP-sharded `sh_down`). A/B: `XE_NO_I8_DEC_PF=1` (legacy kernels), `XE_I8_DEC_KS=2|4|8`, `XE_I8_DEC_PFD=0..16`.
 - **Fused split-K4 reduce + HC up for `M = 2..8` (`qwen4_hc_up_w8a16_dec_fast_sk4_m8`):** removes the `qwen4_hc_down_sk4_reduce` launch from every verify HC (81 per DFlash-2 / MTP verify step), with the same arithmetic as `sk4_reduce` + `qwen4_hc_up_w8a16_dec_fast`. The rebuilt `Y_lr` sits in SLM as `[k / 16][r][k % 16]`, so one `block_read_us8` returns a whole DPAS A operand (2 SLM reads per 32-K step instead of 16 gathers). A/B: `XE_NO_HC_SK4_M8=1`.
