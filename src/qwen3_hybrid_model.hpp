@@ -322,8 +322,8 @@ public:
     int* h_graph_out_ = nullptr;
     float* h_top64_val_ = nullptr;
     int* h_top64_idx_ = nullptr;
-    float merged_val_[8 * 64]{};
-    int merged_idx_[8 * 64]{};
+    float merged_val_[kQ3MaxVerifyRows * 64]{};
+    int merged_idx_[kQ3MaxVerifyRows * 64]{};
     int graph_mode_ = -1;
     int num_lm_wg_ = 0;
     int c_qkv_ = 0;
