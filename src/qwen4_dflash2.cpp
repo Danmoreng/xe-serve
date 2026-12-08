@@ -1190,17 +1190,32 @@ void Qwen4DFlash2Drafter::capture_kv_snapshot(std::vector<std::vector<uint8_t>>&
         rk->l0_.sync();
     }
     const size_t kv_bytes = kv_ring_bytes(valid_tokens);
+    const size_t total_bytes = kv_bytes * (size_t)tp_size();
     k_out.resize((size_t)cfg_.num_layers);
     v_out.resize((size_t)cfg_.num_layers);
+    // Pre-allocate every destination buffer before queuing any D2H so an allocation failure cannot leave DMA in flight.
     for (size_t l = 0; l < k_out.size(); ++l) {
-        k_out[l].resize(kv_bytes * (size_t)tp_size());
-        v_out[l].resize(kv_bytes * (size_t)tp_size());
+        k_out[l].resize(total_bytes);
+        v_out[l].resize(total_bytes);
+    }
+    struct SyncOnExit {
+        std::vector<std::unique_ptr<RankCtx>>& ranks;
+        bool active = true;
+        ~SyncOnExit() {
+            if (!active) return;
+            for (auto& rk : ranks) {
+                try { rk->l0_.sync(); } catch (...) {}
+            }
+        }
+    } guard{ranks_};
+    for (size_t l = 0; l < k_out.size(); ++l) {
         for (auto& rk : ranks_) {
             rk->l0_.d2h(k_out[l].data() + (size_t)rk->rank_ * kv_bytes, rk->layers_[l].k_cache, kv_bytes);
             rk->l0_.d2h(v_out[l].data() + (size_t)rk->rank_ * kv_bytes, rk->layers_[l].v_cache, kv_bytes);
         }
     }
     for (auto& rk : ranks_) rk->l0_.sync();
+    guard.active = false;
 }
 
 void Qwen4DFlash2Drafter::restore_kv_snapshot(const std::vector<std::vector<uint8_t>>& k_in,
@@ -1209,11 +1224,24 @@ void Qwen4DFlash2Drafter::restore_kv_snapshot(const std::vector<std::vector<uint
         throw std::runtime_error("Qwen4DFlash2Drafter::restore_kv_snapshot: layer count mismatch");
     }
     const size_t tp = (size_t)tp_size();
-    for (auto& rk : ranks_) rk->l0_.drain_deferred();
+    // Validate every layer before queuing any H2D so a mismatch cannot throw with DMA in flight.
     for (size_t l = 0; l < k_in.size(); ++l) {
         if (k_in[l].size() % tp != 0 || v_in[l].size() % tp != 0) {
             throw std::runtime_error("Qwen4DFlash2Drafter::restore_kv_snapshot: shard byte size mismatch");
         }
+    }
+    for (auto& rk : ranks_) rk->l0_.drain_deferred();
+    struct SyncOnExit {
+        std::vector<std::unique_ptr<RankCtx>>& ranks;
+        bool active = true;
+        ~SyncOnExit() {
+            if (!active) return;
+            for (auto& rk : ranks) {
+                try { rk->l0_.sync(); } catch (...) {}
+            }
+        }
+    } guard{ranks_};
+    for (size_t l = 0; l < k_in.size(); ++l) {
         const size_t k_slice = k_in[l].size() / tp, v_slice = v_in[l].size() / tp;
         for (auto& rk : ranks_) {
             const void* kp = k_in[l].data() + (size_t)rk->rank_ * k_slice;
@@ -1223,6 +1251,7 @@ void Qwen4DFlash2Drafter::restore_kv_snapshot(const std::vector<std::vector<uint
         }
     }
     for (auto& rk : ranks_) rk->l0_.sync();
+    guard.active = false;
 }
 
 void Qwen4DFlash2Drafter::reset_state() {

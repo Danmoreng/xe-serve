@@ -62,11 +62,12 @@ fi
 echo "==> Checking Xe2 kernel binaries (AOT bmg_g21 + bmg_g31 + portable SPIR-V)..."
 # Every module kernels/build_all.sh builds (tests/test_kernel_manifest.py keeps the two lists equal).
 KERNEL_STEMS="xe2_ops inkling2_ops qwen3_gdn qwen3_dflash2 qwen4_dflash2 qwen4_dflash2_decode128 dflash_xmx inkling2_dspark xebit3_kernels xebit3_kernels_decode128 hf_int4_kernels hf_int4_kernels_decode128 qwen4_ops qwen4_ops_decode128 qwen4_kv_int4 qwen4_kv_int4_decode128 qwen4_loop qwen4_vision qwen4_moe_kernels qwen4_moe_kernels_decode128 qwen4_i8_tiers qwen4_i8_tiers_decode128 qwen4_multislot"
-# Prints the first module that lacks a binary.
+# Prints the first module that lacks a binary in the given directory (default: kernels).
 missing_kernel() {
+  local dir="${1:-kernels}"
   local stem
   for stem in $KERNEL_STEMS; do
-    if [ ! -f "kernels/${stem}.spv" ] || [ ! -f "kernels/${stem}_bmg_g21.bin" ] || [ ! -f "kernels/${stem}_bmg_g31.bin" ]; then
+    if [ ! -f "${dir}/${stem}.spv" ] || [ ! -f "${dir}/${stem}_bmg_g21.bin" ] || [ ! -f "${dir}/${stem}_bmg_g31.bin" ]; then
       echo "$stem"
       return 0
     fi
@@ -98,12 +99,12 @@ download_kernels() {
     echo "Error: curl not found and local ocloc build unavailable. Download ${url} into kernels/." >&2
     exit 1
   fi
-  local tmp_tar
+  local tmp_tar tmp_dir
   tmp_tar="$(mktemp)"
-  trap 'rm -f "$tmp_tar"' RETURN
+  tmp_dir="$(mktemp -d)"
+  trap 'rm -rf "$tmp_tar" "$tmp_dir"' RETURN
   echo "==> Downloading SHA-256-verified kernel pack (${tarball})..."
   if ! curl -fL "$url" -o "$tmp_tar"; then
-    rm -f "$tmp_tar"
     echo "Error: failed to download ${url}." >&2
     echo "Rebuild kernels locally via: bash kernels/build_all.sh" >&2
     echo "This requires intel-ocloc (and python3)." >&2
@@ -112,21 +113,23 @@ download_kernels() {
   local got_sha
   got_sha="$(sha256sum "$tmp_tar" | awk '{print $1}')"
   if [ "$got_sha" != "$KERNELS_SHA256" ]; then
-    rm -f "$tmp_tar"
     echo "Error: SHA-256 mismatch for ${tarball} (got ${got_sha}, expected ${KERNELS_SHA256})" >&2
     exit 1
   fi
-  tar -xzf "$tmp_tar" -C kernels/
+  tar -xzf "$tmp_tar" -C "$tmp_dir"
   local lacking
-  lacking="$(missing_kernel)"
+  lacking="$(missing_kernel "$tmp_dir")"
   if [ -n "$lacking" ]; then
-    rm -f "$tmp_tar"
     echo "Error: kernel pack ${pack_ver} has no binaries for module '${lacking}', which this checkout needs." >&2
     echo "Rebuild kernels locally via: bash kernels/build_all.sh (requires intel-ocloc and python3)." >&2
     exit 1
   fi
+  local stem
+  for stem in $KERNEL_STEMS; do
+    cp -f "${tmp_dir}/${stem}.spv" "${tmp_dir}/${stem}_bmg_g21.bin" "${tmp_dir}/${stem}_bmg_g31.bin" kernels/
+  done
   echo "$SRC_SHA" > kernels/.src_sha256
-  rm -f "$tmp_tar"
+  rm -rf "$tmp_tar" "$tmp_dir"
   trap - RETURN
 }
 

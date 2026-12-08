@@ -2079,7 +2079,7 @@ void Qwen3HybridEngine::forward_batch_tp(const int* tok_ids, const int* position
     for (size_t r = 0; r < ranks.size(); ++r) {
         Qwen3HybridEngine& e = *ranks[r];
         if (e.l0_.dma_fault_poisoned_) throw std::runtime_error("Qwen3 TP device submission failed; restart the server");
-        e.tp_.active_sp = tp_.sp && M > max_decode_batch_ && aux_tap_layers_.empty();
+        e.tp_.active_sp = tp_.sp && M > max_decode_batch_ && aux_tap_layers_.empty() && !cfg_.has_mtp;
         e.tp_.copies.clear();
         e.verify_w4a8_ = verify_w4a8_;
         e.use_dpas_m1_ = use_dpas_m1_;
@@ -2549,7 +2549,7 @@ Qwen3HybridTPGroup::Qwen3HybridTPGroup(const std::vector<int>& device_indices, b
         ZE_KERNEL_INDIRECT_ACCESS_FLAG_DEVICE | ZE_KERNEL_INDIRECT_ACCESS_FLAG_HOST | ZE_KERNEL_INDIRECT_ACCESS_FLAG_SHARED;
     const size_t slot_stride = (size_t)ranks_[0]->tp_.slot_stride;
     const size_t recv_bytes = (size_t)2 * size * slot_stride * 2;
-    // Opt in until the two-card timing and parity matrix has run on native BMG.
+    // Enabled by default on 2-GPU TP (opt-out XE_Q3_TP_SP=0; disabled automatically when DFlash/MTP consumes full prompt hidden states).
     const char* sp_env = std::getenv("XE_Q3_TP_SP");
     const bool sp = (size == 2) && !(sp_env && std::strcmp(sp_env, "0") == 0);
     const char* bcs_env = std::getenv("XE_Q3_TP_BCS");

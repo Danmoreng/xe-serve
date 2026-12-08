@@ -8301,6 +8301,9 @@ Qwen4TPGroup::Qwen4TPGroup(const std::vector<int>& device_indices,
                     throw std::runtime_error("Fail-closed: XE_TP_FULL_OVERLAP=1 requires W8A16 row-INT8 attention and MLP Hyper-Connections on every layer");
                 }
                 want_full_overlap = false;
+                if (!explicit_overlap) {
+                    want_overlap = false;
+                }
             }
         }
         if (want_overlap) {
