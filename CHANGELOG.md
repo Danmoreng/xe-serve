@@ -8,8 +8,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-> The XeBit3 and Qwen3 hybrid entries below pass the static gates and CPU tests only. GPU runs, speed numbers and
-> the 0-spill build of the changed XeBit3 kernels are still pending.
+> The dense Qwen3 hybrid and dense Qwen4 entries below pass the static gates and CPU tests only. GPU runs, speed
+> numbers and the 0-spill build of the changed XeBit3 kernels are still pending.
 
 ### Changed
 - **Qwen3 hybrid (`Qwen3.8-27B`) prefill:** `--prefill-chunk` now goes up to `4096` (was `128`). The default is
@@ -25,6 +25,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 - **`--tp 2` for the Qwen3 hybrid engine**, over direct P2P or host memory (`XE_TP_NO_P2P=1`).
 - **`XE_SERVE_TS_PROFILE=1`** per-kernel timestamps for the Qwen3 hybrid engine.
+- **Dense-MLP Qwen4 checkpoints** (`num_experts` absent or `0`, `model_type` `qwen4` / `qwen4_text`) load and run on
+  the Qwen4 engine. Limits that stay: `hidden_size` up to `4096`, and `--tp` only with `hidden_size` `2048`.
 - **Pipelined W8A16 dense decode (opt-in `XE_I8_DEC_PF=1`, `qwen4_i8_row_decode_pf`):** all 4 dense W8A16 decode projections per layer support prefetch-pipelined decode (`KS = 1|2|4|8`, `XE_I8_DEC_PFD=0..16`). Kept opt-in after live B70 A/B showed higher GRF pressure vs `nosplit`+`row_decode`.
 - **Fused split-K4 reduce + HC up for `M = 2..8` (opt-in `XE_HC_SK4_M8=1`, `qwen4_hc_up_w8a16_dec_fast_sk4_m8`):** kept opt-in after live B70 A/B showed SLM barrier occupancy cost vs `sk4_reduce` + `dec_fast`.
 - **Row-parallel P2P decode all-reduce (`qwen4_tp_ar_small_rows_bf16`):** the P2P `--tp N` decode / verify all-reduce runs one work-group per row instead of one work-group for all `M` rows, with the same epoch, slots, flags and rank order 0..tp-1 (bit-identical output). The last work-group to arrive publishes the rank's flag once. A/B: `XE_TP_AR_SMALL_1WG=1` (single-WG kernel).

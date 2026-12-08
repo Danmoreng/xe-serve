@@ -1554,10 +1554,14 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
     cfg_.head_dim = (int)tc.at("head_dim").as_int();
     cfg_.vocab_size = (int)tc.at("vocab_size").as_int();
     cfg_.rms_norm_eps = (float)tc.at("rms_norm_eps").as_double();
-    cfg_.num_experts = (int)tc.at("num_experts").as_int();
-    cfg_.top_k = (int)tc.at("num_experts_per_tok").as_int();
-    cfg_.moe_intermediate_size = (int)tc.at("moe_intermediate_size").as_int();
-    cfg_.shared_expert_intermediate_size = (int)tc.at("shared_expert_intermediate_size").as_int();
+    const Q4MlpGeometry mlp = q4_parse_mlp_geometry(tc);
+    cfg_.num_experts = mlp.num_experts;
+    cfg_.top_k = mlp.top_k;
+    cfg_.moe_intermediate_size = mlp.expert_intermediate;
+    cfg_.shared_expert_intermediate_size = mlp.shared_intermediate;
+    if (mlp.dense() && moe_opt_.enabled) {
+        throw std::runtime_error("--moe-cache-slots / --moe-host-gb need routed experts; this checkpoint has a dense MLP");
+    }
     cfg_.gdn_num_k_heads = tc.has("linear_num_key_heads") ? (int)tc.at("linear_num_key_heads").as_int() : 16;
     cfg_.gdn_k_head_dim = tc.has("linear_key_head_dim") ? (int)tc.at("linear_key_head_dim").as_int() : 128;
     cfg_.gdn_num_v_heads = tc.has("linear_num_value_heads") ? (int)tc.at("linear_num_value_heads").as_int() : 32;
@@ -1614,9 +1618,7 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
         // E / top_k: ported (qwen4_router_topk_from_logits_gen for E <= 512 / top_k <= 16, E+1-bucket SLM
         // histogram, top_k-parameterized down-reduce / reduce-add / INT8 decode kernels, and the M = 2..8
         // grouped-verify family with a runtime top_k and group-table stride).
-        if (cfg_.num_experts < 1 || cfg_.num_experts > 512) bad.push_back("num_experts > 512: router/bucket kernels are specialized for E <= 512");
-        if (cfg_.top_k < 1 || cfg_.top_k > 16 || cfg_.top_k > cfg_.num_experts) bad.push_back("num_experts_per_tok outside 1..16: decode reducers launch one subgroup per routed expert");
-        if ((cfg_.moe_intermediate_size % 128) != 0) bad.push_back("moe_intermediate_size % 128 != 0: needs a non-128-row MoE activation kernel");
+        for (auto& e : q4_mlp_geometry_errors(mlp, tp_size_)) bad.push_back(std::move(e));
         if (cfg_.indexer_n_heads != 4 || cfg_.indexer_kv_heads != 1 || cfg_.indexer_head_dim != 128) bad.push_back("QSA indexer geometry != 4 query heads / 1 KV head / dim 128: indexer kernels hardcode those strides");
         if (cfg_.rotary_dim != 64) bad.push_back("rotary_dim != 64: RoPE kernels assume 32 inverse-frequency pairs");
         // hc_lowrank: 256 (Qwen4-35B-A3B) and 320 (Flash-Next). The BF16 up_mix_fused and the W8A16 up decode/prefill kernels take
@@ -1916,21 +1918,27 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
             lw.idx_k_ln      = upload_bf16(l0_, st, lp + ".self_attn.indexer.k_layernorm.weight", cfg_.indexer_head_dim);
         }
 
-        lw.router_w    = upload_fused_bf16_rows(l0_, st, {lp + ".mlp.gate.weight", lp + ".mlp.shared_expert_gate.weight"}, H, E + 1);
-        lw.sh_gate_w   = lw.router_w; // shared-expert gate is fused as row E
+        // Dense (E == 0): the whole MLP loads into the shared-expert projections; no router, gate or experts.
+        const std::string sh = q4_mlp_proj_prefix(cfg_.mlp(), lp);
+        if (E > 0) {
+            lw.router_w  = upload_fused_bf16_rows(l0_, st, {lp + ".mlp.gate.weight", lp + ".mlp.shared_expert_gate.weight"}, H, E + 1);
+            lw.sh_gate_w = lw.router_w; // shared-expert gate is fused as row E
+        }
         if (tp_size_ == 1) {
-            lw.sh_gate_up  = load_q4_linear(l0_, st, {lp + ".mlp.shared_expert.gate_proj", lp + ".mlp.shared_expert.up_proj"}, H, 2 * I_sh, i8tab);
-            lw.sh_down     = load_q4_linear(l0_, st, {lp + ".mlp.shared_expert.down_proj"}, I_sh, H, i8tab);
+            lw.sh_gate_up  = load_q4_linear(l0_, st, {sh + ".gate_proj", sh + ".up_proj"}, H, 2 * I_sh, i8tab);
+            lw.sh_down     = load_q4_linear(l0_, st, {sh + ".down_proj"}, I_sh, H, i8tab);
         } else {
             lw.sh_gate_up  = load_q4_linear_col_slices(l0_, st, {
-                {lp + ".mlp.shared_expert.gate_proj", tp_rank_ * shared_i_local_, shared_i_local_},
-                {lp + ".mlp.shared_expert.up_proj",   tp_rank_ * shared_i_local_, shared_i_local_},
+                {sh + ".gate_proj", tp_rank_ * shared_i_local_, shared_i_local_},
+                {sh + ".up_proj",   tp_rank_ * shared_i_local_, shared_i_local_},
             }, H, i8tab);
-            lw.sh_down     = load_q4_linear_row_slice(l0_, st, lp + ".mlp.shared_expert.down_proj",
+            lw.sh_down     = load_q4_linear_row_slice(l0_, st, sh + ".down_proj",
                                                       I_sh, tp_rank_ * shared_i_local_, shared_i_local_, H, i8tab);
             lw.sh_down.signs = static_cast<char*>(signs_by_k_.at(I_sh)) + tp_rank_ * shared_i_local_;
         }
-        if (moe_opt_.enabled) {
+        if (E == 0) {
+            // nothing routed
+        } else if (moe_opt_.enabled) {
             lw.exp_gate_up = peek_q4_moe_for_cache(st, lp + ".mlp.experts.gate_up_proj", E, H, 2 * I_moe);
             lw.exp_down    = peek_q4_moe_for_cache(st, lp + ".mlp.experts.down_proj",    E, I_moe, H);
         } else {
@@ -1986,12 +1994,15 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
         mtp_layer_.idx_qk_w      = upload_bf16(l0_, mst, mp + ".self_attn.indexer.index_qk_proj.weight", (size_t)idx_qk_dim * H);
         mtp_layer_.idx_q_ln      = upload_bf16(l0_, mst, mp + ".self_attn.indexer.q_layernorm.weight", cfg_.indexer_head_dim);
         mtp_layer_.idx_k_ln      = upload_bf16(l0_, mst, mp + ".self_attn.indexer.k_layernorm.weight", cfg_.indexer_head_dim);
-        mtp_layer_.router_w      = upload_fused_bf16_rows(l0_, mst, {mp + ".mlp.gate.weight", mp + ".mlp.shared_expert_gate.weight"}, H, E + 1);
-        mtp_layer_.sh_gate_w     = mtp_layer_.router_w; // shared-expert gate is fused as row E
-        mtp_layer_.sh_gate_up    = load_q4_linear(l0_, mst, {mp + ".mlp.shared_expert.gate_proj", mp + ".mlp.shared_expert.up_proj"}, H, 2 * I_sh, i8tab);
-        mtp_layer_.sh_down       = load_q4_linear(l0_, mst, {mp + ".mlp.shared_expert.down_proj"}, I_sh, H, i8tab);
-        mtp_layer_.exp_gate_up   = load_q4_moe(l0_, mst, mp + ".mlp.experts.gate_up_proj", E, H, 2 * I_moe, i8tab, moe_load_stage.get());
-        mtp_layer_.exp_down      = load_q4_moe(l0_, mst, mp + ".mlp.experts.down_proj",    E, I_moe, H, i8tab, moe_load_stage.get());
+        const std::string msh = q4_mlp_proj_prefix(cfg_.mlp(), mp);
+        mtp_layer_.sh_gate_up    = load_q4_linear(l0_, mst, {msh + ".gate_proj", msh + ".up_proj"}, H, 2 * I_sh, i8tab);
+        mtp_layer_.sh_down       = load_q4_linear(l0_, mst, {msh + ".down_proj"}, I_sh, H, i8tab);
+        if (E > 0) {
+            mtp_layer_.router_w    = upload_fused_bf16_rows(l0_, mst, {mp + ".mlp.gate.weight", mp + ".mlp.shared_expert_gate.weight"}, H, E + 1);
+            mtp_layer_.sh_gate_w   = mtp_layer_.router_w; // shared-expert gate is fused as row E
+            mtp_layer_.exp_gate_up = load_q4_moe(l0_, mst, mp + ".mlp.experts.gate_up_proj", E, H, 2 * I_moe, i8tab, moe_load_stage.get());
+            mtp_layer_.exp_down    = load_q4_moe(l0_, mst, mp + ".mlp.experts.down_proj",    E, I_moe, H, i8tab, moe_load_stage.get());
+        }
     }
 
     // W8A16 INT8 tier kernels load after this function (constructor) and only if a tensor above needed them.
@@ -2019,8 +2030,10 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
 
     auto t1 = std::chrono::steady_clock::now();
     double dt = std::chrono::duration<double>(t1 - t0).count();
-    std::fprintf(stderr, "[Qwen4] Loaded %dL (dense=%db, moe=%d/%db, hc=%db, lmh=%db, mtp=%s, draftV=%d) in %.2fs | VRAM weights=%.2f GiB\n",
-                 local_layers(), layers_[layer_begin_].in_proj_qkvz.bits, layers_[layer_begin_].exp_gate_up.bits, layers_[layer_begin_].exp_down.bits,
+    const Q4LayerWeights& first = layers_[layer_begin_];
+    std::fprintf(stderr, "[Qwen4] Loaded %dL (dense=%db, %s=%d/%db, hc=%db, lmh=%db, mtp=%s, draftV=%d) in %.2fs | VRAM weights=%.2f GiB\n",
+                 local_layers(), first.in_proj_qkvz.bits, E > 0 ? "moe" : "mlp",
+                 E > 0 ? first.exp_gate_up.bits : first.sh_gate_up.bits, E > 0 ? first.exp_down.bits : first.sh_down.bits,
                  use_int8_hc_ ? 8 : 16, use_int8_lmh_ ? 8 : 16, cfg_.has_mtp ? "yes" : "no", has_shadow_lm_head_ ? lm_head_draft_.N : 0,
                  dt, (double)l0_.alloc_device_bytes_ / (1024.0 * 1024.0 * 1024.0));
 }
@@ -2040,7 +2053,7 @@ void Qwen4Engine::alloc_scratch_and_kv() {
     const int idx_q_dim = cfg_.idx_q_dim();
     const int idx_qk_dim = cfg_.idx_qk_dim();
     const int idx_sel_groups = cfg_.idx_sel_groups();
-    const int max_lin_k = std::max({hc_dim, cfg_.gdn_v_dim(), qsa_q_dim, H});
+    const int max_lin_k = q4_max_linear_k(cfg_.mlp(), H, hc_dim, cfg_.gdn_v_dim(), qsa_q_dim);
     const int E = cfg_.num_experts;
     const int I_moe = cfg_.moe_intermediate_size;
     const int I_sh = cfg_.shared_expert_intermediate_size;
@@ -3955,7 +3968,20 @@ void Qwen4Engine::launch_gdn_output(const Q4LayerWeights& lw, int M, int z_off, 
     }
 }
 
+// num_experts == 0: gate_up -> SiLU-gated -> down. x_prerot rotation is never requested for a dense MLP
+// (mlp_hc_rot_signs needs expert weights), so x is the plain mixed state.
+void Qwen4Engine::launch_dense_mlp(const Q4LayerWeights& lw, void* x, void* out, int M) {
+    const int I = lw.sh_down.K;
+    launch_linear(lw.sh_gate_up, x, d_sh_gu_, M);
+    l0_.launch(k_silu_mul_, (uint32_t)((I + 255) / 256), (uint32_t)M, 1, 256, 1, 1, d_sh_gu_, d_sh_act_, I);
+    launch_linear(lw.sh_down, d_sh_act_, out, M);
+}
+
 void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M, bool x_rot_ready) {
+    if (cfg_.num_experts == 0) {
+        launch_dense_mlp(lw, x, out, M);
+        return;
+    }
     const int H = cfg_.hidden_size;
     const int I = lw.sh_down.K;
     const int P = M * cfg_.top_k;

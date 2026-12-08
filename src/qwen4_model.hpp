@@ -6,6 +6,7 @@
 // 256-Expert MoE + Gated Shared Expert (40L), and Native Lossless MTP + XeBit4 Shadow Head.
 
 #include "l0_runtime.hpp"
+#include "qwen4_mlp_geometry.hpp"
 #include "qwen4_moe_residency.hpp"
 #include "qwen4_moe_tiers.hpp"
 #include "qwen4_ngram.hpp"
@@ -100,6 +101,8 @@ struct Qwen4Config {
     std::vector<bool> is_linear;
 
     int hc_dim() const { return hc_count * hidden_size; }
+    // num_experts == 0 is a dense SwiGLU MLP, held in the shared-expert projections.
+    Q4MlpGeometry mlp() const { return {num_experts, top_k, moe_intermediate_size, shared_expert_intermediate_size}; }
     int gdn_k_dim() const { return gdn_num_k_heads * gdn_k_head_dim; }
     int gdn_v_dim() const { return gdn_num_v_heads * gdn_v_head_dim; }
     int gdn_qkv_dim() const { return 2 * gdn_k_dim() + gdn_v_dim(); }
@@ -1131,6 +1134,7 @@ private:
                     bool has_prev, void* mixed_out, void* inj_out, int M, bool ar_in = false,
                     void* rot_out = nullptr, void* rot_signs = nullptr);
     void launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M, bool x_rot_ready = false);
+    void launch_dense_mlp(const Q4LayerWeights& lw, void* x, void* out, int M);
     // MoE cache (moe_slots_ > 0). Order in launch_moe: router -> moe_cache_route (D2H ids + host sync, LRU plan,
     // slot ids / perm / tiles up) -> shared expert (overlaps the BCS expert copies) -> moe_cache_wait_loads ->
     // routed kernels on slot ids (decode) or moe_cache_prefill (waves of <= K experts).

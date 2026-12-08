@@ -4823,8 +4823,11 @@ static int run_main(int argc, char** original_argv) {
 
     kernel_dir = resolve_kernel_dir(kernel_dir, explicit_kernels);
     std::string model_type = detect_model_type(model_dir);
+    // A dense-MLP Qwen4 (no experts) runs on the same engine as the MoE.
+    const bool qwen4_dense_type = (model_type == "qwen4" || model_type == "qwen4_text");
     const bool qwen4_moe_type = (model_type == "qwen4_moe" || model_type == "qwen4_moe_text" ||
-                                 model_type == "qwen4_exp" || model_type == "qwen4_exp_text");
+                                 model_type == "qwen4_exp" || model_type == "qwen4_exp_text" || qwen4_dense_type);
+    const bool qwen4_full_type = (model_type == "qwen4_moe" || model_type == "qwen4"); // --tp, --max-concurrent, --dflash
     if (qwen4_moe_type && moe_cache.enabled && moe_cache.slots > 0) {
         const int n_min = moe_cache.global ? 5 : 64;
         if (moe_cache.slots < n_min || moe_cache.slots > 512) {
@@ -4846,7 +4849,7 @@ static int run_main(int argc, char** original_argv) {
     } else if (!qwen4_moe_type && moe_cache.host_gb >= 0.0) {
         throw std::runtime_error("--moe-host-gb is Qwen4 MoE only (got model_type=" + model_type + ")");
     }
-    if (max_concurrent > 1 && model_type != "qwen4_moe") {
+    if (max_concurrent > 1 && !qwen4_full_type) {
         throw std::runtime_error("--max-concurrent > 1 is currently supported on qwen4_moe only (got model_type=" +
                                  model_type + "); it would be silently ignored");
     }
@@ -4893,7 +4896,7 @@ static int run_main(int argc, char** original_argv) {
     }
     const bool gemma4_type = (model_type == "gemma4" || model_type == "gemma4_text");
     if (want_dflash) {
-        if (model_type != "qwen4_moe" && !gemma4_type) {
+        if (!qwen4_full_type && !gemma4_type) {
             std::fprintf(stderr, "Error: --dflash is for Qwen4 MoE and dense Gemma-4 (got model_type=%s); Qwen3.5/3.8 use --dflash2\n", model_type.c_str());
             return 1;
         }
@@ -5414,7 +5417,7 @@ static int run_main(int argc, char** original_argv) {
     };
 
     if (tp_size > 1) {
-        if (model_type != "qwen4_moe" && !qwen3_hybrid_type) {
+        if (!qwen4_full_type && !qwen3_hybrid_type) {
             std::fprintf(stderr, "Error: --tp > 1 is currently supported on qwen4_moe and qwen3_5 (got %s)\n", model_type.c_str());
             return 1;
         }
@@ -5543,7 +5546,7 @@ static int run_main(int argc, char** original_argv) {
         return rc;
     }
 
-    if (model_type == "qwen4_moe" || model_type == "qwen4_moe_text" || model_type == "qwen4_exp" || model_type == "qwen4_exp_text") {
+    if (qwen4_moe_type) {
         if (kv_dtype_str != "bf16") {
             std::fprintf(stderr, "Qwen4 MoE engine currently supports --kv-dtype bf16 only (got %s)\n", kv_dtype_str.c_str());
             return 1;
