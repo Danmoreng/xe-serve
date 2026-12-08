@@ -616,8 +616,8 @@ public:
     ze_kernel_handle_t k_moe_bzero_ = nullptr;
     ze_kernel_handle_t k_moe_bcount_ = nullptr;
     ze_kernel_handle_t k_moe_bscan32_ = nullptr;
-    ze_kernel_handle_t k_moe_bucket_slm_   = nullptr;
-    ze_kernel_handle_t k_moe_bucket_slm_inv_ = nullptr;
+    ze_kernel_handle_t k_moe_bucket_hist_    = nullptr;  // qwen4_moe_bucket_slm_hist    (B <= 513)
+    ze_kernel_handle_t k_moe_bucket_scatter_ = nullptr;  // qwen4_moe_bucket_slm_scatter (B <= 513)
     ze_kernel_handle_t k_moe_gather_bf16_  = nullptr;
     ze_kernel_handle_t k_silu_mul_vec_     = nullptr;
     ze_kernel_handle_t k_moe_w4a8_tile128_ = nullptr;
@@ -1187,6 +1187,10 @@ private:
                     bool has_prev, void* mixed_out, void* inj_out, int M, bool ar_in = false,
                     void* rot_out = nullptr, void* rot_signs = nullptr, bool exact_m1 = false);
     void launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M, bool x_rot_ready = false, bool exact_m1 = false);
+    // Bucket the P routed pairs by expert into d_moe_tiles_ / d_moe_ntiles_ / d_moe_perm_ (and d_moe_inv_perm_ when
+    // inv_perm). E + 1 <= 513 runs the stable multi-work-group sort; larger E falls back to the global-atomic kernels.
+    void launch_moe_bucket(int P, int tile_sz, bool inv_perm);
+    static constexpr int kMoeBucketChunk = 2048;  // Q4_BUCKET_CHUNK in kernels/qwen4_moe_kernels.cl
     void launch_dense_mlp(const Q4LayerWeights& lw, void* x, void* out, int M, bool exact_m1 = false);
     // MoE cache (moe_slots_ > 0). Order in launch_moe: router -> moe_cache_route (D2H ids + host sync, LRU plan,
     // slot ids / perm / tiles up) -> shared expert (overlaps the BCS expert copies) -> moe_cache_wait_loads ->

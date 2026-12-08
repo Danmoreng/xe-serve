@@ -1314,8 +1314,8 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_moe_w3a8_tile128_    = l0_.get_kernel(mod_q4m_,    "qwen4_moe_w3a8_dpas_tile128_bf16");
     k_moe_w4a8_gu_silu_had128_ = l0_.try_get_kernel(mod_q4m_, "qwen4_moe_w4a8_gu_silu_had128_actq8");
     k_moe_w4a8_tile256_    = l0_.try_get_kernel(mod_q4m_, "qwen4_moe_w4a8_dpas_tile256_bf16");
-    k_moe_bucket_slm_      = l0_.get_kernel(mod_q4m128_, "qwen4_moe_bucket_slm");
-    k_moe_bucket_slm_inv_  = l0_.try_get_kernel(mod_q4m128_, "qwen4_moe_bucket_slm_inv");
+    k_moe_bucket_hist_     = l0_.get_kernel(mod_q4m128_, "qwen4_moe_bucket_slm_hist");
+    k_moe_bucket_scatter_  = l0_.get_kernel(mod_q4m128_, "qwen4_moe_bucket_slm_scatter");
     k_moe_gather_bf16_     = l0_.get_kernel(mod_q4m128_, "qwen4_moe_gather_bf16");
     k_silu_mul_vec_        = l0_.get_kernel(mod_q4m128_, "qwen4_silu_mul_vec_bf16");
     k_moe_w3a8_tile64_     = l0_.get_kernel(mod_q4m_,    "qwen4_moe_w3a8_dpas_tile64_bf16");
@@ -2255,7 +2255,8 @@ void Qwen4Engine::alloc_scratch_and_kv() {
     ph_moe.add(&d_exp_gu_,   (size_t)P_max * 2 * I_moe * 2);
     ph_moe.add(&d_exp_act_,  (size_t)(P_max + M) * I_moe * 2);
     ph_moe.add(&d_exp_out_,  (size_t)P_max * H * 2);
-    ph_moe.add(&d_moe_counts_, (E + 1) * sizeof(int));
+    // [NB, E + 1] I32 per-chunk bucket counts of qwen4_moe_bucket_slm_hist (the global-atomic fallback uses row 0).
+    ph_moe.add(&d_moe_counts_, (size_t)std::max(1, (P_max + kMoeBucketChunk - 1) / kMoeBucketChunk) * (E + 1) * sizeof(int));
     ph_moe.add(&d_moe_perm_, (size_t)P_max * sizeof(int));
     ph_moe.add(&d_moe_inv_perm_, (size_t)P_max * sizeof(int));
     int max_tiles  = P_max / 32 + E + 1;
@@ -4087,6 +4088,24 @@ void Qwen4Engine::launch_dense_mlp(const Q4LayerWeights& lw, void* x, void* out,
     launch_linear(lw.sh_down, d_sh_act_, out, M, nullptr, exact_m1);
 }
 
+void Qwen4Engine::launch_moe_bucket(int P, int tile_sz, bool inv_perm) {
+    const int E = cfg_.num_experts;
+    const int B = E + 1;
+    if (B <= 513) {  // hist[513] / sgb[16][513] in SLM: E <= 512
+        const uint32_t nb = (uint32_t)((P + kMoeBucketChunk - 1) / kMoeBucketChunk);
+        void* inv = inv_perm ? d_moe_inv_perm_ : nullptr;
+        l0_.launch(k_moe_bucket_hist_, nb, 1u, 1u, 256u, 1u, 1u, d_topk_ids_, d_moe_counts_, E, P);
+        l0_.launch(k_moe_bucket_scatter_, nb, 1u, 1u, 256u, 1u, 1u,
+                   d_topk_ids_, d_moe_counts_, d_moe_tiles_, d_moe_ntiles_, d_moe_perm_, inv, E, P, tile_sz);
+        return;
+    }
+    if (inv_perm) throw std::runtime_error("Fail-closed: MoE InvPerm bucketing needs num_experts + 1 <= 513");
+    l0_.launch(k_moe_bzero_,    (uint32_t)((B + 15) / 16), 1, 1, 16, 1, 1, d_moe_counts_, B);
+    l0_.launch(k_moe_bcount_,   (uint32_t)((P + 15) / 16), 1, 1, 16, 1, 1, d_topk_ids_, d_moe_counts_, E, P);
+    l0_.launch(k_moe_bscan32_,  1, 1, 1, 256, 1, 1, d_moe_counts_, d_moe_tiles_, d_moe_ntiles_, B, tile_sz);
+    l0_.launch(k_moe_bscatter_, (uint32_t)((P + 15) / 16), 1, 1, 16, 1, 1, d_topk_ids_, d_moe_counts_, d_moe_perm_, E, P);
+}
+
 void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M, bool x_rot_ready, bool exact_m1) {
     if (cfg_.num_experts == 0) {
         launch_dense_mlp(lw, x, out, M, exact_m1);
@@ -4316,26 +4335,11 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
     const bool sorted_inter_pre = ((I & 127) == 0 && I <= 2048) && (use_t128_pre || (!eg_i8 && !ed_i8));
     static const bool allow_inv_perm = (std::getenv("XE_NO_MOE_INV_PERM") == nullptr);
     const bool use_inv_perm = (allow_inv_perm && !mc && use_t128_pre && (cfg_.num_experts + 1) <= 513 &&
-                               (!ed_i8 || sorted_inter_pre) &&
-                               k_moe_bucket_slm_inv_ != nullptr && k_moe_red_sh_inv_ != nullptr);
+                               (!ed_i8 || sorted_inter_pre) && k_moe_red_sh_inv_ != nullptr);
     bool pre_gathered_i8 = false;
     if (!mc && M > 8 && !eg_i8 && shared_x_rot == nullptr && i8_tier_uses_w8a8_pre(lw.sh_gate_up, M) &&
         sh_signs == eg_signs && lw.sh_gate_up.K == eg.K) {
-        const int E = cfg_.num_experts;
-        const int B = E + 1;
-        const int tile_sz = use_t128_pre ? 128 : 64;
-        if (use_inv_perm) {
-            l0_.launch(k_moe_bucket_slm_inv_, 1u, 1u, 1u, 256u, 1u, 1u,
-                       d_topk_ids_, d_moe_tiles_, d_moe_ntiles_, d_moe_perm_, d_moe_inv_perm_, E, P, tile_sz);
-        } else if (B <= 513 && k_moe_bucket_slm_ != nullptr) {
-            l0_.launch(k_moe_bucket_slm_, 1u, 1u, 1u, 256u, 1u, 1u,
-                       d_topk_ids_, d_moe_tiles_, d_moe_ntiles_, d_moe_perm_, E, P, tile_sz);
-        } else {
-            l0_.launch(k_moe_bzero_,    (uint32_t)((B + 15) / 16), 1, 1, 16, 1, 1, d_moe_counts_, B);
-            l0_.launch(k_moe_bcount_,   (uint32_t)((P + 15) / 16), 1, 1, 16, 1, 1, d_topk_ids_, d_moe_counts_, E, P);
-            l0_.launch(k_moe_bscan32_,  1, 1, 1, 256, 1, 1, d_moe_counts_, d_moe_tiles_, d_moe_ntiles_, B, tile_sz);
-            l0_.launch(k_moe_bscatter_, (uint32_t)((P + 15) / 16), 1, 1, 16, 1, 1, d_topk_ids_, d_moe_counts_, d_moe_perm_, E, P);
-        }
+        launch_moe_bucket(P, use_t128_pre ? 128 : 64, use_inv_perm);
         l0_.launch(k_moe_gather_i8_, (uint32_t)P, 1, 1, 16, 1, 1,
                    d_xi8_, d_sx_, d_moe_perm_, d_moe_xi8_, d_moe_sx_, eg.K, cfg_.top_k);
         pre_gathered_i8 = true;
@@ -4507,20 +4511,7 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
         const bool use_t128 = use_t128_pre;
         int tile_sz = use_t128 ? 128 : 64;
         int max_tiles = P / tile_sz + B;
-        if (!pre_gathered_i8) {
-            if (use_inv_perm) {
-                l0_.launch(k_moe_bucket_slm_inv_, 1u, 1u, 1u, 256u, 1u, 1u,
-                           d_topk_ids_, d_moe_tiles_, d_moe_ntiles_, d_moe_perm_, d_moe_inv_perm_, E, P, tile_sz);
-            } else if (B <= 513 && k_moe_bucket_slm_ != nullptr) { // hist[513] in SLM: E <= 512
-                l0_.launch(k_moe_bucket_slm_, 1u, 1u, 1u, 256u, 1u, 1u,
-                           d_topk_ids_, d_moe_tiles_, d_moe_ntiles_, d_moe_perm_, E, P, tile_sz);
-            } else {
-                l0_.launch(k_moe_bzero_,    (uint32_t)((B + 15) / 16), 1, 1, 16, 1, 1, d_moe_counts_, B);
-                l0_.launch(k_moe_bcount_,   (uint32_t)((P + 15) / 16), 1, 1, 16, 1, 1, d_topk_ids_, d_moe_counts_, E, P);
-                l0_.launch(k_moe_bscan32_,  1, 1, 1, 256, 1, 1, d_moe_counts_, d_moe_tiles_, d_moe_ntiles_, B, tile_sz);
-                l0_.launch(k_moe_bscatter_, (uint32_t)((P + 15) / 16), 1, 1, 16, 1, 1, d_topk_ids_, d_moe_counts_, d_moe_perm_, E, P);
-            }
-        }
+        if (!pre_gathered_i8) launch_moe_bucket(P, tile_sz, use_inv_perm);
 
         // Contiguous sorted intermediate [P, 2*I] -> [P, I] eliminates 16x redundant Perm gathers on INT8 down_proj!
         // qwen4_moe_silu_actq8_had128 runs one 128-block per subgroup, I % 128 == 0 and I <= 2048 (I = 640 -> 5 SGs).

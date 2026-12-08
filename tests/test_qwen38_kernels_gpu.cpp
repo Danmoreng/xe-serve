@@ -2,7 +2,7 @@
 //
 // Exercises the parameterized Qwen4 kernels on one Level Zero device against CPU references and against the
 // pre-port (cae1aad) binaries, WITHOUT any model weights:
-//   1. qwen4_moe_bucket_slm            E = 256 / 512, tiles + permutation vs CPU counting sort
+//   1. qwen4_moe_bucket_slm_hist/_scatter E = 256 / 512, tiles + stable permutation + InvPerm vs CPU counting sort
 //   2. qwen4_router_topk_from_logits_gen E = 512/top_k = 10, E = 256/top_k = 8 (vs the old top-8 kernel), ties
 //   3. qwen4_moe_reduce_add_shared_bf16 top_k = 8 / 10, bit-exact FP32 fma chain vs CPU
 //   4. qwen4_moe_x4/x3_down_red_prerot(_sh)   top_k = 8 bit-identical to the pre-port binary; top_k = 10 slots
@@ -69,12 +69,17 @@ struct Dev {
 };
 
 // ---------------------------------------------------------------------------------------------------------
-static void test_bucket(Dev& d, ze_module_handle_t mod, const char* tag) {
-    ze_kernel_handle_t k = d.rt.get_kernel(mod, "qwen4_moe_bucket_slm");
+// legacy = true runs the pre-port one-work-group qwen4_moe_bucket_slm (negative control on the cae1aad binary);
+// otherwise the multi-work-group qwen4_moe_bucket_slm_hist + qwen4_moe_bucket_slm_scatter (stable order, InvPerm).
+static void test_bucket(Dev& d, ze_module_handle_t mod, const char* tag, bool legacy = false) {
+    constexpr int kChunk = 2048;  // Q4_BUCKET_CHUNK
+    ze_kernel_handle_t k_old = legacy ? d.rt.get_kernel(mod, "qwen4_moe_bucket_slm") : nullptr;
+    ze_kernel_handle_t k_hist = legacy ? nullptr : d.rt.get_kernel(mod, "qwen4_moe_bucket_slm_hist");
+    ze_kernel_handle_t k_scat = legacy ? nullptr : d.rt.get_kernel(mod, "qwen4_moe_bucket_slm_scatter");
     std::mt19937 rng(1234);
     for (int E : {256, 512}) {
         const int B = E + 1;
-        for (int P : {1, 37, 1024, 5120}) {
+        for (int P : {1, 37, 1024, 5120, 65536}) {
             for (int tile : {64, 128}) {
                 std::vector<int> ids(P);
                 for (int p = 0; p < P; ++p) {
@@ -82,14 +87,23 @@ static void test_bucket(Dev& d, ze_module_handle_t mod, const char* tag) {
                     ids[p] = r < 80 ? (int)(rng() % E) : r < 85 ? -1 : r < 90 ? E : r < 95 ? E - 1 : (int)(rng() % 3);
                 }
                 const int max_tiles = P / tile + B + 1;
+                const int nb = (P + kChunk - 1) / kChunk;
                 void* d_ids = d.up(ids);
                 void* d_tiles = d.alloc((size_t)max_tiles * 3 * 4);
                 void* d_nt = d.alloc(4);
                 void* d_perm = d.alloc((size_t)P * 4);
-                d.rt.launch(k, 1u, 1u, 1u, 256u, 1u, 1u, d_ids, d_tiles, d_nt, d_perm, E, P, tile);
+                void* d_inv = d.alloc((size_t)P * 4);
+                void* d_counts = d.alloc((size_t)nb * B * 4);
+                if (legacy) {
+                    d.rt.launch(k_old, 1u, 1u, 1u, 256u, 1u, 1u, d_ids, d_tiles, d_nt, d_perm, E, P, tile);
+                } else {
+                    d.rt.launch(k_hist, (uint32_t)nb, 1u, 1u, 256u, 1u, 1u, d_ids, d_counts, E, P);
+                    d.rt.launch(k_scat, (uint32_t)nb, 1u, 1u, 256u, 1u, 1u, d_ids, d_counts, d_tiles, d_nt, d_perm, d_inv, E, P, tile);
+                }
                 auto tiles = d.down<int>(d_tiles, (size_t)max_tiles * 3);
                 auto nt = d.down<int>(d_nt, 1);
                 auto perm = d.down<int>(d_perm, (size_t)P);
+                auto inv = d.down<int>(d_inv, (size_t)P);
                 // CPU reference
                 std::vector<int> cnt(B, 0);
                 for (int e : ids) cnt[(e >= 0 && e < E) ? e : E]++;
@@ -102,15 +116,25 @@ static void test_bucket(Dev& d, ze_module_handle_t mod, const char* tag) {
                 for (size_t t = 0; ok && t < ref.size(); ++t)
                     ok = tiles[3 * t] == ref[t][0] && tiles[3 * t + 1] == ref[t][1] && tiles[3 * t + 2] == ref[t][2];
                 CHECK(ok, "%s bucket tiles E=%d P=%d tile=%d (got %d tiles, want %zu)", tag, E, P, tile, nt[0], ref.size());
-                // permutation: each bucket's slice holds exactly that bucket's pair ids (order within a bucket is atomic-order)
-                bool pok = true;
-                for (int b = 0; pok && b < B; ++b) {
-                    std::multiset<int> want, got;
-                    for (int p = 0; p < P; ++p) if (((ids[p] >= 0 && ids[p] < E) ? ids[p] : E) == b) want.insert(p);
-                    for (int i = off[b]; i < off[b] + cnt[b]; ++i) got.insert(perm[i]);
-                    pok = (want == got);
+                if (legacy) {
+                    // each bucket's slice holds exactly that bucket's pair ids (order within a bucket is atomic-order)
+                    bool pok = true;
+                    for (int b = 0; pok && b < B; ++b) {
+                        std::multiset<int> want, got;
+                        for (int p = 0; p < P; ++p) if (((ids[p] >= 0 && ids[p] < E) ? ids[p] : E) == b) want.insert(p);
+                        for (int i = off[b]; i < off[b] + cnt[b]; ++i) got.insert(perm[i]);
+                        pok = (want == got);
+                    }
+                    CHECK(pok, "%s bucket perm E=%d P=%d tile=%d", tag, E, P, tile);
+                } else {
+                    // stable counting sort: each bucket's pairs in ascending pair index; InvPerm is its inverse
+                    std::vector<int> ref_perm(P), next = off;
+                    for (int p = 0; p < P; ++p) ref_perm[next[(ids[p] >= 0 && ids[p] < E) ? ids[p] : E]++] = p;
+                    CHECK(perm == ref_perm, "%s bucket stable perm E=%d P=%d tile=%d", tag, E, P, tile);
+                    bool iok = true;
+                    for (int p = 0; iok && p < P; ++p) iok = (inv[p] >= 0 && inv[p] < P && perm[inv[p]] == p);
+                    CHECK(iok, "%s bucket inv perm E=%d P=%d tile=%d", tag, E, P, tile);
                 }
-                CHECK(pok, "%s bucket perm E=%d P=%d tile=%d", tag, E, P, tile);
             }
         }
     }
@@ -1400,7 +1424,7 @@ int main(int argc, char** argv) {
         // (out of bounds) in the pre-port binary; on bmg_g31 the SLM allocation is padded, so that undefined
         // behaviour happens to be benign -- reported for information, not asserted.
         std::printf("[neg] pre-port bucket_slm (E=512 -> B=513 > hist[512]) and silu_actq8_had128 (I=640 -> slm_max[4])\n");
-        test_bucket(d, moe128_old, "pre-port-128GRF");
+        test_bucket(d, moe128_old, "pre-port-128GRF", true);
         const int f_bucket = g_fail; g_fail = 0;
         test_silu_actq8(d, moe128_old, moe128_old);
         std::printf("negative control: bucket_slm failures=%d (must be > 0); silu_actq8 failures=%d (informational: OOB slm_max[4] benign here)\n", f_bucket, g_fail);

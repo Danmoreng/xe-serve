@@ -10,7 +10,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 > The dense Qwen3 hybrid and dense Qwen4 entries below pass the static gates and CPU tests only. GPU runs, speed
 > numbers and the 0-spill build of the changed XeBit3 kernels are still pending. The host-pipeline entries (graph
-> cache, deferred commits, PLE gather, profiler, spin sync) have not run on a GPU either.
+> cache, deferred commits, PLE gather, profiler, spin sync) and Qwen4 MoE bucketing have not yet run on a GPU.
 
 ### Fixed
 - **Multi-GPU shared L0 context teardown:** `Qwen4TPGroup`, `Qwen3HybridTPGroup`, and `Qwen4PPGroup` now unwind constructor failures and destroy `l0s_` in reverse rank order after clearing `ranks_`, avoiding shared-context use-after-free on partial init.
@@ -37,6 +37,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   2D block writes. Same integer arithmetic and kernel signature. Qwen4 XeBit3 checkpoints use these kernels too.
 - **Qwen3 DFlash-2:** only the last `2048` rows of a prompt chunk are fed to the drafter ring, so chunks longer than
   the ring cannot overwrite it out of order.
+- **Qwen4 MoE prefill bucketing** (`qwen4_moe_bucket_slm_hist` + `qwen4_moe_bucket_slm_scatter`, replacing the
+  one-work-group `qwen4_moe_bucket_slm` / `_inv`): 2 launches over `ceil(P / 2048)` work-groups instead of all
+  `P = M * top_k` pairs on one Xe-core. `Perm` is now a stable sort (each expert's pairs in ascending pair order), so
+  it no longer depends on atomic order. `Tiles` / `NTiles` are unchanged, and every routed row is computed exactly as
+  before. Needs the rebuilt `qwen4_moe_kernels` packs.
 
 ### Added
 - **Qwen3 hybrid (`Qwen3.8-27B`) speculative decode (1x & `--tp 2`):**

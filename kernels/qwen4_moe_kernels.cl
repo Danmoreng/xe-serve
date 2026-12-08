@@ -3630,94 +3630,68 @@ kernel void qwen4_moe_w3a8_dpas_tile128_bf16(
 #undef W3_LDX
 
 // =========================================================================
-// Wave 2B: Fused 4-in-1 SLM MoE Bucketing (Zero + Count + Scan/Tiles + Scatter)
-//   Replaces 4 global-atomic launches (-120 launches/step, -2.6 ms at M=1024!).
-//   Grid: (1, 1, 1), Local: (256, 1, 1). Requires B = E + 1 <= Q4_BUCKET_SLM_MAX (513: E <= 512).
-//   Qwen4-35B-A3B (E=256, B=257) and Qwen3.8-Flash-Next (E=512, B=513) share this exact body; the
-//   histogram is sized for the largest supported B so E=512 can never write past the end of SLM.
+// MoE bucketing on every Xe-core: a stable counting sort of the P = M * top_k (pair, expert) ids.
+// The one-work-group kernel it replaces ran all P SLM atomics and both P loops on one Xe-core
+// (157 us per layer at P = 65,536 on B70).
+//   1. qwen4_moe_bucket_slm_hist:    work-group w counts pairs [w * 2048, w * 2048 + 2048) into Counts[w, 0..B).
+//   2. qwen4_moe_bucket_slm_scatter: work-group w sums the Counts columns (all chunks, and the chunks before w),
+//      scans the bucket totals, and writes its pairs. Inside the chunk, sub-group s owns pairs
+//      [128 s, 128 s + 128); each pair's slot is its bucket's first slot for that sub-group plus the number of
+//      earlier pairs of the same bucket in the sub-group. Work-group 0 also writes Tiles and NTiles.
+//   Grid: (NB, 1, 1) for both, NB = ceil(P / Q4_BUCKET_CHUNK). Local: (256, 1, 1). Counts holds NB * B ints.
+// Each bucket's slice of Perm lists its pairs in ascending pair index, so Perm and InvPerm no longer depend on
+// atomic order. Tiles and NTiles are the values the one-work-group kernel wrote. B = E + 1 <= 513.
 // =========================================================================
 #define Q4_BUCKET_SLM_MAX 513
+#define Q4_BUCKET_PPT     8                         // pairs per work-item
+#define Q4_BUCKET_CHUNK   (256 * Q4_BUCKET_PPT)     // pairs per work-group (= Qwen4Engine::kMoeBucketChunk)
+
+inline int q4_bucket_of(const int e, const int E) { return (e >= 0 && e < E) ? e : E; }
+
 __attribute__((intel_reqd_sub_group_size(16)))
-kernel void qwen4_moe_bucket_slm(
+kernel void qwen4_moe_bucket_slm_hist(
     global const int* TopkIds, // [P]
-    global int*       Tiles,   // [max_tiles, 3]
-    global int*       NTiles,  // [1]
-    global int*       Perm,    // [P]
+    global int*       Counts,  // [NB, B]
     const int E,
-    const int P,
-    const int tile_size
+    const int P
 ) {
     local int hist[Q4_BUCKET_SLM_MAX];
-    local int sg_c[16];
-    local int sg_t[16];
-    local int carry_c;
-    local int carry_t;
-    const int lid  = (int)get_local_id(0);
-    const int sg   = lid >> 4;
-    const int lane = lid & 15;
-    const int B    = E + 1;
+    const int lid = (int)get_local_id(0);
+    const int w   = (int)get_group_id(0);
+    const int B   = E + 1;
+    const int p0  = w * Q4_BUCKET_CHUNK + lid;
 
+    int bk[Q4_BUCKET_PPT];
+    #pragma unroll
+    for (int i = 0; i < Q4_BUCKET_PPT; ++i) {
+        const int p = p0 + i * 256;
+        bk[i] = (p < P) ? q4_bucket_of(TopkIds[p], E) : -1;
+    }
     for (int i = lid; i < B; i += 256) hist[i] = 0;
-    if (lid == 0) { carry_c = 0; carry_t = 0; }
     barrier(CLK_LOCAL_MEM_FENCE);
-
-    for (int p = lid; p < P; p += 256) {
-        const int e = TopkIds[p];
-        const int b = (e >= 0 && e < E) ? e : E;
-        atomic_inc(&hist[b]);
+    #pragma unroll
+    for (int i = 0; i < Q4_BUCKET_PPT; ++i) {
+        if (bk[i] >= 0) atomic_inc(&hist[bk[i]]);
     }
     barrier(CLK_LOCAL_MEM_FENCE);
-
-    for (int base = 0; base < B; base += 256) {
-        const int e = base + lid;
-        const int c = (e < B) ? hist[e] : 0;
-        const int t = (c + tile_size - 1) / tile_size;
-        const int c_in = sub_group_scan_inclusive_add(c);
-        const int t_in = sub_group_scan_inclusive_add(t);
-        if (lane == 15) { sg_c[sg] = c_in; sg_t[sg] = t_in; }
-        barrier(CLK_LOCAL_MEM_FENCE);
-        int c_pre = carry_c, t_pre = carry_t;
-        for (int i = 0; i < sg; ++i) { c_pre += sg_c[i]; t_pre += sg_t[i]; }
-        const int off   = c_pre + c_in - c;
-        const int tbase = t_pre + t_in - t;
-        if (e < B) {
-            hist[e] = off;
-            for (int j = 0; j < t; ++j) {
-                const int pos = j * tile_size;
-                Tiles[3 * (tbase + j) + 0] = e;
-                Tiles[3 * (tbase + j) + 1] = off + pos;
-                Tiles[3 * (tbase + j) + 2] = min(tile_size, c - pos);
-            }
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (lid == 255) { carry_c = off + c; carry_t = tbase + t; }
-        barrier(CLK_LOCAL_MEM_FENCE);
-    }
-    if (lid == 0) NTiles[0] = carry_t;
-    barrier(CLK_LOCAL_MEM_FENCE);
-
-    for (int p = lid; p < P; p += 256) {
-        const int e = TopkIds[p];
-        const int b = (e >= 0 && e < E) ? e : E;
-        const int dst = atomic_inc(&hist[b]);
-        Perm[dst] = p;
-    }
+    for (int i = lid; i < B; i += 256) Counts[(long)w * B + i] = hist[i];
 }
 
-// Track A3: Same 4-in-1 SLM bucketing as qwen4_moe_bucket_slm, also emitting InvPerm[p] = dst so MoE down_proj
-// can write contiguous sorted rows via 2D block stores (Perm=0) and reduce_add_shared gathers 4 KiB coalesced rows.
 __attribute__((intel_reqd_sub_group_size(16)))
-kernel void qwen4_moe_bucket_slm_inv(
+kernel void qwen4_moe_bucket_slm_scatter(
     global const int* TopkIds, // [P]
+    global const int* Counts,  // [NB, B] from qwen4_moe_bucket_slm_hist
     global int*       Tiles,   // [max_tiles, 3]
     global int*       NTiles,  // [1]
     global int*       Perm,    // [P]
-    global int*       InvPerm, // [P]
+    global int*       InvPerm, // [P] or 0
     const int E,
     const int P,
     const int tile_size
 ) {
-    local int hist[Q4_BUCKET_SLM_MAX];
+    local int tot[Q4_BUCKET_SLM_MAX];       // bucket totals, then this chunk's first slot per bucket
+    local int pre[Q4_BUCKET_SLM_MAX];       // pairs of each bucket in the chunks before this one
+    local int sgb[16 * Q4_BUCKET_SLM_MAX];  // [sg, b]: pairs of b in sub-group sg, then sub-group sg's first slot of b
     local int sg_c[16];
     local int sg_t[16];
     local int carry_c;
@@ -3725,22 +3699,39 @@ kernel void qwen4_moe_bucket_slm_inv(
     const int lid  = (int)get_local_id(0);
     const int sg   = lid >> 4;
     const int lane = lid & 15;
+    const int w    = (int)get_group_id(0);
+    const int NB   = (int)get_num_groups(0);
     const int B    = E + 1;
+    const int p0   = w * Q4_BUCKET_CHUNK + sg * (16 * Q4_BUCKET_PPT) + lane;
 
-    for (int i = lid; i < B; i += 256) hist[i] = 0;
+    // Pair i of this work-item is p0 + 16 * i: the sub-group reads 64 contiguous bytes per step.
+    int bk[Q4_BUCKET_PPT];
+    #pragma unroll
+    for (int i = 0; i < Q4_BUCKET_PPT; ++i) {
+        const int p = p0 + 16 * i;
+        bk[i] = (p < P) ? q4_bucket_of(TopkIds[p], E) : -1;
+    }
+    for (int i = lid; i < 16 * B; i += 256) sgb[i] = 0;
+    for (int b = lid; b < B; b += 256) {
+        int q = 0;
+        for (int c = 0; c < w; ++c) q += Counts[(long)c * B + b];
+        int t = q;
+        for (int c = w; c < NB; ++c) t += Counts[(long)c * B + b];
+        pre[b] = q;
+        tot[b] = t;
+    }
     if (lid == 0) { carry_c = 0; carry_t = 0; }
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    for (int p = lid; p < P; p += 256) {
-        const int e = TopkIds[p];
-        const int b = (e >= 0 && e < E) ? e : E;
-        atomic_inc(&hist[b]);
+    #pragma unroll
+    for (int i = 0; i < Q4_BUCKET_PPT; ++i) {
+        if (bk[i] >= 0) atomic_inc(&sgb[sg * B + bk[i]]);
     }
-    barrier(CLK_LOCAL_MEM_FENCE);
 
+    // Exclusive scan of the bucket totals (same arithmetic and Tiles layout as the one-work-group kernel).
     for (int base = 0; base < B; base += 256) {
         const int e = base + lid;
-        const int c = (e < B) ? hist[e] : 0;
+        const int c = (e < B) ? tot[e] : 0;
         const int t = (c + tile_size - 1) / tile_size;
         const int c_in = sub_group_scan_inclusive_add(c);
         const int t_in = sub_group_scan_inclusive_add(t);
@@ -3751,27 +3742,57 @@ kernel void qwen4_moe_bucket_slm_inv(
         const int off   = c_pre + c_in - c;
         const int tbase = t_pre + t_in - t;
         if (e < B) {
-            hist[e] = off;
-            for (int j = 0; j < t; ++j) {
-                const int pos = j * tile_size;
-                Tiles[3 * (tbase + j) + 0] = e;
-                Tiles[3 * (tbase + j) + 1] = off + pos;
-                Tiles[3 * (tbase + j) + 2] = min(tile_size, c - pos);
+            tot[e] = off + pre[e];
+            if (w == 0) {
+                for (int j = 0; j < t; ++j) {
+                    const int pos = j * tile_size;
+                    Tiles[3 * (tbase + j) + 0] = e;
+                    Tiles[3 * (tbase + j) + 1] = off + pos;
+                    Tiles[3 * (tbase + j) + 2] = min(tile_size, c - pos);
+                }
             }
         }
         barrier(CLK_LOCAL_MEM_FENCE);
         if (lid == 255) { carry_c = off + c; carry_t = tbase + t; }
         barrier(CLK_LOCAL_MEM_FENCE);
     }
-    if (lid == 0) NTiles[0] = carry_t;
+    if (w == 0 && lid == 0) NTiles[0] = carry_t;
+
+    // Sub-group sg's first slot of bucket b: the chunk's first slot plus the pairs of b in sub-groups < sg.
+    for (int b = lid; b < B; b += 256) {
+        int run = tot[b];
+        for (int s = 0; s < 16; ++s) {
+            const int c = sgb[s * B + b];
+            sgb[s * B + b] = run;
+            run += c;
+        }
+    }
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    for (int p = lid; p < P; p += 256) {
-        const int e = TopkIds[p];
-        const int b = (e >= 0 && e < E) ? e : E;
-        const int dst = atomic_inc(&hist[b]);
-        Perm[dst] = p;
-        InvPerm[p] = dst;
+    // Rank of pair i among the sub-group's earlier pairs of the same bucket: pairs of steps < i, and of step i
+    // in lanes < lane. Invalid pairs carry bucket -1 and match nothing valid.
+    int rk[Q4_BUCKET_PPT];
+    #pragma unroll
+    for (int i = 0; i < Q4_BUCKET_PPT; ++i) rk[i] = 0;
+    #pragma unroll
+    for (int s = 0; s < Q4_BUCKET_PPT; ++s) {
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const int v = sub_group_broadcast(bk[s], j);
+            #pragma unroll
+            for (int i = s; i < Q4_BUCKET_PPT; ++i) {
+                if (v == bk[i] && (i > s || j < lane)) rk[i] += 1;
+            }
+        }
+    }
+    #pragma unroll
+    for (int i = 0; i < Q4_BUCKET_PPT; ++i) {
+        if (bk[i] >= 0) {
+            const int p   = p0 + 16 * i;
+            const int dst = sgb[sg * B + bk[i]] + rk[i];
+            Perm[dst] = p;
+            if (InvPerm != 0) InvPerm[p] = dst;
+        }
     }
 }
 
