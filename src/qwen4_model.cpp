@@ -1400,7 +1400,8 @@ void Qwen4Engine::load_i8_tier_kernels() {
     k_hc_down_w8a16_dec_sk8_ = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_hc_down_w8a16_dec_sk8");
     k_hc_up_w8a16_dec_f_sk8_m1_ = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_hc_up_w8a16_dec_f_sk8_m1");
     k_hc_down_sk8_reduce_    = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_hc_down_sk8_reduce");
-    k_hc_down_w8a16_pre_   = l0_.get_kernel(mod_i8_tiers_,    "qwen4_hc_down_w8a16_pre");
+    k_hc_down_w8a16_pre_     = l0_.get_kernel(mod_i8_tiers_,    "qwen4_hc_down_w8a16_pre");
+    k_hc_down_w8a16_pre_s16_ = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_hc_down_w8a16_pre_s16");
     k_hc_up_w8a16_pre_     = l0_.get_kernel(mod_i8_tiers_,    "qwen4_hc_up_w8a16_pre");
     k_hc_up_w8a16_pre_v2_  = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_hc_up_w8a16_pre_v2");
     k_i8_g128_pre_ = l0_.get_kernel(mod_i8_tiers_,    "qwen4_i8_g128_prefill");
@@ -3302,10 +3303,21 @@ void* Qwen4Engine::launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_b
                 l0_.launch(k_hc_comb_norm_inj_, 4u, (uint32_t)((ms + comb_tpw - 1) / comb_tpw), 1, hc_thr, 1, 1,
                            hs_s, pb_s, pi_s, hc.hc_norm, hi ? hc.inject_w : d_dummy_,
                            d_hc_norm_, d_hc_partial_inj_, H, hp, hi, cfg_.rms_norm_eps, ms);
-                l0_.launch(k_hc_down_w8a16_pre_, (uint32_t)((hc.down_proj.N + 63) / 64), (uint32_t)((ms + 31) / 32), 1, 128, 1, 1,
-                           d_hc_norm_, hc.down_proj.q_pack, hc.down_proj.d_row,
-                           d_hc_partial_inj_, d_hc_lr_, io_s,
-                           ms, hc.down_proj.N, hc.down_proj.K, hi);
+                static const int hc_s16_max_m = []() {
+                    const char* v = std::getenv("XE_HC_PRE_S16_MAX_M");
+                    return v ? std::atoi(v) : 192;
+                }();
+                if (ms <= hc_s16_max_m && k_hc_down_w8a16_pre_s16_ != nullptr) {
+                    l0_.launch(k_hc_down_w8a16_pre_s16_, (uint32_t)((hc.down_proj.N + 15) / 16), (uint32_t)((ms + 7) / 8), 1, 64, 1, 1,
+                               d_hc_norm_, hc.down_proj.q_pack, hc.down_proj.d_row,
+                               d_hc_partial_inj_, d_hc_lr_, io_s,
+                               ms, hc.down_proj.N, hc.down_proj.K, hi);
+                } else {
+                    l0_.launch(k_hc_down_w8a16_pre_, (uint32_t)((hc.down_proj.N + 63) / 64), (uint32_t)((ms + 31) / 32), 1, 128, 1, 1,
+                               d_hc_norm_, hc.down_proj.q_pack, hc.down_proj.d_row,
+                               d_hc_partial_inj_, d_hc_lr_, io_s,
+                               ms, hc.down_proj.N, hc.down_proj.K, hi);
+                }
                 static const bool no_hc_up_v2 = (std::getenv("XE_NO_HC_UP_V2") && std::atoi(std::getenv("XE_NO_HC_UP_V2")) != 0);
                 if (!no_hc_up_v2 && k_hc_up_w8a16_pre_v2_ != nullptr) {
                     l0_.launch(k_hc_up_w8a16_pre_v2_, (uint32_t)((H + 63) / 64), (uint32_t)((ms + 31) / 32), 1, 256, 1, 1,

@@ -113,14 +113,14 @@ TARGETS = [
     # dispatched from the 256-GRF build, the M-invariant decode kernels from the 128-GRF build.
     ("qwen4_i8_tiers", "qwen4_i8_tiers.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread -ze-opt-large-register-file",
-     19, True, None),
+     20, True, None),
     ("qwen4_i8_tiers_decode128", "qwen4_i8_tiers.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
-     19, False, (
+     20, False, (
          "qwen4_i8_g128_decode", "qwen4_i8_row_decode", "qwen4_i8_moe_decode", "qwen4_i8_silu_mul_had128",
          "qwen4_i8_lm_head_row_w8a16",
          "qwen4_hc_down_w8a16_dec_sk", "qwen4_hc_up_w8a16_dec_f", "qwen4_hc_down_sk8_reduce",
-         "qwen4_hc_up_w8a16_pre_v2",
+         "qwen4_hc_down_w8a16_pre_s16", "qwen4_hc_up_w8a16_pre_v2",
      )),
     # Batched multi-slot pointer-table decode (kernels/qwen4_multislot.cl): one launch per step for all
     # concurrent slots. Pure 128-GRF decode kernels, so every kernel is on the all-kernel 0-spill gate.
