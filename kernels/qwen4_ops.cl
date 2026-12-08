@@ -2970,16 +2970,33 @@ kernel void qwen4_gdn_step_pipelined_f32(
 
 // =========================================================================
 // 5d. Zero-SLM 64x64 XMX BF16 GEMM.
-//     Y[M, N] = A[M, K] @ W[N, K]^T. K % 32 == 0. Same launch as before:
+//     Y[M, N] = A[M, K] @ W[N, K]^T. K % 32 == 0.
 //     Grid (ceil(N / 64), ceil(M / 64), 1), Local (128, 1, 1).
-//     8 subgroups cover the tile as 4 row-groups of 16 x 2 col-groups of 32
-//     (512 subgroups at N=64, M=4096 — one full machine). Each subgroup is the
-//     lm_head_bf16_xmx pattern: one 32r16x2c read of W straight into DPAS, the
-//     lane's A row in registers. No shared memory and no barrier, so a K step
-//     is 8 DPAS instructions instead of two barriers plus a scalar SLM gather.
-//     Rows of W past N and rows of A past M contribute zeros (2D OOB read is 0,
-//     masked A rows are int8(0)); stores are predicated. N=257 is the router tail.
+//     8 subgroups cover the tile as 2 row-groups of 32 x 4 col-groups of 16; a
+//     lane is one output column. A feeds DPAS as the row operand, so a K step is
+//     one 2 KiB 32r16x2c read of full cache lines (shared by the 4 col-groups),
+//     and W feeds the per-lane operand through two transposed 16r8x1c reads
+//     (16 columns x 16 K each). Both K steps of a 64-wide block are loaded together,
+//     so one round trip feeds 16 DPAS. Results are row-contiguous: 2D block writes, or lane-contiguous
+//     d16 stores when N is not a multiple of 32 (the N=257 router tail, whose
+//     row pitch is not cache-line aligned). Per output element DPAS sees the same
+//     BF16 pairs in the same K order, with the two factors of each product swapped.
+//     2D reads past M, N or K return 0 and 2D writes past M or N are dropped.
 // =========================================================================
+#define GEMM_LOAD(K0, AB, WB) { \
+    intel_sub_group_2d_block_read_16b_32r16x2c((global void*)A, K * 2, M, K * 2, (int2)((K0), m0), AB); \
+    intel_sub_group_2d_block_read_transpose_32b_16r8x1c((global void*)W, K * 2, N, K * 2, (int2)((K0) >> 1, n0), &WB[0]); \
+    intel_sub_group_2d_block_read_transpose_32b_16r8x1c((global void*)W, K * 2, N, K * 2, (int2)(((K0) >> 1) + 8, n0), &WB[8]); \
+}
+#define GEMM_DPAS_ROWS(AB, B0, B1, Q, ACC) { \
+    ACC = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &AB[8 * (Q)])),      B0, ACC); \
+    ACC = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &AB[32 + 8 * (Q)])), B1, ACC); \
+}
+#define GEMM_DPAS(AB, WB) { \
+    const int8 b0 = as_int8(vload8(0, WB)), b1 = as_int8(vload8(1, WB)); \
+    GEMM_DPAS_ROWS(AB, b0, b1, 0, acc0); GEMM_DPAS_ROWS(AB, b0, b1, 1, acc1); \
+    GEMM_DPAS_ROWS(AB, b0, b1, 2, acc2); GEMM_DPAS_ROWS(AB, b0, b1, 3, acc3); \
+}
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_bf16_gemm_xmx_fast(
     global const ushort* restrict A, // [M, K] BF16
@@ -2991,43 +3008,44 @@ kernel void qwen4_bf16_gemm_xmx_fast(
 ) {
     const int sg   = (int)get_sub_group_id();       // 0..7
     const int lane = (int)get_sub_group_local_id(); // 0..15
-    const int n0   = (int)get_group_id(0) * 64 + (sg & 1) * 32;
-    const int m    = (int)get_group_id(1) * 64 + (sg >> 1) * 16 + lane;
-    if (n0 >= N) return;
+    const int n0   = (int)get_group_id(0) * 64 + (sg & 3) * 16;
+    const int m0   = (int)get_group_id(1) * 64 + (sg >> 2) * 32;
+    if (n0 >= N || m0 >= M) return;
 
-    const bool m_valid = (m < M);
     float8 acc0 = (float8)(0.0f), acc1 = (float8)(0.0f), acc2 = (float8)(0.0f), acc3 = (float8)(0.0f);
     __attribute__((opencl_unroll_hint(1)))
-    for (int k0 = 0; k0 < K; k0 += 32) {
-        ushort wb[64];
-        intel_sub_group_2d_block_read_16b_32r16x2c(
-            (global void*)W, K * 2, N, K * 2, (int2)(k0, n0), wb);
-        int8 a0 = (int8)(0), a1 = (int8)(0);
-        if (m_valid) {
-            global const uint4* ap = (global const uint4*)(A + (long)m * K + k0);
-            a0 = as_int8((uint8)(ap[0], ap[1]));
-            a1 = as_int8((uint8)(ap[2], ap[3]));
-        }
-        acc0 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &wb[0])),  a0, acc0);
-        acc0 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &wb[32])), a1, acc0);
-        acc1 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &wb[8])),  a0, acc1);
-        acc1 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &wb[40])), a1, acc1);
-        acc2 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &wb[16])), a0, acc2);
-        acc2 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &wb[48])), a1, acc2);
-        acc3 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &wb[24])), a0, acc3);
-        acc3 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &wb[56])), a1, acc3);
+    for (int k0 = 0; k0 < K; k0 += 64) {
+        ushort a0[64], a1[64];
+        uint   w0[16], w1[16];
+        GEMM_LOAD(k0,      a0, w0);
+        GEMM_LOAD(k0 + 32, a1, w1);
+        GEMM_DPAS(a0, w0);
+        if (k0 + 32 < K) GEMM_DPAS(a1, w1);
     }
-    if (m_valid) {
-        global ushort* yrow = Y + (long)m * N + n0;
+
+    if ((N & 31) == 0) {
+        #define GEMM_STORE8(Q, ACC) { \
+            ushort y[8]; \
+            _Pragma("unroll") \
+            for (int r = 0; r < 8; ++r) y[r] = f32_to_bf16(ACC[r]); \
+            intel_sub_group_2d_block_write_16b_8r16x1c((global void*)Y, N * 2, M, N * 2, (int2)(n0, m0 + 8 * (Q)), y); \
+        }
+        GEMM_STORE8(0, acc0); GEMM_STORE8(1, acc1); GEMM_STORE8(2, acc2); GEMM_STORE8(3, acc3);
+        #undef GEMM_STORE8
+    } else if (n0 + lane < N) {
+        global ushort* ycol = Y + (long)m0 * N + n0 + lane;
         #pragma unroll
         for (int r = 0; r < 8; ++r) {
-            if (n0 + r      < N) yrow[r]      = f32_to_bf16(acc0[r]);
-            if (n0 + 8  + r < N) yrow[8  + r] = f32_to_bf16(acc1[r]);
-            if (n0 + 16 + r < N) yrow[16 + r] = f32_to_bf16(acc2[r]);
-            if (n0 + 24 + r < N) yrow[24 + r] = f32_to_bf16(acc3[r]);
+            if (m0 + r      < M) ycol[(long)r * N]        = f32_to_bf16(acc0[r]);
+            if (m0 + 8  + r < M) ycol[(long)(8  + r) * N] = f32_to_bf16(acc1[r]);
+            if (m0 + 16 + r < M) ycol[(long)(16 + r) * N] = f32_to_bf16(acc2[r]);
+            if (m0 + 24 + r < M) ycol[(long)(24 + r) * N] = f32_to_bf16(acc3[r]);
         }
     }
 }
+#undef GEMM_DPAS
+#undef GEMM_DPAS_ROWS
+#undef GEMM_LOAD
 
 // =========================================================================
 // 13a. Tier B INT8 HC Part 2 (M<=8, 128-GRF): split-K=4 char16 down_proj [256, 8192] + SiLU + inj finalize!
