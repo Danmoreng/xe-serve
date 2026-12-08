@@ -1204,8 +1204,8 @@ kernel void qwen4_qsa_sparse_attn_stage1(
     const int hq   = hkv * gqa + min(head_base + sg, gqa - 1);   // lanes past the group repeat the last head (same value, same address)
 
     // Double-buffered SLM: 2 x (4 x 256 x 2B) x 2 = 8 KiB -> 1 barrier per block instead of 2!
-    local uint2 k_slm[2][4][64];
-    local uint2 v_slm[2][4][64];
+    local uint2 k_slm[2][4][64] __attribute__((aligned(64)));
+    local uint2 v_slm[2][4][64] __attribute__((aligned(64)));
     local int   g_slm[64];
 
     const int pos = positions[m];
@@ -1241,20 +1241,45 @@ kernel void qwen4_qsa_sparse_attn_stage1(
     const int load_v   = lid >> 6; // 0 = K, 1 = V
     const int v_lane64 = lid & 63; // 0..63 (4 BF16 per thread -> 256 elems)
 
-    int cur_ntok = 0;
+    // SGs 0..3 stage K, SGs 4..7 stage V. The 4 tokens of a group are loaded unconditionally into registers
+    // (a short tail group repeats its last token, whose slots are never read), so all 4 loads are in flight
+    // together and overlap the attention of the current block; they reach SLM after it.
+    global const uint2* kv_src = load_v ? (global const uint2*)V_cache : (global const uint2*)K_cache;
+    local uint2* kv_dst = load_v ? &v_slm[0][0][0] : &k_slm[0][0][0];   // [2 buffers][4 tokens][64]
+    const long tok_stride = (long)Hkv * 64;
     int bi = 0;
-    while (bi < nb) {
-        const int g = (bi < 64) ? g_slm[bi] : ((b0 + bi < 512) ? sgrp[b0 + bi] : -2);
-        if (g == -1) { ++bi; continue; }
-        const int base_pos = (g == -2) ? tail_start : (g << 2);
-        cur_ntok = (g == -2) ? tail_len : 4;
-        for (int t = 0; t < cur_ntok; ++t) {
-            const long kv_off = ((long)(base_pos + t) * Hkv + hkv) * 64;
-            if (load_v == 0) k_slm[0][t][v_lane64] = ((global const uint2*)K_cache)[kv_off + v_lane64];
-            else             v_slm[0][t][v_lane64] = ((global const uint2*)V_cache)[kv_off + v_lane64];
+    // Advance to the next selected group: token count (0 = none left) and its uint2 offset for this lane.
+    // No group left leaves OFF at a valid dummy address, so the loads stay unconditional straight-line code
+    // (assigning them inside the search loop makes IGC copy, and therefore wait on, each result at once).
+    #define Q4_QSA_FIND(NTOK, OFF) \
+        while (bi < nb) { \
+            const int g = (bi < 64) ? g_slm[bi] : ((b0 + bi < 512) ? sgrp[b0 + bi] : -2); \
+            if (g == -1) { ++bi; continue; } \
+            const int base_pos = (g == -2) ? tail_start : (g << 2); \
+            NTOK = (g == -2) ? tail_len : 4; \
+            OFF = ((long)base_pos * Hkv + hkv) * 64 + v_lane64; \
+            ++bi; \
+            break; \
         }
-        ++bi;
-        break;
+    #define Q4_QSA_LOAD(NTOK, OFF) \
+        const int last = max(NTOK - 1, 0); \
+        const uint2 r0 = kv_src[OFF]; \
+        const uint2 r1 = kv_src[OFF + min(1, last) * tok_stride]; \
+        const uint2 r2 = kv_src[OFF + min(2, last) * tok_stride]; \
+        const uint2 r3 = kv_src[OFF + min(3, last) * tok_stride];
+    #define Q4_QSA_STAGE(BUF) { \
+        local uint2* d_ = kv_dst + (BUF) * 256 + v_lane64; \
+        d_[0] = r0; d_[64] = r1; d_[128] = r2; d_[192] = r3; \
+    }
+
+    int cur_ntok = 0;
+    {
+        long off = v_lane64;
+        Q4_QSA_FIND(cur_ntok, off)
+        if (cur_ntok > 0) {
+            Q4_QSA_LOAD(cur_ntok, off)
+            Q4_QSA_STAGE(0)
+        }
     }
 
     int cur_buf = 0;
@@ -1262,44 +1287,42 @@ kernel void qwen4_qsa_sparse_attn_stage1(
         barrier(CLK_LOCAL_MEM_FENCE);
         const int nxt_buf = cur_buf ^ 1;
         int nxt_ntok = 0;
-        while (bi < nb) {
-            const int g = (bi < 64) ? g_slm[bi] : ((b0 + bi < 512) ? sgrp[b0 + bi] : -2);
-            if (g == -1) { ++bi; continue; }
-            const int base_pos = (g == -2) ? tail_start : (g << 2);
-            nxt_ntok = (g == -2) ? tail_len : 4;
-            for (int t = 0; t < nxt_ntok; ++t) {
-                const long kv_off = ((long)(base_pos + t) * Hkv + hkv) * 64;
-                if (load_v == 0) k_slm[nxt_buf][t][v_lane64] = ((global const uint2*)K_cache)[kv_off + v_lane64];
-                else             v_slm[nxt_buf][t][v_lane64] = ((global const uint2*)V_cache)[kv_off + v_lane64];
-            }
-            ++bi;
-            break;
-        }
+        long nxt_off = v_lane64;
+        Q4_QSA_FIND(nxt_ntok, nxt_off)
+        Q4_QSA_LOAD(nxt_ntok, nxt_off)
 
         local const ushort* ks = (local const ushort*)&k_slm[cur_buf][0][0];
         local const ushort* vs = (local const ushort*)&v_slm[cur_buf][0][0];
         for (int t = 0; t < cur_ntok; ++t) {
-            local const ushort* kt = ks + t * 256;
-            local const ushort* vt = vs + t * 256;
+            // Block read lane i gets elements d*16 + i, d = 0..7 (then 8..15): 2 messages per vector, not 16.
+            const ushort8 k_lo = intel_sub_group_block_read_us8(ks + t * 256);
+            const ushort8 k_hi = intel_sub_group_block_read_us8(ks + t * 256 + 128);
+            const ushort8 v_lo = intel_sub_group_block_read_us8(vs + t * 256);
+            const ushort8 v_hi = intel_sub_group_block_read_us8(vs + t * 256 + 128);
             float dp = 0.0f;
             #pragma unroll
-            for (int d = 0; d < 16; ++d) {
-                dp = fma(qv[d], bf16_to_f32(kt[d * 16 + lane]), dp);
-            }
+            for (int d = 0; d < 8; ++d) dp = fma(qv[d], bf16_to_f32(k_lo[d]), dp);
+            #pragma unroll
+            for (int d = 0; d < 8; ++d) dp = fma(qv[8 + d], bf16_to_f32(k_hi[d]), dp);
             const float sc = sub_group_reduce_add(dp);
             const float new_m = fmax(m_max, sc);
             const float alpha = native_exp(m_max - new_m);
             const float p_val = native_exp(sc - new_m);
             #pragma unroll
-            for (int d = 0; d < 16; ++d) {
-                ov[d] = fma(p_val, bf16_to_f32(vt[d * 16 + lane]), ov[d] * alpha);
+            for (int d = 0; d < 8; ++d) {
+                ov[d]     = fma(p_val, bf16_to_f32(v_lo[d]), ov[d] * alpha);
+                ov[8 + d] = fma(p_val, bf16_to_f32(v_hi[d]), ov[8 + d] * alpha);
             }
             l_sum = fma(l_sum, alpha, p_val);
             m_max = new_m;
         }
+        if (nxt_ntok > 0) Q4_QSA_STAGE(nxt_buf)
         cur_buf = nxt_buf;
         cur_ntok = nxt_ntok;
     }
+    #undef Q4_QSA_FIND
+    #undef Q4_QSA_LOAD
+    #undef Q4_QSA_STAGE
 
     const long mo = (((long)m * Hq + hq) * num_splits + sid) * 256;
     #pragma unroll
