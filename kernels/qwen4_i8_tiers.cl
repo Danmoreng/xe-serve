@@ -408,12 +408,14 @@ DEFINE_Q4T_I8_PREFILL(qwen4_i8_row_prefill, 0)
 //     W_vnni ([N/16, K/32, 128] uint32) is ALREADY in exact i8_i8_matrix_mad_k32 B-operand layout!
 //     Tile: 128M x 256N per WG (16 SGs = 2M x 8N, each SG = 64M x 32N, 16 int8 accumulators): half the
 //     L2->L1 bytes per MAC of a 64M x 128N WG. W blocks are register-prefetched one k32 step ahead
-//     (ping-pong, no loop-carried copies); Xi8 tiles are loaded in the step that consumes them, behind an
-//     L1 prefetch 4 steps ahead. PANEL_N=4 WG columns (1024 N) per L2 swizzle panel.
+//     (ping-pong, no loop-carried copies). Xi8 is loaded once per k64 step as two 32-row x 64-byte tiles
+//     (2D block array length 2): every row read covers a full 64-byte line, where two 32-byte-wide k32
+//     tiles each touched half of the same lines. The Xi8 tiles are loaded in the step that consumes them,
+//     behind an L1 prefetch 4 k32 steps ahead. PANEL_N=4 WG columns (1024 N) per L2 swizzle panel.
 //     Grid: (ceil(N / 256), ceil(M / 128), 1), Local: (256, 1, 1). K % 64 == 0, N % 16 == 0.
 // -------------------------------------------------------------------------
-typedef ushort q4t_ushort32 __attribute__((ext_vector_type(32)));
-q4t_ushort32 __builtin_IB_subgroup_block_read_flat_u16_m32k16v1(long base, int width_m1, int height_m1, int pitch_m1, int2 coord);
+typedef ushort q4t_ushort64 __attribute__((ext_vector_type(64)));
+q4t_ushort64 __builtin_IB_subgroup_block_read_flat_u16_m32k16v2(long base, int width_m1, int height_m1, int pitch_m1, int2 coord);
 
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_i8_row_w8a8_prefill(
@@ -458,21 +460,18 @@ kernel void qwen4_i8_row_w8a8_prefill(
     int8 d4 = (int8)(0), d5 = (int8)(0), d6 = (int8)(0), d7 = (int8)(0);   // col block 1, rows 32..63
 
     #define W8_LDB(WT, KB) as_int8(intel_sub_group_block_read8((WT) + (long)(KB) * 128))
+    // 32 rows x k64: elements 0..31 are the k32 step KB, elements 32..63 the step KB + 1 (one row per element).
     #define W8_LDX(KB, ROW) \
-        __builtin_IB_subgroup_block_read_flat_u16_m32k16v1((long)Xi8, K - 1, M - 1, K - 1, (int2)((KB) * 16, (ROW)))
+        __builtin_IB_subgroup_block_read_flat_u16_m32k16v2((long)Xi8, K - 1, M - 1, K - 1, (int2)((KB) * 16, (ROW)))
     #define W8_MM(XB, RB, B0, B1, C, D) { \
         const short8 _a = as_short8(__builtin_shufflevector(XB, XB, 8 * (RB), 8 * (RB) + 1, 8 * (RB) + 2, \
                                     8 * (RB) + 3, 8 * (RB) + 4, 8 * (RB) + 5, 8 * (RB) + 6, 8 * (RB) + 7)); \
         C = intel_sub_group_i8_i8_matrix_mad_k32(_a, B0, C); \
         D = intel_sub_group_i8_i8_matrix_mad_k32(_a, B1, D); }
-    // One k32 step over all 64 rows with B operands B0 (col block 0) / B1 (col block 1).
-    #define W8_STEP(KB, B0, B1) { \
-        const q4t_ushort32 _x0 = W8_LDX(KB, rm0); \
-        const q4t_ushort32 _x1 = W8_LDX(KB, rm0 + 32); \
-        W8_MM(_x0, 0, B0, B1, c0, d0); W8_MM(_x0, 1, B0, B1, c1, d1); \
-        W8_MM(_x0, 2, B0, B1, c2, d2); W8_MM(_x0, 3, B0, B1, c3, d3); \
-        W8_MM(_x1, 0, B0, B1, c4, d4); W8_MM(_x1, 1, B0, B1, c5, d5); \
-        W8_MM(_x1, 2, B0, B1, c6, d6); W8_MM(_x1, 3, B0, B1, c7, d7); }
+    // One k32 step of one 32-row chunk: 8-row blocks RB0..RB0+3 of XB (RB0 = 0: step KB, RB0 = 4: step KB + 1).
+    #define W8_GRP(XB, RB0, B0, B1, A0, A1, A2, A3, E0, E1, E2, E3) \
+        W8_MM(XB, (RB0) + 0, B0, B1, A0, E0); W8_MM(XB, (RB0) + 1, B0, B1, A1, E1); \
+        W8_MM(XB, (RB0) + 2, B0, B1, A2, E2); W8_MM(XB, (RB0) + 3, B0, B1, A3, E3);
 
     int8 ba0 = W8_LDB(wt0, 0), ba1 = W8_LDB(wt1, 0);
     for (int kb = 0; kb < kb_tot; kb += 2) {
@@ -487,13 +486,19 @@ kernel void qwen4_i8_row_w8a8_prefill(
                 intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)wt1, 64, kb_tot * 8, 64, (int2)(0, (kb + 4) * 8));
             }
         }
+        const q4t_ushort64 x0 = W8_LDX(kb, rm0);
+        const q4t_ushort64 x1 = W8_LDX(kb, rm0 + 32);
         const int8 bb0 = W8_LDB(wt0, kb + 1), bb1 = W8_LDB(wt1, kb + 1);
-        W8_STEP(kb, ba0, ba1);
+        // Consecutive groups alternate between the rows 0..31 and rows 32..63 accumulators, so no DPAS waits
+        // on the group issued right before it.
+        W8_GRP(x0, 0, ba0, ba1, c0, c1, c2, c3, d0, d1, d2, d3);
+        W8_GRP(x1, 0, ba0, ba1, c4, c5, c6, c7, d4, d5, d6, d7);
         const int kn = min(kb + 2, kb_tot - 2);   // stay inside this column block's W on the last step
         ba0 = W8_LDB(wt0, kn); ba1 = W8_LDB(wt1, kn);
-        W8_STEP(kb + 1, bb0, bb1);
+        W8_GRP(x0, 4, bb0, bb1, c0, c1, c2, c3, d0, d1, d2, d3);
+        W8_GRP(x1, 4, bb0, bb1, c4, c5, c6, c7, d4, d5, d6, d7);
     }
-    #undef W8_STEP
+    #undef W8_GRP
     #undef W8_MM
     #undef W8_LDX
     #undef W8_LDB
