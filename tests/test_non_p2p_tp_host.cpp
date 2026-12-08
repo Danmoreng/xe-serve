@@ -7,8 +7,10 @@
 //   g++ -std=c++20 -O3 -Wall -Wextra -pthread -Isrc tests/test_non_p2p_tp_host.cpp src/l0_runtime.cpp -lze_loader -o /tmp/test_non_p2p_tp_host
 // Run:
 //   /tmp/test_non_p2p_tp_host kernels [device_idx]
+//   /tmp/test_non_p2p_tp_host --cpu   # HC and full-layer two-rank queue simulators
 #include "l0_runtime.hpp"
 #include "qwen4_model.hpp"
+#include "qwen4_tp_pipeline_sim.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -237,7 +239,7 @@ int run_cpu_overlap_tests() {
         }
     }
     std::printf("PASS: CPU TP DAG ordering and dataflow tests passed.\n");
-    return 0;
+    return tp_pipeline_sim::test();
 }
 
 int main(int argc, char** argv) {

@@ -63,6 +63,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   Bit-identical output. Needs the rebuilt `qwen4_ops` pack.
 
 ### Added
+- **Experimental Qwen4 `--tp 2` full-layer prefill overlap (`XE_TP_FULL_OVERLAP=1`, requires `XE_TP_OVERLAP=1`):** text-only, non-verify prefill chunks `M=4096..8192` in `1024`-row steps (no M-RoPE or loop adapter) can pipeline half-chunk attention/MoE compute with Hyper-Connection reduce-scatter/all-gather copies over the dedicated copy engines. The tail uses the same flush/AG schedule before MTP and `lm_head`; `XE_TP_NO_OVERLAP=1` keeps the identical microbatch compute serialized for diagnosis, and other shapes use the existing path. Initialization fails closed unless every layer's attention and MLP Hyper-Connections are W8A16 row-INT8. No speed or silicon result is claimed yet; the first successful execution prints a one-line `[Qwen4-TP2] full-layer prefill executed` diagnostic.
 - **Qwen3 hybrid (`Qwen3.8-27B`) speculative decode (1x & `--tp 2`):**
   - `--dflash` / `--dflash2` (`Qwen3DFlash2Drafter`) on `Qwen3HybridEngine` (single-GPU & `--tp 2`): recorded-CL `propose` & `ingest_context` graphs, `q4df_block_attn_xmx_bf16` XMX block attention, INT8 `fc` ingest, `CompactInt8` LRU draft head (`--dflash-vocab-map` / auto 65K+4K ring) + `q4df_topk16_s1`/`s2`, `commit_gdn_state(..., defer=true)` async overlap, and `Qwen4AdaptiveK` / `Qwen4VerifyCost` (`XE_DFLASH_ADAPTIVE_K=1`).
   - Native **`--mtp-k 1..7`** + **`--mtp-weights <file_or_dir>`** on `Qwen3HybridEngine` (1x & `--tp 2`, loading `mtp.*` from BF16 -> W8A8 INT8 VNNI or XeBit checkpoints on Rank 0) with recorded-CL `graph_mtp0_` / `graph_mtp1_` graphs, INT8 VNNI LM head acceleration, deferred commit overlap, and bit-exact greedy parity.
@@ -115,6 +116,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **`--serve` full-vocabulary rounds reuse one logits buffer** instead of allocating it each round (`rows=8`: about `300 → 230 µs`, `rows=32`: about `2.0 → 1.6 ms`, same CPU microbenchmark).
 
 ### Fixed
+- **Qwen4 TP group constructor exception order:** partial rank construction now joins loader threads and tears down rank objects before shared host allocations and the shared Level-Zero context are released.
 - **Qwen4 `--tp N` prefill replayed a command list recorded for another position** (in `v0.9.0` and `v0.10.0`). The
   recorded list keeps the QSA indexer score stride, but the cache key had no position. With the default chunk, a prompt
   longer than about `6K` tokens could reuse a stride too small for the later chunk: the newest keys were not scored and

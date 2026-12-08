@@ -3717,7 +3717,8 @@ void Qwen4Engine::launch_gdn_wy(void* S_state, int M, int Hk, int Hv, int commit
 
 void Qwen4Engine::launch_gdn_wy_l2_pipe(const Q4LayerWeights& lw, int M, int Hk, int Hv,
                                         int c_qkv, int in_stride, int z_off, int ab_stride,
-                                        int commit_flag, void* out_buf) {
+                                        int commit_flag, void* out_buf, int row0) {
+    auto* positions = static_cast<int*>(d_positions_) + row0;
     // Track A3 Win B: Pipeline conv1d -> prep_qkab -> wy_prep -> wy_recur -> norm_had_actq8 inside
     // sub-token slices (default 512 tokens: sweeps 128..1024 peaked at 512, +150 tok/s over 256
     // by halving S_state reloads and L0 kernel barriers while keeping intermediates L2-hot).
@@ -3740,7 +3741,7 @@ void Qwen4Engine::launch_gdn_wy_l2_pipe(const Q4LayerWeights& lw, int M, int Hk,
         const int ms = std::min(sub, M - t0);
         const int n_chunks = (ms + 63) / 64;
         l0_.launch(k_gdn_conv_pre_, (uint32_t)((c_qkv + 2047) / 2048), (uint32_t)((ms + 15) / 16), 1, 256, 1, 1,
-                   d_qkvz_, lw.conv1d_w, lw.conv_ring, d_qkv_conv_, d_positions_,
+                   d_qkvz_, lw.conv1d_w, lw.conv_ring, d_qkv_conv_, positions,
                    ms, c_qkv, in_stride, t0);
         l0_.launch(k_gdn_prep_qkab_, (uint32_t)((ms + 3) / 4), (uint32_t)Hk, 1, 64, 1, 1,
                    d_qkv_conv_, static_cast<uint16_t*>(d_ab_) + (size_t)t0 * ab_stride,
@@ -3767,7 +3768,7 @@ void Qwen4Engine::launch_gdn_wy_l2_pipe(const Q4LayerWeights& lw, int M, int Hk,
     }
     if (commit_flag) {
         l0_.launch(k_gdn_conv_commit_, (uint32_t)((c_qkv + 255) / 256), 3u, 1, 256, 1, 1,
-                   d_qkvz_, lw.conv_ring, d_positions_, M, c_qkv, in_stride);
+                   d_qkvz_, lw.conv_ring, positions, M, c_qkv, in_stride);
     }
     if (fuse_out_actq8) {
         launch_linear(lw.gdn_out_proj, d_gdn_y_, out_buf, M, d_xi8_);
@@ -3777,7 +3778,8 @@ void Qwen4Engine::launch_gdn_wy_l2_pipe(const Q4LayerWeights& lw, int M, int Hk,
 }
 
 void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M, int bucket, void* x_prerot,
-                             const Q4QsaChunkShape& chunk, bool exact_m1) {
+                             const Q4QsaChunkShape& chunk, bool exact_m1, int row0) {
+    auto* positions = static_cast<int*>(d_positions_) + row0;
     const int num_splits = bucket_splits(bucket);
     const bool use_sparse = (bucket >= 2);
     const int H = cfg_.hidden_size;
@@ -3797,29 +3799,29 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
     if (mrope_step_active_) {
         if (kv_quant_ == Q4KvQuant::Int4) {
             l0_.launch(k_qkv_gate_mrope_i4_, (uint32_t)(Hq + Hkv), (uint32_t)M, 1, 128, 1, 1,
-                       d_qkv_gate_, d_positions_, d_mrope_pos_, d_inv_freq_, lw.q_norm, lw.k_norm,
+                       d_qkv_gate_, positions, d_mrope_pos_, d_inv_freq_, lw.q_norm, lw.k_norm,
                        d_q_, d_gate_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, Hq, Hkv, cfg_.rms_norm_eps);
         } else if (kv_quant_ == Q4KvQuant::Int8) {
             l0_.launch(k_qkv_gate_mrope_i8_, (uint32_t)(Hq + Hkv), (uint32_t)M, 1, 128, 1, 1,
-                       d_qkv_gate_, d_positions_, d_mrope_pos_, d_inv_freq_, lw.q_norm, lw.k_norm,
+                       d_qkv_gate_, positions, d_mrope_pos_, d_inv_freq_, lw.q_norm, lw.k_norm,
                        d_q_, d_gate_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, Hq, Hkv, cfg_.rms_norm_eps);
         } else {
             l0_.launch(k_qkv_gate_mrope_, (uint32_t)(Hq + Hkv), (uint32_t)M, 1, 128, 1, 1,
-                       d_qkv_gate_, d_positions_, d_mrope_pos_, d_inv_freq_, lw.q_norm, lw.k_norm,
+                       d_qkv_gate_, positions, d_mrope_pos_, d_inv_freq_, lw.q_norm, lw.k_norm,
                        d_q_, d_gate_, lw.k_cache, lw.v_cache, Hq, Hkv, cfg_.rms_norm_eps);
         }
     } else {
         if (kv_quant_ == Q4KvQuant::Int4) {
             l0_.launch(k_qkv_gate_rope_i4_, (uint32_t)(Hq + Hkv), (uint32_t)M, 1, 128, 1, 1,
-                       d_qkv_gate_, d_positions_, d_inv_freq_, lw.q_norm, lw.k_norm,
+                       d_qkv_gate_, positions, d_inv_freq_, lw.q_norm, lw.k_norm,
                        d_q_, d_gate_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, Hq, Hkv, cfg_.rms_norm_eps);
         } else if (kv_quant_ == Q4KvQuant::Int8) {
             l0_.launch(k_qkv_gate_rope_i8_, (uint32_t)(Hq + Hkv), (uint32_t)M, 1, 128, 1, 1,
-                       d_qkv_gate_, d_positions_, d_inv_freq_, lw.q_norm, lw.k_norm,
+                       d_qkv_gate_, positions, d_inv_freq_, lw.q_norm, lw.k_norm,
                        d_q_, d_gate_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, Hq, Hkv, cfg_.rms_norm_eps);
         } else {
             l0_.launch(k_qkv_gate_rope_, (uint32_t)(M >= 16 ? (Hq + Hkv + 7) / 8 : Hq + Hkv), (uint32_t)M, 1, M >= 16 ? 128 : 16, 1, 1,
-                       d_qkv_gate_, d_positions_, d_inv_freq_, lw.q_norm, lw.k_norm,
+                       d_qkv_gate_, positions, d_inv_freq_, lw.q_norm, lw.k_norm,
                        d_q_, d_gate_, lw.k_cache, lw.v_cache, Hq, Hkv, cfg_.rms_norm_eps);
         }
     }
@@ -3833,20 +3835,20 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
         const auto [t, h, w] = mrope_pool_prev_;
         l0_.launch(k_idx_pool_mrope_, pool_wgs, 1, 1, 64, 1, 1,
                    d_idx_qk_, lw.idx_raw_k_ring, d_inv_freq_, lw.idx_k_ln, lw.idx_k_pool,
-                   d_positions_, M, cfg_.rms_norm_eps, d_mrope_pos_, t, h, w);
+                   positions, M, cfg_.rms_norm_eps, d_mrope_pos_, t, h, w);
         l0_.launch(k_idx_qk_mrope_, idx_heads, (uint32_t)M, 1, 64, 1, 1,
-                   d_idx_qk_, d_positions_, d_inv_freq_, lw.idx_q_ln, d_idx_q_, lw.idx_raw_k_ring,
+                   d_idx_qk_, positions, d_inv_freq_, lw.idx_q_ln, d_idx_q_, lw.idx_raw_k_ring,
                    M, cfg_.rms_norm_eps, d_mrope_pos_);
     } else if (M <= 60 && k_idx_qk_pool_ != nullptr) {
         l0_.launch(k_idx_qk_pool_, idx_heads, (uint32_t)M, 1, 64, 1, 1,
                    d_idx_qk_, d_inv_freq_, lw.idx_q_ln, lw.idx_k_ln,
-                   d_idx_q_, lw.idx_raw_k_ring, lw.idx_k_pool, d_positions_, M, cfg_.rms_norm_eps);
+                   d_idx_q_, lw.idx_raw_k_ring, lw.idx_k_pool, positions, M, cfg_.rms_norm_eps);
     } else {
         l0_.launch(k_idx_pool_, pool_wgs, 1, 1, 64, 1, 1,
                    d_idx_qk_, lw.idx_raw_k_ring, d_inv_freq_, lw.idx_k_ln, lw.idx_k_pool,
-                   d_positions_, M, cfg_.rms_norm_eps);
+                   positions, M, cfg_.rms_norm_eps);
         l0_.launch(k_idx_qk_prep_, idx_heads, (uint32_t)M, 1, 64, 1, 1,
-                   d_idx_qk_, d_positions_, d_inv_freq_, lw.idx_q_ln, d_idx_q_, lw.idx_raw_k_ring,
+                   d_idx_qk_, positions, d_inv_freq_, lw.idx_q_ln, d_idx_q_, lw.idx_raw_k_ring,
                    M, cfg_.rms_norm_eps);
     }
 
@@ -3862,16 +3864,16 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
                 l0_.launch(k_qsa_xmx_pre_v2_i4_, dense_tiles, (uint32_t)Hkv, 1, 256, 1, 1,
                            d_q_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale,
                            d_qsa_union_g_, d_qsa_union_mask_, d_qsa_union_cnt_,
-                           d_positions_, d_attn_out_, m_dense, Hq, Hkv, scale, 0, hb);
+                           positions, d_attn_out_, m_dense, Hq, Hkv, scale, 0, hb);
             } else if (kv_quant_ == Q4KvQuant::Int8) {
                 l0_.launch(k_qsa_xmx_pre_v2_i8_, dense_tiles, (uint32_t)Hkv, 1, 256, 1, 1,
                            d_q_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale,
                            d_qsa_union_g_, d_qsa_union_mask_, d_qsa_union_cnt_,
-                           d_positions_, d_attn_out_, m_dense, Hq, Hkv, scale, 0, hb);
+                           positions, d_attn_out_, m_dense, Hq, Hkv, scale, 0, hb);
             } else {
                 l0_.launch(k_qsa_xmx_pre_v2_, dense_tiles, (uint32_t)Hkv, 1, 256, 1, 1,
                            d_q_, lw.k_cache, lw.v_cache, d_qsa_union_g_, d_qsa_union_mask_, d_qsa_union_cnt_,
-                           d_positions_, d_attn_out_, m_dense, Hq, Hkv, scale, 0, hb);
+                           positions, d_attn_out_, m_dense, Hq, Hkv, scale, 0, hb);
             }
         }
     }
@@ -3883,35 +3885,35 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
                     l0_.launch(k_qsa_xmx_pre_v2_i4_, (uint32_t)((M + 7) / 8), (uint32_t)Hkv, 1, 256, 1, 1,
                                d_q_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale,
                                d_qsa_union_g_, d_qsa_union_mask_, d_qsa_union_cnt_,
-                               d_positions_, d_attn_out_, M, Hq, Hkv, scale, sp0, hb);
+                               positions, d_attn_out_, M, Hq, Hkv, scale, sp0, hb);
                 } else if (kv_quant_ == Q4KvQuant::Int8) {
                     l0_.launch(k_qsa_xmx_pre_v2_i8_, (uint32_t)((M + 7) / 8), (uint32_t)Hkv, 1, 256, 1, 1,
                                d_q_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale,
                                d_qsa_union_g_, d_qsa_union_mask_, d_qsa_union_cnt_,
-                               d_positions_, d_attn_out_, M, Hq, Hkv, scale, sp0, hb);
+                               positions, d_attn_out_, M, Hq, Hkv, scale, sp0, hb);
                 } else {
                     l0_.launch(k_qsa_xmx_pre_v2_, (uint32_t)((M + 7) / 8), (uint32_t)Hkv, 1, 256, 1, 1,
                                d_q_, lw.k_cache, lw.v_cache, d_qsa_union_g_, d_qsa_union_mask_, d_qsa_union_cnt_,
-                               d_positions_, d_attn_out_, M, Hq, Hkv, scale, sp0, hb);
+                               positions, d_attn_out_, M, Hq, Hkv, scale, sp0, hb);
                 }
             }
         } else {
             if (kv_quant_ == Q4KvQuant::Int4) {
                 l0_.launch(k_attn_dec_s1_i4_, (uint32_t)num_splits, (uint32_t)Hkv, (uint32_t)M,
                            (uint32_t)(gqa * 16), 1, 1,
-                           d_q_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, d_positions_,
+                           d_q_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, positions,
                            d_mid_o_, d_mid_ml_, d_attn_out_,
                            Hq, Hkv, D, num_splits, 0, 0, scale);
             } else if (kv_quant_ == Q4KvQuant::Int8) {
                 l0_.launch(k_attn_dec_s1_i8_, (uint32_t)num_splits, (uint32_t)Hkv, (uint32_t)M,
                            (uint32_t)(gqa * 16), 1, 1,
-                           d_q_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, d_positions_,
+                           d_q_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, positions,
                            d_mid_o_, d_mid_ml_, d_attn_out_,
                            Hq, Hkv, D, num_splits, 0, 0, scale);
             } else {
                 l0_.launch(k_attn_dec_s1_, (uint32_t)num_splits, (uint32_t)Hkv, (uint32_t)M,
                            (uint32_t)(gqa * 16), 1, 1,
-                           d_q_, lw.k_cache, lw.v_cache, d_positions_,
+                           d_q_, lw.k_cache, lw.v_cache, positions,
                            d_mid_o_, d_mid_ml_, d_attn_out_,
                            Hq, Hkv, D, num_splits, 0, 0, scale);
             }
@@ -3929,7 +3931,7 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
         for (int q0 = sparse_q_off; q0 < q_end; q0 += q_tile) {
             int qm = std::min(q_tile, q_end - q0);
             void* iq_tile  = static_cast<uint16_t*>(d_idx_q_) + (size_t)q0 * cfg_.idx_q_dim();
-            void* pos_tile = static_cast<int*>(d_positions_) + q0;
+            void* pos_tile = positions + q0;
             void* sel_tile = static_cast<int*>(d_idx_sel_) + (size_t)q0 * cfg_.idx_sel_groups();
             if (M > max_decode_batch_ || score_stride >= 1024) {
                 l0_.launch(k_idx_score_xmx_, (uint32_t)((score_stride + 63) / 64), (uint32_t)((qm + 15) / 16), 1, 128, 1, 1,
@@ -3944,7 +3946,7 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
         if (M > max_decode_batch_) {
             uint32_t n_tiles = (uint32_t)((sparse_m + 7) / 8);
             auto* idx_sel_sparse = static_cast<int*>(d_idx_sel_) + (size_t)sparse_q_off * cfg_.idx_sel_groups();
-            auto* positions_sparse = static_cast<int*>(d_positions_) + sparse_q_off;
+            auto* positions_sparse = positions + sparse_q_off;
             auto* q_sparse = static_cast<uint16_t*>(d_q_) + (size_t)sparse_q_off * Hq * D;
             auto* attn_sparse = static_cast<uint16_t*>(d_attn_out_) + (size_t)sparse_q_off * Hq * D;
             l0_.launch(k_qsa_tile8_union_, n_tiles, 1, 1, 256, 1, 1,
@@ -3972,15 +3974,15 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
             for (int hb = 0; hb < gqa; hb += 8) {
                 if (kv_quant_ == Q4KvQuant::Int4) {
                     l0_.launch(k_qsa_sparse_s1_i4_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)M, 128, 1, 1,
-                               d_q_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, d_idx_sel_, d_positions_,
+                               d_q_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, d_idx_sel_, positions,
                                d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale, hb);
                 } else if (kv_quant_ == Q4KvQuant::Int8) {
                     l0_.launch(k_qsa_sparse_s1_i8_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)M, 128, 1, 1,
-                               d_q_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, d_idx_sel_, d_positions_,
+                               d_q_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, d_idx_sel_, positions,
                                d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale, hb);
                 } else {
                     l0_.launch(k_qsa_sparse_s1_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)M, 128, 1, 1,
-                               d_q_, lw.k_cache, lw.v_cache, d_idx_sel_, d_positions_,
+                               d_q_, lw.k_cache, lw.v_cache, d_idx_sel_, positions,
                                d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale, hb);
                 }
             }
@@ -6659,10 +6661,11 @@ struct Q4TPOverlap {
     int H = 0;
     bool p2p = false;
     bool serial = false;
+    bool full = false;
     RankPlan rp[2];
 
-    Q4TPOverlap(Qwen4Engine* a, Qwen4Engine* b, int M_, bool serial_)
-        : M(M_), rows(M_ / 4), H(a->cfg_.hidden_size), p2p(a->tp_peer_p2p_), serial(serial_) {
+    Q4TPOverlap(Qwen4Engine* a, Qwen4Engine* b, int M_, bool serial_, bool full_ = false)
+        : M(M_), rows(M_ / 4), H(a->cfg_.hidden_size), p2p(a->tp_peer_p2p_), serial(serial_), full(full_) {
         rp[0].e = a;
         rp[1].e = b;
     }
@@ -6771,6 +6774,113 @@ struct Q4TPOverlap {
             });
     }
 
+    // Full-layer pipelining: every HC phase consumes the previous block's reduce-scattered
+    // quarters, then the two half-batch compute pieces feed the next phase. A null HC is the
+    // 4H flush used before PLE and at the layer-stack tail. Event slots are absolute because
+    // q4_tp_pipe_phase already includes the phase index in them.
+    template<class F>
+    int phase(Qwen4Engine& e, const Q4HyperConn* hc, int prev, F block) {
+        const bool flush = !hc;
+        const int r = e.tp_rank_, p = 1 - r;
+        if (r < 0 || r > 1 || rp[(size_t)r].e != &e) {
+            throw std::runtime_error("Fail-closed: TP full-overlap rank is not part of the active plan");
+        }
+        const int i = rp[(size_t)r].hc_calls++;
+        const int width = flush ? 4 * H : H;
+        if ((i + 1) * q4_pipe_events > (int)e.l0_.copy_events_.size() ||
+            (i + 1) * q4_pipe_events > (int)rp[(size_t)p].e->l0_.copy_events_.size()) {
+            throw std::runtime_error("Fail-closed: TP full-overlap copy-event pool exhausted");
+        }
+        auto resolve = [&](Q4TPEvent ev) -> ze_event_handle_t {
+            if (ev.rank < 0) return nullptr;
+            if (ev.rank > 1 || ev.slot < 0 || ev.slot >= (int)rp[(size_t)ev.rank].e->l0_.copy_events_.size()) {
+                throw std::runtime_error("Fail-closed: TP full-overlap event reference out of range");
+            }
+            return rp[(size_t)ev.rank].e->l0_.copy_event((uint32_t)ev.slot);
+        };
+        q4_tp_pipe_phase(r, i, prev, p2p, serial, flush,
+            [&](Q4PipeOp op, int t, Q4TPEvent s_e, Q4TPEvent a_e, Q4TPEvent b_e) {
+                ze_event_handle_t sig = resolve(s_e);
+                ze_event_handle_t wa = resolve(a_e);
+                ze_event_handle_t wb = resolve(b_e);
+                const int own_row = q4_pipe_row(M, r, t);
+                const int peer_row = q4_pipe_row(M, p, t);
+                const int half_base = t * (M / 2);
+                const size_t bytes = (size_t)rows * (size_t)width * sizeof(uint16_t);
+                auto wait_ab = [&]() {
+                    if (wa) e.l0_.ccs_wait(wa);
+                    if (wb) e.l0_.ccs_wait(wb);
+                };
+                switch (op) {
+                case Q4PipeOp::HC: {
+                    wait_ab();
+                    void* part = bf16_row(e.d_blk_out_, own_row, H);
+                    void* inj = f32_row(e.d_hc_inj_, own_row, 4);
+                    void* state = bf16_row(e.d_hc_state_, own_row, 4 * H);
+                    if (prev >= 0) {
+                        void* sum_peer = bf16_row(e.d_tp_recv_, own_row, H);
+                        const int n_elems = rows * H;
+                        const uint32_t gx = (uint32_t)(((size_t)(n_elems >> 3) + 255u) / 256u);
+                        e.l0_.launch(e.k_tp_sum2_, gx, 1u, 1u, 256u, 1u, 1u, part, sum_peer, r, n_elems);
+                    }
+                    if (flush) {
+                        e.l0_.launch(e.k_hc_comb_only_, (uint32_t)((H + 255) / 256), (uint32_t)rows, 1, 256, 1, 1,
+                                     state, part, inj, H);
+                    } else {
+                        e.launch_hc(*hc, state, part, inj, prev >= 0,
+                                    bf16_row(e.d_mixed_, own_row, H), inj, rows);
+                    }
+                    e.l0_.ccs_barrier_signal(sig);
+                    break;
+                }
+                case Q4PipeOp::SendAG: {
+                    void* src_out = flush ? e.d_hc_state_ : e.d_mixed_;
+                    void* dst_out = flush ? rp[(size_t)p].e->d_hc_state_ : rp[(size_t)p].e->d_mixed_;
+                    void* dst = nullptr;
+                    if (p2p) {
+                        dst = bf16_row(dst_out, own_row, width);
+                    } else {
+                        auto* ag_bank = static_cast<uint16_t*>(e.h_tp_ag_) + e.tp_ag_stride_;
+                        dst = bf16_row(ag_bank, own_row, width);
+                    }
+                    const void* src = bf16_row_const(src_out, own_row, width);
+                    add_copy(r, dst, src, bytes, sig, wa, wb);
+                    break;
+                }
+                case Q4PipeOp::PullAG: {
+                    auto* ag_bank = static_cast<uint16_t*>(e.h_tp_ag_) + e.tp_ag_stride_;
+                    void* dst_out = flush ? e.d_hc_state_ : e.d_mixed_;
+                    void* dst = bf16_row(dst_out, peer_row, width);
+                    const void* src = bf16_row_const(ag_bank, peer_row, width);
+                    add_copy(r, dst, src, bytes, sig, wa, wb);
+                    break;
+                }
+                case Q4PipeOp::Block:
+                    wait_ab();
+                    block(half_base, bf16_row(e.d_mixed_, half_base, H), bf16_row(e.d_blk_out_, half_base, H));
+                    e.l0_.ccs_barrier_signal(sig);
+                    break;
+                case Q4PipeOp::SendRS: {
+                    void* dst = p2p ? bf16_row(rp[(size_t)p].e->d_tp_recv_, peer_row, H)
+                                    : bf16_row(e.h_tp_ag_, peer_row, H);
+                    const void* src = bf16_row_const(e.d_blk_out_, peer_row, H);
+                    add_copy(r, dst, src, (size_t)rows * (size_t)H * sizeof(uint16_t), sig, wa, wb);
+                    break;
+                }
+                case Q4PipeOp::PullRS: {
+                    void* dst = bf16_row(e.d_tp_recv_, own_row, H);
+                    const void* src = bf16_row_const(e.h_tp_ag_, own_row, H);
+                    add_copy(r, dst, src, (size_t)rows * (size_t)H * sizeof(uint16_t), sig, wa, wb);
+                    break;
+                }
+                case Q4PipeOp::Wait:
+                    wait_ab();
+                    break;
+                }
+            });
+        return i;
+    }
+
     void validate() const {
         if (rp[0].hc_calls != rp[1].hc_calls || rp[0].copies.size() != rp[1].copies.size()) {
             throw std::runtime_error("Fail-closed: TP overlap rank dependency plans differ");
@@ -6790,14 +6900,14 @@ struct Q4TPOverlap {
 
     void reset_events() {
         for (int r = 0; r < 2; ++r) {
-            const int n = rp[(size_t)r].hc_calls * 11;
+            const int n = rp[(size_t)r].hc_calls * (full ? q4_pipe_events : 11);
             for (int i = 0; i < n; ++i) rp[(size_t)r].e->l0_.event_host_reset(rp[(size_t)r].e->l0_.copy_events_[(size_t)i]);
         }
     }
 
     void signal_events_host() noexcept {
         for (int r = 0; r < 2; ++r) {
-            const int n = rp[(size_t)r].hc_calls * 11;
+            const int n = rp[(size_t)r].hc_calls * (full ? q4_pipe_events : 11);
             const int bound = std::min(n, (int)rp[(size_t)r].e->l0_.copy_events_.size());
             for (int i = 0; i < bound; ++i) (void)zeEventHostSignal(rp[(size_t)r].e->l0_.copy_events_[(size_t)i]);
         }
@@ -6889,50 +6999,23 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
         }
     };
 
-    auto run_layer = [&](const Q4LayerWeights& lw, int l, bool has_prev, bool next_will_flush, bool allow_dflash_tap) {
-        const bool sp_l = sp && l >= sp_start;
-        if (l == cfg_.ple_layer_idx) {
-            // Flush the previous layer's MLP combine. At layer 0 or the first layer of a pipeline stage the state is
-            // already flushed (embedding broadcast / hop payload), so only the PLE add runs.
-            if (has_prev) {
-                l0_.launch(k_hc_comb_only_, (uint32_t)((H + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
-                           d_hc_state_, d_blk_out_, d_hc_inj_, H);
-                has_prev = false;
-            }
+    auto run_ple = [&](const Q4LayerWeights& lw) {
+        launch_ple_linear(d_ple_in_, lw.ple_key_proj, d_ple_key_, M, cfg_.hc_dim(), cfg_.ple_embed_dim, exact_m1);
+        launch_ple_linear(d_ple_in_, lw.ple_val_proj, d_ple_val_, M, H, cfg_.ple_embed_dim, exact_m1);
+        l0_.launch(k_ple_gate_norm_, (uint32_t)(H == 2048 && M >= 128 ? 1 : 4), (uint32_t)M, 1, 256, 1, 1,
+                   d_ple_key_, d_ple_val_, d_hc_state_, lw.ple_norm_key, lw.ple_norm_query, lw.ple_norm_conv,
+                   d_ple_gv_, d_ple_gvn_, H, cfg_.rms_norm_eps);
+        int commit_only_0 = 0;
+        launch_ple_conv(d_ple_gv_, d_ple_gvn_, lw.ple_conv1d_w, lw.ple_conv_ring, d_hc_state_,
+                        d_positions_, M, cfg_.hc_dim(), commit_flag, commit_only_0);
+    };
 
-            // PLE Layer 1!
-            launch_ple_linear(d_ple_in_, lw.ple_key_proj, d_ple_key_, M, cfg_.hc_dim(), cfg_.ple_embed_dim, exact_m1);
-            launch_ple_linear(d_ple_in_, lw.ple_val_proj, d_ple_val_, M, H, cfg_.ple_embed_dim, exact_m1);
-            l0_.launch(k_ple_gate_norm_, (uint32_t)(H == 2048 && M >= 128 ? 1 : 4), (uint32_t)M, 1, 256, 1, 1,
-                       d_ple_key_, d_ple_val_, d_hc_state_, lw.ple_norm_key, lw.ple_norm_query, lw.ple_norm_conv,
-                       d_ple_gv_, d_ple_gvn_, H, cfg_.rms_norm_eps);
-            int commit_only_0 = 0;
-            launch_ple_conv(d_ple_gv_, d_ple_gvn_, lw.ple_conv1d_w, lw.ple_conv_ring, d_hc_state_,
-                            d_positions_, M, cfg_.hc_dim(), commit_flag, commit_only_0);
-        }
-
-        if (l == cfg_.ple_layer_idx) prof_mark(t_ple_ms, tp);
-        // Attention HC (fuses previous layer MLP combine when l != 0 and l != ple_layer_idx).
-        // attn_xr: d_mixed_ already FWHT-rotated for the block's first XeBit4 linear (XE_HC_FAST), or nullptr.
-        void* attn_xr = nullptr;
-        if (sp_l) sp_hc(lw.attn_hc, has_prev);
-        else {
-            void* rs = attn_hc_rot_signs(lw, M);
-            attn_xr = launch_hc(lw.attn_hc, d_hc_state_, d_blk_out_, d_hc_inj_, has_prev, d_mixed_, d_hc_inj_, M,
-                                pending_ar && has_prev, rs ? d_dense_x_rot_ : nullptr, rs, exact_m1);
-        }
-        pending_ar = false;
-        if (allow_dflash_tap && !dflash_tap_slot_.empty() && dflash_tap_slot_[l] >= 0) {
-            // DFlash-2 feature tap: full HC-mixed attention input rows of layer l (= target layer l-1, feat_tap=1).
-            l0_.d2d(static_cast<uint16_t*>(dflash_taps_) + (size_t)dflash_tap_slot_[l] * max_batch_ * H,
-                    d_mixed_, (size_t)M * H * 2);
-        }
-
-        prof_mark(t_hc_ms, tp);
+    auto run_attention = [&](const Q4LayerWeights& lw, int M, void* mixed, void* out, void* attn_xr, int row0) {
+        auto* positions = static_cast<int*>(d_positions_) + row0;
         if (lw.is_linear) {
             int Hk = gdn_hk_local_, Hv = gdn_hv_local_, ab_stride = 2 * Hv;
             int c_qkv = 2 * Hk * cfg_.gdn_k_head_dim + Hv * cfg_.gdn_v_head_dim, in_stride = c_qkv + Hv * cfg_.gdn_v_head_dim, z_off = c_qkv;
-            launch_linear(lw.in_proj_qkvz, d_mixed_, d_qkvz_, M, attn_xr, exact_m1);
+            launch_linear(lw.in_proj_qkvz, mixed, d_qkvz_, M, attn_xr, exact_m1);
             static const bool disable_gdn_fused_m1 = (std::getenv("XE_NO_GDN_FUSED_M1") != nullptr);
             static const bool disable_bf16_fast_gdn = (std::getenv("XE_NO_BF16_FAST") != nullptr);
             if (M == 1 && !save_flag && !disable_gdn_fused_m1 && !disable_bf16_fast_gdn &&
@@ -6943,13 +7026,11 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
                 void* gsigns = g_use_had ? (lw.gdn_out_proj.signs ? lw.gdn_out_proj.signs : signs_by_k_.at(lw.gdn_out_proj.K)) : nullptr;
                 void* gy_dst = g_use_had ? d_dense_x_rot_ : d_gdn_y_;
                 l0_.launch(k_gdn_core_m1_, (uint32_t)Hv, 1u, 1u, 512u, 1u, 1u,
-                           d_mixed_, lw.in_proj_ab_w, d_qkvz_, lw.conv1d_w, lw.conv_ring,
+                           mixed, lw.in_proj_ab_w, d_qkvz_, lw.conv1d_w, lw.conv_ring,
                            lw.A_log, lw.dt_bias, lw.S_state, lw.gdn_norm_w, gsigns, gy_dst,
-                           d_positions_, H, Hk, Hv, commit_flag, cfg_.rms_norm_eps);
-                if (g_use_had) launch_linear(lw.gdn_out_proj, d_gdn_y_, d_blk_out_, 1, d_dense_x_rot_);
-                else           launch_linear(lw.gdn_out_proj, d_gdn_y_, d_blk_out_, 1);
-                if (fuse_ar) pending_ar = true; else if (!sp_l) enqueue_tp_allreduce(d_blk_out_, M);
-                prof_mark(t_gdn_ms, tp);
+                           positions, H, Hk, Hv, commit_flag, cfg_.rms_norm_eps);
+                if (g_use_had) launch_linear(lw.gdn_out_proj, d_gdn_y_, out, 1, d_dense_x_rot_);
+                else           launch_linear(lw.gdn_out_proj, d_gdn_y_, out, 1);
             } else if (use_gdn_fast_m8_ && M >= 1 && M <= 8 && !disable_gdn_fused_m1 && !disable_bf16_fast_gdn &&
                        k_gdn_core_m8_ != nullptr && (H & 127) == 0 && H >= 2048 && ab_stride <= 128 &&
                        env_switch("XE_GDN_FUSED_M8", false)) {
@@ -6959,43 +7040,41 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
                 void* gsigns = g_use_had ? (lw.gdn_out_proj.signs ? lw.gdn_out_proj.signs : signs_by_k_.at(lw.gdn_out_proj.K)) : nullptr;
                 void* gy_dst = g_use_had ? d_dense_x_rot_ : d_gdn_y_;
                 l0_.launch(k_gdn_core_m8_, (uint32_t)Hv, 1u, 1u, 512u, 1u, 1u,
-                           d_mixed_, lw.in_proj_ab_w, d_qkvz_, lw.conv1d_w, lw.conv_ring,
+                           mixed, lw.in_proj_ab_w, d_qkvz_, lw.conv1d_w, lw.conv_ring,
                            lw.A_log, lw.dt_bias, lw.S_state, lw.gdn_norm_w, gsigns, gy_dst,
                            save_flag ? lw.raw_qkv_save : d_dummy_,
                            save_flag ? lw.ab_save : d_dummy_,
-                           d_positions_, M, H, Hk, Hv, in_stride, ab_stride, commit_flag, save_flag, cfg_.rms_norm_eps);
-                if (g_use_had) launch_linear(lw.gdn_out_proj, d_gdn_y_, d_blk_out_, M, d_dense_x_rot_);
-                else           launch_linear(lw.gdn_out_proj, d_gdn_y_, d_blk_out_, M);
-                if (fuse_ar) pending_ar = true; else if (!sp_l) enqueue_tp_allreduce(d_blk_out_, M);
-                prof_mark(t_gdn_ms, tp);
+                           positions, M, H, Hk, Hv, in_stride, ab_stride, commit_flag, save_flag, cfg_.rms_norm_eps);
+                if (g_use_had) launch_linear(lw.gdn_out_proj, d_gdn_y_, out, M, d_dense_x_rot_);
+                else           launch_linear(lw.gdn_out_proj, d_gdn_y_, out, M);
             } else {
-            launch_bf16_linear(d_mixed_, lw.in_proj_ab_w, d_ab_, M, ab_stride, H);
+            launch_bf16_linear(mixed, lw.in_proj_ab_w, d_ab_, M, ab_stride, H);
             if (M >= 64 && M > max_decode_batch_ && !save_flag && commit_flag &&
                 std::getenv("XE_NO_WY_GDN") == nullptr && std::getenv("XE_NO_GDN_L2_PIPE") == nullptr) {
-                launch_gdn_wy_l2_pipe(lw, M, Hk, Hv, c_qkv, in_stride, z_off, ab_stride, commit_flag, d_blk_out_);
+                launch_gdn_wy_l2_pipe(lw, M, Hk, Hv, c_qkv, in_stride, z_off, ab_stride, commit_flag, out, row0);
             } else {
                 bool conv_fused_ab = false;
                 if (M > max_decode_batch_ && !save_flag) {
                     int no_commit = 0;
                     l0_.launch(k_gdn_conv_pre_, (uint32_t)((c_qkv + 2047) / 2048), (uint32_t)((M + 15) / 16), 1, 256, 1, 1,
-                               d_qkvz_, lw.conv1d_w, lw.conv_ring, d_qkv_conv_, d_positions_,
+                               d_qkvz_, lw.conv1d_w, lw.conv_ring, d_qkv_conv_, positions,
                                M, c_qkv, in_stride, no_commit);
                     if (commit_flag) {
                         l0_.launch(k_gdn_conv_commit_, (uint32_t)((c_qkv + 255) / 256), 3u, 1, 256, 1, 1,
-                                   d_qkvz_, lw.conv_ring, d_positions_, M, c_qkv, in_stride);
+                                   d_qkvz_, lw.conv_ring, positions, M, c_qkv, in_stride);
                     }
                 } else if (use_gdn_fast_m8_ && M >= 2 && (M <= 12 || !commit_flag)) {
                     l0_.launch(k_gdn_conv_m8_, (uint32_t)((c_qkv + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
                                d_qkvz_, lw.conv1d_w, lw.conv_ring, d_qkv_conv_,
                                save_flag ? lw.raw_qkv_save : d_dummy_,
                                d_ab_, save_flag ? lw.ab_save : d_dummy_,
-                               d_positions_, M, c_qkv, in_stride, ab_stride, commit_flag, save_flag);
+                               positions, M, c_qkv, in_stride, ab_stride, commit_flag, save_flag);
                     conv_fused_ab = true;
                 } else {
                     l0_.launch(k_gdn_conv_, (uint32_t)((c_qkv + 255) / 256), 1, 1, 256, 1, 1,
                                d_qkvz_, lw.conv1d_w, lw.conv_ring, d_qkv_conv_,
                                save_flag ? lw.raw_qkv_save : d_dummy_,
-                               d_dummy_, d_positions_, M, c_qkv, in_stride, 0, 0, commit_flag, save_flag);
+                               d_dummy_, positions, M, c_qkv, in_stride, 0, 0, commit_flag, save_flag);
                 }
                 if (save_flag && !conv_fused_ab) {
                     l0_.d2d(lw.ab_save, d_ab_, (size_t)M * ab_stride * 2);
@@ -7024,16 +7103,58 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
                                d_qkv_conv_, d_ab_, lw.A_log, lw.dt_bias, lw.S_state, d_gdn_o_,
                                M, Hk, Hv, ab_stride, commit_flag, write_out);
                 }
-                launch_gdn_output(lw, M, z_off, in_stride, Hv, true, nullptr, exact_m1);
+                launch_gdn_output(lw, M, z_off, in_stride, Hv, true, out, exact_m1);
             }
-            if (fuse_ar) pending_ar = true; else if (!sp_l) enqueue_tp_allreduce(d_blk_out_, M);
-            prof_mark(t_gdn_ms, tp);
             }
         } else {
-            launch_qsa(lw, d_mixed_, d_blk_out_, M, bucket, attn_xr, step_qsa_shape(M, bucket, replayable), exact_m1);
-            if (fuse_ar) pending_ar = true; else if (!sp_l) enqueue_tp_allreduce(d_blk_out_, M);
-            prof_mark(t_qsa_ms, tp);
+            const int end = M > max_decode_batch_ ? pos_stage[row0 + M - 1] : -1;
+            const bool depth_mode = (row0 || (tp_overlap_ && tp_overlap_->full)) && end >= 0;
+            const int bkt = depth_mode ? depth_bucket(end) : bucket;
+            const int max_g = (max_seq_ + cfg_.indexer_compress_ratio - 1) / cfg_.indexer_compress_ratio;
+            const Q4QsaChunkShape chunk = depth_mode
+                ? q4_qsa_chunk_shape(M, max_decode_batch_, end, max_g)
+                : step_qsa_shape(M, bucket, replayable);
+            launch_qsa(lw, mixed, out, M, bkt, attn_xr, chunk, exact_m1, row0);
         }
+    };
+
+    auto run_layer = [&](const Q4LayerWeights& lw, int l, bool has_prev, bool next_will_flush, bool allow_dflash_tap) {
+        const bool sp_l = sp && l >= sp_start;
+        if (l == cfg_.ple_layer_idx) {
+            // Flush the previous layer's MLP combine. At layer 0 or the first layer of a pipeline stage the state is
+            // already flushed (embedding broadcast / hop payload), so only the PLE add runs.
+            if (has_prev) {
+                l0_.launch(k_hc_comb_only_, (uint32_t)((H + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
+                           d_hc_state_, d_blk_out_, d_hc_inj_, H);
+                has_prev = false;
+            }
+
+            // PLE Layer 1!
+            run_ple(lw);
+        }
+
+        if (l == cfg_.ple_layer_idx) prof_mark(t_ple_ms, tp);
+        // Attention HC (fuses previous layer MLP combine when l != 0 and l != ple_layer_idx).
+        // attn_xr: d_mixed_ already FWHT-rotated for the block's first XeBit4 linear (XE_HC_FAST), or nullptr.
+        void* attn_xr = nullptr;
+        if (sp_l) sp_hc(lw.attn_hc, has_prev);
+        else {
+            void* rs = attn_hc_rot_signs(lw, M);
+            attn_xr = launch_hc(lw.attn_hc, d_hc_state_, d_blk_out_, d_hc_inj_, has_prev, d_mixed_, d_hc_inj_, M,
+                                pending_ar && has_prev, rs ? d_dense_x_rot_ : nullptr, rs);
+        }
+        pending_ar = false;
+        if (allow_dflash_tap && !dflash_tap_slot_.empty() && dflash_tap_slot_[l] >= 0) {
+            // DFlash-2 feature tap: full HC-mixed attention input rows of layer l (= target layer l-1, feat_tap=1).
+            l0_.d2d(static_cast<uint16_t*>(dflash_taps_) + (size_t)dflash_tap_slot_[l] * max_batch_ * H,
+                    d_mixed_, (size_t)M * H * 2);
+        }
+
+        prof_mark(t_hc_ms, tp);
+        run_attention(lw, M, d_mixed_, d_blk_out_, attn_xr, 0);
+        if (fuse_ar) pending_ar = true; else if (!sp_l) enqueue_tp_allreduce(d_blk_out_, M);
+        if (lw.is_linear) prof_mark(t_gdn_ms, tp);
+        else              prof_mark(t_qsa_ms, tp);
 
         // MLP HC (fuses attention residual combine!) + MoE. mlp_xr: d_mixed_ rotated for the MoE (XE_HC_FAST).
         void* mlp_xr = nullptr;
@@ -7053,7 +7174,32 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
         prof_mark(t_moe_ms, tp);
     };
 
-    if (!loop_.enabled) {
+    const bool full = tp_overlap_ && tp_overlap_->full;
+    if (full) {
+        int prev = -1;
+        auto flush_full = [&]() {
+            tp_overlap_->phase(*this, nullptr, prev, [](int, void*, void*) {});
+            prev = -1;
+        };
+        for (int l = layer_begin_; l < layer_end_; ++l) {
+            const auto& lw = layers_[(size_t)l];
+            if (l == cfg_.ple_layer_idx) {
+                if (prev >= 0) flush_full();
+                run_ple(lw);
+            }
+            prev = tp_overlap_->phase(*this, &lw.attn_hc, prev, [&](int off, void* x, void* y) {
+                if (!dflash_tap_slot_.empty() && dflash_tap_slot_[(size_t)l] >= 0) {
+                    l0_.d2d(static_cast<uint16_t*>(dflash_taps_) + ((size_t)dflash_tap_slot_[(size_t)l] * max_batch_ + off) * H,
+                            x, (size_t)(M / 2) * H * 2);
+                }
+                run_attention(lw, M / 2, x, y, nullptr, off);
+            });
+            prev = tp_overlap_->phase(*this, &lw.mlp_hc, prev, [&](int, void* x, void* y) {
+                launch_moe(lw, x, y, M / 2, false);
+            });
+        }
+        flush_full();
+    } else if (!loop_.enabled) {
         for (int l = layer_begin_; l < layer_end_; ++l) {
             bool next_flush = (l + 1 == layer_end_) || (l + 1 == cfg_.ple_layer_idx);
             run_layer(layers_[l], l, l > layer_begin_, next_flush, true);
@@ -7114,14 +7260,17 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
     }
 
     // Final layer MLP combine -> save pre-mixer residual for MTP if needed!
-    if (sp) {
-        tp_reduce_scatter_rows(d_blk_out_, M);
-        l0_.launch(k_hc_comb_only_, (uint32_t)((H + 255) / 256), (uint32_t)sp_rows, 1, 256, 1, 1,
-                   row_bf16(d_hc_state_, 4 * H), row_bf16(d_blk_out_, H), row_f32(d_hc_inj_, 4), H);
-        tp_all_gather_rows(d_hc_state_, d_tp_peer_state_, M, 4 * H);
-    } else {
-        l0_.launch(k_hc_comb_only_, (uint32_t)((H + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
-                   d_hc_state_, d_blk_out_, d_hc_inj_, H);
+    // The full-overlap tail flush has already combined and all-gathered these rows.
+    if (!full) {
+        if (sp) {
+            tp_reduce_scatter_rows(d_blk_out_, M);
+            l0_.launch(k_hc_comb_only_, (uint32_t)((H + 255) / 256), (uint32_t)sp_rows, 1, 256, 1, 1,
+                       row_bf16(d_hc_state_, 4 * H), row_bf16(d_blk_out_, H), row_f32(d_hc_inj_, 4), H);
+            tp_all_gather_rows(d_hc_state_, d_tp_peer_state_, M, 4 * H);
+        } else {
+            l0_.launch(k_hc_comb_only_, (uint32_t)((H + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
+                       d_hc_state_, d_blk_out_, d_hc_inj_, H);
+        }
     }
 
     if (cfg_.has_mtp && tp_rank_ == 0) {
@@ -7136,9 +7285,13 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
     // A non-final pipeline stage ends here: d_hc_state_ [M, hc_dim] BF16, flushed, is the hop payload.
     if (!compute_lm_head || !pp_back()) {
         if (profile_enabled_) {
-            double tot = t_ple_ms + t_hc_ms + t_gdn_ms + t_qsa_ms + t_moe_ms;
-            std::fprintf(stderr, "[PROFILE M=%d b=%d NO-LMH] tot=%.2fms | PLE=%.2f HC=%.2f GDN=%.2f QSA=%.2f MoE=%.2f\n",
-                         M, bucket, tot, t_ple_ms, t_hc_ms, t_gdn_ms, t_qsa_ms, t_moe_ms);
+            if (full) {
+                std::fprintf(stderr, "[PROFILE M=%d b=%d NO-LMH] full-overlap layer phases are event-interleaved and not separately timed\n", M, bucket);
+            } else {
+                double tot = t_ple_ms + t_hc_ms + t_gdn_ms + t_qsa_ms + t_moe_ms;
+                std::fprintf(stderr, "[PROFILE M=%d b=%d NO-LMH] tot=%.2fms | PLE=%.2f HC=%.2f GDN=%.2f QSA=%.2f MoE=%.2f\n",
+                             M, bucket, tot, t_ple_ms, t_hc_ms, t_gdn_ms, t_qsa_ms, t_moe_ms);
+            }
         }
         return;
     }
@@ -7154,11 +7307,15 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
     // Target lm_head (per-row INT8 by default; exact BF16 with --bf16-head / XE_BF16_LMH=1)
     enqueue_lm_head(d_mixed_, lm_M, /*use_shadow_draft=*/false, compute_topk);
     l0_.d2h(h_out_tok_, d_out_tok_, (size_t)lm_M * sizeof(int));
-    prof_mark(t_lmh_ms, tp);
+    if (!full) prof_mark(t_lmh_ms, tp);
     if (profile_enabled_) {
-        double tot = t_ple_ms + t_hc_ms + t_gdn_ms + t_qsa_ms + t_moe_ms + t_lmh_ms;
-        std::fprintf(stderr, "[PROFILE M=%d b=%d] tot=%.2fms | PLE=%.2f HC=%.2f GDN=%.2f QSA=%.2f MoE=%.2f LMH=%.2f\n",
-                     M, bucket, tot, t_ple_ms, t_hc_ms, t_gdn_ms, t_qsa_ms, t_moe_ms, t_lmh_ms);
+        if (full) {
+            std::fprintf(stderr, "[PROFILE M=%d b=%d] full-overlap layer phases are event-interleaved and not separately timed\n", M, bucket);
+        } else {
+            double tot = t_ple_ms + t_hc_ms + t_gdn_ms + t_qsa_ms + t_moe_ms + t_lmh_ms;
+            std::fprintf(stderr, "[PROFILE M=%d b=%d] tot=%.2fms | PLE=%.2f HC=%.2f GDN=%.2f QSA=%.2f MoE=%.2f LMH=%.2f\n",
+                         M, bucket, tot, t_ple_ms, t_hc_ms, t_gdn_ms, t_qsa_ms, t_moe_ms, t_lmh_ms);
+        }
     }
 }
 
@@ -7938,138 +8095,152 @@ Qwen4TPGroup::Qwen4TPGroup(const std::vector<int>& device_indices,
                            int max_decode_batch)
     : tp_size_((int)device_indices.size()), max_seq_(max_seq), max_decode_batch_(std::clamp(max_decode_batch, 8, 32)) {
     if (tp_size_ < 1) throw std::runtime_error("Qwen4TPGroup requires >= 1 device");
-    l0s_.resize(tp_size_);
-    for (int r = 0; r < tp_size_; ++r) {
-        ze_context_handle_t shared_ctx = (r == 0) ? nullptr : l0s_[0]->context_;
-        l0s_[r] = std::make_unique<L0Runtime>(device_indices[r], shared_ctx);
-        if (force_spirv) l0s_[r]->force_spirv_ = true;
-    }
     try {
-    peer_p2p_ = true;
-    for (int i = 0; i < tp_size_; ++i) {
-        for (int j = 0; j < tp_size_; ++j) {
-            if (i != j && !L0Runtime::can_access_peer(*l0s_[i], *l0s_[j])) {
-                peer_p2p_ = false;
-            }
-        }
-    }
-    if (const char* np = std::getenv("XE_TP_NO_P2P")) {
-        if (np[0] != '\0' && std::strcmp(np, "0") != 0) peer_p2p_ = false;
-    }
-    std::fprintf(stderr, "[Qwen4-TP%d] Shared L0 context initialized across %d GPUs (path=%s)\n",
-                 tp_size_, tp_size_,
-                 peer_p2p_ ? "direct P2P VRAM" : "GPU-direct Host USM WC (zero CPU sync, non-P2P)");
-
-    SafetensorsStore shared_st;
-    shared_st.open_dir(model_dir);
-
-    ranks_.resize(tp_size_);
-    std::vector<std::thread> loaders;
-    std::exception_ptr load_err = nullptr;
-    std::mutex err_mu;
-    for (int r = 0; r < tp_size_; ++r) {
-        loaders.emplace_back([&, r]() {
-            try {
-                ranks_[r] = std::make_unique<Qwen4Engine>(
-                    *l0s_[r], kernel_dir, model_dir, ngram_path, max_seq, max_batch, r, tp_size_, &shared_st,
-                    xe2::MoeCacheOptions{}, kv_quant, 0, -1, kv_unified, kv_pool_bytes, max_decode_batch_);
-            } catch (...) {
-                std::lock_guard<std::mutex> lk(err_mu);
-                if (!load_err) load_err = std::current_exception();
-            }
-        });
-    }
-    for (auto& th : loaders) th.join();
-    if (load_err) std::rethrow_exception(load_err);
-
-    if (tp_size_ > 1) {
-        Qwen4Engine& root = *ranks_[0];
-        if (!root.h_emb_stage_ || !root.h_ple_stage_ || !root.h_pos_stage_ || !root.h_mrope_stage_) {
-            throw std::runtime_error("Fail-closed: TP rank 0 host staging was not allocated");
-        }
-        for (int r = 1; r < tp_size_; ++r) {
-            Qwen4Engine& peer = *ranks_[r];
-            peer.h_emb_stage_ = root.h_emb_stage_;
-            peer.h_ple_stage_ = root.h_ple_stage_;
-            peer.h_pos_stage_ = root.h_pos_stage_;
-            peer.h_mrope_stage_ = root.h_mrope_stage_;
-            peer.h_emb_prefetch_ = root.h_emb_prefetch_;
-            peer.h_ple_prefetch_ = root.h_ple_prefetch_;
-            peer.h_pos_prefetch_ = root.h_pos_prefetch_;
-        }
-    }
-
-    cfg_ = ranks_[0]->cfg_;
-    max_decode_batch_ = ranks_[0]->max_decode_batch_;
-    if (tp_size_ > 1) {
-        if (peer_p2p_) {
-            std::vector<void*> rbufs(tp_size_), fbufs(tp_size_), mbufs(tp_size_), sbufs(tp_size_);
-            for (int r = 0; r < tp_size_; ++r) {
-                rbufs[r] = ranks_[r]->d_tp_recv_;
-                fbufs[r] = ranks_[r]->d_tp_flags_;
-                mbufs[r] = ranks_[r]->d_mixed_;
-                sbufs[r] = ranks_[r]->d_hc_state_;
-            }
-            for (int r = 0; r < tp_size_; ++r) {
-                ranks_[r]->setup_tp_peers(rbufs, fbufs, mbufs, sbufs, true);
-            }
-        } else {
-            const int slot_stride = ranks_[0]->tp_slot_stride_;
-            tp_ag_stride_ = ranks_[0]->max_batch_ * cfg_.hc_dim();
-            const size_t recv_bytes = (size_t)2 * (size_t)tp_size_ * (size_t)slot_stride * 2u;
-            h_tp_flags_bytes_       = (size_t)tp_size_ * 64u * 32u * sizeof(uint32_t);
-            const size_t ag_bytes   = (size_t)2 * (size_t)tp_ag_stride_ * 2u;
-            h_tp_recv_  = l0s_[0]->alloc_host_wc(recv_bytes, 64);
-            h_tp_flags_ = l0s_[0]->alloc_host_wc(h_tp_flags_bytes_, 64);
-            h_tp_ag_    = l0s_[0]->alloc_host_wc(ag_bytes, 64);
-            std::memset(h_tp_flags_, 0, h_tp_flags_bytes_);
-            std::fprintf(stderr, "[Qwen4-TP%d] Allocated shared Host USM WC buffers: recv=%.1f MiB, ag=%.1f MiB, flags=%zu KiB\n",
-                         tp_size_, recv_bytes / 1048576.0, ag_bytes / 1048576.0, h_tp_flags_bytes_ / 1024u);
-            for (int r = 0; r < tp_size_; ++r) {
-                ranks_[r]->setup_tp_host(h_tp_recv_, h_tp_flags_, h_tp_ag_, tp_ag_stride_);
-            }
-        }
-    }
-    const bool want_overlap = env_switch("XE_TP_OVERLAP", false);
-    if (want_overlap) {
-        tp_overlap_serial_ = env_switch("XE_TP_NO_OVERLAP", false);
-        if (tp_size_ != 2 || ranks_[0]->max_batch_ < 4096) {
-            throw std::runtime_error("Fail-closed: XE_TP_OVERLAP=1 requires --tp 2 and --prefill-chunk >= 4096");
-        }
-        const uint32_t n_events = (uint32_t)(11 * 2 * cfg_.num_layers);
+        l0s_.resize(tp_size_);
         for (int r = 0; r < tp_size_; ++r) {
-            if (!ranks_[r]->l0_.init_copy_engine(n_events, true)) {
-                throw std::runtime_error("Fail-closed: XE_TP_OVERLAP=1 needs a dedicated cross-device copy engine and event pool on every rank");
-            }
-            ranks_[r]->k_tp_sum2_ = ranks_[r]->l0_.get_kernel(ranks_[r]->mod_q4_128_, "qwen4_tp_sum2_bf16");
+            ze_context_handle_t shared_ctx = (r == 0) ? nullptr : l0s_[0]->context_;
+            l0s_[r] = std::make_unique<L0Runtime>(device_indices[r], shared_ctx);
+            if (force_spirv) l0s_[r]->force_spirv_ = true;
         }
-        tp_overlap_enabled_ = true;
-        std::fprintf(stderr, "[Qwen4-TP2] experimental HC microbatch RS/AG %s BCS plan enabled (%u cross-device events/rank)\n",
-                     tp_overlap_serial_ ? "serialized" : "overlapped", n_events);
-    }
-    h_merged_topk_val_.resize((size_t)ranks_[0]->max_decode_batch_ * 64);
-    h_merged_topk_idx_.resize((size_t)ranks_[0]->max_decode_batch_ * 64);
-    } catch (...) {
-        ranks_.clear();
-        if (!l0s_.empty() && l0s_[0]) {
-            auto free_host_usm = [&](void*& p) {
-                if (!p) return;
-                try {
-                    l0s_[0]->free_host(p);
-                } catch (...) {
+        peer_p2p_ = true;
+        for (int i = 0; i < tp_size_; ++i) {
+            for (int j = 0; j < tp_size_; ++j) {
+                if (i != j && !L0Runtime::can_access_peer(*l0s_[i], *l0s_[j])) {
+                    peer_p2p_ = false;
                 }
-                p = nullptr;
-            };
-            free_host_usm(h_tp_recv_);
-            free_host_usm(h_tp_flags_);
-            free_host_usm(h_tp_ag_);
+            }
         }
-        for (int r = (int)l0s_.size() - 1; r >= 0; --r) l0s_[(size_t)r].reset();
+        if (const char* np = std::getenv("XE_TP_NO_P2P")) {
+            if (np[0] != '\0' && std::strcmp(np, "0") != 0) peer_p2p_ = false;
+        }
+        std::fprintf(stderr, "[Qwen4-TP%d] Shared L0 context initialized across %d GPUs (path=%s)\n",
+                     tp_size_, tp_size_,
+                     peer_p2p_ ? "direct P2P VRAM" : "GPU-direct Host USM WC (zero CPU sync, non-P2P)");
+
+        SafetensorsStore shared_st;
+        shared_st.open_dir(model_dir);
+
+        ranks_.resize(tp_size_);
+        std::exception_ptr load_err = nullptr;
+        std::mutex err_mu;
+        std::vector<std::jthread> loaders;
+        for (int r = 0; r < tp_size_; ++r) {
+            loaders.emplace_back([&, r]() {
+                try {
+                    ranks_[r] = std::make_unique<Qwen4Engine>(
+                        *l0s_[r], kernel_dir, model_dir, ngram_path, max_seq, max_batch, r, tp_size_, &shared_st,
+                        xe2::MoeCacheOptions{}, kv_quant, 0, -1, kv_unified, kv_pool_bytes, max_decode_batch_);
+                } catch (...) {
+                    std::lock_guard<std::mutex> lk(err_mu);
+                    if (!load_err) load_err = std::current_exception();
+                }
+            });
+        }
+        for (auto& th : loaders) th.join();
+        if (load_err) std::rethrow_exception(load_err);
+
+        if (tp_size_ > 1) {
+            Qwen4Engine& root = *ranks_[0];
+            if (!root.h_emb_stage_ || !root.h_ple_stage_ || !root.h_pos_stage_ || !root.h_mrope_stage_) {
+                throw std::runtime_error("Fail-closed: TP rank 0 host staging was not allocated");
+            }
+            for (int r = 1; r < tp_size_; ++r) {
+                Qwen4Engine& peer = *ranks_[r];
+                peer.h_emb_stage_ = root.h_emb_stage_;
+                peer.h_ple_stage_ = root.h_ple_stage_;
+                peer.h_pos_stage_ = root.h_pos_stage_;
+                peer.h_mrope_stage_ = root.h_mrope_stage_;
+                peer.h_emb_prefetch_ = root.h_emb_prefetch_;
+                peer.h_ple_prefetch_ = root.h_ple_prefetch_;
+                peer.h_pos_prefetch_ = root.h_pos_prefetch_;
+            }
+        }
+
+        cfg_ = ranks_[0]->cfg_;
+        max_decode_batch_ = ranks_[0]->max_decode_batch_;
+        if (tp_size_ > 1) {
+            if (peer_p2p_) {
+                std::vector<void*> rbufs(tp_size_), fbufs(tp_size_), mbufs(tp_size_), sbufs(tp_size_);
+                for (int r = 0; r < tp_size_; ++r) {
+                    rbufs[r] = ranks_[r]->d_tp_recv_;
+                    fbufs[r] = ranks_[r]->d_tp_flags_;
+                    mbufs[r] = ranks_[r]->d_mixed_;
+                    sbufs[r] = ranks_[r]->d_hc_state_;
+                }
+                for (int r = 0; r < tp_size_; ++r) {
+                    ranks_[r]->setup_tp_peers(rbufs, fbufs, mbufs, sbufs, true);
+                }
+            } else {
+                const int slot_stride = ranks_[0]->tp_slot_stride_;
+                tp_ag_stride_ = ranks_[0]->max_batch_ * cfg_.hc_dim();
+                const size_t recv_bytes = (size_t)2 * (size_t)tp_size_ * (size_t)slot_stride * 2u;
+                h_tp_flags_bytes_       = (size_t)tp_size_ * 64u * 32u * sizeof(uint32_t);
+                const size_t ag_bytes   = (size_t)2 * (size_t)tp_ag_stride_ * 2u;
+                h_tp_recv_  = l0s_[0]->alloc_host_wc(recv_bytes, 64);
+                h_tp_flags_ = l0s_[0]->alloc_host_wc(h_tp_flags_bytes_, 64);
+                h_tp_ag_    = l0s_[0]->alloc_host_wc(ag_bytes, 64);
+                std::memset(h_tp_flags_, 0, h_tp_flags_bytes_);
+                std::fprintf(stderr, "[Qwen4-TP%d] Allocated shared Host USM WC buffers: recv=%.1f MiB, ag=%.1f MiB, flags=%zu KiB\n",
+                             tp_size_, recv_bytes / 1048576.0, ag_bytes / 1048576.0, h_tp_flags_bytes_ / 1024u);
+                for (int r = 0; r < tp_size_; ++r) {
+                    ranks_[r]->setup_tp_host(h_tp_recv_, h_tp_flags_, h_tp_ag_, tp_ag_stride_);
+                }
+            }
+        }
+        const bool want_overlap = env_switch("XE_TP_OVERLAP", false);
+        const bool want_full_overlap = env_switch("XE_TP_FULL_OVERLAP", false);
+        if (want_full_overlap && !want_overlap) {
+            throw std::runtime_error("Fail-closed: XE_TP_FULL_OVERLAP=1 requires XE_TP_OVERLAP=1");
+        }
+        if (want_overlap) {
+            tp_overlap_serial_ = env_switch("XE_TP_NO_OVERLAP", false);
+            if (tp_size_ != 2 || ranks_[0]->max_batch_ < 4096) {
+                throw std::runtime_error("Fail-closed: XE_TP_OVERLAP=1 requires --tp 2 and --prefill-chunk >= 4096");
+            }
+            if (want_full_overlap) {
+                for (int r = 0; r < tp_size_; ++r) {
+                    for (int l = 0; l < cfg_.num_layers; ++l) {
+                        const auto& lw = ranks_[r]->layers_[(size_t)l];
+                        if (!q4tp_overlap_hc_eligible(*ranks_[r], lw.attn_hc) ||
+                            !q4tp_overlap_hc_eligible(*ranks_[r], lw.mlp_hc)) {
+                            throw std::runtime_error("Fail-closed: XE_TP_FULL_OVERLAP=1 requires W8A16 row-INT8 attention and MLP Hyper-Connections on every layer");
+                        }
+                    }
+                }
+            }
+            const uint32_t n_events = want_full_overlap
+                ? (uint32_t)(q4_pipe_events * (2 * cfg_.num_layers + 2))
+                : (uint32_t)(11 * 2 * cfg_.num_layers);
+            for (int r = 0; r < tp_size_; ++r) {
+                if (!ranks_[r]->l0_.init_copy_engine(n_events, true)) {
+                    throw std::runtime_error("Fail-closed: XE_TP_OVERLAP=1 needs a dedicated cross-device copy engine and event pool on every rank");
+                }
+                ranks_[r]->k_tp_sum2_ = ranks_[r]->l0_.get_kernel(ranks_[r]->mod_q4_128_, "qwen4_tp_sum2_bf16");
+            }
+            tp_overlap_enabled_ = true;
+            tp_full_overlap_ = want_full_overlap;
+            if (want_full_overlap) {
+                std::fprintf(stderr,
+                             "[Qwen4-TP2] experimental full-layer %s BCS plan enabled (%u cross-device events/rank; full shapes M=4096..8192 step 1024, half=M/2, quarter=M/4)\n",
+                             tp_overlap_serial_ ? "serialized" : "overlapped", n_events);
+            } else {
+                std::fprintf(stderr, "[Qwen4-TP2] experimental HC microbatch RS/AG %s BCS plan enabled (%u cross-device events/rank)\n",
+                             tp_overlap_serial_ ? "serialized" : "overlapped", n_events);
+            }
+        }
+        h_merged_topk_val_.resize((size_t)ranks_[0]->max_decode_batch_ * 64);
+        h_merged_topk_idx_.resize((size_t)ranks_[0]->max_decode_batch_ * 64);
+    } catch (...) {
+        teardown();
         throw;
     }
 }
 
 Qwen4TPGroup::~Qwen4TPGroup() {
+    teardown();
+}
+
+void Qwen4TPGroup::teardown() noexcept {
     // Group teardown decision: confirm EVERY rank drained before destroying ANY peer-visible allocation or shared context.
     bool all_drained = true;
     for (auto& rk : ranks_) {
@@ -8306,11 +8477,14 @@ void Qwen4TPGroup::forward_batch(const int* tok_ids, const int* positions, int M
     auto t_ts0 = std::chrono::steady_clock::now();
     if (ranks_[0]->l0_.ts_enabled_) ranks_[0]->l0_.ts_begin();
     std::unique_ptr<Q4TPOverlap> overlap_plan;
-    const bool use_overlap = tp_overlap_enabled_ && tp_size_ == 2 &&
-                             M >= 4096 && (M % 4096) == 0 && !is_verify &&
-                             !ranks_[0]->loop_.enabled && std::getenv("XE_NO_TP_SP") == nullptr;
+    const bool overlap_base = tp_overlap_enabled_ && tp_size_ == 2 &&
+                              M >= 4096 && !is_verify &&
+                              !ranks_[0]->loop_.enabled && std::getenv("XE_NO_TP_SP") == nullptr;
+    const bool full_shape = M <= 8192 && (M % 1024) == 0 && !ranks_[0]->mrope_step_active_;
+    const bool use_full_overlap = overlap_base && tp_full_overlap_ && full_shape;
+    const bool use_overlap = overlap_base && (tp_full_overlap_ ? use_full_overlap : (M % 4096) == 0);
     if (use_overlap) {
-        overlap_plan = std::make_unique<Q4TPOverlap>(ranks_[0].get(), ranks_[1].get(), M, tp_overlap_serial_);
+        overlap_plan = std::make_unique<Q4TPOverlap>(ranks_[0].get(), ranks_[1].get(), M, tp_overlap_serial_, use_full_overlap);
         ranks_[0]->tp_overlap_ = overlap_plan.get();
         ranks_[1]->tp_overlap_ = overlap_plan.get();
     }
@@ -8352,6 +8526,11 @@ void Qwen4TPGroup::forward_batch(const int* tok_ids, const int* positions, int M
             overlap_plan->reset_events();
         }
         check_tp_errors();
+        if (overlap_plan && overlap_plan->full && !tp_full_reported_) {
+            std::fprintf(stderr, "[Qwen4-TP2] full-layer prefill executed: M=%d half=%d mode=%s\n",
+                         M, M / 2, tp_overlap_serial_ ? "serial" : "overlap");
+            tp_full_reported_ = true;
+        }
     } catch (...) {
         clear_overlap_ptrs();
         if (overlap_submitting) {

@@ -15,6 +15,7 @@
 #include "qwen4_pp_split.hpp"
 #include "qwen4_prefix_cache.hpp"
 #include "qwen4_step_graph.hpp"
+#include "qwen4_tp_pipeline.hpp"
 #include "qwen4_loop_adapter.hpp"
 #include "qwen4_vision.hpp"
 #include "safetensors.hpp"
@@ -265,7 +266,6 @@ struct Q4SlotState {
 };
 
 enum class Q4TPWork { Start, SendRS, PullRS, HC, SendAG, PullAG, Join };
-struct Q4TPEvent { int rank = -1, slot = -1; };
 
 inline constexpr int q4_tp_tile_row(int M, int r, int t) {
     return r * (M / 2) + t * (M / 4);
@@ -1305,9 +1305,9 @@ private:
         return std::max(s, 1);
     }
     void launch_gdn_wy(void* S_state, int M, int Hk, int Hv, int commit_flag);
-    void launch_gdn_wy_l2_pipe(const Q4LayerWeights& lw, int M, int Hk, int Hv, int c_qkv, int in_stride, int z_off, int ab_stride, int commit_flag, void* out_buf);
+    void launch_gdn_wy_l2_pipe(const Q4LayerWeights& lw, int M, int Hk, int Hv, int c_qkv, int in_stride, int z_off, int ab_stride, int commit_flag, void* out_buf, int row0 = 0);
     void launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M, int bucket, void* x_prerot = nullptr,
-                    const Q4QsaChunkShape& chunk = {}, bool exact_m1 = false);
+                    const Q4QsaChunkShape& chunk = {}, bool exact_m1 = false, int row0 = 0);
     // QSA shape of the staged step; `replayable` is the form recorded into a cached command list.
     Q4QsaChunkShape step_qsa_shape(int M, int bucket, bool replayable) const {
         const int max_g = (max_seq_ + cfg_.indexer_compress_ratio - 1) / cfg_.indexer_compress_ratio;
@@ -1348,6 +1348,8 @@ public:
     bool peer_p2p_ = false;
     bool tp_overlap_enabled_ = false;
     bool tp_overlap_serial_ = false;
+    bool tp_full_overlap_ = false;
+    bool tp_full_reported_ = false;
     void*  h_tp_recv_        = nullptr; // owned by l0s_[0] (shared L0 context)
     void*  h_tp_flags_       = nullptr;
     void*  h_tp_ag_          = nullptr;
@@ -1378,6 +1380,9 @@ public:
                  int max_decode_batch = 8);
 
     ~Qwen4TPGroup();
+private:
+    void teardown() noexcept;
+public:
     void set_use_graph_replay(bool v);
     void attach_loop_adapter(const std::string& kernel_dir, const std::string& loop_dir, int loop_depth);
     void warmup_graphs(int max_verify_m, bool include_topk);
