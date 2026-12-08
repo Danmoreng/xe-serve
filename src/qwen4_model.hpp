@@ -359,6 +359,7 @@ public:
     ze_kernel_handle_t k_hc_down_sk8_reduce_    = nullptr; // qwen4_hc_down_sk8_reduce (tiny M=2..8 reduce -> Y_lr)
     ze_kernel_handle_t k_hc_down_w8a16_pre_    = nullptr; // qwen4_hc_down_w8a16_pre (256-GRF, 0-spill)
     ze_kernel_handle_t k_hc_up_w8a16_pre_      = nullptr; // qwen4_hc_up_w8a16_pre (256-GRF, 0-spill)
+    ze_kernel_handle_t k_hc_up_w8a16_pre_v2_   = nullptr; // qwen4_hc_up_w8a16_pre_v2 (128-GRF, 16-SG parallel-stream, 0-spill)
     bool use_w8a16_hc_ = true;
     std::string kernel_dir_;
     bool i8_tiers_needed_ = false;    // a loaded tensor is a checkpoint INT8 tier

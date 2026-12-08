@@ -1399,6 +1399,7 @@ void Qwen4Engine::load_i8_tier_kernels() {
     k_hc_down_sk8_reduce_    = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_hc_down_sk8_reduce");
     k_hc_down_w8a16_pre_   = l0_.get_kernel(mod_i8_tiers_,    "qwen4_hc_down_w8a16_pre");
     k_hc_up_w8a16_pre_     = l0_.get_kernel(mod_i8_tiers_,    "qwen4_hc_up_w8a16_pre");
+    k_hc_up_w8a16_pre_v2_  = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_hc_up_w8a16_pre_v2");
     k_i8_g128_pre_ = l0_.get_kernel(mod_i8_tiers_,    "qwen4_i8_g128_prefill");
     k_i8_row_pre_      = l0_.get_kernel(mod_i8_tiers_,    "qwen4_i8_row_prefill");
     k_i8_row_w8a8_pre_ = l0_.get_kernel(mod_i8_tiers_,    "qwen4_i8_row_w8a8_prefill");
@@ -3287,9 +3288,16 @@ void* Qwen4Engine::launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_b
                            d_hc_norm_, hc.down_proj.q_pack, hc.down_proj.d_row,
                            d_hc_partial_inj_, d_hc_lr_, io_s,
                            ms, hc.down_proj.N, hc.down_proj.K, hi);
-                l0_.launch(k_hc_up_w8a16_pre_, (uint32_t)((H + 63) / 64), (uint32_t)((ms + 63) / 64), 1, 64, 1, 1,
-                           d_hc_lr_, hc.up_proj.q_pack, hc.up_proj.d_row,
-                           d_hc_norm_, mo_s, ms, H, cfg_.hc_lowrank);
+                static const bool no_hc_up_v2 = (std::getenv("XE_NO_HC_UP_V2") && std::atoi(std::getenv("XE_NO_HC_UP_V2")) != 0);
+                if (!no_hc_up_v2 && k_hc_up_w8a16_pre_v2_ != nullptr) {
+                    l0_.launch(k_hc_up_w8a16_pre_v2_, (uint32_t)((H + 63) / 64), (uint32_t)((ms + 31) / 32), 1, 256, 1, 1,
+                               d_hc_lr_, hc.up_proj.q_pack, hc.up_proj.d_row,
+                               d_hc_norm_, mo_s, ms, H, cfg_.hc_lowrank);
+                } else {
+                    l0_.launch(k_hc_up_w8a16_pre_, (uint32_t)((H + 63) / 64), (uint32_t)((ms + 63) / 64), 1, 64, 1, 1,
+                               d_hc_lr_, hc.up_proj.q_pack, hc.up_proj.d_row,
+                               d_hc_norm_, mo_s, ms, H, cfg_.hc_lowrank);
+                }
             }
             return nullptr;
         }
