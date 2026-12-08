@@ -2121,6 +2121,7 @@ void Qwen4Engine::clear_vision_context() {
 }
 
 void Qwen4Engine::reset_state() {
+    invalidate_prefill_prefetch();
     flush_async_prefix_entry();
     clear_vision_context();
     token_history_.clear();
@@ -2345,6 +2346,7 @@ std::shared_ptr<Q4PrefixEntry> Qwen4Engine::capture_prefix_entry(const std::vect
 }
 
 void Qwen4Engine::restore_prefix_entry(const Q4PrefixEntry& entry) {
+    invalidate_prefill_prefetch();
     if (entry.ranks.size() != 1) {
         throw std::runtime_error("restore_prefix_entry: rank count mismatch");
     }
@@ -2678,12 +2680,43 @@ void Qwen4Engine::flush_async_prefix_entry() {
     }
 }
 
+static uint64_t q4_hash_tokens(const int* tok_ids, int M) {
+    uint64_t h = 14695981039346656037ULL;
+    for (int i = 0; i < M; ++i) {
+        h ^= (uint64_t)(uint32_t)tok_ids[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+void Qwen4Engine::ensure_prefetch_stage() {
+    if (h_emb_prefetch_ != nullptr) return;
+    const size_t M = (size_t)max_batch_;
+    const size_t H = (size_t)cfg_.hidden_size;
+    const size_t ple_dim = (size_t)cfg_.ple_embed_dim;
+    h_emb_prefetch_ = static_cast<uint16_t*>(l0_.alloc_host(M * H * 2, 64));
+    h_ple_prefetch_ = static_cast<uint16_t*>(l0_.alloc_host(M * ple_dim * 2, 64));
+    h_pos_prefetch_ = static_cast<int*>(l0_.alloc_host(M * sizeof(int), 64));
+}
+
 void Qwen4Engine::gather_host_inputs(const int* tok_ids, int pos0, int M, bool commit_hist) {
     check_not_poisoned();
     l0_.wait_submission(stage_seq_); // a deferred commit graph still reads h_pos_stage_
+    const bool use_vis = vision_ctx_.active();
+    if (commit_hist && !use_vis && M > max_decode_batch_ && prefetch_ready_bank_ >= 0 &&
+        prefetch_pos0_ == pos0 && prefetch_M_ == M &&
+        prefetch_hash_ == q4_hash_tokens(tok_ids, M)) {
+        if ((int)token_history_.size() < pos0 + M) token_history_.resize((size_t)(pos0 + M), cfg_.eos_token_id);
+        std::memcpy(token_history_.data() + pos0, tok_ids, (size_t)M * sizeof(int));
+        mrope_step_active_ = false;
+        active_stage_bank_ = prefetch_ready_bank_;
+        prefetch_ready_bank_ = -1;
+        return;
+    }
+    active_stage_bank_ = 0;
+    prefetch_ready_bank_ = -1;
     // Ensure token_history_ holds [0 .. pos0 + M - 1]
     if ((int)token_history_.size() < pos0 + M) token_history_.resize((size_t)(pos0 + M), cfg_.eos_token_id);
-    const bool use_vis = vision_ctx_.active();
     mrope_step_active_ = use_vis;
     if (use_vis) mrope_pool_prev_ = vision_ctx_.rotary_position(pos0 & ~3);
     for (int m = 0; m < M; ++m) {
@@ -4343,6 +4376,7 @@ void Qwen4Engine::moe_cache_rollback_on_error() noexcept {
 }
 
 void Qwen4Engine::recover_step_on_error(bool sync_replay_queue) noexcept {
+    invalidate_prefill_prefetch();
     cancel_async_rank_snapshot();
     l0_.active_cl_ = l0_.cmdlist_;
     bool queue_drained = true;
@@ -5527,11 +5561,11 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
     auto tp = std::chrono::steady_clock::now();
     tp_large_slot_ = 0;
     const int H = cfg_.hidden_size;
-    l0_.h2d(d_positions_, h_pos_stage_, (size_t)M * sizeof(int));
+    l0_.h2d(d_positions_, cur_pos_stage(), (size_t)M * sizeof(int));
     if (mrope_step_active_) l0_.h2d(d_mrope_pos_, h_mrope_stage_, (size_t)M * 3u * sizeof(int));
-    if (owns_layer(cfg_.ple_layer_idx)) l0_.h2d(d_ple_in_, h_ple_stage_, (size_t)M * cfg_.ple_embed_dim * 2);
+    if (owns_layer(cfg_.ple_layer_idx)) l0_.h2d(d_ple_in_, cur_ple_stage(), (size_t)M * cfg_.ple_embed_dim * 2);
     if (pp_front()) {
-        l0_.h2d(d_emb_in_,    h_emb_stage_, (size_t)M * H * 2);
+        l0_.h2d(d_emb_in_,    cur_emb_stage(), (size_t)M * H * 2);
         // 2. Broadcast [M, 2048] -> [M, 8192]
         l0_.launch(k_embed_rep4_, (uint32_t)((H + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
                    d_emb_in_, d_hc_state_, H);
@@ -5705,7 +5739,7 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
             prof_mark(t_gdn_ms, tp);
             }
         } else {
-            const int qsa_pos_max = (M > max_decode_batch_) ? h_pos_stage_[M - 1] : -1;
+            const int qsa_pos_max = (M > max_decode_batch_) ? cur_pos_stage()[M - 1] : -1;
             launch_qsa(lw, d_mixed_, d_blk_out_, M, bucket, attn_xr, qsa_pos_max);
             if (fuse_ar) pending_ar = true; else if (!sp_l) enqueue_tp_allreduce(d_blk_out_, M);
             prof_mark(t_qsa_ms, tp);
@@ -5973,6 +6007,8 @@ void Qwen4Engine::forward_batch(const int* tok_ids, const int* positions, int M,
         }
     }
 
+    const PrefillPrefetchHint hint = next_prefill_hint_;
+    next_prefill_hint_ = {};
     auto t_ts0 = std::chrono::steady_clock::now();
     if (l0_.ts_enabled_) l0_.ts_begin();
     try {
@@ -5981,6 +6017,41 @@ void Qwen4Engine::forward_batch(const int* tok_ids, const int* positions, int M,
             int lm_M = is_verify ? M : 1;
             void* last_lg = static_cast<float*>(d_logits_) + (size_t)(lm_M - 1) * cfg_.vocab_size;
             l0_.d2h(ensure_logits_d2h_stage((size_t)cfg_.vocab_size), last_lg, (size_t)cfg_.vocab_size * sizeof(float));
+        }
+        // Overlap CPU embed + PLE n-gram gather of the next prefill chunk into the idle host staging bank
+        // while the GPU executes the current chunk on the immediate command list.
+        if (hint.full_prompt != nullptr && hint.next_M > max_decode_batch_ && hint.next_M <= max_batch_ &&
+            hint.next_pos0 >= 0 && hint.next_pos0 + hint.next_M <= hint.full_prompt_len &&
+            !is_verify && !vision_ctx_.active() && !compute_lm_head && tp_size_ == 1 && !pp_stage() &&
+            M > max_decode_batch_) {
+            try {
+                ensure_prefetch_stage();
+                const int dst_bank = active_stage_bank_ ^ 1;
+                uint16_t* dst_emb = dst_bank ? h_emb_prefetch_ : h_emb_stage_;
+                uint16_t* dst_ple = dst_bank ? h_ple_prefetch_ : h_ple_stage_;
+                int*      dst_pos = dst_bank ? h_pos_prefetch_ : h_pos_stage_;
+                const int* next_toks = hint.full_prompt + hint.next_pos0;
+                bool ok = true;
+                for (int m = 0; m < hint.next_M; ++m) {
+                    const int tid = next_toks[m];
+                    if (tid < 0 || tid >= cfg_.vocab_size) { ok = false; break; }
+                    std::memcpy(dst_emb + (size_t)m * cfg_.hidden_size,
+                                h_embed_tokens_.data() + (size_t)tid * cfg_.hidden_size,
+                                (size_t)cfg_.hidden_size * 2);
+                    dst_pos[m] = hint.next_pos0 + m;
+                }
+                if (ok) {
+                    ngram_table_.gather_batch(hint.full_prompt, hint.next_pos0, hint.next_M, dst_ple);
+                    prefetch_ready_bank_ = dst_bank;
+                    prefetch_pos0_ = hint.next_pos0;
+                    prefetch_M_ = hint.next_M;
+                    prefetch_hash_ = q4_hash_tokens(next_toks, hint.next_M);
+                } else {
+                    prefetch_ready_bank_ = -1;
+                }
+            } catch (...) {
+                prefetch_ready_bank_ = -1;
+            }
         }
         l0_.sync();
         if (compute_lm_head && dump_last_logits != nullptr) {
@@ -6143,6 +6214,8 @@ void Qwen4Engine::mtp_forward(const int* tok_ids, const int* positions, int M, b
         throw std::runtime_error("mtp_forward invalid state/M");
     }
     l0_.wait_submission(stage_seq_); // a deferred commit graph still reads h_pos_stage_
+    active_stage_bank_ = 0;
+    if (prefetch_ready_bank_ == 0) prefetch_ready_bank_ = -1; // bank 0 (h_emb_stage_/h_pos_stage_) is overwritten below
     const int H = cfg_.hidden_size;
     const bool use_vis = vision_ctx_.active();
     mrope_step_active_ = use_vis;
@@ -7107,6 +7180,7 @@ void Qwen4Engine::select_slot(int slot_id) {
     if (slot_id < 0 || slot_id >= (int)slots_.size())
         throw std::runtime_error("select_slot out of range");
     if (slot_id == active_slot_) return;
+    invalidate_prefill_prefetch();
     // Save active slot's host token history
     slots_[active_slot_].token_history = std::move(token_history_);
     active_slot_ = slot_id;
@@ -7290,6 +7364,8 @@ void Qwen4Engine::gather_multi_slot_host_inputs(const int* slot_ids, const int* 
                                                 const int* positions, int M, bool verify) {
     check_not_poisoned();
     l0_.wait_submission(stage_seq_); // a deferred commit graph still reads h_pos_stage_
+    active_stage_bank_ = 0;
+    if (prefetch_ready_bank_ == 0) prefetch_ready_bank_ = -1; // bank 0 (h_emb_stage_/h_pos_stage_) is overwritten below
     const int H = cfg_.hidden_size;
     // Sync active_slot_'s token_history back before reading across slots
     if (!slots_.empty()) {

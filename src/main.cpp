@@ -3403,6 +3403,14 @@ static int run_qwen4_session(EngineT& engine,
         if (pc_on) chunk = xe2::q4_vision_chunk_tokens(pos, chunk, prefill_chunk, image_keys, use_mtp, plan, snapshot_fits);
         bool is_last = (pos + chunk == n_prompt);
         for (int i = 0; i < chunk; ++i) positions_buf[i] = pos + i;
+        if (!is_last) {
+            const int next_pos = pos + chunk;
+            int next_chunk = (plan.system_len > 0)
+                ? plan.clamp_chunk_end(next_pos, std::min(prefill_chunk, n_prompt - next_pos))
+                : checkpoint.chunk_size(next_pos, prefill_chunk);
+            if (pc_on) next_chunk = xe2::q4_vision_chunk_tokens(next_pos, next_chunk, prefill_chunk, image_keys, use_mtp, plan, snapshot_fits);
+            if (next_chunk > 16) engine.set_next_prefill_hint(prompt.data(), n_prompt, next_pos, next_chunk);
+        }
         int out_tok = 0;
         bool need_full_logits = is_last && (!dump_logits_path.empty() || (do_sample && !use_gpu_topk));
         engine.forward_batch(&prompt[pos], positions_buf.data(), chunk,
@@ -3890,6 +3898,14 @@ static int run_qwen4_dflash2_session(EngineT& engine,
         if (pc_on) chunk = xe2::q4_vision_chunk_tokens(pos, chunk, prefill_chunk, image_keys, false, plan, snapshot_fits);
         const bool is_last = (pos + chunk == n_prompt);
         for (int i = 0; i < chunk; ++i) positions_buf[i] = pos + i;
+        if (!is_last) {
+            const int next_pos = pos + chunk;
+            int next_chunk = (plan.system_len > 0)
+                ? plan.clamp_chunk_end(next_pos, std::min(prefill_chunk, n_prompt - next_pos))
+                : checkpoint.chunk_size(next_pos, prefill_chunk);
+            if (pc_on) next_chunk = xe2::q4_vision_chunk_tokens(next_pos, next_chunk, prefill_chunk, image_keys, false, plan, snapshot_fits);
+            if (next_chunk > 16) engine.set_next_prefill_hint(prompt.data(), n_prompt, next_pos, next_chunk);
+        }
         int out_tok = 0;
         engine.forward_batch(&prompt[pos], positions_buf.data(), chunk,
                              is_last ? &out_tok : nullptr,

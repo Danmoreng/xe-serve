@@ -701,10 +701,24 @@ public:
     void* d_topk_idx_ = nullptr;
     int num_lm_wg_ = 0;
 
-    // Pinned host staging buffers
+    // Pinned host staging buffers (bank 0 used by decode/graphs; bank 1 lazy-allocated for overlapped prefill gather)
     uint16_t* h_emb_stage_ = nullptr; // [max_batch_, 2048] BF16
     uint16_t* h_ple_stage_ = nullptr; // [max_batch_, 2048] BF16
     int*      h_pos_stage_ = nullptr; // [max_batch_] I32
+    uint16_t* h_emb_prefetch_ = nullptr;
+    uint16_t* h_ple_prefetch_ = nullptr;
+    int*      h_pos_prefetch_ = nullptr;
+    int       active_stage_bank_ = 0;
+    int       prefetch_ready_bank_ = -1;
+    int       prefetch_pos0_ = 0;
+    int       prefetch_M_ = 0;
+    uint64_t  prefetch_hash_ = 0;
+    struct PrefillPrefetchHint {
+        const int* full_prompt = nullptr;
+        int full_prompt_len = 0;
+        int next_pos0 = 0;
+        int next_M = 0;
+    } next_prefill_hint_{};
     int*      h_commit_pos_stage_ = nullptr; // [max_decode_batch_] I32 (dedicated to commit_verify so defer never stalls h_pos_stage_)
     int*      h_mrope_stage_ = nullptr; // [max_batch_ * 3] I32
     Qwen4VisionContext vision_ctx_;
@@ -904,6 +918,11 @@ public:
                        float* dump_last_logits = nullptr, bool is_verify = false,
                        bool compute_topk = true);
     bool can_layer_major_prefill() const;
+    // Hint the next prefill chunk so forward_batch can overlap CPU embed + PLE gather into the alternate staging bank
+    // while the GPU executes the current chunk. Consumed by the next forward_batch call.
+    void set_next_prefill_hint(const int* full_prompt, int full_prompt_len, int next_pos0, int next_M) {
+        next_prefill_hint_ = {full_prompt, full_prompt_len, next_pos0, next_M};
+    }
     int forward_prefill_layer_major(const int* tok_ids, int pos0, int n_tokens, int chunk_size,
                                     int* out_next_token, bool compute_lm_head, float* dump_last_logits,
                                     bool compute_topk = false,
@@ -943,6 +962,11 @@ private:
     void load_i8_tier_kernels();
     void load_config_and_weights(const std::string& model_dir, const std::string& ngram_path, const SafetensorsStore* shared_st = nullptr);
     void alloc_scratch_and_kv();
+    uint16_t* cur_emb_stage() const { return active_stage_bank_ ? h_emb_prefetch_ : h_emb_stage_; }
+    uint16_t* cur_ple_stage() const { return active_stage_bank_ ? h_ple_prefetch_ : h_ple_stage_; }
+    int*      cur_pos_stage() const { return active_stage_bank_ ? h_pos_prefetch_ : h_pos_stage_; }
+    void ensure_prefetch_stage();
+    void invalidate_prefill_prefetch() noexcept { prefetch_ready_bank_ = -1; next_prefill_hint_ = {}; active_stage_bank_ = 0; }
     void gather_host_inputs(const int* tok_ids, int pos0, int M, bool commit_hist);
     void stage_commit_positions(const int* tok_ids, int pos0, int n_commit);
     void launch_bf16_linear(void* x, void* w, void* out, int M, int N, int K);
@@ -1117,6 +1141,7 @@ public:
                        float* dump_last_logits = nullptr, bool is_verify = false,
                        bool compute_topk = true);
     bool can_layer_major_prefill() const { return false; }
+    void set_next_prefill_hint(const int*, int, int, int) {}
     int forward_prefill_layer_major(const int*, int, int, int, int*, bool, float*, bool = false,
                                     const std::function<bool()>& = nullptr, bool = false) { return 0; }
     // defer: every rank whose commit replays its graph leaves it in flight. Rank 0's completes under the
@@ -1224,6 +1249,7 @@ public:
                        bool compute_lm_head = true, float* dump_last_logits = nullptr, bool is_verify = false,
                        bool compute_topk = true);
     bool can_layer_major_prefill() const { return false; }
+    void set_next_prefill_hint(const int*, int, int, int) {}
     int forward_prefill_layer_major(const int*, int, int, int, int*, bool, float*, bool = false,
                                     const std::function<bool()>& = nullptr, bool = false) { return 0; }
     // Speculative decoding (MTP / DFlash) needs the embedding on the first stage and the pre-mixer residual on the last:
