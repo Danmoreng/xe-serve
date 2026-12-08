@@ -1631,7 +1631,10 @@ kernel void qwen4_router_topk8_bf16(
 
 // 12. MoE Weighted Reduce (top_k routed experts) + Gated Shared Expert Add (vectorized uint4, 128-GRF)
 //     Grid: (ceil(ceil(H/8) / 256), M, 1), Local: (256, 1, 1) -> 1 WG/token for H=2048!
-//     Preserves exact ordered FP32 fma chain (bit-identical to scalar reference).
+//     top_k == 8 and H % 128 == 0: the 8 routed rows and the shared row are block-read before the first use, so one
+//     memory latency covers the 9 loads instead of 9 chained ones. A sub-group covers the same 64 dwords either way.
+//     Every path keeps the same ordered FP32 fma chain (bit-identical to the scalar reference).
+__attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_moe_reduce_add_shared_bf16(
     global const ushort* restrict routed_out, // [M * top_k, H]
     global const float*  restrict topk_w,     // [M, top_k]
@@ -1643,11 +1646,51 @@ kernel void qwen4_moe_reduce_add_shared_bf16(
 ) {
     const int d0 = (int)get_global_id(0) * 8;
     const int m  = (int)get_group_id(1);
-    if (d0 >= H) return;
-
     const long tk_base = (long)m * top_k;
     const float sg = sh_gate[m];
 
+    if (top_k == 8 && (H & 127) == 0) {
+        const int v0 = (int)get_group_id(0) * 256 + (int)get_sub_group_id() * 16;  // first uint4 of this sub-group
+        const int h8 = H >> 3;
+        if (v0 >= h8) return;
+        global const uint* r  = (global const uint*)routed_out + (tk_base * h8 + v0) * 4;
+        const long row = (long)h8 * 4;  // dwords per row
+        const float8 w = vload8(0, topk_w + tk_base);
+        const uint4 x0 = intel_sub_group_block_read4(r);
+        const uint4 x1 = intel_sub_group_block_read4(r + row);
+        const uint4 x2 = intel_sub_group_block_read4(r + row * 2);
+        const uint4 x3 = intel_sub_group_block_read4(r + row * 3);
+        const uint4 x4 = intel_sub_group_block_read4(r + row * 4);
+        const uint4 x5 = intel_sub_group_block_read4(r + row * 5);
+        const uint4 x6 = intel_sub_group_block_read4(r + row * 6);
+        const uint4 x7 = intel_sub_group_block_read4(r + row * 7);
+        const uint4 sx = intel_sub_group_block_read4((global const uint*)shared_out + ((long)m * h8 + v0) * 4);
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+        #define Q4_RED_ADD(W, X) { \
+            const float _w = (W); const uint4 _x = (X); \
+            a0 = fma(_w, as_float((_x.x & 0xFFFFu) << 16), a0); \
+            a1 = fma(_w, as_float(_x.x & 0xFFFF0000u),     a1); \
+            a2 = fma(_w, as_float((_x.y & 0xFFFFu) << 16), a2); \
+            a3 = fma(_w, as_float(_x.y & 0xFFFF0000u),     a3); \
+            a4 = fma(_w, as_float((_x.z & 0xFFFFu) << 16), a4); \
+            a5 = fma(_w, as_float(_x.z & 0xFFFF0000u),     a5); \
+            a6 = fma(_w, as_float((_x.w & 0xFFFFu) << 16), a6); \
+            a7 = fma(_w, as_float(_x.w & 0xFFFF0000u),     a7); \
+        }
+        Q4_RED_ADD(w.s0, x0) Q4_RED_ADD(w.s1, x1) Q4_RED_ADD(w.s2, x2) Q4_RED_ADD(w.s3, x3)
+        Q4_RED_ADD(w.s4, x4) Q4_RED_ADD(w.s5, x5) Q4_RED_ADD(w.s6, x6) Q4_RED_ADD(w.s7, x7)
+        Q4_RED_ADD(sg, sx)
+        #undef Q4_RED_ADD
+        intel_sub_group_block_write4((global uint*)out + ((long)m * h8 + v0) * 4, (uint4)(
+            (uint)f32_to_bf16(a0) | ((uint)f32_to_bf16(a1) << 16),
+            (uint)f32_to_bf16(a2) | ((uint)f32_to_bf16(a3) << 16),
+            (uint)f32_to_bf16(a4) | ((uint)f32_to_bf16(a5) << 16),
+            (uint)f32_to_bf16(a6) | ((uint)f32_to_bf16(a7) << 16)));
+        return;
+    }
+
+    if (d0 >= H) return;
     if (d0 + 7 < H && ((H & 7) == 0)) {
         const int h8 = H >> 3;
         const int v  = d0 >> 3;
