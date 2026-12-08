@@ -158,6 +158,7 @@ Gemma4MtpDrafter::Gemma4MtpDrafter(Gemma4Engine& target, const std::string& mode
     d_wg_ids_ = scratch(vocab_wg);
     std::printf("[mtp-g4] E4B Assistant: %zu BF16 layers, %d query heads, %d selected vocabulary rows per draft\n",
                 layers_.size(), query_heads, top_centroids * cluster_size);
+    target_.set_decode_w4a8(true);
 }
 
 void Gemma4MtpDrafter::project(void* input, void* weight, void* output, int K, int N) {
@@ -197,6 +198,9 @@ void Gemma4MtpDrafter::propose(int token, int anchor_pos, int count, int* out) {
             l0_.launch(target_.k_qkv_rope_, query_heads, 1, 1, 256, 1, 1,
                        d_linear_, layer.q_norm, layer.q_norm, d_positions_, d_q_, owner.k_cache, owner.v_cache,
                        query_heads, 0, dim, 0, owner.rope_angles, owner.rope_theta, eps_, owner.ring_cap);
+            if (!owner.is_sliding) {
+                target_.launch_full_attn_decode(owner, d_q_, cache_pos, d_attn_, 1, query_heads, full_splits[bucket]);
+            } else {
             const int splits = owner.is_sliding ? (bucket ? 16 : 1) : full_splits[bucket];
             const int window = owner.is_sliding ? target_.cfg_.sliding_window : 0;
             const auto attn = owner.is_sliding ? target_.k_attn_d256_ : target_.k_attn_d512_;
@@ -206,6 +210,7 @@ void Gemma4MtpDrafter::propose(int token, int anchor_pos, int count, int* out) {
             if (splits > 1) {
                 l0_.launch(target_.k_attn_s2_, query_heads, 1, 1, 256, 1, 1,
                            target_.d_mid_o_, target_.d_mid_ml_, d_attn_, query_heads, dim, splits);
+            }
             }
             project(d_attn_, layer.o_proj, d_linear_, query_heads * dim, hidden);
             l0_.launch(target_.k_rmsnorm_add_, 1, 1, 1, 256, 1, 1,

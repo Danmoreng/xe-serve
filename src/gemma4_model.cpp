@@ -353,6 +353,9 @@ void Gemma4Engine::load_kernels(const std::string& kdir) {
     k_attn_pre_d256_ = l0_.get_kernel(mod_ops_, "attn_prefill_gqa_bf16_d256");
     k_attn_pre_d512_ = l0_.get_kernel(mod_ops_, "attn_prefill_gqa_bf16_d512");
     k_attn_pre_xmx_d512_ = l0_.get_kernel(mod_ops_, "gemma4_attn_prefill_xmx_d512");
+    k_attn_dec_xmx_d512_ = l0_.get_kernel(mod_ops_, "gemma4_attn_decode_xmx_d512");
+    if (const char* e = std::getenv("XE_G4_DECODE_SIMT")) attn_dec_xmx_ = std::string(e) != "1";
+    if (const char* e = std::getenv("XE_G4_DEC_W4A8")) { dec_w4a8_ = std::string(e) == "1"; dec_w4a8_forced_ = true; }
     k_attn_pre_swa_xmx_d256_ = l0_.get_kernel(mod_ops_, "gemma4_attn_prefill_swa_xmx_d256");
     if (const char* e = std::getenv("XE_G4_PREFILL_SIMT")) attn_pre_xmx_ = std::string(e) != "1";
     k_attn_s2_     = l0_.get_kernel(mod_ops_, "attn_gqa_bf16_stage2");
@@ -682,6 +685,8 @@ void Gemma4Engine::alloc_scratch_and_kv() {
     d_qkv_       = l0_.alloc_device((size_t)M * 9216 * 2, 64);
     d_q_         = l0_.alloc_device((size_t)M * 16 * 512 * 2, 64);
     d_attn_out_  = l0_.alloc_device((size_t)M * 16 * 512 * 2, 64);
+    // Split-K blocks of the XMX decode kernel: at most max_splits_ blocks up to max_seq.
+    dec_split_len_ = std::max(512, ((max_seq_ + max_splits_ - 1) / max_splits_ + 15) / 16 * 16);
     d_mid_o_     = l0_.alloc_device((size_t)max_decode_batch_ * 16 * max_splits_ * 512 * 4, 64);
     d_mid_ml_    = l0_.alloc_device((size_t)max_decode_batch_ * 16 * max_splits_ * 2 * 4, 64);
     d_o_out_     = l0_.alloc_device((size_t)M * H * 2, 64);
@@ -747,9 +752,49 @@ void Gemma4Engine::alloc_scratch_and_kv() {
     h_graph_out_ = static_cast<int*>(l0_.alloc_host(64, 64));
 }
 
+void Gemma4Engine::set_decode_w4a8(bool on) {
+    if (dec_w4a8_forced_ || on == dec_w4a8_) return;
+    dec_w4a8_ = on;
+    // The M = 1 and verify graphs were recorded with the other linear path: record them again.
+    l0_.sync();
+    for (auto& cl : graph_m1_) { l0_.destroy_recorded(cl); cl = nullptr; }
+    for (auto& row : graph_verify_) for (auto& cl : row) { l0_.destroy_recorded(cl); cl = nullptr; }
+    for (auto& row : graph_verify_inv_) for (auto& cl : row) { l0_.destroy_recorded(cl); cl = nullptr; }
+    if (use_graph_replay_) record_m1_graphs();
+    l0_.sync();
+    imm_dirty_ = false;
+}
+
+void Gemma4Engine::launch_full_attn_decode(const Gemma4LayerWeights& lw, void* q, void* positions, void* out,
+                                           int M, int Hq, int ns_full) {
+    if (attn_dec_xmx_ && lw.head_dim == 512 && !lw.is_sliding && lw.ring_cap == 0 && !lw.k_eq_v && lw.v_cache != nullptr) {
+        // One grid per position bucket (graph replay): enough blocks for the bucket's last position; blocks past
+        // a row's position leave an empty partial that stage 2 skips.
+        const int bucket_last = ns_full <= 1 ? 127 : ns_full <= 8 ? 2047 : ns_full <= 16 ? 8191 :
+                                ns_full <= 32 ? 32767 : ns_full <= 64 ? 65535 : max_seq_ - 1;
+        const int splits = std::min(bucket_last, max_seq_ - 1) / dec_split_len_ + 1;
+        const int gqa = Hq / lw.num_kv_heads;
+        l0_.launch(k_attn_dec_xmx_d512_, (uint32_t)splits, (uint32_t)lw.num_kv_heads, (uint32_t)((gqa + 3) / 4),
+                   256, 1, 1, q, lw.k_cache, lw.v_cache, positions, d_mid_o_, d_mid_ml_,
+                   M, Hq, lw.num_kv_heads, splits, dec_split_len_, 1.0f);
+        l0_.launch(k_attn_s2_, (uint32_t)Hq, (uint32_t)M, 1, 256, 1, 1,
+                   d_mid_o_, d_mid_ml_, out, Hq, lw.head_dim, splits);
+        return;
+    }
+    uint32_t attn_lx = (uint32_t)((Hq / lw.num_kv_heads) * 16);
+    ze_kernel_handle_t ka = (lw.head_dim == 512) ? k_attn_d512_ : k_attn_d256_;
+    l0_.launch(ka, (uint32_t)ns_full, (uint32_t)lw.num_kv_heads, (uint32_t)M, attn_lx, 1, 1,
+               q, lw.k_cache, lw.v_cache, positions, d_mid_o_, d_mid_ml_, out,
+               Hq, lw.num_kv_heads, lw.head_dim, ns_full, 0, lw.ring_cap, 1.0f);
+    if (ns_full > 1) {
+        l0_.launch(k_attn_s2_, (uint32_t)Hq, (uint32_t)M, 1, 256, 1, 1,
+                   d_mid_o_, d_mid_ml_, out, Hq, lw.head_dim, ns_full);
+    }
+}
+
 void Gemma4Engine::launch_ple_project(void* in, void* w, void* out, int M, int K, int N, float scale) {
-    // Decode and verify (M <= 8) keep the scalar kernel, so their results stay bit-identical.
-    if (M > max_decode_batch_ && K % 32 == 0 && N % 32 == 0) {
+    // XMX for prefill, and for E4B decode / verify too (rows are independent, so M = 1 and verify rows match).
+    if ((M > max_decode_batch_ || attn_dec_xmx_) && K % 32 == 0 && N % 32 == 0) {
         l0_.launch(k_ple_project_xmx_, (uint32_t)((N + 127) / 128), (uint32_t)((M + 15) / 16), 1, 64, 1, 1,
                    in, w, out, M, N, K, scale);
         return;
@@ -759,6 +804,18 @@ void Gemma4Engine::launch_ple_project(void* in, void* w, void* out, int M, int K
 
 void Gemma4Engine::launch_dense_linear(const PackedLinear& lin, void* x, void* out, int M, bool force_w4a8, bool m_inv) {
     void* signs = signs_by_k_.at(lin.K);
+    if (dec_w4a8_ && M <= max_decode_batch_ && !force_w4a8) {
+        // E4B decode / verify: 16-bit activations as two INT8 digits and the m16 W4A8 DPAS kernel for every
+        // M <= 8 (integer accumulation, per-row scales), so M = 1 and verify rows match.
+        uint32_t gx = (uint32_t)((lin.N + 31) / 32);
+        ze_kernel_handle_t k_act16 = (lin.had_block == 64) ? k_fwht64_actq16_ : k_fwht128_actq16_;
+        l0_.launch(k_act16, (uint32_t)M, 1, 1, 256, 1, 1, x, signs, d_xi8_, d_sx_, lin.K);
+        int M2 = 2 * M, dump2 = 2;
+        l0_.launch(k_dpas_m16_sk4_128_, gx, 1, 1, 128, 1, 1,
+                   d_xi8_, lin.q_pack, lin.u_pack, d_sx_, lin.d_row, lin.bias_corr,
+                   out, d_ci32_dummy_, M2, lin.N, lin.K, dump2);
+        return;
+    }
     if ((M == 1 || (m_inv && M <= max_decode_batch_)) && !force_w4a8) {
         // hf_decode_fused_m<M>: every row runs the M=1 FMA chain and reduction (bit-identical per row).
         ze_kernel_handle_t k = (lin.had_block == 64) ? k_dec64_[M] : k_dec128_[M];
@@ -1321,6 +1378,8 @@ void Gemma4Engine::enqueue_step_body(int M, int ns_sliding, int ns_full,
                 l0_.launch(k_pre, gx, (uint32_t)cfg_.num_heads, 1, 128, 1, 1,
                            d_q_, lw.k_cache, lw.v_cache, d_positions_, d_attn_out_,
                            M, cfg_.num_heads, lw.num_kv_heads, lw.head_dim, sw, lw.ring_cap, attn_scale);
+            } else if (!lw.is_sliding) {
+                launch_full_attn_decode(lw, d_q_, d_positions_, d_attn_out_, M, cfg_.num_heads, ns_full);
             } else {
                 int num_splits = lw.is_sliding ? ns_sliding : ns_full;
                 uint32_t attn_lx = (uint32_t)((cfg_.num_heads / lw.num_kv_heads) * 16);
@@ -1482,7 +1541,9 @@ void Gemma4Engine::enqueue_step_body(int M, int ns_sliding, int ns_full,
                       : static_cast<void*>(static_cast<uint16_t*>(d_hidden_) + (size_t)(M - 1) * H);
     l0_.launch(k_rmsnorm_, (uint32_t)lm_M, 1, 1, 256, 1, 1,
                lm_hidden, final_norm_, d_norm_, H, cfg_.rms_norm_eps);
-    if (lm_M == 1 || m_inv) {
+    // E4B decode / verify: the XMX LM head for every M (rows are independent, so M = 1 and verify rows match).
+    const bool lm_xmx_small = attn_dec_xmx_ && cfg_.per_layer_input > 0 && (logits_ptr == nullptr || logits_ptr == d_logits_);
+    if ((lm_M == 1 || m_inv) && !lm_xmx_small) {
         void* lp = logits_ptr ? logits_ptr : d_logits_;
         l0_.launch(k_lm_head_, (uint32_t)num_lm_wg_, 1, 1, 128, 1, 1,
                    d_norm_, embed_tokens_, lp, d_wg_max_val_, d_wg_max_idx_,
@@ -1618,7 +1679,7 @@ void Gemma4Engine::forward_batch(const int* tok_ids, const int* positions, int M
 
     imm_dirty_ = true;
     // XE_SERVE_TS_PROFILE=1: per-kernel GPU time of each prefill chunk (as in the Qwen4 engine).
-    const bool ts_prof = l0_.ts_enabled_ && M > max_decode_batch_;
+    const bool ts_prof = l0_.ts_enabled_ && (M > max_decode_batch_ || std::getenv("XE_G4_TS_DECODE") != nullptr);
     auto t_ts0 = std::chrono::steady_clock::now();
     if (ts_prof) l0_.ts_begin();
     enqueue_step_body(M, ns_sl, ns_fl, compute_lm_head, logits_ptr, force_prefill_w4a8, m_invariant);
