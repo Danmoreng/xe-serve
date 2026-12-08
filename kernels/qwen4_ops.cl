@@ -7052,14 +7052,12 @@ kernel void qwen4_i8_vnni_dpas_m8(
 }
 
 // =========================================================================
-// 26. Fast M=2..16 Bit-Exact FP32 GDN Recurrence (128-GRF, 0-spill, 1-wave B70!)
-//     Fuses q/k L2-norm + decay/beta prep collaboratively into SLM (zero extra
-//     kernel launch, 16x fewer SFU ops vs qwen3_gdn_step_f32, skips q completely
-//     when write_out==0), holds 1 v-row/SG (256 WGs x 8 SGs = 2048 SGs = 100%
-//     B70 128-GRF wave for Hv=16), uses coalesced 512B block_read8/block_write8
-//     for S_state and block_read_us8 for q/k, and keeps 100% bit-exact FP32
-//     order with M=1 qwen4_gdn_decode_core_m1 and qwen3_gdn_step_f32!
-//     Grid: (Hv, 16, 1), Local: (128, 1, 1) [8 subgroups x 1 row of S each]
+// 26. Fast M=2..16 Bit-Exact FP32 GDN Recurrence (128-GRF, 0-spill)
+//     Four S rows per subgroup so the serial token chain has 4 independent
+//     FMA/reduce pipes, and each S element is still read once for every token.
+//     q/k/v/ab loads are issued before exp/rsqrt. Same per-row FP32 order as
+//     qwen4_gdn_decode_core_m1 / qwen3_gdn_step_f32.
+//     Grid: (Hv, 4, 1), Local: (128, 1, 1) [8 subgroups x 4 rows of S each]
 // =========================================================================
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_gdn_step_m8_f32(
@@ -7077,11 +7075,11 @@ kernel void qwen4_gdn_step_m8_f32(
     const int write_out
 ) {
     int hv   = (int)get_group_id(0);
-    int vblk = (int)get_group_id(1); // 0..15 -> 8 v-rows per WG
+    int vblk = (int)get_group_id(1); // 0..3 -> 32 v-rows per WG
     int lid  = (int)get_local_id(0);
     int sg   = lid >> 4;             // 0..7
     int lane = lid & 15;             // 0..15
-    int v0   = vblk * 8 + sg;
+    int v0   = vblk * 32 + sg * 4;
     int hk   = hv / (Hv / Hk);
 
     int q_dim = Hk * 128;
@@ -7090,16 +7088,20 @@ kernel void qwen4_gdn_step_m8_f32(
 
     local float8 q_slm[8][16]; // 4 KiB
     local float8 k_slm[8][16]; // 4 KiB
-    local float  d_slm[8];     // 32 B
-    local float  b_slm[8];     // 32 B
-    local ushort v_slm[8][8];  // 128 B (Total SLM = 8.2 KiB)
+    local float  d_slm[8];
+    local float  b_slm[8];
+    local ushort v_slm[8][32];
 
-    // Issue coalesced 512B S[hv, v0, 0..127] DRAM load early to overlap with SLM prep!
-    global uint* sp0 = (global uint*)(S_state + ((long)hv * 128 + v0) * 128);
+    global uint* sp0 = (global uint*)(S_state + ((long)hv * 128 + v0 + 0) * 128);
+    global uint* sp1 = (global uint*)(S_state + ((long)hv * 128 + v0 + 1) * 128);
+    global uint* sp2 = (global uint*)(S_state + ((long)hv * 128 + v0 + 2) * 128);
+    global uint* sp3 = (global uint*)(S_state + ((long)hv * 128 + v0 + 3) * 128);
     float8 s0 = as_float8(intel_sub_group_block_read8(sp0));
-
-    float a_exp = exp(A_log[hv]);
-    float dt_b  = dt_bias[hv];
+    float8 s1 = as_float8(intel_sub_group_block_read8(sp1));
+    float8 s2 = as_float8(intel_sub_group_block_read8(sp2));
+    float8 s3 = as_float8(intel_sub_group_block_read8(sp3));
+    const float a_log_v = A_log[hv];
+    const float dt_b    = dt_bias[hv];
     const float q_scale = 0.08838834764831845f; // 1 / sqrt(128)
 
     __attribute__((opencl_unroll_hint(1)))
@@ -7107,11 +7109,21 @@ kernel void qwen4_gdn_step_m8_f32(
         int lim = M - t0;
         if (lim > 8) lim = 8;
 
-        // Phase 1: Collaborative prep — SG `sg` prepares token `t0 + sg` once for all 8 SGs!
         if (sg < lim) {
             int t = t0 + sg;
             global const ushort* row_qkv = qkv_conv + (long)t * c_qkv;
             ushort8 kp = intel_sub_group_block_read_us8(row_qkv + (long)(q_dim + hk * 128));
+            ushort8 qp = (ushort8)(0);
+            if (write_out) qp = intel_sub_group_block_read_us8(row_qkv + (long)hk * 128);
+            const int vbase = q_dim + k_dim + hv * 128 + vblk * 32;
+            ushort v_lo = intel_sub_group_block_read_us(row_qkv + vbase);
+            ushort v_hi = intel_sub_group_block_read_us(row_qkv + vbase + 16);
+            ushort ab_a = 0, ab_b = 0;
+            if (lane == 0) {
+                ab_a = ab_in[(long)t * ab_stride + hv];
+                ab_b = ab_in[(long)t * ab_stride + Hv + hv];
+            }
+            float a_exp = exp(a_log_v);
             float8 kv = (float8)(
                 bf16_to_f32(kp.s0), bf16_to_f32(kp.s1), bf16_to_f32(kp.s2), bf16_to_f32(kp.s3),
                 bf16_to_f32(kp.s4), bf16_to_f32(kp.s5), bf16_to_f32(kp.s6), bf16_to_f32(kp.s7)
@@ -7119,9 +7131,7 @@ kernel void qwen4_gdn_step_m8_f32(
             float k_sq = sub_group_reduce_add(q4_dot8(kv, kv));
             kv *= rsqrt(k_sq + 1e-6f);
             k_slm[sg][lane] = kv;
-
             if (write_out) {
-                ushort8 qp = intel_sub_group_block_read_us8(row_qkv + (long)hk * 128);
                 float8 qv = (float8)(
                     bf16_to_f32(qp.s0), bf16_to_f32(qp.s1), bf16_to_f32(qp.s2), bf16_to_f32(qp.s3),
                     bf16_to_f32(qp.s4), bf16_to_f32(qp.s5), bf16_to_f32(qp.s6), bf16_to_f32(qp.s7)
@@ -7130,14 +7140,11 @@ kernel void qwen4_gdn_step_m8_f32(
                 qv *= (rsqrt(q_sq + 1e-6f) * q_scale);
                 q_slm[sg][lane] = qv;
             }
-
-            if (lane < 8) {
-                v_slm[sg][lane] = row_qkv[q_dim + k_dim + hv * 128 + vblk * 8 + lane];
-            }
-
+            v_slm[sg][lane]      = v_lo;
+            v_slm[sg][lane + 16] = v_hi;
             if (lane == 0) {
-                float a_val = bf16_to_f32(ab_in[(long)t * ab_stride + hv]);
-                float b_val = bf16_to_f32(ab_in[(long)t * ab_stride + Hv + hv]);
+                float a_val = bf16_to_f32(ab_a);
+                float b_val = bf16_to_f32(ab_b);
                 float x_a   = a_val + dt_b;
                 float sp    = (x_a <= 20.0f) ? log(1.0f + exp(x_a)) : x_a;
                 d_slm[sg]   = exp(-a_exp * sp);
@@ -7146,24 +7153,47 @@ kernel void qwen4_gdn_step_m8_f32(
         }
         barrier(CLK_LOCAL_MEM_FENCE);
 
-        // Phase 2: Pure SLM + GRF FP32 recurrence (zero global stalls, 100% B70 wave, bit-exact!)
+        const int rbase = sg * 4;
         __attribute__((opencl_unroll_hint(1)))
         for (int j = 0; j < lim; ++j) {
             float8 kv = k_slm[j][lane];
             float dec = d_slm[j];
             float bet = b_slm[j];
-            float vv0 = bf16_to_f32(v_slm[j][sg]);
+            float vv0 = bf16_to_f32(v_slm[j][rbase + 0]);
+            float vv1 = bf16_to_f32(v_slm[j][rbase + 1]);
+            float vv2 = bf16_to_f32(v_slm[j][rbase + 2]);
+            float vv3 = bf16_to_f32(v_slm[j][rbase + 3]);
 
-            s0 *= dec;
-            float m0 = sub_group_reduce_add(q4_dot8(s0, kv));
-            float del0 = (vv0 - m0) * bet;
-            s0 = fma((float8)(del0), kv, s0);
+            s0 *= dec; s1 *= dec; s2 *= dec; s3 *= dec;
+            float d0 = q4_dot8(s0, kv);
+            float d1 = q4_dot8(s1, kv);
+            float d2 = q4_dot8(s2, kv);
+            float d3 = q4_dot8(s3, kv);
+            float m0 = sub_group_reduce_add(d0);
+            float m1 = sub_group_reduce_add(d1);
+            float m2 = sub_group_reduce_add(d2);
+            float m3 = sub_group_reduce_add(d3);
+            s0 = fma((float8)((vv0 - m0) * bet), kv, s0);
+            s1 = fma((float8)((vv1 - m1) * bet), kv, s1);
+            s2 = fma((float8)((vv2 - m2) * bet), kv, s2);
+            s3 = fma((float8)((vv3 - m3) * bet), kv, s3);
 
             if (write_out) {
                 float8 qv = q_slm[j][lane];
-                float o0 = sub_group_reduce_add(q4_dot8(s0, qv));
+                float e0 = q4_dot8(s0, qv);
+                float e1 = q4_dot8(s1, qv);
+                float e2 = q4_dot8(s2, qv);
+                float e3 = q4_dot8(s3, qv);
+                float o0 = sub_group_reduce_add(e0);
+                float o1 = sub_group_reduce_add(e1);
+                float o2 = sub_group_reduce_add(e2);
+                float o3 = sub_group_reduce_add(e3);
                 if (lane == 0) {
-                    o_out[(long)(t0 + j) * (Hv * 128) + hv * 128 + v0] = f32_to_bf16(o0);
+                    long oo = (long)(t0 + j) * (Hv * 128) + hv * 128 + v0;
+                    o_out[oo + 0] = f32_to_bf16(o0);
+                    o_out[oo + 1] = f32_to_bf16(o1);
+                    o_out[oo + 2] = f32_to_bf16(o2);
+                    o_out[oo + 3] = f32_to_bf16(o3);
                 }
             }
         }
@@ -7174,6 +7204,9 @@ kernel void qwen4_gdn_step_m8_f32(
 
     if (commit_state) {
         intel_sub_group_block_write8(sp0, as_uint8(s0));
+        intel_sub_group_block_write8(sp1, as_uint8(s1));
+        intel_sub_group_block_write8(sp2, as_uint8(s2));
+        intel_sub_group_block_write8(sp3, as_uint8(s3));
     }
 }
 

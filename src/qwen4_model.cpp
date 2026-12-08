@@ -4938,7 +4938,7 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                                    d_wy_w_, d_wy_u_, d_wy_kd_, d_wy_qd_, d_wy_qk_, d_wy_gend_,
                                    lw.S_state, d_gdn_o_, Mc, Hv, n_chunks, commit_flag, write_out);
                     } else if (use_gdn_fast_m8_ && Mc >= 2 && Mc <= 16) {
-                        l0_.launch(k_gdn_step_m8_, (uint32_t)Hv, 16u, 1, 128, 1, 1,
+                        l0_.launch(k_gdn_step_m8_, (uint32_t)Hv, 4u, 1, 128, 1, 1,
                                    d_qkv_conv_, d_ab_, lw.A_log, lw.dt_bias, lw.S_state, d_gdn_o_,
                                    Mc, Hk, Hv, ab_stride, commit_flag, write_out);
                     } else if (Mc >= 8 && Mc > minv_m_max_) {
@@ -5719,7 +5719,7 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
                            d_wy_w_, d_wy_u_, d_wy_kd_, d_wy_qd_, d_wy_qk_, d_wy_gend_,
                            lw.S_state, d_gdn_o_, M, Hv, n_chunks, commit_flag, write_out);
             } else if (use_gdn_fast_m8_ && M >= 2 && M <= 16) {
-                l0_.launch(k_gdn_step_m8_, (uint32_t)Hv, 16u, 1, 128, 1, 1,
+                l0_.launch(k_gdn_step_m8_, (uint32_t)Hv, 4u, 1, 128, 1, 1,
                            d_qkv_conv_, d_ab_, lw.A_log, lw.dt_bias, lw.S_state, d_gdn_o_,
                            M, Hk, Hv, ab_stride, commit_flag, write_out);
             } else if (M >= 8 && M > minv_m_max_) {
@@ -6110,7 +6110,7 @@ void Qwen4Engine::enqueue_commit_body(int n_commit, int verify_row) {
                        d_positions_, n_commit, c_qkv, c_qkv, z0, z0, commit_ring, save_raw);
         }
         if (use_gdn_fast_m8_ && n_commit >= 2 && n_commit <= 16) {
-            l0_.launch(k_gdn_step_m8_, (uint32_t)Hv, 16u, 1, 128, 1, 1,
+            l0_.launch(k_gdn_step_m8_, (uint32_t)Hv, 4u, 1, 128, 1, 1,
                        d_qkv_conv_, lw.ab_save, lw.A_log, lw.dt_bias, lw.S_state, d_gdn_o_,
                        n_commit, Hk, Hv, ab_stride, commit_state, write_out);
         } else {
@@ -7486,7 +7486,7 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
                                qkvz_m, lw.conv1d_w, sl.conv_ring[state_l], qkvc_m, raw,
                                ab_m, verify ? sl.ab_save[state_l] : d_dummy_, pos_m,
                                n, c_qkv, in_stride, ab_stride, commit, save);
-                    l0_.launch(k_gdn_step_m8_, (uint32_t)Hv, 16u, 1, 128, 1, 1,
+                    l0_.launch(k_gdn_step_m8_, (uint32_t)Hv, 4u, 1, 128, 1, 1,
                                qkvc_m, ab_m, lw.A_log, lw.dt_bias, sl.S_state[state_l], go_m,
                                n, Hk, Hv, ab_stride, commit, 1);
                 } else {
