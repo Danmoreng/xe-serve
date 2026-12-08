@@ -2772,10 +2772,16 @@ kernel void qwen4_gdn_step_pipelined_f32(
 }
 
 // =========================================================================
-// 5d. Bank-Conflict-Free 64x64 Coalesced XMX BF16 GEMM (transposed uint W_slm_t!)
-//     Y[M, N] = A[M, K] @ W[N, K]^T (K multiple of 32)
-//     Tile: 64 M x 64 N per WG, 8 subgroups (2 M-tiles of 32 x 4 N-tiles of 16), 8.2 KiB SLM, 0 spills!
-//     Grid: (ceil(N / 64), ceil(M / 64), 1), Local: (128, 1, 1)
+// 5d. Zero-SLM 64x64 XMX BF16 GEMM.
+//     Y[M, N] = A[M, K] @ W[N, K]^T. K % 32 == 0. Same launch as before:
+//     Grid (ceil(N / 64), ceil(M / 64), 1), Local (128, 1, 1).
+//     8 subgroups cover the tile as 4 row-groups of 16 x 2 col-groups of 32
+//     (512 subgroups at N=64, M=4096 — one full machine). Each subgroup is the
+//     lm_head_bf16_xmx pattern: one 32r16x2c read of W straight into DPAS, the
+//     lane's A row in registers. No shared memory and no barrier, so a K step
+//     is 8 DPAS instructions instead of two barriers plus a scalar SLM gather.
+//     Rows of W past N and rows of A past M contribute zeros (2D OOB read is 0,
+//     masked A rows are int8(0)); stores are predicated. N=257 is the router tail.
 // =========================================================================
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_bf16_gemm_xmx_fast(
@@ -2786,94 +2792,42 @@ kernel void qwen4_bf16_gemm_xmx_fast(
     const int N,
     const int K
 ) {
-    int n_wg = (int)get_group_id(0) * 64;
-    int m_wg = (int)get_group_id(1) * 64;
-    int lid  = (int)get_local_id(0); // 0..127
-    int sg   = lid >> 4;             // 0..7
-    int lane = lid & 15;             // 0..15
-    int sg_m = sg >> 2;              // 0..1 (32 rows each -> 4x float8!)
-    int sg_n = sg & 3;               // 0..3 (16 cols each)
+    const int sg   = (int)get_sub_group_id();       // 0..7
+    const int lane = (int)get_sub_group_local_id(); // 0..15
+    const int n0   = (int)get_group_id(0) * 64 + (sg & 1) * 32;
+    const int m    = (int)get_group_id(1) * 64 + (sg >> 1) * 16 + lane;
+    if (n0 >= N) return;
 
-    local ushort A_slm[64][32];      // 4.0 KiB (A_slm[m][k], accessed across lanes by k=lane -> 0 bank conflicts!)
-    local uint   W_slm_t[16][65];    // 4.16 KiB (packed 2xBF16 k-pairs x 64 N-cols, stride 65 -> 0 bank conflicts!)
-
-    float8 c0 = (float8)(0.0f), c1 = (float8)(0.0f), c2 = (float8)(0.0f), c3 = (float8)(0.0f);
-
-    // 128 threads load 64 rows x 4 uint4s = 256 uint4s in 2 passes (32 rows/pass!)
-    int l_row0 = lid >> 2;           // 0..31
-    int l_vec  = lid & 3;            // 0..3 (8 ushorts = 4 uint k-pairs!)
-    int rm0 = sg_m * 32;
-    int rn  = sg_n * 16 + lane;
-
+    const bool m_valid = (m < M);
+    float8 acc0 = (float8)(0.0f), acc1 = (float8)(0.0f), acc2 = (float8)(0.0f), acc3 = (float8)(0.0f);
+    __attribute__((opencl_unroll_hint(1)))
     for (int k0 = 0; k0 < K; k0 += 32) {
-        #pragma unroll
-        for (int p = 0; p < 2; ++p) {
-            int r = l_row0 + p * 32;
-            int gm = m_wg + r;
-            uint4 av = (gm < M) ? ((global const uint4*)(A + (long)gm * K + k0))[l_vec] : (uint4)(0u);
-            ((local uint4*)&A_slm[r][0])[l_vec] = av;
-
-            int gn = n_wg + r;
-            uint4 wv = (gn < N) ? ((global const uint4*)(W + (long)gn * K + k0))[l_vec] : (uint4)(0u);
-            int kp0 = l_vec * 4;
-            W_slm_t[kp0 + 0][r] = wv.x;
-            W_slm_t[kp0 + 1][r] = wv.y;
-            W_slm_t[kp0 + 2][r] = wv.z;
-            W_slm_t[kp0 + 3][r] = wv.w;
+        ushort wb[64];
+        intel_sub_group_2d_block_read_16b_32r16x2c(
+            (global void*)W, K * 2, N, K * 2, (int2)(k0, n0), wb);
+        int8 a0 = (int8)(0), a1 = (int8)(0);
+        if (m_valid) {
+            global const uint4* ap = (global const uint4*)(A + (long)m * K + k0);
+            a0 = as_int8((uint8)(ap[0], ap[1]));
+            a1 = as_int8((uint8)(ap[2], ap[3]));
         }
-        barrier(CLK_LOCAL_MEM_FENCE);
-
-        #pragma unroll
-        for (int kh = 0; kh < 2; ++kh) {
-            int kk = kh * 16;
-            int kp = kh * 8;
-            // ZERO bank conflicts: 16 lanes read consecutive W_slm_t[kp+i][rn] (rn = sg_n*16 + lane)!
-            int8 b_w = (int8)(
-                as_int(W_slm_t[kp + 0][rn]), as_int(W_slm_t[kp + 1][rn]),
-                as_int(W_slm_t[kp + 2][rn]), as_int(W_slm_t[kp + 3][rn]),
-                as_int(W_slm_t[kp + 4][rn]), as_int(W_slm_t[kp + 5][rn]),
-                as_int(W_slm_t[kp + 6][rn]), as_int(W_slm_t[kp + 7][rn])
-            );
-            short8 a0 = (short8)(
-                (short)A_slm[rm0 +  0][kk + lane], (short)A_slm[rm0 +  1][kk + lane],
-                (short)A_slm[rm0 +  2][kk + lane], (short)A_slm[rm0 +  3][kk + lane],
-                (short)A_slm[rm0 +  4][kk + lane], (short)A_slm[rm0 +  5][kk + lane],
-                (short)A_slm[rm0 +  6][kk + lane], (short)A_slm[rm0 +  7][kk + lane]
-            );
-            short8 a1 = (short8)(
-                (short)A_slm[rm0 +  8][kk + lane], (short)A_slm[rm0 +  9][kk + lane],
-                (short)A_slm[rm0 + 10][kk + lane], (short)A_slm[rm0 + 11][kk + lane],
-                (short)A_slm[rm0 + 12][kk + lane], (short)A_slm[rm0 + 13][kk + lane],
-                (short)A_slm[rm0 + 14][kk + lane], (short)A_slm[rm0 + 15][kk + lane]
-            );
-            short8 a2 = (short8)(
-                (short)A_slm[rm0 + 16][kk + lane], (short)A_slm[rm0 + 17][kk + lane],
-                (short)A_slm[rm0 + 18][kk + lane], (short)A_slm[rm0 + 19][kk + lane],
-                (short)A_slm[rm0 + 20][kk + lane], (short)A_slm[rm0 + 21][kk + lane],
-                (short)A_slm[rm0 + 22][kk + lane], (short)A_slm[rm0 + 23][kk + lane]
-            );
-            short8 a3 = (short8)(
-                (short)A_slm[rm0 + 24][kk + lane], (short)A_slm[rm0 + 25][kk + lane],
-                (short)A_slm[rm0 + 26][kk + lane], (short)A_slm[rm0 + 27][kk + lane],
-                (short)A_slm[rm0 + 28][kk + lane], (short)A_slm[rm0 + 29][kk + lane],
-                (short)A_slm[rm0 + 30][kk + lane], (short)A_slm[rm0 + 31][kk + lane]
-            );
-            c0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, b_w, c0);
-            c1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, b_w, c1);
-            c2 = intel_sub_group_bf16_bf16_matrix_mad_k16(a2, b_w, c2);
-            c3 = intel_sub_group_bf16_bf16_matrix_mad_k16(a3, b_w, c3);
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
+        acc0 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &wb[0])),  a0, acc0);
+        acc0 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &wb[32])), a1, acc0);
+        acc1 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &wb[8])),  a0, acc1);
+        acc1 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &wb[40])), a1, acc1);
+        acc2 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &wb[16])), a0, acc2);
+        acc2 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &wb[48])), a1, acc2);
+        acc3 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &wb[24])), a0, acc3);
+        acc3 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &wb[56])), a1, acc3);
     }
-
-    int col = n_wg + rn;
-    if (col < N) {
+    if (m_valid) {
+        global ushort* yrow = Y + (long)m * N + n0;
         #pragma unroll
         for (int r = 0; r < 8; ++r) {
-            if (m_wg + rm0 +      r < M) Y[(long)(m_wg + rm0 +      r) * N + col] = f32_to_bf16(c0[r]);
-            if (m_wg + rm0 +  8 + r < M) Y[(long)(m_wg + rm0 +  8 + r) * N + col] = f32_to_bf16(c1[r]);
-            if (m_wg + rm0 + 16 + r < M) Y[(long)(m_wg + rm0 + 16 + r) * N + col] = f32_to_bf16(c2[r]);
-            if (m_wg + rm0 + 24 + r < M) Y[(long)(m_wg + rm0 + 24 + r) * N + col] = f32_to_bf16(c3[r]);
+            if (n0 + r      < N) yrow[r]      = f32_to_bf16(acc0[r]);
+            if (n0 + 8  + r < N) yrow[8  + r] = f32_to_bf16(acc1[r]);
+            if (n0 + 16 + r < N) yrow[16 + r] = f32_to_bf16(acc2[r]);
+            if (n0 + 24 + r < N) yrow[24 + r] = f32_to_bf16(acc3[r]);
         }
     }
 }
