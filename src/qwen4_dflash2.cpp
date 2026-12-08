@@ -110,6 +110,14 @@ void* upload_rows(L0Runtime& l0, const std::vector<const TensorView*>& parts) {
     return d;
 }
 
+// XE_SERVE_TS_PROFILE=1: per-kernel GPU times of one eager drafter pass (a no-op without the profiler).
+void ts_report(L0Runtime& l0, const char* what, int a, std::chrono::steady_clock::time_point t0) {
+    if (!l0.ts_enabled_) return;
+    char tag[64];
+    std::snprintf(tag, sizeof(tag), "DFlash %s=%d", what, a);
+    l0.ts_dump(tag, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+}
+
 } // namespace
 
 Qwen4DFlash2Drafter::Qwen4DFlash2Drafter(Qwen4Engine& target, const std::string& kernel_dir,
@@ -836,9 +844,12 @@ void Qwen4DFlash2Drafter::ingest_context(int pos0, int n, int r0, bool defer) {
                 l0_.execute_recorded(g);
             }
         } else {
+            const auto t0 = std::chrono::steady_clock::now();
+            l0_.ts_begin();
             enqueue_ingest(n);
             l0_.sync();
             target_.imm_dirty_ = false;
+            ts_report(l0_, "ingest n", n, t0);
         }
         return;
     }
@@ -1097,9 +1108,12 @@ bool Qwen4DFlash2Drafter::propose_submit(int anchor_tok, int anchor_pos, int K) 
         return true;
     }
     l0_.drain_deferred();
+    const auto t0 = std::chrono::steady_clock::now();
+    l0_.ts_begin();
     enqueue_propose(K, splits);
     l0_.sync();
     target_.imm_dirty_ = false;
+    ts_report(l0_, "propose K", K, t0);
     return false;
 }
 

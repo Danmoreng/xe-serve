@@ -988,6 +988,7 @@ public:
     void finish_forward_batch_sync(int M, bool compute_lm_head, bool is_verify, int* out_next_tokens, float* dump_last_logits);
     void submit_commit_async(int n_commit, int verify_row = 0);
     void finish_commit_sync();
+    void ts_dump_commit(int n_commit, std::chrono::steady_clock::time_point t0);
     uint32_t read_tp_err() const;
     void reset_tp_sync_state();
 

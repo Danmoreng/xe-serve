@@ -6665,9 +6665,19 @@ void Qwen4Engine::commit_verify(const int* tok_ids, int pos0, int n_commit, bool
         return;
     }
     l0_.drain_deferred();
+    const auto t0 = std::chrono::steady_clock::now();
+    l0_.ts_begin(); // no-op without XE_SERVE_TS_PROFILE=1
     enqueue_commit_body(n_commit, verify_row);
     l0_.sync();
     imm_dirty_ = false;
+    ts_dump_commit(n_commit, t0);
+}
+
+void Qwen4Engine::ts_dump_commit(int n_commit, std::chrono::steady_clock::time_point t0) {
+    if (!l0_.ts_enabled_) return;
+    char tag[64];
+    std::snprintf(tag, sizeof(tag), "commit n=%d", n_commit);
+    l0_.ts_dump(tag, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
 }
 
 void Qwen4Engine::enqueue_mtp_body(int M, int bucket, bool from_target_h, bool compute_lm_head, bool compute_topk) {
@@ -7501,12 +7511,15 @@ void Qwen4TPGroup::commit_verify(const int* tok_ids, int pos0, int n_commit, boo
     for (int r = 0; r < tp_size_; ++r) {
         ranks_[r]->stage_commit_positions(tok_ids, pos0, n_commit);
     }
+    const auto t0 = std::chrono::steady_clock::now();
+    ranks_[0]->l0_.ts_begin(); // rank 0 only; no-op without XE_SERVE_TS_PROFILE=1
     for (int r = 0; r < tp_size_; ++r) ranks_[r]->submit_commit_async(n_commit, verify_row);
     for (int r = 0; r < tp_size_; ++r) {
         Qwen4Engine& rk = *ranks_[r];
         if (defer && rk.last_commit_recorded_) rk.commit_stage_seq_[rk.commit_stage_slot()] = rk.l0_.defer_last_submission();
         else rk.finish_commit_sync();
     }
+    ranks_[0]->ts_dump_commit(n_commit, t0);
 }
 
 void Qwen4TPGroup::mtp_forward(const int* tok_ids, const int* positions, int M,
