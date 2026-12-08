@@ -11,8 +11,10 @@ Catches:
 import glob
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -141,6 +143,75 @@ def check_h2d_lifetimes():
     print("[PASS] Async h2d(.data()) lifetime check (0 unsynced local-vector DMA uploads)")
 
 
+def check_docker_and_release_parity():
+    df_path = os.path.join(ROOT, "Dockerfile")
+    inst_path = os.path.join(ROOT, "install.sh")
+    cmake_path = os.path.join(ROOT, "CMakeLists.txt")
+    ver_hpp = os.path.join(ROOT, "src", "version.hpp")
+    df_txt = open(df_path).read()
+    inst_txt = open(inst_path).read()
+    cmake_txt = open(cmake_path).read()
+    ver_txt = open(ver_hpp).read()
+
+    # 1. Keep version pins aligned across src/version.hpp, CMakeLists.txt, and install.sh.
+    m_hpp = re.search(r'#define\s+XE_SERVE_VERSION\s+"([^"]+)"', ver_txt)
+    m_cm = re.search(r"project\s*\(\s*xe_serve\s+VERSION\s+([0-9]+\.[0-9]+\.[0-9]+)", cmake_txt)
+    m_in = re.search(r'^XE_SERVE_VERSION="v?([^"]+)"', inst_txt, re.M)
+    if not (m_hpp and m_cm and m_in):
+        raise AssertionError("Could not parse version strings in src/version.hpp, CMakeLists.txt, or install.sh")
+    if not (m_hpp.group(1) == m_cm.group(1) == m_in.group(1)):
+        raise AssertionError(
+            f"Version mismatch: version.hpp={m_hpp.group(1)}, CMakeLists.txt={m_cm.group(1)}, install.sh={m_in.group(1)}"
+        )
+
+    # 2. Keep Dockerfile kernel binary count gate aligned with 3 * len(KERNEL_STEMS) in install.sh.
+    m_stems = re.search(r'^KERNEL_STEMS="([^"]+)"', inst_txt, re.M)
+    m_cnt = re.search(r'test\s+"\$\{count\}"\s+-ge\s+(\d+)', df_txt)
+    if not (m_stems and m_cnt):
+        raise AssertionError("Could not parse KERNEL_STEMS in install.sh or kernel count check in Dockerfile")
+    expected_files = 3 * len(m_stems.group(1).split())
+    df_min = int(m_cnt.group(1))
+    if df_min != expected_files:
+        raise AssertionError(
+            f"Dockerfile kernel file gate (-ge {df_min}) != 3 * KERNEL_STEMS ({expected_files}) in install.sh"
+        )
+
+    # 3. Verify CMake configures cleanly using ONLY the files/dirs COPY'd into Dockerfile's builder stage.
+    builder_stage = df_txt.split("FROM ", 2)[1] if df_txt.count("FROM ") >= 2 else df_txt
+    copied = []
+    for line in builder_stage.splitlines():
+        s = line.strip()
+        if s.startswith("COPY ") and "--from=" not in s:
+            parts = s.split()[1:]
+            if len(parts) >= 2:
+                copied.extend(parts[:-1])
+    if not copied:
+        raise AssertionError("No COPY instructions found in Dockerfile builder stage")
+    if shutil.which("cmake"):
+        with tempfile.TemporaryDirectory(prefix="xe_docker_ctx_") as tmp:
+            ctx = os.path.join(tmp, "src")
+            bld = os.path.join(tmp, "build")
+            os.makedirs(ctx)
+            for item in copied:
+                src_p = os.path.join(ROOT, item)
+                if not os.path.exists(src_p):
+                    raise AssertionError(f"Dockerfile COPY source missing from repo: {item}")
+                os.symlink(src_p, os.path.join(ctx, os.path.basename(item)))
+            r = subprocess.run(
+                ["cmake", "-S", ctx, "-B", bld, "-DCMAKE_BUILD_TYPE=Release"],
+                capture_output=True,
+                text=True,
+            )
+            if r.returncode != 0:
+                raise AssertionError(
+                    "CMake configure failed inside minimal Dockerfile COPY context (missing file or unguarded test target):\n"
+                    + (r.stderr or r.stdout)[-1500:]
+                )
+    print(
+        f"[PASS] Docker context, kernel count ({expected_files} files), & version parity ({m_hpp.group(1)}) check"
+    )
+
+
 if __name__ == "__main__":
     check_macro_self_shadowing()
     check_kernel_abi()
@@ -148,4 +219,5 @@ if __name__ == "__main__":
     check_install_sh()
     check_privacy()
     check_h2d_lifetimes()
+    check_docker_and_release_parity()
     print("ALL STATIC STABILITY GATES PASSED!")
