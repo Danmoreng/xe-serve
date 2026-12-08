@@ -7007,7 +7007,8 @@ void Qwen4Engine::prepare_forward_batch_cl(int M, int bucket, bool compute_lm_he
     if (tp_size_ > 1) {
         if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
         // Bounded cache (P1-1): only cache standard chunk / decode sizes so remainder M never leaks CL memory!
-        const bool cacheable = !mrope_step_active_ && slots_.empty() && (M == max_batch_ || M <= max_decode_batch_ || M == 512 || M == 1024 || M == 2048);
+        const bool cacheable = !l0_.ts_enabled_ && !mrope_step_active_ && slots_.empty() &&
+                               (M == max_batch_ || M <= max_decode_batch_ || M == 512 || M == 1024 || M == 2048);
         if (cacheable) {
             uint64_t key = ((uint64_t)M << 16) | ((uint64_t)bucket << 4) | (compute_lm_head ? 2ULL : 0ULL) | (is_verify ? 1ULL : 0ULL);
             auto it = graph_tp_prefill_.find(key);
@@ -7446,6 +7447,8 @@ void Qwen4TPGroup::forward_batch(const int* tok_ids, const int* positions, int M
     for (int r = 0; r < tp_size_; ++r) ranks_[r]->ensure_slot_kv_capacity(ranks_[r]->active_slot_, pos_max + 1);
     int bucket  = ranks_[0]->depth_bucket(pos_max);
 
+    auto t_ts0 = std::chrono::steady_clock::now();
+    if (ranks_[0]->l0_.ts_enabled_) ranks_[0]->l0_.ts_begin();
     try {
         // 2. Phase 1: record/prepare CLs on ALL ranks BEFORE submitting any rank (P1-2: zero barrier spin during recording!)
         for (int r = 0; r < tp_size_; ++r) {
@@ -7465,6 +7468,12 @@ void Qwen4TPGroup::forward_batch(const int* tok_ids, const int* positions, int M
             ranks_[r]->recover_step_on_error(true);
         }
         throw;
+    }
+    if (ranks_[0]->l0_.ts_enabled_) {
+        double wms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ts0).count();
+        char tag[96];
+        std::snprintf(tag, sizeof(tag), "TP%d M=%d pos0=%d bkt=%d ver=%d", tp_size_, M, positions[0], bucket, is_verify ? 1 : 0);
+        ranks_[0]->l0_.ts_dump(tag, wms);
     }
     if (!compute_lm_head) return;
 
