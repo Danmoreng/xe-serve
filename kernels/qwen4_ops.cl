@@ -1029,6 +1029,10 @@ inline void qsa_hist1(local uint* hist, uint bin) {
     }
 }
 
+inline bool qsa_topk_hit(uint bits, uint thresh_hi) {
+    return ((bits & 0x80000000u) == 0u) && (bits >= thresh_hi);
+}
+
 // 9d. QSA Deterministic Ascending-Order Parallel Top-512 (2-scan 11-bit uint4 radix + SLM bitonic sort)
 //     Exact tie-breaking in ascending group index (matches PyTorch stable=True), fast to 327K+!
 //     All valid indexer scores are >= 0.0f (ReLU sum), so IEEE-754 sign bit is 0 and top 11 bits
@@ -1151,14 +1155,14 @@ kernel void qwen4_qsa_topk512_select(
             global const uint4* row4 = (global const uint4*)row;
             for (int idx4 = lid; idx4 < n4; idx4 += 256) {
                 uint4 v = row4[idx4];
-                my += (uint)(v.x >= thresh_hi) + (uint)(v.y >= thresh_hi)
-                    + (uint)(v.z >= thresh_hi) + (uint)(v.w >= thresh_hi);
+                my += (uint)qsa_topk_hit(v.x, thresh_hi) + (uint)qsa_topk_hit(v.y, thresh_hi)
+                    + (uint)qsa_topk_hit(v.z, thresh_hi) + (uint)qsa_topk_hit(v.w, thresh_hi);
             }
             int tail = (n4 << 2) + lid;
-            if (tail < comp_g && as_uint(row[tail]) >= thresh_hi) my += 1u;
+            if (tail < comp_g && qsa_topk_hit(as_uint(row[tail]), thresh_hi)) my += 1u;
         } else {
             for (int g = lid; g < comp_g; g += 256) {
-                if (as_uint(row[g]) >= thresh_hi) my += 1u;
+                if (qsa_topk_hit(as_uint(row[g]), thresh_hi)) my += 1u;
             }
         }
         uint in_sg = sub_group_scan_exclusive_add(my);
@@ -1168,7 +1172,7 @@ kernel void qwen4_qsa_topk512_select(
             uint sv = sg_cnt[lane];
             uint ex = sub_group_scan_exclusive_add(sv);
             sg_cnt[lane] = ex;
-            if (lane == 15) cand_cnt = ex + sv;
+            if (lane == 15) cand_cnt = min(ex + sv, 2048u);
         }
         barrier(CLK_LOCAL_MEM_FENCE);
         uint slot = sg_cnt[sg] + in_sg;
@@ -1177,20 +1181,20 @@ kernel void qwen4_qsa_topk512_select(
             for (int idx4 = lid; idx4 < n4; idx4 += 256) {
                 uint4 v = row4[idx4];
                 int g0 = idx4 << 2;
-                if (v.x >= thresh_hi) { cand_bits[slot] = v.x; cand_g[slot] = g0 + 0; ++slot; }
-                if (v.y >= thresh_hi) { cand_bits[slot] = v.y; cand_g[slot] = g0 + 1; ++slot; }
-                if (v.z >= thresh_hi) { cand_bits[slot] = v.z; cand_g[slot] = g0 + 2; ++slot; }
-                if (v.w >= thresh_hi) { cand_bits[slot] = v.w; cand_g[slot] = g0 + 3; ++slot; }
+                if (qsa_topk_hit(v.x, thresh_hi)) { if (slot < 2048u) { cand_bits[slot] = v.x; cand_g[slot] = g0 + 0; } ++slot; }
+                if (qsa_topk_hit(v.y, thresh_hi)) { if (slot < 2048u) { cand_bits[slot] = v.y; cand_g[slot] = g0 + 1; } ++slot; }
+                if (qsa_topk_hit(v.z, thresh_hi)) { if (slot < 2048u) { cand_bits[slot] = v.z; cand_g[slot] = g0 + 2; } ++slot; }
+                if (qsa_topk_hit(v.w, thresh_hi)) { if (slot < 2048u) { cand_bits[slot] = v.w; cand_g[slot] = g0 + 3; } ++slot; }
             }
             int tail = (n4 << 2) + lid;
             if (tail < comp_g) {
                 uint b = as_uint(row[tail]);
-                if (b >= thresh_hi) { cand_bits[slot] = b; cand_g[slot] = tail; ++slot; }
+                if (qsa_topk_hit(b, thresh_hi)) { if (slot < 2048u) { cand_bits[slot] = b; cand_g[slot] = tail; } ++slot; }
             }
         } else {
             for (int g = lid; g < comp_g; g += 256) {
                 uint b = as_uint(row[g]);
-                if (b >= thresh_hi) { cand_bits[slot] = b; cand_g[slot] = g; ++slot; }
+                if (qsa_topk_hit(b, thresh_hi)) { if (slot < 2048u) { cand_bits[slot] = b; cand_g[slot] = g; } ++slot; }
             }
         }
         barrier(CLK_LOCAL_MEM_FENCE);
