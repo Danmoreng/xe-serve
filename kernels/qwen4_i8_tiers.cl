@@ -296,9 +296,7 @@ DEFINE_Q4T_I8_DECODE(qwen4_i8_row_decode, 0)
 //   - qwen4_i8_row_decode_nosplit (N >= 4096): 8 N-blocks/WG (128 cols), 0 SLM, 0 barriers,
 //     2-stage pipelined W_vnni block reads over kb = 0..K/32-1.
 //     Grid: (ceil(N / 128), ceil(M / 8), 1), Local: (128, 1, 1).
-//   - qwen4_i8_row_decode_ks4 (1024 <= N < 4096): 2 N-blocks x 4 contiguous K-splits = 8 SGs/WG,
-//     4 KiB SLM, 2-stage pipelined W_vnni reads, fixed ascending 0..3 SLM reduction.
-//     Grid: (ceil(N / 32), ceil(M / 8), 1), Local: (128, 1, 1).
+//   - N < 4096 runs qwen4_i8_row_decode_pf (section 1c).
 // -------------------------------------------------------------------------
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_i8_row_decode_nosplit(
@@ -352,6 +350,116 @@ kernel void qwen4_i8_row_decode_nosplit(
     for (int r = 0; r < 8; ++r) {
         if (r < nact) {
             Y[(long)(row0 + r) * N + col] = q4t_f32_to_bf16(acc[r] * sc0);
+        }
+    }
+}
+
+// -------------------------------------------------------------------------
+// 1c. Pipelined W8A16 Per-Row Decode for N < 4096 (int8_had128, 128-GRF, 0-spill, M-invariant M = 1..8)
+//   qwen4_i8_row_decode_pf: Local = 128 = (8 / KS) N-blocks x KS strided K-splits, KS in {2, 4, 8}.
+//   Each SG walks the 64-K steps t = s, s + KS, ... and issues the next step's two W_vnni tiles (and,
+//   for M = 1, its X block) before the DPAS chain of the current step, so every thread keeps 4 tiles
+//   (2 KiB) in flight instead of 2. The K-split partials are reduced in SLM in the fixed order
+//   s = 0..KS-1, starting from split 0 (no +0.0 seed).
+//   KS = 8 is bit-identical to qwen4_i8_row_decode (same per-SG DPAS chain, same reduction order);
+//   KS < 8 is chosen by the host from K alone (K / 64 < 8), never from M, so serial decode and
+//   M = 2..8 verify always run the same reduction tree.
+//   Grid: (ceil(N / (16 * (8 / KS))), ceil(M / 8), 1), Local: (128, 1, 1). N % 16 == 0, K % 128 == 0.
+// -------------------------------------------------------------------------
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void qwen4_i8_row_decode_pf(
+    global const ushort* restrict X,      // [M, K] BF16
+    global const uint*   restrict W_vnni, // [N/16, K/32, 128] uint32 VNNI
+    global const float*  restrict W_sc,   // [N] FP32
+    global ushort*       restrict Y,      // [M, N] BF16
+    const int M,
+    const int N,
+    const int K,
+    const int KS                          // 2, 4 or 8 K-splits per N-block
+) {
+    const int sg   = (int)get_sub_group_id();       // 0..7
+    const int lane = (int)get_sub_group_local_id(); // 0..15
+    const int nbw  = 8 / KS;                        // N-blocks per WG
+    const int nbi  = sg / KS;
+    const int s    = sg - nbi * KS;
+    const int nb   = (int)get_group_id(0) * nbw + nbi;
+    const int row0 = (int)get_group_id(1) * 8;
+    const int nact = min(8, M - row0);
+    if (nact <= 0) return;
+    const bool live = (nb * 16 < N);
+    const int kb_tot = K >> 5;
+    const int t_tot  = K >> 6;
+    global const uint* wt = W_vnni + (long)(live ? nb : 0) * kb_tot * 128;
+    local float slm[8][8][16];
+
+    if (nact == 1) {
+        global const ushort* xr0 = X + (long)row0 * K;
+        float a1 = 0.0f;
+        if (live && s < t_tot) {
+            int t = s;
+            ushort4 x = intel_sub_group_block_read_us4(xr0 + (t << 6));
+            uint8 w0 = intel_sub_group_block_read8(wt + (long)(t << 1) * 128);
+            uint8 w1 = intel_sub_group_block_read8(wt + (long)((t << 1) + 1) * 128);
+            for (; t < t_tot; t += KS) {
+                const int tn = min(t + KS, t_tot - 1);
+                const ushort4 xn = intel_sub_group_block_read_us4(xr0 + (tn << 6));
+                const uint8 w0n = intel_sub_group_block_read8(wt + (long)(tn << 1) * 128);
+                const uint8 w1n = intel_sub_group_block_read8(wt + (long)((tn << 1) + 1) * 128);
+                a1 = intel_sub_group_bf16_bf16_matrix_mad_k16((short)x.s0, q4t_i8x16_to_bf16(w0.lo), a1);
+                a1 = intel_sub_group_bf16_bf16_matrix_mad_k16((short)x.s1, q4t_i8x16_to_bf16(w0.hi), a1);
+                a1 = intel_sub_group_bf16_bf16_matrix_mad_k16((short)x.s2, q4t_i8x16_to_bf16(w1.lo), a1);
+                a1 = intel_sub_group_bf16_bf16_matrix_mad_k16((short)x.s3, q4t_i8x16_to_bf16(w1.hi), a1);
+                x = xn; w0 = w0n; w1 = w1n;
+            }
+        }
+        slm[sg][0][lane] = a1;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (live && s == 0) {
+            const int b = nbi * KS;
+            float sum = slm[b][0][lane];
+            for (int i = 1; i < KS; ++i) sum += slm[b + i][0][lane];
+            const int col = nb * 16 + lane;
+            Y[(long)row0 * N + col] = q4t_f32_to_bf16(sum * W_sc[col]);
+        }
+        return;
+    }
+
+    const int xb = K * 2;
+    float8 acc = (float8)(0.0f);
+    if (live && s < t_tot) {
+        int t = s;
+        uint8 w0 = intel_sub_group_block_read8(wt + (long)(t << 1) * 128);
+        uint8 w1 = intel_sub_group_block_read8(wt + (long)((t << 1) + 1) * 128);
+        for (; t < t_tot; t += KS) {
+            const int tn = min(t + KS, t_tot - 1);
+            ushort ab0[16], ab1[16];
+            intel_sub_group_2d_block_read_16b_8r16x2c((global void*)X, xb, M, xb, (int2)(t << 6, row0), ab0);
+            intel_sub_group_2d_block_read_16b_8r16x2c((global void*)X, xb, M, xb, (int2)((t << 6) + 32, row0), ab1);
+            const uint8 w0n = intel_sub_group_block_read8(wt + (long)(tn << 1) * 128);
+            const uint8 w1n = intel_sub_group_block_read8(wt + (long)((tn << 1) + 1) * 128);
+            acc = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &ab0[0])), q4t_i8x16_to_bf16(w0.lo), acc);
+            acc = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &ab0[8])), q4t_i8x16_to_bf16(w0.hi), acc);
+            acc = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &ab1[0])), q4t_i8x16_to_bf16(w1.lo), acc);
+            acc = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &ab1[8])), q4t_i8x16_to_bf16(w1.hi), acc);
+            w0 = w0n; w1 = w1n;
+        }
+    }
+    slm[sg][0][lane] = acc.s0; slm[sg][1][lane] = acc.s1;
+    slm[sg][2][lane] = acc.s2; slm[sg][3][lane] = acc.s3;
+    slm[sg][4][lane] = acc.s4; slm[sg][5][lane] = acc.s5;
+    slm[sg][6][lane] = acc.s6; slm[sg][7][lane] = acc.s7;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (live && s == 0) {
+        const int b = nbi * KS;
+        const int col = nb * 16 + lane;
+        const float sc0 = W_sc[col];
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (r < nact) {
+                float sum = slm[b][r][lane];
+                for (int i = 1; i < KS; ++i) sum += slm[b + i][r][lane];
+                Y[(long)(row0 + r) * N + col] = q4t_f32_to_bf16(sum * sc0);
+            }
         }
     }
 }
@@ -2427,3 +2535,140 @@ kernel void qwen4_hc_up_w8a16_dec_fast_sk4_m1(
     }
 }
 
+// 8l. Fused Split-K4 Reduce + Fast W8A16 HC Up + 4-Stream Mix + Optional FWHT128 for M = 2..8 (128-GRF, 0-spill)
+//     Removes the qwen4_hc_down_sk4_reduce launch from every M = 2..8 verify HC (81 per DFlash-2 step).
+//     Every WG rebuilds Y_lr [M, K_lr] in SLM from the L2-resident split-K partials with the exact
+//     arithmetic of qwen4_hc_down_sk4_reduce (sum = p0 + p1 + p2 + p3, x = sum * (sc * 0.25), FP32
+//     x / (1 + exp(-x)), RNE to BF16), then runs the M > 1 body of qwen4_hc_up_w8a16_dec_fast with the
+//     A operand read from SLM instead of global memory. Row r of the dpas.8x8 chain sees the same
+//     A values, the same W tiles and the same k-ascending order as the M = 1 dpas.8x1 chain of
+//     qwen4_hc_up_w8a16_dec_fast_sk4_m1, so the M = 1..8 outputs stay bit-identical.
+//     Grid: (H/32, 1, 1), Local: (128, 1, 1). K_lr <= 320, K_lr % 32 == 0.
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void qwen4_hc_up_w8a16_dec_fast_sk4_m8(
+    global const float*  restrict dn_part,   // [4, 8, K_lr] FP32 from hc_down_w8a16_dec_sk4
+    global const float*  restrict W_dn_sc,   // [K_lr] FP32 down-proj row scales
+    global const uint*   restrict W_up_vnni, // [4*H/16, K_lr/32, 8, 16] uint32
+    global const float*  restrict W_up_sc,   // [4*H] FP32
+    global const ushort* restrict hn,        // [M, 4*H] BF16
+    global ushort*                mixed_out, // [M, H] BF16
+    const int M,
+    const int H,
+    global const char*   restrict rot_signs, // [H] int8, or 0
+    global ushort*                rot_out,   // [M, H] BF16 rotated, or 0
+    global uint*                  cnt,       // [H/128] arrival counters
+    const int K_lr                           // 256 (Qwen4-35B-A3B) or 320 (Flash-Next)
+) {
+    const int wg_id = (int)get_group_id(0);
+    const int lid   = (int)get_local_id(0);
+    const int sg    = lid >> 4;              // 0..7
+    const int lane  = lid & 15;              // 0..15
+    const int sn    = sg >> 2;               // 0..1 (N-block within WG)
+    const int s     = sg & 3;                // 0..3 (stream)
+    const int nb_h  = wg_id * 2 + sn;
+    const int d     = nb_h * 16 + lane;
+    const int h16   = H >> 4;
+    const int nb    = s * h16 + nb_h;
+    const int nkb   = K_lr >> 5;             // 8 (256) or 10 (320)
+    const int hnb   = 4 * H * 2;
+    const int col_s = s * H + d;
+    global const uint* w_nb = W_up_vnni + (long)nb * nkb * 128;
+
+    local ushort A_slm[8][320] __attribute__((aligned(64)));        // 5 KiB: [r][k]
+    local float  mix_slm[2][4][8][16] __attribute__((aligned(64))); // 4 KiB: [sn][s][r][lane]
+
+    intel_sub_group_2d_block_prefetch_16b_16r16x1c((global void*)hn, hnb, M, hnb, (int2)(s * H + nb_h * 16, 0));
+    intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)w_nb, 64, nkb * 8, 64, (int2)(0, 0));
+    if (2 < nkb) {
+        intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)w_nb, 64, nkb * 8, 64, (int2)(0, 16));
+    }
+    const float wsc = W_up_sc[col_s];
+    uint8 wv = intel_sub_group_block_read8(w_nb);
+
+    // Cooperative Split-K4 reduction + exact FP32 SiLU for rows 0..7 (rows >= M are zero-filled).
+    for (int i = lid * 2; i < 8 * K_lr; i += 256) {
+        const int r = i / K_lr;
+        const int k = i - r * K_lr;
+        ushort y0 = 0, y1 = 0;
+        if (r < M) {
+            const float2 sc = vload2(0, W_dn_sc + k) * 0.25f;
+            float2 sum = vload2(0, dn_part + ((long)0 * 8 + r) * K_lr + k);
+            sum += vload2(0, dn_part + ((long)1 * 8 + r) * K_lr + k);
+            sum += vload2(0, dn_part + ((long)2 * 8 + r) * K_lr + k);
+            sum += vload2(0, dn_part + ((long)3 * 8 + r) * K_lr + k);
+            const float2 x = sum * sc;
+            y0 = q4t_f32_to_bf16(x.s0 / (1.0f + exp(-x.s0)));
+            y1 = q4t_f32_to_bf16(x.s1 / (1.0f + exp(-x.s1)));
+        }
+        A_slm[r][k + 0] = y0;
+        A_slm[r][k + 1] = y1;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    float8 acc = (float8)(0.0f);
+    for (int kb = 0; kb < nkb; ++kb) {
+        if (((kb & 1) == 0) && (kb + 4 < nkb)) {
+            intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)w_nb, 64, nkb * 8, 64, (int2)(0, (kb + 4) * 8));
+        }
+        const uint8 wn = intel_sub_group_block_read8(w_nb + (long)min(kb + 1, nkb - 1) * 128);
+        short8 a0, a1;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            a0[r] = (short)A_slm[r][(kb << 5) + lane];
+            a1[r] = (short)A_slm[r][(kb << 5) + 16 + lane];
+        }
+        acc = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, q4t_i8x16_to_bf16(wv.lo), acc);
+        acc = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, q4t_i8x16_to_bf16(wv.hi), acc);
+        wv = wn;
+    }
+    ushort h_blk[8];
+    intel_sub_group_2d_block_read_16b_8r16x1c((global void*)hn, hnb, M, hnb, (int2)(s * H + nb_h * 16, 0), h_blk);
+    float8 mv;
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        float val = 0.0f;
+        if (r < M) {
+            const float u = acc[r] * wsc;
+            const float g = 1.0f / (1.0f + exp(-u));
+            val = g * q4t_bf16_to_f32(h_blk[r]);
+        }
+        mv[r] = val;
+    }
+    intel_sub_group_block_write8((local uint*)&mix_slm[sn][s][0][0], as_uint8(mv));
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (s == 0) {
+        float8 tot = as_float8(intel_sub_group_block_read8((const local uint*)&mix_slm[sn][0][0][0]));
+        tot += as_float8(intel_sub_group_block_read8((const local uint*)&mix_slm[sn][1][0][0]));
+        tot += as_float8(intel_sub_group_block_read8((const local uint*)&mix_slm[sn][2][0][0]));
+        tot += as_float8(intel_sub_group_block_read8((const local uint*)&mix_slm[sn][3][0][0]));
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (r < M) mixed_out[(long)r * H + d] = q4t_f32_to_bf16(tot[r] * 0.25f);
+        }
+    }
+    if (rot_out == 0) return;
+
+    local int s_last;
+    work_group_barrier(CLK_GLOBAL_MEM_FENCE | CLK_LOCAL_MEM_FENCE, memory_scope_device);
+    if (lid == 0) {
+        uint old = atomic_fetch_add_explicit((volatile global atomic_uint*)(cnt + (wg_id >> 2)), 1u,
+                                             memory_order_acq_rel, memory_scope_device);
+        s_last = ((old & 3u) == 3u) ? 1 : 0;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (s_last == 0) return;
+    atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acquire, memory_scope_device);
+
+    const int base = (wg_id >> 2) << 7;
+    if (sg < M) {
+        float v[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int k = base + j * 16 + lane;
+            v[j] = q4t_bf16_to_f32(mixed_out[(long)sg * H + k]) * (float)rot_signs[k];
+        }
+        q4t_fwht128_sg16(v, lane);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) rot_out[(long)sg * H + base + j * 16 + lane] = q4t_f32_to_bf16(v[j]);
+    }
+}

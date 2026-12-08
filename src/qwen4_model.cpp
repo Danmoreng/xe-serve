@@ -1400,6 +1400,7 @@ void Qwen4Engine::load_i8_tier_kernels() {
     k_i8_g128_dec_ = l0_.get_kernel(mod_i8_tiers128_, "qwen4_i8_g128_decode");
     k_i8_row_dec_  = l0_.get_kernel(mod_i8_tiers128_, "qwen4_i8_row_decode");
     k_i8_row_dec_nosplit_ = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_i8_row_decode_nosplit");
+    k_i8_row_dec_pf_      = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_i8_row_decode_pf");
     k_i8_moe_dec_  = l0_.get_kernel(mod_i8_tiers128_, "qwen4_i8_moe_decode");
     k_i8_silu_had_ = l0_.get_kernel(mod_i8_tiers128_, "qwen4_i8_silu_mul_had128");
     k_i8_silu_had_actq8_ = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_i8_silu_mul_had128_actq8");
@@ -1410,6 +1411,7 @@ void Qwen4Engine::load_i8_tier_kernels() {
     k_hc_down_sk4_reduce_    = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_hc_down_sk4_reduce");
     k_hc_up_w8a16_dec_fast_  = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_hc_up_w8a16_dec_fast");
     k_hc_up_w8a16_dec_fast_sk4_m1_ = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_hc_up_w8a16_dec_fast_sk4_m1");
+    k_hc_up_w8a16_dec_fast_sk4_m8_ = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_hc_up_w8a16_dec_fast_sk4_m8");
     k_hc_down_w8a16_dec_sk8_ = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_hc_down_w8a16_dec_sk8");
     k_hc_up_w8a16_dec_f_sk8_m1_ = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_hc_up_w8a16_dec_f_sk8_m1");
     k_hc_down_sk8_reduce_    = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_hc_down_sk8_reduce");
@@ -1651,6 +1653,15 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
     use_int8_hc_  = (std::getenv("XE_BF16_HC")  == nullptr);
     use_w8a16_hc_ = use_int8_hc_ && (std::getenv("XE_LEGACY_W8A8_HC") == nullptr);
     if (use_w8a16_hc_) i8_tiers_needed_ = true;
+    no_hc_sk4_m8_ = (std::getenv("XE_NO_HC_SK4_M8") != nullptr && std::atoi(std::getenv("XE_NO_HC_SK4_M8")) != 0);
+    if (std::getenv("XE_NO_I8_DEC_PF") != nullptr && std::atoi(std::getenv("XE_NO_I8_DEC_PF")) != 0) {
+        i8_dec_ks_ = 0;
+    } else if (const char* ks = std::getenv("XE_I8_DEC_KS")) {
+        i8_dec_ks_ = std::atoi(ks);
+        if (i8_dec_ks_ != 2 && i8_dec_ks_ != 4 && i8_dec_ks_ != 8) {
+            throw std::runtime_error("Fail-closed: XE_I8_DEC_KS must be 2, 4 or 8 (got '" + std::string(ks) + "')");
+        }
+    }
     use_int8_lmh_ = (std::getenv("XE_BF16_LMH") == nullptr);
     if (const char* dv = std::getenv("XE_DRAFT_VOCAB")) {
         int v = std::atoi(dv);
@@ -3204,6 +3215,14 @@ void Qwen4Engine::launch_i8_tier_linear(const Q4Linear& lin, void* x, void* out,
             if (!no_i8_fast_dec && lin.N >= 4096 && k_i8_row_dec_nosplit_ != nullptr) {
                 const uint32_t gx = (uint32_t)((lin.N + 127) / 128);
                 l0_.launch(k_i8_row_dec_nosplit_, gx, gy, 1, 128, 1, 1, xr, lin.q_pack, lin.d_row, out, M, lin.N, lin.K);
+            } else if (k_i8_row_dec_pf_ != nullptr && i8_dec_ks_ > 0) {
+                // K-split count depends on K only (never on M): serial decode and M = 2..8 verify share one
+                // reduction tree. KS = 8 matches qwen4_i8_row_decode bit for bit.
+                const int t_tot = lin.K / 64;
+                const int ks = (t_tot >= i8_dec_ks_) ? i8_dec_ks_ : (t_tot >= 4 ? 4 : 2);
+                const int cols = 16 * (8 / ks);
+                const uint32_t gx = (uint32_t)((lin.N + cols - 1) / cols);
+                l0_.launch(k_i8_row_dec_pf_, gx, gy, 1, 128, 1, 1, xr, lin.q_pack, lin.d_row, out, M, lin.N, lin.K, ks);
             } else {
                 const uint32_t gx = (uint32_t)((lin.N + 15) / 16);
                 l0_.launch(k_i8_row_dec_, gx, gy, 1, 128, 1, 1, xr, lin.q_pack, lin.d_row, out, M, lin.N, lin.K);
@@ -3295,6 +3314,11 @@ void* Qwen4Engine::launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_b
                     l0_.launch(k_hc_up_w8a16_dec_fast_sk4_m1_, (uint32_t)(cfg_.hidden_size / 32), 1, 1, 128, 1, 1,
                                d_hc_dn_part_, hc.down_proj.d_row, hc.up_proj.q_pack, hc.up_proj.d_row,
                                d_hc_norm_, mixed_out, cfg_.hidden_size,
+                               rot ? rot_signs : nullptr, rot ? rot_out : nullptr, up_cnt, cfg_.hc_lowrank);
+                } else if (M > 1 && k_hc_up_w8a16_dec_fast_sk4_m8_ != nullptr && !no_hc_sk4_m8_) {
+                    l0_.launch(k_hc_up_w8a16_dec_fast_sk4_m8_, (uint32_t)(cfg_.hidden_size / 32), 1, 1, 128, 1, 1,
+                               d_hc_dn_part_, hc.down_proj.d_row, hc.up_proj.q_pack, hc.up_proj.d_row,
+                               d_hc_norm_, mixed_out, M, cfg_.hidden_size,
                                rot ? rot_signs : nullptr, rot ? rot_out : nullptr, up_cnt, cfg_.hc_lowrank);
                 } else {
                     l0_.launch(k_hc_down_sk4_reduce_, (uint32_t)M, 1, 1, 64, 1, 1,

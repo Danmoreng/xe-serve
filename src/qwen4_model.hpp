@@ -343,6 +343,7 @@ public:
     ze_kernel_handle_t k_i8_g128_dec_ = nullptr;   // qwen4_i8_g128_decode: int8_g128 dense, M = 1..16 (VNNI)
     ze_kernel_handle_t k_i8_row_dec_  = nullptr;   // qwen4_i8_row_decode:  int8_had128 dense, M = 1..16 (VNNI)
     ze_kernel_handle_t k_i8_row_dec_nosplit_ = nullptr; // qwen4_i8_row_decode_nosplit: N >= 4096, 0-SLM 0-barrier (128-GRF)
+    ze_kernel_handle_t k_i8_row_dec_pf_      = nullptr; // qwen4_i8_row_decode_pf: N < 4096, pipelined KS-split (128-GRF)
     ze_kernel_handle_t k_i8_g128_pre_ = nullptr;   // qwen4_i8_g128_prefill: int8_g128 dense, M > 16 (VNNI)
     ze_kernel_handle_t k_i8_row_pre_  = nullptr;   // qwen4_i8_row_prefill:  int8_had128 dense, M > 16 (VNNI)
     ze_kernel_handle_t k_i8_row_w8a8_pre_ = nullptr; // qwen4_i8_row_w8a8_prefill: W8A8 INT8 DPAS (314 TOPS)
@@ -359,6 +360,7 @@ public:
     ze_kernel_handle_t k_hc_down_sk4_reduce_    = nullptr; // qwen4_hc_down_sk4_reduce (M=2..8 exact FP32 SiLU -> Y_lr)
     ze_kernel_handle_t k_hc_up_w8a16_dec_fast_  = nullptr; // qwen4_hc_up_w8a16_dec_fast (2N x 4S, direct L1 Y_lr, 0 A_slm)
     ze_kernel_handle_t k_hc_up_w8a16_dec_fast_sk4_m1_ = nullptr; // qwen4_hc_up_w8a16_dec_fast_sk4_m1 (fused SK4 reduce + up for M=1)
+    ze_kernel_handle_t k_hc_up_w8a16_dec_fast_sk4_m8_ = nullptr; // qwen4_hc_up_w8a16_dec_fast_sk4_m8 (fused SK4 reduce + up for M=2..8)
     ze_kernel_handle_t k_hc_down_w8a16_dec_sk8_ = nullptr; // qwen4_hc_down_w8a16_dec_sk8 (zero-atomic Split-K8)
     ze_kernel_handle_t k_hc_up_w8a16_dec_f_sk8_m1_ = nullptr; // qwen4_hc_up_w8a16_dec_f_sk8_m1 (fused L2 reduce + up)
     ze_kernel_handle_t k_hc_down_sk8_reduce_    = nullptr; // qwen4_hc_down_sk8_reduce (tiny M=2..8 reduce -> Y_lr)
@@ -367,6 +369,8 @@ public:
     ze_kernel_handle_t k_hc_up_w8a16_pre_      = nullptr; // qwen4_hc_up_w8a16_pre (256-GRF, 0-spill)
     ze_kernel_handle_t k_hc_up_w8a16_pre_v2_   = nullptr; // qwen4_hc_up_w8a16_pre_v2 (128-GRF, 16-SG parallel-stream, 0-spill)
     bool use_w8a16_hc_ = true;
+    bool no_hc_sk4_m8_ = false;  // XE_NO_HC_SK4_M8=1: M = 2..8 HC uses sk4_reduce + hc_up_w8a16_dec_fast
+    int  i8_dec_ks_    = 8;      // qwen4_i8_row_decode_pf K-splits (XE_I8_DEC_KS); 0 = legacy kernel (XE_NO_I8_DEC_PF=1)
     std::string kernel_dir_;
     bool i8_tiers_needed_ = false;    // a loaded tensor is a checkpoint INT8 tier
     bool i8_tiers_loaded_ = false;

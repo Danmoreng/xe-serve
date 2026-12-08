@@ -9,6 +9,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
+- **Pipelined W8A16 dense decode for `N < 4096` (`qwen4_i8_row_decode_pf`):** the shared-expert `gate_up` / `down` and GDN / attention `o_proj` decode projections (3 of the 4 dense W8A16 calls per layer, 120 per step) now prefetch the next 64-K step's two `W_vnni` tiles before the current DPAS chain (4 tiles in flight per thread instead of 2). The K-split count comes from `K` only (`8` by default, `4`/`2` when `K / 64 < 8`, e.g. TP-sharded `sh_down`), never from `M`, so serial decode and `M = 2..8` verify run one reduction tree; `KS = 8` is bit-identical to `qwen4_i8_row_decode`. A/B: `XE_NO_I8_DEC_PF=1` (legacy kernel), `XE_I8_DEC_KS=2|4|8`.
+- **Fused split-K4 reduce + HC up for `M = 2..8` (`qwen4_hc_up_w8a16_dec_fast_sk4_m8`):** removes the `qwen4_hc_down_sk4_reduce` launch from every verify HC (81 per DFlash-2 / MTP verify step), with the same arithmetic as `sk4_reduce` + `qwen4_hc_up_w8a16_dec_fast`. A/B: `XE_NO_HC_SK4_M8=1`.
 - **Non-P2P GPU-Direct Host-USM Tensor Parallelism (`--tp 2` / `--tp N`, zero CPU sync, zero PCIe AtomicOp):**
   - Automatically activates when `L0Runtime::can_access_peer` returns `false` (IOMMU / ACS / dual-socket / PCIe-switch-less boards) or when forced via `XE_TP_NO_P2P=1`, eliminating the fatal P2P requirement on multi-GPU Qwen4 `--tp N`.
   - Allocates shared pinned Write-Combined Host USM (`L0Runtime::alloc_host_wc`, `ZE_HOST_MEM_ALLOC_FLAG_BIAS_WRITE_COMBINED`) with 128-byte-isolated flag slots (`kTpEpochBytes = 65 × 64 B`) and explicit `memory_scope_all_svm_devices` release/acquire fences (pure posted PCIe MemWr / MemRd, zero `atomic_or`).
