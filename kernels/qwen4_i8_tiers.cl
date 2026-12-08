@@ -1527,37 +1527,58 @@ kernel void qwen4_hc_down_w8a16_dec_sk8(
     const int xb      = K * 2;
     global const uint* w_nb = W_vnni + (long)nb * k32_tot * 128;
 
-    float8 acc = (float8)(0.0f);
+    // Each SG owns tiles kb_s0+sg, +16, ... (2 per SG at K=8192). Both loads of a pair are issued before either is
+    // consumed: one VRAM round trip instead of two. An odd tail re-reads its own tile (valid, unused).
+    local float s_acc[8][16][16] __attribute__((aligned(64))); // [r][sg][lane] = 8 KiB
     if (M == 1) {
-        for (int kb = kb_s0 + sg; kb < kb_s1; kb += 16) {
-            const int k0 = kb << 5;
-            const uint8 wv = intel_sub_group_block_read8(w_nb + (long)kb * 128);
-            const short8 a0 = (short8)((short)X_bf16[k0 + lane],      0, 0, 0, 0, 0, 0, 0);
-            const short8 a1 = (short8)((short)X_bf16[k0 + 16 + lane], 0, 0, 0, 0, 0, 0, 0);
-            acc = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, q4t_i8x16_to_bf16(wv.lo), acc);
-            acc = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, q4t_i8x16_to_bf16(wv.hi), acc);
+        float acc = 0.0f;
+        for (int kb = kb_s0 + sg; kb < kb_s1; kb += 32) {
+            const bool two = kb + 16 < kb_s1;
+            const int kb1 = two ? kb + 16 : kb;
+            const uint8 w0 = intel_sub_group_block_read8(w_nb + (long)kb * 128);
+            const uint8 w1 = intel_sub_group_block_read8(w_nb + (long)kb1 * 128);
+            const ushort2 x0 = intel_sub_group_block_read_us2(X_bf16 + kb * 32);   // (X[k0+lane], X[k0+16+lane])
+            const ushort2 x1 = intel_sub_group_block_read_us2(X_bf16 + kb1 * 32);
+            acc = intel_sub_group_bf16_bf16_matrix_mad_k16((short)x0.s0, q4t_i8x16_to_bf16(w0.lo), acc);
+            acc = intel_sub_group_bf16_bf16_matrix_mad_k16((short)x0.s1, q4t_i8x16_to_bf16(w0.hi), acc);
+            if (two) {
+                acc = intel_sub_group_bf16_bf16_matrix_mad_k16((short)x1.s0, q4t_i8x16_to_bf16(w1.lo), acc);
+                acc = intel_sub_group_bf16_bf16_matrix_mad_k16((short)x1.s1, q4t_i8x16_to_bf16(w1.hi), acc);
+            }
         }
+        s_acc[0][sg][lane] = acc;
     } else {
-        for (int kb = kb_s0 + sg; kb < kb_s1; kb += 16) {
-            const int k0 = kb << 5;
-            const uint8 wv = intel_sub_group_block_read8(w_nb + (long)kb * 128);
-            ushort ab[16];
-            intel_sub_group_2d_block_read_16b_8r16x2c((global void*)X_bf16, xb, M, xb, (int2)(k0, 0), ab);
-            acc = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &ab[0])), q4t_i8x16_to_bf16(wv.lo), acc);
-            acc = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &ab[8])), q4t_i8x16_to_bf16(wv.hi), acc);
+        float8 acc = (float8)(0.0f);
+        for (int kb = kb_s0 + sg; kb < kb_s1; kb += 32) {
+            const bool two = kb + 16 < kb_s1;
+            const int kb1 = two ? kb + 16 : kb;
+            const uint8 w0 = intel_sub_group_block_read8(w_nb + (long)kb * 128);
+            const uint8 w1 = intel_sub_group_block_read8(w_nb + (long)kb1 * 128);
+            ushort ab0[16], ab1[16];
+            intel_sub_group_2d_block_read_16b_8r16x2c((global void*)X_bf16, xb, M, xb, (int2)(kb << 5, 0), ab0);
+            intel_sub_group_2d_block_read_16b_8r16x2c((global void*)X_bf16, xb, M, xb, (int2)(kb1 << 5, 0), ab1);
+            acc = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &ab0[0])), q4t_i8x16_to_bf16(w0.lo), acc);
+            acc = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &ab0[8])), q4t_i8x16_to_bf16(w0.hi), acc);
+            if (two) {
+                acc = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &ab1[0])), q4t_i8x16_to_bf16(w1.lo), acc);
+                acc = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &ab1[8])), q4t_i8x16_to_bf16(w1.hi), acc);
+            }
         }
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) s_acc[r][sg][lane] = acc[r];
     }
-
-    local float s_acc[16][8][16]; // [sg][r][lane] = 8 KiB
-    #pragma unroll
-    for (int r = 0; r < 8; ++r) s_acc[sg][r][lane] = acc[r];
     barrier(CLK_LOCAL_MEM_FENCE);
 
+    // SG r reduces row r: 16 partials x 16 columns are contiguous, so two SLM block reads replace 16 gathers.
     const int col = nb * 16 + lane;
     if (sg < M && col < N) {
+        const float8 lo = as_float8(intel_sub_group_block_read8((const local uint*)&s_acc[sg][0][0]));
+        const float8 hi = as_float8(intel_sub_group_block_read8((const local uint*)&s_acc[sg][8][0]));
         float sum = 0.0f;
         #pragma unroll
-        for (int i = 0; i < 16; ++i) sum += s_acc[i][sg][lane];
+        for (int i = 0; i < 8; ++i) sum += lo[i];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) sum += hi[i];
         part_buf[((long)s * 8 + sg) * N + col] = sum;
     }
 }
