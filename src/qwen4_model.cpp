@@ -2766,6 +2766,18 @@ void Qwen4Engine::launch_ple_linear(void* x, void* w, void* out, int M, int N, i
     launch_bf16_linear(x, w, out, M, N, K);
 }
 
+void Qwen4Engine::launch_ple_conv(void* gv, void* gvn, void* w, void* ring, void* hc, void* pos,
+                                  int M, int C, int commit_ring, int commit_only) {
+    if (!commit_only && M >= 2 && (C & 3) == 0) {
+        const uint32_t nvec = (uint32_t)(C >> 2);
+        l0_.launch(k_ple_conv_add_, (nvec + 255u) / 256u, (uint32_t)M, 1u, 256u, 1u, 1u,
+                   gv, gvn, w, ring, hc, pos, M, C, commit_ring, commit_only);
+        return;
+    }
+    l0_.launch(k_ple_conv_add_, (uint32_t)((C + 255) / 256), 1u, 1u, 256u, 1u, 1u,
+               gv, gvn, w, ring, hc, pos, M, C, commit_ring, commit_only);
+}
+
 void Qwen4Engine::launch_linear(const Q4Linear& lin, void* x, void* out, int M, void* x_prerot) {
     if (q4_is_i8_tier(lin)) {
         launch_i8_tier_linear(lin, x, out, M, x_prerot);
@@ -4856,9 +4868,8 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                                d_ple_key_, d_ple_val_, hc_state, lw.ple_norm_key, lw.ple_norm_query, lw.ple_norm_conv,
                                d_ple_gv_, d_ple_gvn_, H, cfg_.rms_norm_eps);
                     int commit_only_0 = 0;
-                    l0_.launch(k_ple_conv_add_, (uint32_t)((cfg_.hc_dim() + 255) / 256), 1, 1, 256, 1, 1,
-                               d_ple_gv_, d_ple_gvn_, lw.ple_conv1d_w, lw.ple_conv_ring, hc_state,
-                               d_positions_, Mc, cfg_.hc_dim(), commit_flag, commit_only_0);
+                    launch_ple_conv(d_ple_gv_, d_ple_gvn_, lw.ple_conv1d_w, lw.ple_conv_ring, hc_state,
+                                    d_positions_, Mc, cfg_.hc_dim(), commit_flag, commit_only_0);
                 }
 
                 void* rs = attn_hc_rot_signs(lw, Mc);
@@ -5587,9 +5598,8 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
                        d_ple_key_, d_ple_val_, d_hc_state_, lw.ple_norm_key, lw.ple_norm_query, lw.ple_norm_conv,
                        d_ple_gv_, d_ple_gvn_, H, cfg_.rms_norm_eps);
             int commit_only_0 = 0;
-            l0_.launch(k_ple_conv_add_, (uint32_t)((cfg_.hc_dim() + 255) / 256), 1, 1, 256, 1, 1,
-                       d_ple_gv_, d_ple_gvn_, lw.ple_conv1d_w, lw.ple_conv_ring, d_hc_state_,
-                       d_positions_, M, cfg_.hc_dim(), commit_flag, commit_only_0);
+            launch_ple_conv(d_ple_gv_, d_ple_gvn_, lw.ple_conv1d_w, lw.ple_conv_ring, d_hc_state_,
+                            d_positions_, M, cfg_.hc_dim(), commit_flag, commit_only_0);
         }
 
         if (l == cfg_.ple_layer_idx) prof_mark(t_ple_ms, tp);
@@ -6009,9 +6019,8 @@ void Qwen4Engine::enqueue_commit_body(int n_commit, int verify_row) {
     {
         const auto& lw = layers_[cfg_.ple_layer_idx];
         int commit_only_1 = 1;
-        l0_.launch(k_ple_conv_add_, (uint32_t)((cfg_.hc_dim() + 255) / 256), 1, 1, 256, 1, 1,
-                   d_dummy_, static_cast<uint16_t*>(d_ple_gvn_) + (size_t)verify_row * cfg_.hc_dim(),
-                   lw.ple_conv1d_w, lw.ple_conv_ring, d_dummy_, d_positions_, n_commit, cfg_.hc_dim(), 1, commit_only_1);
+        launch_ple_conv(d_dummy_, static_cast<uint16_t*>(d_ple_gvn_) + (size_t)verify_row * cfg_.hc_dim(),
+                        lw.ple_conv1d_w, lw.ple_conv_ring, d_dummy_, d_positions_, n_commit, cfg_.hc_dim(), 1, commit_only_1);
     }
     int Hk = gdn_hk_local_, Hv = gdn_hv_local_, ab_stride = 2 * Hv, c_qkv = 2 * Hk * cfg_.gdn_k_head_dim + Hv * cfg_.gdn_v_head_dim, z0 = 0;
     int commit_ring = 1, save_raw = 0, commit_state = 1, write_out = 0;
@@ -7364,9 +7373,8 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
                 void* gvn_m = static_cast<uint16_t*>(d_ple_gvn_)  + (size_t)m * cfg_.hc_dim();
                 void* hc_m  = static_cast<uint16_t*>(d_hc_state_) + (size_t)m * cfg_.hc_dim();
                 void* pos_m = static_cast<int*>(d_positions_)     + m;
-                l0_.launch(k_ple_conv_add_, (uint32_t)((cfg_.hc_dim() + 255) / 256), 1, 1, 256, 1, 1,
-                           gv_m, gvn_m, lw.ple_conv1d_w, slots_[slot_ids[m]].ple_conv_ring, hc_m,
-                           pos_m, n, cfg_.hc_dim(), commit, 0);
+                launch_ple_conv(gv_m, gvn_m, lw.ple_conv1d_w, slots_[slot_ids[m]].ple_conv_ring, hc_m,
+                                pos_m, n, cfg_.hc_dim(), commit, 0);
                 m += n;
             }
         }

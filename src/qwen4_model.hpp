@@ -947,6 +947,9 @@ private:
     void stage_commit_positions(const int* tok_ids, int pos0, int n_commit);
     void launch_bf16_linear(void* x, void* w, void* out, int M, int N, int K);
     void launch_ple_linear(void* x, void* w, void* out, int M, int N, int K);
+    // M >= 2 and C % 4 == 0 uses the token-parallel 4-wide grid. M == 1 stays one channel per thread.
+    void launch_ple_conv(void* gv, void* gvn, void* w, void* ring, void* hc, void* pos,
+                         int M, int C, int commit_ring, int commit_only);
     void launch_linear(const Q4Linear& lin, void* x, void* out, int M, void* x_prerot = nullptr);
     // launch_linear's W8A16 INT8 tier path (q4_is_i8_tier): rotates x itself for int8_had128 unless x_prerot
     // already holds FWHT128(signs * x). M <= 16 decode, M > 16 prefill. K % 128 == 0, N % 16 == 0.

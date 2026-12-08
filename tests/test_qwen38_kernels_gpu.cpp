@@ -1127,7 +1127,13 @@ static void test_ple_chain(Dev& d, ze_module_handle_t ops128, ze_module_handle_t
             };
             proj(dWk, dkey, C); proj(dWv, dval, H);
             d.rt.launch(kgate, 4u, (uint32_t)M, 1u, 256u, 1u, 1u, dkey, dval, dhc, dnk, dnq, dnc, dgv, dgvn, H, eps);
-            d.rt.launch(kconv, (uint32_t)((C + 255) / 256), 1u, 1u, 256u, 1u, 1u, dgv, dgvn, dcw, dring, dhc, dpos, M, C, 1, 0);
+            if (M >= 2 && (C & 3) == 0) {
+                d.rt.launch(kconv, (uint32_t)(((C >> 2) + 255) / 256), (uint32_t)M, 1u, 256u, 1u, 1u,
+                            dgv, dgvn, dcw, dring, dhc, dpos, M, C, 1, 0);
+            } else {
+                d.rt.launch(kconv, (uint32_t)((C + 255) / 256), 1u, 1u, 256u, 1u, 1u,
+                            dgv, dgvn, dcw, dring, dhc, dpos, M, C, 1, 0);
+            }
             auto key = d.down<uint16_t>(dkey, (size_t)M * C), val = d.down<uint16_t>(dval, (size_t)M * H);
             auto gv = d.down<uint16_t>(dgv, (size_t)M * C), gvn = d.down<uint16_t>(dgvn, (size_t)M * C);
             auto out = d.down<uint16_t>(dhc, (size_t)M * C);

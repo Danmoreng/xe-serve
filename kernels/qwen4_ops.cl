@@ -407,8 +407,26 @@ kernel void qwen4_bf16_linear_xmx_bf16(
     }
 }
 
+// Four BF16s, 8-byte aligned. PLE conv fast path (4 channels per work-item).
+inline float4 q4_ld_f4(global const ushort* p) {
+    uint2 u = ((global const uint2*)p)[0];
+    return (float4)(
+        bf16_to_f32((ushort)u.x), bf16_to_f32((ushort)(u.x >> 16)),
+        bf16_to_f32((ushort)u.y), bf16_to_f32((ushort)(u.y >> 16)));
+}
+inline void q4_st_f4(global ushort* p, float4 v) {
+    uint2 u;
+    u.x = (uint)f32_to_bf16(v.s0) | ((uint)f32_to_bf16(v.s1) << 16);
+    u.y = (uint)f32_to_bf16(v.s2) | ((uint)f32_to_bf16(v.s3) << 16);
+    ((global uint2*)p)[0] = u;
+}
+inline float q4_bf_lo(uint u) { return bf16_to_f32((ushort)u); }
+inline float q4_bf_hi(uint u) { return bf16_to_f32((ushort)(u >> 16)); }
+
 // 6. PLE Gate + Grouped Norms (norm_key, norm_query, norm_conv) in ONE kernel
 //    Grid: (4, M, 1), Local: (256, 1, 1)
+//    When H == 2048 (8 * 256), cache the 8 stride-256 elements per thread in registers
+//    across reductions to avoid DRAM re-reads while keeping the exact FP32 sum order.
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_ple_gate_norm_bf16(
     global const ushort* restrict key_raw,    // [M, 4*H]
@@ -438,6 +456,83 @@ kernel void qwen4_ple_gate_norm_bf16(
     global const ushort* wc = norm_conv + (long)s * H;
     global ushort* gvo  = gv_out + off;
     global ushort* gvno = gvn_out + off;
+
+    if (H == 2048) {
+        float kv[8], qv[8];
+        float ksq = 0.0f, qsq = 0.0f;
+        #pragma unroll
+        for (int p = 0; p < 8; ++p) {
+            int i = lid + p * 256;
+            kv[p] = bf16_to_f32(kr[i]);
+            qv[p] = bf16_to_f32(qr[i]);
+            ksq = fma(kv[p], kv[p], ksq);
+            qsq = fma(qv[p], qv[p], qsq);
+        }
+        ksq = sub_group_reduce_add(ksq);
+        qsq = sub_group_reduce_add(qsq);
+        if (lane == 0) { sg_k[sg] = ksq; sg_q[sg] = qsq; }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (sg == 0) {
+            float tk = sub_group_reduce_add(sg_k[lane]);
+            float tq = sub_group_reduce_add(sg_q[lane]);
+            if (lane == 0) {
+                sg_k[0] = rsqrt(tk / (float)H + eps);
+                sg_q[0] = rsqrt(tq / (float)H + eps);
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        float inv_k = sg_k[0];
+        float inv_q = sg_q[0];
+
+        float dot_acc = 0.0f;
+        #pragma unroll
+        for (int p = 0; p < 8; ++p) {
+            int i = lid + p * 256;
+            float kn = bf16_to_f32(f32_to_bf16(kv[p] * inv_k * (1.0f + bf16_to_f32(wk[i]))));
+            float qn = bf16_to_f32(f32_to_bf16(qv[p] * inv_q * (1.0f + bf16_to_f32(wq[i]))));
+            dot_acc = fma(kn, qn, dot_acc);
+        }
+        dot_acc = sub_group_reduce_add(dot_acc);
+        if (lane == 0) sg_dot[sg] = dot_acc;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (sg == 0) {
+            float td = sub_group_reduce_add(sg_dot[lane]);
+            if (lane == 0) {
+                float g = td * rsqrt((float)H);
+                float gs = sqrt(fmax(fabs(g), 1e-6f)) * ((g > 0.0f) ? 1.0f : ((g < 0.0f) ? -1.0f : 0.0f));
+                sg_dot[0] = 1.0f / (1.0f + exp(-gs));
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        float gate = sg_dot[0];
+
+        float fv[8];
+        float gv_sq = 0.0f;
+        #pragma unroll
+        for (int p = 0; p < 8; ++p) {
+            int i = lid + p * 256;
+            ushort gvb = f32_to_bf16(gate * bf16_to_f32(vr[i]));
+            gvo[i] = gvb;
+            fv[p] = bf16_to_f32(gvb);
+            gv_sq = fma(fv[p], fv[p], gv_sq);
+        }
+        gv_sq = sub_group_reduce_add(gv_sq);
+        if (lane == 0) sg_k[sg] = gv_sq;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (sg == 0) {
+            float tg = sub_group_reduce_add(sg_k[lane]);
+            if (lane == 0) sg_k[0] = rsqrt(tg / (float)H + eps);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        float inv_c = sg_k[0];
+
+        #pragma unroll
+        for (int p = 0; p < 8; ++p) {
+            int i = lid + p * 256;
+            gvno[i] = f32_to_bf16(fv[p] * inv_c * (1.0f + bf16_to_f32(wc[i])));
+        }
+        return;
+    }
 
     float ksq = 0.0f, qsq = 0.0f;
     for (int i = lid; i < H; i += 256) {
@@ -505,7 +600,10 @@ kernel void qwen4_ple_gate_norm_bf16(
     }
 }
 
-// 7. PLE causal dilated conv1d (k=4, dilation=3, C=8192) + SiLU + add (gv + conv_out) to hc_state
+// 7. PLE causal dilated conv1d (k=4, dilation=3) + SiLU + add (gv + conv_out) to hc_state.
+//    M >= 2 and C % 4 == 0: grid (ceil((C/4)/256), M), local (256, 1). One work-item
+//    owns 4 channels of one token, so M=4096 is tens of thousands of workgroups.
+//    global y == 1 keeps the original one-channel scan (decode M=1, 512 subgroups).
 kernel void qwen4_ple_dilated_conv_add_bf16(
     global const ushort* restrict gv_in,     // [M, C]
     global const ushort* restrict gvn_in,    // [M, C]
@@ -518,6 +616,48 @@ kernel void qwen4_ple_dilated_conv_add_bf16(
     const int commit_ring,
     const int commit_only
 ) {
+    if ((int)get_global_size(1) > 1) {
+        const int vec = (int)get_global_id(0);
+        const int m = (int)get_global_id(1);
+        const int c = vec << 2;
+        if (c >= C || m >= M) return;
+        const int pos0 = positions[0];
+        const int write_start = (M > 16) ? (M - 16) : 0;
+        if (commit_only) {
+            if (m >= write_start) {
+                // bf16 -> f32 -> bf16 is the identity, so the ring keeps the original bits.
+                q4_st_f4(conv_ring + (long)((pos0 + m) & 31) * C + c,
+                         q4_ld_f4(gvn_in + (long)m * C + c));
+            }
+            return;
+        }
+        uint4 wa = ((global const uint4*)(conv_w + (long)c * 4))[0];
+        uint4 wb = ((global const uint4*)(conv_w + (long)c * 4))[1];
+        float4 w0 = (float4)(q4_bf_lo(wa.x), q4_bf_lo(wa.z), q4_bf_lo(wb.x), q4_bf_lo(wb.z));
+        float4 w1 = (float4)(q4_bf_hi(wa.x), q4_bf_hi(wa.z), q4_bf_hi(wb.x), q4_bf_hi(wb.z));
+        float4 w2 = (float4)(q4_bf_lo(wa.y), q4_bf_lo(wa.w), q4_bf_lo(wb.y), q4_bf_lo(wb.w));
+        float4 w3 = (float4)(q4_bf_hi(wa.y), q4_bf_hi(wa.w), q4_bf_hi(wb.y), q4_bf_hi(wb.w));
+        const int pos = pos0 + m;
+        const int t0 = pos - 9, t1 = pos - 6, t2 = pos - 3;
+        float4 x0 = (t0 < 0) ? (float4)(0.0f) : q4_ld_f4((t0 >= pos0) ? gvn_in + (long)(t0 - pos0) * C + c
+                                                                        : conv_ring + (long)(t0 & 31) * C + c);
+        float4 x1 = (t1 < 0) ? (float4)(0.0f) : q4_ld_f4((t1 >= pos0) ? gvn_in + (long)(t1 - pos0) * C + c
+                                                                        : conv_ring + (long)(t1 & 31) * C + c);
+        float4 x2 = (t2 < 0) ? (float4)(0.0f) : q4_ld_f4((t2 >= pos0) ? gvn_in + (long)(t2 - pos0) * C + c
+                                                                        : conv_ring + (long)(t2 & 31) * C + c);
+        float4 x3 = q4_ld_f4(gvn_in + (long)m * C + c);
+        // Same association as the scalar fma(w3, x3, fma(w2, x2, fma(w1, x1, w0 * x0))).
+        float4 acc = w0 * x0;
+        acc = fma(w1, x1, acc);
+        acc = fma(w2, x2, acc);
+        acc = fma(w3, x3, acc);
+        float4 cv = acc / ((float4)(1.0f) + exp(-acc));
+        float4 gv = q4_ld_f4(gv_in + (long)m * C + c);
+        float4 hc = q4_ld_f4(hc_state + (long)m * C + c);
+        q4_st_f4(hc_state + (long)m * C + c, hc + (gv + cv));
+        if (commit_ring && m >= write_start) q4_st_f4(conv_ring + (long)(pos & 31) * C + c, x3);
+        return;
+    }
     int c = (int)get_global_id(0);
     if (c >= C) return;
     int pos0 = positions[0];
