@@ -647,8 +647,30 @@ public:
         ze_command_list_handle_t commands;
         uint64_t last_submission;
     };
+    struct MultiSlotGraphKey {
+        uint8_t M = 0;
+        uint8_t flags = 0;
+        std::array<uint8_t, 32> slots{};
+        std::array<uint8_t, 32> buckets{};
+        bool operator==(const MultiSlotGraphKey& o) const noexcept {
+            return M == o.M && flags == o.flags && slots == o.slots && buckets == o.buckets;
+        }
+    };
+    struct MultiSlotGraphKeyHash {
+        size_t operator()(const MultiSlotGraphKey& k) const noexcept {
+            uint64_t h = 14695981039346656037ULL;
+            auto mix = [&](uint8_t b) { h ^= b; h *= 1099511628211ULL; };
+            mix(k.M);
+            mix(k.flags);
+            for (int m = 0; m < k.M && m < 32; ++m) {
+                mix(k.slots[(size_t)m]);
+                mix(k.buckets[(size_t)m]);
+            }
+            return (size_t)h;
+        }
+    };
     static constexpr size_t kMultiSlotGraphCacheSize = 64;
-    std::unordered_map<uint64_t, MultiSlotGraph> graph_multi_slot_;
+    std::unordered_map<MultiSlotGraphKey, MultiSlotGraph, MultiSlotGraphKeyHash> graph_multi_slot_;
     // One allocation backing the PLE / HC / GDN / QSA / MoE transient scratch below (see alloc_scratch_and_kv):
     // pointers of different phases alias it. Only the runtime frees it; never free an aliased pointer.
     void* d_phase_scratch_ = nullptr;
@@ -878,7 +900,8 @@ public:
                 int tp_rank = 0, int tp_size = 1, const SafetensorsStore* shared_st = nullptr,
                 const MoeCacheOptions& moe_cache = MoeCacheOptions{}, Q4KvQuant kv_quant = Q4KvQuant::Bf16,
                 int layer_begin = 0, int layer_end = -1,
-                bool kv_unified = false, size_t kv_pool_bytes = 0);
+                bool kv_unified = false, size_t kv_pool_bytes = 0,
+                int max_decode_batch = 8);
     ~Qwen4Engine();
     Qwen4Engine(const Qwen4Engine&) = delete;
     Qwen4Engine& operator=(const Qwen4Engine&) = delete;
@@ -1073,7 +1096,7 @@ private:
     // XE_HC_FAST: signs of the rotation launch_moe applies to x (into d_moe_x_rot_), or nullptr.
     void* mlp_hc_rot_signs(const Q4LayerWeights& lw, int M) const {
         const Q4MoE& eg = lw.exp_gate_up;
-        if (!hc_fast_ || M > max_decode_batch_ || !(eg.bits == 4 || eg.bits == 3) || eg.K != cfg_.hidden_size) return nullptr;
+        if (!hc_fast_ || M > 8 || !(eg.bits == 4 || eg.bits == 3) || eg.K != cfg_.hidden_size) return nullptr;
         return eg.signs ? eg.signs : signs_by_k_.at(eg.K);
     }
     int depth_bucket(int pos_max) const {
@@ -1143,7 +1166,8 @@ public:
                  int max_batch = 1024,
                  Q4KvQuant kv_quant = Q4KvQuant::Bf16,
                  bool kv_unified = false,
-                 size_t kv_pool_bytes = 0);
+                 size_t kv_pool_bytes = 0,
+                 int max_decode_batch = 8);
 
     ~Qwen4TPGroup();
     void set_use_graph_replay(bool v);
@@ -1250,7 +1274,8 @@ public:
     Qwen4PPGroup(const std::vector<int>& device_indices, bool force_spirv, const std::string& kernel_dir,
                  const std::string& model_dir, const std::string& ngram_path, int max_seq, int max_batch, Q4KvQuant kv_quant,
                  const std::vector<int>& split, const MoeCacheOptions& moe_cache,
-                 bool kv_unified = false, size_t kv_pool_bytes = 0);
+                 bool kv_unified = false, size_t kv_pool_bytes = 0,
+                 int max_decode_batch = 8);
     ~Qwen4PPGroup();
 
     // Hop timing: copies M rows of hc state stage 0 -> 1 `iters` times, each followed by a sync; microseconds.
