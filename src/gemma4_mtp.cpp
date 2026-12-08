@@ -1,5 +1,9 @@
 #include "gemma4_mtp.hpp"
 
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -173,15 +177,32 @@ void Gemma4MtpDrafter::propose(int token, int anchor_pos, int count, int* out) {
     // The last committed KV entry precedes the anchor. RoPE uses the anchor position for every proposal.
     h_positions_[0] = anchor_pos;
     h_positions_[1] = anchor_pos - 1;
+    h_token_[0] = token;
+    const int bucket = Gemma4Engine::decode_bucket(anchor_pos - 1);
+    {
+        // XE_SERVE_TS_PROFILE=1 XE_G4_TS_DECODE=1: per-kernel GPU time of each draft.
+        const bool ts_prof = l0_.ts_enabled_ && std::getenv("XE_G4_TS_DECODE") != nullptr;
+        if (ts_prof) { l0_.sync(); l0_.ts_begin(); }
+        const auto t0 = std::chrono::steady_clock::now();
+        enqueue_propose(bucket, target_hidden_row_, count);
+        l0_.sync();
+        if (ts_prof) {
+            char tag[64];
+            std::snprintf(tag, sizeof(tag), "mtp-g4 draft count=%d pos=%d", count, anchor_pos);
+            l0_.ts_dump(tag, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        }
+    }
+    std::copy_n(h_token_ + 1, count, out);
+}
+
+void Gemma4MtpDrafter::enqueue_propose(int bucket, int row, int count) {
     l0_.h2d(d_positions_, h_positions_, 2 * sizeof(int));
     auto* cache_pos = static_cast<int*>(d_positions_) + 1;
     auto* input_state = static_cast<uint16_t*>(d_input_) + backbone;
-    auto* target_state = static_cast<uint16_t*>(target_.d_norm_) + target_hidden_row_ * backbone;
+    auto* target_state = static_cast<uint16_t*>(target_.d_norm_) + row * backbone;
     l0_.d2d(input_state, target_state, backbone * sizeof(uint16_t));
-    h_token_[0] = token;
     l0_.h2d(d_token_, h_token_, sizeof(int));
 
-    const int bucket = Gemma4Engine::decode_bucket(anchor_pos - 1);
     const int full_splits[]{1, 8, 16, 32, 64, 128};
     for (int step = 0; step < count; ++step) {
         // sqrt(2560) rounded to BF16, matching the E4B token embedding.
@@ -235,8 +256,6 @@ void Gemma4MtpDrafter::propose(int token, int anchor_pos, int count, int* out) {
         l0_.launch(target_.k_argmax_s2_, 1, 1, 1, 256, 1, 1, d_wg_max_, d_wg_ids_, d_token_, vocab_wg);
         l0_.d2h(h_token_ + 1 + step, d_token_, sizeof(int));
     }
-    l0_.sync();
-    std::copy_n(h_token_ + 1, count, out);
 }
 
 } // namespace xe2
