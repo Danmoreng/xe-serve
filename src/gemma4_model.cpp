@@ -1208,7 +1208,22 @@ void Gemma4Engine::enqueue_step_body(int M, int ns_sliding, int ns_full,
             l0_.d2d(static_cast<uint16_t*>(d_tap_buf_) + (size_t)tap_slot_[l] * max_batch_ * H, d_hidden_, (size_t)M * H * 2);
         }
     };
+    // Prefill pruning (llama.cpp #31356): KV-shared layers write no cache, and a prefill chunk (M > decode batch)
+    // only needs the last row's logits. From the first KV-shared layer on, run only that row, or nothing at all
+    // when the chunk computes no logits. Taps need every row, so they disable it.
+    const int first_shared = cfg_.num_layers - cfg_.num_kv_shared_layers;
+    const bool prune_shared = cfg_.num_kv_shared_layers > 0 && M > max_decode_batch_ && n_taps_ == 0 && !m_inv;
     for (int l = 0; l < cfg_.num_layers; ++l) {
+        if (prune_shared && l == first_shared) {
+            if (!compute_lm_head) return;
+            l0_.d2d(d_hidden_, static_cast<uint16_t*>(d_hidden_) + (size_t)(M - 1) * H, (size_t)H * 2);
+            l0_.d2d(d_positions_, static_cast<int*>(d_positions_) + (M - 1), sizeof(int));
+            if (P) {
+                const size_t row = (size_t)cfg_.num_layers * P;
+                l0_.d2d(d_ple_inputs_, static_cast<uint16_t*>(d_ple_inputs_) + (size_t)(M - 1) * row, row * 2);
+            }
+            M = 1;
+        }
         const auto& lw = layers_[l];
         l0_.launch(k_rmsnorm_, (uint32_t)M, 1, 1, 256, 1, 1,
                    d_hidden_, lw.input_layernorm, d_norm_, H, cfg_.rms_norm_eps);
