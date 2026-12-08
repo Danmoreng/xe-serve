@@ -1400,13 +1400,17 @@ kernel void qwen4_hc_up_w8a16_pre(
 
         float8 c0 = (float8)(0.0f), c1 = (float8)(0.0f), c2 = (float8)(0.0f), c3 = (float8)(0.0f);
         float8 c4 = (float8)(0.0f), c5 = (float8)(0.0f), c6 = (float8)(0.0f), c7 = (float8)(0.0f);
+        // Both 32-row Y half-tiles of a step are in flight together, and the next weight tile is fetched one step
+        // ahead, so the dequant of this step's weights never waits on its own load.
+        uint8 wv = intel_sub_group_block_read8(w_nb);
         for (int kb = 0; kb < nkb; ++kb) {
             const int k0 = kb << 5;
-            const uint8 wv = intel_sub_group_block_read8(w_nb + (long)kb * 128);
+            ushort ab[64], ah[64];
+            intel_sub_group_2d_block_read_16b_32r16x2c((global void*)Y_lr, yb, M, yb, (int2)(k0, m0 + 0), ab);
+            intel_sub_group_2d_block_read_16b_32r16x2c((global void*)Y_lr, yb, M, yb, (int2)(k0, m0 + 32), ah);
+            const uint8 wn = intel_sub_group_block_read8(w_nb + (long)min(kb + 1, nkb - 1) * 128);
             const int8 b0 = q4t_i8x16_to_bf16(wv.lo);
             const int8 b1 = q4t_i8x16_to_bf16(wv.hi);
-            ushort ab[64];
-            intel_sub_group_2d_block_read_16b_32r16x2c((global void*)Y_lr, yb, M, yb, (int2)(k0, m0 + 0), ab);
             c0 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &ab[ 0])), b0, c0);
             c0 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &ab[32])), b1, c0);
             c1 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &ab[ 8])), b0, c1);
@@ -1415,16 +1419,15 @@ kernel void qwen4_hc_up_w8a16_pre(
             c2 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &ab[48])), b1, c2);
             c3 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &ab[24])), b0, c3);
             c3 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &ab[56])), b1, c3);
-
-            intel_sub_group_2d_block_read_16b_32r16x2c((global void*)Y_lr, yb, M, yb, (int2)(k0, m0 + 32), ab);
-            c4 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &ab[ 0])), b0, c4);
-            c4 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &ab[32])), b1, c4);
-            c5 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &ab[ 8])), b0, c5);
-            c5 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &ab[40])), b1, c5);
-            c6 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &ab[16])), b0, c6);
-            c6 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &ab[48])), b1, c6);
-            c7 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &ab[24])), b0, c7);
-            c7 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &ab[56])), b1, c7);
+            c4 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &ah[ 0])), b0, c4);
+            c4 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &ah[32])), b1, c4);
+            c5 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &ah[ 8])), b0, c5);
+            c5 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &ah[40])), b1, c5);
+            c6 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &ah[16])), b0, c6);
+            c6 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &ah[48])), b1, c6);
+            c7 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &ah[24])), b0, c7);
+            c7 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &ah[56])), b1, c7);
+            wv = wn;
         }
         const float wsc = W_up_sc[s * H + d];
         ushort h_blk[16];
