@@ -38,18 +38,24 @@ inline float top_prob_t1(const float* scores, int n) {
 // shape scaled to the nearest measured bin. With no measured bin the curve is the prior.
 class Qwen4VerifyCost {
 public:
-    static constexpr int kMinM = 2, kMaxM = 8;
+    static constexpr int kMinM = 2, kMaxM = 16;
     // Recording one verify list, ms. 2x B70, 2026-12-08: three of them cost ~78 ms of a 56-step run.
     static constexpr double kRecordMs = 25.0;
 
-    // Priors for M = 2..8 in ms, Arc Pro B70, Qwen4-35B-A3B-XeBit4.9, 2026-12-08. They only start the model:
-    // three samples of an M replace its entry. M = 2..7 are interpolated, not measured.
-    //   1x : endpoints from M = 1 serial (8.3 ms wall) and M = 8 verify (13.6 ms GPU active).
+    // Priors for M = 2..16 in ms, Arc Pro B70, Qwen4-35B-A3B-XeBit4.9, 2026-12-08. They only start the model:
+    // three samples of an M replace its entry. M = 2..7 and 9..16 extrapolate the measured slopes.
+    //   1x : endpoints from M = 1 serial (8.3 ms wall) and M = 8 verify (13.6 ms GPU active); +0.85 ms/row.
     //   TP : 2x B70. Slope 0.27 ms per row from the M = 4 and M = 8 timestamp profiles. The M = 8 level is
     //        anchored on the 10.1 ms mean verify wall time of a K = 7 run, whose mix of M was not logged.
     explicit Qwen4VerifyCost(int tp_world) : fixed_prior_(tp_world > 1 ? 1.5 : 1.7) {
-        static constexpr double one[kBins] = {9.20, 10.00, 10.85, 11.70, 12.55, 13.40, 14.25};
-        static constexpr double tp[kBins] = {8.55, 8.82, 9.10, 9.37, 9.64, 9.91, 10.18};
+        static constexpr double one[kBins] = {
+            9.20, 10.00, 10.85, 11.70, 12.55, 13.40, 14.25,
+            15.10, 15.95, 16.80, 17.65, 18.50, 19.35, 20.20, 21.05
+        };
+        static constexpr double tp[kBins] = {
+            8.55, 8.82, 9.10, 9.37, 9.64, 9.91, 10.18,
+            10.45, 10.72, 10.99, 11.26, 11.53, 11.80, 12.07, 12.34
+        };
         for (int i = 0; i < kBins; ++i) prior_[i] = ver_[i] = tp_world > 1 ? tp[i] : one[i];
     }
 
@@ -212,6 +218,102 @@ public:
             }
         }
         return k;
+    }
+
+    // Exact stopping-rule decision for 2-Block Chained DFlash-2: given Block 1 confidences conf_b1[0..k1-1]
+    // (all fixed BEFORE draft d_{k1-1} is drawn, preserving zero sampling bias!) and Block 2 draft cost draft2_ms,
+    // returns the optimal Block 2 length k2 in [0..k2_cap] maximizing expected tok/ms (0 = skip Block 2).
+    int should_chain_block2(const float* conf_b1, int k1, int k2_cap, double draft2_ms,
+                            const Qwen4VerifyCost& cost) const {
+        if (k1 < 1 || k2_cap < 1 || k1 + k2_cap > kMaxK) return 0;
+        // Guard against wasting a 2nd GPU draft pass when the boundary token d_{k1-1} is highly uncertain.
+        // Still a strict stopping rule: conf_b1[k1-1] is fixed BEFORE draft d_{k1-1} is drawn.
+        if (conf_b1 && conf_b1[k1 - 1] < 0.35f) return 0;
+        const double fixed = cost.fixed_ms();
+        double reach = 1.0, e_tok = 1.0;
+        for (int d = 0; d < k1; ++d) {
+            const double pd = conf_b1 ? blend(ema_acc_[d], conf_b1[d]) : blend(ema_acc_[d], ema_acc_[d]);
+            reach *= pd;
+            e_tok += reach;
+        }
+        const double base_score = e_tok / (fixed + cost.ver_ms(k1 + 1));
+        double best_score = base_score;
+        int best_k2 = 0;
+        // Predict Block-2 per-token acceptance by blending per-depth EMA with Block-1's tail confidence
+        // (both known strictly before draft d_{k1-1} is drawn, preserving zero sampling bias).
+        double tail_conf = ema_acc_[k1 - 1];
+        if (conf_b1) {
+            const int t0 = std::max(0, k1 - 3);
+            double sum = 0.0;
+            for (int d = t0; d < k1; ++d) sum += (double)conf_b1[d];
+            tail_conf = std::min((double)conf_b1[k1 - 1], sum / (double)(k1 - t0));
+        }
+        const double d2 = std::max(0.0, draft2_ms);
+        for (int j = 1; j <= k2_cap; ++j) {
+            const double pd = blend(ema_acc_[k1 + j - 1], tail_conf);
+            reach *= pd;
+            e_tok += reach;
+            const double s = e_tok / (fixed + d2 + cost.ver_ms(k1 + j + 1));
+            if (s > best_score) {
+                best_score = s;
+                best_k2 = j;
+            }
+        }
+        return best_k2;
+    }
+
+    // After Block 2 has proposed k2_cap tokens with conf_b2[0..k2_cap-1], choose the optimal prefix [1..k2_cap]
+    // using the exact stopping rule (walking depths in order, never peeking at a draft's own draw).
+    int choose_block2_prefix(const float* conf_b1, int k1, const float* conf_b2, int k2_cap,
+                             double draft2_ms, const Qwen4VerifyCost& cost) const {
+        k2_cap = std::clamp(k2_cap, 1, kMaxK - k1);
+        const double fixed = cost.fixed_ms() + std::max(0.0, draft2_ms);
+        double p[kMaxK];
+        for (int d = 0; d < k1; ++d) p[d] = conf_b1 ? blend(ema_acc_[d], conf_b1[d]) : blend(ema_acc_[d], ema_acc_[d]);
+        for (int j = 0; j < k2_cap; ++j) p[k1 + j] = blend(ema_acc_[k1 + j], ema_acc_[k1 + j]);
+        if (conf_b2) p[k1] = blend(ema_acc_[k1], conf_b2[0]);
+        int k2 = 1;
+        for (int j = 1; j < k2_cap; ++j) {
+            if (conf_b2) p[k1 + j] = blend(ema_acc_[k1 + j], conf_b2[j]);
+            double reach = 1.0, e_tok = 1.0, stop = 0.0, cont = 0.0;
+            for (int i = 0; i < k1 + k2_cap; ++i) {
+                reach *= p[i];
+                e_tok += reach;
+                if (i + 1 == k1 + j) stop = e_tok / (fixed + cost.ver_ms(k1 + j + 1));
+                else if (i + 1 > k1 + j) cont = std::max(cont, e_tok / (fixed + cost.ver_ms(i + 2)));
+            }
+            if (!(cont > stop)) break;
+            k2 = j + 1;
+        }
+        return k2;
+    }
+
+    // Zero-GPU-cost suffix extension after k1 neural drafts: chooses s in [0..suffix_avail] maximizing tok/ms.
+    int choose_suffix_ext(const float* conf_b1, int k1, int suffix_avail, int match_len,
+                          const Qwen4VerifyCost& cost) const {
+        const int cap = std::min(suffix_avail, kMaxK - k1);
+        if (k1 < 1 || cap <= 0) return 0;
+        const double fixed = cost.fixed_ms();
+        double reach = 1.0, e_tok = 1.0;
+        for (int d = 0; d < k1; ++d) {
+            const double pd = conf_b1 ? blend(ema_acc_[d], conf_b1[d]) : blend(ema_acc_[d], ema_acc_[d]);
+            reach *= pd;
+            e_tok += reach;
+        }
+        const double suf_prior = std::clamp(0.55 + 0.08 * (double)match_len, 0.60, 0.96);
+        double best_score = e_tok / (fixed + cost.ver_ms(k1 + 1));
+        int best_s = 0;
+        for (int j = 1; j <= cap; ++j) {
+            const double pd = std::clamp(0.50 * ema_acc_[k1 + j - 1] + 0.50 * suf_prior, 0.10, 0.98);
+            reach *= pd;
+            e_tok += reach;
+            const double s = e_tok / (fixed + cost.ver_ms(k1 + j + 1));
+            if (s > best_score) {
+                best_score = s;
+                best_s = j;
+            }
+        }
+        return best_s;
     }
 
     // A step verified k drafts and accepted n_acc of them: depths 0..n_acc-1 accepted, depth n_acc rejected.

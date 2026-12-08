@@ -57,21 +57,27 @@ struct Q4DFlash2Layer {
     Q4DFW4 qkv_w4, kv_w4, o_w4, gate_up_w4, down_w4;
     void* k_cache = nullptr;                  // BF16 [ring_cap, Hkv, 128]
     void* v_cache = nullptr;                  // BF16 [ring_cap, Hkv, 128]
+    void* blk_k_save = nullptr;               // BF16 [8, Hkv, 128] (2-block chained DFlash-2 only)
+    void* blk_v_save = nullptr;               // BF16 [8, Hkv, 128] (2-block chained DFlash-2 only)
 };
 
 class Qwen4DFlash2Drafter {
 public:
     // target_dir: the target checkpoint (BF16 lm_head.weight rows for compact-head ids beyond this rank's shard).
     // vocab_map: "" or a raw little-endian int32 token id file for the compact draft head (see CompactInt8).
+    // enable_chain: allocate 2x sliding-window ring slack + Block-1 KV save buffers for 2-block chained DFlash-2 (K=8..14).
     Qwen4DFlash2Drafter(Qwen4Engine& target, const std::string& kernel_dir, const std::string& draft_dir,
                         const std::string& target_dir, const std::string& vocab_map,
-                        const Qwen4DFlash2Drafter* shared_weights = nullptr);
+                        const Qwen4DFlash2Drafter* shared_weights = nullptr,
+                        bool enable_chain = false);
 
     const Q4DFlash2Config& cfg() const { return cfg_; }
     int max_draft() const { return cfg_.block_size - 1; }
     bool adaptive_k() const { return adaptive_k_; }     // XE_DFLASH_ADAPTIVE_K (default 1; =0 disables): confidence-calibrated adaptive K stopping rule.
     bool async_commit() const { return async_commit_; } // XE_ASYNC_COMMIT (default 1; =0 disables): single-sync deferred commit + ingest + propose pipeline.
     bool defer_ctx() const { return defer_ctx_; }
+    bool chain_enabled() const { return chain_enabled_; }
+    int ring_cap() const { return ring_cap_; }
     // Step timing model for adaptive K. Slot drafters share the first drafter's, and it outlives every request.
     Qwen4VerifyCost& verify_cost() { return *verify_cost_; }
 
@@ -100,10 +106,17 @@ public:
     // propose_submit returns true when work was submitted asynchronously on the replay queue (caller must
     // sync the replay queue before propose_finish); returns false when eager path already synced.
     bool propose_submit(int anchor_tok, int anchor_pos, int K);
+    void sync_propose() { l0_.sync_queue(); }
     void propose_finish(int K, const SamplingParams& sp, Sampler& sampler,
                         int* draft_out, int* q_ids_out, float* q_probs_out, float* conf_out = nullptr);
     void propose(int anchor_tok, int anchor_pos, int K, const SamplingParams& sp, Sampler& sampler,
                  int* draft_out, int* q_ids_out, float* q_probs_out, float* conf_out = nullptr);
+    // 2-Block Chained DFlash-2: stages Block 1's saved self-attention K/V into uncommitted ring slots
+    // [blk1_pos .. blk1_pos + blk1_k - 1] (disjoint from the live sliding window since ring_cap >= 2*window)
+    // and runs Block 2 anchored at (anchor_tok, blk1_pos + blk1_k) to draft K2 additional tokens.
+    void propose_chained(int blk1_pos, int blk1_k, int anchor_tok, int K2,
+                         const SamplingParams& sp, Sampler& sampler,
+                         int* draft_out, int* q_ids_out, float* q_probs_out, float* conf_out = nullptr);
 
 private:
     size_t kv_ring_bytes(int valid_tokens = -1) const;
@@ -139,12 +152,13 @@ private:
     // propose lists then start with a barrier, which orders them after all earlier work on the replay queue.
     bool async_commit_ = false;
     bool defer_ctx_ = false;
+    bool chain_enabled_ = false;
     std::shared_ptr<Qwen4VerifyCost> verify_cost_;
     int target_slot_ = 0;       // engine slot this drafter serves: the one selected at its latest ingest_context
     uint64_t ingest_seq_ = 0;   // newest deferred ingest submission (reads h_ingest_args_)
     int lm_wg_ = 0;             // target lm-head work-groups (TargetInt8 / TargetBf16)
     ze_command_list_handle_t graph_propose_[8][kMaxSplits + 1]{}; // [K][splits], recorded on first use
-    ze_command_list_handle_t graph_ingest_[9]{};                  // [n] for n = 1..8, recorded on first use
+    ze_command_list_handle_t graph_ingest_[17]{};                 // [n] for n = 1..16, recorded on first use
 
     ze_module_handle_t mod_df2_ = nullptr;      // qwen3_dflash2 (shared DFlash2DraftModel kernels)
     ze_module_handle_t mod_q4df_ = nullptr;     // qwen4_dflash2 (256-GRF)
@@ -254,10 +268,12 @@ private:
     void* d_edge_scores_ = nullptr;     // FP32 [8, top_k, top_k]
     void* d_anchor_ = nullptr;          // I32  [2] {anchor_pos, anchor_tok}, copied from h_anchor_ each step
     void* d_ingest_args_ = nullptr;     // I32  [2] {pos0, r0}, copied from h_ingest_args_ each ingest step
+    void* d_ingest_args2_ = nullptr;    // I32  [2] {pos0+8, r0+8} for n = 9..16 recorded ingest
 
     uint16_t* h_blk_emb_ = nullptr;     // pinned [8, H]: row 0 = anchor embedding, rows 1..7 = mask embedding
     int* h_anchor_ = nullptr;           // pinned [2] {anchor_pos, anchor_tok}
     int* h_ingest_args_ = nullptr;      // pinned [2] {pos0, r0}
+    int* h_ingest_args2_ = nullptr;     // pinned [2] {pos0+8, r0+8} for n = 9..16 recorded ingest
     int* h_cand_idx_ = nullptr;         // pinned [8, top_k]
     float* h_edge_scores_ = nullptr;    // pinned [8, top_k, top_k]
 
@@ -269,7 +285,9 @@ private:
     void load_config(const std::string& draft_dir);
     void load_weights(const std::string& draft_dir);
     void alloc_scratch();
-    // Everything ingest_context() runs on the GPU for n = 1..8: H2D of h_ingest_args_, tap gather + fc + norm,
+    void stage_chain_kv(int blk1_pos, int blk1_k);
+    void enqueue_ingest_slice(int n, void* d_args, const int* h_args);
+    // Everything ingest_context() runs on the GPU for n = 1..16: H2D of h_ingest_args_, tap gather + fc + norm,
     // and 5 layers of context KV projection + K-norm/RoPE/ring store. No per-step value is a by-value kernel arg.
     void enqueue_ingest(int n);
     // Everything propose() runs on the GPU for one step: H2D of h_blk_emb_ / h_anchor_, 5 layers, head,

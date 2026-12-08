@@ -193,8 +193,8 @@ struct Q4LayerWeights {
     void* gdn_norm_w = nullptr;     // [128] BF16 (plain w!)
     void* S_state = nullptr;        // [32, 128, 128] FP32
     void* conv_ring = nullptr;      // [16, 8192] BF16
-    void* raw_qkv_save = nullptr;   // [8, 8192] BF16
-    void* ab_save = nullptr;        // [8, 64] BF16
+    void* raw_qkv_save = nullptr;   // [min(max_decode_batch_, 16), 8192] BF16
+    void* ab_save = nullptr;        // [min(max_decode_batch_, 16), 64] BF16
 
     // QSA sparse attention
     Q4Linear qkv_gate_proj;         // fused [H -> 16*512 + 2*256 + 2*256 = 9216]
@@ -914,9 +914,10 @@ public:
 
     // Recorded Level-Zero graphs (6 depth buckets: <128, <2051 dense; <8K, <32K, <64K, >=64K sparse)
     // [slot][M][bucket][compute_topk]: greedy steps replay a graph without the top-64 pass.
+    static constexpr int kMaxSingleVerifyM = 16;
     ze_command_list_handle_t graph_m1_[8][6][2]{};
-    ze_command_list_handle_t graph_verify_[8][9][6][2]{};
-    ze_command_list_handle_t graph_commit_[8][32][9]{}; // slot, first verify row (0..31), committed rows (1..8)
+    ze_command_list_handle_t graph_verify_[8][kMaxSingleVerifyM + 1][6][2]{};
+    ze_command_list_handle_t graph_commit_[8][32][kMaxSingleVerifyM + 1]{}; // slot, first verify row (0..31), committed rows (1..16)
     ze_command_list_handle_t graph_mtp1_[8][6]{};
     ze_command_list_handle_t graph_mtp0_[8][9][6] = {};
     bool imm_dirty_ = false;
@@ -1166,11 +1167,11 @@ private:
     void gather_host_inputs(const int* tok_ids, int pos0, int M, bool commit_hist);
     void stage_commit_positions(const int* tok_ids, int pos0, int n_commit);
     void launch_bf16_linear(void* x, void* w, void* out, int M, int N, int K);
-    void launch_ple_linear(void* x, void* w, void* out, int M, int N, int K);
+    void launch_ple_linear(void* x, void* w, void* out, int M, int N, int K, bool exact_m1 = false);
     // M >= 2 and C % 4 == 0 uses the token-parallel 4-wide grid. M == 1 stays one channel per thread.
     void launch_ple_conv(void* gv, void* gvn, void* w, void* ring, void* hc, void* pos,
                          int M, int C, int commit_ring, int commit_only);
-    void launch_linear(const Q4Linear& lin, void* x, void* out, int M, void* x_prerot = nullptr);
+    void launch_linear(const Q4Linear& lin, void* x, void* out, int M, void* x_prerot = nullptr, bool exact_m1 = false);
     // launch_linear's W8A16 INT8 tier path (q4_is_i8_tier): rotates x itself for int8_had128 unless x_prerot
     // already holds FWHT128(signs * x). M <= 16 decode, M > 16 prefill. K % 128 == 0, N % 16 == 0.
     bool i8_tier_uses_w8a8_pre(const Q4Linear& lin, int M) const;
@@ -1178,9 +1179,9 @@ private:
     // Returns rot_out when the INT8 decode HC also wrote FWHT-128(rot_signs * mixed_out) there, else nullptr.
     void* launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_blk, void* prev_inj,
                     bool has_prev, void* mixed_out, void* inj_out, int M, bool ar_in = false,
-                    void* rot_out = nullptr, void* rot_signs = nullptr);
-    void launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M, bool x_rot_ready = false);
-    void launch_dense_mlp(const Q4LayerWeights& lw, void* x, void* out, int M);
+                    void* rot_out = nullptr, void* rot_signs = nullptr, bool exact_m1 = false);
+    void launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M, bool x_rot_ready = false, bool exact_m1 = false);
+    void launch_dense_mlp(const Q4LayerWeights& lw, void* x, void* out, int M, bool exact_m1 = false);
     // MoE cache (moe_slots_ > 0). Order in launch_moe: router -> moe_cache_route (D2H ids + host sync, LRU plan,
     // slot ids / perm / tiles up) -> shared expert (overlaps the BCS expert copies) -> moe_cache_wait_loads ->
     // routed kernels on slot ids (decode) or moe_cache_prefill (waves of <= K experts).
@@ -1287,9 +1288,9 @@ private:
     }
     void launch_gdn_wy(void* S_state, int M, int Hk, int Hv, int commit_flag);
     void launch_gdn_wy_l2_pipe(const Q4LayerWeights& lw, int M, int Hk, int Hv, int c_qkv, int in_stride, int z_off, int ab_stride, int commit_flag, void* out_buf);
-    void launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M, int bucket, void* x_prerot = nullptr, int pos_max_hint = -1);
-    void launch_qsa_output(const Q4LayerWeights& lw, void* out, int M, int width, bool fuse_had);
-    void launch_gdn_output(const Q4LayerWeights& lw, int M, int z_off, int in_stride, int Hv, bool fuse_had, void* out_buf = nullptr);
+    void launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M, int bucket, void* x_prerot = nullptr, int pos_max_hint = -1, bool exact_m1 = false);
+    void launch_qsa_output(const Q4LayerWeights& lw, void* out, int M, int width, bool fuse_had, bool exact_m1 = false);
+    void launch_gdn_output(const Q4LayerWeights& lw, int M, int z_off, int in_stride, int Hv, bool fuse_had, void* out_buf = nullptr, bool exact_m1 = false);
     void enqueue_lm_head(void* h_final, int M, bool use_shadow_draft, bool compute_topk);
     void launch_loop_entry(int pass_idx, void* A, void* S_prev, void* out_bf16, int rows);
     void launch_loop_mixer(int pass_idx, int mixer_idx, void* X_inout, void* S_prev, int rows);

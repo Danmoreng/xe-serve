@@ -38,6 +38,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   the ring cannot overwrite it out of order.
 
 ### Added
+- **Extended single-stream Qwen4 speculative drafting (`--dflash-k 1..15`, hybrid `--dflash` + `--suffix-draft`, 2-block chained DFlash-2, `M = 9..16` bit-exact recorded-CL verify/commit):**
+  - Extends single-slot verify/commit recorded command-list graphs (`graph_verify_`, `graph_commit_`), `raw_qkv_save` / `ab_save` buffers, and `exact_m1` decode/verify kernel paths (grouped BF16 XMX MoE, exact FP32 `exp()` HC, PLE, GDN conv/step, BF16 linear `N <= 1024`) to `M = 9..16` (TP=1 & TP=2) without falling back to prefill `tile64` or `native_exp`, preserving `ndiff = 0` vs `M = 1` serial greedy with zero kernel `.cl` rebuilds.
+  - Extends `Qwen4DFlash2Drafter` with recorded `n = 1..16` `ingest_context(defer=true)` and non-destructive 2-block chained drafting (`ring_cap = 2 * sliding_window = 4096` + `propose_chained`), plus `SuffixDrafter::match_tail` (hybrid DFlash-2 + suffix continuation & Suffix-First fast path skipping GPU drafting on `>= 6`-gram matches).
+  - Pipelines single-stream DFlash-2 steps (`commit_verify(defer=true)` → recorded `ingest_context(defer=true)` → early `propose_submit` overlapped with CPU token emission & policy updates). A/B toggles: `XE_DFLASH_SUFFIX=0|1`, `XE_DFLASH_CHAIN=0|1`, `XE_DFLASH_CHAIN_FORCE=1`, `XE_DFLASH_NO_SUFFIX_FIRST=1`.
+  - Adds `tests/test_dflash_ext_cpu.cpp` (29/29 CPU parity & sampled-exactness checks).
 - **Qwen4 DFlash-2:** opt-in group-128 W4 drafter projections (`XE_DFLASH_W4=1`), W4 compact head
   (`XE_DFLASH_HEAD_W4=1`), fused INT8 head/top-16 and small BF16 XMX projections. The default does not
   require new kernels. See [build, A/B switches and validation limits](docs/DFLASH2-XMX.md).
