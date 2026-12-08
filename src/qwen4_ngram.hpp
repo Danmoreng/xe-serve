@@ -53,6 +53,9 @@
 #include <thread>
 #include <unistd.h>
 #include <vector>
+#if defined(__AVX512F__) || defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 namespace xe2 {
 
@@ -106,11 +109,19 @@ static_assert(sizeof(Qwen4NgramHeader) <= 4096 && sizeof(Qwen4NgramHeaderV2) <= 
 static_assert(offsetof(Qwen4NgramHeader, reserved) == 320 && offsetof(Qwen4NgramHeaderV2, reserved) == 584,
               "header layout changed: update RESERVED_OFFSET in tools/convert_ngram_lm4.py");
 
+// Persistent PLE workers. 0 (the default) selects clamp(hardware_concurrency, 8, 16).
+inline int ngram_worker_thread_count(int n_threads = 0) {
+    if (n_threads <= 0) {
+        const size_t n = std::clamp<size_t>(std::thread::hardware_concurrency(), 8, 16);
+        n_threads = (int)n;
+    }
+    return std::max(1, n_threads);
+}
 
 class NgramWorkerPool {
 public:
-    explicit NgramWorkerPool(int n_threads = 8) {
-        n_threads = std::max(1, n_threads);
+    explicit NgramWorkerPool(int n_threads = 0) {
+        n_threads = ngram_worker_thread_count(n_threads);
         threads_.reserve(n_threads);
         for (int t = 0; t < n_threads; ++t) {
             threads_.emplace_back([this, t]() { worker_loop(t); });
@@ -371,6 +382,9 @@ public:
     // Row width of one gathered PLE vector in BF16 elements (= config ple_embed_dim).
     int row_width() const { return (int)(num_heads * head_dim); }
 
+    // Process-wide PLE worker count: clamp(hardware_concurrency, 8, 16).
+    static int worker_threads() { return worker_pool().size(); }
+
     // Cross-check the table against config.json. The hasher only implements bigram + trigram orders
     // (ngram_size == 3), heads [0,hpn) = bigram and [hpn,2*hpn) = trigram; any other combination, or a table
     // whose width differs from ple_embed_dim, fails closed before a single row is gathered.
@@ -605,19 +619,57 @@ public:
         for (int h = hpn; h < (int)num_heads; ++h) out_rows[h] = (b3 % vocab_sizes[h]) + offsets[h];
     }
 
+    // INT8_ROW128: q[i] * bf16_scale, then round-to-nearest-even BF16.
+    // bits += 0x7FFF + ((bits >> 16) & 1); bf16 = bits >> 16. Matches f32_to_bf16_rn
+    // for every scale bit pattern and every int8 code (subnormals, signed zero, inf, NaN).
+    static inline void decode_int8_row_to_bf16(const uint8_t* src, uint16_t* dst, int hd) {
+        uint16_t sb;
+        std::memcpy(&sb, src + hd, 2);
+        const float sc = bf16_to_f32(sb);
+        const int8_t* q = reinterpret_cast<const int8_t*>(src);
+        int i = 0;
+#if defined(__AVX512F__)
+        const __m512 scv = _mm512_set1_ps(sc);
+        const __m512i rnd = _mm512_set1_epi32(0x7FFF);
+        const __m512i one = _mm512_set1_epi32(1);
+        for (; i + 16 <= hd; i += 16) {
+            const __m128i b8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q + i));
+            const __m512 qf = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(b8));
+            const __m512i bits0 = _mm512_castps_si512(_mm512_mul_ps(qf, scv));
+            const __m512i lsb = _mm512_and_si512(_mm512_srli_epi32(bits0, 16), one);
+            const __m512i bits = _mm512_add_epi32(bits0, _mm512_add_epi32(rnd, lsb));
+            const __m256i packed = _mm512_cvtusepi32_epi16(_mm512_srli_epi32(bits, 16));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), packed);
+        }
+#elif defined(__AVX2__)
+        const __m256 scv = _mm256_set1_ps(sc);
+        const __m256i rnd = _mm256_set1_epi32(0x7FFF);
+        const __m256i one = _mm256_set1_epi32(1);
+        // Pack the low 16 bits of eight u32 lanes into eight contiguous u16s.
+        const __m256i shuf = _mm256_setr_epi8(
+            0, 1, 4, 5, 8, 9, 12, 13, -1, -1, -1, -1, -1, -1, -1, -1,
+            0, 1, 4, 5, 8, 9, 12, 13, -1, -1, -1, -1, -1, -1, -1, -1);
+        for (; i + 8 <= hd; i += 8) {
+            const __m128i b8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(q + i));
+            const __m256 qf = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(b8));
+            const __m256i bits0 = _mm256_castps_si256(_mm256_mul_ps(qf, scv));
+            const __m256i lsb = _mm256_and_si256(_mm256_srli_epi32(bits0, 16), one);
+            const __m256i bits = _mm256_add_epi32(bits0, _mm256_add_epi32(rnd, lsb));
+            const __m256i hi = _mm256_srli_epi32(bits, 16);
+            const __m256i packed = _mm256_permute4x64_epi64(_mm256_shuffle_epi8(hi, shuf), 0xD8);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), _mm256_castsi256_si128(packed));
+        }
+#endif
+        for (; i < hd; ++i) dst[i] = f32_to_bf16_rn((float)q[i] * sc);
+    }
+
     // Decodes one head row (`head_dim` BF16 values) from `row_bytes` raw bytes.
     inline void decode_raw_to_bf16(const uint8_t* src, uint16_t* dst) const {
         const int hd = (int)head_dim;
         if (format == Qwen4NgramFormat::BF16) {
             std::memcpy(dst, src, (size_t)hd * 2);
         } else if (format == Qwen4NgramFormat::INT8_ROW128) {
-            uint16_t sb;
-            std::memcpy(&sb, src + hd, 2);
-            float sc = bf16_to_f32(sb);
-            const int8_t* q = reinterpret_cast<const int8_t*>(src);
-            for (int i = 0; i < hd; ++i) {
-                dst[i] = f32_to_bf16_rn((float)q[i] * sc);
-            }
+            decode_int8_row_to_bf16(src, dst, hd);
         } else if (format == Qwen4NgramFormat::INT4_HAD128_ROW128) {
             uint16_t sb;
             std::memcpy(&sb, src + 64, 2);
@@ -717,6 +769,41 @@ public:
                 for (int h = 0; h < nh; ++h) {
                     decode_row_to_bf16(rows[h], out_row + (size_t)h * hd);
                 }
+            }
+        });
+    }
+
+    // M independent positions (one history pointer and one position each). Output is
+    // [M, num_heads * head_dim], bit-identical to M calls of gather_batch(hist, pos, 1, ...).
+    // M > 1 is a single worker-pool dispatch over every head row.
+    void gather_multi_positions(const int32_t* const* tok_hists, const int* positions,
+                                int M, uint16_t* dst_bf16) const {
+        if (M <= 0) return;
+        if (M == 1) {
+            gather_batch(tok_hists[0], positions[0], 1, dst_bf16);
+            return;
+        }
+        const int nh = (int)num_heads;
+        const int hd = (int)head_dim;
+        const int total_h = M * nh;
+        if (total_h <= 0) return;
+        constexpr int kStack = 32 * kMaxHeads;
+        uint64_t stack_rows[kStack];
+        std::vector<uint64_t> heap_rows;
+        uint64_t* rows = stack_rows;
+        if (total_h > kStack) {
+            heap_rows.resize((size_t)total_h);
+            rows = heap_rows.data();
+        }
+        for (int m = 0; m < M; ++m) hash_at(tok_hists[m], positions[m], rows + (size_t)m * (size_t)nh);
+        auto& pool = worker_pool();
+        const int n_chunks = std::min(pool.size(), total_h);
+        const int per = (total_h + n_chunks - 1) / n_chunks;
+        pool.parallel_for(n_chunks, [this, rows, dst_bf16, total_h, per, hd](int c) {
+            const int i0 = c * per;
+            const int i1 = std::min(total_h, i0 + per);
+            for (int idx = i0; idx < i1; ++idx) {
+                decode_row_to_bf16(rows[idx], dst_bf16 + (size_t)idx * (size_t)hd);
             }
         });
     }
@@ -862,7 +949,7 @@ private:
     }
 
     static NgramWorkerPool& worker_pool() {
-        static NgramWorkerPool pool(8);
+        static NgramWorkerPool pool(ngram_worker_thread_count());
         return pool;
     }
     int fd_ = -1;

@@ -7861,6 +7861,17 @@ void Qwen4Engine::gather_multi_slot_host_inputs(const int* slot_ids, const int* 
     active_stage_bank_ = 0;
     if (prefetch_ready_bank_ == 0) prefetch_ready_bank_ = -1; // bank 0 (h_emb_stage_/h_pos_stage_) is overwritten below
     const int H = cfg_.hidden_size;
+    // History writes stay sequential: hash_at reads pos, pos-1 and pos-2, and a
+    // later row of the same slot writes a higher position. Pointers are taken
+    // after every resize so a push_back cannot dangle an earlier data().
+    constexpr int kStackHists = 32;
+    const int32_t* hist_stack[kStackHists] = {};
+    std::vector<const int32_t*> hist_heap;
+    const int32_t** hists = hist_stack;
+    if (M > kStackHists) {
+        hist_heap.resize((size_t)M);
+        hists = hist_heap.data();
+    }
     for (int m = 0; m < M; ++m) {
         int s   = slot_ids[m];
         int tid = tok_ids[m];
@@ -7876,8 +7887,14 @@ void Qwen4Engine::gather_multi_slot_host_inputs(const int* slot_ids, const int* 
         if ((int)hist.size() < pos) hist.resize(pos, cfg_.eos_token_id);
         if ((int)hist.size() == pos) hist.push_back(tid);
         else hist[pos] = tid;
-        ngram_table_.gather_batch(hist.data(), pos, 1, h_ple_stage_ + (size_t)m * cfg_.ple_embed_dim);
     }
+    for (int m = 0; m < M; ++m) {
+        const int s = slot_ids[m];
+        auto& hist = (s == active_slot_) ? token_history_ : slots_[s].token_history;
+        hists[m] = hist.data();
+    }
+    // One worker-pool dispatch for every slot row (decode and batched verify).
+    if (M > 0) ngram_table_.gather_multi_positions(hists, positions, M, h_ple_stage_);
     // Speculative tokens can feed later PLE rows in this span, but are only
     // added to the durable history by commit_verify after acceptance.
     if (verify) {
