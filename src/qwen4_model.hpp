@@ -681,7 +681,8 @@ public:
 
     // Dense DPAS scratch
     void* d_xi8_ = nullptr;         // [2*M, 8192] I8
-    void* d_sx_ = nullptr;          // [M] FP32
+    void* d_sx_ = nullptr;          // [sx_rows_] FP32
+    int sx_rows_ = 0;               // M, or hc_count * M with MTP (mtp_fc_hid_ runs 4 * M rows)
     void* d_ci32_dummy_ = nullptr;
     // int8_had128 prefill (M > 16) rotations: [max_batch_, 8192] BF16 (4 * max_batch_ rows of K = 2048 for
     // mtp_fc_hid). Only allocated for a checkpoint that ships int8_had128 tensors.
