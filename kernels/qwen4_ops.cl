@@ -5220,11 +5220,339 @@ kernel void qwen4_lm_head_i8_vnni_dpas(
 }
 
 // =========================================================================
-// 19. Wave 2B-2: Full-D QK 0-Barrier-Exchange QSA XMX FlashAttention Prefill v2.5 (256-GRF, 0-spill!)
-//     16 SGs (LWS=256) = 8 GQA heads x 2 D-halves (o0..o7 = 64 GRFs -> 0 spills guaranteed!):
-//     - Hardware SFU native_exp2 (replaces software exp2!)
-//     - Transposed v_slm_t[257][16] (ushort) -> 1x vload8(int) per PV block (deletes 128 scalar loads + 128 shifts/ORs/tile!)
-//     Grid: (ceil(M / 8), Hkv, 1), Local: (256, 1, 1)
+// 19. QSA XMX FlashAttention prefill v3: one body for BF16 and INT8 KV (256-GRF, 0-spill)
+//     Grid: (ceil(M / 8), Hkv, 1), Local: (256, 1, 1) = 16 SGs = 8 GQA heads x 2 D-halves.
+//     Per 16-key tile, each SG:
+//     - QK: 8 DPAS over its D-half. Q stays in registers as 8 pre-scaled A operands (no q_slm).
+//       The two D-half SGs of a head swap partial scores through x_slm and both add the same two
+//       halves, so they get identical full-D scores without running any DPAS twice.
+//     - Online softmax: the 8 per-row sub-group max reductions and the O/l rescale run only when
+//       some lane beats its running row max (uniform branch; same m/alpha sequence as rescaling on
+//       every tile). l is kept per lane and reduced once at the end.
+//     - PV: 8 DPAS over its D-half.
+//     - K/V tiles sit in SLM at odd pitches (per-lane vload8 B operands without bank conflicts).
+//       Global loads run two tiles ahead; K slots refill right after the barrier that retires the
+//       QK reads, V slots right after the one that retires the PV reads: 2 barriers per tile.
+//     SLM 25.6 KiB -> 2 WGs per Xe-core.
+#define QSA3_KP 137   // k_slm dwords per key: 128 BF16 pairs + 9 pad
+#define QSA3_VP 9     // v_slm dwords per dim: 8 key pairs + 1 pad
+
+// Two INT8 values packed low byte first -> two BF16 in one dword (exact for every int8).
+inline uint qsa3_i8x2_bf16x2(const ushort u) {
+    return as_uint(intel_convert_bfloat162_as_ushort2(convert_float2(as_char2(u))));
+}
+
+// INT8 V of key 2p (a) and key 2p+1 (b) at one dim -> one BF16 key-pair dword (exact).
+inline uint qsa3_i8pair_bf16x2(const char a, const char b) {
+    return as_uint(intel_convert_bfloat162_as_ushort2((float2)((float)a, (float)b)));
+}
+
+// Token held by `lane` (= key slot) in 16-key tile J, or -1 for an empty slot.
+inline int qsa3_tile_token(const int J, const int lane, const int is_sparse, const int k_end,
+                           global const int* restrict ug, const int n_union, const int n_main,
+                           const int tail_min, const int tail_span) {
+    if (!is_sparse) {
+        const int t = J * 16 + lane;
+        return (t < k_end) ? t : -1;
+    }
+    if (J < n_main) {
+        const int gi = J * 4 + (lane >> 2);
+        return (gi < n_union) ? ((ug[gi] << 2) + (lane & 3)) : -1;
+    }
+    return (J == n_main && lane < tail_span) ? (tail_min + lane) : -1;
+}
+
+// Row mask of tile J for the key in `lane` (token tl): bit r set = query row r may attend it.
+inline uint qsa3_tile_mask(const int J, const int tl, const int lane, const int is_sparse,
+                           global const uchar* restrict um, const int n_union, const int n_main,
+                           const int8 pr, const int pos_min) {
+    if (!is_sparse) {
+        if (J * 16 + 15 <= pos_min) return 0xFFu;   // every valid row sees the whole tile
+        if (tl < 0) return 0u;
+        return (uint)(tl <= pr.s0)        | ((uint)(tl <= pr.s1) << 1) | ((uint)(tl <= pr.s2) << 2) |
+               ((uint)(tl <= pr.s3) << 3) | ((uint)(tl <= pr.s4) << 4) | ((uint)(tl <= pr.s5) << 5) |
+               ((uint)(tl <= pr.s6) << 6) | ((uint)(tl <= pr.s7) << 7);
+    }
+    if (J < n_main) {
+        const int gi = J * 4 + (lane >> 2);
+        return (gi < n_union) ? (uint)um[gi] : 0u;
+    }
+    if (tl < 0) return 0u;
+    // Tail tile: row r sees the tokens of its own unfinished group, ((p_r + 1) >> 2) * 4 .. p_r.
+    uint am = 0u;
+    #define QSA3_TAIL_BIT(R) { \
+        const int _q3ts = ((pr.s##R + 1) >> 2) * 4; \
+        if (pr.s##R >= 0 && tl >= _q3ts && tl <= pr.s##R) am |= (1u << (R)); \
+    }
+    QSA3_TAIL_BIT(0) QSA3_TAIL_BIT(1) QSA3_TAIL_BIT(2) QSA3_TAIL_BIT(3)
+    QSA3_TAIL_BIT(4) QSA3_TAIL_BIT(5) QSA3_TAIL_BIT(6) QSA3_TAIL_BIT(7)
+    #undef QSA3_TAIL_BIT
+    return am;
+}
+
+// Shared body. is_i8 is a literal at both call sites, so every is_i8 branch folds away.
+__attribute__((always_inline))
+inline void qsa3_prefill(
+    const int is_i8,
+    global const ushort* restrict q_in,       // [M, Hq, 256] BF16
+    global const uchar*  restrict k_cache,    // [max_seq, Hkv, 256] BF16 (512 B rows) or INT8 (256 B rows)
+    global const uchar*  restrict v_cache,
+    global const float*  restrict k_scale,    // [max_seq, Hkv] FP32, INT8 only
+    global const float*  restrict v_scale,
+    global const int*    restrict union_g,    // [num_tiles, 4096]
+    global const uchar*  restrict union_mask, // [num_tiles, 4096]
+    global const int*    restrict union_cnt,  // [num_tiles]
+    global const int*    restrict positions,  // [M]
+    global ushort*       restrict out_direct, // [M, Hq, 256]
+    const int M, const int Hq, const int Hkv, const float scale, const int is_sparse, const int head_base,
+    local uint*  restrict k_slm,              // [16 keys][QSA3_KP]: BF16 dim pairs
+    local uint*  restrict v_slm,              // [256 dims][QSA3_VP]: key pairs V[2p] | V[2p+1] << 16
+    local float* restrict x_slm               // [16 SGs][8 rows x 16 keys]: partial QK scores
+) {
+    const int wg_q   = (int)get_group_id(0);
+    const int hk     = (int)get_group_id(1);
+    const int sg     = (int)get_sub_group_id();         // 0..15 (uniform: lets every per-SG branch stay uniform)
+    const int lane   = (int)get_sub_group_local_id();   // 0..15
+    const int gqa_h  = sg >> 1;               // 0..7
+    const int dh     = sg & 1;                // D-half
+    const int gqa_n  = Hq / Hkv;
+    const int hvalid = (head_base + gqa_h) < gqa_n;   // heads past the group run on zeros and are never stored
+    const int hq     = hk * gqa_n + head_base + gqa_h;
+    const int m0     = wg_q * 8;
+    const int q_cnt  = min(8, M - m0);
+    const int kv_row = is_i8 ? 256 : 512;     // bytes per (token, kv head) row
+    const int kv_tok = Hkv * kv_row;          // bytes per token
+    const int vp     = sg & 7;                // V staging: key pair (keys 2vp, 2vp+1)
+    const int vh     = sg >> 3;               // V staging: D-half
+    const float LOG2E = 1.4426950408889634f;
+
+    // Row positions: lane r < q_cnt holds row r, the others -1 (a -1 row never matches a key).
+    const int pos_l = (lane < q_cnt) ? positions[m0 + lane] : -1;
+    int8 pr;
+    pr.s0 = sub_group_broadcast(pos_l, 0); pr.s1 = sub_group_broadcast(pos_l, 1);
+    pr.s2 = sub_group_broadcast(pos_l, 2); pr.s3 = sub_group_broadcast(pos_l, 3);
+    pr.s4 = sub_group_broadcast(pos_l, 4); pr.s5 = sub_group_broadcast(pos_l, 5);
+    pr.s6 = sub_group_broadcast(pos_l, 6); pr.s7 = sub_group_broadcast(pos_l, 7);
+    const int pos_last  = sub_group_broadcast(pos_l, q_cnt - 1);
+    const int pos_min   = sub_group_reduce_min((lane < q_cnt) ? pos_l : INT_MAX);
+    const uint inv_rows = (0xFFu << q_cnt) & 0xFFu;   // rows past M: never stored, so never masked
+
+    // Q (8 rows x this SG's D-half) as 8 DPAS A operands: qKK.sR = bf16(Q[R][128*dh + 16*KK + lane] * scale).
+    short8 q0 = (short8)(0), q1 = (short8)(0), q2 = (short8)(0), q3 = (short8)(0);
+    short8 q4 = (short8)(0), q5 = (short8)(0), q6 = (short8)(0), q7 = (short8)(0);
+    if (hvalid) {
+        #define QSA3_LOAD_Q_ROW(R) if ((R) < q_cnt) { \
+            const ushort8 _q3v = intel_sub_group_block_read_us8(q_in + ((long)(m0 + (R)) * Hq + hq) * 256 + dh * 128); \
+            q0.s##R = (short)f32_to_bf16(bf16_to_f32(_q3v.s0) * scale); \
+            q1.s##R = (short)f32_to_bf16(bf16_to_f32(_q3v.s1) * scale); \
+            q2.s##R = (short)f32_to_bf16(bf16_to_f32(_q3v.s2) * scale); \
+            q3.s##R = (short)f32_to_bf16(bf16_to_f32(_q3v.s3) * scale); \
+            q4.s##R = (short)f32_to_bf16(bf16_to_f32(_q3v.s4) * scale); \
+            q5.s##R = (short)f32_to_bf16(bf16_to_f32(_q3v.s5) * scale); \
+            q6.s##R = (short)f32_to_bf16(bf16_to_f32(_q3v.s6) * scale); \
+            q7.s##R = (short)f32_to_bf16(bf16_to_f32(_q3v.s7) * scale); \
+        }
+        QSA3_LOAD_Q_ROW(0) QSA3_LOAD_Q_ROW(1) QSA3_LOAD_Q_ROW(2) QSA3_LOAD_Q_ROW(3)
+        QSA3_LOAD_Q_ROW(4) QSA3_LOAD_Q_ROW(5) QSA3_LOAD_Q_ROW(6) QSA3_LOAD_Q_ROW(7)
+        #undef QSA3_LOAD_Q_ROW
+    }
+
+    // Tile list: dense = keys 0..pos_last; sparse = union groups (4 per tile) + the unfinished tail group(s).
+    global const int*   ug = union_g + (long)wg_q * 4096;
+    global const uchar* um = union_mask + (long)wg_q * 4096;
+    int k_end = 0, n_union = 0, n_main = 0, tail_min = 0, tail_span = 0, n_tiles;
+    if (!is_sparse) {
+        k_end   = pos_last + 1;
+        n_tiles = (k_end + 15) >> 4;
+    } else {
+        n_union   = union_cnt[wg_q];
+        n_main    = (n_union + 3) >> 2;
+        tail_min  = ((pr.s0 + 1) >> 2) * 4;
+        tail_span = min(pos_last - tail_min + 1, 16);
+        n_tiles   = n_main + ((tail_span > 0) ? 1 : 0);
+    }
+
+    // Raw K/V of one tile in flight: SG sg stages key slot sg of K, and pair vp / D-half vh of V.
+    uint8   kr  = (uint8)(0u);   ushort8 kr8 = (ushort8)(0);   // BF16 / INT8 K row
+    ushort8 va  = (ushort8)(0),  vb  = (ushort8)(0);           // BF16 V half rows of keys 2vp, 2vp+1
+    ushort4 va8 = (ushort4)(0),  vb8 = (ushort4)(0);           // INT8 V half rows
+    global const uchar* kc = k_cache + hk * kv_row;                      // this kv head's K row of token 0
+    global const uchar* vc = v_cache + hk * kv_row + vh * (kv_row >> 1);  // ... V half row
+    #define QSA3_LOAD_K(TL) { \
+        const int _q3tk = sub_group_broadcast((TL), sg); \
+        if (_q3tk >= 0) { \
+            global const uchar* _q3kp = kc + (ulong)(uint)_q3tk * (ulong)(uint)kv_tok; \
+            if (is_i8) kr8 = intel_sub_group_block_read_us8((global const ushort*)_q3kp); \
+            else       kr  = intel_sub_group_block_read8((global const uint*)_q3kp); \
+        } else { \
+            kr = (uint8)(0u); kr8 = (ushort8)(0); \
+        } \
+    }
+    #define QSA3_LOAD_V(TL) { \
+        const int _q3ta = sub_group_broadcast((TL), 2 * vp); \
+        const int _q3tb = sub_group_broadcast((TL), 2 * vp + 1); \
+        if (is_i8) { \
+            va8 = (_q3ta >= 0) ? intel_sub_group_block_read_us4((global const ushort*)(vc + (ulong)(uint)_q3ta * (ulong)(uint)kv_tok)) : (ushort4)(0); \
+            vb8 = (_q3tb >= 0) ? intel_sub_group_block_read_us4((global const ushort*)(vc + (ulong)(uint)_q3tb * (ulong)(uint)kv_tok)) : (ushort4)(0); \
+        } else { \
+            va  = (_q3ta >= 0) ? intel_sub_group_block_read_us8((global const ushort*)(vc + (ulong)(uint)_q3ta * (ulong)(uint)kv_tok)) : (ushort8)(0); \
+            vb  = (_q3tb >= 0) ? intel_sub_group_block_read_us8((global const ushort*)(vc + (ulong)(uint)_q3tb * (ulong)(uint)kv_tok)) : (ushort8)(0); \
+        } \
+    }
+    // K slot sg: dword 16*e + lane of the BF16 pair row (lanes contiguous -> conflict-free stores).
+    #define QSA3_STORE_K() { \
+        local uint* _q3ks = k_slm + sg * QSA3_KP + lane; \
+        if (is_i8) { \
+            _q3ks[  0] = qsa3_i8x2_bf16x2(kr8.s0); _q3ks[ 16] = qsa3_i8x2_bf16x2(kr8.s1); \
+            _q3ks[ 32] = qsa3_i8x2_bf16x2(kr8.s2); _q3ks[ 48] = qsa3_i8x2_bf16x2(kr8.s3); \
+            _q3ks[ 64] = qsa3_i8x2_bf16x2(kr8.s4); _q3ks[ 80] = qsa3_i8x2_bf16x2(kr8.s5); \
+            _q3ks[ 96] = qsa3_i8x2_bf16x2(kr8.s6); _q3ks[112] = qsa3_i8x2_bf16x2(kr8.s7); \
+        } else { \
+            _q3ks[  0] = kr.s0; _q3ks[ 16] = kr.s1; _q3ks[ 32] = kr.s2; _q3ks[ 48] = kr.s3; \
+            _q3ks[ 64] = kr.s4; _q3ks[ 80] = kr.s5; _q3ks[ 96] = kr.s6; _q3ks[112] = kr.s7; \
+        } \
+    }
+    // V pair vp at dims of D-half vh. BF16: dim 128*vh + 16*e + lane (lane stride 9 dwords).
+    // INT8: dims 128*vh + 32*e + 2*lane (+1) from the two bytes of each ushort.
+    #define QSA3_STORE_V() { \
+        if (is_i8) { \
+            local uint* _q3vs = v_slm + (128 * vh + 2 * lane) * QSA3_VP + vp; \
+            _q3vs[ 0 * QSA3_VP] = qsa3_i8pair_bf16x2(as_char2(va8.s0).x, as_char2(vb8.s0).x); \
+            _q3vs[ 1 * QSA3_VP] = qsa3_i8pair_bf16x2(as_char2(va8.s0).y, as_char2(vb8.s0).y); \
+            _q3vs[32 * QSA3_VP] = qsa3_i8pair_bf16x2(as_char2(va8.s1).x, as_char2(vb8.s1).x); \
+            _q3vs[33 * QSA3_VP] = qsa3_i8pair_bf16x2(as_char2(va8.s1).y, as_char2(vb8.s1).y); \
+            _q3vs[64 * QSA3_VP] = qsa3_i8pair_bf16x2(as_char2(va8.s2).x, as_char2(vb8.s2).x); \
+            _q3vs[65 * QSA3_VP] = qsa3_i8pair_bf16x2(as_char2(va8.s2).y, as_char2(vb8.s2).y); \
+            _q3vs[96 * QSA3_VP] = qsa3_i8pair_bf16x2(as_char2(va8.s3).x, as_char2(vb8.s3).x); \
+            _q3vs[97 * QSA3_VP] = qsa3_i8pair_bf16x2(as_char2(va8.s3).y, as_char2(vb8.s3).y); \
+        } else { \
+            local uint* _q3vs = v_slm + (128 * vh + lane) * QSA3_VP + vp; \
+            _q3vs[  0 * QSA3_VP] = as_uint((ushort2)(va.s0, vb.s0)); \
+            _q3vs[ 16 * QSA3_VP] = as_uint((ushort2)(va.s1, vb.s1)); \
+            _q3vs[ 32 * QSA3_VP] = as_uint((ushort2)(va.s2, vb.s2)); \
+            _q3vs[ 48 * QSA3_VP] = as_uint((ushort2)(va.s3, vb.s3)); \
+            _q3vs[ 64 * QSA3_VP] = as_uint((ushort2)(va.s4, vb.s4)); \
+            _q3vs[ 80 * QSA3_VP] = as_uint((ushort2)(va.s5, vb.s5)); \
+            _q3vs[ 96 * QSA3_VP] = as_uint((ushort2)(va.s6, vb.s6)); \
+            _q3vs[112 * QSA3_VP] = as_uint((ushort2)(va.s7, vb.s7)); \
+        } \
+    }
+    #define QSA3_TOKEN(J) qsa3_tile_token((J), lane, is_sparse, k_end, ug, n_union, n_main, tail_min, tail_span)
+    #define QSA3_MASK(J, TL) qsa3_tile_mask((J), (TL), lane, is_sparse, um, n_union, n_main, pr, pos_min)
+    #define QSA3_SCALE(S, TL) (((TL) >= 0) ? (S)[(ulong)(uint)(TL) * (ulong)(uint)Hkv + hk] : 0.0f)
+
+    // Prologue: stage tile 0, put tile 1 in flight, tokens of tile 2 ready.
+    const int t_c0 = QSA3_TOKEN(0);
+    const int t_c1 = QSA3_TOKEN(1);
+    int t_n2 = QSA3_TOKEN(2);
+    QSA3_LOAD_K(t_c0); QSA3_LOAD_V(t_c0);
+    QSA3_STORE_K();    QSA3_STORE_V();
+    QSA3_LOAD_K(t_c1); QSA3_LOAD_V(t_c1);
+    uint am_cur = QSA3_MASK(0, t_c0);
+    uint am_nxt = QSA3_MASK(1, t_c1);
+    float ks_cur = 0.0f, vs_cur = 0.0f, ks_nxt = 0.0f, vs_nxt = 0.0f;
+    if (is_i8) {
+        ks_cur = QSA3_SCALE(k_scale, t_c0); vs_cur = QSA3_SCALE(v_scale, t_c0);
+        ks_nxt = QSA3_SCALE(k_scale, t_c1); vs_nxt = QSA3_SCALE(v_scale, t_c1);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    float8 o0 = (float8)(0.0f), o1 = (float8)(0.0f), o2 = (float8)(0.0f), o3 = (float8)(0.0f);
+    float8 o4 = (float8)(0.0f), o5 = (float8)(0.0f), o6 = (float8)(0.0f), o7 = (float8)(0.0f);
+    float8 lp    = (float8)(0.0f);     // per-lane partial row sums of p
+    float8 m_max = (float8)(-1e29f);   // above the -1e30 mask fill, so masked keys never raise it
+    // Loop-invariant bases (hoisted so IGC folds the per-operand offsets into the SLM messages).
+    local const uint*  kqp = k_slm + lane * QSA3_KP + 64 * dh;      // QK B operands: key = lane, dims of D-half dh
+    local const uint*  vqp = v_slm + (128 * dh + lane) * QSA3_VP;   // PV B operands: dim = 128*dh + 16*KK + lane
+    local uint*        xwp = (local uint*)(x_slm + sg * 128);       // own partial scores
+    local const uint*  xrp = (local const uint*)(x_slm + (sg ^ 1) * 128);   // the other D-half's
+
+    for (int i = 0; i < n_tiles; ++i) {
+        float8 sc = (float8)(0.0f);
+        if (hvalid) {
+            sc = intel_sub_group_bf16_bf16_matrix_mad_k16(q0, as_int8(vload8(0, kqp)), sc);
+            sc = intel_sub_group_bf16_bf16_matrix_mad_k16(q1, as_int8(vload8(1, kqp)), sc);
+            sc = intel_sub_group_bf16_bf16_matrix_mad_k16(q2, as_int8(vload8(2, kqp)), sc);
+            sc = intel_sub_group_bf16_bf16_matrix_mad_k16(q3, as_int8(vload8(3, kqp)), sc);
+            sc = intel_sub_group_bf16_bf16_matrix_mad_k16(q4, as_int8(vload8(4, kqp)), sc);
+            sc = intel_sub_group_bf16_bf16_matrix_mad_k16(q5, as_int8(vload8(5, kqp)), sc);
+            sc = intel_sub_group_bf16_bf16_matrix_mad_k16(q6, as_int8(vload8(6, kqp)), sc);
+            sc = intel_sub_group_bf16_bf16_matrix_mad_k16(q7, as_int8(vload8(7, kqp)), sc);
+            intel_sub_group_block_write8(xwp, as_uint8(sc));
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);   // B2: every QK read of K tile i is done; partial scores visible
+        QSA3_STORE_K();                 // tile i+1 (all zeros past the last tile)
+        QSA3_LOAD_K(t_n2);
+        if (hvalid) {
+            // a + b == b + a in IEEE, so both D-half SGs hold bit-identical full-D scores.
+            sc += as_float8(intel_sub_group_block_read8(xrp));
+            if (is_i8) sc *= ks_cur;
+            if (is_sparse || sub_group_ballot((am_cur | inv_rows) != 0xFFu).x != 0u) {
+                #define QSA3_MASK_ROW(R) sc.s##R = ((am_cur >> (R)) & 1u) ? sc.s##R : -1e30f;
+                QSA3_MASK_ROW(0) QSA3_MASK_ROW(1) QSA3_MASK_ROW(2) QSA3_MASK_ROW(3)
+                QSA3_MASK_ROW(4) QSA3_MASK_ROW(5) QSA3_MASK_ROW(6) QSA3_MASK_ROW(7)
+                #undef QSA3_MASK_ROW
+            }
+            const int inc = (sc.s0 > m_max.s0) | (sc.s1 > m_max.s1) | (sc.s2 > m_max.s2) | (sc.s3 > m_max.s3) |
+                            (sc.s4 > m_max.s4) | (sc.s5 > m_max.s5) | (sc.s6 > m_max.s6) | (sc.s7 > m_max.s7);
+            if (sub_group_ballot(inc != 0).x != 0u) {
+                float8 nm;
+                nm.s0 = fmax(m_max.s0, sub_group_reduce_max(sc.s0)); nm.s1 = fmax(m_max.s1, sub_group_reduce_max(sc.s1));
+                nm.s2 = fmax(m_max.s2, sub_group_reduce_max(sc.s2)); nm.s3 = fmax(m_max.s3, sub_group_reduce_max(sc.s3));
+                nm.s4 = fmax(m_max.s4, sub_group_reduce_max(sc.s4)); nm.s5 = fmax(m_max.s5, sub_group_reduce_max(sc.s5));
+                nm.s6 = fmax(m_max.s6, sub_group_reduce_max(sc.s6)); nm.s7 = fmax(m_max.s7, sub_group_reduce_max(sc.s7));
+                // Rows whose max did not move keep alpha = 1 exactly.
+                const float8 al = select((float8)(1.0f), native_exp2((m_max - nm) * LOG2E), isgreater(nm, m_max));
+                m_max = nm;
+                o0 *= al; o1 *= al; o2 *= al; o3 *= al;
+                o4 *= al; o5 *= al; o6 *= al; o7 *= al;
+                lp *= al;
+            }
+            const float8 p = native_exp2((sc - m_max) * LOG2E);   // masked keys: exp2(<= -1.3e30) = 0
+            lp += p;
+            const short8 pb = as_short8(intel_convert_bfloat168_as_ushort8(is_i8 ? p * vs_cur : p));
+            o0 = intel_sub_group_bf16_bf16_matrix_mad_k16(pb, as_int8(vload8(  0, vqp)), o0);
+            o1 = intel_sub_group_bf16_bf16_matrix_mad_k16(pb, as_int8(vload8( 18, vqp)), o1);
+            o2 = intel_sub_group_bf16_bf16_matrix_mad_k16(pb, as_int8(vload8( 36, vqp)), o2);
+            o3 = intel_sub_group_bf16_bf16_matrix_mad_k16(pb, as_int8(vload8( 54, vqp)), o3);
+            o4 = intel_sub_group_bf16_bf16_matrix_mad_k16(pb, as_int8(vload8( 72, vqp)), o4);
+            o5 = intel_sub_group_bf16_bf16_matrix_mad_k16(pb, as_int8(vload8( 90, vqp)), o5);
+            o6 = intel_sub_group_bf16_bf16_matrix_mad_k16(pb, as_int8(vload8(108, vqp)), o6);
+            o7 = intel_sub_group_bf16_bf16_matrix_mad_k16(pb, as_int8(vload8(126, vqp)), o7);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);   // B3: every PV read of V tile i is done
+        QSA3_STORE_V();
+        QSA3_LOAD_V(t_n2);
+        am_cur = am_nxt;
+        am_nxt = QSA3_MASK(i + 2, t_n2);
+        if (is_i8) {
+            ks_cur = ks_nxt; vs_cur = vs_nxt;
+            ks_nxt = QSA3_SCALE(k_scale, t_n2); vs_nxt = QSA3_SCALE(v_scale, t_n2);
+        }
+        t_n2 = QSA3_TOKEN(i + 3);
+    }
+    #undef QSA3_SCALE
+    #undef QSA3_MASK
+    #undef QSA3_TOKEN
+    #undef QSA3_STORE_V
+    #undef QSA3_STORE_K
+    #undef QSA3_LOAD_V
+    #undef QSA3_LOAD_K
+
+    if (hvalid) {
+        #define QSA3_STORE_ROW(R) if ((R) < q_cnt) { \
+            const float _q3l = sub_group_reduce_add(lp.s##R); \
+            const float _q3i = (_q3l > 0.0f) ? (1.0f / _q3l) : 0.0f; \
+            intel_sub_group_block_write_us8(out_direct + ((long)(m0 + (R)) * Hq + hq) * 256 + dh * 128, (ushort8)( \
+                f32_to_bf16(o0.s##R * _q3i), f32_to_bf16(o1.s##R * _q3i), f32_to_bf16(o2.s##R * _q3i), f32_to_bf16(o3.s##R * _q3i), \
+                f32_to_bf16(o4.s##R * _q3i), f32_to_bf16(o5.s##R * _q3i), f32_to_bf16(o6.s##R * _q3i), f32_to_bf16(o7.s##R * _q3i))); \
+        }
+        QSA3_STORE_ROW(0) QSA3_STORE_ROW(1) QSA3_STORE_ROW(2) QSA3_STORE_ROW(3)
+        QSA3_STORE_ROW(4) QSA3_STORE_ROW(5) QSA3_STORE_ROW(6) QSA3_STORE_ROW(7)
+        #undef QSA3_STORE_ROW
+    }
+}
+
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_qsa_xmx_prefill_v2(
     global const ushort* restrict q_in,       // [M, Hq, 256]
@@ -5242,209 +5570,12 @@ kernel void qwen4_qsa_xmx_prefill_v2(
     const int is_sparse,
     const int head_base   // first GQA head of this pass: 0 for Hq/Hkv <= 8, 8 for the second pass of Hq/Hkv in 9..16
 ) {
-    const int wg_q  = (int)get_group_id(0);
-    const int hk    = (int)get_group_id(1);
-    const int lid   = (int)get_local_id(0); // 0..255
-    const int sg    = lid >> 4;             // 0..15
-    const int lane  = lid & 15;             // 0..15
-    const int gqa_h = sg >> 1;              // 0..7
-    const int dh    = sg & 1;               // 0..1
-    const int d_off = dh * 128;
-    const int gqa_n = Hq / Hkv;
-    const int hvalid = (head_base + gqa_h) < gqa_n;   // heads past the group are computed on zeros and never stored
-    const int hq    = hk * gqa_n + head_base + gqa_h;
-    const int m0    = wg_q * 8;
-    const int q_cnt = min(8, M - m0);
-
-    local ushort q_slm[8][8][256];   // 32 KiB
-    local uint   k_slm_t[128][17];   // 8.7 KiB
-    local ushort v_slm_t[257][16];   // 8.2 KiB: [d][sg 0..15] -> 8 consecutive uints = packed (v0|v1<<16, ..., v14|v15<<16)!
-    local int    pos_s[8];
-
-    if (lid < 8) pos_s[lid] = (m0 + lid < M) ? positions[m0 + lid] : -1;
-
-    for (int r = 0; r < 8; ++r) {
-        int m = m0 + r;
-        if (m < M && hvalid) {
-            global const uint4* q4 = (global const uint4*)(q_in + ((long)m * Hq + hq) * 256 + d_off);
-            uint4 p0 = q4[lane];
-            uint4 s0 = (uint4)(
-                (uint)f32_to_bf16(as_float((p0.x & 0xFFFFu) << 16) * scale) | ((uint)f32_to_bf16(as_float(p0.x & 0xFFFF0000u) * scale) << 16),
-                (uint)f32_to_bf16(as_float((p0.y & 0xFFFFu) << 16) * scale) | ((uint)f32_to_bf16(as_float(p0.y & 0xFFFF0000u) * scale) << 16),
-                (uint)f32_to_bf16(as_float((p0.z & 0xFFFFu) << 16) * scale) | ((uint)f32_to_bf16(as_float(p0.z & 0xFFFF0000u) * scale) << 16),
-                (uint)f32_to_bf16(as_float((p0.w & 0xFFFFu) << 16) * scale) | ((uint)f32_to_bf16(as_float(p0.w & 0xFFFF0000u) * scale) << 16)
-            );
-            ((local uint4*)&q_slm[gqa_h][r][d_off])[lane] = s0;
-        } else {
-            ((local uint4*)&q_slm[gqa_h][r][d_off])[lane] = (uint4)(0u);
-        }
-    }
-    barrier(CLK_LOCAL_MEM_FENCE);
-
-    float8 o0 = (float8)(0.0f), o1 = (float8)(0.0f), o2 = (float8)(0.0f), o3 = (float8)(0.0f);
-    float8 o4 = (float8)(0.0f), o5 = (float8)(0.0f), o6 = (float8)(0.0f), o7 = (float8)(0.0f);
-    float8 m_max = (float8)(-1e30f);
-    float8 l_sum = (float8)(0.0f);
-    const float LOG2E = 1.4426950408889634f;
-
-    #define LOAD_KV_V2(TOK_POS) { \
-        uint8 k8 = (uint8)(0u), v8 = (uint8)(0u); \
-        if ((TOK_POS) >= 0) { \
-            long kv_off = ((long)(TOK_POS) * Hkv + hk) * 256; \
-            k8 = intel_sub_group_block_read8((global const uint*)(k_cache + kv_off)); \
-            v8 = intel_sub_group_block_read8((global const uint*)(v_cache + kv_off)); \
-        } \
-        k_slm_t[  0 + lane][sg] = k8.s0; k_slm_t[ 16 + lane][sg] = k8.s1; \
-        k_slm_t[ 32 + lane][sg] = k8.s2; k_slm_t[ 48 + lane][sg] = k8.s3; \
-        k_slm_t[ 64 + lane][sg] = k8.s4; k_slm_t[ 80 + lane][sg] = k8.s5; \
-        k_slm_t[ 96 + lane][sg] = k8.s6; k_slm_t[112 + lane][sg] = k8.s7; \
-        const int d2 = 2 * lane; \
-        v_slm_t[  0 + d2][sg] = (ushort)(v8.s0 & 0xFFFFu); v_slm_t[  1 + d2][sg] = (ushort)(v8.s0 >> 16); \
-        v_slm_t[ 32 + d2][sg] = (ushort)(v8.s1 & 0xFFFFu); v_slm_t[ 33 + d2][sg] = (ushort)(v8.s1 >> 16); \
-        v_slm_t[ 64 + d2][sg] = (ushort)(v8.s2 & 0xFFFFu); v_slm_t[ 65 + d2][sg] = (ushort)(v8.s2 >> 16); \
-        v_slm_t[ 96 + d2][sg] = (ushort)(v8.s3 & 0xFFFFu); v_slm_t[ 97 + d2][sg] = (ushort)(v8.s3 >> 16); \
-        v_slm_t[128 + d2][sg] = (ushort)(v8.s4 & 0xFFFFu); v_slm_t[129 + d2][sg] = (ushort)(v8.s4 >> 16); \
-        v_slm_t[160 + d2][sg] = (ushort)(v8.s5 & 0xFFFFu); v_slm_t[161 + d2][sg] = (ushort)(v8.s5 >> 16); \
-        v_slm_t[192 + d2][sg] = (ushort)(v8.s6 & 0xFFFFu); v_slm_t[193 + d2][sg] = (ushort)(v8.s6 >> 16); \
-        v_slm_t[224 + d2][sg] = (ushort)(v8.s7 & 0xFFFFu); v_slm_t[225 + d2][sg] = (ushort)(v8.s7 >> 16); \
-    }
-
-    #define V2_SOFTMAX_ROW(R) { \
-        float s_r = ((_qsa_am >> (R)) & 1u) ? sc.s##R : -1e30f; \
-        float rmx = sub_group_reduce_max(s_r); \
-        float nm  = fmax(m_max.s##R, rmx); \
-        float al  = (nm > -1e29f) ? native_exp2((m_max.s##R - nm) * LOG2E) : 1.0f; \
-        float pv  = (((_qsa_am >> (R)) & 1u) && (nm > -1e29f)) ? native_exp2((s_r - nm) * LOG2E) : 0.0f; \
-        l_sum.s##R = fma(l_sum.s##R, al, sub_group_reduce_add(pv)); \
-        m_max.s##R = nm; \
-        alpha.s##R = al; \
-        p_bf.s##R  = (short)f32_to_bf16(pv); \
-    }
-    #define V2_PV_BLK(OB, DB) { \
-        int dc = d_off + (DB) * 16 + lane; \
-        int8 b_v = vload8(0, (local const int*)&v_slm_t[dc][0]); \
-        OB = intel_sub_group_bf16_bf16_matrix_mad_k16(p_bf, b_v, OB * alpha); \
-    }
-    #define V2_XMX_TILE_16(ALLOW_MASK_8B) { \
-        float8 sc = (float8)(0.0f); \
-        __attribute__((opencl_unroll_hint(1))) for (int d0 = 0; d0 < 256; d0 += 16) { \
-            int dp = d0 >> 1; \
-            short8 a_q = (short8)( \
-                (short)q_slm[gqa_h][0][d0 + lane], (short)q_slm[gqa_h][1][d0 + lane], \
-                (short)q_slm[gqa_h][2][d0 + lane], (short)q_slm[gqa_h][3][d0 + lane], \
-                (short)q_slm[gqa_h][4][d0 + lane], (short)q_slm[gqa_h][5][d0 + lane], \
-                (short)q_slm[gqa_h][6][d0 + lane], (short)q_slm[gqa_h][7][d0 + lane]  \
-            ); \
-            int8 b_k = (int8)( \
-                as_int(k_slm_t[dp + 0][lane]), as_int(k_slm_t[dp + 1][lane]), \
-                as_int(k_slm_t[dp + 2][lane]), as_int(k_slm_t[dp + 3][lane]), \
-                as_int(k_slm_t[dp + 4][lane]), as_int(k_slm_t[dp + 5][lane]), \
-                as_int(k_slm_t[dp + 6][lane]), as_int(k_slm_t[dp + 7][lane])  \
-            ); \
-            sc = intel_sub_group_bf16_bf16_matrix_mad_k16(a_q, b_k, sc); \
-        } \
-        uint _qsa_am = (ALLOW_MASK_8B); \
-        float8 alpha; \
-        short8 p_bf; \
-        V2_SOFTMAX_ROW(0); V2_SOFTMAX_ROW(1); V2_SOFTMAX_ROW(2); V2_SOFTMAX_ROW(3); \
-        V2_SOFTMAX_ROW(4); V2_SOFTMAX_ROW(5); V2_SOFTMAX_ROW(6); V2_SOFTMAX_ROW(7); \
-        V2_PV_BLK(o0, 0); V2_PV_BLK(o1, 1); V2_PV_BLK(o2, 2); V2_PV_BLK(o3, 3); \
-        V2_PV_BLK(o4, 4); V2_PV_BLK(o5, 5); V2_PV_BLK(o6, 6); V2_PV_BLK(o7, 7); \
-    }
-
-    if (!is_sparse) {
-        int pos_max = pos_s[q_cnt - 1];
-        int k_end = pos_max + 1;
-        for (int t_base = 0; t_base < k_end; t_base += 16) {
-            int t = t_base + sg;
-            LOAD_KV_V2((t < k_end) ? t : -1);
-            barrier(CLK_LOCAL_MEM_FENCE);
-            int tok_t = t_base + lane;
-            uint am = 0u;
-            if (tok_t < k_end) {
-                if (tok_t <= pos_s[0]) am |= 1u;
-                if (tok_t <= pos_s[1]) am |= 2u;
-                if (tok_t <= pos_s[2]) am |= 4u;
-                if (tok_t <= pos_s[3]) am |= 8u;
-                if (tok_t <= pos_s[4]) am |= 16u;
-                if (tok_t <= pos_s[5]) am |= 32u;
-                if (tok_t <= pos_s[6]) am |= 64u;
-                if (tok_t <= pos_s[7]) am |= 128u;
-            }
-            V2_XMX_TILE_16(am);
-            barrier(CLK_LOCAL_MEM_FENCE);
-        }
-    } else {
-        const int n_union = union_cnt[wg_q];
-        global const int*   ug = union_g + (long)wg_q * 4096;
-        global const uchar* um = union_mask + (long)wg_q * 4096;
-
-        for (int ui = 0; ui < n_union; ui += 4) {
-            int gi = sg >> 2;
-            int go = sg & 3;
-            int t = (ui + gi < n_union) ? ((ug[ui + gi] << 2) + go) : -1;
-            LOAD_KV_V2(t);
-            barrier(CLK_LOCAL_MEM_FENCE);
-            int lgi = lane >> 2;
-            uint am = (ui + lgi < n_union) ? (uint)um[ui + lgi] : 0u;
-            V2_XMX_TILE_16(am);
-            barrier(CLK_LOCAL_MEM_FENCE);
-        }
-
-        int tail_min = ((pos_s[0] + 1) >> 2) * 4;
-        int tail_max = pos_s[q_cnt - 1];
-        int tail_span = tail_max - tail_min + 1;
-        if (tail_span > 0) {
-            if (tail_span > 16) tail_span = 16;
-            LOAD_KV_V2((sg < tail_span) ? (tail_min + sg) : -1);
-            barrier(CLK_LOCAL_MEM_FENCE);
-            int tok_t = tail_min + lane;
-            uint am = 0u;
-            if (lane < tail_span) {
-                #define CHECK_T2(R) { \
-                    int pm = pos_s[R]; \
-                    int ts = ((pm + 1) >> 2) * 4; \
-                    if (pm >= 0 && tok_t >= ts && tok_t <= pm) am |= (1u << (R)); \
-                }
-                CHECK_T2(0); CHECK_T2(1); CHECK_T2(2); CHECK_T2(3);
-                CHECK_T2(4); CHECK_T2(5); CHECK_T2(6); CHECK_T2(7);
-                #undef CHECK_T2
-            }
-            V2_XMX_TILE_16(am);
-        }
-    }
-    #undef V2_XMX_TILE_16
-    #undef V2_PV_BLK
-    #undef V2_SOFTMAX_ROW
-    #undef LOAD_KV_V2
-
-    if (hvalid) {
-        float8 inv_l = (float8)(
-            (l_sum.s0 > 0.0f) ? (1.0f / l_sum.s0) : 0.0f,
-            (l_sum.s1 > 0.0f) ? (1.0f / l_sum.s1) : 0.0f,
-            (l_sum.s2 > 0.0f) ? (1.0f / l_sum.s2) : 0.0f,
-            (l_sum.s3 > 0.0f) ? (1.0f / l_sum.s3) : 0.0f,
-            (l_sum.s4 > 0.0f) ? (1.0f / l_sum.s4) : 0.0f,
-            (l_sum.s5 > 0.0f) ? (1.0f / l_sum.s5) : 0.0f,
-            (l_sum.s6 > 0.0f) ? (1.0f / l_sum.s6) : 0.0f,
-            (l_sum.s7 > 0.0f) ? (1.0f / l_sum.s7) : 0.0f
-        );
-        #define ST_O2(OB, DB) { \
-            float8 ov = OB * inv_l; \
-            int dc = d_off + (DB) * 16 + lane; \
-            if (0 < q_cnt) out_direct[((long)(m0 + 0) * Hq + hq) * 256 + dc] = f32_to_bf16(ov.s0); \
-            if (1 < q_cnt) out_direct[((long)(m0 + 1) * Hq + hq) * 256 + dc] = f32_to_bf16(ov.s1); \
-            if (2 < q_cnt) out_direct[((long)(m0 + 2) * Hq + hq) * 256 + dc] = f32_to_bf16(ov.s2); \
-            if (3 < q_cnt) out_direct[((long)(m0 + 3) * Hq + hq) * 256 + dc] = f32_to_bf16(ov.s3); \
-            if (4 < q_cnt) out_direct[((long)(m0 + 4) * Hq + hq) * 256 + dc] = f32_to_bf16(ov.s4); \
-            if (5 < q_cnt) out_direct[((long)(m0 + 5) * Hq + hq) * 256 + dc] = f32_to_bf16(ov.s5); \
-            if (6 < q_cnt) out_direct[((long)(m0 + 6) * Hq + hq) * 256 + dc] = f32_to_bf16(ov.s6); \
-            if (7 < q_cnt) out_direct[((long)(m0 + 7) * Hq + hq) * 256 + dc] = f32_to_bf16(ov.s7); \
-        }
-        ST_O2(o0, 0); ST_O2(o1, 1); ST_O2(o2, 2); ST_O2(o3, 3);
-        ST_O2(o4, 4); ST_O2(o5, 5); ST_O2(o6, 6); ST_O2(o7, 7);
-        #undef ST_O2
-    }
+    local uint  k_slm[16 * QSA3_KP]  __attribute__((aligned(16)));   // 8.6 KiB
+    local uint  v_slm[256 * QSA3_VP] __attribute__((aligned(16)));   // 9.0 KiB
+    local float x_slm[16 * 128]      __attribute__((aligned(16)));   // 8.0 KiB
+    qsa3_prefill(0, q_in, (global const uchar*)k_cache, (global const uchar*)v_cache,
+                 (global const float*)0, (global const float*)0, union_g, union_mask, union_cnt, positions,
+                 out_direct, M, Hq, Hkv, scale, is_sparse, head_base, k_slm, v_slm, x_slm);
 }
 
 // =========================================================================
@@ -7964,6 +8095,9 @@ kernel void qwen4_qsa_sparse_attn_stage1_i8(
     }
 }
 
+// QSA XMX FlashAttention prefill v3, INT8 KV: same body as qwen4_qsa_xmx_prefill_v2 (section 19).
+// K/V rows are dequantized to exact BF16 while staged in SLM; scores take the per-key K scale and
+// p takes the per-key V scale before the BF16 PV DPAS (l uses the unscaled p).
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_qsa_xmx_prefill_v2_i8(
     global const ushort* restrict q_in,       // [M, Hq, 256]
@@ -7983,283 +8117,15 @@ kernel void qwen4_qsa_xmx_prefill_v2_i8(
     const int is_sparse,
     const int head_base   // first GQA head of this pass: 0 for Hq/Hkv <= 8, 8 for the second pass of Hq/Hkv in 9..16
 ) {
-    const int wg_q  = (int)get_group_id(0);
-    const int hk    = (int)get_group_id(1);
-    const int lid   = (int)get_local_id(0); // 0..255
-    const int sg    = lid >> 4;             // 0..15
-    const int lane  = lid & 15;             // 0..15
-    const int gqa_h = sg >> 1;              // 0..7
-    const int dh    = sg & 1;               // 0..1
-    const int d_off = dh * 128;
-    const int gqa_n = Hq / Hkv;
-    const int hvalid = (head_base + gqa_h) < gqa_n;   // heads past the group are computed on zeros and never stored
-    const int hq    = hk * gqa_n + head_base + gqa_h;
-    const int m0    = wg_q * 8;
-    const int q_cnt = min(8, M - m0);
-
-    // Register-resident Q (32 GRFs/SG -> eliminates 32 KiB q_slm -> 2 WGs/Xe-Core!).
-    // Transposed k_slm[16][129] (odd stride -> 0 bank conflicts, 1x vload8 instead of 8 scalar SLM loads!).
-    // Padded v_slm_t[256][18] (odd uint stride -> 0 bank conflicts on vload8!).
-    // Software-pipelined KV loads: next 16 KV tokens fetched from GDDR6 while XMX computes current 16!
-    local uint   k_slm[16][129];     // 8.06 KiB: [kv_tok 0..15][d_pair 0..127]
-    local ushort v_slm_t[256][18];   // 9.22 KiB: [d 0..255][kv_tok 0..15]
-    local float  sc_slm[8][2][8][16];// 8.19 KiB: [gqa_h][dh][row 0..7][kv_lane 0..15]
-    local int    pos_s[8];
-    local float  ks_slm[16];
-    local float  vs_slm[16];
-    // Total SLM: 25.63 KiB (< 32 KiB -> 2 resident WGs per Xe-Core in 256-GRF mode!)
-
-    if (lid < 8) pos_s[lid] = (m0 + lid < M) ? positions[m0 + lid] : -1;
-
-    short8 q0 = (short8)(0), q1 = (short8)(0), q2 = (short8)(0), q3 = (short8)(0);
-    short8 q4 = (short8)(0), q5 = (short8)(0), q6 = (short8)(0), q7 = (short8)(0);
-
-    if (hvalid) {
-        #define Q4_LOAD_Q_ROW(R, COMP) { \
-            int _m = m0 + (R); \
-            if (_m < M) { \
-                ushort8 qv = intel_sub_group_block_read_us8(q_in + ((long)_m * Hq + hq) * 256 + d_off); \
-                q0.COMP = (short)f32_to_bf16(bf16_to_f32(qv.s0) * scale); \
-                q1.COMP = (short)f32_to_bf16(bf16_to_f32(qv.s1) * scale); \
-                q2.COMP = (short)f32_to_bf16(bf16_to_f32(qv.s2) * scale); \
-                q3.COMP = (short)f32_to_bf16(bf16_to_f32(qv.s3) * scale); \
-                q4.COMP = (short)f32_to_bf16(bf16_to_f32(qv.s4) * scale); \
-                q5.COMP = (short)f32_to_bf16(bf16_to_f32(qv.s5) * scale); \
-                q6.COMP = (short)f32_to_bf16(bf16_to_f32(qv.s6) * scale); \
-                q7.COMP = (short)f32_to_bf16(bf16_to_f32(qv.s7) * scale); \
-            } \
-        }
-        Q4_LOAD_Q_ROW(0, s0); Q4_LOAD_Q_ROW(1, s1); Q4_LOAD_Q_ROW(2, s2); Q4_LOAD_Q_ROW(3, s3);
-        Q4_LOAD_Q_ROW(4, s4); Q4_LOAD_Q_ROW(5, s5); Q4_LOAD_Q_ROW(6, s6); Q4_LOAD_Q_ROW(7, s7);
-        #undef Q4_LOAD_Q_ROW
-    }
-    barrier(CLK_LOCAL_MEM_FENCE);
-
-    float8 o0 = (float8)(0.0f), o1 = (float8)(0.0f), o2 = (float8)(0.0f), o3 = (float8)(0.0f);
-    float8 o4 = (float8)(0.0f), o5 = (float8)(0.0f), o6 = (float8)(0.0f), o7 = (float8)(0.0f);
-    float8 m_max = (float8)(-1e30f);
-    float8 l_sum = (float8)(0.0f);
-    const float LOG2E = 1.4426950408889634f;
-    const int dp_base = dh * 64;
-
-    uint4 k4_cur = (uint4)(0u), v4_cur = (uint4)(0u);
-    float ks_cur = 0.0f, vs_cur = 0.0f;
-
-    #define PREFETCH_KV_V2(TOK_POS) { \
-        const int _tp = (TOK_POS); \
-        if (_tp >= 0) { \
-            const long _kvo = ((long)_tp * Hkv + hk) * 256; \
-            k4_cur = intel_sub_group_block_read4((global const uint*)(k_cache + _kvo)); \
-            v4_cur = intel_sub_group_block_read4((global const uint*)(v_cache + _kvo)); \
-            if (lane == 0) { \
-                const long _so = (long)_tp * Hkv + hk; \
-                ks_cur = k_scale[_so]; \
-                vs_cur = v_scale[_so]; \
-            } \
-        } else { \
-            k4_cur = (uint4)(0u); \
-            v4_cur = (uint4)(0u); \
-            ks_cur = 0.0f; \
-            vs_cur = 0.0f; \
-        } \
-    }
-    // Exact branchless INT8 -> BF16 (every signed char in [-128,127] has <=7 mantissa bits -> low 16 bits == 0)
-    #define QWEN4_I8_STORE_K(BASE, KU) { \
-        const char4 _c = as_char4((KU)); \
-        const uint2 _kp = (uint2)( \
-            (as_uint((float)_c.x) >> 16) | as_uint((float)_c.y), \
-            (as_uint((float)_c.z) >> 16) | as_uint((float)_c.w)); \
-        vstore2(_kp, 0, &k_slm[sg][(BASE) / 2 + 2 * lane]); \
-    }
-    #define QWEN4_I8_STORE_V(BASE, VU) { \
-        const char4 _c = as_char4((VU)); \
-        v_slm_t[(BASE) + 4 * lane + 0][sg] = (ushort)(as_uint((float)_c.x) >> 16); \
-        v_slm_t[(BASE) + 4 * lane + 1][sg] = (ushort)(as_uint((float)_c.y) >> 16); \
-        v_slm_t[(BASE) + 4 * lane + 2][sg] = (ushort)(as_uint((float)_c.z) >> 16); \
-        v_slm_t[(BASE) + 4 * lane + 3][sg] = (ushort)(as_uint((float)_c.w) >> 16); \
-    }
-    #define UNPACK_KV_V2() { \
-        if (lane == 0) { \
-            ks_slm[sg] = ks_cur; \
-            vs_slm[sg] = vs_cur; \
-        } \
-        QWEN4_I8_STORE_K(  0, k4_cur.s0); \
-        QWEN4_I8_STORE_K( 64, k4_cur.s1); \
-        QWEN4_I8_STORE_K(128, k4_cur.s2); \
-        QWEN4_I8_STORE_K(192, k4_cur.s3); \
-        QWEN4_I8_STORE_V(  0, v4_cur.s0); \
-        QWEN4_I8_STORE_V( 64, v4_cur.s1); \
-        QWEN4_I8_STORE_V(128, v4_cur.s2); \
-        QWEN4_I8_STORE_V(192, v4_cur.s3); \
-    }
-
-    #define V2_SOFTMAX_ROW(R) { \
-        float s_r = ((_qsa_am >> (R)) & 1u) ? sc.s##R : -1e30f; \
-        float rmx = sub_group_reduce_max(s_r); \
-        float nm  = fmax(m_max.s##R, rmx); \
-        float al  = 1.0f; \
-        if (nm > m_max.s##R && m_max.s##R > -1e29f) { \
-            al = native_exp2((m_max.s##R - nm) * LOG2E); \
-            _any_resc = 1; \
-        } \
-        float pv  = (((_qsa_am >> (R)) & 1u) && (nm > -1e29f)) ? native_exp2((s_r - nm) * LOG2E) : 0.0f; \
-        l_sum.s##R = fma(l_sum.s##R, al, sub_group_reduce_add(pv)); \
-        m_max.s##R = nm; \
-        alpha.s##R = al; \
-        p_bf.s##R  = (short)f32_to_bf16(pv * _vs_l); \
-    }
-    #define V2_QK_BLK(QREG, DB) { \
-        int8 b_k = vload8(0, (local const int*)&k_slm[lane][dp_base + (DB) * 8]); \
-        sc = intel_sub_group_bf16_bf16_matrix_mad_k16((QREG), b_k, sc); \
-    }
-    #define V2_PV_BLK(OB, DB) { \
-        int dc = d_off + (DB) * 16 + lane; \
-        int8 b_v = vload8(0, (local const int*)&v_slm_t[dc][0]); \
-        OB = intel_sub_group_bf16_bf16_matrix_mad_k16(p_bf, b_v, OB); \
-    }
-    #define V2_XMX_TILE_16(ALLOW_MASK_8B) { \
-        float8 sc = (float8)(0.0f); \
-        V2_QK_BLK(q0, 0); V2_QK_BLK(q1, 1); V2_QK_BLK(q2, 2); V2_QK_BLK(q3, 3); \
-        V2_QK_BLK(q4, 4); V2_QK_BLK(q5, 5); V2_QK_BLK(q6, 6); V2_QK_BLK(q7, 7); \
-        sc_slm[gqa_h][dh][0][lane] = sc.s0; sc_slm[gqa_h][dh][1][lane] = sc.s1; \
-        sc_slm[gqa_h][dh][2][lane] = sc.s2; sc_slm[gqa_h][dh][3][lane] = sc.s3; \
-        sc_slm[gqa_h][dh][4][lane] = sc.s4; sc_slm[gqa_h][dh][5][lane] = sc.s5; \
-        sc_slm[gqa_h][dh][6][lane] = sc.s6; sc_slm[gqa_h][dh][7][lane] = sc.s7; \
-        barrier(CLK_LOCAL_MEM_FENCE); \
-        const int odh = dh ^ 1; \
-        sc.s0 += sc_slm[gqa_h][odh][0][lane]; sc.s1 += sc_slm[gqa_h][odh][1][lane]; \
-        sc.s2 += sc_slm[gqa_h][odh][2][lane]; sc.s3 += sc_slm[gqa_h][odh][3][lane]; \
-        sc.s4 += sc_slm[gqa_h][odh][4][lane]; sc.s5 += sc_slm[gqa_h][odh][5][lane]; \
-        sc.s6 += sc_slm[gqa_h][odh][6][lane]; sc.s7 += sc_slm[gqa_h][odh][7][lane]; \
-        sc *= ks_slm[lane]; \
-        float _vs_l = vs_slm[lane]; \
-        uint _qsa_am = (ALLOW_MASK_8B); \
-        float8 alpha; \
-        short8 p_bf; \
-        int _any_resc = 0; \
-        V2_SOFTMAX_ROW(0); V2_SOFTMAX_ROW(1); V2_SOFTMAX_ROW(2); V2_SOFTMAX_ROW(3); \
-        V2_SOFTMAX_ROW(4); V2_SOFTMAX_ROW(5); V2_SOFTMAX_ROW(6); V2_SOFTMAX_ROW(7); \
-        if (_any_resc) { \
-            o0 *= alpha; o1 *= alpha; o2 *= alpha; o3 *= alpha; \
-            o4 *= alpha; o5 *= alpha; o6 *= alpha; o7 *= alpha; \
-        } \
-        V2_PV_BLK(o0, 0); V2_PV_BLK(o1, 1); V2_PV_BLK(o2, 2); V2_PV_BLK(o3, 3); \
-        V2_PV_BLK(o4, 4); V2_PV_BLK(o5, 5); V2_PV_BLK(o6, 6); V2_PV_BLK(o7, 7); \
-    }
-
-    if (!is_sparse) {
-        int pos_max = pos_s[q_cnt - 1];
-        int k_end = pos_max + 1;
-        if (k_end > 0) {
-            PREFETCH_KV_V2((sg < k_end) ? sg : -1);
-            for (int t_base = 0; t_base < k_end; t_base += 16) {
-                UNPACK_KV_V2();
-                barrier(CLK_LOCAL_MEM_FENCE);
-                if (t_base + 16 < k_end) {
-                    const int tn = t_base + 16 + sg;
-                    PREFETCH_KV_V2((tn < k_end) ? tn : -1);
-                }
-                int tok_t = t_base + lane;
-                uint am = 0u;
-                if (tok_t < k_end) {
-                    if (tok_t <= pos_s[0]) am |= 1u;
-                    if (tok_t <= pos_s[1]) am |= 2u;
-                    if (tok_t <= pos_s[2]) am |= 4u;
-                    if (tok_t <= pos_s[3]) am |= 8u;
-                    if (tok_t <= pos_s[4]) am |= 16u;
-                    if (tok_t <= pos_s[5]) am |= 32u;
-                    if (tok_t <= pos_s[6]) am |= 64u;
-                    if (tok_t <= pos_s[7]) am |= 128u;
-                }
-                V2_XMX_TILE_16(am);
-                barrier(CLK_LOCAL_MEM_FENCE);
-            }
-        }
-    } else {
-        const int n_union = union_cnt[wg_q];
-        global const int*   ug = union_g + (long)wg_q * 4096;
-        global const uchar* um = union_mask + (long)wg_q * 4096;
-        const int gi  = sg >> 2;
-        const int go  = sg & 3;
-        const int lgi = lane >> 2;
-
-        if (n_union > 0) {
-            const int t0 = (gi < n_union) ? ((ug[gi] << 2) + go) : -1;
-            PREFETCH_KV_V2(t0);
-            for (int ui = 0; ui < n_union; ui += 4) {
-                UNPACK_KV_V2();
-                barrier(CLK_LOCAL_MEM_FENCE);
-                const int ui_nxt = ui + 4;
-                if (ui_nxt < n_union) {
-                    const int tn = (ui_nxt + gi < n_union) ? ((ug[ui_nxt + gi] << 2) + go) : -1;
-                    PREFETCH_KV_V2(tn);
-                }
-                uint am = (ui + lgi < n_union) ? (uint)um[ui + lgi] : 0u;
-                V2_XMX_TILE_16(am);
-                barrier(CLK_LOCAL_MEM_FENCE);
-            }
-        }
-
-        int tail_min = ((pos_s[0] + 1) >> 2) * 4;
-        int tail_max = pos_s[q_cnt - 1];
-        int tail_span = tail_max - tail_min + 1;
-        if (tail_span > 0) {
-            if (tail_span > 16) tail_span = 16;
-            PREFETCH_KV_V2((sg < tail_span) ? (tail_min + sg) : -1);
-            UNPACK_KV_V2();
-            barrier(CLK_LOCAL_MEM_FENCE);
-            int tok_t = tail_min + lane;
-            uint am = 0u;
-            if (lane < tail_span) {
-                #define CHECK_T2(R) { \
-                    int pm = pos_s[R]; \
-                    int ts = ((pm + 1) >> 2) * 4; \
-                    if (pm >= 0 && tok_t >= ts && tok_t <= pm) am |= (1u << (R)); \
-                }
-                CHECK_T2(0); CHECK_T2(1); CHECK_T2(2); CHECK_T2(3);
-                CHECK_T2(4); CHECK_T2(5); CHECK_T2(6); CHECK_T2(7);
-                #undef CHECK_T2
-            }
-            V2_XMX_TILE_16(am);
-        }
-    }
-    #undef V2_XMX_TILE_16
-    #undef V2_PV_BLK
-    #undef V2_QK_BLK
-    #undef V2_SOFTMAX_ROW
-    #undef UNPACK_KV_V2
-    #undef QWEN4_I8_STORE_V
-    #undef QWEN4_I8_STORE_K
-    #undef PREFETCH_KV_V2
-
-    if (hvalid) {
-        float8 inv_l = (float8)(
-            (l_sum.s0 > 0.0f) ? (1.0f / l_sum.s0) : 0.0f,
-            (l_sum.s1 > 0.0f) ? (1.0f / l_sum.s1) : 0.0f,
-            (l_sum.s2 > 0.0f) ? (1.0f / l_sum.s2) : 0.0f,
-            (l_sum.s3 > 0.0f) ? (1.0f / l_sum.s3) : 0.0f,
-            (l_sum.s4 > 0.0f) ? (1.0f / l_sum.s4) : 0.0f,
-            (l_sum.s5 > 0.0f) ? (1.0f / l_sum.s5) : 0.0f,
-            (l_sum.s6 > 0.0f) ? (1.0f / l_sum.s6) : 0.0f,
-            (l_sum.s7 > 0.0f) ? (1.0f / l_sum.s7) : 0.0f
-        );
-        #define ST_O2(OB, DB) { \
-            float8 ov = OB * inv_l; \
-            int dc = d_off + (DB) * 16 + lane; \
-            if (0 < q_cnt) out_direct[((long)(m0 + 0) * Hq + hq) * 256 + dc] = f32_to_bf16(ov.s0); \
-            if (1 < q_cnt) out_direct[((long)(m0 + 1) * Hq + hq) * 256 + dc] = f32_to_bf16(ov.s1); \
-            if (2 < q_cnt) out_direct[((long)(m0 + 2) * Hq + hq) * 256 + dc] = f32_to_bf16(ov.s2); \
-            if (3 < q_cnt) out_direct[((long)(m0 + 3) * Hq + hq) * 256 + dc] = f32_to_bf16(ov.s3); \
-            if (4 < q_cnt) out_direct[((long)(m0 + 4) * Hq + hq) * 256 + dc] = f32_to_bf16(ov.s4); \
-            if (5 < q_cnt) out_direct[((long)(m0 + 5) * Hq + hq) * 256 + dc] = f32_to_bf16(ov.s5); \
-            if (6 < q_cnt) out_direct[((long)(m0 + 6) * Hq + hq) * 256 + dc] = f32_to_bf16(ov.s6); \
-            if (7 < q_cnt) out_direct[((long)(m0 + 7) * Hq + hq) * 256 + dc] = f32_to_bf16(ov.s7); \
-        }
-        ST_O2(o0, 0); ST_O2(o1, 1); ST_O2(o2, 2); ST_O2(o3, 3);
-        ST_O2(o4, 4); ST_O2(o5, 5); ST_O2(o6, 6); ST_O2(o7, 7);
-        #undef ST_O2
-    }
+    local uint  k_slm[16 * QSA3_KP]  __attribute__((aligned(16)));
+    local uint  v_slm[256 * QSA3_VP] __attribute__((aligned(16)));
+    local float x_slm[16 * 128]      __attribute__((aligned(16)));
+    qsa3_prefill(1, q_in, (global const uchar*)k_cache, (global const uchar*)v_cache,
+                 k_scale, v_scale, union_g, union_mask, union_cnt, positions,
+                 out_direct, M, Hq, Hkv, scale, is_sparse, head_base, k_slm, v_slm, x_slm);
 }
+#undef QSA3_VP
+#undef QSA3_KP
 
 // 29. T1a Fused M=1 GDN Decode Core: in_proj_ab + conv1d/SiLU/ring-commit +
 //     L2-norm(q,k) + decay/beta + FP32 delta recurrence + gated RMSNorm +
