@@ -359,7 +359,14 @@ void test_draft_sampling_leaves_the_rng_alone(const Vocab& v) {
 
 void test_kill_switch(const Vocab& v) {
     StructuredOutput s(json_object(), v.tok, v.structured, false);
+    unsetenv("XE_STRUCTURED_SPEC");
     unsetenv("XE_NO_STRUCTURED_SPEC");
+    CHECK(!structured_spec_allowed(&s));
+    for (const char* off : {"", "0"}) {
+        setenv("XE_STRUCTURED_SPEC", off, 1);
+        CHECK(!structured_spec_allowed(&s));
+    }
+    setenv("XE_STRUCTURED_SPEC", "1", 1);
     CHECK(structured_spec_allowed(&s));
     for (const char* off : {"", "0"}) {
         setenv("XE_NO_STRUCTURED_SPEC", off, 1);
@@ -368,6 +375,7 @@ void test_kill_switch(const Vocab& v) {
     setenv("XE_NO_STRUCTURED_SPEC", "1", 1);
     CHECK(!structured_spec_allowed(&s));
     CHECK(structured_spec_allowed(nullptr)); // unstructured requests are unaffected
+    unsetenv("XE_STRUCTURED_SPEC");
     unsetenv("XE_NO_STRUCTURED_SPEC");
 }
 

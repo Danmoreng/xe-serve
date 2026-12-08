@@ -17,9 +17,10 @@
 
 namespace xe2 {
 
-// XE_NO_STRUCTURED_SPEC=1 sends structured requests back to serial decode (A/B check).
+// Structured speculative decode is opt-in via XE_STRUCTURED_SPEC=1 until live GPU A/B is completed.
+// XE_NO_STRUCTURED_SPEC=1 always forces serial decode for structured requests.
 inline bool structured_spec_allowed(const StructuredOutput* structured) {
-    return structured == nullptr || !env_flag_on("XE_NO_STRUCTURED_SPEC");
+    return structured == nullptr || (env_flag_on("XE_STRUCTURED_SPEC") && !env_flag_on("XE_NO_STRUCTURED_SPEC"));
 }
 
 // Neural drafters of a structured request run greedy: a sampled draft would consume the request's RNG.
