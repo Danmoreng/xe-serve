@@ -120,6 +120,10 @@ public:
     void launch_ple_project(void* in, void* w, void* out, int M, int K, int N, float scale);
     ze_kernel_handle_t k_attn_pre_xmx_d512_ = nullptr;
     ze_kernel_handle_t k_attn_dec_xmx_d512_ = nullptr;     // full-attention XMX decode / verify (split-K)
+    ze_kernel_handle_t k_attn_s2_e4b_ = nullptr;           // E4B split-KV stage 2
+    ze_kernel_handle_t k_rmsnorm_actq16_ = nullptr;        // E4B decode fusions (W4A8 linear path)
+    ze_kernel_handle_t k_add_rmsnorm_actq16_ = nullptr;
+    bool dec_fuse_ = true;                                 // XE_G4_DEC_FUSE=0 turns the fusions off
     bool attn_dec_xmx_ = true;
     bool dec_w4a8_ = false;          // W4A8 linear path for M <= 8 (set by the E4B MTP drafter)
     bool dec_w4a8_forced_ = false;   // XE_G4_DEC_W4A8 overrides it
@@ -310,6 +314,8 @@ public:
     // (separate BF16 K/V, D = 512), else the scalar split kernel. ns_full is the bucket's split count.
     // E4B with MTP: one W4A8 linear path for M = 1 and verify rows (faster verify, same rows alone or batched).
     void set_decode_w4a8(bool on);
+    // W4A8 linear whose INT8 digit rows and scales are already in d_xi8_ / d_sx_.
+    void launch_dpas_preq(const PackedLinear& lin, void* out, int M);
     void launch_full_attn_decode(const Gemma4LayerWeights& lw, void* q, void* positions, void* out, int M, int Hq, int ns_full);
     void read_topk_logits(int rows, int K, float* out_val, int* out_idx);
     void read_all_logits(float* dst, int rows) {

@@ -301,6 +301,7 @@ Gemma4Engine::Gemma4Engine(L0Runtime& l0, const std::string& kernel_dir,
     auto t0 = std::chrono::steady_clock::now();
     load_kernels(kernel_dir);
     load_config_and_weights(model_dir);
+    if (cfg_.per_layer_input > 0) k_attn_s2_ = k_attn_s2_e4b_;   // E4B: latency-hidden stage 2 (same results)
     alloc_scratch_and_kv();
     init_moe_cache();
     if (use_graph_replay_) record_m1_graphs();
@@ -354,11 +355,15 @@ void Gemma4Engine::load_kernels(const std::string& kdir) {
     k_attn_pre_d512_ = l0_.get_kernel(mod_ops_, "attn_prefill_gqa_bf16_d512");
     k_attn_pre_xmx_d512_ = l0_.get_kernel(mod_ops_, "gemma4_attn_prefill_xmx_d512");
     k_attn_dec_xmx_d512_ = l0_.get_kernel(mod_ops_, "gemma4_attn_decode_xmx_d512");
+    k_rmsnorm_actq16_ = l0_.get_kernel(mod_ops_, "gemma4_rmsnorm_actq16");
+    k_add_rmsnorm_actq16_ = l0_.get_kernel(mod_ops_, "gemma4_add_rmsnorm_actq16");
+    if (const char* e = std::getenv("XE_G4_DEC_FUSE")) dec_fuse_ = std::string(e) != "0";
     if (const char* e = std::getenv("XE_G4_DECODE_SIMT")) attn_dec_xmx_ = std::string(e) != "1";
     if (const char* e = std::getenv("XE_G4_DEC_W4A8")) { dec_w4a8_ = std::string(e) == "1"; dec_w4a8_forced_ = true; }
     k_attn_pre_swa_xmx_d256_ = l0_.get_kernel(mod_ops_, "gemma4_attn_prefill_swa_xmx_d256");
     if (const char* e = std::getenv("XE_G4_PREFILL_SIMT")) attn_pre_xmx_ = std::string(e) != "1";
     k_attn_s2_     = l0_.get_kernel(mod_ops_, "attn_gqa_bf16_stage2");
+    k_attn_s2_e4b_ = l0_.get_kernel(mod_ops_, "gemma4_attn_stage2");
     k_qkv_rope_su_bf16_ = l0_.get_kernel(mod_ops_, "gemma4_qkv_norm_rope_store_shared_u_bf16");
     k_qkv_rope_su_int8_ = l0_.get_kernel(mod_ops_, "gemma4_qkv_norm_rope_store_shared_u_int8");
     k_attn_su_bf16_     = l0_.get_kernel(mod_ops_, "attn_gqa_bf16_shared_u_d512");
@@ -802,18 +807,22 @@ void Gemma4Engine::launch_ple_project(void* in, void* w, void* out, int M, int K
     l0_.launch(k_ple_project_, (uint32_t)((N + 7) / 8), (uint32_t)M, 1, 128, 1, 1, in, w, out, K, N, scale);
 }
 
+void Gemma4Engine::launch_dpas_preq(const PackedLinear& lin, void* out, int M) {
+    uint32_t gx = (uint32_t)((lin.N + 31) / 32);
+    int M2 = 2 * M, dump2 = 2;
+    l0_.launch(k_dpas_m16_sk4_128_, gx, 1, 1, 128, 1, 1,
+               d_xi8_, lin.q_pack, lin.u_pack, d_sx_, lin.d_row, lin.bias_corr,
+               out, d_ci32_dummy_, M2, lin.N, lin.K, dump2);
+}
+
 void Gemma4Engine::launch_dense_linear(const PackedLinear& lin, void* x, void* out, int M, bool force_w4a8, bool m_inv) {
     void* signs = signs_by_k_.at(lin.K);
     if (dec_w4a8_ && M <= max_decode_batch_ && !force_w4a8) {
         // E4B decode / verify: 16-bit activations as two INT8 digits and the m16 W4A8 DPAS kernel for every
         // M <= 8 (integer accumulation, per-row scales), so M = 1 and verify rows match.
-        uint32_t gx = (uint32_t)((lin.N + 31) / 32);
         ze_kernel_handle_t k_act16 = (lin.had_block == 64) ? k_fwht64_actq16_ : k_fwht128_actq16_;
         l0_.launch(k_act16, (uint32_t)M, 1, 1, 256, 1, 1, x, signs, d_xi8_, d_sx_, lin.K);
-        int M2 = 2 * M, dump2 = 2;
-        l0_.launch(k_dpas_m16_sk4_128_, gx, 1, 1, 128, 1, 1,
-                   d_xi8_, lin.q_pack, lin.u_pack, d_sx_, lin.d_row, lin.bias_corr,
-                   out, d_ci32_dummy_, M2, lin.N, lin.K, dump2);
+        launch_dpas_preq(lin, out, M);
         return;
     }
     if ((M == 1 || (m_inv && M <= max_decode_batch_)) && !force_w4a8) {
@@ -1295,6 +1304,16 @@ void Gemma4Engine::enqueue_step_body(int M, int ns_sliding, int ns_full,
     // when the chunk computes no logits. Taps need every row, so they disable it.
     const int first_shared = cfg_.num_layers - cfg_.num_kv_shared_layers;
     const bool prune_shared = cfg_.num_kv_shared_layers > 0 && M > max_decode_batch_ && n_taps_ == 0 && !m_inv;
+    // E4B decode / verify on the W4A8 path: RMSNorm, residual and GELU steps fused into the activation
+    // quantization of the next linear (same rounding as the separate kernels).
+    const bool fuse_dec = dec_fuse_ && dec_w4a8_ && M <= max_decode_batch_ && !force_w4a8 && !cfg_.enable_moe &&
+                          H <= 4096 && cfg_.intermediate_size <= 10240;
+    auto fusable = [&](const Gemma4LayerWeights& w) {
+        return fuse_dec && w.qkv_proj.had_block == 128 && w.mlp_gate_up.had_block == 128 &&
+               w.mlp_down.had_block == 128 && w.qkv_proj.K == H && w.mlp_gate_up.K == H &&
+               w.mlp_down.K == cfg_.intermediate_size;
+    };
+    bool qkv_ready = false;   // d_xi8_ / d_sx_ already hold this layer's QKV input
     for (int l = 0; l < cfg_.num_layers; ++l) {
         if (prune_shared && l == first_shared) {
             if (!compute_lm_head) return;
@@ -1307,10 +1326,19 @@ void Gemma4Engine::enqueue_step_body(int M, int ns_sliding, int ns_full,
             M = 1;
         }
         const auto& lw = layers_[l];
-        l0_.launch(k_rmsnorm_, (uint32_t)M, 1, 1, 256, 1, 1,
-                   d_hidden_, lw.input_layernorm, d_norm_, H, cfg_.rms_norm_eps);
-
-        launch_dense_linear(lw.qkv_proj, d_norm_, d_qkv_, M, force_w4a8, m_inv);
+        const bool fuse_l = fusable(lw);
+        if (fuse_l) {
+            if (!qkv_ready) {
+                l0_.launch(k_rmsnorm_actq16_, (uint32_t)M, 1, 1, 256, 1, 1,
+                           d_hidden_, lw.input_layernorm, signs_by_k_.at(H), d_xi8_, d_sx_, H, cfg_.rms_norm_eps);
+            }
+            launch_dpas_preq(lw.qkv_proj, d_qkv_, M);
+        } else {
+            l0_.launch(k_rmsnorm_, (uint32_t)M, 1, 1, 256, 1, 1,
+                       d_hidden_, lw.input_layernorm, d_norm_, H, cfg_.rms_norm_eps);
+            launch_dense_linear(lw.qkv_proj, d_norm_, d_qkv_, M, force_w4a8, m_inv);
+        }
+        qkv_ready = false;
 
         float attn_scale = 1.0f;
         if (!lw.is_sliding && lw.k_eq_v && kv_dtype_ == KvDtype::BF16_SHARED) {
@@ -1396,16 +1424,28 @@ void Gemma4Engine::enqueue_step_body(int M, int ns_sliding, int ns_full,
 
         launch_dense_linear(lw.o_proj, d_attn_out_, d_o_out_, M, force_w4a8, m_inv);
 
-        l0_.launch(k_rmsnorm_add_, (uint32_t)M, 1, 1, 256, 1, 1,
-                   d_o_out_, lw.post_attention_layernorm, d_hidden_, d_hidden_, H, cfg_.rms_norm_eps);
+        if (fuse_l) {
+            l0_.launch(k_add_rmsnorm_actq16_, (uint32_t)M, 1, 1, 256, 1, 1,
+                       d_o_out_, lw.post_attention_layernorm, d_hidden_, lw.post_attention_layernorm, 0,
+                       lw.pre_ffn_norm, signs_by_k_.at(H), d_xi8_, d_sx_, H, cfg_.rms_norm_eps);
+            launch_dpas_preq(lw.mlp_gate_up, d_mlp_gu_, M);
+            l0_.launch(k_gelu_mul_, (uint32_t)((cfg_.intermediate_size + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
+                       d_mlp_gu_, d_mlp_act_, cfg_.intermediate_size);
+            launch_dense_linear(lw.mlp_down, d_mlp_act_, d_mlp_out_, M, force_w4a8, m_inv);
+        } else {
+            l0_.launch(k_rmsnorm_add_, (uint32_t)M, 1, 1, 256, 1, 1,
+                       d_o_out_, lw.post_attention_layernorm, d_hidden_, d_hidden_, H, cfg_.rms_norm_eps);
+        }
 
         if (!cfg_.enable_moe) {
+            if (!fuse_l) {
             l0_.launch(k_rmsnorm_, (uint32_t)M, 1, 1, 256, 1, 1,
                        d_hidden_, lw.pre_ffn_norm, d_norm_, H, cfg_.rms_norm_eps);
             launch_dense_linear(lw.mlp_gate_up, d_norm_, d_mlp_gu_, M, force_w4a8, m_inv);
             l0_.launch(k_gelu_mul_, (uint32_t)((cfg_.intermediate_size + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
                        d_mlp_gu_, d_mlp_act_, cfg_.intermediate_size);
             launch_dense_linear(lw.mlp_down, d_mlp_act_, d_mlp_out_, M, force_w4a8, m_inv);
+            }
             void* norm = lw.post_ffn_norm;
             if (P) {
                 l0_.launch(k_rmsnorm_add_, (uint32_t)M, 1, 1, 256, 1, 1,
@@ -1415,8 +1455,17 @@ void Gemma4Engine::enqueue_step_body(int M, int ns_sliding, int ns_full,
                 launch_ple_project(d_ple_gate_, lw.ple_projection, d_mlp_out_, M, P, H, 1.0f);
                 norm = lw.ple_norm;
             }
-            l0_.launch(k_dense_post_ffn_, (uint32_t)M, 1, 1, 256, 1, 1,
-                        d_mlp_out_, norm, d_hidden_, lw.layer_scalar, d_hidden_, H, cfg_.rms_norm_eps);
+            if (fuse_l && l + 1 < cfg_.num_layers && fusable(layers_[l + 1]) &&
+                !(prune_shared && l + 1 == first_shared)) {
+                // Post-FFN residual + layer scalar, then the next layer's input RMSNorm and QKV quantization.
+                l0_.launch(k_add_rmsnorm_actq16_, (uint32_t)M, 1, 1, 256, 1, 1,
+                           d_mlp_out_, norm, d_hidden_, lw.layer_scalar, 1,
+                           layers_[l + 1].input_layernorm, signs_by_k_.at(H), d_xi8_, d_sx_, H, cfg_.rms_norm_eps);
+                qkv_ready = true;
+            } else {
+                l0_.launch(k_dense_post_ffn_, (uint32_t)M, 1, 1, 256, 1, 1,
+                            d_mlp_out_, norm, d_hidden_, lw.layer_scalar, d_hidden_, H, cfg_.rms_norm_eps);
+            }
             tap(l);
             continue;
         }

@@ -3282,3 +3282,229 @@ kernel void gemma4_attn_decode_xmx_d512(
         #undef G4D_STORE_ROW
     }
 }
+
+// =========================================================================
+// Gemma-4 E4B decode / verify fusions (W4A8 linear path, one work group per row, Local: (256, 1, 1)).
+// Each kernel writes the BF16-rounded row a separate kernel would have written to local memory and quantizes it
+// like fused_fwht128_actq16: two INT8 digit rows per input row (hi at 2m, lo at 2m+1) and Sx[m].
+// =========================================================================
+inline void g4_fwht128_sg16(float v[8], const int lane) {
+    #pragma unroll
+    for (int j = 0; j < 8; j++) { float o = sub_group_shuffle_xor(v[j], 1); v[j] = (lane & 1) ? (o - v[j]) : (v[j] + o); }
+    #pragma unroll
+    for (int j = 0; j < 8; j++) { float o = sub_group_shuffle_xor(v[j], 2); v[j] = (lane & 2) ? (o - v[j]) : (v[j] + o); }
+    #pragma unroll
+    for (int j = 0; j < 8; j++) { float o = sub_group_shuffle_xor(v[j], 4); v[j] = (lane & 4) ? (o - v[j]) : (v[j] + o); }
+    #pragma unroll
+    for (int j = 0; j < 8; j++) { float o = sub_group_shuffle_xor(v[j], 8); v[j] = (lane & 8) ? (o - v[j]) : (v[j] + o); }
+    #pragma unroll
+    for (int j = 0; j < 8; j += 2) { float a = v[j], b = v[j + 1]; v[j] = a + b; v[j + 1] = a - b; }
+    #pragma unroll
+    for (int j = 0; j < 8; j += 4) {
+        float a0 = v[j], a1 = v[j + 1], b0 = v[j + 2], b1 = v[j + 3];
+        v[j] = a0 + b0; v[j + 2] = a0 - b0;
+        v[j + 1] = a1 + b1; v[j + 3] = a1 - b1;
+    }
+    const float inv_s = 0.088388347648f; // 1 / sqrt(128)
+    #pragma unroll
+    for (int j = 0; j < 4; j++) { float a = v[j], b = v[j + 4]; v[j] = (a + b) * inv_s; v[j + 4] = (a - b) * inv_s; }
+}
+
+// Quantize row buf[0..K) (K % 128 == 0) as fused_fwht128_actq16. Ends with all work items past a barrier.
+inline void g4_actq16_from_local(local const float* buf, global const char* signs, global char* X_i8,
+                                 global float* Sx, local float* sg_max, const int m, const int K) {
+    const int lid = (int)get_local_id(0), sg = lid >> 4, lane = lid & 15;
+    const int nblocks = K >> 7;
+    float local_max = 0.0f;
+    for (int blk = sg; blk < nblocks; blk += 16) {
+        const int base = blk << 7;
+        float v[8];
+        #pragma unroll
+        for (int j = 0; j < 8; j++) { const int idx = base + j * 16 + lane; v[j] = buf[idx] * (float)signs[idx]; }
+        g4_fwht128_sg16(v, lane);
+        #pragma unroll
+        for (int j = 0; j < 8; j++) local_max = fmax(local_max, fabs(v[j]));
+    }
+    const float sgm = sub_group_reduce_max(local_max);
+    if (lane == 0) sg_max[sg] = sgm;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const float rmax = sub_group_reduce_max(sg_max[lane]);
+    const float scale = (rmax > 1e-30f) ? (rmax / 32639.0f) : 0.0f;
+    const float inv_scale = (rmax > 1e-30f) ? (32639.0f / rmax) : 0.0f;
+    if (lid == 0) Sx[m] = scale;
+    global char* row_hi = X_i8 + (long)(2 * m) * K;
+    global char* row_lo = X_i8 + (long)(2 * m + 1) * K;
+    for (int blk = sg; blk < nblocks; blk += 16) {
+        const int base = blk << 7;
+        float v[8];
+        #pragma unroll
+        for (int j = 0; j < 8; j++) { const int idx = base + j * 16 + lane; v[j] = buf[idx] * (float)signs[idx]; }
+        g4_fwht128_sg16(v, lane);
+        #pragma unroll
+        for (int j = 0; j < 8; j++) {
+            const int idx = base + j * 16 + lane;
+            const int xq = (int)clamp(rint(v[j] * inv_scale), -32639.0f, 32639.0f);
+            const int hi = ((xq + 32896) >> 8) - 128;
+            row_hi[idx] = (char)hi;
+            row_lo[idx] = (char)(xq - hi * 256);
+        }
+    }
+}
+
+#define G4_FUSE_NPT 16   // row elements per work item (H <= 4096)
+
+// Sum of squares reduced like rmsnorm_bf16 (per-item FMA chain in i order, sub-group, then work group) -> inv_rms.
+inline float g4_inv_rms(const float v[G4_FUSE_NPT], local float* sg_sums, const int H, const float eps) {
+    const int lid = (int)get_local_id(0), sg = lid >> 4, lane = lid & 15;
+    float sum_sq = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < G4_FUSE_NPT; ++k) if (lid + k * 256 < H) sum_sq = fma(v[k], v[k], sum_sq);
+    sum_sq = sub_group_reduce_add(sum_sq);
+    if (lane == 0) sg_sums[sg] = sum_sq;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg == 0) {
+        const float t = sub_group_reduce_add(sg_sums[lane]);
+        if (lane == 0) sg_sums[0] = rsqrt(t / (float)H + eps);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const float r = sg_sums[0];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    return r;
+}
+
+#define G4_FUSE_MAX_H 4096
+
+// rmsnorm_bf16(x, w) -> actq16. Grid: (M, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void gemma4_rmsnorm_actq16(
+    global const ushort* restrict x, global const ushort* restrict w,
+    global const char* restrict signs, global char* restrict X_i8, global float* restrict Sx,
+    const int H, const float eps
+) {
+    local float buf[G4_FUSE_MAX_H];
+    local float sg_sums[16];
+    const int m = (int)get_group_id(0), lid = (int)get_local_id(0);
+    global const ushort* xr = x + (long)m * H;
+    float xv[G4_FUSE_NPT], wv[G4_FUSE_NPT];
+    #pragma unroll
+    for (int k = 0; k < G4_FUSE_NPT; ++k) {
+        const int i = lid + k * 256;
+        xv[k] = (i < H) ? bf16_to_f32(xr[i]) : 0.0f;
+        wv[k] = (i < H) ? bf16_to_f32(w[i]) : 0.0f;
+    }
+    const float inv_rms = g4_inv_rms(xv, sg_sums, H, eps);
+    #pragma unroll
+    for (int k = 0; k < G4_FUSE_NPT; ++k) {
+        const int i = lid + k * 256;
+        if (i < H) buf[i] = bf16_to_f32(f32_to_bf16(xv[k] * inv_rms * wv[k]));
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    g4_actq16_from_local(buf, signs, X_i8, Sx, sg_sums, m, H);
+}
+
+// hidden = residual step (rmsnorm_add_bf16, or gemma4_dense_post_ffn_bf16 when use_scalar), written to `hidden`;
+// then rmsnorm_bf16(hidden, w_next) -> actq16. Grid: (M, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void gemma4_add_rmsnorm_actq16(
+    global const ushort* restrict x, global const ushort* restrict w_res, global ushort* hidden,
+    global const ushort* restrict layer_scalar, const int use_scalar, global const ushort* restrict w_next,
+    global const char* restrict signs, global char* restrict X_i8, global float* restrict Sx,
+    const int H, const float eps
+) {
+    local float buf[G4_FUSE_MAX_H];
+    local float sg_sums[16];
+    const int m = (int)get_group_id(0), lid = (int)get_local_id(0);
+    global const ushort* xr = x + (long)m * H;
+    global ushort* hr = hidden + (long)m * H;
+    float xv[G4_FUSE_NPT], wv[G4_FUSE_NPT], rv[G4_FUSE_NPT], nv[G4_FUSE_NPT];
+    #pragma unroll
+    for (int k = 0; k < G4_FUSE_NPT; ++k) {
+        const int i = lid + k * 256;
+        const bool ok = i < H;
+        xv[k] = ok ? bf16_to_f32(xr[i]) : 0.0f;
+        wv[k] = ok ? bf16_to_f32(w_res[i]) : 0.0f;
+        rv[k] = ok ? bf16_to_f32(hr[i]) : 0.0f;
+        nv[k] = ok ? bf16_to_f32(w_next[i]) : 0.0f;
+    }
+    const float lscale = use_scalar ? bf16_to_f32(layer_scalar[0]) : 1.0f;
+    const float inv = g4_inv_rms(xv, sg_sums, H, eps);
+    #pragma unroll
+    for (int k = 0; k < G4_FUSE_NPT; ++k) {
+        const int i = lid + k * 256;
+        ushort h;
+        if (use_scalar) {
+            const float pn = bf16_to_f32(f32_to_bf16(xv[k] * inv * wv[k]));
+            const float added = bf16_to_f32(f32_to_bf16(pn + rv[k]));
+            h = f32_to_bf16(added * lscale);
+        } else {
+            const ushort normed = f32_to_bf16(xv[k] * inv * wv[k]);
+            h = f32_to_bf16(bf16_to_f32(normed) + rv[k]);
+        }
+        if (i < H) hr[i] = h;
+        rv[k] = bf16_to_f32(h);
+    }
+    const float inv2 = g4_inv_rms(rv, sg_sums, H, eps);
+    #pragma unroll
+    for (int k = 0; k < G4_FUSE_NPT; ++k) {
+        const int i = lid + k * 256;
+        if (i < H) buf[i] = bf16_to_f32(f32_to_bf16(rv[k] * inv2 * nv[k]));
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    g4_actq16_from_local(buf, signs, X_i8, Sx, sg_sums, m, H);
+}
+
+// Gemma-4 E4B split-KV stage 2: attn_gqa_bf16_stage2 with the loads issued 8 splits ahead of the arithmetic
+// (latency-bound otherwise); the FMA order is unchanged, so results are identical.
+kernel void gemma4_attn_stage2(
+    global const float* restrict mid_o,
+    global const float* restrict mid_ml,
+    global ushort* restrict out,
+    const int Hq,
+    const int D,
+    const int num_splits
+) {
+    int hq = (int)get_group_id(0);
+    int m  = (int)get_group_id(1);
+    int lid = (int)get_local_id(0);
+    int d_iters = D >> 8;
+
+    long ml_base = ((long)m * Hq + hq) * num_splits * 2;
+    global const float2* ml2 = (global const float2*)(mid_ml + ml_base);
+    float global_m = -1e30f;
+    for (int s0 = 0; s0 < num_splits; s0 += 8) {
+        float2 v[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) v[j] = (s0 + j < num_splits) ? ml2[s0 + j] : (float2)(-1e30f, 0.0f);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) if (v[j].y > 0.0f) global_m = fmax(global_m, v[j].x);
+    }
+    float total_l = 0.0f;
+    float acc0 = 0.0f, acc1 = 0.0f;
+    long o_base = ((long)m * Hq + hq) * num_splits * D;
+    for (int s0 = 0; s0 < num_splits; s0 += 8) {
+        float2 v[8];
+        float a[8], b[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int s = s0 + j;
+            const bool ok = s < num_splits;
+            v[j] = ok ? ml2[s] : (float2)(-1e30f, 0.0f);
+            const long off = o_base + (long)(ok ? s : 0) * D;
+            a[j] = mid_o[off + lid];
+            b[j] = (d_iters > 1) ? mid_o[off + lid + 256] : 0.0f;
+        }
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            if (v[j].y > 0.0f) {
+                float w = exp(v[j].x - global_m);
+                total_l = fma(v[j].y, w, total_l);
+                acc0 = fma(a[j], w, acc0);
+                if (d_iters > 1) acc1 = fma(b[j], w, acc1);
+            }
+        }
+    }
+    float inv_l = (total_l > 0.0f) ? (1.0f / total_l) : 0.0f;
+    global ushort* dst = out + ((long)m * Hq + hq) * D;
+    dst[lid] = f32_to_bf16(acc0 * inv_l);
+    if (d_iters > 1) dst[lid + 256] = f32_to_bf16(acc1 * inv_l);
+}
