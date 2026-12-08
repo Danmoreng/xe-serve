@@ -721,6 +721,50 @@ public:
         });
     }
 
+    // Parallel prefill gather: fills dst_emb [M, H], dst_pos [M], and dst_ple [M, ple_dim] in one worker-pool pass.
+    void gather_batch_with_embeds(const int32_t* tok_hist, int pos0, int M, uint16_t* dst_ple,
+                                  const uint16_t* embed_table, int hidden_size,
+                                  uint16_t* dst_emb, int* dst_pos) const {
+        if (M <= 0) return;
+        const size_t H = (size_t)hidden_size;
+        auto& pool = worker_pool();
+        const int n_chunks = std::min(pool.size(), M);
+        const int per = (M + n_chunks - 1) / n_chunks;
+        if (active_residency == Qwen4NgramResidency::NVME) {
+            pool.parallel_for(n_chunks, [tok_hist, pos0, M, embed_table, H, dst_emb, dst_pos, per](int c) {
+                const int m0 = c * per;
+                const int m1 = std::min(M, m0 + per);
+                for (int m = m0; m < m1; ++m) {
+                    const int pos = pos0 + m;
+                    const int tid = tok_hist[pos];
+                    std::memcpy(dst_emb + (size_t)m * H, embed_table + (size_t)tid * H, H * 2);
+                    dst_pos[m] = pos;
+                }
+            });
+            gather_nvme_prefill(tok_hist, pos0, M, dst_ple);
+            return;
+        }
+        const int nh = (int)num_heads;
+        const int hd = (int)head_dim;
+        const size_t row_w = (size_t)nh * hd;
+        pool.parallel_for(n_chunks, [this, tok_hist, pos0, M, dst_ple, embed_table, H, dst_emb, dst_pos, per, nh, row_w, hd](int c) {
+            const int m0 = c * per;
+            const int m1 = std::min(M, m0 + per);
+            uint64_t rows[kMaxHeads];
+            for (int m = m0; m < m1; ++m) {
+                const int pos = pos0 + m;
+                const int tid = tok_hist[pos];
+                std::memcpy(dst_emb + (size_t)m * H, embed_table + (size_t)tid * H, H * 2);
+                dst_pos[m] = pos;
+                hash_at(tok_hist, pos, rows);
+                uint16_t* out_row = dst_ple + (size_t)m * row_w;
+                for (int h = 0; h < nh; ++h) {
+                    decode_row_to_bf16(rows[h], out_row + (size_t)h * hd);
+                }
+            }
+        });
+    }
+
 private:
     static constexpr size_t kIoPage = 4096;
     static constexpr size_t kMaxSpan = 2 * kIoPage;   // a row (<= 320 B) crosses at most one page boundary

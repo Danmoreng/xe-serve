@@ -2026,6 +2026,14 @@ void Qwen4Engine::alloc_scratch_and_kv() {
     h_emb_stage_ = static_cast<uint16_t*>(l0_.alloc_host((size_t)M * H * 2, 64));
     h_ple_stage_ = static_cast<uint16_t*>(l0_.alloc_host((size_t)M * ple_dim * 2, 64));
     h_pos_stage_ = static_cast<int*>(l0_.alloc_host((size_t)M * sizeof(int), 64));
+    // Pre-touch bank 0 and pre-allocate bank 1 for overlapped prefill so chunk 0 never faults host pages.
+    std::memset(h_emb_stage_, 0, (size_t)M * H * 2);
+    std::memset(h_ple_stage_, 0, (size_t)M * ple_dim * 2);
+    if (tp_size_ == 1 && !pp_stage() && M > max_decode_batch_) {
+        ensure_prefetch_stage();
+        std::memset(h_emb_prefetch_, 0, (size_t)M * H * 2);
+        std::memset(h_ple_prefetch_, 0, (size_t)M * ple_dim * 2);
+    }
     h_commit_pos_stage_ = static_cast<int*>(l0_.alloc_host((size_t)max_decode_batch_ * sizeof(int), 64));
     h_mrope_stage_ = static_cast<int*>(l0_.alloc_host((size_t)M * 3u * sizeof(int), 64));
     h_out_tok_   = static_cast<int*>(l0_.alloc_host((size_t)max_decode_batch_ * sizeof(int), 64));
@@ -2719,6 +2727,20 @@ void Qwen4Engine::gather_host_inputs(const int* tok_ids, int pos0, int M, bool c
     if ((int)token_history_.size() < pos0 + M) token_history_.resize((size_t)(pos0 + M), cfg_.eos_token_id);
     mrope_step_active_ = use_vis;
     if (use_vis) mrope_pool_prev_ = vision_ctx_.rotary_position(pos0 & ~3);
+    if (!use_vis && vision_ctx_.spans.empty() && M > max_decode_batch_) {
+        for (int m = 0; m < M; ++m) {
+            const int tid = tok_ids[m];
+            if (tid < 0 || tid >= cfg_.vocab_size) throw std::runtime_error("Token ID out of range");
+            token_history_[pos0 + m] = tid;
+        }
+        ngram_table_.gather_batch_with_embeds(token_history_.data(), pos0, M, h_ple_stage_,
+                                              h_embed_tokens_.data(), cfg_.hidden_size,
+                                              h_emb_stage_, h_pos_stage_);
+        if (!commit_hist) {
+            token_history_.resize((size_t)pos0);
+        }
+        return;
+    }
     for (int m = 0; m < M; ++m) {
         int tid = tok_ids[m];
         if (tid < 0 || tid >= cfg_.vocab_size) throw std::runtime_error("Token ID out of range");
@@ -6038,13 +6060,11 @@ void Qwen4Engine::forward_batch(const int* tok_ids, const int* positions, int M,
                 for (int m = 0; m < hint.next_M; ++m) {
                     const int tid = next_toks[m];
                     if (tid < 0 || tid >= cfg_.vocab_size) { ok = false; break; }
-                    std::memcpy(dst_emb + (size_t)m * cfg_.hidden_size,
-                                h_embed_tokens_.data() + (size_t)tid * cfg_.hidden_size,
-                                (size_t)cfg_.hidden_size * 2);
-                    dst_pos[m] = hint.next_pos0 + m;
                 }
                 if (ok) {
-                    ngram_table_.gather_batch(hint.full_prompt, hint.next_pos0, hint.next_M, dst_ple);
+                    ngram_table_.gather_batch_with_embeds(hint.full_prompt, hint.next_pos0, hint.next_M, dst_ple,
+                                                          h_embed_tokens_.data(), cfg_.hidden_size,
+                                                          dst_emb, dst_pos);
                     prefetch_ready_bank_ = dst_bank;
                     prefetch_pos0_ = hint.next_pos0;
                     prefetch_M_ = hint.next_M;
