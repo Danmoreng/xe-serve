@@ -547,26 +547,45 @@ kernel void qwen4_moe_xebit3_pair_had128_bf16(
 
 // =========================================================================
 // 6. Wave C2: Fast uint4 Gather M->P INT8 (eliminates 8x redundant FWHT128 on gate_up!)
-//    Grid: (P, 1, 1), Local: (128, 1, 1)
+//    Grid: (P, 1, 1), Local: (16, 1, 1): one thread copies a whole row with 512-byte sub-group block messages,
+//    all reads in flight before the first write. Any multiple of 16 threads is also valid.
 // =========================================================================
+__attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_moe_gather_i8(
     global const char*  restrict Xi8_in,  // [M, K] INT8
     global const float* restrict Sx_in,   // [M] FP32
     global const int*   restrict Perm,    // [P]
     global char*        restrict Xi8_out, // [P, K] INT8
     global float*       restrict Sx_out,  // [P] FP32
-    const int K,
+    const int K,                          // K % 16 == 0
     const int in_div
 ) {
-    int idx = (int)get_group_id(0);
-    int lid = (int)get_local_id(0);
-    int in_row = Perm[idx] / in_div;
+    const int idx = (int)get_group_id(0);
+    const int lid = (int)get_local_id(0);
+    const int lsz = (int)get_local_size(0);
+    const int in_row = Perm[idx] / in_div;
     if (lid == 0) Sx_out[idx] = Sx_in[in_row];
-    int n_vec = K >> 4; // 128 for K=2048 -> 1 uint4 per thread!
-    global const uint4* src = (global const uint4*)(Xi8_in + (long)in_row * K);
-    global uint4*       dst = (global uint4*)(Xi8_out + (long)idx * K);
-    for (int v = lid; v < n_vec; v += 128) {
-        dst[v] = src[v];
+    global const uint* src = (global const uint*)(Xi8_in + (long)in_row * K);
+    global uint*       dst = (global uint*)(Xi8_out + (long)idx * K);
+    const int n_blk = K >> 9;             // full 512-byte blocks (4 for K = 2048, 5 for K = 2560)
+    const int sg = (int)get_sub_group_id();
+    const int nsg = (int)get_num_sub_groups();
+    uint8 blk[5];
+    #pragma unroll
+    for (int c = 0; c < 5; ++c) {
+        const int b = sg + c * nsg;
+        if (b < n_blk) blk[c] = intel_sub_group_block_read8(src + b * 128);
+    }
+    #pragma unroll
+    for (int c = 0; c < 5; ++c) {
+        const int b = sg + c * nsg;
+        if (b < n_blk) intel_sub_group_block_write8(dst + b * 128, blk[c]);
+    }
+    for (int b = sg + 5 * nsg; b < n_blk; b += nsg) {
+        intel_sub_group_block_write8(dst + b * 128, intel_sub_group_block_read8(src + b * 128));
+    }
+    for (int v = n_blk * 32 + lid; v < (K >> 4); v += lsz) {   // tail below 512 bytes
+        vstore4(vload4(v, src), v, dst);
     }
 }
 

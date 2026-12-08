@@ -3739,7 +3739,7 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
             }
         } else {
             l0_.launch(k_fwht128_actq_, (uint32_t)M, 1, 1, 256, 1, 1, x, (eg.signs ? eg.signs : signs_by_k_.at(eg.K)), d_xi8_, d_sx_, eg.K);
-            l0_.launch(k_moe_gather_i8_, (uint32_t)P, 1, 1, 128, 1, 1,
+            l0_.launch(k_moe_gather_i8_, (uint32_t)P, 1, 1, 16, 1, 1,
                        d_xi8_, d_sx_, d_moe_perm_, d_moe_xi8_, d_moe_sx_, eg.K, cfg_.top_k);
             ze_kernel_handle_t kmg = (eg.bits == 3) ? k_moe_w3a8_tile64_ : (use_t128 ? k_moe_w4a8_tile128_ : k_moe_w4a8_tile64_);
             l0_.launch(kmg, (uint32_t)(max_tiles * ((eg.N + 127) / 128)), 1, 1, 128, 1, 1,
@@ -4638,7 +4638,7 @@ void Qwen4Engine::moe_cache_prefill(const Q4LayerWeights& lw, void* x, int M, in
         const int rows = wv.rows1 - wv.rows0;
         if (rows == 0) return;
         void* perm_w = static_cast<char*>(d_moe_perm_) + (size_t)wv.rows0 * sizeof(int);
-        l0_.launch(k_moe_gather_i8_, (uint32_t)rows, 1, 1, 128, 1, 1,
+        l0_.launch(k_moe_gather_i8_, (uint32_t)rows, 1, 1, 16, 1, 1,
                    d_xi8_, d_sx_, perm_w, xi8 + (size_t)wv.rows0 * eg.K, sx8 + (size_t)wv.rows0 * sizeof(float), eg.K, top_k);
     };
     auto expert_gemms = [&](int j) {
@@ -5200,7 +5200,7 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                         const int rows = wave_rows1[(size_t)c][(size_t)j] - wave_rows0[(size_t)c][(size_t)j];
                         if (rows == 0) return;
                         void* perm_w = static_cast<char*>(d_lm_perm_) + ((size_t)c_off[(size_t)c] * top_k + wave_rows0[(size_t)c][(size_t)j]) * sizeof(int);
-                        l0_.launch(k_moe_gather_i8_, (uint32_t)rows, 1, 1, 128, 1, 1,
+                        l0_.launch(k_moe_gather_i8_, (uint32_t)rows, 1, 1, 16, 1, 1,
                                    xi8_buf[(size_t)c], sx_buf[(size_t)c], perm_w, d_moe_xi8_, d_moe_sx_, lw.exp_gate_up.K, top_k);
                     };
                     auto expert_gemms_c = [&](int j, int c) {
