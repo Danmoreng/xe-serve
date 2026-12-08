@@ -43,7 +43,9 @@ def main():
                 env = base.copy()
                 if staged:
                     env["XE_TP_NO_P2P"] = "1"
-                if mode != "eu":
+                if mode == "eu":
+                    env["XE_TP_OVERLAP"] = "0"
+                else:
                     env.update(XE_TP_OVERLAP="1", XE_TP_FULL_OVERLAP="1", XE_TP_NO_OVERLAP=str(int(mode == "serial")))
                 path = Path(tmp) / (tag.replace("/", "_") + ".f32")
                 p = subprocess.run([*cmd, "--dump-logits", path], env=env, stdout=subprocess.PIPE,

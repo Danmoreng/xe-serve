@@ -2551,7 +2551,7 @@ Qwen3HybridTPGroup::Qwen3HybridTPGroup(const std::vector<int>& device_indices, b
     const size_t recv_bytes = (size_t)2 * size * slot_stride * 2;
     // Opt in until the two-card timing and parity matrix has run on native BMG.
     const char* sp_env = std::getenv("XE_Q3_TP_SP");
-    const bool sp = sp_env && std::string(sp_env) == "1";
+    const bool sp = (size == 2) && !(sp_env && std::strcmp(sp_env, "0") == 0);
     const char* bcs_env = std::getenv("XE_Q3_TP_BCS");
     bool overlap = sp && size == 2 && !(bcs_env && std::string(bcs_env) == "0");
     if (overlap) {

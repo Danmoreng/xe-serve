@@ -8265,45 +8265,72 @@ Qwen4TPGroup::Qwen4TPGroup(const std::vector<int>& device_indices,
                 }
             }
         }
-        const bool want_overlap = env_switch("XE_TP_OVERLAP", false);
-        const bool want_full_overlap = env_switch("XE_TP_FULL_OVERLAP", false);
-        if (want_full_overlap && !want_overlap) {
+        const char* ov_env = std::getenv("XE_TP_OVERLAP");
+        const char* full_ov_env = std::getenv("XE_TP_FULL_OVERLAP");
+        const bool explicit_overlap = (ov_env != nullptr && ov_env[0] != '\0');
+        const bool explicit_full_overlap = (full_ov_env != nullptr && full_ov_env[0] != '\0');
+        bool want_overlap = explicit_overlap ? env_switch("XE_TP_OVERLAP", false) : !env_flag_on("XE_NO_TP_SP");
+        bool want_full_overlap = explicit_full_overlap ? env_switch("XE_TP_FULL_OVERLAP", false) : want_overlap;
+        if (explicit_full_overlap && want_full_overlap && !want_overlap) {
             throw std::runtime_error("Fail-closed: XE_TP_FULL_OVERLAP=1 requires XE_TP_OVERLAP=1");
         }
         if (want_overlap) {
             tp_overlap_serial_ = env_switch("XE_TP_NO_OVERLAP", false);
             if (tp_size_ != 2 || ranks_[0]->max_batch_ < 4096) {
-                throw std::runtime_error("Fail-closed: XE_TP_OVERLAP=1 requires --tp 2 and --prefill-chunk >= 4096");
+                if (explicit_overlap) {
+                    throw std::runtime_error("Fail-closed: XE_TP_OVERLAP=1 requires --tp 2 and --prefill-chunk >= 4096");
+                }
+                want_overlap = false;
+                want_full_overlap = false;
             }
-            if (want_full_overlap) {
-                for (int r = 0; r < tp_size_; ++r) {
-                    for (int l = 0; l < cfg_.num_layers; ++l) {
-                        const auto& lw = ranks_[r]->layers_[(size_t)l];
-                        if (!q4tp_overlap_hc_eligible(*ranks_[r], lw.attn_hc) ||
-                            !q4tp_overlap_hc_eligible(*ranks_[r], lw.mlp_hc)) {
-                            throw std::runtime_error("Fail-closed: XE_TP_FULL_OVERLAP=1 requires W8A16 row-INT8 attention and MLP Hyper-Connections on every layer");
-                        }
+        }
+        if (want_overlap && want_full_overlap) {
+            bool all_hc_ok = true;
+            for (int r = 0; r < tp_size_ && all_hc_ok; ++r) {
+                for (int l = 0; l < cfg_.num_layers; ++l) {
+                    const auto& lw = ranks_[r]->layers_[(size_t)l];
+                    if (!q4tp_overlap_hc_eligible(*ranks_[r], lw.attn_hc) ||
+                        !q4tp_overlap_hc_eligible(*ranks_[r], lw.mlp_hc)) {
+                        all_hc_ok = false;
+                        break;
                     }
                 }
             }
+            if (!all_hc_ok) {
+                if (explicit_full_overlap) {
+                    throw std::runtime_error("Fail-closed: XE_TP_FULL_OVERLAP=1 requires W8A16 row-INT8 attention and MLP Hyper-Connections on every layer");
+                }
+                want_full_overlap = false;
+            }
+        }
+        if (want_overlap) {
             const uint32_t n_events = want_full_overlap
                 ? (uint32_t)(q4_pipe_events * (2 * cfg_.num_layers + 2))
                 : (uint32_t)(11 * 2 * cfg_.num_layers);
+            bool bcs_ok = true;
             for (int r = 0; r < tp_size_; ++r) {
                 if (!ranks_[r]->l0_.init_copy_engine(n_events, true)) {
-                    throw std::runtime_error("Fail-closed: XE_TP_OVERLAP=1 needs a dedicated cross-device copy engine and event pool on every rank");
+                    if (explicit_overlap) {
+                        throw std::runtime_error("Fail-closed: XE_TP_OVERLAP=1 needs a dedicated cross-device copy engine and event pool on every rank");
+                    }
+                    bcs_ok = false;
+                    break;
                 }
-                ranks_[r]->k_tp_sum2_ = ranks_[r]->l0_.get_kernel(ranks_[r]->mod_q4_128_, "qwen4_tp_sum2_bf16");
             }
-            tp_overlap_enabled_ = true;
-            tp_full_overlap_ = want_full_overlap;
-            if (want_full_overlap) {
-                std::fprintf(stderr,
-                             "[Qwen4-TP2] experimental full-layer %s BCS plan enabled (%u cross-device events/rank; full shapes M=4096..8192 step 1024, half=M/2, quarter=M/4)\n",
-                             tp_overlap_serial_ ? "serialized" : "overlapped", n_events);
-            } else {
-                std::fprintf(stderr, "[Qwen4-TP2] experimental HC microbatch RS/AG %s BCS plan enabled (%u cross-device events/rank)\n",
-                             tp_overlap_serial_ ? "serialized" : "overlapped", n_events);
+            if (bcs_ok) {
+                for (int r = 0; r < tp_size_; ++r) {
+                    ranks_[r]->k_tp_sum2_ = ranks_[r]->l0_.get_kernel(ranks_[r]->mod_q4_128_, "qwen4_tp_sum2_bf16");
+                }
+                tp_overlap_enabled_ = true;
+                tp_full_overlap_ = want_full_overlap;
+                if (want_full_overlap) {
+                    std::fprintf(stderr,
+                                 "[Qwen4-TP2] full-layer %s BCS/CCS pipeline enabled (%u cross-device events/rank; M=4096..8192 step 1024, half=M/2, quarter=M/4)\n",
+                                 tp_overlap_serial_ ? "serialized" : "overlapped", n_events);
+                } else {
+                    std::fprintf(stderr, "[Qwen4-TP2] HC microbatch RS/AG %s BCS plan enabled (%u cross-device events/rank)\n",
+                                 tp_overlap_serial_ ? "serialized" : "overlapped", n_events);
+                }
             }
         }
         h_merged_topk_val_.resize((size_t)ranks_[0]->max_decode_batch_ * 64);
