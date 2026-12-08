@@ -28,9 +28,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Async `--serve` DFlash-2 Pipeline, Batched `C=2` Propose, & Monotonic Adaptive-K (Wave 7C):**
   - Replaced per-round `drain_deferred()` in HTTP `run_dflash_round` with deferred replay-queue pipelining into the next round's batched `propose_submit()` + single `sync_replay_queue()` (with explicit `drain_deferred()` at job finish, admission, prefill, and non-DFlash boundaries), expanded `h_commit_pos_stage_` (`8×` per-slot slices with `commit_stage_seq_[8]`) and `graph_commit_[8][32][9]` (so `C=2..4` `verify_row >= 8` commits stay on deferred recorded graphs), and switched `Qwen4AdaptiveK::observe_time()` to a strictly monotonic 2-parameter linear model wired into `--serve` `C=1` rounds.
   - Verified on `1× B70` (`XeBit4.9` + DFlash-2 `K=7`): `ndiff_vs_M1 = 0/128`, `C=2 async=1 vs async=0` bit-exact across both arrival orders, warm HTTP `C=1 mean = 318.0 tok/s` (`code 349.8`, `json 352.1`, `math 252.0`) and warm `C=2 agg = 372.2 tok/s` (`A=186.2`, `B=200.4`).
-- **Bit-Exact Small-Batch HC Down Kernel (`qwen4_hc_down_w8a16_pre_s16`, Wave 7E):**
+- **Small-Batch Multi-Slot Acceleration (`qwen4_hc_down_w8a16_pre_s16` & Small-N BF16 GEMV Slicing, Wave 7E):**
   - Added a `128-GRF`, `0 B` spill `8M × 16N` SLM Split-K=4 kernel (`4`-deep `kb` software pipelining in ascending order, identical `native_exp` SiLU & `inj_out`, `max_abs = 0.000e+00` / `KL = 0.000e+00` bit-exact vs `qwen4_hc_down_w8a16_pre`) dispatched for `9 <= M <= 192` (`XE_HC_PRE_S16_MAX_M`), lifting GPU occupancy from `4` WGs (`12.5%`) to `32–256` WGs and cutting HC-down latency `2.48×` at `M=18` (`3.875 → 1.564 ms`) and `2.44×` at `M=36` (`3.881 → 1.591 ms`).
-  - Paired A/B on `1× B70`: warm HTTP `C=2` DFlash-2 `K=7` aggregate **`333.1 → 356.6 tok/s`** (`+7.1%`, `A=178.4`, `B=230.4`, bit-exact text on both slots) and `C=32` continuous batching **`530.8 → 569.9 tok/s`** (`+7.4%`).
+  - Sliced small-`N` (`<= 512`, routers + GDN `ab` + QSA indexer) BF16 linear projections for `9 <= M <= 16` (`XE_BF16_SMALLN_MAX_M`) onto existing `128-GRF` `qwen4_bf16_gemv_s8`/`s16` kernels (matching `M=1..8` reduction order, `-0.52 ms` GPU active at `M=15`).
+  - Paired A/B on `1× B70`: warm HTTP `C=2` DFlash-2 `K=7` aggregate **`333.1 → 356.6` (`pre_s16`, bit-exact) `→ 364.4 tok/s`** (**`+9.4%`** combined, `C=2 async=1 == async=0` bit-exact) and `C=32` continuous batching **`530.8 → 569.9 tok/s`** (`+7.4%`).
 
 ### Planned
 - DeepSeek-V4.1-Flash (748B) end-to-end breakthrough release.

@@ -2912,6 +2912,25 @@ void Qwen4Engine::launch_bf16_linear(void* x, void* w, void* out, int M, int N, 
             return;
         }
     }
+    static const int bf16_sn_max_m = []() {
+        const char* v = std::getenv("XE_BF16_SMALLN_MAX_M");
+        return v ? std::atoi(v) : 16;
+    }();
+    if (!disable_bf16_fast && M > minv_m_max_ && M <= bf16_sn_max_m && minv_m_max_ >= 8 &&
+        (K & 127) == 0 && ((N <= 128 && K >= 2048) || (N <= 512 && K >= 1024))) {
+        const bool use_s16 = (N <= 128 && K >= 2048);
+        for (int r0 = 0; r0 < M; r0 += 8) {
+            const int mr = std::min(8, M - r0);
+            void* xr = static_cast<uint16_t*>(x) + (size_t)r0 * K;
+            void* yr = static_cast<uint16_t*>(out) + (size_t)r0 * N;
+            if (use_s16) {
+                l0_.launch(k_bf16_gemv_s16_[mr], (uint32_t)N, 1, 1, 256, 1, 1, xr, w, yr, N, K);
+            } else {
+                l0_.launch(k_bf16_gemv_s8_[mr], (uint32_t)N, 1, 1, 128, 1, 1, xr, w, yr, N, K);
+            }
+        }
+        return;
+    }
     if (M <= 8 && (K & 127) == 0) {   // gemv_m reads 128-wide K blocks per subgroup
         l0_.launch(k_bf16_gemv_m_, (uint32_t)N, 1, 1, 64, 1, 1,
                    x, w, out, M, N, K);
