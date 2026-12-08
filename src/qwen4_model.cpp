@@ -5167,9 +5167,13 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                 {
                     DmaDrainGuard dma_guard(l0_, fatal_dma_fault_);
                     dma_guard.pin(all_topk_owner);
+                    const auto t_route0 = std::chrono::steady_clock::now();
                     l0_.d2h(all_topk.data(), d_lm_topk_ids_, ids_bytes);
                     l0_.sync();
-                    if (l0_.has_copy_engine()) l0_.sync_bcs();
+                    // The previous layer waited on its last wave's copy event, so the copy engine is idle.
+                    // A sync_bcs here drained it again on every layer.
+                    moe_stats_.route_ms += std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t_route0).count();
                     dma_guard.disarm();
                 }
 
