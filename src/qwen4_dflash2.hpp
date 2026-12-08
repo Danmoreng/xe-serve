@@ -32,6 +32,11 @@ struct Q4DFlash2Config {
     std::vector<int> target_layer_ids;
 };
 
+struct Q4DFW4 {
+    void* words = nullptr;
+    void* scales = nullptr;
+};
+
 struct Q4DFlash2Layer {
     void* input_layernorm = nullptr;          // BF16 [H] (plain w)
     void* post_attention_layernorm = nullptr; // BF16 [H] (plain w)
@@ -49,6 +54,7 @@ struct Q4DFlash2Layer {
     // qkv_proj keeps its BF16 rows for prefill / BF16 ingest_context. kv_i8 is a zero-copy view of qkv_i8's K|V rows.
     // XE_DFLASH_BF16=1 leaves these empty.
     Q4Linear qkv_i8, kv_i8, o_i8, gate_up_i8, down_i8;
+    Q4DFW4 qkv_w4, kv_w4, o_w4, gate_up_w4, down_w4;
     void* k_cache = nullptr;                  // BF16 [ring_cap, Hkv, 128]
     void* v_cache = nullptr;                  // BF16 [ring_cap, Hkv, 128]
 };
@@ -104,8 +110,8 @@ private:
 
     // CompactInt8: an INT8 head over a token subset. Rows [0, static_n_) hold fixed ids (the first ids, or a
     // --dflash-vocab-map prefix); rows [static_n_, head_v_) are a ring of the ids seen last (prompt and anchors)
-    // outside the fixed rows, least recently seen evicted first. Every row is a bit copy of the target INT8 head
-    // row, so a row's logit equals the full head's logit for its id.
+    // outside the fixed rows, least recently seen evicted first. By default each row is a bit copy of the target
+    // INT8 head row. XE_DFLASH_HEAD_W4 requantizes these same rows by groups of 128, including LRU updates.
     enum class Head { Shadow, TargetInt8, TargetBf16, CompactInt8 };
     static constexpr int kMaxSplits = 16; // key splits for block attention
 
@@ -117,8 +123,9 @@ private:
     Head head_ = Head::Shadow;
     int head_v_ = 0;        // draft head rows = global token ids [0, head_v_) (CompactInt8: rows, see slot_id_)
     int topk_chunks_ = 0;   // qwen4_topk64_s1 chunks (2048 logits each) covering head_v_
-    int topk16_chunks_ = 0; // q4df_topk16_s1 chunks (1024 logits each) covering head_v_
+    int topk16_chunks_ = 0; // lists per row: 1024 logits each, or 128 for the fused head
     bool use_i8_ = true;        // XE_DFLASH_BF16=1: BF16 GEMV projections (A/B reference)
+    bool use_w4_ = false, head_w4_ = false, fused_head_ = false, small_xmx_ = false;
     bool use_ingest_i8_ = true; // XE_DFLASH_INGEST_BF16=1: BF16 fc_w_ + kv_proj in ingest_context (n <= 8)
     bool use_fast_proj_ = true; // XE_DFLASH_FAST_PROJ=0: unfused + qwen4_i8_vnni_dpas_m8 (A/B switch)
     bool use_xmx_attn_ = true;  // XE_DFLASH_NO_XMX_ATTN=1: scalar q4df_block_attn_split_bf16 fallback
@@ -172,6 +179,8 @@ private:
     ze_kernel_handle_t k_lmh_bf16_ = nullptr;
     ze_kernel_handle_t k_head_gather_ = nullptr;
     ze_kernel_handle_t k_remap_ids_ = nullptr;
+    ze_kernel_handle_t k_w4_m8_ = nullptr, k_w4_m16_ = nullptr, k_w4_swiglu_ = nullptr, k_small_xmx_ = nullptr;
+    ze_kernel_handle_t k_head_w4_ = nullptr, k_head_i8_top16_ = nullptr, k_gather_w4_ = nullptr;
 
     // CompactInt8 head
     int static_n_ = 0;               // fixed rows
@@ -187,8 +196,8 @@ private:
     std::vector<int> ring_init_;     // [ring_n_] ring ids after reset_state(): the smallest ids outside the fixed rows
                                      // (recency: index 0 newest, the last index replaced first)
     Q4Linear far_;                   // TP > 1: INT8 VNNI rows [far_split_, V) quantized from the target checkpoint
-    void* d_head_w_ = nullptr;       // INT8 VNNI [head_v_pad / 16, H / 32, 8, 16]
-    void* d_head_sc_ = nullptr;      // FP32 [head_v_pad]
+    void* d_head_w_ = nullptr;       // INT8 VNNI, or tiled W4 [head_v_pad/16, H/8, 16] dwords
+    void* d_head_sc_ = nullptr;      // FP32 row scales, or [head_v_pad/16, H/128, 16]
     void* d_head_ids_ = nullptr;     // I32  [head_v_pad] row -> token id (remaps the top-k indices)
     void* d_head_pairs_ = nullptr;   // I32  [head_v_, 2] {row, id} for q4df_head_gather_rows
     int* h_head_pairs_ = nullptr;    // pinned [head_v_, 2]
@@ -196,6 +205,7 @@ private:
     // Weights
     void* fc_w_ = nullptr;              // BF16 [H, n_taps * H]
     Q4Linear fc_i8_;                    // INT8 VNNI [H, n_taps * H] (n <= 8 ingest when use_ingest_i8_)
+    Q4DFW4 fc_w4_;
     void* hidden_norm_w_ = nullptr;     // BF16 [H]
     void* final_norm_w_ = nullptr;      // BF16 [H]
     void* sel_hidden_proj_ = nullptr;   // BF16 [256, H]
@@ -263,6 +273,8 @@ private:
     void enqueue_propose(int K, int splits);
     void enqueue_draft_logits(void* h_rows, int K);
     void launch_i8_dpas(const Q4Linear& w_i8, void* y, int B, int N, int K);
+    void launch_w4(void* x, const Q4DFW4& w, void* y, int M, int N, int K);
+    void launch_small(void* x, void* w, void* y, int M, int N, int K);
     void launch_proj(void* x, void* w_bf16, const Q4Linear& w_i8, void* y, int B, int N, int K);
 };
 

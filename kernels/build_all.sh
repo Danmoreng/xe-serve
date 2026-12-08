@@ -48,6 +48,10 @@ TARGETS = [
          "q4df_attn_merge_actq8", "q4df_gconv_post_add_rmsnorm_bf16",
          "q4df_i8_dpas_m8_",
      )),
+    # Optional supplement to the released pack; loaded only for drafter XMX/W4 experiments.
+    ("dflash_xmx", "dflash_xmx.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
+     7, False, ("q4df_",)),
     ("inkling2_dspark", "inkling2_dspark.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      15, True, None),
@@ -157,6 +161,9 @@ def parse_stats(ze_yaml: str) -> dict[str, tuple[int, int]]:
 
 ocloc_bin = os.environ.get("OCLOC", "ocloc")
 only = {x.strip() for x in os.environ.get("ONLY_STEMS", "").split(",") if x.strip()}
+unknown = only - {t[0] for t in TARGETS}
+if unknown:
+    raise SystemExit(f"Unknown ONLY_STEMS: {sorted(unknown)}")
 for stem, cl_file, opts, expected_n, check_all, dec_prefixes in TARGETS:
     if only and stem not in only: continue
     spv_saved = False
@@ -196,5 +203,5 @@ for stem, cl_file, opts, expected_n, check_all, dec_prefixes in TARGETS:
     spv_kb = (root / (stem + ".spv")).stat().st_size // 1024
     print(f"  [SPV ] {stem}.spv ({spv_kb} KiB)")
 
-print(f"\nALL {len(TARGETS)} KERNEL ARTIFACTS BUILT & DISPATCHED-KERNEL 0-SPILL VERIFIED FOR bmg_g21 + bmg_g31 + SPIR-V!")
+print(f"\n{len(only) or len(TARGETS)} KERNEL MODULE(S) BUILT & DISPATCHED-KERNEL 0-SPILL VERIFIED FOR bmg_g21 + bmg_g31 + SPIR-V!")
 INNER_PY

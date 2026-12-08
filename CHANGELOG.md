@@ -23,6 +23,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   the ring cannot overwrite it out of order.
 
 ### Added
+- **Qwen4 DFlash-2:** opt-in group-128 W4 drafter projections (`XE_DFLASH_W4=1`), W4 compact head
+  (`XE_DFLASH_HEAD_W4=1`), fused INT8 head/top-16 and small BF16 XMX projections. The default does not
+  require new kernels. See [build, A/B switches and validation limits](docs/DFLASH2-XMX.md).
 - **`--tp 2` for the Qwen3 hybrid engine**, over direct P2P or host memory (`XE_TP_NO_P2P=1`).
 - **`XE_SERVE_TS_PROFILE=1`** per-kernel timestamps for the Qwen3 hybrid engine.
 - **Dense-MLP Qwen4 checkpoints** (`num_experts` absent or `0`, `model_type` `qwen4` / `qwen4_text`) load and run on
