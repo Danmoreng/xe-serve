@@ -1740,6 +1740,118 @@ kernel void qwen4_moe_reduce_add_shared_bf16(
     }
 }
 
+// Track A3: Same bit-exact weighted reduce + gated shared add as qwen4_moe_reduce_add_shared_bf16,
+// gathering sorted expert rows via inv_perm[m * top_k + k] so MoE down_proj writes contiguous 2D blocks.
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void qwen4_moe_reduce_add_shared_inv_bf16(
+    global const ushort* restrict routed_out, // [P, H] sorted by expert
+    global const int*    restrict inv_perm,   // [M, top_k] -> sorted row in [0, P)
+    global const float*  restrict topk_w,     // [M, top_k]
+    global const ushort* restrict shared_out, // [M, H]
+    global const float*  restrict sh_gate,    // [M]
+    global ushort*       restrict out,        // [M, H]
+    const int H,
+    const int top_k
+) {
+    const int d0 = (int)get_global_id(0) * 8;
+    const int m  = (int)get_group_id(1);
+    const long tk_base = (long)m * top_k;
+    const float sg = sh_gate[m];
+
+    if (top_k == 8 && (H & 127) == 0) {
+        const int v0 = (int)get_group_id(0) * 256 + (int)get_sub_group_id() * 16;
+        const int h8 = H >> 3;
+        if (v0 >= h8) return;
+        const long row = (long)h8 * 4;
+        global const uint* r_base = (global const uint*)routed_out + (long)v0 * 4;
+        const int8   idx = vload8(0, inv_perm + tk_base);
+        const float8 w   = vload8(0, topk_w + tk_base);
+        const uint4 x0 = intel_sub_group_block_read4(r_base + (long)idx.s0 * row);
+        const uint4 x1 = intel_sub_group_block_read4(r_base + (long)idx.s1 * row);
+        const uint4 x2 = intel_sub_group_block_read4(r_base + (long)idx.s2 * row);
+        const uint4 x3 = intel_sub_group_block_read4(r_base + (long)idx.s3 * row);
+        const uint4 x4 = intel_sub_group_block_read4(r_base + (long)idx.s4 * row);
+        const uint4 x5 = intel_sub_group_block_read4(r_base + (long)idx.s5 * row);
+        const uint4 x6 = intel_sub_group_block_read4(r_base + (long)idx.s6 * row);
+        const uint4 x7 = intel_sub_group_block_read4(r_base + (long)idx.s7 * row);
+        const uint4 sx = intel_sub_group_block_read4((global const uint*)shared_out + ((long)m * h8 + v0) * 4);
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+        #define Q4_RED_INV_ADD(W, X) { \
+            const float _w = (W); const uint4 _x = (X); \
+            a0 = fma(_w, as_float((_x.x & 0xFFFFu) << 16), a0); \
+            a1 = fma(_w, as_float(_x.x & 0xFFFF0000u),     a1); \
+            a2 = fma(_w, as_float((_x.y & 0xFFFFu) << 16), a2); \
+            a3 = fma(_w, as_float(_x.y & 0xFFFF0000u),     a3); \
+            a4 = fma(_w, as_float((_x.z & 0xFFFFu) << 16), a4); \
+            a5 = fma(_w, as_float(_x.z & 0xFFFF0000u),     a5); \
+            a6 = fma(_w, as_float((_x.w & 0xFFFFu) << 16), a6); \
+            a7 = fma(_w, as_float(_x.w & 0xFFFF0000u),     a7); \
+        }
+        Q4_RED_INV_ADD(w.s0, x0) Q4_RED_INV_ADD(w.s1, x1) Q4_RED_INV_ADD(w.s2, x2) Q4_RED_INV_ADD(w.s3, x3)
+        Q4_RED_INV_ADD(w.s4, x4) Q4_RED_INV_ADD(w.s5, x5) Q4_RED_INV_ADD(w.s6, x6) Q4_RED_INV_ADD(w.s7, x7)
+        Q4_RED_INV_ADD(sg, sx)
+        #undef Q4_RED_INV_ADD
+        intel_sub_group_block_write4((global uint*)out + ((long)m * h8 + v0) * 4, (uint4)(
+            (uint)f32_to_bf16(a0) | ((uint)f32_to_bf16(a1) << 16),
+            (uint)f32_to_bf16(a2) | ((uint)f32_to_bf16(a3) << 16),
+            (uint)f32_to_bf16(a4) | ((uint)f32_to_bf16(a5) << 16),
+            (uint)f32_to_bf16(a6) | ((uint)f32_to_bf16(a7) << 16)));
+        return;
+    }
+
+    if (d0 >= H) return;
+    if (d0 + 7 < H && ((H & 7) == 0)) {
+        const int h8 = H >> 3;
+        const int v  = d0 >> 3;
+        global const uint4* r4 = (global const uint4*)routed_out;
+        global const uint4* s4 = (global const uint4*)shared_out;
+        global uint4*       o4 = (global uint4*)out;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+        for (int k = 0; k < top_k; ++k) {
+            const float w = topk_w[tk_base + k];
+            const long sr = (long)inv_perm[tk_base + k];
+            const uint4 x = r4[sr * h8 + v];
+            a0 = fma(w, as_float((x.x & 0xFFFFu) << 16), a0);
+            a1 = fma(w, as_float(x.x & 0xFFFF0000u),     a1);
+            a2 = fma(w, as_float((x.y & 0xFFFFu) << 16), a2);
+            a3 = fma(w, as_float(x.y & 0xFFFF0000u),     a3);
+            a4 = fma(w, as_float((x.z & 0xFFFFu) << 16), a4);
+            a5 = fma(w, as_float(x.z & 0xFFFF0000u),     a5);
+            a6 = fma(w, as_float((x.w & 0xFFFFu) << 16), a6);
+            a7 = fma(w, as_float(x.w & 0xFFFF0000u),     a7);
+        }
+        const uint4 sx = s4[(long)m * h8 + v];
+        a0 = fma(sg, as_float((sx.x & 0xFFFFu) << 16), a0);
+        a1 = fma(sg, as_float(sx.x & 0xFFFF0000u),     a1);
+        a2 = fma(sg, as_float((sx.y & 0xFFFFu) << 16), a2);
+        a3 = fma(sg, as_float(sx.y & 0xFFFF0000u),     a3);
+        a4 = fma(sg, as_float((sx.z & 0xFFFFu) << 16), a4);
+        a5 = fma(sg, as_float(sx.z & 0xFFFF0000u),     a5);
+        a6 = fma(sg, as_float((sx.w & 0xFFFFu) << 16), a6);
+        a7 = fma(sg, as_float(sx.w & 0xFFFF0000u),     a7);
+        o4[(long)m * h8 + v] = (uint4)(
+            (uint)f32_to_bf16(a0) | ((uint)f32_to_bf16(a1) << 16),
+            (uint)f32_to_bf16(a2) | ((uint)f32_to_bf16(a3) << 16),
+            (uint)f32_to_bf16(a4) | ((uint)f32_to_bf16(a5) << 16),
+            (uint)f32_to_bf16(a6) | ((uint)f32_to_bf16(a7) << 16));
+    } else {
+        for (int j = 0; j < 8; ++j) {
+            const int d = d0 + j;
+            if (d >= H) break;
+            float acc = 0.0f;
+            for (int k = 0; k < top_k; ++k) {
+                const float w = topk_w[tk_base + k];
+                const long sr = (long)inv_perm[tk_base + k];
+                acc = fma(w, bf16_to_f32(routed_out[sr * H + d]), acc);
+            }
+            acc = fma(sg, bf16_to_f32(shared_out[(long)m * H + d]), acc);
+            out[(long)m * H + d] = f32_to_bf16(acc);
+        }
+    }
+}
+
 // 13. MTP Pre-FC Norms (parametrized grouped_2048 = 0 or 1) + Broadcast Add
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_mtp_pre_fc_norms_bf16(

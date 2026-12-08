@@ -1205,6 +1205,7 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_moe_w4a8_tile128_    = l0_.get_kernel(mod_q4m_,    "qwen4_moe_w4a8_dpas_tile128_bf16");
     k_moe_w3a8_tile128_    = l0_.get_kernel(mod_q4m_,    "qwen4_moe_w3a8_dpas_tile128_bf16");
     k_moe_bucket_slm_      = l0_.get_kernel(mod_q4m128_, "qwen4_moe_bucket_slm");
+    k_moe_bucket_slm_inv_  = l0_.try_get_kernel(mod_q4m128_, "qwen4_moe_bucket_slm_inv");
     k_moe_gather_bf16_     = l0_.get_kernel(mod_q4m128_, "qwen4_moe_gather_bf16");
     k_silu_mul_vec_        = l0_.get_kernel(mod_q4m128_, "qwen4_silu_mul_vec_bf16");
     k_moe_w3a8_tile64_     = l0_.get_kernel(mod_q4m_,    "qwen4_moe_w3a8_dpas_tile64_bf16");
@@ -1251,6 +1252,7 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_qsa_sparse_pre8_ = l0_.get_kernel(mod_q4_, "qwen4_qsa_sparse_prefill_tile8");
     k_router_topk8_ = l0_.get_kernel(mod_q4_, "qwen4_router_topk8_bf16");
     k_moe_red_sh_   = l0_.get_kernel(mod_q4_128_, "qwen4_moe_reduce_add_shared_bf16");
+    k_moe_red_sh_inv_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_moe_reduce_add_shared_inv_bf16");
     k_mtp_pre_norms_= l0_.get_kernel(mod_q4_, "qwen4_mtp_pre_fc_norms_bf16");
     k_mtp_add_emb_  = l0_.get_kernel(mod_q4_, "qwen4_mtp_add_fc_embed_bf16");
     k_bf16_to_f32_  = l0_.get_kernel(mod_q4_, "qwen4_bf16_to_f32");
@@ -2075,6 +2077,7 @@ void Qwen4Engine::alloc_scratch_and_kv() {
     ph_moe.add(&d_exp_out_,  (size_t)P_max * H * 2);
     ph_moe.add(&d_moe_counts_, (E + 1) * sizeof(int));
     ph_moe.add(&d_moe_perm_, (size_t)P_max * sizeof(int));
+    ph_moe.add(&d_moe_inv_perm_, (size_t)P_max * sizeof(int));
     int max_tiles  = P_max / 32 + E + 1;
     ph_moe.add(&d_moe_tiles_, (size_t)max_tiles * 3 * sizeof(int));
     // Group table [3 * stride] I32: stride 64 holds P = 8 * top_k <= 64 pairs, 128 up to top_k = 16 (the load guard
@@ -3797,13 +3800,21 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
     // exact same signs and K as routed exp_gate_up, bucket + gather into d_moe_xi8_/d_moe_sx_ immediately while
     // d_xi8_ is hot in L2 (before sh_down overwrites d_xi8_), eliminating 40 redundant k_fwht128_actq_ launches!
     const bool use_t128_pre = (M > 8 && M >= 256 && moe_tile128_kernel(eg) != nullptr && moe_tile128_kernel(ed) != nullptr);
+    const bool sorted_inter_pre = ((I & 127) == 0 && I <= 2048) && (use_t128_pre || (!eg_i8 && !ed_i8));
+    static const bool allow_inv_perm = (std::getenv("XE_NO_MOE_INV_PERM") == nullptr);
+    const bool use_inv_perm = (allow_inv_perm && !mc && use_t128_pre && (cfg_.num_experts + 1) <= 513 &&
+                               (!ed_i8 || sorted_inter_pre) &&
+                               k_moe_bucket_slm_inv_ != nullptr && k_moe_red_sh_inv_ != nullptr);
     bool pre_gathered_i8 = false;
     if (!mc && M > 8 && !eg_i8 && shared_x_rot == nullptr && i8_tier_uses_w8a8_pre(lw.sh_gate_up, M) &&
         sh_signs == eg_signs && lw.sh_gate_up.K == eg.K) {
         const int E = cfg_.num_experts;
         const int B = E + 1;
         const int tile_sz = use_t128_pre ? 128 : 64;
-        if (B <= 513 && k_moe_bucket_slm_ != nullptr) {
+        if (use_inv_perm) {
+            l0_.launch(k_moe_bucket_slm_inv_, 1u, 1u, 1u, 256u, 1u, 1u,
+                       d_topk_ids_, d_moe_tiles_, d_moe_ntiles_, d_moe_perm_, d_moe_inv_perm_, E, P, tile_sz);
+        } else if (B <= 513 && k_moe_bucket_slm_ != nullptr) {
             l0_.launch(k_moe_bucket_slm_, 1u, 1u, 1u, 256u, 1u, 1u,
                        d_topk_ids_, d_moe_tiles_, d_moe_ntiles_, d_moe_perm_, E, P, tile_sz);
         } else {
@@ -3958,7 +3969,10 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
         int tile_sz = use_t128 ? 128 : 64;
         int max_tiles = P / tile_sz + B;
         if (!pre_gathered_i8) {
-            if (B <= 513 && k_moe_bucket_slm_ != nullptr) { // hist[513] in SLM: E <= 512
+            if (use_inv_perm) {
+                l0_.launch(k_moe_bucket_slm_inv_, 1u, 1u, 1u, 256u, 1u, 1u,
+                           d_topk_ids_, d_moe_tiles_, d_moe_ntiles_, d_moe_perm_, d_moe_inv_perm_, E, P, tile_sz);
+            } else if (B <= 513 && k_moe_bucket_slm_ != nullptr) { // hist[513] in SLM: E <= 512
                 l0_.launch(k_moe_bucket_slm_, 1u, 1u, 1u, 256u, 1u, 1u,
                            d_topk_ids_, d_moe_tiles_, d_moe_ntiles_, d_moe_perm_, E, P, tile_sz);
             } else {
@@ -3971,7 +3985,7 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
 
         // Contiguous sorted intermediate [P, 2*I] -> [P, I] eliminates 16x redundant Perm gathers on INT8 down_proj!
         // qwen4_moe_silu_actq8_had128 runs one 128-block per subgroup, I % 128 == 0 and I <= 2048 (I = 640 -> 5 SGs).
-        const bool sorted_inter = ((I & 127) == 0 && I <= 2048) && (use_t128 || (!eg_i8 && !ed_i8));
+        const bool sorted_inter = sorted_inter_pre;
         void* gu_perm = sorted_inter ? nullptr : d_moe_perm_;
 
         if (eg_i8) {
@@ -4016,10 +4030,11 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
                            d_exp_act_, (ed.signs ? ed.signs : signs_by_k_.at(ed.K)), d_moe_perm_, d_moe_xi8_, d_moe_sx_, ed.K, div1);
             }
         }
+        void* dn_perm = use_inv_perm ? nullptr : d_moe_perm_;
         if (ed_i8) {
             if (use_t128 && sorted_inter) {
                 l0_.launch(k_i8_moe_pre_t128_, (uint32_t)(max_tiles * ((ed.N + 127) / 128)), 1, 1, 128, 1, 1,
-                           d_exp_act_, ed.q_pack, ed.d_row, d_moe_perm_, d_moe_tiles_, d_moe_ntiles_, d_exp_out_,
+                           d_exp_act_, ed.q_pack, ed.d_row, dn_perm, d_moe_tiles_, d_moe_ntiles_, d_exp_out_,
                            P, ed.N, ed.K, ed.E);
             } else {
                 l0_.launch(k_i8_moe_pre_, (uint32_t)(max_tiles * ((ed.N + 127) / 128)), 1, 1, 128, 1, 1,
@@ -4030,13 +4045,18 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
             ze_kernel_handle_t kmd = moe_tile_kernel(ed, use_t128);
             l0_.launch(kmd, (uint32_t)(max_tiles * ((ed.N + 127) / 128)), 1, 1, 128, 1, 1,
                        d_moe_xi8_, d_moe_sx_, ed.q_pack, ed.u_pack, ed.d_row, ed.bias_corr,
-                       d_moe_perm_, d_moe_tiles_, d_moe_ntiles_, d_exp_out_, P, ed.N, ed.K, ed.E);
+                       dn_perm, d_moe_tiles_, d_moe_ntiles_, d_exp_out_, P, ed.N, ed.K, ed.E);
         }
     }
 
     // 4. Weighted reduce + gated shared add
-    l0_.launch(k_moe_red_sh_, (uint32_t)(((H + 7) / 8 + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
-               d_exp_out_, d_topk_w_, d_sh_out_, d_sh_gate_, out, H, cfg_.top_k);
+    if (use_inv_perm) {
+        l0_.launch(k_moe_red_sh_inv_, (uint32_t)(((H + 7) / 8 + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
+                   d_exp_out_, d_moe_inv_perm_, d_topk_w_, d_sh_out_, d_sh_gate_, out, H, cfg_.top_k);
+    } else {
+        l0_.launch(k_moe_red_sh_, (uint32_t)(((H + 7) / 8 + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
+                   d_exp_out_, d_topk_w_, d_sh_out_, d_sh_gate_, out, H, cfg_.top_k);
+    }
 }
 
 // =========================================================================

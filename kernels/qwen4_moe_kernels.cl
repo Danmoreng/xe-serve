@@ -3267,6 +3267,77 @@ kernel void qwen4_moe_bucket_slm(
     }
 }
 
+// Track A3: Same 4-in-1 SLM bucketing as qwen4_moe_bucket_slm, also emitting InvPerm[p] = dst so MoE down_proj
+// can write contiguous sorted rows via 2D block stores (Perm=0) and reduce_add_shared gathers 4 KiB coalesced rows.
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void qwen4_moe_bucket_slm_inv(
+    global const int* TopkIds, // [P]
+    global int*       Tiles,   // [max_tiles, 3]
+    global int*       NTiles,  // [1]
+    global int*       Perm,    // [P]
+    global int*       InvPerm, // [P]
+    const int E,
+    const int P,
+    const int tile_size
+) {
+    local int hist[Q4_BUCKET_SLM_MAX];
+    local int sg_c[16];
+    local int sg_t[16];
+    local int carry_c;
+    local int carry_t;
+    const int lid  = (int)get_local_id(0);
+    const int sg   = lid >> 4;
+    const int lane = lid & 15;
+    const int B    = E + 1;
+
+    for (int i = lid; i < B; i += 256) hist[i] = 0;
+    if (lid == 0) { carry_c = 0; carry_t = 0; }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    for (int p = lid; p < P; p += 256) {
+        const int e = TopkIds[p];
+        const int b = (e >= 0 && e < E) ? e : E;
+        atomic_inc(&hist[b]);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    for (int base = 0; base < B; base += 256) {
+        const int e = base + lid;
+        const int c = (e < B) ? hist[e] : 0;
+        const int t = (c + tile_size - 1) / tile_size;
+        const int c_in = sub_group_scan_inclusive_add(c);
+        const int t_in = sub_group_scan_inclusive_add(t);
+        if (lane == 15) { sg_c[sg] = c_in; sg_t[sg] = t_in; }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        int c_pre = carry_c, t_pre = carry_t;
+        for (int i = 0; i < sg; ++i) { c_pre += sg_c[i]; t_pre += sg_t[i]; }
+        const int off   = c_pre + c_in - c;
+        const int tbase = t_pre + t_in - t;
+        if (e < B) {
+            hist[e] = off;
+            for (int j = 0; j < t; ++j) {
+                const int pos = j * tile_size;
+                Tiles[3 * (tbase + j) + 0] = e;
+                Tiles[3 * (tbase + j) + 1] = off + pos;
+                Tiles[3 * (tbase + j) + 2] = min(tile_size, c - pos);
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (lid == 255) { carry_c = off + c; carry_t = tbase + t; }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (lid == 0) NTiles[0] = carry_t;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    for (int p = lid; p < P; p += 256) {
+        const int e = TopkIds[p];
+        const int b = (e >= 0 && e < E) ? e : E;
+        const int dst = atomic_inc(&hist[b]);
+        Perm[dst] = p;
+        InvPerm[p] = dst;
+    }
+}
+
 // =========================================================================
 // Wave 2B: Vectorized uint4 BF16 Gather for INT8 MoE Gate+Up (128-GRF, 0-spill)
 //   Grid: (P, 1, 1), Local: (128, 1, 1). K % 8 == 0.

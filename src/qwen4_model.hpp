@@ -496,6 +496,7 @@ public:
     ze_kernel_handle_t k_qsa_sparse_pre8_  = nullptr;
     ze_kernel_handle_t k_router_topk8_ = nullptr;
     ze_kernel_handle_t k_moe_red_sh_ = nullptr;
+    ze_kernel_handle_t k_moe_red_sh_inv_ = nullptr;
     ze_kernel_handle_t k_mtp_pre_norms_ = nullptr;
     ze_kernel_handle_t k_mtp_add_emb_ = nullptr;
     ze_kernel_handle_t k_bf16_to_f32_ = nullptr;
@@ -547,6 +548,7 @@ public:
     ze_kernel_handle_t k_moe_bcount_ = nullptr;
     ze_kernel_handle_t k_moe_bscan32_ = nullptr;
     ze_kernel_handle_t k_moe_bucket_slm_   = nullptr;
+    ze_kernel_handle_t k_moe_bucket_slm_inv_ = nullptr;
     ze_kernel_handle_t k_moe_gather_bf16_  = nullptr;
     ze_kernel_handle_t k_silu_mul_vec_     = nullptr;
     ze_kernel_handle_t k_moe_w4a8_tile128_ = nullptr;
@@ -772,6 +774,7 @@ public:
     void* d_exp_out_ = nullptr;     // [M*8, 2048] BF16
     void* d_moe_counts_ = nullptr;  // [257] I32
     void* d_moe_perm_ = nullptr;    // [M*8] I32
+    void* d_moe_inv_perm_ = nullptr;// [M*8] I32 (inverse permutation: orig -> sorted)
     void* d_moe_tiles_ = nullptr;   // [max_tiles*3] I32
     void* d_moe_grp_ = nullptr;     // [3 * moe_grp_stride_] I32 unique-expert groups (qwen4_moe_group_m8)
     int   moe_grp_stride_ = 64;     // group-table stride: 64 for top_k <= 8, 128 for top_k <= 16
