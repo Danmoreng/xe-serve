@@ -5304,52 +5304,37 @@ kernel void qwen4_lm_head_i8_vnni_dpas(
 //       some lane beats its running row max (uniform branch; same m/alpha sequence as rescaling on
 //       every tile). l is kept per lane and reduced once at the end.
 //     - PV: 8 DPAS over its D-half.
-//     - K/V tiles sit in SLM at odd pitches (per-lane vload8 B operands without bank conflicts).
-//       Global loads run two tiles ahead; K slots refill right after the barrier that retires the
-//       QK reads, V slots right after the one that retires the PV reads: 2 barriers per tile.
-//     SLM 25.6 KiB -> 2 WGs per Xe-core.
-#define QSA3_KP 137   // k_slm dwords per key: 128 BF16 pairs + 9 pad
-#define QSA3_VP 9     // v_slm dwords per dim: 8 key pairs + 1 pad
+//     - k_slm and v_slm hold the DPAS per-lane operands exactly as they sit in registers, so every
+//       QK and PV operand is one 512-byte block read (no per-lane addresses, no bank conflicts):
+//         k_slm[dim pair][key]            v_slm[16-dim block][key pair][dim in block]
+//       K is transposed on the way in by one gather per SG (lane = key, 16 dims). V needs no
+//       transpose: a block read of one key row already puts dim 16*e + lane in element e of a lane.
+//     - One barrier per tile. K, V and the score-swap buffer are doubled. After barrier i a SG
+//       stages K of tile i+2 and V of tile i+1, then swaps scores and runs PV of tile i.
+//     - The sparse union list is block-read one 4-tile window ahead; no per-tile index gather.
+//     SLM 48 KiB, 16 threads per WG -> still 2 WGs per Xe-core.
+#define QSA3_KT 2048  // k_slm dwords per tile: 128 dim pairs x 16 keys
+#define QSA3_VT 2048  // v_slm dwords per tile: 16 dim blocks x 8 key pairs x 16 dims
+#define QSA3_XT 2048  // x_slm floats per tile: 16 SGs x 8 rows x 16 keys
 
-// Two INT8 values packed low byte first -> two BF16 in one dword (exact for every int8).
-inline uint qsa3_i8x2_bf16x2(const ushort u) {
-    return as_uint(intel_convert_bfloat162_as_ushort2(convert_float2(as_char2(u))));
-}
-
-// INT8 V of key 2p (a) and key 2p+1 (b) at one dim -> one BF16 key-pair dword (exact).
-inline uint qsa3_i8pair_bf16x2(const char a, const char b) {
-    return as_uint(intel_convert_bfloat162_as_ushort2((float2)((float)a, (float)b)));
-}
-
-// Token held by `lane` (= key slot) in 16-key tile J, or -1 for an empty slot.
+// Token held by `lane` (= key slot) in a dense tile J or in the sparse tail tile, or -1.
 inline int qsa3_tile_token(const int J, const int lane, const int is_sparse, const int k_end,
-                           global const int* restrict ug, const int n_union, const int n_main,
-                           const int tail_min, const int tail_span) {
+                           const int n_main, const int tail_min, const int tail_span) {
     if (!is_sparse) {
         const int t = J * 16 + lane;
         return (t < k_end) ? t : -1;
     }
-    if (J < n_main) {
-        const int gi = J * 4 + (lane >> 2);
-        return (gi < n_union) ? ((ug[gi] << 2) + (lane & 3)) : -1;
-    }
     return (J == n_main && lane < tail_span) ? (tail_min + lane) : -1;
 }
 
-// Row mask of tile J for the key in `lane` (token tl): bit r set = query row r may attend it.
-inline uint qsa3_tile_mask(const int J, const int tl, const int lane, const int is_sparse,
-                           global const uchar* restrict um, const int n_union, const int n_main,
-                           const int8 pr, const int pos_min) {
+// Row mask of that tile for the key in `lane` (token tl): bit r set = query row r may attend it.
+inline uint qsa3_tile_mask(const int J, const int tl, const int is_sparse, const int8 pr, const int pos_min) {
     if (!is_sparse) {
         if (J * 16 + 15 <= pos_min) return 0xFFu;   // every valid row sees the whole tile
         if (tl < 0) return 0u;
         return (uint)(tl <= pr.s0)        | ((uint)(tl <= pr.s1) << 1) | ((uint)(tl <= pr.s2) << 2) |
                ((uint)(tl <= pr.s3) << 3) | ((uint)(tl <= pr.s4) << 4) | ((uint)(tl <= pr.s5) << 5) |
                ((uint)(tl <= pr.s6) << 6) | ((uint)(tl <= pr.s7) << 7);
-    }
-    if (J < n_main) {
-        const int gi = J * 4 + (lane >> 2);
-        return (gi < n_union) ? (uint)um[gi] : 0u;
     }
     if (tl < 0) return 0u;
     // Tail tile: row r sees the tokens of its own unfinished group, ((p_r + 1) >> 2) * 4 .. p_r.
@@ -5379,9 +5364,9 @@ inline void qsa3_prefill(
     global const int*    restrict positions,  // [M]
     global ushort*       restrict out_direct, // [M, Hq, 256]
     const int M, const int Hq, const int Hkv, const float scale, const int is_sparse, const int head_base,
-    local uint*  restrict k_slm,              // [16 keys][QSA3_KP]: BF16 dim pairs
-    local uint*  restrict v_slm,              // [256 dims][QSA3_VP]: key pairs V[2p] | V[2p+1] << 16
-    local float* restrict x_slm               // [16 SGs][8 rows x 16 keys]: partial QK scores
+    local uint*  restrict k_slm,              // [2][128 dim pairs][16 keys]: BF16 dim pairs
+    local uint*  restrict v_slm,              // [2][16 dim blocks][8 key pairs][16 dims]: V[2p] | V[2p+1] << 16
+    local float* restrict x_slm               // [2][16 SGs][8 rows x 16 keys]: partial QK scores
 ) {
     const int wg_q   = (int)get_group_id(0);
     const int hk     = (int)get_group_id(1);
@@ -5446,88 +5431,109 @@ inline void qsa3_prefill(
         n_tiles   = n_main + ((tail_span > 0) ? 1 : 0);
     }
 
-    // Raw K/V of one tile in flight: SG sg stages key slot sg of K, and pair vp / D-half vh of V.
-    uint8   kr  = (uint8)(0u);   ushort8 kr8 = (ushort8)(0);   // BF16 / INT8 K row
+    // Raw K/V of one tile in flight. SG sg stages dim pairs 8*sg..8*sg+7 of all 16 keys of K,
+    // and key pair vp (keys 2vp, 2vp+1) of D-half vh of V.
+    uint8   kr  = (uint8)(0u);   uint4  kr8 = (uint4)(0u);     // BF16 / INT8: 16 dims of the lane's key
     ushort8 va  = (ushort8)(0),  vb  = (ushort8)(0);           // BF16 V half rows of keys 2vp, 2vp+1
-    ushort4 va8 = (ushort4)(0),  vb8 = (ushort4)(0);           // INT8 V half rows
-    global const uchar* kc = k_cache + hk * kv_row;                      // this kv head's K row of token 0
+    uchar8  va8 = (uchar8)(0),   vb8 = (uchar8)(0);            // INT8 V half rows
+    global const uchar* kc = k_cache + hk * kv_row + sg * (kv_row >> 4);  // this kv head's 16 dims of token 0
     global const uchar* vc = v_cache + hk * kv_row + vh * (kv_row >> 1);  // ... V half row
+    // An empty slot keeps the previous contents: its row mask is 0, so its score is never used.
     #define QSA3_LOAD_K(TL) { \
-        const int _q3tk = sub_group_broadcast((TL), sg); \
-        if (_q3tk >= 0) { \
-            global const uchar* _q3kp = kc + (ulong)(uint)_q3tk * (ulong)(uint)kv_tok; \
-            if (is_i8) kr8 = intel_sub_group_block_read_us8((global const ushort*)_q3kp); \
-            else       kr  = intel_sub_group_block_read8((global const uint*)_q3kp); \
-        } else { \
-            kr = (uint8)(0u); kr8 = (ushort8)(0); \
+        if ((TL) >= 0) { \
+            global const uint* _q3kp = (global const uint*)(kc + (ulong)(uint)(TL) * (ulong)(uint)kv_tok); \
+            if (is_i8) kr8 = vload4(0, _q3kp); \
+            else       kr  = vload8(0, _q3kp); \
         } \
     }
     #define QSA3_LOAD_V(TL) { \
         const int _q3ta = sub_group_broadcast((TL), 2 * vp); \
         const int _q3tb = sub_group_broadcast((TL), 2 * vp + 1); \
         if (is_i8) { \
-            va8 = (_q3ta >= 0) ? intel_sub_group_block_read_us4((global const ushort*)(vc + (ulong)(uint)_q3ta * (ulong)(uint)kv_tok)) : (ushort4)(0); \
-            vb8 = (_q3tb >= 0) ? intel_sub_group_block_read_us4((global const ushort*)(vc + (ulong)(uint)_q3tb * (ulong)(uint)kv_tok)) : (ushort4)(0); \
+            va8 = (_q3ta >= 0) ? intel_sub_group_block_read_uc8(vc + (ulong)(uint)_q3ta * (ulong)(uint)kv_tok) : (uchar8)(0); \
+            vb8 = (_q3tb >= 0) ? intel_sub_group_block_read_uc8(vc + (ulong)(uint)_q3tb * (ulong)(uint)kv_tok) : (uchar8)(0); \
         } else { \
             va  = (_q3ta >= 0) ? intel_sub_group_block_read_us8((global const ushort*)(vc + (ulong)(uint)_q3ta * (ulong)(uint)kv_tok)) : (ushort8)(0); \
             vb  = (_q3tb >= 0) ? intel_sub_group_block_read_us8((global const ushort*)(vc + (ulong)(uint)_q3tb * (ulong)(uint)kv_tok)) : (ushort8)(0); \
         } \
     }
-    // K slot sg: dword 16*e + lane of the BF16 pair row (lanes contiguous -> conflict-free stores).
-    #define QSA3_STORE_K() { \
-        local uint* _q3ks = k_slm + sg * QSA3_KP + lane; \
+    // K into tile buffer B: one block write of [8 dim pairs][16 keys]. INT8 -> BF16 is exact.
+    #define QSA3_STORE_K(B) { \
+        local uint* _q3ks = k_slm + (B) * QSA3_KT + sg * 128; \
+        if (is_i8) \
+            intel_sub_group_block_write8(_q3ks, as_uint8(intel_convert_bfloat1616_as_ushort16(convert_float16(as_char16(kr8))))); \
+        else \
+            intel_sub_group_block_write8(_q3ks, kr); \
+    }
+    // V into tile buffer B: element e of a lane is dim 128*vh + 16*e + lane.
+    #define QSA3_STORE_V(B) { \
+        local uint* _q3vs = v_slm + (B) * QSA3_VT + vh * 1024 + vp * 16; \
+        ushort8 _q3a = va, _q3b = vb; \
         if (is_i8) { \
-            _q3ks[  0] = qsa3_i8x2_bf16x2(kr8.s0); _q3ks[ 16] = qsa3_i8x2_bf16x2(kr8.s1); \
-            _q3ks[ 32] = qsa3_i8x2_bf16x2(kr8.s2); _q3ks[ 48] = qsa3_i8x2_bf16x2(kr8.s3); \
-            _q3ks[ 64] = qsa3_i8x2_bf16x2(kr8.s4); _q3ks[ 80] = qsa3_i8x2_bf16x2(kr8.s5); \
-            _q3ks[ 96] = qsa3_i8x2_bf16x2(kr8.s6); _q3ks[112] = qsa3_i8x2_bf16x2(kr8.s7); \
+            _q3a = intel_convert_bfloat168_as_ushort8(convert_float8(as_char8(va8))); \
+            _q3b = intel_convert_bfloat168_as_ushort8(convert_float8(as_char8(vb8))); \
+        } \
+        intel_sub_group_block_write(_q3vs +   0, as_uint((ushort2)(_q3a.s0, _q3b.s0))); \
+        intel_sub_group_block_write(_q3vs + 128, as_uint((ushort2)(_q3a.s1, _q3b.s1))); \
+        intel_sub_group_block_write(_q3vs + 256, as_uint((ushort2)(_q3a.s2, _q3b.s2))); \
+        intel_sub_group_block_write(_q3vs + 384, as_uint((ushort2)(_q3a.s3, _q3b.s3))); \
+        intel_sub_group_block_write(_q3vs + 512, as_uint((ushort2)(_q3a.s4, _q3b.s4))); \
+        intel_sub_group_block_write(_q3vs + 640, as_uint((ushort2)(_q3a.s5, _q3b.s5))); \
+        intel_sub_group_block_write(_q3vs + 768, as_uint((ushort2)(_q3a.s6, _q3b.s6))); \
+        intel_sub_group_block_write(_q3vs + 896, as_uint((ushort2)(_q3a.s7, _q3b.s7))); \
+    }
+    // Sparse main tiles: lanes 4g..4g+3 hold the 4 tokens of union entry 4*J + g. One block read
+    // covers 16 entries (4 tiles); the next window is read when the current one is first used.
+    uint  gw = 0u, gw_nxt = 0u;
+    uchar mw = 0,  mw_nxt = 0;
+    if (is_sparse && n_union > 0) {
+        gw_nxt = intel_sub_group_block_read((global const uint*)ug);
+        mw_nxt = intel_sub_group_block_read_uc(um);
+    }
+    // Token and row mask of tile J. Call with J = 0, 1, 2, ... (the window advances with J).
+    #define QSA3_TILE(J, TOK, AM) { \
+        const int _q3j = (J); \
+        if (is_sparse && _q3j < n_main) { \
+            if ((_q3j & 3) == 0) { \
+                gw = gw_nxt; mw = mw_nxt; \
+                const int _q3n = _q3j * 4 + 16; \
+                if (_q3n < n_union) { \
+                    gw_nxt = intel_sub_group_block_read((global const uint*)ug + _q3n); \
+                    mw_nxt = intel_sub_group_block_read_uc(um + _q3n); \
+                } \
+            } \
+            const uint _q3ix = (uint)(((_q3j & 3) << 2) + (lane >> 2)); \
+            const uint _q3g  = intel_sub_group_shuffle(gw, _q3ix); \
+            const uint _q3m  = (uint)intel_sub_group_shuffle(mw, _q3ix); \
+            const int  _q3ok = (_q3j * 4 + (lane >> 2)) < n_union; \
+            TOK = _q3ok ? (int)(_q3g << 2) + (lane & 3) : -1; \
+            AM  = _q3ok ? _q3m : 0u; \
         } else { \
-            _q3ks[  0] = kr.s0; _q3ks[ 16] = kr.s1; _q3ks[ 32] = kr.s2; _q3ks[ 48] = kr.s3; \
-            _q3ks[ 64] = kr.s4; _q3ks[ 80] = kr.s5; _q3ks[ 96] = kr.s6; _q3ks[112] = kr.s7; \
+            TOK = qsa3_tile_token(_q3j, lane, is_sparse, k_end, n_main, tail_min, tail_span); \
+            AM  = qsa3_tile_mask(_q3j, TOK, is_sparse, pr, pos_min); \
         } \
     }
-    // V pair vp at dims of D-half vh. BF16: dim 128*vh + 16*e + lane (lane stride 9 dwords).
-    // INT8: dims 128*vh + 32*e + 2*lane (+1) from the two bytes of each ushort.
-    #define QSA3_STORE_V() { \
-        if (is_i8) { \
-            local uint* _q3vs = v_slm + (128 * vh + 2 * lane) * QSA3_VP + vp; \
-            _q3vs[ 0 * QSA3_VP] = qsa3_i8pair_bf16x2(as_char2(va8.s0).x, as_char2(vb8.s0).x); \
-            _q3vs[ 1 * QSA3_VP] = qsa3_i8pair_bf16x2(as_char2(va8.s0).y, as_char2(vb8.s0).y); \
-            _q3vs[32 * QSA3_VP] = qsa3_i8pair_bf16x2(as_char2(va8.s1).x, as_char2(vb8.s1).x); \
-            _q3vs[33 * QSA3_VP] = qsa3_i8pair_bf16x2(as_char2(va8.s1).y, as_char2(vb8.s1).y); \
-            _q3vs[64 * QSA3_VP] = qsa3_i8pair_bf16x2(as_char2(va8.s2).x, as_char2(vb8.s2).x); \
-            _q3vs[65 * QSA3_VP] = qsa3_i8pair_bf16x2(as_char2(va8.s2).y, as_char2(vb8.s2).y); \
-            _q3vs[96 * QSA3_VP] = qsa3_i8pair_bf16x2(as_char2(va8.s3).x, as_char2(vb8.s3).x); \
-            _q3vs[97 * QSA3_VP] = qsa3_i8pair_bf16x2(as_char2(va8.s3).y, as_char2(vb8.s3).y); \
-        } else { \
-            local uint* _q3vs = v_slm + (128 * vh + lane) * QSA3_VP + vp; \
-            _q3vs[  0 * QSA3_VP] = as_uint((ushort2)(va.s0, vb.s0)); \
-            _q3vs[ 16 * QSA3_VP] = as_uint((ushort2)(va.s1, vb.s1)); \
-            _q3vs[ 32 * QSA3_VP] = as_uint((ushort2)(va.s2, vb.s2)); \
-            _q3vs[ 48 * QSA3_VP] = as_uint((ushort2)(va.s3, vb.s3)); \
-            _q3vs[ 64 * QSA3_VP] = as_uint((ushort2)(va.s4, vb.s4)); \
-            _q3vs[ 80 * QSA3_VP] = as_uint((ushort2)(va.s5, vb.s5)); \
-            _q3vs[ 96 * QSA3_VP] = as_uint((ushort2)(va.s6, vb.s6)); \
-            _q3vs[112 * QSA3_VP] = as_uint((ushort2)(va.s7, vb.s7)); \
-        } \
-    }
-    #define QSA3_TOKEN(J) qsa3_tile_token((J), lane, is_sparse, k_end, ug, n_union, n_main, tail_min, tail_span)
-    #define QSA3_MASK(J, TL) qsa3_tile_mask((J), (TL), lane, is_sparse, um, n_union, n_main, pr, pos_min)
     #define QSA3_SCALE(S, TL) (((TL) >= 0) ? (S)[(ulong)(uint)(TL) * (ulong)(uint)Hkv + hk] : 0.0f)
 
-    // Prologue: stage tile 0, put tile 1 in flight, tokens of tile 2 ready.
-    const int t_c0 = QSA3_TOKEN(0);
-    const int t_c1 = QSA3_TOKEN(1);
-    int t_n2 = QSA3_TOKEN(2);
-    QSA3_LOAD_K(t_c0); QSA3_LOAD_V(t_c0);
-    QSA3_STORE_K();    QSA3_STORE_V();
-    QSA3_LOAD_K(t_c1); QSA3_LOAD_V(t_c1);
-    uint am_cur = QSA3_MASK(0, t_c0);
-    uint am_nxt = QSA3_MASK(1, t_c1);
-    float ks_cur = 0.0f, vs_cur = 0.0f, ks_nxt = 0.0f, vs_nxt = 0.0f;
+    // Prologue: K of tiles 0, 1 and V of tile 0 into SLM; K of tile 2 and V of tile 1 in flight.
+    int t0, t1, t2, t3;
+    uint am0, am1, am2, am3;
+    QSA3_TILE(0, t0, am0);
+    QSA3_TILE(1, t1, am1);
+    QSA3_TILE(2, t2, am2);
+    QSA3_TILE(3, t3, am3);
+    QSA3_LOAD_K(t0); QSA3_STORE_K(0);
+    QSA3_LOAD_K(t1); QSA3_STORE_K(1);
+    QSA3_LOAD_V(t0); QSA3_STORE_V(0);
+    QSA3_LOAD_K(t2);
+    QSA3_LOAD_V(t1);
+    float ks0 = 0.0f, ks1 = 0.0f, ks2 = 0.0f, ks3 = 0.0f;
+    float vs0 = 0.0f, vs1 = 0.0f, vs2 = 0.0f, vs3 = 0.0f;
     if (is_i8) {
-        ks_cur = QSA3_SCALE(k_scale, t_c0); vs_cur = QSA3_SCALE(v_scale, t_c0);
-        ks_nxt = QSA3_SCALE(k_scale, t_c1); vs_nxt = QSA3_SCALE(v_scale, t_c1);
+        ks0 = QSA3_SCALE(k_scale, t0); vs0 = QSA3_SCALE(v_scale, t0);
+        ks1 = QSA3_SCALE(k_scale, t1); vs1 = QSA3_SCALE(v_scale, t1);
+        ks2 = QSA3_SCALE(k_scale, t2); vs2 = QSA3_SCALE(v_scale, t2);
+        ks3 = QSA3_SCALE(k_scale, t3); vs3 = QSA3_SCALE(v_scale, t3);
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 
@@ -5535,34 +5541,35 @@ inline void qsa3_prefill(
     float8 o4 = (float8)(0.0f), o5 = (float8)(0.0f), o6 = (float8)(0.0f), o7 = (float8)(0.0f);
     float8 lp    = (float8)(0.0f);     // per-lane partial row sums of p
     float8 m_max = (float8)(-1e29f);   // above the -1e30 mask fill, so masked keys never raise it
-    // Loop-invariant bases (hoisted so IGC folds the per-operand offsets into the SLM messages).
-    local const uint*  kqp = k_slm + lane * QSA3_KP + 64 * dh;      // QK B operands: key = lane, dims of D-half dh
-    local const uint*  vqp = v_slm + (128 * dh + lane) * QSA3_VP;   // PV B operands: dim = 128*dh + 16*KK + lane
+    // Loop-invariant bases; the tile buffer (cur) and the operand index are added per use.
+    local const uint*  kqp = k_slm + 1024 * dh;                     // QK B operands: dim pairs of D-half dh
+    local const uint*  vqp = v_slm + 1024 * dh;                     // PV B operands: dim blocks of D-half dh
     local uint*        xwp = (local uint*)(x_slm + sg * 128);       // own partial scores
     local const uint*  xrp = (local const uint*)(x_slm + (sg ^ 1) * 128);   // the other D-half's
 
     for (int i = 0; i < n_tiles; ++i) {
+        const int cur = i & 1;
         float8 sc = (float8)(0.0f);
         if (hvalid) {
-            sc = intel_sub_group_bf16_bf16_matrix_mad_k16(q0, as_int8(vload8(0, kqp)), sc);
-            sc = intel_sub_group_bf16_bf16_matrix_mad_k16(q1, as_int8(vload8(1, kqp)), sc);
-            sc = intel_sub_group_bf16_bf16_matrix_mad_k16(q2, as_int8(vload8(2, kqp)), sc);
-            sc = intel_sub_group_bf16_bf16_matrix_mad_k16(q3, as_int8(vload8(3, kqp)), sc);
-            sc = intel_sub_group_bf16_bf16_matrix_mad_k16(q4, as_int8(vload8(4, kqp)), sc);
-            sc = intel_sub_group_bf16_bf16_matrix_mad_k16(q5, as_int8(vload8(5, kqp)), sc);
-            sc = intel_sub_group_bf16_bf16_matrix_mad_k16(q6, as_int8(vload8(6, kqp)), sc);
-            sc = intel_sub_group_bf16_bf16_matrix_mad_k16(q7, as_int8(vload8(7, kqp)), sc);
-            intel_sub_group_block_write8(xwp, as_uint8(sc));
+            local const uint* kb = kqp + cur * QSA3_KT;
+            #define QSA3_QK(N) sc = intel_sub_group_bf16_bf16_matrix_mad_k16(q##N, as_int8(intel_sub_group_block_read8(kb + 128 * N)), sc);
+            QSA3_QK(0) QSA3_QK(1) QSA3_QK(2) QSA3_QK(3) QSA3_QK(4) QSA3_QK(5) QSA3_QK(6) QSA3_QK(7)
+            #undef QSA3_QK
+            intel_sub_group_block_write8(xwp + cur * QSA3_XT, as_uint8(sc));
         }
-        barrier(CLK_LOCAL_MEM_FENCE);   // B2: every QK read of K tile i is done; partial scores visible
-        QSA3_STORE_K();                 // tile i+1 (all zeros past the last tile)
-        QSA3_LOAD_K(t_n2);
+        // Tile i: partial scores are visible and every QK read of its K buffer is done.
+        // Tile i-1: every PV read of the other V buffer and every swap read of the other x buffer is done.
+        barrier(CLK_LOCAL_MEM_FENCE);
+        QSA3_STORE_K(cur);           // tile i+2
+        QSA3_LOAD_K(t3);             // tile i+3
+        QSA3_STORE_V(cur ^ 1);       // tile i+1
+        QSA3_LOAD_V(t2);             // tile i+2
         if (hvalid) {
             // a + b == b + a in IEEE, so both D-half SGs hold bit-identical full-D scores.
-            sc += as_float8(intel_sub_group_block_read8(xrp));
-            if (is_i8) sc *= ks_cur;
-            if (is_sparse || sub_group_ballot((am_cur | inv_rows) != 0xFFu).x != 0u) {
-                #define QSA3_MASK_ROW(R) sc.s##R = ((am_cur >> (R)) & 1u) ? sc.s##R : -1e30f;
+            sc += as_float8(intel_sub_group_block_read8(xrp + cur * QSA3_XT));
+            if (is_i8) sc *= ks0;
+            if (is_sparse || sub_group_ballot((am0 | inv_rows) != 0xFFu).x != 0u) {
+                #define QSA3_MASK_ROW(R) sc.s##R = ((am0 >> (R)) & 1u) ? sc.s##R : -1e30f;
                 QSA3_MASK_ROW(0) QSA3_MASK_ROW(1) QSA3_MASK_ROW(2) QSA3_MASK_ROW(3)
                 QSA3_MASK_ROW(4) QSA3_MASK_ROW(5) QSA3_MASK_ROW(6) QSA3_MASK_ROW(7)
                 #undef QSA3_MASK_ROW
@@ -5584,30 +5591,22 @@ inline void qsa3_prefill(
             }
             const float8 p = native_exp2((sc - m_max) * LOG2E);   // masked keys: exp2(<= -1.3e30) = 0
             lp += p;
-            const short8 pb = as_short8(intel_convert_bfloat168_as_ushort8(is_i8 ? p * vs_cur : p));
-            o0 = intel_sub_group_bf16_bf16_matrix_mad_k16(pb, as_int8(vload8(  0, vqp)), o0);
-            o1 = intel_sub_group_bf16_bf16_matrix_mad_k16(pb, as_int8(vload8( 18, vqp)), o1);
-            o2 = intel_sub_group_bf16_bf16_matrix_mad_k16(pb, as_int8(vload8( 36, vqp)), o2);
-            o3 = intel_sub_group_bf16_bf16_matrix_mad_k16(pb, as_int8(vload8( 54, vqp)), o3);
-            o4 = intel_sub_group_bf16_bf16_matrix_mad_k16(pb, as_int8(vload8( 72, vqp)), o4);
-            o5 = intel_sub_group_bf16_bf16_matrix_mad_k16(pb, as_int8(vload8( 90, vqp)), o5);
-            o6 = intel_sub_group_bf16_bf16_matrix_mad_k16(pb, as_int8(vload8(108, vqp)), o6);
-            o7 = intel_sub_group_bf16_bf16_matrix_mad_k16(pb, as_int8(vload8(126, vqp)), o7);
+            const short8 pb = as_short8(intel_convert_bfloat168_as_ushort8(is_i8 ? p * vs0 : p));
+            local const uint* vb_ = vqp + cur * QSA3_VT;
+            #define QSA3_PV(N) o##N = intel_sub_group_bf16_bf16_matrix_mad_k16(pb, as_int8(intel_sub_group_block_read8(vb_ + 128 * N)), o##N);
+            QSA3_PV(0) QSA3_PV(1) QSA3_PV(2) QSA3_PV(3) QSA3_PV(4) QSA3_PV(5) QSA3_PV(6) QSA3_PV(7)
+            #undef QSA3_PV
         }
-        barrier(CLK_LOCAL_MEM_FENCE);   // B3: every PV read of V tile i is done
-        QSA3_STORE_V();
-        QSA3_LOAD_V(t_n2);
-        am_cur = am_nxt;
-        am_nxt = QSA3_MASK(i + 2, t_n2);
+        am0 = am1; am1 = am2; am2 = am3;
+        t2 = t3;
+        QSA3_TILE(i + 4, t3, am3);
         if (is_i8) {
-            ks_cur = ks_nxt; vs_cur = vs_nxt;
-            ks_nxt = QSA3_SCALE(k_scale, t_n2); vs_nxt = QSA3_SCALE(v_scale, t_n2);
+            ks0 = ks1; ks1 = ks2; ks2 = ks3; ks3 = QSA3_SCALE(k_scale, t3);
+            vs0 = vs1; vs1 = vs2; vs2 = vs3; vs3 = QSA3_SCALE(v_scale, t3);
         }
-        t_n2 = QSA3_TOKEN(i + 3);
     }
     #undef QSA3_SCALE
-    #undef QSA3_MASK
-    #undef QSA3_TOKEN
+    #undef QSA3_TILE
     #undef QSA3_STORE_V
     #undef QSA3_STORE_K
     #undef QSA3_LOAD_V
@@ -5644,9 +5643,9 @@ kernel void qwen4_qsa_xmx_prefill_v2(
     const int is_sparse,
     const int head_base   // first GQA head of this pass: 0 for Hq/Hkv <= 8, 8 for the second pass of Hq/Hkv in 9..16
 ) {
-    local uint  k_slm[16 * QSA3_KP]  __attribute__((aligned(16)));   // 8.6 KiB
-    local uint  v_slm[256 * QSA3_VP] __attribute__((aligned(16)));   // 9.0 KiB
-    local float x_slm[16 * 128]      __attribute__((aligned(16)));   // 8.0 KiB
+    local uint  k_slm[2 * QSA3_KT] __attribute__((aligned(64)));   // 16 KiB
+    local uint  v_slm[2 * QSA3_VT] __attribute__((aligned(64)));   // 16 KiB
+    local float x_slm[2 * QSA3_XT] __attribute__((aligned(64)));   // 16 KiB
     qsa3_prefill(0, q_in, (global const uchar*)k_cache, (global const uchar*)v_cache,
                  (global const float*)0, (global const float*)0, union_g, union_mask, union_cnt, positions,
                  out_direct, M, Hq, Hkv, scale, is_sparse, head_base, k_slm, v_slm, x_slm);
@@ -8150,15 +8149,16 @@ kernel void qwen4_qsa_xmx_prefill_v2_i8(
     const int is_sparse,
     const int head_base   // first GQA head of this pass: 0 for Hq/Hkv <= 8, 8 for the second pass of Hq/Hkv in 9..16
 ) {
-    local uint  k_slm[16 * QSA3_KP]  __attribute__((aligned(16)));
-    local uint  v_slm[256 * QSA3_VP] __attribute__((aligned(16)));
-    local float x_slm[16 * 128]      __attribute__((aligned(16)));
+    local uint  k_slm[2 * QSA3_KT] __attribute__((aligned(64)));
+    local uint  v_slm[2 * QSA3_VT] __attribute__((aligned(64)));
+    local float x_slm[2 * QSA3_XT] __attribute__((aligned(64)));
     qsa3_prefill(1, q_in, (global const uchar*)k_cache, (global const uchar*)v_cache,
                  k_scale, v_scale, union_g, union_mask, union_cnt, positions,
                  out_direct, M, Hq, Hkv, scale, is_sparse, head_base, k_slm, v_slm, x_slm);
 }
-#undef QSA3_VP
-#undef QSA3_KP
+#undef QSA3_XT
+#undef QSA3_VT
+#undef QSA3_KT
 
 // 29. T1a Fused M=1 GDN Decode Core: in_proj_ab + conv1d/SiLU/ring-commit +
 //     L2-norm(q,k) + decay/beta + FP32 delta recurrence + gated RMSNorm +
