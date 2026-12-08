@@ -913,6 +913,52 @@ kernel void gemma4_ple_gate_bf16(
     gate[index] = f32_to_bf16(g * value);
 }
 
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void gemma4_mtp_centroids(
+    global const ushort* restrict hidden, global const ushort* restrict centroids,
+    global float* restrict scores, const int H
+) {
+    int col = (int)get_group_id(0) * 8 + (int)get_sub_group_id();
+    int lane = (int)get_sub_group_local_id();
+    float score = gemma4_bf16_dot(hidden, centroids + (long)col * H, H, lane);
+    if (lane == 0) scores[col] = bf16_to_f32(f32_to_bf16(score));
+}
+
+// Use the top centroid clusters to score only their canonical vocabulary rows.
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void gemma4_mtp_ordered_argmax(
+    global const ushort* restrict hidden, global const ushort* restrict embedding,
+    global const int* restrict ordering, global const int* restrict selected,
+    global float* restrict wg_val, global int* restrict wg_ids,
+    const int H, const int cluster_size
+) {
+    int wg = (int)get_group_id(0);
+    int sg = (int)get_sub_group_id();
+    int lane = (int)get_sub_group_local_id();
+    int candidate = wg * 8 + sg;
+    int token = ordering[selected[candidate / cluster_size] * cluster_size + candidate % cluster_size];
+    float score = gemma4_bf16_dot(hidden, embedding + (long)token * H, H, lane);
+    local float values[8];
+    local int ids[8];
+    if (lane == 0) {
+        values[sg] = bf16_to_f32(f32_to_bf16(score));
+        ids[sg] = token;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (get_local_id(0) == 0) {
+        float best = values[0];
+        int best_id = ids[0];
+        for (int i = 1; i < 8; ++i) {
+            if (values[i] > best || (values[i] == best && ids[i] < best_id)) {
+                best = values[i];
+                best_id = ids[i];
+            }
+        }
+        wg_val[wg] = best;
+        wg_ids[wg] = best_id;
+    }
+}
+
 // 8b. 100% PARALLEL 128-Thread Subgroup-Reduced Softmax-128 + TopK(8) + Renorm (<3 us!)
 //     Zero serial loops! All 128 threads compute exp2 in parallel, then 8 rounds of 2-level subgroup argmax!
 //     Grid: (M, 1), Local: (128, 1)

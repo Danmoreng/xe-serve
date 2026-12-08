@@ -14,6 +14,7 @@ add_executable(xe-serve
     src/structured_output.cpp
     src/gemma4_model.cpp
     src/gemma4_dflash.cpp
+    src/gemma4_mtp.cpp
     src/llama_model.cpp
     src/qwen3_hybrid_model.cpp
     src/qwen3_dflash2.cpp
