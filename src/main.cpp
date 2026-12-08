@@ -135,7 +135,7 @@ static xe2::Gemma4Config read_gemma4_config(const std::string& model_dir) {
 // Physical VRAM one Qwen4 serving slot maps at full max_seq under unified paged KV. Each full-attention layer (and the
 // MTP layer) reserves separate K, V, [K/V scale,] and indexer-pool ranges (Qwen4Engine::alloc_scratch_and_kv), and each
 // range maps whole 2 MiB chunks, so the bytes round up per range.
-static uint64_t qwen4_paged_kv_slot_bytes(const std::string& model_dir, int max_seq, bool kv_int8, bool with_mtp) {
+static uint64_t qwen4_paged_kv_slot_bytes(const std::string& model_dir, int max_seq, xe2::Q4KvQuant kv_quant, bool with_mtp) {
     const std::string cfg_path = model_dir + "/config.json";
     std::ifstream ifs(cfg_path);
     if (!ifs) throw std::runtime_error("Cannot open " + cfg_path);
@@ -150,8 +150,14 @@ static uint64_t qwen4_paged_kv_slot_bytes(const std::string& model_dir, int max_
     constexpr uint64_t kChunk = 2ULL << 20;
     auto mapped = [](uint64_t b) { return (b + kChunk - 1) / kChunk * kChunk; };
     const uint64_t seq = (uint64_t)max_seq;
-    const uint64_t per_layer = 2 * mapped(seq * kv_heads * head_dim * (kv_int8 ? 1 : 2)) +
-                               (kv_int8 ? 2 * mapped(seq * kv_heads * sizeof(float)) : 0) +
+    const uint64_t kv_bytes = (kv_quant == xe2::Q4KvQuant::Int4) ? (seq * kv_heads * (head_dim / 2))
+                            : (kv_quant == xe2::Q4KvQuant::Int8) ? (seq * kv_heads * head_dim)
+                            : (seq * kv_heads * head_dim * 2);
+    const uint64_t sc_bytes = (kv_quant == xe2::Q4KvQuant::Int4) ? (seq * kv_heads * (head_dim / 32) * sizeof(uint16_t))
+                            : (kv_quant == xe2::Q4KvQuant::Int8) ? (seq * kv_heads * sizeof(float))
+                            : 0ULL;
+    const uint64_t per_layer = 2 * mapped(kv_bytes) +
+                               (sc_bytes ? 2 * mapped(sc_bytes) : 0ULL) +
                                mapped((seq + idx_cr - 1) / idx_cr * idx_dim * 2);
     return n_attn * per_layer;
 }
@@ -4301,7 +4307,8 @@ static void print_usage() {
         "                                             T=3 ~half tok/s & +16.5 KiB VRAM/tok; install: xe-serve addon install loop)\n"
         "           [--vision <file_or_dir> | --no-vision] [--image <path>] (Native Qwen4 Vision)\n"
         "           [--kernels <dir>] [--device 0] [--pp N|auto [--pp-split a[,b..]] [--devices csv|all]] [--max-seq 32768] [--kv-dtype bf16|bf16-shared|int8-shared]\n"
-        "           [--kv-quant bf16|int8] (Qwen4 MoE full-attention KV cache; default bf16, int8 with --moe-cache-slots at --max-seq >= 32768)\n"
+        "           [--kv-quant bf16|int8|int4] (Qwen4 MoE full-attention KV cache; default bf16, auto int8 with --moe-cache-slots at\n"
+        "                                       --max-seq >= 32768; int8 ~1/2 and int4 ~1/3.4 of bf16 KV bytes/tok)\n"
         "           [--dflash2 <drafter_dir> [--dflash2-lmhead <c_int4.safetensors>] [--draft-k 1..7]]\n"
         "           [--dflash [qwen4_drafter_dir] [--dflash-k 1..7] [--dflash-vocab-map <ids.i32>]] (alias --dflash-model; Qwen4 MoE, dense Gemma-4)\n"
         "           [--dspark 1..7] [--suffix-draft 1..7] [--prefill-chunk N (Qwen4 MoE up to 4096)] [--bf16-hc] [--bf16-head] [--mtp-weights <file>] [--no-mtp] [--vram-cap <GiB>] [--moe-cache-slots <N|auto|off>] [--moe-cache-policy global|per-layer|rrip] [--moe-host-gb <GiB|auto>] [--prefix-cache-mb N] [--no-prefix-cache] [--no-update-check]\n           [--reasoning-effort off|low|high|xhigh] [--thinking-token-budget <N>] [--no-think]\n"
@@ -4330,7 +4337,7 @@ static void print_usage() {
         "  --pp N|auto                   Qwen4 MoE only: pipeline parallelism, N stages on N GPUs (--devices csv|all, default 0..N-1). Stage s runs a\n"
         "                                layer range and passes the 4H hyper-connection state to stage s+1 (P2P copy, pinned-host fallback). Gives\n"
         "                                capacity, not speed: stages run one after another. Output is bit-identical to --pp 1. Works with resident\n"
-        "                                weights, --moe-cache-slots (per stage), --kv-quant int8, the prefix cache and --max-concurrent. Rejects --tp > 1,\n"
+        "                                weights, --moe-cache-slots (per stage), --kv-quant int8|int4, the prefix cache and --max-concurrent. Rejects --tp > 1,\n"
         "                                --loop, --dflash and --mtp-k > 0. Default split balances resident bytes (non-expert bytes with the cache on).\n"
         "  --pp-split a[,b..]            First layer of stages 1..N-1 (N-1 increasing indices) instead of the balanced split.\n"
         "  --pp auto                     Zero-config topology for Qwen4 MoE, picked from each GPU's real VRAM (the candidates are --devices, default\n"
@@ -4783,13 +4790,13 @@ static int run_main(int argc, char** original_argv) {
     if (!qwen4_moe_type && prefill_chunk > 128) {
         throw std::runtime_error("--prefill-chunk > 128 is only supported on qwen4_moe");
     }
-    if (kv_quant_str != "bf16" && kv_quant_str != "int8") {
-        throw std::runtime_error("--kv-quant must be bf16 or int8 (got " + kv_quant_str + ")");
+    xe2::Q4KvQuant kv_quant = xe2::Q4KvQuant::Bf16;
+    if (kv_quant_str == "int8") kv_quant = xe2::Q4KvQuant::Int8;
+    else if (kv_quant_str == "int4") kv_quant = xe2::Q4KvQuant::Int4;
+    else if (kv_quant_str != "bf16") throw std::runtime_error("--kv-quant must be bf16, int8 or int4 (got " + kv_quant_str + ")");
+    if (kv_quant != xe2::Q4KvQuant::Bf16 && !qwen4_moe_type) {
+        throw std::runtime_error("--kv-quant " + kv_quant_str + " is currently supported on Qwen4 MoE model types only (got model_type=" + model_type + ")");
     }
-    if (kv_quant_str != "bf16" && !qwen4_moe_type) {
-        throw std::runtime_error("--kv-quant int8 is currently supported on Qwen4 MoE model types only (got model_type=" + model_type + ")");
-    }
-    bool kv_int8 = (kv_quant_str == "int8");
 
     if (model_type == "inkling2_loop" && suffix_k > 13) {
         std::fprintf(stderr, "Inkling-2-Mini supports --suffix-draft <= 13 (got %d)\n", suffix_k);
@@ -5287,7 +5294,7 @@ static int run_main(int argc, char** original_argv) {
         int chunk = (prefill_chunk > 0) ? prefill_chunk : ((max_seq >= 2048) ? 2048 : 1024);
         const bool kv_unified = (kv_unified_flag == 1) || (kv_unified_flag == -1 && max_concurrent > 1 && loop_depth <= 1);
         const size_t kv_pool_bytes = (kv_pool_mb > 0) ? ((size_t)kv_pool_mb << 20) : 0;
-        xe2::Qwen4TPGroup tp_engine(dev_list, force_spirv, kernel_dir, model_dir, ngram_table_path, max_seq, chunk, kv_int8,
+        xe2::Qwen4TPGroup tp_engine(dev_list, force_spirv, kernel_dir, model_dir, ngram_table_path, max_seq, chunk, kv_quant,
                                     kv_unified, kv_pool_bytes);
         return serve_qwen4_group(tp_engine, chunk, "TP", tp_size);
     }
@@ -5311,7 +5318,7 @@ static int run_main(int argc, char** original_argv) {
         int chunk = (prefill_chunk > 0) ? prefill_chunk : ((max_seq >= 2048) ? 2048 : 1024);
         const bool kv_unified = (kv_unified_flag == 1) || (kv_unified_flag == -1 && max_concurrent > 1 && !moe_cache.enabled);
         const size_t kv_pool_bytes = (kv_pool_mb > 0) ? ((size_t)kv_pool_mb << 20) : 0;
-        xe2::Qwen4PPGroup pp_engine(dev_list, force_spirv, kernel_dir, model_dir, ngram_table_path, max_seq, chunk, kv_int8,
+        xe2::Qwen4PPGroup pp_engine(dev_list, force_spirv, kernel_dir, model_dir, ngram_table_path, max_seq, chunk, kv_quant,
                                     pp_split, moe_cache, kv_unified, kv_pool_bytes);
         return serve_qwen4_group(pp_engine, chunk, "PP", pp_size);
     }
@@ -5413,16 +5420,16 @@ static int run_main(int argc, char** original_argv) {
                 moe_cache.reserve_bytes += drafter_bytes + (512ULL << 20);
             }
         }
-        if (!kv_quant_explicit && !kv_int8 && moe_cache.enabled && max_seq >= 32768 &&
+        if (!kv_quant_explicit && kv_quant == xe2::Q4KvQuant::Bf16 && moe_cache.enabled && max_seq >= 32768 &&
             (model_type == "qwen4_moe" || model_type == "qwen4_moe_text")) {
-            kv_int8 = true;
+            kv_quant = xe2::Q4KvQuant::Int8;
             std::fprintf(stderr, "[Qwen4] Auto-enabling --kv-quant int8 for low-VRAM MoE offload (pass --kv-quant bf16 to override)\n");
         }
         // Demand-paged KV maps VRAM only as a slot's context grows. Older drivers without virtual memory fall back to
         // static KV inside Qwen4Engine. The loop adapter keeps static KV.
         const bool kv_unified = (kv_unified_flag == 1) || (kv_unified_flag == -1 && loop_depth <= 1);
         const size_t kv_pool_bytes = (kv_pool_mb > 0) ? ((size_t)kv_pool_mb << 20) : 0;
-        const uint64_t kv_slot_bytes = qwen4_paged_kv_slot_bytes(model_dir, max_seq, kv_int8, std::getenv("XE_NO_MTP") == nullptr);
+        const uint64_t kv_slot_bytes = qwen4_paged_kv_slot_bytes(model_dir, max_seq, kv_quant, std::getenv("XE_NO_MTP") == nullptr);
         const uint64_t kv_all_slots = kv_slot_bytes * (uint64_t)std::max(1, max_concurrent);
         if (kv_unified && moe_cache.enabled) {
             // The expert cache must leave the KV pages free. Reserve what every slot maps at max_seq, but past one full
@@ -5432,7 +5439,7 @@ static int run_main(int argc, char** original_argv) {
             moe_cache.reserve_bytes += kv_reserve + (64ULL << 20);
             std::fprintf(stderr, "[Qwen4] Unified paged KV reserve for the MoE cache: %.1f MiB (%d slot(s) x %.1f MiB at max_seq %d, kv=%s)\n",
                          (double)kv_reserve / 1048576.0, std::max(1, max_concurrent), (double)kv_slot_bytes / 1048576.0,
-                         max_seq, kv_int8 ? "int8" : "bf16");
+                         max_seq, xe2::q4_kv_quant_name(kv_quant));
         }
         if (prefill_chunk == 0 && !moe_cache.enabled && max_seq >= 4096 && l0.total_vram_bytes_ >= (20ULL << 30)) {
             // Auto-upgrade to 4096-token prefill chunks when resident weights + KV + post-engine reserves
@@ -5454,7 +5461,7 @@ static int run_main(int argc, char** original_argv) {
                 }
             } catch (...) {}
         }
-        xe2::Qwen4Engine engine(l0, kernel_dir, model_dir, ngram_table_path, max_seq, chunk, 0, 1, nullptr, moe_cache, kv_int8,
+        xe2::Qwen4Engine engine(l0, kernel_dir, model_dir, ngram_table_path, max_seq, chunk, 0, 1, nullptr, moe_cache, kv_quant,
                                 0, -1, kv_unified, kv_pool_bytes);
         if (no_graph) engine.use_graph_replay_ = false;
         if (!loop_dir.empty() && loop_depth > 1) engine.attach_loop_adapter(kernel_dir, loop_dir, loop_depth);

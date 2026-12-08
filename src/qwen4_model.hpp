@@ -23,6 +23,33 @@
 
 namespace xe2 {
 
+// Storage format of the QSA KV cache (--kv-quant).
+enum class Q4KvQuant { Bf16, Int8, Int4 };
+
+// Bytes of one (token, KV head) row of K or of V, and of that row's scales (0 = the format has none).
+struct Q4KvRow {
+    size_t data;
+    size_t scale;
+};
+
+constexpr Q4KvRow q4_kv_row(Q4KvQuant quant, int head_dim) {
+    switch (quant) {
+        case Q4KvQuant::Int8: return {(size_t)head_dim, sizeof(float)};                                // one FP32 per head
+        case Q4KvQuant::Int4: return {(size_t)head_dim / 2, (size_t)head_dim / 32 * sizeof(uint16_t)}; // one FP16 per 32 dims
+        case Q4KvQuant::Bf16: break;
+    }
+    return {(size_t)head_dim * sizeof(uint16_t), 0};
+}
+
+constexpr const char* q4_kv_quant_name(Q4KvQuant quant) {
+    switch (quant) {
+        case Q4KvQuant::Int8: return "int8";
+        case Q4KvQuant::Int4: return "int4";
+        case Q4KvQuant::Bf16: break;
+    }
+    return "bf16";
+}
+
 struct Qwen4Config {
     int hidden_size = 2048;
     int hc_count = 4;
@@ -174,10 +201,10 @@ struct Q4LayerWeights {
     void* idx_qk_w = nullptr;       // [640, H] BF16
     void* idx_q_ln = nullptr;       // [128] BF16 (1+w)
     void* idx_k_ln = nullptr;       // [128] BF16 (1+w)
-    void* k_cache = nullptr;        // [max_seq, 2, 256] BF16 or INT8
-    void* v_cache = nullptr;        // [max_seq, 2, 256] BF16 or INT8
-    void* k_scale = nullptr;        // [max_seq, 2] FP32 when kv_int8_
-    void* v_scale = nullptr;        // [max_seq, 2] FP32 when kv_int8_
+    void* k_cache = nullptr;        // [max_seq, 2] rows of q4_kv_row().data bytes (BF16, INT8 or packed INT4)
+    void* v_cache = nullptr;
+    void* k_scale = nullptr;        // [max_seq, 2] rows of q4_kv_row().scale bytes (INT8 / INT4 only)
+    void* v_scale = nullptr;
     void* idx_raw_k_ring = nullptr; // [64, 128] BF16
     void* idx_k_pool = nullptr;     // [max_seq/4, 128] BF16
 
@@ -260,7 +287,9 @@ public:
     int vocab_start_ = 0;
     int vocab_local_ = 248320;
     bool tp_peer_p2p_ = false;
-    bool kv_int8_ = false;
+    Q4KvQuant kv_quant_ = Q4KvQuant::Bf16;
+    Q4KvRow kv_row() const { return q4_kv_row(kv_quant_, cfg_.head_dim); }
+    bool kv_scaled() const { return kv_quant_ != Q4KvQuant::Bf16; }
     bool kv_unified_ = false;          // Hardware-MMU unified paged KV pool (--kv-unified, RFC #25)
     size_t kv_pool_bytes_ = 0;         // Explicit physical KV pool budget in bytes (0 = auto from free VRAM)
     size_t kv_bytes_per_token_ = 0;    // Approximate physical bytes per token per slot (for pool capacity stats)
@@ -295,6 +324,16 @@ public:
     ze_module_handle_t mod_x3_   = nullptr;
     ze_module_handle_t mod_x3_128_ = nullptr;
     ze_module_handle_t mod_vis_ = nullptr;
+
+    // Packed INT4 KV cache (qwen4_kv_int4.cl), loaded only for --kv-quant int4.
+    // Store and decode kernels come from the 128-GRF build, the XMX prefill from the 256-GRF build.
+    ze_module_handle_t mod_kv_i4_     = nullptr;
+    ze_module_handle_t mod_kv_i4_128_ = nullptr;
+    ze_kernel_handle_t k_qkv_gate_rope_i4_  = nullptr;
+    ze_kernel_handle_t k_qkv_gate_mrope_i4_ = nullptr;
+    ze_kernel_handle_t k_attn_dec_s1_i4_    = nullptr;
+    ze_kernel_handle_t k_qsa_sparse_s1_i4_  = nullptr;
+    ze_kernel_handle_t k_qsa_xmx_pre_v2_i4_ = nullptr;
 
     // W8A16 INT8 tiers (qwen4_i8_tiers.cl). Both modules load lazily, only when a checkpoint actually
     // ships an i8_weight tensor (load_i8_tier_kernels): XeBit3 / XeBit3.6m / XeBit4 never pay for them.
@@ -837,7 +876,7 @@ public:
     Qwen4Engine(L0Runtime& l0, const std::string& kernel_dir, const std::string& model_dir,
                 const std::string& ngram_path = "", int max_seq = 32768, int max_batch = 1024,
                 int tp_rank = 0, int tp_size = 1, const SafetensorsStore* shared_st = nullptr,
-                const MoeCacheOptions& moe_cache = MoeCacheOptions{}, bool kv_int8 = false,
+                const MoeCacheOptions& moe_cache = MoeCacheOptions{}, Q4KvQuant kv_quant = Q4KvQuant::Bf16,
                 int layer_begin = 0, int layer_end = -1,
                 bool kv_unified = false, size_t kv_pool_bytes = 0);
     ~Qwen4Engine();
@@ -1102,7 +1141,7 @@ public:
                  const std::string& ngram_path = "",
                  int max_seq = 32768,
                  int max_batch = 1024,
-                 bool kv_int8 = false,
+                 Q4KvQuant kv_quant = Q4KvQuant::Bf16,
                  bool kv_unified = false,
                  size_t kv_pool_bytes = 0);
 
@@ -1209,7 +1248,7 @@ public:
     // `split` holds the first layer of stages 1..pp-1 (--pp-split); empty picks the split that balances resident bytes.
     // `moe_cache` applies to every stage (its slot sizing and host budget are divided per stage).
     Qwen4PPGroup(const std::vector<int>& device_indices, bool force_spirv, const std::string& kernel_dir,
-                 const std::string& model_dir, const std::string& ngram_path, int max_seq, int max_batch, bool kv_int8,
+                 const std::string& model_dir, const std::string& ngram_path, int max_seq, int max_batch, Q4KvQuant kv_quant,
                  const std::vector<int>& split, const MoeCacheOptions& moe_cache,
                  bool kv_unified = false, size_t kv_pool_bytes = 0);
     ~Qwen4PPGroup();

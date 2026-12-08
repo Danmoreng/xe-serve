@@ -1030,9 +1030,9 @@ Q4Linear upload_bf16_rows_as_int8_vnni(L0Runtime& l0, const uint16_t* rows, int 
 Qwen4Engine::Qwen4Engine(L0Runtime& l0, const std::string& kernel_dir, const std::string& model_dir,
                          const std::string& ngram_path, int max_seq, int max_batch,
                          int tp_rank, int tp_size, const SafetensorsStore* shared_st,
-                         const MoeCacheOptions& moe_cache, bool kv_int8, int layer_begin, int layer_end,
+                         const MoeCacheOptions& moe_cache, Q4KvQuant kv_quant, int layer_begin, int layer_end,
                          bool kv_unified, size_t kv_pool_bytes)
-    : l0_(l0), max_seq_(max_seq), max_batch_(max_batch), tp_rank_(tp_rank), tp_size_(tp_size), kv_int8_(kv_int8),
+    : l0_(l0), max_seq_(max_seq), max_batch_(max_batch), tp_rank_(tp_rank), tp_size_(tp_size), kv_quant_(kv_quant),
       kv_unified_(kv_unified), kv_pool_bytes_(kv_pool_bytes), kernel_dir_(kernel_dir),
       moe_opt_(moe_cache) {
     layer_begin_ = layer_begin;
@@ -1047,6 +1047,9 @@ Qwen4Engine::Qwen4Engine(L0Runtime& l0, const std::string& kernel_dir, const std
     }
     load_kernels(kernel_dir);
     load_config_and_weights(model_dir, ngram_path, shared_st);
+    if (kv_quant_ == Q4KvQuant::Int4 && cfg_.head_dim != 256) {
+        throw std::runtime_error("Fail-closed: --kv-quant int4 kernels require head_dim 256 (got " + std::to_string(cfg_.head_dim) + ")");
+    }
     if (i8_tiers_needed_) load_i8_tier_kernels();
     alloc_scratch_and_kv();
     init_moe_cache();
@@ -1252,7 +1255,7 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_attn_dec_s1_  = l0_.get_kernel(mod_ops_, "attn_gqa_bf16_d256");
     if (attn_pf_) k_attn_dec_s1_ = l0_.get_kernel(mod_ops_, "attn_gqa_bf16_d256_pf");
     k_attn_dec_s1_i8_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_attn_gqa_i8_d256");
-    if (kv_int8_) {
+    if (kv_quant_ == Q4KvQuant::Int8) {
         std::vector<std::string> missing_i8;
         if (k_qsa_xmx_pre_v2_i8_ == nullptr) missing_i8.push_back("qwen4_qsa_xmx_prefill_v2_i8");
         if (k_qsa_sparse_s1_i8_ == nullptr) missing_i8.push_back("qwen4_qsa_sparse_attn_stage1_i8");
@@ -1265,6 +1268,16 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
             msg += ". Rebuild the v0.6.0 kernel pack with ./kernels/build_all.sh or use --kv-quant bf16.";
             throw std::runtime_error(msg);
         }
+    }
+    if (kv_quant_ == Q4KvQuant::Int4) {
+        // load_module / get_kernel throw on a kernel pack without this module: no silent BF16 fallback.
+        mod_kv_i4_     = l0_.load_module(kdir, "qwen4_kv_int4", "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
+        mod_kv_i4_128_ = l0_.load_module(kdir, "qwen4_kv_int4_decode128", "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt");
+        k_qkv_gate_rope_i4_  = l0_.get_kernel(mod_kv_i4_128_, "qwen4_qkv_gate_norm_rope_store_i4");
+        k_qkv_gate_mrope_i4_ = l0_.get_kernel(mod_kv_i4_128_, "qwen4_qkv_gate_norm_mrope_store_i4");
+        k_attn_dec_s1_i4_    = l0_.get_kernel(mod_kv_i4_128_, "qwen4_attn_gqa_i4_d256");
+        k_qsa_sparse_s1_i4_  = l0_.get_kernel(mod_kv_i4_128_, "qwen4_qsa_sparse_attn_stage1_i4");
+        k_qsa_xmx_pre_v2_i4_ = l0_.get_kernel(mod_kv_i4_, "qwen4_qsa_xmx_prefill_v2_i4");
     }
     k_attn_dec_s2_  = l0_.get_kernel(mod_ops_, "attn_gqa_bf16_stage2");
     k_attn_pre_     = l0_.get_kernel(mod_ops_, "attn_prefill_gqa_bf16_d256");
@@ -1834,11 +1847,11 @@ void Qwen4Engine::alloc_scratch_and_kv() {
     const int P_max = M * cfg_.top_k;
 
     // Layer states & KV caches (sharded per rank in --tp N mode!)
-    const size_t kv_elem = kv_int8_ ? 1 : 2;
-    size_t kv_per_qsa_local = (size_t)max_seq_ * qsa_hkv_local_ * cfg_.head_dim * kv_elem;
-    size_t kv_per_qsa_full  = (size_t)max_seq_ * cfg_.num_kv_heads * cfg_.head_dim * kv_elem;
-    size_t kv_scale_local   = (size_t)max_seq_ * qsa_hkv_local_ * sizeof(float);
-    size_t kv_scale_full    = (size_t)max_seq_ * cfg_.num_kv_heads * sizeof(float);
+    const Q4KvRow row = kv_row();
+    size_t kv_per_qsa_local = (size_t)max_seq_ * qsa_hkv_local_ * row.data;
+    size_t kv_per_qsa_full  = (size_t)max_seq_ * cfg_.num_kv_heads * row.data;
+    size_t kv_scale_local   = (size_t)max_seq_ * qsa_hkv_local_ * row.scale;
+    size_t kv_scale_full    = (size_t)max_seq_ * cfg_.num_kv_heads * row.scale;
     size_t kpool_bytes = (size_t)((max_seq_ + cfg_.indexer_compress_ratio - 1) / cfg_.indexer_compress_ratio) * cfg_.indexer_head_dim * 2;
     size_t gdn_c_qkv   = (size_t)(2 * gdn_k_dim_loc + gdn_v_dim_loc);
 
@@ -1846,12 +1859,10 @@ void Qwen4Engine::alloc_scratch_and_kv() {
     for (int l = layer_begin_; l < layer_end_; ++l) {
         if (!layers_[l].is_linear) ++n_qsa_local;
     }
-    kv_bytes_per_token_ = (size_t)n_qsa_local * (2ULL * (size_t)qsa_hkv_local_ * cfg_.head_dim * kv_elem +
-                          (kv_int8_ ? 2ULL * (size_t)qsa_hkv_local_ * sizeof(float) : 0ULL) +
+    kv_bytes_per_token_ = (size_t)n_qsa_local * (2ULL * (size_t)qsa_hkv_local_ * (row.data + row.scale) +
                           ((size_t)cfg_.indexer_head_dim * 2ULL) / (size_t)cfg_.indexer_compress_ratio);
     if (cfg_.has_mtp && tp_rank_ == 0) {
-        kv_bytes_per_token_ += 2ULL * (size_t)cfg_.num_kv_heads * cfg_.head_dim * kv_elem +
-                               (kv_int8_ ? 2ULL * (size_t)cfg_.num_kv_heads * sizeof(float) : 0ULL) +
+        kv_bytes_per_token_ += 2ULL * (size_t)cfg_.num_kv_heads * (row.data + row.scale) +
                                ((size_t)cfg_.indexer_head_dim * 2ULL) / (size_t)cfg_.indexer_compress_ratio;
     }
 
@@ -2107,7 +2118,7 @@ void Qwen4Engine::alloc_scratch_and_kv() {
             const size_t sl = (size_t)(l - layer_begin_);
             slot0_vm_k_[sl]    = l0_.vmem_reserve(kv_per_qsa_local, &lw.k_cache);
             slot0_vm_v_[sl]    = l0_.vmem_reserve(kv_per_qsa_local, &lw.v_cache);
-            if (kv_int8_) {
+            if (kv_scaled()) {
                 slot0_vm_ks_[sl] = l0_.vmem_reserve(kv_scale_local, &lw.k_scale);
                 slot0_vm_vs_[sl] = l0_.vmem_reserve(kv_scale_local, &lw.v_scale);
             }
@@ -2116,14 +2127,14 @@ void Qwen4Engine::alloc_scratch_and_kv() {
         if (cfg_.has_mtp && tp_rank_ == 0) {
             slot0_vm_mtp_k_    = l0_.vmem_reserve(kv_per_qsa_full, &mtp_layer_.k_cache);
             slot0_vm_mtp_v_    = l0_.vmem_reserve(kv_per_qsa_full, &mtp_layer_.v_cache);
-            if (kv_int8_) {
+            if (kv_scaled()) {
                 slot0_vm_mtp_ks_ = l0_.vmem_reserve(kv_scale_full, &mtp_layer_.k_scale);
                 slot0_vm_mtp_vs_ = l0_.vmem_reserve(kv_scale_full, &mtp_layer_.v_scale);
             }
             slot0_vm_mtp_pool_ = l0_.vmem_reserve(kpool_bytes, &mtp_layer_.idx_k_pool);
         }
         std::fprintf(stderr, "[Qwen4] Total VRAM allocated (weights + M=%d arena, kv=%s unified-paged@%d, pool<=%.2f GiB): %.2f GiB\n",
-                     max_batch_, kv_int8_ ? "int8" : "bf16", max_seq_,
+                     max_batch_, q4_kv_quant_name(kv_quant_), max_seq_,
                      (double)(l0_.vmem_max_chunks() * l0_.vmem_chunk_bytes()) / (1024.0 * 1024.0 * 1024.0),
                      (double)l0_.alloc_device_bytes_ / (1024.0 * 1024.0 * 1024.0));
     } else {
@@ -2132,7 +2143,7 @@ void Qwen4Engine::alloc_scratch_and_kv() {
             if (lw.is_linear) continue;
             lw.k_cache        = l0_.alloc_device(kv_per_qsa_local, 64);
             lw.v_cache        = l0_.alloc_device(kv_per_qsa_local, 64);
-            if (kv_int8_) {
+            if (kv_scaled()) {
                 lw.k_scale    = l0_.alloc_device(kv_scale_local, 64);
                 lw.v_scale    = l0_.alloc_device(kv_scale_local, 64);
             }
@@ -2141,14 +2152,14 @@ void Qwen4Engine::alloc_scratch_and_kv() {
         if (cfg_.has_mtp && tp_rank_ == 0) {
             mtp_layer_.k_cache        = l0_.alloc_device(kv_per_qsa_full, 64);
             mtp_layer_.v_cache        = l0_.alloc_device(kv_per_qsa_full, 64);
-            if (kv_int8_) {
+            if (kv_scaled()) {
                 mtp_layer_.k_scale    = l0_.alloc_device(kv_scale_full, 64);
                 mtp_layer_.v_scale    = l0_.alloc_device(kv_scale_full, 64);
             }
             mtp_layer_.idx_k_pool     = l0_.alloc_device(kpool_bytes, 64);
         }
         std::fprintf(stderr, "[Qwen4] Total VRAM allocated (weights + KV@%d + M=%d arena, kv=%s): %.2f GiB\n",
-                     max_seq_, max_batch_, kv_int8_ ? "int8" : "bf16",
+                     max_seq_, max_batch_, q4_kv_quant_name(kv_quant_),
                      (double)l0_.alloc_device_bytes_ / (1024.0 * 1024.0 * 1024.0));
     }
 }
@@ -2207,11 +2218,11 @@ struct RankSnapshotSizes {
           idx_ring(64ULL * engine.cfg_.indexer_head_dim * 2),
           state((size_t)engine.gdn_hv_local_ * engine.cfg_.gdn_k_head_dim * engine.cfg_.gdn_v_head_dim * 4),
           conv(16ULL * (2 * engine.gdn_hk_local_ * engine.cfg_.gdn_k_head_dim + engine.gdn_hv_local_ * engine.cfg_.gdn_v_head_dim) * 2),
-          kv((size_t)len * engine.qsa_hkv_local_ * engine.cfg_.head_dim * (engine.kv_int8_ ? 1 : 2)),
-          kv_scale(engine.kv_int8_ ? (size_t)len * engine.qsa_hkv_local_ * sizeof(float) : 0),
+          kv((size_t)len * engine.qsa_hkv_local_ * engine.kv_row().data),
+          kv_scale((size_t)len * engine.qsa_hkv_local_ * engine.kv_row().scale),
           idx_pool(((size_t)len + engine.cfg_.indexer_compress_ratio - 1) / engine.cfg_.indexer_compress_ratio * engine.cfg_.indexer_head_dim * 2),
-          mtp_kv((size_t)len * engine.cfg_.num_kv_heads * engine.cfg_.head_dim * (engine.kv_int8_ ? 1 : 2)),
-          mtp_kv_scale(engine.kv_int8_ ? (size_t)len * engine.cfg_.num_kv_heads * sizeof(float) : 0),
+          mtp_kv((size_t)len * engine.cfg_.num_kv_heads * engine.kv_row().data),
+          mtp_kv_scale((size_t)len * engine.cfg_.num_kv_heads * engine.kv_row().scale),
           has_mtp(include_mtp && engine.cfg_.has_mtp && engine.tp_rank_ == 0) {}
 };
 
@@ -2258,12 +2269,11 @@ Q4RankSnapshot Qwen4Engine::capture_rank_snapshot(int len, bool include_mtp) {
     snap.idx_raw_k_ring.resize(n_layers);
     snap.idx_k_pool.resize(n_layers);
 
-    const size_t kv_elem = kv_int8_ ? 1 : 2;
-    const size_t blk_kv      = (size_t)Q4CowBuf::kBlockTokens * qsa_hkv_local_ * cfg_.head_dim * kv_elem;
-    const size_t blk_sc      = (size_t)Q4CowBuf::kBlockTokens * qsa_hkv_local_ * sizeof(float);
+    const size_t blk_kv      = (size_t)Q4CowBuf::kBlockTokens * qsa_hkv_local_ * kv_row().data;
+    const size_t blk_sc      = (size_t)Q4CowBuf::kBlockTokens * qsa_hkv_local_ * kv_row().scale;
     const size_t blk_pool    = (size_t)(Q4CowBuf::kBlockTokens / cfg_.indexer_compress_ratio) * cfg_.indexer_head_dim * 2;
-    const size_t blk_mtp_kv  = (size_t)Q4CowBuf::kBlockTokens * cfg_.num_kv_heads * cfg_.head_dim * kv_elem;
-    const size_t blk_mtp_sc  = (size_t)Q4CowBuf::kBlockTokens * cfg_.num_kv_heads * sizeof(float);
+    const size_t blk_mtp_kv  = (size_t)Q4CowBuf::kBlockTokens * cfg_.num_kv_heads * kv_row().data;
+    const size_t blk_mtp_sc  = (size_t)Q4CowBuf::kBlockTokens * cfg_.num_kv_heads * kv_row().scale;
 
     auto d2h_cow = [&](Q4CowBuf& dst, const void* src_dev, size_t nbytes, size_t blk_bytes) {
         dst.blocks.clear();
@@ -2295,7 +2305,7 @@ Q4RankSnapshot Qwen4Engine::capture_rank_snapshot(int len, bool include_mtp) {
         } else {
             d2h_cow(snap.k_cache[l], lw.k_cache, sizes.kv, blk_kv);
             d2h_cow(snap.v_cache[l], lw.v_cache, sizes.kv, blk_kv);
-            if (kv_int8_) {
+            if (kv_scaled()) {
                 d2h_cow(snap.k_scale[l], lw.k_scale, sizes.kv_scale, blk_sc);
                 d2h_cow(snap.v_scale[l], lw.v_scale, sizes.kv_scale, blk_sc);
             }
@@ -2307,7 +2317,7 @@ Q4RankSnapshot Qwen4Engine::capture_rank_snapshot(int len, bool include_mtp) {
     if (snap.has_mtp) {
         d2h_cow(snap.mtp_k_cache, mtp_layer_.k_cache, sizes.mtp_kv, blk_mtp_kv);
         d2h_cow(snap.mtp_v_cache, mtp_layer_.v_cache, sizes.mtp_kv, blk_mtp_kv);
-        if (kv_int8_) {
+        if (kv_scaled()) {
             d2h_cow(snap.mtp_k_scale, mtp_layer_.k_scale, sizes.mtp_kv_scale, blk_mtp_sc);
             d2h_cow(snap.mtp_v_scale, mtp_layer_.v_scale, sizes.mtp_kv_scale, blk_mtp_sc);
         }
@@ -2359,7 +2369,7 @@ void Qwen4Engine::restore_rank_snapshot(const Q4RankSnapshot& snap, const std::v
         } else {
             upload_cow(lw.k_cache, snap.k_cache[l]);
             upload_cow(lw.v_cache, snap.v_cache[l]);
-            if (kv_int8_) {
+            if (kv_scaled()) {
                 upload_cow(lw.k_scale, snap.k_scale[l]);
                 upload_cow(lw.v_scale, snap.v_scale[l]);
             }
@@ -2371,7 +2381,7 @@ void Qwen4Engine::restore_rank_snapshot(const Q4RankSnapshot& snap, const std::v
         if (snap.has_mtp) {
             upload_cow(mtp_layer_.k_cache, snap.mtp_k_cache);
             upload_cow(mtp_layer_.v_cache, snap.mtp_v_cache);
-            if (kv_int8_) {
+            if (kv_scaled()) {
                 upload_cow(mtp_layer_.k_scale, snap.mtp_k_scale);
                 upload_cow(mtp_layer_.v_scale, snap.mtp_v_scale);
             }
@@ -2446,7 +2456,7 @@ bool Qwen4Engine::begin_async_rank_snapshot(int len, bool include_mtp) {
         } else {
             mutable_bytes += sizes.idx_ring + partial_pool_bytes;
             max_mutable_bytes += sizes.idx_ring + pool_row_bytes;
-            append_bytes += sizes.kv * 2 + (kv_int8_ ? sizes.kv_scale * 2 : 0) + complete_pool_bytes;
+            append_bytes += (sizes.kv + sizes.kv_scale) * 2 + complete_pool_bytes;
         }
     }
     if (has_ple) {
@@ -2458,7 +2468,7 @@ bool Qwen4Engine::begin_async_rank_snapshot(int len, bool include_mtp) {
     }
     if (sizes.has_mtp) {
         mutable_bytes += sizes.idx_ring + partial_pool_bytes;
-        append_bytes += sizes.mtp_kv * 2 + (kv_int8_ ? sizes.mtp_kv_scale * 2 : 0) + complete_pool_bytes;
+        append_bytes += (sizes.mtp_kv + sizes.mtp_kv_scale) * 2 + complete_pool_bytes;
     }
     const size_t total_bytes = mutable_bytes + append_bytes;
 
@@ -2540,7 +2550,7 @@ bool Qwen4Engine::begin_async_rank_snapshot(int len, bool include_mtp) {
         if (!lw.is_linear) {
             l0_.d2h_bcs(h_snap_pinned_ + hoff, lw.k_cache, sizes.kv, nullptr); hoff += sizes.kv;
             l0_.d2h_bcs(h_snap_pinned_ + hoff, lw.v_cache, sizes.kv, nullptr); hoff += sizes.kv;
-            if (kv_int8_) {
+            if (kv_scaled()) {
                 l0_.d2h_bcs(h_snap_pinned_ + hoff, lw.k_scale, sizes.kv_scale, nullptr); hoff += sizes.kv_scale;
                 l0_.d2h_bcs(h_snap_pinned_ + hoff, lw.v_scale, sizes.kv_scale, nullptr); hoff += sizes.kv_scale;
             }
@@ -2552,7 +2562,7 @@ bool Qwen4Engine::begin_async_rank_snapshot(int len, bool include_mtp) {
     if (sizes.has_mtp) {
         l0_.d2h_bcs(h_snap_pinned_ + hoff, mtp_layer_.k_cache, sizes.mtp_kv, nullptr); hoff += sizes.mtp_kv;
         l0_.d2h_bcs(h_snap_pinned_ + hoff, mtp_layer_.v_cache, sizes.mtp_kv, nullptr); hoff += sizes.mtp_kv;
-        if (kv_int8_) {
+        if (kv_scaled()) {
             l0_.d2h_bcs(h_snap_pinned_ + hoff, mtp_layer_.k_scale, sizes.mtp_kv_scale, nullptr); hoff += sizes.mtp_kv_scale;
             l0_.d2h_bcs(h_snap_pinned_ + hoff, mtp_layer_.v_scale, sizes.mtp_kv_scale, nullptr); hoff += sizes.mtp_kv_scale;
         }
@@ -2593,7 +2603,7 @@ Q4RankSnapshot Qwen4Engine::finish_async_rank_snapshot() {
     snap.conv_ring.resize(n_layers);
     snap.k_cache.resize(n_layers);
     snap.v_cache.resize(n_layers);
-    if (kv_int8_) {
+    if (kv_scaled()) {
         snap.k_scale.resize(n_layers);
         snap.v_scale.resize(n_layers);
     }
@@ -2629,12 +2639,11 @@ Q4RankSnapshot Qwen4Engine::finish_async_rank_snapshot() {
         if (partial_pool_bytes > 0) copy_out(mtp_partial_tail, partial_pool_bytes);
     }
 
-    const size_t kv_elem = kv_int8_ ? 1 : 2;
-    const size_t blk_kv      = (size_t)Q4CowBuf::kBlockTokens * qsa_hkv_local_ * cfg_.head_dim * kv_elem;
-    const size_t blk_sc      = (size_t)Q4CowBuf::kBlockTokens * qsa_hkv_local_ * sizeof(float);
+    const size_t blk_kv      = (size_t)Q4CowBuf::kBlockTokens * qsa_hkv_local_ * kv_row().data;
+    const size_t blk_sc      = (size_t)Q4CowBuf::kBlockTokens * qsa_hkv_local_ * kv_row().scale;
     const size_t blk_pool    = (size_t)(Q4CowBuf::kBlockTokens / cfg_.indexer_compress_ratio) * cfg_.indexer_head_dim * 2;
-    const size_t blk_mtp_kv  = (size_t)Q4CowBuf::kBlockTokens * cfg_.num_kv_heads * cfg_.head_dim * kv_elem;
-    const size_t blk_mtp_sc  = (size_t)Q4CowBuf::kBlockTokens * cfg_.num_kv_heads * sizeof(float);
+    const size_t blk_mtp_kv  = (size_t)Q4CowBuf::kBlockTokens * cfg_.num_kv_heads * kv_row().data;
+    const size_t blk_mtp_sc  = (size_t)Q4CowBuf::kBlockTokens * cfg_.num_kv_heads * kv_row().scale;
 
     auto copy_cow = [&](Q4CowBuf& dst, size_t n, size_t blk_bytes) {
         dst.assign_flat(h_snap_pinned_ + hoff, n, blk_bytes);
@@ -2660,7 +2669,7 @@ Q4RankSnapshot Qwen4Engine::finish_async_rank_snapshot() {
         if (!lw.is_linear) {
             copy_cow(snap.k_cache[l], sizes.kv, blk_kv);
             copy_cow(snap.v_cache[l], sizes.kv, blk_kv);
-            if (kv_int8_) {
+            if (kv_scaled()) {
                 copy_cow(snap.k_scale[l], sizes.kv_scale, blk_sc);
                 copy_cow(snap.v_scale[l], sizes.kv_scale, blk_sc);
             }
@@ -2670,7 +2679,7 @@ Q4RankSnapshot Qwen4Engine::finish_async_rank_snapshot() {
     if (sizes.has_mtp) {
         copy_cow(snap.mtp_k_cache, sizes.mtp_kv, blk_mtp_kv);
         copy_cow(snap.mtp_v_cache, sizes.mtp_kv, blk_mtp_kv);
-        if (kv_int8_) {
+        if (kv_scaled()) {
             copy_cow(snap.mtp_k_scale, sizes.mtp_kv_scale, blk_mtp_sc);
             copy_cow(snap.mtp_v_scale, sizes.mtp_kv_scale, blk_mtp_sc);
         }
@@ -3267,7 +3276,11 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
     // 1. QKV+Gate projection + (1+w) QK-norm + partial RoPE + KV store
     launch_linear(lw.qkv_gate_proj, x, d_qkv_gate_, M, x_prerot);
     if (mrope_step_active_) {
-        if (kv_int8_) {
+        if (kv_quant_ == Q4KvQuant::Int4) {
+            l0_.launch(k_qkv_gate_mrope_i4_, (uint32_t)(Hq + Hkv), (uint32_t)M, 1, 128, 1, 1,
+                       d_qkv_gate_, d_positions_, d_mrope_pos_, d_inv_freq_, lw.q_norm, lw.k_norm,
+                       d_q_, d_gate_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, Hq, Hkv, cfg_.rms_norm_eps);
+        } else if (kv_quant_ == Q4KvQuant::Int8) {
             l0_.launch(k_qkv_gate_mrope_i8_, (uint32_t)(Hq + Hkv), (uint32_t)M, 1, 128, 1, 1,
                        d_qkv_gate_, d_positions_, d_mrope_pos_, d_inv_freq_, lw.q_norm, lw.k_norm,
                        d_q_, d_gate_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, Hq, Hkv, cfg_.rms_norm_eps);
@@ -3277,7 +3290,11 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
                        d_q_, d_gate_, lw.k_cache, lw.v_cache, Hq, Hkv, cfg_.rms_norm_eps);
         }
     } else {
-        if (kv_int8_) {
+        if (kv_quant_ == Q4KvQuant::Int4) {
+            l0_.launch(k_qkv_gate_rope_i4_, (uint32_t)(Hq + Hkv), (uint32_t)M, 1, 128, 1, 1,
+                       d_qkv_gate_, d_positions_, d_inv_freq_, lw.q_norm, lw.k_norm,
+                       d_q_, d_gate_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, Hq, Hkv, cfg_.rms_norm_eps);
+        } else if (kv_quant_ == Q4KvQuant::Int8) {
             l0_.launch(k_qkv_gate_rope_i8_, (uint32_t)(Hq + Hkv), (uint32_t)M, 1, 128, 1, 1,
                        d_qkv_gate_, d_positions_, d_inv_freq_, lw.q_norm, lw.k_norm,
                        d_q_, d_gate_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, Hq, Hkv, cfg_.rms_norm_eps);
@@ -3321,7 +3338,12 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
     if (m_dense > 0) {
         const uint32_t dense_tiles = (uint32_t)((m_dense + 7) / 8);
         for (int hb = 0; hb < gqa; hb += 8) {
-            if (kv_int8_) {
+            if (kv_quant_ == Q4KvQuant::Int4) {
+                l0_.launch(k_qsa_xmx_pre_v2_i4_, dense_tiles, (uint32_t)Hkv, 1, 256, 1, 1,
+                           d_q_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale,
+                           d_qsa_union_g_, d_qsa_union_mask_, d_qsa_union_cnt_,
+                           d_positions_, d_attn_out_, m_dense, Hq, Hkv, scale, 0, hb);
+            } else if (kv_quant_ == Q4KvQuant::Int8) {
                 l0_.launch(k_qsa_xmx_pre_v2_i8_, dense_tiles, (uint32_t)Hkv, 1, 256, 1, 1,
                            d_q_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale,
                            d_qsa_union_g_, d_qsa_union_mask_, d_qsa_union_cnt_,
@@ -3337,7 +3359,12 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
         if (M > max_decode_batch_) {
             int sp0 = 0;
             for (int hb = 0; hb < gqa; hb += 8) {
-                if (kv_int8_) {
+                if (kv_quant_ == Q4KvQuant::Int4) {
+                    l0_.launch(k_qsa_xmx_pre_v2_i4_, (uint32_t)((M + 7) / 8), (uint32_t)Hkv, 1, 256, 1, 1,
+                               d_q_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale,
+                               d_qsa_union_g_, d_qsa_union_mask_, d_qsa_union_cnt_,
+                               d_positions_, d_attn_out_, M, Hq, Hkv, scale, sp0, hb);
+                } else if (kv_quant_ == Q4KvQuant::Int8) {
                     l0_.launch(k_qsa_xmx_pre_v2_i8_, (uint32_t)((M + 7) / 8), (uint32_t)Hkv, 1, 256, 1, 1,
                                d_q_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale,
                                d_qsa_union_g_, d_qsa_union_mask_, d_qsa_union_cnt_,
@@ -3349,7 +3376,13 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
                 }
             }
         } else {
-            if (kv_int8_) {
+            if (kv_quant_ == Q4KvQuant::Int4) {
+                l0_.launch(k_attn_dec_s1_i4_, (uint32_t)num_splits, (uint32_t)Hkv, (uint32_t)M,
+                           (uint32_t)(gqa * 16), 1, 1,
+                           d_q_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, d_positions_,
+                           d_mid_o_, d_mid_ml_, d_attn_out_,
+                           Hq, Hkv, D, num_splits, 0, 0, scale);
+            } else if (kv_quant_ == Q4KvQuant::Int8) {
                 l0_.launch(k_attn_dec_s1_i8_, (uint32_t)num_splits, (uint32_t)Hkv, (uint32_t)M,
                            (uint32_t)(gqa * 16), 1, 1,
                            d_q_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, d_positions_,
@@ -3406,7 +3439,12 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
                        idx_sel_sparse, positions_sparse, d_qsa_union_g_, d_qsa_union_mask_, d_qsa_union_cnt_, sparse_m);
             int sp1 = 1;
             for (int hb = 0; hb < gqa; hb += 8) {
-                if (kv_int8_) {
+                if (kv_quant_ == Q4KvQuant::Int4) {
+                    l0_.launch(k_qsa_xmx_pre_v2_i4_, n_tiles, (uint32_t)Hkv, 1, 256, 1, 1,
+                               q_sparse, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale,
+                               d_qsa_union_g_, d_qsa_union_mask_, d_qsa_union_cnt_,
+                               positions_sparse, attn_sparse, sparse_m, Hq, Hkv, scale, sp1, hb);
+                } else if (kv_quant_ == Q4KvQuant::Int8) {
                     l0_.launch(k_qsa_xmx_pre_v2_i8_, n_tiles, (uint32_t)Hkv, 1, 256, 1, 1,
                                q_sparse, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale,
                                d_qsa_union_g_, d_qsa_union_mask_, d_qsa_union_cnt_,
@@ -3420,7 +3458,11 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
         } else {
             int sp_splits = std::min(num_splits, 64);
             for (int hb = 0; hb < gqa; hb += 8) {
-                if (kv_int8_) {
+                if (kv_quant_ == Q4KvQuant::Int4) {
+                    l0_.launch(k_qsa_sparse_s1_i4_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)M, 128, 1, 1,
+                               d_q_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, d_idx_sel_, d_positions_,
+                               d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale, hb);
+                } else if (kv_quant_ == Q4KvQuant::Int8) {
                     l0_.launch(k_qsa_sparse_s1_i8_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)M, 128, 1, 1,
                                d_q_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, d_idx_sel_, d_positions_,
                                d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale, hb);
@@ -5472,9 +5514,8 @@ void Qwen4Engine::attach_loop_adapter(const std::string& kernel_dir, const std::
                        std::string(std::getenv("XE_LOOP_ZERO_GATES")) == "1");
     Q4LoopHostBundle host = load_qwen4_loop_bundle_host(loop_dir, loop_depth, zero_gates);
 
-    const size_t kv_elem = kv_int8_ ? 1 : 2;
-    const size_t kv_per_qsa_local = (size_t)max_seq_ * qsa_hkv_local_ * cfg_.head_dim * kv_elem;
-    const size_t kv_scale_local   = (size_t)max_seq_ * qsa_hkv_local_ * sizeof(float);
+    const size_t kv_per_qsa_local = (size_t)max_seq_ * qsa_hkv_local_ * kv_row().data;
+    const size_t kv_scale_local   = (size_t)max_seq_ * qsa_hkv_local_ * kv_row().scale;
     const size_t kpool_bytes      = (size_t)((max_seq_ + cfg_.indexer_compress_ratio - 1) / cfg_.indexer_compress_ratio) * cfg_.indexer_head_dim * 2;
     const size_t gdn_c_qkv        = (size_t)(2 * gdn_hk_local_ * cfg_.gdn_k_head_dim + gdn_hv_local_ * cfg_.gdn_v_head_dim);
     const size_t M_scratch        = (size_t)max_batch_;
@@ -5494,7 +5535,7 @@ void Qwen4Engine::attach_loop_adapter(const std::string& kernel_dir, const std::
     const size_t gdn_state_bytes = (size_t)gdn_hv_local_ * cfg_.gdn_k_head_dim * cfg_.gdn_v_head_dim * 4 + 16ULL * gdn_c_qkv * 2 +
                                    (size_t)max_decode_batch_ * gdn_c_qkv * 2 +
                                    (size_t)max_decode_batch_ * (2 * gdn_hv_local_) * 2;
-    const size_t qsa_state_bytes = 2ULL * kv_per_qsa_local + (kv_int8_ ? 2ULL * kv_scale_local : 0) + 64ULL * cfg_.indexer_head_dim * 2 + kpool_bytes;
+    const size_t qsa_state_bytes = 2ULL * (kv_per_qsa_local + kv_scale_local) + 64ULL * cfg_.indexer_head_dim * 2 + kpool_bytes;
     const size_t extra_state_bytes = (size_t)(loop_depth - 1) * (12ULL * gdn_state_bytes + 4ULL * qsa_state_bytes);
     const size_t scratch_bytes = M_scratch * (8192ULL * 2 * 2 + 16384ULL * 4 + 128ULL * 4 + 8192ULL * 4 + 2ULL * 4 * 4);
     const size_t loop_vram_need = weight_bytes + extra_state_bytes + scratch_bytes;
@@ -5557,7 +5598,7 @@ void Qwen4Engine::attach_loop_adapter(const std::string& kernel_dir, const std::
             } else {
                 lw.k_cache        = l0_.alloc_device(kv_per_qsa_local, 64);
                 lw.v_cache        = l0_.alloc_device(kv_per_qsa_local, 64);
-                if (kv_int8_) {
+                if (kv_scaled()) {
                     lw.k_scale    = l0_.alloc_device(kv_scale_local, 64);
                     lw.v_scale    = l0_.alloc_device(kv_scale_local, 64);
                 }
@@ -6634,7 +6675,7 @@ Qwen4TPGroup::Qwen4TPGroup(const std::vector<int>& device_indices,
                            const std::string& ngram_path,
                            int max_seq,
                            int max_batch,
-                           bool kv_int8,
+                           Q4KvQuant kv_quant,
                            bool kv_unified,
                            size_t kv_pool_bytes)
     : tp_size_((int)device_indices.size()), max_seq_(max_seq) {
@@ -6671,7 +6712,7 @@ Qwen4TPGroup::Qwen4TPGroup(const std::vector<int>& device_indices,
             try {
                 ranks_[r] = std::make_unique<Qwen4Engine>(
                     *l0s_[r], kernel_dir, model_dir, ngram_path, max_seq, max_batch, r, tp_size_, &shared_st,
-                    xe2::MoeCacheOptions{}, kv_int8, 0, -1, kv_unified, kv_pool_bytes);
+                    xe2::MoeCacheOptions{}, kv_quant, 0, -1, kv_unified, kv_pool_bytes);
             } catch (...) {
                 std::lock_guard<std::mutex> lk(err_mu);
                 if (!load_err) load_err = std::current_exception();
@@ -7045,11 +7086,11 @@ void Qwen4Engine::init_slot_pool(int max_slots) {
     if ((int)slots_.size() >= max_slots) return;
 
     int L = total_state_layers();
-    size_t kv_elem = kv_int8_ ? 1 : 2;
-    size_t kv_per_qsa_local = (size_t)max_seq_ * qsa_hkv_local_ * cfg_.head_dim * kv_elem;
-    size_t kv_per_qsa_full  = (size_t)max_seq_ * cfg_.num_kv_heads * cfg_.head_dim * kv_elem;
-    size_t kv_scale_local   = (size_t)max_seq_ * qsa_hkv_local_ * sizeof(float);
-    size_t kv_scale_full    = (size_t)max_seq_ * cfg_.num_kv_heads * sizeof(float);
+    const Q4KvRow row = kv_row();
+    size_t kv_per_qsa_local = (size_t)max_seq_ * qsa_hkv_local_ * row.data;
+    size_t kv_per_qsa_full  = (size_t)max_seq_ * cfg_.num_kv_heads * row.data;
+    size_t kv_scale_local   = (size_t)max_seq_ * qsa_hkv_local_ * row.scale;
+    size_t kv_scale_full    = (size_t)max_seq_ * cfg_.num_kv_heads * row.scale;
     size_t kpool_bytes = (size_t)((max_seq_ + cfg_.indexer_compress_ratio - 1) / cfg_.indexer_compress_ratio) * cfg_.indexer_head_dim * 2;
     size_t gdn_c_qkv   = (size_t)(2 * gdn_hk_local_ * cfg_.gdn_k_head_dim + gdn_hv_local_ * cfg_.gdn_v_head_dim);
 
@@ -7151,7 +7192,7 @@ void Qwen4Engine::init_slot_pool(int max_slots) {
                 if (kv_unified_) {
                     st.vm_k_cache[l]    = l0_.vmem_reserve(kv_per_qsa_local, &st.k_cache[l]);
                     st.vm_v_cache[l]    = l0_.vmem_reserve(kv_per_qsa_local, &st.v_cache[l]);
-                    if (kv_int8_) {
+                    if (kv_scaled()) {
                         st.vm_k_scale[l] = l0_.vmem_reserve(kv_scale_local, &st.k_scale[l]);
                         st.vm_v_scale[l] = l0_.vmem_reserve(kv_scale_local, &st.v_scale[l]);
                     }
@@ -7159,7 +7200,7 @@ void Qwen4Engine::init_slot_pool(int max_slots) {
                 } else {
                     st.k_cache[l]        = l0_.alloc_device(kv_per_qsa_local, 64);
                     st.v_cache[l]        = l0_.alloc_device(kv_per_qsa_local, 64);
-                    if (kv_int8_) {
+                    if (kv_scaled()) {
                         st.k_scale[l]    = l0_.alloc_device(kv_scale_local, 64);
                         st.v_scale[l]    = l0_.alloc_device(kv_scale_local, 64);
                     }
@@ -7173,7 +7214,7 @@ void Qwen4Engine::init_slot_pool(int max_slots) {
             if (kv_unified_) {
                 st.vm_mtp_k_cache    = l0_.vmem_reserve(kv_per_qsa_full, &st.mtp_k_cache);
                 st.vm_mtp_v_cache    = l0_.vmem_reserve(kv_per_qsa_full, &st.mtp_v_cache);
-                if (kv_int8_) {
+                if (kv_scaled()) {
                     st.vm_mtp_k_scale = l0_.vmem_reserve(kv_scale_full, &st.mtp_k_scale);
                     st.vm_mtp_v_scale = l0_.vmem_reserve(kv_scale_full, &st.mtp_v_scale);
                 }
@@ -7181,7 +7222,7 @@ void Qwen4Engine::init_slot_pool(int max_slots) {
             } else {
                 st.mtp_k_cache        = l0_.alloc_device(kv_per_qsa_full, 64);
                 st.mtp_v_cache        = l0_.alloc_device(kv_per_qsa_full, 64);
-                if (kv_int8_) {
+                if (kv_scaled()) {
                     st.mtp_k_scale    = l0_.alloc_device(kv_scale_full, 64);
                     st.mtp_v_scale    = l0_.alloc_device(kv_scale_full, 64);
                 }
@@ -7202,13 +7243,13 @@ void Qwen4Engine::init_slot_pool(int max_slots) {
             if (slots_[0].vm_k_cache[l] >= 0) {
                 per_slot_max_chunks += 2 * ((kv_per_qsa_local + chunk - 1) / chunk);
                 per_slot_max_chunks += (kpool_bytes + chunk - 1) / chunk;
-                if (kv_int8_) per_slot_max_chunks += 2 * ((kv_scale_local + chunk - 1) / chunk);
+                if (kv_scaled()) per_slot_max_chunks += 2 * ((kv_scale_local + chunk - 1) / chunk);
             }
         }
         if (slots_[0].vm_mtp_k_cache >= 0) {
             per_slot_max_chunks += 2 * ((kv_per_qsa_full + chunk - 1) / chunk);
             per_slot_max_chunks += (kpool_bytes + chunk - 1) / chunk;
-            if (kv_int8_) per_slot_max_chunks += 2 * ((kv_scale_full + chunk - 1) / chunk);
+            if (kv_scaled()) per_slot_max_chunks += 2 * ((kv_scale_full + chunk - 1) / chunk);
         }
         const size_t all_slots_chunks = per_slot_max_chunks * (size_t)max_slots;
         size_t clamped_chunks = std::max(l0_.vmem_phys_.size(), std::min(target_pool / chunk, all_slots_chunks));
@@ -7220,7 +7261,7 @@ void Qwen4Engine::init_slot_pool(int max_slots) {
                 max_slots, max_seq_, tp_rank_, tp_size_,
                 (double)(l0_.vmem_max_chunks_ * chunk) / (1024.0 * 1024.0 * 1024.0),
                 l0_.vmem_max_chunks_, chunk >> 20, kv_pool_capacity_tokens() / 1024,
-                kv_int8_ ? "int8" : "bf16",
+                q4_kv_quant_name(kv_quant_),
                 (double)l0_.alloc_device_bytes_ / (1024.0 * 1024.0 * 1024.0));
         }
         return;
@@ -7298,12 +7339,12 @@ void Qwen4Engine::ensure_slot_kv_capacity(int slot_id, int needed_tokens) {
     auto& st = slots_[slot_id];
     if (req_tok <= st.mapped_kv_tokens) return; // O(1) hot path!
 
-    const size_t kv_elem = kv_int8_ ? 1 : 2;
-    const size_t kv_bytes      = (size_t)req_tok * qsa_hkv_local_ * cfg_.head_dim * kv_elem;
-    const size_t scale_bytes   = (size_t)req_tok * qsa_hkv_local_ * sizeof(float);
+    const Q4KvRow row = kv_row();
+    const size_t kv_bytes      = (size_t)req_tok * qsa_hkv_local_ * row.data;
+    const size_t scale_bytes   = (size_t)req_tok * qsa_hkv_local_ * row.scale;
     const size_t pool_bytes    = (size_t)((req_tok + cfg_.indexer_compress_ratio - 1) / cfg_.indexer_compress_ratio) * cfg_.indexer_head_dim * 2;
-    const size_t mtp_kv_bytes  = (size_t)req_tok * cfg_.num_kv_heads * cfg_.head_dim * kv_elem;
-    const size_t mtp_sc_bytes  = (size_t)req_tok * cfg_.num_kv_heads * sizeof(float);
+    const size_t mtp_kv_bytes  = (size_t)req_tok * cfg_.num_kv_heads * row.data;
+    const size_t mtp_sc_bytes  = (size_t)req_tok * cfg_.num_kv_heads * row.scale;
 
     auto calc_needed = [&]() -> size_t {
         size_t need = 0;
@@ -7312,7 +7353,7 @@ void Qwen4Engine::ensure_slot_kv_capacity(int slot_id, int needed_tokens) {
             need += l0_.vmem_needed_chunks(st.vm_k_cache[l], kv_bytes);
             need += l0_.vmem_needed_chunks(st.vm_v_cache[l], kv_bytes);
             need += l0_.vmem_needed_chunks(st.vm_idx_k_pool[l], pool_bytes);
-            if (kv_int8_) {
+            if (kv_scaled()) {
                 need += l0_.vmem_needed_chunks(st.vm_k_scale[l], scale_bytes);
                 need += l0_.vmem_needed_chunks(st.vm_v_scale[l], scale_bytes);
             }
@@ -7321,7 +7362,7 @@ void Qwen4Engine::ensure_slot_kv_capacity(int slot_id, int needed_tokens) {
             need += l0_.vmem_needed_chunks(st.vm_mtp_k_cache, mtp_kv_bytes);
             need += l0_.vmem_needed_chunks(st.vm_mtp_v_cache, mtp_kv_bytes);
             need += l0_.vmem_needed_chunks(st.vm_mtp_idx_k_pool, pool_bytes);
-            if (kv_int8_) {
+            if (kv_scaled()) {
                 need += l0_.vmem_needed_chunks(st.vm_mtp_k_scale, mtp_sc_bytes);
                 need += l0_.vmem_needed_chunks(st.vm_mtp_v_scale, mtp_sc_bytes);
             }
@@ -7334,7 +7375,7 @@ void Qwen4Engine::ensure_slot_kv_capacity(int slot_id, int needed_tokens) {
         if (!kv_evict_idle_cb_ || !kv_evict_idle_cb_()) {
             throw std::runtime_error(
                 "Unified KV pool exhausted (active slots exceed physical KV VRAM budget; "
-                "use --kv-quant int8, reduce --max-concurrent, or increase --kv-pool-mb)");
+                "use --kv-quant int8 or int4, reduce --max-concurrent, or increase --kv-pool-mb)");
         }
     }
 
@@ -7348,7 +7389,7 @@ void Qwen4Engine::ensure_slot_kv_capacity(int slot_id, int needed_tokens) {
         map_or_throw(st.vm_k_cache[l], kv_bytes);
         map_or_throw(st.vm_v_cache[l], kv_bytes);
         map_or_throw(st.vm_idx_k_pool[l], pool_bytes);
-        if (kv_int8_) {
+        if (kv_scaled()) {
             map_or_throw(st.vm_k_scale[l], scale_bytes);
             map_or_throw(st.vm_v_scale[l], scale_bytes);
         }
@@ -7357,16 +7398,16 @@ void Qwen4Engine::ensure_slot_kv_capacity(int slot_id, int needed_tokens) {
         map_or_throw(st.vm_mtp_k_cache, mtp_kv_bytes);
         map_or_throw(st.vm_mtp_v_cache, mtp_kv_bytes);
         map_or_throw(st.vm_mtp_idx_k_pool, pool_bytes);
-        if (kv_int8_) {
+        if (kv_scaled()) {
             map_or_throw(st.vm_mtp_k_scale, mtp_sc_bytes);
             map_or_throw(st.vm_mtp_v_scale, mtp_sc_bytes);
         }
     }
 
-    // Compute exact covered token ceiling from the mapped chunk granularity (2 MiB -> 2,048 BF16 / 4,096 INT8 tokens)
+    // Compute exact covered token ceiling from the mapped chunk granularity (2 MiB -> 2,048 BF16 / 4,096 INT8 / 8,192 INT4 tokens at Hkv=2)
     const size_t chunk = l0_.vmem_chunk_bytes();
-    const size_t kv_tok_stride = (size_t)qsa_hkv_local_ * cfg_.head_dim * kv_elem;
-    const size_t mtp_tok_stride = (size_t)cfg_.num_kv_heads * cfg_.head_dim * kv_elem;
+    const size_t kv_tok_stride = (size_t)qsa_hkv_local_ * row.data;
+    const size_t mtp_tok_stride = (size_t)cfg_.num_kv_heads * row.data;
     size_t covered = (size_t)max_seq_;
     for (size_t l = 0; l < st.vm_k_cache.size(); ++l) {
         if (st.vm_k_cache[l] >= 0) {
@@ -7596,7 +7637,11 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
                 const uint32_t pool_groups = (uint32_t)((n + 3) / 4);
                 if (mrope_step_active_) {
                     void* mr_m = static_cast<int*>(d_mrope_pos_) + (size_t)m * 3u;
-                    if (kv_int8_) {
+                    if (kv_quant_ == Q4KvQuant::Int4) {
+                        l0_.launch(k_qkv_gate_mrope_i4_, (uint32_t)(Hq + Hkv), (uint32_t)n, 1, 128, 1, 1,
+                                   qkvg_m, pos_m, mr_m, d_inv_freq_, lw.q_norm, lw.k_norm,
+                                   q_m, g_m, sl.k_cache[state_l], sl.v_cache[state_l], sl.k_scale[state_l], sl.v_scale[state_l], Hq, Hkv, cfg_.rms_norm_eps);
+                    } else if (kv_quant_ == Q4KvQuant::Int8) {
                         l0_.launch(k_qkv_gate_mrope_i8_, (uint32_t)(Hq + Hkv), (uint32_t)n, 1, 128, 1, 1,
                                    qkvg_m, pos_m, mr_m, d_inv_freq_, lw.q_norm, lw.k_norm,
                                    q_m, g_m, sl.k_cache[state_l], sl.v_cache[state_l], sl.k_scale[state_l], sl.v_scale[state_l], Hq, Hkv, cfg_.rms_norm_eps);
@@ -7613,7 +7658,11 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
                                iqk_m, pos_m, d_inv_freq_, lw.idx_q_ln, iq_m, sl.idx_raw_k_ring[state_l],
                                n, cfg_.rms_norm_eps, mr_m);
                 } else {
-                    if (kv_int8_) {
+                    if (kv_quant_ == Q4KvQuant::Int4) {
+                        l0_.launch(k_qkv_gate_rope_i4_, (uint32_t)(Hq + Hkv), (uint32_t)n, 1, 128, 1, 1,
+                                   qkvg_m, pos_m, d_inv_freq_, lw.q_norm, lw.k_norm,
+                                   q_m, g_m, sl.k_cache[state_l], sl.v_cache[state_l], sl.k_scale[state_l], sl.v_scale[state_l], Hq, Hkv, cfg_.rms_norm_eps);
+                    } else if (kv_quant_ == Q4KvQuant::Int8) {
                         l0_.launch(k_qkv_gate_rope_i8_, (uint32_t)(Hq + Hkv), (uint32_t)n, 1, 128, 1, 1,
                                    qkvg_m, pos_m, d_inv_freq_, lw.q_norm, lw.k_norm,
                                    q_m, g_m, sl.k_cache[state_l], sl.v_cache[state_l], sl.k_scale[state_l], sl.v_scale[state_l], Hq, Hkv, cfg_.rms_norm_eps);
@@ -7631,7 +7680,12 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
                 }
 
                 if (!use_sparse) {
-                    if (kv_int8_) {
+                    if (kv_quant_ == Q4KvQuant::Int4) {
+                        l0_.launch(k_attn_dec_s1_i4_, (uint32_t)num_splits, (uint32_t)Hkv, (uint32_t)n,
+                                   (uint32_t)(gqa * 16), 1, 1,
+                                   q_m, sl.k_cache[state_l], sl.v_cache[state_l], sl.k_scale[state_l], sl.v_scale[state_l], pos_m,
+                                   d_mid_o_, d_mid_ml_, ao_m, Hq, Hkv, D, num_splits, 0, 0, scale);
+                    } else if (kv_quant_ == Q4KvQuant::Int8) {
                         l0_.launch(k_attn_dec_s1_i8_, (uint32_t)num_splits, (uint32_t)Hkv, (uint32_t)n,
                                    (uint32_t)(gqa * 16), 1, 1,
                                    q_m, sl.k_cache[state_l], sl.v_cache[state_l], sl.k_scale[state_l], sl.v_scale[state_l], pos_m,
@@ -7659,7 +7713,11 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
                                d_idx_scores_, pos_m, d_idx_sel_, score_stride);
                     int sp_splits = std::min(num_splits, 64);
                     for (int hb = 0; hb < gqa; hb += 8) {
-                        if (kv_int8_) {
+                        if (kv_quant_ == Q4KvQuant::Int4) {
+                            l0_.launch(k_qsa_sparse_s1_i4_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n, 128, 1, 1,
+                                       q_m, sl.k_cache[state_l], sl.v_cache[state_l], sl.k_scale[state_l], sl.v_scale[state_l], d_idx_sel_, pos_m,
+                                       d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale, hb);
+                        } else if (kv_quant_ == Q4KvQuant::Int8) {
                             l0_.launch(k_qsa_sparse_s1_i8_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n, 128, 1, 1,
                                        q_m, sl.k_cache[state_l], sl.v_cache[state_l], sl.k_scale[state_l], sl.v_scale[state_l], d_idx_sel_, pos_m,
                                        d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale, hb);
@@ -7962,7 +8020,7 @@ PPCensus qwen4_pp_census(const std::string& model_dir) {
 // =========================================================================
 Qwen4PPGroup::Qwen4PPGroup(const std::vector<int>& device_indices, bool force_spirv, const std::string& kernel_dir,
                            const std::string& model_dir, const std::string& ngram_path, int max_seq, int max_batch,
-                           bool kv_int8, const std::vector<int>& split, const MoeCacheOptions& moe_cache,
+                           Q4KvQuant kv_quant, const std::vector<int>& split, const MoeCacheOptions& moe_cache,
                            bool kv_unified, size_t kv_pool_bytes)
     : pp_size_((int)device_indices.size()), max_seq_(max_seq) {
     if (pp_size_ < 2) throw std::runtime_error("Qwen4PPGroup requires >= 2 devices (--pp N with N >= 2)");
@@ -8032,7 +8090,7 @@ Qwen4PPGroup::Qwen4PPGroup(const std::vector<int>& device_indices, bool force_sp
     auto load_stage = [&](int s) {
         try {
             ranks_[(size_t)s] = std::make_unique<Qwen4Engine>(*l0s_[(size_t)s], kernel_dir, model_dir, ngram_path, max_seq, max_batch,
-                                                              0, 1, nullptr, mo[(size_t)s], kv_int8, bounds_[(size_t)s], bounds_[(size_t)s + 1],
+                                                              0, 1, nullptr, mo[(size_t)s], kv_quant, bounds_[(size_t)s], bounds_[(size_t)s + 1],
                                                               kv_unified, kv_pool_bytes);
         } catch (...) {
             std::lock_guard<std::mutex> lk(err_mu);
