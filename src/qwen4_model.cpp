@@ -1204,6 +1204,7 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_moe_w4a8_tile64_     = l0_.get_kernel(mod_q4m_,    "qwen4_moe_w4a8_dpas_tile64_bf16");
     k_moe_w4a8_tile128_    = l0_.get_kernel(mod_q4m_,    "qwen4_moe_w4a8_dpas_tile128_bf16");
     k_moe_w3a8_tile128_    = l0_.get_kernel(mod_q4m_,    "qwen4_moe_w3a8_dpas_tile128_bf16");
+    k_moe_w4a8_gu_silu_had128_ = l0_.try_get_kernel(mod_q4m_, "qwen4_moe_w4a8_gu_silu_had128_actq8");
     k_moe_bucket_slm_      = l0_.get_kernel(mod_q4m128_, "qwen4_moe_bucket_slm");
     k_moe_bucket_slm_inv_  = l0_.try_get_kernel(mod_q4m128_, "qwen4_moe_bucket_slm_inv");
     k_moe_gather_bf16_     = l0_.get_kernel(mod_q4m128_, "qwen4_moe_gather_bf16");
@@ -4057,6 +4058,13 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
         // qwen4_moe_silu_actq8_had128 runs one 128-block per subgroup, I % 128 == 0 and I <= 2048 (I = 640 -> 5 SGs).
         const bool sorted_inter = sorted_inter_pre;
         void* gu_perm = sorted_inter ? nullptr : d_moe_perm_;
+        static const bool no_moe_fused_gu = (std::getenv("XE_NO_MOE_FUSED_GU") && std::atoi(std::getenv("XE_NO_MOE_FUSED_GU")) != 0);
+        const bool fused_gu_silu_q8 =
+            !no_moe_fused_gu && k_moe_w4a8_gu_silu_had128_ != nullptr &&
+            sorted_inter && use_t128 &&
+            !eg_i8 && !ed_i8 &&
+            eg.bits == 4 && ed.bits == 4 &&
+            I == 512 && eg.N == 1024 && (eg.K & 63) == 0;
 
         if (eg_i8) {
             if (use_t128 && sorted_inter && eg.K <= H) {
@@ -4077,27 +4085,37 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
                 l0_.launch(k_moe_gather_i8_, (uint32_t)P, 1, 1, 16, 1, 1,
                            d_xi8_, d_sx_, d_moe_perm_, d_moe_xi8_, d_moe_sx_, eg.K, cfg_.top_k);
             }
-            ze_kernel_handle_t kmg = moe_tile_kernel(eg, use_t128);
-            l0_.launch(kmg, (uint32_t)(max_tiles * ((eg.N + 127) / 128)), 1, 1, 128, 1, 1,
-                       d_moe_xi8_, d_moe_sx_, eg.q_pack, eg.u_pack, eg.d_row, eg.bias_corr,
-                       gu_perm, d_moe_tiles_, d_moe_ntiles_, d_exp_gu_, P, eg.N, eg.K, eg.E);
+            if (fused_gu_silu_q8) {
+                // Fused gate_up + SiLU*up + FWHT-128 + INT8 actq8 -> OutXi8 in d_exp_gu_, OutSx in d_exp_act_ (zero extra VRAM)
+                l0_.launch(k_moe_w4a8_gu_silu_had128_, (uint32_t)(max_tiles * 2), 1, 1, 512, 1, 1,
+                           d_moe_xi8_, d_moe_sx_, eg.q_pack, eg.u_pack, eg.d_row, eg.bias_corr,
+                           (ed.signs ? ed.signs : signs_by_k_.at(ed.K)),
+                           d_moe_tiles_, d_moe_ntiles_, d_exp_gu_, d_exp_act_, P, eg.K, eg.E);
+            } else {
+                ze_kernel_handle_t kmg = moe_tile_kernel(eg, use_t128);
+                l0_.launch(kmg, (uint32_t)(max_tiles * ((eg.N + 127) / 128)), 1, 1, 128, 1, 1,
+                           d_moe_xi8_, d_moe_sx_, eg.q_pack, eg.u_pack, eg.d_row, eg.bias_corr,
+                           gu_perm, d_moe_tiles_, d_moe_ntiles_, d_exp_gu_, P, eg.N, eg.K, eg.E);
+            }
         }
 
-        const bool fused_silu_q8 = sorted_inter && !ed_i8;
-        if (fused_silu_q8) {
-            l0_.launch(k_moe_silu_actq8_, (uint32_t)P, 1, 1, (uint32_t)(I / 8), 1, 1,
-                       d_exp_gu_, (ed.signs ? ed.signs : signs_by_k_.at(ed.K)), gu_perm, d_moe_xi8_, d_moe_sx_, I);
-        } else {
-            if ((I & 7) == 0 && k_silu_mul_vec_ != nullptr) {
-                uint32_t lsz = (uint32_t)std::min(256, std::max(16, (I / 8 + 15) & ~15));
-                l0_.launch(k_silu_mul_vec_, (uint32_t)P, 1, 1, lsz, 1, 1, d_exp_gu_, d_exp_act_, I);
+        if (!fused_gu_silu_q8) {
+            const bool fused_silu_q8 = sorted_inter && !ed_i8;
+            if (fused_silu_q8) {
+                l0_.launch(k_moe_silu_actq8_, (uint32_t)P, 1, 1, (uint32_t)(I / 8), 1, 1,
+                           d_exp_gu_, (ed.signs ? ed.signs : signs_by_k_.at(ed.K)), gu_perm, d_moe_xi8_, d_moe_sx_, I);
             } else {
-                l0_.launch(k_silu_mul_, (uint32_t)((I + 255) / 256), (uint32_t)P, 1, 256, 1, 1, d_exp_gu_, d_exp_act_, I);
-            }
-            if (!ed_i8) {
-                int div1 = 1;
-                l0_.launch(k_moe_actq8_, (uint32_t)P, 1, 1, 128, 1, 1,
-                           d_exp_act_, (ed.signs ? ed.signs : signs_by_k_.at(ed.K)), d_moe_perm_, d_moe_xi8_, d_moe_sx_, ed.K, div1);
+                if ((I & 7) == 0 && k_silu_mul_vec_ != nullptr) {
+                    uint32_t lsz = (uint32_t)std::min(256, std::max(16, (I / 8 + 15) & ~15));
+                    l0_.launch(k_silu_mul_vec_, (uint32_t)P, 1, 1, lsz, 1, 1, d_exp_gu_, d_exp_act_, I);
+                } else {
+                    l0_.launch(k_silu_mul_, (uint32_t)((I + 255) / 256), (uint32_t)P, 1, 256, 1, 1, d_exp_gu_, d_exp_act_, I);
+                }
+                if (!ed_i8) {
+                    int div1 = 1;
+                    l0_.launch(k_moe_actq8_, (uint32_t)P, 1, 1, 128, 1, 1,
+                               d_exp_act_, (ed.signs ? ed.signs : signs_by_k_.at(ed.K)), d_moe_perm_, d_moe_xi8_, d_moe_sx_, ed.K, div1);
+                }
             }
         }
         void* dn_perm = use_inv_perm ? nullptr : d_moe_perm_;
@@ -4113,8 +4131,10 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
             }
         } else {
             ze_kernel_handle_t kmd = moe_tile_kernel(ed, use_t128);
+            void* dn_xi8 = fused_gu_silu_q8 ? d_exp_gu_ : d_moe_xi8_;
+            void* dn_sx  = fused_gu_silu_q8 ? d_exp_act_ : d_moe_sx_;
             l0_.launch(kmd, (uint32_t)(max_tiles * ((ed.N + 127) / 128)), 1, 1, 128, 1, 1,
-                       d_moe_xi8_, d_moe_sx_, ed.q_pack, ed.u_pack, ed.d_row, ed.bias_corr,
+                       dn_xi8, dn_sx, ed.q_pack, ed.u_pack, ed.d_row, ed.bias_corr,
                        dn_perm, d_moe_tiles_, d_moe_ntiles_, d_exp_out_, P, ed.N, ed.K, ed.E);
         }
     }

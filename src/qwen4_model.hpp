@@ -451,6 +451,7 @@ public:
     ze_kernel_handle_t k_moe_w4a8_tile64_     = nullptr;
     ze_kernel_handle_t k_moe_w3a8_tile64_     = nullptr;
     ze_kernel_handle_t k_moe_w3a8_tile128_    = nullptr;
+    ze_kernel_handle_t k_moe_w4a8_gu_silu_had128_ = nullptr;
     ze_kernel_handle_t k_moe_gather_i8_       = nullptr;
     ze_kernel_handle_t k_moe_silu_actq8_      = nullptr;
     ze_kernel_handle_t k_moe_x4_gu_silu_      = nullptr;
