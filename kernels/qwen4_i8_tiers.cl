@@ -168,16 +168,13 @@ kernel void NAME(                                                               
             float c = GROUPED ? 0.0f : a1;                                                             \
             const int kb0 = t << 1;                                                                    \
             const ushort4 x = intel_sub_group_block_read_us4(xr0 + (t << 6));   /* x.sj = X[k0 + 16*j + lane] */\
-            {                                                                                          \
-                const uint8 wv = intel_sub_group_block_read8(wt + (long)kb0 * 128);                    \
-                c = intel_sub_group_bf16_bf16_matrix_mad_k16((short)x.s0, q4t_i8x16_to_bf16(wv.lo), c);\
-                c = intel_sub_group_bf16_bf16_matrix_mad_k16((short)x.s1, q4t_i8x16_to_bf16(wv.hi), c);\
-            }                                                                                          \
-            {                                                                                          \
-                const uint8 wv = intel_sub_group_block_read8(wt + (long)(kb0 + 1) * 128);              \
-                c = intel_sub_group_bf16_bf16_matrix_mad_k16((short)x.s2, q4t_i8x16_to_bf16(wv.lo), c);\
-                c = intel_sub_group_bf16_bf16_matrix_mad_k16((short)x.s3, q4t_i8x16_to_bf16(wv.hi), c);\
-            }                                                                                          \
+            /* Both tiles of the step are issued before either is consumed (2 in flight per thread). */\
+            const uint8 w0 = intel_sub_group_block_read8(wt + (long)kb0 * 128);                        \
+            const uint8 w1 = intel_sub_group_block_read8(wt + (long)(kb0 + 1) * 128);                  \
+            c = intel_sub_group_bf16_bf16_matrix_mad_k16((short)x.s0, q4t_i8x16_to_bf16(w0.lo), c);    \
+            c = intel_sub_group_bf16_bf16_matrix_mad_k16((short)x.s1, q4t_i8x16_to_bf16(w0.hi), c);    \
+            c = intel_sub_group_bf16_bf16_matrix_mad_k16((short)x.s2, q4t_i8x16_to_bf16(w1.lo), c);    \
+            c = intel_sub_group_bf16_bf16_matrix_mad_k16((short)x.s3, q4t_i8x16_to_bf16(w1.hi), c);    \
             if (GROUPED) {                                                                             \
                 const float sc = sr[t >> 1];                                                           \
                 a1 = fma(c, sc, a1);                                                                   \
@@ -200,15 +197,15 @@ kernel void NAME(                                                               
         float8 c = GROUPED ? (float8)(0.0f) : acc;                                                     \
         const int kb0 = t << 1;                                                                        \
         const int k0  = t << 6;                                                                        \
-        _Pragma("unroll")                                                                                 \
-        for (int h = 0; h < 2; ++h) {                                                                  \
-            const uint8 wv = intel_sub_group_block_read8(wt + (long)(kb0 + h) * 128);                  \
-            ushort ab[16];                                                                             \
-            intel_sub_group_2d_block_read_16b_8r16x2c((global void*)X, xb, M, xb,                      \
-                                                      (int2)(k0 + h * 32, row0), ab);                  \
-            c = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &ab[0])), q4t_i8x16_to_bf16(wv.lo), c); \
-            c = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &ab[8])), q4t_i8x16_to_bf16(wv.hi), c); \
-        }                                                                                              \
+        const uint8 w0 = intel_sub_group_block_read8(wt + (long)kb0 * 128);                            \
+        const uint8 w1 = intel_sub_group_block_read8(wt + (long)(kb0 + 1) * 128);                      \
+        ushort ab0[16], ab1[16];                                                                       \
+        intel_sub_group_2d_block_read_16b_8r16x2c((global void*)X, xb, M, xb, (int2)(k0, row0), ab0);  \
+        intel_sub_group_2d_block_read_16b_8r16x2c((global void*)X, xb, M, xb, (int2)(k0 + 32, row0), ab1);\
+        c = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &ab0[0])), q4t_i8x16_to_bf16(w0.lo), c);\
+        c = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &ab0[8])), q4t_i8x16_to_bf16(w0.hi), c);\
+        c = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &ab1[0])), q4t_i8x16_to_bf16(w1.lo), c);\
+        c = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &ab1[8])), q4t_i8x16_to_bf16(w1.hi), c);\
         if (GROUPED) {                                                                                 \
             const float sc = sr[t >> 1];                                                               \
             acc = fma(c, (float8)(sc, sc, sc, sc, sc, sc, sc, sc), acc);                               \
