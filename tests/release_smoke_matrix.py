@@ -120,6 +120,7 @@ def main():
     # S1b: All C++ CPU unit tests (including COW Tier-2, reasoning splitter, thinking budget, tool call, NVMe PLE fuzz)
     t_cpu0 = time.time()
     cpu_suites = [
+        ("test_qwen3_hybrid_layout_cpu", ["tests/test_qwen3_hybrid_layout_cpu.cpp"], []),
         ("test_i8_tiers_and_prefix", ["tests/test_i8_tiers_and_prefix.cpp"], ["-lpthread"]),
         ("test_reasoning_splitter_cpu", ["tests/test_reasoning_splitter_cpu.cpp", "src/tokenizer.cpp"], []),
         ("test_thinking_budget_cpu", ["tests/test_thinking_budget_cpu.cpp"], []),

@@ -93,6 +93,7 @@ public:
     bool imm_dirty_ = false;
 
     Q3Shard shard_;
+    Q3Range vocab_;
     Q3Dims global_;              // whole model
     Q3Dims local_;               // this rank's share (== global_ without --tp)
     int wy_sub_ = 0;             // rows per sub-range of the chunked GDN prefill (0 => serial recurrence)
@@ -126,6 +127,9 @@ public:
     ze_kernel_handle_t k_gdn_wy_prep_ = nullptr;
     ze_kernel_handle_t k_gdn_wy_recur_ = nullptr;
     ze_kernel_handle_t k_tp_ar_small_ = nullptr;
+    ze_kernel_handle_t k_tp_ar_rows_ = nullptr;
+    ze_kernel_handle_t k_rs_scatter_ = nullptr, k_rs_reduce_ = nullptr, k_rs_host_ = nullptr;
+    ze_kernel_handle_t k_ag_rows_ = nullptr, k_ag_host_ = nullptr, k_barrier_host_ = nullptr;
     ze_kernel_handle_t k_tp_ar_scatter_ = nullptr;
     ze_kernel_handle_t k_tp_barrier_ = nullptr;
     ze_kernel_handle_t k_tp_ar_reduce_ = nullptr;
@@ -134,6 +138,8 @@ public:
     ze_kernel_handle_t k_attn_s2_ = nullptr;
     ze_kernel_handle_t k_silu_mul_ = nullptr;
     ze_kernel_handle_t k_lm_head_xmx_ = nullptr;
+    ze_kernel_handle_t k_lm_head_i8_ = nullptr;
+    ze_kernel_handle_t k_top64_s1_ = nullptr, k_top64_s2_ = nullptr;
     ze_kernel_handle_t k_argmax_s1_ = nullptr;
     ze_kernel_handle_t k_argmax_s2_ = nullptr;
     ze_kernel_handle_t k_topk_s1_ = nullptr;
@@ -164,6 +170,7 @@ public:
     std::unordered_map<int, void*> signs_by_k_;
     void* embed_tokens_ = nullptr;
     void* lm_head_ = nullptr;
+    void* lm_scales_ = nullptr;
     void* final_norm_ = nullptr;
     void* d_inv_freq_ = nullptr;
     void* d_dummy_ = nullptr;
@@ -225,6 +232,12 @@ public:
         std::vector<void*> peer_recv;
         void* h_recv = nullptr;       // non-P2P: shared write-combined host USM
         void* h_flags = nullptr;
+        void* h_ag = nullptr;
+        void* d_peer_norms = nullptr;
+        void* peer_norm = nullptr;
+        bool sp = false, overlap = false, active_sp = false;
+        struct Copy { void* dst; const void* src; size_t bytes; };
+        std::vector<Copy> copies;
     } tp_;
 
     int* h_tok_ids_ = nullptr;
@@ -232,8 +245,7 @@ public:
     int* h_out_tok_ = nullptr;
     int host_ring_idx_ = 0;
 
-    ze_command_list_handle_t graph_m1_[6]{};
-    ze_command_list_handle_t graph_verify_[9][6]{}; // lazy-recorded verify graphs for M=2..8 x 6 split buckets
+    ze_command_list_handle_t graph_step_[2][9][6]{}; // commit/verify x rows x split bucket
     ze_command_list_handle_t graph_commit_[9]{};    // lazy-recorded commit graphs for n_commit=1..8
     bool verify_w4a8_ = false;                      // opt-in W4A8 verify arm (default: W4A16 16-bit digit-split DPAS)
     bool use_dpas_m1_ = false;                      // match verify DPAS numerics at M=1 for exact ndiff=0 parity
@@ -246,6 +258,11 @@ public:
     int* h_graph_tok_ = nullptr;
     int* h_graph_pos_ = nullptr;
     int* h_graph_out_ = nullptr;
+    float* h_top64_val_ = nullptr;
+    int* h_top64_idx_ = nullptr;
+    float merged_val_[8 * 64]{};
+    int merged_idx_[8 * 64]{};
+    int graph_mode_ = -1;
     int num_lm_wg_ = 0;
     int c_qkv_ = 0;
 
@@ -266,20 +283,20 @@ public:
 
     void enable_aux_taps(const std::vector<int>& layer_ids);
     void read_topk_logits(int rows, int K, float* out_val, int* out_idx);
-    void read_all_logits(float* dst, int rows) {
-        l0_.d2h(dst, d_logits_, (size_t)rows * cfg_.vocab_size * sizeof(float));
-        l0_.sync();
-    }
+    void read_all_logits(float* dst, int rows);
 
 private:
     friend class Qwen3HybridTPGroup;
+    friend class Qwen3DFlash2Drafter;
+    uint16_t* h_draft_input_ = nullptr;
+    float* h_logits_stage_ = nullptr;
+    void* d_draft_input_ = nullptr;
+    void* d_draft_logits_ = nullptr;
 
     void load_kernels(const std::string& kernel_dir);
     void load_config_and_weights(const std::string& model_dir);
     void alloc_scratch_and_kv(int prefill_chunk, uint64_t auto_vram_bytes);
-    void record_m1_graphs();
-    ze_command_list_handle_t get_or_record_m1_graph(int bucket);
-    ze_command_list_handle_t get_or_record_verify_graph(int M, int bucket);
+    ze_command_list_handle_t get_or_record_step(int M, int bucket, bool is_verify);
     ze_command_list_handle_t record_step(int M, int bucket, bool compute_lm_head, bool is_verify,
                                          const int* h_tok, const int* h_pos);
     void forward_batch_tp(const int* tok_ids, const int* positions, int M, int* out_next_tokens,
@@ -288,6 +305,15 @@ private:
     void enqueue_gdn_chunked(const Q3LayerWeights& lw, int M, void* ab_ptr, int ab_stride, int qkvz_stride);
     void enqueue_commit(int n_commit);
     void enqueue_allreduce(void* buf, int M);
+    void enqueue_reduce_scatter(void* buf, int M);
+    void enqueue_gather(int M);
+    void launch_from_norm(const Q3PackedLinear& lin, void* out, int M, bool gather);
+    void project_head(void* hidden, void* logits, int rows);
+    void draft_candidates(void* hidden, void* local_logits, int rows, int k, void* vals, void* ids);
+    void enqueue_top64(void* logits, int rows);
+    void merge_candidates(int rows, float* vals, int* ids, int* next);
+    void read_logits_rows(float* dst, int start, int rows);
+    void invalidate_step_graphs();
     void enqueue_step_body(int M, int num_splits, bool compute_lm_head, bool is_verify);
 };
 

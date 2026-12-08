@@ -41,6 +41,30 @@ struct Q3Range {
     bool operator==(const Q3Range&) const = default;
 };
 
+// Match the floor-division row ownership used by the Qwen4 RS/AG kernels.
+inline Q3Range q3_rows(int rows, Q3Shard s) {
+    const int lo = int(int64_t(rows) * s.rank / s.size);
+    return {lo, int(int64_t(rows) * (s.rank + 1) / s.size) - lo};
+}
+
+// Balance 16-row VNNI tiles; BF16 also accepts an incomplete last tile.
+inline Q3Range q3_vocab_rows(int vocab, Q3Shard s) {
+    if (vocab <= 0 || s.size < 1 || s.rank < 0 || s.rank >= s.size)
+        throw std::runtime_error("Qwen3: invalid vocab shard");
+    const int tiles = (vocab - 1) / 16 + 1;
+    if (tiles < s.size) throw std::runtime_error("Qwen3: fewer vocab tiles than TP ranks");
+    auto r = q3_rows(tiles, s);
+    return {r.begin * 16, int(std::min<int64_t>(int64_t(r.begin + r.count) * 16, vocab)) - r.begin * 16};
+}
+
+// Use the small-AR kernels' row dimension for stripes of a wide hidden vector.
+// No more than 32 resident workgroups or 32 independent host flag slots.
+inline int q3_ar_stripes(int h, int m) {
+    int n = 1;
+    while (h / n > 2048 && m * n * 2 <= 32 && h % (16 * n) == 0) n *= 2;
+    return n;
+}
+
 inline int q3_range_total(const std::vector<Q3Range>& ranges) {
     int n = 0;
     for (const auto& r : ranges) n += r.count;

@@ -12,6 +12,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 > numbers and the 0-spill build of the changed XeBit3 kernels are still pending.
 
 ### Changed
+- **Qwen3 hybrid `--tp 2`:** each GPU projects its own vocabulary rows. Greedy and top-k sampling merge the
+  rank-local top-64; full-logit requests still return the global vocabulary. BF16 remains the default.
+  `XE_Q3_INT8_HEAD=1` uses row-wise INT8 weights with BF16 activations (changes logits).
+  Under TP, decode stripes wide hidden rows across workgroups, and `M=1..8` can replay recorded command lists
+  with `--dpas-m1` or DFlash taps.
+- **Experimental Qwen3 TP prefill:** `XE_Q3_TP_SP=1` splits residual updates across token rows. For chunks
+  divisible by 256 on two cards with copy engines, each GPU sends its normalized rows while projecting
+  those same rows locally. `XE_Q3_TP_BCS=0` uses in-order RS/AG for comparison.
+  DFlash tap capture uses full all-reduce. Both transports still need native two-card parity and timing runs.
 - **Qwen3 hybrid (`Qwen3.8-27B`) prefill:** `--prefill-chunk` now goes up to `4096` (was `128`). The default is
   sized from free VRAM (`128`..`2048`). Long prompts use the chunked (WY) GDN path (`XE_WY_SUB`, default `512`;
   `XE_NO_WY_GDN=1` turns it off), and chunks over `8` tokens use the 256-GRF XMX attention kernel. Prefill logits are

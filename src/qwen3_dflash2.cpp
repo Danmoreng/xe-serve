@@ -151,7 +151,7 @@ Qwen3DFlash2Drafter::Qwen3DFlash2Drafter(Qwen3HybridEngine& target,
     std::printf("[dflash2] Loaded %d draft layers (H=%d, I=%d, B=%d, top_k=%d, window=%d, c_lmhead=%s) in %.1f ms | GPU alloc: %.2f GiB\n",
                 cfg_.num_layers, cfg_.hidden_size, cfg_.intermediate_size,
                 cfg_.block_size, cfg_.selector_top_k, cfg_.sliding_window,
-                has_c_lmhead_ ? std::to_string(c_lmhead_.N).c_str() : "shared-BF16",
+                has_c_lmhead_ ? std::to_string(c_lmhead_.N).c_str() : "shared-target",
                 ms, l0_.alloc_device_bytes_ / 1073741824.0);
 }
 
@@ -377,7 +377,7 @@ void Qwen3DFlash2Drafter::alloc_scratch() {
     d_mlp_act_     = l0_.alloc_device(8 * I * 2, 64);
     d_mlp_out_     = l0_.alloc_device(8 * H * 2, 64);
 
-    size_t v_eff = has_c_lmhead_ ? (size_t)c_lmhead_.N : (size_t)cfg_.vocab_size;
+    size_t v_eff = has_c_lmhead_ ? (size_t)c_lmhead_.N : (size_t)target_.vocab_.count;
     if (has_c_lmhead_) {
         d_c_logits_bf16_ = l0_.alloc_device(8 * v_eff * 2, 64);
     }
@@ -542,19 +542,19 @@ void Qwen3DFlash2Drafter::propose(int anchor_tok, int anchor_pos, int K,
         int tot = K * v_eff;
         l0_.launch(k_bf16_to_f32_, (uint32_t)((tot + 255) / 256), 1, 1, 256, 1, 1,
                    d_c_logits_bf16_, d_unary_logits_, tot);
-    } else {
-        float softcap = 0.0f;
-        uint32_t gx_lm = (uint32_t)((v_eff + 127) / 128);
-        uint32_t gy_lm = (uint32_t)((K + 15) / 16);
-        l0_.launch(target_.k_lm_head_xmx_, gx_lm, gy_lm, 1, 64, 1, 1,
-                   h_mask, target_.lm_head_, d_unary_logits_, K, v_eff, H, softcap);
+    } else if (target_.shard_.size == 1) {
+        target_.project_head(h_mask, d_unary_logits_, K);
     }
-    l0_.launch(target_.k_topk_s1_, (uint32_t)num_wg, (uint32_t)K, 1, 256, 1, 1,
-               d_unary_logits_, d_topk_part_val_, d_topk_part_idx_, v_eff, top_k, num_wg);
-    int n_cand = num_wg * top_k;
-    l0_.launch(target_.k_topk_s2_, 1, (uint32_t)K, 1, 256, 1, 1,
-               d_topk_part_val_, d_topk_part_idx_, d_cand_val_, d_cand_idx_,
-               n_cand, top_k, v_eff);
+    if (!has_c_lmhead_ && target_.shard_.size > 1) {
+        target_.draft_candidates(h_mask, d_unary_logits_, K, top_k, d_cand_val_, d_cand_idx_);
+    } else {
+        l0_.launch(target_.k_topk_s1_, (uint32_t)num_wg, (uint32_t)K, 1, 256, 1, 1,
+                   d_unary_logits_, d_topk_part_val_, d_topk_part_idx_, v_eff, top_k, num_wg);
+        int n_cand = num_wg * top_k;
+        l0_.launch(target_.k_topk_s2_, 1, (uint32_t)K, 1, 256, 1, 1,
+                   d_topk_part_val_, d_topk_part_idx_, d_cand_val_, d_cand_idx_,
+                   n_cand, top_k, v_eff);
+    }
     if (has_c_lmhead_) {
         int nk = K * top_k;
         l0_.launch(k_remap_ids_, (uint32_t)((nk + 255) / 256), 1, 1, 256, 1, 1,

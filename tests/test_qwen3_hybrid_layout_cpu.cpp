@@ -6,8 +6,10 @@
 // What a failure means: a rank would load the wrong weight columns (wrong output under --tp 2, with no load error), or the
 // automatic chunk would not fit in VRAM and the load would fail.
 #include "../src/qwen3_hybrid_layout.hpp"
+#include "../src/qwen4_topk_merge.hpp"
 
 #include <cstdio>
+#include <numeric>
 
 static int g_checks = 0, g_failed = 0;
 #define CHECK(cond, ...) do { ++g_checks; if (!(cond)) { ++g_failed; std::printf("FAIL %s:%d: ", __FILE__, __LINE__); std::printf(__VA_ARGS__); std::printf("\n"); } } while (0)
@@ -96,6 +98,71 @@ int main() {
     CHECK(q3_wy_sub_rows(2048, 0) == 512 && q3_wy_sub_rows(256, 0) == 256 && q3_wy_sub_rows(300, 0) == 256, "default sub-range");
     CHECK(q3_wy_sub_rows(2048, 1000) == 960 && q3_wy_sub_rows(2048, 1) == 64, "requested sub-range is rounded to 64");
     CHECK(q3_wy_sub_rows(63, 0) == 0, "batches below one WY chunk use the serial path");
+
+    // A sampled tied score on each side of a shard boundary must retain its global token ID.
+    for (int v : {160, 173, 248320}) {
+        auto slice = [&](int r) { return q3_vocab_rows(v, {r, 2}); };
+        CHECK(partitions(v, 2, [&](Q3Shard s) { return std::vector<Q3Range>{q3_vocab_rows(v, s)}; }),
+              "vocab coverage V=%d", v);
+        CHECK(slice(1).begin % 16 == 0, "aligned VNNI start V=%d", v);
+        std::vector<float> logits(v);
+        std::vector<int> reference(v);
+        float val[2][128], merged[128]; int idx[2][128], ids[128], next[2];
+        for (int m = 0; m < 2; ++m) {
+            for (int i = 0; i < v; ++i) logits[i] = float((i * 37 + m * 17) % 113);
+            logits[slice(1).begin - 1] = 199;
+            logits[slice(1).begin] = 199 + m;
+            auto better = [&](int a, int b) { return logits[a] == logits[b] ? a < b : logits[a] > logits[b]; };
+            std::iota(reference.begin(), reference.end(), 0);
+            for (int r = 0; r < 2; ++r) {
+                const auto p = slice(r);
+                auto beg = reference.begin() + p.begin;
+                std::partial_sort(beg, beg + 64, beg + p.count, better);
+                for (int k = 0; k < 64; ++k) {
+                    idx[r][64*m+k] = beg[k] - p.begin;
+                    val[r][64*m+k] = logits[beg[k]];
+                }
+            }
+            std::partial_sort(reference.begin(), reference.begin() + 64, reference.end(), better);
+            merge_topk64({{val[0], idx[0], 0}, {val[1], idx[1], slice(1).begin}}, m+1, merged, ids, next);
+            CHECK(std::equal(reference.begin(), reference.begin()+64, ids+64*m) && next[m] == reference[0],
+                  "global top-64 and argmax V=%d row=%d", v, m);
+        }
+    }
+    CHECK(throws([] { q3_vocab_rows(16, {0, 2}); }), "reject empty vocab shard");
+
+    // Owner rows survive RS -> local residual -> AG for both even chunks and unaligned tails.
+    // Non-owned residuals are poison: using one in a subsequent layer must fail the reference.
+    for (int m : {9, 255, 256, 2047, 2048}) {
+        std::vector<int> residual[2], norm[2], reference(m);
+        for (int r = 0; r < 2; ++r) {
+            residual[r].assign(m, -99999);
+            norm[r].resize(m);
+            const auto p = q3_rows(m, {r, 2});
+            for (int j = p.begin; j < p.begin + p.count; ++j) residual[r][j] = j;
+        }
+        std::iota(reference.begin(), reference.end(), 0);
+        for (int step = 0; step < 4; ++step) {
+            for (int j = 0; j < m; ++j) reference[j] += (j - step) + (2 * j + step);
+            for (int r = 0; r < 2; ++r) {
+                const auto p = q3_rows(m, {r, 2});
+                for (int j = p.begin; j < p.begin + p.count; ++j)
+                    norm[r][j] = residual[r][j] += (j - step) + (2 * j + step);
+            }
+            for (int r = 0; r < 2; ++r) {
+                const auto p = q3_rows(m, {r, 2});
+                std::copy_n(norm[r].begin()+p.begin, p.count, norm[1-r].begin()+p.begin);
+            }
+            CHECK(norm[0] == reference && norm[1] == reference, "SP residual rows M=%d step=%d", m, step);
+        }
+    }
+    CHECK((q3_rows(1, {0,2}) == Q3Range{0,0}) && (q3_rows(1, {1,2}) == Q3Range{0,1}),
+          "final prefill row is broadcast by the last rank");
+    for (int m = 1; m <= 8; ++m) {
+        const int g = q3_ar_stripes(5120, m);
+        CHECK(g > 1 && g*m <= 32 && (5120/g)%8 == 0 && (5120/g)*g == 5120,
+              "wide decode rows cover every vector and fit the host flag table M=%d", m);
+    }
 
     std::printf("%s: %d checks, %d failed\n", g_failed ? "FAIL" : "PASS", g_checks, g_failed);
     return g_failed ? 1 : 0;

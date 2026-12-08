@@ -27,3 +27,14 @@ add_executable(xe-serve
 target_include_directories(xe-serve PRIVATE src)
 target_compile_options(xe-serve PRIVATE -O3 -Wall -Wextra)
 target_link_libraries(xe-serve PRIVATE ze_loader Threads::Threads)
+
+add_executable(test_qwen3_tp_gpu EXCLUDE_FROM_ALL
+    tests/test_qwen3_tp_gpu.cpp
+    src/qwen3_hybrid_model.cpp
+    src/qwen4_model.cpp
+    src/safetensors.cpp
+    src/l0_runtime.cpp
+)
+target_include_directories(test_qwen3_tp_gpu PRIVATE src)
+target_compile_options(test_qwen3_tp_gpu PRIVATE -O3 -Wall -Wextra)
+target_link_libraries(test_qwen3_tp_gpu PRIVATE ze_loader Threads::Threads)
