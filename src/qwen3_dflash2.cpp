@@ -1,4 +1,5 @@
 #include "qwen3_dflash2.hpp"
+#include "qwen3_hybrid_layout.hpp"
 #include "hadamard_signs.hpp"
 #include "json_mini.hpp"
 
@@ -6,13 +7,41 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <numeric>
 #include <stdexcept>
 
 namespace xe2 {
 
 namespace {
+
+bool env_flag_q3df(const char* name, bool def) {
+    const char* v = std::getenv(name);
+    if (!v || v[0] == '\0') return def;
+    if (std::strcmp(v, "0") == 0 || std::strcmp(v, "false") == 0 || std::strcmp(v, "no") == 0) return false;
+    return true;
+}
+
+std::vector<int> read_vocab_map_q3(const std::string& path, int V) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) throw std::runtime_error("DFlash2: cannot open --dflash-vocab-map " + path);
+    size_t sz = (size_t)f.tellg();
+    if (sz == 0 || (sz % sizeof(int32_t)) != 0) {
+        throw std::runtime_error("DFlash2: invalid --dflash-vocab-map byte size");
+    }
+    f.seekg(0);
+    std::vector<int> ids(sz / sizeof(int32_t));
+    f.read(reinterpret_cast<char*>(ids.data()), (std::streamsize)sz);
+    std::vector<uint8_t> seen((size_t)V, 0);
+    for (int id : ids) {
+        if (id < 0 || id >= V) throw std::runtime_error("DFlash2: vocab_map id out of [0, V)");
+        if (seen[(size_t)id]) throw std::runtime_error("DFlash2: duplicate id in --dflash-vocab-map");
+        seen[(size_t)id] = 1;
+    }
+    return ids;
+}
 
 struct D2Stage {
     L0Runtime& l0;
@@ -138,37 +167,93 @@ Q3PackedLinear load_fused_d2(L0Runtime& l0, const SafetensorsStore& st, D2Stage&
 Qwen3DFlash2Drafter::Qwen3DFlash2Drafter(Qwen3HybridEngine& target,
                                          const std::string& kernel_dir,
                                          const std::string& draft_dir,
-                                         const std::string& c_lmhead_path)
+                                         const std::string& c_lmhead_path,
+                                         const std::string& vocab_map_path)
     : target_(target), l0_(target.l0_) {
+    if (target_.shard_.rank != 0) {
+        throw std::runtime_error("Qwen3DFlash2Drafter must run on TP rank 0");
+    }
     auto t0 = std::chrono::steady_clock::now();
+    use_graph_     = env_flag_q3df("XE_DFLASH_GRAPH", true) && target_.use_graph_replay_;
+    use_xmx_attn_  = env_flag_q3df("XE_DFLASH_XMX_ATTN", true);
+    adaptive_k_    = env_flag_q3df("XE_DFLASH_ADAPTIVE_K", true);
+    async_commit_  = env_flag_q3df("XE_ASYNC_COMMIT", true);
+    defer_ctx_     = env_flag_q3df("XE_DFLASH_DEFER_CTX", true);
+    verify_cost_   = std::make_shared<Qwen4VerifyCost>(target_.shard_.size);
+
     load_kernels(kernel_dir);
     load_config_and_weights(draft_dir, c_lmhead_path);
+    if (adaptive_k_ && max_draft() > Qwen4AdaptiveK::kMaxK) {
+        throw std::runtime_error("DFlash2: XE_DFLASH_ADAPTIVE_K=1 supports block_size <= 8");
+    }
+
+    if (has_c_lmhead_) {
+        head_kind_ = HeadKind::CompactCInt4;
+        head_v_ = c_lmhead_.N;
+    } else if (target_.ensure_lm_head_i8()) {
+        const bool want_compact = env_flag_q3df("XE_DFLASH_COMPACT",
+                                                cfg_.vocab_size > 65536 || !vocab_map_path.empty());
+        if (want_compact) {
+            head_kind_ = HeadKind::CompactInt8;
+            init_compact_head(vocab_map_path);
+        } else {
+            head_kind_ = HeadKind::TargetInt8;
+            head_v_ = cfg_.vocab_size;
+        }
+    } else {
+        head_kind_ = HeadKind::TargetBf16;
+        head_v_ = cfg_.vocab_size;
+    }
+    lm_wg_ = (head_v_ + 127) / 128;
+    topk16_chunks_ = (head_v_ + 1023) / 1024;
+
     alloc_scratch();
     reset_state();
-    // Enable target tap capture at the exact 0-based post-layer IDs (ADR-007ADR-007 B1!)
+    // Enable target tap capture at the exact 0-based post-layer IDs (ADR-007 B1)
     target_.enable_aux_taps(cfg_.target_layer_ids);
     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    std::printf("[dflash2] Loaded %d draft layers (H=%d, I=%d, B=%d, top_k=%d, window=%d, c_lmhead=%s) in %.1f ms | GPU alloc: %.2f GiB\n",
+    const char* head_desc = (head_kind_ == HeadKind::CompactCInt4) ? "compact-cint4"
+                          : (head_kind_ == HeadKind::CompactInt8)  ? "compact-int8"
+                          : (head_kind_ == HeadKind::TargetInt8)   ? "target-int8" : "target-bf16";
+    std::printf("[dflash2] Loaded %d draft layers (H=%d, I=%d, Hq=%d, Hkv=%d, B=%d, top_k=%d, win=%d, "
+                "ingest=%s, attn=%s, head=%s[%d], graph=%d, adaptK=%d, asyncCmt=%d, tp=%d) in %.1f ms | GPU alloc: %.2f GiB\n",
                 cfg_.num_layers, cfg_.hidden_size, cfg_.intermediate_size,
-                cfg_.block_size, cfg_.selector_top_k, cfg_.sliding_window,
-                has_c_lmhead_ ? std::to_string(c_lmhead_.N).c_str() : "shared-target",
+                cfg_.num_heads, cfg_.num_kv_heads, cfg_.block_size, cfg_.selector_top_k, cfg_.sliding_window,
+                fc_is_i8_ ? "int8" : "bf16", use_xmx_attn_ ? "xmx" : "split", head_desc, head_v_,
+                use_graph_ ? 1 : 0, adaptive_k_ ? 1 : 0, async_commit_ ? 1 : 0, target_.shard_.size,
                 ms, l0_.alloc_device_bytes_ / 1073741824.0);
 }
 
 void Qwen3DFlash2Drafter::load_kernels(const std::string& kernel_dir) {
     mod_df2_ = l0_.load_module(kernel_dir, "qwen3_dflash2",
         "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
+    mod_q4df_ = l0_.load_module(kernel_dir, "qwen4_dflash2",
+        "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
+    mod_q4df_128_ = l0_.load_module(kernel_dir, "qwen4_dflash2_decode128",
+        "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt");
+    mod_i8_tiers_ = l0_.load_module(kernel_dir, "qwen4_i8_tiers",
+        "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread -ze-opt-large-register-file");
+
     k_rmsnorm_     = l0_.get_kernel(mod_df2_, "dflash2_rmsnorm_plain_bf16");
     k_add_rmsnorm_ = l0_.get_kernel(mod_df2_, "dflash2_add_rmsnorm_plain_bf16");
-    k_embed_blk_   = l0_.get_kernel(mod_df2_, "dflash2_embed_block_bf16");
     k_gconv_       = l0_.get_kernel(mod_df2_, "dflash2_grouped_conv_bf16");
     k_ctx_kv_      = l0_.get_kernel(mod_df2_, "dflash2_ctx_kv_norm_rope_store_bf16");
-    k_qkv_rope_    = l0_.get_kernel(mod_df2_, "dflash2_qkv_norm_rope_bf16");
-    k_blk_attn_    = l0_.get_kernel(mod_df2_, "dflash2_block_attn_bf16");
     k_bf16_m64_    = l0_.get_kernel(mod_df2_, "dflash2_bf16_xmx_m64_bf16");
-    k_score_edges_ = l0_.get_kernel(mod_df2_, "dflash2_score_all_edges_f32");
     k_bf16_to_f32_ = l0_.get_kernel(mod_df2_, "dflash2_bf16_to_f32");
     k_remap_ids_   = l0_.get_kernel(mod_df2_, "dflash2_remap_ids");
+
+    k_ctx_kv_dev_    = l0_.get_kernel(mod_q4df_128_, "q4df_ctx_kv_norm_rope_store_dev_bf16");
+    k_qkv_rope_dev_  = l0_.get_kernel(mod_q4df_,     "q4df_qkv_norm_rope_bf16");
+    k_blk_attn_xmx_  = l0_.get_kernel(mod_q4df_,     "q4df_block_attn_xmx_bf16");
+    k_blk_attn_split_= l0_.get_kernel(mod_q4df_,     "q4df_block_attn_split_bf16");
+    k_attn_merge_    = l0_.get_kernel(mod_q4df_,     "q4df_attn_merge_bf16");
+    k_score_edges_dev_ = l0_.get_kernel(mod_q4df_,   "q4df_score_all_edges_f32");
+    k_topk16_s1_     = l0_.get_kernel(mod_q4df_,     "q4df_topk16_s1");
+    k_topk16_s2_     = l0_.get_kernel(mod_q4df_,     "q4df_topk16_s2");
+    k_head_gather_   = l0_.get_kernel(mod_q4df_,     "q4df_head_gather_rows");
+    k_df_i8_m8_nosplit_ = l0_.get_kernel(mod_q4df_128_, "q4df_i8_dpas_m8_nosplit");
+    k_df_i8_m8_ks8_     = l0_.get_kernel(mod_q4df_128_, "q4df_i8_dpas_m8_ks8");
+    k_i8_prefill_       = l0_.get_kernel(mod_i8_tiers_, "qwen4_i8_row_w8a8_prefill");
 }
 
 void Qwen3DFlash2Drafter::load_config_and_weights(const std::string& draft_dir,
@@ -284,7 +369,24 @@ void Qwen3DFlash2Drafter::load_config_and_weights(const std::string& draft_dir,
     const size_t V = (size_t)cfg_.vocab_size;
     const size_t n_taps = cfg_.target_layer_ids.size();
 
-    fc_weight_       = upload_bf16_d2(l0_, st, "fc.weight", H * n_taps * H);
+    fc_weight_ = nullptr;
+    {
+        const auto& ftv = st.get("fc.weight");
+        size_t fc_elems = H * n_taps * H;
+        if (ftv.dtype != "BF16" || ftv.nbytes != fc_elems * 2) {
+            throw std::runtime_error("DFlash2 expected BF16 fc.weight");
+        }
+        const int fc_K = (int)(n_taps * H);
+        const bool want_fc_i8 = !env_flag_q3df("XE_DFLASH_INGEST_BF16", false) &&
+                                ((fc_K % 128) == 0) && (((int)H % 16) == 0);
+        if (want_fc_i8) {
+            fc_i8_ = upload_q3_i8_vnni(l0_, reinterpret_cast<const uint16_t*>(ftv.data), (int)H, fc_K);
+            fc_is_i8_ = true;
+        } else {
+            fc_weight_ = upload_bf16_d2(l0_, st, "fc.weight", fc_elems);
+            fc_is_i8_ = false;
+        }
+    }
     hidden_norm_w_   = upload_bf16_d2(l0_, st, "hidden_norm.weight", H);
     final_norm_w_    = upload_bf16_d2(l0_, st, "norm.weight", H);
     sel_hidden_proj_ = upload_bf16_d2(l0_, st, "candidate_selector.hidden_projection.weight", (size_t)cfg_.selector_rank * H);
@@ -354,20 +456,159 @@ void Qwen3DFlash2Drafter::load_config_and_weights(const std::string& draft_dir,
     }
 }
 
+static constexpr int kGatherChunk = 4096;
+
+void Qwen3DFlash2Drafter::init_compact_head(const std::string& vocab_map_path) {
+    const int V = cfg_.vocab_size;
+    const int H = cfg_.hidden_size;
+    std::vector<int> fixed;
+    if (!vocab_map_path.empty()) {
+        fixed = read_vocab_map_q3(vocab_map_path, V);
+    } else {
+        int n_stat = 65536;
+        if (const char* cv = std::getenv("XE_DFLASH_COMPACT_V")) {
+            if (cv[0] != '\0') n_stat = std::clamp(std::atoi(cv), 256, V);
+        }
+        n_stat = std::min(n_stat, V);
+        fixed.resize((size_t)n_stat);
+        std::iota(fixed.begin(), fixed.end(), 0);
+    }
+    int r_n = 4096;
+    if (const char* rv = std::getenv("XE_DFLASH_RING_V")) {
+        if (rv[0] != '\0') r_n = std::clamp(std::atoi(rv), 256, 32768);
+    }
+    static_n_ = (int)fixed.size();
+    int hv = ((static_n_ + r_n + 15) / 16) * 16;
+    if (hv >= V) {
+        head_kind_ = HeadKind::TargetInt8;
+        head_v_ = V;
+        return;
+    }
+    head_v_ = hv;
+    ring_n_ = head_v_ - static_n_;
+
+    const size_t w_bytes = ((size_t)head_v_ / 16) * ((size_t)H / 32) * 128 * sizeof(uint32_t);
+    head_w_       = l0_.alloc_device(w_bytes, 64);
+    head_sc_      = l0_.alloc_device((size_t)head_v_ * sizeof(float), 64);
+    d_head_ids_   = static_cast<int*>(l0_.alloc_device((size_t)head_v_ * sizeof(int), 64));
+    d_head_pairs_ = static_cast<int*>(l0_.alloc_device((size_t)kGatherChunk * 2 * sizeof(int), 64));
+    h_head_pairs_ = static_cast<int*>(l0_.alloc_host((size_t)kGatherChunk * 2 * sizeof(int), 64));
+
+    id_to_slot_.assign((size_t)V, -1);
+    lru_.assign((size_t)head_v_, LruNode{});
+    for (int s = 0; s < static_n_; ++s) {
+        int id = fixed[s];
+        id_to_slot_[id] = s;
+        lru_[s].id = id;
+    }
+    // Pre-fill ring slots with unused vocab IDs so every slot evaluates cleanly without duplicate candidates.
+    int next_id = 0;
+    for (int s = static_n_; s < head_v_; ++s) {
+        while (next_id < V && id_to_slot_[next_id] >= 0) ++next_id;
+        int id = (next_id < V) ? next_id++ : 0;
+        if (id_to_slot_[id] < 0) id_to_slot_[id] = s;
+        lru_[s].id = id;
+    }
+    lru_head_ = static_n_;
+    lru_tail_ = head_v_ - 1;
+    for (int s = static_n_; s < head_v_; ++s) {
+        lru_[s].prev = (s == static_n_) ? -1 : (s - 1);
+        lru_[s].next = (s == head_v_ - 1) ? -1 : (s + 1);
+    }
+
+    for (int off = 0; off < head_v_; off += kGatherChunk) {
+        int cnt = std::min(kGatherChunk, head_v_ - off);
+        for (int i = 0; i < cnt; ++i) {
+            h_head_pairs_[2 * i + 0] = off + i;
+            h_head_pairs_[2 * i + 1] = lru_[off + i].id;
+        }
+        put_head_rows(cnt);
+    }
+}
+
+void Qwen3DFlash2Drafter::put_head_rows(int n) {
+    if (n <= 0) return;
+    if (target_.imm_dirty_) { l0_.sync(); target_.imm_dirty_ = false; }
+    ingest_wait();
+    l0_.h2d(d_head_pairs_, h_head_pairs_, (size_t)n * 2 * sizeof(int));
+    l0_.launch(k_head_gather_, (uint32_t)n, 1, 1, 64, 1, 1,
+               target_.lm_head_i8_w_, target_.lm_head_i8_sc_,
+               target_.lm_head_i8_w_, target_.lm_head_i8_sc_,
+               d_head_pairs_, head_w_, head_sc_, d_head_ids_,
+               cfg_.vocab_size, cfg_.hidden_size / 32);
+    l0_.sync();
+}
+
+void Qwen3DFlash2Drafter::lru_touch(int s) {
+    if (s < static_n_ || s == lru_tail_) return;
+    int p = lru_[s].prev, nx = lru_[s].next;
+    if (p >= 0) lru_[p].next = nx; else lru_head_ = nx;
+    if (nx >= 0) lru_[nx].prev = p;
+    lru_[s].prev = lru_tail_;
+    lru_[s].next = -1;
+    if (lru_tail_ >= 0) lru_[lru_tail_].next = s;
+    else lru_head_ = s;
+    lru_tail_ = s;
+}
+
+void Qwen3DFlash2Drafter::lru_reset() {
+    if (head_kind_ != HeadKind::CompactInt8 || ring_n_ <= 0) return;
+    lru_head_ = static_n_;
+    lru_tail_ = head_v_ - 1;
+    for (int s = static_n_; s < head_v_; ++s) {
+        lru_[s].prev = (s == static_n_) ? -1 : (s - 1);
+        lru_[s].next = (s == head_v_ - 1) ? -1 : (s + 1);
+    }
+}
+
+void Qwen3DFlash2Drafter::observe_tokens(const int* ids, int n) {
+    if (head_kind_ != HeadKind::CompactInt8 || ids == nullptr || n <= 0) return;
+    const int V = cfg_.vocab_size;
+    int gathered = 0;
+    for (int i = 0; i < n; ++i) {
+        int id = ids[i];
+        if (id < 0 || id >= V) continue;
+        int cur = id_to_slot_[id];
+        if (cur >= 0) {
+            lru_touch(cur);
+            continue;
+        }
+        int victim = lru_head_;
+        if (victim < static_n_) continue;
+        if (lru_[victim].id >= 0 && lru_[victim].id < V && id_to_slot_[lru_[victim].id] == victim) {
+            id_to_slot_[lru_[victim].id] = -1;
+        }
+        lru_[victim].id = id;
+        id_to_slot_[id] = victim;
+        lru_touch(victim);
+        h_head_pairs_[2 * gathered + 0] = victim;
+        h_head_pairs_[2 * gathered + 1] = id;
+        ++gathered;
+        if (gathered == kGatherChunk) {
+            put_head_rows(gathered);
+            gathered = 0;
+        }
+    }
+    if (gathered > 0) put_head_rows(gathered);
+}
+
 void Qwen3DFlash2Drafter::alloc_scratch() {
     // ingest_context() never processes more than ring_cap_ rows; the draft block itself needs up to 16 act-quant rows.
     size_t max_ctx = (size_t)std::clamp(target_.max_batch_, 16, ring_cap_);
     size_t H = (size_t)cfg_.hidden_size;
     size_t I = (size_t)cfg_.intermediate_size;
+    size_t fc_K = cfg_.target_layer_ids.size() * H;
     size_t kv_dim = (size_t)cfg_.num_kv_heads * 128;
     size_t q_dim  = (size_t)cfg_.num_heads * 128;
     size_t conv_n = (size_t)(2 * cfg_.conv_kernel_size * (cfg_.hidden_size / cfg_.conv_group_size));
-    size_t max_k  = std::max({H, I, q_dim});
+    size_t max_k  = std::max({fc_K, H, I, q_dim});
 
     d_fc_out_      = l0_.alloc_device(max_ctx * H * 2, 64);
     d_ctx_norm_    = l0_.alloc_device(max_ctx * H * 2, 64);
     d_ctx_kv_      = l0_.alloc_device(max_ctx * 2 * kv_dim * 2, 64);
     d_h_           = l0_.alloc_device(8 * H * 2, 64);
+    d_mask_rows_   = l0_.alloc_device((size_t)max_draft() * H * 2, 64);
+    d_mask_ids_    = l0_.alloc_device((size_t)max_draft() * sizeof(int), 64);
     d_norm_        = l0_.alloc_device(8 * H * 2, 64);
     d_conv_coeff_  = l0_.alloc_device(8 * conv_n * 2, 64);
     d_conv_out_    = l0_.alloc_device(8 * H * 2, 64);
@@ -375,37 +616,59 @@ void Qwen3DFlash2Drafter::alloc_scratch() {
     d_q_           = l0_.alloc_device(8 * q_dim * 2, 64);
     d_kb_          = l0_.alloc_device(8 * kv_dim * 2, 64);
     d_vb_          = l0_.alloc_device(8 * kv_dim * 2, 64);
+    d_attn_part_o_ = l0_.alloc_device(8ULL * cfg_.num_heads * 32 * 128 * sizeof(float), 64);
+    d_attn_part_ml_= l0_.alloc_device(8ULL * cfg_.num_heads * 32 * 2 * sizeof(float), 64);
     d_attn_out_    = l0_.alloc_device(8 * q_dim * 2, 64);
     d_o_out_       = l0_.alloc_device(8 * H * 2, 64);
     d_mlp_gu_      = l0_.alloc_device(8 * 2 * I * 2, 64);
     d_mlp_act_     = l0_.alloc_device(8 * I * 2, 64);
     d_mlp_out_     = l0_.alloc_device(8 * H * 2, 64);
 
-    size_t v_eff = has_c_lmhead_ ? (size_t)c_lmhead_.N : (size_t)target_.vocab_.count;
+    size_t v_eff = (size_t)head_v_;
     if (has_c_lmhead_) {
         d_c_logits_bf16_ = l0_.alloc_device(8 * v_eff * 2, 64);
     }
+    if (head_kind_ == HeadKind::CompactInt8 || head_kind_ == HeadKind::TargetInt8) {
+        d_lm_wg_val_ = l0_.alloc_device(8ULL * (size_t)lm_wg_ * sizeof(float), 64);
+        d_lm_wg_idx_ = l0_.alloc_device(8ULL * (size_t)lm_wg_ * sizeof(int), 64);
+    }
     d_unary_logits_  = l0_.alloc_device(8 * v_eff * sizeof(float), 64);
-    d_topk_part_val_ = l0_.alloc_device(8ULL * 128 * cfg_.selector_top_k * sizeof(float), 64);
-    d_topk_part_idx_ = l0_.alloc_device(8ULL * 128 * cfg_.selector_top_k * sizeof(int), 64);
+    size_t topk_part_n = std::max<size_t>(8ULL * 128 * cfg_.selector_top_k,
+                                          8ULL * (size_t)topk16_chunks_ * 16);
+    d_topk_part_val_ = l0_.alloc_device(topk_part_n * sizeof(float), 64);
+    d_topk_part_idx_ = l0_.alloc_device(topk_part_n * sizeof(int), 64);
     d_cand_val_      = l0_.alloc_device(8ULL * cfg_.selector_top_k * sizeof(float), 64);
     d_cand_idx_      = l0_.alloc_device(8ULL * cfg_.selector_top_k * sizeof(int), 64);
     d_sel_hproj_     = l0_.alloc_device(8ULL * cfg_.selector_rank * 2, 64);
     d_edge_scores_   = l0_.alloc_device(8ULL * cfg_.selector_top_k * cfg_.selector_top_k * sizeof(float), 64);
     d_xi8_           = l0_.alloc_device(max_ctx * max_k, 64);
     d_sx_            = l0_.alloc_device(max_ctx * sizeof(float), 64);
+    d_anchor_        = static_cast<int*>(l0_.alloc_device(64, 64));
+    d_ingest_args_   = static_cast<int*>(l0_.alloc_device(64, 64));
 
+    h_anchor_      = static_cast<int*>(l0_.alloc_host(64, 64));
+    h_ingest_args_ = static_cast<int*>(l0_.alloc_host(64, 64));
     h_cand_idx_    = static_cast<int*>(l0_.alloc_host(8ULL * cfg_.selector_top_k * sizeof(int), 64));
     h_edge_scores_ = static_cast<float*>(l0_.alloc_host(8ULL * cfg_.selector_top_k * cfg_.selector_top_k * sizeof(float), 64));
+
+    // Precompute scaled mask token embeddings on device once so graph replay only uploads 8 bytes {pos, tok}.
+    std::vector<int> mask_ids((size_t)max_draft(), cfg_.mask_token_id);
+    l0_.h2d(d_mask_ids_, mask_ids.data(), (size_t)max_draft() * sizeof(int));
+    l0_.sync();
+    l0_.launch(target_.k_embed_, (uint32_t)((H + 255) / 256), (uint32_t)max_draft(), 1, 256, 1, 1,
+               target_.embed_tokens_, d_mask_ids_, d_mask_rows_, (int)H, cfg_.input_embedding_scale);
+    l0_.sync();
 }
 
 void Qwen3DFlash2Drafter::reset_state() {
+    ingest_wait();
     size_t kv_bytes = (size_t)ring_cap_ * cfg_.num_kv_heads * 128 * 2;
     for (auto& lw : layers_) {
         l0_.memset_zero(lw.k_cache, kv_bytes);
         l0_.memset_zero(lw.v_cache, kv_bytes);
     }
     l0_.sync();
+    lru_reset();
 }
 
 void Qwen3DFlash2Drafter::launch_draft_linear(const Q3PackedLinear& lin, void* x, void* out, int M) {
@@ -444,21 +707,37 @@ void Qwen3DFlash2Drafter::launch_draft_linear(const Q3PackedLinear& lin, void* x
     }
 }
 
-void Qwen3DFlash2Drafter::ingest_context(int pos0, int n_ctx) {
-    if (n_ctx <= 0) return;
+void Qwen3DFlash2Drafter::enqueue_ingest(int n_ctx, bool is_graph) {
     const int H = cfg_.hidden_size;
     const int fc_K = (int)cfg_.target_layer_ids.size() * H;
-    // The context KV is a ring of ring_cap_ positions. A longer chunk would write a slot twice in one launch (a race),
-    // and only the last ring_cap_ rows can be attended to anyway.
-    const int skip = std::max(0, n_ctx - ring_cap_);
-    pos0 += skip;
-    n_ctx -= skip;
-    void* taps = static_cast<uint16_t*>(target_.d_aux_taps_) + (size_t)skip * fc_K;
-
-    uint32_t gx = (uint32_t)((H + 63) / 64);
-    uint32_t gy = (uint32_t)((n_ctx + 63) / 64);
-    l0_.launch(k_bf16_m64_, gx, gy, 1, 64, 1, 1,
-               taps, fc_weight_, d_fc_out_, n_ctx, H, fc_K);
+    if (is_graph) {
+        if (async_commit_) l0_.barrier();
+        l0_.h2d(d_ingest_args_, h_ingest_args_, 2 * sizeof(int));
+    }
+    void* taps = target_.d_aux_taps_;
+    if (fc_is_i8_) {
+        l0_.launch(target_.k_actq8_rows_, (uint32_t)n_ctx, 1, 1, 256, 1, 1, taps, d_xi8_, d_sx_, fc_K);
+        if (n_ctx <= 8) {
+            if (H >= 4096) {
+                l0_.launch(k_df_i8_m8_nosplit_, (uint32_t)((H + 127) / 128), 1, 1, 128, 1, 1,
+                           d_xi8_, d_sx_, fc_i8_.q_pack, fc_i8_.d_row, d_fc_out_, n_ctx, H, fc_K);
+            } else {
+                l0_.launch(k_df_i8_m8_ks8_, (uint32_t)((H + 31) / 32), 1, 1, 256, 1, 1,
+                           d_xi8_, d_sx_, fc_i8_.q_pack, fc_i8_.d_row, d_fc_out_, n_ctx, H, fc_K);
+            }
+        } else {
+            uint32_t lsz = (n_ctx >= 256) ? 512u : 256u;
+            int m_tile = (int)(lsz >> 1);
+            l0_.launch(k_i8_prefill_, (uint32_t)((H + 255) / 256), (uint32_t)((n_ctx + m_tile - 1) / m_tile), 1,
+                       lsz, 1, 1,
+                       d_xi8_, d_sx_, fc_i8_.q_pack, fc_i8_.d_row, d_fc_out_, n_ctx, H, fc_K);
+        }
+    } else {
+        uint32_t gx = (uint32_t)((H + 63) / 64);
+        uint32_t gy = (uint32_t)((n_ctx + 63) / 64);
+        l0_.launch(k_bf16_m64_, gx, gy, 1, 64, 1, 1,
+                   taps, fc_weight_, d_fc_out_, n_ctx, H, fc_K);
+    }
 
     l0_.launch(k_rmsnorm_, (uint32_t)n_ctx, 1, 1, 256, 1, 1,
                d_fc_out_, hidden_norm_w_, d_ctx_norm_, H, cfg_.rms_norm_eps);
@@ -466,29 +745,101 @@ void Qwen3DFlash2Drafter::ingest_context(int pos0, int n_ctx) {
     for (int l = 0; l < cfg_.num_layers; ++l) {
         auto& lw = layers_[l];
         launch_draft_linear(lw.kv_proj_ctx, d_ctx_norm_, d_ctx_kv_, n_ctx);
+        if (is_graph) {
+            l0_.launch(k_ctx_kv_dev_, (uint32_t)cfg_.num_kv_heads, (uint32_t)n_ctx, 1, 64, 1, 1,
+                       d_ctx_kv_, lw.k_norm, d_inv_freq_, lw.k_cache, lw.v_cache,
+                       d_ingest_args_, cfg_.num_kv_heads, ring_cap_, cfg_.rms_norm_eps);
+        }
+    }
+}
+
+void Qwen3DFlash2Drafter::ingest_context(int pos0, int n_ctx, bool defer) {
+    if (n_ctx <= 0) return;
+    const int H = cfg_.hidden_size;
+    const int fc_K = (int)cfg_.target_layer_ids.size() * H;
+    // The context KV is a ring of ring_cap_ positions. Only keep the trailing ring_cap_ rows.
+    const int skip = std::max(0, n_ctx - ring_cap_);
+    pos0 += skip;
+    n_ctx -= skip;
+
+    if (use_graph_ && !l0_.ts_enabled_ && skip == 0 && n_ctx <= 8) {
+        ingest_wait();
+        if (target_.imm_dirty_) { l0_.sync(); target_.imm_dirty_ = false; }
+        if (graph_ingest_[n_ctx] == nullptr) {
+            auto cl = l0_.begin_record();
+            enqueue_ingest(n_ctx, /*is_graph=*/true);
+            l0_.end_record(cl);
+            graph_ingest_[n_ctx] = cl;
+        }
+        h_ingest_args_[0] = pos0;
+        h_ingest_args_[1] = skip;
+        if (defer && async_commit_) {
+            l0_.submit_recorded(graph_ingest_[n_ctx]);
+            ingest_seq_ = l0_.defer_last_submission();
+        } else {
+            l0_.execute_recorded(graph_ingest_[n_ctx]);
+        }
+        return;
+    }
+
+    ingest_wait();
+    void* taps = static_cast<uint16_t*>(target_.d_aux_taps_) + (size_t)skip * fc_K;
+    if (fc_is_i8_) {
+        l0_.launch(target_.k_actq8_rows_, (uint32_t)n_ctx, 1, 1, 256, 1, 1, taps, d_xi8_, d_sx_, fc_K);
+        if (n_ctx <= 8) {
+            if (H >= 4096) {
+                l0_.launch(k_df_i8_m8_nosplit_, (uint32_t)((H + 127) / 128), 1, 1, 128, 1, 1,
+                           d_xi8_, d_sx_, fc_i8_.q_pack, fc_i8_.d_row, d_fc_out_, n_ctx, H, fc_K);
+            } else {
+                l0_.launch(k_df_i8_m8_ks8_, (uint32_t)((H + 31) / 32), 1, 1, 256, 1, 1,
+                           d_xi8_, d_sx_, fc_i8_.q_pack, fc_i8_.d_row, d_fc_out_, n_ctx, H, fc_K);
+            }
+        } else {
+            uint32_t lsz = (n_ctx >= 256) ? 512u : 256u;
+            int m_tile = (int)(lsz >> 1);
+            l0_.launch(k_i8_prefill_, (uint32_t)((H + 255) / 256), (uint32_t)((n_ctx + m_tile - 1) / m_tile), 1,
+                       lsz, 1, 1,
+                       d_xi8_, d_sx_, fc_i8_.q_pack, fc_i8_.d_row, d_fc_out_, n_ctx, H, fc_K);
+        }
+    } else {
+        uint32_t gx = (uint32_t)((H + 63) / 64);
+        uint32_t gy = (uint32_t)((n_ctx + 63) / 64);
+        l0_.launch(k_bf16_m64_, gx, gy, 1, 64, 1, 1,
+                   taps, fc_weight_, d_fc_out_, n_ctx, H, fc_K);
+    }
+    l0_.launch(k_rmsnorm_, (uint32_t)n_ctx, 1, 1, 256, 1, 1,
+               d_fc_out_, hidden_norm_w_, d_ctx_norm_, H, cfg_.rms_norm_eps);
+    for (int l = 0; l < cfg_.num_layers; ++l) {
+        auto& lw = layers_[l];
+        launch_draft_linear(lw.kv_proj_ctx, d_ctx_norm_, d_ctx_kv_, n_ctx);
         l0_.launch(k_ctx_kv_, (uint32_t)cfg_.num_kv_heads, (uint32_t)n_ctx, 1, 64, 1, 1,
                    d_ctx_kv_, lw.k_norm, d_inv_freq_, lw.k_cache, lw.v_cache,
                    pos0, cfg_.num_kv_heads, ring_cap_, cfg_.rms_norm_eps);
     }
-    target_.imm_dirty_ = true;
+    if (defer) {
+        target_.imm_dirty_ = true;
+    } else {
+        l0_.sync();
+        target_.imm_dirty_ = false;
+    }
 }
 
-void Qwen3DFlash2Drafter::propose(int anchor_tok, int anchor_pos, int K,
-                                  const SamplingParams& sp, Sampler& sampler,
-                                  int* draft_out, int* q_ids_out, float* q_probs_out) {
-    if (K < 1 || K > cfg_.block_size - 1) {
-        throw std::runtime_error("DFlash2::propose K out of range [1 .. block_size-1]");
-    }
+void Qwen3DFlash2Drafter::enqueue_propose(int K, int splits) {
     const int B = 1 + K;
     const int H = cfg_.hidden_size;
     const int I = cfg_.intermediate_size;
     const int Hq = cfg_.num_heads;
     const int Hkv = cfg_.num_kv_heads;
+    const int gqa = Hq / Hkv;
+    const int causal = 0;
     const float attn_scale = 1.0f / std::sqrt(128.0f);
     const int pre_side = 0, post_side = 1;
 
-    l0_.launch(k_embed_blk_, (uint32_t)((H + 255) / 256), (uint32_t)B, 1, 256, 1, 1,
-               target_.embed_tokens_, d_h_, anchor_tok, cfg_.mask_token_id, H, cfg_.input_embedding_scale);
+    l0_.barrier();
+    l0_.h2d(d_anchor_, h_anchor_, 2 * sizeof(int));
+    l0_.launch(target_.k_embed_, (uint32_t)((H + 255) / 256), 1, 1, 256, 1, 1,
+               target_.embed_tokens_, static_cast<int*>(d_anchor_) + 1, d_h_, H, cfg_.input_embedding_scale);
+    l0_.d2d(static_cast<uint16_t*>(d_h_) + H, d_mask_rows_, (size_t)K * H * sizeof(uint16_t));
 
     for (int l = 0; l < cfg_.num_layers; ++l) {
         const auto& lw = layers_[l];
@@ -506,12 +857,20 @@ void Qwen3DFlash2Drafter::propose(int anchor_tok, int anchor_pos, int K,
                    B, H, cfg_.conv_group_size, pre_side);
 
         launch_draft_linear(lw.qkv_proj, d_conv_out_, d_qkv_, B);
-        l0_.launch(k_qkv_rope_, (uint32_t)(Hq + Hkv), (uint32_t)B, 1, 64, 1, 1,
+        l0_.launch(k_qkv_rope_dev_, (uint32_t)(Hq + Hkv), (uint32_t)B, 1, 64, 1, 1,
                    d_qkv_, lw.q_norm, lw.k_norm, d_inv_freq_, d_q_, d_kb_, d_vb_,
-                   anchor_pos, Hq, Hkv, cfg_.rms_norm_eps);
-        l0_.launch(k_blk_attn_, (uint32_t)Hkv, (uint32_t)B, 1, 64, 1, 1,
-                   d_q_, lw.k_cache, lw.v_cache, d_kb_, d_vb_, d_attn_out_,
-                   anchor_pos, B, Hq, Hkv, cfg_.sliding_window, ring_cap_, attn_scale);
+                   d_anchor_, Hq, Hkv, cfg_.rms_norm_eps);
+        if (use_xmx_attn_) {
+            l0_.launch(k_blk_attn_xmx_, (uint32_t)(Hkv * ((gqa + 7) / 8)), (uint32_t)splits, 1, 256, 1, 1,
+                       d_q_, lw.k_cache, lw.v_cache, d_kb_, d_vb_, d_attn_part_o_, d_attn_part_ml_,
+                       d_anchor_, B, Hq, Hkv, cfg_.sliding_window, ring_cap_, causal, attn_scale);
+        } else {
+            l0_.launch(k_blk_attn_split_, (uint32_t)Hkv, (uint32_t)B, (uint32_t)splits, (uint32_t)(16 * gqa), 1, 1,
+                       d_q_, lw.k_cache, lw.v_cache, d_kb_, d_vb_, d_attn_part_o_, d_attn_part_ml_,
+                       d_anchor_, B, Hq, Hkv, cfg_.sliding_window, ring_cap_, causal, attn_scale);
+        }
+        l0_.launch(k_attn_merge_, (uint32_t)Hq, (uint32_t)B, 1, 16, 1, 1,
+                   d_attn_part_o_, d_attn_part_ml_, d_attn_out_, Hq, splits);
         launch_draft_linear(lw.o_proj, d_attn_out_, d_o_out_, B);
 
         l0_.launch(k_gconv_, (uint32_t)((H + 255) / 256), (uint32_t)B, 1, 256, 1, 1,
@@ -538,48 +897,69 @@ void Qwen3DFlash2Drafter::propose(int anchor_tok, int anchor_pos, int K,
     void* h_mask = static_cast<uint16_t*>(d_norm_) + H;
 
     const int top_k = cfg_.selector_top_k;
-    const int num_wg = 128;
-    int v_eff = cfg_.vocab_size;
-    if (has_c_lmhead_) {
-        v_eff = c_lmhead_.N;
+    int v_eff = head_v_;
+    if (head_kind_ == HeadKind::CompactCInt4) {
         launch_draft_linear(c_lmhead_, h_mask, d_c_logits_bf16_, K);
         int tot = K * v_eff;
         l0_.launch(k_bf16_to_f32_, (uint32_t)((tot + 255) / 256), 1, 1, 256, 1, 1,
                    d_c_logits_bf16_, d_unary_logits_, tot);
-    } else if (target_.shard_.size == 1) {
-        target_.project_head(h_mask, d_unary_logits_, K);
-    }
-    if (!has_c_lmhead_ && target_.shard_.size > 1) {
+    } else if (head_kind_ == HeadKind::CompactInt8) {
+        l0_.launch(target_.k_actq8_rows_, (uint32_t)K, 1, 1, 256, 1, 1, h_mask, d_xi8_, d_sx_, H);
+        l0_.launch(target_.k_lm_head_i8_vnni_, (uint32_t)lm_wg_, 1, 1, 128, 1, 1,
+                   d_xi8_, d_sx_, head_w_, head_sc_, d_unary_logits_,
+                   d_lm_wg_val_, d_lm_wg_idx_, K, v_eff, H);
+    } else if (head_kind_ == HeadKind::TargetInt8) {
+        l0_.launch(target_.k_actq8_rows_, (uint32_t)K, 1, 1, 256, 1, 1, h_mask, d_xi8_, d_sx_, H);
+        l0_.launch(target_.k_lm_head_i8_vnni_, (uint32_t)lm_wg_, 1, 1, 128, 1, 1,
+                   d_xi8_, d_sx_, target_.lm_head_i8_w_, target_.lm_head_i8_sc_, d_unary_logits_,
+                   d_lm_wg_val_, d_lm_wg_idx_, K, v_eff, H);
+    } else if (target_.shard_.size > 1) {
         target_.draft_candidates(h_mask, d_unary_logits_, K, top_k, d_cand_val_, d_cand_idx_);
     } else {
-        l0_.launch(target_.k_topk_s1_, (uint32_t)num_wg, (uint32_t)K, 1, 256, 1, 1,
-                   d_unary_logits_, d_topk_part_val_, d_topk_part_idx_, v_eff, top_k, num_wg);
-        int n_cand = num_wg * top_k;
-        l0_.launch(target_.k_topk_s2_, 1, (uint32_t)K, 1, 256, 1, 1,
-                   d_topk_part_val_, d_topk_part_idx_, d_cand_val_, d_cand_idx_,
-                   n_cand, top_k, v_eff);
+        target_.project_head(h_mask, d_unary_logits_, K);
     }
-    if (has_c_lmhead_) {
+
+    const bool did_tp_draft_cands = (head_kind_ == HeadKind::TargetBf16 && target_.shard_.size > 1);
+    if (!did_tp_draft_cands) {
+        if (top_k == 16) {
+            l0_.launch(k_topk16_s1_, (uint32_t)((topk16_chunks_ + 3) / 4), (uint32_t)K, 1, 64, 1, 1,
+                       d_unary_logits_, d_topk_part_val_, d_topk_part_idx_, v_eff, topk16_chunks_);
+            l0_.launch(k_topk16_s2_, 1, (uint32_t)K, 1, 256, 1, 1,
+                       d_topk_part_val_, d_topk_part_idx_, d_cand_val_, d_cand_idx_, topk16_chunks_, top_k);
+        } else {
+            const int num_wg = 128;
+            l0_.launch(target_.k_topk_s1_, (uint32_t)num_wg, (uint32_t)K, 1, 256, 1, 1,
+                       d_unary_logits_, d_topk_part_val_, d_topk_part_idx_, v_eff, top_k, num_wg);
+            int n_cand = num_wg * top_k;
+            l0_.launch(target_.k_topk_s2_, 1, (uint32_t)K, 1, 256, 1, 1,
+                       d_topk_part_val_, d_topk_part_idx_, d_cand_val_, d_cand_idx_, n_cand, top_k, v_eff);
+        }
+    }
+    if (head_kind_ == HeadKind::CompactCInt4 || head_kind_ == HeadKind::CompactInt8) {
+        void* id_map = (head_kind_ == HeadKind::CompactCInt4) ? d_c_id_map_ : static_cast<void*>(d_head_ids_);
         int nk = K * top_k;
         l0_.launch(k_remap_ids_, (uint32_t)((nk + 255) / 256), 1, 1, 256, 1, 1,
-                   d_cand_idx_, d_c_id_map_, nk);
+                   d_cand_idx_, id_map, nk);
     }
 
     l0_.launch(k_bf16_m64_, (uint32_t)((cfg_.selector_rank + 63) / 64), 1, 1, 64, 1, 1,
                h_mask, sel_hidden_proj_, d_sel_hproj_, K, cfg_.selector_rank, H);
-    l0_.launch(k_score_edges_, (uint32_t)K, (uint32_t)top_k, 1, 16, 1, 1,
+    l0_.launch(k_score_edges_dev_, (uint32_t)K, (uint32_t)top_k, 1, 16, 1, 1,
                sel_pred_cb_, sel_succ_cb_, d_sel_hproj_, d_cand_idx_, d_cand_val_,
-               d_edge_scores_, anchor_tok, top_k);
-
+               d_edge_scores_, d_anchor_, top_k);
     l0_.d2h(h_cand_idx_,    d_cand_idx_,    (size_t)K * top_k * sizeof(int));
     l0_.d2h(h_edge_scores_, d_edge_scores_, (size_t)K * top_k * top_k * sizeof(float));
-    l0_.sync();
-    target_.imm_dirty_ = false;
+}
 
+void Qwen3DFlash2Drafter::finish_sample(int K, const SamplingParams& sp, Sampler& sampler,
+                                        int* draft_out, int* q_ids_out, float* q_probs_out,
+                                        float* conf_out) {
+    const int top_k = cfg_.selector_top_k;
     int prev_idx = 0;
     float local_probs[64];
     for (int step = 0; step < K; ++step) {
         const float* row = h_edge_scores_ + ((size_t)step * top_k + prev_idx) * top_k;
+        if (conf_out) conf_out[step] = top_prob_t1(row, top_k);
         float* p_dst = q_probs_out ? (q_probs_out + step * top_k) : local_probs;
         int chosen = sampler.sample_small_logits(row, top_k, sp.temperature, p_dst);
         draft_out[step] = h_cand_idx_[step * top_k + chosen];
@@ -588,6 +968,55 @@ void Qwen3DFlash2Drafter::propose(int anchor_tok, int anchor_pos, int K,
         }
         prev_idx = chosen;
     }
+}
+
+bool Qwen3DFlash2Drafter::propose_submit(int anchor_tok, int anchor_pos, int K) {
+    if (!use_graph_ || l0_.ts_enabled_ || K < 1 || K > max_draft()) return false;
+    if (target_.imm_dirty_) { l0_.sync(); target_.imm_dirty_ = false; }
+    h_anchor_[0] = anchor_pos;
+    h_anchor_[1] = anchor_tok;
+    const int splits = q3_dflash_splits(anchor_pos, cfg_.sliding_window, K, 32);
+    const int sb = (splits == 1) ? 0 : ((splits == 8) ? 1 : ((splits == 16) ? 2 : 3));
+    if (graph_propose_[K][sb] == nullptr) {
+        auto cl = l0_.begin_record();
+        enqueue_propose(K, splits);
+        l0_.end_record(cl);
+        graph_propose_[K][sb] = cl;
+    }
+    l0_.submit_recorded(graph_propose_[K][sb]);
+    return true;
+}
+
+void Qwen3DFlash2Drafter::propose_finish(int K, const SamplingParams& sp, Sampler& sampler,
+                                         int* draft_out, int* q_ids_out, float* q_probs_out,
+                                         float* conf_out) {
+    l0_.sync_queue();
+    ingest_seq_ = 0;
+    target_.commit_seq_ = 0;
+    last_propose_was_graph_ = true;
+    finish_sample(K, sp, sampler, draft_out, q_ids_out, q_probs_out, conf_out);
+}
+
+void Qwen3DFlash2Drafter::propose(int anchor_tok, int anchor_pos, int K,
+                                  const SamplingParams& sp, Sampler& sampler,
+                                  int* draft_out, int* q_ids_out, float* q_probs_out,
+                                  float* conf_out) {
+    if (K < 1 || K > max_draft()) {
+        throw std::runtime_error("DFlash2::propose K out of range [1 .. block_size-1]");
+    }
+    if (propose_submit(anchor_tok, anchor_pos, K)) {
+        propose_finish(K, sp, sampler, draft_out, q_ids_out, q_probs_out, conf_out);
+        return;
+    }
+    ingest_wait();
+    if (target_.imm_dirty_) { l0_.sync(); target_.imm_dirty_ = false; }
+    h_anchor_[0] = anchor_pos;
+    h_anchor_[1] = anchor_tok;
+    const int splits = q3_dflash_splits(anchor_pos, cfg_.sliding_window, K, 32);
+    enqueue_propose(K, splits);
+    l0_.sync();
+    last_propose_was_graph_ = false;
+    finish_sample(K, sp, sampler, draft_out, q_ids_out, q_probs_out, conf_out);
 }
 
 } // namespace xe2

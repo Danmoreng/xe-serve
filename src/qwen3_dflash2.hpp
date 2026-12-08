@@ -1,7 +1,10 @@
 #pragma once
 #include "qwen3_hybrid_model.hpp"
+#include "qwen4_adaptive_k.hpp"
 #include "sampler.hpp"
+#include <array>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -59,20 +62,36 @@ public:
     int ring_cap_ = 2048;
 
     ze_module_handle_t mod_df2_ = nullptr;
+    ze_module_handle_t mod_q4df_ = nullptr;
+    ze_module_handle_t mod_q4df_128_ = nullptr;
+    ze_module_handle_t mod_i8_tiers_ = nullptr;
     ze_kernel_handle_t k_rmsnorm_ = nullptr;
     ze_kernel_handle_t k_add_rmsnorm_ = nullptr;
-    ze_kernel_handle_t k_embed_blk_ = nullptr;
     ze_kernel_handle_t k_gconv_ = nullptr;
     ze_kernel_handle_t k_ctx_kv_ = nullptr;
-    ze_kernel_handle_t k_qkv_rope_ = nullptr;
-    ze_kernel_handle_t k_blk_attn_ = nullptr;
+    ze_kernel_handle_t k_ctx_kv_dev_ = nullptr;
+    ze_kernel_handle_t k_qkv_rope_dev_ = nullptr;
+    ze_kernel_handle_t k_blk_attn_xmx_ = nullptr;
+    ze_kernel_handle_t k_blk_attn_split_ = nullptr;
+    ze_kernel_handle_t k_attn_merge_ = nullptr;
     ze_kernel_handle_t k_bf16_m64_ = nullptr;
-    ze_kernel_handle_t k_score_edges_ = nullptr;
+    ze_kernel_handle_t k_score_edges_dev_ = nullptr;
+    ze_kernel_handle_t k_topk16_s1_ = nullptr;
+    ze_kernel_handle_t k_topk16_s2_ = nullptr;
+    ze_kernel_handle_t k_head_gather_ = nullptr;
     ze_kernel_handle_t k_bf16_to_f32_ = nullptr;
     ze_kernel_handle_t k_remap_ids_ = nullptr;
+    ze_kernel_handle_t k_df_i8_m8_nosplit_ = nullptr;
+    ze_kernel_handle_t k_df_i8_m8_ks8_ = nullptr;
+    ze_kernel_handle_t k_i8_prefill_ = nullptr;
+
+    enum class HeadKind { CompactCInt4, CompactInt8, TargetInt8, TargetBf16 };
+    HeadKind head_kind_ = HeadKind::TargetBf16;
 
     // Weights
-    void* fc_weight_ = nullptr;          // BF16 [H, num_taps * H]
+    void* fc_weight_ = nullptr;          // BF16 [H, num_taps * H] (when !fc_is_i8_)
+    Q3PackedLinear fc_i8_;               // INT8 VNNI [H, num_taps * H] (default fast ingest)
+    bool fc_is_i8_ = false;
     void* hidden_norm_w_ = nullptr;      // BF16 [H]
     void* final_norm_w_ = nullptr;       // BF16 [H]
     void* sel_hidden_proj_ = nullptr;    // BF16 [256, H]
@@ -81,16 +100,37 @@ public:
     void* d_inv_freq_ = nullptr;         // FP32 [64]
     std::vector<DFlash2LayerWeights> layers_;
 
-    // Optional compact C-INT4 draft-only lm_head (target verify stays 100% BF16!)
+    // Optional compact C-INT4 draft-only lm_head (--dflash2-lmhead)
     bool has_c_lmhead_ = false;
     Q3PackedLinear c_lmhead_;
     void* d_c_id_map_ = nullptr;         // I32 [c_lmhead_.N]
 
-    // Scratch buffers
+    // Compact INT8 LRU draft head (default on V > 65536 when target INT8 head fits)
+    int head_v_ = 0;
+    int static_n_ = 0;
+    int ring_n_ = 0;
+    int topk16_chunks_ = 0;
+    int lm_wg_ = 0;
+    void* head_w_ = nullptr;             // INT8 VNNI [head_v / 16, H / 32, 8, 16]
+    void* head_sc_ = nullptr;            // FP32 [head_v]
+    int*  d_head_ids_ = nullptr;         // I32  [head_v]
+    int*  d_head_pairs_ = nullptr;       // I32  [max_gather * 2]
+    int*  h_head_pairs_ = nullptr;       // pinned host [max_gather * 2]
+    void* d_lm_wg_val_ = nullptr;        // FP32 [8, lm_wg]
+    void* d_lm_wg_idx_ = nullptr;        // I32  [8, lm_wg]
+    std::vector<int> id_to_slot_;
+    struct LruNode { int id = -1, prev = -1, next = -1; };
+    std::vector<LruNode> lru_;
+    int lru_head_ = -1;
+    int lru_tail_ = -1;
+
+    // Scratch & graph-control buffers
     void* d_fc_out_ = nullptr;           // BF16 [max_ctx, H]
     void* d_ctx_norm_ = nullptr;         // BF16 [max_ctx, H]
     void* d_ctx_kv_ = nullptr;           // BF16 [max_ctx, 2*Hkv*128]
     void* d_h_ = nullptr;                // BF16 [8, H]
+    void* d_mask_rows_ = nullptr;        // BF16 [block_size - 1, H] pre-scaled mask embeddings
+    void* d_mask_ids_ = nullptr;         // I32  [block_size - 1]
     void* d_norm_ = nullptr;             // BF16 [8, H]
     void* d_conv_coeff_ = nullptr;       // BF16 [8, 1280]
     void* d_conv_out_ = nullptr;         // BF16 [8, H]
@@ -98,6 +138,8 @@ public:
     void* d_q_ = nullptr;                // BF16 [8, Hq, 128]
     void* d_kb_ = nullptr;               // BF16 [8, Hkv, 128]
     void* d_vb_ = nullptr;               // BF16 [8, Hkv, 128]
+    void* d_attn_part_o_ = nullptr;      // FP32 [8, Hq, 32, 128]
+    void* d_attn_part_ml_ = nullptr;     // FP32 [8, Hq, 32, 2]
     void* d_attn_out_ = nullptr;         // BF16 [8, Hq*128]
     void* d_o_out_ = nullptr;            // BF16 [8, H]
     void* d_mlp_gu_ = nullptr;           // BF16 [8, 2*I]
@@ -105,34 +147,74 @@ public:
     void* d_mlp_out_ = nullptr;          // BF16 [8, H]
     void* d_c_logits_bf16_ = nullptr;    // BF16 [8, c_lmhead_.N]
     void* d_unary_logits_ = nullptr;     // FP32 [8, V_eff]
-    void* d_topk_part_val_ = nullptr;    // FP32 [8, 128 * 16]
-    void* d_topk_part_idx_ = nullptr;    // I32  [8, 128 * 16]
-    void* d_cand_val_ = nullptr;         // FP32 [8, 16]
-    void* d_cand_idx_ = nullptr;         // I32  [8, 16]
+    void* d_topk_part_val_ = nullptr;    // FP32 [8, topk16_chunks * 16] (or 128 * top_k)
+    void* d_topk_part_idx_ = nullptr;    // I32  [8, topk16_chunks * 16] (or 128 * top_k)
+    void* d_cand_val_ = nullptr;         // FP32 [8, top_k]
+    void* d_cand_idx_ = nullptr;         // I32  [8, top_k]
     void* d_sel_hproj_ = nullptr;        // BF16 [8, 256]
-    void* d_edge_scores_ = nullptr;      // FP32 [8, 16, 16]
+    void* d_edge_scores_ = nullptr;      // FP32 [8, top_k, top_k]
     void* d_xi8_ = nullptr;              // I8   [max_ctx, max_k]
     void* d_sx_ = nullptr;               // FP32 [max_ctx]
+    int*  d_anchor_ = nullptr;           // I32  [2] {anchor_pos, anchor_tok}
+    int*  d_ingest_args_ = nullptr;      // I32  [2] {pos0, r0}
+    int*  h_anchor_ = nullptr;           // pinned host I32 [2]
+    int*  h_ingest_args_ = nullptr;      // pinned host I32 [2]
 
     int* h_cand_idx_ = nullptr;
     float* h_edge_scores_ = nullptr;
 
+    static constexpr int kMaxSplitBuckets = 4;
+    ze_command_list_handle_t graph_ingest_[9]{};
+    ze_command_list_handle_t graph_propose_[8][kMaxSplitBuckets]{};
+    uint64_t ingest_seq_ = 0;
+    bool use_graph_ = true;
+    bool use_xmx_attn_ = true;
+    bool adaptive_k_ = false;
+    bool async_commit_ = false;
+    bool defer_ctx_ = false;
+    bool last_propose_was_graph_ = false;
+    std::shared_ptr<Qwen4VerifyCost> verify_cost_;
+
     Qwen3DFlash2Drafter(Qwen3HybridEngine& target,
                         const std::string& kernel_dir,
                         const std::string& draft_dir,
-                        const std::string& c_lmhead_path = "");
+                        const std::string& c_lmhead_path = "",
+                        const std::string& vocab_map_path = "");
+
+    int max_draft() const { return cfg_.block_size - 1; }
+    bool adaptive_k() const { return adaptive_k_; }
+    bool async_commit() const { return async_commit_; }
+    bool defer_ctx() const { return defer_ctx_; }
+    bool last_propose_was_graph() const { return last_propose_was_graph_; }
+    std::shared_ptr<Qwen4VerifyCost> verify_cost() const { return verify_cost_; }
 
     void reset_state();
-    void ingest_context(int pos0, int n_ctx);
+    void observe_tokens(const int* ids, int n);
+    void ingest_wait() { if (ingest_seq_ != 0) { l0_.wait_submission(ingest_seq_); ingest_seq_ = 0; } }
+    void ingest_context(int pos0, int n_ctx, bool defer = false);
+
+    bool propose_submit(int anchor_tok, int anchor_pos, int K);
+    void propose_finish(int K, const SamplingParams& sp, Sampler& sampler,
+                        int* draft_out, int* q_ids_out = nullptr, float* q_probs_out = nullptr,
+                        float* conf_out = nullptr);
     void propose(int anchor_tok, int anchor_pos, int K,
                  const SamplingParams& sp, Sampler& sampler,
-                 int* draft_out, int* q_ids_out = nullptr, float* q_probs_out = nullptr);
+                 int* draft_out, int* q_ids_out = nullptr, float* q_probs_out = nullptr,
+                 float* conf_out = nullptr);
 
 private:
     void load_kernels(const std::string& kernel_dir);
     void load_config_and_weights(const std::string& draft_dir, const std::string& c_lmhead_path);
+    void init_compact_head(const std::string& vocab_map_path);
+    void put_head_rows(int n);
+    void lru_reset();
+    void lru_touch(int r);
     void alloc_scratch();
     void launch_draft_linear(const Q3PackedLinear& lin, void* x, void* out, int M);
+    void enqueue_ingest(int n_ctx, bool is_graph);
+    void enqueue_propose(int K, int splits);
+    void finish_sample(int K, const SamplingParams& sp, Sampler& sampler,
+                       int* draft_out, int* q_ids_out, float* q_probs_out, float* conf_out);
 };
 
 } // namespace xe2

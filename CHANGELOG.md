@@ -39,6 +39,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   the ring cannot overwrite it out of order.
 
 ### Added
+- **Qwen3 hybrid (`Qwen3.8-27B`) speculative decode (1x & `--tp 2`):**
+  - `--dflash` / `--dflash2` (`Qwen3DFlash2Drafter`) on `Qwen3HybridEngine` (single-GPU & `--tp 2`): recorded-CL `propose` & `ingest_context` graphs, `q4df_block_attn_xmx_bf16` XMX block attention, INT8 `fc` ingest, `CompactInt8` LRU draft head (`--dflash-vocab-map` / auto 65K+4K ring) + `q4df_topk16_s1`/`s2`, `commit_gdn_state(..., defer=true)` async overlap, and `Qwen4AdaptiveK` / `Qwen4VerifyCost` (`XE_DFLASH_ADAPTIVE_K=1`).
+  - Native **`--mtp-k 1..7`** + **`--mtp-weights <file_or_dir>`** on `Qwen3HybridEngine` (1x & `--tp 2`, loading `mtp.*` from BF16 -> W8A8 INT8 VNNI or XeBit checkpoints on Rank 0) with recorded-CL `graph_mtp0_` / `graph_mtp1_` graphs, INT8 VNNI LM head acceleration, deferred commit overlap, and bit-exact greedy parity.
+  - `tests/test_qwen3_speculative_cpu.cpp` (33/33 CPU checks).
 - **`XE_SERVE_HOST_PROFILE=1`** prints host time per phase (`gather`, `record`, `submit`, `sync`, `topk_merge`,
   `accept`, `commit`, `idle`, `other`) for the Qwen4 prefill, decode and serve windows. GPU kernels and graph replay
   are not changed by it.

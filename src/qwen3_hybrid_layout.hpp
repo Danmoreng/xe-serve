@@ -187,4 +187,64 @@ inline int q3_pick_prefill_chunk(int requested, size_t per_row_bytes, uint64_t f
     return kQ3MinAutoChunk;
 }
 
+// ---- speculative decode & MTP geometry ----------------------------------------------------------------------------
+
+// Validates Qwen3.5/3.8 native MTP layer geometry (one full-attention block on Rank 0).
+inline void q3_validate_mtp_geometry(const Q3Dims& g, int rotary_dim, bool attn_output_gate) {
+    if (g.H <= 0 || (g.H % 128) != 0)
+        throw std::runtime_error("Qwen3 MTP: hidden_size must be a positive multiple of 128");
+    if (g.I <= 0 || (g.I % 128) != 0)
+        throw std::runtime_error("Qwen3 MTP: intermediate_size must be a positive multiple of 128");
+    if (g.D != 256 || rotary_dim != 64 || !attn_output_gate)
+        throw std::runtime_error("Qwen3 MTP: requires head_dim=256, rotary_dim=64, attn_output_gate=true");
+    if (g.Hq <= 0 || g.Hkv <= 0 || (g.Hq % g.Hkv) != 0 || (g.Hq / g.Hkv) > 16)
+        throw std::runtime_error("Qwen3 MTP: invalid attention head counts");
+    if ((g.q_n() % 64) != 0 || (g.qkv_gate_n() % 16) != 0)
+        throw std::runtime_error("Qwen3 MTP: projection widths must align to 64/16");
+}
+
+// Overload used when validating an external MTP sidecar config against loaded target dims.
+inline bool q3_validate_mtp_geometry(const Q3Dims& target, int h, int i, int hq, int hkv, int d, int n_layers) {
+    return n_layers >= 1 && h == target.H && i == target.I &&
+           hq == target.Hq && hkv == target.Hkv && d == target.D &&
+           h > 0 && (h % 128) == 0 && i > 0 && (i % 128) == 0 &&
+           hq > 0 && hkv > 0 && (hq % hkv) == 0 && d == 256;
+}
+
+// Column slices of mtp.fc.weight [H, 2*H] corresponding to [inputs_embeds | hidden_states].
+inline std::pair<Q3Range, Q3Range> q3_split_fc_col_ranges(int H) {
+    if (H <= 0 || (H % 128) != 0)
+        throw std::runtime_error("Qwen3 MTP: hidden_size must be a positive multiple of 128");
+    return {{0, H}, {H, H}};
+}
+
+// Device weight bytes for the Rank-0 Qwen3 MTP layer (all linears quantized to INT8 VNNI, or BF16).
+inline size_t q3_mtp_weight_bytes(const Q3Dims& g, bool int8_quantized) {
+    const size_t H = (size_t)g.H;
+    const size_t I = (size_t)g.I;
+    const size_t D = (size_t)g.D;
+    const size_t qkvg = (size_t)g.qkv_gate_n();
+    const size_t qn = (size_t)g.q_n();
+    const size_t norm_elems = 5 * H + 2 * D;
+    const size_t lin_elems = 2 * H * H + qkvg * H + H * qn + 2 * I * H + H * I;
+    const size_t scale_bytes = int8_quantized ? (2 * H + qkvg + H + 2 * I + H) * sizeof(float) : 0;
+    return norm_elems * 2 + lin_elems * (int8_quantized ? 1 : 2) + scale_bytes;
+}
+
+// Device KV cache bytes for the Rank-0 Qwen3 MTP full-attention layer.
+inline size_t q3_mtp_kv_bytes(const Q3Dims& g, int max_seq) {
+    const size_t kv_rows = ((size_t)std::max(1, max_seq) + 63) & ~(size_t)63;
+    return 2ULL * kv_rows * (size_t)g.Hkv * (size_t)g.D * sizeof(uint16_t);
+}
+
+inline bool q3_commit_span_valid(int pos0, int n_commit, int max_decode_batch, int max_seq) {
+    return pos0 >= 0 && n_commit >= 1 && n_commit <= max_decode_batch && pos0 + n_commit <= max_seq;
+}
+
+inline int q3_dflash_splits(int anchor_pos, int sliding_window, int K = 7, int max_splits = 32) {
+    const int max_keys = std::min(std::max(0, anchor_pos), std::max(1, sliding_window) - 1) + 1 + std::max(1, K);
+    int s = (max_keys <= 128) ? 1 : ((max_keys <= 512) ? 8 : ((max_keys <= 1536) ? 16 : 32));
+    return std::clamp(s, 1, std::max(1, max_splits));
+}
+
 } // namespace xe2

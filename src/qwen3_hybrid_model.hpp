@@ -34,6 +34,9 @@ struct Qwen3HybridConfig {
 
     uint64_t had_seed = 101;
     std::vector<bool> is_linear; // true => GDN linear_attention, false => full_attention
+    bool has_mtp = false;
+    int mtp_num_hidden_layers = 0;
+    int mtp_pos_shift = 0; // default 0 per Qwen3_5MTP (position_ids + mtp_pos_shift)
 };
 
 struct Q3PackedLinear {
@@ -47,6 +50,10 @@ struct Q3PackedLinear {
     int bits = 4;
     void* signs = nullptr; // Hadamard signs of the K inputs (a TP rank's K slice points into the full-K table)
 };
+
+// Quantize BF16 row-major [N, K] to INT8 VNNI [N/16, K/32, 8, 16] + F32 scales [N]
+// using multithreaded AVX2/F16C helpers (compatible with qwen4_lm_head_i8_vnni_dpas & q4df_i8_dpas_m8_*).
+Q3PackedLinear upload_q3_i8_vnni(L0Runtime& l0, const uint16_t* rows, int N, int K);
 
 struct Q3LayerWeights {
     bool is_linear = false;
@@ -256,10 +263,44 @@ public:
 
     ze_command_list_handle_t graph_step_[2][9][6]{}; // commit/verify x rows x split bucket
     ze_command_list_handle_t graph_commit_[9]{};    // lazy-recorded commit graphs for n_commit=1..8
+    ze_command_list_handle_t graph_mtp0_[9][6]{};   // lazy-recorded MTP chain graphs (is_k0=false, M=1..8 x 6 split buckets)
+    ze_command_list_handle_t graph_mtp1_[6]{};      // lazy-recorded MTP K=1 graphs (is_k0=true, M=1 x 6 split buckets)
     bool verify_w4a8_ = false;                      // opt-in W4A8 verify arm (default: W4A16 16-bit digit-split DPAS)
     bool use_dpas_m1_ = false;                      // match verify DPAS numerics at M=1 for exact ndiff=0 parity
     std::vector<int> aux_tap_layers_;               // 0-based post-layer residual tap IDs (e.g. {5,19,33,47,61})
     void* d_aux_taps_ = nullptr;                    // BF16 [max_batch_, num_taps * H]
+    std::string model_dir_;
+    std::string mtp_weights_path_;
+    std::vector<uint16_t> h_embed_tokens_;          // lazy-loaded host BF16 embed_tokens [vocab_size * H] (rank 0)
+    void* lm_head_i8_w_ = nullptr;                  // lazy-built INT8 VNNI lm_head weights (rank 0)
+    void* lm_head_i8_sc_ = nullptr;                 // lazy-built F32 lm_head scales (rank 0)
+    uint64_t commit_seq_ = 0;                       // deferred async commit submission seq
+
+    // Native MTP layer weights & state (rank 0 when cfg_.has_mtp == true)
+    void* d_mtp_pre_fc_norm_emb_ = nullptr;         // BF16 [H]
+    void* d_mtp_pre_fc_norm_hid_ = nullptr;         // BF16 [H]
+    void* d_mtp_norm_w_ = nullptr;                  // BF16 [H]
+    Q3PackedLinear mtp_fc_w_;                       // XeBit4 (bits==4) or INT8 VNNI (bits==8) [H, 2*H]
+    Q3LayerWeights mtp_layer_;                      // full_attention layer (bits==4 or bits==8)
+    void* d_mtp_in_h_ = nullptr;                    // BF16 [max_batch_, H]
+    void* d_mtp_norm_pair_ = nullptr;               // BF16 [2, max_batch_, H] (norm_emb, norm_hid)
+    void* d_mtp_concat_ = nullptr;                  // BF16 [max_batch_, 2*H]
+    void* d_mtp_embed_tmp_ = nullptr;               // BF16 [max_batch_, H] staged embeddings
+    int* h_mtp_tok_ = nullptr;
+    int* h_mtp_pos_ = nullptr;
+    int* h_mtp_out_ = nullptr;
+
+    // Extra kernels used by MTP / Compact INT8 LM head
+    ze_kernel_handle_t k_actq8_rows_ = nullptr;     // qwen4_actq8_rows (mod_q4_128_)
+    ze_kernel_handle_t k_lm_head_i8_vnni_ = nullptr; // qwen4_lm_head_i8_vnni_dpas (mod_q4_128_)
+    ze_kernel_handle_t k_df_taps_gather_ = nullptr; // q4df_taps_gather_bf16 (mod_q4df_)
+    ze_kernel_handle_t k_df_i8_m8_nosplit_ = nullptr; // q4df_i8_dpas_m8_nosplit (mod_q4df_128_)
+    ze_kernel_handle_t k_df_i8_m8_ks8_ = nullptr;     // q4df_i8_dpas_m8_ks8 (mod_q4df_128_)
+    ze_kernel_handle_t k_df_i8_m8_ks16_ = nullptr;    // q4df_i8_dpas_m8_ks16 (mod_q4df_128_)
+    ze_kernel_handle_t k_i8_prefill_ = nullptr;       // qwen4_i8_row_w8a8_prefill (mod_i8_tiers_)
+    ze_module_handle_t mod_q4df_ = nullptr;
+    ze_module_handle_t mod_q4df_128_ = nullptr;
+    ze_module_handle_t mod_i8_tiers_ = nullptr;
     void* d_topk_part_val_ = nullptr;               // FP32 [max_decode_batch_, 128 * 64]
     void* d_topk_part_idx_ = nullptr;               // I32  [max_decode_batch_, 128 * 64]
     void* d_topk_val_ = nullptr;                    // FP32 [max_decode_batch_, 64]
@@ -279,7 +320,9 @@ public:
     // smallest card of the group).
     Qwen3HybridEngine(L0Runtime& l0, const std::string& kernel_dir,
                       const std::string& model_dir, int max_seq = 32768, int prefill_chunk = 0,
-                      Q3Shard shard = {}, uint64_t auto_vram_bytes = 0);
+                      Q3Shard shard = {}, uint64_t auto_vram_bytes = 0,
+                      const std::string& mtp_weights_path = "");
+    ~Qwen3HybridEngine();
 
     void reset_state();
 
@@ -287,8 +330,22 @@ public:
                        int* out_next_tokens, bool compute_lm_head = true,
                        float* dump_last_logits = nullptr, bool is_verify = false);
 
-    // Commit n_commit accepted tokens from speculative verify scratch onto S_state & conv_ring
-    void commit_gdn_state(int pos0, int n_commit);
+    // Commit n_commit accepted tokens from speculative verify scratch onto S_state & conv_ring.
+    // With defer=true, returns right after submitting the commit command list without host sync.
+    void commit_gdn_state(int pos0, int n_commit, bool defer = false);
+
+    // Wait for any deferred commit (across rank 0 and TP peers) before mutating host buffers/state.
+    void drain_deferred();
+
+    // Native MTP forward on rank 0:
+    // - from_target_h=true (M>=1): consumes tok_ids[M] + d_hidden_[0..M-1], runs pre-norm+fc then mtp_layer_
+    // - from_target_h=false (M=1): consumes tok_ids[0] + d_mtp_in_h_[0], runs pre-norm+fc then mtp_layer_
+    // Leaves last-row post-mtp_layer_ hidden state in d_mtp_in_h_[0]; if compute_lm_head, fills out_next_token.
+    void mtp_forward(const int* tok_ids, const int* positions, int M, bool from_target_h,
+                     int* out_next_token, bool compute_lm_head = true, bool compute_topk = false);
+
+    bool ensure_host_embeddings();
+    bool ensure_lm_head_i8();
 
     void enable_aux_taps(const std::vector<int>& layer_ids);
     void read_topk_logits(int rows, int K, float* out_val, int* out_idx);
@@ -304,14 +361,17 @@ private:
 
     void load_kernels(const std::string& kernel_dir);
     void load_config_and_weights(const std::string& model_dir);
+    void load_mtp_weights();
     void alloc_scratch_and_kv(int prefill_chunk, uint64_t auto_vram_bytes);
     ze_command_list_handle_t get_or_record_step(int M, int bucket, bool is_verify);
+    ze_command_list_handle_t get_or_record_mtp_graph(int M, int bucket, bool from_target_h);
     ze_command_list_handle_t record_step(int M, int bucket, bool compute_lm_head, bool is_verify,
                                          const int* h_tok, const int* h_pos);
     void forward_batch_tp(const int* tok_ids, const int* positions, int M, int* out_next_tokens,
                           bool compute_lm_head, float* dump_last_logits, bool is_verify);
     void launch_dense_linear(const Q3PackedLinear& lin, void* x, void* out, int M);
     void launch_dense_linear_prequant(const Q3PackedLinear& lin, void* out, int M);
+    void launch_mtp_linear(const Q3PackedLinear& lin, void* x, void* out, int M);
     void enqueue_gdn_chunked(const Q3LayerWeights& lw, int M, void* ab_ptr, int ab_stride, int qkvz_stride,
                              bool fuse_out_actq);
     void enqueue_commit(int n_commit);
@@ -326,6 +386,7 @@ private:
     void read_logits_rows(float* dst, int start, int rows);
     void invalidate_step_graphs();
     void enqueue_step_body(int M, int num_splits, bool compute_lm_head, bool is_verify);
+    void enqueue_mtp_body(int M, int num_splits, bool from_target_h, bool compute_lm_head, bool compute_topk);
 };
 
 // --tp N: one Qwen3HybridEngine per GPU in a shared Level-Zero context. Every projection is split (heads for the
@@ -335,7 +396,8 @@ private:
 class Qwen3HybridTPGroup {
 public:
     Qwen3HybridTPGroup(const std::vector<int>& device_indices, bool force_spirv, const std::string& kernel_dir,
-                       const std::string& model_dir, int max_seq, int prefill_chunk);
+                       const std::string& model_dir, int max_seq, int prefill_chunk,
+                       const std::string& mtp_weights_path = "");
     ~Qwen3HybridTPGroup();
 
     Qwen3HybridEngine& leader() { return *ranks_.front(); }
