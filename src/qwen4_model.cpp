@@ -1910,7 +1910,6 @@ void Qwen4Engine::alloc_scratch_and_kv() {
     // int8_had128 prefill rotation target ([max_batch_, 8192] BF16); absent for every other checkpoint.
     if (has_i8_had128_) d_i8_x_rot_ = l0_.alloc_device((size_t)M * max_lin_k * 2, 64);
     d_hc_lr_       = l0_.alloc_device((size_t)M * hc_lr * 2, 64);
-    d_hc_up_       = l0_.alloc_device((size_t)M * hc_dim * 2, 64);
     d_hc_inj_      = l0_.alloc_device((size_t)M * cfg_.hc_count * sizeof(float), 64);
     d_hc_partial_inj_ = l0_.alloc_device((size_t)M * cfg_.hc_count * 4 * sizeof(float), 64);
     if (hc_fast_ || use_w8a16_hc_) {
@@ -1934,72 +1933,114 @@ void Qwen4Engine::alloc_scratch_and_kv() {
         d_mtp_fe_      = l0_.alloc_device((size_t)M * H * 2, 64);
     }
 
-    d_ple_key_     = l0_.alloc_device((size_t)M * hc_dim * 2, 64);
-    d_ple_val_     = l0_.alloc_device((size_t)M * H * 2, 64);
-    d_ple_gv_      = l0_.alloc_device((size_t)M * hc_dim * 2, 64);
+    // Phase-aliased scratch arena. A layer runs PLE -> attn HC -> GDN|QSA -> mlp HC -> MoE on one in-order queue,
+    // and every phase hands its result to the next only through buffers outside the arena (d_hc_state_, d_mixed_,
+    // d_blk_out_, d_hc_norm_, d_topk_w_, d_sh_gate_, d_xi8_/d_sx_, rotation targets). So the transient buffers of
+    // different phases are never live at once and share one allocation. Kept out on purpose:
+    //   d_ple_gvn_       enqueue_commit_body reads the verify step's rows after GDN/QSA/MoE ran.
+    //   d_qsa_union_cnt_ read back after the whole step by the XE_TS diagnostic in forward_batch.
+    //   d_topk_w_, d_sh_gate_ held across sub-chunks in forward_prefill_layer_major.
+    // d_exp_out_ joins MoE: layer-major prefill writes it only in the expert waves after every run_chunk_layer.
+    struct ScratchPhase {
+        std::vector<std::pair<void**, size_t>> bufs;
+        size_t bytes = 0;
+        // 64 KiB offsets keep the slack a separate device allocation had, so a tile that overruns its
+        // buffer by a partial row still lands in padding rather than in the next buffer of the same phase.
+        static size_t align(size_t b) { return (b + 65535) & ~(size_t)65535; }
+        void add(void** p, size_t b) { bufs.push_back({p, b}); bytes += align(b); }
+    };
+    ScratchPhase ph_ple, ph_hc, ph_gdn, ph_qsa, ph_moe;
+
+    ph_hc.add(&d_hc_up_, (size_t)M * hc_dim * 2);
+
+    ph_ple.add(&d_ple_key_, (size_t)M * hc_dim * 2);
+    ph_ple.add(&d_ple_val_, (size_t)M * H * 2);
+    ph_ple.add(&d_ple_gv_,  (size_t)M * hc_dim * 2);
     d_ple_gvn_     = l0_.alloc_device((size_t)M * hc_dim * 2, 64);
 
-    d_qkvz_        = l0_.alloc_device((size_t)M * gdn_qkvz_dim * 2, 64);
-    d_qkv_conv_    = l0_.alloc_device((size_t)M * cfg_.gdn_qkv_dim() * 2, 64);
-    d_ab_          = l0_.alloc_device((size_t)M * gdn_ab_dim * 2, 64);
-    d_gdn_o_       = l0_.alloc_device((size_t)M * cfg_.gdn_v_dim() * 2, 64);
-    d_gdn_y_       = l0_.alloc_device((size_t)M * cfg_.gdn_v_dim() * 2, 64);
-    d_gdn_qn_      = l0_.alloc_device((size_t)M * cfg_.gdn_num_k_heads * cfg_.gdn_k_head_dim * sizeof(float), 64);
-    d_gdn_kn_      = l0_.alloc_device((size_t)M * cfg_.gdn_num_k_heads * cfg_.gdn_k_head_dim * sizeof(float), 64);
-    d_gdn_dec_     = l0_.alloc_device((size_t)M * cfg_.gdn_num_v_heads * sizeof(float), 64);
-    d_gdn_bet_     = l0_.alloc_device((size_t)M * cfg_.gdn_num_v_heads * sizeof(float), 64);
+    ph_gdn.add(&d_qkvz_,     (size_t)M * gdn_qkvz_dim * 2);
+    ph_gdn.add(&d_qkv_conv_, (size_t)M * cfg_.gdn_qkv_dim() * 2);
+    ph_gdn.add(&d_ab_,       (size_t)M * gdn_ab_dim * 2);
+    ph_gdn.add(&d_gdn_o_,    (size_t)M * cfg_.gdn_v_dim() * 2);
+    ph_gdn.add(&d_gdn_y_,    (size_t)M * cfg_.gdn_v_dim() * 2);
+    ph_gdn.add(&d_gdn_qn_,   (size_t)M * cfg_.gdn_num_k_heads * cfg_.gdn_k_head_dim * sizeof(float));
+    ph_gdn.add(&d_gdn_kn_,   (size_t)M * cfg_.gdn_num_k_heads * cfg_.gdn_k_head_dim * sizeof(float));
+    ph_gdn.add(&d_gdn_dec_,  (size_t)M * cfg_.gdn_num_v_heads * sizeof(float));
+    ph_gdn.add(&d_gdn_bet_,  (size_t)M * cfg_.gdn_num_v_heads * sizeof(float));
     int max_wy_chunks = (M + 63) / 64;
     size_t wy_m_pad = (size_t)max_wy_chunks * 64;
-    d_wy_w_        = l0_.alloc_device((size_t)gdn_hv_local_ * wy_m_pad * cfg_.gdn_k_head_dim * 2, 64);
-    d_wy_u_        = l0_.alloc_device((size_t)gdn_hv_local_ * wy_m_pad * cfg_.gdn_k_head_dim * 2, 64);
-    d_wy_kd_       = l0_.alloc_device((size_t)gdn_hv_local_ * wy_m_pad * cfg_.gdn_k_head_dim * 2, 64);
-    d_wy_qd_       = l0_.alloc_device((size_t)gdn_hv_local_ * wy_m_pad * cfg_.gdn_k_head_dim * 2, 64);
-    d_wy_qk_       = l0_.alloc_device((size_t)gdn_hv_local_ * max_wy_chunks * 64 * 64 * 2, 64);
-    d_wy_gend_     = l0_.alloc_device((size_t)gdn_hv_local_ * max_wy_chunks * sizeof(float), 64);
+    ph_gdn.add(&d_wy_w_,     (size_t)gdn_hv_local_ * wy_m_pad * cfg_.gdn_k_head_dim * 2);
+    ph_gdn.add(&d_wy_u_,     (size_t)gdn_hv_local_ * wy_m_pad * cfg_.gdn_k_head_dim * 2);
+    ph_gdn.add(&d_wy_kd_,    (size_t)gdn_hv_local_ * wy_m_pad * cfg_.gdn_k_head_dim * 2);
+    ph_gdn.add(&d_wy_qd_,    (size_t)gdn_hv_local_ * wy_m_pad * cfg_.gdn_k_head_dim * 2);
+    ph_gdn.add(&d_wy_qk_,    (size_t)gdn_hv_local_ * max_wy_chunks * 64 * 64 * 2);
+    ph_gdn.add(&d_wy_gend_,  (size_t)gdn_hv_local_ * max_wy_chunks * sizeof(float));
 
-    d_qkv_gate_    = l0_.alloc_device((size_t)M * qsa_qkvg_dim * 2, 64);
-    d_q_           = l0_.alloc_device((size_t)M * qsa_q_dim * 2, 64);
-    d_gate_        = l0_.alloc_device((size_t)M * qsa_q_dim * 2, 64);
-    d_attn_out_    = l0_.alloc_device((size_t)M * qsa_q_dim * 2, 64);
+    ph_qsa.add(&d_qkv_gate_, (size_t)M * qsa_qkvg_dim * 2);
+    ph_qsa.add(&d_q_,        (size_t)M * qsa_q_dim * 2);
+    ph_qsa.add(&d_gate_,     (size_t)M * qsa_q_dim * 2);
+    ph_qsa.add(&d_attn_out_, (size_t)M * qsa_q_dim * 2);
 
     // Mid_o sized to cover max(8*16*128, M*16*1) * 256 * 4 = 16 MiB!
     size_t mid_slots = std::max((size_t)max_decode_batch_ * cfg_.num_heads * max_splits_, (size_t)M * cfg_.num_heads);
     d_mid_o_       = l0_.alloc_device(mid_slots * cfg_.head_dim * sizeof(float), 64);
     d_mid_ml_      = l0_.alloc_device(mid_slots * 2 * sizeof(float), 64);
 
-    d_idx_qk_      = l0_.alloc_device((size_t)M * idx_qk_dim * 2, 64);
-    d_idx_q_       = l0_.alloc_device((size_t)M * idx_q_dim * 2, 64);
+    ph_qsa.add(&d_idx_qk_,   (size_t)M * idx_qk_dim * 2);
+    ph_qsa.add(&d_idx_q_,    (size_t)M * idx_q_dim * 2);
     // Indexer scores buffer: [M, max_seq_/4] FP32 (at M=1024, max_seq=32K -> 32 MiB; cap stride dynamically for huge seq)
     size_t max_groups = (size_t)((max_seq_ + cfg_.indexer_compress_ratio - 1) / cfg_.indexer_compress_ratio);
-    d_idx_scores_  = l0_.alloc_device((size_t)std::min(M, 128) * max_groups * sizeof(float), 64);
-    d_idx_sel_     = l0_.alloc_device((size_t)M * idx_sel_groups * sizeof(int), 64);
+    ph_qsa.add(&d_idx_scores_, (size_t)std::min(M, 128) * max_groups * sizeof(float));
+    ph_qsa.add(&d_idx_sel_,  (size_t)M * idx_sel_groups * sizeof(int));
     size_t n_qsa_tiles = (size_t)((M + 7) / 8);
-    d_qsa_union_g_    = l0_.alloc_device(n_qsa_tiles * 8 * idx_sel_groups * sizeof(int), 64);
-    d_qsa_union_mask_ = l0_.alloc_device(n_qsa_tiles * 8 * idx_sel_groups * sizeof(uint8_t), 64);
+    ph_qsa.add(&d_qsa_union_g_,    n_qsa_tiles * 8 * idx_sel_groups * sizeof(int));
+    ph_qsa.add(&d_qsa_union_mask_, n_qsa_tiles * 8 * idx_sel_groups * sizeof(uint8_t));
     d_qsa_union_cnt_  = l0_.alloc_device(n_qsa_tiles * sizeof(int), 64);
 
     // MoE scratch
-    d_router_logits_ = l0_.alloc_device((size_t)M * (cfg_.num_experts + 1) * 2, 64);
-    d_topk_ids_    = l0_.alloc_device((size_t)P_max * sizeof(int), 64);
+    ph_moe.add(&d_router_logits_, (size_t)M * (cfg_.num_experts + 1) * 2);
+    ph_moe.add(&d_topk_ids_, (size_t)P_max * sizeof(int));
     d_topk_w_      = l0_.alloc_device((size_t)P_max * sizeof(float), 64);
     d_sh_gate_     = l0_.alloc_device((size_t)M * sizeof(float), 64);
-    d_sh_gu_       = l0_.alloc_device((size_t)M * 2 * I_sh * 2, 64);
-    d_sh_act_      = l0_.alloc_device((size_t)M * I_sh * 2, 64);
-    d_sh_out_      = l0_.alloc_device((size_t)M * H * 2, 64);
-    d_exp_gu_      = l0_.alloc_device((size_t)P_max * 2 * I_moe * 2, 64);
-    d_exp_act_     = l0_.alloc_device((size_t)(P_max + M) * I_moe * 2, 64);
-    d_exp_out_     = l0_.alloc_device((size_t)P_max * H * 2, 64);
-    d_moe_counts_  = l0_.alloc_device((E + 1) * sizeof(int), 64);
-    d_moe_perm_    = l0_.alloc_device((size_t)P_max * sizeof(int), 64);
+    ph_moe.add(&d_sh_gu_,    (size_t)M * 2 * I_sh * 2);
+    ph_moe.add(&d_sh_act_,   (size_t)M * I_sh * 2);
+    ph_moe.add(&d_sh_out_,   (size_t)M * H * 2);
+    ph_moe.add(&d_exp_gu_,   (size_t)P_max * 2 * I_moe * 2);
+    ph_moe.add(&d_exp_act_,  (size_t)(P_max + M) * I_moe * 2);
+    ph_moe.add(&d_exp_out_,  (size_t)P_max * H * 2);
+    ph_moe.add(&d_moe_counts_, (E + 1) * sizeof(int));
+    ph_moe.add(&d_moe_perm_, (size_t)P_max * sizeof(int));
     int max_tiles  = P_max / 32 + E + 1;
-    d_moe_tiles_   = l0_.alloc_device((size_t)max_tiles * 3 * sizeof(int), 64);
+    ph_moe.add(&d_moe_tiles_, (size_t)max_tiles * 3 * sizeof(int));
     // Group table [3 * stride] I32: stride 64 holds P = 8 * top_k <= 64 pairs, 128 up to top_k = 16 (the load guard
     // caps top_k at 16). The fused E=256 / top_k=8 router writes the stride-64 layout.
     moe_grp_stride_ = (8 * cfg_.top_k <= 64) ? 64 : 128;
     d_moe_grp_     = l0_.alloc_device((size_t)3 * moe_grp_stride_ * sizeof(int), 64);
-    d_moe_ntiles_  = l0_.alloc_device(64 * sizeof(int), 64); // [64] I32: one tile count per prefill wave
-    d_moe_xi8_     = l0_.alloc_device((size_t)P_max * H, 64);
-    d_moe_sx_      = l0_.alloc_device((size_t)P_max * sizeof(float), 64);
+    ph_moe.add(&d_moe_ntiles_, 64 * sizeof(int)); // [64] I32: one tile count per prefill wave
+    ph_moe.add(&d_moe_xi8_,  (size_t)P_max * H);
+    ph_moe.add(&d_moe_sx_,   (size_t)P_max * sizeof(float));
+
+    {
+        ScratchPhase* phases[] = {&ph_ple, &ph_hc, &ph_gdn, &ph_qsa, &ph_moe};
+        size_t unaliased = 0;
+        phase_scratch_bytes_ = 0;
+        for (const ScratchPhase* ph : phases) {
+            unaliased += ph->bytes;
+            phase_scratch_bytes_ = std::max(phase_scratch_bytes_, ph->bytes);
+        }
+        d_phase_scratch_ = l0_.alloc_device(phase_scratch_bytes_, 65536);
+        for (const ScratchPhase* ph : phases) {
+            size_t off = 0;
+            for (const auto& [ptr, bytes] : ph->bufs) {
+                *ptr = static_cast<uint8_t*>(d_phase_scratch_) + off;
+                off += ScratchPhase::align(bytes);
+            }
+        }
+        std::fprintf(stderr, "[Qwen4] Shared phase scratch arena: %.1f MiB (saved %.1f MiB vs unaliased; PLE %.1f / HC %.1f / GDN %.1f / QSA %.1f / MoE %.1f MiB)\n",
+                     (double)phase_scratch_bytes_ / 1048576.0, (double)(unaliased - phase_scratch_bytes_) / 1048576.0,
+                     (double)ph_ple.bytes / 1048576.0, (double)ph_hc.bytes / 1048576.0, (double)ph_gdn.bytes / 1048576.0,
+                     (double)ph_qsa.bytes / 1048576.0, (double)ph_moe.bytes / 1048576.0);
+    }
 
     // Dense DPAS scratch
     d_xi8_         = l0_.alloc_device((size_t)2 * M * max_lin_k, 64);

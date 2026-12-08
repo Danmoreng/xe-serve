@@ -610,6 +610,10 @@ public:
     };
     static constexpr size_t kMultiSlotGraphCacheSize = 64;
     std::unordered_map<uint64_t, MultiSlotGraph> graph_multi_slot_;
+    // One allocation backing the PLE / HC / GDN / QSA / MoE transient scratch below (see alloc_scratch_and_kv):
+    // pointers of different phases alias it. Only the runtime frees it; never free an aliased pointer.
+    void* d_phase_scratch_ = nullptr;
+    size_t phase_scratch_bytes_ = 0;
     void* d_hc_lr_ = nullptr;       // [M, 256]  BF16
     void* d_hc_up_ = nullptr;       // [M, 8192] BF16
     void* d_hc_inj_ = nullptr;
