@@ -118,7 +118,8 @@ public:
     ze_kernel_handle_t k_dense_post_ffn_ = nullptr;
     ze_kernel_handle_t k_ple_project_xmx_ = nullptr;  // PLE projections on XMX for prefill (M > 8)
     void launch_ple_project(void* in, void* w, void* out, int M, int K, int N, float scale);
-    ze_kernel_handle_t k_attn_pre_xmx_d512_ = nullptr; // full-attention XMX prefill (separate BF16 K/V)
+    ze_kernel_handle_t k_attn_pre_xmx_d512_ = nullptr;
+    ze_kernel_handle_t k_attn_pre_swa_xmx_d256_ = nullptr; // sliding-window XMX prefill (BF16 ring K/V) // full-attention XMX prefill (separate BF16 K/V)
     bool attn_pre_xmx_ = true;
     ze_kernel_handle_t k_ple_project_ = nullptr;
     ze_kernel_handle_t k_ple_inputs_ = nullptr;
