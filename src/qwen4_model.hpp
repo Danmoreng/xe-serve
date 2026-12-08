@@ -12,6 +12,7 @@
 #include "qwen4_ngram.hpp"
 #include "qwen4_pp_split.hpp"
 #include "qwen4_prefix_cache.hpp"
+#include "qwen4_step_graph.hpp"
 #include "qwen4_loop_adapter.hpp"
 #include "qwen4_vision.hpp"
 #include "safetensors.hpp"
@@ -724,11 +725,14 @@ public:
     bool last_used_recorded_               = false;
     bool last_commit_recorded_             = false;
     uint64_t commit_stage_seq_[8]          = {}; // per-slot newest deferred submission reading h_commit_pos_stage_ slice
-    std::unordered_map<uint64_t, ze_command_list_handle_t> graph_tp_prefill_;
-    struct MultiSlotGraph {
+    struct CachedGraph {
         ze_command_list_handle_t commands;
         uint64_t last_submission;
     };
+    // --tp single-slot steps without a dedicated graph (prefill chunks, mostly). Least recently submitted goes first.
+    static constexpr size_t kStepGraphCacheSize = 32;
+    std::unordered_map<Q4StepGraphKey, CachedGraph, Q4StepGraphKeyHash> graph_step_;
+    template <class Map> void make_room_for_graph(Map& cache, size_t capacity);
     struct MultiSlotGraphKey {
         uint8_t M = 0;
         uint8_t flags = 0;
@@ -752,8 +756,8 @@ public:
         }
     };
     static constexpr size_t kMultiSlotGraphCacheSize = 64;
-    std::unordered_map<MultiSlotGraphKey, MultiSlotGraph, MultiSlotGraphKeyHash> graph_multi_slot_;
-    MultiSlotGraph* pending_ms_graph_ = nullptr;
+    std::unordered_map<MultiSlotGraphKey, CachedGraph, MultiSlotGraphKeyHash> graph_multi_slot_;
+    CachedGraph* pending_graph_ = nullptr; // cache entry behind pending_cl_, stamped when it is submitted
 
     // Batched multi-slot pointer-table decode (kernels/qwen4_multislot.cl, 128-GRF): one launch per kernel for
     // the M slots of a decode step, each row behind a device pointer table. Optional module: a kernel pack that
@@ -1288,13 +1292,22 @@ private:
     }
     void launch_gdn_wy(void* S_state, int M, int Hk, int Hv, int commit_flag);
     void launch_gdn_wy_l2_pipe(const Q4LayerWeights& lw, int M, int Hk, int Hv, int c_qkv, int in_stride, int z_off, int ab_stride, int commit_flag, void* out_buf);
-    void launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M, int bucket, void* x_prerot = nullptr, int pos_max_hint = -1, bool exact_m1 = false);
+    void launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M, int bucket, void* x_prerot = nullptr,
+                    const Q4QsaChunkShape& chunk = {}, bool exact_m1 = false);
+    // QSA shape of the staged step; `replayable` is the form recorded into a cached command list.
+    Q4QsaChunkShape step_qsa_shape(int M, int bucket, bool replayable) const {
+        const int max_g = (max_seq_ + cfg_.indexer_compress_ratio - 1) / cfg_.indexer_compress_ratio;
+        const int pos_max = (M > max_decode_batch_) ? cur_pos_stage()[M - 1] : -1;
+        const Q4QsaChunkShape exact = q4_qsa_chunk_shape(M, max_decode_batch_, pos_max, max_g);
+        return replayable ? q4_qsa_replay_shape(exact, bucket, max_g) : exact;
+    }
     void launch_qsa_output(const Q4LayerWeights& lw, void* out, int M, int width, bool fuse_had, bool exact_m1 = false);
     void launch_gdn_output(const Q4LayerWeights& lw, int M, int z_off, int in_stride, int Hv, bool fuse_had, void* out_buf = nullptr, bool exact_m1 = false);
     void enqueue_lm_head(void* h_final, int M, bool use_shadow_draft, bool compute_topk);
     void launch_loop_entry(int pass_idx, void* A, void* S_prev, void* out_bf16, int rows);
     void launch_loop_mixer(int pass_idx, int mixer_idx, void* X_inout, void* S_prev, int rows);
-    void enqueue_step_body(int M, int bucket, bool compute_lm_head, bool is_verify, bool compute_topk);
+    void enqueue_step_body(int M, int bucket, bool compute_lm_head, bool is_verify, bool compute_topk,
+                           bool replayable = false);
     void enqueue_commit_body(int n_commit, int verify_row = 0);
     void enqueue_mtp_body(int M, int bucket, bool from_target_h, bool compute_lm_head, bool compute_topk);
     ze_command_list_handle_t get_or_record_m1_graph(int bucket, bool compute_topk);

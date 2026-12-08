@@ -3807,7 +3807,8 @@ void Qwen4Engine::launch_gdn_wy_l2_pipe(const Q4LayerWeights& lw, int M, int Hk,
     }
 }
 
-void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M, int bucket, void* x_prerot, int pos_max_hint, bool exact_m1) {
+void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M, int bucket, void* x_prerot,
+                             const Q4QsaChunkShape& chunk, bool exact_m1) {
     const int num_splits = bucket_splits(bucket);
     const bool use_sparse = (bucket >= 2);
     const int H = cfg_.hidden_size;
@@ -3882,10 +3883,7 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
 
     // 3. Attention: keep the chunk at its original size while switching attention modes at the
     // exact dense/sparse boundary. The first dense rows never need index scores or a tile union.
-    const int pos0_hint = (M > max_decode_batch_ && pos_max_hint >= 0) ? pos_max_hint - M + 1 : -1;
-    const bool split_dense_sparse = M > max_decode_batch_ && pos0_hint >= 0 &&
-                                    pos0_hint < 2051 && pos_max_hint >= 2051;
-    const int m_dense = split_dense_sparse ? std::min(M, ((2051 - pos0_hint) & ~7)) : 0;
+    const int m_dense = chunk.m_dense;
     const int sparse_q_off = m_dense;
     const int sparse_m = M - sparse_q_off;
     if (m_dense > 0) {
@@ -3954,13 +3952,8 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
             }
         }
     } else {
-        int score_stride = bucket_score_stride(bucket);
+        const int score_stride = chunk.score_stride > 0 ? chunk.score_stride : bucket_score_stride(bucket);
         const int q_end = sparse_q_off + sparse_m;
-        if (M > max_decode_batch_ && pos_max_hint >= 0) {
-            const int max_g = (max_seq_ + cfg_.indexer_compress_ratio - 1) / cfg_.indexer_compress_ratio;
-            const int exact_g = (pos_max_hint + 1) >> 2;
-            score_stride = std::min(max_g, std::max(64, (exact_g + 63) & ~63));
-        }
         // Keep [q_tile, score_stride] FP32 inside B70's 24 MiB L2 (<= 12 MiB) so topk512 hits L2!
         int q_tile = 128;
         if (M > max_decode_batch_) {
@@ -5376,6 +5369,7 @@ void Qwen4Engine::recover_step_on_error(bool sync_replay_queue) noexcept {
         transient_cl_ = nullptr;
     }
     pending_cl_ = nullptr;
+    pending_graph_ = nullptr;
     if (moe_slots_ > 0) {
         moe_cache_rollback_on_error();
     } else {
@@ -5402,7 +5396,7 @@ void Qwen4Engine::recover_step_on_error(bool sync_replay_queue) noexcept {
 
 void Qwen4Engine::recover_multi_slot_on_error() noexcept {
     pending_cl_ = nullptr;
-    pending_ms_graph_ = nullptr;
+    pending_graph_ = nullptr;
     if (transient_cl_) {
         bool q_ok = true;
         try { l0_.sync_queue(); } catch (...) { fatal_dma_fault_ = true; q_ok = false; }
@@ -6013,7 +6007,9 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                         launch_gdn_output(lw, Mc, z_off, in_stride, Hv, true, blk_out);
                     }
                 } else {
-                    launch_qsa(lw, d_mixed_, blk_out, Mc, bucket, attn_xr, pos0 + sc_tok0 + c_off[(size_t)c] + Mc - 1);
+                    launch_qsa(lw, d_mixed_, blk_out, Mc, bucket, attn_xr,
+                               q4_qsa_chunk_shape(Mc, max_decode_batch_, pos0 + sc_tok0 + c_off[(size_t)c] + Mc - 1,
+                                                  (max_seq_ + cfg_.indexer_compress_ratio - 1) / cfg_.indexer_compress_ratio));
                 }
 
                 void* mrs = mlp_hc_rot_signs(lw, Mc);
@@ -6805,7 +6801,8 @@ struct Q4TPOverlap {
     }
 };
 
-void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, bool is_verify, bool compute_topk) {
+void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, bool is_verify, bool compute_topk,
+                                    bool replayable) {
     double t_ple_ms = 0, t_hc_ms = 0, t_gdn_ms = 0, t_qsa_ms = 0, t_moe_ms = 0, t_lmh_ms = 0;
     auto prof_mark = [&](double& acc, std::chrono::steady_clock::time_point& tp) {
         if (!profile_enabled_) return;
@@ -7031,8 +7028,7 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
             prof_mark(t_gdn_ms, tp);
             }
         } else {
-            const int qsa_pos_max = (M > max_decode_batch_) ? pos_stage[M - 1] : -1;
-            launch_qsa(lw, d_mixed_, d_blk_out_, M, bucket, attn_xr, qsa_pos_max, exact_m1);
+            launch_qsa(lw, d_mixed_, d_blk_out_, M, bucket, attn_xr, step_qsa_shape(M, bucket, replayable), exact_m1);
             if (fuse_ar) pending_ar = true; else if (!sp_l) enqueue_tp_allreduce(d_blk_out_, M);
             prof_mark(t_qsa_ms, tp);
         }
@@ -7168,7 +7164,7 @@ void Qwen4Engine::enable_dflash_taps(const std::vector<int>& target_layer_ids) {
     if (tp_rank_ != 0) throw std::runtime_error("DFlash taps are captured on TP rank 0 only");
     if (dflash_taps_ != nullptr) throw std::runtime_error("DFlash taps are already enabled");
     // Step graphs recorded before this call hold no tap copies: refuse rather than replay them.
-    bool recorded = !graph_tp_prefill_.empty();
+    bool recorded = !graph_step_.empty();
     for (auto& s : graph_m1_) for (auto& b : s) for (auto* cl : b) recorded = recorded || (cl != nullptr);
     for (auto& s : graph_verify_) for (auto& m : s) for (auto& b : m) for (auto* cl : b) recorded = recorded || (cl != nullptr);
     if (recorded) throw std::runtime_error("enable_dflash_taps must run before the first forward (step graphs already recorded)");
@@ -7753,10 +7749,22 @@ void Qwen4Engine::copy_host_stage_from(const Qwen4Engine& src, int M) {
     }
 }
 
+template <class Map> void Qwen4Engine::make_room_for_graph(Map& cache, size_t capacity) {
+    if (cache.size() < capacity) return;
+    auto oldest = std::min_element(cache.begin(), cache.end(), [](const auto& a, const auto& b) {
+        return a.second.last_submission < b.second.last_submission;
+    });
+    // The replay sequence orders use and tells us when the GPU has retired the list.
+    l0_.wait_submission(oldest->second.last_submission);
+    l0_.destroy_recorded(oldest->second.commands);
+    cache.erase(oldest);
+}
+
 void Qwen4Engine::prepare_forward_batch_cl(int M, int bucket, bool compute_lm_head, bool is_verify) {
     check_not_poisoned();
     try {
     pending_cl_ = nullptr;
+    pending_graph_ = nullptr;
     last_used_recorded_ = false;
     if (use_graph_replay_ && !mrope_step_active_ && !l0_.ts_enabled_ && active_slot_ >= 0 && active_slot_ < 8 && compute_lm_head && !is_verify && M == 1) {
         if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
@@ -7772,29 +7780,22 @@ void Qwen4Engine::prepare_forward_batch_cl(int M, int bucket, bool compute_lm_he
     }
     if (tp_size_ > 1) {
         if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
-        // Bounded cache (P1-1): only cache standard chunk / decode sizes so remainder M never leaks CL memory!
-        const uint64_t end_key = (M > max_decode_batch_) ? uint64_t(uint32_t(cur_pos_stage()[M - 1])) : 0;
-        const bool cacheable = !tp_overlap_ && !l0_.ts_enabled_ && !mrope_step_active_ && slots_.empty() &&
-                               (M == max_batch_ || M <= max_decode_batch_ || M == 512 || M == 1024 || M == 2048);
-        if (cacheable) {
-            uint64_t key = ((uint64_t)M << 16) | ((uint64_t)bucket << 4) | (compute_lm_head ? 2ULL : 0ULL) |
-                           (is_verify ? 1ULL : 0ULL) | ((active_stage_bank_ && M > max_decode_batch_) ? 4ULL : 0ULL) |
-                           (end_key << 32);
-            auto it = graph_tp_prefill_.find(key);
-            if (it != graph_tp_prefill_.end()) {
-                pending_cl_ = it->second;
-                last_used_recorded_ = true;
-                return;
-            }
-            if (graph_tp_prefill_.size() < 24) {
+        if (!tp_overlap_ && !l0_.ts_enabled_ && !mrope_step_active_) {
+            const int stage_bank = (active_stage_bank_ && M > max_decode_batch_) ? 1 : 0;
+            const Q4StepGraphKey key{M, active_slot_, bucket, compute_lm_head, is_verify,
+                                     step_qsa_shape(M, bucket, /*replayable=*/true), stage_bank};
+            auto it = graph_step_.find(key);
+            if (it == graph_step_.end()) {
+                make_room_for_graph(graph_step_, kStepGraphCacheSize);
                 ze_command_list_handle_t cl = l0_.begin_record();
-                enqueue_step_body(M, bucket, compute_lm_head, is_verify, /*compute_topk=*/true);
+                enqueue_step_body(M, bucket, compute_lm_head, is_verify, /*compute_topk=*/true, /*replayable=*/true);
                 l0_.end_record(cl);
-                graph_tp_prefill_[key] = cl;
-                pending_cl_ = cl;
-                last_used_recorded_ = true;
-                return;
+                it = graph_step_.emplace(key, CachedGraph{cl, 0}).first;
             }
+            pending_cl_ = it->second.commands;
+            pending_graph_ = &it->second;
+            last_used_recorded_ = true;
+            return;
         }
         transient_cl_ = l0_.begin_record();
         enqueue_step_body(M, bucket, compute_lm_head, is_verify, /*compute_topk=*/true);
@@ -7816,7 +7817,9 @@ void Qwen4Engine::submit_prepared_forward_cl() {
     try {
     if (pending_cl_ != nullptr) {
         l0_.submit_recorded(pending_cl_);
+        if (pending_graph_ != nullptr) pending_graph_->last_submission = l0_.submit_seq_;
         pending_cl_ = nullptr;
+        pending_graph_ = nullptr;
     }
     } catch (...) {
         recover_step_on_error(last_used_recorded_ || transient_cl_ != nullptr);
@@ -9426,7 +9429,7 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
 void Qwen4Engine::prepare_multi_slot_cl(const int* slot_ids, const int* positions, int M, bool compute_topk, bool verify) {
     check_not_poisoned();
     pending_cl_ = nullptr;
-    pending_ms_graph_ = nullptr;
+    pending_graph_ = nullptr;
     if (mod_q4_ms_ != nullptr && !verify && !mrope_step_active_ &&
         kv_quant_ != Q4KvQuant::Int4 && M >= 2 && M <= std::min(kMsRows, max_decode_batch_) &&
         tp_size_ == 1 && !pp_stage()) {
@@ -9444,22 +9447,13 @@ void Qwen4Engine::prepare_multi_slot_cl(const int* slot_ids, const int* position
         }
         auto graph = graph_multi_slot_.find(key);
         if (graph == graph_multi_slot_.end()) {
-            if (graph_multi_slot_.size() == kMultiSlotGraphCacheSize) {
-                auto oldest = std::min_element(graph_multi_slot_.begin(), graph_multi_slot_.end(),
-                    [](const auto& a, const auto& b) {
-                        return a.second.last_submission < b.second.last_submission;
-                    });
-                // The replay sequence orders use and tells us when the GPU has retired the list.
-                l0_.wait_submission(oldest->second.last_submission);
-                l0_.destroy_recorded(oldest->second.commands);
-                graph_multi_slot_.erase(oldest);
-            }
+            make_room_for_graph(graph_multi_slot_, kMultiSlotGraphCacheSize);
             ze_command_list_handle_t cl = nullptr;
             try {
                 cl = l0_.begin_record();
                 enqueue_multi_slot_step_body(slot_ids, positions, M, compute_topk, verify);
                 l0_.end_record(cl);
-                graph = graph_multi_slot_.emplace(key, MultiSlotGraph{cl, 0}).first;
+                graph = graph_multi_slot_.emplace(key, CachedGraph{cl, 0}).first;
             } catch (...) {
                 l0_.active_cl_ = l0_.cmdlist_;
                 if (cl != nullptr) {
@@ -9469,7 +9463,7 @@ void Qwen4Engine::prepare_multi_slot_cl(const int* slot_ids, const int* position
             }
         }
         pending_cl_ = graph->second.commands;
-        pending_ms_graph_ = &graph->second;
+        pending_graph_ = &graph->second;
         return;
     }
     if (tp_size_ > 1) {
@@ -9499,11 +9493,11 @@ void Qwen4Engine::submit_prepared_multi_slot_cl() {
     check_not_poisoned();
     if (pending_cl_ != nullptr) {
         ze_command_list_handle_t cl = pending_cl_;
-        MultiSlotGraph* mg = pending_ms_graph_;
+        CachedGraph* entry = pending_graph_;
         pending_cl_ = nullptr;
-        pending_ms_graph_ = nullptr;
+        pending_graph_ = nullptr;
         l0_.submit_recorded(cl);
-        if (mg != nullptr) mg->last_submission = l0_.submit_seq_;
+        if (entry != nullptr) entry->last_submission = l0_.submit_seq_;
     }
 }
 

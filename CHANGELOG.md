@@ -9,7 +9,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 > The dense Qwen3 hybrid and dense Qwen4 entries below pass the static gates and CPU tests only. GPU runs, speed
-> numbers and the 0-spill build of the changed XeBit3 kernels are still pending.
+> numbers and the 0-spill build of the changed XeBit3 kernels are still pending. The graph-cache entries
+> have not run on a GPU either.
 
 ### Fixed
 - **Multi-GPU shared L0 context teardown:** `Qwen4TPGroup`, `Qwen3HybridTPGroup`, and `Qwen4PPGroup` now unwind constructor failures and destroy `l0s_` in reverse rank order after clearing `ranks_`, avoiding shared-context use-after-free on partial init.
@@ -72,6 +73,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **`--serve` full-vocabulary rounds reuse one logits buffer** instead of allocating it each round (`rows=8`: about `300 → 230 µs`, `rows=32`: about `2.0 → 1.6 ms`, same CPU microbenchmark).
 
 ### Fixed
+- **Qwen4 `--tp N` prefill replayed a command list recorded for another position** (in `v0.9.0` and `v0.10.0`). The
+  recorded list keeps the QSA indexer score stride, but the cache key had no position. With the default chunk, a prompt
+  longer than about `6K` tokens could reuse a stride too small for the later chunk: the newest keys were not scored and
+  top-k read into the next query's row. The stride and dense row count are now part of the key, with strides rounded up
+  to a power of two so a `128K` prompt needs few lists. Found by reading the code; not yet reproduced on a GPU.
+- **`--tp N` with `--max-concurrent` above `1` recorded a new command list for every prefill chunk.** Steps are now
+  cached per slot (up to `32` lists per rank, least recently used dropped first).
 - **DFlash-2 Adaptive-K cut drafting too short on `--tp 2`:** the verify-time table charged about `1.43 ms` per extra row where `2× B70` pays about `0.27 ms`, and the online update could not go below `0.55 ms`. On a logged acceptance state the policy chose `K=3` where the new cost table scores `K=7` about `17%` above `K=3` (modelled, in tokens per ms). The cost model is now one per drafter, shared by all requests, with separate `1×` and TP priors and a per-`M` online estimate that drops outliers and stays non-decreasing. Greedy output does not change. Live `2× B70` throughput is not yet re-measured.
 - **Command-list ordering between a deferred commit and the next verify:** a target step now opens with a barrier. TP ranks above 0 (and the single-GPU path when no draft was possible) could submit it while the commit was still running. No wrong output was observed. Also removed four waits on a sequence number that was never set.
 
