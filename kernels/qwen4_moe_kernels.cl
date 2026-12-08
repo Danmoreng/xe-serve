@@ -3725,12 +3725,10 @@ kernel void qwen4_moe_x4_down_bf16_xmx_grp_routed(
     for (int i = 0; i < 8; ++i) ((local float*)slm_val)[i * 256 + lid] = 0.0f;
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    int n_grp = 0;
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const int idx = i * 16 + lane;
-        n_grp += (idx < P && Grp[idx] >= 0) ? 1 : 0;
-    }
+    // One block message for Grp[0..63] (unused entries are -1).
+    const uint4 g4 = intel_sub_group_block_read4((global const uint*)Grp);
+    int n_grp = ((lane      < P && (int)g4.s0 >= 0) ? 1 : 0) + ((16 + lane < P && (int)g4.s1 >= 0) ? 1 : 0)
+              + ((32 + lane < P && (int)g4.s2 >= 0) ? 1 : 0) + ((48 + lane < P && (int)g4.s3 >= 0) ? 1 : 0);
     n_grp = sub_group_reduce_add(n_grp);
 
     const int  n_tasks  = n_grp * 2;
@@ -3800,19 +3798,28 @@ kernel void qwen4_moe_x4_down_bf16_xmx_grp_routed(
 
     if (sg < M && col < N) {
         const int t = sg;
-        float sum = 0.0f;
-        #pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            const int p_row = t * 8 + k;
-            const int e     = Ids[p_row];
-            if (e >= 0 && e < E) {
-                const float tot   = slm_val[0][t][k][lane] + slm_val[1][t][k][lane];
-                const float b     = (Bias != 0) ? Bias[(long)e * N + col] : 0.0f;
-                const float out_e = intel_convert_as_bfloat16_float(
-                    intel_convert_bfloat16_as_ushort(fma(tot, D[(long)e * N + col], b)));
-                sum += out_e * Weights[p_row];
+        // Ids, weights, scales and biases of the 8 experts are all issued before the first is used.
+        const int8   ids = vload8(0, Ids + t * 8);
+        const float8 wts = vload8(0, Weights + t * 8);
+        global const float* Bp = (Bias != 0) ? Bias : D;
+        #define Q4M_RED_LD(K_) \
+            const int  ok##K_ = ids.s##K_ >= 0 && ids.s##K_ < E; \
+            const long at##K_ = (long)(ok##K_ ? ids.s##K_ : 0) * N + col; \
+            const float dv##K_ = D[at##K_]; \
+            const float bv##K_ = Bp[at##K_];
+        #define Q4M_RED_ADD(K_) \
+            if (ok##K_) { \
+                const float tot   = slm_val[0][t][K_][lane] + slm_val[1][t][K_][lane]; \
+                const float b     = (Bias != 0) ? bv##K_ : 0.0f; \
+                const float out_e = intel_convert_as_bfloat16_float( \
+                    intel_convert_bfloat16_as_ushort(fma(tot, dv##K_, b))); \
+                sum += out_e * wts.s##K_; \
             }
-        }
+        Q4M_RED_LD(0) Q4M_RED_LD(1) Q4M_RED_LD(2) Q4M_RED_LD(3) Q4M_RED_LD(4) Q4M_RED_LD(5) Q4M_RED_LD(6) Q4M_RED_LD(7)
+        float sum = 0.0f;
+        Q4M_RED_ADD(0) Q4M_RED_ADD(1) Q4M_RED_ADD(2) Q4M_RED_ADD(3) Q4M_RED_ADD(4) Q4M_RED_ADD(5) Q4M_RED_ADD(6) Q4M_RED_ADD(7)
+        #undef Q4M_RED_LD
+        #undef Q4M_RED_ADD
         const float out_sh = intel_convert_as_bfloat16_float(ShOut[(long)t * N + col]);
         Out[(long)t * N + col] = intel_convert_bfloat16_as_ushort(sum + out_sh * ShGate[t]);
     }
