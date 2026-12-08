@@ -2002,7 +2002,10 @@ void Qwen4Engine::alloc_scratch_and_kv() {
 
     // Dense DPAS scratch
     d_xi8_         = l0_.alloc_device((size_t)2 * M * max_lin_k, 64);
-    d_sx_          = l0_.alloc_device((size_t)M * sizeof(float), 64);
+    // One FP32 scale per row. mtp_forward runs mtp_fc_hid_ over hc_count * M rows, so with MTP an M-row
+    // buffer overflowed into neighbouring allocations on prefill chunks longer than M / hc_count tokens.
+    sx_rows_       = cfg_.has_mtp ? cfg_.hc_count * M : M;
+    d_sx_          = l0_.alloc_device((size_t)sx_rows_ * sizeof(float), 64);
     d_ci32_dummy_  = l0_.alloc_device(64, 64);
 
     // LM head & top-K
@@ -2767,6 +2770,10 @@ void Qwen4Engine::launch_ple_linear(void* x, void* w, void* out, int M, int N, i
 }
 
 void Qwen4Engine::launch_linear(const Q4Linear& lin, void* x, void* out, int M, void* x_prerot) {
+    if (M > sx_rows_) {
+        throw std::runtime_error("Fail-closed: launch_linear M=" + std::to_string(M) +
+                                 " exceeds activation-scale scratch rows " + std::to_string(sx_rows_));
+    }
     if (q4_is_i8_tier(lin)) {
         launch_i8_tier_linear(lin, x, out, M, x_prerot);
         return;
