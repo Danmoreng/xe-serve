@@ -53,7 +53,7 @@
 #include <thread>
 #include <unistd.h>
 #include <vector>
-#if defined(__AVX512F__) || defined(__AVX2__)
+#if defined(__AVX512F__) || defined(__AVX2__) || ((defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__)))
 #include <immintrin.h>
 #endif
 
@@ -622,13 +622,22 @@ public:
     // INT8_ROW128: q[i] * bf16_scale, then round-to-nearest-even BF16.
     // bits += 0x7FFF + ((bits >> 16) & 1); bf16 = bits >> 16. Matches f32_to_bf16_rn
     // for every scale bit pattern and every int8 code (subnormals, signed zero, inf, NaN).
-    static inline void decode_int8_row_to_bf16(const uint8_t* src, uint16_t* dst, int hd) {
+    static inline void decode_int8_row_to_bf16_scalar(const uint8_t* src, uint16_t* dst, int hd) {
+        uint16_t sb;
+        std::memcpy(&sb, src + hd, 2);
+        const float sc = bf16_to_f32(sb);
+        const int8_t* q = reinterpret_cast<const int8_t*>(src);
+        for (int i = 0; i < hd; ++i) dst[i] = f32_to_bf16_rn((float)q[i] * sc);
+    }
+
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+    __attribute__((noinline, target("avx512f")))
+    static void decode_int8_row_to_bf16_avx512(const uint8_t* src, uint16_t* dst, int hd) {
         uint16_t sb;
         std::memcpy(&sb, src + hd, 2);
         const float sc = bf16_to_f32(sb);
         const int8_t* q = reinterpret_cast<const int8_t*>(src);
         int i = 0;
-#if defined(__AVX512F__)
         const __m512 scv = _mm512_set1_ps(sc);
         const __m512i rnd = _mm512_set1_epi32(0x7FFF);
         const __m512i one = _mm512_set1_epi32(1);
@@ -641,7 +650,16 @@ public:
             const __m256i packed = _mm512_cvtusepi32_epi16(_mm512_srli_epi32(bits, 16));
             _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), packed);
         }
-#elif defined(__AVX2__)
+        for (; i < hd; ++i) dst[i] = f32_to_bf16_rn((float)q[i] * sc);
+    }
+
+    __attribute__((noinline, target("avx2")))
+    static void decode_int8_row_to_bf16_avx2(const uint8_t* src, uint16_t* dst, int hd) {
+        uint16_t sb;
+        std::memcpy(&sb, src + hd, 2);
+        const float sc = bf16_to_f32(sb);
+        const int8_t* q = reinterpret_cast<const int8_t*>(src);
+        int i = 0;
         const __m256 scv = _mm256_set1_ps(sc);
         const __m256i rnd = _mm256_set1_epi32(0x7FFF);
         const __m256i one = _mm256_set1_epi32(1);
@@ -659,8 +677,36 @@ public:
             const __m256i packed = _mm256_permute4x64_epi64(_mm256_shuffle_epi8(hi, shuf), 0xD8);
             _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), _mm256_castsi256_si128(packed));
         }
-#endif
         for (; i < hd; ++i) dst[i] = f32_to_bf16_rn((float)q[i] * sc);
+    }
+
+    using DecodeInt8Fn = void(*)(const uint8_t*, uint16_t*, int);
+    static inline DecodeInt8Fn select_decode_int8_fn() {
+        const char* force_sc = std::getenv("XE_PLE_SCALAR");
+        if (force_sc && std::atoi(force_sc) != 0) return &decode_int8_row_to_bf16_scalar;
+        __builtin_cpu_init();
+        if (__builtin_cpu_supports("avx512f")) return &decode_int8_row_to_bf16_avx512;
+        if (__builtin_cpu_supports("avx2"))    return &decode_int8_row_to_bf16_avx2;
+        return &decode_int8_row_to_bf16_scalar;
+    }
+
+    static inline const char* active_int8_isa_name() {
+        const DecodeInt8Fn fn = select_decode_int8_fn();
+        if (fn == &decode_int8_row_to_bf16_avx512) return "avx512";
+        if (fn == &decode_int8_row_to_bf16_avx2)   return "avx2";
+        return "scalar";
+    }
+#else
+    static inline const char* active_int8_isa_name() { return "scalar"; }
+#endif
+
+    static inline void decode_int8_row_to_bf16(const uint8_t* src, uint16_t* dst, int hd) {
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+        static const DecodeInt8Fn fn = select_decode_int8_fn();
+        fn(src, dst, hd);
+#else
+        decode_int8_row_to_bf16_scalar(src, dst, hd);
+#endif
     }
 
     // Decodes one head row (`head_dim` BF16 values) from `row_bytes` raw bytes.

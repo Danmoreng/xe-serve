@@ -30,13 +30,8 @@ static int g_pass = 0, g_fail = 0;
     else { ++g_fail; std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); } \
 } while (0)
 
-#if defined(__AVX512F__)
-static const char* kIsa = "avx512";
-#elif defined(__AVX2__)
-static const char* kIsa = "avx2";
-#else
-static const char* kIsa = "scalar";
-#endif
+static const char* active_isa() { return Qwen4NgramTable::active_int8_isa_name(); }
+#define kIsa active_isa()
 
 // Independent of Qwen4NgramTable::f32_to_bf16_rn so a shared bug cannot hide.
 static uint16_t ref_rne(float f) {
