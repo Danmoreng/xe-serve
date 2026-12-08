@@ -4429,15 +4429,15 @@ kernel void qwen4_hc_up_i8_xmx_mix(
 //     Grid: (ceil(C / 256), ceil(M / 16), 1), Local: (256, 1, 1)
 // =========================================================================
 kernel void qwen4_gdn_conv_silu_prefill_bf16(
-    global const ushort* restrict raw_in,    // [M, in_stride] BF16
+    global const ushort* restrict raw_in,    // [M_full, in_stride] BF16
     global const ushort* restrict conv_w,    // [C, 4] BF16
     global ushort*       restrict conv_ring, // [16, C] BF16
     global ushort*       restrict qkv_conv,  // [M, C] BF16
-    global const int*    restrict positions, // [M]
+    global const int*    restrict positions, // [M_full]
     const int M,
     const int C,
     const int in_stride,
-    const int commit_ring
+    const int t_off
 ) {
     // v2: 16 SGs x 128 channels/SG = 2048 channels/WG via subgroup-uniform us8 block IO.
     int c0    = (int)get_group_id(0) * 2048;
@@ -4493,14 +4493,14 @@ kernel void qwen4_gdn_conv_silu_prefill_bf16(
             } \
         } \
     }
-    LOAD_HALO8(m0 - 3, x0);
-    LOAD_HALO8(m0 - 2, x1);
-    LOAD_HALO8(m0 - 1, x2);
+    LOAD_HALO8(t_off + m0 - 3, x0);
+    LOAD_HALO8(t_off + m0 - 2, x1);
+    LOAD_HALO8(t_off + m0 - 1, x2);
     #undef LOAD_HALO8
 
     if (cbase + 128 <= C) {
         for (int m = m0; m < m_end; ++m) {
-            ushort8 rb = intel_sub_group_block_read_us8(raw_in + (long)m * in_stride + cbase);
+            ushort8 rb = intel_sub_group_block_read_us8(raw_in + (long)(t_off + m) * in_stride + cbase);
             float x3[8], y[8];
             x3[0] = bf16_to_f32(rb.s0); x3[1] = bf16_to_f32(rb.s1);
             x3[2] = bf16_to_f32(rb.s2); x3[3] = bf16_to_f32(rb.s3);
@@ -4522,7 +4522,7 @@ kernel void qwen4_gdn_conv_silu_prefill_bf16(
             for (int j = 0; j < 8; ++j) {
                 int cc = cbase + j * 16 + lane;
                 if (cc >= C) continue;
-                float x3 = bf16_to_f32(raw_in[(long)m * in_stride + cc]);
+                float x3 = bf16_to_f32(raw_in[(long)(t_off + m) * in_stride + cc]);
                 float s = fma(x0[j], w0[j], fma(x1[j], w1[j], fma(x2[j], w2[j], x3 * w3[j])));
                 qkv_conv[(long)m * C + cc] = f32_to_bf16(s / (1.0f + exp(-s)));
                 x0[j] = x1[j]; x1[j] = x2[j]; x2[j] = x3;

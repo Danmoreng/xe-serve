@@ -3358,6 +3358,67 @@ void Qwen4Engine::launch_gdn_wy(void* S_state, int M, int Hk, int Hv, int commit
     }
 }
 
+void Qwen4Engine::launch_gdn_wy_l2_pipe(const Q4LayerWeights& lw, int M, int Hk, int Hv,
+                                        int c_qkv, int in_stride, int z_off, int ab_stride,
+                                        int commit_flag, void* out_buf) {
+    // Track A3 Win B: Pipeline conv1d -> prep_qkab -> wy_prep -> wy_recur -> norm_had_actq8 inside
+    // sub-token slices (default 512 tokens: sweeps 128..1024 peaked at 512, +150 tok/s over 256
+    // by halving S_state reloads and L0 kernel barriers while keeping intermediates L2-hot).
+    static const int sub_env = [] { const char* e = std::getenv("XE_WY_SUB"); return e ? std::atoi(e) : 512; }();
+    const int sub = (commit_flag && sub_env >= 64) ? (sub_env & ~63) : M;
+    const size_t o_row = (size_t)Hv * cfg_.gdn_v_head_dim;
+    const int write_out = 1;
+
+    const bool g_is_i8_had = q4_is_i8_tier(lw.gdn_out_proj) && lw.gdn_out_proj.had_block == 128;
+    const int g_had_m_max = (g_is_i8_had && d_i8_x_rot_ != nullptr) ? max_batch_ : ((use_xmx_dense_ || g_is_i8_had) ? 16 : minv_m_max_);
+    const bool fuse_out_actq8 = (M >= 1 && M <= g_had_m_max &&
+                                 (g_is_i8_had || ((!use_dpas_m1_ || use_xmx_dense_) && lw.gdn_out_proj.bits == 4)) &&
+                                 (Hv * cfg_.gdn_v_head_dim) == lw.gdn_out_proj.K &&
+                                 std::getenv("XE_NO_D1B") == nullptr &&
+                                 i8_tier_uses_w8a8_pre(lw.gdn_out_proj, M) &&
+                                 k_gdn_norm_had_actq8_ != nullptr);
+    void* gsigns = fuse_out_actq8 ? (lw.gdn_out_proj.signs ? lw.gdn_out_proj.signs : signs_by_k_.at(lw.gdn_out_proj.K)) : nullptr;
+
+    for (int t0 = 0; t0 < M; t0 += sub) {
+        const int ms = std::min(sub, M - t0);
+        const int n_chunks = (ms + 63) / 64;
+        l0_.launch(k_gdn_conv_pre_, (uint32_t)((c_qkv + 2047) / 2048), (uint32_t)((ms + 15) / 16), 1, 256, 1, 1,
+                   d_qkvz_, lw.conv1d_w, lw.conv_ring, d_qkv_conv_, d_positions_,
+                   ms, c_qkv, in_stride, t0);
+        l0_.launch(k_gdn_prep_qkab_, (uint32_t)((ms + 3) / 4), (uint32_t)Hk, 1, 64, 1, 1,
+                   d_qkv_conv_, static_cast<uint16_t*>(d_ab_) + (size_t)t0 * ab_stride,
+                   lw.A_log, lw.dt_bias,
+                   d_gdn_qn_, d_gdn_kn_, d_gdn_dec_, d_gdn_bet_, ms, Hk, Hv, ab_stride);
+        l0_.launch(k_gdn_wy_prep_, (uint32_t)n_chunks, (uint32_t)Hv, 1, 128, 1, 1,
+                   d_qkv_conv_, d_gdn_qn_, d_gdn_kn_, d_gdn_dec_, d_gdn_bet_,
+                   d_wy_w_, d_wy_u_, d_wy_kd_, d_wy_qd_, d_wy_qk_, d_wy_gend_,
+                   ms, Hk, Hv, n_chunks);
+        void* o_dst = fuse_out_actq8
+            ? d_gdn_o_
+            : static_cast<void*>(static_cast<uint16_t*>(d_gdn_o_) + (size_t)t0 * o_row);
+        l0_.launch(k_gdn_wy_recur_, 4u, (uint32_t)Hv, 1, 128, 1, 1,
+                   d_wy_w_, d_wy_u_, d_wy_kd_, d_wy_qd_, d_wy_qk_, d_wy_gend_,
+                   lw.S_state, o_dst, ms, Hv, n_chunks, commit_flag, write_out);
+        if (fuse_out_actq8) {
+            l0_.launch(k_gdn_norm_had_actq8_, (uint32_t)ms, 1, 1, 256, 1, 1,
+                       d_gdn_o_, static_cast<uint16_t*>(d_qkvz_) + (size_t)t0 * in_stride,
+                       lw.gdn_norm_w, gsigns,
+                       static_cast<int8_t*>(d_xi8_) + (size_t)t0 * o_row,
+                       static_cast<float*>(d_sx_) + t0,
+                       z_off, in_stride, Hv, ms, cfg_.rms_norm_eps);
+        }
+    }
+    if (commit_flag) {
+        l0_.launch(k_gdn_conv_commit_, (uint32_t)((c_qkv + 255) / 256), 3u, 1, 256, 1, 1,
+                   d_qkvz_, lw.conv_ring, d_positions_, M, c_qkv, in_stride);
+    }
+    if (fuse_out_actq8) {
+        launch_linear(lw.gdn_out_proj, d_gdn_y_, out_buf, M, d_xi8_);
+    } else {
+        launch_gdn_output(lw, M, z_off, in_stride, Hv, true, out_buf);
+    }
+}
+
 void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M, int bucket, void* x_prerot, int pos_max_hint) {
     const int num_splits = bucket_splits(bucket);
     const bool use_sparse = (bucket >= 2);
@@ -3605,7 +3666,8 @@ void Qwen4Engine::launch_qsa_output(const Q4LayerWeights& lw, void* out, int M, 
     }
 }
 
-void Qwen4Engine::launch_gdn_output(const Q4LayerWeights& lw, int M, int z_off, int in_stride, int Hv, bool fuse_had) {
+void Qwen4Engine::launch_gdn_output(const Q4LayerWeights& lw, int M, int z_off, int in_stride, int Hv, bool fuse_had, void* out_buf) {
+    void* dst = out_buf ? out_buf : d_blk_out_;
     const bool g_is_i8_had = q4_is_i8_tier(lw.gdn_out_proj) && lw.gdn_out_proj.had_block == 128;
     const int dense_rot_cap = std::max(max_decode_batch_, 16);
     const int g_had_m_max = (g_is_i8_had && d_i8_x_rot_ != nullptr) ? max_batch_ : ((use_xmx_dense_ || g_is_i8_had) ? 16 : minv_m_max_);
@@ -3615,17 +3677,17 @@ void Qwen4Engine::launch_gdn_output(const Q4LayerWeights& lw, int M, int z_off, 
         if (i8_tier_uses_w8a8_pre(lw.gdn_out_proj, M) && k_gdn_norm_had_actq8_ != nullptr) {
             l0_.launch(k_gdn_norm_had_actq8_, (uint32_t)M, 1, 1, 256, 1, 1,
                        d_gdn_o_, d_qkvz_, lw.gdn_norm_w, gsigns, d_xi8_, d_sx_, z_off, in_stride, Hv, M, cfg_.rms_norm_eps);
-            launch_linear(lw.gdn_out_proj, d_gdn_y_, d_blk_out_, M, d_xi8_);
+            launch_linear(lw.gdn_out_proj, d_gdn_y_, dst, M, d_xi8_);
         } else {
             void* grot_dst = (M <= dense_rot_cap) ? d_dense_x_rot_ : d_i8_x_rot_;
             l0_.launch(k_gdn_norm_had_, (uint32_t)Hv, (uint32_t)((M + 7) / 8), 1, 128, 1, 1,
                        d_gdn_o_, d_qkvz_, lw.gdn_norm_w, gsigns, grot_dst, z_off, in_stride, Hv, M, cfg_.rms_norm_eps);
-            launch_linear(lw.gdn_out_proj, d_gdn_y_, d_blk_out_, M, grot_dst);
+            launch_linear(lw.gdn_out_proj, d_gdn_y_, dst, M, grot_dst);
         }
     } else {
         l0_.launch(k_gdn_norm_sig_, (uint32_t)((Hv + 7) / 8), (uint32_t)M, 1, 128, 1, 1,
                    d_gdn_o_, d_qkvz_, lw.gdn_norm_w, d_gdn_y_, z_off, in_stride, Hv, cfg_.rms_norm_eps);
-        launch_linear(lw.gdn_out_proj, d_gdn_y_, d_blk_out_, M);
+        launch_linear(lw.gdn_out_proj, d_gdn_y_, dst, M);
     }
 }
 
@@ -5193,53 +5255,38 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                     int in_stride = c_qkv + Hv * cfg_.gdn_v_head_dim, z_off = c_qkv;
                     launch_linear(lw.in_proj_qkvz, d_mixed_, d_qkvz_, Mc, attn_xr);
                     launch_bf16_linear(d_mixed_, lw.in_proj_ab_w, d_ab_, Mc, ab_stride, H);
-                    int no_commit = 0;
-                    l0_.launch(k_gdn_conv_pre_, (uint32_t)((c_qkv + 2047) / 2048), (uint32_t)((Mc + 15) / 16), 1, 256, 1, 1,
-                               d_qkvz_, lw.conv1d_w, lw.conv_ring, d_qkv_conv_, d_positions_,
-                               Mc, c_qkv, in_stride, no_commit);
-                    l0_.launch(k_gdn_conv_commit_, (uint32_t)((c_qkv + 255) / 256), 3u, 1, 256, 1, 1,
-                               d_qkvz_, lw.conv_ring, d_positions_, Mc, c_qkv, in_stride);
-                    int write_out = 1;
-                    if (Mc >= 64 && std::getenv("XE_NO_WY_GDN") == nullptr) {
-                        l0_.launch(k_gdn_prep_qkab_, (uint32_t)((Mc + 3) / 4), (uint32_t)Hk, 1, 64, 1, 1,
-                                   d_qkv_conv_, d_ab_, lw.A_log, lw.dt_bias,
-                                   d_gdn_qn_, d_gdn_kn_, d_gdn_dec_, d_gdn_bet_, Mc, Hk, Hv, ab_stride);
-                        launch_gdn_wy(lw.S_state, Mc, Hk, Hv, commit_flag);
-                    } else if (use_gdn_fast_m8_ && Mc >= 2 && Mc <= 16) {
-                        l0_.launch(k_gdn_step_m8_, (uint32_t)Hv, 4u, 1, 128, 1, 1,
-                                   d_qkv_conv_, d_ab_, lw.A_log, lw.dt_bias, lw.S_state, d_gdn_o_,
-                                   Mc, Hk, Hv, ab_stride, commit_flag, write_out);
-                    } else if (Mc >= 8 && Mc > minv_m_max_) {
-                        l0_.launch(k_gdn_prep_qkab_, (uint32_t)((Mc + 3) / 4), (uint32_t)Hk, 1, 64, 1, 1,
-                                   d_qkv_conv_, d_ab_, lw.A_log, lw.dt_bias,
-                                   d_gdn_qn_, d_gdn_kn_, d_gdn_dec_, d_gdn_bet_, Mc, Hk, Hv, ab_stride);
-                        l0_.launch(k_gdn_step_pipe_, (uint32_t)Hv, 4u, 1, 128, 1, 1,
-                                   d_qkv_conv_, d_gdn_qn_, d_gdn_kn_, d_gdn_dec_, d_gdn_bet_,
-                                   lw.S_state, d_gdn_o_, Mc, Hk, Hv, commit_flag, write_out);
+                    if (Mc >= 64 && commit_flag && std::getenv("XE_NO_WY_GDN") == nullptr && std::getenv("XE_NO_GDN_L2_PIPE") == nullptr) {
+                        launch_gdn_wy_l2_pipe(lw, Mc, Hk, Hv, c_qkv, in_stride, z_off, ab_stride, commit_flag, blk_out);
                     } else {
-                        l0_.launch(k_gdn_step_, (uint32_t)Hv, 16u, 1, 128, 1, 1,
-                                   d_qkv_conv_, d_ab_, lw.A_log, lw.dt_bias, lw.S_state, d_gdn_o_,
-                                   Mc, Hk, Hv, ab_stride, commit_flag, write_out);
-                    }
-                    const bool g_is_i8_had = q4_is_i8_tier(lw.gdn_out_proj) && lw.gdn_out_proj.had_block == 128;
-                    const int g_had_m_max = (g_is_i8_had && d_i8_x_rot_ != nullptr) ? max_batch_ : ((use_xmx_dense_ || g_is_i8_had) ? 16 : minv_m_max_);
-                    if (Mc >= 1 && Mc <= g_had_m_max && (g_is_i8_had || ((!use_dpas_m1_ || use_xmx_dense_) && lw.gdn_out_proj.bits == 4)) &&
-                        (Hv * cfg_.gdn_v_head_dim) == lw.gdn_out_proj.K && std::getenv("XE_NO_D1B") == nullptr) {
-                        void* gsigns = lw.gdn_out_proj.signs ? lw.gdn_out_proj.signs : signs_by_k_.at(lw.gdn_out_proj.K);
-                        if (i8_tier_uses_w8a8_pre(lw.gdn_out_proj, Mc) && k_gdn_norm_had_actq8_ != nullptr) {
-                            l0_.launch(k_gdn_norm_had_actq8_, (uint32_t)Mc, 1, 1, 256, 1, 1,
-                                       d_gdn_o_, d_qkvz_, lw.gdn_norm_w, gsigns, d_xi8_, d_sx_, z_off, in_stride, Hv, Mc, cfg_.rms_norm_eps);
-                            launch_linear(lw.gdn_out_proj, d_gdn_y_, blk_out, Mc, d_xi8_);
+                        int no_commit = 0;
+                        l0_.launch(k_gdn_conv_pre_, (uint32_t)((c_qkv + 2047) / 2048), (uint32_t)((Mc + 15) / 16), 1, 256, 1, 1,
+                                   d_qkvz_, lw.conv1d_w, lw.conv_ring, d_qkv_conv_, d_positions_,
+                                   Mc, c_qkv, in_stride, no_commit);
+                        l0_.launch(k_gdn_conv_commit_, (uint32_t)((c_qkv + 255) / 256), 3u, 1, 256, 1, 1,
+                                   d_qkvz_, lw.conv_ring, d_positions_, Mc, c_qkv, in_stride);
+                        int write_out = 1;
+                        if (Mc >= 64 && std::getenv("XE_NO_WY_GDN") == nullptr) {
+                            l0_.launch(k_gdn_prep_qkab_, (uint32_t)((Mc + 3) / 4), (uint32_t)Hk, 1, 64, 1, 1,
+                                       d_qkv_conv_, d_ab_, lw.A_log, lw.dt_bias,
+                                       d_gdn_qn_, d_gdn_kn_, d_gdn_dec_, d_gdn_bet_, Mc, Hk, Hv, ab_stride);
+                            launch_gdn_wy(lw.S_state, Mc, Hk, Hv, commit_flag);
+                        } else if (use_gdn_fast_m8_ && Mc >= 2 && Mc <= 16) {
+                            l0_.launch(k_gdn_step_m8_, (uint32_t)Hv, 4u, 1, 128, 1, 1,
+                                       d_qkv_conv_, d_ab_, lw.A_log, lw.dt_bias, lw.S_state, d_gdn_o_,
+                                       Mc, Hk, Hv, ab_stride, commit_flag, write_out);
+                        } else if (Mc >= 8 && Mc > minv_m_max_) {
+                            l0_.launch(k_gdn_prep_qkab_, (uint32_t)((Mc + 3) / 4), (uint32_t)Hk, 1, 64, 1, 1,
+                                       d_qkv_conv_, d_ab_, lw.A_log, lw.dt_bias,
+                                       d_gdn_qn_, d_gdn_kn_, d_gdn_dec_, d_gdn_bet_, Mc, Hk, Hv, ab_stride);
+                            l0_.launch(k_gdn_step_pipe_, (uint32_t)Hv, 4u, 1, 128, 1, 1,
+                                       d_qkv_conv_, d_gdn_qn_, d_gdn_kn_, d_gdn_dec_, d_gdn_bet_,
+                                       lw.S_state, d_gdn_o_, Mc, Hk, Hv, commit_flag, write_out);
                         } else {
-                            void* grot_dst = (Mc <= 16) ? d_dense_x_rot_ : d_i8_x_rot_;
-                            l0_.launch(k_gdn_norm_had_, (uint32_t)Hv, (uint32_t)((Mc + 7) / 8), 1, 128, 1, 1,
-                                       d_gdn_o_, d_qkvz_, lw.gdn_norm_w, gsigns, grot_dst, z_off, in_stride, Hv, Mc, cfg_.rms_norm_eps);
-                            launch_linear(lw.gdn_out_proj, d_gdn_y_, blk_out, Mc, grot_dst);
+                            l0_.launch(k_gdn_step_, (uint32_t)Hv, 16u, 1, 128, 1, 1,
+                                       d_qkv_conv_, d_ab_, lw.A_log, lw.dt_bias, lw.S_state, d_gdn_o_,
+                                       Mc, Hk, Hv, ab_stride, commit_flag, write_out);
                         }
-                    } else {
-                        l0_.launch(k_gdn_norm_sig_, (uint32_t)((Hv + 7) / 8), (uint32_t)Mc, 1, 128, 1, 1,
-                                   d_gdn_o_, d_qkvz_, lw.gdn_norm_w, d_gdn_y_, z_off, in_stride, Hv, cfg_.rms_norm_eps);
-                        launch_linear(lw.gdn_out_proj, d_gdn_y_, blk_out, Mc);
+                        launch_gdn_output(lw, Mc, z_off, in_stride, Hv, true, blk_out);
                     }
                 } else {
                     launch_qsa(lw, d_mixed_, blk_out, Mc, bucket, attn_xr, pos0 + sc_tok0 + c_off[(size_t)c] + Mc - 1);
@@ -5987,57 +6034,62 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
                 prof_mark(t_gdn_ms, tp);
             } else {
             launch_bf16_linear(d_mixed_, lw.in_proj_ab_w, d_ab_, M, ab_stride, H);
-            bool conv_fused_ab = false;
-            if (M > max_decode_batch_ && !save_flag) {
-                int no_commit = 0;
-                l0_.launch(k_gdn_conv_pre_, (uint32_t)((c_qkv + 2047) / 2048), (uint32_t)((M + 15) / 16), 1, 256, 1, 1,
-                           d_qkvz_, lw.conv1d_w, lw.conv_ring, d_qkv_conv_, d_positions_,
-                           M, c_qkv, in_stride, no_commit);
-                if (commit_flag) {
-                    l0_.launch(k_gdn_conv_commit_, (uint32_t)((c_qkv + 255) / 256), 3u, 1, 256, 1, 1,
-                               d_qkvz_, lw.conv_ring, d_positions_, M, c_qkv, in_stride);
+            if (M >= 64 && M > max_decode_batch_ && !save_flag && commit_flag &&
+                std::getenv("XE_NO_WY_GDN") == nullptr && std::getenv("XE_NO_GDN_L2_PIPE") == nullptr) {
+                launch_gdn_wy_l2_pipe(lw, M, Hk, Hv, c_qkv, in_stride, z_off, ab_stride, commit_flag, d_blk_out_);
+            } else {
+                bool conv_fused_ab = false;
+                if (M > max_decode_batch_ && !save_flag) {
+                    int no_commit = 0;
+                    l0_.launch(k_gdn_conv_pre_, (uint32_t)((c_qkv + 2047) / 2048), (uint32_t)((M + 15) / 16), 1, 256, 1, 1,
+                               d_qkvz_, lw.conv1d_w, lw.conv_ring, d_qkv_conv_, d_positions_,
+                               M, c_qkv, in_stride, no_commit);
+                    if (commit_flag) {
+                        l0_.launch(k_gdn_conv_commit_, (uint32_t)((c_qkv + 255) / 256), 3u, 1, 256, 1, 1,
+                                   d_qkvz_, lw.conv_ring, d_positions_, M, c_qkv, in_stride);
+                    }
+                } else if (use_gdn_fast_m8_ && M >= 2 && M <= 12) {
+                    l0_.launch(k_gdn_conv_m8_, (uint32_t)((c_qkv + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
+                               d_qkvz_, lw.conv1d_w, lw.conv_ring, d_qkv_conv_,
+                               save_flag ? lw.raw_qkv_save : d_dummy_,
+                               d_ab_, save_flag ? lw.ab_save : d_dummy_,
+                               d_positions_, M, c_qkv, in_stride, ab_stride, commit_flag, save_flag);
+                    conv_fused_ab = true;
+                } else {
+                    l0_.launch(k_gdn_conv_, (uint32_t)((c_qkv + 255) / 256), 1, 1, 256, 1, 1,
+                               d_qkvz_, lw.conv1d_w, lw.conv_ring, d_qkv_conv_,
+                               save_flag ? lw.raw_qkv_save : d_dummy_,
+                               d_dummy_, d_positions_, M, c_qkv, in_stride, 0, 0, commit_flag, save_flag);
                 }
-            } else if (use_gdn_fast_m8_ && M >= 2 && M <= 12) {
-                l0_.launch(k_gdn_conv_m8_, (uint32_t)((c_qkv + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
-                           d_qkvz_, lw.conv1d_w, lw.conv_ring, d_qkv_conv_,
-                           save_flag ? lw.raw_qkv_save : d_dummy_,
-                           d_ab_, save_flag ? lw.ab_save : d_dummy_,
-                           d_positions_, M, c_qkv, in_stride, ab_stride, commit_flag, save_flag);
-                conv_fused_ab = true;
-            } else {
-                l0_.launch(k_gdn_conv_, (uint32_t)((c_qkv + 255) / 256), 1, 1, 256, 1, 1,
-                           d_qkvz_, lw.conv1d_w, lw.conv_ring, d_qkv_conv_,
-                           save_flag ? lw.raw_qkv_save : d_dummy_,
-                           d_dummy_, d_positions_, M, c_qkv, in_stride, 0, 0, commit_flag, save_flag);
+                if (save_flag && !conv_fused_ab) {
+                    l0_.d2d(lw.ab_save, d_ab_, (size_t)M * ab_stride * 2);
+                }
+                int write_out = 1;
+                if (M >= 64 && std::getenv("XE_NO_WY_GDN") == nullptr) {
+                    l0_.launch(k_gdn_prep_qkab_, (uint32_t)((M + 3) / 4), (uint32_t)Hk, 1, 64, 1, 1,
+                               d_qkv_conv_, d_ab_, lw.A_log, lw.dt_bias,
+                               d_gdn_qn_, d_gdn_kn_, d_gdn_dec_, d_gdn_bet_, M, Hk, Hv, ab_stride);
+                    launch_gdn_wy(lw.S_state, M, Hk, Hv, commit_flag);
+                } else if (use_gdn_fast_m8_ && M >= 2 && M <= 16) {
+                    l0_.launch(k_gdn_step_m8_, (uint32_t)Hv, 4u, 1, 128, 1, 1,
+                               d_qkv_conv_, d_ab_, lw.A_log, lw.dt_bias, lw.S_state, d_gdn_o_,
+                               M, Hk, Hv, ab_stride, commit_flag, write_out);
+                } else if (M >= 8 && M > minv_m_max_) {
+                    // Pipelined recurrence only above the M-invariant range: M <= minv_m_max_ runs the
+                    // serial step so verify rows match M=1 decode bit for bit.
+                    l0_.launch(k_gdn_prep_qkab_, (uint32_t)((M + 3) / 4), (uint32_t)Hk, 1, 64, 1, 1,
+                               d_qkv_conv_, d_ab_, lw.A_log, lw.dt_bias,
+                               d_gdn_qn_, d_gdn_kn_, d_gdn_dec_, d_gdn_bet_, M, Hk, Hv, ab_stride);
+                    l0_.launch(k_gdn_step_pipe_, (uint32_t)Hv, 4u, 1, 128, 1, 1,
+                               d_qkv_conv_, d_gdn_qn_, d_gdn_kn_, d_gdn_dec_, d_gdn_bet_,
+                               lw.S_state, d_gdn_o_, M, Hk, Hv, commit_flag, write_out);
+                } else {
+                    l0_.launch(k_gdn_step_, (uint32_t)Hv, 16u, 1, 128, 1, 1,
+                               d_qkv_conv_, d_ab_, lw.A_log, lw.dt_bias, lw.S_state, d_gdn_o_,
+                               M, Hk, Hv, ab_stride, commit_flag, write_out);
+                }
+                launch_gdn_output(lw, M, z_off, in_stride, Hv, true);
             }
-            if (save_flag && !conv_fused_ab) {
-                l0_.d2d(lw.ab_save, d_ab_, (size_t)M * ab_stride * 2);
-            }
-            int write_out = 1;
-            if (M >= 64 && std::getenv("XE_NO_WY_GDN") == nullptr) {
-                l0_.launch(k_gdn_prep_qkab_, (uint32_t)((M + 3) / 4), (uint32_t)Hk, 1, 64, 1, 1,
-                           d_qkv_conv_, d_ab_, lw.A_log, lw.dt_bias,
-                           d_gdn_qn_, d_gdn_kn_, d_gdn_dec_, d_gdn_bet_, M, Hk, Hv, ab_stride);
-                launch_gdn_wy(lw.S_state, M, Hk, Hv, commit_flag);
-            } else if (use_gdn_fast_m8_ && M >= 2 && M <= 16) {
-                l0_.launch(k_gdn_step_m8_, (uint32_t)Hv, 4u, 1, 128, 1, 1,
-                           d_qkv_conv_, d_ab_, lw.A_log, lw.dt_bias, lw.S_state, d_gdn_o_,
-                           M, Hk, Hv, ab_stride, commit_flag, write_out);
-            } else if (M >= 8 && M > minv_m_max_) {
-                // Pipelined recurrence only above the M-invariant range: M <= minv_m_max_ runs the
-                // serial step so verify rows match M=1 decode bit for bit.
-                l0_.launch(k_gdn_prep_qkab_, (uint32_t)((M + 3) / 4), (uint32_t)Hk, 1, 64, 1, 1,
-                           d_qkv_conv_, d_ab_, lw.A_log, lw.dt_bias,
-                           d_gdn_qn_, d_gdn_kn_, d_gdn_dec_, d_gdn_bet_, M, Hk, Hv, ab_stride);
-                l0_.launch(k_gdn_step_pipe_, (uint32_t)Hv, 4u, 1, 128, 1, 1,
-                           d_qkv_conv_, d_gdn_qn_, d_gdn_kn_, d_gdn_dec_, d_gdn_bet_,
-                           lw.S_state, d_gdn_o_, M, Hk, Hv, commit_flag, write_out);
-            } else {
-                l0_.launch(k_gdn_step_, (uint32_t)Hv, 16u, 1, 128, 1, 1,
-                           d_qkv_conv_, d_ab_, lw.A_log, lw.dt_bias, lw.S_state, d_gdn_o_,
-                           M, Hk, Hv, ab_stride, commit_flag, write_out);
-            }
-            launch_gdn_output(lw, M, z_off, in_stride, Hv, true);
             if (fuse_ar) pending_ar = true; else if (!sp_l) enqueue_tp_allreduce(d_blk_out_, M);
             prof_mark(t_gdn_ms, tp);
             }
