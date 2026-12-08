@@ -1146,7 +1146,7 @@ void Qwen4DFlash2Drafter::enqueue_propose(int K, int splits) {
                        d_norm_, d_conv_coeff_, lw.mlp_base_kernel, d_conv_out_,
                        B, H, cfg_.conv_group_size, pre_side);
             launch_proj(d_conv_out_, lw.gate_up, lw.gate_up_i8, d_mlp_gu_, B, 2 * I, H);
-            l0_.launch(k_silu_mul_, (uint32_t)((I + 255) / 256), (uint32_t)B, 1, 256, 1, 1,
+            l0_.launch(k_silu_mul_, (uint32_t)((I + 2047) / 2048), (uint32_t)B, 1, 256, 1, 1,
                        d_mlp_gu_, d_mlp_act_, I);
             launch_proj(d_mlp_act_, lw.down, lw.down_i8, d_o_out_, B, H, I);
             l0_.launch(k_gconv_, (uint32_t)((H + 255) / 256), (uint32_t)B, 1, 256, 1, 1,

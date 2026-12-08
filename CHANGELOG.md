@@ -15,15 +15,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Multi-GPU shared L0 context teardown:** `Qwen4TPGroup`, `Qwen3HybridTPGroup`, and `Qwen4PPGroup` now unwind constructor failures and destroy `l0s_` in reverse rank order after clearing `ranks_`, avoiding shared-context use-after-free on partial init.
 
 ### Changed
+- **Qwen3 hybrid (`Qwen3.8-27B`) prefill & decode kernel overhaul:**
+  - **256M×256N (`Local=512`) / 128M×256N (`Local=256`) W3A8 & W4A8 XMX prefill kernels** (`xebit3_dpas_m256_n256` in `kernels/xebit3_kernels.cl`, `hf_dpas_m256_n256` in `kernels/hf_int4_kernels.cl`): `64M×32N`/SG tiles with value-returning 2D block reads (`u16_m32k16v2`, `u32_m8k16v1`), 3-op 16-bit-scale SWAR unpack, 4× L1 weight sharing across M-SGs, `PANEL_N=8` L2 swizzle, and deduplicated prefetches (`XE_NO_M256_DPAS=1` A/B fallback).
+  - **Vectorized BF16 elementwise & norm kernels:** `silu_mul_bf16` (`kernels/xe2_ops.cl`) and `qwen3_attn_gate_mul_bf16` (`kernels/qwen3_gdn.cl`) now process 8 BF16 elements/thread via `uint4`; `qwen3_rmsnorm_1pw_bf16`, `qwen3_add_rmsnorm_1pw_bf16`, and `qwen3_add_rmsnorm_1pw_tap_bf16` use `uint4` with 4×`uint4` register caching (single-pass for `H <= 8192`) and a single SLM barrier; `qwen3_gdn_norm_gate_bf16` uses 1 sub-group per head (`Local=16`) with 256-byte block reads/writes, 0 SLM, and 0 barriers.
+  - **Fused prefill activation + FWHT-128 + INT8 ActQ kernels** (`qwen3_rmsnorm_1pw_fwht128_actq`, `qwen3_add_rmsnorm_1pw_fwht128_actq`, `qwen3_gdn_norm_gate_fwht128_actq`, `qwen3_silu_mul_fwht128_actq` `Local=512`, `qwen3_attn_gate_mul_fwht128_actq`): eliminate all 256 separate `fused_fwht128_actq` launches and intermediate BF16 DRAM writes/reads during `M > 8` prefill (`XE_NO_FUSED_ACTQ=1` opt-out).
 - **Qwen3 hybrid `--tp 2`:** each GPU projects its own vocabulary rows. Greedy and top-k sampling merge the
-  rank-local top-64; full-logit requests still return the global vocabulary. BF16 remains the default.
-  `XE_Q3_INT8_HEAD=1` uses row-wise INT8 weights with BF16 activations (changes logits).
+  rank-local top-64; full-logit requests still return the global vocabulary. BF16 remains the default;
+  `--int8-lm-head` / `XE_Q3_INT8_HEAD=1` / `XE_INT8_LMH=1` selects row-wise W8A16 INT8 `lm_head`.
   Under TP, decode stripes wide hidden rows across workgroups, and `M=1..8` can replay recorded command lists
   with `--dpas-m1` or DFlash taps.
 - **Experimental Qwen3 TP prefill:** `XE_Q3_TP_SP=1` splits residual updates across token rows. For chunks
   divisible by 256 on two cards with copy engines, each GPU sends its normalized rows while projecting
-  those same rows locally. `XE_Q3_TP_BCS=0` uses in-order RS/AG for comparison.
-  DFlash tap capture uses full all-reduce. Both transports still need native two-card parity and timing runs.
+  those same rows locally (`XE_Q3_TP_BCS=0` uses in-order RS/AG for comparison).
 - **Qwen3 hybrid (`Qwen3.8-27B`) prefill:** `--prefill-chunk` now goes up to `4096` (was `128`). The default is
   sized from free VRAM (`128`..`2048`). Long prompts use the chunked (WY) GDN path (`XE_WY_SUB`, default `512`;
   `XE_NO_WY_GDN=1` turns it off), and chunks over `8` tokens use the 256-GRF XMX attention kernel. Prefill logits are

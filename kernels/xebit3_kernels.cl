@@ -670,3 +670,185 @@ kernel void NAME(                                                               
 
 DEFINE_XEBIT3_DPAS_TALL128(xebit3_dpas_m128_n16_wg8,  8, 8)
 DEFINE_XEBIT3_DPAS_TALL128(xebit3_dpas_m128_n16,     16, 8)
+
+// =========================================================================
+// 4. HIGH-OCCUPANCY 256Mx256N (Local=512) / 128Mx256N (Local=256) W3A8 XMX
+//    PREFILL KERNEL (64Mx32N/SG, 256-GRF, ~202 GRF peak, 0-spill!)
+//    - Value-returning 2D block reads (zero staging GRF copies before DPAS)
+//    - 3-op 16-bit-scale SWAR unpack (dword x word mul, bit-exact with swar_unpack4_x3)
+//    - 4x L1 W sharing across M-SGs (Local=512) + 8x L1 A sharing + PANEL_N=8 L2 swizzle
+//    - Deduplicated prefetches (only M-SG 0 prefetches W, only N-SG 0 prefetches A)
+//    - Handles arbitrary M, any N % 16 == 0 (including odd N/16), any K % 64 == 0
+// =========================================================================
+typedef ushort x3_ushort64 __attribute__((ext_vector_type(64)));
+x3_ushort64 __builtin_IB_subgroup_block_read_flat_u16_m32k16v2(long base, int width_m1, int height_m1, int pitch_m1, int2 coord);
+uint8       __builtin_IB_subgroup_block_read_flat_u32_m8k16v1(long base, int width_m1, int height_m1, int pitch_m1, int2 coord);
+
+inline int x3_s8_from_u3(const uint nib4, const ushort u) {
+    return as_int((nib4 * (uint)u + (0x80808080u - (uint)u * 0x04040404u)) ^ 0x80808080u);
+}
+
+inline int8 unpack_k32_xebit3_s8_us(const uint lo0, const uint lo1, const uint hi, const ushort u0, const ushort u1) {
+    return (int8)(
+        x3_s8_from_u3(pack4_3b( lo0        & 0xFFu,  hi        & 0xFu), u0),
+        x3_s8_from_u3(pack4_3b((lo0 >>  8) & 0xFFu, (hi >>  4) & 0xFu), u0),
+        x3_s8_from_u3(pack4_3b((lo0 >> 16) & 0xFFu, (hi >>  8) & 0xFu), u0),
+        x3_s8_from_u3(pack4_3b((lo0 >> 24) & 0xFFu, (hi >> 12) & 0xFu), u0),
+        x3_s8_from_u3(pack4_3b( lo1        & 0xFFu, (hi >> 16) & 0xFu), u1),
+        x3_s8_from_u3(pack4_3b((lo1 >>  8) & 0xFFu, (hi >> 20) & 0xFu), u1),
+        x3_s8_from_u3(pack4_3b((lo1 >> 16) & 0xFFu, (hi >> 24) & 0xFu), u1),
+        x3_s8_from_u3(pack4_3b((lo1 >> 24) & 0xFFu, (hi >> 28) & 0xFu), u1)
+    );
+}
+
+inline ushort2 x3_load_u4x2_safe(global const ushort* row, const int N, const int n0, const int lane) {
+    if (n0 + 32 <= N) return intel_sub_group_block_read_us2(row + n0);
+    const int c0 = n0 + lane, c1 = c0 + 16;
+    return (ushort2)((c0 < N) ? row[c0] : (ushort)0, (c1 < N) ? row[c1] : (ushort)0);
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void xebit3_dpas_m256_n256(
+    global const char*   A_i8,
+    global const uint*   W_packed,
+    global const ushort* U_packed,
+    global const float*  Sx,
+    global const float*  D_row,
+    global const float*  Bias,
+    global ushort*       C_bf16,
+    const int M, const int N, const int K
+) {
+    const int gx_tot = (int)get_num_groups(0);
+    const int gy_tot = (int)get_num_groups(1);
+    const int lin_wg = (int)get_group_id(1) * gx_tot + (int)get_group_id(0);
+    const int panel_n = 8;
+    const int wg_per_panel = panel_n * gy_tot;
+    const int panel_id = lin_wg / wg_per_panel;
+    const int rem      = lin_wg - panel_id * wg_per_panel;
+    const int first_nx = panel_id * panel_n;
+    const int pn_w     = min(panel_n, gx_tot - first_nx);
+    const int wg_y     = rem / pn_w;
+    const int wg_x     = first_nx + (rem - wg_y * pn_w);
+
+    const int sg     = (int)get_sub_group_id();
+    const int lane   = (int)get_sub_group_local_id();
+    const int m_tile = (int)(get_local_size(0) >> 1); // 128 for Local=256 (2 M-SGs), 256 for Local=512 (4 M-SGs)
+    const int rm0    = wg_y * m_tile + (sg >> 3) * 64;
+    const int n0     = (wg_x * 8 + (sg & 7)) * 32;
+    const int n1     = n0 + 16;
+    if (n0 >= N || rm0 >= M) return;
+    const bool live1  = (n1 < N);
+    const int n1_safe = live1 ? n1 : n0;
+
+    const int n_kb   = K >> 6;
+    const int w_rows = (K >> 5) * 3;
+    const int w_bw   = N * 4;
+
+    if ((sg >> 3) == 0) {
+        intel_sub_group_2d_block_prefetch_32b_8r16x1c((global void*)W_packed, w_bw, w_rows, w_bw, (int2)(n0,      0));
+        intel_sub_group_2d_block_prefetch_32b_8r16x1c((global void*)W_packed, w_bw, w_rows, w_bw, (int2)(n1_safe, 0));
+        if (n_kb > 1) {
+            intel_sub_group_2d_block_prefetch_32b_8r16x1c((global void*)W_packed, w_bw, w_rows, w_bw, (int2)(n0,      6));
+            intel_sub_group_2d_block_prefetch_32b_8r16x1c((global void*)W_packed, w_bw, w_rows, w_bw, (int2)(n1_safe, 6));
+        }
+    }
+    if ((sg & 7) == 0) {
+        intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)A_i8, K, M, K, (int2)(0, rm0));
+        intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)A_i8, K, M, K, (int2)(0, rm0 + 32));
+        if (n_kb > 1) {
+            intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)A_i8, K, M, K, (int2)(32, rm0));
+            intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)A_i8, K, M, K, (int2)(32, rm0 + 32));
+        }
+    }
+
+    int8 c0 = (int8)(0), c1 = (int8)(0), c2 = (int8)(0), c3 = (int8)(0);
+    int8 c4 = (int8)(0), c5 = (int8)(0), c6 = (int8)(0), c7 = (int8)(0);
+    int8 d0 = (int8)(0), d1 = (int8)(0), d2 = (int8)(0), d3 = (int8)(0);
+    int8 d4 = (int8)(0), d5 = (int8)(0), d6 = (int8)(0), d7 = (int8)(0);
+
+    #define X3_256_U(V, S) (ushort)((((V) >> (S)) & (ushort)0xF) + (ushort)1)
+    #define X3_256_LDX(KB, ROW) \
+        __builtin_IB_subgroup_block_read_flat_u16_m32k16v2((long)A_i8, K - 1, M - 1, K - 1, (int2)((KB) * 32, (ROW)))
+    #define X3_256_LDW(COL, KB) \
+        __builtin_IB_subgroup_block_read_flat_u32_m8k16v1((long)W_packed, w_bw - 1, w_rows - 1, w_bw - 1, (int2)((COL), (KB) * 6))
+    #define X3_256_A(XB, BASE) as_short8(__builtin_shufflevector((XB), (XB), \
+        (BASE) + 0, (BASE) + 1, (BASE) + 2, (BASE) + 3, (BASE) + 4, (BASE) + 5, (BASE) + 6, (BASE) + 7))
+    #define X3_256_ACC(XB, RB, B0, B1, ACC) { \
+        const short8 _a0 = X3_256_A(XB, 8 * (RB)); \
+        const short8 _a1 = X3_256_A(XB, 32 + 8 * (RB)); \
+        ACC = intel_sub_group_i8_i8_matrix_mad_k32(_a0, (B0), ACC); \
+        ACC = intel_sub_group_i8_i8_matrix_mad_k32(_a1, (B1), ACC); \
+    }
+
+    global const ushort* u_row = U_packed;
+    for (int kb = 0; kb < n_kb; ++kb) {
+        if (kb + 2 < n_kb) {
+            if ((sg >> 3) == 0) {
+                intel_sub_group_2d_block_prefetch_32b_8r16x1c((global void*)W_packed, w_bw, w_rows, w_bw, (int2)(n0,      (kb + 2) * 6));
+                intel_sub_group_2d_block_prefetch_32b_8r16x1c((global void*)W_packed, w_bw, w_rows, w_bw, (int2)(n1_safe, (kb + 2) * 6));
+            }
+            if ((sg & 7) == 0) {
+                intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)A_i8, K, M, K, (int2)((kb + 2) * 32, rm0));
+                intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)A_i8, K, M, K, (int2)((kb + 2) * 32, rm0 + 32));
+            }
+        }
+        const x3_ushort64 x0 = X3_256_LDX(kb, rm0);
+        const uint8 wc = X3_256_LDW(n0, kb);
+        const uint8 wd = X3_256_LDW(n1_safe, kb);
+        const ushort2 u2 = x3_load_u4x2_safe(u_row, N, n0, lane);
+        u_row += N;
+        const int8 b0c = unpack_k32_xebit3_s8_us(wc.s0, wc.s1, wc.s2, X3_256_U(u2.x, 0), X3_256_U(u2.x, 4));
+        const int8 b1c = unpack_k32_xebit3_s8_us(wc.s3, wc.s4, wc.s5, X3_256_U(u2.x, 8), X3_256_U(u2.x, 12));
+        const int8 b0d = unpack_k32_xebit3_s8_us(wd.s0, wd.s1, wd.s2, X3_256_U(u2.y, 0), X3_256_U(u2.y, 4));
+        const int8 b1d = unpack_k32_xebit3_s8_us(wd.s3, wd.s4, wd.s5, X3_256_U(u2.y, 8), X3_256_U(u2.y, 12));
+        X3_256_ACC(x0, 0, b0c, b1c, c0); X3_256_ACC(x0, 0, b0d, b1d, d0);
+        X3_256_ACC(x0, 1, b0c, b1c, c1); X3_256_ACC(x0, 1, b0d, b1d, d1);
+        X3_256_ACC(x0, 2, b0c, b1c, c2); X3_256_ACC(x0, 2, b0d, b1d, d2);
+        X3_256_ACC(x0, 3, b0c, b1c, c3); X3_256_ACC(x0, 3, b0d, b1d, d3);
+        const x3_ushort64 x1 = X3_256_LDX(kb, rm0 + 32);
+        X3_256_ACC(x1, 0, b0c, b1c, c4); X3_256_ACC(x1, 0, b0d, b1d, d4);
+        X3_256_ACC(x1, 1, b0c, b1c, c5); X3_256_ACC(x1, 1, b0d, b1d, d5);
+        X3_256_ACC(x1, 2, b0c, b1c, c6); X3_256_ACC(x1, 2, b0d, b1d, d6);
+        X3_256_ACC(x1, 3, b0c, b1c, c7); X3_256_ACC(x1, 3, b0d, b1d, d7);
+    }
+    #undef X3_256_ACC
+    #undef X3_256_A
+    #undef X3_256_LDW
+    #undef X3_256_LDX
+    #undef X3_256_U
+
+    const int col0 = n0 + lane;
+    const int col1 = n1 + lane;
+    const float dc0 = (col0 < N) ? D_row[col0] : 0.0f;
+    const float dc1 = (live1 && col1 < N) ? D_row[col1] : 0.0f;
+    const float bc0 = (Bias != 0 && col0 < N) ? Bias[col0] : 0.0f;
+    const float bc1 = (Bias != 0 && live1 && col1 < N) ? Bias[col1] : 0.0f;
+    const int cbw = N * 2;
+
+    #define X3_256_ST2(CA, DA, ROFF) if (rm0 + (ROFF) < M) { \
+        if (rm0 + (ROFF) + 8 <= M) { \
+            ushort _ob0[8], _ob1[8]; \
+            _Pragma("unroll") \
+            for (int _r = 0; _r < 8; ++_r) { \
+                const float _sx = Sx[rm0 + (ROFF) + _r]; \
+                _ob0[_r] = intel_convert_bfloat16_as_ushort(fma((float)(CA)[_r], _sx * dc0, bc0)); \
+                _ob1[_r] = intel_convert_bfloat16_as_ushort(fma((float)(DA)[_r], _sx * dc1, bc1)); \
+            } \
+            intel_sub_group_2d_block_write_16b_8r16x1c((global void*)C_bf16, cbw, M, cbw, (int2)(n0, rm0 + (ROFF)), _ob0); \
+            if (live1) intel_sub_group_2d_block_write_16b_8r16x1c((global void*)C_bf16, cbw, M, cbw, (int2)(n1, rm0 + (ROFF)), _ob1); \
+        } else { \
+            _Pragma("unroll") \
+            for (int _r = 0; _r < 8; ++_r) { \
+                const int _gm = rm0 + (ROFF) + _r; \
+                if (_gm < M) { \
+                    const float _sx = Sx[_gm]; \
+                    if (col0 < N) C_bf16[(long)_gm * N + col0] = intel_convert_bfloat16_as_ushort(fma((float)(CA)[_r], _sx * dc0, bc0)); \
+                    if (live1 && col1 < N) C_bf16[(long)_gm * N + col1] = intel_convert_bfloat16_as_ushort(fma((float)(DA)[_r], _sx * dc1, bc1)); \
+                } \
+            } \
+        } \
+    }
+    X3_256_ST2(c0, d0,  0); X3_256_ST2(c1, d1,  8); X3_256_ST2(c2, d2, 16); X3_256_ST2(c3, d3, 24);
+    X3_256_ST2(c4, d4, 32); X3_256_ST2(c5, d5, 40); X3_256_ST2(c6, d6, 48); X3_256_ST2(c7, d7, 56);
+    #undef X3_256_ST2
+}

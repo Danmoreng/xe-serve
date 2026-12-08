@@ -347,6 +347,10 @@ void Qwen3DFlash2Drafter::load_config_and_weights(const std::string& draft_dir,
         l0_.sync();
         c_lmhead_ = load_fused_d2(l0_, cst, stage, {"lm_head"}, 128, cfg_.hidden_size, vc);
         has_c_lmhead_ = true;
+    } else if (target_.vocab_.count < target_.cfg_.vocab_size) {
+        throw std::runtime_error(
+            "Fail-closed: Qwen3DFlash2Drafter without --dflash2-lmhead requires an unsharded target lm_head "
+            "(pass --dflash2-lmhead or --bf16-lmh under --tp > 1)");
     }
 }
 
@@ -521,7 +525,7 @@ void Qwen3DFlash2Drafter::propose(int anchor_tok, int anchor_pos, int K,
                    d_norm_, d_conv_coeff_, lw.mlp_base_kernel, d_conv_out_,
                    B, H, cfg_.conv_group_size, pre_side);
         launch_draft_linear(lw.mlp_gate_up, d_conv_out_, d_mlp_gu_, B);
-        l0_.launch(target_.k_silu_mul_, (uint32_t)((I + 255) / 256), (uint32_t)B, 1, 256, 1, 1,
+        l0_.launch(target_.k_silu_mul_, (uint32_t)((I + 2047) / 2048), (uint32_t)B, 1, 256, 1, 1,
                    d_mlp_gu_, d_mlp_act_, I);
         launch_draft_linear(lw.mlp_down, d_mlp_act_, d_o_out_, B);
         l0_.launch(k_gconv_, (uint32_t)((H + 255) / 256), (uint32_t)B, 1, 256, 1, 1,

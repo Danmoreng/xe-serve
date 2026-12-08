@@ -415,7 +415,7 @@ void Gemma4DFlashDrafter::propose(int anchor_tok, int anchor_pos, int K, int* dr
         l0_.launch(k_add_rmsnorm_, (uint32_t)B, 1, 1, 256, 1, 1,
                    d_h_, d_o_out_, lw.post_attention_layernorm, d_norm_, H, cfg_.rms_norm_eps);
         launch_proj(d_norm_, lw.gate_up, d_mlp_gu_, B);
-        l0_.launch(k_silu_mul_, (uint32_t)((I + 255) / 256), (uint32_t)B, 1, 256, 1, 1, d_mlp_gu_, d_mlp_act_, I);
+        l0_.launch(k_silu_mul_, (uint32_t)((I + 2047) / 2048), (uint32_t)B, 1, 256, 1, 1, d_mlp_gu_, d_mlp_act_, I);
         launch_proj(d_mlp_act_, lw.down, d_mlp_out_, B);
         void* next_w = (l + 1 < cfg_.num_layers) ? layers_[l + 1].input_layernorm : final_norm_w_;
         l0_.launch(k_add_rmsnorm_, (uint32_t)B, 1, 1, 256, 1, 1, d_h_, d_mlp_out_, next_w, d_norm_, H, cfg_.rms_norm_eps);

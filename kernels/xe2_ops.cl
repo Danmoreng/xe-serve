@@ -2096,19 +2096,52 @@ kernel void llama_qkv_rope_store_bf16(
 }
 
 // SwiGLU activation: out[m, i] = silu(gu[m, i]) * gu[m, I + i]
+// Vectorized uint4 (8 BF16 elements/thread, 16B coalesced) when I % 8 == 0; exact scalar tail otherwise.
+// Grid: (ceil(I / 2048), M, 1), Local: (256, 1, 1)
+__attribute__((intel_reqd_sub_group_size(16)))
 kernel void silu_mul_bf16(
     global const ushort* restrict in_gu, // [M, 2*I]
     global ushort*       restrict out,   // [M, I]
     const int I
 ) {
-    int i   = (int)get_global_id(0);
-    int row = (int)get_group_id(1);
-    if (i >= I) return;
+    const int tid  = (int)get_global_id(0);
+    const int row  = (int)get_group_id(1);
+    const int base = tid << 3;
+    if (base >= I) return;
     global const ushort* r = in_gu + (long)row * (2 * I);
-    float g = bf16_to_f32(r[i]);
-    float u = bf16_to_f32(r[I + i]);
-    float s = g / (1.0f + exp(-g));
-    out[(long)row * I + i] = f32_to_bf16(s * u);
+    global ushort*       o = out   + (long)row * I;
+    if ((I & 7) == 0) {
+        const uint4 gv = ((global const uint4*)r)[tid];
+        const uint4 uv = ((global const uint4*)(r + I))[tid];
+        ushort ov[8];
+        #define SM_PAIR(GW, UW, D0, D1) { \
+            const float _g0 = as_float(((GW) & 0xFFFFu) << 16); \
+            const float _u0 = as_float(((UW) & 0xFFFFu) << 16); \
+            D0 = f32_to_bf16((_g0 / (1.0f + exp(-_g0))) * _u0); \
+            const float _g1 = as_float((GW) & 0xFFFF0000u); \
+            const float _u1 = as_float((UW) & 0xFFFF0000u); \
+            D1 = f32_to_bf16((_g1 / (1.0f + exp(-_g1))) * _u1); \
+        }
+        SM_PAIR(gv.x, uv.x, ov[0], ov[1]);
+        SM_PAIR(gv.y, uv.y, ov[2], ov[3]);
+        SM_PAIR(gv.z, uv.z, ov[4], ov[5]);
+        SM_PAIR(gv.w, uv.w, ov[6], ov[7]);
+        #undef SM_PAIR
+        ((global uint4*)o)[tid] = (uint4)(
+            (uint)ov[0] | ((uint)ov[1] << 16),
+            (uint)ov[2] | ((uint)ov[3] << 16),
+            (uint)ov[4] | ((uint)ov[5] << 16),
+            (uint)ov[6] | ((uint)ov[7] << 16));
+    } else {
+        for (int k = 0; k < 8; ++k) {
+            const int i = base + k;
+            if (i < I) {
+                const float g = bf16_to_f32(r[i]);
+                const float u = bf16_to_f32(r[I + i]);
+                o[i] = f32_to_bf16((g / (1.0f + exp(-g))) * u);
+            }
+        }
+    }
 }
 
 // Fused residual add + RMSNorm: hidden[m] += delta[m]; norm_out[m] = rmsnorm(hidden[m], w, eps)

@@ -107,18 +107,23 @@ public:
     ze_module_handle_t mod_x3_xmx_ = nullptr;
     ze_module_handle_t mod_q4_ = nullptr;     // shared Xe2 kernels: chunked GDN, XMX attention
     ze_module_handle_t mod_q4_128_ = nullptr; // shared Xe2 kernels: GDN conv/prep, TP collectives
+    ze_module_handle_t mod_i8_128_ = nullptr; // shared 128-GRF W8A16 INT8 lm_head
     std::string xebit_tier_ = "XeBit4";
 
     ze_kernel_handle_t k_embed_ = nullptr;
     ze_kernel_handle_t k_rmsnorm_1pw_ = nullptr;
     ze_kernel_handle_t k_add_rmsnorm_1pw_ = nullptr;
     ze_kernel_handle_t k_add_rmsnorm_1pw_tap_ = nullptr;
+    ze_kernel_handle_t k_rmsnorm_1pw_fwht_ = nullptr;
+    ze_kernel_handle_t k_add_rmsnorm_1pw_fwht_ = nullptr;
     ze_kernel_handle_t k_res_add_ = nullptr;
     ze_kernel_handle_t k_gdn_conv_ = nullptr;
     ze_kernel_handle_t k_gdn_step_ = nullptr;
     ze_kernel_handle_t k_gdn_norm_gate_ = nullptr;
+    ze_kernel_handle_t k_gdn_norm_gate_fwht_ = nullptr;
     ze_kernel_handle_t k_qkv_gate_rope_ = nullptr;
     ze_kernel_handle_t k_attn_gate_mul_ = nullptr;
+    ze_kernel_handle_t k_attn_gate_mul_fwht_ = nullptr;
     ze_kernel_handle_t k_attn_dec_ = nullptr;
     ze_kernel_handle_t k_attn_pre_ = nullptr;
     ze_kernel_handle_t k_gdn_conv_pre_ = nullptr;
@@ -137,6 +142,7 @@ public:
     ze_kernel_handle_t k_tp_ar_host_pipe_ = nullptr;
     ze_kernel_handle_t k_attn_s2_ = nullptr;
     ze_kernel_handle_t k_silu_mul_ = nullptr;
+    ze_kernel_handle_t k_silu_mul_fwht_ = nullptr;
     ze_kernel_handle_t k_lm_head_xmx_ = nullptr;
     ze_kernel_handle_t k_lm_head_i8_ = nullptr;
     ze_kernel_handle_t k_top64_s1_ = nullptr, k_top64_s2_ = nullptr;
@@ -158,6 +164,7 @@ public:
     ze_kernel_handle_t k_dpas_m64_ = nullptr;
     ze_kernel_handle_t k_dpas_m128_wg8_ = nullptr;
     ze_kernel_handle_t k_dpas_m128_ = nullptr;
+    ze_kernel_handle_t k_dpas_m256_ = nullptr;
     ze_kernel_handle_t k_x3_dec128_m1_ = nullptr;
     ze_kernel_handle_t k_x3_dec64_m1_ = nullptr;
     ze_kernel_handle_t k_x3_dpas_m8_128_ = nullptr;
@@ -166,6 +173,7 @@ public:
     ze_kernel_handle_t k_x3_dpas_m64_ = nullptr;
     ze_kernel_handle_t k_x3_dpas_m128_wg8_ = nullptr;
     ze_kernel_handle_t k_x3_dpas_m128_ = nullptr;
+    ze_kernel_handle_t k_x3_dpas_m256_ = nullptr;
 
     std::unordered_map<int, void*> signs_by_k_;
     void* embed_tokens_ = nullptr;
@@ -200,6 +208,7 @@ public:
     void* d_wg_max_val_ = nullptr;
     void* d_wg_max_idx_ = nullptr;
     void* d_out_tok_ = nullptr;
+    void* d_out_val_ = nullptr;
     void* d_logits_ = nullptr;
 
     void* d_xi8_ = nullptr;
@@ -302,7 +311,9 @@ private:
     void forward_batch_tp(const int* tok_ids, const int* positions, int M, int* out_next_tokens,
                           bool compute_lm_head, float* dump_last_logits, bool is_verify);
     void launch_dense_linear(const Q3PackedLinear& lin, void* x, void* out, int M);
-    void enqueue_gdn_chunked(const Q3LayerWeights& lw, int M, void* ab_ptr, int ab_stride, int qkvz_stride);
+    void launch_dense_linear_prequant(const Q3PackedLinear& lin, void* out, int M);
+    void enqueue_gdn_chunked(const Q3LayerWeights& lw, int M, void* ab_ptr, int ab_stride, int qkvz_stride,
+                             bool fuse_out_actq);
     void enqueue_commit(int n_commit);
     void enqueue_allreduce(void* buf, int M);
     void enqueue_reduce_scatter(void* buf, int M);

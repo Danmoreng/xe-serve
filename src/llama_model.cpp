@@ -570,7 +570,7 @@ void LlamaDenseEngine::enqueue_step_body(int M, int num_splits, bool compute_lm_
                    d_hidden_, d_o_out_, lw.post_attention_layernorm, d_norm_, H, cfg_.rms_norm_eps);
 
         launch_dense_linear(lw.mlp_gate_up, d_norm_, d_mlp_gu_, M);
-        l0_.launch(k_silu_mul_, (uint32_t)((cfg_.intermediate_size + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
+        l0_.launch(k_silu_mul_, (uint32_t)((cfg_.intermediate_size + 2047) / 2048), (uint32_t)M, 1, 256, 1, 1,
                    d_mlp_gu_, d_mlp_act_, cfg_.intermediate_size);
         launch_dense_linear(lw.mlp_down, d_mlp_act_, d_mlp_out_, M);
     }

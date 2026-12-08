@@ -25,7 +25,7 @@ TARGETS = [
      41, True, None),
     ("qwen3_gdn", "qwen3_gdn.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     8, True, None),
+     14, True, None),
     ("qwen3_dflash2", "qwen3_dflash2.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      11, True, None),
@@ -56,18 +56,18 @@ TARGETS = [
      15, True, None),
     ("xebit3_kernels", "xebit3_kernels.cl",
      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
-     8, True, None),
+     9, True, None),
     ("xebit3_kernels_decode128", "xebit3_kernels.cl",
      "-cl-std=CL3.0 -cl-mad-enable",
-     8, False, (
+     9, False, (
          "xebit3_decode_fused", "xebit3_dpas_m8", "xebit3_dpas_m16", "xebit3_dpas_m32", "xebit3_dpas_m64",
      )),
     ("hf_int4_kernels", "hf_int4_kernels.cl",
      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
-     71, True, None),
+     72, True, None),
     ("hf_int4_kernels_decode128", "hf_int4_kernels.cl",
      "-cl-std=CL3.0 -cl-mad-enable",
-     71, False, (
+     72, False, (
          "hf_decode_fused", "hf_moe_pair", "fused_fwht",
          "hf_moe_bucket", "hf_moe_rotate", "hf_moe_tile",
          "hf_moe_actq16_scatter", "hf_moe_dpas_tile",

@@ -4047,7 +4047,7 @@ void Qwen4Engine::launch_gdn_output(const Q4LayerWeights& lw, int M, int z_off, 
 void Qwen4Engine::launch_dense_mlp(const Q4LayerWeights& lw, void* x, void* out, int M) {
     const int I = lw.sh_down.K;
     launch_linear(lw.sh_gate_up, x, d_sh_gu_, M);
-    l0_.launch(k_silu_mul_, (uint32_t)((I + 255) / 256), (uint32_t)M, 1, 256, 1, 1, d_sh_gu_, d_sh_act_, I);
+    l0_.launch(k_silu_mul_, (uint32_t)((I + 2047) / 2048), (uint32_t)M, 1, 256, 1, 1, d_sh_gu_, d_sh_act_, I);
     launch_linear(lw.sh_down, d_sh_act_, out, M);
 }
 
@@ -4310,7 +4310,7 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
             launch_linear(lw.sh_down, d_sh_act_, d_sh_out_, M, d_sh_act_);
         }
     } else {
-        l0_.launch(k_silu_mul_, (uint32_t)((I + 255) / 256), (uint32_t)M, 1, 256, 1, 1, d_sh_gu_, d_sh_act_, I);
+        l0_.launch(k_silu_mul_, (uint32_t)((I + 2047) / 2048), (uint32_t)M, 1, 256, 1, 1, d_sh_gu_, d_sh_act_, I);
         launch_linear(lw.sh_down, d_sh_act_, d_sh_out_, M);
     }
 
@@ -4527,7 +4527,7 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
                     uint32_t lsz = (uint32_t)std::min(256, std::max(16, (I / 8 + 15) & ~15));
                     l0_.launch(k_silu_mul_vec_, (uint32_t)P, 1, 1, lsz, 1, 1, d_exp_gu_, d_exp_act_, I);
                 } else {
-                    l0_.launch(k_silu_mul_, (uint32_t)((I + 255) / 256), (uint32_t)P, 1, 256, 1, 1, d_exp_gu_, d_exp_act_, I);
+                    l0_.launch(k_silu_mul_, (uint32_t)((I + 2047) / 2048), (uint32_t)P, 1, 256, 1, 1, d_exp_gu_, d_exp_act_, I);
                 }
                 if (!ed_i8) {
                     int div1 = 1;
@@ -5994,7 +5994,7 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                         launch_linear(lw.sh_down, d_sh_act_, blk_out, Mc, d_sh_act_);
                     }
                 } else {
-                    l0_.launch(k_silu_mul_, (uint32_t)((I + 255) / 256), (uint32_t)Mc, 1, 256, 1, 1, d_sh_gu_, d_sh_act_, I);
+                    l0_.launch(k_silu_mul_, (uint32_t)((I + 2047) / 2048), (uint32_t)Mc, 1, 256, 1, 1, d_sh_gu_, d_sh_act_, I);
                     launch_linear(lw.sh_down, d_sh_act_, blk_out, Mc);
                 }
 
