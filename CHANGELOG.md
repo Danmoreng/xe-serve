@@ -17,6 +17,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - **Prefill (`M > 32`):** 16-WG persistent true full-duplex tile-pipelined `AR` / `RS` / `AG` (`TILE_V = 512`, `8 KiB/WG`) overlaps PCIe TX(tile `t+1`) + PCIe RX & reduce(tile `t`) inside one inner loop, reaching **`19.52 GB/s` bidirectional** at `M=1024` (`429.7 µs` vs `662.9 µs` copy-engine D2H, **`+54.3%` faster**; `XE_TP_HOST_COPY_PREFILL=1` fallback available).
   - **Multi-slot `--serve --tp N`:** Upgraded `Qwen4TPGroup::forward_slots_batch` to 2-phase `prepare_multi_slot_cl` → `submit_prepared_multi_slot_cl` across all ranks, eliminating cold-graph/transient-CL TP barrier spin for both P2P and non-P2P.
   - Added `tests/test_non_p2p_tp_host.cpp` (bit-exact `0 diffs, 0 timeouts` GPU regression across all 7 kernels + 800-call L0-graph replay).
+- **Xe2 optimization playbook (`docs/optimization_playbook.md`):** register budgets, M-invariance, GDN chunking, TP collectives, MoE offload tiers, command-list replay, Adaptive-K and the verification gate.
+- **`XE_SERVE_TS_PROFILE=1` covers the drafting step:** per-kernel times now print for DFlash-2 propose, DFlash-2 ingest and target commit (rank 0 under `--tp`).
+
+### Changed
+- **TP top-64 merge (`src/qwen4_topk_merge.hpp`):** the host merges the sorted per-rank lists instead of sorting their union. Same output. `13.5 µs → 0.7 µs` per `M=8` step in a CPU microbenchmark (AMD Ryzen 7 255), about `0.1%` of a step.
+- **`--serve` full-vocabulary rounds reuse one logits buffer** instead of allocating it each round (`rows=8`: about `300 → 230 µs`, `rows=32`: about `2.0 → 1.6 ms`, same CPU microbenchmark).
+
+### Fixed
+- **DFlash-2 Adaptive-K cut drafting too short on `--tp 2`:** the verify-time table charged about `1.43 ms` per extra row where `2× B70` pays about `0.27 ms`, and the online update could not go below `0.55 ms`. On a logged acceptance state the policy chose `K=3` where the new cost table scores `K=7` about `17%` above `K=3` (modelled, in tokens per ms). The cost model is now one per drafter, shared by all requests, with separate `1×` and TP priors and a per-`M` online estimate that drops outliers and stays non-decreasing. Greedy output does not change. Live `2× B70` throughput is not yet re-measured.
+- **Command-list ordering between a deferred commit and the next verify:** a target step now opens with a barrier. TP ranks above 0 (and the single-GPU path when no draft was possible) could submit it while the commit was still running. No wrong output was observed. Also removed four waits on a sequence number that was never set.
 
 ### Planned
 - DeepSeek-V4.1-Flash (748B) end-to-end breakthrough release.
