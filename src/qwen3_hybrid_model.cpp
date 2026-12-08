@@ -936,7 +936,7 @@ void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm
         } else {
             launch_dense_linear(lw.qkv_gate_proj, d_norm_, d_qkv_gate_, M);
 
-            l0_.launch(k_qkv_gate_rope_, (uint32_t)(Hq + Hkv), (uint32_t)M, 1, 128, 1, 1,
+            l0_.launch(k_qkv_gate_rope_, (uint32_t)(Hq + Hkv), (uint32_t)M, 1, 16, 1, 1,
                        d_qkv_gate_, d_positions_, d_inv_freq_, lw.q_norm, lw.k_norm,
                        d_q_, d_gate_, lw.k_cache, lw.v_cache, Hq, Hkv, cfg_.rms_norm_eps);
 

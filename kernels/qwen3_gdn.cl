@@ -336,7 +336,9 @@ kernel void qwen3_gdn_norm_gate_bf16(
 // 6. FullAttn QKV+Gate split + (1+w) QK-RMSNorm + Partial NeoX RoPE (rotary_dim=64, D=256) + KV Store
 //    qkv_gate_in layout: [M, Hq*512 + Hkv*256 + Hkv*256]
 //      For q head h: q_raw = [h*512 .. h*512+255], gate = [h*512+256 .. h*512+511]
-//    Grid: (Hq + Hkv, M, 1), Local: (128, 1, 1) [2 elements per thread for D=256]
+//    One thread per head: no SLM, no barriers, every row moves as 256-byte sub-group block messages, and all
+//    loads (head, norm weights, gate or V) are issued before the first use.
+//    Grid: (Hq + Hkv, M, 1), Local: (16, 1, 1) [x[j] of lane l = dim j*16 + l]
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen3_qkv_gate_norm_rope_store_bf16(
     global const ushort* restrict qkv_gate_in, // [M, Hq*512 + 2*Hkv*256]
@@ -352,72 +354,89 @@ kernel void qwen3_qkv_gate_norm_rope_store_bf16(
     const int Hkv,
     const float eps
 ) {
-    int h    = (int)get_group_id(0);
-    int m    = (int)get_group_id(1);
-    int lid  = (int)get_local_id(0); // 0..127
-    int sg   = lid >> 4;
-    int lane = lid & 15;
-    local float sg_sq[8];
+    const int h    = (int)get_group_id(0);
+    const int m    = (int)get_group_id(1);
+    const int lane = (int)get_sub_group_local_id();
 
-    int pos = positions[m];
-    long row_stride = (long)Hq * 512 + (long)2 * Hkv * 256;
+    const int pos = positions[m];
+    const long row_stride = (long)Hq * 512 + (long)2 * Hkv * 256;
     global const ushort* row = qkv_gate_in + (long)m * row_stride;
 
-    int is_q = (h < Hq);
-    int hk   = h - Hq;
-    global const ushort* src = is_q ? (row + (long)h * 512)
-                                    : (row + (long)Hq * 512 + (long)hk * 256);
+    const int is_q = (h < Hq);
+    const int hk   = h - Hq;
+    global const ushort* src  = is_q ? (row + (long)h * 512) : (row + (long)Hq * 512 + (long)hk * 256);
+    global const ushort* copy = is_q ? (src + 256) : (row + (long)Hq * 512 + (long)(Hkv + hk) * 256);  // gate or V
+    global const ushort* nw   = is_q ? q_norm_w : k_norm_w;
 
-    // Pair elements cleanly:
-    //   lid < 32: rotary pair (lid, lid + 32) -> covers dims 0..63!
-    //   lid >= 32: pass-through pair (64 + (lid-32)*2, 64 + (lid-32)*2 + 1) -> covers dims 64..255!
-    int idx0 = (lid < 32) ? lid : (64 + (lid - 32) * 2);
-    int idx1 = (lid < 32) ? (lid + 32) : (idx0 + 1);
+    const ushort8 s0 = intel_sub_group_block_read_us8(src);
+    const ushort8 s1 = intel_sub_group_block_read_us8(src + 128);
+    const ushort8 w0 = intel_sub_group_block_read_us8(nw);
+    const ushort8 w1 = intel_sub_group_block_read_us8(nw + 128);
+    const ushort8 c0 = intel_sub_group_block_read_us8(copy);
+    const ushort8 c1 = intel_sub_group_block_read_us8(copy + 128);
+    const uint2 ifq = intel_sub_group_block_read2((global const uint*)inv_freq);   // dims lane, 16 + lane
 
-    float x0 = bf16_to_f32(src[idx0]);
-    float x1 = bf16_to_f32(src[idx1]);
-
-    // (1+w) GemmaRMSNorm over all 256 dims
-    float sq = sub_group_reduce_add(fma(x0, x0, x1 * x1));
-    if (lane == 0) sg_sq[sg] = sq;
-    barrier(CLK_LOCAL_MEM_FENCE);
-    if (sg == 0) {
-        float t = (lane < 8) ? sg_sq[lane] : 0.0f;
-        t = sub_group_reduce_add(t);
-        if (lane == 0) sg_sq[0] = rsqrt(t / 256.0f + eps);
-    }
-    barrier(CLK_LOCAL_MEM_FENCE);
-    float inv_r = sg_sq[0];
-
-    global const ushort* nw = is_q ? q_norm_w : k_norm_w;
-    x0 = bf16_to_f32(f32_to_bf16(x0 * inv_r * (1.0f + bf16_to_f32(nw[idx0]))));
-    x1 = bf16_to_f32(f32_to_bf16(x1 * inv_r * (1.0f + bf16_to_f32(nw[idx1]))));
-
-    float y0 = x0, y1 = x1;
-    if (lid < 32) {
-        float angle = (float)pos * inv_freq[lid];
-        float cs = cos(angle);
-        float sn = sin(angle);
-        y0 = fma(x0, cs, -x1 * sn);
-        y1 = fma(x1, cs,  x0 * sn);
+    float x[16], w[16];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        x[j] = bf16_to_f32(s0[j]); x[8 + j] = bf16_to_f32(s1[j]);
+        w[j] = bf16_to_f32(w0[j]); w[8 + j] = bf16_to_f32(w1[j]);
     }
 
+    // (1+w) GemmaRMSNorm over all 256 dims. The FP32 reduction tree is fixed: eight 32-dim partials, each a
+    // 16-lane reduction of fma(a, a, b*b) over the pairs (i, i+32) for dims 0..63 and (i, i+1) above, then one
+    // reduction over the eight partials.
+    float sq[8];
+    sq[0] = sub_group_reduce_add(fma(x[0], x[0], x[2] * x[2]));
+    sq[1] = sub_group_reduce_add(fma(x[1], x[1], x[3] * x[3]));
+    #pragma unroll
+    for (int g = 2; g < 8; ++g) {
+        // dims 64 + 32*(g-2) + {2*lane, 2*lane+1}: lanes 0..7 take them from register 2g, lanes 8..15 from 2g+1.
+        const uint ie = (uint)((2 * lane) & 15), io = ie + 1u;
+        const float e_lo = intel_sub_group_shuffle(x[2 * g], ie), e_hi = intel_sub_group_shuffle(x[2 * g + 1], ie);
+        const float o_lo = intel_sub_group_shuffle(x[2 * g], io), o_hi = intel_sub_group_shuffle(x[2 * g + 1], io);
+        const float e = (lane < 8) ? e_lo : e_hi;
+        const float o = (lane < 8) ? o_lo : o_hi;
+        sq[g] = sub_group_reduce_add(fma(e, e, o * o));
+    }
+    float part = 0.0f;
+    #pragma unroll
+    for (int g = 0; g < 8; ++g) part = (lane == g) ? sq[g] : part;
+    const float inv_r = rsqrt(sub_group_reduce_add(part) / 256.0f + eps);
+
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) x[j] = bf16_to_f32(f32_to_bf16(x[j] * inv_r * (1.0f + w[j])));
+
+    // NeoX RoPE on the pairs (i, i+32), i < 32: registers 0/2 hold i = lane, registers 1/3 hold i = 16 + lane.
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const float angle = (float)pos * as_float(ifq[j]);
+        const float cs = cos(angle);
+        const float sn = sin(angle);
+        const float a0 = x[j], a1 = x[j + 2];
+        x[j]     = fma(a0, cs, -a1 * sn);
+        x[j + 2] = fma(a1, cs,  a0 * sn);
+    }
+
+    ushort y[16];
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) y[j] = f32_to_bf16(x[j]);
+
+    global ushort* dst;
+    global ushort* copy_dst;
     if (is_q) {
-        global ushort* qd = q_out + ((long)m * Hq + h) * 256;
-        qd[idx0] = f32_to_bf16(y0);
-        qd[idx1] = f32_to_bf16(y1);
-        global const ushort* gs = row + (long)h * 512 + 256;
-        global ushort* gd = gate_out + ((long)m * Hq + h) * 256;
-        gd[idx0] = gs[idx0];
-        gd[idx1] = gs[idx1];
+        const long off = ((long)m * Hq + h) * 256;
+        dst = q_out + off;
+        copy_dst = gate_out + off;
     } else {
-        long kv_off = ((long)pos * Hkv + hk) * 256;
-        k_cache[kv_off + idx0] = f32_to_bf16(y0);
-        k_cache[kv_off + idx1] = f32_to_bf16(y1);
-        global const ushort* vs = row + (long)Hq * 512 + (long)(Hkv + hk) * 256;
-        v_cache[kv_off + idx0] = vs[idx0];
-        v_cache[kv_off + idx1] = vs[idx1];
+        const long off = ((long)pos * Hkv + hk) * 256;
+        dst = k_cache + off;
+        copy_dst = v_cache + off;
     }
+    intel_sub_group_block_write_us8(dst,       vload8(0, y));
+    intel_sub_group_block_write_us8(dst + 128, vload8(1, y));
+    intel_sub_group_block_write_us8(copy_dst,       c0);
+    intel_sub_group_block_write_us8(copy_dst + 128, c1);
 }
 
 // 7. FullAttn output sigmoid gate multiply: attn_out[i] *= sigmoid(gate[i])
