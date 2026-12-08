@@ -969,7 +969,7 @@ public:
         uint64_t pre_hits = 0, pre_misses = 0, pre_waves = 0, pre_chunks = 0;
         uint64_t bytes_h2d = 0, bytes_h2d_pre = 0; // all copies / the prefill share
         double   stage_ms = 0.0;                 // host time in LRU planning + copy issue (+ prefill copy stalls)
-        double   route_ms = 0.0;                 // host time in the router D2H + sync (includes draining the step so far)
+        double   route_ms = 0.0;                 // host time waiting for the router top-k D2H (includes prerequisite compute)
     };
     // MoE cache state (moe_slots_ == 0: every expert resident)
     MoeCacheOptions moe_opt_;
@@ -991,6 +991,13 @@ public:
     std::vector<const uint8_t*> moe_src_buf_;                 // sources of the loads being issued: [load * T + tensor]
     MoeIoPlan moe_io_plan_;                                      // prepared tier-3 reads of the load batch being staged
     bool moe_debug_ = false;              // XE_MOE_DEBUG=1: drain both engines after every prefill wave (serialised control run)
+    ze_event_pool_handle_t lm_route_ev_pool_ = nullptr;
+    ze_event_handle_t lm_router_ready_ev_ = nullptr;
+    ze_event_handle_t lm_topk_d2h_ev_ = nullptr;
+    ze_event_pool_handle_t lm_meta_ev_pool_ = nullptr;
+    ze_event_handle_t lm_meta_h2d_ev_ = nullptr;
+    ze_event_handle_t lm_meta_spare_ev_ = nullptr;
+    bool lm_route_async_disabled_ = false;
     uint64_t moe_pinned_bytes_ = 0, moe_slot_vram_bytes_ = 0;
     void* d_slot_ids_ = nullptr;          // [P_max] I32: slot id per routed pair (replaces d_topk_ids_ for the routed kernels)
     int*  h_topk_ids_ = nullptr;          // pinned [P_max] router ids, read back after the router

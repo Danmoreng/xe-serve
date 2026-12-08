@@ -119,6 +119,12 @@ public:
         seen_.assign(E, 0);
         last_.assign(E, -1);
         cnt_.assign(E, 0);
+        uniq_.reserve(E);
+        hits_.reserve(E);
+        miss_.reserve(E);
+        touched_.reserve(2 * E);
+        order_out_.reserve(E);
+        plan_order_.reserve(S);
     }
 
     int layers() const { return L_; }
@@ -160,6 +166,8 @@ public:
         std::fill(last_.begin(), last_.end(), -1);
         std::fill(cnt_.begin(), cnt_.end(), 0);
         uniq_.clear(); hits_.clear(); miss_.clear(); touched_.clear();
+        order_cnt_.clear(); order_out_.clear();
+        plan_order_.clear();
     }
     int owned(int layer) const { return owned_[layer]; }
     int slot_of(int layer, int expert) const { return slot_of_[(size_t)layer * E_ + expert]; }
@@ -207,13 +215,17 @@ public:
     }
 
     // Prefill chunk of one layer: P = M * top_k pairs, M > 8. Every slot read or written by the plan is idle when
-    // this is called (the engine synced the compute list and the copy engine first).
+    // this is called (the router-ready barrier implies every earlier expert wave and expert-weight copy has retired;
+    // the trailing shared-expert work still in flight does not touch routed-expert slots).
     MoePrefillPlan plan_prefill(int layer, const int32_t* ids, int P, int top_k, uint64_t clock) {
-        check_call(layer, ids, P, top_k);
+        check_shape(layer, P, top_k);
         ++epoch_;
         std::fill(cnt_.begin(), cnt_.end(), 0);
         for (int p = 0; p < P; ++p) {
             const int e = ids[p];
+            if (e < 0 || e >= E_) {
+                throw std::runtime_error("Fail-closed: router produced expert id " + std::to_string(e) + " outside [0, " + std::to_string(E_) + ")");
+            }
             ++cnt_[e];
             last_[e] = p / top_k;
         }
@@ -240,7 +252,9 @@ public:
             const int s = slot_of_[(size_t)layer * E_ + e];
             if (s >= 0) hits_.push_back(e); else miss_.push_back(e);
         }
-        std::sort(miss_.begin(), miss_.end(), [&](int a, int b) { return last_[a] != last_[b] ? last_[a] < last_[b] : a < b; });
+        const int n_tokens = P / top_k;
+        stable_sort_by_last(miss_, n_tokens);
+        stable_sort_by_last(hits_, n_tokens);
         MoePrefillPlan plan;
         plan.n_hits = (int)hits_.size();
         plan.n_misses = (int)miss_.size();
@@ -249,7 +263,9 @@ public:
         const int n_waves = 1 + ((int)miss_.size() + W_ - 1) / W_;
         plan.waves.assign(n_waves, MoeWave{});
         stats_.pre_waves += (uint64_t)n_waves;
-        std::sort(hits_.begin(), hits_.end(), [&](int a, int b) { return last_[a] != last_[b] ? last_[a] < last_[b] : a < b; });
+        plan.waves[0].experts.reserve(hits_.size());
+        plan.waves[0].slots.reserve(hits_.size());
+        touched_.clear();
         for (int e : hits_) {
             const int s = slot_of_[(size_t)layer * E_ + e];
             unlink(s);
@@ -258,9 +274,15 @@ public:
             ltok_[s] = last_[e];
             ltok_epoch_[s] = epoch_;
             push_tail(layer, s);
+            touched_.push_back(s);
             plan.waves[0].experts.push_back(e);
             plan.waves[0].slots.push_back(s);
         }
+
+        // Keep a compact mirror of the layer list. Victim scans then read consecutive integers instead of chasing
+        // linked-list pointers; every mirror insertion/removal is applied to the intrusive list in O(1).
+        plan_order_.clear();
+        for (int s = head_[layer]; s >= 0; s = next_[s]) plan_order_.push_back(s);
 
         // 2. Misses in blocks of W. The layer's list is ordered [untouched][touched entries by last token]: the victim is
         //    the least recently needed entry whose last reader finished at least one wave ago, so the chunk ends with the
@@ -268,10 +290,32 @@ public:
         for (int j = 1; j < n_waves; ++j) {
             MoeWave& wv = plan.waves[j];
             const size_t b0 = (size_t)(j - 1) * W_, b1 = std::min(miss_.size(), b0 + W_);
+            wv.experts.reserve(b1 - b0);
+            wv.slots.reserve(b1 - b0);
+            wv.loads.reserve(b1 - b0);
             for (size_t i = b0; i < b1; ++i) {
                 const int e = miss_[i];
                 int fence = -1;
-                const int s = take_for_wave(layer, j, fence);
+                int s = -1;
+                if (!free_.empty()) {
+                    s = free_.back();
+                    free_.pop_back();
+                } else {
+                    int pick = -1, pick_ref = INT32_MAX;
+                    size_t pick_idx = 0;
+                    for (size_t oi = 0; oi < plan_order_.size(); ++oi) {
+                        const int cand = plan_order_[oi];
+                        const int ref = ref_epoch_[cand] == epoch_ ? ref_wave_[cand] : -1;
+                        if (ref <= j - 2) { pick = cand; pick_ref = ref; pick_idx = oi; break; }
+                        if (ref <= j - 1 && pick < 0) { pick = cand; pick_ref = ref; pick_idx = oi; }
+                    }
+                    if (pick < 0) throw std::runtime_error("Fail-closed: MoE cache prefill has no slot for wave " + std::to_string(j));
+                    plan_order_.erase(plan_order_.begin() + (ptrdiff_t)pick_idx);
+                    unlink(pick);
+                    disown(pick);
+                    s = pick;
+                    fence = pick_ref;
+                }
                 wv.fence = std::max(wv.fence, fence);
                 const int32_t key = layer * E_ + e;
                 assign(layer, key, s);
@@ -280,17 +324,29 @@ public:
                 ref_epoch_[s] = epoch_;
                 ltok_[s] = last_[e];
                 ltok_epoch_[s] = epoch_;
-                insert_sorted(layer, s, last_[e], e);
+
+                size_t lo = 0, hi = plan_order_.size();
+                while (lo < hi) {
+                    const size_t mid = (lo + hi) / 2;
+                    const int o = plan_order_[mid];
+                    const bool before_new = ltok_epoch_[o] != epoch_ ||
+                        ltok_[o] < last_[e] || (ltok_[o] == last_[e] && key_of_[o] % E_ < e);
+                    if (before_new) lo = mid + 1; else hi = mid;
+                }
+                const int before = lo == 0 ? -1 : plan_order_[lo - 1];
+                const int after = lo == plan_order_.size() ? -1 : plan_order_[lo];
+                plan_order_.insert(plan_order_.begin() + (ptrdiff_t)lo, s);
+                link_between(layer, s, before, after);
+
+                touched_.push_back(s);
                 wv.experts.push_back(e);
                 wv.slots.push_back(s);
                 wv.loads.push_back({key, s});
             }
         }
 
-        // 3. Stamp the touched residents in list (= last token) order: the tail of the chunk is the most recent.
-        for (int s = head_[layer]; s >= 0; s = next_[s]) {
-            if (ltok_epoch_[s] == epoch_) stamp_[s] = stamp_of(clock, ltok_[s], layer);
-        }
+        // 3. Stamp the touched residents: the tail of the chunk is the most recent.
+        for (int s : touched_) stamp_[s] = stamp_of(clock, ltok_[s], layer);
         const int target = global_ ? std::max(owned_start, quota_) : quota_;
         while (owned_[layer] > target || (int)free_.size() < F_) {
             const int s = head_[layer];
@@ -363,14 +419,30 @@ public:
 private:
     uint64_t stamp_of(uint64_t clock, int tok, int layer) const { return (clock + (uint64_t)tok) * (uint64_t)L_ + (uint64_t)layer; }
 
-    void check_call(int layer, const int32_t* ids, int P, int top_k) const {
+    void check_shape(int layer, int P, int top_k) const {
         if (layer < 0 || layer >= L_) throw std::invalid_argument("MoeResidency: layer " + std::to_string(layer) + " out of range");
         if (top_k < 1 || P < 1 || P % top_k != 0) throw std::invalid_argument("MoeResidency: P must be a positive multiple of top_k");
+    }
+
+    void check_call(int layer, const int32_t* ids, int P, int top_k) const {
+        check_shape(layer, P, top_k);
         for (int p = 0; p < P; ++p) {
             if (ids[p] < 0 || ids[p] >= E_) {
                 throw std::runtime_error("Fail-closed: router produced expert id " + std::to_string(ids[p]) + " outside [0, " + std::to_string(E_) + ")");
             }
         }
+    }
+
+    // Stable counting sort by last-use token. Inputs are produced in ascending expert-id order, so ties keep the
+    // exact (last token, expert id) ordering of the original comparator without an O(E log E) comparison sort.
+    void stable_sort_by_last(std::vector<int32_t>& es, int n_tokens) {
+        if (es.size() < 2) return;
+        order_cnt_.assign((size_t)n_tokens + 1, 0);
+        for (int e : es) ++order_cnt_[(size_t)last_[e] + 1];
+        for (int t = 1; t <= n_tokens; ++t) order_cnt_[(size_t)t] += order_cnt_[(size_t)t - 1];
+        order_out_.resize(es.size());
+        for (int e : es) order_out_[(size_t)order_cnt_[(size_t)last_[e]]++] = e;
+        es.swap(order_out_);
     }
 
     void unlink(int s) {
@@ -490,35 +562,13 @@ private:
         return true;
     }
 
-    // Slot for the next load of wave j: a free slot, else the first list entry (least recently needed) whose last reader
-    // is wave <= j-2, so the copy engine can run one wave ahead of the compute list. Failing that, wave <= j-1 (the
-    // copy engine then waits for wave j-1). Never a slot written in wave j itself.
-    int take_for_wave(int layer, int j, int& fence) {
-        if (!free_.empty()) { const int s = free_.back(); free_.pop_back(); fence = -1; return s; }
-        int pick = -1, pick_ref = INT32_MAX;
-        for (int s = head_[layer]; s >= 0; s = next_[s]) {
-            const int ref = ref_epoch_[s] == epoch_ ? ref_wave_[s] : -1;
-            if (ref <= j - 2) { pick = s; pick_ref = ref; break; }
-            if (ref <= j - 1 && pick < 0) { pick = s; pick_ref = ref; }
-        }
-        if (pick < 0) throw std::runtime_error("Fail-closed: MoE cache prefill has no slot for wave " + std::to_string(j));
-        unlink(pick);
-        disown(pick);
-        fence = pick_ref;
-        return pick;
-    }
-
-    // Insert a touched slot into its layer's list ordered by (last token, expert id); untouched entries stay in front.
-    void insert_sorted(int layer, int s, int lt, int e) {
-        int p = tail_[layer];
-        while (p >= 0 && ltok_epoch_[p] == epoch_ && p != s &&
-               (ltok_[p] > lt || (ltok_[p] == lt && key_of_[p] % E_ > e))) p = prev_[p];
-        // insert after p
-        const int n = p >= 0 ? next_[p] : head_[layer];
-        prev_[s] = p;
-        next_[s] = n;
-        if (p >= 0) next_[p] = s; else head_[layer] = s;
-        if (n >= 0) prev_[n] = s; else tail_[layer] = s;
+    // Link an unlinked slot between two neighbors already known from the compact plan-order mirror.
+    void link_between(int layer, int s, int before, int after) {
+        if (linked_[s]) throw std::logic_error("MoeResidency: link of an already linked slot");
+        prev_[s] = before;
+        next_[s] = after;
+        if (before >= 0) next_[before] = s; else head_[layer] = s;
+        if (after >= 0) prev_[after] = s; else tail_[layer] = s;
         linked_[s] = 1;
     }
 
@@ -552,6 +602,8 @@ private:
     std::vector<uint64_t> seen_;
     std::vector<int32_t>  last_, cnt_;
     std::vector<int32_t>  uniq_, hits_, miss_, touched_;
+    std::vector<int32_t>  order_cnt_, order_out_;
+    std::vector<int32_t>  plan_order_;   // compact mirror of one layer's intrusive list during plan_prefill
     MoeResidencyStats stats_;
 };
 

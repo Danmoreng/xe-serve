@@ -1122,6 +1122,12 @@ Qwen4Engine::~Qwen4Engine() {
     if (snap_ccs_ev_) { zeEventDestroy(snap_ccs_ev_); snap_ccs_ev_ = nullptr; }
     if (snap_bcs_ev_) { zeEventDestroy(snap_bcs_ev_); snap_bcs_ev_ = nullptr; }
     if (snap_ev_pool_) { zeEventPoolDestroy(snap_ev_pool_); snap_ev_pool_ = nullptr; }
+    if (lm_router_ready_ev_) { zeEventDestroy(lm_router_ready_ev_); lm_router_ready_ev_ = nullptr; }
+    if (lm_topk_d2h_ev_) { zeEventDestroy(lm_topk_d2h_ev_); lm_topk_d2h_ev_ = nullptr; }
+    if (lm_route_ev_pool_) { zeEventPoolDestroy(lm_route_ev_pool_); lm_route_ev_pool_ = nullptr; }
+    if (lm_meta_h2d_ev_) { zeEventDestroy(lm_meta_h2d_ev_); lm_meta_h2d_ev_ = nullptr; }
+    if (lm_meta_spare_ev_) { zeEventDestroy(lm_meta_spare_ev_); lm_meta_spare_ev_ = nullptr; }
+    if (lm_meta_ev_pool_) { zeEventPoolDestroy(lm_meta_ev_pool_); lm_meta_ev_pool_ = nullptr; }
     if (d_ms_reg_ || d_ms_tbl_ || h_ms_reg_) {
         const size_t bytes = (size_t)8 * (size_t)ms_reg_layers_ * (size_t)kMsRows * sizeof(uint64_t);
         try {
@@ -5481,7 +5487,7 @@ void Qwen4Engine::moe_cache_prefill(const Q4LayerWeights& lw, void* x, int M, in
     moe_stats_.pre_misses += (uint64_t)plan.n_misses;
     ++moe_stats_.pre_chunks;
 
-    static const bool no_t2_prefill_warm = (std::getenv("XE_NO_TIER2_PREFILL_WARM") != nullptr);
+    static const bool no_t2_prefill_warm = (env_switch("XE_NO_TIER2_PREFILL_WARM", false));
     std::vector<uint8_t> warm_admit;
     if (moe_tier_ != nullptr && !no_t2_prefill_warm) {
         const int fair_cap = std::max(1, moe_tier_->host_slots() / local_layers());
@@ -5792,6 +5798,13 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
             HostPages(L0Runtime& r, bool& f) : l0(r), fatal(f) {}
             ~HostPages() noexcept {
                 if (fatal) return;   // DMA drain is unproven: intentionally retain pinned host memory
+                bool drain_failed = false;
+                try { l0.sync(); } catch (...) { drain_failed = true; }
+                try { if (l0.has_copy_engine()) l0.sync_bcs(); } catch (...) { drain_failed = true; }
+                if (drain_failed) {   // retain the pages rather than freeing memory an in-flight DMA may still read
+                    fatal = true;
+                    return;
+                }
                 for (void* p : ptrs) {
                     try { l0.free_host(p); } catch (...) { fatal = true; break; }
                 }
@@ -5805,8 +5818,8 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                 return p;
             }
         };
-        HostPages hp(l0_, fatal_dma_fault_);
         TempDevs td(l0_, fatal_dma_fault_);
+        HostPages hp(l0_, fatal_dma_fault_);
         std::vector<void*> hc_buf((size_t)sc), blk_buf((size_t)sc), inj_buf((size_t)sc), topk_w_buf((size_t)sc),
                            sh_gate_buf((size_t)sc), exp_out_buf((size_t)sc), xi8_buf((size_t)sc), sx_buf((size_t)sc);
         std::vector<void*> host_hc((size_t)sc, nullptr), host_blk((size_t)sc, nullptr), host_inj((size_t)sc, nullptr);
@@ -5846,6 +5859,9 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
         void* d_lm_perm_      = td.alloc(ids_bytes);
         void* d_lm_tiles_     = td.alloc(tiles_cap);
         void* d_lm_nt_        = td.alloc(nt_bytes);
+        int* h_lm_perm        = static_cast<int*>(hp.alloc(ids_bytes));
+        int* h_lm_tiles       = static_cast<int*>(hp.alloc(tiles_cap));
+        int* h_lm_nt          = static_cast<int*>(hp.alloc(nt_bytes));
 
         try {
             auto pos_vec_owner = std::make_unique<std::vector<int>>((size_t)P_sc);
@@ -5874,6 +5890,15 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                 l0_.d2h(host_inj[(size_t)c], bounce_inj, inj_bytes);
                 l0_.sync();
             };
+
+            bool lm_route_async = l0_.has_copy_engine() && !moe_debug_ && !pending_snap_.active && !lm_route_async_disabled_;
+            if (lm_route_async && !lm_route_ev_pool_) {
+                if (!l0_.create_host_event_pair(lm_route_ev_pool_, lm_router_ready_ev_, lm_topk_d2h_ev_) ||
+                    !l0_.create_host_event_pair(lm_meta_ev_pool_, lm_meta_h2d_ev_, lm_meta_spare_ev_)) {
+                    lm_route_async_disabled_ = true;
+                    lm_route_async = false;
+                }
+            }
 
             std::vector<std::vector<uint16_t>> h_lm_ple_in((size_t)sc);
             for (int c = 0; c < sc; ++c) {
@@ -5982,6 +6007,7 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                 }
                 l0_.d2d(static_cast<int*>(d_lm_topk_ids_) + (size_t)c_off[(size_t)c] * top_k,
                         d_topk_ids_, (size_t)Mc * top_k * sizeof(int));
+                if (lm_route_async && c == sc - 1) l0_.ccs_barrier_signal(lm_router_ready_ev_);
 
                 launch_linear(lw.sh_gate_up, d_mixed_, d_sh_gu_, Mc, nullptr);
                 if (q4_is_i8_tier(lw.sh_down) && lw.sh_down.had_block == 128 && (I & 127) == 0 && k_i8_silu_had_) {
@@ -6014,6 +6040,10 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                 }
                 const auto& lw = layers_[(size_t)l];
                 const int I = lw.sh_down.K;
+                if (lm_route_async) {
+                    l0_.event_host_reset(lm_router_ready_ev_);
+                    l0_.event_host_reset(lm_topk_d2h_ev_);
+                }
                 for (int c = 0; c < sc; ++c) {
                     stage_in(c);
                     run_chunk_layer(lw, l, c);
@@ -6032,8 +6062,16 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                     DmaDrainGuard dma_guard(l0_, fatal_dma_fault_);
                     dma_guard.pin(all_topk_owner);
                     const auto t_route0 = std::chrono::steady_clock::now();
-                    l0_.d2h(all_topk.data(), d_lm_topk_ids_, ids_bytes);
-                    l0_.sync();
+                    if (lm_route_async) {
+                        // The BCS copy depends only on the router barrier queued after the final chunk's top-k D2D.
+                        // It overlaps the shared-expert/activation-quant tail instead of draining the whole CCS list.
+                        l0_.bcs_wait(lm_router_ready_ev_);
+                        l0_.d2h_bcs(all_topk.data(), d_lm_topk_ids_, ids_bytes, lm_topk_d2h_ev_);
+                        l0_.event_host_sync(lm_topk_d2h_ev_);
+                    } else {
+                        l0_.d2h(all_topk.data(), d_lm_topk_ids_, ids_bytes);
+                        l0_.sync();
+                    }
                     // The previous layer waited on its last wave's copy event, so the copy engine is idle.
                     // A sync_bcs here drained it again on every layer.
                     moe_stats_.route_ms += std::chrono::duration<double, std::milli>(
@@ -6072,7 +6110,7 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                     ++moe_stats_.pre_chunks;
                     moe_stats_.pre_waves += (uint64_t)plan.waves.size();
 
-                    static const bool no_t2_prefill_warm = (std::getenv("XE_NO_TIER2_PREFILL_WARM") != nullptr);
+                    static const bool no_t2_prefill_warm = (env_switch("XE_NO_TIER2_PREFILL_WARM", false));
                     std::vector<uint8_t> warm_admit;
                     if (moe_tier_ != nullptr && !no_t2_prefill_warm) {
                         const int fair_cap = std::max(1, moe_tier_->host_slots() / local_layers());
@@ -6168,7 +6206,20 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
 
                     const size_t tiles_bytes = tiles_all.size() * sizeof(int);
                     if (tiles_bytes > tiles_cap) throw std::runtime_error("Fail-closed: layer-major MoE tile metadata exceeds its allocation");
-                    {
+                    if (lm_route_async) {
+                        // The pinned staging pages are written only after this layer's router D2H completed. That D2H
+                        // was queued behind the previous layer's metadata copies on the in-order BCS list, so those
+                        // copies are known complete before the pages are reused. CCS waits on the final copy instead
+                        // of draining the whole compute queue for three small metadata uploads.
+                        std::memcpy(h_lm_perm, perm_all.data(), ids_bytes);
+                        std::memcpy(h_lm_tiles, tiles_all.data(), tiles_bytes);
+                        std::memcpy(h_lm_nt, nt_all.data(), nt_bytes);
+                        l0_.event_host_reset(lm_meta_h2d_ev_);
+                        l0_.h2d_bcs(d_lm_perm_, h_lm_perm, ids_bytes, nullptr);
+                        l0_.h2d_bcs(d_lm_tiles_, h_lm_tiles, tiles_bytes, nullptr);
+                        l0_.h2d_bcs(d_lm_nt_, h_lm_nt, nt_bytes, lm_meta_h2d_ev_);
+                        l0_.ccs_wait(lm_meta_h2d_ev_);
+                    } else {
                         DmaDrainGuard dma_guard(l0_, fatal_dma_fault_);
                         dma_guard.pin(perm_all_owner);
                         dma_guard.pin(tiles_all_owner);
