@@ -3127,6 +3127,8 @@ void* Qwen4Engine::launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_b
             // Wave 2B: M_sub=512 L2 sub-tiling keeps d_hc_norm_ (8.39 MB) hot in 24 MiB L2 between comb_norm, down & up!
             const int H = cfg_.hidden_size;
             const int m_sub = (M > 1024) ? 1024 : M;
+            // Two uint4 per thread when the width allows it: half the threads and barriers, twice the loads in flight.
+            const uint32_t hc_thr_pre = (H % 256 == 0 && H >= 1024) ? (uint32_t)(H / 16) : hc_thr;
             for (int m_off = 0; m_off < M; m_off += m_sub) {
                 const int ms = std::min(m_sub, M - m_off);
                 void* hs_s   = static_cast<uint16_t*>(hc_state) + (size_t)m_off * (4 * H);
@@ -3134,7 +3136,7 @@ void* Qwen4Engine::launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_b
                 void* pi_s   = prev_inj ? (void*)(static_cast<float*>(prev_inj) + (size_t)m_off * 4) : d_dummy_;
                 void* mo_s   = static_cast<uint16_t*>(mixed_out) + (size_t)m_off * H;
                 void* io_s   = (hi && inj_out) ? (void*)(static_cast<float*>(inj_out) + (size_t)m_off * 4) : d_dummy_;
-                l0_.launch(k_hc_comb_norm_inj_, 4u, (uint32_t)ms, 1, hc_thr, 1, 1,
+                l0_.launch(k_hc_comb_norm_inj_, 4u, (uint32_t)ms, 1, hc_thr_pre, 1, 1,
                            hs_s, pb_s, pi_s, hc.hc_norm, hi ? hc.inject_w : d_dummy_,
                            d_hc_norm_, d_hc_partial_inj_, H, hp, hi, cfg_.rms_norm_eps);
                 l0_.launch(k_hc_down_w8a16_pre_, (uint32_t)((hc.down_proj.N + 63) / 64), (uint32_t)((ms + 31) / 32), 1, 128, 1, 1,

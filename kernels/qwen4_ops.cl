@@ -2067,11 +2067,115 @@ kernel void qwen4_router_topk_from_logits_gen(
     }
 }
 
+inline void q4_hc_unpack8(const uint4 u, float* v) {
+    v[0] = as_float((u.x & 0xFFFFu) << 16); v[1] = as_float(u.x & 0xFFFF0000u);
+    v[2] = as_float((u.y & 0xFFFFu) << 16); v[3] = as_float(u.y & 0xFFFF0000u);
+    v[4] = as_float((u.z & 0xFFFFu) << 16); v[5] = as_float(u.z & 0xFFFF0000u);
+    v[6] = as_float((u.w & 0xFFFFu) << 16); v[7] = as_float(u.w & 0xFFFF0000u);
+}
+inline uint4 q4_hc_pack8(const float* v) {
+    return (uint4)(
+        (uint)f32_to_bf16(v[0]) | ((uint)f32_to_bf16(v[1]) << 16), (uint)f32_to_bf16(v[2]) | ((uint)f32_to_bf16(v[3]) << 16),
+        (uint)f32_to_bf16(v[4]) | ((uint)f32_to_bf16(v[5]) << 16), (uint)f32_to_bf16(v[6]) | ((uint)f32_to_bf16(v[7]) << 16));
+}
+
+// Fast path of qwen4_hc_comb_norm_inj_bf16 for H = 8 * NS * threads. A thread owns NS uint4 groups (8 BF16 each) at
+// index lid + r * threads, so sub-group sg covers the 128-element blocks sg + r * n_sg: the same blocks, lane order
+// and FP32 reduction tree for NS = 1 and NS = 2, hence bit-identical outputs. Every load (state, previous block,
+// norm weights, 4 inject rows) is issued before the first barrier, so one memory latency covers all of them.
+__attribute__((always_inline))
+inline void q4_hc_comb_inj_slots(
+    global ushort* hr, global const ushort* pb, global const ushort* wr, global const ushort* wj,
+    global ushort* orow, global float* part, local float* sg_sq, local float* sg_inj,
+    const int NS, const int H, const int has_prev, const int has_inj, const float inj_s, const float eps
+) {
+    const int lid  = (int)get_local_id(0);
+    const int sg   = lid >> 4;
+    const int lane = lid & 15;
+    const int nthr = (int)get_local_size(0);
+    const int n_sg = nthr >> 4;
+    const int nblk = n_sg * NS;             // 128-element blocks in the row (H / 128 <= 32)
+
+    uint4 hv[2], pv[2], wv[2], iv[8];
+    #pragma unroll
+    for (int r = 0; r < NS; ++r) {
+        const int i = lid + r * nthr;
+        hv[r] = ((global const uint4*)hr)[i];
+        if (has_prev) pv[r] = ((global const uint4*)pb)[i];
+        wv[r] = ((global const uint4*)wr)[i];
+        if (has_inj) {
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) iv[4 * r + k] = ((global const uint4*)(wj + (long)k * (4L * H)))[i];
+        }
+    }
+
+    float v[16];
+    #pragma unroll
+    for (int r = 0; r < NS; ++r) {
+        float* x = v + 8 * r;
+        q4_hc_unpack8(hv[r], x);
+        if (has_prev) {
+            float p[8];
+            q4_hc_unpack8(pv[r], p);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) x[j] = fma(p[j], inj_s, x[j]);
+            const uint4 packed = q4_hc_pack8(x);
+            ((global uint4*)hr)[lid + r * nthr] = packed;
+            q4_hc_unpack8(packed, x);
+        }
+        // Bit-identical accumulation order & FP32 nv0..nv7 with qwen4_hc_comb_norm_actq8_inj_ar_bf16
+        // so TP=2 M=1 (fused AR) and M>1 (standalone AR) produce identical logits!
+        float sum_sq = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) sum_sq = fma(x[j], x[j], sum_sq);
+        sum_sq = sub_group_reduce_add(sum_sq);
+        if (lane == 0) sg_sq[sg + r * n_sg] = sum_sq;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg == 0) {
+        float t = sub_group_reduce_add((lane < nblk) ? sg_sq[lane] : 0.0f);                 // blocks 0..15
+        if (nblk > 16) t += sub_group_reduce_add((16 + lane < nblk) ? sg_sq[16 + lane] : 0.0f);
+        if (lane == 0) sg_sq[0] = rsqrt(t / (float)H + eps);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const float inv_r = sg_sq[0];
+
+    #pragma unroll
+    for (int r = 0; r < NS; ++r) {
+        float w[8], nv[8];
+        q4_hc_unpack8(wv[r], w);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) nv[j] = v[8 * r + j] * inv_r * (1.0f + w[j]);
+        ((global uint4*)orow)[lid + r * nthr] = q4_hc_pack8(nv);
+        if (has_inj) {
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                float q[8];
+                q4_hc_unpack8(iv[4 * r + k], q);
+                float a = fma(nv[0], q[0], 0.0f);
+                #pragma unroll
+                for (int j = 1; j < 8; ++j) a = fma(nv[j], q[j], a);
+                a = sub_group_reduce_add(a);
+                if (lane == 0) sg_inj[k * 32 + sg + r * n_sg] = a;
+            }
+        }
+    }
+    if (has_inj) {
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (sg < 4) {
+            float t = sub_group_reduce_add((lane < nblk) ? sg_inj[sg * 32 + lane] : 0.0f);  // blocks 0..15
+            if (nblk > 16) t += sub_group_reduce_add((16 + lane < nblk) ? sg_inj[sg * 32 + 16 + lane] : 0.0f);
+            if (lane == 0) part[sg] = t;
+        }
+    }
+}
+
 // 2c. Fused HC Part 1 (for M<=8): delayed residual combine + per-stream GemmaRMSNorm + partial block_inject dot
 //     Grid: (4, M, 1). Local: (H/8, 1, 1) for any H % 128 == 0, H <= 4096 (one uint4 per thread: 256 threads
-//     for H = 2048, 320 for Flash-Next H = 2560), or (256, 1, 1) for any other H (strided scalar loop).
-//     The kernel selects the uint4 path from get_local_size(0) * 8 == H, so launch and body cannot disagree.
-//     At H = 2048 (16 subgroups) every expression, and the reduction order, is the original kernel's.
+//     for H = 2048, 320 for Flash-Next H = 2560), (H/16, 1, 1) for H % 256 == 0, H >= 1024 (two uint4 per thread,
+//     prefill), or (256, 1, 1) for any other H (strided scalar loop). The kernel selects the path from
+//     get_local_size(0), so launch and body cannot disagree.
+//     At H = 2048 every expression, and the reduction order, is the original kernel's.
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_hc_comb_norm_inj_bf16(
     global ushort*       restrict hc_state,    // [M, 4*H] in-place updated if has_prev!=0
@@ -2103,109 +2207,14 @@ kernel void qwen4_hc_comb_norm_inj_bf16(
     const float inj_s = has_prev ? prev_inj[(long)m * 4 + s] : 0.0f;
     global const ushort* pb = has_prev ? (prev_blk + (long)m * H) : (global const ushort*)0;
 
-    if (nthr * 8 == H) {
-        // Fast path: H/8 threads x 8 BF16 (1 uint4 = 16B) = H elems (256 threads for H = 2048).
-        // Single DRAM read of hr/pb, cached in registers across pass 1 & pass 2, vectorized uint4 stores & w_inj loads!
-        const uint4 hv_u = ((global const uint4*)hr)[lid];
-        float v0 = as_float((hv_u.x & 0xFFFFu) << 16);
-        float v1 = as_float(hv_u.x & 0xFFFF0000u);
-        float v2 = as_float((hv_u.y & 0xFFFFu) << 16);
-        float v3 = as_float(hv_u.y & 0xFFFF0000u);
-        float v4 = as_float((hv_u.z & 0xFFFFu) << 16);
-        float v5 = as_float(hv_u.z & 0xFFFF0000u);
-        float v6 = as_float((hv_u.w & 0xFFFFu) << 16);
-        float v7 = as_float(hv_u.w & 0xFFFF0000u);
-
-        if (has_prev) {
-            const uint4 pv_u = ((global const uint4*)pb)[lid];
-            v0 = fma(as_float((pv_u.x & 0xFFFFu) << 16), inj_s, v0);
-            v1 = fma(as_float(pv_u.x & 0xFFFF0000u),      inj_s, v1);
-            v2 = fma(as_float((pv_u.y & 0xFFFFu) << 16), inj_s, v2);
-            v3 = fma(as_float(pv_u.y & 0xFFFF0000u),      inj_s, v3);
-            v4 = fma(as_float((pv_u.z & 0xFFFFu) << 16), inj_s, v4);
-            v5 = fma(as_float(pv_u.z & 0xFFFF0000u),      inj_s, v5);
-            v6 = fma(as_float((pv_u.w & 0xFFFFu) << 16), inj_s, v6);
-            v7 = fma(as_float(pv_u.w & 0xFFFF0000u),      inj_s, v7);
-            const ushort b0 = f32_to_bf16(v0), b1 = f32_to_bf16(v1);
-            const ushort b2 = f32_to_bf16(v2), b3 = f32_to_bf16(v3);
-            const ushort b4 = f32_to_bf16(v4), b5 = f32_to_bf16(v5);
-            const ushort b6 = f32_to_bf16(v6), b7 = f32_to_bf16(v7);
-            ((global uint4*)hr)[lid] = (uint4)(
-                (uint)b0 | ((uint)b1 << 16), (uint)b2 | ((uint)b3 << 16),
-                (uint)b4 | ((uint)b5 << 16), (uint)b6 | ((uint)b7 << 16));
-            v0 = bf16_to_f32(b0); v1 = bf16_to_f32(b1);
-            v2 = bf16_to_f32(b2); v3 = bf16_to_f32(b3);
-            v4 = bf16_to_f32(b4); v5 = bf16_to_f32(b5);
-            v6 = bf16_to_f32(b6); v7 = bf16_to_f32(b7);
-        }
-
-        // Bit-identical accumulation order & FP32 nv0..nv7 with qwen4_hc_comb_norm_actq8_inj_ar_bf16
-        // so TP=2 M=1 (fused AR) and M>1 (standalone AR) produce identical logits!
-        float sum_sq = 0.0f;
-        sum_sq = fma(v0, v0, sum_sq); sum_sq = fma(v1, v1, sum_sq);
-        sum_sq = fma(v2, v2, sum_sq); sum_sq = fma(v3, v3, sum_sq);
-        sum_sq = fma(v4, v4, sum_sq); sum_sq = fma(v5, v5, sum_sq);
-        sum_sq = fma(v6, v6, sum_sq); sum_sq = fma(v7, v7, sum_sq);
-        sum_sq = sub_group_reduce_add(sum_sq);
-        if (lane == 0) sg_sq[sg] = sum_sq;
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (sg == 0) {
-            float t = sub_group_reduce_add(sg_sq[lane]);                       // subgroups 0..15
-            if (n_sg > 16) t += sub_group_reduce_add((16 + lane < n_sg) ? sg_sq[16 + lane] : 0.0f);
-            if (lane == 0) sg_sq[0] = rsqrt(t / (float)H + eps);
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
-        const float inv_r = sg_sq[0];
-
-        const uint4 wv_u = ((global const uint4*)wr)[lid];
-        const float nv0 = v0 * inv_r * (1.0f + as_float((wv_u.x & 0xFFFFu) << 16));
-        const float nv1 = v1 * inv_r * (1.0f + as_float(wv_u.x & 0xFFFF0000u));
-        const float nv2 = v2 * inv_r * (1.0f + as_float((wv_u.y & 0xFFFFu) << 16));
-        const float nv3 = v3 * inv_r * (1.0f + as_float(wv_u.y & 0xFFFF0000u));
-        const float nv4 = v4 * inv_r * (1.0f + as_float((wv_u.z & 0xFFFFu) << 16));
-        const float nv5 = v5 * inv_r * (1.0f + as_float(wv_u.z & 0xFFFF0000u));
-        const float nv6 = v6 * inv_r * (1.0f + as_float((wv_u.w & 0xFFFFu) << 16));
-        const float nv7 = v7 * inv_r * (1.0f + as_float(wv_u.w & 0xFFFF0000u));
-        ((global uint4*)orow)[lid] = (uint4)(
-            (uint)f32_to_bf16(nv0) | ((uint)f32_to_bf16(nv1) << 16),
-            (uint)f32_to_bf16(nv2) | ((uint)f32_to_bf16(nv3) << 16),
-            (uint)f32_to_bf16(nv4) | ((uint)f32_to_bf16(nv5) << 16),
-            (uint)f32_to_bf16(nv6) | ((uint)f32_to_bf16(nv7) << 16));
-
-        if (has_inj) {
-            const long woff = (long)s * H;
-            #define Q4_INJ_DOT8(ROW_IDX, ACC_VAR) { \
-                const uint4 wu = ((global const uint4*)(w_inj + (long)(ROW_IDX) * (4L * H) + woff))[lid]; \
-                ACC_VAR = fma(nv0, as_float((wu.x & 0xFFFFu) << 16), 0.0f); \
-                ACC_VAR = fma(nv1, as_float(wu.x & 0xFFFF0000u),      ACC_VAR); \
-                ACC_VAR = fma(nv2, as_float((wu.y & 0xFFFFu) << 16), ACC_VAR); \
-                ACC_VAR = fma(nv3, as_float(wu.y & 0xFFFF0000u),      ACC_VAR); \
-                ACC_VAR = fma(nv4, as_float((wu.z & 0xFFFFu) << 16), ACC_VAR); \
-                ACC_VAR = fma(nv5, as_float(wu.z & 0xFFFF0000u),      ACC_VAR); \
-                ACC_VAR = fma(nv6, as_float((wu.w & 0xFFFFu) << 16), ACC_VAR); \
-                ACC_VAR = fma(nv7, as_float(wu.w & 0xFFFF0000u),      ACC_VAR); \
-            }
-            float a0, a1, a2, a3;
-            Q4_INJ_DOT8(0, a0);
-            Q4_INJ_DOT8(1, a1);
-            Q4_INJ_DOT8(2, a2);
-            Q4_INJ_DOT8(3, a3);
-            #undef Q4_INJ_DOT8
-            a0 = sub_group_reduce_add(a0);
-            a1 = sub_group_reduce_add(a1);
-            a2 = sub_group_reduce_add(a2);
-            a3 = sub_group_reduce_add(a3);
-            if (lane == 0) {
-                sg_inj[0][sg] = a0; sg_inj[1][sg] = a1;
-                sg_inj[2][sg] = a2; sg_inj[3][sg] = a3;
-            }
-            barrier(CLK_LOCAL_MEM_FENCE);
-            if (sg < 4) {
-                float t = sub_group_reduce_add(sg_inj[sg][lane]);              // subgroups 0..15
-                if (n_sg > 16) t += sub_group_reduce_add((16 + lane < n_sg) ? sg_inj[sg][16 + lane] : 0.0f);
-                if (lane == 0) partial_inj[((long)m * 4 + s) * 4 + sg] = t;
-            }
-        }
+    // Fast paths: H / (8 * NS) threads, NS uint4 per thread. NS = 1 (H / 8 threads) serves decode; NS = 2 (H / 16
+    // threads, H % 256 == 0, H >= 1024) doubles the loads in flight per hardware thread for prefill.
+    const int ns = (nthr * 8 == H) ? 1 : ((nthr * 16 == H && (nthr & 15) == 0 && H >= 1024) ? 2 : 0);
+    if (ns != 0) {
+        global const ushort* wj = w_inj + (long)s * H;
+        global float* part = partial_inj + ((long)m * 4 + s) * 4;
+        if (ns == 1) q4_hc_comb_inj_slots(hr, pb, wr, wj, orow, part, sg_sq, &sg_inj[0][0], 1, H, has_prev, has_inj, inj_s, eps);
+        else         q4_hc_comb_inj_slots(hr, pb, wr, wj, orow, part, sg_sq, &sg_inj[0][0], 2, H, has_prev, has_inj, inj_s, eps);
         return;
     }
 
