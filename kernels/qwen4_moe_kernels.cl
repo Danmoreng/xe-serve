@@ -3388,11 +3388,31 @@ kernel void qwen4_moe_w4a8_dpas_tile256_bf16(
             if (TWO) { T256_GROUP(x1, 4, b0, b1, q0, q1, q2, q3, q4, q5, q6, q7, 32); }                \
         }
 
+    // Column scales, bias and the row scales of the full 8-row blocks, read after the K loop into registers (one
+    // load per 8 rows, all issued together). Reading Sx[] inside each store block made IGC wait on 16 L2 loads per
+    // sub-group, one per 2D store: every block is its own basic block, and the store may alias Sx. D and Bias were
+    // read again by each half. Same values, same fma: bit-identical output.
+    #define T256_SXB(ROFF) (((ROFF) ==  0) ? sxb0 : ((ROFF) ==  8) ? sxb1 : ((ROFF) == 16) ? sxb2 : ((ROFF) == 24) ? sxb3 : \
+                            ((ROFF) == 32) ? sxb4 : ((ROFF) == 40) ? sxb5 : ((ROFF) == 48) ? sxb6 : sxb7)
+    #define T256_SXLOAD {                                                                                          \
+        dc0 = ok0 ? D_base[col0] : 0.0f;                                                                           \
+        dc1 = ok1 ? D_base[col1] : 0.0f;                                                                           \
+        bc0 = (ok0 && B_base != 0) ? B_base[col0] : 0.0f;                                                          \
+        bc1 = (ok1 && B_base != 0) ? B_base[col1] : 0.0f;                                                          \
+        if (vr >=  8) sxb0 = vload8(0, Sx + row0);                                                                 \
+        if (vr >= 16) sxb1 = vload8(1, Sx + row0);                                                                 \
+        if (vr >= 24) sxb2 = vload8(2, Sx + row0);                                                                 \
+        if (vr >= 32) sxb3 = vload8(3, Sx + row0);                                                                 \
+        if (vr >= 40) sxb4 = vload8(4, Sx + row0);                                                                 \
+        if (vr >= 48) sxb5 = vload8(5, Sx + row0);                                                                 \
+        if (vr >= 56) sxb6 = vload8(6, Sx + row0);                                                                 \
+        if (vr >= 64) sxb7 = vload8(7, Sx + row0);                                                                 \
+    }
     #define T256_ST(ACC, ROFF, CB, COL, OK, DC, BC) {                                                              \
         if ((ROFF) + 8 <= vr) {                                                                                    \
             ushort ob[8];                                                                                          \
             _Pragma("unroll")                                                                                      \
-            for (int r = 0; r < 8; ++r) ob[r] = intel_convert_bfloat16_as_ushort(fma((float)(ACC)[r], Sx[row0 + (ROFF) + r] * (DC), (BC))); \
+            for (int r = 0; r < 8; ++r) ob[r] = intel_convert_bfloat16_as_ushort(fma((float)(ACC)[r], T256_SXB(ROFF)[r] * (DC), (BC))); \
             if ((CB) == 0 || n0 + 16 < N)                                                                          \
                 intel_sub_group_2d_block_write_16b_8r16x1c((global void*)C, N * 2, P, N * 2, (int2)(n0 + 16 * (CB), row0 + (ROFF)), ob); \
         } else if (OK) {                                                                                           \
@@ -3408,13 +3428,6 @@ kernel void qwen4_moe_w4a8_dpas_tile256_bf16(
     #define T256_ST2(A, B, ROFF) if ((ROFF) < vr) { T256_ST(A, ROFF, 0, col0, ok0, dc0, bc0); T256_ST(B, ROFF, 1, col1, ok1, dc1, bc1); }
     #define T256_SC2(A, B, ROFF) if ((ROFF) < vr) { T256_SC(A, ROFF, col0, ok0, dc0, bc0); T256_SC(B, ROFF, col1, ok1, dc1, bc1); }
     #define T256_EPI(A0, A1, A2, A3, A4, A5, A6, A7, R0) {                                                         \
-        global const float* D_base = D + (long)e * N;                                                              \
-        global const float* B_base = (Bias != 0) ? (Bias + (long)e * N) : Bias;                                    \
-        const bool  ok0 = (col0 < N), ok1 = (col1 < N);                                                            \
-        const float dc0 = ok0 ? D_base[col0] : 0.0f;                                                               \
-        const float dc1 = ok1 ? D_base[col1] : 0.0f;                                                               \
-        const float bc0 = (ok0 && B_base != 0) ? B_base[col0] : 0.0f;                                              \
-        const float bc1 = (ok1 && B_base != 0) ? B_base[col1] : 0.0f;                                              \
         if (Perm == 0) {                                                                                           \
             T256_ST2(A0, A4, (R0) + 0); T256_ST2(A1, A5, (R0) + 8); T256_ST2(A2, A6, (R0) + 16); T256_ST2(A3, A7, (R0) + 24); \
         } else {                                                                                                   \
@@ -3423,16 +3436,26 @@ kernel void qwen4_moe_w4a8_dpas_tile256_bf16(
     }
 
     global const ushort* u_row = U_base;
+    global const float* D_base = D + (long)e * N;
+    global const float* B_base = (Bias != 0) ? (Bias + (long)e * N) : Bias;
+    const bool ok0 = (col0 < N), ok1 = (col1 < N);
+    float dc0, dc1, bc0, bc1;
+    float8 sxb0 = (float8)(0.0f), sxb1 = (float8)(0.0f), sxb2 = (float8)(0.0f), sxb3 = (float8)(0.0f);
+    float8 sxb4 = (float8)(0.0f), sxb5 = (float8)(0.0f), sxb6 = (float8)(0.0f), sxb7 = (float8)(0.0f);
     if (two) {
         q0 = (int8)(0); q1 = (int8)(0); q2 = (int8)(0); q3 = (int8)(0);
         q4 = (int8)(0); q5 = (int8)(0); q6 = (int8)(0); q7 = (int8)(0);
         for (int kb = 0; kb < n_kb; ++kb) { T256_KSTEP(1) }
+        T256_SXLOAD
         T256_EPI(q0, q1, q2, q3, q4, q5, q6, q7, 32);
     } else {
         for (int kb = 0; kb < n_kb; ++kb) { T256_KSTEP(0) }
+        T256_SXLOAD
     }
     T256_EPI(p0, p1, p2, p3, p4, p5, p6, p7, 0);
     #undef T256_EPI
+    #undef T256_SXLOAD
+    #undef T256_SXB
     #undef T256_SC2
     #undef T256_ST2
     #undef T256_SC

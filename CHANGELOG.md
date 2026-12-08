@@ -9,8 +9,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 > The dense Qwen3 hybrid and dense Qwen4 entries below pass the static gates and CPU tests only. GPU runs, speed
-> numbers and the 0-spill build of the changed XeBit3 kernels are still pending. The host-pipeline entries (graph
-> cache, deferred commits, PLE gather, profiler, spin sync) and Qwen4 MoE bucketing have not yet run on a GPU.
+> numbers and the 0-spill build of the changed XeBit3 kernels are still pending. The host-pipeline entries and Qwen4
+> prefill compute kernel entries (`bucket`, `tile256`) have not yet run on a GPU.
 
 ### Fixed
 - **Multi-GPU shared L0 context teardown:** `Qwen4TPGroup`, `Qwen3HybridTPGroup`, and `Qwen4PPGroup` now unwind constructor failures and destroy `l0s_` in reverse rank order after clearing `ranks_`, avoiding shared-context use-after-free on partial init.
@@ -42,6 +42,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   `P = M * top_k` pairs on one Xe-core. `Perm` is now a stable sort (each expert's pairs in ascending pair order), so
   it no longer depends on atomic order. `Tiles` / `NTiles` are unchanged, and every routed row is computed exactly as
   before. Needs the rebuilt `qwen4_moe_kernels` packs.
+- **`qwen4_moe_w4a8_dpas_tile256_bf16` epilogue:** the row scales, column scales and bias are read once after the K
+  loop instead of before every 2D store (IGC waited on 16 L2 loads per sub-group). Bit-identical output.
 
 ### Added
 - **Qwen3 hybrid (`Qwen3.8-27B`) speculative decode (1x & `--tp 2`):**
