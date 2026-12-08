@@ -6,10 +6,10 @@ set -euo pipefail
 # (reusing complete local kernels, building with ocloc+python3, or downloading
 # a compatible SHA-256-verified release pack), builds Release binary, and checks GPUs.
 
-# Release version and compatible prebuilt kernel pack (66 files across 22 modules, 0 B spill on bmg_g21 and bmg_g31 + SPIR-V).
-XE_SERVE_VERSION="v0.10.0"
-KERNEL_PACK_VERSION="v0.10.0"
-KERNELS_SHA256="b94520c26ef425455b89e23312c6fbc671241f606d974a81d50cf4310b03bd9d"
+# Release version and compatible prebuilt kernel pack (75 files across 25 modules, 0 B spill on bmg_g21 and bmg_g31 + SPIR-V).
+XE_SERVE_VERSION="v0.11.0"
+KERNEL_PACK_VERSION="v0.11.0"
+KERNELS_SHA256="7711397612c437dd0d87be8d84e9e5bed87747efa1ed213fb3b7ed8ea43b879f"
 INSTALL_BIN=0
 
 for arg in "$@"; do
@@ -77,7 +77,7 @@ need_kernels=0
 if [ -n "$(missing_kernel)" ]; then
   need_kernels=1
 fi
-SRC_SHA="v0.10.0-abi3:$(cat kernels/*.cl kernels/build_all.sh | sha256sum | awk '{print $1}')"
+SRC_SHA="v0.11.0-abi4:$(cat kernels/*.cl kernels/build_all.sh | sha256sum | awk '{print $1}')"
 if [ "$need_kernels" -eq 0 ]; then
   stamp_src="$(cat kernels/.src_sha256 2>/dev/null || true)"
   if [ "$stamp_src" != "$SRC_SHA" ]; then
@@ -135,7 +135,7 @@ download_kernels() {
 
 if [ "$need_kernels" -eq 1 ]; then
   if command -v ocloc >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
-    echo "==> Building all 23 Xe2 kernel modules locally with ocloc (0-spill verified)..."
+    echo "==> Building all 25 Xe2 kernel modules locally with ocloc (0-spill verified)..."
     if bash kernels/build_all.sh; then
       echo "$SRC_SHA" > kernels/.src_sha256
     else
@@ -148,7 +148,7 @@ if [ "$need_kernels" -eq 1 ]; then
     download_kernels
   fi
 else
-  echo "    Found all 23 compiled kernel modules (bmg_g21 + bmg_g31 + SPIR-V) in kernels/."
+  echo "    Found all 25 compiled kernel modules (bmg_g21 + bmg_g31 + SPIR-V) in kernels/."
 fi
 
 echo "==> Building xe-serve (Release)..."

@@ -8,9 +8,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-> **Live `2× Arc Pro B70` (`bmg_g31`) & `bmg_g21` 0-spill verification complete:** All 25 AOT kernel modules (`249` gated 128-GRF lookups + all 256-GRF kernels) compile with `0 B` spills on both `bmg_g21` and `bmg_g31` + SPIR-V, and every promoted path is verified bit-exact (`ndiff = 0` / `max_abs_logit = 0`) on live `2× B70`.
+---
+
+## [0.11.0] - 2026-12-08
+
+> **Upgrading from `v0.10.0`?** Start with [`docs/AGENT-UPGRADE-v0.11.0.md`](docs/AGENT-UPGRADE-v0.11.0.md). All **25 AOT kernel modules** (**75 files** across `bmg_g21`, `bmg_g31`, and SPIR-V; `250` gated 128-GRF lookups + all 256-GRF kernels) compile with **`0 B` register spills**, `tests/audit_static.py` passes **6/6** (`675` launches / `516` kernels, `0` warnings), `tests/test_tp_full_prefill.py` passes **6/6** (`max_abs_logit = 0`, `ndiff = 0/32`), and `tests/release_smoke_matrix.py --tp2` passes **15/15** on live `2× Arc Pro B70`.
 >
-> **Rebuild kernels from source (`./kernels/build_all.sh`)** before upgrading from `v0.10.0`: this release adds `dflash_xmx`, `qwen4_kv_manifold` / `qwen4_kv_manifold_decode128`, Gemma 4 E4B `xe2_ops` kernels, new `M = 9..16` single-pass verify kernels (`qwen4_ops`, `qwen4_moe_kernels`, `qwen4_i8_tiers`), and updated `qwen3_gdn`, `xebit3_kernels`, and `hf_int4_kernels` modules.
+> **Prebuilt kernel pack:** `xe-serve-kernels-v0.11.0.tar.gz` (SHA-256 `7711397612c437dd0d87be8d84e9e5bed87747efa1ed213fb3b7ed8ea43b879f`, fetched automatically by `./install.sh --install-bin`).
 
 ### Added
 - **ManifoldKV QSA KV cache (`--kv-quant manifold_2b|manifold_3b|manifold_4b|manifold_5b`, PR `#68`):** 0-byte Cauchy-Schwarz preconditioning + in-register orthonormal FWHT-256 + exact `N(0,1)` Lloyd-Max 2/3/4/5-bit codebooks (`3.12×` to `7.53×` KV compression) with 4-token rotated BF16 attention sinks preserved across prefix-cache snapshots (`qwen4_kv_manifold` & `qwen4_kv_manifold_decode128`, 0-spill on `bmg_g21` & `bmg_g31`).
