@@ -5843,6 +5843,7 @@ kernel void qwen4_qsa_xmx_prefill_v2(
 // =========================================================================
 
 // 16x16 FP32 block in registers: row[r] of lane l is blk[r][l].
+__attribute__((always_inline))
 inline void gdn_blk_load(const local float* blk, float* row) {
     float8 a = as_float8(intel_sub_group_block_read8((const local uint*)blk));
     float8 b = as_float8(intel_sub_group_block_read8((const local uint*)(blk + 128)));
@@ -5850,6 +5851,7 @@ inline void gdn_blk_load(const local float* blk, float* row) {
     for (int r = 0; r < 8; ++r) { row[r] = a[r]; row[8 + r] = b[r]; }
 }
 
+__attribute__((always_inline))
 inline void gdn_blk_store_neg(local float* blk, const float* row) {
     float8 a, b;
     #pragma unroll
@@ -5860,6 +5862,7 @@ inline void gdn_blk_store_neg(local float* blk, const float* row) {
 
 // acc[r][lane] += A[r][k] * b[k][lane], k outer ascending, fma per row (bit-identical order to v1).
 // a_row holds A in registers (a_row[r] of lane k is A[r][k]); b holds this lane's column.
+__attribute__((always_inline))
 inline void gdn_blk_acc_reg(const float* a_row, const float* b, float* acc) {
     #pragma unroll
     for (int k = 0; k < 16; ++k) {
@@ -5872,6 +5875,7 @@ inline void gdn_blk_acc_reg(const float* a_row, const float* b, float* acc) {
 }
 
 // acc += T[aslot] @ T[bslot]
+__attribute__((always_inline))
 inline void gdn_blk_acc(const local float* T, int aslot, int bslot, float* acc) {
     float a_row[16], b_row[16];
     gdn_blk_load(T + (aslot << 8), a_row);
@@ -5880,6 +5884,7 @@ inline void gdn_blk_acc(const local float* T, int aslot, int bslot, float* acc) 
 }
 
 // T[out] = -(diag_inv @ m), m held in registers.
+__attribute__((always_inline))
 inline void gdn_blk_finish(local float* T, int dslot, int out, const float* m) {
     float d_row[16], t_acc[16];
     gdn_blk_load(T + (dslot << 8), d_row);
@@ -5887,6 +5892,56 @@ inline void gdn_blk_finish(local float* T, int dslot, int out, const float* m) {
     for (int r = 0; r < 16; ++r) t_acc[r] = 0.0f;
     gdn_blk_acc_reg(d_row, m, t_acc);
     gdn_blk_store_neg(T + (out << 8), t_acc);
+}
+
+// Track A3 Win B2: Bit-exact 4-row and 2-row slices of 16x16 FP32 block product (same k=0..15 FMA order)
+// so Stages 4c (X20, X31) and 4d (X30) run across all 8 SGs instead of 2 SGs / 1 SG.
+__attribute__((always_inline))
+static inline void gdn_blk_acc_r4(const local float* T, int aslot, int bslot, int r0, int lane, float* acc) {
+    const local float* ap = T + (aslot << 8) + r0 * 16 + lane;
+    float a0 = ap[0], a1 = ap[16], a2 = ap[32], a3 = ap[48];
+    float b_row[16];
+    gdn_blk_load(T + (bslot << 8), b_row);
+    #pragma unroll
+    for (int k = 0; k < 16; ++k) {
+        float bk = b_row[k];
+        acc[0] = fma(sub_group_broadcast(a0, k), bk, acc[0]);
+        acc[1] = fma(sub_group_broadcast(a1, k), bk, acc[1]);
+        acc[2] = fma(sub_group_broadcast(a2, k), bk, acc[2]);
+        acc[3] = fma(sub_group_broadcast(a3, k), bk, acc[3]);
+    }
+}
+
+__attribute__((always_inline))
+static inline void gdn_blk_finish_r4(local float* T, int dslot, int mslot, int out, int r0, int lane) {
+    float t_acc[4];
+    t_acc[0] = 0.0f; t_acc[1] = 0.0f; t_acc[2] = 0.0f; t_acc[3] = 0.0f;
+    gdn_blk_acc_r4(T, dslot, mslot, r0, lane, t_acc);
+    local float* op = T + (out << 8) + r0 * 16 + lane;
+    op[0] = -t_acc[0]; op[16] = -t_acc[1]; op[32] = -t_acc[2]; op[48] = -t_acc[3];
+}
+
+__attribute__((always_inline))
+static inline void gdn_blk_acc_r2(const local float* T, int aslot, int bslot, int r0, int lane, float* acc) {
+    const local float* ap = T + (aslot << 8) + r0 * 16 + lane;
+    float a0 = ap[0], a1 = ap[16];
+    float b_row[16];
+    gdn_blk_load(T + (bslot << 8), b_row);
+    #pragma unroll
+    for (int k = 0; k < 16; ++k) {
+        float bk = b_row[k];
+        acc[0] = fma(sub_group_broadcast(a0, k), bk, acc[0]);
+        acc[1] = fma(sub_group_broadcast(a1, k), bk, acc[1]);
+    }
+}
+
+__attribute__((always_inline))
+static inline void gdn_blk_finish_r2(local float* T, int dslot, int mslot, int out, int r0, int lane) {
+    float t_acc[2];
+    t_acc[0] = 0.0f; t_acc[1] = 0.0f;
+    gdn_blk_acc_r2(T, dslot, mslot, r0, lane, t_acc);
+    local float* op = T + (out << 8) + r0 * 16 + lane;
+    op[0] = -t_acc[0]; op[16] = -t_acc[1];
 }
 
 // Slot of lower block (bi, jb) after the inversion: X21, X31, X32 live in scratch slots 10..12.
@@ -5935,7 +5990,7 @@ kernel void qwen4_gdn_wy_prep_c64(
     int i0 = sg * 8;
     int bi = sg >> 1;                  // T block-row owned by this SG
 
-    local float T_blk[13][16][16] __attribute__((aligned(16))); // lower blocks slot(bi,bj) = bi*(bi+1)/2 + bj, then X21, X31, X32
+    local float T_blk[15][16][16] __attribute__((aligned(16))); // lower blocks slot(bi,bj) = bi*(bi+1)/2 + bj, then X21, X31, X32, scratch 13..14
     local uint  X_slm[8 * 64 * 8] __attribute__((aligned(16)));
     local float G_slm[64];         // exact FP32 cumulative log-decay (guaranteed <= 0)
     local float bet_slm[64];
@@ -6107,34 +6162,45 @@ kernel void qwen4_gdn_wy_prep_c64(
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    // 4c. Stage 2: X20 and X31 in parallel (2 SGs; X31 depends on stage-1's X21 exactly like v1!)
-    if (sg < 2) {
-        float m_acc[16];
-        #pragma unroll
-        for (int r = 0; r < 16; ++r) m_acc[r] = 0.0f;
-        if (sg == 0) {                 // X20 = -T22^-1 @ (T20 @ X00 + T21 @ X10) -> slot(2,0) in place
-            gdn_blk_acc(T, 3, 0, m_acc);
-            gdn_blk_acc(T, 4, 1, m_acc);
-            gdn_blk_finish(T, 5, 3, m_acc);
-        } else {                       // X31 = -T33^-1 @ (T31 @ X11 + T32 @ X21) -> slot 11
-            gdn_blk_acc(T, 7, 2, m_acc);
-            gdn_blk_acc(T, 8, 10, m_acc);
-            gdn_blk_finish(T, 9, 11, m_acc);
+    // 4c. Stage 2: X20 and X31 in parallel across ALL 8 SGs (sg 0..3 -> 4 rows each of X20, sg 4..7 -> 4 rows each of X31)
+    {
+        float m_acc[4];
+        m_acc[0] = 0.0f; m_acc[1] = 0.0f; m_acc[2] = 0.0f; m_acc[3] = 0.0f;
+        if (sg < 4) {
+            const int r0 = sg * 4;
+            gdn_blk_acc_r4(T, 3, 0, r0, lane, m_acc);
+            gdn_blk_acc_r4(T, 4, 1, r0, lane, m_acc);
+            local float* mp = T + (13 << 8) + r0 * 16 + lane;
+            mp[0] = m_acc[0]; mp[16] = m_acc[1]; mp[32] = m_acc[2]; mp[48] = m_acc[3];
+        } else {
+            const int r0 = (sg - 4) * 4;
+            gdn_blk_acc_r4(T, 7, 2, r0, lane, m_acc);
+            gdn_blk_acc_r4(T, 8, 10, r0, lane, m_acc);
+            local float* mp = T + (14 << 8) + r0 * 16 + lane;
+            mp[0] = m_acc[0]; mp[16] = m_acc[1]; mp[32] = m_acc[2]; mp[48] = m_acc[3];
         }
     }
     barrier(CLK_LOCAL_MEM_FENCE);
-
-    // 4d. Stage 3: X30 = -T33^-1 @ (T30 @ X00 + T31 @ X10 + T32 @ X20) -> slot(3,0) in place
-    //     (same accumulation order as v1: T30@X00, T31@X10, T32@X20, then the diag mult)
-    if (sg == 0) {
-        float m_acc[16];
-        #pragma unroll
-        for (int r = 0; r < 16; ++r) m_acc[r] = 0.0f;
-        gdn_blk_acc(T, 6, 0, m_acc);
-        gdn_blk_acc(T, 7, 1, m_acc);
-        gdn_blk_acc(T, 8, 3, m_acc);
-        gdn_blk_finish(T, 9, 6, m_acc);
+    if (sg < 4) {
+        gdn_blk_finish_r4(T, 5, 13, 3, sg * 4, lane);
+    } else {
+        gdn_blk_finish_r4(T, 9, 14, 11, (sg - 4) * 4, lane);
     }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    // 4d. Stage 3: X30 = -T33^-1 @ (T30 @ X00 + T31 @ X10 + T32 @ X20) across ALL 8 SGs (2 rows/SG, bit-exact k-order!)
+    {
+        const int r0 = sg * 2;
+        float m_acc[2];
+        m_acc[0] = 0.0f; m_acc[1] = 0.0f;
+        gdn_blk_acc_r2(T, 6, 0, r0, lane, m_acc);
+        gdn_blk_acc_r2(T, 7, 1, r0, lane, m_acc);
+        gdn_blk_acc_r2(T, 8, 3, r0, lane, m_acc);
+        local float* mp = T + (13 << 8) + r0 * 16 + lane;
+        mp[0] = m_acc[0]; mp[16] = m_acc[1];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    gdn_blk_finish_r2(T, 9, 13, 6, sg * 2, lane);
     barrier(CLK_LOCAL_MEM_FENCE);
 
     // 5. Emit W = T @ (bet * native_exp(G) * K) via XMX DPAS. The T rows feed both W and U.
