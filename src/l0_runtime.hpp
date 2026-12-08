@@ -71,6 +71,7 @@ public:
     ze_event_pool_handle_t   copy_pool_ = nullptr;
     std::vector<ze_event_handle_t> copy_events_;   // host-visible events shared by the compute (CCS) and copy (BCS) lists
     bool                     copy_probed_ = false;
+    bool                     copy_pool_all_devices_ = false;
 
     std::vector<ze_module_handle_t> modules_;
     std::unordered_map<std::string, ze_kernel_handle_t> kernels_;
@@ -173,11 +174,13 @@ public:
     //   ccs_barrier_signal(ev)     `ev` is signalled once every earlier CCS command has finished
     //   event_host_reset(ev)       only while no queued command still refers to `ev` (both lists idle or drained past it)
     // Waiting on an event before its signal is queued is legal. Events 0..n_events-1 are copy_event(i).
-    bool init_copy_engine(uint32_t n_events);
+    bool init_copy_engine(uint32_t n_events, bool all_devices = false);
     bool has_copy_engine() const { return copy_cl_ != nullptr; }
     ze_event_handle_t copy_event(uint32_t i) const { return copy_events_.at(i); }
     void event_host_reset(ze_event_handle_t ev);
     void event_host_sync(ze_event_handle_t ev);   // blocks the host until `ev` is signalled (it must already be queued to signal)
+    void copy_bcs(void* dst, const void* src, size_t bytes, ze_event_handle_t signal,
+                  uint32_t wait_count = 0, ze_event_handle_t* waits = nullptr);
     void h2d_bcs(void* dst_dev, const void* src_host, size_t bytes, ze_event_handle_t signal_or_null);
     void d2h_bcs(void* dst_host, const void* src_dev, size_t bytes, ze_event_handle_t signal_or_null);
     void bcs_barrier_signal(ze_event_handle_t ev);

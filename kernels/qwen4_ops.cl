@@ -9711,7 +9711,7 @@ kernel void qwen4_tp_barrier_host(
     }
 }
 
-// 18d. Non-P2P Multi-WG Host-USM Reduce (used with copy-engine D2H fallback XE_TP_HOST_COPY_PREFILL=1)
+// 18d. Non-P2P Multi-WG Host-USM Reduce (large-row host-copy all-reduce path)
 //      Grid: (ceil(n_elems / 2048), 1, 1), Local: (256, 1, 1)
 kernel void qwen4_tp_ar_host_reduce_bf16(
     global ushort*                restrict buf,
@@ -9746,115 +9746,36 @@ kernel void qwen4_tp_ar_host_reduce_bf16(
         (uint)f32_to_bf16(s6) | ((uint)f32_to_bf16(s7) << 16));
 }
 
-// 18e. Non-P2P 16-WG Persistent True Full-Duplex Tile-Pipelined Prefill AllReduce
-//      Grid: (16, 1, 1), Local: (256, 1, 1) — guaranteed 100% co-resident on all Battlemage GPUs!
-//      Fuses PCIe TX (tile t+1, posted MemWr) + PCIe RX & Reduce (tile t, non-posted MemRd)
-//      inside the SAME inner loop (TILE_V=512 = 8 KiB/WG -> 20.0 GB/s bidir on PCIe Gen4 x8!).
-__attribute__((intel_reqd_sub_group_size(16)))
-kernel void qwen4_tp_ar_host_pipe_bf16(
-    global ushort*          restrict buf,
-    volatile global ushort* h_recv,
-    volatile global uint*   h_flags,
-    global uint*            restrict my_epoch,
-    global uint*            restrict err_flag,
-    const int               rank,
-    const int               tp,
-    const int               n_elems,
-    const int               slot_stride
+// 18e. TP=2 deterministic two-input BF16 sum after a BCS reduce-scatter exchange.
+//      buf holds this rank's partial rows and peer holds the other rank's matching rows, both in local VRAM.
+//      The rank argument selects the logical rank order so both devices produce the identical ascending FP32 sum.
+kernel void qwen4_tp_sum2_bf16(
+    global ushort*       restrict buf,
+    global const ushort* restrict peer,
+    const int            rank,
+    const int            n_elems
 ) {
-    const int W      = 16;
-    const int w      = (int)get_group_id(0);
-    const int lid    = (int)get_local_id(0);
-    const int TILE_V = 512; // 8 KiB/WG (2 uint4/thread), 128 KiB in-flight across 16 WGs
-    local uint base_ep_slm;
-    local uint call_ep_slm;
-    local int  bail_slm;
-
-    if (lid == 0) {
-        base_ep_slm = my_epoch[(33 + w) * 16];
-        call_ep_slm = ++my_epoch[(49 + w) * 16];
+    const int gid = (int)get_global_id(0);
+    if (gid >= (n_elems >> 3)) return;
+    global uint4* out_v = (global uint4*)buf;
+    global const uint4* self_v = (global const uint4*)buf;
+    global const uint4* peer_v = (global const uint4*)peer;
+    const uint4 mine = self_v[gid];
+    const uint4 other = peer_v[gid];
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    float s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
+    for (int r = 0; r < 2; ++r) {
+        const uint4 x = (rank == r) ? mine : other;
+        s0 += as_float((x.x & 0xFFFFu) << 16); s1 += as_float(x.x & 0xFFFF0000u);
+        s2 += as_float((x.y & 0xFFFFu) << 16); s3 += as_float(x.y & 0xFFFF0000u);
+        s4 += as_float((x.z & 0xFFFFu) << 16); s5 += as_float(x.z & 0xFFFF0000u);
+        s6 += as_float((x.w & 0xFFFFu) << 16); s7 += as_float(x.w & 0xFFFF0000u);
     }
-    barrier(CLK_LOCAL_MEM_FENCE);
-    const uint base_ep  = base_ep_slm;
-    const uint buf_slot = call_ep_slm & 1u;
-    const int  n_vec    = n_elems >> 3;
-    const int  v_beg    = (int)(((long)n_vec * w) / W);
-    const int  v_end    = (int)(((long)n_vec * (w + 1)) / W);
-    const int  v_len    = v_end - v_beg;
-    const int  n_tiles  = (v_len + TILE_V - 1) / TILE_V;
-
-    const long base_slot = (long)(buf_slot * (uint)tp) * (long)slot_stride;
-    global uint4* my_dst = (global uint4*)(h_recv + base_slot + (long)rank * slot_stride);
-    global uint4* buf_v  = (global uint4*)buf;
-
-    if (n_tiles <= 0) {
-        q4_tp_host_signal_and_wait(h_flags, err_flag, rank, tp, 33 + w, base_ep + 1u, &bail_slm);
-        if (lid == 0) my_epoch[(33 + w) * 16] = base_ep + 1u;
-        return;
-    }
-
-    // Prologue: push tile 0 (TX) and sync tile 0 across all ranks
-    {
-        int t0 = v_beg;
-        int t1 = min(v_beg + TILE_V, v_end);
-        for (int v = t0 + lid; v < t1; v += 256) my_dst[v] = buf_v[v];
-        q4_tp_host_signal_and_wait(h_flags, err_flag, rank, tp, 33 + w, base_ep + 1u, &bail_slm);
-        if (bail_slm) return;
-    }
-
-    // True full-duplex loop: simultaneously TX(tile t+1) + RX&Reduce(tile t) in the SAME inner loop!
-    for (int t = 0; t < n_tiles - 1; ++t) {
-        int c0    = v_beg + t * TILE_V;
-        int n0    = c0 + TILE_V;
-        int n1    = min(n0 + TILE_V, v_end);
-        int n_len = n1 - n0;
-        for (int off = lid; off < TILE_V; off += 256) {
-            if (off < n_len) my_dst[n0 + off] = buf_v[n0 + off]; // Posted PCIe MemWr (TX)
-            int cv = c0 + off;
-            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-            float s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
-            for (int r = 0; r < tp; ++r) {
-                uint4 x = (r == rank)
-                    ? buf_v[cv]
-                    : ((volatile global const uint4*)(h_recv + base_slot + (long)r * slot_stride))[cv];
-                s0 += as_float((x.x & 0xFFFFu) << 16); s1 += as_float(x.x & 0xFFFF0000u);
-                s2 += as_float((x.y & 0xFFFFu) << 16); s3 += as_float(x.y & 0xFFFF0000u);
-                s4 += as_float((x.z & 0xFFFFu) << 16); s5 += as_float(x.z & 0xFFFF0000u);
-                s6 += as_float((x.w & 0xFFFFu) << 16); s7 += as_float(x.w & 0xFFFF0000u);
-            }
-            buf_v[cv] = (uint4)(
-                (uint)f32_to_bf16(s0) | ((uint)f32_to_bf16(s1) << 16),
-                (uint)f32_to_bf16(s2) | ((uint)f32_to_bf16(s3) << 16),
-                (uint)f32_to_bf16(s4) | ((uint)f32_to_bf16(s5) << 16),
-                (uint)f32_to_bf16(s6) | ((uint)f32_to_bf16(s7) << 16));
-        }
-        q4_tp_host_signal_and_wait(h_flags, err_flag, rank, tp, 33 + w, base_ep + (uint)(t + 2), &bail_slm);
-        if (bail_slm) return;
-    }
-
-    // Epilogue: RX & Reduce last tile (n_tiles - 1)
-    {
-        int c0 = v_beg + (n_tiles - 1) * TILE_V;
-        for (int v = c0 + lid; v < v_end; v += 256) {
-            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-            float s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
-            for (int r = 0; r < tp; ++r) {
-                uint4 x = (r == rank)
-                    ? buf_v[v]
-                    : ((volatile global const uint4*)(h_recv + base_slot + (long)r * slot_stride))[v];
-                s0 += as_float((x.x & 0xFFFFu) << 16); s1 += as_float(x.x & 0xFFFF0000u);
-                s2 += as_float((x.y & 0xFFFFu) << 16); s3 += as_float(x.y & 0xFFFF0000u);
-                s4 += as_float((x.z & 0xFFFFu) << 16); s5 += as_float(x.z & 0xFFFF0000u);
-                s6 += as_float((x.w & 0xFFFFu) << 16); s7 += as_float(x.w & 0xFFFF0000u);
-            }
-            buf_v[v] = (uint4)(
-                (uint)f32_to_bf16(s0) | ((uint)f32_to_bf16(s1) << 16),
-                (uint)f32_to_bf16(s2) | ((uint)f32_to_bf16(s3) << 16),
-                (uint)f32_to_bf16(s4) | ((uint)f32_to_bf16(s5) << 16),
-                (uint)f32_to_bf16(s6) | ((uint)f32_to_bf16(s7) << 16));
-        }
-    }
-    if (lid == 0) my_epoch[(33 + w) * 16] = base_ep + (uint)n_tiles;
+    out_v[gid] = (uint4)(
+        (uint)f32_to_bf16(s0) | ((uint)f32_to_bf16(s1) << 16),
+        (uint)f32_to_bf16(s2) | ((uint)f32_to_bf16(s3) << 16),
+        (uint)f32_to_bf16(s4) | ((uint)f32_to_bf16(s5) << 16),
+        (uint)f32_to_bf16(s6) | ((uint)f32_to_bf16(s7) << 16));
 }
 
 // 18f. Non-P2P 16-WG Persistent True Full-Duplex Tile-Pipelined Prefill Reduce-Scatter

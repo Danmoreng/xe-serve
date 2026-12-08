@@ -261,12 +261,43 @@ struct Q4SlotState {
     Qwen4VisionContext::RotaryTail mrope_tail;
 };
 
+enum class Q4TPWork { Start, SendRS, PullRS, HC, SendAG, PullAG, Join };
+struct Q4TPEvent { int rank = -1, slot = -1; };
+
+inline constexpr int q4_tp_tile_row(int M, int r, int t) {
+    return r * (M / 2) + t * (M / 4);
+}
+
+template<class F>
+void q4_tp_hc_schedule(int r, bool direct, bool serial, F emit) {
+    using W = Q4TPWork;
+    using E = Q4TPEvent;
+    const int p = 1 - r;
+    emit(W::Start, 0, E{r, 0}, E{}, E{});
+    for (int t = 0; t < 2; ++t) {
+        emit(W::SendRS, t, E{r, 1 + t}, E{r, 0}, E{p, 0});
+        if (!direct) emit(W::PullRS, t, E{r, 3 + t}, E{p, 1 + t}, E{});
+        // Serialized BCS makes HC0 wait for both ranks' RS1; because CCS and BCS are
+        // separate queues this forward event reference orders the copy engine without a cycle.
+        E rs = direct ? E{p, 1 + t} : E{r, 3 + t};
+        emit(W::HC, t, E{r, 5 + t}, serial ? E{r, direct ? 2 : 4} : rs,
+             serial ? E{p, direct ? 2 : 4} : E{});
+    }
+    for (int t = 0; t < 2; ++t) {
+        emit(W::SendAG, t, E{r, 7 + t}, E{r, serial ? 6 : 5 + t}, serial ? E{p, 6} : E{});
+        if (!direct) emit(W::PullAG, t, E{r, 9 + t}, E{p, 7 + t}, E{});
+    }
+    emit(W::Join, 0, E{}, E{r, direct ? 8 : 10}, E{p, direct ? 8 : 10});
+}
+
 class Qwen4TPGroup;
+struct Q4TPOverlap;
 class Qwen4PPGroup;
 class Qwen4DFlash2Drafter;
 
 class Qwen4Engine {
     friend class Qwen4TPGroup;
+    friend struct Q4TPOverlap;
     friend class Qwen4PPGroup;
     friend class Qwen4DFlash2Drafter;
 public:
@@ -483,7 +514,7 @@ public:
     ze_kernel_handle_t k_tp_ar_host_small_    = nullptr;
     ze_kernel_handle_t k_tp_barrier_host_     = nullptr;
     ze_kernel_handle_t k_tp_ar_host_reduce_   = nullptr;
-    ze_kernel_handle_t k_tp_ar_host_pipe_     = nullptr;
+    ze_kernel_handle_t k_tp_sum2_             = nullptr;
     ze_kernel_handle_t k_tp_rs_host_pipe_     = nullptr;
     ze_kernel_handle_t k_tp_ag_host_pipe_     = nullptr;
     ze_kernel_handle_t k_bf16_lin_ = nullptr;
@@ -675,6 +706,7 @@ public:
     std::vector<Q4SlotState> slots_;
     int active_slot_ = 0;
     std::vector<void*> tp_peer_recv_host_;
+    Q4TPOverlap* tp_overlap_ = nullptr;
     ze_command_list_handle_t transient_cl_ = nullptr;
     ze_command_list_handle_t pending_cl_   = nullptr;
     bool last_used_recorded_               = false;
@@ -1000,7 +1032,8 @@ public:
     void prepare_forward_batch_cl(int M, int bucket, bool compute_lm_head, bool is_verify);
     void submit_prepared_forward_cl();
     void submit_forward_batch_async(int M, int bucket, bool compute_lm_head, bool is_verify);
-    void finish_forward_batch_sync(int M, bool compute_lm_head, bool is_verify, int* out_next_tokens, float* dump_last_logits);
+    void finish_forward_batch_sync(int M, bool compute_lm_head, bool is_verify, int* out_next_tokens, float* dump_last_logits,
+                                   bool group_recovers = false);
     void submit_commit_async(int n_commit, int verify_row = 0);
     void finish_commit_sync();
     void ts_dump_commit(int n_commit, std::chrono::steady_clock::time_point t0);
@@ -1116,6 +1149,7 @@ private:
     uint16_t* cur_ple_stage() const { return active_stage_bank_ ? h_ple_prefetch_ : h_ple_stage_; }
     int*      cur_pos_stage() const { return active_stage_bank_ ? h_pos_prefetch_ : h_pos_stage_; }
     void ensure_prefetch_stage();
+    void prefetch_next_chunk(PrefillPrefetchHint hint, int M, bool is_verify, bool compute_lm_head);
     void invalidate_prefill_prefetch() noexcept { prefetch_ready_bank_ = -1; next_prefill_hint_ = {}; active_stage_bank_ = 0; }
     void gather_host_inputs(const int* tok_ids, int pos0, int M, bool commit_hist);
     void stage_commit_positions(const int* tok_ids, int pos0, int n_commit);
@@ -1238,6 +1272,8 @@ public:
     int max_decode_batch_ = 8;
     bool use_graph_replay_ = true;
     bool peer_p2p_ = false;
+    bool tp_overlap_enabled_ = false;
+    bool tp_overlap_serial_ = false;
     void*  h_tp_recv_        = nullptr; // owned by l0s_[0] (shared L0 context)
     void*  h_tp_flags_       = nullptr;
     void*  h_tp_ag_          = nullptr;
@@ -1321,7 +1357,9 @@ public:
                        float* dump_last_logits = nullptr, bool is_verify = false,
                        bool compute_topk = true);
     bool can_layer_major_prefill() const { return false; }
-    void set_next_prefill_hint(const int*, int, int, int) {}
+    void set_next_prefill_hint(const int* full_prompt, int full_prompt_len, int next_pos0, int next_M) {
+        ranks_[0]->set_next_prefill_hint(full_prompt, full_prompt_len, next_pos0, next_M);
+    }
     int forward_prefill_layer_major(const int*, int, int, int, int*, bool, float*, bool = false,
                                     const std::function<bool()>& = nullptr, bool = false) { return 0; }
     // defer: every rank whose commit replays its graph leaves it in flight. Rank 0's completes under the

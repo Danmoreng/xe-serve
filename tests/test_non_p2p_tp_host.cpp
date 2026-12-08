@@ -1,5 +1,5 @@
 // Bit-exact GPU regression for non-P2P GPU-direct Host-USM TP collectives (zero CPU sync, zero PCIe AtomicOp).
-// Exercises all 7 Host-USM TP kernels (ar_host_small, hc_ar_host_fused [i8 + W8A16], ar_host_pipe,
+// Exercises the Host-USM TP kernels (ar_host_small, hc_ar_host_fused [i8 + W8A16], tp_sum2,
 // rs_host_pipe, ag_host_pipe, copy+barrier_host+ar_host_reduce, and 80x-AR L0 command-list replay)
 // with a concurrent host peer thread on a single Xe2 GPU.
 //
@@ -8,6 +8,7 @@
 // Run:
 //   /tmp/test_non_p2p_tp_host kernels [device_idx]
 #include "l0_runtime.hpp"
+#include "qwen4_model.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -80,7 +81,167 @@ inline void host_wait_flag(volatile uint32_t* h_flags, int peer_rank, int slot_i
 
 } // namespace
 
+struct CpuTpOp {
+    Q4TPWork work;
+    int tile = 0;
+    Q4TPEvent signal, wait0, wait1;
+};
+
+int run_cpu_overlap_tests() {
+    constexpr int TP = 2;
+    auto row_copy = [](std::vector<uint16_t>& dst, const std::vector<uint16_t>& src, int row, int rows, int H) {
+        const size_t off = (size_t)row * (size_t)H;
+        std::memcpy(dst.data() + off, src.data() + off, (size_t)rows * (size_t)H * sizeof(uint16_t));
+    };
+
+    for (int M : {4096, 8192}) {
+        for (int H : {8, 16}) {
+            const size_t n = (size_t)M * (size_t)H;
+            const int rows = M / 4;
+            for (int direct_i = 0; direct_i < 2; ++direct_i) {
+                for (int serial_i = 0; serial_i < 2; ++serial_i) {
+                    const bool direct = direct_i != 0;
+                    const bool serial = serial_i != 0;
+                    std::vector<CpuTpOp> q[TP][2]; // [rank][0=CCS,1=BCS], in production emission order
+                    for (int r = 0; r < TP; ++r) {
+                        q4_tp_hc_schedule(r, direct, serial,
+                            [&](Q4TPWork work, int tile, Q4TPEvent sig, Q4TPEvent w0, Q4TPEvent w1) {
+                                CpuTpOp op{work, tile, sig, w0, w1};
+                                const int which = (work == Q4TPWork::Start || work == Q4TPWork::HC || work == Q4TPWork::Join) ? 0 : 1;
+                                q[r][which].push_back(op);
+                            });
+                    }
+
+                    const CpuTpOp& hc0 = q[0][0][1]; // Start, HC0, ...
+                    const CpuTpOp* send_ag0 = nullptr;
+                    for (const CpuTpOp& op : q[0][1]) if (op.work == Q4TPWork::SendAG && op.tile == 0) send_ag0 = &op;
+                    if (!send_ag0) {
+                        std::printf("FAIL: cpu DAG missing SendAG0\n");
+                        return 1;
+                    }
+                    if (serial) {
+                        const int rs1 = direct ? 2 : 4;
+                        if (hc0.wait0.slot != rs1 || hc0.wait1.slot != rs1 ||
+                            send_ag0->wait0.slot != 6 || send_ag0->wait1.slot != 6) {
+                            std::printf("FAIL: serialized cpu DAG dependencies are not both-phase barriers\n");
+                            return 1;
+                        }
+                    } else {
+                        const int rs0 = direct ? 1 : 3;
+                        if (hc0.wait0.slot != rs0 || hc0.wait1.rank != -1 ||
+                            send_ag0->wait0.slot != 5 || send_ag0->wait1.rank != -1) {
+                            std::printf("FAIL: overlapped cpu DAG unnecessarily serializes adjacent phases\n");
+                            return 1;
+                        }
+                    }
+
+                    std::vector<uint16_t> part[TP], recv[TP], mixed[TP], host_stage(n), expect(n);
+                    for (int r = 0; r < TP; ++r) {
+                        part[r].resize(n);
+                        recv[r].resize(n);
+                        mixed[r].resize(n);
+                    }
+
+                    for (uint32_t seed = 1; seed <= 5; ++seed) {
+                        for (int call = 0; call < 2; ++call) { // same memory, freshly reset events
+                            for (size_t i = 0; i < n; ++i) {
+                                part[0][i] = pattern_bf16(3000 + M + H + call, 0, (int)i);
+                                part[1][i] = pattern_bf16(3000 + M + H + call, 1, (int)i);
+                                expect[i] = bf16_sum2(part[0][i], part[1][i]);
+                            }
+                            for (int r = 0; r < TP; ++r) {
+                                std::fill(recv[r].begin(), recv[r].end(), 0u);
+                                std::fill(mixed[r].begin(), mixed[r].end(), 0u);
+                            }
+                            std::fill(host_stage.begin(), host_stage.end(), 0u);
+                            bool signaled[TP][11] = {};
+                            size_t pos[TP][2] = {};
+                            size_t remaining = 0;
+                            for (int r = 0; r < TP; ++r) remaining += q[r][0].size() + q[r][1].size();
+                            uint32_t rng = seed * 747796405u + 2891336453u + (uint32_t)call;
+
+                            while (remaining != 0) {
+                                rng = rng * 1664525u + 1013904223u;
+                                const int start = (int)(rng % 4u);
+                                int chosen = -1, chosen_r = -1, chosen_q = -1;
+                                for (int scan = 0; scan < 4 && chosen < 0; ++scan) {
+                                    const int flat = (start + scan) & 3;
+                                    const int r = flat >> 1;
+                                    const int which = flat & 1;
+                                    if (pos[r][which] >= q[r][which].size()) continue;
+                                    const CpuTpOp& op = q[r][which][pos[r][which]];
+                                    auto ready = [&](Q4TPEvent ev) {
+                                        return ev.rank < 0 || signaled[ev.rank][ev.slot];
+                                    };
+                                    if (ready(op.wait0) && ready(op.wait1)) {
+                                        chosen = flat;
+                                        chosen_r = r;
+                                        chosen_q = which;
+                                    }
+                                }
+                                if (chosen < 0) {
+                                    std::printf("FAIL: cpu DAG deadlock M=%d H=%d direct=%d serial=%d seed=%u call=%d\n",
+                                                M, H, direct ? 1 : 0, serial ? 1 : 0, seed, call);
+                                    return 1;
+                                }
+                                const int r = chosen_r;
+                                CpuTpOp op = q[r][chosen_q][pos[r][chosen_q]++];
+                                --remaining;
+                                const int p = r ^ 1;
+                                const int own_row = q4_tp_tile_row(M, r, op.tile);
+                                const int peer_row = q4_tp_tile_row(M, p, op.tile);
+                                switch (op.work) {
+                                case Q4TPWork::Start:
+                                    break;
+                                case Q4TPWork::SendRS:
+                                    row_copy(direct ? recv[p] : host_stage, part[r], peer_row, rows, H);
+                                    break;
+                                case Q4TPWork::PullRS:
+                                    row_copy(recv[r], host_stage, own_row, rows, H);
+                                    break;
+                                case Q4TPWork::HC: {
+                                    const size_t off = (size_t)own_row * (size_t)H;
+                                    const size_t elems = (size_t)rows * (size_t)H;
+                                    for (size_t i = 0; i < elems; ++i) {
+                                        mixed[r][off + i] = bf16_sum2(part[r][off + i], recv[r][off + i]);
+                                    }
+                                    break;
+                                }
+                                case Q4TPWork::SendAG:
+                                    row_copy(direct ? mixed[p] : host_stage, mixed[r], own_row, rows, H);
+                                    break;
+                                case Q4TPWork::PullAG:
+                                    row_copy(mixed[r], host_stage, peer_row, rows, H);
+                                    break;
+                                case Q4TPWork::Join: {
+                                    size_t diffs = 0;
+                                    for (int rr = 0; rr < TP; ++rr) {
+                                        for (size_t i = 0; i < n; ++i) if (mixed[rr][i] != expect[i]) ++diffs;
+                                    }
+                                    if (diffs != 0) {
+                                        std::printf("FAIL: cpu DAG join mismatch M=%d H=%d direct=%d serial=%d seed=%u call=%d diffs=%zu\n",
+                                                    M, H, direct ? 1 : 0, serial ? 1 : 0, seed, call, diffs);
+                                        return 1;
+                                    }
+                                    break;
+                                }
+                                }
+                                if (op.signal.rank >= 0) signaled[op.signal.rank][op.signal.slot] = true;
+                            }
+                        }
+                    }
+                    std::printf("[PASS=1] cpu DAG M=%d H=%d mode=%s/%s\n", M, H,
+                                direct ? "direct" : "host-stage", serial ? "serial" : "overlap");
+                }
+            }
+        }
+    }
+    std::printf("PASS: CPU TP DAG ordering and dataflow tests passed.\n");
+    return 0;
+}
+
 int main(int argc, char** argv) {
+    if (argc >= 2 && std::string(argv[1]) == "--cpu") return run_cpu_overlap_tests();
     const std::string kdir = (argc >= 2) ? std::string(argv[1]) : std::string("kernels");
     const int dev_idx      = (argc >= 3) ? std::atoi(argv[2]) : 0;
 
@@ -92,13 +253,13 @@ int main(int argc, char** argv) {
     auto k_ar_small   = l0.get_kernel(mod, "qwen4_tp_ar_host_small_bf16");
     auto k_bar_host   = l0.get_kernel(mod, "qwen4_tp_barrier_host");
     auto k_ar_reduce  = l0.get_kernel(mod, "qwen4_tp_ar_host_reduce_bf16");
-    auto k_ar_pipe    = l0.get_kernel(mod, "qwen4_tp_ar_host_pipe_bf16");
+    auto k_sum2       = l0.get_kernel(mod, "qwen4_tp_sum2_bf16");
     auto k_rs_pipe    = l0.get_kernel(mod, "qwen4_tp_rs_host_pipe_bf16");
     auto k_ag_pipe    = l0.get_kernel(mod, "qwen4_tp_ag_host_pipe_bf16");
 
     ze_kernel_indirect_access_flags_t ind =
         ZE_KERNEL_INDIRECT_ACCESS_FLAG_DEVICE | ZE_KERNEL_INDIRECT_ACCESS_FLAG_HOST | ZE_KERNEL_INDIRECT_ACCESS_FLAG_SHARED;
-    for (auto k : {k_hc_ar_host, k_ar_small, k_bar_host, k_ar_reduce, k_ar_pipe, k_rs_pipe, k_ag_pipe}) {
+    for (auto k : {k_hc_ar_host, k_ar_small, k_bar_host, k_ar_reduce, k_rs_pipe, k_ag_pipe}) {
         ze_check(zeKernelSetIndirectAccess(k, ind), "SetIndirectAccess");
     }
 
@@ -125,7 +286,7 @@ int main(int argc, char** argv) {
     };
 
     // 1. qwen4_tp_ar_host_small_bf16 (M = 1..32)
-    for (int M : {1, 2, 4, 8, 16, 32}) {
+    for (int M : {1, 2, 4, 8, 12, 16, 31, 32}) {
         reset_sync();
         const int iters = 12;
         std::vector<uint16_t> gpu_in(M * H), peer_in(M * H), gpu_out(M * H);
@@ -271,78 +432,58 @@ int main(int argc, char** argv) {
         }
     }
 
-    // 3. qwen4_tp_ar_host_pipe_bf16 (TILE_V=512 full-duplex)
-    for (int M : {17, 64, 101, 512, 1024}) {
-        reset_sync();
+    // 3. qwen4_tp_sum2_bf16: deterministic ascending-rank sum on isolated device allocations.
+    for (int M : {12, 17, 1024, 8192}) {
         const int n_elems = M * H;
-        const int n_vec = n_elems >> 3;
-        const int W = 16;
-        const int TILE_V = 512;
-        std::vector<uint16_t> gpu_in(n_elems), peer_in(n_elems), gpu_out(n_elems);
-        uint32_t wg_ep[16] = {};
-        uint32_t wg_call = 0;
-        int total_diffs = 0;
-        for (int it = 0; it < 4; ++it) {
-            for (int i = 0; i < n_elems; ++i) {
-                gpu_in[i]  = pattern_bf16(it + 300 * M, 0, i);
-                peer_in[i] = pattern_bf16(it + 300 * M, 1, i);
-            }
-            l0.h2d(d_buf, gpu_in.data(), static_cast<size_t>(n_elems) * 2u);
-            l0.sync();
-
-            ++wg_call;
-            uint32_t buf_slot = wg_call & 1u;
-            std::thread peer([&]() {
-                uint16_t* dst1 = h_recv + (static_cast<size_t>(buf_slot * TP + 1) * SLOT_STRIDE);
-                int max_tiles = 0;
-                for (int w = 0; w < W; ++w) {
-                    int v_beg = static_cast<int>((static_cast<long long>(n_vec) * w) / W);
-                    int v_end = static_cast<int>((static_cast<long long>(n_vec) * (w + 1)) / W);
-                    max_tiles = std::max(max_tiles, std::max(1, (v_end - v_beg + TILE_V - 1) / TILE_V));
-                }
-                for (int t = 0; t < max_tiles; ++t) {
-                    for (int w = 0; w < W; ++w) {
-                        int v_beg = static_cast<int>((static_cast<long long>(n_vec) * w) / W);
-                        int v_end = static_cast<int>((static_cast<long long>(n_vec) * (w + 1)) / W);
-                        int nt = std::max(1, (v_end - v_beg + TILE_V - 1) / TILE_V);
-                        if (t < nt) {
-                            int t0 = v_beg + t * TILE_V;
-                            int t1 = std::min(t0 + TILE_V, v_end);
-                            if (t0 < t1) {
-                                std::memcpy(dst1 + static_cast<size_t>(t0) * 8u, peer_in.data() + static_cast<size_t>(t0) * 8u,
-                                            static_cast<size_t>(t1 - t0) * 16u);
-                            }
-                            host_signal_flag(h_flags, 1, 33 + w, wg_ep[w] + static_cast<uint32_t>(t + 1));
-                        }
-                    }
-                }
-                for (int w = 0; w < W; ++w) {
-                    int v_beg = static_cast<int>((static_cast<long long>(n_vec) * w) / W);
-                    int v_end = static_cast<int>((static_cast<long long>(n_vec) * (w + 1)) / W);
-                    int nt = std::max(1, (v_end - v_beg + TILE_V - 1) / TILE_V);
-                    host_wait_flag(h_flags, 0, 33 + w, wg_ep[w] + static_cast<uint32_t>(nt));
-                    wg_ep[w] += static_cast<uint32_t>(nt);
-                }
-            });
-
-            l0.launch(k_ar_pipe, 16u, 1u, 1u, 256u, 1u, 1u,
-                      d_buf, h_recv, h_flags, d_epoch, h_err, 0, TP, n_elems, SLOT_STRIDE);
-            l0.sync();
-            peer.join();
-
-            l0.d2h(gpu_out.data(), d_buf, static_cast<size_t>(n_elems) * 2u);
-            l0.sync();
-            for (int i = 0; i < n_elems; ++i) {
-                if (gpu_out[i] != bf16_sum2(gpu_in[i], peer_in[i])) ++total_diffs;
-            }
-            const uint16_t* pushed0 = h_recv + (static_cast<size_t>(buf_slot * TP + 0) * SLOT_STRIDE);
-            for (int i = 0; i < n_elems; ++i) {
-                if (pushed0[i] != gpu_in[i]) ++total_diffs;
-            }
+        std::vector<uint16_t> rank0_in(n_elems), rank1_in(n_elems), got(n_elems);
+        for (int i = 0; i < n_elems; ++i) {
+            rank0_in[i] = pattern_bf16(1100 + M, 0, i);
+            rank1_in[i] = pattern_bf16(1100 + M, 1, i);
         }
-        std::printf("[PASS=%d] ar_host_pipe     M=%4d | err=%u | diffs=%d\n",
-                    (total_diffs == 0 && h_err[0] == 0) ? 1 : 0, M, h_err[0], total_diffs);
-        if (total_diffs != 0 || h_err[0] != 0) return 1;
+        for (int rank : {0, 1}) {
+            void* d_self = l0.alloc_device(static_cast<size_t>(n_elems) * 2u, 64);
+            void* d_peer = l0.alloc_device(static_cast<size_t>(n_elems) * 2u, 64);
+            const auto& self_in = rank == 0 ? rank0_in : rank1_in;
+            const auto& peer_in = rank == 0 ? rank1_in : rank0_in;
+            l0.h2d(d_self, self_in.data(), static_cast<size_t>(n_elems) * 2u);
+            l0.h2d(d_peer, peer_in.data(), static_cast<size_t>(n_elems) * 2u);
+            const uint32_t gx = (static_cast<uint32_t>(n_elems >> 3) + 255u) / 256u;
+            l0.launch(k_sum2, gx, 1u, 1u, 256u, 1u, 1u, d_self, d_peer, rank, n_elems);
+            l0.sync();
+            l0.d2h(got.data(), d_self, static_cast<size_t>(n_elems) * 2u);
+            l0.sync();
+            int diffs = 0;
+            for (int i = 0; i < n_elems; ++i) {
+                if (got[i] != bf16_sum2(rank0_in[i], rank1_in[i])) ++diffs;
+            }
+            std::printf("[PASS=%d] tp_sum2          M=%4d rank=%d | diffs=%d\n", diffs == 0 ? 1 : 0, M, rank, diffs);
+            if (diffs != 0) return 1;
+        }
+    }
+
+    // Tail guard: n_elems aligned to 8 but not to the 256-thread work-group vector span.
+    {
+        constexpr int M = 17;
+        const int n_elems = M * H - 8;
+        std::vector<uint16_t> rank0_in(M * H), rank1_in(M * H), got(M * H);
+        for (int i = 0; i < M * H; ++i) {
+            rank0_in[i] = pattern_bf16(1300, 0, i);
+            rank1_in[i] = pattern_bf16(1300, 1, i);
+        }
+        void* d_self = l0.alloc_device(static_cast<size_t>(M) * H * 2u, 64);
+        void* d_peer = l0.alloc_device(static_cast<size_t>(M) * H * 2u, 64);
+        l0.h2d(d_self, rank0_in.data(), rank0_in.size() * 2u);
+        l0.h2d(d_peer, rank1_in.data(), rank1_in.size() * 2u);
+        const uint32_t gx = (static_cast<uint32_t>(n_elems >> 3) + 255u) / 256u;
+        l0.launch(k_sum2, gx, 1u, 1u, 256u, 1u, 1u, d_self, d_peer, 0, n_elems);
+        l0.sync();
+        l0.d2h(got.data(), d_self, static_cast<size_t>(M) * H * 2u);
+        l0.sync();
+        int diffs = 0;
+        for (int i = 0; i < n_elems; ++i) if (got[i] != bf16_sum2(rank0_in[i], rank1_in[i])) ++diffs;
+        for (int i = n_elems; i < M * H; ++i) if (got[i] != rank0_in[i]) ++diffs;
+        std::printf("[PASS=%d] tp_sum2 tail    n=%d | diffs=%d\n", diffs == 0 ? 1 : 0, n_elems, diffs);
+        if (diffs != 0) return 1;
     }
 
     // 4. qwen4_tp_rs_host_pipe_bf16 + qwen4_tp_ag_host_pipe_bf16 (odd & even M, 4*H AG)
@@ -475,7 +616,7 @@ int main(int argc, char** argv) {
     }
 
     // 5. Copy-engine D2H + qwen4_tp_barrier_host + qwen4_tp_ar_host_reduce_bf16
-    for (int M : {64, 512, 1024}) {
+    for (int M : {33, 64, 512, 1024}) {
         reset_sync();
         const int n_elems = M * H;
         std::vector<uint16_t> gpu_in(n_elems), peer_in(n_elems), gpu_out(n_elems);

@@ -644,9 +644,12 @@ void L0Runtime::free_imported_host(void* ptr, size_t bytes) {
     std::free(ptr);
 }
 
-bool L0Runtime::init_copy_engine(uint32_t n_events) {
+bool L0Runtime::init_copy_engine(uint32_t n_events, bool all_devices) {
     if (n_events == 0) throw std::runtime_error("init_copy_engine needs at least one event");
-    if (copy_cl_ != nullptr) return n_events <= copy_events_.size();
+    if (copy_cl_ != nullptr) {
+        if (all_devices && !copy_pool_all_devices_) return false;
+        return n_events <= copy_events_.size();
+    }
     if (copy_probed_) return false;
     copy_probed_ = true;
     uint32_t qg_cnt = 0;
@@ -670,11 +673,13 @@ bool L0Runtime::init_copy_engine(uint32_t n_events) {
     ze_event_pool_desc_t pd{}; pd.stype = ZE_STRUCTURE_TYPE_EVENT_POOL_DESC;
     pd.flags = ZE_EVENT_POOL_FLAG_HOST_VISIBLE; pd.count = n_events;
     ze_event_pool_handle_t pool = nullptr;
-    if (zeEventPoolCreate(context_, &pd, 1, &device_, &pool) != ZE_RESULT_SUCCESS) { zeCommandListDestroy(cl); return false; }
+    const uint32_t n_pool_devices = all_devices ? 0u : 1u;
+    ze_device_handle_t* pool_devices = all_devices ? nullptr : &device_;
+    if (zeEventPoolCreate(context_, &pd, n_pool_devices, pool_devices, &pool) != ZE_RESULT_SUCCESS) { zeCommandListDestroy(cl); return false; }
     std::vector<ze_event_handle_t> evs;
     for (uint32_t i = 0; i < n_events; ++i) {
         ze_event_desc_t ed{}; ed.stype = ZE_STRUCTURE_TYPE_EVENT_DESC;
-        ed.index = i; ed.signal = ZE_EVENT_SCOPE_FLAG_HOST; ed.wait = ZE_EVENT_SCOPE_FLAG_HOST;
+        ed.index = i; ed.signal = ed.wait = all_devices ? (ZE_EVENT_SCOPE_FLAG_HOST | ZE_EVENT_SCOPE_FLAG_DEVICE) : ZE_EVENT_SCOPE_FLAG_HOST;
         ze_event_handle_t ev = nullptr;
         if (zeEventCreate(pool, &ed, &ev) != ZE_RESULT_SUCCESS) {
             for (auto e : evs) zeEventDestroy(e);
@@ -683,7 +688,7 @@ bool L0Runtime::init_copy_engine(uint32_t n_events) {
         }
         evs.push_back(ev);
     }
-    copy_cl_ = cl; copy_pool_ = pool; copy_events_ = std::move(evs);
+    copy_cl_ = cl; copy_pool_ = pool; copy_events_ = std::move(evs); copy_pool_all_devices_ = all_devices;
     return true;
 }
 
@@ -693,6 +698,13 @@ void L0Runtime::event_host_reset(ze_event_handle_t ev) {
 
 void L0Runtime::event_host_sync(ze_event_handle_t ev) {
     ze_check(zeEventHostSynchronize(ev, UINT64_MAX), "zeEventHostSynchronize");
+}
+
+void L0Runtime::copy_bcs(void* dst, const void* src, size_t bytes, ze_event_handle_t signal,
+                         uint32_t wait_count, ze_event_handle_t* waits) {
+    if (bytes == 0) throw std::runtime_error("copy_bcs of zero bytes cannot signal its event");
+    if (!copy_cl_) throw std::runtime_error("copy_bcs without a copy engine (call init_copy_engine first)");
+    ze_check(zeCommandListAppendMemoryCopy(copy_cl_, dst, src, bytes, signal, wait_count, waits), "copy_bcs");
 }
 
 void L0Runtime::h2d_bcs(void* dst_dev, const void* src_host, size_t bytes, ze_event_handle_t signal_or_null) {
