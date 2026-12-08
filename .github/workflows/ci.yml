@@ -38,4 +38,6 @@ jobs:
           /tmp/t_tcr
           g++ -std=c++20 -O2 -Wall -Wextra -Werror -Isrc tests/test_ngram_nvme_cpu.cpp -lpthread -o /tmp/t_ng
           /tmp/t_ng
-          rm -f /tmp/t_i8 /tmp/t_rs /tmp/t_tb /tmp/t_tcr /tmp/t_ng
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Isrc tests/test_sampler_partial_sort_cpu.cpp -o /tmp/t_sps
+          /tmp/t_sps
+          rm -f /tmp/t_i8 /tmp/t_rs /tmp/t_tb /tmp/t_tcr /tmp/t_ng /tmp/t_sps
