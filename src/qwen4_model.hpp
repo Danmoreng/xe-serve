@@ -14,6 +14,7 @@
 #include "qwen4_loop_adapter.hpp"
 #include "qwen4_vision.hpp"
 #include "safetensors.hpp"
+#include "qwen4_qsa_score_stride.hpp"
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -1162,10 +1163,7 @@ private:
     }
     int bucket_splits(int b) const { return (b == 0) ? 4 : ((b == 1) ? 16 : 32); }
     int bucket_score_stride(int b) const {
-        int max_g = (max_seq_ + cfg_.indexer_compress_ratio - 1) / cfg_.indexer_compress_ratio;
-        static const int caps[6] = {512, 512, 2048, 8192, 16384, 262144};
-        int s = std::min(caps[b], max_g);
-        return std::max(s, 1);
+        return qwen4_qsa_score_stride(b, max_seq_, cfg_.indexer_compress_ratio);
     }
     void launch_gdn_wy(void* S_state, int M, int Hk, int Hv, int commit_flag);
     void launch_gdn_wy_l2_pipe(const Q4LayerWeights& lw, int M, int Hk, int Hv, int c_qkv, int in_stride, int z_off, int ab_stride, int commit_flag, void* out_buf);
@@ -1175,7 +1173,8 @@ private:
     void enqueue_lm_head(void* h_final, int M, bool use_shadow_draft, bool compute_topk);
     void launch_loop_entry(int pass_idx, void* A, void* S_prev, void* out_bf16, int rows);
     void launch_loop_mixer(int pass_idx, int mixer_idx, void* X_inout, void* S_prev, int rows);
-    void enqueue_step_body(int M, int bucket, bool compute_lm_head, bool is_verify, bool compute_topk);
+    void enqueue_step_body(int M, int bucket, bool compute_lm_head, bool is_verify, bool compute_topk,
+                           bool reuse_tp_prefill = false);
     void enqueue_commit_body(int n_commit, int verify_row = 0);
     void enqueue_mtp_body(int M, int bucket, bool from_target_h, bool compute_lm_head, bool compute_topk);
     ze_command_list_handle_t get_or_record_m1_graph(int bucket, bool compute_topk);

@@ -3664,13 +3664,10 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
             }
         }
     } else {
-        int score_stride = bucket_score_stride(bucket);
         const int q_end = sparse_q_off + sparse_m;
-        if (M > max_decode_batch_ && pos_max_hint >= 0) {
-            const int max_g = (max_seq_ + cfg_.indexer_compress_ratio - 1) / cfg_.indexer_compress_ratio;
-            const int exact_g = (pos_max_hint + 1) >> 2;
-            score_stride = std::min(max_g, std::max(64, (exact_g + 63) & ~63));
-        }
+        const int score_stride = qwen4_qsa_score_stride(
+            bucket, max_seq_, cfg_.indexer_compress_ratio,
+            M > max_decode_batch_ ? pos_max_hint : -1);
         // Keep [q_tile, score_stride] FP32 inside B70's 24 MiB L2 (<= 12 MiB) so topk512 hits L2!
         int q_tile = 128;
         if (M > max_decode_batch_) {
@@ -6034,7 +6031,8 @@ void Qwen4Engine::launch_loop_mixer(int pass_idx, int mixer_idx, void* X_inout, 
                X_inout, rows, cfg_.rms_norm_eps);
 }
 
-void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, bool is_verify, bool compute_topk) {
+void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, bool is_verify, bool compute_topk,
+                                   bool reuse_tp_prefill) {
     double t_ple_ms = 0, t_hc_ms = 0, t_gdn_ms = 0, t_qsa_ms = 0, t_moe_ms = 0, t_lmh_ms = 0;
     auto prof_mark = [&](double& acc, std::chrono::steady_clock::time_point& tp) {
         if (!profile_enabled_) return;
@@ -6222,7 +6220,8 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
             prof_mark(t_gdn_ms, tp);
             }
         } else {
-            const int qsa_pos_max = (M > max_decode_batch_) ? cur_pos_stage()[M - 1] : -1;
+            // A reusable TP list cannot capture a position-specific score width or dense/sparse split.
+            const int qsa_pos_max = (M > max_decode_batch_ && !reuse_tp_prefill) ? cur_pos_stage()[M - 1] : -1;
             launch_qsa(lw, d_mixed_, d_blk_out_, M, bucket, attn_xr, qsa_pos_max);
             if (fuse_ar) pending_ar = true; else if (!sp_l) enqueue_tp_allreduce(d_blk_out_, M);
             prof_mark(t_qsa_ms, tp);
@@ -6933,7 +6932,10 @@ void Qwen4Engine::prepare_forward_batch_cl(int M, int bucket, bool compute_lm_he
             }
             if (graph_tp_prefill_.size() < 24) {
                 ze_command_list_handle_t cl = l0_.begin_record();
-                enqueue_step_body(M, bucket, compute_lm_head, is_verify, /*compute_topk=*/true);
+                // Later chunks in this bucket replay the same scalar arguments
+                // and grid, but read their own positions from d_positions_.
+                enqueue_step_body(M, bucket, compute_lm_head, is_verify, /*compute_topk=*/true,
+                                  /*reuse_tp_prefill=*/true);
                 l0_.end_record(cl);
                 graph_tp_prefill_[key] = cl;
                 pending_cl_ = cl;
