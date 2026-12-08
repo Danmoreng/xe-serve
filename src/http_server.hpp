@@ -1,4 +1,5 @@
 #pragma once
+#include "qwen4_prefix_cache.hpp"
 #include "sampler.hpp"
 #include "structured_output.hpp"
 #include "tokenizer.hpp"
@@ -96,6 +97,8 @@ struct HttpServerConfig {
     // True when the backend restores prompt prefixes (reported via GenerateStats::cached_tokens).
     bool prefix_cache = false;
     std::function<uint64_t()> prefix_cache_bytes;
+    // Capture-refusal telemetry. Null when the backend has no Tier-2 cache to report on.
+    std::function<xe2::Q4CaptureRefusalStats()> prefix_cache_refusals;
     bool vision = false;
     int vision_vram_mib = 0;
     int loop_depth = 1;

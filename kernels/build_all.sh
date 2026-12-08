@@ -101,6 +101,16 @@ TARGETS = [
          "qwen4_qkv_gate_norm_rope_store_i4", "qwen4_qkv_gate_norm_mrope_store_i4",
          "qwen4_attn_gqa_i4_d256", "qwen4_qsa_sparse_attn_stage1_i4",
      )),
+    # ManifoldKV QSA KV cache (--kv-quant manifold_{2b,3b,4b,5b}): XMX prefill from 256-GRF, store/decode/FWHT from 128-GRF.
+    ("qwen4_kv_manifold", "qwen4_kv_manifold.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
+     22, True, None),
+    ("qwen4_kv_manifold_decode128", "qwen4_kv_manifold.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
+     22, False, (
+         "qwen4_qkv_gate_norm_rope_store_m", "qwen4_qkv_gate_norm_mrope_store_m",
+         "qwen4_attn_gqa_m", "qwen4_qsa_sparse_attn_stage1_m", "qwen4_fwht256_bf16_inplace",
+     )),
     ("qwen4_moe_kernels", "qwen4_moe_kernels.cl",
      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
      64, True, None),

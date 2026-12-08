@@ -145,6 +145,16 @@ static void test_tag_edges() {
     CHECK(gemma.content == "plan" && gemma.reasoning.empty());
     const Run gemma_closed = feed("gemma4", PromptReasoning::Closed, {"<|channel>thought\nplan<channel|>", "ok"});
     CHECK(gemma_closed.reasoning == "plan" && gemma_closed.content == "ok");
+
+    // DOCUMENTS CURRENT BEHAVIOUR, SEE docs/REASONING-SPLITTER-MULTI-BLOCK.md
+    // A second reasoning block in the same response is not recognised. `seen_end_` is terminal, so
+    // the second block's tags reach content verbatim. This assertion records the current contract so
+    // the change is visible the moment someone alters it. If multi-block routing becomes the
+    // intended behaviour, this is the test to invert.
+    const Run second_block = feed("gemma4", PromptReasoning::Closed,
+                                  {"<|channel>thought\nfirst<channel|>", "<|channel>thought\nsecond<channel|>", "done"});
+    CHECK(second_block.reasoning == "first");
+    CHECK(second_block.content == "<|channel>thought\nsecond<channel|>done");
 }
 
 // #48: with tools, a <tool_call> token inside the reasoning block ends it,

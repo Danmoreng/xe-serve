@@ -54,6 +54,18 @@ int main() {
                              "xe_serve_prefix_cache_bytes 99\n"})
         assert(metrics->prometheus().find(line) != std::string::npos);
 
+    // Capture-refusal telemetry: present when the backend supplies it, absent when it does not.
+    // A refusal is a declined Tier-2 capture, not a lookup miss, and no existing series reports it.
+    auto refusal_metrics = std::make_shared<HttpMetricsRegistry>(
+        [] { return 99; }, [] { return Q4CaptureRefusalStats{3, 512ULL * 1024 * 1024, 400000}; });
+    refusal_metrics->record(GenerateStats{});
+    for (const char* line : {"xe_serve_prefix_cache_capture_refused_total 3\n",
+                             "xe_serve_prefix_cache_capture_refused_bytes 536870912\n",
+                             "xe_serve_prefix_cache_capture_refused_tokens 400000\n"})
+        assert(refusal_metrics->prometheus().find(line) != std::string::npos);
+    // No cache to report on: the series are omitted rather than reported as zero.
+    assert(first_scrape.find("xe_serve_prefix_cache_capture_refused_total") == std::string::npos);
+
     const auto dir = std::filesystem::temp_directory_path() / ("xe-observability-" + std::to_string(getpid()));
     std::filesystem::create_directory(dir);
     std::ofstream(dir / "tokenizer.json") << R"({

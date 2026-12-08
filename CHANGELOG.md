@@ -13,6 +13,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Text inference for Gemma 4 E4B XeBit4, including per-layer embeddings, shared KV across layers, and the native thinking prompt.
 - Optional Rust CPU and OpenCL GPU implementations of the Gemma-4 XeBit4 Group-16 RTN solver (`--rtn-lib`, `--rtn-opencl-device`).
 
+### Fixed
+- Tier-2 prefix cache no longer suppresses every long snapshot after one oversized capture is
+  refused. `put()` recorded the refused prefix length as a permanent floor via `record_rejected()`
+  and `len_possible()` then rejected all longer captures for that `(has_mtp, has_dflash)` pair.
+  The premise, "snapshot bytes only grow with the prefix length", does not hold:
+  `Qwen4DFlash2Drafter::kv_ring_bytes` clamps at `ring_cap_`, so the drafter K/V contribution is
+  flat beyond the sliding window, and rank KV is COW-shared with resident state. Every capture site
+  already computes the exact estimate (`prefix_snapshot_bytes` plus `kv_snapshot_bytes`) and compares
+  it to `max_bytes()` before capturing, and that estimate is pure arithmetic with no device sync, so
+  the length hint was redundant as well as incorrect. The floor, `len_possible()`, and the seven
+  pre-filter call sites are removed.
+
 ### Planned
 - DeepSeek-V4.1-Flash (748B) end-to-end breakthrough release.
 - LoopCD-Hidden (`--loop-cd-omega`) & looped speculative acceptance calibration (#8).

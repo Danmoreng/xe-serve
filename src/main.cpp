@@ -151,12 +151,9 @@ static uint64_t qwen4_paged_kv_slot_bytes(const std::string& model_dir, int max_
     constexpr uint64_t kChunk = 2ULL << 20;
     auto mapped = [](uint64_t b) { return (b + kChunk - 1) / kChunk * kChunk; };
     const uint64_t seq = (uint64_t)max_seq;
-    const uint64_t kv_bytes = (kv_quant == xe2::Q4KvQuant::Int4) ? (seq * kv_heads * (head_dim / 2))
-                            : (kv_quant == xe2::Q4KvQuant::Int8) ? (seq * kv_heads * head_dim)
-                            : (seq * kv_heads * head_dim * 2);
-    const uint64_t sc_bytes = (kv_quant == xe2::Q4KvQuant::Int4) ? (seq * kv_heads * (head_dim / 32) * sizeof(uint16_t))
-                            : (kv_quant == xe2::Q4KvQuant::Int8) ? (seq * kv_heads * sizeof(float))
-                            : 0ULL;
+    const auto kv_r = xe2::q4_kv_row(kv_quant, (int)head_dim);
+    const uint64_t kv_bytes = seq * kv_heads * kv_r.data;
+    const uint64_t sc_bytes = seq * kv_heads * kv_r.scale;
     const uint64_t per_layer = 2 * mapped(kv_bytes) +
                                (sc_bytes ? 2 * mapped(sc_bytes) : 0ULL) +
                                mapped((seq + idx_cr - 1) / idx_cr * idx_dim * 2);
@@ -1979,7 +1976,7 @@ static void put_qwen4_midprompt_snapshot(xe2::Q4PrefixCache& cache, EngineT& eng
                                          std::span<const xe2::Qwen4ImageKey> images) {
     const int take = plan.checkpoint_len(len, chunk_cap);
     if (take <= 0 || !xe2::q4_image_prefix_boundary(images, take, with_mtp) ||
-        !cache.len_possible(take, with_mtp, false) || engine.prefix_snapshot_bytes(take, with_mtp) > cache.max_bytes())
+        engine.prefix_snapshot_bytes(take, with_mtp) > cache.max_bytes())
         return;
     try {
         std::vector<int32_t> prefix(prompt.begin(), prompt.begin() + take);
@@ -2322,7 +2319,6 @@ private:
     void save_dflash_snapshot(Job& job, int len) {
         auto& df = *job.dflash;
         if (len <= 0 || !xe2::q4_image_prefix_boundary(job.vision.keys, len, false) ||
-            !prefix_cache_->len_possible(len, false, true) ||
             engine_.prefix_snapshot_bytes(len, false) + df.kv_snapshot_bytes(len) > prefix_cache_->max_bytes()) return;
         try {
             auto entry = engine_.capture_prefix_prefix(job.req.prompt_ids, len, false);
@@ -2948,7 +2944,6 @@ private:
                         job->req.system_prefix_tokens,
                         [this, &job, pc_on](int len) {
                             if (!pc_on || len <= 0) return false;
-                            if (!prefix_cache_->len_possible(len, job->mtp_ready, job->dflash != nullptr)) return false;
                             const size_t draft_bytes = job->dflash ? job->dflash->kv_snapshot_bytes(len) : 0;
                             return engine_.prefix_snapshot_bytes(len, job->mtp_ready) + draft_bytes <= prefix_cache_->max_bytes();
                         });
@@ -3015,7 +3010,6 @@ private:
                     ch = xe2::q4_vision_chunk_tokens(
                         j->prefill_pos, ch, eff_chunk, j->vision.keys, j->mtp_ready, j->tier2,
                         [&](int len) {
-                            if (!prefix_cache_->len_possible(len, j->mtp_ready, j->dflash != nullptr)) return false;
                             const size_t draft_bytes = j->dflash ? j->dflash->kv_snapshot_bytes(len) : 0;
                             return engine_.prefix_snapshot_bytes(len, j->mtp_ready) + draft_bytes <= prefix_cache_->max_bytes();
                         });
@@ -3456,7 +3450,6 @@ static int run_qwen4_session(EngineT& engine,
     auto snapshot_fits = [&](int len) {
         if (!pc_on || len <= 0) return false;
         if (!xe2::q4_image_prefix_boundary(image_keys, len, use_mtp_early)) return false;
-        if (!prefix_cache->len_possible(len, use_mtp_early, false)) return false;
         return engine.prefix_snapshot_bytes(len, use_mtp_early) <= prefix_cache->max_bytes();
     };
     xe2::Tier2CheckpointPlan plan = xe2::Tier2CheckpointPlan::make(
@@ -3994,7 +3987,6 @@ static int run_qwen4_dflash2_session(EngineT& engine,
     // whose capture cannot fit the budget runs unperturbed instead of regrouping its GDN rows.
     auto snapshot_fits = [&](int len) {
         if (!pc_on || len <= 0) return false;
-        if (!prefix_cache->len_possible(len, false, true)) return false;
         return engine.prefix_snapshot_bytes(len, false) + df.kv_snapshot_bytes(len) <= prefix_cache->max_bytes();
     };
     xe2::Tier2CheckpointPlan plan = xe2::Tier2CheckpointPlan::make(
@@ -4070,7 +4062,6 @@ static int run_qwen4_dflash2_session(EngineT& engine,
             if (take > 0 &&
                 df_ingest.ring_complete(take, df.cfg().sliding_window) &&
                 xe2::q4_image_prefix_boundary(image_keys, take, false) &&
-                prefix_cache->len_possible(take, false, true) &&
                 engine.prefix_snapshot_bytes(take, false) + df.kv_snapshot_bytes(take) <= prefix_cache->max_bytes()) {
                 try {
                     auto entry = engine.capture_prefix_prefix(prompt, take, false);
@@ -4402,8 +4393,9 @@ static void print_usage() {
         "                                             T=3 ~half tok/s & +16.5 KiB VRAM/tok; install: xe-serve addon install loop)\n"
         "           [--vision <file_or_dir> | --no-vision] [--image <path>] (Native Qwen4 Vision)\n"
         "           [--kernels <dir>] [--device 0] [--pp N|auto [--pp-split a[,b..]] [--devices csv|all]] [--max-seq 32768] [--kv-dtype bf16|bf16-shared|int8-shared]\n"
-        "           [--kv-quant bf16|int8|int4] (Qwen4 MoE full-attention KV cache; default bf16, auto int8 with --moe-cache-slots at\n"
-        "                                       --max-seq >= 32768; int8 ~1/2 and int4 ~1/3.4 of bf16 KV bytes/tok)\n"
+        "           [--kv-quant bf16|int8|int4|manifold_2b|manifold_3b|manifold_4b|manifold_5b] (Qwen4 MoE full-attention KV cache;\n"
+        "                                       default bf16, auto int8 with --moe-cache-slots at --max-seq >= 32768;\n"
+        "                                       int8 ~2.0x, manifold_5b ~3.1x, int4 ~3.6x, manifold_4b ~3.9x, manifold_3b ~5.1x, manifold_2b ~7.5x)\n"
         "           [--dflash2 <drafter_dir> [--dflash2-lmhead <c_int4.safetensors>] [--draft-k 1..7]]\n"
         "           [--dflash [qwen4_drafter_dir] [--dflash-k 1..7] [--dflash-vocab-map <ids.i32>]] (alias --dflash-model; Qwen4 MoE, dense Gemma-4)\n"
         "           [--dspark 1..7] [--suffix-draft 1..7] [--prefill-chunk N (Qwen4 MoE up to 8192)] [--bf16-hc] [--bf16-head] [--mtp-weights <file>] [--no-mtp] [--vram-cap <GiB>] [--moe-cache-slots <N|auto|off>] [--moe-cache-policy global|per-layer|rrip] [--moe-host-gb <GiB|auto>] [--prefix-cache-mb N] [--no-prefix-cache] [--no-update-check]\n           [--reasoning-effort off|low|high|xhigh] [--thinking-token-budget <N>] [--no-think]\n"
@@ -4894,7 +4886,11 @@ static int run_main(int argc, char** original_argv) {
     xe2::Q4KvQuant kv_quant = xe2::Q4KvQuant::Bf16;
     if (kv_quant_str == "int8") kv_quant = xe2::Q4KvQuant::Int8;
     else if (kv_quant_str == "int4") kv_quant = xe2::Q4KvQuant::Int4;
-    else if (kv_quant_str != "bf16") throw std::runtime_error("--kv-quant must be bf16, int8 or int4 (got " + kv_quant_str + ")");
+    else if (kv_quant_str == "manifold_2b") kv_quant = xe2::Q4KvQuant::Manifold2b;
+    else if (kv_quant_str == "manifold_3b") kv_quant = xe2::Q4KvQuant::Manifold3b;
+    else if (kv_quant_str == "manifold_4b") kv_quant = xe2::Q4KvQuant::Manifold4b;
+    else if (kv_quant_str == "manifold_5b") kv_quant = xe2::Q4KvQuant::Manifold5b;
+    else if (kv_quant_str != "bf16") throw std::runtime_error("--kv-quant must be bf16, int8, int4, manifold_2b, manifold_3b, manifold_4b or manifold_5b (got " + kv_quant_str + ")");
     if (kv_quant != xe2::Q4KvQuant::Bf16 && !qwen4_moe_type) {
         throw std::runtime_error("--kv-quant " + kv_quant_str + " is currently supported on Qwen4 MoE model types only (got model_type=" + model_type + ")");
     }
@@ -5253,6 +5249,7 @@ static int run_main(int argc, char** original_argv) {
             xe2::Q4PrefixCache prefix_cache(prefix_cache_enabled, prefix_cache_mb);
             hcfg.prefix_cache = prefix_cache.enabled();
             hcfg.prefix_cache_bytes = [&prefix_cache] { return prefix_cache.cur_bytes(); };
+            hcfg.prefix_cache_refusals = [&prefix_cache] { return prefix_cache.capture_refusal_stats(); };
             hcfg.vision = (vision_enc != nullptr);
             hcfg.vision_vram_mib = vision_vram_mib;
             hcfg.loop_depth = tp_engine.ranks_[0]->has_loop_adapter() ? tp_engine.ranks_[0]->loop_depth() : 1;
@@ -5631,6 +5628,7 @@ static int run_main(int argc, char** original_argv) {
             xe2::Q4PrefixCache prefix_cache(prefix_cache_enabled, prefix_cache_mb);
             hcfg.prefix_cache = prefix_cache.enabled();
             hcfg.prefix_cache_bytes = [&prefix_cache] { return prefix_cache.cur_bytes(); };
+            hcfg.prefix_cache_refusals = [&prefix_cache] { return prefix_cache.capture_refusal_stats(); };
             hcfg.vision = (vision_enc != nullptr);
             hcfg.vision_vram_mib = vision_vram_mib;
             hcfg.loop_depth = engine.has_loop_adapter() ? engine.loop_depth() : 1;
