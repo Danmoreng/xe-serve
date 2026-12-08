@@ -388,6 +388,7 @@ public:
     ze_kernel_handle_t k_idx_score_xmx_       = nullptr;
     ze_kernel_handle_t k_hc_comb_norm_q8_inj_ = nullptr;
     ze_kernel_handle_t k_hc_comb_norm_q8_inj_ar_ = nullptr;
+    ze_kernel_handle_t k_hc_comb_norm_q8_inj_ar_host_ = nullptr;
     ze_kernel_handle_t k_hc_down_i8_xmx_silu_ = nullptr;
     ze_kernel_handle_t k_hc_up_i8_xmx_mix_    = nullptr;
     ze_kernel_handle_t k_gdn_conv_pre_        = nullptr;
@@ -470,6 +471,12 @@ public:
     ze_kernel_handle_t k_tp_rs_scatter_       = nullptr;
     ze_kernel_handle_t k_tp_rs_reduce_        = nullptr;
     ze_kernel_handle_t k_tp_ag_rows_          = nullptr;
+    ze_kernel_handle_t k_tp_ar_host_small_    = nullptr;
+    ze_kernel_handle_t k_tp_barrier_host_     = nullptr;
+    ze_kernel_handle_t k_tp_ar_host_reduce_   = nullptr;
+    ze_kernel_handle_t k_tp_ar_host_pipe_     = nullptr;
+    ze_kernel_handle_t k_tp_rs_host_pipe_     = nullptr;
+    ze_kernel_handle_t k_tp_ag_host_pipe_     = nullptr;
     ze_kernel_handle_t k_bf16_lin_ = nullptr;
     ze_kernel_handle_t k_bf16_lin_xmx_ = nullptr;
     ze_kernel_handle_t k_bf16_gemm_fast_ = nullptr;
@@ -640,14 +647,19 @@ public:
     // General --tp N peer-store AllReduce buffers
     void* d_tp_recv_       = nullptr; // [2 * tp_size * max_batch * H] BF16
     void* d_tp_flags_      = nullptr; // [tp_size] atomic_uint
-    void* d_tp_epoch_      = nullptr; // [1] uint
+    void* d_tp_epoch_      = nullptr; // [65 * 16] uint (slot 0: global barrier, 1..32: per-row decode, 33..48: pipe ep, 49..64: pipe call)
     void* d_tp_err_        = nullptr; // [1] uint
     void* d_tp_peer_bufs_  = nullptr; // [tp_size] uint64_t device ptrs
     void* d_tp_peer_flags_ = nullptr; // [tp_size] uint64_t device ptrs
     void* d_tp_peer_mixed_ = nullptr; // [tp_size] uint64_t: peer d_mixed_
     void* d_tp_peer_state_ = nullptr; // [tp_size] uint64_t: peer d_hc_state_
+    void* h_tp_recv_       = nullptr; // non-owning shared Host USM WC [2 * tp_size * tp_slot_stride_] BF16
+    void* h_tp_flags_      = nullptr; // non-owning shared Host USM WC [tp_size * 64 * 32] uint32 (128B/flag)
+    void* h_tp_ag_         = nullptr; // non-owning shared Host USM WC [2 * tp_ag_stride_] BF16
     int   tp_slot_stride_  = 0;       // max_batch * H ushorts
+    int   tp_ag_stride_    = 0;       // max_batch * 4 * H ushorts
     int   tp_large_slot_   = 0;
+    static constexpr size_t kTpEpochBytes = 65u * 64u;
     std::vector<Q4SlotState> slots_;
     int active_slot_ = 0;
     std::vector<void*> tp_peer_recv_host_;
@@ -686,6 +698,7 @@ public:
     };
     static constexpr size_t kMultiSlotGraphCacheSize = 64;
     std::unordered_map<MultiSlotGraphKey, MultiSlotGraph, MultiSlotGraphKeyHash> graph_multi_slot_;
+    MultiSlotGraph* pending_ms_graph_ = nullptr;
 
     // Batched multi-slot pointer-table decode (kernels/qwen4_multislot.cl, 128-GRF): one launch per kernel for
     // the M slots of a decode step, each row behind a device pointer table. Optional module: a kernel pack that
@@ -965,6 +978,7 @@ public:
                         const std::vector<void*>& peer_mixed_ptrs,
                         const std::vector<void*>& peer_state_ptrs,
                         bool use_peer_p2p);
+    void setup_tp_host(void* h_recv, void* h_flags, void* h_ag, int ag_stride);
     void enqueue_tp_allreduce(void* buf, int M);
     void tp_reduce_scatter_rows(void* buf, int M);
     void tp_all_gather_rows(void* src, void* peer_table, int M, int row_elems);
@@ -1022,6 +1036,8 @@ public:
                              int* out_next_tokens, bool compute_topk = true, bool verify = false);
     void enqueue_multi_slot_step_body(const int* slot_ids, const int* positions, int M, bool compute_topk, bool verify);
     void gather_multi_slot_host_inputs(const int* slot_ids, const int* tok_ids, const int* positions, int M, bool verify = false);
+    void prepare_multi_slot_cl(const int* slot_ids, const int* positions, int M, bool compute_topk, bool verify = false);
+    void submit_prepared_multi_slot_cl();
     void submit_multi_slot_async(const int* slot_ids, const int* positions, int M, bool compute_topk, bool verify = false);
     void finish_multi_slot_sync(int M, int* out_next_tokens);
 
@@ -1200,6 +1216,11 @@ public:
     int max_decode_batch_ = 8;
     bool use_graph_replay_ = true;
     bool peer_p2p_ = false;
+    void*  h_tp_recv_        = nullptr; // owned by l0s_[0] (shared L0 context)
+    void*  h_tp_flags_       = nullptr;
+    void*  h_tp_ag_          = nullptr;
+    size_t h_tp_flags_bytes_ = 0;
+    int    tp_ag_stride_     = 0;
     bool last_was_mtp_ = false;
     struct PendingGroupSnap {
         bool active = false;

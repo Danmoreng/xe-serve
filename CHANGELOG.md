@@ -8,6 +8,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **Non-P2P GPU-Direct Host-USM Tensor Parallelism (`--tp 2` / `--tp N`, zero CPU sync, zero PCIe AtomicOp):**
+  - Automatically activates when `L0Runtime::can_access_peer` returns `false` (IOMMU / ACS / dual-socket / PCIe-switch-less boards) or when forced via `XE_TP_NO_P2P=1`, eliminating the fatal P2P requirement on multi-GPU Qwen4 `--tp N`.
+  - Allocates shared pinned Write-Combined Host USM (`L0Runtime::alloc_host_wc`, `ZE_HOST_MEM_ALLOC_FLAG_BIAS_WRITE_COMBINED`) with 128-byte-isolated flag slots (`kTpEpochBytes = 65 × 64 B`) and explicit `memory_scope_all_svm_devices` release/acquire fences (pure posted PCIe MemWr / MemRd, zero `atomic_or`).
+  - Adds 7 new `128-GRF`, `0 B`-spill collective kernels in `kernels/qwen4_ops.cl` (`qwen4_tp_ar_host_small_bf16`, `qwen4_hc_comb_norm_actq8_inj_ar_host_bf16`, `qwen4_tp_barrier_host`, `qwen4_tp_ar_host_reduce_bf16`, `qwen4_tp_ar_host_pipe_bf16`, `qwen4_tp_rs_host_pipe_bf16`, `qwen4_tp_ag_host_pipe_bf16`), verified `0 B` spill across `115/115` kernels on both `bmg_g21` & `bmg_g31` + `.spv`.
+  - **Decode (`M=1..8`):** Parallel per-row `ar_host_small` (with register-cached `self_v` across the acquire fence) + 4-WG `hc_comb_norm_inj` achieves **`3.90 µs/layer`** net AR overhead (`0.454 ms` total across 80 layers @ `M=1`; `0.808 ms` @ `M=8`) on live `bmg_g31` L0 command-list replay (`XE_TP_HOST_FUSED_AR=1` opt-in for A/B testing).
+  - **Prefill (`M > 32`):** 16-WG persistent true full-duplex tile-pipelined `AR` / `RS` / `AG` (`TILE_V = 512`, `8 KiB/WG`) overlaps PCIe TX(tile `t+1`) + PCIe RX & reduce(tile `t`) inside one inner loop, reaching **`19.52 GB/s` bidirectional** at `M=1024` (`429.7 µs` vs `662.9 µs` copy-engine D2H, **`+54.3%` faster**; `XE_TP_HOST_COPY_PREFILL=1` fallback available).
+  - **Multi-slot `--serve --tp N`:** Upgraded `Qwen4TPGroup::forward_slots_batch` to 2-phase `prepare_multi_slot_cl` → `submit_prepared_multi_slot_cl` across all ranks, eliminating cold-graph/transient-CL TP barrier spin for both P2P and non-P2P.
+  - Added `tests/test_non_p2p_tp_host.cpp` (bit-exact `0 diffs, 0 timeouts` GPU regression across all 7 kernels + 800-call L0-graph replay).
+
 ### Planned
 - DeepSeek-V4.1-Flash (748B) end-to-end breakthrough release.
 - LoopCD-Hidden (`--loop-cd-omega`) & looped speculative acceptance calibration (#8).

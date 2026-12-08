@@ -575,6 +575,19 @@ void* L0Runtime::alloc_host_cached(size_t bytes, size_t align) {
     return ptr;
 }
 
+void* L0Runtime::alloc_host_wc(size_t bytes, size_t align) {
+    if (bytes == 0) bytes = 64;
+    ze_host_mem_alloc_desc_t hdesc{}; hdesc.stype = ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC;
+    hdesc.flags = ZE_HOST_MEM_ALLOC_FLAG_BIAS_WRITE_COMBINED;
+    void* ptr = nullptr;
+    if (zeMemAllocHost(context_, &hdesc, bytes, align, &ptr) != ZE_RESULT_SUCCESS) {
+        hdesc.flags = 0;
+        ze_check(zeMemAllocHost(context_, &hdesc, bytes, align, &ptr), "zeMemAllocHost");
+    }
+    host_allocs_.push_back(ptr);
+    return ptr;
+}
+
 void L0Runtime::free_host(void* ptr) {
     if (ptr == nullptr) return;
     auto it = std::find(host_allocs_.begin(), host_allocs_.end(), ptr);
