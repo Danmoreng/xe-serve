@@ -131,6 +131,60 @@ kernel void qwen4_i8_silu_mul_had128(
     }
 }
 
+// Track A3: Fused SiLU(gate)*up + FWHT128 + per-row INT8 actq8 for shared_expert down_proj (128-GRF, 0-spill).
+// Bit-identical to qwen4_i8_silu_mul_had128 -> qwen4_actq8_rows; eliminates d_sh_act_ DRAM write/read
+// and 40 actq8_rows launches per prefill chunk.
+// Grid: (M, 1, 1), Local: ((I / 128) * 16, 1, 1). Requires I % 128 == 0, I <= 2048.
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void qwen4_i8_silu_mul_had128_actq8(
+    global const ushort* restrict GU,    // [M, 2*I] BF16 (gate | up)
+    global const char*   restrict Signs, // [I] int8
+    global char*         restrict X_i8,  // [M, I] INT8
+    global float*        restrict X_sx,  // [M] FP32
+    const int I
+) {
+    local float s_max[16];
+    const int m    = (int)get_group_id(0);
+    const int lid  = (int)get_local_id(0);
+    const int sg   = lid >> 4;
+    const int lane = lid & 15;
+    const int n_sg = I >> 7;
+    const int base = sg << 7;
+    global const ushort* gp = GU + (long)m * (2 * I) + base;
+    global const ushort* up = gp + I;
+    const ushort8 gv  = intel_sub_group_block_read_us8(gp);
+    const ushort8 uv  = intel_sub_group_block_read_us8(up);
+    const char8   sg8 = as_char8(intel_sub_group_block_read_uc8((global const uchar*)Signs + base));
+    float v[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const float g = q4t_bf16_to_f32(gv[j]);
+        const float u = q4t_bf16_to_f32(uv[j]);
+        const float act = q4t_bf16_to_f32(q4t_f32_to_bf16((g / (1.0f + exp(-g))) * u));
+        v[j] = act * (float)sg8[j];
+    }
+    q4t_fwht128_sg16(v, lane);
+    ushort8 yb;
+    float lmax = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        yb[j] = q4t_f32_to_bf16(v[j]);
+        lmax = fmax(lmax, fabs(q4t_bf16_to_f32(yb[j])));
+    }
+    lmax = sub_group_reduce_max(lmax);
+    if (lane == 0) s_max[sg] = lmax;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float amax = s_max[0];
+    for (int i = 1; i < n_sg; ++i) amax = fmax(amax, s_max[i]);
+    amax = fmax(amax, 1e-12f);
+    if (lid == 0) X_sx[m] = amax / 127.0f;
+    const float inv_s = 127.0f / amax;
+    uchar o[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) o[j] = (uchar)(char)(int)rint(clamp(q4t_bf16_to_f32(yb[j]) * inv_s, -127.0f, 127.0f));
+    intel_sub_group_block_write_uc8((global uchar*)X_i8 + (long)m * I + base, vload8(0, o));
+}
+
 // -------------------------------------------------------------------------
 // 1 & 3. VNNI Coalesced DPAS Dense Decode GEMV, M = 1..16 (128-GRF, 0-spill)
 //   Grid: (ceil(N / 16), ceil(M / 8), 1), Local: (128, 1, 1) -> 8 sub-groups split K in 64-elem

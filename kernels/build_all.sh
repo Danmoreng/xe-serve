@@ -74,10 +74,10 @@ TARGETS = [
      )),
     ("qwen4_ops", "qwen4_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     104, True, None),
+     106, True, None),
     ("qwen4_ops_decode128", "qwen4_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
-     104, False, (
+     106, False, (
          "qwen4_embed_", "qwen4_hc_combine", "qwen4_hc_silu", "qwen4_hc_up_gate",
          "qwen4_hc_comb_norm_", "qwen4_hc_down_silu_", "qwen4_hc_up_mix_", "qwen4_hc_lr_actq8", "qwen4_hc_down_i8_vnni_dec", "qwen4_hc_up_i8_vnni_dec", "qwen4_lm_head_actq8", "qwen4_lm_head_i8_vnni_dpas",
          "qwen4_bf16_gemv", "qwen4_ple_",
@@ -113,10 +113,10 @@ TARGETS = [
     # dispatched from the 256-GRF build, the M-invariant decode kernels from the 128-GRF build.
     ("qwen4_i8_tiers", "qwen4_i8_tiers.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread -ze-opt-large-register-file",
-     17, True, None),
+     18, True, None),
     ("qwen4_i8_tiers_decode128", "qwen4_i8_tiers.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
-     17, False, (
+     18, False, (
          "qwen4_i8_g128_decode", "qwen4_i8_row_decode", "qwen4_i8_moe_decode", "qwen4_i8_silu_mul_had128",
          "qwen4_i8_lm_head_row_w8a16",
          "qwen4_hc_down_w8a16_dec_sk", "qwen4_hc_up_w8a16_dec_f", "qwen4_hc_down_sk8_reduce",

@@ -6425,6 +6425,209 @@ kernel void qwen4_attn_gate_mul_had128_bf16(
     intel_sub_group_block_write_us8(y_rot + row, out);
 }
 
+// Track A3: Fused GDN gated RMSNorm + sigmoid gate + sign x FWHT-128 + per-row INT8 actq8 (128-GRF, 0-spill).
+// Bit-identical to qwen4_gdn_norm_sigmoid_gate_had128_bf16 -> qwen4_actq8_rows; eliminates d_i8_x_rot_ BF16 DRAM
+// write/read (1.92 GiB/8K) and 30 actq8_rows launches per prefill chunk.
+// Grid: (M, 1, 1), Local: (256, 1, 1) [16 SGs, caches up to 4 heads/SG -> single-pass for Hv <= 64].
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void qwen4_gdn_norm_sigmoid_gate_had128_actq8(
+    global const ushort* restrict o_in,    // [M, Hv*128] BF16
+    global const ushort* restrict z_in,    // [M, z_stride] BF16
+    global const ushort* restrict norm_w,  // [128] BF16 (plain w, NOT 1+w)
+    global const char*   restrict signs,   // [Hv*128] int8
+    global char*         restrict X_i8,    // [M, Hv*128] INT8
+    global float*        restrict X_sx,    // [M] FP32
+    const int z_offset,
+    const int z_stride,
+    const int Hv,
+    const int M,
+    const float eps
+) {
+    local float s_max[16];
+    const int m    = (int)get_group_id(0);
+    if (m >= M) return;
+    const int lid  = (int)get_local_id(0);
+    const int sg   = lid >> 4;
+    const int lane = lid & 15;
+
+    const ushort8 nw_raw = intel_sub_group_block_read_us8(norm_w);
+    const long o_row = (long)m * (Hv * 128);
+    const long z_row = (long)m * z_stride + z_offset;
+
+    #define Q4_GDN_HAD_BLOCK(HV, OUT_U8) { \
+        const ushort8 _ob  = intel_sub_group_block_read_us8(o_in + o_row + (long)(HV) * 128); \
+        const ushort8 _zb  = intel_sub_group_block_read_us8(z_in + z_row + (long)(HV) * 128); \
+        const char8   _sg8 = as_char8(intel_sub_group_block_read_uc8((global const uchar*)signs + (long)(HV) * 128)); \
+        float _ov[8], _zv[8]; \
+        _Pragma("unroll") \
+        for (int _j = 0; _j < 8; ++_j) { _ov[_j] = bf16_to_f32(_ob[_j]); _zv[_j] = bf16_to_f32(_zb[_j]); } \
+        float _t0 = sub_group_reduce_add(_ov[0] * _ov[0]); \
+        float _t1 = sub_group_reduce_add(_ov[1] * _ov[1]); \
+        float _t2 = sub_group_reduce_add(_ov[2] * _ov[2]); \
+        float _t3 = sub_group_reduce_add(_ov[3] * _ov[3]); \
+        float _t4 = sub_group_reduce_add(_ov[4] * _ov[4]); \
+        float _t5 = sub_group_reduce_add(_ov[5] * _ov[5]); \
+        float _t6 = sub_group_reduce_add(_ov[6] * _ov[6]); \
+        float _t7 = sub_group_reduce_add(_ov[7] * _ov[7]); \
+        float _pv = 0.0f; \
+        if (lane == 0) _pv = _t0; else if (lane == 1) _pv = _t1; \
+        else if (lane == 2) _pv = _t2; else if (lane == 3) _pv = _t3; \
+        else if (lane == 4) _pv = _t4; else if (lane == 5) _pv = _t5; \
+        else if (lane == 6) _pv = _t6; else if (lane == 7) _pv = _t7; \
+        float _inv_r = rsqrt(sub_group_reduce_add(_pv) / 128.0f + eps); \
+        float _v[8]; \
+        _Pragma("unroll") \
+        for (int _j = 0; _j < 8; ++_j) { \
+            float _xn   = bf16_to_f32(f32_to_bf16(_ov[_j] * _inv_r)); \
+            float _nw   = bf16_to_f32(nw_raw[_j]); \
+            float _gate = 1.0f / (1.0f + exp(-_zv[_j])); \
+            ushort _yb  = f32_to_bf16((_xn * _nw) * _gate); \
+            _v[_j] = bf16_to_f32(_yb) * (float)_sg8[_j]; \
+        } \
+        q4o_fwht128_sg16(_v, lane); \
+        _Pragma("unroll") \
+        for (int _j = 0; _j < 8; ++_j) (OUT_U8)[_j] = intel_convert_bfloat16_as_ushort(_v[_j]); \
+    }
+
+    float lmax = 0.0f;
+    ushort8 xc[4];
+    #pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        const int hv = sg + 16 * c;
+        if (hv < Hv) {
+            Q4_GDN_HAD_BLOCK(hv, xc[c]);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) lmax = fmax(lmax, fabs(bf16_to_f32(xc[c][j])));
+        }
+    }
+    for (int hv = sg + 64; hv < Hv; hv += 16) {
+        ushort8 xb;
+        Q4_GDN_HAD_BLOCK(hv, xb);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) lmax = fmax(lmax, fabs(bf16_to_f32(xb[j])));
+    }
+
+    lmax = sub_group_reduce_max(lmax);
+    if (lane == 0) s_max[sg] = lmax;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float amax = s_max[0];
+    #pragma unroll
+    for (int i = 1; i < 16; ++i) amax = fmax(amax, s_max[i]);
+    amax = fmax(amax, 1e-12f);
+    if (lid == 0) X_sx[m] = amax / 127.0f;
+    const float inv_s = 127.0f / amax;
+
+    global uchar* dr = (global uchar*)X_i8 + o_row;
+    #pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        const int hv = sg + 16 * c;
+        if (hv < Hv) {
+            uchar o[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) o[j] = (uchar)(char)(int)rint(clamp(bf16_to_f32(xc[c][j]) * inv_s, -127.0f, 127.0f));
+            intel_sub_group_block_write_uc8(dr + (long)hv * 128, vload8(0, o));
+        }
+    }
+    for (int hv = sg + 64; hv < Hv; hv += 16) {
+        ushort8 xb;
+        Q4_GDN_HAD_BLOCK(hv, xb);
+        uchar o[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) o[j] = (uchar)(char)(int)rint(clamp(bf16_to_f32(xb[j]) * inv_s, -127.0f, 127.0f));
+        intel_sub_group_block_write_uc8(dr + (long)hv * 128, vload8(0, o));
+    }
+    #undef Q4_GDN_HAD_BLOCK
+}
+
+// Track A3: Fused attention output sigmoid gate + sign x FWHT-128 + per-row INT8 actq8 (128-GRF, 0-spill).
+// Bit-identical to qwen4_attn_gate_mul_had128_bf16 -> qwen4_actq8_rows; eliminates d_i8_x_rot_ BF16 DRAM
+// write/read (640 MiB/8K) and 10 actq8_rows launches per prefill chunk.
+// Grid: (M, 1, 1), Local: (256, 1, 1) [16 SGs, caches up to 5 blocks/SG -> single-pass for N <= 10240].
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void qwen4_attn_gate_mul_had128_actq8(
+    global const ushort* restrict attn_out, // [M, N] BF16
+    global const ushort* restrict gate,     // [M, N] BF16
+    global const char*   restrict signs,    // [N] int8
+    global char*         restrict X_i8,     // [M, N] INT8
+    global float*        restrict X_sx,     // [M] FP32
+    const int N
+) {
+    local float s_max[16];
+    const int m    = (int)get_group_id(0);
+    const int lid  = (int)get_local_id(0);
+    const int sg   = lid >> 4;
+    const int lane = lid & 15;
+    const int nblk = N >> 7;
+    const long row_off = (long)m * N;
+
+    #define Q4_ATTN_HAD_BLOCK(BLK, OUT_U8) { \
+        const int _base = (BLK) << 7; \
+        const ushort8 _av  = intel_sub_group_block_read_us8(attn_out + row_off + _base); \
+        const ushort8 _gv  = intel_sub_group_block_read_us8(gate + row_off + _base); \
+        const char8   _sg8 = as_char8(intel_sub_group_block_read_uc8((global const uchar*)signs + _base)); \
+        float _v[8]; \
+        _Pragma("unroll") \
+        for (int _j = 0; _j < 8; ++_j) { \
+            float _a = bf16_to_f32(_av[_j]); \
+            float _g = bf16_to_f32(_gv[_j]); \
+            float _s = 1.0f / (1.0f + exp(-_g)); \
+            _v[_j] = bf16_to_f32(f32_to_bf16(_a * _s)) * (float)_sg8[_j]; \
+        } \
+        q4o_fwht128_sg16(_v, lane); \
+        _Pragma("unroll") \
+        for (int _j = 0; _j < 8; ++_j) (OUT_U8)[_j] = intel_convert_bfloat16_as_ushort(_v[_j]); \
+    }
+
+    float lmax = 0.0f;
+    ushort8 xc[5];
+    #pragma unroll
+    for (int c = 0; c < 5; ++c) {
+        const int blk = sg + 16 * c;
+        if (blk < nblk) {
+            Q4_ATTN_HAD_BLOCK(blk, xc[c]);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) lmax = fmax(lmax, fabs(bf16_to_f32(xc[c][j])));
+        }
+    }
+    for (int blk = sg + 80; blk < nblk; blk += 16) {
+        ushort8 xb;
+        Q4_ATTN_HAD_BLOCK(blk, xb);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) lmax = fmax(lmax, fabs(bf16_to_f32(xb[j])));
+    }
+
+    lmax = sub_group_reduce_max(lmax);
+    if (lane == 0) s_max[sg] = lmax;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float amax = s_max[0];
+    #pragma unroll
+    for (int i = 1; i < 16; ++i) amax = fmax(amax, s_max[i]);
+    amax = fmax(amax, 1e-12f);
+    if (lid == 0) X_sx[m] = amax / 127.0f;
+    const float inv_s = 127.0f / amax;
+
+    global uchar* dr = (global uchar*)X_i8 + row_off;
+    #pragma unroll
+    for (int c = 0; c < 5; ++c) {
+        const int blk = sg + 16 * c;
+        if (blk < nblk) {
+            uchar o[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) o[j] = (uchar)(char)(int)rint(clamp(bf16_to_f32(xc[c][j]) * inv_s, -127.0f, 127.0f));
+            intel_sub_group_block_write_uc8(dr + (blk << 7), vload8(0, o));
+        }
+    }
+    for (int blk = sg + 80; blk < nblk; blk += 16) {
+        ushort8 xb;
+        Q4_ATTN_HAD_BLOCK(blk, xb);
+        uchar o[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) o[j] = (uchar)(char)(int)rint(clamp(bf16_to_f32(xb[j]) * inv_s, -127.0f, 127.0f));
+        intel_sub_group_block_write_uc8(dr + (blk << 7), vload8(0, o));
+    }
+    #undef Q4_ATTN_HAD_BLOCK
+}
+
 // =========================================================================
 
 // T1-a  Reduce-scatter step 1: push the rows each PEER owns from my partial into that peer's recv slot,
