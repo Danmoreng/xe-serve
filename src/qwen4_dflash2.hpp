@@ -117,6 +117,7 @@ private:
     bool use_i8_ = true;        // XE_DFLASH_BF16=1: BF16 GEMV projections (A/B reference)
     bool use_ingest_i8_ = true; // XE_DFLASH_INGEST_BF16=1: BF16 fc_w_ + kv_proj in ingest_context (n <= 8)
     bool use_fast_proj_ = true; // XE_DFLASH_FAST_PROJ=0: unfused + qwen4_i8_vnni_dpas_m8 (A/B switch)
+    bool use_xmx_attn_ = true;  // XE_DFLASH_NO_XMX_ATTN=1: scalar q4df_block_attn_split_bf16 fallback
     bool use_graph_ = true;     // XE_DFLASH_NO_GRAPH=1: eager propose() / ingest_context() (same-session A/B)
     bool use_topk16_ = true;    // XE_DFLASH_TOPK64=1 (or selector_top_k > 16): qwen4_topk64_s1/s2
     bool adaptive_k_ = false;   // XE_DFLASH_ADAPTIVE_K (default 1; =0 disables): confidence-calibrated adaptive K stopping rule.
@@ -151,6 +152,7 @@ private:
     ze_kernel_handle_t k_i8_dpas_nosplit_ = nullptr;
     ze_kernel_handle_t k_i8_dpas_ks8_ = nullptr;
     ze_kernel_handle_t k_i8_dpas_ks16_ = nullptr;
+    ze_kernel_handle_t k_block_attn_xmx_ = nullptr;
     ze_kernel_handle_t k_attn_split_ = nullptr;
     ze_kernel_handle_t k_attn_merge_ = nullptr;
     ze_kernel_handle_t k_silu_mul_ = nullptr;
