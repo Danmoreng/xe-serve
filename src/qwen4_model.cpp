@@ -7399,7 +7399,6 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
 }
 
 void Qwen4Engine::enable_dflash_taps(const std::vector<int>& target_layer_ids) {
-    if (tp_rank_ != 0) throw std::runtime_error("DFlash taps are captured on TP rank 0 only");
     if (dflash_taps_ != nullptr) throw std::runtime_error("DFlash taps are already enabled");
     // Step graphs recorded before this call hold no tap copies: refuse rather than replay them.
     bool recorded = !graph_step_.empty();

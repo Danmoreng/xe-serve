@@ -1,5 +1,6 @@
 #pragma once
 #include "qwen4_adaptive_k.hpp"
+#include "qwen4_dflash2_tp.hpp"
 #include "qwen4_model.hpp"
 #include "sampler.hpp"
 #include <cstdint>
@@ -15,7 +16,10 @@ namespace xe2 {
 
 // DFlash-2 block drafter for Qwen4-35B-A3B (RadixArk/Qwen4-35B-A3B-Dflash2: DFlash2DraftModel, BF16, 5 layers).
 // Context: the HC-mixed attention input of target layer L+1 for each target layer L (feat_tap=1), captured by
-// Qwen4Engine::enable_dflash_taps on TP rank 0. The drafter runs on rank 0 only (zero cross-GPU traffic).
+// Qwen4Engine::enable_dflash_taps. By default the drafter runs on TP rank 0 only (zero cross-GPU traffic).
+// XE_DFLASH_TP=1 with --tp 2 (opt-in) splits it across both GPUs: column-parallel Q|K|V and gate|up,
+// row-parallel o_proj and down_proj with a drafter-private all-reduce after each, half the KV rings and half
+// the draft head per GPU, and the CandidateSelector codebooks in host RAM.
 struct Q4DFlash2Config {
     int hidden_size = 2048;
     int intermediate_size = 6144;
@@ -50,6 +54,7 @@ struct Q4DFlash2Layer {
     void* mlp_base_kernel = nullptr;          // BF16 [2, 2, H]
     void* attn_conv_proj = nullptr;           // BF16 [4G, H]
     void* mlp_conv_proj = nullptr;            // BF16 [4G, H]
+    // Shapes are per GPU: Hq, Hkv and I are halved on each rank when XE_DFLASH_TP=1.
     void* qkv_proj = nullptr;                 // BF16 [(Hq + 2 Hkv) * 128, H]; rows from Hq*128 on = context K|V projection
     void* o_proj = nullptr;                   // BF16 [H, Hq * 128]
     void* gate_up = nullptr;                  // BF16 [2 I, H]
@@ -333,6 +338,12 @@ public:
                         const std::string& target_dir, const std::string& vocab_map,
                         const Qwen4DFlash2Drafter* shared_weights = nullptr,
                         bool enable_chain = false);
+    // --tp: same drafter on rank 0, or split across both ranks with XE_DFLASH_TP=1.
+    Qwen4DFlash2Drafter(Qwen4TPGroup& tp_target, const std::string& kernel_dir, const std::string& draft_dir,
+                        const std::string& target_dir, const std::string& vocab_map,
+                        const Qwen4DFlash2Drafter* shared_weights = nullptr,
+                        bool enable_chain = false);
+    ~Qwen4DFlash2Drafter();
 
     const Q4DFlash2Config& cfg() const { return cfg_; }
     int max_draft() const { return cfg_.block_size - 1; }
@@ -369,7 +380,7 @@ public:
     // propose_submit returns true when work was submitted asynchronously on the replay queue (caller must
     // sync the replay queue before propose_finish); returns false when eager path already synced.
     bool propose_submit(int anchor_tok, int anchor_pos, int K);
-    void sync_propose() { l0_.sync_queue(); }
+    void sync_propose(); // waits for the replay queue of every drafter GPU
     void propose_finish(int K, const SamplingParams& sp, Sampler& sampler,
                         int* draft_out, int* q_ids_out, float* q_probs_out, float* conf_out = nullptr);
     void propose(int anchor_tok, int anchor_pos, int K, const SamplingParams& sp, Sampler& sampler,
@@ -382,7 +393,15 @@ public:
                          int* draft_out, int* q_ids_out, float* q_probs_out, float* conf_out = nullptr);
 
 private:
-    size_t kv_ring_bytes(int valid_tokens = -1) const;
+    // One GPU's kernels, weight shard, KV rings, draft-head rows, scratch and replay lists.
+    struct RankCtx;
+
+    Qwen4DFlash2Drafter(Qwen4Engine& target, Qwen4TPGroup* tp_group, const std::string& kernel_dir,
+                        const std::string& draft_dir, const std::string& target_dir, const std::string& vocab_map,
+                        const Qwen4DFlash2Drafter* shared_weights, bool enable_chain);
+
+    int tp_size() const { return tp_plan_.tp_size; } // GPUs the drafter itself runs on (1 unless XE_DFLASH_TP=1)
+    size_t kv_ring_bytes(int valid_tokens = -1) const; // one K (or V) ring of one layer on one GPU
     // Bit k (1 <= k <= K): verifying k drafts from the anchor replays a list the target already holds. Every bit
     // is set when the target records no list for this step (eager path, mrope, profiler, engine slot >= 8).
     unsigned recorded_verify_mask(int K, bool topk) const;
@@ -391,20 +410,24 @@ private:
     // --dflash-vocab-map prefix). Rows [static_n_, head_v_) are a ring. The ring starts as the next ids in the
     // vocab map, then the smallest ids still outside the head. After that, prompt and anchor ids outside the
     // fixed rows replace the least recently seen ring row. By default each row is a bit copy of the target INT8
-    // head row; XE_DFLASH_HEAD_W4 requantizes these same rows by groups of 128, including LRU updates. Under TP
-    // the far-row INT8 block is shared across slots (read-only). Each slot keeps its own ring.
+    // head row; XE_DFLASH_HEAD_W4 requantizes these same rows by groups of 128, including LRU updates. On one GPU
+    // under TP the far-row INT8 block is shared across slots (read-only). Each slot keeps its own ring.
+    // With XE_DFLASH_TP=1 each GPU holds half the fixed rows and a ring of the ids its own lm-head shard owns.
     enum class Head { Shadow, TargetInt8, TargetBf16, CompactInt8 };
     static constexpr int kMaxSplits = 16; // key splits for block attention
 
-    Qwen4Engine& target_;
-    L0Runtime& l0_;
+    Qwen4Engine& target_;               // rank 0
+    Qwen4TPGroup* tp_group_ = nullptr;
+    L0Runtime& l0_;                     // rank 0
     Q4DFlash2Config cfg_;
+    Q4DFlash2TpPlan tp_plan_;
     int ring_cap_ = 2048;
     int n_taps_ = 0;
     Head head_ = Head::Shadow;
-    int head_v_ = 0;        // draft head rows (CompactInt8: compact_.slot_id.size())
-    int topk_chunks_ = 0;   // qwen4_topk64_s1 chunks (2048 logits each) covering head_v_
-    int topk16_chunks_ = 0; // lists per row: 1024 logits each, or 128 for the fused head
+    int head_v_ = 0;        // draft head rows over all drafter GPUs
+    int static_n_ = 0;      // CompactInt8: fixed rows over all drafter GPUs
+    int ring_n_ = 0;        // CompactInt8: ring rows over all drafter GPUs (XE_DFLASH_COMPACT_RING, default 4096)
+    std::vector<uint8_t> fixed_mask_; // XE_DFLASH_TP=1 CompactInt8: [V] 1 = the id has a fixed row on some GPU
     bool use_i8_ = true;        // XE_DFLASH_BF16=1: BF16 GEMV projections (A/B reference)
     bool use_w4_ = false, head_w4_ = false, fused_head_ = false, small_xmx_ = false;
     bool use_ingest_i8_ = true; // XE_DFLASH_INGEST_BF16=1: BF16 fc_w_ + kv_proj in ingest_context (n <= 8)
@@ -420,140 +443,32 @@ private:
     bool chain_enabled_ = false;
     std::shared_ptr<Qwen4VerifyCost> verify_cost_;
     int target_slot_ = 0;       // engine slot this drafter serves: the one selected at its latest ingest_context
-    uint64_t ingest_seq_ = 0;   // newest deferred ingest submission (reads h_ingest_args_)
-    int lm_wg_ = 0;             // target lm-head work-groups (TargetInt8 / TargetBf16)
-    ze_command_list_handle_t graph_propose_[8][kMaxSplits + 1]{}; // [K][splits], recorded on first use
-    ze_command_list_handle_t graph_ingest_[17]{};                 // [n] for n = 1..16, recorded on first use
 
-    ze_module_handle_t mod_df2_ = nullptr;      // qwen3_dflash2 (shared DFlash2DraftModel kernels)
-    ze_module_handle_t mod_q4df_ = nullptr;     // qwen4_dflash2 (256-GRF)
-    ze_module_handle_t mod_q4df_128_ = nullptr; // qwen4_dflash2_decode128 (128-GRF)
-    ze_kernel_handle_t k_rmsnorm_ = nullptr;
-    ze_kernel_handle_t k_add_rmsnorm_ = nullptr;
-    ze_kernel_handle_t k_gconv_ = nullptr;
-    ze_kernel_handle_t k_ctx_kv_ = nullptr;
-    ze_kernel_handle_t k_qkv_rope_ = nullptr;
-    ze_kernel_handle_t k_score_edges_ = nullptr;
-    ze_kernel_handle_t k_bf16_to_f32_ = nullptr;
-    ze_kernel_handle_t k_taps_gather_ = nullptr;
-    ze_kernel_handle_t k_taps_gather_dev_ = nullptr;
-    ze_kernel_handle_t k_ctx_kv_dev_ = nullptr;
-    ze_kernel_handle_t k_taps_actq8_dev_ = nullptr;
-    ze_kernel_handle_t k_rmsnorm_actq8_ = nullptr;
-    ze_kernel_handle_t k_gconv_pre_actq8_ = nullptr;
-    ze_kernel_handle_t k_silu_mul_actq8_ = nullptr;
-    ze_kernel_handle_t k_attn_merge_actq8_ = nullptr;
-    ze_kernel_handle_t k_gconv_post_add_rms_ = nullptr;
-    ze_kernel_handle_t k_i8_dpas_nosplit_ = nullptr;
-    ze_kernel_handle_t k_i8_dpas_ks8_ = nullptr;
-    ze_kernel_handle_t k_i8_dpas_ks16_ = nullptr;
-    ze_kernel_handle_t k_block_attn_xmx_ = nullptr;
-    ze_kernel_handle_t k_attn_split_ = nullptr;
-    ze_kernel_handle_t k_attn_merge_ = nullptr;
-    ze_kernel_handle_t k_silu_mul_ = nullptr;
-    ze_kernel_handle_t k_topk64_s1_ = nullptr;
-    ze_kernel_handle_t k_topk64_s2_ = nullptr;
-    ze_kernel_handle_t k_topk16_s1_ = nullptr;
-    ze_kernel_handle_t k_topk16_s2_ = nullptr;
-    ze_kernel_handle_t k_actq8_ = nullptr;
-    ze_kernel_handle_t k_i8_dpas_ = nullptr;
-    ze_kernel_handle_t k_lmh_actq8_ = nullptr;
-    ze_kernel_handle_t k_lmh_i8_ = nullptr;
-    ze_kernel_handle_t k_lmh_bf16_ = nullptr;
-    ze_kernel_handle_t k_head_gather_ = nullptr;
-    ze_kernel_handle_t k_remap_ids_ = nullptr;
-    ze_kernel_handle_t k_w4_m8_ = nullptr, k_w4_m16_ = nullptr, k_w4_swiglu_ = nullptr, k_small_xmx_ = nullptr;
-    ze_kernel_handle_t k_head_w4_ = nullptr, k_head_i8_top16_ = nullptr, k_gather_w4_ = nullptr;
-
-    // CompactInt8 head. compact_ is the host mirror of d_head_ids_ (row -> token id) plus the ring LRU.
-    int static_n_ = 0;               // fixed rows
-    int ring_n_ = 0;                 // ring rows (XE_DFLASH_COMPACT_RING, default 4096)
-    DflashCompactState compact_;
-    int far_split_ = 0;              // ids >= far_split_ come from far_ (TP), the rest from the target head
-    Q4Linear far_;                   // TP > 1: INT8 VNNI rows [far_split_, V). Shared across slots (read-only).
-    void* d_head_w_ = nullptr;       // INT8 VNNI, or tiled W4 [head_v_pad/16, H/8, 16] dwords
-    void* d_head_sc_ = nullptr;      // FP32 row scales, or [head_v_pad/16, H/128, 16]
-    void* d_head_ids_ = nullptr;     // I32  [head_v_pad] row -> token id (remaps the top-k indices)
-    void* d_head_pairs_ = nullptr;   // I32  [head_v_, 2] {row, id} for q4df_head_gather_rows
-    int* h_head_pairs_ = nullptr;    // pinned [head_v_, 2]
-
-    // Weights
-    void* fc_w_ = nullptr;              // BF16 [H, n_taps * H]
-    Q4Linear fc_i8_;                    // INT8 VNNI [H, n_taps * H] (n <= 8 ingest when use_ingest_i8_)
-    Q4DFW4 fc_w4_;
-    void* hidden_norm_w_ = nullptr;     // BF16 [H]
-    void* final_norm_w_ = nullptr;      // BF16 [H]
-    void* sel_hidden_proj_ = nullptr;   // BF16 [256, H]
-    void* sel_pred_cb_ = nullptr;       // BF16 [V, 256]
-    void* sel_succ_cb_ = nullptr;       // BF16 [V, 256]
-    void* d_inv_freq_ = nullptr;        // FP32 [64]
-    std::vector<Q4DFlash2Layer> layers_;
-
-    // Scratch
-    void* d_ctx_in_ = nullptr;          // BF16 [max_batch, n_taps * H]
-    void* d_fc_out_ = nullptr;          // BF16 [max_batch, H]
-    void* d_ctx_norm_ = nullptr;        // BF16 [max_batch, H]
-    void* d_ctx_kv_ = nullptr;          // BF16 [max_batch, 2 * Hkv * 128]
-    void* d_h_ = nullptr;               // BF16 [8, H] residual stream
-    void* d_norm_ = nullptr;            // BF16 [8, H]
-    void* d_conv_coeff_ = nullptr;      // BF16 [8, 4G]
-    void* d_conv_out_ = nullptr;        // BF16 [8, H]
-    void* d_qkv_ = nullptr;             // BF16 [8, (Hq + 2 Hkv) * 128]
-    void* d_q_ = nullptr;               // BF16 [8, Hq, 128]
-    void* d_kb_ = nullptr;              // BF16 [8, Hkv, 128]
-    void* d_vb_ = nullptr;              // BF16 [8, Hkv, 128]
-    void* d_attn_part_o_ = nullptr;     // FP32 [8, Hq, splits, 128]
-    void* d_attn_part_ml_ = nullptr;    // FP32 [8, Hq, splits, 2]
-    void* d_attn_out_ = nullptr;        // BF16 [8, Hq * 128]
-    void* d_o_out_ = nullptr;           // BF16 [8, H]
-    void* d_mlp_gu_ = nullptr;          // BF16 [8, 2 I]
-    void* d_mlp_act_ = nullptr;         // BF16 [8, I]
-    void* d_mlp_out_ = nullptr;         // BF16 [8, H]
-    void* d_logits_bf16_ = nullptr;     // BF16 [8, head_v] (shadow head)
-    void* d_logits_ = nullptr;          // FP32 [8, head_v]
-    void* d_lm_xi8_ = nullptr;          // I8   [8, H]
-    void* d_lm_sx_ = nullptr;           // FP32 [8]
-    void* d_lm_wg_val_ = nullptr;       // FP32 [8, lm_wg]
-    void* d_lm_wg_idx_ = nullptr;       // I32  [8, lm_wg]
-    void* d_topk_part_val_ = nullptr;   // FP32 [8, topk_chunks, 64] or [8, topk16_chunks, 16]
-    void* d_topk_part_idx_ = nullptr;   // I32  [8, topk_chunks, 64] or [8, topk16_chunks, 16]
-    void* d_xi8_ = nullptr;             // I8   [8, max projection K] (INT8 path)
-    void* d_xsx_ = nullptr;             // FP32 [8]
-    void* d_cand_val_ = nullptr;        // FP32 [8, top_k]
-    void* d_cand_idx_ = nullptr;        // I32  [8, top_k]
-    void* d_sel_hproj_ = nullptr;       // BF16 [8, 256]
-    void* d_edge_scores_ = nullptr;     // FP32 [8, top_k, top_k]
-    void* d_anchor_ = nullptr;          // I32  [2] {anchor_pos, anchor_tok}, copied from h_anchor_ each step
-    void* d_ingest_args_ = nullptr;     // I32  [2] {pos0, r0}, copied from h_ingest_args_ each ingest step
-    void* d_ingest_args2_ = nullptr;    // I32  [2] {pos0+8, r0+8} for n = 9..16 recorded ingest
-
+    // Pinned per-step inputs. Every drafter GPU copies them (the --tp ranks share one L0 context).
     uint16_t* h_blk_emb_ = nullptr;     // pinned [8, H]: row 0 = anchor embedding, rows 1..7 = mask embedding
     int* h_anchor_ = nullptr;           // pinned [2] {anchor_pos, anchor_tok}
     int* h_ingest_args_ = nullptr;      // pinned [2] {pos0, r0}
     int* h_ingest_args2_ = nullptr;     // pinned [2] {pos0+8, r0+8} for n = 9..16 recorded ingest
-    int* h_cand_idx_ = nullptr;         // pinned [8, top_k]
-    float* h_edge_scores_ = nullptr;    // pinned [8, top_k, top_k]
 
-    void load_kernels(const std::string& kernel_dir);
+    // XE_DFLASH_TP=1: CandidateSelector codebooks stay in host RAM (BF16 [V, 256]), shared across slots.
+    std::shared_ptr<const std::vector<uint16_t>> h_sel_pred_cb_;
+    std::shared_ptr<const std::vector<uint16_t>> h_sel_succ_cb_;
+    // XE_DFLASH_TP=1 without peer access: drafter-private host WC all-reduce buffers.
+    int tp_slot_stride_ = 0;
+    void* h_tp_recv_ = nullptr;
+    void* h_tp_flags_ = nullptr;
+    size_t h_tp_flags_bytes_ = 0;
+
+    std::vector<std::unique_ptr<RankCtx>> ranks_;
+
     void init_compact_head(int n_fixed, const std::string& target_dir, const std::string& vocab_map,
                            const Qwen4DFlash2Drafter* shared_weights);
-    void put_head_rows(int n);       // gather h_head_pairs_[0, n) into the compact head, then sync
     void load_config(const std::string& draft_dir);
     void load_weights(const std::string& draft_dir);
-    void alloc_scratch();
+    void setup_tp_allreduce();
+    void reset_tp_sync_state();
+    void check_tp_errors();
     void stage_chain_kv(int blk1_pos, int blk1_k);
-    void enqueue_ingest_slice(int n, void* d_args, const int* h_args);
-    // Everything ingest_context() runs on the GPU for n = 1..16: H2D of h_ingest_args_, tap gather + fc + norm,
-    // and 5 layers of context KV projection + K-norm/RoPE/ring store. No per-step value is a by-value kernel arg.
-    void enqueue_ingest(int n);
-    // Everything propose() runs on the GPU for one step: H2D of h_blk_emb_ / h_anchor_, 5 layers, head,
-    // top-k, selector, D2H of h_cand_idx_ / h_edge_scores_. No per-step value is a by-value kernel argument.
-    void enqueue_propose(int K, int splits);
-    void enqueue_draft_logits(void* h_rows, int K);
-    void launch_i8_dpas(const Q4Linear& w_i8, void* y, int B, int N, int K);
-    void launch_w4(void* x, const Q4DFW4& w, void* y, int M, int N, int K);
-    void launch_small(void* x, void* w, void* y, int M, int N, int K);
-    void launch_proj(void* x, void* w_bf16, const Q4Linear& w_i8, void* y, int B, int N, int K);
 };
 
 } // namespace xe2

@@ -15,6 +15,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 > The Qwen3 hybrid engine now needs `qwen3_gdn` rebuilt from source (`./kernels/build_all.sh`): older kernel packs lack
 > `qwen3_gdn_conv_silu_verify_bf16`.
 
+### Added
+- **Opt-in tensor-parallel Qwen4 DFlash-2 drafter (`XE_DFLASH_TP=1`, needs `--tp 2`):** each GPU holds half of the
+  drafter's Q/K/V, O and MLP projections, KV rings and draft-head rows, with an all-reduce after the O and down
+  projections. The host merges the two candidate lists and runs the candidate selector. It composes with
+  `XE_DFLASH_W4=1`, `--dflash-vocab-map`, `K=15`, 2-block chaining and adaptive K. Unset or `0` keeps the drafter on
+  GPU 0 as before. Not yet run on a GPU: VRAM saved, latency and greedy parity (`ndiff=0`) are unmeasured.
+
 ### Fixed
 - **Multi-GPU shared L0 context teardown:** `Qwen4TPGroup`, `Qwen3HybridTPGroup`, and `Qwen4PPGroup` now unwind constructor failures and destroy `l0s_` in reverse rank order after clearing `ranks_`, avoiding shared-context use-after-free on partial init.
 

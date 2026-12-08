@@ -5738,8 +5738,14 @@ static int run_main(int argc, char** original_argv) {
         if (!loop_dir.empty() && loop_depth > 1) tp_engine.attach_loop_adapter(kernel_dir, loop_dir, loop_depth);
         std::unique_ptr<xe2::Qwen4DFlash2Drafter> dflash;
         if (!dflash_dir.empty()) {
-            dflash = std::make_unique<xe2::Qwen4DFlash2Drafter>(*tp_engine.ranks_[0], kernel_dir, dflash_dir, model_dir,
-                                                                dflash_vocab_map, nullptr, q4_enable_chain);
+            if constexpr (std::is_same_v<GroupT, xe2::Qwen4TPGroup>) {
+                // The group is passed so XE_DFLASH_TP=1 can split the drafter across its GPUs.
+                dflash = std::make_unique<xe2::Qwen4DFlash2Drafter>(tp_engine, kernel_dir, dflash_dir, model_dir,
+                                                                    dflash_vocab_map, nullptr, q4_enable_chain);
+            } else {
+                dflash = std::make_unique<xe2::Qwen4DFlash2Drafter>(*tp_engine.ranks_[0], kernel_dir, dflash_dir, model_dir,
+                                                                    dflash_vocab_map, nullptr, q4_enable_chain);
+            }
         }
         std::unique_ptr<xe2::Qwen4VisionEncoder> vision_enc;
         int vision_vram_mib = 0;

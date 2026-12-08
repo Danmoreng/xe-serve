@@ -24,6 +24,7 @@ cmake --build build -j
 | `XE_DFLASH_W4=1` | Load BF16 `fc`, Q/K/V, O, gate/up and down into signed W4. Applies to decode and prefill ingest. Fuses gate/up projection with BF16 SwiGLU. Head stays INT8. |
 | `XE_DFLASH_HEAD_W4=1` | Requantize compact target INT8 rows into W4, including TP far rows and LRU updates. Implies fused top-16 and uses BF16 activations. Independent of body W4. |
 | `XE_DFLASH_SMALL_XMX=1` | BF16 XMX replaces two conv-coefficient SIMD GEMVs per layer and the selector projection. FP32 reduction order changes; test separately. |
+| `XE_DFLASH_TP=1` | Needs `--tp 2`. Splits the drafter (body, KV rings, draft head) across both GPUs and scores the candidate selector on the host. Composes with the W4 switches. Not yet run on a GPU. |
 
 W4 uses 128-element groups, symmetric codes `-7..7`, low nibble first, and one FP32 scale per group.
 Each 16-channel weight tile is contiguous; a K/V view starts after the Q tiles without copying.

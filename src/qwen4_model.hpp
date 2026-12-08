@@ -1170,9 +1170,10 @@ public:
     void read_logits_row(int row, float* dst);
     void enqueue_logits_row(int row, float* dst); // the copy of read_logits_row, without the sync
 
-    // DFlash-2 drafter context (TP rank 0): after the attention HC of layer L+1, copy the HC-mixed rows
+    // DFlash-2 drafter context: after the attention HC of layer L+1, copy the HC-mixed rows
     // d_mixed_ [M, H] into tap slot j of dflash_taps_ [n_taps][max_batch_][H] BF16 for target layer
     // target_layer_ids[j] (feat_tap=1). Must run before the first forward so every recorded graph copies taps.
+    // d_mixed_ is identical on every TP rank, so each drafter GPU taps its own (no cross-GPU copy).
     void enable_dflash_taps(const std::vector<int>& target_layer_ids);
     void* dflash_taps_ = nullptr;
     std::vector<int> dflash_tap_slot_; // [num_layers]: slot copied after layer l's attention HC, -1 = none
