@@ -10,7 +10,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 > The dense Qwen3 hybrid and dense Qwen4 entries below pass the static gates and CPU tests only. GPU runs, speed
 > numbers and the 0-spill build of the changed XeBit3 kernels are still pending. The host-pipeline entries and Qwen4
-> prefill compute kernel entries (`bucket`, `tile256`, QSA indexer) have not yet run on a GPU.
+> prefill compute kernel entries (`bucket`, `tile256`, QSA indexer, WY recurrence) have not yet run on a GPU.
 
 ### Fixed
 - **Multi-GPU shared L0 context teardown:** `Qwen4TPGroup`, `Qwen3HybridTPGroup`, and `Qwen4PPGroup` now unwind constructor failures and destroy `l0s_` in reverse rank order after clearing `ranks_`, avoiding shared-context use-after-free on partial init.
@@ -46,6 +46,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   loop instead of before every 2D store (IGC waited on 16 L2 loads per sub-group). Bit-identical output.
 - **QSA indexer prefill:** one score + top-512 launch covers as many query rows as fit `12 MiB` of FP32 scores (`1536`
   rows at an 8K context, was `128`). Same kernels, same per-row result.
+- **GDN WY recurrence (`qwen4_gdn_wy_recur_c64`, Qwen4 and Qwen3 hybrid prefill):** the BF16 copy of the state is
+  kept in SLM in DPAS operand order, so each S operand is one SLM block read instead of 8 gathers (`144` SLM load
+  messages per sub-group and chunk down to `48`). The next chunk's first tiles are prefetched one chunk ahead.
+  Bit-identical output. Needs the rebuilt `qwen4_ops` pack.
 
 ### Added
 - **Qwen3 hybrid (`Qwen3.8-27B`) speculative decode (1x & `--tp 2`):**

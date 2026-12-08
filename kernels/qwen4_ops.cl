@@ -6548,12 +6548,13 @@ kernel void qwen4_gdn_wy_recur_c64(
     float8 sB0 = vload8(0, sB_row);
     float8 sB1 = vload8(1, sB_row);
 
-    local uint   S_bf16_t[64][33]; // 8.45 KiB: [k_pair 0..63][v 0..31]
+    // 8 KiB, S as DPAS B operands: block (k_pair / 8) * 2 + v / 16 holds 128 uints, element [k_pair % 8][v % 16]
+    // (= int8 component, lane), so one sub-group block read is one operand.
+    local uint   S_blk[16 * 128] __attribute__((aligned(64)));
     // [v][t/2], stride 40 keeps every row and every 8-uint slice 32-byte aligned.
     local uint   U_pk[32][40] __attribute__((aligned(64)));
 
     int i0 = sg * 8;
-    int kp0 = sg * 8;
 
     for (int c = 0; c < n_chunks; ++c) {
         int t0 = c * 64;
@@ -6561,31 +6562,43 @@ kernel void qwen4_gdn_wy_recur_c64(
         long c128 = ((long)hv * n_chunks + c) * (64 * 128);
         long c64  = ((long)hv * n_chunks + c) * (64 * 64);
 
-        // 1. Pack exact FP32 (sA, sB) -> S_bf16_t
-        S_bf16_t[kp0 + 0][     lane] = (uint)f32_to_bf16(sA0.s0) | ((uint)f32_to_bf16(sA0.s1) << 16);
-        S_bf16_t[kp0 + 1][     lane] = (uint)f32_to_bf16(sA0.s2) | ((uint)f32_to_bf16(sA0.s3) << 16);
-        S_bf16_t[kp0 + 2][     lane] = (uint)f32_to_bf16(sA0.s4) | ((uint)f32_to_bf16(sA0.s5) << 16);
-        S_bf16_t[kp0 + 3][     lane] = (uint)f32_to_bf16(sA0.s6) | ((uint)f32_to_bf16(sA0.s7) << 16);
-        S_bf16_t[kp0 + 4][     lane] = (uint)f32_to_bf16(sA1.s0) | ((uint)f32_to_bf16(sA1.s1) << 16);
-        S_bf16_t[kp0 + 5][     lane] = (uint)f32_to_bf16(sA1.s2) | ((uint)f32_to_bf16(sA1.s3) << 16);
-        S_bf16_t[kp0 + 6][     lane] = (uint)f32_to_bf16(sA1.s4) | ((uint)f32_to_bf16(sA1.s5) << 16);
-        S_bf16_t[kp0 + 7][     lane] = (uint)f32_to_bf16(sA1.s6) | ((uint)f32_to_bf16(sA1.s7) << 16);
-        S_bf16_t[kp0 + 0][16 + lane] = (uint)f32_to_bf16(sB0.s0) | ((uint)f32_to_bf16(sB0.s1) << 16);
-        S_bf16_t[kp0 + 1][16 + lane] = (uint)f32_to_bf16(sB0.s2) | ((uint)f32_to_bf16(sB0.s3) << 16);
-        S_bf16_t[kp0 + 2][16 + lane] = (uint)f32_to_bf16(sB0.s4) | ((uint)f32_to_bf16(sB0.s5) << 16);
-        S_bf16_t[kp0 + 3][16 + lane] = (uint)f32_to_bf16(sB0.s6) | ((uint)f32_to_bf16(sB0.s7) << 16);
-        S_bf16_t[kp0 + 4][16 + lane] = (uint)f32_to_bf16(sB1.s0) | ((uint)f32_to_bf16(sB1.s1) << 16);
-        S_bf16_t[kp0 + 5][16 + lane] = (uint)f32_to_bf16(sB1.s2) | ((uint)f32_to_bf16(sB1.s3) << 16);
-        S_bf16_t[kp0 + 6][16 + lane] = (uint)f32_to_bf16(sB1.s4) | ((uint)f32_to_bf16(sB1.s5) << 16);
-        S_bf16_t[kp0 + 7][16 + lane] = (uint)f32_to_bf16(sB1.s6) | ((uint)f32_to_bf16(sB1.s7) << 16);
+        // Step 4 scales S by g_end: read it now so the load overlaps steps 1-3.
+        const float g_end = chunk_g_end[(long)hv * n_chunks + c];
+        // First tile of each stream of the next chunk into L1, a whole chunk ahead of its first read.
+        if (c + 1 < n_chunks) {
+            const long n128 = c128 + 64 * 128;
+            intel_sub_group_2d_block_prefetch_16b_8r16x2c((global void*)(wy_w + n128), 128 * 2, 64, 128 * 2, (int2)(0, i0));
+            if (write_out) {
+                intel_sub_group_2d_block_prefetch_16b_8r16x2c((global void*)(wy_qd + n128), 128 * 2, 64, 128 * 2, (int2)(0, i0));
+                intel_sub_group_2d_block_prefetch_16b_8r16x2c((global void*)(wy_qk + c64 + 64 * 64), 64 * 2, 64, 64 * 2, (int2)(0, i0));
+            }
+            intel_sub_group_2d_block_prefetch_16b_16r16x2c((global void*)(wy_kd + n128), 64 * 2, 128, 64 * 2, (int2)(0, sg * 16));
+        }
+
+        // 1. Pack exact FP32 (sA, sB) -> S_blk: this sub-group's k_pairs kp0..kp0+7 are blocks (sg, v 0..15) and
+        //    (sg, v 16..31), element [k_pair - kp0][lane]. Two block writes.
+        intel_sub_group_block_write8(S_blk + (sg * 2 + 0) * 128, (uint8)(
+            (uint)f32_to_bf16(sA0.s0) | ((uint)f32_to_bf16(sA0.s1) << 16),
+            (uint)f32_to_bf16(sA0.s2) | ((uint)f32_to_bf16(sA0.s3) << 16),
+            (uint)f32_to_bf16(sA0.s4) | ((uint)f32_to_bf16(sA0.s5) << 16),
+            (uint)f32_to_bf16(sA0.s6) | ((uint)f32_to_bf16(sA0.s7) << 16),
+            (uint)f32_to_bf16(sA1.s0) | ((uint)f32_to_bf16(sA1.s1) << 16),
+            (uint)f32_to_bf16(sA1.s2) | ((uint)f32_to_bf16(sA1.s3) << 16),
+            (uint)f32_to_bf16(sA1.s4) | ((uint)f32_to_bf16(sA1.s5) << 16),
+            (uint)f32_to_bf16(sA1.s6) | ((uint)f32_to_bf16(sA1.s7) << 16)));
+        intel_sub_group_block_write8(S_blk + (sg * 2 + 1) * 128, (uint8)(
+            (uint)f32_to_bf16(sB0.s0) | ((uint)f32_to_bf16(sB0.s1) << 16),
+            (uint)f32_to_bf16(sB0.s2) | ((uint)f32_to_bf16(sB0.s3) << 16),
+            (uint)f32_to_bf16(sB0.s4) | ((uint)f32_to_bf16(sB0.s5) << 16),
+            (uint)f32_to_bf16(sB0.s6) | ((uint)f32_to_bf16(sB0.s7) << 16),
+            (uint)f32_to_bf16(sB1.s0) | ((uint)f32_to_bf16(sB1.s1) << 16),
+            (uint)f32_to_bf16(sB1.s2) | ((uint)f32_to_bf16(sB1.s3) << 16),
+            (uint)f32_to_bf16(sB1.s4) | ((uint)f32_to_bf16(sB1.s5) << 16),
+            (uint)f32_to_bf16(sB1.s6) | ((uint)f32_to_bf16(sB1.s7) << 16)));
         barrier(CLK_LOCAL_MEM_FENCE);
 
-        #define LOAD_BS(KP, VOFF) (int8)( \
-            as_int(S_bf16_t[(KP)+0][(VOFF)+lane]), as_int(S_bf16_t[(KP)+1][(VOFF)+lane]), \
-            as_int(S_bf16_t[(KP)+2][(VOFF)+lane]), as_int(S_bf16_t[(KP)+3][(VOFF)+lane]), \
-            as_int(S_bf16_t[(KP)+4][(VOFF)+lane]), as_int(S_bf16_t[(KP)+5][(VOFF)+lane]), \
-            as_int(S_bf16_t[(KP)+6][(VOFF)+lane]), as_int(S_bf16_t[(KP)+7][(VOFF)+lane])  \
-        )
+        // B operand of k_pairs KP..KP+7 (KP % 8 == 0) and v = VOFF + lane: one block read (was 8 SLM gathers).
+        #define LOAD_BS(KP, VOFF) as_int8(intel_sub_group_block_read8(S_blk + (((KP) >> 3) * 2 + ((VOFF) >> 4)) * 128))
         // Even t in the low half, odd t in the high half: same pairs LOAD_BU used to build.
         #define LOAD_BU(TOFF, VOFF) as_int8(vload8(0, &U_pk[(VOFF) + lane][(TOFF) >> 1]))
 
@@ -6684,7 +6697,6 @@ kernel void qwen4_gdn_wy_recur_c64(
         }
 
         // 4. S = g_end * S + K_dec^T @ U. Same DPAS order; next K tile is prefetched.
-        float g_end = chunk_g_end[(long)hv * n_chunks + c];
         sA0 *= g_end; sA1 *= g_end;
         sB0 *= g_end; sB1 *= g_end;
         global const ushort* kd_ptr = wy_kd + c128;
