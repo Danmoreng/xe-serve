@@ -409,6 +409,7 @@ public:
     ze_kernel_handle_t k_x4_bf16_dpas_m16_sk4_  = nullptr;
     ze_kernel_handle_t k_moe_w4a8_tile64_     = nullptr;
     ze_kernel_handle_t k_moe_w3a8_tile64_     = nullptr;
+    ze_kernel_handle_t k_moe_w3a8_tile128_    = nullptr;
     ze_kernel_handle_t k_moe_gather_i8_       = nullptr;
     ze_kernel_handle_t k_moe_silu_actq8_      = nullptr;
     ze_kernel_handle_t k_moe_x4_gu_silu_      = nullptr;
@@ -1001,6 +1002,18 @@ private:
     void moe_build_classes(const std::vector<std::vector<int>>& groups, const std::vector<int>& slots, bool global, bool rrip);
     bool moe_canary(std::string& why);
     void moe_cache_prefill(const Q4LayerWeights& lw, void* x, int M, int I, bool use_t128);
+    // Tile GEMM kernel of one XeBit3 / XeBit4 routed projection. The bucket pass emits a single
+    // tile size for both projections, so a tile is only used when each projection has a kernel
+    // for it.
+    ze_kernel_handle_t moe_tile_kernel(const Q4MoE& m, bool use_t128) const {
+        if (m.bits == 3) return use_t128 ? k_moe_w3a8_tile128_ : k_moe_w3a8_tile64_;
+        return use_t128 ? k_moe_w4a8_tile128_ : k_moe_w4a8_tile64_;
+    }
+    // Tile-128 kernel of one routed projection of any tier, or nullptr when it has none.
+    ze_kernel_handle_t moe_tile128_kernel(const Q4MoE& m) const {
+        if (q4_is_i8_tier(m)) return k_i8_moe_pre_t128_;
+        return moe_tile_kernel(m, true);
+    }
     // launch_linear's XeBit4 decode path, which reads x FWHT-128-rotated (from x_prerot or its own rotation).
     bool linear_takes_prerot(const Q4Linear& lin, int M) const {
         if (q4_is_i8_tier(lin) && lin.had_block == 128) {

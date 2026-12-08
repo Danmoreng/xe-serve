@@ -3002,6 +3002,229 @@ kernel void qwen4_moe_w4a8_dpas_tile128_bf16(
 }
 
 // =========================================================================
+// Wave 5A: Expert-Stationary 128-Token Tile W3A8 XMX DPAS MoE Prefill (256-GRF, 0-spill)
+//   Enables 128-token tiles on XeBit4.3 (XeBit3 gate/up + XeBit4 down) so each projection
+//   uses its own tile-128 kernel instead of forcing both projections onto 64-token tiles.
+// =========================================================================
+#define Q4W3T_PF_DIST   6
+#define Q4W3T_PF_X_DIST 2
+#define Q4W3T_PF_U_DIST 16
+#define Q4W3T_PF_W(COLS, ROW) \
+    intel_sub_group_2d_block_prefetch_32b_8r16x1c((global void*)W_base, N * 4, w_rows, N * 4, (int2)((COLS), (ROW)))
+#define Q4W3T_PF_X(KB, ROW) \
+    intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)Xi8, K, P, K, (int2)((KB) * 32, (ROW)))
+#define Q4W3T_PF_U(COLS, KB) \
+    intel_sub_group_2d_block_prefetch_16b_16r16x1c((global void*)U_base, N * 2, K >> 6, N * 2, (int2)((COLS), KB))
+#define Q4W3T_RD_X(ROW) \
+    intel_sub_group_2d_block_read_16b_16r16x2c((global void*)Xi8, K, P, K, (int2)(kb * 32, (ROW)), ab)
+#define Q4W3T_RD_W3(COL) \
+    intel_sub_group_2d_block_read_32b_8r16x1c((global void*)W_base, N * 4, w_rows, N * 4, (int2)((COL), blk * 12 + hf * 6), w)
+#define Q4W3T_MAD2(A0, A1, OFF, B0, B1) { \
+    A0 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[ 0])), B0, A0); \
+    if (hlen > (OFF) + 8) A1 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[ 8])), B0, A1); \
+    A0 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[16])), B1, A0); \
+    if (hlen > (OFF) + 8) A1 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[24])), B1, A1); \
+}
+#define Q4W3T_PUT(A, OFF, C0, DC, BC) { \
+    if (Perm == 0) { \
+        if ((OFF) + 8 <= hlen) { \
+            ushort ob[8]; \
+            _Pragma("unroll") \
+            for (int r = 0; r < 8; ++r) ob[r] = intel_convert_bfloat16_as_ushort(fma((float)(A)[r], Sx[row0 + (OFF) + r] * (DC), (BC))); \
+            intel_sub_group_2d_block_write_16b_8r16x1c((global void*)C, cbw, P, cbw, (int2)((C0), row0 + (OFF)), ob); \
+        } else { \
+            _Pragma("unroll") \
+            for (int r = 0; r < 8; ++r) { \
+                const int m = (OFF) + r; \
+                if (m < hlen && (C0) + lane < N) C[(long)(row0 + m) * N + (C0) + lane] = intel_convert_bfloat16_as_ushort(fma((float)(A)[r], Sx[row0 + m] * (DC), (BC))); \
+            } \
+        } \
+    } else { \
+        _Pragma("unroll") \
+        for (int r = 0; r < 8; ++r) { \
+            const int m = (OFF) + r; \
+            if (m < hlen && (C0) + lane < N) C[(long)Perm[row0 + m] * N + (C0) + lane] = intel_convert_bfloat16_as_ushort(fma((float)(A)[r], Sx[row0 + m] * (DC), (BC))); \
+        } \
+    } \
+}
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void qwen4_moe_w3a8_dpas_tile128_bf16(
+    global const char*   Xi8,   // [P, K] int8
+    global const float*  Sx,    // [P] fp32
+    global const uint*   W,     // [E, 3*(K/32), N] uint32
+    global const ushort* U,     // [E, K/64, N] uint16
+    global const float*  D,     // [E, N] fp32
+    global const float*  Bias,  // [E, N] fp32 or 0
+    global const int*    Perm,  // [P] or 0
+    global const int*    Tiles, // [NTiles, 3] (e, start, len<=128)
+    global const int*    NTiles,
+    global ushort*       C,     // [P, N] BF16
+    const int P, const int N, const int K, const int E
+) {
+    const int NS   = (N + 127) >> 7;
+    const int wg   = (int)get_group_id(0);
+    const int tile = wg / NS;
+    const int e     = Tiles[3 * tile + 0];
+    const int start = Tiles[3 * tile + 1];
+    const int len   = Tiles[3 * tile + 2];
+    const int nt    = NTiles[0];
+    if (tile >= nt) return;
+    const int sg   = get_sub_group_id();
+    const int lane = get_sub_group_local_id();
+    const int ws   = wg - tile * NS;
+    int n0, row0, hlen;
+    if (len <= 64) {
+        n0   = ws * 256 + sg * 32;
+        row0 = start;
+        hlen = len;
+    } else {
+        n0   = ws * 128 + (sg & 3) * 32;
+        row0 = start + (sg >> 2) * 64;
+        hlen = len - (sg >> 2) * 64;
+    }
+    if (n0 >= N) return;
+    const int col   = n0 + lane;
+    const int col1  = n0 + 16 + lane;
+    const int live1 = (n0 + 16 < N);
+
+    if (e >= E) {
+        for (int m = 0; m < hlen; ++m) {
+            const long dr = (Perm != 0) ? (long)Perm[row0 + m] : (long)(row0 + m);
+            if (col  < N) C[dr * N + col]  = (ushort)0;
+            if (col1 < N) C[dr * N + col1] = (ushort)0;
+        }
+        return;
+    }
+
+    const int w_rows = (K >> 5) * 3;
+    global const uint*   W_base = W + (long)e * w_rows * N;
+    global const ushort* U_base = U + (long)e * (K >> 6) * N;
+    global const float*  D_base = D + (long)e * N;
+    global const float*  B_base = (Bias != 0) ? (Bias + (long)e * N) : Bias;
+    const int n_kb   = K >> 6;
+    const int n_128  = K >> 7;
+    const int n_rb   = (hlen > 32) ? 2 : 1;
+    const int pf_blk = Q4W3T_PF_DIST / 2;
+    float dc0 = 0.0f, bc0 = 0.0f, dc1 = 0.0f, bc1 = 0.0f;
+    if (col < N) {
+        dc0 = D_base[col];
+        bc0 = (B_base != 0) ? B_base[col] : 0.0f;
+    }
+    if (live1 && col1 < N) {
+        dc1 = D_base[col1];
+        bc1 = (B_base != 0) ? B_base[col1] : 0.0f;
+    }
+
+    int8 ac0 = (int8)(0), ac1 = (int8)(0), ac2 = (int8)(0), ac3 = (int8)(0);
+    int8 ac4 = (int8)(0), ac5 = (int8)(0), ac6 = (int8)(0), ac7 = (int8)(0);
+    int8 ad0 = (int8)(0), ad1 = (int8)(0), ad2 = (int8)(0), ad3 = (int8)(0);
+    int8 ad4 = (int8)(0), ad5 = (int8)(0), ad6 = (int8)(0), ad7 = (int8)(0);
+    int8 b0c, b1c, b0d, b1d;
+    uint w[8];
+    ushort ab[32];
+
+    Q4W3T_PF_U(n0, 0);
+    if (live1) Q4W3T_PF_U(n0 + 16, 0);
+    for (int p = 0; p < pf_blk && p < n_128; ++p) {
+        Q4W3T_PF_W(n0, p * 12);
+        Q4W3T_PF_W(n0, p * 12 + 6);
+        if (live1) {
+            Q4W3T_PF_W(n0 + 16, p * 12);
+            Q4W3T_PF_W(n0 + 16, p * 12 + 6);
+        }
+        for (int h = 0; h < 2; ++h) {
+            Q4W3T_PF_X(2 * p + h, row0);
+            if (n_rb > 1) Q4W3T_PF_X(2 * p + h, row0 + 32);
+        }
+    }
+
+    for (int blk = 0; blk < n_128; ++blk) {
+        if (blk + pf_blk < n_128) {
+            Q4W3T_PF_W(n0, (blk + pf_blk) * 12);
+            Q4W3T_PF_W(n0, (blk + pf_blk) * 12 + 6);
+            if (live1) {
+                Q4W3T_PF_W(n0 + 16, (blk + pf_blk) * 12);
+                Q4W3T_PF_W(n0 + 16, (blk + pf_blk) * 12 + 6);
+            }
+        }
+        #pragma unroll
+        for (int hf = 0; hf < 2; ++hf) {
+            const int kb = blk * 2 + hf;
+            if (kb + Q4W3T_PF_X_DIST < n_kb) {
+                Q4W3T_PF_X(kb + Q4W3T_PF_X_DIST, row0);
+                if (n_rb > 1) Q4W3T_PF_X(kb + Q4W3T_PF_X_DIST, row0 + 32);
+            }
+            if ((kb & 15) == 0 && kb + Q4W3T_PF_U_DIST < n_kb) {
+                Q4W3T_PF_U(n0, kb + Q4W3T_PF_U_DIST);
+                if (live1) Q4W3T_PF_U(n0 + 16, kb + Q4W3T_PF_U_DIST);
+            }
+            Q4W3T_RD_W3(n0);
+            const uint u4c = q4_load_u4_safe(U_base, kb, N, n0, lane);
+            b0c = q4_unpack_x3_k32_s8(w[0], w[1], w[2], (u4c & 0xFu) + 1u, ((u4c >> 4) & 0xFu) + 1u);
+            b1c = q4_unpack_x3_k32_s8(w[3], w[4], w[5], ((u4c >> 8) & 0xFu) + 1u, ((u4c >> 12) & 0xFu) + 1u);
+            if (live1) {
+                Q4W3T_RD_W3(n0 + 16);
+                const uint u4d = q4_load_u4_safe(U_base, kb, N, n0 + 16, lane);
+                b0d = q4_unpack_x3_k32_s8(w[0], w[1], w[2], (u4d & 0xFu) + 1u, ((u4d >> 4) & 0xFu) + 1u);
+                b1d = q4_unpack_x3_k32_s8(w[3], w[4], w[5], ((u4d >> 8) & 0xFu) + 1u, ((u4d >> 12) & 0xFu) + 1u);
+            }
+            Q4W3T_RD_X(row0);
+            Q4W3T_MAD2(ac0, ac1, 0, b0c, b1c);
+            if (live1) Q4W3T_MAD2(ad0, ad1, 0, b0d, b1d);
+            if (hlen > 16) {
+                Q4W3T_RD_X(row0 + 16);
+                Q4W3T_MAD2(ac2, ac3, 16, b0c, b1c);
+                if (live1) Q4W3T_MAD2(ad2, ad3, 16, b0d, b1d);
+            }
+            if (n_rb > 1) {
+                Q4W3T_RD_X(row0 + 32);
+                Q4W3T_MAD2(ac4, ac5, 32, b0c, b1c);
+                if (live1) Q4W3T_MAD2(ad4, ad5, 32, b0d, b1d);
+                if (hlen > 48) {
+                    Q4W3T_RD_X(row0 + 48);
+                    Q4W3T_MAD2(ac6, ac7, 48, b0c, b1c);
+                    if (live1) Q4W3T_MAD2(ad6, ad7, 48, b0d, b1d);
+                }
+            }
+        }
+    }
+
+    const int cbw = N * 2;
+    Q4W3T_PUT(ac0,  0, n0, dc0, bc0);
+    if (hlen >  8) Q4W3T_PUT(ac1,  8, n0, dc0, bc0);
+    if (hlen > 16) Q4W3T_PUT(ac2, 16, n0, dc0, bc0);
+    if (hlen > 24) Q4W3T_PUT(ac3, 24, n0, dc0, bc0);
+    if (n_rb > 1) {
+        Q4W3T_PUT(ac4, 32, n0, dc0, bc0);
+        if (hlen > 40) Q4W3T_PUT(ac5, 40, n0, dc0, bc0);
+        if (hlen > 48) Q4W3T_PUT(ac6, 48, n0, dc0, bc0);
+        if (hlen > 56) Q4W3T_PUT(ac7, 56, n0, dc0, bc0);
+    }
+    if (live1) {
+        Q4W3T_PUT(ad0,  0, n0 + 16, dc1, bc1);
+        if (hlen >  8) Q4W3T_PUT(ad1,  8, n0 + 16, dc1, bc1);
+        if (hlen > 16) Q4W3T_PUT(ad2, 16, n0 + 16, dc1, bc1);
+        if (hlen > 24) Q4W3T_PUT(ad3, 24, n0 + 16, dc1, bc1);
+        if (n_rb > 1) {
+            Q4W3T_PUT(ad4, 32, n0 + 16, dc1, bc1);
+            if (hlen > 40) Q4W3T_PUT(ad5, 40, n0 + 16, dc1, bc1);
+            if (hlen > 48) Q4W3T_PUT(ad6, 48, n0 + 16, dc1, bc1);
+            if (hlen > 56) Q4W3T_PUT(ad7, 56, n0 + 16, dc1, bc1);
+        }
+    }
+}
+#undef Q4W3T_PUT
+#undef Q4W3T_MAD2
+#undef Q4W3T_RD_W3
+#undef Q4W3T_RD_X
+#undef Q4W3T_PF_U
+#undef Q4W3T_PF_X
+#undef Q4W3T_PF_W
+#undef Q4W3T_PF_U_DIST
+#undef Q4W3T_PF_X_DIST
+#undef Q4W3T_PF_DIST
+
+// =========================================================================
 // Wave 2B: Fused 4-in-1 SLM MoE Bucketing (Zero + Count + Scan/Tiles + Scatter)
 //   Replaces 4 global-atomic launches (-120 launches/step, -2.6 ms at M=1024!).
 //   Grid: (1, 1, 1), Local: (256, 1, 1). Requires B = E + 1 <= Q4_BUCKET_SLM_MAX (513: E <= 512).

@@ -1188,6 +1188,7 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     }
     k_moe_w4a8_tile64_     = l0_.get_kernel(mod_q4m_,    "qwen4_moe_w4a8_dpas_tile64_bf16");
     k_moe_w4a8_tile128_    = l0_.get_kernel(mod_q4m_,    "qwen4_moe_w4a8_dpas_tile128_bf16");
+    k_moe_w3a8_tile128_    = l0_.get_kernel(mod_q4m_,    "qwen4_moe_w3a8_dpas_tile128_bf16");
     k_moe_bucket_slm_      = l0_.get_kernel(mod_q4m128_, "qwen4_moe_bucket_slm");
     k_moe_gather_bf16_     = l0_.get_kernel(mod_q4m128_, "qwen4_moe_gather_bf16");
     k_silu_mul_vec_        = l0_.get_kernel(mod_q4m128_, "qwen4_silu_mul_vec_bf16");
@@ -3608,7 +3609,7 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
 
     if (mc) {
         if (M > max_decode_batch_) {
-            moe_cache_prefill(lw, x, M, I, M >= 256 && eg.bits != 3 && ed.bits != 3 && k_moe_w4a8_tile128_ != nullptr);
+            moe_cache_prefill(lw, x, M, I, M >= 256 && moe_tile_kernel(eg, true) != nullptr && moe_tile_kernel(ed, true) != nullptr);
             l0_.launch(k_moe_red_sh_, (uint32_t)(((H + 7) / 8 + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
                        d_exp_out_, d_topk_w_, d_sh_out_, d_sh_gate_, out, H, cfg_.top_k);
             return;
@@ -3728,8 +3729,7 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
         // Wave 2B Prefill: Fused 4-in-1 SLM bucketing + Expert-Stationary Tile128 (W4A8 & Zero-A_slm INT8)!
         int E = cfg_.num_experts;
         int B = E + 1;
-        const bool use_t128 = (M >= 256 && eg.bits != 3 && ed.bits != 3 &&
-                               k_moe_w4a8_tile128_ != nullptr && (!eg_i8 && !ed_i8 ? true : (k_i8_moe_pre_t128_ != nullptr)));
+        const bool use_t128 = (M >= 256 && moe_tile128_kernel(eg) != nullptr && moe_tile128_kernel(ed) != nullptr);
         int tile_sz = use_t128 ? 128 : 64;
         int max_tiles = P / tile_sz + B;
         if (B <= 513 && k_moe_bucket_slm_ != nullptr) { // hist[513] in SLM: E <= 512
@@ -3764,7 +3764,7 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
             l0_.launch(k_fwht128_actq_, (uint32_t)M, 1, 1, 256, 1, 1, x, (eg.signs ? eg.signs : signs_by_k_.at(eg.K)), d_xi8_, d_sx_, eg.K);
             l0_.launch(k_moe_gather_i8_, (uint32_t)P, 1, 1, 16, 1, 1,
                        d_xi8_, d_sx_, d_moe_perm_, d_moe_xi8_, d_moe_sx_, eg.K, cfg_.top_k);
-            ze_kernel_handle_t kmg = (eg.bits == 3) ? k_moe_w3a8_tile64_ : (use_t128 ? k_moe_w4a8_tile128_ : k_moe_w4a8_tile64_);
+            ze_kernel_handle_t kmg = moe_tile_kernel(eg, use_t128);
             l0_.launch(kmg, (uint32_t)(max_tiles * ((eg.N + 127) / 128)), 1, 1, 128, 1, 1,
                        d_moe_xi8_, d_moe_sx_, eg.q_pack, eg.u_pack, eg.d_row, eg.bias_corr,
                        gu_perm, d_moe_tiles_, d_moe_ntiles_, d_exp_gu_, P, eg.N, eg.K, eg.E);
@@ -3798,7 +3798,7 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
                            ed.N, ed.K, ed.E, 0);
             }
         } else {
-            ze_kernel_handle_t kmd = (ed.bits == 3) ? k_moe_w3a8_tile64_ : (use_t128 ? k_moe_w4a8_tile128_ : k_moe_w4a8_tile64_);
+            ze_kernel_handle_t kmd = moe_tile_kernel(ed, use_t128);
             l0_.launch(kmd, (uint32_t)(max_tiles * ((ed.N + 127) / 128)), 1, 1, 128, 1, 1,
                        d_moe_xi8_, d_moe_sx_, ed.q_pack, ed.u_pack, ed.d_row, ed.bias_corr,
                        d_moe_perm_, d_moe_tiles_, d_moe_ntiles_, d_exp_out_, P, ed.N, ed.K, ed.E);
@@ -4621,8 +4621,8 @@ void Qwen4Engine::moe_cache_prefill(const Q4LayerWeights& lw, void* x, int M, in
     char* const xi8 = static_cast<char*>(d_moe_xi8_);
     char* const sx8 = static_cast<char*>(d_moe_sx_);
     char* const gu8 = static_cast<char*>(d_exp_gu_);
-    ze_kernel_handle_t kmg = (eg.bits == 3) ? k_moe_w3a8_tile64_ : (use_t128 ? k_moe_w4a8_tile128_ : k_moe_w4a8_tile64_);
-    ze_kernel_handle_t kmd = (ed.bits == 3) ? k_moe_w3a8_tile64_ : (use_t128 ? k_moe_w4a8_tile128_ : k_moe_w4a8_tile64_);
+    ze_kernel_handle_t kmg = moe_tile_kernel(eg, use_t128);
+    ze_kernel_handle_t kmd = moe_tile_kernel(ed, use_t128);
     const int nw = (int)moe_waves_.size();
     const bool via_bcs = l0_.has_copy_engine();
     for (int w = 0; w < nw; ++w) {
@@ -5142,7 +5142,7 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                     for (int c = 0; c < sc; ++c) {
                         const auto& eg = lw.exp_gate_up;
                         const auto& ed = lw.exp_down;
-                        const bool use_t128_c = (c_len[(size_t)c] >= 256 && eg.bits != 3 && ed.bits != 3 && k_moe_w4a8_tile128_ != nullptr);
+                        const bool use_t128_c = (c_len[(size_t)c] >= 256 && moe_tile_kernel(eg, true) != nullptr && moe_tile_kernel(ed, true) != nullptr);
                         tile_sz_c[(size_t)c][0] = use_t128_c ? 128 : 64;
                         const int tile_sz = tile_sz_c[(size_t)c][0];
                         tile_base[(size_t)c] = (int)tiles_all.size() / 3;
@@ -5233,8 +5233,8 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                         const auto& eg = lw.exp_gate_up;
                         const auto& ed = lw.exp_down;
                         const bool use_t128_c = (tile_sz_c[(size_t)c][0] == 128);
-                        ze_kernel_handle_t kmg = (eg.bits == 3) ? k_moe_w3a8_tile64_ : (use_t128_c ? k_moe_w4a8_tile128_ : k_moe_w4a8_tile64_);
-                        ze_kernel_handle_t kmd = (ed.bits == 3) ? k_moe_w3a8_tile64_ : (use_t128_c ? k_moe_w4a8_tile128_ : k_moe_w4a8_tile64_);
+                        ze_kernel_handle_t kmg = moe_tile_kernel(eg, use_t128_c);
+                        ze_kernel_handle_t kmd = moe_tile_kernel(ed, use_t128_c);
                         void* perm_w = static_cast<char*>(d_lm_perm_) + ((size_t)c_off[(size_t)c] * top_k + wave_rows0[(size_t)c][(size_t)j]) * sizeof(int);
                         void* tiles_w = static_cast<char*>(d_lm_tiles_) + ((size_t)tile_base[(size_t)c] + wave_tiles0[(size_t)c][(size_t)j]) * 3 * sizeof(int);
                         void* nt_w = static_cast<char*>(d_lm_nt_) + ((size_t)c * 64 + j) * sizeof(int);
