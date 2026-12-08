@@ -81,15 +81,18 @@ class Sampler {
             active_.emplace_back(argmax_finite(logits, V), 1.0f);
             return;
         }
-        bool need_sort = (p.top_k > 0 && p.top_k < (int)active_.size()) || (p.top_p < 1.0f);
-        if (need_sort) {
-            std::sort(active_.begin(), active_.end(),
-                      [](const auto& a, const auto& b) {
-                          return (a.second != b.second) ? (a.second > b.second) : (a.first < b.first);
-                      });
-            if (p.top_k > 0 && p.top_k < (int)active_.size()) {
-                active_.resize((size_t)p.top_k);
-            }
+        // Weight descending, then token id ascending: a strict total order (ids are unique), so a partial sort
+        // keeps exactly the elements, in exactly the order, that a full sort would put first.
+        const auto by_weight = [](const auto& a, const auto& b) {
+            return (a.second != b.second) ? (a.second > b.second) : (a.first < b.first);
+        };
+        if (p.top_k > 0 && p.top_k < (int)active_.size()) {
+            // At T = 1 most of the vocabulary lies within 30 logits of the maximum: sorting all of it cost
+            // ~16 ms per row on a 248K vocabulary, sorting only the top_k survivors costs well under 1 ms.
+            std::partial_sort(active_.begin(), active_.begin() + p.top_k, active_.end(), by_weight);
+            active_.resize((size_t)p.top_k);
+        } else if (p.top_p < 1.0f) {
+            std::sort(active_.begin(), active_.end(), by_weight);
         }
         double sum = 0.0;
         for (const auto& kv : active_) sum += kv.second;
