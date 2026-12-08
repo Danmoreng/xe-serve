@@ -541,9 +541,11 @@ kernel void qwen3_gdn_norm_gate_bf16(
 // 6. FullAttn QKV+Gate split + (1+w) QK-RMSNorm + Partial NeoX RoPE (rotary_dim=64, D=256) + KV Store
 //    qkv_gate_in layout: [M, Hq*512 + Hkv*256 + Hkv*256]
 //      For q head h: q_raw = [h*512 .. h*512+255], gate = [h*512+256 .. h*512+511]
-//    One thread per head: no SLM, no barriers, every row moves as 256-byte sub-group block messages, and all
-//    loads (head, norm weights, gate or V) are issued before the first use.
-//    Grid: (Hq + Hkv, M, 1), Local: (16, 1, 1) [x[j] of lane l = dim j*16 + l]
+//    Prefill launches pack eight independent head subgroups into one 128-thread work-group.  The
+//    Q/K norm weights and inverse frequencies move through SLM once per work-group instead of once
+//    per head, while every data row still moves as 256-byte sub-group block messages.  Legacy
+//    Grid: (Hq + Hkv, M, 1), Local: (16, 1, 1) remains valid; fast Grid:
+//    (ceil((Hq + Hkv)/8), M, 1), Local: (128, 1, 1). [x[j] of lane l = dim j*16 + l]
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen3_qkv_gate_norm_rope_store_bf16(
     global const ushort* restrict qkv_gate_in, // [M, Hq*512 + 2*Hkv*256]
@@ -559,27 +561,53 @@ kernel void qwen3_qkv_gate_norm_rope_store_bf16(
     const int Hkv,
     const float eps
 ) {
-    const int h    = (int)get_group_id(0);
-    const int m    = (int)get_group_id(1);
     const int lane = (int)get_sub_group_local_id();
+    const int lsize = (int)get_local_size(0);
+    const bool packed = (lsize == 128);
+    const int sg = packed ? (int)get_sub_group_id() : 0;
+    const int h = packed ? ((int)get_group_id(0) * 8 + sg) : (int)get_group_id(0);
+    const int m = (int)get_group_id(1);
 
-    const int pos = positions[m];
+    local uint qnw_pack[128], knw_pack[128], ifq_pack[32];
+    local int pos_pack;
     const long row_stride = (long)Hq * 512 + (long)2 * Hkv * 256;
     global const ushort* row = qkv_gate_in + (long)m * row_stride;
 
-    const int is_q = (h < Hq);
-    const int hk   = h - Hq;
-    global const ushort* src  = is_q ? (row + (long)h * 512) : (row + (long)Hq * 512 + (long)hk * 256);
+    const bool valid = (h < Hq + Hkv);
+    const int hs   = valid ? h : 0;
+    const int is_q = (hs < Hq);
+    const int hk   = hs - Hq;
+    global const ushort* src  = is_q ? (row + (long)hs * 512) : (row + (long)Hq * 512 + (long)hk * 256);
     global const ushort* copy = is_q ? (src + 256) : (row + (long)Hq * 512 + (long)(Hkv + hk) * 256);  // gate or V
     global const ushort* nw   = is_q ? q_norm_w : k_norm_w;
+    local const ushort* nwl   = is_q ? (local const ushort*)qnw_pack : (local const ushort*)knw_pack;
 
-    const ushort8 s0 = intel_sub_group_block_read_us8(src);
-    const ushort8 s1 = intel_sub_group_block_read_us8(src + 128);
-    const ushort8 w0 = intel_sub_group_block_read_us8(nw);
-    const ushort8 w1 = intel_sub_group_block_read_us8(nw + 128);
-    const ushort8 c0 = intel_sub_group_block_read_us8(copy);
-    const ushort8 c1 = intel_sub_group_block_read_us8(copy + 128);
-    const uint2 ifq = intel_sub_group_block_read2((global const uint*)inv_freq);   // dims lane, 16 + lane
+    if (packed) {
+        const int lid = (int)get_local_id(0);
+        qnw_pack[lid] = ((global const uint*)q_norm_w)[lid];
+        knw_pack[lid] = ((global const uint*)k_norm_w)[lid];
+        if (lid < 32) ifq_pack[lid] = ((global const uint*)inv_freq)[lid];
+        if (lid == 0) pos_pack = positions[m];
+    }
+
+    // Issue the independent head/gate-or-V row reads before the SLM barrier so their latency
+    // overlaps the weight/position preload.  Invalid tail subgroups skip their row reads but
+    // still reach the work-group barrier before returning.
+    ushort8 s0, s1, c0, c1;
+    if (valid) {
+        s0 = intel_sub_group_block_read_us8(src);
+        s1 = intel_sub_group_block_read_us8(src + 128);
+        c0 = intel_sub_group_block_read_us8(copy);
+        c1 = intel_sub_group_block_read_us8(copy + 128);
+    }
+    if (packed) barrier(CLK_LOCAL_MEM_FENCE);
+    if (!valid) return;
+
+    const int pos = packed ? pos_pack : positions[m];
+    const ushort8 w0 = packed ? intel_sub_group_block_read_us8(nwl)       : intel_sub_group_block_read_us8(nw);
+    const ushort8 w1 = packed ? intel_sub_group_block_read_us8(nwl + 128) : intel_sub_group_block_read_us8(nw + 128);
+    const uint2 ifq = packed ? intel_sub_group_block_read2((local const uint*)ifq_pack)
+                             : intel_sub_group_block_read2((global const uint*)inv_freq);   // dims lane, 16 + lane
 
     float x[16], w[16];
     #pragma unroll

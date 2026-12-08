@@ -16,20 +16,39 @@ inline ushort f32_to_bf16(float f) {
 }
 
 // 1. Broadcast [M, H] BF16 embeddings -> [M, 4*H] BF16 (4 identical HC streams)
+//    Grid: (ceil((H/8)/256), M, 1), Local: (256, 1, 1). One work-item copies one uint4
+//    (8 BF16 lanes) into each stream, so every subgroup moves four aligned 256-byte stores.
 kernel void qwen4_embed_repeat4_bf16(
     global const ushort* restrict emb_in,  // [M, H]
     global ushort*       restrict hc_out,  // [M, 4*H]
     const int H
 ) {
-    int d = (int)get_global_id(0);
-    int m = (int)get_group_id(1);
-    if (d >= H) return;
-    ushort v = emb_in[(long)m * H + d];
-    long base = (long)m * (4 * H) + d;
-    hc_out[base + 0 * H] = v;
-    hc_out[base + 1 * H] = v;
-    hc_out[base + 2 * H] = v;
-    hc_out[base + 3 * H] = v;
+    const int v = (int)get_global_id(0);
+    const int m = (int)get_group_id(1);
+    const int d0 = v << 3;
+    if (d0 >= H) return;
+    const long in_off = (long)m * H + d0;
+    const long out_base = (long)m * (4 * H) + d0;
+    if ((H & 7) == 0) {
+        const uint4 x = ((global const uint4*)(emb_in + in_off))[0];
+        ((global uint4*)(hc_out + out_base + 0 * H))[0] = x;
+        ((global uint4*)(hc_out + out_base + 1 * H))[0] = x;
+        ((global uint4*)(hc_out + out_base + 2 * H))[0] = x;
+        ((global uint4*)(hc_out + out_base + 3 * H))[0] = x;
+        return;
+    }
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int d = d0 + j;
+        if (d < H) {
+            const ushort x = emb_in[(long)m * H + d];
+            const long base = (long)m * (4 * H) + d;
+            hc_out[base + 0 * H] = x;
+            hc_out[base + 1 * H] = x;
+            hc_out[base + 2 * H] = x;
+            hc_out[base + 3 * H] = x;
+        }
+    }
 }
 
 // 2. Fused delayed HC combine (optional) + per-stream grouped GemmaRMSNorm (1+w)
@@ -409,11 +428,13 @@ kernel void qwen4_bf16_linear_xmx_bf16(
 }
 
 // Four BF16s, 8-byte aligned. PLE conv fast path (4 channels per work-item).
-inline float4 q4_ld_f4(global const ushort* p) {
-    uint2 u = ((global const uint2*)p)[0];
+inline float4 q4_u2_f4(uint2 u) {
     return (float4)(
         bf16_to_f32((ushort)u.x), bf16_to_f32((ushort)(u.x >> 16)),
         bf16_to_f32((ushort)u.y), bf16_to_f32((ushort)(u.y >> 16)));
+}
+inline float4 q4_ld_f4(global const ushort* p) {
+    return q4_u2_f4(((global const uint2*)p)[0]);
 }
 inline void q4_st_f4(global ushort* p, float4 v) {
     uint2 u;
@@ -425,7 +446,8 @@ inline float q4_bf_lo(uint u) { return bf16_to_f32((ushort)u); }
 inline float q4_bf_hi(uint u) { return bf16_to_f32((ushort)(u >> 16)); }
 
 // 6. PLE Gate + Grouped Norms (norm_key, norm_query, norm_conv) in ONE kernel
-//    Grid: (4, M, 1), Local: (256, 1, 1)
+//    Fast H=2048 Grid: (1, M, 1), Local: (256, 1, 1) (all 4 streams packed per token);
+//    legacy/generic Grid: (4, M, 1), Local: (256, 1, 1)
 //    When H == 2048 (8 * 256), cache the 8 stride-256 elements per thread in registers
 //    across reductions to avoid DRAM re-reads while keeping the exact FP32 sum order.
 __attribute__((intel_reqd_sub_group_size(16)))
@@ -447,6 +469,8 @@ kernel void qwen4_ple_gate_norm_bf16(
     int sg   = lid >> 4;
     int lane = lid & 15;
     local float sg_k[16], sg_q[16], sg_dot[16];
+    local uint4 slm_k[256], slm_q[256], slm_v[256];
+    local uint4 slm_wk[256], slm_wq[256], slm_wc[256];
 
     long off = (long)m * (4 * H) + (long)s * H;
     global const ushort* kr = key_raw + off;
@@ -459,78 +483,133 @@ kernel void qwen4_ple_gate_norm_bf16(
     global ushort* gvno = gvn_out + off;
 
     if (H == 2048) {
-        float kv[8], qv[8];
-        float ksq = 0.0f, qsq = 0.0f;
-        #pragma unroll
-        for (int p = 0; p < 8; ++p) {
-            int i = lid + p * 256;
-            kv[p] = bf16_to_f32(kr[i]);
-            qv[p] = bf16_to_f32(qr[i]);
-            ksq = fma(kv[p], kv[p], ksq);
-            qsq = fma(qv[p], qv[p], qsq);
-        }
-        ksq = sub_group_reduce_add(ksq);
-        qsq = sub_group_reduce_add(qsq);
-        if (lane == 0) { sg_k[sg] = ksq; sg_q[sg] = qsq; }
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (sg == 0) {
-            float tk = sub_group_reduce_add(sg_k[lane]);
-            float tq = sub_group_reduce_add(sg_q[lane]);
-            if (lane == 0) {
-                sg_k[0] = rsqrt(tk / (float)H + eps);
-                sg_q[0] = rsqrt(tq / (float)H + eps);
+        // Fast prefill layout: one 256-thread work-group owns one 2048-wide stream.  All six
+        // globally shared rows are staged with one aligned uint4 per thread (256 B per subgroup),
+        // while the reduction still reads exactly the same elements in exactly the same per-lane
+        // order as the scalar kernel.  The two output rows reuse the key/query staging storage and
+        // leave DRAM as two contiguous uint4 streams.  A stream-packed launch (x-groups = 1) runs
+        // all four streams in the same work-group and stages val_in only once per token; the old
+        // x-groups = 4 launch remains valid and simply takes one stream per work-group.
+        local ushort* ks = (local ushort*)slm_k;
+        local ushort* qs = (local ushort*)slm_q;
+        local ushort* vs = (local ushort*)slm_v;
+        local ushort* wks = (local ushort*)slm_wk;
+        local ushort* wqs = (local ushort*)slm_wq;
+        local ushort* wcs = (local ushort*)slm_wc;
+
+        const int stream_count = ((int)get_num_groups(0) == 1) ? 4 : 1;
+        const int stream0 = ((int)get_num_groups(0) == 1) ? 0 : s;
+        // The launch still has one y slot per token (the ABI has no M argument).  Large
+        // prefills use only the first ceil(M/4) slots; each covers four consecutive tokens,
+        // so the three stream norm-weight rows are fetched once per four tokens instead of
+        // once per token.  Short launches keep one token per slot to preserve parallelism.
+        const int total_m = (int)get_global_size(1);
+        const int tile = (int)get_group_id(1);
+        const int tile_len = (total_m >= 1024) ? 4 : 1;
+        const int ntiles = (total_m + tile_len - 1) / tile_len;
+        if (tile >= ntiles) return;
+        const int mbeg = tile * tile_len;
+        const int mend = min(mbeg + tile_len, total_m);
+        for (int ss = 0; ss < stream_count; ++ss) {
+            const int si = stream0 + ss;
+            global const ushort* swk = norm_key + (long)si * H;
+            global const ushort* swq = norm_query + (long)si * H;
+            global const ushort* swc = norm_conv + (long)si * H;
+            slm_wk[lid] = ((global const uint4*)swk)[lid];
+            slm_wq[lid] = ((global const uint4*)swq)[lid];
+            slm_wc[lid] = ((global const uint4*)swc)[lid];
+            barrier(CLK_LOCAL_MEM_FENCE);
+            for (int tm = mbeg; tm < mend; ++tm) {
+                const long soff = (long)tm * (4 * H) + (long)si * H;
+                global const ushort* skr = key_raw + soff;
+                global const ushort* sqr = hc_in + soff;
+                global const ushort* svr = val_in + (long)tm * H;
+                global ushort* sgvo  = gv_out + soff;
+                global ushort* sgvno = gvn_out + soff;
+
+                slm_v[lid] = ((global const uint4*)svr)[lid];
+                slm_k[lid] = ((global const uint4*)skr)[lid];
+                slm_q[lid] = ((global const uint4*)sqr)[lid];
+                barrier(CLK_LOCAL_MEM_FENCE);
+
+            float kv[8], qv[8];
+            float ksq = 0.0f, qsq = 0.0f;
+            #pragma unroll
+            for (int p = 0; p < 8; ++p) {
+                const int i = lid + p * 256;
+                kv[p] = bf16_to_f32(ks[i]);
+                qv[p] = bf16_to_f32(qs[i]);
+                ksq = fma(kv[p], kv[p], ksq);
+                qsq = fma(qv[p], qv[p], qsq);
             }
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
-        float inv_k = sg_k[0];
-        float inv_q = sg_q[0];
-
-        float dot_acc = 0.0f;
-        #pragma unroll
-        for (int p = 0; p < 8; ++p) {
-            int i = lid + p * 256;
-            float kn = bf16_to_f32(f32_to_bf16(kv[p] * inv_k * (1.0f + bf16_to_f32(wk[i]))));
-            float qn = bf16_to_f32(f32_to_bf16(qv[p] * inv_q * (1.0f + bf16_to_f32(wq[i]))));
-            dot_acc = fma(kn, qn, dot_acc);
-        }
-        dot_acc = sub_group_reduce_add(dot_acc);
-        if (lane == 0) sg_dot[sg] = dot_acc;
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (sg == 0) {
-            float td = sub_group_reduce_add(sg_dot[lane]);
-            if (lane == 0) {
-                float g = td * rsqrt((float)H);
-                float gs = sqrt(fmax(fabs(g), 1e-6f)) * ((g > 0.0f) ? 1.0f : ((g < 0.0f) ? -1.0f : 0.0f));
-                sg_dot[0] = 1.0f / (1.0f + exp(-gs));
+            ksq = sub_group_reduce_add(ksq);
+            qsq = sub_group_reduce_add(qsq);
+            if (lane == 0) { sg_k[sg] = ksq; sg_q[sg] = qsq; }
+            barrier(CLK_LOCAL_MEM_FENCE);
+            if (sg == 0) {
+                float tk = sub_group_reduce_add(sg_k[lane]);
+                float tq = sub_group_reduce_add(sg_q[lane]);
+                if (lane == 0) {
+                    sg_k[0] = rsqrt(tk / (float)H + eps);
+                    sg_q[0] = rsqrt(tq / (float)H + eps);
+                }
             }
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
-        float gate = sg_dot[0];
+            barrier(CLK_LOCAL_MEM_FENCE);
+            const float inv_k = sg_k[0];
+            const float inv_q = sg_q[0];
 
-        float fv[8];
-        float gv_sq = 0.0f;
-        #pragma unroll
-        for (int p = 0; p < 8; ++p) {
-            int i = lid + p * 256;
-            ushort gvb = f32_to_bf16(gate * bf16_to_f32(vr[i]));
-            gvo[i] = gvb;
-            fv[p] = bf16_to_f32(gvb);
-            gv_sq = fma(fv[p], fv[p], gv_sq);
-        }
-        gv_sq = sub_group_reduce_add(gv_sq);
-        if (lane == 0) sg_k[sg] = gv_sq;
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (sg == 0) {
-            float tg = sub_group_reduce_add(sg_k[lane]);
-            if (lane == 0) sg_k[0] = rsqrt(tg / (float)H + eps);
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
-        float inv_c = sg_k[0];
+            float dot_acc = 0.0f;
+            #pragma unroll
+            for (int p = 0; p < 8; ++p) {
+                const int i = lid + p * 256;
+                const float kn = bf16_to_f32(f32_to_bf16(kv[p] * inv_k * (1.0f + bf16_to_f32(wks[i]))));
+                const float qn = bf16_to_f32(f32_to_bf16(qv[p] * inv_q * (1.0f + bf16_to_f32(wqs[i]))));
+                dot_acc = fma(kn, qn, dot_acc);
+            }
+            dot_acc = sub_group_reduce_add(dot_acc);
+            if (lane == 0) sg_dot[sg] = dot_acc;
+            barrier(CLK_LOCAL_MEM_FENCE);
+            if (sg == 0) {
+                float td = sub_group_reduce_add(sg_dot[lane]);
+                if (lane == 0) {
+                    float g = td * rsqrt((float)H);
+                    float gs = sqrt(fmax(fabs(g), 1e-6f)) * ((g > 0.0f) ? 1.0f : ((g < 0.0f) ? -1.0f : 0.0f));
+                    sg_dot[0] = 1.0f / (1.0f + exp(-gs));
+                }
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+            const float gate = sg_dot[0];
 
-        #pragma unroll
-        for (int p = 0; p < 8; ++p) {
-            int i = lid + p * 256;
-            gvno[i] = f32_to_bf16(fv[p] * inv_c * (1.0f + bf16_to_f32(wc[i])));
+            float fv[8];
+            float gv_sq = 0.0f;
+            #pragma unroll
+            for (int p = 0; p < 8; ++p) {
+                const int i = lid + p * 256;
+                const ushort gvb = f32_to_bf16(gate * bf16_to_f32(vs[i]));
+                ks[i] = gvb;
+                fv[p] = bf16_to_f32(gvb);
+                gv_sq = fma(fv[p], fv[p], gv_sq);
+            }
+            gv_sq = sub_group_reduce_add(gv_sq);
+            if (lane == 0) sg_k[sg] = gv_sq;
+            barrier(CLK_LOCAL_MEM_FENCE);
+            if (sg == 0) {
+                float tg = sub_group_reduce_add(sg_k[lane]);
+                if (lane == 0) sg_k[0] = rsqrt(tg / (float)H + eps);
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+            const float inv_c = sg_k[0];
+
+            #pragma unroll
+            for (int p = 0; p < 8; ++p) {
+                const int i = lid + p * 256;
+                qs[i] = f32_to_bf16(fv[p] * inv_c * (1.0f + bf16_to_f32(wcs[i])));
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+            ((global uint4*)sgvo)[lid]  = slm_k[lid];
+            ((global uint4*)sgvno)[lid] = slm_q[lid];
+            if (tm + 1 < mend || ss + 1 < stream_count) barrier(CLK_LOCAL_MEM_FENCE);
+            }
         }
         return;
     }
@@ -602,9 +681,10 @@ kernel void qwen4_ple_gate_norm_bf16(
 }
 
 // 7. PLE causal dilated conv1d (k=4, dilation=3) + SiLU + add (gv + conv_out) to hc_state.
-//    M >= 2 and C % 4 == 0: grid (ceil((C/4)/256), M), local (256, 1). One work-item
-//    owns 4 channels of one token, so M=4096 is tens of thousands of workgroups.
-//    global y == 1 keeps the original one-channel scan (decode M=1, 512 subgroups).
+//    M >= 2 and C % 4 == 0: grid (ceil((C/4)/256), ceil(M/16)), local (256, 1). One
+//    work-item owns 4 channels of up to 16 consecutive tokens and keeps the causal window
+//    in registers. Legacy grid (ceil((C/4)/256), M) remains bit-exact for direct tests.
+//    The scalar x-grid keeps the original one-channel scan (decode M=1, 512 subgroups).
 kernel void qwen4_ple_dilated_conv_add_bf16(
     global const ushort* restrict gv_in,     // [M, C]
     global const ushort* restrict gvn_in,    // [M, C]
@@ -617,46 +697,69 @@ kernel void qwen4_ple_dilated_conv_add_bf16(
     const int commit_ring,
     const int commit_only
 ) {
-    if ((int)get_global_size(1) > 1) {
+    const int vec_groups = (((C + 3) >> 2) + 255) >> 8;
+    if ((C & 3) == 0 && M >= 2 && !commit_only && (int)get_num_groups(0) == vec_groups) {
+        // Prefill fast path.  Each work-item owns the same four channels for a tile of up to
+        // sixteen consecutive tokens.  The nine causal-history rows and the current row are kept
+        // in a packed-BF16 ten-slot register window, so every gvn row is read from DRAM once per
+        // tile instead of once for each of its four convolution taps.  New launches use y =
+        // ceil(M/16); legacy y = M launches still compute one row per work-group slot.
         const int vec = (int)get_global_id(0);
-        const int m = (int)get_global_id(1);
         const int c = vec << 2;
-        if (c >= C || m >= M) return;
+        if (c >= C) return;
         const int pos0 = positions[0];
         const int write_start = (M > 16) ? (M - 16) : 0;
-        if (commit_only) {
-            if (m >= write_start) {
-                // bf16 -> f32 -> bf16 is the identity, so the ring keeps the original bits.
-                q4_st_f4(conv_ring + (long)((pos0 + m) & 31) * C + c,
-                         q4_ld_f4(gvn_in + (long)m * C + c));
+        const bool row_grid = ((int)get_global_size(1) == M);
+        const int unit = (int)get_group_id(1);
+        const int m0 = row_grid ? unit : (unit << 4);
+        const int m_end = row_grid ? min(m0 + 1, M) : min(m0 + 16, M);
+        if (m0 >= M) return;
+
+        const uint4 wa = ((global const uint4*)(conv_w + (long)c * 4))[0];
+        const uint4 wb = ((global const uint4*)(conv_w + (long)c * 4))[1];
+        const float4 w0 = (float4)(q4_bf_lo(wa.x), q4_bf_lo(wa.z), q4_bf_lo(wb.x), q4_bf_lo(wb.z));
+        const float4 w1 = (float4)(q4_bf_hi(wa.x), q4_bf_hi(wa.z), q4_bf_hi(wb.x), q4_bf_hi(wb.z));
+        const float4 w2 = (float4)(q4_bf_lo(wa.y), q4_bf_lo(wa.w), q4_bf_lo(wb.y), q4_bf_lo(wb.w));
+        const float4 w3 = (float4)(q4_bf_hi(wa.y), q4_bf_hi(wa.w), q4_bf_hi(wb.y), q4_bf_hi(wb.w));
+
+        uint2 win[10];
+        int cur = (m0 - 9) % 10;
+        if (cur < 0) cur += 10;
+        #pragma unroll
+        for (int t = 0; t < 9; ++t) {
+            const int r = m0 - 9 + t;
+            const int p = pos0 + r;
+            uint2 x = (uint2)(0u);
+            if (p >= 0) {
+                x = (r >= 0) ? ((global const uint2*)(gvn_in + (long)r * C + c))[0]
+                             : ((global const uint2*)(conv_ring + (long)(p & 31) * C + c))[0];
             }
-            return;
+            win[cur] = x;
+            cur = (cur == 9) ? 0 : (cur + 1);
         }
-        uint4 wa = ((global const uint4*)(conv_w + (long)c * 4))[0];
-        uint4 wb = ((global const uint4*)(conv_w + (long)c * 4))[1];
-        float4 w0 = (float4)(q4_bf_lo(wa.x), q4_bf_lo(wa.z), q4_bf_lo(wb.x), q4_bf_lo(wb.z));
-        float4 w1 = (float4)(q4_bf_hi(wa.x), q4_bf_hi(wa.z), q4_bf_hi(wb.x), q4_bf_hi(wb.z));
-        float4 w2 = (float4)(q4_bf_lo(wa.y), q4_bf_lo(wa.w), q4_bf_lo(wb.y), q4_bf_lo(wb.w));
-        float4 w3 = (float4)(q4_bf_hi(wa.y), q4_bf_hi(wa.w), q4_bf_hi(wb.y), q4_bf_hi(wb.w));
-        const int pos = pos0 + m;
-        const int t0 = pos - 9, t1 = pos - 6, t2 = pos - 3;
-        float4 x0 = (t0 < 0) ? (float4)(0.0f) : q4_ld_f4((t0 >= pos0) ? gvn_in + (long)(t0 - pos0) * C + c
-                                                                        : conv_ring + (long)(t0 & 31) * C + c);
-        float4 x1 = (t1 < 0) ? (float4)(0.0f) : q4_ld_f4((t1 >= pos0) ? gvn_in + (long)(t1 - pos0) * C + c
-                                                                        : conv_ring + (long)(t1 & 31) * C + c);
-        float4 x2 = (t2 < 0) ? (float4)(0.0f) : q4_ld_f4((t2 >= pos0) ? gvn_in + (long)(t2 - pos0) * C + c
-                                                                        : conv_ring + (long)(t2 & 31) * C + c);
-        float4 x3 = q4_ld_f4(gvn_in + (long)m * C + c);
-        // Same association as the scalar fma(w3, x3, fma(w2, x2, fma(w1, x1, w0 * x0))).
-        float4 acc = w0 * x0;
-        acc = fma(w1, x1, acc);
-        acc = fma(w2, x2, acc);
-        acc = fma(w3, x3, acc);
-        float4 cv = acc / ((float4)(1.0f) + exp(-acc));
-        float4 gv = q4_ld_f4(gv_in + (long)m * C + c);
-        float4 hc = q4_ld_f4(hc_state + (long)m * C + c);
-        q4_st_f4(hc_state + (long)m * C + c, hc + (gv + cv));
-        if (commit_ring && m >= write_start) q4_st_f4(conv_ring + (long)(pos & 31) * C + c, x3);
+
+        for (int m = m0; m < m_end; ++m) {
+            const int pos = pos0 + m;
+            const uint2 x3b = ((global const uint2*)(gvn_in + (long)m * C + c))[0];
+            win[cur] = x3b;
+            const float4 x0 = q4_u2_f4(win[(cur + 1) % 10]);
+            const float4 x1 = q4_u2_f4(win[(cur + 4) % 10]);
+            const float4 x2 = q4_u2_f4(win[(cur + 7) % 10]);
+            const float4 x3 = q4_u2_f4(x3b);
+            // Same association as the scalar fma(w3, x3, fma(w2, x2, fma(w1, x1, w0 * x0))).
+            float4 acc = w0 * x0;
+            acc = fma(w1, x1, acc);
+            acc = fma(w2, x2, acc);
+            acc = fma(w3, x3, acc);
+            const float4 cv = acc / ((float4)(1.0f) + exp(-acc));
+            const float4 gv = q4_ld_f4(gv_in + (long)m * C + c);
+            const float4 hc = q4_ld_f4(hc_state + (long)m * C + c);
+            q4_st_f4(hc_state + (long)m * C + c, hc + (gv + cv));
+            if (commit_ring && m >= write_start) {
+                ((global uint2*)(conv_ring + (long)(pos & 31) * C + c))[0] = x3b;
+            }
+            cur = (cur == 9) ? 0 : (cur + 1);
+        }
         return;
     }
     int c = (int)get_global_id(0);
