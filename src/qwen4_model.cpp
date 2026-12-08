@@ -1654,8 +1654,16 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
     use_int8_hc_  = (std::getenv("XE_BF16_HC")  == nullptr);
     use_w8a16_hc_ = use_int8_hc_ && (std::getenv("XE_LEGACY_W8A8_HC") == nullptr);
     if (use_w8a16_hc_) i8_tiers_needed_ = true;
-    no_hc_sk4_m8_ = (std::getenv("XE_NO_HC_SK4_M8") != nullptr && std::atoi(std::getenv("XE_NO_HC_SK4_M8")) != 0);
-    if (std::getenv("XE_NO_I8_DEC_PF") != nullptr && std::atoi(std::getenv("XE_NO_I8_DEC_PF")) != 0) {
+    // Measured on 1x and 2x B70 (bmg_g31): qwen4_i8_row_decode_pf (higher GRF) and sk4_m8 (SLM barrier)
+    // regressed decode/verify vs nosplit+row_decode and sk4_reduce+dec_fast; keep both opt-in via env flags.
+    no_hc_sk4_m8_ = !(std::getenv("XE_HC_SK4_M8") != nullptr && std::atoi(std::getenv("XE_HC_SK4_M8")) != 0);
+    if (std::getenv("XE_NO_HC_SK4_M8") != nullptr && std::atoi(std::getenv("XE_NO_HC_SK4_M8")) != 0) {
+        no_hc_sk4_m8_ = true;
+    }
+    const bool opt_in_i8_pf = (std::getenv("XE_I8_DEC_PF") != nullptr && std::atoi(std::getenv("XE_I8_DEC_PF")) != 0) ||
+                              (std::getenv("XE_I8_DEC_KS") != nullptr);
+    if (!opt_in_i8_pf ||
+        (std::getenv("XE_NO_I8_DEC_PF") != nullptr && std::atoi(std::getenv("XE_NO_I8_DEC_PF")) != 0)) {
         i8_dec_ks_ = 0;
     } else if (const char* ks = std::getenv("XE_I8_DEC_KS")) {
         i8_dec_ks_ = std::atoi(ks);
