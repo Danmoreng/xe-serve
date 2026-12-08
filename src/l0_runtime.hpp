@@ -1,4 +1,5 @@
 #pragma once
+#include "env_flag.hpp"
 #include "host_profile.hpp"
 #include <level_zero/ze_api.h>
 #include <cstdint>
@@ -13,12 +14,6 @@
 #include <vector>
 
 namespace xe2 {
-
-// Boolean environment switch: unset, "" and "0" are off; any other value is on.
-inline bool env_flag_on(const char* name) {
-    const char* v = std::getenv(name);
-    return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
-}
 
 inline void ze_check(ze_result_t r, const char* what) {
     if (r != ZE_RESULT_SUCCESS) {

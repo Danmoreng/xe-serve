@@ -6,6 +6,7 @@
 #include "gemma4_mtp.hpp"
 #include "gemma4_model.hpp"
 #include "http_server.hpp"
+#include "structured_speculative.hpp"
 #include "thinking_budget.hpp"
 #include "proto_common.hpp"
 #include "update_check.hpp"
@@ -339,7 +340,7 @@ static int run_gemma4_session(xe2::Gemma4Engine& engine,
                               SimpleLivePrefixState* live = nullptr) {
     auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
     const int vocab_size = engine.cfg_.vocab_size;
-    if (io.structured || sp.reports_logprobs()) suffix_k = 0;
+    if (!xe2::structured_spec_allowed(io.structured) || sp.reports_logprobs()) suffix_k = 0;
     const bool do_sample = (sp.needs_cpu_selection() || io.structured != nullptr);
     xe2::Sampler sampler(sp, prompt);
 
@@ -431,6 +432,8 @@ static int run_gemma4_session(xe2::Gemma4Engine& engine,
         xe2::DraftTree tree;
         if (k_limit > 0) tree = drafter.propose(k_limit);
         int k = tree.num_draft;
+        // Structured output keeps the bits of serial decode: every verify row stays in the anchor's split-KV bucket.
+        while (io.structured && k > 0 && xe2::Gemma4Engine::decode_bucket(pos + k) != xe2::Gemma4Engine::decode_bucket(pos)) --k;
         if (k > 0) {
             std::vector<int> v_toks(1 + k), v_pos(1 + k), next_toks(1 + k);
             v_toks[0] = cur_tok;
@@ -439,10 +442,17 @@ static int run_gemma4_session(xe2::Gemma4Engine& engine,
                 v_toks[1 + i] = tree.tokens[1 + i];
                 v_pos[1 + i] = pos + 1 + i;
             }
-            engine.forward_batch(v_toks.data(), v_pos.data(), 1 + k, next_toks.data(), true, nullptr, false);
+            engine.forward_batch(v_toks.data(), v_pos.data(), 1 + k, next_toks.data(), true, nullptr, false,
+                                 /*m_invariant=*/io.structured != nullptr);
             int n_acc = 0;
             int bonus = 0;
-            if (!do_sample) {
+            if (io.structured) {
+                engine.read_all_logits(logits_host.data(), 1 + k);
+                const auto verdict = xe2::verify_structured_draft_tokens(sampler, logits_host.data(), vocab_size,
+                    tree.tokens.data() + 1, k, sp, *io.structured, eos_ids);
+                n_acc = verdict.accepted;
+                bonus = verdict.bonus;
+            } else if (!do_sample) {
                 for (int i = 0; i < k; ++i) {
                     if (next_toks[i] == tree.tokens[1 + i]) ++n_acc;
                     else break;
@@ -568,7 +578,8 @@ static int run_gemma4_session(xe2::Gemma4Engine& engine,
 //   greedy                 : accept the longest prefix equal to the target argmax, then the target argmax (bonus).
 //   DFlash sampled top-k  : exact rejection over the draft and target top-k laws.
 //   sampled, other filters : greedy drafts (point-mass q), exact target sample per position (accept iff equal).
-// Structured output and logprob requests run the serial session.
+//   structured output      : greedy drafts, grammar-masked target selection (structured_speculative.hpp).
+// Logprob requests run the serial session.
 template<class Drafter>
 static int run_gemma4_spec_session(xe2::Gemma4Engine& engine,
                                      Drafter& drafter,
@@ -584,8 +595,8 @@ static int run_gemma4_spec_session(xe2::Gemma4Engine& engine,
     auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
     constexpr bool dflash = std::is_same_v<Drafter, xe2::Gemma4DFlashDrafter>;
     const int vocab_size = engine.cfg_.vocab_size;
-    const bool do_sample = sp.needs_cpu_selection();
-    const bool q_topk = sp.uses_gpu_topk();
+    const bool do_sample = sp.needs_cpu_selection() || io.structured != nullptr;
+    const bool q_topk = sp.uses_gpu_topk() && !io.structured;
     const int q_top_k = q_topk ? sp.top_k : 0;
     xe2::Sampler sampler(sp, prompt);
     std::vector<float> logits_host;
@@ -637,7 +648,7 @@ static int run_gemma4_spec_session(xe2::Gemma4Engine& engine,
             live->tokens.insert(live->tokens.end(), prompt.begin() + pos, prompt.begin() + pos + chunk);
         }
         if (is_last) {
-            first_tok = do_sample ? xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, nullptr, eos_ids)
+            first_tok = do_sample ? xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids)
                                   : prefill_out_toks[chunk - 1];
         }
         pos += chunk;
@@ -687,7 +698,7 @@ static int run_gemma4_spec_session(xe2::Gemma4Engine& engine,
                 engine.read_topk_logits(1, q_top_k, tk_v, tk_i);
                 bonus = sampler.sample_from_topk(tk_v, tk_i, q_top_k, sp);
             } else if (do_sample) {
-                bonus = sampler.sample_one(logits_host.data(), vocab_size, sp);
+                bonus = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
             } else {
                 bonus = next_toks[0];
             }
@@ -711,7 +722,13 @@ static int run_gemma4_spec_session(xe2::Gemma4Engine& engine,
             engine.forward_batch(v_toks.data(), v_pos.data(), 1 + k, next_toks.data(), true, nullptr, false,
                                  /*m_invariant=*/!dflash || !g4df_batch_verify);
             bool rejected = false;
-            if (!do_sample) {
+            if (io.structured) {
+                engine.read_all_logits(logits_host.data(), 1 + k);
+                const auto verdict = xe2::verify_structured_draft_tokens(sampler, logits_host.data(), vocab_size,
+                    drafts.data(), k, sp, *io.structured, eos_ids);
+                n_acc = verdict.accepted;
+                bonus = verdict.bonus;
+            } else if (!do_sample) {
                 while (n_acc < k && next_toks[n_acc] == drafts[n_acc]) ++n_acc;
                 bonus = next_toks[n_acc];
             } else if (q_topk) {
@@ -1017,7 +1034,8 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
                                     const SessionIO& io = {},
                                     SimpleLivePrefixState* live = nullptr,
                                     int mtp_k = 0) {
-    const bool use_mtp = (mtp_k > 0 && engine.cfg_.has_mtp && !io.structured && !sp.reports_logprobs());
+    const bool use_mtp = (mtp_k > 0 && engine.cfg_.has_mtp &&
+                          xe2::structured_spec_allowed(io.structured) && !sp.reports_logprobs());
     int cached_tokens = 0;
     int miss_pos = -1;
     std::string miss_reason;
@@ -1034,10 +1052,10 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
     }
     auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
     const int vocab_size = engine.cfg_.vocab_size;
-    if (io.structured || sp.reports_logprobs()) suffix_k = 0;
+    if (!xe2::structured_spec_allowed(io.structured) || sp.reports_logprobs()) suffix_k = 0;
     if (use_mtp) suffix_k = 0;
     const bool do_sample = (sp.needs_cpu_selection() || io.structured != nullptr);
-    const bool use_gpu_topk = use_mtp && sp.uses_gpu_topk();
+    const bool use_gpu_topk = use_mtp && sp.uses_gpu_topk() && !io.structured;
     xe2::Sampler sampler(sp, prompt);
 
     auto t_pre0 = std::chrono::steady_clock::now();
@@ -1142,7 +1160,7 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
                             engine.read_topk_logits(1, sp.top_k, tk_vals.data(), tk_idxs.data());
                             next_tok = sampler.sample_from_topk(tk_vals.data(), tk_idxs.data(), sp.top_k, sp);
                         } else {
-                            next_tok = sampler.sample_one(logits_host.data(), vocab_size, sp);
+                            next_tok = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
                         }
                     }
                     if (live) live->tokens.push_back(cur_tok);
@@ -1160,7 +1178,7 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
                 std::vector<int> draft_toks(k_want);
                 std::vector<std::vector<int>> q_ids(k_want);
                 std::vector<std::vector<float>> q_probs(k_want);
-                const bool sample_draft = do_sample && !sp.has_penalties();
+                const bool sample_draft = do_sample && !sp.has_penalties() && !io.structured;
                 int d0_greedy = 0;
                 engine.mtp_forward(last_accepted_toks.data(), last_accepted_pos.data(),
                                    (int)last_accepted_toks.size(), /*from_target_h=*/true,
@@ -1210,7 +1228,13 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
 
                 int n_acc = 0;
                 int bonus = 0;
-                if (!do_sample) {
+                if (io.structured) {
+                    engine.read_all_logits(logits_host.data(), M_ver);
+                    const auto verdict = xe2::verify_structured_draft_tokens(sampler, logits_host.data(), vocab_size,
+                        draft_toks.data(), k_want, sp, *io.structured, eos_ids);
+                    n_acc = verdict.accepted;
+                    bonus = verdict.bonus;
+                } else if (!do_sample) {
                     for (int d = 0; d < k_want; ++d) {
                         if (next_toks[d] == draft_toks[d]) ++n_acc;
                         else break;
@@ -1323,7 +1347,13 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
             engine.forward_batch(v_toks.data(), v_pos.data(), 1 + k, next_toks.data(), true, nullptr, true);
             int n_acc = 0;
             int bonus = 0;
-            if (!do_sample) {
+            if (io.structured) {
+                engine.read_all_logits(logits_host.data(), 1 + k);
+                const auto verdict = xe2::verify_structured_draft_tokens(sampler, logits_host.data(), vocab_size,
+                    tree.tokens.data() + 1, k, sp, *io.structured, eos_ids);
+                n_acc = verdict.accepted;
+                bonus = verdict.bonus;
+            } else if (!do_sample) {
                 for (int i = 0; i < k; ++i) {
                     if (next_toks[i] == tree.tokens[1 + i]) ++n_acc;
                     else break;
@@ -1493,8 +1523,9 @@ static int run_qwen3_dflash2_session(xe2::Qwen3HybridEngine& engine,
     }
     auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
     const int vocab_size = engine.cfg_.vocab_size;
-    const bool do_sample = sp.needs_cpu_selection();
-    const bool use_gpu_topk = sp.uses_gpu_topk();
+    const bool do_sample = sp.needs_cpu_selection() || io.structured != nullptr;
+    const bool use_gpu_topk = sp.uses_gpu_topk() && !io.structured;
+    const xe2::SamplingParams draft_sp = xe2::structured_draft_sampling(sp, io.structured);
     const int top_k_df = dflash2.cfg_.selector_top_k;
     xe2::Sampler sampler(sp, prompt);
 
@@ -1538,7 +1569,7 @@ static int run_qwen3_dflash2_session(xe2::Qwen3HybridEngine& engine,
                 engine.read_topk_logits(1, sp.top_k, tk_val.data(), tk_idx.data());
                 first_tok = sampler.sample_from_topk(tk_val.data(), tk_idx.data(), sp.top_k, sp);
             } else {
-                first_tok = sampler.sample_one(logits_host.data(), vocab_size, sp);
+                first_tok = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
             }
         }
         pos += chunk;
@@ -1610,7 +1641,7 @@ static int run_qwen3_dflash2_session(xe2::Qwen3HybridEngine& engine,
                     engine.read_topk_logits(1, sp.top_k, tk_val.data(), tk_idx.data());
                     next_tok = sampler.sample_from_topk(tk_val.data(), tk_idx.data(), sp.top_k, sp);
                 } else {
-                    next_tok = sampler.sample_one(logits_host.data(), vocab_size, sp);
+                    next_tok = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
                 }
             }
             dflash2.ingest_context(pos, 1, false);
@@ -1629,7 +1660,7 @@ static int run_qwen3_dflash2_session(xe2::Qwen3HybridEngine& engine,
 
         const uint64_t rec0 = adaptive ? graph_records(engine) : 0;
         auto td0 = std::chrono::steady_clock::now();
-        dflash2.propose(cur_tok, pos, k_cap, sp, sampler, draft_toks,
+        dflash2.propose(cur_tok, pos, k_cap, draft_sp, sampler, draft_toks,
                         do_sample ? q_ids.data() : nullptr,
                         do_sample ? q_probs.data() : nullptr,
                         adaptive ? conf : nullptr);
@@ -1653,7 +1684,13 @@ static int run_qwen3_dflash2_session(xe2::Qwen3HybridEngine& engine,
 
         int n_acc = 0;
         int bonus = 0;
-        if (!do_sample) {
+        if (io.structured) {
+            engine.read_all_logits(logits_host.data(), m_ver);
+            const auto verdict = xe2::verify_structured_draft_tokens(sampler, logits_host.data(), vocab_size,
+                draft_toks, k, sp, *io.structured, eos_ids);
+            n_acc = verdict.accepted;
+            bonus = verdict.bonus;
+        } else if (!do_sample) {
             for (int i = 0; i < k; ++i) {
                 if (next_toks[i] == draft_toks[i]) ++n_acc;
                 else break;
@@ -2704,7 +2741,8 @@ private:
             if (draft.k_prop > 0) {
                 auto* df = j.dflash;
                 std::array<float, max_draft_k> confidence{};
-                df->propose_finish(draft.k_prop, j.req.sampling, j.sampler, tokens.data() + rows + 1,
+                df->propose_finish(draft.k_prop, xe2::structured_draft_sampling(j.req.sampling, j.req.structured.get()),
+                                   j.sampler, tokens.data() + rows + 1,
                                    draft.ids.data(), draft.probs.data(), df->adaptive_k() ? confidence.data() : nullptr);
                 draft.k = df->adaptive_k() ? j.dflash_policy.choose(confidence.data(), draft.k_prop, df->verify_cost())
                                            : draft.k_prop;
@@ -2743,39 +2781,42 @@ private:
             int bonus = 0;
             try {
                 const xe2::HostScope accept_phase(xe2::HostPhase::Accept);
-                for (; accepted < draft.k; ++accepted) {
-                    const int row = draft.row + accepted;
-                    const int candidate = tokens[row + 1];
-                    const size_t q = (size_t)accepted * draft.selector_k;
-                    bool match = false;
-                    if (!sp.needs_cpu_selection()) {
-                        bonus = next[row];
-                        match = bonus == candidate;
-                    } else if (j.full_vocab) {
-                        match = j.sampler.verify_draft_token_dist(logits + (size_t)row * vocab,
-                            vocab, candidate, draft.ids.data() + q, draft.probs.data() + q, draft.selector_k, sp, bonus);
-                    } else {
-                        match = j.sampler.verify_draft_token_dist_topk(topk_vals.data() + (size_t)row * 64,
-                            topk_ids.data() + (size_t)row * 64, 64, candidate, draft.ids.data() + q,
-                            draft.probs.data() + q, draft.selector_k, sp, bonus);
+                if (j.req.structured) {
+                    const auto verdict = xe2::verify_structured_draft_tokens(j.sampler, logits + (size_t)draft.row * vocab, vocab,
+                        tokens.data() + draft.row + 1, draft.k, sp, *j.req.structured, eos_ids_, &j.thinking_budget);
+                    accepted = verdict.accepted;
+                    bonus = verdict.bonus;
+                } else {
+                    for (; accepted < draft.k; ++accepted) {
+                        const int row = draft.row + accepted;
+                        const int candidate = tokens[row + 1];
+                        const size_t q = (size_t)accepted * draft.selector_k;
+                        bool match = false;
+                        if (!sp.needs_cpu_selection()) {
+                            bonus = next[row];
+                            match = bonus == candidate;
+                        } else if (j.full_vocab) {
+                            match = j.sampler.verify_draft_token_dist(logits + (size_t)row * vocab,
+                                vocab, candidate, draft.ids.data() + q, draft.probs.data() + q, draft.selector_k, sp, bonus);
+                        } else {
+                            match = j.sampler.verify_draft_token_dist_topk(topk_vals.data() + (size_t)row * 64,
+                                topk_ids.data() + (size_t)row * 64, 64, candidate, draft.ids.data() + q,
+                                draft.probs.data() + q, draft.selector_k, sp, bonus);
+                        }
+                        if (!match) break;
                     }
-                    if (!match) break;
-                }
-                if (accepted == draft.k) {
-                    const int row = draft.row + accepted;
-                    if (j.thinking_budget.must_force_close()) {
-                        bonus = j.thinking_budget.forced_close_token();
-                        if (j.req.structured) j.req.structured->accept(bonus);
-                    } else if (j.req.structured) {
-                        bonus = xe2::sample_structured_target(j.sampler, logits + (size_t)row * vocab,
-                                                             vocab, sp, j.req.structured.get(), eos_ids_);
-                    } else if (!sp.needs_cpu_selection()) {
-                        bonus = next[row];
-                    } else if (j.full_vocab) {
-                        bonus = j.sampler.sample_one(logits + (size_t)row * vocab, vocab, sp);
-                    } else {
-                        bonus = j.sampler.sample_from_topk(topk_vals.data() + (size_t)row * 64,
-                                                          topk_ids.data() + (size_t)row * 64, 64, sp);
+                    if (accepted == draft.k) {
+                        const int row = draft.row + accepted;
+                        if (j.thinking_budget.must_force_close()) {
+                            bonus = j.thinking_budget.forced_close_token();
+                        } else if (!sp.needs_cpu_selection()) {
+                            bonus = next[row];
+                        } else if (j.full_vocab) {
+                            bonus = j.sampler.sample_one(logits + (size_t)row * vocab, vocab, sp);
+                        } else {
+                            bonus = j.sampler.sample_from_topk(topk_vals.data() + (size_t)row * 64,
+                                                              topk_ids.data() + (size_t)row * 64, 64, sp);
+                        }
                     }
                 }
             } catch (...) {
@@ -2784,7 +2825,7 @@ private:
                 continue;
             }
 
-            j.thinking_budget.apply_verify(tokens.data() + draft.row + 1, accepted, bonus);
+            if (!j.req.structured) j.thinking_budget.apply_verify(tokens.data() + draft.row + 1, accepted, bonus);
             auto& live = slot_live_[j.slot_id];
             const int n_commit = 1 + accepted;
             engine_.select_slot(j.slot_id);
@@ -2883,13 +2924,13 @@ private:
             const bool do_sample = j.req.sampling.needs_cpu_selection();
             if (j.mtp_ready && j.mtp_primed) {
                 const int remaining = j.req.max_tokens - j.completion_tokens;
-                const int k_want = (j.thinking_budget.must_force_close() || j.req.structured || j.req.sampling.reports_logprobs())
+                const int k_want = (j.thinking_budget.must_force_close() || j.req.sampling.reports_logprobs())
                                    ? 0 : std::min({cap, mtp_k_, max_draft_k, remaining - 1, engine_.max_seq_ - j.cur_pos - 2});
                 engine_.select_slot(j.slot_id);
                 engine_.copy_slot_mtp_h(j.slot_id, (int)j.mtp_last_toks.size());
                 if (k_want > 0) {
                     draft.k = k_want;
-                    draft.sample_draft = do_sample && !j.req.sampling.has_penalties();
+                    draft.sample_draft = do_sample && !j.req.sampling.has_penalties() && !j.req.structured;
                     int d0_g = 0;
                     engine_.mtp_forward(j.mtp_last_toks.data(), j.mtp_last_pos.data(),
                                         (int)j.mtp_last_toks.size(), true, &d0_g, true, draft.sample_draft);
@@ -2954,47 +2995,50 @@ private:
             int bonus = 0;
             try {
                 const xe2::HostScope accept_phase(xe2::HostPhase::Accept);
-                for (; accepted < draft.k; ++accepted) {
-                    const int row = draft.row + accepted;
-                    const int candidate = tokens[row + 1];
-                    bool match = false;
-                    if (!do_sample) {
-                        bonus = next[row];
-                        match = (bonus == candidate);
-                    } else if (!draft.sample_draft) {
-                        int target = j.full_vocab
-                            ? j.sampler.sample_one(logits + (size_t)row * vocab, vocab, sp)
-                            : j.sampler.sample_from_topk(topk_vals.data() + (size_t)row * 64,
-                                                         topk_ids.data() + (size_t)row * 64, 64, sp);
-                        bonus = target;
-                        match = (target == candidate);
-                    } else if (j.full_vocab) {
-                        int target = j.sampler.sample_one(logits + (size_t)row * vocab, vocab, sp);
-                        bonus = target;
-                        match = (target == candidate);
-                    } else {
-                        match = j.sampler.verify_draft_token_dist_topk(
-                            topk_vals.data() + (size_t)row * 64, topk_ids.data() + (size_t)row * 64, 64,
-                            candidate, draft.q_ids[accepted].data(), draft.q_probs[accepted].data(),
-                            (int)draft.q_ids[accepted].size(), sp, bonus);
+                if (j.req.structured) {
+                    const auto verdict = xe2::verify_structured_draft_tokens(j.sampler, logits + (size_t)draft.row * vocab, vocab,
+                        tokens.data() + draft.row + 1, draft.k, sp, *j.req.structured, eos_ids_, &j.thinking_budget);
+                    accepted = verdict.accepted;
+                    bonus = verdict.bonus;
+                } else {
+                    for (; accepted < draft.k; ++accepted) {
+                        const int row = draft.row + accepted;
+                        const int candidate = tokens[row + 1];
+                        bool match = false;
+                        if (!do_sample) {
+                            bonus = next[row];
+                            match = (bonus == candidate);
+                        } else if (!draft.sample_draft) {
+                            int target = j.full_vocab
+                                ? j.sampler.sample_one(logits + (size_t)row * vocab, vocab, sp)
+                                : j.sampler.sample_from_topk(topk_vals.data() + (size_t)row * 64,
+                                                             topk_ids.data() + (size_t)row * 64, 64, sp);
+                            bonus = target;
+                            match = (target == candidate);
+                        } else if (j.full_vocab) {
+                            int target = j.sampler.sample_one(logits + (size_t)row * vocab, vocab, sp);
+                            bonus = target;
+                            match = (target == candidate);
+                        } else {
+                            match = j.sampler.verify_draft_token_dist_topk(
+                                topk_vals.data() + (size_t)row * 64, topk_ids.data() + (size_t)row * 64, 64,
+                                candidate, draft.q_ids[accepted].data(), draft.q_probs[accepted].data(),
+                                (int)draft.q_ids[accepted].size(), sp, bonus);
+                        }
+                        if (!match) break;
                     }
-                    if (!match) break;
-                }
-                if (accepted == draft.k) {
-                    const int row = draft.row + accepted;
-                    if (j.thinking_budget.must_force_close()) {
-                        bonus = j.thinking_budget.forced_close_token();
-                        if (j.req.structured) j.req.structured->accept(bonus);
-                    } else if (j.req.structured) {
-                        bonus = xe2::sample_structured_target(j.sampler, logits + (size_t)row * vocab,
-                                                             vocab, sp, j.req.structured.get(), eos_ids_);
-                    } else if (!do_sample) {
-                        bonus = next[row];
-                    } else if (j.full_vocab) {
-                        bonus = j.sampler.sample_one(logits + (size_t)row * vocab, vocab, sp);
-                    } else {
-                        bonus = j.sampler.sample_from_topk(topk_vals.data() + (size_t)row * 64,
-                                                          topk_ids.data() + (size_t)row * 64, 64, sp);
+                    if (accepted == draft.k) {
+                        const int row = draft.row + accepted;
+                        if (j.thinking_budget.must_force_close()) {
+                            bonus = j.thinking_budget.forced_close_token();
+                        } else if (!do_sample) {
+                            bonus = next[row];
+                        } else if (j.full_vocab) {
+                            bonus = j.sampler.sample_one(logits + (size_t)row * vocab, vocab, sp);
+                        } else {
+                            bonus = j.sampler.sample_from_topk(topk_vals.data() + (size_t)row * 64,
+                                                              topk_ids.data() + (size_t)row * 64, 64, sp);
+                        }
                     }
                 }
             } catch (...) {
@@ -3003,7 +3047,7 @@ private:
                 continue;
             }
 
-            j.thinking_budget.apply_verify(tokens.data() + draft.row + 1, accepted, bonus);
+            if (!j.req.structured) j.thinking_budget.apply_verify(tokens.data() + draft.row + 1, accepted, bonus);
             auto& live = slot_live_[j.slot_id];
             const int n_commit = 1 + accepted;
             engine_.select_slot(j.slot_id);
@@ -3135,11 +3179,14 @@ private:
                     }
                     auto job = pending_[pick_idx];
                     pending_.erase(pending_.begin() + (ptrdiff_t)pick_idx);
-                    const bool want_mtp = (!drafters_[0] && !job->req.structured && !job->req.sampling.reports_logprobs() &&
+                    const bool spec_ok = xe2::structured_spec_allowed(job->req.structured.get());
+                    const bool want_mtp = (!drafters_[0] && spec_ok && !job->req.sampling.reports_logprobs() &&
                                            mtp_k_ > 0 && engine_.cfg_.has_mtp);
                     const auto& sampling = job->req.sampling;
-                    const bool want_dflash = drafters_[0] && !job->req.structured && !sampling.reports_logprobs() &&
-                        (!sampling.needs_cpu_selection() || sampling.has_penalties() || sampling.uses_gpu_topk());
+                    // Structured requests verify on full-vocab rows against greedy drafts, so any top_k is exact.
+                    const bool want_dflash = drafters_[0] && spec_ok && !sampling.reports_logprobs() &&
+                        (job->req.structured || !sampling.needs_cpu_selection() || sampling.has_penalties() ||
+                         sampling.uses_gpu_topk());
                     const bool pc_on = prefix_cache_ && prefix_cache_->enabled();
                     try {
                         job->vision = Qwen4PromptVision(vision_encoder_, job->req.prompt_ids, job->req.images);
@@ -3455,7 +3502,12 @@ private:
                 if (!j->mtp_primed || k_want <= 0) {
                     int next_tok = 0;
                     engine_.forward_batch(&j->cur_tok, &j->cur_pos, 1, &next_tok, true, nullptr, false);
-                    if (do_sample) {
+                    if (j->req.structured) {
+                        ensure_full_rows(1);
+                        engine_.read_all_logits(full_logits.data(), 1);
+                        next_tok = xe2::verify_structured_draft_tokens(j->sampler, full_logits.data(), vocab_size, nullptr, 0,
+                            j->req.sampling, *j->req.structured, eos_ids_, &j->thinking_budget).bonus;
+                    } else if (do_sample) {
                         if (j->full_vocab) {
                             ensure_full_rows(1);
                             engine_.read_all_logits(full_logits.data(), 1);
@@ -3485,7 +3537,7 @@ private:
                 std::vector<int> draft_toks(k_want);
                 std::vector<std::vector<int>> q_ids(k_want);
                 std::vector<std::vector<float>> q_probs(k_want);
-                const bool sample_draft = do_sample && !j->req.sampling.has_penalties();
+                const bool sample_draft = do_sample && !j->req.sampling.has_penalties() && !j->req.structured;
                 int d0_g = 0;
                 engine_.mtp_forward(j->mtp_last_toks.data(), j->mtp_last_pos.data(),
                                     (int)j->mtp_last_toks.size(), true, &d0_g, true, sample_draft);
@@ -3522,7 +3574,14 @@ private:
                 engine_.forward_batch(v_toks.data(), v_pos.data(), M_ver, v_next.data(), true, nullptr, true);
                 std::optional<xe2::HostScope> accept_phase(std::in_place, xe2::HostPhase::Accept);
                 int n_acc = 0, bonus = 0;
-                if (!do_sample) {
+                if (j->req.structured) {
+                    ensure_full_rows(M_ver);
+                    engine_.read_all_logits(full_logits.data(), M_ver);
+                    const auto verdict = xe2::verify_structured_draft_tokens(j->sampler, full_logits.data(), vocab_size,
+                        draft_toks.data(), k_want, j->req.sampling, *j->req.structured, eos_ids_, &j->thinking_budget);
+                    n_acc = verdict.accepted;
+                    bonus = verdict.bonus;
+                } else if (!do_sample) {
                     for (int d = 0; d < k_want; ++d) { if (v_next[d] == draft_toks[d]) ++n_acc; else break; }
                     bonus = v_next[n_acc];
                 } else if (j->full_vocab) {
@@ -3561,7 +3620,7 @@ private:
                                                             topk_idxs.data() + (size_t)k_want * 64, 64, j->req.sampling);
                     }
                 }
-                j->thinking_budget.apply_verify(draft_toks.data(), n_acc, bonus);
+                if (!j->req.structured) j->thinking_budget.apply_verify(draft_toks.data(), n_acc, bonus);
                 accept_phase.reset();
                 engine_.commit_verify(v_toks.data(), j->cur_pos, 1 + n_acc, /*defer=*/true);
                 j->spec_drafted += k_want;
@@ -3704,7 +3763,7 @@ static int run_qwen4_session(EngineT& engine,
                              xe2::Q4LiveSlotState* live_state = nullptr,
                              Qwen4PromptVision* vision = nullptr,
                              int system_prefix_tokens = 0) {
-    if (io.structured || sp.reports_logprobs()) mtp_k = 0;
+    if (!xe2::structured_spec_allowed(io.structured) || sp.reports_logprobs()) mtp_k = 0;
     const bool use_mtp_early = (mtp_k > 0 && engine.cfg_.has_mtp);
     const std::span<const xe2::Qwen4ImageKey> image_keys = vision ? std::span<const xe2::Qwen4ImageKey>(vision->keys)
                                                                  : std::span<const xe2::Qwen4ImageKey>{};
@@ -3980,7 +4039,7 @@ static int run_qwen4_session(EngineT& engine,
             }
 
             // Produce draft_toks[0] from target's d_h_pre_mixer_[0..n_feed-1] + last_accepted_toks
-            const bool sample_draft = do_sample && !sp.has_penalties();
+            const bool sample_draft = do_sample && !sp.has_penalties() && !io.structured;
             int d0_greedy = 0;
             engine.mtp_forward(last_accepted_toks.data(), last_accepted_pos.data(),
                                (int)last_accepted_toks.size(), /*from_target_h=*/true,
@@ -4033,7 +4092,13 @@ static int run_qwen4_session(EngineT& engine,
             std::optional<xe2::HostScope> accept_phase(std::in_place, xe2::HostPhase::Accept);
             int n_acc = 0;
             int bonus = 0;
-            if (!do_sample) {
+            if (io.structured) {
+                engine.read_all_logits(logits_host.data(), M_ver);
+                const auto verdict = xe2::verify_structured_draft_tokens(sampler, logits_host.data(), vocab_size,
+                    draft_toks.data(), k_want, sp, *io.structured, eos_ids, io.thinking_budget);
+                n_acc = verdict.accepted;
+                bonus = verdict.bonus;
+            } else if (!do_sample) {
                 for (int d = 0; d < k_want; ++d) {
                     if (next_toks[d] == draft_toks[d]) ++n_acc;
                     else break;
@@ -4085,7 +4150,7 @@ static int run_qwen4_session(EngineT& engine,
 
             // Commit the (1 + n_acc) accepted input tokens to PLE conv ring, GDN S_state & token_history_!
             auto tc0 = std::chrono::steady_clock::now();
-            if (io.thinking_budget) io.thinking_budget->apply_verify(draft_toks.data(), n_acc, bonus);
+            if (io.thinking_budget && !io.structured) io.thinking_budget->apply_verify(draft_toks.data(), n_acc, bonus);
             engine.commit_verify(v_toks.data(), pos, 1 + n_acc, /*defer=*/true);
             if (live_state && live_state->valid) {
                 for (int cc = 0; cc < 1 + n_acc; ++cc) live_state->tokens.push_back(v_toks[cc]);
@@ -4231,9 +4296,10 @@ static int run_qwen4_dflash2_session(EngineT& engine,
                                      int system_prefix_tokens = 0) {
     const std::span<const xe2::Qwen4ImageKey> image_keys = vision ? std::span<const xe2::Qwen4ImageKey>(vision->keys)
                                                                  : std::span<const xe2::Qwen4ImageKey>{};
-    const bool do_sample = sp.needs_cpu_selection();
-    const bool use_gpu_topk = sp.uses_gpu_topk();
-    if (sp.temperature > 0.0f && !sp.has_penalties() && (sp.top_k < 1 || sp.top_k > 64)) {
+    const bool do_sample = sp.needs_cpu_selection() || io.structured != nullptr;
+    const bool use_gpu_topk = sp.uses_gpu_topk() && !io.structured;
+    const xe2::SamplingParams draft_sp = xe2::structured_draft_sampling(sp, io.structured);
+    if (!io.structured && sp.temperature > 0.0f && !sp.has_penalties() && (sp.top_k < 1 || sp.top_k > 64)) {
         throw std::runtime_error("DFlash-2 sampled decoding needs top_k in 1..64 (got " + std::to_string(sp.top_k) +
                                  "): drafts are verified against the exact GPU top-64 list. Use greedy or set top_k");
     }
@@ -4380,7 +4446,10 @@ static int run_qwen4_dflash2_session(EngineT& engine,
                 std::ofstream ofs(dump_logits_path, std::ios::binary);
                 ofs.write(reinterpret_cast<const char*>(logits_host.data()), (size_t)vocab_size * sizeof(float));
             }
-            if (!do_sample) {
+            if (io.structured) {
+                first_tok = xe2::verify_structured_draft_tokens(sampler, logits_host.data(), vocab_size, nullptr, 0,
+                    sp, *io.structured, eos_ids, io.thinking_budget).bonus;
+            } else if (!do_sample) {
                 first_tok = out_tok;
             } else if (use_gpu_topk) {
                 engine.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
@@ -4416,7 +4485,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
     xe2::host_profile_report("prefill");
     double prefill_ms = std::chrono::duration<double, std::milli>(t_pre1 - t_pre0).count();
 
-    if (io.thinking_budget) first_tok = io.thinking_budget->apply_step(first_tok);
+    if (io.thinking_budget && !io.structured) first_tok = io.thinking_budget->apply_step(first_tok);
     std::vector<int> gen;
     gen.reserve(max_tokens);
     gen.push_back(first_tok);
@@ -4496,14 +4565,18 @@ static int run_qwen4_dflash2_session(EngineT& engine,
             int next_tok = 0;
             engine.forward_batch(&cur_tok, &pos, 1, &next_tok, true, nullptr, /*is_verify=*/false,
                                  /*compute_topk=*/use_gpu_topk);
-            if (use_gpu_topk) {
+            if (io.structured) {
+                engine.read_all_logits(logits_host.data(), 1);
+                next_tok = xe2::verify_structured_draft_tokens(sampler, logits_host.data(), vocab_size, nullptr, 0,
+                    sp, *io.structured, eos_ids, io.thinking_budget).bonus;
+            } else if (use_gpu_topk) {
                 engine.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
                 next_tok = sampler.sample_from_topk(topk_vals.data(), topk_idxs.data(), 64, sp);
             } else if (do_sample) {
                 engine.read_all_logits(logits_host.data(), 1);
                 next_tok = sampler.sample_one(logits_host.data(), vocab_size, sp);
             }
-            if (io.thinking_budget) next_tok = io.thinking_budget->apply_step(next_tok);
+            if (io.thinking_budget && !io.structured) next_tok = io.thinking_budget->apply_step(next_tok);
             df.ingest_context(pos, 1, 0);
             if (use_suffix) suffix.ingest(&next_tok, 1);
             if (live_state && live_state->valid) live_state->tokens.push_back(cur_tok);
@@ -4536,12 +4609,12 @@ static int run_qwen4_dflash2_session(EngineT& engine,
             const bool need_conf = adaptive || use_chain || use_suffix;
             if (prefetched_propose) {
                 if (!prefetched_eager) df.sync_propose();
-                df.propose_finish(prefetched_k, sp, sampler, draft_toks.data(), q_ids.data(), q_probs.data(),
+                df.propose_finish(prefetched_k, draft_sp, sampler, draft_toks.data(), q_ids.data(), q_probs.data(),
                                   need_conf ? conf.data() : nullptr);
                 prefetched_propose = false;
             } else {
                 // Always the k_df_cap-draft graph; adaptive K then verifies a prefix of the drafts.
-                df.propose(cur_tok, pos, k_df_cap, sp, sampler, draft_toks.data(), q_ids.data(), q_probs.data(),
+                df.propose(cur_tok, pos, k_df_cap, draft_sp, sampler, draft_toks.data(), q_ids.data(), q_probs.data(),
                            need_conf ? conf.data() : nullptr);
             }
             const int k1 = adaptive ? policy.choose(conf.data(), k_df_cap, cost) : k_df_cap;
@@ -4580,7 +4653,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
                     : (adaptive ? policy.should_chain_block2(conf.data(), k1, k2_cap, d2_est, cost) : k2_cap);
                 if (k2_want > 0) {
                     auto tb2_0 = std::chrono::steady_clock::now();
-                    df.propose_chained(pos, k1, draft_toks[(size_t)(k1 - 1)], k2_cap, sp, sampler,
+                    df.propose_chained(pos, k1, draft_toks[(size_t)(k1 - 1)], k2_cap, draft_sp, sampler,
                                        draft_toks.data() + k1,
                                        q_ids.data() + (size_t)k1 * sel_k,
                                        q_probs.data() + (size_t)k1 * sel_k,
@@ -4632,7 +4705,13 @@ static int run_qwen4_dflash2_session(EngineT& engine,
         std::optional<xe2::HostScope> accept_phase(std::in_place, xe2::HostPhase::Accept);
         int n_acc = 0;
         int bonus = 0;
-        if (!do_sample) {
+        if (io.structured) {
+            engine.read_all_logits(logits_host.data(), m_ver);
+            const auto verdict = xe2::verify_structured_draft_tokens(sampler, logits_host.data(), vocab_size,
+                draft_toks.data(), k, sp, *io.structured, eos_ids, io.thinking_budget);
+            n_acc = verdict.accepted;
+            bonus = verdict.bonus;
+        } else if (!do_sample) {
             while (n_acc < k && next_toks[n_acc] == draft_toks[n_acc]) ++n_acc;
             bonus = next_toks[n_acc];
         } else {
@@ -4675,7 +4754,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
         auto tv1 = std::chrono::steady_clock::now();
         verify_ms += std::chrono::duration<double, std::milli>(tv1 - td1).count();
 
-        if (io.thinking_budget) io.thinking_budget->apply_verify(draft_toks.data(), n_acc, bonus);
+        if (io.thinking_budget && !io.structured) io.thinking_budget->apply_verify(draft_toks.data(), n_acc, bonus);
         engine.commit_verify(v_toks.data(), pos, 1 + n_acc, defer);
         df.ingest_context(pos, 1 + n_acc, 0, defer); // taps of the committed verify rows 0..n_acc (recorded for 1..16!)
 
@@ -4823,14 +4902,14 @@ static int run_qwen4_any(EngineT& engine, xe2::Qwen4DFlash2Drafter* dflash, int 
                          int system_prefix_tokens = 0) {
     // CLI fails closed in run_main if --dflash has sampled top_k outside 1..64.
     // For HTTP requests (io.quiet) where OpenAI clients omit top_k (top_k == 0), fall back cleanly to non-spec decode.
-    const bool http_unsupp_topk = io.quiet && sp.temperature > 0.0f && !sp.has_penalties() && (sp.top_k < 1 || sp.top_k > 64);
+    const bool http_unsupp_topk = io.quiet && !io.structured && sp.temperature > 0.0f && !sp.has_penalties() && (sp.top_k < 1 || sp.top_k > 64);
     if (dflash && http_unsupp_topk) {
         static std::atomic<bool> logged_topk_fb{false};
         if (!logged_topk_fb.exchange(true)) {
             std::fprintf(stderr, "[dflash] note: sampled HTTP request has top_k=%d (DFlash sampling supports 1..64); falling back to serial decode for this request\n", sp.top_k);
         }
     }
-    if (dflash && !http_unsupp_topk && !io.structured && !sp.reports_logprobs()) {
+    if (dflash && !http_unsupp_topk && xe2::structured_spec_allowed(io.structured) && !sp.reports_logprobs()) {
         return run_qwen4_dflash2_session(engine, *dflash, prompt, prefill_chunk, max_tokens, dflash_k, suffix_k,
                                          stop_on_eos, eos_ids, sp, dump_logits_path, io, prefix_cache, live_state,
                                          vision, system_prefix_tokens);
@@ -6031,7 +6110,7 @@ static int run_main(int argc, char** original_argv) {
                 return serve_or_repl(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
                     GenerateStats st;
                     SessionIO io = make_server_io(req, std::move(cb), st);
-                    if (io.structured || req.sampling.reports_logprobs())
+                    if (!xe2::structured_spec_allowed(io.structured) || req.sampling.reports_logprobs())
                         run_qwen3_hybrid_session(engine, req.prompt_ids, chunk, req.max_tokens,
                             0, req.stop_on_eos, eos_ids, req.sampling, "", io, live_ptr, 0);
                     else
@@ -6453,10 +6532,10 @@ static int run_main(int argc, char** original_argv) {
     if (!dflash_dir.empty()) g4_dflash = std::make_unique<xe2::Gemma4DFlashDrafter>(engine, kernel_dir, dflash_dir);
     std::unique_ptr<xe2::Gemma4MtpDrafter> g4_mtp;
     if (mtp_k > 0) g4_mtp = std::make_unique<xe2::Gemma4MtpDrafter>(engine, mtp_model_dir);
-    // Structured output, logprobs and --dump-logits use the serial path.
+    // Logprobs, --dump-logits and structured output under XE_NO_STRUCTURED_SPEC=1 use the serial path.
     auto run_gemma4_any = [&](const std::vector<int>& p, int max_tok, bool stop_eos, const xe2::SamplingParams& s,
                               const std::string& dump_path, const SessionIO& io, SimpleLivePrefixState* live = nullptr) {
-        if (!io.structured && !s.reports_logprobs() && dump_path.empty()) {
+        if (xe2::structured_spec_allowed(io.structured) && !s.reports_logprobs() && dump_path.empty()) {
             if (g4_dflash) return run_gemma4_spec_session(engine, *g4_dflash, p, chunk, max_tok, dflash_k, stop_eos, eos_ids, s, io, live);
             if (g4_mtp) return run_gemma4_spec_session(engine, *g4_mtp, p, chunk, max_tok, mtp_k, stop_eos, eos_ids, s, io, live);
         }

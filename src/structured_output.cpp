@@ -621,6 +621,21 @@ StructuredOutput::StructuredOutput(const StructuredConstraintSpec& spec, const T
     : state_(std::make_unique<State>(spec.grammar, tokenizer, std::move(vocab), thinking, thinking_end, thinking_start)) {}
 StructuredOutput::~StructuredOutput() = default;
 
+// The DFA and mask caches only grow or are recomputed, so they stay valid across a restore.
+StructuredOutput::Checkpoint StructuredOutput::save_state() const {
+    const auto& s = *state_;
+    return {s.thinking, s.thinking_start, s.current, s.pending, s.text};
+}
+
+void StructuredOutput::restore_state(const Checkpoint& checkpoint) {
+    auto& s = *state_;
+    s.thinking = checkpoint.thinking;
+    s.thinking_start = checkpoint.thinking_start;
+    s.current = checkpoint.current;
+    s.pending = checkpoint.pending;
+    s.text = checkpoint.text;
+}
+
 bool StructuredOutput::complete() const {
     const auto& s = *state_;
     return !s.thinking && s.accepting(s.current) && s.grammar.documents_match(s.text);

@@ -58,4 +58,11 @@ jobs:
             tests/test_logit_bias_cpu.cpp src/tokenizer.cpp src/qwen4_vision.cpp src/structured_output.cpp \
             -Wl,--gc-sections -lpthread -o /tmp/t_lb
           /tmp/t_lb
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Isrc tests/test_structured_output.cpp src/tokenizer.cpp \
+            src/structured_output.cpp -o /tmp/t_so
+          /tmp/t_so
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Isrc tests/test_structured_speculative_cpu.cpp src/tokenizer.cpp \
+            src/structured_output.cpp -o /tmp/t_ss
+          /tmp/t_ss
+          rm -f /tmp/t_so /tmp/t_ss
           rm -f /tmp/t_i8 /tmp/t_rs /tmp/t_tb /tmp/t_tcr /tmp/t_ng /tmp/t_sps /tmp/t_ple /tmp/t_hp /tmp/t_vr /tmp/t_mf /tmp/t_qs /tmp/t_lb

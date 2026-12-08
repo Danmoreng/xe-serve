@@ -31,6 +31,17 @@ public:
                      std::string_view thinking_end = "</think>", int thinking_start = -1);
     ~StructuredOutput();
 
+    // The grammar position. Valid only for the object that saved it.
+    struct Checkpoint {
+        bool thinking = false;
+        int thinking_start = -1;
+        int current = 0;
+        std::string pending;
+        std::string text;
+    };
+    Checkpoint save_state() const;
+    void restore_state(const Checkpoint& checkpoint);
+
     void mask(float* logits, int size, const std::set<int>& eos);
     void accept(int token);
     bool prefix_is_valid(std::string_view text);

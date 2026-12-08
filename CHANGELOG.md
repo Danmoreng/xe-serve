@@ -8,6 +8,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+- **`response_format` (`json_object` / `json_schema`) requests now use speculative decoding** instead of falling back to
+  serial decode: `--dflash`, `--mtp-k` and `--suffix-draft` on Qwen4 (single-slot and batched), Qwen3.5/3.8 hybrid
+  (also `--dflash2`) and Gemma-4. Every verify row is masked with the grammar state of the tokens before it, drafts
+  run greedy, and a draft is accepted only when it equals the target's selection. Sampled structured requests under
+  Qwen4 DFlash-2 no longer need `top_k` in `1..64`. CPU parity with serial structured selection is covered by
+  `tests/test_structured_speculative_cpu.cpp`; GPU token parity and speed are not yet measured. Logprob requests,
+  Llama and Inkling-2 structured requests still decode serially.
+- `XE_NO_STRUCTURED_SPEC=1` restores serial decode for structured requests (A/B check).
+
 ---
 
 ## [0.11.0] - 2026-12-08
