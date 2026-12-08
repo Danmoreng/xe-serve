@@ -148,10 +148,13 @@ def _parse_merges(raw) -> list[tuple[str, str]]:
     return merges
 
 
-def _special_ids(vocab: dict[str, int], added, extra_strings: list[str]) -> set[int]:
+def _merge_added_tokens(vocab: dict, added) -> tuple[dict, set[int]]:
+    if not isinstance(vocab, dict) or not vocab:
+        raise VocabMapError("tokenizer model.vocab is empty")
+    merged = dict(vocab)
     specials: set[int] = set()
     if added is None:
-        added = []
+        return merged, specials
     if not isinstance(added, list):
         raise VocabMapError("added_tokens must be a list")
     for i, item in enumerate(added):
@@ -161,10 +164,20 @@ def _special_ids(vocab: dict[str, int], added, extra_strings: list[str]) -> set[
         if not isinstance(content, str) or content == "":
             raise VocabMapError(f"added_tokens[{i}] needs a content string")
         tid = _as_id(item.get("id"), f"added_tokens[{i}].id")
-        if vocab.get(content) != tid:
-            raise VocabMapError(f"added token {content!r} id {tid} is not in model.vocab")
+        if content in merged:
+            if merged[content] != tid:
+                raise VocabMapError(
+                    f"added token {content!r} id {tid} conflicts with model.vocab id {merged[content]}"
+                )
+        else:
+            merged[content] = tid
         if item.get("special") is True or _SPECIAL_RE.fullmatch(content) or content in _CHAT_TOKENS:
             specials.add(tid)
+    return merged, specials
+
+
+def _special_ids(vocab: dict[str, int], added_specials: set[int], extra_strings: list[str]) -> set[int]:
+    specials: set[int] = set(added_specials)
     for token, tid in vocab.items():
         if _SPECIAL_RE.fullmatch(token) or token in _CHAT_TOKENS:
             specials.add(tid)
@@ -215,9 +228,10 @@ def load_tokenizer(path: Path) -> tuple[list[str], dict[str, int], list[tuple[st
         raise VocabMapError("tokenizer.json needs model")
     if model.get("type") != "BPE":
         raise VocabMapError(f"tokenizer model.type must be BPE (got {model.get('type')!r})")
-    id_to_token, vocab = _dense_vocab(model.get("vocab"))
+    merged_vocab, added_specials = _merge_added_tokens(model.get("vocab"), data.get("added_tokens"))
+    id_to_token, vocab = _dense_vocab(merged_vocab)
     merges = _parse_merges(model.get("merges"))
-    specials = _special_ids(vocab, data.get("added_tokens"), _config_strings(path))
+    specials = _special_ids(vocab, added_specials, _config_strings(path))
     return id_to_token, vocab, merges, specials
 
 
