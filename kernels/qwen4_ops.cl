@@ -6407,18 +6407,22 @@ kernel void qwen4_attn_gate_mul_had128_bf16(
     const int lane = (int)get_sub_group_local_id();
     const int base = blk << 7;
     const long row = (long)m * N + base;
+    const ushort8 av = intel_sub_group_block_read_us8(attn_out + row);
+    const ushort8 gv = intel_sub_group_block_read_us8(gate + row);
+    const char8 sg8 = as_char8(intel_sub_group_block_read_uc8((global const uchar*)signs + base));
     float v[8];
     #pragma unroll
     for (int j = 0; j < 8; ++j) {
-        const int k = j * 16 + lane;
-        float a = bf16_to_f32(attn_out[row + k]);
-        float g = bf16_to_f32(gate[row + k]);
+        float a = bf16_to_f32(av[j]);
+        float g = bf16_to_f32(gv[j]);
         float s = 1.0f / (1.0f + exp(-g));
-        v[j] = bf16_to_f32(f32_to_bf16(a * s)) * (float)signs[base + k];
+        v[j] = bf16_to_f32(f32_to_bf16(a * s)) * (float)sg8[j];
     }
     q4o_fwht128_sg16(v, lane);
+    ushort8 out;
     #pragma unroll
-    for (int j = 0; j < 8; ++j) y_rot[row + j * 16 + lane] = intel_convert_bfloat16_as_ushort(v[j]);
+    for (int j = 0; j < 8; ++j) out[j] = intel_convert_bfloat16_as_ushort(v[j]);
+    intel_sub_group_block_write_us8(y_rot + row, out);
 }
 
 // =========================================================================

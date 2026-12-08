@@ -1042,7 +1042,7 @@ Qwen4Engine::Qwen4Engine(L0Runtime& l0, const std::string& kernel_dir, const std
         throw std::runtime_error("Fail-closed: a pipeline stage (--pp) cannot also be a tensor-parallel rank (--tp)");
     }
     if (max_batch_ < 8) max_batch_ = 8;
-    if (max_batch_ > 4096) max_batch_ = 4096;
+    if (max_batch_ > 8192) max_batch_ = 8192;
     if (max_decode_batch_ > max_batch_) max_decode_batch_ = max_batch_;
     if (moe_opt_.enabled && max_decode_batch_ > 8) max_decode_batch_ = 8;
     if (moe_opt_.enabled && tp_size_ != 1) {

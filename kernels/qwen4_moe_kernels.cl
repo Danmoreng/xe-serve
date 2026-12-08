@@ -898,17 +898,17 @@ kernel void qwen4_fwht128_bf16(
     int base = blk << 7;
     global const ushort* xr = X + (long)m * K + base;
     ushort8 xraw = intel_sub_group_block_read_us8(xr);
+    const char8 sg8 = as_char8(intel_sub_group_block_read_uc8((global const uchar*)Signs + base));
     float v[8];
     #pragma unroll
     for (int j = 0; j < 8; ++j) {
-        v[j] = intel_convert_as_bfloat16_float(xraw[j]) * (float)Signs[base + j * 16 + lane];
+        v[j] = intel_convert_as_bfloat16_float(xraw[j]) * (float)sg8[j];
     }
     q4_fwht128_sg16(v, lane);
-    global ushort* yr = Y + (long)m * K + base;
+    ushort8 out;
     #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        yr[j * 16 + lane] = intel_convert_bfloat16_as_ushort(v[j]);
-    }
+    for (int j = 0; j < 8; ++j) out[j] = intel_convert_bfloat16_as_ushort(v[j]);
+    intel_sub_group_block_write_us8(Y + (long)m * K + base, out);
 }
 
 // =========================================================================

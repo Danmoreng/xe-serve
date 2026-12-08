@@ -4693,7 +4693,7 @@ static int run_main(int argc, char** original_argv) {
     if (suffix_k < 0) throw std::runtime_error("--suffix-draft must be >= 0");
     if (dspark_k < 0) throw std::runtime_error("--dspark must be >= 0");
     if (bench_depth < 0) throw std::runtime_error("--bench-depth must be >= 0");
-    if (prefill_chunk < 0 || prefill_chunk > 4096) throw std::runtime_error("--prefill-chunk must be in 0..4096 (0 = auto)");
+    if (prefill_chunk < 0 || prefill_chunk > 8192) throw std::runtime_error("--prefill-chunk must be in 0..8192 (0 = auto)");
     xe2::MoeCacheOptions moe_cache;
     {
         if (moe_cache_arg.empty()) {

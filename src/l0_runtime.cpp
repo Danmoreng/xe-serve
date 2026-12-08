@@ -300,7 +300,7 @@ L0Runtime::L0Runtime(int device_idx, ze_context_handle_t shared_ctx) {
     rq.priority = ZE_COMMAND_QUEUE_PRIORITY_NORMAL;
     ze_check(zeCommandQueueCreate(context_, device_, &rq, &queue_), "zeCommandQueueCreate");
     if (const char* e = std::getenv("XE_SERVE_TS_PROFILE")) {
-        if (e[0] == '1') ts_init(4096);
+        if (e[0] == '1') ts_init(16384);
     }
 }
 
