@@ -402,13 +402,19 @@ DEFINE_Q4T_I8_PREFILL(qwen4_i8_g128_prefill, 1)
 DEFINE_Q4T_I8_PREFILL(qwen4_i8_row_prefill, 0)
 
 // -------------------------------------------------------------------------
-// 2c. Wave 2B-2: W8A8 Native INT8 DPAS Dense Prefill for int8_had128 (314 TOPS peak, 256-GRF, 0-spill!)
+// 2c. Wave 2B-2: W8A8 Native INT8 DPAS Dense Prefill for int8_had128 (256-GRF, 0-spill)
 //     Activations are ALREADY FWHT-128 rotated (Gaussian crest factor ~3.2x -> zero outliers) and
 //     quantized via fused_fwht128_actq / qwen4_actq8_rows into [M, K] INT8 + [M] FP32 scale.
 //     W_vnni ([N/16, K/32, 128] uint32) is ALREADY in exact i8_i8_matrix_mad_k32 B-operand layout!
-//     Tile: 64M x 128N (2M x 4N SGs, each SG = 32M x 32N) + PANEL_N=8 L2 swizzle + PF=2 + 2d_block_write.
-//     Grid: (ceil(N / 128), ceil(M / 64), 1), Local: (128, 1, 1). K % 64 == 0, N % 16 == 0.
+//     Tile: 128M x 256N per WG (16 SGs = 2M x 8N, each SG = 64M x 32N, 16 int8 accumulators): half the
+//     L2->L1 bytes per MAC of a 64M x 128N WG. W blocks are register-prefetched one k32 step ahead
+//     (ping-pong, no loop-carried copies); Xi8 tiles are loaded in the step that consumes them, behind an
+//     L1 prefetch 4 steps ahead. PANEL_N=4 WG columns (1024 N) per L2 swizzle panel.
+//     Grid: (ceil(N / 256), ceil(M / 128), 1), Local: (256, 1, 1). K % 64 == 0, N % 16 == 0.
 // -------------------------------------------------------------------------
+typedef ushort q4t_ushort32 __attribute__((ext_vector_type(32)));
+q4t_ushort32 __builtin_IB_subgroup_block_read_flat_u16_m32k16v1(long base, int width_m1, int height_m1, int pitch_m1, int2 coord);
+
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_i8_row_w8a8_prefill(
     global const char*   restrict Xi8,    // [M, K] INT8 (FWHT-128 rotated & actq8'd)
@@ -423,7 +429,7 @@ kernel void qwen4_i8_row_w8a8_prefill(
     const int gx_tot = (int)get_num_groups(0);
     const int gy_tot = (int)get_num_groups(1);
     const int lin_wg = (int)get_group_id(1) * gx_tot + (int)get_group_id(0);
-    const int panel_n = 8;
+    const int panel_n = 4;
     const int wg_per_panel = panel_n * gy_tot;
     const int panel_id = lin_wg / wg_per_panel;
     const int rem      = lin_wg - panel_id * wg_per_panel;
@@ -432,102 +438,89 @@ kernel void qwen4_i8_row_w8a8_prefill(
     const int wg_y     = rem / pn_w;
     const int wg_x     = first_nx + (rem - wg_y * pn_w);
 
-    const int nb_wg  = wg_x * 8;
-    const int m_wg   = wg_y * 64;
     const int sg     = (int)get_sub_group_id();
     const int lane   = (int)get_sub_group_local_id();
-    const int rm0    = m_wg + (sg >> 2) * 32;
-    const int nb0    = nb_wg + (sg & 3) * 2;
+    const int rm0    = wg_y * 128 + (sg >> 3) * 64;
+    const int nb0    = wg_x * 16 + (sg & 7) * 2;
     const int nb1    = nb0 + 1;
     const int rn0    = nb0 * 16 + lane;
     const int rn1    = nb1 * 16 + lane;
-    const bool live0 = (nb0 * 16 < N);
     const bool live1 = (nb1 * 16 < N);
-    if (!live0) return;
+    if (nb0 * 16 >= N || rm0 >= M) return;
 
     const int kb_tot = K >> 5;
     global const uint* wt0 = W_vnni + (long)nb0 * kb_tot * 128;
     global const uint* wt1 = live1 ? (W_vnni + (long)nb1 * kb_tot * 128) : wt0;
 
-    int8 c0 = (int8)(0), c1 = (int8)(0), c2 = (int8)(0), c3 = (int8)(0);
-    int8 d0 = (int8)(0), d1 = (int8)(0), d2 = (int8)(0), d3 = (int8)(0);
+    int8 c0 = (int8)(0), c1 = (int8)(0), c2 = (int8)(0), c3 = (int8)(0);   // col block 0, rows  0..31
+    int8 c4 = (int8)(0), c5 = (int8)(0), c6 = (int8)(0), c7 = (int8)(0);   // col block 0, rows 32..63
+    int8 d0 = (int8)(0), d1 = (int8)(0), d2 = (int8)(0), d3 = (int8)(0);   // col block 1, rows  0..31
+    int8 d4 = (int8)(0), d5 = (int8)(0), d6 = (int8)(0), d7 = (int8)(0);   // col block 1, rows 32..63
 
+    #define W8_LDB(WT, KB) as_int8(intel_sub_group_block_read8((WT) + (long)(KB) * 128))
+    #define W8_LDX(KB, ROW) \
+        __builtin_IB_subgroup_block_read_flat_u16_m32k16v1((long)Xi8, K - 1, M - 1, K - 1, (int2)((KB) * 16, (ROW)))
+    #define W8_MM(XB, RB, B0, B1, C, D) { \
+        const short8 _a = as_short8(__builtin_shufflevector(XB, XB, 8 * (RB), 8 * (RB) + 1, 8 * (RB) + 2, \
+                                    8 * (RB) + 3, 8 * (RB) + 4, 8 * (RB) + 5, 8 * (RB) + 6, 8 * (RB) + 7)); \
+        C = intel_sub_group_i8_i8_matrix_mad_k32(_a, B0, C); \
+        D = intel_sub_group_i8_i8_matrix_mad_k32(_a, B1, D); }
+    // One k32 step over all 64 rows with B operands B0 (col block 0) / B1 (col block 1).
+    #define W8_STEP(KB, B0, B1) { \
+        const q4t_ushort32 _x0 = W8_LDX(KB, rm0); \
+        const q4t_ushort32 _x1 = W8_LDX(KB, rm0 + 32); \
+        W8_MM(_x0, 0, B0, B1, c0, d0); W8_MM(_x0, 1, B0, B1, c1, d1); \
+        W8_MM(_x0, 2, B0, B1, c2, d2); W8_MM(_x0, 3, B0, B1, c3, d3); \
+        W8_MM(_x1, 0, B0, B1, c4, d4); W8_MM(_x1, 1, B0, B1, c5, d5); \
+        W8_MM(_x1, 2, B0, B1, c6, d6); W8_MM(_x1, 3, B0, B1, c7, d7); }
+
+    int8 ba0 = W8_LDB(wt0, 0), ba1 = W8_LDB(wt1, 0);
     for (int kb = 0; kb < kb_tot; kb += 2) {
         if (kb + 4 < kb_tot) {
-            intel_sub_group_2d_block_prefetch_16b_32r16x2c(
-                (global void*)Xi8, K, M, K, (int2)((kb + 4) * 16, rm0));
+            if ((sg & 7) == 0) {
+                intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)Xi8, K, M, K, (int2)((kb + 4) * 16, rm0));
+                intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)Xi8, K, M, K, (int2)((kb + 4) * 16, rm0 + 32));
+            }
+            if ((sg >> 3) == 0) {
+                // A column block's W is [K/32 x 512 B] contiguous: view it as 64-byte rows, 8 rows per k32 block.
+                intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)wt0, 64, kb_tot * 8, 64, (int2)(0, (kb + 4) * 8));
+                intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)wt1, 64, kb_tot * 8, 64, (int2)(0, (kb + 4) * 8));
+            }
         }
-        // 32 rows x 32 ushorts = 32 rows x 64 INT8 bytes = 2 k32 steps in ONE hardware 2D block read!
-        ushort ab[64];
-        intel_sub_group_2d_block_read_16b_32r16x2c(
-            (global void*)Xi8, K, M, K, (int2)(kb * 16, rm0), ab);
-        const short8 a00 = as_short8(vload8(0, &ab[ 0]));
-        const short8 a01 = as_short8(vload8(0, &ab[32]));
-        const short8 a10 = as_short8(vload8(0, &ab[ 8]));
-        const short8 a11 = as_short8(vload8(0, &ab[40]));
-        const short8 a20 = as_short8(vload8(0, &ab[16]));
-        const short8 a21 = as_short8(vload8(0, &ab[48]));
-        const short8 a30 = as_short8(vload8(0, &ab[24]));
-        const short8 a31 = as_short8(vload8(0, &ab[56]));
-
-        {
-            const int8 b0 = as_int8(intel_sub_group_block_read8(wt0 + (long)kb * 128));
-            const int8 b1 = as_int8(intel_sub_group_block_read8(wt0 + (long)(kb + 1) * 128));
-            c0 = intel_sub_group_i8_i8_matrix_mad_k32(a00, b0, c0);
-            c0 = intel_sub_group_i8_i8_matrix_mad_k32(a01, b1, c0);
-            c1 = intel_sub_group_i8_i8_matrix_mad_k32(a10, b0, c1);
-            c1 = intel_sub_group_i8_i8_matrix_mad_k32(a11, b1, c1);
-            c2 = intel_sub_group_i8_i8_matrix_mad_k32(a20, b0, c2);
-            c2 = intel_sub_group_i8_i8_matrix_mad_k32(a21, b1, c2);
-            c3 = intel_sub_group_i8_i8_matrix_mad_k32(a30, b0, c3);
-            c3 = intel_sub_group_i8_i8_matrix_mad_k32(a31, b1, c3);
-        }
-        if (live1) {
-            const int8 b0 = as_int8(intel_sub_group_block_read8(wt1 + (long)kb * 128));
-            const int8 b1 = as_int8(intel_sub_group_block_read8(wt1 + (long)(kb + 1) * 128));
-            d0 = intel_sub_group_i8_i8_matrix_mad_k32(a00, b0, d0);
-            d0 = intel_sub_group_i8_i8_matrix_mad_k32(a01, b1, d0);
-            d1 = intel_sub_group_i8_i8_matrix_mad_k32(a10, b0, d1);
-            d1 = intel_sub_group_i8_i8_matrix_mad_k32(a11, b1, d1);
-            d2 = intel_sub_group_i8_i8_matrix_mad_k32(a20, b0, d2);
-            d2 = intel_sub_group_i8_i8_matrix_mad_k32(a21, b1, d2);
-            d3 = intel_sub_group_i8_i8_matrix_mad_k32(a30, b0, d3);
-            d3 = intel_sub_group_i8_i8_matrix_mad_k32(a31, b1, d3);
-        }
+        const int8 bb0 = W8_LDB(wt0, kb + 1), bb1 = W8_LDB(wt1, kb + 1);
+        W8_STEP(kb, ba0, ba1);
+        const int kn = min(kb + 2, kb_tot - 2);   // stay inside this column block's W on the last step
+        ba0 = W8_LDB(wt0, kn); ba1 = W8_LDB(wt1, kn);
+        W8_STEP(kb + 1, bb0, bb1);
     }
+    #undef W8_STEP
+    #undef W8_MM
+    #undef W8_LDX
+    #undef W8_LDB
 
     const float sc0 = W_sc[rn0];
     const float sc1 = live1 ? W_sc[rn1] : 0.0f;
     const int yb = N * 2;
-    if (rm0 + 32 <= M) {
-        #define Q4T_W8_BW(IV, SC, NCOL, ROFF) { \
+    #define Q4T_W8_ST(IV, SC, NCOL, RN, ROFF) { \
+        if (rm0 + (ROFF) + 8 <= M) { \
             ushort _ob[8]; \
             _Pragma("unroll") \
             for (int _r = 0; _r < 8; ++_r) _ob[_r] = q4t_f32_to_bf16((float)(IV)[_r] * Sx[rm0 + (ROFF) + _r] * (SC)); \
             intel_sub_group_2d_block_write_16b_8r16x1c((global void*)Y, yb, M, yb, (int2)((NCOL), rm0 + (ROFF)), _ob); \
-        }
-        Q4T_W8_BW(c0, sc0, nb0 * 16,  0); Q4T_W8_BW(c1, sc0, nb0 * 16,  8);
-        Q4T_W8_BW(c2, sc0, nb0 * 16, 16); Q4T_W8_BW(c3, sc0, nb0 * 16, 24);
-        if (live1) {
-            Q4T_W8_BW(d0, sc1, nb1 * 16,  0); Q4T_W8_BW(d1, sc1, nb1 * 16,  8);
-            Q4T_W8_BW(d2, sc1, nb1 * 16, 16); Q4T_W8_BW(d3, sc1, nb1 * 16, 24);
-        }
-        #undef Q4T_W8_BW
-    } else {
-        #define Q4T_W8_SC(IV, SC, RN, ROFF) { \
+        } else { \
             for (int _r = 0; _r < 8; ++_r) { \
                 const int _gm = rm0 + (ROFF) + _r; \
                 if (_gm < M) Y[(long)_gm * N + (RN)] = q4t_f32_to_bf16((float)(IV)[_r] * Sx[_gm] * (SC)); \
             } \
-        }
-        Q4T_W8_SC(c0, sc0, rn0,  0); Q4T_W8_SC(c1, sc0, rn0,  8);
-        Q4T_W8_SC(c2, sc0, rn0, 16); Q4T_W8_SC(c3, sc0, rn0, 24);
-        if (live1) {
-            Q4T_W8_SC(d0, sc1, rn1,  0); Q4T_W8_SC(d1, sc1, rn1,  8);
-            Q4T_W8_SC(d2, sc1, rn1, 16); Q4T_W8_SC(d3, sc1, rn1, 24);
-        }
-        #undef Q4T_W8_SC
+        } \
     }
+    #define Q4T_W8_ST2(C, D, ROFF) if (rm0 + (ROFF) < M) { \
+        Q4T_W8_ST(C, sc0, nb0 * 16, rn0, ROFF); \
+        if (live1) Q4T_W8_ST(D, sc1, nb1 * 16, rn1, ROFF); }
+    Q4T_W8_ST2(c0, d0,  0); Q4T_W8_ST2(c1, d1,  8); Q4T_W8_ST2(c2, d2, 16); Q4T_W8_ST2(c3, d3, 24);
+    Q4T_W8_ST2(c4, d4, 32); Q4T_W8_ST2(c5, d5, 40); Q4T_W8_ST2(c6, d6, 48); Q4T_W8_ST2(c7, d7, 56);
+    #undef Q4T_W8_ST2
+    #undef Q4T_W8_ST
 }
 #undef DEFINE_Q4T_I8_PREFILL
 
