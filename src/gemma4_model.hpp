@@ -115,6 +115,8 @@ public:
     ze_kernel_handle_t k_moe_reduce_ = nullptr;
     ze_kernel_handle_t k_post_ffn_ = nullptr;
     ze_kernel_handle_t k_dense_post_ffn_ = nullptr;
+    ze_kernel_handle_t k_attn_pre_xmx_d512_ = nullptr; // full-attention XMX prefill (separate BF16 K/V)
+    bool attn_pre_xmx_ = true;
     ze_kernel_handle_t k_ple_project_ = nullptr;
     ze_kernel_handle_t k_ple_inputs_ = nullptr;
     ze_kernel_handle_t k_ple_gate_ = nullptr;
