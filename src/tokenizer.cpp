@@ -546,6 +546,18 @@ void Tokenizer::init_byte_level_tables() {
 
 bool Tokenizer::load(const std::string& model_dir) {
     init_byte_level_tables();
+    gemma4_native_thinking_ = false;
+    std::ifstream config_file(model_dir + "/config.json");
+    if (config_file) {
+        JsonVal config;
+        const std::string text{std::istreambuf_iterator<char>(config_file), std::istreambuf_iterator<char>()};
+        if (JsonParser::try_parse_strict(text, config)) {
+            const auto& text_config = config.has("text_config") ? config.at("text_config") : config;
+            gemma4_native_thinking_ = text_config.has("model_type") && text_config.at("model_type").as_str() == "gemma4_text" &&
+                                      text_config.has("hidden_size_per_layer_input") &&
+                                      text_config.at("hidden_size_per_layer_input").as_int(0) > 0;
+        }
+    }
     std::string path = model_dir + "/tokenizer.json";
     std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f) {
@@ -1140,7 +1152,7 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
         const auto tags = token_to_id("<|tool_call>") < 0 && token_to_id("<|call>") >= 0
             ? xe2::GemmaToolTags{"<|call>", "<call|>", "<|response>", "<response|>"}
             : xe2::GemmaToolTags{};
-        xe2::render_gemma_chat(messages, opt, tags, thinking, sp, dt);
+        xe2::render_gemma_chat(messages, opt, tags, thinking, sp, dt, gemma4_native_thinking_);
         return;
     }
 
@@ -1464,7 +1476,7 @@ PromptReasoning Tokenizer::chat_prompt_reasoning(const std::string& model_family
     const bool thinking = opt.enable_thinking && opt.effort != ThinkEffort::Off;
     const PromptReasoning on_off = thinking ? PromptReasoning::Open : PromptReasoning::Closed;
     // gemma4: "<|channel>thought\n" / "<|channel>thought\n<channel|>"
-    if (model_family == "gemma4") return on_off;
+    if (model_family == "gemma4") return gemma4_native_thinking_ ? PromptReasoning::None : on_off;
     // qwen4: "<think>" / "<think></think>"
     if (model_family == "qwen4_moe" || model_family == "qwen4_moe_text" || model_family == "qwen4_exp" || model_family == "qwen4_exp_text" || model_family == "qwen4") return on_off;
     // qwen3_5: "<think>\n" / "<think>\n\n</think>\n\n"
@@ -1481,6 +1493,7 @@ std::string Tokenizer::chat_tool_choice_prefill(const std::string& model_family,
     if (!opt.add_generation_prompt || opt.tools_json.empty()) return "";
     if (chat_prompt_reasoning(model_family, opt) == PromptReasoning::Open) return "";
     if (model_family == "gemma4" && (opt.tool_choice_mode == "required" || opt.tool_choice_mode == "function")) {
+        if (opt.enable_thinking && opt.effort != ThinkEffort::Off) return "";
         const bool legacy = token_to_id("<|tool_call>") < 0 && token_to_id("<|call>") >= 0;
         std::string prefix = legacy ? "<|call>call:" : "<|tool_call>call:";
         if (opt.tool_choice_mode == "function") prefix += opt.tool_choice_name + "{";

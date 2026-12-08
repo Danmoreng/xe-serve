@@ -8,6 +8,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- Text inference for Gemma 4 E4B XeBit4, including per-layer embeddings, shared KV across layers, and the native thinking prompt.
+- Optional Rust CPU and OpenCL GPU implementations of the Gemma-4 XeBit4 Group-16 RTN solver (`--rtn-lib`, `--rtn-opencl-device`).
+
 ### Planned
 - DeepSeek-V4.1-Flash (748B) end-to-end breakthrough release.
 - LoopCD-Hidden (`--loop-cd-omega`) & looped speculative acceptance calibration (#8).

@@ -821,24 +821,9 @@ kernel void gelu_tanh_mul_bf16(
     out[(long)row * I + i] = f32_to_bf16(gelu_tanh_f32(g) * u);
 }
 
-// 8a. ULTRA-FAST COALESCED Router GEMV: 16 workgroups x 128 threads (8 subgroups/WG = 128 experts across 16 Xe2 cores!)
-//     Each subgroup (16 lanes) computes ONE expert logit using uint4 coalesced 256B loads!
-//     Grid: (ceil(E / 8), M), Local: (128, 1)
-__attribute__((intel_reqd_sub_group_size(16)))
-kernel void gemma4_router_gemv_bf16(
-    global const ushort* restrict r_in,       // [M, H] (pre-normalized & scaled by triple norm!)
-    global const ushort* restrict router_proj,// [E, H]
-    global float* restrict router_logits,     // [M, E]
-    const int H,
-    const int E
-) {
-    int e    = (int)get_group_id(0) * 8 + (int)get_sub_group_id();
-    int m    = (int)get_group_id(1);
-    int lane = (int)get_sub_group_local_id();
-    if (e >= E) return;
-
-    global const uint4* wp = (global const uint4*)(router_proj + (long)e * H);
-    global const uint4* xp = (global const uint4*)(r_in + (long)m * H);
+inline float gemma4_bf16_dot(global const ushort* x, global const ushort* w, int H, int lane) {
+    global const uint4* wp = (global const uint4*)w;
+    global const uint4* xp = (global const uint4*)x;
     int chunks = H >> 3;
     float acc = 0.0f;
     for (int c = lane; c < chunks; c += 16) {
@@ -853,8 +838,79 @@ kernel void gemma4_router_gemv_bf16(
         acc = fma(as_float((xpk.w & 0xFFFFu) << 16), as_float((wpk.w & 0xFFFFu) << 16), acc);
         acc = fma(as_float(xpk.w & 0xFFFF0000u),      as_float(wpk.w & 0xFFFF0000u),      acc);
     }
-    float tot = sub_group_reduce_add(acc);
+    return sub_group_reduce_add(acc);
+}
+
+// 8a. One expert output per subgroup, eight outputs per workgroup.
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void gemma4_router_gemv_bf16(
+    global const ushort* restrict r_in, global const ushort* restrict router_proj,
+    global float* restrict router_logits, const int H, const int E
+) {
+    int e = (int)get_group_id(0) * 8 + (int)get_sub_group_id();
+    int m = (int)get_group_id(1);
+    int lane = (int)get_sub_group_local_id();
+    if (e >= E) return;
+    float tot = gemma4_bf16_dot(r_in + (long)m * H, router_proj + (long)e * H, H, lane);
     if (lane == 0) router_logits[(long)m * E + e] = tot;
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void gemma4_ple_project_bf16(
+    global const ushort* restrict input, global const ushort* restrict weights,
+    global ushort* restrict output, const int K, const int N, const float scale
+) {
+    int col = (int)get_group_id(0) * 8 + (int)get_sub_group_id();
+    int row = (int)get_group_id(1);
+    int lane = (int)get_sub_group_local_id();
+    if (col >= N) return;
+    float tot = gemma4_bf16_dot(input + (long)row * K, weights + (long)col * K, K, lane);
+    if (lane == 0) output[(long)row * N + col] = f32_to_bf16(bf16_to_f32(f32_to_bf16(tot)) * scale);
+}
+
+// One 256-element PLE slice per (layer, token), including the BF16 rounding before scaling.
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void gemma4_ple_inputs_bf16(
+    global const ushort* restrict projection, global const ushort* restrict norm,
+    global const ushort* restrict table_low, global const ushort* restrict table_high,
+    global const int* restrict tokens, global ushort* restrict output,
+    const int layers, const int split_token, const float eps
+) {
+    int layer = (int)get_group_id(0);
+    int row = (int)get_group_id(1);
+    int lid = (int)get_local_id(0);
+    int lane = (int)get_sub_group_local_id();
+    local float norm_sums[16];
+    long index = ((long)row * layers + layer) * 256 + lid;
+    float value = bf16_to_f32(projection[index]);
+    float sum = sub_group_reduce_add(value * value);
+    if (lane == 0) norm_sums[get_sub_group_id()] = sum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (get_sub_group_id() == 0) {
+        float total = sub_group_reduce_add(norm_sums[lane]);
+        if (lane == 0) norm_sums[0] = rsqrt(total / 256.0f + eps);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    int token = tokens[row];
+    global const ushort* table = token < split_token ? table_low : table_high;
+    int local_token = token < split_token ? token : token - split_token;
+    long offset = ((long)local_token * layers + layer) * 256 + lid;
+    float context = bf16_to_f32(f32_to_bf16(value * norm_sums[0] * bf16_to_f32(norm[lid])));
+    float identity = bf16_to_f32(f32_to_bf16(bf16_to_f32(table[offset]) * 16.0f));
+    float combined = bf16_to_f32(f32_to_bf16(context + identity));
+    output[index] = f32_to_bf16(combined * 0.7071067811865475f);
+}
+
+kernel void gemma4_ple_gate_bf16(
+    global ushort* restrict gate, global const ushort* restrict inputs, const int layer, const int layers
+) {
+    int lid = (int)get_local_id(0);
+    int row = (int)get_group_id(1);
+    long index = (long)row * 256 + lid;
+    float g = bf16_to_f32(f32_to_bf16(gelu_tanh_f32(bf16_to_f32(gate[index]))));
+    float value = bf16_to_f32(inputs[((long)row * layers + layer) * 256 + lid]);
+    gate[index] = f32_to_bf16(g * value);
 }
 
 // 8b. 100% PARALLEL 128-Thread Subgroup-Reduced Softmax-128 + TopK(8) + Renorm (<3 us!)

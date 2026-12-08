@@ -11,6 +11,7 @@
 //   g++ -std=c++20 -O2 -Wall -Wextra -Werror -Isrc tests/test_gemma4_dense_cpu.cpp src/tokenizer.cpp -o /tmp/test_gemma4_dense_cpu
 //   /tmp/test_gemma4_dense_cpu
 #include "gemma4_config.hpp"
+#include "gemma_tool_format.hpp"
 #include "tokenizer.hpp"
 
 #include <cstdio>
@@ -67,6 +68,15 @@ std::string moe_cfg(const std::string& moe_flag = "\"enable_moe_block\":true,") 
            moe_flag + "\"layer_types\":" + layer_types_json(30, 6) + "}";
 }
 
+std::string e4b_cfg() {
+    return "{\"hidden_size\":2560,\"num_hidden_layers\":42,\"num_attention_heads\":8,\"num_key_value_heads\":2,"
+           "\"num_global_key_value_heads\":null,\"head_dim\":256,\"global_head_dim\":512,\"sliding_window\":512,"
+           "\"intermediate_size\":10240,\"vocab_size\":262144,\"enable_moe_block\":false,\"attention_k_eq_v\":false,"
+           "\"rms_norm_eps\":1e-6,\"final_logit_softcapping\":30.0,"
+           "\"hidden_size_per_layer_input\":256,\"vocab_size_per_layer_input\":262144,\"num_kv_shared_layers\":18,"
+           "\"layer_types\":" + layer_types_json(42, 6) + "}";
+}
+
 xe2::Gemma4Config parse(const std::string& txt) { return xe2::parse_gemma4_text_config(JsonParser::parse(txt)); }
 
 // Replace the one occurrence of `from` in `s` (a config field) with `to`.
@@ -91,6 +101,18 @@ void test_config() {
     check(m2.enable_moe && m2.num_experts == 128, "MoE config without enable_moe_block: numeric num_experts -> MoE");
     const auto d2 = parse(dense_cfg(""));
     check(!d2.enable_moe, "dense config without enable_moe_block: null num_experts -> dense");
+
+    const auto e4b = parse(e4b_cfg());
+    check(e4b.num_heads == 8 && e4b.num_kv_heads_full == 2 && e4b.per_layer_input == 256,
+          "E4B has eight query heads, two global KV heads and 256-wide per-layer embeddings");
+    bool kv_owners_ok = true;
+    for (int l = 0; l < e4b.num_layers; ++l) {
+        const int expected = l < 24 ? l : (e4b.is_sliding[l] ? 22 : 23);
+        kv_owners_ok &= e4b.kv_source[l] == expected;
+    }
+    check(kv_owners_ok, "E4B shares KV with the last owner of its own attention type");
+    check(throws_with([] { parse(sub(e4b_cfg(), "\"num_kv_shared_layers\":18", "\"num_kv_shared_layers\":19")); },
+                      "supported configuration"), "unsupported KV-sharing layout is rejected");
 
     // Fail-closed cases.
     check(throws_with([] { parse(dense_cfg("\"enable_moe_block\":true,")); }, "num_experts"),
@@ -289,6 +311,18 @@ void test_template() {
     const auto tools_think = tok.apply_chat_template("gemma4", msgs, opt);
     check(tools_think.starts_with("<bos><|turn>system\n<|think|>\nBe brief.\n<|tool>declaration:f"),
           "thinking=true with tools: <|think|> then system text then tool declarations");
+
+    opt.tools_json.clear();
+    auto native_template = [&](bool thinking) {
+        std::string rendered;
+        const auto append = [&](std::string_view text) { rendered += text; };
+        xe2::render_gemma_chat(msgs, opt, xe2::GemmaToolTags{}, thinking, append, append, true);
+        return rendered;
+    };
+    check(native_template(false) == "<bos><|turn>system\nBe brief.<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\n",
+          "E4B template with thinking off leaves the thought channel to the model");
+    check(native_template(true) == "<bos><|turn>system\n<|think|>\nBe brief.<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\n",
+          "E4B template with thinking on adds only the system think marker");
 }
 
 } // namespace
