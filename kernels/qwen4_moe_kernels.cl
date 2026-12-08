@@ -3735,8 +3735,20 @@ kernel void qwen4_moe_x4_down_bf16_xmx_grp_routed(
 
     const int  n_tasks  = n_grp * 2;
     const int  n_half   = (n_blk + 1) >> 1;
-    const long u_stride = (long)(2 * N);
     const int8 b_m24    = (int8)(0xC1C0C1C0);
+
+    // Per K-block, both weight tiles, both scale words and the 8 tokens' activation rows are issued together.
+    // The row reads are unconditional: a token outside the group reads row 0, and its DPAS row is never stored.
+    // (A load under an `if` makes IGC wait on its result before issuing the next one.)
+    #define Q4M_ROW(T) \
+        global const ushort* xr##T = Act_rot + (long)(((mask >> (T)) & 1u) ? (T) * 8 + (int)((slot >> (4 * (T))) & 0xFu) : 0) * K;
+    #define Q4M_AVEC(J) as_short8((ushort8)(x0[J], x1[J], x2[J], x3[J], x4[J], x5[J], x6[J], x7[J]))
+    #define Q4M_DP4_R(J, WT, G, U4) { \
+        const short8 av = Q4M_AVEC(J); \
+        float8 d = intel_sub_group_bf16_bf16_matrix_mad_k16(av, b_m24, (float8)(0.0f)); \
+        d = intel_sub_group_bf16_bf16_matrix_mad_k16(av, q4m_unpack_x4_p16_bsel(WT[2 * (G)], WT[2 * (G) + 1]), d); \
+        acc = fma((float8)((float)(((U4 >> (4 * (G))) & 0xFu) + 1u)), d, acc); \
+    }
 
     __attribute__((opencl_unroll_hint(1)))
     for (int task = sg; task < n_tasks; task += 16) {
@@ -3748,43 +3760,30 @@ kernel void qwen4_moe_x4_down_bf16_xmx_grp_routed(
         const uint mask     = (uint)Grp[64 + gu];
         const uint slot     = (uint)Grp[128 + gu];
         global const uint*   We = W + (long)e * k8 * N;
-        global const ushort* up = U + ((long)e * k64 + blk_start * 2) * N + n0;
+        global const ushort* Ue = U + (long)e * k64 * N;
+        Q4M_ROW(0) Q4M_ROW(1) Q4M_ROW(2) Q4M_ROW(3) Q4M_ROW(4) Q4M_ROW(5) Q4M_ROW(6) Q4M_ROW(7)
 
         float8 acc = (float8)(0.0f);
         __attribute__((opencl_unroll_hint(1)))
         for (int blk = blk_start; blk < blk_end; ++blk) {
-            #pragma unroll
-            for (int half_i = 0; half_i < 2; ++half_i) {
-                const int kb = blk * 2 + half_i;
-                uint w[8];
-                intel_sub_group_2d_block_read_32b_8r16x1c((global void*)We, N * 4, k8, N * 4, (int2)(n0, kb * 8), w);
-                const uint u4 = (uint)intel_sub_group_block_read_us(up + half_i * N);
+            uint wa[8], wb[8];
+            ushort ub[2];
+            intel_sub_group_2d_block_read_32b_8r16x1c((global void*)We, N * 4, k8, N * 4, (int2)(n0, blk * 16), wa);
+            intel_sub_group_2d_block_read_32b_8r16x1c((global void*)We, N * 4, k8, N * 4, (int2)(n0, blk * 16 + 8), wb);
+            intel_sub_group_2d_block_read_16b_2r16x1c((global void*)Ue, N * 2, k64, N * 2, (int2)(n0, blk * 2), ub);
+            const ushort8 x0 = intel_sub_group_block_read_us8(xr0 + (blk << 7));
+            const ushort8 x1 = intel_sub_group_block_read_us8(xr1 + (blk << 7));
+            const ushort8 x2 = intel_sub_group_block_read_us8(xr2 + (blk << 7));
+            const ushort8 x3 = intel_sub_group_block_read_us8(xr3 + (blk << 7));
+            const ushort8 x4 = intel_sub_group_block_read_us8(xr4 + (blk << 7));
+            const ushort8 x5 = intel_sub_group_block_read_us8(xr5 + (blk << 7));
+            const ushort8 x6 = intel_sub_group_block_read_us8(xr6 + (blk << 7));
+            const ushort8 x7 = intel_sub_group_block_read_us8(xr7 + (blk << 7));
 
-                short8 a0 = (short8)(0), a1 = (short8)(0), a2 = (short8)(0), a3 = (short8)(0);
-                #define Q4M_LDR_T(T, COMP)                                                              \
-                    if ((mask >> (T)) & 1u) {                                                           \
-                        const int p_row = (T) * 8 + (int)((slot >> (4 * (T))) & 0xFu);                  \
-                        const ushort4 xv = intel_sub_group_block_read_us4(Act_rot + (long)p_row * K + kb * 64); \
-                        a0.COMP = as_short(xv.s0); a1.COMP = as_short(xv.s1);                           \
-                        a2.COMP = as_short(xv.s2); a3.COMP = as_short(xv.s3);                           \
-                    }
-                Q4M_LDR_T(0, s0); Q4M_LDR_T(1, s1); Q4M_LDR_T(2, s2); Q4M_LDR_T(3, s3);
-                Q4M_LDR_T(4, s4); Q4M_LDR_T(5, s5); Q4M_LDR_T(6, s6); Q4M_LDR_T(7, s7);
-                #undef Q4M_LDR_T
-
-                #define Q4M_DP4_R(AVEC, WA, WB, SHF)                                                    \
-                    {                                                                                   \
-                        float8 d = intel_sub_group_bf16_bf16_matrix_mad_k16((AVEC), b_m24, (float8)(0.0f)); \
-                        d = intel_sub_group_bf16_bf16_matrix_mad_k16((AVEC), q4m_unpack_x4_p16_bsel((WA), (WB)), d); \
-                        acc = fma((float8)((float)(((u4 >> (SHF)) & 0xFu) + 1u)), d, acc);              \
-                    }
-                Q4M_DP4_R(a0, w[0], w[1],  0);
-                Q4M_DP4_R(a1, w[2], w[3],  4);
-                Q4M_DP4_R(a2, w[4], w[5],  8);
-                Q4M_DP4_R(a3, w[6], w[7], 12);
-                #undef Q4M_DP4_R
-            }
-            up += u_stride;
+            const uint u0 = (uint)ub[0];
+            Q4M_DP4_R(0, wa, 0, u0); Q4M_DP4_R(1, wa, 1, u0); Q4M_DP4_R(2, wa, 2, u0); Q4M_DP4_R(3, wa, 3, u0);
+            const uint u1 = (uint)ub[1];
+            Q4M_DP4_R(4, wb, 0, u1); Q4M_DP4_R(5, wb, 1, u1); Q4M_DP4_R(6, wb, 2, u1); Q4M_DP4_R(7, wb, 3, u1);
         }
         #pragma unroll
         for (int t = 0; t < 8; ++t) {
@@ -3794,6 +3793,9 @@ kernel void qwen4_moe_x4_down_bf16_xmx_grp_routed(
             }
         }
     }
+    #undef Q4M_ROW
+    #undef Q4M_AVEC
+    #undef Q4M_DP4_R
     barrier(CLK_LOCAL_MEM_FENCE);
 
     if (sg < M && col < N) {
