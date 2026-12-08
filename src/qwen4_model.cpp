@@ -3130,9 +3130,14 @@ void Qwen4Engine::launch_i8_tier_linear(const Q4Linear& lin, void* x, void* out,
             l0_.launch(k_fwht128_actq_, (uint32_t)M, 1, 1, 256, 1, 1,
                        x, lin.signs ? lin.signs : signs_by_k_.at(lin.K), d_xi8_, d_sx_, lin.K);
         }
-        // 128M x 256N tile per 256-thread WG (16 SGs of 64M x 32N).
-        const uint32_t gx = (uint32_t)((lin.N + 255) / 256), gy = (uint32_t)((M + 127) / 128);
-        l0_.launch(k_i8_row_w8a8_pre_, gx, gy, 1, 256, 1, 1, d_xi8_, d_sx_, lin.q_pack, lin.d_row, out, M, lin.N, lin.K);
+        // 256M x 256N tile per 512-thread WG (32 SGs: 4 M-SGs x 8 N-SGs, 0 barriers, 4x L1 W sharing) for M >= 256;
+        // falls back to 128M x 256N (Local=256) for small M < 256.
+        static const bool force_l256 = (std::getenv("XE_W8A8_L256") != nullptr &&
+                                        std::string(std::getenv("XE_W8A8_L256")) == "1");
+        const uint32_t lsz = (!force_l256 && M >= 256) ? 512u : 256u;
+        const int m_tile = (int)(lsz >> 1);
+        const uint32_t gx = (uint32_t)((lin.N + 255) / 256), gy = (uint32_t)((M + m_tile - 1) / m_tile);
+        l0_.launch(k_i8_row_w8a8_pre_, gx, gy, 1, lsz, 1, 1, d_xi8_, d_sx_, lin.q_pack, lin.d_row, out, M, lin.N, lin.K);
         return;
     }
     void* xr = (had && x_prerot) ? x_prerot : x;

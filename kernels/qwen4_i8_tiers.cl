@@ -485,7 +485,7 @@ kernel void qwen4_i8_row_w8a8_prefill(
     const int gx_tot = (int)get_num_groups(0);
     const int gy_tot = (int)get_num_groups(1);
     const int lin_wg = (int)get_group_id(1) * gx_tot + (int)get_group_id(0);
-    const int panel_n = 4;
+    const int panel_n = 8;
     const int wg_per_panel = panel_n * gy_tot;
     const int panel_id = lin_wg / wg_per_panel;
     const int rem      = lin_wg - panel_id * wg_per_panel;
@@ -496,7 +496,8 @@ kernel void qwen4_i8_row_w8a8_prefill(
 
     const int sg     = (int)get_sub_group_id();
     const int lane   = (int)get_sub_group_local_id();
-    const int rm0    = wg_y * 128 + (sg >> 3) * 64;
+    const int m_tile = (int)(get_local_size(0) >> 1); // 128 for Local=256 (2 M-SGs), 256 for Local=512 (4 M-SGs)
+    const int rm0    = wg_y * m_tile + (sg >> 3) * 64;
     const int nb0    = wg_x * 16 + (sg & 7) * 2;
     const int nb1    = nb0 + 1;
     const int rn0    = nb0 * 16 + lane;
@@ -507,6 +508,24 @@ kernel void qwen4_i8_row_w8a8_prefill(
     const int kb_tot = K >> 5;
     global const uint* wt0 = W_vnni + (long)nb0 * kb_tot * 128;
     global const uint* wt1 = live1 ? (W_vnni + (long)nb1 * kb_tot * 128) : wt0;
+
+    // Initial prefetch of kb=0 and kb=2 before K-loop (eliminates cold-start stalls on short K=512 sh_down)
+    if ((sg & 7) == 0) {
+        intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)Xi8, K, M, K, (int2)(0, rm0));
+        intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)Xi8, K, M, K, (int2)(0, rm0 + 32));
+        if (2 < kb_tot) {
+            intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)Xi8, K, M, K, (int2)(32, rm0));
+            intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)Xi8, K, M, K, (int2)(32, rm0 + 32));
+        }
+    }
+    if ((sg >> 3) == 0) {
+        intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)wt0, 64, kb_tot * 8, 64, (int2)(0, 0));
+        intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)wt1, 64, kb_tot * 8, 64, (int2)(0, 0));
+        if (2 < kb_tot) {
+            intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)wt0, 64, kb_tot * 8, 64, (int2)(0, 16));
+            intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)wt1, 64, kb_tot * 8, 64, (int2)(0, 16));
+        }
+    }
 
     int8 c0 = (int8)(0), c1 = (int8)(0), c2 = (int8)(0), c3 = (int8)(0);   // col block 0, rows  0..31
     int8 c4 = (int8)(0), c5 = (int8)(0), c6 = (int8)(0), c7 = (int8)(0);   // col block 0, rows 32..63
@@ -542,10 +561,9 @@ kernel void qwen4_i8_row_w8a8_prefill(
         }
         const q4t_ushort64 x0 = W8_LDX(kb, rm0);
         const q4t_ushort64 x1 = W8_LDX(kb, rm0 + 32);
-        const int8 bb0 = W8_LDB(wt0, kb + 1), bb1 = W8_LDB(wt1, kb + 1);
-        // Consecutive groups alternate between the rows 0..31 and rows 32..63 accumulators, so no DPAS waits
-        // on the group issued right before it.
+        // Start x0 DPAS immediately while x1 finishes arriving; hide bb0/bb1 loads behind x1 DPAS.
         W8_GRP(x0, 0, ba0, ba1, c0, c1, c2, c3, d0, d1, d2, d3);
+        const int8 bb0 = W8_LDB(wt0, kb + 1), bb1 = W8_LDB(wt1, kb + 1);
         W8_GRP(x1, 0, ba0, ba1, c4, c5, c6, c7, d4, d5, d6, d7);
         const int kn = min(kb + 2, kb_tot - 2);   // stay inside this column block's W on the last step
         ba0 = W8_LDB(wt0, kn); ba1 = W8_LDB(wt1, kn);
@@ -560,26 +578,31 @@ kernel void qwen4_i8_row_w8a8_prefill(
     const float sc0 = W_sc[rn0];
     const float sc1 = live1 ? W_sc[rn1] : 0.0f;
     const int yb = N * 2;
-    #define Q4T_W8_ST(IV, SC, NCOL, RN, ROFF) { \
+    #define Q4T_W8_ST2(C, D, ROFF) if (rm0 + (ROFF) < M) { \
         if (rm0 + (ROFF) + 8 <= M) { \
-            ushort _ob[8]; \
+            ushort _ob0[8], _ob1[8]; \
             _Pragma("unroll") \
-            for (int _r = 0; _r < 8; ++_r) _ob[_r] = q4t_f32_to_bf16((float)(IV)[_r] * Sx[rm0 + (ROFF) + _r] * (SC)); \
-            intel_sub_group_2d_block_write_16b_8r16x1c((global void*)Y, yb, M, yb, (int2)((NCOL), rm0 + (ROFF)), _ob); \
+            for (int _r = 0; _r < 8; ++_r) { \
+                const float _sx = Sx[rm0 + (ROFF) + _r]; \
+                _ob0[_r] = q4t_f32_to_bf16((float)(C)[_r] * _sx * sc0); \
+                _ob1[_r] = q4t_f32_to_bf16((float)(D)[_r] * _sx * sc1); \
+            } \
+            intel_sub_group_2d_block_write_16b_8r16x1c((global void*)Y, yb, M, yb, (int2)(nb0 * 16, rm0 + (ROFF)), _ob0); \
+            if (live1) intel_sub_group_2d_block_write_16b_8r16x1c((global void*)Y, yb, M, yb, (int2)(nb1 * 16, rm0 + (ROFF)), _ob1); \
         } else { \
             for (int _r = 0; _r < 8; ++_r) { \
                 const int _gm = rm0 + (ROFF) + _r; \
-                if (_gm < M) Y[(long)_gm * N + (RN)] = q4t_f32_to_bf16((float)(IV)[_r] * Sx[_gm] * (SC)); \
+                if (_gm < M) { \
+                    const float _sx = Sx[_gm]; \
+                    Y[(long)_gm * N + rn0] = q4t_f32_to_bf16((float)(C)[_r] * _sx * sc0); \
+                    if (live1) Y[(long)_gm * N + rn1] = q4t_f32_to_bf16((float)(D)[_r] * _sx * sc1); \
+                } \
             } \
         } \
     }
-    #define Q4T_W8_ST2(C, D, ROFF) if (rm0 + (ROFF) < M) { \
-        Q4T_W8_ST(C, sc0, nb0 * 16, rn0, ROFF); \
-        if (live1) Q4T_W8_ST(D, sc1, nb1 * 16, rn1, ROFF); }
     Q4T_W8_ST2(c0, d0,  0); Q4T_W8_ST2(c1, d1,  8); Q4T_W8_ST2(c2, d2, 16); Q4T_W8_ST2(c3, d3, 24);
     Q4T_W8_ST2(c4, d4, 32); Q4T_W8_ST2(c5, d5, 40); Q4T_W8_ST2(c6, d6, 48); Q4T_W8_ST2(c7, d7, 56);
     #undef Q4T_W8_ST2
-    #undef Q4T_W8_ST
 }
 #undef DEFINE_Q4T_I8_PREFILL
 
