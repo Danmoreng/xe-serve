@@ -48,7 +48,7 @@ RUN set -eux; \
         bash kernels/build_all.sh; \
     fi; \
     count="$(ls -1 kernels/*.bin kernels/*.spv 2>/dev/null | wc -l)"; \
-    test "${count}" -ge 57
+    test "${count}" -ge 66
 
 FROM ubuntu:26.04 AS runtime
 
