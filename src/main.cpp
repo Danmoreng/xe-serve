@@ -4324,7 +4324,7 @@ static void print_usage() {
         "                                       --max-seq >= 32768; int8 ~1/2 and int4 ~1/3.4 of bf16 KV bytes/tok)\n"
         "           [--dflash2 <drafter_dir> [--dflash2-lmhead <c_int4.safetensors>] [--draft-k 1..7]]\n"
         "           [--dflash [qwen4_drafter_dir] [--dflash-k 1..7] [--dflash-vocab-map <ids.i32>]] (alias --dflash-model; Qwen4 MoE, dense Gemma-4)\n"
-        "           [--dspark 1..7] [--suffix-draft 1..7] [--prefill-chunk N (Qwen4 MoE up to 4096)] [--bf16-hc] [--bf16-head] [--mtp-weights <file>] [--no-mtp] [--vram-cap <GiB>] [--moe-cache-slots <N|auto|off>] [--moe-cache-policy global|per-layer|rrip] [--moe-host-gb <GiB|auto>] [--prefix-cache-mb N] [--no-prefix-cache] [--no-update-check]\n           [--reasoning-effort off|low|high|xhigh] [--thinking-token-budget <N>] [--no-think]\n"
+        "           [--dspark 1..7] [--suffix-draft 1..7] [--prefill-chunk N (Qwen4 MoE up to 8192)] [--bf16-hc] [--bf16-head] [--mtp-weights <file>] [--no-mtp] [--vram-cap <GiB>] [--moe-cache-slots <N|auto|off>] [--moe-cache-policy global|per-layer|rrip] [--moe-host-gb <GiB|auto>] [--prefix-cache-mb N] [--no-prefix-cache] [--no-update-check]\n           [--reasoning-effort off|low|high|xhigh] [--thinking-token-budget <N>] [--no-think]\n"
         "           [--chat <text> [--system <text>] | --prompt <text> | --prompt-ids <csv> | --prompt-file <path>]\n"
         "           [--max-tokens 128] [--greedy | --temp T --top-p P --top-k K --seed S]\n"
         "           [--min-p P] [--presence-penalty P] [--frequency-penalty P] [--repetition-penalty P]\n"
@@ -4904,6 +4904,9 @@ static int run_main(int argc, char** original_argv) {
             std::fprintf(stderr, "Error: --mtp-weights cannot combine with --pp > 1\n");
             return 1;
         }
+    }
+    if (qwen4_moe_type && !dflash_dir.empty() && std::getenv("XE_NO_MTP") == nullptr) {
+        setenv("XE_NO_MTP", "1", 1);
     }
     if (qwen4_moe_type && suffix_k > 0) {
         std::fprintf(stderr, "Error: --suffix-draft is not supported on Qwen4 MoE (got model_type=%s); use --dflash or --mtp-k\n", model_type.c_str());

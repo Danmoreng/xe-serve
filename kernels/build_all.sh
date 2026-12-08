@@ -151,6 +151,7 @@ def parse_stats(ze_yaml: str) -> dict[str, tuple[int, int]]:
             stats[kname] = (int(grf.group(1)), int(spill.group(1)) if spill else 0)
     return stats
 
+ocloc_bin = os.environ.get("OCLOC", "ocloc")
 only = {x.strip() for x in os.environ.get("ONLY_STEMS", "").split(",") if x.strip()}
 for stem, cl_file, opts, expected_n, check_all, dec_prefixes in TARGETS:
     if only and stem not in only: continue
@@ -158,7 +159,7 @@ for stem, cl_file, opts, expected_n, check_all, dec_prefixes in TARGETS:
     for dev in ("bmg_g21", "bmg_g31"):
         out_name = f"{stem}_{dev}"
         r = subprocess.run(
-            ["ocloc", "compile", "-file", cl_file, "-device", dev, "-64",
+            [ocloc_bin, "compile", "-file", cl_file, "-device", dev, "-64",
              "--format", "zebin", "-output", out_name, "-output_no_suffix",
              "-out_dir", str(outdir), "-options", opts],
             capture_output=True, text=True
