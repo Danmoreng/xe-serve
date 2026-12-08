@@ -8274,9 +8274,8 @@ kernel void qwen4_gdn_decode_core_m1(
     local float v_slm[128];
     local float z_slm[128];
     local float o_slm[128];
-    local float dec_bet[2];
 
-    // Issue coalesced 512B S_state DRAM loads up front so 2 MiB state read overlaps with in_proj_ab + conv1d!
+    // Four 512B S rows in flight before any ALU. A_log/dt_bias ride along; exp waits until phase 2.
     global uint* sp0 = (global uint*)(S_state + ((long)hv * 128 + v0 + 0) * 128);
     global uint* sp1 = (global uint*)(S_state + ((long)hv * 128 + v0 + 1) * 128);
     global uint* sp2 = (global uint*)(S_state + ((long)hv * 128 + v0 + 2) * 128);
@@ -8285,6 +8284,8 @@ kernel void qwen4_gdn_decode_core_m1(
     float8 s1 = as_float8(intel_sub_group_block_read8(sp1));
     float8 s2 = as_float8(intel_sub_group_block_read8(sp2));
     float8 s3 = as_float8(intel_sub_group_block_read8(sp3));
+    const float a_log_v = A_log[hv];
+    const float dt_b    = dt_bias[hv];
 
     // Phase 1a: in_proj_ab (sg 0..15 -> a[hv], sg 16..31 -> b[hv]), exact s16_m1 K-order.
     {
@@ -8293,6 +8294,7 @@ kernel void qwen4_gdn_decode_core_m1(
         global const ushort* wr = w_ab + (long)(is_b * Hv + hv) * H;
         float acc = 0.0f;
         for (int k = ab_sg * 128; k < H; k += (16 * 128)) {
+            // H=2048 is one 128-wide chunk per SG (stride 2048). Issue W and X before any convert.
             ushort8 wv = intel_sub_group_block_read_us8(wr + k);
             ushort8 xv = intel_sub_group_block_read_us8(x_in + k);
             acc = fma(intel_convert_as_bfloat16_float(xv.s0), intel_convert_as_bfloat16_float(wv.s0), acc);
@@ -8311,7 +8313,8 @@ kernel void qwen4_gdn_decode_core_m1(
         }
     }
 
-    // Phase 1b: Causal depthwise conv1d (k=4) + SiLU + race-free ring commit; preload z in lid 384..511.
+    // Phase 1b: conv1d + SiLU. Each SG owns 16 contiguous channels, so one block_read_us
+    // is the whole message. Issue ring/raw/z before the SiLU.
     if (lid < 384) {
         const int pos0 = positions[0];
         const int grp  = lid >> 7;   // 0=q, 1=k, 2=v
@@ -8319,16 +8322,19 @@ kernel void qwen4_gdn_decode_core_m1(
         const int c    = (grp == 0) ? (hk * 128 + d)
                        : (grp == 1) ? (q_dim + hk * 128 + d)
                                     : (2 * q_dim + hv * 128 + d);
+        const int cbase = c - lane;
         ushort4 w4 = ((global const ushort4*)conv_w)[c];
+        ushort r3 = intel_sub_group_block_read_us(conv_ring + (long)((pos0 - 3) & 15) * c_qkv + cbase);
+        ushort r2 = intel_sub_group_block_read_us(conv_ring + (long)((pos0 - 2) & 15) * c_qkv + cbase);
+        ushort r1 = intel_sub_group_block_read_us(conv_ring + (long)((pos0 - 1) & 15) * c_qkv + cbase);
+        ushort cur_b = intel_sub_group_block_read_us(raw_qkvz + cbase);
         float w0 = bf16_to_f32(w4.x);
         float w1 = bf16_to_f32(w4.y);
         float w2 = bf16_to_f32(w4.z);
         float w3 = bf16_to_f32(w4.w);
-
-        float p3 = (pos0 >= 3) ? bf16_to_f32(conv_ring[(long)((pos0 - 3) & 15) * c_qkv + c]) : 0.0f;
-        float p2 = (pos0 >= 2) ? bf16_to_f32(conv_ring[(long)((pos0 - 2) & 15) * c_qkv + c]) : 0.0f;
-        float p1 = (pos0 >= 1) ? bf16_to_f32(conv_ring[(long)((pos0 - 1) & 15) * c_qkv + c]) : 0.0f;
-        ushort cur_b = raw_qkvz[c];
+        float p3 = (pos0 >= 3) ? bf16_to_f32(r3) : 0.0f;
+        float p2 = (pos0 >= 2) ? bf16_to_f32(r2) : 0.0f;
+        float p1 = (pos0 >= 1) ? bf16_to_f32(r1) : 0.0f;
         float cur = bf16_to_f32(cur_b);
 
         float acc = w0 * p3;
@@ -8342,16 +8348,19 @@ kernel void qwen4_gdn_decode_core_m1(
         else               v_slm[d] = yb_f;
 
         if (commit_state && (grp == 2 || (hv % gqa) == 0)) {
-            conv_ring[(long)(pos0 & 15) * c_qkv + c] = cur_b;
+            intel_sub_group_block_write_us(conv_ring + (long)(pos0 & 15) * c_qkv + cbase, cur_b);
         }
     } else {
         const int d = lid - 384;
-        z_slm[d] = bf16_to_f32(raw_qkvz[c_qkv + hv * 128 + d]);
+        const int zbase = c_qkv + hv * 128 + (d - lane);
+        z_slm[d] = bf16_to_f32(intel_sub_group_block_read_us(raw_qkvz + zbase));
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    // Phase 2: Exact L2-norm(q), L2-norm(k), and decay/beta in parallel across SG 0, 1, 2 (j*16+lane bank-free!).
-    if (sg == 0) {
+    // Phase 2+3: every SG repeats the q/k L2 and the decay/beta sum (same add order
+    // as the old SG0/SG1/SG2 path) and keeps them in registers. That drops the second
+    // work-group barrier. Four row-dots are issued before the four reductions.
+    {
         const float q_scale = 0.08838834764831845f; // 1 / sqrt(128)
         float8 qv = (float8)(
             q_slm[0 * 16 + lane], q_slm[1 * 16 + lane], q_slm[2 * 16 + lane], q_slm[3 * 16 + lane],
@@ -8359,22 +8368,13 @@ kernel void qwen4_gdn_decode_core_m1(
         );
         float q_sq = sub_group_reduce_add(q4_dot8(qv, qv));
         qv *= (rsqrt(q_sq + 1e-6f) * q_scale);
-        q_slm[0 * 16 + lane] = qv.s0; q_slm[1 * 16 + lane] = qv.s1;
-        q_slm[2 * 16 + lane] = qv.s2; q_slm[3 * 16 + lane] = qv.s3;
-        q_slm[4 * 16 + lane] = qv.s4; q_slm[5 * 16 + lane] = qv.s5;
-        q_slm[6 * 16 + lane] = qv.s6; q_slm[7 * 16 + lane] = qv.s7;
-    } else if (sg == 1) {
         float8 kv = (float8)(
             k_slm[0 * 16 + lane], k_slm[1 * 16 + lane], k_slm[2 * 16 + lane], k_slm[3 * 16 + lane],
             k_slm[4 * 16 + lane], k_slm[5 * 16 + lane], k_slm[6 * 16 + lane], k_slm[7 * 16 + lane]
         );
         float k_sq = sub_group_reduce_add(q4_dot8(kv, kv));
         kv *= rsqrt(k_sq + 1e-6f);
-        k_slm[0 * 16 + lane] = kv.s0; k_slm[1 * 16 + lane] = kv.s1;
-        k_slm[2 * 16 + lane] = kv.s2; k_slm[3 * 16 + lane] = kv.s3;
-        k_slm[4 * 16 + lane] = kv.s4; k_slm[5 * 16 + lane] = kv.s5;
-        k_slm[6 * 16 + lane] = kv.s6; k_slm[7 * 16 + lane] = kv.s7;
-    } else if (sg == 2 && lane == 0) {
+
         float sum_a = 0.0f, sum_b = 0.0f;
         #pragma unroll
         for (int s = 0; s < 16; ++s) {
@@ -8383,26 +8383,11 @@ kernel void qwen4_gdn_decode_core_m1(
         }
         float a_val = bf16_to_f32(intel_convert_bfloat16_as_ushort(sum_a));
         float b_val = bf16_to_f32(intel_convert_bfloat16_as_ushort(sum_b));
-        float a_exp = exp(A_log[hv]);
-        float x_a   = a_val + dt_bias[hv];
+        float a_exp = exp(a_log_v);
+        float x_a   = a_val + dt_b;
         float sp    = (x_a <= 20.0f) ? log(1.0f + exp(x_a)) : x_a;
-        dec_bet[0]  = exp(-a_exp * sp);
-        dec_bet[1]  = 1.0f / (1.0f + exp(-b_val));
-    }
-    barrier(CLK_LOCAL_MEM_FENCE);
-
-    // Phase 3: FP32 DeltaNet recurrence (32 SGs x 4 v-rows = 128 rows), exact j*16+lane bit order.
-    {
-        float8 qv = (float8)(
-            q_slm[0 * 16 + lane], q_slm[1 * 16 + lane], q_slm[2 * 16 + lane], q_slm[3 * 16 + lane],
-            q_slm[4 * 16 + lane], q_slm[5 * 16 + lane], q_slm[6 * 16 + lane], q_slm[7 * 16 + lane]
-        );
-        float8 kv = (float8)(
-            k_slm[0 * 16 + lane], k_slm[1 * 16 + lane], k_slm[2 * 16 + lane], k_slm[3 * 16 + lane],
-            k_slm[4 * 16 + lane], k_slm[5 * 16 + lane], k_slm[6 * 16 + lane], k_slm[7 * 16 + lane]
-        );
-        float dec = dec_bet[0];
-        float bet = dec_bet[1];
+        float dec = exp(-a_exp * sp);
+        float bet = 1.0f / (1.0f + exp(-b_val));
 
         float vv0 = v_slm[v0 + 0];
         float vv1 = v_slm[v0 + 1];
@@ -8410,10 +8395,14 @@ kernel void qwen4_gdn_decode_core_m1(
         float vv3 = v_slm[v0 + 3];
 
         s0 *= dec; s1 *= dec; s2 *= dec; s3 *= dec;
-        float m0 = sub_group_reduce_add(q4_dot8(s0, kv));
-        float m1 = sub_group_reduce_add(q4_dot8(s1, kv));
-        float m2 = sub_group_reduce_add(q4_dot8(s2, kv));
-        float m3 = sub_group_reduce_add(q4_dot8(s3, kv));
+        float d0 = q4_dot8(s0, kv);
+        float d1 = q4_dot8(s1, kv);
+        float d2 = q4_dot8(s2, kv);
+        float d3 = q4_dot8(s3, kv);
+        float m0 = sub_group_reduce_add(d0);
+        float m1 = sub_group_reduce_add(d1);
+        float m2 = sub_group_reduce_add(d2);
+        float m3 = sub_group_reduce_add(d3);
         float del0 = (vv0 - m0) * bet;
         float del1 = (vv1 - m1) * bet;
         float del2 = (vv2 - m2) * bet;
@@ -8423,10 +8412,14 @@ kernel void qwen4_gdn_decode_core_m1(
         s2 = fma((float8)(del2), kv, s2);
         s3 = fma((float8)(del3), kv, s3);
 
-        float o0 = sub_group_reduce_add(q4_dot8(s0, qv));
-        float o1 = sub_group_reduce_add(q4_dot8(s1, qv));
-        float o2 = sub_group_reduce_add(q4_dot8(s2, qv));
-        float o3 = sub_group_reduce_add(q4_dot8(s3, qv));
+        float e0 = q4_dot8(s0, qv);
+        float e1 = q4_dot8(s1, qv);
+        float e2 = q4_dot8(s2, qv);
+        float e3 = q4_dot8(s3, qv);
+        float o0 = sub_group_reduce_add(e0);
+        float o1 = sub_group_reduce_add(e1);
+        float o2 = sub_group_reduce_add(e2);
+        float o3 = sub_group_reduce_add(e3);
 
         if (lane == 0) {
             o_slm[v0 + 0] = bf16_to_f32(f32_to_bf16(o0));
@@ -8443,7 +8436,7 @@ kernel void qwen4_gdn_decode_core_m1(
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    // Phase 4: Per-head gated RMSNorm + sigmoid gate + optional sign x FWHT-128 in SG 0 (0 extra barriers!).
+    // Phase 4: SG 0 only. norm_w / signs / y_out are one 256B block (j*16+lane == us8 lane layout).
     if (sg != 0) return;
     float o_v[8];
     float sq_sg = 0.0f;
@@ -8457,28 +8450,32 @@ kernel void qwen4_gdn_decode_core_m1(
     float t = sub_group_reduce_add((lane < 8) ? sq_sg : 0.0f);
     float inv_r = sub_group_broadcast(rsqrt(t / 128.0f + eps), 0);
     global ushort* yr = y_out + hv * 128;
+    ushort8 nw_u = intel_sub_group_block_read_us8(norm_w);
     if (signs != 0) {
+        uchar8 sgn = intel_sub_group_block_read_uc8((global const uchar*)(signs + (long)hv * 128));
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            const int d = j * 16 + lane;
             float xn = bf16_to_f32(f32_to_bf16(o_v[j] * inv_r));
-            float nw = bf16_to_f32(norm_w[d]);
-            float gate = 1.0f / (1.0f + exp(-z_slm[d]));
+            float nw = bf16_to_f32(nw_u[j]);
+            float gate = 1.0f / (1.0f + exp(-z_slm[j * 16 + lane]));
             ushort yb = f32_to_bf16((xn * nw) * gate);
-            o_v[j] = bf16_to_f32(yb) * (float)signs[hv * 128 + d];
+            o_v[j] = bf16_to_f32(yb) * (float)(char)sgn[j];
         }
         q4o_fwht128_sg16(o_v, lane);
+        ushort8 yb;
         #pragma unroll
-        for (int j = 0; j < 8; ++j) yr[j * 16 + lane] = intel_convert_bfloat16_as_ushort(o_v[j]);
+        for (int j = 0; j < 8; ++j) yb[j] = intel_convert_bfloat16_as_ushort(o_v[j]);
+        intel_sub_group_block_write_us8(yr, yb);
     } else {
+        ushort8 yb;
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            const int d = j * 16 + lane;
             float xn = bf16_to_f32(f32_to_bf16(o_v[j] * inv_r));
-            float nw = bf16_to_f32(norm_w[d]);
-            float gate = 1.0f / (1.0f + exp(-z_slm[d]));
-            yr[d] = f32_to_bf16((xn * nw) * gate);
+            float nw = bf16_to_f32(nw_u[j]);
+            float gate = 1.0f / (1.0f + exp(-z_slm[j * 16 + lane]));
+            yb[j] = f32_to_bf16((xn * nw) * gate);
         }
+        intel_sub_group_block_write_us8(yr, yb);
     }
 }
 
