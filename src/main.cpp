@@ -5393,6 +5393,27 @@ static int run_main(int argc, char** original_argv) {
         if (kv_unified && moe_cache.enabled) {
             moe_cache.reserve_bytes += (kv_pool_bytes > 0) ? kv_pool_bytes : (2ULL << 30);
         }
+        if (prefill_chunk == 0 && !moe_cache.enabled && max_seq >= 4096 && l0.total_vram_bytes_ >= (20ULL << 30)) {
+            // Auto-upgrade to 4096-token prefill chunks when resident weights + KV + post-engine reserves
+            // leave >= 3.5 GiB headroom (M=2048 -> M=4096 scratch delta is ~0.81 GiB).
+            try {
+                const auto census = xe2::qwen4_pp_census(model_dir);
+                uint64_t est_bytes = census.front_extra + census.back_extra;
+                for (uint64_t b : census.layer_bytes) est_bytes += b;
+                const uint64_t kv_per_tok = kv_int8 ? 11520ULL : 23040ULL;
+                const uint64_t kv_est = kv_unified
+                    ? ((kv_pool_bytes > 0) ? kv_pool_bytes : (4ULL << 30))
+                    : ((uint64_t)max_seq * kv_per_tok * (uint64_t)std::max(1, max_concurrent));
+                est_bytes += kv_est;
+                if (!no_vision && !xe2::vision::discover_vision_weights_path(model_dir, vision_path).empty()) {
+                    est_bytes += 1ULL << 30;
+                }
+                if (!dflash_dir.empty()) est_bytes += 1536ULL << 20;
+                if (l0.total_vram_bytes_ > est_bytes + (3584ULL << 20)) {
+                    chunk = 4096;
+                }
+            } catch (...) {}
+        }
         xe2::Qwen4Engine engine(l0, kernel_dir, model_dir, ngram_table_path, max_seq, chunk, 0, 1, nullptr, moe_cache, kv_int8,
                                 0, -1, kv_unified, kv_pool_bytes);
         if (no_graph) engine.use_graph_replay_ = false;
