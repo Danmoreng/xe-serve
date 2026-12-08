@@ -411,7 +411,7 @@ Qwen3HybridEngine::Qwen3HybridEngine(L0Runtime& l0, const std::string& kernel_di
     : l0_(l0), max_seq_(max_seq), kv_quant_(kv_quant), shard_(shard), model_dir_(model_dir), mtp_weights_path_(mtp_weights_path) {
     auto t0 = std::chrono::steady_clock::now();
     load_kernels(kernel_dir);
-    load_config_and_weights(model_dir);
+    load_config_and_weights(model_dir, kernel_dir);
     alloc_scratch_and_kv(prefill_chunk, auto_vram_bytes);
     reset_state();
     if (cfg_.has_mtp && shard_.rank == 0) ensure_lm_head_i8();
@@ -564,7 +564,8 @@ void Qwen3HybridEngine::load_kernels(const std::string& kernel_dir) {
     }
 }
 
-void Qwen3HybridEngine::load_config_and_weights(const std::string& model_dir) {
+void Qwen3HybridEngine::load_config_and_weights(const std::string& model_dir,
+                                               const std::string& kernel_dir) {
     std::ifstream ifs(model_dir + "/config.json");
     if (!ifs) throw std::runtime_error("Cannot open " + model_dir + "/config.json");
     std::string txt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
@@ -623,6 +624,25 @@ void Qwen3HybridEngine::load_config_and_weights(const std::string& model_dir) {
         (cfg_.gdn_num_v_heads % cfg_.gdn_num_k_heads) != 0 ||
         (cfg_.num_heads % cfg_.num_kv_heads) != 0 || (cfg_.num_heads / cfg_.num_kv_heads) > 16) {
         throw std::runtime_error("Unsupported Qwen3Hybrid geometry for compiled kernels (ADR-006)");
+    }
+
+    if (const char* shared = std::getenv("XE_Q3_VERIFY_SHARED_KV");
+        shared != nullptr && shared[0] == '1' && shared[1] == '\0') {
+        if (kv_quant_ != Q3KvQuant::Bf16 || shard_.size != 1) {
+            throw std::runtime_error("XE_Q3_VERIFY_SHARED_KV=1 requires BF16 KV on one GPU");
+        }
+        if (cfg_.num_heads != 24 || cfg_.num_kv_heads != 4 || cfg_.head_dim != 256) {
+            throw std::runtime_error("XE_Q3_VERIFY_SHARED_KV=1 requires Q=24, KV=4, head_dim=256");
+        }
+        try {
+            auto module = l0_.load_module(kernel_dir, "qwen3_verify_shared_kv");
+            k_attn_verify_shared_kv_ = l0_.get_kernel(module, "q3_attn_verify_shared_kv");
+        } catch (const std::runtime_error& e) {
+            throw std::runtime_error(
+                std::string("XE_Q3_VERIFY_SHARED_KV=1: ") + e.what() +
+                "\nBuild the module with ONLY_STEMS=qwen3_verify_shared_kv bash kernels/build_all.sh.");
+        }
+        std::printf("[qwen3_hybrid] Shared-KV Verify enabled (XE_Q3_VERIFY_SHARED_KV=1)\n");
     }
 
     global_.H   = cfg_.hidden_size;
@@ -1729,6 +1749,11 @@ void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm
                                d_q_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, d_positions_,
                                d_mid_o_, d_mid_ml_, d_attn_out_,
                                Hq, Hkv, D, num_splits, sliding_window, ring_cap, attn_scale);
+                } else if (is_verify && M >= 2 && M <= 8 && k_attn_verify_shared_kv_ != nullptr) {
+                    l0_.launch(k_attn_verify_shared_kv_, (uint32_t)num_splits, (uint32_t)Hkv,
+                               (uint32_t)((M + 1) / 2), 96, 1, 1,
+                               d_q_, lw.k_cache, lw.v_cache, d_positions_,
+                               d_mid_o_, d_mid_ml_, d_attn_out_, M, num_splits, attn_scale);
                 } else {
                     l0_.launch(k_attn_dec_, (uint32_t)num_splits, (uint32_t)Hkv, (uint32_t)M,
                                (uint32_t)(gqa * 16), 1, 1,

@@ -107,3 +107,35 @@ Geometry for Qwen3.8-27B: `Hq = 24`, `Hkv = 4`, `D = 256`, `gqa = 6`, `attn_outp
 2. **Cross-Engine Parity vs `vllm-hf-int4-g16-xpu` (`vllm/vllm-openai-xpu:v0.31.0`):** top-1, top-20 logprob diff, KL, and greedy token match on `capital`, `code`, `math`, `spanish`.
 3. **AOT vs `--force-spirv` JIT:** `max_abs_logit == 0.00000000`, `tokens_exact == True`.
 4. **Model-Card Sampling (`temp=1.0, top_p=0.95, top_k=20`, `seed=42`):** `code`, `math`, `reasoning`, `spanish`, `8K`, `32K`, `--suffix-draft 4` (verifying `S_committed` + `conv_ring` rollback exactness!), boundaries (`len=1, 4, 5, 127, 128, 129`), and OOM guard.
+
+### Optional shared-KV Verify
+
+On Qwen3 Hybrid models with 24 query heads, 4 KV heads and head dimension 256,
+DFlash-2 target Verify can share BF16 key/value loads between two adjacent query
+rows. Each row keeps its own causal bounds and split and uses the existing
+Stage-2 reduction. The option applies to contiguous Verify batches of 2–8 rows
+with BF16 KV on a single GPU.
+The default uses the release kernel pack and the original dispatch.
+
+With the normal release pack installed, build the additional module and set the
+option on the Xe-Serve process:
+
+```bash
+ONLY_STEMS=qwen3_verify_shared_kv bash kernels/build_all.sh
+XE_Q3_VERIFY_SHARED_KV=1 ./build/xe-serve serve \
+  --model ./models/target --kernels kernels \
+  --dflash2 ./models/drafter --dflash2-lmhead ./models/drafter/lm_head.safetensors \
+  --draft-k 7 --kv-quant bf16
+```
+
+This builds both Battlemage AOT variants and the portable SPIR-V module. Run
+the model-independent BF16 and causal-mask checks on an available Xe2 device:
+
+```bash
+c++ -std=c++20 -O2 -Wall -Wextra tests/test_qwen3_shared_kv_gpu.cpp \
+  src/l0_runtime.cpp -lze_loader -pthread -o build/test_qwen3_shared_kv_gpu
+build/test_qwen3_shared_kv_gpu kernels
+build/test_qwen3_shared_kv_gpu kernels --force-spirv
+```
+
+Set `XE_SERVE_TS_PROFILE=1` for the optional isolated attention timings.

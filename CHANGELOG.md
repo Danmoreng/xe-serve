@@ -8,6 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- Experimental paired BF16 KV reads for Qwen3 Hybrid DFlash-2 target Verify with `XE_Q3_VERIFY_SHARED_KV=1`. See [the opt-in build and verification instructions](docs/adr/ADR-006-qwen3-hybrid-gdn-dflash2.md#optional-shared-kv-verify).
+
 ## [0.12.0] - 2026-12-09
 
 > **Upgrading from `v0.11.x`?** Start with [`docs/AGENT-UPGRADE-v0.12.0.md`](docs/AGENT-UPGRADE-v0.12.0.md). All **25 AOT kernel modules** (**75 files** across `bmg_g21`, `bmg_g31`, and SPIR-V) compile with **`0 B` register spills**.
