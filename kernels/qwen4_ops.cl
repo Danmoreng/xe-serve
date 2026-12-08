@@ -3429,9 +3429,12 @@ kernel void qwen4_lm_head_i8_gemv_m(
 }
 
 // =========================================================================
-// 14. Wave C2: XMX BF16 QSA Indexer Score (16 queries x 64 groups / WG, causal early-exit)
-//     Replaces scalar FP32 qwen4_qsa_indexer_score_f32 for M > 8 (64x less k_pool BW!)
-//     Grid: (ceil(score_stride / 64), ceil(M / 16), 1), Local: (128, 1, 1)
+// 14. XMX BF16 QSA indexer score. Same grid as before:
+//     (ceil(score_stride/64), ceil(M/16)), Local (128, 1, 1).
+//     Each subgroup owns 16 queries (one per lane) and 8 K-groups.
+//     K is an 8r16x2c read (two K-blocks); Q is that lane's DPAS B.
+//     Head accs take kh = 0,1,2,... then ReLU, then sum heads 0..3.
+//     0 SLM and 0 barriers so all 32 Xe-cores stay occupied.
 // =========================================================================
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_qsa_indexer_score_xmx_bf16(
@@ -3444,101 +3447,97 @@ kernel void qwen4_qsa_indexer_score_xmx_bf16(
 ) {
     int g_wg = (int)get_group_id(0) * 64;
     int m_wg = (int)get_group_id(1) * 16;
-    int lid  = (int)get_local_id(0);
-    int sg   = lid >> 4;
-    int lane = lid & 15;
-    int sg_m = sg >> 2;  // 0..1 (8 queries per SG)
-    int sg_n = sg & 3;   // 0..3 (16 groups per SG)
+    int sg   = (int)get_local_id(0) >> 4;   // 0..7
+    int lane = (int)get_local_id(0) & 15;
+    int m    = m_wg + lane;
+    int g0   = g_wg + sg * 8;
 
-    local int comp_g_arr[16];
-    local int max_cg_slm;
-    if (lid < 16) {
-        int gm = m_wg + lid;
-        comp_g_arr[lid] = (gm < M) ? ((positions[gm] + 1) >> 2) : 0;
-    }
-    barrier(CLK_LOCAL_MEM_FENCE);
-    if (sg == 0) {
-        int mx = sub_group_reduce_max(comp_g_arr[lane]);
-        if (lane == 0) max_cg_slm = mx;
-    }
-    barrier(CLK_LOCAL_MEM_FENCE);
+    int comp = 0;
+    if (m < M) comp = (positions[m] + 1) >> 2;
+    int max_cg = sub_group_reduce_max(comp);
+    // Uniform across the WG: every subgroup holds the same 16 queries.
+    if (g_wg >= max_cg || g_wg >= score_stride) return;
 
-    int rm0 = sg_m * 8;
-    int gn  = sg_n * 16 + lane;
-    int g   = g_wg + gn;
-
-    // Causal early-exit for entire 16x64 upper-triangle block!
-    // qwen4_qsa_topk512_select only reads [0..comp_g-1], so past max_cg_slm requires zero writes.
-    if (g_wg >= max_cg_slm) {
-        return;
-    }
-
-    // Load k_pool[g_wg..g_wg+63, 0..127] ONCE into transposed SLM K_slm_t[64][65] (0 bank conflicts!)
-    local uint   K_slm_t[64][65];
-    local ushort Q_slm[16][128];
-
-    // 128 threads load 64 rows x 16 uint4s (128 ushorts = 8 uint4s? No, 1 uint4 = 8 ushorts -> 16 uint4s/row = 1024 uint4s = 8 per thread)
-    int k_row_base = lid >> 4; // 0..7
-    int k_vec      = lid & 15; // 0..15 (each uint4 = 4 BF16 pairs = 8 ushorts)
-    #pragma unroll
-    for (int p = 0; p < 8; ++p) {
-        int r = k_row_base + p * 8;
-        int gg = g_wg + r;
-        uint4 kv = (gg < max_cg_slm && gg < score_stride)
-                   ? ((global const uint4*)(k_pool + (long)gg * 128))[k_vec]
-                   : (uint4)(0u);
-        int kp0 = k_vec * 4;
-        K_slm_t[kp0 + 0][r] = kv.x;
-        K_slm_t[kp0 + 1][r] = kv.y;
-        K_slm_t[kp0 + 2][r] = kv.z;
-        K_slm_t[kp0 + 3][r] = kv.w;
-    }
-    barrier(CLK_LOCAL_MEM_FENCE);
-
-    float8 sum_acc = (float8)(0.0f);
-    for (int h = 0; h < 4; ++h) {
-        // Load iq_in[m_wg..m_wg+15, h, 0..127]: 16 rows x 16 uint4s = 256 uint4s = 2 per thread
-        #pragma unroll
-        for (int p = 0; p < 2; ++p) {
-            int r = k_row_base + p * 8;
-            int gm = m_wg + r;
-            uint4 qv = (gm < M)
-                       ? ((global const uint4*)(iq_in + ((long)gm * 4 + h) * 128))[k_vec]
-                       : (uint4)(0u);
-            ((local uint4*)&Q_slm[r][0])[k_vec] = qv;
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
-
-        float8 acc = (float8)(0.0f);
-        #pragma unroll
-        for (int kh = 0; kh < 8; ++kh) {
-            int kk = kh * 16;
-            int kp = kh * 8;
-            int8 b_k = (int8)(
-                as_int(K_slm_t[kp + 0][gn]), as_int(K_slm_t[kp + 1][gn]),
-                as_int(K_slm_t[kp + 2][gn]), as_int(K_slm_t[kp + 3][gn]),
-                as_int(K_slm_t[kp + 4][gn]), as_int(K_slm_t[kp + 5][gn]),
-                as_int(K_slm_t[kp + 6][gn]), as_int(K_slm_t[kp + 7][gn])
-            );
-            short8 a_q = (short8)(
-                (short)Q_slm[rm0 + 0][kk + lane], (short)Q_slm[rm0 + 1][kk + lane],
-                (short)Q_slm[rm0 + 2][kk + lane], (short)Q_slm[rm0 + 3][kk + lane],
-                (short)Q_slm[rm0 + 4][kk + lane], (short)Q_slm[rm0 + 5][kk + lane],
-                (short)Q_slm[rm0 + 6][kk + lane], (short)Q_slm[rm0 + 7][kk + lane]
-            );
-            acc = intel_sub_group_bf16_bf16_matrix_mad_k16(a_q, b_k, acc);
-        }
-        sum_acc += fmax(acc, (float8)(0.0f));
-        barrier(CLK_LOCAL_MEM_FENCE);
-    }
-
-    if (g < score_stride) {
+    if (g0 < max_cg && g0 < score_stride) {
         const float inv_s = 0.08838834764831845f;
-        #pragma unroll
-        for (int r = 0; r < 8; ++r) {
-            int gm = m_wg + rm0 + r;
-            if (gm < M && g < comp_g_arr[rm0 + r]) {
-                scores_out[(long)gm * score_stride + g] = sum_acc[r] * inv_s;
+        float8 a0 = (float8)(0.0f), a1 = (float8)(0.0f);
+        float8 a2 = (float8)(0.0f), a3 = (float8)(0.0f);
+        global const uint* q0p = (global const uint*)(iq_in);
+        global const uint* q1p = q0p;
+        global const uint* q2p = q0p;
+        global const uint* q3p = q0p;
+        if (m < M) {
+            global const ushort* qrow = iq_in + (long)m * 512;
+            q0p = (global const uint*)(qrow + 0 * 128);
+            q1p = (global const uint*)(qrow + 1 * 128);
+            q2p = (global const uint*)(qrow + 2 * 128);
+            q3p = (global const uint*)(qrow + 3 * 128);
+        }
+        // Full 8-row block: one 2D read covers kh and kh+1 (cols x+lane and x+16+lane).
+        if (g0 + 8 <= score_stride) {
+            intel_sub_group_2d_block_prefetch_16b_8r16x2c(
+                (global void*)k_pool, 128 * 2, score_stride, 128 * 2, (int2)(0, g0));
+        }
+        for (int t = 0; t < 4; ++t) {
+            ushort raw[16];
+            if (g0 + 8 <= score_stride) {
+                if (t + 1 < 4) {
+                    intel_sub_group_2d_block_prefetch_16b_8r16x2c(
+                        (global void*)k_pool, 128 * 2, score_stride, 128 * 2, (int2)((t + 1) * 32, g0));
+                }
+                intel_sub_group_2d_block_read_16b_8r16x2c(
+                    (global void*)k_pool, 128 * 2, score_stride, 128 * 2, (int2)(t * 32, g0), raw);
+            } else {
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    int g = g0 + r;
+                    if (g < score_stride) {
+                        raw[r]     = k_pool[(long)g * 128 + t * 32 + lane];
+                        raw[8 + r] = k_pool[(long)g * 128 + t * 32 + 16 + lane];
+                    } else {
+                        raw[r] = (ushort)0;
+                        raw[8 + r] = (ushort)0;
+                    }
+                }
+            }
+            short8 ka = as_short8(vload8(0, &raw[0]));
+            short8 kb = as_short8(vload8(0, &raw[8]));
+            int kh = t * 2;
+            int8 h0, h1, h2, h3;
+            if (m < M) {
+                h0 = as_int8(vload8(kh, q0p));
+                h1 = as_int8(vload8(kh, q1p));
+                h2 = as_int8(vload8(kh, q2p));
+                h3 = as_int8(vload8(kh, q3p));
+            } else {
+                h0 = (int8)(0); h1 = (int8)(0); h2 = (int8)(0); h3 = (int8)(0);
+            }
+            a0 = intel_sub_group_bf16_bf16_matrix_mad_k16(ka, h0, a0);
+            a1 = intel_sub_group_bf16_bf16_matrix_mad_k16(ka, h1, a1);
+            a2 = intel_sub_group_bf16_bf16_matrix_mad_k16(ka, h2, a2);
+            a3 = intel_sub_group_bf16_bf16_matrix_mad_k16(ka, h3, a3);
+            if (m < M) {
+                h0 = as_int8(vload8(kh + 1, q0p));
+                h1 = as_int8(vload8(kh + 1, q1p));
+                h2 = as_int8(vload8(kh + 1, q2p));
+                h3 = as_int8(vload8(kh + 1, q3p));
+            }
+            a0 = intel_sub_group_bf16_bf16_matrix_mad_k16(kb, h0, a0);
+            a1 = intel_sub_group_bf16_bf16_matrix_mad_k16(kb, h1, a1);
+            a2 = intel_sub_group_bf16_bf16_matrix_mad_k16(kb, h2, a2);
+            a3 = intel_sub_group_bf16_bf16_matrix_mad_k16(kb, h3, a3);
+        }
+        float8 sum = fmax(a0, (float8)(0.0f));
+        sum += fmax(a1, (float8)(0.0f));
+        sum += fmax(a2, (float8)(0.0f));
+        sum += fmax(a3, (float8)(0.0f));
+        if (m < M) {
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                int g = g0 + r;
+                if (g < comp && g < score_stride) {
+                    scores_out[(long)m * score_stride + g] = sum[r] * inv_s;
+                }
             }
         }
     }
