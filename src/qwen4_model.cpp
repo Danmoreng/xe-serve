@@ -4809,6 +4809,9 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
     constexpr uint64_t kL0Margin = 1024ULL * 1024ULL * 1024ULL;
     constexpr uint64_t kExtraSlack = 8ULL * 1024ULL * 1024ULL;
     if (l0_.total_vram_bytes_ == 0) return 0; // fail closed: unknown VRAM falls back to chunk-major prefill
+    // Map any demand-paged VMEM KV pages needed for this span before sizing layer-major scratch so
+    // alloc_device_bytes_ reflects actual mapped KV and TempDevs can safely borrow unmapped KV reserve.
+    ensure_slot_kv_capacity(active_slot_, pos0 + n_tokens);
     const uint64_t avail_vram = (l0_.total_vram_bytes_ > l0_.alloc_device_bytes_ + kL0Margin + kExtraSlack)
         ? (l0_.total_vram_bytes_ - l0_.alloc_device_bytes_ - kL0Margin - kExtraSlack)
         : 0;

@@ -5429,7 +5429,7 @@ static int run_main(int argc, char** original_argv) {
             // slot cap it at 2 GiB: with more slots the pool is shared and the scheduler evicts idle slots.
             const uint64_t kv_reserve = (kv_pool_bytes > 0) ? kv_pool_bytes
                                       : std::min(kv_all_slots, std::max<uint64_t>(kv_slot_bytes, 2ULL << 30));
-            moe_cache.reserve_bytes += kv_reserve;
+            moe_cache.reserve_bytes += kv_reserve + (64ULL << 20);
             std::fprintf(stderr, "[Qwen4] Unified paged KV reserve for the MoE cache: %.1f MiB (%d slot(s) x %.1f MiB at max_seq %d, kv=%s)\n",
                          (double)kv_reserve / 1048576.0, std::max(1, max_concurrent), (double)kv_slot_bytes / 1048576.0,
                          max_seq, kv_int8 ? "int8" : "bf16");
