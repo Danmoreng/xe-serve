@@ -7868,6 +7868,7 @@ Qwen4TPGroup::Qwen4TPGroup(const std::vector<int>& device_indices,
         l0s_[r] = std::make_unique<L0Runtime>(device_indices[r], shared_ctx);
         if (force_spirv) l0s_[r]->force_spirv_ = true;
     }
+    try {
     peer_p2p_ = true;
     for (int i = 0; i < tp_size_; ++i) {
         for (int j = 0; j < tp_size_; ++j) {
@@ -7972,6 +7973,24 @@ Qwen4TPGroup::Qwen4TPGroup(const std::vector<int>& device_indices,
     }
     h_merged_topk_val_.resize((size_t)ranks_[0]->max_decode_batch_ * 64);
     h_merged_topk_idx_.resize((size_t)ranks_[0]->max_decode_batch_ * 64);
+    } catch (...) {
+        ranks_.clear();
+        if (!l0s_.empty() && l0s_[0]) {
+            auto free_host_usm = [&](void*& p) {
+                if (!p) return;
+                try {
+                    l0s_[0]->free_host(p);
+                } catch (...) {
+                }
+                p = nullptr;
+            };
+            free_host_usm(h_tp_recv_);
+            free_host_usm(h_tp_flags_);
+            free_host_usm(h_tp_ag_);
+        }
+        for (int r = (int)l0s_.size() - 1; r >= 0; --r) l0s_[(size_t)r].reset();
+        throw;
+    }
 }
 
 Qwen4TPGroup::~Qwen4TPGroup() {
@@ -9607,6 +9626,7 @@ Qwen4PPGroup::Qwen4PPGroup(const std::vector<int>& device_indices, bool force_sp
         l0s_[(size_t)s] = std::make_unique<L0Runtime>(device_indices[(size_t)s], s == 0 ? nullptr : l0s_[0]->context_);
         if (force_spirv) l0s_[(size_t)s]->force_spirv_ = true;
     }
+    try {
     peer_p2p_ = true;
     for (int s = 0; s + 1 < pp_size_; ++s)
         if (!L0Runtime::can_access_peer(*l0s_[(size_t)s + 1], *l0s_[(size_t)s])) peer_p2p_ = false;
@@ -9670,6 +9690,18 @@ Qwen4PPGroup::Qwen4PPGroup(const std::vector<int>& device_indices, bool force_sp
         bench_hop(Mbig, 50, meanM, minM);
         std::fprintf(stderr, "[Qwen4-PP%d] hop stage0->1: M=1 (%.1f KiB) mean %.1f us min %.1f us | M=%d (%.2f MiB) mean %.1f us min %.1f us\n",
                      pp_size_, (double)cfg_.hc_dim() * 2 / 1024.0, mean1, min1, Mbig, (double)Mbig * cfg_.hc_dim() * 2 / 1048576.0, meanM, minM);
+    }
+    } catch (...) {
+        ranks_.clear();
+        if (h_hop_ && !l0s_.empty() && l0s_[0]) {
+            try {
+                l0s_[0]->free_host(h_hop_);
+            } catch (...) {
+            }
+            h_hop_ = nullptr;
+        }
+        for (int s = (int)l0s_.size() - 1; s >= 0; --s) l0s_[(size_t)s].reset();
+        throw;
     }
 }
 

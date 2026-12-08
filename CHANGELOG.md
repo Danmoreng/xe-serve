@@ -11,6 +11,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 > The dense Qwen3 hybrid and dense Qwen4 entries below pass the static gates and CPU tests only. GPU runs, speed
 > numbers and the 0-spill build of the changed XeBit3 kernels are still pending.
 
+### Fixed
+- **Multi-GPU shared L0 context teardown:** `Qwen4TPGroup`, `Qwen3HybridTPGroup`, and `Qwen4PPGroup` now unwind constructor failures and destroy `l0s_` in reverse rank order after clearing `ranks_`, avoiding shared-context use-after-free on partial init.
+
 ### Changed
 - **Qwen3 hybrid `--tp 2`:** each GPU projects its own vocabulary rows. Greedy and top-k sampling merge the
   rank-local top-64; full-logit requests still return the global vocabulary. BF16 remains the default.
@@ -35,6 +38,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Qwen4 DFlash-2:** opt-in group-128 W4 drafter projections (`XE_DFLASH_W4=1`), W4 compact head
   (`XE_DFLASH_HEAD_W4=1`), fused INT8 head/top-16 and small BF16 XMX projections. The default does not
   require new kernels. See [build, A/B switches and validation limits](docs/DFLASH2-XMX.md).
+- **`tests/bench_next_release_matrix.py`:** one-command B70 next-release benchmark + greedy parity harness (`--suite all|qwen4|qwen38|flash`, serial GPU jobs, Markdown table + `--json-out`).
 - **`--tp 2` for the Qwen3 hybrid engine**, over direct P2P or host memory (`XE_TP_NO_P2P=1`).
 - **`XE_SERVE_TS_PROFILE=1`** per-kernel timestamps for the Qwen3 hybrid engine.
 - **Dense-MLP Qwen4 checkpoints** (`num_experts` absent or `0`, `model_type` `qwen4` / `qwen4_text`) load and run on

@@ -1742,6 +1742,9 @@ Qwen3HybridTPGroup::Qwen3HybridTPGroup(const std::vector<int>& device_indices, b
         l0s_.push_back(std::make_unique<L0Runtime>(device_indices[r], shared_ctx));
         if (force_spirv) l0s_[r]->force_spirv_ = true;
     }
+    void* h_tp_host_recv = nullptr;
+    void* h_tp_host_flags = nullptr;
+    try {
     for (int i = 0; i < size; ++i) {
         for (int j = 0; j < size; ++j) {
             if (i != j && !L0Runtime::can_access_peer(*l0s_[i], *l0s_[j])) peer_p2p_ = false;
@@ -1821,21 +1824,38 @@ Qwen3HybridTPGroup::Qwen3HybridTPGroup(const std::vector<int>& device_indices, b
         }
     } else {
         const size_t flag_bytes = (size_t)size * 64 * 32 * sizeof(uint32_t);
-        void* h_recv = l0s_[0]->alloc_host_wc(recv_bytes, 64);
-        void* h_flags = l0s_[0]->alloc_host_wc(flag_bytes, 64);
+        h_tp_host_recv = l0s_[0]->alloc_host_wc(recv_bytes, 64);
+        h_tp_host_flags = l0s_[0]->alloc_host_wc(flag_bytes, 64);
         void* h_ag = sp ? l0s_[0]->alloc_host_wc(2 * slot_stride * 2, 64) : nullptr;
-        std::memset(h_flags, 0, flag_bytes);
+        std::memset(h_tp_host_flags, 0, flag_bytes);
         for (const auto& e : ranks_) {
-            e->tp_.h_recv = h_recv;
-            e->tp_.h_flags = h_flags;
+            e->tp_.h_recv = h_tp_host_recv;
+            e->tp_.h_flags = h_tp_host_flags;
             e->tp_.h_ag = h_ag;
             for (ze_kernel_handle_t k : {e->k_tp_ar_host_small_, e->k_tp_ar_host_pipe_, e->k_rs_host_,
                                          e->k_ag_host_, e->k_barrier_host_}) {
-                ze_check(zeKernelSetIndirectAccess(k, ind), "zeKernelSetIndirectAccess(q3 tp_host)");
+                if (k) ze_check(zeKernelSetIndirectAccess(k, ind), "zeKernelSetIndirectAccess(q3 tp_host)");
             }
         }
     }
     for (int r = 1; r < size; ++r) ranks_[0]->peers_.push_back(ranks_[r].get());
+    } catch (...) {
+        ranks_.clear();
+        if (l0s_[0]) {
+            auto free_host_usm = [&](void*& p) {
+                if (!p) return;
+                try {
+                    l0s_[0]->free_host(p);
+                } catch (...) {
+                }
+                p = nullptr;
+            };
+            free_host_usm(h_tp_host_recv);
+            free_host_usm(h_tp_host_flags);
+        }
+        for (int r = (int)l0s_.size() - 1; r >= 0; --r) l0s_[(size_t)r].reset();
+        throw;
+    }
 }
 
 Qwen3HybridTPGroup::~Qwen3HybridTPGroup() {
@@ -1850,7 +1870,8 @@ Qwen3HybridTPGroup::~Qwen3HybridTPGroup() {
         }
     }
     ranks_.clear();
-    while (!l0s_.empty()) l0s_.pop_back(); // rank 0 owns the shared context: destroy it last
+    for (int r = (int)l0s_.size() - 1; r >= 0; --r) l0s_[(size_t)r].reset();
+    l0s_.clear();
 }
 
 uint64_t Qwen3HybridTPGroup::alloc_device_bytes() const {
