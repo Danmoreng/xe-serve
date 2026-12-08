@@ -1,7 +1,9 @@
 #pragma once
+#include "host_profile.hpp"
 #include <level_zero/ze_api.h>
 #include <cstdint>
 #include <cstdio>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -213,6 +215,11 @@ public:
     uint64_t synced_seq_ = 0;
     uint64_t deferred_seq_ = 0;
     uint64_t records_ = 0; // begin_record*() calls: a step that recorded a graph is not a clean timing sample
+    // XE_L0_SPIN_SYNC=1: sync()/sync_queue() poll with a zero timeout (spin, then yield) before they block.
+    bool spin_sync_ = false;
+    std::optional<HostScope> record_phase_; // XE_SERVE_HOST_PROFILE "record", open from begin_record* to the end
+    // Drops a recording that failed: later appends go to the immediate list again.
+    void abort_record() noexcept { active_cl_ = cmdlist_; record_phase_.reset(); }
     uint64_t defer_last_submission() { deferred_seq_ = submit_seq_; return submit_seq_; }
     void wait_submission(uint64_t seq) { if (seq > synced_seq_) sync_queue(); }
     void drain_deferred() { wait_submission(deferred_seq_); }
@@ -249,6 +256,7 @@ public:
 
 private:
     void* alloc_device_impl(size_t bytes, size_t align, bool uncompressed);
+    template <class Wait> ze_result_t host_wait(Wait&& wait); // wait(timeout_ns) -> ze_result_t
     void drain_before_imm_append() {
         if (deferred_seq_ > synced_seq_ && active_cl_ == cmdlist_) sync_queue();
     }

@@ -140,7 +140,9 @@ The CLI prints `[dflash-adaptive-k]` with one `m<M>=<ms>(<samples>)` entry per v
 
 `XE_SERVE_TS_PROFILE=1` prints GPU time per kernel for target forwards (rank 0 under tensor parallelism), drafter propose, drafter ingest, and commit.
 
-Know what the profiler changes before you quote it:
+`XE_SERVE_HOST_PROFILE=1` prints where the engine thread spends host time (`gather`, `record`, `submit`, `sync`, `topk_merge`, `accept`, `commit`, `idle`, `other`). Phases do not overlap, so they add up to `wall`. It leaves graph replay and deferral on. `record` above zero in a steady decode window means a step is not hitting a recorded list.
+
+Know what the profiler changes before you quote it (this list is about the GPU timestamp profiler):
 
 - It turns graph replay off, so `host_wall` and gaps include launch overhead that production does not pay. On `2× B70`, production serial decode took 6.29 ms per token. The profiled GPU span alone was 6.65 ms.
 - It turns deferral off, so commit and ingest show up alone. The production `draft` timer includes deferred commit, ingest, and propose.

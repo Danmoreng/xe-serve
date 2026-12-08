@@ -1,5 +1,6 @@
 #include <algorithm>
 #include "l0_runtime.hpp"
+#include "spin_wait.hpp"
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -302,6 +303,7 @@ L0Runtime::L0Runtime(int device_idx, ze_context_handle_t shared_ctx) {
     if (const char* e = std::getenv("XE_SERVE_TS_PROFILE")) {
         if (e[0] == '1') ts_init(16384);
     }
+    if (const char* e = std::getenv("XE_L0_SPIN_SYNC")) spin_sync_ = (e[0] == '1');
 }
 
 bool L0Runtime::try_drain_for_teardown() noexcept {
@@ -697,6 +699,7 @@ void L0Runtime::event_host_reset(ze_event_handle_t ev) {
 }
 
 void L0Runtime::event_host_sync(ze_event_handle_t ev) {
+    const HostScope prof(HostPhase::Sync);
     ze_check(zeEventHostSynchronize(ev, UINT64_MAX), "zeEventHostSynchronize");
 }
 
@@ -756,6 +759,7 @@ void L0Runtime::ccs_barrier_signal(ze_event_handle_t ev) {
 }
 
 void L0Runtime::sync_bcs() {
+    const HostScope prof(HostPhase::Sync);
     if (copy_cl_) ze_check(zeCommandListHostSynchronize(copy_cl_, UINT64_MAX), "sync_bcs");
 }
 
@@ -789,11 +793,20 @@ void L0Runtime::barrier() {
     ze_check(zeCommandListAppendBarrier(active_cl_, nullptr, 0, nullptr), "barrier");
 }
 
+template <class Wait> ze_result_t L0Runtime::host_wait(Wait&& wait) {
+    if (!spin_sync_) return wait(UINT64_MAX);
+    using std::chrono::microseconds;
+    return spin_then_block(ZE_RESULT_NOT_READY, microseconds(200), microseconds(20000),
+                           [&] { return wait(0); }, [&] { return wait(UINT64_MAX); });
+}
+
 void L0Runtime::sync() {
-    ze_check(zeCommandListHostSynchronize(cmdlist_, UINT64_MAX), "sync");
+    const HostScope prof(HostPhase::Sync);
+    ze_check(host_wait([this](uint64_t ns) { return zeCommandListHostSynchronize(cmdlist_, ns); }), "sync");
 }
 
 ze_command_list_handle_t L0Runtime::begin_record() {
+    record_phase_.emplace(HostPhase::Record);
     ze_command_list_desc_t desc{}; desc.stype = ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC;
     desc.commandQueueGroupOrdinal = compute_ord_;
     desc.flags = ZE_COMMAND_LIST_FLAG_IN_ORDER;
@@ -807,6 +820,7 @@ ze_command_list_handle_t L0Runtime::begin_record() {
 
 
 ze_command_list_handle_t L0Runtime::begin_record_ooo() {
+    record_phase_.emplace(HostPhase::Record);
     ze_command_list_desc_t desc{}; desc.stype = ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC;
     desc.commandQueueGroupOrdinal = compute_ord_;
     desc.flags = 0; // Out-of-order: caller places explicit barriers only at true dependencies!
@@ -821,16 +835,19 @@ ze_command_list_handle_t L0Runtime::begin_record_ooo() {
 void L0Runtime::end_record(ze_command_list_handle_t cl) {
     ze_check(zeCommandListClose(cl), "zeCommandListClose");
     active_cl_ = cmdlist_;
+    record_phase_.reset();
 }
 
 void L0Runtime::submit_recorded(ze_command_list_handle_t cl) {
+    const HostScope prof(HostPhase::Submit);
     ze_check(zeCommandQueueExecuteCommandLists(queue_, 1, &cl, nullptr), "zeCommandQueueExecuteCommandLists");
     ++submit_seq_;
 }
 
 void L0Runtime::sync_queue() {
+    const HostScope prof(HostPhase::Sync);
     const uint64_t seq = submit_seq_;
-    ze_check(zeCommandQueueSynchronize(queue_, UINT64_MAX), "zeCommandQueueSynchronize");
+    ze_check(host_wait([this](uint64_t ns) { return zeCommandQueueSynchronize(queue_, ns); }), "zeCommandQueueSynchronize");
     synced_seq_ = seq;
 }
 

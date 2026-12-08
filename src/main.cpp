@@ -2289,6 +2289,7 @@ private:
         st.finish_reason = j->finish_reason;
         free_slots.push_back(j->slot_id);
         j->finish_with_stats(st);
+        xe2::host_profile_report("scheduler window");
     }
 
     void save_dflash_snapshot(Job& job, int len) {
@@ -2413,6 +2414,7 @@ private:
             int accepted = 0;
             int bonus = 0;
             try {
+                const xe2::HostScope accept_phase(xe2::HostPhase::Accept);
                 for (; accepted < draft.k; ++accepted) {
                     const int row = draft.row + accepted;
                     const int candidate = tokens[row + 1];
@@ -2623,6 +2625,7 @@ private:
             int accepted = 0;
             int bonus = 0;
             try {
+                const xe2::HostScope accept_phase(xe2::HostPhase::Accept);
                 for (; accepted < draft.k; ++accepted) {
                     const int row = draft.row + accepted;
                     const int candidate = tokens[row + 1];
@@ -2760,6 +2763,7 @@ private:
             {
                 std::unique_lock<std::mutex> lk(mu_);
                 if (active.empty()) {
+                    const xe2::HostScope idle_phase(xe2::HostPhase::Idle);
                     cv_.wait(lk, [&]() { return stop_ || !pending_.empty(); });
                     if (stop_ && pending_.empty()) break;
                 }
@@ -3190,6 +3194,7 @@ private:
                 v_toks[0] = j->cur_tok; v_pos[0] = j->cur_pos;
                 for (int d = 0; d < k_want; ++d) { v_toks[1 + d] = draft_toks[d]; v_pos[1 + d] = j->cur_pos + 1 + d; }
                 engine_.forward_batch(v_toks.data(), v_pos.data(), M_ver, v_next.data(), true, nullptr, true);
+                std::optional<xe2::HostScope> accept_phase(std::in_place, xe2::HostPhase::Accept);
                 int n_acc = 0, bonus = 0;
                 if (!do_sample) {
                     for (int d = 0; d < k_want; ++d) { if (v_next[d] == draft_toks[d]) ++n_acc; else break; }
@@ -3231,6 +3236,7 @@ private:
                     }
                 }
                 j->thinking_budget.apply_verify(draft_toks.data(), n_acc, bonus);
+                accept_phase.reset();
                 engine_.commit_verify(v_toks.data(), j->cur_pos, 1 + n_acc, /*defer=*/true);
                 j->spec_drafted += k_want;
                 j->spec_accepted += n_acc;
@@ -3435,6 +3441,7 @@ static int run_qwen4_session(EngineT& engine,
     const bool use_mtp = (mtp_k > 0 && engine.cfg_.has_mtp);
     xe2::Sampler sampler(sp, prompt);
 
+    xe2::host_profile_reset();
     auto t_pre0 = std::chrono::steady_clock::now();
     std::vector<float> logits_host;
     if ((do_sample && !use_gpu_topk) || !dump_logits_path.empty()) {
@@ -3548,6 +3555,7 @@ static int run_qwen4_session(EngineT& engine,
         checkpoint.save(pos, engine, use_mtp);
     }
     auto t_pre1 = std::chrono::steady_clock::now();
+    xe2::host_profile_report("prefill");
     double prefill_ms = std::chrono::duration<double, std::milli>(t_pre1 - t_pre0).count();
 
     std::vector<int> gen;
@@ -3595,6 +3603,7 @@ static int run_qwen4_session(EngineT& engine,
     std::vector<int> last_accepted_toks;
     std::vector<int> last_accepted_pos;
 
+    xe2::host_profile_reset();
     auto t_dec0 = std::chrono::steady_clock::now();
     while (!hit_eos && (int)gen.size() < max_tokens && pos < engine.max_seq_) {
         int remaining = max_tokens - (int)gen.size();
@@ -3696,6 +3705,7 @@ static int run_qwen4_session(EngineT& engine,
             engine.forward_batch(v_toks.data(), v_pos.data(), M_ver, next_toks.data(),
                                  /*compute_lm_head=*/true, nullptr, /*is_verify=*/true);
 
+            std::optional<xe2::HostScope> accept_phase(std::in_place, xe2::HostPhase::Accept);
             int n_acc = 0;
             int bonus = 0;
             if (!do_sample) {
@@ -3744,6 +3754,7 @@ static int run_qwen4_session(EngineT& engine,
                     bonus = sampler.sample_one(logits_host.data() + (size_t)k_want * vocab_size, vocab_size, sp);
                 }
             }
+            accept_phase.reset();
             auto tv1 = std::chrono::steady_clock::now();
             verify_ms += std::chrono::duration<double, std::milli>(tv1 - tv0).count();
 
@@ -3813,6 +3824,7 @@ static int run_qwen4_session(EngineT& engine,
         }
     }
     auto t_dec1 = std::chrono::steady_clock::now();
+    xe2::host_profile_report("decode");
     double dec_ms = std::chrono::duration<double, std::milli>(t_dec1 - t_dec0).count();
     int gen_after_first = (int)gen.size() - 1;
     double tok_s = (gen_after_first > 0 && dec_ms > 0.0) ? (gen_after_first * 1000.0 / dec_ms) : 0.0;
@@ -3968,6 +3980,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
                                   !(std::getenv("XE_DFLASH_NO_SUFFIX_FIRST") != nullptr &&
                                     std::string(std::getenv("XE_DFLASH_NO_SUFFIX_FIRST")) == "1");
 
+    xe2::host_profile_reset();
     auto t_pre0 = std::chrono::steady_clock::now();
     std::vector<float> logits_host;
     if ((do_sample && !use_gpu_topk) || !dump_logits_path.empty()) {
@@ -4077,6 +4090,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
             checkpoint.save_dflash(pos, engine, df);
     }
     auto t_pre1 = std::chrono::steady_clock::now();
+    xe2::host_profile_report("prefill");
     double prefill_ms = std::chrono::duration<double, std::milli>(t_pre1 - t_pre0).count();
 
     if (io.thinking_budget) first_tok = io.thinking_budget->apply_step(first_tok);
@@ -4146,6 +4160,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
     int  prefetched_k = 0;
     xe2::SuffixMatch prefetched_suffix_first{};
 
+    xe2::host_profile_reset();
     auto t_dec0 = std::chrono::steady_clock::now();
     while (!hit_eos && (int)gen.size() < max_tokens && pos < engine.max_seq_) {
         const int remaining = max_tokens - (int)gen.size();
@@ -4291,6 +4306,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
         }
         engine.forward_batch(v_toks.data(), v_pos.data(), m_ver, next_toks.data(),
                              /*compute_lm_head=*/true, nullptr, /*is_verify=*/true, /*compute_topk=*/use_gpu_topk);
+        std::optional<xe2::HostScope> accept_phase(std::in_place, xe2::HostPhase::Accept);
         int n_acc = 0;
         int bonus = 0;
         if (!do_sample) {
@@ -4332,6 +4348,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
                     : sampler.sample_one(logits_host.data() + (size_t)k * vocab_size, vocab_size, sp);
             }
         }
+        accept_phase.reset();
         auto tv1 = std::chrono::steady_clock::now();
         verify_ms += std::chrono::duration<double, std::milli>(tv1 - td1).count();
 
@@ -4412,6 +4429,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
     if (prefetched_propose && !prefetched_eager) df.sync_propose();
     if (defer) engine.drain_deferred(); // the last step's commit / ingest
     auto t_dec1 = std::chrono::steady_clock::now();
+    xe2::host_profile_report("decode");
     double dec_ms = std::chrono::duration<double, std::milli>(t_dec1 - t_dec0).count();
     int gen_after_first = (int)gen.size() - 1;
     double tok_s = (gen_after_first > 0 && dec_ms > 0.0) ? (gen_after_first * 1000.0 / dec_ms) : 0.0;

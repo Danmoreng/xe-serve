@@ -5,6 +5,7 @@
 // Hyper-Connections (hc_count=4), Sigmoid-GDN (30L), QSA Sparse Attention (10L),
 // 256-Expert MoE + Gated Shared Expert (40L), and Native Lossless MTP + XeBit4 Shadow Head.
 
+#include "host_profile.hpp"
 #include "l0_runtime.hpp"
 #include "qwen4_mlp_geometry.hpp"
 #include "qwen4_moe_residency.hpp"

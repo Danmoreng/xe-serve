@@ -9,8 +9,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 > The dense Qwen3 hybrid and dense Qwen4 entries below pass the static gates and CPU tests only. GPU runs, speed
-> numbers and the 0-spill build of the changed XeBit3 kernels are still pending. The graph-cache and host-stall entries
-> have not run on a GPU either.
+> numbers and the 0-spill build of the changed XeBit3 kernels are still pending. The host-pipeline entries (graph
+> cache, deferred commits, PLE gather, profiler, spin sync) have not run on a GPU either.
 
 ### Fixed
 - **Multi-GPU shared L0 context teardown:** `Qwen4TPGroup`, `Qwen3HybridTPGroup`, and `Qwen4PPGroup` now unwind constructor failures and destroy `l0s_` in reverse rank order after clearing `ranks_`, avoiding shared-context use-after-free on partial init.
@@ -39,6 +39,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   the ring cannot overwrite it out of order.
 
 ### Added
+- **`XE_SERVE_HOST_PROFILE=1`** prints host time per phase (`gather`, `record`, `submit`, `sync`, `topk_merge`,
+  `accept`, `commit`, `idle`, `other`) for the Qwen4 prefill, decode and serve windows. GPU kernels and graph replay
+  are not changed by it.
+- **`XE_L0_SPIN_SYNC=1`** (A/B only): host waits poll for `200 us`, then yield between polls, before blocking after
+  `20 ms`. The compute-runtime source already polls inside a blocking wait, so no gain is expected.
 - **Extended single-stream Qwen4 speculative drafting (`--dflash-k 1..15`, hybrid `--dflash` + `--suffix-draft`, 2-block chained DFlash-2, `M = 9..16` bit-exact recorded-CL verify/commit):**
   - Extends single-slot verify/commit recorded command-list graphs (`graph_verify_`, `graph_commit_`), `raw_qkv_save` / `ab_save` buffers, and `exact_m1` decode/verify kernel paths (grouped BF16 XMX MoE, exact FP32 `exp()` HC, PLE, GDN conv/step, BF16 linear `N <= 1024`) to `M = 9..16` (TP=1 & TP=2) without falling back to prefill `tile64` or `native_exp`, preserving `ndiff = 0` vs `M = 1` serial greedy with zero kernel `.cl` rebuilds.
   - Extends `Qwen4DFlash2Drafter` with recorded `n = 1..16` `ingest_context(defer=true)` and non-destructive 2-block chained drafting (`ring_cap = 2 * sliding_window = 4096` + `propose_chained`), plus `SuffixDrafter::match_tail` (hybrid DFlash-2 + suffix continuation & Suffix-First fast path skipping GPU drafting on `>= 6`-gram matches).

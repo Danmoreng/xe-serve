@@ -1,9 +1,12 @@
-// CPU test of the step-graph cache keys.
-//   g++ -std=c++20 -O2 -Wall -Wextra -Isrc tests/test_host_pipeline_cpu.cpp -o /tmp/test_host_pipeline_cpu && /tmp/test_host_pipeline_cpu
+// CPU test of the host pipeline pieces: step-graph cache keys, phase timing and the spin wait.
+//   g++ -std=c++20 -O2 -Wall -Wextra -Isrc -pthread tests/test_host_pipeline_cpu.cpp -o /tmp/test_host_pipeline_cpu && /tmp/test_host_pipeline_cpu
+#include "host_profile.hpp"
 #include "qwen4_step_graph.hpp"
+#include "spin_wait.hpp"
 
-#include <algorithm>
 #include <cstdio>
+#include <string>
+#include <thread>
 #include <unordered_map>
 
 static int g_fail = 0;
@@ -67,8 +70,42 @@ static void test_step_graph_keys() {
     replay_prompt(small, 6000, 2048, 0, 1500);
 }
 
+static void test_host_profile() {
+    HostProfile& p = HostProfile::local();
+    p.reset();
+    const HostPhase outer = p.enter(HostPhase::Commit);
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    const HostPhase inner = p.enter(HostPhase::Sync);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    p.leave(inner);
+    p.leave(outer);
+    CHECK(p.count(HostPhase::Commit) == 1 && p.count(HostPhase::Sync) == 1);
+    CHECK(p.ms(HostPhase::Sync) >= 19.0);
+    CHECK(p.ms(HostPhase::Commit) >= 1.5 && p.ms(HostPhase::Commit) < 19.0); // the nested wait is not counted twice
+    const std::string s = p.summary();
+    CHECK(s.find("sync=") != std::string::npos && s.find("commit=") != std::string::npos);
+    CHECK(s.find("other=") != std::string::npos && s.rfind("wall=", 0) == 0);
+}
+
+static void test_spin_wait() {
+    using std::chrono::microseconds;
+    int queries = 0, blocks = 0;
+    auto block = [&] { ++blocks; return 7; };
+    // Completes while polling.
+    CHECK(spin_then_block(1, microseconds(1000), microseconds(100000), [&] { return ++queries < 5 ? 1 : 0; }, block) == 0);
+    CHECK(queries == 5 && blocks == 0);
+    // Still busy at the limit: blocks once and returns the blocking result.
+    CHECK(spin_then_block(1, microseconds(50), microseconds(500), [] { return 1; }, block) == 7);
+    CHECK(blocks == 1);
+    // An error from the query comes straight back.
+    CHECK(spin_then_block(1, microseconds(1000), microseconds(100000), [] { return -3; }, block) == -3);
+    CHECK(blocks == 1);
+}
+
 int main() {
     test_step_graph_keys();
+    test_host_profile();
+    test_spin_wait();
     if (g_fail) {
         std::fprintf(stderr, "test_host_pipeline_cpu: %d failures\n", g_fail);
         return 1;

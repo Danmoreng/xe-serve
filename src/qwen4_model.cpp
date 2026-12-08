@@ -3039,6 +3039,7 @@ void Qwen4Engine::prefetch_next_chunk(PrefillPrefetchHint hint, int M, bool is_v
 
 void Qwen4Engine::gather_host_inputs(const int* tok_ids, int pos0, int M, bool commit_hist) {
     check_not_poisoned();
+    const HostScope prof(HostPhase::Gather);
     const bool use_vis = vision_ctx_.active();
     if (commit_hist && !use_vis && M > max_decode_batch_ && prefetch_ready_bank_ >= 0 &&
         prefetch_pos0_ == pos0 && prefetch_M_ == M &&
@@ -5353,7 +5354,7 @@ void Qwen4Engine::moe_cache_rollback_on_error() noexcept {
 void Qwen4Engine::recover_step_on_error(bool sync_replay_queue) noexcept {
     invalidate_prefill_prefetch();
     cancel_async_rank_snapshot();
-    l0_.active_cl_ = l0_.cmdlist_;
+    l0_.abort_record();
     bool queue_drained = true;
     if (sync_replay_queue || transient_cl_ != nullptr) {
         try { l0_.sync_queue(); } catch (...) { fatal_dma_fault_ = true; queue_drained = false; }
@@ -7303,7 +7304,10 @@ void Qwen4Engine::forward_batch(const int* tok_ids, const int* positions, int M,
     auto t_ts0 = std::chrono::steady_clock::now();
     if (l0_.ts_enabled_) l0_.ts_begin();
     try {
-        enqueue_step_body(M, bucket, compute_lm_head, is_verify, topk);
+        {
+            const HostScope prof(HostPhase::Submit);
+            enqueue_step_body(M, bucket, compute_lm_head, is_verify, topk);
+        }
         if (compute_lm_head && dump_last_logits != nullptr) {
             int lm_M = is_verify ? M : 1;
             void* last_lg = static_cast<float*>(d_logits_) + (size_t)(lm_M - 1) * cfg_.vocab_size;
@@ -7311,7 +7315,10 @@ void Qwen4Engine::forward_batch(const int* tok_ids, const int* positions, int M,
         }
         // Overlap CPU embed + PLE n-gram gather of the next prefill chunk into the idle host staging bank
         // while the GPU executes the current chunk on the immediate command list.
-        prefetch_next_chunk(hint, M, is_verify, compute_lm_head);
+        {
+            const HostScope prof(HostPhase::Gather);
+            prefetch_next_chunk(hint, M, is_verify, compute_lm_head);
+        }
         l0_.sync();
         if (compute_lm_head && dump_last_logits != nullptr) {
             std::memcpy(dump_last_logits, logits_d2h_stage_.get(), (size_t)cfg_.vocab_size * sizeof(float));
@@ -7393,6 +7400,7 @@ ze_command_list_handle_t Qwen4Engine::get_or_record_commit_graph(int n_commit, i
 
 void Qwen4Engine::commit_verify(const int* tok_ids, int pos0, int n_commit, bool defer, int verify_row) {
     check_not_poisoned();
+    const HostScope prof(HostPhase::Commit);
     const int max_c = std::min(max_decode_batch_, kMaxSingleVerifyM);
     if (n_commit <= 0 || n_commit > max_c || verify_row < 0 || verify_row + n_commit > max_decode_batch_) {
         throw std::runtime_error("commit_verify n_commit out of range");
@@ -7742,6 +7750,7 @@ void Qwen4Engine::enqueue_tp_allreduce(void* buf, int M) {
 void Qwen4Engine::copy_host_stage_from(const Qwen4Engine& src, int M) {
     check_not_poisoned();
     src.check_not_poisoned();
+    const HostScope prof(HostPhase::Gather);
     std::memcpy(h_pos_stage_, src.h_pos_stage_, (size_t)M * sizeof(int));
     std::memcpy(h_emb_stage_, src.h_emb_stage_, (size_t)M * cfg_.hidden_size * 2);
     std::memcpy(h_ple_stage_, src.h_ple_stage_, (size_t)M * cfg_.ple_embed_dim * 2);
@@ -8370,6 +8379,7 @@ void Qwen4TPGroup::forward_batch(const int* tok_ids, const int* positions, int M
 }
 
 void Qwen4TPGroup::merge_rank_topk(int rows, int* out_next_tokens) {
+    const HostScope prof(HostPhase::TopkMerge);
     std::vector<Topk64Shard> shards;
     shards.reserve((size_t)tp_size_);
     for (const auto& rk : ranks_) shards.push_back({rk->h_topk_val_, rk->h_topk_idx_, rk->vocab_start_});
@@ -8385,6 +8395,7 @@ void Qwen4TPGroup::commit_verify(const int* tok_ids, int pos0, int n_commit, boo
     if (n_commit <= 0 || n_commit > max_c || verify_row < 0 || verify_row + n_commit > max_decode_batch_) {
         throw std::runtime_error("commit_verify n_commit out of range");
     }
+    const HostScope prof(HostPhase::Commit);
     for (int r = 0; r < tp_size_; ++r) {
         ranks_[r]->stage_commit_positions(tok_ids, pos0, n_commit);
     }
@@ -8855,6 +8866,7 @@ void Qwen4Engine::copy_slot_mtp_h(int slot_id, int n_rows) {
 void Qwen4Engine::gather_multi_slot_host_inputs(const int* slot_ids, const int* tok_ids,
                                                 const int* positions, int M, bool verify) {
     check_not_poisoned();
+    const HostScope prof(HostPhase::Gather);
     active_stage_bank_ = 0;
     if (prefetch_ready_bank_ == 0) prefetch_ready_bank_ = -1; // bank 0 (h_emb_stage_/h_pos_stage_) is overwritten below
     const int H = cfg_.hidden_size;
@@ -9460,7 +9472,7 @@ void Qwen4Engine::prepare_multi_slot_cl(const int* slot_ids, const int* position
                 l0_.end_record(cl);
                 graph = graph_multi_slot_.emplace(key, CachedGraph{cl, 0}).first;
             } catch (...) {
-                l0_.active_cl_ = l0_.cmdlist_;
+                l0_.abort_record();
                 if (cl != nullptr) {
                     try { l0_.destroy_recorded(cl); } catch (...) {}
                 }
@@ -9479,7 +9491,7 @@ void Qwen4Engine::prepare_multi_slot_cl(const int* slot_ids, const int* position
             enqueue_multi_slot_step_body(slot_ids, positions, M, compute_topk, verify);
             l0_.end_record(cl);
         } catch (...) {
-            l0_.active_cl_ = l0_.cmdlist_;
+            l0_.abort_record();
             if (cl != nullptr) {
                 try { l0_.destroy_recorded(cl); } catch (...) {}
             }
