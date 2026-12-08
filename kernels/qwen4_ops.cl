@@ -1,6 +1,7 @@
 #pragma OPENCL FP_CONTRACT OFF
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
+#pragma OPENCL EXTENSION cl_intel_subgroups_char : enable
 // Qwen4-35B-A3B Native Xe2 OpenCL Kernels (ADR-008)
 // Target: Intel Arc Pro B50/B60 (bmg_g21), B65/B70 (bmg_g31), portable SPIR-V
 // Gate: 0 register spills across all kernels.
@@ -6889,8 +6890,19 @@ kernel void qwen4_actq8_rows(
     const int lane = lid & 15;
     global const ushort* xr = X + (long)m * K;
 
+    // Up to 5 blocks per sub-group (K <= 10240) stay in registers across the max reduction: one read per element.
     float lmax = 0.0f;
-    for (int b = sg * 128; b < K; b += 16 * 128) {
+    ushort8 xc[5];
+    #pragma unroll
+    for (int c = 0; c < 5; ++c) {
+        const int b = (sg + 16 * c) * 128;
+        if (b < K) {
+            xc[c] = intel_sub_group_block_read_us8(xr + b);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) lmax = fmax(lmax, fabs(bf16_to_f32(xc[c][j])));
+        }
+    }
+    for (int b = (sg + 16 * 5) * 128; b < K; b += 16 * 128) {
         const ushort8 xv = intel_sub_group_block_read_us8(xr + b);
         #pragma unroll
         for (int j = 0; j < 8; ++j) lmax = fmax(lmax, fabs(bf16_to_f32(xv[j])));
@@ -6905,14 +6917,24 @@ kernel void qwen4_actq8_rows(
     if (lid == 0) X_sx[m] = amax / 127.0f;
     const float inv_s = 127.0f / amax;
 
-    global char* dr = X_i8 + (long)m * K;
-    for (int b = sg * 128; b < K; b += 16 * 128) {
-        const ushort8 xv = intel_sub_group_block_read_us8(xr + b);
-        #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            dr[b + j * 16 + lane] = (char)(int)rint(clamp(bf16_to_f32(xv[j]) * inv_s, -127.0f, 127.0f));
-        }
+    // One uchar block store per 128 elements: lane l, element j is byte j * 16 + l.
+    global uchar* dr = (global uchar*)X_i8 + (long)m * K;
+    #define Q4_ACTQ8_STORE(XV, B) { \
+        uchar o[8]; \
+        _Pragma("unroll") \
+        for (int j = 0; j < 8; ++j) o[j] = (uchar)(char)(int)rint(clamp(bf16_to_f32(XV[j]) * inv_s, -127.0f, 127.0f)); \
+        intel_sub_group_block_write_uc8(dr + (B), vload8(0, o)); \
     }
+    #pragma unroll
+    for (int c = 0; c < 5; ++c) {
+        const int b = (sg + 16 * c) * 128;
+        if (b < K) Q4_ACTQ8_STORE(xc[c], b);
+    }
+    for (int b = (sg + 16 * 5) * 128; b < K; b += 16 * 128) {
+        const ushort8 xv = intel_sub_group_block_read_us8(xr + b);
+        Q4_ACTQ8_STORE(xv, b);
+    }
+    #undef Q4_ACTQ8_STORE
 }
 
 // Y [M, N] = bf16( (sum_k X_i8[m, k] * W[n, k]) * X_sx[m] * W_sc[n] ), M <= 8.
