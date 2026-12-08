@@ -81,6 +81,10 @@ struct HttpServerConfig {
     std::string model_family;
     std::string device_name;
     double vram_gib = 0.0;
+    // Dynamic VRAM observability. vram_bytes is the accurate live total (including demand-paged KV);
+    // kv_pool_vram_bytes reports the physical pages currently held by unified KV pools. Both optional.
+    std::function<uint64_t()> vram_bytes;
+    std::function<uint64_t()> kv_pool_vram_bytes;
     int max_seq = 4096;
     int max_concurrent = 1;
     size_t max_body_bytes = 64ULL * 1024ULL * 1024ULL; // --max-body-mb (default 64 MiB for Vision & 256K+ prompts)
@@ -99,6 +103,9 @@ struct HttpServerConfig {
     std::function<uint64_t()> prefix_cache_bytes;
     // Capture-refusal telemetry. Null when the backend has no Tier-2 cache to report on.
     std::function<xe2::Q4CaptureRefusalStats()> prefix_cache_refusals;
+    // Unified KV pool scheduler counters. Null when the backend has no unified paged KV pool.
+    std::function<uint64_t()> kv_pool_preemptions;
+    std::function<uint64_t()> kv_pool_exhausted;
     bool vision = false;
     int vision_vram_mib = 0;
     int loop_depth = 1;

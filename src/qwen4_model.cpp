@@ -4,6 +4,7 @@
 #include "hadamard_signs.hpp"
 #include "json_mini.hpp"
 #include "qwen4_i8_tiers.hpp"
+#include "qwen4_kv_pool.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -8636,6 +8637,9 @@ void Qwen4TPGroup::restore_prefix_entry(const Q4PrefixEntry& entry) {
     if ((int)entry.ranks.size() != tp_size_) {
         throw std::runtime_error("Qwen4TPGroup::restore_prefix_entry: rank count mismatch");
     }
+    for (int r = 0; r < tp_size_; ++r) {
+        ranks_[(size_t)r]->ensure_slot_kv_capacity(ranks_[(size_t)r]->active_slot_, (int)entry.tokens.size());
+    }
     std::vector<std::thread> ths;
     std::vector<std::exception_ptr> errs((size_t)tp_size_);
     ths.reserve((size_t)tp_size_);
@@ -9107,11 +9111,11 @@ void Qwen4Engine::init_slot_pool(int max_slots) {
             }
         }
     }
-    if (kv_unified_ && l0_.vmem_ready_) {
+    if (kv_unified_ && l0_.vmem_ready()) {
         const size_t chunk = l0_.vmem_chunk_bytes();
         const size_t safety = (size_t)vram_reserve_kv_pool_bytes(l0_.total_vram_bytes_);
-        const size_t fixed_used = (l0_.alloc_device_bytes_ >= l0_.vmem_phys_.size() * chunk)
-                                  ? (l0_.alloc_device_bytes_ - l0_.vmem_phys_.size() * chunk) : l0_.alloc_device_bytes_;
+        const size_t fixed_used = (l0_.alloc_device_bytes_ >= l0_.vmem_physical_chunks() * chunk)
+                                  ? (l0_.alloc_device_bytes_.load(std::memory_order_relaxed) - l0_.vmem_physical_chunks() * chunk) : l0_.alloc_device_bytes_.load(std::memory_order_relaxed);
         size_t avail = (l0_.total_vram_bytes_ > fixed_used + safety) ? (l0_.total_vram_bytes_ - fixed_used - safety) : (256ULL << 20);
         size_t target_pool = (kv_pool_bytes_ > 0) ? std::min(kv_pool_bytes_, avail) : avail;
         // Never cap higher than what all slots x max_seq could ever map.
@@ -9129,15 +9133,15 @@ void Qwen4Engine::init_slot_pool(int max_slots) {
             if (kv_scaled()) per_slot_max_chunks += 2 * ((kv_scale_full + chunk - 1) / chunk);
         }
         const size_t all_slots_chunks = per_slot_max_chunks * (size_t)max_slots;
-        size_t clamped_chunks = std::max(l0_.vmem_phys_.size(), std::min(target_pool / chunk, all_slots_chunks));
-        l0_.vmem_max_chunks_ = std::max<size_t>(clamped_chunks, 64);
+        size_t clamped_chunks = std::max(l0_.vmem_physical_chunks(), std::min(target_pool / chunk, all_slots_chunks));
+        l0_.vmem_set_max_chunks(std::max<size_t>(clamped_chunks, 64));
         if (max_slots > 1) {
             std::fprintf(stderr,
                 "[Qwen4] Unified paged KV pool ready: %d slots x max_seq=%d virtual (decode_batch=%d, rank=%d/%d) | "
                 "physical pool=%.2f GiB (%zu x %zu MiB pages, ~%dK pooled tokens, kv=%s) | base VRAM=%.2f GiB\n",
                 max_slots, max_seq_, max_decode_batch_, tp_rank_, tp_size_,
-                (double)(l0_.vmem_max_chunks_ * chunk) / (1024.0 * 1024.0 * 1024.0),
-                l0_.vmem_max_chunks_, chunk >> 20, kv_pool_capacity_tokens() / 1024,
+                (double)(l0_.vmem_max_chunks() * chunk) / (1024.0 * 1024.0 * 1024.0),
+                l0_.vmem_max_chunks(), chunk >> 20, kv_pool_capacity_tokens() / 1024,
                 q4_kv_quant_name(kv_quant_),
                 (double)l0_.alloc_device_bytes_ / (1024.0 * 1024.0 * 1024.0));
         }
@@ -9255,9 +9259,7 @@ void Qwen4Engine::ensure_slot_kv_capacity(int slot_id, int needed_tokens) {
     const size_t need_chunks = calc_needed();
     while (l0_.vmem_available_chunks() < need_chunks) {
         if (!kv_evict_idle_cb_ || !kv_evict_idle_cb_()) {
-            throw std::runtime_error(
-                "Unified KV pool exhausted (active slots exceed physical KV VRAM budget; "
-                "use --kv-quant int8 or int4, reduce --max-concurrent, or increase --kv-pool-mb)");
+            throw Q4KvPoolExhausted(slot_id, req_tok, kv_pool_free_tokens(), kv_pool_capacity_tokens());
         }
     }
 
@@ -9293,13 +9295,13 @@ void Qwen4Engine::ensure_slot_kv_capacity(int slot_id, int needed_tokens) {
     size_t covered = (size_t)max_seq_;
     for (size_t l = 0; l < st.vm_k_cache.size(); ++l) {
         if (st.vm_k_cache[l] >= 0) {
-            size_t mc = l0_.vmem_ranges_[(size_t)st.vm_k_cache[l]].mapped_chunks;
+            size_t mc = l0_.vmem_range_mapped_chunks(st.vm_k_cache[l]);
             covered = std::min(covered, (mc * chunk) / kv_tok_stride);
             break;
         }
     }
     if (st.vm_mtp_k_cache >= 0) {
-        size_t mc = l0_.vmem_ranges_[(size_t)st.vm_mtp_k_cache].mapped_chunks;
+        size_t mc = l0_.vmem_range_mapped_chunks(st.vm_mtp_k_cache);
         covered = std::min(covered, (mc * chunk) / mtp_tok_stride);
     }
     st.mapped_kv_tokens = std::max(req_tok, (int)std::min<size_t>(covered, (size_t)max_seq_));
@@ -9331,13 +9333,13 @@ size_t Qwen4Engine::reclaim_slot_kv(int slot_id) {
 }
 
 int Qwen4Engine::kv_pool_free_tokens() const {
-    if (!kv_unified_ || !l0_.vmem_ready_ || kv_bytes_per_token_ == 0) return max_seq_;
+    if (!kv_unified_ || !l0_.vmem_ready() || kv_bytes_per_token_ == 0) return max_seq_;
     const size_t free_bytes = l0_.vmem_available_chunks() * l0_.vmem_chunk_bytes();
     return (int)std::min<size_t>(free_bytes / kv_bytes_per_token_, (size_t)max_seq_ * std::max<size_t>(slots_.size(), 1));
 }
 
 int Qwen4Engine::kv_pool_capacity_tokens() const {
-    if (!kv_unified_ || !l0_.vmem_ready_ || kv_bytes_per_token_ == 0) return max_seq_;
+    if (!kv_unified_ || !l0_.vmem_ready() || kv_bytes_per_token_ == 0) return max_seq_;
     const size_t cap_bytes = l0_.vmem_max_chunks() * l0_.vmem_chunk_bytes();
     return (int)std::min<size_t>(cap_bytes / kv_bytes_per_token_, (size_t)max_seq_ * std::max<size_t>(slots_.size(), 1));
 }
@@ -10083,6 +10085,44 @@ void Qwen4Engine::forward_slots_batch(const int* slot_ids, const int* tok_ids, c
 
 void Qwen4TPGroup::init_slot_pool(int max_slots) {
     for (auto& rk : ranks_) rk->init_slot_pool(max_slots);
+    if (!kv_unified() || tp_size_ <= 1) return;
+
+    std::vector<size_t> max_chunks((size_t)tp_size_), bytes_per_token((size_t)tp_size_), allocated((size_t)tp_size_);
+    size_t chunk_bytes = 0;
+    bool ready = true;
+    for (int r = 0; r < tp_size_; ++r) {
+        auto& rt = ranks_[(size_t)r]->l0_;
+        if (!rt.vmem_ready() || ranks_[(size_t)r]->kv_bytes_per_token_ == 0) {
+            ready = false;
+            break;
+        }
+        const size_t rank_chunk = rt.vmem_chunk_bytes();
+        if (r == 0) chunk_bytes = rank_chunk;
+        if (rank_chunk != chunk_bytes) {
+            ready = false;
+            break;
+        }
+        max_chunks[(size_t)r] = rt.vmem_max_chunks();
+        bytes_per_token[(size_t)r] = ranks_[(size_t)r]->kv_bytes_per_token_;
+        allocated[(size_t)r] = rt.vmem_physical_chunks();
+    }
+    if (!ready) return;
+
+    const std::vector<size_t> balanced = q4_tp_balanced_kv_pool_chunks(max_chunks, bytes_per_token, chunk_bytes, allocated);
+    uint64_t released_bytes = 0;
+    for (int r = 0; r < tp_size_; ++r) {
+        if (balanced[(size_t)r] >= max_chunks[(size_t)r]) continue;
+        released_bytes += (uint64_t)(max_chunks[(size_t)r] - balanced[(size_t)r]) * (uint64_t)chunk_bytes;
+        const size_t effective = ranks_[(size_t)r]->l0_.vmem_set_max_chunks(balanced[(size_t)r]);
+        std::fprintf(stderr,
+            "[Qwen4-TP%d] rank %d KV pool cap clamped: %zu -> %zu x %zu MiB pages (%.2f GiB, ~%dK rank tokens)\n",
+            tp_size_, r, max_chunks[(size_t)r], effective, chunk_bytes >> 20,
+            (double)(effective * chunk_bytes) / (1024.0 * 1024.0 * 1024.0),
+            ranks_[(size_t)r]->kv_pool_capacity_tokens() / 1024);
+    }
+    std::fprintf(stderr,
+        "[Qwen4-TP%d] Unified KV pool balanced: effective ~%dK pooled tokens across %d ranks (%.2f GiB unusable asymmetric budget released)\n",
+        tp_size_, kv_pool_capacity_tokens() / 1024, tp_size_, (double)released_bytes / (1024.0 * 1024.0 * 1024.0));
 }
 
 void Qwen4TPGroup::select_slot(int slot_id) {
@@ -10379,6 +10419,7 @@ std::shared_ptr<Q4PrefixEntry> Qwen4PPGroup::capture_prefix_entry(const std::vec
 void Qwen4PPGroup::restore_prefix_entry(const Q4PrefixEntry& entry) {
     flush_async_prefix_entry();
     if (entry.ranks.size() != ranks_.size()) throw std::runtime_error("Qwen4PPGroup::restore_prefix_entry: stage count mismatch");
+    for (auto& rk : ranks_) rk->ensure_slot_kv_capacity(rk->active_slot_, (int)entry.tokens.size());
     std::vector<std::thread> ths;
     std::vector<std::exception_ptr> errs(ranks_.size());
     for (size_t s = 0; s < ranks_.size(); ++s) {

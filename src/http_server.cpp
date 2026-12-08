@@ -1694,7 +1694,8 @@ int run_openai_http_server(
     }
 
     StructuredVocabCache structured_vocab_cache;
-    auto metrics = std::make_shared<xe2::HttpMetricsRegistry>(cfg.prefix_cache_bytes, cfg.prefix_cache_refusals);
+    auto metrics = std::make_shared<xe2::HttpMetricsRegistry>(cfg.prefix_cache_bytes, cfg.prefix_cache_refusals,
+                                                              cfg.kv_pool_preemptions, cfg.kv_pool_exhausted);
     xe2::GpuRequestGate gpu_gate;
     std::mutex conn_mu;
     int active_conns = 0;
@@ -1741,12 +1742,16 @@ int run_openai_http_server(
             const bool is_health = (req.path == "/health" || req.path == "/v1/health");
             if (is_health) guard.touch = false;
             if (req.method == "GET" && is_health) {
-                char vbuf[32];
-                std::snprintf(vbuf, sizeof(vbuf), "%.2f", cfg.vram_gib);
+                const double live_vram_gib = cfg.vram_bytes ? (double)cfg.vram_bytes() / 1073741824.0 : cfg.vram_gib;
+                const double kv_pool_gib = cfg.kv_pool_vram_bytes ? (double)cfg.kv_pool_vram_bytes() / 1073741824.0 : 0.0;
+                char vbuf[32], kvbuf[32];
+                std::snprintf(vbuf, sizeof(vbuf), "%.2f", live_vram_gib);
+                std::snprintf(kvbuf, sizeof(kvbuf), "%.2f", kv_pool_gib);
                 std::string body = "{\"status\":\"ok\",\"model\":" + json_escape(cfg.model_id) +
                                    ",\"architecture\":" + json_escape(cfg.model_family) +
                                    ",\"device\":" + json_escape(cfg.device_name) +
                                    ",\"vram_gib\":" + std::string(vbuf) +
+                                   ",\"vram_kv_pool_gib\":" + std::string(kvbuf) +
                                    ",\"max_seq\":" + std::to_string(cfg.max_seq) +
                                    ",\"loop_depth\":" + std::to_string(cfg.loop_depth > 1 ? cfg.loop_depth : 1) +
                                    ",\"version\":" + json_escape(cfg.version) + "}";

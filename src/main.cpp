@@ -34,6 +34,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
@@ -43,6 +44,7 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <limits>
 #include <thread>
 #include <set>
 #include <sstream>
@@ -2449,6 +2451,7 @@ public:
         };
         std::deque<ReportedToken> tok_queue;
         bool stream_closed = false;
+        bool streamed_token = false;
         std::atomic<bool> cancelled{false};
         std::exception_ptr err;
         GenerateStats final_stats;
@@ -2470,6 +2473,7 @@ public:
             std::lock_guard<std::mutex> lk(q_mu);
             if (cancelled.load(std::memory_order_relaxed)) return false;
             auto& item = tok_queue.emplace_back();
+            streamed_token = true;
             item.id = tid;
             if (const auto* report = sampler.logprobs(req.sampling)) item.logprobs = *report;
             q_cv.notify_one();
@@ -2513,6 +2517,8 @@ public:
     std::mutex mu_;
     std::condition_variable cv_;
     std::deque<std::shared_ptr<Job>> pending_;
+    std::atomic<uint64_t> kv_pool_preemptions_{0};
+    std::atomic<uint64_t> kv_pool_exhausted_{0};
 
     // rows x vocab logits of the current speculative round. Grows only: a fresh vector per round would zero-fill
     // 8..30 MiB before the readback overwrites it.
@@ -2549,7 +2555,19 @@ public:
         if (worker_.joinable()) worker_.join();
     }
 
+    uint64_t kv_pool_preemptions() const { return kv_pool_preemptions_.load(std::memory_order_relaxed); }
+    uint64_t kv_pool_exhausted() const { return kv_pool_exhausted_.load(std::memory_order_relaxed); }
+
     GenerateStats submit(const GenerateRequest& req, TokenCallback cb) {
+        if (engine_.kv_unified()) {
+            const int capacity = engine_.kv_pool_capacity_tokens();
+            if (capacity > 0 && req.prompt_ids.size() > (size_t)capacity) {
+                const std::string msg = kv_pool_prompt_rejection_message(req, capacity);
+                std::fprintf(stderr, "[KV-POOL] admission rejected: prompt=%zu tokens exceeds unified pool capacity=%d tokens\n",
+                             req.prompt_ids.size(), capacity);
+                throw std::runtime_error(msg);
+            }
+        }
         auto job = std::make_shared<Job>(req, std::move(cb));
         job->t_enqueued = std::chrono::steady_clock::now();
         {
@@ -2610,6 +2628,154 @@ public:
     }
 
 private:
+    static int kv_pool_job_headroom_tokens(const Job& j, int max_seq) {
+        const int64_t prompt = (int64_t)j.req.prompt_ids.size();
+        const int64_t max_tokens = std::max(1, j.req.max_tokens);
+        return (int)std::clamp<int64_t>(prompt + max_tokens, 0, (int64_t)max_seq);
+    }
+
+    static std::string kv_pool_prompt_rejection_message(const GenerateRequest& req, int capacity) {
+        return "Unified KV pool cannot admit this request: prompt alone needs " +
+               std::to_string(req.prompt_ids.size()) + " tokens but the pool capacity is " +
+               std::to_string(capacity) + " tokens; reduce the prompt/context, use --kv-quant int8 or int4, "
+               "reduce --max-concurrent, or increase --kv-pool-mb";
+    }
+
+    static bool unpack_kv_pool_exhausted(std::exception_ptr ep, int& slot, int& needed, int& free_tok, int& capacity) {
+        try {
+            if (ep) std::rethrow_exception(ep);
+        } catch (const xe2::Q4KvPoolExhausted& e) {
+            slot = e.slot_id;
+            needed = e.needed_tokens;
+            free_tok = e.free_tokens;
+            capacity = e.capacity_tokens;
+            return true;
+        } catch (...) {
+        }
+        return false;
+    }
+
+    void reset_job_for_requeue(const std::shared_ptr<Job>& j) {
+        j->slot_id = -1;
+        j->prefill_pos = 0;
+        j->cached_tokens = 0;
+        j->prefix_result = PrefixCacheResult::Disabled;
+        j->cache_miss_pos = -1;
+        j->cache_miss_reason.clear();
+        j->cur_pos = 0;
+        j->cur_tok = 0;
+        j->completion_tokens = 0;
+        j->spec_drafted = 0;
+        j->spec_accepted = 0;
+        j->spec_batched_steps = 0;
+        j->dflash = nullptr;
+        j->dflash_policy = xe2::Qwen4AdaptiveK{};
+        j->prefilling = true;
+        j->finished = false;
+        j->mtp_ready = false;
+        j->mtp_primed = false;
+        j->mtp_last_toks.clear();
+        j->mtp_last_pos.clear();
+        j->finish_reason = "stop";
+        j->t_start = {};
+        j->t_dec0 = {};
+        j->prefill_ms = 0.0;
+        j->vision = Qwen4PromptVision();
+        j->sampler = xe2::Sampler(j->req.sampling, j->req.prompt_ids);
+        j->thinking_budget = xe2::ThinkingBudget(j->req.thinking_token_budget, j->req.starts_in_thinking,
+                                                 j->req.thinking_open_id, j->req.thinking_close_id,
+                                                 j->req.thinking_tool_call_id);
+        j->tier2 = xe2::Tier2CheckpointPlan{};
+        j->df_ingest = xe2::Q4DFlashIngestTracker{};
+    }
+
+    size_t choose_kv_pool_preemption_victim(const std::vector<std::shared_ptr<Job>>& active) const {
+        const size_t npos = active.size();
+        size_t best = npos;
+        int best_progress = std::numeric_limits<int>::max();
+        std::chrono::steady_clock::time_point best_start{};
+        for (size_t i = 0; i < active.size(); ++i) {
+            const auto& j = active[i];
+            if (j->streamed_token) continue;
+            const int progress = j->prefill_pos + j->completion_tokens;
+            if (best == npos || progress < best_progress ||
+                (progress == best_progress && j->t_start > best_start)) {
+                best = i;
+                best_progress = progress;
+                best_start = j->t_start;
+            }
+        }
+        return best;
+    }
+
+    bool handle_kv_pool_exhaustion(std::vector<std::shared_ptr<Job>>& active, std::vector<int>& free_slots,
+                                   std::exception_ptr ep) {
+        int offending_slot = -1, needed = 0, exception_free = 0, exception_capacity = 0;
+        if (!unpack_kv_pool_exhausted(ep, offending_slot, needed, exception_free, exception_capacity)) return false;
+        kv_pool_exhausted_.fetch_add(1, std::memory_order_relaxed);
+
+        const int capacity = engine_.kv_pool_capacity_tokens();
+        const int free_tokens = engine_.kv_pool_free_tokens();
+        const int mapped_tokens = std::max(0, capacity - free_tokens);
+        int active_mapped = 0;
+        int active_projected = 0;
+        for (const auto& aj : active) {
+            active_mapped += engine_.slot_mapped_kv_tokens(aj->slot_id);
+            active_projected += kv_pool_job_headroom_tokens(*aj, engine_.max_seq_);
+        }
+        if (active.empty()) {
+            std::fprintf(stderr,
+                "[KV-POOL] exhaustion slot=%d needed=%d free=%d mapped=%d capacity=%d active=0 (exception free=%d capacity=%d); no active victim\n",
+                offending_slot, needed, free_tokens, mapped_tokens, capacity, exception_free, exception_capacity);
+            return false;
+        }
+
+        const size_t victim_idx = choose_kv_pool_preemption_victim(active);
+        const bool sole_active = active.size() == 1;
+        size_t remove_idx = victim_idx;
+        bool requeue = !sole_active && victim_idx < active.size();
+        if (!requeue) {
+            remove_idx = active.size();
+            for (size_t i = 0; i < active.size(); ++i) {
+                if (active[i]->slot_id == offending_slot) {
+                    remove_idx = i;
+                    break;
+                }
+            }
+            if (remove_idx >= active.size()) return false;
+        }
+        auto victim = active[remove_idx];
+        const int victim_slot = victim->slot_id;
+        std::fprintf(stderr,
+            "[KV-POOL] exhaustion slot=%d needed=%d free=%d mapped=%d capacity=%d active=%zu mapped_tokens=%d projected_tokens=%d; %s slot=%d progress=%d+%d streamed=%s\n",
+            offending_slot, needed, free_tokens, mapped_tokens, capacity, active.size(), active_mapped, active_projected,
+            requeue ? "preempting/requeueing" : "failing offending", victim_slot, victim->prefill_pos, victim->completion_tokens,
+            victim->streamed_token ? "yes" : "no");
+
+        try {
+            engine_.drain_deferred();
+            engine_.flush_async_prefix_entry();
+            engine_.reclaim_slot_kv(victim_slot);
+        } catch (...) {
+            return false;
+        }
+        if (victim_slot >= 0 && victim_slot < (int)slot_live_.size()) slot_live_[(size_t)victim_slot].invalidate();
+        free_slots.push_back(victim_slot);
+        active.erase(active.begin() + (ptrdiff_t)remove_idx);
+        if (requeue) {
+            kv_pool_preemptions_.fetch_add(1, std::memory_order_relaxed);
+            reset_job_for_requeue(victim);
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                pending_.push_front(victim);
+            }
+            cv_.notify_one();
+        } else {
+            victim->finish_with_error(ep);
+        }
+        return true;
+    }
+
     void finish_job(std::shared_ptr<Job>& j, std::vector<int>& free_slots, std::exception_ptr error = {}) {
         engine_.drain_deferred();
         engine_.flush_async_prefix_entry();
@@ -3162,20 +3328,32 @@ private:
                             }
                         }
                     }
-                    // Unified KV admission check: if slots are already active and free+reclaimable pool capacity
-                    // minus unmapped demand of already-admitted active slots cannot fit this prompt, keep it
-                    // queued until an active slot completes (prevents mid-run OOM at C=16..32).
-                    if (!active.empty() && engine_.kv_unified()) {
-                        int reclaimable = 0;
-                        for (int sid : free_slots) reclaimable += engine_.slot_mapped_kv_tokens(sid);
-                        int active_unmapped = 0;
-                        for (const auto& aj : active) {
-                            const int mapped = engine_.slot_mapped_kv_tokens(aj->slot_id);
-                            const int target = std::min((int)aj->req.prompt_ids.size() + (aj->prefilling ? 1024 : 256), engine_.max_seq_);
-                            if (target > mapped) active_unmapped += (target - mapped);
+                    // Unified KV admission: a prompt larger than the whole pool can never prefill, and
+                    // otherwise reserve each request's prompt + max_tokens headroom before oversubscribing.
+                    if (engine_.kv_unified()) {
+                        const int capacity = engine_.kv_pool_capacity_tokens();
+                        const size_t prompt_tokens = pending_[pick_idx]->req.prompt_ids.size();
+                        if (capacity > 0 && prompt_tokens > (size_t)capacity) {
+                            auto job = pending_[pick_idx];
+                            pending_.erase(pending_.begin() + (ptrdiff_t)pick_idx);
+                            const std::string msg = kv_pool_prompt_rejection_message(job->req, capacity);
+                            std::fprintf(stderr, "[KV-POOL] admission rejected: prompt=%zu tokens exceeds unified pool capacity=%d tokens\n",
+                                         prompt_tokens, capacity);
+                            job->finish_with_error(std::make_exception_ptr(std::runtime_error(msg)));
+                            continue;
                         }
-                        const int need_tok = std::min((int)pending_[pick_idx]->req.prompt_ids.size() + 1024, engine_.max_seq_);
-                        if (engine_.kv_pool_free_tokens() + reclaimable - active_unmapped < need_tok) break;
+                        if (!active.empty()) {
+                            int reclaimable = 0;
+                            for (int sid : free_slots) reclaimable += engine_.slot_mapped_kv_tokens(sid);
+                            int active_unmapped = 0;
+                            for (const auto& aj : active) {
+                                const int mapped = engine_.slot_mapped_kv_tokens(aj->slot_id);
+                                const int target = kv_pool_job_headroom_tokens(*aj, engine_.max_seq_);
+                                if (target > mapped) active_unmapped += (target - mapped);
+                            }
+                            const int need_tok = kv_pool_job_headroom_tokens(*pending_[pick_idx], engine_.max_seq_);
+                            if (engine_.kv_pool_free_tokens() + reclaimable - active_unmapped < need_tok) break;
+                        }
                     }
                     auto job = pending_[pick_idx];
                     pending_.erase(pending_.begin() + (ptrdiff_t)pick_idx);
@@ -3725,8 +3903,10 @@ private:
                 active.erase(active.begin() + idx);
             }
             } catch (...) {
-                // P0-3: Fail closed cleanly on all active jobs without crashing the server!
+                // P0-3: Fail closed cleanly on active jobs without crashing the server. Unified-pool pressure
+                // isolates one victim first; every other exception still fails the whole batch turn closed.
                 std::exception_ptr ep = std::current_exception();
+                if (handle_kv_pool_exhaustion(active, free_slots, ep)) continue;
                 if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
                     try { engine_.drain_deferred(); } catch (...) {}
                 }
@@ -5954,6 +6134,16 @@ static int run_main(int argc, char** original_argv) {
             double vram_tot = 0.0;
             for (const auto& l : tp_engine.l0s_) vram_tot += (double)l->alloc_device_bytes_ / 1073741824.0;
             hcfg.vram_gib = vram_tot;
+            hcfg.vram_bytes = [&tp_engine] {
+                uint64_t total = 0;
+                for (const auto& l : tp_engine.l0s_) total += l->alloc_device_bytes_.load(std::memory_order_relaxed);
+                return total;
+            };
+            hcfg.kv_pool_vram_bytes = [&tp_engine] {
+                uint64_t total = 0;
+                for (const auto& l : tp_engine.l0s_) total += l->vmem_physical_bytes();
+                return total;
+            };
             hcfg.max_seq = max_seq;
             hcfg.max_concurrent = max_concurrent;
             hcfg.max_body_bytes = (size_t)max_body_mb * 1024ULL * 1024ULL;
@@ -5991,6 +6181,8 @@ static int run_main(int argc, char** original_argv) {
             if (max_concurrent > 1) {
                 Qwen4BatchScheduler<GroupT> sched(tp_engine, max_concurrent, chunk, mtp_k, eos_ids,
                                                   &prefix_cache, vision_enc.get(), decode_steps_per_prefill);
+                hcfg.kv_pool_preemptions = [&sched] { return sched.kv_pool_preemptions(); };
+                hcfg.kv_pool_exhausted = [&sched] { return sched.kv_pool_exhausted(); };
                 return serve_or_repl(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
                     return sched.submit(req, std::move(cb));
                 });
@@ -6264,7 +6456,10 @@ static int run_main(int argc, char** original_argv) {
     l0.force_spirv_ = force_spirv;
 
     auto make_http_cfg = [&]() -> HttpServerConfig {
-        return make_http_cfg_for(l0.device_name_, l0.alloc_device_bytes_);
+        HttpServerConfig cfg = make_http_cfg_for(l0.device_name_, l0.alloc_device_bytes_);
+        cfg.vram_bytes = [&l0] { return l0.alloc_device_bytes_.load(std::memory_order_relaxed); };
+        cfg.kv_pool_vram_bytes = [&l0] { return l0.vmem_physical_bytes(); };
+        return cfg;
     };
 
     if (model_type == "inkling2_loop") {

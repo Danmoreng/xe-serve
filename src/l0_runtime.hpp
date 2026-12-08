@@ -2,10 +2,12 @@
 #include "env_flag.hpp"
 #include "host_profile.hpp"
 #include <level_zero/ze_api.h>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -61,7 +63,7 @@ public:
     uint64_t total_vram_bytes_ = 0;
     bool vram_capped_ = false;
     uint64_t max_alloc_bytes_ = 0;
-    uint64_t alloc_device_bytes_ = 0;
+    std::atomic<uint64_t> alloc_device_bytes_{0};
 
     // Compression policy for device buffers that a peer GPU writes (TP all-reduce / all-gather targets).
     // Compute-runtime 26.35+ on kernel 7.2.7+ may compress Xe2 device memory; residency made with
@@ -103,20 +105,64 @@ public:
     std::vector<ze_physical_mem_handle_t> vmem_phys_;
     std::vector<int> vmem_free_chunks_;
     std::vector<VmemRange> vmem_ranges_;
+    mutable std::mutex vmem_mu_;
 
-    bool vmem_init(size_t pool_bytes);
-    int vmem_reserve(size_t bytes, void** out_va);
-    size_t vmem_needed_chunks(int range_id, size_t byte_end) const;
-    size_t vmem_available_chunks() const {
+private:
+    size_t vmem_available_chunks_unlocked() const {
         if (!vmem_ready_) return 0;
         size_t unalloc = (vmem_phys_.size() < vmem_max_chunks_) ? (vmem_max_chunks_ - vmem_phys_.size()) : 0;
         return unalloc + vmem_free_chunks_.size();
     }
-    size_t vmem_used_chunks() const {
+    size_t vmem_used_chunks_unlocked() const {
         return vmem_phys_.size() >= vmem_free_chunks_.size() ? (vmem_phys_.size() - vmem_free_chunks_.size()) : 0;
     }
-    size_t vmem_max_chunks() const { return vmem_max_chunks_; }
-    size_t vmem_chunk_bytes() const { return vmem_chunk_bytes_; }
+
+public:
+    bool vmem_ready() const {
+        std::lock_guard<std::mutex> lk(vmem_mu_);
+        return vmem_ready_;
+    }
+    bool vmem_init(size_t pool_bytes);
+    int vmem_reserve(size_t bytes, void** out_va);
+    size_t vmem_needed_chunks(int range_id, size_t byte_end) const;
+    size_t vmem_available_chunks() const {
+        std::lock_guard<std::mutex> lk(vmem_mu_);
+        return vmem_available_chunks_unlocked();
+    }
+    size_t vmem_used_chunks() const {
+        std::lock_guard<std::mutex> lk(vmem_mu_);
+        return vmem_used_chunks_unlocked();
+    }
+    size_t vmem_mapped_chunks() const {
+        std::lock_guard<std::mutex> lk(vmem_mu_);
+        return vmem_used_chunks_unlocked();
+    }
+    size_t vmem_range_mapped_chunks(int range_id) const {
+        std::lock_guard<std::mutex> lk(vmem_mu_);
+        if (!vmem_ready_ || range_id < 0 || static_cast<size_t>(range_id) >= vmem_ranges_.size()) return 0;
+        return vmem_ranges_[static_cast<size_t>(range_id)].mapped_chunks;
+    }
+    size_t vmem_physical_chunks() const {
+        std::lock_guard<std::mutex> lk(vmem_mu_);
+        return vmem_phys_.size();
+    }
+    uint64_t vmem_physical_bytes() const {
+        std::lock_guard<std::mutex> lk(vmem_mu_);
+        return (uint64_t)vmem_phys_.size() * (uint64_t)vmem_chunk_bytes_;
+    }
+    size_t vmem_max_chunks() const {
+        std::lock_guard<std::mutex> lk(vmem_mu_);
+        return vmem_max_chunks_;
+    }
+    size_t vmem_set_max_chunks(size_t max_chunks) {
+        std::lock_guard<std::mutex> lk(vmem_mu_);
+        vmem_max_chunks_ = std::max(max_chunks, vmem_phys_.size());
+        return vmem_max_chunks_;
+    }
+    size_t vmem_chunk_bytes() const {
+        std::lock_guard<std::mutex> lk(vmem_mu_);
+        return vmem_chunk_bytes_;
+    }
     bool vmem_ensure_mapped(int range_id, size_t byte_end);
     size_t vmem_unmap_all(int range_id);
 

@@ -79,6 +79,21 @@ constexpr const char* q4_kv_quant_name(Q4KvQuant quant) {
     return "bf16";
 }
 
+class Q4KvPoolExhausted : public std::runtime_error {
+public:
+    int slot_id = -1;
+    int needed_tokens = 0;
+    int free_tokens = 0;
+    int capacity_tokens = 0;
+
+    Q4KvPoolExhausted(int slot, int needed, int free_tok, int capacity_tok)
+        : std::runtime_error("Unified KV pool exhausted on slot " + std::to_string(slot) +
+                             " (needed " + std::to_string(needed) + " tokens, free " + std::to_string(free_tok) +
+                             ", capacity " + std::to_string(capacity_tok) +
+                             "; use --kv-quant int8 or int4, reduce --max-concurrent, or increase --kv-pool-mb)"),
+          slot_id(slot), needed_tokens(needed), free_tokens(free_tok), capacity_tokens(capacity_tok) {}
+};
+
 struct Qwen4Config {
     int hidden_size = 2048;
     int hc_count = 4;

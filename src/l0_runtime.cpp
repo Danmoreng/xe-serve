@@ -333,20 +333,26 @@ L0Runtime::~L0Runtime() {
     if (cmdlist_) zeCommandListDestroy(cmdlist_);
     for (auto& kv : kernels_) zeKernelDestroy(kv.second);
     for (auto m : modules_) zeModuleDestroy(m);
-    for (auto& r : vmem_ranges_) {
-        if (r.va_base && vmem_chunk_bytes_ > 0) {
-            for (size_t c = 0; c < r.mapped_chunks; ++c) {
-                zeVirtualMemUnmap(context_, static_cast<uint8_t*>(r.va_base) + c * vmem_chunk_bytes_, vmem_chunk_bytes_);
+    {
+        std::lock_guard<std::mutex> lk(vmem_mu_);
+        for (auto& r : vmem_ranges_) {
+            if (r.va_base && vmem_chunk_bytes_ > 0) {
+                for (size_t c = 0; c < r.mapped_chunks; ++c) {
+                    zeVirtualMemUnmap(context_, static_cast<uint8_t*>(r.va_base) + c * vmem_chunk_bytes_, vmem_chunk_bytes_);
+                }
+                zeVirtualMemFree(context_, r.va_base, r.reserved_bytes);
             }
-            zeVirtualMemFree(context_, r.va_base, r.reserved_bytes);
         }
+        vmem_ranges_.clear();
+        for (auto pm : vmem_phys_) {
+            if (pm) zePhysicalMemDestroy(context_, pm);
+        }
+        vmem_phys_.clear();
+        vmem_free_chunks_.clear();
+        vmem_ready_ = false;
+        vmem_max_chunks_ = 0;
+        vmem_chunk_bytes_ = 0;
     }
-    vmem_ranges_.clear();
-    for (auto pm : vmem_phys_) {
-        if (pm) zePhysicalMemDestroy(context_, pm);
-    }
-    vmem_phys_.clear();
-    vmem_free_chunks_.clear();
     for (auto p : device_allocs_) zeMemFree(context_, p);
     for (auto p : host_allocs_) zeMemFree(context_, p);
     for (const auto& ip : imported_host_allocs_) {
@@ -929,6 +935,7 @@ void L0Runtime::ts_dump(const char* tag, double wall_ms) {
 }
 
 bool L0Runtime::vmem_init(size_t pool_bytes) {
+    std::lock_guard<std::mutex> lk(vmem_mu_);
     if (vmem_ready_) {
         size_t new_max = pool_bytes / vmem_chunk_bytes_;
         if (new_max > vmem_max_chunks_) vmem_max_chunks_ = new_max;
@@ -970,6 +977,7 @@ bool L0Runtime::vmem_init(size_t pool_bytes) {
 }
 
 int L0Runtime::vmem_reserve(size_t bytes, void** out_va) {
+    std::lock_guard<std::mutex> lk(vmem_mu_);
     if (!vmem_ready_ || vmem_chunk_bytes_ == 0) {
         throw std::runtime_error("vmem_reserve called before vmem_init");
     }
@@ -988,6 +996,7 @@ int L0Runtime::vmem_reserve(size_t bytes, void** out_va) {
 }
 
 size_t L0Runtime::vmem_needed_chunks(int range_id, size_t byte_end) const {
+    std::lock_guard<std::mutex> lk(vmem_mu_);
     if (!vmem_ready_ || range_id < 0 || static_cast<size_t>(range_id) >= vmem_ranges_.size() || byte_end == 0) return 0;
     const auto& r = vmem_ranges_[static_cast<size_t>(range_id)];
     const size_t want = (byte_end + vmem_chunk_bytes_ - 1) / vmem_chunk_bytes_;
@@ -995,6 +1004,7 @@ size_t L0Runtime::vmem_needed_chunks(int range_id, size_t byte_end) const {
 }
 
 bool L0Runtime::vmem_ensure_mapped(int range_id, size_t byte_end) {
+    std::lock_guard<std::mutex> lk(vmem_mu_);
     if (!vmem_ready_ || range_id < 0 || static_cast<size_t>(range_id) >= vmem_ranges_.size()) return false;
     if (byte_end == 0) return true;
     auto& r = vmem_ranges_[static_cast<size_t>(range_id)];
@@ -1004,7 +1014,7 @@ bool L0Runtime::vmem_ensure_mapped(int range_id, size_t byte_end) {
         throw std::runtime_error("vmem_ensure_mapped: byte_end exceeds reserved virtual range");
     }
     const size_t need = want - r.mapped_chunks;
-    if (need > vmem_available_chunks()) return false;
+    if (need > vmem_available_chunks_unlocked()) return false;
 
     const size_t start_chunk = r.mapped_chunks;
     for (size_t c = start_chunk; c < want; ++c) {
@@ -1058,6 +1068,7 @@ bool L0Runtime::vmem_ensure_mapped(int range_id, size_t byte_end) {
 }
 
 size_t L0Runtime::vmem_unmap_all(int range_id) {
+    std::lock_guard<std::mutex> lk(vmem_mu_);
     if (!vmem_ready_ || range_id < 0 || static_cast<size_t>(range_id) >= vmem_ranges_.size()) return 0;
     auto& r = vmem_ranges_[static_cast<size_t>(range_id)];
     const size_t freed = r.mapped_chunks;
