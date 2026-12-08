@@ -3196,7 +3196,7 @@ void Qwen4Engine::launch_ple_conv(void* gv, void* gvn, void* w, void* ring, void
                                   int M, int C, int commit_ring, int commit_only) {
     if (!commit_only && M >= 2 && (C & 3) == 0) {
         const uint32_t nvec = (uint32_t)(C >> 2);
-        l0_.launch(k_ple_conv_add_, (nvec + 255u) / 256u, (uint32_t)((M + 15) / 16), 1u, 256u, 1u, 1u,
+        l0_.launch(k_ple_conv_add_, (nvec + 255u) / 256u, (uint32_t)(M >= 16 ? (M + 15) / 16 : M), 1u, 256u, 1u, 1u,
                    gv, gvn, w, ring, hc, pos, M, C, commit_ring, commit_only);
         return;
     }
@@ -3853,7 +3853,7 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
                        d_qkv_gate_, d_positions_, d_inv_freq_, lw.q_norm, lw.k_norm,
                        d_q_, d_gate_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, Hq, Hkv, cfg_.rms_norm_eps);
         } else {
-            l0_.launch(k_qkv_gate_rope_, (uint32_t)((Hq + Hkv + 7) / 8), (uint32_t)M, 1, 128, 1, 1,
+            l0_.launch(k_qkv_gate_rope_, (uint32_t)(M >= 16 ? (Hq + Hkv + 7) / 8 : Hq + Hkv), (uint32_t)M, 1, M >= 16 ? 128 : 16, 1, 1,
                        d_qkv_gate_, d_positions_, d_inv_freq_, lw.q_norm, lw.k_norm,
                        d_q_, d_gate_, lw.k_cache, lw.v_cache, Hq, Hkv, cfg_.rms_norm_eps);
         }
@@ -5948,7 +5948,7 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                     l0_.sync();
                     launch_ple_linear(d_ple_in_, lw.ple_key_proj, d_ple_key_, Mc, cfg_.hc_dim(), cfg_.ple_embed_dim);
                     launch_ple_linear(d_ple_in_, lw.ple_val_proj, d_ple_val_, Mc, H, cfg_.ple_embed_dim);
-                    l0_.launch(k_ple_gate_norm_, (uint32_t)(H == 2048 ? 1 : 4), (uint32_t)Mc, 1, 256, 1, 1,
+                    l0_.launch(k_ple_gate_norm_, (uint32_t)(H == 2048 && Mc >= 128 ? 1 : 4), (uint32_t)Mc, 1, 256, 1, 1,
                                d_ple_key_, d_ple_val_, hc_state, lw.ple_norm_key, lw.ple_norm_query, lw.ple_norm_conv,
                                d_ple_gv_, d_ple_gvn_, H, cfg_.rms_norm_eps);
                     int commit_only_0 = 0;
@@ -6821,7 +6821,7 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
     if (pp_front()) {
         l0_.h2d(d_emb_in_,    emb_stage, (size_t)M * H * 2);
         // 2. Broadcast [M, 2048] -> [M, 8192]
-        l0_.launch(k_embed_rep4_, (uint32_t)((H + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
+        l0_.launch(k_embed_rep4_, (uint32_t)(((H + 7) / 8 + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
                    d_emb_in_, d_hc_state_, H);
     }
 
@@ -6893,7 +6893,7 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
             // PLE Layer 1!
             launch_ple_linear(d_ple_in_, lw.ple_key_proj, d_ple_key_, M, cfg_.hc_dim(), cfg_.ple_embed_dim, exact_m1);
             launch_ple_linear(d_ple_in_, lw.ple_val_proj, d_ple_val_, M, H, cfg_.ple_embed_dim, exact_m1);
-            l0_.launch(k_ple_gate_norm_, 4u, (uint32_t)M, 1, 256, 1, 1,
+            l0_.launch(k_ple_gate_norm_, (uint32_t)(H == 2048 && M >= 128 ? 1 : 4), (uint32_t)M, 1, 256, 1, 1,
                        d_ple_key_, d_ple_val_, d_hc_state_, lw.ple_norm_key, lw.ple_norm_query, lw.ple_norm_conv,
                        d_ple_gv_, d_ple_gvn_, H, cfg_.rms_norm_eps);
             int commit_only_0 = 0;
@@ -9022,7 +9022,7 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
     if (owns_layer(cfg_.ple_layer_idx)) l0_.h2d(d_ple_in_, h_ple_stage_, (size_t)M * cfg_.ple_embed_dim * 2);
     if (pp_front()) {
         l0_.h2d(d_emb_in_,    h_emb_stage_, (size_t)M * H * 2);
-        l0_.launch(k_embed_rep4_, (uint32_t)((H + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
+        l0_.launch(k_embed_rep4_, (uint32_t)(((H + 7) / 8 + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
                    d_emb_in_, d_hc_state_, H);
     }
 
@@ -9072,7 +9072,7 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
 
             launch_ple_linear(d_ple_in_, lw.ple_key_proj, d_ple_key_, M, cfg_.hc_dim(), cfg_.ple_embed_dim);
             launch_ple_linear(d_ple_in_, lw.ple_val_proj, d_ple_val_, M, H, cfg_.ple_embed_dim);
-            l0_.launch(k_ple_gate_norm_, 4u, (uint32_t)M, 1, 256, 1, 1,
+            l0_.launch(k_ple_gate_norm_, (uint32_t)(H == 2048 && M >= 128 ? 1 : 4), (uint32_t)M, 1, 256, 1, 1,
                        d_ple_key_, d_ple_val_, d_hc_state_, lw.ple_norm_key, lw.ple_norm_query, lw.ple_norm_conv,
                        d_ple_gv_, d_ple_gvn_, H, cfg_.rms_norm_eps);
             for (int m = 0; m < M;) {
@@ -9272,7 +9272,7 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
                                        qkvg_m, pos_m, d_inv_freq_, lw.q_norm, lw.k_norm,
                                        q_m, g_m, sl.k_cache[state_l], sl.v_cache[state_l], sl.k_scale[state_l], sl.v_scale[state_l], Hq, Hkv, cfg_.rms_norm_eps);
                         } else {
-                            l0_.launch(k_qkv_gate_rope_, (uint32_t)((Hq + Hkv + 7) / 8), (uint32_t)n, 1, 128, 1, 1,
+                            l0_.launch(k_qkv_gate_rope_, (uint32_t)(n >= 16 ? (Hq + Hkv + 7) / 8 : Hq + Hkv), (uint32_t)n, 1, n >= 16 ? 128 : 16, 1, 1,
                                        qkvg_m, pos_m, d_inv_freq_, lw.q_norm, lw.k_norm,
                                        q_m, g_m, sl.k_cache[state_l], sl.v_cache[state_l], Hq, Hkv, cfg_.rms_norm_eps);
                         }
