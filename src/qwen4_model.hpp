@@ -667,7 +667,6 @@ public:
     ze_command_list_handle_t pending_cl_   = nullptr;
     bool last_used_recorded_               = false;
     bool last_commit_recorded_             = false;
-    uint64_t stage_seq_                    = 0; // newest deferred submission that reads h_pos_stage_
     uint64_t commit_stage_seq_[8]          = {}; // per-slot newest deferred submission reading h_commit_pos_stage_ slice
     std::unordered_map<uint64_t, ze_command_list_handle_t> graph_tp_prefill_;
     struct MultiSlotGraph {
@@ -1301,7 +1300,8 @@ public:
     int forward_prefill_layer_major(const int*, int, int, int, int*, bool, float*, bool = false,
                                     const std::function<bool()>& = nullptr, bool = false) { return 0; }
     // defer: every rank whose commit replays its graph leaves it in flight. Rank 0's completes under the
-    // drafter's next queue sync; each rank waits for its own before its host stage is rewritten (next forward).
+    // drafter's next queue sync. On the other ranks the next forward may be submitted while it still runs; the
+    // barrier that opens enqueue_step_body orders the two, and the commit's host positions have their own stage.
     void commit_verify(const int* tok_ids, int pos0, int n_commit, bool defer = false, int verify_row = 0);
     void drain_deferred() { for (auto& rk : ranks_) rk->drain_deferred(); }
     void mtp_forward(const int* tok_ids, const int* positions, int M,

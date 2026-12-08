@@ -2837,7 +2837,6 @@ void Qwen4Engine::ensure_prefetch_stage() {
 
 void Qwen4Engine::gather_host_inputs(const int* tok_ids, int pos0, int M, bool commit_hist) {
     check_not_poisoned();
-    l0_.wait_submission(stage_seq_); // a deferred commit graph still reads h_pos_stage_
     const bool use_vis = vision_ctx_.active();
     if (commit_hist && !use_vis && M > max_decode_batch_ && prefetch_ready_bank_ >= 0 &&
         prefetch_pos0_ == pos0 && prefetch_M_ == M &&
@@ -6068,6 +6067,10 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
     auto tp = std::chrono::steady_clock::now();
     tp_large_slot_ = 0;
     const int H = cfg_.hidden_size;
+    // The step reads the GDN state and rings that a commit writes. Under XE_ASYNC_COMMIT that commit can still be
+    // in flight on the replay queue, and only a barrier orders one command list behind another. Rank 0 happens to
+    // be drained by the drafter's sync; TP ranks 1..N-1 are not.
+    l0_.barrier();
     l0_.h2d(d_positions_, cur_pos_stage(), (size_t)M * sizeof(int));
     if (mrope_step_active_) l0_.h2d(d_mrope_pos_, h_mrope_stage_, (size_t)M * 3u * sizeof(int));
     if (owns_layer(cfg_.ple_layer_idx)) l0_.h2d(d_ple_in_, cur_ple_stage(), (size_t)M * cfg_.ple_embed_dim * 2);
@@ -6728,7 +6731,6 @@ void Qwen4Engine::mtp_forward(const int* tok_ids, const int* positions, int M, b
     if (!cfg_.has_mtp || M < 1 || M > max_batch_) {
         throw std::runtime_error("mtp_forward invalid state/M");
     }
-    l0_.wait_submission(stage_seq_); // a deferred commit graph still reads h_pos_stage_
     active_stage_bank_ = 0;
     if (prefetch_ready_bank_ == 0) prefetch_ready_bank_ = -1; // bank 0 (h_emb_stage_/h_pos_stage_) is overwritten below
     const int H = cfg_.hidden_size;
@@ -6976,7 +6978,6 @@ void Qwen4Engine::enqueue_tp_allreduce(void* buf, int M) {
 void Qwen4Engine::copy_host_stage_from(const Qwen4Engine& src, int M) {
     check_not_poisoned();
     src.check_not_poisoned();
-    l0_.wait_submission(stage_seq_); // a deferred commit graph still reads h_pos_stage_
     std::memcpy(h_pos_stage_, src.h_pos_stage_, (size_t)M * sizeof(int));
     std::memcpy(h_emb_stage_, src.h_emb_stage_, (size_t)M * cfg_.hidden_size * 2);
     std::memcpy(h_ple_stage_, src.h_ple_stage_, (size_t)M * cfg_.ple_embed_dim * 2);
@@ -7977,7 +7978,6 @@ void Qwen4Engine::copy_slot_mtp_h(int slot_id, int n_rows) {
 void Qwen4Engine::gather_multi_slot_host_inputs(const int* slot_ids, const int* tok_ids,
                                                 const int* positions, int M, bool verify) {
     check_not_poisoned();
-    l0_.wait_submission(stage_seq_); // a deferred commit graph still reads h_pos_stage_
     active_stage_bank_ = 0;
     if (prefetch_ready_bank_ == 0) prefetch_ready_bank_ = -1; // bank 0 (h_emb_stage_/h_pos_stage_) is overwritten below
     const int H = cfg_.hidden_size;
