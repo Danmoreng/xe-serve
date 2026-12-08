@@ -161,33 +161,31 @@ kernel void NAME(                                                               
     local float slm[8][8][16];                                                                         \
     float8 acc = (float8)(0.0f);                                                                       \
     if (nact == 1) {                                                                                   \
+        /* One row: dpas.8x1 (same add chain as row 0 of the 8x8 form) and one X block read per 64-K step. */\
         global const ushort* xr0 = X + (long)row0 * K;                                                 \
+        float a1 = 0.0f;                                                                               \
         for (int t = sg; t < t_tot; t += 8) {                                                          \
-            float8 c = GROUPED ? (float8)(0.0f) : acc;                                                 \
+            float c = GROUPED ? 0.0f : a1;                                                             \
             const int kb0 = t << 1;                                                                    \
-            const int k0  = t << 6;                                                                    \
+            const ushort4 x = intel_sub_group_block_read_us4(xr0 + (t << 6));   /* x.sj = X[k0 + 16*j + lane] */\
             {                                                                                          \
                 const uint8 wv = intel_sub_group_block_read8(wt + (long)kb0 * 128);                    \
-                const short8 a0 = (short8)((short)xr0[k0 + lane], 0, 0, 0, 0, 0, 0, 0);                \
-                const short8 a1 = (short8)((short)xr0[k0 + 16 + lane], 0, 0, 0, 0, 0, 0, 0);           \
-                c = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, q4t_i8x16_to_bf16(wv.lo), c);         \
-                c = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, q4t_i8x16_to_bf16(wv.hi), c);         \
+                c = intel_sub_group_bf16_bf16_matrix_mad_k16((short)x.s0, q4t_i8x16_to_bf16(wv.lo), c);\
+                c = intel_sub_group_bf16_bf16_matrix_mad_k16((short)x.s1, q4t_i8x16_to_bf16(wv.hi), c);\
             }                                                                                          \
             {                                                                                          \
                 const uint8 wv = intel_sub_group_block_read8(wt + (long)(kb0 + 1) * 128);              \
-                const short8 a0 = (short8)((short)xr0[k0 + 32 + lane], 0, 0, 0, 0, 0, 0, 0);           \
-                const short8 a1 = (short8)((short)xr0[k0 + 48 + lane], 0, 0, 0, 0, 0, 0, 0);           \
-                c = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, q4t_i8x16_to_bf16(wv.lo), c);         \
-                c = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, q4t_i8x16_to_bf16(wv.hi), c);         \
+                c = intel_sub_group_bf16_bf16_matrix_mad_k16((short)x.s2, q4t_i8x16_to_bf16(wv.lo), c);\
+                c = intel_sub_group_bf16_bf16_matrix_mad_k16((short)x.s3, q4t_i8x16_to_bf16(wv.hi), c);\
             }                                                                                          \
             if (GROUPED) {                                                                             \
                 const float sc = sr[t >> 1];                                                           \
-                acc.s0 = fma(c.s0, sc, acc.s0);                                                        \
+                a1 = fma(c, sc, a1);                                                                   \
             } else {                                                                                   \
-                acc.s0 = c.s0;                                                                         \
+                a1 = c;                                                                                \
             }                                                                                          \
         }                                                                                              \
-        slm[sg][0][lane] = acc.s0;                                                                     \
+        slm[sg][0][lane] = a1;                                                                         \
         barrier(CLK_LOCAL_MEM_FENCE);                                                                  \
         if (sg == 0) {                                                                                 \
             float sum = slm[0][0][lane] + slm[1][0][lane] + slm[2][0][lane] + slm[3][0][lane]          \
