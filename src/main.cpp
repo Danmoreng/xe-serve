@@ -132,6 +132,30 @@ static xe2::Gemma4Config read_gemma4_config(const std::string& model_dir) {
     return xe2::parse_gemma4_text_config(root.has("text_config") ? root.at("text_config") : root);
 }
 
+// Physical VRAM one Qwen4 serving slot maps at full max_seq under unified paged KV. Each full-attention layer (and the
+// MTP layer) reserves separate K, V, [K/V scale,] and indexer-pool ranges (Qwen4Engine::alloc_scratch_and_kv), and each
+// range maps whole 2 MiB chunks, so the bytes round up per range.
+static uint64_t qwen4_paged_kv_slot_bytes(const std::string& model_dir, int max_seq, bool kv_int8, bool with_mtp) {
+    const std::string cfg_path = model_dir + "/config.json";
+    std::ifstream ifs(cfg_path);
+    if (!ifs) throw std::runtime_error("Cannot open " + cfg_path);
+    const JsonVal root = JsonParser::parse(std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>()));
+    const JsonVal& tc = root.has("text_config") ? root.at("text_config") : root;
+    uint64_t n_attn = with_mtp ? 1 : 0;
+    for (const auto& lt : tc.at("layer_types").arr) n_attn += (lt.as_str() == "linear_attention") ? 0 : 1;
+    const uint64_t kv_heads = (uint64_t)tc.at("num_key_value_heads").as_int();
+    const uint64_t head_dim = (uint64_t)tc.at("head_dim").as_int();
+    const uint64_t idx_dim  = tc.has("indexer_head_dim") ? (uint64_t)tc.at("indexer_head_dim").as_int() : 128;
+    const uint64_t idx_cr   = tc.has("indexer_compress_ratio") ? (uint64_t)tc.at("indexer_compress_ratio").as_int() : 4;
+    constexpr uint64_t kChunk = 2ULL << 20;
+    auto mapped = [](uint64_t b) { return (b + kChunk - 1) / kChunk * kChunk; };
+    const uint64_t seq = (uint64_t)max_seq;
+    const uint64_t per_layer = 2 * mapped(seq * kv_heads * head_dim * (kv_int8 ? 1 : 2)) +
+                               (kv_int8 ? 2 * mapped(seq * kv_heads * sizeof(float)) : 0) +
+                               mapped((seq + idx_cr - 1) / idx_cr * idx_dim * 2);
+    return n_attn * per_layer;
+}
+
 static xe2::SamplingParams load_model_card_sampling(const std::string& model_dir) {
     xe2::SamplingParams sp;
     std::string path = model_dir + "/generation_config.json";
@@ -4277,7 +4301,7 @@ static void print_usage() {
         "                                             T=3 ~half tok/s & +16.5 KiB VRAM/tok; install: xe-serve addon install loop)\n"
         "           [--vision <file_or_dir> | --no-vision] [--image <path>] (Native Qwen4 Vision)\n"
         "           [--kernels <dir>] [--device 0] [--pp N|auto [--pp-split a[,b..]] [--devices csv|all]] [--max-seq 32768] [--kv-dtype bf16|bf16-shared|int8-shared]\n"
-        "           [--kv-quant bf16|int8] (Qwen4 MoE full-attention KV cache; default bf16)\n"
+        "           [--kv-quant bf16|int8] (Qwen4 MoE full-attention KV cache; default bf16, int8 with --moe-cache-slots at --max-seq >= 32768)\n"
         "           [--dflash2 <drafter_dir> [--dflash2-lmhead <c_int4.safetensors>] [--draft-k 1..7]]\n"
         "           [--dflash [qwen4_drafter_dir] [--dflash-k 1..7] [--dflash-vocab-map <ids.i32>]] (alias --dflash-model; Qwen4 MoE, dense Gemma-4)\n"
         "           [--dspark 1..7] [--suffix-draft 1..7] [--prefill-chunk N (Qwen4 MoE up to 4096)] [--bf16-hc] [--bf16-head] [--mtp-weights <file>] [--no-mtp] [--vram-cap <GiB>] [--moe-cache-slots <N|auto|off>] [--moe-cache-policy global|per-layer|rrip] [--moe-host-gb <GiB|auto>] [--prefix-cache-mb N] [--no-prefix-cache] [--no-update-check]\n           [--reasoning-effort off|low|high|xhigh] [--thinking-token-budget <N>] [--no-think]\n"
@@ -4287,7 +4311,7 @@ static void print_usage() {
         "           [--cors-origin <origin>] [--force-spirv] [--stop-on-eos] [--version]\n\n"
         "  --sse-keep-alive-interval N   Idle streaming heartbeat in seconds (default: 30, 0 disables)\n"
         "  --kv-unified / --no-kv-unified  Qwen4 MoE: hardware-MMU 2 MiB paged unified KV pool shared across all\n"
-        "                                serving slots (Issue #25). Default ON when --max-concurrent > 1 (resident).\n"
+        "                                serving slots (Issue #25). Default ON on one GPU (not with --loop); --tp/--pp: ON when --max-concurrent > 1.\n"
         "  --kv-pool-mb N                Cap unified paged KV pool size in MiB (0 = auto-size from free VRAM).\n"
         "  --decode-steps-per-prefill N  With --max-concurrent > 1: decode steps between two prefill chunks while\n"
         "                                slots are answering (1..64, default 1 = strict alternation)\n"
@@ -4418,7 +4442,8 @@ static int run_main(int argc, char** original_argv) {
     bool prefix_cache_enabled = true;
     bool check_updates = true;
     int64_t prefix_cache_mb = -1; // -1 => auto (min(4096 MiB, 25% MemAvailable) when >= 8 GiB free, else 0); N => min(N MiB, 25% MemAvailable)
-    int kv_unified_flag = -1;     // -1 => auto (ON when max_concurrent > 1 without MoE cache / loop); 0 => off; 1 => on
+    int kv_unified_flag = -1;     // -1 => auto (single GPU: ON unless --loop; --tp/--pp: ON when max_concurrent > 1); 0 => off; 1 => on
+    bool kv_quant_explicit = false; // --kv-quant given: never auto-switch the KV dtype
     int64_t kv_pool_mb = 0;       // --kv-pool-mb <MiB> (0 => auto from free VRAM)
     bool set_temp = false, set_top_p = false, set_top_k = false;
     float cli_temp = 0.0f, cli_top_p = 1.0f;
@@ -4537,7 +4562,7 @@ static int run_main(int argc, char** original_argv) {
         else if (a == "--moe-cache-policy") moe_policy_arg = next_val(a, i);
         else if (a == "--moe-host-gb") moe_host_arg = next_val(a, i);
         else if (a == "--kv-dtype") kv_dtype_str = next_val(a, i);
-        else if (a == "--kv-quant") kv_quant_str = next_val(a, i);
+        else if (a == "--kv-quant") { kv_quant_str = next_val(a, i); kv_quant_explicit = true; }
         else if (a == "--prompt-ids") prompt_csv = next_val(a, i);
         else if (a == "--prompt-file") prompt_file = next_val(a, i);
         else if (a == "--prompt") prompt_text = next_val(a, i);
@@ -4764,7 +4789,7 @@ static int run_main(int argc, char** original_argv) {
     if (kv_quant_str != "bf16" && !qwen4_moe_type) {
         throw std::runtime_error("--kv-quant int8 is currently supported on Qwen4 MoE model types only (got model_type=" + model_type + ")");
     }
-    const bool kv_int8 = (kv_quant_str == "int8");
+    bool kv_int8 = (kv_quant_str == "int8");
 
     if (model_type == "inkling2_loop" && suffix_k > 13) {
         std::fprintf(stderr, "Inkling-2-Mini supports --suffix-draft <= 13 (got %d)\n", suffix_k);
@@ -5388,10 +5413,26 @@ static int run_main(int argc, char** original_argv) {
                 moe_cache.reserve_bytes += drafter_bytes + (512ULL << 20);
             }
         }
-        const bool kv_unified = (kv_unified_flag == 1) || (kv_unified_flag == -1 && max_concurrent > 1 && !moe_cache.enabled && loop_depth <= 1);
+        if (!kv_quant_explicit && !kv_int8 && moe_cache.enabled && max_seq >= 32768 &&
+            (model_type == "qwen4_moe" || model_type == "qwen4_moe_text")) {
+            kv_int8 = true;
+            std::fprintf(stderr, "[Qwen4] Auto-enabling --kv-quant int8 for low-VRAM MoE offload (pass --kv-quant bf16 to override)\n");
+        }
+        // Demand-paged KV maps VRAM only as a slot's context grows. Older drivers without virtual memory fall back to
+        // static KV inside Qwen4Engine. The loop adapter keeps static KV.
+        const bool kv_unified = (kv_unified_flag == 1) || (kv_unified_flag == -1 && loop_depth <= 1);
         const size_t kv_pool_bytes = (kv_pool_mb > 0) ? ((size_t)kv_pool_mb << 20) : 0;
+        const uint64_t kv_slot_bytes = qwen4_paged_kv_slot_bytes(model_dir, max_seq, kv_int8, std::getenv("XE_NO_MTP") == nullptr);
+        const uint64_t kv_all_slots = kv_slot_bytes * (uint64_t)std::max(1, max_concurrent);
         if (kv_unified && moe_cache.enabled) {
-            moe_cache.reserve_bytes += (kv_pool_bytes > 0) ? kv_pool_bytes : (2ULL << 30);
+            // The expert cache must leave the KV pages free. Reserve what every slot maps at max_seq, but past one full
+            // slot cap it at 2 GiB: with more slots the pool is shared and the scheduler evicts idle slots.
+            const uint64_t kv_reserve = (kv_pool_bytes > 0) ? kv_pool_bytes
+                                      : std::min(kv_all_slots, std::max<uint64_t>(kv_slot_bytes, 2ULL << 30));
+            moe_cache.reserve_bytes += kv_reserve;
+            std::fprintf(stderr, "[Qwen4] Unified paged KV reserve for the MoE cache: %.1f MiB (%d slot(s) x %.1f MiB at max_seq %d, kv=%s)\n",
+                         (double)kv_reserve / 1048576.0, std::max(1, max_concurrent), (double)kv_slot_bytes / 1048576.0,
+                         max_seq, kv_int8 ? "int8" : "bf16");
         }
         if (prefill_chunk == 0 && !moe_cache.enabled && max_seq >= 4096 && l0.total_vram_bytes_ >= (20ULL << 30)) {
             // Auto-upgrade to 4096-token prefill chunks when resident weights + KV + post-engine reserves
@@ -5400,11 +5441,10 @@ static int run_main(int argc, char** original_argv) {
                 const auto census = xe2::qwen4_pp_census(model_dir);
                 uint64_t est_bytes = census.front_extra + census.back_extra;
                 for (uint64_t b : census.layer_bytes) est_bytes += b;
-                const uint64_t kv_per_tok = kv_int8 ? 11520ULL : 23040ULL;
-                const uint64_t kv_est = kv_unified
-                    ? ((kv_pool_bytes > 0) ? kv_pool_bytes : (4ULL << 30))
-                    : ((uint64_t)max_seq * kv_per_tok * (uint64_t)std::max(1, max_concurrent));
-                est_bytes += kv_est;
+                // Unified KV with several slots shares one oversubscribed pool: count 4 GiB, or one full slot if larger.
+                est_bytes += !kv_unified ? kv_all_slots
+                           : (kv_pool_bytes > 0) ? kv_pool_bytes
+                           : std::min(kv_all_slots, std::max<uint64_t>(kv_slot_bytes, 4ULL << 30));
                 if (!no_vision && !xe2::vision::discover_vision_weights_path(model_dir, vision_path).empty()) {
                     est_bytes += 1ULL << 30;
                 }
