@@ -42,9 +42,10 @@ inline uint16_t f32_to_bf16_host(float f) {
 
 struct StagingBuf {
     L0Runtime& l0;
+    SafetensorsStore::H2DStream& stream;
     uint8_t* ptr = nullptr;
     size_t cap = 0;
-    StagingBuf(L0Runtime& l0_, size_t init_cap) : l0(l0_), cap(init_cap) {
+    StagingBuf(L0Runtime& l0_, size_t init_cap, SafetensorsStore::H2DStream& stream_) : l0(l0_), stream(stream_), cap(init_cap) {
         ptr = static_cast<uint8_t*>(l0.alloc_host(cap, 64));
     }
     void ensure(size_t need) {
@@ -80,7 +81,8 @@ void check_tensor(const TensorView& tv, const std::string& name,
     }
 }
 
-void* upload_bf16(L0Runtime& l0, const SafetensorsStore& st, const std::string& name, size_t expected_elems) {
+void* upload_bf16(L0Runtime& l0, const SafetensorsStore& st, const std::string& name, size_t expected_elems,
+                  SafetensorsStore::H2DStream* stream = nullptr) {
     const auto& tv = st.get(name);
     if (tv.dtype != "BF16") {
         throw std::runtime_error("Fail-closed dtype mismatch for " + name + ": expected BF16, got " + tv.dtype);
@@ -91,7 +93,8 @@ void* upload_bf16(L0Runtime& l0, const SafetensorsStore& st, const std::string& 
         throw std::runtime_error("Fail-closed element count mismatch for " + name);
     }
     void* dev = l0.alloc_device(tv.nbytes, 64);
-    l0.h2d(dev, tv.data, tv.nbytes);
+    if (stream) stream->upload(st, tv, dev);
+    else st.h2d_from_tensor(l0, tv, dev);
     return dev;
 }
 
@@ -292,10 +295,10 @@ Q3PackedLinear load_fused_linear(L0Runtime& l0, const SafetensorsStore& st, Stag
     if (keep_bc) out.bias_corr = l0.alloc_device(d_bytes, 64);
 
     if (parts.size() == 1 && whole) {
-        l0.h2d(out.q_pack, parts[0].q->data, q_bytes);
-        l0.h2d(out.u_pack, parts[0].u->data, u_bytes);
-        l0.h2d(out.d_row,  parts[0].d->data, d_bytes);
-        if (keep_bc) l0.h2d(out.bias_corr, parts[0].bc->data, d_bytes);
+        stage.stream.upload(st, *parts[0].q, out.q_pack);
+        stage.stream.upload(st, *parts[0].u, out.u_pack);
+        stage.stream.upload(st, *parts[0].d, out.d_row);
+        if (keep_bc) stage.stream.upload(st, *parts[0].bc, out.bias_corr);
         return out;
     }
 
@@ -764,23 +767,28 @@ void Qwen3HybridEngine::load_config_and_weights(const std::string& model_dir) {
     std::string pfx = st.has("model.language_model.embed_tokens.weight") ? "model.language_model" : "model";
     const size_t H = (size_t)cfg_.hidden_size;
     const size_t V = (size_t)cfg_.vocab_size;
+    SafetensorsStore::H2DStream weight_stream(l0_);
     const std::string emb_key = pfx + ".embed_tokens.weight";
     check_tensor(st.get(emb_key), emb_key, "BF16", {cfg_.vocab_size, cfg_.hidden_size});
-    embed_tokens_ = upload_bf16(l0_, st, emb_key, V * H);
+    embed_tokens_ = upload_bf16(l0_, st, emb_key, V * H, &weight_stream);
     const auto head_key = cfg_.tie_word_embeddings ? emb_key : "lm_head.weight";
     const auto& head = st.get(head_key);
     check_tensor(head, head_key, "BF16", {cfg_.vocab_size, cfg_.hidden_size});
-    const auto* rows = reinterpret_cast<const uint16_t*>(head.data) + (size_t)vocab_.begin * H;
     if (k_lm_head_i8_) {
+        const auto* rows = reinterpret_cast<const uint16_t*>(head.data) + (size_t)vocab_.begin * H;
         auto packed = upload_bf16_rows_as_int8_vnni(l0_, rows, vocab_.count, cfg_.hidden_size);
         lm_head_ = packed.q_pack;
         lm_scales_ = packed.d_row;
     } else if (cfg_.tie_word_embeddings) {
         lm_head_ = row_ptr(embed_tokens_, vocab_.begin, cfg_.hidden_size);
+    } else if (vocab_.begin == 0 && vocab_.count == cfg_.vocab_size) {
+        lm_head_ = upload_bf16(l0_, st, head_key, V * H, &weight_stream);
     } else {
+        const auto* rows = reinterpret_cast<const uint16_t*>(head.data) + (size_t)vocab_.begin * H;
         const size_t bytes = (size_t)vocab_.count * H * 2;
         lm_head_ = l0_.alloc_device(bytes, 64);
         l0_.h2d(lm_head_, rows, bytes);
+        l0_.sync();
     }
     final_norm_ = upload_bf16(l0_, st, pfx + ".norm.weight", H);
 
@@ -816,7 +824,7 @@ void Qwen3HybridEngine::load_config_and_weights(const std::string& model_dir) {
         return static_cast<void*>(static_cast<int8_t*>(signs_by_k_.at(full_K)) + k0);
     };
 
-    StagingBuf stage(l0_, 128ULL * 1024 * 1024);
+    StagingBuf stage(l0_, 128ULL * 1024 * 1024, weight_stream);
     layers_.resize(cfg_.num_layers);
     for (int l = 0; l < cfg_.num_layers; ++l) {
         auto& lw = layers_[l];

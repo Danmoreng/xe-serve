@@ -58,7 +58,8 @@ void fwht128_cpu(float* a) {
     for (int i = 0; i < 128; ++i) a[i] *= inv;
 }
 
-void* upload_bf16(L0Runtime& l0, const SafetensorsStore& st, const std::string& name, size_t expected_elems) {
+void* upload_bf16(L0Runtime& l0, const SafetensorsStore& st, const std::string& name, size_t expected_elems,
+                  SafetensorsStore::H2DStream* stream = nullptr) {
     const auto& tv = st.get(name);
     if (tv.dtype != "BF16") {
         throw std::runtime_error("Fail-closed dtype mismatch for " + name + ": expected BF16, got " + tv.dtype);
@@ -69,7 +70,8 @@ void* upload_bf16(L0Runtime& l0, const SafetensorsStore& st, const std::string& 
         throw std::runtime_error("Fail-closed shape/size mismatch for " + name);
     }
     void* dev = l0.alloc_device(tv.nbytes, 64);
-    l0.h2d(dev, tv.data, tv.nbytes);
+    if (stream) stream->upload(st, tv, dev);
+    else st.h2d_from_tensor(l0, tv, dev);
     return dev;
 }
 
@@ -117,23 +119,29 @@ void* upload_as_f32(L0Runtime& l0, const SafetensorsStore& st, const std::string
 }
 
 void* upload_fused_bf16_rows(L0Runtime& l0, const SafetensorsStore& st,
-                             const std::vector<std::string>& names, int K, int expected_N) {
-    std::vector<uint16_t> buf((size_t)expected_N * K);
-    int n_off = 0;
+                             const std::vector<std::string>& names, int K, int expected_N,
+                             SafetensorsStore::H2DStream* stream = nullptr) {
+    int n_total = 0;
     for (const auto& nm : names) {
         const auto& tv = st.get(nm);
         if (tv.dtype != "BF16" || tv.shape.size() != 2 || tv.shape[1] != K) {
             throw std::runtime_error("Fail-closed fused BF16 shape/dtype mismatch: " + nm);
         }
-        int rn = (int)tv.shape[0];
-        std::memcpy(buf.data() + (size_t)n_off * K, tv.data, tv.nbytes);
-        n_off += rn;
+        n_total += (int)tv.shape[0];
     }
-    if (n_off != expected_N) {
+    if (n_total != expected_N) {
         throw std::runtime_error("Fail-closed fused BF16 total N mismatch");
     }
-    void* dev = l0.alloc_device(buf.size() * 2, 64);
-    l0.h2d(dev, buf.data(), buf.size() * 2);
+
+    void* dev = l0.alloc_device((size_t)expected_N * K * 2, 64);
+    SafetensorsStore::H2DStream local_stream(l0);
+    SafetensorsStore::H2DStream& up = stream ? *stream : local_stream;
+    int n_off = 0;
+    for (const auto& nm : names) {
+        const auto& tv = st.get(nm);
+        up.upload(st, tv, static_cast<uint8_t*>(dev) + (size_t)n_off * K * 2);
+        n_off += (int)tv.shape[0];
+    }
     l0.sync();
     return dev;
 }
@@ -148,7 +156,7 @@ Q4MoE load_i8_moe(L0Runtime& l0, const SafetensorsStore& st, const std::string& 
 // A fused group either ships .i8_weight for every part or for none of them.
 Q4Linear load_q4_linear(L0Runtime& l0, const SafetensorsStore& st,
                         const std::vector<std::string>& prefixes, int expected_K, int expected_N,
-                        const i8tiers::I8TierTable& i8) {
+                        const i8tiers::I8TierTable& i8, SafetensorsStore::H2DStream* stream = nullptr) {
     Q4Linear lin;
     lin.K = expected_K;
     lin.N = expected_N;
@@ -171,7 +179,7 @@ Q4Linear load_q4_linear(L0Runtime& l0, const SafetensorsStore& st,
         lin.bits = 16;
         std::vector<std::string> wnames;
         for (const auto& p : prefixes) wnames.push_back(p + ".weight");
-        lin.bf16_w = upload_fused_bf16_rows(l0, st, wnames, expected_K, expected_N);
+        lin.bf16_w = upload_fused_bf16_rows(l0, st, wnames, expected_K, expected_N, stream);
         return lin;
     }
 
@@ -188,6 +196,41 @@ Q4Linear load_q4_linear(L0Runtime& l0, const SafetensorsStore& st,
 
     int q_rows = (int)r0;
     int u_rows = expected_K / 64;
+
+    if (prefixes.size() == 1) {
+        const auto& tvq = st.get(prefixes[0] + ".q_pack");
+        const auto& tvu = st.get(prefixes[0] + ".u_pack");
+        const auto& tvd = st.get(prefixes[0] + ".d_row");
+        if (tvq.shape[1] != expected_N || tvq.nbytes != (size_t)q_rows * expected_N * 4 ||
+            tvu.shape.size() != 2 || tvu.shape[0] != u_rows || tvu.shape[1] != expected_N ||
+            tvu.nbytes != (size_t)u_rows * expected_N * 2 ||
+            tvd.dtype != "F32" || tvd.shape.size() != 1 || tvd.shape[0] != expected_N ||
+            tvd.nbytes != (size_t)expected_N * 4) {
+            throw std::runtime_error("Fail-closed packed tensor mismatch for " + prefixes[0]);
+        }
+        const bool has_bc = st.has(prefixes[0] + ".bias_corr");
+        const TensorView* bc = nullptr;
+        if (has_bc) {
+            bc = &st.get(prefixes[0] + ".bias_corr");
+            if (bc->dtype != "F32" || bc->shape.size() != 1 || bc->shape[0] != expected_N ||
+                bc->nbytes != (size_t)expected_N * 4) {
+                throw std::runtime_error("Fail-closed bias_corr shape/dtype mismatch for " + prefixes[0]);
+            }
+        }
+        lin.q_pack = l0.alloc_device(tvq.nbytes, 64);
+        lin.u_pack = l0.alloc_device(tvu.nbytes, 64);
+        lin.d_row  = l0.alloc_device(tvd.nbytes, 64);
+        if (has_bc) lin.bias_corr = l0.alloc_device(bc->nbytes, 64);
+        SafetensorsStore::H2DStream local_stream(l0);
+        SafetensorsStore::H2DStream& up = stream ? *stream : local_stream;
+        up.upload(st, tvq, lin.q_pack);
+        up.upload(st, tvu, lin.u_pack);
+        up.upload(st, tvd, lin.d_row);
+        if (has_bc) up.upload(st, *bc, lin.bias_corr);
+        l0.sync();
+        return lin;
+    }
+
     std::vector<int32_t> q_all((size_t)q_rows * expected_N);
     std::vector<uint16_t> u_all((size_t)u_rows * expected_N);
     std::vector<float> d_all((size_t)expected_N);
@@ -276,93 +319,8 @@ static Q4MoE peek_q4_moe_for_cache(const SafetensorsStore& st, const std::string
     return q4_moe_meta(st, prefix, E, K, N);
 }
 
-// Double-buffered staged upload of a large expert tensor. O_DIRECT reads land in pinned/imported host memory while the
-// previous bank's H2D is still in flight; the sync on iteration k only drains the other bank's older copy.
-struct MoeLoadStage {
-    static constexpr size_t kChunkBytes = 16ULL << 20;
-    static constexpr size_t kStageCap = kChunkBytes + kMoeIoAlign;
-    L0Runtime& l0_;
-    uint8_t* stage_[2] = {nullptr, nullptr};
-    bool imported_[2] = {false, false};
-    bool direct_ok_ = true;
-    struct Fds { int dir = -1, buf = -1; };
-    std::unordered_map<std::string, Fds> fds_;
-
-    explicit MoeLoadStage(L0Runtime& l0) : l0_(l0) {
-        for (int b = 0; b < 2; ++b) {
-            stage_[b] = static_cast<uint8_t*>(l0_.alloc_imported_host(kStageCap));
-            imported_[b] = stage_[b] != nullptr;
-            if (!stage_[b]) {
-                try { stage_[b] = static_cast<uint8_t*>(l0_.alloc_host(kStageCap, 4096)); } catch (...) {
-                    for (int k = 0; k < b; ++k) {
-                        try { imported_[k] ? l0_.free_imported_host(stage_[k], kStageCap) : l0_.free_host(stage_[k]); } catch (...) {}
-                        stage_[k] = nullptr;
-                    }
-                    throw;
-                }
-            }
-        }
-    }
-    ~MoeLoadStage() noexcept {
-        bool synced = true;
-        try { l0_.sync(); } catch (...) { synced = false; }
-        for (int b = 0; b < 2 && synced; ++b) {
-            if (!stage_[b]) continue;
-            try {
-                if (imported_[b]) l0_.free_imported_host(stage_[b], kStageCap);
-                else l0_.free_host(stage_[b]);
-            } catch (...) {}
-        }
-        for (auto& kv : fds_) {
-            if (kv.second.dir >= 0) ::close(kv.second.dir);
-            if (kv.second.buf >= 0) ::close(kv.second.buf);
-        }
-    }
-    MoeLoadStage(const MoeLoadStage&) = delete;
-    MoeLoadStage& operator=(const MoeLoadStage&) = delete;
-    bool ready() const { return stage_[0] != nullptr && stage_[1] != nullptr; }
-
-    const Fds& fds_for(const SafetensorsStore& st, uint32_t file_idx) {
-        const std::string& path = st.file_path(file_idx);
-        auto it = fds_.find(path);
-        if (it != fds_.end()) return it->second;
-        Fds f;
-        f.buf = ::open(path.c_str(), O_RDONLY);
-        if (f.buf < 0) throw std::runtime_error("MoeLoadStage: cannot open " + path + ": " + std::strerror(errno));
-        f.dir = ::open(path.c_str(), O_RDONLY | O_DIRECT);
-        try {
-            auto inserted = fds_.emplace(path, f);
-            if (!inserted.second) throw std::logic_error("MoeLoadStage: duplicate shard fd cache entry");
-            return inserted.first->second;
-        } catch (...) {
-            if (f.dir >= 0) ::close(f.dir);
-            ::close(f.buf);
-            throw;
-        }
-    }
-
-    void upload(void* dst_dev, const SafetensorsStore& st, const TensorView& tv) {
-        if (tv.nbytes < (4ULL << 20) || !ready()) {
-            l0_.h2d(dst_dev, tv.data, tv.nbytes);
-            return;
-        }
-        const Fds& f = fds_for(st, tv.file_idx);
-        size_t done = 0;
-        int bank = 0;
-        while (done < tv.nbytes) {
-            const size_t len = std::min(kChunkBytes, tv.nbytes - done);
-            size_t skew = 0;
-            // Reading this bank overlaps the in-flight H2D of the other bank. The sync below runs before this
-            // bank is queued again two iterations later, so no staging byte is overwritten while its DMA reads it.
-            moe_pread_range_exact(f.dir, f.buf, tv.file_off + done, len, stage_[bank], kStageCap, skew, direct_ok_);
-            if (done != 0) l0_.sync();   // frees the other bank's earlier H2D before this chunk takes over the queue slot
-            l0_.h2d(static_cast<uint8_t*>(dst_dev) + done, stage_[bank] + skew, len);
-            done += len;
-            bank ^= 1;
-        }
-        l0_.sync();   // the caller may reuse or free host state after upload returns; the final DMA is complete
-    }
-};
+// Resident routed experts use the same bounded-RAM streaming uploader as the dense weight path.
+using MoeLoadStage = SafetensorsStore::H2DStream;
 
 Q4MoE load_q4_moe(L0Runtime& l0, const SafetensorsStore& st, const std::string& prefix, int E, int K, int N,
                   const i8tiers::I8TierTable& i8, MoeLoadStage* load_stage = nullptr) {
@@ -375,9 +333,9 @@ Q4MoE load_q4_moe(L0Runtime& l0, const SafetensorsStore& st, const std::string& 
     m.u_pack = l0.alloc_device(tvu.nbytes, 64);
     m.d_row  = l0.alloc_device(tvd.nbytes, 64);
     if (load_stage) {
-        load_stage->upload(m.q_pack, st, tvq);
-        load_stage->upload(m.u_pack, st, tvu);
-        load_stage->upload(m.d_row, st, tvd);
+        load_stage->upload(st, tvq, m.q_pack);
+        load_stage->upload(st, tvu, m.u_pack);
+        load_stage->upload(st, tvd, m.d_row);
     } else {
         l0.h2d(m.q_pack, tvq.data, tvq.nbytes);
         l0.h2d(m.u_pack, tvu.data, tvu.nbytes);
@@ -386,7 +344,7 @@ Q4MoE load_q4_moe(L0Runtime& l0, const SafetensorsStore& st, const std::string& 
     if (st.has(prefix + ".bias_corr")) {
         const auto& tvb = st.get(prefix + ".bias_corr");
         m.bias_corr = l0.alloc_device(tvb.nbytes, 64);
-        if (load_stage) load_stage->upload(m.bias_corr, st, tvb);
+        if (load_stage) load_stage->upload(st, tvb, m.bias_corr);
         else l0.h2d(m.bias_corr, tvb.data, tvb.nbytes);
     }
     l0.sync();
@@ -1085,19 +1043,19 @@ static Q4Linear load_q4_linear_sliced(L0Runtime& l0, const SafetensorsStore& st,
 
 Q4HyperConn load_hc(L0Runtime& l0, const SafetensorsStore& st, const std::string& pfx,
                     int hc_dim, int hc_lr, bool has_inject, bool use_int8_hc,
-                    const i8tiers::I8TierTable& i8) {
+                    const i8tiers::I8TierTable& i8, SafetensorsStore::H2DStream* stream = nullptr) {
     Q4HyperConn hc;
-    hc.hc_norm   = upload_bf16(l0, st, pfx + ".hc_norm.weight", (size_t)hc_dim);
+    hc.hc_norm   = upload_bf16(l0, st, pfx + ".hc_norm.weight", (size_t)hc_dim, stream);
     if (use_int8_hc && st.has(pfx + ".input_mix_weight_down.weight") && st.has(pfx + ".input_mix_weight_up.weight")) {
         hc.down_proj = load_bf16_as_int8_linear(l0, st, pfx + ".input_mix_weight_down.weight", hc_dim, hc_lr);
         hc.up_proj   = load_bf16_as_int8_linear(l0, st, pfx + ".input_mix_weight_up.weight",   hc_lr,  hc_dim);
     } else {
         // BF16 / XeBit4 / XeBit3, or a checkpoint INT8 tier: the generic launch_hc path serves it.
-        hc.down_proj = load_q4_linear(l0, st, {pfx + ".input_mix_weight_down"}, hc_dim, hc_lr, i8);
-        hc.up_proj   = load_q4_linear(l0, st, {pfx + ".input_mix_weight_up"},   hc_lr,  hc_dim, i8);
+        hc.down_proj = load_q4_linear(l0, st, {pfx + ".input_mix_weight_down"}, hc_dim, hc_lr, i8, stream);
+        hc.up_proj   = load_q4_linear(l0, st, {pfx + ".input_mix_weight_up"},   hc_lr,  hc_dim, i8, stream);
     }
     if (has_inject) {
-        hc.inject_w = upload_bf16(l0, st, pfx + ".block_inject_weight.weight", (size_t)4 * hc_dim);
+        hc.inject_w = upload_bf16(l0, st, pfx + ".block_inject_weight.weight", (size_t)4 * hc_dim, stream);
     }
     return hc;
 }
@@ -1684,6 +1642,7 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
     }
     const SafetensorsStore& st = shared_st ? *shared_st : (moe_owned_store_ ? *moe_owned_store_ : local_st);
     if (moe_opt_.enabled) moe_store_ = &st;
+    SafetensorsStore::H2DStream weight_stream(l0_);
 
     // Load host-resident flat N-gram PLE table (auto-discover if path omitted)
     std::string ng_p = ngram_path;
@@ -1759,7 +1718,7 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
             throw std::runtime_error("Fail-closed embed_tokens shape/dtype mismatch");
         }
         h_embed_tokens_.resize((size_t)cfg_.vocab_size * cfg_.hidden_size);
-        std::memcpy(h_embed_tokens_.data(), emb_tv.data, emb_tv.nbytes);
+        st.read_tensor(emb_tv, h_embed_tokens_.data());
     }
 
     use_int8_hc_  = (std::getenv("XE_BF16_HC")  == nullptr);
@@ -1816,7 +1775,7 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
         if (draft_vocab_n_ < cfg_.vocab_size) {
             lm_head_draft_ = load_q4_linear_sliced(l0_, st, "lm_head_draft", cfg_.hidden_size, cfg_.vocab_size, draft_vocab_n_);
         } else {
-            lm_head_draft_ = load_q4_linear(l0_, st, {"lm_head_draft"}, cfg_.hidden_size, cfg_.vocab_size, i8tab);
+            lm_head_draft_ = load_q4_linear(l0_, st, {"lm_head_draft"}, cfg_.hidden_size, cfg_.vocab_size, i8tab, &weight_stream);
         }
         has_shadow_lm_head_ = true;
     }
@@ -1836,7 +1795,7 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
     const int I_moe = cfg_.moe_intermediate_size;
     const int I_sh = cfg_.shared_expert_intermediate_size;
     // Final HC mixer
-    if (pp_back()) final_mixer_ = load_hc(l0_, st, "model.language_model.hyper_connection_mixer", hc_dim, hc_lr, false, use_int8_hc_, i8tab);
+    if (pp_back()) final_mixer_ = load_hc(l0_, st, "model.language_model.hyper_connection_mixer", hc_dim, hc_lr, false, use_int8_hc_, i8tab, &weight_stream);
 
     // Large routed tensors stream through two pinned banks; O_DIRECT reads overlap the other bank's H2D.
     std::unique_ptr<MoeLoadStage> moe_load_stage;
@@ -1851,8 +1810,8 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
         lw.is_linear = cfg_.is_linear[l];
         std::string lp = "model.language_model.layers." + std::to_string(l);
 
-        lw.attn_hc = load_hc(l0_, st, lp + ".attn_hyper_connection", hc_dim, hc_lr, true, use_int8_hc_, i8tab);
-        lw.mlp_hc  = load_hc(l0_, st, lp + ".mlp_hyper_connection",  hc_dim, hc_lr, true, use_int8_hc_, i8tab);
+        lw.attn_hc = load_hc(l0_, st, lp + ".attn_hyper_connection", hc_dim, hc_lr, true, use_int8_hc_, i8tab, &weight_stream);
+        lw.mlp_hc  = load_hc(l0_, st, lp + ".mlp_hyper_connection",  hc_dim, hc_lr, true, use_int8_hc_, i8tab, &weight_stream);
 
         if (l == cfg_.ple_layer_idx) {
             lw.has_ple = true;
@@ -1861,8 +1820,8 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
                 lw.ple_key_proj = upload_bf16_folded_had128(l0_, st, lp + ".ple.key_proj.weight",   hc_dim, ple_dim);
                 lw.ple_val_proj = upload_bf16_folded_had128(l0_, st, lp + ".ple.value_proj.weight", H, ple_dim);
             } else {
-                lw.ple_key_proj = upload_bf16(l0_, st, lp + ".ple.key_proj.weight",   (size_t)hc_dim * ple_dim);
-                lw.ple_val_proj = upload_bf16(l0_, st, lp + ".ple.value_proj.weight", (size_t)H * ple_dim);
+                lw.ple_key_proj = upload_bf16(l0_, st, lp + ".ple.key_proj.weight",   (size_t)hc_dim * ple_dim, &weight_stream);
+                lw.ple_val_proj = upload_bf16(l0_, st, lp + ".ple.value_proj.weight", (size_t)H * ple_dim, &weight_stream);
             }
             lw.ple_norm_key   = upload_bf16(l0_, st, lp + ".ple.norm_key.weight",   hc_dim);
             lw.ple_norm_query = upload_bf16(l0_, st, lp + ".ple.norm_query.weight", hc_dim);
@@ -1872,9 +1831,9 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
 
         if (lw.is_linear) {
             if (tp_size_ == 1) {
-                lw.in_proj_qkvz = load_q4_linear(l0_, st, {lp + ".linear_attn.in_proj_qkv", lp + ".linear_attn.in_proj_z"}, H, gdn_qkvz_dim, i8tab);
-                lw.in_proj_ab_w = upload_fused_bf16_rows(l0_, st, {lp + ".linear_attn.in_proj_a.weight", lp + ".linear_attn.in_proj_b.weight"}, H, gdn_ab_dim);
-                lw.gdn_out_proj = load_q4_linear(l0_, st, {lp + ".linear_attn.out_proj"}, gdn_v_dim, H, i8tab);
+                lw.in_proj_qkvz = load_q4_linear(l0_, st, {lp + ".linear_attn.in_proj_qkv", lp + ".linear_attn.in_proj_z"}, H, gdn_qkvz_dim, i8tab, &weight_stream);
+                lw.in_proj_ab_w = upload_fused_bf16_rows(l0_, st, {lp + ".linear_attn.in_proj_a.weight", lp + ".linear_attn.in_proj_b.weight"}, H, gdn_ab_dim, &weight_stream);
+                lw.gdn_out_proj = load_q4_linear(l0_, st, {lp + ".linear_attn.out_proj"}, gdn_v_dim, H, i8tab, &weight_stream);
                 lw.conv1d_w     = upload_bf16(l0_, st, lp + ".linear_attn.conv1d.weight", (size_t)gdn_qkv_dim * cfg_.gdn_conv_kernel);
                 lw.A_log        = upload_as_f32(l0_, st, lp + ".linear_attn.A_log", cfg_.gdn_num_v_heads);
                 lw.dt_bias      = upload_as_f32(l0_, st, lp + ".linear_attn.dt_bias", cfg_.gdn_num_v_heads);
@@ -1908,8 +1867,8 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
             lw.gdn_norm_w   = upload_bf16(l0_, st, lp + ".linear_attn.norm.weight", cfg_.gdn_v_head_dim);
         } else {
             if (tp_size_ == 1) {
-                lw.qkv_gate_proj = load_q4_linear(l0_, st, {lp + ".self_attn.q_proj", lp + ".self_attn.k_proj", lp + ".self_attn.v_proj"}, H, qsa_qkvg_dim, i8tab);
-                lw.attn_o_proj   = load_q4_linear(l0_, st, {lp + ".self_attn.o_proj"}, qsa_q_dim, H, i8tab);
+                lw.qkv_gate_proj = load_q4_linear(l0_, st, {lp + ".self_attn.q_proj", lp + ".self_attn.k_proj", lp + ".self_attn.v_proj"}, H, qsa_qkvg_dim, i8tab, &weight_stream);
+                lw.attn_o_proj   = load_q4_linear(l0_, st, {lp + ".self_attn.o_proj"}, qsa_q_dim, H, i8tab, &weight_stream);
             } else {
                 int q_start = tp_rank_ * qsa_hq_local_ * (2 * cfg_.head_dim);
                 int q_len   = qsa_hq_local_ * (2 * cfg_.head_dim);
@@ -1935,12 +1894,12 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
         // Dense (E == 0): the whole MLP loads into the shared-expert projections; no router, gate or experts.
         const std::string sh = q4_mlp_proj_prefix(cfg_.mlp(), lp);
         if (E > 0) {
-            lw.router_w  = upload_fused_bf16_rows(l0_, st, {lp + ".mlp.gate.weight", lp + ".mlp.shared_expert_gate.weight"}, H, E + 1);
+            lw.router_w  = upload_fused_bf16_rows(l0_, st, {lp + ".mlp.gate.weight", lp + ".mlp.shared_expert_gate.weight"}, H, E + 1, &weight_stream);
             lw.sh_gate_w = lw.router_w; // shared-expert gate is fused as row E
         }
         if (tp_size_ == 1) {
-            lw.sh_gate_up  = load_q4_linear(l0_, st, {sh + ".gate_proj", sh + ".up_proj"}, H, 2 * I_sh, i8tab);
-            lw.sh_down     = load_q4_linear(l0_, st, {sh + ".down_proj"}, I_sh, H, i8tab);
+            lw.sh_gate_up  = load_q4_linear(l0_, st, {sh + ".gate_proj", sh + ".up_proj"}, H, 2 * I_sh, i8tab, &weight_stream);
+            lw.sh_down     = load_q4_linear(l0_, st, {sh + ".down_proj"}, I_sh, H, i8tab, &weight_stream);
         } else {
             lw.sh_gate_up  = load_q4_linear_col_slices(l0_, st, {
                 {sh + ".gate_proj", tp_rank_ * shared_i_local_, shared_i_local_},
@@ -1993,26 +1952,26 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
         const SafetensorsStore& mst = *mtp_src;
         mtp_pre_emb_norm_ = upload_bf16(l0_, mst, "mtp.pre_fc_norm_embedding.weight", H);
         mtp_pre_hid_norm_ = upload_bf16(l0_, mst, "mtp.pre_fc_norm_hidden.weight", hc_dim);
-        mtp_fc_emb_       = load_q4_linear(l0_, mst, {"mtp.fc_embedding"}, H, H, i8tab);
-        mtp_fc_hid_       = load_q4_linear(l0_, mst, {"mtp.fc_hidden"}, H, H, i8tab);
-        mtp_mixer_        = load_hc(l0_, mst, "mtp.hyper_connection_mixer", hc_dim, hc_lr, false, use_int8_hc_, i8tab);
+        mtp_fc_emb_       = load_q4_linear(l0_, mst, {"mtp.fc_embedding"}, H, H, i8tab, &weight_stream);
+        mtp_fc_hid_       = load_q4_linear(l0_, mst, {"mtp.fc_hidden"}, H, H, i8tab, &weight_stream);
+        mtp_mixer_        = load_hc(l0_, mst, "mtp.hyper_connection_mixer", hc_dim, hc_lr, false, use_int8_hc_, i8tab, &weight_stream);
 
         std::string mp = "mtp.layers.0";
         mtp_layer_.is_linear     = false;
-        mtp_layer_.attn_hc       = load_hc(l0_, mst, mp + ".attn_hyper_connection", hc_dim, hc_lr, true, use_int8_hc_, i8tab);
-        mtp_layer_.mlp_hc        = load_hc(l0_, mst, mp + ".mlp_hyper_connection",  hc_dim, hc_lr, true, use_int8_hc_, i8tab);
-        mtp_layer_.qkv_gate_proj = load_q4_linear(l0_, mst, {mp + ".self_attn.q_proj", mp + ".self_attn.k_proj", mp + ".self_attn.v_proj"}, H, qsa_qkvg_dim, i8tab);
-        mtp_layer_.attn_o_proj   = load_q4_linear(l0_, mst, {mp + ".self_attn.o_proj"}, qsa_q_dim, H, i8tab);
+        mtp_layer_.attn_hc       = load_hc(l0_, mst, mp + ".attn_hyper_connection", hc_dim, hc_lr, true, use_int8_hc_, i8tab, &weight_stream);
+        mtp_layer_.mlp_hc        = load_hc(l0_, mst, mp + ".mlp_hyper_connection",  hc_dim, hc_lr, true, use_int8_hc_, i8tab, &weight_stream);
+        mtp_layer_.qkv_gate_proj = load_q4_linear(l0_, mst, {mp + ".self_attn.q_proj", mp + ".self_attn.k_proj", mp + ".self_attn.v_proj"}, H, qsa_qkvg_dim, i8tab, &weight_stream);
+        mtp_layer_.attn_o_proj   = load_q4_linear(l0_, mst, {mp + ".self_attn.o_proj"}, qsa_q_dim, H, i8tab, &weight_stream);
         mtp_layer_.q_norm        = upload_bf16(l0_, mst, mp + ".self_attn.q_norm.weight", cfg_.head_dim);
         mtp_layer_.k_norm        = upload_bf16(l0_, mst, mp + ".self_attn.k_norm.weight", cfg_.head_dim);
         mtp_layer_.idx_qk_w      = upload_bf16(l0_, mst, mp + ".self_attn.indexer.index_qk_proj.weight", (size_t)idx_qk_dim * H);
         mtp_layer_.idx_q_ln      = upload_bf16(l0_, mst, mp + ".self_attn.indexer.q_layernorm.weight", cfg_.indexer_head_dim);
         mtp_layer_.idx_k_ln      = upload_bf16(l0_, mst, mp + ".self_attn.indexer.k_layernorm.weight", cfg_.indexer_head_dim);
         const std::string msh = q4_mlp_proj_prefix(cfg_.mlp(), mp);
-        mtp_layer_.sh_gate_up    = load_q4_linear(l0_, mst, {msh + ".gate_proj", msh + ".up_proj"}, H, 2 * I_sh, i8tab);
-        mtp_layer_.sh_down       = load_q4_linear(l0_, mst, {msh + ".down_proj"}, I_sh, H, i8tab);
+        mtp_layer_.sh_gate_up    = load_q4_linear(l0_, mst, {msh + ".gate_proj", msh + ".up_proj"}, H, 2 * I_sh, i8tab, &weight_stream);
+        mtp_layer_.sh_down       = load_q4_linear(l0_, mst, {msh + ".down_proj"}, I_sh, H, i8tab, &weight_stream);
         if (E > 0) {
-            mtp_layer_.router_w    = upload_fused_bf16_rows(l0_, mst, {mp + ".mlp.gate.weight", mp + ".mlp.shared_expert_gate.weight"}, H, E + 1);
+            mtp_layer_.router_w    = upload_fused_bf16_rows(l0_, mst, {mp + ".mlp.gate.weight", mp + ".mlp.shared_expert_gate.weight"}, H, E + 1, &weight_stream);
             mtp_layer_.sh_gate_w   = mtp_layer_.router_w; // shared-expert gate is fused as row E
             mtp_layer_.exp_gate_up = load_q4_moe(l0_, mst, mp + ".mlp.experts.gate_up_proj", E, H, 2 * I_moe, i8tab, moe_load_stage.get());
             mtp_layer_.exp_down    = load_q4_moe(l0_, mst, mp + ".mlp.experts.down_proj",    E, I_moe, H, i8tab, moe_load_stage.get());

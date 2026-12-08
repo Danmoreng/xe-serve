@@ -54,7 +54,7 @@ static uint64_t check_width(int hd) {
     Qwen4NgramTable t;
     t.format = Qwen4NgramFormat::INT8_ROW128;
     t.head_dim = (uint32_t)hd;
-    std::vector<uint8_t> src((size_t)hd + 2, 0);
+    std::vector<uint8_t> src(std::max<size_t>((size_t)hd + 2, 66), 0);
     std::vector<uint16_t> got((size_t)hd), exp((size_t)hd);
     uint64_t diffs = 0, elems = 0;
     int printed = 0;

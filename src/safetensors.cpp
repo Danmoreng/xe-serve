@@ -1,5 +1,8 @@
 #include "safetensors.hpp"
 #include "json_mini.hpp"
+#include "l0_runtime.hpp"
+#include <algorithm>
+#include <cerrno>
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
@@ -20,7 +23,235 @@ size_t dtype_itemsize(const std::string& dt) {
     if (dt == "F64" || dt == "I64" || dt == "U64") return 8;
     throw std::runtime_error("Unsupported safetensors dtype: " + dt);
 }
+
+constexpr size_t kIoAlign = 4096;
+
+size_t align_up_io(size_t v) {
+    return (v + kIoAlign - 1) / kIoAlign * kIoAlign;
+}
+
+void buffered_pread_exact(int fd, uint64_t off, uint8_t* dst, size_t bytes) {
+    size_t pos = 0;
+    while (pos < bytes) {
+        const ssize_t n = ::pread(fd, dst + pos, bytes - pos, (off_t)(off + pos));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            throw std::runtime_error(std::string("safetensors pread failed: ") + std::strerror(errno));
+        }
+        if (n == 0) break;
+        pos += (size_t)n;
+    }
+    if (pos < bytes) {
+        throw std::runtime_error("short safetensors pread: got " + std::to_string(pos) +
+                                 " of " + std::to_string(bytes) + " bytes");
+    }
+    if (bytes != 0) ::posix_fadvise(fd, (off_t)off, (off_t)bytes, POSIX_FADV_DONTNEED);
+}
+
+void stream_pread_range_exact(int fd_dir, int fd_buf, uint64_t file_off, size_t nbytes,
+                              uint8_t* aligned_buf, size_t aligned_buf_cap,
+                              size_t& out_skew, bool& direct_ok) {
+    out_skew = 0;
+    if (nbytes == 0) return;
+    if (aligned_buf == nullptr || aligned_buf_cap < align_up_io(nbytes + kIoAlign - 1)) {
+        throw std::invalid_argument("H2DStream: aligned staging buffer is too small");
+    }
+    const size_t skew0 = (size_t)(file_off % kIoAlign);
+    const size_t min_bytes = skew0 + nbytes;
+    const size_t len = align_up_io(min_bytes);
+    const uint64_t base = file_off - skew0;
+
+    if (!direct_ok || fd_dir < 0) {
+        if (fd_buf < 0) throw std::runtime_error("H2DStream: no buffered file descriptor");
+        buffered_pread_exact(fd_buf, file_off, aligned_buf, nbytes);
+        return;
+    }
+
+    out_skew = skew0;
+    size_t got = 0;
+    bool fallback_buf = false;
+    while (got < min_bytes) {
+        if (got > 0 && ((got % kIoAlign) != 0 || ((len - got) % kIoAlign) != 0)) {
+            if (fd_buf < 0) break;
+            fallback_buf = true;
+            break;
+        }
+        const ssize_t n = ::pread(fd_dir, aligned_buf + got, len - got, (off_t)(base + got));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EFAULT && fd_buf >= 0) {
+                direct_ok = false;
+                buffered_pread_exact(fd_buf, file_off, aligned_buf, nbytes);
+                out_skew = 0;
+                return;
+            }
+            if (errno == EINVAL && fd_buf >= 0) {
+                fallback_buf = true;
+                break;
+            }
+            throw std::runtime_error(std::string("safetensors O_DIRECT pread failed: ") + std::strerror(errno));
+        }
+        if (n == 0) break;
+        got += (size_t)n;
+    }
+    if (fallback_buf) {
+        const size_t start_pos = std::max(got, skew0);
+        size_t pos = start_pos;
+        while (pos < min_bytes) {
+            const ssize_t n = ::pread(fd_buf, aligned_buf + pos, min_bytes - pos, (off_t)(base + pos));
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                throw std::runtime_error(std::string("safetensors buffered pread failed: ") + std::strerror(errno));
+            }
+            if (n == 0) break;
+            pos += (size_t)n;
+        }
+        if (pos > start_pos) {
+            ::posix_fadvise(fd_buf, (off_t)(base + start_pos), (off_t)(pos - start_pos), POSIX_FADV_DONTNEED);
+        }
+        got = pos;
+    }
+    if (got < min_bytes) {
+        throw std::runtime_error("short safetensors streaming pread: got " + std::to_string(got) +
+                                 " of " + std::to_string(min_bytes) + " bytes");
+    }
+}
 } // namespace
+
+SafetensorsStore::H2DStream::H2DStream(L0Runtime& l0) : l0_(l0) {}
+
+SafetensorsStore::H2DStream::~H2DStream() noexcept {
+    bool synced = true;
+    if (stage_[0] != nullptr || stage_[1] != nullptr) {
+        try { l0_.sync(); } catch (...) { synced = false; }
+    }
+    if (synced) {
+        for (int b = 0; b < 2; ++b) {
+            if (!stage_[b]) continue;
+            try {
+                if (imported_[b]) l0_.free_imported_host(stage_[b], kStageCap);
+                else l0_.free_host(stage_[b]);
+            } catch (...) {}
+        }
+    }
+    for (auto& kv : fds_) {
+        if (kv.second.dir >= 0) ::close(kv.second.dir);
+        if (kv.second.buf >= 0) ::close(kv.second.buf);
+    }
+}
+
+void SafetensorsStore::H2DStream::ensure_stage() {
+    if (stage_[0] != nullptr && stage_[1] != nullptr) return;
+    for (int b = 0; b < 2; ++b) {
+        if (stage_[b] != nullptr) continue;
+        try {
+            stage_[b] = static_cast<uint8_t*>(l0_.alloc_imported_host(kStageCap));
+            imported_[b] = stage_[b] != nullptr;
+            if (!stage_[b]) stage_[b] = static_cast<uint8_t*>(l0_.alloc_host(kStageCap, kIoAlign));
+        } catch (...) {
+            for (int k = 0; k < b; ++k) {
+                if (!stage_[k]) continue;
+                try {
+                    if (imported_[k]) l0_.free_imported_host(stage_[k], kStageCap);
+                    else l0_.free_host(stage_[k]);
+                } catch (...) {}
+                stage_[k] = nullptr;
+            }
+            throw;
+        }
+    }
+}
+
+const SafetensorsStore::H2DStream::Fds&
+SafetensorsStore::H2DStream::fds_for(const SafetensorsStore& st, uint32_t file_idx) {
+    const std::string& path = st.file_path(file_idx);
+    auto it = fds_.find(path);
+    if (it != fds_.end()) return it->second;
+    Fds f;
+    f.buf = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (f.buf < 0) {
+        throw std::runtime_error("H2DStream: cannot open " + path + ": " + std::strerror(errno));
+    }
+    f.dir = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
+    try {
+        auto inserted = fds_.emplace(path, f);
+        if (!inserted.second) throw std::logic_error("H2DStream: duplicate shard fd cache entry");
+        return inserted.first->second;
+    } catch (...) {
+        if (f.dir >= 0) ::close(f.dir);
+        ::close(f.buf);
+        throw;
+    }
+}
+
+void SafetensorsStore::H2DStream::upload(const SafetensorsStore& st, const TensorView& tv, void* dst_dev) {
+    if (tv.nbytes == 0) return;
+    if (dst_dev == nullptr) throw std::invalid_argument("H2DStream::upload: null destination");
+    if (tv.file_idx >= st.num_files()) {
+        throw std::runtime_error("H2DStream::upload: tensor file index out of range");
+    }
+    const auto& mf = st.files_.at(tv.file_idx);
+    if (tv.file_off > mf.size || tv.nbytes > mf.size - tv.file_off) {
+        throw std::runtime_error("H2DStream::upload: tensor byte range exceeds its shard");
+    }
+    if (tv.nbytes < kMinStreamBytes) {
+        l0_.h2d(dst_dev, tv.data, tv.nbytes);
+        l0_.sync();
+        return;
+    }
+
+    ensure_stage();
+    const Fds& f = fds_for(st, tv.file_idx);
+    size_t done = 0;
+    int bank = 0;
+    while (done < tv.nbytes) {
+        const size_t len = std::min(kChunkBytes, tv.nbytes - done);
+        size_t skew = 0;
+        stream_pread_range_exact(f.dir, f.buf, tv.file_off + done, len,
+                                 stage_[bank], kStageCap, skew, direct_ok_);
+        if (done != 0) l0_.sync();
+        l0_.h2d(static_cast<uint8_t*>(dst_dev) + done, stage_[bank] + skew, len);
+        done += len;
+        bank ^= 1;
+    }
+    l0_.sync();
+}
+
+void SafetensorsStore::h2d_from_tensor(L0Runtime& l0, const TensorView& tv, void* dst_dev) const {
+    H2DStream stream(l0);
+    stream.upload(*this, tv, dst_dev);
+}
+
+void SafetensorsStore::read_tensor(const TensorView& tv, void* dst_host) const {
+    if (tv.nbytes == 0) return;
+    if (dst_host == nullptr) throw std::invalid_argument("read_tensor: null destination");
+    if (tv.file_idx >= files_.size()) throw std::runtime_error("read_tensor: tensor file index out of range");
+    const auto& mf = files_.at(tv.file_idx);
+    if (tv.file_off > mf.size || tv.nbytes > mf.size - tv.file_off) {
+        throw std::runtime_error("read_tensor: tensor byte range exceeds its shard");
+    }
+    uint8_t* dst = static_cast<uint8_t*>(dst_host);
+    size_t done = 0;
+    while (done < tv.nbytes) {
+        const size_t len = std::min(H2DStream::kChunkBytes, tv.nbytes - done);
+        size_t pos = 0;
+        while (pos < len) {
+            const ssize_t n = ::pread(mf.fd, dst + done + pos, len - pos, (off_t)(tv.file_off + done + pos));
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                throw std::runtime_error(std::string("read_tensor pread failed: ") + std::strerror(errno));
+            }
+            if (n == 0) break;
+            pos += (size_t)n;
+        }
+        if (pos < len) {
+            throw std::runtime_error("short read_tensor pread: got " + std::to_string(done + pos) +
+                                     " of " + std::to_string(tv.nbytes) + " bytes");
+        }
+        ::posix_fadvise(mf.fd, (off_t)(tv.file_off + done), (off_t)len, POSIX_FADV_DONTNEED);
+        done += len;
+    }
+}
 
 SafetensorsStore::~SafetensorsStore() { close_all(); }
 
