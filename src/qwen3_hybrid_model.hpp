@@ -385,7 +385,8 @@ private:
     void forward_batch_tp(const int* tok_ids, const int* positions, int M, int* out_next_tokens,
                           bool compute_lm_head, float* dump_last_logits, bool is_verify);
     void launch_dense_linear(const Q3PackedLinear& lin, void* x, void* out, int M);
-    void launch_dense_linear_prequant(const Q3PackedLinear& lin, void* out, int M);
+    void launch_dense_linear_prequant(const Q3PackedLinear& lin, void* out, int M, int row_off = 0);
+    void launch_row_proj_and_comm(const Q3PackedLinear& lin, void* x, void* out, int M, bool prequant, bool sp);
     void launch_mtp_linear(const Q3PackedLinear& lin, void* x, void* out, int M);
     void enqueue_gdn_chunked(const Q3LayerWeights& lw, int M, void* ab_ptr, int ab_stride, int qkvz_stride,
                              bool fuse_out_actq);

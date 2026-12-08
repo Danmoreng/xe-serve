@@ -413,6 +413,7 @@ Qwen3HybridEngine::Qwen3HybridEngine(L0Runtime& l0, const std::string& kernel_di
     load_config_and_weights(model_dir);
     alloc_scratch_and_kv(prefill_chunk, auto_vram_bytes);
     reset_state();
+    if (cfg_.has_mtp && shard_.rank == 0) ensure_lm_head_i8();
     if (shard_.size == 1)
         for (int b = 0; b < 6; ++b) get_or_record_step(1, b, false);
     auto t1 = std::chrono::steady_clock::now();
@@ -1229,8 +1230,10 @@ void Qwen3HybridEngine::reset_state() {
     for (Qwen3HybridEngine* peer : peers_) peer->reset_state();
 }
 
-void Qwen3HybridEngine::launch_dense_linear_prequant(const Q3PackedLinear& lin, void* out, int M) {
+void Qwen3HybridEngine::launch_dense_linear_prequant(const Q3PackedLinear& lin, void* out, int M, int row_off) {
     static const bool disable_m256 = (std::getenv("XE_NO_M256_DPAS") != nullptr);
+    void* xi8_ptr = static_cast<uint8_t*>(d_xi8_) + (size_t)row_off * (size_t)lin.K;
+    void* sx_ptr  = static_cast<float*>(d_sx_) + (size_t)row_off;
     if (lin.bits == 3) {
         if (!disable_m256 && M > 64 && lin.N >= 256) {
             const uint32_t gx = (uint32_t)((lin.N + 255) / 256);
@@ -1239,7 +1242,7 @@ void Qwen3HybridEngine::launch_dense_linear_prequant(const Q3PackedLinear& lin, 
             const int m_tile = use_l512 ? 256 : 128;
             const uint32_t gy = (uint32_t)((M + m_tile - 1) / m_tile);
             l0_.launch(k_x3_dpas_m256_, gx, gy, 1, lx, 1, 1,
-                       d_xi8_, lin.q_pack, lin.u_pack, d_sx_, lin.d_row, lin.bias_corr,
+                       xi8_ptr, lin.q_pack, lin.u_pack, sx_ptr, lin.d_row, lin.bias_corr,
                        out, M, lin.N, lin.K);
             return;
         }
@@ -1256,7 +1259,7 @@ void Qwen3HybridEngine::launch_dense_linear_prequant(const Q3PackedLinear& lin, 
         uint32_t gy = (uint32_t)((M + sg_m - 1) / sg_m);
         int dump = 0;
         l0_.launch(k_dpas, gx, gy, 1, lx, 1, 1,
-                   d_xi8_, lin.q_pack, lin.u_pack, d_sx_, lin.d_row, lin.bias_corr,
+                   xi8_ptr, lin.q_pack, lin.u_pack, sx_ptr, lin.d_row, lin.bias_corr,
                    out, d_ci32_dummy_, M, lin.N, lin.K, dump);
         return;
     }
@@ -1267,7 +1270,7 @@ void Qwen3HybridEngine::launch_dense_linear_prequant(const Q3PackedLinear& lin, 
         const int m_tile = use_l512 ? 256 : 128;
         const uint32_t gy = (uint32_t)((M + m_tile - 1) / m_tile);
         l0_.launch(k_dpas_m256_, gx, gy, 1, lx, 1, 1,
-                   d_xi8_, lin.q_pack, lin.u_pack, d_sx_, lin.d_row, lin.bias_corr,
+                   xi8_ptr, lin.q_pack, lin.u_pack, sx_ptr, lin.d_row, lin.bias_corr,
                    out, M, lin.N, lin.K);
         return;
     }
@@ -1284,7 +1287,7 @@ void Qwen3HybridEngine::launch_dense_linear_prequant(const Q3PackedLinear& lin, 
     uint32_t gy = (uint32_t)((M + sg_m - 1) / sg_m);
     int dump = 0;
     l0_.launch(k_dpas, gx, gy, 1, lx, 1, 1,
-               d_xi8_, lin.q_pack, lin.u_pack, d_sx_, lin.d_row, lin.bias_corr,
+               xi8_ptr, lin.q_pack, lin.u_pack, sx_ptr, lin.d_row, lin.bias_corr,
                out, d_ci32_dummy_, M, lin.N, lin.K, dump);
 }
 
@@ -1448,10 +1451,75 @@ void Qwen3HybridEngine::enqueue_reduce_scatter(void* buf, int M) {
                    tp_.d_epoch, tp_.h_err, rank, size, M, H, tp_.slot_stride);
         return;
     }
+    static const bool force_sc = [] {
+        const char* e = std::getenv("XE_Q3_RS_SCATTER");
+        return e && e[0] != '\0' && std::strcmp(e, "0") != 0;
+    }();
+    if (!force_sc && M >= 256) {
+        tp_.large_slot ^= 1;
+        const int slot = tp_.large_slot;
+        for (int dst = 0; dst < size; ++dst) {
+            if (dst == rank) continue;
+            const auto peer_rows = q3_rows(M, {dst, size});
+            const size_t slot_off = ((size_t)slot * size + rank) * (size_t)tp_.slot_stride * 2u;
+            l0_.d2d(static_cast<uint8_t*>(tp_.peer_recv[dst]) + slot_off,
+                    row_ptr(buf, peer_rows.begin, H),
+                    (size_t)peer_rows.count * (size_t)H * 2u);
+        }
+        l0_.launch(k_tp_barrier_, 1, 1, 1, 1, 1, 1, tp_.d_peer_flags, tp_.d_epoch, tp_.h_err, rank, size);
+        const auto own = q3_rows(M, shard_);
+        const int n_elems = own.count * H;
+        const uint32_t gx = (uint32_t)(((n_elems >> 3) + 255) / 256);
+        l0_.launch(k_tp_ar_reduce_, gx, 1u, 1u, 256u, 1u, 1u,
+                   row_ptr(buf, own.begin, H), tp_.d_peer_bufs, tp_.d_epoch,
+                   slot, rank, size, n_elems, tp_.slot_stride);
+        return;
+    }
     const uint32_t gx = (((M + size - 1) / size) * H + 2047) / 2048;
     l0_.launch(k_rs_scatter_, gx, 1, 1, 256, 1, 1, buf, tp_.d_peer_bufs, tp_.d_epoch, rank, size, M, H, tp_.slot_stride);
     l0_.launch(k_tp_barrier_, 1, 1, 1, 1, 1, 1, tp_.d_peer_flags, tp_.d_epoch, tp_.h_err, rank, size);
     l0_.launch(k_rs_reduce_, gx, 1, 1, 256, 1, 1, buf, tp_.d_peer_bufs, tp_.d_epoch, rank, size, M, H, tp_.slot_stride);
+}
+
+// Row-parallel projection + TP communication. Under sequence-parallel P2P with
+// BCS overlap, compute peer-owned rows first and transfer them on BCS while CCS
+// projects our own rows, hiding PCIe reduce-scatter traffic behind XMX compute.
+void Qwen3HybridEngine::launch_row_proj_and_comm(const Q3PackedLinear& lin, void* x, void* out, int M,
+                                                 bool prequant, bool sp) {
+    static const bool allow_rs_overlap = [] {
+        const char* e = std::getenv("XE_Q3_RS_OVERLAP");
+        return !(e && std::strcmp(e, "0") == 0);
+    }();
+    if (allow_rs_overlap && sp && tp_.overlap && tp_.p2p && shard_.size == 2 && M % 256 == 0) {
+        const int rank = shard_.rank, size = shard_.size, H = local_.H;
+        const auto own = q3_rows(M, shard_), other = q3_rows(M, {1 - rank, 2});
+        tp_.large_slot ^= 1;
+        const int slot = tp_.large_slot;
+        if (prequant) launch_dense_linear_prequant(lin, row_ptr(out, other.begin, H), other.count, other.begin);
+        else          launch_dense_linear(lin, row_ptr(x, other.begin, lin.K), row_ptr(out, other.begin, H), other.count);
+
+        const size_t slot_off = ((size_t)slot * size + rank) * (size_t)tp_.slot_stride * 2u;
+        void* peer_dst = static_cast<uint8_t*>(tp_.peer_recv[1 - rank]) + slot_off;
+        const uint32_t ev = (uint32_t)tp_.copies.size() * 2u;
+        tp_.copies.push_back({peer_dst, row_ptr(out, other.begin, H), (size_t)other.count * (size_t)H * 2u});
+        l0_.ccs_barrier_signal(l0_.copy_event(ev));
+
+        if (prequant) launch_dense_linear_prequant(lin, row_ptr(out, own.begin, H), own.count, own.begin);
+        else          launch_dense_linear(lin, row_ptr(x, own.begin, lin.K), row_ptr(out, own.begin, H), own.count);
+
+        l0_.ccs_wait(l0_.copy_event(ev + 1u));
+        l0_.launch(k_tp_barrier_, 1, 1, 1, 1, 1, 1, tp_.d_peer_flags, tp_.d_epoch, tp_.h_err, rank, size);
+        const int n_elems = own.count * H;
+        const uint32_t gx = (uint32_t)(((n_elems >> 3) + 255) / 256);
+        l0_.launch(k_tp_ar_reduce_, gx, 1u, 1u, 256u, 1u, 1u,
+                   row_ptr(out, own.begin, H), tp_.d_peer_bufs, tp_.d_epoch,
+                   slot, rank, size, n_elems, tp_.slot_stride);
+        return;
+    }
+    if (prequant) launch_dense_linear_prequant(lin, out, M);
+    else          launch_dense_linear(lin, x, out, M);
+    if (sp) enqueue_reduce_scatter(out, M);
+    else    enqueue_allreduce(out, M);
 }
 
 void Qwen3HybridEngine::enqueue_gather(int M) {
@@ -1594,8 +1662,7 @@ void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm
             const bool fuse_gdn = can_fuse_pre && lw.gdn_out_proj.had_block == 128 && dpas_safe_lin(lw.gdn_out_proj);
             if (chunked_gdn) {
                 enqueue_gdn_chunked(lw, M, ab_ptr, ab_stride, qkvz_stride, fuse_gdn);
-                if (fuse_gdn) launch_dense_linear_prequant(lw.gdn_out_proj, d_o_out_, M);
-                else          launch_dense_linear(lw.gdn_out_proj, d_gdn_y_, d_o_out_, M);
+                launch_row_proj_and_comm(lw.gdn_out_proj, d_gdn_y_, d_o_out_, M, fuse_gdn, sp);
             } else {
                 if (is_verify) {
                     l0_.launch(k_gdn_conv_verify_, (uint32_t)((c_qkv_ + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
@@ -1616,12 +1683,11 @@ void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm
                     l0_.launch(k_gdn_norm_gate_fwht_, (uint32_t)M, 1, 1, 256, 1, 1,
                                d_gdn_o_, d_qkvz_, lw.gdn_norm_w, lw.gdn_out_proj.signs,
                                d_xi8_, d_sx_, c_qkv_, qkvz_stride, Hv, cfg_.rms_norm_eps);
-                    launch_dense_linear_prequant(lw.gdn_out_proj, d_o_out_, M);
                 } else {
                     l0_.launch(k_gdn_norm_gate_, (uint32_t)Hv, (uint32_t)M, 1, 16, 1, 1,
                                d_gdn_o_, d_qkvz_, lw.gdn_norm_w, d_gdn_y_, c_qkv_, qkvz_stride, Hv, cfg_.rms_norm_eps);
-                    launch_dense_linear(lw.gdn_out_proj, d_gdn_y_, d_o_out_, M);
                 }
+                launch_row_proj_and_comm(lw.gdn_out_proj, d_gdn_y_, d_o_out_, M, fuse_gdn, sp);
             }
         } else {
             if (fuse_in) launch_dense_linear_prequant(lw.qkv_gate_proj, d_qkv_gate_, M);
@@ -1680,15 +1746,12 @@ void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm
             if (fuse_attn) {
                 l0_.launch(k_attn_gate_mul_fwht_, (uint32_t)M, 1, 1, 256, 1, 1,
                            d_attn_out_, d_gate_, lw.attn_o_proj.signs, d_xi8_, d_sx_, Hq * D);
-                launch_dense_linear_prequant(lw.attn_o_proj, d_o_out_, M);
             } else {
                 l0_.launch(k_attn_gate_mul_, (uint32_t)((Hq * D + 2047) / 2048), (uint32_t)M, 1, 256, 1, 1,
                            d_attn_out_, d_gate_, Hq * D);
-                launch_dense_linear(lw.attn_o_proj, d_attn_out_, d_o_out_, M);
             }
+            launch_row_proj_and_comm(lw.attn_o_proj, d_attn_out_, d_o_out_, M, fuse_attn, sp);
         }
-        if (sp) enqueue_reduce_scatter(d_o_out_, M);
-        else enqueue_allreduce(d_o_out_, M);
 
         const bool fuse_mlp_in = can_fuse_pre && !sp && lw.mlp_gate_up.had_block == 128 &&
                                  (H % 128 == 0) && dpas_safe_lin(lw.mlp_gate_up);
@@ -1708,14 +1771,11 @@ void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm
         if (fuse_mlp_act) {
             l0_.launch(k_silu_mul_fwht_, (uint32_t)M, 1, 1, 512, 1, 1,
                        d_mlp_gu_, lw.mlp_down.signs, d_xi8_, d_sx_, I);
-            launch_dense_linear_prequant(lw.mlp_down, d_mlp_out_, M);
         } else {
             l0_.launch(k_silu_mul_, (uint32_t)((I + 2047) / 2048), (uint32_t)M, 1, 256, 1, 1,
                        d_mlp_gu_, d_mlp_act_, I);
-            launch_dense_linear(lw.mlp_down, d_mlp_act_, d_mlp_out_, M);
         }
-        if (sp) enqueue_reduce_scatter(d_mlp_out_, M);
-        else enqueue_allreduce(d_mlp_out_, M);
+        launch_row_proj_and_comm(lw.mlp_down, d_mlp_act_, d_mlp_out_, M, fuse_mlp_act, sp);
     }
 
     if (!compute_lm_head) {
@@ -2488,7 +2548,7 @@ Qwen3HybridTPGroup::Qwen3HybridTPGroup(const std::vector<int>& device_indices, b
     bool overlap = sp && size == 2 && !(bcs_env && std::string(bcs_env) == "0");
     if (overlap) {
         for (auto& e : ranks_)
-            if (!e->l0_.init_copy_engine(4u * e->cfg_.num_layers)) overlap = false;
+            if (!e->l0_.init_copy_engine(8u * e->cfg_.num_layers)) overlap = false;
     }
     for (auto& e : ranks_) {
         e->tp_.sp = sp;
@@ -2496,7 +2556,7 @@ Qwen3HybridTPGroup::Qwen3HybridTPGroup(const std::vector<int>& device_indices, b
     }
     std::fprintf(stderr, "[Qwen3-TP%d] head=%s vocab rows/rank=%d..%d; prefill=%s\n", size,
                  ranks_[0]->lm_scales_ ? "W8A16" : "BF16", ranks_[0]->vocab_.count, ranks_.back()->vocab_.count,
-                 !sp ? "all-reduce" : overlap ? "RS/AG + aligned BCS gather" : "RS/AG");
+                 !sp ? "all-reduce" : overlap ? "RS/AG + aligned BCS AG/RS overlap" : "RS/AG");
     if (peer_p2p_) {
         std::vector<uint64_t> recv_ptrs, flag_ptrs, norms;
         std::vector<void*> recv;
