@@ -399,6 +399,8 @@ public:
     ze_kernel_handle_t k_hc_up_w8a16_dec_fast_  = nullptr; // qwen4_hc_up_w8a16_dec_fast (2N x 4S, direct L1 Y_lr, 0 A_slm)
     ze_kernel_handle_t k_hc_up_w8a16_dec_fast_sk4_m1_ = nullptr; // qwen4_hc_up_w8a16_dec_fast_sk4_m1 (fused SK4 reduce + up for M=1)
     ze_kernel_handle_t k_hc_up_w8a16_dec_fast_sk4_m8_ = nullptr; // qwen4_hc_up_w8a16_dec_fast_sk4_m8 (fused SK4 reduce + up for M=2..8)
+    ze_kernel_handle_t k_hc_down_w8a16_dec_sk4_m16_   = nullptr; // qwen4_hc_down_w8a16_dec_sk4_m16 (single-pass M=9..16 Split-K4)
+    ze_kernel_handle_t k_hc_up_w8a16_dec_fast_sk4_m16_ = nullptr; // qwen4_hc_up_w8a16_dec_fast_sk4_m16 (single-pass M=9..16 fused SK4 reduce + up)
     ze_kernel_handle_t k_hc_down_w8a16_dec_sk8_ = nullptr; // qwen4_hc_down_w8a16_dec_sk8 (zero-atomic Split-K8)
     ze_kernel_handle_t k_hc_up_w8a16_dec_f_sk8_m1_ = nullptr; // qwen4_hc_up_w8a16_dec_f_sk8_m1 (fused L2 reduce + up)
     ze_kernel_handle_t k_hc_down_sk8_reduce_    = nullptr; // qwen4_hc_down_sk8_reduce (tiny M=2..8 reduce -> Y_lr)
@@ -408,6 +410,7 @@ public:
     ze_kernel_handle_t k_hc_up_w8a16_pre_v2_   = nullptr; // qwen4_hc_up_w8a16_pre_v2 (128-GRF, 16-SG parallel-stream, 0-spill)
     bool use_w8a16_hc_ = true;
     bool no_hc_sk4_m8_ = false;  // XE_NO_HC_SK4_M8=1: M = 2..8 HC uses sk4_reduce + hc_up_w8a16_dec_fast
+    bool no_m16_single_pass_ = false; // XE_NO_M16_SINGLE_PASS=1: M = 9..16 verify falls back to 2x8-row slice loop
     int  i8_dec_ks_    = 8;      // qwen4_i8_row_decode_pf K-splits for N < 4096 (XE_I8_DEC_KS); 0 = legacy kernels (XE_NO_I8_DEC_PF=1)
     int  i8_dec_pfd_   = 4;      // qwen4_i8_row_decode_pf L1 prefetch depth in 64-K steps (XE_I8_DEC_PFD, 0 = off)
     std::string kernel_dir_;
@@ -465,11 +468,14 @@ public:
     ze_kernel_handle_t k_moe_x4_gu_sh_    = nullptr;
     ze_kernel_handle_t k_moe_x4_dn_sh_    = nullptr;
     ze_kernel_handle_t k_moe_group_m8_    = nullptr;
+    ze_kernel_handle_t k_moe_group_m16_   = nullptr;
     ze_kernel_handle_t k_moe_x4_gu_grp_   = nullptr;
     ze_kernel_handle_t k_moe_x4_dn_grp_   = nullptr;
     ze_kernel_handle_t k_moe_x4_dn_grp_routed_ = nullptr;
     ze_kernel_handle_t k_moe_x4_gu_bf16_xmx_grp_ = nullptr;
     ze_kernel_handle_t k_moe_x4_dn_bf16_xmx_grp_ = nullptr;
+    ze_kernel_handle_t k_moe_x4_gu_bf16_xmx_grp_m16_ = nullptr;
+    ze_kernel_handle_t k_moe_x4_dn_bf16_xmx_grp_m16_ = nullptr;
     bool moe_grp_verify_ = true;  // XE_MOE_GRP_VERIFY=0: M = 2..8 steps keep the per-pair _sh kernels
     int  moe_bf16_xmx_   = 1;     // XE_MOE_BF16_XMX: 0=off, 1=M=2..8, 2=M=1..8 native BF16 XMX grouped MoE
     ze_kernel_handle_t k_moe_x3_gu_prerot_    = nullptr;
@@ -481,6 +487,8 @@ public:
     ze_kernel_handle_t k_moe_x4_dn_fast_m2_             = nullptr;
     ze_kernel_handle_t k_moe_x4_gu_bf16_xmx_grp_routed_ = nullptr;
     ze_kernel_handle_t k_moe_x4_dn_bf16_xmx_grp_routed_ = nullptr;
+    ze_kernel_handle_t k_moe_x4_gu_bf16_xmx_grp_routed_m16_ = nullptr;
+    ze_kernel_handle_t k_moe_x4_dn_bf16_xmx_grp_routed_m16_ = nullptr;
     ze_kernel_handle_t k_moe_x4_gu_had128_fast_         = nullptr;
     ze_kernel_handle_t k_moe_x4_gu_had128_bf16_xmx_grp_routed_ = nullptr;
     ze_kernel_handle_t k_moe_x4_gu_had128_sh_           = nullptr;
@@ -534,8 +542,10 @@ public:
     ze_kernel_handle_t k_bf16_gemv_m_    = nullptr;
     ze_kernel_handle_t k_router_from_lg_ = nullptr;
     ze_kernel_handle_t k_router_group_m8_ = nullptr;
+    ze_kernel_handle_t k_router_group_m16_ = nullptr;
     ze_kernel_handle_t k_router_gemv_m1_  = nullptr;
     ze_kernel_handle_t k_router_gemv_grp_m8_ = nullptr;
+    ze_kernel_handle_t k_router_gemv_grp_m16_ = nullptr;
     ze_kernel_handle_t k_hc_comb_norm_gen_ = nullptr; // width-generic combine + grouped RMSNorm (H % 8 == 0, H <= 4096)
     ze_kernel_handle_t k_router_gen_      = nullptr; // E<=512, top_k<=16 router from logits
     ze_kernel_handle_t k_lm_head_gemv_   = nullptr;
@@ -861,8 +871,9 @@ public:
     void* d_moe_perm_ = nullptr;    // [M*8] I32
     void* d_moe_inv_perm_ = nullptr;// [M*8] I32 (inverse permutation: orig -> sorted)
     void* d_moe_tiles_ = nullptr;   // [max_tiles*3] I32
-    void* d_moe_grp_ = nullptr;     // [3 * moe_grp_stride_] I32 unique-expert groups (qwen4_moe_group_m8)
-    int   moe_grp_stride_ = 64;     // group-table stride: 64 for top_k <= 8, 128 for top_k <= 16
+    void* d_moe_grp_ = nullptr;     // [4 * moe_grp_stride16_] I32 unique-expert groups (qwen4_moe_group_m8 / _m16)
+    int   moe_grp_stride_ = 64;     // M <= 8 group-table stride: 64 for top_k <= 8, 128 for top_k <= 16
+    int   moe_grp_stride16_ = 128;  // M = 9..16 group-table stride: 128 for top_k <= 8, 256 for top_k <= 16
     void* d_moe_ntiles_ = nullptr;  // [16] I32
     void* d_moe_xi8_ = nullptr;     // [M*8, 2048] I8
     void* d_moe_sx_ = nullptr;      // [M*8] FP32
@@ -1246,8 +1257,51 @@ private:
         }
         return lin.bits == 4 && M >= 1 && M <= minv_m_max_ && !use_dpas_m1_ && (lin.K & 127) == 0 && lin.K <= 8192;
     }
-    bool hc_can_fuse_rot(const Q4HyperConn& hc, int M) const {
-        if (!hc_rot_fuse_ || M < 1 || M > 8) return false;
+    bool hc_m16_single_pass_ok(const Q4HyperConn& hc) const {
+        if (no_m16_single_pass_ || !use_w8a16_hc_ || no_hc_sk4_m8_) return false;
+        static const bool force_hc_sk8 = (std::getenv("XE_HC_SK8") != nullptr &&
+                                          std::atoi(std::getenv("XE_HC_SK8")) != 0);
+        if (force_hc_sk8) return false;
+        if (k_hc_down_w8a16_dec_sk4_m16_ == nullptr || k_hc_up_w8a16_dec_fast_sk4_m16_ == nullptr) return false;
+        if (!q4_is_vnni_row_i8(hc.down_proj) || !q4_is_vnni_row_i8(hc.up_proj)) return false;
+        const bool hc_fused = ((cfg_.hidden_size & 127) == 0 && cfg_.hidden_size <= 4096 &&
+                               (cfg_.hc_lowrank == 256 || cfg_.hc_lowrank == 320));
+        return hc_fused && ((hc.down_proj.K >> 5) & 3) == 0 && (cfg_.hidden_size & 31) == 0;
+    }
+    bool moe_m16_single_pass_ok(const Q4LayerWeights& lw) const {
+        if (no_m16_single_pass_ || cfg_.num_experts == 0) return false;
+        if (k_moe_group_m16_ == nullptr) return false;
+        const int H = cfg_.hidden_size;
+        const int I = lw.sh_down.K;
+        const auto& eg = lw.exp_gate_up;
+        const auto& ed = lw.exp_down;
+        const bool top8 = (cfg_.top_k == 8 && cfg_.num_experts == 256);
+        if (top8 && k_router_group_m16_ == nullptr) return false;
+        if (!top8 && (k_router_gen_ == nullptr || kMaxSingleVerifyM * cfg_.top_k > 256)) return false;
+        const bool fold_sh = (std::getenv("XE_NO_MOE_SH_FOLD") == nullptr &&
+            eg.bits == 4 && ed.bits == 4 && lw.sh_gate_up.bits == 4 && lw.sh_down.bits == 4 &&
+            lw.sh_gate_up.K == eg.K && lw.sh_gate_up.N == 2 * I &&
+            lw.sh_down.K == ed.K && lw.sh_down.N == ed.N &&
+            (lw.sh_gate_up.signs ? lw.sh_gate_up.signs : signs_by_k_.at(lw.sh_gate_up.K)) ==
+            (eg.signs ? eg.signs : signs_by_k_.at(eg.K)) &&
+            (lw.sh_down.signs ? lw.sh_down.signs : signs_by_k_.at(lw.sh_down.K)) ==
+            (ed.signs ? ed.signs : signs_by_k_.at(ed.K)));
+        if (fold_sh) {
+            return moe_bf16_xmx_ > 0 && (eg.K & 127) == 0 && (ed.K & 127) == 0 &&
+                   k_moe_x4_gu_bf16_xmx_grp_m16_ != nullptr && k_moe_x4_dn_bf16_xmx_grp_m16_ != nullptr;
+        }
+        const bool eg_i8 = q4_is_i8_tier(eg);
+        const bool ed_i8 = q4_is_i8_tier(ed);
+        return moe_grp_verify_ && moe_dec_fast_ && top8 && !eg_i8 &&
+               eg.bits == 4 && eg.K == H && eg.N == 2 * I &&
+               (I & 15) == 0 && (ed.N & 15) == 0 && (eg.K & 127) == 0 && (ed.K & 127) == 0 &&
+               k_moe_x4_gu_bf16_xmx_grp_routed_m16_ != nullptr &&
+               ((!ed_i8 && ed.bits == 4 && k_moe_x4_dn_bf16_xmx_grp_routed_m16_ != nullptr) ||
+                (ed_i8 && k_i8_moe_dec_ != nullptr));
+    }
+    bool hc_can_fuse_rot(const Q4HyperConn& hc, int M, bool allow_m16 = false) const {
+        if (!hc_rot_fuse_ || M < 1) return false;
+        if (M > 8) return allow_m16 && M <= kMaxSingleVerifyM && hc_m16_single_pass_ok(hc);
         if (!q4_is_vnni_row_i8(hc.down_proj) || !q4_is_vnni_row_i8(hc.up_proj)) return false;
         const bool w8a16 = use_w8a16_hc_ && k_hc_down_w8a16_dec_sk_ != nullptr && k_hc_up_w8a16_dec_f_ != nullptr;
         const bool hc_fused = ((cfg_.hidden_size & 127) == 0 && cfg_.hidden_size <= 4096 &&
@@ -1255,9 +1309,9 @@ private:
         return w8a16 ? hc_fused : (hc_fast_ && cfg_.hidden_size == 2048 && cfg_.hc_lowrank == 256);
     }
     // Signs of the rotation the attention HC should fuse (the block's first FWHT128-rotated linear), or nullptr.
-    void* attn_hc_rot_signs(const Q4LayerWeights& lw, int M) const {
+    void* attn_hc_rot_signs(const Q4LayerWeights& lw, int M, bool allow_m16 = false) const {
         const Q4Linear& first = lw.is_linear ? lw.in_proj_qkvz : lw.qkv_gate_proj;
-        if (!hc_can_fuse_rot(lw.attn_hc, M) || !linear_takes_prerot(first, M) || first.K != cfg_.hidden_size) return nullptr;
+        if (!hc_can_fuse_rot(lw.attn_hc, M, allow_m16) || !linear_takes_prerot(first, M) || first.K != cfg_.hidden_size) return nullptr;
         return first.signs ? first.signs : signs_by_k_.at(first.K);
     }
     bool m1_router_fuses_x_rot(const Q4LayerWeights& lw, int M) const {
@@ -1281,10 +1335,11 @@ private:
         return !will_group && (eg.bits == 4 || eg.bits == 3) && eg.K == H;
     }
     // Signs of the rotation launch_moe applies to x (into d_moe_x_rot_), or nullptr.
-    void* mlp_hc_rot_signs(const Q4LayerWeights& lw, int M) const {
+    void* mlp_hc_rot_signs(const Q4LayerWeights& lw, int M, bool allow_m16 = false) const {
         if (cfg_.num_experts == 0) return nullptr;
         const Q4MoE& eg = lw.exp_gate_up;
-        if (!hc_can_fuse_rot(lw.mlp_hc, M) || !(eg.bits == 4 || eg.bits == 3) || eg.K != cfg_.hidden_size) return nullptr;
+        if (!hc_can_fuse_rot(lw.mlp_hc, M, allow_m16) || !(eg.bits == 4 || eg.bits == 3) || eg.K != cfg_.hidden_size) return nullptr;
+        if (M > 8 && !moe_m16_single_pass_ok(lw)) return nullptr;
         // At M=1, qwen4_router_gemv_topk8_m1 rotates d_moe_x_rot_ in WG 64 without a global barrier.
         if (m1_router_fuses_x_rot(lw, M)) return nullptr;
         return eg.signs ? eg.signs : signs_by_k_.at(eg.K);
