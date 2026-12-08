@@ -1814,8 +1814,16 @@ void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm
 void Qwen3HybridEngine::project_head(void* hidden, void* logits, int rows) {
     const uint32_t gx = (vocab_.count + 127) / 128;
     if (lm_scales_) {
-        l0_.launch(k_lm_head_i8_, gx, 1, 1, 128, 1, 1, hidden, lm_head_, lm_scales_, logits,
-                   d_wg_max_val_, d_wg_max_idx_, rows, vocab_.count, local_.H);
+        // qwen4_i8_lm_head_row_w8a16 holds up to 8 rows in float8 accumulators; slice M > 8 cleanly.
+        for (int r0 = 0; r0 < rows; r0 += 8) {
+            const int mr = std::min(8, rows - r0);
+            void* h_ptr  = static_cast<uint16_t*>(hidden) + (size_t)r0 * local_.H;
+            void* l_ptr  = static_cast<float*>(logits) + (size_t)r0 * vocab_.count;
+            void* mv_ptr = static_cast<float*>(d_wg_max_val_) + (size_t)r0 * gx;
+            void* mi_ptr = static_cast<int*>(d_wg_max_idx_) + (size_t)r0 * gx;
+            l0_.launch(k_lm_head_i8_, gx, 1, 1, 128, 1, 1, h_ptr, lm_head_, lm_scales_, l_ptr,
+                       mv_ptr, mi_ptr, mr, vocab_.count, local_.H);
+        }
     } else {
         l0_.launch(k_lm_head_xmx_, gx, 1, 1, 64, 1, 1, hidden, lm_head_, logits, rows, vocab_.count, local_.H, 0.0f);
     }
