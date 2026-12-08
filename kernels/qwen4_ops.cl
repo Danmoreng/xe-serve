@@ -7770,10 +7770,11 @@ kernel void qwen4_qsa_sparse_attn_stage1_i8(
     float l_sum = 0.0f;
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    // Load up to 2 valid groups (<= 8 tokens) into SLM buffer BUF: SG sg loads token sg's K and V.
-    #define Q4_SP_LOAD_BATCH(BUF, OUT_NTOK) { \
+    // Next batch = up to 2 valid groups (<= 8 tokens); SG sg stages token sg's K and V. FIND, then ISSUE as
+    // straight-line unconditional loads (an SG without a token reads token 0 and drops it), and STAGE to SLM only
+    // after the attention of the current batch, so the loads overlap it.
+    #define Q4_SP_FIND(OUT_NTOK, MY_TP) { \
         int _nt = 0; \
-        int _my_tp = -1; \
         int _grps = 0; \
         while (bi < nb && _grps < 2) { \
             const int _g = (bi < 64) ? g_slm[bi] : ((b0 + bi < 512) ? sgrp[b0 + bi] : -2); \
@@ -7781,41 +7782,51 @@ kernel void qwen4_qsa_sparse_attn_stage1_i8(
             if (_g == -1) continue; \
             const int _bp = (_g == -2) ? tail_start : (_g << 2); \
             const int _gl = (_g == -2) ? tail_len : 4; \
-            if (sg >= _nt && sg < _nt + _gl) _my_tp = _bp + (sg - _nt); \
+            if (sg >= _nt && sg < _nt + _gl) MY_TP = _bp + (sg - _nt); \
             _nt += _gl; \
             ++_grps; \
         } \
         (OUT_NTOK) = _nt; \
-        if (_my_tp >= 0) { \
-            const long _so = (long)_my_tp * Hkv + hkv; \
-            const long _ko = _so * 256; \
-            const uint4 _kv = intel_sub_group_block_read4((global const uint*)(K_cache + _ko)); \
-            const uint4 _vv = intel_sub_group_block_read4((global const uint*)(V_cache + _ko)); \
-            k_slm[(BUF)][sg][ 0 + lane] = _kv.s0; \
-            k_slm[(BUF)][sg][16 + lane] = _kv.s1; \
-            k_slm[(BUF)][sg][32 + lane] = _kv.s2; \
-            k_slm[(BUF)][sg][48 + lane] = _kv.s3; \
-            v_slm[(BUF)][sg][ 0 + lane] = _vv.s0; \
-            v_slm[(BUF)][sg][16 + lane] = _vv.s1; \
-            v_slm[(BUF)][sg][32 + lane] = _vv.s2; \
-            v_slm[(BUF)][sg][48 + lane] = _vv.s3; \
-            if (lane == 0) { \
-                ks_slm[(BUF)][sg] = K_scale[_so]; \
-                vs_slm[(BUF)][sg] = V_scale[_so]; \
-            } \
-        } \
     }
+    #define Q4_SP_ISSUE(MY_TP) \
+        const long so_ = (long)max(MY_TP, 0) * Hkv + hkv; \
+        const uint4 k_in = intel_sub_group_block_read4((global const uint*)(K_cache + so_ * 256)); \
+        const uint4 v_in = intel_sub_group_block_read4((global const uint*)(V_cache + so_ * 256)); \
+        const float ks_in = K_scale[so_]; \
+        const float vs_in = V_scale[so_];
+    #define Q4_SP_STAGE(BUF, MY_TP) \
+        if (MY_TP >= 0) { \
+            k_slm[(BUF)][sg][ 0 + lane] = k_in.s0; \
+            k_slm[(BUF)][sg][16 + lane] = k_in.s1; \
+            k_slm[(BUF)][sg][32 + lane] = k_in.s2; \
+            k_slm[(BUF)][sg][48 + lane] = k_in.s3; \
+            v_slm[(BUF)][sg][ 0 + lane] = v_in.s0; \
+            v_slm[(BUF)][sg][16 + lane] = v_in.s1; \
+            v_slm[(BUF)][sg][32 + lane] = v_in.s2; \
+            v_slm[(BUF)][sg][48 + lane] = v_in.s3; \
+            if (lane == 0) { \
+                ks_slm[(BUF)][sg] = ks_in; \
+                vs_slm[(BUF)][sg] = vs_in; \
+            } \
+        }
 
     int bi = 0;
     int cur_ntok = 0;
-    Q4_SP_LOAD_BATCH(0, cur_ntok);
+    {
+        int tp = -1;
+        Q4_SP_FIND(cur_ntok, tp)
+        Q4_SP_ISSUE(tp)
+        Q4_SP_STAGE(0, tp)
+    }
 
     int cur_buf = 0;
     while (cur_ntok > 0) {
         barrier(CLK_LOCAL_MEM_FENCE);
         const int nxt_buf = cur_buf ^ 1;
         int nxt_ntok = 0;
-        Q4_SP_LOAD_BATCH(nxt_buf, nxt_ntok);
+        int nxt_tp = -1;
+        Q4_SP_FIND(nxt_ntok, nxt_tp)
+        Q4_SP_ISSUE(nxt_tp)
 
         for (int t = 0; t < cur_ntok; ++t) {
             local const char8* kt8 = (local const char8*)k_slm[cur_buf][t];
@@ -7841,10 +7852,13 @@ kernel void qwen4_qsa_sparse_attn_stage1_i8(
             l_sum = fma(l_sum, alpha, p_val);
             m_max = new_m;
         }
+        Q4_SP_STAGE(nxt_buf, nxt_tp)
         cur_buf = nxt_buf;
         cur_ntok = nxt_ntok;
     }
-    #undef Q4_SP_LOAD_BATCH
+    #undef Q4_SP_FIND
+    #undef Q4_SP_ISSUE
+    #undef Q4_SP_STAGE
 
     const long mo = (((long)m * Hq + hq) * num_splits + sid) * 256;
     vstore8(ov[0], 0, Mid_o + mo + lane * 8);
