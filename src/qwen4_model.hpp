@@ -1114,6 +1114,7 @@ private:
         int s = std::min(caps[b], max_g);
         return std::max(s, 1);
     }
+    void launch_gdn_wy(void* S_state, int M, int Hk, int Hv, int commit_flag);
     void launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M, int bucket, void* x_prerot = nullptr, int pos_max_hint = -1);
     void launch_qsa_output(const Q4LayerWeights& lw, void* out, int M, int width, bool fuse_had);
     void launch_gdn_output(const Q4LayerWeights& lw, int M, int z_off, int in_stride, int Hv, bool fuse_had);

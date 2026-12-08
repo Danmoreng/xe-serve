@@ -3263,6 +3263,36 @@ void* Qwen4Engine::launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_b
     return nullptr;
 }
 
+// WY prep + recurrence over token sub-ranges. prep writes ~36 KiB of WY factors per token that recur reads right
+// back; over a whole 4096-token chunk that is ~144 MB per layer through DRAM, over 256 tokens it stays in L2.
+// Bit-exact with one launch: prep is per 64-token chunk and recur carries its FP32 state through S_state.
+// XE_WY_SUB sets the sub-range in tokens (rounded down to 64; below 64 = one launch).
+void Qwen4Engine::launch_gdn_wy(void* S_state, int M, int Hk, int Hv, int commit_flag) {
+    static const int sub_env = [] { const char* e = std::getenv("XE_WY_SUB"); return e ? std::atoi(e) : 256; }();
+    // An uncommitted pass must leave S_state untouched, so it cannot be split.
+    const int sub = (commit_flag && sub_env >= 64) ? (sub_env & ~63) : M;
+    const size_t qkv_row = (size_t)2 * Hk * cfg_.gdn_k_head_dim + (size_t)Hv * cfg_.gdn_v_head_dim;
+    const size_t k_row = (size_t)Hk * cfg_.gdn_k_head_dim;
+    const size_t o_row = (size_t)Hv * cfg_.gdn_v_head_dim;
+    const int write_out = 1;
+    for (int t0 = 0; t0 < M; t0 += sub) {
+        const int ms = std::min(sub, M - t0);
+        const int n_chunks = (ms + 63) / 64;
+        l0_.launch(k_gdn_wy_prep_, (uint32_t)n_chunks, (uint32_t)Hv, 1, 128, 1, 1,
+                   static_cast<uint16_t*>(d_qkv_conv_) + (size_t)t0 * qkv_row,
+                   static_cast<float*>(d_gdn_qn_) + (size_t)t0 * k_row,
+                   static_cast<float*>(d_gdn_kn_) + (size_t)t0 * k_row,
+                   static_cast<float*>(d_gdn_dec_) + (size_t)t0 * Hv,
+                   static_cast<float*>(d_gdn_bet_) + (size_t)t0 * Hv,
+                   d_wy_w_, d_wy_u_, d_wy_kd_, d_wy_qd_, d_wy_qk_, d_wy_gend_,
+                   ms, Hk, Hv, n_chunks);
+        l0_.launch(k_gdn_wy_recur_, 4u, (uint32_t)Hv, 1, 128, 1, 1,
+                   d_wy_w_, d_wy_u_, d_wy_kd_, d_wy_qd_, d_wy_qk_, d_wy_gend_,
+                   S_state, static_cast<uint16_t*>(d_gdn_o_) + (size_t)t0 * o_row,
+                   ms, Hv, n_chunks, commit_flag, write_out);
+    }
+}
+
 void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M, int bucket, void* x_prerot, int pos_max_hint) {
     const int num_splits = bucket_splits(bucket);
     const bool use_sparse = (bucket >= 2);
@@ -5042,17 +5072,10 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                                d_qkvz_, lw.conv_ring, d_positions_, Mc, c_qkv, in_stride);
                     int write_out = 1;
                     if (Mc >= 64 && std::getenv("XE_NO_WY_GDN") == nullptr) {
-                        int n_chunks = (Mc + 63) / 64;
                         l0_.launch(k_gdn_prep_qkab_, (uint32_t)((Mc + 3) / 4), (uint32_t)Hk, 1, 64, 1, 1,
                                    d_qkv_conv_, d_ab_, lw.A_log, lw.dt_bias,
                                    d_gdn_qn_, d_gdn_kn_, d_gdn_dec_, d_gdn_bet_, Mc, Hk, Hv, ab_stride);
-                        l0_.launch(k_gdn_wy_prep_, (uint32_t)n_chunks, (uint32_t)Hv, 1, 128, 1, 1,
-                                   d_qkv_conv_, d_gdn_qn_, d_gdn_kn_, d_gdn_dec_, d_gdn_bet_,
-                                   d_wy_w_, d_wy_u_, d_wy_kd_, d_wy_qd_, d_wy_qk_, d_wy_gend_,
-                                   Mc, Hk, Hv, n_chunks);
-                        l0_.launch(k_gdn_wy_recur_, 4u, (uint32_t)Hv, 1, 128, 1, 1,
-                                   d_wy_w_, d_wy_u_, d_wy_kd_, d_wy_qd_, d_wy_qk_, d_wy_gend_,
-                                   lw.S_state, d_gdn_o_, Mc, Hv, n_chunks, commit_flag, write_out);
+                        launch_gdn_wy(lw.S_state, Mc, Hk, Hv, commit_flag);
                     } else if (use_gdn_fast_m8_ && Mc >= 2 && Mc <= 16) {
                         l0_.launch(k_gdn_step_m8_, (uint32_t)Hv, 4u, 1, 128, 1, 1,
                                    d_qkv_conv_, d_ab_, lw.A_log, lw.dt_bias, lw.S_state, d_gdn_o_,
@@ -5843,17 +5866,10 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
             }
             int write_out = 1;
             if (M >= 64 && std::getenv("XE_NO_WY_GDN") == nullptr) {
-                int n_chunks = (M + 63) / 64;
                 l0_.launch(k_gdn_prep_qkab_, (uint32_t)((M + 3) / 4), (uint32_t)Hk, 1, 64, 1, 1,
                            d_qkv_conv_, d_ab_, lw.A_log, lw.dt_bias,
                            d_gdn_qn_, d_gdn_kn_, d_gdn_dec_, d_gdn_bet_, M, Hk, Hv, ab_stride);
-                l0_.launch(k_gdn_wy_prep_, (uint32_t)n_chunks, (uint32_t)Hv, 1, 128, 1, 1,
-                           d_qkv_conv_, d_gdn_qn_, d_gdn_kn_, d_gdn_dec_, d_gdn_bet_,
-                           d_wy_w_, d_wy_u_, d_wy_kd_, d_wy_qd_, d_wy_qk_, d_wy_gend_,
-                           M, Hk, Hv, n_chunks);
-                l0_.launch(k_gdn_wy_recur_, 4u, (uint32_t)Hv, 1, 128, 1, 1,
-                           d_wy_w_, d_wy_u_, d_wy_kd_, d_wy_qd_, d_wy_qk_, d_wy_gend_,
-                           lw.S_state, d_gdn_o_, M, Hv, n_chunks, commit_flag, write_out);
+                launch_gdn_wy(lw.S_state, M, Hk, Hv, commit_flag);
             } else if (use_gdn_fast_m8_ && M >= 2 && M <= 16) {
                 l0_.launch(k_gdn_step_m8_, (uint32_t)Hv, 4u, 1, 128, 1, 1,
                            d_qkv_conv_, d_ab_, lw.A_log, lw.dt_bias, lw.S_state, d_gdn_o_,
