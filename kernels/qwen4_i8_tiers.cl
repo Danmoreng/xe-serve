@@ -1,5 +1,6 @@
 #pragma OPENCL FP_CONTRACT OFF
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
+#pragma OPENCL EXTENSION cl_intel_subgroup_local_block_io : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
 
 // Upper bound on routed experts per token for qwen4_i8_moe_decode mode 1 (one subgroup per expert,
@@ -1277,8 +1278,11 @@ kernel void qwen4_hc_down_w8a16_pre(
             if (kb + 2 < kb1) {
                 intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)X_bf16, xb, M, xb, (int2)((kb + 2) << 5, m0));
             }
+            // X and both weight tiles of this step are in flight together.
             ushort ab[64];
             intel_sub_group_2d_block_read_16b_32r16x2c((global void*)X_bf16, xb, M, xb, (int2)(kb << 5, m0), ab);
+            const uint8 w0 = intel_sub_group_block_read8(w_nb0 + (long)kb * 128);
+            const uint8 w1 = intel_sub_group_block_read8(w_nb1 + (long)kb * 128);
             const short8 a00 = as_short8(vload8(0, &ab[ 0]));
             const short8 a01 = as_short8(vload8(0, &ab[32]));
             const short8 a10 = as_short8(vload8(0, &ab[ 8]));
@@ -1288,9 +1292,8 @@ kernel void qwen4_hc_down_w8a16_pre(
             const short8 a30 = as_short8(vload8(0, &ab[24]));
             const short8 a31 = as_short8(vload8(0, &ab[56]));
             {
-                const uint8 wv = intel_sub_group_block_read8(w_nb0 + (long)kb * 128);
-                const int8 b0 = q4t_i8x16_to_bf16(wv.lo);
-                const int8 b1 = q4t_i8x16_to_bf16(wv.hi);
+                const int8 b0 = q4t_i8x16_to_bf16(w0.lo);
+                const int8 b1 = q4t_i8x16_to_bf16(w0.hi);
                 f0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a00, b0, f0);
                 f0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a01, b1, f0);
                 f1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a10, b0, f1);
@@ -1301,9 +1304,8 @@ kernel void qwen4_hc_down_w8a16_pre(
                 f3 = intel_sub_group_bf16_bf16_matrix_mad_k16(a31, b1, f3);
             }
             if (live1) {
-                const uint8 wv = intel_sub_group_block_read8(w_nb1 + (long)kb * 128);
-                const int8 b0 = q4t_i8x16_to_bf16(wv.lo);
-                const int8 b1 = q4t_i8x16_to_bf16(wv.hi);
+                const int8 b0 = q4t_i8x16_to_bf16(w1.lo);
+                const int8 b1 = q4t_i8x16_to_bf16(w1.hi);
                 g0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a00, b0, g0);
                 g0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a01, b1, g0);
                 g1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a10, b0, g1);
@@ -1316,60 +1318,46 @@ kernel void qwen4_hc_down_w8a16_pre(
         }
     }
 
-    // 32 KiB SLM reduction over 4 K-splits: ONE single barrier for all 32 rows + 2d_block_write!
-    local float red[4][32][64];
+    // 32 KiB SLM reduction over 4 K-splits, one barrier. Layout [K-split][16-col block][8-row group][8 rows x 16 cols]
+    // so every partial moves with one sub-group block message per float8.
+    local float red[4][4][4][128] __attribute__((aligned(64)));
     const int col0 = nb0 * 16 + lane;
     const int col1 = nb1 * 16 + lane;
     const float sc0 = live0 ? (W_sc[col0] * 0.25f) : 0.0f;
     const float sc1 = live1 ? (W_sc[col1] * 0.25f) : 0.0f;
-    const int lc0 = sn * 32 + lane;
-    const int lc1 = sn * 32 + 16 + lane;
+    const int c0 = sn * 2, c1 = sn * 2 + 1;
 
-    #pragma unroll
-    for (int r = 0; r < 8; ++r) {
-        red[sk][ 0 + r][lc0] = f0[r]; red[sk][ 0 + r][lc1] = g0[r];
-        red[sk][ 8 + r][lc0] = f1[r]; red[sk][ 8 + r][lc1] = g1[r];
-        red[sk][16 + r][lc0] = f2[r]; red[sk][16 + r][lc1] = g2[r];
-        red[sk][24 + r][lc0] = f3[r]; red[sk][24 + r][lc1] = g3[r];
-    }
+    #define Q4T_DN_PUT(ACC, CB, MG) intel_sub_group_block_write8((local uint*)&red[sk][CB][MG][0], as_uint8(ACC))
+    Q4T_DN_PUT(f0, c0, 0); Q4T_DN_PUT(f1, c0, 1); Q4T_DN_PUT(f2, c0, 2); Q4T_DN_PUT(f3, c0, 3);
+    Q4T_DN_PUT(g0, c1, 0); Q4T_DN_PUT(g1, c1, 1); Q4T_DN_PUT(g2, c1, 2); Q4T_DN_PUT(g3, c1, 3);
+    #undef Q4T_DN_PUT
     barrier(CLK_LOCAL_MEM_FENCE);
 
+    // Sub-group (sk, sn) finishes rows [sk * 8, sk * 8 + 8) of its 32 columns.
     const int r_base = sk * 8;
     const int yb = N * 2;
-    if (m0 + r_base + 8 <= M) {
-        if (live0) {
-            ushort ob[8];
-            #pragma unroll
-            for (int r = 0; r < 8; ++r) {
-                const float x = (red[0][r_base + r][lc0] + red[1][r_base + r][lc0] + red[2][r_base + r][lc0] + red[3][r_base + r][lc0]) * sc0;
-                ob[r] = q4t_f32_to_bf16(x / (1.0f + native_exp(-x)));
-            }
-            intel_sub_group_2d_block_write_16b_8r16x1c((global void*)Y_lr, yb, M, yb, (int2)(nb0 * 16, m0 + r_base), ob);
+    #define Q4T_DN_GET(S, CB) as_float8(intel_sub_group_block_read8((const local uint*)&red[S][CB][sk][0]))
+    #define Q4T_DN_OUT(LIVE, CB, SC, NB, COL) \
+        if (LIVE) { \
+            const float8 x = (Q4T_DN_GET(0, CB) + Q4T_DN_GET(1, CB) + Q4T_DN_GET(2, CB) + Q4T_DN_GET(3, CB)) * (SC); \
+            float y[8]; \
+            vstore8(x / (1.0f + native_exp(-x)), 0, y); \
+            ushort ob[8]; \
+            _Pragma("unroll") \
+            for (int r = 0; r < 8; ++r) ob[r] = q4t_f32_to_bf16(y[r]); \
+            if (m0 + r_base + 8 <= M) { \
+                intel_sub_group_2d_block_write_16b_8r16x1c((global void*)Y_lr, yb, M, yb, (int2)((NB) * 16, m0 + r_base), ob); \
+            } else { \
+                for (int r = 0; r < 8; ++r) { \
+                    const int gm = m0 + r_base + r; \
+                    if (gm < M) Y_lr[(long)gm * N + (COL)] = ob[r]; \
+                } \
+            } \
         }
-        if (live1) {
-            ushort ob[8];
-            #pragma unroll
-            for (int r = 0; r < 8; ++r) {
-                const float x = (red[0][r_base + r][lc1] + red[1][r_base + r][lc1] + red[2][r_base + r][lc1] + red[3][r_base + r][lc1]) * sc1;
-                ob[r] = q4t_f32_to_bf16(x / (1.0f + native_exp(-x)));
-            }
-            intel_sub_group_2d_block_write_16b_8r16x1c((global void*)Y_lr, yb, M, yb, (int2)(nb1 * 16, m0 + r_base), ob);
-        }
-    } else {
-        for (int r = 0; r < 8; ++r) {
-            const int gm = m0 + r_base + r;
-            if (gm < M) {
-                if (live0) {
-                    const float x = (red[0][r_base + r][lc0] + red[1][r_base + r][lc0] + red[2][r_base + r][lc0] + red[3][r_base + r][lc0]) * sc0;
-                    Y_lr[(long)gm * N + col0] = q4t_f32_to_bf16(x / (1.0f + native_exp(-x)));
-                }
-                if (live1) {
-                    const float x = (red[0][r_base + r][lc1] + red[1][r_base + r][lc1] + red[2][r_base + r][lc1] + red[3][r_base + r][lc1]) * sc1;
-                    Y_lr[(long)gm * N + col1] = q4t_f32_to_bf16(x / (1.0f + native_exp(-x)));
-                }
-            }
-        }
-    }
+    Q4T_DN_OUT(live0, c0, sc0, nb0, col0)
+    Q4T_DN_OUT(live1, c1, sc1, nb1, col1)
+    #undef Q4T_DN_OUT
+    #undef Q4T_DN_GET
 }
 
 // 8d. Wave 2B: Prefill (M>8) W8A16 VNNI HC Up Proj + Fused Sigmoid-Gate 4-Stream Mix (256-GRF, 0-SLM, 0-spill; K_lr 256 or 320)
