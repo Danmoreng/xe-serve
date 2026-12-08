@@ -105,12 +105,14 @@ TARGETS = [
          "qwen4_qkv_gate_norm_rope_store_i4", "qwen4_qkv_gate_norm_mrope_store_i4",
          "qwen4_attn_gqa_i4_d256", "qwen4_qsa_sparse_attn_stage1_i4",
      )),
+    # 69 = 64 + the Track 2 fused gate_up stamps for I = 128/256/384 (the I = 512 one keeps the original name),
+    # the token-major qwen4_moe_gather_i8_tok and the 256-GRF qwen4_moe_reduce_add_shared_inv_w_bf16.
     ("qwen4_moe_kernels", "qwen4_moe_kernels.cl",
      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
-     73, True, None),
+     78, True, None),
     ("qwen4_moe_kernels_decode128", "qwen4_moe_kernels.cl",
      "-cl-std=CL3.0 -cl-mad-enable",
-     73, False, (
+     78, False, (
          "qwen4_moe_x4_", "qwen4_moe_x3_", "qwen4_moe_xebit3_", "qwen4_fwht128_", "qwen4_x4_dec_prerot_",
          "qwen4_moe_group_", "qwen4_moe_bucket_slm", "qwen4_moe_gather_bf16", "qwen4_silu_mul_vec_bf16",
          "qwen4_moe_gather_i8", "qwen4_moe_silu_actq8_had128", "qwen4_moe_bucket_scan_par",
@@ -120,10 +122,10 @@ TARGETS = [
     # dispatched from the 256-GRF build, the M-invariant decode kernels from the 128-GRF build.
     ("qwen4_i8_tiers", "qwen4_i8_tiers.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread -ze-opt-large-register-file",
-     30, True, None),
+     33, True, None),
     ("qwen4_i8_tiers_decode128", "qwen4_i8_tiers.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
-     30, False, (
+     33, False, (
          "qwen4_i8_g128_decode", "qwen4_i8_row_decode", "qwen4_i8_row_decode_nosplit", "qwen4_i8_row_decode_pf",
          "qwen4_i8_moe_decode", "qwen4_i8_silu_mul_had128", "qwen4_i8_silu_had128_row_decode", "qwen4_i8_lm_head_row_w8a16",
          "qwen4_hc_down_w8a16_dec_sk", "qwen4_hc_up_w8a16_dec_f", "qwen4_hc_down_sk8_reduce",

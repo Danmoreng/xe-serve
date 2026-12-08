@@ -408,6 +408,10 @@ public:
     ze_kernel_handle_t k_hc_down_w8a16_pre_s16_= nullptr; // qwen4_hc_down_w8a16_pre_s16 (128-GRF, bit-exact small-M 8Mx16N)
     ze_kernel_handle_t k_hc_up_w8a16_pre_      = nullptr; // qwen4_hc_up_w8a16_pre (256-GRF, 0-spill)
     ze_kernel_handle_t k_hc_up_w8a16_pre_v2_   = nullptr; // qwen4_hc_up_w8a16_pre_v2 (128-GRF, 16-SG parallel-stream, 0-spill)
+    ze_kernel_handle_t k_hc_norm_q8_pre_       = nullptr; // qwen4_hc_norm_actq8_pre (opt-in XE_HC_W8A8 prefill HC)
+    ze_kernel_handle_t k_hc_down_w8a8_pre_     = nullptr; // qwen4_hc_down_w8a8_pre (opt-in XE_HC_W8A8 prefill HC)
+    ze_kernel_handle_t k_hc_up_w8a8_pre_       = nullptr; // qwen4_hc_up_w8a8_pre (opt-in XE_HC_W8A8 prefill HC)
+    bool use_hc_w8a8_pre_ = false;   // XE_HC_W8A8=1: INT8-activation prefill HC (lossy, off by default)
     bool use_w8a16_hc_ = true;
     bool no_hc_sk4_m8_ = false;  // XE_NO_HC_SK4_M8=1: M = 2..8 HC uses sk4_reduce + hc_up_w8a16_dec_fast
     bool no_m16_single_pass_ = false; // XE_NO_M16_SINGLE_PASS=1: M = 9..16 verify falls back to 2x8-row slice loop
@@ -515,9 +519,11 @@ public:
     ze_kernel_handle_t k_moe_w4a8_tile64_     = nullptr;
     ze_kernel_handle_t k_moe_w3a8_tile64_     = nullptr;
     ze_kernel_handle_t k_moe_w3a8_tile128_    = nullptr;
-    ze_kernel_handle_t k_moe_w4a8_gu_silu_had128_ = nullptr;
+    // Track 2: qwen4_moe_w4a8_gu_silu_had128_actq8[_i128|_i256|_i384] in slot I / 128 - 1 (I = 128..512).
+    ze_kernel_handle_t k_moe_w4a8_gu_silu_[4] = {nullptr, nullptr, nullptr, nullptr};
     ze_kernel_handle_t k_moe_w4a8_tile256_    = nullptr;
     ze_kernel_handle_t k_moe_gather_i8_       = nullptr;
+    ze_kernel_handle_t k_moe_gather_i8_tok_   = nullptr;   // qwen4_moe_gather_i8_tok (token-major, via InvPerm)
     ze_kernel_handle_t k_moe_silu_actq8_      = nullptr;
     ze_kernel_handle_t k_moe_x4_gu_silu_      = nullptr;
     ze_kernel_handle_t k_moe_x3_gu_silu_      = nullptr;
@@ -577,6 +583,7 @@ public:
     ze_kernel_handle_t k_router_topk8_ = nullptr;
     ze_kernel_handle_t k_moe_red_sh_ = nullptr;
     ze_kernel_handle_t k_moe_red_sh_inv_ = nullptr;
+    ze_kernel_handle_t k_moe_red_sh_inv_w_ = nullptr;     // qwen4_moe_reduce_add_shared_inv_w_bf16 (256-GRF, 1 KiB/SG)
     ze_kernel_handle_t k_mtp_pre_norms_ = nullptr;
     ze_kernel_handle_t k_mtp_add_emb_ = nullptr;
     ze_kernel_handle_t k_bf16_to_f32_ = nullptr;

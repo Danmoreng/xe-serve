@@ -597,6 +597,53 @@ kernel void qwen4_moe_gather_i8(
 }
 
 // =========================================================================
+// Track 2: Token-major uint8 Gather M->P INT8 (needs InvPerm from qwen4_moe_bucket_slm_inv).
+//    Grid: (M, 1, 1), Local: (128, 1, 1) [8 sub-groups], K % 16 == 0.
+//    Sub-group k of work-group m copies the whole source row m -- every 512-byte block and the tail below 512 bytes
+//    -- into sorted row InvPerm[m * top_k + k] (k = sg, sg + 8, ...). The work-group's only source row is fetched
+//    once from L2/DRAM and hit in L1 by its other sub-groups, where qwen4_moe_gather_i8 re-reads every token row
+//    top_k times (8 scattered passes over the [M, K] source at top_k = 8) behind a write stream that keeps
+//    evicting it. Row copies stay 512-byte sub-group block messages with all reads in flight before the first write.
+// =========================================================================
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void qwen4_moe_gather_i8_tok(
+    global const char*  restrict Xi8_in,  // [M, K] INT8
+    global const float* restrict Sx_in,   // [M] FP32
+    global const int*   restrict InvPerm, // [M * top_k] -> sorted row in [0, M * top_k)
+    global char*        restrict Xi8_out, // [M * top_k, K] INT8
+    global float*       restrict Sx_out,  // [M * top_k] FP32
+    const int K,                          // K % 16 == 0
+    const int top_k
+) {
+    const int m    = (int)get_group_id(0);
+    const int lane = (int)get_sub_group_local_id();
+    const int sg   = (int)get_sub_group_id();
+    const int nsg  = (int)get_num_sub_groups();
+    global const uint* src = (global const uint*)(Xi8_in + (long)m * K);
+    const int n_blk = K >> 9;             // full 512-byte blocks
+    uint8 blk[5];
+    #pragma unroll
+    for (int c = 0; c < 5; ++c) {
+        if (c < n_blk) blk[c] = intel_sub_group_block_read8(src + c * 128);
+    }
+    for (int k = sg; k < top_k; k += nsg) {
+        const int dst = InvPerm[(long)m * top_k + k];
+        global uint* d = (global uint*)(Xi8_out + (long)dst * K);
+        if (lane == 0) Sx_out[dst] = Sx_in[m];
+        #pragma unroll
+        for (int c = 0; c < 5; ++c) {
+            if (c < n_blk) intel_sub_group_block_write8(d + c * 128, blk[c]);
+        }
+        for (int b = 5; b < n_blk; ++b) {
+            intel_sub_group_block_write8(d + b * 128, intel_sub_group_block_read8(src + b * 128));
+        }
+        for (int v = n_blk * 32 + lane; v < (K >> 4); v += 16) {   // tail below 512 bytes
+            vstore4(vload4(v, src), v, d);
+        }
+    }
+}
+
+// =========================================================================
 // 7. Wave C2: Fused Single-Pass Register SiLU(gate)*up + FWHT128 + ActQ8 for MoE down
 //    For I=512: 64 threads = 4 subgroups x 128 elems -> ENTIRE row stays in registers!
 //    Any I % 128 == 0 up to 2048 (n_sg = I/128 <= 16 subgroups): Flash-Next I_moe=640 is 5 SGs / 80 threads.
@@ -3441,152 +3488,81 @@ kernel void qwen4_moe_w4a8_dpas_tile128_bf16(
 }
 
 // =========================================================================
-// Track A3 Win F v2: Fused W4A8 MoE gate_up + SiLU*up + FWHT-128 + INT8 actq8
-//   Specialized for I == 512 (N == 1024), K % 64 == 0, contiguous sorted Xi8.
-//   32 SGs (Local=512 = 32/32 threads/Xe-core in 256-GRF mode), 64 rows/WG:
-//   - Each SG owns 16 gate cols + 16 up cols across 64 rows -> 16 DPAS per W unpack
+// Track A3 Win F v2 + Track 2: Fused W4A8 MoE gate_up + SiLU*up + FWHT-128 + INT8 actq8
+//   One body (Q4_FGU_KERNEL) stamped for I = 512, 384, 256 and 128: Qwen4-35B-A3B at TP=1/2/4
+//   (I = 512/256/128) and any other I % 128 == 0 up to 512. K % 64 == 0, contiguous sorted Xi8.
+//   I / 16 sub-groups (Local = I threads: 32 SGs at I = 512, 16 at I = 256), 64 rows/WG:
+//   - Each SG owns 16 gate cols + 16 up cols across 64 rows -> 32 DPAS per pair of W unpacks
 //     (exact same W reuse as tile128_bf16!), 2x fewer WGs & L2 W reads than 32-row v1.
 //   - Zero barriers in Phase 1 GEMM; overlaps W_g and W_u loads with x0/x1.
-//   - Reuses 32.5 KiB SLM across two 32-row halves (8 rw x 4 hb = 32 SGs -> 4 rows/SG,
-//     1 barrier per half). Bit-exact with tile128_bf16 + silu_actq8_had128.
-//   Grid: (max_tiles * 2, 1, 1), Local: (512, 1, 1)
+//   - Reuses 64 * I + 128 bytes of SLM across two 32-row halves (8 row-workers x I / 128 Hadamard
+//     blocks = I / 16 sub-groups -> 4 rows/SG, 1 barrier per half).
+//   - Bit-exact with tile128_bf16 + silu_actq8_had128 for every I: the INT8 DPAS chain of a column,
+//     the fma(acc, Sx * D, B) epilogue, SiLU(gate) * up rounded to BF16, one FWHT128 per 128-column
+//     block and the row absmax over all I / 128 blocks before rint(clamp(v * 127 / amax)).
+//   Grid: (max_tiles * 2, 1, 1), Local: (I, 1, 1). Above I = 512 the WG would need more than the 512
+//   threads a 256-GRF build allows, so the dispatch keeps the unfused path there.
+// The Q4FGU_* step macros name kernel-scope values of the body below (W_base, wpt, k8, Xi8, K, P,
+// n_g, n_u, nst, u_row, row0, hbn, ic, ...).
 // =========================================================================
-__attribute__((intel_reqd_sub_group_size(16)))
-kernel void qwen4_moe_w4a8_gu_silu_had128_actq8(
-    global const char*   Xi8,    // [P, K] int8 (sorted by expert)
-    global const float*  Sx,     // [P] fp32
-    global const uint*   W,      // [E, K/8, 1024] uint32 (gate=[0..511], up=[512..1023])
-    global const ushort* U,      // [E, K/64, 1024] uint16
-    global const float*  D,      // [E, 1024] fp32
-    global const float*  Bias,   // [E, 1024] fp32 or 0
-    global const char*   Signs,  // [512] int8 (ed.signs for down_proj FWHT-128)
-    global const int*    Tiles,  // [NTiles, 3] (e, start, len<=128)
-    global const int*    NTiles,
-    global char*         OutXi8, // [P, 512] int8 (sorted by expert)
-    global float*        OutSx,  // [P] fp32
-    const int P, const int K, const int E
-) {
-    local ushort act_slm[32][512] __attribute__((aligned(64)));
-    local float  slm_max[32][4]   __attribute__((aligned(64)));
-
-    const int wg    = (int)get_group_id(0);
-    const int tile  = wg >> 1;
-    if (tile >= NTiles[0]) return;
-    const int r_sub = wg & 1;
-    const int e     = Tiles[3 * tile + 0];
-    const int start = Tiles[3 * tile + 1];
-    const int len   = Tiles[3 * tile + 2];
-    const int r_off = r_sub * 64;
-    const int vr    = min(len - r_off, 64);
-    if (vr <= 0) return;
-
-    const int sg   = (int)get_sub_group_id();       // 0..31
-    const int lane = (int)get_sub_group_local_id(); // 0..15
-    const int row0 = start + r_off;
-
-    if (e >= E) {
-        const int rw = sg >> 2; // 0..7
-        const int hb = sg & 3;  // 0..3
-        const uchar8 z8 = (uchar8)(0);
-        for (int rr = 0; rr < 8; ++rr) {
-            const int r = rw * 8 + rr;
-            if (r < vr) {
-                intel_sub_group_block_write_uc8((global uchar*)OutXi8 + (long)(row0 + r) * 512 + (hb << 7), z8);
-                if (hb == 0 && lane == 0) OutSx[row0 + r] = 1e-12f / 127.0f;
-            }
-        }
-        return;
-    }
-
-    const int n_g = sg * 16;
-    const int n_u = 512 + n_g;
-    global const uint*   W_base = W + (long)e * (K >> 3) * 1024;
-    global const ushort* U_base = U + (long)e * (K >> 6) * 1024;
-    const int n_kb = K >> 6;
-    const int k8   = K >> 3;
-    const bool two = (vr > 32);
-    const int  nr0 = min(vr, 32);
-
-    int8 p0 = (int8)(0), p1 = (int8)(0), p2 = (int8)(0), p3 = (int8)(0); // gate rows  0..31
-    int8 p4 = (int8)(0), p5 = (int8)(0), p6 = (int8)(0), p7 = (int8)(0); // gate rows 32..63
-    int8 q0 = (int8)(0), q1 = (int8)(0), q2 = (int8)(0), q3 = (int8)(0); // up   rows  0..31
-    int8 q4 = (int8)(0), q5 = (int8)(0), q6 = (int8)(0), q7 = (int8)(0); // up   rows 32..63
-
-    #define FGU_U(V, S) (ushort)((((V) >> (S)) & (ushort)0xF) + (ushort)1)
-    #define FGU_LDW(NCOL, KB) \
-        __builtin_IB_subgroup_block_read_flat_u32_m8k16v1((long)W_base, 4095, k8 - 1, 4095, (int2)((NCOL), (KB) * 8))
-    #define FGU_LDX(KB, ROW) \
-        __builtin_IB_subgroup_block_read_flat_u16_m32k16v2((long)Xi8, K - 1, P - 1, K - 1, (int2)((KB) * 32, (ROW)))
-    #define FGU_MM(XB, RB, B0, A0)                                                                           \
-        { const short8 _a = as_short8(__builtin_shufflevector(XB, XB, 8 * (RB), 8 * (RB) + 1, 8 * (RB) + 2,  \
+#define Q4FGU_U(V, S) (ushort)((((V) >> (S)) & (ushort)0xF) + (ushort)1)
+// W tile of column block COL at k-block KB (16 output cols x 32 k: 8 rows x 16 uints of the flat 2D block).
+#define Q4FGU_PFW(COL, KB) \
+    intel_sub_group_2d_block_prefetch_32b_8r16x1c((global void*)W_base, wpt, k8, wpt, (int2)((COL), (KB) * 8))
+#define Q4FGU_LDW(COL, KB) \
+    __builtin_IB_subgroup_block_read_flat_u32_m8k16v1((long)W_base, wpt - 1, k8 - 1, wpt - 1, (int2)((COL), (KB) * 8))
+// 32-row x 64-byte Xi8 tile: 64 ushorts per lane, k-half 0 in elements 0..31, k-half 1 in 32..63.
+#define Q4FGU_LDX(KB, ROW) \
+    __builtin_IB_subgroup_block_read_flat_u16_m32k16v2((long)Xi8, K - 1, P - 1, K - 1, (int2)((KB) * 32, (ROW)))
+#define Q4FGU_MM(XB, RB, B0, A0)                                                                           \
+    { const short8 _a = as_short8(__builtin_shufflevector(XB, XB, 8 * (RB), 8 * (RB) + 1, 8 * (RB) + 2,  \
                                       8 * (RB) + 3, 8 * (RB) + 4, 8 * (RB) + 5, 8 * (RB) + 6, 8 * (RB) + 7));\
-          A0 = intel_sub_group_i8_i8_matrix_mad_k32(_a, B0, A0); }
-    #define FGU_GRP(XB, KH, B0, A0, A1, A2, A3, NR)                                                          \
-        FGU_MM(XB, (KH) + 0, B0, A0);                                                                        \
-        if ((NR) >  8) FGU_MM(XB, (KH) + 1, B0, A1);                                                         \
-        if ((NR) > 16) FGU_MM(XB, (KH) + 2, B0, A2);                                                         \
-        if ((NR) > 24) FGU_MM(XB, (KH) + 3, B0, A3);
+      A0 = intel_sub_group_i8_i8_matrix_mad_k32(_a, B0, A0); }
+#define Q4FGU_GRP(XB, KH, B0, A0, A1, A2, A3, NR)                                                          \
+    Q4FGU_MM(XB, (KH) + 0, B0, A0);                                                                        \
+    if ((NR) >  8) Q4FGU_MM(XB, (KH) + 1, B0, A1);                                                         \
+    if ((NR) > 16) Q4FGU_MM(XB, (KH) + 2, B0, A2);                                                         \
+    if ((NR) > 24) Q4FGU_MM(XB, (KH) + 3, B0, A3);
 
-    #define FGU_KSTEP(TWO)                                                                                   \
+#define Q4FGU_KSTEP(TWO)                                                                                   \
         if (kb + 2 < n_kb) {                                                                                 \
-            intel_sub_group_2d_block_prefetch_32b_8r16x1c((global void*)W_base, 4096, k8, 4096, (int2)(n_g, (kb + 2) * 8)); \
-            intel_sub_group_2d_block_prefetch_32b_8r16x1c((global void*)W_base, 4096, k8, 4096, (int2)(n_u, (kb + 2) * 8)); \
+            Q4FGU_PFW(n_g, kb + 2);                                                                          \
+            Q4FGU_PFW(n_u, kb + 2);                                                                          \
             if (sg == 0) {                                                                                   \
                 intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)Xi8, K, P, K, (int2)((kb + 2) * 32, row0)); \
                 if (TWO) intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)Xi8, K, P, K, (int2)((kb + 2) * 32, row0 + 32)); \
             }                                                                                                \
         }                                                                                                    \
-        const q4_ushort64 x0 = FGU_LDX(kb, row0);                                                            \
-        const q4_ushort64 x1 = (TWO) ? FGU_LDX(kb, row0 + 32) : x0;                                          \
-        const uint8 wg_v = FGU_LDW(n_g, kb);                                                                 \
-        const uint8 wu_v = FGU_LDW(n_u, kb);                                                                 \
+        const q4_ushort64 x0 = Q4FGU_LDX(kb, row0);                                                          \
+        const q4_ushort64 x1 = (TWO) ? Q4FGU_LDX(kb, row0 + 32) : x0;                                        \
+        const uint8 wg_v = Q4FGU_LDW(n_g, kb);                                                               \
+        const uint8 wu_v = Q4FGU_LDW(n_u, kb);                                                               \
         const ushort ug = intel_sub_group_block_read_us(u_row + n_g);                                        \
         const ushort uu = intel_sub_group_block_read_us(u_row + n_u);                                        \
-        u_row += 1024;                                                                                       \
+        u_row += nst;                                                                                        \
         {                                                                                                    \
-            const int8 b0 = q4_unpack_x4_k32_s8_add(wg_v.s0, wg_v.s1, wg_v.s2, wg_v.s3, FGU_U(ug, 0), FGU_U(ug, 4)); \
-            FGU_GRP(x0, 0, b0, p0, p1, p2, p3, (TWO) ? 32 : nr0);                                            \
-            if (TWO) { FGU_GRP(x1, 0, b0, p4, p5, p6, p7, 32); }                                             \
+            const int8 b0 = q4_unpack_x4_k32_s8_add(wg_v.s0, wg_v.s1, wg_v.s2, wg_v.s3, Q4FGU_U(ug, 0), Q4FGU_U(ug, 4)); \
+            Q4FGU_GRP(x0, 0, b0, p0, p1, p2, p3, (TWO) ? 32 : nr0);                                          \
+            if (TWO) { Q4FGU_GRP(x1, 0, b0, p4, p5, p6, p7, 32); }                                           \
         }                                                                                                    \
         {                                                                                                    \
-            const int8 b0 = q4_unpack_x4_k32_s8_add(wg_v.s4, wg_v.s5, wg_v.s6, wg_v.s7, FGU_U(ug, 8), FGU_U(ug, 12)); \
-            FGU_GRP(x0, 4, b0, p0, p1, p2, p3, (TWO) ? 32 : nr0);                                            \
-            if (TWO) { FGU_GRP(x1, 4, b0, p4, p5, p6, p7, 32); }                                             \
+            const int8 b0 = q4_unpack_x4_k32_s8_add(wg_v.s4, wg_v.s5, wg_v.s6, wg_v.s7, Q4FGU_U(ug, 8), Q4FGU_U(ug, 12)); \
+            Q4FGU_GRP(x0, 4, b0, p0, p1, p2, p3, (TWO) ? 32 : nr0);                                          \
+            if (TWO) { Q4FGU_GRP(x1, 4, b0, p4, p5, p6, p7, 32); }                                           \
         }                                                                                                    \
         {                                                                                                    \
-            const int8 b0 = q4_unpack_x4_k32_s8_add(wu_v.s0, wu_v.s1, wu_v.s2, wu_v.s3, FGU_U(uu, 0), FGU_U(uu, 4)); \
-            FGU_GRP(x0, 0, b0, q0, q1, q2, q3, (TWO) ? 32 : nr0);                                            \
-            if (TWO) { FGU_GRP(x1, 0, b0, q4, q5, q6, q7, 32); }                                             \
+            const int8 b0 = q4_unpack_x4_k32_s8_add(wu_v.s0, wu_v.s1, wu_v.s2, wu_v.s3, Q4FGU_U(uu, 0), Q4FGU_U(uu, 4)); \
+            Q4FGU_GRP(x0, 0, b0, q0, q1, q2, q3, (TWO) ? 32 : nr0);                                          \
+            if (TWO) { Q4FGU_GRP(x1, 0, b0, q4, q5, q6, q7, 32); }                                           \
         }                                                                                                    \
         {                                                                                                    \
-            const int8 b0 = q4_unpack_x4_k32_s8_add(wu_v.s4, wu_v.s5, wu_v.s6, wu_v.s7, FGU_U(uu, 8), FGU_U(uu, 12)); \
-            FGU_GRP(x0, 4, b0, q0, q1, q2, q3, (TWO) ? 32 : nr0);                                            \
-            if (TWO) { FGU_GRP(x1, 4, b0, q4, q5, q6, q7, 32); }                                             \
+            const int8 b0 = q4_unpack_x4_k32_s8_add(wu_v.s4, wu_v.s5, wu_v.s6, wu_v.s7, Q4FGU_U(uu, 8), Q4FGU_U(uu, 12)); \
+            Q4FGU_GRP(x0, 4, b0, q0, q1, q2, q3, (TWO) ? 32 : nr0);                                          \
+            if (TWO) { Q4FGU_GRP(x1, 4, b0, q4, q5, q6, q7, 32); }                                           \
         }
 
-    global const ushort* u_row = U_base;
-    if (two) {
-        for (int kb = 0; kb < n_kb; ++kb) { FGU_KSTEP(1); }
-    } else {
-        for (int kb = 0; kb < n_kb; ++kb) { FGU_KSTEP(0); }
-    }
-
-    // Phase 2 & 3 helper: process one 32-row chunk [RBASE .. RBASE + CH_VR) via 32.5 KiB SLM
-    global const float* D_base = D + (long)e * 1024;
-    global const float* B_base = (Bias != 0) ? (Bias + (long)e * 1024) : Bias;
-    const int cg = n_g + lane;
-    const int cu = n_u + lane;
-    const float dg = D_base[cg];
-    const float du = D_base[cu];
-    const float bg = (B_base != 0) ? B_base[cg] : 0.0f;
-    const float bu = (B_base != 0) ? B_base[cu] : 0.0f;
-
-    const int rw    = sg >> 2;       // 0..7 (8 row-workers x 4 rows = 32 rows)
-    const int hb    = sg & 3;        // 0..3 (4 Hadamard-128 blocks = 512 cols)
-    const int hbase = hb << 7;
-    const uchar8 sraw = intel_sub_group_block_read_uc8((global const uchar*)Signs + hbase);
-
-    #define FGU_SILU_ROW8(PG, PU, LOFF, RBASE, CH_VR) {                                                      \
+// Phase 2: SiLU(gate) * up of one 8-row accumulator pair into act_slm (rows m of the 32-row half).
+#define Q4FGU_SILU_ROW8(PG, PU, LOFF, RBASE, CH_VR) {                                                      \
         if ((LOFF) < (CH_VR)) {                                                                              \
             _Pragma("unroll")                                                                                \
             for (int r = 0; r < 8; ++r) {                                                                    \
@@ -3604,96 +3580,183 @@ kernel void qwen4_moe_w4a8_gu_silu_had128_actq8(
             }                                                                                                \
         }                                                                                                    \
     }
-    #define FGU_QST(VR_ARR, RR, RBASE, CH_VR)                                                                \
-        if (r0_h + (RR) < (CH_VR)) {                                                                         \
-            const int rm = r0_h + (RR);                                                                      \
-            const float amax = fmax(fmax(fmax(slm_max[rm][0], slm_max[rm][1]),                               \
-                                         fmax(slm_max[rm][2], slm_max[rm][3])), 1e-12f);                     \
-            if (hb == 0 && lane == 0) OutSx[row0 + (RBASE) + rm] = amax / 127.0f;                            \
-            const float inv_s = 127.0f / amax;                                                               \
-            uchar o[8];                                                                                      \
-            _Pragma("unroll")                                                                                \
-            for (int j = 0; j < 8; ++j) o[j] = (uchar)(char)(int)rint(clamp((VR_ARR)[j] * inv_s, -127.0f, 127.0f)); \
-            intel_sub_group_block_write_uc8((global uchar*)OutXi8 + (long)(row0 + (RBASE) + rm) * 512 + hbase, vload8(0, o)); \
-        }
-    #define FGU_FWHT_HALF(RBASE, CH_VR) {                                                                    \
+
+// Phase 3: one row (RI of the row-worker's 4) of one Hadamard-128 block: rotate, reduce the block max.
+#define Q4FGU_FWHT_ROW(RI, V, CH_VR)                                                                        \
+    if (r0_h + (RI) < (CH_VR)) {                                                                            \
+        float lm = 0.0f;                                                                                     \
+        _Pragma("unroll")                                                                                    \
+        for (int j = 0; j < 8; ++j) (V)[j] = intel_convert_as_bfloat16_float(act_slm[r0_h + (RI)][hbase + j * 16 + lane]) * (float)(char)sraw[j]; \
+        q4_fwht128_sg16((V), lane);                                                                          \
+        _Pragma("unroll")                                                                                    \
+        for (int j = 0; j < 8; ++j) lm = fmax(lm, fabs((V)[j]));                                             \
+        lm = sub_group_reduce_max(lm);                                                                       \
+        if (lane == 0) slm_max[r0_h + (RI)][hb] = lm;                                                        \
+    }
+// Scale (row absmax over the hbn block maxima) and store one rotated row block.
+#define Q4FGU_QST(VR_ARR, RR, RBASE, CH_VR)                                                                  \
+    if (r0_h + (RR) < (CH_VR)) {                                                                             \
+        const int rm = r0_h + (RR);                                                                          \
+        const float amax = (hbn == 4)                                                                         \
+            ? fmax(fmax(fmax(slm_max[rm][0], slm_max[rm][1]), fmax(slm_max[rm][2], slm_max[rm][3])), 1e-12f)  \
+            : fmax(q4fgu_row_max4(slm_max[rm], hbn), 1e-12f);                                                 \
+        if (hb == 0 && lane == 0) OutSx[row0 + (RBASE) + rm] = amax / 127.0f;                                \
+        const float inv_s = 127.0f / amax;                                                                   \
+        uchar o[8];                                                                                          \
+        _Pragma("unroll")                                                                                    \
+        for (int j = 0; j < 8; ++j) o[j] = (uchar)(char)(int)rint(clamp((VR_ARR)[j] * inv_s, -127.0f, 127.0f)); \
+        intel_sub_group_block_write_uc8((global uchar*)OutXi8 + (long)(row0 + (RBASE) + rm) * ic + hbase, vload8(0, o)); \
+    }
+#define Q4FGU_FWHT_HALF(RBASE, CH_VR) {                                                                      \
         float v0[8], v1[8], v2[8], v3[8];                                                                    \
         const int r0_h = rw * 4;                                                                             \
-        if (r0_h + 0 < (CH_VR)) {                                                                            \
-            float lm = 0.0f;                                                                                 \
-            _Pragma("unroll")                                                                                \
-            for (int j = 0; j < 8; ++j) v0[j] = intel_convert_as_bfloat16_float(act_slm[r0_h + 0][hbase + j * 16 + lane]) * (float)(char)sraw[j]; \
-            q4_fwht128_sg16(v0, lane);                                                                       \
-            _Pragma("unroll")                                                                                \
-            for (int j = 0; j < 8; ++j) lm = fmax(lm, fabs(v0[j]));                                          \
-            lm = sub_group_reduce_max(lm);                                                                   \
-            if (lane == 0) slm_max[r0_h + 0][hb] = lm;                                                       \
-        }                                                                                                    \
-        if (r0_h + 1 < (CH_VR)) {                                                                            \
-            float lm = 0.0f;                                                                                 \
-            _Pragma("unroll")                                                                                \
-            for (int j = 0; j < 8; ++j) v1[j] = intel_convert_as_bfloat16_float(act_slm[r0_h + 1][hbase + j * 16 + lane]) * (float)(char)sraw[j]; \
-            q4_fwht128_sg16(v1, lane);                                                                       \
-            _Pragma("unroll")                                                                                \
-            for (int j = 0; j < 8; ++j) lm = fmax(lm, fabs(v1[j]));                                          \
-            lm = sub_group_reduce_max(lm);                                                                   \
-            if (lane == 0) slm_max[r0_h + 1][hb] = lm;                                                       \
-        }                                                                                                    \
-        if (r0_h + 2 < (CH_VR)) {                                                                            \
-            float lm = 0.0f;                                                                                 \
-            _Pragma("unroll")                                                                                \
-            for (int j = 0; j < 8; ++j) v2[j] = intel_convert_as_bfloat16_float(act_slm[r0_h + 2][hbase + j * 16 + lane]) * (float)(char)sraw[j]; \
-            q4_fwht128_sg16(v2, lane);                                                                       \
-            _Pragma("unroll")                                                                                \
-            for (int j = 0; j < 8; ++j) lm = fmax(lm, fabs(v2[j]));                                          \
-            lm = sub_group_reduce_max(lm);                                                                   \
-            if (lane == 0) slm_max[r0_h + 2][hb] = lm;                                                       \
-        }                                                                                                    \
-        if (r0_h + 3 < (CH_VR)) {                                                                            \
-            float lm = 0.0f;                                                                                 \
-            _Pragma("unroll")                                                                                \
-            for (int j = 0; j < 8; ++j) v3[j] = intel_convert_as_bfloat16_float(act_slm[r0_h + 3][hbase + j * 16 + lane]) * (float)(char)sraw[j]; \
-            q4_fwht128_sg16(v3, lane);                                                                       \
-            _Pragma("unroll")                                                                                \
-            for (int j = 0; j < 8; ++j) lm = fmax(lm, fabs(v3[j]));                                          \
-            lm = sub_group_reduce_max(lm);                                                                   \
-            if (lane == 0) slm_max[r0_h + 3][hb] = lm;                                                       \
-        }                                                                                                    \
+        Q4FGU_FWHT_ROW(0, v0, CH_VR)                                                                         \
+        Q4FGU_FWHT_ROW(1, v1, CH_VR)                                                                         \
+        Q4FGU_FWHT_ROW(2, v2, CH_VR)                                                                         \
+        Q4FGU_FWHT_ROW(3, v3, CH_VR)                                                                         \
         barrier(CLK_LOCAL_MEM_FENCE);                                                                        \
-        FGU_QST(v0, 0, RBASE, CH_VR); FGU_QST(v1, 1, RBASE, CH_VR);                                          \
-        FGU_QST(v2, 2, RBASE, CH_VR); FGU_QST(v3, 3, RBASE, CH_VR);                                          \
+        Q4FGU_QST(v0, 0, RBASE, CH_VR);                                                                      \
+        Q4FGU_QST(v1, 1, RBASE, CH_VR);                                                                      \
+        Q4FGU_QST(v2, 2, RBASE, CH_VR);                                                                      \
+        Q4FGU_QST(v3, 3, RBASE, CH_VR);                                                                      \
     }
 
-    // Half 0: rows 0..nr0-1
-    FGU_SILU_ROW8(p0, q0,  0, 0, nr0);
-    FGU_SILU_ROW8(p1, q1,  8, 0, nr0);
-    FGU_SILU_ROW8(p2, q2, 16, 0, nr0);
-    FGU_SILU_ROW8(p3, q3, 24, 0, nr0);
-    barrier(CLK_LOCAL_MEM_FENCE);
-    FGU_FWHT_HALF(0, nr0);
-
-    // Half 1: rows 32..vr-1 (uniform across WG)
-    if (two) {
-        const int nr1 = vr - 32;
-        barrier(CLK_LOCAL_MEM_FENCE);
-        FGU_SILU_ROW8(p4, q4,  0, 32, nr1);
-        FGU_SILU_ROW8(p5, q5,  8, 32, nr1);
-        FGU_SILU_ROW8(p6, q6, 16, 32, nr1);
-        FGU_SILU_ROW8(p7, q7, 24, 32, nr1);
-        barrier(CLK_LOCAL_MEM_FENCE);
-        FGU_FWHT_HALF(32, nr1);
-    }
-
-    #undef FGU_FWHT_HALF
-    #undef FGU_QST
-    #undef FGU_SILU_ROW8
-    #undef FGU_KSTEP
-    #undef FGU_GRP
-    #undef FGU_MM
-    #undef FGU_LDX
-    #undef FGU_LDW
-    #undef FGU_U
+#define Q4_FGU_KERNEL(KNAME, IV)                                                                            \
+__attribute__((intel_reqd_sub_group_size(16)))                                                              \
+kernel void KNAME(                                                                                          \
+    global const char*   Xi8,    /* [P, K] int8 (sorted by expert) */                                       \
+    global const float*  Sx,     /* [P] fp32 */                                                              \
+    global const uint*   W,      /* [E, K/8, 2*I] uint32 (gate=[0..I-1], up=[I..2I-1]) */                    \
+    global const ushort* U,      /* [E, K/64, 2*I] uint16 */                                                 \
+    global const float*  D,      /* [E, 2*I] fp32 */                                                         \
+    global const float*  Bias,   /* [E, 2*I] fp32 or 0 */                                                    \
+    global const char*   Signs,  /* [I] int8 (ed.signs for down_proj FWHT-128) */                            \
+    global const int*    Tiles,  /* [NTiles, 3] (e, start, len<=128) */                                      \
+    global const int*    NTiles,                                                                            \
+    global char*         OutXi8, /* [P, I] int8 (sorted by expert) */                                        \
+    global float*        OutSx,  /* [P] fp32 */                                                              \
+    const int P, const int K, const int E                                                                   \
+)                                                                                                           \
+{                                                                                                           \
+    local ushort act_slm[32][IV] __attribute__((aligned(64)));                                              \
+    local float  slm_max[32][(IV) >> 7] __attribute__((aligned(64)));                                       \
+                                                                                                            \
+    const int wg    = (int)get_group_id(0);                                                                 \
+    const int tile  = wg >> 1;                                                                              \
+    if (tile >= NTiles[0]) return;                                                                          \
+    const int r_sub = wg & 1;                                                                               \
+    const int e     = Tiles[3 * tile + 0];                                                                  \
+    const int start = Tiles[3 * tile + 1];                                                                  \
+    const int len   = Tiles[3 * tile + 2];                                                                  \
+    const int r_off = r_sub * 64;                                                                           \
+    const int vr    = min(len - r_off, 64);                                                                 \
+    if (vr <= 0) return;                                                                                    \
+                                                                                                            \
+    const int sg   = (int)get_sub_group_id();       /* 0..I/16-1 */                                         \
+    const int lane = (int)get_sub_group_local_id(); /* 0..15 */                                             \
+    const int row0 = start + r_off;                                                                         \
+    const int ic   = (IV);                           /* I: gate columns = OutXi8 row stride */              \
+    const int nst  = 2 * (IV);                       /* W / U / D / Bias row stride */                      \
+    const int hbn  = (IV) >> 7;                     /* Hadamard-128 blocks per row */                      \
+                                                                                                            \
+    if (e >= E) {                                                                                           \
+        const int rw = sg / hbn; /* 0..7 */                                                                 \
+        const int hb = sg - rw * hbn;                                                                       \
+        const uchar8 z8 = (uchar8)(0);                                                                      \
+        for (int rr = 0; rr < 8; ++rr) {                                                                    \
+            const int r = rw * 8 + rr;                                                                      \
+            if (r < vr) {                                                                                   \
+                intel_sub_group_block_write_uc8((global uchar*)OutXi8 + (long)(row0 + r) * ic + (hb << 7), z8); \
+                if (hb == 0 && lane == 0) OutSx[row0 + r] = 1e-12f / 127.0f;                                \
+            }                                                                                               \
+        }                                                                                                   \
+        return;                                                                                             \
+    }                                                                                                       \
+                                                                                                            \
+    const int n_g = sg * 16;                                                                                \
+    const int n_u = (IV) + n_g;                                                                             \
+    global const uint*   W_base = W + (long)e * (K >> 3) * nst;                                             \
+    global const ushort* U_base = U + (long)e * (K >> 6) * nst;                                             \
+    const int n_kb = K >> 6;                                                                                \
+    const int k8   = K >> 3;                                                                                \
+    const int wpt  = 4 * nst;                        /* bytes per W row */                                    \
+    const bool two = (vr > 32);                                                                             \
+    const int  nr0 = min(vr, 32);                                                                           \
+                                                                                                            \
+    int8 p0 = (int8)(0), p1 = (int8)(0), p2 = (int8)(0), p3 = (int8)(0); /* gate rows  0..31 */            \
+    int8 p4 = (int8)(0), p5 = (int8)(0), p6 = (int8)(0), p7 = (int8)(0); /* gate rows 32..63 */            \
+    int8 q0 = (int8)(0), q1 = (int8)(0), q2 = (int8)(0), q3 = (int8)(0); /* up   rows  0..31 */            \
+    int8 q4 = (int8)(0), q5 = (int8)(0), q6 = (int8)(0), q7 = (int8)(0); /* up   rows 32..63 */            \
+                                                                                                            \
+    global const ushort* u_row = U_base;                                                                    \
+    if (two) {                                                                                              \
+        for (int kb = 0; kb < n_kb; ++kb) { Q4FGU_KSTEP(1); }                                               \
+    } else {                                                                                                \
+        for (int kb = 0; kb < n_kb; ++kb) { Q4FGU_KSTEP(0); }                                               \
+    }                                                                                                       \
+                                                                                                            \
+    /* Phase 2 & 3: one 32-row chunk [RBASE .. RBASE + CH_VR) via the SLM buffers */                         \
+    global const float* D_base = D + (long)e * nst;                                                         \
+    global const float* B_base = (Bias != 0) ? (Bias + (long)e * nst) : Bias;                               \
+    const int cg = n_g + lane;                                                                              \
+    const int cu = n_u + lane;                                                                              \
+    const float dg = D_base[cg];                                                                            \
+    const float du = D_base[cu];                                                                            \
+    const float bg = (B_base != 0) ? B_base[cg] : 0.0f;                                                     \
+    const float bu = (B_base != 0) ? B_base[cu] : 0.0f;                                                     \
+                                                                                                            \
+    const int rw    = sg / hbn;       /* 0..7 (8 row-workers x 4 rows = 32 rows) */                          \
+    const int hb    = sg - rw * hbn;  /* 0..hbn-1 (Hadamard-128 blocks) */                                   \
+    const int hbase = hb << 7;                                                                              \
+    const uchar8 sraw = intel_sub_group_block_read_uc8((global const uchar*)Signs + hbase);                 \
+                                                                                                            \
+    /* Half 0: rows 0..nr0-1 */                                                                             \
+    Q4FGU_SILU_ROW8(p0, q0,  0, 0, nr0);                                                                    \
+    Q4FGU_SILU_ROW8(p1, q1,  8, 0, nr0);                                                                    \
+    Q4FGU_SILU_ROW8(p2, q2, 16, 0, nr0);                                                                    \
+    Q4FGU_SILU_ROW8(p3, q3, 24, 0, nr0);                                                                    \
+    barrier(CLK_LOCAL_MEM_FENCE);                                                                           \
+    Q4FGU_FWHT_HALF(0, nr0);                                                                                \
+                                                                                                            \
+    /* Half 1: rows 32..vr-1 (uniform across WG) */                                                         \
+    if (two) {                                                                                              \
+        const int nr1 = vr - 32;                                                                            \
+        barrier(CLK_LOCAL_MEM_FENCE);                                                                       \
+        Q4FGU_SILU_ROW8(p4, q4,  0, 32, nr1);                                                               \
+        Q4FGU_SILU_ROW8(p5, q5,  8, 32, nr1);                                                               \
+        Q4FGU_SILU_ROW8(p6, q6, 16, 32, nr1);                                                               \
+        Q4FGU_SILU_ROW8(p7, q7, 24, 32, nr1);                                                               \
+        barrier(CLK_LOCAL_MEM_FENCE);                                                                       \
+        Q4FGU_FWHT_HALF(32, nr1);                                                                           \
+    }                                                                                                       \
 }
+
+// Row absmax over the first n block maxima for n != 4 (ascending fmax chain; fmax is associative and
+// commutative on these non-negative, non-NaN inputs, so the chain equals the 4-block pairing above).
+inline float q4fgu_row_max4(const local float* s, const int n) {
+    float a = s[0];
+    #pragma unroll
+    for (int i = 1; i < 4; ++i) if (i < n) a = fmax(a, s[i]);
+    return a;
+}
+
+Q4_FGU_KERNEL(qwen4_moe_w4a8_gu_silu_had128_actq8, 512)
+Q4_FGU_KERNEL(qwen4_moe_w4a8_gu_silu_had128_actq8_i384, 384)
+Q4_FGU_KERNEL(qwen4_moe_w4a8_gu_silu_had128_actq8_i256, 256)
+Q4_FGU_KERNEL(qwen4_moe_w4a8_gu_silu_had128_actq8_i128, 128)
+
+#undef Q4_FGU_KERNEL
+#undef Q4FGU_FWHT_HALF
+#undef Q4FGU_QST
+#undef Q4FGU_FWHT_ROW
+#undef Q4FGU_SILU_ROW8
+#undef Q4FGU_KSTEP
+#undef Q4FGU_GRP
+#undef Q4FGU_MM
+#undef Q4FGU_LDX
+#undef Q4FGU_LDW
+#undef Q4FGU_PFW
+#undef Q4FGU_U
 
 // =========================================================================
 // Track A3 Win H1: 128M x 256N W4A8 XMX DPAS MoE Prefill (256-GRF, 0-spill)
@@ -4250,6 +4313,127 @@ kernel void qwen4_moe_bucket_slm_scatter(
         }
     }
 }
+
+// =========================================================================
+// Track 2: Wide variant of qwen4_moe_reduce_add_shared_inv_bf16 (qwen4_ops.cl), 256-GRF build.
+//   Same per-element chain in the same order -- acc = fma(w_0, r_0[d]); ... fma(w_7, r_7[d]);
+//   acc = fma(sh_gate[m], shared[d]); out[d] = bf16(acc) -- but one sub-group owns a contiguous
+//   1024-byte chunk (512 BF16: 64 B per lane, two uint8 block messages) of every row instead of
+//   256 B shared by 16 sub-groups, so each 4 KiB routed row is requested by 4 threads rather than
+//   16 and a thread keeps all 9 KiB of its loads in flight. Bit-identical outputs.
+//   Grid: (ceil(M * (H / 512) / 16), 1, 1), Local: (256, 1, 1): flat chunk id = group(0) * 16 + sg,
+//   token = id / (H / 512), chunk = id % (H / 512). H % 512 == 0. top_k = 8 runs the unrolled body
+//   with all 9 row chunks in flight; any other top_k runs the per-row loop.
+// =========================================================================
+inline ushort q4rw_f32_to_bf16(float f) {
+    const uint u = as_uint(f);
+    const uint lsb = (u >> 16) & 1u;
+    return (ushort)((u + 0x7FFFu + lsb) >> 16);
+}
+// acc[OFF + 2j], acc[OFF + 2j + 1] += W * the BF16 pair in element j of X (low half first).
+#define Q4RW_ADD(W, X, OFF) {                                                                              \
+    const float _w = (W); const uint8 _x = (X);                                                            \
+    acc[(OFF) +  0] = fma(_w, as_float((_x.s0 & 0xFFFFu) << 16), acc[(OFF) +  0]);                         \
+    acc[(OFF) +  1] = fma(_w, as_float(_x.s0 & 0xFFFF0000u),     acc[(OFF) +  1]);                         \
+    acc[(OFF) +  2] = fma(_w, as_float((_x.s1 & 0xFFFFu) << 16), acc[(OFF) +  2]);                         \
+    acc[(OFF) +  3] = fma(_w, as_float(_x.s1 & 0xFFFF0000u),     acc[(OFF) +  3]);                         \
+    acc[(OFF) +  4] = fma(_w, as_float((_x.s2 & 0xFFFFu) << 16), acc[(OFF) +  4]);                         \
+    acc[(OFF) +  5] = fma(_w, as_float(_x.s2 & 0xFFFF0000u),     acc[(OFF) +  5]);                         \
+    acc[(OFF) +  6] = fma(_w, as_float((_x.s3 & 0xFFFFu) << 16), acc[(OFF) +  6]);                         \
+    acc[(OFF) +  7] = fma(_w, as_float(_x.s3 & 0xFFFF0000u),     acc[(OFF) +  7]);                         \
+    acc[(OFF) +  8] = fma(_w, as_float((_x.s4 & 0xFFFFu) << 16), acc[(OFF) +  8]);                         \
+    acc[(OFF) +  9] = fma(_w, as_float(_x.s4 & 0xFFFF0000u),     acc[(OFF) +  9]);                         \
+    acc[(OFF) + 10] = fma(_w, as_float((_x.s5 & 0xFFFFu) << 16), acc[(OFF) + 10]);                         \
+    acc[(OFF) + 11] = fma(_w, as_float(_x.s5 & 0xFFFF0000u),     acc[(OFF) + 11]);                         \
+    acc[(OFF) + 12] = fma(_w, as_float((_x.s6 & 0xFFFFu) << 16), acc[(OFF) + 12]);                         \
+    acc[(OFF) + 13] = fma(_w, as_float(_x.s6 & 0xFFFF0000u),     acc[(OFF) + 13]);                         \
+    acc[(OFF) + 14] = fma(_w, as_float((_x.s7 & 0xFFFFu) << 16), acc[(OFF) + 14]);                         \
+    acc[(OFF) + 15] = fma(_w, as_float(_x.s7 & 0xFFFF0000u),     acc[(OFF) + 15]);                         \
+}
+#define Q4RW_PACK(O, OFF) {                                                                               \
+    (O).s0 = (uint)q4rw_f32_to_bf16(acc[(OFF) +  0]) | ((uint)q4rw_f32_to_bf16(acc[(OFF) +  1]) << 16);    \
+    (O).s1 = (uint)q4rw_f32_to_bf16(acc[(OFF) +  2]) | ((uint)q4rw_f32_to_bf16(acc[(OFF) +  3]) << 16);    \
+    (O).s2 = (uint)q4rw_f32_to_bf16(acc[(OFF) +  4]) | ((uint)q4rw_f32_to_bf16(acc[(OFF) +  5]) << 16);    \
+    (O).s3 = (uint)q4rw_f32_to_bf16(acc[(OFF) +  6]) | ((uint)q4rw_f32_to_bf16(acc[(OFF) +  7]) << 16);    \
+    (O).s4 = (uint)q4rw_f32_to_bf16(acc[(OFF) +  8]) | ((uint)q4rw_f32_to_bf16(acc[(OFF) +  9]) << 16);    \
+    (O).s5 = (uint)q4rw_f32_to_bf16(acc[(OFF) + 10]) | ((uint)q4rw_f32_to_bf16(acc[(OFF) + 11]) << 16);    \
+    (O).s6 = (uint)q4rw_f32_to_bf16(acc[(OFF) + 12]) | ((uint)q4rw_f32_to_bf16(acc[(OFF) + 13]) << 16);    \
+    (O).s7 = (uint)q4rw_f32_to_bf16(acc[(OFF) + 14]) | ((uint)q4rw_f32_to_bf16(acc[(OFF) + 15]) << 16);    \
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void qwen4_moe_reduce_add_shared_inv_w_bf16(
+    global const ushort* restrict routed_out, // [P, H] sorted by expert
+    global const int*    restrict inv_perm,   // [M, top_k] -> sorted row in [0, P)
+    global const float*  restrict topk_w,     // [M, top_k]
+    global const ushort* restrict shared_out, // [M, H]
+    global const float*  restrict sh_gate,    // [M]
+    global ushort*       restrict out,        // [M, H]
+    const int H,
+    const int top_k,
+    const int M
+) {
+    const int sg   = (int)get_sub_group_id();
+    const long g   = (long)get_group_id(0) * 16 + sg;
+    const int cpt  = H >> 9;                     // 512-element chunks per row
+    const int m    = (int)(g / cpt);
+    if (m >= M) return;
+    const int c    = (int)(g - (long)m * cpt);   // chunk within the row
+
+    const int   hq    = H >> 1;                  // uints per row
+    const long  tk    = (long)m * top_k;
+    const int   coff  = c << 8;                  // chunk offset in uints
+    global const uint* s_base = (global const uint*)shared_out + (long)m * hq + coff;
+    float acc[32];
+    #pragma unroll
+    for (int i = 0; i < 32; ++i) acc[i] = 0.0f;
+
+    if (top_k == 8) {
+        const int8   idx = vload8(0, inv_perm + tk);
+        const float8 w   = vload8(0, topk_w + tk);
+        const int   rr[8] = { idx.s0, idx.s1, idx.s2, idx.s3, idx.s4, idx.s5, idx.s6, idx.s7 };
+        const float ww[8] = { w.s0, w.s1, w.s2, w.s3, w.s4, w.s5, w.s6, w.s7 };
+        uint8 x[9][2];
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            global const uint* b = (global const uint*)routed_out + (long)rr[r] * hq + coff;
+            x[r][0] = intel_sub_group_block_read8(b);
+            x[r][1] = intel_sub_group_block_read8(b + 128);
+        }
+        x[8][0] = intel_sub_group_block_read8(s_base);
+        x[8][1] = intel_sub_group_block_read8(s_base + 128);
+        const float sgate = sh_gate[m];
+        #pragma unroll
+        for (int r = 0; r < 9; ++r) {
+            const float wr = (r < 8) ? ww[r] : sgate;
+            Q4RW_ADD(wr, x[r][0], 0)
+            Q4RW_ADD(wr, x[r][1], 16)
+        }
+    } else {
+        for (int r = 0; r < top_k; ++r) {
+            global const uint* b = (global const uint*)routed_out + (long)inv_perm[tk + r] * hq + coff;
+            const float wr = topk_w[tk + r];
+            uint8 t0 = intel_sub_group_block_read8(b);
+            uint8 t1 = intel_sub_group_block_read8(b + 128);
+            Q4RW_ADD(wr, t0, 0)
+            Q4RW_ADD(wr, t1, 16)
+        }
+        uint8 t0 = intel_sub_group_block_read8(s_base);
+        uint8 t1 = intel_sub_group_block_read8(s_base + 128);
+        const float sgate = sh_gate[m];
+        Q4RW_ADD(sgate, t0, 0)
+        Q4RW_ADD(sgate, t1, 16)
+    }
+
+    global uint* o = (global uint*)out + (long)m * hq + coff;
+    uint8 o0, o1;
+    Q4RW_PACK(o0, 0)
+    Q4RW_PACK(o1, 16)
+    intel_sub_group_block_write8(o, o0);
+    intel_sub_group_block_write8(o + 128, o1);
+}
+#undef Q4RW_ADD
+#undef Q4RW_PACK
 
 // =========================================================================
 // Wave 2B: Vectorized uint4 BF16 Gather for INT8 MoE Gate+Up (128-GRF, 0-spill)

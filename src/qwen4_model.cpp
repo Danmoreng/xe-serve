@@ -1281,7 +1281,11 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_moe_w4a8_tile64_     = l0_.get_kernel(mod_q4m_,    "qwen4_moe_w4a8_dpas_tile64_bf16");
     k_moe_w4a8_tile128_    = l0_.get_kernel(mod_q4m_,    "qwen4_moe_w4a8_dpas_tile128_bf16");
     k_moe_w3a8_tile128_    = l0_.get_kernel(mod_q4m_,    "qwen4_moe_w3a8_dpas_tile128_bf16");
-    k_moe_w4a8_gu_silu_had128_ = l0_.try_get_kernel(mod_q4m_, "qwen4_moe_w4a8_gu_silu_had128_actq8");
+    // Track 2: fused gate_up + SiLU*up + FWHT128 + actq8, one stamped kernel per I (slot I / 128 - 1).
+    k_moe_w4a8_gu_silu_[0] = l0_.try_get_kernel(mod_q4m_, "qwen4_moe_w4a8_gu_silu_had128_actq8_i128");
+    k_moe_w4a8_gu_silu_[1] = l0_.try_get_kernel(mod_q4m_, "qwen4_moe_w4a8_gu_silu_had128_actq8_i256");
+    k_moe_w4a8_gu_silu_[2] = l0_.try_get_kernel(mod_q4m_, "qwen4_moe_w4a8_gu_silu_had128_actq8_i384");
+    k_moe_w4a8_gu_silu_[3] = l0_.try_get_kernel(mod_q4m_, "qwen4_moe_w4a8_gu_silu_had128_actq8");
     k_moe_w4a8_tile256_    = l0_.try_get_kernel(mod_q4m_, "qwen4_moe_w4a8_dpas_tile256_bf16");
     k_moe_bucket_hist_     = l0_.get_kernel(mod_q4m128_, "qwen4_moe_bucket_slm_hist");
     k_moe_bucket_scatter_  = l0_.get_kernel(mod_q4m128_, "qwen4_moe_bucket_slm_scatter");
@@ -1289,6 +1293,7 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_silu_mul_vec_        = l0_.get_kernel(mod_q4m128_, "qwen4_silu_mul_vec_bf16");
     k_moe_w3a8_tile64_     = l0_.get_kernel(mod_q4m_,    "qwen4_moe_w3a8_dpas_tile64_bf16");
     k_moe_gather_i8_       = l0_.get_kernel(mod_q4m128_, "qwen4_moe_gather_i8");
+    k_moe_gather_i8_tok_   = l0_.try_get_kernel(mod_q4m128_, "qwen4_moe_gather_i8_tok");
     k_moe_silu_actq8_      = l0_.get_kernel(mod_q4m128_, "qwen4_moe_silu_actq8_had128");
     k_moe_x4_gu_silu_      = l0_.get_kernel(mod_q4m128_, "qwen4_moe_x4_gate_up_silu_pair_had128");
     k_moe_x3_gu_silu_      = l0_.get_kernel(mod_q4m128_, "qwen4_moe_x3_gate_up_silu_pair_had128");
@@ -1345,6 +1350,7 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_router_topk8_ = l0_.get_kernel(mod_q4_, "qwen4_router_topk8_bf16");
     k_moe_red_sh_   = l0_.get_kernel(mod_q4_128_, "qwen4_moe_reduce_add_shared_bf16");
     k_moe_red_sh_inv_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_moe_reduce_add_shared_inv_bf16");
+    k_moe_red_sh_inv_w_ = l0_.try_get_kernel(mod_q4m_, "qwen4_moe_reduce_add_shared_inv_w_bf16");
     k_mtp_pre_norms_= l0_.get_kernel(mod_q4_, "qwen4_mtp_pre_fc_norms_bf16");
     k_mtp_add_emb_  = l0_.get_kernel(mod_q4_, "qwen4_mtp_add_fc_embed_bf16");
     k_bf16_to_f32_  = l0_.get_kernel(mod_q4_, "qwen4_bf16_to_f32");
@@ -1503,6 +1509,9 @@ void Qwen4Engine::load_i8_tier_kernels() {
     k_hc_down_w8a16_pre_s16_ = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_hc_down_w8a16_pre_s16");
     k_hc_up_w8a16_pre_     = l0_.get_kernel(mod_i8_tiers_,    "qwen4_hc_up_w8a16_pre");
     k_hc_up_w8a16_pre_v2_  = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_hc_up_w8a16_pre_v2");
+    k_hc_norm_q8_pre_      = l0_.try_get_kernel(mod_i8_tiers_, "qwen4_hc_norm_actq8_pre");
+    k_hc_down_w8a8_pre_    = l0_.try_get_kernel(mod_i8_tiers_, "qwen4_hc_down_w8a8_pre");
+    k_hc_up_w8a8_pre_      = l0_.try_get_kernel(mod_i8_tiers_, "qwen4_hc_up_w8a8_pre");
     k_i8_g128_pre_ = l0_.get_kernel(mod_i8_tiers_,    "qwen4_i8_g128_prefill");
     k_i8_row_pre_      = l0_.get_kernel(mod_i8_tiers_,    "qwen4_i8_row_prefill");
     k_i8_row_w8a8_pre_ = l0_.get_kernel(mod_i8_tiers_,    "qwen4_i8_row_w8a8_prefill");
@@ -1765,6 +1774,8 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
         }
         i8_dec_pfd_ = (int)v;
     }
+    // XE_HC_W8A8=1: opt-in INT8-activation prefill HC (decode keeps W8A16).
+    use_hc_w8a8_pre_ = use_w8a16_hc_ && env_flag_on("XE_HC_W8A8");
     use_int8_lmh_ = !env_flag_on("XE_BF16_LMH");
     if (const char* dv = std::getenv("XE_DRAFT_VOCAB")) {
         int v = std::atoi(dv);
@@ -3628,9 +3639,21 @@ void* Qwen4Engine::launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_b
     }
     if (M > 8 && q4_is_vnni_row_i8(hc.down_proj) && q4_is_vnni_row_i8(hc.up_proj) && (w8a16_pre ? hc_fused : hc_std)) {
         if (w8a16_pre) {
-            // Wave 2B: M_sub=512 L2 sub-tiling keeps d_hc_norm_ (8.39 MB) hot in 24 MiB L2 between comb_norm, down & up!
             const int H = cfg_.hidden_size;
-            const int m_sub = (M > 1024) ? 1024 : M;
+            // Rows per sub-chunk. 1024 keeps the launch count (a comb_norm / down / up launch on few rows is a
+            // latency chain: down takes 54 us for 314 rows and 70 us for 1024). 512 keeps hc_state + d_hc_norm_
+            // (8 + 8 MiB at H = 2048) inside a 24 MiB L2 between comb_norm, down and up. XE_HC_PRE_M_SUB=512 A/Bs it.
+            static const int hc_m_sub = []() {
+                const char* v = std::getenv("XE_HC_PRE_M_SUB");
+                return v ? std::max(64, std::atoi(v) & ~63) : 1024;
+            }();
+            const int m_sub = (M > hc_m_sub) ? hc_m_sub : M;
+            // XE_HC_W8A8: hn and Y_lr quantized to INT8 and both projections on INT8 DPAS (lossy, no weight
+            // unpack). qwen4_hc_lr_actq8 is 256 wide, so K_lr = 320 (Flash-Next) keeps W8A16.
+            const bool w8a8 = use_hc_w8a8_pre_ && cfg_.hc_lowrank == 256;
+            if (w8a8 && (k_hc_norm_q8_pre_ == nullptr || k_hc_down_w8a8_pre_ == nullptr || k_hc_up_w8a8_pre_ == nullptr)) {
+                throw std::runtime_error("Fail-closed: XE_HC_W8A8 needs qwen4_hc_{norm_actq8,down_w8a8,up_w8a8}_pre, missing from the loaded qwen4_i8_tiers pack");
+            }
             // 4 tokens per comb_norm WG: the norm and inject weights are loaded once for the 4 of them.
             const int comb_tpw = (H >= 512) ? 4 : 1;
             for (int m_off = 0; m_off < M; m_off += m_sub) {
@@ -3643,6 +3666,20 @@ void* Qwen4Engine::launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_b
                 l0_.launch(k_hc_comb_norm_inj_, 4u, (uint32_t)((ms + comb_tpw - 1) / comb_tpw), 1, hc_thr, 1, 1,
                            hs_s, pb_s, pi_s, hc.hc_norm, hi ? hc.inject_w : d_dummy_,
                            d_hc_norm_, d_hc_partial_inj_, H, hp, hi, cfg_.rms_norm_eps, ms);
+                if (w8a8) {
+                    l0_.launch(k_hc_norm_q8_pre_, 4u, (uint32_t)ms, 1, (uint32_t)(H / 8), 1, 1,
+                               d_hc_norm_, d_hc_norm_i8_, d_hc_norm_sx_, H);
+                    l0_.launch(k_hc_down_w8a8_pre_, (uint32_t)((hc.down_proj.N + 63) / 64), (uint32_t)((ms + 31) / 32), 1, 256, 1, 1,
+                               d_hc_norm_i8_, d_hc_norm_sx_, hc.down_proj.q_pack, hc.down_proj.d_row,
+                               d_hc_partial_inj_, d_hc_lr_, io_s,
+                               ms, hc.down_proj.N, hc.down_proj.K, hi);
+                    l0_.launch(k_hc_lr_actq8_, (uint32_t)((ms + 7) / 8), 1, 1, 128, 1, 1,
+                               d_hc_lr_, d_hc_lr_i8_, d_hc_lr_sx_, ms);
+                    l0_.launch(k_hc_up_w8a8_pre_, (uint32_t)((H + 63) / 64), (uint32_t)((ms + 63) / 64), 1, 64, 1, 1,
+                               d_hc_lr_i8_, d_hc_lr_sx_, hc.up_proj.q_pack, hc.up_proj.d_row,
+                               d_hc_norm_, mo_s, ms, H, cfg_.hc_lowrank);
+                    continue;
+                }
                 static const int hc_s16_max_m = []() {
                     const char* v = std::getenv("XE_HC_PRE_S16_MAX_M");
                     return v ? std::atoi(v) : 192;
@@ -4361,8 +4398,15 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
     if (!mc && M > 8 && !eg_i8 && shared_x_rot == nullptr && i8_tier_uses_w8a8_pre(lw.sh_gate_up, M) &&
         sh_signs == eg_signs && lw.sh_gate_up.K == eg.K) {
         launch_moe_bucket(P, use_t128_pre ? 128 : 64, use_inv_perm);
-        l0_.launch(k_moe_gather_i8_, (uint32_t)P, 1, 1, 16, 1, 1,
-                   d_xi8_, d_sx_, d_moe_perm_, d_moe_xi8_, d_moe_sx_, eg.K, cfg_.top_k);
+        if (use_inv_perm && k_moe_gather_i8_tok_ != nullptr) {
+            // One work-group per token row; InvPerm gives its top_k sorted destinations, so each
+            // source row is fetched once per work-group instead of top_k times.
+            l0_.launch(k_moe_gather_i8_tok_, (uint32_t)M, 1, 1, 128, 1, 1,
+                       d_xi8_, d_sx_, d_moe_inv_perm_, d_moe_xi8_, d_moe_sx_, eg.K, cfg_.top_k);
+        } else {
+            l0_.launch(k_moe_gather_i8_, (uint32_t)P, 1, 1, 16, 1, 1,
+                       d_xi8_, d_sx_, d_moe_perm_, d_moe_xi8_, d_moe_sx_, eg.K, cfg_.top_k);
+        }
         pre_gathered_i8 = true;
     }
 
@@ -4558,12 +4602,16 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
         const bool sorted_inter = sorted_inter_pre;
         void* gu_perm = sorted_inter ? nullptr : d_moe_perm_;
         static const bool no_moe_fused_gu = (std::getenv("XE_NO_MOE_FUSED_GU") && std::atoi(std::getenv("XE_NO_MOE_FUSED_GU")) != 0);
+        // Track 2: one stamped kernel per I, 128 <= I <= 512 by 128 (TP=1/2/4 of Qwen4-35B-A3B: I = 512/256/128).
+        // Beyond that the work-group would need more than the 512 threads of a 256-GRF build: unfused path.
+        const int gu_slot = (I >> 7) - 1;
         const bool fused_gu_silu_q8 =
-            !no_moe_fused_gu && k_moe_w4a8_gu_silu_had128_ != nullptr &&
+            !no_moe_fused_gu && (I & 127) == 0 && I >= 128 && I <= 512 &&
+            k_moe_w4a8_gu_silu_[gu_slot] != nullptr &&
             sorted_inter && use_t128 &&
             !eg_i8 && !ed_i8 &&
             eg.bits == 4 && ed.bits == 4 &&
-            I == 512 && eg.N == 1024 && (eg.K & 63) == 0;
+            eg.N == 2 * I && (eg.K & 63) == 0;
 
         if (eg_i8) {
             if (use_t128 && sorted_inter && eg.K <= H) {
@@ -4581,12 +4629,17 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
         } else {
             if (!pre_gathered_i8) {
                 l0_.launch(k_fwht128_actq_, (uint32_t)M, 1, 1, 256, 1, 1, x, (eg.signs ? eg.signs : signs_by_k_.at(eg.K)), d_xi8_, d_sx_, eg.K);
-                l0_.launch(k_moe_gather_i8_, (uint32_t)P, 1, 1, 16, 1, 1,
-                           d_xi8_, d_sx_, d_moe_perm_, d_moe_xi8_, d_moe_sx_, eg.K, cfg_.top_k);
+                if (use_inv_perm && k_moe_gather_i8_tok_ != nullptr) {
+                    l0_.launch(k_moe_gather_i8_tok_, (uint32_t)M, 1, 1, 128, 1, 1,
+                               d_xi8_, d_sx_, d_moe_inv_perm_, d_moe_xi8_, d_moe_sx_, eg.K, cfg_.top_k);
+                } else {
+                    l0_.launch(k_moe_gather_i8_, (uint32_t)P, 1, 1, 16, 1, 1,
+                               d_xi8_, d_sx_, d_moe_perm_, d_moe_xi8_, d_moe_sx_, eg.K, cfg_.top_k);
+                }
             }
             if (fused_gu_silu_q8) {
                 // Fused gate_up + SiLU*up + FWHT-128 + INT8 actq8 -> OutXi8 in d_exp_gu_, OutSx in d_exp_act_ (zero extra VRAM)
-                l0_.launch(k_moe_w4a8_gu_silu_had128_, (uint32_t)(max_tiles * 2), 1, 1, 512, 1, 1,
+                l0_.launch(k_moe_w4a8_gu_silu_[gu_slot], (uint32_t)(max_tiles * 2), 1, 1, (uint32_t)I, 1, 1,
                            d_moe_xi8_, d_moe_sx_, eg.q_pack, eg.u_pack, eg.d_row, eg.bias_corr,
                            (ed.signs ? ed.signs : signs_by_k_.at(ed.K)),
                            d_moe_tiles_, d_moe_ntiles_, d_exp_gu_, d_exp_act_, P, eg.K, eg.E);
@@ -4647,8 +4700,15 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
 
     // 4. Weighted reduce + gated shared add
     if (use_inv_perm) {
-        l0_.launch(k_moe_red_sh_inv_, (uint32_t)(((H + 7) / 8 + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
-                   d_exp_out_, d_moe_inv_perm_, d_topk_w_, d_sh_out_, d_sh_gate_, out, H, cfg_.top_k);
+        if (cfg_.top_k == 8 && (H & 511) == 0 && k_moe_red_sh_inv_w_ != nullptr) {
+            // Track 2: 16 sub-groups per work-group, each a contiguous 512-element chunk of the 9 rows of a
+            // token (flat over M * H / 512 chunks), same per-element accumulation order as the kernel below.
+            l0_.launch(k_moe_red_sh_inv_w_, (uint32_t)(((size_t)M * (H >> 9) + 15) / 16), 1u, 1u, 256, 1, 1,
+                       d_exp_out_, d_moe_inv_perm_, d_topk_w_, d_sh_out_, d_sh_gate_, out, H, cfg_.top_k, M);
+        } else {
+            l0_.launch(k_moe_red_sh_inv_, (uint32_t)(((H + 7) / 8 + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
+                       d_exp_out_, d_moe_inv_perm_, d_topk_w_, d_sh_out_, d_sh_gate_, out, H, cfg_.top_k);
+        }
     } else {
         l0_.launch(k_moe_red_sh_, (uint32_t)(((H + 7) / 8 + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
                    d_exp_out_, d_topk_w_, d_sh_out_, d_sh_gate_, out, H, cfg_.top_k);
