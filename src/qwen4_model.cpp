@@ -1205,6 +1205,7 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_moe_w4a8_tile128_    = l0_.get_kernel(mod_q4m_,    "qwen4_moe_w4a8_dpas_tile128_bf16");
     k_moe_w3a8_tile128_    = l0_.get_kernel(mod_q4m_,    "qwen4_moe_w3a8_dpas_tile128_bf16");
     k_moe_w4a8_gu_silu_had128_ = l0_.try_get_kernel(mod_q4m_, "qwen4_moe_w4a8_gu_silu_had128_actq8");
+    k_moe_w4a8_tile256_    = l0_.try_get_kernel(mod_q4m_, "qwen4_moe_w4a8_dpas_tile256_bf16");
     k_moe_bucket_slm_      = l0_.get_kernel(mod_q4m128_, "qwen4_moe_bucket_slm");
     k_moe_bucket_slm_inv_  = l0_.try_get_kernel(mod_q4m128_, "qwen4_moe_bucket_slm_inv");
     k_moe_gather_bf16_     = l0_.get_kernel(mod_q4m128_, "qwen4_moe_gather_bf16");
@@ -4130,12 +4131,19 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
                            ed.N, ed.K, ed.E, 0);
             }
         } else {
-            ze_kernel_handle_t kmd = moe_tile_kernel(ed, use_t128);
             void* dn_xi8 = fused_gu_silu_q8 ? d_exp_gu_ : d_moe_xi8_;
             void* dn_sx  = fused_gu_silu_q8 ? d_exp_act_ : d_moe_sx_;
-            l0_.launch(kmd, (uint32_t)(max_tiles * ((ed.N + 127) / 128)), 1, 1, 128, 1, 1,
-                       dn_xi8, dn_sx, ed.q_pack, ed.u_pack, ed.d_row, ed.bias_corr,
-                       dn_perm, d_moe_tiles_, d_moe_ntiles_, d_exp_out_, P, ed.N, ed.K, ed.E);
+            static const bool no_moe_tile256 = (std::getenv("XE_NO_MOE_TILE256") && std::atoi(std::getenv("XE_NO_MOE_TILE256")) != 0);
+            if (!no_moe_tile256 && k_moe_w4a8_tile256_ != nullptr && use_t128 && ed.bits == 4 && ed.N >= 256) {
+                l0_.launch(k_moe_w4a8_tile256_, (uint32_t)(max_tiles * ((ed.N + 255) / 256)), 1, 1, 256, 1, 1,
+                           dn_xi8, dn_sx, ed.q_pack, ed.u_pack, ed.d_row, ed.bias_corr,
+                           dn_perm, d_moe_tiles_, d_moe_ntiles_, d_exp_out_, P, ed.N, ed.K, ed.E);
+            } else {
+                ze_kernel_handle_t kmd = moe_tile_kernel(ed, use_t128);
+                l0_.launch(kmd, (uint32_t)(max_tiles * ((ed.N + 127) / 128)), 1, 1, 128, 1, 1,
+                           dn_xi8, dn_sx, ed.q_pack, ed.u_pack, ed.d_row, ed.bias_corr,
+                           dn_perm, d_moe_tiles_, d_moe_ntiles_, d_exp_out_, P, ed.N, ed.K, ed.E);
+            }
         }
     }
 

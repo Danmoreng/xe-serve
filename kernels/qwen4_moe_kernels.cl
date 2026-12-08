@@ -3264,6 +3264,188 @@ kernel void qwen4_moe_w4a8_gu_silu_had128_actq8(
 }
 
 // =========================================================================
+// Track A3 Win H1: 128M x 256N W4A8 XMX DPAS MoE Prefill (256-GRF, 0-spill)
+//   Local=256 (16 SGs = 2 M-halves x 8 N-pairs = 2 WGs/Xe-core = 32/32 threads).
+//   Halves WG count & Xi8 L2 reads on N=2048 down_proj (NS=8 vs 16), adds initial
+//   kb=0,1 prefetch (eliminating 25% cold-start stall on K=512 n_kb=8), and hoists
+//   D/B/Sx loads in epilogue. Bit-exact with qwen4_moe_w4a8_dpas_tile128_bf16.
+//   Grid: (max_tiles * ceil(N/256), 1, 1), Local: (256, 1, 1)
+// =========================================================================
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void qwen4_moe_w4a8_dpas_tile256_bf16(
+    global const char*   Xi8,   // [P, K] int8
+    global const float*  Sx,    // [P] fp32
+    global const uint*   W,     // [E, K/8, N] uint32
+    global const ushort* U,     // [E, K/64, N] uint16
+    global const float*  D,     // [E, N] fp32
+    global const float*  Bias,  // [E, N] fp32 or 0
+    global const int*    Perm,  // [P] or 0
+    global const int*    Tiles, // [NTiles, 3] (e, start, len<=128)
+    global const int*    NTiles,
+    global ushort*       C,     // [P, N] BF16
+    const int P, const int N, const int K, const int E
+) {
+    const int NS   = (N + 255) >> 8;
+    const int wg   = (int)get_group_id(0);
+    const int tile = wg / NS;
+    if (tile >= NTiles[0]) return;
+    const int sg   = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    const int n0   = (wg - tile * NS) * 256 + (sg >> 1) * 32;
+    if (n0 >= N) return;
+    const int e     = Tiles[3 * tile + 0];
+    const int start = Tiles[3 * tile + 1];
+    const int len   = Tiles[3 * tile + 2];
+    const int hrows = (len > 64) ? 64 : 32;
+    const int r0    = (sg & 1) * hrows;
+    const int vr    = min(len - r0, hrows);
+    if (vr <= 0) return;
+    const int col0 = n0 + lane;
+    const int col1 = col0 + 16;
+    const int row0 = start + r0;
+    if (e >= E) {
+        for (int m = 0; m < vr; ++m) {
+            const long dr = (Perm != 0) ? (long)Perm[row0 + m] : (long)(row0 + m);
+            if (col0 < N) C[dr * N + col0] = (ushort)0;
+            if (col1 < N) C[dr * N + col1] = (ushort)0;
+        }
+        return;
+    }
+
+    global const uint*   W_base = W + (long)e * (K >> 3) * N;
+    global const ushort* U_base = U + (long)e * (K >> 6) * N;
+    const int  n_kb = K >> 6;
+    const int  k8   = K >> 3;
+    const bool two  = (vr > 32);
+    const int  nr0  = min(vr, 32);
+
+    // Initial prefetch of kb=0,1 before K-loop (huge on short K=512 n_kb=8 down_proj)
+    if ((sg & 1) == 0) {
+        intel_sub_group_2d_block_prefetch_32b_8r16x1c((global void*)W_base, N * 4, k8, N * 4, (int2)(n0,      0));
+        intel_sub_group_2d_block_prefetch_32b_8r16x1c((global void*)W_base, N * 4, k8, N * 4, (int2)(n0 + 16, 0));
+        if (n_kb > 1) {
+            intel_sub_group_2d_block_prefetch_32b_8r16x1c((global void*)W_base, N * 4, k8, N * 4, (int2)(n0,      8));
+            intel_sub_group_2d_block_prefetch_32b_8r16x1c((global void*)W_base, N * 4, k8, N * 4, (int2)(n0 + 16, 8));
+        }
+    }
+    if ((sg >> 1) == 0) {
+        intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)Xi8, K, P, K, (int2)(0, row0));
+        if (two) intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)Xi8, K, P, K, (int2)(0, row0 + 32));
+        if (n_kb > 1) {
+            intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)Xi8, K, P, K, (int2)(32, row0));
+            if (two) intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)Xi8, K, P, K, (int2)(32, row0 + 32));
+        }
+    }
+
+    int8 p0 = (int8)(0), p1 = (int8)(0), p2 = (int8)(0), p3 = (int8)(0);
+    int8 p4 = (int8)(0), p5 = (int8)(0), p6 = (int8)(0), p7 = (int8)(0);
+    int8 q0, q1, q2, q3, q4, q5, q6, q7;
+
+    #define T256_U(V, S) (ushort)((((V) >> (S)) & (ushort)0xF) + (ushort)1)
+    #define T256_LDW(KB)                                                                                \
+        wa = __builtin_IB_subgroup_block_read_flat_u32_m8k16v1((long)W_base, N * 4 - 1, k8 - 1, N * 4 - 1, (int2)(n0,      (KB) * 8)); \
+        wb = __builtin_IB_subgroup_block_read_flat_u32_m8k16v1((long)W_base, N * 4 - 1, k8 - 1, N * 4 - 1, (int2)(n0 + 16, (KB) * 8));
+    #define T256_LDX(KB, ROW)                                                                           \
+        __builtin_IB_subgroup_block_read_flat_u16_m32k16v2((long)Xi8, K - 1, P - 1, K - 1, (int2)((KB) * 32, (ROW)))
+    #define T256_MM(XB, RB, B0, B1, A0, A1)                                                             \
+        { const short8 _a = as_short8(__builtin_shufflevector(XB, XB, 8 * (RB), 8 * (RB) + 1, 8 * (RB) + 2, \
+                                      8 * (RB) + 3, 8 * (RB) + 4, 8 * (RB) + 5, 8 * (RB) + 6, 8 * (RB) + 7)); \
+          A0 = intel_sub_group_i8_i8_matrix_mad_k32(_a, B0, A0);                                       \
+          A1 = intel_sub_group_i8_i8_matrix_mad_k32(_a, B1, A1); }
+    #define T256_GROUP(XB, KH, B0, B1, A0, A1, A2, A3, A4, A5, A6, A7, NR)                              \
+        T256_MM(XB, (KH) + 0, B0, B1, A0, A4);                                                         \
+        if ((NR) >  8) T256_MM(XB, (KH) + 1, B0, B1, A1, A5);                                          \
+        if ((NR) > 16) T256_MM(XB, (KH) + 2, B0, B1, A2, A6);                                          \
+        if ((NR) > 24) T256_MM(XB, (KH) + 3, B0, B1, A3, A7);
+    #define T256_KSTEP(TWO)                                                                             \
+        if (kb + 2 < n_kb) {                                                                           \
+            if ((sg & 1) == 0) {                                                                       \
+                intel_sub_group_2d_block_prefetch_32b_8r16x1c((global void*)W_base, N * 4, k8, N * 4, (int2)(n0,      (kb + 2) * 8)); \
+                intel_sub_group_2d_block_prefetch_32b_8r16x1c((global void*)W_base, N * 4, k8, N * 4, (int2)(n0 + 16, (kb + 2) * 8)); \
+            }                                                                                          \
+            if ((sg >> 1) == 0) {                                                                      \
+                intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)Xi8, K, P, K, (int2)((kb + 2) * 32, row0)); \
+                if (TWO) intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)Xi8, K, P, K, (int2)((kb + 2) * 32, row0 + 32)); \
+            }                                                                                          \
+        }                                                                                              \
+        const q4_ushort64 x0 = T256_LDX(kb, row0);                                                     \
+        const q4_ushort64 x1 = (TWO) ? T256_LDX(kb, row0 + 32) : x0;                                   \
+        uint8 wa, wb;                                                                                  \
+        T256_LDW(kb);                                                                                  \
+        const ushort2 u4 = q4_load_u4x2_safe(u_row, N, n0, lane);                                      \
+        u_row += N;                                                                                    \
+        const ushort ua = u4.x, ub = u4.y;                                                             \
+        {                                                                                              \
+            const int8 b0 = q4_unpack_x4_k32_s8_add(wa.s0, wa.s1, wa.s2, wa.s3, T256_U(ua, 0), T256_U(ua, 4)); \
+            const int8 b1 = q4_unpack_x4_k32_s8_add(wb.s0, wb.s1, wb.s2, wb.s3, T256_U(ub, 0), T256_U(ub, 4)); \
+            T256_GROUP(x0, 0, b0, b1, p0, p1, p2, p3, p4, p5, p6, p7, (TWO) ? 32 : nr0);               \
+            if (TWO) { T256_GROUP(x1, 0, b0, b1, q0, q1, q2, q3, q4, q5, q6, q7, 32); }                \
+        }                                                                                              \
+        {                                                                                              \
+            const int8 b0 = q4_unpack_x4_k32_s8_add(wa.s4, wa.s5, wa.s6, wa.s7, T256_U(ua, 8), T256_U(ua, 12)); \
+            const int8 b1 = q4_unpack_x4_k32_s8_add(wb.s4, wb.s5, wb.s6, wb.s7, T256_U(ub, 8), T256_U(ub, 12)); \
+            T256_GROUP(x0, 4, b0, b1, p0, p1, p2, p3, p4, p5, p6, p7, (TWO) ? 32 : nr0);               \
+            if (TWO) { T256_GROUP(x1, 4, b0, b1, q0, q1, q2, q3, q4, q5, q6, q7, 32); }                \
+        }
+
+    #define T256_ST(ACC, ROFF, CB, COL, OK, DC, BC) {                                                              \
+        if ((ROFF) + 8 <= vr) {                                                                                    \
+            ushort ob[8];                                                                                          \
+            _Pragma("unroll")                                                                                      \
+            for (int r = 0; r < 8; ++r) ob[r] = intel_convert_bfloat16_as_ushort(fma((float)(ACC)[r], Sx[row0 + (ROFF) + r] * (DC), (BC))); \
+            if ((CB) == 0 || n0 + 16 < N)                                                                          \
+                intel_sub_group_2d_block_write_16b_8r16x1c((global void*)C, N * 2, P, N * 2, (int2)(n0 + 16 * (CB), row0 + (ROFF)), ob); \
+        } else if (OK) {                                                                                           \
+            for (int r = 0; r < 8; ++r) { const int m = (ROFF) + r; if (m < vr) C[(long)(row0 + m) * N + (COL)] = intel_convert_bfloat16_as_ushort(fma((float)(ACC)[r], Sx[row0 + m] * (DC), (BC))); } \
+        }                                                                                                          \
+    }
+    #define T256_SC(ACC, ROFF, COL, OK, DC, BC) {                                                                  \
+        if (OK) for (int r = 0; r < 8; ++r) {                                                                      \
+            const int m = (ROFF) + r;                                                                              \
+            if (m < vr) C[(long)Perm[row0 + m] * N + (COL)] = intel_convert_bfloat16_as_ushort(fma((float)(ACC)[r], Sx[row0 + m] * (DC), (BC))); \
+        }                                                                                                          \
+    }
+    #define T256_ST2(A, B, ROFF) if ((ROFF) < vr) { T256_ST(A, ROFF, 0, col0, ok0, dc0, bc0); T256_ST(B, ROFF, 1, col1, ok1, dc1, bc1); }
+    #define T256_SC2(A, B, ROFF) if ((ROFF) < vr) { T256_SC(A, ROFF, col0, ok0, dc0, bc0); T256_SC(B, ROFF, col1, ok1, dc1, bc1); }
+    #define T256_EPI(A0, A1, A2, A3, A4, A5, A6, A7, R0) {                                                         \
+        global const float* D_base = D + (long)e * N;                                                              \
+        global const float* B_base = (Bias != 0) ? (Bias + (long)e * N) : Bias;                                    \
+        const bool  ok0 = (col0 < N), ok1 = (col1 < N);                                                            \
+        const float dc0 = ok0 ? D_base[col0] : 0.0f;                                                               \
+        const float dc1 = ok1 ? D_base[col1] : 0.0f;                                                               \
+        const float bc0 = (ok0 && B_base != 0) ? B_base[col0] : 0.0f;                                              \
+        const float bc1 = (ok1 && B_base != 0) ? B_base[col1] : 0.0f;                                              \
+        if (Perm == 0) {                                                                                           \
+            T256_ST2(A0, A4, (R0) + 0); T256_ST2(A1, A5, (R0) + 8); T256_ST2(A2, A6, (R0) + 16); T256_ST2(A3, A7, (R0) + 24); \
+        } else {                                                                                                   \
+            T256_SC2(A0, A4, (R0) + 0); T256_SC2(A1, A5, (R0) + 8); T256_SC2(A2, A6, (R0) + 16); T256_SC2(A3, A7, (R0) + 24); \
+        }                                                                                                          \
+    }
+
+    global const ushort* u_row = U_base;
+    if (two) {
+        q0 = (int8)(0); q1 = (int8)(0); q2 = (int8)(0); q3 = (int8)(0);
+        q4 = (int8)(0); q5 = (int8)(0); q6 = (int8)(0); q7 = (int8)(0);
+        for (int kb = 0; kb < n_kb; ++kb) { T256_KSTEP(1) }
+        T256_EPI(q0, q1, q2, q3, q4, q5, q6, q7, 32);
+    } else {
+        for (int kb = 0; kb < n_kb; ++kb) { T256_KSTEP(0) }
+    }
+    T256_EPI(p0, p1, p2, p3, p4, p5, p6, p7, 0);
+    #undef T256_EPI
+    #undef T256_SC2
+    #undef T256_ST2
+    #undef T256_SC
+    #undef T256_ST
+    #undef T256_KSTEP
+    #undef T256_GROUP
+    #undef T256_MM
+    #undef T256_LDX
+    #undef T256_LDW
+    #undef T256_U
+}
+
+// =========================================================================
 // Wave 5A: Expert-Stationary 128-Token Tile W3A8 XMX DPAS MoE Prefill (256-GRF, 0-spill)
 //   One 32-row x 64-byte Xi8 load per k64 chunk (2 loads for 64 rows; the old kernel issued
 //   four 16-row 16r16x2c loads). 3-bit sub-scales stay ushort end to end. One subgroup
