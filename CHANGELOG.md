@@ -9,7 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 > The dense Qwen3 hybrid and dense Qwen4 entries below pass the static gates and CPU tests only. GPU runs, speed
-> numbers and the 0-spill build of the changed XeBit3 kernels are still pending. The graph-cache entries
+> numbers and the 0-spill build of the changed XeBit3 kernels are still pending. The graph-cache and host-stall entries
 > have not run on a GPU either.
 
 ### Fixed
@@ -69,6 +69,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **`XE_SERVE_TS_PROFILE=1` covers the drafting step:** per-kernel times now print for DFlash-2 propose, DFlash-2 ingest and target commit (rank 0 under `--tp`).
 
 ### Changed
+- **`--tp N` full-vocabulary logits readback** copies all ranks at the same time instead of one after another.
+- **Batched MTP** queues each slot's commit and waits once per round instead of once per slot.
+- **PLE gather for `2` to `8` slots, table resident in RAM,** runs on the calling thread. Measured on a Ryzen 7 255
+  host with a synthetic `512 MiB` LM4 table, one gather every `8 ms`, median: `61 -> 12 us` (`2` rows), `66 -> 22 us`
+  (`4`), `65 -> 45 us` (`8`). Tables read through mmap or NVMe still use the worker pool.
 - **TP top-64 merge (`src/qwen4_topk_merge.hpp`):** the host merges the sorted per-rank lists instead of sorting their union. Same output. `13.5 µs → 0.7 µs` per `M=8` step in a CPU microbenchmark (AMD Ryzen 7 255), about `0.1%` of a step.
 - **`--serve` full-vocabulary rounds reuse one logits buffer** instead of allocating it each round (`rows=8`: about `300 → 230 µs`, `rows=32`: about `2.0 → 1.6 ms`, same CPU microbenchmark).
 
@@ -78,6 +83,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   longer than about `6K` tokens could reuse a stride too small for the later chunk: the newest keys were not scored and
   top-k read into the next query's row. The stride and dense row count are now part of the key, with strides rounded up
   to a power of two so a `128K` prompt needs few lists. Found by reading the code; not yet reproduced on a GPU.
+- **Slots `8` to `31` had no recorded graphs** (`--max-concurrent` above `8`): decode and verify ran on the immediate
+  list and commits waited. All `32` slots now record and replay.
 - **`--tp N` with `--max-concurrent` above `1` recorded a new command list for every prefill chunk.** Steps are now
   cached per slot (up to `32` lists per rank, least recently used dropped first).
 - **DFlash-2 Adaptive-K cut drafting too short on `--tp 2`:** the verify-time table charged about `1.43 ms` per extra row where `2× B70` pays about `0.27 ms`, and the online update could not go below `0.55 ms`. On a logged acceptance state the policy chose `K=3` where the new cost table scores `K=7` about `17%` above `K=3` (modelled, in tokens per ms). The cost model is now one per drafter, shared by all requests, with separate `1×` and TP priors and a per-`M` online estimate that drops outliers and stays non-decreasing. Greedy output does not change. Live `2× B70` throughput is not yet re-measured.

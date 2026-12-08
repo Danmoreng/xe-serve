@@ -2676,7 +2676,8 @@ private:
             auto& live = slot_live_[j.slot_id];
             const int n_commit = 1 + accepted;
             engine_.select_slot(j.slot_id);
-            engine_.commit_verify(tokens.data() + draft.row, j.cur_pos, n_commit, /*defer=*/false, draft.row);
+            // Queue every slot's commit and wait once, at the drain before the next GPU step (or in finish_job).
+            engine_.commit_verify(tokens.data() + draft.row, j.cur_pos, n_commit, /*defer=*/true, draft.row);
             if (live.valid) live.tokens.insert(live.tokens.end(), tokens.data() + draft.row,
                                                tokens.data() + draft.row + n_commit);
             j.mtp_last_toks.clear();

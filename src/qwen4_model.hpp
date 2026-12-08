@@ -724,7 +724,8 @@ public:
     ze_command_list_handle_t pending_cl_   = nullptr;
     bool last_used_recorded_               = false;
     bool last_commit_recorded_             = false;
-    uint64_t commit_stage_seq_[8]          = {}; // per-slot newest deferred submission reading h_commit_pos_stage_ slice
+    static constexpr int kGraphSlots = 32;   // the init_slot_pool cap: every slot replays recorded graphs
+    uint64_t commit_stage_seq_[kGraphSlots] = {}; // per-slot newest deferred submission reading h_commit_pos_stage_ slice
     struct CachedGraph {
         ze_command_list_handle_t commands;
         uint64_t last_submission;
@@ -919,11 +920,11 @@ public:
     // Recorded Level-Zero graphs (6 depth buckets: <128, <2051 dense; <8K, <32K, <64K, >=64K sparse)
     // [slot][M][bucket][compute_topk]: greedy steps replay a graph without the top-64 pass.
     static constexpr int kMaxSingleVerifyM = 16;
-    ze_command_list_handle_t graph_m1_[8][6][2]{};
-    ze_command_list_handle_t graph_verify_[8][kMaxSingleVerifyM + 1][6][2]{};
-    ze_command_list_handle_t graph_commit_[8][32][kMaxSingleVerifyM + 1]{}; // slot, first verify row (0..31), committed rows (1..16)
-    ze_command_list_handle_t graph_mtp1_[8][6]{};
-    ze_command_list_handle_t graph_mtp0_[8][9][6] = {};
+    ze_command_list_handle_t graph_m1_[kGraphSlots][6][2]{};
+    ze_command_list_handle_t graph_verify_[kGraphSlots][kMaxSingleVerifyM + 1][6][2]{};
+    ze_command_list_handle_t graph_commit_[kGraphSlots][32][kMaxSingleVerifyM + 1]{}; // slot, first verify row (0..31), committed rows (1..16)
+    ze_command_list_handle_t graph_mtp1_[kGraphSlots][6]{};
+    ze_command_list_handle_t graph_mtp0_[kGraphSlots][9][6] = {};
     bool imm_dirty_ = false;
     bool fatal_dma_fault_ = false;
     void poison_for_teardown() noexcept {
@@ -1133,7 +1134,6 @@ public:
     void drain_deferred() { l0_.drain_deferred(); }
     void sync_replay_queue() { l0_.sync_queue(); }
     uint64_t graph_records() const { return l0_.records_; }
-    int commit_stage_slot() const { return (active_slot_ >= 0 && active_slot_ < 8) ? active_slot_ : 0; }
 
     // Native MTP step (M >= 1 for step 0 feeding accepted tokens, M=1 for chained draft steps 1..K-1)
     // Uses XeBit4 shadow lm_head for fast drafting (~0.99 ms/step) while target stays exact BF16!
@@ -1148,6 +1148,7 @@ public:
     // Full-vocab FP32 logits of ONE row of the most recent LM-head result (row < M), without copying
     // the other rows. Rows are vocab_local_-strided, exactly as topk_f32_stage1 indexes them.
     void read_logits_row(int row, float* dst);
+    void enqueue_logits_row(int row, float* dst); // the copy of read_logits_row, without the sync
 
     // DFlash-2 drafter context (TP rank 0): after the attention HC of layer L+1, copy the HC-mixed rows
     // d_mixed_ [M, H] into tap slot j of dflash_taps_ [n_taps][max_batch_][H] BF16 for target layer

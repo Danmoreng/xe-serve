@@ -821,12 +821,14 @@ public:
 
     // M independent positions (one history pointer and one position each). Output is
     // [M, num_heads * head_dim], bit-identical to M calls of gather_batch(hist, pos, 1, ...).
-    // M > 1 is a single worker-pool dispatch over every head row.
+    // Up to 8 rows resident in RAM decode on the calling thread, since waking the pool costs more than the rows.
+    // Otherwise M > 1 is a single worker-pool dispatch over every head row.
     void gather_multi_positions(const int32_t* const* tok_hists, const int* positions,
                                 int M, uint16_t* dst_bf16) const {
         if (M <= 0) return;
-        if (M == 1) {
-            gather_batch(tok_hists[0], positions[0], 1, dst_bf16);
+        if (M == 1 || (M <= 8 && active_residency == Qwen4NgramResidency::RAM)) {
+            const size_t row_w = (size_t)num_heads * head_dim;
+            for (int m = 0; m < M; ++m) gather_batch(tok_hists[m], positions[m], 1, dst_bf16 + (size_t)m * row_w);
             return;
         }
         const int nh = (int)num_heads;
