@@ -297,7 +297,8 @@ uint64_t mem_available_bytes() {
 Gemma4Engine::Gemma4Engine(L0Runtime& l0, const std::string& kernel_dir,
                            const std::string& model_dir, int max_seq, KvDtype kv_dtype,
                            const MoeCacheOptions& moe_cache, int prefill_chunk)
-    : l0_(l0), max_seq_(max_seq), kv_dtype_(kv_dtype), moe_opt_(moe_cache), requested_prefill_chunk_(prefill_chunk) {
+    : l0_(l0), max_seq_(max_seq), kv_dtype_(kv_dtype), moe_opt_(moe_cache) {
+    requested_prefill_chunk_ = prefill_chunk;
     auto t0 = std::chrono::steady_clock::now();
     load_kernels(kernel_dir);
     load_config_and_weights(model_dir);
