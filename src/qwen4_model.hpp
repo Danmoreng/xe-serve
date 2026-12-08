@@ -7,6 +7,7 @@
 
 #include "host_profile.hpp"
 #include "l0_runtime.hpp"
+#include "qwen4_idx_rows.hpp"
 #include "qwen4_mlp_geometry.hpp"
 #include "qwen4_moe_residency.hpp"
 #include "qwen4_moe_tiers.hpp"
@@ -839,7 +840,7 @@ public:
     void* d_mid_ml_ = nullptr;
     void* d_idx_qk_ = nullptr;      // [M, 640] BF16
     void* d_idx_q_ = nullptr;       // [M, 512] BF16
-    void* d_idx_scores_ = nullptr;  // [max_batch_, max_seq_/4] FP32 (capped cleanly)
+    void* d_idx_scores_ = nullptr;  // [rows, max_seq_/4] FP32, qwen4_idx_scores_floats(max_batch_, max_groups) floats
     void* d_idx_sel_ = nullptr;     // [max_batch_, 512] I32
     void* d_qsa_union_g_    = nullptr;
     void* d_qsa_union_mask_ = nullptr;

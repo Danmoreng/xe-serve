@@ -2235,9 +2235,10 @@ void Qwen4Engine::alloc_scratch_and_kv() {
 
     ph_qsa.add(&d_idx_qk_,   (size_t)M * idx_qk_dim * 2);
     ph_qsa.add(&d_idx_q_,    (size_t)M * idx_q_dim * 2);
-    // Indexer scores buffer: [M, max_seq_/4] FP32 (at M=1024, max_seq=32K -> 32 MiB; cap stride dynamically for huge seq)
+    // Indexer scores buffer: [rows, max_seq_/4] FP32. min(M, 128) rows always fit; for M > 128 the buffer grows to
+    // kIdxScoreL2Bytes so short-context prefill scores and selects many more rows per launch (qwen4_idx_q_tile).
     size_t max_groups = (size_t)((max_seq_ + cfg_.indexer_compress_ratio - 1) / cfg_.indexer_compress_ratio);
-    ph_qsa.add(&d_idx_scores_, (size_t)std::min(M, 128) * max_groups * sizeof(float));
+    ph_qsa.add(&d_idx_scores_, qwen4_idx_scores_floats(M, max_groups) * sizeof(float));
     ph_qsa.add(&d_idx_sel_,  (size_t)M * idx_sel_groups * sizeof(int));
     size_t n_qsa_tiles = (size_t)((M + 7) / 8);
     ph_qsa.add(&d_qsa_union_g_,    n_qsa_tiles * 8 * idx_sel_groups * sizeof(int));
@@ -3957,12 +3958,9 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
     } else {
         const int score_stride = chunk.score_stride > 0 ? chunk.score_stride : bucket_score_stride(bucket);
         const int q_end = sparse_q_off + sparse_m;
-        // Keep [q_tile, score_stride] FP32 inside B70's 24 MiB L2 (<= 12 MiB) so topk512 hits L2!
-        int q_tile = 128;
-        if (M > max_decode_batch_) {
-            if (score_stride > 49152) q_tile = 32;
-            else if (score_stride > 24576) q_tile = 64;
-        }
+        // Keep [q_tile, score_stride] FP32 inside B70's 24 MiB L2 (<= 12 MiB) so topk512 hits L2. At an 8K context a
+        // prefill launch covers 1536 rows (was 128): 12x fewer launches, each row computed exactly as before.
+        const int q_tile = qwen4_idx_q_tile(M, M > max_decode_batch_, score_stride);
         for (int q0 = sparse_q_off; q0 < q_end; q0 += q_tile) {
             int qm = std::min(q_tile, q_end - q0);
             void* iq_tile  = static_cast<uint16_t*>(d_idx_q_) + (size_t)q0 * cfg_.idx_q_dim();
