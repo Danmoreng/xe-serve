@@ -8,6 +8,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- Native single-position MTP for Gemma 4 E4B with the official BF16 Assistant (`--mtp-model`, `--mtp-k`).
+- Text inference for Gemma 4 E4B XeBit4, including per-layer embeddings, shared KV across layers, and the native thinking prompt.
+- Optional Rust CPU and OpenCL GPU implementations of the Gemma-4 XeBit4 Group-16 RTN solver (`--rtn-lib`, `--rtn-opencl-device`).
+
 ### Fixed
 - Tier-2 prefix cache no longer suppresses every long snapshot after one oversized capture is
   refused. `put()` recorded the refused prefix length as a permanent floor via `record_rejected()`

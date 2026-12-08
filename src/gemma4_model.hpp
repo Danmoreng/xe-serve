@@ -55,6 +55,9 @@ struct Gemma4LayerWeights {
 
     PackedLinear qkv_proj;                    // fused Q+K+V (sliding) or Q+K (full k_eq_v)
     PackedLinear o_proj;
+    void* ple_gate = nullptr;                 // [P, H] bf16
+    void* ple_projection = nullptr;           // [H, P] bf16
+    void* ple_norm = nullptr;                 // [H] bf16
     PackedLinear mlp_gate_up;                 // fused gate+up
     PackedLinear mlp_down;
 
@@ -112,6 +115,9 @@ public:
     ze_kernel_handle_t k_moe_reduce_ = nullptr;
     ze_kernel_handle_t k_post_ffn_ = nullptr;
     ze_kernel_handle_t k_dense_post_ffn_ = nullptr;
+    ze_kernel_handle_t k_ple_project_ = nullptr;
+    ze_kernel_handle_t k_ple_inputs_ = nullptr;
+    ze_kernel_handle_t k_ple_gate_ = nullptr;
     ze_kernel_handle_t k_lm_head_ = nullptr;
     ze_kernel_handle_t k_lm_head_xmx_ = nullptr;
     ze_kernel_handle_t k_argmax_s1_ = nullptr;
@@ -147,12 +153,18 @@ public:
     ze_kernel_handle_t k_moe_dpas_bf16_ = nullptr;
 
     // Global weights
+    void* ple_embeddings_[2] = {}; // token table split at vocab_size / 2
+    void* ple_model_projection_ = nullptr;
+    void* ple_projection_norm_ = nullptr;
     void* embed_tokens_ = nullptr; // [V, H] bf16 (also tied lm_head!)
     void* final_norm_ = nullptr;   // [H] bf16
     std::unordered_map<int, void*> signs_by_k_; // K -> int8[K] on device
     std::vector<Gemma4LayerWeights> layers_;
 
     // Reusable scratch buffers (zero runtime allocations!)
+    void* d_ple_projected_ = nullptr;  // bf16[max_batch, layers, P]
+    void* d_ple_inputs_ = nullptr;     // bf16[max_batch, layers, P]
+    void* d_ple_gate_ = nullptr;       // bf16[max_batch, P]
     void* d_tok_ids_ = nullptr;      // int[max_batch]
     void* d_positions_ = nullptr;    // int[max_batch]
     void* d_hidden_ = nullptr;       // bf16[max_batch, H]

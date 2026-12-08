@@ -1,0 +1,16 @@
+[package]
+name = "gemma4-rtn"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+path = "quantize_gemma4_rtn.rs"
+crate-type = ["cdylib"]
+
+[features]
+default = ["opencl"]
+opencl = ["dep:opencl3"]
+
+[dependencies]
+opencl3 = { version = "0.12", optional = true }

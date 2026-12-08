@@ -66,17 +66,18 @@ void gemma_value(const JsonVal& value, const Control& control, const Data& data,
 
 template <class Messages, class Options, class Control, class Data>
 void render_gemma_chat(const Messages& messages, const Options& opt, const GemmaToolTags& tags,
-                       bool thinking, const Control& sp, const Data& dt) {
+                       bool thinking, const Control& sp, const Data& dt, bool native_thinking = false) {
     sp("<bos>");
     const bool with_tools = !opt.tools_json.empty();
     const bool wants_tool = opt.tool_choice_mode == "required" || opt.tool_choice_mode == "function";
     size_t first = 0;
-    if (with_tools || thinking) {
+    const bool has_system = !messages.empty() && (messages.front().role == "system" || messages.front().role == "developer");
+    if (with_tools || thinking || (native_thinking && has_system)) {
         sp("<|turn>system\n");
         if (thinking) sp("<|think|>\n");
         while (first < messages.size() && (messages[first].role == "system" || messages[first].role == "developer")) {
             dt(messages[first++].content);
-            sp("\n");
+            if (!native_thinking) sp("\n");
         }
         for (const auto& entry : opt.tools_json) {
             const auto spec = JsonParser::parse(entry);
@@ -156,7 +157,9 @@ void render_gemma_chat(const Messages& messages, const Options& opt, const Gemma
     if (opt.add_generation_prompt) {
         if (!model_open) {
             sp("<|turn>model\n");
-            sp(thinking ? "<|channel>thought\n" : "<|channel>thought\n<channel|>");
+            if (!native_thinking) sp(thinking ? "<|channel>thought\n" : "<|channel>thought\n<channel|>");
+        } else if (native_thinking && thinking && pending.empty()) {
+            sp("<|channel>thought\n");
         }
         if (!thinking && wants_tool) {
             sp(std::string(tags.call_open) + "call:");
