@@ -20,6 +20,7 @@ using xe2::i8tiers::I8TierTable;
 using xe2::i8tiers::Meta;
 using xe2::i8tiers::TensorInfo;
 using xe2::Q4PrefixCache;
+using xe2::Q4CaptureRefusalStats;
 
 // Fixed host RAM for cache budgets, so the cache tests do not depend on this machine's MemAvailable.
 static constexpr size_t kHostRam = 64ULL << 30;
@@ -893,23 +894,35 @@ static void test_split_compat() {
 }
 
 // ---------------------------------------------------------------------------
-// 11. Budget: oversized snapshots are refused once and never captured again at that length
+// 11. Budget: an oversized snapshot is refused for that key, and the refusal does not
+//     poison other lengths. Snapshot bytes are not monotonic in the prefix length: the
+//     drafter's kv_ring_bytes clamps at ring_cap_, so a capture refused at N says nothing
+//     about N+k. Callers make their own exact estimate before capturing.
 // ---------------------------------------------------------------------------
 static void test_budget() {
     Q4PrefixCache tiny(true, 1, kHostRam);  // 1 MiB
     CHECK(tiny.enabled() && tiny.max_bytes() == ((size_t)1 << 20));
-    CHECK(tiny.len_possible(300000, false, false));
     std::vector<int32_t> big(300000, 7);
     CHECK(!tiny.put(fake_entry(big, 300000, false, false, 0)));
     CHECK(!tiny.contains(big, 300000, false, false));
-    CHECK(!tiny.len_possible(300000, false, false));
-    CHECK(!tiny.len_possible(400000, false, false));
-    CHECK(tiny.len_possible(299999, false, false));
-    CHECK(tiny.len_possible(300000, true, false));    // hints are per (has_mtp, has_dflash)
-    CHECK(tiny.len_possible(300000, false, true));
     CHECK(!tiny.put(fake_entry(big, 300000, true, false, 0)));
-    CHECK(!tiny.len_possible(300000, true, false));
-    // A snapshot that fits is stored, and an identical key replaces it.
+    // A later, longer capture is still attempted rather than pre-filtered out by the refusal above.
+    std::vector<int32_t> bigger(400000, 7);
+    CHECK(!tiny.put(fake_entry(bigger, 400000, false, false, 0)));
+    // Refusals are counted and the largest one recorded, so an operator can see whether the budget
+    // is binding. This is the only signal that a snapshot was declined: lookup misses report
+    // token_mismatch / mode_mismatch / empty, never a budget reason.
+    const Q4CaptureRefusalStats refused = tiny.capture_refusal_stats();
+    CHECK(refused.count == 3);
+    CHECK(refused.max_bytes > tiny.max_bytes());
+    CHECK(refused.max_tokens >= 300000);
+    // A cache that never refused reports zero, and the metrics layer omits the series entirely.
+    Q4PrefixCache never(true, 64, kHostRam);
+    std::vector<int32_t> small(20000, 7);
+    CHECK(never.put(fake_entry(small, 20000, false, false, 0)));
+    const Q4CaptureRefusalStats clean = never.capture_refusal_stats();
+    CHECK(clean.count == 0 && clean.max_bytes == 0 && clean.max_tokens == 0);
+    // Refusal is per-entry, so a cache that can hold a smaller key still stores it.
     Q4PrefixCache roomy(true, 4, kHostRam);
     std::vector<int32_t> p(20000, 7);
     CHECK(roomy.put(fake_entry(p, 20000, false, false, 0)));
@@ -1439,7 +1452,7 @@ int main() {
     SECTION("chunking invariant: every boundary and checkpoint is a 64-row GDN boundary", test_chunk_invariant);
     SECTION("prefix cache: branching chat turns hit the system snapshot and restore it byte-exact", test_cache_branching);
     SECTION("split compatibility across different system boundaries", test_split_compat);
-    SECTION("budget: oversized snapshots refused once, never captured again at that length", test_budget);
+    SECTION("budget: oversized snapshots refused per key, without poisoning other lengths", test_budget);
     SECTION("budget selection: auto 4096 MiB cap, explicit up to 25% MemAvailable, overflow-safe", test_budget_selection);
     SECTION("vision prefix cache keys: image identity, substitutions, and span boundaries", test_multimodal_cache);
     SECTION("vision prefix engagement: probe shapes miss, image-safe tail hits, distinct images miss", test_vision_cache_engagement);

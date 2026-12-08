@@ -3,6 +3,7 @@
 #include "drafter.hpp"
 #include "eos_ids.hpp"
 #include "gemma4_dflash.hpp"
+#include "gemma4_mtp.hpp"
 #include "gemma4_model.hpp"
 #include "http_server.hpp"
 #include "thinking_budget.hpp"
@@ -151,12 +152,9 @@ static uint64_t qwen4_paged_kv_slot_bytes(const std::string& model_dir, int max_
     constexpr uint64_t kChunk = 2ULL << 20;
     auto mapped = [](uint64_t b) { return (b + kChunk - 1) / kChunk * kChunk; };
     const uint64_t seq = (uint64_t)max_seq;
-    const uint64_t kv_bytes = (kv_quant == xe2::Q4KvQuant::Int4) ? (seq * kv_heads * (head_dim / 2))
-                            : (kv_quant == xe2::Q4KvQuant::Int8) ? (seq * kv_heads * head_dim)
-                            : (seq * kv_heads * head_dim * 2);
-    const uint64_t sc_bytes = (kv_quant == xe2::Q4KvQuant::Int4) ? (seq * kv_heads * (head_dim / 32) * sizeof(uint16_t))
-                            : (kv_quant == xe2::Q4KvQuant::Int8) ? (seq * kv_heads * sizeof(float))
-                            : 0ULL;
+    const auto kv_r = xe2::q4_kv_row(kv_quant, (int)head_dim);
+    const uint64_t kv_bytes = seq * kv_heads * kv_r.data;
+    const uint64_t sc_bytes = seq * kv_heads * kv_r.scale;
     const uint64_t per_layer = 2 * mapped(kv_bytes) +
                                (sc_bytes ? 2 * mapped(sc_bytes) : 0ULL) +
                                mapped((seq + idx_cr - 1) / idx_cr * idx_dim * 2);
@@ -255,6 +253,10 @@ struct SimpleLivePrefixState {
     std::vector<int> tokens;
     bool has_dflash = false;
     bool has_mtp = false;
+    // Exclusive end of the furthest KV write, including rejected proposals and pre-rewind writes.
+    int kv_written = 0;
+
+    void note_kv_write(int end) { kv_written = std::max(kv_written, end); }
 
     int match_strict(const std::vector<int>& prompt, bool need_dflash, int& miss_pos, std::string& miss_reason,
                      bool need_mtp = false) const {
@@ -305,7 +307,8 @@ struct SimpleLivePrefixState {
         const int lim = std::min(n_live, std::max(0, (int)prompt.size() - 1));
         int common = 0;
         while (common < lim && tokens[(size_t)common] == prompt[(size_t)common]) ++common;
-        if (common > 0 && (n_live <= ring_cap_min || (n_live - common) <= max_rewind)) {
+        const int written = std::max(n_live, kv_written);
+        if (common > 0 && (written <= ring_cap_min || (written - common) <= max_rewind)) {
             miss_pos = -1;
             miss_reason.clear();
             return common;
@@ -319,6 +322,7 @@ struct SimpleLivePrefixState {
         tokens.clear();
         has_dflash = false;
         has_mtp = false;
+        kv_written = 0;
     }
 };
 
@@ -376,9 +380,12 @@ static int run_gemma4_session(xe2::Gemma4Engine& engine,
         engine.forward_batch(&prompt[pos], positions_buf.data(), chunk,
                              is_last ? prefill_out_toks.data() : nullptr,
                              is_last,
-                             need_logits ? logits_host.data() : nullptr,
-                             false);
-        if (live) live->tokens.insert(live->tokens.end(), prompt.begin() + pos, prompt.begin() + pos + chunk);
+                              need_logits ? logits_host.data() : nullptr,
+                              false);
+        if (live) {
+            live->note_kv_write(pos + chunk);
+            live->tokens.insert(live->tokens.end(), prompt.begin() + pos, prompt.begin() + pos + chunk);
+        }
         if (is_last) {
             first_tok = do_sample ? xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids)
                                   : prefill_out_toks[chunk - 1];
@@ -494,6 +501,7 @@ static int run_gemma4_session(xe2::Gemma4Engine& engine,
                 emit_token_if_cb(io, bonus, hit_eos, is_eos(bonus), stop_on_eos);
             }
             if (live) {
+                live->note_kv_write(pos + 1 + k);
                 live->tokens.push_back(cur_tok);
                 for (int i = 0; i < n_acc; ++i) live->tokens.push_back(tree.tokens[1 + i]);
             }
@@ -504,7 +512,10 @@ static int run_gemma4_session(xe2::Gemma4Engine& engine,
             bool gpu_tk = sp.uses_gpu_topk() && !io.structured;
             engine.forward_batch(&cur_tok, &pos, 1, &next_tok, true,
                                  (do_sample && !gpu_tk) ? logits_host.data() : nullptr, false);
-            if (live) live->tokens.push_back(cur_tok);
+            if (live) {
+                live->note_kv_write(pos + 1);
+                live->tokens.push_back(cur_tok);
+            }
             if (gpu_tk) {
                 float tk_v[64];
                 int   tk_i[64];
@@ -551,33 +562,34 @@ static int run_gemma4_session(xe2::Gemma4Engine& engine,
     return 0;
 }
 
-// DFlash block drafting for dense Gemma-4 (z-lab/gemma4-12B-it-DFlash). Each step drafts K tokens after the
-// anchor, verifies [anchor, drafts] in one target forward (M = K + 1), and ingests the target taps of the anchor and
-// the accepted drafts into the drafter context. The verify forward runs m_invariant (M=1 decode kernels per row) and
+// Block verification for Gemma-4 DFlash and E4B MTP. Each step drafts K tokens after the anchor and verifies
+// [anchor, drafts] in one target forward (M = K + 1). The verify forward runs m_invariant (M=1 kernels per row) and
 // never straddles a split-KV bucket, so each verify row equals serial decode bit for bit.
 //   greedy                 : accept the longest prefix equal to the target argmax, then the target argmax (bonus).
-//   sampled, top_k 1..64   : drafts sampled from the draft top-k law, Leviathan/Chen rejection against the target top-k law.
+//   DFlash sampled top-k  : exact rejection over the draft and target top-k laws.
 //   sampled, other filters : greedy drafts (point-mass q), exact target sample per position (accept iff equal).
 // Structured output and logprob requests run the serial session.
-static int run_gemma4_dflash_session(xe2::Gemma4Engine& engine,
-                                     xe2::Gemma4DFlashDrafter& df,
+template<class Drafter>
+static int run_gemma4_spec_session(xe2::Gemma4Engine& engine,
+                                     Drafter& drafter,
                                      const std::vector<int>& prompt,
                                      int prefill_chunk,
                                      int max_tokens,
-                                     int dflash_k,
+                                     int draft_k,
                                      bool stop_on_eos,
                                      const std::set<int>& eos_ids,
                                      const xe2::SamplingParams& sp,
                                      const SessionIO& io = {},
                                      SimpleLivePrefixState* live = nullptr) {
     auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
+    constexpr bool dflash = std::is_same_v<Drafter, xe2::Gemma4DFlashDrafter>;
     const int vocab_size = engine.cfg_.vocab_size;
     const bool do_sample = sp.needs_cpu_selection();
-    const bool q_topk = sp.uses_gpu_topk();      // sampled drafts + rejection over the top-k laws
+    const bool q_topk = sp.uses_gpu_topk();
     const int q_top_k = q_topk ? sp.top_k : 0;
     xe2::Sampler sampler(sp, prompt);
     std::vector<float> logits_host;
-    if (do_sample && !q_topk) logits_host.resize((size_t)(dflash_k + 1) * vocab_size);
+    if (do_sample && !q_topk) logits_host.resize((size_t)(draft_k + 1) * vocab_size);
     else if (do_sample) logits_host.resize((size_t)vocab_size);
 
     auto t_pre0 = std::chrono::steady_clock::now();
@@ -587,16 +599,19 @@ static int run_gemma4_dflash_session(xe2::Gemma4Engine& engine,
     if (live) {
         const int eng_ring = xe2::gemma4_sliding_ring_cap(engine.cfg_.sliding_window, engine.max_batch_);
         const int eng_slack = std::max(0, eng_ring - engine.cfg_.sliding_window);
-        const int df_ring = std::min(engine.max_seq_, df.cfg().sliding_window + 256);
-        const int df_slack = std::max(0, df_ring - df.cfg().sliding_window);
-        cached_tokens = live->match_rewind(prompt, /*need_dflash=*/true,
-                                           std::min(eng_slack, df_slack), std::min(eng_ring, df_ring),
-                                           miss_pos, miss_reason);
+        int ring = eng_ring;
+        int slack = eng_slack;
+        if constexpr (dflash) {
+            const int df_ring = std::min(engine.max_seq_, drafter.cfg().sliding_window + 256);
+            ring = std::min(ring, df_ring);
+            slack = std::min(slack, std::max(0, df_ring - drafter.cfg().sliding_window));
+        }
+        cached_tokens = live->match_rewind(prompt, dflash, slack, ring, miss_pos, miss_reason);
         if (cached_tokens > 0) {
             live->tokens.resize((size_t)cached_tokens);
         } else {
             live->clear();
-            live->has_dflash = true;
+            live->has_dflash = dflash;
         }
     }
     int pos = cached_tokens;
@@ -615,8 +630,12 @@ static int run_gemma4_dflash_session(xe2::Gemma4Engine& engine,
         engine.forward_batch(&prompt[pos], positions_buf.data(), chunk,
                              is_last ? prefill_out_toks.data() : nullptr, is_last,
                              (is_last && do_sample) ? logits_host.data() : nullptr, false);
-        df.ingest_context(pos, chunk, 0);
-        if (live) live->tokens.insert(live->tokens.end(), prompt.begin() + pos, prompt.begin() + pos + chunk);
+        if constexpr (dflash) drafter.ingest_context(pos, chunk, 0);
+        else if (is_last) drafter.set_target_hidden_row(chunk > engine.max_decode_batch_ ? 0 : chunk - 1);
+        if (live) {
+            live->note_kv_write(pos + chunk);
+            live->tokens.insert(live->tokens.end(), prompt.begin() + pos, prompt.begin() + pos + chunk);
+        }
         if (is_last) {
             first_tok = do_sample ? xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, nullptr, eos_ids)
                                   : prefill_out_toks[chunk - 1];
@@ -628,7 +647,7 @@ static int run_gemma4_dflash_session(xe2::Gemma4Engine& engine,
         std::printf("[sampling] temp=%.2f top_p=%.2f top_k=%d seed=%llu (%s)\n",
                     sp.temperature, sp.top_p, sp.top_k, (unsigned long long)sp.seed,
                     !do_sample ? "greedy: exact argmax verify"
-                               : (q_topk ? "sampled: rejection over top-k laws" : "sampled: greedy drafts, exact target sample"));
+                                : (dflash && q_topk ? "sampled: rejection over top-k laws" : "sampled: greedy drafts, exact target sample"));
         std::printf("[prefill] %d tokens in %.2f ms (%.1f tok/s), first_tok=%d\n",
                     n_prompt, prefill_ms, n_prompt * 1000.0 / prefill_ms, first_tok);
     }
@@ -652,7 +671,7 @@ static int run_gemma4_dflash_session(xe2::Gemma4Engine& engine,
     };
 
     const auto t_dec0 = now();
-    const int k_max = std::min(dflash_k, df.max_draft());
+    const int k_max = std::min(draft_k, drafter.max_draft());
     while (!hit_eos && (int)gen.size() < max_tokens && pos < engine.max_seq_) {
         const int remaining = max_tokens - (int)gen.size();
         int k = std::min(k_max, remaining - 1);
@@ -675,7 +694,8 @@ static int run_gemma4_dflash_session(xe2::Gemma4Engine& engine,
             verify_ms += ms_since(tv);
         } else {
             auto td = now();
-            df.propose(cur_tok, pos, k, drafts.data(), &sp, &sampler, q_top_k, &q_ids, &q_probs);
+            if constexpr (dflash) drafter.propose(cur_tok, pos, k, drafts.data(), &sp, &sampler, q_top_k, &q_ids, &q_probs);
+            else drafter.propose(cur_tok, pos, k, drafts.data());
             draft_ms += ms_since(td);
             auto tv = now();
             v_toks[0] = cur_tok;
@@ -689,7 +709,7 @@ static int run_gemma4_dflash_session(xe2::Gemma4Engine& engine,
             static const bool g4df_batch_verify = (std::getenv("XE_G4DF_BATCH_VERIFY") != nullptr &&
                                                    std::string(std::getenv("XE_G4DF_BATCH_VERIFY")) == "1");
             engine.forward_batch(v_toks.data(), v_pos.data(), 1 + k, next_toks.data(), true, nullptr, false,
-                                 /*m_invariant=*/!g4df_batch_verify);
+                                 /*m_invariant=*/!dflash || !g4df_batch_verify);
             bool rejected = false;
             if (!do_sample) {
                 while (n_acc < k && next_toks[n_acc] == drafts[n_acc]) ++n_acc;
@@ -698,9 +718,17 @@ static int run_gemma4_dflash_session(xe2::Gemma4Engine& engine,
                 engine.read_topk_logits(1 + k, q_top_k, tk_v, tk_i);
                 for (int i = 0; i < k && !rejected; ++i) {
                     int repl = 0;
-                    if (sampler.verify_draft_token_dist_topk(tk_v + (size_t)i * q_top_k, tk_i + (size_t)i * q_top_k, q_top_k,
-                                                             drafts[i], q_ids[i].data(), q_probs[i].data(),
-                                                             (int)q_ids[i].size(), sp, repl)) {
+                    const float* values = tk_v + (size_t)i * q_top_k;
+                    const int* ids = tk_i + (size_t)i * q_top_k;
+                    bool accepted;
+                    if constexpr (dflash) {
+                        accepted = sampler.verify_draft_token_dist_topk(values, ids, q_top_k, drafts[i],
+                                                                       q_ids[i].data(), q_probs[i].data(),
+                                                                       (int)q_ids[i].size(), sp, repl);
+                    } else {
+                        accepted = sampler.verify_draft_token_topk(values, ids, q_top_k, drafts[i], sp, repl);
+                    }
+                    if (accepted) {
                         ++n_acc;
                     } else {
                         bonus = repl;
@@ -723,14 +751,23 @@ static int run_gemma4_dflash_session(xe2::Gemma4Engine& engine,
             }
             verify_ms += ms_since(tv);
             total_drafted += k;
+            if constexpr (!dflash) {
+                if (stop_on_eos) {
+                    const auto end = drafts.begin() + n_acc;
+                    const auto eos = std::find_if(drafts.begin(), end, is_eos);
+                    if (eos != end) n_acc = (int)(eos - drafts.begin()) + 1;
+                }
+            }
             total_accepted += n_acc;
         }
         steps += 1;
         // Commit: anchor (already emitted) + accepted drafts, then the bonus token becomes the next anchor.
         auto ti = now();
-        df.ingest_context(pos, 1 + n_acc, 0);
+        if constexpr (dflash) drafter.ingest_context(pos, 1 + n_acc, 0);
+        else drafter.set_target_hidden_row(n_acc);
         ingest_ms += ms_since(ti);
         if (live) {
+            live->note_kv_write(pos + 1 + std::max(k, 0));
             live->tokens.push_back(cur_tok);
             for (int i = 0; i < n_acc; ++i) live->tokens.push_back(drafts[i]);
         }
@@ -756,8 +793,8 @@ static int run_gemma4_dflash_session(xe2::Gemma4Engine& engine,
     }
     if (!io.quiet) {
         std::printf("\n[decode] %d tokens (%d steps) in %.2f ms -> %.2f tok/s", gen_after_first, steps, dec_ms, tok_s);
-        std::printf(" [dflash-g4-K%d: drafted=%d accepted=%d accept_rate=%.1f%% tau=%.2f tok/step | draft=%.2fms verify=%.2fms ingest=%.2fms per step]\n",
-                    k_max, total_drafted, total_accepted, total_drafted ? 100.0 * total_accepted / total_drafted : 0.0,
+        std::printf(" [%s-g4-K%d: drafted=%d accepted=%d accept_rate=%.1f%% tau=%.2f tok/step | draft=%.2fms verify=%.2fms ingest=%.2fms per step]\n",
+                    dflash ? "dflash" : "mtp", k_max, total_drafted, total_accepted, total_drafted ? 100.0 * total_accepted / total_drafted : 0.0,
                     (double)gen_after_first / std::max(1, steps),
                     draft_ms / std::max(1, steps), verify_ms / std::max(1, steps), ingest_ms / std::max(1, steps));
         if (io.print_tokens) {
@@ -2231,7 +2268,7 @@ static void put_qwen4_midprompt_snapshot(xe2::Q4PrefixCache& cache, EngineT& eng
                                          std::span<const xe2::Qwen4ImageKey> images) {
     const int take = plan.checkpoint_len(len, chunk_cap);
     if (take <= 0 || !xe2::q4_image_prefix_boundary(images, take, with_mtp) ||
-        !cache.len_possible(take, with_mtp, false) || engine.prefix_snapshot_bytes(take, with_mtp) > cache.max_bytes())
+        engine.prefix_snapshot_bytes(take, with_mtp) > cache.max_bytes())
         return;
     try {
         std::vector<int32_t> prefix(prompt.begin(), prompt.begin() + take);
@@ -2587,7 +2624,6 @@ private:
     void save_dflash_snapshot(Job& job, int len) {
         auto& df = *job.dflash;
         if (len <= 0 || !xe2::q4_image_prefix_boundary(job.vision.keys, len, false) ||
-            !prefix_cache_->len_possible(len, false, true) ||
             engine_.prefix_snapshot_bytes(len, false) + df.kv_snapshot_bytes(len) > prefix_cache_->max_bytes()) return;
         try {
             auto entry = engine_.capture_prefix_prefix(job.req.prompt_ids, len, false);
@@ -3210,7 +3246,6 @@ private:
                         job->req.system_prefix_tokens,
                         [this, &job, pc_on](int len) {
                             if (!pc_on || len <= 0) return false;
-                            if (!prefix_cache_->len_possible(len, job->mtp_ready, job->dflash != nullptr)) return false;
                             const size_t draft_bytes = job->dflash ? job->dflash->kv_snapshot_bytes(len) : 0;
                             return engine_.prefix_snapshot_bytes(len, job->mtp_ready) + draft_bytes <= prefix_cache_->max_bytes();
                         });
@@ -3277,7 +3312,6 @@ private:
                     ch = xe2::q4_vision_chunk_tokens(
                         j->prefill_pos, ch, eff_chunk, j->vision.keys, j->mtp_ready, j->tier2,
                         [&](int len) {
-                            if (!prefix_cache_->len_possible(len, j->mtp_ready, j->dflash != nullptr)) return false;
                             const size_t draft_bytes = j->dflash ? j->dflash->kv_snapshot_bytes(len) : 0;
                             return engine_.prefix_snapshot_bytes(len, j->mtp_ready) + draft_bytes <= prefix_cache_->max_bytes();
                         });
@@ -3720,7 +3754,6 @@ static int run_qwen4_session(EngineT& engine,
     auto snapshot_fits = [&](int len) {
         if (!pc_on || len <= 0) return false;
         if (!xe2::q4_image_prefix_boundary(image_keys, len, use_mtp_early)) return false;
-        if (!prefix_cache->len_possible(len, use_mtp_early, false)) return false;
         return engine.prefix_snapshot_bytes(len, use_mtp_early) <= prefix_cache->max_bytes();
     };
     xe2::Tier2CheckpointPlan plan = xe2::Tier2CheckpointPlan::make(
@@ -4286,7 +4319,6 @@ static int run_qwen4_dflash2_session(EngineT& engine,
     // whose capture cannot fit the budget runs unperturbed instead of regrouping its GDN rows.
     auto snapshot_fits = [&](int len) {
         if (!pc_on || len <= 0) return false;
-        if (!prefix_cache->len_possible(len, false, true)) return false;
         return engine.prefix_snapshot_bytes(len, false) + df.kv_snapshot_bytes(len) <= prefix_cache->max_bytes();
     };
     xe2::Tier2CheckpointPlan plan = xe2::Tier2CheckpointPlan::make(
@@ -4362,7 +4394,6 @@ static int run_qwen4_dflash2_session(EngineT& engine,
             if (take > 0 &&
                 df_ingest.ring_complete(take, df.cfg().sliding_window) &&
                 xe2::q4_image_prefix_boundary(image_keys, take, false) &&
-                prefix_cache->len_possible(take, false, true) &&
                 engine.prefix_snapshot_bytes(take, false) + df.kv_snapshot_bytes(take) <= prefix_cache->max_bytes()) {
                 try {
                     auto entry = engine.capture_prefix_prefix(prompt, take, false);
@@ -4878,12 +4909,13 @@ static void print_usage() {
         "                                             T=3 ~half tok/s & +16.5 KiB VRAM/tok; install: xe-serve addon install loop)\n"
         "           [--vision <file_or_dir> | --no-vision] [--image <path>] (Native Qwen4 Vision)\n"
         "           [--kernels <dir>] [--device 0] [--pp N|auto [--pp-split a[,b..]] [--devices csv|all]] [--max-seq 32768] [--kv-dtype bf16|bf16-shared|int8-shared]\n"
-        "           [--kv-quant bf16|int8|int4] (full-attention KV cache, default bf16. Qwen4 MoE: all three, auto int8 with\n"
-        "                                       --moe-cache-slots at --max-seq >= 32768. Qwen3.5/3.8 hybrid: bf16|int8.\n"
-        "                                       int8 ~1/2 and int4 ~1/3.4 of bf16 KV bytes/tok)\n"
+        "           [--kv-quant bf16|int8|int4|manifold_2b|manifold_3b|manifold_4b|manifold_5b] (full-attention KV cache, default bf16.\n"
+        "                                       Qwen4 MoE: all modes, auto int8 with --moe-cache-slots at --max-seq >= 32768;\n"
+        "                                       int8 ~2.0x, manifold_5b ~3.1x, int4 ~3.6x, manifold_4b ~3.9x, manifold_3b ~5.1x, manifold_2b ~7.5x.\n"
+        "                                       Qwen3.5/3.8 hybrid: bf16|int8)\n"
         "           [--dflash2 <drafter_dir> [--dflash2-lmhead <c_int4.safetensors>] [--draft-k 1..15]] (also capped by the drafter's block_size - 1)\n"
         "           [--dflash [drafter_dir] [--dflash-k 1..15] [--dflash-vocab-map <ids.i32|auto>]] (alias --dflash-model; Qwen4 MoE up to 15, Qwen3.5/3.8 hybrid & dense Gemma-4 1..7)\n"
-        "           [--dspark 1..7] [--suffix-draft 1..15] [--prefill-chunk N (Qwen4 MoE up to 8192; Qwen3.5 hybrid up to 4096, default auto)] [--int8-lm-head] [--bf16-hc] [--bf16-head] [--mtp-k 0..7] [--mtp-weights <file_or_dir>] [--no-mtp] [--vram-cap <GiB>] [--vram-reserve-mb N] [--moe-cache-slots <N|auto|off>] [--moe-cache-policy global|per-layer|rrip] [--moe-host-gb <GiB|auto>] [--prefix-cache-mb N] [--no-prefix-cache] [--no-update-check]\n           [--reasoning-effort off|low|high|xhigh] [--thinking-token-budget <N>] [--no-think]\n"
+        "           [--dspark 1..7] [--suffix-draft 1..15] [--prefill-chunk N (Qwen4 MoE up to 8192; Qwen3.5 hybrid up to 4096, default auto)] [--int8-lm-head] [--bf16-hc] [--bf16-head] [--mtp-k 0..7] [--mtp-model <dir>] [--mtp-weights <file_or_dir>] [--no-mtp] [--vram-cap <GiB>] [--vram-reserve-mb N] [--moe-cache-slots <N|auto|off>] [--moe-cache-policy global|per-layer|rrip] [--moe-host-gb <GiB|auto>] [--prefix-cache-mb N] [--no-prefix-cache] [--no-update-check]\n           [--reasoning-effort off|low|high|xhigh] [--thinking-token-budget <N>] [--no-think]\n"
         "           [--chat <text> [--system <text>] | --prompt <text> | --prompt-ids <csv> | --prompt-file <path>]\n"
         "           [--max-tokens 128] [--greedy | --temp T --top-p P --top-k K --seed S]\n"
         "           [--min-p P] [--presence-penalty P] [--frequency-penalty P] [--repetition-penalty P]\n"
@@ -4927,6 +4959,7 @@ static void print_usage() {
         "    or DFlash block drafting on dense Gemma-4 --dflash <z-lab/gemma4-12B-it-DFlash dir> --dflash-k 1..7\n"
         "  - Qwen4-35B-A3B MoE (XeBit4, XeBit3.6m, XeBit3) + host N-gram (--ngram-table) + built-in --mtp-k 0..7\n"
         "    or DFlash-2 block drafting --dflash <RadixArk/Qwen4-35B-A3B-Dflash2 dir> --dflash-k 1..7 (TP=1 and TP=2)\n"
+        "  - Gemma-4-E4B-it (XeBit4) + optional --mtp-model <E4B Assistant directory> --mtp-k 1..7\n"
         "  - Nanbeige4.3-33B / Llama dense (XeBit4) + optional --suffix-draft 1..7\n");
 }
 
@@ -4978,6 +5011,7 @@ static int run_main(int argc, char** original_argv) {
     bool set_dflash_k = false;
     std::string ngram_table_path;
     int mtp_k = 0;
+    std::string mtp_model_dir;
     std::string served_model_name;
     std::string host = "127.0.0.1";
     std::string cors_origin;
@@ -5132,6 +5166,7 @@ static int run_main(int argc, char** original_argv) {
         else if (a == "--ngram-residency") setenv("XE_NGRAM_RESIDENCY", next_val(a, i).c_str(), 1);
         else if (a == "--ngram-cache-mb") setenv("XE_NGRAM_CACHE_MB", next_val(a, i).c_str(), 1);
         else if (a == "--mtp-k") mtp_k = parse_int(a, next_val(a, i));
+        else if (a == "--mtp-model") mtp_model_dir = next_val(a, i);
         else if (a == "--mtp-weights") {
             std::string mp = next_val(a, i);
             setenv("XE_MTP_WEIGHTS", mp.c_str(), 1);
@@ -5389,12 +5424,16 @@ static int run_main(int argc, char** original_argv) {
     xe2::Q4KvQuant kv_quant = xe2::Q4KvQuant::Bf16;
     if (kv_quant_str == "int8") kv_quant = xe2::Q4KvQuant::Int8;
     else if (kv_quant_str == "int4") kv_quant = xe2::Q4KvQuant::Int4;
-    else if (kv_quant_str != "bf16") throw std::runtime_error("--kv-quant must be bf16, int8 or int4 (got " + kv_quant_str + ")");
-    if (qwen3_hybrid_type && kv_quant == xe2::Q4KvQuant::Int4) {
-        throw std::runtime_error("--kv-quant int4 is not supported on Qwen3.5/3.8 hybrid models (use int8 or bf16)");
+    else if (kv_quant_str == "manifold_2b") kv_quant = xe2::Q4KvQuant::Manifold2b;
+    else if (kv_quant_str == "manifold_3b") kv_quant = xe2::Q4KvQuant::Manifold3b;
+    else if (kv_quant_str == "manifold_4b") kv_quant = xe2::Q4KvQuant::Manifold4b;
+    else if (kv_quant_str == "manifold_5b") kv_quant = xe2::Q4KvQuant::Manifold5b;
+    else if (kv_quant_str != "bf16") throw std::runtime_error("--kv-quant must be bf16, int8, int4, manifold_2b, manifold_3b, manifold_4b or manifold_5b (got " + kv_quant_str + ")");
+    if (qwen3_hybrid_type && kv_quant != xe2::Q4KvQuant::Bf16 && kv_quant != xe2::Q4KvQuant::Int8) {
+        throw std::runtime_error("--kv-quant " + kv_quant_str + " is not supported on Qwen3.5/3.8 hybrid models (use int8 or bf16)");
     }
     if (kv_quant != xe2::Q4KvQuant::Bf16 && !qwen4_moe_type && !qwen3_hybrid_type) {
-        throw std::runtime_error("--kv-quant " + kv_quant_str + " is supported on Qwen4 MoE (int8, int4) and Qwen3.5/3.8 hybrid (int8) only (got model_type=" + model_type + ")");
+        throw std::runtime_error("--kv-quant " + kv_quant_str + " is supported on Qwen4 MoE (int8, int4, manifold_2b..5b) and Qwen3.5/3.8 hybrid (int8) only (got model_type=" + model_type + ")");
     }
     const xe2::Q3KvQuant q3_kv_quant = (kv_quant == xe2::Q4KvQuant::Int8) ? xe2::Q3KvQuant::Int8 : xe2::Q3KvQuant::Bf16;
 
@@ -5438,6 +5477,14 @@ static int run_main(int argc, char** original_argv) {
         dflash_dir.clear();
         want_dflash = false;
         if (set_dflash_k && !set_draft_k) draft_k = dflash_k;
+    }
+    if (!mtp_model_dir.empty()) {
+        if (!gemma4_type) throw std::runtime_error("--mtp-model is only supported on Gemma-4 E4B");
+        if (mtp_k > 0 && (want_dflash || suffix_k > 0)) {
+            throw std::runtime_error("Gemma-4 E4B MTP cannot combine with --dflash or --suffix-draft");
+        }
+    } else if (gemma4_type && mtp_k > 0) {
+        throw std::runtime_error("Gemma-4 MTP requires --mtp-model <E4B Assistant directory>");
     }
     if (want_dflash) {
         if (!qwen4_full_type && !gemma4_type) {
@@ -5811,6 +5858,7 @@ static int run_main(int argc, char** original_argv) {
             xe2::Q4PrefixCache prefix_cache(prefix_cache_enabled, prefix_cache_mb);
             hcfg.prefix_cache = prefix_cache.enabled();
             hcfg.prefix_cache_bytes = [&prefix_cache] { return prefix_cache.cur_bytes(); };
+            hcfg.prefix_cache_refusals = [&prefix_cache] { return prefix_cache.capture_refusal_stats(); };
             hcfg.vision = (vision_enc != nullptr);
             hcfg.vision_vram_mib = vision_vram_mib;
             hcfg.loop_depth = tp_engine.ranks_[0]->has_loop_adapter() ? tp_engine.ranks_[0]->loop_depth() : 1;
@@ -6277,6 +6325,7 @@ static int run_main(int argc, char** original_argv) {
             xe2::Q4PrefixCache prefix_cache(prefix_cache_enabled, prefix_cache_mb);
             hcfg.prefix_cache = prefix_cache.enabled();
             hcfg.prefix_cache_bytes = [&prefix_cache] { return prefix_cache.cur_bytes(); };
+            hcfg.prefix_cache_refusals = [&prefix_cache] { return prefix_cache.capture_refusal_stats(); };
             hcfg.vision = (vision_enc != nullptr);
             hcfg.vision_vram_mib = vision_vram_mib;
             hcfg.loop_depth = engine.has_loop_adapter() ? engine.loop_depth() : 1;
@@ -6402,17 +6451,21 @@ static int run_main(int argc, char** original_argv) {
     if (no_graph) engine.use_graph_replay_ = false;
     std::unique_ptr<xe2::Gemma4DFlashDrafter> g4_dflash;
     if (!dflash_dir.empty()) g4_dflash = std::make_unique<xe2::Gemma4DFlashDrafter>(engine, kernel_dir, dflash_dir);
-    // DFlash covers every request except structured output, logprobs and --dump-logits (serial session).
+    std::unique_ptr<xe2::Gemma4MtpDrafter> g4_mtp;
+    if (mtp_k > 0) g4_mtp = std::make_unique<xe2::Gemma4MtpDrafter>(engine, mtp_model_dir);
+    // Structured output, logprobs and --dump-logits use the serial path.
     auto run_gemma4_any = [&](const std::vector<int>& p, int max_tok, bool stop_eos, const xe2::SamplingParams& s,
                               const std::string& dump_path, const SessionIO& io, SimpleLivePrefixState* live = nullptr) {
-        if (g4_dflash && !io.structured && !s.reports_logprobs() && dump_path.empty()) {
-            return run_gemma4_dflash_session(engine, *g4_dflash, p, chunk, max_tok, dflash_k, stop_eos, eos_ids, s, io, live);
+        if (!io.structured && !s.reports_logprobs() && dump_path.empty()) {
+            if (g4_dflash) return run_gemma4_spec_session(engine, *g4_dflash, p, chunk, max_tok, dflash_k, stop_eos, eos_ids, s, io, live);
+            if (g4_mtp) return run_gemma4_spec_session(engine, *g4_mtp, p, chunk, max_tok, mtp_k, stop_eos, eos_ids, s, io, live);
         }
         return run_gemma4_session(engine, p, chunk, max_tok, suffix_k, stop_eos, eos_ids, s, dump_path, io, live);
     };
     if (serve_mode) {
         auto hcfg = make_http_cfg();
         hcfg.prefix_cache = prefix_cache_enabled;
+        hcfg.drafter = g4_mtp ? "mtp" : (g4_dflash ? "dflash" : "none");
         SimpleLivePrefixState live_state;
         SimpleLivePrefixState* live_ptr = prefix_cache_enabled ? &live_state : nullptr;
         return serve_or_repl(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {

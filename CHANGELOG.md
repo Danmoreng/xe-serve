@@ -8,12 +8,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-> **Live `2× Arc Pro B70` (`bmg_g31`) & `bmg_g21` 0-spill verification complete:** All 23 AOT kernel modules (`244` gated 128-GRF lookups + all 256-GRF kernels) compile with `0 B` spills on both `bmg_g21` and `bmg_g31` + SPIR-V, and every promoted path is verified bit-exact (`ndiff = 0` / `max_abs_logit = 0`) on live `2× B70`.
+> **Live `2× Arc Pro B70` (`bmg_g31`) & `bmg_g21` 0-spill verification complete:** All 25 AOT kernel modules (`249` gated 128-GRF lookups + all 256-GRF kernels) compile with `0 B` spills on both `bmg_g21` and `bmg_g31` + SPIR-V, and every promoted path is verified bit-exact (`ndiff = 0` / `max_abs_logit = 0`) on live `2× B70`.
 >
-> **Rebuild kernels from source (`./kernels/build_all.sh`)** before upgrading from `v0.10.0`: this release adds `dflash_xmx`, new `M = 9..16` single-pass verify kernels (`qwen4_ops`, `qwen4_moe_kernels`, `qwen4_i8_tiers`), and updated `qwen3_gdn`, `xebit3_kernels`, and `hf_int4_kernels` modules.
+> **Rebuild kernels from source (`./kernels/build_all.sh`)** before upgrading from `v0.10.0`: this release adds `dflash_xmx`, `qwen4_kv_manifold` / `qwen4_kv_manifold_decode128`, Gemma 4 E4B `xe2_ops` kernels, new `M = 9..16` single-pass verify kernels (`qwen4_ops`, `qwen4_moe_kernels`, `qwen4_i8_tiers`), and updated `qwen3_gdn`, `xebit3_kernels`, and `hf_int4_kernels` modules.
 
 ### Added
-- **`--vram-reserve-mb N` / `XE_VRAM_RESERVE_MB`:** configurable driver/runtime VRAM headroom (`128..16384 MiB`, default `1024`), applied to allocation budget checks, KV-pool and MoE-cache auto-sizing, prefill-chunk selection, and Qwen3 hybrid scratch sizing (fail-closed validation).
+- **ManifoldKV QSA KV cache (`--kv-quant manifold_2b|manifold_3b|manifold_4b|manifold_5b`, PR `#68`):** 0-byte Cauchy-Schwarz preconditioning + in-register orthonormal FWHT-256 + exact `N(0,1)` Lloyd-Max 2/3/4/5-bit codebooks (`3.12×` to `7.53×` KV compression) with 4-token rotated BF16 attention sinks preserved across prefix-cache snapshots (`qwen4_kv_manifold` & `qwen4_kv_manifold_decode128`, 0-spill on `bmg_g21` & `bmg_g31`).
+- **Gemma 4 E4B-it text inference & native Assistant MTP (PR `#64`):** per-layer embeddings, shared KV across the final 18 layers, native thinking marker, official BF16 Assistant single-position MTP (`--mtp-model`, `--mtp-k`), and optional Rust CPU/OpenCL GPU Group-16 RTN converter (`--rtn-lib`, `--rtn-opencl-device`).
+- **`--vram-reserve-mb N` / `XE_VRAM_RESERVE_MB` (Issue `#57`):** configurable driver/runtime VRAM headroom (`128..16384 MiB`, default `1024`), applied to allocation budget checks, KV-pool and MoE-cache auto-sizing, prefill-chunk selection, and Qwen3 hybrid scratch sizing (fail-closed validation).
 - **Qwen4 `--tp 2` full-layer 2-microbatch BCS/CCS prefill overlap (now default ON when eligible; `XE_TP_OVERLAP=0` / `XE_TP_FULL_OVERLAP=0` opt-out):** pipelines half-chunk attention/MoE compute with Hyper-Connection reduce-scatter/all-gather transfers across dedicated copy engines for text chunks `M = 4096..8192` (step `1024`). Verified on live `2× Arc Pro B70` (`tests/test_tp_full_prefill.py`): **`max_abs_logit = 0.0` (`ndiff = 0/32`) across all 6 P2P and non-P2P host-staged modes**, lifting `Qwen4-35B-A3B-XeBit4.9` `8,820`-tok prefill from **`9,659.0 → 13,109.5 tok/s` (`+35.7%`, `-240.4 ms`)**, non-P2P host-staged (`XE_TP_NO_P2P=1`) to **`12,572.7–12,914 tok/s`**, and pure full-chunk `8K`/`16K` prefill to **`14,590.8` / `14,790.3 tok/s`**.
 - **Opt-in tensor-parallel Qwen4 DFlash-2 drafter (`XE_DFLASH_TP=1`, needs `--tp 2`):** each GPU holds half of the drafter's Q/K/V, O and MLP projections, KV rings and draft-head rows, with an all-reduce after the O and down projections and host-side candidate selection. Composes cleanly with `XE_DFLASH_W4=1`, `--dflash-vocab-map`, `K=15`, 2-block chaining, and adaptive K. Verified live on `2× B70`: saves **`665 MiB`** on Rank 0 (`10.97 → 10.32 GiB` INT8; `10.77 → 10.19 GiB` W4A16) with `draft = 1.06 ms` (INT8) / `0.92 ms` (W4A16) and **`ndiff = 0/127`** bit-exact parity.
 
@@ -146,6 +148,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 - **P2P fused HC all-reduce skips dead INT8 work:** with W8A16 HC (default), `qwen4_hc_comb_norm_actq8_inj_ar_bf16` gets `norm_i8 = norm_sx = 0` and skips the unused amax reduction, its two barriers and the INT8 `norm_i8` / `norm_sx` writes, as the Host-USM variant already did.
+- **Tier-2 prefix-cache per-key budget refusal (PR `#63`):** removed the non-monotonic `min_rejected_len_` rejection floor and `len_possible()` pre-filters so one oversized capture never permanently suppresses later captures; added `/metrics` refusal counters.
+- **Qwen4 deep-context QSA score strides & `ReasoningSplitter` contract pinning (PR `#62` / Issue `#56`, PR `#69`):** shared QSA score-stride helper for cached TP prefill buckets and documented/pinned the `ReasoningSplitter` second-block contract (`docs/REASONING-SPLITTER-MULTI-BLOCK.md`).
 
 ### Planned
 - DeepSeek-V4.1-Flash (748B) end-to-end breakthrough release.

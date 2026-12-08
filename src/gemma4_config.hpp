@@ -25,12 +25,15 @@ struct Gemma4Config {
     int num_experts = 128;
     int top_k = 8;
     int vocab_size = 262144;
+    int per_layer_input = 0;
+    int num_kv_shared_layers = 0;
     float rms_norm_eps = 1e-6f;
     float final_logit_softcapping = 30.0f;
     bool attention_k_eq_v = true;
     bool enable_moe = true; // false: dense Gemma-4 (one GeGLU MLP per layer, no router / experts)
     uint64_t had_seed = 101;
     std::vector<bool> is_sliding;
+    std::vector<int> kv_source;
 };
 
 // Parses the Gemma-4 text config (config.json "text_config", or the root for a text-only config) and rejects
@@ -50,7 +53,10 @@ inline Gemma4Config parse_gemma4_text_config(const JsonVal& tc) {
     c.num_layers           = req_int("num_hidden_layers");
     c.num_heads            = req_int("num_attention_heads");
     c.num_kv_heads_sliding = req_int("num_key_value_heads");
-    c.num_kv_heads_full    = req_int("num_global_key_value_heads");
+    c.attention_k_eq_v     = tc.at("attention_k_eq_v").as_bool(true);
+    c.num_kv_heads_full    = !c.attention_k_eq_v && (!tc.has("num_global_key_value_heads") ||
+                             tc.at("num_global_key_value_heads").type == JsonVal::Null)
+                            ? c.num_kv_heads_sliding : req_int("num_global_key_value_heads");
     c.head_dim_sliding     = req_int("head_dim");
     c.head_dim_full        = req_int("global_head_dim");
     c.sliding_window       = req_int("sliding_window");
@@ -58,7 +64,8 @@ inline Gemma4Config parse_gemma4_text_config(const JsonVal& tc) {
     c.vocab_size           = req_int("vocab_size");
     c.rms_norm_eps         = (float)tc.at("rms_norm_eps").as_double(1e-6);
     c.final_logit_softcapping = (float)tc.at("final_logit_softcapping").as_double(30.0);
-    c.attention_k_eq_v     = tc.at("attention_k_eq_v").as_bool(true);
+    if (tc.has("hidden_size_per_layer_input")) c.per_layer_input = req_int("hidden_size_per_layer_input");
+    if (tc.has("num_kv_shared_layers")) c.num_kv_shared_layers = req_int("num_kv_shared_layers");
 
     if (tc.has("enable_moe_block") && tc.at("enable_moe_block").type != JsonVal::Null) {
         if (tc.at("enable_moe_block").type != JsonVal::Bool) fail("enable_moe_block must be a bool");
@@ -84,8 +91,18 @@ inline Gemma4Config parse_gemma4_text_config(const JsonVal& tc) {
     }
     if ((int)c.is_sliding.size() != c.num_layers) fail("layer_types size mismatch with num_hidden_layers");
 
+    const bool e4b = !c.enable_moe && !c.attention_k_eq_v && c.num_heads == 8 && c.hidden_size == 2560 &&
+                     c.num_layers == 42 && c.num_kv_heads_sliding == 2 && c.num_kv_heads_full == 2 &&
+                     c.per_layer_input == 256 && c.num_kv_shared_layers == 18 && c.vocab_size == 262144 &&
+                     tc.has("vocab_size_per_layer_input") && req_int("vocab_size_per_layer_input") == c.vocab_size &&
+                     (!tc.has("use_bidirectional_attention") || tc.at("use_bidirectional_attention").type == JsonVal::Null);
+    if (!e4b && (c.per_layer_input != 0 || c.num_kv_shared_layers != 0)) {
+        fail("per-layer embeddings or shared KV need a supported configuration");
+    }
+    if (tc.has("use_double_wide_mlp") && tc.at("use_double_wide_mlp").as_bool(false)) fail("double-width MLP is unsupported");
+
     // Limits of the compiled kernels and the static scratch (d_qkv_ = 9216 cols, d_q_ = 16 x 512, MoE scratch).
-    if (c.hidden_size <= 0 || c.hidden_size > 4096 || c.hidden_size % 128 != 0 || c.num_heads != 16 ||
+    if (c.hidden_size <= 0 || c.hidden_size > 4096 || c.hidden_size % 128 != 0 || (!e4b && c.num_heads != 16) ||
         c.num_kv_heads_sliding <= 0 || c.num_kv_heads_sliding > 8 ||
         c.num_kv_heads_full <= 0 || c.num_kv_heads_full > 8 ||
         c.head_dim_sliding != 256 || c.head_dim_full != 512 ||
@@ -97,6 +114,13 @@ inline Gemma4Config parse_gemma4_text_config(const JsonVal& tc) {
                           c.top_k <= 0 || c.top_k > 8 || c.moe_intermediate_size <= 0 ||
                           c.moe_intermediate_size % 64 != 0))) {
         fail("unsupported geometry for the compiled kernels / static scratch");
+    }
+    int last_by_type[2] = {-1, -1};
+    for (int l = 0; l < c.num_layers; ++l) {
+        const int type = c.is_sliding[l] ? 1 : 0;
+        if (l < c.num_layers - c.num_kv_shared_layers) last_by_type[type] = l;
+        if (last_by_type[type] < 0) fail("shared KV layer has no earlier owner with the same attention type");
+        c.kv_source.push_back(last_by_type[type]);
     }
     return c;
 }
@@ -134,15 +158,19 @@ inline uint64_t gemma4_dense_weight_bytes(const Gemma4Config& c) {
     const uint64_t H = (uint64_t)c.hidden_size, I = (uint64_t)c.intermediate_size;
     auto packed = [](uint64_t K, uint64_t N) { return K * N / 2 + (K / 64) * N * 2 + N * 4; };
     uint64_t bytes = (uint64_t)c.vocab_size * H * 2 + H * 2;
+    const uint64_t P = (uint64_t)c.per_layer_input;
+    if (P) bytes += (uint64_t)c.vocab_size * c.num_layers * P * 2 + c.num_layers * H * P * 2 + P * 2;
     for (int l = 0; l < c.num_layers; ++l) {
         const bool sl = c.is_sliding[l];
         const uint64_t D = (uint64_t)(sl ? c.head_dim_sliding : c.head_dim_full);
         const uint64_t Hkv = (uint64_t)(sl ? c.num_kv_heads_sliding : c.num_kv_heads_full);
-        const uint64_t kv_mult = (!sl && c.attention_k_eq_v) ? 1 : 2;
+        const bool writes_kv = c.kv_source.empty() || c.kv_source[l] == l;
+        const uint64_t kv_mult = !writes_kv ? 0 : ((!sl && c.attention_k_eq_v) ? 1 : 2);
         bytes += packed(H, ((uint64_t)c.num_heads + kv_mult * Hkv) * D);
         bytes += packed((uint64_t)c.num_heads * D, H);
         bytes += packed(H, 2 * I) + packed(I, H);
         bytes += 4 * H * 2 + 2 * D * 2 + 2;
+        if (P) bytes += (2 * H * P + H) * 2;
     }
     return bytes;
 }

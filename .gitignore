@@ -2,6 +2,7 @@ build/
 kernels/build/
 kernels/*.bin
 kernels/*.spv
+tools/target/
 __pycache__/
 *.pyc
 .baseline_bins/

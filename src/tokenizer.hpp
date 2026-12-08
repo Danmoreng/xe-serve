@@ -189,6 +189,7 @@ private:
     Mode mode_ = Mode::ByteLevelQwen2;
     bool byte_fallback_ = false;
     bool strip_leading_space_ = false;
+    bool gemma4_native_thinking_ = false;
     int32_t bos_id_ = -1;
 
     std::vector<std::string> id_to_token_;
