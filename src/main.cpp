@@ -5130,7 +5130,7 @@ static void print_usage() {
         "                                       Qwen3.5/3.8 hybrid: bf16|int8)\n"
         "           [--dflash2 <drafter_dir> [--dflash2-lmhead <c_int4.safetensors>] [--draft-k 1..15]] (also capped by the drafter's block_size - 1)\n"
         "           [--dflash [drafter_dir] [--dflash-k 1..15] [--dflash-vocab-map <ids.i32|auto>]] (alias --dflash-model; Qwen4 MoE up to 15, Qwen3.5/3.8 hybrid & dense Gemma-4 1..7)\n"
-        "           [--dspark 1..7] [--suffix-draft 1..15] [--prefill-chunk N (Qwen4 MoE up to 8192; Qwen3.5 hybrid up to 4096, default auto)] [--int8-lm-head] [--bf16-hc] [--bf16-head] [--mtp-k 0..7] [--mtp-model <dir>] [--mtp-weights <file_or_dir>] [--lora <adapter_dir>] [--lora-scale <float>] [--no-mtp] [--vram-cap <GiB>] [--vram-reserve-mb N] [--moe-cache-slots <N|auto|off>] [--moe-cache-policy global|per-layer|rrip] [--moe-host-gb <GiB|auto>] [--prefix-cache-mb N] [--no-prefix-cache] [--no-update-check]\n           [--reasoning-effort off|low|high|xhigh] [--thinking-token-budget <N>] [--no-think]\n"
+        "           [--dspark 1..7] [--suffix-draft 1..15] [--prefill-chunk N (Qwen4 MoE up to 8192; Qwen3.5 hybrid and Gemma-4 E4B up to 4096, default auto)] [--int8-lm-head] [--bf16-hc] [--bf16-head] [--mtp-k 0..7] [--mtp-model <dir>] [--mtp-weights <file_or_dir>] [--lora <adapter_dir>] [--lora-scale <float>] [--no-mtp] [--vram-cap <GiB>] [--vram-reserve-mb N] [--moe-cache-slots <N|auto|off>] [--moe-cache-policy global|per-layer|rrip] [--moe-host-gb <GiB|auto>] [--prefix-cache-mb N] [--no-prefix-cache] [--no-update-check]\n           [--reasoning-effort off|low|high|xhigh] [--thinking-token-budget <N>] [--no-think]\n"
         "           [--chat <text> [--system <text>] | --prompt <text> | --prompt-ids <csv> | --prompt-file <path>]\n"
         "           [--max-tokens 128] [--greedy | --temp T --top-p P --top-k K --seed S]\n"
         "           [--min-p P] [--presence-penalty P] [--frequency-penalty P] [--repetition-penalty P]\n"
@@ -5638,8 +5638,10 @@ static int run_main(int argc, char** original_argv) {
         throw std::runtime_error("--max-concurrent > 8 cannot combine with --moe-cache-slots (max 8 concurrent slots with MoE cache)");
     }
     const bool qwen3_hybrid_type = (model_type == "qwen3_5" || model_type == "qwen3_5_text");
-    if (!qwen4_moe_type && !qwen3_hybrid_type && prefill_chunk > 128) {
-        throw std::runtime_error("--prefill-chunk > 128 is only supported on qwen4_moe and qwen3_5");
+    const bool gemma4_chunk_type = (model_type == "gemma4" || model_type == "gemma4_text");
+    if (!qwen4_moe_type && !qwen3_hybrid_type && !gemma4_chunk_type && prefill_chunk > 128) {
+        // Gemma-4 validates the chunk in the engine (E4B up to 4096, the other Gemma-4 models 128).
+        throw std::runtime_error("--prefill-chunk > 128 is only supported on qwen4_moe, qwen3_5 and Gemma-4 E4B");
     }
     xe2::Q4KvQuant kv_quant = xe2::Q4KvQuant::Bf16;
     if (kv_quant_str == "int8") kv_quant = xe2::Q4KvQuant::Int8;
@@ -6693,8 +6695,9 @@ static int run_main(int argc, char** original_argv) {
     else if (kv_dtype_str == "bf16-shared") kv_dtype = xe2::KvDtype::BF16_SHARED;
     else if (kv_dtype_str == "int8-shared") kv_dtype = xe2::KvDtype::INT8_SHARED;
     else { std::fprintf(stderr, "Unsupported --kv-dtype: %s\n", kv_dtype_str.c_str()); return 1; }
-    int chunk = (prefill_chunk > 0) ? prefill_chunk : 128;
-    xe2::Gemma4Engine engine(l0, kernel_dir, model_dir, max_seq, kv_dtype, moe_cache);
+    xe2::Gemma4Engine engine(l0, kernel_dir, model_dir, max_seq, kv_dtype, moe_cache, prefill_chunk);
+    // The engine owns its prefill row limit (128, or the E4B chunk); never exceed it.
+    int chunk = (prefill_chunk > 0) ? std::min(prefill_chunk, engine.max_batch_) : engine.max_batch_;
     if (no_graph) engine.use_graph_replay_ = false;
     if (!eval_seq_in.empty()) return run_gemma4_eval_seq_logits(engine, eval_seq_in, eval_seq_out);
     std::unique_ptr<xe2::Gemma4DFlashDrafter> g4_dflash;

@@ -86,6 +86,7 @@ public:
     int max_seq_ = 32768;
     KvDtype kv_dtype_ = KvDtype::BF16;
     int max_batch_ = 128; // M=1..8 decode/verify + M=9..128 XMX prefill!
+    int requested_prefill_chunk_ = 0; // E4B only: prefill rows per forward (0 = default)
     int max_decode_batch_ = 8;
 
     // Loaded zebin modules & cached kernels
@@ -115,6 +116,8 @@ public:
     ze_kernel_handle_t k_moe_reduce_ = nullptr;
     ze_kernel_handle_t k_post_ffn_ = nullptr;
     ze_kernel_handle_t k_dense_post_ffn_ = nullptr;
+    ze_kernel_handle_t k_ple_project_xmx_ = nullptr;  // PLE projections on XMX for prefill (M > 8)
+    void launch_ple_project(void* in, void* w, void* out, int M, int K, int N, float scale);
     ze_kernel_handle_t k_attn_pre_xmx_d512_ = nullptr; // full-attention XMX prefill (separate BF16 K/V)
     bool attn_pre_xmx_ = true;
     ze_kernel_handle_t k_ple_project_ = nullptr;
@@ -281,7 +284,7 @@ public:
 
     Gemma4Engine(L0Runtime& l0, const std::string& kernel_dir, const std::string& model_dir,
                  int max_seq = 32768, KvDtype kv_dtype = KvDtype::BF16,
-                 const MoeCacheOptions& moe_cache = MoeCacheOptions{});
+                 const MoeCacheOptions& moe_cache = MoeCacheOptions{}, int prefill_chunk = 0);
     ~Gemma4Engine();
     std::string moe_cache_summary() const;
 

@@ -296,8 +296,8 @@ uint64_t mem_available_bytes() {
 
 Gemma4Engine::Gemma4Engine(L0Runtime& l0, const std::string& kernel_dir,
                            const std::string& model_dir, int max_seq, KvDtype kv_dtype,
-                           const MoeCacheOptions& moe_cache)
-    : l0_(l0), max_seq_(max_seq), kv_dtype_(kv_dtype), moe_opt_(moe_cache) {
+                           const MoeCacheOptions& moe_cache, int prefill_chunk)
+    : l0_(l0), max_seq_(max_seq), kv_dtype_(kv_dtype), moe_opt_(moe_cache), requested_prefill_chunk_(prefill_chunk) {
     auto t0 = std::chrono::steady_clock::now();
     load_kernels(kernel_dir);
     load_config_and_weights(model_dir);
@@ -410,12 +410,25 @@ void Gemma4Engine::load_config_and_weights(const std::string& model_dir) {
     const JsonVal& tc = root_cfg.has("text_config") ? root_cfg.at("text_config") : root_cfg;
     cfg_ = parse_gemma4_text_config(tc);
     if (cfg_.per_layer_input) {
+        // E4B: larger prefill chunks give the W4A8 GEMMs more work groups and fewer weight passes.
+        constexpr int kDefaultChunk = 1024;
+        const int chunk = requested_prefill_chunk_ > 0 ? requested_prefill_chunk_ : kDefaultChunk;
+        if (chunk < 16 || chunk > 4096 || chunk % 16 != 0) {
+            throw std::runtime_error("Gemma-4 E4B --prefill-chunk must be a multiple of 16 in [16, 4096]");
+        }
+        max_batch_ = chunk;
+    } else if (requested_prefill_chunk_ > max_batch_) {
+        throw std::runtime_error("--prefill-chunk > " + std::to_string(max_batch_) + " needs Gemma-4 E4B (got " +
+                                 gemma4_model_label(cfg_) + ")");
+    }
+    if (cfg_.per_layer_input) {
         if (kv_dtype_ != KvDtype::BF16) {
             throw std::runtime_error("Gemma-4 E4B needs --kv-dtype bf16");
         }
         k_ple_project_ = l0_.get_kernel(mod_ops_, "gemma4_ple_project_bf16");
         k_ple_inputs_ = l0_.get_kernel(mod_ops_, "gemma4_ple_inputs_bf16");
         k_ple_gate_ = l0_.get_kernel(mod_ops_, "gemma4_ple_gate_bf16");
+        k_ple_project_xmx_ = l0_.get_kernel(mod_ops_, "gemma4_ple_project_xmx_bf16");
     }
     if (moe_opt_.enabled && !cfg_.enable_moe) {
         throw std::runtime_error("Fail-closed: --moe-cache-slots / --moe-host-gb need Gemma-4 MoE; " +
@@ -731,6 +744,16 @@ void Gemma4Engine::alloc_scratch_and_kv() {
     h_graph_tok_ = static_cast<int*>(l0_.alloc_host(64, 64));
     h_graph_pos_ = static_cast<int*>(l0_.alloc_host(64, 64));
     h_graph_out_ = static_cast<int*>(l0_.alloc_host(64, 64));
+}
+
+void Gemma4Engine::launch_ple_project(void* in, void* w, void* out, int M, int K, int N, float scale) {
+    // Decode and verify (M <= 8) keep the scalar kernel, so their results stay bit-identical.
+    if (M > max_decode_batch_ && K % 32 == 0 && N % 32 == 0) {
+        l0_.launch(k_ple_project_xmx_, (uint32_t)((N + 127) / 128), (uint32_t)((M + 15) / 16), 1, 64, 1, 1,
+                   in, w, out, M, N, K, scale);
+        return;
+    }
+    l0_.launch(k_ple_project_, (uint32_t)((N + 7) / 8), (uint32_t)M, 1, 128, 1, 1, in, w, out, K, N, scale);
 }
 
 void Gemma4Engine::launch_dense_linear(const PackedLinear& lin, void* x, void* out, int M, bool force_w4a8, bool m_inv) {
@@ -1198,8 +1221,7 @@ void Gemma4Engine::enqueue_step_body(int M, int ns_sliding, int ns_full,
     const int P = cfg_.per_layer_input;
     if (P) {
         const int width = cfg_.num_layers * P;
-        l0_.launch(k_ple_project_, (uint32_t)((width + 7) / 8), (uint32_t)M, 1, 128, 1, 1,
-                   d_hidden_, ple_model_projection_, d_ple_projected_, H, width, 1.0f / std::sqrt((float)H));
+        launch_ple_project(d_hidden_, ple_model_projection_, d_ple_projected_, M, H, width, 1.0f / std::sqrt((float)H));
         l0_.launch(k_ple_inputs_, (uint32_t)cfg_.num_layers, (uint32_t)M, 1, 256, 1, 1,
                    d_ple_projected_, ple_projection_norm_, ple_embeddings_[0], ple_embeddings_[1], d_tok_ids_,
                    d_ple_inputs_, cfg_.num_layers, cfg_.vocab_size / 2, cfg_.rms_norm_eps);
@@ -1322,11 +1344,9 @@ void Gemma4Engine::enqueue_step_body(int M, int ns_sliding, int ns_full,
             if (P) {
                 l0_.launch(k_rmsnorm_add_, (uint32_t)M, 1, 1, 256, 1, 1,
                            d_mlp_out_, lw.post_ffn_norm, d_hidden_, d_hidden_, H, cfg_.rms_norm_eps);
-                l0_.launch(k_ple_project_, (uint32_t)((P + 7) / 8), (uint32_t)M, 1, 128, 1, 1,
-                           d_hidden_, lw.ple_gate, d_ple_gate_, H, P, 1.0f);
+                launch_ple_project(d_hidden_, lw.ple_gate, d_ple_gate_, M, H, P, 1.0f);
                 l0_.launch(k_ple_gate_, 1, (uint32_t)M, 1, 256, 1, 1, d_ple_gate_, d_ple_inputs_, l, cfg_.num_layers);
-                l0_.launch(k_ple_project_, (uint32_t)((H + 7) / 8), (uint32_t)M, 1, 128, 1, 1,
-                           d_ple_gate_, lw.ple_projection, d_mlp_out_, P, H, 1.0f);
+                launch_ple_project(d_ple_gate_, lw.ple_projection, d_mlp_out_, M, P, H, 1.0f);
                 norm = lw.ple_norm;
             }
             l0_.launch(k_dense_post_ffn_, (uint32_t)M, 1, 1, 256, 1, 1,
@@ -1518,7 +1538,7 @@ void Gemma4Engine::forward_batch(const int* tok_ids, const int* positions, int M
                                  int* out_next_tokens, bool compute_lm_head,
                                  float* dump_last_logits, bool force_prefill_w4a8, bool m_invariant) {
     if (M < 1 || M > max_batch_) {
-        throw std::runtime_error("forward_batch M out of range [1..128]");
+        throw std::runtime_error("forward_batch M out of range [1.." + std::to_string(max_batch_) + "]");
     }
     // P0-1: strict fail-closed bounds validation on every token ID and KV position!
     for (int i = 0; i < M; ++i) {
@@ -1590,7 +1610,19 @@ void Gemma4Engine::forward_batch(const int* tok_ids, const int* positions, int M
     void* logits_ptr = compute_lm_head ? d_logits_ : nullptr;
 
     imm_dirty_ = true;
+    // XE_SERVE_TS_PROFILE=1: per-kernel GPU time of each prefill chunk (as in the Qwen4 engine).
+    const bool ts_prof = l0_.ts_enabled_ && M > max_decode_batch_;
+    auto t_ts0 = std::chrono::steady_clock::now();
+    if (ts_prof) l0_.ts_begin();
     enqueue_step_body(M, ns_sl, ns_fl, compute_lm_head, logits_ptr, force_prefill_w4a8, m_invariant);
+    if (ts_prof) {
+        l0_.sync();
+        imm_dirty_ = false;
+        const double wms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ts0).count();
+        char tag[64];
+        std::snprintf(tag, sizeof(tag), "gemma4 M=%d pos0=%d", M, positions[0]);
+        l0_.ts_dump(tag, wms);
+    }
 
     if (!compute_lm_head) return;
 
