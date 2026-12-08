@@ -1,7 +1,9 @@
 #pragma once
 #include "l0_runtime.hpp"
+#include "qwen3_hybrid_layout.hpp"
 #include "safetensors.hpp"
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -43,6 +45,7 @@ struct Q3PackedLinear {
     int N = 0;
     int had_block = 128;
     int bits = 4;
+    void* signs = nullptr; // Hadamard signs of the K inputs (a TP rank's K slice points into the full-K table)
 };
 
 struct Q3LayerWeights {
@@ -83,11 +86,17 @@ public:
     L0Runtime& l0_;
     Qwen3HybridConfig cfg_;
     int max_seq_ = 32768;
-    int max_batch_ = 128;
+    int max_batch_ = 128;        // largest forward_batch(): the prefill chunk
     int max_decode_batch_ = 8;
     int max_splits_ = 128;
     bool use_graph_replay_ = true;
     bool imm_dirty_ = false;
+
+    Q3Shard shard_;
+    Q3Dims global_;              // whole model
+    Q3Dims local_;               // this rank's share (== global_ without --tp)
+    int wy_sub_ = 0;             // rows per sub-range of the chunked GDN prefill (0 => serial recurrence)
+    std::vector<Qwen3HybridEngine*> peers_; // rank 0 only: ranks 1..N-1 of its Qwen3HybridTPGroup
 
     ze_module_handle_t mod_xe2_ = nullptr;
     ze_module_handle_t mod_gdn_ = nullptr;
@@ -95,6 +104,8 @@ public:
     ze_module_handle_t mod_xmx_ = nullptr;
     ze_module_handle_t mod_x3_dec_ = nullptr;
     ze_module_handle_t mod_x3_xmx_ = nullptr;
+    ze_module_handle_t mod_q4_ = nullptr;     // shared Xe2 kernels: chunked GDN, XMX attention
+    ze_module_handle_t mod_q4_128_ = nullptr; // shared Xe2 kernels: GDN conv/prep, TP collectives
     std::string xebit_tier_ = "XeBit4";
 
     ze_kernel_handle_t k_embed_ = nullptr;
@@ -109,6 +120,17 @@ public:
     ze_kernel_handle_t k_attn_gate_mul_ = nullptr;
     ze_kernel_handle_t k_attn_dec_ = nullptr;
     ze_kernel_handle_t k_attn_pre_ = nullptr;
+    ze_kernel_handle_t k_gdn_conv_pre_ = nullptr;
+    ze_kernel_handle_t k_gdn_conv_ring_ = nullptr;
+    ze_kernel_handle_t k_gdn_prep_qkab_ = nullptr;
+    ze_kernel_handle_t k_gdn_wy_prep_ = nullptr;
+    ze_kernel_handle_t k_gdn_wy_recur_ = nullptr;
+    ze_kernel_handle_t k_tp_ar_small_ = nullptr;
+    ze_kernel_handle_t k_tp_ar_scatter_ = nullptr;
+    ze_kernel_handle_t k_tp_barrier_ = nullptr;
+    ze_kernel_handle_t k_tp_ar_reduce_ = nullptr;
+    ze_kernel_handle_t k_tp_ar_host_small_ = nullptr;
+    ze_kernel_handle_t k_tp_ar_host_pipe_ = nullptr;
     ze_kernel_handle_t k_attn_s2_ = nullptr;
     ze_kernel_handle_t k_silu_mul_ = nullptr;
     ze_kernel_handle_t k_lm_head_xmx_ = nullptr;
@@ -152,10 +174,11 @@ public:
     void* d_positions_ = nullptr;
     void* d_hidden_ = nullptr;
     void* d_norm_ = nullptr;
+    // d_qkvz_, d_qkv_gate_ and d_mlp_gu_ are one allocation, as are d_gdn_y_ and d_attn_out_ (never live together).
     void* d_qkvz_ = nullptr;     // [M, C_qkv + Hv*Dv]
-    void* d_qkv_conv_ = nullptr; // [M, C_qkv]
+    void* d_qkv_conv_ = nullptr; // [gdn_rows, C_qkv]
     void* d_ab_ = nullptr;       // [M, 2*Hv]
-    void* d_gdn_o_ = nullptr;    // [M, Hv*Dv]
+    void* d_gdn_o_ = nullptr;    // [gdn_rows, Hv*Dv]
     void* d_gdn_y_ = nullptr;    // [M, Hv*Dv]
     void* d_qkv_gate_ = nullptr; // [M, Hq*2*D + 2*Hkv*D]
     void* d_q_ = nullptr;        // [M, Hq*D]
@@ -176,6 +199,34 @@ public:
     void* d_sx_ = nullptr;
     void* d_ci32_dummy_ = nullptr;
 
+    // Chunked (WY) GDN prefill scratch, one sub-range of wy_sub_ rows
+    void* d_wy_qn_ = nullptr;
+    void* d_wy_kn_ = nullptr;
+    void* d_wy_dec_ = nullptr;
+    void* d_wy_bet_ = nullptr;
+    void* d_wy_w_ = nullptr;
+    void* d_wy_u_ = nullptr;
+    void* d_wy_kd_ = nullptr;
+    void* d_wy_qd_ = nullptr;
+    void* d_wy_qk_ = nullptr;
+    void* d_wy_gend_ = nullptr;
+
+    // Tensor-parallel all-reduce (set up by Qwen3HybridTPGroup)
+    struct TpLink {
+        bool p2p = false;
+        int slot_stride = 0;          // BF16 elements per rank and slot
+        int large_slot = 0;
+        void* d_recv = nullptr;       // P2P: peer-written [2][size][slot_stride]
+        void* d_flags = nullptr;      // P2P: peer-written arrival epochs
+        void* d_epoch = nullptr;
+        int* h_err = nullptr;         // set by a kernel on a peer spin timeout
+        void* d_peer_bufs = nullptr;  // P2P: [size] device pointers
+        void* d_peer_flags = nullptr;
+        std::vector<void*> peer_recv;
+        void* h_recv = nullptr;       // non-P2P: shared write-combined host USM
+        void* h_flags = nullptr;
+    } tp_;
+
     int* h_tok_ids_ = nullptr;
     int* h_positions_ = nullptr;
     int* h_out_tok_ = nullptr;
@@ -183,6 +234,7 @@ public:
 
     ze_command_list_handle_t graph_m1_[6]{};
     ze_command_list_handle_t graph_verify_[9][6]{}; // lazy-recorded verify graphs for M=2..8 x 6 split buckets
+    ze_command_list_handle_t graph_commit_[9]{};    // lazy-recorded commit graphs for n_commit=1..8
     bool verify_w4a8_ = false;                      // opt-in W4A8 verify arm (default: W4A16 16-bit digit-split DPAS)
     bool use_dpas_m1_ = false;                      // match verify DPAS numerics at M=1 for exact ndiff=0 parity
     std::vector<int> aux_tap_layers_;               // 0-based post-layer residual tap IDs (e.g. {5,19,33,47,61})
@@ -197,8 +249,11 @@ public:
     int num_lm_wg_ = 0;
     int c_qkv_ = 0;
 
+    // prefill_chunk == 0 sizes the chunk to free VRAM; auto_vram_bytes caps what that sizing may assume (TP: the
+    // smallest card of the group).
     Qwen3HybridEngine(L0Runtime& l0, const std::string& kernel_dir,
-                      const std::string& model_dir, int max_seq = 32768);
+                      const std::string& model_dir, int max_seq = 32768, int prefill_chunk = 0,
+                      Q3Shard shard = {}, uint64_t auto_vram_bytes = 0);
 
     void reset_state();
 
@@ -217,13 +272,44 @@ public:
     }
 
 private:
+    friend class Qwen3HybridTPGroup;
+
     void load_kernels(const std::string& kernel_dir);
     void load_config_and_weights(const std::string& model_dir);
-    void alloc_scratch_and_kv();
+    void alloc_scratch_and_kv(int prefill_chunk, uint64_t auto_vram_bytes);
     void record_m1_graphs();
+    ze_command_list_handle_t get_or_record_m1_graph(int bucket);
     ze_command_list_handle_t get_or_record_verify_graph(int M, int bucket);
+    ze_command_list_handle_t record_step(int M, int bucket, bool compute_lm_head, bool is_verify,
+                                         const int* h_tok, const int* h_pos);
+    void forward_batch_tp(const int* tok_ids, const int* positions, int M, int* out_next_tokens,
+                          bool compute_lm_head, float* dump_last_logits, bool is_verify);
     void launch_dense_linear(const Q3PackedLinear& lin, void* x, void* out, int M);
-    void enqueue_step_body(int M, int num_splits, bool compute_lm_head, void* logits_ptr, bool is_verify);
+    void enqueue_gdn_chunked(const Q3LayerWeights& lw, int M, void* ab_ptr, int ab_stride, int qkvz_stride);
+    void enqueue_commit(int n_commit);
+    void enqueue_allreduce(void* buf, int M);
+    void enqueue_step_body(int M, int num_splits, bool compute_lm_head, bool is_verify);
+};
+
+// --tp N: one Qwen3HybridEngine per GPU in a shared Level-Zero context. Every projection is split (heads for the
+// attention-like ones, neurons for the MLP) and summed with an all-reduce, through peer-to-peer VRAM writes or, when
+// the cards cannot reach each other (or XE_TP_NO_P2P=1), through write-combined host USM. Rank 0 drives the others,
+// so callers use leader() exactly like a single engine.
+class Qwen3HybridTPGroup {
+public:
+    Qwen3HybridTPGroup(const std::vector<int>& device_indices, bool force_spirv, const std::string& kernel_dir,
+                       const std::string& model_dir, int max_seq, int prefill_chunk);
+    ~Qwen3HybridTPGroup();
+
+    Qwen3HybridEngine& leader() { return *ranks_.front(); }
+    L0Runtime& leader_l0() { return *l0s_.front(); }
+    uint64_t alloc_device_bytes() const;
+    bool peer_p2p() const { return peer_p2p_; }
+
+private:
+    std::vector<std::unique_ptr<L0Runtime>> l0s_;
+    std::vector<std::unique_ptr<Qwen3HybridEngine>> ranks_;
+    bool peer_p2p_ = true;
 };
 
 } // namespace xe2

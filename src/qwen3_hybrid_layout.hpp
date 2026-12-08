@@ -1,0 +1,166 @@
+#pragma once
+// Geometry of the Qwen3 hybrid engine that needs no GPU: what one tensor-parallel rank owns, which columns of a fused
+// projection and which inputs of an output projection it loads, how many activation bytes one prefill token costs, and
+// the prefill chunk that fits in VRAM. Tested by tests/test_qwen3_hybrid_layout_cpu.cpp.
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace xe2 {
+
+struct Q3Shard {
+    int rank = 0;
+    int size = 1;
+};
+
+// Model dimensions, global or per rank. The GDN head dimension is fixed at 128 by the compiled kernels.
+struct Q3Dims {
+    int H = 0;    // hidden size
+    int I = 0;    // MLP intermediate size
+    int Hq = 0;   // full-attention query heads
+    int Hkv = 0;  // full-attention key/value heads
+    int D = 256;  // full-attention head dim
+    int Hk = 0;   // GDN key heads
+    int Hv = 0;   // GDN value heads
+
+    static constexpr int kGdnDim = 128;
+
+    int c_qkv() const { return (2 * Hk + Hv) * kGdnDim; }   // GDN conv channels: q | k | v
+    int hv_d() const { return Hv * kGdnDim; }               // GDN value width
+    int in_proj_n() const { return c_qkv() + hv_d() + 2 * Hv; } // q | k | v | z | a | b
+    int qkv_gate_n() const { return Hq * 2 * D + 2 * Hkv * D; } // per q head: q | gate, then k, then v
+    int q_n() const { return Hq * D; }
+};
+
+struct Q3Range {
+    int begin = 0;
+    int count = 0;
+    bool operator==(const Q3Range&) const = default;
+};
+
+inline int q3_range_total(const std::vector<Q3Range>& ranges) {
+    int n = 0;
+    for (const auto& r : ranges) n += r.count;
+    return n;
+}
+
+// What one rank computes. H is replicated, every head count and the MLP width are split evenly.
+inline Q3Dims q3_local_dims(const Q3Dims& g, const Q3Shard& s) {
+    if (s.size < 1 || s.rank < 0 || s.rank >= s.size) throw std::runtime_error("Qwen3 TP: invalid rank/size");
+    if (s.size == 1) return g;
+    auto need = [&](int v, const char* what) {
+        if (v % s.size != 0)
+            throw std::runtime_error(std::string("Qwen3 TP: ") + what + "=" + std::to_string(v) +
+                                     " is not divisible by --tp " + std::to_string(s.size));
+    };
+    need(g.I, "intermediate_size");
+    need(g.Hq, "num_attention_heads");
+    need(g.Hkv, "num_key_value_heads");
+    need(g.Hk, "linear_num_key_heads");
+    need(g.Hv, "linear_num_value_heads");
+    Q3Dims l = g;
+    l.I = g.I / s.size;
+    l.Hq = g.Hq / s.size;
+    l.Hkv = g.Hkv / s.size;
+    l.Hk = g.Hk / s.size;
+    l.Hv = g.Hv / s.size;
+    // down_proj, GDN out_proj and attention o_proj are split along K. The block Hadamard rotation (64 or 128 wide)
+    // only stays local when every rank's K slice starts and ends on a 128 boundary.
+    if (l.I % 128 != 0)
+        throw std::runtime_error("Qwen3 TP: intermediate_size / --tp = " + std::to_string(l.I) + " is not a multiple of 128");
+    return l;
+}
+
+// Global output columns of the fused GDN in_proj [q | k | v | z | a | b] that this rank keeps, in its local order.
+inline std::vector<Q3Range> q3_gdn_in_proj_cols(const Q3Dims& g, const Q3Dims& l, const Q3Shard& s) {
+    const int D = Q3Dims::kGdnDim;
+    const int hk0 = s.rank * l.Hk, hv0 = s.rank * l.Hv;
+    const int v_base = 2 * g.Hk * D, z_base = g.c_qkv(), a_base = z_base + g.hv_d(), b_base = a_base + g.Hv;
+    return {
+        {hk0 * D, l.Hk * D},               // q
+        {g.Hk * D + hk0 * D, l.Hk * D},    // k
+        {v_base + hv0 * D, l.hv_d()},      // v
+        {z_base + hv0 * D, l.hv_d()},      // z
+        {a_base + hv0, l.Hv},              // a
+        {b_base + hv0, l.Hv},              // b
+    };
+}
+
+// Global output columns of the fused full-attention projection that this rank keeps. Each q head is 2*D wide (query and
+// output gate); k and v are laid out per KV head.
+inline std::vector<Q3Range> q3_qkv_gate_cols(const Q3Dims& g, const Q3Dims& l, const Q3Shard& s) {
+    const int hq0 = s.rank * l.Hq, hkv0 = s.rank * l.Hkv;
+    const int k_base = g.Hq * 2 * g.D, v_base = k_base + g.Hkv * g.D;
+    return {
+        {hq0 * 2 * g.D, l.Hq * 2 * g.D},
+        {k_base + hkv0 * g.D, l.Hkv * g.D},
+        {v_base + hkv0 * g.D, l.Hkv * g.D},
+    };
+}
+
+// Global output columns of the fused [gate_proj | up_proj] that this rank keeps.
+inline std::vector<Q3Range> q3_gate_up_cols(const Q3Dims& g, const Q3Dims& l, const Q3Shard& s) {
+    const int i0 = s.rank * l.I;
+    return {{i0, l.I}, {g.I + i0, l.I}};
+}
+
+// ---- prefill chunk -------------------------------------------------------------------------------------------------
+
+constexpr int kQ3MinAutoChunk = 128;
+constexpr int kQ3MaxAutoChunk = 2048;
+constexpr int kQ3MaxChunk = 4096;
+
+// Rows per sub-range of the chunked GDN prefill: a multiple of 64 (the WY chunk length), at most the batch.
+// Returns 0 when the batch is too small for the chunked path.
+inline int q3_wy_sub_rows(int max_batch, int requested) {
+    if (max_batch < 64) return 0;
+    const int want = requested > 0 ? requested : 512;
+    return std::max(64, (std::min(want, max_batch) / 64) * 64);
+}
+
+// Device bytes of the activation scratch that grows with the prefill chunk. Buffers that never live at the same time
+// share one allocation: the three wide projection outputs, and the GDN output with the attention output.
+struct Q3ScratchPerRow {
+    size_t hidden = 0, norm = 0, proj = 0, ab = 0, q = 0, gate = 0, attn_out = 0, o_out = 0, mlp_act = 0, mlp_out = 0;
+    size_t xi8 = 0, ids = 0;
+    size_t total() const {
+        return hidden + norm + proj + ab + q + gate + attn_out + o_out + mlp_act + mlp_out + xi8 + ids;
+    }
+};
+
+inline Q3ScratchPerRow q3_scratch_per_row(const Q3Dims& l) {
+    Q3ScratchPerRow r;
+    const size_t bf16 = 2;
+    r.hidden = (size_t)l.H * bf16;
+    r.norm = (size_t)l.H * bf16;
+    r.proj = (size_t)std::max({l.in_proj_n(), l.qkv_gate_n(), 2 * l.I}) * bf16;
+    r.ab = (size_t)2 * l.Hv * bf16;
+    r.q = (size_t)l.q_n() * bf16;
+    r.gate = (size_t)l.q_n() * bf16;
+    r.attn_out = (size_t)std::max(l.q_n(), l.hv_d()) * bf16;
+    r.o_out = (size_t)l.H * bf16;
+    r.mlp_act = (size_t)l.I * bf16;
+    r.mlp_out = (size_t)l.H * bf16;
+    r.xi8 = (size_t)std::max({l.H, l.I, l.hv_d(), l.q_n()});
+    r.ids = 2 * sizeof(int32_t) + sizeof(float);
+    return r;
+}
+
+// The largest chunk whose scratch fits. requested > 0 is honoured as given (the VRAM budget check then decides);
+// requested == 0 picks a power of two in [128, 2048]. free_bytes == 0 means the device did not report its memory.
+inline int q3_pick_prefill_chunk(int requested, size_t per_row_bytes, uint64_t free_bytes) {
+    if (requested < 0 || requested > kQ3MaxChunk)
+        throw std::runtime_error("Qwen3 hybrid --prefill-chunk must be in [1, " + std::to_string(kQ3MaxChunk) + "], got " +
+                                 std::to_string(requested));
+    if (requested > 0) return requested;
+    if (free_bytes == 0) return 512;
+    for (int c = kQ3MaxAutoChunk; c > kQ3MinAutoChunk; c /= 2) {
+        if ((uint64_t)per_row_bytes * (uint64_t)c <= free_bytes) return c;
+    }
+    return kQ3MinAutoChunk;
+}
+
+} // namespace xe2

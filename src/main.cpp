@@ -4374,7 +4374,7 @@ static void print_usage() {
         "                                       --max-seq >= 32768; int8 ~1/2 and int4 ~1/3.4 of bf16 KV bytes/tok)\n"
         "           [--dflash2 <drafter_dir> [--dflash2-lmhead <c_int4.safetensors>] [--draft-k 1..7]]\n"
         "           [--dflash [qwen4_drafter_dir] [--dflash-k 1..7] [--dflash-vocab-map <ids.i32>]] (alias --dflash-model; Qwen4 MoE, dense Gemma-4)\n"
-        "           [--dspark 1..7] [--suffix-draft 1..7] [--prefill-chunk N (Qwen4 MoE up to 8192)] [--bf16-hc] [--bf16-head] [--mtp-weights <file>] [--no-mtp] [--vram-cap <GiB>] [--moe-cache-slots <N|auto|off>] [--moe-cache-policy global|per-layer|rrip] [--moe-host-gb <GiB|auto>] [--prefix-cache-mb N] [--no-prefix-cache] [--no-update-check]\n           [--reasoning-effort off|low|high|xhigh] [--thinking-token-budget <N>] [--no-think]\n"
+        "           [--dspark 1..7] [--suffix-draft 1..7] [--prefill-chunk N (Qwen4 MoE up to 8192; Qwen3.5 hybrid up to 4096, default auto)] [--bf16-hc] [--bf16-head] [--mtp-weights <file>] [--no-mtp] [--vram-cap <GiB>] [--moe-cache-slots <N|auto|off>] [--moe-cache-policy global|per-layer|rrip] [--moe-host-gb <GiB|auto>] [--prefix-cache-mb N] [--no-prefix-cache] [--no-update-check]\n           [--reasoning-effort off|low|high|xhigh] [--thinking-token-budget <N>] [--no-think]\n"
         "           [--chat <text> [--system <text>] | --prompt <text> | --prompt-ids <csv> | --prompt-file <path>]\n"
         "           [--max-tokens 128] [--greedy | --temp T --top-p P --top-k K --seed S]\n"
         "           [--min-p P] [--presence-penalty P] [--frequency-penalty P] [--repetition-penalty P]\n"
@@ -4853,8 +4853,9 @@ static int run_main(int argc, char** original_argv) {
     if (max_concurrent > 8 && moe_cache.enabled) {
         throw std::runtime_error("--max-concurrent > 8 cannot combine with --moe-cache-slots (max 8 concurrent slots with MoE cache)");
     }
-    if (!qwen4_moe_type && prefill_chunk > 128) {
-        throw std::runtime_error("--prefill-chunk > 128 is only supported on qwen4_moe");
+    const bool qwen3_hybrid_type = (model_type == "qwen3_5" || model_type == "qwen3_5_text");
+    if (!qwen4_moe_type && !qwen3_hybrid_type && prefill_chunk > 128) {
+        throw std::runtime_error("--prefill-chunk > 128 is only supported on qwen4_moe and qwen3_5");
     }
     xe2::Q4KvQuant kv_quant = xe2::Q4KvQuant::Bf16;
     if (kv_quant_str == "int8") kv_quant = xe2::Q4KvQuant::Int8;
@@ -5337,13 +5338,92 @@ static int run_main(int argc, char** original_argv) {
         }
     }
 
+    auto make_http_cfg_for = [&](const std::string& device_name, uint64_t alloc_bytes) -> HttpServerConfig {
+        HttpServerConfig hc;
+        hc.host = host;
+        hc.port = port;
+        hc.cors_origin = cors_origin;
+        hc.model_id = served_model_name.empty() ? default_model_name(model_dir) : served_model_name;
+        hc.model_family = model_type;
+        hc.device_name = device_name;
+        hc.vram_gib = (double)alloc_bytes / (1024.0 * 1024.0 * 1024.0);
+        hc.max_seq = max_seq;
+        hc.sse_keep_alive_interval = sse_keep_alive_interval;
+        hc.default_sampling = sp;
+        hc.default_thinking = (model_type != "gemma4") ? enable_thinking : false;
+        hc.default_reasoning_effort = hc.default_thinking ? default_reasoning_effort : ThinkEffort::Off;
+        hc.default_thinking_token_budget = thinking_token_budget;
+        hc.api_key = api_key;
+        hc.idle_exit_seconds = idle_exit_seconds;
+        hc.version = XE_SERVE_VERSION;
+        return hc;
+    };
+
+    // Qwen3 hybrid sessions, shared by the single-GPU path and --tp 2 (rank 0 of the group drives its peer).
+    auto run_qwen3 = [&](xe2::Qwen3HybridEngine& engine, const auto& http_cfg) -> int {
+        const int chunk = engine.max_batch_;
+        if (no_graph) engine.use_graph_replay_ = false;
+        if (verify_w4a8) engine.verify_w4a8_ = true;
+        if (dpas_m1) engine.use_dpas_m1_ = true;
+        if (!dflash2_dir.empty()) {
+            if (draft_k < 1 || draft_k > 7) throw std::runtime_error("--draft-k must be in 1..7");
+            xe2::Qwen3DFlash2Drafter dflash2(engine, kernel_dir, dflash2_dir, dflash2_lmhead_path);
+            if (serve_mode) {
+                auto hcfg = http_cfg();
+                hcfg.prefix_cache = prefix_cache_enabled;
+                SimpleLivePrefixState live_state;
+                SimpleLivePrefixState* live_ptr = prefix_cache_enabled ? &live_state : nullptr;
+                return serve_or_repl(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
+                    GenerateStats st;
+                    SessionIO io = make_server_io(req, std::move(cb), st);
+                    if (io.structured || req.sampling.reports_logprobs())
+                        run_qwen3_hybrid_session(engine, req.prompt_ids, chunk, req.max_tokens,
+                            0, req.stop_on_eos, eos_ids, req.sampling, "", io, live_ptr);
+                    else
+                        run_qwen3_dflash2_session(engine, dflash2, req.prompt_ids, chunk, req.max_tokens,
+                                              draft_k, req.stop_on_eos, eos_ids, req.sampling, "", io, live_ptr);
+                    return st;
+                });
+            }
+            Tokenizer::StreamDecoder* dec = nullptr;
+            SessionIO io = make_cli_io(dec);
+            int rc = run_qwen3_dflash2_session(engine, dflash2, prompt, chunk, max_tokens,
+                                               draft_k, stop_on_eos, eos_ids, sp, dump_logits_path, io);
+            finish_cli_io(dec);
+            return rc;
+        }
+        if (serve_mode) {
+            auto hcfg = http_cfg();
+            hcfg.prefix_cache = prefix_cache_enabled;
+            SimpleLivePrefixState live_state;
+            SimpleLivePrefixState* live_ptr = prefix_cache_enabled ? &live_state : nullptr;
+            return serve_or_repl(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
+                GenerateStats st;
+                SessionIO io = make_server_io(req, std::move(cb), st);
+                run_qwen3_hybrid_session(engine, req.prompt_ids, chunk, req.max_tokens,
+                                         suffix_k, req.stop_on_eos, eos_ids, req.sampling, "", io, live_ptr);
+                return st;
+            });
+        }
+        Tokenizer::StreamDecoder* dec = nullptr;
+        SessionIO io = make_cli_io(dec);
+        int rc = run_qwen3_hybrid_session(engine, prompt, chunk, max_tokens,
+                                          suffix_k, stop_on_eos, eos_ids, sp, dump_logits_path, io);
+        finish_cli_io(dec);
+        return rc;
+    };
+
     if (tp_size > 1) {
-        if (model_type != "qwen4_moe") {
-            std::fprintf(stderr, "Error: --tp > 1 is currently supported on qwen4_moe (got %s)\n", model_type.c_str());
+        if (model_type != "qwen4_moe" && !qwen3_hybrid_type) {
+            std::fprintf(stderr, "Error: --tp > 1 is currently supported on qwen4_moe and qwen3_5 (got %s)\n", model_type.c_str());
+            return 1;
+        }
+        if (qwen3_hybrid_type && tp_size != 2) {
+            std::fprintf(stderr, "Error: --tp for qwen3_5 supports exactly 2 GPUs (got %d)\n", tp_size);
             return 1;
         }
         if (kv_dtype_str != "bf16") {
-            std::fprintf(stderr, "Qwen4 MoE engine supports --kv-dtype bf16 only\n");
+            std::fprintf(stderr, "%s supports --kv-dtype bf16 only\n", qwen3_hybrid_type ? "Qwen3Hybrid engine" : "Qwen4 MoE engine");
             return 1;
         }
         std::vector<int> dev_list;
@@ -5361,6 +5441,14 @@ static int run_main(int argc, char** original_argv) {
         }
         if ((int)dev_list.size() != tp_size) {
             throw std::runtime_error("--devices count must match --tp " + std::to_string(tp_size));
+        }
+        if (qwen3_hybrid_type) {
+            xe2::Qwen3HybridTPGroup group(dev_list, force_spirv, kernel_dir, model_dir, max_seq, prefill_chunk);
+            return run_qwen3(group.leader(), [&]() {
+                return make_http_cfg_for(group.leader_l0().device_name_ + " x" + std::to_string(tp_size) +
+                                             " (TP=" + std::to_string(tp_size) + ")",
+                                         group.alloc_device_bytes());
+            });
         }
         int chunk = (prefill_chunk > 0) ? prefill_chunk : ((max_seq >= 2048) ? 2048 : 1024);
         const bool kv_unified = (kv_unified_flag == 1) || (kv_unified_flag == -1 && max_concurrent > 1 && loop_depth <= 1);
@@ -5404,24 +5492,7 @@ static int run_main(int argc, char** original_argv) {
     l0.force_spirv_ = force_spirv;
 
     auto make_http_cfg = [&]() -> HttpServerConfig {
-        HttpServerConfig hc;
-        hc.host = host;
-        hc.port = port;
-        hc.cors_origin = cors_origin;
-        hc.model_id = served_model_name.empty() ? default_model_name(model_dir) : served_model_name;
-        hc.model_family = model_type;
-        hc.device_name = l0.device_name_;
-        hc.vram_gib = (double)l0.alloc_device_bytes_ / (1024.0 * 1024.0 * 1024.0);
-        hc.max_seq = max_seq;
-        hc.sse_keep_alive_interval = sse_keep_alive_interval;
-        hc.default_sampling = sp;
-        hc.default_thinking = (model_type != "gemma4") ? enable_thinking : false;
-        hc.default_reasoning_effort = hc.default_thinking ? default_reasoning_effort : ThinkEffort::Off;
-        hc.default_thinking_token_budget = thinking_token_budget;
-        hc.api_key = api_key;
-        hc.idle_exit_seconds = idle_exit_seconds;
-        hc.version = XE_SERVE_VERSION;
-        return hc;
+        return make_http_cfg_for(l0.device_name_, l0.alloc_device_bytes_);
     };
 
     if (model_type == "inkling2_loop") {
@@ -5662,62 +5733,13 @@ static int run_main(int argc, char** original_argv) {
         return rc;
     }
 
-    if (model_type == "qwen3_5" || model_type == "qwen3_5_text") {
+    if (qwen3_hybrid_type) {
         if (kv_dtype_str != "bf16") {
             std::fprintf(stderr, "Qwen3Hybrid engine currently supports --kv-dtype bf16 only (got %s)\n", kv_dtype_str.c_str());
             return 1;
         }
-        int chunk = (prefill_chunk > 0) ? prefill_chunk : 128;
-        xe2::Qwen3HybridEngine engine(l0, kernel_dir, model_dir, max_seq);
-        if (no_graph) engine.use_graph_replay_ = false;
-        if (verify_w4a8) engine.verify_w4a8_ = true;
-        if (dpas_m1) engine.use_dpas_m1_ = true;
-        if (!dflash2_dir.empty()) {
-            if (draft_k < 1 || draft_k > 7) throw std::runtime_error("--draft-k must be in 1..7");
-            xe2::Qwen3DFlash2Drafter dflash2(engine, kernel_dir, dflash2_dir, dflash2_lmhead_path);
-            if (serve_mode) {
-                auto hcfg = make_http_cfg();
-                hcfg.prefix_cache = prefix_cache_enabled;
-                SimpleLivePrefixState live_state;
-                SimpleLivePrefixState* live_ptr = prefix_cache_enabled ? &live_state : nullptr;
-                return serve_or_repl(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
-                    GenerateStats st;
-                    SessionIO io = make_server_io(req, std::move(cb), st);
-                    if (io.structured || req.sampling.reports_logprobs())
-                        run_qwen3_hybrid_session(engine, req.prompt_ids, chunk, req.max_tokens,
-                            0, req.stop_on_eos, eos_ids, req.sampling, "", io, live_ptr);
-                    else
-                        run_qwen3_dflash2_session(engine, dflash2, req.prompt_ids, chunk, req.max_tokens,
-                                              draft_k, req.stop_on_eos, eos_ids, req.sampling, "", io, live_ptr);
-                    return st;
-                });
-            }
-            Tokenizer::StreamDecoder* dec = nullptr;
-            SessionIO io = make_cli_io(dec);
-            int rc = run_qwen3_dflash2_session(engine, dflash2, prompt, chunk, max_tokens,
-                                               draft_k, stop_on_eos, eos_ids, sp, dump_logits_path, io);
-            finish_cli_io(dec);
-            return rc;
-        }
-        if (serve_mode) {
-            auto hcfg = make_http_cfg();
-            hcfg.prefix_cache = prefix_cache_enabled;
-            SimpleLivePrefixState live_state;
-            SimpleLivePrefixState* live_ptr = prefix_cache_enabled ? &live_state : nullptr;
-            return serve_or_repl(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
-                GenerateStats st;
-                SessionIO io = make_server_io(req, std::move(cb), st);
-                run_qwen3_hybrid_session(engine, req.prompt_ids, chunk, req.max_tokens,
-                                         suffix_k, req.stop_on_eos, eos_ids, req.sampling, "", io, live_ptr);
-                return st;
-            });
-        }
-        Tokenizer::StreamDecoder* dec = nullptr;
-        SessionIO io = make_cli_io(dec);
-        int rc = run_qwen3_hybrid_session(engine, prompt, chunk, max_tokens,
-                                          suffix_k, stop_on_eos, eos_ids, sp, dump_logits_path, io);
-        finish_cli_io(dec);
-        return rc;
+        xe2::Qwen3HybridEngine engine(l0, kernel_dir, model_dir, max_seq, prefill_chunk);
+        return run_qwen3(engine, make_http_cfg);
     }
 
     if (model_type == "llama" || model_type == "qwen3") {

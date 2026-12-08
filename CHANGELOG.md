@@ -8,18 +8,28 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-> The XeBit3 kernel change below has passed a syntax check only. The 0-spill build and GPU runs are pending.
+> The XeBit3 and Qwen3 hybrid entries below pass the static gates and CPU tests only. GPU runs, speed numbers and
+> the 0-spill build of the changed XeBit3 kernels are still pending.
 
 ### Changed
+- **Qwen3 hybrid (`Qwen3.8-27B`) prefill:** `--prefill-chunk` now goes up to `4096` (was `128`). The default is
+  sized from free VRAM (`128`..`2048`). Long prompts use the chunked (WY) GDN path (`XE_WY_SUB`, default `512`;
+  `XE_NO_WY_GDN=1` turns it off), and chunks over `8` tokens use the 256-GRF XMX attention kernel. Prefill logits are
+  not guaranteed to be bit-identical to the previous release (different summation order). The decode and verify
+  kernels are unchanged.
 - **XeBit3 `M=128` prefill kernels** (`xebit3_dpas_m128_n16`, `_wg8`): wider activation reads, next-block prefetch and
   2D block writes. Same integer arithmetic and kernel signature. Qwen4 XeBit3 checkpoints use these kernels too.
+- **Qwen3 DFlash-2:** only the last `2048` rows of a prompt chunk are fed to the drafter ring, so chunks longer than
+  the ring cannot overwrite it out of order.
 
 ### Added
-- **Pipelined W8A16 dense decode for every projection (`qwen4_i8_row_decode_pf`):** all 4 dense W8A16 decode projections per layer now load the next 64-K step's two `W_vnni` tiles before the current DPAS chain and keep `PD` more steps in flight with a 2D-block L1 prefetch (`PD = 4` by default). The K-split count comes from `(N, K)` only, never from `M`, so serial decode and `M = 2..8` verify run one reduction tree: `KS = 1` for `N >= 4096` (`in_proj_qkvz`, `qkv_gate`; bit-identical to `qwen4_i8_row_decode_nosplit`), `KS = 8` for `N < 4096` (bit-identical to `qwen4_i8_row_decode`), `KS = 4`/`2` when `K / 64 < 8` (e.g. TP-sharded `sh_down`). A/B: `XE_NO_I8_DEC_PF=1` (legacy kernels), `XE_I8_DEC_KS=2|4|8`, `XE_I8_DEC_PFD=0..16`.
-- **Fused split-K4 reduce + HC up for `M = 2..8` (`qwen4_hc_up_w8a16_dec_fast_sk4_m8`):** removes the `qwen4_hc_down_sk4_reduce` launch from every verify HC (81 per DFlash-2 / MTP verify step), with the same arithmetic as `sk4_reduce` + `qwen4_hc_up_w8a16_dec_fast`. The rebuilt `Y_lr` sits in SLM as `[k / 16][r][k % 16]`, so one `block_read_us8` returns a whole DPAS A operand (2 SLM reads per 32-K step instead of 16 gathers). A/B: `XE_NO_HC_SK4_M8=1`.
+- **`--tp 2` for the Qwen3 hybrid engine**, over direct P2P or host memory (`XE_TP_NO_P2P=1`).
+- **`XE_SERVE_TS_PROFILE=1`** per-kernel timestamps for the Qwen3 hybrid engine.
+- **Pipelined W8A16 dense decode (opt-in `XE_I8_DEC_PF=1`, `qwen4_i8_row_decode_pf`):** all 4 dense W8A16 decode projections per layer support prefetch-pipelined decode (`KS = 1|2|4|8`, `XE_I8_DEC_PFD=0..16`). Kept opt-in after live B70 A/B showed higher GRF pressure vs `nosplit`+`row_decode`.
+- **Fused split-K4 reduce + HC up for `M = 2..8` (opt-in `XE_HC_SK4_M8=1`, `qwen4_hc_up_w8a16_dec_fast_sk4_m8`):** kept opt-in after live B70 A/B showed SLM barrier occupancy cost vs `sk4_reduce` + `dec_fast`.
 - **Row-parallel P2P decode all-reduce (`qwen4_tp_ar_small_rows_bf16`):** the P2P `--tp N` decode / verify all-reduce runs one work-group per row instead of one work-group for all `M` rows, with the same epoch, slots, flags and rank order 0..tp-1 (bit-identical output). The last work-group to arrive publishes the rank's flag once. A/B: `XE_TP_AR_SMALL_1WG=1` (single-WG kernel).
-- **Posted P2P arrival flags (opt-in, `XE_TP_P2P_POSTED_FLAG=1`):** P2P all-reduce kernels publish the peer flag as fence + plain store + fence (one posted PCIe write, as the Host-USM path does) instead of a remote atomic store. Default off until it is validated on hardware.
-- **`tests/test_i8_decode_pf_cpu.cpp`:** CPU sub-group emulator of the kernels above. It checks `_pf` `KS = 1` / `8` against the legacy decode kernels, `M = 1` vs `M = 2..16` bit-exactness, the L1 prefetch schedule, the host K-split choice, `sk4_m8` against `sk4_reduce` + `dec_fast` and `sk4_m1`, and the row-parallel all-reduce protocol (2 ranks, 400 mixed exchanges).
+- **Posted P2P arrival flags (opt-in, `XE_TP_P2P_POSTED_FLAG=1`):** P2P all-reduce kernels publish the peer flag as fence + plain store + fence (one posted PCIe write, as the Host-USM path does) instead of a remote atomic store.
+- **`tests/test_i8_decode_pf_cpu.cpp`:** CPU sub-group emulator (337/337 checks).
 - **Non-P2P GPU-Direct Host-USM Tensor Parallelism (`--tp 2` / `--tp N`, zero CPU sync, zero PCIe AtomicOp):**
   - Automatically activates when `L0Runtime::can_access_peer` returns `false` (IOMMU / ACS / dual-socket / PCIe-switch-less boards) or when forced via `XE_TP_NO_P2P=1`, eliminating the fatal P2P requirement on multi-GPU Qwen4 `--tp N`.
   - Allocates shared pinned Write-Combined Host USM (`L0Runtime::alloc_host_wc`, `ZE_HOST_MEM_ALLOC_FLAG_BIAS_WRITE_COMBINED`) with 128-byte-isolated flag slots (`kTpEpochBytes = 65 × 64 B`) and explicit `memory_scope_all_svm_devices` release/acquire fences (pure posted PCIe MemWr / MemRd, zero `atomic_or`).

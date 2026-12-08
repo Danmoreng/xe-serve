@@ -351,7 +351,8 @@ void Qwen3DFlash2Drafter::load_config_and_weights(const std::string& draft_dir,
 }
 
 void Qwen3DFlash2Drafter::alloc_scratch() {
-    size_t max_ctx = (size_t)target_.max_batch_;
+    // ingest_context() never processes more than ring_cap_ rows; the draft block itself needs up to 16 act-quant rows.
+    size_t max_ctx = (size_t)std::clamp(target_.max_batch_, 16, ring_cap_);
     size_t H = (size_t)cfg_.hidden_size;
     size_t I = (size_t)cfg_.intermediate_size;
     size_t kv_dim = (size_t)cfg_.num_kv_heads * 128;
@@ -443,11 +444,17 @@ void Qwen3DFlash2Drafter::ingest_context(int pos0, int n_ctx) {
     if (n_ctx <= 0) return;
     const int H = cfg_.hidden_size;
     const int fc_K = (int)cfg_.target_layer_ids.size() * H;
+    // The context KV is a ring of ring_cap_ positions. A longer chunk would write a slot twice in one launch (a race),
+    // and only the last ring_cap_ rows can be attended to anyway.
+    const int skip = std::max(0, n_ctx - ring_cap_);
+    pos0 += skip;
+    n_ctx -= skip;
+    void* taps = static_cast<uint16_t*>(target_.d_aux_taps_) + (size_t)skip * fc_K;
 
     uint32_t gx = (uint32_t)((H + 63) / 64);
     uint32_t gy = (uint32_t)((n_ctx + 63) / 64);
     l0_.launch(k_bf16_m64_, gx, gy, 1, 64, 1, 1,
-               target_.d_aux_taps_, fc_weight_, d_fc_out_, n_ctx, H, fc_K);
+               taps, fc_weight_, d_fc_out_, n_ctx, H, fc_K);
 
     l0_.launch(k_rmsnorm_, (uint32_t)n_ctx, 1, 1, 256, 1, 1,
                d_fc_out_, hidden_norm_w_, d_ctx_norm_, H, cfg_.rms_norm_eps);
