@@ -1,6 +1,7 @@
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
+#pragma OPENCL EXTENSION cl_intel_subgroups_char : enable
 
 // Upper bound on routed experts per token for the one-subgroup-per-expert decode reducers
 // (local size = 16 * top_k <= 256 threads). Qwen4-35B-A3B runs top_k = 8, Flash-Next top_k = 10.
@@ -597,8 +598,11 @@ kernel void qwen4_moe_silu_actq8_had128(
     // Single-pass for I % 128 == 0, I <= 2048 (1 block of 128 per SG, Local = (I/8) threads)!
     int n_sg = I >> 7;
     int base = sg << 7;
+    // Signs and output move as one sub-group block message each: lane l, element j of a uchar block message is
+    // byte j * 16 + l, the layout of the FWHT registers.
     ushort8 graw = intel_sub_group_block_read_us8(g_row + base);
     ushort8 uraw = intel_sub_group_block_read_us8(u_row + base);
+    const uchar8 sraw = intel_sub_group_block_read_uc8((global const uchar*)Signs + base);
     float v[8];
     float lmax = 0.0f;
     #pragma unroll
@@ -610,7 +614,7 @@ kernel void qwen4_moe_silu_actq8_had128(
         uint bits = as_uint(act);
         uint lsb  = (bits >> 16) & 1u;
         ushort bf = (ushort)((bits + 0x7FFFu + lsb) >> 16);
-        v[j] = intel_convert_as_bfloat16_float(bf) * (float)Signs[base + j * 16 + lane];
+        v[j] = intel_convert_as_bfloat16_float(bf) * (float)(char)sraw[j];
     }
     q4_fwht128_sg16(v, lane);
     #pragma unroll
@@ -618,22 +622,14 @@ kernel void qwen4_moe_silu_actq8_had128(
     lmax = sub_group_reduce_max(lmax);
     if (lane == 0) slm_max[sg] = lmax;
     barrier(CLK_LOCAL_MEM_FENCE);
-    if (sg == 0) {
-        float t = (lane < n_sg) ? slm_max[lane] : 0.0f;
-        t = sub_group_reduce_max(t);
-        if (lane == 0) {
-            float amax = fmax(t, 1e-12f);
-            slm_max[0] = amax;
-            Sx[idx] = amax / 127.0f;
-        }
-    }
-    barrier(CLK_LOCAL_MEM_FENCE);
-    float inv_s = 127.0f / slm_max[0];
+    // Every sub-group folds the (read-only from here) block maxima itself: no second barrier.
+    const float amax = fmax(sub_group_reduce_max((lane < n_sg) ? slm_max[lane] : 0.0f), 1e-12f);
+    if (sg == 0 && lane == 0) Sx[idx] = amax / 127.0f;
+    const float inv_s = 127.0f / amax;
+    uchar o[8];
     #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        int q = (int)rint(clamp(v[j] * inv_s, -127.0f, 127.0f));
-        d_row[base + j * 16 + lane] = (char)q;
-    }
+    for (int j = 0; j < 8; ++j) o[j] = (uchar)(char)(int)rint(clamp(v[j] * inv_s, -127.0f, 127.0f));
+    intel_sub_group_block_write_uc8((global uchar*)d_row + base, vload8(0, o));
 }
 
 // =========================================================================
