@@ -3198,8 +3198,30 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
                    M, cfg_.rms_norm_eps);
     }
 
-    // 3. Attention: exact dense shortcut for pos_max < 2051, exact QSA sparse beyond!
-    if (!use_sparse) {
+    // 3. Attention: keep the chunk at its original size while switching attention modes at the
+    // exact dense/sparse boundary. The first dense rows never need index scores or a tile union.
+    const int pos0_hint = (M > max_decode_batch_ && pos_max_hint >= 0) ? pos_max_hint - M + 1 : -1;
+    const bool split_dense_sparse = M > max_decode_batch_ && pos0_hint >= 0 &&
+                                    pos0_hint < 2051 && pos_max_hint >= 2051;
+    const int m_dense = split_dense_sparse ? std::min(M, ((2051 - pos0_hint) & ~7)) : 0;
+    const int sparse_q_off = m_dense;
+    const int sparse_m = M - sparse_q_off;
+    if (m_dense > 0) {
+        const uint32_t dense_tiles = (uint32_t)((m_dense + 7) / 8);
+        for (int hb = 0; hb < gqa; hb += 8) {
+            if (kv_int8_) {
+                l0_.launch(k_qsa_xmx_pre_v2_i8_, dense_tiles, (uint32_t)Hkv, 1, 256, 1, 1,
+                           d_q_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale,
+                           d_qsa_union_g_, d_qsa_union_mask_, d_qsa_union_cnt_,
+                           d_positions_, d_attn_out_, m_dense, Hq, Hkv, scale, 0, hb);
+            } else {
+                l0_.launch(k_qsa_xmx_pre_v2_, dense_tiles, (uint32_t)Hkv, 1, 256, 1, 1,
+                           d_q_, lw.k_cache, lw.v_cache, d_qsa_union_g_, d_qsa_union_mask_, d_qsa_union_cnt_,
+                           d_positions_, d_attn_out_, m_dense, Hq, Hkv, scale, 0, hb);
+            }
+        }
+    }
+    if (!use_sparse && m_dense == 0) {
         if (M > max_decode_batch_) {
             int sp0 = 0;
             for (int hb = 0; hb < gqa; hb += 8) {
@@ -3235,6 +3257,7 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
         }
     } else {
         int score_stride = bucket_score_stride(bucket);
+        const int q_end = sparse_q_off + sparse_m;
         if (M > max_decode_batch_ && pos_max_hint >= 0) {
             const int max_g = (max_seq_ + cfg_.indexer_compress_ratio - 1) / cfg_.indexer_compress_ratio;
             const int exact_g = (pos_max_hint + 1) >> 2;
@@ -3246,8 +3269,8 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
             if (score_stride > 49152) q_tile = 32;
             else if (score_stride > 24576) q_tile = 64;
         }
-        for (int q0 = 0; q0 < M; q0 += q_tile) {
-            int qm = std::min(q_tile, M - q0);
+        for (int q0 = sparse_q_off; q0 < q_end; q0 += q_tile) {
+            int qm = std::min(q_tile, q_end - q0);
             void* iq_tile  = static_cast<uint16_t*>(d_idx_q_) + (size_t)q0 * cfg_.idx_q_dim();
             void* pos_tile = static_cast<int*>(d_positions_) + q0;
             void* sel_tile = static_cast<int*>(d_idx_sel_) + (size_t)q0 * cfg_.idx_sel_groups();
@@ -3262,20 +3285,24 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
                        d_idx_scores_, pos_tile, sel_tile, score_stride);
         }
         if (M > max_decode_batch_) {
-            uint32_t n_tiles = (uint32_t)((M + 7) / 8);
+            uint32_t n_tiles = (uint32_t)((sparse_m + 7) / 8);
+            auto* idx_sel_sparse = static_cast<int*>(d_idx_sel_) + (size_t)sparse_q_off * cfg_.idx_sel_groups();
+            auto* positions_sparse = static_cast<int*>(d_positions_) + sparse_q_off;
+            auto* q_sparse = static_cast<uint16_t*>(d_q_) + (size_t)sparse_q_off * Hq * D;
+            auto* attn_sparse = static_cast<uint16_t*>(d_attn_out_) + (size_t)sparse_q_off * Hq * D;
             l0_.launch(k_qsa_tile8_union_, n_tiles, 1, 1, 256, 1, 1,
-                       d_idx_sel_, d_positions_, d_qsa_union_g_, d_qsa_union_mask_, d_qsa_union_cnt_, M);
+                       idx_sel_sparse, positions_sparse, d_qsa_union_g_, d_qsa_union_mask_, d_qsa_union_cnt_, sparse_m);
             int sp1 = 1;
             for (int hb = 0; hb < gqa; hb += 8) {
                 if (kv_int8_) {
                     l0_.launch(k_qsa_xmx_pre_v2_i8_, n_tiles, (uint32_t)Hkv, 1, 256, 1, 1,
-                               d_q_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale,
+                               q_sparse, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale,
                                d_qsa_union_g_, d_qsa_union_mask_, d_qsa_union_cnt_,
-                               d_positions_, d_attn_out_, M, Hq, Hkv, scale, sp1, hb);
+                               positions_sparse, attn_sparse, sparse_m, Hq, Hkv, scale, sp1, hb);
                 } else {
                     l0_.launch(k_qsa_xmx_pre_v2_, n_tiles, (uint32_t)Hkv, 1, 256, 1, 1,
-                               d_q_, lw.k_cache, lw.v_cache, d_qsa_union_g_, d_qsa_union_mask_, d_qsa_union_cnt_,
-                               d_positions_, d_attn_out_, M, Hq, Hkv, scale, sp1, hb);
+                               q_sparse, lw.k_cache, lw.v_cache, d_qsa_union_g_, d_qsa_union_mask_, d_qsa_union_cnt_,
+                               positions_sparse, attn_sparse, sparse_m, Hq, Hkv, scale, sp1, hb);
                 }
             }
         } else {
