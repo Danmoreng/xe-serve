@@ -1939,7 +1939,7 @@ static void put_qwen4_midprompt_snapshot(xe2::Q4PrefixCache& cache, EngineT& eng
                                          std::span<const xe2::Qwen4ImageKey> images) {
     const int take = plan.checkpoint_len(len, chunk_cap);
     if (take <= 0 || !xe2::q4_image_prefix_boundary(images, take, with_mtp) ||
-        !cache.len_possible(take, with_mtp, false) || engine.prefix_snapshot_bytes(take, with_mtp) > cache.max_bytes())
+        engine.prefix_snapshot_bytes(take, with_mtp) > cache.max_bytes())
         return;
     try {
         std::vector<int32_t> prefix(prompt.begin(), prompt.begin() + take);
@@ -2282,7 +2282,6 @@ private:
     void save_dflash_snapshot(Job& job, int len) {
         auto& df = *job.dflash;
         if (len <= 0 || !xe2::q4_image_prefix_boundary(job.vision.keys, len, false) ||
-            !prefix_cache_->len_possible(len, false, true) ||
             engine_.prefix_snapshot_bytes(len, false) + df.kv_snapshot_bytes(len) > prefix_cache_->max_bytes()) return;
         try {
             auto entry = engine_.capture_prefix_prefix(job.req.prompt_ids, len, false);
@@ -2908,7 +2907,6 @@ private:
                         job->req.system_prefix_tokens,
                         [this, &job, pc_on](int len) {
                             if (!pc_on || len <= 0) return false;
-                            if (!prefix_cache_->len_possible(len, job->mtp_ready, job->dflash != nullptr)) return false;
                             const size_t draft_bytes = job->dflash ? job->dflash->kv_snapshot_bytes(len) : 0;
                             return engine_.prefix_snapshot_bytes(len, job->mtp_ready) + draft_bytes <= prefix_cache_->max_bytes();
                         });
@@ -2975,7 +2973,6 @@ private:
                     ch = xe2::q4_vision_chunk_tokens(
                         j->prefill_pos, ch, eff_chunk, j->vision.keys, j->mtp_ready, j->tier2,
                         [&](int len) {
-                            if (!prefix_cache_->len_possible(len, j->mtp_ready, j->dflash != nullptr)) return false;
                             const size_t draft_bytes = j->dflash ? j->dflash->kv_snapshot_bytes(len) : 0;
                             return engine_.prefix_snapshot_bytes(len, j->mtp_ready) + draft_bytes <= prefix_cache_->max_bytes();
                         });
@@ -3416,7 +3413,6 @@ static int run_qwen4_session(EngineT& engine,
     auto snapshot_fits = [&](int len) {
         if (!pc_on || len <= 0) return false;
         if (!xe2::q4_image_prefix_boundary(image_keys, len, use_mtp_early)) return false;
-        if (!prefix_cache->len_possible(len, use_mtp_early, false)) return false;
         return engine.prefix_snapshot_bytes(len, use_mtp_early) <= prefix_cache->max_bytes();
     };
     xe2::Tier2CheckpointPlan plan = xe2::Tier2CheckpointPlan::make(
@@ -3954,7 +3950,6 @@ static int run_qwen4_dflash2_session(EngineT& engine,
     // whose capture cannot fit the budget runs unperturbed instead of regrouping its GDN rows.
     auto snapshot_fits = [&](int len) {
         if (!pc_on || len <= 0) return false;
-        if (!prefix_cache->len_possible(len, false, true)) return false;
         return engine.prefix_snapshot_bytes(len, false) + df.kv_snapshot_bytes(len) <= prefix_cache->max_bytes();
     };
     xe2::Tier2CheckpointPlan plan = xe2::Tier2CheckpointPlan::make(
@@ -4030,7 +4025,6 @@ static int run_qwen4_dflash2_session(EngineT& engine,
             if (take > 0 &&
                 df_ingest.ring_complete(take, df.cfg().sliding_window) &&
                 xe2::q4_image_prefix_boundary(image_keys, take, false) &&
-                prefix_cache->len_possible(take, false, true) &&
                 engine.prefix_snapshot_bytes(take, false) + df.kv_snapshot_bytes(take) <= prefix_cache->max_bytes()) {
                 try {
                     auto entry = engine.capture_prefix_prefix(prompt, take, false);
@@ -5202,6 +5196,7 @@ static int run_main(int argc, char** original_argv) {
             xe2::Q4PrefixCache prefix_cache(prefix_cache_enabled, prefix_cache_mb);
             hcfg.prefix_cache = prefix_cache.enabled();
             hcfg.prefix_cache_bytes = [&prefix_cache] { return prefix_cache.cur_bytes(); };
+            hcfg.prefix_cache_refusals = [&prefix_cache] { return prefix_cache.capture_refusal_stats(); };
             hcfg.vision = (vision_enc != nullptr);
             hcfg.vision_vram_mib = vision_vram_mib;
             hcfg.loop_depth = tp_engine.ranks_[0]->has_loop_adapter() ? tp_engine.ranks_[0]->loop_depth() : 1;
@@ -5580,6 +5575,7 @@ static int run_main(int argc, char** original_argv) {
             xe2::Q4PrefixCache prefix_cache(prefix_cache_enabled, prefix_cache_mb);
             hcfg.prefix_cache = prefix_cache.enabled();
             hcfg.prefix_cache_bytes = [&prefix_cache] { return prefix_cache.cur_bytes(); };
+            hcfg.prefix_cache_refusals = [&prefix_cache] { return prefix_cache.capture_refusal_stats(); };
             hcfg.vision = (vision_enc != nullptr);
             hcfg.vision_vram_mib = vision_vram_mib;
             hcfg.loop_depth = engine.has_loop_adapter() ? engine.loop_depth() : 1;

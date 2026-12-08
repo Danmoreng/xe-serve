@@ -241,6 +241,13 @@ struct Q4LiveSlotState {
 // ---------------------------------------------------------------------------
 class Q4PrefixCache;
 
+// Snapshot of the capture-refusal counters held by Q4PrefixCache, for /metrics reporting.
+struct Q4CaptureRefusalStats {
+    uint64_t count = 0;            // put() calls declined for exceeding the budget
+    uint64_t max_bytes = 0;        // largest refused snapshot, in bytes
+    uint64_t max_tokens = 0;       // prefix length of that largest refusal
+};
+
 inline bool q4_natural_boundary(int len, int split) {
     return (split > 0 && len >= split) ? ((len - split) % 64) == 0 : (len % 64) == 0;
 }
@@ -436,10 +443,6 @@ class Q4PrefixCache {
     uint64_t tick_ = 0;
     std::vector<std::shared_ptr<Q4PrefixEntry>> entries_;
     std::unordered_map<const void*, size_t> block_refs_;
-    // Smallest prefix length whose snapshot exceeded max_bytes_, per (has_mtp, has_dflash).
-    int min_rejected_len_[2][2] = {{std::numeric_limits<int>::max(), std::numeric_limits<int>::max()},
-                                   {std::numeric_limits<int>::max(), std::numeric_limits<int>::max()}};
-
     template <typename Fn>
     static void for_each_cow_block(const Q4PrefixEntry& e, Fn&& fn) {
         auto visit_buf = [&](const Q4CowBuf& cb) {
@@ -553,16 +556,20 @@ class Q4PrefixCache {
         }
     }
 
-    void record_rejected(const Q4PrefixEntry& e) {
-        int& m = min_rejected_len_[e.has_mtp ? 1 : 0][e.has_dflash ? 1 : 0];
-        m = std::min(m, (int)e.tokens.size());
-    }
-
 public:
     uint64_t hits_live = 0;
     uint64_t hits_snap = 0;
     uint64_t misses = 0;
     uint64_t saved_tokens = 0;
+    // Capture refusals: put() declined an entry because its snapshot exceeded max_bytes().
+    // Distinct from a lookup miss. A refusal used to also set a permanent length floor that
+    // suppressed every longer capture, so these two numbers together are what tell an operator
+    // whether the budget is actually binding on this workload. `capture_refused_max_bytes` is the
+    // largest refused snapshot seen, which is the figure a --prefix-cache-mb increase would have
+    // to clear.
+    uint64_t capture_refused = 0;
+    uint64_t capture_refused_max_bytes = 0;
+    uint64_t capture_refused_max_tokens = 0;
 
     // Host-RAM LRU budget from MemAvailable (bytes):
     //   - < 8 GiB available -> 0 (safe on 8-16 GB RAM hosts; Tier-1 live GPU slot reuse still stays ON!)
@@ -612,18 +619,18 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         return entries_.size();
     }
+    // Capture-refusal telemetry for /metrics. A refusal is put() declining an over-budget
+    // snapshot; it is not a lookup miss. Reported together so an operator can tell whether the
+    // host-RAM budget is binding, which no existing metric reveals.
+    Q4CaptureRefusalStats capture_refusal_stats() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return Q4CaptureRefusalStats{capture_refused, capture_refused_max_bytes, capture_refused_max_tokens};
+    }
 
     bool should_save(int n_prompt, int matched_len) const {
         if (!enabled_ || max_bytes_ == 0) return false;
         if (n_prompt < 32) return false;
         return (n_prompt - matched_len) >= 16;
-    }
-
-    // False when a snapshot of this length (or a longer one) is known not to fit the budget: the
-    // capture (a device sync plus a host copy) can be skipped.
-    bool len_possible(int len, bool need_mtp, bool need_dflash) const {
-        std::lock_guard<std::mutex> lk(mu_);
-        return len < min_rejected_len_[need_mtp ? 1 : 0][need_dflash ? 1 : 0];
     }
 
     // Exact-key lookup: an entry whose first `len` tokens are `tokens` and whose flags match is stored.
@@ -705,8 +712,20 @@ public:
         entry->recompute_bytes();
         std::lock_guard<std::mutex> lk(mu_);
         if (entry->total_bytes > max_bytes_) {
-            // Snapshot bytes only grow with the prefix length: a longer capture cannot fit either.
-            record_rejected(*entry);
+            // Refuse this capture. Deliberately NOT recorded as a length floor: snapshot bytes are
+            // not monotonic in the prefix length. Qwen4DFlash2Drafter::kv_ring_bytes clamps at
+            // ring_cap_, so the DFlash K/V contribution is flat beyond the window, and the rank
+            // KV is COW-shared with whatever is already resident. A capture refused at length N
+            // therefore says nothing about length N+k, and an earlier floor permanently suppressed
+            // every longer capture for that (has_mtp, has_dflash) pair. Callers compute the exact
+            // estimate themselves (prefix_snapshot_bytes plus the drafter's kv_snapshot_bytes) and
+            // compare it against max_bytes() before attempting a capture; that estimate is pure
+            // arithmetic with no device sync, so no length hint is needed to avoid the work.
+            ++capture_refused;
+            if (entry->total_bytes > capture_refused_max_bytes) {
+                capture_refused_max_bytes = entry->total_bytes;
+                capture_refused_max_tokens = (uint64_t)entry->tokens.size();
+            }
             return false;
         }
         // Distinct image bytes can share all token IDs, including the image placeholders.
