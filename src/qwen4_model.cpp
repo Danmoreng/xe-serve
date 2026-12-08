@@ -2148,7 +2148,7 @@ void Qwen4Engine::alloc_scratch_and_kv() {
         std::memset(h_emb_prefetch_, 0, (size_t)M * H * 2);
         std::memset(h_ple_prefetch_, 0, (size_t)M * ple_dim * 2);
     }
-    h_commit_pos_stage_ = static_cast<int*>(l0_.alloc_host((size_t)max_decode_batch_ * sizeof(int), 64));
+    h_commit_pos_stage_ = static_cast<int*>(l0_.alloc_host(8ULL * (size_t)max_decode_batch_ * sizeof(int), 64));
     h_mrope_stage_ = static_cast<int*>(l0_.alloc_host((size_t)M * 3u * sizeof(int), 64));
     h_out_tok_   = static_cast<int*>(l0_.alloc_host((size_t)max_decode_batch_ * sizeof(int), 64));
     h_topk_val_  = static_cast<float*>(l0_.alloc_host((size_t)max_decode_batch_ * 64 * sizeof(float), 64));
@@ -2884,7 +2884,9 @@ void Qwen4Engine::gather_host_inputs(const int* tok_ids, int pos0, int M, bool c
 
 void Qwen4Engine::stage_commit_positions(const int* tok_ids, int pos0, int n_commit) {
     check_not_poisoned();
-    l0_.wait_submission(commit_stage_seq_); // previous deferred commit graph still reads h_commit_pos_stage_
+    const int cslot = commit_stage_slot();
+    l0_.wait_submission(commit_stage_seq_[cslot]); // previous deferred commit graph for this slot still reads its slice
+    int* dst = h_commit_pos_stage_ + (size_t)cslot * (size_t)max_decode_batch_;
     if ((int)token_history_.size() < pos0 + n_commit) {
         token_history_.resize((size_t)(pos0 + n_commit), cfg_.eos_token_id);
     }
@@ -2893,7 +2895,7 @@ void Qwen4Engine::stage_commit_positions(const int* tok_ids, int pos0, int n_com
         if (tid < 0 || tid >= cfg_.vocab_size) throw std::runtime_error("Token ID out of range");
         int pos = pos0 + m;
         token_history_[pos] = tid;
-        h_commit_pos_stage_[m] = pos;
+        dst[m] = pos;
     }
 }
 
@@ -6490,7 +6492,10 @@ void Qwen4Engine::forward_batch(const int* tok_ids, const int* positions, int M,
 }
 
 void Qwen4Engine::enqueue_commit_body(int n_commit, int verify_row) {
-    l0_.h2d(d_positions_, h_commit_pos_stage_, (size_t)n_commit * sizeof(int));
+    // Explicit barrier so back-to-back deferred multi-slot commits on the replay queue never overlap d_positions_/scratch.
+    l0_.barrier();
+    const int* pos_src = h_commit_pos_stage_ + (size_t)commit_stage_slot() * (size_t)max_decode_batch_;
+    l0_.h2d(d_positions_, pos_src, (size_t)n_commit * sizeof(int));
     {
         const auto& lw = layers_[cfg_.ple_layer_idx];
         int commit_only_1 = 1;
@@ -6539,17 +6544,18 @@ void Qwen4Engine::commit_verify(const int* tok_ids, int pos0, int n_commit, bool
         throw std::runtime_error("commit_verify n_commit out of range");
     }
     stage_commit_positions(tok_ids, pos0, n_commit);
-    if (use_graph_replay_ && !l0_.ts_enabled_ && active_slot_ >= 0 && active_slot_ < 8 && verify_row < 8 && n_commit <= 8) {
+    if (use_graph_replay_ && !l0_.ts_enabled_ && active_slot_ >= 0 && active_slot_ < 8 && verify_row < 32 && n_commit <= 8) {
         if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
         ze_command_list_handle_t g = get_or_record_commit_graph(n_commit, verify_row);
         if (defer) {
             l0_.submit_recorded(g);
-            commit_stage_seq_ = l0_.defer_last_submission();
+            commit_stage_seq_[commit_stage_slot()] = l0_.defer_last_submission();
         } else {
             l0_.execute_recorded(g);
         }
         return;
     }
+    l0_.drain_deferred();
     enqueue_commit_body(n_commit, verify_row);
     l0_.sync();
     imm_dirty_ = false;
@@ -6928,11 +6934,12 @@ void Qwen4Engine::finish_forward_batch_sync(int M, bool compute_lm_head, bool is
 void Qwen4Engine::submit_commit_async(int n_commit, int verify_row) {
     check_not_poisoned();
     if (use_graph_replay_ && !l0_.ts_enabled_ && active_slot_ >= 0 && active_slot_ < 8 &&
-        verify_row >= 0 && verify_row < 8 && n_commit >= 1 && n_commit <= 8) {
+        verify_row >= 0 && verify_row < 32 && n_commit >= 1 && n_commit <= 8) {
         if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
         l0_.submit_recorded(get_or_record_commit_graph(n_commit, verify_row));
         last_commit_recorded_ = true;
     } else {
+        l0_.drain_deferred();
         enqueue_commit_body(n_commit, verify_row);
         imm_dirty_ = true;
         last_commit_recorded_ = false;
@@ -7322,7 +7329,7 @@ void Qwen4TPGroup::commit_verify(const int* tok_ids, int pos0, int n_commit, boo
     for (int r = 0; r < tp_size_; ++r) ranks_[r]->submit_commit_async(n_commit, verify_row);
     for (int r = 0; r < tp_size_; ++r) {
         Qwen4Engine& rk = *ranks_[r];
-        if (defer && rk.last_commit_recorded_) rk.commit_stage_seq_ = rk.l0_.defer_last_submission();
+        if (defer && rk.last_commit_recorded_) rk.commit_stage_seq_[rk.commit_stage_slot()] = rk.l0_.defer_last_submission();
         else rk.finish_commit_sync();
     }
 }
@@ -7634,6 +7641,7 @@ void Qwen4Engine::select_slot(int slot_id) {
 }
 
 void Qwen4Engine::reset_slot(int slot_id) {
+    l0_.drain_deferred();
     select_slot(slot_id);
     if (kv_unified_) reclaim_slot_kv(slot_id);
     reset_state();

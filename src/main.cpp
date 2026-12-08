@@ -2233,6 +2233,7 @@ public:
 
 private:
     void finish_job(std::shared_ptr<Job>& j, std::vector<int>& free_slots, std::exception_ptr error = {}) {
+        engine_.drain_deferred();
         engine_.flush_async_prefix_entry();
         if (error) {
             slot_live_[(size_t)j->slot_id].invalidate();
@@ -2304,11 +2305,15 @@ private:
                                                       [&](size_t i) { return active[i]->dflash != nullptr; });
         if (!drafting_slots) return false;
 
+        const uint64_t rec0 = engine_.graph_records();
+        const auto t_round0 = std::chrono::steady_clock::now();
+
         constexpr int max_rows = 32;
         constexpr int max_draft_k = 7;
         struct Draft {
             int row = 0;
             int k = 0;
+            int k_prop = 0;
             int selector_k = 0;
             std::array<int, max_draft_k * 64> ids;
             std::array<float, max_draft_k * 64> probs;
@@ -2321,22 +2326,46 @@ private:
         int rows = 0;
         bool need_topk = false, need_full_vocab = false;
 
+        // Phase 1: submit all active slots' drafter propose graphs onto the replay queue behind ONE sync.
+        bool any_propose_ran = false;
+        bool any_async_propose = false;
         for (int i = 0; i < slots; ++i) {
             auto& j = *active[indices[i]];
             auto& draft = drafts[i];
-            draft.row = rows;
-            tokens[rows] = j.cur_tok;
             if (auto* df = j.dflash) {
                 const int k = std::min({cap, dflash_k_, df->max_draft(), max_draft_k,
                                         j.req.max_tokens - j.completion_tokens - 1,
                                         engine_.max_seq_ - j.cur_pos - 2});
                 if (k > 0 && !j.thinking_budget.must_force_close()) {
+                    draft.k_prop = k;
                     draft.selector_k = df->cfg().selector_top_k;
-                    std::array<float, max_draft_k> confidence;
-                    df->propose(j.cur_tok, j.cur_pos, k, j.req.sampling, j.sampler, tokens.data() + rows + 1,
-                                draft.ids.data(), draft.probs.data(), df->adaptive_k() ? confidence.data() : nullptr);
-                    draft.k = df->adaptive_k() ? j.dflash_policy.choose(confidence.data(), k) : k;
+                    any_propose_ran = true;
+                    if (df->propose_submit(j.cur_tok, j.cur_pos, k)) {
+                        any_async_propose = true;
+                    }
                 }
+            }
+        }
+        if (any_async_propose) {
+            // Completing all submitted propose graphs also completes any deferred commit/ingest ahead of them.
+            engine_.sync_replay_queue();
+        } else if (!any_propose_ran) {
+            // No propose ran on the replay queue: drain any deferred commit/ingest before target verify.
+            engine_.drain_deferred();
+        }
+
+        // Phase 2: finish host selector sampling and pack the unified verify batch.
+        for (int i = 0; i < slots; ++i) {
+            auto& j = *active[indices[i]];
+            auto& draft = drafts[i];
+            draft.row = rows;
+            tokens[rows] = j.cur_tok;
+            if (draft.k_prop > 0) {
+                auto* df = j.dflash;
+                std::array<float, max_draft_k> confidence{};
+                df->propose_finish(draft.k_prop, j.req.sampling, j.sampler, tokens.data() + rows + 1,
+                                   draft.ids.data(), draft.probs.data(), df->adaptive_k() ? confidence.data() : nullptr);
+                draft.k = df->adaptive_k() ? j.dflash_policy.choose(confidence.data(), draft.k_prop) : draft.k_prop;
             }
             for (int d = 0; d <= draft.k; ++d) {
                 slot_ids[rows + d] = j.slot_id;
@@ -2347,12 +2376,14 @@ private:
             need_full_vocab |= j.full_vocab;
         }
 
+        const auto t_ver0 = std::chrono::steady_clock::now();
         if (slots == 1) {
             engine_.select_slot(slot_ids[0]);
             engine_.forward_batch(tokens.data(), positions.data(), rows, next.data(), true, nullptr, true, need_topk);
         } else {
             engine_.forward_slots_batch(slot_ids.data(), tokens.data(), positions.data(), rows, next.data(), need_topk, true);
         }
+        const auto t_ver1 = std::chrono::steady_clock::now();
         if (need_topk) engine_.read_topk_logits(rows, 64, topk_vals.data(), topk_ids.data());
         const int vocab = engine_.cfg_.vocab_size;
         std::vector<float> logits;
@@ -2447,7 +2478,15 @@ private:
                 }
             }
         }
-        engine_.drain_deferred();
+        const auto t_round1 = std::chrono::steady_clock::now();
+        if (slots == 1 && drafts[0].k > 0 && active[indices[0]]->dflash && !finished[0]) {
+            const double verify_ms = std::chrono::duration<double, std::milli>(t_ver1 - t_ver0).count();
+            const double fixed_ms = std::chrono::duration<double, std::milli>((t_ver0 - t_round0) + (t_round1 - t_ver1)).count();
+            const bool clean = (engine_.graph_records() == rec0);
+            active[indices[0]]->dflash_policy.observe_time(rows, verify_ms, fixed_ms, clean);
+        }
+        // Deferred commits/ingests stay pipelined on the replay queue into the next round's propose_submit();
+        // finish_job / admission / prefill / non-DFlash fallback drain explicitly when leaving DFlash rounds.
         for (int i = slots - 1; i >= 0; --i) {
             if (!finished[i]) continue;
             finish_job(active[indices[i]], free_slots, errors[i]);
@@ -2815,6 +2854,7 @@ private:
                     if (want_dflash) job->dflash = (job->slot_id >= 0 && job->slot_id < (int)drafters_.size()) ? drafters_[job->slot_id] : nullptr;
                     job->t_start = std::chrono::steady_clock::now();
                     try {
+                        engine_.drain_deferred();
                         if (use_live) {
                             engine_.select_slot(job->slot_id);
                             job->prefill_pos = best_live_len;
@@ -2918,6 +2958,7 @@ private:
                     active.erase(active.begin() + i);
                     break;
                 }
+                engine_.drain_deferred();
                 engine_.select_slot(j->slot_id);
                 if (j->vision.context.active()) engine_.set_vision_context(j->vision.context);
                 int n_prompt = (int)j->req.prompt_ids.size();
@@ -3067,6 +3108,7 @@ private:
             if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
                 if (drafters_[0] && run_dflash_round(active, dec_indices, free_slots)) continue;
             }
+            engine_.drain_deferred();
             // Wave 3B: Single-user HTTP server gets FULL built-in MTP (--mtp-k) speed!
             if (M == 1 && active.size() == 1 && active[0]->mtp_ready && mtp_k_ > 0) {
                 auto& j = active[0];

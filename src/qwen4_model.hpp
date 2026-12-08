@@ -650,7 +650,7 @@ public:
     bool last_used_recorded_               = false;
     bool last_commit_recorded_             = false;
     uint64_t stage_seq_                    = 0; // newest deferred submission that reads h_pos_stage_
-    uint64_t commit_stage_seq_             = 0; // newest deferred submission that reads h_commit_pos_stage_
+    uint64_t commit_stage_seq_[8]          = {}; // per-slot newest deferred submission reading h_commit_pos_stage_ slice
     std::unordered_map<uint64_t, ze_command_list_handle_t> graph_tp_prefill_;
     struct MultiSlotGraph {
         ze_command_list_handle_t commands;
@@ -841,7 +841,7 @@ public:
     // [slot][M][bucket][compute_topk]: greedy steps replay a graph without the top-64 pass.
     ze_command_list_handle_t graph_m1_[8][6][2]{};
     ze_command_list_handle_t graph_verify_[8][9][6][2]{};
-    ze_command_list_handle_t graph_commit_[8][8][9]{}; // slot, first verify row, committed rows
+    ze_command_list_handle_t graph_commit_[8][32][9]{}; // slot, first verify row (0..31), committed rows (1..8)
     ze_command_list_handle_t graph_mtp1_[8][6]{};
     ze_command_list_handle_t graph_mtp0_[8][9][6] = {};
     bool imm_dirty_ = false;
@@ -1043,6 +1043,9 @@ public:
     void commit_verify(const int* tok_ids, int pos0, int n_commit, bool defer = false, int verify_row = 0);
     // Waits for every deferred replay-queue submission (session end).
     void drain_deferred() { l0_.drain_deferred(); }
+    void sync_replay_queue() { l0_.sync_queue(); }
+    uint64_t graph_records() const { return l0_.records_; }
+    int commit_stage_slot() const { return (active_slot_ >= 0 && active_slot_ < 8) ? active_slot_ : 0; }
 
     // Native MTP step (M >= 1 for step 0 feeding accepted tokens, M=1 for chained draft steps 1..K-1)
     // Uses XeBit4 shadow lm_head for fast drafting (~0.99 ms/step) while target stays exact BF16!

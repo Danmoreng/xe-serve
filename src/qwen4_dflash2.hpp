@@ -85,6 +85,13 @@ public:
     // conf_out (optional): [K] top_prob_t1 of the selector row each draft is drawn from, taken before the draw.
     // Replays one recorded command list per (K, key splits). XE_DFLASH_NO_GRAPH=1, --no-graph and the
     // timestamp profiler enqueue the same commands on the immediate list instead (same bits).
+    // Split propose() into GPU submit + host sampling so multi-slot serving (C>=2) can submit all active
+    // slots' propose graphs onto the replay queue behind a single sync_replay_queue() call.
+    // propose_submit returns true when work was submitted asynchronously on the replay queue (caller must
+    // sync the replay queue before propose_finish); returns false when eager path already synced.
+    bool propose_submit(int anchor_tok, int anchor_pos, int K);
+    void propose_finish(int K, const SamplingParams& sp, Sampler& sampler,
+                        int* draft_out, int* q_ids_out, float* q_probs_out, float* conf_out = nullptr);
     void propose(int anchor_tok, int anchor_pos, int K, const SamplingParams& sp, Sampler& sampler,
                  int* draft_out, int* q_ids_out, float* q_probs_out, float* conf_out = nullptr);
 

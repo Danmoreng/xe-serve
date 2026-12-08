@@ -734,6 +734,7 @@ void Qwen4DFlash2Drafter::restore_kv_snapshot(const std::vector<std::vector<uint
 }
 
 void Qwen4DFlash2Drafter::reset_state() {
+    l0_.drain_deferred();
     const size_t kv_bytes = (size_t)ring_cap_ * cfg_.num_kv_heads * 128 * 2;
     for (auto& lw : layers_) {
         l0_.memset_zero(lw.k_cache, kv_bytes);
@@ -925,7 +926,8 @@ void Qwen4DFlash2Drafter::enqueue_propose(int K, int splits) {
     const float attn_scale = 1.0f / std::sqrt(128.0f);
     const int pre_side = 0, post_side = 1;
 
-    if (async_commit_) l0_.barrier(); // after a deferred commit / ingest on the replay queue: see enqueue_ingest()
+    // Always order behind earlier replay-queue work (deferred commit/ingest or another slot's propose_submit).
+    l0_.barrier();
     // Pinned sources: a recorded list reads them when it runs, so propose() refills them before each replay.
     l0_.h2d(d_h_, h_blk_emb_, (size_t)B * H * 2);
     l0_.h2d(d_anchor_, h_anchor_, 2 * sizeof(int));
@@ -1052,9 +1054,7 @@ void Qwen4DFlash2Drafter::enqueue_propose(int K, int splits) {
     l0_.d2h(h_edge_scores_, d_edge_scores_, (size_t)K * top_k * top_k * sizeof(float));
 }
 
-void Qwen4DFlash2Drafter::propose(int anchor_tok, int anchor_pos, int K, const SamplingParams& sp,
-                                  Sampler& sampler, int* draft_out, int* q_ids_out, float* q_probs_out,
-                                  float* conf_out) {
+bool Qwen4DFlash2Drafter::propose_submit(int anchor_tok, int anchor_pos, int K) {
     if (K < 1 || K > cfg_.block_size - 1) df_fail("propose K out of range [1 .. block_size-1]");
     if (anchor_tok < 0 || anchor_tok >= cfg_.vocab_size) df_fail("anchor token out of vocab range");
     if (anchor_pos < 0) df_fail("negative anchor position");
@@ -1075,15 +1075,20 @@ void Qwen4DFlash2Drafter::propose(int anchor_tok, int anchor_pos, int K, const S
             l0_.end_record(g);
         }
         // ingest_context leaves work on the immediate list; the replay queue does not order behind it.
-        // This sync of the replay queue also completes a deferred commit / ingest (XE_ASYNC_COMMIT).
         if (target_.imm_dirty_) { l0_.sync(); target_.imm_dirty_ = false; }
-        l0_.execute_recorded(g);
-    } else {
-        enqueue_propose(K, splits);
-        l0_.sync();
-        target_.imm_dirty_ = false;
+        l0_.submit_recorded(g);
+        return true;
     }
+    l0_.drain_deferred();
+    enqueue_propose(K, splits);
+    l0_.sync();
+    target_.imm_dirty_ = false;
+    return false;
+}
 
+void Qwen4DFlash2Drafter::propose_finish(int K, const SamplingParams& sp, Sampler& sampler,
+                                         int* draft_out, int* q_ids_out, float* q_probs_out,
+                                         float* conf_out) {
     // Greedy (T=0) or sampled chain over the selector's edge scores; q = the distribution each draft was drawn from.
     const int top_k = cfg_.selector_top_k;
     int prev_idx = 0;
@@ -1101,6 +1106,15 @@ void Qwen4DFlash2Drafter::propose(int anchor_tok, int anchor_pos, int K, const S
         }
         prev_idx = chosen;
     }
+}
+
+void Qwen4DFlash2Drafter::propose(int anchor_tok, int anchor_pos, int K, const SamplingParams& sp,
+                                  Sampler& sampler, int* draft_out, int* q_ids_out, float* q_probs_out,
+                                  float* conf_out) {
+    if (propose_submit(anchor_tok, anchor_pos, K)) {
+        l0_.sync_queue();
+    }
+    propose_finish(K, sp, sampler, draft_out, q_ids_out, q_probs_out, conf_out);
 }
 
 } // namespace xe2

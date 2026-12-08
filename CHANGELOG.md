@@ -25,6 +25,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Qwen4 Xe2 Decode & Speculative Verify Optimizations (`1× Arc Pro B70`, `0 B` spill at 128-GRF, `ndiff = 0`):**
   - `8K` Serial decode: **`118.5 → 125.1 tok/s`** (`+5.6%`, `M=1` GPU active `8.27 → 7.75 ms`); `32K` Serial: **`115.1 → 122.5 tok/s`** (`+6.5%`); `1207`-MTP `K=3`: **`178.2 → 185.8 tok/s`** (`+4.2%`); `DFlash-2 K=7`: **`393.0 → 406.0–414.8 tok/s`** (`M=8` verify GPU active `14.42 → 13.62 ms`, `+5.8%`).
   - Straight-line loads-in-flight overlap in `qwen4_qsa_sparse_attn_stage1` (`0.472 → 0.198 ms`, `2.38×`), `qwen4_qsa_sparse_attn_stage1_i8`, `qwen4_hc_up_w8a16_dec_f_sk8_m1`, `qwen4_hc_down_w8a16_dec_sk8`, `qwen4_i8_row_decode`, and `qwen4_moe_x4_down_bf16_xmx_grp_routed`; barrier-reduced block-IO `qwen4_gdn_decode_core_m1` (`0.352 → 0.290 ms`) and 4-row/SG `qwen4_gdn_step_m8_f32` (`0.475 → 0.384 ms`).
+- **Async `--serve` DFlash-2 Pipeline, Batched `C=2` Propose, & Monotonic Adaptive-K (Wave 7C):**
+  - Replaced per-round `drain_deferred()` in HTTP `run_dflash_round` with deferred replay-queue pipelining into the next round's batched `propose_submit()` + single `sync_replay_queue()` (with explicit `drain_deferred()` at job finish, admission, prefill, and non-DFlash boundaries), expanded `h_commit_pos_stage_` (`8×` per-slot slices with `commit_stage_seq_[8]`) and `graph_commit_[8][32][9]` (so `C=2..4` `verify_row >= 8` commits stay on deferred recorded graphs), and switched `Qwen4AdaptiveK::observe_time()` to a strictly monotonic 2-parameter linear model wired into `--serve` `C=1` rounds.
+  - Verified on `1× B70` (`XeBit4.9` + DFlash-2 `K=7`): `ndiff_vs_M1 = 0/128`, `C=2 async=1 vs async=0` bit-exact across both arrival orders, warm HTTP `C=1 mean = 318.0 tok/s` (`code 349.8`, `json 352.1`, `math 252.0`) and warm `C=2 agg = 372.2 tok/s` (`A=186.2`, `B=200.4`).
 
 ### Planned
 - DeepSeek-V4.1-Flash (748B) end-to-end breakthrough release.

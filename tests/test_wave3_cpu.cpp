@@ -158,6 +158,22 @@ static void test_adaptive_k() {
             check((double)mid / n >= 0.90 && r.gain > 0.05, buf);
         }
     }
+    // Monotonicity: noisy observe_time updates must never invert ver_ms(m) ordering.
+    {
+        for (int tp = 0; tp < 2; ++tp) {
+            Qwen4AdaptiveK pol(tp != 0);
+            pol.observe_time(8, 12.0, 2.5, true);
+            pol.observe_time(2, 11.5, 2.0, true); // noisy high latency at small M
+            pol.observe_time(6, 10.0, 2.2, true);
+            pol.observe_time(3, 14.0, 3.0, true); // adversarial inversion spike
+            pol.observe_time(8, 9.5, 1.8, true);
+            bool mono = true;
+            for (int m = 2; m < 8; ++m) {
+                if (!(pol.ver_ms(m) < pol.ver_ms(m + 1))) mono = false;
+            }
+            check(mono, std::string(tp ? "TP=2" : "1x") + " observe_time preserves strictly monotonic ver_ms(2..8)");
+        }
+    }
 }
 
 // ---- Exactness: chain verification against a Markov target -------------------------------------------------------
