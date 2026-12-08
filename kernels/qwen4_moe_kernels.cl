@@ -2792,9 +2792,45 @@ kernel void qwen4_moe_x4_down_bf16_xmx_grp(
 
 // =========================================================================
 // Wave 2B: Expert-Stationary 128-Token Tile W4A8 XMX DPAS MoE Prefill (256-GRF, 0-spill)
-//   Halves MoE weight DRAM streaming at prefill_chunk=2048 (mean 64 tok/expert)!
-//   Grid: (NTiles * ceil(N / 128), 1, 1), Local: (128, 1, 1)
+//   Grid: (NTiles * ceil(N / 128), 1, 1), Local: (128, 1, 1). WG = 128 tile rows x 128 cols.
+//   8 SGs as 2 row halves x 4 col pairs; each SG owns up to 64 rows x 32 cols (16 int8 accumulators):
+//   half the Xi8 L1 traffic per DPAS of a 128 x 16 SG tile, and one Xi8 prefetcher per row half instead of
+//   every SG prefetching all 128 rows. Per k-half, the Xi8 loads are issued before the unpack that hides
+//   their latency; the next W/U block is register-prefetched one k-block ahead.
 // =========================================================================
+
+// IGC 2D block-read builtins that return the tile as a value: loop-carried register buffers stay in place
+// (the private-array intel_sub_group_2d_block_read_* forms get copied into a staging GRF before every DPAS).
+typedef ushort q4_ushort32 __attribute__((ext_vector_type(32)));
+q4_ushort32 __builtin_IB_subgroup_block_read_flat_u16_m32k16v1(long base, int width_m1, int height_m1, int pitch_m1, int2 coord);
+uint8       __builtin_IB_subgroup_block_read_flat_u32_m8k16v1(long base, int width_m1, int height_m1, int pitch_m1, int2 coord);
+
+// (nib - 8) * u per byte for u in [1, 16]: nib * u + (128 - 8u) lies in [0, 240], so the 32-bit add never
+// carries across bytes, and ^0x80 turns the excess-128 byte into the signed value. Same bytes as q4_swar_u4.
+inline int q4_s8_from_u4(const uint nib4, const ushort u) {
+    return as_int((nib4 * (uint)u + (0x80808080u - (uint)u * 0x08080808u)) ^ 0x80808080u);
+}
+
+inline int8 q4_unpack_x4_k32_s8_add(const uint w0, const uint w1, const uint w2, const uint w3, const ushort u0, const ushort u1) {
+    return (int8)(
+        q4_s8_from_u4( w0       & 0x0F0F0F0Fu, u0), q4_s8_from_u4((w0 >> 4) & 0x0F0F0F0Fu, u0),
+        q4_s8_from_u4( w1       & 0x0F0F0F0Fu, u0), q4_s8_from_u4((w1 >> 4) & 0x0F0F0F0Fu, u0),
+        q4_s8_from_u4( w2       & 0x0F0F0F0Fu, u1), q4_s8_from_u4((w2 >> 4) & 0x0F0F0F0Fu, u1),
+        q4_s8_from_u4( w3       & 0x0F0F0F0Fu, u1), q4_s8_from_u4((w3 >> 4) & 0x0F0F0F0Fu, u1)
+    );
+}
+
+// U scales of columns n0 + lane (.x) and n0 + 16 + lane (.y) for 64-K block kb.
+inline uint2 q4_load_u4x2_safe(global const ushort* U, const int kb, const int N, const int n0, const int lane) {
+    global const ushort* row = U + (long)kb * N;
+    if (n0 + 32 <= N) {
+        const ushort2 v = intel_sub_group_block_read_us2(row + n0);
+        return (uint2)((uint)v.s0, (uint)v.s1);
+    }
+    const int c0 = n0 + lane, c1 = c0 + 16;
+    return (uint2)((c0 < N) ? (uint)row[c0] : 0u, (c1 < N) ? (uint)row[c1] : 0u);
+}
+
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_moe_w4a8_dpas_tile128_bf16(
     global const char*   Xi8,   // [P, K] int8
@@ -2815,162 +2851,148 @@ kernel void qwen4_moe_w4a8_dpas_tile128_bf16(
     if (tile >= NTiles[0]) return;
     const int sg   = get_sub_group_id();
     const int lane = get_sub_group_local_id();
-    const int n0   = ((wg - tile * NS) * 8 + sg) * 16;
+    const int n0   = (wg - tile * NS) * 128 + (sg >> 1) * 32;
     if (n0 >= N) return;
     const int e     = Tiles[3 * tile + 0];
     const int start = Tiles[3 * tile + 1];
     const int len   = Tiles[3 * tile + 2];
-    const int col   = n0 + lane;
+    // Row split: len > 64 -> halves of 64 rows; 32 < len <= 64 -> halves of 32 rows; len <= 32 -> one SG row.
+    const int hrows = (len > 64) ? 64 : 32;
+    const int r0   = (sg & 1) * hrows;
+    const int vr   = min(len - r0, hrows);
+    if (vr <= 0) return;
+    const int col0 = n0 + lane;
+    const int col1 = col0 + 16;
+    const int row0 = start + r0;
     if (e >= E) {
-        if (col < N) {
-            for (int m = 0; m < len; ++m) {
-                long dr = (Perm != 0) ? (long)Perm[start + m] : (long)(start + m);
-                C[dr * N + col] = (ushort)0;
-            }
+        for (int m = 0; m < vr; ++m) {
+            const long dr = (Perm != 0) ? (long)Perm[row0 + m] : (long)(row0 + m);
+            if (col0 < N) C[dr * N + col0] = (ushort)0;
+            if (col1 < N) C[dr * N + col1] = (ushort)0;
         }
         return;
     }
 
     global const uint*   W_base = W + (long)e * (K >> 3) * N;
     global const ushort* U_base = U + (long)e * (K >> 6) * N;
-    global const float*  D_base = D + (long)e * N;
-    global const float*  B_base = (Bias != 0) ? (Bias + (long)e * N) : Bias;
+    const int  n_kb = K >> 6;
+    const int  k8   = K >> 3;
+    const bool two  = (vr > 32);
+    const int  nr0  = min(vr, 32);
+    const int  nr1  = vr - 32;
 
-    int8 acc0  = (int8)(0), acc1  = (int8)(0), acc2  = (int8)(0), acc3  = (int8)(0);
-    int8 acc4  = (int8)(0), acc5  = (int8)(0), acc6  = (int8)(0), acc7  = (int8)(0);
-    int8 acc8  = (int8)(0), acc9  = (int8)(0), acc10 = (int8)(0), acc11 = (int8)(0);
-    int8 acc12 = (int8)(0), acc13 = (int8)(0), acc14 = (int8)(0), acc15 = (int8)(0);
-    const int n_kb = K >> 6;
+    int8 p0 = (int8)(0), p1 = (int8)(0), p2 = (int8)(0), p3 = (int8)(0);   // rows  0..31, col block 0
+    int8 p4 = (int8)(0), p5 = (int8)(0), p6 = (int8)(0), p7 = (int8)(0);   // rows  0..31, col block 1
+    int8 q0 = (int8)(0), q1 = (int8)(0), q2 = (int8)(0), q3 = (int8)(0);   // rows 32..63, col block 0
+    int8 q4 = (int8)(0), q5 = (int8)(0), q6 = (int8)(0), q7 = (int8)(0);   // rows 32..63, col block 1
 
-    for (int kb = 0; kb < n_kb; ++kb) {
-        if (kb + 2 < n_kb) {
-            intel_sub_group_2d_block_prefetch_32b_8r16x1c(
-                (global void*)W_base, N * 4, K >> 3, N * 4, (int2)(n0, (kb + 2) * 8));
-            intel_sub_group_2d_block_prefetch_16b_32r16x2c(
-                (global void*)Xi8, K, P, K, (int2)((kb + 2) * 32, start));
-            if (len > 32) {
-                intel_sub_group_2d_block_prefetch_16b_32r16x2c(
-                    (global void*)Xi8, K, P, K, (int2)((kb + 2) * 32, start + 32));
-            }
-            if (len > 64) {
-                intel_sub_group_2d_block_prefetch_16b_32r16x2c(
-                    (global void*)Xi8, K, P, K, (int2)((kb + 2) * 32, start + 64));
-            }
-            if (len > 96) {
-                intel_sub_group_2d_block_prefetch_16b_32r16x2c(
-                    (global void*)Xi8, K, P, K, (int2)((kb + 2) * 32, start + 96));
-            }
+    // W/U are register-prefetched one k-block ahead (loop-carried, read only by the unpack ALU ops).
+    // Xi8 tiles are loaded inside the iteration that consumes them: a loop-carried 2D-load value feeding
+    // DPAS makes IGC copy every 8-row operand into a staging GRF first.
+    #define T128_LDW(KB)                                                                                \
+        wa = __builtin_IB_subgroup_block_read_flat_u32_m8k16v1((long)W_base, N * 4 - 1, k8 - 1, N * 4 - 1, (int2)(n0,      (KB) * 8)); \
+        wb = __builtin_IB_subgroup_block_read_flat_u32_m8k16v1((long)W_base, N * 4 - 1, k8 - 1, N * 4 - 1, (int2)(n0 + 16, (KB) * 8));
+    #define T128_LDX(KB, ROW, KH)                                                                       \
+        __builtin_IB_subgroup_block_read_flat_u16_m32k16v1((long)Xi8, K - 1, P - 1, K - 1, (int2)((KB) * 32 + (KH), (ROW)))
+    #define T128_MM(XB, RB, B0, B1, A0, A1)                                                             \
+        { const short8 _a = as_short8(__builtin_shufflevector(XB, XB, 8 * (RB), 8 * (RB) + 1, 8 * (RB) + 2, \
+                                      8 * (RB) + 3, 8 * (RB) + 4, 8 * (RB) + 5, 8 * (RB) + 6, 8 * (RB) + 7)); \
+          A0 = intel_sub_group_i8_i8_matrix_mad_k32(_a, B0, A0);                                       \
+          A1 = intel_sub_group_i8_i8_matrix_mad_k32(_a, B1, A1); }
+    #define T128_GROUP(XB, B0, B1, A0, A1, A2, A3, A4, A5, A6, A7, NR)                                  \
+        T128_MM(XB, 0, B0, B1, A0, A4);                                                                \
+        if ((NR) >  8) T128_MM(XB, 1, B0, B1, A1, A5);                                                 \
+        if ((NR) > 16) T128_MM(XB, 2, B0, B1, A2, A6);                                                 \
+        if ((NR) > 24) T128_MM(XB, 3, B0, B1, A3, A7);
+    // One k-block. TWO (literal 0/1) selects the 64-row body; chunk 0 is then full and branch-free.
+    #define T128_KSTEP(TWO)                                                                             \
+        if (kb + 2 < n_kb) {                                                                           \
+            if ((sg & 1) == 0) {                                                                       \
+                intel_sub_group_2d_block_prefetch_32b_8r16x1c((global void*)W_base, N * 4, k8, N * 4, (int2)(n0,      (kb + 2) * 8)); \
+                intel_sub_group_2d_block_prefetch_32b_8r16x1c((global void*)W_base, N * 4, k8, N * 4, (int2)(n0 + 16, (kb + 2) * 8)); \
+            }                                                                                          \
+            if ((sg >> 1) == 0) {                                                                      \
+                intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)Xi8, K, P, K, (int2)((kb + 2) * 32, row0)); \
+                if (TWO) intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)Xi8, K, P, K, (int2)((kb + 2) * 32, row0 + 32)); \
+            }                                                                                          \
+        }                                                                                              \
+        /* k-half major: the k0 tiles of both row chunks, then the k1 tiles, so two Xi8 tiles and one */ \
+        /* unpacked B half are live at a time. */                                                      \
+        const uint ua = u4.x, ub = u4.y;                                                               \
+        {                                                                                              \
+            const q4_ushort32 x0 = T128_LDX(kb, row0, 0);                                              \
+            const q4_ushort32 x1 = (TWO) ? T128_LDX(kb, row0 + 32, 0) : x0;                            \
+            const int8 b0 = q4_unpack_x4_k32_s8_add(wa.s0, wa.s1, wa.s2, wa.s3, T128_U(ua, 0), T128_U(ua, 4)); \
+            const int8 b1 = q4_unpack_x4_k32_s8_add(wb.s0, wb.s1, wb.s2, wb.s3, T128_U(ub, 0), T128_U(ub, 4)); \
+            T128_GROUP(x0, b0, b1, p0, p1, p2, p3, p4, p5, p6, p7, (TWO) ? 32 : nr0);                  \
+            if (TWO) { T128_GROUP(x1, b0, b1, q0, q1, q2, q3, q4, q5, q6, q7, nr1); }                  \
+        }                                                                                              \
+        {                                                                                              \
+            const q4_ushort32 x0 = T128_LDX(kb, row0, 16);                                             \
+            const q4_ushort32 x1 = (TWO) ? T128_LDX(kb, row0 + 32, 16) : x0;                           \
+            const int8 b0 = q4_unpack_x4_k32_s8_add(wa.s4, wa.s5, wa.s6, wa.s7, T128_U(ua, 8), T128_U(ua, 12)); \
+            const int8 b1 = q4_unpack_x4_k32_s8_add(wb.s4, wb.s5, wb.s6, wb.s7, T128_U(ub, 8), T128_U(ub, 12)); \
+            /* Next k-block: W rows past K/8 read as zero (2D block bounds); the U index is clamped. */ \
+            T128_LDW(kb + 1);                                                                          \
+            u4 = q4_load_u4x2_safe(U_base, min(kb + 1, n_kb - 1), N, n0, lane);                        \
+            T128_GROUP(x0, b0, b1, p0, p1, p2, p3, p4, p5, p6, p7, (TWO) ? 32 : nr0);                  \
+            if (TWO) { T128_GROUP(x1, b0, b1, q0, q1, q2, q3, q4, q5, q6, q7, nr1); }                  \
         }
-        uint w[8];
-        intel_sub_group_2d_block_read_32b_8r16x1c(
-            (global void*)W_base, N * 4, K >> 3, N * 4, (int2)(n0, kb * 8), w);
-        const uint u4 = q4_load_u4_safe(U_base, kb, N, n0, lane);
-        const int8 b0 = q4_unpack_x4_k32_s8(w[0], w[1], w[2], w[3], (u4 & 0xFu) + 1u, ((u4 >> 4) & 0xFu) + 1u);
-        const int8 b1 = q4_unpack_x4_k32_s8(w[4], w[5], w[6], w[7], ((u4 >> 8) & 0xFu) + 1u, ((u4 >> 12) & 0xFu) + 1u);
-        ushort ab[64];
-        intel_sub_group_2d_block_read_16b_32r16x2c((global void*)Xi8, K, P, K, (int2)(kb * 32, start), ab);
-        acc0 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[ 0])), b0, acc0);
-        acc0 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[32])), b1, acc0);
-        if (len > 8) {
-            acc1 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[ 8])), b0, acc1);
-            acc1 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[40])), b1, acc1);
-        }
-        if (len > 16) {
-            acc2 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[16])), b0, acc2);
-            acc2 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[48])), b1, acc2);
-        }
-        if (len > 24) {
-            acc3 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[24])), b0, acc3);
-            acc3 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[56])), b1, acc3);
-        }
-        if (len > 32) {
-            intel_sub_group_2d_block_read_16b_32r16x2c((global void*)Xi8, K, P, K, (int2)(kb * 32, start + 32), ab);
-            acc4 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[ 0])), b0, acc4);
-            acc4 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[32])), b1, acc4);
-            if (len > 40) {
-                acc5 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[ 8])), b0, acc5);
-                acc5 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[40])), b1, acc5);
-            }
-            if (len > 48) {
-                acc6 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[16])), b0, acc6);
-                acc6 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[48])), b1, acc6);
-            }
-            if (len > 56) {
-                acc7 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[24])), b0, acc7);
-                acc7 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[56])), b1, acc7);
-            }
-        }
-        if (len > 64) {
-            intel_sub_group_2d_block_read_16b_32r16x2c((global void*)Xi8, K, P, K, (int2)(kb * 32, start + 64), ab);
-            acc8 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[ 0])), b0, acc8);
-            acc8 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[32])), b1, acc8);
-            if (len > 72) {
-                acc9 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[ 8])), b0, acc9);
-                acc9 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[40])), b1, acc9);
-            }
-            if (len > 80) {
-                acc10 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[16])), b0, acc10);
-                acc10 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[48])), b1, acc10);
-            }
-            if (len > 88) {
-                acc11 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[24])), b0, acc11);
-                acc11 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[56])), b1, acc11);
-            }
-        }
-        if (len > 96) {
-            intel_sub_group_2d_block_read_16b_32r16x2c((global void*)Xi8, K, P, K, (int2)(kb * 32, start + 96), ab);
-            acc12 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[ 0])), b0, acc12);
-            acc12 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[32])), b1, acc12);
-            if (len > 104) {
-                acc13 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[ 8])), b0, acc13);
-                acc13 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[40])), b1, acc13);
-            }
-            if (len > 112) {
-                acc14 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[16])), b0, acc14);
-                acc14 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[48])), b1, acc14);
-            }
-            if (len > 120) {
-                acc15 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[24])), b0, acc15);
-                acc15 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[56])), b1, acc15);
-            }
-        }
+    #define T128_U(V, S) (ushort)((((V) >> (S)) & 0xFu) + 1u)
+
+    uint8 wa, wb;
+    T128_LDW(0);
+    uint2 u4 = q4_load_u4x2_safe(U_base, 0, N, n0, lane);
+    if (two) {
+        for (int kb = 0; kb < n_kb; ++kb) { T128_KSTEP(1) }
+    } else {
+        for (int kb = 0; kb < n_kb; ++kb) { T128_KSTEP(0) }
     }
+    #undef T128_U
+    #undef T128_KSTEP
+    #undef T128_GROUP
+    #undef T128_MM
+    #undef T128_LDX
+    #undef T128_LDW
 
-    if (col < N) {
-        const float dc = D_base[col];
-        const float bc = (B_base != 0) ? B_base[col] : 0.0f;
-        const int cb = N * 2;
-        if (Perm == 0) {
-            ushort ob[8];
-            #define ST_T128_BW(ACC, OFF) { \
-                if ((OFF) + 8 <= len) { \
-                    _Pragma("unroll") \
-                    for (int r = 0; r < 8; ++r) ob[r] = intel_convert_bfloat16_as_ushort(fma((float)(ACC)[r], Sx[start + (OFF) + r] * dc, bc)); \
-                    intel_sub_group_2d_block_write_16b_8r16x1c((global void*)C, cb, P, cb, (int2)(n0, start + (OFF)), ob); \
-                } else { \
-                    for (int r = 0; r < 8; ++r) { int m = (OFF) + r; if (m < len) C[(long)(start + m) * N + col] = intel_convert_bfloat16_as_ushort(fma((float)(ACC)[r], Sx[start + m] * dc, bc)); } \
-                } \
-            }
-            ST_T128_BW(acc0,   0); if (len >   8) ST_T128_BW(acc1,   8);
-            if (len >  16) ST_T128_BW(acc2,  16); if (len >  24) ST_T128_BW(acc3,  24);
-            if (len >  32) { ST_T128_BW(acc4,  32); if (len >  40) ST_T128_BW(acc5,  40); if (len >  48) ST_T128_BW(acc6,  48); if (len >  56) ST_T128_BW(acc7,  56); }
-            if (len >  64) { ST_T128_BW(acc8,  64); if (len >  72) ST_T128_BW(acc9,  72); if (len >  80) ST_T128_BW(acc10, 80); if (len >  88) ST_T128_BW(acc11, 88); }
-            if (len >  96) { ST_T128_BW(acc12, 96); if (len > 104) ST_T128_BW(acc13,104); if (len > 112) ST_T128_BW(acc14,112); if (len > 120) ST_T128_BW(acc15,120); }
-            #undef ST_T128_BW
-        } else {
-            #define ST_T128_SC(ACC, OFF) { \
-                for (int r = 0; r < 8; ++r) { \
-                    int m = (OFF) + r; \
-                    if (m < len) C[(long)Perm[start + m] * N + col] = intel_convert_bfloat16_as_ushort(fma((float)(ACC)[r], Sx[start + m] * dc, bc)); \
-                } \
-            }
-            ST_T128_SC(acc0,   0); if (len >   8) ST_T128_SC(acc1,   8);
-            if (len >  16) ST_T128_SC(acc2,  16); if (len >  24) ST_T128_SC(acc3,  24);
-            if (len >  32) { ST_T128_SC(acc4,  32); if (len >  40) ST_T128_SC(acc5,  40); if (len >  48) ST_T128_SC(acc6,  48); if (len >  56) ST_T128_SC(acc7,  56); }
-            if (len >  64) { ST_T128_SC(acc8,  64); if (len >  72) ST_T128_SC(acc9,  72); if (len >  80) ST_T128_SC(acc10, 80); if (len >  88) ST_T128_SC(acc11, 88); }
-            if (len >  96) { ST_T128_SC(acc12, 96); if (len > 104) ST_T128_SC(acc13,104); if (len > 112) ST_T128_SC(acc14,112); if (len > 120) ST_T128_SC(acc15,120); }
-            #undef ST_T128_SC
+    global const float* D_base = D + (long)e * N;
+    global const float* B_base = (Bias != 0) ? (Bias + (long)e * N) : Bias;
+    const bool  ok0 = (col0 < N), ok1 = (col1 < N);
+    const float dc0 = ok0 ? D_base[col0] : 0.0f;
+    const float dc1 = ok1 ? D_base[col1] : 0.0f;
+    const float bc0 = (ok0 && B_base != 0) ? B_base[col0] : 0.0f;
+    const float bc1 = (ok1 && B_base != 0) ? B_base[col1] : 0.0f;
+    const int   cb  = N * 2;
+    // ROFF: row offset of an 8-row accumulator from row0; CB: 0/1 column block.
+    if (Perm == 0) {
+        ushort ob[8];
+        #define T128_ST(ACC, ROFF, CB, COL, OK, DC, BC) {                                                              \
+            if ((ROFF) + 8 <= vr) {                                                                                    \
+                _Pragma("unroll")                                                                                      \
+                for (int r = 0; r < 8; ++r) ob[r] = intel_convert_bfloat16_as_ushort(fma((float)(ACC)[r], Sx[row0 + (ROFF) + r] * (DC), (BC))); \
+                if ((CB) == 0 || n0 + 16 < N)                                                                          \
+                    intel_sub_group_2d_block_write_16b_8r16x1c((global void*)C, cb, P, cb, (int2)(n0 + 16 * (CB), row0 + (ROFF)), ob); \
+            } else if (OK) {                                                                                           \
+                for (int r = 0; r < 8; ++r) { const int m = (ROFF) + r; if (m < vr) C[(long)(row0 + m) * N + (COL)] = intel_convert_bfloat16_as_ushort(fma((float)(ACC)[r], Sx[row0 + m] * (DC), (BC))); } \
+            }                                                                                                          \
         }
+        #define T128_ST2(A, B, ROFF) if ((ROFF) < vr) { T128_ST(A, ROFF, 0, col0, ok0, dc0, bc0); T128_ST(B, ROFF, 1, col1, ok1, dc1, bc1); }
+        T128_ST2(p0, p4,  0); T128_ST2(p1, p5,  8); T128_ST2(p2, p6, 16); T128_ST2(p3, p7, 24);
+        T128_ST2(q0, q4, 32); T128_ST2(q1, q5, 40); T128_ST2(q2, q6, 48); T128_ST2(q3, q7, 56);
+        #undef T128_ST2
+        #undef T128_ST
+    } else {
+        #define T128_SC(ACC, ROFF, COL, OK, DC, BC) {                                                                  \
+            if (OK) for (int r = 0; r < 8; ++r) {                                                                      \
+                const int m = (ROFF) + r;                                                                              \
+                if (m < vr) C[(long)Perm[row0 + m] * N + (COL)] = intel_convert_bfloat16_as_ushort(fma((float)(ACC)[r], Sx[row0 + m] * (DC), (BC))); \
+            }                                                                                                          \
+        }
+        #define T128_SC2(A, B, ROFF) if ((ROFF) < vr) { T128_SC(A, ROFF, col0, ok0, dc0, bc0); T128_SC(B, ROFF, col1, ok1, dc1, bc1); }
+        T128_SC2(p0, p4,  0); T128_SC2(p1, p5,  8); T128_SC2(p2, p6, 16); T128_SC2(p3, p7, 24);
+        T128_SC2(q0, q4, 32); T128_SC2(q1, q5, 40); T128_SC2(q2, q6, 48); T128_SC2(q3, q7, 56);
+        #undef T128_SC2
+        #undef T128_SC
     }
 }
 
