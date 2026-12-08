@@ -3931,6 +3931,29 @@ kernel void qwen4_qsa_indexer_score_xmx_bf16(
     }
 }
 
+// Publish this rank's arrival flag `ep` on every peer (called by one work-item, after a WG-wide
+// all-SVM-devices release barrier over the data stores).
+//   posted_flag = 0: atomic_store_explicit(release, all_svm_devices) on peer VRAM. This is a PCIe atomic
+//                    request (non-posted, needs a completion) on every exchange.
+//   posted_flag = 1: release fence + plain store + release fence: one posted MemWr, the same publication
+//                    the Host-USM path (q4_tp_host_signal_and_wait) uses. The receiver keeps its
+//                    atomic acquire load on its own VRAM, so only the remote side changes.
+inline void q4_tp_p2p_publish(global const ulong* peer_flags, const int rank, const int tp,
+                              const uint ep, const int posted_flag) {
+    for (int dst = 0; dst < tp; ++dst) {
+        if (dst == rank) continue;
+        if (posted_flag) {
+            volatile global uint* pf = (volatile global uint*)(uintptr_t)peer_flags[dst];
+            atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_release, memory_scope_all_svm_devices);
+            pf[rank] = ep;
+            atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_release, memory_scope_all_svm_devices);
+        } else {
+            volatile global atomic_uint* pf = (volatile global atomic_uint*)(uintptr_t)peer_flags[dst];
+            atomic_store_explicit(&pf[rank], ep, memory_order_release, memory_scope_all_svm_devices);
+        }
+    }
+}
+
 // =========================================================================
 // 15a. Wave C2: Fused HC Combine + Grouped RMSNorm + Per-Stream ActQ8 + Partial Inj (128-GRF)
 //      Writes BF16 norm_out [M, 4*H], INT8 norm_i8 [M, 4*H], FP32 norm_sx [M, 4], partial_inj [M, 4, 4]
@@ -4124,7 +4147,8 @@ kernel void qwen4_hc_comb_norm_actq8_inj_ar_bf16(
     global uint*         restrict err_flag,    // [1] set on spin timeout (fail closed)
     const int rank,
     const int tp,
-    const int slot_stride
+    const int slot_stride,
+    const int posted_flag                      // 1: publish the peer flag as a posted store (q4_tp_p2p_publish)
 ) {
     int s    = (int)get_group_id(0);
     int m    = (int)get_group_id(1);
@@ -4162,13 +4186,7 @@ kernel void qwen4_hc_comb_norm_actq8_inj_ar_bf16(
             for (int v = lid; v < n_all; v += 256) pdst[v] = src_all[v];
         }
         work_group_barrier(CLK_GLOBAL_MEM_FENCE, memory_scope_all_svm_devices);
-        if (lid == 0) {
-            for (int dst = 0; dst < tp; ++dst) {
-                if (dst == rank) continue;
-                volatile global atomic_uint* pf = (volatile global atomic_uint*)(uintptr_t)peer_flags[dst];
-                atomic_store_explicit(&pf[rank], ep, memory_order_release, memory_scope_all_svm_devices);
-            }
-        }
+        if (lid == 0) q4_tp_p2p_publish(peer_flags, rank, tp, ep, posted_flag);
     }
     // (b) every WG waits for every peer's partial of this exchange (wrap-safe, fail-closed)
     if (lid == 0) {
@@ -4293,31 +4311,35 @@ kernel void qwen4_hc_comb_norm_actq8_inj_ar_bf16(
             #undef INJ_ACC8
         }
     }
-    lmax = sub_group_reduce_max(lmax);
-    if (lane == 0) sg_max[sg] = lmax;
-    barrier(CLK_LOCAL_MEM_FENCE);
-    if (sg == 0) {
-        float t = sub_group_reduce_max(sg_max[lane]);
-        if (lane == 0) {
-            float amax = fmax(t, 1e-12f);
-            sg_max[0] = amax;
-            norm_sx[(long)m * 4 + s] = amax / 127.0f;
+    // W8A16 HC (default) reads only norm_out: the host passes norm_i8 = norm_sx = 0 and the INT8 copy,
+    // its amax pass and two barriers are skipped (same gate as qwen4_hc_comb_norm_actq8_inj_ar_host_bf16).
+    if (norm_i8 != (global char*)0) {
+        lmax = sub_group_reduce_max(lmax);
+        if (lane == 0) sg_max[sg] = lmax;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (sg == 0) {
+            float t = sub_group_reduce_max(sg_max[lane]);
+            if (lane == 0) {
+                float amax = fmax(t, 1e-12f);
+                sg_max[0] = amax;
+                norm_sx[(long)m * 4 + s] = amax / 127.0f;
+            }
         }
-    }
-    barrier(CLK_LOCAL_MEM_FENCE);
-    float inv_s = 127.0f / sg_max[0];
-    if (lid < n_vec) {
-        char8 qv = (char8)(
-            (char)(int)rint(clamp(nv0 * inv_s, -127.0f, 127.0f)),
-            (char)(int)rint(clamp(nv1 * inv_s, -127.0f, 127.0f)),
-            (char)(int)rint(clamp(nv2 * inv_s, -127.0f, 127.0f)),
-            (char)(int)rint(clamp(nv3 * inv_s, -127.0f, 127.0f)),
-            (char)(int)rint(clamp(nv4 * inv_s, -127.0f, 127.0f)),
-            (char)(int)rint(clamp(nv5 * inv_s, -127.0f, 127.0f)),
-            (char)(int)rint(clamp(nv6 * inv_s, -127.0f, 127.0f)),
-            (char)(int)rint(clamp(nv7 * inv_s, -127.0f, 127.0f))
-        );
-        ((global char8*)ni)[lid] = qv;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        float inv_s = 127.0f / sg_max[0];
+        if (lid < n_vec) {
+            char8 qv = (char8)(
+                (char)(int)rint(clamp(nv0 * inv_s, -127.0f, 127.0f)),
+                (char)(int)rint(clamp(nv1 * inv_s, -127.0f, 127.0f)),
+                (char)(int)rint(clamp(nv2 * inv_s, -127.0f, 127.0f)),
+                (char)(int)rint(clamp(nv3 * inv_s, -127.0f, 127.0f)),
+                (char)(int)rint(clamp(nv4 * inv_s, -127.0f, 127.0f)),
+                (char)(int)rint(clamp(nv5 * inv_s, -127.0f, 127.0f)),
+                (char)(int)rint(clamp(nv6 * inv_s, -127.0f, 127.0f)),
+                (char)(int)rint(clamp(nv7 * inv_s, -127.0f, 127.0f))
+            );
+            ((global char8*)ni)[lid] = qv;
+        }
     }
 
     if (has_inj) {
@@ -4703,6 +4725,99 @@ kernel void qwen4_gdn_conv_commit_ring_bf16(
 //     (128-GRF, 0-spill, deterministic ascending rank order 0..tp-1,
 //      works inside recorded L0 graphs for any tp >= 2!)
 // =========================================================================
+
+// 17a2. Row-parallel peer-store AllReduce for decode / verify (P2P path, M = 1..64 rows of H BF16)
+//      Grid: (M, 1, 1), Local: (256, 1, 1). WG m pushes row m to every peer, then counts its arrival on
+//      my_epoch[8] (device scope); the last WG to arrive resets the counter, bumps my_epoch[0] and
+//      publishes this rank's flag once. Every WG then waits for the peers' flags and sums row m.
+//      Same epoch, double-buffered slots, flags and ascending rank order 0..tp-1 as
+//      qwen4_tp_ar_small_bf16, so the output is bit-identical; the M rows move in parallel instead of
+//      M serial load/store rounds in one WG. Like the fused AR and the per-row Host-USM kernels, the M
+//      WGs must be co-resident on each rank (M <= 32 WGs x 16 SGs fits every Arc B-series part).
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void qwen4_tp_ar_small_rows_bf16(
+    global ushort*       restrict buf,        // [M, H] BF16 (in-place AllReduce)
+    global const ulong*  restrict peer_bufs,  // [tp] device pointers, each [2 * tp * slot_stride] ushort
+    global const ulong*  restrict peer_flags, // [tp] device pointers, each [tp] atomic_uint
+    global uint*         restrict my_epoch,   // [0] P2P epoch, [8] arrival counter of this kernel
+    global uint*         restrict err_flag,   // [1] set to 1 on spin timeout
+    const int rank,
+    const int tp,
+    const int H,
+    const int slot_stride,
+    const int posted_flag
+) {
+    const int m   = (int)get_group_id(0);
+    const int nwg = (int)get_num_groups(0);
+    const int lid = (int)get_local_id(0);
+    local uint ep_slm;
+    local int  bail_slm;
+    if (lid == 0) ep_slm = my_epoch[0] + 1u;   // read by every WG before its arrival is counted
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const uint ep       = ep_slm;
+    const uint buf_slot = ep & 1u;
+    const int  n_vec    = H >> 3;               // uint4 = 8 BF16
+    const long row_off  = (long)m * H;
+    global const uint4* src_v = (global const uint4*)(buf + row_off);
+    const long dst_off  = ((long)(buf_slot * (uint)tp + (uint)rank)) * (long)slot_stride + row_off;
+
+    // 1. Push row m to every remote rank.
+    for (int dst = 0; dst < tp; ++dst) {
+        if (dst == rank) continue;
+        global uint4* pdst = (global uint4*)(((global ushort*)(uintptr_t)peer_bufs[dst]) + dst_off);
+        for (int v = lid; v < n_vec; v += 256) pdst[v] = src_v[v];
+    }
+
+    // 2. Release this WG's peer stores, count the arrival; the last WG publishes. Then wait for peers.
+    work_group_barrier(CLK_GLOBAL_MEM_FENCE, memory_scope_all_svm_devices);
+    if (lid == 0) {
+        volatile global atomic_uint* cnt = (volatile global atomic_uint*)(my_epoch + 8);
+        const uint old = atomic_fetch_add_explicit(cnt, 1u, memory_order_acq_rel, memory_scope_device);
+        if ((int)old == nwg - 1) {
+            atomic_store_explicit(cnt, 0u, memory_order_relaxed, memory_scope_device);
+            my_epoch[0] = ep;
+            atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acq_rel, memory_scope_all_svm_devices);
+            q4_tp_p2p_publish(peer_flags, rank, tp, ep, posted_flag);
+        }
+        volatile global atomic_uint* mf = (volatile global atomic_uint*)(uintptr_t)peer_flags[rank];
+        int bail = 0;
+        for (int src = 0; src < tp && !bail; ++src) {
+            if (src == rank) continue;
+            uint spins = 0u;
+            while ((int)(atomic_load_explicit(&mf[src], memory_order_acquire, memory_scope_all_svm_devices) - ep) < 0) {
+                if (++spins > 2097152u) { err_flag[0] = 1u; bail = 1; break; }
+            }
+        }
+        bail_slm = bail;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (bail_slm) return;
+    atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acquire, memory_scope_all_svm_devices);
+
+    // 3. Sum row m in exact ascending rank order 0..tp-1 (self read straight from buf).
+    global const ushort* my_recv = (global const ushort*)(uintptr_t)peer_bufs[rank];
+    const long base_slot = (long)(buf_slot * (uint)tp) * (long)slot_stride + row_off;
+    global uint4* out_v = (global uint4*)(buf + row_off);
+    for (int v = lid; v < n_vec; v += 256) {
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        float s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
+        for (int r = 0; r < tp; ++r) {
+            uint4 x = (r == rank)
+                ? src_v[v]
+                : ((global const uint4*)(my_recv + base_slot + (long)r * slot_stride))[v];
+            s0 += as_float((x.x & 0xFFFFu) << 16); s1 += as_float(x.x & 0xFFFF0000u);
+            s2 += as_float((x.y & 0xFFFFu) << 16); s3 += as_float(x.y & 0xFFFF0000u);
+            s4 += as_float((x.z & 0xFFFFu) << 16); s5 += as_float(x.z & 0xFFFF0000u);
+            s6 += as_float((x.w & 0xFFFFu) << 16); s7 += as_float(x.w & 0xFFFF0000u);
+        }
+        out_v[v] = (uint4)(
+            (uint)f32_to_bf16(s0) | ((uint)f32_to_bf16(s1) << 16),
+            (uint)f32_to_bf16(s2) | ((uint)f32_to_bf16(s3) << 16),
+            (uint)f32_to_bf16(s4) | ((uint)f32_to_bf16(s5) << 16),
+            (uint)f32_to_bf16(s6) | ((uint)f32_to_bf16(s7) << 16)
+        );
+    }
+}
 
 // 17a. Single-WG peer-store AllReduce for decode/verify (M <= 8, n_elems <= 16384 BF16 = 32 KiB)
 //      Double-buffered on (epoch & 1) -> provably race-free with ONE barrier per exchange!

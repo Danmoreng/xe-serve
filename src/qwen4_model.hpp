@@ -343,7 +343,7 @@ public:
     ze_kernel_handle_t k_i8_g128_dec_ = nullptr;   // qwen4_i8_g128_decode: int8_g128 dense, M = 1..16 (VNNI)
     ze_kernel_handle_t k_i8_row_dec_  = nullptr;   // qwen4_i8_row_decode:  int8_had128 dense, M = 1..16 (VNNI)
     ze_kernel_handle_t k_i8_row_dec_nosplit_ = nullptr; // qwen4_i8_row_decode_nosplit: N >= 4096, 0-SLM 0-barrier (128-GRF)
-    ze_kernel_handle_t k_i8_row_dec_pf_      = nullptr; // qwen4_i8_row_decode_pf: N < 4096, pipelined KS-split (128-GRF)
+    ze_kernel_handle_t k_i8_row_dec_pf_      = nullptr; // qwen4_i8_row_decode_pf: every N, pipelined KS-split + L1 prefetch (128-GRF)
     ze_kernel_handle_t k_i8_g128_pre_ = nullptr;   // qwen4_i8_g128_prefill: int8_g128 dense, M > 16 (VNNI)
     ze_kernel_handle_t k_i8_row_pre_  = nullptr;   // qwen4_i8_row_prefill:  int8_had128 dense, M > 16 (VNNI)
     ze_kernel_handle_t k_i8_row_w8a8_pre_ = nullptr; // qwen4_i8_row_w8a8_prefill: W8A8 INT8 DPAS (314 TOPS)
@@ -370,7 +370,8 @@ public:
     ze_kernel_handle_t k_hc_up_w8a16_pre_v2_   = nullptr; // qwen4_hc_up_w8a16_pre_v2 (128-GRF, 16-SG parallel-stream, 0-spill)
     bool use_w8a16_hc_ = true;
     bool no_hc_sk4_m8_ = false;  // XE_NO_HC_SK4_M8=1: M = 2..8 HC uses sk4_reduce + hc_up_w8a16_dec_fast
-    int  i8_dec_ks_    = 8;      // qwen4_i8_row_decode_pf K-splits (XE_I8_DEC_KS); 0 = legacy kernel (XE_NO_I8_DEC_PF=1)
+    int  i8_dec_ks_    = 8;      // qwen4_i8_row_decode_pf K-splits for N < 4096 (XE_I8_DEC_KS); 0 = legacy kernels (XE_NO_I8_DEC_PF=1)
+    int  i8_dec_pfd_   = 4;      // qwen4_i8_row_decode_pf L1 prefetch depth in 64-K steps (XE_I8_DEC_PFD, 0 = off)
     std::string kernel_dir_;
     bool i8_tiers_needed_ = false;    // a loaded tensor is a checkpoint INT8 tier
     bool i8_tiers_loaded_ = false;
@@ -469,6 +470,7 @@ public:
     ze_kernel_handle_t k_moe_x4_gu_silu_      = nullptr;
     ze_kernel_handle_t k_moe_x3_gu_silu_      = nullptr;
     ze_kernel_handle_t k_tp_ar_small_         = nullptr;
+    ze_kernel_handle_t k_tp_ar_small_rows_    = nullptr; // qwen4_tp_ar_small_rows_bf16: P2P decode AR, 1 WG per row
     ze_kernel_handle_t k_tp_ar_scatter_       = nullptr;
     ze_kernel_handle_t k_tp_barrier_          = nullptr;
     ze_kernel_handle_t k_tp_ar_reduce_        = nullptr;
@@ -651,7 +653,8 @@ public:
     // General --tp N peer-store AllReduce buffers
     void* d_tp_recv_       = nullptr; // [2 * tp_size * max_batch * H] BF16
     void* d_tp_flags_      = nullptr; // [tp_size] atomic_uint
-    void* d_tp_epoch_      = nullptr; // [65 * 16] uint (slot 0: global barrier, 1..32: per-row decode, 33..48: pipe ep, 49..64: pipe call)
+    void* d_tp_epoch_      = nullptr; // [65 * 16] uint (slot 0: word 0 global P2P epoch, word 8 ar_small_rows arrival counter;
+                                      //  1..32: per-row decode, 33..48: pipe ep, 49..64: pipe call)
     void* d_tp_err_        = nullptr; // [1] uint
     void* d_tp_peer_bufs_  = nullptr; // [tp_size] uint64_t device ptrs
     void* d_tp_peer_flags_ = nullptr; // [tp_size] uint64_t device ptrs
@@ -661,6 +664,8 @@ public:
     void* h_tp_flags_      = nullptr; // non-owning shared Host USM WC [tp_size * 64 * 32] uint32 (128B/flag)
     void* h_tp_ag_         = nullptr; // non-owning shared Host USM WC [2 * tp_ag_stride_] BF16
     int   tp_slot_stride_  = 0;       // max_batch * H ushorts
+    int   tp_p2p_posted_flag_ = 0;    // XE_TP_P2P_POSTED_FLAG=1: P2P decode AR publishes its flag as a posted store
+    bool  tp_ar_small_1wg_    = false; // XE_TP_AR_SMALL_1WG=1: P2P decode AR on the single-WG qwen4_tp_ar_small_bf16
     int   tp_ag_stride_    = 0;       // max_batch * 4 * H ushorts
     int   tp_large_slot_   = 0;
     static constexpr size_t kTpEpochBytes = 65u * 64u;

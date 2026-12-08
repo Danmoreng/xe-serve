@@ -204,6 +204,22 @@ private:
 };
 
 // ---------------------------------------------------------------------------
+// K-split count of the W8A16 decode GEMV qwen4_i8_row_decode_pf. It is a function of (N, K) only, never
+// of M, so serial decode (M = 1) and speculative verify (M = 2..8) run the same DPAS chains and the same
+// SLM reduction tree (greedy ndiff = 0).
+//   N >= kDecWideN (when wide_ks1): KS = 1, the arithmetic of qwen4_i8_row_decode_nosplit.
+//   otherwise: ks_narrow when K / 64 >= ks_narrow (ks_narrow = 8 is the arithmetic of
+//   qwen4_i8_row_decode), else 4 when K / 64 >= 4, else 2.
+// ---------------------------------------------------------------------------
+inline constexpr int kDecWideN = 4096;
+inline int i8_dec_pf_ks(int N, int K, int ks_narrow, bool wide_ks1) {
+    if (wide_ks1 && N >= kDecWideN) return 1;
+    const int t_tot = K / 64;
+    if (t_tot >= ks_narrow) return ks_narrow;
+    return t_tot >= 4 ? 4 : 2;
+}
+
+// ---------------------------------------------------------------------------
 // TP sharding. Every helper copies one rank's shard out of the full host tensor; the kernels then
 // read the shard as a standalone matrix, so dequant(shard) == the matching slice of dequant(full)
 // by construction (tests/test_i8_tiers_and_prefix.cpp asserts it).

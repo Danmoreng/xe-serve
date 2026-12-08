@@ -1218,6 +1218,7 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_moe_x4_gu_silu_      = l0_.get_kernel(mod_q4m128_, "qwen4_moe_x4_gate_up_silu_pair_had128");
     k_moe_x3_gu_silu_      = l0_.get_kernel(mod_q4m128_, "qwen4_moe_x3_gate_up_silu_pair_had128");
     k_tp_ar_small_         = l0_.get_kernel(mod_q4_128_, "qwen4_tp_ar_small_bf16");
+    k_tp_ar_small_rows_    = l0_.try_get_kernel(mod_q4_128_, "qwen4_tp_ar_small_rows_bf16");
     k_tp_ar_scatter_       = l0_.get_kernel(mod_q4_128_, "qwen4_tp_ar_large_scatter_bf16");
     k_tp_barrier_          = l0_.get_kernel(mod_q4_128_, "qwen4_tp_barrier_peer");
     k_tp_ar_reduce_        = l0_.get_kernel(mod_q4_128_, "qwen4_tp_ar_large_reduce_bf16");
@@ -1661,6 +1662,14 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
         if (i8_dec_ks_ != 2 && i8_dec_ks_ != 4 && i8_dec_ks_ != 8) {
             throw std::runtime_error("Fail-closed: XE_I8_DEC_KS must be 2, 4 or 8 (got '" + std::string(ks) + "')");
         }
+    }
+    if (const char* pd = std::getenv("XE_I8_DEC_PFD")) {
+        char* end = nullptr;
+        const long v = std::strtol(pd, &end, 10);
+        if (end == pd || *end != '\0' || v < 0 || v > 16) {
+            throw std::runtime_error("Fail-closed: XE_I8_DEC_PFD must be an integer in 0..16 (got '" + std::string(pd) + "')");
+        }
+        i8_dec_pfd_ = (int)v;
     }
     use_int8_lmh_ = (std::getenv("XE_BF16_LMH") == nullptr);
     if (const char* dv = std::getenv("XE_DRAFT_VOCAB")) {
@@ -3212,17 +3221,17 @@ void Qwen4Engine::launch_i8_tier_linear(const Q4Linear& lin, void* x, void* out,
         if (had) {
             static const bool no_i8_fast_dec = (std::getenv("XE_NO_I8_FAST_DEC") != nullptr &&
                                                 std::atoi(std::getenv("XE_NO_I8_FAST_DEC")) != 0);
-            if (!no_i8_fast_dec && lin.N >= 4096 && k_i8_row_dec_nosplit_ != nullptr) {
-                const uint32_t gx = (uint32_t)((lin.N + 127) / 128);
-                l0_.launch(k_i8_row_dec_nosplit_, gx, gy, 1, 128, 1, 1, xr, lin.q_pack, lin.d_row, out, M, lin.N, lin.K);
-            } else if (k_i8_row_dec_pf_ != nullptr && i8_dec_ks_ > 0) {
-                // K-split count depends on K only (never on M): serial decode and M = 2..8 verify share one
-                // reduction tree. KS = 8 matches qwen4_i8_row_decode bit for bit.
-                const int t_tot = lin.K / 64;
-                const int ks = (t_tot >= i8_dec_ks_) ? i8_dec_ks_ : (t_tot >= 4 ? 4 : 2);
+            if (k_i8_row_dec_pf_ != nullptr && i8_dec_ks_ > 0) {
+                // Every N runs the pipelined kernel. KS comes from (N, K) only, never from M: KS = 1 (N >= 4096)
+                // is nosplit's arithmetic, KS = 8 is qwen4_i8_row_decode's (XE_NO_I8_DEC_PF=1 runs both controls).
+                const int ks = i8tiers::i8_dec_pf_ks(lin.N, lin.K, i8_dec_ks_, !no_i8_fast_dec);
                 const int cols = 16 * (8 / ks);
                 const uint32_t gx = (uint32_t)((lin.N + cols - 1) / cols);
-                l0_.launch(k_i8_row_dec_pf_, gx, gy, 1, 128, 1, 1, xr, lin.q_pack, lin.d_row, out, M, lin.N, lin.K, ks);
+                l0_.launch(k_i8_row_dec_pf_, gx, gy, 1, 128, 1, 1, xr, lin.q_pack, lin.d_row, out, M, lin.N, lin.K,
+                           ks, i8_dec_pfd_);
+            } else if (!no_i8_fast_dec && lin.N >= i8tiers::kDecWideN && k_i8_row_dec_nosplit_ != nullptr) {
+                const uint32_t gx = (uint32_t)((lin.N + 127) / 128);
+                l0_.launch(k_i8_row_dec_nosplit_, gx, gy, 1, 128, 1, 1, xr, lin.q_pack, lin.d_row, out, M, lin.N, lin.K);
             } else {
                 const uint32_t gx = (uint32_t)((lin.N + 15) / 16);
                 l0_.launch(k_i8_row_dec_, gx, gy, 1, 128, 1, 1, xr, lin.q_pack, lin.d_row, out, M, lin.N, lin.K);
@@ -3267,13 +3276,15 @@ void* Qwen4Engine::launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_b
         const bool w8a16 = w8a16_dec;
         if (ar_in) {
             if (tp_peer_p2p_) {
-                // Note: k_hc_comb_norm_q8_inj_ar_ writes full lossless BF16 d_hc_norm_ in addition to d_hc_norm_i8_.
+                // W8A16 HC reads only the BF16 d_hc_norm_: null INT8 outputs skip the actq8 pass (as on the host path).
+                void* ni_arg = w8a16 ? nullptr : d_hc_norm_i8_;
+                void* sx_arg = w8a16 ? nullptr : d_hc_norm_sx_;
                 l0_.launch(k_hc_comb_norm_q8_inj_ar_, 4u, (uint32_t)M, 1, 256, 1, 1,
                            hc_state, prev_blk, prev_inj ? prev_inj : d_dummy_,
-                           hc.hc_norm, hi ? hc.inject_w : d_dummy_, d_hc_norm_, d_hc_norm_i8_, d_hc_norm_sx_,
+                           hc.hc_norm, hi ? hc.inject_w : d_dummy_, d_hc_norm_, ni_arg, sx_arg,
                            d_hc_partial_inj_, cfg_.hidden_size, hp, hi, cfg_.rms_norm_eps,
                            d_tp_peer_bufs_, d_tp_peer_flags_, d_tp_epoch_, d_tp_err_,
-                           tp_rank_, tp_size_, tp_slot_stride_);
+                           tp_rank_, tp_size_, tp_slot_stride_, tp_p2p_posted_flag_);
             } else {
                 // Non-P2P GPU-direct Host USM: 1 WG per row m in parallel on disjoint 128B flags;
                 // reads peer prev_blk ONCE over PCIe and reuses across all 4 HC streams.
@@ -6873,6 +6884,12 @@ void Qwen4Engine::setup_tp_peers(const std::vector<void*>& peer_recv_ptrs,
                                  k_tp_rs_scatter_, k_tp_rs_reduce_, k_tp_ag_rows_, k_hc_comb_norm_q8_inj_ar_}) {
         ze_check(zeKernelSetIndirectAccess(k, ind), "zeKernelSetIndirectAccess(tp)");
     }
+    if (k_tp_ar_small_rows_ != nullptr) {
+        ze_check(zeKernelSetIndirectAccess(k_tp_ar_small_rows_, ind), "zeKernelSetIndirectAccess(tp_rows)");
+    }
+    auto env_on = [](const char* name) { const char* v = std::getenv(name); return v != nullptr && std::atoi(v) != 0; };
+    tp_p2p_posted_flag_ = env_on("XE_TP_P2P_POSTED_FLAG") ? 1 : 0;
+    tp_ar_small_1wg_    = env_on("XE_TP_AR_SMALL_1WG") || k_tp_ar_small_rows_ == nullptr;
     size_t recv_bytes  = (size_t)2 * tp_size_ * tp_slot_stride_ * 2;
     size_t flag_bytes  = (size_t)tp_size_ * sizeof(uint32_t);
     size_t mixed_bytes = (size_t)tp_slot_stride_ * 2;
@@ -6979,9 +6996,16 @@ void Qwen4Engine::enqueue_tp_allreduce(void* buf, int M) {
         return;
     }
     if (M <= max_decode_batch_) {
-        l0_.launch(k_tp_ar_small_, 1u, 1u, 1u, 256u, 1u, 1u,
-                   buf, d_tp_peer_bufs_, d_tp_peer_flags_, d_tp_epoch_, d_tp_err_,
-                   tp_rank_, tp_size_, n_elems, tp_slot_stride_);
+        if (!tp_ar_small_1wg_) {
+            // One WG per row (bit-identical to the single-WG kernel): the M rows are pushed and summed in parallel.
+            l0_.launch(k_tp_ar_small_rows_, (uint32_t)M, 1u, 1u, 256u, 1u, 1u,
+                       buf, d_tp_peer_bufs_, d_tp_peer_flags_, d_tp_epoch_, d_tp_err_,
+                       tp_rank_, tp_size_, cfg_.hidden_size, tp_slot_stride_, tp_p2p_posted_flag_);
+        } else {
+            l0_.launch(k_tp_ar_small_, 1u, 1u, 1u, 256u, 1u, 1u,
+                       buf, d_tp_peer_bufs_, d_tp_peer_flags_, d_tp_epoch_, d_tp_err_,
+                       tp_rank_, tp_size_, n_elems, tp_slot_stride_);
+        }
     } else {
         int slot = (++tp_large_slot_) & 1;
         static const bool force_d2d = (std::getenv("XE_TP_D2D") != nullptr);

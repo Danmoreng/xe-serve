@@ -296,7 +296,8 @@ DEFINE_Q4T_I8_DECODE(qwen4_i8_row_decode, 0)
 //   - qwen4_i8_row_decode_nosplit (N >= 4096): 8 N-blocks/WG (128 cols), 0 SLM, 0 barriers,
 //     2-stage pipelined W_vnni block reads over kb = 0..K/32-1.
 //     Grid: (ceil(N / 128), ceil(M / 8), 1), Local: (128, 1, 1).
-//   - N < 4096 runs qwen4_i8_row_decode_pf (section 1c).
+//   - Default dispatch runs qwen4_i8_row_decode_pf (section 1c) for every N: KS = 1 there is this
+//     kernel's arithmetic with a deeper load pipeline. This kernel is the XE_NO_I8_DEC_PF=1 control.
 // -------------------------------------------------------------------------
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_i8_row_decode_nosplit(
@@ -355,15 +356,18 @@ kernel void qwen4_i8_row_decode_nosplit(
 }
 
 // -------------------------------------------------------------------------
-// 1c. Pipelined W8A16 Per-Row Decode for N < 4096 (int8_had128, 128-GRF, 0-spill, M-invariant M = 1..8)
-//   qwen4_i8_row_decode_pf: Local = 128 = (8 / KS) N-blocks x KS strided K-splits, KS in {2, 4, 8}.
-//   Each SG walks the 64-K steps t = s, s + KS, ... and issues the next step's two W_vnni tiles (and,
-//   for M = 1, its X block) before the DPAS chain of the current step, so every thread keeps 4 tiles
-//   (2 KiB) in flight instead of 2. The K-split partials are reduced in SLM in the fixed order
-//   s = 0..KS-1, starting from split 0 (no +0.0 seed).
-//   KS = 8 is bit-identical to qwen4_i8_row_decode (same per-SG DPAS chain, same reduction order);
-//   KS < 8 is chosen by the host from K alone (K / 64 < 8), never from M, so serial decode and
-//   M = 2..8 verify always run the same reduction tree.
+// 1c. Pipelined W8A16 Per-Row Decode, every N (int8_had128, 128-GRF, 0-spill, M-invariant M = 1..8)
+//   qwen4_i8_row_decode_pf: Local = 128 = (8 / KS) N-blocks x KS strided K-splits, KS in {1, 2, 4, 8}.
+//   The host picks KS from (N, K) only, never from M, so serial decode and M = 2..8 verify always run
+//   the same DPAS chains and the same reduction tree:
+//     KS = 1 (N >= 4096): one SG walks all of K. Same chain and epilogue as qwen4_i8_row_decode_nosplit.
+//     KS = 8 (N < 4096, K >= 512): same per-SG chain and 0..7 SLM add order as qwen4_i8_row_decode.
+//     KS = 4 / 2 (K / 64 < 8, e.g. TP-sharded sh_down): fixed 0..KS-1 SLM add order, no +0.0 seed.
+//   Memory pipeline per SG (no effect on the arithmetic):
+//     - registers: the next step's two W_vnni tiles (and, for M = 1, its X block) are loaded before
+//       the DPAS chain of the current step;
+//     - L1: a 2D-block prefetch keeps the PD steps after that in flight (1 KiB per step; the prologue
+//       issues the first PD - 1, every iteration one more). PD = 0 turns the prefetch off.
 //   Grid: (ceil(N / (16 * (8 / KS))), ceil(M / 8), 1), Local: (128, 1, 1). N % 16 == 0, K % 128 == 0.
 // -------------------------------------------------------------------------
 __attribute__((intel_reqd_sub_group_size(16)))
@@ -375,7 +379,8 @@ kernel void qwen4_i8_row_decode_pf(
     const int M,
     const int N,
     const int K,
-    const int KS                          // 2, 4 or 8 K-splits per N-block
+    const int KS,                         // 1, 2, 4 or 8 K-splits per N-block
+    const int PD                          // L1 prefetch depth in 64-K steps (0 = off)
 ) {
     const int sg   = (int)get_sub_group_id();       // 0..7
     const int lane = (int)get_sub_group_local_id(); // 0..15
@@ -386,21 +391,38 @@ kernel void qwen4_i8_row_decode_pf(
     const int row0 = (int)get_group_id(1) * 8;
     const int nact = min(8, M - row0);
     if (nact <= 0) return;
-    const bool live = (nb * 16 < N);
+    const bool live  = (nb * 16 < N);
     const int kb_tot = K >> 5;
     const int t_tot  = K >> 6;
+    const bool run   = live && (s < t_tot);
+    const int col    = nb * 16 + lane;
+    const int wrows  = K >> 2;          // 64-byte rows of this N-block's tile column (kb_tot * 8)
+    const int lead   = (PD + 1) * KS;   // prefetch lead of the loop, in 64-K steps
     global const uint* wt = W_vnni + (long)(live ? nb : 0) * kb_tot * 128;
     local float slm[8][8][16];
+
+    // Steps s and s + KS go through registers; steps s + 2*KS .. s + PD*KS are prefetched here.
+    if (run) {
+        for (int i = 2; i <= PD; ++i) {
+            const int tp = s + i * KS;
+            if (tp < t_tot) {
+                intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)wt, 64, wrows, 64, (int2)(0, tp << 4));
+            }
+        }
+    }
 
     if (nact == 1) {
         global const ushort* xr0 = X + (long)row0 * K;
         float a1 = 0.0f;
-        if (live && s < t_tot) {
+        if (run) {
             int t = s;
             ushort4 x = intel_sub_group_block_read_us4(xr0 + (t << 6));
             uint8 w0 = intel_sub_group_block_read8(wt + (long)(t << 1) * 128);
             uint8 w1 = intel_sub_group_block_read8(wt + (long)((t << 1) + 1) * 128);
             for (; t < t_tot; t += KS) {
+                if (PD > 0 && t + lead < t_tot) {
+                    intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)wt, 64, wrows, 64, (int2)(0, (t + lead) << 4));
+                }
                 const int tn = min(t + KS, t_tot - 1);
                 const ushort4 xn = intel_sub_group_block_read_us4(xr0 + (tn << 6));
                 const uint8 w0n = intel_sub_group_block_read8(wt + (long)(tn << 1) * 128);
@@ -412,13 +434,16 @@ kernel void qwen4_i8_row_decode_pf(
                 x = xn; w0 = w0n; w1 = w1n;
             }
         }
+        if (KS == 1) {
+            if (live) Y[(long)row0 * N + col] = q4t_f32_to_bf16(a1 * W_sc[col]);
+            return;
+        }
         slm[sg][0][lane] = a1;
         barrier(CLK_LOCAL_MEM_FENCE);
         if (live && s == 0) {
             const int b = nbi * KS;
             float sum = slm[b][0][lane];
             for (int i = 1; i < KS; ++i) sum += slm[b + i][0][lane];
-            const int col = nb * 16 + lane;
             Y[(long)row0 * N + col] = q4t_f32_to_bf16(sum * W_sc[col]);
         }
         return;
@@ -426,11 +451,14 @@ kernel void qwen4_i8_row_decode_pf(
 
     const int xb = K * 2;
     float8 acc = (float8)(0.0f);
-    if (live && s < t_tot) {
+    if (run) {
         int t = s;
         uint8 w0 = intel_sub_group_block_read8(wt + (long)(t << 1) * 128);
         uint8 w1 = intel_sub_group_block_read8(wt + (long)((t << 1) + 1) * 128);
         for (; t < t_tot; t += KS) {
+            if (PD > 0 && t + lead < t_tot) {
+                intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)wt, 64, wrows, 64, (int2)(0, (t + lead) << 4));
+            }
             const int tn = min(t + KS, t_tot - 1);
             ushort ab0[16], ab1[16];
             intel_sub_group_2d_block_read_16b_8r16x2c((global void*)X, xb, M, xb, (int2)(t << 6, row0), ab0);
@@ -444,6 +472,16 @@ kernel void qwen4_i8_row_decode_pf(
             w0 = w0n; w1 = w1n;
         }
     }
+    if (KS == 1) {
+        if (live) {
+            const float sc0 = W_sc[col];
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                if (r < nact) Y[(long)(row0 + r) * N + col] = q4t_f32_to_bf16(acc[r] * sc0);
+            }
+        }
+        return;
+    }
     slm[sg][0][lane] = acc.s0; slm[sg][1][lane] = acc.s1;
     slm[sg][2][lane] = acc.s2; slm[sg][3][lane] = acc.s3;
     slm[sg][4][lane] = acc.s4; slm[sg][5][lane] = acc.s5;
@@ -451,7 +489,6 @@ kernel void qwen4_i8_row_decode_pf(
     barrier(CLK_LOCAL_MEM_FENCE);
     if (live && s == 0) {
         const int b = nbi * KS;
-        const int col = nb * 16 + lane;
         const float sc0 = W_sc[col];
         #pragma unroll
         for (int r = 0; r < 8; ++r) {
@@ -2543,6 +2580,8 @@ kernel void qwen4_hc_up_w8a16_dec_fast_sk4_m1(
 //     A operand read from SLM instead of global memory. Row r of the dpas.8x8 chain sees the same
 //     A values, the same W tiles and the same k-ascending order as the M = 1 dpas.8x1 chain of
 //     qwen4_hc_up_w8a16_dec_fast_sk4_m1, so the M = 1..8 outputs stay bit-identical.
+//     SLM layout A_blk[k / 16][r][k % 16]: one block_read_us8 returns a whole DPAS A operand
+//     (lane l, component r = Y_lr[r][k0 + l]), 2 SLM messages per 32-K step instead of 16 gathers.
 //     Grid: (H/32, 1, 1), Local: (128, 1, 1). K_lr <= 320, K_lr % 32 == 0.
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_hc_up_w8a16_dec_fast_sk4_m8(
@@ -2574,7 +2613,7 @@ kernel void qwen4_hc_up_w8a16_dec_fast_sk4_m8(
     const int col_s = s * H + d;
     global const uint* w_nb = W_up_vnni + (long)nb * nkb * 128;
 
-    local ushort A_slm[8][320] __attribute__((aligned(64)));        // 5 KiB: [r][k]
+    local ushort A_blk[20 * 128] __attribute__((aligned(64)));      // 5 KiB: [k / 16][r][k % 16]
     local float  mix_slm[2][4][8][16] __attribute__((aligned(64))); // 4 KiB: [sn][s][r][lane]
 
     intel_sub_group_2d_block_prefetch_16b_16r16x1c((global void*)hn, hnb, M, hnb, (int2)(s * H + nb_h * 16, 0));
@@ -2600,8 +2639,7 @@ kernel void qwen4_hc_up_w8a16_dec_fast_sk4_m8(
             y0 = q4t_f32_to_bf16(x.s0 / (1.0f + exp(-x.s0)));
             y1 = q4t_f32_to_bf16(x.s1 / (1.0f + exp(-x.s1)));
         }
-        A_slm[r][k + 0] = y0;
-        A_slm[r][k + 1] = y1;
+        vstore2((ushort2)(y0, y1), 0, A_blk + (k >> 4) * 128 + r * 16 + (k & 15));
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 
@@ -2611,12 +2649,8 @@ kernel void qwen4_hc_up_w8a16_dec_fast_sk4_m8(
             intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)w_nb, 64, nkb * 8, 64, (int2)(0, (kb + 4) * 8));
         }
         const uint8 wn = intel_sub_group_block_read8(w_nb + (long)min(kb + 1, nkb - 1) * 128);
-        short8 a0, a1;
-        #pragma unroll
-        for (int r = 0; r < 8; ++r) {
-            a0[r] = (short)A_slm[r][(kb << 5) + lane];
-            a1[r] = (short)A_slm[r][(kb << 5) + 16 + lane];
-        }
+        const short8 a0 = as_short8(intel_sub_group_block_read_us8((const local ushort*)A_blk + (kb << 8)));
+        const short8 a1 = as_short8(intel_sub_group_block_read_us8((const local ushort*)A_blk + (kb << 8) + 128));
         acc = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, q4t_i8x16_to_bf16(wv.lo), acc);
         acc = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, q4t_i8x16_to_bf16(wv.hi), acc);
         wv = wn;
