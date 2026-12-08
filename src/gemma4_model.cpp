@@ -353,6 +353,7 @@ void Gemma4Engine::load_kernels(const std::string& kdir) {
     k_attn_pre_d256_ = l0_.get_kernel(mod_ops_, "attn_prefill_gqa_bf16_d256");
     k_attn_pre_d512_ = l0_.get_kernel(mod_ops_, "attn_prefill_gqa_bf16_d512");
     k_attn_pre_xmx_d512_ = l0_.get_kernel(mod_ops_, "gemma4_attn_prefill_xmx_d512");
+    k_attn_pre_swa_xmx_d256_ = l0_.get_kernel(mod_ops_, "gemma4_attn_prefill_swa_xmx_d256");
     if (const char* e = std::getenv("XE_G4_PREFILL_SIMT")) attn_pre_xmx_ = std::string(e) != "1";
     k_attn_s2_     = l0_.get_kernel(mod_ops_, "attn_gqa_bf16_stage2");
     k_qkv_rope_su_bf16_ = l0_.get_kernel(mod_ops_, "gemma4_qkv_norm_rope_store_shared_u_bf16");
@@ -1305,9 +1306,15 @@ void Gemma4Engine::enqueue_step_body(int M, int ns_sliding, int ns_full,
             if (M > max_decode_batch_ && attn_pre_xmx_ && lw.head_dim == 512 && !lw.is_sliding && lw.ring_cap == 0 &&
                 !lw.k_eq_v && lw.v_cache != nullptr) {
                 const int gqa = cfg_.num_heads / lw.num_kv_heads;
-                l0_.launch(k_attn_pre_xmx_d512_, (uint32_t)((M + 7) / 8), (uint32_t)lw.num_kv_heads, (uint32_t)((gqa + 3) / 4),
-                           256, 1, 1, d_q_, lw.k_cache, lw.v_cache, d_positions_, d_attn_out_,
+                l0_.launch(k_attn_pre_xmx_d512_, (uint32_t)((M + 15) / 16), (uint32_t)lw.num_kv_heads, (uint32_t)((gqa + 3) / 4),
+                           512, 1, 1, d_q_, lw.k_cache, lw.v_cache, d_positions_, d_attn_out_,
                            M, cfg_.num_heads, lw.num_kv_heads, attn_scale);
+            } else if (M > max_decode_batch_ && attn_pre_xmx_ && lw.head_dim == 256 && lw.is_sliding && lw.ring_cap > 0 &&
+                       !lw.k_eq_v && lw.v_cache != nullptr) {
+                const int gqa = cfg_.num_heads / lw.num_kv_heads;
+                l0_.launch(k_attn_pre_swa_xmx_d256_, (uint32_t)((M + 15) / 16), (uint32_t)lw.num_kv_heads, (uint32_t)((gqa + 3) / 4),
+                           512, 1, 1, d_q_, lw.k_cache, lw.v_cache, d_positions_, d_attn_out_,
+                           M, cfg_.num_heads, lw.num_kv_heads, sw, lw.ring_cap, attn_scale);
             } else if (M > max_decode_batch_) {
                 ze_kernel_handle_t k_pre = (lw.head_dim == 512) ? k_attn_pre_d512_ : k_attn_pre_d256_;
                 uint32_t gx = (uint32_t)((M + 7) / 8);
