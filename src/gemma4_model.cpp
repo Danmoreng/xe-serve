@@ -1315,6 +1315,7 @@ void Gemma4Engine::enqueue_step_body(int M, int ns_sliding, int ns_full,
                w.mlp_down.K == cfg_.intermediate_size;
     };
     bool qkv_ready = false;   // d_xi8_ / d_sx_ already hold this layer's QKV input
+    const bool e4b = cfg_.per_layer_input > 0;   // the XMX prefill attention kernels are E4B-only
     for (int l = 0; l < cfg_.num_layers; ++l) {
         if (prune_shared && l == first_shared) {
             if (!compute_lm_head) return;
@@ -1389,13 +1390,13 @@ void Gemma4Engine::enqueue_step_body(int M, int ns_sliding, int ns_full,
                        cfg_.num_heads, projected_kv_heads, lw.head_dim, k_eq_v_i,
                        lw.rope_angles, lw.rope_theta, cfg_.rms_norm_eps, lw.ring_cap);
             int sw = lw.is_sliding ? cfg_.sliding_window : 0;
-            if (M > max_decode_batch_ && attn_pre_xmx_ && lw.head_dim == 512 && !lw.is_sliding && lw.ring_cap == 0 &&
+            if (M > max_decode_batch_ && attn_pre_xmx_ && e4b && lw.head_dim == 512 && !lw.is_sliding && lw.ring_cap == 0 &&
                 !lw.k_eq_v && lw.v_cache != nullptr) {
                 const int gqa = cfg_.num_heads / lw.num_kv_heads;
                 l0_.launch(k_attn_pre_xmx_d512_, (uint32_t)((M + 15) / 16), (uint32_t)lw.num_kv_heads, (uint32_t)((gqa + 3) / 4),
                            512, 1, 1, d_q_, lw.k_cache, lw.v_cache, d_positions_, d_attn_out_,
                            M, cfg_.num_heads, lw.num_kv_heads, attn_scale);
-            } else if (M > max_decode_batch_ && attn_pre_xmx_ && lw.head_dim == 256 && lw.is_sliding && lw.ring_cap > 0 &&
+            } else if (M > max_decode_batch_ && attn_pre_xmx_ && e4b && lw.head_dim == 256 && lw.is_sliding && lw.ring_cap > 0 &&
                        !lw.k_eq_v && lw.v_cache != nullptr) {
                 const int gqa = cfg_.num_heads / lw.num_kv_heads;
                 l0_.launch(k_attn_pre_swa_xmx_d256_, (uint32_t)((M + 15) / 16), (uint32_t)lw.num_kv_heads, (uint32_t)((gqa + 3) / 4),
