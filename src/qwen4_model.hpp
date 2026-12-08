@@ -24,7 +24,22 @@
 namespace xe2 {
 
 // Storage format of the QSA KV cache (--kv-quant).
-enum class Q4KvQuant { Bf16, Int8, Int4 };
+enum class Q4KvQuant { Bf16, Int8, Int4, Manifold2b, Manifold3b, Manifold4b, Manifold5b };
+
+constexpr bool q4_kv_is_manifold(Q4KvQuant quant) {
+    return quant == Q4KvQuant::Manifold2b || quant == Q4KvQuant::Manifold3b ||
+           quant == Q4KvQuant::Manifold4b || quant == Q4KvQuant::Manifold5b;
+}
+
+constexpr int q4_kv_manifold_bits(Q4KvQuant quant) {
+    switch (quant) {
+        case Q4KvQuant::Manifold2b: return 2;
+        case Q4KvQuant::Manifold3b: return 3;
+        case Q4KvQuant::Manifold4b: return 4;
+        case Q4KvQuant::Manifold5b: return 5;
+        default: return 0;
+    }
+}
 
 // Bytes of one (token, KV head) row of K or of V, and of that row's scales (0 = the format has none).
 struct Q4KvRow {
@@ -34,8 +49,12 @@ struct Q4KvRow {
 
 constexpr Q4KvRow q4_kv_row(Q4KvQuant quant, int head_dim) {
     switch (quant) {
-        case Q4KvQuant::Int8: return {(size_t)head_dim, sizeof(float)};                                // one FP32 per head
-        case Q4KvQuant::Int4: return {(size_t)head_dim / 2, (size_t)head_dim / 32 * sizeof(uint16_t)}; // one FP16 per 32 dims
+        case Q4KvQuant::Int8:       return {(size_t)head_dim, sizeof(float)};                                // one FP32 per head
+        case Q4KvQuant::Int4:       return {(size_t)head_dim / 2, (size_t)head_dim / 32 * sizeof(uint16_t)}; // one FP16 per 32 dims
+        case Q4KvQuant::Manifold2b: return {(size_t)head_dim / 4, sizeof(float)};                            // 64 B + 4 B FP32 scale
+        case Q4KvQuant::Manifold3b: return {(size_t)head_dim * 3 / 8, sizeof(float)};                        // 96 B + 4 B FP32 scale
+        case Q4KvQuant::Manifold4b: return {(size_t)head_dim / 2, sizeof(float)};                            // 128 B + 4 B FP32 scale
+        case Q4KvQuant::Manifold5b: return {(size_t)head_dim * 5 / 8, sizeof(float)};                        // 160 B + 4 B FP32 scale
         case Q4KvQuant::Bf16: break;
     }
     return {(size_t)head_dim * sizeof(uint16_t), 0};
@@ -43,8 +62,12 @@ constexpr Q4KvRow q4_kv_row(Q4KvQuant quant, int head_dim) {
 
 constexpr const char* q4_kv_quant_name(Q4KvQuant quant) {
     switch (quant) {
-        case Q4KvQuant::Int8: return "int8";
-        case Q4KvQuant::Int4: return "int4";
+        case Q4KvQuant::Int8:       return "int8";
+        case Q4KvQuant::Int4:       return "int4";
+        case Q4KvQuant::Manifold2b: return "manifold_2b";
+        case Q4KvQuant::Manifold3b: return "manifold_3b";
+        case Q4KvQuant::Manifold4b: return "manifold_4b";
+        case Q4KvQuant::Manifold5b: return "manifold_5b";
         case Q4KvQuant::Bf16: break;
     }
     return "bf16";
@@ -203,8 +226,10 @@ struct Q4LayerWeights {
     void* idx_k_ln = nullptr;       // [128] BF16 (1+w)
     void* k_cache = nullptr;        // [max_seq, 2] rows of q4_kv_row().data bytes (BF16, INT8 or packed INT4)
     void* v_cache = nullptr;
-    void* k_scale = nullptr;        // [max_seq, 2] rows of q4_kv_row().scale bytes (INT8 / INT4 only)
+    void* k_scale = nullptr;        // [max_seq, 2] rows of q4_kv_row().scale bytes (INT8 / INT4 / ManifoldKV)
     void* v_scale = nullptr;
+    void* k_sink = nullptr;         // [4, Hkv, 256] rotated BF16 attention sinks (ManifoldKV only, 4 KiB)
+    void* v_sink = nullptr;
     void* idx_raw_k_ring = nullptr; // [64, 128] BF16
     void* idx_k_pool = nullptr;     // [max_seq/4, 128] BF16
 
@@ -231,6 +256,8 @@ struct Q4SlotState {
     std::vector<void*> v_cache;        // [num_layers]
     std::vector<void*> k_scale;        // [num_layers]
     std::vector<void*> v_scale;        // [num_layers]
+    std::vector<void*> k_sink;         // [num_layers] (ManifoldKV exact 4-token sinks)
+    std::vector<void*> v_sink;         // [num_layers]
     std::vector<void*> idx_raw_k_ring; // [num_layers]
     std::vector<void*> idx_k_pool;     // [num_layers]
     // Per-slot native MTP state (allocated on rank 0 when cfg_.has_mtp so C>1 & interleaved prefill keep MTP!)
@@ -238,6 +265,8 @@ struct Q4SlotState {
     void* mtp_v_cache = nullptr;
     void* mtp_k_scale = nullptr;
     void* mtp_v_scale = nullptr;
+    void* mtp_k_sink = nullptr;
+    void* mtp_v_sink = nullptr;
     void* mtp_idx_raw_k_ring = nullptr;
     void* mtp_idx_k_pool = nullptr;
     void* mtp_h_save = nullptr;        // [max_decode_batch_, hc_dim] BF16 (128 KiB)
@@ -290,6 +319,7 @@ public:
     Q4KvQuant kv_quant_ = Q4KvQuant::Bf16;
     Q4KvRow kv_row() const { return q4_kv_row(kv_quant_, cfg_.head_dim); }
     bool kv_scaled() const { return kv_quant_ != Q4KvQuant::Bf16; }
+    bool kv_is_manifold() const { return q4_kv_is_manifold(kv_quant_); }
     bool kv_unified_ = false;          // Hardware-MMU unified paged KV pool (--kv-unified, RFC #25)
     size_t kv_pool_bytes_ = 0;         // Explicit physical KV pool budget in bytes (0 = auto from free VRAM)
     size_t kv_bytes_per_token_ = 0;    // Approximate physical bytes per token per slot (for pool capacity stats)
@@ -334,6 +364,16 @@ public:
     ze_kernel_handle_t k_attn_dec_s1_i4_    = nullptr;
     ze_kernel_handle_t k_qsa_sparse_s1_i4_  = nullptr;
     ze_kernel_handle_t k_qsa_xmx_pre_v2_i4_ = nullptr;
+
+    // ManifoldKV cache (qwen4_kv_manifold.cl), loaded only for --kv-quant manifold_{2,3,4,5}b.
+    ze_module_handle_t mod_kv_mf_     = nullptr;
+    ze_module_handle_t mod_kv_mf_128_ = nullptr;
+    ze_kernel_handle_t k_qkv_gate_rope_mf_  = nullptr;
+    ze_kernel_handle_t k_qkv_gate_mrope_mf_ = nullptr;
+    ze_kernel_handle_t k_attn_dec_s1_mf_    = nullptr;
+    ze_kernel_handle_t k_qsa_sparse_s1_mf_  = nullptr;
+    ze_kernel_handle_t k_qsa_xmx_pre_v2_mf_ = nullptr;
+    ze_kernel_handle_t k_fwht256_bf16_      = nullptr;
 
     // W8A16 INT8 tiers (qwen4_i8_tiers.cl). Both modules load lazily, only when a checkpoint actually
     // ships an i8_weight tensor (load_i8_tier_kernels): XeBit3 / XeBit3.6m / XeBit4 never pay for them.
