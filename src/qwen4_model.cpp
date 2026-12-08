@@ -1326,7 +1326,7 @@ void Qwen4Engine::load_i8_tier_kernels() {
     k_hc_down_w8a16_dec_sk_= l0_.get_kernel(mod_i8_tiers128_, "qwen4_hc_down_w8a16_dec_sk");
     k_hc_up_w8a16_dec_f_   = l0_.get_kernel(mod_i8_tiers128_, "qwen4_hc_up_w8a16_dec_f");
     k_hc_down_w8a16_dec_sk8_ = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_hc_down_w8a16_dec_sk8");
-    k_hc_up_w8a16_dec_f_sk8_ = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_hc_up_w8a16_dec_f_sk8");
+    k_hc_up_w8a16_dec_f_sk8_m1_ = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_hc_up_w8a16_dec_f_sk8_m1");
     k_hc_down_sk8_reduce_    = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_hc_down_sk8_reduce");
     k_hc_down_w8a16_pre_   = l0_.get_kernel(mod_i8_tiers_,    "qwen4_hc_down_w8a16_pre");
     k_hc_up_w8a16_pre_     = l0_.get_kernel(mod_i8_tiers_,    "qwen4_hc_up_w8a16_pre");
@@ -3011,15 +3011,15 @@ void* Qwen4Engine::launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_b
             const int n_dn = hc.down_proj.N / 16;
             void* up_cnt = static_cast<uint32_t*>(d_hc_cnt_) + cfg_.hc_lowrank / 16;
             const bool rot = (rot_out != nullptr && rot_signs != nullptr && (cfg_.hidden_size & 127) == 0);
-            if (k_hc_down_w8a16_dec_sk8_ != nullptr && k_hc_up_w8a16_dec_f_sk8_ != nullptr &&
+            if (k_hc_down_w8a16_dec_sk8_ != nullptr && k_hc_up_w8a16_dec_f_sk8_m1_ != nullptr &&
                 k_hc_down_sk8_reduce_ != nullptr && ((hc.down_proj.K >> 5) & 7) == 0) {
                 l0_.launch(k_hc_down_w8a16_dec_sk8_, (uint32_t)(8 * n_dn), 1, 1, 256, 1, 1,
                            d_hc_norm_, hc.down_proj.q_pack, d_hc_partial_inj_, d_hc_dn_part_,
                            hi ? inj_out : d_dummy_, M, hc.down_proj.N, hc.down_proj.K, hi, ep_bump);
                 if (M == 1) {
-                    l0_.launch(k_hc_up_w8a16_dec_f_sk8_, (uint32_t)(cfg_.hidden_size / 16), 1, 1, 64, 1, 1,
+                    l0_.launch(k_hc_up_w8a16_dec_f_sk8_m1_, (uint32_t)(cfg_.hidden_size / 16), 1, 1, 64, 1, 1,
                                d_hc_dn_part_, hc.down_proj.d_row, hc.up_proj.q_pack, hc.up_proj.d_row,
-                               d_hc_norm_, mixed_out, M, cfg_.hidden_size,
+                               d_hc_norm_, mixed_out, cfg_.hidden_size,
                                rot ? rot_signs : nullptr, rot ? rot_out : nullptr, up_cnt, cfg_.hc_lowrank);
                 } else {
                     l0_.launch(k_hc_down_sk8_reduce_, (uint32_t)M, 1, 1, 64, 1, 1,
