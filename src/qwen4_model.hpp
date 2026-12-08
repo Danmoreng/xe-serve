@@ -1041,9 +1041,6 @@ public:
     size_t d_snap_mutable_cap_ = 0;
     uint8_t* h_snap_pinned_ = nullptr;
     size_t h_snap_pinned_cap_ = 0;
-    ze_event_pool_handle_t snap_ev_pool_ = nullptr;
-    ze_event_handle_t snap_ccs_ev_ = nullptr;
-    ze_event_handle_t snap_bcs_ev_ = nullptr;
     bool snap_async_disabled_ = false;
     PendingAsyncSnap pending_snap_;
 

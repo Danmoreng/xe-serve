@@ -1120,9 +1120,6 @@ Qwen4Engine::Qwen4Engine(L0Runtime& l0, const std::string& kernel_dir, const std
 Qwen4Engine::~Qwen4Engine() {
     if (l0_.dma_fault_poisoned_) return;
     cancel_async_rank_snapshot();
-    if (snap_ccs_ev_) { zeEventDestroy(snap_ccs_ev_); snap_ccs_ev_ = nullptr; }
-    if (snap_bcs_ev_) { zeEventDestroy(snap_bcs_ev_); snap_bcs_ev_ = nullptr; }
-    if (snap_ev_pool_) { zeEventPoolDestroy(snap_ev_pool_); snap_ev_pool_ = nullptr; }
     if (lm_router_ready_ev_) { zeEventDestroy(lm_router_ready_ev_); lm_router_ready_ev_ = nullptr; }
     if (lm_topk_d2h_ev_) { zeEventDestroy(lm_topk_d2h_ev_); lm_topk_d2h_ev_ = nullptr; }
     if (lm_route_ev_pool_) { zeEventPoolDestroy(lm_route_ev_pool_); lm_route_ev_pool_ = nullptr; }
@@ -2667,11 +2664,6 @@ bool Qwen4Engine::begin_async_rank_snapshot(int len, bool include_mtp) {
         snap_async_disabled_ = true;
         return false;
     }
-    if (!snap_ev_pool_ && !l0_.create_host_event_pair(snap_ev_pool_, snap_ccs_ev_, snap_bcs_ev_)) {
-        snap_async_disabled_ = true;
-        return false;
-    }
-
     const RankSnapshotSizes sizes(*this, len, include_mtp);
     const int n_layers = total_state_layers();
     const size_t pool_row_bytes = (size_t)cfg_.indexer_head_dim * 2;
@@ -2733,9 +2725,6 @@ bool Qwen4Engine::begin_async_rank_snapshot(int len, bool include_mtp) {
         return false;
     }
 
-    l0_.event_host_reset(snap_ccs_ev_);
-    l0_.event_host_reset(snap_bcs_ev_);
-
     // Phase 1 (CCS): stage mutable recurrent states + any partial idx_k_pool tail row into GPU staging.
     l0_.barrier();
     auto* d_mut = static_cast<uint8_t*>(d_snap_mutable_);
@@ -2770,11 +2759,11 @@ bool Qwen4Engine::begin_async_rank_snapshot(int len, bool include_mtp) {
             moff += partial_pool_bytes;
         }
     }
-    l0_.ccs_barrier_signal(snap_ccs_ev_);
-    imm_dirty_ = true;
+    l0_.sync();
+    imm_dirty_ = false;
 
-    // Phase 2 (BCS): wait for CCS staging event, then stream mutable block + append-only [0..len) KV to pinned host RAM.
-    l0_.bcs_wait(snap_ccs_ev_);
+    // Phase 2 (BCS): the host-confirmed CCS staging handoff is complete, so stream the mutable block
+    // and append-only [0..len) KV to pinned host RAM without a cross-engine event wait.
     size_t hoff = 0;
     if (mutable_bytes > 0) {
         l0_.d2h_bcs(h_snap_pinned_ + hoff, d_snap_mutable_, mutable_bytes, nullptr);
@@ -2805,8 +2794,6 @@ bool Qwen4Engine::begin_async_rank_snapshot(int len, bool include_mtp) {
             l0_.d2h_bcs(h_snap_pinned_ + hoff, mtp_layer_.idx_k_pool, complete_pool_bytes, nullptr); hoff += complete_pool_bytes;
         }
     }
-    l0_.bcs_barrier_signal(snap_bcs_ev_);
-
     pending_snap_.active = true;
     pending_snap_.len = len;
     pending_snap_.has_mtp = sizes.has_mtp;
@@ -2823,7 +2810,7 @@ Q4RankSnapshot Qwen4Engine::finish_async_rank_snapshot() {
     pending_snap_.tokens.clear();
     pending_snap_.images.clear();
 
-    l0_.event_host_sync(snap_bcs_ev_);
+    l0_.sync_bcs();
 
     const RankSnapshotSizes sizes(*this, len, has_mtp);
     const int n_layers = total_state_layers();
@@ -2930,7 +2917,7 @@ void Qwen4Engine::cancel_async_rank_snapshot() noexcept {
     pending_snap_.tokens.clear();
     pending_snap_.images.clear();
     try {
-        if (snap_bcs_ev_ && !l0_.dma_fault_poisoned_) l0_.event_host_sync(snap_bcs_ev_);
+        if (!l0_.dma_fault_poisoned_) l0_.sync_bcs();
     } catch (...) {}
 }
 
