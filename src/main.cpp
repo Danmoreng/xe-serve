@@ -2140,7 +2140,7 @@ public:
     std::set<int> eos_ids_;
     xe2::Q4PrefixCache* prefix_cache_ = nullptr;
     xe2::Qwen4VisionEncoder* vision_encoder_ = nullptr;
-    std::array<xe2::Qwen4DFlash2Drafter*, 2> drafters_;
+    std::array<xe2::Qwen4DFlash2Drafter*, 4> drafters_;
     int dflash_k_;
     std::vector<xe2::Q4LiveSlotState> slot_live_;
     uint64_t slot_tick_ = 0;
@@ -2153,11 +2153,11 @@ public:
     Qwen4BatchScheduler(EngineT& engine, int max_slots, int prefill_chunk, int mtp_k,
                         const std::set<int>& eos_ids, xe2::Q4PrefixCache* prefix_cache = nullptr,
                         xe2::Qwen4VisionEncoder* vision_encoder = nullptr, int decode_steps_per_prefill = 1,
-                        std::array<xe2::Qwen4DFlash2Drafter*, 2> drafters = {}, int dflash_k = 0)
-        : engine_(engine), max_slots_(std::min(max_slots, 8)),
+                        std::array<xe2::Qwen4DFlash2Drafter*, 4> drafters = {}, int dflash_k = 0)
+        : engine_(engine), max_slots_(std::min(max_slots, 32)),
           prefill_chunk_(prefill_chunk), mtp_k_(mtp_k), interleave_{std::max(1, decode_steps_per_prefill)}, eos_ids_(eos_ids),
           prefix_cache_(prefix_cache), vision_encoder_(vision_encoder),
-          drafters_(drafters), dflash_k_(dflash_k), slot_live_((size_t)std::min(max_slots, 8)) {
+          drafters_(drafters), dflash_k_(dflash_k), slot_live_((size_t)std::min(max_slots, 32)) {
         engine_.init_slot_pool(max_slots_);
         worker_ = std::thread([this]() { run_loop(); });
     }
@@ -2299,22 +2299,24 @@ private:
     bool run_dflash_round(std::vector<std::shared_ptr<Job>>& active, const std::vector<size_t>& indices,
                           std::vector<int>& free_slots) requires std::is_same_v<EngineT, xe2::Qwen4Engine> {
         const int slots = (int)indices.size();
+        if (slots < 1 || slots > 4) return false;
         const int drafting_slots = (int)std::count_if(indices.begin(), indices.end(),
                                                       [&](size_t i) { return active[i]->dflash != nullptr; });
         if (!drafting_slots) return false;
 
-        constexpr int max_rows = 8;
+        constexpr int max_rows = 32;
+        constexpr int max_draft_k = 7;
         struct Draft {
             int row = 0;
             int k = 0;
             int selector_k = 0;
-            std::array<int, (max_rows - 1) * 64> ids;
-            std::array<float, (max_rows - 1) * 64> probs;
+            std::array<int, max_draft_k * 64> ids;
+            std::array<float, max_draft_k * 64> probs;
         };
-        std::array<Draft, 2> drafts;
-        std::array<int, max_rows> slot_ids, tokens, positions, next;
-        std::array<int, max_rows * 64> topk_ids;
-        std::array<float, max_rows * 64> topk_vals;
+        std::array<Draft, 4> drafts;
+        std::array<int, max_rows> slot_ids{}, tokens{}, positions{}, next{};
+        std::array<int, max_rows * 64> topk_ids{};
+        std::array<float, max_rows * 64> topk_vals{};
         const int cap = (engine_.max_decode_batch_ - slots) / drafting_slots;
         int rows = 0;
         bool need_topk = false, need_full_vocab = false;
@@ -2325,12 +2327,12 @@ private:
             draft.row = rows;
             tokens[rows] = j.cur_tok;
             if (auto* df = j.dflash) {
-                const int k = std::min({cap, dflash_k_, df->max_draft(),
+                const int k = std::min({cap, dflash_k_, df->max_draft(), max_draft_k,
                                         j.req.max_tokens - j.completion_tokens - 1,
                                         engine_.max_seq_ - j.cur_pos - 2});
                 if (k > 0 && !j.thinking_budget.must_force_close()) {
                     draft.selector_k = df->cfg().selector_top_k;
-                    std::array<float, max_rows - 1> confidence;
+                    std::array<float, max_draft_k> confidence;
                     df->propose(j.cur_tok, j.cur_pos, k, j.req.sampling, j.sampler, tokens.data() + rows + 1,
                                 draft.ids.data(), draft.probs.data(), df->adaptive_k() ? confidence.data() : nullptr);
                     draft.k = df->adaptive_k() ? j.dflash_policy.choose(confidence.data(), k) : k;
@@ -2359,9 +2361,11 @@ private:
             engine_.read_all_logits(logits.data(), rows);
         }
 
-        const bool shared_verify = slots == 2 && drafts[0].k > 0 && drafts[1].k > 0;
-        std::array<bool, 2> finished{};
-        std::array<std::exception_ptr, 2> errors{};
+        int active_drafting = 0;
+        for (int i = 0; i < slots; ++i) active_drafting += (drafts[i].k > 0) ? 1 : 0;
+        const bool shared_verify = (slots >= 2 && active_drafting >= 2);
+        std::array<bool, 4> finished{};
+        std::array<std::exception_ptr, 4> errors{};
         for (int i = 0; i < slots; ++i) {
             auto& j = *active[indices[i]];
             const auto& draft = drafts[i];
@@ -2452,9 +2456,9 @@ private:
         return true;
     }
 
-    // Batched multi-slot native MTP (C = 1..4, TP=1 & TP=2): drafts K per MTP-ready slot
-    // (C=2 -> K=3 [4+4=8 rows], C=3..4 -> K=1 [6..8 rows]), verifies all slots in ONE
-    // forward_slots_batch(..., verify=true) call, and commits accepted spans bit-exactly!
+    // Batched multi-slot native MTP (C = 1..max_decode_batch_/2, up to 32 rows, TP=1 & TP=2):
+    // drafts K per MTP-ready slot (e.g. C=4 K=3 -> 16 rows, C=8 K=3 -> 32 rows, C=16 K=1 -> 32 rows),
+    // verifies all slots in ONE forward_slots_batch(..., verify=true) call, and commits accepted spans!
     bool run_mtp_round(std::vector<std::shared_ptr<Job>>& active, const std::vector<size_t>& indices,
                        std::vector<int>& free_slots) {
         if constexpr (std::is_same_v<EngineT, xe2::Qwen4PPGroup>) {
@@ -2463,7 +2467,8 @@ private:
         } else {
         if (mtp_k_ <= 0 || !engine_.cfg_.has_mtp) return false;
         const int slots = (int)indices.size();
-        if (slots < 1 || slots > 4) return false;
+        const int max_mtp_slots = engine_.max_decode_batch_ / 2;
+        if (slots < 1 || slots > max_mtp_slots) return false;
         int mtp_slots = 0, primed_slots = 0;
         for (size_t idx : indices) {
             if (active[idx]->mtp_ready) {
@@ -2473,15 +2478,16 @@ private:
         }
         if (mtp_slots == 0) return false;
 
-        constexpr int max_rows = 8;
+        constexpr int max_rows = 32;
+        constexpr int max_draft_k = 7;
         struct Draft {
             int row = 0;
             int k = 0;
             bool sample_draft = false;
-            std::array<std::vector<int>, max_rows - 1> q_ids;
-            std::array<std::vector<float>, max_rows - 1> q_probs;
+            std::array<std::vector<int>, max_draft_k> q_ids;
+            std::array<std::vector<float>, max_draft_k> q_probs;
         };
-        std::array<Draft, 4> drafts;
+        std::vector<Draft> drafts((size_t)slots);
         std::array<int, max_rows> slot_ids{}, tokens{}, positions{}, next{};
         std::array<int, max_rows * 64> topk_ids{};
         std::array<float, max_rows * 64> topk_vals{};
@@ -2493,14 +2499,14 @@ private:
 
         for (int i = 0; i < slots; ++i) {
             auto& j = *active[indices[i]];
-            auto& draft = drafts[i];
+            auto& draft = drafts[(size_t)i];
             draft.row = rows;
             tokens[rows] = j.cur_tok;
             const bool do_sample = j.req.sampling.needs_cpu_selection();
             if (j.mtp_ready && j.mtp_primed) {
                 const int remaining = j.req.max_tokens - j.completion_tokens;
                 const int k_want = (j.thinking_budget.must_force_close() || j.req.structured || j.req.sampling.reports_logprobs())
-                                   ? 0 : std::min({cap, mtp_k_, remaining - 1, engine_.max_seq_ - j.cur_pos - 2});
+                                   ? 0 : std::min({cap, mtp_k_, max_draft_k, remaining - 1, engine_.max_seq_ - j.cur_pos - 2});
                 engine_.select_slot(j.slot_id);
                 engine_.copy_slot_mtp_h(j.slot_id, (int)j.mtp_last_toks.size());
                 if (k_want > 0) {
@@ -2563,11 +2569,11 @@ private:
         }
 
         const bool shared_verify = (slots > 1);
-        std::array<bool, 4> finished{};
-        std::array<std::exception_ptr, 4> errors{};
+        std::vector<bool> finished((size_t)slots, false);
+        std::vector<std::exception_ptr> errors((size_t)slots);
         for (int i = 0; i < slots; ++i) {
             auto& j = *active[indices[i]];
-            const auto& draft = drafts[i];
+            const auto& draft = drafts[(size_t)i];
             const auto& sp = j.req.sampling;
             const bool do_sample = sp.needs_cpu_selection();
             int accepted = 0;
@@ -2692,8 +2698,8 @@ private:
                 return freed > 0;
             });
         }
-        std::vector<float> topk_vals(64 * 8);
-        std::vector<int>   topk_idxs(64 * 8);
+        std::vector<float> topk_vals(64 * (size_t)std::max(engine_.max_decode_batch_, 8));
+        std::vector<int>   topk_idxs(64 * (size_t)std::max(engine_.max_decode_batch_, 8));
         std::vector<int>   pos_buf(std::max(prefill_chunk_, 16));
         std::vector<int>   slot_ids, tok_ids, cur_positions, next_toks;
         // Requests sampled with top_k 0 (disabled) or > 64 read full-vocab logits instead: the GPU
@@ -2736,12 +2742,19 @@ private:
                         }
                     }
                     // Unified KV admission check: if slots are already active and free+reclaimable pool capacity
-                    // cannot fit this prompt, keep it queued until an active slot completes (prevents mid-run OOM).
+                    // minus unmapped demand of already-admitted active slots cannot fit this prompt, keep it
+                    // queued until an active slot completes (prevents mid-run OOM at C=16..32).
                     if (!active.empty() && engine_.kv_unified()) {
                         int reclaimable = 0;
                         for (int sid : free_slots) reclaimable += engine_.slot_mapped_kv_tokens(sid);
+                        int active_unmapped = 0;
+                        for (const auto& aj : active) {
+                            const int mapped = engine_.slot_mapped_kv_tokens(aj->slot_id);
+                            const int target = std::min((int)aj->req.prompt_ids.size() + (aj->prefilling ? 1024 : 256), engine_.max_seq_);
+                            if (target > mapped) active_unmapped += (target - mapped);
+                        }
                         const int need_tok = std::min((int)pending_[pick_idx]->req.prompt_ids.size() + 1024, engine_.max_seq_);
-                        if (engine_.kv_pool_free_tokens() + reclaimable < need_tok) break;
+                        if (engine_.kv_pool_free_tokens() + reclaimable - active_unmapped < need_tok) break;
                     }
                     auto job = pending_[pick_idx];
                     pending_.erase(pending_.begin() + (ptrdiff_t)pick_idx);
@@ -2799,7 +2812,7 @@ private:
                     std::swap(free_slots[(size_t)chosen_fi], free_slots.back());
                     job->slot_id = free_slots.back();
                     free_slots.pop_back();
-                    if (want_dflash) job->dflash = drafters_[job->slot_id];
+                    if (want_dflash) job->dflash = (job->slot_id >= 0 && job->slot_id < (int)drafters_.size()) ? drafters_[job->slot_id] : nullptr;
                     job->t_start = std::chrono::steady_clock::now();
                     try {
                         if (use_live) {
@@ -4748,8 +4761,8 @@ static int run_main(int argc, char** original_argv) {
                                      verify_vision_png, verify_vision_ref);
     }
     if (!dflash_vocab_map.empty() && !want_dflash) throw std::runtime_error("--dflash-vocab-map needs --dflash [drafter_dir]");
-    if (max_concurrent < 1 || max_concurrent > 8)
-        throw std::runtime_error("--max-concurrent must be in 1..8 (the Qwen4 slot pool holds at most 8 concurrent slots)");
+    if (max_concurrent < 1 || max_concurrent > 32)
+        throw std::runtime_error("--max-concurrent must be in 1..32 (the Qwen4 slot pool holds at most 32 concurrent slots)");
     if (decode_steps_per_prefill < 1 || decode_steps_per_prefill > 64)
         throw std::runtime_error("--decode-steps-per-prefill must be in 1..64");
     if (decode_steps_per_prefill > 1 && max_concurrent < 2)
@@ -4786,6 +4799,9 @@ static int run_main(int argc, char** original_argv) {
     if (max_concurrent > 1 && model_type != "qwen4_moe") {
         throw std::runtime_error("--max-concurrent > 1 is currently supported on qwen4_moe only (got model_type=" +
                                  model_type + "); it would be silently ignored");
+    }
+    if (max_concurrent > 8 && moe_cache.enabled) {
+        throw std::runtime_error("--max-concurrent > 8 cannot combine with --moe-cache-slots (max 8 concurrent slots with MoE cache)");
     }
     if (!qwen4_moe_type && prefill_chunk > 128) {
         throw std::runtime_error("--prefill-chunk > 128 is only supported on qwen4_moe");
@@ -4859,8 +4875,10 @@ static int run_main(int argc, char** original_argv) {
             std::fprintf(stderr, "Error: --dflash and --mtp-k are mutually exclusive\n");
             return 1;
         }
-        if (serve_mode && max_concurrent > 1 && (max_concurrent != 2 || tp_size != 1 || pp_size != 1 || !loop_dir.empty())) {
-            std::fprintf(stderr, "Error: batched --dflash requires exactly two slots on one GPU without --loop\n");
+        if (serve_mode && max_concurrent > 1 &&
+            (max_concurrent > (moe_cache.enabled ? 2 : 4) || tp_size != 1 || pp_size != 1 || !loop_dir.empty())) {
+            std::fprintf(stderr, "Error: batched --dflash requires 2..%d slots on one GPU without --loop\n",
+                         moe_cache.enabled ? 2 : 4);
             return 1;
         }
     }
@@ -5294,8 +5312,13 @@ static int run_main(int argc, char** original_argv) {
         int chunk = (prefill_chunk > 0) ? prefill_chunk : ((max_seq >= 2048) ? 2048 : 1024);
         const bool kv_unified = (kv_unified_flag == 1) || (kv_unified_flag == -1 && max_concurrent > 1 && loop_depth <= 1);
         const size_t kv_pool_bytes = (kv_pool_mb > 0) ? ((size_t)kv_pool_mb << 20) : 0;
+        int req_decode_batch = std::max(8, max_concurrent);
+        if (mtp_k > 0 && max_concurrent > 1) {
+            req_decode_batch = std::max(req_decode_batch, std::min(32, max_concurrent * (mtp_k + 1)));
+        }
+        req_decode_batch = std::clamp(req_decode_batch, 8, std::min(32, chunk));
         xe2::Qwen4TPGroup tp_engine(dev_list, force_spirv, kernel_dir, model_dir, ngram_table_path, max_seq, chunk, kv_quant,
-                                    kv_unified, kv_pool_bytes);
+                                    kv_unified, kv_pool_bytes, req_decode_batch);
         return serve_qwen4_group(tp_engine, chunk, "TP", tp_size);
     }
 
@@ -5318,8 +5341,9 @@ static int run_main(int argc, char** original_argv) {
         int chunk = (prefill_chunk > 0) ? prefill_chunk : ((max_seq >= 2048) ? 2048 : 1024);
         const bool kv_unified = (kv_unified_flag == 1) || (kv_unified_flag == -1 && max_concurrent > 1 && !moe_cache.enabled);
         const size_t kv_pool_bytes = (kv_pool_mb > 0) ? ((size_t)kv_pool_mb << 20) : 0;
+        const int req_decode_batch = std::clamp(std::max(8, max_concurrent), 8, std::min(32, chunk));
         xe2::Qwen4PPGroup pp_engine(dev_list, force_spirv, kernel_dir, model_dir, ngram_table_path, max_seq, chunk, kv_quant,
-                                    pp_split, moe_cache, kv_unified, kv_pool_bytes);
+                                    pp_split, moe_cache, kv_unified, kv_pool_bytes, req_decode_batch);
         return serve_qwen4_group(pp_engine, chunk, "PP", pp_size);
     }
 
@@ -5441,6 +5465,15 @@ static int run_main(int argc, char** original_argv) {
                          (double)kv_reserve / 1048576.0, std::max(1, max_concurrent), (double)kv_slot_bytes / 1048576.0,
                          max_seq, xe2::q4_kv_quant_name(kv_quant));
         }
+        int req_decode_batch = std::max(8, max_concurrent);
+        if (!moe_cache.enabled && l0.total_vram_bytes_ >= (20ULL << 30)) {
+            if (mtp_k > 0 && max_concurrent > 1) {
+                req_decode_batch = std::max(req_decode_batch, std::min(32, max_concurrent * (mtp_k + 1)));
+            }
+            if (!dflash_dir.empty() && max_concurrent > 1 && max_concurrent <= 4) {
+                req_decode_batch = std::max(req_decode_batch, std::min(32, max_concurrent * (dflash_k + 1)));
+            }
+        }
         if (prefill_chunk == 0 && !moe_cache.enabled && max_seq >= 4096 && l0.total_vram_bytes_ >= (20ULL << 30)) {
             // Auto-upgrade to 4096-token prefill chunks when resident weights + KV + post-engine reserves
             // leave >= 3.5 GiB headroom (M=2048 -> M=4096 scratch delta is ~0.81 GiB).
@@ -5452,6 +5485,8 @@ static int run_main(int argc, char** original_argv) {
                 est_bytes += !kv_unified ? kv_all_slots
                            : (kv_pool_bytes > 0) ? kv_pool_bytes
                            : std::min(kv_all_slots, std::max<uint64_t>(kv_slot_bytes, 4ULL << 30));
+                if (max_concurrent > 1) est_bytes += (uint64_t)(max_concurrent - 1) * (76ULL << 20);
+                if (req_decode_batch > 8) est_bytes += 96ULL << 20;
                 if (!no_vision && !xe2::vision::discover_vision_weights_path(model_dir, vision_path).empty()) {
                     est_bytes += 1ULL << 30;
                 }
@@ -5461,8 +5496,9 @@ static int run_main(int argc, char** original_argv) {
                 }
             } catch (...) {}
         }
+        req_decode_batch = std::clamp(req_decode_batch, 8, std::min(32, chunk));
         xe2::Qwen4Engine engine(l0, kernel_dir, model_dir, ngram_table_path, max_seq, chunk, 0, 1, nullptr, moe_cache, kv_quant,
-                                0, -1, kv_unified, kv_pool_bytes);
+                                0, -1, kv_unified, kv_pool_bytes, req_decode_batch);
         if (no_graph) engine.use_graph_replay_ = false;
         if (!loop_dir.empty() && loop_depth > 1) engine.attach_loop_adapter(kernel_dir, loop_dir, loop_depth);
         std::unique_ptr<xe2::Qwen4DFlash2Drafter> dflash;
@@ -5519,14 +5555,20 @@ static int run_main(int argc, char** original_argv) {
                             ? (" + host LRU budget=" + std::to_string(prefix_cache.max_bytes() >> 20) + " MiB").c_str()
                             : (prefix_cache.enabled() ? " only, host LRU=0 MiB" : ""));
             if (max_concurrent > 1) {
-                std::unique_ptr<xe2::Qwen4DFlash2Drafter> second_dflash;
+                std::vector<std::unique_ptr<xe2::Qwen4DFlash2Drafter>> extra_dflash;
+                std::array<xe2::Qwen4DFlash2Drafter*, 4> drafter_ptrs{};
                 if (dflash) {
-                    second_dflash = std::make_unique<xe2::Qwen4DFlash2Drafter>(
-                        engine, kernel_dir, dflash_dir, model_dir, dflash_vocab_map, dflash.get());
+                    drafter_ptrs[0] = dflash.get();
+                    const int n_df = std::min(max_concurrent, 4);
+                    for (int s = 1; s < n_df; ++s) {
+                        extra_dflash.push_back(std::make_unique<xe2::Qwen4DFlash2Drafter>(
+                            engine, kernel_dir, dflash_dir, model_dir, dflash_vocab_map, dflash.get()));
+                        drafter_ptrs[(size_t)s] = extra_dflash.back().get();
+                    }
                 }
                 Qwen4BatchScheduler<xe2::Qwen4Engine> sched(engine, max_concurrent, chunk, mtp_k, eos_ids,
                                                           &prefix_cache, vision_enc.get(), decode_steps_per_prefill,
-                                                          {dflash.get(), second_dflash.get()}, dflash_k);
+                                                          drafter_ptrs, dflash_k);
                 hcfg.vram_gib = (double)l0.alloc_device_bytes_ / 1073741824.0;
                 return serve_or_repl(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
                     return sched.submit(req, std::move(cb));
