@@ -23,6 +23,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   GPU 0 as before. Not yet run on a GPU: VRAM saved, latency and greedy parity (`ndiff=0`) are unmeasured.
 
 ### Fixed
+- **`XE_*=0` no longer turns a switch on:** presence-only checks such as `XE_TP_D2D`, `XE_NO_TP_SP`, `XE_BF16_LMH`,
+  `XE_BF16_HC` and `XE_NO_MTP` now treat unset, empty and `0` as off. Any other value is on, as before. If you set one
+  of these to `0` to turn it on, set it to `1`.
+- **Installer and kernel gate lists:** `install.sh` now requires the `dflash_xmx` module and stops if a downloaded
+  pack lacks a module. The pinned `v0.10.0` pack has no `dflash_xmx`, so until a new pack is pinned, installing this
+  checkout needs `ocloc`. `kernels/build_all.sh` now spill-checks five loaded 128-GRF kernels it skipped
+  (`qwen4_gdn_conv_commit_ring_bf16` and four `qwen4_moe_*`); this has not been compiled yet.
 - **Multi-GPU shared L0 context teardown:** `Qwen4TPGroup`, `Qwen3HybridTPGroup`, and `Qwen4PPGroup` now unwind constructor failures and destroy `l0s_` in reverse rank order after clearing `ranks_`, avoiding shared-context use-after-free on partial init.
 
 ### Changed

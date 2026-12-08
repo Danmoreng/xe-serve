@@ -1317,14 +1317,14 @@ private:
     }
     bool m1_router_fuses_x_rot(const Q4LayerWeights& lw, int M) const {
         if (M != 1 || cfg_.num_experts == 0) return false;
-        if (std::getenv("XE_NO_MOE_ROUTER_FUSE") != nullptr || std::getenv("XE_NO_BF16_FAST") != nullptr) return false;
+        if (env_flag_on("XE_NO_MOE_ROUTER_FUSE") || env_flag_on("XE_NO_BF16_FAST")) return false;
         if (k_router_gemv_m1_ == nullptr || d_router_cnt_ == nullptr) return false;
         if (cfg_.top_k != 8 || cfg_.num_experts != 256) return false;
         const int H = cfg_.hidden_size;
         if ((H & 127) != 0 || H < 1024 || H > 8192) return false;
         const auto& eg = lw.exp_gate_up;
         const auto& ed = lw.exp_down;
-        const bool fold_sh = (std::getenv("XE_NO_MOE_SH_FOLD") == nullptr && eg.bits == 4 && ed.bits == 4 &&
+        const bool fold_sh = (!env_flag_on("XE_NO_MOE_SH_FOLD") && eg.bits == 4 && ed.bits == 4 &&
             lw.sh_gate_up.bits == 4 && lw.sh_down.bits == 4 &&
             lw.sh_gate_up.K == eg.K && lw.sh_gate_up.N == eg.N &&
             lw.sh_down.K == ed.K && lw.sh_down.N == ed.N &&

@@ -1111,7 +1111,7 @@ Qwen4Engine::Qwen4Engine(L0Runtime& l0, const std::string& kernel_dir, const std
     if (i8_tiers_needed_) load_i8_tier_kernels();
     alloc_scratch_and_kv();
     init_moe_cache();
-    profile_enabled_ = (std::getenv("XE_SERVE_PROFILE") != nullptr);
+    profile_enabled_ = env_flag_on("XE_SERVE_PROFILE");
     if (profile_enabled_) use_graph_replay_ = false;
     reset_state();
 }
@@ -1250,7 +1250,7 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     minv_m_max_     = env_switch("XE_VERIFY_MINV", true) ? 8 : 4;
     {
         // Both legacy switches keep every M <= 8 BF16 GEMV of N > 1024 on qwen4_bf16_gemv_m: follow them.
-        const bool ple_fast_ok = (minv_m_max_ == 8) && std::getenv("XE_NO_BF16_FAST") == nullptr;
+        const bool ple_fast_ok = (minv_m_max_ == 8) && !env_flag_on("XE_NO_BF16_FAST");
         ple_fast_gemv_ = env_switch("XE_PLE_FAST_GEMV", ple_fast_ok);
         if (ple_fast_gemv_ && !ple_fast_ok) {
             throw std::runtime_error("XE_PLE_FAST_GEMV=1 conflicts with XE_VERIFY_MINV=0 / XE_NO_BF16_FAST (fail-closed)");
@@ -1737,8 +1737,8 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
         st.read_tensor(emb_tv, h_embed_tokens_.data());
     }
 
-    use_int8_hc_  = (std::getenv("XE_BF16_HC")  == nullptr);
-    use_w8a16_hc_ = use_int8_hc_ && (std::getenv("XE_LEGACY_W8A8_HC") == nullptr);
+    use_int8_hc_  = !env_flag_on("XE_BF16_HC");
+    use_w8a16_hc_ = use_int8_hc_ && !env_flag_on("XE_LEGACY_W8A8_HC");
     if (use_w8a16_hc_) i8_tiers_needed_ = true;
     // Measured on 1x and 2x B70 (bmg_g31): qwen4_i8_row_decode_pf (higher GRF) and sk4_m8 (SLM barrier)
     // regressed decode/verify vs nosplit+row_decode and sk4_reduce+dec_fast; keep both opt-in via env flags.
@@ -1765,7 +1765,7 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
         }
         i8_dec_pfd_ = (int)v;
     }
-    use_int8_lmh_ = (std::getenv("XE_BF16_LMH") == nullptr);
+    use_int8_lmh_ = !env_flag_on("XE_BF16_LMH");
     if (const char* dv = std::getenv("XE_DRAFT_VOCAB")) {
         int v = std::atoi(dv);
         draft_vocab_n_ = (v > 0 && v < cfg_.vocab_size) ? v : cfg_.vocab_size;
@@ -1780,13 +1780,13 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
         auto lmi = load_bf16_as_int8_linear_slice(l0_, st, "lm_head.weight", cfg_.hidden_size, vocab_start_, vocab_local_);
         lm_head_i8_w_  = lmi.q_pack;
         lm_head_i8_sc_ = lmi.d_row;
-        if (std::getenv("XE_LEGACY_W8A8_LMH") == nullptr) i8_tiers_needed_ = true;
+        if (!env_flag_on("XE_LEGACY_W8A8_LMH")) i8_tiers_needed_ = true;
     } else {
         lm_head_bf16_ = upload_bf16_row_slices(l0_, st, {{"lm_head.weight", vocab_start_, vocab_local_}}, cfg_.hidden_size);
     }
 
     // Lossless Slim XeBit4 shadow draft lm_head (Rank 0 only in TP mode -> 0 exchanges during draft!)
-    const bool no_mtp = (std::getenv("XE_NO_MTP") != nullptr);
+    const bool no_mtp = env_flag_on("XE_NO_MTP");
     if (!no_mtp && tp_rank_ == 0 && !pp_stage() && st.has("lm_head_draft.q_pack")) {
         if (draft_vocab_n_ < cfg_.vocab_size) {
             lm_head_draft_ = load_q4_linear_sliced(l0_, st, "lm_head_draft", cfg_.hidden_size, cfg_.vocab_size, draft_vocab_n_);
@@ -2649,7 +2649,7 @@ std::shared_ptr<Q4PrefixEntry> Qwen4Engine::capture_prefix_prefix(const std::vec
 
 bool Qwen4Engine::begin_async_rank_snapshot(int len, bool include_mtp) {
     if (pending_snap_.active) cancel_async_rank_snapshot();
-    if (snap_async_disabled_ || std::getenv("XE_NO_ASYNC_PREFIX_CAPTURE") != nullptr) return false;
+    if (snap_async_disabled_ || env_flag_on("XE_NO_ASYNC_PREFIX_CAPTURE")) return false;
     if (len <= 0 || len > max_seq_) return false;
     if (!l0_.has_copy_engine() && !l0_.init_copy_engine(1)) {
         snap_async_disabled_ = true;
@@ -3097,7 +3097,7 @@ void Qwen4Engine::stage_commit_positions(const int* tok_ids, int pos0, int n_com
 }
 
 void Qwen4Engine::launch_bf16_linear(void* x, void* w, void* out, int M, int N, int K) {
-    static const bool disable_bf16_fast = (std::getenv("XE_NO_BF16_FAST") != nullptr);
+    static const bool disable_bf16_fast = env_flag_on("XE_NO_BF16_FAST");
     if (!disable_bf16_fast && M >= 1 && M <= minv_m_max_ && (K & 127) == 0) {
         if (N <= 128 && K >= 2048) {
             l0_.launch(k_bf16_gemv_s16_[M], (uint32_t)N, 1, 1, 256, 1, 1, x, w, out, N, K);
@@ -3292,7 +3292,7 @@ void Qwen4Engine::launch_linear(const Q4Linear& lin, void* x, void* out, int M, 
                        x, signs, d_dense_x_rot_, lin.K);
             xr = d_dense_x_rot_;
         }
-        static const bool disable_dec_hiocc = (std::getenv("XE_NO_DEC_HIOCC") != nullptr);
+        static const bool disable_dec_hiocc = env_flag_on("XE_NO_DEC_HIOCC");
         if (!disable_dec_hiocc && lin.N <= 4096 && lin.K >= 2048) {
             l0_.launch(k_x4_dec_prerot_s16_[M], (uint32_t)((lin.N + 15) / 16), 1, 1, 256, 1, 1,
                        xr, lin.q_pack, lin.u_pack, lin.d_row, lin.bias_corr, out, lin.N, lin.K);
@@ -3753,7 +3753,7 @@ void Qwen4Engine::launch_gdn_wy_l2_pipe(const Q4LayerWeights& lw, int M, int Hk,
     const bool fuse_out_actq8 = (M >= 1 && M <= g_had_m_max &&
                                  (g_is_i8_had || ((!use_dpas_m1_ || use_xmx_dense_) && lw.gdn_out_proj.bits == 4)) &&
                                  (Hv * cfg_.gdn_v_head_dim) == lw.gdn_out_proj.K &&
-                                 std::getenv("XE_NO_D1B") == nullptr &&
+                                 !env_flag_on("XE_NO_D1B") &&
                                  i8_tier_uses_w8a8_pre(lw.gdn_out_proj, M) &&
                                  k_gdn_norm_had_actq8_ != nullptr);
     void* gsigns = fuse_out_actq8 ? (lw.gdn_out_proj.signs ? lw.gdn_out_proj.signs : signs_by_k_.at(lw.gdn_out_proj.K)) : nullptr;
@@ -4021,7 +4021,7 @@ void Qwen4Engine::launch_qsa_output(const Q4LayerWeights& lw, void* out, int M, 
     const int dense_rot_cap = std::max(max_decode_batch_, 16);
     const int o_had_m_max = (o_is_i8_had && d_i8_x_rot_ != nullptr) ? max_batch_ : ((use_xmx_dense_ || o_is_i8_had) ? 16 : minv_m_max_);
     if (fuse_had && M >= 1 && M <= o_had_m_max && (o_is_i8_had || ((!use_dpas_m1_ || use_xmx_dense_) && lw.attn_o_proj.bits == 4)) &&
-        (width & 127) == 0 && width == lw.attn_o_proj.K && std::getenv("XE_NO_D1B") == nullptr) {
+        (width & 127) == 0 && width == lw.attn_o_proj.K && !env_flag_on("XE_NO_D1B")) {
         void* osigns = lw.attn_o_proj.signs ? lw.attn_o_proj.signs : signs_by_k_.at(lw.attn_o_proj.K);
         if (i8_tier_uses_w8a8_pre(lw.attn_o_proj, M) && k_attn_gate_had_actq8_ != nullptr) {
             l0_.launch(k_attn_gate_had_actq8_, (uint32_t)M, 1, 1, 256, 1, 1,
@@ -4046,7 +4046,7 @@ void Qwen4Engine::launch_gdn_output(const Q4LayerWeights& lw, int M, int z_off, 
     const int dense_rot_cap = std::max(max_decode_batch_, 16);
     const int g_had_m_max = (g_is_i8_had && d_i8_x_rot_ != nullptr) ? max_batch_ : ((use_xmx_dense_ || g_is_i8_had) ? 16 : minv_m_max_);
     if (fuse_had && M >= 1 && M <= g_had_m_max && (g_is_i8_had || ((!use_dpas_m1_ || use_xmx_dense_) && lw.gdn_out_proj.bits == 4)) &&
-        (Hv * cfg_.gdn_v_head_dim) == lw.gdn_out_proj.K && std::getenv("XE_NO_D1B") == nullptr) {
+        (Hv * cfg_.gdn_v_head_dim) == lw.gdn_out_proj.K && !env_flag_on("XE_NO_D1B")) {
         void* gsigns = lw.gdn_out_proj.signs ? lw.gdn_out_proj.signs : signs_by_k_.at(lw.gdn_out_proj.K);
         if (i8_tier_uses_w8a8_pre(lw.gdn_out_proj, M) && k_gdn_norm_had_actq8_ != nullptr) {
             l0_.launch(k_gdn_norm_had_actq8_, (uint32_t)M, 1, 1, 256, 1, 1,
@@ -4124,10 +4124,10 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
     const void* ids_p = d_topk_ids_;
 
     // 1. Wave 3B + W2 + T1b: Fused 257-row Router + Top-8 + X FWHT-128 rot (M=1 single-launch, -80 launches/tok!)
-    static const bool disable_router_fuse = (std::getenv("XE_NO_MOE_ROUTER_FUSE") != nullptr);
-    static const bool disable_bf16_fast_r = (std::getenv("XE_NO_BF16_FAST") != nullptr);
+    static const bool disable_router_fuse = env_flag_on("XE_NO_MOE_ROUTER_FUSE");
+    static const bool disable_bf16_fast_r = env_flag_on("XE_NO_BF16_FAST");
     static const bool moe_debug_env = (std::getenv("XE_MOE_DEBUG") != nullptr && std::string(std::getenv("XE_MOE_DEBUG")) == "1");
-    const bool fold_sh_cand = (std::getenv("XE_NO_MOE_SH_FOLD") == nullptr && M <= moe_dec_max && lw.exp_gate_up.bits == 4 && lw.exp_down.bits == 4 &&
+    const bool fold_sh_cand = (!env_flag_on("XE_NO_MOE_SH_FOLD") && M <= moe_dec_max && lw.exp_gate_up.bits == 4 && lw.exp_down.bits == 4 &&
         lw.sh_gate_up.bits == 4 && lw.sh_down.bits == 4 &&
         lw.sh_gate_up.K == lw.exp_gate_up.K && lw.sh_gate_up.N == lw.exp_gate_up.N &&
         lw.sh_down.K == lw.exp_down.K && lw.sh_down.N == lw.exp_down.N &&
@@ -4244,7 +4244,7 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
     // Wave 4 D1-a: Fold shared expert into routed MoE decode kernels (-160 launches/step!)
     void* ed_signs = ed.signs ? ed.signs : signs_by_k_.at(ed.K);
     void* sd_signs = lw.sh_down.signs ? lw.sh_down.signs : signs_by_k_.at(lw.sh_down.K);
-    static const bool enable_sh_fold = (std::getenv("XE_NO_MOE_SH_FOLD") == nullptr);
+    static const bool enable_sh_fold = !env_flag_on("XE_NO_MOE_SH_FOLD");
     // Live B70 A/B: fused MoE GU+Had128 regressed M=1 (-3.0 tok/s) and M=8 verify (+0.24 ms); opt-in XE_MOE_GU_HAD_FUSE=1.
     static const bool enable_moe_gu_had = env_switch("XE_MOE_GU_HAD_FUSE", false);
     const bool fuse_moe_gu_had = (enable_moe_gu_had && (I & 127) == 0 && d_moe_gu_cnt_ != nullptr);
@@ -4354,7 +4354,7 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
     // d_xi8_ is hot in L2 (before sh_down overwrites d_xi8_), eliminating 40 redundant k_fwht128_actq_ launches!
     const bool use_t128_pre = (M > 8 && M >= 256 && moe_tile128_kernel(eg) != nullptr && moe_tile128_kernel(ed) != nullptr);
     const bool sorted_inter_pre = ((I & 127) == 0 && I <= 2048) && (use_t128_pre || (!eg_i8 && !ed_i8));
-    static const bool allow_inv_perm = (std::getenv("XE_NO_MOE_INV_PERM") == nullptr);
+    static const bool allow_inv_perm = !env_flag_on("XE_NO_MOE_INV_PERM");
     const bool use_inv_perm = (allow_inv_perm && !mc && use_t128_pre && (cfg_.num_experts + 1) <= 513 &&
                                (!ed_i8 || sorted_inter_pre) && k_moe_red_sh_inv_ != nullptr);
     bool pre_gathered_i8 = false;
@@ -4729,7 +4729,7 @@ void Qwen4Engine::init_moe_cache() {
                                      std::to_string(L0 + l) + " has gate_up bits=" + std::to_string(lw.exp_gate_up.bits) +
                                      " down bits=" + std::to_string(lw.exp_down.bits));
         }
-        const bool fold = std::getenv("XE_NO_MOE_SH_FOLD") == nullptr && lw.exp_gate_up.bits == 4 && lw.exp_down.bits == 4 &&
+        const bool fold = !env_flag_on("XE_NO_MOE_SH_FOLD") && lw.exp_gate_up.bits == 4 && lw.exp_down.bits == 4 &&
                           lw.sh_gate_up.bits == 4 && lw.sh_down.bits == 4;
         if (fold) {
             throw std::runtime_error("Fail-closed: --moe-cache-slots does not support the shared-expert-fold tier (4-bit shared expert) at layer " +
@@ -4964,7 +4964,7 @@ void Qwen4Engine::init_moe_cache() {
     };
     bool any_big = false;
     for (const auto& mc : moe_classes_) any_big = any_big || slab_bytes(mc) > kSlabLimit;
-    const bool force_groups = std::getenv("XE_MOE_FORCE_LAYER_GROUPS") != nullptr;
+    const bool force_groups = env_flag_on("XE_MOE_FORCE_LAYER_GROUPS");
     if (any_big || force_groups) {
         std::string why;
         const bool ok = !force_groups && moe_canary(why);
@@ -6027,7 +6027,7 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                     int in_stride = c_qkv + Hv * cfg_.gdn_v_head_dim, z_off = c_qkv;
                     launch_linear(lw.in_proj_qkvz, d_mixed_, d_qkvz_, Mc, attn_xr);
                     launch_bf16_linear(d_mixed_, lw.in_proj_ab_w, d_ab_, Mc, ab_stride, H);
-                    if (Mc >= 64 && commit_flag && std::getenv("XE_NO_WY_GDN") == nullptr && std::getenv("XE_NO_GDN_L2_PIPE") == nullptr) {
+                    if (Mc >= 64 && commit_flag && !env_flag_on("XE_NO_WY_GDN") && !env_flag_on("XE_NO_GDN_L2_PIPE")) {
                         launch_gdn_wy_l2_pipe(lw, Mc, Hk, Hv, c_qkv, in_stride, z_off, ab_stride, commit_flag, blk_out);
                     } else {
                         int no_commit = 0;
@@ -6037,7 +6037,7 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                         l0_.launch(k_gdn_conv_commit_, (uint32_t)((c_qkv + 255) / 256), 3u, 1, 256, 1, 1,
                                    d_qkvz_, lw.conv_ring, d_positions_, Mc, c_qkv, in_stride);
                         int write_out = 1;
-                        if (Mc >= 64 && std::getenv("XE_NO_WY_GDN") == nullptr) {
+                        if (Mc >= 64 && !env_flag_on("XE_NO_WY_GDN")) {
                             l0_.launch(k_gdn_prep_qkab_, (uint32_t)((Mc + 3) / 4), (uint32_t)Hk, 1, 64, 1, 1,
                                        d_qkv_conv_, d_ab_, lw.A_log, lw.dt_bias,
                                        d_gdn_qn_, d_gdn_kn_, d_gdn_dec_, d_gdn_bet_, Mc, Hk, Hv, ab_stride);
@@ -6460,11 +6460,11 @@ void Qwen4Engine::enqueue_lm_head(void* h_final, int M, bool use_shadow_draft, b
     } else if (use_int8_lmh_) {
         uint32_t nwg = (uint32_t)((eff_V + 127) / 128);
         const int H = cfg_.hidden_size;
-        if (k_ms_lmh_row_ && M > 8 && M <= kMsRows && std::getenv("XE_LEGACY_W8A8_LMH") == nullptr) {
+        if (k_ms_lmh_row_ && M > 8 && M <= kMsRows && !env_flag_on("XE_LEGACY_W8A8_LMH")) {
             l0_.launch(k_ms_lmh_row_, nwg, (uint32_t)((M + 7) / 8), 1, 128, 1, 1,
                        h_final, lm_head_i8_w_, lm_head_i8_sc_, d_logits_, d_wg_max_val_, d_wg_max_idx_,
                        M, eff_V, H);
-        } else if (k_i8_lmh_row_ && std::getenv("XE_LEGACY_W8A8_LMH") == nullptr) {
+        } else if (k_i8_lmh_row_ && !env_flag_on("XE_LEGACY_W8A8_LMH")) {
             for (int r0 = 0; r0 < M; r0 += 8) {
                 const int rm = std::min(8, M - r0);
                 void* x_r  = static_cast<uint16_t*>(h_final) + (size_t)r0 * H;
@@ -7025,12 +7025,12 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
     const bool exact_m1 = is_verify && M > 8 && M <= kMaxSingleVerifyM;
 
     // Wave 4 D2 (fused decode TP AR) & T1 (prefill sequence-parallel HC) — default ON for TP > 1!
-    static const bool no_fused_ar = (std::getenv("XE_NO_TP_FUSED_AR") != nullptr);
-    static const bool no_tp_sp    = (std::getenv("XE_NO_TP_SP") != nullptr);
+    static const bool no_fused_ar = env_flag_on("XE_NO_TP_FUSED_AR");
+    static const bool no_tp_sp    = env_flag_on("XE_NO_TP_SP");
     const bool i8_hc_ok = (!layers_.empty() && q4_is_vnni_row_i8(layers_[layer_begin_].attn_hc.down_proj) &&
                            q4_is_vnni_row_i8(layers_[layer_begin_].attn_hc.up_proj) &&
                            cfg_.hidden_size == 2048 && cfg_.hc_lowrank == 256);
-    static const bool force_fused_ar_m8   = (std::getenv("XE_TP_FUSED_AR_M8") != nullptr);
+    static const bool force_fused_ar_m8   = env_flag_on("XE_TP_FUSED_AR_M8");
     static const bool force_host_fused_ar = env_switch("XE_TP_HOST_FUSED_AR", false);
     static const bool no_host_fused_m8    = (std::getenv("XE_TP_HOST_FUSED_AR") != nullptr && !force_host_fused_ar);
     // P2P fused AR uses WG(0,0) for all M rows (optimal at M=1).
@@ -7095,13 +7095,13 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
             int Hk = gdn_hk_local_, Hv = gdn_hv_local_, ab_stride = 2 * Hv;
             int c_qkv = 2 * Hk * cfg_.gdn_k_head_dim + Hv * cfg_.gdn_v_head_dim, in_stride = c_qkv + Hv * cfg_.gdn_v_head_dim, z_off = c_qkv;
             launch_linear(lw.in_proj_qkvz, mixed, d_qkvz_, M, attn_xr, exact_m1);
-            static const bool disable_gdn_fused_m1 = (std::getenv("XE_NO_GDN_FUSED_M1") != nullptr);
-            static const bool disable_bf16_fast_gdn = (std::getenv("XE_NO_BF16_FAST") != nullptr);
+            static const bool disable_gdn_fused_m1 = env_flag_on("XE_NO_GDN_FUSED_M1");
+            static const bool disable_bf16_fast_gdn = env_flag_on("XE_NO_BF16_FAST");
             if (M == 1 && !save_flag && !disable_gdn_fused_m1 && !disable_bf16_fast_gdn &&
                 k_gdn_core_m1_ != nullptr && (H & 127) == 0 && H >= 2048 && ab_stride <= 128) {
                 const bool g_is_i8_had = q4_is_i8_tier(lw.gdn_out_proj) && lw.gdn_out_proj.had_block == 128;
                 const bool g_use_had = (g_is_i8_had || ((!use_dpas_m1_ || use_xmx_dense_) && lw.gdn_out_proj.bits == 4)) &&
-                                       (Hv * 128) == lw.gdn_out_proj.K && std::getenv("XE_NO_D1B") == nullptr;
+                                       (Hv * 128) == lw.gdn_out_proj.K && !env_flag_on("XE_NO_D1B");
                 void* gsigns = g_use_had ? (lw.gdn_out_proj.signs ? lw.gdn_out_proj.signs : signs_by_k_.at(lw.gdn_out_proj.K)) : nullptr;
                 void* gy_dst = g_use_had ? d_dense_x_rot_ : d_gdn_y_;
                 l0_.launch(k_gdn_core_m1_, (uint32_t)Hv, 1u, 1u, 512u, 1u, 1u,
@@ -7115,7 +7115,7 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
                        env_switch("XE_GDN_FUSED_M8", false)) {
                 const bool g_is_i8_had = q4_is_i8_tier(lw.gdn_out_proj) && lw.gdn_out_proj.had_block == 128;
                 const bool g_use_had = (g_is_i8_had || ((!use_dpas_m1_ || use_xmx_dense_) && lw.gdn_out_proj.bits == 4)) &&
-                                       (Hv * 128) == lw.gdn_out_proj.K && std::getenv("XE_NO_D1B") == nullptr;
+                                       (Hv * 128) == lw.gdn_out_proj.K && !env_flag_on("XE_NO_D1B");
                 void* gsigns = g_use_had ? (lw.gdn_out_proj.signs ? lw.gdn_out_proj.signs : signs_by_k_.at(lw.gdn_out_proj.K)) : nullptr;
                 void* gy_dst = g_use_had ? d_dense_x_rot_ : d_gdn_y_;
                 l0_.launch(k_gdn_core_m8_, (uint32_t)Hv, 1u, 1u, 512u, 1u, 1u,
@@ -7129,7 +7129,7 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
             } else {
             launch_bf16_linear(mixed, lw.in_proj_ab_w, d_ab_, M, ab_stride, H);
             if (M >= 64 && M > max_decode_batch_ && !save_flag && commit_flag &&
-                std::getenv("XE_NO_WY_GDN") == nullptr && std::getenv("XE_NO_GDN_L2_PIPE") == nullptr) {
+                !env_flag_on("XE_NO_WY_GDN") && !env_flag_on("XE_NO_GDN_L2_PIPE")) {
                 launch_gdn_wy_l2_pipe(lw, M, Hk, Hv, c_qkv, in_stride, z_off, ab_stride, commit_flag, out, row0);
             } else {
                 bool conv_fused_ab = false;
@@ -7159,7 +7159,7 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
                     l0_.d2d(lw.ab_save, d_ab_, (size_t)M * ab_stride * 2);
                 }
                 int write_out = 1;
-                if (M >= 64 && std::getenv("XE_NO_WY_GDN") == nullptr) {
+                if (M >= 64 && !env_flag_on("XE_NO_WY_GDN")) {
                     l0_.launch(k_gdn_prep_qkab_, (uint32_t)((M + 3) / 4), (uint32_t)Hk, 1, 64, 1, 1,
                                d_qkv_conv_, d_ab_, lw.A_log, lw.dt_bias,
                                d_gdn_qn_, d_gdn_kn_, d_gdn_dec_, d_gdn_bet_, M, Hk, Hv, ab_stride);
@@ -7445,7 +7445,7 @@ ze_command_list_handle_t Qwen4Engine::get_or_record_verify_graph(int M, int buck
 
 void Qwen4Engine::warmup_graphs(int max_verify_m, bool include_topk) {
     if (!use_graph_replay_ || l0_.ts_enabled_) return;
-    if (std::getenv("XE_NO_WARMUP_GRAPHS") != nullptr) return;
+    if (env_flag_on("XE_NO_WARMUP_GRAPHS")) return;
     auto t0 = std::chrono::steady_clock::now();
     const bool topk_greedy = (tp_size_ > 1);
     const int max_m = std::clamp(max_verify_m, 1, std::min(max_decode_batch_, kMaxSingleVerifyM));
@@ -7958,8 +7958,8 @@ void Qwen4Engine::enqueue_tp_allreduce(void* buf, int M) {
         }
     } else {
         int slot = (++tp_large_slot_) & 1;
-        static const bool force_d2d = (std::getenv("XE_TP_D2D") != nullptr);
-        static const bool force_sc  = (std::getenv("XE_TP_SCATTER") != nullptr);
+        static const bool force_d2d = env_flag_on("XE_TP_D2D");
+        static const bool force_sc  = env_flag_on("XE_TP_SCATTER");
         const bool use_sc = force_sc || (!force_d2d && M <= 1024);
         if (use_sc) {
             uint32_t n_vec_s = (uint32_t)(n_elems >> 3);
@@ -8354,7 +8354,7 @@ void Qwen4TPGroup::set_use_graph_replay(bool v) {
 
 void Qwen4TPGroup::warmup_graphs(int max_verify_m, bool include_topk) {
     if (!use_graph_replay_) return;
-    if (std::getenv("XE_NO_WARMUP_GRAPHS") != nullptr) return;
+    if (env_flag_on("XE_NO_WARMUP_GRAPHS")) return;
     std::vector<std::thread> threads;
     threads.reserve(ranks_.size());
     for (auto& rk : ranks_) {
@@ -8557,7 +8557,7 @@ void Qwen4TPGroup::forward_batch(const int* tok_ids, const int* positions, int M
     std::unique_ptr<Q4TPOverlap> overlap_plan;
     const bool overlap_base = tp_overlap_enabled_ && tp_size_ == 2 &&
                               M >= 4096 && !is_verify &&
-                              !ranks_[0]->loop_.enabled && std::getenv("XE_NO_TP_SP") == nullptr;
+                              !ranks_[0]->loop_.enabled && !env_flag_on("XE_NO_TP_SP");
     const bool full_shape = M <= 8192 && (M % 1024) == 0 && !ranks_[0]->mrope_step_active_;
     const bool use_full_overlap = overlap_base && tp_full_overlap_ && full_shape;
     const bool use_overlap = overlap_base && (tp_full_overlap_ ? use_full_overlap : (M % 4096) == 0);
@@ -9304,7 +9304,7 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
     // Batched pointer-table path (kernels/qwen4_multislot.cl): serial multi-slot decode, one row per slot, on
     // a single non-pipelined GPU. Verify rows, mrope, INT4 KV, multi-row spans and TP / --pp stages keep the
     // per-span loops below. One launch per step turns the slot registry into this step's row tables.
-    static const bool ms_batch_disabled = (std::getenv("XE_NO_MS_BATCH") != nullptr);
+    static const bool ms_batch_disabled = env_flag_on("XE_NO_MS_BATCH");
     bool ms_rows = !ms_batch_disabled && mod_q4_ms_ != nullptr && !verify && !mrope_step_active_ &&
                    kv_quant_ != Q4KvQuant::Int4 && M >= 2 && M <= std::min(kMsRows, max_decode_batch_) &&
                    tp_size_ == 1 && !pp_stage() && ms_registry_ready();
@@ -9318,7 +9318,7 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
                    d_ms_reg_, d_ms_tbl_, M, L, kMsRows, sid[0], sid[1], sid[2], sid[3]);
     }
 
-    static const bool no_fused_ar_ms      = (std::getenv("XE_NO_TP_FUSED_AR") != nullptr);
+    static const bool no_fused_ar_ms      = env_flag_on("XE_NO_TP_FUSED_AR");
     static const bool force_host_fused_ms = (std::getenv("XE_TP_HOST_FUSED_AR") != nullptr &&
                                              std::atoi(std::getenv("XE_TP_HOST_FUSED_AR")) != 0);
     const bool i8_hc_ok_ms = (!layers_.empty() && q4_is_vnni_row_i8(layers_[layer_begin_].attn_hc.down_proj) &&
@@ -9904,7 +9904,7 @@ PPCensus qwen4_pp_census(const std::string& model_dir) {
         if (kv.first.find(".mlp.experts.") != std::string::npos) c.expert_bytes[(size_t)l] += kv.second.nbytes;
     }
     // lm_head runs as per-row INT8 by default (half the BF16 file); the final mixer is small.
-    if (store.has("lm_head.weight")) c.back_extra = store.get("lm_head.weight").nbytes / (std::getenv("XE_BF16_LMH") ? 1 : 2);
+    if (store.has("lm_head.weight")) c.back_extra = store.get("lm_head.weight").nbytes / (env_flag_on("XE_BF16_LMH") ? 1 : 2);
     return c;
 }
 
@@ -9962,7 +9962,7 @@ Qwen4PPGroup::Qwen4PPGroup(const std::vector<int>& device_indices, bool force_sp
     peer_p2p_ = true;
     for (int s = 0; s + 1 < pp_size_; ++s)
         if (!L0Runtime::can_access_peer(*l0s_[(size_t)s + 1], *l0s_[(size_t)s])) peer_p2p_ = false;
-    if (std::getenv("XE_PP_NO_P2P")) peer_p2p_ = false;
+    if (env_flag_on("XE_PP_NO_P2P")) peer_p2p_ = false;
     std::fprintf(stderr, "[Qwen4-PP%d] hop path: %s\n", pp_size_, peer_p2p_ ? "P2P device-to-device copy" : "pinned-host bounce (no peer access)");
 
     // 3. Stage engines load in parallel, each from its own checkpoint mapping (it reads only its layers).
@@ -10058,7 +10058,7 @@ void Qwen4PPGroup::hop(int from, int M) {
         b.l0_.h2d(b.d_hc_state_, h_hop_, bytes);
     }
     ++hop_count_;
-    static const bool stats = std::getenv("XE_PP_HOP_STATS") != nullptr;
+    static const bool stats = env_flag_on("XE_PP_HOP_STATS");
     if (stats) {
         const auto t0 = std::chrono::steady_clock::now();
         b.l0_.sync();

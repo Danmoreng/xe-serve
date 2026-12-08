@@ -3,6 +3,8 @@
 #include <level_zero/ze_api.h>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -11,6 +13,12 @@
 #include <vector>
 
 namespace xe2 {
+
+// Boolean environment switch: unset, "" and "0" are off; any other value is on.
+inline bool env_flag_on(const char* name) {
+    const char* v = std::getenv(name);
+    return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+}
 
 inline void ze_check(ze_result_t r, const char* what) {
     if (r != ZE_RESULT_SUCCESS) {

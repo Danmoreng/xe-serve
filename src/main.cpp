@@ -5491,7 +5491,7 @@ static int run_main(int argc, char** original_argv) {
             std::fprintf(stderr, "Error: --mtp-weights is only supported on Qwen4 MoE and Qwen3.5/Qwen3.8 hybrid (got model_type=%s)\n", model_type.c_str());
             return 1;
         }
-        if (std::getenv("XE_NO_MTP") != nullptr) {
+        if (xe2::env_flag_on("XE_NO_MTP")) {
             std::fprintf(stderr, "Error: --mtp-weights and --no-mtp cannot be combined\n");
             return 1;
         }
@@ -5517,14 +5517,14 @@ static int run_main(int argc, char** original_argv) {
             std::fprintf(stderr, "Error: --mtp-k and --suffix-draft are mutually exclusive\n");
             return 1;
         }
-        if (!dflash2_dir.empty() && std::getenv("XE_NO_MTP") == nullptr) {
+        if (!dflash2_dir.empty() && !xe2::env_flag_on("XE_NO_MTP")) {
             setenv("XE_NO_MTP", "1", 1);
         }
-        if (mtp_k == 0 && !(mtp_weights_cli && mtp_weights_cli[0] != '\0') && std::getenv("XE_NO_MTP") == nullptr) {
+        if (mtp_k == 0 && !(mtp_weights_cli && mtp_weights_cli[0] != '\0') && !xe2::env_flag_on("XE_NO_MTP")) {
             setenv("XE_NO_MTP", "1", 1);
         }
     }
-    if (qwen4_moe_type && !dflash_dir.empty() && std::getenv("XE_NO_MTP") == nullptr) {
+    if (qwen4_moe_type && !dflash_dir.empty() && !xe2::env_flag_on("XE_NO_MTP")) {
         setenv("XE_NO_MTP", "1", 1);
     }
     if (qwen4_moe_type && suffix_k > 0) {
@@ -6176,7 +6176,7 @@ static int run_main(int argc, char** original_argv) {
         // static KV inside Qwen4Engine. The loop adapter keeps static KV.
         const bool kv_unified = (kv_unified_flag == 1) || (kv_unified_flag == -1 && loop_depth <= 1);
         const size_t kv_pool_bytes = (kv_pool_mb > 0) ? ((size_t)kv_pool_mb << 20) : 0;
-        const uint64_t kv_slot_bytes = qwen4_paged_kv_slot_bytes(model_dir, max_seq, kv_quant, std::getenv("XE_NO_MTP") == nullptr);
+        const uint64_t kv_slot_bytes = qwen4_paged_kv_slot_bytes(model_dir, max_seq, kv_quant, !xe2::env_flag_on("XE_NO_MTP"));
         const uint64_t kv_all_slots = kv_slot_bytes * (uint64_t)std::max(1, max_concurrent);
         if (kv_unified && moe_cache.enabled) {
             // The expert cache must leave the KV pages free. Reserve what every slot maps at max_seq, but past one full

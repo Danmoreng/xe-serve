@@ -1086,7 +1086,7 @@ void Qwen3HybridEngine::alloc_scratch_and_kv(int prefill_chunk, uint64_t auto_vr
     max_batch_ = q3_pick_prefill_chunk(prefill_chunk, per.total() + mtp_per_row, free_bytes);
     max_decode_batch_ = std::min(kQ3MaxVerifyRows, max_batch_);
     const char* sub_env = std::getenv("XE_WY_SUB");
-    wy_sub_ = std::getenv("XE_NO_WY_GDN") ? 0 : q3_wy_sub_rows(max_batch_, sub_env ? std::atoi(sub_env) : 0);
+    wy_sub_ = env_flag_on("XE_NO_WY_GDN") ? 0 : q3_wy_sub_rows(max_batch_, sub_env ? std::atoi(sub_env) : 0);
 
     l0_.check_vram_budget(state_bytes + fixed_bytes + (per.total() + mtp_per_row) * (size_t)max_batch_,
                           "Qwen3Hybrid-XeBit4 (GDN + KV + scratch)");
@@ -1231,7 +1231,7 @@ void Qwen3HybridEngine::reset_state() {
 }
 
 void Qwen3HybridEngine::launch_dense_linear_prequant(const Q3PackedLinear& lin, void* out, int M, int row_off) {
-    static const bool disable_m256 = (std::getenv("XE_NO_M256_DPAS") != nullptr);
+    static const bool disable_m256 = env_flag_on("XE_NO_M256_DPAS");
     void* xi8_ptr = static_cast<uint8_t*>(d_xi8_) + (size_t)row_off * (size_t)lin.K;
     void* sx_ptr  = static_cast<float*>(d_sx_) + (size_t)row_off;
     if (lin.bits == 3) {
@@ -1425,8 +1425,8 @@ void Qwen3HybridEngine::enqueue_allreduce(void* buf, int M) {
     }
     tp_.large_slot ^= 1;
     const int slot = tp_.large_slot;
-    static const bool force_d2d = (std::getenv("XE_TP_D2D") != nullptr);
-    static const bool force_sc = (std::getenv("XE_TP_SCATTER") != nullptr);
+    static const bool force_d2d = env_flag_on("XE_TP_D2D");
+    static const bool force_sc = env_flag_on("XE_TP_SCATTER");
     const bool use_sc = force_sc || (!force_d2d && M <= 1024);
     const uint32_t gx = (uint32_t)(((n_elems >> 3) + 255) / 256);
     if (use_sc) {
