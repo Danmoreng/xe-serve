@@ -54,22 +54,6 @@ int env_int(const char* name, int dflt, int lo, int hi) {
     return x;
 }
 
-// --dflash-vocab-map: raw little-endian int32 token ids, most useful first. Range and duplicates are
-// checked by the caller against the vocabulary.
-std::vector<int> read_vocab_map(const std::string& path, int V) {
-    std::ifstream f(path, std::ios::binary | std::ios::ate);
-    if (!f) df_fail("cannot open --dflash-vocab-map " + path);
-    const std::streamoff bytes = f.tellg();
-    if (bytes <= 0 || bytes % 4 != 0 || bytes > (std::streamoff)V * 4) {
-        df_fail("--dflash-vocab-map must hold 1 .. " + std::to_string(V) + " raw int32 ids (" + path + " has " +
-                std::to_string((long long)bytes) + " bytes)");
-    }
-    std::vector<int> ids((size_t)bytes / 4);
-    f.seekg(0);
-    if (!f.read(reinterpret_cast<char*>(ids.data()), bytes)) df_fail("cannot read --dflash-vocab-map " + path);
-    return ids;
-}
-
 const TensorView& expect_bf16(const SafetensorsStore& st, const std::string& name, const std::vector<int64_t>& shape) {
     if (!st.has(name)) df_fail("missing tensor " + name);
     const auto& ti = st.get(name);
@@ -196,7 +180,7 @@ Qwen4DFlash2Drafter::Qwen4DFlash2Drafter(Qwen4Engine& target, const std::string&
     if (n_fixed > 0 || !vocab_map.empty()) {
         if (want_shadow) df_fail("XE_DFLASH_COMPACT_V / --dflash-vocab-map and XE_DFLASH_SHADOW_HEAD=1 exclude each other");
         head_ = Head::CompactInt8;
-        init_compact_head(n_fixed, target_dir, vocab_map);
+        init_compact_head(n_fixed, target_dir, vocab_map, shared_weights);
         lm_wg_ = (head_v_ + 127) / 128;
     } else if (want_shadow) {
         head_ = Head::Shadow;
@@ -328,67 +312,55 @@ void Qwen4DFlash2Drafter::load_kernels(const std::string& kernel_dir) {
     }
 }
 
-void Qwen4DFlash2Drafter::init_compact_head(int n_fixed, const std::string& target_dir, const std::string& vocab_map) {
+void Qwen4DFlash2Drafter::init_compact_head(int n_fixed, const std::string& target_dir, const std::string& vocab_map,
+                                            const Qwen4DFlash2Drafter* shared) {
     const int V = cfg_.vocab_size;
     const int H = cfg_.hidden_size;
     if (!target_.use_int8_lmh_) df_fail("the compact draft head copies INT8 target head rows: unset XE_BF16_LMH");
     if (target_.vocab_start_ != 0) df_fail("the compact draft head needs the head shard that starts at id 0");
 
-    std::vector<int> fixed;
+    std::vector<int> mapped;
     if (!vocab_map.empty()) {
-        fixed = read_vocab_map(vocab_map, V);
-        if (n_fixed > (int)fixed.size()) {
-            df_fail("XE_DFLASH_COMPACT_V=" + std::to_string(n_fixed) + " exceeds the " + std::to_string(fixed.size()) +
-                    " ids in --dflash-vocab-map");
-        }
-        if (n_fixed > 0) fixed.resize(n_fixed);
+        mapped = load_dflash_vocab_map(vocab_map, V);
     } else {
-        fixed.resize(n_fixed);
-        std::iota(fixed.begin(), fixed.end(), 0);
+        mapped.resize(n_fixed);
+        std::iota(mapped.begin(), mapped.end(), 0);
     }
-    static_n_ = (int)fixed.size();
-    if (static_n_ < 16) df_fail("the compact draft head needs at least 16 fixed ids");
-    ring_n_ = env_int("XE_DFLASH_COMPACT_RING", 4096, 0, 4096);
-    if (static_n_ + ring_n_ > V) df_fail("XE_DFLASH_COMPACT_V + XE_DFLASH_COMPACT_RING exceed the vocabulary");
+    // n_fixed == 0 with a map keeps every file id. The no-map path always passes n_fixed == mapped.size().
+    const int ring_n = env_int("XE_DFLASH_COMPACT_RING", 4096, 0, 4096);
+    compact_ = make_dflash_compact_state(mapped, n_fixed, ring_n, V);
+    static_n_ = compact_.static_n;
+    ring_n_ = compact_.ring_n;
     head_v_ = static_n_ + ring_n_;
-
-    // Unknown ids fail closed (DNR-014): every fixed id inside [0, V) and listed once.
-    id_slot_.assign(V, -1);
-    slot_id_.assign(head_v_, 0);
-    for (int s = 0; s < static_n_; ++s) {
-        const int id = fixed[s];
-        if (id < 0 || id >= V) df_fail("vocab map id " + std::to_string(id) + " at index " + std::to_string(s) + " is outside [0, V)");
-        if (id_slot_[id] != -1) {
-            df_fail("vocab map id " + std::to_string(id) + " repeats at indices " + std::to_string(id_slot_[id]) + " and " + std::to_string(s));
-        }
-        id_slot_[id] = s;
-        slot_id_[s] = id;
+    if (!vocab_map.empty() && (int)mapped.size() > static_n_ && ring_n_ > 0) {
+        const int from_tail = std::min(ring_n_, (int)mapped.size() - static_n_);
+        std::printf("[dflash2-q4] compact ring keeps the next %d vocab-map ids after the %d fixed rows\n",
+                    from_tail, static_n_);
     }
-    // The ring starts as the smallest ids outside the fixed rows, so every row always holds a real token.
-    ring_init_.clear();
-    for (int id = 0; id < V && (int)ring_init_.size() < ring_n_; ++id) {
-        if (id_slot_[id] == -1) ring_init_.push_back(id);
-    }
-    for (int r = 0; r < ring_n_; ++r) {
-        slot_id_[static_n_ + r] = ring_init_[r];
-        id_slot_[ring_init_[r]] = static_n_ + r;
-    }
-    ring_dirty_.assign(ring_n_, 0);
-    lru_reset();
 
     // Under TP this rank's target head holds ids [0, vocab_local_) only. Higher ids the head can hold (a fixed id,
     // or any ring id) come from INT8 rows of lm_head.weight [vocab_local_, V), quantized by the same row-wise
-    // routine as the owning rank's head, so their bits match it.
+    // routine as the owning rank's head, so their bits match it. Later slots reuse that block.
     far_split_ = target_.vocab_local_;
-    const int max_fixed = *std::max_element(fixed.begin(), fixed.end());
-    const bool need_far = far_split_ < V && (ring_n_ > 0 || max_fixed >= far_split_);
+    bool need_far = false;
+    if (far_split_ < V) {
+        if (ring_n_ > 0) need_far = true;
+        else {
+            for (int s = 0; s < static_n_; ++s) {
+                if (compact_.slot_id[s] >= far_split_) { need_far = true; break; }
+            }
+        }
+    }
+    const bool reuse_far = need_far && shared && shared->far_.q_pack && shared->far_split_ == far_split_;
     const size_t head_v_pad = ((size_t)head_v_ + 15) / 16 * 16;
-    const size_t far_bytes = need_far ? (size_t)(V - far_split_) * (H + 4) : 0;
+    const size_t far_bytes = (need_far && !reuse_far) ? (size_t)(V - far_split_) * (H + 4) : 0;
     const size_t weight_bytes = head_v_pad * (head_w4_ ? H/2 : H);
     const size_t scale_bytes = head_v_pad * (head_w4_ ? H/128 : 1) * sizeof(float);
     l0_.check_vram_budget(weight_bytes + scale_bytes + head_v_pad * 4 + (size_t)head_v_ * 8 + far_bytes,
                           "DFlash2 (Qwen4) compact draft head");
-    if (need_far) {
+    if (reuse_far) {
+        far_ = shared->far_;
+    } else if (need_far) {
         if (target_dir.empty()) df_fail("the compact draft head under TP needs the target checkpoint dir");
         SafetensorsStore st;
         st.open_dir(target_dir);
@@ -408,7 +380,7 @@ void Qwen4DFlash2Drafter::init_compact_head(int n_fixed, const std::string& targ
     l0_.memset_zero(d_head_ids_, head_v_pad * sizeof(int));
     for (int s = 0; s < head_v_; ++s) {
         h_head_pairs_[2 * s] = s;
-        h_head_pairs_[2 * s + 1] = slot_id_[s];
+        h_head_pairs_[2 * s + 1] = compact_.slot_id[s];
     }
     put_head_rows(head_v_);
 }
@@ -429,58 +401,13 @@ void Qwen4DFlash2Drafter::put_head_rows(int n) {
     target_.imm_dirty_ = false;
 }
 
-// Recency order after init and reset: ring index 0 (the smallest starting id) newest, the last index oldest.
-void Qwen4DFlash2Drafter::lru_reset() {
-    lru_older_.resize(ring_n_);
-    lru_newer_.resize(ring_n_);
-    for (int r = 0; r < ring_n_; ++r) {
-        lru_older_[r] = (r + 1 < ring_n_) ? r + 1 : -1;
-        lru_newer_[r] = r - 1;
-    }
-    lru_old_ = ring_n_ - 1;
-    lru_new_ = (ring_n_ > 0) ? 0 : -1;
-}
-
-void Qwen4DFlash2Drafter::lru_touch(int r) {
-    if (r == lru_new_) return;
-    const int older = lru_older_[r], newer = lru_newer_[r]; // newer != -1: r is not the newest
-    if (older != -1) lru_newer_[older] = newer; else lru_old_ = newer;
-    lru_older_[newer] = older;
-    lru_older_[r] = lru_new_;
-    lru_newer_[r] = -1;
-    lru_newer_[lru_new_] = r;
-    lru_new_ = r;
-}
-
 void Qwen4DFlash2Drafter::observe_tokens(const int* ids, int n) {
-    if (head_ != Head::CompactInt8 || ring_n_ == 0 || n <= 0) return;
-    const int V = cfg_.vocab_size;
-    for (int i = 0; i < n; ++i) {
-        if (ids[i] < 0 || ids[i] >= V) df_fail("observed token id " + std::to_string(ids[i]) + " out of vocab range");
-    }
-    // In order: a ring id becomes the newest; a missing id replaces the ring id seen longest ago.
-    std::vector<int> dirty; // ring rows rewritten by this call, each listed once
-    for (int i = 0; i < n; ++i) {
-        const int id = ids[i];
-        int slot = id_slot_[id];
-        if (slot >= 0 && slot < static_n_) continue; // fixed row
-        if (slot < 0) {
-            slot = static_n_ + lru_old_;
-            id_slot_[slot_id_[slot]] = -1;
-            slot_id_[slot] = id;
-            id_slot_[id] = slot;
-            if (!ring_dirty_[slot - static_n_]) {
-                ring_dirty_[slot - static_n_] = 1;
-                dirty.push_back(slot);
-            }
-        }
-        lru_touch(slot - static_n_);
-    }
+    if (head_ != Head::CompactInt8) return;
+    const std::vector<int> dirty = dflash_compact_observe(compact_, ids, n);
     if (dirty.empty()) return;
     for (size_t m = 0; m < dirty.size(); ++m) {
         h_head_pairs_[2 * m] = dirty[m];
-        h_head_pairs_[2 * m + 1] = slot_id_[dirty[m]];
-        ring_dirty_[dirty[m] - static_n_] = 0;
+        h_head_pairs_[2 * m + 1] = compact_.slot_id[dirty[m]];
     }
     put_head_rows((int)dirty.size());
 }
@@ -843,25 +770,15 @@ void Qwen4DFlash2Drafter::reset_state() {
     l0_.sync();
     target_.imm_dirty_ = false;
 
-    // Compact head: every request starts from the same ring, whatever earlier requests saw. Two passes,
-    // because an id may sit in another ring row than its starting one.
+    // Compact head: every request starts from the same ring, whatever earlier requests saw.
     if (head_ != Head::CompactInt8) return;
-    for (int r = 0; r < ring_n_; ++r) {
-        const int slot = static_n_ + r;
-        if (slot_id_[slot] != ring_init_[r]) id_slot_[slot_id_[slot]] = -1;
+    const std::vector<int> dirty = dflash_compact_reset(compact_);
+    if (dirty.empty()) return;
+    for (size_t m = 0; m < dirty.size(); ++m) {
+        h_head_pairs_[2 * m] = dirty[m];
+        h_head_pairs_[2 * m + 1] = compact_.slot_id[dirty[m]];
     }
-    int m = 0;
-    for (int r = 0; r < ring_n_; ++r) {
-        const int slot = static_n_ + r;
-        if (slot_id_[slot] == ring_init_[r]) continue;
-        slot_id_[slot] = ring_init_[r];
-        id_slot_[ring_init_[r]] = slot;
-        h_head_pairs_[2 * m] = slot;
-        h_head_pairs_[2 * m + 1] = ring_init_[r];
-        ++m;
-    }
-    lru_reset();
-    if (m > 0) put_head_rows(m);
+    put_head_rows((int)dirty.size());
 }
 
 void Qwen4DFlash2Drafter::enqueue_ingest_slice(int n, void* d_args, const int* h_args) {

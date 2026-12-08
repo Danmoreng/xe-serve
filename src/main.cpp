@@ -4878,7 +4878,7 @@ static void print_usage() {
         "           [--kv-quant bf16|int8|int4] (Qwen4 MoE full-attention KV cache; default bf16, auto int8 with --moe-cache-slots at\n"
         "                                       --max-seq >= 32768; int8 ~1/2 and int4 ~1/3.4 of bf16 KV bytes/tok)\n"
         "           [--dflash2 <drafter_dir> [--dflash2-lmhead <c_int4.safetensors>] [--draft-k 1..7]]\n"
-        "           [--dflash [drafter_dir] [--dflash-k 1..15] [--dflash-vocab-map <ids.i32>]] (alias --dflash-model; Qwen4 MoE up to 15, Qwen3.5/3.8 hybrid & dense Gemma-4 1..7)\n"
+        "           [--dflash [drafter_dir] [--dflash-k 1..15] [--dflash-vocab-map <ids.i32|auto>]] (alias --dflash-model; Qwen4 MoE up to 15, Qwen3.5/3.8 hybrid & dense Gemma-4 1..7)\n"
         "           [--dspark 1..7] [--suffix-draft 1..15] [--prefill-chunk N (Qwen4 MoE up to 8192; Qwen3.5 hybrid up to 4096, default auto)] [--int8-lm-head] [--bf16-hc] [--bf16-head] [--mtp-k 0..7] [--mtp-weights <file_or_dir>] [--no-mtp] [--vram-cap <GiB>] [--moe-cache-slots <N|auto|off>] [--moe-cache-policy global|per-layer|rrip] [--moe-host-gb <GiB|auto>] [--prefix-cache-mb N] [--no-prefix-cache] [--no-update-check]\n           [--reasoning-effort off|low|high|xhigh] [--thinking-token-budget <N>] [--no-think]\n"
         "           [--chat <text> [--system <text>] | --prompt <text> | --prompt-ids <csv> | --prompt-file <path>]\n"
         "           [--max-tokens 128] [--greedy | --temp T --top-p P --top-k K --seed S]\n"
@@ -4967,7 +4967,7 @@ static int run_main(int argc, char** original_argv) {
     std::vector<std::string> cli_image_paths; // --image <path> for CLI multimodal chat
     std::string verify_vision_png;
     std::string verify_vision_ref;
-    std::string dflash_vocab_map; // Qwen4 DFlash-2 compact draft head ids (--dflash-vocab-map, raw int32)
+    std::string dflash_vocab_map; // Qwen4 DFlash-2 compact draft head: raw int32 path, "auto", or "" (sidecar)
     int dflash_k = 7;
     bool set_dflash_k = false;
     std::string ngram_table_path;
@@ -5451,6 +5451,18 @@ static int run_main(int argc, char** original_argv) {
             }
         }
         if (dflash_dir.empty()) dflash_dir = xe2::addons::resolve_dir("dflash", model_dir);
+        if (!gemma4_type) {
+            // XE_DFLASH_COMPACT_V=0 is the full target head. Do not pick up a sidecar over that.
+            // An explicit path or "auto" still loads the map (n_fixed 0 then keeps the whole file).
+            const char* compact_env = std::getenv("XE_DFLASH_COMPACT_V");
+            const bool allow_sidecar = !(compact_env && std::string(compact_env) == "0");
+            const std::string spec = dflash_vocab_map;
+            dflash_vocab_map = xe2::resolve_dflash_vocab_map(spec, dflash_dir, model_dir, allow_sidecar);
+            if (dflash_vocab_map != spec) {
+                std::printf("[dflash] vocab map %s -> %s\n",
+                            spec.empty() ? "sidecar" : spec.c_str(), dflash_vocab_map.c_str());
+            }
+        }
         if (mtp_k > 0) {
             std::fprintf(stderr, "Error: --dflash and --mtp-k are mutually exclusive\n");
             return 1;

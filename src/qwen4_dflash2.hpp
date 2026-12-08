@@ -3,7 +3,11 @@
 #include "qwen4_model.hpp"
 #include "sampler.hpp"
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -61,10 +65,269 @@ struct Q4DFlash2Layer {
     void* blk_v_save = nullptr;               // BF16 [8, Hkv, 128] (2-block chained DFlash-2 only)
 };
 
+// Sidecar picked up by `--dflash-vocab-map auto` (or when the flag is omitted and this file is present).
+// Startup does not rank tokens. tools/build_dflash_vocab_map.py writes this file.
+inline constexpr const char kDflashVocabMapFile[] = "dflash_vocab_map.i32";
+
+// Host table for the compact INT8 draft head. slot_id[row] is the token id dflash2_remap_ids reads.
+// fixed rows are a prefix of `mapped` (n_prefix == 0 keeps the whole file). The ring is seeded from the
+// rest of `mapped` first, then from the smallest ids still outside the head.
+struct DflashCompactState {
+    int vocab = 0;
+    int static_n = 0;
+    int ring_n = 0;
+    int lru_old = -1;
+    int lru_new = -1;
+    std::vector<int> slot_id;
+    std::vector<int> id_slot;
+    std::vector<int> ring_init;
+    std::vector<int> lru_older;
+    std::vector<int> lru_newer;
+    std::vector<char> ring_dirty;
+};
+
+[[noreturn]] inline void dflash_vocab_fail(const std::string& why) {
+    throw std::runtime_error("DFlash2 (Qwen4): " + why + " (fail-closed)");
+}
+
+// Raw little-endian int32 ids, most useful first. The whole file is checked: length, alignment,
+// range, and duplicates. A duplicate or out-of-range id past the prefix the head keeps is still rejected.
+inline std::vector<int> load_dflash_vocab_map(const std::string& path, int vocab) {
+    if (vocab <= 0) dflash_vocab_fail("vocabulary must be positive");
+    std::ifstream f(path, std::ios::binary);
+    if (!f) dflash_vocab_fail("cannot open --dflash-vocab-map " + path);
+    f.seekg(0, std::ios::end);
+    const std::streamoff bytes = f.tellg();
+    const std::streamoff max_bytes = static_cast<std::streamoff>(vocab) * 4;
+    if (bytes <= 0 || (bytes % 4) != 0 || bytes > max_bytes) {
+        dflash_vocab_fail("--dflash-vocab-map must hold 1 .. " + std::to_string(vocab) +
+                          " raw little-endian int32 ids (" + path + " has " +
+                          std::to_string(static_cast<long long>(bytes)) + " bytes)");
+    }
+    f.seekg(0);
+    std::vector<unsigned char> raw(static_cast<size_t>(bytes));
+    if (!f.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(bytes))) {
+        dflash_vocab_fail("cannot read --dflash-vocab-map " + path);
+    }
+    const int n = static_cast<int>(bytes / 4);
+    std::vector<int> ids(static_cast<size_t>(n));
+    std::vector<int> at(static_cast<size_t>(vocab), -1);
+    for (int i = 0; i < n; ++i) {
+        const unsigned char* p = raw.data() + static_cast<size_t>(i) * 4;
+        const uint32_t u = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+        const int id = static_cast<int32_t>(u);
+        if (id < 0 || id >= vocab) {
+            dflash_vocab_fail("vocab map id " + std::to_string(id) + " at index " + std::to_string(i) +
+                              " is outside [0, V)");
+        }
+        if (at[static_cast<size_t>(id)] != -1) {
+            dflash_vocab_fail("vocab map id " + std::to_string(id) + " repeats at indices " +
+                              std::to_string(at[static_cast<size_t>(id)]) + " and " + std::to_string(i));
+        }
+        at[static_cast<size_t>(id)] = i;
+        ids[static_cast<size_t>(i)] = id;
+    }
+    return ids;
+}
+
+inline void dflash_compact_lru_reset(DflashCompactState& st) {
+    const int n = st.ring_n;
+    st.lru_older.resize(static_cast<size_t>(n));
+    st.lru_newer.resize(static_cast<size_t>(n));
+    for (int r = 0; r < n; ++r) {
+        st.lru_older[static_cast<size_t>(r)] = (r + 1 < n) ? r + 1 : -1;
+        st.lru_newer[static_cast<size_t>(r)] = r - 1;
+    }
+    st.lru_old = n - 1;
+    st.lru_new = n > 0 ? 0 : -1;
+}
+
+inline void dflash_compact_lru_touch(DflashCompactState& st, int r) {
+    if (r == st.lru_new) return;
+    const int older = st.lru_older[static_cast<size_t>(r)];
+    const int newer = st.lru_newer[static_cast<size_t>(r)];
+    if (older != -1) st.lru_newer[static_cast<size_t>(older)] = newer;
+    else st.lru_old = newer;
+    st.lru_older[static_cast<size_t>(newer)] = older;
+    st.lru_older[static_cast<size_t>(r)] = st.lru_new;
+    st.lru_newer[static_cast<size_t>(r)] = -1;
+    st.lru_newer[static_cast<size_t>(st.lru_new)] = r;
+    st.lru_new = r;
+}
+
+// n_prefix == 0 keeps every id in `mapped` as a fixed row. n_prefix > 0 keeps that prefix and may
+// seed the ring from the ids that follow it.
+inline DflashCompactState make_dflash_compact_state(const std::vector<int>& mapped, int n_prefix, int ring_n, int vocab) {
+    if (vocab <= 0) dflash_vocab_fail("vocabulary must be positive");
+    if (ring_n < 0 || ring_n > 4096) dflash_vocab_fail("XE_DFLASH_COMPACT_RING must be an integer in [0, 4096]");
+    if (n_prefix < 0 || n_prefix > static_cast<int>(mapped.size())) {
+        dflash_vocab_fail("XE_DFLASH_COMPACT_V=" + std::to_string(n_prefix) + " exceeds the " +
+                          std::to_string(mapped.size()) + " ids in --dflash-vocab-map");
+    }
+    const int static_n = n_prefix > 0 ? n_prefix : static_cast<int>(mapped.size());
+    if (static_n < 16) dflash_vocab_fail("the compact draft head needs at least 16 fixed ids");
+    if (static_cast<int64_t>(static_n) + ring_n > vocab) {
+        dflash_vocab_fail("XE_DFLASH_COMPACT_V + XE_DFLASH_COMPACT_RING exceed the vocabulary");
+    }
+    std::vector<int> seen(static_cast<size_t>(vocab), -1);
+    for (int i = 0; i < static_cast<int>(mapped.size()); ++i) {
+        const int id = mapped[static_cast<size_t>(i)];
+        if (id < 0 || id >= vocab) {
+            dflash_vocab_fail("vocab map id " + std::to_string(id) + " at index " + std::to_string(i) +
+                              " is outside [0, V)");
+        }
+        if (seen[static_cast<size_t>(id)] != -1) {
+            dflash_vocab_fail("vocab map id " + std::to_string(id) + " repeats at indices " +
+                              std::to_string(seen[static_cast<size_t>(id)]) + " and " + std::to_string(i));
+        }
+        seen[static_cast<size_t>(id)] = i;
+    }
+
+    DflashCompactState st;
+    st.vocab = vocab;
+    st.static_n = static_n;
+    st.ring_n = ring_n;
+    st.slot_id.assign(static_cast<size_t>(static_n + ring_n), 0);
+    st.id_slot.assign(static_cast<size_t>(vocab), -1);
+    std::vector<char> taken(static_cast<size_t>(vocab), 0);
+    for (int s = 0; s < static_n; ++s) {
+        const int id = mapped[static_cast<size_t>(s)];
+        st.slot_id[static_cast<size_t>(s)] = id;
+        st.id_slot[static_cast<size_t>(id)] = s;
+        taken[static_cast<size_t>(id)] = 1;
+    }
+    for (int i = static_n; i < static_cast<int>(mapped.size()) && static_cast<int>(st.ring_init.size()) < ring_n; ++i) {
+        const int id = mapped[static_cast<size_t>(i)];
+        if (taken[static_cast<size_t>(id)]) continue;
+        taken[static_cast<size_t>(id)] = 1;
+        st.ring_init.push_back(id);
+    }
+    for (int id = 0; id < vocab && static_cast<int>(st.ring_init.size()) < ring_n; ++id) {
+        if (taken[static_cast<size_t>(id)]) continue;
+        taken[static_cast<size_t>(id)] = 1;
+        st.ring_init.push_back(id);
+    }
+    if (static_cast<int>(st.ring_init.size()) != ring_n) {
+        dflash_vocab_fail("not enough token ids left to fill the compact ring");
+    }
+    for (int r = 0; r < ring_n; ++r) {
+        const int slot = static_n + r;
+        const int id = st.ring_init[static_cast<size_t>(r)];
+        st.slot_id[static_cast<size_t>(slot)] = id;
+        st.id_slot[static_cast<size_t>(id)] = slot;
+    }
+    st.ring_dirty.assign(static_cast<size_t>(ring_n), 0);
+    dflash_compact_lru_reset(st);
+    return st;
+}
+
+// Returns compact-head rows whose token id changed (each row once). Fixed rows are never rewritten.
+inline std::vector<int> dflash_compact_observe(DflashCompactState& st, const int* ids, int n) {
+    if (st.ring_n == 0 || n <= 0) return {};
+    if (ids == nullptr) dflash_vocab_fail("observed token list is null");
+    for (int i = 0; i < n; ++i) {
+        if (ids[i] < 0 || ids[i] >= st.vocab) {
+            dflash_vocab_fail("observed token id " + std::to_string(ids[i]) + " out of vocab range");
+        }
+    }
+    std::vector<int> dirty;
+    for (int i = 0; i < n; ++i) {
+        const int id = ids[i];
+        int slot = st.id_slot[static_cast<size_t>(id)];
+        if (slot >= 0 && slot < st.static_n) continue;
+        if (slot < 0) {
+            slot = st.static_n + st.lru_old;
+            st.id_slot[static_cast<size_t>(st.slot_id[static_cast<size_t>(slot)])] = -1;
+            st.slot_id[static_cast<size_t>(slot)] = id;
+            st.id_slot[static_cast<size_t>(id)] = slot;
+            const int r = slot - st.static_n;
+            if (!st.ring_dirty[static_cast<size_t>(r)]) {
+                st.ring_dirty[static_cast<size_t>(r)] = 1;
+                dirty.push_back(slot);
+            }
+        }
+        dflash_compact_lru_touch(st, slot - st.static_n);
+    }
+    for (int slot : dirty) st.ring_dirty[static_cast<size_t>(slot - st.static_n)] = 0;
+    return dirty;
+}
+
+// Restores the ring to ring_init and the recency list from init. Returns rows that must be gathered again.
+inline std::vector<int> dflash_compact_reset(DflashCompactState& st) {
+    std::vector<int> dirty;
+    for (int r = 0; r < st.ring_n; ++r) {
+        const int slot = st.static_n + r;
+        if (st.slot_id[static_cast<size_t>(slot)] != st.ring_init[static_cast<size_t>(r)]) {
+            st.id_slot[static_cast<size_t>(st.slot_id[static_cast<size_t>(slot)])] = -1;
+        }
+    }
+    for (int r = 0; r < st.ring_n; ++r) {
+        const int slot = st.static_n + r;
+        if (st.slot_id[static_cast<size_t>(slot)] == st.ring_init[static_cast<size_t>(r)]) continue;
+        st.slot_id[static_cast<size_t>(slot)] = st.ring_init[static_cast<size_t>(r)];
+        st.id_slot[static_cast<size_t>(st.ring_init[static_cast<size_t>(r)])] = slot;
+        dirty.push_back(slot);
+    }
+    for (char& flag : st.ring_dirty) flag = 0;
+    dflash_compact_lru_reset(st);
+    return dirty;
+}
+
+// Host equivalent of dflash2_remap_ids: a compact-head row index becomes its token id.
+inline int dflash_remap_row(const DflashCompactState& st, int row) {
+    if (row < 0 || row >= static_cast<int>(st.slot_id.size())) {
+        dflash_vocab_fail("compact head row " + std::to_string(row) + " is outside the head");
+    }
+    return st.slot_id[static_cast<size_t>(row)];
+}
+
+inline bool dflash_same_file_bytes(const std::filesystem::path& a, const std::filesystem::path& b) {
+    std::ifstream fa(a, std::ios::binary);
+    std::ifstream fb(b, std::ios::binary);
+    if (!fa || !fb) return false;
+    const std::vector<char> ba((std::istreambuf_iterator<char>(fa)), std::istreambuf_iterator<char>());
+    const std::vector<char> bb((std::istreambuf_iterator<char>(fb)), std::istreambuf_iterator<char>());
+    return ba == bb;
+}
+
+// spec "" and allow_sidecar: use dflash_vocab_map.i32 beside the drafter, else beside the model.
+// spec "auto": the same search, and a missing file is an error.
+// Any other spec is a path and is returned unchanged.
+// Two sidecars that both exist and differ are an error. XE_DFLASH_COMPACT_V=0 passes allow_sidecar false
+// so an omitted flag still means the full target head.
+inline std::string resolve_dflash_vocab_map(const std::string& spec, const std::string& draft_dir,
+                                            const std::string& model_dir, bool allow_sidecar) {
+    if (!spec.empty() && spec != "auto") return spec;
+    const bool required = (spec == "auto");
+    if (!required && !allow_sidecar) return {};
+    std::vector<std::filesystem::path> found;
+    auto consider = [&](const std::string& dir) {
+        if (dir.empty()) return;
+        const std::filesystem::path p = std::filesystem::path(dir) / kDflashVocabMapFile;
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(p, ec) && !ec) found.push_back(p);
+    };
+    consider(draft_dir);
+    consider(model_dir);
+    if (found.empty()) {
+        if (required) {
+            dflash_vocab_fail("--dflash-vocab-map auto found no " + std::string(kDflashVocabMapFile) +
+                              " beside the drafter or the model");
+        }
+        return {};
+    }
+    if (found.size() == 2 && !dflash_same_file_bytes(found[0], found[1])) {
+        dflash_vocab_fail(std::string(kDflashVocabMapFile) + " beside the drafter and the model differ (" +
+                          found[0].string() + " vs " + found[1].string() + ")");
+    }
+    return found[0].string();
+}
+
 class Qwen4DFlash2Drafter {
 public:
     // target_dir: the target checkpoint (BF16 lm_head.weight rows for compact-head ids beyond this rank's shard).
     // vocab_map: "" or a raw little-endian int32 token id file for the compact draft head (see CompactInt8).
+    // The CLI resolves "auto" and a sidecar dflash_vocab_map.i32 before this constructor. Ranking stays offline.
     // enable_chain: allocate 2x sliding-window ring slack + Block-1 KV save buffers for 2-block chained DFlash-2 (K=8..14).
     Qwen4DFlash2Drafter(Qwen4Engine& target, const std::string& kernel_dir, const std::string& draft_dir,
                         const std::string& target_dir, const std::string& vocab_map,
@@ -125,9 +388,11 @@ private:
     unsigned recorded_verify_mask(int K, bool topk) const;
 
     // CompactInt8: an INT8 head over a token subset. Rows [0, static_n_) hold fixed ids (the first ids, or a
-    // --dflash-vocab-map prefix); rows [static_n_, head_v_) are a ring of the ids seen last (prompt and anchors)
-    // outside the fixed rows, least recently seen evicted first. By default each row is a bit copy of the target
-    // INT8 head row. XE_DFLASH_HEAD_W4 requantizes these same rows by groups of 128, including LRU updates.
+    // --dflash-vocab-map prefix). Rows [static_n_, head_v_) are a ring. The ring starts as the next ids in the
+    // vocab map, then the smallest ids still outside the head. After that, prompt and anchor ids outside the
+    // fixed rows replace the least recently seen ring row. By default each row is a bit copy of the target INT8
+    // head row; XE_DFLASH_HEAD_W4 requantizes these same rows by groups of 128, including LRU updates. Under TP
+    // the far-row INT8 block is shared across slots (read-only). Each slot keeps its own ring.
     enum class Head { Shadow, TargetInt8, TargetBf16, CompactInt8 };
     static constexpr int kMaxSplits = 16; // key splits for block attention
 
@@ -137,7 +402,7 @@ private:
     int ring_cap_ = 2048;
     int n_taps_ = 0;
     Head head_ = Head::Shadow;
-    int head_v_ = 0;        // draft head rows = global token ids [0, head_v_) (CompactInt8: rows, see slot_id_)
+    int head_v_ = 0;        // draft head rows (CompactInt8: compact_.slot_id.size())
     int topk_chunks_ = 0;   // qwen4_topk64_s1 chunks (2048 logits each) covering head_v_
     int topk16_chunks_ = 0; // lists per row: 1024 logits each, or 128 for the fused head
     bool use_i8_ = true;        // XE_DFLASH_BF16=1: BF16 GEMV projections (A/B reference)
@@ -200,20 +465,12 @@ private:
     ze_kernel_handle_t k_w4_m8_ = nullptr, k_w4_m16_ = nullptr, k_w4_swiglu_ = nullptr, k_small_xmx_ = nullptr;
     ze_kernel_handle_t k_head_w4_ = nullptr, k_head_i8_top16_ = nullptr, k_gather_w4_ = nullptr;
 
-    // CompactInt8 head
+    // CompactInt8 head. compact_ is the host mirror of d_head_ids_ (row -> token id) plus the ring LRU.
     int static_n_ = 0;               // fixed rows
     int ring_n_ = 0;                 // ring rows (XE_DFLASH_COMPACT_RING, default 4096)
-    int lru_old_ = -1;               // ring index (row - static_n_) seen longest ago: replaced next
-    int lru_new_ = -1;               // ring index seen last
-    std::vector<int> lru_older_;     // [ring_n_] recency list: next older ring index, -1 at lru_old_
-    std::vector<int> lru_newer_;     // [ring_n_] next newer ring index, -1 at lru_new_
-    std::vector<char> ring_dirty_;   // [ring_n_] rewritten during the current observe_tokens() call
+    DflashCompactState compact_;
     int far_split_ = 0;              // ids >= far_split_ come from far_ (TP), the rest from the target head
-    std::vector<int> slot_id_;       // [head_v_] row -> token id (host mirror of d_head_ids_)
-    std::vector<int> id_slot_;       // [V] token id -> row, -1 = not in the head
-    std::vector<int> ring_init_;     // [ring_n_] ring ids after reset_state(): the smallest ids outside the fixed rows
-                                     // (recency: index 0 newest, the last index replaced first)
-    Q4Linear far_;                   // TP > 1: INT8 VNNI rows [far_split_, V) quantized from the target checkpoint
+    Q4Linear far_;                   // TP > 1: INT8 VNNI rows [far_split_, V). Shared across slots (read-only).
     void* d_head_w_ = nullptr;       // INT8 VNNI, or tiled W4 [head_v_pad/16, H/8, 16] dwords
     void* d_head_sc_ = nullptr;      // FP32 row scales, or [head_v_pad/16, H/128, 16]
     void* d_head_ids_ = nullptr;     // I32  [head_v_pad] row -> token id (remaps the top-k indices)
@@ -278,10 +535,9 @@ private:
     float* h_edge_scores_ = nullptr;    // pinned [8, top_k, top_k]
 
     void load_kernels(const std::string& kernel_dir);
-    void init_compact_head(int n_fixed, const std::string& target_dir, const std::string& vocab_map);
+    void init_compact_head(int n_fixed, const std::string& target_dir, const std::string& vocab_map,
+                           const Qwen4DFlash2Drafter* shared_weights);
     void put_head_rows(int n);       // gather h_head_pairs_[0, n) into the compact head, then sync
-    void lru_reset();
-    void lru_touch(int r);
     void load_config(const std::string& draft_dir);
     void load_weights(const std::string& draft_dir);
     void alloc_scratch();
