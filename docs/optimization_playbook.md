@@ -74,18 +74,17 @@ Startup picks direct P2P when `L0Runtime::can_access_peer` allows it, and a host
 
 The relay uses write-combined host memory that both GPUs read and write (`L0Runtime::alloc_host_wc`), flag words on separate cache lines, and release and acquire fences at `memory_scope_all_svm_devices`. It uses no PCIe atomics.
 
-Measured on `2× B70` with each card on its own CPU root port and no PCIe switch (2026-12-08):
+Measured on `2× B70` with each card on its own CPU root port and no PCIe switch (`Qwen4-35B-A3B-XeBit4.9`, `8,820` tokens and pure `8,192`/`16,384`-token chunks, `max_abs_logit = 0.0`, `ndiff = 0/32` across all 6 modes in `tests/test_tp_full_prefill.py`):
 
-| Path | Prefill tok/s | Decode tok/s | DFlash-2 tok/s |
-|---|---:|---:|---:|
-| Direct P2P | 9,549 | 149.7 | 336.8 |
-| Host relay | 9,255 | 159.0 | 360.3 |
-
-The DFlash-2 column predates the Adaptive-K cost model described below. Measure both paths on your board. A board with a PCIe switch can rank them the other way (not measured).
+| Path | `8,820`-tok Prefill | `16,384`-tok Pure Chunk | Serial Decode | DFlash-2 `C=1` (W4 + 32K map + `M=16` single-pass) |
+|---|---:|---:|---:|---:|
+| Direct P2P (EU baseline, `XE_TP_OVERLAP=0`) | `9,659 tok/s` (`913.1 ms`) | — | `152.3 tok/s` | `365.1–379.8 tok/s` fresh code · **`534.0–535.3 tok/s`** refactor |
+| Direct P2P (Full-layer BCS/CCS overlap, default) | **`13,109.5 tok/s`** (`672.8 ms`, `+35.7%`) | **`14,790.3 tok/s`** (`1,107.8 ms`) | `150.4–159.3 tok/s` | Same (`ndiff = 0/255`) |
+| Host relay (`XE_TP_NO_P2P=1`, Full-layer overlap) | **`12,572.7 tok/s`** (`701.5 ms`, `+30.2%`) | `12,914 tok/s` (`8,192` tok, `634.3 ms`) | `158.3 tok/s` | Same (`ndiff = 0/32`) |
 
 Record the command lists of all ranks before you submit any of them. A rank that starts early spins at its first collective while another rank is still recording.
 
-**Open:** prefill collectives do not yet overlap compute on the copy engine. On the P2P path at `M = 8192` they took 325 ms of 760 ms.
+Full-layer 2-microbatch BCS/CCS overlap (`src/qwen4_tp_pipeline.hpp`) is enabled by default for eligible `--tp 2` chunks (`M = 4096..8192` step `1024`, W8A16 row-INT8 HC, dedicated copy engine; opt-out `XE_TP_OVERLAP=0`). Similarly, `Qwen3HybridEngine` (`Qwen3.8-27B --tp 2`) enables sequence-parallel BCS-overlapped AG+RS by default (`XE_Q3_TP_SP=0` opt-out), eliminating the `144.1 ms` `qwen4_tp_rs_scatter_rows_bf16` CCS stall and lifting `8,820`-tok prefill from `2,699.2` to **`3,196.8 tok/s`** (`+18.4%`), while pre-warmed native `--mtp-k 3` reaches **`104.48 tok/s`** (`ndiff = 0/127`).
 
 ## Offload MoE experts through three tiers
 
