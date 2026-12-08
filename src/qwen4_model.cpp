@@ -1225,6 +1225,7 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_bf16_lin_     = l0_.get_kernel(mod_q4_, "qwen4_bf16_linear");
     k_bf16_lin_xmx_ = l0_.get_kernel(mod_q4_, "qwen4_bf16_linear_xmx_bf16");
     k_bf16_gemm_fast_ = l0_.get_kernel(mod_q4_, "qwen4_bf16_gemm_xmx_fast");
+    k_bf16_gemm_v2_   = l0_.try_get_kernel(mod_q4_, "qwen4_bf16_gemm_xmx_v2");
     k_bf16_gemv_m_  = l0_.get_kernel(mod_q4_, "qwen4_bf16_gemv_m");
     k_router_from_lg_= l0_.get_kernel(mod_q4_128_, "qwen4_router_topk8_from_logits");
     k_router_group_m8_= l0_.get_kernel(mod_q4_128_, "qwen4_router_topk8_group_m8");
@@ -2912,8 +2913,16 @@ void Qwen4Engine::launch_bf16_linear(void* x, void* w, void* out, int M, int N, 
         l0_.launch(k_bf16_gemv_m_, (uint32_t)N, 1, 1, 64, 1, 1,
                    x, w, out, M, N, K);
     } else if (M > 8 && (K % 32) == 0) {
-        l0_.launch(k_bf16_gemm_fast_, (uint32_t)((N + 63) / 64), (uint32_t)((M + 63) / 64), 1, 128, 1, 1,
-                   x, w, out, M, N, K);
+        static const bool no_bf16_v2 = (std::getenv("XE_NO_BF16_V2") && std::atoi(std::getenv("XE_NO_BF16_V2")) != 0);
+        if (!no_bf16_v2 && k_bf16_gemm_v2_ != nullptr && M >= 128 && N > 512) {
+            // 256M x 256N (Local=512, 4 M-SGs x 8 N-SGs, 64Mx32N/SG, panel_n=8): -43.6% on large N > 512 BF16 GEMMs.
+            l0_.launch(k_bf16_gemm_v2_,
+                       (uint32_t)((N + 255) / 256), (uint32_t)((M + 255) / 256), 1,
+                       512u, 1, 1, x, w, out, M, N, K, 8);
+        } else {
+            l0_.launch(k_bf16_gemm_fast_, (uint32_t)((N + 63) / 64), (uint32_t)((M + 63) / 64), 1, 128, 1, 1,
+                       x, w, out, M, N, K);
+        }
     } else {
         l0_.launch(k_bf16_lin_, (uint32_t)((N + 15) / 16), (uint32_t)M, 1, 128, 1, 1,
                    x, w, out, N, K);
