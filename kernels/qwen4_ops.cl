@@ -6064,9 +6064,10 @@ kernel void qwen4_gdn_wy_prep_c64(
 }
 
 // =========================================================================
-// 38. Wave 3A: 32-v-row 2D-Block-Read Exact-FP32-State XMX Chunked WY Recurrence
-//     Grid: (Hv, 4, 1), Local: (128, 1, 1) [8 SGs]
-//     2x DRAM reuse of wy_w, wy_qd, wy_qk, wy_kd_t + ZERO scalar strided loads!
+// 38. 32-v-row exact-FP32 WY recurrence. Grid: (4, Hv, 1), Local: (128, 1, 1).
+//     W@S and Qd@S share one SLM read of S (separate accs, same K order).
+//     U is packed [v][t/2] so QK/Kd take one aligned vload8 per DPAS B.
+//     o_out is a 2d block write on the full [M, Hv*128] base plus (col, row).
 // =========================================================================
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_gdn_wy_recur_c64(
@@ -6100,7 +6101,8 @@ kernel void qwen4_gdn_wy_recur_c64(
     float8 sB1 = vload8(1, sB_row);
 
     local uint   S_bf16_t[64][33]; // 8.45 KiB: [k_pair 0..63][v 0..31]
-    local ushort U_corr[64][33];   // 4.22 KiB: [t 0..63][v 0..31]
+    // [v][t/2], stride 40 keeps every row and every 8-uint slice 32-byte aligned.
+    local uint   U_pk[32][40] __attribute__((aligned(64)));
 
     int i0 = sg * 8;
     int kp0 = sg * 8;
@@ -6136,65 +6138,69 @@ kernel void qwen4_gdn_wy_recur_c64(
             as_int(S_bf16_t[(KP)+4][(VOFF)+lane]), as_int(S_bf16_t[(KP)+5][(VOFF)+lane]), \
             as_int(S_bf16_t[(KP)+6][(VOFF)+lane]), as_int(S_bf16_t[(KP)+7][(VOFF)+lane])  \
         )
-        #define LOAD_BU(TOFF, VOFF) (int8)( \
-            (int)((uint)U_corr[(TOFF)+ 0][(VOFF)+lane] | ((uint)U_corr[(TOFF)+ 1][(VOFF)+lane] << 16)), \
-            (int)((uint)U_corr[(TOFF)+ 2][(VOFF)+lane] | ((uint)U_corr[(TOFF)+ 3][(VOFF)+lane] << 16)), \
-            (int)((uint)U_corr[(TOFF)+ 4][(VOFF)+lane] | ((uint)U_corr[(TOFF)+ 5][(VOFF)+lane] << 16)), \
-            (int)((uint)U_corr[(TOFF)+ 6][(VOFF)+lane] | ((uint)U_corr[(TOFF)+ 7][(VOFF)+lane] << 16)), \
-            (int)((uint)U_corr[(TOFF)+ 8][(VOFF)+lane] | ((uint)U_corr[(TOFF)+ 9][(VOFF)+lane] << 16)), \
-            (int)((uint)U_corr[(TOFF)+10][(VOFF)+lane] | ((uint)U_corr[(TOFF)+11][(VOFF)+lane] << 16)), \
-            (int)((uint)U_corr[(TOFF)+12][(VOFF)+lane] | ((uint)U_corr[(TOFF)+13][(VOFF)+lane] << 16)), \
-            (int)((uint)U_corr[(TOFF)+14][(VOFF)+lane] | ((uint)U_corr[(TOFF)+15][(VOFF)+lane] << 16))  \
-        )
+        // Even t in the low half, odd t in the high half: same pairs LOAD_BU used to build.
+        #define LOAD_BU(TOFF, VOFF) as_int8(vload8(0, &U_pk[(VOFF) + lane][(TOFF) >> 1]))
 
-        // 2. U_corr = U - W @ S^T using 2D block reads (4x 8r16x2c = 128 K-dims, 2x reuse across vA/vB!)
+        // 2. U - W@S, and (when writing) Qd@S, from one pass over S. K order per acc is unchanged.
         float8 wsA = (float8)(0.0f), wsB = (float8)(0.0f);
+        float8 oA = (float8)(0.0f), oB = (float8)(0.0f);
         global const ushort* w_ptr = wy_w + c128;
+        global const ushort* qd_ptr = wy_qd + c128;
+        intel_sub_group_2d_block_prefetch_16b_8r16x2c((global void*)(wy_u + c128), 128 * 2, 64, 128 * 2, (int2)(v0, i0));
         for (int kb2 = 0; kb2 < 4; ++kb2) {
+            if (kb2 + 1 < 4) {
+                intel_sub_group_2d_block_prefetch_16b_8r16x2c((global void*)w_ptr, 128 * 2, 64, 128 * 2, (int2)((kb2 + 1) * 32, i0));
+                if (write_out) {
+                    intel_sub_group_2d_block_prefetch_16b_8r16x2c((global void*)qd_ptr, 128 * 2, 64, 128 * 2, (int2)((kb2 + 1) * 32, i0));
+                }
+            }
             ushort wb[16];
             intel_sub_group_2d_block_read_16b_8r16x2c((global void*)w_ptr, 128 * 2, 64, 128 * 2, (int2)(kb2 * 32, i0), wb);
             short8 a0 = as_short8(vload8(0, &wb[0]));
             short8 a1 = as_short8(vload8(0, &wb[8]));
             int kp = kb2 * 16;
-            wsA = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, LOAD_BS(kp,      0), wsA);
-            wsB = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, LOAD_BS(kp,     16), wsB);
-            wsA = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, LOAD_BS(kp + 8,  0), wsA);
-            wsB = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, LOAD_BS(kp + 8, 16), wsB);
+            int8 s0 = LOAD_BS(kp, 0);
+            int8 s1 = LOAD_BS(kp, 16);
+            int8 s2 = LOAD_BS(kp + 8, 0);
+            int8 s3 = LOAD_BS(kp + 8, 16);
+            wsA = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, s0, wsA);
+            wsB = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, s1, wsB);
+            wsA = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, s2, wsA);
+            wsB = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, s3, wsB);
+            if (write_out) {
+                ushort qb[16];
+                intel_sub_group_2d_block_read_16b_8r16x2c((global void*)qd_ptr, 128 * 2, 64, 128 * 2, (int2)(kb2 * 32, i0), qb);
+                short8 q0 = as_short8(vload8(0, &qb[0]));
+                short8 q1 = as_short8(vload8(0, &qb[8]));
+                oA = intel_sub_group_bf16_bf16_matrix_mad_k16(q0, s0, oA);
+                oB = intel_sub_group_bf16_bf16_matrix_mad_k16(q0, s1, oB);
+                oA = intel_sub_group_bf16_bf16_matrix_mad_k16(q1, s2, oA);
+                oB = intel_sub_group_bf16_bf16_matrix_mad_k16(q1, s3, oB);
+            }
         }
         ushort ub[16];
         intel_sub_group_2d_block_read_16b_8r16x2c((global void*)(wy_u + c128), 128 * 2, 64, 128 * 2, (int2)(v0, i0), ub);
         #pragma unroll
-        for (int r = 0; r < 8; ++r) {
-            int ii = i0 + r;
-            if (ii < L) {
-                U_corr[ii][     lane] = f32_to_bf16(bf16_to_f32(ub[    r]) - wsA[r]);
-                U_corr[ii][16 + lane] = f32_to_bf16(bf16_to_f32(ub[8 + r]) - wsB[r]);
-            } else {
-                U_corr[ii][     lane] = (ushort)0;
-                U_corr[ii][16 + lane] = (ushort)0;
-            }
+        for (int r = 0; r < 8; r += 2) {
+            int t = i0 + r;
+            ushort a_lo = (t     < L) ? f32_to_bf16(bf16_to_f32(ub[    r])     - wsA[r])     : (ushort)0;
+            ushort a_hi = (t + 1 < L) ? f32_to_bf16(bf16_to_f32(ub[    r + 1]) - wsA[r + 1]) : (ushort)0;
+            ushort b_lo = (t     < L) ? f32_to_bf16(bf16_to_f32(ub[8 + r])     - wsB[r])     : (ushort)0;
+            ushort b_hi = (t + 1 < L) ? f32_to_bf16(bf16_to_f32(ub[8 + r + 1]) - wsB[r + 1]) : (ushort)0;
+            U_pk[     lane][t >> 1] = (uint)a_lo | ((uint)a_hi << 16);
+            U_pk[16 + lane][t >> 1] = (uint)b_lo | ((uint)b_hi << 16);
         }
         barrier(CLK_LOCAL_MEM_FENCE);
 
-        // 3. O_c = Q_dec @ S^T + QK_causal @ U_corr using 2D block reads!
+        // 3. QK @ U added onto Qd@S, then one 2D store of the 8x16 tile (full chunk rows).
         if (write_out) {
-            float8 oA = (float8)(0.0f), oB = (float8)(0.0f);
-            global const ushort* qd_ptr = wy_qd + c128;
-            for (int kb2 = 0; kb2 < 4; ++kb2) {
-                ushort qb[16];
-                intel_sub_group_2d_block_read_16b_8r16x2c((global void*)qd_ptr, 128 * 2, 64, 128 * 2, (int2)(kb2 * 32, i0), qb);
-                short8 a0 = as_short8(vload8(0, &qb[0]));
-                short8 a1 = as_short8(vload8(0, &qb[8]));
-                int kp = kb2 * 16;
-                oA = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, LOAD_BS(kp,      0), oA);
-                oB = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, LOAD_BS(kp,     16), oB);
-                oA = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, LOAD_BS(kp + 8,  0), oA);
-                oB = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, LOAD_BS(kp + 8, 16), oB);
-            }
             global const ushort* qk_ptr = wy_qk + c64;
             for (int tb2 = 0; tb2 < 2; ++tb2) {
                 int t_off = tb2 * 32;
                 if (t_off > i0 + 7) break;
+                if (t_off + 32 <= i0 + 7) {
+                    intel_sub_group_2d_block_prefetch_16b_8r16x2c((global void*)qk_ptr, 64 * 2, 64, 64 * 2, (int2)(t_off + 32, i0));
+                }
                 ushort qkb[16];
                 intel_sub_group_2d_block_read_16b_8r16x2c((global void*)qk_ptr, 64 * 2, 64, 64 * 2, (int2)(t_off, i0), qkb);
                 short8 a0 = as_short8(vload8(0, &qkb[0]));
@@ -6206,26 +6212,44 @@ kernel void qwen4_gdn_wy_recur_c64(
                     oB = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, LOAD_BU(t_off + 16, 16), oB);
                 }
             }
-            #pragma unroll
-            for (int r = 0; r < 8; ++r) {
-                int ii = i0 + r;
-                if (ii < L) {
-                    long base_o = (long)(t0 + ii) * (Hv * 128) + hv * 128 + v0;
-                    o_out[base_o +      lane] = f32_to_bf16(oA[r]);
-                    o_out[base_o + 16 + lane] = f32_to_bf16(oB[r]);
+            if (i0 + 7 < L) {
+                ushort oa[8], ob[8];
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    oa[r] = f32_to_bf16(oA[r]);
+                    ob[r] = f32_to_bf16(oB[r]);
+                }
+                int row_b = Hv * 128 * 2;
+                intel_sub_group_2d_block_write_16b_8r16x1c((global void*)o_out, row_b, M, row_b, (int2)(hv * 128 + v0,      t0 + i0), oa);
+                intel_sub_group_2d_block_write_16b_8r16x1c((global void*)o_out, row_b, M, row_b, (int2)(hv * 128 + v0 + 16, t0 + i0), ob);
+            } else {
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    int ii = i0 + r;
+                    if (ii < L) {
+                        long base_o = (long)(t0 + ii) * (Hv * 128) + hv * 128 + v0;
+                        o_out[base_o +      lane] = f32_to_bf16(oA[r]);
+                        o_out[base_o + 16 + lane] = f32_to_bf16(oB[r]);
+                    }
                 }
             }
         }
 
-        // 4. Exact FP32 State Update: S = g_end * S + K_dec^T @ U_corr via 2x 16r16x2c 2D block reads!
+        // 4. S = g_end * S + K_dec^T @ U. Same DPAS order; next K tile is prefetched.
         float g_end = chunk_g_end[(long)hv * n_chunks + c];
         sA0 *= g_end; sA1 *= g_end;
         sB0 *= g_end; sB1 *= g_end;
         global const ushort* kd_ptr = wy_kd + c128;
         int k_sg = sg * 16;
+        if (L > 0) {
+            intel_sub_group_2d_block_prefetch_16b_16r16x2c((global void*)kd_ptr, 64 * 2, 128, 64 * 2, (int2)(0, k_sg));
+        }
         for (int tb2 = 0; tb2 < 2; ++tb2) {
             int t_off = tb2 * 32;
             if (t_off >= L) break;
+            if (t_off + 32 < L) {
+                intel_sub_group_2d_block_prefetch_16b_16r16x2c((global void*)kd_ptr, 64 * 2, 128, 64 * 2, (int2)(t_off + 32, k_sg));
+            }
             ushort kb_arr[32];
             intel_sub_group_2d_block_read_16b_16r16x2c((global void*)kd_ptr, 64 * 2, 128, 64 * 2, (int2)(t_off, k_sg), kb_arr);
             short8 ak0_0 = as_short8(vload8(0, &kb_arr[ 0]));
