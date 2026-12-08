@@ -4919,8 +4919,8 @@ static int run_qwen4_any(EngineT& engine, xe2::Qwen4DFlash2Drafter* dflash, int 
 }
 
 
-template <typename EngineT>
-static int run_qwen4_eval_seq_logits(EngineT& engine, const std::string& in_path, const std::string& out_path) {
+template <typename EngineT, typename StepFn, typename ResetFn>
+static int run_eval_seq_logits_impl(EngineT& engine, const std::string& in_path, const std::string& out_path, StepFn&& step, ResetFn&& reset) {
     std::ifstream ifs(in_path, std::ios::binary);
     if (!ifs) throw std::runtime_error("Cannot open --eval-seq-logits input: " + in_path);
     int32_t hdr[2] = {0, 0};
@@ -4952,15 +4952,12 @@ static int run_qwen4_eval_seq_logits(EngineT& engine, const std::string& in_path
     std::vector<uint16_t> lg_f16((size_t)8 * V);
     auto t0 = std::chrono::steady_clock::now();
     for (int s = 0; s < S; ++s) {
-        engine.reset_state();
+        reset();
         const int* seq = ids.data() + (size_t)s * L;
         for (int p0 = 0; p0 < L; p0 += 8) {
             int ch = std::min(8, L - p0);
             for (int i = 0; i < ch; ++i) pos_buf[i] = p0 + i;
-            engine.forward_batch(seq + p0, pos_buf.data(), ch, out_tok.data(),
-                                 /*compute_lm_head=*/true, nullptr, /*is_verify=*/true, /*compute_topk=*/false);
-            engine.read_all_logits(lg_f32.data(), ch);
-            engine.commit_verify(seq + p0, p0, ch);
+            step(seq + p0, pos_buf.data(), ch, out_tok.data(), lg_f32.data());
             const size_t n = (size_t)ch * V;
             for (size_t i = 0; i < n; ++i) lg_f16[i] = f32_to_f16(lg_f32[i]);
             ofs.write(reinterpret_cast<const char*>(lg_f16.data()), (std::streamsize)(n * sizeof(uint16_t)));
@@ -4969,6 +4966,40 @@ static int run_qwen4_eval_seq_logits(EngineT& engine, const std::string& in_path
     double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::printf("[eval-seq-logits] S=%d L=%d V=%d -> %s in %.2fs\n", S, L, V, out_path.c_str(), dt);
     return 0;
+}
+
+template <typename EngineT>
+static int run_qwen4_eval_seq_logits(EngineT& engine, const std::string& in_path, const std::string& out_path) {
+    return run_eval_seq_logits_impl(engine, in_path, out_path,
+        [&](const int* toks, const int* pos, int rows, int* out, float* logits) {
+            engine.forward_batch(toks, pos, rows, out, /*compute_lm_head=*/true, nullptr,
+                                 /*is_verify=*/true, /*compute_topk=*/false);
+            engine.read_all_logits(logits, rows);
+            engine.commit_verify(toks, pos[0], rows);
+        },
+        [&] { engine.reset_state(); });
+}
+
+static int run_qwen3_eval_seq_logits(xe2::Qwen3HybridEngine& engine, const std::string& in_path, const std::string& out_path) {
+    return run_eval_seq_logits_impl(engine, in_path, out_path,
+        [&](const int* toks, const int* pos, int rows, int* out, float* logits) {
+            engine.forward_batch(toks, pos, rows, out, /*compute_lm_head=*/true, nullptr, /*is_verify=*/true);
+            engine.read_all_logits(logits, rows);
+            engine.commit_gdn_state(pos[0], rows);
+        },
+        [&] { engine.reset_state(); });
+}
+
+static int run_gemma4_eval_seq_logits(xe2::Gemma4Engine& engine, const std::string& in_path, const std::string& out_path) {
+    return run_eval_seq_logits_impl(engine, in_path, out_path,
+        [&](const int* toks, const int* pos, int rows, int* out, float* logits) {
+            // m_invariant keeps every row on the decode-invariant kernel path, so logits do not depend
+            // on whether the row was reached alone or as one row of the 8-row evaluation batch.
+            engine.forward_batch(toks, pos, rows, out, /*compute_lm_head=*/true, nullptr,
+                                 /*force_prefill_w4a8=*/false, /*m_invariant=*/true);
+            engine.read_all_logits(logits, rows);
+        },
+        [] {});
 }
 
 static void print_usage() {
@@ -6486,6 +6517,7 @@ static int run_main(int argc, char** original_argv) {
         }
         std::string q3_mtp_path = (mtp_weights_cli && mtp_weights_cli[0] != '\0') ? mtp_weights_cli : "";
         xe2::Qwen3HybridEngine engine(l0, kernel_dir, model_dir, max_seq, prefill_chunk, q3_kv_quant, {}, 0, q3_mtp_path);
+        if (!eval_seq_in.empty()) return run_qwen3_eval_seq_logits(engine, eval_seq_in, eval_seq_out);
         return run_qwen3(engine, make_http_cfg);
     }
 
@@ -6528,6 +6560,7 @@ static int run_main(int argc, char** original_argv) {
     int chunk = (prefill_chunk > 0) ? prefill_chunk : 128;
     xe2::Gemma4Engine engine(l0, kernel_dir, model_dir, max_seq, kv_dtype, moe_cache);
     if (no_graph) engine.use_graph_replay_ = false;
+    if (!eval_seq_in.empty()) return run_gemma4_eval_seq_logits(engine, eval_seq_in, eval_seq_out);
     std::unique_ptr<xe2::Gemma4DFlashDrafter> g4_dflash;
     if (!dflash_dir.empty()) g4_dflash = std::make_unique<xe2::Gemma4DFlashDrafter>(engine, kernel_dir, dflash_dir);
     std::unique_ptr<xe2::Gemma4MtpDrafter> g4_mtp;

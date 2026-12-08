@@ -8,15 +8,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **Cross-engine `--eval-seq-logits`:** the `[S, L] -> [S, L, V]` row-logits evaluator now supports Qwen3 hybrid and Gemma 4 in addition to Qwen4 single-GPU/TP, using the same FP16 output format for cross-family and cross-KV-quant numerical comparisons.
+- **`tests/quality_gate_suite.py`:** unified quality gate with a zero-GPU CPU self-test, exact full-vocabulary FP32 KL / delta-PPL / Top-1 / Top-5 comparison of two `--eval-seq-logits` binaries, and a live HTTP battery for structured JSON extraction, multi-depth NIAH retrieval, tool calling, and reasoning-tag leaks.
+
 ### Changed
-- **`response_format` (`json_object` / `json_schema`) requests now use speculative decoding** instead of falling back to
-  serial decode: `--dflash`, `--mtp-k` and `--suffix-draft` on Qwen4 (single-slot and batched), Qwen3.5/3.8 hybrid
-  (also `--dflash2`) and Gemma-4. Every verify row is masked with the grammar state of the tokens before it, drafts
-  run greedy, and a draft is accepted only when it equals the target's selection. Sampled structured requests under
-  Qwen4 DFlash-2 no longer need `top_k` in `1..64`. CPU parity with serial structured selection is covered by
-  `tests/test_structured_speculative_cpu.cpp`; GPU token parity and speed are not yet measured. Logprob requests,
-  Llama and Inkling-2 structured requests still decode serially.
-- `XE_NO_STRUCTURED_SPEC=1` restores serial decode for structured requests (A/B check).
+- **`response_format` (`json_object` / `json_schema`) speculative decoding (`XE_STRUCTURED_SPEC=1` opt-in):** exact grammar-constrained speculative verification for `--dflash`, `--mtp-k` and `--suffix-draft` on Qwen4 (single-slot and batched), Qwen3.5/3.8 hybrid (also `--dflash2`) and Gemma-4. Every verify row is masked with the grammar state of the tokens before it, drafts run greedy, and a draft is accepted only when it equals the target's selection. CPU parity with serial structured selection is verified (`tests/test_structured_speculative_cpu.cpp`, 2,304 runs / 141,776 tokens, `ndiff = 0`); kept opt-in until live GPU A/B measurement. Logprob requests, Llama and Inkling-2 structured requests decode serially.
+
+### Fixed
+- **Prefix-cache GDN WY parity:** Tier-1 live-slot reuse and Tier-2 snapshot restore now fail closed unless the reused length is an exact 64-row GDN WY boundary. End-of-prompt snapshots are no longer forced to `n_prompt - 1`, unaligned snapshot entries are refused, and the Tier-2 tail checkpoint is retained for natural-end prompts as the strict-prefix exact-repeat checkpoint. This removes the v0.5.0 mid-WY-block restore divergence; unaligned short/live prefixes now miss rather than produce non-parity output.
+- **Gemma 4 repeated reasoning channels (PR `#69`):** `<|channel>thought ... <channel|>` markers are structural on every occurrence. Repeated blocks route to `reasoning_content`, empty repetitions are suppressed, split control tokens remain buffered, and orphaned close markers no longer leak into `content`. Qwen/DeepSeek `<think>` terminal semantics and tool-call behavior are unchanged.
 
 ---
 

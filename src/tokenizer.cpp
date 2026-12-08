@@ -1610,7 +1610,106 @@ Tokenizer::ReasoningSplitter::ReasoningSplitter(const std::string& model_family,
     }
 }
 
+namespace {
+
+// Longest suffix of `text` that is also a prefix of `tag`. Partial control tags must stay buffered
+// until the next decoded piece so neither half can leak into user-visible content.
+size_t partial_tag_suffix(const std::string& text, const std::string& tag) {
+    for (size_t k = std::min(text.size(), tag.size() - 1); k > 0; --k) {
+        if (text.compare(text.size() - k, k, tag, 0, k) == 0) return k;
+    }
+    return 0;
+}
+
+} // namespace
+
+// Gemma-4 thought channels are structural control tokens, not literal text. Unlike the Qwen/DeepSeek
+// <think> contract, a later <|channel>thought block is a new reasoning block even after one has closed,
+// and orphaned <channel|> markers (including empty repeated blocks) must never reach content.
+ReasoningDelta Tokenizer::ReasoningSplitter::push_gemma4(int32_t id, const std::string& piece) {
+    ReasoningDelta d;
+    if (piece.empty()) return d;
+
+    if (in_thinking_ && tool_call_id_ >= 0 && id == tool_call_id_) {
+        std::string reasoning = std::move(hold_);
+        hold_.clear();
+        if (!hold_block_ || reasoning.find_first_not_of(" \t\r\n") != std::string::npos)
+            d.reasoning = std::move(reasoning);
+        d.content = piece;
+        in_thinking_ = false;
+        ended_by_tool_call_ = true;
+        trim_nl_after_end_ = false;
+        return d;
+    }
+
+    hold_ += piece;
+    if (trim_nl_after_end_) {
+        const size_t nz = hold_.find_first_not_of("\r\n");
+        if (nz == std::string::npos) {
+            hold_.clear();
+            return d;
+        }
+        hold_.erase(0, nz);
+        trim_nl_after_end_ = false;
+    }
+
+    for (;;) {
+        if (!in_thinking_) {
+            const size_t start = hold_.find(start_tag_);
+            const size_t end = hold_.find(end_tag_);
+            const size_t tag = std::min(start, end);
+            const bool is_start = (start == tag);
+            if (tag == std::string::npos) {
+                const size_t keep = std::max(partial_tag_suffix(hold_, start_tag_), partial_tag_suffix(hold_, end_tag_));
+                if (hold_.size() > keep) {
+                    d.content += hold_.substr(0, hold_.size() - keep);
+                    hold_.erase(0, hold_.size() - keep);
+                }
+                break;
+            }
+            if (tag > 0) {
+                d.content += hold_.substr(0, tag);
+                hold_.erase(0, tag);
+            }
+            if (is_start) {
+                hold_.erase(0, start_tag_.size());
+                in_thinking_ = true;
+                continue;
+            }
+            // An unmatched close marker is structural noise (commonly an empty repeated block), not text.
+            hold_.erase(0, end_tag_.size());
+            continue;
+        }
+
+        const size_t end = hold_.find(end_tag_);
+        if (end == std::string::npos) {
+            if (!hold_block_) {
+                const size_t keep = partial_tag_suffix(hold_, end_tag_);
+                if (hold_.size() > keep) {
+                    d.reasoning += hold_.substr(0, hold_.size() - keep);
+                    hold_.erase(0, hold_.size() - keep);
+                }
+            }
+            break;
+        }
+        const std::string reasoning = hold_.substr(0, end);
+        if (!hold_block_ || reasoning.find_first_not_of(" \t\r\n") != std::string::npos)
+            d.reasoning += reasoning;
+        hold_.erase(0, end + end_tag_.size());
+        in_thinking_ = false;
+        const size_t nz = hold_.find_first_not_of("\r\n");
+        if (nz == std::string::npos) {
+            hold_.clear();
+            trim_nl_after_end_ = true;
+        } else {
+            hold_.erase(0, nz);
+        }
+    }
+    return d;
+}
+
 ReasoningDelta Tokenizer::ReasoningSplitter::push(int32_t id, const std::string& piece) {
+    if (family_ == "gemma4") return push_gemma4(id, piece);
     ReasoningDelta d;
     if (piece.empty()) return d;
     if (seen_end_) {
@@ -1708,6 +1807,12 @@ ReasoningDelta Tokenizer::ReasoningSplitter::finish() {
             const size_t nz = hold_.find_first_not_of("\r\n");
             if (nz != std::string::npos) d.content = hold_.substr(nz);
         } else {
+            if (family_ == "gemma4" &&
+                (partial_tag_suffix(hold_, start_tag_) == hold_.size() ||
+                 partial_tag_suffix(hold_, end_tag_) == hold_.size())) {
+                hold_.clear();
+                return d;
+            }
             d.content = std::move(hold_);
         }
         hold_.clear();

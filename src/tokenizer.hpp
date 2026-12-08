@@ -164,6 +164,7 @@ public:
         ReasoningDelta push(int32_t id, const std::string& decoded_piece);
         ReasoningDelta finish();
     private:
+        ReasoningDelta push_gemma4(int32_t id, const std::string& decoded_piece);
         std::string family_;
         bool in_thinking_ = false;
         bool seen_end_ = false;

@@ -146,15 +146,28 @@ static void test_tag_edges() {
     const Run gemma_closed = feed("gemma4", PromptReasoning::Closed, {"<|channel>thought\nplan<channel|>", "ok"});
     CHECK(gemma_closed.reasoning == "plan" && gemma_closed.content == "ok");
 
-    // DOCUMENTS CURRENT BEHAVIOUR, SEE docs/REASONING-SPLITTER-MULTI-BLOCK.md
-    // A second reasoning block in the same response is not recognised. `seen_end_` is terminal, so
-    // the second block's tags reach content verbatim. This assertion records the current contract so
-    // the change is visible the moment someone alters it. If multi-block routing becomes the
-    // intended behaviour, this is the test to invert.
+    // Gemma-4 thought-channel markers are structural: repeated blocks are reasoning again, and neither
+    // complete nor split control tags leak into content. Qwen/DeepSeek keep the terminal contract above.
     const Run second_block = feed("gemma4", PromptReasoning::Closed,
                                   {"<|channel>thought\nfirst<channel|>", "<|channel>thought\nsecond<channel|>", "done"});
-    CHECK(second_block.reasoning == "first");
-    CHECK(second_block.content == "<|channel>thought\nsecond<channel|>done");
+    CHECK(second_block.reasoning == "firstsecond");
+    CHECK(second_block.content == "done");
+    const Run empty_repeats = feed("gemma4", PromptReasoning::Closed,
+                                   {"<|channel>thought\nfirst<channel|>", "<|channel>thought\n<channel|>",
+                                    "<|channel>thought\n<channel|>", "done"});
+    CHECK(empty_repeats.reasoning == "first");
+    CHECK(empty_repeats.content == "done");
+    const Run split_repeat = feed("gemma4", PromptReasoning::Closed,
+                                  {"<|channel>thought\nfirst<channel|>", "ok", "<|chan", "nel>thought\nsec", "ond<chan", "nel|>", "done"});
+    CHECK(split_repeat.reasoning == "firstsecond");
+    CHECK(split_repeat.content == "okdone");
+    const Run inline_repeat = feed("gemma4", PromptReasoning::Closed,
+                                   {"<|channel>thought\nfirst<channel|>", "answer <|channel>thought\nsecond<channel|> done"});
+    CHECK(inline_repeat.reasoning == "firstsecond");
+    CHECK(inline_repeat.content == "answer  done");
+    const Run orphan_close = feed("gemma4", PromptReasoning::Closed, {"answer", "<channel|>", " still answer"});
+    CHECK(orphan_close.reasoning.empty());
+    CHECK(orphan_close.content == "answer still answer");
 }
 
 // #48: with tools, a <tool_call> token inside the reasoning block ends it,

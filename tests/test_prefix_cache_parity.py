@@ -12,9 +12,9 @@ verifies that, plus the surrounding behavioral gates:
                         miss can never pass the suite vacuously
   G3 suffix divergence  P2/P3 share a prefix, differ after it; each matches
                         its own baseline (and are sanity-checked to differ)
-  G4 repeat             the same prompt sent twice is identical (note: v0.4.2
-                        only ever reuses STRICT prefixes, so an exact repeat
-                        of a saved prompt is a miss and recomputes in full)
+  G4 repeat             the same prompt sent twice is identical. Exact repeats may
+                        reuse the aligned strict-prefix Tier-2 tail checkpoint;
+                        parity is required whether the hit fires or not
   G5 eviction           a tiny --prefix-cache-mb budget forces LRU eviction;
                         re-requests after eviction pressure still match
   G6 concurrency        two jobs sharing a prefix fired simultaneously both
@@ -80,7 +80,7 @@ SEQUENCE = [
     ("P1", P1),
     ("P2", P2),          # shares P1's full state -> cache hit path
     ("P3", P3),          # shares P1 again after P2 (suffix divergence)
-    ("P1", P1),          # exact repeat -> miss by design, must still match
+    ("P1", P1),          # exact repeat -> aligned strict-prefix hit or exact recompute
     ("E1", E1),
     ("E2", E2),
     ("E3", E3),          # eviction pressure under the tiny budget
@@ -266,11 +266,11 @@ def main():
             notes.append("G3 warn: P2 and P3 produced identical text; suffix divergence not exercised")
         print(f"[G3 suffix diverg. ] {'WARN' if p2['text'] == p3['text'] else 'PASS'} (correctness covered by G1)")
 
-        # G4 repeat: second P1 identical to first and to baseline (miss by design).
+        # G4 repeat: second P1 identical to first and to baseline. It may use the aligned tail checkpoint.
         p1_first, p1_repeat = cached[0], cached[3]
         g4_ok = p1_first["text"] == p1_repeat["text"] == base_by_label["P1"][0]["text"]
         print(f"[G4 repeat         ] {'PASS' if g4_ok else 'FAIL'} "
-              "(exact repeats miss by design: v0.4.2 reuses strict prefixes only)")
+              "(exact repeats may reuse only aligned strict-prefix checkpoints)")
 
         # G6 concurrency: C1 and C2 fired simultaneously.
         results = {}
