@@ -1270,6 +1270,7 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
         }
         int k_limit = std::min(suffix_k, remaining - 1);
         k_limit = std::min(k_limit, std::max(0, engine.max_seq_ - pos - 2));
+        k_limit = std::min(k_limit, engine.max_decode_batch_ - 1);
         xe2::DraftTree tree;
         if (k_limit > 0) tree = drafter.propose(k_limit);
         int k = tree.num_draft;
@@ -1291,8 +1292,8 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
                 }
                 bonus = next_toks[n_acc];
             } else if (sp.uses_gpu_topk()) {
-                float tk_v[8 * 64];
-                int   tk_i[8 * 64];
+                float tk_v[xe2::kQ3MaxVerifyRows * 64];
+                int   tk_i[xe2::kQ3MaxVerifyRows * 64];
                 engine.read_topk_logits(1 + k, sp.top_k, tk_v, tk_i);
                 bool rejected = false;
                 for (int i = 0; i < k; ++i) {
@@ -1464,8 +1465,8 @@ static int run_qwen3_dflash2_session(xe2::Qwen3HybridEngine& engine,
     if ((do_sample && !use_gpu_topk) || !dump_logits_path.empty()) {
         logits_host.resize((size_t)(1 + draft_k) * vocab_size);
     }
-    std::vector<float> tk_val(8ULL * 64);
-    std::vector<int>   tk_idx(8ULL * 64);
+    std::vector<float> tk_val((size_t)xe2::kQ3MaxVerifyRows * 64);
+    std::vector<int>   tk_idx((size_t)xe2::kQ3MaxVerifyRows * 64);
 
     int pos = cached_tokens;
     int first_tok = 0;
@@ -1534,24 +1535,25 @@ static int run_qwen3_dflash2_session(xe2::Qwen3HybridEngine& engine,
     bool hit_eos = false;
     emit_token_if_cb(io, first_tok, hit_eos, is_eos(first_tok), stop_on_eos);
 
-    const int k_max = std::min(draft_k, dflash2.max_draft());
+    const int k_max = std::min({draft_k, dflash2.max_draft(), engine.max_decode_batch_ - 1});
     const bool adaptive = dflash2.adaptive_k();
     const bool async_cmt = dflash2.async_commit();
     xe2::Qwen4AdaptiveK policy;
     xe2::Qwen4VerifyCost& cost = *dflash2.verify_cost();
 
-    int draft_toks[8];
-    int verify_toks[8];
-    int verify_pos[8];
-    int next_toks[8];
-    float conf[8];
-    std::vector<int>   q_ids(8ULL * top_k_df);
-    std::vector<float> q_probs(8ULL * top_k_df);
+    int draft_toks[xe2::kQ3MaxVerifyRows];
+    int verify_toks[xe2::kQ3MaxVerifyRows];
+    int verify_pos[xe2::kQ3MaxVerifyRows];
+    int next_toks[xe2::kQ3MaxVerifyRows];
+    float conf[xe2::kQ3MaxVerifyRows];
+    std::vector<int>   q_ids((size_t)xe2::kQ3MaxVerifyRows * top_k_df);
+    std::vector<float> q_probs((size_t)xe2::kQ3MaxVerifyRows * top_k_df);
 
     auto t_dec0 = std::chrono::steady_clock::now();
     while (!hit_eos && (int)gen.size() < max_tokens && pos < engine.max_seq_) {
         int remaining = max_tokens - (int)gen.size();
         int k_cap = std::min(k_max, std::min(dflash2.max_draft(), remaining - 1));
+        k_cap = std::min(k_cap, engine.max_decode_batch_ - 1);
         if (pos + 1 + k_cap >= engine.max_seq_) {
             k_cap = std::max(0, engine.max_seq_ - pos - 2);
         }
@@ -4875,9 +4877,10 @@ static void print_usage() {
         "                                             T=3 ~half tok/s & +16.5 KiB VRAM/tok; install: xe-serve addon install loop)\n"
         "           [--vision <file_or_dir> | --no-vision] [--image <path>] (Native Qwen4 Vision)\n"
         "           [--kernels <dir>] [--device 0] [--pp N|auto [--pp-split a[,b..]] [--devices csv|all]] [--max-seq 32768] [--kv-dtype bf16|bf16-shared|int8-shared]\n"
-        "           [--kv-quant bf16|int8|int4] (Qwen4 MoE full-attention KV cache; default bf16, auto int8 with --moe-cache-slots at\n"
-        "                                       --max-seq >= 32768; int8 ~1/2 and int4 ~1/3.4 of bf16 KV bytes/tok)\n"
-        "           [--dflash2 <drafter_dir> [--dflash2-lmhead <c_int4.safetensors>] [--draft-k 1..7]]\n"
+        "           [--kv-quant bf16|int8|int4] (full-attention KV cache, default bf16. Qwen4 MoE: all three, auto int8 with\n"
+        "                                       --moe-cache-slots at --max-seq >= 32768. Qwen3.5/3.8 hybrid: bf16|int8.\n"
+        "                                       int8 ~1/2 and int4 ~1/3.4 of bf16 KV bytes/tok)\n"
+        "           [--dflash2 <drafter_dir> [--dflash2-lmhead <c_int4.safetensors>] [--draft-k 1..15]] (also capped by the drafter's block_size - 1)\n"
         "           [--dflash [drafter_dir] [--dflash-k 1..15] [--dflash-vocab-map <ids.i32|auto>]] (alias --dflash-model; Qwen4 MoE up to 15, Qwen3.5/3.8 hybrid & dense Gemma-4 1..7)\n"
         "           [--dspark 1..7] [--suffix-draft 1..15] [--prefill-chunk N (Qwen4 MoE up to 8192; Qwen3.5 hybrid up to 4096, default auto)] [--int8-lm-head] [--bf16-hc] [--bf16-head] [--mtp-k 0..7] [--mtp-weights <file_or_dir>] [--no-mtp] [--vram-cap <GiB>] [--moe-cache-slots <N|auto|off>] [--moe-cache-policy global|per-layer|rrip] [--moe-host-gb <GiB|auto>] [--prefix-cache-mb N] [--no-prefix-cache] [--no-update-check]\n           [--reasoning-effort off|low|high|xhigh] [--thinking-token-budget <N>] [--no-think]\n"
         "           [--chat <text> [--system <text>] | --prompt <text> | --prompt-ids <csv> | --prompt-file <path>]\n"
@@ -5372,9 +5375,13 @@ static int run_main(int argc, char** original_argv) {
     if (kv_quant_str == "int8") kv_quant = xe2::Q4KvQuant::Int8;
     else if (kv_quant_str == "int4") kv_quant = xe2::Q4KvQuant::Int4;
     else if (kv_quant_str != "bf16") throw std::runtime_error("--kv-quant must be bf16, int8 or int4 (got " + kv_quant_str + ")");
-    if (kv_quant != xe2::Q4KvQuant::Bf16 && !qwen4_moe_type) {
-        throw std::runtime_error("--kv-quant " + kv_quant_str + " is currently supported on Qwen4 MoE model types only (got model_type=" + model_type + ")");
+    if (qwen3_hybrid_type && kv_quant == xe2::Q4KvQuant::Int4) {
+        throw std::runtime_error("--kv-quant int4 is not supported on Qwen3.5/3.8 hybrid models (use int8 or bf16)");
     }
+    if (kv_quant != xe2::Q4KvQuant::Bf16 && !qwen4_moe_type && !qwen3_hybrid_type) {
+        throw std::runtime_error("--kv-quant " + kv_quant_str + " is supported on Qwen4 MoE (int8, int4) and Qwen3.5/3.8 hybrid (int8) only (got model_type=" + model_type + ")");
+    }
+    const xe2::Q3KvQuant q3_kv_quant = (kv_quant == xe2::Q4KvQuant::Int8) ? xe2::Q3KvQuant::Int8 : xe2::Q3KvQuant::Bf16;
 
     if (model_type == "inkling2_loop" && suffix_k > 13) {
         std::fprintf(stderr, "Inkling-2-Mini supports --suffix-draft <= 13 (got %d)\n", suffix_k);
@@ -5530,8 +5537,9 @@ static int run_main(int argc, char** original_argv) {
             return 1;
         }
     }
-    if (model_type != "inkling2_loop" && !qwen4_moe_type && suffix_k > 7) {
-        std::fprintf(stderr, "Model supports --suffix-draft <= 7 (got %d)\n", suffix_k);
+    const int suffix_cap = (qwen3_hybrid_type || qwen4_moe_type) ? xe2::kQ3MaxVerifyRows - 1 : 7;
+    if (model_type != "inkling2_loop" && suffix_k > suffix_cap) {
+        std::fprintf(stderr, "Model supports --suffix-draft <= %d (got %d)\n", suffix_cap, suffix_k);
         return 1;
     }
     const int q4_ext_k = (qwen4_moe_type && !dflash_dir.empty())
@@ -5554,8 +5562,8 @@ static int run_main(int argc, char** original_argv) {
         std::fprintf(stderr, "Error: --dspark and --suffix-draft cannot be combined\n");
         return 1;
     }
-    if (draft_k < 1 || draft_k > 7) {
-        std::fprintf(stderr, "Error: --draft-k must be in 1..7 (got %d)\n", draft_k);
+    if (draft_k < 1 || draft_k > xe2::kQ3MaxVerifyRows - 1) {
+        std::fprintf(stderr, "Error: --draft-k must be in 1..%d (got %d)\n", xe2::kQ3MaxVerifyRows - 1, draft_k);
         return 1;
     }
     if (!dflash2_dir.empty()) {
@@ -5934,14 +5942,16 @@ static int run_main(int argc, char** original_argv) {
     auto run_qwen3 = [&](xe2::Qwen3HybridEngine& engine, const auto& http_cfg) -> int {
         const int chunk = engine.max_batch_;
         if (no_graph) engine.use_graph_replay_ = false;
-        if (verify_w4a8) engine.verify_w4a8_ = true;
-        if (dpas_m1) engine.use_dpas_m1_ = true;
+        if (verify_w4a8 || dpas_m1) engine.set_gemm_numerics(verify_w4a8, dpas_m1);
         if (mtp_k > 0 && !engine.cfg_.has_mtp) {
             throw std::runtime_error("Fail-closed: --mtp-k > 0 requires native MTP weights in --model or --mtp-weights <file_or_dir>");
         }
         if (!dflash2_dir.empty()) {
-            if (draft_k < 1 || draft_k > 7) throw std::runtime_error("--draft-k / --dflash-k must be in 1..7");
             xe2::Qwen3DFlash2Drafter dflash2(engine, kernel_dir, dflash2_dir, dflash2_lmhead_path, dflash_vocab_map);
+            if (set_draft_k && draft_k > dflash2.cfg_.block_size - 1) {
+                throw std::runtime_error("--draft-k " + std::to_string(draft_k) + " exceeds this drafter's block_size - 1 = " +
+                                         std::to_string(dflash2.cfg_.block_size - 1));
+            }
             if (serve_mode) {
                 auto hcfg = http_cfg();
                 hcfg.prefix_cache = prefix_cache_enabled;
@@ -6023,7 +6033,7 @@ static int run_main(int argc, char** original_argv) {
         if (qwen3_hybrid_type) {
             std::string q3_mtp_path = (mtp_weights_cli && mtp_weights_cli[0] != '\0') ? mtp_weights_cli : "";
             xe2::Qwen3HybridTPGroup group(dev_list, force_spirv, kernel_dir, model_dir, max_seq, prefill_chunk,
-                                          q3_mtp_path);
+                                          q3_kv_quant, q3_mtp_path);
             return run_qwen3(group.leader(), [&]() {
                 return make_http_cfg_for(group.leader_l0().device_name_ + " x" + std::to_string(tp_size) +
                                              " (TP=" + std::to_string(tp_size) + ")",
@@ -6326,7 +6336,7 @@ static int run_main(int argc, char** original_argv) {
             return 1;
         }
         std::string q3_mtp_path = (mtp_weights_cli && mtp_weights_cli[0] != '\0') ? mtp_weights_cli : "";
-        xe2::Qwen3HybridEngine engine(l0, kernel_dir, model_dir, max_seq, prefill_chunk, {}, 0, q3_mtp_path);
+        xe2::Qwen3HybridEngine engine(l0, kernel_dir, model_dir, max_seq, prefill_chunk, q3_kv_quant, {}, 0, q3_mtp_path);
         return run_qwen3(engine, make_http_cfg);
     }
 

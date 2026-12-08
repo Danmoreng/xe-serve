@@ -1,8 +1,10 @@
 #pragma once
 // Geometry of the Qwen3 hybrid engine that needs no GPU: what one tensor-parallel rank owns, which columns of a fused
-// projection and which inputs of an output projection it loads, how many activation bytes one prefill token costs, and
-// the prefill chunk that fits in VRAM. Tested by tests/test_qwen3_hybrid_layout_cpu.cpp.
+// projection and which inputs of an output projection it loads, how a verify batch is dispatched, the KV cache size, how
+// many activation bytes one prefill token costs, and the prefill chunk that fits in VRAM. Tested by
+// tests/test_qwen3_hybrid_layout_cpu.cpp and tests/test_qwen3_verify_cpu.cpp.
 #include <algorithm>
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -129,6 +131,73 @@ inline std::vector<Q3Range> q3_qkv_gate_cols(const Q3Dims& g, const Q3Dims& l, c
 inline std::vector<Q3Range> q3_gate_up_cols(const Q3Dims& g, const Q3Dims& l, const Q3Shard& s) {
     const int i0 = s.rank * l.I;
     return {{i0, l.I}, {g.I + i0, l.I}};
+}
+
+// ---- speculative verify --------------------------------------------------------------------------------------------
+
+// Largest batch the decode-class kernels take in one pass: the committed token plus 15 drafts.
+constexpr int kQ3MaxVerifyRows = 16;
+
+// How one [M, K] -> [M, N] projection is dispatched.
+enum class Q3Gemm {
+    SimtPerRow, // FP32 SIMT decode kernel: M == 1, or a K too wide for the INT32 DPAS accumulator
+    DpasA16,    // XMX, each activation row as two INT8 digit rows: one pass over the weights for the whole batch
+    DpasA8,     // XMX, INT8 activations: prefill, and the --verify-w4a8 arm
+};
+
+struct Q3LinearPlan {
+    Q3Gemm kind = Q3Gemm::SimtPerRow;
+    int tile_rows = 0; // DPAS tile height: 8, 16, 32, 64 or 128 (0 for SimtPerRow)
+    int rows = 0;      // activation rows the GEMM reads: 2*M for DpasA16, else M
+};
+
+// decode_batch is the widest M that counts as decode or verify (the 128-GRF split-K kernels, tiles up to 32 rows).
+inline Q3LinearPlan q3_plan_linear(int M, int bits, int K, int decode_batch, bool verify_a8, bool dpas_m1) {
+    // Worst-case accumulator magnitude per input: 128*128 for unpacked 4-bit weights, half that for 3-bit.
+    const bool dpas_safe = (int64_t)K * (bits == 3 ? 8192 : 16384) <= (int64_t)INT32_MAX;
+    if ((M == 1 && !dpas_m1) || !dpas_safe) return {Q3Gemm::SimtPerRow, 0, M};
+    const bool a16 = M <= decode_batch && !verify_a8;
+    const int rows = a16 ? 2 * M : M;
+    int tile = 8;
+    while (tile < rows && tile < 128) tile *= 2;
+    return {a16 ? Q3Gemm::DpasA16 : Q3Gemm::DpasA8, tile, rows};
+}
+
+// ---- full-attention KV cache ---------------------------------------------------------------------------------------
+
+enum class Q3KvQuant { Bf16, Int8 };
+
+// Device bytes of one (position, KV head) row of K (or of V): the row itself and its scale.
+struct Q3KvRowBytes {
+    size_t data = 0;
+    size_t scale = 0;
+};
+inline Q3KvRowBytes q3_kv_row_bytes(Q3KvQuant quant, int head_dim) {
+    if (quant == Q3KvQuant::Int8) return {(size_t)head_dim, sizeof(float)};
+    return {(size_t)head_dim * 2, 0};
+}
+
+// The XMX prefill attention reads the key cache in tiles of positions, so the length is rounded up.
+inline size_t q3_kv_rows(int max_seq) { return ((size_t)max_seq + 63) & ~(size_t)63; }
+
+// K, V and their scales for one full-attention layer.
+inline size_t q3_kv_layer_bytes(Q3KvQuant quant, const Q3Dims& l, int max_seq) {
+    const Q3KvRowBytes row = q3_kv_row_bytes(quant, l.D);
+    return 2 * q3_kv_rows(max_seq) * (size_t)l.Hkv * (row.data + row.scale);
+}
+
+// Split-KV attention records one graph per position bucket. The attention kernel takes each row's split count from its
+// own position and clamps it to the graph's count, so a bucket must offer at least that many for every position in it:
+// otherwise a verify row and the same token decoded serially would sum in a different order. The BF16 kernel
+// (attn_gqa_bf16_d256) and the INT8 one (qwen4_attn_gqa_i8_d256) have different tables.
+constexpr int kQ3SplitBuckets = 6;
+inline int q3_split_bucket(int pos) {
+    return (pos < 128) ? 0 : ((pos < 2048) ? 1 : ((pos < 8192) ? 2 : ((pos < 32768) ? 3 : ((pos < 65536) ? 4 : 5))));
+}
+inline int q3_bucket_splits(Q3KvQuant quant, int bucket) {
+    constexpr int bf16[kQ3SplitBuckets] = {1, 8, 16, 32, 64, 128};
+    constexpr int int8[kQ3SplitBuckets] = {4, 16, 16, 32, 64, 128};
+    return quant == Q3KvQuant::Int8 ? int8[bucket] : bf16[bucket];
 }
 
 // ---- prefill chunk -------------------------------------------------------------------------------------------------

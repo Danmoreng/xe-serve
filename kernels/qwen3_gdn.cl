@@ -405,6 +405,49 @@ kernel void qwen3_gdn_conv_silu_bf16(
     }
 }
 
+// 3b. Verify variant of the conv above: one work-group row per token, so M = 2..16 run in parallel instead of as a
+//     loop inside each channel. History of the rows before pos0 comes from the committed ring, history inside the batch
+//     from raw_in. It never writes the ring (the commit does), which is why any M is race free. Same FMA order as
+//     qwen3_gdn_conv_silu_bf16, so the output is bit-identical. Saves the raw rows (and a fused a/b slice) for commit.
+//     Grid: (ceil(C / 256), M, 1), Local: (256, 1, 1)
+kernel void qwen3_gdn_conv_silu_verify_bf16(
+    global const ushort* restrict raw_in,    // [M, in_stride]
+    global const ushort* restrict conv_w,    // [C, 4] BF16 (oldest..newest)
+    global const ushort* restrict conv_ring, // [16, C] BF16
+    global ushort*       restrict qkv_conv,  // [M, C] BF16
+    global ushort*       restrict raw_save,  // [M, C] BF16
+    global ushort*       restrict ab_save,   // [M, ab_dim] BF16 (untouched when ab_dim == 0)
+    global const int*    restrict positions, // [M] (contiguous from pos0)
+    const int C,
+    const int in_stride,
+    const int ab_offset,
+    const int ab_dim
+) {
+    int c = (int)get_global_id(0);
+    if (c >= C) return;
+    int m = (int)get_group_id(1);
+    int pos = positions[0] + m;
+
+    ushort cur_b = raw_in[(long)m * in_stride + c];
+    raw_save[(long)m * C + c] = cur_b;
+    if (c < ab_dim) {
+        ab_save[(long)m * ab_dim + c] = raw_in[(long)m * in_stride + ab_offset + c];
+    }
+
+    float p3 = (m >= 3) ? bf16_to_f32(raw_in[(long)(m - 3) * in_stride + c])
+                        : ((pos >= 3) ? bf16_to_f32(conv_ring[(long)((pos - 3) & 15) * C + c]) : 0.0f);
+    float p2 = (m >= 2) ? bf16_to_f32(raw_in[(long)(m - 2) * in_stride + c])
+                        : ((pos >= 2) ? bf16_to_f32(conv_ring[(long)((pos - 2) & 15) * C + c]) : 0.0f);
+    float p1 = (m >= 1) ? bf16_to_f32(raw_in[(long)(m - 1) * in_stride + c])
+                        : ((pos >= 1) ? bf16_to_f32(conv_ring[(long)((pos - 1) & 15) * C + c]) : 0.0f);
+
+    float acc = bf16_to_f32(conv_w[(long)c * 4 + 0]) * p3;
+    acc = fma(bf16_to_f32(conv_w[(long)c * 4 + 1]), p2, acc);
+    acc = fma(bf16_to_f32(conv_w[(long)c * 4 + 2]), p1, acc);
+    acc = fma(bf16_to_f32(conv_w[(long)c * 4 + 3]), bf16_to_f32(cur_b), acc);
+    qkv_conv[(long)m * C + c] = f32_to_bf16(acc / (1.0f + exp(-acc)));
+}
+
 // 4. Gated DeltaNet FP32 Recurrence (Dk=128, Dv=128) — 0-SLM, 0-spill, exact M-invariant!
 //    Grid: (Hv, Dv / 8, 1), Local: (128, 1, 1) [8 subgroups x 16 lanes]
 //    Each subgroup owns 1 row v of S[hv, v, 0..127] (float8 per lane = 128 FP32 dims).

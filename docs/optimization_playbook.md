@@ -138,7 +138,7 @@ The CLI prints `[dflash-adaptive-k]` with one `m<M>=<ms>(<samples>)` entry per v
 
 ## Profile, then explain the number
 
-`XE_SERVE_TS_PROFILE=1` prints GPU time per kernel for target forwards (rank 0 under tensor parallelism), drafter propose, drafter ingest, and commit.
+`XE_SERVE_TS_PROFILE=1` prints GPU time per kernel for target forwards, drafter propose, drafter ingest, and commit. Under tensor parallelism the Qwen4 engine profiles rank 0; the Qwen3 hybrid engine prints one table per rank.
 
 `XE_SERVE_HOST_PROFILE=1` prints where the engine thread spends host time (`gather`, `record`, `submit`, `sync`, `topk_merge`, `accept`, `commit`, `idle`, `other`). Phases do not overlap, so they add up to `wall`. It leaves graph replay and deferral on. `record` above zero in a steady decode window means a step is not hitting a recorded list.
 

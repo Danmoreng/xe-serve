@@ -11,6 +11,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 > The dense Qwen3 hybrid and dense Qwen4 entries below pass the static gates and CPU tests only. GPU runs, speed
 > numbers and the 0-spill build of the changed XeBit3 kernels are still pending. The host-pipeline entries and Qwen4
 > prefill compute kernel entries (`bucket`, `tile256`, QSA indexer, WY recurrence) have not yet run on a GPU.
+>
+> The Qwen3 hybrid engine now needs `qwen3_gdn` rebuilt from source (`./kernels/build_all.sh`): older kernel packs lack
+> `qwen3_gdn_conv_silu_verify_bf16`.
 
 ### Fixed
 - **Multi-GPU shared L0 context teardown:** `Qwen4TPGroup`, `Qwen3HybridTPGroup`, and `Qwen4PPGroup` now unwind constructor failures and destroy `l0s_` in reverse rank order after clearing `ranks_`, avoiding shared-context use-after-free on partial init.
@@ -30,9 +33,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   those same rows locally (`XE_Q3_TP_BCS=0` uses in-order RS/AG for comparison).
 - **Qwen3 hybrid (`Qwen3.8-27B`) prefill:** `--prefill-chunk` now goes up to `4096` (was `128`). The default is
   sized from free VRAM (`128`..`2048`). Long prompts use the chunked (WY) GDN path (`XE_WY_SUB`, default `512`;
-  `XE_NO_WY_GDN=1` turns it off), and chunks over `8` tokens use the 256-GRF XMX attention kernel. Prefill logits are
-  not guaranteed to be bit-identical to the previous release (different summation order). The decode and verify
-  kernels are unchanged.
+  `XE_NO_WY_GDN=1` turns it off), and chunks over `16` tokens use the 256-GRF XMX attention kernel (shorter ones take the
+  decode path). Prefill logits are
+  not guaranteed to be bit-identical to the previous release (different summation order).
+- **Qwen3 hybrid speculative verify takes up to `16` tokens** (was `8`): `--suffix-draft 1..15`, `--draft-k 1..15`
+  (DFlash-2 is also capped by the drafter's `block_size - 1`). A batch of `2..16` tokens reads each projection's weights
+  once on the 16-bit-activation XMX kernels; `9..16` would otherwise have used the 8-bit prefill kernels. GDN verify
+  runs the batch rows in parallel in the conv and uses `qwen4_gdn_step_m8_f32` for the recurrence, which also serves
+  the commit. Output is bit-identical to the previous kernels
+  (`tests/test_qwen3_verify_kernels_ocl.py`, run on the Intel CPU OpenCL runtime; GPU run pending).
+- **Qwen3 hybrid command-list replay** now also covers a one-token verify, `--dpas-m1` and DFlash-2 decode steps.
 - **XeBit3 `M=128` prefill kernels** (`xebit3_dpas_m128_n16`, `_wg8`): wider activation reads, next-block prefetch and
   2D block writes. Same integer arithmetic and kernel signature. Qwen4 XeBit3 checkpoints use these kernels too.
 - **Qwen3 DFlash-2:** only the last `2048` rows of a prompt chunk are fed to the drafter ring, so chunks longer than
@@ -71,7 +81,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   require new kernels. See [build, A/B switches and validation limits](docs/DFLASH2-XMX.md).
 - **`tests/bench_next_release_matrix.py`:** one-command B70 next-release benchmark + greedy parity harness (`--suite all|qwen4|qwen38|flash`, serial GPU jobs, Markdown table + `--json-out`).
 - **`--tp 2` for the Qwen3 hybrid engine**, over direct P2P or host memory (`XE_TP_NO_P2P=1`).
-- **`XE_SERVE_TS_PROFILE=1`** per-kernel timestamps for the Qwen3 hybrid engine.
+- **`XE_SERVE_TS_PROFILE=1`** per-kernel timestamps for the Qwen3 hybrid engine: forward and GDN commit, one table per
+  GPU under `--tp 2`. A rank's all-reduce time includes waiting for its peer.
+- **`--kv-quant int8` for the Qwen3 hybrid engine** (single GPU and `--tp 2`), using the Qwen4 INT8 KV kernels: `260`
+  bytes per KV head and position for K, and for V, against `512` in BF16. `int4` is rejected on this engine. Output
+  differs from BF16 KV.
 - **Dense-MLP Qwen4 checkpoints** (`num_experts` absent or `0`, `model_type` `qwen4` / `qwen4_text`) load and run on
   the Qwen4 engine. Limits that stay: `hidden_size` up to `4096`, and `--tp` only with `hidden_size` `2048`.
 - **Pipelined W8A16 dense decode (opt-in `XE_I8_DEC_PF=1`, `qwen4_i8_row_decode_pf`):** all 4 dense W8A16 decode projections per layer support prefetch-pipelined decode (`KS = 1|2|4|8`, `XE_I8_DEC_PFD=0..16`). Kept opt-in after live B70 A/B showed higher GRF pressure vs `nosplit`+`row_decode`.

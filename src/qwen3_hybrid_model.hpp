@@ -2,6 +2,7 @@
 #include "l0_runtime.hpp"
 #include "qwen3_hybrid_layout.hpp"
 #include "safetensors.hpp"
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -71,16 +72,18 @@ struct Q3LayerWeights {
     void* gdn_norm_w = nullptr;  // BF16 [Dv] (plain w, NOT 1+w!)
     void* S_state = nullptr;     // FP32 [Hv, 128, 128]
     void* conv_ring = nullptr;   // BF16 [16, C_qkv]
-    void* raw_qkv_save = nullptr;// BF16 [8, C_qkv] (for speculative verify->commit)
-    void* ab_save = nullptr;     // BF16 [8, 2*Hv]
+    void* raw_qkv_save = nullptr;// BF16 [max_decode_batch_, C_qkv] (for speculative verify->commit)
+    void* ab_save = nullptr;     // BF16 [max_decode_batch_, 2*Hv]
 
     // Full attention weights & KV cache
     Q3PackedLinear qkv_gate_proj;// [H -> Hq*2*D + 2*Hkv*D]
     Q3PackedLinear attn_o_proj;  // [Hq*D -> H]
     void* q_norm = nullptr;      // (1+w) BF16 [D]
     void* k_norm = nullptr;      // (1+w) BF16 [D]
-    void* k_cache = nullptr;     // BF16 [max_seq, Hkv, D]
-    void* v_cache = nullptr;     // BF16 [max_seq, Hkv, D]
+    void* k_cache = nullptr;     // [max_seq, Hkv, D], BF16 or INT8 (kv_quant_)
+    void* v_cache = nullptr;
+    void* k_scale = nullptr;     // FP32 [max_seq, Hkv], INT8 only
+    void* v_scale = nullptr;
 
     // Dense SwiGLU MLP
     Q3PackedLinear mlp_gate_up;
@@ -94,7 +97,8 @@ public:
     Qwen3HybridConfig cfg_;
     int max_seq_ = 32768;
     int max_batch_ = 128;        // largest forward_batch(): the prefill chunk
-    int max_decode_batch_ = 8;
+    int max_decode_batch_ = kQ3MaxVerifyRows; // widest verify batch (min(16, max_batch_))
+    Q3KvQuant kv_quant_ = Q3KvQuant::Bf16;
     int max_splits_ = 128;
     bool use_graph_replay_ = true;
     bool imm_dirty_ = false;
@@ -126,6 +130,8 @@ public:
     ze_kernel_handle_t k_res_add_ = nullptr;
     ze_kernel_handle_t k_gdn_conv_ = nullptr;
     ze_kernel_handle_t k_gdn_step_ = nullptr;
+    ze_kernel_handle_t k_gdn_conv_verify_ = nullptr; // M rows in parallel, never writes the ring
+    ze_kernel_handle_t k_gdn_step_m8_ = nullptr;     // M >= 2 recurrence (shared with Qwen4)
     ze_kernel_handle_t k_gdn_norm_gate_ = nullptr;
     ze_kernel_handle_t k_gdn_norm_gate_fwht_ = nullptr;
     ze_kernel_handle_t k_qkv_gate_rope_ = nullptr;
@@ -133,6 +139,9 @@ public:
     ze_kernel_handle_t k_attn_gate_mul_fwht_ = nullptr;
     ze_kernel_handle_t k_attn_dec_ = nullptr;
     ze_kernel_handle_t k_attn_pre_ = nullptr;
+    ze_kernel_handle_t k_qkv_gate_rope_i8_ = nullptr; // --kv-quant int8 (shared with Qwen4)
+    ze_kernel_handle_t k_attn_dec_i8_ = nullptr;
+    ze_kernel_handle_t k_attn_pre_i8_ = nullptr;
     ze_kernel_handle_t k_gdn_conv_pre_ = nullptr;
     ze_kernel_handle_t k_gdn_conv_ring_ = nullptr;
     ze_kernel_handle_t k_gdn_prep_qkab_ = nullptr;
@@ -166,7 +175,7 @@ public:
     ze_kernel_handle_t k_fwht64_actq16_ = nullptr;
     ze_kernel_handle_t k_dpas_m8_sk4_128_ = nullptr;
     ze_kernel_handle_t k_dpas_m16_sk4_128_ = nullptr;
-    ze_kernel_handle_t k_dpas_m16_sk4_ = nullptr;
+    ze_kernel_handle_t k_dpas_m32_sk4_128_ = nullptr;
     ze_kernel_handle_t k_dpas_m32_sk4_ = nullptr;
     ze_kernel_handle_t k_dpas_m64_ = nullptr;
     ze_kernel_handle_t k_dpas_m128_wg8_ = nullptr;
@@ -176,6 +185,7 @@ public:
     ze_kernel_handle_t k_x3_dec64_m1_ = nullptr;
     ze_kernel_handle_t k_x3_dpas_m8_128_ = nullptr;
     ze_kernel_handle_t k_x3_dpas_m16_128_ = nullptr;
+    ze_kernel_handle_t k_x3_dpas_m32_128_ = nullptr;
     ze_kernel_handle_t k_x3_dpas_m32_ = nullptr;
     ze_kernel_handle_t k_x3_dpas_m64_ = nullptr;
     ze_kernel_handle_t k_x3_dpas_m128_wg8_ = nullptr;
@@ -261,10 +271,12 @@ public:
     int* h_out_tok_ = nullptr;
     int host_ring_idx_ = 0;
 
-    ze_command_list_handle_t graph_step_[2][9][6]{}; // commit/verify x rows x split bucket
-    ze_command_list_handle_t graph_commit_[9]{};    // lazy-recorded commit graphs for n_commit=1..8
-    ze_command_list_handle_t graph_mtp0_[9][6]{};   // lazy-recorded MTP chain graphs (is_k0=false, M=1..8 x 6 split buckets)
-    ze_command_list_handle_t graph_mtp1_[6]{};      // lazy-recorded MTP K=1 graphs (is_k0=true, M=1 x 6 split buckets)
+    // Recorded command lists, filled on first use: commit/verify x rows (1..16) x split bucket, commit per n, and MTP.
+    using Q3Graphs = std::array<ze_command_list_handle_t, kQ3SplitBuckets>;
+    std::array<std::array<Q3Graphs, kQ3MaxVerifyRows + 1>, 2> graph_step_{};
+    std::array<ze_command_list_handle_t, kQ3MaxVerifyRows + 1> graph_commit_{};
+    ze_command_list_handle_t graph_mtp0_[9][kQ3SplitBuckets]{}; // lazy-recorded MTP chain graphs (is_k0=false, M=1..8)
+    ze_command_list_handle_t graph_mtp1_[kQ3SplitBuckets]{};    // lazy-recorded MTP K=1 graphs (is_k0=true, M=1)
     bool verify_w4a8_ = false;                      // opt-in W4A8 verify arm (default: W4A16 16-bit digit-split DPAS)
     bool use_dpas_m1_ = false;                      // match verify DPAS numerics at M=1 for exact ndiff=0 parity
     std::vector<int> aux_tap_layers_;               // 0-based post-layer residual tap IDs (e.g. {5,19,33,47,61})
@@ -320,11 +332,14 @@ public:
     // smallest card of the group).
     Qwen3HybridEngine(L0Runtime& l0, const std::string& kernel_dir,
                       const std::string& model_dir, int max_seq = 32768, int prefill_chunk = 0,
-                      Q3Shard shard = {}, uint64_t auto_vram_bytes = 0,
+                      Q3KvQuant kv_quant = Q3KvQuant::Bf16, Q3Shard shard = {}, uint64_t auto_vram_bytes = 0,
                       const std::string& mtp_weights_path = "");
     ~Qwen3HybridEngine();
 
     void reset_state();
+
+    // Activation precision of the projections. Drops the recorded graphs that baked in the old choice.
+    void set_gemm_numerics(bool verify_w4a8, bool dpas_m1);
 
     void forward_batch(const int* tok_ids, const int* positions, int M,
                        int* out_next_tokens, bool compute_lm_head = true,
@@ -375,6 +390,8 @@ private:
     void enqueue_gdn_chunked(const Q3LayerWeights& lw, int M, void* ab_ptr, int ab_stride, int qkvz_stride,
                              bool fuse_out_actq);
     void enqueue_commit(int n_commit);
+    void enqueue_gdn_step(const Q3LayerWeights& lw, void* ab_ptr, int ab_stride, int M, int commit_state, int write_out);
+    std::string ts_tag(const std::string& step) const; // XE_SERVE_TS_PROFILE: prefixes the rank under --tp
     void enqueue_allreduce(void* buf, int M);
     void enqueue_reduce_scatter(void* buf, int M);
     void enqueue_gather(int M);
@@ -397,6 +414,7 @@ class Qwen3HybridTPGroup {
 public:
     Qwen3HybridTPGroup(const std::vector<int>& device_indices, bool force_spirv, const std::string& kernel_dir,
                        const std::string& model_dir, int max_seq, int prefill_chunk,
+                       Q3KvQuant kv_quant = Q3KvQuant::Bf16,
                        const std::string& mtp_weights_path = "");
     ~Qwen3HybridTPGroup();
 

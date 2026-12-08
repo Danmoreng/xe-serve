@@ -405,9 +405,9 @@ Q3PackedLinear upload_q3_i8_vnni(L0Runtime& l0, const uint16_t* rows, int N, int
 
 Qwen3HybridEngine::Qwen3HybridEngine(L0Runtime& l0, const std::string& kernel_dir,
                                      const std::string& model_dir, int max_seq, int prefill_chunk,
-                                     Q3Shard shard, uint64_t auto_vram_bytes,
+                                     Q3KvQuant kv_quant, Q3Shard shard, uint64_t auto_vram_bytes,
                                      const std::string& mtp_weights_path)
-    : l0_(l0), max_seq_(max_seq), shard_(shard), model_dir_(model_dir), mtp_weights_path_(mtp_weights_path) {
+    : l0_(l0), max_seq_(max_seq), kv_quant_(kv_quant), shard_(shard), model_dir_(model_dir), mtp_weights_path_(mtp_weights_path) {
     auto t0 = std::chrono::steady_clock::now();
     load_kernels(kernel_dir);
     load_config_and_weights(model_dir);
@@ -420,12 +420,13 @@ Qwen3HybridEngine::Qwen3HybridEngine(L0Runtime& l0, const std::string& kernel_di
     int n_gdn = 0, n_full = 0;
     for (bool b : cfg_.is_linear) { if (b) ++n_gdn; else ++n_full; }
     std::printf("[qwen3_hybrid] Loaded [%s] %d layers (%d GDN + %d FullAttn, H=%d, I=%d, V=%d [%d..%d %s], max_seq=%d, "
-                "prefill_chunk=%d, gdn_sub=%d, mtp=%d, rank %d/%d) in %.1f ms | GPU alloc: %.2f GiB\n",
+                "kv=%s, prefill_chunk=%d, verify<=%d, gdn_sub=%d, mtp=%d, rank %d/%d) in %.1f ms | GPU alloc: %.2f GiB\n",
                 xebit_tier_.c_str(),
                 cfg_.num_layers, n_gdn, n_full, cfg_.hidden_size, cfg_.intermediate_size,
                 cfg_.vocab_size, vocab_.begin, vocab_.begin + vocab_.count,
                 (lm_scales_ != nullptr) ? "INT8-W8A16" : "BF16",
-                max_seq_, max_batch_, wy_sub_, cfg_.has_mtp ? 1 : 0, shard_.rank, shard_.size, ms,
+                max_seq_, kv_quant_ == Q3KvQuant::Int8 ? "int8" : "bf16",
+                max_batch_, max_decode_batch_, wy_sub_, cfg_.has_mtp ? 1 : 0, shard_.rank, shard_.size, ms,
                 l0_.alloc_device_bytes_ / 1073741824.0);
 }
 
@@ -476,6 +477,12 @@ void Qwen3HybridEngine::load_kernels(const std::string& kernel_dir) {
     k_gdn_conv_pre_    = l0_.get_kernel(mod_q4_128_, "qwen4_gdn_conv_silu_prefill_bf16");
     k_gdn_conv_ring_   = l0_.get_kernel(mod_q4_128_, "qwen4_gdn_conv_commit_ring_bf16");
     k_gdn_prep_qkab_   = l0_.get_kernel(mod_q4_128_, "qwen4_gdn_prep_qkab_f32");
+    k_gdn_step_m8_     = l0_.get_kernel(mod_q4_128_, "qwen4_gdn_step_m8_f32");
+    if (kv_quant_ == Q3KvQuant::Int8) {
+        k_qkv_gate_rope_i8_ = l0_.get_kernel(mod_q4_128_, "qwen4_qkv_gate_norm_rope_store_i8");
+        k_attn_dec_i8_      = l0_.get_kernel(mod_q4_128_, "qwen4_attn_gqa_i8_d256");
+        k_attn_pre_i8_      = l0_.get_kernel(mod_q4_, "qwen4_qsa_xmx_prefill_v2_i8");
+    }
     if (shard_.size > 1) {
         k_top64_s1_ = l0_.get_kernel(mod_q4_128_, "qwen4_topk64_s1");
         k_top64_s2_ = l0_.get_kernel(mod_q4_128_, "qwen4_topk64_s2");
@@ -500,6 +507,7 @@ void Qwen3HybridEngine::load_kernels(const std::string& kernel_dir) {
     k_rmsnorm_1pw_fwht_     = l0_.get_kernel(mod_gdn_, "qwen3_rmsnorm_1pw_fwht128_actq");
     k_add_rmsnorm_1pw_fwht_ = l0_.get_kernel(mod_gdn_, "qwen3_add_rmsnorm_1pw_fwht128_actq");
     k_gdn_conv_             = l0_.get_kernel(mod_gdn_, "qwen3_gdn_conv_silu_bf16");
+    k_gdn_conv_verify_      = l0_.get_kernel(mod_gdn_, "qwen3_gdn_conv_silu_verify_bf16");
     k_gdn_step_             = l0_.get_kernel(mod_gdn_, "qwen3_gdn_step_f32");
     k_gdn_norm_gate_        = l0_.get_kernel(mod_gdn_, "qwen3_gdn_norm_gate_bf16");
     k_gdn_norm_gate_fwht_   = l0_.get_kernel(mod_gdn_, "qwen3_gdn_norm_gate_fwht128_actq");
@@ -507,7 +515,6 @@ void Qwen3HybridEngine::load_kernels(const std::string& kernel_dir) {
     k_attn_gate_mul_        = l0_.get_kernel(mod_gdn_, "qwen3_attn_gate_mul_bf16");
     k_attn_gate_mul_fwht_   = l0_.get_kernel(mod_gdn_, "qwen3_attn_gate_mul_fwht128_actq");
     k_silu_mul_fwht_        = l0_.get_kernel(mod_gdn_, "qwen3_silu_mul_fwht128_actq");
-    // (k_argmax_s2_val_ not needed: sharded TP uses k_top64_s1_/k_top64_s2_)
 
     for (int m = 1; m <= 8; ++m) {
         k_dec128_[m] = l0_.get_kernel(mod_dec_, "hf_decode_fused_m" + std::to_string(m));
@@ -519,7 +526,7 @@ void Qwen3HybridEngine::load_kernels(const std::string& kernel_dir) {
     k_fwht64_actq16_  = l0_.get_kernel(mod_dec_, "fused_fwht64_actq16");
     k_dpas_m8_sk4_128_  = l0_.get_kernel(mod_dec_, "hf_dpas_m8_sk4");
     k_dpas_m16_sk4_128_ = l0_.get_kernel(mod_dec_, "hf_dpas_m16_sk4");
-    k_dpas_m16_sk4_   = l0_.get_kernel(mod_xmx_, "hf_dpas_m16_sk4");
+    k_dpas_m32_sk4_128_ = l0_.get_kernel(mod_dec_, "hf_dpas_m32_sk4");
     k_dpas_m32_sk4_ = l0_.get_kernel(mod_xmx_, "hf_dpas_m32_sk4");
     k_dpas_m64_     = l0_.get_kernel(mod_xmx_, "hf_dpas_m64_n16_wg16");
     k_dpas_m128_wg8_ = l0_.get_kernel(mod_xmx_, "hf_dpas_m128_n16_wg8");
@@ -531,6 +538,7 @@ void Qwen3HybridEngine::load_kernels(const std::string& kernel_dir) {
     k_x3_dec64_m1_     = l0_.get_kernel(mod_x3_dec_, "xebit3_decode_fused_had64_m1");
     k_x3_dpas_m8_128_  = l0_.get_kernel(mod_x3_dec_, "xebit3_dpas_m8_sk4");
     k_x3_dpas_m16_128_ = l0_.get_kernel(mod_x3_dec_, "xebit3_dpas_m16_sk4");
+    k_x3_dpas_m32_128_ = l0_.get_kernel(mod_x3_dec_, "xebit3_dpas_m32_sk4");
     k_x3_dpas_m32_     = l0_.get_kernel(mod_x3_xmx_, "xebit3_dpas_m32_sk4");
     k_x3_dpas_m64_     = l0_.get_kernel(mod_x3_xmx_, "xebit3_dpas_m64_n16_wg16");
     k_x3_dpas_m128_wg8_= l0_.get_kernel(mod_x3_xmx_, "xebit3_dpas_m128_n16_wg8");
@@ -723,7 +731,7 @@ void Qwen3HybridEngine::load_config_and_weights(const std::string& model_dir) {
         else if (!cfg_.tie_word_embeddings) emb_b += (size_t)vocab_.count * H * 2;
         size_t est_w = (size_t)n_gdn * gdn_l + (size_t)n_full * full_l + emb_b;
         size_t est_gdn = (size_t)n_gdn * ((size_t)local_.Hv * 128 * 128 * 4 + 16ULL * c_qkv_ * 2);
-        size_t est_kv = (size_t)n_full * 2ULL * (size_t)max_seq_ * local_.Hkv * local_.D * 2ULL;
+        size_t est_kv = (size_t)n_full * q3_kv_layer_bytes(kv_quant_, local_, max_seq_);
         l0_.check_vram_budget(est_w + est_gdn + est_kv + (384ULL << 20), "Qwen3Hybrid-XeBit4 (weights + GDN + KV + scratch)");
     }
 
@@ -1035,22 +1043,22 @@ void Qwen3HybridEngine::alloc_scratch_and_kv(int prefill_chunk, uint64_t auto_vr
     const Q3Dims& d = local_;
     const bool rank0_mtp = (cfg_.has_mtp && shard_.rank == 0);
     const Q3Dims& sd = rank0_mtp ? global_ : local_;
-    // The XMX prefill attention reads the key cache in tiles of 16 positions, so round the length up.
-    const size_t kv_rows = ((size_t)max_seq_ + 63) & ~(size_t)63;
-    size_t kv_per_full = kv_rows * d.Hkv * d.D * sizeof(uint16_t);
-    size_t kv_per_mtp  = kv_rows * global_.Hkv * global_.D * sizeof(uint16_t);
+    const Q3KvRowBytes kv_row = q3_kv_row_bytes(kv_quant_, d.D);
+    const size_t kv_data = q3_kv_rows(max_seq_) * d.Hkv * kv_row.data;
+    const size_t kv_scale = q3_kv_rows(max_seq_) * d.Hkv * kv_row.scale;
+    const size_t kv_per_mtp = q3_kv_rows(max_seq_) * global_.Hkv * global_.D * sizeof(uint16_t);
     size_t s_per_gdn   = (size_t)d.Hv * 128 * 128 * sizeof(float);
     size_t ring_per_gdn = 16ULL * c_qkv_ * sizeof(uint16_t);
-    size_t save_per_gdn = (size_t)max_decode_batch_ * (c_qkv_ + 2 * d.Hv) * sizeof(uint16_t);
+    size_t save_per_gdn = (size_t)kQ3MaxVerifyRows * (c_qkv_ + 2 * d.Hv) * sizeof(uint16_t);
 
     size_t state_bytes = 0;
     for (const auto& lw : layers_) {
         if (lw.is_linear) state_bytes += s_per_gdn + ring_per_gdn + save_per_gdn;
-        else state_bytes += 2ULL * kv_per_full;
+        else state_bytes += q3_kv_layer_bytes(kv_quant_, d, max_seq_);
     }
     if (rank0_mtp) state_bytes += 2ULL * kv_per_mtp;
     // Logits, chunked-GDN sub-range buffers and small fixed scratch.
-    size_t fixed_bytes = (size_t)max_decode_batch_ * vocab_.count * sizeof(float) + (256ULL << 20);
+    size_t fixed_bytes = (size_t)kQ3MaxVerifyRows * vocab_.count * sizeof(float) + (256ULL << 20);
 
     const Q3ScratchPerRow per_local = q3_scratch_per_row(d);
     const Q3ScratchPerRow per_sd    = q3_scratch_per_row(sd);
@@ -1075,6 +1083,7 @@ void Qwen3HybridEngine::alloc_scratch_and_kv(int prefill_chunk, uint64_t auto_vr
         free_bytes = vram > used ? vram - used : 1;
     }
     max_batch_ = q3_pick_prefill_chunk(prefill_chunk, per.total() + mtp_per_row, free_bytes);
+    max_decode_batch_ = std::min(kQ3MaxVerifyRows, max_batch_);
     const char* sub_env = std::getenv("XE_WY_SUB");
     wy_sub_ = std::getenv("XE_NO_WY_GDN") ? 0 : q3_wy_sub_rows(max_batch_, sub_env ? std::atoi(sub_env) : 0);
 
@@ -1088,8 +1097,12 @@ void Qwen3HybridEngine::alloc_scratch_and_kv(int prefill_chunk, uint64_t auto_vr
             lw.raw_qkv_save = l0_.alloc_device((size_t)max_decode_batch_ * c_qkv_ * 2, 64);
             lw.ab_save      = l0_.alloc_device((size_t)max_decode_batch_ * 2 * d.Hv * 2, 64);
         } else {
-            lw.k_cache = l0_.alloc_device(kv_per_full, 64);
-            lw.v_cache = l0_.alloc_device(kv_per_full, 64);
+            lw.k_cache = l0_.alloc_device(kv_data, 64);
+            lw.v_cache = l0_.alloc_device(kv_data, 64);
+            if (kv_scale != 0) {
+                lw.k_scale = l0_.alloc_device(kv_scale, 64);
+                lw.v_scale = l0_.alloc_device(kv_scale, 64);
+            }
         }
     }
     if (rank0_mtp) {
@@ -1099,7 +1112,7 @@ void Qwen3HybridEngine::alloc_scratch_and_kv(int prefill_chunk, uint64_t auto_vr
 
     const size_t M = (size_t)max_batch_;
     const size_t gdn_rows = (size_t)(wy_sub_ > 0 ? wy_sub_ : max_batch_);
-    const size_t xi8_rows = std::max<size_t>(M, 16); // the M <= 8 digit split quantizes 2*M rows
+    const size_t xi8_rows = std::max<size_t>(M, 2 * (size_t)max_decode_batch_); // the digit split quantizes 2*M rows
 
     d_dummy_     = l0_.alloc_device(64, 64);
     d_tok_ids_   = l0_.alloc_device(M * sizeof(int), 64);
@@ -1168,9 +1181,9 @@ void Qwen3HybridEngine::alloc_scratch_and_kv(int prefill_chunk, uint64_t auto_vr
     h_tok_ids_   = static_cast<int*>(l0_.alloc_host(M * 256 * sizeof(int), 64));
     h_positions_ = static_cast<int*>(l0_.alloc_host(M * 256 * sizeof(int), 64));
     h_out_tok_   = static_cast<int*>(l0_.alloc_host(M * sizeof(int), 64));
-    h_graph_tok_ = static_cast<int*>(l0_.alloc_host(64, 64));
-    h_graph_pos_ = static_cast<int*>(l0_.alloc_host(64, 64));
-    h_graph_out_ = static_cast<int*>(l0_.alloc_host(64, 64));
+    h_graph_tok_ = static_cast<int*>(l0_.alloc_host(kQ3MaxVerifyRows * sizeof(int), 64));
+    h_graph_pos_ = static_cast<int*>(l0_.alloc_host(kQ3MaxVerifyRows * sizeof(int), 64));
+    h_graph_out_ = static_cast<int*>(l0_.alloc_host(kQ3MaxVerifyRows * sizeof(int), 64));
 
     if (shard_.size > 1) {
         h_top64_val_ = static_cast<float*>(l0_.alloc_host((size_t)max_decode_batch_ * 64 * sizeof(float), 64));
@@ -1261,7 +1274,7 @@ void Qwen3HybridEngine::launch_dense_linear_prequant(const Q3PackedLinear& lin, 
     ze_kernel_handle_t k_dpas;
     int sg_m, wg_n;
     bool small_sk4 = (M <= 32);
-    if (M <= 16)            { k_dpas = k_dpas_m16_sk4_;  sg_m = 16;  wg_n = 2;  }
+    if (M <= 16)            { k_dpas = k_dpas_m16_sk4_128_; sg_m = 16;  wg_n = 2;  }
     else if (M <= 32)       { k_dpas = k_dpas_m32_sk4_;  sg_m = 32;  wg_n = 2;  }
     else if (M <= 64)       { k_dpas = k_dpas_m64_;      sg_m = 64;  wg_n = 16; }
     else if (lin.N <= 5120) { k_dpas = k_dpas_m128_wg8_; sg_m = 128; wg_n = 8;  }
@@ -1275,53 +1288,21 @@ void Qwen3HybridEngine::launch_dense_linear_prequant(const Q3PackedLinear& lin, 
                out, d_ci32_dummy_, M, lin.N, lin.K, dump);
 }
 
+// One projection. q3_plan_linear picks the path; a verify batch of any M up to 16 is one activation-quantize launch
+// plus one XMX launch that reads the weights once.
 void Qwen3HybridEngine::launch_dense_linear(const Q3PackedLinear& lin, void* x, void* out, int M) {
     void* signs = lin.signs;
-    if (lin.bits == 3) {
-        bool dpas_safe3 = ((int64_t)lin.K * 8192LL <= (int64_t)INT32_MAX);
-        if ((M == 1 && !use_dpas_m1_) || !dpas_safe3) {
-            uint32_t gx = (uint32_t)((lin.N + 31) / 32);
-            ze_kernel_handle_t k = (lin.had_block == 64) ? k_x3_dec64_m1_ : k_x3_dec128_m1_;
-            for (int off = 0; off < M; ++off) {
-                void* x_ptr = (uint8_t*)x + (size_t)off * lin.K * 2;
-                void* o_ptr = (uint8_t*)out + (size_t)off * lin.N * 2;
-                l0_.launch(k, gx, 1, 1, 128, 1, 1,
-                           x_ptr, signs, lin.q_pack, lin.u_pack, lin.d_row, lin.bias_corr, o_ptr, lin.N, lin.K);
-            }
-            return;
-        }
-        if (M <= 8) {
-            uint32_t gx = (uint32_t)((lin.N + 31) / 32);
-            if (verify_w4a8_) {
-                ze_kernel_handle_t k_act = (lin.had_block == 64) ? k_fwht64_actq_ : k_fwht128_actq_;
-                l0_.launch(k_act, (uint32_t)M, 1, 1, 256, 1, 1, x, signs, d_xi8_, d_sx_, lin.K);
-                int dump0 = 0;
-                l0_.launch(k_x3_dpas_m8_128_, gx, 1, 1, 128, 1, 1,
-                           d_xi8_, lin.q_pack, lin.u_pack, d_sx_, lin.d_row, lin.bias_corr,
-                           out, d_ci32_dummy_, M, lin.N, lin.K, dump0);
-            } else {
-                ze_kernel_handle_t k_act16 = (lin.had_block == 64) ? k_fwht64_actq16_ : k_fwht128_actq16_;
-                l0_.launch(k_act16, (uint32_t)M, 1, 1, 256, 1, 1, x, signs, d_xi8_, d_sx_, lin.K);
-                int M2 = 2 * M, dump2 = 2;
-                ze_kernel_handle_t k_d = (M2 <= 8) ? k_x3_dpas_m8_128_ : k_x3_dpas_m16_128_;
-                l0_.launch(k_d, gx, 1, 1, 128, 1, 1,
-                           d_xi8_, lin.q_pack, lin.u_pack, d_sx_, lin.d_row, lin.bias_corr,
-                           out, d_ci32_dummy_, M2, lin.N, lin.K, dump2);
-            }
-            return;
-        }
-        ze_kernel_handle_t k_act = (lin.had_block == 64) ? k_fwht64_actq_ : k_fwht128_actq_;
-        l0_.launch(k_act, (uint32_t)M, 1, 1, 256, 1, 1, x, signs, d_xi8_, d_sx_, lin.K);
-        launch_dense_linear_prequant(lin, out, M);
-        return;
-    }
-    // Worst-case INT32 bound for 16-bit digit-split (|w|<=128, |digit|<=128 => 16384*K <= INT32_MAX => K <= 131071)
-    bool dpas_safe = ((int64_t)lin.K * 16384LL <= (int64_t)INT32_MAX);
-    if ((M == 1 && !use_dpas_m1_) || !dpas_safe) {
-        uint32_t gx = (uint32_t)((lin.N + 31) / 32);
-        for (int off = 0; off < M; off += 8) {
-            int mc = std::min(8, M - off);
-            ze_kernel_handle_t k = (lin.had_block == 64) ? k_dec64_[mc] : k_dec128_[mc];
+    const bool b3 = lin.bits == 3;
+    const bool had64 = lin.had_block == 64;
+    const Q3LinearPlan plan = q3_plan_linear(M, lin.bits, lin.K, max_decode_batch_, verify_w4a8_, use_dpas_m1_);
+
+    if (plan.kind == Q3Gemm::SimtPerRow) {
+        const uint32_t gx = (uint32_t)((lin.N + 31) / 32);
+        const int step = b3 ? 1 : 8; // the XeBit3 SIMT kernels take one row, the XeBit4 ones up to eight
+        for (int off = 0; off < M; off += step) {
+            const int mc = std::min(step, M - off);
+            ze_kernel_handle_t k = b3 ? (had64 ? k_x3_dec64_m1_ : k_x3_dec128_m1_)
+                                      : (had64 ? k_dec64_[mc] : k_dec128_[mc]);
             void* x_ptr = (uint8_t*)x + (size_t)off * lin.K * 2;
             void* o_ptr = (uint8_t*)out + (size_t)off * lin.N * 2;
             l0_.launch(k, gx, 1, 1, 128, 1, 1,
@@ -1329,33 +1310,41 @@ void Qwen3HybridEngine::launch_dense_linear(const Q3PackedLinear& lin, void* x, 
         }
         return;
     }
-    if (M <= 8) {
-        // ADR-007: 128-GRF XMX DPAS small-M verify!
-        // Default: W4A16 16-bit balanced digit-split with fused dump_i32==2 (27.63 ms 64L vs 49.05 ms SIMT!)
-        // Opt-in (--verify-w4a8): W4A8 128-GRF (26.12 ms 64L).
-        uint32_t gx = (uint32_t)((lin.N + 31) / 32);
-        if (verify_w4a8_) {
-            ze_kernel_handle_t k_act = (lin.had_block == 64) ? k_fwht64_actq_ : k_fwht128_actq_;
-            l0_.launch(k_act, (uint32_t)M, 1, 1, 256, 1, 1, x, signs, d_xi8_, d_sx_, lin.K);
-            int dump0 = 0;
-            l0_.launch(k_dpas_m8_sk4_128_, gx, 1, 1, 128, 1, 1,
-                       d_xi8_, lin.q_pack, lin.u_pack, d_sx_, lin.d_row, lin.bias_corr,
-                       out, d_ci32_dummy_, M, lin.N, lin.K, dump0);
-        } else {
-            ze_kernel_handle_t k_act16 = (lin.had_block == 64) ? k_fwht64_actq16_ : k_fwht128_actq16_;
-            l0_.launch(k_act16, (uint32_t)M, 1, 1, 256, 1, 1, x, signs, d_xi8_, d_sx_, lin.K);
-            int M2 = 2 * M;
-            int dump2 = 2;
-            ze_kernel_handle_t k_d = (M2 <= 8) ? k_dpas_m8_sk4_128_ : k_dpas_m16_sk4_128_;
-            l0_.launch(k_d, gx, 1, 1, 128, 1, 1,
-                       d_xi8_, lin.q_pack, lin.u_pack, d_sx_, lin.d_row, lin.bias_corr,
-                       out, d_ci32_dummy_, M2, lin.N, lin.K, dump2);
-        }
+
+    const bool a16 = plan.kind == Q3Gemm::DpasA16;
+    ze_kernel_handle_t k_act = a16 ? (had64 ? k_fwht64_actq16_ : k_fwht128_actq16_)
+                                   : (had64 ? k_fwht64_actq_ : k_fwht128_actq_);
+    l0_.launch(k_act, (uint32_t)M, 1, 1, 256, 1, 1, x, signs, d_xi8_, d_sx_, lin.K);
+    if (!a16 && M > max_decode_batch_) {
+        launch_dense_linear_prequant(lin, out, M);
         return;
     }
-    ze_kernel_handle_t k_act = (lin.had_block == 64) ? k_fwht64_actq_ : k_fwht128_actq_;
-    l0_.launch(k_act, (uint32_t)M, 1, 1, 256, 1, 1, x, signs, d_xi8_, d_sx_, lin.K);
-    launch_dense_linear_prequant(lin, out, M);
+    // Decode and verify run the 128-GRF split-K kernels, prefill the 256-GRF ones.
+    ze_kernel_handle_t k_dpas;
+    int wg_n = 2; // 16-column sub-tiles of N per work-group
+    if (M <= max_decode_batch_) {
+        if (plan.tile_rows == 8)       k_dpas = b3 ? k_x3_dpas_m8_128_ : k_dpas_m8_sk4_128_;
+        else if (plan.tile_rows == 16) k_dpas = b3 ? k_x3_dpas_m16_128_ : k_dpas_m16_sk4_128_;
+        else                           k_dpas = b3 ? k_x3_dpas_m32_128_ : k_dpas_m32_sk4_128_;
+    } else if (plan.tile_rows == 32) {
+        k_dpas = b3 ? k_x3_dpas_m32_ : k_dpas_m32_sk4_;
+    } else if (plan.tile_rows == 64) {
+        k_dpas = b3 ? k_x3_dpas_m64_ : k_dpas_m64_;
+        wg_n = 16;
+    } else if (lin.N <= 5120) {
+        k_dpas = b3 ? k_x3_dpas_m128_wg8_ : k_dpas_m128_wg8_;
+        wg_n = 8;
+    } else {
+        k_dpas = b3 ? k_x3_dpas_m128_ : k_dpas_m128_;
+        wg_n = 16;
+    }
+    const uint32_t lx = wg_n == 2 ? 128u : (uint32_t)(wg_n * 16); // the split-K tiles hold 4 K splits x 2 N
+    const uint32_t gx = (uint32_t)((lin.N + wg_n * 16 - 1) / (wg_n * 16));
+    const uint32_t gy = (uint32_t)((plan.rows + plan.tile_rows - 1) / plan.tile_rows);
+    const int dump = a16 ? 2 : 0; // 2: the kernel recombines the two digit rows of each token
+    l0_.launch(k_dpas, gx, gy, 1, lx, 1, 1,
+               d_xi8_, lin.q_pack, lin.u_pack, d_sx_, lin.d_row, lin.bias_corr,
+               out, d_ci32_dummy_, plan.rows, lin.N, lin.K, dump);
 }
 
 // Chunked (WY) GDN prefill: conv -> q/k norm + gates -> 64-token WY chunks -> output norm and gate, one sub-range of
@@ -1503,6 +1492,23 @@ void Qwen3HybridEngine::launch_from_norm(const Q3PackedLinear& lin, void* out, i
     launch_dense_linear(lin, row_ptr(d_norm_, other.begin, H), row_ptr(out, other.begin, lin.N), other.count);
 }
 
+// The GDN recurrence over M tokens. For 2 <= M <= 16 q, k and the gates are staged once per work-group and each
+// sub-group updates four state rows; the arithmetic and its order match the one-row kernel that M == 1 and unchunked
+// prefill use, so a verify batch, its commit and serial decode agree bit for bit.
+void Qwen3HybridEngine::enqueue_gdn_step(const Q3LayerWeights& lw, void* ab_ptr, int ab_stride, int M,
+                                         int commit_state, int write_out) {
+    const int Hk = local_.Hk, Hv = local_.Hv;
+    if (M >= 2 && M <= max_decode_batch_) {
+        l0_.launch(k_gdn_step_m8_, (uint32_t)Hv, 4u, 1, 128, 1, 1,
+                   d_qkv_conv_, ab_ptr, lw.A_log, lw.dt_bias, lw.S_state, d_gdn_o_,
+                   M, Hk, Hv, ab_stride, commit_state, write_out);
+    } else {
+        l0_.launch(k_gdn_step_, (uint32_t)Hv, (uint32_t)(cfg_.gdn_v_head_dim / 8), 1, 128, 1, 1,
+                   d_qkv_conv_, ab_ptr, lw.A_log, lw.dt_bias, lw.S_state, d_gdn_o_,
+                   M, Hk, Hv, ab_stride, commit_state, write_out);
+    }
+}
+
 void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm_head, bool is_verify) {
     const int H = cfg_.hidden_size;
     const int Hq = local_.Hq;
@@ -1510,7 +1516,6 @@ void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm
     const int D = local_.D;
     const int I = local_.I;
     const int gqa = Hq / Hkv;
-    const int Hk = local_.Hk;
     const int Hv = local_.Hv;
     const int hv_d = local_.hv_d();
     const float attn_scale = 1.0f / std::sqrt((float)D);
@@ -1520,7 +1525,6 @@ void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm
                embed_tokens_, d_tok_ids_, d_hidden_, H, emb_scale);
 
     int commit_flag = is_verify ? 0 : 1;
-    int save_flag   = is_verify ? 1 : 0;
     const bool chunked_gdn = !is_verify && wy_sub_ > 0 && M >= 64;
     const bool sp = tp_.active_sp;
     const Q3Range own = sp ? q3_rows(M, shard_) : Q3Range{0, M};
@@ -1593,17 +1597,20 @@ void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm
                 if (fuse_gdn) launch_dense_linear_prequant(lw.gdn_out_proj, d_o_out_, M);
                 else          launch_dense_linear(lw.gdn_out_proj, d_gdn_y_, d_o_out_, M);
             } else {
-                l0_.launch(k_gdn_conv_, (uint32_t)((c_qkv_ + 255) / 256), 1, 1, 256, 1, 1,
-                           d_qkvz_, lw.conv1d_w, lw.conv_ring, d_qkv_conv_,
-                           is_verify ? lw.raw_qkv_save : d_dummy_,
-                           is_verify ? lw.ab_save : d_dummy_,
-                           d_positions_, M, c_qkv_, qkvz_stride, conv_ab_off, conv_ab_dim,
-                           commit_flag, save_flag);
+                if (is_verify) {
+                    l0_.launch(k_gdn_conv_verify_, (uint32_t)((c_qkv_ + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
+                               d_qkvz_, lw.conv1d_w, lw.conv_ring, d_qkv_conv_, lw.raw_qkv_save, lw.ab_save,
+                               d_positions_, c_qkv_, qkvz_stride, conv_ab_off, conv_ab_dim);
+                } else {
+                    const int commit_ring = 1, save_raw = 0;
+                    l0_.launch(k_gdn_conv_, (uint32_t)((c_qkv_ + 255) / 256), 1, 1, 256, 1, 1,
+                               d_qkvz_, lw.conv1d_w, lw.conv_ring, d_qkv_conv_, d_dummy_, d_dummy_,
+                               d_positions_, M, c_qkv_, qkvz_stride, conv_ab_off, conv_ab_dim,
+                               commit_ring, save_raw);
+                }
 
-                int write_out = 1;
-                l0_.launch(k_gdn_step_, (uint32_t)Hv, (uint32_t)(cfg_.gdn_v_head_dim / 8), 1, 128, 1, 1,
-                           d_qkv_conv_, ab_ptr, lw.A_log, lw.dt_bias, lw.S_state, d_gdn_o_,
-                           M, Hk, Hv, ab_stride, commit_flag, write_out);
+                const int write_out = 1;
+                enqueue_gdn_step(lw, ab_ptr, ab_stride, M, commit_flag, write_out);
 
                 if (fuse_gdn) {
                     l0_.launch(k_gdn_norm_gate_fwht_, (uint32_t)M, 1, 1, 256, 1, 1,
@@ -1620,24 +1627,48 @@ void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm
             if (fuse_in) launch_dense_linear_prequant(lw.qkv_gate_proj, d_qkv_gate_, M);
             else         launch_from_norm(lw.qkv_gate_proj, d_qkv_gate_, M, sp && l > 0);
 
-            l0_.launch(k_qkv_gate_rope_, (uint32_t)(M >= 16 ? (Hq + Hkv + 7) / 8 : Hq + Hkv), (uint32_t)M, 1, M >= 16 ? 128 : 16, 1, 1,
-                       d_qkv_gate_, d_positions_, d_inv_freq_, lw.q_norm, lw.k_norm,
-                       d_q_, d_gate_, lw.k_cache, lw.v_cache, Hq, Hkv, cfg_.rms_norm_eps);
+            const bool kv_int8 = kv_quant_ == Q3KvQuant::Int8;
+            if (kv_int8) {
+                l0_.launch(k_qkv_gate_rope_i8_, (uint32_t)(Hq + Hkv), (uint32_t)M, 1, 128, 1, 1,
+                           d_qkv_gate_, d_positions_, d_inv_freq_, lw.q_norm, lw.k_norm,
+                           d_q_, d_gate_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale,
+                           Hq, Hkv, cfg_.rms_norm_eps);
+            } else {
+                l0_.launch(k_qkv_gate_rope_, (uint32_t)(M >= 16 ? (Hq + Hkv + 7) / 8 : Hq + Hkv), (uint32_t)M, 1, M >= 16 ? 128 : 16, 1, 1,
+                           d_qkv_gate_, d_positions_, d_inv_freq_, lw.q_norm, lw.k_norm,
+                           d_q_, d_gate_, lw.k_cache, lw.v_cache, Hq, Hkv, cfg_.rms_norm_eps);
+            }
 
             if (M > max_decode_batch_) {
                 // Dense (causal, every key) mode of the XMX prefill; it never reads the sparse-union buffers.
                 const int dense = 0;
                 for (int head_base = 0; head_base < gqa; head_base += 8) {
-                    l0_.launch(k_attn_pre_, (uint32_t)((M + 7) / 8), (uint32_t)Hkv, 1, 256, 1, 1,
-                               d_q_, lw.k_cache, lw.v_cache, d_dummy_, d_dummy_, d_dummy_,
-                               d_positions_, d_attn_out_, M, Hq, Hkv, attn_scale, dense, head_base);
+                    if (kv_int8) {
+                        l0_.launch(k_attn_pre_i8_, (uint32_t)((M + 7) / 8), (uint32_t)Hkv, 1, 256, 1, 1,
+                                   d_q_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, d_dummy_, d_dummy_, d_dummy_,
+                                   d_positions_, d_attn_out_, M, Hq, Hkv, attn_scale, dense, head_base);
+                    } else {
+                        l0_.launch(k_attn_pre_, (uint32_t)((M + 7) / 8), (uint32_t)Hkv, 1, 256, 1, 1,
+                                   d_q_, lw.k_cache, lw.v_cache, d_dummy_, d_dummy_, d_dummy_,
+                                   d_positions_, d_attn_out_, M, Hq, Hkv, attn_scale, dense, head_base);
+                    }
                 }
             } else {
-                l0_.launch(k_attn_dec_, (uint32_t)num_splits, (uint32_t)Hkv, (uint32_t)M,
-                           (uint32_t)(gqa * 16), 1, 1,
-                           d_q_, lw.k_cache, lw.v_cache, d_positions_,
-                           d_mid_o_, d_mid_ml_, d_attn_out_,
-                           Hq, Hkv, D, num_splits, 0, 0, attn_scale);
+                // One launch for all M causal query rows; each row splits its own history the way serial decode does.
+                const int sliding_window = 0, ring_cap = 0;
+                if (kv_int8) {
+                    l0_.launch(k_attn_dec_i8_, (uint32_t)num_splits, (uint32_t)Hkv, (uint32_t)M,
+                               (uint32_t)(gqa * 16), 1, 1,
+                               d_q_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, d_positions_,
+                               d_mid_o_, d_mid_ml_, d_attn_out_,
+                               Hq, Hkv, D, num_splits, sliding_window, ring_cap, attn_scale);
+                } else {
+                    l0_.launch(k_attn_dec_, (uint32_t)num_splits, (uint32_t)Hkv, (uint32_t)M,
+                               (uint32_t)(gqa * 16), 1, 1,
+                               d_q_, lw.k_cache, lw.v_cache, d_positions_,
+                               d_mid_o_, d_mid_ml_, d_attn_out_,
+                               Hq, Hkv, D, num_splits, sliding_window, ring_cap, attn_scale);
+                }
                 if (num_splits > 1) {
                     l0_.launch(k_attn_s2_, (uint32_t)Hq, (uint32_t)M, 1, 256, 1, 1,
                                d_mid_o_, d_mid_ml_, d_attn_out_, Hq, D, num_splits);
@@ -1740,22 +1771,15 @@ void Qwen3HybridEngine::enqueue_top64(void* logits, int rows) {
     l0_.d2h(h_top64_idx_, d_topk_idx_, (size_t)rows * 64 * sizeof(int));
 }
 
-namespace {
-// Split-attention work grows with the position; one recorded graph per bucket.
-constexpr int kQ3Splits[6] = {1, 8, 16, 32, 64, 128};
-int q3_split_bucket(int pos) {
-    return (pos < 128) ? 0 : ((pos < 2048) ? 1 : ((pos < 8192) ? 2 : ((pos < 32768) ? 3 : ((pos < 65536) ? 4 : 5))));
-}
-} // namespace
-
-// Records upload -> forward -> next-token readback. Every rank with a vocab slice leaves up to max_decode_batch_
-// local tokens (and values when TP-sharded INT8) in h_graph_out_ / h_graph_val_.
+// Records upload -> forward -> next-token readback. Single GPU writes up to max_decode_batch_ tokens in h_graph_out_;
+// TP ranks write rank-local top-64 into h_top64_val_ / h_top64_idx_.
 ze_command_list_handle_t Qwen3HybridEngine::record_step(int M, int bucket, bool compute_lm_head, bool is_verify,
                                                         const int* h_tok, const int* h_pos) {
     auto cl = l0_.begin_record();
     l0_.h2d(d_tok_ids_,   h_tok, (size_t)M * sizeof(int));
     l0_.h2d(d_positions_, h_pos, (size_t)M * sizeof(int));
-    enqueue_step_body(M, kQ3Splits[bucket], compute_lm_head, is_verify);
+    // Split-attention work grows with the position: one recorded graph per bucket.
+    enqueue_step_body(M, q3_bucket_splits(kv_quant_, bucket), compute_lm_head, is_verify);
     if (compute_lm_head && shard_.size == 1) {
         const int lm_M = (M <= max_decode_batch_) ? M : 1;
         l0_.d2h(h_graph_out_, d_out_tok_, (size_t)lm_M * sizeof(int));
@@ -1774,27 +1798,41 @@ ze_command_list_handle_t Qwen3HybridEngine::get_or_record_step(int M, int bucket
 void Qwen3HybridEngine::invalidate_step_graphs() {
     const int mode = int(use_dpas_m1_) + 2 * int(verify_w4a8_);
     if (mode == graph_mode_) return;
+    if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
     for (auto& verify : graph_step_)
         for (auto& row : verify)
             for (auto& cl : row) { l0_.destroy_recorded(cl); cl = nullptr; }
     graph_mode_ = mode;
 }
 
+void Qwen3HybridEngine::set_gemm_numerics(bool verify_w4a8, bool dpas_m1) {
+    std::vector<Qwen3HybridEngine*> ranks{this};
+    ranks.insert(ranks.end(), peers_.begin(), peers_.end());
+    for (Qwen3HybridEngine* e : ranks) {
+        e->verify_w4a8_ = verify_w4a8;
+        e->use_dpas_m1_ = dpas_m1;
+        e->invalidate_step_graphs();
+    }
+}
+
+std::string Qwen3HybridEngine::ts_tag(const std::string& step) const {
+    if (shard_.size == 1) return step;
+    return "TP" + std::to_string(shard_.size) + " r" + std::to_string(shard_.rank) + " " + step;
+}
+
 // Replays the accepted tokens' GDN state update from the verify step's saved projections.
 void Qwen3HybridEngine::enqueue_commit(int n_commit) {
-    const int Hk = local_.Hk;
     const int Hv = local_.Hv;
     int commit_ring = 1, save_raw = 0, commit_state = 1, write_out = 0;
     int ab_stride_save = 2 * Hv;
     int z0 = 0;
     for (const auto& lw : layers_) {
         if (!lw.is_linear) continue;
+        // The serial conv kernel owns the ring update: it is safe for any number of accepted tokens.
         l0_.launch(k_gdn_conv_, (uint32_t)((c_qkv_ + 255) / 256), 1, 1, 256, 1, 1,
                    lw.raw_qkv_save, lw.conv1d_w, lw.conv_ring, d_qkv_conv_, d_dummy_, d_dummy_,
                    d_positions_, n_commit, c_qkv_, c_qkv_, z0, z0, commit_ring, save_raw);
-        l0_.launch(k_gdn_step_, (uint32_t)Hv, (uint32_t)(cfg_.gdn_v_head_dim / 8), 1, 128, 1, 1,
-                   d_qkv_conv_, lw.ab_save, lw.A_log, lw.dt_bias, lw.S_state, d_gdn_o_,
-                   n_commit, Hk, Hv, ab_stride_save, commit_state, write_out);
+        enqueue_gdn_step(lw, lw.ab_save, ab_stride_save, n_commit, commit_state, write_out);
     }
 }
 
@@ -1841,10 +1879,16 @@ void Qwen3HybridEngine::commit_gdn_state(int pos0, int n_commit, bool defer) {
         if (e->host_ring_idx_ % 256 == 0) e->l0_.sync();
         int* hp = e->h_positions_ + rslot;
         hp[0] = pos0;
+        if (e->l0_.ts_enabled_) { e->l0_.sync(); e->l0_.ts_begin(); }
+        const auto t0 = std::chrono::steady_clock::now();
         e->l0_.h2d(e->d_positions_, hp, sizeof(int));
         e->enqueue_commit(n_commit);
         e->l0_.sync();
         e->imm_dirty_ = false;
+        if (e->l0_.ts_enabled_) {
+            const double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            e->l0_.ts_dump(e->ts_tag("commit n=" + std::to_string(n_commit)).c_str(), wall_ms);
+        }
     }
 }
 
@@ -1856,7 +1900,7 @@ void Qwen3HybridEngine::forward_batch(const int* tok_ids, const int* positions, 
         throw std::runtime_error("Qwen3HybridEngine::forward_batch M out of range [1.." + std::to_string(max_batch_) + "]");
     }
     if (is_verify && M > max_decode_batch_) {
-        throw std::runtime_error("Qwen3HybridEngine verify requires M <= 8");
+        throw std::runtime_error("Qwen3HybridEngine verify requires M <= " + std::to_string(max_decode_batch_));
     }
     for (int i = 0; i < M; ++i) {
         if (tok_ids[i] < 0 || tok_ids[i] >= cfg_.vocab_size) {
@@ -1876,7 +1920,9 @@ void Qwen3HybridEngine::forward_batch(const int* tok_ids, const int* positions, 
 
     const int bucket = q3_split_bucket(positions[M - 1]);
     const bool replay = use_graph_replay_ && compute_lm_head && !l0_.ts_enabled_;
-    if (replay && M <= max_decode_batch_) {
+    const bool replay_m1 = replay && M == 1 && !is_verify;
+    const bool replay_verify = replay && is_verify && M <= max_decode_batch_;
+    if (replay_m1 || replay_verify) {
         if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
         ze_command_list_handle_t cl = get_or_record_step(M, bucket, is_verify);
         for (int i = 0; i < M; ++i) {
@@ -1922,7 +1968,7 @@ void Qwen3HybridEngine::forward_batch(const int* tok_ids, const int* positions, 
     int lm_M = (M <= max_decode_batch_) ? M : 1;
 
     imm_dirty_ = true;
-    enqueue_step_body(M, kQ3Splits[bucket], compute_lm_head, is_verify);
+    enqueue_step_body(M, q3_bucket_splits(kv_quant_, bucket), compute_lm_head, is_verify);
 
     if (!compute_lm_head) {
         if (l0_.ts_enabled_) { l0_.sync(); imm_dirty_ = false; ts_report(); }
@@ -1956,7 +2002,9 @@ void Qwen3HybridEngine::forward_batch_tp(const int* tok_ids, const int* position
 
     const int bucket = q3_split_bucket(positions[M - 1]);
     const bool replay = use_graph_replay_ && compute_lm_head && !l0_.ts_enabled_;
-    const bool one_shot = !replay || M > max_decode_batch_;
+    const bool replay_m1 = replay && M == 1 && !is_verify;
+    const bool replay_verify = replay && is_verify && M <= max_decode_batch_;
+    const bool one_shot = !(replay_m1 || replay_verify);
 
     std::vector<ze_command_list_handle_t> lists(ranks.size(), nullptr);
     const auto t_step0 = std::chrono::steady_clock::now();
@@ -1980,7 +2028,7 @@ void Qwen3HybridEngine::forward_batch_tp(const int* tok_ids, const int* position
             hp[i] = positions[i];
         }
         if (one_shot) {
-            if (r == 0 && e.l0_.ts_enabled_) e.l0_.ts_begin();
+            e.l0_.ts_begin(); // every rank has its own event pool; no-op without XE_SERVE_TS_PROFILE=1
             lists[r] = e.record_step(M, bucket, compute_lm_head, is_verify, ht, hp);
         } else {
             lists[r] = e.get_or_record_step(M, bucket, is_verify);
@@ -2016,9 +2064,9 @@ void Qwen3HybridEngine::forward_batch_tp(const int* tok_ids, const int* position
         if (l0_.ts_enabled_) {
             const double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_step0).count();
             char tag[96];
-            std::snprintf(tag, sizeof(tag), "TP%d M=%d pos0=%d bkt=%d ver=%d", shard_.size, M, positions[0], bucket,
-                          (int)is_verify);
-            l0_.ts_dump(tag, wall_ms);
+            std::snprintf(tag, sizeof(tag), "M=%d pos0=%d bkt=%d ver=%d", M, positions[0], bucket, (int)is_verify);
+            // All ranks ran at once: a rank's all-reduce time includes waiting for the slower one.
+            for (Qwen3HybridEngine* e : ranks) e->l0_.ts_dump(e->ts_tag(tag).c_str(), wall_ms);
         }
         for (size_t r = 0; r < ranks.size(); ++r) ranks[r]->l0_.destroy_recorded(lists[r]);
     }
@@ -2210,7 +2258,7 @@ ze_command_list_handle_t Qwen3HybridEngine::get_or_record_mtp_graph(int M, int b
     auto cl = l0_.begin_record();
     l0_.h2d(d_tok_ids_,   h_mtp_tok_, (size_t)M * sizeof(int));
     l0_.h2d(d_positions_, h_mtp_pos_, (size_t)M * sizeof(int));
-    enqueue_mtp_body(M, kQ3Splits[bucket], from_target_h, /*compute_lm_head=*/true, /*compute_topk=*/false);
+    enqueue_mtp_body(M, q3_bucket_splits(Q3KvQuant::Bf16, bucket), from_target_h, /*compute_lm_head=*/true, /*compute_topk=*/false);
     l0_.d2h(h_mtp_out_, d_out_tok_, sizeof(int));
     l0_.end_record(cl);
     slot = cl;
@@ -2267,7 +2315,7 @@ void Qwen3HybridEngine::mtp_forward(const int* tok_ids, const int* positions, in
     l0_.h2d(d_tok_ids_,   ht, (size_t)M * sizeof(int));
     l0_.h2d(d_positions_, hp, (size_t)M * sizeof(int));
     imm_dirty_ = true;
-    enqueue_mtp_body(M, kQ3Splits[bucket], from_target_h, compute_lm_head, compute_topk);
+    enqueue_mtp_body(M, q3_bucket_splits(Q3KvQuant::Bf16, bucket), from_target_h, compute_lm_head, compute_topk);
     if (!compute_lm_head) {
         if (l0_.ts_enabled_) { l0_.sync(); imm_dirty_ = false; }
         return;
@@ -2297,6 +2345,8 @@ void Qwen3HybridEngine::enable_aux_taps(const std::vector<int>& layer_ids) {
         d_aux_taps_ = replacement;
     }
     aux_tap_layers_ = layer_ids;
+    graph_mode_ = -1;
+    invalidate_step_graphs();
 }
 
 void Qwen3HybridEngine::merge_candidates(int rows, float* vals, int* ids, int* next) {
@@ -2354,7 +2404,7 @@ void Qwen3HybridEngine::draft_candidates(void* hidden, void* local_logits, int r
     }
     l0_.sync();
     for (auto* e : peers_) e->l0_.sync();
-    float v[8 * 64]; int i[8 * 64];
+    float v[kQ3MaxVerifyRows * 64]; int i[kQ3MaxVerifyRows * 64];
     merge_candidates(rows, v, i, nullptr);
     for (int m = 0; m < rows; ++m) {
         std::copy_n(v + m * 64, k, h_top64_val_ + m * k);
@@ -2392,7 +2442,7 @@ void Qwen3HybridEngine::read_topk_logits(int rows, int K, float* out_val, int* o
 
 Qwen3HybridTPGroup::Qwen3HybridTPGroup(const std::vector<int>& device_indices, bool force_spirv,
                                        const std::string& kernel_dir, const std::string& model_dir,
-                                       int max_seq, int prefill_chunk,
+                                       int max_seq, int prefill_chunk, Q3KvQuant kv_quant,
                                        const std::string& mtp_weights_path) {
     const int size = (int)device_indices.size();
     if (size < 2) throw std::runtime_error("Qwen3HybridTPGroup needs at least 2 devices");
@@ -2423,7 +2473,7 @@ Qwen3HybridTPGroup::Qwen3HybridTPGroup(const std::vector<int>& device_indices, b
     for (int r = 0; r < size; ++r) {
         const int chunk = (r == 0) ? prefill_chunk : ranks_[0]->max_batch_;
         ranks_.push_back(std::make_unique<Qwen3HybridEngine>(*l0s_[r], kernel_dir, model_dir, max_seq, chunk,
-                                                             Q3Shard{r, size}, min_vram,
+                                                             kv_quant, Q3Shard{r, size}, min_vram,
                                                              (r == 0) ? mtp_weights_path : ""));
     }
 
