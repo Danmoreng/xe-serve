@@ -912,6 +912,20 @@ kernel void qwen4_qsa_indexer_score_f32(
     }
 }
 
+// Pair-aggregate a histogram increment. Inactive lanes pass 0xFFFFFFFF and add nothing.
+// Every lane in the subgroup must call this; the count is exact.
+inline void qsa_hist1(local uint* hist, uint bin) {
+    uint lane = (uint)get_sub_group_local_id();
+    uint nb = sub_group_shuffle_xor(bin, 1u);
+    if (bin != 0xFFFFFFFFu) {
+        if (nb == bin) {
+            if ((lane & 1u) == 0u) atomic_add(hist + bin, 2u);
+        } else {
+            atomic_inc(hist + bin);
+        }
+    }
+}
+
 // 9d. QSA Deterministic Ascending-Order Parallel Top-512 (2-scan 11-bit uint4 radix + SLM bitonic sort)
 //     Exact tie-breaking in ascending group index (matches PyTorch stable=True), fast to 327K+!
 //     All valid indexer scores are >= 0.0f (ReLU sum), so IEEE-754 sign bit is 0 and top 11 bits
@@ -965,22 +979,27 @@ kernel void qwen4_qsa_topk512_select(
     const int n4 = comp_g >> 2;
     if (aligned4) {
         global const uint4* row4 = (global const uint4*)row;
-        for (int idx4 = lid; idx4 < n4; idx4 += 256) {
-            uint4 v = row4[idx4];
-            atomic_inc(&hist[(v.x >> 20) & 0x7FFu]);
-            atomic_inc(&hist[(v.y >> 20) & 0x7FFu]);
-            atomic_inc(&hist[(v.z >> 20) & 0x7FFu]);
-            atomic_inc(&hist[(v.w >> 20) & 0x7FFu]);
+        int nwave = (n4 + 255) >> 8;
+        for (int w = 0; w < nwave; ++w) {
+            int idx4 = w * 256 + lid;
+            uint active = (uint)(idx4 < n4);
+            uint4 v = active ? row4[idx4] : (uint4)(0u);
+            qsa_hist1(hist, active ? ((v.x >> 20) & 0x7FFu) : 0xFFFFFFFFu);
+            qsa_hist1(hist, active ? ((v.y >> 20) & 0x7FFu) : 0xFFFFFFFFu);
+            qsa_hist1(hist, active ? ((v.z >> 20) & 0x7FFu) : 0xFFFFFFFFu);
+            qsa_hist1(hist, active ? ((v.w >> 20) & 0x7FFu) : 0xFFFFFFFFu);
         }
         int tail = (n4 << 2) + lid;
-        if (tail < comp_g) {
-            uint b = as_uint(row[tail]);
-            atomic_inc(&hist[(b >> 20) & 0x7FFu]);
-        }
+        uint ta = (uint)(tail < comp_g);
+        uint tb = ta ? as_uint(row[tail]) : 0u;
+        qsa_hist1(hist, ta ? ((tb >> 20) & 0x7FFu) : 0xFFFFFFFFu);
     } else {
-        for (int g = lid; g < comp_g; g += 256) {
-            uint b = as_uint(row[g]);
-            atomic_inc(&hist[(b >> 20) & 0x7FFu]);
+        int nwave = (comp_g + 255) >> 8;
+        for (int w = 0; w < nwave; ++w) {
+            int g = w * 256 + lid;
+            uint active = (uint)(g < comp_g);
+            uint b = active ? as_uint(row[g]) : 0u;
+            qsa_hist1(hist, active ? ((b >> 20) & 0x7FFu) : 0xFFFFFFFFu);
         }
     }
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -1022,25 +1041,53 @@ kernel void qwen4_qsa_topk512_select(
     // FAST PATH: <= 2048 groups have (bits >= thresh_hi) -> Scan #2 + pure SLM!
     // -----------------------------------------------------------------------
     if (n_hi_tot <= 2048u) {
+        // Count hits, exclusive-scan the slots, then write. No atomic on cand_cnt.
+        // Candidate order does not matter: the radix + bitonic sort below is total.
+        uint my = 0u;
+        if (aligned4) {
+            global const uint4* row4 = (global const uint4*)row;
+            for (int idx4 = lid; idx4 < n4; idx4 += 256) {
+                uint4 v = row4[idx4];
+                my += (uint)(v.x >= thresh_hi) + (uint)(v.y >= thresh_hi)
+                    + (uint)(v.z >= thresh_hi) + (uint)(v.w >= thresh_hi);
+            }
+            int tail = (n4 << 2) + lid;
+            if (tail < comp_g && as_uint(row[tail]) >= thresh_hi) my += 1u;
+        } else {
+            for (int g = lid; g < comp_g; g += 256) {
+                if (as_uint(row[g]) >= thresh_hi) my += 1u;
+            }
+        }
+        uint in_sg = sub_group_scan_exclusive_add(my);
+        if (lane == 15) sg_cnt[sg] = in_sg + my;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (sg == 0) {
+            uint sv = sg_cnt[lane];
+            uint ex = sub_group_scan_exclusive_add(sv);
+            sg_cnt[lane] = ex;
+            if (lane == 15) cand_cnt = ex + sv;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        uint slot = sg_cnt[sg] + in_sg;
         if (aligned4) {
             global const uint4* row4 = (global const uint4*)row;
             for (int idx4 = lid; idx4 < n4; idx4 += 256) {
                 uint4 v = row4[idx4];
                 int g0 = idx4 << 2;
-                if (v.x >= thresh_hi) { uint s = atomic_inc(&cand_cnt); cand_bits[s] = v.x; cand_g[s] = g0 + 0; }
-                if (v.y >= thresh_hi) { uint s = atomic_inc(&cand_cnt); cand_bits[s] = v.y; cand_g[s] = g0 + 1; }
-                if (v.z >= thresh_hi) { uint s = atomic_inc(&cand_cnt); cand_bits[s] = v.z; cand_g[s] = g0 + 2; }
-                if (v.w >= thresh_hi) { uint s = atomic_inc(&cand_cnt); cand_bits[s] = v.w; cand_g[s] = g0 + 3; }
+                if (v.x >= thresh_hi) { cand_bits[slot] = v.x; cand_g[slot] = g0 + 0; ++slot; }
+                if (v.y >= thresh_hi) { cand_bits[slot] = v.y; cand_g[slot] = g0 + 1; ++slot; }
+                if (v.z >= thresh_hi) { cand_bits[slot] = v.z; cand_g[slot] = g0 + 2; ++slot; }
+                if (v.w >= thresh_hi) { cand_bits[slot] = v.w; cand_g[slot] = g0 + 3; ++slot; }
             }
             int tail = (n4 << 2) + lid;
             if (tail < comp_g) {
                 uint b = as_uint(row[tail]);
-                if (b >= thresh_hi) { uint s = atomic_inc(&cand_cnt); cand_bits[s] = b; cand_g[s] = tail; }
+                if (b >= thresh_hi) { cand_bits[slot] = b; cand_g[slot] = tail; ++slot; }
             }
         } else {
             for (int g = lid; g < comp_g; g += 256) {
                 uint b = as_uint(row[g]);
-                if (b >= thresh_hi) { uint s = atomic_inc(&cand_cnt); cand_bits[s] = b; cand_g[s] = g; }
+                if (b >= thresh_hi) { cand_bits[slot] = b; cand_g[slot] = g; ++slot; }
             }
         }
         barrier(CLK_LOCAL_MEM_FENCE);
