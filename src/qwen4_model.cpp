@@ -1041,7 +1041,7 @@ Qwen4Engine::Qwen4Engine(L0Runtime& l0, const std::string& kernel_dir, const std
         throw std::runtime_error("Fail-closed: a pipeline stage (--pp) cannot also be a tensor-parallel rank (--tp)");
     }
     if (max_batch_ < 8) max_batch_ = 8;
-    if (max_batch_ > 2048) max_batch_ = 2048;
+    if (max_batch_ > 4096) max_batch_ = 4096;
     if (moe_opt_.enabled && tp_size_ != 1) {
         throw std::runtime_error("Fail-closed: --moe-cache-slots supports --tp 1 only (got --tp " + std::to_string(tp_size_) + ")");
     }

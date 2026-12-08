@@ -8,6 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- Qwen4 MoE accepts `--prefill-chunk 4096`; the existing scratch arena and QSA/GDN buffers scale with the configured chunk.
+
 ### Planned
 - DeepSeek-V4.1-Flash (748B) end-to-end breakthrough release.
 - LoopCD-Hidden (`--loop-cd-omega`) & looped speculative acceptance calibration (#8).
