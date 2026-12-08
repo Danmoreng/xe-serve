@@ -111,21 +111,27 @@ struct Q4RankSnapshot {
     std::vector<std::vector<uint8_t>> conv_ring;      // [num_layers]
     std::vector<Q4CowBuf> k_cache;                    // [num_layers] (non-empty for QSA layers)
     std::vector<Q4CowBuf> v_cache;                    // [num_layers]
-    std::vector<Q4CowBuf> k_scale;                    // [num_layers] (non-empty for INT8 QSA layers)
+    std::vector<Q4CowBuf> k_scale;                    // [num_layers] (non-empty for INT8/INT4/ManifoldKV QSA layers)
     std::vector<Q4CowBuf> v_scale;                    // [num_layers]
+    std::vector<std::vector<uint8_t>> k_sink;         // [num_layers] (non-empty for ManifoldKV: 4 exact BF16 sink tokens)
+    std::vector<std::vector<uint8_t>> v_sink;         // [num_layers]
     std::vector<std::vector<uint8_t>> idx_raw_k_ring; // [num_layers]
     std::vector<Q4CowBuf> idx_k_pool;                 // [num_layers]
     Q4CowBuf mtp_k_cache;
     Q4CowBuf mtp_v_cache;
     Q4CowBuf mtp_k_scale;
     Q4CowBuf mtp_v_scale;
+    std::vector<uint8_t> mtp_k_sink;
+    std::vector<uint8_t> mtp_v_sink;
     std::vector<uint8_t> mtp_idx_raw_k_ring;
     Q4CowBuf mtp_idx_k_pool;
 
     size_t non_cow_bytes() const {
-        size_t tot = ple_conv_ring.size() + mtp_idx_raw_k_ring.size();
+        size_t tot = ple_conv_ring.size() + mtp_idx_raw_k_ring.size() + mtp_k_sink.size() + mtp_v_sink.size();
         for (const auto& v : S_state) tot += v.size();
         for (const auto& v : conv_ring) tot += v.size();
+        for (const auto& v : k_sink) tot += v.size();
+        for (const auto& v : v_sink) tot += v.size();
         for (const auto& v : idx_raw_k_ring) tot += v.size();
         return tot;
     }
