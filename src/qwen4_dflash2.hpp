@@ -1,7 +1,9 @@
 #pragma once
+#include "qwen4_adaptive_k.hpp"
 #include "qwen4_model.hpp"
 #include "sampler.hpp"
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -64,6 +66,8 @@ public:
     bool adaptive_k() const { return adaptive_k_; }     // XE_DFLASH_ADAPTIVE_K (default 1; =0 disables): confidence-calibrated adaptive K stopping rule.
     bool async_commit() const { return async_commit_; } // XE_ASYNC_COMMIT (default 1; =0 disables): single-sync deferred commit + ingest + propose pipeline.
     bool defer_ctx() const { return defer_ctx_; }
+    // Step timing model for adaptive K. Slot drafters share the first drafter's, and it outlives every request.
+    Qwen4VerifyCost& verify_cost() { return *verify_cost_; }
 
     void reset_state();
     size_t kv_snapshot_bytes(int valid_tokens = -1) const;
@@ -125,6 +129,7 @@ private:
     // propose lists then start with a barrier, which orders them after all earlier work on the replay queue.
     bool async_commit_ = false;
     bool defer_ctx_ = false;
+    std::shared_ptr<Qwen4VerifyCost> verify_cost_;
     uint64_t ingest_seq_ = 0;   // newest deferred ingest submission (reads h_ingest_args_)
     int lm_wg_ = 0;             // target lm-head work-groups (TargetInt8 / TargetBf16)
     ze_command_list_handle_t graph_propose_[8][kMaxSplits + 1]{}; // [K][splits], recorded on first use

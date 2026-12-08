@@ -21,15 +21,99 @@ inline float top_prob_t1(const float* scores, int n) {
     return (float)(1.0 / sum);
 }
 
+// Wall time of one DFlash-2 step: verify time by row count M = 1 + k, plus the fixed part (draft + commit +
+// ingest). It belongs to the machine and the checkpoint, not to a request, so the drafter owns one and the
+// policies of all requests and slots read it.
+//
+// Each M keeps an EMA (0.25) of the median of its last 3 samples, so one slow step never reaches it. A bin
+// counts as measured from its third sample. The newest measurement wins: measured bins on either side are
+// clipped to keep the curve non-decreasing in M (a bin the policy stopped visiting cannot hold the others up).
+// Unmeasured bins are interpolated between measured ones; outside the measured range they keep the prior's
+// shape scaled to the nearest measured bin. With no measured bin the curve is the prior.
+class Qwen4VerifyCost {
+public:
+    static constexpr int kMinM = 2, kMaxM = 8;
+
+    // Priors for M = 2..8 in ms, Arc Pro B70, Qwen4-35B-A3B-XeBit4.9, 2026-12-08. They only start the model:
+    // three samples of an M replace its entry. M = 2..7 are interpolated, not measured.
+    //   1x : endpoints from M = 1 serial (8.3 ms wall) and M = 8 verify (13.6 ms GPU active).
+    //   TP : 2x B70. Slope 0.27 ms per row from the M = 4 and M = 8 timestamp profiles. The M = 8 level is
+    //        anchored on the 10.1 ms mean verify wall time of a K = 7 run, whose mix of M was not logged.
+    explicit Qwen4VerifyCost(int tp_world) : fixed_prior_(tp_world > 1 ? 1.5 : 1.7) {
+        static constexpr double one[kBins] = {9.20, 10.00, 10.85, 11.70, 12.55, 13.40, 14.25};
+        static constexpr double tp[kBins] = {8.55, 8.82, 9.10, 9.37, 9.64, 9.91, 10.18};
+        for (int i = 0; i < kBins; ++i) prior_[i] = ver_[i] = tp_world > 1 ? tp[i] : one[i];
+    }
+
+    // One step that recorded no command list: m_ver verify rows took verify_ms, the rest of the step fixed_ms.
+    void observe(int m_ver, double verify_ms, double fixed_ms) {
+        if (usable(fixed_ms)) fixed_.add(fixed_ms);
+        if (m_ver < kMinM || m_ver > kMaxM || !usable(verify_ms)) return;
+        const int i = m_ver - kMinM;
+        bin_[i].add(verify_ms);
+        if (!bin_[i].measured()) return;
+        for (int j = 0; j < kBins; ++j) {
+            if (j == i || !bin_[j].measured()) continue;
+            bin_[j].value = j < i ? std::min(bin_[j].value, bin_[i].value) : std::max(bin_[j].value, bin_[i].value);
+        }
+        rebuild();
+    }
+
+    double ver_ms(int m) const { return ver_[std::clamp(m, kMinM, kMaxM) - kMinM]; }
+    double fixed_ms() const { return fixed_.measured() ? fixed_.value : fixed_prior_; }
+    int samples(int m) const { return bin_[std::clamp(m, kMinM, kMaxM) - kMinM].n; }
+
+private:
+    static constexpr int kBins = kMaxM - kMinM + 1;
+    static constexpr double kTimeAlpha = 0.25;
+
+    struct MedianEma {
+        double last[3] = {};
+        double value = 0.0;
+        int n = 0;
+        bool measured() const { return n >= 3; }
+        void add(double x) {
+            last[n % 3] = x;
+            if (++n < 3) return;
+            const double med = std::max(std::min(last[0], last[1]), std::min(std::max(last[0], last[1]), last[2]));
+            value = n == 3 ? med : value + kTimeAlpha * (med - value);
+        }
+    };
+
+    static bool usable(double ms) { return ms > 0.0 && std::isfinite(ms); }
+
+    void rebuild() {
+        int lo = -1; // the measured bin below i
+        for (int i = 0; i < kBins; ++i) {
+            if (!bin_[i].measured()) continue;
+            const double v = bin_[i].value;
+            for (int j = lo + 1; j < i; ++j) {
+                ver_[j] = lo < 0 ? prior_[j] * (v / prior_[i])
+                                 : bin_[lo].value + (v - bin_[lo].value) * (double)(j - lo) / (double)(i - lo);
+            }
+            ver_[i] = v;
+            lo = i;
+        }
+        for (int j = lo + 1; lo >= 0 && j < kBins; ++j) ver_[j] = prior_[j] * (bin_[lo].value / prior_[lo]);
+    }
+
+    double prior_[kBins] = {};
+    double ver_[kBins] = {};
+    double fixed_prior_;
+    MedianEma bin_[kBins];
+    MedianEma fixed_;
+};
+
 // XE_DFLASH_ADAPTIVE_K=1: how many of the k_cap drafts of a step the target verifies.
 //
 //   E_tok(k) = 1 + sum_{j<k} prod_{d<=j} p_hat[d]       expected tokens a step emits when it verifies k drafts
-//   score(k) = E_tok(k) / (fixed_ms + ver_ms[k + 1])     tokens per ms; ver_ms is indexed by verify rows M = 1 + k
+//   score(k) = E_tok(k) / (fixed_ms + ver_ms(k + 1))     tokens per ms, from Qwen4VerifyCost
 //   p_hat[d] = clamp(0.55 ema_acc[d] + 0.45 conf[d], 0.05, 0.98)
 //
-// ver_ms and fixed_ms (draft + commit + ingest) start from the measured Wave-2 curves and follow an EMA (0.25)
-// of clean steps. ema_acc[d] is the accept rate at depth d given that depth d was verified: prior 0.78 worth
-// 4 observations, then an EMA (0.12). The first 3 steps verify every draft.
+// ema_acc[d] is the accept rate at depth d given that depth d was verified: prior 0.78 worth 4 observations,
+// then an EMA (0.12). The first 3 steps verify every draft. Every 64th step is a probe, alternating between
+// every draft and half of them: the cost model needs two different M to learn the slope, and a policy that
+// settled on one k would otherwise never measure another.
 //
 // Exactness. Which drafts are verified is a stopping rule: verifying depth d may depend only on what is fixed
 // before draft d is drawn, i.e. history and conf[0..d], where conf[d] is top_prob_t1 of the row draft d is
@@ -40,22 +124,20 @@ inline float top_prob_t1(const float* scores, int n) {
 // is the same for every k, as long as the verify rows are M-invariant.
 class Qwen4AdaptiveK {
 public:
-    static constexpr int kMaxK = 7;  // drafts per step (block_size - 1): verify rows M = 1 + k <= 8
+    static constexpr int kMaxK = Qwen4VerifyCost::kMaxM - 1;  // drafts per step (block_size - 1)
     static constexpr int kWarmupSteps = 3;
+    static constexpr int kProbePeriod = 64;
 
-    explicit Qwen4AdaptiveK(bool tp) {
-        static constexpr double v1[kMaxK + 1] = {9.0, 10.2, 11.4, 12.8, 14.4, 16.0, 17.5, 18.8}; // 1x B70 W8A16 HC, M = 1..8
-        static constexpr double v2[kMaxK + 1] = {7.0, 7.6, 8.4, 9.8, 11.8, 13.4, 14.8, 16.2};   // TP=2 W8A16 HC, M = 1..8
-        for (int m = 1; m <= kMaxK + 1; ++m) ver_ms_[m] = tp ? v2[m - 1] : v1[m - 1];
-        mid_ms_ = ver_ms_[5];
-        slope_ms_ = (ver_ms_[kMaxK + 1] - ver_ms_[2]) / (double)(kMaxK - 1);
+    Qwen4AdaptiveK() {
         for (int d = 0; d < kMaxK; ++d) ema_acc_[d] = kAccPrior;
     }
 
     // conf[0..k_cap-1]: top_prob_t1 of each step's selector row (propose's conf_out). Returns k in [1, k_cap].
-    int choose(const float* conf, int k_cap) {
+    int choose(const float* conf, int k_cap, const Qwen4VerifyCost& cost) {
         k_cap = std::clamp(k_cap, 1, kMaxK);
-        if (steps_++ < kWarmupSteps) return k_cap;
+        const int step = steps_++;
+        if (step < kWarmupSteps) return k_cap;
+        if (step % kProbePeriod == 0) return (step / kProbePeriod) % 2 ? k_cap : std::max(1, k_cap / 2);
         double p[kMaxK];
         for (int d = 0; d < k_cap; ++d) p[d] = blend(ema_acc_[d], ema_acc_[d]); // not reached yet: history only
         p[0] = blend(ema_acc_[0], conf[0]);
@@ -66,7 +148,7 @@ public:
             for (int j = 0; j < k_cap; ++j) {
                 reach *= p[j];
                 e_tok += reach; // E_tok(j + 1)
-                const double s = e_tok / (fixed_ms_ + ver_ms_[j + 2]);
+                const double s = e_tok / (cost.fixed_ms() + cost.ver_ms(j + 2));
                 if (j + 1 == d) stop = s;
                 else if (j + 1 > d) cont = std::max(cont, s);
             }
@@ -86,55 +168,16 @@ public:
         }
     }
 
-    // Wall time of a step with m_ver verify rows. clean = nothing was recorded during the step (the first replay
-    // of a shape includes recording it). Updates a strictly monotonic 2-parameter linear model centered at m = 5
-    // (mid_ms_ + slope_ms_ * (m - 5)) so noisy individual bins can never invert ver_ms(m) ordering.
-    void observe_time(int m_ver, double verify_ms, double fixed_ms, bool clean) {
-        if (!clean || m_ver < 2 || m_ver > kMaxK + 1) return;
-        if (verify_ms > 0.0 && std::isfinite(verify_ms)) {
-            const double dm = (double)(m_ver - 5);
-            const double pred = std::max(1.0, mid_ms_ + slope_ms_ * dm);
-            const double sample = std::clamp(verify_ms, 0.5 * pred, 2.0 * pred);
-            const double err = sample - pred;
-            mid_ms_ = std::max(2.0, mid_ms_ + kTimeAlpha * err);
-            if (m_ver != 5) {
-                const double step_s = kSlopeAlpha * err * dm / (dm * dm + 4.0);
-                slope_ms_ = std::clamp(slope_ms_ + step_s, kMinSlopeMs, kMaxSlopeMs);
-            }
-            sync_ver_table();
-        }
-        ema_time(fixed_ms_, fixed_ms);
-    }
-
     double ema_acc(int d) const { return ema_acc_[d]; }
-    double ver_ms(int m) const { return ver_ms_[m]; }
-    double fixed_ms() const { return fixed_ms_; }
-    double slope_ms() const { return slope_ms_; }
 
 private:
     static constexpr double kAccPrior = 0.78, kAccPriorN = 4.0, kAccAlpha = 0.12;
-    static constexpr double kTimeAlpha = 0.25, kSlopeAlpha = 0.20;
-    static constexpr double kMinSlopeMs = 0.55, kMaxSlopeMs = 2.50;
-
-    void sync_ver_table() {
-        for (int m = 1; m <= kMaxK + 1; ++m) {
-            ver_ms_[m] = std::max(1.0, mid_ms_ + slope_ms_ * (double)(m - 5));
-        }
-    }
 
     static double blend(double acc, double conf) {
         if (!(conf >= 0.0)) conf = 0.0; // NaN
         return std::clamp(0.55 * acc + 0.45 * conf, 0.05, 0.98);
     }
-    static void ema_time(double& est, double ms) {
-        if (!(ms > 0.0) || !std::isfinite(ms)) return;
-        est += kTimeAlpha * (std::clamp(ms, 0.5 * est, 2.0 * est) - est);
-    }
 
-    double mid_ms_ = 14.4;
-    double slope_ms_ = 1.25;
-    double ver_ms_[kMaxK + 2] = {};
-    double fixed_ms_ = 2.0;
     double ema_acc_[kMaxK] = {};
     int n_obs_[kMaxK] = {};
     int steps_ = 0;

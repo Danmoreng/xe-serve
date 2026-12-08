@@ -1,6 +1,5 @@
 #include "qwen4_dflash2.hpp"
 #include "json_mini.hpp"
-#include "qwen4_adaptive_k.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -141,6 +140,7 @@ Qwen4DFlash2Drafter::Qwen4DFlash2Drafter(Qwen4Engine& target, const std::string&
     async_commit_  = env_switch_default("XE_ASYNC_COMMIT", true);
     defer_ctx_     = env_switch_default("XE_DFLASH_DEFER_CTX", true);
     if (adaptive_k_ && max_draft() > Qwen4AdaptiveK::kMaxK) df_fail("XE_DFLASH_ADAPTIVE_K=1 covers block_size <= 8");
+    verify_cost_ = shared_weights ? shared_weights->verify_cost_ : std::make_shared<Qwen4VerifyCost>(target_.tp_size_);
 
     // Draft head: the compact INT8 head when asked for, the XeBit4 shadow head when the target ships one
     // (no TP exchange), else rank 0's target head.

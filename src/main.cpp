@@ -2061,7 +2061,7 @@ public:
         int spec_accepted = 0;
         int spec_batched_steps = 0;
         xe2::Qwen4DFlash2Drafter* dflash = nullptr;
-        xe2::Qwen4AdaptiveK dflash_policy{false};
+        xe2::Qwen4AdaptiveK dflash_policy;
         bool prefilling = true;
         bool finished = false;
         bool mtp_ready = false;
@@ -2365,7 +2365,8 @@ private:
                 std::array<float, max_draft_k> confidence{};
                 df->propose_finish(draft.k_prop, j.req.sampling, j.sampler, tokens.data() + rows + 1,
                                    draft.ids.data(), draft.probs.data(), df->adaptive_k() ? confidence.data() : nullptr);
-                draft.k = df->adaptive_k() ? j.dflash_policy.choose(confidence.data(), draft.k_prop) : draft.k_prop;
+                draft.k = df->adaptive_k() ? j.dflash_policy.choose(confidence.data(), draft.k_prop, df->verify_cost())
+                                           : draft.k_prop;
             }
             for (int d = 0; d <= draft.k; ++d) {
                 slot_ids[rows + d] = j.slot_id;
@@ -2482,8 +2483,8 @@ private:
         if (slots == 1 && drafts[0].k > 0 && active[indices[0]]->dflash && !finished[0]) {
             const double verify_ms = std::chrono::duration<double, std::milli>(t_ver1 - t_ver0).count();
             const double fixed_ms = std::chrono::duration<double, std::milli>((t_ver0 - t_round0) + (t_round1 - t_ver1)).count();
-            const bool clean = (engine_.graph_records() == rec0);
-            active[indices[0]]->dflash_policy.observe_time(rows, verify_ms, fixed_ms, clean);
+            // A step that recorded a command list is not a timing sample.
+            if (engine_.graph_records() == rec0) active[indices[0]]->dflash->verify_cost().observe(rows, verify_ms, fixed_ms);
         }
         // Deferred commits/ingests stay pipelined on the replay queue into the next round's propose_submit();
         // finish_job / admission / prefill / non-DFlash fallback drain explicitly when leaving DFlash rounds.
@@ -4099,7 +4100,8 @@ static int run_qwen4_dflash2_session(EngineT& engine,
     std::vector<float> q_probs((size_t)k_max * sel_k), conf((size_t)k_max);
     std::vector<int> v_toks((size_t)k_max + 1), v_pos((size_t)k_max + 1), next_toks((size_t)k_max + 1);
     const bool adaptive = df.adaptive_k();
-    xe2::Qwen4AdaptiveK policy(engine.tp_size_ > 1);
+    xe2::Qwen4AdaptiveK policy;
+    xe2::Qwen4VerifyCost& cost = df.verify_cost();
     int k_hist[8] = {0};
 
     auto t_dec0 = std::chrono::steady_clock::now();
@@ -4137,7 +4139,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
                    adaptive ? conf.data() : nullptr);
         auto td1 = std::chrono::steady_clock::now();
         draft_ms += std::chrono::duration<double, std::milli>(td1 - td0).count();
-        const int k = adaptive ? policy.choose(conf.data(), k_cap) : k_cap;
+        const int k = adaptive ? policy.choose(conf.data(), k_cap, cost) : k_cap;
 
         const int m_ver = 1 + k;
         v_toks[0] = cur_tok;
@@ -4196,7 +4198,8 @@ static int run_qwen4_dflash2_session(EngineT& engine,
             const double ms_d = std::chrono::duration<double, std::milli>(td1 - td0).count();
             const double ms_v = std::chrono::duration<double, std::milli>(tv1 - td1).count();
             const double ms_c = std::chrono::duration<double, std::milli>(tc1 - tv1).count();
-            policy.observe_time(m_ver, ms_v, ms_d + ms_c, graph_records(engine) == rec0);
+            // A step that recorded a command list is not a timing sample.
+            if (graph_records(engine) == rec0) cost.observe(m_ver, ms_v, ms_d + ms_c);
         }
         k_hist[k] += 1;
 
@@ -4253,8 +4256,9 @@ static int run_qwen4_dflash2_session(EngineT& engine,
             std::printf(" | ema_acc:");
             for (int d = 0; d < k_max; ++d) std::printf(" d%d=%.2f", d, policy.ema_acc(d));
             std::printf(" | ver_ms:");
-            for (int m = 2; m <= k_max + 1; ++m) std::printf(" m%d=%.2f", m, policy.ver_ms(m));
-            std::printf(" fixed=%.2f\n", policy.fixed_ms());
+            // (n) = timing samples behind each entry; below 3 the entry comes from the prior or from neighbours.
+            for (int m = 2; m <= k_max + 1; ++m) std::printf(" m%d=%.2f(%d)", m, cost.ver_ms(m), cost.samples(m));
+            std::printf(" fixed=%.2f\n", cost.fixed_ms());
         }
         if (io.print_tokens) {
             std::printf("[tokens]");
