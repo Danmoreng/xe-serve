@@ -276,8 +276,96 @@ static Q4MoE peek_q4_moe_for_cache(const SafetensorsStore& st, const std::string
     return q4_moe_meta(st, prefix, E, K, N);
 }
 
+// Double-buffered staged upload of a large expert tensor. O_DIRECT reads land in pinned/imported host memory while the
+// previous bank's H2D is still in flight; the sync on iteration k only drains the other bank's older copy.
+struct MoeLoadStage {
+    static constexpr size_t kChunkBytes = 16ULL << 20;
+    static constexpr size_t kStageCap = kChunkBytes + kMoeIoAlign;
+    L0Runtime& l0_;
+    uint8_t* stage_[2] = {nullptr, nullptr};
+    bool imported_[2] = {false, false};
+    bool direct_ok_ = true;
+    struct Fds { int dir = -1, buf = -1; };
+    std::unordered_map<std::string, Fds> fds_;
+
+    explicit MoeLoadStage(L0Runtime& l0) : l0_(l0) {
+        for (int b = 0; b < 2; ++b) {
+            stage_[b] = static_cast<uint8_t*>(l0_.alloc_imported_host(kStageCap));
+            imported_[b] = stage_[b] != nullptr;
+            if (!stage_[b]) {
+                try { stage_[b] = static_cast<uint8_t*>(l0_.alloc_host(kStageCap, 4096)); } catch (...) {
+                    for (int k = 0; k < b; ++k) {
+                        try { imported_[k] ? l0_.free_imported_host(stage_[k], kStageCap) : l0_.free_host(stage_[k]); } catch (...) {}
+                        stage_[k] = nullptr;
+                    }
+                    throw;
+                }
+            }
+        }
+    }
+    ~MoeLoadStage() noexcept {
+        bool synced = true;
+        try { l0_.sync(); } catch (...) { synced = false; }
+        for (int b = 0; b < 2 && synced; ++b) {
+            if (!stage_[b]) continue;
+            try {
+                if (imported_[b]) l0_.free_imported_host(stage_[b], kStageCap);
+                else l0_.free_host(stage_[b]);
+            } catch (...) {}
+        }
+        for (auto& kv : fds_) {
+            if (kv.second.dir >= 0) ::close(kv.second.dir);
+            if (kv.second.buf >= 0) ::close(kv.second.buf);
+        }
+    }
+    MoeLoadStage(const MoeLoadStage&) = delete;
+    MoeLoadStage& operator=(const MoeLoadStage&) = delete;
+    bool ready() const { return stage_[0] != nullptr && stage_[1] != nullptr; }
+
+    const Fds& fds_for(const SafetensorsStore& st, uint32_t file_idx) {
+        const std::string& path = st.file_path(file_idx);
+        auto it = fds_.find(path);
+        if (it != fds_.end()) return it->second;
+        Fds f;
+        f.buf = ::open(path.c_str(), O_RDONLY);
+        if (f.buf < 0) throw std::runtime_error("MoeLoadStage: cannot open " + path + ": " + std::strerror(errno));
+        f.dir = ::open(path.c_str(), O_RDONLY | O_DIRECT);
+        try {
+            auto inserted = fds_.emplace(path, f);
+            if (!inserted.second) throw std::logic_error("MoeLoadStage: duplicate shard fd cache entry");
+            return inserted.first->second;
+        } catch (...) {
+            if (f.dir >= 0) ::close(f.dir);
+            ::close(f.buf);
+            throw;
+        }
+    }
+
+    void upload(void* dst_dev, const SafetensorsStore& st, const TensorView& tv) {
+        if (tv.nbytes < (4ULL << 20) || !ready()) {
+            l0_.h2d(dst_dev, tv.data, tv.nbytes);
+            return;
+        }
+        const Fds& f = fds_for(st, tv.file_idx);
+        size_t done = 0;
+        int bank = 0;
+        while (done < tv.nbytes) {
+            const size_t len = std::min(kChunkBytes, tv.nbytes - done);
+            size_t skew = 0;
+            // Reading this bank overlaps the in-flight H2D of the other bank. The sync below runs before this
+            // bank is queued again two iterations later, so no staging byte is overwritten while its DMA reads it.
+            moe_pread_range_exact(f.dir, f.buf, tv.file_off + done, len, stage_[bank], kStageCap, skew, direct_ok_);
+            if (done != 0) l0_.sync();   // frees the other bank's earlier H2D before this chunk takes over the queue slot
+            l0_.h2d(static_cast<uint8_t*>(dst_dev) + done, stage_[bank] + skew, len);
+            done += len;
+            bank ^= 1;
+        }
+        l0_.sync();   // the caller may reuse or free host state after upload returns; the final DMA is complete
+    }
+};
+
 Q4MoE load_q4_moe(L0Runtime& l0, const SafetensorsStore& st, const std::string& prefix, int E, int K, int N,
-                  const i8tiers::I8TierTable& i8) {
+                  const i8tiers::I8TierTable& i8, MoeLoadStage* load_stage = nullptr) {
     if (st.has(prefix + ".i8_weight")) return load_i8_moe(l0, st, prefix, E, K, N, i8);
     Q4MoE m = q4_moe_meta(st, prefix, E, K, N);
     const auto& tvq = st.get(prefix + ".q_pack");
@@ -286,13 +374,20 @@ Q4MoE load_q4_moe(L0Runtime& l0, const SafetensorsStore& st, const std::string& 
     m.q_pack = l0.alloc_device(tvq.nbytes, 64);
     m.u_pack = l0.alloc_device(tvu.nbytes, 64);
     m.d_row  = l0.alloc_device(tvd.nbytes, 64);
-    l0.h2d(m.q_pack, tvq.data, tvq.nbytes);
-    l0.h2d(m.u_pack, tvu.data, tvu.nbytes);
-    l0.h2d(m.d_row,  tvd.data, tvd.nbytes);
+    if (load_stage) {
+        load_stage->upload(m.q_pack, st, tvq);
+        load_stage->upload(m.u_pack, st, tvu);
+        load_stage->upload(m.d_row, st, tvd);
+    } else {
+        l0.h2d(m.q_pack, tvq.data, tvq.nbytes);
+        l0.h2d(m.u_pack, tvu.data, tvu.nbytes);
+        l0.h2d(m.d_row,  tvd.data, tvd.nbytes);
+    }
     if (st.has(prefix + ".bias_corr")) {
         const auto& tvb = st.get(prefix + ".bias_corr");
         m.bias_corr = l0.alloc_device(tvb.nbytes, 64);
-        l0.h2d(m.bias_corr, tvb.data, tvb.nbytes);
+        if (load_stage) load_stage->upload(m.bias_corr, st, tvb);
+        else l0.h2d(m.bias_corr, tvb.data, tvb.nbytes);
     }
     l0.sync();
     return m;
@@ -801,8 +896,8 @@ Q4Linear load_q4_linear_row_slice(L0Runtime& l0, const SafetensorsStore& st,
 //   is_gate_up=false: slices [r*I_loc .. +I_loc] along K (128-aligned!) -> K_local = I_loc
 Q4MoE load_q4_moe_tp(L0Runtime& l0, const SafetensorsStore& st, const std::string& prefix,
                      int E, int full_K, int full_N, int tp_rank, int tp_size, bool is_gate_up,
-                     const i8tiers::I8TierTable& i8) {
-    if (tp_size == 1) return load_q4_moe(l0, st, prefix, E, full_K, full_N, i8);
+                     const i8tiers::I8TierTable& i8, MoeLoadStage* load_stage = nullptr) {
+    if (tp_size == 1) return load_q4_moe(l0, st, prefix, E, full_K, full_N, i8, load_stage);
     if (st.has(prefix + ".i8_weight")) {
         return load_i8_moe_tp(l0, st, prefix, E, full_K, full_N, tp_rank, tp_size, is_gate_up, i8);
     }
@@ -1727,6 +1822,10 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
     // Final HC mixer
     if (pp_back()) final_mixer_ = load_hc(l0_, st, "model.language_model.hyper_connection_mixer", hc_dim, hc_lr, false, use_int8_hc_, i8tab);
 
+    // Large routed tensors stream through two pinned banks; O_DIRECT reads overlap the other bank's H2D.
+    std::unique_ptr<MoeLoadStage> moe_load_stage;
+    if (!moe_opt_.enabled && tp_size_ == 1) moe_load_stage = std::make_unique<MoeLoadStage>(l0_);
+
     // 40 Decoder Layers
     layers_.resize(cfg_.num_layers);
     const int H = cfg_.hidden_size;
@@ -1835,8 +1934,8 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
             lw.exp_gate_up = peek_q4_moe_for_cache(st, lp + ".mlp.experts.gate_up_proj", E, H, 2 * I_moe);
             lw.exp_down    = peek_q4_moe_for_cache(st, lp + ".mlp.experts.down_proj",    E, I_moe, H);
         } else {
-            lw.exp_gate_up = load_q4_moe_tp(l0_, st, lp + ".mlp.experts.gate_up_proj", E, H, 2 * I_moe, tp_rank_, tp_size_, true, i8tab);
-            lw.exp_down    = load_q4_moe_tp(l0_, st, lp + ".mlp.experts.down_proj",    E, I_moe, H,  tp_rank_, tp_size_, false, i8tab);
+            lw.exp_gate_up = load_q4_moe_tp(l0_, st, lp + ".mlp.experts.gate_up_proj", E, H, 2 * I_moe, tp_rank_, tp_size_, true, i8tab, moe_load_stage.get());
+            lw.exp_down    = load_q4_moe_tp(l0_, st, lp + ".mlp.experts.down_proj",    E, I_moe, H,  tp_rank_, tp_size_, false, i8tab, moe_load_stage.get());
             if (tp_size_ > 1) lw.exp_down.signs = static_cast<char*>(signs_by_k_.at(I_moe)) + tp_rank_ * moe_i_local_;
         }
     }
@@ -1891,8 +1990,8 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
         mtp_layer_.sh_gate_w     = mtp_layer_.router_w; // shared-expert gate is fused as row E
         mtp_layer_.sh_gate_up    = load_q4_linear(l0_, mst, {mp + ".mlp.shared_expert.gate_proj", mp + ".mlp.shared_expert.up_proj"}, H, 2 * I_sh, i8tab);
         mtp_layer_.sh_down       = load_q4_linear(l0_, mst, {mp + ".mlp.shared_expert.down_proj"}, I_sh, H, i8tab);
-        mtp_layer_.exp_gate_up   = load_q4_moe(l0_, mst, mp + ".mlp.experts.gate_up_proj", E, H, 2 * I_moe, i8tab);
-        mtp_layer_.exp_down      = load_q4_moe(l0_, mst, mp + ".mlp.experts.down_proj",    E, I_moe, H, i8tab);
+        mtp_layer_.exp_gate_up   = load_q4_moe(l0_, mst, mp + ".mlp.experts.gate_up_proj", E, H, 2 * I_moe, i8tab, moe_load_stage.get());
+        mtp_layer_.exp_down      = load_q4_moe(l0_, mst, mp + ".mlp.experts.down_proj",    E, I_moe, H, i8tab, moe_load_stage.get());
     }
 
     // W8A16 INT8 tier kernels load after this function (constructor) and only if a tensor above needed them.
@@ -3931,7 +4030,7 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
     if (mc && M <= max_decode_batch_) {
         // Decode / verify: read the ids back, map experts to slots, queue the missing experts on the copy engine.
         // The shared expert below runs while they copy; moe_cache_wait_loads() joins them before the routed kernels.
-        moe_cache_route(lw, M);
+        moe_cache_route(lw, M, /*defer_loads=*/true);
         ids_p = d_slot_ids_;
         // The fused router wrote the group table over expert ids; rebuild it over slot ids (same first-occurrence order).
         if (will_group) l0_.launch(k_moe_group_m8_, 1, 1, 1, (uint32_t)gs, 1, 1, d_slot_ids_, d_moe_grp_, P, lw.exp_gate_up.E, cfg_.top_k);
@@ -3959,6 +4058,11 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
         lw.sh_gate_up.K == eg.K && lw.sh_gate_up.N == 2 * I &&
         lw.sh_down.K == ed.K && lw.sh_down.N == ed.N &&
         sh_signs == eg_signs && sd_signs == ed_signs) {
+        if (moe_deferred_idx_ >= 0) {
+            // Fused kernels read the slots directly, so deferred copies cannot overlap the shared expert here.
+            moe_cache_flush_deferred_loads();
+            moe_cache_wait_loads();
+        }
         const int R = P + M;
         const bool use_bf16_xmx =
             (moe_bf16_xmx_ == 2 && M >= 1 && M <= 8) ||
@@ -4069,6 +4173,9 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
         l0_.launch(k_silu_mul_, (uint32_t)((I + 255) / 256), (uint32_t)M, 1, 256, 1, 1, d_sh_gu_, d_sh_act_, I);
         launch_linear(lw.sh_down, d_sh_act_, d_sh_out_, M);
     }
+
+    // Miss copies go out after the shared expert is queued, hiding their submit/DMA burst under that compute.
+    moe_cache_flush_deferred_loads();
 
     if (mc) {
         if (M > max_decode_batch_) {
@@ -4348,9 +4455,10 @@ std::string Qwen4Engine::moe_cache_summary() const {
         const auto& p = moe_tier_->stats_prefill();
         char tb[768];
         std::snprintf(tb, sizeof(tb),
-            "\n[moe-cache] tiers (%s I/O): decode tier-2 hits %llu, tier-3 reads %llu (%.2f/token, %.2f GiB, %.0f ms) | prefill tier-2 hits %llu, "
+            "\n[moe-cache] tiers (%s I/O): tier-2 resident %d/%d, prefill admitted %llu | decode tier-2 hits %llu, tier-3 reads %llu (%.2f/token, %.2f GiB, %.0f ms) | prefill tier-2 hits %llu, "
             "tier-3 reads %llu (%.2f GiB, %.3f GiB/chunk, %.0f ms)",
-            moe_io_mode_name(moe_tier_->mode()), (unsigned long long)d.t2_hits, (unsigned long long)d.t3_reads,
+            moe_io_mode_name(moe_tier_->mode()), moe_tier_->host().resident(), moe_tier_->host_slots(), (unsigned long long)p.t2_admits,
+            (unsigned long long)d.t2_hits, (unsigned long long)d.t3_reads,
             s.dec_tokens > 0 ? (double)d.t3_reads / (double)s.dec_tokens : 0.0, d.t3_bytes / gib, d.t3_ms,
             (unsigned long long)p.t2_hits, (unsigned long long)p.t3_reads, p.t3_bytes / gib,
             s.pre_chunks > 0 ? p.t3_bytes / gib / (double)s.pre_chunks : 0.0, p.t3_ms);
@@ -4450,11 +4558,12 @@ void Qwen4Engine::init_moe_cache() {
         }
         // Everything fits: load the stock monolithic layout. Zero overhead, graph replay stays on.
         const i8tiers::I8TierTable no_i8;
+        MoeLoadStage moe_load_stage(l0_);
         for (int l = 0; l < n_layers; ++l) {
             const std::string lp = "model.language_model.layers." + std::to_string(L0 + l) + ".mlp.experts.";
             if (l > 0) st.drop_pages();
-            layers_[L0 + l].exp_gate_up = load_q4_moe(l0_, st, lp + "gate_up_proj", E, H, 2 * cfg_.moe_intermediate_size, no_i8);
-            layers_[L0 + l].exp_down    = load_q4_moe(l0_, st, lp + "down_proj",    E, cfg_.moe_intermediate_size, H,  no_i8);
+            layers_[L0 + l].exp_gate_up = load_q4_moe(l0_, st, lp + "gate_up_proj", E, H, 2 * cfg_.moe_intermediate_size, no_i8, &moe_load_stage);
+            layers_[L0 + l].exp_down    = load_q4_moe(l0_, st, lp + "down_proj",    E, cfg_.moe_intermediate_size, H,  no_i8, &moe_load_stage);
         }
         moe_slots_ = 0;
         moe_owned_store_.reset();
@@ -4521,7 +4630,7 @@ void Qwen4Engine::init_moe_cache() {
         size_t slot_max = 0;
         for (int l = 0; l < n_layers; ++l) {
             size_t b = 0;
-            for (const auto& t : plan[l]) b += t.per_expert + kMoeIoAlign;
+            for (const auto& t : plan[l]) b += moe_row_region_bytes(t.per_expert);
             slot_max = std::max(slot_max, b);
         }
         slot_bytes = moe_align_up(slot_max);
@@ -4586,6 +4695,7 @@ void Qwen4Engine::init_moe_cache() {
             [this](size_t n) { return static_cast<uint8_t*>(l0_.alloc_host(n, 4096)); },
             st.get(plan[0][0].name).data, 8, std::getenv("XE_MOE_IO_MODE"),
             alloc_imported, free_imported);
+        if (moe_tier_->slot_bytes() != slot_bytes) throw std::logic_error("init_moe_cache: slot_bytes mismatch");
         moe_pinned_bytes_ += (uint64_t)(host_slots + ring_slots) * slot_bytes;
     }
     moe_global_ = global;
@@ -4833,34 +4943,96 @@ void Qwen4Engine::moe_cache_begin_forward(const Q4LayerWeights& lw, int M) {
 static ze_event_handle_t moe_ev_load(const L0Runtime& l0, int w) { return l0.copy_event((uint32_t)w); }
 static ze_event_handle_t moe_ev_done(const L0Runtime& l0, int w) { return l0.copy_event((uint32_t)(MoeResidency::kMaxWaves + w)); }
 
+struct TierDrainGuard {
+    MoeTierStore& st;
+    explicit TierDrainGuard(MoeTierStore& store) : st(store) {}
+    ~TierDrainGuard() noexcept { st.drain_io_noexcept(); }
+};
+
+// Queues the copies of one expert load. `signal`, when non-null, is attached to that expert's final tensor copy.
+void Qwen4Engine::moe_cache_issue_one_load(MoeClass& mc, const MoeLoad& ld, size_t load_idx, bool via_bcs, bool prefill,
+                                           ze_event_handle_t signal, const uint8_t* const* src_tbl) {
+    if (moe_tier_ && !src_tbl) throw std::logic_error("moe_cache_issue_one_load: capped host RAM needs tier sources (no full mirror to read)");
+    const int E = cfg_.num_experts;
+    const size_t T = mc.tensors.size();
+    const int local = ld.key / E, e = ld.key % E;
+    for (size_t t = 0; t < T; ++t) {
+        const auto& ct = mc.tensors[t];
+        void* dst = static_cast<uint8_t*>(ct.dev) + (size_t)ld.slot * ct.per_expert;
+        const void* src = src_tbl ? src_tbl[load_idx * T + t] : moe_host_[mc.layers[local]][t] + (size_t)e * ct.per_expert;
+        ze_event_handle_t sig = (t + 1 == T) ? signal : nullptr;
+        if (via_bcs) l0_.h2d_bcs(dst, src, ct.per_expert, sig);
+        else l0_.h2d(dst, src, ct.per_expert);
+        moe_stats_.bytes_h2d += ct.per_expert;
+        if (prefill) moe_stats_.bytes_h2d_pre += ct.per_expert;
+    }
+}
+
 // Queues the copies of `loads`. via_bcs: on the copy engine, the last copy signals `signal`. Otherwise on the compute list.
 void Qwen4Engine::moe_cache_issue_loads(MoeClass& mc, const std::vector<MoeLoad>& loads, bool via_bcs, bool prefill,
                                         ze_event_handle_t signal, const uint8_t* const* src_tbl) {
     if (loads.empty()) return;
     if (moe_tier_ && !src_tbl) throw std::logic_error("moe_cache_issue_loads: capped host RAM needs tier sources (no full mirror to read)");
-    const int E = cfg_.num_experts;
-    const size_t T = mc.tensors.size();
-    const size_t n_copies = loads.size() * T;
-    size_t done = 0;
     for (size_t i = 0; i < loads.size(); ++i) {
-        const auto& ld = loads[i];
-        const int local = ld.key / E, e = ld.key % E;
-        for (size_t t = 0; t < T; ++t) {
-            const auto& ct = mc.tensors[t];
-            void* dst = static_cast<uint8_t*>(ct.dev) + (size_t)ld.slot * ct.per_expert;
-            const void* src = src_tbl ? src_tbl[i * T + t] : moe_host_[mc.layers[local]][t] + (size_t)e * ct.per_expert;
-            ++done;
-            if (via_bcs) l0_.h2d_bcs(dst, src, ct.per_expert, done == n_copies ? signal : nullptr);
-            else l0_.h2d(dst, src, ct.per_expert);
-            moe_stats_.bytes_h2d += ct.per_expert;
-            if (prefill) moe_stats_.bytes_h2d_pre += ct.per_expert;
-        }
+        moe_cache_issue_one_load(mc, loads[i], i, via_bcs, prefill, (i + 1 == loads.size()) ? signal : nullptr, src_tbl);
     }
+}
+
+// Decode misses: tier-3 NVMe reads run one expert ahead of the copy-engine submits. Tier-2 hits are already valid and
+// their BCS copies are issued immediately, so even the first NVMe read overlaps the hit-copy submit/DMA burst.
+void Qwen4Engine::moe_cache_issue_decode_loads(MoeClass& mc, const std::vector<MoeLoad>& loads) {
+    if (loads.empty()) return;
+    const bool via_bcs = l0_.has_copy_engine();
+    if (via_bcs) l0_.event_host_reset(moe_ev_load(l0_, 0));
+    if (!moe_tier_) {
+        moe_cache_issue_loads(mc, loads, via_bcs, false, via_bcs ? moe_ev_load(l0_, 0) : nullptr, nullptr);
+        moe_loads_pending_ = via_bcs;
+        return;
+    }
+
+    const int E = cfg_.num_experts;
+    const int local = loads[0].key / E;
+    std::vector<int> experts(loads.size());
+    for (size_t i = 0; i < loads.size(); ++i) {
+        if (loads[i].key / E != local) throw std::runtime_error("Fail-closed: loads of one MoE step span two layers");
+        experts[i] = loads[i].key % E;
+    }
+    const int layer = mc.layers[(size_t)local];
+    moe_src_buf_.resize(loads.size() * mc.tensors.size());
+    moe_tier_->prepare_decode(layer, experts.data(), (int)experts.size(), moe_src_buf_.data(), moe_io_plan_);
+    TierDrainGuard drain_guard{*moe_tier_};
+
+    if (!via_bcs) {
+        moe_tier_->run_decode_io(moe_io_plan_, 0, (int)loads.size());
+        moe_cache_issue_loads(mc, loads, false, false, nullptr, moe_src_buf_.data());
+        return;
+    }
+
+    std::vector<int> hits, t3s;
+    for (int i = 0; i < (int)loads.size(); ++i) (moe_io_plan_.ready[(size_t)i] ? hits : t3s).push_back(i);
+    if (!t3s.empty() && !moe_tier_->start_decode_io(moe_io_plan_, t3s[0], t3s[0] + 1)) {
+        throw std::logic_error("moe_cache_issue_decode_loads: first tier-3 expert has no I/O jobs");
+    }
+    for (size_t h = 0; h < hits.size(); ++h) {
+        const int idx = hits[h];
+        ze_event_handle_t sig = (t3s.empty() && h + 1 == hits.size()) ? moe_ev_load(l0_, 0) : nullptr;
+        moe_cache_issue_one_load(mc, loads[(size_t)idx], (size_t)idx, true, false, sig, moe_src_buf_.data());
+    }
+    for (size_t k = 0; k < t3s.size(); ++k) {
+        moe_tier_->finish_io();   // waits for t3s[k]
+        if (k + 1 < t3s.size() && !moe_tier_->start_decode_io(moe_io_plan_, t3s[k + 1], t3s[k + 1] + 1)) {
+            throw std::logic_error("moe_cache_issue_decode_loads: next tier-3 expert has no I/O jobs");
+        }
+        const int idx = t3s[k];
+        moe_cache_issue_one_load(mc, loads[(size_t)idx], (size_t)idx, true, false,
+                                 (k + 1 == t3s.size()) ? moe_ev_load(l0_, 0) : nullptr, moe_src_buf_.data());
+    }
+    moe_loads_pending_ = true;
 }
 
 // Capped host RAM: the bytes of every load of one layer, from tier 2 or read from the checkpoint (tier 3). All loads of a
 // decode step or a prefill wave belong to one layer. ring_half < 0: decode (misses enter tier 2); else prefill (misses
-// land in that half of the bounce ring and never enter tier 2).
+// land in that half of the bounce ring and never enter tier 2). Compatibility wrapper for non-pipelined callers.
 const uint8_t* const* Qwen4Engine::moe_tier_sources(const MoeClass& mc, const std::vector<MoeLoad>& loads, int ring_half, const uint8_t* admit_to_t2) {
     if (!moe_tier_ || loads.empty()) return nullptr;
     const int E = cfg_.num_experts;
@@ -4877,7 +5049,80 @@ const uint8_t* const* Qwen4Engine::moe_tier_sources(const MoeClass& mc, const st
     return moe_src_buf_.data();
 }
 
+// Stages one prefill wave. With a tiered host, tier-2 hits copy immediately; tier-3 misses are read in four-expert
+// slices, and slice k+1 reaches NVMe before slice k's BCS copies are submitted.
+void Qwen4Engine::moe_cache_stage_prefill_wave(MoeClass& mc, int layer, const std::vector<MoeLoad>& loads, int wave_idx,
+                                               int fence, bool via_bcs, const std::vector<uint8_t>& warm_admit,
+                                               int last_ring_wave[2]) {
+    if (loads.empty()) return;
+    if (!moe_tier_) {
+        if (via_bcs && fence >= 0) l0_.bcs_wait(moe_ev_done(l0_, fence));
+        moe_cache_issue_loads(mc, loads, via_bcs, true, via_bcs ? moe_ev_load(l0_, wave_idx) : nullptr, nullptr);
+        return;
+    }
+
+    const int E = cfg_.num_experts;
+    std::vector<int> experts(loads.size());
+    std::vector<uint8_t> admit_w;
+    for (size_t i = 0; i < loads.size(); ++i) {
+        const int local = loads[i].key / E;
+        if (mc.layers[(size_t)local] != layer) throw std::runtime_error("Fail-closed: loads of one MoE prefill wave span two layers");
+        experts[i] = loads[i].key % E;
+        if (!warm_admit.empty()) admit_w.push_back(warm_admit[(size_t)experts[i]]);
+    }
+    moe_src_buf_.resize(loads.size() * mc.tensors.size());
+    moe_tier_->prepare_prefill(layer, experts.data(), (int)loads.size(), wave_idx & 1, moe_src_buf_.data(), moe_io_plan_,
+                               admit_w.empty() ? nullptr : admit_w.data());
+    TierDrainGuard drain_guard{*moe_tier_};
+
+    if (!via_bcs) {
+        if (moe_io_plan_.uses_ring) {
+            if (last_ring_wave[wave_idx & 1] >= 0) l0_.sync();
+            last_ring_wave[wave_idx & 1] = wave_idx;
+        }
+        moe_tier_->run_prefill_io(moe_io_plan_, 0, (int)loads.size());
+        moe_cache_issue_loads(mc, loads, false, true, nullptr, moe_src_buf_.data());
+        return;
+    }
+
+    if (fence >= 0) l0_.bcs_wait(moe_ev_done(l0_, fence));
+    std::vector<int> hits, t3s;
+    for (int i = 0; i < (int)loads.size(); ++i) (moe_io_plan_.ready[(size_t)i] ? hits : t3s).push_back(i);
+    for (size_t h = 0; h < hits.size(); ++h) {
+        const int idx = hits[h];
+        ze_event_handle_t sig = (t3s.empty() && h + 1 == hits.size()) ? moe_ev_load(l0_, wave_idx) : nullptr;
+        moe_cache_issue_one_load(mc, loads[(size_t)idx], (size_t)idx, true, true, sig, moe_src_buf_.data());
+    }
+    if (t3s.empty()) return;   // every VRAM miss was already a tier-2 hit: no ring wait and no tier-3 I/O
+
+    if (moe_io_plan_.uses_ring) {
+        if (last_ring_wave[wave_idx & 1] >= 0) l0_.event_host_sync(moe_ev_load(l0_, last_ring_wave[wave_idx & 1]));
+        last_ring_wave[wave_idx & 1] = wave_idx;
+    }
+    constexpr size_t kPreSlice = 4;
+    size_t s1 = std::min(kPreSlice, t3s.size());
+    if (!moe_tier_->start_prefill_io(moe_io_plan_, t3s[0], t3s[s1 - 1] + 1)) {
+        throw std::logic_error("moe_cache_stage_prefill_wave: first tier-3 slice has no I/O jobs");
+    }
+    for (size_t s0 = 0; s0 < t3s.size(); s0 += kPreSlice) {
+        s1 = std::min(s0 + kPreSlice, t3s.size());
+        moe_tier_->finish_io();   // waits for slice [s0, s1)
+        if (s1 < t3s.size()) {
+            const size_t next_s1 = std::min(s1 + kPreSlice, t3s.size());
+            if (!moe_tier_->start_prefill_io(moe_io_plan_, t3s[s1], t3s[next_s1 - 1] + 1)) {
+                throw std::logic_error("moe_cache_stage_prefill_wave: next tier-3 slice has no I/O jobs");
+            }
+        }
+        for (size_t k = s0; k < s1; ++k) {
+            const int idx = t3s[k];
+            moe_cache_issue_one_load(mc, loads[(size_t)idx], (size_t)idx, true, true,
+                                     (k + 1 == t3s.size()) ? moe_ev_load(l0_, wave_idx) : nullptr, moe_src_buf_.data());
+        }
+    }
+}
+
 void Qwen4Engine::moe_cache_rollback_on_error() noexcept {
+    if (moe_tier_) moe_tier_->drain_io_noexcept();
     l0_.active_cl_ = l0_.cmdlist_;
     bool drain_failed = false;
     try { l0_.sync(); } catch (...) { drain_failed = true; }
@@ -4887,6 +5132,8 @@ void Qwen4Engine::moe_cache_rollback_on_error() noexcept {
         l0_.dma_fault_poisoned_ = true;
         if (moe_tier_) (void)moe_tier_.release();
         moe_loads_pending_ = false;
+        moe_deferred_idx_ = -1;
+        try { moe_deferred_loads_.clear(); } catch (...) { fatal_dma_fault_ = true; }
         return;
     }
     for (auto& mc : moe_classes_) {
@@ -4894,6 +5141,8 @@ void Qwen4Engine::moe_cache_rollback_on_error() noexcept {
     }
     try { if (moe_tier_) moe_tier_->reset(); } catch (...) {}
     moe_loads_pending_ = false;
+    moe_deferred_idx_ = -1;
+    try { moe_deferred_loads_.clear(); } catch (...) { fatal_dma_fault_ = true; }
     try {
         if (d_router_cnt_) {
             l0_.memset_zero(d_router_cnt_, 64);
@@ -4970,9 +5219,26 @@ void Qwen4Engine::moe_cache_wait_loads() {
     }
 }
 
+void Qwen4Engine::moe_cache_flush_deferred_loads() {
+    if (moe_deferred_idx_ < 0) return;
+    const int idx = moe_deferred_idx_;
+    std::vector<MoeLoad> loads;
+    moe_deferred_idx_ = -1;
+    loads.swap(moe_deferred_loads_);
+    if (loads.empty()) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    try {
+        moe_cache_issue_decode_loads(moe_classes_[(size_t)idx], loads);
+    } catch (...) {
+        moe_cache_rollback_on_error();
+        throw;
+    }
+    moe_stats_.stage_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
 // Decode / verify (M <= max_decode_batch_): at most 64 distinct experts; the planner pins this step's resident experts
 // and picks an unpinned victim for every miss.
-void Qwen4Engine::moe_cache_route(const Q4LayerWeights& lw, int M) {
+void Qwen4Engine::moe_cache_route(const Q4LayerWeights& lw, int M, bool defer_loads) {
     using clk = std::chrono::steady_clock;
     const auto t0 = clk::now();
     const int P = M * cfg_.top_k;
@@ -5002,11 +5268,13 @@ void Qwen4Engine::moe_cache_route(const Q4LayerWeights& lw, int M) {
     if (lw.moe_layer == 0) { ++moe_stats_.dec_steps; moe_stats_.dec_tokens += (uint64_t)M; }
 
     if (!plan.loads.empty()) {
-        const bool via_bcs = l0_.has_copy_engine();
-        if (via_bcs) l0_.event_host_reset(moe_ev_load(l0_, 0));   // the step was drained (l0_.sync above): nothing refers to it
-        const uint8_t* const* srcs = moe_tier_sources(mc, plan.loads, -1);
-        moe_cache_issue_loads(mc, plan.loads, via_bcs, false, via_bcs ? moe_ev_load(l0_, 0) : nullptr, srcs);
-        moe_loads_pending_ = via_bcs;
+        if (defer_loads) {
+            if (moe_deferred_idx_ >= 0) throw std::logic_error("moe_cache_route: deferred loads already pending");
+            moe_deferred_idx_ = lw.moe_cache_idx;
+            moe_deferred_loads_ = std::move(plan.loads);
+        } else {
+            moe_cache_issue_decode_loads(mc, plan.loads);
+        }
     }
     l0_.h2d(d_slot_ids_, h_slot_ids_, (size_t)P * sizeof(int));
     } catch (...) {
@@ -5141,24 +5409,11 @@ void Qwen4Engine::moe_cache_prefill(const Q4LayerWeights& lw, void* x, int M, in
     }
     // BCS(j): wave j's copies. WAR: the copy engine waits until wave `fence` (newest earlier wave that still reads a victim
     // slot) has finished on the compute list. RAW: the last copy signals ev_load[j], which the compute list waits on.
+    int last_ring_wave[2] = {-1, -1};
     auto stage = [&](int j) {
         if (j >= nw || moe_waves_[j].loads.empty()) return;
         const auto& wv = moe_waves_[j];
-        const uint8_t* const* srcs = nullptr;
-        if (moe_tier_) {   // tier-3 reads land in ring half j & 1: wait until the copies of wave j - 2 (same half) have read it
-            if (j >= 2 && !moe_waves_[j - 2].loads.empty()) {
-                if (via_bcs) l0_.event_host_sync(moe_ev_load(l0_, j - 2)); else l0_.sync();
-            }
-            if (!warm_admit.empty()) {
-                std::vector<uint8_t> admit_w(wv.loads.size(), 0);
-                for (size_t i = 0; i < wv.loads.size(); ++i) admit_w[i] = warm_admit[wv.loads[i].key % E];
-                srcs = moe_tier_sources(mc, wv.loads, j & 1, admit_w.data());
-            } else {
-                srcs = moe_tier_sources(mc, wv.loads, j & 1);
-            }
-        }
-        if (via_bcs && wv.fence >= 0) l0_.bcs_wait(moe_ev_done(l0_, wv.fence));
-        moe_cache_issue_loads(mc, wv.loads, via_bcs, true, via_bcs ? moe_ev_load(l0_, j) : nullptr, srcs);
+        moe_cache_stage_prefill_wave(mc, lw.moe_layer, wv.loads, j, wv.fence, via_bcs, warm_admit, last_ring_wave);
     };
     auto gather = [&](int j) {   // reads activations only: safe before the wave's experts have landed
         const auto& wv = moe_waves_[j];
@@ -5191,15 +5446,15 @@ void Qwen4Engine::moe_cache_prefill(const Q4LayerWeights& lw, void* x, int M, in
     };
     moe_stats_.pre_waves += (uint64_t)nw;
     if (via_bcs) {
-        // Wave 0 (hits) needs no copy. The copy engine stays one wave ahead of the compute list.
-        stage(1);
+        // Queue resident wave 0 first so CCS starts immediately; the copy engine then stays one wave ahead.
         gather(0); expert_gemms(0); wave_done(0);
+        stage(1);
         for (int j = 1; j < nw; ++j) {
-            stage(j + 1);
             gather(j);
             if (!moe_waves_[j].loads.empty()) l0_.ccs_wait(moe_ev_load(l0_, j));
             expert_gemms(j);
             wave_done(j);
+            stage(j + 1);
         }
     } else {
         // No copy engine: the copies queue on the in-order compute list right before their wave.
@@ -5258,9 +5513,14 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
     const uint64_t sx_b    = (uint64_t)chunk_size * sizeof(float);
     const uint64_t p_chunk = (uint64_t)chunk_size * top_k;
     const uint64_t tiles_one_b = (p_chunk / 32 + E + 1) * 3 * sizeof(int);
-    auto sc_bytes = [&](int sc) -> uint64_t {
+    // page_state: hc/blk/inj of chunks 1..sc-1 live in pinned host and bounce through one device buffer.
+    // exp/topk/xi8 stay per chunk: every chunk consumes a loaded expert wave before the next wave evicts it.
+    auto sc_bytes = [&](int sc, bool page_state) -> uint64_t {
         const uint64_t p_sc = (uint64_t)sc * p_chunk;
-        return (uint64_t)(sc - 1) * (hc_b + blk_b + inj_b + topkw_b + shg_b + exp_b) +
+        const uint64_t state = page_state ? (hc_b + blk_b + inj_b)
+                                          : (uint64_t)(sc - 1) * (hc_b + blk_b + inj_b);
+        return state +
+               (uint64_t)(sc - 1) * (exp_b + topkw_b + shg_b) +
                (uint64_t)sc * (xi8_b + sx_b) +
                (uint64_t)sc * chunk_size * sizeof(int) +       // positions
                p_sc * sizeof(int) +                            // topk ids
@@ -5269,8 +5529,10 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                (uint64_t)sc * 64 * sizeof(int);                // wave tile counts
     };
 
-    constexpr uint64_t kL0Margin = 1024ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kL0MarginStandalone = 1024ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kL0MarginMoe = 256ULL * 1024ULL * 1024ULL;
     constexpr uint64_t kExtraSlack = 8ULL * 1024ULL * 1024ULL;
+    const uint64_t kL0Margin = (moe_slots_ > 0) ? kL0MarginMoe : kL0MarginStandalone;
     if (l0_.total_vram_bytes_ == 0) return 0; // fail closed: unknown VRAM falls back to chunk-major prefill
     // Map any demand-paged VMEM KV pages needed for this span before sizing layer-major scratch so
     // alloc_device_bytes_ reflects actual mapped KV and TempDevs can safely borrow unmapped KV reserve.
@@ -5278,10 +5540,17 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
     const uint64_t avail_vram = (l0_.total_vram_bytes_ > l0_.alloc_device_bytes_ + kL0Margin + kExtraSlack)
         ? (l0_.total_vram_bytes_ - l0_.alloc_device_bytes_ - kL0Margin - kExtraSlack)
         : 0;
-    int max_sc = 0;
+    int sc_res = 0, sc_page = 0;
     for (int sc = n_cand; sc >= 2; --sc) {
-        if (sc_bytes(sc) <= avail_vram) { max_sc = sc; break; }
+        if (sc_bytes(sc, false) <= avail_vram) { sc_res = sc; break; }
     }
+    for (int sc = n_cand; sc >= 2; --sc) {
+        if (sc_bytes(sc, true) <= avail_vram) { sc_page = sc; break; }
+    }
+    auto n_groups = [&](int sc) -> int { return sc < 2 ? n_cand : (n_cand + sc - 1) / sc; };
+    // Page hc/blk/inj only when it cuts the number of full-model passes; otherwise the extra PCIe traffic is pure cost.
+    const bool page_state = sc_page >= 2 && n_groups(sc_page) < n_groups(sc_res);
+    const int max_sc = page_state ? sc_page : sc_res;
     if (max_sc < 2) return 0;
 
     struct TempDevs {
@@ -5364,15 +5633,54 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
         const size_t tiles_cap   = (size_t)sc * ((size_t)chunk_size * top_k / 32 + E + 1) * 3 * sizeof(int);
         const size_t nt_bytes    = (size_t)sc * 64 * sizeof(int);
 
+        struct HostPages {
+            L0Runtime& l0;
+            bool& fatal;
+            std::vector<void*> ptrs;
+            HostPages(L0Runtime& r, bool& f) : l0(r), fatal(f) {}
+            ~HostPages() noexcept {
+                if (fatal) return;   // DMA drain is unproven: intentionally retain pinned host memory
+                for (void* p : ptrs) {
+                    try { l0.free_host(p); } catch (...) { fatal = true; break; }
+                }
+            }
+            void* alloc(size_t n) {
+                void* p = l0.alloc_host(n, 4096);
+                try { ptrs.push_back(p); } catch (...) {
+                    try { l0.free_host(p); } catch (...) { fatal = true; }
+                    throw;
+                }
+                return p;
+            }
+        };
+        HostPages hp(l0_, fatal_dma_fault_);
         TempDevs td(l0_, fatal_dma_fault_);
         std::vector<void*> hc_buf((size_t)sc), blk_buf((size_t)sc), inj_buf((size_t)sc), topk_w_buf((size_t)sc),
                            sh_gate_buf((size_t)sc), exp_out_buf((size_t)sc), xi8_buf((size_t)sc), sx_buf((size_t)sc);
+        std::vector<void*> host_hc((size_t)sc, nullptr), host_blk((size_t)sc, nullptr), host_inj((size_t)sc, nullptr);
+        void* bounce_hc = nullptr;
+        void* bounce_blk = nullptr;
+        void* bounce_inj = nullptr;
         hc_buf[0] = d_hc_state_; blk_buf[0] = d_blk_out_; inj_buf[0] = d_hc_inj_;
         topk_w_buf[0] = d_topk_w_; sh_gate_buf[0] = d_sh_gate_; exp_out_buf[0] = d_exp_out_;
+        if (page_state) {
+            bounce_hc = td.alloc(hc_bytes);
+            bounce_blk = td.alloc(blk_bytes);
+            bounce_inj = td.alloc(inj_bytes);
+        }
         for (int c = 1; c < sc; ++c) {
-            hc_buf[(size_t)c] = td.alloc(hc_bytes);
-            blk_buf[(size_t)c] = td.alloc(blk_bytes);
-            inj_buf[(size_t)c] = td.alloc(inj_bytes);
+            if (page_state) {
+                hc_buf[(size_t)c] = bounce_hc;
+                blk_buf[(size_t)c] = bounce_blk;
+                inj_buf[(size_t)c] = bounce_inj;
+                host_hc[(size_t)c] = hp.alloc(hc_bytes);
+                host_blk[(size_t)c] = hp.alloc(blk_bytes);
+                host_inj[(size_t)c] = hp.alloc(inj_bytes);
+            } else {
+                hc_buf[(size_t)c] = td.alloc(hc_bytes);
+                blk_buf[(size_t)c] = td.alloc(blk_bytes);
+                inj_buf[(size_t)c] = td.alloc(inj_bytes);
+            }
             topk_w_buf[(size_t)c] = td.alloc(topkw_bytes);
             sh_gate_buf[(size_t)c] = td.alloc(shg_bytes);
             exp_out_buf[(size_t)c] = td.alloc(exp_bytes);
@@ -5399,6 +5707,22 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                 dma_guard.disarm();
             }
 
+            // Paged chunks share one device bounce. stage_out finishes the copy before the bounce is reused.
+            auto stage_in = [&](int c) {
+                if (!page_state || c == 0) return;
+                l0_.h2d(bounce_hc, host_hc[(size_t)c], hc_bytes);
+                l0_.h2d(bounce_blk, host_blk[(size_t)c], blk_bytes);
+                l0_.h2d(bounce_inj, host_inj[(size_t)c], inj_bytes);
+                l0_.sync();
+            };
+            auto stage_out = [&](int c) {
+                if (!page_state || c == 0) return;
+                l0_.d2h(host_hc[(size_t)c], bounce_hc, hc_bytes);
+                l0_.d2h(host_blk[(size_t)c], bounce_blk, blk_bytes);
+                l0_.d2h(host_inj[(size_t)c], bounce_inj, inj_bytes);
+                l0_.sync();
+            };
+
             std::vector<std::vector<uint16_t>> h_lm_ple_in((size_t)sc);
             for (int c = 0; c < sc; ++c) {
                 const int Mc = c_len[(size_t)c];
@@ -5409,6 +5733,7 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                 l0_.launch(k_embed_rep4_, (uint32_t)((H + 255) / 256), (uint32_t)Mc, 1, 256, 1, 1,
                            d_emb_in_, hc_buf[(size_t)c], H);
                 l0_.sync();
+                stage_out(c);
             }
 
             auto run_chunk_layer = [&](const Q4LayerWeights& lw, int l, int c) {
@@ -5535,7 +5860,11 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                 }
                 const auto& lw = layers_[(size_t)l];
                 const int I = lw.sh_down.K;
-                for (int c = 0; c < sc; ++c) run_chunk_layer(lw, l, c);
+                for (int c = 0; c < sc; ++c) {
+                    stage_in(c);
+                    run_chunk_layer(lw, l, c);
+                    stage_out(c);
+                }
                 if (l == cfg_.ple_layer_idx) {
                     h_lm_ple_in.clear();
                     h_lm_ple_in.shrink_to_fit();
@@ -5701,24 +6030,11 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                     if (via_bcs) {
                         for (int w = 0; w < nw; ++w) { l0_.event_host_reset(moe_ev_load(l0_, w)); l0_.event_host_reset(moe_ev_done(l0_, w)); }
                     }
+                    int last_ring_wave[2] = {-1, -1};
                     auto stage = [&](int j) {
                         if (j >= nw || waves[(size_t)j].loads.empty()) return;
                         const auto& wv = waves[(size_t)j];
-                        const uint8_t* const* srcs = nullptr;
-                        if (moe_tier_) {
-                            if (j >= 2 && !waves[(size_t)j - 2].loads.empty()) {
-                                if (via_bcs) l0_.event_host_sync(moe_ev_load(l0_, j - 2)); else l0_.sync();
-                            }
-                            if (!warm_admit.empty()) {
-                                std::vector<uint8_t> admit_w(wv.loads.size(), 0);
-                                for (size_t i = 0; i < wv.loads.size(); ++i) admit_w[i] = warm_admit[(size_t)(wv.loads[i].key % E)];
-                                srcs = moe_tier_sources(mc, wv.loads, j & 1, admit_w.data());
-                            } else {
-                                srcs = moe_tier_sources(mc, wv.loads, j & 1);
-                            }
-                        }
-                        if (via_bcs && wv.fence >= 0) l0_.bcs_wait(moe_ev_done(l0_, wv.fence));
-                        moe_cache_issue_loads(mc, wv.loads, via_bcs, true, via_bcs ? moe_ev_load(l0_, j) : nullptr, srcs);
+                        moe_cache_stage_prefill_wave(mc, lw.moe_layer, wv.loads, j, wv.fence, via_bcs, warm_admit, last_ring_wave);
                     };
                     auto gather_c = [&](int j, int c) {
                         const int rows = wave_rows1[(size_t)c][(size_t)j] - wave_rows0[(size_t)c][(size_t)j];
@@ -5754,11 +6070,10 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                         if (moe_debug_) { l0_.sync(); l0_.sync_bcs(); }
                     };
                     if (via_bcs) {
-                        stage(1);
                         for (int c = 0; c < sc; ++c) { gather_c(0, c); expert_gemms_c(0, c); }
                         wave_done(0);
+                        stage(1);
                         for (int j = 1; j < nw; ++j) {
-                            stage(j + 1);
                             int c0 = -1;
                             for (int c = 0; c < sc; ++c) {
                                 if (wave_rows1[(size_t)c][(size_t)j] > wave_rows0[(size_t)c][(size_t)j]) { c0 = c; break; }
@@ -5768,6 +6083,7 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                             if (c0 >= 0) expert_gemms_c(j, c0);
                             for (int c = c0 + 1; c < sc; ++c) { gather_c(j, c); expert_gemms_c(j, c); }
                             wave_done(j);
+                            stage(j + 1);
                         }
                     } else {
                         for (int j = 0; j < nw; ++j) {
@@ -5783,9 +6099,11 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
 
                 for (int c = 0; c < sc; ++c) {
                     const int Mc = c_len[(size_t)c];
+                    stage_in(c);
                     l0_.launch(k_moe_red_sh_, (uint32_t)(((H + 7) / 8 + 255) / 256), (uint32_t)Mc, 1, 256, 1, 1,
                                exp_out_buf[(size_t)c], topk_w_buf[(size_t)c], blk_buf[(size_t)c], sh_gate_buf[(size_t)c], d_sh_out_, H, cfg_.top_k);
                     l0_.d2d(blk_buf[(size_t)c], d_sh_out_, (size_t)Mc * H * 2);
+                    stage_out(c);
                 }
             }
 
@@ -5796,6 +6114,7 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                 std::vector<int> c_pos((size_t)chunk_size);
                 for (int c = 0; c < sc; ++c) {
                     const int Mc = c_len[(size_t)c];
+                    stage_in(c);
                     l0_.launch(k_hc_comb_only_, (uint32_t)((H + 255) / 256), (uint32_t)Mc, 1, 256, 1, 1,
                                hc_buf[(size_t)c], blk_buf[(size_t)c], inj_buf[(size_t)c], H);
                     if (c > 0) {
@@ -5810,6 +6129,7 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
             if (run_lm) {
                 const int c = sc - 1;
                 const int M_last = c_len[(size_t)c];
+                stage_in(c);
                 l0_.launch(k_hc_comb_only_, (uint32_t)((H + 255) / 256), (uint32_t)M_last, 1, 256, 1, 1,
                            hc_buf[(size_t)c], blk_buf[(size_t)c], inj_buf[(size_t)c], H);
                 void* src_hc = static_cast<uint16_t*>(hc_buf[(size_t)c]) + (size_t)(M_last - 1) * cfg_.hc_dim();

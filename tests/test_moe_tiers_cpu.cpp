@@ -99,6 +99,21 @@ static void test_host_tier() {
     std::puts("host tier: model match over 20000 ops, invariants hold");
 }
 
+static void test_row_region_alignment_math() {
+    const size_t ps[] = {0, 1, 2, 7, 511, 512, 4095, 4096, 4097, 4098, 8191, 8192, 8193, 10240, 12296};
+    CHECK(moe_row_region_bytes(0) == 0);
+    for (size_t per : ps) {
+        const size_t got = moe_row_region_bytes(per);
+        if (per == 0) continue;
+        CHECK(got % kMoeIoAlign == 0);
+        size_t want = 0;
+        for (size_t skew = 0; skew < kMoeIoAlign; ++skew) want = std::max(want, moe_align_up(skew + per));
+        CHECK(got >= want);
+        CHECK(got == want);   // tight: per + 4095 already reaches the worst skew before rounding
+    }
+    std::puts("row-region alignment math: exact tight 4 KiB multiples for unaligned rows");
+}
+
 // ---- tier-3 reads over a synthetic shard -------------------------------------------------------------------------------
 struct Shard {
     std::string path;
@@ -247,9 +262,14 @@ static void test_probe_and_failures(const std::string& dir) {
     std::remove(sh.path.c_str());
     Shard un = make_shard(dir, 2, 8, {4096, 8192}, 777, false);
     {
+        const bool direct = o_direct_ok(un.path);
         MoeTierStore st(8, un.cold, {un.path}, 4, 4, heap_alloc, un.bytes.data() + un.cold[0][0].base_off, 2);
-        CHECK(st.mode() == MoeIoMode::Buffered);   // per-expert bytes are not 4 KiB multiples
-        CHECK(throws([&] { MoeTierStore bad(8, un.cold, {un.path}, 4, 4, heap_alloc, nullptr, 2, "direct"); }));
+        CHECK(st.mode() == (direct ? MoeIoMode::Direct : MoeIoMode::Buffered));   // unaligned rows no longer force buffered mode
+        const int ex[1] = {5};
+        std::vector<const uint8_t*> out((size_t)un.T);
+        st.resolve_decode(1, ex, 1, out.data());
+        check_expert(un, 1, ex[0], out.data());
+        if (!direct) CHECK(throws([&] { MoeTierStore bad(8, un.cold, {un.path}, 4, 4, heap_alloc, nullptr, 2, "direct"); }));
     }
     CHECK(throws([&] { MoeTierStore bad(8, un.cold, {un.path}, 4, 4, heap_alloc, nullptr, 2, "nonsense"); }));
     CHECK(throws([&] { MoeTierStore bad(8, un.cold, {un.path + ".missing"}, 4, 4, heap_alloc, nullptr, 2); }));
@@ -467,6 +487,303 @@ static void test_bad_alloc_partial_admission_rollback(const std::string& dir) {
 }
 
 
+// Exact-EOF shard: row t starts after row t-1's expert array; the final byte of the final expert is the file's final byte.
+static Shard make_eof_shard(const std::string& dir, int L, int E, const std::vector<size_t>& per_expert,
+                            uint64_t first_off, const std::string& tag) {
+    Shard s;
+    s.L = L; s.E = E; s.T = (int)per_expert.size();
+    s.path = dir + "/xe_tier_test_eof_" + tag + ".bin";
+    s.cold.assign((size_t)L, {});
+    uint64_t off = first_off;
+    std::vector<std::vector<MoeColdRow>> one(1);
+    for (int t = 0; t < s.T; ++t) {
+        one[0].push_back({0, off, per_expert[(size_t)t]});
+        off += (uint64_t)E * per_expert[(size_t)t];
+    }
+    for (int l = 0; l < L; ++l) s.cold[(size_t)l] = one[0];
+    s.bytes.resize((size_t)off);
+    std::mt19937_64 rng(19 + (uint64_t)first_off);
+    for (auto& b : s.bytes) b = (uint8_t)rng();
+    std::ofstream(s.path, std::ios::binary | std::ios::trunc).write(reinterpret_cast<const char*>(s.bytes.data()), (std::streamsize)s.bytes.size());
+    return s;
+}
+
+static bool throws_short_read(const std::function<void()>& f) {
+    try { f(); } catch (const std::exception& ex) { return std::string(ex.what()).find("short pread") != std::string::npos; }
+    return false;
+}
+
+static void test_unaligned_direct_and_eof(const std::string& dir, bool direct_available) {
+    const std::vector<size_t> flash_rows{10240, 12296, 2048, 4097, 4098, 8191, 137};
+    const int L = 2, E = 5;
+    std::vector<const char*> modes{"buffered"};
+    if (direct_available) modes.insert(modes.end(), {"direct", "bounce"});
+    for (const char* mode : modes) {
+        Shard sh = make_shard(dir, L, E, flash_rows, 1234, true);   // already-unaligned Flash-Next-like row sizes
+        MoeTierStore st(E, sh.cold, {sh.path}, 12, 4, heap_alloc, nullptr, 3, mode);
+        std::vector<const uint8_t*> out((size_t)sh.T);
+        for (int l = 0; l < L; ++l) {
+            for (int e = 0; e < E; ++e) {
+                const int ex[1] = {e};
+                st.resolve_decode(l, ex, 1, out.data());
+                check_expert(sh, l, e, out.data());
+            }
+        }
+        std::remove(sh.path.c_str());
+    }
+    std::puts("unaligned rows: byte-exact in every available I/O mode");
+
+    // EOF remainders that are not filesystem-block multiples. There are zero bytes after the last expert's last byte.
+    const int rems[] = {1, 7, 511, 512, 513, 2048, 4095};
+    const std::vector<size_t> rows{4097, 137, 8191};
+    uint64_t span = 0;
+    for (size_t p : rows) span += (uint64_t)E * p;
+    for (int rem : rems) {
+        uint64_t first = 0;
+        for (uint64_t cand = 1; cand < 2 * kMoeIoAlign; ++cand) {
+            if ((int)((cand + span) % kMoeIoAlign) == rem) { first = cand; break; }
+        }
+        CHECK(first != 0);
+        const std::string tag = std::to_string(rem);
+        Shard sh = make_eof_shard(dir, 1, E, rows, first, tag);
+        CHECK((int)(sh.bytes.size() % kMoeIoAlign) == rem);
+        for (const char* mode : modes) {
+            MoeTierStore st(E, sh.cold, {sh.path}, 8, 4, heap_alloc, nullptr, 2, mode);
+            const int ex[1] = {E - 1};
+            std::vector<const uint8_t*> out((size_t)sh.T);
+            st.resolve_decode(0, ex, 1, out.data());
+            check_expert(sh, 0, E - 1, out.data());
+        }
+        // One byte short must fail closed in every mode, including the O_DIRECT EOF fallback.
+        std::ofstream(sh.path, std::ios::binary | std::ios::trunc).write(reinterpret_cast<const char*>(sh.bytes.data()), (std::streamsize)sh.bytes.size() - 1);
+        for (const char* mode : modes) {
+            MoeTierStore st(E, sh.cold, {sh.path}, 8, 4, heap_alloc, nullptr, 2, mode);
+            const int ex[1] = {E - 1};
+            std::vector<const uint8_t*> out((size_t)sh.T);
+            CHECK(throws_short_read([&] { st.resolve_decode(0, ex, 1, out.data()); }));
+        }
+        std::remove(sh.path.c_str());
+    }
+    std::puts("exact unaligned EOF: byte-exact reads, one-byte truncation throws short pread");
+
+    // Direct reusable-range helper: stream a large unaligned tensor in chunks, then exact EOF and fallback behavior.
+    {
+        const size_t total = 3 * 65536 + 12345;
+        const uint64_t base = 1237;
+        std::string path = dir + "/xe_tier_test_range.bin";
+        std::vector<uint8_t> bytes((size_t)base + total);
+        std::mt19937_64 rng(23);
+        for (auto& b : bytes) b = (uint8_t)rng();
+        std::ofstream(path, std::ios::binary | std::ios::trunc).write(reinterpret_cast<const char*>(bytes.data()), (std::streamsize)bytes.size());
+        const int fb = ::open(path.c_str(), O_RDONLY);
+        CHECK(fb >= 0);
+        const int fd = ::open(path.c_str(), O_RDONLY | O_DIRECT);
+        uint8_t* buf = nullptr;
+        const size_t chunk_cap = 32768 + 4097;
+        CHECK(posix_memalign(reinterpret_cast<void**>(&buf), kMoeIoAlign, moe_row_region_bytes(chunk_cap)) == 0);
+        bool direct_ok = true;
+        size_t done = 0, cno = 0;
+        while (done < total) {
+            const size_t len = std::min(chunk_cap, total - done);
+            size_t skew = 999999;
+            moe_pread_range_exact(fd, fb, base + done, len, buf, moe_row_region_bytes(chunk_cap), skew, direct_ok);
+            CHECK(skew == ((base + done) % kMoeIoAlign) || (!direct_ok && skew == 0));
+            CHECK(std::memcmp(buf + skew, bytes.data() + base + done, len) == 0);
+            done += len;
+            ++cno;
+        }
+        CHECK(cno > 1);
+        // Forced buffered fallback: bytes move to offset zero and direct_ok is respected.
+        direct_ok = false;
+        size_t skew = 77;
+        moe_pread_range_exact(fd, fb, base + 17, 4097, buf, moe_row_region_bytes(chunk_cap), skew, direct_ok);
+        CHECK(skew == 0);
+        CHECK(std::memcmp(buf, bytes.data() + base + 17, 4097) == 0);
+        // Truncated range throws.
+        const size_t sz = bytes.size();
+        std::ofstream(path, std::ios::binary | std::ios::trunc).write(reinterpret_cast<const char*>(bytes.data()), (std::streamsize)sz - 1);
+        direct_ok = true;
+        CHECK(throws_short_read([&] { size_t sk = 0; moe_pread_range_exact(fd, fb, base + total - 4097, 4097, buf, moe_row_region_bytes(chunk_cap), sk, direct_ok); }));
+        std::free(buf);
+        if (fd >= 0) ::close(fd);
+        ::close(fb);
+        std::remove(path.c_str());
+    }
+    std::puts("moe_pread_range_exact: multi-chunk unaligned, exact EOF, truncation and fallback pass");
+}
+
+static void check_plan_bytes(const Shard& sh, int layer, const std::vector<int>& experts,
+                             const std::vector<const uint8_t*>& out, const std::vector<int>& idxs) {
+    for (int i : idxs) check_expert(sh, layer, experts[(size_t)i], &out[(size_t)i * sh.T]);
+}
+
+static void test_io_plan_pipelining_and_rollback(const std::string& dir, bool direct_available) {
+    // Decode plans: hits are valid before I/O starts, and expert-by-expert slices produce exact bytes.
+    {
+        Shard sh = make_shard(dir, 2, 8, {4097, 8191}, 999, true);
+        MoeTierStore st(8, sh.cold, {sh.path}, 10, 4, heap_alloc, nullptr, 2, "buffered");
+        const int warm[2] = {0, 1};
+        std::vector<const uint8_t*> tmp(2 * sh.T);
+        st.resolve_decode(1, warm, 2, tmp.data());
+        const auto h0 = st.stats_decode().t2_hits;
+        const auto r0 = st.stats_decode().t3_reads;
+
+        const int ex[4] = {0, 2, 1, 3};   // hit, miss, hit, miss
+        std::vector<int> experts(ex, ex + 4);
+        std::vector<const uint8_t*> out(4 * sh.T);
+        MoeIoPlan io;
+        st.prepare_decode(1, experts.data(), 4, out.data(), io);
+        CHECK(io.ready[0] == 1 && io.ready[1] == 0 && io.ready[2] == 1 && io.ready[3] == 0);
+        CHECK(io.n_t3 == 2 && !io.uses_ring && io.host_mutated);
+        check_plan_bytes(sh, 1, experts, out, {0, 2});   // hits valid before any start_decode_io
+        CHECK(st.start_decode_io(io, 1, 2));
+        st.finish_io();
+        CHECK(st.start_decode_io(io, 3, 4));
+        check_plan_bytes(sh, 1, experts, out, {1});
+        st.finish_io();
+        check_plan_bytes(sh, 1, experts, out, {0, 1, 2, 3});
+        CHECK(st.stats_decode().t2_hits == h0 + 2);
+        CHECK(st.stats_decode().t3_reads == r0 + 2);
+
+        std::vector<const uint8_t*> hitout(2 * sh.T);
+        MoeIoPlan hits;
+        st.prepare_decode(1, warm, 2, hitout.data(), hits);
+        CHECK(hits.n_t3 == 0);
+        CHECK(!st.start_decode_io(hits, 0, 2));
+        st.finish_io();
+        check_plan_bytes(sh, 1, std::vector<int>(warm, warm + 2), hitout, {0, 1});
+
+        const int cold[3] = {4, 5, 6};
+        std::vector<const uint8_t*> missout(3 * sh.T);
+        MoeIoPlan misses;
+        st.prepare_decode(1, cold, 3, missout.data(), misses);
+        CHECK(misses.n_t3 == 3);
+        st.run_decode_io(misses, 0, 3);
+        check_plan_bytes(sh, 1, std::vector<int>(cold, cold + 3), missout, {0, 1, 2});
+        st.host().check_invariants();
+        std::remove(sh.path.c_str());
+    }
+    std::puts("io-plan decode: hit/miss slicing, all-hit fast path, all-miss path and stats pass");
+
+    // Prefill cold warming: admissions never touch the ring, later decode is entirely tier-2 resident.
+    {
+        Shard sh = make_shard(dir, 2, 8, {4097, 8191}, 999, true);
+        MoeTierStore st(8, sh.cold, {sh.path}, 6, 4, heap_alloc, nullptr, 2, "buffered");
+        const int ex[4] = {0, 1, 2, 3};
+        const uint8_t admit[4] = {1, 1, 1, 1};
+        std::vector<const uint8_t*> out(4 * sh.T);
+        MoeIoPlan io;
+        st.prepare_prefill(1, ex, 4, 0, out.data(), io, admit);
+        CHECK(!io.uses_ring);
+        CHECK(io.n_admitted == io.n_t3 && io.n_t3 == 4);
+        st.run_prefill_io(io, 0, 4);
+        check_plan_bytes(sh, 1, std::vector<int>(ex, ex + 4), out, {0, 1, 2, 3});
+        CHECK(st.stats_prefill().t2_admits == 4);
+        MoeIoPlan dec;
+        std::vector<const uint8_t*> dout(4 * sh.T);
+        st.prepare_decode(1, ex, 4, dout.data(), dec);
+        CHECK(dec.n_t3 == 0);
+        CHECK(!st.start_decode_io(dec, 0, 4));
+        check_plan_bytes(sh, 1, std::vector<int>(ex, ex + 4), dout, {0, 1, 2, 3});
+        std::remove(sh.path.c_str());
+    }
+
+    // Partial warming spills the rest into the ring. Slices spanning interleaved hits/misses stay byte-exact.
+    {
+        Shard sh = make_shard(dir, 2, 8, {4097, 8191}, 999, true);
+        MoeTierStore st(8, sh.cold, {sh.path}, 4, 4, heap_alloc, nullptr, 2, "buffered");
+        const int warm[2] = {0, 1};
+        std::vector<const uint8_t*> tmp(2 * sh.T);
+        st.resolve_decode(1, warm, 2, tmp.data());
+        std::map<int, int> warm_slots;
+        for (int e : warm) warm_slots[e] = st.host().lookup(8 + e);
+        const int ex[5] = {2, 0, 3, 4, 5};       // admit, hit, admit, ring, ring
+        const uint8_t admit[5] = {1, 0, 1, 1, 1};
+        std::vector<int> experts(ex, ex + 5);
+        std::vector<const uint8_t*> out(5 * sh.T);
+        MoeIoPlan io;
+        st.prepare_prefill(1, experts.data(), 5, 1, out.data(), io, admit);
+        CHECK(io.ready[0] == 0 && io.ready[1] == 1 && io.ready[2] == 0 && io.ready[3] == 0 && io.ready[4] == 0);
+        CHECK(io.uses_ring);
+        CHECK(io.n_admitted == 2 && io.n_t3 == 4);
+        check_plan_bytes(sh, 1, experts, out, {1});
+        CHECK(st.start_prefill_io(io, 0, 3));   // two admissions with an interleaved hit
+        st.finish_io();
+        CHECK(st.start_prefill_io(io, 3, 5));   // ring half
+        st.finish_io();
+        check_plan_bytes(sh, 1, experts, out, {0, 1, 2, 3, 4});
+        for (int e : warm) CHECK(st.host().lookup(8 + e) == warm_slots[e]);
+        CHECK(st.host().lookup(8 + 4) == -1 && st.host().lookup(8 + 5) == -1);
+        st.host().check_invariants();
+        std::remove(sh.path.c_str());
+    }
+
+    // Unaligned O_DIRECT warm admission becomes a decode tier-2 hit.
+    if (direct_available) {
+        Shard sh = make_shard(dir, 1, 6, {10240, 4097}, 1234, true);
+        MoeTierStore st(6, sh.cold, {sh.path}, 3, 2, heap_alloc, nullptr, 2, "direct");
+        const int ex[1] = {4};
+        const uint8_t admit[1] = {1};
+        std::vector<const uint8_t*> out((size_t)sh.T);
+        MoeIoPlan io;
+        st.prepare_prefill(0, ex, 1, 0, out.data(), io, admit);
+        st.run_prefill_io(io, 0, 1);
+        check_expert(sh, 0, 4, out.data());
+        MoeIoPlan dec;
+        st.prepare_decode(0, ex, 1, out.data(), dec);
+        CHECK(dec.n_t3 == 0 && dec.ready[0] == 1);
+        check_expert(sh, 0, 4, out.data());
+        std::remove(sh.path.c_str());
+    }
+    std::puts("io-plan prefill: cold warming, partial ring spill, sliced interleaved I/O and admissions pass");
+
+    // Async pool contract: drain is safe in flight, a second start is fail-closed, and truncated finish_io recovers via reset().
+    {
+        Shard sh = make_shard(dir, 2, 8, {4096, 8192}, 777, true);
+        MoeTierStore st(8, sh.cold, {sh.path}, 8, 4, heap_alloc, nullptr, 2, "buffered");
+        const int ex[2] = {0, 1};
+        std::vector<const uint8_t*> out(2 * sh.T);
+        MoeIoPlan io;
+        st.prepare_decode(1, ex, 2, out.data(), io);
+        CHECK(st.start_decode_io(io, 0, 2));
+        CHECK(throws([&] { st.start_decode_io(io, 0, 2); }));
+        st.drain_io_noexcept();
+        st.reset();
+
+        const auto& row = sh.cold[1][1];
+        const uint64_t keep = row.base_off + 1ULL * row.per_expert;
+        std::ofstream(sh.path, std::ios::binary | std::ios::trunc).write(reinterpret_cast<const char*>(sh.bytes.data()), (std::streamsize)keep);
+        MoeIoPlan bad;
+        st.prepare_decode(1, ex, 2, out.data(), bad);
+        CHECK(st.start_decode_io(io, 0, 0) == false);   // empty slices are no-ops even while a valid plan exists
+        if (st.start_decode_io(bad, 0, 2)) {
+            CHECK(throws([&] { st.finish_io(); }));
+        }
+        st.reset();
+        std::ofstream(sh.path, std::ios::binary | std::ios::trunc).write(reinterpret_cast<const char*>(sh.bytes.data()), (std::streamsize)sh.bytes.size());
+        const int valid[1] = {1};
+        std::vector<const uint8_t*> good((size_t)sh.T);
+        st.resolve_decode(1, valid, 1, good.data());
+        check_expert(sh, 1, valid[0], good.data());
+
+        MoeIoPlan pb;
+        const uint8_t admit[1] = {1};
+        st.prepare_prefill(1, valid, 1, 0, good.data(), pb, admit);
+        // A hit now has no tier-3 job; force a miss for the failure path by resetting first.
+        st.reset();
+        std::ofstream(sh.path, std::ios::binary | std::ios::trunc).write(reinterpret_cast<const char*>(sh.bytes.data()), (std::streamsize)keep);
+        st.prepare_prefill(1, valid, 1, 0, good.data(), pb, admit);
+        if (st.start_prefill_io(pb, 0, 1)) CHECK(throws([&] { st.finish_io(); }));
+        st.reset();
+        std::ofstream(sh.path, std::ios::binary | std::ios::trunc).write(reinterpret_cast<const char*>(sh.bytes.data()), (std::streamsize)sh.bytes.size());
+        st.resolve_decode(1, valid, 1, good.data());
+        check_expert(sh, 1, valid[0], good.data());
+        st.host().check_invariants();
+        std::remove(sh.path.c_str());
+    }
+    std::puts("io-plan rollback: drain in flight, active-start rejection, truncated finish and reset recovery pass");
+}
+
 static void test_imported_host_lifecycle(const std::string& dir) {
     // Case 1: every tier-2 chunk and the ring import successfully; destruction releases exactly those allocations.
     {
@@ -567,10 +884,13 @@ int main() {
     const bool direct = o_direct_ok(probe.path);
     std::remove(probe.path.c_str());
     std::printf("tier-3 reads over %s (O_DIRECT %s)\n", dir.c_str(), direct ? "available" : "NOT available: direct and bounce modes skipped");
+    test_row_region_alignment_math();
     test_mode(dir, "buffered", true);
     test_mode(dir, "buffered", false);
-    if (direct) { test_mode(dir, "direct", true); test_mode(dir, "bounce", true); }
+    if (direct) { test_mode(dir, "direct", true); test_mode(dir, "direct", false); test_mode(dir, "bounce", true); test_mode(dir, "bounce", false); }
     test_probe_and_failures(dir);
+    test_unaligned_direct_and_eof(dir, direct);
+    test_io_plan_pipelining_and_rollback(dir, direct);
     test_fault_injection_rollback(dir);
     test_prefill_warm_fill(dir);
     test_bad_alloc_partial_admission_rollback(dir);

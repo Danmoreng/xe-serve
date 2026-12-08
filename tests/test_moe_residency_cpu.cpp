@@ -12,6 +12,7 @@
 // What a failure means: a planner bug that would load the wrong expert into a slot, overwrite a slot a kernel still
 // reads, evict an expert the same decode step needs, or let one prefill chunk flush the cache.
 #include "../src/qwen4_moe_residency.hpp"
+#include "../src/qwen4_moe_tiers.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -491,6 +492,208 @@ static void test_trace_prefill_chunks(const Traces& tr) {
     }
 }
 
+
+// Qwen3.8-Flash-Next 180B geometry, paired with the exact tier-2 prefill-warming policy used by the engine.
+// This stays GPU/file free: tier 1 is MoeResidency, tier 2 is the MoeHostTier key map, and a "tier-2 hit" is a
+// tier-1 load whose key is already mapped in tier 2.
+static void test_flash_180b_geometry_and_t2_warming() {
+    constexpr int L = 48, E = 512, S = 12843, W = 32, T2 = 21781, top_k = 10;
+    static_assert(top_k * 6 <= MoeDecodePlan::kMaxPairs);
+    MoeResidency res(L, E, S, W, true);
+    MoeHostTier host(L * E, T2);
+    Model model(L, E, S);
+    std::mt19937 rng(0x180b);
+
+    auto ids_for = [&](int M, int layer, uint64_t salt) {
+        std::vector<int32_t> ids;
+        ids.reserve((size_t)M * top_k);
+        for (int t = 0; t < M; ++t) {
+            std::set<int> used;
+            while ((int)used.size() < top_k) {
+                const bool hot = (rng() % 100) < 82;
+                const int e = hot ? (int)((layer * 29 + salt * 7 + rng() % 40) % E) : (int)(rng() % E);
+                used.insert(e);
+            }
+            for (int e : used) ids.push_back(e);
+        }
+        return ids;
+    };
+    auto layer_resident = [&](int layer) {
+        int n = 0;
+        const int base = layer * E;
+        for (int e = 0; e < E; ++e) n += host.lookup(base + e) >= 0;
+        return n;
+    };
+
+    // Mixed decode batch sizes seed the cache before the long prefill.
+    uint64_t clock = 0, host_epoch = 0;
+    uint64_t dec_t2_hits = 0, dec_t3_reads = 0;
+    auto apply_decode_t2 = [&](int layer, const std::vector<int32_t>& ids, const MoeDecodePlan& plan, std::vector<int32_t>* t2_hit_keys = nullptr) {
+        ++host_epoch;
+        std::set<int> uniq;
+        for (int e : ids) {
+            const int hs = host.lookup(layer * E + e);
+            if (hs >= 0) host.pin(hs, host_epoch);
+            uniq.insert(e);
+        }
+        for (const auto& ld : plan.loads) {
+            const int hs = host.lookup(ld.key);
+            if (hs >= 0) {
+                ++dec_t2_hits;
+                if (t2_hit_keys != nullptr) t2_hit_keys->push_back(ld.key);
+                host.touch(hs);
+                host.pin(hs, host_epoch);
+            } else {
+                const int vs = host.take_victim(host_epoch);
+                CHECK(vs >= 0, "flash decode: no unpinned tier-2 victim");
+                if (vs >= 0) {
+                    host.assign(vs, ld.key);
+                    host.pin(vs, host_epoch);
+                }
+                ++dec_t3_reads;
+            }
+        }
+        (void)uniq;
+        host.check_invariants();
+    };
+
+    for (int step = 0; step < 8; ++step) {
+        const int M = 1 + step % 6;
+        for (int l = 0; l < L; ++l) {
+            const auto ids = ids_for(M, l, (uint64_t)step);
+            const auto plan = res.route_decode(l, ids.data(), (int)ids.size(), top_k, clock);
+            model.apply_decode(l, ids.data(), (int)ids.size(), plan, "flash seed decode");
+            apply_decode_t2(l, ids, plan);
+        }
+        res.check_invariants();
+        clock += (uint64_t)M;
+    }
+
+    // One 2048-token prefill chunk per layer. Every load admitted to tier 2 must use take_free(): capture the complete
+    // tier-2 key set and prove the prefill adds keys without evicting even one already-warm resident.
+    uint64_t pre_t2_hits = 0, pre_admitted = 0, pre_ring_reads = 0;
+    for (int l = 0; l < L; ++l) {
+        std::vector<int32_t> ids;
+        ids.reserve(2048 * top_k);
+        for (int t = 0; t < 2048; ++t) {
+            std::set<int> used;
+            while ((int)used.size() < top_k) {
+                const bool hot = (rng() % 100) < 76;
+                const int e = hot ? (int)((l * 29 + t / 17 + rng() % 56) % E) : (int)(rng() % E);
+                used.insert(e);
+            }
+            for (int e : used) ids.push_back(e);
+        }
+        std::vector<int> cnt((size_t)E, 0);
+        for (int e : ids) ++cnt[(size_t)e];
+        const auto plan = res.plan_prefill(l, ids.data(), (int)ids.size(), top_k, clock);
+        model.apply_prefill(l, ids.data(), (int)ids.size(), top_k, plan, "flash 2048-token prefill");
+
+        std::set<int> before;
+        for (int s = 0; s < host.slots(); ++s) if (host.key_of(s) >= 0) before.insert(host.key_of(s));
+
+        // Exact engine policy: fair per-layer cap, candidates sorted by use count / late wave / expert id.
+        const int fair_cap = std::max(1, T2 / L);
+        const int budget = std::min(host.free_count(), std::max(0, fair_cap - layer_resident(l)));
+        std::vector<uint8_t> warm_admit((size_t)E, 0);
+        if (budget > 0) {
+            struct WarmCand { int e, wave; };
+            std::vector<WarmCand> cands;
+            for (int w = 1; w < (int)plan.waves.size(); ++w) {
+                for (const auto& ld : plan.waves[(size_t)w].loads) {
+                    const int e = ld.key % E;
+                    if (host.lookup(l * E + e) < 0) cands.push_back({e, w});
+                }
+            }
+            std::sort(cands.begin(), cands.end(), [&](const WarmCand& x, const WarmCand& y) {
+                const bool xr = res.resident(l, x.e), yr = res.resident(l, y.e);
+                if (xr != yr) return !xr;
+                if (cnt[(size_t)x.e] != cnt[(size_t)y.e]) return cnt[(size_t)x.e] > cnt[(size_t)y.e];
+                if (x.wave != y.wave) return x.wave > y.wave;
+                return x.e < y.e;
+            });
+            const size_t n_admit = std::min<size_t>((size_t)budget, cands.size());
+            for (size_t i = 0; i < n_admit; ++i) warm_admit[(size_t)cands[i].e] = 1;
+        }
+
+        uint64_t layer_admitted = 0;
+        for (const auto& wv : plan.waves) {
+            for (const auto& ld : wv.loads) {
+                const int e = ld.key % E;
+                if (host.lookup(ld.key) >= 0) {
+                    ++pre_t2_hits;
+                } else if (!warm_admit.empty() && warm_admit[(size_t)e] != 0) {
+                    const int fs = host.take_free();
+                    CHECK(fs >= 0, "flash prefill warm: budget promised a free tier-2 slot");
+                    if (fs >= 0) host.assign(fs, ld.key);
+                    ++layer_admitted;
+                } else {
+                    ++pre_ring_reads;
+                }
+            }
+        }
+        pre_admitted += layer_admitted;
+        for (int key : before) CHECK(host.lookup(key) >= 0, "flash prefill warm evicted tier-2 key %d", key);
+        host.check_invariants();
+        res.check_invariants();
+    }
+    clock += 2048;
+    CHECK(pre_admitted > 0, "flash prefill warmed nothing into tier 2");
+    CHECK(pre_admitted <= (uint64_t)T2, "flash prefill admissions exceed tier-2 slots");
+    std::printf("  flash-180b prefill: tier-2 warmed %llu experts, ring/tier-3 reads %llu, pre-existing tier-2 hits %llu\n",
+                (unsigned long long)pre_admitted, (unsigned long long)pre_ring_reads, (unsigned long long)pre_t2_hits);
+
+    // After the scan-like prefill many warmed experts have already lost their tier-1 slot. Route them again and prove
+    // those tier-1 misses are served as tier-2 hits rather than tier-3 reads.
+    const uint64_t t2_before = dec_t2_hits, t3_before = dec_t3_reads;
+    uint64_t intended_evicted_t1 = 0, intended_hit = 0;
+    for (int step = 0; step < 6; ++step) {
+        const int M = step + 1;
+        for (int l = 0; l < L; ++l) {
+            std::vector<int> warmed_not_t1;
+            for (int e = 0; e < E; ++e) {
+                const int key = l * E + e;
+                if (host.lookup(key) >= 0 && !res.resident(l, e)) warmed_not_t1.push_back(e);
+            }
+            std::vector<int32_t> ids;
+            ids.reserve((size_t)M * top_k);
+            size_t wi = (size_t)step * 13;
+            for (int t = 0; t < M; ++t) {
+                std::set<int> used;
+                while ((int)used.size() < top_k && !warmed_not_t1.empty()) {
+                    const int e = warmed_not_t1[wi % warmed_not_t1.size()];
+                    ++wi;
+                    used.insert(e);
+                }
+                int fill = 0;
+                while ((int)used.size() < top_k) used.insert((fill++ + l * 3) % E);
+                for (int e : used) {
+                    ids.push_back(e);
+                    if (host.lookup(l * E + e) >= 0 && !res.resident(l, e)) ++intended_evicted_t1;
+                }
+            }
+            std::vector<int32_t> hit_keys;
+            const auto plan = res.route_decode(l, ids.data(), (int)ids.size(), top_k, clock);
+            model.apply_decode(l, ids.data(), (int)ids.size(), plan, "flash post-prefill decode");
+            apply_decode_t2(l, ids, plan, &hit_keys);
+            intended_hit += hit_keys.size();
+            host.check_invariants();
+        }
+        res.check_invariants();
+        clock += (uint64_t)M;
+    }
+    CHECK(intended_evicted_t1 > 0, "test did not route warmed experts that had lost tier-1 residency");
+    CHECK(intended_hit > 0, "no warmed tier-1-evicted expert became a tier-2 hit");
+    CHECK(dec_t2_hits > t2_before, "post-prefill decode made no tier-2 hits");
+    CHECK(dec_t2_hits - t2_before >= intended_hit, "tier-2 hit accounting regressed");
+    CHECK(dec_t3_reads - t3_before < (uint64_t)L * 6 * top_k * 6, "post-prefill decode is still all tier-3");
+    res.check_invariants();
+    host.check_invariants();
+    std::printf("  flash-180b decode: %llu warmed tier-1-evicted loads hit tier 2 (decode hits %llu, tier-3 reads %llu), invariants hold\n",
+                (unsigned long long)intended_hit, (unsigned long long)(dec_t2_hits - t2_before),
+                (unsigned long long)(dec_t3_reads - t3_before));
+}
+
 int main() {
     test_cache_bits();
     std::printf("== fail-closed\n");
@@ -513,6 +716,8 @@ int main() {
     std::printf("== all-touching chunks: copies = L*E - residents +- F\n");
     test_all_touching(true);
     test_all_touching(false);
+    std::printf("== flash-180b geometry + tier-2 warming\n");
+    test_flash_180b_geometry_and_t2_warming();
 
     const char* dir = std::getenv("XE_MOE_TRACES_DIR");
     if (dir == nullptr) {

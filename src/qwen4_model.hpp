@@ -877,7 +877,7 @@ public:
     void poison_for_teardown() noexcept {
         fatal_dma_fault_ = true;
         l0_.dma_fault_poisoned_ = true;
-        if (moe_tier_) (void)moe_tier_.release();
+        if (moe_tier_) { moe_tier_->drain_io_noexcept(); (void)moe_tier_.release(); }
         if (logits_d2h_stage_) {
             (void)logits_d2h_stage_.release();
             logits_d2h_stage_cap_ = 0;
@@ -928,10 +928,13 @@ public:
     uint64_t moe_clock_ = 0;              // token clock: advances by M after every forward call (not the sequence position)
     uint64_t moe_clock_cur_ = 0;          // clock of the forward call in progress
     bool moe_loads_pending_ = false;      // decode: BCS copies queued for this layer whose wait is not yet on the compute list
+    std::vector<MoeLoad> moe_deferred_loads_; // decode misses planned but not queued, so the shared expert can be queued first
+    int moe_deferred_idx_ = -1;             // class of moe_deferred_loads_; -1 if none
     // Host tiers (--moe-host-gb below the routed size): null = every routed expert is mirrored in pinned host RAM (moe_host_)
     std::unique_ptr<MoeTierStore> moe_tier_;
     std::vector<std::vector<const uint8_t*>> moe_init_src_;   // [model layer][tensor]: expert-major bytes valid during init (mirror or mapped checkpoint)
     std::vector<const uint8_t*> moe_src_buf_;                 // sources of the loads being issued: [load * T + tensor]
+    MoeIoPlan moe_io_plan_;                                      // prepared tier-3 reads of the load batch being staged
     bool moe_debug_ = false;              // XE_MOE_DEBUG=1: drain both engines after every prefill wave (serialised control run)
     uint64_t moe_pinned_bytes_ = 0, moe_slot_vram_bytes_ = 0;
     void* d_slot_ids_ = nullptr;          // [P_max] I32: slot id per routed pair (replaces d_topk_ids_ for the routed kernels)
@@ -1132,15 +1135,21 @@ private:
     // slot ids / perm / tiles up) -> shared expert (overlaps the BCS expert copies) -> moe_cache_wait_loads ->
     // routed kernels on slot ids (decode) or moe_cache_prefill (waves of <= K experts).
     void init_moe_cache();
-    void moe_cache_route(const Q4LayerWeights& lw, int M);
+    void moe_cache_route(const Q4LayerWeights& lw, int M, bool defer_loads = false);
+    void moe_cache_flush_deferred_loads();
     void moe_cache_wait_loads();
     void check_not_poisoned() const;
     void moe_cache_rollback_on_error() noexcept;
     void recover_step_on_error(bool sync_replay_queue = false) noexcept;
     void recover_multi_slot_on_error() noexcept;
     void moe_cache_begin_forward(const Q4LayerWeights& lw, int M);
+    void moe_cache_issue_one_load(MoeClass& mc, const MoeLoad& ld, size_t load_idx, bool via_bcs, bool prefill,
+                                  ze_event_handle_t signal, const uint8_t* const* src_tbl);
     void moe_cache_issue_loads(MoeClass& mc, const std::vector<MoeLoad>& loads, bool via_bcs, bool prefill, ze_event_handle_t signal,
                                const uint8_t* const* src_tbl = nullptr);
+    void moe_cache_issue_decode_loads(MoeClass& mc, const std::vector<MoeLoad>& loads);
+    void moe_cache_stage_prefill_wave(MoeClass& mc, int layer, const std::vector<MoeLoad>& loads, int wave_idx, int fence,
+                                     bool via_bcs, const std::vector<uint8_t>& warm_admit, int last_ring_wave[2]);
     // Tier 2 / tier 3 sources for the loads of one decode step (ring_half < 0) or one prefill wave; null when the full mirror serves them.
     const uint8_t* const* moe_tier_sources(const MoeClass& mc, const std::vector<MoeLoad>& loads, int ring_half, const uint8_t* admit_to_t2 = nullptr);
     void moe_build_classes(const std::vector<std::vector<int>>& groups, const std::vector<int>& slots, bool global, bool rrip);
