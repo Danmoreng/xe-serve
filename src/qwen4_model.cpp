@@ -1391,12 +1391,17 @@ void Qwen4Engine::load_i8_tier_kernels() {
                                        "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt");
     k_i8_g128_dec_ = l0_.get_kernel(mod_i8_tiers128_, "qwen4_i8_g128_decode");
     k_i8_row_dec_  = l0_.get_kernel(mod_i8_tiers128_, "qwen4_i8_row_decode");
+    k_i8_row_dec_nosplit_ = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_i8_row_decode_nosplit");
     k_i8_moe_dec_  = l0_.get_kernel(mod_i8_tiers128_, "qwen4_i8_moe_decode");
     k_i8_silu_had_ = l0_.get_kernel(mod_i8_tiers128_, "qwen4_i8_silu_mul_had128");
     k_i8_silu_had_actq8_ = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_i8_silu_mul_had128_actq8");
     k_i8_lmh_row_          = l0_.get_kernel(mod_i8_tiers128_, "qwen4_i8_lm_head_row_w8a16");
     k_hc_down_w8a16_dec_sk_= l0_.get_kernel(mod_i8_tiers128_, "qwen4_hc_down_w8a16_dec_sk");
     k_hc_up_w8a16_dec_f_   = l0_.get_kernel(mod_i8_tiers128_, "qwen4_hc_up_w8a16_dec_f");
+    k_hc_down_w8a16_dec_sk4_ = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_hc_down_w8a16_dec_sk4");
+    k_hc_down_sk4_reduce_    = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_hc_down_sk4_reduce");
+    k_hc_up_w8a16_dec_fast_  = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_hc_up_w8a16_dec_fast");
+    k_hc_up_w8a16_dec_fast_sk4_m1_ = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_hc_up_w8a16_dec_fast_sk4_m1");
     k_hc_down_w8a16_dec_sk8_ = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_hc_down_w8a16_dec_sk8");
     k_hc_up_w8a16_dec_f_sk8_m1_ = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_hc_up_w8a16_dec_f_sk8_m1");
     k_hc_down_sk8_reduce_    = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_hc_down_sk8_reduce");
@@ -3178,9 +3183,21 @@ void Qwen4Engine::launch_i8_tier_linear(const Q4Linear& lin, void* x, void* out,
                    x, lin.signs ? lin.signs : signs_by_k_.at(lin.K), xr, lin.K);
     }
     if (M <= i8_dec_max) {
-        const uint32_t gx = (uint32_t)((lin.N + 15) / 16), gy = (uint32_t)((M + 7) / 8);
-        if (had) l0_.launch(k_i8_row_dec_, gx, gy, 1, 128, 1, 1, xr, lin.q_pack, lin.d_row, out, M, lin.N, lin.K);
-        else     l0_.launch(k_i8_g128_dec_, gx, gy, 1, 128, 1, 1, xr, lin.q_pack, lin.d_row, out, M, lin.N, lin.K);
+        const uint32_t gy = (uint32_t)((M + 7) / 8);
+        if (had) {
+            static const bool no_i8_fast_dec = (std::getenv("XE_NO_I8_FAST_DEC") != nullptr &&
+                                                std::atoi(std::getenv("XE_NO_I8_FAST_DEC")) != 0);
+            if (!no_i8_fast_dec && lin.N >= 4096 && k_i8_row_dec_nosplit_ != nullptr) {
+                const uint32_t gx = (uint32_t)((lin.N + 127) / 128);
+                l0_.launch(k_i8_row_dec_nosplit_, gx, gy, 1, 128, 1, 1, xr, lin.q_pack, lin.d_row, out, M, lin.N, lin.K);
+            } else {
+                const uint32_t gx = (uint32_t)((lin.N + 15) / 16);
+                l0_.launch(k_i8_row_dec_, gx, gy, 1, 128, 1, 1, xr, lin.q_pack, lin.d_row, out, M, lin.N, lin.K);
+            }
+        } else {
+            const uint32_t gx = (uint32_t)((lin.N + 15) / 16);
+            l0_.launch(k_i8_g128_dec_, gx, gy, 1, 128, 1, 1, xr, lin.q_pack, lin.d_row, out, M, lin.N, lin.K);
+        }
         return;
     }
     const uint32_t gx = (uint32_t)((lin.N + 127) / 128), gy = (uint32_t)((M + 63) / 64);
@@ -3239,8 +3256,29 @@ void* Qwen4Engine::launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_b
             const int n_dn = hc.down_proj.N / 16;
             void* up_cnt = static_cast<uint32_t*>(d_hc_cnt_) + cfg_.hc_lowrank / 16;
             const bool rot = (rot_out != nullptr && rot_signs != nullptr && (cfg_.hidden_size & 127) == 0);
-            if (k_hc_down_w8a16_dec_sk8_ != nullptr && k_hc_up_w8a16_dec_f_sk8_m1_ != nullptr &&
-                k_hc_down_sk8_reduce_ != nullptr && ((hc.down_proj.K >> 5) & 7) == 0) {
+            static const bool force_hc_sk8 = (std::getenv("XE_HC_SK8") != nullptr &&
+                                              std::atoi(std::getenv("XE_HC_SK8")) != 0);
+            if (!force_hc_sk8 && k_hc_down_w8a16_dec_sk4_ != nullptr &&
+                k_hc_down_sk4_reduce_ != nullptr && k_hc_up_w8a16_dec_fast_ != nullptr &&
+                ((hc.down_proj.K >> 5) & 3) == 0 && (cfg_.hidden_size & 31) == 0) {
+                l0_.launch(k_hc_down_w8a16_dec_sk4_, (uint32_t)(4 * n_dn), 1, 1, 128, 1, 1,
+                           d_hc_norm_, hc.down_proj.q_pack, d_hc_partial_inj_, d_hc_dn_part_,
+                           hi ? inj_out : d_dummy_, M, hc.down_proj.N, hc.down_proj.K, hi, ep_bump);
+                if (M == 1 && k_hc_up_w8a16_dec_fast_sk4_m1_ != nullptr) {
+                    l0_.launch(k_hc_up_w8a16_dec_fast_sk4_m1_, (uint32_t)(cfg_.hidden_size / 32), 1, 1, 128, 1, 1,
+                               d_hc_dn_part_, hc.down_proj.d_row, hc.up_proj.q_pack, hc.up_proj.d_row,
+                               d_hc_norm_, mixed_out, cfg_.hidden_size,
+                               rot ? rot_signs : nullptr, rot ? rot_out : nullptr, up_cnt, cfg_.hc_lowrank);
+                } else {
+                    l0_.launch(k_hc_down_sk4_reduce_, (uint32_t)M, 1, 1, 64, 1, 1,
+                               d_hc_dn_part_, hc.down_proj.d_row, d_hc_lr_, cfg_.hc_lowrank);
+                    l0_.launch(k_hc_up_w8a16_dec_fast_, (uint32_t)(cfg_.hidden_size / 32), 1, 1, 128, 1, 1,
+                               d_hc_lr_, hc.up_proj.q_pack, hc.up_proj.d_row,
+                               d_hc_norm_, mixed_out, M, cfg_.hidden_size,
+                               rot ? rot_signs : nullptr, rot ? rot_out : nullptr, up_cnt, cfg_.hc_lowrank);
+                }
+            } else if (k_hc_down_w8a16_dec_sk8_ != nullptr && k_hc_up_w8a16_dec_f_sk8_m1_ != nullptr &&
+                       k_hc_down_sk8_reduce_ != nullptr && ((hc.down_proj.K >> 5) & 7) == 0) {
                 l0_.launch(k_hc_down_w8a16_dec_sk8_, (uint32_t)(8 * n_dn), 1, 1, 256, 1, 1,
                            d_hc_norm_, hc.down_proj.q_pack, d_hc_partial_inj_, d_hc_dn_part_,
                            hi ? inj_out : d_dummy_, M, hc.down_proj.N, hc.down_proj.K, hi, ep_bump);

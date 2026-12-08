@@ -342,6 +342,7 @@ public:
     ze_module_handle_t mod_i8_tiers128_ = nullptr;
     ze_kernel_handle_t k_i8_g128_dec_ = nullptr;   // qwen4_i8_g128_decode: int8_g128 dense, M = 1..16 (VNNI)
     ze_kernel_handle_t k_i8_row_dec_  = nullptr;   // qwen4_i8_row_decode:  int8_had128 dense, M = 1..16 (VNNI)
+    ze_kernel_handle_t k_i8_row_dec_nosplit_ = nullptr; // qwen4_i8_row_decode_nosplit: N >= 4096, 0-SLM 0-barrier (128-GRF)
     ze_kernel_handle_t k_i8_g128_pre_ = nullptr;   // qwen4_i8_g128_prefill: int8_g128 dense, M > 16 (VNNI)
     ze_kernel_handle_t k_i8_row_pre_  = nullptr;   // qwen4_i8_row_prefill:  int8_had128 dense, M > 16 (VNNI)
     ze_kernel_handle_t k_i8_row_w8a8_pre_ = nullptr; // qwen4_i8_row_w8a8_prefill: W8A8 INT8 DPAS (314 TOPS)
@@ -354,6 +355,10 @@ public:
     ze_kernel_handle_t k_i8_lmh_row_  = nullptr;   // qwen4_i8_lm_head_row_w8a16: lossless BF16-act per-row VNNI lm_head
     ze_kernel_handle_t k_hc_down_w8a16_dec_sk_ = nullptr; // qwen4_hc_down_w8a16_dec_sk (128-GRF, 0-spill)
     ze_kernel_handle_t k_hc_up_w8a16_dec_f_    = nullptr; // qwen4_hc_up_w8a16_dec_f (128-GRF, 0-spill)
+    ze_kernel_handle_t k_hc_down_w8a16_dec_sk4_ = nullptr; // qwen4_hc_down_w8a16_dec_sk4 (zero-atomic Split-K4, 4 KiB SLM)
+    ze_kernel_handle_t k_hc_down_sk4_reduce_    = nullptr; // qwen4_hc_down_sk4_reduce (M=2..8 exact FP32 SiLU -> Y_lr)
+    ze_kernel_handle_t k_hc_up_w8a16_dec_fast_  = nullptr; // qwen4_hc_up_w8a16_dec_fast (2N x 4S, direct L1 Y_lr, 0 A_slm)
+    ze_kernel_handle_t k_hc_up_w8a16_dec_fast_sk4_m1_ = nullptr; // qwen4_hc_up_w8a16_dec_fast_sk4_m1 (fused SK4 reduce + up for M=1)
     ze_kernel_handle_t k_hc_down_w8a16_dec_sk8_ = nullptr; // qwen4_hc_down_w8a16_dec_sk8 (zero-atomic Split-K8)
     ze_kernel_handle_t k_hc_up_w8a16_dec_f_sk8_m1_ = nullptr; // qwen4_hc_up_w8a16_dec_f_sk8_m1 (fused L2 reduce + up)
     ze_kernel_handle_t k_hc_down_sk8_reduce_    = nullptr; // qwen4_hc_down_sk8_reduce (tiny M=2..8 reduce -> Y_lr)
