@@ -1,4 +1,5 @@
 #include "gemma4_model.hpp"
+#include "vram_reserve.hpp"
 #include "hadamard_signs.hpp"
 #include "json_mini.hpp"
 #include <algorithm>
@@ -740,7 +741,7 @@ void Gemma4Engine::init_moe_cache() {
 
     const uint64_t total = l0_.total_vram_bytes_;
     const uint64_t used = l0_.alloc_device_bytes_;
-    const uint64_t margin = GiB + moe_opt_.reserve_bytes + (64ULL << 20);
+    const uint64_t margin = vram_reserve_bytes() + moe_opt_.reserve_bytes + (64ULL << 20);
     const uint64_t free_bytes = (total > used + margin) ? (total - used - margin) : 0;
     int K = moe_opt_.slots;
     const bool full_fits = free_bytes >= pinned_store_bytes;

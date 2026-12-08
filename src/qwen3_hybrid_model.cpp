@@ -1,4 +1,5 @@
 #include "qwen3_hybrid_model.hpp"
+#include "vram_reserve.hpp"
 #include "qwen4_model.hpp"
 #include "hadamard_signs.hpp"
 #include "json_mini.hpp"
@@ -1079,8 +1080,8 @@ void Qwen3HybridEngine::alloc_scratch_and_kv(int prefill_chunk, uint64_t auto_vr
     if (auto_vram_bytes != 0 && vram != 0) vram = std::min(vram, auto_vram_bytes);
     uint64_t free_bytes = 0;
     if (vram != 0) {
-        // 1 GiB driver reserve (as in check_vram_budget) plus 1.5 GiB for a drafter loaded after the target.
-        const uint64_t used = l0_.alloc_device_bytes_ + state_bytes + fixed_bytes + (5ULL << 29);
+        // Configurable driver reserve (as in check_vram_budget) plus 1.5 GiB for a drafter loaded after the target.
+        const uint64_t used = l0_.alloc_device_bytes_ + state_bytes + fixed_bytes + vram_reserve_bytes() + (1536ULL << 20);
         free_bytes = vram > used ? vram - used : 1;
     }
     max_batch_ = q3_pick_prefill_chunk(prefill_chunk, per.total() + mtp_per_row, free_bytes);

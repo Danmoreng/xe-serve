@@ -1,5 +1,6 @@
 #include <algorithm>
 #include "l0_runtime.hpp"
+#include "vram_reserve.hpp"
 #include "spin_wait.hpp"
 #include <cstdlib>
 #include <cstring>
@@ -464,18 +465,18 @@ ze_module_handle_t L0Runtime::load_module(const std::string& kernel_dir, const s
 
 void L0Runtime::check_vram_budget(size_t extra_bytes, const char* what) const {
     if (total_vram_bytes_ == 0) return;
-    constexpr uint64_t kMargin = 1024ULL * 1024ULL * 1024ULL; // 1.00 GiB driver residency reserve
+    const uint64_t kMargin = vram_reserve_bytes();
     uint64_t projected = alloc_device_bytes_ + extra_bytes;
     if (projected + kMargin > total_vram_bytes_) {
         char buf[1024];
         std::snprintf(buf, sizeof(buf),
-                      "VRAM budget exceeded for %s: need %.2f GiB (+1.00 GiB driver reserve) > %.2f GiB %s on %s. "
+                      "VRAM budget exceeded for %s: need %.2f GiB (+%.2f GiB driver reserve) > %.2f GiB %s on %s. "
                       "To make it fit, try in this order: "
                       "--moe-cache-slots auto (Qwen4 MoE / Gemma-4-26B-A4B: keep a GPU LRU cache of routed experts, stream the rest from pinned host RAM), "
                       "--no-vision (saves ~1.0 GiB), --no-mtp, --prefill-chunk 1024 (or 512: shrinks the prefill arena), "
                       "a smaller --max-seq, or --tp 2 on two cards. "
                       "To split the model across machines instead, see docs/CASCADIA.md.",
-                      what, projected / 1073741824.0, total_vram_bytes_ / 1073741824.0,
+                      what, projected / 1073741824.0, kMargin / 1073741824.0, total_vram_bytes_ / 1073741824.0,
                       vram_capped_ ? "available under --vram-cap" : "of device memory", device_name_.c_str());
         throw std::runtime_error(buf);
     }

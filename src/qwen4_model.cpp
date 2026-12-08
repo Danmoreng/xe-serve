@@ -1,4 +1,5 @@
 #include "qwen4_model.hpp"
+#include "vram_reserve.hpp"
 #include "qwen4_topk_merge.hpp"
 #include "hadamard_signs.hpp"
 #include "json_mini.hpp"
@@ -2328,7 +2329,7 @@ void Qwen4Engine::alloc_scratch_and_kv() {
 
     // Now allocate (or virtually reserve) Slot 0's KV caches after scratch is accounted for!
     if (kv_unified_) {
-        const size_t safety = (l0_.total_vram_bytes_ >= (16ULL << 30)) ? (1ULL << 30) : (512ULL << 20);
+        const size_t safety = (size_t)vram_reserve_kv_pool_bytes(l0_.total_vram_bytes_);
         const size_t used = l0_.alloc_device_bytes_;
         size_t avail = (l0_.total_vram_bytes_ > used + safety) ? (l0_.total_vram_bytes_ - used - safety) : (256ULL << 20);
         size_t target_pool = (kv_pool_bytes_ > 0) ? kv_pool_bytes_ : avail;
@@ -4839,7 +4840,7 @@ void Qwen4Engine::init_moe_cache() {
     //    so quota == N exactly as in the one-buffer-per-layer layout). auto spends all free VRAM: S = floor(free / slot bytes).
     const uint64_t total = l0_.total_vram_bytes_;
     const uint64_t used = l0_.alloc_device_bytes_;
-    const uint64_t margin = GiB + moe_opt_.reserve_bytes + (64ULL << 20); // check_vram_budget's 1 GiB + Vision/DFlash + slack
+    const uint64_t margin = vram_reserve_bytes() + moe_opt_.reserve_bytes + (64ULL << 20); // driver reserve + Vision/DFlash + slack
     const uint64_t free_bytes = total > used + margin ? total - used - margin : 0;
     const bool full_fits = free_bytes >= pinned_store_bytes;
     const bool global = moe_opt_.global;
@@ -8975,7 +8976,7 @@ void Qwen4Engine::init_slot_pool(int max_slots) {
     }
     if (kv_unified_ && l0_.vmem_ready_) {
         const size_t chunk = l0_.vmem_chunk_bytes();
-        const size_t safety = (l0_.total_vram_bytes_ >= (16ULL << 30)) ? (1ULL << 30) : (512ULL << 20);
+        const size_t safety = (size_t)vram_reserve_kv_pool_bytes(l0_.total_vram_bytes_);
         const size_t fixed_used = (l0_.alloc_device_bytes_ >= l0_.vmem_phys_.size() * chunk)
                                   ? (l0_.alloc_device_bytes_ - l0_.vmem_phys_.size() * chunk) : l0_.alloc_device_bytes_;
         size_t avail = (l0_.total_vram_bytes_ > fixed_used + safety) ? (l0_.total_vram_bytes_ - fixed_used - safety) : (256ULL << 20);

@@ -9,6 +9,7 @@
 #include "proto_common.hpp"
 #include "update_check.hpp"
 #include "version.hpp"
+#include "vram_reserve.hpp"
 #include "inkling2_dspark.hpp"
 #include "inkling2_model.hpp"
 #include "json_mini.hpp"
@@ -4882,7 +4883,7 @@ static void print_usage() {
         "                                       int8 ~1/2 and int4 ~1/3.4 of bf16 KV bytes/tok)\n"
         "           [--dflash2 <drafter_dir> [--dflash2-lmhead <c_int4.safetensors>] [--draft-k 1..15]] (also capped by the drafter's block_size - 1)\n"
         "           [--dflash [drafter_dir] [--dflash-k 1..15] [--dflash-vocab-map <ids.i32|auto>]] (alias --dflash-model; Qwen4 MoE up to 15, Qwen3.5/3.8 hybrid & dense Gemma-4 1..7)\n"
-        "           [--dspark 1..7] [--suffix-draft 1..15] [--prefill-chunk N (Qwen4 MoE up to 8192; Qwen3.5 hybrid up to 4096, default auto)] [--int8-lm-head] [--bf16-hc] [--bf16-head] [--mtp-k 0..7] [--mtp-weights <file_or_dir>] [--no-mtp] [--vram-cap <GiB>] [--moe-cache-slots <N|auto|off>] [--moe-cache-policy global|per-layer|rrip] [--moe-host-gb <GiB|auto>] [--prefix-cache-mb N] [--no-prefix-cache] [--no-update-check]\n           [--reasoning-effort off|low|high|xhigh] [--thinking-token-budget <N>] [--no-think]\n"
+        "           [--dspark 1..7] [--suffix-draft 1..15] [--prefill-chunk N (Qwen4 MoE up to 8192; Qwen3.5 hybrid up to 4096, default auto)] [--int8-lm-head] [--bf16-hc] [--bf16-head] [--mtp-k 0..7] [--mtp-weights <file_or_dir>] [--no-mtp] [--vram-cap <GiB>] [--vram-reserve-mb N] [--moe-cache-slots <N|auto|off>] [--moe-cache-policy global|per-layer|rrip] [--moe-host-gb <GiB|auto>] [--prefix-cache-mb N] [--no-prefix-cache] [--no-update-check]\n           [--reasoning-effort off|low|high|xhigh] [--thinking-token-budget <N>] [--no-think]\n"
         "           [--chat <text> [--system <text>] | --prompt <text> | --prompt-ids <csv> | --prompt-file <path>]\n"
         "           [--max-tokens 128] [--greedy | --temp T --top-p P --top-k K --seed S]\n"
         "           [--min-p P] [--presence-penalty P] [--frequency-penalty P] [--repetition-penalty P]\n"
@@ -4891,6 +4892,8 @@ static void print_usage() {
         "  --kv-unified / --no-kv-unified  Qwen4 MoE: hardware-MMU 2 MiB paged unified KV pool shared across all\n"
         "                                serving slots (Issue #25). Default ON on one GPU (not with --loop); --tp/--pp: ON when --max-concurrent > 1.\n"
         "  --kv-pool-mb N                Cap unified paged KV pool size in MiB (0 = auto-size from free VRAM).\n"
+        "  --vram-reserve-mb N           Driver/runtime VRAM headroom kept free during allocation and auto-sizing\n"
+        "                                (128..16384 MiB, default 1024; env when the flag is omitted: XE_VRAM_RESERVE_MB).\n"
         "  --decode-steps-per-prefill N  With --max-concurrent > 1: decode steps between two prefill chunks while\n"
         "                                slots are answering (1..64, default 1 = strict alternation)\n"
         "  --print-tokens               Print numeric token IDs in --prompt/--chat instead of decoded text\n"
@@ -5023,6 +5026,7 @@ static int run_main(int argc, char** original_argv) {
     int kv_unified_flag = -1;     // -1 => auto (single GPU: ON unless --loop; --tp/--pp: ON when max_concurrent > 1); 0 => off; 1 => on
     bool kv_quant_explicit = false; // --kv-quant given: never auto-switch the KV dtype
     int64_t kv_pool_mb = 0;       // --kv-pool-mb <MiB> (0 => auto from free VRAM)
+    std::string vram_reserve_arg; // --vram-reserve-mb <MiB>; XE_VRAM_RESERVE_MB when the flag is absent
     bool set_temp = false, set_top_p = false, set_top_k = false;
     float cli_temp = 0.0f, cli_top_p = 1.0f;
     int cli_top_k = 0;
@@ -5161,6 +5165,7 @@ static int run_main(int argc, char** original_argv) {
             if (std::stod(cv) <= 0.0) throw std::runtime_error("--vram-cap must be > 0 GiB");
             setenv("XE_VRAM_CAP_GIB", cv.c_str(), 1);
         }
+        else if (a == "--vram-reserve-mb") vram_reserve_arg = next_val(a, i);
         else if (a == "--prefix-cache") { prefix_cache_enabled = true; if (prefix_cache_mb == 0) prefix_cache_mb = -1; }
         else if (a == "--update-check") check_updates = true;
         else if (a == "--think") enable_thinking = true;
@@ -5253,6 +5258,16 @@ static int run_main(int argc, char** original_argv) {
     if (dspark_k < 0) throw std::runtime_error("--dspark must be >= 0");
     if (bench_depth < 0) throw std::runtime_error("--bench-depth must be >= 0");
     if (prefill_chunk < 0 || prefill_chunk > 8192) throw std::runtime_error("--prefill-chunk must be in 0..8192 (0 = auto)");
+    {
+        const char* reserve_env = std::getenv("XE_VRAM_RESERVE_MB");
+        const bool use_env = vram_reserve_arg.empty() && reserve_env != nullptr;
+        const std::string reserve_text = !vram_reserve_arg.empty() ? vram_reserve_arg
+                                         : use_env ? std::string(reserve_env)
+                                         : std::to_string(xe2::kVramReserveDefaultMb);
+        const std::string reserve_source = !vram_reserve_arg.empty() ? "--vram-reserve-mb" : "XE_VRAM_RESERVE_MB";
+        const uint64_t reserve_mb = xe2::parse_vram_reserve_mb(reserve_text, reserve_source);
+        xe2::set_vram_reserve_bytes(reserve_mb << 20, !vram_reserve_arg.empty() || reserve_env != nullptr);
+    }
     xe2::MoeCacheOptions moe_cache;
     {
         if (moe_cache_arg.empty()) {
@@ -6217,7 +6232,7 @@ static int run_main(int argc, char** original_argv) {
                     est_bytes += 1ULL << 30;
                 }
                 if (!dflash_dir.empty()) est_bytes += 1536ULL << 20;
-                if (l0.total_vram_bytes_ > est_bytes + (3584ULL << 20)) {
+                if (l0.total_vram_bytes_ > est_bytes + xe2::vram_reserve_bytes() + (2560ULL << 20)) {
                     chunk = 4096;
                 }
             } catch (...) {}
