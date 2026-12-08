@@ -9,7 +9,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
-- Qwen4 MoE accepts `--prefill-chunk 4096`; the existing scratch arena and QSA/GDN buffers scale with the configured chunk.
+- **Qwen4 MoE 4096-Token Prefill Chunks & VRAM-Aware Auto-Selection:** `--prefill-chunk` accepts up to `4096`, automatically upgrading from `2048` when resident weights, KV cache, and post-engine reserves leave `>= 3.5 GiB` VRAM headroom (never shrinking `max_seq` or reducing MoE expert cache slots).
+- **W3A8 Tile-128 Prefill Kernel (`qwen4_moe_w3a8_dpas_tile128_bf16`):** Added per-projection tile-128 dispatch (`moe_tile_kernel` / `moe_tile128_kernel`) so `XeBit4.3` runs 128-token tiles on both XeBit3 gate/up and XeBit4 down projections (`qwen4_moe_kernels` count `60 -> 61`, 0 spills on `bmg_g21`/`bmg_g31`).
+
+### Changed
+- **Qwen4 Xe2 Prefill Kernel Overhaul (`1× Arc Pro B70`, `XeBit4.9`, real code corpus, `0 B` spill on `bmg_g21`+`bmg_g31`, `ndiff = 0`, `KL <= 5.2e-6`):**
+  - `8K` prefill: **`6,466 → 10,241 tok/s`** (`+58.4%` warm wall-clock, `10,644 tok/s` GPU active); `32K`: **`5,666 → 9,557 tok/s`** (`+68.7%`); `128K`: **`5,056 → 8,523 tok/s`** (`+68.6%`); `XeBit4.3` `8K`: **`6,178 → 9,554 tok/s`** (`+54.6%`).
+  - **QSA XMX Prefill v3 (`qwen4_qsa_xmx_prefill_v2` / `_v2_i8`):** Unified BF16/INT8 body with double-buffered 1-barrier SLM, 256-byte subgroup block IO, D-half QK split (`384 → 256` DPAS/WG), and 4-tile-ahead sparse index prefetch (`173 → 53.4 ms` at `8K` = `3.2×`, `255 → 81.1 ms` at `32K` = `3.1×`), plus internal dense/sparse row split for `M=4096` chunk 0.
+  - **MoE W4A8 Tile-128 & Dense W8A8 Prefill:** Retiled `qwen4_moe_w4a8_dpas_tile128_bf16` to 64×32 SG tiles with 64-byte-wide `Xi8` reads, 16-bit sub-scales (`18 → 0` 32×32 muls), and overlapped loads (`98.1 → 80.0 ms`); widened `qwen4_i8_row_w8a8_prefill` to 128×256 WG tiles with W register ping-pong and 64-byte `Xi8` reads (`71.2 → 57.3 ms`).
+  - **GDN WY, BF16 GEMM, QSA Indexer, PLE & Prefill Glue:** 2×-occupancy `qwen4_gdn_wy_prep_c64` with single-message operands (`43.4 → 26.3 ms`), fused state reads + 2D block writes in `qwen4_gdn_wy_recur_c64`, barrier-free `qwen4_gdn_norm_sigmoid_gate_had128_bf16`, `us8` `qwen4_gdn_conv_silu_prefill_bf16`, zero-SLM 2D block-IO `qwen4_bf16_gemm_xmx_fast` (`25.2 → 10.6 ms`), zero-SLM `qwen4_qsa_indexer_score_xmx_bf16` (`20.7 → 11.9 ms` at `32K`), atomic-free `qwen4_qsa_topk512_select`, register-cached bit-exact PLE gate norm + token-parallel 4-wide PLE dilated conv, block-IO HC down/up/comb-norm, `fused_fwht128_actq`, `qwen4_moe_silu_actq8_had128`, `qwen4_actq8_rows`, `qwen4_moe_gather_i8`, and 1-thread/head `qwen3_qkv_gate_norm_rope_store_bf16`.
+  - **Double-Buffered Overlapped Prefill Host Staging:** Pre-faulted dual pinned host staging banks with 8-thread parallel embed+PLE gather overlapped with GPU execution before `l0_.sync()`.
+- **Qwen4 Xe2 Decode & Speculative Verify Optimizations (`1× Arc Pro B70`, `0 B` spill at 128-GRF, `ndiff = 0`):**
+  - `8K` Serial decode: **`118.5 → 125.1 tok/s`** (`+5.6%`, `M=1` GPU active `8.27 → 7.75 ms`); `32K` Serial: **`115.1 → 122.5 tok/s`** (`+6.5%`); `1207`-MTP `K=3`: **`178.2 → 185.8 tok/s`** (`+4.2%`); `DFlash-2 K=7`: **`393.0 → 406.0–414.8 tok/s`** (`M=8` verify GPU active `14.42 → 13.62 ms`, `+5.8%`).
+  - Straight-line loads-in-flight overlap in `qwen4_qsa_sparse_attn_stage1` (`0.472 → 0.198 ms`, `2.38×`), `qwen4_qsa_sparse_attn_stage1_i8`, `qwen4_hc_up_w8a16_dec_f_sk8_m1`, `qwen4_hc_down_w8a16_dec_sk8`, `qwen4_i8_row_decode`, and `qwen4_moe_x4_down_bf16_xmx_grp_routed`; barrier-reduced block-IO `qwen4_gdn_decode_core_m1` (`0.352 → 0.290 ms`) and 4-row/SG `qwen4_gdn_step_m8_f32` (`0.475 → 0.384 ms`).
 
 ### Planned
 - DeepSeek-V4.1-Flash (748B) end-to-end breakthrough release.
