@@ -9,6 +9,7 @@
 //    the target law for every policy that is a stopping rule; the rule that peeks at each draft's own q (negative
 //    control) must be caught. Greedy output must equal serial greedy for every policy.
 #include "qwen4_adaptive_k.hpp"
+#include "qwen4_topk_merge.hpp"
 #include "sampler.hpp"
 
 #include <algorithm>
@@ -275,6 +276,50 @@ static void test_adaptive_k() {
     }
 }
 
+// TP top-64: merging the ranks' sorted lists must equal a full sort of their union, ties and -inf included.
+static void test_merge_topk64() {
+    std::mt19937_64 rng(5);
+    std::uniform_int_distribution<int> level(0, 40); // few distinct values: many ties, within and across ranks
+    bool same = true;
+    for (int trial = 0; trial < 200; ++trial) {
+        const int ranks = 2 + trial % 3, rows = 1 + trial % 8, shard = 1000;
+        std::vector<std::vector<float>> val(ranks);
+        std::vector<std::vector<int>> idx(ranks);
+        std::vector<Topk64Shard> shards;
+        std::vector<std::vector<std::pair<float, int>>> all(rows);
+        auto better = [](const std::pair<float, int>& a, const std::pair<float, int>& b) {
+            return a.first != b.first ? a.first > b.first : a.second < b.second;
+        };
+        for (int r = 0; r < ranks; ++r) {
+            val[r].assign((size_t)rows * 64, -std::numeric_limits<float>::infinity());
+            idx[r].assign((size_t)rows * 64, 0);
+            for (int m = 0; m < rows; ++m) {
+                std::vector<std::pair<float, int>> local;
+                const int finite = (trial % 7 == 0) ? 20 : shard; // short lists end in the kernel's (-inf, 0) fillers
+                for (int i = 0; i < finite; ++i) local.emplace_back((float)level(rng) * 0.25f, i);
+                std::sort(local.begin(), local.end(), better);
+                for (int k = 0; k < 64 && k < (int)local.size(); ++k) {
+                    val[r][(size_t)m * 64 + k] = local[k].first;
+                    idx[r][(size_t)m * 64 + k] = local[k].second;
+                }
+                for (int k = 0; k < 64; ++k) all[m].emplace_back(val[r][(size_t)m * 64 + k], idx[r][(size_t)m * 64 + k] + r * shard);
+            }
+            shards.push_back({val[r].data(), idx[r].data(), r * shard});
+        }
+        std::vector<float> out_val((size_t)rows * 64);
+        std::vector<int> out_idx((size_t)rows * 64), next(rows);
+        merge_topk64(shards, rows, out_val.data(), out_idx.data(), next.data());
+        for (int m = 0; m < rows; ++m) {
+            std::sort(all[m].begin(), all[m].end(), better);
+            same = same && next[m] == all[m][0].second;
+            for (int k = 0; k < 64; ++k) {
+                same = same && out_val[(size_t)m * 64 + k] == all[m][k].first && out_idx[(size_t)m * 64 + k] == all[m][k].second;
+            }
+        }
+    }
+    check(same, "TP top-64 merge equals a full sort of the ranks' union (200 random cases, 2..4 ranks)");
+}
+
 // ---- Exactness: chain verification against a Markov target -------------------------------------------------------
 static const int V = 16, KC = 7;
 struct World { std::vector<float> lp, lq; std::vector<double> P; };
@@ -371,6 +416,7 @@ int main() {
     test_sample_small_logits();
     test_verify_cost();
     test_adaptive_k();
+    test_merge_topk64();
     test_exactness();
     std::printf(g_fail ? "%d FAILED\n" : "ALL PASSED\n", g_fail);
     return g_fail ? 1 : 0;

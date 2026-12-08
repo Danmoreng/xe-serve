@@ -1,4 +1,5 @@
 #include "qwen4_model.hpp"
+#include "qwen4_topk_merge.hpp"
 #include "hadamard_signs.hpp"
 #include "json_mini.hpp"
 #include "qwen4_i8_tiers.hpp"
@@ -7479,30 +7480,14 @@ void Qwen4TPGroup::forward_batch(const int* tok_ids, const int* positions, int M
     if (!compute_lm_head) return;
 
     // 4. Merge N x 64 local top-K logits on host -> exact global top-64 AND exact global argmax!
-    int lm_M = is_verify ? M : 1;
-    std::vector<std::pair<float, int>> cand;
-    cand.reserve((size_t)tp_size_ * 64);
-    for (int m = 0; m < lm_M; ++m) {
-        cand.clear();
-        for (int r = 0; r < tp_size_; ++r) {
-            const float* rv = ranks_[r]->h_topk_val_ + (size_t)m * 64;
-            const int*   ri = ranks_[r]->h_topk_idx_ + (size_t)m * 64;
-            int voff = ranks_[r]->vocab_start_;
-            for (int k = 0; k < 64; ++k) {
-                cand.emplace_back(rv[k], ri[k] + voff);
-            }
-        }
-        std::partial_sort(cand.begin(), cand.begin() + 64, cand.end(),
-                          [](const auto& a, const auto& b) {
-                              if (a.first != b.first) return a.first > b.first;
-                              return a.second < b.second;
-                          });
-        for (int k = 0; k < 64; ++k) {
-            h_merged_topk_val_[(size_t)m * 64 + k] = cand[k].first;
-            h_merged_topk_idx_[(size_t)m * 64 + k] = cand[k].second;
-        }
-        if (out_next_tokens) out_next_tokens[m] = cand[0].second;
-    }
+    merge_rank_topk(is_verify ? M : 1, out_next_tokens);
+}
+
+void Qwen4TPGroup::merge_rank_topk(int rows, int* out_next_tokens) {
+    std::vector<Topk64Shard> shards;
+    shards.reserve((size_t)tp_size_);
+    for (const auto& rk : ranks_) shards.push_back({rk->h_topk_val_, rk->h_topk_idx_, rk->vocab_start_});
+    merge_topk64(shards, rows, h_merged_topk_val_.data(), h_merged_topk_idx_.data(), out_next_tokens);
 }
 
 void Qwen4TPGroup::commit_verify(const int* tok_ids, int pos0, int n_commit, bool defer, int verify_row) {
@@ -8728,27 +8713,7 @@ void Qwen4TPGroup::forward_slots_batch(const int* slot_ids, const int* tok_ids, 
         throw;
     }
 
-    std::vector<std::pair<float, int>> cand;
-    cand.reserve((size_t)tp_size_ * 64);
-    for (int m = 0; m < M; ++m) {
-        cand.clear();
-        for (int r = 0; r < tp_size_; ++r) {
-            const float* rv = ranks_[r]->h_topk_val_ + (size_t)m * 64;
-            const int*   ri = ranks_[r]->h_topk_idx_ + (size_t)m * 64;
-            int voff = ranks_[r]->vocab_start_;
-            for (int k = 0; k < 64; ++k) cand.emplace_back(rv[k], ri[k] + voff);
-        }
-        std::partial_sort(cand.begin(), cand.begin() + 64, cand.end(),
-                          [](const auto& a, const auto& b) {
-                              if (a.first != b.first) return a.first > b.first;
-                              return a.second < b.second;
-                          });
-        for (int k = 0; k < 64; ++k) {
-            h_merged_topk_val_[(size_t)m * 64 + k] = cand[k].first;
-            h_merged_topk_idx_[(size_t)m * 64 + k] = cand[k].second;
-        }
-        if (out_next_tokens) out_next_tokens[m] = cand[0].second;
-    }
+    merge_rank_topk(M, out_next_tokens);
 }
 
 PPCensus qwen4_pp_census(const std::string& model_dir) {

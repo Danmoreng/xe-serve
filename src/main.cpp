@@ -2147,6 +2147,18 @@ public:
     std::mutex mu_;
     std::condition_variable cv_;
     std::deque<std::shared_ptr<Job>> pending_;
+
+    // rows x vocab logits of the current speculative round. Grows only: a fresh vector per round would zero-fill
+    // 8..30 MiB before the readback overwrites it.
+    std::vector<float> round_logits_;
+
+    float* read_round_logits(int rows) {
+        const size_t n = (size_t)rows * (size_t)engine_.cfg_.vocab_size;
+        if (round_logits_.size() < n) round_logits_.resize(n);
+        engine_.read_all_logits(round_logits_.data(), rows);
+        return round_logits_.data();
+    }
+
     bool stop_ = false;
     std::thread worker_;
 
@@ -2387,11 +2399,7 @@ private:
         const auto t_ver1 = std::chrono::steady_clock::now();
         if (need_topk) engine_.read_topk_logits(rows, 64, topk_vals.data(), topk_ids.data());
         const int vocab = engine_.cfg_.vocab_size;
-        std::vector<float> logits;
-        if (need_full_vocab) {
-            logits.resize((size_t)rows * vocab);
-            engine_.read_all_logits(logits.data(), rows);
-        }
+        float* logits = need_full_vocab ? read_round_logits(rows) : nullptr;
 
         int active_drafting = 0;
         for (int i = 0; i < slots; ++i) active_drafting += (drafts[i].k > 0) ? 1 : 0;
@@ -2414,7 +2422,7 @@ private:
                         bonus = next[row];
                         match = bonus == candidate;
                     } else if (j.full_vocab) {
-                        match = j.sampler.verify_draft_token_dist(logits.data() + (size_t)row * vocab,
+                        match = j.sampler.verify_draft_token_dist(logits + (size_t)row * vocab,
                             vocab, candidate, draft.ids.data() + q, draft.probs.data() + q, draft.selector_k, sp, bonus);
                     } else {
                         match = j.sampler.verify_draft_token_dist_topk(topk_vals.data() + (size_t)row * 64,
@@ -2429,12 +2437,12 @@ private:
                         bonus = j.thinking_budget.forced_close_token();
                         if (j.req.structured) j.req.structured->accept(bonus);
                     } else if (j.req.structured) {
-                        bonus = xe2::sample_structured_target(j.sampler, logits.data() + (size_t)row * vocab,
+                        bonus = xe2::sample_structured_target(j.sampler, logits + (size_t)row * vocab,
                                                              vocab, sp, j.req.structured.get(), eos_ids_);
                     } else if (!sp.needs_cpu_selection()) {
                         bonus = next[row];
                     } else if (j.full_vocab) {
-                        bonus = j.sampler.sample_one(logits.data() + (size_t)row * vocab, vocab, sp);
+                        bonus = j.sampler.sample_one(logits + (size_t)row * vocab, vocab, sp);
                     } else {
                         bonus = j.sampler.sample_from_topk(topk_vals.data() + (size_t)row * 64,
                                                           topk_ids.data() + (size_t)row * 64, 64, sp);
@@ -2602,11 +2610,7 @@ private:
             engine_.forward_slots_batch(slot_ids.data(), tokens.data(), positions.data(), rows, next.data(), need_topk, true);
         }
         if (need_topk) engine_.read_topk_logits(rows, 64, topk_vals.data(), topk_ids.data());
-        std::vector<float> logits;
-        if (need_full_vocab) {
-            logits.resize((size_t)rows * (size_t)vocab);
-            engine_.read_all_logits(logits.data(), rows);
-        }
+        float* logits = need_full_vocab ? read_round_logits(rows) : nullptr;
 
         const bool shared_verify = (slots > 1);
         std::vector<bool> finished((size_t)slots, false);
@@ -2628,13 +2632,13 @@ private:
                         match = (bonus == candidate);
                     } else if (!draft.sample_draft) {
                         int target = j.full_vocab
-                            ? j.sampler.sample_one(logits.data() + (size_t)row * vocab, vocab, sp)
+                            ? j.sampler.sample_one(logits + (size_t)row * vocab, vocab, sp)
                             : j.sampler.sample_from_topk(topk_vals.data() + (size_t)row * 64,
                                                          topk_ids.data() + (size_t)row * 64, 64, sp);
                         bonus = target;
                         match = (target == candidate);
                     } else if (j.full_vocab) {
-                        int target = j.sampler.sample_one(logits.data() + (size_t)row * vocab, vocab, sp);
+                        int target = j.sampler.sample_one(logits + (size_t)row * vocab, vocab, sp);
                         bonus = target;
                         match = (target == candidate);
                     } else {
@@ -2651,12 +2655,12 @@ private:
                         bonus = j.thinking_budget.forced_close_token();
                         if (j.req.structured) j.req.structured->accept(bonus);
                     } else if (j.req.structured) {
-                        bonus = xe2::sample_structured_target(j.sampler, logits.data() + (size_t)row * vocab,
+                        bonus = xe2::sample_structured_target(j.sampler, logits + (size_t)row * vocab,
                                                              vocab, sp, j.req.structured.get(), eos_ids_);
                     } else if (!do_sample) {
                         bonus = next[row];
                     } else if (j.full_vocab) {
-                        bonus = j.sampler.sample_one(logits.data() + (size_t)row * vocab, vocab, sp);
+                        bonus = j.sampler.sample_one(logits + (size_t)row * vocab, vocab, sp);
                     } else {
                         bonus = j.sampler.sample_from_topk(topk_vals.data() + (size_t)row * 64,
                                                           topk_ids.data() + (size_t)row * 64, 64, sp);

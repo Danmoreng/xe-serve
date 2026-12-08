@@ -1249,6 +1249,8 @@ public:
     void attach_loop_adapter(const std::string& kernel_dir, const std::string& loop_dir, int loop_depth);
     void warmup_graphs(int max_verify_m, bool include_topk);
     void check_tp_errors();
+    // Merges the ranks' top-64 lists of `rows` rows into h_merged_topk_* (and each row's argmax into out_next).
+    void merge_rank_topk(int rows, int* out_next_tokens);
     void reset_state();
     void set_vision_context(const Qwen4VisionContext& ctx);
     void clear_vision_context();
