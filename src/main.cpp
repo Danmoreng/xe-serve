@@ -220,7 +220,8 @@ static void emit_token_if_cb(const SessionIO& io, int tid, bool& hit_eos, bool i
 
 static void fill_stats(const SessionIO& io, int n_prompt, int n_gen,
                        double prefill_ms, double dec_ms, bool hit_eos,
-                       int drafted, int accepted, int cached_tokens = 0) {
+                       int drafted, int accepted, int cached_tokens = 0,
+                       int spec_rounds = 0) {
     if (!io.stats) return;
     io.stats->prompt_tokens = n_prompt;
     io.stats->cached_tokens = cached_tokens;
@@ -231,6 +232,7 @@ static void fill_stats(const SessionIO& io, int n_prompt, int n_gen,
     io.stats->finish_reason = hit_eos ? "stop" : "length";
     io.stats->spec_drafted = drafted;
     io.stats->spec_accepted = accepted;
+    io.stats->spec_rounds = spec_rounds;
 }
 
 // Top of every prefill loop: a client that left (or a server that is stopping) must not keep the
@@ -419,6 +421,7 @@ static int run_gemma4_session(xe2::Gemma4Engine& engine,
     int cur_tok = first_tok;
     int decode_steps = 0;
     int total_drafted = 0;
+    int spec_rounds = 0;
     int total_accepted = 0;
     bool hit_eos = false;
     emit_token_if_cb(io, first_tok, hit_eos, is_eos(first_tok), stop_on_eos, sampler.logprobs(sp));
@@ -487,6 +490,7 @@ static int run_gemma4_session(xe2::Gemma4Engine& engine,
             }
             decode_steps += 1;
             total_drafted += k;
+            if (k > 0) spec_rounds += 1;
             total_accepted += n_acc;
             for (int i = 0; i < n_acc && (int)gen.size() < max_tokens; ++i) {
                 int t = tree.tokens[1 + i];
@@ -537,7 +541,7 @@ static int run_gemma4_session(xe2::Gemma4Engine& engine,
     int gen_after_first = (int)gen.size() - 1;
     double tok_s = (gen_after_first > 0 && dec_ms > 0.0) ? (gen_after_first * 1000.0 / dec_ms) : 0.0;
 
-    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, total_drafted, total_accepted, cached_tokens);
+    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, total_drafted, total_accepted, cached_tokens, spec_rounds);
     if (io.stats && live) {
         io.stats->prefix_result = (cached_tokens > 0) ? PrefixCacheResult::Live : PrefixCacheResult::Miss;
         io.stats->cache_miss_pos = miss_pos;
@@ -659,6 +663,7 @@ static int run_gemma4_spec_session(xe2::Gemma4Engine& engine,
 
     int cur_tok = first_tok;
     int steps = 0, total_drafted = 0, total_accepted = 0;
+    int spec_rounds = 0;
     double draft_ms = 0.0, verify_ms = 0.0, ingest_ms = 0.0;
     std::vector<int> drafts(8), v_toks(8), v_pos(8), next_toks(8);
     std::vector<std::vector<int>> q_ids;
@@ -751,6 +756,7 @@ static int run_gemma4_spec_session(xe2::Gemma4Engine& engine,
             }
             verify_ms += ms_since(tv);
             total_drafted += k;
+            if (k > 0) spec_rounds += 1;
             if constexpr (!dflash) {
                 if (stop_on_eos) {
                     const auto end = drafts.begin() + n_acc;
@@ -785,7 +791,7 @@ static int run_gemma4_spec_session(xe2::Gemma4Engine& engine,
     const double dec_ms = ms_since(t_dec0);
     const int gen_after_first = (int)gen.size() - 1;
     const double tok_s = (gen_after_first > 0 && dec_ms > 0.0) ? (gen_after_first * 1000.0 / dec_ms) : 0.0;
-    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, total_drafted, total_accepted, cached_tokens);
+    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, total_drafted, total_accepted, cached_tokens, spec_rounds);
     if (io.stats && live) {
         io.stats->prefix_result = (cached_tokens > 0) ? PrefixCacheResult::Live : PrefixCacheResult::Miss;
         io.stats->cache_miss_pos = miss_pos;
@@ -876,6 +882,7 @@ static int run_llama_session(xe2::LlamaDenseEngine& engine,
     int cur_tok = first_tok;
     int decode_steps = 0;
     int total_drafted = 0;
+    int spec_rounds = 0;
     int total_accepted = 0;
     bool hit_eos = false;
     emit_token_if_cb(io, first_tok, hit_eos, is_eos(first_tok), stop_on_eos, sampler.logprobs(sp));
@@ -944,6 +951,7 @@ static int run_llama_session(xe2::LlamaDenseEngine& engine,
             }
             decode_steps += 1;
             total_drafted += k;
+            if (k > 0) spec_rounds += 1;
             total_accepted += n_acc;
             for (int i = 0; i < n_acc && (int)gen.size() < max_tokens; ++i) {
                 int t = tree.tokens[1 + i];
@@ -985,7 +993,7 @@ static int run_llama_session(xe2::LlamaDenseEngine& engine,
     int gen_after_first = (int)gen.size() - 1;
     double tok_s = (gen_after_first > 0 && dec_ms > 0.0) ? (gen_after_first * 1000.0 / dec_ms) : 0.0;
 
-    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, total_drafted, total_accepted);
+    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, total_drafted, total_accepted, 0, spec_rounds);
     if (!io.quiet) {
         std::printf("\n[decode] %d tokens (%d steps) in %.2f ms -> %.2f tok/s",
                     gen_after_first, decode_steps, dec_ms, tok_s);
@@ -1118,6 +1126,7 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
     int cur_tok = first_tok;
     int decode_steps = 0;
     int total_drafted = 0;
+    int spec_rounds = 0;
     int total_accepted = 0;
     int mtp_reached[8] = {0}, mtp_acc_d[8] = {0};
     double draft_ms = 0.0, verify_ms = 0.0, commit_ms = 0.0;
@@ -1276,6 +1285,7 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
 
                 decode_steps += 1;
                 total_drafted += k_want;
+                if (k_want > 0) spec_rounds += 1;
                 total_accepted += n_acc;
                 for (int d = 0; d < k_want && d < 8; ++d) {
                     if (d <= n_acc) mtp_reached[d] += 1;
@@ -1370,6 +1380,7 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
 
             decode_steps += 1;
             total_drafted += k;
+            if (k > 0) spec_rounds += 1;
             total_accepted += n_acc;
             for (int i = 0; i < n_acc && (int)gen.size() < max_tokens; ++i) {
                 int t = tree.tokens[1 + i];
@@ -1417,7 +1428,7 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
     int gen_after_first = (int)gen.size() - 1;
     double tok_s = (gen_after_first > 0 && dec_ms > 0.0) ? (gen_after_first * 1000.0 / dec_ms) : 0.0;
 
-    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, total_drafted, total_accepted, cached_tokens);
+    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, total_drafted, total_accepted, cached_tokens, spec_rounds);
     if (io.stats && live) {
         io.stats->prefix_result = (cached_tokens > 0) ? PrefixCacheResult::Live : PrefixCacheResult::Miss;
         io.stats->cache_miss_pos = miss_pos;
@@ -1567,6 +1578,7 @@ static int run_qwen3_dflash2_session(xe2::Qwen3HybridEngine& engine,
     int cur_tok = first_tok;
     int decode_steps = 0;
     int total_drafted = 0;
+    int spec_rounds = 0;
     int total_accepted = 0;
     int reached[8] = {0}, acc_d[8] = {0}, k_hist[8] = {0};
     double draft_ms = 0.0, verify_ms = 0.0, sample_ms = 0.0, commit_ms = 0.0;
@@ -1711,6 +1723,7 @@ static int run_qwen3_dflash2_session(xe2::Qwen3HybridEngine& engine,
 
         decode_steps += 1;
         total_drafted += k;
+        if (k > 0) spec_rounds += 1;
         total_accepted += n_acc;
         k_hist[k] += 1;
         for (int d = 0; d < k && d < 8; ++d) {
@@ -1757,7 +1770,7 @@ static int run_qwen3_dflash2_session(xe2::Qwen3HybridEngine& engine,
     int gen_after_first = (int)gen.size() - 1;
     double tok_s = (gen_after_first > 0 && dec_ms > 0.0) ? (gen_after_first * 1000.0 / dec_ms) : 0.0;
 
-    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, total_drafted, total_accepted, cached_tokens);
+    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, total_drafted, total_accepted, cached_tokens, spec_rounds);
     if (io.stats && live) {
         io.stats->prefix_result = (cached_tokens > 0) ? PrefixCacheResult::Live : PrefixCacheResult::Miss;
         io.stats->cache_miss_pos = miss_pos;
@@ -1872,6 +1885,7 @@ static int run_inkling2_session(xe2::Inkling2Engine& engine,
     int cur_tok = first_tok;
     int decode_steps = 0;
     int total_drafted = 0;
+    int spec_rounds = 0;
     int total_accepted = 0;
     bool hit_eos = false;
     emit_token_if_cb(io, first_tok, hit_eos, is_eos(first_tok), stop_on_eos, sampler.logprobs(sp));
@@ -1921,6 +1935,7 @@ static int run_inkling2_session(xe2::Inkling2Engine& engine,
             }
             decode_steps += 1;
             total_drafted += k;
+            if (k > 0) spec_rounds += 1;
             total_accepted += n_acc;
             for (int i = 0; i < n_acc && (int)gen.size() < max_tokens; ++i) {
                 int t = tree.tokens[1 + i];
@@ -1954,7 +1969,7 @@ static int run_inkling2_session(xe2::Inkling2Engine& engine,
     int gen_after_first = (int)gen.size() - 1;
     double tok_s = (gen_after_first > 0 && dec_ms > 0.0) ? (gen_after_first * 1000.0 / dec_ms) : 0.0;
 
-    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, total_drafted, total_accepted);
+    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, total_drafted, total_accepted, 0, spec_rounds);
     if (!io.quiet) {
         std::printf("\n[decode] %d tokens (%d steps) in %.2f ms -> %.2f tok/s",
                     gen_after_first, decode_steps, dec_ms, tok_s);
@@ -2041,6 +2056,7 @@ static int run_inkling2_dspark_session(xe2::Inkling2Engine& engine,
     int cur_tok = first_tok;
     int decode_steps = 0;
     int total_drafted = 0;
+    int spec_rounds = 0;
     int total_accepted = 0;
     double draft_ms = 0.0, verify_ms = 0.0, sample_ms = 0.0, ingest_ms = 0.0;
     bool hit_eos = false;
@@ -2131,6 +2147,7 @@ static int run_inkling2_dspark_session(xe2::Inkling2Engine& engine,
         }
         decode_steps += 1;
         total_drafted += k;
+        if (k > 0) spec_rounds += 1;
         total_accepted += n_acc;
 
         for (int i = 0; i < n_acc && (int)gen.size() < max_tokens; ++i) {
@@ -2157,7 +2174,7 @@ static int run_inkling2_dspark_session(xe2::Inkling2Engine& engine,
     int gen_after_first = (int)gen.size() - 1;
     double tok_s = (gen_after_first > 0 && dec_ms > 0.0) ? (gen_after_first * 1000.0 / dec_ms) : 0.0;
 
-    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, total_drafted, total_accepted);
+    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, total_drafted, total_accepted, 0, spec_rounds);
     if (!io.quiet) {
         std::printf("\n[decode] %d tokens (%d steps) in %.2f ms -> %.2f tok/s",
                     gen_after_first, decode_steps, dec_ms, tok_s);
@@ -2389,6 +2406,7 @@ public:
         int spec_drafted = 0;
         int spec_accepted = 0;
         int spec_batched_steps = 0;
+        int spec_rounds = 0;
         xe2::Qwen4DFlash2Drafter* dflash = nullptr;
         xe2::Qwen4AdaptiveK dflash_policy;
         bool prefilling = true;
@@ -2615,6 +2633,7 @@ private:
         st.spec_drafted = j->spec_drafted;
         st.spec_accepted = j->spec_accepted;
         st.spec_batched_steps = j->spec_batched_steps;
+        st.spec_rounds = j->spec_rounds;
         st.finish_reason = j->finish_reason;
         free_slots.push_back(j->slot_id);
         j->finish_with_stats(st);
@@ -2801,6 +2820,7 @@ private:
             j.spec_drafted += draft.k;
             j.spec_accepted += accepted;
             j.spec_batched_steps += shared_verify;
+            if (draft.k > 0) j.spec_rounds += 1;
             for (int d = 0; d <= accepted; ++d) {
                 const int token = d < accepted ? tokens[draft.row + d + 1] : bonus;
                 j.record_generated_token();
@@ -3026,6 +3046,7 @@ private:
             j.spec_drafted += draft.k;
             j.spec_accepted += accepted;
             j.spec_batched_steps += shared_verify ? 1 : 0;
+            if (draft.k > 0) j.spec_rounds += 1;
             for (int d = 0; d <= accepted; ++d) {
                 const int token = d < accepted ? tokens[draft.row + d + 1] : bonus;
                 j.record_generated_token();
@@ -3566,6 +3587,7 @@ private:
                 engine_.commit_verify(v_toks.data(), j->cur_pos, 1 + n_acc, /*defer=*/true);
                 j->spec_drafted += k_want;
                 j->spec_accepted += n_acc;
+                if (k_want > 0) j->spec_rounds += 1;
                 if (slot_live_[(size_t)j->slot_id].valid) {
                     auto& stoks = slot_live_[(size_t)j->slot_id].tokens;
                     for (int cc = 0; cc < 1 + n_acc; ++cc) stoks.push_back(v_toks[cc]);
@@ -3898,6 +3920,7 @@ static int run_qwen4_session(EngineT& engine,
     int cur_tok = first_tok;
     int decode_steps = 0;
     int total_drafted = 0;
+    int spec_rounds = 0;
     int total_accepted = 0;
     int mtp_reached[8] = {0}, mtp_acc_d[8] = {0};
     double draft_ms = 0.0, verify_ms = 0.0, commit_ms = 0.0;
@@ -4095,6 +4118,7 @@ static int run_qwen4_session(EngineT& engine,
 
             decode_steps += 1;
             total_drafted += k_want;
+            if (k_want > 0) spec_rounds += 1;
             total_accepted += n_acc;
             for (int d = 0; d < k_want && d < 8; ++d) {
                 if (d <= n_acc) mtp_reached[d] += 1;
@@ -4164,7 +4188,7 @@ static int run_qwen4_session(EngineT& engine,
             live_state->has_mtp = false;
         }
     }
-    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, total_drafted, total_accepted, cached_tokens);
+    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, total_drafted, total_accepted, cached_tokens, spec_rounds);
     if (!io.quiet) {
         std::printf("\n[decode] %d tokens (%d steps) in %.2f ms -> %.2f tok/s",
                     gen_after_first, decode_steps, dec_ms, tok_s);
@@ -4431,6 +4455,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
     int cur_tok = first_tok;
     int decode_steps = 0;
     int total_drafted = 0;
+    int spec_rounds = 0;
     int total_accepted = 0;
     int reached[16] = {0}, acc_d[16] = {0};
     int suffix_first_steps = 0, suffix_first_toks = 0;
@@ -4732,6 +4757,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
 
         decode_steps += 1;
         total_drafted += k;
+        if (k > 0) spec_rounds += 1;
         total_accepted += n_acc;
         for (int d = 0; d < k && d < 16; ++d) {
             if (d <= n_acc) reached[d] += 1;
@@ -4757,7 +4783,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
     int gen_after_first = (int)gen.size() - 1;
     double tok_s = (gen_after_first > 0 && dec_ms > 0.0) ? (gen_after_first * 1000.0 / dec_ms) : 0.0;
 
-    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, total_drafted, total_accepted, cached_tokens);
+    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, total_drafted, total_accepted, cached_tokens, spec_rounds);
     if (!io.quiet) {
         std::printf("\n[decode] %d tokens (%d steps) in %.2f ms -> %.2f tok/s",
                     gen_after_first, decode_steps, dec_ms, tok_s);

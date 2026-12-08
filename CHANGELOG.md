@@ -8,6 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+- **`timings` now emits llama-swap-compatible spec-decode fields:** `cache_n`, `draft_n`, `draft_n_accepted` and `draft_rounds` are added alongside the unchanged `spec_*` fields, so proxies such as llama-swap can interpret speculative-decode activity without patching the engine. `draft_rounds` counts verify passes that produced at least one draft candidate (`k > 0`) across every session runner and scheduler path — including the Qwen3-hybrid MTP and Qwen4 multi-slot MTP loops — and is omitted when zero. `prompt_n` now reports processed tokens (`prompt_tokens - cached_tokens`, llama-server semantics), so `prompt_n + cache_n == prompt_tokens` and `prompt_per_second` is consistent with `prompt_n` on cache hits; `cache_n` is clamped to `[0, prompt_tokens]`, matching the `/metrics` registry.
+
 ---
 
 ## [0.11.0] - 2026-12-08
