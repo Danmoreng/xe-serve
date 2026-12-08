@@ -2790,3 +2790,56 @@ kernel void gemma4_attn_prefill_xmx_d512(
         #undef G4X_STORE_ROW
     }
 }
+
+// Gemma-4 E4B PLE projection on XMX for prefill (M > 8): out[m][n] = bf16(bf16(sum_k in[m][k] * W[n][k]) * scale),
+// the rounding of gemma4_ple_project_bf16 with FP32 DPAS accumulation. Same tiling as lm_head_bf16_xmx_f32.
+// Grid: (ceil(N / 128), ceil(M / 16), 1), Local: (64, 1, 1); K % 32 == 0, N % 32 == 0.
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void gemma4_ple_project_xmx_bf16(
+    global const ushort* restrict A, // [M, K] BF16
+    global const ushort* restrict W, // [N, K] BF16
+    global ushort*       restrict C, // [M, N] BF16
+    const int M, const int N, const int K, const float scale
+) {
+    int sg = (int)get_sub_group_id();
+    int lane = (int)get_sub_group_local_id();
+    int n0 = ((int)get_group_id(0) * 4 + sg) * 32;
+    int m0 = (int)get_group_id(1) * 16;
+    if (n0 >= N) return;
+
+    int m = m0 + lane;
+    bool m_valid = (m < M);
+
+    float8 acc0 = (float8)(0.0f), acc1 = (float8)(0.0f), acc2 = (float8)(0.0f), acc3 = (float8)(0.0f);
+    for (int k0 = 0; k0 < K; k0 += 32) {
+        ushort wb[64];
+        intel_sub_group_2d_block_read_16b_32r16x2c((global void*)W, K * 2, N, K * 2, (int2)(k0, n0), wb);
+        int8 a0 = (int8)(0), a1 = (int8)(0);
+        if (m_valid) {
+            global const uint4* ap = (global const uint4*)(A + (long)m * K + k0);
+            a0 = as_int8((uint8)(ap[0], ap[1]));
+            a1 = as_int8((uint8)(ap[2], ap[3]));
+        }
+        acc0 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &wb[0])),  a0, acc0);
+        acc0 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &wb[32])), a1, acc0);
+        acc1 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &wb[8])),  a0, acc1);
+        acc1 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &wb[40])), a1, acc1);
+        acc2 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &wb[16])), a0, acc2);
+        acc2 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &wb[48])), a1, acc2);
+        acc3 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &wb[24])), a0, acc3);
+        acc3 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &wb[56])), a1, acc3);
+    }
+    if (m_valid) {
+        global ushort* crow = C + (long)m * N + n0;
+        #define G4P_OUT(V) f32_to_bf16(bf16_to_f32(f32_to_bf16(V)) * scale)
+        vstore8((ushort8)(G4P_OUT(acc0.s0), G4P_OUT(acc0.s1), G4P_OUT(acc0.s2), G4P_OUT(acc0.s3),
+                          G4P_OUT(acc0.s4), G4P_OUT(acc0.s5), G4P_OUT(acc0.s6), G4P_OUT(acc0.s7)), 0, crow);
+        vstore8((ushort8)(G4P_OUT(acc1.s0), G4P_OUT(acc1.s1), G4P_OUT(acc1.s2), G4P_OUT(acc1.s3),
+                          G4P_OUT(acc1.s4), G4P_OUT(acc1.s5), G4P_OUT(acc1.s6), G4P_OUT(acc1.s7)), 1, crow);
+        vstore8((ushort8)(G4P_OUT(acc2.s0), G4P_OUT(acc2.s1), G4P_OUT(acc2.s2), G4P_OUT(acc2.s3),
+                          G4P_OUT(acc2.s4), G4P_OUT(acc2.s5), G4P_OUT(acc2.s6), G4P_OUT(acc2.s7)), 2, crow);
+        vstore8((ushort8)(G4P_OUT(acc3.s0), G4P_OUT(acc3.s1), G4P_OUT(acc3.s2), G4P_OUT(acc3.s3),
+                          G4P_OUT(acc3.s4), G4P_OUT(acc3.s5), G4P_OUT(acc3.s6), G4P_OUT(acc3.s7)), 3, crow);
+        #undef G4P_OUT
+    }
+}
