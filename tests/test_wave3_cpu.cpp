@@ -4,7 +4,7 @@
 //
 // 1. sample_small_logits: denormal / NaN / tiny temperature, T = 0, T = 1, ties (bug B1 of the drafting audit).
 // 2. Qwen4VerifyCost (online verify-time curve) and Qwen4AdaptiveK (rate within 2% of the best fixed k, TP=2 keeps
-//    k = 7 on code, recovers from a wrong curve).
+//    k = 7 on code, recovers from a wrong curve), and the verify command lists it makes the target record.
 // 3. Exactness: a Markov target verified chain-wise, as run_qwen4_dflash2_session does. Sampled output must follow
 //    the target law for every policy that is a stopping rule; the rule that peeks at each draft's own q (negative
 //    control) must be caught. Greedy output must equal serial greedy for every policy.
@@ -277,6 +277,105 @@ static void test_adaptive_k() {
 }
 
 // TP top-64: merging the ranks' sorted lists must equal a full sort of their union, ties and -inf included.
+// The target records the verify list of a size on its first use and nothing is recorded to begin with (a run
+// past position 8192, where startup records no list). Counts the lists and adds their cost to the run.
+struct ColdResult {
+    int lists = 0;
+    long hist[8] = {0};
+    double ms = 0.0, tokens = 0.0;
+    double best_fixed = 0.0; // tokens per ms of the best constant k, which records one list
+};
+static ColdResult run_cold(const double* acc, const Machine& m, int tp, int steps, uint64_t seed) {
+    Qwen4VerifyCost cost(tp ? 2 : 1);
+    Qwen4AdaptiveK pol;
+    std::mt19937_64 rng(seed);
+    std::uniform_real_distribution<double> u(0.0, 1.0);
+    float conf[7];
+    for (int d = 0; d < 7; ++d) conf[d] = (float)acc[d];
+    ColdResult r;
+    unsigned recorded = 0;
+    double tok_f[8] = {0};
+    for (int t = 0; t < steps; ++t) {
+        cost.note_submit();
+        cost.note_finish(recorded);
+        const int k = pol.choose(conf, 7, cost);
+        int depth_ok = 0;
+        while (depth_ok < 7 && u(rng) < acc[depth_ok]) ++depth_ok;
+        const int n_acc = std::min(depth_ok, k);
+        pol.observe(k, n_acc);
+        const bool cold = !((recorded >> k) & 1u);
+        if (cold) { recorded |= 1u << k; ++r.lists; r.ms += Qwen4VerifyCost::kRecordMs; }
+        else cost.observe(k + 1, m.ver[k - 1], m.fixed); // as the CLI loop: a recording step is no sample
+        r.hist[k]++;
+        r.ms += m.fixed + m.ver[k - 1];
+        r.tokens += 1 + n_acc;
+        for (int f = 1; f <= 7; ++f) tok_f[f] += 1 + std::min(depth_ok, f);
+    }
+    for (int f = 1; f <= 7; ++f)
+        r.best_fixed = std::max(r.best_fixed, tok_f[f] / (steps * (m.fixed + m.ver[f - 1]) + Qwen4VerifyCost::kRecordMs));
+    return r;
+}
+
+static void test_recorded_lists() {
+    {
+        Qwen4VerifyCost c(2);
+        c.note_submit(); c.note_finish(~0u);
+        const bool one = c.drafting_slots() == 1;
+        c.note_submit(); c.note_submit(); c.note_finish(~0u);
+        const bool two = c.drafting_slots() == 2;
+        c.note_finish(0x80u); // second slot of the same round
+        const bool still_two = c.drafting_slots() == 2 && c.recorded() == 0x80u;
+        c.note_submit(); c.note_finish(~0u);
+        check(one && two && still_two && c.drafting_slots() == 1, "drafting slots are counted per round");
+
+        const float low[7] = {0.05f, 0.05f, 0.05f, 0.05f, 0.05f, 0.05f, 0.05f};
+        Qwen4AdaptiveK pol;
+        c.note_submit(); c.note_submit(); c.note_finish(~0u);
+        bool all_cap = true;
+        for (int t = 0; t < 200; ++t) { all_cap &= pol.choose(low, 7, c) == 7; pol.observe(7, 0); }
+        check(all_cap, "two drafting slots always verify k_cap (one list per row mix)");
+        c.note_submit(); c.note_finish(~0u);
+        check(pol.choose(low, 7, c) == 1, "back to one slot, the policy shortens k again");
+    }
+    {   // Only recorded sizes, plus the set, plus k_cap.
+        const float low[7] = {0.05f, 0.05f, 0.05f, 0.05f, 0.05f, 0.05f, 0.05f};
+        Qwen4VerifyCost c(2);
+        c.note_submit(); c.note_finish(1u << 5);
+        Qwen4AdaptiveK pol;
+        for (int t = 0; t < 20; ++t) pol.observe(7, 0); // history: the first draft always misses
+        for (int t = 0; t < Qwen4AdaptiveK::kWarmupSteps; ++t) pol.choose(low, 7, c);
+        check(pol.choose(low, 7, c) == 5, "an unrecorded size waits while a recorded one serves");
+        int first_cheaper = 0;
+        for (int t = 1; t < 200 && !first_cheaper; ++t) if (pol.choose(low, 7, c) < 5) first_cheaper = t;
+        check(first_cheaper > 10, "it is bought once the missed savings reach the record cost (after " +
+              std::to_string(first_cheaper) + " steps)");
+        c.note_submit(); c.note_finish(0);
+        check(pol.choose(low, 7, c) == 1, "with nothing recorded the best size is recorded at once");
+    }
+    // The live 2x B70 case: 56 steps of high-acceptance code.
+    const double code85[7] = {0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85};
+    const double mixed[7]  = {0.82, 0.90, 0.68, 0.62, 0.78, 0.78, 0.78};
+    const double prose[7]  = {0.58, 0.55, 0.45, 0.40, 0.35, 0.30, 0.25};
+    const double dull[7]   = {0.30, 0.20, 0.15, 0.10, 0.10, 0.10, 0.10};
+    const double* profiles[4] = {code85, mixed, prose, dull};
+    const char* names[4] = {"code .85", "logged mix", "prose", "low-accept"};
+    for (int tp = 0; tp < 2; ++tp) {
+        const Machine& m = tp ? kTp2 : kOne;
+        for (int i = 0; i < 4; ++i) {
+            for (int steps : {56, 4000}) {
+                const ColdResult r = run_cold(profiles[i], m, tp, steps, 31 + i);
+                const double rate = r.tokens / r.ms;
+                // High acceptance must cost nothing; a short run elsewhere buys at most two more lists.
+                const bool lists_ok = steps > 56 ? r.lists <= 5 : (i < 2 ? r.lists == 1 : r.lists <= 3);
+                char buf[220];
+                std::snprintf(buf, sizeof(buf), "%s %s %d steps: %d list(s), %.4f tok/ms vs best fixed k %.4f",
+                              tp ? "TP=2" : "1x", names[i], steps, r.lists, rate, r.best_fixed);
+                check(lists_ok && (steps == 56 || rate >= 0.98 * r.best_fixed), buf);
+            }
+        }
+    }
+}
+
 static void test_merge_topk64() {
     std::mt19937_64 rng(5);
     std::uniform_int_distribution<int> level(0, 40); // few distinct values: many ties, within and across ranks
@@ -347,13 +446,16 @@ static int peeking_k(const float* q_chosen) {
     }
     return bk;
 }
-// policy: 0 fixed k = 7, 1 Qwen4AdaptiveK, 2 peeking control. Returns bigram chi2/df vs the target law
+// policy: 0 fixed k = 7, 1 Qwen4AdaptiveK, 2 peeking control, 3 Qwen4AdaptiveK while the recorded lists are
+// dropped every 500 steps (a new depth bucket), so most choices go through the cold-list gate. Returns bigram chi2/df vs the target law
 // (sampled), or the number of tokens that differ from serial greedy (greedy).
 static double run_chain(const World& w, int policy, bool greedy, long N, uint64_t seed) {
     SamplingParams sp; sp.temperature = greedy ? 0.0f : 1.0f; sp.top_p = 1.0f; sp.top_k = 0; sp.seed = seed;
     Sampler s(seed);
     Qwen4AdaptiveK pol;
-    const Qwen4VerifyCost cost(1);
+    Qwen4VerifyCost cost(1);
+    unsigned recorded = 0;
+    long step = 0;
     std::vector<int> ids(V); for (int i = 0; i < V; ++i) ids[i] = i;
     std::vector<double> cnt(V * V, 0.0), row_n(V, 0.0);
     std::vector<float> q((size_t)KC * V);
@@ -372,7 +474,14 @@ static double run_chain(const World& w, int policy, bool greedy, long N, uint64_
             q_chosen[d] = greedy ? conf[d] : q[(size_t)d * V + x[d]];
             prev = x[d];
         }
-        const int k = policy == 0 ? KC : policy == 1 ? pol.choose(conf, KC, cost) : peeking_k(q_chosen);
+        if (policy == 3) {
+            if (step++ % 500 == 0) recorded = 0;
+            cost.note_submit();
+            cost.note_finish(recorded);
+        }
+        const bool adaptive = policy == 1 || policy == 3;
+        const int k = policy == 0 ? KC : adaptive ? pol.choose(conf, KC, cost) : peeking_k(q_chosen);
+        recorded |= 1u << k;
         int n_acc = 0, repl = -1, vprev = cur; bool rej = false;
         for (int d = 0; d < k; ++d) {
             int rp = -1;
@@ -382,7 +491,7 @@ static double run_chain(const World& w, int policy, bool greedy, long N, uint64_
         }
         for (int d = 0; d < n_acc && made < N; ++d) emit(x[d]);
         if (made < N) emit(rej ? repl : s.sample_one(&w.lp[vprev * V], V, sp));
-        if (policy == 1) pol.observe(k, n_acc);
+        if (adaptive) pol.observe(k, n_acc);
     }
     if (greedy) return (double)diff;
     double chi2 = 0; int df = 0;
@@ -401,11 +510,12 @@ static void test_exactness() {
     const World w = make_world(1234);
     const long N = 2000000; // df = 240: three-sigma band for chi2/df is 1 +- 0.27
     const double fixed = run_chain(w, 0, false, N, 1), adaptive = run_chain(w, 1, false, N, 1);
-    const double peek = run_chain(w, 2, false, N, 1);
+    const double peek = run_chain(w, 2, false, N, 1), cold = run_chain(w, 3, false, N, 1);
     check(fixed < 1.27, "sampled, fixed k=7: bigram chi2/df=" + std::to_string(fixed));
     check(adaptive < 1.27, "sampled, Qwen4AdaptiveK: bigram chi2/df=" + std::to_string(adaptive));
+    check(cold < 1.27, "sampled, Qwen4AdaptiveK with cold lists: bigram chi2/df=" + std::to_string(cold));
     check(peek > 3.0, "sampled, negative control (k from each draft's own q) is caught: chi2/df=" + std::to_string(peek));
-    for (int p = 0; p < 3; ++p) {
+    for (int p = 0; p < 4; ++p) {
         const double d = run_chain(w, p, true, 200000, 3);
         check(d == 0.0, std::string("greedy output equals serial greedy, policy ") + std::to_string(p) +
                             " (" + std::to_string((long)d) + " tokens differ)");
@@ -416,6 +526,7 @@ int main() {
     test_sample_small_logits();
     test_verify_cost();
     test_adaptive_k();
+    test_recorded_lists();
     test_merge_topk64();
     test_exactness();
     std::printf(g_fail ? "%d FAILED\n" : "ALL PASSED\n", g_fail);

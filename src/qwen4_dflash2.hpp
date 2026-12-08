@@ -107,6 +107,9 @@ public:
 
 private:
     size_t kv_ring_bytes(int valid_tokens = -1) const;
+    // Bit k (1 <= k <= K): verifying k drafts from the anchor replays a list the target already holds. Every bit
+    // is set when the target records no list for this step (eager path, mrope, profiler, engine slot >= 8).
+    unsigned recorded_verify_mask(int K, bool topk) const;
 
     // CompactInt8: an INT8 head over a token subset. Rows [0, static_n_) hold fixed ids (the first ids, or a
     // --dflash-vocab-map prefix); rows [static_n_, head_v_) are a ring of the ids seen last (prompt and anchors)
@@ -137,6 +140,7 @@ private:
     bool async_commit_ = false;
     bool defer_ctx_ = false;
     std::shared_ptr<Qwen4VerifyCost> verify_cost_;
+    int target_slot_ = 0;       // engine slot this drafter serves: the one selected at its latest ingest_context
     uint64_t ingest_seq_ = 0;   // newest deferred ingest submission (reads h_ingest_args_)
     int lm_wg_ = 0;             // target lm-head work-groups (TargetInt8 / TargetBf16)
     ze_command_list_handle_t graph_propose_[8][kMaxSplits + 1]{}; // [K][splits], recorded on first use

@@ -1,5 +1,6 @@
 #pragma once
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <limits>
 
@@ -25,6 +26,11 @@ inline float top_prob_t1(const float* scores, int n) {
 // ingest). It belongs to the machine and the checkpoint, not to a request, so the drafter owns one and the
 // policies of all requests and slots read it.
 //
+// It also carries what a k costs the first time. The target records one verify command list per M, depth bucket
+// and slot, and pays for it on first use: startup records them for positions below 8192 only. With several
+// drafting slots the list is keyed on the whole row mix. The drafter reports both facts (note_submit,
+// note_finish) before the policy chooses.
+//
 // Each M keeps an EMA (0.25) of the median of its last 3 samples, so one slow step never reaches it. A bin
 // counts as measured from its third sample. The newest measurement wins: measured bins on either side are
 // clipped to keep the curve non-decreasing in M (a bin the policy stopped visiting cannot hold the others up).
@@ -33,6 +39,8 @@ inline float top_prob_t1(const float* scores, int n) {
 class Qwen4VerifyCost {
 public:
     static constexpr int kMinM = 2, kMaxM = 8;
+    // Recording one verify list, ms. 2x B70, 2026-12-08: three of them cost ~78 ms of a 56-step run.
+    static constexpr double kRecordMs = 25.0;
 
     // Priors for M = 2..8 in ms, Arc Pro B70, Qwen4-35B-A3B-XeBit4.9, 2026-12-08. They only start the model:
     // three samples of an M replace its entry. M = 2..7 are interpolated, not measured.
@@ -62,6 +70,19 @@ public:
     double ver_ms(int m) const { return ver_[std::clamp(m, kMinM, kMaxM) - kMinM]; }
     double fixed_ms() const { return fixed_.measured() ? fixed_.value : fixed_prior_; }
     int samples(int m) const { return bin_[std::clamp(m, kMinM, kMaxM) - kMinM].n; }
+    // A slot's draft was submitted. The submits between two finishes are the slots of one round.
+    void note_submit() {
+        if (round_done_) { slots_ = 0; round_done_ = false; }
+        ++slots_;
+    }
+    // A slot's draft is about to be chosen from. Bit k of `recorded`: the target already holds the list that
+    // verifies k drafts at this depth; a target that records no lists passes every bit.
+    void note_finish(unsigned recorded) {
+        round_done_ = true;
+        recorded_ = recorded;
+    }
+    unsigned recorded() const { return recorded_; }
+    int drafting_slots() const { return slots_; }
 
 private:
     static constexpr int kBins = kMaxM - kMinM + 1;
@@ -100,6 +121,9 @@ private:
     double prior_[kBins] = {};
     double ver_[kBins] = {};
     double fixed_prior_;
+    unsigned recorded_ = ~0u;
+    int slots_ = 0;
+    bool round_done_ = false;
     MedianEma bin_[kBins];
     MedianEma fixed_;
 };
@@ -115,10 +139,17 @@ private:
 // every draft and half of them: the cost model needs two different M to learn the slope, and a policy that
 // settled on one k would otherwise never measure another.
 //
+// The candidates are {1, 2, 3, 5, 7} plus k_cap. One whose list is not recorded yet becomes available only
+// after the steps so far would have saved kRecordMs with it (rent or buy), so a short run records no more lists
+// than a fixed k and a long run still moves to the better k. Probes never record one. When no candidate is
+// recorded, a step has to record some list, and all of them are available. With two or more drafting slots the
+// policy verifies k_cap: one list per row mix, and the drafter cannot see which mixes are recorded.
+//
 // Exactness. Which drafts are verified is a stopping rule: verifying depth d may depend only on what is fixed
 // before draft d is drawn, i.e. history and conf[0..d], where conf[d] is top_prob_t1 of the row draft d is
-// drawn from (a function of drafts 0..d-1). choose() therefore walks the depths in order and, at depth d,
-// compares stopping (k = d) with the best k > d, taking p_hat of depths it has not reached from history alone.
+// drawn from (a function of drafts 0..d-1). choose() therefore walks the candidates in order and, at k = d,
+// compares stopping with the best candidate above d, taking p_hat of depths past d from history alone. Which
+// candidates exist depends on history only (recorded lists and savings of earlier steps).
 // Looking at draft d's own probability, or at a later row (which depends on draft d), conditions the test at
 // depth d on its own draw and biases sampled output (tests/test_wave3_cpu.cpp measures both). Greedy output
 // is the same for every k, as long as the verify rows are M-invariant.
@@ -127,6 +158,7 @@ public:
     static constexpr int kMaxK = Qwen4VerifyCost::kMaxM - 1;  // drafts per step (block_size - 1)
     static constexpr int kWarmupSteps = 3;
     static constexpr int kProbePeriod = 64;
+    static constexpr unsigned kCandidates = 0xAEu; // bit k: {1, 2, 3, 5, 7}
 
     Qwen4AdaptiveK() {
         for (int d = 0; d < kMaxK; ++d) ema_acc_[d] = kAccPrior;
@@ -136,24 +168,48 @@ public:
     int choose(const float* conf, int k_cap, const Qwen4VerifyCost& cost) {
         k_cap = std::clamp(k_cap, 1, kMaxK);
         const int step = steps_++;
-        if (step < kWarmupSteps) return k_cap;
-        if (step % kProbePeriod == 0) return (step / kProbePeriod) % 2 ? k_cap : std::max(1, k_cap / 2);
-        double p[kMaxK];
-        for (int d = 0; d < k_cap; ++d) p[d] = blend(ema_acc_[d], ema_acc_[d]); // not reached yet: history only
-        p[0] = blend(ema_acc_[0], conf[0]);
-        int k = 1;
-        for (int d = 1; d < k_cap; ++d) {
-            p[d] = blend(ema_acc_[d], conf[d]);
-            double reach = 1.0, e_tok = 1.0, stop = 0.0, cont = 0.0;
-            for (int j = 0; j < k_cap; ++j) {
-                reach *= p[j];
-                e_tok += reach; // E_tok(j + 1)
-                const double s = e_tok / (cost.fixed_ms() + cost.ver_ms(j + 2));
-                if (j + 1 == d) stop = s;
-                else if (j + 1 > d) cont = std::max(cont, s);
+        if (step < kWarmupSteps || cost.drafting_slots() > 1) return k_cap;
+
+        const unsigned cand = (kCandidates & upto(k_cap)) | (1u << k_cap);
+        const unsigned ready = cand & cost.recorded();
+        unsigned avail = ready ? ready : cand;
+        for (unsigned m = cand & ~avail; m; m &= m - 1) {
+            const int k = std::countr_zero(m);
+            if (saved_ms_[k] >= Qwen4VerifyCost::kRecordMs) avail |= 1u << k;
+        }
+
+        int k = std::countr_zero(avail);
+        if (step % kProbePeriod == 0) {
+            const unsigned half = avail & upto(std::max(1, k_cap / 2));
+            if ((step / kProbePeriod) % 2) k = highest(avail);
+            else if (half) k = highest(half);
+        } else {
+            double p[kMaxK];
+            for (int d = 0; d < k_cap; ++d) p[d] = blend(ema_acc_[d], ema_acc_[d]); // not reached yet: history only
+            p[0] = blend(ema_acc_[0], conf[0]);
+            int seen = 0; // p[0..seen] include this step's confidence
+            for (unsigned m = avail & (avail - 1); m; m &= m - 1) {
+                while (seen < k) { ++seen; p[seen] = blend(ema_acc_[seen], conf[seen]); }
+                const double stop = score(p, k, cost);
+                double cont = 0.0;
+                for (unsigned a = m; a; a &= a - 1) cont = std::max(cont, score(p, std::countr_zero(a), cost));
+                if (!(cont > stop)) break; // ties stop: the shorter verify
+                k = std::countr_zero(m);
             }
-            if (!(cont > stop)) break; // ties stop: the shorter verify
-            k = d + 1;
+        }
+
+        if (!((cost.recorded() >> k) & 1u)) saved_ms_[k] = 0.0; // this step records it
+        // What each unavailable candidate would have saved on this step. It only affects later steps, so every
+        // confidence of this step may enter.
+        if (cand & ~avail) {
+            double p[kMaxK];
+            for (int d = 0; d < k_cap; ++d) p[d] = blend(ema_acc_[d], conf[d]);
+            const double rate = score(p, k, cost);
+            for (unsigned m = cand & ~avail; m; m &= m - 1) {
+                const int a = std::countr_zero(m);
+                const double ms = cost.fixed_ms() + cost.ver_ms(a + 1);
+                saved_ms_[a] += std::max(0.0, expected_tokens(p, a) / rate - ms);
+            }
         }
         return k;
     }
@@ -173,6 +229,18 @@ public:
 private:
     static constexpr double kAccPrior = 0.78, kAccPriorN = 4.0, kAccAlpha = 0.12;
 
+    static unsigned upto(int k) { return ((2u << k) - 1u) & ~1u; } // bits 1..k
+    static int highest(unsigned m) { return std::bit_width(m) - 1; }
+
+    static double expected_tokens(const double* p, int k) {
+        double reach = 1.0, e_tok = 1.0;
+        for (int j = 0; j < k; ++j) { reach *= p[j]; e_tok += reach; }
+        return e_tok;
+    }
+    static double score(const double* p, int k, const Qwen4VerifyCost& cost) {
+        return expected_tokens(p, k) / (cost.fixed_ms() + cost.ver_ms(k + 1));
+    }
+
     static double blend(double acc, double conf) {
         if (!(conf >= 0.0)) conf = 0.0; // NaN
         return std::clamp(0.55 * acc + 0.45 * conf, 0.05, 0.98);
@@ -180,6 +248,7 @@ private:
 
     double ema_acc_[kMaxK] = {};
     int n_obs_[kMaxK] = {};
+    double saved_ms_[kMaxK + 1] = {}; // [k]: time k would have saved while its list was missing
     int steps_ = 0;
 };
 

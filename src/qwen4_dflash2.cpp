@@ -890,6 +890,7 @@ void Qwen4DFlash2Drafter::enqueue_ingest(int n) {
 void Qwen4DFlash2Drafter::ingest_context(int pos0, int n, int r0, bool defer) {
     if (n <= 0) return;
     if (r0 < 0 || pos0 < 0 || r0 + n > target_.max_batch_) df_fail("ingest_context rows out of range");
+    target_slot_ = target_.active_slot_; // callers ingest with their own slot selected
     if (n > ring_cap_) { // only the last ring_cap positions can ever be attended to
         r0 += n - ring_cap_;
         pos0 += n - ring_cap_;
@@ -1197,6 +1198,7 @@ bool Qwen4DFlash2Drafter::propose_submit(int anchor_tok, int anchor_pos, int K) 
     h_anchor_[0] = anchor_pos;
     h_anchor_[1] = anchor_tok;
     observe_tokens(&anchor_tok, 1); // compact head: the anchor joins the ring before drafting
+    verify_cost_->note_submit();
     if (use_graph_ && target_.use_graph_replay_ && !l0_.ts_enabled_) {
         ze_command_list_handle_t& g = graph_propose_[K][splits];
         if (g == nullptr) {
@@ -1219,9 +1221,24 @@ bool Qwen4DFlash2Drafter::propose_submit(int anchor_tok, int anchor_pos, int K) 
     return false;
 }
 
+unsigned Qwen4DFlash2Drafter::recorded_verify_mask(int K, bool topk) const {
+    if (!target_.use_graph_replay_ || l0_.ts_enabled_ || target_.mrope_step_active_ ||
+        target_slot_ < 0 || target_slot_ >= 8) {
+        return ~0u;
+    }
+    unsigned mask = 0;
+    for (int k = 1; k <= K; ++k) {
+        const int bucket = target_.depth_bucket(h_anchor_[0] + k); // the deepest verify row picks the list
+        if (target_.graph_verify_[target_slot_][1 + k][bucket][topk ? 1 : 0]) mask |= 1u << k;
+    }
+    return mask;
+}
+
 void Qwen4DFlash2Drafter::propose_finish(int K, const SamplingParams& sp, Sampler& sampler,
                                          int* draft_out, int* q_ids_out, float* q_probs_out,
                                          float* conf_out) {
+    // TP ranks always take the top-k list; one GPU takes it only for GPU top-k sampling.
+    verify_cost_->note_finish(recorded_verify_mask(K, target_.tp_size_ > 1 || sp.uses_gpu_topk()));
     // Greedy (T=0) or sampled chain over the selector's edge scores; q = the distribution each draft was drawn from.
     const int top_k = cfg_.selector_top_k;
     int prev_idx = 0;
