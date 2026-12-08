@@ -121,6 +121,11 @@ TARGETS = [
          "qwen4_i8_lm_head_row_w8a16",
          "qwen4_hc_down_w8a16_dec_sk", "qwen4_hc_up_w8a16_dec_f", "qwen4_hc_down_sk8_reduce",
      )),
+    # Batched multi-slot pointer-table decode (kernels/qwen4_multislot.cl): one launch per step for all
+    # concurrent slots. Pure 128-GRF decode kernels, so every kernel is on the all-kernel 0-spill gate.
+    ("qwen4_multislot", "qwen4_multislot.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
+     13, True, None),
 ]
 
 def ze_info_text(payload: bytes) -> str:

@@ -56,9 +56,10 @@ int main(int argc, char** argv) {
         engine.forward_slots_batch(&slot, input.data(), positions.data(), 1, next.data(), true);
         check(runtime.records_ == recordings, "Expected a cache hit on the first graph");
         const int cold_slot = 1;
-        const auto one_row_topk = (uint64_t{1} << 60) | (uint64_t{1} << 59);
-        const auto hot_key = one_row_topk | slot;
-        const auto cold_key = one_row_topk | cold_slot;
+        xe2::Qwen4Engine::MultiSlotGraphKey hot_key{};
+        hot_key.M = 1; hot_key.flags = 1; hot_key.slots[0] = static_cast<uint8_t>(slot);
+        xe2::Qwen4Engine::MultiSlotGraphKey cold_key{};
+        cold_key.M = 1; cold_key.flags = 1; cold_key.slots[0] = static_cast<uint8_t>(cold_slot);
         check(engine.graph_multi_slot_.contains(hot_key) && engine.graph_multi_slot_.contains(cold_key),
               "Expected the first two graphs to be cached");
 

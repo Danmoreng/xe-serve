@@ -671,6 +671,37 @@ public:
     };
     static constexpr size_t kMultiSlotGraphCacheSize = 64;
     std::unordered_map<MultiSlotGraphKey, MultiSlotGraph, MultiSlotGraphKeyHash> graph_multi_slot_;
+
+    // Batched multi-slot pointer-table decode (kernels/qwen4_multislot.cl, 128-GRF): one launch per kernel for
+    // the M slots of a decode step, each row behind a device pointer table. Optional module: a kernel pack that
+    // predates it leaves mod_q4_ms_ null and enqueue_multi_slot_step_body keeps its per-span loop.
+    // d_ms_reg_ [8][L][32] is the slot registry (k_cache, v_cache, k_scale, v_scale, idx_raw_k_ring, idx_k_pool,
+    // conv_ring, S_state per state layer and slot id), uploaded outside graph recording once per slot-pool
+    // generation; one qwen4_ms_build_tables launch per step gathers the step's rows into d_ms_tbl_ [8][L][32]
+    // from the slot ids the host passes as scalars. Neither depends on host memory at replay.
+    ze_module_handle_t mod_q4_ms_ = nullptr;
+    ze_kernel_handle_t k_ms_build_        = nullptr;   // qwen4_ms_build_tables
+    ze_kernel_handle_t k_ms_gdn_core_     = nullptr;   // qwen4_ms_gdn_decode_core_m1
+    ze_kernel_handle_t k_ms_attn_s1_      = nullptr;   // qwen4_ms_attn_gqa_bf16_d256_s1
+    ze_kernel_handle_t k_ms_attn_s1_i8_   = nullptr;   // qwen4_ms_attn_gqa_i8_d256_s1
+    ze_kernel_handle_t k_ms_attn_s2_      = nullptr;   // qwen4_ms_attn_stage2
+    ze_kernel_handle_t k_ms_qkv_rope_     = nullptr;   // qwen4_ms_qkv_gate_rope_store_bf16
+    ze_kernel_handle_t k_ms_qkv_rope_i8_  = nullptr;   // qwen4_ms_qkv_gate_rope_store_i8
+    ze_kernel_handle_t k_ms_idx_qk_prep_  = nullptr;   // qwen4_ms_idx_qk_prep
+    ze_kernel_handle_t k_ms_idx_pool_     = nullptr;   // qwen4_ms_idx_pool
+    ze_kernel_handle_t k_ms_idx_score_    = nullptr;   // qwen4_ms_idx_score_f32
+    ze_kernel_handle_t k_ms_sparse_s1_    = nullptr;   // qwen4_ms_qsa_sparse_s1
+    ze_kernel_handle_t k_ms_sparse_s1_i8_ = nullptr;   // qwen4_ms_qsa_sparse_s1_i8
+    ze_kernel_handle_t k_ms_lmh_row_      = nullptr;   // qwen4_ms_lm_head_row_w8a16 (M = 1..32 rows)
+    static constexpr int kMsRows = 32;                 // slots of one decode step a table holds
+    void* d_ms_reg_              = nullptr;            // [8][L][kMsRows] U64 slot registry
+    void* d_ms_tbl_              = nullptr;            // [8][L][kMsRows] U64 per-step pointer tables
+    uint64_t* h_ms_reg_          = nullptr;            // pinned staging of d_ms_reg_
+    std::vector<uint64_t> ms_reg_shadow_;              // host copy of what d_ms_reg_ holds
+    int ms_reg_layers_           = 0;                  // state layers the registry was built for
+    void* ms_col(int col, int state_l) const;
+    bool ms_registry_current();
+    bool ms_registry_ready() const;
     // One allocation backing the PLE / HC / GDN / QSA / MoE transient scratch below (see alloc_scratch_and_kv):
     // pointers of different phases alias it. Only the runtime frees it; never free an aliased pointer.
     void* d_phase_scratch_ = nullptr;
@@ -1027,6 +1058,7 @@ public:
 private:
     void load_kernels(const std::string& kernel_dir);
     void load_i8_tier_kernels();
+    void load_multislot_kernels();
     void load_config_and_weights(const std::string& model_dir, const std::string& ngram_path, const SafetensorsStore* shared_st = nullptr);
     void alloc_scratch_and_kv();
     uint16_t* cur_emb_stage() const { return active_stage_bank_ ? h_emb_prefetch_ : h_emb_stage_; }
