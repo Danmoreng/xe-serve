@@ -42,6 +42,22 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_qwen3_tp_gpu.cpp")
     target_link_libraries(test_qwen3_tp_gpu PRIVATE ze_loader Threads::Threads)
 endif()
 
+# GPU A/B test for --vision-residency. Needs a 333-tensor BF16 vision file (real, or one from
+# tests/make_synth_vision_weights.py); see the file header for the command line.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_qwen4_vision_residency_gpu.cpp")
+    add_executable(test_qwen4_vision_residency_gpu EXCLUDE_FROM_ALL
+        tests/test_qwen4_vision_residency_gpu.cpp
+        src/qwen4_vision.cpp
+        src/safetensors.cpp
+        src/l0_runtime.cpp
+        src/tokenizer.cpp
+        src/structured_output.cpp
+    )
+    target_include_directories(test_qwen4_vision_residency_gpu PRIVATE src)
+    target_compile_options(test_qwen4_vision_residency_gpu PRIVATE -O2 -Wall -Wextra)
+    target_link_libraries(test_qwen4_vision_residency_gpu PRIVATE ze_loader Threads::Threads)
+endif()
+
 # CPU-only unit test for runtime PEFT LoRA loading/validation/reference math (no GPU, no Level Zero).
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_qwen4_lora_cpu.cpp")
     add_executable(test_qwen4_lora_cpu EXCLUDE_FROM_ALL
