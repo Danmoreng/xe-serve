@@ -8,6 +8,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+- **CI runs every GPU-free test suite.** The suite list moved from a `g++` wall in `.github/workflows/ci.yml` to `tests/cpu_suites.py`. CI now runs 57 suites (was 17 C++ suites): 54 C++ suites in the `static-and-cpu` job, `test_http_auth.py` against a freshly built `xe-serve` in `python-and-binary`, and the two torch quantizer suites in `python-torch-cpu`. `tests/release_smoke_matrix.py` S1b calls the same runner.
+- **`tests/audit_static.py` gate 8** fails when a `tests/test_*.cpp` or `test_*.py` is neither listed in `tests/cpu_suites.py` nor excluded there with a reason, or when `ci.yml` stops calling a suite group.
+- Suites that need a GPU or a model (17) are listed with the reason. `test_prefill_track2_cpu` is listed as KNOWN FAILING: its OpenCL shim does not compile on stock clang 21.
+
 ## [0.12.0] - 2026-12-09
 
 > **Upgrading from `v0.11.x`?** Start with [`docs/AGENT-UPGRADE-v0.12.0.md`](docs/AGENT-UPGRADE-v0.12.0.md). All **25 AOT kernel modules** (**75 files** across `bmg_g21`, `bmg_g31`, and SPIR-V) compile with **`0 B` register spills**.
