@@ -391,28 +391,6 @@ static void quantize_bf16_to_int8_rows(const uint16_t* src, int N, int K,
     for (auto& th : threads) th.join();
 }
 
-static std::vector<uint32_t> pack_i8_to_vnni(const int8_t* src, int N, int K) {
-    // Pack [N, K] row-major INT8 -> [N/16, K/32, 8, 16] uint32 for intel_sub_group_block_read8 + DPAS
-    if ((N & 15) != 0 || (K & 31) != 0) {
-        throw std::runtime_error("pack_i8_to_vnni requires N%16==0 and K%32==0");
-    }
-    int nb_tot = N >> 4;
-    int kb_tot = K >> 5;
-    std::vector<uint32_t> dst((size_t)nb_tot * kb_tot * 128);
-    for (int nb = 0; nb < nb_tot; ++nb) {
-        for (int kb = 0; kb < kb_tot; ++kb) {
-            uint32_t* out = dst.data() + ((size_t)nb * kb_tot + kb) * 128;
-            for (int c = 0; c < 16; ++c) {
-                const uint32_t* row = reinterpret_cast<const uint32_t*>(src + (size_t)(nb * 16 + c) * K + kb * 32);
-                for (int r = 0; r < 8; ++r) {
-                    out[r * 16 + c] = row[r];
-                }
-            }
-        }
-    }
-    return dst;
-}
-
 static Q4Linear load_bf16_as_int8_linear(L0Runtime& l0, const SafetensorsStore& st, const std::string& key, int K, int N) {
     const auto& tv = st.get(key);
     if (tv.dtype != "BF16" || tv.nbytes != (size_t)N * K * 2) {
@@ -486,7 +464,7 @@ Q4Linear i8_upload_linear(L0Runtime& l0, const int8_t* w, size_t w_bytes, const 
     lin.had_block = meta.had_block;
     lin.K = K;
     lin.N = N;
-    auto qv = pack_i8_to_vnni(w, N, K);
+    auto qv = i8tiers::pack_i8_to_vnni(w, N, K);
     lin.q_pack = l0.alloc_device(qv.size() * sizeof(uint32_t), 64);
     lin.d_row  = l0.alloc_device(s_bytes, 64);
     l0.h2d(lin.q_pack, qv.data(), qv.size() * sizeof(uint32_t));
@@ -1074,7 +1052,7 @@ Q4Linear upload_bf16_rows_as_int8_vnni(L0Runtime& l0, const uint16_t* rows, int 
     lin.had_block = 0;
     lin.K = K;
     lin.N = N;
-    auto qv = pack_i8_to_vnni(q.data(), N, K);
+    auto qv = i8tiers::pack_i8_to_vnni(q.data(), N, K);
     lin.q_pack = l0.alloc_device(qv.size() * sizeof(uint32_t), 64);
     lin.d_row  = l0.alloc_device(sc.size() * sizeof(float), 64);
     l0.h2d(lin.q_pack, qv.data(), qv.size() * sizeof(uint32_t));

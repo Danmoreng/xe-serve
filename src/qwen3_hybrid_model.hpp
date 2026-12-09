@@ -370,6 +370,10 @@ public:
 private:
     friend class Qwen3HybridTPGroup;
     friend class Qwen3DFlash2Drafter;
+    bool q3_hybrid_w8_ = false;
+    ze_kernel_handle_t k_q3_fwht_bf16_ = nullptr;
+    ze_kernel_handle_t k_q3_w8_dec_ = nullptr;
+    void* d_q3_w8_rot_ = nullptr;
     uint16_t* h_draft_input_ = nullptr;
     float* h_logits_stage_ = nullptr;
     void* d_draft_input_ = nullptr;
@@ -385,9 +389,9 @@ private:
                                          const int* h_tok, const int* h_pos);
     void forward_batch_tp(const int* tok_ids, const int* positions, int M, int* out_next_tokens,
                           bool compute_lm_head, float* dump_last_logits, bool is_verify);
-    void launch_dense_linear(const Q3PackedLinear& lin, void* x, void* out, int M);
+    void launch_dense_linear(const Q3PackedLinear& lin, void* x, void* out, int M, bool simt_verify = false);
     void launch_dense_linear_prequant(const Q3PackedLinear& lin, void* out, int M, int row_off = 0);
-    void launch_row_proj_and_comm(const Q3PackedLinear& lin, void* x, void* out, int M, bool prequant, bool sp);
+    void launch_row_proj_and_comm(const Q3PackedLinear& lin, void* x, void* out, int M, bool prequant, bool sp, bool simt_verify);
     void launch_mtp_linear(const Q3PackedLinear& lin, void* x, void* out, int M);
     void enqueue_gdn_chunked(const Q3LayerWeights& lw, int M, void* ab_ptr, int ab_stride, int qkvz_stride,
                              bool fuse_out_actq);
@@ -397,7 +401,7 @@ private:
     void enqueue_allreduce(void* buf, int M);
     void enqueue_reduce_scatter(void* buf, int M);
     void enqueue_gather(int M);
-    void launch_from_norm(const Q3PackedLinear& lin, void* out, int M, bool gather);
+    void launch_from_norm(const Q3PackedLinear& lin, void* out, int M, bool gather, bool simt_verify);
     void project_head(void* hidden, void* logits, int rows);
     void draft_candidates(void* hidden, void* local_logits, int rows, int k, void* vals, void* ids);
     void enqueue_top64(void* logits, int rows);
