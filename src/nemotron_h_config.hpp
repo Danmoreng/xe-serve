@@ -28,9 +28,21 @@ enum class NemotronHLayer : uint8_t { Mamba, Moe, Attention };
 enum class NemotronHQuant : uint8_t {
     None,        // unquantized checkpoint (BF16 weights)
     GptqW4Sym,   // GPTQ 4-bit, symmetric, desc_act false, one group size for every quantized linear (repack source)
-    GptqSym4G64  // xe-serve gptq_sym4_g64: GPTQ codes repacked to the XeBit4 nibble order, BF16 scale per 64,
-                 // zero point 8, routed experts stacked [E, ...] (docs/QUANTIZING-MODELS.md 1.5)
+    GptqSym4G64,  // xe-serve gptq_sym4_g64: GPTQ codes repacked to the XeBit4 nibble order, BF16 scale per 64,
+                  // zero point 8, routed experts stacked [E, ...] (docs/QUANTIZING-MODELS.md 1.5)
+    Nvfp4ModelOpt // nvfp4_modelopt: the unmodified ModelOpt MIXED_PRECISION release. NVFP4 W4A16 g16 routed and
+                  // shared experts and lm_head, FP8 Mamba in/out_proj, BF16 attention (docs/QUANTIZING-MODELS.md 1.6)
 };
+
+inline const char* quant_name(NemotronHQuant q) {
+    switch (q) {
+    case NemotronHQuant::None: return "none";
+    case NemotronHQuant::GptqW4Sym: return "gptq_w4_sym";
+    case NemotronHQuant::GptqSym4G64: return "gptq_sym4_g64";
+    case NemotronHQuant::Nvfp4ModelOpt: return "nvfp4_modelopt";
+    }
+    return "?";
+}
 
 struct NemotronHConfig {
     int hidden_size = 0;
@@ -65,7 +77,7 @@ struct NemotronHConfig {
     std::vector<NemotronHLayer> layers;
 
     NemotronHQuant quant = NemotronHQuant::None;
-    int quant_group_size = 0;  // quantization group along K (64 for GptqSym4G64)
+    int quant_group_size = 0;  // quantization group along K (64 for GptqSym4G64, 16 for Nvfp4ModelOpt)
 
     int mamba_inner() const { return mamba_num_heads * mamba_head_dim; }
     int mamba_conv_dim() const { return mamba_inner() + 2 * mamba_n_groups * ssm_state_size; }
@@ -200,11 +212,152 @@ inline void parse_quant_gptq_sym4_g64(const JsonVal& q, NemotronHConfig& c) {
     c.quant = NemotronHQuant::GptqSym4G64;
 }
 
+// Canonical text of a small JSON value (object keys sorted by std::map, integers only), for exact-match checks.
+inline std::string canon(const JsonVal& v) {
+    switch (v.type) {
+    case JsonVal::Null: return "null";
+    case JsonVal::Bool: return v.b ? "true" : "false";
+    case JsonVal::Number:
+        if (!v.is_int) fail("unexpected non-integer number in quantization_config");
+        return std::to_string(v.i64);
+    case JsonVal::String: return "\"" + v.str + "\"";
+    case JsonVal::Array: {
+        std::string o = "[";
+        for (size_t i = 0; i < v.arr.size(); ++i) o += (i ? "," : "") + canon(v.arr[i]);
+        return o + "]";
+    }
+    case JsonVal::Object: {
+        std::string o = "{";
+        bool first = true;
+        for (const auto& kv : v.obj) {
+            o += (first ? "\"" : ",\"") + kv.first + "\":" + canon(kv.second);
+            first = false;
+        }
+        return o + "}";
+    }
+    }
+    return "";
+}
+
+inline std::set<std::string> str_set(const JsonVal& a, const std::string& what) {
+    if (a.type != JsonVal::Array) fail(what + " must be an array");
+    std::set<std::string> s;
+    for (const auto& e : a.arr) {
+        if (e.type != JsonVal::String) fail(what + " entries must be strings");
+        if (!s.insert(e.str).second) fail(what + " lists '" + e.str + "' twice");
+    }
+    return s;
+}
+
+// nvfp4_modelopt: the ModelOpt MIXED_PRECISION declaration of the official NVFP4 release. Every module list is
+// recomputed from the layer schedule and must match exactly, so a checkpoint that quantizes one more or one fewer
+// module (or the same module in another format) is refused by name. Group names in config_groups are free; a group
+// is identified by its weight format.
+inline void parse_quant_nvfp4_modelopt(const JsonVal& q, NemotronHConfig& c) {
+    static const std::set<std::string> keys = {"quant_method", "quant_algo",       "producer", "kv_cache_scheme",
+                                                "ignore",       "quantized_layers", "config_groups"};
+    for (const auto& kv : q.obj) {
+        if (!keys.count(kv.first)) fail("unknown modelopt quantization_config field '" + kv.first + "'");
+    }
+    for (const auto& k : keys) {
+        if (!q.has(k)) fail("modelopt quantization_config is missing '" + k + "'");
+    }
+    if (req_str(q, "quant_algo") != "MIXED_PRECISION") fail("modelopt quant_algo must be 'MIXED_PRECISION'");
+    const JsonVal& prod = q.at("producer");
+    if (prod.type != JsonVal::Object || prod.obj.size() != 2 || req_str(prod, "name") != "modelopt") {
+        fail("modelopt producer must be {name: 'modelopt', version}");
+    }
+    (void)req_str(prod, "version");
+    if (canon(q.at("kv_cache_scheme")) != R"({"dynamic":false,"num_bits":8,"type":"float"})") {
+        fail("modelopt kv_cache_scheme must be static 8-bit float");
+    }
+
+    std::set<std::string> fp8, nvfp4, ignore = {"backbone.embeddings"};
+    for (int l = 0; l < c.num_layers; ++l) {
+        const std::string m = "backbone.layers." + std::to_string(l) + ".mixer.";
+        switch (c.layers[(size_t)l]) {
+        case NemotronHLayer::Mamba:
+            fp8.insert({m + "in_proj", m + "out_proj"});
+            ignore.insert(m + "conv1d");
+            break;
+        case NemotronHLayer::Attention:
+            ignore.insert({m + "q_proj", m + "k_proj", m + "v_proj", m + "o_proj"});
+            break;
+        case NemotronHLayer::Moe:
+            ignore.insert(m + "gate");
+            nvfp4.insert({m + "shared_experts.up_proj", m + "shared_experts.down_proj"});
+            for (int e = 0; e < c.n_routed_experts; ++e) {
+                nvfp4.insert({m + "experts." + std::to_string(e) + ".up_proj", m + "experts." + std::to_string(e) + ".down_proj"});
+            }
+            break;
+        }
+    }
+    nvfp4.insert("lm_head");
+    if (c.num_mtp_layers == 1) ignore.insert("mtp*");
+
+    static const std::string kFp8 = R"({"quant_algo":"FP8"})";
+    static const std::string kNvfp4 = R"({"group_size":16,"quant_algo":"W4A16_NVFP4"})";
+    const JsonVal& ql = q.at("quantized_layers");
+    if (ql.type != JsonVal::Object) fail("modelopt quantized_layers must be an object");
+    for (const auto& kv : ql.obj) {
+        const std::string want = fp8.count(kv.first) ? kFp8 : nvfp4.count(kv.first) ? kNvfp4 : "";
+        if (want.empty()) fail("modelopt quantized_layers lists unexpected module '" + kv.first + "'");
+        if (canon(kv.second) != want) fail("modelopt module '" + kv.first + "' must be " + want);
+    }
+    if (ql.obj.size() != fp8.size() + nvfp4.size()) {
+        for (const auto* set : {&fp8, &nvfp4}) {
+            for (const auto& m : *set) {
+                if (!ql.has(m)) fail("modelopt quantized_layers is missing '" + m + "'");
+            }
+        }
+    }
+
+    const JsonVal& groups = q.at("config_groups");
+    if (groups.type != JsonVal::Object || groups.obj.size() != 2) fail("modelopt config_groups must hold exactly 2 groups");
+    static const std::string kW8 = R"({"dynamic":false,"num_bits":8,"type":"float"})";
+    static const std::string kW4 = R"({"dynamic":false,"group_size":16,"num_bits":4,"type":"float"})";
+    bool seen_fp8 = false, seen_nvfp4 = false;
+    for (const auto& kv : groups.obj) {
+        const JsonVal& g = kv.second;
+        const std::string gn = "modelopt config group '" + kv.first + "'";
+        if (g.type != JsonVal::Object) fail(gn + " must be an object");
+        for (const auto& f : g.obj) {
+            if (f.first != "weights" && f.first != "input_activations" && f.first != "targets") {
+                fail(gn + " has unknown field '" + f.first + "'");
+            }
+        }
+        const std::string w = canon(req(g, "weights"));
+        const std::set<std::string> t = str_set(req(g, "targets"), gn + " targets");
+        if (w == kW8 && !seen_fp8) {
+            if (!g.has("input_activations") || canon(g.at("input_activations")) != kW8) {
+                fail(gn + ": FP8 group needs static 8-bit float input_activations");
+            }
+            if (t != fp8) fail(gn + ": FP8 targets must be exactly the Mamba in_proj/out_proj modules");
+            seen_fp8 = true;
+        } else if (w == kW4 && !seen_nvfp4) {
+            if (g.has("input_activations")) fail(gn + ": NVFP4 group must be weight-only (W4A16)");
+            if (t != nvfp4) fail(gn + ": NVFP4 targets must be exactly the routed/shared experts and lm_head");
+            seen_nvfp4 = true;
+        } else {
+            fail(gn + " weights " + w + " is not the FP8 or NVFP4 recipe (or repeats one)");
+        }
+    }
+    if (str_set(q.at("ignore"), "modelopt ignore") != ignore) {
+        fail("modelopt ignore must list exactly the embeddings, Mamba conv1d, MoE gate, attention projections and mtp*");
+    }
+    c.quant_group_size = 16;
+    c.quant = NemotronHQuant::Nvfp4ModelOpt;
+}
+
 inline void parse_quant(const JsonVal& q, NemotronHConfig& c) {
     if (q.type != JsonVal::Object) fail("quantization_config must be an object");
     if (q.has("quant_method") && q.at("quant_method").type == JsonVal::String &&
         q.at("quant_method").str == "gptq_sym4_g64") {
         parse_quant_gptq_sym4_g64(q, c);
+        return;
+    }
+    if (q.has("quant_method") && q.at("quant_method").type == JsonVal::String && q.at("quant_method").str == "modelopt") {
+        parse_quant_nvfp4_modelopt(q, c);
         return;
     }
     static const std::set<std::string> qkeys = {"quant_method", "bits", "group_size", "sym", "desc_act",
@@ -364,7 +517,11 @@ inline NemotronHConfig parse_nemotron_h_config(const JsonVal& j) {
     // Cross-field geometry.
     if (c.count(NemotronHLayer::Mamba) == 0 || c.count(NemotronHLayer::Moe) == 0) fail("schedule needs mamba and moe layers");
     if (c.hidden_size % 64 != 0) fail("hidden_size must be a multiple of 64");
-    if (c.quant != NemotronHQuant::None) {
+    if (c.quant == NemotronHQuant::Nvfp4ModelOpt) {  // NVFP4 linears read H, the expert widths and lm_head's H
+        for (int k : {c.hidden_size, c.moe_intermediate_size, c.shared_intermediate_size}) {
+            if (k % 16 != 0) fail("NVFP4 group 16 must divide every NVFP4 linear input width");
+        }
+    } else if (c.quant != NemotronHQuant::None) {
         const int g = c.quant_group_size;
         for (int k : {c.hidden_size, c.mamba_inner(), c.q_dim(), c.moe_intermediate_size, c.shared_intermediate_size}) {
             if (k % g != 0 || k % 8 != 0) fail("quantization group_size must divide every linear input width");
