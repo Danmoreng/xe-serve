@@ -8,6 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **`--vision-residency vram|ram` (Issue #81):** `ram` keeps the 851.8 MiB of Qwen4 ViT weights in one host-RAM buffer and copies one group (stem, one block, merger) at a time through a 58.5 MiB VRAM arena while an image encodes, so no vision weight stays in VRAM between images. `vram` stays the default. The flag fails closed with `--no-vision`, on a non-Qwen4 checkpoint, without vision weights, on an unknown value, and when `MemAvailable` is below the weights plus 1 GiB; `XE_VISION_RESIDENCY` is a default that applies only when an encoder is built. `xe-serve agent` forwards the flag and sizes context with a GPU-free planner (`src/qwen4_vision_residency.hpp`): the expert-cache and context auto-sizers reserve 620 MiB (the transient of one encode at the default `XE_VISION_MAX_PIXELS`) instead of 1 GiB. Measured on `1x B70` (Qwen4-35B-A3B-Pi070-XeBit4.9, `--max-seq 32768`, greedy, one 416x288 image, 2 runs): the same output tokens in both residencies (ndiff = 0; bit-identical encoder output over 3 seeds and 6 grids up to 16,384 patches), 795 MiB more free device VRAM after requests, and about +72 ms per image that reaches the encoder (852 MiB copied at 14.4 GB/s each time; prefix-cache hits skip it). Text-only requests are unchanged.
+
 ## [0.12.0] - 2026-12-09
 
 > **Upgrading from `v0.11.x`?** Start with [`docs/AGENT-UPGRADE-v0.12.0.md`](docs/AGENT-UPGRADE-v0.12.0.md). All **25 AOT kernel modules** (**75 files** across `bmg_g21`, `bmg_g31`, and SPIR-V) compile with **`0 B` register spills**.
