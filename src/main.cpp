@@ -424,6 +424,7 @@ static int run_gemma4_session(xe2::Gemma4Engine& engine,
         pos += chunk;
     }
     auto t_pre1 = std::chrono::steady_clock::now();
+    xe2::host_profile_report("prefill");
     double prefill_ms = std::chrono::duration<double, std::milli>(t_pre1 - t_pre0).count();
 
     if (!dump_logits_path.empty()) {
@@ -575,6 +576,7 @@ static int run_gemma4_session(xe2::Gemma4Engine& engine,
         }
     }
     auto t_dec1 = std::chrono::steady_clock::now();
+    xe2::host_profile_report("decode");
     double dec_ms = std::chrono::duration<double, std::milli>(t_dec1 - t_dec0).count();
     int gen_after_first = (int)gen.size() - 1;
     double tok_s = (gen_after_first > 0 && dec_ms > 0.0) ? (gen_after_first * 1000.0 / dec_ms) : 0.0;
@@ -685,6 +687,7 @@ static int run_gemma4_spec_session(xe2::Gemma4Engine& engine,
         }
         pos += chunk;
     }
+    xe2::host_profile_report("prefill");
     const double prefill_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pre0).count();
     if (!io.quiet) {
         std::printf("[sampling] temp=%.2f top_p=%.2f top_k=%d seed=%llu (%s)\n",
@@ -833,6 +836,7 @@ static int run_gemma4_spec_session(xe2::Gemma4Engine& engine,
         pos += 1 + n_acc;
         cur_tok = bonus;
     }
+    xe2::host_profile_report("decode");
     const double dec_ms = ms_since(t_dec0);
     const int gen_after_first = (int)gen.size() - 1;
     const double tok_s = (gen_after_first > 0 && dec_ms > 0.0) ? (gen_after_first * 1000.0 / dec_ms) : 0.0;

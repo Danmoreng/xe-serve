@@ -217,11 +217,10 @@ public:
     int* h_positions_ = nullptr;
     int* h_out_tok_ = nullptr;
     int host_ring_idx_ = 0;
-    // Pre-recorded M=1 decode Graph Replay command lists for 4 split-KV buckets:
-    // bucket 0: pos < 128 (ns_sliding=1, ns_full=1)
-    // bucket 1: 128..2047 (ns_sliding=4, ns_full=8)
-    // bucket 2: 2048..8191 (ns_sliding=4, ns_full=16)
-    // bucket 3: >= 8192 (ns_sliding=4, ns_full=32)
+    // Pre-recorded M=1 decode Graph Replay command lists for 6 split-KV buckets:
+    // bucket 0: 0..127 (ns_sliding=1, ns_full=1); bucket 1: 128..2047 (16/8);
+    // bucket 2: 2048..8191 (16/16); bucket 3: 8192..32767 (16/32);
+    // bucket 4: 32768..65535 (16/64); bucket 5: >= 65536 (16/128).
     ze_command_list_handle_t graph_m1_[6] = {};
     ze_command_list_handle_t graph_verify_[9][6] = {};
     ze_command_list_handle_t graph_verify_inv_[9][6] = {}; // m_invariant verify graphs
