@@ -506,6 +506,9 @@ void load_vision_config_from_dir(const std::string& dir, Qwen4VisionConfig& cfg)
 
 } // namespace vision
 
+using vision::kVisionHeadWidth;
+using vision::kVisionQueryBatch;
+
 // =========================================================================
 // GPU Qwen4VisionEncoder Implementation
 // =========================================================================
@@ -517,41 +520,12 @@ void* Qwen4VisionEncoder::upload_bf16_tensor(const SafetensorsStore& st, const s
     return dev;
 }
 
-Qwen4VisionEncoder::Qwen4VisionEncoder(L0Runtime& l0,
-                                       const std::string& kernel_dir,
-                                       const std::string& vision_path,
-                                       const std::string& model_dir)
-    : l0_(l0) {
-    vision::load_vision_config_from_dir(model_dir, cfg_);
-    if (cfg_.hidden_size != 1152 || cfg_.num_heads != 16 || cfg_.head_dim != 72 ||
-        cfg_.patch_size != 16 || cfg_.spatial_merge_size != 2 || cfg_.temporal_patch_size != 2 ||
-        (cfg_.out_hidden_size != 2048 && cfg_.out_hidden_size != 2560) || cfg_.pos_grid_side * cfg_.pos_grid_side != cfg_.num_position_embeddings) {
-        throw std::runtime_error("Fail-closed: unsupported Qwen4 vision_config geometry");
-    }
-
-    mod_vis_   = l0_.load_module(kernel_dir, "qwen4_vision");
-    k_pos_add_ = l0_.get_kernel(mod_vis_, "vis_pos_embed_add_bf16");
-    k_ln_      = l0_.get_kernel(mod_vis_, "vis_layernorm_bf16");
-    k_gemm_    = l0_.get_kernel(mod_vis_, "vis_gemm_bf16_bias");
-    k_rope_2d_ = l0_.get_kernel(mod_vis_, "vis_rope_2d_bf16");
-    k_qk_      = l0_.get_kernel(mod_vis_, "vis_qk_xmx");
-    // A previous experimental pack used a second probability plane.
-    // Version the matching pair so it cannot load against one-plane scratch.
-    k_softmax_ = l0_.get_kernel(mod_vis_, "vis_softmax_bf16_single");
-    k_pv_      = l0_.get_kernel(mod_vis_, "vis_pv_xmx_bf16_single");
-
-    SafetensorsStore st;
-    vision::open_vision_safetensors(st, vision_path);
-    std::string verr;
-    if (!vision::validate_vision_safetensors(st, cfg_, verr)) {
-        throw std::runtime_error("Fail-closed vision weight validation failed: " + verr);
-    }
-
+// vram residency: every tensor is uploaded once and stays in VRAM for the encoder's lifetime.
+void Qwen4VisionEncoder::upload_device_weights(const SafetensorsStore& st) {
     d_patch_w_ = upload_bf16_tensor(st, "model.visual.patch_embed.proj.weight");
     d_patch_b_ = upload_bf16_tensor(st, "model.visual.patch_embed.proj.bias");
     d_pos_emb_ = upload_bf16_tensor(st, "model.visual.pos_embed.weight");
 
-    blocks_.resize((size_t)cfg_.depth);
     for (int b = 0; b < cfg_.depth; ++b) {
         const std::string p = "model.visual.blocks." + std::to_string(b) + ".";
         auto& bw = blocks_[(size_t)b];
@@ -575,23 +549,111 @@ Qwen4VisionEncoder::Qwen4VisionEncoder(L0Runtime& l0,
     d_merger_fc1_b_  = upload_bf16_tensor(st, "model.visual.merger.linear_fc1.bias");
     d_merger_fc2_w_  = upload_bf16_tensor(st, "model.visual.merger.linear_fc2.weight");
     d_merger_fc2_b_  = upload_bf16_tensor(st, "model.visual.merger.linear_fc2.bias");
+}
+
+Qwen4VisionEncoder::Qwen4VisionEncoder(L0Runtime& l0,
+                                       const std::string& kernel_dir,
+                                       const std::string& vision_path,
+                                       const std::string& model_dir,
+                                       VisionWeightResidency residency)
+    : l0_(l0), residency_(residency) {
+    vision::load_vision_config_from_dir(model_dir, cfg_);
+    vision::check_supported_geometry(cfg_);
+
+    mod_vis_   = l0_.load_module(kernel_dir, "qwen4_vision");
+    k_pos_add_ = l0_.get_kernel(mod_vis_, "vis_pos_embed_add_bf16");
+    k_ln_      = l0_.get_kernel(mod_vis_, "vis_layernorm_bf16");
+    k_gemm_    = l0_.get_kernel(mod_vis_, "vis_gemm_bf16_bias");
+    k_rope_2d_ = l0_.get_kernel(mod_vis_, "vis_rope_2d_bf16");
+    k_qk_      = l0_.get_kernel(mod_vis_, "vis_qk_xmx");
+    // A previous experimental pack used a second probability plane.
+    // Version the matching pair so it cannot load against one-plane scratch.
+    k_softmax_ = l0_.get_kernel(mod_vis_, "vis_softmax_bf16_single");
+    k_pv_      = l0_.get_kernel(mod_vis_, "vis_pv_xmx_bf16_single");
+
+    SafetensorsStore st;
+    vision::open_vision_safetensors(st, vision_path);
+    std::string verr;
+    if (!vision::validate_vision_safetensors(st, cfg_, verr)) {
+        throw std::runtime_error("Fail-closed vision weight validation failed: " + verr);
+    }
+
+    blocks_.resize((size_t)cfg_.depth);
+    if (residency_ == VisionWeightResidency::HostRam) {
+        load_host_weights(st);
+    } else {
+        upload_device_weights(st);
+    }
 
     // Axial 2D RoPE inverse frequencies: spatial_dim = head_dim / 2 = 36 -> 18 pairs
     const int n_pairs = cfg_.head_dim / 4; // 18
-    std::vector<float> inv_freq((size_t)n_pairs);
+    inv_freq_.resize((size_t)n_pairs);
     for (int j = 0; j < n_pairs; ++j) {
-        inv_freq[(size_t)j] = (float)(1.0 / std::pow(cfg_.rope_theta, (double)(2 * j) / (double)(cfg_.head_dim / 2)));
+        inv_freq_[(size_t)j] = (float)(1.0 / std::pow(cfg_.rope_theta, (double)(2 * j) / (double)(cfg_.head_dim / 2)));
     }
-    d_inv_freq_ = l0_.alloc_device((size_t)n_pairs * sizeof(float), 64);
-    l0_.h2d(d_inv_freq_, inv_freq.data(), inv_freq.size() * sizeof(float));
-    l0_.sync();
+    if (residency_ == VisionWeightResidency::Device) upload_inv_freq();
     st.drop_pages();
     std::fprintf(stderr, "[vision] Loaded Qwen4 ViT (%dL, D=%d, out=%d, max_pixels=%d) from %s\n",
                  cfg_.depth, cfg_.hidden_size, cfg_.out_hidden_size, cfg_.max_pixels, vision_path.c_str());
+    if (residency_ == VisionWeightResidency::HostRam) {
+        const double weights_mib = (double)host_layout_.total_bytes / 1048576.0;
+        const double arena_mib = (double)host_layout_.arena_bytes / 1048576.0;
+        const char* pages = host_weights_imported_ ? "imported pages" : "Level Zero host allocation";
+        std::fprintf(stderr, "[vision] residency=ram: %.1f MiB of weights in host RAM and none in VRAM; one group at a time goes through a %.1f MiB arena per encode (%s)\n", weights_mib, arena_mib, pages);
+    }
 }
 
 Qwen4VisionEncoder::~Qwen4VisionEncoder() {
     free_scratch();
+    free_host_weights();
+}
+
+void Qwen4VisionEncoder::load_host_weights(const SafetensorsStore& st) {
+    host_layout_ = vision::plan_host_weights(cfg_);
+    const size_t bytes = host_layout_.total_bytes;
+    // Ordinary imported pages DMA without the first-touch and bounce cost of a zeMemAllocHost mapping. The import
+    // entry point is private to the Intel driver, so fall back to a Level Zero host allocation where it is missing.
+    host_weights_ = static_cast<uint8_t*>(l0_.alloc_imported_host(bytes));
+    host_weights_imported_ = host_weights_ != nullptr;
+    if (!host_weights_) {
+        try {
+            host_weights_ = static_cast<uint8_t*>(l0_.alloc_host(bytes, 4096));
+        } catch (const std::exception& e) {
+            throw std::runtime_error("Fail-closed: --vision-residency ram could not reserve " +
+                                     std::to_string(bytes >> 20) + " MiB of host RAM for the vision weights: " +
+                                     std::string(e.what()));
+        }
+        std::fprintf(stderr, "[vision] residency=ram: imported host pages are unavailable, using a Level Zero host allocation\n");
+    }
+    std::memset(host_weights_, 0, bytes); // define the alignment padding once
+    // The planner measures every tensor against its slot before this copies the planned number of bytes into it.
+    vision::copy_host_weights(
+        cfg_, host_weights_,
+        [&st](const std::string& name) { return st.get(name).nbytes; },
+        [&st](const std::string& name, uint8_t* dst, size_t tensor_bytes) {
+            std::memcpy(dst, st.get(name).data, tensor_bytes);
+            return tensor_bytes;
+        });
+}
+
+void Qwen4VisionEncoder::free_host_weights() noexcept {
+    if (!host_weights_) return;
+    // Same drain rule as SafetensorsStore::H2DStream: after a failed sync the buffer stays with L0Runtime's teardown.
+    try {
+        if (host_weights_imported_) l0_.free_imported_host(host_weights_);
+        else l0_.free_host(host_weights_);
+        host_weights_ = nullptr;
+    } catch (...) {
+    }
+}
+
+void Qwen4VisionEncoder::account_transient() {
+    transient_vram_bytes_ = scratch_bytes_;
+    if (residency_ == VisionWeightResidency::HostRam) {
+        transient_vram_bytes_ += arena_bytes_;
+        if (d_inv_freq_) transient_vram_bytes_ += inv_freq_.size() * sizeof(float);
+    }
+    transient_vram_peak_ = std::max(transient_vram_peak_, transient_vram_bytes_);
 }
 
 void Qwen4VisionEncoder::free_scratch() {
@@ -600,25 +662,68 @@ void Qwen4VisionEncoder::free_scratch() {
     }
     scratch_allocs_.clear();
     scratch_cap_patches_ = 0;
+    scratch_bytes_ = 0;
     d_hidden_ = d_norm_ = d_qkv_ = nullptr;
     d_q_ = d_k_ = d_v_ = d_mlp_mid_ = nullptr;
     d_scores_ = d_probs_ = d_reciprocals_ = nullptr;
+    account_transient();
 }
 
-static constexpr int kVisionHeadWidth = 96;
-static constexpr int kVisionQueryBatch = 64;
+// One tracked allocation plus its copy. The sync returns when the copy has landed, so the table outlives the DMA
+// and the command list is idle before the first staged group is queued.
+void Qwen4VisionEncoder::upload_inv_freq() {
+    d_inv_freq_ = l0_.alloc_device(inv_freq_.size() * sizeof(float), vision::kWeightAlign);
+    l0_.h2d(d_inv_freq_, inv_freq_.data(), inv_freq_.size() * sizeof(float));
+    l0_.sync();
+}
+
+void Qwen4VisionEncoder::ensure_transient() {
+    // The arena is a regular tracked allocation, so it passes the VRAM budget check with the usual remedy list.
+    d_arena_ = l0_.alloc_device(host_layout_.arena_bytes, vision::kWeightAlign);
+    arena_bytes_ = host_layout_.arena_bytes;
+    account_transient();
+    upload_inv_freq();
+    account_transient();
+}
+
+void Qwen4VisionEncoder::stage_group(size_t group_offset, size_t group_bytes) {
+    // The copy and the kernels that read the arena share one in-order command list. The sync returns once the copy
+    // has landed and keeps the next group from overwriting weights a kernel still reads.
+    l0_.h2d(d_arena_, host_weights_ + group_offset, group_bytes);
+    l0_.sync();
+}
+
+void Qwen4VisionEncoder::release_transient() {
+    // Nothing queued may still read what is about to be freed: after a normal encode this sync is already complete,
+    // after a failed one it drains the kernels that were launched. A sync that fails (DMA fault) leaves the
+    // allocations to L0Runtime's teardown, as ~L0Runtime does.
+    try {
+        l0_.sync();
+    } catch (...) {
+        return;
+    }
+    free_scratch();
+    if (d_inv_freq_) {
+        void* table = d_inv_freq_;
+        d_inv_freq_ = nullptr;
+        l0_.free_device(table, inv_freq_.size() * sizeof(float));
+    }
+    if (d_arena_) {
+        void* arena = d_arena_;
+        d_arena_ = nullptr;
+        const size_t bytes = arena_bytes_;
+        arena_bytes_ = 0;
+        l0_.free_device(arena, bytes); // syncs, so nothing queued still reads it
+    }
+    account_transient();
+}
 
 void Qwen4VisionEncoder::ensure_scratch(int n_patches) {
     if (n_patches <= scratch_cap_patches_) return;
     l0_.sync();
     free_scratch();
-    const int cap = std::max(n_patches, 1024);
-    const int padded_cap = (cap + 31) & ~31;
-    const int D = cfg_.hidden_size;
-    const int I = cfg_.intermediate_size;
-    const int heads = cfg_.num_heads;
-    const size_t padded_head_elements = static_cast<size_t>(padded_cap) * heads * kVisionHeadWidth;
-    const size_t score_elements = static_cast<size_t>(padded_cap) * heads * kVisionQueryBatch;
+    const vision::ScratchPlan plan = vision::plan_scratch(cfg_, n_patches);
+    const int cap = plan.cap;
 
     auto alloc_s = [&](size_t bytes) -> void* {
         ze_device_mem_alloc_desc_t desc{ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC, nullptr, 0, 0};
@@ -626,20 +731,22 @@ void Qwen4VisionEncoder::ensure_scratch(int n_patches) {
         ze_check(zeMemAllocDevice(l0_.context_, &desc, bytes, 64, l0_.device_, &ptr),
                  "zeMemAllocDevice(vision_scratch)");
         scratch_allocs_.push_back(ptr);
+        scratch_bytes_ += bytes;
         return ptr;
     };
 
-    d_hidden_     = alloc_s((size_t)cap * D * 2u);
-    d_norm_       = alloc_s((size_t)cap * D * 2u);
-    d_qkv_        = alloc_s((size_t)cap * (3 * D) * 2u);
-    d_q_          = alloc_s((size_t)cap * heads * kVisionHeadWidth * 2u);
-    d_k_          = alloc_s((size_t)cap * heads * kVisionHeadWidth * 2u);
-    d_v_          = alloc_s(padded_head_elements * 2u);
-    d_mlp_mid_    = alloc_s((size_t)cap * I * 2u);
-    d_scores_     = alloc_s(score_elements * sizeof(float));
-    d_probs_      = alloc_s(score_elements * sizeof(uint16_t));
-    d_reciprocals_ = alloc_s(kVisionQueryBatch * heads * sizeof(float));
+    d_hidden_     = alloc_s(plan.hidden);
+    d_norm_       = alloc_s(plan.norm);
+    d_qkv_        = alloc_s(plan.qkv);
+    d_q_          = alloc_s(plan.q);
+    d_k_          = alloc_s(plan.k);
+    d_v_          = alloc_s(plan.v);
+    d_mlp_mid_    = alloc_s(plan.mlp_mid);
+    d_scores_     = alloc_s(plan.scores);
+    d_probs_      = alloc_s(plan.probs);
+    d_reciprocals_ = alloc_s(plan.reciprocals);
     scratch_cap_patches_ = cap;
+    account_transient();
 }
 
 void Qwen4VisionEncoder::launch_gemm(void* A, void* W, void* bias, void* Y, int M, int N, int K,
@@ -652,6 +759,27 @@ void Qwen4VisionEncoder::encode_patches(const uint16_t* patches_bf16, int grid_h
                                         std::vector<uint16_t>& out_embeds_bf16,
                                         std::vector<float>* dbg_after_pe,
                                         std::vector<float>* dbg_after_b0) {
+    if (residency_ == VisionWeightResidency::Device) {
+        encode_patches_impl(patches_bf16, grid_h, grid_w, out_embeds_bf16, dbg_after_pe, dbg_after_b0);
+        return;
+    }
+    // The arena and the scratch live only for this call. A throw mid-encode must not strand VRAM.
+    try {
+        encode_patches_impl(patches_bf16, grid_h, grid_w, out_embeds_bf16, dbg_after_pe, dbg_after_b0);
+    } catch (...) {
+        try {
+            release_transient();
+        } catch (...) {
+        }
+        throw;
+    }
+    release_transient();
+}
+
+void Qwen4VisionEncoder::encode_patches_impl(const uint16_t* patches_bf16, int grid_h, int grid_w,
+                                             std::vector<uint16_t>& out_embeds_bf16,
+                                             std::vector<float>* dbg_after_pe,
+                                             std::vector<float>* dbg_after_b0) {
     if (grid_h <= 0 || grid_w <= 0 || (grid_h % 2) != 0 || (grid_w % 2) != 0) {
         throw std::runtime_error("encode_patches: grid_h and grid_w must be positive even integers");
     }
@@ -667,6 +795,15 @@ void Qwen4VisionEncoder::encode_patches(const uint16_t* patches_bf16, int grid_h
     const int padded_n = (N + 31) & ~31;
 
     ensure_scratch(N);
+    const bool streamed = residency_ == VisionWeightResidency::HostRam;
+    if (streamed) {
+        ensure_transient();
+        stage_group(host_layout_.stem_offset, host_layout_.stem.bytes);
+        uint8_t* arena = static_cast<uint8_t*>(d_arena_);
+        d_patch_w_ = arena + host_layout_.stem.offset[0];
+        d_patch_b_ = arena + host_layout_.stem.offset[1];
+        d_pos_emb_ = arena + host_layout_.stem.offset[2];
+    }
 
     // The QKV scratch can hold the patch input until the first transformer block.
     l0_.h2d(d_qkv_, patches_bf16, (size_t)N * P * 2u);
@@ -687,6 +824,25 @@ void Qwen4VisionEncoder::encode_patches(const uint16_t* patches_bf16, int grid_h
 
     // 2. 27 Vision Transformer blocks
     for (int b = 0; b < cfg_.depth; ++b) {
+        if (streamed) {
+            // Every block shares one layout, so the staged pointers are the same for each of them.
+            stage_group(host_layout_.blocks_offset + host_layout_.block.bytes * (size_t)b, host_layout_.block.bytes);
+            uint8_t* arena = static_cast<uint8_t*>(d_arena_);
+            const std::vector<size_t>& o = host_layout_.block.offset;
+            BlockWeights& staged = blocks_[(size_t)b];
+            staged.norm1_w = arena + o[0];
+            staged.norm1_b = arena + o[1];
+            staged.qkv_w   = arena + o[2];
+            staged.qkv_b   = arena + o[3];
+            staged.proj_w  = arena + o[4];
+            staged.proj_b  = arena + o[5];
+            staged.norm2_w = arena + o[6];
+            staged.norm2_b = arena + o[7];
+            staged.fc1_w   = arena + o[8];
+            staged.fc1_b   = arena + o[9];
+            staged.fc2_w   = arena + o[10];
+            staged.fc2_b   = arena + o[11];
+        }
         const auto& bw = blocks_[(size_t)b];
         // Pre-attention LayerNorm -> QKV -> 2D Axial RoPE -> Full Bidirectional SDPA -> Proj -> Residual
         l0_.launch(k_ln_, (uint32_t)N, 1, 1, 256, 1, 1,
@@ -721,6 +877,17 @@ void Qwen4VisionEncoder::encode_patches(const uint16_t* patches_bf16, int grid_h
     }
 
     // 3. PatchMerger: LayerNorm(1152) -> reinterpret [N/4, 4608] -> fc1 -> exact GELU -> fc2 -> [N/4, 2048]
+    if (streamed) {
+        stage_group(host_layout_.merger_offset, host_layout_.merger.bytes);
+        uint8_t* arena = static_cast<uint8_t*>(d_arena_);
+        const std::vector<size_t>& o = host_layout_.merger.offset;
+        d_merger_norm_w_ = arena + o[0];
+        d_merger_norm_b_ = arena + o[1];
+        d_merger_fc1_w_  = arena + o[2];
+        d_merger_fc1_b_  = arena + o[3];
+        d_merger_fc2_w_  = arena + o[4];
+        d_merger_fc2_b_  = arena + o[5];
+    }
     l0_.launch(k_ln_, (uint32_t)N, 1, 1, 256, 1, 1,
                d_hidden_, d_merger_norm_w_, d_merger_norm_b_, d_norm_, D, eps);
     launch_gemm(d_norm_, d_merger_fc1_w_, d_merger_fc1_b_, d_mlp_mid_, N_merged, M_in, M_in, Epilogue::GeluErf);

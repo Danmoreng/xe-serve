@@ -222,14 +222,26 @@ class Qwen4VisionEncoder {
 public:
     Qwen4VisionConfig cfg_;
 
+    // residency vram: every weight is uploaded once and stays in VRAM for the lifetime of the encoder.
+    // residency ram (Issue #81): the weights live in one pinned host-RAM buffer and an encode copies one group at a
+    // time (stem, block, merger) into a VRAM arena that is freed when the encode ends.
     Qwen4VisionEncoder(L0Runtime& l0,
                        const std::string& kernel_dir,
                        const std::string& vision_path,
-                       const std::string& model_dir = "");
+                       const std::string& model_dir = "",
+                       VisionWeightResidency residency = VisionWeightResidency::Device);
     ~Qwen4VisionEncoder();
 
     Qwen4VisionEncoder(const Qwen4VisionEncoder&) = delete;
     Qwen4VisionEncoder& operator=(const Qwen4VisionEncoder&) = delete;
+
+    VisionWeightResidency residency() const { return residency_; }
+    // Bytes of ViT weights held in host RAM (0 under `vram`).
+    uint64_t host_weight_bytes() const { return host_weights_ ? (uint64_t)host_layout_.total_bytes : 0; }
+    // VRAM that is not weight: scratch under `vram` (kept between encodes); under `ram` also the arena and the RoPE
+    // table, all released after an encode. The peak is the high-water mark since construction.
+    uint64_t transient_vram_bytes() const { return transient_vram_bytes_; }
+    uint64_t transient_vram_peak_bytes() const { return transient_vram_peak_; }
 
     // Decodes raw image bytes (PNG/JPEG/etc.), smart-resizes, patchifies, runs 27L ViT + merger on GPU.
     bool encode_image(const uint8_t* bytes, size_t len,
@@ -275,7 +287,7 @@ private:
     ze_kernel_handle_t k_softmax_ = nullptr;
     ze_kernel_handle_t k_pv_ = nullptr;
 
-    // Device weights (~852 MiB total BF16)
+    // Device weights (~852 MiB total BF16). Under `ram` they point into d_arena_ for the group staged last.
     void* d_patch_w_ = nullptr;
     void* d_patch_b_ = nullptr;
     void* d_pos_emb_ = nullptr;
@@ -286,7 +298,19 @@ private:
     void* d_merger_fc1_b_  = nullptr;
     void* d_merger_fc2_w_  = nullptr;
     void* d_merger_fc2_b_  = nullptr;
-    void* d_inv_freq_      = nullptr; // [18] FP32
+    void* d_inv_freq_      = nullptr; // [18] FP32: persistent under `vram`, per encode under `ram`
+
+    // `ram` residency: one host buffer laid out by vision::plan_host_weights(), uploaded group by group.
+    VisionWeightResidency residency_ = VisionWeightResidency::Device;
+    vision::HostWeightLayout host_layout_;
+    uint8_t* host_weights_ = nullptr;
+    bool host_weights_imported_ = false; // alloc_imported_host() memory, released through free_imported_host()
+    std::vector<float> inv_freq_;
+    void* d_arena_ = nullptr;
+    size_t arena_bytes_ = 0;
+    size_t scratch_bytes_ = 0;
+    uint64_t transient_vram_bytes_ = 0;
+    uint64_t transient_vram_peak_ = 0;
 
     // Lazily grown scratch buffers
     int scratch_cap_patches_ = 0;
@@ -304,8 +328,21 @@ private:
     std::vector<void*> scratch_allocs_;
 
     void* upload_bf16_tensor(const SafetensorsStore& st, const std::string& name);
+    void upload_device_weights(const SafetensorsStore& st);
+    void load_host_weights(const SafetensorsStore& st);
+    void free_host_weights() noexcept;
+    void account_transient();
     void ensure_scratch(int n_patches);
     void free_scratch();
+    // `ram` path: the arena and RoPE table of one encode, and the group staging that fills the arena.
+    // upload_inv_freq() serves both residencies.
+    void upload_inv_freq();
+    void ensure_transient();
+    void stage_group(size_t group_offset, size_t group_bytes);
+    void release_transient();
+    void encode_patches_impl(const uint16_t* patches_bf16, int grid_h, int grid_w,
+                             std::vector<uint16_t>& out_embeds_bf16,
+                             std::vector<float>* dbg_after_pe, std::vector<float>* dbg_after_b0);
     enum class Epilogue { Projection = 0, GeluTanh = 1, GeluErf = 2, Residual = 3 };
     void launch_gemm(void* A, void* W, void* bias, void* Y, int M, int N, int K,
                      Epilogue epilogue = Epilogue::Projection);

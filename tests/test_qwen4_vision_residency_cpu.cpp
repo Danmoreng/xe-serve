@@ -4,7 +4,10 @@
 //   /tmp/test_vision_residency_cpu
 #include "qwen4_vision_residency.hpp"
 
+#include <algorithm>
 #include <cstdio>
+#include <cstring>
+#include <numeric>
 #include <string>
 #include <vector>
 
@@ -355,6 +358,108 @@ void test_reserve() {
     check(monotone, "reserve: the transient never shrinks when XE_VISION_MAX_PIXELS grows");
 }
 
+void test_copy_host_weights() {
+    const xe2::Qwen4VisionConfig cfg;
+    const xe2::vision::HostWeightLayout l = xe2::vision::plan_host_weights(cfg);
+
+    // A fake checkpoint: tensor i is filled with the tag byte i, so the buffer shows where each tensor landed.
+    std::vector<std::string> names = xe2::vision::stem_tensor_names();
+    std::vector<size_t> sizes = xe2::vision::stem_tensor_bytes(cfg);
+    const std::vector<size_t> block_sizes = xe2::vision::block_tensor_bytes(cfg);
+    for (int b = 0; b < cfg.depth; ++b) {
+        const auto n = xe2::vision::block_tensor_names(b);
+        names.insert(names.end(), n.begin(), n.end());
+        sizes.insert(sizes.end(), block_sizes.begin(), block_sizes.end());
+    }
+    const auto mn = xe2::vision::merger_tensor_names();
+    names.insert(names.end(), mn.begin(), mn.end());
+    const auto ms = xe2::vision::merger_tensor_bytes(cfg);
+    sizes.insert(sizes.end(), ms.begin(), ms.end());
+    check(names.size() == 333 && names.front() == "model.visual.patch_embed.proj.weight" &&
+              names[2] == "model.visual.pos_embed.weight" && names[3] == "model.visual.blocks.0.norm1.weight" &&
+              names[12] == "model.visual.blocks.0.mlp.linear_fc1.bias" && names[14] == "model.visual.blocks.0.mlp.linear_fc2.bias" &&
+              names[15] == "model.visual.blocks.1.norm1.weight" &&
+              names[3 + 26 * 12 + 11] == "model.visual.blocks.26.mlp.linear_fc2.bias" &&
+              names[3 + 27 * 12] == "model.visual.merger.norm.weight" && names.back() == "model.visual.merger.linear_fc2.bias",
+          "copy: the plan names all 333 tensors in checkpoint order (3 stem, 12 per block, 6 merger)");
+    check(std::accumulate(sizes.begin(), sizes.end(), size_t{0}) == 893142496, "copy: the named tensors are 893,142,496 B of BF16");
+
+    std::vector<std::string> sized, written;
+    std::vector<size_t> capacity;
+    // size_of: short_name measures 32 B too small and missing_name throws like SafetensorsStore::get() does for an
+    // absent key. copy: tensor i is filled with the tag byte i; lying_name is written 32 B short.
+    const auto index_of = [&](const std::string& name) -> size_t {
+        const auto it = std::find(names.begin(), names.end(), name);
+        if (it == names.end()) throw std::runtime_error("Missing tensor in safetensors: " + name);
+        return (size_t)(it - names.begin());
+    };
+    const auto size_of = [&](const char* short_name, const char* missing_name) {
+        return [&, short_name, missing_name](const std::string& name) -> size_t {
+            sized.push_back(name);
+            if (missing_name && name == missing_name) throw std::runtime_error("Missing tensor in safetensors: " + name);
+            return sizes[index_of(name)] - (short_name && name == short_name ? 32 : 0);
+        };
+    };
+    const auto copy = [&](const char* lying_name) {
+        return [&, lying_name](const std::string& name, uint8_t* dst, size_t bytes) -> size_t {
+            written.push_back(name);
+            capacity.push_back(bytes);
+            const size_t count = bytes - (lying_name && name == lying_name ? 32 : 0);
+            std::memset(dst, (int)(index_of(name) & 0xFF), count);
+            return count;
+        };
+    };
+
+    // 64 poison bytes on each side of the buffer must stay untouched.
+    std::vector<uint8_t> buffer(l.total_bytes + 128, 0xEE);
+    uint8_t* dst = buffer.data() + 64;
+    const size_t copied = xe2::vision::copy_host_weights(cfg, dst, size_of("", ""), copy(""));
+    bool placed = copied == 333 && sized == names && written == names && capacity == sizes;
+    auto landed = [&](size_t base, const xe2::vision::GroupLayout& g, size_t first_index) {
+        for (size_t i = 0; i < g.count(); ++i) {
+            const uint8_t* tensor = dst + base + g.offset[i];
+            const uint8_t tag = (uint8_t)((first_index + i) & 0xFF);
+            for (size_t b = 0; placed && b < sizes[first_index + i]; ++b) if (tensor[b] != tag) placed = false;
+        }
+    };
+    landed(l.stem_offset, l.stem, 0);
+    for (int b = 0; b < cfg.depth; ++b) landed(l.blocks_offset + l.block.bytes * (size_t)b, l.block, 3 + (size_t)b * 12);
+    landed(l.merger_offset, l.merger, 3 + (size_t)cfg.depth * 12);
+    check(placed, "copy: every tensor is measured, then written at its planned offset with the planned length, in layout order");
+    bool guards_intact = true;
+    for (size_t i = 0; i < 64; ++i) if (buffer[i] != 0xEE || buffer[64 + l.total_bytes + i] != 0xEE) guards_intact = false;
+    check(guards_intact, "copy: nothing is written before or after the planned buffer");
+    const size_t fc1_bias = 3 + 9; // block 0, mlp.linear_fc1.bias: the one tensor whose size is not a multiple of 64
+    check(sizes[fc1_bias] == 8608 && l.block.offset[10] - l.block.offset[9] == 8640 &&
+              dst[l.blocks_offset + l.block.offset[9] + 8608] == 0xEE,
+          "copy: the alignment padding after the 8,608 B fc1 bias is left alone");
+
+    std::fill(buffer.begin(), buffer.end(), 0xEE);
+    sized.clear();
+    written.clear();
+    check(throws_saying([&] { xe2::vision::copy_host_weights(cfg, dst, size_of("model.visual.patch_embed.proj.bias", ""), copy("")); },
+                        "model.visual.patch_embed.proj.bias holds 2272 B but the residency plan reserved 2304 B"),
+          "copy fail-closed: a tensor that measures different from the plan is rejected by name");
+    check(sized.size() == 2 && written.size() == 1, "copy fail-closed: a tensor that fails the size check is never written");
+
+    std::fill(buffer.begin(), buffer.end(), 0xEE);
+    sized.clear();
+    written.clear();
+    check(throws_saying([&] { xe2::vision::copy_host_weights(cfg, dst, size_of("", "model.visual.blocks.13.mlp.linear_fc2.bias"), copy("")); },
+                        "Missing tensor in safetensors: model.visual.blocks.13.mlp.linear_fc2.bias"),
+          "copy fail-closed: a missing tensor propagates the loader's error");
+    check(sized.size() == 3 + 13 * 12 + 12 && written.size() == 3 + 13 * 12 + 11,
+          "copy fail-closed: nothing after the missing tensor is measured or written");
+
+    std::fill(buffer.begin(), buffer.end(), 0xEE);
+    sized.clear();
+    written.clear();
+    check(throws_saying([&] { xe2::vision::copy_host_weights(cfg, dst, size_of("", ""), copy("model.visual.merger.linear_fc2.bias")); },
+                        "model.visual.merger.linear_fc2.bias copied 4064 B of 4096 B"),
+          "copy fail-closed: a copy that writes fewer bytes than planned is rejected");
+    check(sized.size() == 333 && written.size() == 333, "copy fail-closed: a short copy is reported after the last tensor");
+}
+
 } // namespace
 
 int main() {
@@ -362,6 +467,7 @@ int main() {
     test_resolver();
     test_geometry_gate();
     test_host_layout();
+    test_copy_host_weights();
     test_scratch_plan();
     test_reserve();
     if (failures == 0) std::printf("all vision residency CPU checks passed\n");

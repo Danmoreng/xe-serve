@@ -204,6 +204,43 @@ inline HostWeightLayout plan_host_weights(const Qwen4VisionConfig& cfg) {
     return l;
 }
 
+// Applies the plan. size_of(name) returns a tensor's byte size and throws when the tensor is missing;
+// copy(name, dst, bytes) writes exactly `bytes` bytes and returns how many it wrote. Every tensor is measured against
+// the plan before anything is written, and the copy length is the planned size, never a size read from the
+// checkpoint: a checkpoint that disagrees with the plan cannot write past dst (plan_host_weights(cfg).total_bytes()).
+// Returns the number of tensors copied.
+template <class SizeOf, class Copy>
+size_t copy_host_weights(const Qwen4VisionConfig& cfg, uint8_t* dst, SizeOf&& size_of, Copy&& copy) {
+    const HostWeightLayout l = plan_host_weights(cfg);
+    size_t copied = 0;
+    const auto put = [&](size_t offset, size_t bytes, const std::string& name) {
+        const size_t have = size_of(name);
+        if (have != bytes) {
+            throw std::runtime_error("Fail-closed: vision tensor " + name + " holds " + std::to_string(have) +
+                                     " B but the residency plan reserved " + std::to_string(bytes) + " B");
+        }
+        const size_t wrote = copy(name, dst + offset, bytes);
+        if (wrote != bytes) {
+            throw std::runtime_error("Fail-closed: vision tensor " + name + " copied " + std::to_string(wrote) +
+                                     " B of " + std::to_string(bytes) + " B");
+        }
+        ++copied;
+    };
+    const auto group = [&](const GroupLayout& g, size_t base, const std::vector<std::string>& names,
+                           const std::vector<size_t>& sizes) {
+        if (names.size() != sizes.size() || names.size() != g.count()) {
+            throw std::logic_error("vision residency plan: tensor names, sizes and offsets disagree");
+        }
+        for (size_t i = 0; i < names.size(); ++i) put(base + g.offset[i], sizes[i], names[i]);
+    };
+    group(l.stem, l.stem_offset, stem_tensor_names(), stem_tensor_bytes(cfg));
+    for (int b = 0; b < cfg.depth; ++b) {
+        group(l.block, l.blocks_offset + l.block.bytes * (size_t)b, block_tensor_names(b), block_tensor_bytes(cfg));
+    }
+    group(l.merger, l.merger_offset, merger_tensor_names(), merger_tensor_bytes(cfg));
+    return copied;
+}
+
 // Scratch buffers one encode allocates for n_patches rows. Qwen4VisionEncoder::ensure_scratch applies this plan.
 struct ScratchPlan {
     int cap = 0; // rows the row-sized buffers hold
