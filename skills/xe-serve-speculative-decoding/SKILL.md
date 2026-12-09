@@ -32,6 +32,16 @@ Open the target file before moving logic: these mechanisms share vocabulary but 
 5. **EOS and forced reasoning closes end the span.** `verify_structured_draft_tokens` in `src/structured_speculative.hpp` masks each row with the grammar state of the tokens before it and accepts a draft only when it equals the target-selected token.
 6. **Batched exceptions stay explicit.** `XE_G4DF_BATCH_VERIFY=1` for Gemma-4 dense is an opt-in non-bit-exact path. It must never become the default parity path or be used as evidence for bit-exact speculative decoding.
 
+## Exact rows in multi-slot batches (Qwen4)
+
+Qwen4 has bit-exact kernels for rows `1..8` (M-invariant small-`M` kernels) and `9..16` (single-pass "exact M=1" kernels). Above 16 rows no exact family exists.
+
+1. **`exact_m1` is passed, not inferred.** It is a parameter on the PLE, HC, QKV, GDN-out, `o_proj` and MoE launches. In v0.12.0 the step body sets it as `is_verify && M > 8 && M <= kMaxSingleVerifyM` (`src/qwen4_model.cpp`, search `const bool exact_m1`). Any batched step with more than 8 rows that does not pass it runs the non-exact `M > 8` kernels and diverges from serial greedy.
+2. **Count rows across slots.** The batch is the committed row of every slot plus every slot's drafts. Batched DFlash with 2 slots x `K = 7` is 16 rows, the edge of the exact range. Batched MTP sized from `max_decode_batch` instead of the row budget verified 20..32 rows at `--max-concurrent 5..8 --mtp-k 3`.
+3. **Cap and fail closed.** A verify batch above 16 rows must be refused, not run. v0.13 work adds `src/qwen4_verify_rows.hpp` (`q4_verify_exact_m1`, `q4_spec_draft_cap`) so the single-slot body, the multi-slot body and the DFlash scheduler share one rule. Check that the header exists in your tree before citing it.
+4. **Plain batched decode is not exempt.** Decode without speculation at `--max-concurrent 9..32` also ran the non-exact kernels in v0.12.0 because only verify steps set `exact_m1`: nine copies of one greedy prompt all differed from serial greedy. The fix (exact path above 8 rows, 17..32 rows in slices of at most 16) is v0.13 work with its own GPU parity test (`tests/test_qwen4_plain_batch_parity.py`); confirm both exist in your tree before relying on them.
+5. **Test shape that finds it:** one greedy prompt repeated across `C = 2..32` slots, each output compared with serial greedy token for token. A single-slot test cannot see any of this.
+
 ## K, M, and C are different dimensions
 
 `K` is the number of draft tokens proposed after the current committed token. `M` is the number of rows in one target verify batch, normally `K + 1` for a single request. `C` is the number of concurrent serving slots. Batched MTP/DFlash can multiply these dimensions (`C x (K+1)` rows), so memory sizing, graph keys, acceptance diagnostics, and throughput claims must state all three.
