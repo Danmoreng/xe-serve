@@ -123,6 +123,8 @@ SUITES = [
     cpp("test_qwen4_tp_ctor", srcs=["src/qwen4_model.cpp", "src/qwen4_vision.cpp", "src/l0_runtime.cpp",
                                    "src/safetensors.cpp"],
         opt=["-O1", "-Wall", "-Wextra", "-Werror"], flags=GC + ["-lze_loader", "-pthread"]),
+    cpp("test_qwen4_vision_residency_cpu"),
+    cpp("test_agent_vision_residency_cpu", srcs=VIS, flags=GC + PTHREAD),
     # Python, standard library only.
     py("test_http_auth"),  # builds tests/http_mock_server.cpp itself; startup checks skip without build/xe-serve
     # Python, needs torch (CPU wheel), numpy and safetensors.
@@ -133,6 +135,7 @@ SUITES = [
 # Suites that are in tests/ but are not run here, each with the reason. A reason that starts with KNOWN FAILING
 # means the suite is broken today and the gap is open; the runner prints those lines on every run.
 EXCLUDED = {
+    "test_qwen4_vision_residency_gpu": "needs a GPU (vision weight residency A/B)",
     "test_qwen38_kernels_gpu": "needs a GPU (Level Zero device, compares kernels with CPU references)",
     "test_qwen3_tp_gpu": "needs a GPU pair and a Qwen3 model directory",
     "test_non_p2p_tp_host": "needs a GPU (Host-USM TP collectives)",

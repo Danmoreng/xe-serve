@@ -154,6 +154,7 @@ xe-serve stop
 | | `--reasoning-effort <tier>` | Native thinking tier: `off`, `low`, `high` (default), `xhigh` (`--no-think` = `off`) |
 | | `--thinking-token-budget <N>` | Hard cap on reasoning tokens before forcing `</think>` (`-1` unlimited, `0` disable; also via HTTP `thinking_token_budget` / Anthropic `thinking.budget_tokens`) |
 | | `--vision <path>` / `--no-vision` | Toggle native Qwen4 Vision (`27L ViT`) |
+| | `--vision-residency vram\|ram` | Keep the `851.8 MiB` ViT weights in VRAM (default) or in host RAM, copied through a `58.5 MiB` arena per image |
 | **Serving** | `--serve` / `serve` | HTTP/SSE server (`/v1/chat/completions`, `/v1/messages`, `/v1/responses`, `/v1/capabilities`) |
 | | `--host` / `--port` | Bind address (default `127.0.0.1:8000`) |
 | | `--max-concurrent <1..32>` | Concurrent request slots (Qwen4 scales up to `32` with pointer-table multi-slot decode) |
