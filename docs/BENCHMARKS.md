@@ -367,7 +367,7 @@ hf download SergiioB/Qwen3.8-27B-DFlash2-XeBit4 --local-dir ./models/qwen38-dfla
 
 ## Rebuilding Kernels (Optional — Only If Editing `kernels/*.cl`)
 
-Kernel binaries (`.bin` and `.spv`) are gitignored and distributed via GitHub Releases (`xe-serve-kernels-v0.4.2.tar.gz`, SHA-256 verified by `./install.sh`) or built locally with Intel `ocloc` + `python3`:
+Kernel binaries (`.bin` and `.spv`) are gitignored and distributed via GitHub Releases (tarball name, version and SHA-256 are pinned by `KERNEL_PACK_VERSION` / `KERNELS_SHA256` in `install.sh`, which verifies the download) or built locally with Intel `ocloc` + `python3`:
 
 ```bash
 bash kernels/build_all.sh
