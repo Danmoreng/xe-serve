@@ -96,6 +96,26 @@ For greedy/speculative paths, compare token IDs directly:
 python3 tests/release_smoke_matrix.py --model <model-dir> [--dflash <drafter-dir>] [--tp2]
 ```
 
+### Find which checkpoints this machine has
+
+Model locations are machine-local. Never write them into a skill, a PR or a CHANGELOG entry; discover them. "Not measured because the model is not on disk" is a claim you must check first.
+
+```bash
+# MODEL_ROOT: where this machine keeps models (ask the operator or read the host notes; do not guess).
+for d in "$MODEL_ROOT"/*/ "${HF_HOME:-$HOME/.cache/huggingface}"/hub/models--*/snapshots/*/; do
+  [ -f "$d/config.json" ] || { echo "no config.json: $d"; continue; }
+  printf '%s\t' "$d"
+  xe-serve inspect "$d" --json 2>/dev/null |
+    python3 -c 'import json,sys; j=json.load(sys.stdin); print(j["model_type"], j["quant_method"], j["tier"], j["effective_bpw"])' ||
+    echo "inspect failed"
+done
+```
+
+- `xe-serve inspect <dir> --json` reads headers only: no GPU, no lock, no weights loaded. It needs `config.json`.
+- A directory without `config.json` is a GGUF file, an `xe-serve` container, or an unknown layout. List its files, and use `tools/xe_census.py <dir|file.gguf>` for GGUF and safetensors.
+- `inspect` success is not "the engine serves it". A bf16 or `exl3` directory inspects fine (and `exl3` shows `effective_bpw` 16, which is wrong for that format). Check `xe-serve --help` ("Supported models") and then do one real load of the exact flags you will measure with; the loader fails closed on an unsupported format.
+- Record `model_type`, `quant_method`, `tier` and `effective_bpw` in the result next to the number, not the path.
+
 Required evidence depends on blast radius:
 
 - serial greedy vs optimized greedy: `ndiff = 0`;
