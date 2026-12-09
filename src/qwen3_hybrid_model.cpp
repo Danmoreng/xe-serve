@@ -412,6 +412,20 @@ Qwen3HybridEngine::Qwen3HybridEngine(L0Runtime& l0, const std::string& kernel_di
     auto t0 = std::chrono::steady_clock::now();
     load_kernels(kernel_dir);
     load_config_and_weights(model_dir);
+    if (env_flag_on("XE_Q3_VERIFY_SHARED_KV")) {
+        if (shard_.size != 1 || kv_quant_ != Q3KvQuant::Bf16 ||
+            cfg_.num_heads != 16 || cfg_.num_kv_heads != 4 || cfg_.head_dim != 256) {
+            throw std::runtime_error("XE_Q3_VERIFY_SHARED_KV requires one GPU, BF16 KV and Q/KV/D=16/4/256");
+        }
+        try {
+            auto module = l0_.load_module(kernel_dir, "qwen3_verify_shared_kv",
+                "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
+            k_attn_verify_shared_kv_ = l0_.get_kernel(module, "q3_attn_verify_shared_kv");
+        } catch (const std::runtime_error& error) {
+            throw std::runtime_error(std::string("XE_Q3_VERIFY_SHARED_KV: ") + error.what() +
+                "\nBuild with ONLY_STEMS=qwen3_verify_shared_kv bash kernels/build_all.sh.");
+        }
+    }
     alloc_scratch_and_kv(prefill_chunk, auto_vram_bytes);
     reset_state();
     if (cfg_.has_mtp && shard_.rank == 0) ensure_lm_head_i8();
@@ -1729,6 +1743,11 @@ void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm
                                d_q_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, d_positions_,
                                d_mid_o_, d_mid_ml_, d_attn_out_,
                                Hq, Hkv, D, num_splits, sliding_window, ring_cap, attn_scale);
+                } else if (is_verify && M >= 2 && M <= 4 && k_attn_verify_shared_kv_) {
+                    l0_.launch(k_attn_verify_shared_kv_, (uint32_t)num_splits, (uint32_t)Hkv,
+                               (uint32_t)((M + 1) / 2), 64, 1, 1,
+                               d_q_, lw.k_cache, lw.v_cache, d_positions_,
+                               d_mid_o_, d_mid_ml_, d_attn_out_, M, num_splits, attn_scale);
                 } else {
                     l0_.launch(k_attn_dec_, (uint32_t)num_splits, (uint32_t)Hkv, (uint32_t)M,
                                (uint32_t)(gqa * 16), 1, 1,

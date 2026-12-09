@@ -157,6 +157,7 @@ public:
     ze_kernel_handle_t k_tp_ar_host_small_ = nullptr;
     ze_kernel_handle_t k_tp_ar_host_pipe_ = nullptr;
     ze_kernel_handle_t k_attn_s2_ = nullptr;
+    ze_kernel_handle_t k_attn_verify_shared_kv_ = nullptr;
     ze_kernel_handle_t k_silu_mul_ = nullptr;
     ze_kernel_handle_t k_silu_mul_fwht_ = nullptr;
     ze_kernel_handle_t k_lm_head_xmx_ = nullptr;

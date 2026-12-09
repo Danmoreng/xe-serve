@@ -8,6 +8,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Performance
+- **Qwen3.5-4B paired BF16 K/V reads during Verify:** `XE_Q3_VERIFY_SHARED_KV=1` enables the optional module for 2–4 Verify rows on one GPU with 16 query heads, 4 KV heads and head dimension 256. Each row keeps its own causal split and reduction. Build the module beside the release pack with `ONLY_STEMS=qwen3_verify_shared_kv bash kernels/build_all.sh`.
+  On one Arc Pro B70 at 180 W, Qwen3.5-4B XeBit4.9 batch-1 greedy decode improved by 7.8% at 8K and 13.2–13.3% at 32K with MTP K=2. K=3 gained 5.4–5.5% and 22.3–22.5%, respectively. Measurements use five warm trials per text and code prompt with 128 generated tokens, a BF16 target head and BF16 KV. All 5,120 measured speculative output IDs matched serial greedy.
+
 ## [0.12.0] - 2026-12-09
 
 > **Upgrading from `v0.11.x`?** Start with [`docs/AGENT-UPGRADE-v0.12.0.md`](docs/AGENT-UPGRADE-v0.12.0.md). All **25 AOT kernel modules** (**75 files** across `bmg_g21`, `bmg_g31`, and SPIR-V) compile with **`0 B` register spills**.
