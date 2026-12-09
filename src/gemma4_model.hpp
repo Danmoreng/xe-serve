@@ -89,6 +89,7 @@ public:
     int max_seq_ = 32768;
     KvDtype kv_dtype_ = KvDtype::BF16;
     int max_batch_ = 128; // M=1..8 decode/verify + M=9..128 XMX prefill!
+    int requested_prefill_chunk_ = 0; // E4B only: prefill rows per forward (0 = default)
     int max_decode_batch_ = 8;
 
     // Loaded zebin modules & cached kernels
@@ -118,6 +119,20 @@ public:
     ze_kernel_handle_t k_moe_reduce_ = nullptr;
     ze_kernel_handle_t k_post_ffn_ = nullptr;
     ze_kernel_handle_t k_dense_post_ffn_ = nullptr;
+    ze_kernel_handle_t k_ple_project_xmx_ = nullptr;  // PLE projections on XMX for prefill (M > 8)
+    void launch_ple_project(void* in, void* w, void* out, int M, int K, int N, float scale);
+    ze_kernel_handle_t k_attn_pre_xmx_d512_ = nullptr;
+    ze_kernel_handle_t k_attn_dec_xmx_d512_ = nullptr;     // full-attention XMX decode / verify (split-K)
+    ze_kernel_handle_t k_attn_s2_e4b_ = nullptr;           // E4B split-KV stage 2
+    ze_kernel_handle_t k_rmsnorm_actq16_ = nullptr;        // E4B decode fusions (W4A8 linear path)
+    ze_kernel_handle_t k_add_rmsnorm_actq16_ = nullptr;
+    bool dec_fuse_ = true;                                 // XE_G4_DEC_FUSE=0 turns the fusions off
+    bool attn_dec_xmx_ = true;
+    bool dec_w4a8_ = false;          // W4A8 linear path for M <= 8 (set by the E4B MTP drafter)
+    bool dec_w4a8_forced_ = false;   // XE_G4_DEC_W4A8 overrides it
+    int dec_split_len_ = 512;                              // keys per split-K block of the XMX decode kernel
+    ze_kernel_handle_t k_attn_pre_swa_xmx_d256_ = nullptr; // sliding-window XMX prefill (BF16 ring K/V) // full-attention XMX prefill (separate BF16 K/V)
+    bool attn_pre_xmx_ = true;
     ze_kernel_handle_t k_ple_project_ = nullptr;
     ze_kernel_handle_t k_ple_inputs_ = nullptr;
     ze_kernel_handle_t k_ple_gate_ = nullptr;
@@ -280,7 +295,7 @@ public:
 
     Gemma4Engine(L0Runtime& l0, const std::string& kernel_dir, const std::string& model_dir,
                  int max_seq = 32768, KvDtype kv_dtype = KvDtype::BF16,
-                 const MoeCacheOptions& moe_cache = MoeCacheOptions{});
+                 const MoeCacheOptions& moe_cache = MoeCacheOptions{}, int prefill_chunk = 0);
     ~Gemma4Engine();
     std::string moe_cache_summary() const;
 
@@ -296,6 +311,13 @@ public:
                        bool m_invariant = false);
     // Split-KV bucket of a decode step whose last row sits at position p (graph_m1_ / graph_verify_ index).
     static int decode_bucket(int p) { return gemma4_decode_bucket(p); }
+    // Full-attention decode / verify (M <= 8) of one layer into `out`: the split-K XMX kernel for E4B
+    // (separate BF16 K/V, D = 512), else the scalar split kernel. ns_full is the bucket's split count.
+    // E4B with MTP: one W4A8 linear path for M = 1 and verify rows (faster verify, same rows alone or batched).
+    void set_decode_w4a8(bool on);
+    // W4A8 linear whose INT8 digit rows and scales are already in d_xi8_ / d_sx_.
+    void launch_dpas_preq(const PackedLinear& lin, void* out, int M);
+    void launch_full_attn_decode(const Gemma4LayerWeights& lw, void* q, void* positions, void* out, int M, int Hq, int ns_full);
     void read_topk_logits(int rows, int K, float* out_val, int* out_idx);
     void read_all_logits(float* dst, int rows) {
         l0_.d2h(dst, d_logits_, (size_t)rows * cfg_.vocab_size * sizeof(float));
