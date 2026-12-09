@@ -125,6 +125,7 @@ SUITES = [
         opt=["-O1", "-Wall", "-Wextra", "-Werror"], flags=GC + ["-lze_loader", "-pthread"]),
     cpp("test_qwen4_vision_residency_cpu"),
     cpp("test_agent_vision_residency_cpu", srcs=VIS, flags=GC + PTHREAD),
+    cpp("test_thinking_close_mask_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
     # Python, standard library only.
     py("test_http_auth"),  # builds tests/http_mock_server.cpp itself; startup checks skip without build/xe-serve
     # Python, needs torch (CPU wheel), numpy and safetensors.
