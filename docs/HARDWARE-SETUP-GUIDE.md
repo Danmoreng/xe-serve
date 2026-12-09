@@ -171,8 +171,8 @@ These ran on a B70 limited to `11.2 GiB` and are faster than the native card. Th
 - **Best models:** `Qwen4-35B-A3B-XeBit4.9` or `XeBit4.3` (100% resident) + DFlash-2 / `1207` MTP, `Gemma-4-26B-A4B`, `Qwen3.8-Flash-Next-XeBit3` (via `--moe-cache-slots auto`).
 - **What to expect (`[measured native B65]` by `@timnevits`, Issues `#36` & `#55`):**
   - **`v0.9.0` `XeBit4.9` (`#55`, real-text prompts, 256 greedy tok, unified paged KV):**
-    - Serial decode: **`118.6 tok/s`** (`0K`) · **`112.0`** (`8.2K`, `4,344 tok/s` prefill) · **`109.4`** (`32.8K`, `3,736` prefill) · **`100.8 tok/s`** (`131K`, `3,212` prefill).
-    - `1207` MTP `K=3`: **`169.5 tok/s`** (`C=1` short) · **`165.4`** (`8.2K`) · **`156.4`** (`32.8K`) · **`136.0`** (`131K`) · **`192.6 agg`** (`C=2`) · **`273.5 agg`** (`C=4`, `76.3/user`, `20.98 GiB` peak VRAM, `12/12` exact vs serial).
+    - Serial decode (`v0.9.0`, `#55`): **`118.6 tok/s`** (`0K`) · **`112.0`** (`8.2K`, `4,344 tok/s` prefill) · **`109.4`** (`32.8K`, `3,736` prefill) · **`100.8 tok/s`** (`131K`, `3,212` prefill).
+    - `1207` MTP `K=3` (`v0.9.0`, `#55`): **`169.5 tok/s`** (`C=1` short) · **`165.4`** (`8.2K`) · **`156.4`** (`32.8K`) · **`136.0`** (`131K`) · **`192.6 agg`** (`C=2`) · **`273.5 agg`** (`C=4`, `76.3/user`, `20.98 GiB` peak VRAM, `12/12` exact vs serial).
     - Priority preemption (`#25`): short TTFT arriving `200 ms` into `28.7K` cold prefill dropped **`778 ms → 252 ms`**.
     - Dual `124K` DFlash-2 INT8-KV chats (`#50`, 4 GiB cache): `4/4` follow-up hits in **`0.73–1.52 s`** (`23.82 GiB` peak VRAM, byte-identical); alternating two `256K` BF16 chats (16 GiB cache): `4/4` hits in **`0.82–0.84 s`**.
   - **`v0.6.0` baseline (`#36`):** `XeBit4.3` uncapped `97.7` (`8K`) / `92.0` (`32K`); `Gemma-4-26B-A4B` uncapped `73.2` (`2K`) / `67.8` (`8K`).
@@ -192,9 +192,9 @@ These ran on a B70 limited to `11.2 GiB` and are faster than the native card. Th
   ```
 - **What to expect (`[measured B70]`, `xe-serve v0.10.0`):**
   - `XeBit4.9` prefill (real code corpus): **`11,850.5 tok/s`** (`8K` warm, `+83.3%` vs `v0.9.0`) · **`10,782.7 tok/s`** (`32K`, `+90.3%`) · **`8,789.3 tok/s`** (`128K` INT8 KV, `+73.8%`).
-  - `XeBit4.9` decode (`ndiff = 0`): **`125.1 tok/s`** serial (`8K`) · **`382.2–403.7 tok/s`** CLI `DFlash-2 K=7` (`8K`, `ndiff_vs_M1 = 0/128`) · warm HTTP `C=1` `DFlash-2` **`341.7 tok/s`** short mean (`353.9` code / `396.8` json / `284.8` math / `263.2` `6.4K`) · warm HTTP `C=2` `DFlash-2` **`438.4 tok/s`** short agg / **`205.7 tok/s`** `6.4K` agg · warm HTTP `C=32` continuous batching **`688.3 tok/s`**.
+  - `XeBit4.9` decode (`v0.10.0`, `ndiff = 0`): **`125.1 tok/s`** serial (`8K`) · **`382.2–403.7 tok/s`** CLI `DFlash-2 K=7` (`8K`, `ndiff_vs_M1 = 0/128`) · warm HTTP `C=1` `DFlash-2` **`341.7 tok/s`** short mean (`353.9` code / `396.8` json / `284.8` math / `263.2` `6.4K`) · warm HTTP `C=2` `DFlash-2` **`438.4 tok/s`** short agg / **`205.7 tok/s`** `6.4K` agg · warm HTTP `C=32` continuous batching **`688.3 tok/s`**.
   - `XeBit4.3`: **`9,721.7 tok/s`** `8K` prefill (`+57.4%` vs `v0.9.0`), **`125.9 tok/s`** serial decode (`17.65 GiB` VRAM).
-  - `Looped-Qwen4`: **`126.6 tok/s`** (`T=2, C=4`, `1.89×` vs `C=1`) · **`104.0 tok/s`** (`T=3, C=4`, `1.98×` vs `C=1`).
+  - `Looped-Qwen4` (`v0.6.0`, measured B70; not a `v0.10.0` re-measurement): **`126.6 tok/s`** (`T=2, C=4`, `1.89×` vs `C=1`) · **`104.0 tok/s`** (`T=3, C=4`, `1.98×` vs `C=1`).
 
 ### F. `16 GB Host RAM` PCs (Any 10–16 GB Arc Card + NVMe)
 - When `MemAvailable` cannot hold the full routed-expert set, `xe-serve` automatically activates **3-tier `VRAM → RAM → NVMe`** with zero-bounce `zexDriverImportExternalPointer` + `O_DIRECT` (verify `[MoE-Tier] ... io=direct` in startup log).

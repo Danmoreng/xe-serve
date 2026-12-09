@@ -43,11 +43,13 @@ Or run a quick single-turn CLI chat without starting a server:
 
 ---
 
+> **Receipt key & archive boundary:** This file is an archival benchmark ledger, not a current-release matrix. Tags below use `xe-serve vX.Y.Z @ hardware`; external incumbent numbers are cookbook controls, not xe-serve measurements. `v0.6.0`-through-`v0.12.0` per-card receipts are maintained in [`HARDWARE-SETUP-GUIDE.md`](HARDWARE-SETUP-GUIDE.md) instead of being backfilled here without the original benchmark shapes.
+
 ---
 
 ## `v0.5.0` Quiet-Host `n=3` Verified Matrix (`Qwen4-35B-A3B` 4-Tier + `Looped T=3`)
 
-> These numbers were measured on `v0.5.0`. **Upgrading?** See [`docs/AGENT-UPGRADE-v0.8.0.md`](AGENT-UPGRADE-v0.8.0.md). Newer native per-card receipts are in [`docs/HARDWARE-SETUP-GUIDE.md`](HARDWARE-SETUP-GUIDE.md). For GPU fit & context limits across `B570 → 2× B70`, see [`docs/QUANTIZATION-TIERS.md`](QUANTIZATION-TIERS.md).
+> These numbers were measured on `v0.5.0`. **Upgrading?** See [`docs/AGENT-UPGRADE-v0.12.0.md`](AGENT-UPGRADE-v0.12.0.md). Newer native per-card receipts are in [`docs/HARDWARE-SETUP-GUIDE.md`](HARDWARE-SETUP-GUIDE.md). For GPU fit & context limits across `B570 → 2× B70`, see [`docs/QUANTIZATION-TIERS.md`](QUANTIZATION-TIERS.md).
 
 ### Benchmark Shape (Exact)
 - **Hardware:** `1×` or `2× Intel Arc Pro B70` (`bmg_g31`, 32 GB, 230 W), quiet host.
@@ -59,7 +61,7 @@ Or run a quick single-turn CLI chat without starting a server:
 - **Greedy Parity Gate:** All 5 base configs verified **`96/96` bit-exact** (`Serial == MTP-2 == DFlash-2`, `ndiff_mtp2 = 0`, `ndiff_dflash = 0`); `Looped T=3` verified bit-exact with `--dflash` (`ndiff = 0`).
 - **Cold CLI Load:** **`~6.86s`** with `mmap-fast` PLE (no `mlock` rlimit, `XeBit4.9 TP=1`), plus **32 pre-recorded Level-Zero replay graphs** in **`~37 ms`**.
 
-### Quiet-Host `n=3` Throughput Table (`tok/s`, Median & Spread%)
+### Quiet-Host `n=3` Throughput Table (`v0.5.0 @ 1×/2× B70`, `tok/s`, Median & Spread%)
 
 | Config | Weight VRAM (`12K` Alloc) | `2K` Prefill (`spread%`) | `8K` Prefill (`spread%`) | Serial `0K` Dec (`spread%`) | Serial `8K` Dec (`spread%`) | DFlash-K7 `0K` Dec (`spread%`) | DFlash-K7 `8K` Dec (`spread%`) | Parity |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
@@ -89,7 +91,7 @@ Measured directly via `xe-serve v0.5.0 --eval-seq-logits` on **`n = 2,048 (4×51
 
 ---
 
-## Qwen4-35B-A3B Native Xe2 Engine (`v0.4.2`) — `1× B70`, `2× B70 (--tp 2)`, & Continuous Batching
+## Qwen4-35B-A3B Native Xe2 Engine Archive (`v0.3.0`-`v0.4.2`) — `1× B70`, `2× B70 (--tp 2)`, & Continuous Batching
 
 `xe-serve` includes day-0 native Intel Xe2 support for **`Qwen/Qwen4-35B-A3B`** (40L hybrid Gated DeltaNet + native Query-Aware Sparse Attention + 256-expert MoE + Hyper-Connections + 160M-row PLE N-gram table + built-in MTP speculative decoding), multi-GPU **`--tp N`**, OpenAI HTTP/SSE **`--max-concurrent C`** continuous batching (with automatic single-user MTP), and **Low-RAM `--ngram-residency auto`** (`O_DIRECT` NVMe streaming + bounded row cache so **8–16 GB RAM hosts** run at full INT8 N-gram fidelity with only **`4.15 GiB` peak host RAM**).
 
@@ -110,7 +112,7 @@ hf download SergiioB/Qwen4-35B-A3B-XeBit4 --local-dir ./models/qwen4-xebit4
 ./build/xe-serve serve --model ./models/qwen4-xebit4 --tp 2 --mtp-k 1 --prefill-chunk 2048 --max-seq 32768 --max-concurrent 8 --port 8000
 ```
 
-### Full Context-Length Sweep (`0K` → `128K`, Official Sampling `T=1.0, top_p=0.95, top_k=20`, Cold Prefill `ch=2048`)
+### Full Context-Length Sweep (`v0.3.0 @ 1×/2× B70`; `0K` → `128K`, Official Sampling `T=1.0, top_p=0.95, top_k=20`, Cold Prefill `ch=2048`)
 
 All rates measured live on **Intel Arc Pro B70 (`bmg_g31`, 230 W / 2,800 MHz)** with same-session serial (`--mtp-k 0`) controls. Greedy `MTP K=2` vs serial passes **`64/64 ndiff=0`** across all 3 tiers on both `TP=1` and `TP=2`.
 
@@ -123,18 +125,18 @@ All rates measured live on **Intel Arc Pro B70 (`bmg_g31`, 230 W / 2,800 MHz)** 
 | **2× B70 (`TP=2`)** | **`XeBit3.6m`** | `186.1` / `139.8` | — | **`7,010`** / `186.9` (`127.2`) | **`6,679`** / `176.8` (`119.7`) | — | **`5,612`** / **`143.4`** (`96.9`) |
 | **2× B70 (`TP=2`)** | **`XeBit3`** | `186.2` / `143.1` | — | `6,816` / `185.2` (`126.6`) | `6,570` / `175.9` (`118.9`) | — | **`5,609`** / **`145.2`** (`96.6`) |
 
-### Live OpenAI HTTP/SSE Continuous Batching (`XeBit4`, `T=1.0, top_p=0.95, top_k=20`, `--mtp-k 1`)
+### Live OpenAI HTTP/SSE Continuous Batching (`v0.3.0 @ 1×/2× B70`; `XeBit4`, `T=1.0, top_p=0.95, top_k=20`, `--mtp-k 1`)
 
 | Setup | `C=1` (Single User + MTP) | `C=2` Aggregate | `C=4` Aggregate | `C=8` Aggregate |
 |---|---:|---:|---:|---:|
-| **1× B70 (`--max-seq 16384`)** | **`176.6 tok/s`** (`40 ms` TTFT) | `185.7 tok/s` (`97.0`/user) | `251.0 tok/s` (`66.5`/user) | **`295.3 tok/s`** (`39.8`/user) |
-| **2× B70 `TP=2` (`--max-seq 32768`)** | **`139.7–201.5 tok/s`** | `173.3 tok/s` (`86.2`/user) | `226.0 tok/s` (`56.5`/user) | **`335.8 tok/s`** (`42.4`/user) |
+| **1× B70 (`--max-seq 16384`)** | **`176.6 tok/s` (`v0.3.0`)** (`40 ms` TTFT) | `185.7 tok/s` (`97.0`/user) | `251.0 tok/s` (`66.5`/user) | **`295.3 tok/s`** (`39.8`/user) |
+| **2× B70 `TP=2` (`--max-seq 32768`)** | **`139.7–201.5 tok/s` (`v0.3.0`)** | `173.3 tok/s` (`86.2`/user) | `226.0 tok/s` (`56.5`/user) | **`335.8 tok/s`** (`42.4`/user) |
 
 ### Low-RAM Host Support (`--ngram-residency auto|ram|nvme|mmap`)
 
 `Qwen4-35B-A3B` includes a 160M-row (`19.37 GiB` INT8) PLE N-gram table. `--ngram-residency auto` (the default) automatically selects:
 - **`ram`** when `MemAvailable >= table + 4 GiB` (`mmap` + THP + prefault + `mlock`), or
-- **`nvme`** (`O_DIRECT` aligned `pread` + bounded sharded row cache, `--ngram-cache-mb 256`) on **8–16 GB RAM hosts** — verified **`64/64 ndiff=0`** bit-exact vs `ram`, **`4.15 GiB` peak host RSS** (vs `26.35 GiB` in `ram` mode), **`7,005 tok/s`** cold 8K prefill, and **`171.9 tok/s`** decode (`98.7%` of full-RAM speed!).
+- **`nvme`** (`O_DIRECT` aligned `pread` + bounded sharded row cache, `--ngram-cache-mb 256`) on **8–16 GB RAM hosts** — verified **`64/64 ndiff=0`** bit-exact vs `ram`, **`4.15 GiB` peak host RSS** (vs `26.35 GiB` in `ram` mode), **`7,005 tok/s`** cold 8K prefill, and **`171.9 tok/s`** decode (`v0.3.0 @ 1× B70`) (`98.7%` of full-RAM speed!).
 - Compact **Format 3 (`LM4_GLOBAL_ROW128`, `9.54 GiB`, `64 B/row`, `20.09 dB` SQNR)** is published standalone at [`SergiioB/Qwen4-35B-A3B-PLE-Table`](https://huggingface.co/SergiioB/Qwen4-35B-A3B-PLE-Table) and supported natively (`tools/convert_ngram_lm4.py`), cutting table download size in half with zero weight folding.
 
 ### `v0.4.0` Xe2 Drafting, BF16 XMX Dense, Fast GDN & Adaptive `K` (`1×` & `2× B70`)
@@ -185,7 +187,7 @@ Same-session head-to-head on **Intel Arc Pro B70 (`bmg_g31`, 230 W)** (`Qwen4-35
   - **Exact BF16 Head & Hyper-Connections (`--bf16-head`):** New CLI flag enables exact BF16 `lm_head` + BF16 Hyper-Connections (`XE_BF16_LMH=1 XE_BF16_HC=1`) with no env vars. Measured trade-off on `Qwen4-35B-A3B-XeBit4`: default per-row INT8 `lm_head` adds only **`+0.00013` WT2 KL** (`0.07072 → 0.07084`) and **`-0.00026` Code KL** (`0.13780 → 0.13754`) vs BF16 `lm_head` (`143.4` vs `107.2 tok/s` serial on `1× B70`); INT8 HC improves WT2 KL from `0.07944 → 0.07072` vs 4-bit HC.
   - **Precision disclosure:** Decode/verify activations are `A16`/`BF16` (`W4A16` / BF16 XMX); large-batch prefill (`M > 8` on Qwen4, `M >= 16` on Qwen3) uses `A8` activation quantization for XMX throughput. On `Qwen3.8`, `--dpas-m1` aligns `M=1` with `M=2..8` digit-split DPAS for greedy M-invariance (`ndiff=0`).
 - **Community `Arc Pro B60 (bmg_g21)` Receipts (Issue #3, thanks `@jds1-ai`!):**
-  - `1× Arc Pro B60` (`Qwen4-35B-A3B-XeBit3.6m`, `--max-seq 65536`): **`94.75 tok/s`** serial (`--mtp-k 0`, `0.76×` of B70 matching `456/608 = 0.75` bandwidth ratio), **`119.85 tok/s`** (`--mtp-k 2`), `3,922 / 3,312 tok/s` prefill at `4K / 32K`, and **`3/3` 32K 3-needle retrieval** on both `1× B60` and `2× B60 (--tp 2)`.
+  - `1× Arc Pro B60` (`v0.4.1`, Issue #3, `Qwen4-35B-A3B-XeBit3.6m`, `--max-seq 65536`): **`94.75 tok/s`** serial (`--mtp-k 0`, `0.76×` of B70 matching `456/608 = 0.75` bandwidth ratio), **`119.85 tok/s`** (`--mtp-k 2`), `3,922 / 3,312 tok/s` prefill at `4K / 32K`, and **`3/3` 32K 3-needle retrieval** on both `1× B60` and `2× B60 (--tp 2)`.
   - `1× & 2× Arc Pro B60` (`v0.4.1/v0.4.2`, Issue #3, `@jds1-ai` & `@maxious`): **`105.1 / 170.6 tok/s`** (`1× B60`), **`126.3 / 219.8 tok/s`** (`2× B60 TP=2 + DFlash-2`, 32K warm TTFT `10.65 s → 87 ms / 197 ms`), and **`142.3 / 211.1 tok/s`** (`2× B60 XeBit4`, `@maxious`).
 - **Community `Arc Pro B65 (bmg_g31, 32 GB)` Receipt (Issue #7, thanks `@timnevits`!):**
   - `1× Arc Pro B65` (`v0.3.4`, `Qwen4-35B-A3B-XeBit3.6m` & `XeBit4`): **`115.3 / 156.2 tok/s`** (serial / MTP-1), **`124.8 → 63.4 tok/s`** across `43K–262K` context sweep with **`15/15` retrieval** and `24.91 GiB` peak VRAM.
@@ -210,8 +212,8 @@ All `XeBit` KL/PPL numbers below were measured true-causally against the exact `
 ### What Shipped in `v0.3.0` → `v0.3.4` (Wave 4, DFlash-2, Stability Hardening & Native Tool Calling)
 - **QSA Prefill Macro Fix + Cross-IGC 0-Spill Gate:** Fixed the `uint am = am` macro self-shadowing bug in `qwen4_qsa_xmx_prefill` / `qwen4_qsa_xmx_prefill_v2` (restoring deterministic prefill and **`3/3` 80K 3-code NIAH** retrieval across Intel compute-runtime `26.05`, `26.18`, and `26.44`) and added `opencl_unroll_hint(1)` so **all 13/13 kernel packs pass 0-spill on both `ocloc 26.05 (IGC 2.28)` and `ocloc 26.44 (IGC 2.43.9)`**.
 - **Wave 4 Decode & Prefill Kernels (Bit-Exact Verified):**
-  - Folded shared-expert MoE decode (`D1-a`, `-160` launches/step, `KL=0.000000`), producer-fused Had128 (`D1-b`, `-40` launches/step, `KL=0.000000`), high-occupancy `s16`/`s8` `dec_prerot` + branchless `bf16_gemv` (`D3`): pushes `1× B70` `XeBit4` (`T=1.0, top_p=0.95, top_k=20`) from `125.4 → 143.1 tok/s` (`K=0`) / `168.2 → 186.1 tok/s` (`K=1`), and **`2× B70 TP=2` `XeBit4`** (with `D2` fused decode AR, `-78` launches/step, bit-exact) to **`172.9 tok/s` (`K=0`) / `236.8 tok/s` (`K=1`)**!
-  - N-slice-fastest MoE tile dispatch (`P1-a`), 1-WG parallel bucket scan (`P1-b`), contiguous `Perm==NULL` `gate_up` (`-2.68 GiB`/chunk scatter/gather), and `TP=2` sequence-parallel Hyper-Connections (`T1`, bit-exact, `6,253 → 6,578 tok/s` @ 16K).
+  - Folded shared-expert MoE decode (`D1-a`, `-160` launches/step, `KL=0.000000`), producer-fused Had128 (`D1-b`, `-40` launches/step, `KL=0.000000`), high-occupancy `s16`/`s8` `dec_prerot` + branchless `bf16_gemv` (`D3`): pushes `1× B70` `XeBit4` (`v0.3.0`, `T=1.0, top_p=0.95, top_k=20`) from `125.4 → 143.1 tok/s` (`K=0`) / `168.2 → 186.1 tok/s` (`K=1`), and **`2× B70 TP=2` `XeBit4`** (with `D2` fused decode AR, `-78` launches/step, bit-exact) to **`172.9 tok/s` (`K=0`) / `236.8 tok/s` (`K=1`)**!
+  - N-slice-fastest MoE tile dispatch (`P1-a`), 1-WG parallel bucket scan (`P1-b`), contiguous `Perm==NULL` `gate_up` (`-2.68 GiB`/chunk scatter/gather), and `TP=2` sequence-parallel Hyper-Connections (`T1`, bit-exact, `6,253 → 6,578 tok/s` @ 16K, `v0.3.0 @ 2× B70`).
 - **Community Fixes & Speculative Defaults (`v0.3.4`):** Fixed QSA `idx_raw_k_ring` overwrite on non-4-aligned chunk boundaries (`k_idx_pool_` before `k_idx_qk_prep_`, PR #4), switched Qwen4 MTP to `vLLM qwen4_exp` single `4*H` RMSNorm + unshifted RoPE (`+4.1–5.6 pp` code acceptance, `204–208 tok/s` `1× B70` MTP `K=2`), and enabled full-vocab `lm_head` by default for Qwen4 DFlash-2 (`+10–22.5%` sampled tok/s, opt-out via `XE_DFLASH_SHADOW_HEAD=1`).
 - **Native OpenAI Tool Calling (`v0.3.3`):** Full OpenAI `tools`, `tool_choice` (`"auto"`, `"none"`, `"required"`, and forced `{"type":"function","function":{"name":"..."}}`), multi-turn `assistant.tool_calls` + `role: "tool"` (`tool_call_id` reordering), parallel tool calls, schema-typed argument coercion (`integer`, `number`, `boolean`, `array`, `object`, `string`), and both JSON & SSE streaming (`delta.tool_calls` + `finish_reason: "tool_calls"`). Matches Qwen4's official `encoding_qwen4.py` segment-for-segment (209/209 bit-exact tokens, anti-injection span-isolated) and also supports Qwen3/ChatML JSON `<tool_call>` models. Verified `10/10` live across `1× B70`, `2× B70 --tp 2`, `2× B70 --tp 2 + DFlash-2 K=7`, and `6/6` concurrent isolated tool-calling slots (`tests/test_tool_calling.py`).
 - **Deep Stability & Production Hardening (`v0.3.2`):** Fixed full-vocab `topk_f32_stage1` coverage (`nwg=64/128` so tokens `>= 98,304` including `</think>` and `<|im_end|>` are always sampled cleanly in normal sampling and `TP=2`), per-slot recorded graph caches (`8` isolated slots for `--max-concurrent`), fail-closed `d_tp_err_` host check + 2-phase TP record-then-submit + bounded prefill CL cache, async `h2d()` lifetime audit gate, OpenAI `max_tokens` default + `ReasoningSplitter`-before-`StopStringFilter` + `reasoning_effort` + decoupled SSE queue + `POLLRDHUP` disconnect abort + `tests/audit_static.py` 6/6 static gates.
@@ -226,16 +228,16 @@ All `xe-serve v0.2.0` rates below were measured live on **1× Intel Arc Pro B70 
 
 | Model | `(W / A / KV)` | Sampling | Warm Load (NVMe) | `xe-serve v0.2.0` Serial | `xe-serve v0.2.0` Peak (Speculative) | Strongest 1× B70 Incumbent (`cookbook@a2ff0ea`) | Comparison Notes |
 |---|---|---|---:|---:|---:|---:|---|
-| **Qwen3.8-27B** ([`XeBit3.6m`](https://huggingface.co/SergiioB/Qwen3.8-27B-XeBit3.6m)) | `XeBit3.6m / A16 / BF16` | `T=1.0, p=0.95, k=20`‡ | ~5 s | `31.1 tok/s` | **`152.2 tok/s`** Code (`--no-think`) · **`107.1`** Math ([`+ DFlash-2`](https://huggingface.co/SergiioB/Qwen3.8-27B-DFlash2-XeBit4)) | **`73.4 tok/s`** `vLLM XPU` MTP4 (`GPTQ-G128`, `qwen38-27-draft-int4-p512-g128-c1`, *official-lab*) · `31.5` `vLLM` BF16-KV serial (`qwen38-27b-vllm-hf-int4-g16-v050-k8v4-sampled-32k-20261203` BF16-KV control, *provisional*) | **2.07×** vs MTP4 on Code, **1.46×** on Math; serial matches `vLLM` BF16-KV (`0.99×`) |
-| **Qwen3.8-27B** ([`XeBit4`](https://huggingface.co/SergiioB/Qwen3.8-27B-HF-INT4-G16-GPTQ)) | `XeBit4 / A16 / BF16` | `T=1.0, p=0.95, k=20`‡ | ~5–9 s | `30.5 tok/s` | **`145.2 tok/s`** Code (`--no-think`) · **`109.6`** Math ([`+ DFlash-2`](https://huggingface.co/SergiioB/Qwen3.8-27B-DFlash2-XeBit4)) | **`73.4 tok/s`** `vLLM XPU` MTP4 (*official-lab*) · `31.5` `vLLM` BF16-KV serial (`qwen38-27b-vllm-hf-int4-g16-v050-k8v4-sampled-32k-20261203` BF16-KV control, *provisional*) | **1.98×** vs MTP4 on Code, **1.49×** on Math; ~10× faster load |
-| **Qwen3.8-27B** ([`XeBit3`](https://huggingface.co/SergiioB/Qwen3.8-27B-XeBit3)) | `XeBit3 / A16 / BF16` | `T=1.0, p=0.95, k=20`‡ | ~4.4 s | `30.5 tok/s` | **`145.6 tok/s`** Code (`--no-think`) · **`109.2`** Math ([`+ DFlash-2`](https://huggingface.co/SergiioB/Qwen3.8-27B-DFlash2-XeBit4)) | **`73.4 tok/s`** `vLLM XPU` MTP4 (*official-lab*) · `31.5` `vLLM` BF16-KV serial (`qwen38-27b-vllm-hf-int4-g16-v050-k8v4-sampled-32k-20261203` BF16-KV control, *provisional*) | **1.98×** vs MTP4 on Code, **1.49×** on Math; smallest 27B footprint |
-| **Gemma-4-26B-A4B** (`XeBit4`) | `XeBit4 / A16 / BF16` | `T=1.0, p=0.95, k=64` | **3.6 s** | **`98.1 tok/s`** | **`118.9 tok/s`** Math · **`108.4`** Code (`+ Suffix-4`) | **`88.1 tok/s`** `vLLM XPU` BF16-KV serial (`gemma4-26b-a4b-vllm-hf-int4-g16-v050-k8v4-sampled-32k-20261203` BF16-KV control, *provisional*) | **1.11×** serial, **1.35×** peak Math (`+ Suffix-4`); 3.6 s warm NVMe load |
-| **Inkling-2-Mini**† | `NVFP4+MXFP8 / BF16 / BF16` | `T=1.0, p=1.0` *(exact `generation_config.json`)* | ~4 s | `52.2 tok/s` | **`68.5 tok/s`** Code · **`68.3`** Math (`+ DSpark K=5`) | **`80.4 tok/s`** `vLLM XPU` DSpark k=7 (`inkling2-mini-vllm-xpu-cutlass-dspark-106k-20261122`, *validated*) · `54.5` serial (`inkling2-mini-vllm-xpu-pr69186-90k-20261122`, *validated*) · `29.1` `llama.cpp SYCL` `UD-Q4_K_XL` (`inkling2-mini-llamacpp-p0001-0006-decode-cardsampling-20261121`, *provisional*) | **0.85×–0.96×** of `vLLM XPU` native (with zero Python stack & ~4 s warm NVMe load); **2.35×** vs `llama.cpp SYCL` `UD-Q4_K_XL` |
-| **Nanbeige4.3-33B** (`XeBit4`) | `XeBit4 / A16 / BF16` | `T=0.6, p=0.95` | **6.3 s** | `26.3 tok/s` | **`29.8 tok/s`** Explain · **`27.7`** Code (`+ Suffix-4`) | **`28.1 tok/s`** `vLLM XPU` BF16-KV serial (`nanbeige43-33b-vllm-hf-int4-g16-v050-k8v4-sampled-16k-20261203` BF16-KV control, *provisional*, ~70 s load) | **0.94×** serial, **1.06×** peak Explain (`+ Suffix-4`); ~11× faster load |
+| **Qwen3.8-27B** ([`XeBit3.6m`](https://huggingface.co/SergiioB/Qwen3.8-27B-XeBit3.6m)) | `XeBit3.6m / A16 / BF16` | `T=1.0, p=0.95, k=20`‡ | ~5 s | `31.1 tok/s` (`v0.2.0 @ B70`) | **`152.2 tok/s`** Code (`--no-think`) · **`107.1`** Math ([`+ DFlash-2`](https://huggingface.co/SergiioB/Qwen3.8-27B-DFlash2-XeBit4)) | **`73.4 tok/s`** `vLLM XPU` MTP4 (`GPTQ-G128`, `qwen38-27-draft-int4-p512-g128-c1`, *official-lab*) · `31.5` `vLLM` BF16-KV serial (`qwen38-27b-vllm-hf-int4-g16-v050-k8v4-sampled-32k-20261203` BF16-KV control, *provisional*) | **2.07×** vs MTP4 on Code, **1.46×** on Math; serial matches `vLLM` BF16-KV (`0.99×`) |
+| **Qwen3.8-27B** ([`XeBit4`](https://huggingface.co/SergiioB/Qwen3.8-27B-HF-INT4-G16-GPTQ)) | `XeBit4 / A16 / BF16` | `T=1.0, p=0.95, k=20`‡ | ~5–9 s | `30.5 tok/s` (`v0.2.0 @ B70`) | **`145.2 tok/s`** Code (`--no-think`) · **`109.6`** Math ([`+ DFlash-2`](https://huggingface.co/SergiioB/Qwen3.8-27B-DFlash2-XeBit4)) | **`73.4 tok/s`** `vLLM XPU` MTP4 (*official-lab*) · `31.5` `vLLM` BF16-KV serial (`qwen38-27b-vllm-hf-int4-g16-v050-k8v4-sampled-32k-20261203` BF16-KV control, *provisional*) | **1.98×** vs MTP4 on Code, **1.49×** on Math; ~10× faster load |
+| **Qwen3.8-27B** ([`XeBit3`](https://huggingface.co/SergiioB/Qwen3.8-27B-XeBit3)) | `XeBit3 / A16 / BF16` | `T=1.0, p=0.95, k=20`‡ | ~4.4 s | `30.5 tok/s` (`v0.2.0 @ B70`) | **`145.6 tok/s`** Code (`--no-think`) · **`109.2`** Math ([`+ DFlash-2`](https://huggingface.co/SergiioB/Qwen3.8-27B-DFlash2-XeBit4)) | **`73.4 tok/s`** `vLLM XPU` MTP4 (*official-lab*) · `31.5` `vLLM` BF16-KV serial (`qwen38-27b-vllm-hf-int4-g16-v050-k8v4-sampled-32k-20261203` BF16-KV control, *provisional*) | **1.98×** vs MTP4 on Code, **1.49×** on Math; smallest 27B footprint |
+| **Gemma-4-26B-A4B** (`XeBit4`) | `XeBit4 / A16 / BF16` | `T=1.0, p=0.95, k=64` | **3.6 s** | **`98.1 tok/s`** (`v0.2.0 @ B70`) | **`118.9 tok/s`** Math · **`108.4`** Code (`+ Suffix-4`) | **`88.1 tok/s`** `vLLM XPU` BF16-KV serial (`gemma4-26b-a4b-vllm-hf-int4-g16-v050-k8v4-sampled-32k-20261203` BF16-KV control, *provisional*) | **1.11×** serial, **1.35×** peak Math (`+ Suffix-4`); 3.6 s warm NVMe load |
+| **Inkling-2-Mini**† | `NVFP4+MXFP8 / BF16 / BF16` | `T=1.0, p=1.0` *(exact `generation_config.json`)* | ~4 s | `52.2 tok/s` (`v0.2.0 @ B70`) | **`68.5 tok/s`** Code · **`68.3`** Math (`+ DSpark K=5`) | **`80.4 tok/s`** `vLLM XPU` DSpark k=7 (`inkling2-mini-vllm-xpu-cutlass-dspark-106k-20261122`, *validated*) · `54.5` serial (`inkling2-mini-vllm-xpu-pr69186-90k-20261122`, *validated*) · `29.1` `llama.cpp SYCL` `UD-Q4_K_XL` (`inkling2-mini-llamacpp-p0001-0006-decode-cardsampling-20261121`, *provisional*) | **0.85×–0.96×** of `vLLM XPU` native (with zero Python stack & ~4 s warm NVMe load); **2.35×** vs `llama.cpp SYCL` `UD-Q4_K_XL` |
+| **Nanbeige4.3-33B** (`XeBit4`) | `XeBit4 / A16 / BF16` | `T=0.6, p=0.95` | **6.3 s** | `26.3 tok/s` (`v0.2.0 @ B70`) | **`29.8 tok/s`** Explain · **`27.7`** Code (`+ Suffix-4`) | **`28.1 tok/s`** `vLLM XPU` BF16-KV serial (`nanbeige43-33b-vllm-hf-int4-g16-v050-k8v4-sampled-16k-20261203` BF16-KV control, *provisional*, ~70 s load) | **0.94×** serial, **1.06×** peak Explain (`+ Suffix-4`); ~11× faster load |
 
 - **† Artifact status:** All XeBit checkpoints (`XeBit4`, `XeBit3.6m`, `XeBit3`) and the `DFlash-2` + `C-INT4` 32K draft `lm_head` bundle ([`SergiioB/Qwen3.8-27B-DFlash2-XeBit4`](https://huggingface.co/SergiioB/Qwen3.8-27B-DFlash2-XeBit4)) are published on Hugging Face (links below). Only the native `Inkling-2-Mini` checkpoint is not redistributed here.
-- **‡ Sampling disclosure:** Qwen3.8 Code rows run with `--no-think` and thinking-mode sampling (`T=1.0, top_p=0.95, top_k=20`) with **no presence/repetition penalty** (`xe-serve`'s sampler does not yet implement presence or repetition penalties). The `vLLM XPU` MTP4 incumbent (`73.4 tok/s`, `qwen38-27-draft-int4-p512-g128-c1`) ran at `T=0.7, top_p=0.8, presence_penalty=1.5` with `128` output tokens. `Explain` (thinking ON) rates: `63.4 tok/s` (`XeBit4`), `56.7 tok/s` (`XeBit3.6m`), `64.4 tok/s` (`XeBit3`), `103.8 tok/s` (`Gemma-4`), `52.4 tok/s` (`Inkling-2`).
-- **Long-context depth (`Gemma-4-26B-A4B`, serial, `max_seq=32768`, model-card sampling):** `98.1 tok/s` (0K) → `87.6 tok/s` (8K) → `74.5 tok/s` (28K fill via `--bench-depth 28000`).
+- **‡ Sampling disclosure:** Qwen3.8 Code rows run with `--no-think` and thinking-mode sampling (`T=1.0, top_p=0.95, top_k=20`) with **no presence/repetition penalty** (`xe-serve`'s sampler does not yet implement presence or repetition penalties). The `vLLM XPU` MTP4 incumbent (`73.4 tok/s`, `qwen38-27-draft-int4-p512-g128-c1`) ran at `T=0.7, top_p=0.8, presence_penalty=1.5` with `128` output tokens. `Explain` (thinking ON) rates (`v0.2.0 @ B70`): `63.4 tok/s` (`XeBit4`), `56.7 tok/s` (`XeBit3.6m`), `64.4 tok/s` (`XeBit3`), `103.8 tok/s` (`Gemma-4`), `52.4 tok/s` (`Inkling-2`).
+- **Long-context depth (`v0.2.0 @ 1× B70`, `Gemma-4-26B-A4B`, serial, `max_seq=32768`, model-card sampling):** `98.1 tok/s` (0K) → `87.6 tok/s` (8K) → `74.5 tok/s` (28K fill via `--bench-depth 28000`).
 
 ### Why use `xe-serve`?
 
@@ -243,7 +245,7 @@ All `xe-serve v0.2.0` rates below were measured live on **1× Intel Arc Pro B70 
 2. **0-spill AOT Xe2 kernels (`bmg_g21` & `bmg_g31`):** All 9 kernel modules compile with **0 bytes of register spill** across every dispatched kernel. `M=1` sustains **~560–574 GB/s** on GDDR6 (~94% of raw pin bandwidth); `M=2..8` verify uses **128-GRF fused digit-split XMX DPAS** (`W4A16` / `W3A16`, cutting 64-layer dense verify from `49.1 ms` → `27.6 ms`) plus **BF16 XMX `lm_head`** (`11.6 ms` → `4.4 ms` at `M=8`).
 3. **Lossless speculative decoding built in:**
    - **Qwen3.8-27B + DFlash-2 (`K=7`) + C-INT4 32K draft `lm_head`:** 5-layer parallel block drafter runs in `4.2 ms`, verified in `35–40 ms` with **exact Leviathan/Chen rejection sampling** (`ndiff=0` bit-exact under greedy).
-   - **Inkling-2-Mini + DSpark (`K=5`):** Built-in 3-layer DFlare + folded INT8 Markov RNN drafter with lossless Leviathan/Chen rejection sampling (`52.2` → `68.5 tok/s` under exact `T=1.0, top_p=1.0`).
+   - **Inkling-2-Mini + DSpark (`K=5`):** Built-in 3-layer DFlare + folded INT8 Markov RNN drafter with lossless Leviathan/Chen rejection sampling (`52.2` → `68.5 tok/s`, `v0.2.0 @ 1× B70`, exact `T=1.0, top_p=1.0`).
    - **Gemma-4-26B & Nanbeige4.3-33B + Suffix Drafting (`--suffix-draft 4`):** Zero-VRAM n-gram suffix drafter giving +10–21% speedup on code, math, and structured text.
 4. **GPU Top-K sampling:** When `0 < top_k <= 64`, two-stage GPU Top-K copies `<= 512 bytes` instead of `~1 MB` of full-vocab FP32 logits per step (saving `~7.4 ms/step` on 248K–262K vocabularies).
 
@@ -264,9 +266,9 @@ XeBit (`XeBit4`, `XeBit3.6m`, `XeBit3`) is a family of **Hadamard-rotated, group
 
 | Tier | Bits / Weight | Decoder Weights | Measured Total GPU Alloc (`@4K` / `@32K`) | WT2 KL ↓ | WT2 Top-1 ↑ | Code KL ↓ | Code + DFlash-2 (`1× B70`) | When to Choose |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
-| [**`XeBit4`**](https://huggingface.co/SergiioB/Qwen3.8-27B-HF-INT4-G16-GPTQ) (Tier 1 · Quality) | `4.26 bpw` | `12.06 GiB` | `17.3` / `19.05 GiB` (`20.52` @ 32K + DF2) | **`0.0164`** | **95.0%** | **`0.0897`** | `145.2 tok/s` | **24–32 GB GPUs (`B60` / `B65` / `B70`)** for near-BF16 fidelity. |
-| [**`XeBit3.6m`**](https://huggingface.co/SergiioB/Qwen3.8-27B-XeBit3.6m) (Tier 2 · Sweet Spot) | `3.60 bpw` | `10.19 GiB` | `15.41` / `17.16 GiB` (`18.64` @ 32K + DF2) | **`0.0436`** *(beats 4-bit GPTQ-G128 `0.0494`)* | **91.5%** | **`0.2370`** *(beats GPTQ-G128 `0.3020`)* | **`152.2 tok/s`** | **24–32 GB GPUs (`B60` / `B65` / `B70`)** — beats 4-bit GPTQ-G128 in quality, fastest 27B speed, saves ~1.9 GiB vs `XeBit4`. |
-| [**`XeBit3`**](https://huggingface.co/SergiioB/Qwen3.8-27B-XeBit3) (Tier 3 · Compact) | `3.26 bpw` | `9.23 GiB` | `14.45` / `16.20 GiB` (`17.67` @ 32K + DF2) | `0.0652` | 89.4% | `0.3245` | `145.6 tok/s` | **24 GB `B60` maximum KV headroom** (`16 GB B50` @ 4K standalone is borderline at `14.45 + 1.00 = 15.45 GiB`). |
+| [**`XeBit4`**](https://huggingface.co/SergiioB/Qwen3.8-27B-HF-INT4-G16-GPTQ) (Tier 1 · Quality) | `4.26 bpw` | `12.06 GiB` | `17.3` / `19.05 GiB` (`20.52` @ 32K + DF2) | **`0.0164`** | **95.0%** | **`0.0897`** | `145.2 tok/s` (`v0.2.0 @ B70`) | **24–32 GB GPUs (`B60` / `B65` / `B70`)** for near-BF16 fidelity. |
+| [**`XeBit3.6m`**](https://huggingface.co/SergiioB/Qwen3.8-27B-XeBit3.6m) (Tier 2 · Sweet Spot) | `3.60 bpw` | `10.19 GiB` | `15.41` / `17.16 GiB` (`18.64` @ 32K + DF2) | **`0.0436`** *(beats 4-bit GPTQ-G128 `0.0494`)* | **91.5%** | **`0.2370`** *(beats GPTQ-G128 `0.3020`)* | **`152.2 tok/s`** (`v0.2.0 @ B70`) | **24–32 GB GPUs (`B60` / `B65` / `B70`)** — beats 4-bit GPTQ-G128 in quality, fastest 27B speed, saves ~1.9 GiB vs `XeBit4`. |
+| [**`XeBit3`**](https://huggingface.co/SergiioB/Qwen3.8-27B-XeBit3) (Tier 3 · Compact) | `3.26 bpw` | `9.23 GiB` | `14.45` / `16.20 GiB` (`17.67` @ 32K + DF2) | `0.0652` | 89.4% | `0.3245` | `145.6 tok/s` (`v0.2.0 @ B70`) | **24 GB `B60` maximum KV headroom** (`16 GB B50` @ 4K standalone is borderline at `14.45 + 1.00 = 15.45 GiB`). |
 
 *Note: `XeBit3.6m` keeps the highest-sensitivity layers (`L00, L01, L62, L63`, `mlp.down_proj`, `linear_attn.out_proj`) in `XeBit4` (136 modules) and packs the remaining 360 modules in `XeBit3`, keeping every fused projection homogeneous.*
 
@@ -308,14 +310,14 @@ XeBit (`XeBit4`, `XeBit3.6m`, `XeBit3`) is a family of **Hadamard-rotated, group
 hf download SergiioB/Qwen3.8-27B-XeBit3.6m --local-dir ./models/qwen38-xebit3.6m
 hf download SergiioB/Qwen3.8-27B-DFlash2-XeBit4 --local-dir ./models/qwen38-dflash2
 
-# Serve with DFlash-2 + C-INT4 32K draft head (145-152 tok/s Code --no-think, 107-110 tok/s Math)
+# Serve with DFlash-2 + C-INT4 32K draft head (v0.2.0 @ 1× B70: 145-152 tok/s Code --no-think, 107-110 tok/s Math)
 ./build/xe-serve serve \
   --model ./models/qwen38-xebit3.6m \
   --dflash2 ./models/qwen38-dflash2 \
   --dflash2-lmhead ./models/qwen38-dflash2/lm_head_hfg16_int4_k32768.safetensors \
   --port 8000
 
-# Standalone (no drafter — 30.5-31.1 tok/s serial)
+# Standalone (no drafter — v0.2.0 @ 1× B70: 30.5-31.1 tok/s serial)
 ./build/xe-serve serve --model ./models/qwen38-xebit3.6m --max-seq 32768 --port 8000
 ```
 
@@ -324,7 +326,7 @@ hf download SergiioB/Qwen3.8-27B-DFlash2-XeBit4 --local-dir ./models/qwen38-dfla
 ### 2. Gemma-4-26B-A4B (`XeBit4`)
 
 ```bash
-# 24-32 GB setup (98.1 tok/s serial, 108.4-118.9 tok/s with Suffix-4)
+# 24-32 GB setup (v0.2.0 @ 1× B70: 98.1 tok/s serial, 108.4-118.9 tok/s with Suffix-4)
 ./build/xe-serve serve --model /path/to/gemma-4-26B-A4B-it-HF-INT4-G16-GPTQ --suffix-draft 4 --port 8000
 
 # 16 GB Arc Pro B50 compact KV mode (13.91 GiB @ 8K + 1.00 GiB reserve)
@@ -334,7 +336,7 @@ hf download SergiioB/Qwen3.8-27B-DFlash2-XeBit4 --local-dir ./models/qwen38-dfla
 ### 3. Inkling-2-Mini (Native `NVFP4/MXFP8`) + Built-in DSpark
 
 ```bash
-# Lossless Leviathan/Chen speculative decoding with built-in DSpark (K=5: 68.3-68.5 tok/s @ T=1.0, p=1.0)
+# Lossless Leviathan/Chen speculative decoding with built-in DSpark (v0.2.0 @ 1× B70, K=5: 68.3-68.5 tok/s @ T=1.0, p=1.0)
 ./build/xe-serve serve --model /path/to/Inkling-2-Mini --dspark 5 --port 8000
 ```
 
