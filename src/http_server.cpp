@@ -10,6 +10,7 @@
 #include "http_worker_pool.hpp"
 #include "sampling_filter_json.hpp"
 #include "json_mini.hpp"
+#include "response_history.hpp"
 #include "responses_api.hpp"
 
 #include <arpa/inet.h>
@@ -18,11 +19,13 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/random.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -1145,6 +1148,21 @@ void send_openai_error(int fd, int status, const std::string& message, const std
     send_http_json(fd, status, http_status_text(status), xe2::responses::error_body(message, type, code), cors_origin);
 }
 
+// A response ID grants access to its continuation. Use unguessable IDs, including on loopback.
+std::string random_response_id() {
+    uint8_t bytes[24];
+    ssize_t n;
+    do { n = ::getrandom(bytes, sizeof(bytes), 0); } while (n < 0 && errno == EINTR);
+    if (n != sizeof(bytes)) throw std::runtime_error("Could not allocate a response ID");
+    const char* hex = "0123456789abcdef";
+    std::string id = "resp_";
+    for (uint8_t b : bytes) {
+        id += hex[b >> 4];
+        id += hex[b & 15];
+    }
+    return id;
+}
+
 struct PreparedChat {
     bool is_chat = true;
     bool stream = false;
@@ -1697,6 +1715,7 @@ int run_openai_http_server(
     auto metrics = std::make_shared<xe2::HttpMetricsRegistry>(cfg.prefix_cache_bytes, cfg.prefix_cache_refusals,
                                                               cfg.kv_pool_exhausted);
     xe2::GpuRequestGate gpu_gate;
+    xe2::responses::ResponseHistory response_history;
     std::mutex conn_mu;
     int active_conns = 0;
     // Last time a non-health request finished (guarded by conn_mu); drives --idle-exit.
@@ -2113,6 +2132,24 @@ int run_openai_http_server(
                     send_openai_error(cfd, 400, std::string("Invalid JSON: ") + e.what(), "invalid_request_error", "", cfg.cors_origin);
                     return;
                 }
+                xe2::responses::ResponseHistory::Request history;
+                using HistoryError = xe2::responses::ResponseHistory::Error;
+                switch (response_history.expand(jbody, history)) {
+                    case HistoryError::None:
+                        break;
+                    case HistoryError::UnknownResponse:
+                        send_openai_error(cfd, 404, "Previous response is no longer available.",
+                                          "invalid_request_error", "previous_response_not_found", cfg.cors_origin);
+                        return;
+                    case HistoryError::TooLarge:
+                        send_openai_error(cfd, 413, "Expanded Responses input exceeds the server's memory limit.",
+                                          "invalid_request_error", "request_too_large", cfg.cors_origin);
+                        return;
+                    case HistoryError::InvalidInput:
+                        send_openai_error(cfd, 400, "Invalid input, store, or previous_response_id.",
+                                          "invalid_request_error", "", cfg.cors_origin);
+                        return;
+                }
                 JsonVal chat_body;
                 std::string terr;
                 std::vector<std::string> warnings;
@@ -2121,6 +2158,7 @@ int run_openai_http_server(
                     send_openai_error(cfd, 400, terr, "invalid_request_error", "", cfg.cors_origin);
                     return;
                 }
+                jbody = {};
                 log_warnings("responses", warnings);
                 PreparedChat prep;
                 PrepError perr;
@@ -2135,9 +2173,11 @@ int run_openai_http_server(
                     }
                     return;
                 }
+                chat_body = {};
                 const bool stream = prep.stream;
-                xe2::responses::ResponseAssembler asm_resp(xe2::proto::make_id("resp_"), cfg.model_id,
+                xe2::responses::ResponseAssembler asm_resp(random_response_id(), cfg.model_id,
                                                            (long long)std::time(nullptr), custom_tools);
+                asm_resp.history(history.previous_id, history.store);
 
                 auto metric_request = std::make_shared<xe2::HttpMetricsRegistry::Request>(metrics);
                 prep.greq.on_start = [metric_request] { metric_request->start(); };
@@ -2188,11 +2228,15 @@ int run_openai_http_server(
                         (int)tok.encode(gen.full_reasoning, /*add_bos=*/false, /*allow_special=*/false).size());
                 }
                 const bool truncated = (gen.stats.finish_reason == "length");
+                const std::string timings = build_timings_json(gen.stats);
+                const std::string final_items = asm_resp.finish_items();
+                asm_resp.stored(response_history.remember(asm_resp.id(), std::move(history), asm_resp.output_items()));
                 if (stream) {
-                    send_str(cfd, asm_resp.finish(usage, truncated));
+                    send_str(cfd, final_items + asm_resp.finish(usage, truncated, timings));
                 } else {
-                    reused = send_http_json(cfd, 200, "OK",
-                                            asm_resp.response_json(truncated ? "incomplete" : "completed", &usage, truncated),
+                    const std::string json = asm_resp.response_json(
+                        truncated ? "incomplete" : "completed", &usage, truncated, timings);
+                    reused = send_http_json(cfd, 200, "OK", json,
                                             cfg.cors_origin, keep_alive) && keep_alive;
                 }
                 return;

@@ -5,7 +5,7 @@
 // function_call, function_call_output, custom_tool_call[_output]) + tools onto the OpenAI
 // chat-completions body the server already validates and renders. Response side: ResponseAssembler
 // turns generation events into a Response object or the Responses SSE event sequence.
-// Stateless: previous_response_id is refused (clients that send the full input work unchanged).
+// The HTTP server expands previous_response_id before translating the conversation.
 // Header-only and socket-free so it can be unit-tested without a GPU.
 #include "json_mini.hpp"
 #include "proto_common.hpp"
@@ -127,7 +127,7 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
                               bool vision_enabled = false) {
     if (in.type != JsonVal::Object) { err = "Body must be a JSON object"; return false; }
     if (const JsonVal* prev = jget(in, "previous_response_id"); prev && prev->type == JsonVal::String && !prev->str.empty()) {
-        err = "previous_response_id is not supported: this server is stateless, send the full conversation in 'input'";
+        err = "previous_response_id must be resolved before translation";
         return false;
     }
     out = jv_obj();
@@ -136,7 +136,7 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
     if (const JsonVal* v = jget(in, "max_output_tokens"); v && v->type == JsonVal::Number) out.obj["max_tokens"] = *v;
     for (const char* k : {"temperature", "top_p", "top_k", "min_p", "presence_penalty",
                           "frequency_penalty", "repetition_penalty", "typical_p", "seed",
-                          "thinking_token_budget", "reasoning_budget"}) {
+                          "thinking_token_budget", "reasoning_budget", "chat_template_kwargs"}) {
         if (const JsonVal* v = jget(in, k); v && v->type != JsonVal::Null) out.obj[k] = *v;
     }
     if (const JsonVal* v = jget(in, "stream"); v && v->type == JsonVal::Bool) out.obj["stream"] = *v;
@@ -360,6 +360,14 @@ public:
         : id_(std::move(id)), model_(std::move(model)), created_at_(created_at), custom_tools_(std::move(custom_tools)) {}
 
     const std::string& id() const { return id_; }
+    const std::vector<std::string>& output_items() const { return items_; }
+
+    void history(std::string previous_id, bool store) {
+        previous_id_ = std::move(previous_id);
+        store_ = store;
+    }
+
+    void stored(bool value) { store_ = value; }
 
     std::string begin() {
         const std::string r = response_json("in_progress", nullptr, false);
@@ -468,10 +476,16 @@ public:
     // Closes open items and emits response.completed. A length cut-off still ends with
     // response.completed (clients then continue the turn), but the Response carries
     // status "incomplete" and incomplete_details.reason = "max_output_tokens".
-    std::string finish(const proto::UsageCounts& u, bool truncated) {
+    std::string finish_items() {
         std::string out = close_open();
         lead_ws_.clear();
-        out += ev("response.completed", "\"response\":" + response_json(truncated ? "incomplete" : "completed", &u, truncated));
+        return out;
+    }
+
+    std::string finish(const proto::UsageCounts& u, bool truncated, const std::string& timings = "") {
+        std::string out = finish_items();
+        out += ev("response.completed", "\"response\":" +
+                  response_json(truncated ? "incomplete" : "completed", &u, truncated, timings));
         return out;
     }
 
@@ -489,7 +503,8 @@ public:
     }
 
     // Full Response object. `u` may be null (no usage yet). Closes any open item.
-    std::string response_json(const std::string& status, const proto::UsageCounts* u, bool truncated) {
+    std::string response_json(const std::string& status, const proto::UsageCounts* u, bool truncated,
+                              const std::string& timings = "") {
         if (status != "in_progress") close_open();
         std::string output = "[";
         for (size_t i = 0; i < items_.size(); ++i) {
@@ -508,7 +523,11 @@ public:
         }
         return "{\"id\":" + json_escape(id_) + ",\"object\":\"response\",\"created_at\":" + std::to_string(created_at_) +
                ",\"status\":" + json_escape(status) + ",\"model\":" + json_escape(model_) + ",\"output\":" + output +
-               ",\"usage\":" + usage + ",\"error\":null,\"incomplete_details\":" +
+               ",\"usage\":" + usage + ",\"previous_response_id\":" +
+               (previous_id_.empty() ? std::string("null") : json_escape(previous_id_)) +
+               ",\"store\":" + (store_ ? "true" : "false") +
+               (timings.empty() ? "" : ",\"timings\":" + timings) +
+               ",\"error\":null,\"incomplete_details\":" +
                (truncated ? std::string("{\"reason\":\"max_output_tokens\"}") : std::string("null")) + "}";
     }
 
@@ -550,6 +569,8 @@ private:
     }
 
     std::string id_;
+    std::string previous_id_;
+    bool store_ = false;
     std::string model_;
     long long created_at_ = 0;
     std::set<std::string> custom_tools_;

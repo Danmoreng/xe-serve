@@ -778,4 +778,21 @@ bool Qwen4VisionEncoder::encode_image(const uint8_t* bytes, size_t len,
     return true;
 }
 
+Qwen4ImageCache::Embeddings Qwen4VisionEncoder::prompt_embeddings(
+    const Sha256Digest& digest, const uint8_t* bytes, size_t len,
+    int grid_h, int grid_w, int tokens, std::string& err) {
+    if (auto cached = image_cache_.find(digest)) return cached;
+
+    auto embeds = std::make_shared<std::vector<uint16_t>>();
+    int actual_h = 0, actual_w = 0;
+    if (!encode_image(bytes, len, actual_h, actual_w, *embeds, err)) return {};
+    if (actual_h != grid_h || actual_w != grid_w ||
+        embeds->size() != static_cast<size_t>(tokens) * cfg_.out_hidden_size) {
+        err = "Image embedding token span mismatch";
+        return {};
+    }
+    image_cache_.remember(digest, embeds);
+    return embeds;
+}
+
 } // namespace xe2

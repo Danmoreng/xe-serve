@@ -58,6 +58,22 @@ void test_base64_and_data_uri() {
           "data_uri: rejects non-image MIME type");
 }
 
+void test_image_embedding_cache() {
+    auto first = std::make_shared<const std::vector<uint16_t>>(4, 17);
+    auto second = std::make_shared<const std::vector<uint16_t>>(4, 18);
+    auto third = std::make_shared<const std::vector<uint16_t>>(4, 19);
+    xe2::Qwen4ImageCache cache((first->capacity() + second->capacity()) * sizeof(uint16_t));
+    const xe2::Sha256Digest a{1}, b{2}, c{3};
+    cache.remember(a, first);
+    cache.remember(b, second);
+    auto active = cache.find(b);
+    check(cache.find(a) == first && !cache.find(c), "vision cache matches the full image digest");
+    cache.remember(c, third);
+    check(cache.find(a) == first && !cache.find(b) && cache.find(c) == third,
+          "vision cache evicts by bytes and last use");
+    check(active == second && active->at(0) == 18, "vision cache retains embeddings used by active prompts");
+}
+
 void test_smart_resize_and_bicubic() {
     int h = 0, w = 0;
     std::string err;
@@ -290,6 +306,7 @@ int main(int argc, char** argv) {
     }
 
     test_base64_and_data_uri();
+    test_image_embedding_cache();
     test_smart_resize_and_bicubic();
     test_pos_embed_and_2d_rope_math();
     test_mrope_positions();

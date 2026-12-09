@@ -8,6 +8,7 @@
 #include "anthropic_api.hpp"
 #include "proto_common.hpp"
 #include "responses_api.hpp"
+#include "response_history.hpp"
 #include "update_check.hpp"
 #include "version.hpp"
 
@@ -251,15 +252,102 @@ static void test_responses_request_and_sse() {
               out.at("messages").arr[3].at("content").as_str() == "clean",
           "responses: function_call_output mapped to tool role");
 
-    // String input shorthand + stateless rejection of previous_response_id
+    // String input shorthand and continuation through the session store.
     JsonVal str_in = JsonParser::parse(R"({"input":"hello"})");
     JsonVal str_out;
     check(responses::translate_request(str_in, str_out, err, warnings, custom_tools) &&
               str_out.at("messages").arr.size() == 1 && str_out.at("messages").arr[0].at("content").as_str() == "hello",
           "responses: string input shorthand translated");
-    JsonVal prev_in = JsonParser::parse(R"({"previous_response_id":"resp_old","input":"hi"})");
-    check(!responses::translate_request(prev_in, str_out, err, warnings, custom_tools),
-          "responses: stateless server refuses previous_response_id");
+    responses::ResponseHistory history(1024 * 1024, 2);
+    using HistoryError = responses::ResponseHistory::Error;
+    JsonVal first = JsonParser::parse(R"({"store":true,"input":"hello"})");
+    responses::ResponseHistory::Request first_request;
+    check(history.expand(first, first_request) == HistoryError::None,
+          "responses: store first request");
+    history.remember("resp_old", std::move(first_request), {
+        R"({"type":"function_call","call_id":"call_1","name":"capture","arguments":"{}"})"
+    });
+    JsonVal prev_in = JsonParser::parse(
+        R"({"previous_response_id":"resp_old","store":true,"input":[{"type":"function_call_output","call_id":"call_1","output":[{"type":"input_image","image_url":"data:image/jpeg;base64,abc"}]}]})");
+    responses::ResponseHistory::Request next_request;
+    check(history.expand(prev_in, next_request) == HistoryError::None &&
+              responses::translate_request(prev_in, str_out, err, warnings, custom_tools, true) &&
+              str_out.at("messages").arr.size() == 3 &&
+              str_out.at("messages").arr[1].at("tool_calls").arr[0].at("id").str == "call_1" &&
+              str_out.at("messages").arr[2].at("content").arr[0].at("image_url").at("url").str ==
+                  "data:image/jpeg;base64,abc",
+          "responses: assemble stored tool call and new image result");
+    history.remember("resp_new", std::move(next_request), {
+        R"({"type":"message","role":"assistant","content":[{"type":"output_text","text":"a bird"}]})"
+    });
+    JsonVal other_in = JsonParser::parse(R"({"store":true,"input":"separate conversation"})");
+    responses::ResponseHistory::Request other_request;
+    check(history.expand(other_in, other_request) == HistoryError::None,
+          "responses: separate history");
+    history.remember("resp_other", std::move(other_request), {});
+    JsonVal check_eviction = JsonParser::parse(R"({"previous_response_id":"resp_old","input":"hi"})");
+    responses::ResponseHistory::Request evicted;
+    check(history.expand(check_eviction, evicted) == HistoryError::UnknownResponse,
+          "responses: expired identifier is rejected");
+    JsonVal branch = JsonParser::parse(R"({"previous_response_id":"resp_new","input":"still there?"})");
+    responses::ResponseHistory::Request branch_request;
+    check(history.expand(branch, branch_request) == HistoryError::None &&
+              branch.at("input").arr.size() == 5,
+          "responses: live descendants retain evicted ancestors");
+
+    responses::ResponseHistory replay(32 * 1024, 16);
+    JsonVal archived = JsonParser::parse(R"({"store":true,"input":"inspect the frame"})");
+    archived.obj["input"].str.append(6000, 'x');
+    responses::ResponseHistory::Request archived_request;
+    check(replay.expand(archived, archived_request) == HistoryError::None,
+          "responses: expand original history before storing actual assembled output");
+    responses::ResponseAssembler output("resp_actual", "qwen4-35b", 1700000000, {"custom"});
+    output.reasoning("Checking the frame");
+    output.text("I will inspect it.");
+    output.tool_call(proto::ToolCallOut{"call_regular", "capture", "{}"});
+    output.tool_call(proto::ToolCallOut{"call_custom", "custom", R"({"input":"label"})"});
+    output.finish(proto::UsageCounts{}, true);
+    check(replay.remember(output.id(), std::move(archived_request), output.output_items()),
+          "responses: retain actual incomplete output with reasoning, text and two tools");
+    JsonVal result_in = JsonParser::parse(
+        R"({"previous_response_id":"resp_actual","store":true,"input":[{"type":"function_call_output","call_id":"call_regular","output":"frame"},{"type":"custom_tool_call_output","call_id":"call_custom","output":"labelled"}]})");
+    responses::ResponseHistory::Request result_request;
+    const bool round_trip = replay.expand(result_in, result_request) == HistoryError::None &&
+        responses::translate_request(result_in, str_out, err, warnings, custom_tools);
+    check(round_trip && str_out.at("messages").arr.size() == 4 &&
+              str_out.at("messages").arr[1].at("reasoning").str == "Checking the frame" &&
+              str_out.at("messages").arr[1].at("content").str == "I will inspect it." &&
+              str_out.at("messages").arr[1].at("tool_calls").arr.size() == 2 &&
+              str_out.at("messages").arr[3].at("tool_call_id").str == "call_custom",
+          "responses: replay reproduces the assistant turn and both tool calls");
+    check(replay.remember("resp_result", std::move(result_request), {}),
+          "responses: shared segments are charged only once");
+    std::string previous = "resp_result";
+    for (int i = 0; i < 3; ++i) {
+        auto follow_up = JsonParser::parse(R"({"store":true,"input":"continue"})");
+        follow_up.obj["previous_response_id"] = proto::jv_str(previous);
+        responses::ResponseHistory::Request follow_up_request;
+        const auto next = "resp_shared_" + std::to_string(i);
+        check(replay.expand(follow_up, follow_up_request) == HistoryError::None &&
+                  replay.remember(next, std::move(follow_up_request), {}),
+              "responses: keep a short continuation that shares a large ancestor");
+        previous = next;
+    }
+    JsonVal one_off = JsonParser::parse(R"({"previous_response_id":"resp_actual","store":false,"input":"read only"})");
+    one_off.obj["input"].str.append(40000, 'x');
+    responses::ResponseHistory::Request one_off_request;
+    check(replay.expand(one_off, one_off_request) == HistoryError::None &&
+              !replay.remember("resp_read_only", std::move(one_off_request), {}),
+          "responses: read-only continuation can exceed the storage budget");
+
+    responses::ResponseHistory small(2048, 4);
+    JsonVal nested = JsonParser::parse(R"({"store":true,"input":[{"role":"user","content":"start","metadata":[]}]})");
+    auto& metadata = nested.obj.at("input").arr[0].obj.at("metadata").arr;
+    metadata.resize(200);
+    responses::ResponseHistory::Request small_request;
+    check(small.expand(nested, small_request) == HistoryError::None &&
+              !small.remember("resp_large", std::move(small_request), {}),
+          "responses: retention accounts for nested JSON nodes");
 
     // SSE + non-streaming ResponseAssembler + cached_tokens
     responses::ResponseAssembler ra("resp_test1", "qwen4-35b", 1700000000, custom_tools);

@@ -2231,7 +2231,7 @@ static constexpr std::chrono::milliseconds kAbortProbeInterval{250};
 class Qwen4PromptVision {
     xe2::Qwen4VisionEncoder* encoder_ = nullptr;
     const std::vector<RequestImage>* images_ = nullptr;
-    std::vector<std::vector<uint16_t>> embeds_;
+    std::vector<xe2::Qwen4ImageCache::Embeddings> embeds_;
 
 public:
     xe2::Qwen4VisionContext context;
@@ -2286,17 +2286,15 @@ public:
             const auto& key = keys[i];
             if (key.prompt_pos + key.num_tokens <= cached_tokens) continue;
             const auto& image = (*images_)[i];
-            int gh = 0, gw = 0;
             std::string err;
             auto& embeds = embeds_[i];
-            if (!encoder_->encode_image(image.bytes.data(), image.bytes.size(), gh, gw, embeds, err)) {
+            embeds = encoder_->prompt_embeddings(
+                key.digest, image.bytes.data(), image.bytes.size(),
+                key.grid_h, key.grid_w, key.num_tokens, err);
+            if (!embeds) {
                 throw std::runtime_error("Vision encode failed for image " + std::to_string(i) + ": " + err);
             }
-            if (gh != key.grid_h || gw != key.grid_w ||
-                embeds.size() != static_cast<size_t>(key.num_tokens) * encoder_->cfg_.out_hidden_size) {
-                throw std::runtime_error("Image embedding token span mismatch");
-            }
-            context.spans[i].embeds_bf16 = embeds.data();
+            context.spans[i].embeds_bf16 = embeds->data();
         }
     }
 };

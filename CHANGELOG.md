@@ -8,6 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **Stateful Responses API:** send `store: true` to retain a response in memory, then use its `previous_response_id` with new input items. Continuations preserve tool calls and multimodal history, and use the existing inference prefix cache. An evicted or restarted response store returns a typed 404 so clients can replay their saved history.
+- **Qwen4 Vision embedding cache:** reuse embeddings for identical image bytes even when their full token span was outside the KV cache. The encoder retains up to 512 MiB of embeddings per process.
 ## [0.12.0] - 2026-12-09
 
 > **Upgrading from `v0.11.x`?** Start with [`docs/AGENT-UPGRADE-v0.12.0.md`](docs/AGENT-UPGRADE-v0.12.0.md). All **25 AOT kernel modules** (**75 files** across `bmg_g21`, `bmg_g31`, and SPIR-V) compile with **`0 B` register spills**.

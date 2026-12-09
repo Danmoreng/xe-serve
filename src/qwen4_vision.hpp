@@ -3,6 +3,7 @@
 // and Interleaved 3D M-RoPE Position Planner for xe-serve.
 
 #include "l0_runtime.hpp"
+#include "qwen4_image_cache.hpp"
 #include "safetensors.hpp"
 
 #include <algorithm>
@@ -262,6 +263,10 @@ public:
                       std::vector<uint16_t>& out_embeds_bf16,
                       std::string& err);
 
+    Qwen4ImageCache::Embeddings prompt_embeddings(
+        const Sha256Digest& digest, const uint8_t* bytes, size_t len,
+        int grid_h, int grid_w, int tokens, std::string& err);
+
     // Runs 27L ViT + merger directly on pre-built [grid_h*grid_w, 1536] BF16 patches.
     // Optional debug outputs receive post-pos_embed and post-block0 FP32 activations when non-null.
     void encode_patches(const uint16_t* patches_bf16, int grid_h, int grid_w,
@@ -275,6 +280,8 @@ public:
                             std::string& err) const;
 
 private:
+    Qwen4ImageCache image_cache_;
+
     struct BlockWeights {
         void* norm1_w = nullptr;
         void* norm1_b = nullptr;
