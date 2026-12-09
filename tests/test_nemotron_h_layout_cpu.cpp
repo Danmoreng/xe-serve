@@ -11,6 +11,7 @@
 #include "../src/nemotron_h_layout.hpp"
 #include "../src/safetensors.hpp"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -350,6 +351,39 @@ static void test_sym4_dequant() {
           "sym4 nibble positions");
 }
 
+// NVFP4 decoding: every E2M1 and E4M3 code against the arithmetic definition (sign, exponent with bias 1 / 7,
+// subnormals at the minimum exponent), and a hand-packed row through nvfp4_weight.
+static void test_nvfp4_dequant() {
+    static const float kE2M1[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    int bad = 0;
+    for (uint32_t c = 0; c < 16; ++c) {
+        const float want = (c & 8 ? -1.0f : 1.0f) * kE2M1[c & 7], got = nvfp4_e2m1(c);
+        bad += std::memcmp(&want, &got, sizeof want) != 0;
+    }
+    CHECK(bad == 0, "e2m1: %d of 16 codes differ", bad);
+    bad = 0;
+    for (uint32_t c = 0; c < 256; ++c) {
+        if ((c & 0x7F) == 0x7F) continue;  // NaN codes, rejected at load
+        const int e = (int)((c >> 3) & 0xF), m = (int)(c & 7);
+        const float mag = e == 0 ? std::ldexp((float)m / 8.0f, -6) : std::ldexp(1.0f + (float)m / 8.0f, e - 7);
+        const float want = (c & 0x80) ? -mag : mag, got = nvfp4_e4m3(c);
+        bad += std::memcmp(&want, &got, sizeof want) != 0;
+    }
+    CHECK(bad == 0, "e4m3: %d of 254 codes differ", bad);
+    CHECK(nvfp4_e4m3(0x7E) == 448.0f && nvfp4_e4m3(0x01) == 0x1p-9f, "e4m3 max 448, min subnormal 2^-9");
+
+    // One row, K = 32: codes k % 16, block scales 0x38 (1.0) and 0x31 (0.5625 = 2^-1 * 1.125), ws2 = 0.1f.
+    uint8_t w[16], ws[2] = {0x38, 0x31};
+    for (int b = 0; b < 16; ++b) w[b] = (uint8_t)(((2 * b + 1) % 16) << 4 | ((2 * b) % 16));
+    bad = 0;
+    for (int k = 0; k < 32; ++k) {
+        const float want = (kE2M1[(k % 16) & 7] * ((k % 16) & 8 ? -1.0f : 1.0f) * (k < 16 ? 1.0f : 0.5625f)) * 0.1f;
+        const float got = nvfp4_weight(w, ws, 0.1f, 32, 0, k);
+        bad += std::memcmp(&want, &got, sizeof want) != 0;
+    }
+    CHECK(bad == 0, "nvfp4_weight: %d of 32 weights differ", bad);
+}
+
 // Shape-only dry run on a real checkpoint directory.
 static void dry_run(const std::string& dir) {
     std::ifstream in(dir + "/config.json");
@@ -398,6 +432,7 @@ int main(int argc, char** argv) {
     test_synthetic_sym4();
     test_sym4_dequant();
     test_synthetic_nvfp4();
+    test_nvfp4_dequant();
 
     // The published 3.5-Lightning geometry with GPTQ g64 expects 24,255 tensors (3 + 52 + 23 x 14 + 6 x 16 + 23 x 1034).
     {

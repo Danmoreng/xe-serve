@@ -198,6 +198,41 @@ inline float gptq_sym4_g64_weight(const uint32_t* q_pack, const uint16_t* q_scal
     return s * (float)q;
 }
 
+// NVFP4 / FP8 reference decoding (docs/QUANTIZING-MODELS.md 1.6). Codes are decoded the way the GPU kernels in
+// kernels/inkling2_ops.cl do it, by placing the code bits in an FP16 word (E2M1 lands at value * 2^-14, E4M3 at
+// value * 2^-8), and the power-of-two factor is then removed, which is exact. E4M3 NaN codes (0x7F, 0xFF) decode to a
+// finite FP16 value this way; the loader must reject them before decoding.
+inline float nvfp4_half_bits_to_f32(uint16_t h) {
+    const uint32_t sign = (uint32_t)(h & 0x8000u) << 16, exp = (h >> 10) & 0x1Fu, man = h & 0x3FFu;
+    float f;
+    if (exp == 0) {  // zero or subnormal: man * 2^-24, exact in FP32
+        f = (float)man * 0x1p-24f;
+        uint32_t b;
+        std::memcpy(&b, &f, sizeof b);
+        b |= sign;
+        std::memcpy(&f, &b, sizeof f);
+        return f;
+    }
+    const uint32_t b = sign | ((exp + 112u) << 23) | (man << 13);  // exponent 31 cannot occur for E2M1 / E4M3 codes
+    std::memcpy(&f, &b, sizeof f);
+    return f;
+}
+inline float nvfp4_e2m1(uint32_t code) {
+    return nvfp4_half_bits_to_f32((uint16_t)(((code & 7u) << 9) | ((code & 8u) << 12))) * 0x1p14f;
+}
+inline float nvfp4_e4m3(uint32_t code) {
+    return nvfp4_half_bits_to_f32((uint16_t)(((code & 0x7Fu) << 7) | ((code & 0x80u) << 8))) * 0x1p8f;
+}
+
+// W[n, k] of an NVFP4 linear with K inputs: weight U8 [N, K/2] (element 2b in the low nibble of byte b),
+// weight_scale E4M3 [N, K/16], weight_scale_2 one F32. e2m1 * e4m3 is exact; the multiply by ws2 rounds once.
+inline float nvfp4_weight(const uint8_t* weight, const uint8_t* weight_scale, float weight_scale_2, int64_t K, int64_t n,
+                          int64_t k) {
+    const uint8_t byte = weight[n * (K / 2) + k / 2];
+    const float q = nvfp4_e2m1((k & 1) ? (byte >> 4) : (byte & 0xFu));
+    return (q * nvfp4_e4m3(weight_scale[n * (K / 16) + k / 16])) * weight_scale_2;
+}
+
 struct NemotronHLayoutReport {
     size_t expected = 0;
     size_t matched = 0;

@@ -114,7 +114,7 @@ Embeddings, `norm_f`, layer norms, `conv1d`, `A_log`, `D`, `dt_bias` and the Mam
 
 $$\hat{W}[n, k] = \text{e2m1}(\text{nib}_k) \cdot \text{e4m3}(\text{weight\_scale}[n, \lfloor k/16 \rfloor]) \cdot \text{weight\_scale\_2}$$
 
-The first product is exact in FP32 (2 and 4 significant bits); the multiply by `weight_scale_2` rounds once. The GPU kernels (`ink2_nvfp4_*` in `kernels/inkling2_ops.cl`) decode both codes through FP16 bit placement, which scales E2M1 by `2^-14` and E4M3 by `2^-8`, and apply `weight_scale_2 * 2^22` once per output row; the power-of-two factors are exact, so the decoded values are the same. Any E4M3 NaN code in a `weight_scale` or FP8 `weight` is rejected at load.
+The first product is exact in FP32 (2 and 4 significant bits); the multiply by `weight_scale_2` rounds once. Evaluating `e2m1 * (e4m3 * weight_scale_2)` instead (two roundings) differs by at most 1 ulp on a few percent of weights; xe-serve uses the single-rounding order above. `nvfp4_weight` in `src/nemotron_h_layout.hpp` is the CPU reference. The GPU kernels (`ink2_nvfp4_*` in `kernels/inkling2_ops.cl`) decode both codes through FP16 bit placement, which scales E2M1 by `2^-14` and E4M3 by `2^-8`, and apply `weight_scale_2 * 2^22` once per output row; the power-of-two factors are exact, so the decoded values are the same. Any E4M3 NaN code in a `weight_scale` or FP8 `weight` is rejected at load.
 
 **FP8 dequantization:** $\hat{W}[n, k] = \text{e4m3}(\text{weight}[n, k]) \cdot \text{weight\_scale}$. `input_scale` is the static activation scale of the W8A8 recipe; a W8A16 path does not use it.
 
