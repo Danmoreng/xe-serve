@@ -2517,10 +2517,6 @@ public:
     std::mutex mu_;
     std::condition_variable cv_;
     std::deque<std::shared_ptr<Job>> pending_;
-    std::atomic<uint64_t> kv_pool_preemptions_{0};
-    // After a preemption nothing is admitted until the active count drops below this. Without it the victim
-    // is readmitted at once, takes the same pages back and no request ever finishes. Worker thread only.
-    size_t kv_admit_below_ = SIZE_MAX;
     std::atomic<uint64_t> kv_pool_exhausted_{0};
 
     // rows x vocab logits of the current speculative round. Grows only: a fresh vector per round would zero-fill
@@ -2558,7 +2554,6 @@ public:
         if (worker_.joinable()) worker_.join();
     }
 
-    uint64_t kv_pool_preemptions() const { return kv_pool_preemptions_.load(std::memory_order_relaxed); }
     uint64_t kv_pool_exhausted() const { return kv_pool_exhausted_.load(std::memory_order_relaxed); }
 
     GenerateStats submit(const GenerateRequest& req, TokenCallback cb) {
@@ -2658,41 +2653,7 @@ private:
         return false;
     }
 
-    void reset_job_for_requeue(const std::shared_ptr<Job>& j) {
-        j->slot_id = -1;
-        j->prefill_pos = 0;
-        j->cached_tokens = 0;
-        j->prefix_result = PrefixCacheResult::Disabled;
-        j->cache_miss_pos = -1;
-        j->cache_miss_reason.clear();
-        j->cur_pos = 0;
-        j->cur_tok = 0;
-        j->completion_tokens = 0;
-        j->spec_drafted = 0;
-        j->spec_accepted = 0;
-        j->spec_batched_steps = 0;
-        j->dflash = nullptr;
-        j->dflash_policy = xe2::Qwen4AdaptiveK{};
-        j->prefilling = true;
-        j->finished = false;
-        j->mtp_ready = false;
-        j->mtp_primed = false;
-        j->mtp_last_toks.clear();
-        j->mtp_last_pos.clear();
-        j->finish_reason = "stop";
-        j->t_start = {};
-        j->t_dec0 = {};
-        j->prefill_ms = 0.0;
-        j->vision = Qwen4PromptVision();
-        j->sampler = xe2::Sampler(j->req.sampling, j->req.prompt_ids);
-        j->thinking_budget = xe2::ThinkingBudget(j->req.thinking_token_budget, j->req.starts_in_thinking,
-                                                 j->req.thinking_open_id, j->req.thinking_close_id,
-                                                 j->req.thinking_tool_call_id);
-        j->tier2 = xe2::Tier2CheckpointPlan{};
-        j->df_ingest = xe2::Q4DFlashIngestTracker{};
-    }
-
-    size_t choose_kv_pool_preemption_victim(const std::vector<std::shared_ptr<Job>>& active) const {
+    size_t choose_kv_pool_victim(const std::vector<std::shared_ptr<Job>>& active) const {
         const size_t npos = active.size();
         size_t best = npos;
         int best_progress = std::numeric_limits<int>::max();
@@ -2733,50 +2694,24 @@ private:
             return false;
         }
 
-        const size_t victim_idx = choose_kv_pool_preemption_victim(active);
-        const bool sole_active = active.size() == 1;
-        size_t remove_idx = victim_idx;
-        bool requeue = !sole_active && victim_idx < active.size();
-        if (!requeue) {
-            remove_idx = active.size();
-            for (size_t i = 0; i < active.size(); ++i) {
-                if (active[i]->slot_id == offending_slot) {
-                    remove_idx = i;
-                    break;
-                }
-            }
-            if (remove_idx >= active.size()) return false;
+        // Fail exactly one request: the least advanced one that has sent nothing, else the one that needed pages.
+        // Each event removes a request, so the batch always makes progress.
+        size_t remove_idx = choose_kv_pool_victim(active);
+        for (size_t i = 0; remove_idx >= active.size() && i < active.size(); ++i) {
+            if (active[i]->slot_id == offending_slot) remove_idx = i;
         }
+        if (remove_idx >= active.size()) return false;
         auto victim = active[remove_idx];
-        const int victim_slot = victim->slot_id;
         std::fprintf(stderr,
-            "[KV-POOL] exhaustion slot=%d needed=%d free=%d mapped=%d capacity=%d active=%zu mapped_tokens=%d projected_tokens=%d; %s slot=%d progress=%d+%d streamed=%s\n",
+            "[KV-POOL] exhaustion slot=%d needed=%d free=%d mapped=%d capacity=%d active=%zu mapped_tokens=%d projected_tokens=%d; failing slot=%d progress=%d+%d streamed=%s\n",
             offending_slot, needed, free_tokens, mapped_tokens, capacity, active.size(), active_mapped, active_projected,
-            requeue ? "preempting/requeueing" : "failing offending", victim_slot, victim->prefill_pos, victim->completion_tokens,
-            victim->streamed_token ? "yes" : "no");
-
+            victim->slot_id, victim->prefill_pos, victim->completion_tokens, victim->streamed_token ? "yes" : "no");
         try {
-            engine_.drain_deferred();
-            engine_.flush_async_prefix_entry();
-            engine_.reclaim_slot_kv(victim_slot);
+            finish_job(victim, free_slots, ep);
         } catch (...) {
             return false;
         }
-        if (victim_slot >= 0 && victim_slot < (int)slot_live_.size()) slot_live_[(size_t)victim_slot].invalidate();
-        free_slots.push_back(victim_slot);
         active.erase(active.begin() + (ptrdiff_t)remove_idx);
-        if (requeue) {
-            kv_admit_below_ = active.size();
-            kv_pool_preemptions_.fetch_add(1, std::memory_order_relaxed);
-            reset_job_for_requeue(victim);
-            {
-                std::lock_guard<std::mutex> lk(mu_);
-                pending_.push_front(victim);
-            }
-            cv_.notify_one();
-        } else {
-            victim->finish_with_error(ep);
-        }
         return true;
     }
 
@@ -2784,6 +2719,7 @@ private:
         engine_.drain_deferred();
         engine_.flush_async_prefix_entry();
         if (error) {
+            engine_.reclaim_slot_kv(j->slot_id);
             slot_live_[(size_t)j->slot_id].invalidate();
             free_slots.push_back(j->slot_id);
             j->finish_with_error(error);
@@ -3319,8 +3255,7 @@ private:
                         ++it;
                     }
                 }
-                while (!pending_.empty() && !free_slots.empty() && active.size() < kv_admit_below_) {
-                    kv_admit_below_ = SIZE_MAX;
+                while (!pending_.empty() && !free_slots.empty()) {
                     // Priority admission: admit short prompts (<= 4096 tok) ahead of long queued prompts
                     // unless the oldest queued request has waited > 2.0 s (anti-starvation).
                     size_t pick_idx = 0;
@@ -3466,7 +3401,14 @@ private:
                         job->vision.encode_suffix(job->cached_tokens);
                         engine_.set_vision_context(job->vision.context);
                     } catch (...) {
-                        finish_job(job, free_slots, std::current_exception());
+                        const std::exception_ptr ep = std::current_exception();
+                        int slot = -1, needed = 0, free_tok = 0, capacity = 0;
+                        if (unpack_kv_pool_exhausted(ep, slot, needed, free_tok, capacity)) {
+                            kv_pool_exhausted_.fetch_add(1, std::memory_order_relaxed);
+                            std::fprintf(stderr, "[KV-POOL] exhaustion at admission slot=%d needed=%d free=%d capacity=%d\n",
+                                         slot, needed, free_tok, capacity);
+                        }
+                        finish_job(job, free_slots, ep);
                         continue;
                     }
                     if (job->req.on_start) job->req.on_start();
@@ -6186,7 +6128,6 @@ static int run_main(int argc, char** original_argv) {
             if (max_concurrent > 1) {
                 Qwen4BatchScheduler<GroupT> sched(tp_engine, max_concurrent, chunk, mtp_k, eos_ids,
                                                   &prefix_cache, vision_enc.get(), decode_steps_per_prefill);
-                hcfg.kv_pool_preemptions = [&sched] { return sched.kv_pool_preemptions(); };
                 hcfg.kv_pool_exhausted = [&sched] { return sched.kv_pool_exhausted(); };
                 return serve_or_repl(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
                     return sched.submit(req, std::move(cb));
@@ -6671,7 +6612,6 @@ static int run_main(int argc, char** original_argv) {
                                                           &prefix_cache, vision_enc.get(), decode_steps_per_prefill,
                                                           drafter_ptrs, std::min(dflash_k, 7));
                 hcfg.vram_gib = (double)l0.alloc_device_bytes_ / 1073741824.0;
-                hcfg.kv_pool_preemptions = [&sched] { return sched.kv_pool_preemptions(); };
                 hcfg.kv_pool_exhausted = [&sched] { return sched.kv_pool_exhausted(); };
                 return serve_or_repl(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
                     return sched.submit(req, std::move(cb));

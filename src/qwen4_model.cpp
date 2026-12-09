@@ -9263,7 +9263,8 @@ void Qwen4Engine::ensure_slot_kv_capacity(int slot_id, int needed_tokens) {
     }
 
     auto map_or_throw = [&](int rid, size_t b) {
-        if (rid >= 0 && !l0_.vmem_ensure_mapped(rid, b)) {
+        while (rid >= 0 && !l0_.vmem_ensure_mapped(rid, b)) {
+            if (kv_evict_idle_cb_ && kv_evict_idle_cb_()) continue;
             throw Q4KvPoolExhausted(slot_id, req_tok, kv_pool_free_tokens(), kv_pool_capacity_tokens());
         }
     };
@@ -10087,10 +10088,11 @@ void Qwen4TPGroup::init_slot_pool(int max_slots) {
     // Ranks need different bytes per token (rank 0 also holds the MTP KV), so one --kv-pool-mb gives them
     // different capacities and the smallest limits the group. Pages are created on demand: the surplus on
     // the other ranks is never allocated.
+    int pooled_limit = ranks_[0]->kv_pool_capacity_tokens();
+    for (const auto& rk : ranks_) pooled_limit = std::min(pooled_limit, rk->kv_pool_capacity_tokens());
     for (int r = 0; r < tp_size_; ++r) {
         std::fprintf(stderr, "[Qwen4-TP%d] KV pool rank %d holds ~%dK pooled tokens (group limit ~%dK)\n",
-                     tp_size_, r, ranks_[(size_t)r]->kv_pool_capacity_tokens() / 1024,
-                     kv_pool_capacity_tokens() / 1024);
+                     tp_size_, r, ranks_[(size_t)r]->kv_pool_capacity_tokens() / 1024, pooled_limit / 1024);
     }
 }
 

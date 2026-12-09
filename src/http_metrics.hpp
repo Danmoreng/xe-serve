@@ -28,7 +28,6 @@ class HttpMetricsRegistry {
     Totals totals_;
     std::function<uint64_t()> cache_bytes_;
     std::function<Q4CaptureRefusalStats()> cache_refusals_;
-    std::function<uint64_t()> kv_pool_preemptions_;
     std::function<uint64_t()> kv_pool_exhausted_;
 
     static double seconds(double milliseconds) {
@@ -38,10 +37,9 @@ class HttpMetricsRegistry {
 public:
     explicit HttpMetricsRegistry(std::function<uint64_t()> cache_bytes = {},
                                  std::function<Q4CaptureRefusalStats()> cache_refusals = {},
-                                 std::function<uint64_t()> kv_pool_preemptions = {},
                                  std::function<uint64_t()> kv_pool_exhausted = {})
         : cache_bytes_(std::move(cache_bytes)), cache_refusals_(std::move(cache_refusals)),
-          kv_pool_preemptions_(std::move(kv_pool_preemptions)), kv_pool_exhausted_(std::move(kv_pool_exhausted)) {}
+          kv_pool_exhausted_(std::move(kv_pool_exhausted)) {}
 
     class Request {
         std::shared_ptr<HttpMetricsRegistry> metrics_;
@@ -125,8 +123,6 @@ public:
         append("xe_serve_prefix_cache_misses_total", "counter", "Requests with prefix caching enabled and no reusable prefix.", totals.miss);
         append("xe_serve_prefix_cache_saved_tokens_total", "counter", "Prompt tokens reused from the prefix cache.", totals.cached);
         append("xe_serve_prefix_cache_bytes", "gauge", "Bytes currently held in host prefix snapshots.", cache_bytes_ ? cache_bytes_() : 0);
-        append("xe_serve_kv_pool_preemptions_total", "counter", "Unified KV-pool pressure preemptions that requeued a tokenless request.",
-               kv_pool_preemptions_ ? kv_pool_preemptions_() : 0);
         append("xe_serve_kv_pool_exhausted_total", "counter", "Unified KV-pool exhaustion events handled by the batch scheduler.",
                kv_pool_exhausted_ ? kv_pool_exhausted_() : 0);
         if (cache_refusals_) {

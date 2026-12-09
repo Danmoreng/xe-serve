@@ -1695,7 +1695,7 @@ int run_openai_http_server(
 
     StructuredVocabCache structured_vocab_cache;
     auto metrics = std::make_shared<xe2::HttpMetricsRegistry>(cfg.prefix_cache_bytes, cfg.prefix_cache_refusals,
-                                                              cfg.kv_pool_preemptions, cfg.kv_pool_exhausted);
+                                                              cfg.kv_pool_exhausted);
     xe2::GpuRequestGate gpu_gate;
     std::mutex conn_mu;
     int active_conns = 0;

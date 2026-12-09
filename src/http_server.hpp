@@ -103,8 +103,7 @@ struct HttpServerConfig {
     std::function<uint64_t()> prefix_cache_bytes;
     // Capture-refusal telemetry. Null when the backend has no Tier-2 cache to report on.
     std::function<xe2::Q4CaptureRefusalStats()> prefix_cache_refusals;
-    // Unified KV pool scheduler counters. Null when the backend has no unified paged KV pool.
-    std::function<uint64_t()> kv_pool_preemptions;
+    // Unified KV pool scheduler counter. Null when the backend has no unified paged KV pool.
     std::function<uint64_t()> kv_pool_exhausted;
     bool vision = false;
     int vision_vram_mib = 0;

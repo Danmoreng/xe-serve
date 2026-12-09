@@ -9,7 +9,7 @@
 using namespace xe2;
 
 int main() {
-    auto metrics = std::make_shared<HttpMetricsRegistry>([] { return 99; }, std::function<Q4CaptureRefusalStats()>{}, [] { return 7; }, [] { return 3; });
+    auto metrics = std::make_shared<HttpMetricsRegistry>([] { return 99; }, std::function<Q4CaptureRefusalStats()>{}, [] { return 3; });
     {
         HttpMetricsRegistry::Request a(metrics);
         a.start();
@@ -52,7 +52,6 @@ int main() {
                              "xe_serve_spec_drafted_tokens_total 4\n", "xe_serve_spec_accepted_tokens_total 2\n",
                              "xe_serve_prefix_cache_hits_total{tier=\"snapshot\"} 1\n",
                              "xe_serve_prefix_cache_bytes 99\n",
-                             "xe_serve_kv_pool_preemptions_total 7\n",
                              "xe_serve_kv_pool_exhausted_total 3\n"})
         assert(metrics->prometheus().find(line) != std::string::npos);
 
