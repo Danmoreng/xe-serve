@@ -1,6 +1,6 @@
 # ADR-003: Topology-Matched KV Compression (Shared-`u` for `k_eq_v` & `FP8-E4M3 K + 4-bit Rotated V` for GQA)
 
-- **Status:** Accepted — Agreed with Opus 5.5
+- **Status:** Accepted
 - **Date:** 2026-12-03
 - **Scope:** Full-attention KV storage & decode/prefill attention in `xe2-serve` (`Gemma-4-26B-A4B`, `Qwen3.8-27B`, `Nanbeige4.3-33B`).
 

@@ -1641,7 +1641,7 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
         if (!bad.empty()) {
             std::string msg = "Fail-closed: Qwen4 checkpoint geometry exceeds the compiled kernel specializations:";
             for (const auto& b : bad) msg += "\n  - " + b;
-            msg += "\nPort the exact kernels in docs/QWEN38-FLASH-NEXT-PORT-CHECKLIST.md before serving this checkpoint.";
+            msg += "\nPort and recompile the missing 0-spill kernels for this geometry before serving this checkpoint.";
             throw std::runtime_error(msg);
         }
     }

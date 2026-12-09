@@ -1,6 +1,6 @@
 # ADR-002: High-Throughput `M=128` XMX Prefill Pipeline
 
-- **Status:** Accepted — Agreed with Opus 5.5
+- **Status:** Accepted
 - **Date:** 2026-12-03
 - **Scope:** `xe2-serve` prompt prefill (`M_chunk = 128`) on Intel Xe2 (`bmg_g31`).
 

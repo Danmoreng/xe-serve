@@ -1,6 +1,6 @@
 # ADR-004: Modular Multi-Model Engine, OpenAI HTTP/SSE Server, and Native L0 Peer-Store TP2
 
-- **Status:** Accepted — Agreed with Opus 5.5
+- **Status:** Accepted
 - **Date:** 2026-12-03
 - **Scope:** `xe2-serve` architecture beyond Phase-0 Gemma-4 CLI.
 

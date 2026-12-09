@@ -1,6 +1,6 @@
 # ADR-001: Co-Designed Speculative Drafting Architecture for `xe2-serve`
 
-- **Status:** Accepted — Agreed with Opus 5.5
+- **Status:** Accepted
 - **Date:** 2026-12-03
 - **Scope:** Intel Xe2 Battlemage (`bmg_g31`, Arc Pro B60/B70), `HF-INT4-G16` checkpoints, `xe2-serve` native C++20 / Level-Zero Graph Replay runtime.
 - **Labeling Convention:** Every numeric claim is tagged `[measured]` (live B70 receipt), `[arithmetic]` (exact byte/FLOP/model-config formula), `[inferred]` (derived from measured anchors), or `[guess]` (projected target prior to measurement).

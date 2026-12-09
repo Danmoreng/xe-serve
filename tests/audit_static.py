@@ -106,18 +106,69 @@ def check_install_sh():
 
 
 def check_privacy():
-    pat = re.compile(r"samsung980|/data/sata|192\.168\.", re.I)
-    bad = []
-    for sub in ("src/*", "kernels/*.cl", "kernels/*.sh", "tests/*.py", "tools/*.py", "README.md", "install.sh"):
-        for p in glob.glob(f"{ROOT}/{sub}"):
-            if os.path.basename(p) == "audit_static.py":
-                continue
-            if os.path.isfile(p) and pat.search(open(p, errors="ignore").read()):
-                bad.append(os.path.relpath(p, ROOT))
-    if bad:
-        raise AssertionError(f"Private paths/IPs leaked in: {bad}")
-    print("[PASS] Public hygiene & privacy scan (0 leaks)")
+    private_leak = re.compile(
+        r"samsung980|/data/sata"
+        r"|(?<![\d.])(?:192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}"
+        r"|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|100\.\d{1,3}\.\d{1,3}\.\d{1,3})(?![\d.])",
+        re.I,
+    )
+    agent_attribution = re.compile(
+        r"\bopus(?:\s|_|-)?5(?:\.\d+)?\b"
+        r"|\bsonnet(?:\s|_|-)?5(?:\.\d+)?\b"
+        r"|\bswe(?:\s|_|-)?2(?:\.\d+)?\b"
+        r"|\bglm(?:\s|_|-)?5(?:\.\d+)?\b"
+        r"|\bgemini(?:\s|_|-)?4(?:\.\d+)?\b"
+        r"|\bdevin\b"
+        r"|\bt3(?:\s|_|-)?code\b",
+        re.I,
+    )
+    internal_host_phrase = re.compile(r"\blab\s+host\b|\btest\s+host\b", re.I)
+    checks = (
+        ("private path/IP", private_leak),
+        ("coding-agent attribution", agent_attribution),
+        ("internal host wording", internal_host_phrase),
+    )
+    binary_exts = {
+        ".bin", ".spv", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".safetensors", ".gguf",
+        ".woff", ".woff2", ".zip", ".tar", ".gz",
+    }
 
+    r = subprocess.run(["git", "-C", ROOT, "ls-files"], capture_output=True, text=True)
+    if r.returncode == 0:
+        rels = [line for line in r.stdout.splitlines() if line]
+    else:
+        rels = []
+        for dirpath, dirnames, filenames in os.walk(ROOT):
+            dirnames[:] = [d for d in dirnames if d not in {".git", "build"}]
+            for filename in filenames:
+                rels.append(os.path.relpath(os.path.join(dirpath, filename), ROOT))
+
+    bad = []
+    scanned = 0
+    for rel in sorted(set(rels)):
+        if rel == "tests/audit_static.py" or os.path.splitext(rel)[1].lower() in binary_exts:
+            continue
+        path = os.path.join(ROOT, rel)
+        if not os.path.isfile(path):
+            continue
+        try:
+            data = open(path, "rb").read()
+        except OSError:
+            continue
+        if b"\0" in data[:8192]:
+            continue
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        scanned += 1
+        for lineno, line in enumerate(text.splitlines(), 1):
+            for label, rx in checks:
+                if rx.search(line):
+                    bad.append(f"{rel}:{lineno}: {label}: {line.strip()[:140]}")
+    if bad:
+        raise AssertionError("Public hygiene/privacy scan failures:\n  " + "\n  ".join(bad[:40]))
+    print(f"[PASS] Public hygiene & privacy scan (0 leaks across {scanned} tracked text files)")
 
 
 def check_h2d_lifetimes():

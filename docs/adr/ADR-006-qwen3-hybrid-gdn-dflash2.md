@@ -1,6 +1,6 @@
 # ADR-006: Qwen3.5 / Qwen3.8 Hybrid GDN + Full-Attention Engine (XeBit4)
 
-- **Status:** Accepted — Agreed with Opus 5.5 (with R1(a) + N1 applied)
+- **Status:** Accepted (with R1(a) + N1 applied)
 - **Date:** 2026-12-03
 - **Target Models:** `Qwen3.8-27B-XeBit4` (`Qwen3_5ForConditionalGeneration`, `model_type: "qwen3_5"` / `"qwen3_5_text"`), and any dense `Qwen3.5` / `Qwen3.6` / `Qwen3.8` hybrid GDN+FullAttn `XeBit4` checkpoint (e.g., `Qwen3.5-9B-XeBit4`).
 - **Target Hardware:** Intel Arc Pro B50 / B60 (`bmg_g21`), Arc Pro B65 / B70 (`bmg_g31`), plus portable SPIR-V JIT fallback.

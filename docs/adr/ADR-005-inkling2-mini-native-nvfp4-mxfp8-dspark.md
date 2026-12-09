@@ -1,6 +1,6 @@
 # ADR-005: Native Xe2 Engine for Inkling-2-Mini (Unmodified NVFP4/MXFP8 + Looped AttnRes + Built-in DSpark)
 
-- **Status:** Accepted — Agreed with Opus 5.5
+- **Status:** Accepted
 - **Date:** 2026-12-03
 - **Hardware:** 1× Intel Arc Pro B70 (`bmg_g31`, 32 Xe2 cores, 31.9 GiB VRAM, 525 GB/s effective GDDR6, 230 W)
 - **Model:** `thinkingmachines/Inkling-2-Mini` unmodified native checkpoint (`model-00001-of-00001.safetensors` + built-in `mtp.safetensors` DSpark)

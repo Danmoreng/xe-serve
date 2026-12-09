@@ -26,7 +26,7 @@ Profiling `xe-serve v0.1.0` on `1× Arc Pro B70` (`card0`, 230 W) revealed why `
 
 ---
 
-## 2. Key Design Decisions & Questions for Opus 5.5
+## 2. Key Design Decisions
 
 ### D1. `M=8` Verify Precision: `16-bit Digit-Split W4A16 DPAS` vs `W4A8 DPAS`
 - On `card0` (DRAM-cold):
@@ -34,7 +34,7 @@ Profiling `xe-serve v0.1.0` on `1× Arc Pro B70` (`card0`, 230 W) revealed why `
   - `W4A16` 16-bit balanced digit split (`fused_fwht128_actq16` + `hf_dpas_m16_sk4(dump=1)` + `hf_digit_combine_bf16`): `33.68 ms` (`~29.5 ms` with `sk8_wgn1`).
 - **Trade-off:** `W4A16` digit-split costs only **`~3.4 ms` (+10%)** over `W4A8`, while preserving **16-bit activation precision (`[-32639, +32639]`)** so `M=8` verify matches `M=1` `hf_decode_fused_m1` (`W4A16`) to near-exactness (`drafted == serial` lossless invariant!).
 - **Proposal:** Default to **`16-bit W4A16 DPAS`** for `M=2..8` verify so lossless speculative parity (`drafted == serial` greedy exactness AND identical sampling distribution) holds cleanly across all models, and expose an explicit opt-in `--verify-w4a8` (or benchmark both on `Qwen3.8` greedy parity first to measure exact `M=8` vs `M=1` match rate!).
-- **Question for Opus:** Should `hf_dpas_m8_sk8_wgn1` and `hf_dpas_m16_sk8_wgn1` (`WG_N=1, K_SPLIT=8`, 128 threads/WG, `slm_acc[8][1][SG_M][16]`) be added to `hf_int4_kernels.cl` for `N <= 6144`? Verify SLM size (`8*1*16*16*4 = 8 KiB` for `m16`, `4 KiB` for `m8`) and register pressure (0-spill gate on `bmg_g21` + `bmg_g31`).
+- **Open design question:** Should `hf_dpas_m8_sk8_wgn1` and `hf_dpas_m16_sk8_wgn1` (`WG_N=1, K_SPLIT=8`, 128 threads/WG, `slm_acc[8][1][SG_M][16]`) be added to `hf_int4_kernels.cl` for `N <= 6144`? Verify SLM size (`8*1*16*16*4 = 8 KiB` for `m16`, `4 KiB` for `m8`) and register pressure (0-spill gate on `bmg_g21` + `bmg_g31`).
 
 ### D2. Fusing `in_proj_qkvz` + `in_proj_ab` in `Qwen3HybridEngine`
 - In `Qwen3.8-27B` GDN layers (`48` layers):
@@ -101,7 +101,7 @@ Exact match to vLLM `DFlash2Qwen3ForCausalLM` + `DFlash2Speculator`:
        - Compute filtered target distribution `p_i` (applying `temperature`, `top_k`, `top_p`, `rep_penalty` identically to serial!).
        - Realized draft distribution `q_i` has support on the 16 candidates (`q_i(t) = softmax(score_i / T)[c]` for `t = cand[i, c]`, `0` elsewhere).
        - Accept `d_i` with probability `min(1, p_i(d_i) / q_i(d_i))`; on first rejection sample bonus token from `norm(max(0, p_i - q_i))`; if all 7 accepted sample bonus token from `p_7`!
-       - **Question for Opus:** Verify this exact rejection sampling contract + confirm whether `dflash2` `score[c]` uses raw `temperature` or whether `top_k/top_p` should also be applied to `q_i` (both are lossless to `p_i`, which gives higher acceptance?).
+       - **Open design question:** Verify this exact rejection sampling contract + confirm whether `dflash2` `score[c]` uses raw `temperature` or whether `top_k/top_p` should also be applied to `q_i` (both are lossless to `p_i`, which gives higher acceptance?).
    - **GDN State Rollback (`R1(a)` from ADR-006):** Already implemented & verified (`commit_gdn_state(pos0, n_commit)` replays `raw_qkv_save` + `ab_save` for `n_commit = n_accept + 1`).
 
 ### D5. Native `XeBit3` (`3.255 bpw`) & `XeBit3.6m` (`3.595 bpw`) Kernels (`kernels/xebit3_kernels.cl`)
@@ -129,14 +129,14 @@ Exact bit layout verified against `vllm-hf-int4-g16-xpu v0.7.0` (`format.py`):
 
 ---
 
-## 3. Opus 5.5 Review Amendments (Locked Before Implementation)
+## 3. Review Amendments (Locked Before Implementation)
 
-All 5 blockers from Opus 5.5 review (`AGREE_WITH_CHANGES`) are incorporated and locked:
+All 5 review blockers (`AGREE_WITH_CHANGES`) are incorporated and locked:
 
 1. **B1 — DFlash-2 Tap Layer Indexing (Fixed):** `target_layer_ids = [5, 19, 33, 47, 61]` are **0-based** post-layer residual IDs (vLLM adds `+1` before checking `layer_idx + 1 in aux`). In `Qwen3HybridEngine`, capture via fused `qwen3_add_rmsnorm_1pw_tap_bf16` at the start of layers **`6, 20, 34, 48, 62`** (generalized for any `0 <= id < num_layers`, with `id == num_layers - 1` captured after final `add_rmsnorm`). Zero extra kernel launches.
 2. **B2 — `in_proj_qkvz + in_proj_ab` Stride & Rollback (Fixed):** Add explicit `z_stride` to `qwen3_gdn_norm_gate_bf16`, explicit `(ab_ptr, ab_stride)` to `qwen3_gdn_step_f32` (forward passes `(d_qkvz_ + c_qkv + hv_d, fused_stride)`, commit passes `(ab_save, 2*Hv)`), and copy the `2*Hv` `ab` columns into `ab_save` inside `qwen3_gdn_conv_silu_bf16` when `save_raw != 0 && ab_fused != 0`. Fallback to separate launches (never fail-closed) if `qkvz` and `ab` have mismatched bit-widths in `xebit_mixed/1`.
 3. **B3 — Verify Precision & `128-GRF` `dump=2` Measurement (Fixed & Verified on `card0`):**
-   - Live DRAM-cold measurement on `card0` confirmed Opus 5.5's #6 & #8 prediction: loading `hf_dpas_m16_sk4` from `mod_dec_` (**128-GRF**) with **`dump_i32 == 2`** (fused digit-combine inside kernel!) cuts 64L `Qwen3.8-27B` `M=8` dense linears from **`49.05 ms` -> `27.63 ms` (`-21.42 ms`, `W4A16`!)** vs `26.12 ms` (`W4A8_128g`).
+   - Live DRAM-cold measurement on `card0` confirmed the #6 & #8 prediction: loading `hf_dpas_m16_sk4` from `mod_dec_` (**128-GRF**) with **`dump_i32 == 2`** (fused digit-combine inside kernel!) cuts 64L `Qwen3.8-27B` `M=8` dense linears from **`49.05 ms` -> `27.63 ms` (`-21.42 ms`, `W4A16`!)** vs `26.12 ms` (`W4A8_128g`).
    - Exact greedy parity (`ndiff=0`) is checked against same-kernel-family serial (`W4A16` DPAS M=1) AND SIMT-vs-DPAS drift is reported separately. INT32 digit-split guard tightened to `K * 16384LL <= INT32_MAX` (`K <= 131071`).
 4. **B4 — Row-Invariant Attention Split Count (Fixed):** Derive each row `m`'s `row_splits` from `positions[m]` inside `attn_gqa_bf16_d128/d256` and `attn_decode_stage2` so verify rows near split-bucket boundaries (`128, 2048, 8192, 32768, 65536`) match serial identically. Verify graphs are recorded per `(M, split_bucket)`.
 5. **B5 — Draft-Only `C-INT4` 32K `lm_head` & Honest Projections (Fixed):** Use the existing bit-verified `c_int4_lmhead` (`89 MB`, `-4.2 ms/step`) as isolated Option B (`--dflash2-c-lmhead`) instead of an INT8 full-vocab head. All projected rates are labeled inferred until measured live under model-card sampling (`T=1.0, top_p=0.95, top_k=20`) with exact Leviathan/Chen rejection sampling (`q = softmax(raw_scores / T)` over 16 realized candidates).
