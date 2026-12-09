@@ -3239,7 +3239,16 @@ void Qwen4Engine::stage_commit_positions(const int* tok_ids, int pos0, int n_com
     }
 }
 
-void Qwen4Engine::launch_bf16_linear(void* x, void* w, void* out, int M, int N, int K) {
+void Qwen4Engine::launch_bf16_linear(void* x, void* w, void* out, int M, int N, int K, bool exact_m1) {
+    if (exact_m1 && M > kQ4ExactVerifyRows) {
+        // A row equals M = 1 on the <= 16-row paths below; wider batches run as <= 16-row slices.
+        for (int g = 0; g < q4_exact_row_slices(M); ++g) {
+            const Q4RowSlice sl = q4_exact_row_slice(M, g);
+            launch_bf16_linear(static_cast<uint16_t*>(x) + (size_t)sl.begin * K, w,
+                               static_cast<uint16_t*>(out) + (size_t)sl.begin * N, sl.rows, N, K, true);
+        }
+        return;
+    }
     static const bool disable_bf16_fast = env_flag_on("XE_NO_BF16_FAST");
     if (!disable_bf16_fast && M >= 1 && M <= minv_m_max_ && (K & 127) == 0) {
         if (N <= 128 && K >= 2048) {
@@ -3295,6 +3304,14 @@ void Qwen4Engine::launch_bf16_linear(void* x, void* w, void* out, int M, int N, 
 // of 8 subgroups per output row, any N, K % 128 == 0. Its per-row K order is the same for every M, so verify rows still
 // equal serial rows; it is not gemv_m's order, so PLE output bits differ from XE_PLE_FAST_GEMV=0.
 void Qwen4Engine::launch_ple_linear(void* x, void* w, void* out, int M, int N, int K, bool exact_m1) {
+    if (exact_m1 && M > kMaxSingleVerifyM) {
+        for (int g = 0; g < q4_exact_row_slices(M); ++g) {
+            const Q4RowSlice sl = q4_exact_row_slice(M, g);
+            launch_ple_linear(static_cast<uint16_t*>(x) + (size_t)sl.begin * K, w,
+                              static_cast<uint16_t*>(out) + (size_t)sl.begin * N, sl.rows, N, K, true);
+        }
+        return;
+    }
     if (ple_fast_gemv_ && M >= 1 && M <= 8 && (K & 127) == 0) {
         l0_.launch(k_bf16_gemv_s8_[M], (uint32_t)N, 1, 1, 128, 1, 1, x, w, out, N, K);
         return;
@@ -3308,7 +3325,7 @@ void Qwen4Engine::launch_ple_linear(void* x, void* w, void* out, int M, int N, i
         }
         return;
     }
-    launch_bf16_linear(x, w, out, M, N, K);
+    launch_bf16_linear(x, w, out, M, N, K, exact_m1);
 }
 
 void Qwen4Engine::launch_ple_conv(void* gv, void* gvn, void* w, void* ring, void* hc, void* pos,
@@ -3332,8 +3349,17 @@ void Qwen4Engine::launch_linear(const Q4Linear& lin, void* x, void* out, int M, 
         launch_i8_tier_linear(lin, x, out, M, x_prerot);
         return;
     }
+    if (exact_m1 && M > kMaxSingleVerifyM) {
+        for (int g = 0; g < q4_exact_row_slices(M); ++g) {
+            const Q4RowSlice sl = q4_exact_row_slice(M, g);
+            void* pr = x_prerot ? static_cast<void*>(static_cast<uint16_t*>(x_prerot) + (size_t)sl.begin * lin.K) : nullptr;
+            launch_linear(lin, static_cast<uint16_t*>(x) + (size_t)sl.begin * lin.K,
+                          static_cast<uint16_t*>(out) + (size_t)sl.begin * lin.N, sl.rows, pr, true);
+        }
+        return;
+    }
     if (lin.bits == 16) {
-        launch_bf16_linear(x, lin.bf16_w, out, M, lin.N, lin.K);
+        launch_bf16_linear(x, lin.bf16_w, out, M, lin.N, lin.K, exact_m1);
         return;
     }
     if (lin.bits == 8) {
@@ -3577,6 +3603,24 @@ void Qwen4Engine::launch_i8_tier_linear(const Q4Linear& lin, void* x, void* out,
 void* Qwen4Engine::launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_blk, void* prev_inj,
                              bool has_prev, void* mixed_out, void* inj_out, int M, bool ar_in,
                              void* rot_out, void* rot_signs, bool exact_m1) {
+    if (exact_m1 && M > kMaxSingleVerifyM) {
+        // Wider than one exact pass: <= 16-row slices, each on the exact path of its width.
+        if (ar_in) throw std::runtime_error("Fail-closed: fused TP all-reduce HC cannot be sliced (M=" + std::to_string(M) + ")");
+        const int H = cfg_.hidden_size;
+        bool all_rot = (rot_out != nullptr && rot_signs != nullptr);
+        for (int g = 0; g < q4_exact_row_slices(M); ++g) {
+            const Q4RowSlice sl = q4_exact_row_slice(M, g);
+            const size_t r0 = (size_t)sl.begin;
+            void* hs = static_cast<uint16_t*>(hc_state) + r0 * (4 * H);
+            void* pb = prev_blk ? static_cast<void*>(static_cast<uint16_t*>(prev_blk) + r0 * H) : nullptr;
+            void* pi = prev_inj ? static_cast<void*>(static_cast<float*>(prev_inj) + r0 * 4) : nullptr;
+            void* mo = static_cast<uint16_t*>(mixed_out) + r0 * H;
+            void* io = inj_out ? static_cast<void*>(static_cast<float*>(inj_out) + r0 * 4) : nullptr;
+            void* ro = rot_out ? static_cast<void*>(static_cast<uint16_t*>(rot_out) + r0 * H) : nullptr;
+            if (!launch_hc(hc, hs, pb, pi, has_prev, mo, io, sl.rows, false, ro, rot_signs, true)) all_rot = false;
+        }
+        return all_rot ? rot_out : nullptr;
+    }
     const bool m16_sp = exact_m1 && M > 8 && M <= kMaxSingleVerifyM && hc_m16_single_pass_ok(hc);
     if (exact_m1 && M > 8 && M <= kMaxSingleVerifyM && !ar_in && !m16_sp) {
         // Fallback when M=9..16 single-pass HC is disabled (XE_NO_M16_SINGLE_PASS=1) or ineligible:
@@ -4385,6 +4429,17 @@ void Qwen4Engine::launch_moe_bucket(int P, int tile_sz, bool inv_perm) {
 void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M, bool x_rot_ready, bool exact_m1) {
     if (cfg_.num_experts == 0) {
         launch_dense_mlp(lw, x, out, M, exact_m1);
+        return;
+    }
+    if (exact_m1 && M > kMaxSingleVerifyM) {
+        // Wider than one exact pass: <= 16-row slices, each on the exact path of its width. A rotation the HC
+        // fused for all M rows is not reused: every slice rotates its own rows (same FWHT, same bits).
+        const int H = cfg_.hidden_size;
+        for (int g = 0; g < q4_exact_row_slices(M); ++g) {
+            const Q4RowSlice sl = q4_exact_row_slice(M, g);
+            launch_moe(lw, static_cast<uint16_t*>(x) + (size_t)sl.begin * H,
+                       static_cast<uint16_t*>(out) + (size_t)sl.begin * H, sl.rows, /*x_rot_ready=*/false, true);
+        }
         return;
     }
     const bool m16_sp = exact_m1 && M > 8 && M <= kMaxSingleVerifyM && moe_m16_single_pass_ok(lw);
@@ -9687,9 +9742,10 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
 
     const int commit = verify ? 0 : 1;
     const int save = verify ? 1 : 0;
-    // Same rule as the single-slot verify body: 9..16 verify rows run the kernels that reduce in M=1 order.
-    // Rows are independent, so slots sharing the batch do not change a row's result.
-    const bool exact_m1 = q4_verify_exact_m1(verify, M);
+    // Every row must equal serial greedy (M = 1), verify or not: rows past 8 run the kernels that reduce in M = 1
+    // order (9..16 rows in one pass, wider plain steps in <= 16-row slices). Rows are independent, so slots sharing
+    // the batch do not change a row's result.
+    const bool exact_m1 = verify ? q4_verify_exact_m1(true, M) : q4_plain_exact_m1(M);
     const auto span_size = [&](int row) {
         int n = 1;
         while (row + n < M && slot_ids[row + n] == slot_ids[row]) ++n;
@@ -9765,7 +9821,7 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
             // Batched in_proj across ALL M slots!
             launch_linear(lw.in_proj_qkvz, d_mixed_, d_qkvz_, M, xr_a, exact_m1);
             launch_lora_gdn_in(lw, d_mixed_, M);
-            launch_bf16_linear(d_mixed_, lw.in_proj_ab_w, d_ab_, M, ab_stride, H);
+            launch_bf16_linear(d_mixed_, lw.in_proj_ab_w, d_ab_, M, ab_stride, H, exact_m1);
             if (ms_rows) {
                 // One fused conv1d + GDN recurrence launch for all M slots, each on its own ring and S state.
                 l0_.launch(k_ms_gdn_core_, (uint32_t)Hv, 1u, (uint32_t)M, 512, 1, 1,
@@ -9815,7 +9871,7 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
             // Batched QKV+Gate & Indexer QK projection across ALL M slots!
             launch_linear(lw.qkv_gate_proj, d_mixed_, d_qkv_gate_, M, xr_a, exact_m1);
             launch_lora_qkv(lw, d_mixed_, M);
-            launch_bf16_linear(d_mixed_, lw.idx_qk_w, d_idx_qk_, M, cfg_.idx_qk_dim(), H);
+            launch_bf16_linear(d_mixed_, lw.idx_qk_w, d_idx_qk_, M, cfg_.idx_qk_dim(), H, exact_m1);
 
             // All slots dense or all sparse share one launch per kernel; mixed buckets keep the per-span loop.
             // The sparse score writes one row per slot into d_idx_scores_, which holds min(max_batch_, 128) rows.

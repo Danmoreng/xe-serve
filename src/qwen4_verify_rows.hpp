@@ -4,17 +4,42 @@
 // Greedy speculation must match serial greedy bit for bit, so every verify row has to be computed by kernels
 // whose reduction order does not depend on the batch width. Rows 1..8 use the M-invariant small-M kernels.
 // Rows 9..16 use the single-pass "exact M=1" kernels (or two <=8-row slices) selected by `exact_m1`.
-// Above 16 rows no exact kernel family exists, so a speculative batch must never grow past it.
+// Above 16 rows no single exact kernel pass exists, so a speculative batch must never grow past it. Plain
+// multi-slot decode (one row per slot, up to 32) obeys the same rule and runs wider steps as <= 16-row slices.
 //
-// The rule is shared by the single-slot verify body, the multi-slot verify body (several slots in one batch)
+// The rule is shared by the single-slot verify body, the multi-slot step body (verify and plain decode)
 // and the DFlash scheduler that sizes each slot's draft.
 namespace xe2 {
 
 inline constexpr int kQ4ExactVerifyRows = 16;
 
+// Rows [begin, begin + rows) of a batch that one exact kernel launch covers.
+struct Q4RowSlice {
+    int begin = 0;
+    int rows = 0;
+};
+
 // True when a verify batch of `rows` rows must run the exact-M=1 kernel variants.
 constexpr bool q4_verify_exact_m1(bool verify, int rows) {
     return verify && rows > 8 && rows <= kQ4ExactVerifyRows;
+}
+
+// Plain (non-speculative) multi-slot decode: greedy rows must also equal serial greedy, so a step of 9..32 rows
+// takes the same exact path. Rows 1..8 already run the M-invariant small-M kernels.
+constexpr bool q4_plain_exact_m1(int rows) {
+    return rows > 8;
+}
+
+// A batch wider than 16 rows is cut into ceil(rows / 16) near-equal slices of at most 16 rows; each slice runs the
+// exact kernels of its own width (1..8 or 9..16 rows). Slice g of `rows` rows (0 <= g < q4_exact_row_slices(rows)).
+constexpr int q4_exact_row_slices(int rows) {
+    return rows <= 0 ? 0 : (rows + kQ4ExactVerifyRows - 1) / kQ4ExactVerifyRows;
+}
+constexpr Q4RowSlice q4_exact_row_slice(int rows, int g) {
+    const int n = q4_exact_row_slices(rows);
+    if (n == 0 || g < 0 || g >= n) return {};
+    const int base = rows / n, extra = rows % n;
+    return {g * base + (g < extra ? g : extra), base + (g < extra ? 1 : 0)};
 }
 
 // Draft tokens each of `drafting_slots` slots may propose so that the whole batch (`slots` committed rows plus

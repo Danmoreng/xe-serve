@@ -28,6 +28,33 @@ int main() {
     }
     check("exact_m1 is set for verify batches of 9..16 rows only", exact_range);
 
+    // Plain batched decode (no speculation) at --max-concurrent 9..32: a 9-row step ran the non-exact M > 8
+    // PLE, Hyper-Connection and MoE kernels and every copy of one prompt differed from serial greedy (ndiff 9/9).
+    bool plain_range = true;
+    for (int rows = 1; rows <= 32; ++rows) plain_range &= (q4_plain_exact_m1(rows) == (rows > 8));
+    check("plain decode takes the exact path for every step wider than 8 rows", plain_range);
+
+    check("16 rows are one slice", q4_exact_row_slices(16) == 1 && q4_exact_row_slice(16, 0).rows == 16);
+    check("17 rows split 9 + 8", q4_exact_row_slice(17, 0).begin == 0 && q4_exact_row_slice(17, 0).rows == 9 &&
+                                     q4_exact_row_slice(17, 1).begin == 9 && q4_exact_row_slice(17, 1).rows == 8);
+    check("32 rows split 16 + 16", q4_exact_row_slices(32) == 2 && q4_exact_row_slice(32, 1).begin == 16 &&
+                                       q4_exact_row_slice(32, 1).rows == 16);
+    check("an out-of-range slice is empty", q4_exact_row_slice(17, 2).rows == 0 && q4_exact_row_slice(0, 0).rows == 0);
+    bool tiles = true;
+    for (int rows = 1; rows <= 64; ++rows) {
+        int next = 0;
+        const int n = q4_exact_row_slices(rows);
+        tiles &= n == (rows + 15) / 16;
+        for (int g = 0; g < n; ++g) {
+            const Q4RowSlice sl = q4_exact_row_slice(rows, g);
+            tiles &= sl.begin == next && sl.rows >= 1 && sl.rows <= kQ4ExactVerifyRows;
+            tiles &= sl.rows * n >= rows - n && sl.rows * n <= rows + n;  // near-equal widths
+            next += sl.rows;
+        }
+        tiles &= next == rows;
+    }
+    check("slices of 1..64 rows tile the batch in order, each 1..16 rows wide", tiles);
+
     check("2 slots x K=7 (16 rows) fit: cap 7", q4_spec_draft_cap(16, 2, 2) == 7);
     check("3 slots: cap 4 (15 rows)", q4_spec_draft_cap(16, 3, 3) == 4);
     check("4 slots: cap 3 (16 rows)", q4_spec_draft_cap(16, 4, 4) == 3);
