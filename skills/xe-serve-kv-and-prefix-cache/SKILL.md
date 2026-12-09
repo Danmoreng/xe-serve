@@ -90,7 +90,7 @@ Current fail-closed constraints include:
 - ManifoldKV stores packed 2/3/4/5-bit rows plus one FP32 scale and keeps four exact BF16 attention sink tokens per K/V head;
 - some batched multi-slot and graph paths exclude INT4/ManifoldKV until their kernels are wired; follow the runtime fail-closed checks rather than forcing replay.
 
-The kernels live in `kernels/qwen4_kv_int4.cl` and `kernels/qwen4_kv_manifold.cl`. Any kernel edit must pass the zero-spill gate and bit-exact differential tests; compression is approximate only where the format is explicitly approximate. Snapshot and restore must cover data rows, scale rows, and sink rows together.
+The kernels live in `kernels/qwen4_kv_int4.cl` and `kernels/qwen4_kv_manifold.cl`. Any kernel edit must pass the zero-spill gate and bit-exact differential tests; compression is approximate only where the format is explicitly approximate. For a lossy format, bit equality with the old kernel is not the gate: use KL / `rel_l2` versus BF16 plus `ndiff = 0` versus a CPU/FP32 reference of the same format (`xe-serve-contracts`, contract 3). Snapshot and restore must cover data rows, scale rows, and sink rows together.
 
 ## CPU-first tests
 

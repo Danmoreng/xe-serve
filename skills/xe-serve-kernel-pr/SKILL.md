@@ -11,7 +11,7 @@ Use this sequence for any OpenCL kernel, kernel launch geometry, command-list re
 
 1. Capture a production-like baseline with the exact model, quantization tier, context depth, concurrency, speculative mode, and sampling mode you intend to improve.
 2. Use `XE_SERVE_TS_PROFILE=1` for per-kernel GPU time and `XE_SERVE_HOST_PROFILE=1` for host phases. Read `docs/optimization_playbook.md` first: timestamp profiling disables graph replay/deferral, so it explains kernel placement but does not reproduce production wall time.
-3. Compute bytes and arithmetic floor for the candidate kernel. If the kernel is only a tiny share of end-to-end step time, or already near its memory/XMX floor, stop and document the arithmetic.
+3. Compute bytes and arithmetic floor for the candidate kernel. For Qwen4, `python3 skills/xe-serve-kernel-pr/scripts/qwen4_flops_bytes.py <checkpoint>/config.json --mode prefill|decode ...` lists every weight matmul with FLOPs and bytes from the checkpoint config and turns a measured time into achieved TOPS and GB/s against peaks you pass and cite (`--only dense` keeps the INT8 peak matched to the INT8 projections; dense W8A8 8K prefill is 23.02 TFLOP). It counts weight matmuls only, so attention, GDN recurrence and KV traffic still need their own arithmetic. Its tests: `python3 tests/test_qwen4_flops_bytes.py`. If the kernel is only a tiny share of end-to-end step time, or already near its memory/XMX floor, stop and document the arithmetic.
 4. State the expected end-to-end ceiling before editing: `step_ms_without_kernel / step_ms_total`, not isolated kernel speedup.
 
 ## 2. Inspect launch geometry and exactness constraints
@@ -50,6 +50,23 @@ Required outcomes:
 
 If the new kernel spills, fix the kernel. Widening the filter, removing the kernel from the gate, or moving the spill to another module is not a fix.
 
+### Kernel packs for GPU runs
+
+The binary loads one `.spv` and two `.bin` files per module (`bmg_g21`, `bmg_g31`) from a kernels directory. A binary and its pack must come from the same source tree.
+
+- **Stale or foreign pack:** a missing or mismatched kernel fails at launch with `zeKernelCreate failed for <kernel>` (`src/l0_runtime.cpp`). Old tags need the pack of their own tag.
+- **Pick the pack explicitly:** `--kernels <dir>` (`src/main.cpp`, `resolve_kernel_dir`; a missing directory is an error). Without the flag the binary uses `./kernels`, then `kernels/` beside the executable or one level above it. A source checkout's `kernels/` holds `.cl` files and no binaries until `install.sh` or `build_all.sh` fills it.
+- **Which pack is the release pack:** `install.sh` pins `KERNEL_PACK_VERSION` and `KERNELS_SHA256` (the SHA-256 of the `xe-serve-kernels-<version>.tar.gz` release asset). Compare against that, not against a directory listing.
+- **Changed one `.cl` file:** never rebuild into a shared pack. Copy the official pack into a scratch directory, copy `kernels/*.cl` and `kernels/build_all.sh` next to the binaries, make the copy writable (a pack unpacked from a read-only source fails with `PermissionError`), then rebuild only that module (`build_all.sh` writes beside itself):
+
+  ```bash
+  cp <official-pack>/* "$SCRATCH"/ && cp kernels/*.cl kernels/build_all.sh "$SCRATCH"/
+  chmod u+w "$SCRATCH"/* && (cd "$SCRATCH" && ONLY_STEMS=qwen4_kv_manifold,qwen4_kv_manifold_decode128 ./build_all.sh)
+  ```
+
+  `ONLY_STEMS` takes comma-separated module stems from `TARGETS` in `build_all.sh` and rejects unknown names. The 0-spill and kernel-count gates still run for the stems built. Measured (2026-12-09): the two ManifoldKV stems rebuilt in 21 s and the unchanged source reproduced the official `.bin` byte for byte. Run with `--kernels "$SCRATCH"`.
+- **`--vram-cap <GiB>` is a fit check:** it limits the VRAM the engine may use on the card you run on. Compute units, bandwidth and clocks stay those of that card. Label such a run `[measured capped-B70]` (the label in `docs/HARDWARE-SETUP-GUIDE.md`) and never present it as native `bmg_g21` silicon.
+
 ## 5. Prove correctness before benchmarking speed
 
 Build a differential harness that compares old vs new or exact reference vs new:
@@ -58,7 +75,7 @@ Build a differential harness that compares old vs new or exact reference vs new:
 - normal, small, large, and adversarial distributions;
 - NaN/Inf/signed-zero/subnormal cases where representable inputs can reach the kernel;
 - edge shapes: tails, non-aligned sizes, minimum/maximum `M`, depth boundaries (`128`, `2051`, `8K`, `32K`, `64K` when relevant), odd expert/head counts supported by the contract, and empty/single-row cases;
-- bit equality when the path feeds greedy/speculative decode; use a predeclared tolerance only for an explicitly approximate arm;
+- bit equality when the path feeds greedy/speculative decode; use a predeclared tolerance only for an explicitly approximate arm. For a lossy format (ManifoldKV, INT4 KV) the gate is KL / `rel_l2` versus BF16 plus `ndiff = 0` versus a CPU/FP32 reference of the same format, not equality with the previous kernel (`xe-serve-contracts`, contract 3);
 - batch invariance: row `r` alone must equal row `r` in every legal batch size.
 
 Run relevant CPU unit tests first, then OpenCL-level tests when available. `tests/test_qwen3_verify_kernels_ocl.py` is the model for comparing shipped kernel source bit-for-bit across serial and batched paths.
@@ -78,6 +95,26 @@ For greedy/speculative paths, compare token IDs directly:
 ```bash
 python3 tests/release_smoke_matrix.py --model <model-dir> [--dflash <drafter-dir>] [--tp2]
 ```
+
+### Find which checkpoints this machine has
+
+Model locations are machine-local. Never write them into a skill, a PR or a CHANGELOG entry; discover them. "Not measured because the model is not on disk" is a claim you must check first.
+
+```bash
+# MODEL_ROOT: where this machine keeps models (ask the operator or read the host notes; do not guess).
+for d in "$MODEL_ROOT"/*/ "${HF_HOME:-$HOME/.cache/huggingface}"/hub/models--*/snapshots/*/; do
+  [ -f "$d/config.json" ] || { echo "no config.json: $d"; continue; }
+  printf '%s\t' "$d"
+  xe-serve inspect "$d" --json 2>/dev/null |
+    python3 -c 'import json,sys; j=json.load(sys.stdin); print(j["model_type"], j["quant_method"], j["tier"], j["effective_bpw"])' ||
+    echo "inspect failed"
+done
+```
+
+- `xe-serve inspect <dir> --json` reads headers only: no GPU, no lock, no weights loaded. It needs `config.json`.
+- A directory without `config.json` is a GGUF file, an `xe-serve` container, or an unknown layout. List its files, and use `tools/xe_census.py <dir|file.gguf>` for GGUF and safetensors.
+- `inspect` success is not "the engine serves it". A bf16 or `exl3` directory inspects fine (and `exl3` shows `effective_bpw` 16, which is wrong for that format). Check `xe-serve --help` ("Supported models") and then do one real load of the exact flags you will measure with; the loader fails closed on an unsupported format.
+- Record `model_type`, `quant_method`, `tier` and `effective_bpw` in the result next to the number, not the path.
 
 Required evidence depends on blast radius:
 

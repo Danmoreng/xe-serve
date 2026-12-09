@@ -45,6 +45,13 @@ For kernel changes, prove equality against the exact pre-change kernel or a fixe
 - exact output bytes or token IDs, not only loose floating-point tolerances, unless the change is explicitly declared approximate;
 - unchanged kernel signature, attributes, subgroup size, and reduction order unless the PR intentionally changes the ABI and updates every caller.
 
+**Declared-lossy formats (ManifoldKV, INT4/INT8 KV, W4).** Bit equality against the old kernel is the wrong gate here: a new kernel can match the old one and both can be wrong, or a correct kernel can differ from an old buggy one. Use two gates instead:
+
+1. **Accuracy of the format:** KL divergence and `rel_l2` against the BF16 path on several prompts, with a budget declared before the run.
+2. **Correctness of the kernel for that format:** `ndiff = 0` against a CPU/FP32 reference of the same format (same codebooks, packing and rotation; `tests/test_manifold_kv_cpu.cpp` holds the ManifoldKV reference pieces). Compare the unpacked rows exactly; compare attention output within a tolerance declared in the PR, and keep the reduction order fixed.
+
+0 spills proves neither gate (see `skills/intel-xpu-inference-optimisation/references/kernel-doctor/08-wrong-output.md`, "Mixed-width casts of one pointer").
+
 Do not smuggle fast-math behavior into a correctness-preserving kernel: no new fast-math pragma, relaxed division/sqrt, unsafe reassociation, or precision switch outside an explicitly declared approximate arm. Existing per-module flags in `kernels/build_all.sh` are part of the ABI; changing them is a kernel change.
 
 ### 4. Speculative greedy parity

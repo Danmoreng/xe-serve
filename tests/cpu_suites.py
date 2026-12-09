@@ -138,6 +138,7 @@ SUITES = [
     cpp("test_vision_config_cpu", srcs=VIS + TOK + ["src/safetensors.cpp", "src/l0_runtime.cpp"], flags=GC + PTHREAD),
     cpp("test_env_num_cpu"),
     # Python, standard library only.
+    py("test_qwen4_flops_bytes"),  # skills/ FLOPs and weight-bytes calculator
     py("test_http_auth"),  # builds tests/http_mock_server.cpp itself; startup checks skip without build/xe-serve
     # Python, needs torch (CPU wheel), numpy and safetensors.
     py("test_quantize_gemma4_12b_cpu", "py-torch"),
