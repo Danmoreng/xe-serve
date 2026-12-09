@@ -675,6 +675,7 @@ public:
     ze_kernel_handle_t k_bf16_to_f32_ = nullptr;
     ze_kernel_handle_t k_lora_a_proj_ = nullptr;  // q4_lora_a_proj_bf16_f32 (runtime PEFT LoRA, --lora)
     ze_kernel_handle_t k_lora_b_add_  = nullptr;  // q4_lora_b_add_f32_bf16
+    ze_kernel_handle_t k_lora_lmh_add_ = nullptr; // q4_lora_lmhead_add_f32 (lm_head LoRA delta in FP32 logits space)
 
     // Reused kernels from qwen3_gdn.cl, xe2_ops.cl, hf_int4_kernels.cl, xebit3_kernels.cl, qwen4_moe_kernels.cl
     ze_kernel_handle_t k_gdn_conv_ = nullptr;
@@ -940,6 +941,12 @@ public:
     void* d_qkv_gate_ = nullptr;    // [M, 9216] BF16
     void* d_lora_h_ = nullptr;      // [M, 64] FP32 LoRA hidden scratch (allocated only when --lora is active)
     bool  has_lora_ = false;          // runtime PEFT LoRA active (--lora)
+    // lm_head LoRA (--lora with an lm_head pair): A [rank, H] and BT [rank, V] FP32 on device. Rank 0 = no delta,
+    // and enqueue_lm_head then launches exactly the kernels it launched before this feature existed.
+    void* lm_lora_a_  = nullptr;
+    void* lm_lora_bt_ = nullptr;
+    int   lm_lora_rank_ = 0;
+    float lm_lora_scale_ = 0.0f;
     void* d_q_ = nullptr;           // [M, 4096] BF16
     void* d_gate_ = nullptr;        // [M, 4096] BF16
     void* d_attn_out_ = nullptr;    // [M, 4096] BF16
@@ -1487,6 +1494,8 @@ private:
     void launch_qsa_output(const Q4LayerWeights& lw, void* out, int M, int width, bool fuse_had, bool exact_m1 = false);
     void launch_gdn_output(const Q4LayerWeights& lw, int M, int z_off, int in_stride, int Hv, bool fuse_had, void* out_buf = nullptr, bool exact_m1 = false);
     void enqueue_lm_head(void* h_final, int M, bool use_shadow_draft, bool compute_topk);
+    // lm_head LoRA: logits += scale * B @ (A @ h) in FP32, then a fresh argmax over the corrected logits.
+    void launch_lora_lm_head_delta(const void* h_final, int M, int eff_V);
     void launch_loop_entry(int pass_idx, void* A, void* S_prev, void* out_bf16, int rows);
     void launch_loop_mixer(int pass_idx, int mixer_idx, void* X_inout, void* S_prev, int rows);
     void enqueue_step_body(int M, int bucket, bool compute_lm_head, bool is_verify, bool compute_topk,
