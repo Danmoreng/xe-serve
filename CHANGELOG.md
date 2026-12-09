@@ -11,6 +11,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 - **`gptq_sym4_g64` format and `tools/repack_gptq_sym4_g64.py` (NemotronH):** lossless repack of a symmetric GPTQ INT4 group-64 checkpoint (`4.25` bpw): codes and BF16 scales kept bit-for-bit, nibbles reordered to the `XeBit4` Xe2 DPAS order, routed experts stacked per layer, `qzeros`/`g_idx` checked and dropped. Fail-closed source checks, bounded host memory, resumable and idempotent. Contract in `docs/QUANTIZING-MODELS.md` section 1.5. No inference engine loads it yet.
 
+### Added
+- **`xebit4_mixed` format and `tools/quantize_nemotron_h_xebit4.py` (NemotronH):** quantizes the BF16 checkpoint directly (local directory, or the Hub at a pinned commit read by HTTP range requests, one layer in memory at a time): routed experts `XeBit4` (Hadamard-128, two-stage group-16 RTN, stacked per layer; the `down_proj` input is zero-padded from `1856` to `1920`), shared expert, Mamba and attention projections `int8_had128`, embeddings, `lm_head` and small tensors unchanged. The NemotronH config parser and tensor map accept the exact declaration (sign SHA-256 recomputed, pad width checked against the geometry) and reject any other recipe. Resumable, fail-closed source checks, per-matrix weight-error log. Contract in `docs/QUANTIZING-MODELS.md` section 1.7. No inference engine loads it yet.
+
 ## [0.12.0] - 2026-12-09
 
 > **Upgrading from `v0.11.x`?** Start with [`docs/AGENT-UPGRADE-v0.12.0.md`](docs/AGENT-UPGRADE-v0.12.0.md). All **25 AOT kernel modules** (**75 files** across `bmg_g21`, `bmg_g31`, and SPIR-V) compile with **`0 B` register spills**.
