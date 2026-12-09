@@ -235,7 +235,7 @@ python3 tools/xe_census.py "$TIER_DIR" --int8-runtime-head
   --model "$TIER_DIR" \
   --ngram-table "$NGRAM" \
   --no-vision \
-  --eval-seq-logits <eval_token_ids.txt> /tmp/eval_logits.bin
+  --eval-seq-logits <eval_token_ids.bin> /tmp/eval_logits.bin
 
 # 4. End-to-end greedy parity (Serial == MTP-2 == DFlash-2, ndiff = 0), prefix cache & HTTP smoke
 python3 tests/release_smoke_matrix.py \

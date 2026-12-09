@@ -151,7 +151,7 @@ xe-serve stop
 | **Speed & Reasoning** | `--dflash [dir]` | Optional third-party lossless drafter: Qwen4 DFlash-2 (`--dflash-k 7`; on a single GPU, `--max-concurrent 2` shares target verification across two requests; auto-skips unused MTP weights) or Gemma-4 12B Dense DFlash (`dir` required). |
 | | `--mtp-k <0..7>` | Native MTP draft depth (`0` = serial; cannot be combined with `--dflash`) |
 | | `--loop [dir] --loop-depth 2\|3` | Optional experimental `Looped-Qwen4-35B-A3B` add-on |
-| | `--reasoning-effort <tier>` | Native thinking tier: `off`, `low`, `medium` (alias `mid`), `high` (default), `xhigh` (`--no-think` = `off`) |
+| | `--reasoning-effort <tier>` | Native thinking tier: `off`, `low`, `high` (default), `xhigh`; aliases include `none`, `minimal`, `medium` (= `high`), `max`/`ultra` (= `xhigh`) (`--no-think` = `off`) |
 | | `--thinking-token-budget <N>` | Hard cap on reasoning tokens before forcing `</think>` (`-1` unlimited, `0` disable; also via HTTP `thinking_token_budget` / Anthropic `thinking.budget_tokens`) |
 | | `--vision <path>` / `--no-vision` | Toggle native Qwen4 Vision (`27L ViT`) |
 | **Serving** | `--serve` / `serve` | HTTP/SSE server (`/v1/chat/completions`, `/v1/messages`, `/v1/responses`, `/v1/capabilities`) |
@@ -167,6 +167,7 @@ xe-serve stop
 
 ## Documentation & Community
 
+- **[`docs/CLI-REFERENCE.md`](docs/CLI-REFERENCE.md)** — Complete user-facing command-line flags, subcommands, defaults, accepted values, and supported environment variables.
 - **[`docs/HARDWARE-SETUP-GUIDE.md`](docs/HARDWARE-SETUP-GUIDE.md)** — Card-by-card launch commands (`B570 -> B70` & `16 GB RAM`), honest claim boundaries, and how to submit native benchmarks.
 - **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)** — Verified quiet-host performance tables, depth sweeps, and community receipts.
 - **[`docs/QUANTIZATION-TIERS.md`](docs/QUANTIZATION-TIERS.md)** — XeBit quantization ladder, GPU picker, and BF16-ref KL measurements.
