@@ -29,7 +29,7 @@ flowchart TD
 |---|---|---|
 | The model fits on 1 Arc Battlemage GPU | `xe-serve` on that GPU | Fastest path. See the tier table in [`QUANTIZATION-TIERS.md`](QUANTIZATION-TIERS.md). |
 | 2 matching Arc GPUs in 1 Linux host | `xe-serve --tp 2` | Measured faster than one card for a single stream (see §2). |
-| 1 Arc GPU with 10–16 GB (B570, B580, B50) and at least 32 GB host RAM | `xe-serve --moe-cache-slots auto` | Keeps the most-used MoE experts in VRAM and the rest in host RAM. **Experimental and not in a release yet.** No speed or quality numbers are published for it. With less host RAM, add `--moe-host-gb <GiB>`: experts that do not fit are read from the checkpoint on a miss. |
+| 1 Arc GPU with 10–16 GB (B570, B580, B50) and at least 32 GB host RAM | `xe-serve --moe-cache-slots auto` | Keeps the most-used MoE experts in VRAM and the rest in host RAM. With less host RAM, add `--moe-host-gb <GiB>`: experts that do not fit are read from the checkpoint on a miss. |
 | No Battlemage GPU, Windows, or several PCs on a LAN | OSS Cascadia | `xe-serve` needs Linux and a Battlemage GPU. Cascadia runs on CPU, iGPU and NPU, ships Windows bundles, and pipelines across machines. |
 
 ---

@@ -123,7 +123,7 @@ CLI validation lives in `src/main.cpp`: Qwen4 global/rrip accepts 5..512 slots a
 
 ## LM4 / n-gram PLE
 
-`src/qwen4_ngram.hpp` parses the LM4 v3 row-interleaved format. Bucket 0 is exact back-off with per-order lane sums and parent-order inheritance; nonzero buckets are exact top-n entries with no inheritance. `tok = -1` is a sentinel and must not become a generated token. The optional `XE_NGRAM_XP` query prefetch is lookup-only and cannot modify store semantics.
+`src/qwen4_ngram.hpp` parses the LM4 v3 row-interleaved format. Bucket 0 is exact back-off with per-order lane sums and parent-order inheritance; nonzero buckets are exact top-n entries with no inheritance. `tok = -1` is a sentinel and must not become a generated token.
 
 The migration rule matters: n-gram predictions affect the *input token path* into PLE. Any behavior change can change generated tokens, so compare full token streams, not only table hits.
 
