@@ -602,17 +602,18 @@ void Qwen3HybridEngine::load_config_and_weights(const std::string& model_dir,
         throw std::runtime_error("Unsupported Qwen3Hybrid geometry for compiled kernels (ADR-006)");
     }
 
-    if (const char* shared = std::getenv("XE_Q3_VERIFY_SHARED_KV");
-        shared != nullptr && shared[0] == '1' && shared[1] == '\0') {
+    if (env_flag_on("XE_Q3_VERIFY_SHARED_KV")) {
         if (kv_quant_ != Q3KvQuant::Bf16 || shard_.size != 1) {
             throw std::runtime_error("XE_Q3_VERIFY_SHARED_KV=1 requires BF16 KV on one GPU");
         }
-        if (cfg_.num_heads != 24 || cfg_.num_kv_heads != 4 || cfg_.head_dim != 256) {
-            throw std::runtime_error("XE_Q3_VERIFY_SHARED_KV=1 requires Q=24, KV=4, head_dim=256");
+        if ((cfg_.num_heads != 16 && cfg_.num_heads != 24) || cfg_.num_kv_heads != 4 || cfg_.head_dim != 256) {
+            throw std::runtime_error("XE_Q3_VERIFY_SHARED_KV=1 requires Q=16 or 24, KV=4, head_dim=256");
         }
         try {
             auto module = l0_.load_module(kernel_dir, "qwen3_verify_shared_kv");
-            k_attn_verify_shared_kv_ = l0_.get_kernel(module, "q3_attn_verify_shared_kv");
+            k_attn_verify_shared_kv_ = cfg_.num_heads == 16
+                ? l0_.get_kernel(module, "q3_attn_verify_shared_kv_16h")
+                : l0_.get_kernel(module, "q3_attn_verify_shared_kv");
         } catch (const std::runtime_error& e) {
             throw std::runtime_error(
                 std::string("XE_Q3_VERIFY_SHARED_KV=1: ") + e.what() +
@@ -1696,9 +1697,9 @@ void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm
                                d_q_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, d_positions_,
                                d_mid_o_, d_mid_ml_, d_attn_out_,
                                Hq, Hkv, D, num_splits, sliding_window, ring_cap, attn_scale);
-                } else if (is_verify && M >= 2 && M <= 8 && k_attn_verify_shared_kv_ != nullptr) {
+                } else if (is_verify && M >= 2 && M <= (Hq == 16 ? 4 : 8) && k_attn_verify_shared_kv_ != nullptr) {
                     l0_.launch(k_attn_verify_shared_kv_, (uint32_t)num_splits, (uint32_t)Hkv,
-                               (uint32_t)((M + 1) / 2), 96, 1, 1,
+                               (uint32_t)((M + 1) / 2), (uint32_t)(gqa * 16), 1, 1,
                                d_q_, lw.k_cache, lw.v_cache, d_positions_,
                                d_mid_o_, d_mid_ml_, d_attn_out_, M, num_splits, attn_scale);
                 } else {
