@@ -127,6 +127,7 @@ def main():
         ("test_spec_sampling_dist_cpu", ["tests/test_spec_sampling_dist_cpu.cpp"], []),
         ("test_tool_call_reasoning_cpu", ["tests/test_tool_call_reasoning_cpu.cpp", "src/tokenizer.cpp", "src/qwen4_vision.cpp", "src/structured_output.cpp"], ["-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections", "-lpthread"]),
         ("test_ngram_nvme_cpu", ["tests/test_ngram_nvme_cpu.cpp"], ["-lpthread"]),
+        ("test_sampling_topk_need_cpu", ["tests/test_sampling_topk_need_cpu.cpp"], []),
     ]
     cpu_ok = True
     cpu_details = []
@@ -155,6 +156,20 @@ def main():
                                 "--max-seq", "16384", "--prompt", prompt, "--max-tokens", "96", "--temp", "0", "--mtp-k", "0", "--print-tokens"])
     g1 = extract_token_ids(o1 + "\n" + e1); tps1 = extract_decode_tps(o1 + "\n" + e1); pre1 = extract_prefill_tps(o1 + "\n" + e1)
     record("S2a.1x_serial", rc1 == 0 and len(g1) > 20, f"pre={pre1:.1f} dec={tps1:.2f} tok/s ({len(g1)} toks)", dt1)
+
+    # S2a2: steady decode replays pre-recorded graphs. A nonzero decode `record` count is a replay miss, e.g. greedy
+    # asking for the top-64 variant that warmup did not record. Greedy and top-k sampled decode must both record 0.
+    prof_env = {"XE_SERVE_HOST_PROFILE": "1"}
+    rec_detail, rec_ok = [], True
+    for arm, arm_flags in (("greedy", ["--temp", "0"]), ("topk_sampled", ["--temp", "0.7", "--top-k", "40", "--seed", "7"])):
+        rc_r, o_r, e_r, dt_r = run_cmd([str(BIN), "--model", args.model, "--kernels", str(KDIR), *dev_args,
+                                        "--max-seq", "16384", "--prompt", prompt, "--max-tokens", "48", "--mtp-k", "0", *arm_flags],
+                                       env=prof_env)
+        m_r = re.search(r"\[HOST-PROFILE decode\].*?record=[0-9.]+ms/(\d+)", e_r)
+        n_rec = int(m_r.group(1)) if m_r else -1
+        rec_ok = rec_ok and rc_r == 0 and n_rec == 0
+        rec_detail.append(f"{arm}:record={n_rec}")
+    record("S2a2.steady_decode_zero_graph_record", rec_ok, ", ".join(rec_detail), dt_r)
 
     rc2, o2, e2, dt2 = run_cmd([str(BIN), "--model", args.model, "--kernels", str(KDIR), *dev_args,
                                 "--max-seq", "16384", "--prompt", prompt, "--max-tokens", "96", "--temp", "0", "--mtp-k", "2", "--print-tokens"])
