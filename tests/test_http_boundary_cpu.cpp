@@ -1,0 +1,178 @@
+// GPU-free regression tests for the HTTP request/response boundary (src/http_server.cpp).
+//
+// The real server runs in-process against a stub backend and a three-token tokenizer, so everything
+// the server decides before and around generation is observable on any machine: input validation,
+// error status codes, authentication, SSE framing, failure reporting.
+//
+// Build and run (one command line; CI uses the same flags):
+//   g++ -std=c++20 -O2 -Wall -Wextra -Werror -Isrc tests/test_http_boundary_cpu.cpp src/http_server.cpp src/tokenizer.cpp src/structured_output.cpp -lpthread -o /tmp/t_hb
+//   /tmp/t_hb
+#include "../src/http_server.hpp"
+#include "../src/json_mini.hpp"
+#include "http_test_client.hpp"
+
+#include <signal.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <cassert>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <string>
+#include <thread>
+
+using namespace http_test;
+
+namespace {
+
+int g_failures = 0;
+
+void check(bool ok, const std::string& what, const std::string& detail = "") {
+    if (ok) return;
+    ++g_failures;
+    std::fprintf(stderr, "FAIL: %s%s%s\n", what.c_str(), detail.empty() ? "" : "\n      ", detail.substr(0, 400).c_str());
+}
+
+std::string status_of(const std::string& response) { return response.substr(0, response.find("\r\n")); }
+std::string body_of(const std::string& response) {
+    const size_t at = response.find("\r\n\r\n");
+    return at == std::string::npos ? std::string() : response.substr(at + 4);
+}
+bool has(const std::string& text, const std::string& needle) { return text.find(needle) != std::string::npos; }
+
+// What the stub backend saw and does. Every test resets it through `Backend::reset()`.
+struct Backend {
+    std::atomic<int> calls{0};
+    std::atomic<int> tokens{2};       // tokens emitted per request
+    std::atomic<bool> fail{false};    // throw std::runtime_error instead of generating
+    GenerateRequest last;             // copy of the most recent request
+    std::mutex mu;
+
+    void reset() {
+        calls = 0;
+        tokens = 2;
+        fail = false;
+    }
+    GenerateStats run(const GenerateRequest& req, const TokenCallback& cb) {
+        {
+            std::lock_guard lock(mu);
+            last = req;
+        }
+        ++calls;
+        if (fail) throw std::runtime_error("Fail-closed: stub engine failure");
+        GenerateStats s;
+        s.prompt_tokens = (int)req.prompt_ids.size();
+        for (int i = 0; i < tokens && i < req.max_tokens; ++i) {
+            ++s.completion_tokens;
+            if (!cb(0, nullptr)) break;
+        }
+        s.finish_reason = s.completion_tokens >= req.max_tokens ? "length" : "stop";
+        return s;
+    }
+};
+
+Backend g_backend;
+
+// Runs `body(port)` against a fresh server. SIGINT is the server's own shutdown path.
+void with_server(const Tokenizer& tok, HttpServerConfig cfg, const std::function<void(int)>& body) {
+    cfg.port = test_port();
+    cfg.model_id = "stub";
+    cfg.model_family = "qwen4";
+    cfg.default_thinking = false;
+    g_backend.reset();
+    int exit_code = -1;
+    std::thread server([&] {
+        exit_code = run_openai_http_server(cfg, tok, [](const GenerateRequest& r, TokenCallback cb) {
+            return g_backend.run(r, cb);
+        });
+    });
+    body(cfg.port);
+    assert(::kill(getpid(), SIGINT) == 0);
+    server.join();
+    check(exit_code == 0, "server exits cleanly");
+}
+
+std::string request(int port, std::string_view path, std::string_view json) {
+    Client c(port);
+    c.send(post(json, path));
+    return c.response();
+}
+
+// --- scalar knobs of the wrong JSON type are refused, never replaced by a default ------------------
+
+void test_scalar_types(int port) {
+    const struct { const char* path; const char* body; const char* message; } bad[] = {
+        {"/v1/completions", R"({"prompt":"a","stream":"true"})", "stream must be a boolean"},
+        {"/v1/completions", R"({"prompt":"a","stream":1})", "stream must be a boolean"},
+        {"/v1/completions", R"({"prompt":"a","stream_options":"x"})", "stream_options must be an object"},
+        {"/v1/completions", R"({"prompt":"a","stream":true,"stream_options":{"include_usage":"yes"}})",
+         "stream_options.include_usage must be a boolean"},
+        {"/v1/completions", R"({"prompt":"a","max_tokens":"3"})", "max_tokens must be a number"},
+        {"/v1/completions", R"({"prompt":"a","max_completion_tokens":[3]})", "max_completion_tokens must be a number"},
+        {"/v1/completions", R"({"prompt":"a","temperature":"0.1"})", "temperature must be a number"},
+        {"/v1/completions", R"({"prompt":"a","top_p":"0.9"})", "top_p must be a number"},
+        {"/v1/completions", R"({"prompt":"a","top_k":true})", "top_k must be a number"},
+        {"/v1/completions", R"({"prompt":"a","seed":"7"})", "seed must be a number"},
+        {"/v1/chat/completions", R"({"messages":[{"role":"user","content":"a"}],"enable_thinking":"false"})",
+         "enable_thinking must be a boolean"},
+        {"/v1/chat/completions",
+         R"({"messages":[{"role":"user","content":"a"}],"chat_template_kwargs":{"enable_thinking":"false"}})",
+         "enable_thinking must be a boolean"},
+        {"/v1/chat/completions", R"({"messages":[{"role":"user","content":"a"}],"chat_template_kwargs":"x"})",
+         "chat_template_kwargs must be an object"},
+        {"/v1/chat/completions",
+         R"({"messages":[{"role":"user","content":"a"}],"chat_template_kwargs":{"preserve_thinking":1}})",
+         "preserve_thinking must be a boolean"},
+        // The Messages and Responses adapters feed the same pipeline.
+        {"/v1/messages", R"({"max_tokens":3,"temperature":"0.5","messages":[{"role":"user","content":"a"}]})",
+         "temperature must be a number"},
+        {"/v1/messages", R"({"max_tokens":3,"stream":"yes","messages":[{"role":"user","content":"a"}]})",
+         "stream must be a boolean"},
+        {"/v1/responses", R"({"input":"a","stream":"yes"})", "stream must be a boolean"},
+        {"/v1/responses", R"({"input":"a","max_output_tokens":"9"})", "max_output_tokens must be a number"},
+    };
+    for (const auto& c : bad) {
+        const auto r = request(port, c.path, c.body);
+        check(status_of(r) == "HTTP/1.1 400 Bad Request", std::string("400 for ") + c.body, status_of(r));
+        check(has(body_of(r), c.message), std::string("message '") + c.message + "' for " + c.body, body_of(r));
+    }
+    check(g_backend.calls == 0, "a refused request never reaches the backend");
+
+    // null means "unset" and must keep working; so must correct types.
+    const char* good[] = {
+        R"({"prompt":"a","stream":null,"stream_options":null,"max_tokens":null,"temperature":null,"top_p":null,"top_k":null,"seed":null})",
+        R"({"prompt":"a","max_tokens":1,"temperature":0.5,"top_p":0.9,"top_k":4,"seed":7,"stream":false})",
+    };
+    for (const char* body : good) {
+        const auto r = request(port, "/v1/completions", body);
+        check(status_of(r) == "HTTP/1.1 200 OK", std::string("200 for ") + body, body_of(r));
+    }
+    {
+        std::lock_guard lock(g_backend.mu);
+        check(g_backend.last.max_tokens == 1 && g_backend.last.sampling.top_k == 4, "typed knobs reach the backend");
+    }
+}
+
+} // namespace
+
+int main() {
+    const auto temp = std::filesystem::temp_directory_path() / ("xe-http-boundary-" + std::to_string(getpid()));
+    std::filesystem::create_directory(temp);
+    std::ofstream(temp / "tokenizer.json") << R"({"model":{"type":"BPE","vocab":{"a":0,"{":1,"}":2},"merges":[]}})";
+    Tokenizer tok;
+    assert(tok.load(temp.string()));
+    std::filesystem::remove_all(temp);
+
+    with_server(tok, HttpServerConfig{}, [](int port) {
+        test_scalar_types(port);
+    });
+
+    if (g_failures) {
+        std::fprintf(stderr, "test_http_boundary_cpu: %d failure(s)\n", g_failures);
+        return 1;
+    }
+    std::printf("test_http_boundary_cpu: all checks passed\n");
+    return 0;
+}

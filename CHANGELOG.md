@@ -11,6 +11,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Changed
 - **`timings` now emits llama-swap-compatible spec-decode fields:** `cache_n`, `draft_n`, `draft_n_accepted` and `draft_rounds` are added alongside the unchanged `spec_*` fields, so proxies such as llama-swap can interpret speculative-decode activity without patching the engine. `draft_rounds` counts verify passes that produced at least one draft candidate (`k > 0`) across every session runner and scheduler path — including the Qwen3-hybrid MTP and Qwen4 multi-slot MTP loops — and is omitted when zero. `prompt_n` now reports processed tokens (`prompt_tokens - cached_tokens`, llama-server semantics), so `prompt_n + cache_n == prompt_tokens` and `prompt_per_second` is consistent with `prompt_n` on cache hits; `cache_n` is clamped to `[0, prompt_tokens]`, matching the `/metrics` registry.
 
+### Fixed
+- **HTTP: a request knob of the wrong JSON type is refused instead of replaced by a default.** `"stream":"true"` used to return a plain body, `"max_tokens":"64"` generated up to the context limit, `"temperature":"0.2"` was dropped, and `"enable_thinking":"false"` left thinking on. `stream`, `stream_options`, `max_tokens`, `max_completion_tokens`, `temperature`, `top_p`, `top_k`, `seed`, `enable_thinking` and `chat_template_kwargs` now return HTTP 400 on every endpoint (chat, completions, Messages, Responses). `null` still means "unset". Anthropic `max_tokens` and Responses `max_output_tokens` behave the same.
+
 ---
 
 ## [0.12.0] - 2026-12-09

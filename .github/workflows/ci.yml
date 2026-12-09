@@ -72,6 +72,8 @@ jobs:
           /tmp/t_ho
           g++ -std=c++20 -O2 -Wall -Wextra -Werror $GC -Isrc tests/test_cli_serving.cpp $SRC -lpthread -o /tmp/t_cli
           /tmp/t_cli
-          rm -f /tmp/t_kv /tmp/t_ho /tmp/t_cli
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror $GC -Isrc tests/test_http_boundary_cpu.cpp src/http_server.cpp $SRC -lpthread -o /tmp/t_hb
+          /tmp/t_hb
+          rm -f /tmp/t_kv /tmp/t_ho /tmp/t_cli /tmp/t_hb
           rm -f /tmp/t_so /tmp/t_ss
           rm -f /tmp/t_i8 /tmp/t_rs /tmp/t_tb /tmp/t_tcr /tmp/t_ng /tmp/t_sps /tmp/t_ple /tmp/t_hp /tmp/t_vr /tmp/t_mf /tmp/t_qs /tmp/t_lb

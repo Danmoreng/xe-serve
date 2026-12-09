@@ -232,8 +232,9 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
         err = "max_tokens: Field required";
         return false;
     }
+    // Copied whatever their type: prepare_openai_request refuses a wrong type instead of defaulting it.
     for (const char* k : {"temperature", "top_p", "top_k"}) {
-        if (const JsonVal* v = jget(in, k); v && v->type == JsonVal::Number) out.obj[k] = *v;
+        if (const JsonVal* v = jget(in, k); v && v->type != JsonVal::Null) out.obj[k] = *v;
     }
     if (const JsonVal* ss = jget(in, "stop_sequences"); ss && ss->type != JsonVal::Null) {
         if (ss->type != JsonVal::Array) { err = "stop_sequences: must be an array of strings"; return false; }
@@ -244,7 +245,7 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
         }
         if (!stops.arr.empty()) out.obj["stop"] = std::move(stops);
     }
-    if (const JsonVal* st = jget(in, "stream"); st && st->type == JsonVal::Bool) out.obj["stream"] = *st;
+    if (const JsonVal* st = jget(in, "stream"); st && st->type != JsonVal::Null) out.obj["stream"] = *st;
 
     // Extended thinking.
     if (const JsonVal* th = jget(in, "thinking"); th && th->type == JsonVal::Object) {

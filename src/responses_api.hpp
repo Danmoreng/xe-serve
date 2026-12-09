@@ -133,13 +133,16 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
     out = jv_obj();
     custom_tools.clear();
 
-    if (const JsonVal* v = jget(in, "max_output_tokens"); v && v->type == JsonVal::Number) out.obj["max_tokens"] = *v;
+    if (const JsonVal* v = jget(in, "max_output_tokens"); v && v->type != JsonVal::Null) {
+        if (v->type != JsonVal::Number) { err = "max_output_tokens must be a number"; return false; }
+        out.obj["max_tokens"] = *v;
+    }
     for (const char* k : {"temperature", "top_p", "top_k", "min_p", "presence_penalty",
                           "frequency_penalty", "repetition_penalty", "typical_p", "seed",
                           "thinking_token_budget", "reasoning_budget"}) {
         if (const JsonVal* v = jget(in, k); v && v->type != JsonVal::Null) out.obj[k] = *v;
     }
-    if (const JsonVal* v = jget(in, "stream"); v && v->type == JsonVal::Bool) out.obj["stream"] = *v;
+    if (const JsonVal* v = jget(in, "stream"); v && v->type != JsonVal::Null) out.obj["stream"] = *v;
     if (const JsonVal* r = jget(in, "reasoning"); r && r->type == JsonVal::Object) {
         JsonVal ro = jv_obj();
         if (const JsonVal* ef = jget(*r, "effort")) ro.obj["effort"] = *ef;

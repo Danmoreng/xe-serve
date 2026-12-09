@@ -891,12 +891,39 @@ bool extract_message_content(const JsonVal& content_val, bool vision_enabled,
     return true;
 }
 
+// Scalar request knobs. Absent and null mean "use the default"; any other JSON type is a client bug
+// and is refused. Falling back to the default hid it: "stream":"true" returned a plain body and
+// "max_tokens":"64" generated up to the context limit.
+bool read_optional_bool(const JsonVal& obj, const char* key, bool& out, bool& present, std::string& err) {
+    present = false;
+    if (!obj.has(key) || obj.at(key).type == JsonVal::Null) return true;
+    if (obj.at(key).type != JsonVal::Bool) {
+        err = std::string(key) + " must be a boolean";
+        return false;
+    }
+    out = obj.at(key).b;
+    present = true;
+    return true;
+}
+
+bool check_optional_number(const JsonVal& obj, const char* key, std::string& err) {
+    if (!obj.has(key) || obj.at(key).type == JsonVal::Null || obj.at(key).type == JsonVal::Number) return true;
+    err = std::string(key) + " must be a number";
+    return false;
+}
+
 // Resolves a request's thinking controls into chat-template options. Any explicit "off" wins over any
 // "on": a client that disables thinking never pays for it because of an effort word, and an effort of
 // off/none/false/0 wins over enable_thinking=true.
 //   effort source : reasoning_effort > reasoning.effort (OpenRouter style) > chat_template_kwargs.reasoning_effort
 //   switch source : enable_thinking > chat_template_kwargs.enable_thinking (JSON booleans only)
-void parse_thinking_options(const JsonVal& body, bool default_thinking, ThinkEffort default_effort, ChatTemplateOptions& opt) {
+bool parse_thinking_options(const JsonVal& body, bool default_thinking, ThinkEffort default_effort,
+                            ChatTemplateOptions& opt, std::string& err) {
+    if (body.has("chat_template_kwargs") && body.at("chat_template_kwargs").type != JsonVal::Null &&
+        body.at("chat_template_kwargs").type != JsonVal::Object) {
+        err = "chat_template_kwargs must be an object";
+        return false;
+    }
     const JsonVal* ctk = (body.has("chat_template_kwargs") && body.at("chat_template_kwargs").type == JsonVal::Object)
                              ? &body.at("chat_template_kwargs") : nullptr;
     const JsonVal* eff = nullptr;
@@ -931,13 +958,9 @@ void parse_thinking_options(const JsonVal& body, bool default_thinking, ThinkEff
 
     bool have_et = false;
     bool et = false;
-    if (body.has("enable_thinking") && body.at("enable_thinking").type == JsonVal::Bool) {
-        et = body.at("enable_thinking").b;
-        have_et = true;
-    } else if (ctk && ctk->has("enable_thinking") && ctk->at("enable_thinking").type == JsonVal::Bool) {
-        et = ctk->at("enable_thinking").b;
-        have_et = true;
-    }
+    // A string such as "false" used to be ignored, which left thinking ON for a client that asked it off.
+    if (!read_optional_bool(body, "enable_thinking", et, have_et, err)) return false;
+    if (!have_et && ctk && !read_optional_bool(*ctk, "enable_thinking", et, have_et, err)) return false;
 
     bool thinking;
     if (eff_off) thinking = false;
@@ -947,23 +970,21 @@ void parse_thinking_options(const JsonVal& body, bool default_thinking, ThinkEff
 
     opt.enable_thinking = thinking;
     opt.effort = thinking ? level : ThinkEffort::Off;
-    if (ctk && ctk->has("preserve_thinking") && ctk->at("preserve_thinking").type == JsonVal::Bool) {
-        opt.preserve_thinking = ctk->at("preserve_thinking").b;
+    if (ctk) {
+        bool preserve = false, have_preserve = false;
+        if (!read_optional_bool(*ctk, "preserve_thinking", preserve, have_preserve, err)) return false;
+        if (have_preserve) opt.preserve_thinking = preserve;
     }
+    return true;
 }
 
 // Applies per-request sampling overrides. Returns false (with a client-facing reason) on values the
 // sampler could not honour, instead of silently substituting a different distribution.
 bool parse_sampling_overrides(const JsonVal& body, const xe2::SamplingParams& defaults, xe2::SamplingParams& s,
-                              std::string& err, bool strict_types) {
+                              std::string& err) {
     s = defaults;
-    if (strict_types) {
-        for (const char* key : {"temperature", "top_p", "top_k", "seed"}) {
-            if (body.has(key) && body.at(key).type != JsonVal::Null && body.at(key).type != JsonVal::Number) {
-                err = std::string(key) + " must be a number";
-                return false;
-            }
-        }
+    for (const char* key : {"temperature", "top_p", "top_k", "seed"}) {
+        if (!check_optional_number(body, key, err)) return false;
     }
     if (body.has("temperature") && body.at("temperature").type == JsonVal::Number) {
         double t = body.at("temperature").as_double(defaults.temperature);
@@ -1206,8 +1227,7 @@ struct StructuredVocabCache {
 bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, const JsonVal& jbody, bool is_chat,
                             bool count_only, PreparedChat& p, PrepError& e,
                             StructuredVocabCache* vocab_cache = nullptr,
-                            bool allow_prompt_ids = true, bool allow_empty_prompt = false,
-                            bool strict_sampling_types = false) {
+                            bool allow_prompt_ids = true, bool allow_empty_prompt = false) {
     p.is_chat = is_chat;
     if (jbody.has("logit_bias")) {
         const JsonVal& bias = jbody.at("logit_bias");
@@ -1216,14 +1236,22 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
             return false;
         }
     }
-    p.stream = jbody.has("stream") && jbody.at("stream").as_bool(false);
-    if (jbody.has("stream_options") && jbody.at("stream_options").type == JsonVal::Object) {
+    bool have_flag = false;
+    if (!read_optional_bool(jbody, "stream", p.stream, have_flag, e.message)) return false;
+    if (jbody.has("stream_options") && jbody.at("stream_options").type != JsonVal::Null) {
         const auto& so = jbody.at("stream_options");
-        if (so.has("include_usage")) p.include_usage = so.at("include_usage").as_bool(false);
+        if (so.type != JsonVal::Object) {
+            e.message = "stream_options must be an object";
+            return false;
+        }
+        if (!read_optional_bool(so, "include_usage", p.include_usage, have_flag, e.message)) {
+            e.message = "stream_options." + e.message;
+            return false;
+        }
     }
 
     p.chat_opt.add_generation_prompt = true;
-    parse_thinking_options(jbody, cfg.default_thinking, cfg.default_reasoning_effort, p.chat_opt);
+    if (!parse_thinking_options(jbody, cfg.default_thinking, cfg.default_reasoning_effort, p.chat_opt, e.message)) return false;
     int req_think_budget = -1;
     if (!xe2::parse_thinking_token_budget(jbody, cfg.default_thinking_token_budget, req_think_budget, e.message)) {
         return false;
@@ -1336,6 +1364,8 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
 
     int avail = cfg.max_seq - (int)greq.prompt_ids.size();
     int64_t max_tok64 = avail;
+    if (!check_optional_number(jbody, "max_completion_tokens", e.message) ||
+        !check_optional_number(jbody, "max_tokens", e.message)) return false;
     if (jbody.has("max_completion_tokens") && jbody.at("max_completion_tokens").type == JsonVal::Number) {
         max_tok64 = jbody.at("max_completion_tokens").as_int(avail);
     } else if (jbody.has("max_tokens") && jbody.at("max_tokens").type == JsonVal::Number) {
@@ -1346,7 +1376,7 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
         return false;
     }
     greq.max_tokens = (max_tok64 > (int64_t)avail) ? avail : (int)max_tok64;
-    if (!parse_sampling_overrides(jbody, cfg.default_sampling, greq.sampling, e.message, strict_sampling_types) ||
+    if (!parse_sampling_overrides(jbody, cfg.default_sampling, greq.sampling, e.message) ||
         !xe2::parse_logprobs(jbody, is_chat, greq.sampling, e.message)) return false;
     greq.stop_strings = parse_stop_strings(jbody);
     greq.stop_on_eos = true;
@@ -2134,7 +2164,7 @@ int run_openai_http_server(
                 PrepError perr;
                 if (!prepare_openai_request(cfg, tok, chat_body, /*is_chat=*/true, /*count_only=*/false, prep, perr,
                                             &structured_vocab_cache, /*allow_prompt_ids=*/true,
-                                            /*allow_empty_prompt=*/false, /*strict_sampling_types=*/true)) {
+                                            /*allow_empty_prompt=*/false)) {
                     if (perr.context_overflow) {
                         send_openai_error(cfd, 400, xe2::responses::context_exceeded_message(perr.prompt_tokens, cfg.max_seq - 1),
                                           "invalid_request_error", "context_length_exceeded", cfg.cors_origin);
