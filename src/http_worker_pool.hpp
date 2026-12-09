@@ -23,9 +23,9 @@ inline bool peer_disconnected(int fd) {
 }
 
 template <class Stop>
-bool wait_keepalive(int fd, const Stop& stop) {
+bool wait_keepalive(int fd, const Stop& stop, double idle_seconds = 15.0) {
     using namespace std::chrono;
-    const auto deadline = steady_clock::now() + seconds(15);
+    const auto deadline = steady_clock::now() + duration_cast<steady_clock::duration>(duration<double>(idle_seconds));
     while (!stop() && steady_clock::now() < deadline) {
         pollfd pfd{fd, POLLIN | POLLRDHUP, 0};
         const int ready = ::poll(&pfd, 1, 200);

@@ -5177,6 +5177,9 @@ static void print_usage() {
         "           [--min-p P] [--presence-penalty P] [--frequency-penalty P] [--repetition-penalty P]\n"
         "           [--cors-origin <origin>] [--force-spirv] [--stop-on-eos] [--version]\n\n"
         "  --sse-keep-alive-interval N   Idle streaming heartbeat in seconds (default: 30, 0 disables)\n"
+        "  --header-timeout D            Max time for a client to send a complete request line and headers (default: 15s)\n"
+        "  --keep-alive-timeout D        Max idle wait for the next request on a kept-alive connection (default: 15s)\n"
+        "  --request-timeout D           Max time to receive a whole request, body included (default: 300s; streams are not bound)\n"
         "  --kv-unified / --no-kv-unified  Qwen4 MoE: hardware-MMU 2 MiB paged unified KV pool shared across all\n"
         "                                serving slots (Issue #25). Default ON on one GPU (not with --loop); --tp/--pp: ON when --max-concurrent > 1.\n"
         "  --kv-pool-mb N                Cap unified paged KV pool size in MiB (0 = auto-size from free VRAM).\n"
@@ -5286,6 +5289,9 @@ static int run_main(int argc, char** original_argv) {
     int decode_steps_per_prefill = 1;
     int max_body_mb = 64;
     auto sse_keep_alive_interval = HttpServerConfig{}.sse_keep_alive_interval;
+    double header_timeout_s = HttpServerConfig{}.header_timeout_seconds;
+    double keep_alive_timeout_s = HttpServerConfig{}.keep_alive_idle_seconds;
+    double request_timeout_s = HttpServerConfig{}.request_timeout_seconds;
     std::string devices_csv;
     int max_seq = 32768;
     int max_tokens = 128;
@@ -5385,6 +5391,15 @@ static int run_main(int argc, char** original_argv) {
         }
         else if (a == "--decode-steps-per-prefill") decode_steps_per_prefill = parse_int(a, next_val(a, i));
         else if (a == "--max-body-mb") max_body_mb = std::max(1, parse_int(a, next_val(a, i)));
+        else if (a == "--header-timeout" || a == "--keep-alive-timeout" || a == "--request-timeout") {
+            // A socket that connects and stays silent holds one of the few HTTP workers until this runs out,
+            // so "never" (0) is refused: the limit has to be finite.
+            double& target = a == "--header-timeout" ? header_timeout_s
+                           : a == "--keep-alive-timeout" ? keep_alive_timeout_s : request_timeout_s;
+            std::string derr;
+            if (!xe2::proto::parse_duration_seconds(next_val(a, i), target, derr)) throw std::runtime_error(a + ": " + derr);
+            if (target <= 0.0) throw std::runtime_error(a + " must be greater than 0 (a finite limit is required)");
+        }
         else if (a == "--sse-keep-alive-interval") {
             const int seconds = parse_int(a, next_val(a, i));
             if (seconds < 0) throw std::runtime_error("--sse-keep-alive-interval must be non-negative");
@@ -6135,6 +6150,9 @@ static int run_main(int argc, char** original_argv) {
             hcfg.max_concurrent = max_concurrent;
             hcfg.max_body_bytes = (size_t)max_body_mb * 1024ULL * 1024ULL;
             hcfg.sse_keep_alive_interval = sse_keep_alive_interval;
+            hcfg.header_timeout_seconds = header_timeout_s;
+            hcfg.keep_alive_idle_seconds = keep_alive_timeout_s;
+            hcfg.request_timeout_seconds = request_timeout_s;
             hcfg.default_sampling = sp;
             hcfg.default_thinking = enable_thinking;
             hcfg.default_reasoning_effort = default_reasoning_effort;
@@ -6291,6 +6309,9 @@ static int run_main(int argc, char** original_argv) {
         hc.vram_gib = (double)alloc_bytes / (1024.0 * 1024.0 * 1024.0);
         hc.max_seq = max_seq;
         hc.sse_keep_alive_interval = sse_keep_alive_interval;
+        hc.header_timeout_seconds = header_timeout_s;
+        hc.keep_alive_idle_seconds = keep_alive_timeout_s;
+        hc.request_timeout_seconds = request_timeout_s;
         hc.default_sampling = sp;
         hc.default_thinking = (model_type != "gemma4") ? enable_thinking : false;
         hc.default_reasoning_effort = hc.default_thinking ? default_reasoning_effort : ThinkEffort::Off;

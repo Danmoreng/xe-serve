@@ -1,0 +1,726 @@
+// GPU-free regression tests for the HTTP request/response boundary (src/http_server.cpp).
+//
+// The real server runs in-process against a stub backend and a three-token tokenizer, so everything
+// the server decides before and around generation is observable on any machine: input validation,
+// error status codes, authentication, SSE framing, failure reporting.
+//
+// Build and run (one command line; CI uses the same flags):
+//   g++ -std=c++20 -O2 -Wall -Wextra -Werror -Isrc tests/test_http_boundary_cpu.cpp src/http_server.cpp src/tokenizer.cpp src/structured_output.cpp -lpthread -o /tmp/t_hb
+//   /tmp/t_hb
+#include "../src/http_server.hpp"
+#include "../src/json_mini.hpp"
+#include "http_test_client.hpp"
+
+#include <signal.h>
+#include <stdlib.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <cassert>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <iterator>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace http_test;
+
+namespace {
+
+int g_failures = 0;
+
+void check(bool ok, const std::string& what, const std::string& detail = "") {
+    if (ok) return;
+    ++g_failures;
+    std::fprintf(stderr, "FAIL: %s%s%s\n", what.c_str(), detail.empty() ? "" : "\n      ", detail.substr(0, 400).c_str());
+}
+
+std::string status_of(const std::string& response) { return response.substr(0, response.find("\r\n")); }
+std::string body_of(const std::string& response) {
+    const size_t at = response.find("\r\n\r\n");
+    return at == std::string::npos ? std::string() : response.substr(at + 4);
+}
+bool has(const std::string& text, const std::string& needle) { return text.find(needle) != std::string::npos; }
+
+std::string header_of(const std::string& response, const std::string& name) {
+    const size_t end = response.find("\r\n\r\n");
+    const size_t at = response.find("\r\n" + name + ": ");
+    return (at == std::string::npos || at > end) ? std::string()
+                                                 : response.substr(at + name.size() + 4, response.find("\r\n", at + 2) - at - name.size() - 4);
+}
+
+// What the stub backend saw and does. Every test resets it through `Backend::reset()`.
+struct Backend {
+    std::atomic<int> calls{0};
+    std::atomic<int> tokens{2};       // tokens emitted per request
+    std::atomic<bool> fail{false};    // throw std::runtime_error instead of generating
+    std::atomic<int> token_ms{0};     // pause before each token
+    GenerateRequest last;             // copy of the most recent request
+    std::mutex mu;
+
+    void reset() {
+        calls = 0;
+        tokens = 2;
+        fail = false;
+        token_ms = 0;
+    }
+    GenerateStats run(const GenerateRequest& req, const TokenCallback& cb) {
+        {
+            std::lock_guard lock(mu);
+            last = req;
+        }
+        ++calls;
+        if (fail) throw std::runtime_error("Fail-closed: stub engine failure");
+        GenerateStats s;
+        s.prompt_tokens = (int)req.prompt_ids.size();
+        for (int i = 0; i < tokens && i < req.max_tokens; ++i) {
+            if (token_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(token_ms));
+            ++s.completion_tokens;
+            if (!cb(0, nullptr)) break;
+        }
+        s.finish_reason = s.completion_tokens >= req.max_tokens ? "length" : "stop";
+        return s;
+    }
+};
+
+Backend g_backend;
+
+// Runs `body(port)` against a fresh server. SIGINT is the server's own shutdown path.
+void with_server(const Tokenizer& tok, HttpServerConfig cfg, const std::function<void(int)>& body) {
+    cfg.port = test_port();
+    cfg.model_id = "stub";
+    cfg.model_family = "qwen4";
+    cfg.default_thinking = false;
+    g_backend.reset();
+    int exit_code = -1;
+    std::thread server([&] {
+        exit_code = run_openai_http_server(cfg, tok, [](const GenerateRequest& r, TokenCallback cb) {
+            return g_backend.run(r, cb);
+        });
+    });
+    body(cfg.port);
+    assert(::kill(getpid(), SIGINT) == 0);
+    server.join();
+    check(exit_code == 0, "server exits cleanly");
+}
+
+std::string request(int port, std::string_view path, std::string_view json) {
+    Client c(port);
+    c.send(post(json, path));
+    return c.response();
+}
+
+// --- scalar knobs of the wrong JSON type are refused, never replaced by a default ------------------
+
+void test_scalar_types(int port) {
+    const struct { const char* path; const char* body; const char* message; } bad[] = {
+        {"/v1/completions", R"({"prompt":"a","stream":"true"})", "stream must be a boolean"},
+        {"/v1/completions", R"({"prompt":"a","stream":1})", "stream must be a boolean"},
+        {"/v1/completions", R"({"prompt":"a","stream_options":"x"})", "stream_options must be an object"},
+        {"/v1/completions", R"({"prompt":"a","stream":true,"stream_options":{"include_usage":"yes"}})",
+         "stream_options.include_usage must be a boolean"},
+        {"/v1/completions", R"({"prompt":"a","max_tokens":"3"})", "max_tokens must be a number"},
+        {"/v1/completions", R"({"prompt":"a","max_completion_tokens":[3]})", "max_completion_tokens must be a number"},
+        {"/v1/completions", R"({"prompt":"a","temperature":"0.1"})", "temperature must be a number"},
+        {"/v1/completions", R"({"prompt":"a","top_p":"0.9"})", "top_p must be a number"},
+        {"/v1/completions", R"({"prompt":"a","top_k":true})", "top_k must be a number"},
+        {"/v1/completions", R"({"prompt":"a","seed":"7"})", "seed must be a number"},
+        {"/v1/chat/completions", R"({"messages":[{"role":"user","content":"a"}],"enable_thinking":"false"})",
+         "enable_thinking must be a boolean"},
+        {"/v1/chat/completions",
+         R"({"messages":[{"role":"user","content":"a"}],"chat_template_kwargs":{"enable_thinking":"false"}})",
+         "enable_thinking must be a boolean"},
+        {"/v1/chat/completions", R"({"messages":[{"role":"user","content":"a"}],"chat_template_kwargs":"x"})",
+         "chat_template_kwargs must be an object"},
+        {"/v1/chat/completions",
+         R"({"messages":[{"role":"user","content":"a"}],"chat_template_kwargs":{"preserve_thinking":1}})",
+         "preserve_thinking must be a boolean"},
+        // The Messages and Responses adapters feed the same pipeline.
+        {"/v1/messages", R"({"max_tokens":3,"temperature":"0.5","messages":[{"role":"user","content":"a"}]})",
+         "temperature must be a number"},
+        {"/v1/messages", R"({"max_tokens":3,"stream":"yes","messages":[{"role":"user","content":"a"}]})",
+         "stream must be a boolean"},
+        {"/v1/responses", R"({"input":"a","stream":"yes"})", "stream must be a boolean"},
+        {"/v1/responses", R"({"input":"a","max_output_tokens":"9"})", "max_output_tokens must be a number"},
+    };
+    for (const auto& c : bad) {
+        const auto r = request(port, c.path, c.body);
+        check(status_of(r) == "HTTP/1.1 400 Bad Request", std::string("400 for ") + c.body, status_of(r));
+        check(has(body_of(r), c.message), std::string("message '") + c.message + "' for " + c.body, body_of(r));
+    }
+    check(g_backend.calls == 0, "a refused request never reaches the backend");
+
+    // null means "unset" and must keep working; so must correct types.
+    const char* good[] = {
+        R"({"prompt":"a","stream":null,"stream_options":null,"max_tokens":null,"temperature":null,"top_p":null,"top_k":null,"seed":null})",
+        R"({"prompt":"a","max_tokens":1,"temperature":0.5,"top_p":0.9,"top_k":4,"seed":7,"stream":false})",
+    };
+    for (const char* body : good) {
+        const auto r = request(port, "/v1/completions", body);
+        check(status_of(r) == "HTTP/1.1 200 OK", std::string("200 for ") + body, body_of(r));
+    }
+    {
+        std::lock_guard lock(g_backend.mu);
+        check(g_backend.last.max_tokens == 1 && g_backend.last.sampling.top_k == 4, "typed knobs reach the backend");
+    }
+}
+
+// --- options that would change the answer's shape are refused, not ignored ---------------------------
+
+void test_unsupported_shape_options(int port) {
+    const struct { const char* path; const char* body; const char* message; } bad[] = {
+        {"/v1/completions", R"({"prompt":"a","n":3})", "n is not supported"},
+        {"/v1/completions", R"({"prompt":"a","n":"1"})", "n is not supported"},
+        {"/v1/completions", R"({"prompt":"a","n":1.5})", "n is not supported"},
+        {"/v1/chat/completions", R"({"messages":[{"role":"user","content":"a"}],"n":2})", "n is not supported"},
+        {"/v1/completions", R"({"prompt":"a","best_of":4})", "best_of is not supported"},
+        {"/v1/completions", R"({"prompt":"a","echo":true})", "echo is not supported"},
+        {"/v1/completions", R"({"prompt":"a","echo":"yes"})", "echo is not supported"},
+        {"/v1/completions", R"({"prompt":"a","suffix":"b"})", "suffix is not supported"},
+    };
+    for (const auto& c : bad) {
+        const auto r = request(port, c.path, c.body);
+        check(status_of(r) == "HTTP/1.1 400 Bad Request", std::string("400 for ") + c.body, status_of(r));
+        check(has(body_of(r), c.message), std::string("message '") + c.message + "' for " + c.body, body_of(r));
+    }
+    check(g_backend.calls == 0, "a refused request never reaches the backend");
+    for (const char* body : {R"({"prompt":"a","n":1,"best_of":1,"echo":false,"suffix":null})",
+                             R"({"prompt":"a","n":null,"best_of":null,"echo":null})"}) {
+        const auto r = request(port, "/v1/completions", body);
+        check(status_of(r) == "HTTP/1.1 200 OK", std::string("200 for ") + body, body_of(r));
+    }
+}
+
+// --- stop strings: typed and bounded ----------------------------------------------------------------
+
+void test_stop_strings(int port) {
+    std::string many = R"({"prompt":"a","stop":[)";
+    for (int i = 0; i < 17; ++i) many += (i ? ",\"s" : "\"s") + std::to_string(i) + "\"";
+    many += "]}";
+    const std::string long_stop = R"({"prompt":"a","stop":")" + std::string(1025, 'x') + "\"}";
+    const struct { std::string body; const char* message; } bad[] = {
+        {R"({"prompt":"a","stop":5})", "stop must be a string or an array of strings"},
+        {R"({"prompt":"a","stop":{"a":1}})", "stop must be a string or an array of strings"},
+        {R"({"prompt":"a","stop":["x",3]})", "stop must be a string or an array of strings"},
+        {many, "stop accepts at most 16 strings"},
+        {long_stop, "each stop string must be at most 1024 bytes"},
+    };
+    for (const auto& c : bad) {
+        const auto r = request(port, "/v1/completions", c.body);
+        check(status_of(r) == "HTTP/1.1 400 Bad Request", "400 for " + c.body.substr(0, 60), status_of(r));
+        check(has(body_of(r), c.message), std::string("message '") + c.message + "'", body_of(r));
+    }
+    check(g_backend.calls == 0, "a refused request never reaches the backend");
+
+    std::string sixteen = R"({"prompt":"a","stop":[)";
+    for (int i = 0; i < 16; ++i) sixteen += (i ? ",\"s" : "\"s") + std::to_string(i) + "\"";
+    sixteen += "]}";
+    for (const char* body : {R"({"prompt":"a","stop":null})", R"({"prompt":"a","stop":"END"})"}) {
+        const auto r = request(port, "/v1/completions", body);
+        check(status_of(r) == "HTTP/1.1 200 OK", std::string("200 for ") + body, body_of(r));
+    }
+    check(status_of(request(port, "/v1/completions", sixteen)) == "HTTP/1.1 200 OK", "exactly 16 stop strings are accepted");
+    {
+        std::lock_guard lock(g_backend.mu);
+        check(g_backend.last.stop_strings.size() == 16, "all 16 stop strings reach the backend");
+    }
+    {
+        const auto ok = request(port, "/v1/completions", R"({"prompt":"a","stop":["END",""]})");
+        check(status_of(ok) == "HTTP/1.1 200 OK", "a short list with an empty entry is accepted");
+        std::lock_guard lock(g_backend.mu);
+        check(g_backend.last.stop_strings == std::vector<std::string>{"END"}, "empty stop strings are dropped");
+    }
+}
+
+// --- the whole body must be one JSON object, on every endpoint --------------------------------------
+
+void test_json_documents(int port) {
+    const struct { const char* path; const char* ok; } routes[] = {
+        {"/v1/chat/completions", R"({"messages":[{"role":"user","content":"a"}]})"},
+        {"/v1/completions", R"({"prompt":"a"})"},
+        {"/v1/messages", R"({"max_tokens":3,"messages":[{"role":"user","content":"a"}]})"},
+        {"/v1/messages/count_tokens", R"({"messages":[{"role":"user","content":"a"}]})"},
+        {"/v1/responses", R"({"input":"a"})"},
+        {"/tokenize", R"({"prompt":"a"})"},
+    };
+    for (const auto& route : routes) {
+        const std::string path = route.path;
+        const auto good = request(port, path, std::string(route.ok) + " \n\t");
+        check(status_of(good) == "HTTP/1.1 200 OK", "trailing whitespace is fine on " + path, body_of(good));
+        for (const char* tail : {" garbage", "{}", R"( {"a":1})", "x"}) {
+            const auto r = request(port, path, std::string(route.ok) + tail);
+            check(status_of(r) == "HTTP/1.1 400 Bad Request", "trailing data is refused on " + path, status_of(r));
+            check(has(body_of(r), "Invalid JSON"), "trailing data message on " + path, body_of(r));
+        }
+        for (const char* body : {"[]", "7", "null", "", "{"}) {
+            const auto r = request(port, path, body);
+            check(status_of(r) == "HTTP/1.1 400 Bad Request", std::string("non-object body '") + body + "' on " + path, status_of(r));
+        }
+    }
+}
+
+// --- a backend failure is reported, logged and counted -----------------------------------------------
+
+double metric(int port, const std::string& name) {
+    Client c(port);
+    c.send("GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    const auto body = body_of(c.response());
+    const size_t at = body.find("\n" + name + " ");
+    check(at != std::string::npos, "metric " + name + " is exported");
+    return at == std::string::npos ? -1.0 : std::stod(body.substr(at + name.size() + 2));
+}
+
+std::string stream_to_end(int port, std::string_view path, std::string_view json) {
+    Client c(port);
+    c.send(post(json, path));
+    return c.until_closed();
+}
+
+void test_backend_failure(int port) {
+    check(metric(port, "xe_serve_requests_failed_total") == 0.0, "no failures counted at start");
+    g_backend.fail = true;
+
+    // Capture stderr: the server must log the failure, a stream hides it behind HTTP 200.
+    char log_path[] = "/tmp/xe-http-boundary-log-XXXXXX";
+    const int log_fd = ::mkstemp(log_path);
+    assert(log_fd >= 0);
+    std::fflush(stderr);
+    const int saved_stderr = ::dup(2);
+    ::dup2(log_fd, 2);
+
+    const auto plain = request(port, "/v1/completions", R"({"prompt":"a"})");
+    check(status_of(plain) == "HTTP/1.1 500 Internal Server Error", "non-stream failure is HTTP 500", status_of(plain));
+
+    const auto chat_stream = stream_to_end(port, "/v1/chat/completions",
+        R"({"messages":[{"role":"user","content":"a"}],"stream":true})");
+    check(has(chat_stream, "\"type\":\"server_error\""), "chat stream carries the error event", chat_stream);
+    check(!has(chat_stream, "[DONE]"), "no [DONE] after an error in a chat stream", chat_stream);
+
+    const auto text_stream = stream_to_end(port, "/v1/completions", R"({"prompt":"a","stream":true})");
+    check(has(text_stream, "Fail-closed: stub engine failure"), "completions stream carries the message", text_stream);
+    check(!has(text_stream, "[DONE]"), "no [DONE] after an error in a completions stream", text_stream);
+
+    const auto messages_stream = stream_to_end(port, "/v1/messages",
+        R"({"max_tokens":3,"stream":true,"messages":[{"role":"user","content":"a"}]})");
+    check(has(messages_stream, "event: error"), "Messages stream carries an error event", messages_stream);
+
+    const auto responses_stream = stream_to_end(port, "/v1/responses", R"({"input":"a","stream":true})");
+    check(has(responses_stream, "response.failed"), "Responses stream carries response.failed", responses_stream);
+
+    std::fflush(stderr);
+    ::dup2(saved_stderr, 2);
+    ::close(saved_stderr);
+    std::string log;
+    {
+        std::ifstream in(log_path);
+        log.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    ::close(log_fd);
+    ::unlink(log_path);
+    check(has(log, "[http] POST /v1/completions failed: Fail-closed: stub engine failure"),
+          "the server logs the failure with method and path", log);
+    check(has(log, "[http] POST /v1/messages failed:") && has(log, "[http] POST /v1/responses failed:"),
+          "Messages and Responses failures are logged too", log);
+
+    check(metric(port, "xe_serve_requests_failed_total") == 5.0, "five failed requests counted");
+    g_backend.fail = false;
+    check(status_of(request(port, "/v1/completions", R"({"prompt":"a"})")) == "HTTP/1.1 200 OK", "server still serves");
+    check(metric(port, "xe_serve_requests_failed_total") == 5.0, "a successful request does not count as a failure");
+}
+
+// --- temperature and top_p outside their documented range are refused, not clamped -------------------------
+
+void test_sampling_ranges(int port) {
+    const struct { const char* knob; const char* value; const char* message; } bad[] = {
+        {"temperature", "-1", "temperature must be between 0 and 2 (got -1)"},
+        {"temperature", "-0.001", "temperature must be between 0 and 2"},
+        {"temperature", "2.5", "temperature must be between 0 and 2 (got 2.5)"},
+        {"temperature", "1e300", "temperature must be between 0 and 2 (got 1e+300)"},
+        {"temperature", "1e999", "temperature must be between 0 and 2"},
+        {"top_p", "-0.1", "top_p must be between 0 and 1 (got -0.1)"},
+        {"top_p", "1.5", "top_p must be between 0 and 1 (got 1.5)"},
+        {"top_p", "5", "top_p must be between 0 and 1 (got 5)"},
+        {"top_p", "1e300", "top_p must be between 0 and 1"},
+    };
+    for (const auto& c : bad) {
+        const std::string knob = std::string("\"") + c.knob + "\":" + c.value;
+        const struct { const char* path; std::string body; } routes[] = {
+            {"/v1/completions", "{\"prompt\":\"a\"," + knob + "}"},
+            {"/v1/completions", "{\"prompt\":\"a\",\"stream\":true," + knob + "}"},
+            {"/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"a\"}]," + knob + "}"},
+            {"/v1/messages", "{\"max_tokens\":3,\"messages\":[{\"role\":\"user\",\"content\":\"a\"}]," + knob + "}"},
+            {"/v1/responses", "{\"input\":\"a\"," + knob + "}"},
+        };
+        for (const auto& r : routes) {
+            const auto resp = request(port, r.path, r.body);
+            const std::string label = std::string(r.path) + " " + knob;
+            check(status_of(resp) == "HTTP/1.1 400 Bad Request", label + " is HTTP 400", status_of(resp));
+            // The Messages adapter states its own 0..1 temperature range.
+            const bool anthropic_range = std::string(r.path) == "/v1/messages" && std::string(c.knob) == "temperature";
+            check(has(resp, anthropic_range ? "must be between 0 and 1" : c.message), label + " says why", body_of(resp));
+        }
+    }
+    check(g_backend.calls == 0, "no out-of-range request reached the backend");
+
+    // Messages API: temperature is 0..1, so 1.5 is valid on the OpenAI routes only.
+    const std::string msg = R"({"max_tokens":3,"messages":[{"role":"user","content":"a"}],"temperature":)";
+    const auto over = request(port, "/v1/messages", msg + "1.5}");
+    check(status_of(over) == "HTTP/1.1 400 Bad Request" && has(over, "temperature: must be between 0 and 1") &&
+              has(over, "invalid_request_error"), "Messages: temperature 1.5 is refused", over);
+    check(status_of(request(port, "/v1/messages", msg + "1}")) == "HTTP/1.1 200 OK", "Messages: temperature 1 is accepted");
+    check(status_of(request(port, "/v1/completions", R"({"prompt":"a","temperature":1.5})")) == "HTTP/1.1 200 OK",
+          "completions: temperature 1.5 is accepted");
+
+    // The edges and ordinary values are accepted and reach the sampler unchanged.
+    for (const char* ok : {"0", "2", "0.7"}) {
+        const auto resp = request(port, "/v1/completions", std::string(R"({"prompt":"a","temperature":)") + ok + "}");
+        check(status_of(resp) == "HTTP/1.1 200 OK", std::string("temperature ") + ok + " is accepted", resp);
+    }
+    check(g_backend.last.sampling.temperature == 0.7f, "temperature 0.7 reaches the backend unchanged");
+    for (const char* ok : {"0", "0.95", "1"}) {
+        const auto resp = request(port, "/v1/responses", std::string(R"({"input":"a","top_p":)") + ok + "}");
+        check(status_of(resp) == "HTTP/1.1 200 OK", std::string("top_p ") + ok + " is accepted", resp);
+    }
+    check(status_of(request(port, "/v1/responses", R"({"input":"a","temperature":2})")) == "HTTP/1.1 200 OK",
+          "Responses: temperature 2 is accepted");
+    check(g_backend.last.sampling.temperature == 2.0f, "temperature 2 reaches the backend unchanged");
+}
+
+// --- everything that can fail fast fails before the 200 header of a stream ---------------------------------
+
+void test_stream_prevalidation(int port) {
+    const std::string user = R"("messages":[{"role":"user","content":"a"}])";
+    const struct { const char* what; const char* path; std::string body; } cases[] = {
+        {"unsatisfiable response_format", "/v1/chat/completions",
+         "{" + user + R"(,"stream":true,"response_format":{"type":"json_schema","json_schema":{"name":"x","schema":{"type":"bogus"}}}})"},
+        {"response_format with stop strings", "/v1/chat/completions",
+         "{" + user + R"(,"stream":true,"stop":"x","response_format":{"type":"json_object"}})"},
+        {"tool schema that is not an object", "/v1/chat/completions",
+         "{" + user + R"(,"stream":true,"tools":[{"type":"function","function":{"name":"f","parameters":"nope"}}]})"},
+        {"tool_choice naming an unknown tool", "/v1/chat/completions",
+         "{" + user + R"(,"stream":true,"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}],)"
+         R"("tool_choice":{"type":"function","function":{"name":"g"}}})"},
+        {"max_tokens below 1", "/v1/completions", R"({"prompt":"a","stream":true,"max_tokens":0})"},
+        {"max_tokens of the wrong type", "/v1/completions", R"({"prompt":"a","stream":true,"max_tokens":"9"})"},
+        {"prompt longer than the context", "/v1/completions", "{\"prompt\":\"" + std::string(64, 'a') + "\",\"stream\":true}"},
+        {"chat prompt longer than the context", "/v1/chat/completions",
+         "{\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"" + std::string(64, 'a') + "\"}]}"},
+        {"Messages prompt longer than the context", "/v1/messages",
+         "{\"max_tokens\":3,\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"" + std::string(64, 'a') + "\"}]}"},
+        {"Messages without max_tokens", "/v1/messages", "{\"stream\":true," + user + "}"},
+        {"Responses prompt longer than the context", "/v1/responses",
+         "{\"stream\":true,\"input\":\"" + std::string(64, 'a') + "\"}"},
+        {"Responses with previous_response_id", "/v1/responses", R"({"stream":true,"input":"a","previous_response_id":"resp_1"})"},
+    };
+    for (const auto& c : cases) {
+        const auto r = request(port, c.path, c.body);
+        const std::string label = std::string(c.what) + " (stream:true)";
+        check(status_of(r) == "HTTP/1.1 400 Bad Request", label + " is HTTP 400, not a 200 stream", status_of(r) + " " + body_of(r));
+        check(header_of(r, "Content-Type").rfind("application/json", 0) == 0, label + " answers JSON, not an event stream", r);
+    }
+    check(g_backend.calls == 0, "none of them reached the backend");
+
+    // max_tokens above what is left of the context is a documented clamp (finish_reason "length"), not an error.
+    g_backend.tokens = 1000;
+    const auto clamped = request(port, "/v1/completions", "{\"prompt\":\"" + std::string(10, 'a') + "\",\"max_tokens\":100000}");
+    check(status_of(clamped) == "HTTP/1.1 200 OK", "max_tokens beyond the context is served", clamped);
+    check(g_backend.last.max_tokens == 32 - 10, "max_tokens is clamped to the room left in the context",
+          std::to_string(g_backend.last.max_tokens));
+    check(has(clamped, "\"finish_reason\":\"length\""), "and the answer says it stopped on length", clamped);
+    g_backend.reset();
+
+    // A failure that only the engine can report happens after the headers: it is one OpenAI-style error
+    // event (what the official SDKs raise as an API error), then the stream closes without [DONE].
+    g_backend.fail = true;
+    const auto failed = stream_to_end(port, "/v1/chat/completions", "{" + user + R"(,"stream":true})");
+    check(status_of(failed) == "HTTP/1.1 200 OK" && has(failed, "text/event-stream"), "an engine failure arrives inside the stream", failed);
+    const size_t at = failed.find("data: {\"error\":");
+    check(at != std::string::npos, "the failure is a data event with an error object", failed);
+    if (at != std::string::npos) {
+        const auto event = failed.substr(at + 6, failed.find("\n\n", at) - at - 6);
+        const auto doc = JsonParser::parse_document(event);
+        check(doc.type == JsonVal::Object && doc.has("error") && doc.at("error").has("message") && doc.at("error").has("type"),
+              "the error object has message and type", event);
+    }
+    g_backend.fail = false;
+}
+
+// --- idle and slow sockets cannot starve the worker pool -------------------------------------------------
+
+double seconds_since(std::chrono::steady_clock::time_point t0) {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+}
+
+void test_idle_sockets(int port) {
+    constexpr int kWorkers = 8; // max(8, 4 x max_concurrent) with max_concurrent = 1
+    std::vector<std::unique_ptr<Client>> idle;
+    for (int i = 0; i < kWorkers; ++i) idle.push_back(std::make_unique<Client>(port));
+    // Half of them have sent a request line and no more: a slow header, not just a silent socket.
+    for (int i = 0; i < kWorkers; i += 2) idle[(size_t)i]->send("GET /health HTTP/1.1\r\nHost: localhost\r\n");
+
+    // A ninth caller with a real request waits for a free worker for at most the header timeout (1 s here).
+    const auto t0 = std::chrono::steady_clock::now();
+    Client real(port);
+    real.send(health);
+    const auto answer = real.response();
+    const double waited = seconds_since(t0);
+    check(status_of(answer) == "HTTP/1.1 200 OK", "a real request is served while 8 sockets sit idle", answer);
+    check(waited < 3.0, "the real request waits no longer than the header timeout", std::to_string(waited) + " s");
+
+    // Every idle socket was told why and closed.
+    for (auto& c : idle) {
+        const auto got = c->until_closed();
+        check(has(got, "408 Request Timeout"), "an idle socket gets 408 and is closed", got);
+    }
+}
+
+void test_slow_phases_are_not_cut(int port) {
+    // The header budget ends with the headers: a body that arrives later than that is still read.
+    {
+        const std::string body = R"({"prompt":"a"})";
+        Client c(port);
+        c.send("POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n");
+        std::this_thread::sleep_for(1500ms);
+        c.send(body);
+        const auto r = c.response();
+        check(status_of(r) == "HTTP/1.1 200 OK", "a body that arrives after the header timeout is still served", r);
+    }
+    // A stream that runs longer than every read budget is not cut either.
+    {
+        g_backend.tokens = 5;
+        g_backend.token_ms = 500; // 2.5 s of generation against a 1 s header timeout
+        const auto r = stream_to_end(port, "/v1/completions", R"({"prompt":"a","stream":true})");
+        check(has(r, "[DONE]"), "a stream longer than the header timeout completes", r);
+        g_backend.reset();
+    }
+    // A finished connection that sends nothing more is closed after the keep-alive idle time.
+    {
+        Client c(port);
+        c.send(health);
+        check(status_of(c.response()) == "HTTP/1.1 200 OK", "keep-alive connection serves its request");
+        const auto t0 = std::chrono::steady_clock::now();
+        c.until_closed();
+        check(seconds_since(t0) < 3.0, "an idle kept-alive connection is closed after the idle timeout",
+              std::to_string(seconds_since(t0)) + " s");
+    }
+}
+
+// --- CORS preflight accepts the headers the official SDKs send from a browser; the origin stays as configured -----
+
+std::string preflight(int port, const std::string& request_headers, const std::string& origin = "https://app.example") {
+    Client c(port);
+    std::string req = "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nOrigin: " + origin +
+                      "\r\nAccess-Control-Request-Method: POST\r\n";
+    if (!request_headers.empty()) req += "Access-Control-Request-Headers: " + request_headers + "\r\n";
+    c.send(req + "\r\n");
+    return c.response();
+}
+
+void test_cors_preflight(int port) {
+    const std::string sdk =
+        "authorization, content-type, x-stainless-arch, x-stainless-lang, x-stainless-os, x-stainless-package-version, "
+        "x-stainless-retry-count, x-stainless-runtime, x-stainless-runtime-version, x-stainless-timeout, "
+        "anthropic-version, anthropic-beta, anthropic-dangerous-direct-browser-access, openai-organization, openai-project, x-api-key";
+    const auto ok = preflight(port, sdk);
+    check(status_of(ok) == "HTTP/1.1 204 No Content", "preflight answers 204", status_of(ok));
+    const auto allowed = header_of(ok, "Access-Control-Allow-Headers");
+    for (const char* name : {"x-stainless-os", "x-stainless-retry-count", "x-stainless-runtime-version", "anthropic-version",
+                             "anthropic-dangerous-direct-browser-access", "openai-organization", "openai-project", "authorization",
+                             "content-type", "x-api-key"})
+        check(has(allowed, name), std::string("preflight allows ") + name, allowed);
+    check(header_of(ok, "Access-Control-Allow-Origin") == "https://app.example", "origin is the configured one", ok);
+    check(header_of(ok, "Access-Control-Allow-Methods") == "GET, POST, OPTIONS", "methods are unchanged", ok);
+    check(!header_of(ok, "Access-Control-Max-Age").empty(), "preflight can be cached", ok);
+
+    // Mixed case and spacing are tolerated.
+    check(has(header_of(preflight(port, "Content-Type,X-Stainless-Lang"), "Access-Control-Allow-Headers"), "X-Stainless-Lang"),
+          "names are matched case-insensitively");
+
+    // Anything outside the list is not allowed: the answer falls back to the fixed list, without the stray name.
+    for (const char* bad : {"content-type, x-evil", "x-stainless-", "x-stainless-os_bad", "x-stainlessos", "cookie"}) {
+        const auto resp = preflight(port, bad);
+        const auto got = header_of(resp, "Access-Control-Allow-Headers");
+        check(!has(got, "x-evil") && !has(got, "x-stainless-os_bad") && !has(got, "cookie") && !has(got, "x-stainlessos"),
+              std::string("a header outside the list is not echoed: ") + bad, got);
+        check(has(got, "Authorization") && has(got, "anthropic-beta"), "fallback is the fixed list", got);
+    }
+    check(has(header_of(preflight(port, ""), "Access-Control-Allow-Headers"), "Authorization"),
+          "a preflight without Access-Control-Request-Headers gets the fixed list");
+
+    // An origin the operator did not configure is not echoed or widened.
+    const auto other = preflight(port, "content-type", "https://evil.example");
+    check(header_of(other, "Access-Control-Allow-Origin") == "https://app.example" && !has(other, "evil.example"),
+          "the allowed origin never follows the request's Origin", other);
+    check(header_of(request(port, "/v1/completions", R"({"prompt":"a"})"), "Access-Control-Allow-Origin") == "https://app.example",
+          "ordinary responses carry the configured origin");
+}
+
+// --- a prompt the KV pool cannot hold is a 400 before any header, not a 500 or an error in a 200 stream ------
+
+void test_pool_capacity(int port) {
+    constexpr int kPool = 8; // tokens; one 'a' is one token with the test tokenizer
+    const std::string too_long(20, 'a');
+    const std::string at_limit(kPool, 'a');
+    const std::string fits(kPool - 1, 'a');
+
+    for (const bool stream : {false, true}) {
+        const std::string s = stream ? R"(,"stream":true)" : "";
+        const auto label = std::string(stream ? "stream" : "plain") + ": ";
+        const auto r = stream_to_end(port, "/v1/completions", "{\"prompt\":\"" + too_long + "\"" + s + "}");
+        check(status_of(r) == "HTTP/1.1 400 Bad Request", label + "prompt larger than the pool is HTTP 400", status_of(r));
+        check(header_of(r, "Content-Type").rfind("application/json", 0) == 0, label + "the 400 is a JSON body, not an event stream", r);
+        check(has(r, "context_length_exceeded"), label + "error code is context_length_exceeded", r);
+        check(has(r, "20 tokens") && has(r, "capacity 8 tokens"), label + "message names the prompt length and the pool size", r);
+    }
+    check(g_backend.calls == 0, "a refused prompt never reaches the backend (no slot or pool page is taken)");
+
+    // The other three routes refuse it the same way, each in its own error shape.
+    const auto chat = request(port, "/v1/chat/completions",
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"" + too_long + "\"}],\"stream\":true}");
+    check(status_of(chat) == "HTTP/1.1 400 Bad Request" && has(chat, "unified KV pool"), "chat: 400 naming the pool", chat);
+    const auto messages = request(port, "/v1/messages",
+        "{\"max_tokens\":3,\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"" + too_long + "\"}]}");
+    check(status_of(messages) == "HTTP/1.1 400 Bad Request" && has(messages, "\"type\":\"invalid_request_error\"") &&
+              has(messages, "unified KV pool"), "messages: 400 naming the pool", messages);
+    const auto responses = request(port, "/v1/responses", "{\"stream\":true,\"input\":\"" + too_long + "\"}");
+    check(status_of(responses) == "HTTP/1.1 400 Bad Request" && has(responses, "context_length_exceeded"),
+          "responses: 400 with context_length_exceeded", responses);
+    check(g_backend.calls == 0, "none of the four routes reached the backend");
+
+    // Boundary: the prompt plus one generated token must fit.
+    check(status_of(request(port, "/v1/completions", "{\"prompt\":\"" + at_limit + "\"}")) == "HTTP/1.1 400 Bad Request",
+          "a prompt as long as the pool leaves no room to generate: 400");
+    g_backend.tokens = 100;
+    const auto ok = request(port, "/v1/completions", "{\"prompt\":\"" + fits + "\",\"max_tokens\":50}");
+    check(status_of(ok) == "HTTP/1.1 200 OK", "a prompt that fits is served", ok);
+    check(g_backend.last.max_tokens == 1, "max_tokens is clamped to what the pool has left",
+          std::to_string(g_backend.last.max_tokens));
+    check(has(ok, "\"finish_reason\":\"length\""), "the clamped request ends with finish_reason length", ok);
+
+    // Nothing is counted as a backend failure and the server keeps serving.
+    check(metric(port, "xe_serve_requests_failed_total") == 0.0, "client-caused rejections are not counted as failures");
+    check(status_of(request(port, "/v1/completions", R"({"prompt":"a"})")) == "HTTP/1.1 200 OK", "server still serves");
+}
+
+// --- an unauthenticated caller cannot make the server read its body -------------------------------------
+
+void test_auth_before_body(int port) {
+    const struct { const char* label; const char* headers; } cases[] = {
+        {"no key", ""},
+        {"wrong key", "Authorization: Bearer nope\r\n"},
+        {"wrong x-api-key", "x-api-key: nope\r\n"},
+    };
+    for (const auto& c : cases) {
+        // 50 MB announced, none sent: the server must answer 401 from the headers alone.
+        Client announced(port);
+        announced.send(std::string("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n") + c.headers +
+                       "Content-Length: 50000000\r\n\r\n{");
+        check(announced.readable(1500), std::string(c.label) + ": 401 arrives without the body");
+        if (announced.readable(0)) {
+            const auto r = announced.response();
+            check(status_of(r) == "HTTP/1.1 401 Unauthorized", std::string(c.label) + ": status", status_of(r));
+            check(has(r, "WWW-Authenticate: Bearer"), std::string(c.label) + ": WWW-Authenticate header", r);
+        }
+        // Expect: 100-continue must not invite the upload either.
+        Client expecting(port);
+        expecting.send(std::string("POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\n") + c.headers +
+                       "Transfer-Encoding: chunked\r\n\r\n");
+        check(expecting.readable(1500), std::string(c.label) + ": chunked 401 arrives without the body");
+        if (expecting.readable(0)) {
+            const auto r = expecting.response();
+            check(status_of(r) == "HTTP/1.1 401 Unauthorized", std::string(c.label) + ": chunked status (not 100 Continue)", status_of(r));
+        }
+    }
+    check(g_backend.calls == 0, "no unauthenticated request reaches the backend");
+
+    // Public routes and authenticated requests are unchanged.
+    Client health(port);
+    health.send(http_test::health);
+    check(status_of(health.response()) == "HTTP/1.1 200 OK", "GET /health stays open");
+    Client preflight(port);
+    preflight.send("OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    check(has(preflight.until_closed(), "204 No Content"), "OPTIONS preflight stays open");
+    for (const char* header : {"Authorization: Bearer sekret\r\n", "x-api-key: sekret\r\n"}) {
+        Client ok(port);
+        const std::string body = R"({"prompt":"a"})";
+        ok.send(std::string("POST /v1/completions HTTP/1.1\r\nHost: localhost\r\n") + header +
+                "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body);
+        const auto r = ok.response();
+        check(status_of(r) == "HTTP/1.1 200 OK", std::string("valid key works: ") + header, r);
+    }
+}
+
+} // namespace
+
+int main() {
+    const auto temp = std::filesystem::temp_directory_path() / ("xe-http-boundary-" + std::to_string(getpid()));
+    std::filesystem::create_directory(temp);
+    std::ofstream(temp / "tokenizer.json") << R"({"model":{"type":"BPE","vocab":{"a":0,"{":1,"}":2},"merges":[]}})";
+    Tokenizer tok;
+    assert(tok.load(temp.string()));
+    std::filesystem::remove_all(temp);
+
+    with_server(tok, HttpServerConfig{}, [](int port) {
+        test_scalar_types(port);
+        g_backend.reset();
+        test_unsupported_shape_options(port);
+        g_backend.reset();
+        test_stop_strings(port);
+        g_backend.reset();
+        test_json_documents(port);
+        g_backend.reset();
+        test_backend_failure(port);
+        g_backend.reset();
+        test_sampling_ranges(port);
+    });
+
+    {
+        HttpServerConfig cfg;
+        cfg.api_key = "sekret";
+        with_server(tok, cfg, [](int port) { test_auth_before_body(port); });
+    }
+
+    {
+        HttpServerConfig cfg;
+        cfg.max_seq = 32;
+        with_server(tok, cfg, [](int port) { test_stream_prevalidation(port); });
+    }
+
+    {
+        HttpServerConfig cfg;
+        cfg.header_timeout_seconds = 1.0;
+        cfg.keep_alive_idle_seconds = 1.0;
+        with_server(tok, cfg, [](int port) {
+            test_idle_sockets(port);
+            test_slow_phases_are_not_cut(port);
+        });
+    }
+
+    {
+        HttpServerConfig cfg;
+        cfg.cors_origin = "https://app.example";
+        with_server(tok, cfg, [](int port) { test_cors_preflight(port); });
+        // No --cors-origin: no CORS header at all (the default stays closed).
+        with_server(tok, HttpServerConfig{}, [](int port) {
+            check(!has(preflight(port, "x-stainless-os"), "Access-Control"), "without --cors-origin a preflight carries no CORS header");
+        });
+    }
+
+    {
+        HttpServerConfig cfg;
+        cfg.kv_pool_capacity_tokens = [] { return 8; };
+        with_server(tok, cfg, [](int port) { test_pool_capacity(port); });
+    }
+
+    if (g_failures) {
+        std::fprintf(stderr, "test_http_boundary_cpu: %d failure(s)\n", g_failures);
+        return 1;
+    }
+    std::printf("test_http_boundary_cpu: all checks passed\n");
+    return 0;
+}

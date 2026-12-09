@@ -7,6 +7,9 @@ Catches:
 3. C++ -Wall -Wextra -Wuninitialized warnings across src/*.cpp.
 4. install.sh bash syntax errors.
 5. Private host paths or LAN addresses accidentally leaked into public files.
+6. Async h2d(.data()) host-vector lifetimes.
+7. Docker build context, kernel-file count and version parity.
+8. Every tests/test_*.cpp and tests/test_*.py is run by CI (via tests/cpu_suites.py) or excluded with a reason.
 """
 import glob
 import os
@@ -263,6 +266,55 @@ def check_docker_and_release_parity():
     )
 
 
+def check_tests_wired_into_ci():
+    """A new tests/test_*.cpp or test_*.py must be added to tests/cpu_suites.py (SUITES, or EXCLUDED with a reason).
+
+    CI runs the suites through `python3 tests/cpu_suites.py --group <g>`, so a suite that is listed there and a group
+    that ci.yml calls are the whole chain. Tests that ci.yml names directly (the static gates) also count.
+    """
+    sys.path.insert(0, os.path.join(ROOT, "tests"))
+    import cpu_suites
+
+    ci = open(os.path.join(ROOT, ".github", "workflows", "ci.yml")).read()
+    listed = {s.name: s for s in cpu_suites.SUITES}
+    excluded = cpu_suites.EXCLUDED
+    problems = []
+    both = sorted(set(listed) & set(excluded))
+    if both:
+        problems.append("in both SUITES and EXCLUDED: " + ", ".join(both))
+    files = {}
+    for path in glob.glob(os.path.join(ROOT, "tests", "test_*")):
+        stem, ext = os.path.splitext(os.path.basename(path))
+        if ext in (".cpp", ".py"):
+            files[stem] = ext
+    for stem, ext in sorted(files.items()):
+        if stem in listed:
+            want = ".cpp" if listed[stem].kind == "cpp" else ".py"
+            if ext != want:
+                problems.append(f"{stem}{ext}: listed as kind {listed[stem].kind!r}")
+        elif stem in excluded:
+            if not excluded[stem].strip():
+                problems.append(f"{stem}: EXCLUDED needs a reason")
+        elif (stem + ext) not in ci:
+            problems.append(
+                f"tests/{stem}{ext} is not run by CI: add it to SUITES in tests/cpu_suites.py, or to EXCLUDED with the reason"
+            )
+    for name in sorted(set(listed) | set(excluded)):
+        if name not in files:
+            problems.append(f"tests/cpu_suites.py lists {name}, but tests/{name}.cpp|py does not exist")
+    if "tests/cpu_suites.py" not in ci:
+        problems.append(".github/workflows/ci.yml does not call tests/cpu_suites.py")
+    for group in sorted({s.kind for s in cpu_suites.SUITES}):
+        if f"--group {group}" not in ci:
+            problems.append(f"ci.yml never runs `tests/cpu_suites.py --group {group}`")
+    if problems:
+        raise AssertionError("Test suites not wired into CI:\n  " + "\n  ".join(problems))
+    known_failing = sorted(n for n, why in excluded.items() if why.startswith("KNOWN FAILING"))
+    for n in known_failing:
+        print(f"[WARN] {n} is excluded as KNOWN FAILING (tests/cpu_suites.py)")
+    print(f"[PASS] CI wiring: {len(listed)} suites run by CI, {len(excluded)} excluded with a reason, {len(files)} test files")
+
+
 if __name__ == "__main__":
     check_macro_self_shadowing()
     check_kernel_abi()
@@ -271,4 +323,5 @@ if __name__ == "__main__":
     check_privacy()
     check_h2d_lifetimes()
     check_docker_and_release_parity()
+    check_tests_wired_into_ci()
     print("ALL STATIC STABILITY GATES PASSED!")

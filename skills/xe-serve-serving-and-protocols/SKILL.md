@@ -35,7 +35,7 @@ All protocols converge into one validated OpenAI-shaped generation pipeline. `sr
 - system-prefix cache breakpoint calculation;
 - optional structured `response_format` construction.
 
-All validation failures intended for clients are HTTP 400. Do not turn malformed client input into a 500, and do not accept unsupported knobs silently.
+All validation failures intended for clients are HTTP 400. `temperature` is 0..2 and `top_p` 0..1 (0..1 temperature on `/v1/messages`); values outside are refused, not clamped. Do not turn malformed client input into a 500, and do not accept unsupported knobs silently. A knob of the wrong JSON type is a 400, never a default (`null` means unset); `n`/`best_of` other than 1, `echo`, `suffix` and a `stop` list over 16 strings or 1,024 bytes are 400 too. Every route parses the whole body with `JsonParser::parse_document`; `JsonParser::parse` ignores trailing data and is for trusted files only. With `--api-key`, `read_http_request` answers 401 from the headers before it buffers a body.
 
 Legacy OpenAI `functions` support is deliberately absent. The correct error is the existing migration message telling callers to use `tools` / `tool_choice`.
 
@@ -50,6 +50,10 @@ Legacy OpenAI `functions` support is deliberately absent. The correct error is t
 3. visible-text stop-string filtering;
 4. tool-call stream parsing;
 5. protocol-specific SSE encoding.
+
+SSE headers go out before the engine runs (they must, so keep-alives cover the queue wait). So every check that can fail from the request alone has to be in `prepare_openai_request`, where a failure is a real `400`: types and ranges, grammar compile, tool schemas, `max_tokens`, prompt length against `max_seq` **and against the KV pool** (`HttpServerConfig::kv_pool_capacity_tokens`, set from `main.cpp`). A new engine-side rejection of client input needs a matching pre-check there, not a `throw` in the backend. `max_tokens` above the room left (context or pool) is clamped and ends with `finish_reason:"length"`; it is not an error, because coding agents send large defaults. What is left after the headers is a failure only the engine can report: it is one `data: {"error":{"message","type":"server_error"}}` event (the shape the OpenAI SDKs raise as an API error; Messages sends `event: error`, Responses `response.failed`). `note_failure` in `handle_request` logs it and counts `xe_serve_requests_failed_total` for all four protocols; the OpenAI stream ends after that chunk with no `[DONE]` (the success terminator).
+
+Read budgets (`HttpServerConfig`, flags `--header-timeout`, `--keep-alive-timeout`, `--request-timeout`; defaults 15 s, 15 s, 300 s) are finite on purpose: there are only `max(8, 4 x --max-concurrent)` HTTP workers, and an idle socket holds one until its budget ends. A stream is never bound by them. The CORS preflight echoes the requested headers only when each is `x-stainless-*` or on the fixed SDK list (`cors_header_allowed`); the allowed origin is always the `--cors-origin` value.
 
 Do not reorder these stages. A partial UTF-8 sequence or partial control tag must never leak to a client. `partial_tag_suffix` in `src/tokenizer.cpp` exists to hold split tags across token pieces.
 
@@ -143,6 +147,7 @@ Narrow tests first:
 - `tests/test_protocols_and_agent.cpp` — GPU-free Anthropic Messages and OpenAI Responses adapter translation/SSE tests;
 - `tests/test_structured_output.cpp` — structured output stack;
 - `tests/test_http_pool.cpp` — HTTP worker/SSE lifecycle and structured-output interaction coverage.
+- `tests/test_http_boundary_cpu.cpp` — GPU-free request validation, JSON strictness, auth-before-body, backend-failure reporting; runs the real server against a stub backend (client in `tests/http_test_client.hpp`), and is in CI. It also covers sampling ranges, pool-fit refusal, pre-header validation on streams, the CORS preflight and idle-socket timeouts; add a section there for every new boundary rule.
 
 Then run:
 

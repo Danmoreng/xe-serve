@@ -67,7 +67,7 @@ python3 tests/audit_static.py
 python3 tests/test_kernel_manifest.py
 ```
 
-`tests/audit_static.py` currently enforces seven gates:
+`tests/audit_static.py` currently enforces eight gates:
 
 1. OpenCL macro self-shadowing after preprocessing;
 2. OpenCL kernel ↔ C++ launch ABI argument counts;
@@ -75,7 +75,8 @@ python3 tests/test_kernel_manifest.py
 4. `install.sh` Bash syntax;
 5. public hygiene/privacy scan;
 6. async `h2d(.data())` host-vector lifetimes;
-7. Docker build context, kernel-file count, and version parity.
+7. Docker build context, kernel-file count, and version parity;
+8. every `tests/test_*.cpp` / `test_*.py` is listed in `tests/cpu_suites.py` (run by CI) or excluded there with a reason.
 
 ### 6. Release hygiene
 
@@ -91,7 +92,7 @@ Use the smallest rung that proves the change, then climb:
 ```bash
 python3 tests/audit_static.py
 python3 tests/test_kernel_manifest.py
-# relevant CPU unit tests
+python3 tests/cpu_suites.py --group cpp,py   # all GPU-free suites, or --only NAME
 ./kernels/build_all.sh    # when kernel source, flags, counts, or dispatch changed
 python3 tests/release_smoke_matrix.py --model <model-dir> [--dflash <drafter-dir>] [--tp2]
 ```
