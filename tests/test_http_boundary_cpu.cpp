@@ -321,6 +321,60 @@ void test_backend_failure(int port) {
     check(metric(port, "xe_serve_requests_failed_total") == 5.0, "a successful request does not count as a failure");
 }
 
+// --- a prompt the KV pool cannot hold is a 400 before any header, not a 500 or an error in a 200 stream ------
+
+std::string header_of(const std::string& response, const std::string& name) {
+    const size_t end = response.find("\r\n\r\n");
+    const size_t at = response.find("\r\n" + name + ": ");
+    return (at == std::string::npos || at > end) ? std::string()
+                                                 : response.substr(at + name.size() + 4, response.find("\r\n", at + 2) - at - name.size() - 4);
+}
+
+void test_pool_capacity(int port) {
+    constexpr int kPool = 8; // tokens; one 'a' is one token with the test tokenizer
+    const std::string too_long(20, 'a');
+    const std::string at_limit(kPool, 'a');
+    const std::string fits(kPool - 1, 'a');
+
+    for (const bool stream : {false, true}) {
+        const std::string s = stream ? R"(,"stream":true)" : "";
+        const auto label = std::string(stream ? "stream" : "plain") + ": ";
+        const auto r = stream_to_end(port, "/v1/completions", "{\"prompt\":\"" + too_long + "\"" + s + "}");
+        check(status_of(r) == "HTTP/1.1 400 Bad Request", label + "prompt larger than the pool is HTTP 400", status_of(r));
+        check(header_of(r, "Content-Type").rfind("application/json", 0) == 0, label + "the 400 is a JSON body, not an event stream", r);
+        check(has(r, "context_length_exceeded"), label + "error code is context_length_exceeded", r);
+        check(has(r, "20 tokens") && has(r, "capacity 8 tokens"), label + "message names the prompt length and the pool size", r);
+    }
+    check(g_backend.calls == 0, "a refused prompt never reaches the backend (no slot or pool page is taken)");
+
+    // The other three routes refuse it the same way, each in its own error shape.
+    const auto chat = request(port, "/v1/chat/completions",
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"" + too_long + "\"}],\"stream\":true}");
+    check(status_of(chat) == "HTTP/1.1 400 Bad Request" && has(chat, "unified KV pool"), "chat: 400 naming the pool", chat);
+    const auto messages = request(port, "/v1/messages",
+        "{\"max_tokens\":3,\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"" + too_long + "\"}]}");
+    check(status_of(messages) == "HTTP/1.1 400 Bad Request" && has(messages, "\"type\":\"invalid_request_error\"") &&
+              has(messages, "unified KV pool"), "messages: 400 naming the pool", messages);
+    const auto responses = request(port, "/v1/responses", "{\"stream\":true,\"input\":\"" + too_long + "\"}");
+    check(status_of(responses) == "HTTP/1.1 400 Bad Request" && has(responses, "context_length_exceeded"),
+          "responses: 400 with context_length_exceeded", responses);
+    check(g_backend.calls == 0, "none of the four routes reached the backend");
+
+    // Boundary: the prompt plus one generated token must fit.
+    check(status_of(request(port, "/v1/completions", "{\"prompt\":\"" + at_limit + "\"}")) == "HTTP/1.1 400 Bad Request",
+          "a prompt as long as the pool leaves no room to generate: 400");
+    g_backend.tokens = 100;
+    const auto ok = request(port, "/v1/completions", "{\"prompt\":\"" + fits + "\",\"max_tokens\":50}");
+    check(status_of(ok) == "HTTP/1.1 200 OK", "a prompt that fits is served", ok);
+    check(g_backend.last.max_tokens == 1, "max_tokens is clamped to what the pool has left",
+          std::to_string(g_backend.last.max_tokens));
+    check(has(ok, "\"finish_reason\":\"length\""), "the clamped request ends with finish_reason length", ok);
+
+    // Nothing is counted as a backend failure and the server keeps serving.
+    check(metric(port, "xe_serve_requests_failed_total") == 0.0, "client-caused rejections are not counted as failures");
+    check(status_of(request(port, "/v1/completions", R"({"prompt":"a"})")) == "HTTP/1.1 200 OK", "server still serves");
+}
+
 // --- an unauthenticated caller cannot make the server read its body -------------------------------------
 
 void test_auth_before_body(int port) {
@@ -395,6 +449,12 @@ int main() {
         HttpServerConfig cfg;
         cfg.api_key = "sekret";
         with_server(tok, cfg, [](int port) { test_auth_before_body(port); });
+    }
+
+    {
+        HttpServerConfig cfg;
+        cfg.kv_pool_capacity_tokens = [] { return 8; };
+        with_server(tok, cfg, [](int port) { test_pool_capacity(port); });
     }
 
     if (g_failures) {

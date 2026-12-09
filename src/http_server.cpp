@@ -1224,7 +1224,9 @@ struct PreparedChat {
 struct PrepError {
     std::string message;
     bool context_overflow = false; // prompt does not leave room for one generated token
+    bool pool_limited = false;     // the limit is the KV pool capacity, not max_seq (message names the remedies)
     int prompt_tokens = 0;
+    int context_limit = 0;         // largest accepted prompt length (tokens), set with context_overflow
 };
 
 // Token length of a chat prompt's leading system / developer block (system prompt + tool definitions).
@@ -1412,15 +1414,30 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
         return false;
     }
     if (count_only) return true;
-    if ((int)greq.prompt_ids.size() >= cfg.max_seq) {
+    // Room for prompt + generation: max_seq, or the unified KV pool when it is smaller. A prompt that
+    // cannot prefill is the client's input (HTTP 400 here, before any SSE header), not an engine failure.
+    int context = cfg.max_seq;
+    if (cfg.kv_pool_capacity_tokens) {
+        const int pool = cfg.kv_pool_capacity_tokens();
+        if (pool > 0 && pool < context) {
+            context = pool;
+            e.pool_limited = true;
+        }
+    }
+    if ((int)greq.prompt_ids.size() >= context) {
         e.context_overflow = true;
         e.prompt_tokens = (int)greq.prompt_ids.size();
-        e.message = "Prompt length (" + std::to_string(greq.prompt_ids.size()) +
-                    ") exceeds server max_seq (" + std::to_string(cfg.max_seq) + ")";
+        e.context_limit = context - 1;
+        e.message = e.pool_limited
+            ? "Prompt length (" + std::to_string(greq.prompt_ids.size()) + " tokens) does not fit the unified KV pool (capacity " +
+                  std::to_string(context) + " tokens, one must stay free to generate); shorten the prompt, start the server with "
+                  "--kv-quant int8 or int4, lower --max-concurrent, or raise --kv-pool-mb"
+            : "Prompt length (" + std::to_string(greq.prompt_ids.size()) +
+                  ") exceeds server max_seq (" + std::to_string(cfg.max_seq) + ")";
         return false;
     }
 
-    int avail = cfg.max_seq - (int)greq.prompt_ids.size();
+    int avail = context - (int)greq.prompt_ids.size();
     int64_t max_tok64 = avail;
     if (!check_optional_number(jbody, "max_completion_tokens", e.message) ||
         !check_optional_number(jbody, "max_tokens", e.message)) return false;
@@ -1927,7 +1944,12 @@ int run_openai_http_server(
                 if (!prepare_openai_request(cfg, tok, jbody, is_chat, /*count_only=*/tokenize, prep, perr,
                                             tokenize ? nullptr : &structured_vocab_cache,
                                             /*allow_prompt_ids=*/!tokenize, /*allow_empty_prompt=*/tokenize)) {
-                    send_http_error(cfd, 400, "Bad Request", perr.message, cfg.cors_origin);
+                    if (perr.context_overflow) {
+                        send_openai_error(cfd, 400, perr.message, "invalid_request_error", "context_length_exceeded",
+                                          cfg.cors_origin);
+                    } else {
+                        send_http_error(cfd, 400, "Bad Request", perr.message, cfg.cors_origin);
+                    }
                     return;
                 }
                 if (tokenize) {
@@ -2139,8 +2161,9 @@ int run_openai_http_server(
                 PrepError perr;
                 if (!prepare_openai_request(cfg, tok, chat_body, /*is_chat=*/true, count_only, prep, perr)) {
                     send_anthropic_error(cfd, 400,
-                        perr.context_overflow ? xe2::anthropic::prompt_too_long_message(perr.prompt_tokens, cfg.max_seq - 1)
-                                              : perr.message,
+                        perr.context_overflow && !perr.pool_limited
+                            ? xe2::anthropic::prompt_too_long_message(perr.prompt_tokens, perr.context_limit)
+                            : perr.message,
                         cfg.cors_origin);
                     return;
                 }
@@ -2234,7 +2257,9 @@ int run_openai_http_server(
                                             &structured_vocab_cache, /*allow_prompt_ids=*/true,
                                             /*allow_empty_prompt=*/false)) {
                     if (perr.context_overflow) {
-                        send_openai_error(cfd, 400, xe2::responses::context_exceeded_message(perr.prompt_tokens, cfg.max_seq - 1),
+                        send_openai_error(cfd, 400,
+                                          perr.pool_limited ? perr.message
+                                                            : xe2::responses::context_exceeded_message(perr.prompt_tokens, perr.context_limit),
                                           "invalid_request_error", "context_length_exceeded", cfg.cors_origin);
                     } else {
                         send_openai_error(cfd, 400, perr.message, "invalid_request_error", "", cfg.cors_origin);

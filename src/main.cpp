@@ -6134,6 +6134,8 @@ static int run_main(int argc, char** original_argv) {
                 hcfg.loop_zero_gates = tp_engine.ranks_[0]->loop_zero_gates();
             }
             hcfg.drafter = dflash ? "dflash" : (mtp_k > 0 ? "mtp" : "none");
+            // A prompt the unified KV pool cannot hold is refused as HTTP 400 before any header is sent.
+            hcfg.kv_pool_capacity_tokens = [&tp_engine] { return tp_engine.kv_unified() ? tp_engine.kv_pool_capacity_tokens() : 0; };
             if (vision_enc) {
                 xe2::Qwen4VisionEncoder* vp = vision_enc.get();
                 hcfg.vision_probe = [vp](const uint8_t* b, size_t n, int& gh, int& gw, int& nt, std::string& e) {
@@ -6605,6 +6607,8 @@ static int run_main(int argc, char** original_argv) {
                 hcfg.loop_zero_gates = engine.loop_zero_gates();
             }
             hcfg.drafter = dflash ? "dflash" : (mtp_k > 0 ? "mtp" : "none");
+            // A prompt the unified KV pool cannot hold is refused as HTTP 400 before any header is sent.
+            hcfg.kv_pool_capacity_tokens = [&engine] { return engine.kv_unified() ? engine.kv_pool_capacity_tokens() : 0; };
             if (vision_enc) {
                 xe2::Qwen4VisionEncoder* vp = vision_enc.get();
                 hcfg.vision_probe = [vp](const uint8_t* b, size_t n, int& gh, int& gw, int& nt, std::string& e) {

@@ -106,6 +106,10 @@ struct HttpServerConfig {
     std::function<xe2::Q4CaptureRefusalStats()> prefix_cache_refusals;
     // Unified KV pool scheduler counter. Null when the backend has no unified paged KV pool.
     std::function<uint64_t()> kv_pool_exhausted;
+    // Largest prompt+generation (tokens) the backend's unified KV pool can hold for one request; 0 or a null
+    // function = no limit beyond max_seq. A prompt that cannot fit is the client's input, so it is refused
+    // with HTTP 400 before any response header is sent, and max_tokens is clamped to what remains.
+    std::function<int()> kv_pool_capacity_tokens;
     bool vision = false;
     int vision_vram_mib = 0;
     int loop_depth = 1;
