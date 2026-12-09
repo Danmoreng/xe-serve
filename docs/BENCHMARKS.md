@@ -217,8 +217,8 @@ All `XeBit` KL/PPL numbers below were measured true-causally against the exact `
 - **Deep Stability & Production Hardening (`v0.3.2`):** Fixed full-vocab `topk_f32_stage1` coverage (`nwg=64/128` so tokens `>= 98,304` including `</think>` and `<|im_end|>` are always sampled cleanly in normal sampling and `TP=2`), per-slot recorded graph caches (`8` isolated slots for `--max-concurrent`), fail-closed `d_tp_err_` host check + 2-phase TP record-then-submit + bounded prefill CL cache, async `h2d()` lifetime audit gate, OpenAI `max_tokens` default + `ReasoningSplitter`-before-`StopStringFilter` + `reasoning_effort` + decoupled SSE queue + `POLLRDHUP` disconnect abort + `tests/audit_static.py` 6/6 static gates.
 - **Standalone Shared PLE Table Repo:** Published [`SergiioB/Qwen4-35B-A3B-PLE-Table`](https://huggingface.co/SergiioB/Qwen4-35B-A3B-PLE-Table) (`ngram_lm4_row128.bin`, `9.54 GiB`) so users switching tiers never re-download the PLE table.
 
-### Public Roadmap (Next)
-- **Serving & Memory:** Shared paged KV pool (`--kv-pool-tokens`) for 16-slot high-concurrency serving on single cards, dynamic prefix caching + live hybrid state snapshots, compressed `INT8` KV cache for `Qwen4-35B-A3B`, `TP=2` VRAM-sharded PLE (`0` bytes host RAM).
+### `v0.3`-Era Roadmap Follow-Up
+- **Serving & Memory:** The shared paged KV pool shipped as `--kv-pool-mb` (with `--kv-unified` enabled automatically where supported), alongside dynamic prefix caching, live hybrid state snapshots, compressed `INT8` KV cache for `Qwen4-35B-A3B`, and `TP=2` VRAM-sharded PLE.
 
 ## Performance on 1× Intel Arc Pro B70 (32 GB, 230 W)
 

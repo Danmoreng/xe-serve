@@ -66,7 +66,6 @@ docker run --rm --device /dev/dri --group-add "$(stat -c %g /dev/dri/renderD128)
 - `XE_DFLASH_NO_XMX_ATTN=1` — revert DFlash-2 attention to scalar split kernel
 - `XE_NO_I8_FAST_DEC=1` — revert `N >= 4096` W8A16 decode to `qwen4_i8_row_decode`
 - `XE_HC_SK8=1` — revert `M=1..8` decode HC to Split-K8 path
-- `XE_DFLASH_SERVE_ASYNC=0` — disable async `--serve` DFlash-2 replay pipelining
 - `XE_PLE_SCALAR=1` — force scalar `INT8_ROW128` host PLE decoding
 - `XE_HC_PRE_S16_MAX_M=0` / `XE_BF16_SMALLN_MAX_M=0` — disable small-`M` HC / BF16 GEMV dispatch
 

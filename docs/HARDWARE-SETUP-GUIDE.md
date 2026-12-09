@@ -272,7 +272,7 @@ Make the checkpoint with `tools/quantize_gemma4_12b_xebit4.py` (steps in [`AGENT
 | Speculative decode boost (Gemma-4 12B Dense) | `--dflash <dir> --dflash-k 4` | Drafter directory is required; `XE_G4DF_BATCH_VERIFY=1` is faster but not verified bit-exact |
 | Looped-Qwen4 concurrent serving | `--loop [dir] --loop-depth 2\|3 --max-concurrent 4` | Rejects `--tp > 1` fail-closed |
 | Opt-in RRIP-FP cache policy | `--moe-cache-policy rrip` | `-8%` trace misses on synthetic replay; `global` remains default |
-| Rollback toggles (`v0.10.0` diagnostics) | `XE_DFLASH_NO_XMX_ATTN=1`, `XE_NO_I8_FAST_DEC=1`, `XE_HC_SK8=1`, `XE_DFLASH_SERVE_ASYNC=0`, `XE_PLE_SCALAR=1` | Toggle individual `v0.10.0` paths for A/B comparison |
+| Rollback toggles (`v0.10.0` diagnostics) | `XE_DFLASH_NO_XMX_ATTN=1`, `XE_NO_I8_FAST_DEC=1`, `XE_HC_SK8=1`, `XE_PLE_SCALAR=1` | Toggle individual `v0.10.0` paths for A/B comparison |
 
 ---
 
