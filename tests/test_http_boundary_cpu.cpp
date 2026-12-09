@@ -155,6 +155,32 @@ void test_scalar_types(int port) {
     }
 }
 
+// --- options that would change the answer's shape are refused, not ignored ---------------------------
+
+void test_unsupported_shape_options(int port) {
+    const struct { const char* path; const char* body; const char* message; } bad[] = {
+        {"/v1/completions", R"({"prompt":"a","n":3})", "n is not supported"},
+        {"/v1/completions", R"({"prompt":"a","n":"1"})", "n is not supported"},
+        {"/v1/completions", R"({"prompt":"a","n":1.5})", "n is not supported"},
+        {"/v1/chat/completions", R"({"messages":[{"role":"user","content":"a"}],"n":2})", "n is not supported"},
+        {"/v1/completions", R"({"prompt":"a","best_of":4})", "best_of is not supported"},
+        {"/v1/completions", R"({"prompt":"a","echo":true})", "echo is not supported"},
+        {"/v1/completions", R"({"prompt":"a","echo":"yes"})", "echo is not supported"},
+        {"/v1/completions", R"({"prompt":"a","suffix":"b"})", "suffix is not supported"},
+    };
+    for (const auto& c : bad) {
+        const auto r = request(port, c.path, c.body);
+        check(status_of(r) == "HTTP/1.1 400 Bad Request", std::string("400 for ") + c.body, status_of(r));
+        check(has(body_of(r), c.message), std::string("message '") + c.message + "' for " + c.body, body_of(r));
+    }
+    check(g_backend.calls == 0, "a refused request never reaches the backend");
+    for (const char* body : {R"({"prompt":"a","n":1,"best_of":1,"echo":false,"suffix":null})",
+                             R"({"prompt":"a","n":null,"best_of":null,"echo":null})"}) {
+        const auto r = request(port, "/v1/completions", body);
+        check(status_of(r) == "HTTP/1.1 200 OK", std::string("200 for ") + body, body_of(r));
+    }
+}
+
 } // namespace
 
 int main() {
@@ -167,6 +193,8 @@ int main() {
 
     with_server(tok, HttpServerConfig{}, [](int port) {
         test_scalar_types(port);
+        g_backend.reset();
+        test_unsupported_shape_options(port);
     });
 
     if (g_failures) {

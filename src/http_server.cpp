@@ -1236,6 +1236,27 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
             return false;
         }
     }
+    // Options that change the shape of the answer cannot be ignored: n=3 used to return one choice.
+    // Only the value that matches what the server does (one plain completion) is accepted.
+    for (const char* key : {"n", "best_of"}) {
+        if (!jbody.has(key) || jbody.at(key).type == JsonVal::Null) continue;
+        const JsonVal& v = jbody.at(key);
+        if (v.type != JsonVal::Number || !v.is_int || v.i64 != 1) {
+            e.message = std::string(key) + " is not supported: xe-serve returns exactly one choice (omit it or pass 1)";
+            return false;
+        }
+    }
+    if (!is_chat) {
+        if (jbody.has("echo") && jbody.at("echo").type != JsonVal::Null &&
+            !(jbody.at("echo").type == JsonVal::Bool && !jbody.at("echo").b)) {
+            e.message = "echo is not supported (omit it or pass false)";
+            return false;
+        }
+        if (jbody.has("suffix") && jbody.at("suffix").type != JsonVal::Null) {
+            e.message = "suffix is not supported (omit it)";
+            return false;
+        }
+    }
     bool have_flag = false;
     if (!read_optional_bool(jbody, "stream", p.stream, have_flag, e.message)) return false;
     if (jbody.has("stream_options") && jbody.at("stream_options").type != JsonVal::Null) {

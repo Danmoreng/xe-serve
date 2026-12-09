@@ -13,6 +13,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 - **HTTP: a request knob of the wrong JSON type is refused instead of replaced by a default.** `"stream":"true"` used to return a plain body, `"max_tokens":"64"` generated up to the context limit, `"temperature":"0.2"` was dropped, and `"enable_thinking":"false"` left thinking on. `stream`, `stream_options`, `max_tokens`, `max_completion_tokens`, `temperature`, `top_p`, `top_k`, `seed`, `enable_thinking` and `chat_template_kwargs` now return HTTP 400 on every endpoint (chat, completions, Messages, Responses). `null` still means "unset". Anthropic `max_tokens` and Responses `max_output_tokens` behave the same.
+- **HTTP: `n`, `best_of`, `echo` and `suffix` are refused instead of ignored.** `"n":3` used to return one choice with HTTP 200. `n` and `best_of` accept only `1` (or `null`), `echo` only `false`, `suffix` only `null`; anything else returns HTTP 400.
 
 ---
 
