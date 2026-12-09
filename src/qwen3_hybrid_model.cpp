@@ -411,7 +411,6 @@ void Qwen3HybridEngine::load_kernels(const std::string& kernel_dir) {
     mod_gdn_ = l0_.load_module(kernel_dir, "qwen3_gdn", "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
     mod_dec_ = l0_.load_module(kernel_dir, "hf_int4_kernels_decode128", "-cl-std=CL3.0 -cl-mad-enable");
     mod_xmx_ = l0_.load_module(kernel_dir, "hf_int4_kernels", "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread");
-    mod_i8_128_ = l0_.load_module(kernel_dir, "qwen4_i8_tiers_decode128", "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt");
 
     k_embed_           = l0_.get_kernel(mod_xe2_, "embed_lookup_scale_bf16");
     k_res_add_         = l0_.get_kernel(mod_xe2_, "residual_add_bf16");

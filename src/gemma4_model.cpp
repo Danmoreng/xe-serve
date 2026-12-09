@@ -365,7 +365,6 @@ void Gemma4Engine::load_kernels(const std::string& kdir) {
     k_fwht128_actq16_     = l0_.get_kernel(mod_dpas_, "fused_fwht128_actq16");
     k_fwht64_actq16_      = l0_.get_kernel(mod_dpas_, "fused_fwht64_actq16");
     k_moe_i8_scatter_     = l0_.get_kernel(mod_dpas_, "hf_moe_i8_scatter");
-    k_moe_actq16_had128_  = l0_.get_kernel(mod_dpas_, "hf_moe_actq16_scatter_had128");
     k_moe_actq16_had64_   = l0_.get_kernel(mod_dpas_, "hf_moe_actq16_scatter_had64");
     k_moe_dpas_bf16_      = l0_.get_kernel(mod_dpas_, "hf_moe_dpas_tile_bf16");
 }

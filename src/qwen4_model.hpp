@@ -502,17 +502,12 @@ public:
     ze_kernel_handle_t k_hc_comb_norm_inj_ = nullptr;
     ze_kernel_handle_t k_hc_down_silu_inj_ = nullptr;
     ze_kernel_handle_t k_hc_up_mix_fused_  = nullptr;
-    ze_kernel_handle_t k_hc_down_silu_inj_i8_ = nullptr;
-    ze_kernel_handle_t k_hc_up_mix_fused_i8_  = nullptr;
     ze_kernel_handle_t k_i8_gemm_fast_        = nullptr;
-    ze_kernel_handle_t k_lm_head_i8_gemv_     = nullptr;
     ze_kernel_handle_t k_idx_score_xmx_       = nullptr;
     ze_kernel_handle_t k_hc_comb_norm_q8_inj_ = nullptr;
     ze_kernel_handle_t k_hc_comb_norm_q8_inj_ar_ = nullptr;
     ze_kernel_handle_t k_hc_comb_norm_q8_inj_ar_host_ = nullptr;
     ze_kernel_handle_t k_hc_comb_norm_inj_ar_host_ = nullptr;
-    ze_kernel_handle_t k_hc_down_i8_xmx_silu_ = nullptr;
-    ze_kernel_handle_t k_hc_up_i8_xmx_mix_    = nullptr;
     ze_kernel_handle_t k_gdn_conv_pre_        = nullptr;
     ze_kernel_handle_t k_gdn_conv_commit_     = nullptr;
     ze_kernel_handle_t k_hc_lr_actq8_         = nullptr;
@@ -613,7 +608,6 @@ public:
     ze_kernel_handle_t k_tp_rs_host_pipe_     = nullptr;
     ze_kernel_handle_t k_tp_ag_host_pipe_     = nullptr;
     ze_kernel_handle_t k_bf16_lin_ = nullptr;
-    ze_kernel_handle_t k_bf16_lin_xmx_ = nullptr;
     ze_kernel_handle_t k_bf16_gemm_fast_ = nullptr;
     ze_kernel_handle_t k_bf16_gemm_v2_   = nullptr;
     ze_kernel_handle_t k_bf16_gemv_m_    = nullptr;
@@ -650,8 +644,6 @@ public:
     ze_kernel_handle_t k_qsa_sparse_s1_ = nullptr;
     ze_kernel_handle_t k_qsa_sparse_s1_i8_ = nullptr;
     ze_kernel_handle_t k_qsa_tile8_union_  = nullptr;
-    ze_kernel_handle_t k_qsa_sparse_pre8_  = nullptr;
-    ze_kernel_handle_t k_router_topk8_ = nullptr;
     ze_kernel_handle_t k_moe_red_sh_ = nullptr;
     ze_kernel_handle_t k_moe_red_sh_inv_ = nullptr;
     ze_kernel_handle_t k_moe_red_sh_inv_w_ = nullptr;     // qwen4_moe_reduce_add_shared_inv_w_bf16 (256-GRF, 1 KiB/SG)
@@ -714,8 +706,6 @@ public:
     ze_kernel_handle_t k_moe_w4a8_tile128_ = nullptr;
     ze_kernel_handle_t k_moe_bscatter_ = nullptr;
     ze_kernel_handle_t k_moe_actq8_ = nullptr;
-    ze_kernel_handle_t k_moe_w4a8_dpas_ = nullptr;
-    ze_kernel_handle_t k_moe_w3a8_dpas_ = nullptr;
 
     std::unordered_map<int, void*> signs_by_k_;
     void* lm_head_bf16_ = nullptr;   // [V, 2048] BF16 (exact target!)
