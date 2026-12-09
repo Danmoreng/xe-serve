@@ -88,6 +88,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 - **Gemma-4 E4B review hardening:** XMX prefill/decode, LM-head, PLE, stage-2, shared-KV pruning and decode-fusion selection is explicitly gated to the validated E4B config so Gemma-4 12B and 26B-A4B keep their existing paths. Added CPU coverage for the gates, chunk validation and strict switch parsing, plus `tests/test_gemma4_e4b_xmx_parity.py` for GPU `ndiff=0` parity against the scalar pre-PR path.
+- Experimental paired BF16 KV reads for Qwen3 Hybrid DFlash-2 target Verify with `XE_Q3_VERIFY_SHARED_KV=1`. See [the opt-in build and verification instructions](docs/adr/ADR-006-qwen3-hybrid-gdn-dflash2.md#optional-shared-kv-verify).
 
 ## [0.12.0] - 2026-12-09
 

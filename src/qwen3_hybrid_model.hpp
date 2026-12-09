@@ -159,6 +159,7 @@ public:
     ze_kernel_handle_t k_tp_ar_host_small_ = nullptr;
     ze_kernel_handle_t k_tp_ar_host_pipe_ = nullptr;
     ze_kernel_handle_t k_attn_s2_ = nullptr;
+    ze_kernel_handle_t k_attn_verify_shared_kv_ = nullptr;
     ze_kernel_handle_t k_silu_mul_ = nullptr;
     ze_kernel_handle_t k_silu_mul_fwht_ = nullptr;
     ze_kernel_handle_t k_lm_head_xmx_ = nullptr;
@@ -375,7 +376,7 @@ private:
     void* d_draft_logits_ = nullptr;
 
     void load_kernels(const std::string& kernel_dir);
-    void load_config_and_weights(const std::string& model_dir);
+    void load_config_and_weights(const std::string& model_dir, const std::string& kernel_dir);
     void load_mtp_weights();
     void alloc_scratch_and_kv(int prefill_chunk, uint64_t auto_vram_bytes);
     ze_command_list_handle_t get_or_record_step(int M, int bucket, bool is_verify);
