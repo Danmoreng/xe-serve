@@ -28,6 +28,7 @@
 #include "cli_repl.hpp"
 #include "qwen4_prefill_checkpoint.hpp"
 #include "qwen4_interleave_policy.hpp"
+#include "qwen4_verify_rows.hpp"
 #include <cmath>
 #include <optional>
 #include "tokenizer.hpp"
@@ -2784,7 +2785,7 @@ private:
         std::array<int, max_rows> slot_ids{}, tokens{}, positions{}, next{};
         std::array<int, max_rows * 64> topk_ids{};
         std::array<float, max_rows * 64> topk_vals{};
-        const int cap = (engine_.max_decode_batch_ - slots) / drafting_slots;
+        const int cap = xe2::q4_spec_draft_cap(engine_.max_decode_batch_, slots, drafting_slots);
         int rows = 0;
         bool need_topk = false, need_full_vocab = false;
 
@@ -6505,7 +6506,7 @@ static int run_main(int argc, char** original_argv) {
                 req_decode_batch = std::max(req_decode_batch, std::min(32, max_concurrent * (mtp_k + 1)));
             }
             if (!dflash_dir.empty() && max_concurrent > 1 && max_concurrent <= 4) {
-                req_decode_batch = std::max(req_decode_batch, std::min(32, max_concurrent * (std::min(dflash_k, 7) + 1)));
+                req_decode_batch = std::max(req_decode_batch, std::min(xe2::kQ4ExactVerifyRows, max_concurrent * (std::min(dflash_k, 7) + 1)));
             }
         }
         if (prefill_chunk == 0 && !moe_cache.enabled && max_seq >= 4096 && l0.total_vram_bytes_ >= (20ULL << 30)) {

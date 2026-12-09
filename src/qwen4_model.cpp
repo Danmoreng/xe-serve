@@ -7350,7 +7350,7 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
 
     int commit_flag = is_verify ? 0 : 1;
     int save_flag   = is_verify ? 1 : 0;
-    const bool exact_m1 = is_verify && M > 8 && M <= kMaxSingleVerifyM;
+    const bool exact_m1 = q4_verify_exact_m1(is_verify, M);
 
     // Wave 4 D2 (fused decode TP AR) & T1 (prefill sequence-parallel HC) — default ON for TP > 1!
     static const bool no_fused_ar = env_flag_on("XE_NO_TP_FUSED_AR");
@@ -9685,7 +9685,7 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
     const int save = verify ? 1 : 0;
     // Same rule as the single-slot verify body: 9..16 verify rows run the kernels that reduce in M=1 order.
     // Rows are independent, so slots sharing the batch do not change a row's result.
-    const bool exact_m1 = verify && M > 8 && M <= kMaxSingleVerifyM;
+    const bool exact_m1 = q4_verify_exact_m1(verify, M);
     const auto span_size = [&](int row) {
         int n = 1;
         while (row + n < M && slot_ids[row + n] == slot_ids[row]) ++n;

@@ -8,6 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+- **Batched DFlash-2 diverged from serial greedy (issue #55):** with `--max-concurrent 2..4 --dflash`, a verify batch of 9..16 rows (two slots at `K = 4..7`) ran the non-exact `M > 8` kernels in the multi-slot verify body, so greedy output differed from serial (`ndiff > 0`; first divergent token 4 / 28 on short prompts, 58 / 42 at 8K with `--prefill-chunk 4096`). `forward_slots_batch(verify = true)` now passes the same `exact_m1` flag as the single-slot verify body to the PLE, Hyper-Connection, QKV, GDN-out, o_proj and MoE launches. Batches of 3 or 4 DFlash slots could reach 24..32 verify rows, where no exact kernel exists; the per-slot draft depth is now capped so a DFlash round never exceeds 16 rows (`3 slots: K <= 4`, `4 slots: K <= 3`) and the decode batch is sized to 16 rows. The shared rule lives in `src/qwen4_verify_rows.hpp` (`tests/test_qwen4_verify_rows_cpu.cpp`, GPU check `tests/test_qwen4_dflash_pair_parity.py`).
+
 ## [0.12.0] - 2026-12-09
 
 > **Upgrading from `v0.11.x`?** Start with [`docs/AGENT-UPGRADE-v0.12.0.md`](docs/AGENT-UPGRADE-v0.12.0.md). All **25 AOT kernel modules** (**75 files** across `bmg_g21`, `bmg_g31`, and SPIR-V) compile with **`0 B` register spills**.
