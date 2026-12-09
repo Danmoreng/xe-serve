@@ -368,6 +368,46 @@ static void test_rollback_refusal_keeps_books() {
     assert(check_pool_books(*f.rt, f.ranges) == 0);
 }
 
+// Snapshot capture and restore hand host buffers to asynchronous copies. When an exception unwinds past the
+// owner of those buffers (host memory pressure, a driver error), the copies must be drained first or the
+// device writes into freed heap.
+static void test_dma_guard_drains_on_unwind() {
+    xe2::L0Runtime rt(0);
+    sync_calls = 0;
+    { const xe2::L0Runtime::DmaUnwindGuard quiet(rt); }
+    assert(sync_calls.load() == 0); // a normal exit leaves the sync to the caller
+
+    try {
+        const xe2::L0Runtime::DmaUnwindGuard guard(rt);
+        throw std::runtime_error("bad_alloc stand-in");
+    } catch (const std::runtime_error&) {
+    }
+    assert(sync_calls.load() == 1);
+    assert(!rt.dma_fault_poisoned_);
+
+    // A guard created while another exception is already in flight does not drain for that one.
+    struct Outer {
+        xe2::L0Runtime& rt;
+        ~Outer() { const xe2::L0Runtime::DmaUnwindGuard inner(rt); }
+    };
+    try {
+        const Outer outer{rt};
+        throw std::runtime_error("outer");
+    } catch (const std::runtime_error&) {
+    }
+    assert(sync_calls.load() == 1);
+
+    // A list that cannot be drained is marked poisoned so teardown never frees memory the device still uses.
+    fail_sync_in = 0;
+    try {
+        const xe2::L0Runtime::DmaUnwindGuard guard(rt);
+        throw std::runtime_error("device lost");
+    } catch (const std::runtime_error&) {
+    }
+    fail_sync_in = -1;
+    assert(rt.dma_fault_poisoned_);
+}
+
 int main() {
     test_concurrent_vmem();
     std::puts("PASS: unified KV pool concurrent VMEM ownership invariants");
@@ -376,5 +416,7 @@ int main() {
     test_unmap_refusal_keeps_books();
     test_rollback_refusal_keeps_books();
     std::puts("PASS: unified KV pool grow is all-or-nothing and the books survive driver refusals");
+    test_dma_guard_drains_on_unwind();
+    std::puts("PASS: DMA unwind guard drains copies when an exception leaves their owner");
     return 0;
 }

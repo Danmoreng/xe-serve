@@ -2589,6 +2589,8 @@ Q4RankSnapshot Qwen4Engine::capture_rank_snapshot(int len, bool include_mtp) {
     l0_.sync();
     imm_dirty_ = false;
 
+    // `snap` holds the d2h destinations until the final sync below; an exception must not free them first.
+    const L0Runtime::DmaUnwindGuard dma_guard(l0_);
     const RankSnapshotSizes sizes(*this, len, include_mtp);
     Q4RankSnapshot snap;
     snap.len = len;
@@ -2685,7 +2687,9 @@ void Qwen4Engine::restore_rank_snapshot(const Q4RankSnapshot& snap, const std::v
     l0_.drain_deferred();
     ensure_slot_kv_capacity(active_slot_, snap.len);
     token_history_ = tokens;
-    // All source buffers belong to caller-owned `snap` and are synchronized by l0_.sync() below.
+    // All source buffers belong to caller-owned `snap` and are synchronized by l0_.sync() below. The caller
+    // may free `snap` once this throws, so an exception drains the copies first.
+    const L0Runtime::DmaUnwindGuard dma_guard(l0_);
     auto upload_vec = [&](void* dst, const std::vector<uint8_t>& src) {
         if (!src.empty()) {
             const void* ptr = src.data();
@@ -6031,7 +6035,7 @@ bool Qwen4Engine::can_layer_major_prefill() const {
 }
 
 void Qwen4Engine::check_not_poisoned() const {
-    if (fatal_dma_fault_) throw std::runtime_error("Fail-closed: engine poisoned after unrecoverable GPU DMA drain failure; restart process");
+    if (fatal_dma_fault_ || l0_.dma_fault_poisoned_) throw std::runtime_error("Fail-closed: engine poisoned after unrecoverable GPU DMA drain failure; restart process");
 }
 
 int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n_tokens, int chunk_size,

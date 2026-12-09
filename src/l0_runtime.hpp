@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -60,6 +61,28 @@ public:
     bool force_spirv_ = false;
     bool dma_fault_poisoned_ = false;
     bool try_drain_for_teardown() noexcept;
+
+    // Host memory passed to h2d() or d2h() must outlive the copies. A scope that owns such memory holds
+    // one of these: an exception leaving the scope drains the immediate list first. A list that cannot be
+    // drained is marked poisoned, so teardown never frees memory the device may still touch.
+    class DmaUnwindGuard {
+    public:
+        explicit DmaUnwindGuard(L0Runtime& rt) noexcept : rt_(rt), uncaught_(std::uncaught_exceptions()) {}
+        DmaUnwindGuard(const DmaUnwindGuard&) = delete;
+        DmaUnwindGuard& operator=(const DmaUnwindGuard&) = delete;
+        ~DmaUnwindGuard() {
+            if (std::uncaught_exceptions() <= uncaught_) return;
+            try {
+                rt_.sync();
+            } catch (...) {
+                rt_.dma_fault_poisoned_ = true;
+            }
+        }
+
+    private:
+        L0Runtime& rt_;
+        const int uncaught_;
+    };
     mutable bool spirv_notified_ = false;
     uint64_t total_vram_bytes_ = 0;
     bool vram_capped_ = false;
