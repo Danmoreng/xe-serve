@@ -271,8 +271,35 @@ Make the checkpoint with `tools/quantize_gemma4_12b_xebit4.py` (steps in [`AGENT
 | Speculative decode boost (Qwen4-35B) | `--dflash <dir> --dflash-k 7` | `XE_DFLASH_DEFER_CTX=1` is default (`-14.6%` `p8` TTFT) |
 | Speculative decode boost (Gemma-4 12B Dense) | `--dflash <dir> --dflash-k 4` | Drafter directory is required; `XE_G4DF_BATCH_VERIFY=1` is faster but not verified bit-exact |
 | Looped-Qwen4 concurrent serving | `--loop [dir] --loop-depth 2\|3 --max-concurrent 4` | Rejects `--tp > 1` fail-closed |
-| Opt-in RRIP-FP cache policy | `--moe-cache-policy rrip` | `-8%` trace misses on synthetic replay; `global` remains default |
+| Opt-in RRIP-FP cache policy | `--moe-cache-policy rrip` | Measured higher decode H2D on real text at `160` slots/layer; `global` remains default (Section 3A) |
 | Rollback toggles (`v0.10.0` diagnostics) | `XE_DFLASH_NO_XMX_ATTN=1`, `XE_NO_I8_FAST_DEC=1`, `XE_HC_SK8=1`, `XE_DFLASH_SERVE_ASYNC=0`, `XE_PLE_SCALAR=1` | Toggle individual `v0.10.0` paths for A/B comparison |
+
+---
+
+## 3A. Qwen4 MoE Cache-Policy Evidence (`v0.12.0`, Native Arc Pro B70)
+
+**`global` cross-layer LRU remains the default.** RRIP-FP remains opt-in through `--moe-cache-policy rrip`.
+
+Controlled measurement, one native **Arc Pro B70** (`bmg_g31`, device 1, no `--vram-cap`): `xe-serve v0.12.0` source build, official `v0.12.0` kernel pack, `Qwen4-35B-A3B-XeBit4.9`, `--moe-cache-slots 160` (`160` slots/layer-equivalent, `S=6400`), `--max-seq 8192`, `--kv-quant int8`, `--no-vision`, `--no-mtp`, greedy, `128` maximum generated tokens. Every row is the median of `n=3` fresh cold boots in strict `A B A B A B` order; brackets show the range. The control arm is explicit `--moe-cache-policy global`. No `--bench-depth` rows are used.
+
+| Real-text prompt (input tokens) | Policy | Decode tok/s, median [range] | Decode H2D GiB, median [range] | Greedy ndiff |
+|---|---:|---:|---:|---:|
+| Code review (`2,750`) | global LRU | `88.98 [84.37–91.27]` | `3.40 [3.40–3.40]` | `0` in `3/3` runs |
+| Code review (`2,750`) | RRIP-FP | `89.05 [87.72–91.10]` | `3.92 [3.92–3.92]` | `0` in `3/3` runs |
+| Prose continuation (`3,497`) | global LRU | `105.28 [104.75–105.46]` | `1.29 [1.29–1.29]` | `0` in `3/3` runs |
+| Prose continuation (`3,497`) | RRIP-FP | `105.80 [89.56–106.21]` | `1.49 [1.49–1.49]` | `0` in `3/3` runs |
+| Copy/edit (`3,991`) | global LRU | `108.61 [107.48–109.34]` | `1.06 [1.06–1.06]` | `0` in `3/3` runs |
+| Copy/edit (`3,991`) | RRIP-FP | `105.65 [98.54–108.53]` | `1.14 [1.14–1.14]` | `0` in `3/3` runs |
+
+RRIP-FP increased decode H2D traffic by **`+15.3%`** on code, **`+15.5%`** on prose, and **`+7.5%`** on copy/edit. It did not win any prompt kind on H2D, and copy/edit lost **`2.96 tok/s`** at the median. The default therefore stays `global`; this table is evidence for that decision, not a recommendation to enable RRIP.
+
+Reproduce with frozen prompt fixtures (`tests/fixtures/moe_policy_prompts/`):
+
+```bash
+python3 tools/bench_moe_policy.py --xe-serve <xe-serve-binary> --model <model_dir> \
+  --kernels <kernel_pack_dir> --out results.jsonl --device 0 \
+  --slots 160 --max-seq 8192 --max-tokens 128 --repeats 3
+```
 
 ---
 

@@ -8,6 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **Reproducible Qwen4 MoE cache-policy benchmark:** `tools/bench_moe_policy.py` plus frozen real-text code/prose/copy-edit fixtures, with a native Arc Pro B70 `v0.12.0` evidence table in the hardware guide. RRIP-FP remains opt-in; the `global` LRU default is unchanged after measuring higher decode H2D traffic under RRIP in all three prompt kinds.
+
 ## [0.12.0] - 2026-12-09
 
 > **Upgrading from `v0.11.x`?** Start with [`docs/AGENT-UPGRADE-v0.12.0.md`](docs/AGENT-UPGRADE-v0.12.0.md). All **25 AOT kernel modules** (**75 files** across `bmg_g21`, `bmg_g31`, and SPIR-V) compile with **`0 B` register spills**.
