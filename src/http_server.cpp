@@ -212,21 +212,26 @@ bool is_public_route(const HttpRequest& req) {
 
 constexpr size_t kMaxHeaderBytes = 64 * 1024;
 constexpr size_t kMaxBodyBytes = 16 * 1024 * 1024;
-// Total budget for reading one request (headers + body). The per-recv socket timeout alone lets a
-// trickle feed hold a worker thread for as long as it likes; this bounds it.
-constexpr double kMaxRequestReadSeconds = 300.0;
+// Budgets for reading one request. The per-recv socket timeout alone lets a trickle feed hold a worker
+// thread for as long as it likes; these bound it (HttpServerConfig documents the defaults).
+struct ReadLimits {
+    double header_seconds = 15.0;  // until the request line and headers are complete
+    double request_seconds = 300.0; // until the body is complete (counted from the start of the read)
+};
 
 // Returns 0 on success, or HTTP status code (400/408/413, 503 while the server is stopping) on error.
 int read_http_request(int fd, HttpRequest& req, std::string& read_ahead, size_t max_body_bytes = kMaxBodyBytes,
-                      const std::string& api_key = "") {
+                      const std::string& api_key = "", const ReadLimits& limits = {}) {
     std::string raw;
     raw.swap(read_ahead);
     raw.reserve(4096);
     char buf[4096];
     size_t hdr_end = raw.find("\r\n\r\n");
     const auto t_start = std::chrono::steady_clock::now();
+    bool headers_done = false;
     auto read_expired = [&]() {
-        return std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count() > kMaxRequestReadSeconds;
+        const double budget = headers_done ? limits.request_seconds : limits.header_seconds;
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count() > budget;
     };
     // Waits for the next bytes in short slices so a shutdown is noticed even when the peer never
     // sends anything (a blocking recv would hold its thread, and the drain, for the socket timeout).
@@ -256,6 +261,7 @@ int read_http_request(int fd, HttpRequest& req, std::string& read_ahead, size_t 
         if (hdr_end == std::string::npos && raw.size() > kMaxHeaderBytes) return 413;
     }
     if (hdr_end > kMaxHeaderBytes) return 413;
+    headers_done = true;
 
     std::string hdr_block = raw.substr(0, hdr_end);
     std::string rest = raw.substr(hdr_end + 4);
@@ -2399,13 +2405,14 @@ int run_openai_http_server(
     auto handle_client = [&](int cfd) {
         xe2::run_http_connection(cfd, stop_requested,
             [&](int fd, HttpRequest& req, std::string& ra) {
-                return read_http_request(fd, req, ra, cfg.max_body_bytes, cfg.api_key);
+                return read_http_request(fd, req, ra, cfg.max_body_bytes, cfg.api_key,
+                                           ReadLimits{cfg.header_timeout_seconds, cfg.request_timeout_seconds});
             },
             handle_request, [&](int rc) {
             if (rc == 413) send_http_error(cfd, 413, "Payload Too Large", "Request exceeds size limit", cfg.cors_origin);
             else if (rc == 408) send_http_error(cfd, 408, "Request Timeout", "Timed out while reading the request", cfg.cors_origin);
             else send_http_error(cfd, 400, "Bad Request", "Malformed HTTP request", cfg.cors_origin);
-        });
+        }, cfg.keep_alive_idle_seconds);
     };
 
     const size_t workers = (size_t)std::max(8, cfg.max_concurrent * 4);

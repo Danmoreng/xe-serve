@@ -22,9 +22,11 @@
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 using namespace http_test;
 
@@ -57,6 +59,7 @@ struct Backend {
     std::atomic<int> calls{0};
     std::atomic<int> tokens{2};       // tokens emitted per request
     std::atomic<bool> fail{false};    // throw std::runtime_error instead of generating
+    std::atomic<int> token_ms{0};     // pause before each token
     GenerateRequest last;             // copy of the most recent request
     std::mutex mu;
 
@@ -64,6 +67,7 @@ struct Backend {
         calls = 0;
         tokens = 2;
         fail = false;
+        token_ms = 0;
     }
     GenerateStats run(const GenerateRequest& req, const TokenCallback& cb) {
         {
@@ -75,6 +79,7 @@ struct Backend {
         GenerateStats s;
         s.prompt_tokens = (int)req.prompt_ids.size();
         for (int i = 0; i < tokens && i < req.max_tokens; ++i) {
+            if (token_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(token_ms));
             ++s.completion_tokens;
             if (!cb(0, nullptr)) break;
         }
@@ -386,6 +391,66 @@ void test_sampling_ranges(int port) {
     check(g_backend.last.sampling.temperature == 2.0f, "temperature 2 reaches the backend unchanged");
 }
 
+// --- idle and slow sockets cannot starve the worker pool -------------------------------------------------
+
+double seconds_since(std::chrono::steady_clock::time_point t0) {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+}
+
+void test_idle_sockets(int port) {
+    constexpr int kWorkers = 8; // max(8, 4 x max_concurrent) with max_concurrent = 1
+    std::vector<std::unique_ptr<Client>> idle;
+    for (int i = 0; i < kWorkers; ++i) idle.push_back(std::make_unique<Client>(port));
+    // Half of them have sent a request line and no more: a slow header, not just a silent socket.
+    for (int i = 0; i < kWorkers; i += 2) idle[(size_t)i]->send("GET /health HTTP/1.1\r\nHost: localhost\r\n");
+
+    // A ninth caller with a real request waits for a free worker for at most the header timeout (1 s here).
+    const auto t0 = std::chrono::steady_clock::now();
+    Client real(port);
+    real.send(health);
+    const auto answer = real.response();
+    const double waited = seconds_since(t0);
+    check(status_of(answer) == "HTTP/1.1 200 OK", "a real request is served while 8 sockets sit idle", answer);
+    check(waited < 3.0, "the real request waits no longer than the header timeout", std::to_string(waited) + " s");
+
+    // Every idle socket was told why and closed.
+    for (auto& c : idle) {
+        const auto got = c->until_closed();
+        check(has(got, "408 Request Timeout"), "an idle socket gets 408 and is closed", got);
+    }
+}
+
+void test_slow_phases_are_not_cut(int port) {
+    // The header budget ends with the headers: a body that arrives later than that is still read.
+    {
+        const std::string body = R"({"prompt":"a"})";
+        Client c(port);
+        c.send("POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n");
+        std::this_thread::sleep_for(1500ms);
+        c.send(body);
+        const auto r = c.response();
+        check(status_of(r) == "HTTP/1.1 200 OK", "a body that arrives after the header timeout is still served", r);
+    }
+    // A stream that runs longer than every read budget is not cut either.
+    {
+        g_backend.tokens = 5;
+        g_backend.token_ms = 500; // 2.5 s of generation against a 1 s header timeout
+        const auto r = stream_to_end(port, "/v1/completions", R"({"prompt":"a","stream":true})");
+        check(has(r, "[DONE]"), "a stream longer than the header timeout completes", r);
+        g_backend.reset();
+    }
+    // A finished connection that sends nothing more is closed after the keep-alive idle time.
+    {
+        Client c(port);
+        c.send(health);
+        check(status_of(c.response()) == "HTTP/1.1 200 OK", "keep-alive connection serves its request");
+        const auto t0 = std::chrono::steady_clock::now();
+        c.until_closed();
+        check(seconds_since(t0) < 3.0, "an idle kept-alive connection is closed after the idle timeout",
+              std::to_string(seconds_since(t0)) + " s");
+    }
+}
+
 // --- CORS preflight accepts the headers the official SDKs send from a browser; the origin stays as configured -----
 
 std::string preflight(int port, const std::string& request_headers, const std::string& origin = "https://app.example") {
@@ -559,6 +624,16 @@ int main() {
         HttpServerConfig cfg;
         cfg.api_key = "sekret";
         with_server(tok, cfg, [](int port) { test_auth_before_body(port); });
+    }
+
+    {
+        HttpServerConfig cfg;
+        cfg.header_timeout_seconds = 1.0;
+        cfg.keep_alive_idle_seconds = 1.0;
+        with_server(tok, cfg, [](int port) {
+            test_idle_sockets(port);
+            test_slow_phases_are_not_cut(port);
+        });
     }
 
     {
