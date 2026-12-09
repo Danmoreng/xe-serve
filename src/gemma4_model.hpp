@@ -133,6 +133,7 @@ public:
     int dec_split_len_ = 512;                              // keys per split-K block of the XMX decode kernel
     ze_kernel_handle_t k_attn_pre_swa_xmx_d256_ = nullptr; // sliding-window XMX prefill (BF16 ring K/V) // full-attention XMX prefill (separate BF16 K/V)
     bool attn_pre_xmx_ = true;
+    bool ts_decode_ = false;
     ze_kernel_handle_t k_ple_project_ = nullptr;
     ze_kernel_handle_t k_ple_inputs_ = nullptr;
     ze_kernel_handle_t k_ple_gate_ = nullptr;

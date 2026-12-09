@@ -184,7 +184,7 @@ void Gemma4MtpDrafter::propose(int token, int anchor_pos, int count, int* out) {
     const int bucket = Gemma4Engine::decode_bucket(anchor_pos - 1);
     {
         // XE_SERVE_TS_PROFILE=1 XE_G4_TS_DECODE=1: per-kernel GPU time of each draft.
-        const bool ts_prof = l0_.ts_enabled_ && std::getenv("XE_G4_TS_DECODE") != nullptr;
+        const bool ts_prof = l0_.ts_enabled_ && target_.ts_decode_;
         if (ts_prof) { l0_.sync(); l0_.ts_begin(); }
         const auto t0 = std::chrono::steady_clock::now();
         enqueue_propose(bucket, target_hidden_row_, count);
