@@ -8,6 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+- **Thinking-off structured output (Issue `#77`):** when the chat template has already closed the empty reasoning block, the structured-output request now carries a hard CPU-sampling veto for the special `</think>` control token. Constrained output therefore cannot leak that token even if the model distribution favors it before the first JSON token; the thinking-on reasoning-to-JSON handoff is unchanged. Covered by the CPU-only `test_thinking_close_mask_cpu` regression suite.
+
 ## [0.12.0] - 2026-12-09
 
 > **Upgrading from `v0.11.x`?** Start with [`docs/AGENT-UPGRADE-v0.12.0.md`](docs/AGENT-UPGRADE-v0.12.0.md). All **25 AOT kernel modules** (**75 files** across `bmg_g21`, `bmg_g31`, and SPIR-V) compile with **`0 B` register spills**.

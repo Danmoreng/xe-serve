@@ -1369,6 +1369,11 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
                 const bool inkling = cfg.model_family == "inkling2" || cfg.model_family == "inkling2_loop";
                 const int thinking_start = is_chat && inkling && p.chat_opt.enable_thinking &&
                     p.chat_opt.effort != ThinkEffort::Off ? tok.token_to_id(rsplit.start_tag()) : -1;
+                // In a pre-closed reasoning prompt the close control token is impossible in the
+                // continuation. Structured requests always use full-vocabulary CPU selection, so
+                // this veto is exact there (including while the grammar is in its reasoning phase).
+                if (prompt_reasoning == PromptReasoning::Closed)
+                    greq.sampling.suppressed_token_id = greq.thinking_close_id;
                 greq.structured = std::make_shared<xe2::StructuredOutput>(format, tok,
                     vocab_cache->vocab, starts_in_thinking, rsplit.end_tag(), thinking_start);
             }

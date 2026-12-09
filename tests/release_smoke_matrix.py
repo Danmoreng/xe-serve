@@ -123,6 +123,7 @@ def main():
         ("test_qwen3_hybrid_layout_cpu", ["tests/test_qwen3_hybrid_layout_cpu.cpp"], []),
         ("test_i8_tiers_and_prefix", ["tests/test_i8_tiers_and_prefix.cpp"], ["-lpthread"]),
         ("test_reasoning_splitter_cpu", ["tests/test_reasoning_splitter_cpu.cpp", "src/tokenizer.cpp"], []),
+        ("test_thinking_close_mask_cpu", ["tests/test_thinking_close_mask_cpu.cpp", "src/tokenizer.cpp", "src/qwen4_vision.cpp", "src/structured_output.cpp"], ["-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections", "-lpthread"]),
         ("test_thinking_budget_cpu", ["tests/test_thinking_budget_cpu.cpp"], []),
         ("test_tool_call_reasoning_cpu", ["tests/test_tool_call_reasoning_cpu.cpp", "src/tokenizer.cpp", "src/qwen4_vision.cpp", "src/structured_output.cpp"], ["-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections", "-lpthread"]),
         ("test_ngram_nvme_cpu", ["tests/test_ngram_nvme_cpu.cpp"], ["-lpthread"]),
