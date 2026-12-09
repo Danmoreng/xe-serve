@@ -25,6 +25,8 @@ Code-only patch release. Uses the `v0.11.0` kernel pack unchanged.
 
 ### Verified on 2x Arc Pro B70
 - `tests/release_smoke_matrix.py --tp2`: all functional checks passed, `ndiff = 0` against the `v0.11.0` binary.
+- Greedy output identical to `v0.11.0` on 8 prompts in each of MTP, DFlash-2 and TP=2.
+- Speed, one short prompt, serial, one B70, alternating runs: median prefill 1000.7 (`v0.11.0`, n=8) vs 999.9 tok/s (`v0.11.1`, n=10). Both versions had slow outliers near 700 tok/s, which also tripped the matrix's single-sample 5% regression check once.
 - Forced KV-pool exhaustion: one request returned the pool error, the other completed, the server stayed up and served both again.
 - Not tested: `#71` crash reproduction (it did not reproduce on `v0.11.0` here), B50/B60/B65, structured speculative decoding.
 
