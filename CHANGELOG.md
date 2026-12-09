@@ -8,6 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+- **Unified KV pool: growing a slot is all-or-nothing.** `ensure_slot_kv_capacity` mapped each K/V/scale/index range of a slot one at a time. When the pool or the driver refused a page part-way, the pages already mapped stayed mapped, `mapped_kv_tokens` did not describe them, the idle-slot evictor skipped the slot (`mapped_kv_tokens == 0`), and a later smaller grow could claim a coverage the later layers did not have. `L0Runtime::vmem_ensure_mapped_all` now maps every range of the request or none and rolls back on a refusal. `vmem_unmap_all` also keeps its book-keeping exact when the driver refuses an unmap (it used to keep the old mapped count and unmap pages that were already gone on retry). Covered by `tests/test_kv_pool_concurrency_cpu.cpp` with driver fault injection and a double-map/double-unmap detector.
+
 ## [0.12.0] - 2026-12-09
 
 > **Upgrading from `v0.11.x`?** Start with [`docs/AGENT-UPGRADE-v0.12.0.md`](docs/AGENT-UPGRADE-v0.12.0.md). All **25 AOT kernel modules** (**75 files** across `bmg_g21`, `bmg_g31`, and SPIR-V) compile with **`0 B` register spills**.

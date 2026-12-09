@@ -9390,60 +9390,33 @@ void Qwen4Engine::ensure_slot_kv_capacity(int slot_id, int needed_tokens) {
     const size_t mtp_kv_bytes  = (size_t)req_tok * cfg_.num_kv_heads * row.data;
     const size_t mtp_sc_bytes  = (size_t)req_tok * cfg_.num_kv_heads * row.scale;
 
-    auto calc_needed = [&]() -> size_t {
-        size_t need = 0;
-        for (size_t l = 0; l < st.vm_k_cache.size(); ++l) {
-            if (st.vm_k_cache[l] < 0) continue;
-            need += l0_.vmem_needed_chunks(st.vm_k_cache[l], kv_bytes);
-            need += l0_.vmem_needed_chunks(st.vm_v_cache[l], kv_bytes);
-            need += l0_.vmem_needed_chunks(st.vm_idx_k_pool[l], pool_bytes);
-            if (kv_scaled()) {
-                need += l0_.vmem_needed_chunks(st.vm_k_scale[l], scale_bytes);
-                need += l0_.vmem_needed_chunks(st.vm_v_scale[l], scale_bytes);
-            }
-        }
-        if (st.vm_mtp_k_cache >= 0) {
-            need += l0_.vmem_needed_chunks(st.vm_mtp_k_cache, mtp_kv_bytes);
-            need += l0_.vmem_needed_chunks(st.vm_mtp_v_cache, mtp_kv_bytes);
-            need += l0_.vmem_needed_chunks(st.vm_mtp_idx_k_pool, pool_bytes);
-            if (kv_scaled()) {
-                need += l0_.vmem_needed_chunks(st.vm_mtp_k_scale, mtp_sc_bytes);
-                need += l0_.vmem_needed_chunks(st.vm_mtp_v_scale, mtp_sc_bytes);
-            }
-        }
-        return need;
-    };
-
-    const size_t need_chunks = calc_needed();
-    while (l0_.vmem_available_chunks() < need_chunks) {
-        if (!kv_evict_idle_cb_ || !kv_evict_idle_cb_()) {
-            throw Q4KvPoolExhausted(slot_id, req_tok, kv_pool_free_tokens(), kv_pool_capacity_tokens());
-        }
-    }
-
-    auto map_or_throw = [&](int rid, size_t b) {
-        while (rid >= 0 && !l0_.vmem_ensure_mapped(rid, b)) {
-            if (kv_evict_idle_cb_ && kv_evict_idle_cb_()) continue;
-            throw Q4KvPoolExhausted(slot_id, req_tok, kv_pool_free_tokens(), kv_pool_capacity_tokens());
-        }
+    // One transaction over every range of the slot: the pool maps all of them or none, so a failed grow
+    // never leaves a half-mapped slot that mapped_kv_tokens does not describe.
+    std::vector<L0Runtime::VmemGrow> grows;
+    grows.reserve(st.vm_k_cache.size() * 5 + 5);
+    const auto grow = [&](int range_id, size_t bytes) {
+        if (range_id >= 0) grows.push_back({range_id, bytes});
     };
     for (size_t l = 0; l < st.vm_k_cache.size(); ++l) {
         if (st.vm_k_cache[l] < 0) continue;
-        map_or_throw(st.vm_k_cache[l], kv_bytes);
-        map_or_throw(st.vm_v_cache[l], kv_bytes);
-        map_or_throw(st.vm_idx_k_pool[l], pool_bytes);
+        grow(st.vm_k_cache[l], kv_bytes);
+        grow(st.vm_v_cache[l], kv_bytes);
+        grow(st.vm_idx_k_pool[l], pool_bytes);
         if (kv_scaled()) {
-            map_or_throw(st.vm_k_scale[l], scale_bytes);
-            map_or_throw(st.vm_v_scale[l], scale_bytes);
+            grow(st.vm_k_scale[l], scale_bytes);
+            grow(st.vm_v_scale[l], scale_bytes);
         }
     }
-    if (st.vm_mtp_k_cache >= 0) {
-        map_or_throw(st.vm_mtp_k_cache, mtp_kv_bytes);
-        map_or_throw(st.vm_mtp_v_cache, mtp_kv_bytes);
-        map_or_throw(st.vm_mtp_idx_k_pool, pool_bytes);
-        if (kv_scaled()) {
-            map_or_throw(st.vm_mtp_k_scale, mtp_sc_bytes);
-            map_or_throw(st.vm_mtp_v_scale, mtp_sc_bytes);
+    grow(st.vm_mtp_k_cache, mtp_kv_bytes);
+    grow(st.vm_mtp_v_cache, mtp_kv_bytes);
+    grow(st.vm_mtp_idx_k_pool, pool_bytes);
+    if (kv_scaled()) {
+        grow(st.vm_mtp_k_scale, mtp_sc_bytes);
+        grow(st.vm_mtp_v_scale, mtp_sc_bytes);
+    }
+    while (!l0_.vmem_ensure_mapped_all(grows)) {
+        if (!kv_evict_idle_cb_ || !kv_evict_idle_cb_()) {
+            throw Q4KvPoolExhausted(slot_id, req_tok, kv_pool_free_tokens(), kv_pool_capacity_tokens());
         }
     }
 
