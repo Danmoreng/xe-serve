@@ -3604,7 +3604,8 @@ private:
                 int k_want = std::min(mtp_k_, std::min(remaining - 1, engine_.max_seq_ - j->cur_pos - 2));
                 if (!j->mtp_primed || k_want <= 0) {
                     int next_tok = 0;
-                    engine_.forward_batch(&j->cur_tok, &j->cur_pos, 1, &next_tok, true, nullptr, false);
+                    engine_.forward_batch(&j->cur_tok, &j->cur_pos, 1, &next_tok, true, nullptr, false,
+                                          /*compute_topk=*/do_sample && !j->full_vocab);
                     if (j->req.structured) {
                         ensure_full_rows(1);
                         engine_.read_all_logits(full_logits.data(), 1);
@@ -3674,7 +3675,8 @@ private:
                 std::vector<int> v_toks(M_ver), v_pos(M_ver), v_next(M_ver);
                 v_toks[0] = j->cur_tok; v_pos[0] = j->cur_pos;
                 for (int d = 0; d < k_want; ++d) { v_toks[1 + d] = draft_toks[d]; v_pos[1 + d] = j->cur_pos + 1 + d; }
-                engine_.forward_batch(v_toks.data(), v_pos.data(), M_ver, v_next.data(), true, nullptr, true);
+                engine_.forward_batch(v_toks.data(), v_pos.data(), M_ver, v_next.data(), true, nullptr, true,
+                                      /*compute_topk=*/do_sample && !j->full_vocab);
                 std::optional<xe2::HostScope> accept_phase(std::in_place, xe2::HostPhase::Accept);
                 int n_acc = 0, bonus = 0;
                 if (j->req.structured) {
@@ -3776,15 +3778,21 @@ private:
             }
 
             next_toks.assign(M, 0);
+            // The GPU top-64 is read only for rows that sample from it; greedy, logprobs, penalties and structured rows do not.
+            bool need_topk = false;
+            for (int m = 0; m < M; ++m) {
+                const auto& jm = active[dec_indices[m]];
+                need_topk |= jm->req.sampling.needs_cpu_selection() && !jm->full_vocab;
+            }
             if (M == 1) {
                 // Single active user fallback (serial recorded-graph M=1 step)
                 engine_.select_slot(slot_ids[0]);
-                engine_.forward_batch(&tok_ids[0], &cur_positions[0], 1, &next_toks[0], true, nullptr, false);
+                engine_.forward_batch(&tok_ids[0], &cur_positions[0], 1, &next_toks[0], true, nullptr, false, need_topk);
             } else {
                 // Multi-user continuous batching: ALL weights shared across M concurrent users!
-                engine_.forward_slots_batch(slot_ids.data(), tok_ids.data(), cur_positions.data(), M, next_toks.data(), true);
+                engine_.forward_slots_batch(slot_ids.data(), tok_ids.data(), cur_positions.data(), M, next_toks.data(), need_topk);
             }
-            engine_.read_topk_logits(M, 64, topk_vals.data(), topk_idxs.data());
+            if (need_topk) engine_.read_topk_logits(M, 64, topk_vals.data(), topk_idxs.data());
 
             std::vector<std::pair<size_t, std::exception_ptr>> to_remove;
             for (int m = 0; m < M; ++m) {

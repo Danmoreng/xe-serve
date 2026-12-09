@@ -8,6 +8,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Performance
+
+- **Qwen4 greedy decode no longer computes or records the GPU top-64 pass.** `run_qwen4_session` and the server's plain M=1 / batched decode left `compute_topk` at its default (`true`), so every greedy token ran `qwen4_topk64_s1/s2` and the CLI recorded extra M=1 replay graphs during decode (warmup only records the non-top-k variant for greedy). `compute_topk` now follows the sampler: only temperature>0 with `--top-k 1..64` (no logprobs, penalties or structured output) computes it. Measured on 1x Arc Pro B70, Qwen4-35B-A3B XeBit4.9, serial greedy, 255 decode tokens, 6 interleaved A/B pairs in one binary: sync time `7.576 -> 7.493 ms/token` (median, paired difference `0.075 ms`, range `0.019-0.132`), decode-window graph records `2 -> 0`, token IDs identical (`ndiff = 0`). Gate: `tests/release_smoke_matrix.py` S2a2 requires `record=0` in the decode host profile.
+
 ## [0.12.0] - 2026-12-09
 
 > **Upgrading from `v0.11.x`?** Start with [`docs/AGENT-UPGRADE-v0.12.0.md`](docs/AGENT-UPGRADE-v0.12.0.md). All **25 AOT kernel modules** (**75 files** across `bmg_g21`, `bmg_g31`, and SPIR-V) compile with **`0 B` register spills**.
