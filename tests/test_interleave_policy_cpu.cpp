@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // GPU-free checks for the prefill/decode interleaving policy of Qwen4BatchScheduler
 // (src/qwen4_interleave_policy.hpp, header-only, no Level Zero).
 //

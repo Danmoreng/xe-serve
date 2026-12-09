@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 xe-serve contributors
+
 """
 Side-by-side HTML5 Canvas game generation sweep: Unlooped (T=1) vs Looped (T=3).
 Saves exact standalone HTML files + metrics JSON (tok/s, completion tokens, wall time,

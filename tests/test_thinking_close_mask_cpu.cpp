@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // CPU-only regression for the thinking-off reasoning-close veto in constrained decoding.
 //
 // A qwen4 chat prompt with enable_thinking=false already contains a closed empty <think></think>

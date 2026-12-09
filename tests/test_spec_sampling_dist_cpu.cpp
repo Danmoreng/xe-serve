@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // GPU-free check that sampled speculative verification keeps the target distribution (src/sampler.hpp).
 //
 //   g++ -std=c++20 -O2 -Wall -Wextra -Werror -Isrc tests/test_spec_sampling_dist_cpu.cpp -o /tmp/test_spec_dist && /tmp/test_spec_dist

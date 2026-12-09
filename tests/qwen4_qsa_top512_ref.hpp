@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // CPU reference and adversarial score rows for the QSA top-512 selector
 // (kernels/qwen4_ops.cl: qwen4_qsa_topk512_hist + qwen4_qsa_topk512_select).
 // Used by tests/test_qwen4_qsa_top512_cpu.cpp and the GPU test tests/test_qwen4_qsa_top512.cpp.

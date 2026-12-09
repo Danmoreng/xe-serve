@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // GPU-free tests for add-on resolution (bare --loop / --dflash), the registry pins and the --loop VRAM formula.
 //   g++ -std=c++20 -O2 -Wall -Wextra -Isrc tests/test_addons.cpp src/safetensors.cpp -o /tmp/test_addons && /tmp/test_addons
 #include "addons.hpp"

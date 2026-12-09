@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // GPU-free test of the cached-MoE decode router readback ordering (src/qwen4_moe_route_order.hpp).
 //   g++ -std=c++20 -O2 -Wall -Wextra -Isrc tests/test_moe_route_order_cpu.cpp -o test_moe_route_order_cpu
 #include "../src/qwen4_moe_route_order.hpp"

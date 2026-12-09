@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 xe-serve contributors
+
 """Greedy speculative-decoding parity sweep for Qwen4 (needs a checkpoint and a GPU).
 
 Every cell starts one server, sends C requests at once (at least two distinct prompts per cell), and compares

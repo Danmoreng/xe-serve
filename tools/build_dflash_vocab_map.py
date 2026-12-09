@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 xe-serve contributors
+
 """Build a raw little-endian int32 file for xe-serve ``--dflash-vocab-map``.
 
 The compact draft head keeps the first ``--top-v`` ids in this file (32768 or 65536

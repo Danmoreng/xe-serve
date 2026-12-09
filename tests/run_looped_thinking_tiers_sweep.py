@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 xe-serve contributors
+
 """
 Unlimited-Reasoning Thinking-Tier Sweep: Unlooped (T=1) vs Looped (T=3)
 across ALL 4 native Qwen4 thinking tiers (off, low, high, xhigh).

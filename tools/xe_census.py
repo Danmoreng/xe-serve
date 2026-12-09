@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 xe-serve contributors
+
 """
 xe_census.py — Unified, fail-closed tensor header census for XeBit safetensors
 checkpoints and GGUF files.

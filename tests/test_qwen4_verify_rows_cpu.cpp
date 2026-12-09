@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // GPU-free checks for the Qwen4 verify-row budget (src/qwen4_verify_rows.hpp).
 //
 //   g++ -std=c++20 -O2 -Wall -Wextra -Werror -Isrc tests/test_qwen4_verify_rows_cpu.cpp -o /tmp/test_q4_verify_rows && /tmp/test_q4_verify_rows

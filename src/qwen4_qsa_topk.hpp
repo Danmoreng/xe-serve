@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #pragma once
 // Launch shape of the QSA top-512 selector (kernels/qwen4_ops.cl: qwen4_qsa_topk512_hist, _collect, _select).
 // Pure host logic, covered by tests/test_qwen4_qsa_top512_cpu.cpp.

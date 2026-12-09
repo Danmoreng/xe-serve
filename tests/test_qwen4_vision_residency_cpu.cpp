@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // CPU-only validation for the Qwen4 vision weight-residency planner (--vision-residency vram|ram).
 // No GPU, no Level Zero headers: the planner is pure arithmetic over Qwen4VisionConfig.
 //   g++ -std=c++20 -O2 -Wall -Wextra -Werror -Isrc tests/test_qwen4_vision_residency_cpu.cpp -o /tmp/test_vision_residency_cpu

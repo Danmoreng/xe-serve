@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // GPU A/B test for --vision-residency (Issue #81).
 //
 // On one device it checks that:

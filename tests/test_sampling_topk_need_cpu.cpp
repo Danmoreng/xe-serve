@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // The GPU top-64 pass is only worth its kernels when the sampler reads it back (read_topk_logits).
 // run_qwen4_session passes SamplingParams::uses_gpu_topk() as compute_topk, so this table is the contract:
 // greedy decode skips the pass, and every request that samples from the GPU list still gets it.

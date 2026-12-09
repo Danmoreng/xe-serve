@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // GPU-free ordering logic for the cached-MoE decode router readback (--moe-cache-slots).
 //
 // Blocking order (default): router -> D2H ids -> full-device sync -> plan + copies -> shared expert -> routed kernels.

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // GPU kernel conformance test for the Qwen3.8-Flash-Next (qwen4_exp_text) kernel port.
 //
 // Exercises the parameterized Qwen4 kernels on one Level Zero device against CPU references and against the

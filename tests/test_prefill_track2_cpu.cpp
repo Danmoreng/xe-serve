@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // CPU sub-group emulator checks for the prefill kernels of the MoE gate_up path (fused W4A8 gate_up + SiLU +
 // FWHT-128 + actq8 family, gather, weighted reduce, bucketing) and of the HC prefill projections (W8A16 and the
 // opt-in W8A8 pair). No GPU and no Level Zero.

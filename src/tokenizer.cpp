@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #include "tokenizer.hpp"
 #include "gemma_tool_format.hpp"
 #include "json_mini.hpp"

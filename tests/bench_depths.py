@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 xe-serve contributors
+
 """Depth scaling benchmark (model-card default sampling) for xe-serve."""
 import argparse
 import re

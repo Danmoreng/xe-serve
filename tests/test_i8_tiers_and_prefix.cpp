@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // CPU golden test for the W8A16 INT8 checkpoint tiers (src/qwen4_i8_tiers.hpp) and the Tier-2
 // system-boundary prefix-cache checkpoints (src/qwen4_prefix_cache.hpp). No GPU, no Level Zero: it
 // exercises the same tag validation, config declaration, TP slicing and reference math that

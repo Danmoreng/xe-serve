@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 xe-serve contributors
+
 """Permanent static reliability & ABI gate for xe-serve.
 
 Catches:
@@ -10,6 +13,7 @@ Catches:
 6. Async h2d(.data()) host-vector lifetimes.
 7. Docker build context, kernel-file count and version parity.
 8. Every tests/test_*.cpp and tests/test_*.py is run by CI (via tests/cpu_suites.py) or excluded with a reason.
+9. SPDX license header on every tracked source file (fix: python3 tests/add_spdx_headers.py).
 """
 import glob
 import os
@@ -20,6 +24,8 @@ import sys
 import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "tests"))
+import add_spdx_headers  # noqa: E402
 
 
 def check_macro_self_shadowing():
@@ -313,6 +319,14 @@ def check_tests_wired_into_ci():
     for n in known_failing:
         print(f"[WARN] {n} is excluded as KNOWN FAILING (tests/cpu_suites.py)")
     print(f"[PASS] CI wiring: {len(listed)} suites run by CI, {len(excluded)} excluded with a reason, {len(files)} test files")
+def check_spdx_headers():
+    missing = add_spdx_headers.missing_headers()
+    if missing:
+        raise AssertionError(
+            "Source files without an SPDX-License-Identifier header (run python3 tests/add_spdx_headers.py):\n  "
+            + "\n  ".join(missing[:40])
+        )
+    print(f"[PASS] SPDX license header check ({len(add_spdx_headers.tracked_sources())} tracked source files)")
 
 
 if __name__ == "__main__":
@@ -324,4 +338,5 @@ if __name__ == "__main__":
     check_h2d_lifetimes()
     check_docker_and_release_parity()
     check_tests_wired_into_ci()
+    check_spdx_headers()
     print("ALL STATIC STABILITY GATES PASSED!")

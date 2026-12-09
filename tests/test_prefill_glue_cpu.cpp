@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // Standalone CPU bit-exactness model for the four optimized prefill glue kernels:
 //   qwen4_embed_repeat4_bf16, qwen4_ple_gate_norm_bf16,
 //   qwen4_ple_dilated_conv_add_bf16, qwen3_qkv_gate_norm_rope_store_bf16.

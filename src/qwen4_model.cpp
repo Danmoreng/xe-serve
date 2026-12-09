@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #include "qwen4_model.hpp"
 #include "vram_reserve.hpp"
 #include "qwen4_topk_merge.hpp"

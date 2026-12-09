@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // GPU-free test of the routed-expert residency planner (src/qwen4_moe_residency.hpp).
 //
 //   g++ -std=c++20 -O2 -Isrc -o test_moe_residency_cpu tests/test_moe_residency_cpu.cpp

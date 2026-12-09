@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #pragma once
 // GPU-free residency planner for the Qwen4 vision encoder (qwen4_moe_vision: ViT + 2x2 spatial merger).
 //

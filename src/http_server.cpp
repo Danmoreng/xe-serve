@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #include "http_server.hpp"
 #include "thinking_budget.hpp"
 #include "qwen4_vision.hpp"

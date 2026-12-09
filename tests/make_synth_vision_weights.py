@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 xe-serve contributors
+
 """Write a synthetic Qwen4 vision file for the --vision-residency GPU test.
 
 The file holds the 333 BF16 tensors of `model.visual.*` (851.8 MiB) with random values at a trained scale, so the

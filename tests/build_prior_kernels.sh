@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 xe-serve contributors
+
 # Rebuild the pre-port kernel binaries that tests/test_qwen38_kernels_gpu.cpp compares against.
 # Builds from `git archive <rev>`, never from the working tree, so the baseline cannot pick up edits.
 #   tests/build_prior_kernels.sh [REV=cae1aad] [OUT=.baseline_bins]

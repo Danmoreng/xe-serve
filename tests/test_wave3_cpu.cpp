@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // GPU-free checks for the sampler and the DFlash-2 adaptive-K policy (header-only code, no Level Zero).
 //
 //   g++ -std=c++20 -O2 -Wall -Wextra -Isrc tests/test_wave3_cpu.cpp -o /tmp/test_wave3_cpu && /tmp/test_wave3_cpu

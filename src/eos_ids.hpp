@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #pragma once
 // End-of-sequence token ids for a checkpoint directory (header-only, no Level Zero, CPU-testable:
 // tests/test_eos_ids_cpu.cpp).

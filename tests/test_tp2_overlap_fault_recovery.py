@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 xe-serve contributors
+
 """TP=2 overlap-step fault recovery (live, 2 GPUs).
 
 Needs a binary built with `cmake -DXE_SERVE_FAULT_INJECT=ON`. For each case the script starts

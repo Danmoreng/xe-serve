@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 xe-serve contributors
+
 """
 Compare two xe-serve kernel packs (directories or .tar.gz archives) at the per-kernel
 machine-code (.text.*) level for both bmg_g21 and bmg_g31 AOT binaries.

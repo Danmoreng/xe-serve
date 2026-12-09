@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // CPU-only unit test suite for Native Qwen4 Vision (qwen4_moe_vision + interleaved 3D M-RoPE).
 // Requires NO GPU. Optional arguments:
 //   --png <test_256.png> --ref <ref_256.bin> --vision <file_or_dir> --tokenizer <model_dir>

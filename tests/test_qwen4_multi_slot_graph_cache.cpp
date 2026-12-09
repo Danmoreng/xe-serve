@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // Build from the repository root with the usual Level Zero SDK:
 // g++ -std=c++20 -O2 tests/test_qwen4_multi_slot_graph_cache.cpp src/{qwen4_model,qwen4_vision,l0_runtime,safetensors}.cpp -lze_loader -pthread -o /tmp/test_qwen4_multi_slot_graph_cache
 // Run with a Qwen4 checkpoint and the installed kernel pack:

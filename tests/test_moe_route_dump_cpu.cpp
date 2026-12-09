@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // GPU-free test of the XE_MOE_ROUTE_DUMP writer (src/qwen4_moe_route_dump.hpp).
 //
 //   g++ -std=c++20 -O2 -Isrc -o test_moe_route_dump_cpu tests/test_moe_route_dump_cpu.cpp && ./test_moe_route_dump_cpu

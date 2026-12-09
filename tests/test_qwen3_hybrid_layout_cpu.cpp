@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // GPU-free test of the Qwen3 hybrid geometry (src/qwen3_hybrid_layout.hpp): what each --tp rank loads from the fused
 // projections, and the automatic prefill chunk.
 //

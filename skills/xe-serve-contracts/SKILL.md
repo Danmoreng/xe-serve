@@ -76,7 +76,8 @@ python3 tests/test_kernel_manifest.py
 5. public hygiene/privacy scan;
 6. async `h2d(.data())` host-vector lifetimes;
 7. Docker build context, kernel-file count, and version parity;
-8. every `tests/test_*.cpp` / `test_*.py` is listed in `tests/cpu_suites.py` (run by CI) or excluded there with a reason.
+8. every `tests/test_*.cpp` / `test_*.py` is listed in `tests/cpu_suites.py` (run by CI) or excluded there with a reason;
+9. SPDX license header on every tracked source file under `src/`, `kernels/`, `tests/` and `tools/` (`python3 tests/add_spdx_headers.py` adds missing ones).
 
 ### 6. Release hygiene
 

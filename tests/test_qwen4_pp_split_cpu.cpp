@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // GPU-free test of the pipeline stage split and the zero-config topology planner (src/qwen4_pp_split.hpp): the auto split behind
 // `--pp N`, the VRAM-proportional split and the fit / offload decisions behind `--pp auto`.
 //

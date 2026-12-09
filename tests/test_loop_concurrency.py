@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 xe-serve contributors
+
 """Fail-closed Looped-Qwen4 multi-slot concurrency parity gate.
 
 Runs one server per loop adapter with XE_Q4_BATCH_STATS=1, establishes serial greedy

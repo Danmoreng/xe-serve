@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 xe-serve contributors
+
 """Generate a deterministic 256x256 RGB test PNG and golden PyTorch CPU BF16
 Qwen4 Vision (qwen4_moe_vision / Qwen3_5VisionModel) reference fixture for Gate V1."""
 

@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 xe-serve contributors
+
 """Regression guard for the async prefix snapshot's cross-engine handoff (#66).
 
 The L0 26.31 driver can miss a cross-engine immediate-command-list event signal/wait and leave the

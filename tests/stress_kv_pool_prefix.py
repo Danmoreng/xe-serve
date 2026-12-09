@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 xe-serve contributors
+
 """Live stress for the unified KV pool and the Tier-1/Tier-2 prefix cache (needs a running xe-serve).
 
 Start a Qwen4 server with a small pool so requests compete for pages, for example

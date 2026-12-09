@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // CPU-only validation of the agent launcher's --vision-residency wiring.
 //
 // `xe-serve agent <harness> --dry-run` runs through its public entry point with a fake GPU probe and a loopback

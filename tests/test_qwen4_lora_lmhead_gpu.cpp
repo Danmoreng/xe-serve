@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // GPU kernel conformance test for the Qwen4 lm_head LoRA delta (--lora with an lm_head pair, issue #82).
 // No model weights. Runs the shipped kernels with the launch shapes Qwen4Engine::launch_lora_lm_head_delta uses:
 //   q4_lora_a_proj_bf16_f32  ->  q4_lora_lmhead_add_f32  ->  argmax_f32_stage1 + argmax_reduce_stage2

@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 xe-serve contributors
+
 """CPU-only, offline checks for tools/quantize_qwen38_flashnext.py (no GPU, no network, no model files).
 
   python3 tests/test_quantize_qwen38_flashnext_cpu.py

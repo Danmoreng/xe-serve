@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 xe-serve contributors
+
 """Cold-boot, interleaved Qwen4 MoE cache-policy benchmark.
 
 Runs each prompt/policy/repeat in a fresh xe-serve process, optionally under a

@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 xe-serve contributors
+
 """GPU regression for GitHub issue #55: batched DFlash-2 must match serial greedy token for token.
 
 Compares each prompt served alone by the target only (C=1, no drafter) with the same prompts sent together

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #pragma once
 // Query rows per prefill QSA indexer launch (qwen4_qsa_indexer_score_xmx_bf16 + qwen4_qsa_topk512_select) and the size
 // of the FP32 score buffer they share. Pure host logic, so a CPU test covers it (tests/test_qwen4_idx_rows_cpu.cpp).

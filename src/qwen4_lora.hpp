@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #pragma once
 // Runtime PEFT LoRA loader and CPU reference for the dense Qwen4 projections.
 // The loader is intentionally fail-closed: every tensor in adapter_model.safetensors must be a complete

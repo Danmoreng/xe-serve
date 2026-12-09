@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // CPU-only tests for runtime PEFT LoRA loading and exact FP32 application math.
 // No GPU and no Level Zero: compile src/safetensors.cpp with XE_SAFETENSORS_CPU_ONLY.
 //

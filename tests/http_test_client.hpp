@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #pragma once
 // Raw-socket client for the GPU-free HTTP tests: one connection, byte-exact requests, SSE events.
 #include <arpa/inet.h>

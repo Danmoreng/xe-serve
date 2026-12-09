@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // Looped-Qwen4-35B-A3B workspace entry & cross-pass mixer kernels (Intel Xe2).
 // Strictly row-independent (M-invariant): every row computes identical FP32 math
 // with a single round-to-nearest-even BF16 conversion at the end.

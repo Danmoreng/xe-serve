@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // c++ -std=c++20 -Isrc tests/test_qwen4_qsa_score_stride_cpu.cpp -o /tmp/qsa-score-test && /tmp/qsa-score-test
 // Chunk-specific prefill strides (the issue #65 replay case) are covered by tests/test_host_pipeline_cpu.cpp.
 #include "qwen4_qsa_score_stride.hpp"

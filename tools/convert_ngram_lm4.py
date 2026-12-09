@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 xe-serve contributors
+
 """Convert a Qwen4 INT8 n-gram table (Format 1: head_dim int8 + one BF16 scale per row) -> LM4 (Format 3,
 head_dim / 2 packed-nibble bytes per row).
   Qwen4-35B-A3B: ngram_int8_row128.bin (130 B/row) -> ngram_lm4_row128.bin (64 B/row), 19.37 GiB -> 9.54 GiB (header v1, 16 heads).

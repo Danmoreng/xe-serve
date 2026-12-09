@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // GPU-free parity & exactness tests for extended single-stream DFlash-2 (K=8..15, M=9..16):
 //   1. SuffixDrafter::match_tail (hybrid DFlash-2 + suffix continuation, periodic wrap, Suffix-First)
 //   2. Qwen4VerifyCost & Qwen4AdaptiveK extended to M=2..16 / K=1..15 (should_chain_block2,

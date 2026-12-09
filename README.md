@@ -177,3 +177,15 @@ xe-serve stop
 - **[`CHANGELOG.md`](CHANGELOG.md)** — Full version history, per-release upgrade guides, and contributor credits.
 - **[Discord](https://discord.gg/VvJ5urCfva)** — Discussion, native Intel Arc benchmark sharing, and contributor coordination.
 - **[Report Native Benchmarks](https://github.com/SergiioB/xe-serve/issues/new?template=native-hardware-benchmark.yml)** — Have a B570, B580, Pro B50, Pro B60, or B65? Share your real numbers.
+
+---
+
+## License and attribution
+
+`xe-serve` is licensed under the [Apache License 2.0](LICENSE). You may use, modify, and redistribute it, including commercially.
+
+1. **Keep the [`NOTICE`](NOTICE) text.** If you distribute a derivative work, Apache-2.0 section 4(d) requires you to carry the attribution notices from `NOTICE` (a `NOTICE` file, your documentation, or a display in your product) and to keep the copyright and license headers in the source files you reuse.
+2. **Say what you changed.** Section 4(b) asks for prominent notices on files you modified.
+3. **Cite it.** Use [`CITATION.cff`](CITATION.cff) (GitHub shows a "Cite this repository" button) when you reference `xe-serve` in a paper, post, or benchmark: `SergiioB and xe-serve contributors, xe-serve, https://github.com/SergiioB/xe-serve`.
+
+Every source file under `src/`, `kernels/`, `tests/`, and `tools/` carries an `SPDX-License-Identifier: Apache-2.0` header; `tests/audit_static.py` fails when one is missing.

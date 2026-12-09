@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // GPU-free test of the Qwen4 MLP geometry (src/qwen4_mlp_geometry.hpp) for a dense checkpoint (no experts): config parsing,
 // the tensor names the loader reads, the --tp width contract, and the width of the activation staging buffers.
 //

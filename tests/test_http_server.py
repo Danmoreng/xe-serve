@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 xe-serve contributors
+
 """End-to-end OpenAI HTTP/SSE server & crash-resistance verification for xe-serve."""
 import argparse
 import json

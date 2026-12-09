@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // CPU test of the host pipeline pieces: step-graph cache keys, phase timing and the spin wait.
 //   g++ -std=c++20 -O2 -Wall -Wextra -Isrc -pthread tests/test_host_pipeline_cpu.cpp -o /tmp/test_host_pipeline_cpu && /tmp/test_host_pipeline_cpu
 #include "host_profile.hpp"

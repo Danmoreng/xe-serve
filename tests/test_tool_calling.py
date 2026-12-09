@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 xe-serve contributors
+
 """Comprehensive live OpenAI tool-calling test suite for xe-serve v0.3.3."""
 import json
 import sys

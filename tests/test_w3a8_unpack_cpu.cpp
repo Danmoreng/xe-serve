@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // GPU-free bit-exactness gate for the XeBit3 k32 unpack used by qwen4_moe_w3a8_dpas_tile128_bf16.
 // The reference is the previous q4_swar_u4 body. The candidate keeps sub-scales as uint16.
 // Build: g++ -std=c++20 -O2 -o /tmp/test_w3a8_unpack tests/test_w3a8_unpack_cpu.cpp && /tmp/test_w3a8_unpack

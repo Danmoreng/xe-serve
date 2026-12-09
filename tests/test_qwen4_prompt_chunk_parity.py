@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 xe-serve contributors
+
 """GPU regression: greedy output of a short prompt must not depend on --max-concurrent or the draft depth.
 
 A prompt chunk of 9..16 tokens ran the decode kernels when the server's decode batch was 12..32 rows

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // GPU conformance test for the greedy argmax launch geometry (argmax_f32_stage1 + argmax_reduce_stage2).
 //
 // argmax_f32_stage1 covers 1024 logits per work-group with no stride loop, so a row of V logits needs

@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 xe-serve contributors
+
 """Bit-exactness suite for the v0.4.2 dynamic hybrid prefix cache (Qwen4-35B-A3B).
 
 The prefix cache must never change model outputs: a request served from a cache

@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 xe-serve contributors
+
 """Single list of the GPU-free test suites, and the runner CI calls.
 
     python3 tests/cpu_suites.py [--group cpp,py] [--jobs 4] [--only NAME,NAME] [--list]

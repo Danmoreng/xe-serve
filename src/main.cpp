@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #include "addons.hpp"
 #include "agent_launcher.hpp"
 #include "drafter.hpp"

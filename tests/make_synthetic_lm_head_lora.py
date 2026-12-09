@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 xe-serve contributors
+
 """Write a synthetic PEFT LoRA that targets only lm_head, with the real Qwen4 shapes, for GPU parity checks.
 
 The adapter has the geometry of LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA (lm_head only, r = alpha = 37,

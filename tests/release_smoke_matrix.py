@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 xe-serve contributors
+
 """
 xe-serve Release Smoke Matrix — one-command pre-release verification covering:
   S1. Static & CPU gates (audit_static.py + every suite in tests/cpu_suites.py)

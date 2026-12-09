@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // Opt-in router-id dump for the Qwen4 routed-expert cache (--moe-cache-slots).
 //
 // XE_MOE_ROUTE_DUMP=<path> writes the expert ids the router selected for every decode / verify step and layer, so cache

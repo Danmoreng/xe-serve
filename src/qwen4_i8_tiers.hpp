@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #pragma once
 // W8A16 INT8 tensor contract for the Qwen4-35B-A3B XeBit tiers above XeBit4 (docs/QUANTIZATION-TIERS.md):
 //   XeBit4.9 Standard  int8_had128 dense + shared expert, XeBit4 routed experts

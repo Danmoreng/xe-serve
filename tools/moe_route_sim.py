@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 xe-serve contributors
+
 """Offline replay of an XE_MOE_ROUTE_DUMP file against expert-cache policies.
 
 The dump (src/qwen4_moe_route_dump.hpp) holds the router's expert ids per decode step and layer. The router does not

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #pragma once
 // Prefill/decode interleaving of Qwen4BatchScheduler (header-only, no Level Zero, CPU-testable:
 // tests/test_interleave_policy_cpu.cpp).

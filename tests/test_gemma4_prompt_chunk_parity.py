@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 xe-serve contributors
+
 """GPU regression: greedy output of a short Gemma-4 prompt must not depend on the server flags.
 
 Qwen4 picked the prefill or decode kernels for a prompt chunk by comparing its length with a decode batch that grew

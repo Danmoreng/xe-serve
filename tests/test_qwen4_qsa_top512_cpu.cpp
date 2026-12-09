@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // CPU check of the QSA top-512 selection contract: the radix-level model of qwen4_qsa_topk512_select
 // (level-0 histogram, row levels above the 2048-candidate bound, SLM levels, ordered emission) must equal the
 // stable-sort spec on adversarial rows from 0 to 524288 groups (a 2M-token context), including ties,

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #include "llama_model.hpp"
 #include "hadamard_signs.hpp"
 #include "json_mini.hpp"

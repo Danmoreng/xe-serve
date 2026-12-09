@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // QSA top-512 GPU test: qwen4_qsa_topk512_hist/_collect/_select (multi-WG) and _select alone (local mode) against the CPU spec in
 // tests/qwen4_qsa_top512_ref.hpp, on adversarial rows from 0 to 262144 groups (a 1M-token context), aligned and
 // unaligned strides, several rows per launch and poisoned words past comp_g.

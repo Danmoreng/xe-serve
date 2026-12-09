@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 xe-serve contributors
+
 """GPU regression: batched greedy decode must match serial greedy token for token.
 
 Serves each prompt alone (C=1, `--no-mtp`, no drafter), then sends all of them at once to a C=N server and

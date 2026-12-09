@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 xe-serve contributors
+
 """Cut the 4 verified xe-serve v0.5.0 Qwen4-35B-A3B XeBit tiers from BF16 + base XeBit4.
 
 One-variable tier progression (all dense GDN/QSA + shared expert in `int8_had128`,

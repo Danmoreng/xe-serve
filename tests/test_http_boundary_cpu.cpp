@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // GPU-free regression tests for the HTTP request/response boundary (src/http_server.cpp).
 //
 // The real server runs in-process against a stub backend and a three-token tokenizer, so everything

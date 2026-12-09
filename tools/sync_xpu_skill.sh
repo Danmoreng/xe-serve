@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 xe-serve contributors
+
 # Synchronize and verify the vendored public Intel XPU inference-optimisation skill.
 set -euo pipefail
 
