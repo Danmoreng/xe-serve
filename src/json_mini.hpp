@@ -34,6 +34,19 @@ struct JsonVal {
     double as_double(double def = 0.0) const { return type == Number ? num : def; }
     bool as_bool(bool def = false) const { return type == Bool ? b : def; }
     const std::string& as_str() const { return str; }
+
+    // Strict accessors for untrusted headers. as_int(def) silently returns `def` for a non-number and
+    // silently truncates a fractional number (128.9 -> 128); a checkpoint header must fail closed instead.
+    bool is_integral_number() const {
+        if (type != Number) return false;
+        if (is_int) return true;
+        return std::isfinite(num) && std::floor(num) == num &&
+               num >= -9223372036854775808.0 && num < 9223372036854775808.0;
+    }
+    int64_t req_int(const std::string& what) const {
+        if (!is_integral_number()) throw std::runtime_error("JSON field '" + what + "' must be an integer");
+        return i64;
+    }
 };
 
 inline void json_append_utf8(std::string& out, uint32_t cp) {

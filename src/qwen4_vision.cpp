@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #include "qwen4_vision.hpp"
+#include "env_num.hpp"
 #include "json_mini.hpp"
 
 #include <algorithm>
@@ -474,36 +475,55 @@ void load_vision_config_from_dir(const std::string& dir, Qwen4VisionConfig& cfg)
     if (dir.empty()) return;
     std::ifstream ifs(dir + "/config.json");
     if (ifs) {
+        // Fail closed: a config.json that exists but cannot be used must stop the load. It used to be wrapped in
+        // `catch (...) { }`, so a corrupt or wrong-typed vision_config silently became the built-in defaults.
+        // `cfg.hidden_size / cfg.num_heads` is also an integer division on values read from the file: a
+        // `"num_heads": 0` raised SIGFPE, which `catch (...)` cannot intercept.
+        std::string txt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        JsonVal j;
         try {
-            std::string txt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-            JsonVal j = JsonParser::parse(txt);
-            if (j.has("vision_start_token_id")) cfg.vision_start_token_id = (int32_t)j.at("vision_start_token_id").as_int(cfg.vision_start_token_id);
-            if (j.has("vision_end_token_id"))   cfg.vision_end_token_id   = (int32_t)j.at("vision_end_token_id").as_int(cfg.vision_end_token_id);
-            if (j.has("image_token_id"))        cfg.image_token_id        = (int32_t)j.at("image_token_id").as_int(cfg.image_token_id);
-            if (j.has("video_token_id"))        cfg.video_token_id        = (int32_t)j.at("video_token_id").as_int(cfg.video_token_id);
-            if (j.has("vision_config") && j.at("vision_config").type == JsonVal::Object) {
-                const auto& vc = j.at("vision_config");
-                if (vc.has("depth")) cfg.depth = (int)vc.at("depth").as_int(cfg.depth);
-                if (vc.has("hidden_size")) cfg.hidden_size = (int)vc.at("hidden_size").as_int(cfg.hidden_size);
-                if (vc.has("intermediate_size")) cfg.intermediate_size = (int)vc.at("intermediate_size").as_int(cfg.intermediate_size);
-                if (vc.has("num_heads")) cfg.num_heads = (int)vc.at("num_heads").as_int(cfg.num_heads);
-                if (vc.has("in_channels")) cfg.in_channels = (int)vc.at("in_channels").as_int(cfg.in_channels);
-                if (vc.has("patch_size")) cfg.patch_size = (int)vc.at("patch_size").as_int(cfg.patch_size);
-                if (vc.has("spatial_merge_size")) cfg.spatial_merge_size = (int)vc.at("spatial_merge_size").as_int(cfg.spatial_merge_size);
-                if (vc.has("temporal_patch_size")) cfg.temporal_patch_size = (int)vc.at("temporal_patch_size").as_int(cfg.temporal_patch_size);
-                if (vc.has("out_hidden_size")) cfg.out_hidden_size = (int)vc.at("out_hidden_size").as_int(cfg.out_hidden_size);
-                if (vc.has("num_position_embeddings")) {
-                    cfg.num_position_embeddings = (int)vc.at("num_position_embeddings").as_int(cfg.num_position_embeddings);
-                    cfg.pos_grid_side = (int)std::lround(std::sqrt((double)cfg.num_position_embeddings));
+            j = JsonParser::parse(txt);
+        } catch (const std::exception& e) {
+            throw std::runtime_error("Fail-closed: cannot parse " + dir + "/config.json: " + e.what());
+        }
+        if (j.type != JsonVal::Object) {
+            throw std::runtime_error("Fail-closed: " + dir + "/config.json is not a JSON object");
+        }
+        if (j.has("vision_start_token_id")) cfg.vision_start_token_id = (int32_t)j.at("vision_start_token_id").req_int("vision_start_token_id");
+        if (j.has("vision_end_token_id"))   cfg.vision_end_token_id   = (int32_t)j.at("vision_end_token_id").req_int("vision_end_token_id");
+        if (j.has("image_token_id"))        cfg.image_token_id        = (int32_t)j.at("image_token_id").req_int("image_token_id");
+        if (j.has("video_token_id"))        cfg.video_token_id        = (int32_t)j.at("video_token_id").req_int("video_token_id");
+        if (j.has("vision_config") && j.at("vision_config").type == JsonVal::Object) {
+            const auto& vc = j.at("vision_config");
+            if (vc.has("depth")) cfg.depth = (int)vc.at("depth").req_int("depth");
+            if (vc.has("hidden_size")) cfg.hidden_size = (int)vc.at("hidden_size").req_int("hidden_size");
+            if (vc.has("intermediate_size")) cfg.intermediate_size = (int)vc.at("intermediate_size").req_int("intermediate_size");
+            if (vc.has("num_heads")) cfg.num_heads = (int)vc.at("num_heads").req_int("num_heads");
+            if (vc.has("in_channels")) cfg.in_channels = (int)vc.at("in_channels").req_int("in_channels");
+            if (vc.has("patch_size")) cfg.patch_size = (int)vc.at("patch_size").req_int("patch_size");
+            if (vc.has("spatial_merge_size")) cfg.spatial_merge_size = (int)vc.at("spatial_merge_size").req_int("spatial_merge_size");
+            if (vc.has("temporal_patch_size")) cfg.temporal_patch_size = (int)vc.at("temporal_patch_size").req_int("temporal_patch_size");
+            if (vc.has("out_hidden_size")) cfg.out_hidden_size = (int)vc.at("out_hidden_size").req_int("out_hidden_size");
+            if (vc.has("num_position_embeddings")) {
+                cfg.num_position_embeddings = (int)vc.at("num_position_embeddings").req_int("num_position_embeddings");
+                if (cfg.num_position_embeddings <= 0) {
+                    throw std::runtime_error("Fail-closed: vision_config.num_position_embeddings must be > 0 in " + dir + "/config.json");
                 }
-                cfg.head_dim = cfg.hidden_size / cfg.num_heads;
+                cfg.pos_grid_side = (int)std::lround(std::sqrt((double)cfg.num_position_embeddings));
             }
-        } catch (...) {
+            if (cfg.num_heads <= 0) {
+                throw std::runtime_error("Fail-closed: vision_config.num_heads must be > 0 in " + dir + "/config.json (got " +
+                                         std::to_string(cfg.num_heads) + ")");
+            }
+            if (cfg.hidden_size <= 0) {
+                throw std::runtime_error("Fail-closed: vision_config.hidden_size must be > 0 in " + dir + "/config.json (got " +
+                                         std::to_string(cfg.hidden_size) + ")");
+            }
+            cfg.head_dim = cfg.hidden_size / cfg.num_heads;
         }
     }
-    if (const char* env_mp = std::getenv("XE_VISION_MAX_PIXELS")) {
-        int mp = std::atoi(env_mp);
-        if (mp >= 65536 && mp <= 16777216) cfg.max_pixels = mp;
+    if (std::getenv("XE_VISION_MAX_PIXELS") != nullptr) {
+        cfg.max_pixels = (int)env_int("XE_VISION_MAX_PIXELS", cfg.max_pixels, 65536, 16777216);
     }
 }
 

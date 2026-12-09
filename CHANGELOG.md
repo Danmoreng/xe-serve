@@ -63,6 +63,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **`XE_MOE_ROUTE_DUMP=<path>`:** opt-in dump of the router's expert ids per decode step and layer for the Qwen4 partial expert cache (`--moe-cache-slots`), so cache policies can be replayed offline with `tools/moe_route_sim.py` (global LRU, RRIP, per-layer LRU, Belady optimum, non-uniform per-layer splits). The ids come from the router, not the cache, so one dump replays under every slot count and policy. Unset costs one bool test per layer; an unwritable path, an empty value, a run without a partial cache, or a router id outside `[0, E)` fails closed. CPU test: `tests/test_moe_route_dump_cpu.cpp`.
 - **Reproducible Qwen4 MoE cache-policy benchmark:** `tools/bench_moe_policy.py` plus frozen real-text code/prose/copy-edit fixtures, with a native Arc Pro B70 `v0.12.0` evidence table in the hardware guide. RRIP-FP remains opt-in; the `global` LRU default is unchanged after measuring higher decode H2D traffic under RRIP in all three prompt kinds.
 - **Attribution hardening:** `NOTICE` (Apache-2.0 section 4(d) text, third-party items), an `SPDX-License-Identifier: Apache-2.0` header on every tracked source file under `src/`, `kernels/`, `tests/` and `tools/` (`tests/add_spdx_headers.py` adds them idempotently), and a new static gate 8 in `tests/audit_static.py` that fails when one is missing. The headers change the `kernels/*.cl` text, so the `install.sh` kernel source stamp changes: rebuild and re-pin the kernel pack at release. Compiled kernel outputs (`.spv`, `bmg_g21`, `bmg_g31`) are byte-identical with and without the header (25 modules, 100 files, `ocloc` build).
+### Changed
+- **Fail-closed input validation.** Malformed checkpoint headers, out-of-range environment variables and numeric
+  flags now stop startup with the offending value instead of being coerced. `XE_*` tuning variables are read by
+  `src/env_num.hpp`: an unset variable keeps its default, a set one must be a complete, in-range value, and the
+  boolean spellings are `0/1`, `true/false`, `yes/no`, `on/off` (previously every string except a literal `0`
+  counted as on, so `XE_NO_MTP=false` or `XE_NO_MTP= ` *enabled* the feature it was meant to disable).
+  `XE_VRAM_CAP_GIB=nan`, `=8x` and a set-but-empty `XE_VRAM_CAP_GIB` no longer silently leave VRAM uncapped;
+  `XE_NGRAM_CACHE_MB`, `XE_VISION_MAX_PIXELS`, `XE_DFLASH_COMPACT_V` and `XE_DFLASH_RING_V` reject out-of-range
+  values instead of being clamped. The Qwen4 n-gram PLE table loader bounds `num_rows` by the bytes the file
+  actually holds (a header claiming 2^63 rows used to wrap the size check and leave the gather indexing outside
+  a one-page mapping), and the safetensors header parser requires `dtype` to be a string, `shape` to be an array
+  of integers and `data_offsets` to be two integers.
 
 ## [0.12.0] - 2026-12-09
 
