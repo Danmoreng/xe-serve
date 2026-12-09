@@ -222,7 +222,7 @@ All `XeBit` KL/PPL numbers below were measured true-causally against the exact `
 
 ## Performance on 1× Intel Arc Pro B70 (32 GB, 230 W)
 
-All `xe-serve v0.2.0` rates below were measured live on **1× Intel Arc Pro B70 (`bmg_g31`, 230 W)** on the same frozen `Code` / `Math` / `Explain` prompts (`512 tok`, `seed=42`, `n=1` per prompt; harness in [`tests/bench_suite.py`](tests/bench_suite.py)). Incumbent baselines are the **strongest like-for-like 1× B70 records** from the [Intel Arc Pro B60/B70 Inference Cookbook](https://github.com/SergiioB/intel-arc-pro-b70-inference-cookbook) (`data/benchmarks.v1.json` at commit `a2ff0ea`).
+All `xe-serve v0.2.0` rates below were measured live on **1× Intel Arc Pro B70 (`bmg_g31`, 230 W)** on the same frozen `Code` / `Math` / `Explain` prompts (`512 tok`, `seed=42`, `n=1` per prompt; harness in [`tests/bench_suite.py`](../tests/bench_suite.py)). Incumbent baselines are the **strongest like-for-like 1× B70 records** from the [Intel Arc Pro B60/B70 Inference Cookbook](https://github.com/SergiioB/intel-arc-pro-b70-inference-cookbook) (`data/benchmarks.v1.json` at commit `a2ff0ea`).
 
 | Model | `(W / A / KV)` | Sampling | Warm Load (NVMe) | `xe-serve v0.2.0` Serial | `xe-serve v0.2.0` Peak (Speculative) | Strongest 1× B70 Incumbent (`cookbook@a2ff0ea`) | Comparison Notes |
 |---|---|---|---:|---:|---:|---:|---|
@@ -360,7 +360,7 @@ hf download SergiioB/Qwen3.8-27B-DFlash2-XeBit4 --local-dir ./models/qwen38-dfla
 - **Greedy speculative exactness:**
   - `Qwen3.8-27B-XeBit4` & `XeBit3` (128 tok): Serial `--dpas-m1 --greedy` vs `--dflash2 --greedy` **identical (`ndiff = 0`)**.
   - `Nanbeige4.3-33B` (64 & 128 tok): Serial `--greedy` vs `--suffix-draft 4 --greedy` **identical (`ndiff = 0`)**.
-- **Reproducible harnesses:** [`tests/bench_suite.py`](tests/bench_suite.py) (standardized Code/Math/Explain benchmark runner) and [`tests/test_http_server.py`](tests/test_http_server.py) (end-to-end OpenAI HTTP/SSE, UTF-8, state reset, stop-string holdback, crash resistance `413`/`400`/`404`, and `SIGTERM rc=0`).
+- **Reproducible harnesses:** [`tests/bench_suite.py`](../tests/bench_suite.py) (standardized Code/Math/Explain benchmark runner) and [`tests/test_http_server.py`](../tests/test_http_server.py) (end-to-end OpenAI HTTP/SSE, UTF-8, state reset, stop-string holdback, crash resistance `413`/`400`/`404`, and `SIGTERM rc=0`).
 - **Claim boundary:** All throughput numbers were measured live on **1× Intel Arc Pro B70 (`bmg_g31`, 32 GB, 230 W)**. Arc Pro B50 (`16 GB`, `bmg_g21`) and B60 (`24 GB`, `bmg_g21`) entries reflect 0-spill AOT `bmg_g21` compilation plus measured GPU allocations and the 1.00 GiB reserve guard, not live B50/B60 silicon runs.
 
 ---
@@ -375,4 +375,4 @@ bash kernels/build_all.sh
 
 ## License
 
-Apache 2.0 — see [LICENSE](LICENSE).
+Apache 2.0 — see [LICENSE](../LICENSE).
