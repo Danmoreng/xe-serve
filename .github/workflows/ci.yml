@@ -43,6 +43,8 @@ jobs:
           /tmp/t_ng
           g++ -std=c++20 -O2 -Wall -Wextra -Werror -Isrc tests/test_sampler_partial_sort_cpu.cpp -o /tmp/t_sps
           /tmp/t_sps
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Isrc tests/test_sampling_topk_need_cpu.cpp -o /tmp/t_stn
+          /tmp/t_stn
           g++ -std=c++20 -O3 -Wall -Wextra -Werror -Isrc tests/test_ple_simd_cpu.cpp -lpthread -o /tmp/t_ple
           /tmp/t_ple
           XE_PLE_SCALAR=1 /tmp/t_ple
