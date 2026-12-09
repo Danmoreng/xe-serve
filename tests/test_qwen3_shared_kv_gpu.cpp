@@ -18,7 +18,7 @@
 constexpr int heads_q = 24;
 constexpr int heads_kv = 4;
 constexpr int dim = 256;
-constexpr int max_rows = 8;
+constexpr int max_rows = 16; // kQ3MaxVerifyRows: single-pass Verify covers M = 1..16
 constexpr int max_splits = 128;
 constexpr int capacity = 65536 + 2 * max_rows;
 constexpr float scale = 1.0f / 16.0f;
@@ -136,7 +136,7 @@ int main(int argc, char** argv) {
         int exact_cases = 0;
         for (int first : {0, 123, 127, 128, 2043, 2047, 2048, 8188, 8191, 8192,
                           16380, 16383, 16384, 32763, 32767, 32768, 65531, 65535, 65536}) {
-            for (int m : {1, 2, 3, 4, 5, 6, 7, 8}) {
+            for (int m : {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}) {
                 const auto a = run(false, first, m, -1, true);
                 const auto b = run(true, first, m, -1, true);
                 if (a != b) {
@@ -165,7 +165,7 @@ int main(int argc, char** argv) {
         // Poison each query row's future within the same Verify group, which keeps the union read live.
         int causal_cases = 0;
         for (int first : {0, 127, 2047, 8191, 16383, 32767, 65535}) {
-            for (int m : {2, 3, 4, 5, 7, 8}) {
+            for (int m : {2, 3, 4, 5, 7, 8, 9, 15, 16}) {
                 const auto original = run(true, first, m, -1, true);
                 for (int row = 0; row < m - 1; ++row) {
                     const int future_rows = m - row - 1;
