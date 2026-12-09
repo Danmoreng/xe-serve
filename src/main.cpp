@@ -2653,25 +2653,6 @@ private:
         return false;
     }
 
-    size_t choose_kv_pool_victim(const std::vector<std::shared_ptr<Job>>& active) const {
-        const size_t npos = active.size();
-        size_t best = npos;
-        int best_progress = std::numeric_limits<int>::max();
-        std::chrono::steady_clock::time_point best_start{};
-        for (size_t i = 0; i < active.size(); ++i) {
-            const auto& j = active[i];
-            if (j->streamed_token) continue;
-            const int progress = j->prefill_pos + j->completion_tokens;
-            if (best == npos || progress < best_progress ||
-                (progress == best_progress && j->t_start > best_start)) {
-                best = i;
-                best_progress = progress;
-                best_start = j->t_start;
-            }
-        }
-        return best;
-    }
-
     bool handle_kv_pool_exhaustion(std::vector<std::shared_ptr<Job>>& active, std::vector<int>& free_slots,
                                    std::exception_ptr ep) {
         int offending_slot = -1, needed = 0, exception_free = 0, exception_capacity = 0;
@@ -2694,13 +2675,11 @@ private:
             return false;
         }
 
-        // Fail exactly one request: the least advanced one that has sent nothing, else the one that needed pages.
-        // Each event removes a request, so the batch always makes progress.
-        size_t remove_idx = choose_kv_pool_victim(active);
-        for (size_t i = 0; remove_idx >= active.size() && i < active.size(); ++i) {
-            if (active[i]->slot_id == offending_slot) remove_idx = i;
-        }
-        if (remove_idx >= active.size()) return false;
+        // Fail the request that needed the pages and keep the rest. Failing any other one lets new arrivals
+        // replace it, and the request that cannot grow then never advances and never gets an error.
+        size_t remove_idx = 0;
+        while (remove_idx < active.size() && active[remove_idx]->slot_id != offending_slot) ++remove_idx;
+        if (remove_idx == active.size()) return false;
         auto victim = active[remove_idx];
         std::fprintf(stderr,
             "[KV-POOL] exhaustion slot=%d needed=%d free=%d mapped=%d capacity=%d active=%zu mapped_tokens=%d projected_tokens=%d; failing slot=%d progress=%d+%d streamed=%s\n",
@@ -2719,7 +2698,6 @@ private:
         engine_.drain_deferred();
         engine_.flush_async_prefix_entry();
         if (error) {
-            engine_.reclaim_slot_kv(j->slot_id);
             slot_live_[(size_t)j->slot_id].invalidate();
             free_slots.push_back(j->slot_id);
             j->finish_with_error(error);
