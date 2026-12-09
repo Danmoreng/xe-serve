@@ -292,8 +292,8 @@ XeBit (`XeBit4`, `XeBit3.6m`, `XeBit3`) is a family of **Hadamard-rotated, group
 |---|---|---|
 | **GGUF** (`Q4_K_M`, `UD-Q4_K_XL`, `IQ4_XS`, etc.) | **No** (rejected fail-closed at load time) | [`llama.cpp`](https://github.com/ggml-org/llama.cpp) (SYCL / Vulkan) |
 | **Unquantized BF16 / FP16 / FP8 / AWQ / EXL2 / GPTQ-G128** | **No** (except Inkling-2-Mini's native `NVFP4/MXFP8`) | [`vLLM XPU`](https://github.com/SergiioB/intel-arc-pro-b70-inference-cookbook) |
-| **Multi-GPU Tensor Parallelism (`TP >= 2`) & Concurrent Batching** | **Yes for `Qwen4-35B-A3B`** (`--tp N`, `--max-concurrent 1..8`); single-GPU for older families | `xe-serve` (`Qwen4-35B-A3B`) or [`vLLM XPU`](https://github.com/SergiioB/vllm-hf-int4-g16-xpu) |
-| **Vision / Multimodal image inputs** | **No** (text-only decoder; vision towers are skipped safely) | `vLLM XPU` |
+| **Multi-GPU Tensor Parallelism (`TP >= 2`) & Concurrent Batching** | **Yes for `Qwen4-35B-A3B`** (`--tp N`, `--max-concurrent 1..32`); single-GPU for older families | `xe-serve` (`Qwen4-35B-A3B`) or [`vLLM XPU`](https://github.com/SergiioB/vllm-hf-int4-g16-xpu) |
+| **Vision / Multimodal image inputs** | **Yes when the checkpoint bundles a supported Qwen4 vision tower** (`--vision` / `--no-vision`); other vision towers are not supported | `vLLM XPU` for unsupported multimodal checkpoints |
 
 > **Summary:** Use `llama.cpp` for community GGUFs. Use `vLLM XPU` for general BF16/FP8/AWQ, multi-GPU TP=2, high-batch serving, or peak Inkling-2-Mini throughput. Use `xe-serve` for a **single-binary, zero-Python, 3.6–9 s warm NVMe load Intel Arc Xe2 engine** with native `XeBit4`/`XeBit3.6m`/`XeBit3` + `DFlash-2` / `Suffix-4` / `DSpark` serving.
 

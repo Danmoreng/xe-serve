@@ -147,11 +147,11 @@ xe-serve stop
 | | `--ngram-table <file>` | Shared Qwen4 PLE table (`ngram_int8_row128.bin` or `ngram_lm4_row128.bin`) |
 | **Low-VRAM & KV** | `--moe-cache-slots <N\|auto\|off>` | Cache hot MoE experts in VRAM; stream misses from RAM or NVMe (`ndiff = 0`) |
 | | `--moe-host-gb <GiB\|auto>` | Cap pinned host RAM tier (enables direct zero-bounce NVMe reads on 16 GB RAM PCs) |
-| | `--kv-quant <bf16\|int8\|int4>` | Quantize Qwen4 full-attention KV cache (`int8` halves KV VRAM; `int4` cuts KV VRAM `~3.4×`) |
+| | `--kv-quant <bf16\|int8\|int4\|manifold_2b..5b>` | Quantize Qwen4 full-attention KV cache (`int8` halves KV VRAM; `int4` cuts KV VRAM `~3.4×`; exact Manifold values are `manifold_2b`, `manifold_3b`, `manifold_4b`, `manifold_5b`) |
 | **Speed & Reasoning** | `--dflash [dir]` | Optional third-party lossless drafter: Qwen4 DFlash-2 (`--dflash-k 7`; on a single GPU, `--max-concurrent 2` shares target verification across two requests; auto-skips unused MTP weights) or Gemma-4 12B Dense DFlash (`dir` required). |
-| | `--mtp-k <0..5>` | Native MTP draft depth (`0` = serial; ignored when `--dflash` is set) |
+| | `--mtp-k <0..7>` | Native MTP draft depth (`0` = serial; cannot be combined with `--dflash`) |
 | | `--loop [dir] --loop-depth 2\|3` | Optional experimental `Looped-Qwen4-35B-A3B` add-on |
-| | `--reasoning-effort <tier>` | Native thinking tier: `off`, `low`, `high` (default), `xhigh` (`--no-think` = `off`) |
+| | `--reasoning-effort <tier>` | Native thinking tier: `off`, `low`, `medium` (alias `mid`), `high` (default), `xhigh` (`--no-think` = `off`) |
 | | `--thinking-token-budget <N>` | Hard cap on reasoning tokens before forcing `</think>` (`-1` unlimited, `0` disable; also via HTTP `thinking_token_budget` / Anthropic `thinking.budget_tokens`) |
 | | `--vision <path>` / `--no-vision` | Toggle native Qwen4 Vision (`27L ViT`) |
 | **Serving** | `--serve` / `serve` | HTTP/SSE server (`/v1/chat/completions`, `/v1/messages`, `/v1/responses`, `/v1/capabilities`) |
