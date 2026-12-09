@@ -6,6 +6,7 @@
 // exact-M=1 kernels, and no speculative batch may exceed 16 rows, otherwise paired greedy output differs from serial.
 #include "qwen4_verify_rows.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <string>
 
@@ -50,6 +51,27 @@ int main() {
     }
     check("slots + cap x drafting never exceeds 16 rows or the engine buffer", within);
     check("the cap is the largest draft depth that stays in range", maximal);
+
+    // Batched MTP (src/main.cpp run_mtp_round): --max-concurrent 3 --mtp-k 3 sized a 12-row engine batch and
+    // verified 12 rows on the non-exact kernels; C=5..8 at K=3 sized 20..32 rows, past every exact kernel.
+    // Serving sizes the batch as min(16, C*(K+1)) and admits at most min(batch, 16) / 2 slots.
+    check("MTP C=3 K=3 keeps K=3 (12 rows)", q4_spec_draft_cap(std::min(16, 3 * 4), 3, 3) >= 3);
+    check("MTP C=4 K=3 keeps K=3 (16 rows)", q4_spec_draft_cap(std::min(16, 4 * 4), 4, 4) == 3);
+    check("MTP C=5 K=3 caps at K=2 (15 rows)", q4_spec_draft_cap(std::min(16, 5 * 4), 5, 5) == 2);
+    check("MTP C=8 K=3 caps at K=1 (16 rows)", q4_spec_draft_cap(std::min(16, 8 * 4), 8, 8) == 1);
+    bool mtp_within = true;
+    for (int c = 2; c <= 32; ++c) {
+        for (int k = 1; k <= 7; ++k) {
+            const int buffer = std::max({8, c, std::min(16, c * (k + 1))});
+            if (c > std::min(buffer, kQ4ExactVerifyRows) / 2) continue;  // batched MTP declines; plain decode
+            for (int primed = 1; primed <= c; ++primed) {
+                const int cap = q4_spec_draft_cap(buffer, c, primed);
+                const int rows = c + primed * (cap < k ? cap : k);
+                mtp_within &= rows <= kQ4ExactVerifyRows && rows <= buffer;
+            }
+        }
+    }
+    check("every batched MTP round (C=2..8, K=1..7, any primed subset) stays within 16 rows", mtp_within);
 
     std::printf("%s\n", g_failed ? "FAILED" : "ALL PASS");
     return g_failed ? 1 : 0;

@@ -9671,6 +9671,10 @@ bool Qwen4Engine::ms_registry_current() {
 
 void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* positions, int M,
                                               bool compute_topk, bool verify) {
+    if (verify && M > kQ4ExactVerifyRows) {
+        throw std::runtime_error("Fail-closed: multi-slot verify M=" + std::to_string(M) +
+                                 " exceeds the bit-exact verify limit " + std::to_string(kQ4ExactVerifyRows));
+    }
     const int H = cfg_.hidden_size;
     l0_.h2d(d_positions_, h_pos_stage_, (size_t)M * sizeof(int));
     if (mrope_step_active_) l0_.h2d(d_mrope_pos_, h_mrope_stage_, (size_t)M * 3u * sizeof(int));
