@@ -1,0 +1,106 @@
+Copy-edit the following documentation excerpt for clarity and concision. Preserve all technical meaning, units, and warnings; return only the edited text.
+
+
+
+### B. `1× Intel Arc B580` (`12 GB` VRAM, `bmg_g21`) — Native Community Verified (`@vogeligor-oss`)
+- **Best models:** `Qwen4-35B-A3B-XeBit4.3` (add the DFlash-2 drafter when outputs are predictable), `Gemma-4-26B-A4B`, `Looped-Qwen4-35B-A3B`.
+- **Copy-paste launch (`Qwen4-35B-A3B-XeBit4.3`, `32K`, plain):**
+  ```bash
+  ./build/xe-serve --model /path/to/Qwen4-35B-A3B-XeBit4.3     --moe-cache-slots auto --max-seq 32768 --no-vision --no-mtp --serve
+  ```
+- **Copy-paste launch (DFlash-2, for code edits and other predictable output):**
+  ```bash
+  ./build/xe-serve --model /path/to/Qwen4-35B-A3B-XeBit4.3     --dflash /path/to/Qwen4-35B-A3B-Dflash2 --dflash-k 7     --moe-cache-slots auto --max-seq 32768 --no-vision --no-mtp --serve
+  ```
+- **Copy-paste launch (`128K` long context with `--kv-quant int8`):**
+  ```bash
+  ./build/xe-serve --model /path/to/Qwen4-35B-A3B-XeBit4.3     --moe-cache-slots auto --kv-quant int8 --max-seq 131072 --no-vision --no-mtp --serve
+  ```
+
+#### First native B580 receipt `[measured native B580]` (`@vogeligor-oss`, Issue #43)
+
+**Shape:** `1× Arc B580 12 GB` (PCIe 4.0 x8), `32 GB` RAM + NVMe, `xe-serve v0.6.0`, Ubuntu 26.04.1 (Linux 7.0.0-44), Level Zero loader `1.28.2`. `Qwen4-35B-A3B-XeBit4.3` with `ngram_int8_row128.bin`, `--moe-cache-slots auto --no-vision --no-mtp`. One-shot CLI (prefix cache off), real-text prompts, greedy, `128` new tokens, single run (`n=1`), desktop running on the same card. DFlash-2 ran with fixed `K=7` (`XE_DFLASH_ADAPTIVE_K=0`); the default adaptive `K` was not measured.
+
+**Plain, `--max-seq 32768`** (`K=130`, `6.92 GiB` of experts in VRAM):
+
+| Prompt tokens | Prefill tok/s | Decode tok/s | Decode cache hit |
+|---|---:|---:|---:|
+| `24` | `73` | **`69.8`** | `92.7%` |
+| `2,349` | `1,052` | **`72.2`** | `96.3%` |
+| `9,005` | `1,505` | **`68.0`** | `93.6%` |
+| `30,874` | `1,689` | **`68.8`** | `95.4%` |
+
+**DFlash-2 `K=7`, `--max-seq 32768`** (`K=107`, `5.68 GiB` of experts in VRAM; output tokens identical to plain at every length, `ndiff = 0`):
+
+| Prompt tokens | Prefill tok/s | Decode tok/s | vs plain decode | Acceptance | Tokens per step |
+|---|---:|---:|---:|---:|---:|
+| `24` | — | **`97.5`** | `+40%` | `45.5%` | `4.10` |
+| `2,349` | `855` | **`66.9`** | `-7%` | `21.0%` | `2.40` |
+| `9,005` | `1,099` | **`94.2`** | `+39%` | `48.3%` | `4.38` |
+| `30,874` | `1,147` | **`62.2`** | `-10%` | `17.9%` | `2.23` |
+
+The drafter takes about `1.2 GiB` of VRAM from the expert cache (`K` `130` → `107`), so prefill is `19–32%` slower. Use it when the output is predictable. At about `18–21%` acceptance it decodes slower than plain.
+
+**`--kv-quant int8`, `--max-seq 131072`** (`K=117`, `6.20 GiB` of experts in VRAM):
+
+| Prompt tokens | Prefill tok/s | Decode tok/s | Decode cache hit |
+|---|---:|---:|---:|
+| `24` | — | **`69.4`** | `92.4%` |
+| `30,874` | `1,591` | **`67.1`** | `94.7%` |
+| `67,786` | `1,602` | **`57.7`** | `89.7%` |
+| `118,704` | `1,548` | **`59.2`** | `94.1%` |
+
+**Host layout chosen automatically at `32 GB` RAM:** PLE table streamed from NVMe (`residency=nvme, o_direct=yes`), routed experts fully mirrored in pinned host RAM (`13.55 GiB`, no Tier-3 reads). Model load `3.7 s` with a warm page cache.
+
+> **Do not benchmark MoE offload with `--bench-depth` (found by `@vogeligor-oss`).** It repeats the short prompt, and the model keeps repeating it, so the same experts stay hot. On this B580 that reported `3,115–3,207 tok/s` prefill (`8K–32K`), `79–84 tok/s` decode at `99.9–100%` hit, and `189–273 tok/s` DFlash-2 at `71–87%` acceptance. Real text gave about half the prefill rate (decode hit `92.7–96.3%`, prefill hit `28–52%`). Use real-text prompts via `--prompt-file`.
+>
+> The desktop was rendering on the same card during these runs. That can lower decode speed (see Section 1, item 4); the size of the effect on a B580 was not measured.
+
+#### Native B580 `1207` MTP & `Gemma-4-12B-it-XeBit4 + DFlash` receipts `[measured native B580]` (`@vogeligor-oss`, Issue #49)
+
+**1. `Qwen4-35B-A3B-XeBit4.3` + `1207` MTP (`xe-serve v0.8.1`, `--moe-cache-slots auto --max-seq 32768 --no-vision`, greedy 256 tok, desktop on card, `n=1`):**
+All five variants produced identical tokens at every length (`ndiff = 0`). Decode `tok/s` (acceptance in parentheses):
+
+| Prompt | Plain (`K=130`) | DFlash-2 `K=7` (`K=107`) | Old MTP `K=3` (`K=119`) | **`1207` MTP `K=2`** (`K=119`) | **`1207` MTP `K=3`** (`K=119`) |
+|---|---:|---:|---:|---:|---:|
+| Code (`47` tok) | `74.3` | **`131.8`** (`65%`) | `99.0` (`52%`) | `109.7` (`70%`) | `113.2` (`63%`) |
+| Prose (`45` tok) | `78.7` | `92.2` (`24%`) | `98.8` (`35%`) | **`113.4`** (`55%`) | `112.0` (`43%`) |
+| `2K` real text | `74.4` | `77.0` (`25%`) | `90.6` (`37%`) | **`99.3`** (`52%`) | **`99.3`** (`42%`) |
+| `8K` real text | `70.2` | `100.6` (`46%`) | `100.5` (`54%`) | `113.3` (`83%`) | **`123.4`** (`77%`) |
+| `32K` real text | `71.5` | `69.8` (`21%`) | `84.6` (`37%`) | `97.3` (`56%`) | **`98.4`** (`46%`) |
+
+*(Note: in `v0.9.0`, layer-major prefill now runs with `--mtp-k > 0` under `--moe-cache-slots`, closing the `v0.8.1` MTP prefill chunk overhead observed in `#49` — verified `360 → 200` chunks, `-31.4%` H2D, `+27.8%` prefill speed with `ndiff = 0`.)*
+
+**2. `Gemma-4-12B-it-XeBit4` + DFlash (`xe-serve v0.8.0`, `--max-seq 32768 --kv-dtype bf16-shared`, `7.96 + 0.86 = 8.82 GiB` VRAM 100% resident, greedy 256 tok, desktop on card, `n=1`):**
+
+| Prompt length | Serial prefill | Serial decode | DFlash `K=4` (`ndiff = 0`) | DFlash `K=4` `XE_G4DF_BATCH_VERIFY=1` *(non-bit-exact)* |
+|---|---:|---:|---:|---:|
+| `0K` (`37` tok) | `954 tok/s` | `40.8 tok/s` | **`73.2 tok/s`** (`57.8%`, `3.27 tok/step`) | **`96.1 tok/s`** (`58.9%`) |
+| `2K` (`2,351`) | `1,290 tok/s` | `38.7 tok/s` | **`47.4 tok/s`** (`33.9%`, `2.34 tok/step`) | **`62.7 tok/s`** (`36.3%`) |
+| `8K` (`9,010`) | `862 tok/s` | `38.0 tok/s` | **`40.5 tok/s`** (`29.3%`, `2.16 tok/step`) | **`48.7 tok/s`** (`27.7%`) |
+| `32K` (`30,876`) | `423 tok/s` | `33.3 tok/s` | `28.3 tok/s` (`26.6%`, `2.06 tok/step`) | `33.2 tok/s` (`26.8%`) |
+
+`K=4` beats `K=7` at every length on native B580; at `32K`, serial decode (`33.3 tok/s`) edges out default `m_invariant` DFlash `K=4` (`28.3 tok/s`) because verify step latency grows to `59 ms`.
+
+#### Capped-B70 reference (not native B580 speeds)
+
+These ran on a B70 limited to `11.2 GiB` and are faster than the native card. This guide does not record their prompt text, so do not compare them with the native tables above.
+
+- Plain decode (`32K`): `101.1 tok/s` `[measured capped-B70 @ 11.2 GiB, K=128, 97.3% hit]`.
+- DFlash-2 (`32K`): `174.6 tok/s` (`3.85 tok/step`) `[measured capped-B70 @ 11.2 GiB, K=104]`.
+- `128K` with `--kv-quant int8`: `97.7 tok/s` (`+920` extra MoE slots vs BF16 KV, `ndiff=0`) `[measured capped-B70 @ 11.2 GiB]`.
+- `8K` prefill (prefix cache off, T3 layer-major automatic): `3,538 tok/s` (`1.91×` vs chunk-major, `-65.5%` H2D) `[measured capped-B70]`.
+
+### C. `1× Intel Arc Pro B50` (`16 GB` VRAM, `bmg_g21`) — Native Community Verified (`@VisorDTE`)
+- **Best models:** `Qwen4-35B-A3B-XeBit4.3` (`64K` BF16 KV or `128K+` with `--kv-quant int8`, + DFlash-2), `Gemma-4-26B-A4B` (nearly resident).
+- **Copy-paste launch:**
+  ```bash
+  ./build/xe-serve --model /path/to/Qwen4-35B-A3B-XeBit4.3     --moe-cache-slots auto --max-seq 65536 --no-vision --no-mtp --serve
+  ```
+- **What to expect:**
+  - `Qwen4-35B-A3B-XeBit4.3`: **`104.5 tok/s`** (`K=187`, `97.8%` hit, `ndiff=0`) `[measured capped-B70 @ 15.0 GiB]`. Note: Pro B50 has narrower memory bandwidth (`224 GB/s`) than B580 (`456 GB/s`) / B70 (`608 GB/s`), so native decode is bandwidth-proportional (`~40–50 tok/s` plain, `~65–85 tok/s` with DFlash-2 `[derived bmg_g21]`; DFlash-2 not yet tested natively on B50) while holding far larger context and higher VRAM hit rates.
+  - **First native B50 receipt `[measured native B50]`** (`@VisorDTE`, Issue #40, `v0.6.0`). Measured launch (`64K` BF16 KV, `LM4` PLE table streamed from NVMe; `--host/--port` bindings omitted):
+    ```bash
+    ./build/xe-serve --model /path/to/Qwen4-35B-A3B-XeBit4.3     --ngram-table /path/to/Qwen4-35B-A3B-PLE/ngram_lm4_row128.bin     --moe-cache-slots auto --moe-host-gb 12 --max-seq 65536 --no-vision --no-mtp --serve
+    ```
+    - **Synthetic sweep** (single request, greedy, `64–128` new tokens; `prefill / decode tok/s`): `421` → `320.5 / 33.9` (prefill includes the one-time first-request warmup) · `1,534` → `1,023.3 / 43.6` · `5,970` → `1,797.5 / 39.6` · `23,728` → `1,714.1 / 39.3` · 
