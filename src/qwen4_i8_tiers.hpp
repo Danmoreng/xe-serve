@@ -23,6 +23,28 @@
 namespace xe2 {
 namespace i8tiers {
 
+inline std::vector<uint32_t> pack_i8_to_vnni(const int8_t* src, int N, int K) {
+    // Pack [N, K] row-major INT8 -> [N/16, K/32, 8, 16] uint32 for intel_sub_group_block_read8 + DPAS
+    if ((N & 15) != 0 || (K & 31) != 0) {
+        throw std::runtime_error("pack_i8_to_vnni requires N%16==0 and K%32==0");
+    }
+    int nb_tot = N >> 4;
+    int kb_tot = K >> 5;
+    std::vector<uint32_t> dst((size_t)nb_tot * kb_tot * 128);
+    for (int nb = 0; nb < nb_tot; ++nb) {
+        for (int kb = 0; kb < kb_tot; ++kb) {
+            uint32_t* out = dst.data() + ((size_t)nb * kb_tot + kb) * 128;
+            for (int c = 0; c < 16; ++c) {
+                const int8_t* row = src + (size_t)(nb * 16 + c) * K + kb * 32;
+                for (int r = 0; r < 8; ++r)
+                    std::memcpy(&out[r * 16 + c], row + r * sizeof(uint32_t), sizeof(uint32_t));
+            }
+        }
+    }
+    return dst;
+}
+
+
 // ---------------------------------------------------------------------------
 // Storage contract (fail closed: the format is declared, never read off a shape)
 //
