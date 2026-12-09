@@ -121,7 +121,6 @@ public:
     ze_module_handle_t mod_x3_xmx_ = nullptr;
     ze_module_handle_t mod_q4_ = nullptr;     // shared Xe2 kernels: chunked GDN, XMX attention
     ze_module_handle_t mod_q4_128_ = nullptr; // shared Xe2 kernels: GDN conv/prep, TP collectives
-    ze_module_handle_t mod_i8_128_ = nullptr; // shared 128-GRF W8A16 INT8 lm_head
     std::string xebit_tier_ = "XeBit4";
 
     ze_kernel_handle_t k_embed_ = nullptr;
@@ -228,7 +227,6 @@ public:
     void* d_wg_max_val_ = nullptr;
     void* d_wg_max_idx_ = nullptr;
     void* d_out_tok_ = nullptr;
-    void* d_out_val_ = nullptr;
     void* d_logits_ = nullptr;
 
     void* d_xi8_ = nullptr;
@@ -362,7 +360,6 @@ public:
     void mtp_forward(const int* tok_ids, const int* positions, int M, bool from_target_h,
                      int* out_next_token, bool compute_lm_head = true, bool compute_topk = false);
 
-    bool ensure_host_embeddings();
     bool ensure_lm_head_i8();
 
     void enable_aux_taps(const std::vector<int>& layer_ids);

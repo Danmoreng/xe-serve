@@ -151,7 +151,6 @@ public:
     ze_kernel_handle_t k_moe_bscatter_ = nullptr;
     ze_kernel_handle_t k_fwht128_actq16_ = nullptr;
     ze_kernel_handle_t k_moe_i8_scatter_ = nullptr;
-    ze_kernel_handle_t k_moe_actq16_had128_ = nullptr;
     ze_kernel_handle_t k_moe_actq16_had64_ = nullptr;
     ze_kernel_handle_t k_moe_dpas_bf16_ = nullptr;
 

@@ -106,29 +106,6 @@ std::vector<L0Runtime::GpuDeviceInfo> L0Runtime::probe_devices() {
     return out;
 }
 
-int L0Runtime::device_count() {
-    ze_result_t zr = zeInit(ZE_INIT_FLAG_GPU_ONLY);
-    if (zr != ZE_RESULT_SUCCESS) return 0;
-    uint32_t drv_count = 0;
-    if (zeDriverGet(&drv_count, nullptr) != ZE_RESULT_SUCCESS || drv_count == 0) return 0;
-    std::vector<ze_driver_handle_t> drivers(drv_count);
-    ze_check(zeDriverGet(&drv_count, drivers.data()), "zeDriverGet");
-    int count = 0;
-    for (auto drv : drivers) {
-        uint32_t dc = 0;
-        if (zeDeviceGet(drv, &dc, nullptr) != ZE_RESULT_SUCCESS || dc == 0) continue;
-        std::vector<ze_device_handle_t> devs(dc);
-        ze_check(zeDeviceGet(drv, &dc, devs.data()), "zeDeviceGet");
-        for (auto dev : devs) {
-            ze_device_properties_t props{}; props.stype = ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES;
-            if (zeDeviceGetProperties(dev, &props) == ZE_RESULT_SUCCESS && props.type == ZE_DEVICE_TYPE_GPU) {
-                ++count;
-            }
-        }
-    }
-    return count;
-}
-
 bool L0Runtime::can_access_peer(const L0Runtime& a, const L0Runtime& b) {
     if (a.device_ == b.device_) return true;
     ze_bool_t can = 0;
@@ -736,11 +713,6 @@ void L0Runtime::d2h_bcs(void* dst_host, const void* src_dev, size_t bytes, ze_ev
     ze_check(zeCommandListAppendMemoryCopy(copy_cl_, dst_host, src_dev, bytes, signal_or_null, 0, nullptr), "d2h_bcs");
 }
 
-void L0Runtime::bcs_barrier_signal(ze_event_handle_t ev) {
-    if (!copy_cl_) throw std::runtime_error("bcs_barrier_signal without a copy engine");
-    ze_check(zeCommandListAppendBarrier(copy_cl_, ev, 0, nullptr), "bcs_barrier_signal");
-}
-
 bool L0Runtime::create_host_event_pair(ze_event_pool_handle_t& pool, ze_event_handle_t& ev0, ze_event_handle_t& ev1) {
     pool = nullptr; ev0 = nullptr; ev1 = nullptr;
     ze_event_pool_desc_t epd{}; epd.stype = ZE_STRUCTURE_TYPE_EVENT_POOL_DESC;
@@ -832,19 +804,6 @@ ze_command_list_handle_t L0Runtime::begin_record() {
     return cl;
 }
 
-
-ze_command_list_handle_t L0Runtime::begin_record_ooo() {
-    record_phase_.emplace(HostPhase::Record);
-    ze_command_list_desc_t desc{}; desc.stype = ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC;
-    desc.commandQueueGroupOrdinal = compute_ord_;
-    desc.flags = 0; // Out-of-order: caller places explicit barriers only at true dependencies!
-    ze_command_list_handle_t cl = nullptr;
-    ze_check(zeCommandListCreate(context_, device_, &desc, &cl), "zeCommandListCreate(record_ooo)");
-    ++records_;
-    recorded_cls_.push_back(cl);
-    active_cl_ = cl;
-    return cl;
-}
 
 void L0Runtime::end_record(ze_command_list_handle_t cl) {
     ze_check(zeCommandListClose(cl), "zeCommandListClose");

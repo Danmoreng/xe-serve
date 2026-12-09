@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #include "qwen4_model.hpp"
+#include "host_util.hpp"
 #include "vram_reserve.hpp"
 #include "qwen4_topk_merge.hpp"
 #include "argmax_geometry.hpp"
@@ -40,13 +41,6 @@ inline float bf16_to_f32_host(uint16_t b) {
     float f = 0.0f;
     std::memcpy(&f, &u, 4);
     return f;
-}
-
-inline uint16_t f32_to_bf16_host(float f) {
-    uint32_t u;
-    std::memcpy(&u, &f, 4);
-    uint32_t lsb = (u >> 16) & 1u;
-    return (uint16_t)((u + 0x7FFFu + lsb) >> 16);
 }
 
 // In-place 128-point orthonormal Sylvester FWHT on CPU float[128]
@@ -93,7 +87,7 @@ void* upload_bf16_folded_had128(L0Runtime& l0, const SafetensorsStore& st, const
         for (int k0 = 0; k0 < K; k0 += 128) {
             for (int j = 0; j < 128; ++j) tmp[j] = bf16_to_f32_host(src[(size_t)n * K + k0 + j]);
             fwht128_cpu(tmp);
-            for (int j = 0; j < 128; ++j) dst[(size_t)n * K + k0 + j] = f32_to_bf16_host(tmp[j]);
+            for (int j = 0; j < 128; ++j) dst[(size_t)n * K + k0 + j] = f32_to_bf16_rn(tmp[j]);
         }
     }
     void* dev = l0.alloc_device(dst.size() * 2, 64);
@@ -1174,17 +1168,12 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_hc_comb_norm_inj_ = l0_.get_kernel(mod_q4_128_, "qwen4_hc_comb_norm_inj_bf16");
     k_hc_down_silu_inj_ = l0_.get_kernel(mod_q4_128_, "qwen4_hc_down_silu_inj_bf16");
     k_hc_up_mix_fused_  = l0_.get_kernel(mod_q4_128_, "qwen4_hc_up_mix_fused_bf16");
-    k_hc_down_silu_inj_i8_ = l0_.get_kernel(mod_q4_128_, "qwen4_hc_down_silu_inj_i8");
-    k_hc_up_mix_fused_i8_  = l0_.get_kernel(mod_q4_128_, "qwen4_hc_up_mix_fused_i8");
     k_i8_gemm_fast_        = l0_.get_kernel(mod_q4_, "qwen4_i8_gemm_xmx_fast");
-    k_lm_head_i8_gemv_     = l0_.get_kernel(mod_q4_128_, "qwen4_lm_head_i8_gemv_m");
     k_idx_score_xmx_       = l0_.get_kernel(mod_q4_,     "qwen4_qsa_indexer_score_xmx_bf16");
     k_hc_comb_norm_q8_inj_ = l0_.get_kernel(mod_q4_128_, "qwen4_hc_comb_norm_actq8_inj_bf16");
     k_hc_comb_norm_q8_inj_ar_ = l0_.get_kernel(mod_q4_128_, "qwen4_hc_comb_norm_actq8_inj_ar_bf16");
     k_hc_comb_norm_q8_inj_ar_host_ = l0_.get_kernel(mod_q4_128_, "qwen4_hc_comb_norm_actq8_inj_ar_host_bf16");
     k_hc_comb_norm_inj_ar_host_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_hc_comb_norm_inj_ar_host_bf16");
-    k_hc_down_i8_xmx_silu_ = l0_.get_kernel(mod_q4_,     "qwen4_hc_down_i8_xmx_silu");
-    k_hc_up_i8_xmx_mix_    = l0_.get_kernel(mod_q4_,     "qwen4_hc_up_i8_xmx_mix");
     k_gdn_conv_pre_        = l0_.get_kernel(mod_q4_128_, "qwen4_gdn_conv_silu_prefill_bf16");
     k_gdn_conv_commit_     = l0_.get_kernel(mod_q4_128_, "qwen4_gdn_conv_commit_ring_bf16");
     k_hc_lr_actq8_         = l0_.get_kernel(mod_q4_128_, "qwen4_hc_lr_actq8");
@@ -1314,7 +1303,6 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_tp_rs_host_pipe_     = l0_.get_kernel(mod_q4_128_, "qwen4_tp_rs_host_pipe_bf16");
     k_tp_ag_host_pipe_     = l0_.get_kernel(mod_q4_128_, "qwen4_tp_ag_host_pipe_bf16");
     k_bf16_lin_     = l0_.get_kernel(mod_q4_, "qwen4_bf16_linear");
-    k_bf16_lin_xmx_ = l0_.get_kernel(mod_q4_, "qwen4_bf16_linear_xmx_bf16");
     k_bf16_gemm_fast_ = l0_.get_kernel(mod_q4_, "qwen4_bf16_gemm_xmx_fast");
     k_bf16_gemm_v2_   = l0_.try_get_kernel(mod_q4_, "qwen4_bf16_gemm_xmx_v2");
     k_bf16_gemv_m_  = l0_.get_kernel(mod_q4_, "qwen4_bf16_gemv_m");
@@ -1351,8 +1339,6 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_qsa_sparse_s1_= l0_.get_kernel(mod_q4_128_, "qwen4_qsa_sparse_attn_stage1");
     k_qsa_sparse_s1_i8_= l0_.try_get_kernel(mod_q4_128_, "qwen4_qsa_sparse_attn_stage1_i8");
     k_qsa_tile8_union_ = l0_.get_kernel(mod_q4_, "qwen4_qsa_tile8_union");
-    k_qsa_sparse_pre8_ = l0_.get_kernel(mod_q4_, "qwen4_qsa_sparse_prefill_tile8");
-    k_router_topk8_ = l0_.get_kernel(mod_q4_, "qwen4_router_topk8_bf16");
     k_moe_red_sh_   = l0_.get_kernel(mod_q4_128_, "qwen4_moe_reduce_add_shared_bf16");
     k_moe_red_sh_inv_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_moe_reduce_add_shared_inv_bf16");
     k_moe_red_sh_inv_w_ = l0_.try_get_kernel(mod_q4m_, "qwen4_moe_reduce_add_shared_inv_w_bf16");
@@ -1453,8 +1439,6 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_moe_bscan32_   = l0_.get_kernel(mod_q4m128_, "qwen4_moe_bucket_scan_par");
     k_moe_bscatter_  = l0_.get_kernel(mod_dpas_, "hf_moe_bucket_scatter");
     k_moe_actq8_     = l0_.get_kernel(mod_q4m128_, "qwen4_moe_actq8_scatter_had128");
-    k_moe_w4a8_dpas_ = l0_.get_kernel(mod_q4m_, "qwen4_moe_w4a8_dpas_tile_bf16");
-    k_moe_w3a8_dpas_ = l0_.get_kernel(mod_q4m_, "qwen4_moe_w3a8_dpas_tile_bf16");
 }
 
 void Qwen4Engine::load_multislot_kernels() {
@@ -5108,16 +5092,6 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
 // =========================================================================
 // GPU LRU routed-expert cache (--moe-cache-slots)
 // =========================================================================
-namespace {
-uint64_t mem_available_bytes() {
-    std::ifstream f("/proc/meminfo");
-    std::string line;
-    while (std::getline(f, line)) {
-        if (line.rfind("MemAvailable:", 0) == 0) return std::strtoull(line.c_str() + 13, nullptr, 10) * 1024ULL;
-    }
-    return 0;
-}
-} // namespace
 
 std::string Qwen4Engine::moe_cache_summary() const {
     const auto& s = moe_stats_;
@@ -5738,25 +5712,6 @@ void Qwen4Engine::moe_cache_issue_decode_loads(MoeClass& mc, const std::vector<M
                                  (k + 1 == t3s.size()) ? moe_ev_load(l0_, 0) : nullptr, moe_src_buf_.data());
     }
     moe_loads_pending_ = true;
-}
-
-// Capped host RAM: the bytes of every load of one layer, from tier 2 or read from the checkpoint (tier 3). All loads of a
-// decode step or a prefill wave belong to one layer. ring_half < 0: decode (misses enter tier 2); else prefill (misses
-// land in that half of the bounce ring and never enter tier 2). Compatibility wrapper for non-pipelined callers.
-const uint8_t* const* Qwen4Engine::moe_tier_sources(const MoeClass& mc, const std::vector<MoeLoad>& loads, int ring_half, const uint8_t* admit_to_t2) {
-    if (!moe_tier_ || loads.empty()) return nullptr;
-    const int E = cfg_.num_experts;
-    const int local = loads[0].key / E;
-    std::vector<int> experts(loads.size());
-    for (size_t i = 0; i < loads.size(); ++i) {
-        if (loads[i].key / E != local) throw std::runtime_error("Fail-closed: loads of one MoE step span two layers");
-        experts[i] = loads[i].key % E;
-    }
-    const int layer = mc.layers[local];
-    moe_src_buf_.resize(loads.size() * mc.tensors.size());
-    if (ring_half < 0) moe_tier_->resolve_decode(layer, experts.data(), (int)experts.size(), moe_src_buf_.data());
-    else moe_tier_->resolve_prefill(layer, experts.data(), (int)experts.size(), ring_half, moe_src_buf_.data(), admit_to_t2);
-    return moe_src_buf_.data();
 }
 
 // Stages one prefill wave. With a tiered host, tier-2 hits copy immediately; tier-3 misses are read in four-expert
@@ -8626,12 +8581,6 @@ void Qwen4Engine::submit_prepared_forward_cl() {
         recover_step_on_error(last_used_recorded_ || transient_cl_ != nullptr);
         throw;
     }
-}
-
-void Qwen4Engine::submit_forward_batch_async(int M, int bucket, bool compute_lm_head, bool is_verify) {
-    check_not_poisoned();
-    prepare_forward_batch_cl(M, bucket, compute_lm_head, is_verify);
-    submit_prepared_forward_cl();
 }
 
 void Qwen4Engine::finish_forward_batch_sync(int M, bool compute_lm_head, bool is_verify,

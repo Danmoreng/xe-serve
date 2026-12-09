@@ -521,17 +521,12 @@ public:
     ze_kernel_handle_t k_hc_comb_norm_inj_ = nullptr;
     ze_kernel_handle_t k_hc_down_silu_inj_ = nullptr;
     ze_kernel_handle_t k_hc_up_mix_fused_  = nullptr;
-    ze_kernel_handle_t k_hc_down_silu_inj_i8_ = nullptr;
-    ze_kernel_handle_t k_hc_up_mix_fused_i8_  = nullptr;
     ze_kernel_handle_t k_i8_gemm_fast_        = nullptr;
-    ze_kernel_handle_t k_lm_head_i8_gemv_     = nullptr;
     ze_kernel_handle_t k_idx_score_xmx_       = nullptr;
     ze_kernel_handle_t k_hc_comb_norm_q8_inj_ = nullptr;
     ze_kernel_handle_t k_hc_comb_norm_q8_inj_ar_ = nullptr;
     ze_kernel_handle_t k_hc_comb_norm_q8_inj_ar_host_ = nullptr;
     ze_kernel_handle_t k_hc_comb_norm_inj_ar_host_ = nullptr;
-    ze_kernel_handle_t k_hc_down_i8_xmx_silu_ = nullptr;
-    ze_kernel_handle_t k_hc_up_i8_xmx_mix_    = nullptr;
     ze_kernel_handle_t k_gdn_conv_pre_        = nullptr;
     ze_kernel_handle_t k_gdn_conv_commit_     = nullptr;
     ze_kernel_handle_t k_hc_lr_actq8_         = nullptr;
@@ -632,7 +627,6 @@ public:
     ze_kernel_handle_t k_tp_rs_host_pipe_     = nullptr;
     ze_kernel_handle_t k_tp_ag_host_pipe_     = nullptr;
     ze_kernel_handle_t k_bf16_lin_ = nullptr;
-    ze_kernel_handle_t k_bf16_lin_xmx_ = nullptr;
     ze_kernel_handle_t k_bf16_gemm_fast_ = nullptr;
     ze_kernel_handle_t k_bf16_gemm_v2_   = nullptr;
     ze_kernel_handle_t k_bf16_gemv_m_    = nullptr;
@@ -671,8 +665,6 @@ public:
     ze_kernel_handle_t k_qsa_sparse_s1_ = nullptr;
     ze_kernel_handle_t k_qsa_sparse_s1_i8_ = nullptr;
     ze_kernel_handle_t k_qsa_tile8_union_  = nullptr;
-    ze_kernel_handle_t k_qsa_sparse_pre8_  = nullptr;
-    ze_kernel_handle_t k_router_topk8_ = nullptr;
     ze_kernel_handle_t k_moe_red_sh_ = nullptr;
     ze_kernel_handle_t k_moe_red_sh_inv_ = nullptr;
     ze_kernel_handle_t k_moe_red_sh_inv_w_ = nullptr;     // qwen4_moe_reduce_add_shared_inv_w_bf16 (256-GRF, 1 KiB/SG)
@@ -736,8 +728,6 @@ public:
     ze_kernel_handle_t k_moe_w4a8_tile128_ = nullptr;
     ze_kernel_handle_t k_moe_bscatter_ = nullptr;
     ze_kernel_handle_t k_moe_actq8_ = nullptr;
-    ze_kernel_handle_t k_moe_w4a8_dpas_ = nullptr;
-    ze_kernel_handle_t k_moe_w3a8_dpas_ = nullptr;
 
     std::unordered_map<int, void*> signs_by_k_;
     void* lm_head_bf16_ = nullptr;   // [V, 2048] BF16 (exact target!)
@@ -1186,7 +1176,6 @@ public:
     void copy_host_stage_from(const Qwen4Engine& src, int M);
     void prepare_forward_batch_cl(int M, int bucket, bool compute_lm_head, bool is_verify);
     void submit_prepared_forward_cl();
-    void submit_forward_batch_async(int M, int bucket, bool compute_lm_head, bool is_verify);
     void finish_forward_batch_sync(int M, bool compute_lm_head, bool is_verify, int* out_next_tokens, float* dump_last_logits,
                                    bool group_recovers = false);
     void submit_commit_async(int n_commit, int verify_row = 0);
@@ -1364,8 +1353,6 @@ private:
     void moe_cache_issue_decode_loads(MoeClass& mc, const std::vector<MoeLoad>& loads);
     void moe_cache_stage_prefill_wave(MoeClass& mc, int layer, const std::vector<MoeLoad>& loads, int wave_idx, int fence,
                                      bool via_bcs, const std::vector<uint8_t>& warm_admit, int last_ring_wave[2]);
-    // Tier 2 / tier 3 sources for the loads of one decode step (ring_half < 0) or one prefill wave; null when the full mirror serves them.
-    const uint8_t* const* moe_tier_sources(const MoeClass& mc, const std::vector<MoeLoad>& loads, int ring_half, const uint8_t* admit_to_t2 = nullptr);
     void moe_build_classes(const std::vector<std::vector<int>>& groups, const std::vector<int>& slots, bool global, bool rrip);
     bool moe_canary(std::string& why);
     void moe_cache_prefill(const Q4LayerWeights& lw, void* x, int M, int I, bool use_t128);
