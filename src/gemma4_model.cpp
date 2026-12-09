@@ -1478,13 +1478,12 @@ void Gemma4Engine::enable_dflash_taps(const std::vector<int>& layer_ids) {
 }
 
 void Gemma4Engine::record_m1_graphs() {
-    const int ns_sl[6] = {1, 16, 16, 16, 16, 16};
-    const int ns_fl[6] = {1, 8, 16, 32, 64, 128};
     for (int b = 0; b < 6; ++b) {
+        const auto shape = gemma4_decode_split_shape_for_bucket(b);
         auto cl = l0_.begin_record();
         l0_.h2d(d_tok_ids_,   h_graph_tok_, sizeof(int));
         l0_.h2d(d_positions_, h_graph_pos_, sizeof(int));
-        enqueue_step_body(1, ns_sl[b], ns_fl[b], true, d_logits_, false);
+        enqueue_step_body(1, shape.ns_sliding, shape.ns_full, true, d_logits_, false);
         l0_.d2h(h_graph_out_, d_out_tok_, sizeof(int));
         l0_.end_record(cl);
         graph_m1_[b] = cl;
@@ -1560,8 +1559,9 @@ void Gemma4Engine::forward_batch(const int* tok_ids, const int* positions, int M
     l0_.h2d(d_tok_ids_,   ht, (size_t)M * sizeof(int));
     l0_.h2d(d_positions_, hp, (size_t)M * sizeof(int));
 
-    int ns_sl = (max_pos < 128) ? 1 : 16;
-    int ns_fl = (max_pos < 128) ? 1 : ((max_pos < 2048) ? 8 : ((max_pos < 8192) ? 16 : ((max_pos < 32768) ? 32 : ((max_pos < 65536) ? 64 : 128))));
+    const auto split_shape = gemma4_decode_split_shape(max_pos);
+    const int ns_sl = split_shape.ns_sliding;
+    const int ns_fl = split_shape.ns_full;
 
     int lm_M = (M <= max_decode_batch_) ? M : 1;
     void* logits_ptr = compute_lm_head ? d_logits_ : nullptr;
@@ -1591,12 +1591,11 @@ void Gemma4Engine::forward_batch(const int* tok_ids, const int* positions, int M
 ze_command_list_handle_t Gemma4Engine::get_or_record_verify_graph(int M, int bucket, bool m_inv) {
     ze_command_list_handle_t& slot = m_inv ? graph_verify_inv_[M][bucket] : graph_verify_[M][bucket];
     if (slot != nullptr) return slot;
-    const int ns_sl[6] = {1, 16, 16, 16, 16, 16};
-    const int ns_fl[6] = {1, 8, 16, 32, 64, 128};
+    const auto shape = gemma4_decode_split_shape_for_bucket(bucket);
     auto cl = l0_.begin_record();
     l0_.h2d(d_tok_ids_,   h_graph_tok_, (size_t)M * sizeof(int));
     l0_.h2d(d_positions_, h_graph_pos_, (size_t)M * sizeof(int));
-    enqueue_step_body(M, ns_sl[bucket], ns_fl[bucket], true, d_logits_, false, m_inv);
+    enqueue_step_body(M, shape.ns_sliding, shape.ns_full, true, d_logits_, false, m_inv);
     l0_.d2h(h_graph_out_, d_out_tok_, (size_t)M * sizeof(int));
     l0_.end_record(cl);
     slot = cl;

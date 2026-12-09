@@ -150,6 +150,24 @@ void test_decode_bucket() {
         }
     }
     check(ok, "decode_bucket boundaries 0,127,128,2047,2048,8191,8192,32767,32768,65535,65536,1048575");
+
+    const std::vector<std::pair<int, std::pair<int, int>>> shapes = {
+        {0, {1, 1}}, {127, {1, 1}}, {128, {16, 8}}, {2047, {16, 8}}, {2048, {16, 16}},
+        {8191, {16, 16}}, {8192, {16, 32}}, {32767, {16, 32}}, {32768, {16, 64}},
+        {65535, {16, 64}}, {65536, {16, 128}}, {1048575, {16, 128}}};
+    bool shape_ok = true;
+    for (const auto& [p, expected] : shapes) {
+        const auto shape = xe2::gemma4_decode_split_shape(p);
+        if (shape.bucket != xe2::gemma4_decode_bucket(p) || shape.ns_sliding != expected.first || shape.ns_full != expected.second) {
+            shape_ok = false;
+            std::printf("  decode_split_shape(%d) = {%d,%d,%d}, expected bucket %d and {%d,%d}\n",
+                        p, shape.bucket, shape.ns_sliding, shape.ns_full,
+                        xe2::gemma4_decode_bucket(p), expected.first, expected.second);
+        }
+    }
+    check(shape_ok, "decode split-shape table matches graph keys at every bucket boundary");
+    check(throws_with([] { (void)xe2::gemma4_decode_split_shape_for_bucket(6); }, "bucket out of range"),
+          "decode split-shape table rejects an out-of-range graph bucket");
     // The DFlash session shrinks K until pos and pos + K share a bucket.
     auto clamp_k = [](int pos, int k) {
         while (k > 0 && xe2::gemma4_decode_bucket(pos + k) != xe2::gemma4_decode_bucket(pos)) --k;
