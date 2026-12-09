@@ -73,6 +73,21 @@ int main() {
     }
     check("every batched MTP round (C=2..8, K=1..7, any primed subset) stays within 16 rows", mtp_within);
 
+    // A prompt chunk of 9..16 tokens ran the decode kernels when --max-concurrent / the draft depth raised the
+    // decode batch to 16, and the prefill kernels on a serial server (batch 8): greedy output changed with the server
+    // flags. A prompt chunk must pick its kernels exactly as the serial engine does, whatever the decode batch.
+    bool prefill_serial = true, decode_full = true;
+    for (int batch = 1; batch <= 32; ++batch) {
+        const int serial = batch < 8 ? batch : 8;  // the engine clamps a serial server's decode batch to 8
+        prefill_serial &= q4_step_decode_rows(false, batch) == q4_step_decode_rows(false, serial);
+        decode_full &= q4_step_decode_rows(true, batch) == batch;
+    }
+    check("a prompt chunk uses the serial decode/prefill threshold for every decode batch", prefill_serial);
+    check("decode and verify steps keep the whole decode batch", decode_full);
+    check("serial server: a 12-token prompt runs the prefill kernels", 12 > q4_step_decode_rows(false, 8));
+    check("C=4 MTP K=3 server: a 12-token prompt still runs the prefill kernels", 12 > q4_step_decode_rows(false, 16));
+    check("C=4 MTP K=3 server: a 16-row verify runs the decode kernels", 16 <= q4_step_decode_rows(true, 16));
+
     std::printf("%s\n", g_failed ? "FAILED" : "ALL PASS");
     return g_failed ? 1 : 0;
 }
