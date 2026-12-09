@@ -118,14 +118,30 @@ The `v0.12.0` numbers in this table were not `ndiff = 0`.
 
 ---
 
-## 5. Compatibility Notes
+## 5. Quick Card Picker in `v0.13.0`
+
+The default models, context windows and recommended flags are unchanged. Every flag set in the picker still runs as written: `--max-concurrent 4 --mtp-k 3` and `--dflash --dflash-k 7 --max-concurrent 2` stay at 16 verify rows, inside the new cap.
+
+| Card | What changed | Receipt |
+|---|---|---|
+| `1× B65 / B70` | Added exact-row aggregate decode: `563.3 tok/s` at `C=32`, `579.6` at `C=16` (`ndiff = 0`) | `v0.13.0`, native `1× B70`, `XeBit4.9`, 256 tok/request, median of 14 / 6 |
+| `1× B70` | `C=32` `688.3 tok/s` stays struck through as retracted | `v0.10.0`, non-exact kernels |
+| `1× B70` | `C=2` DFlash-2 `438.4 tok/s` marked as measured on the pre-`v0.13.0` 16-row verify kernels | `v0.10.0`, not re-measured |
+| `1× B65` | `C=4` MTP `273.5 tok/s` marked the same way | `v0.9.0`, issue `#55`, not re-measured |
+| All other rows | No change; each figure keeps its original version and receipt | B570, B580, B50, B60 and 2-card figures were not re-measured on `v0.13.0` |
+
+Full table: [`AGENTS.md`](../AGENTS.md), [`README.md`](../README.md), [`HARDWARE-SETUP-GUIDE.md`](HARDWARE-SETUP-GUIDE.md).
+
+---
+
+## 6. Compatibility Notes
 
 - Rebuild or re-fetch the kernel pack. A `v0.12.0` pack is refused.
 - Scripts that set `XE_*` variables to values other than the accepted spellings will stop at startup. Fix the value rather than unsetting the check.
 - Batched speculative figures published before `v0.13.0` (`C=2` DFlash-2 at `K=7`, `C>=3` MTP at `K=3`) ran 9–16 verify rows on the old kernels. They were not re-measured on `v0.13.0`.
 - Greedy speculative decoding and batched decode are expected to match serial greedy exactly (`ndiff = 0`).
 
-## 6. Not Tested in This Release
+## 7. Not Tested in This Release
 
 - No native B570, B580, B50, B60 or B65 run of `v0.13.0`. Card figures in the Quick Card Picker keep the version and receipt they were measured on.
 - The cost of the exact 9–16-row verify on DFlash-2 `C=2` and MTP `C=4` throughput was not measured.
@@ -133,7 +149,7 @@ The `v0.12.0` numbers in this table were not `ndiff = 0`.
 
 ---
 
-## 7. Verification Checklist
+## 8. Verification Checklist
 
 ```bash
 ./tools/sync_xpu_skill.sh --check

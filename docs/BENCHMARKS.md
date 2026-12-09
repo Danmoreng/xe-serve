@@ -49,7 +49,7 @@ Or run a quick single-turn CLI chat without starting a server:
 
 ## `v0.5.0` Quiet-Host `n=3` Verified Matrix (`Qwen4-35B-A3B` 4-Tier + `Looped T=3`)
 
-> These numbers were measured on `v0.5.0`. **Upgrading?** See [`docs/AGENT-UPGRADE-v0.12.0.md`](AGENT-UPGRADE-v0.12.0.md). Newer native per-card receipts are in [`docs/HARDWARE-SETUP-GUIDE.md`](HARDWARE-SETUP-GUIDE.md). For GPU fit & context limits across `B570 → 2× B70`, see [`docs/QUANTIZATION-TIERS.md`](QUANTIZATION-TIERS.md).
+> These numbers were measured on `v0.5.0`. **Upgrading?** See [`docs/AGENT-UPGRADE-v0.13.0.md`](AGENT-UPGRADE-v0.13.0.md). Newer native per-card receipts are in [`docs/HARDWARE-SETUP-GUIDE.md`](HARDWARE-SETUP-GUIDE.md). For GPU fit & context limits across `B570 → 2× B70`, see [`docs/QUANTIZATION-TIERS.md`](QUANTIZATION-TIERS.md).
 
 ### Benchmark Shape (Exact)
 - **Hardware:** `1×` or `2× Intel Arc Pro B70` (`bmg_g31`, 32 GB, 230 W), quiet host.
