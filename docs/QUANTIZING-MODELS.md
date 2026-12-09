@@ -12,6 +12,7 @@ All conversion scripts live in [`tools/`](../tools/) and are standalone Python C
 | [`tools/cut_xebit_tiers.py`](../tools/cut_xebit_tiers.py) | Cut verified `v0.5.0` tiers (`4.3`, `4.9`, `6.1`, `8.6`), extract/bundle Vision & write SHA-256 manifest | Production `XeBit4.3 / 4.9 / 6.1 / 8.6` checkpoint directories |
 | [`tools/xe_census.py`](../tools/xe_census.py) | Fail-closed effective bits-per-weight & multi-GPU context fit census | Human-readable & JSON (`--json`) audit report |
 | [`tools/repack_gptq_sym4_g64.py`](../tools/repack_gptq_sym4_g64.py) | Lossless repack of a symmetric GPTQ INT4 g64 NemotronH checkpoint (numpy only) | `gptq_sym4_g64` checkpoint (section 1.5) |
+| [`tools/quantize_nemotron_h_xebit4.py`](../tools/quantize_nemotron_h_xebit4.py) | Streaming, resumable BF16 NemotronH quantizer (XeBit4 experts, `int8_had128` dense) | `xebit4_mixed` checkpoint (section 1.7) |
 
 ---
 
@@ -96,6 +97,56 @@ where `nib(w, j) = (w >> s_j) & 0xF` with `s = [0, 8, 16, 24, 4, 12, 20, 28]`.
 **Shards and order:** one shard per decoder layer (`model-layer-<LLL>.safetensors`) and `model-head.safetensors` (embeddings, `norm_f`, `lm_head`). Header keys are sorted; tensor data follows in sorted-name order; `__metadata__` carries `"xe_format": "gptq_sym4_g64"`.
 
 **Conversion:** [`tools/repack_gptq_sym4_g64.py`](../tools/repack_gptq_sym4_g64.py) `repack SRC OUT` (numpy only). It rejects the source unless `quantization_config` is exactly `gptq` / `bits 4` / `group_size 64` / `sym` / `desc_act false` with `modules_to_not_convert [backbone.embeddings, lm_head]`, every quantized linear has `qweight`/`qzeros`/`scales`/`g_idx` with the expected dtypes and shapes, `qzeros` is all zero, `g_idx == arange(K) // 64`, every scale is finite, each MoE layer has experts `0 .. E-1` of one shape, and no `mtp.*` tensor exists. It reads one tensor (or one expert) at a time, writes each shard to `<name>.partial` and renames it when done, and records shard size and SHA-256 in `xe_repack_progress.json`; a rerun skips finished shards and writes identical bytes. `verify SRC OUT MODULE...` dequantizes modules from both directories and compares the FP32 bytes. `tests/test_repack_gptq_sym4_g64.py` covers losslessness, the nibble order, resume, and every rejection.
+
+
+### 1.7 `xebit4_mixed` (NemotronH, quantized from BF16)
+
+A declared format for `nemotron_h` checkpoints quantized directly from the BF16 release with the `XeBit4` and `int8_had128` codes of sections 1.1-1.3. It is the Xe2 counterpart of a mixed NVFP4/FP8 checkpoint: Xe2 has no FP4 or FP8 DPAS, so every quantized weight is an integer code that feeds int8 DPAS. The solver is calibration-free two-stage group-16 RTN (`rtn_g16_solve`), so the result does not depend on a corpus.
+
+**Recipe** (one format per module role, fixed by `format_version`):
+
+| Role | Format | Rotation along K |
+|---|---|---|
+| routed experts `up_proj` (stacked `[E, ...]`) | `xebit4` | Hadamard-128 |
+| routed experts `down_proj` (stacked `[E, ...]`) | `xebit4`, input zero-padded from `K = 1856` to `K_pad = 1920` | Hadamard-128 over `K_pad` |
+| shared expert `up_proj` / `down_proj` | `int8_had128` | Hadamard-128 |
+| Mamba `in_proj` / `out_proj` | `int8_had128` | Hadamard-128 |
+| attention `q_proj` / `k_proj` / `v_proj` / `o_proj` | `int8_had128` | Hadamard-128 |
+| embeddings, `lm_head`, norms, `conv1d`, `A_log`, `D`, `dt_bias`, router `gate.weight`, `gate.e_score_correction_bias` | source dtype, unchanged | none |
+
+Every rotation is the blockwise Hadamard-128 of section 1.1 with the sign vector of the stored `K`. Only the routed `down_proj` input width (`1856 = 14.5 x 128`) is not a multiple of 128; its BF16 weight gets 64 zero input columns (`k = 1856 .. 1919`) before rotation, it is rotated with the signs of `K = 1920`, and the activation is padded with zeros the same way. The pad is exact (zero activations times any weight add nothing; the rotation is orthonormal) and costs 3.45 % of the `down_proj` bytes. All other quantized inputs (`2688`, `3712`, `4096`) are multiples of 128.
+
+**Declaration** (`config.json`, every key required with exactly this value; any other key or value is rejected):
+
+```json
+"quantization_config": {"quant_method": "xebit4_mixed", "format_version": "xebit_nemotron_h/1",
+  "group_size": 16, "had_block": 128, "had_seed": 101, "routed_down_k_pad": 1920,
+  "experts_stacked": true, "solver": "rtn",
+  "module_formats": {"experts.up_proj": "xebit4_had128", "experts.down_proj": "xebit4_had128",
+    "shared_experts.up_proj": "int8_had128", "shared_experts.down_proj": "int8_had128",
+    "mamba.in_proj": "int8_had128", "mamba.out_proj": "int8_had128",
+    "attention.q_proj": "int8_had128", "attention.k_proj": "int8_had128",
+    "attention.v_proj": "int8_had128", "attention.o_proj": "int8_had128"},
+  "hadamard_sign_sha256": {"1920": "...", "2688": "...", "3712": "...", "4096": "..."},
+  "modules_to_not_convert": ["backbone.embeddings", "lm_head"]}
+```
+
+`hadamard_sign_sha256` holds the SHA-256 of the int8 sign vector for every `K` used by a rotated module; a loader recomputes and compares them.
+
+**Tensors** for a linear with `K` inputs and `N` outputs:
+
+- `xebit4`: `<module>.q_pack` `I32 [K // 8, N]`, `<module>.u_pack` `U16 [K // 64, N]`, `<module>.d_row` `F32 [N]`, packed exactly as section 1.2. Routed experts are stacked per layer: `backbone.layers.<L>.mixer.experts.{up_proj,down_proj}.{q_pack,u_pack,d_row}` with a leading `E` axis. For the published geometry: `up_proj` `[E, 336, 1856]` / `[E, 42, 1856]` / `[E, 1856]`, `down_proj` (padded `K`) `[E, 240, 2688]` / `[E, 30, 2688]` / `[E, 2688]`.
+- `int8_had128`: `<module>.i8_weight` `I8 [N, K]`, `<module>.i8_scale` `F32 [N]`, as section 1.3.
+
+**Dequantization** of the rotated weight (exact in FP32: `|u * q| <= 128`):
+
+$$\hat{W}'[n, k] = d_{\text{row}}[n] \cdot u[n, \lfloor k/16 \rfloor] \cdot q[n, k] \quad (\texttt{xebit4}), \qquad \hat{W}'[n, k] = \text{i8\_scale}[n] \cdot \text{i8\_weight}[n, k] \quad (\texttt{int8\_had128})$$
+
+and `y = Ŵ' x'` with `x'` the rotated activation.
+
+**Shards and order:** one shard per decoder layer (`model-layer-<LLL>.safetensors`) and `model-head.safetensors`, header keys sorted, `__metadata__` `"xe_format": "xebit4_mixed"`. `mtp.*` tensors of the source are not converted (the format defines no MTP layer).
+
+**Conversion:** [`tools/quantize_nemotron_h_xebit4.py`](../tools/quantize_nemotron_h_xebit4.py) `quantize SRC OUT`, where `SRC` is a local BF16 directory or `hf://<repo>@<40-hex revision>`. A Hub source is read by HTTP range requests one decoder layer at a time, so the BF16 checkpoint is never stored. The tool validates the source inventory against the config, writes each shard to `<name>.partial` and renames it when complete, and records shard size and SHA-256 in `xe_quant_progress.json`; a rerun skips finished shards. `--layers` converts a subset first, `--err-log` writes the weight error of every quantized matrix against BF16, and `--rtn-lib` uses the byte-identical native solver from `tools/quantize_gemma4_rtn.rs`.
 
 ---
 
