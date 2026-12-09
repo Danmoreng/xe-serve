@@ -1,0 +1,338 @@
+#pragma once
+// NemotronH (`model_type` "nemotron_h", NemotronHForCausalLM) config parsing with fail-closed validation.
+// Stage 1 of NemotronH support: no engine, no kernels. The parser accepts exactly the field set and values of the
+// published hybrid Mamba-2 / MoE / GQA checkpoints and rejects anything that would change the math it does not
+// implement. Every key in config.json must be known: a new key may carry new semantics, so it is rejected by name.
+//
+// Field semantics follow the public model code:
+//   https://huggingface.co/nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16/blob/main/modeling_nemotron_h.py
+//   https://github.com/huggingface/transformers/blob/main/src/transformers/models/nemotron_h/modeling_nemotron_h.py
+//   https://github.com/huggingface/transformers/blob/main/src/transformers/models/nemotron_h/configuration_nemotron_h.py
+// - Mamba-2 inner width is mamba_num_heads * mamba_head_dim; `expand` is not read by the forward pass.
+// - Attention applies no rotary embedding in either file, so rope_theta / partial_rotary_factor have no effect.
+// - time_step_limit defaults to (0, inf); time_step_min/max/floor only initialize dt_bias.
+// - Neither file implements the MTP layer (upstream drops `mtp.*` keys on load), so MTP is parsed, not trusted.
+#include "json_mini.hpp"
+
+#include <cstdint>
+#include <limits>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace xe2 {
+
+enum class NemotronHLayer : uint8_t { Mamba, Moe, Attention };
+
+enum class NemotronHQuant : uint8_t {
+    None,      // unquantized checkpoint (BF16 weights)
+    GptqW4Sym  // GPTQ 4-bit, symmetric, desc_act false, one group size for every quantized linear
+};
+
+struct NemotronHConfig {
+    int hidden_size = 0;
+    int num_layers = 0;
+    int vocab_size = 0;
+    float norm_eps = 0.0f;  // layer_norm_epsilon == norm_eps (both keys are required and must agree)
+
+    // Mamba-2 mixer
+    int mamba_num_heads = 0;
+    int mamba_head_dim = 0;
+    int mamba_n_groups = 0;
+    int ssm_state_size = 0;
+    int conv_kernel = 0;
+    int chunk_size = 0;
+    float time_step_limit_min = 0.0f;  // dt clamp after softplus; (0, +inf) means no clamp
+    float time_step_limit_max = 0.0f;
+
+    // GQA attention
+    int num_heads = 0;
+    int num_kv_heads = 0;
+    int head_dim = 0;
+
+    // MoE
+    int n_routed_experts = 0;
+    int top_k = 0;
+    int moe_intermediate_size = 0;
+    int shared_intermediate_size = 0;
+    float routed_scaling_factor = 1.0f;
+    bool norm_topk_prob = true;
+
+    int num_mtp_layers = 0;  // 0 or 1 (num_nextn_predict_layers); MTP tensors may still be absent from a checkpoint
+    std::vector<NemotronHLayer> layers;
+
+    NemotronHQuant quant = NemotronHQuant::None;
+    int quant_group_size = 0;  // GPTQ group along K
+
+    int mamba_inner() const { return mamba_num_heads * mamba_head_dim; }
+    int mamba_conv_dim() const { return mamba_inner() + 2 * mamba_n_groups * ssm_state_size; }
+    int mamba_in_proj_n() const { return mamba_inner() + mamba_conv_dim() + mamba_num_heads; }  // [z | xBC | dt]
+    int q_dim() const { return num_heads * head_dim; }
+    int kv_dim() const { return num_kv_heads * head_dim; }
+    int count(NemotronHLayer t) const {
+        int n = 0;
+        for (NemotronHLayer l : layers) n += (l == t);
+        return n;
+    }
+};
+
+namespace nemotron_h_detail {
+
+[[noreturn]] inline void fail(const std::string& why) {
+    throw std::runtime_error("NemotronH config: " + why + " (fail-closed)");
+}
+
+inline const JsonVal& req(const JsonVal& c, const char* k) {
+    if (!c.has(k)) fail(std::string("missing field '") + k + "'");
+    return c.at(k);
+}
+
+inline int req_int(const JsonVal& c, const char* k) {
+    const JsonVal& v = req(c, k);
+    if (v.type != JsonVal::Number || !v.is_int) fail(std::string("field '") + k + "' must be an integer");
+    if (v.i64 <= 0 || v.i64 > (int64_t)1 << 30) fail(std::string("field '") + k + "' out of range");
+    return (int)v.i64;
+}
+
+inline double req_num(const JsonVal& c, const char* k) {
+    const JsonVal& v = req(c, k);
+    if (v.type != JsonVal::Number) fail(std::string("field '") + k + "' must be a number");
+    return v.num;
+}
+
+inline bool req_bool(const JsonVal& c, const char* k) {
+    const JsonVal& v = req(c, k);
+    if (v.type != JsonVal::Bool) fail(std::string("field '") + k + "' must be a bool");
+    return v.b;
+}
+
+inline const std::string& req_str(const JsonVal& c, const char* k) {
+    const JsonVal& v = req(c, k);
+    if (v.type != JsonVal::String) fail(std::string("field '") + k + "' must be a string");
+    return v.str;
+}
+
+// An optional key that, when present, must hold exactly `want` (bool).
+inline void opt_bool_eq(const JsonVal& c, const char* k, bool want) {
+    if (!c.has(k)) return;
+    if (req_bool(c, k) != want) {
+        fail(std::string("field '") + k + "' must be " + (want ? "true" : "false") + " (other values change the math)");
+    }
+}
+
+// An optional key that, when present, must be null.
+inline void opt_null(const JsonVal& c, const char* k) {
+    if (c.has(k) && c.at(k).type != JsonVal::Null) fail(std::string("field '") + k + "' must be null (unsupported feature)");
+}
+
+inline NemotronHLayer layer_of(const std::string& s) {
+    if (s == "mamba") return NemotronHLayer::Mamba;
+    if (s == "moe") return NemotronHLayer::Moe;
+    if (s == "attention") return NemotronHLayer::Attention;
+    fail("unsupported layer block type '" + s + "' (dense 'mlp' layers are not implemented)");
+}
+
+// hybrid_override_pattern letters (older configs): M = mamba, E = moe, * = attention, - = dense mlp.
+inline NemotronHLayer layer_of_pattern(char ch) {
+    if (ch == 'M') return NemotronHLayer::Mamba;
+    if (ch == 'E') return NemotronHLayer::Moe;
+    if (ch == '*') return NemotronHLayer::Attention;
+    fail(std::string("unsupported hybrid_override_pattern letter '") + ch + "'");
+}
+
+// Keys that are read and validated below, or that only matter for training / initialization / host scheduling.
+inline const std::set<std::string>& known_keys() {
+    static const std::set<std::string> k = {
+        // validated
+        "architectures", "model_type", "hidden_size", "num_hidden_layers", "vocab_size", "layer_norm_epsilon",
+        "norm_eps", "layers_block_type", "hybrid_override_pattern", "mamba_num_heads", "mamba_head_dim", "n_groups",
+        "ssm_state_size", "conv_kernel", "chunk_size", "mamba_hidden_act", "mamba_proj_bias", "use_bias",
+        "use_conv_bias", "mamba_ssm_cache_dtype", "time_step_limit", "num_attention_heads", "num_key_value_heads",
+        "head_dim", "attention_bias", "sliding_window", "rope_scaling", "rope_parameters", "n_routed_experts",
+        "num_experts_per_tok", "moe_intermediate_size", "moe_shared_expert_intermediate_size", "n_shared_experts",
+        "routed_scaling_factor", "norm_topk_prob", "n_group", "topk_group", "mlp_hidden_act", "mlp_bias",
+        "moe_latent_size", "num_nextn_predict_layers", "mtp_layers_block_type", "residual_in_fp32",
+        "tie_word_embeddings", "quantization_config", "dtype", "torch_dtype", "intermediate_size",
+        // no effect on the forward pass: training, init, generation defaults, host scheduling hints
+        "attention_dropout", "hidden_dropout", "initializer_range", "rescale_prenorm_residual", "time_step_floor",
+        "time_step_max", "time_step_min", "expand", "use_cache", "use_mamba_kernels", "num_logits_to_keep",
+        "moe_shared_expert_overlap", "bos_token_id", "eos_token_id", "pad_token_id", "max_position_embeddings",
+        "transformers_version", "auto_map", "rope_theta", "partial_rotary_factor",
+    };
+    return k;
+}
+
+inline void parse_quant(const JsonVal& q, NemotronHConfig& c) {
+    if (q.type != JsonVal::Object) fail("quantization_config must be an object");
+    static const std::set<std::string> qkeys = {"quant_method", "bits", "group_size", "sym", "desc_act",
+                                                 "damp_percent", "lm_head_quantized", "modules_to_not_convert"};
+    for (const auto& kv : q.obj) {
+        if (!qkeys.count(kv.first)) fail("unknown quantization_config field '" + kv.first + "'");
+    }
+    if (req_str(q, "quant_method") != "gptq") fail("quant_method '" + q.at("quant_method").str + "' is not supported");
+    if (req_int(q, "bits") != 4) fail("GPTQ bits must be 4");
+    if (!req_bool(q, "sym")) fail("asymmetric GPTQ (sym=false) is not supported");
+    if (req_bool(q, "desc_act")) fail("GPTQ desc_act=true (activation-order g_idx) is not supported");
+    if (q.has("lm_head_quantized") && req_bool(q, "lm_head_quantized")) fail("quantized lm_head is not supported");
+    c.quant_group_size = req_int(q, "group_size");
+    // modules_to_not_convert must list exactly the embedding and lm_head; anything else would leave a linear in
+    // BF16 that the tensor map expects quantized.
+    if (q.has("modules_to_not_convert")) {
+        const JsonVal& m = q.at("modules_to_not_convert");
+        if (m.type != JsonVal::Array) fail("modules_to_not_convert must be an array");
+        std::set<std::string> got;
+        for (const auto& e : m.arr) {
+            if (e.type != JsonVal::String) fail("modules_to_not_convert entries must be strings");
+            got.insert(e.str);
+        }
+        if (got != std::set<std::string>{"backbone.embeddings", "lm_head"}) {
+            fail("modules_to_not_convert must be exactly [backbone.embeddings, lm_head]");
+        }
+    }
+    c.quant = NemotronHQuant::GptqW4Sym;
+}
+
+} // namespace nemotron_h_detail
+
+inline NemotronHConfig parse_nemotron_h_config(const JsonVal& j) {
+    using namespace nemotron_h_detail;
+    if (j.type != JsonVal::Object) fail("config root must be an object");
+    for (const auto& kv : j.obj) {
+        if (!known_keys().count(kv.first)) fail("unknown field '" + kv.first + "' (it may change the model math)");
+    }
+    if (req_str(j, "model_type") != "nemotron_h") fail("model_type must be 'nemotron_h'");
+    if (j.has("architectures")) {
+        const JsonVal& a = j.at("architectures");
+        if (a.type != JsonVal::Array || a.arr.size() != 1 || a.arr[0].type != JsonVal::String ||
+            a.arr[0].str != "NemotronHForCausalLM") {
+            fail("architectures must be [\"NemotronHForCausalLM\"]");
+        }
+    }
+
+    NemotronHConfig c;
+    c.hidden_size = req_int(j, "hidden_size");
+    c.num_layers = req_int(j, "num_hidden_layers");
+    c.vocab_size = req_int(j, "vocab_size");
+    const double eps_a = req_num(j, "layer_norm_epsilon");
+    if (j.has("norm_eps") && req_num(j, "norm_eps") != eps_a) fail("norm_eps and layer_norm_epsilon disagree");
+    if (!(eps_a > 0.0 && eps_a < 1e-2)) fail("layer_norm_epsilon out of range");
+    c.norm_eps = (float)eps_a;
+
+    // Layer schedule.
+    if (j.has("layers_block_type")) {
+        const JsonVal& lt = j.at("layers_block_type");
+        if (lt.type != JsonVal::Array) fail("layers_block_type must be an array");
+        for (const auto& e : lt.arr) {
+            if (e.type != JsonVal::String) fail("layers_block_type entries must be strings");
+            c.layers.push_back(layer_of(e.str));
+        }
+    }
+    if (j.has("hybrid_override_pattern")) {
+        const std::string& pat = req_str(j, "hybrid_override_pattern");
+        std::vector<NemotronHLayer> from_pat;
+        for (char ch : pat) from_pat.push_back(layer_of_pattern(ch));
+        if (!c.layers.empty() && c.layers != from_pat) fail("hybrid_override_pattern disagrees with layers_block_type");
+        c.layers = from_pat;
+    }
+    if (c.layers.empty()) fail("needs layers_block_type (or hybrid_override_pattern)");
+    if ((int)c.layers.size() != c.num_layers) fail("layer schedule length != num_hidden_layers");
+
+    // Mamba-2.
+    c.mamba_num_heads = req_int(j, "mamba_num_heads");
+    c.mamba_head_dim = req_int(j, "mamba_head_dim");
+    c.mamba_n_groups = req_int(j, "n_groups");
+    c.ssm_state_size = req_int(j, "ssm_state_size");
+    c.conv_kernel = req_int(j, "conv_kernel");
+    c.chunk_size = req_int(j, "chunk_size");
+    if (req_str(j, "mamba_hidden_act") != "silu") fail("mamba_hidden_act must be 'silu'");
+    opt_bool_eq(j, "mamba_proj_bias", false);
+    opt_bool_eq(j, "use_bias", false);
+    if (!req_bool(j, "use_conv_bias")) fail("use_conv_bias must be true (the conv bias tensor is part of the map)");
+    if (j.has("mamba_ssm_cache_dtype") && req_str(j, "mamba_ssm_cache_dtype") != "float32") {
+        fail("mamba_ssm_cache_dtype must be 'float32'");
+    }
+    c.time_step_limit_min = 0.0f;
+    c.time_step_limit_max = std::numeric_limits<float>::infinity();
+    if (j.has("time_step_limit") && j.at("time_step_limit").type != JsonVal::Null) {
+        const JsonVal& tl = j.at("time_step_limit");
+        if (tl.type != JsonVal::Array || tl.arr.size() != 2 || tl.arr[0].type != JsonVal::Number ||
+            tl.arr[1].type != JsonVal::Number || !(tl.arr[0].num >= 0.0 && tl.arr[0].num < tl.arr[1].num)) {
+            fail("time_step_limit must be [min, max] with 0 <= min < max");
+        }
+        c.time_step_limit_min = (float)tl.arr[0].num;
+        c.time_step_limit_max = (float)tl.arr[1].num;
+    }
+    if (c.mamba_num_heads % c.mamba_n_groups != 0) fail("mamba_num_heads must be a multiple of n_groups");
+    if ((c.chunk_size & (c.chunk_size - 1)) != 0) fail("chunk_size must be a power of two");
+    if (c.conv_kernel < 2 || c.conv_kernel > 8) fail("conv_kernel out of range 2..8");
+
+    // Attention.
+    c.num_heads = req_int(j, "num_attention_heads");
+    c.num_kv_heads = req_int(j, "num_key_value_heads");
+    c.head_dim = req_int(j, "head_dim");
+    opt_bool_eq(j, "attention_bias", false);
+    opt_null(j, "sliding_window");
+    opt_null(j, "rope_scaling");
+    opt_null(j, "rope_parameters");
+    if (c.num_heads % c.num_kv_heads != 0) fail("num_attention_heads must be a multiple of num_key_value_heads");
+
+    // MoE.
+    c.n_routed_experts = req_int(j, "n_routed_experts");
+    c.top_k = req_int(j, "num_experts_per_tok");
+    c.moe_intermediate_size = req_int(j, "moe_intermediate_size");
+    c.shared_intermediate_size = req_int(j, "moe_shared_expert_intermediate_size");
+    if (req_int(j, "n_shared_experts") != 1) fail("n_shared_experts must be 1");
+    c.routed_scaling_factor = (float)req_num(j, "routed_scaling_factor");
+    if (!(c.routed_scaling_factor > 0.0f && c.routed_scaling_factor <= 64.0f)) fail("routed_scaling_factor out of range");
+    c.norm_topk_prob = req_bool(j, "norm_topk_prob");
+    // Group-limited routing with one group selects from all experts; other values are not implemented.
+    if (req_int(j, "n_group") != 1 || req_int(j, "topk_group") != 1) fail("n_group and topk_group must be 1");
+    if (req_str(j, "mlp_hidden_act") != "relu2") fail("mlp_hidden_act must be 'relu2'");
+    opt_bool_eq(j, "mlp_bias", false);
+    opt_null(j, "moe_latent_size");
+    if (c.top_k > c.n_routed_experts || c.top_k > 16) fail("num_experts_per_tok must be <= n_routed_experts and <= 16");
+    // intermediate_size sizes dense 'mlp' layers only, which the schedule rejects; it is read for type only.
+    if (j.has("intermediate_size")) (void)req_int(j, "intermediate_size");
+
+    // MTP.
+    if (j.has("num_nextn_predict_layers")) {
+        const JsonVal& v = j.at("num_nextn_predict_layers");
+        if (v.type != JsonVal::Number || !v.is_int || v.i64 < 0 || v.i64 > 1) fail("num_nextn_predict_layers must be 0 or 1");
+        c.num_mtp_layers = (int)v.i64;
+    }
+    if (c.num_mtp_layers == 1) {
+        const JsonVal& m = req(j, "mtp_layers_block_type");
+        if (m.type != JsonVal::Array || m.arr.size() != 2 || m.arr[0].type != JsonVal::String ||
+            m.arr[1].type != JsonVal::String || m.arr[0].str != "attention" || m.arr[1].str != "moe") {
+            fail("mtp_layers_block_type must be [\"attention\", \"moe\"]");
+        }
+    }
+
+    // Residual / embedding / dtype.
+    opt_bool_eq(j, "residual_in_fp32", false);
+    opt_bool_eq(j, "tie_word_embeddings", false);
+    for (const char* k : {"dtype", "torch_dtype"}) {
+        if (j.has(k) && req_str(j, k) != "bfloat16") fail(std::string(k) + " must be 'bfloat16'");
+    }
+    if (j.has("quantization_config") && j.at("quantization_config").type != JsonVal::Null) {
+        parse_quant(j.at("quantization_config"), c);
+    }
+
+    // Cross-field geometry.
+    if (c.count(NemotronHLayer::Mamba) == 0 || c.count(NemotronHLayer::Moe) == 0) fail("schedule needs mamba and moe layers");
+    if (c.hidden_size % 64 != 0) fail("hidden_size must be a multiple of 64");
+    if (c.quant == NemotronHQuant::GptqW4Sym) {
+        const int g = c.quant_group_size;
+        for (int k : {c.hidden_size, c.mamba_inner(), c.q_dim(), c.moe_intermediate_size, c.shared_intermediate_size}) {
+            if (k % g != 0 || k % 8 != 0) fail("GPTQ group_size must divide every linear input width");
+        }
+        for (int n : {c.mamba_in_proj_n(), c.hidden_size, c.q_dim(), c.kv_dim(), c.moe_intermediate_size,
+                      c.shared_intermediate_size}) {
+            if (n % 8 != 0) fail("every GPTQ linear output width must be a multiple of 8 (qzeros packing)");
+        }
+    }
+    return c;
+}
+
+} // namespace xe2
