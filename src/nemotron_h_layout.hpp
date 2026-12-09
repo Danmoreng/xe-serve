@@ -14,10 +14,13 @@
 // scales BF16 [K/G, N], g_idx I32 [K], for a linear with K inputs and N outputs and group size G.
 // gptq_sym4_g64 layout (docs/QUANTIZING-MODELS.md 1.5): q_pack I32 [K/8, N] and q_scale BF16 [K/64, N] per linear;
 // the routed experts of a layer are one stacked pair experts.{up,down}_proj.q_pack [E, K/8, N] / .q_scale [E, K/64, N].
+// xebit4_mixed layout (docs/QUANTIZING-MODELS.md 1.7): routed experts stacked XeBit4 q_pack I32 [E, K/8, N],
+// u_pack U16 [E, K/64, N], d_row F32 [E, N], with the down_proj K padded to routed_down_k_pad; every other linear
+// int8_had128 i8_weight I8 [N, K] + i8_scale F32 [N].
 // nvfp4_modelopt layout (docs/QUANTIZING-MODELS.md 1.6): NVFP4 linears hold weight U8 [N, K/2], weight_scale
 // F8_E4M3 [N, K/16], weight_scale_2 F32 []; FP8 Mamba projections hold weight F8_E4M3 [N, K], weight_scale F32 [],
 // input_scale F32 [1]; attention stays BF16 with k_scale / v_scale F32 [1]; the router weight is F32.
-// MTP: the public code has no MTP module. For BF16/GPTQ checkpoints all-absent is accepted and reported (the engine
+// MTP: the public code has no MTP module. For BF16/GPTQ/xebit4_mixed checkpoints all-absent is accepted and reported (the engine
 // must run without MTP) and any `mtp.` tensor is rejected. The nvfp4_modelopt release ships a BF16 MTP block; its
 // names, dtypes and shapes are declared below so the inventory is complete, and the engine does not read it.
 #include "nemotron_h_config.hpp"
@@ -27,6 +30,7 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace xe2 {
@@ -73,6 +77,11 @@ inline void add_linear(std::vector<NemotronHTensorSpec>& v, const NemotronHConfi
     }
     if (c.quant == NemotronHQuant::None) {
         add(v, name + ".weight", "BF16", {N, K}, key + ".weight");
+        return;
+    }
+    if (c.quant == NemotronHQuant::XeBit4Mixed) {
+        add(v, name + ".i8_weight", "I8", {N, K}, key + ".i8_weight");
+        add(v, name + ".i8_scale", "F32", {N}, key + ".i8_scale");
         return;
     }
     const int64_t G = c.quant_group_size;
@@ -151,6 +160,17 @@ inline std::vector<NemotronHTensorSpec> nemotron_h_expected_tensors(const Nemotr
                 add(v, m + "experts.down_proj.q_scale", "BF16", {E, I / G, H}, k + "experts.down.q_scale");
                 break;
             }
+            if (c.quant == NemotronHQuant::XeBit4Mixed) {
+                const int64_t E = c.n_routed_experts, I = c.moe_intermediate_size, Kp = c.routed_down_k_pad;
+                for (auto [proj, K, N, tag] : {std::tuple<const char*, int64_t, int64_t, const char*>{"up_proj", H, I, "up"},
+                                               {"down_proj", Kp, H, "down"}}) {
+                    const std::string n = m + "experts." + proj + ".", kk = k + "experts." + tag + ".";
+                    add(v, n + "q_pack", "I32", {E, K / 8, N}, kk + "q_pack");
+                    add(v, n + "u_pack", "U16", {E, K / 64, N}, kk + "u_pack");
+                    add(v, n + "d_row", "F32", {E, N}, kk + "d_row");
+                }
+                break;
+            }
             for (int e = 0; e < c.n_routed_experts; ++e) {
                 const std::string ep = m + "experts." + std::to_string(e) + ".", ek = k + "E" + std::to_string(e) + ".";
                 add_linear(v, c, Role::Expert, ep + "up_proj", ek + "up", H, c.moe_intermediate_size);
@@ -199,6 +219,22 @@ inline float gptq_sym4_g64_weight(const uint32_t* q_pack, const uint16_t* q_scal
     float s;
     std::memcpy(&s, &bits, sizeof s);
     return s * (float)q;
+}
+
+// Reference dequantization of one xebit4_mixed XeBit4 weight W'[n, k] (rotated domain) of a linear with N outputs:
+// q_pack row-major [K/8, N] words in the XeBit4 order, u_pack [K/64, N] with group k/16 at bits 4*((k/16)%4) as u - 1,
+// d_row [N]. Exact in FP32: |u * q| <= 128 is an exact integer, so the only rounding is the final multiply.
+inline float xebit4_weight(const uint32_t* q_pack, const uint16_t* u_pack, const float* d_row, int64_t N, int64_t k,
+                           int64_t n) {
+    static constexpr int kShift[8] = {0, 8, 16, 24, 4, 12, 20, 28};
+    const int q = (int)((q_pack[(k / 8) * N + n] >> kShift[k % 8]) & 0xFu) - 8;
+    const int u = (int)((u_pack[(k / 64) * N + n] >> (4 * ((k / 16) % 4))) & 0xFu) + 1;
+    return d_row[n] * (float)(q * u);
+}
+
+// Reference dequantization of one int8_had128 weight W'[n, k] (rotated domain): i8_weight row-major [N, K], i8_scale [N].
+inline float int8_had128_weight(const int8_t* i8_weight, const float* i8_scale, int64_t K, int64_t k, int64_t n) {
+    return i8_scale[n] * (float)i8_weight[n * K + k];
 }
 
 // NVFP4 / FP8 reference decoding (docs/QUANTIZING-MODELS.md 1.6). Codes are decoded the way the GPU kernels in
@@ -254,8 +290,8 @@ inline NemotronHLayoutReport validate_nemotron_h_tensors(const NemotronHConfig& 
     };
     auto item = [](const std::string& dt) -> uint64_t {
         if (dt == "F32" || dt == "I32") return 4;
-        if (dt == "BF16") return 2;
-        if (dt == "U8" || dt == "F8_E4M3") return 1;
+        if (dt == "BF16" || dt == "U16") return 2;
+        if (dt == "I8" || dt == "U8" || dt == "F8_E4M3") return 1;
         throw std::runtime_error("NemotronH checkpoint: unexpected dtype " + dt + " (fail-closed)");
     };
     NemotronHLayoutReport r;

@@ -354,6 +354,129 @@ static void test_sym4_dequant() {
           "sym4 nibble positions");
 }
 
+// xebit4_mixed: hidden 256, mamba inner 128, q_dim 128, shared 384 (all multiples of 128); moe_intermediate 80 is padded
+// to 128 for the down_proj input.
+static std::string sign_sha(int K) {
+    const std::vector<int8_t> s = make_hadamard_signs(K, 101, "", false);
+    return sha256_hex(reinterpret_cast<const uint8_t*>(s.data()), s.size());
+}
+
+static std::string xmix_quant() {
+    return std::string(R"({"quant_method": "xebit4_mixed", "format_version": "xebit_nemotron_h/1", "group_size": 16,
+      "had_block": 128, "had_seed": 101, "routed_down_k_pad": 128, "experts_stacked": true, "solver": "rtn",
+      "module_formats": {"experts.up_proj": "xebit4_had128", "experts.down_proj": "xebit4_had128",
+        "shared_experts.up_proj": "int8_had128", "shared_experts.down_proj": "int8_had128",
+        "mamba.in_proj": "int8_had128", "mamba.out_proj": "int8_had128", "attention.q_proj": "int8_had128",
+        "attention.k_proj": "int8_had128", "attention.v_proj": "int8_had128", "attention.o_proj": "int8_had128"},
+      "hadamard_sign_sha256": {"128": ")") + sign_sha(128) + R"(", "256": ")" + sign_sha(256) + R"(", "384": ")" +
+           sign_sha(384) + R"("},
+      "modules_to_not_convert": ["backbone.embeddings", "lm_head"]})";
+}
+
+static std::string tiny_xmix_config(const std::string& q) {
+    return R"({"quantization_config": )" + q + R"(,
+      "model_type": "nemotron_h", "hidden_size": 256, "num_hidden_layers": 4, "vocab_size": 96,
+      "layer_norm_epsilon": 1e-5, "layers_block_type": ["mamba", "moe", "attention", "moe"],
+      "mamba_num_heads": 32, "mamba_head_dim": 4, "n_groups": 2, "ssm_state_size": 8, "conv_kernel": 4,
+      "chunk_size": 16, "mamba_hidden_act": "silu", "use_conv_bias": true,
+      "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 32,
+      "n_routed_experts": 4, "num_experts_per_tok": 2, "moe_intermediate_size": 80,
+      "moe_shared_expert_intermediate_size": 384, "n_shared_experts": 1, "routed_scaling_factor": 2.5,
+      "norm_topk_prob": true, "n_group": 1, "topk_group": 1, "mlp_hidden_act": "relu2",
+      "num_nextn_predict_layers": 1, "mtp_layers_block_type": ["attention", "moe"]})";
+}
+
+static void test_synthetic_xmix() {
+    const NemotronHConfig c = parse_nemotron_h_config(JsonParser::parse(tiny_xmix_config(xmix_quant())));
+    CHECK(c.quant == NemotronHQuant::XeBit4Mixed && c.quant_group_size == 16 && c.routed_down_k_pad == 128, "xmix parse");
+    const Inventory good = inventory_of(c);
+    // 3 globals + 4 norms + mamba (2 linears x 2 + 6) + attention (4 x 2) + 2 x moe (2 + shared 2 x 2 + stacked 2 x 3).
+    const size_t want = 3 + 4 + (4 + 6) + 8 + 2 * (2 + 4 + 6);
+    CHECK(good.size() == want, "tiny xmix inventory %zu, expected %zu", good.size(), want);
+    CHECK(validate_nemotron_h_tensors(c, good).matched == want, "xmix round trip");
+    const std::string ex = "backbone.layers.3.mixer.experts.";
+    CHECK(good.at(ex + "up_proj.q_pack").shape == std::vector<int64_t>({4, 32, 80}), "up q_pack [E, H/8, I]");
+    CHECK(good.at(ex + "up_proj.u_pack").shape == std::vector<int64_t>({4, 4, 80}) && good.at(ex + "up_proj.u_pack").dtype == "U16",
+          "up u_pack U16 [E, H/64, I]");
+    CHECK(good.at(ex + "down_proj.q_pack").shape == std::vector<int64_t>({4, 16, 256}), "down q_pack [E, Kpad/8, H]");
+    CHECK(good.at(ex + "down_proj.u_pack").shape == std::vector<int64_t>({4, 2, 256}), "down u_pack [E, Kpad/64, H]");
+    CHECK(good.at(ex + "down_proj.d_row").shape == std::vector<int64_t>({4, 256}) && good.at(ex + "down_proj.d_row").dtype == "F32",
+          "down d_row F32 [E, H]");
+    const std::string ip = "backbone.layers.0.mixer.in_proj";  // N = 128 + (128 + 32) + 32 = 320, K = 256
+    CHECK(good.at(ip + ".i8_weight").shape == std::vector<int64_t>({320, 256}) && good.at(ip + ".i8_weight").dtype == "I8",
+          "int8 weight I8 [N, K]");
+    CHECK(good.at(ip + ".i8_scale").shape == std::vector<int64_t>({320}), "int8 scale F32 [N]");
+    {   // An unpadded down_proj (K = 80) is not the declared layout.
+        Inventory inv = good;
+        inv[ex + "down_proj.q_pack"].shape = {4, 10, 256};
+        expect_reject(c, inv, "experts.down_proj.q_pack' shape [4, 10, 256]", "xmix unpadded down");
+    }
+    {
+        Inventory inv = good;
+        inv[ip + ".weight"] = {"BF16", {320, 256}};
+        expect_reject(c, inv, "unexpected tensor 'backbone.layers.0.mixer.in_proj.weight'", "xmix leftover BF16 weight");
+    }
+    {
+        Inventory inv = good;
+        inv[ex + "up_proj.u_pack"].dtype = "BF16";
+        expect_reject(c, inv, "u_pack' dtype BF16", "xmix u_pack dtype");
+    }
+
+    auto reject_cfg = [](const std::string& from, const std::string& to, const char* needle) {
+        std::string q = xmix_quant();
+        const size_t p = q.find(from);
+        if (p == std::string::npos) { std::printf("test bug: '%s'\n", from.c_str()); std::exit(2); }
+        q.replace(p, from.size(), to);
+        std::string e;
+        try { (void)parse_nemotron_h_config(JsonParser::parse(tiny_xmix_config(q))); } catch (const std::exception& x) { e = x.what(); }
+        CHECK(!e.empty() && e.find(needle) != std::string::npos && e.find("fail-closed") != std::string::npos,
+              "xmix config '%s' -> '%s': expected '%s', got '%s'", from.c_str(), to.c_str(), needle, e.c_str());
+    };
+    reject_cfg("\"routed_down_k_pad\": 128", "\"routed_down_k_pad\": 80", "routed_down_k_pad 80 must be 128");
+    reject_cfg("\"routed_down_k_pad\": 128,", "", "missing 'routed_down_k_pad'");
+    reject_cfg("\"experts.down_proj\": \"xebit4_had128\"", "\"experts.down_proj\": \"xebit4_had64\"", "module_formats");
+    reject_cfg("\"mamba.in_proj\": \"int8_had128\", ", "", "module_formats");
+    reject_cfg("\"group_size\": 16", "\"group_size\": 32", "group_size must be 16");
+    reject_cfg("\"had_seed\": 101", "\"had_seed\": 7", "had_seed must be 101");
+    reject_cfg("\"solver\": \"rtn\"", "\"solver\": \"gptq\"", "solver must be 'rtn'");
+    reject_cfg("\"format_version\": \"xebit_nemotron_h/1\"", "\"format_version\": \"xebit_nemotron_h/2\"", "format_version");
+    reject_cfg("\"solver\": \"rtn\"", "\"solver\": \"rtn\", \"bits\": 4", "unknown xebit4_mixed quantization_config field 'bits'");
+    reject_cfg("\"128\": \"" + sign_sha(128) + "\", ", "", "must list exactly the rotated input widths");
+    reject_cfg(sign_sha(256), sign_sha(384), "SHA-256 mismatch for K=256");
+    reject_cfg("\"backbone.embeddings\", ", "", "modules_to_not_convert");
+}
+
+// Reference dequantization: hand-packed XeBit4 words and u nibbles decode to d_row * u * q, bit for bit.
+static void test_xebit4_dequant() {
+    const int64_t K = 128, N = 3;
+    std::vector<uint32_t> qp((K / 8) * N, 0);
+    std::vector<uint16_t> up((K / 64) * N, 0);
+    const float d[3] = {0.001953125f, -0.3f, 1.7e-3f};
+    auto code = [](int64_t k, int64_t n) { return (int)((k * 7 + n * 5 + k / 9) % 16) - 8; };
+    auto mult = [](int64_t g, int64_t n) { return (int)((g * 3 + n * 11) % 16) + 1; };  // u in 1..16
+    for (int64_t k = 0; k < K; ++k) {
+        for (int64_t n = 0; n < N; ++n) {
+            const int j = (int)(k % 8);
+            qp[(k / 8) * N + n] |= (uint32_t)(code(k, n) + 8) << (j < 4 ? 8 * j : 8 * (j - 4) + 4);
+        }
+    }
+    for (int64_t g = 0; g < K / 16; ++g) {
+        for (int64_t n = 0; n < N; ++n) up[(g / 4) * N + n] |= (uint16_t)((mult(g, n) - 1) << (4 * (g % 4)));
+    }
+    int bad = 0;
+    for (int64_t k = 0; k < K; ++k) {
+        for (int64_t n = 0; n < N; ++n) {
+            const float want = d[n] * (float)(code(k, n) * mult(k / 16, n));
+            const float got = xebit4_weight(qp.data(), up.data(), d, N, k, n);
+            bad += std::memcmp(&want, &got, sizeof want) != 0;
+        }
+    }
+    CHECK(bad == 0, "xebit4 dequant: %d of %lld weights differ", bad, (long long)(K * N));
+    const int8_t w[4] = {-127, 0, 5, 127};
+    const float sc[2] = {0.5f, 0.25f};
+    CHECK(int8_had128_weight(w, sc, 2, 1, 1) == 31.75f && int8_had128_weight(w, sc, 2, 0, 0) == -63.5f, "int8 dequant");
+}
+
 // NVFP4 decoding: every E2M1 and E4M3 code against the arithmetic definition (sign, exponent with bias 1 / 7,
 // subnormals at the minimum exponent), and a hand-packed row through nvfp4_weight.
 static void test_nvfp4_dequant() {
@@ -434,6 +557,8 @@ int main(int argc, char** argv) {
     test_synthetic(false);
     test_synthetic_sym4();
     test_sym4_dequant();
+    test_synthetic_xmix();
+    test_xebit4_dequant();
     test_synthetic_nvfp4();
     test_nvfp4_dequant();
 
@@ -482,6 +607,33 @@ int main(int argc, char** argv) {
             }
         }
         CHECK(found, "stacked down q_pack [128, 232, 2688] keyed L51.moe.experts.down.q_pack");
+    }
+
+    // The same geometry in xebit4_mixed: 3 + 52 + 23 x 10 (mamba) + 6 x 8 (attention) + 23 x 12 (moe) = 609 tensors.
+    {
+        const char* head = R"({"model_type": "nemotron_h", "hidden_size": 2688, "num_hidden_layers": 52, "vocab_size": 131072,
+          "layer_norm_epsilon": 1e-5, "hybrid_override_pattern": "MEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEMEME",
+          "mamba_num_heads": 64, "mamba_head_dim": 64, "n_groups": 8, "ssm_state_size": 128, "conv_kernel": 4,
+          "chunk_size": 128, "mamba_hidden_act": "silu", "use_conv_bias": true, "num_attention_heads": 32,
+          "num_key_value_heads": 2, "head_dim": 128, "n_routed_experts": 128, "num_experts_per_tok": 6,
+          "moe_intermediate_size": 1856, "moe_shared_expert_intermediate_size": 3712, "n_shared_experts": 1,
+          "routed_scaling_factor": 2.5, "norm_topk_prob": true, "n_group": 1, "topk_group": 1, "mlp_hidden_act": "relu2",
+          "quantization_config": )";
+        std::string q = xmix_quant();
+        q.replace(q.find("\"routed_down_k_pad\": 128"), 24, "\"routed_down_k_pad\": 1920");
+        const size_t a = q.find("\"hadamard_sign_sha256\""), b = q.find("},", a) + 2;
+        q.replace(a, b - a, "\"hadamard_sign_sha256\": {\"1920\": \"" + sign_sha(1920) + "\", \"2688\": \"" + sign_sha(2688) +
+                  "\", \"3712\": \"" + sign_sha(3712) + "\", \"4096\": \"" + sign_sha(4096) + "\"},");
+        const NemotronHConfig c = parse_nemotron_h_config(JsonParser::parse(std::string(head) + q + "}"));
+        const auto v = nemotron_h_expected_tensors(c);
+        CHECK(v.size() == 609, "published xebit4_mixed inventory %zu", v.size());
+        bool found = false;
+        for (const auto& s : v) {
+            if (s.name == "backbone.layers.51.mixer.experts.down_proj.q_pack") {
+                found = s.shape == std::vector<int64_t>({128, 240, 2688}) && s.key == "L51.moe.experts.down.q_pack";
+            }
+        }
+        CHECK(found, "stacked padded down q_pack [128, 240, 2688] keyed L51.moe.experts.down.q_pack");
     }
 
     // The published geometry in nvfp4_modelopt: 3 globals + 52 norms + 23 mamba x 12 + 6 attention x 6

@@ -15,10 +15,12 @@
 // - Attention applies no rotary embedding in either file, so rope_theta / partial_rotary_factor have no effect.
 // - time_step_limit defaults to (0, inf); time_step_min/max/floor only initialize dt_bias.
 // - Neither file implements the MTP layer (upstream drops `mtp.*` keys on load), so MTP is parsed, not trusted.
+#include "hadamard_signs.hpp"
 #include "json_mini.hpp"
 
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -31,10 +33,12 @@ enum class NemotronHLayer : uint8_t { Mamba, Moe, Attention };
 enum class NemotronHQuant : uint8_t {
     None,        // unquantized checkpoint (BF16 weights)
     GptqW4Sym,   // GPTQ 4-bit, symmetric, desc_act false, one group size for every quantized linear (repack source)
-    GptqSym4G64,  // xe-serve gptq_sym4_g64: GPTQ codes repacked to the XeBit4 nibble order, BF16 scale per 64,
-                  // zero point 8, routed experts stacked [E, ...] (docs/QUANTIZING-MODELS.md 1.5)
-    Nvfp4ModelOpt // nvfp4_modelopt: the unmodified ModelOpt MIXED_PRECISION release. NVFP4 W4A16 g16 routed and
-                  // shared experts and lm_head, FP8 Mamba in/out_proj, BF16 attention (docs/QUANTIZING-MODELS.md 1.6)
+    GptqSym4G64,   // xe-serve gptq_sym4_g64: GPTQ codes repacked to the XeBit4 nibble order, BF16 scale per 64,
+                   // zero point 8, routed experts stacked [E, ...] (docs/QUANTIZING-MODELS.md 1.5)
+    Nvfp4ModelOpt, // nvfp4_modelopt: the unmodified ModelOpt MIXED_PRECISION release. NVFP4 W4A16 g16 routed and
+                   // shared experts and lm_head, FP8 Mamba in/out_proj, BF16 attention (docs/QUANTIZING-MODELS.md 1.6)
+    XeBit4Mixed    // xe-serve xebit4_mixed: routed experts XeBit4 (Hadamard-128, G16, stacked, down_proj input padded to
+                   // routed_down_k_pad), every other linear int8_had128 (docs/QUANTIZING-MODELS.md 1.7)
 };
 
 inline const char* quant_name(NemotronHQuant q) {
@@ -43,6 +47,7 @@ inline const char* quant_name(NemotronHQuant q) {
     case NemotronHQuant::GptqW4Sym: return "gptq_w4_sym";
     case NemotronHQuant::GptqSym4G64: return "gptq_sym4_g64";
     case NemotronHQuant::Nvfp4ModelOpt: return "nvfp4_modelopt";
+    case NemotronHQuant::XeBit4Mixed: return "xebit4_mixed";
     }
     return "?";
 }
@@ -80,7 +85,9 @@ struct NemotronHConfig {
     std::vector<NemotronHLayer> layers;
 
     NemotronHQuant quant = NemotronHQuant::None;
-    int quant_group_size = 0;  // quantization group along K (64 for GptqSym4G64, 16 for Nvfp4ModelOpt)
+    int quant_group_size = 0;  // quantization group along K (64 for GptqSym4G64, 16 for Nvfp4ModelOpt and XeBit4Mixed)
+    int routed_down_k_pad = 0;  // XeBit4Mixed: stored routed down_proj input width (moe_intermediate_size rounded up to 128)
+    std::map<int, std::string> hadamard_sign_sha256;  // XeBit4Mixed: K -> SHA-256 of the int8 sign vector
 
     int mamba_inner() const { return mamba_num_heads * mamba_head_dim; }
     int mamba_conv_dim() const { return mamba_inner() + 2 * mamba_n_groups * ssm_state_size; }
@@ -213,6 +220,63 @@ inline void parse_quant_gptq_sym4_g64(const JsonVal& q, NemotronHConfig& c) {
     }
     c.quant_group_size = 64;
     c.quant = NemotronHQuant::GptqSym4G64;
+}
+
+// xebit4_mixed fixes the whole recipe by format_version: one format per module role, the rotation, the group size and
+// the solver. Each key is required with exactly one value; the K-dependent parts (pad width, sign hashes) are checked
+// against the geometry after the whole config is parsed.
+inline void parse_quant_xebit4_mixed(const JsonVal& q, NemotronHConfig& c) {
+    static const std::set<std::string> keys = {"quant_method", "format_version", "group_size", "had_block", "had_seed",
+                                                "routed_down_k_pad", "experts_stacked", "solver", "module_formats",
+                                                "hadamard_sign_sha256", "modules_to_not_convert"};
+    for (const auto& kv : q.obj) {
+        if (!keys.count(kv.first)) fail("unknown xebit4_mixed quantization_config field '" + kv.first + "'");
+    }
+    for (const auto& k : keys) {
+        if (!q.has(k)) fail("xebit4_mixed quantization_config is missing '" + k + "'");
+    }
+    if (req_str(q, "format_version") != "xebit_nemotron_h/1") fail("xebit4_mixed format_version must be 'xebit_nemotron_h/1'");
+    if (req_int(q, "group_size") != 16) fail("xebit4_mixed group_size must be 16");
+    if (req_int(q, "had_block") != 128) fail("xebit4_mixed had_block must be 128");
+    if (req_int(q, "had_seed") != 101) fail("xebit4_mixed had_seed must be 101");
+    if (!req_bool(q, "experts_stacked")) fail("xebit4_mixed experts_stacked must be true");
+    if (req_str(q, "solver") != "rtn") fail("xebit4_mixed solver must be 'rtn'");
+    static const std::map<std::string, std::string> formats = {
+        {"experts.up_proj", "xebit4_had128"}, {"experts.down_proj", "xebit4_had128"},
+        {"shared_experts.up_proj", "int8_had128"}, {"shared_experts.down_proj", "int8_had128"},
+        {"mamba.in_proj", "int8_had128"}, {"mamba.out_proj", "int8_had128"},
+        {"attention.q_proj", "int8_had128"}, {"attention.k_proj", "int8_had128"},
+        {"attention.v_proj", "int8_had128"}, {"attention.o_proj", "int8_had128"}};
+    const JsonVal& mf = q.at("module_formats");
+    if (mf.type != JsonVal::Object) fail("xebit4_mixed module_formats must be an object");
+    std::map<std::string, std::string> got;
+    for (const auto& kv : mf.obj) {
+        if (kv.second.type != JsonVal::String) fail("xebit4_mixed module_formats values must be strings");
+        got[kv.first] = kv.second.str;
+    }
+    if (got != formats) fail("xebit4_mixed module_formats must be exactly the xebit_nemotron_h/1 recipe");
+    const JsonVal& m = q.at("modules_to_not_convert");
+    std::set<std::string> nc;
+    if (m.type != JsonVal::Array) fail("modules_to_not_convert must be an array");
+    for (const auto& e : m.arr) {
+        if (e.type != JsonVal::String) fail("modules_to_not_convert entries must be strings");
+        nc.insert(e.str);
+    }
+    if (nc != std::set<std::string>{"backbone.embeddings", "lm_head"} || m.arr.size() != 2) {
+        fail("modules_to_not_convert must be exactly [backbone.embeddings, lm_head]");
+    }
+    const JsonVal& hs = q.at("hadamard_sign_sha256");
+    if (hs.type != JsonVal::Object) fail("xebit4_mixed hadamard_sign_sha256 must be an object");
+    for (const auto& kv : hs.obj) {
+        int k = 0;
+        try { k = std::stoi(kv.first); } catch (const std::exception&) { k = 0; }
+        if (k <= 0 || std::to_string(k) != kv.first) fail("hadamard_sign_sha256 key '" + kv.first + "' is not a width");
+        if (kv.second.type != JsonVal::String) fail("hadamard_sign_sha256 values must be strings");
+        c.hadamard_sign_sha256[k] = kv.second.str;
+    }
+    c.routed_down_k_pad = req_int(q, "routed_down_k_pad");
+    c.quant_group_size = 16;
+    c.quant = NemotronHQuant::XeBit4Mixed;
 }
 
 // Canonical text of a small JSON value (object keys sorted by std::map, integers only), for exact-match checks.
@@ -357,6 +421,11 @@ inline void parse_quant(const JsonVal& q, NemotronHConfig& c) {
     if (q.has("quant_method") && q.at("quant_method").type == JsonVal::String &&
         q.at("quant_method").str == "gptq_sym4_g64") {
         parse_quant_gptq_sym4_g64(q, c);
+        return;
+    }
+    if (q.has("quant_method") && q.at("quant_method").type == JsonVal::String &&
+        q.at("quant_method").str == "xebit4_mixed") {
+        parse_quant_xebit4_mixed(q, c);
         return;
     }
     if (q.has("quant_method") && q.at("quant_method").type == JsonVal::String && q.at("quant_method").str == "modelopt") {
@@ -528,6 +597,32 @@ inline NemotronHConfig parse_nemotron_h_config(const JsonVal& j) {
         const int g = c.quant_group_size;
         for (int k : {c.hidden_size, c.mamba_inner(), c.q_dim(), c.moe_intermediate_size, c.shared_intermediate_size}) {
             if (k % g != 0 || k % 8 != 0) fail("quantization group_size must divide every linear input width");
+        }
+    }
+    if (c.quant == NemotronHQuant::XeBit4Mixed) {
+        // Hadamard-128 needs every rotated input width to be a multiple of 128; only the routed down_proj input may be
+        // padded, and only to the next multiple of 128.
+        for (int k : {c.hidden_size, c.mamba_inner(), c.q_dim(), c.shared_intermediate_size}) {
+            if (k % 128 != 0) fail("xebit4_mixed needs input width " + std::to_string(k) + " to be a multiple of 128");
+        }
+        const int pad = (c.moe_intermediate_size + 127) / 128 * 128;
+        if (c.routed_down_k_pad != pad) {
+            fail("xebit4_mixed routed_down_k_pad " + std::to_string(c.routed_down_k_pad) + " must be " +
+                 std::to_string(pad) + " (moe_intermediate_size rounded up to 128)");
+        }
+        for (int n : {c.moe_intermediate_size, c.hidden_size}) {
+            if (n % 16 != 0) fail("xebit4_mixed routed expert output widths must be multiples of 16");
+        }
+        const std::set<int> want = {c.hidden_size, c.mamba_inner(), c.q_dim(), c.shared_intermediate_size, pad};
+        std::set<int> have;
+        for (const auto& kv : c.hadamard_sign_sha256) have.insert(kv.first);
+        if (have != want) fail("xebit4_mixed hadamard_sign_sha256 must list exactly the rotated input widths");
+        for (const auto& kv : c.hadamard_sign_sha256) {
+            try {
+                (void)make_hadamard_signs(kv.first, 101, kv.second, true);
+            } catch (const std::exception& e) {
+                fail(std::string("xebit4_mixed ") + e.what());
+            }
         }
     }
     if (c.quant == NemotronHQuant::GptqW4Sym) {
