@@ -280,7 +280,7 @@ Make the checkpoint with `tools/quantize_gemma4_12b_xebit4.py` (steps in [`AGENT
 
 **`global` cross-layer LRU remains the default.** RRIP-FP remains opt-in through `--moe-cache-policy rrip`.
 
-Controlled measurement, one native **Arc Pro B70** (`bmg_g31`, device 1, no `--vram-cap`): `xe-serve v0.12.0` source build, official `v0.12.0` kernel pack, `Qwen4-35B-A3B-XeBit4.9`, `--moe-cache-slots 160` (`160` slots/layer-equivalent, `S=6400`), `--max-seq 8192`, `--kv-quant int8`, `--no-vision`, `--no-mtp`, greedy, `128` maximum generated tokens. Every row is the median of `n=3` fresh cold boots in strict `A B A B A B` order; brackets show the range. The control arm is explicit `--moe-cache-policy global`. No `--bench-depth` rows are used.
+Controlled measurement, one native **Arc Pro B70** (`bmg_g31`, device 1, no `--vram-cap`): `xe-serve v0.12.0` source build, official `v0.12.0` kernel pack, `Qwen4-35B-A3B-Pi070-XeBit4.9`, `--moe-cache-slots 160` (`160` slots/layer-equivalent, `S=6400`), `--max-seq 8192`, `--kv-quant int8`, `--no-vision`, `--no-mtp`, greedy, `128` maximum generated tokens. Every row is the median of `n=3` fresh cold boots in strict `A B A B A B` order; brackets show the range. The control arm is explicit `--moe-cache-policy global`. No `--bench-depth` rows are used.
 
 | Real-text prompt (input tokens) | Policy | Decode tok/s, median [range] | Decode H2D GiB, median [range] | Greedy ndiff |
 |---|---:|---:|---:|---:|
