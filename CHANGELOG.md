@@ -8,6 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **Gemma-4 host-phase diagnostics:** `XE_SERVE_HOST_PROFILE=1` now reports prefill and decode windows for Gemma-4 serial and speculative sessions, matching the Qwen graph-replay profiling workflow. Added a Gemma-4 replay-graph coverage assessment in `docs/GEMMA4-REPLAY-GRAPH.md` and CPU coverage for the split-KV launch-shape table shared by immediate and recorded decode.
+
 ## [0.12.0] - 2026-12-09
 
 > **Upgrading from `v0.11.x`?** Start with [`docs/AGENT-UPGRADE-v0.12.0.md`](docs/AGENT-UPGRADE-v0.12.0.md). All **25 AOT kernel modules** (**75 files** across `bmg_g21`, `bmg_g31`, and SPIR-V) compile with **`0 B` register spills**.
