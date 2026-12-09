@@ -100,6 +100,7 @@ SUITES = [
     cpp("test_structured_speculative_cpu", srcs=TOK + STRUCT),
     # Include src/http_server.cpp or link the HTTP stack.
     cpp("test_cli_serving", srcs=HTTP_SRC, flags=GC + PTHREAD),
+    cpp("test_http_boundary_cpu", srcs=["src/http_server.cpp"] + HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_http_observability", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_http_pool", srcs=["src/http_server.cpp"] + HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_http_timings", srcs=HTTP_SRC, flags=GC + PTHREAD),
