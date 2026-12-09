@@ -38,6 +38,7 @@
 #include <optional>
 #include <set>
 #include <sstream>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 
@@ -73,11 +74,50 @@ bool send_str(int fd, const std::string& s) {
     return send_all(fd, s.data(), s.size());
 }
 
-std::string build_cors_headers(const std::string& cors_origin) {
+// Request headers a browser may send cross-origin. The official OpenAI and Anthropic SDKs add the
+// x-stainless-* family (platform, runtime, retry, timeout), anthropic-* and openai-* headers to every call,
+// so a preflight that omits them blocks the SDK before the request is made. Access-Control-Allow-Headers
+// has no prefix wildcard, so a preflight echoes the requested names once every one of them is allowed.
+const char* const kCorsDefaultHeaders =
+    "Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta, anthropic-dangerous-direct-browser-access, "
+    "openai-organization, openai-project";
+
+bool cors_header_allowed(const std::string& lower_name) {
+    static const char* const exact[] = {"content-type", "authorization", "x-api-key", "anthropic-version", "anthropic-beta",
+                                        "anthropic-dangerous-direct-browser-access", "openai-organization", "openai-project"};
+    for (const char* e : exact) if (lower_name == e) return true;
+    constexpr std::string_view stainless = "x-stainless-";
+    if (lower_name.size() <= stainless.size() || lower_name.compare(0, stainless.size(), stainless) != 0) return false;
+    for (char c : lower_name) {
+        if (!(std::islower((unsigned char)c) || std::isdigit((unsigned char)c) || c == '-')) return false;
+    }
+    return true;
+}
+
+// Value for Access-Control-Allow-Headers on a preflight: the requested list when every name is allowed,
+// else the fixed list (the browser then refuses the unlisted header, as before).
+std::string cors_preflight_allow_headers(const std::string& requested) {
+    std::string echoed;
+    std::istringstream names(requested);
+    std::string name;
+    while (std::getline(names, name, ',')) {
+        const size_t b = name.find_first_not_of(" \t"), e = name.find_last_not_of(" \t");
+        if (b == std::string::npos) continue;
+        name = name.substr(b, e - b + 1);
+        if (!cors_header_allowed(to_lower_ascii(name))) return kCorsDefaultHeaders;
+        echoed += (echoed.empty() ? "" : ", ") + name;
+    }
+    return echoed.empty() ? std::string(kCorsDefaultHeaders) : echoed;
+}
+
+// The origin is whatever --cors-origin names, unchanged; with none configured no CORS header is sent.
+std::string build_cors_headers(const std::string& cors_origin, const std::string& allow_headers = kCorsDefaultHeaders,
+                               bool preflight = false) {
     if (cors_origin.empty()) return "";
     return "Access-Control-Allow-Origin: " + cors_origin + "\r\n"
-           "Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta\r\n"
-           "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
+           "Access-Control-Allow-Headers: " + allow_headers + "\r\n"
+           "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n" +
+           (preflight ? "Access-Control-Max-Age: 600\r\nVary: Access-Control-Request-Headers\r\n" : "");
 }
 
 bool send_http_body(int fd, int status, const char* status_text, const std::string& body,
@@ -1867,9 +1907,13 @@ int run_openai_http_server(
         };
         try {
             if (req.method == "OPTIONS") {
+                const auto requested = req.headers.find("access-control-request-headers");
                 std::string resp =
                     "HTTP/1.1 204 No Content\r\n" +
-                    build_cors_headers(cfg.cors_origin) +
+                    build_cors_headers(cfg.cors_origin,
+                                       requested == req.headers.end() ? std::string(kCorsDefaultHeaders)
+                                                                      : cors_preflight_allow_headers(requested->second),
+                                       /*preflight=*/true) +
                     "Connection: close\r\n\r\n";
                 send_str(cfd, resp);
                 return;

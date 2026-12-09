@@ -45,6 +45,13 @@ std::string body_of(const std::string& response) {
 }
 bool has(const std::string& text, const std::string& needle) { return text.find(needle) != std::string::npos; }
 
+std::string header_of(const std::string& response, const std::string& name) {
+    const size_t end = response.find("\r\n\r\n");
+    const size_t at = response.find("\r\n" + name + ": ");
+    return (at == std::string::npos || at > end) ? std::string()
+                                                 : response.substr(at + name.size() + 4, response.find("\r\n", at + 2) - at - name.size() - 4);
+}
+
 // What the stub backend saw and does. Every test resets it through `Backend::reset()`.
 struct Backend {
     std::atomic<int> calls{0};
@@ -379,14 +386,57 @@ void test_sampling_ranges(int port) {
     check(g_backend.last.sampling.temperature == 2.0f, "temperature 2 reaches the backend unchanged");
 }
 
-// --- a prompt the KV pool cannot hold is a 400 before any header, not a 500 or an error in a 200 stream ------
+// --- CORS preflight accepts the headers the official SDKs send from a browser; the origin stays as configured -----
 
-std::string header_of(const std::string& response, const std::string& name) {
-    const size_t end = response.find("\r\n\r\n");
-    const size_t at = response.find("\r\n" + name + ": ");
-    return (at == std::string::npos || at > end) ? std::string()
-                                                 : response.substr(at + name.size() + 4, response.find("\r\n", at + 2) - at - name.size() - 4);
+std::string preflight(int port, const std::string& request_headers, const std::string& origin = "https://app.example") {
+    Client c(port);
+    std::string req = "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nOrigin: " + origin +
+                      "\r\nAccess-Control-Request-Method: POST\r\n";
+    if (!request_headers.empty()) req += "Access-Control-Request-Headers: " + request_headers + "\r\n";
+    c.send(req + "\r\n");
+    return c.response();
 }
+
+void test_cors_preflight(int port) {
+    const std::string sdk =
+        "authorization, content-type, x-stainless-arch, x-stainless-lang, x-stainless-os, x-stainless-package-version, "
+        "x-stainless-retry-count, x-stainless-runtime, x-stainless-runtime-version, x-stainless-timeout, "
+        "anthropic-version, anthropic-beta, anthropic-dangerous-direct-browser-access, openai-organization, openai-project, x-api-key";
+    const auto ok = preflight(port, sdk);
+    check(status_of(ok) == "HTTP/1.1 204 No Content", "preflight answers 204", status_of(ok));
+    const auto allowed = header_of(ok, "Access-Control-Allow-Headers");
+    for (const char* name : {"x-stainless-os", "x-stainless-retry-count", "x-stainless-runtime-version", "anthropic-version",
+                             "anthropic-dangerous-direct-browser-access", "openai-organization", "openai-project", "authorization",
+                             "content-type", "x-api-key"})
+        check(has(allowed, name), std::string("preflight allows ") + name, allowed);
+    check(header_of(ok, "Access-Control-Allow-Origin") == "https://app.example", "origin is the configured one", ok);
+    check(header_of(ok, "Access-Control-Allow-Methods") == "GET, POST, OPTIONS", "methods are unchanged", ok);
+    check(!header_of(ok, "Access-Control-Max-Age").empty(), "preflight can be cached", ok);
+
+    // Mixed case and spacing are tolerated.
+    check(has(header_of(preflight(port, "Content-Type,X-Stainless-Lang"), "Access-Control-Allow-Headers"), "X-Stainless-Lang"),
+          "names are matched case-insensitively");
+
+    // Anything outside the list is not allowed: the answer falls back to the fixed list, without the stray name.
+    for (const char* bad : {"content-type, x-evil", "x-stainless-", "x-stainless-os_bad", "x-stainlessos", "cookie"}) {
+        const auto resp = preflight(port, bad);
+        const auto got = header_of(resp, "Access-Control-Allow-Headers");
+        check(!has(got, "x-evil") && !has(got, "x-stainless-os_bad") && !has(got, "cookie") && !has(got, "x-stainlessos"),
+              std::string("a header outside the list is not echoed: ") + bad, got);
+        check(has(got, "Authorization") && has(got, "anthropic-beta"), "fallback is the fixed list", got);
+    }
+    check(has(header_of(preflight(port, ""), "Access-Control-Allow-Headers"), "Authorization"),
+          "a preflight without Access-Control-Request-Headers gets the fixed list");
+
+    // An origin the operator did not configure is not echoed or widened.
+    const auto other = preflight(port, "content-type", "https://evil.example");
+    check(header_of(other, "Access-Control-Allow-Origin") == "https://app.example" && !has(other, "evil.example"),
+          "the allowed origin never follows the request's Origin", other);
+    check(header_of(request(port, "/v1/completions", R"({"prompt":"a"})"), "Access-Control-Allow-Origin") == "https://app.example",
+          "ordinary responses carry the configured origin");
+}
+
+// --- a prompt the KV pool cannot hold is a 400 before any header, not a 500 or an error in a 200 stream ------
 
 void test_pool_capacity(int port) {
     constexpr int kPool = 8; // tokens; one 'a' is one token with the test tokenizer
@@ -509,6 +559,16 @@ int main() {
         HttpServerConfig cfg;
         cfg.api_key = "sekret";
         with_server(tok, cfg, [](int port) { test_auth_before_body(port); });
+    }
+
+    {
+        HttpServerConfig cfg;
+        cfg.cors_origin = "https://app.example";
+        with_server(tok, cfg, [](int port) { test_cors_preflight(port); });
+        // No --cors-origin: no CORS header at all (the default stays closed).
+        with_server(tok, HttpServerConfig{}, [](int port) {
+            check(!has(preflight(port, "x-stainless-os"), "Access-Control"), "without --cors-origin a preflight carries no CORS header");
+        });
     }
 
     {
