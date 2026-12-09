@@ -42,7 +42,7 @@ Every `<|channel>thought ... <channel|>` block is structural. Repeated blocks ro
 
 - `tests/release_smoke_matrix.py --tp2`: all functional checks passed, `ndiff = 0` against the `v0.11.0` binary.
 - Greedy output identical to `v0.11.0` on 8 prompts in each of MTP, DFlash-2, and TP=2.
-- Serial short-prompt prefill medians: `1000.7 tok/s` (`v0.11.0`, `n=8`) vs `999.9 tok/s` (`v0.11.1`, `n=10`); both versions had slow outliers near `700 tok/s`.
+- Serial short-prompt prefill medians on one B70: `1000.7 tok/s` (`v0.11.0`, `n=8`) vs `999.9 tok/s` (`v0.11.1`, `n=10`); both versions had slow outliers near `700 tok/s`.
 - Forced KV-pool exhaustion: one request returned the pool error, the other completed, and the server stayed up.
 - Not tested in the release receipt: reproduction of the original `#71` crash, B50/B60/B65 native silicon, and live structured speculative decoding.
 
