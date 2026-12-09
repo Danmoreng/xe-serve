@@ -192,7 +192,7 @@ These ran on a B70 limited to `11.2 GiB` and are faster than the native card. Th
   ```
 - **What to expect (`[measured B70]`, `xe-serve v0.10.0`):**
   - `XeBit4.9` prefill (real code corpus): **`11,850.5 tok/s`** (`8K` warm, `+83.3%` vs `v0.9.0`) · **`10,782.7 tok/s`** (`32K`, `+90.3%`) · **`8,789.3 tok/s`** (`128K` INT8 KV, `+73.8%`).
-  - `XeBit4.9` decode (`ndiff = 0`): **`125.1 tok/s`** serial (`8K`) · **`382.2–403.7 tok/s`** CLI `DFlash-2 K=7` (`8K`, `ndiff_vs_M1 = 0/128`) · warm HTTP `C=1` `DFlash-2` **`341.7 tok/s`** short mean (`353.9` code / `396.8` json / `284.8` math / `263.2` `6.4K`) · warm HTTP `C=2` `DFlash-2` **`438.4 tok/s`** short agg / **`205.7 tok/s`** `6.4K` agg · warm HTTP `C=32` continuous batching **`688.3 tok/s`**.
+  - `XeBit4.9` decode (`ndiff = 0`): **`125.1 tok/s`** serial (`8K`) · **`382.2–403.7 tok/s`** CLI `DFlash-2 K=7` (`8K`, `ndiff_vs_M1 = 0/128`) · warm HTTP `C=1` `DFlash-2` **`341.7 tok/s`** short mean (`353.9` code / `396.8` json / `284.8` math / `263.2` `6.4K`) · warm HTTP `C=2` `DFlash-2` **`438.4 tok/s`** short agg / **`205.7 tok/s`** `6.4K` agg · warm HTTP `C=32` continuous batching ~~`688.3 tok/s`~~ *(`v0.10.0`, non-exact `M > 8` kernels, did not meet `ndiff = 0`; retracted, superseded in `v0.13.0` by exact-row decode at `-12.7%` `C=32`, `-5.3%` `C=16`)*.
   - `XeBit4.3`: **`9,721.7 tok/s`** `8K` prefill (`+57.4%` vs `v0.9.0`), **`125.9 tok/s`** serial decode (`17.65 GiB` VRAM).
   - `Looped-Qwen4`: **`126.6 tok/s`** (`T=2, C=4`, `1.89×` vs `C=1`) · **`104.0 tok/s`** (`T=3, C=4`, `1.98×` vs `C=1`).
 
@@ -253,7 +253,7 @@ Make the checkpoint with `tools/quantize_gemma4_12b_xebit4.py` (steps in [`AGENT
 
 | Goal | Exact Flags | Notes |
 |---|---|---|
-| High-throughput `C=32` continuous batching (`v0.10.0`) | `--max-concurrent 32 --kv-quant int8` | Pointer-table multi-slot kernels (`qwen4_multislot`) + small-`M` HC + SIMD PLE (`688.3 tok/s` on `1× B70`, `ndiff=0`) |
+| High-throughput `C=32` continuous batching (`v0.10.0`) | `--max-concurrent 32 --kv-quant int8` | Pointer-table multi-slot kernels (`qwen4_multislot`) + small-`M` HC + SIMD PLE (`v0.10.0` measured `688.3 tok/s` on `1× B70` with non-exact `M > 8` kernels and did not meet `ndiff = 0`; retracted. `v0.13.0` decodes above 8 rows on the exact-row path: `C=16` `-5.3%`, `C=32` `-12.7%` aggregate) |
 | Packed 4-bit QSA KV cache (`v0.10.0`) | `--kv-quant int4` | `~3.4×` KV VRAM compression vs BF16 (`qwen4_kv_int4` / `_decode128`, `0 B` spill) |
 | Max prefill throughput on 32 GB cards (`v0.10.0`) | `--prefill-chunk 8192` | Auto-upgrades to `4096` when `>= 3.5 GiB` VRAM headroom; `8192` reaches `11,850.5 tok/s` (`8K`) on `1× B70` |
 | Drop-in `1207` MTP head upgrade (`v0.8.1+`) | `--mtp-weights <file.safetensors> --mtp-k 3` | Standalone `440.9 MiB` upgrade for existing Qwen4 XeBit checkpoints (`SergiioB/Qwen4-35B-A3B-PLE`); fresh HF downloads already bundle it |
