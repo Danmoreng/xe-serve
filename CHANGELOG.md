@@ -8,6 +8,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- `XE_MOE_ROUTE_OVERLAP=1` (opt-in, default off, strict 0/1): in cached-MoE decode (`--moe-cache-slots`, standalone shared expert) the shared expert is queued before the host waits for the router ids, and the host waits on an event behind the ids D2H instead of a full-device sync. Same kernels on the same inputs; greedy token streams matched the default order in all 44 measured runs (`ndiff = 0`). Measured on 1x B70 (`--vram-cap 16`, XeBit4.9, 160 slots, 128 greedy tokens, n = 5 per arm, host load 2-13): code 102.52 -> 105.25 tok/s and table 93.67 -> 98.32 tok/s (A/B ranges do not overlap); prose 99.46 -> 101.95 and 93.50 -> 104.66 tok/s in two blocks (ranges overlap, treated as noise).
+- `[moe-cache]` summary line `[moe-route]`: route-sync count and wait time, decode H2D MiB/token, expert copy commands.
+
 ## [0.12.0] - 2026-12-09
 
 > **Upgrading from `v0.11.x`?** Start with [`docs/AGENT-UPGRADE-v0.12.0.md`](docs/AGENT-UPGRADE-v0.12.0.md). All **25 AOT kernel modules** (**75 files** across `bmg_g21`, `bmg_g31`, and SPIR-V) compile with **`0 B` register spills**.
