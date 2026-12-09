@@ -8,6 +8,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Performance
+- **QSA top-512 selection across many workgroups:** `qwen4_qsa_topk512_select` no longer walks a long score row with one workgroup. New `qwen4_qsa_topk512_hist` and `qwen4_qsa_topk512_collect` kernels split each row over up to 32 workgroups for the level-0 histogram and the ordered candidate list; rows of at most 4096 groups (contexts below 16K tokens) load whole into one workgroup's SLM. The host picks the route from the same `score_stride` the score kernel uses, so recorded graphs stay valid. The select kernel emits with one ordered prefix scan instead of bitonic sorts. Output is bit-identical to `v0.12.0` (same indices, same order, ties to the lower group), checked against a stable-sort CPU spec on adversarial rows up to 262,144 groups (1M tokens) and on real Qwen4 score rows. One B70, `XeBit4.9`, greedy, same tokens: decode top-k per QSA layer at 128K `~45 -> 20.7 µs` (decode step GPU time `8.25 -> 7.90 ms`), top-k over a 128K prefill `803 -> 700 ms`, kernel microbenchmark at 1M `278.8 -> 24.9 µs`. At 8K and 32K the per-layer cost rises by about `1 µs` (decode step within `0.1%`). 0 B spills on `bmg_g21` and `bmg_g31`. **Requires a new kernel pack** (new kernels, changed `qwen4_qsa_topk512_select` arguments).
+
+### Changed
+- **QSA top-512 on sign-bit scores:** words with the sign bit set (NaN payloads, negative values or poisoned scratch) now rank as `+0.0`; `v0.12.0` output was undefined on such rows. Indexer scores are ReLU sums, so real rows are unaffected.
+
 ## [0.12.0] - 2026-12-09
 
 > **Upgrading from `v0.11.x`?** Start with [`docs/AGENT-UPGRADE-v0.12.0.md`](docs/AGENT-UPGRADE-v0.12.0.md). All **25 AOT kernel modules** (**75 files** across `bmg_g21`, `bmg_g31`, and SPIR-V) compile with **`0 B` register spills**.

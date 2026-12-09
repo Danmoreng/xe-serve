@@ -1342,6 +1342,8 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_idx_qk_pool_  = l0_.try_get_kernel(mod_q4_128_, "qwen4_qsa_indexer_qk_pool_bf16");
     k_idx_score_    = l0_.get_kernel(mod_q4_, "qwen4_qsa_indexer_score_f32");
     k_idx_topk512_  = l0_.get_kernel(mod_q4_128_, "qwen4_qsa_topk512_select");
+    k_idx_topk_hist_= l0_.get_kernel(mod_q4_128_, "qwen4_qsa_topk512_hist");
+    k_idx_topk_collect_ = l0_.get_kernel(mod_q4_128_, "qwen4_qsa_topk512_collect");
     k_qsa_sparse_s1_= l0_.get_kernel(mod_q4_128_, "qwen4_qsa_sparse_attn_stage1");
     k_qsa_sparse_s1_i8_= l0_.try_get_kernel(mod_q4_128_, "qwen4_qsa_sparse_attn_stage1_i8");
     k_qsa_tile8_union_ = l0_.get_kernel(mod_q4_, "qwen4_qsa_tile8_union");
@@ -2310,6 +2312,13 @@ void Qwen4Engine::alloc_scratch_and_kv() {
     ph_qsa.add(&d_qsa_union_g_,    n_qsa_tiles * 8 * idx_sel_groups * sizeof(int));
     ph_qsa.add(&d_qsa_union_mask_, n_qsa_tiles * 8 * idx_sel_groups * sizeof(uint8_t));
     d_qsa_union_cnt_  = l0_.alloc_device(n_qsa_tiles * sizeof(int), 64);
+    // Top-512 level-0 histograms: a dedicated allocation (the phase arena would overwrite it) that is zero between
+    // launches, because qwen4_qsa_topk512_select re-zeroes each row qwen4_qsa_topk512_hist filled.
+    const size_t topk_hist_bytes = (size_t)std::min(M, kQsaTopkHistRows) * kQsaTopkHistBins * sizeof(uint32_t);
+    d_idx_topk_hist_ = l0_.alloc_device(topk_hist_bytes, 64);
+    l0_.memset_zero(d_idx_topk_hist_, topk_hist_bytes);
+    d_idx_topk_cand_ = l0_.alloc_device((size_t)kQsaTopkCandRegions * kQsaTopkCandPerRegion * sizeof(int), 64);
+    d_idx_topk_cnt_  = l0_.alloc_device((size_t)kQsaTopkCandRegions * sizeof(uint32_t), 64);
 
     // MoE scratch
     ph_moe.add(&d_router_logits_, (size_t)M * (cfg_.num_experts + 1) * 2);
@@ -4034,6 +4043,18 @@ void Qwen4Engine::launch_lora_shared_down(const Q4LayerWeights& lw, void* dst, i
     launch_lora_apply(d, d_sh_act_, dst, M, cfg_.hidden_size, 0, lw.lora_scale);
 }
 
+void Qwen4Engine::launch_qsa_topk512(void* scores, void* positions, void* sel, int rows, int score_stride) {
+    const int hist_groups = qwen4_qsa_topk_hist_groups(rows, score_stride);
+    if (hist_groups > 0) {
+        l0_.launch(k_idx_topk_hist_, (uint32_t)hist_groups, (uint32_t)rows, 1, 256, 1, 1,
+                   scores, positions, d_idx_topk_hist_, score_stride);
+        l0_.launch(k_idx_topk_collect_, (uint32_t)hist_groups, (uint32_t)rows, 1, 256, 1, 1,
+                   scores, positions, d_idx_topk_hist_, d_idx_topk_cand_, d_idx_topk_cnt_, score_stride);
+    }
+    l0_.launch(k_idx_topk512_, (uint32_t)rows, 1, 1, 256, 1, 1,
+               scores, positions, d_idx_topk_hist_, d_idx_topk_cand_, d_idx_topk_cnt_, sel, score_stride, hist_groups);
+}
+
 void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M, int bucket, void* x_prerot,
                              const Q4QsaChunkShape& chunk, bool exact_m1, int row0) {
     auto* positions = static_cast<int*>(d_positions_) + row0;
@@ -4230,8 +4251,7 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
                 l0_.launch(k_idx_score_, (uint32_t)((score_stride + 15) / 16), (uint32_t)qm, 1, 256, 1, 1,
                            iq_tile, lw.idx_k_pool, pos_tile, d_idx_scores_, score_stride);
             }
-            l0_.launch(k_idx_topk512_, (uint32_t)qm, 1, 1, 256, 1, 1,
-                       d_idx_scores_, pos_tile, sel_tile, score_stride);
+            launch_qsa_topk512(d_idx_scores_, pos_tile, sel_tile, qm, score_stride);
         }
         if (M > max_decode_batch_) {
             uint32_t n_tiles = (uint32_t)((sparse_m + 7) / 8);
@@ -9864,8 +9884,7 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
                     const int sp_splits = std::min(bucket_splits(ms_max_b), 64);
                     l0_.launch(k_ms_idx_score_, (uint32_t)((score_stride + 15) / 16), 1u, (uint32_t)M, 256, 1, 1,
                                d_idx_q_, pool_ptrs, d_positions_, d_idx_scores_, score_stride);
-                    l0_.launch(k_idx_topk512_, (uint32_t)M, 1u, 1, 256, 1, 1,
-                               d_idx_scores_, d_positions_, d_idx_sel_, score_stride);
+                    launch_qsa_topk512(d_idx_scores_, d_positions_, d_idx_sel_, M, score_stride);
                     for (int hb = 0; hb < gqa; hb += 8) {
                         if (kv_quant_ == Q4KvQuant::Int8) {
                             l0_.launch(k_ms_sparse_s1_i8_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)M, 128, 1, 1,
@@ -9990,8 +10009,7 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
                             l0_.launch(k_idx_score_, (uint32_t)((score_stride + 15) / 16), (uint32_t)n, 1, 256, 1, 1,
                                        iq_m, sl.idx_k_pool[state_l], pos_m, d_idx_scores_, score_stride);
                         }
-                        l0_.launch(k_idx_topk512_, (uint32_t)n, 1u, 1, 256, 1, 1,
-                                   d_idx_scores_, pos_m, d_idx_sel_, score_stride);
+                        launch_qsa_topk512(d_idx_scores_, pos_m, d_idx_sel_, n, score_stride);
                         int sp_splits = std::min(num_splits, 64);
                         for (int hb = 0; hb < gqa; hb += 8) {
                             if (kv_is_manifold()) {
