@@ -108,9 +108,9 @@ class Source:
         return np.memmap(path, dtype=DTYPES[dt], mode="r", offset=off, shape=shape)
 
 
-def write_safetensors(path, entries):
+def write_safetensors(path, entries, xe_format=FORMAT):
     """entries: list of (name, dtype, shape, nbytes, chunk_iter). Header keys sorted; data in list order."""
-    header, off = {"__metadata__": {"format": "pt", "xe_format": FORMAT}}, 0
+    header, off = {"__metadata__": {"format": "pt", "xe_format": xe_format}}, 0
     for name, dt, shape, nbytes, _ in entries:
         header[name] = {"dtype": dt, "shape": list(shape), "data_offsets": [off, off + nbytes]}
         off += nbytes
@@ -302,14 +302,14 @@ def q_scale_of(src, m):
 
 
 # ----------------------------------------------------------------------------------------------- commands
-def load_progress(out, src):
-    p = out / PROGRESS
+def load_progress(out, src, fmt=FORMAT, progress=PROGRESS):
+    p = out / progress
     if not p.exists():
         if out.exists() and any(out.iterdir()):
-            fail(f"{out} exists, is not empty and has no {PROGRESS}; use a new output directory")
-        return {"format": FORMAT, "source_id": src.source_id, "shards": {}, "complete": False}
+            fail(f"{out} exists, is not empty and has no {progress}; use a new output directory")
+        return {"format": fmt, "source_id": src.source_id, "shards": {}, "complete": False}
     prog = json.loads(p.read_text())
-    if prog.get("format") != FORMAT or prog.get("source_id") != src.source_id:
+    if prog.get("format") != fmt or prog.get("source_id") != src.source_id:
         fail(f"{p} belongs to a different source checkpoint or format")
     return prog
 
