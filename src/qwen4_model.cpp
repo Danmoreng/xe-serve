@@ -1,6 +1,7 @@
 #include "qwen4_model.hpp"
 #include "vram_reserve.hpp"
 #include "qwen4_topk_merge.hpp"
+#include "argmax_geometry.hpp"
 #include "hadamard_signs.hpp"
 #include "json_mini.hpp"
 #include "qwen4_i8_tiers.hpp"
@@ -2368,10 +2369,9 @@ void Qwen4Engine::alloc_scratch_and_kv() {
     d_ci32_dummy_  = l0_.alloc_device(64, 64);
 
     // LM head & top-K
-    num_lm_wg_       = 128;
     d_logits_        = l0_.alloc_device((size_t)max_decode_batch_ * cfg_.vocab_size * sizeof(float), 64);
     d_draft_logits_bf16_ = l0_.alloc_device((size_t)cfg_.vocab_size * sizeof(uint16_t), 64);
-    size_t max_lm_wg = (size_t)std::max(num_lm_wg_, (cfg_.vocab_size + 7) / 8);
+    size_t max_lm_wg = (size_t)std::max(argmax_stage1_groups(cfg_.vocab_size), (cfg_.vocab_size + 7) / 8);
     d_wg_max_val_    = l0_.alloc_device((size_t)max_decode_batch_ * max_lm_wg * sizeof(float), 64);
     d_wg_max_idx_    = l0_.alloc_device((size_t)max_decode_batch_ * max_lm_wg * sizeof(int), 64);
     d_out_tok_       = l0_.alloc_device((size_t)max_decode_batch_ * sizeof(int), 64);
@@ -6776,10 +6776,11 @@ void Qwen4Engine::enqueue_lm_head(void* h_final, int M, bool use_shadow_draft, b
         launch_linear(lm_head_draft_, h_final, d_draft_logits_bf16_, 1);
         l0_.launch(k_bf16_to_f32_, (uint32_t)((eff_V + 255) / 256), 1, 1, 256, 1, 1,
                    d_draft_logits_bf16_, d_logits_, eff_V);
-        l0_.launch(k_argmax_s1_, (uint32_t)num_lm_wg_, 1u, 1, 256, 1, 1,
-                   d_logits_, d_wg_max_val_, d_wg_max_idx_, eff_V, num_lm_wg_);
+        const int argmax_wg = argmax_stage1_groups(eff_V);
+        l0_.launch(k_argmax_s1_, (uint32_t)argmax_wg, 1u, 1, 256, 1, 1,
+                   d_logits_, d_wg_max_val_, d_wg_max_idx_, eff_V, argmax_wg);
         l0_.launch(k_argmax_s2_, 1u, 1, 1, 256, 1, 1,
-                   d_wg_max_val_, d_wg_max_idx_, d_out_tok_, num_lm_wg_);
+                   d_wg_max_val_, d_wg_max_idx_, d_out_tok_, argmax_wg);
     } else if (use_int8_lmh_) {
         uint32_t nwg = (uint32_t)((eff_V + 127) / 128);
         const int H = cfg_.hidden_size;
@@ -6829,10 +6830,11 @@ void Qwen4Engine::enqueue_lm_head(void* h_final, int M, bool use_shadow_draft, b
         uint32_t gy = (uint32_t)((M + 15) / 16);
         l0_.launch(k_lm_head_xmx_, gx, gy, 1, 64, 1, 1,
                    h_final, lm_head_bf16_, d_logits_, M, eff_V, cfg_.hidden_size, softcap);
-        l0_.launch(k_argmax_s1_, (uint32_t)num_lm_wg_, (uint32_t)M, 1, 256, 1, 1,
-                   d_logits_, d_wg_max_val_, d_wg_max_idx_, eff_V, num_lm_wg_);
+        const int argmax_wg = argmax_stage1_groups(eff_V);
+        l0_.launch(k_argmax_s1_, (uint32_t)argmax_wg, (uint32_t)M, 1, 256, 1, 1,
+                   d_logits_, d_wg_max_val_, d_wg_max_idx_, eff_V, argmax_wg);
         l0_.launch(k_argmax_s2_, (uint32_t)M, 1, 1, 256, 1, 1,
-                   d_wg_max_val_, d_wg_max_idx_, d_out_tok_, num_lm_wg_);
+                   d_wg_max_val_, d_wg_max_idx_, d_out_tok_, argmax_wg);
     }
     if (compute_topk) {
         // qwen4_topk64_s1 lists 2048-logit chunks; d_topk_part_* hold 128 chunk lists per row.
