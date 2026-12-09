@@ -11,6 +11,7 @@ All conversion scripts live in [`tools/`](../tools/) and are standalone Python C
 | [`tools/quantize_qwen4_xebit.py`](../tools/quantize_qwen4_xebit.py) | Hadamard-128 + group-16 GPTQ/RTN quantizer for `XeBit4` & `XeBit3` | Staged `layers/layer_00..39` + `tail_and_mtp` + base `XeBit4` checkpoint |
 | [`tools/cut_xebit_tiers.py`](../tools/cut_xebit_tiers.py) | Cut verified `v0.5.0` tiers (`4.3`, `4.9`, `6.1`, `8.6`), extract/bundle Vision & write SHA-256 manifest | Production `XeBit4.3 / 4.9 / 6.1 / 8.6` checkpoint directories |
 | [`tools/xe_census.py`](../tools/xe_census.py) | Fail-closed effective bits-per-weight & multi-GPU context fit census | Human-readable & JSON (`--json`) audit report |
+| [`tools/repack_gptq_sym4_g64.py`](../tools/repack_gptq_sym4_g64.py) | Lossless repack of a symmetric GPTQ INT4 g64 NemotronH checkpoint (numpy only) | `gptq_sym4_g64` checkpoint (section 1.5) |
 
 ---
 
@@ -65,6 +66,36 @@ Defined and enforced fail-closed by `src/qwen4_i8_tiers.hpp`. Every W8A16 INT8 m
 - **Hyper-Connections (`input_mix_weight_down/up` across 40 layers + final mixer):** Stored on disk in exact BF16 (`dense_bits.hc = 16`). At startup, `xe-serve v0.5.0` repacks them into lossless W8A16 VNNI (`0` extra VRAM, closing the runtime-vs-simulation KL gap). Legacy BF16 execution remains available via `--bf16-hc`.
 - **Target `lm_head`:** Stored on disk in exact BF16 (`lm_head.weight`). At startup, `xe-serve v0.5.0` repacks it into per-row W8A16 VNNI (BF16 activations × per-row INT8 weights, `-84%` RMSE vs W8A8 `actq8`, `0` extra VRAM, `100%` DFlash-2 compatible). Legacy BF16 head remains available via `--bf16-head`.
 - **Host-resident `embed_tokens` & MTP sidecars:** `model.language_model.embed_tokens.weight` (`0.95 GiB` BF16) stays host-resident. Every tier also bundles `lm_head_draft` (shadow `XeBit4` draft head) and quantized `mtp.layers.0.*` for zero-overhead built-in MTP drafting.
+
+### 1.5 `gptq_sym4_g64` (NemotronH, lossless repack of symmetric GPTQ INT4 g64)
+
+A declared format for `nemotron_h` checkpoints that already exist as symmetric GPTQ INT4 with group size 64. It keeps the GPTQ codes and BF16 scales bit-for-bit, so it adds no quantization error to the source checkpoint (and removes none: a source that was itself converted from another 4-bit format keeps that error, so measure its KL before shipping). There is no Hadamard rotation and no activation preprocessing. `4.25` bpw (`4` code bits + one BF16 scale per 64 weights).
+
+**Declaration** (`config.json`, every key required with exactly this value; any other key or value is rejected):
+
+```json
+"quantization_config": {"quant_method": "gptq_sym4_g64", "bits": 4, "group_size": 64, "sym": true, "zero_point": 8,
+  "scale_dtype": "bfloat16", "nibble_order": "xe2_dpas_interleaved", "experts_stacked": true,
+  "modules_to_not_convert": ["backbone.embeddings", "lm_head"]}
+```
+
+**Tensors** for a linear with `K` inputs and `N` outputs (module names as in the HF checkpoint):
+
+- `<module>.q_pack`: `I32 [K // 8, N]`. Word `r` holds `K` elements `8r .. 8r + 7` as `q + 8`, `q in [-8, 7]`, in the `XeBit4` Xe2 DPAS order: byte `b` holds element `8r + b` in its low nibble and `8r + 4 + b` in its high nibble.
+- `<module>.q_scale`: `BF16 [K // 64, N]`, the scale of group `k // 64`.
+- Routed experts are stacked per layer: `backbone.layers.<L>.mixer.experts.{up_proj,down_proj}.q_pack` `I32 [E, K // 8, N]` and `.q_scale` `BF16 [E, K // 64, N]`, expert `e` at index `e`.
+- No `qzeros` and no `g_idx`: the zero point is `8` and the group of `k` is `k // 64` by declaration.
+- Embeddings, `lm_head`, norms, `conv1d`, `A_log`, `D`, `dt_bias`, the router `gate.weight` and `gate.e_score_correction_bias` keep their source names, dtypes and shapes.
+
+**Dequantization** (exact in FP32, since a BF16 scale has 8 significant bits and `|q| <= 8`):
+
+$$\hat{W}[n, k] = \operatorname{f32}(\text{q\_scale}[\lfloor k/64 \rfloor, n]) \cdot \big(\text{nib}(\text{q\_pack}[\lfloor k/8 \rfloor, n],\ k \bmod 8) - 8\big)$$
+
+where `nib(w, j) = (w >> s_j) & 0xF` with `s = [0, 8, 16, 24, 4, 12, 20, 28]`.
+
+**Shards and order:** one shard per decoder layer (`model-layer-<LLL>.safetensors`) and `model-head.safetensors` (embeddings, `norm_f`, `lm_head`). Header keys are sorted; tensor data follows in sorted-name order; `__metadata__` carries `"xe_format": "gptq_sym4_g64"`.
+
+**Conversion:** [`tools/repack_gptq_sym4_g64.py`](../tools/repack_gptq_sym4_g64.py) `repack SRC OUT` (numpy only). It rejects the source unless `quantization_config` is exactly `gptq` / `bits 4` / `group_size 64` / `sym` / `desc_act false` with `modules_to_not_convert [backbone.embeddings, lm_head]`, every quantized linear has `qweight`/`qzeros`/`scales`/`g_idx` with the expected dtypes and shapes, `qzeros` is all zero, `g_idx == arange(K) // 64`, every scale is finite, each MoE layer has experts `0 .. E-1` of one shape, and no `mtp.*` tensor exists. It reads one tensor (or one expert) at a time, writes each shard to `<name>.partial` and renames it when done, and records shard size and SHA-256 in `xe_repack_progress.json`; a rerun skips finished shards and writes identical bytes. `verify SRC OUT MODULE...` dequantizes modules from both directories and compares the FP32 bytes. `tests/test_repack_gptq_sym4_g64.py` covers losslessness, the nibble order, resume, and every rejection.
 
 ---
 
