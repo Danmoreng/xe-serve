@@ -1,4 +1,5 @@
 #include "qwen4_model.hpp"
+#include "host_util.hpp"
 #include "vram_reserve.hpp"
 #include "qwen4_topk_merge.hpp"
 #include "hadamard_signs.hpp"
@@ -36,13 +37,6 @@ inline float bf16_to_f32_host(uint16_t b) {
     float f = 0.0f;
     std::memcpy(&f, &u, 4);
     return f;
-}
-
-inline uint16_t f32_to_bf16_host(float f) {
-    uint32_t u;
-    std::memcpy(&u, &f, 4);
-    uint32_t lsb = (u >> 16) & 1u;
-    return (uint16_t)((u + 0x7FFFu + lsb) >> 16);
 }
 
 // In-place 128-point orthonormal Sylvester FWHT on CPU float[128]
@@ -89,7 +83,7 @@ void* upload_bf16_folded_had128(L0Runtime& l0, const SafetensorsStore& st, const
         for (int k0 = 0; k0 < K; k0 += 128) {
             for (int j = 0; j < 128; ++j) tmp[j] = bf16_to_f32_host(src[(size_t)n * K + k0 + j]);
             fwht128_cpu(tmp);
-            for (int j = 0; j < 128; ++j) dst[(size_t)n * K + k0 + j] = f32_to_bf16_host(tmp[j]);
+            for (int j = 0; j < 128; ++j) dst[(size_t)n * K + k0 + j] = f32_to_bf16_rn(tmp[j]);
         }
     }
     void* dev = l0.alloc_device(dst.size() * 2, 64);
@@ -4977,16 +4971,6 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
 // =========================================================================
 // GPU LRU routed-expert cache (--moe-cache-slots)
 // =========================================================================
-namespace {
-uint64_t mem_available_bytes() {
-    std::ifstream f("/proc/meminfo");
-    std::string line;
-    while (std::getline(f, line)) {
-        if (line.rfind("MemAvailable:", 0) == 0) return std::strtoull(line.c_str() + 13, nullptr, 10) * 1024ULL;
-    }
-    return 0;
-}
-} // namespace
 
 std::string Qwen4Engine::moe_cache_summary() const {
     const auto& s = moe_stats_;

@@ -1,4 +1,6 @@
 #include "qwen3_hybrid_model.hpp"
+#include "host_util.hpp"
+#include "loader_common.hpp"
 #include "vram_reserve.hpp"
 #include "qwen4_model.hpp"
 #include "hadamard_signs.hpp"
@@ -33,14 +35,6 @@ inline float bf16_to_f32_host(uint16_t b) {
     return f;
 }
 
-// Round to nearest even, as torch / numpy do when casting float32 to bfloat16.
-inline uint16_t f32_to_bf16_host(float f) {
-    uint32_t u;
-    std::memcpy(&u, &f, 4);
-    uint32_t lsb = (u >> 16) & 1u;
-    return (uint16_t)((u + 0x7FFFu + lsb) >> 16);
-}
-
 struct StagingBuf {
     L0Runtime& l0;
     SafetensorsStore::H2DStream& stream;
@@ -55,32 +49,6 @@ struct StagingBuf {
         cap = need;
     }
 };
-
-void check_tensor(const TensorView& tv, const std::string& name,
-                  const char* dtype, std::initializer_list<int64_t> shape) {
-    if (tv.dtype != dtype) {
-        throw std::runtime_error("Fail-closed dtype mismatch for " + name +
-                                 ": expected " + dtype + ", got " + tv.dtype);
-    }
-    if (tv.shape.size() != shape.size()) {
-        throw std::runtime_error("Fail-closed rank mismatch for " + name);
-    }
-    size_t idx = 0, elem = 1;
-    for (int64_t s : shape) {
-        if (tv.shape[idx] != s) {
-            throw std::runtime_error("Fail-closed shape mismatch for " + name +
-                                     " dim " + std::to_string(idx) + ": expected " +
-                                     std::to_string(s) + ", got " + std::to_string(tv.shape[idx]));
-        }
-        elem *= (size_t)s;
-        ++idx;
-    }
-    size_t bpe = (tv.dtype == "F32" || tv.dtype == "I32") ? 4 :
-                 (tv.dtype == "BF16" || tv.dtype == "F16" || tv.dtype == "I16") ? 2 : 1;
-    if (tv.nbytes != elem * bpe) {
-        throw std::runtime_error("Fail-closed byte-size mismatch for " + name);
-    }
-}
 
 void* upload_bf16(L0Runtime& l0, const SafetensorsStore& st, const std::string& name, size_t expected_elems,
                   SafetensorsStore::H2DStream* stream = nullptr) {
@@ -118,7 +86,7 @@ void* upload_as_bf16(L0Runtime& l0, const SafetensorsStore& st, const std::strin
         float f;
         std::memcpy(&f, tv.data + i * 4, 4);
         if (!std::isfinite(f)) throw std::runtime_error("Fail-closed non-finite value in " + name);
-        tmp[i] = f32_to_bf16_host(f);
+        tmp[i] = f32_to_bf16_rn(f);
     }
     void* dev = l0.alloc_device(expected_elems * 2, 64);
     l0.h2d(dev, tmp.data(), expected_elems * 2);
@@ -364,7 +332,7 @@ inline uint16_t f16_to_bf16_host(uint16_t h) {
     }
     float f = 0.0f;
     std::memcpy(&f, &f32_bits, 4);
-    return f32_to_bf16_host(f);
+    return f32_to_bf16_rn(f);
 }
 
 std::vector<uint16_t> read_tv_bf16_2d(const SafetensorsStore& st, const std::string& name,

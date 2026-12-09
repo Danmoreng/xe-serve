@@ -1,4 +1,6 @@
 #include "gemma4_model.hpp"
+#include "host_util.hpp"
+#include "loader_common.hpp"
 #include "vram_reserve.hpp"
 #include "hadamard_signs.hpp"
 #include "json_mini.hpp"
@@ -45,32 +47,6 @@ struct StagingBuf {
     }
 };
 
-void check_tensor(const TensorView& tv, const std::string& name,
-                  const char* dtype, std::initializer_list<int64_t> shape) {
-    if (tv.dtype != dtype) {
-        throw std::runtime_error("Fail-closed dtype mismatch for " + name +
-                                 ": expected " + dtype + ", got " + tv.dtype);
-    }
-    if (tv.shape.size() != shape.size()) {
-        throw std::runtime_error("Fail-closed rank mismatch for " + name);
-    }
-    size_t idx = 0;
-    size_t elem = 1;
-    for (int64_t s : shape) {
-        if (tv.shape[idx] != s) {
-            throw std::runtime_error("Fail-closed shape mismatch for " + name +
-                                     " dim " + std::to_string(idx) + ": expected " +
-                                     std::to_string(s) + ", got " + std::to_string(tv.shape[idx]));
-        }
-        elem *= (size_t)s;
-        ++idx;
-    }
-    size_t bpe = (tv.dtype == "F32" || tv.dtype == "I32") ? 4 :
-                 (tv.dtype == "BF16" || tv.dtype == "F16" || tv.dtype == "I16") ? 2 : 1;
-    if (tv.nbytes != elem * bpe) {
-        throw std::runtime_error("Fail-closed byte-size mismatch for " + name);
-    }
-}
 
 PackedLinear load_fused_linear(L0Runtime& l0, const SafetensorsStore& st, StagingBuf& stage,
                                const std::vector<std::string>& prefixes, int had_block,
@@ -283,15 +259,6 @@ void* upload_raw(L0Runtime& l0, const SafetensorsStore& st, const std::string& n
     return dev;
 }
 
-uint64_t mem_available_bytes() {
-    std::ifstream f("/proc/meminfo");
-    std::string line;
-    while (std::getline(f, line)) {
-        if (line.rfind("MemAvailable:", 0) == 0) return std::strtoull(line.c_str() + 13, nullptr, 10) * 1024ULL;
-    }
-    return 0;
-}
-
 } // namespace
 
 Gemma4Engine::Gemma4Engine(L0Runtime& l0, const std::string& kernel_dir,
@@ -460,22 +427,7 @@ void Gemma4Engine::load_config_and_weights(const std::string& model_dir) {
         const std::string what = gemma4_model_label(cfg_) + " (weights + KV + scratch)";
         l0_.check_vram_budget(est_weights + est_kv + (384ULL << 20), what.c_str());
     }
-    const auto& sha_map = qc.at("sign_sha256_by_k").obj;
-    for (const auto& kv : sha_map) {
-        size_t parsed = 0;
-        int K = std::stoi(kv.first, &parsed);
-        if (parsed != kv.first.size() || K <= 0 || K % 64 != 0) {
-            throw std::runtime_error("Invalid sign_sha256_by_k key: " + kv.first);
-        }
-        if (kv.second.type != JsonVal::String) {
-            throw std::runtime_error("Non-string Hadamard SHA-256 for K=" + kv.first);
-        }
-        auto signs = make_hadamard_signs(K, cfg_.had_seed, kv.second.as_str(), true);
-        void* d_s = l0_.alloc_device(signs.size(), 64);
-        l0_.h2d(d_s, signs.data(), signs.size());
-        l0_.sync();
-        signs_by_k_[K] = d_s;
-    }
+    upload_hadamard_signs(l0_, qc, cfg_.had_seed, signs_by_k_);
 
     SafetensorsStore local_st;
     SafetensorsStore* stp = &local_st;
