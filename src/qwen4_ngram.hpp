@@ -42,6 +42,7 @@
 #include <iostream>
 #include <condition_variable>
 #include <functional>
+#include <limits>
 #include <mutex>
 #include <cstddef>
 #include <utility>
@@ -465,6 +466,30 @@ public:
             float centroids[16];
             std::memcpy(centroids, hdr.reserved, sizeof(centroids));
             for (int i = 0; i < 16; ++i) lm4_lut_bf16[i] = f32_to_bf16_rn(centroids[i]);
+        }
+        // Fail closed on the row count before it is multiplied by anything. num_rows and row_bytes both come
+        // from the file header, so `kDataOffset + num_rows * row_bytes` can wrap to a small value: a 4096-byte
+        // file declaring num_rows = 2^63 passes a wrapped truncation test, mmap() then maps one page while every
+        // gather indexes rows out to 2^63 * row_bytes -> out-of-bounds read. Bound the row count by the bytes the
+        // file actually holds, in division form, so no untrusted product is ever computed.
+        if (num_rows == 0) {
+            close();
+            throw std::runtime_error("Fail-closed: Qwen4NgramTable num_rows == 0 in " + path);
+        }
+        if (row_bytes == 0) {
+            close();
+            throw std::runtime_error("Fail-closed: Qwen4NgramTable row_bytes == 0 in " + path);
+        }
+        const uint64_t data_bytes = (uint64_t)st.st_size - (uint64_t)kDataOffset;
+        if (num_rows > data_bytes / (uint64_t)row_bytes) {
+            close();
+            throw std::runtime_error("Fail-closed: Qwen4NgramTable num_rows=" + std::to_string(num_rows) +
+                                     " x row_bytes=" + std::to_string(row_bytes) + " needs more bytes than " + path +
+                                     " holds (" + std::to_string(data_bytes) + " data bytes)");
+        }
+        if (num_rows > (std::numeric_limits<uint64_t>::max() - (uint64_t)kDataOffset) / (uint64_t)row_bytes) {
+            close();
+            throw std::runtime_error("Fail-closed: Qwen4NgramTable byte size overflows uint64 for " + path);
         }
         uint64_t expected_bytes = kDataOffset + num_rows * (uint64_t)row_bytes;
         if ((uint64_t)st.st_size < expected_bytes) {
