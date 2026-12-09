@@ -1,6 +1,6 @@
 # Gemma-4 Replay-Graph Decode Coverage
 
-Status: assessment for the v0.13.0 roadmap. CPU-only shape hygiene is implemented and tested; GPU parity for this branch is **not measured** because a Gemma-4-26B-A4B checkpoint was not available in the test environment. No speedup is claimed here.
+Status: assessment for the v0.13.0 roadmap. CPU-only shape hygiene is implemented and tested. GPU parity is measured on the dense Gemma-4 12B checkpoint (section "Measured on Gemma-4 12B"); it is **not measured** on Gemma-4-26B-A4B because that checkpoint was not available in the test environment. The 12B replay-graph gain is +2 % decode (below).
 
 ## What is already covered
 
@@ -49,7 +49,30 @@ The graph-key rules are:
 
 `XE_SERVE_HOST_PROFILE=1` is the production-like host-phase check. It leaves replay enabled. A nonzero `record` count in a steady decode window means a new shape was recorded; repeated nonzero counts for the same shape indicate a key or invalidation bug.
 
-## GPU parity procedure (not run here)
+## Measured on Gemma-4 12B
+
+Setup: `xe-serve` v0.12.0 sources plus this branch (`488bea66`), official v0.12.0 kernel pack, `Gemma-4-12B-it-XeBit4`, 1x Arc Pro B70 (`bmg_g31`, 230 W cap), `--max-seq 32768`, BF16 KV, greedy, 128 new tokens, real repository text as prompt, one process per run, graph and `--no-graph` runs alternated A B A B, n = 5 (n = 2 at 28K). Numbers are median (min-max). The card was not cooled between runs (58-69 C); interleaving spreads the drift over both arms.
+
+| Prompt | Replay graph decode | `--no-graph` decode | Replay graph prefill | `ndiff` graph vs `--no-graph` |
+|---|---:|---:|---:|---:|
+| 9 tokens | 53.54 (53.15-53.70) tok/s | 52.38 (52.18-52.46) tok/s | n/a (9 tokens) | 0 (10/10 runs) |
+| 2,009 tokens | 51.78 (51.64-51.92) tok/s | 50.64 (50.57-50.67) tok/s | 1,939 (1,899-1,951) tok/s | 0 (10/10 runs) |
+| 8,127 tokens | 49.22 (48.68-49.31) tok/s | 48.14 (48.09-48.18) tok/s | 1,427 (1,425-1,429) tok/s | 0 (10/10 runs) |
+| 27,935 tokens (n = 2) | 44.47 tok/s | 43.41 tok/s | 812 tok/s | 0 (4/4 runs) |
+
+Replay is worth +2.2 % decode at every depth and does not change prefill (the prefill path is immediate-mode in both arms). It does not change a single token.
+
+DFlash (`--dflash` with the 12B drafter, greedy, 2,009-token real-text prompt): serial 51.85, `K=4` 51.69, `K=7` 40.59 tok/s; `ndiff = 0` against serial in 15/15 runs. Acceptance on this documentation text is low (`K=4`: 24 %, 1.95 tok/step), so DFlash does not pay here. On the 9-token code prompt `K=4` reaches 55.42 tok/s (+3.6 %, 22.9 % accepted). The published `53.9 -> 77.3 tok/s` was measured on a different prompt, and no number in this section reproduces or contradicts it.
+
+Host-profile windows (`XE_SERVE_HOST_PROFILE=1`, 2,009-token prompt, replay on): the serial decode window shows `record=0/0`, `submit=5.26 ms/127` (0.04 ms per step) and `sync=2451.9 ms/127`, so the steady state records nothing and the host is idle behind the GPU. With `--no-graph` the same window has `other=221 ms` of immediate submission (1.7 ms per step). DFlash `K=4` records 4 verify shapes in the decode window and none after. The first (`prefill`) window starts at process start and so includes model load and the 6 graph pre-recordings (`wall=3438 ms` against 1036 ms of prefill); read the `record` and `sync` counts there, not `wall`.
+
+VRAM: the engine reports `8.21 GiB allocated` at load with `--max-seq 32768` (serial, no drafter). `vram_mm` usage read from the kernel's DRM debugfs every 0.2 s while a run was alive peaked at 8.87 GiB at 27,935 tokens (8.5-8.7 GiB above the idle card). The 0.2 s sampling is coarse for a 2.7 s load-only run (7.5-8.5 GiB above idle across 3 runs).
+
+Published comparison (v0.8.0, native Arc B580, different prompts, different silicon): serial decode 40.8 / 38.7 / 38.0 / 33.3 tok/s and serial prefill 954 / 1,290 / 862 / 423 tok/s at 0K / 2K / 8K / 32K. The B70 numbers above are higher, as expected; they are not a regression test of the published table.
+
+Not tested: Gemma-4-26B-A4B (checkpoint unavailable), `--suffix-draft`, sampled decoding, `--kv-dtype int8-shared`, `XE_G4DF_BATCH_VERIFY=1`, TP.
+
+## GPU parity procedure (not run on 26B)
 
 Use one binary and one checkpoint, device 0, greedy decoding, and identical prompts. Run the serial pair and then the speculative pair:
 
