@@ -8,8 +8,8 @@ set -euo pipefail
 
 # Release version and compatible prebuilt kernel pack (75 files across 25 modules, 0 B spill on bmg_g21 and bmg_g31 + SPIR-V).
 XE_SERVE_VERSION="v0.13.0"
-KERNEL_PACK_VERSION="v0.12.0"
-KERNELS_SHA256="cc6b754fd0593f717d9f6a5c669c072f23c49a419c909cc741d17eabefbc12b4"
+KERNEL_PACK_VERSION="v0.13.0"
+KERNELS_SHA256="bac8ed05589c986cc3af49465ce07518d579d123d595ac60506c1f350af26e2b"
 INSTALL_BIN=0
 
 for arg in "$@"; do
