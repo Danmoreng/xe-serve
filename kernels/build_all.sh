@@ -25,7 +25,7 @@ TARGETS = [
      41, True, None),
     ("qwen3_gdn", "qwen3_gdn.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     15, True, None),
+     19, True, None),
     ("qwen3_dflash2", "qwen3_dflash2.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      11, True, None),
@@ -178,7 +178,7 @@ if "qwen3_verify_shared_kv" in only:
     # Opt-in until qualified for the release pack; build without replacing xe2_ops.
     TARGETS.append(("qwen3_verify_shared_kv", "qwen3_verify_shared_kv.cl",
                     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-                    1, True, None))
+                    2, True, None))
 unknown = only - {t[0] for t in TARGETS}
 if unknown:
     raise SystemExit(f"Unknown ONLY_STEMS: {sorted(unknown)}")

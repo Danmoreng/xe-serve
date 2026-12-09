@@ -179,6 +179,87 @@ kernel void q3_attn_verify_shared_kv(
     q3v_store_query(qa, first, hq, lane, sp, splits, mid, stats, out);
     if (paired) q3v_store_query(qb, second, hq, lane, sp, splits, mid, stats, out);
 }
+// Two query heads and up to two verify rows consume each K/V load.
+#define Q3V_HEAD_PAIR_PREFETCH 2
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(32, 1, 1)))
+kernel void q3_attn_verify_shared_kv_2x2(
+    global const uint4* restrict query,
+    global const uint4* restrict keys,
+    global const uint4* restrict values,
+    global const int* restrict positions,
+    global float* restrict mid,
+    global float* restrict stats,
+    global ushort* restrict out,
+    int rows,
+    int splits,
+    float scale
+) {
+    const int sp = get_group_id(0);
+    const int hkv = get_group_id(1);
+    const int first = 2 * get_group_id(2);
+    const bool paired = first + 1 < rows;
+    const int lane = get_sub_group_local_id();
+    const int hq = hkv * Q3V_GQA + 2 * get_sub_group_id();
+    const Q3VerifySplit a = q3v_split_for_position(positions[first], sp, splits);
+    const Q3VerifySplit b = paired ? q3v_split_for_position(positions[first + 1], sp, splits) : (Q3VerifySplit){0, 0};
+    const bool use_a = a.begin < a.end;
+    const bool use_b = b.begin < b.end;
+    Q3VerifyQuery qa = q3v_query_init(query + (first * Q3V_HEADS_Q + hq) * (Q3V_HEAD_DIM / 8), lane, scale, use_a);
+    const int second = paired ? first + 1 : first;
+    Q3VerifyQuery qb = q3v_query_init(query + (second * Q3V_HEADS_Q + hq) * (Q3V_HEAD_DIM / 8), lane, scale, use_b);
+
+    Q3VerifyQuery qa1 = q3v_query_init(query + (first * Q3V_HEADS_Q + hq + 1) * (Q3V_HEAD_DIM / 8),
+                                       lane, scale, use_a);
+    Q3VerifyQuery qb1 = q3v_query_init(query + (second * Q3V_HEADS_Q + hq + 1) * (Q3V_HEAD_DIM / 8),
+                                       lane, scale, use_b);
+
+    // Typically these spans overlap. A changed split count at a depth boundary can
+    // place them far apart. Traverse that union in order without visiting its gap.
+    Q3VerifySplit low = !use_a || (use_b && b.begin < a.begin) ? b : a;
+    Q3VerifySplit high = !use_a || (use_b && b.begin < a.begin) ? a : b;
+    if (!use_a || !use_b) high = (Q3VerifySplit){0, 0};
+    if (high.begin < high.end && high.begin <= low.end) {
+        low.end = max(low.end, high.end);
+        high = (Q3VerifySplit){0, 0};
+    }
+    const int span_count = high.begin < high.end ? 2 : 1;
+    for (int i = 0; i < span_count; ++i) {
+        const Q3VerifySplit span = i == 0 ? low : high;
+        uint4 key0[Q3V_HEAD_PAIR_PREFETCH], key1[Q3V_HEAD_PAIR_PREFETCH], val0[Q3V_HEAD_PAIR_PREFETCH], val1[Q3V_HEAD_PAIR_PREFETCH];
+        #pragma unroll
+        for (int r = 0; r < Q3V_HEAD_PAIR_PREFETCH; ++r) {
+            if (span.begin + r < span.end) Q3V_LOAD_KV(r, span.begin + r);
+        }
+        for (int t = span.begin; t < span.end; t += Q3V_HEAD_PAIR_PREFETCH) {
+            #pragma unroll
+            for (int r = 0; r < Q3V_HEAD_PAIR_PREFETCH; ++r) {
+                const int token = t + r;
+                if (token < span.end) {
+                    const float8 k0 = q3v_unpack_bf16(key0[r]), k1 = q3v_unpack_bf16(key1[r]);
+                    const float8 v0 = q3v_unpack_bf16(val0[r]), v1 = q3v_unpack_bf16(val1[r]);
+                    if (token >= a.begin && token < a.end) {
+                        q3v_query_step(&qa, k0, k1, v0, v1);
+                        q3v_query_step(&qa1, k0, k1, v0, v1);
+                    }
+                    if (token >= b.begin && token < b.end) {
+                        q3v_query_step(&qb, k0, k1, v0, v1);
+                        q3v_query_step(&qb1, k0, k1, v0, v1);
+                    }
+                }
+                if (token + Q3V_HEAD_PAIR_PREFETCH < span.end) Q3V_LOAD_KV(r, token + Q3V_HEAD_PAIR_PREFETCH);
+            }
+        }
+    }
+
+    q3v_store_query(qa, first, hq, lane, sp, splits, mid, stats, out);
+    q3v_store_query(qa1, first, hq + 1, lane, sp, splits, mid, stats, out);
+    if (paired) {
+        q3v_store_query(qb, second, hq, lane, sp, splits, mid, stats, out);
+        q3v_store_query(qb1, second, hq + 1, lane, sp, splits, mid, stats, out);
+    }
+}
+#undef Q3V_HEAD_PAIR_PREFETCH
 #undef Q3V_LOAD_KV
 #undef Q3V_PREFETCH_DEPTH
 #undef Q3V_GQA
