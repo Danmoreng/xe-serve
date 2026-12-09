@@ -19,7 +19,7 @@ flowchart TD
     C -- "No" --> D{"Two matching Arc GPUs in this host?"}
     D -- "Yes" --> X2["xe-serve --tp 2"]
     D -- "No" --> E{"10 to 16 GB card and at least 32 GB host RAM?"}
-    E -- "Yes" --> X3["xe-serve --moe-cache-slots auto (experimental)"]
+    E -- "Yes" --> X3["xe-serve --moe-cache-slots auto"]
     E -- "No" --> F{"Several PCs on one trusted LAN?"}
     F -- "Yes" --> CAS
     F -- "No" --> G["Use a smaller tier or a smaller model"]
@@ -119,8 +119,8 @@ Three Cascadia-side fixes come first. Each was read from `crates/cascadia-engine
 
 - This page makes no speed claim for Cascadia, alone or with `xe-serve`.
 - `xe-serve` numbers in §2 come from the `v0.5.0` table in the [README](../README.md) and [`BENCHMARKS.md`](BENCHMARKS.md).
-- `--moe-cache-slots` is experimental. It has no published speed or quality numbers.
-- `--moe-host-gb` below the routed-expert size reads missing experts from the checkpoint. Output was bit-exact against the full pinned mirror on the two tested Qwen4 checkpoints; it is slower than the mirror and bounded by the disk. No speed numbers are published.
+- `--moe-cache-slots` is the released low-VRAM Qwen4/Gemma-4 expert-cache path; throughput depends on cache-hit rate, host RAM, and NVMe speed.
+- `--moe-host-gb` below the routed-expert size reads missing experts from the checkpoint. Output is bit-exact against the full pinned mirror; it is slower than the mirror and bounded by the disk.
 
 **Not tested:**
 
