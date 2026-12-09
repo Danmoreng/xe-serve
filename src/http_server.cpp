@@ -163,6 +163,13 @@ bool send_sse_headers(int fd, const std::string& cors_origin) {
 
 using xe2::HttpRequest;
 
+bool is_health_path(const std::string& path) { return path == "/health" || path == "/v1/health"; }
+
+// Routes that answer without credentials even when --api-key is set: CORS preflight and the health probe.
+bool is_public_route(const HttpRequest& req) {
+    return req.method == "OPTIONS" || (req.method == "GET" && is_health_path(req.path));
+}
+
 constexpr size_t kMaxHeaderBytes = 64 * 1024;
 constexpr size_t kMaxBodyBytes = 16 * 1024 * 1024;
 // Total budget for reading one request (headers + body). The per-recv socket timeout alone lets a
@@ -170,7 +177,8 @@ constexpr size_t kMaxBodyBytes = 16 * 1024 * 1024;
 constexpr double kMaxRequestReadSeconds = 300.0;
 
 // Returns 0 on success, or HTTP status code (400/408/413, 503 while the server is stopping) on error.
-int read_http_request(int fd, HttpRequest& req, std::string& read_ahead, size_t max_body_bytes = kMaxBodyBytes) {
+int read_http_request(int fd, HttpRequest& req, std::string& read_ahead, size_t max_body_bytes = kMaxBodyBytes,
+                      const std::string& api_key = "") {
     std::string raw;
     raw.swap(read_ahead);
     raw.reserve(4096);
@@ -233,6 +241,15 @@ int read_http_request(int fd, HttpRequest& req, std::string& read_ahead, size_t 
     }
     if (auto it = req.headers.find("connection"); it != req.headers.end())
         req.keep_alive = req.keep_alive && !xe2::connection_closes(it->second);
+
+    // A caller that cannot authenticate never gets its body buffered: one announced 64 MiB upload that
+    // is never sent used to hold a worker for the whole read budget. The handler sees the same
+    // headers, answers 401 and closes the connection.
+    if (!api_key.empty() && !is_public_route(req) && !xe2::proto::is_authorized_headers(req.headers, api_key)) {
+        read_ahead.clear();
+        req.keep_alive = false;
+        return 0;
+    }
 
     auto te_it = req.headers.find("transfer-encoding");
     bool is_chunked = te_it != req.headers.end();
@@ -1827,7 +1844,7 @@ int run_openai_http_server(
                 return;
             }
 
-            const bool is_health = (req.path == "/health" || req.path == "/v1/health");
+            const bool is_health = is_health_path(req.path);
             if (is_health) guard.touch = false;
             if (req.method == "GET" && is_health) {
                 const double live_vram_gib = cfg.vram_bytes ? (double)cfg.vram_bytes() / 1073741824.0 : cfg.vram_gib;
@@ -2298,7 +2315,9 @@ int run_openai_http_server(
 
     auto handle_client = [&](int cfd) {
         xe2::run_http_connection(cfd, stop_requested,
-            [&](int fd, HttpRequest& req, std::string& ra) { return read_http_request(fd, req, ra, cfg.max_body_bytes); },
+            [&](int fd, HttpRequest& req, std::string& ra) {
+                return read_http_request(fd, req, ra, cfg.max_body_bytes, cfg.api_key);
+            },
             handle_request, [&](int rc) {
             if (rc == 413) send_http_error(cfd, 413, "Payload Too Large", "Request exceeds size limit", cfg.cors_origin);
             else if (rc == 408) send_http_error(cfd, 408, "Request Timeout", "Timed out while reading the request", cfg.cors_origin);

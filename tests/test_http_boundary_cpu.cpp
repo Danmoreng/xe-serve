@@ -321,6 +321,54 @@ void test_backend_failure(int port) {
     check(metric(port, "xe_serve_requests_failed_total") == 5.0, "a successful request does not count as a failure");
 }
 
+// --- an unauthenticated caller cannot make the server read its body -------------------------------------
+
+void test_auth_before_body(int port) {
+    const struct { const char* label; const char* headers; } cases[] = {
+        {"no key", ""},
+        {"wrong key", "Authorization: Bearer nope\r\n"},
+        {"wrong x-api-key", "x-api-key: nope\r\n"},
+    };
+    for (const auto& c : cases) {
+        // 50 MB announced, none sent: the server must answer 401 from the headers alone.
+        Client announced(port);
+        announced.send(std::string("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n") + c.headers +
+                       "Content-Length: 50000000\r\n\r\n{");
+        check(announced.readable(1500), std::string(c.label) + ": 401 arrives without the body");
+        if (announced.readable(0)) {
+            const auto r = announced.response();
+            check(status_of(r) == "HTTP/1.1 401 Unauthorized", std::string(c.label) + ": status", status_of(r));
+            check(has(r, "WWW-Authenticate: Bearer"), std::string(c.label) + ": WWW-Authenticate header", r);
+        }
+        // Expect: 100-continue must not invite the upload either.
+        Client expecting(port);
+        expecting.send(std::string("POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\n") + c.headers +
+                       "Transfer-Encoding: chunked\r\n\r\n");
+        check(expecting.readable(1500), std::string(c.label) + ": chunked 401 arrives without the body");
+        if (expecting.readable(0)) {
+            const auto r = expecting.response();
+            check(status_of(r) == "HTTP/1.1 401 Unauthorized", std::string(c.label) + ": chunked status (not 100 Continue)", status_of(r));
+        }
+    }
+    check(g_backend.calls == 0, "no unauthenticated request reaches the backend");
+
+    // Public routes and authenticated requests are unchanged.
+    Client health(port);
+    health.send(http_test::health);
+    check(status_of(health.response()) == "HTTP/1.1 200 OK", "GET /health stays open");
+    Client preflight(port);
+    preflight.send("OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    check(has(preflight.until_closed(), "204 No Content"), "OPTIONS preflight stays open");
+    for (const char* header : {"Authorization: Bearer sekret\r\n", "x-api-key: sekret\r\n"}) {
+        Client ok(port);
+        const std::string body = R"({"prompt":"a"})";
+        ok.send(std::string("POST /v1/completions HTTP/1.1\r\nHost: localhost\r\n") + header +
+                "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body);
+        const auto r = ok.response();
+        check(status_of(r) == "HTTP/1.1 200 OK", std::string("valid key works: ") + header, r);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -342,6 +390,12 @@ int main() {
         g_backend.reset();
         test_backend_failure(port);
     });
+
+    {
+        HttpServerConfig cfg;
+        cfg.api_key = "sekret";
+        with_server(tok, cfg, [](int port) { test_auth_before_body(port); });
+    }
 
     if (g_failures) {
         std::fprintf(stderr, "test_http_boundary_cpu: %d failure(s)\n", g_failures);
