@@ -8,6 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **Runtime PEFT LoRA on `lm_head` (`--lora`, issue #82):** the loader accepts `base_model.model.lm_head.lora_{A,B}.weight` (also the bare `lm_head.` prefix; list, string and regex `target_modules`) with `A [r, hidden]` and `B [vocab, r]`, rejects mismatched shapes, non-finite values, incomplete pairs and unlisted targets. The delta runs in FP32 logits space after the unchanged W8A16 head: `t = A @ h` (existing `q4_lora_a_proj_bf16_f32`), new 0-spill `q4_lora_lmhead_add_f32` (`logits += scale * B @ t`, `B` stored as `[r, V]`), then a fresh argmax over `ceil(V / 1024)` workgroups. Without an `lm_head` adapter `enqueue_lm_head` launches exactly the kernels it launched before. The shadow draft head and the DFlash-2 head are unchanged (drafts can only lose acceptance; verification stays exact). `qwen4_ops` and `qwen4_ops_decode128` go from 124 to 125 kernels, so the kernel pack must be rebuilt; a stale pack fails closed with a rebuild message. CPU tests cover key/regex acceptance, every rejection path and the FP32 reference math; `tests/test_qwen4_lora_lmhead_gpu.cpp` checks the kernels on device against that reference; `tests/make_synthetic_lm_head_lora.py` writes a shape-correct random adapter.
+
 ## [0.12.0] - 2026-12-09
 
 > **Upgrading from `v0.11.x`?** Start with [`docs/AGENT-UPGRADE-v0.12.0.md`](docs/AGENT-UPGRADE-v0.12.0.md). All **25 AOT kernel modules** (**75 files** across `bmg_g21`, `bmg_g31`, and SPIR-V) compile with **`0 B` register spills**.
