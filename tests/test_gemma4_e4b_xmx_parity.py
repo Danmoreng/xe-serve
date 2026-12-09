@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 xe-serve contributors
+
 """Gemma-4 E4B GPU parity: default XMX prefill/decode vs the scalar pre-PR path.
 
 Requires an E4B XeBit4 checkpoint and an Intel GPU. The control uses
