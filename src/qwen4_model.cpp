@@ -9006,6 +9006,9 @@ void Qwen4TPGroup::forward_batch(const int* tok_ids, const int* positions, int M
         if (overlap_plan) {
             for (int r = 0; r < tp_size_; ++r) ranks_[r]->l0_.sync_bcs();
             overlap_plan->reset_events();
+            // Every queue, copy engine and event is drained: an error from here on (a TP barrier timeout) gets the
+            // per-rank recovery of a non-overlap step, not a teardown of the whole group.
+            overlap_submitting = false;
 #ifdef XE_SERVE_FAULT_INJECT
             tp_fault_inject_overlap(/*after_drain=*/true);
 #endif
