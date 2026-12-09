@@ -84,11 +84,12 @@ public:
     HttpWorkerPool& operator=(const HttpWorkerPool&) = delete;
     ~HttpWorkerPool() { stop(); }
 
-    // Ownership transfers to the pool on success only.
+    // Ownership transfers to the pool on success only. Capacity is workers + max_pending connections in total, so a
+    // descriptor that a free worker has not dequeued yet (thread not scheduled) does not count against the queue.
     bool enqueue(int fd) {
         {
             std::lock_guard lock(mu_);
-            if (stopping_ || pending_.size() >= max_pending_) return false;
+            if (stopping_ || pending_.size() + active_.size() >= threads_.size() + max_pending_) return false;
             pending_.push_back(fd);
         }
         cv_.notify_one();
