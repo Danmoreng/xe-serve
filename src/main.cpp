@@ -5130,7 +5130,7 @@ static void print_usage() {
         "                                       Qwen3.5/3.8 hybrid: bf16|int8)\n"
         "           [--dflash2 <drafter_dir> [--dflash2-lmhead <c_int4.safetensors>] [--draft-k 1..15]] (also capped by the drafter's block_size - 1)\n"
         "           [--dflash [drafter_dir] [--dflash-k 1..15] [--dflash-vocab-map <ids.i32|auto>]] (alias --dflash-model; Qwen4 MoE up to 15, Qwen3.5/3.8 hybrid & dense Gemma-4 1..7)\n"
-        "           [--dspark 1..7] [--suffix-draft 1..15] [--prefill-chunk N (Qwen4 MoE up to 8192; Qwen3.5 hybrid up to 4096, default auto)] [--int8-lm-head] [--bf16-hc] [--bf16-head] [--mtp-k 0..7] [--mtp-model <dir>] [--mtp-weights <file_or_dir>] [--no-mtp] [--vram-cap <GiB>] [--vram-reserve-mb N] [--moe-cache-slots <N|auto|off>] [--moe-cache-policy global|per-layer|rrip] [--moe-host-gb <GiB|auto>] [--prefix-cache-mb N] [--no-prefix-cache] [--no-update-check]\n           [--reasoning-effort off|low|high|xhigh] [--thinking-token-budget <N>] [--no-think]\n"
+        "           [--dspark 1..7] [--suffix-draft 1..15] [--prefill-chunk N (Qwen4 MoE up to 8192; Qwen3.5 hybrid up to 4096, default auto)] [--int8-lm-head] [--bf16-hc] [--bf16-head] [--mtp-k 0..7] [--mtp-model <dir>] [--mtp-weights <file_or_dir>] [--lora <adapter_dir>] [--lora-scale <float>] [--no-mtp] [--vram-cap <GiB>] [--vram-reserve-mb N] [--moe-cache-slots <N|auto|off>] [--moe-cache-policy global|per-layer|rrip] [--moe-host-gb <GiB|auto>] [--prefix-cache-mb N] [--no-prefix-cache] [--no-update-check]\n           [--reasoning-effort off|low|high|xhigh] [--thinking-token-budget <N>] [--no-think]\n"
         "           [--chat <text> [--system <text>] | --prompt <text> | --prompt-ids <csv> | --prompt-file <path>]\n"
         "           [--max-tokens 128] [--greedy | --temp T --top-p P --top-k K --seed S]\n"
         "           [--min-p P] [--presence-penalty P] [--frequency-penalty P] [--repetition-penalty P]\n"
@@ -5386,6 +5386,11 @@ static int run_main(int argc, char** original_argv) {
             std::string mp = next_val(a, i);
             setenv("XE_MTP_WEIGHTS", mp.c_str(), 1);
         }
+        else if (a == "--lora") {
+            std::string lp = next_val(a, i);
+            setenv("XE_LORA", lp.c_str(), 1);
+        }
+        else if (a == "--lora-scale") setenv("XE_LORA_SCALE", next_val(a, i).c_str(), 1);
         else if (a == "--verify-w4a8") verify_w4a8 = true;
         else if (a == "--dpas-m1") dpas_m1 = true;
         else if (a == "--bench-depth") bench_depth = parse_int(a, next_val(a, i));
@@ -5761,6 +5766,17 @@ static int run_main(int argc, char** original_argv) {
     if (model_type != "inkling2_loop" && dspark_k > 0) {
         std::fprintf(stderr, "Error: --dspark is only supported on Inkling-2-Mini (got model_type=%s)\n", model_type.c_str());
         return 1;
+    }
+    const char* lora_cli = std::getenv("XE_LORA");
+    if (lora_cli && lora_cli[0] != '\0') {
+        if (!qwen4_moe_type) {
+            std::fprintf(stderr, "Error: --lora is only supported on Qwen4 MoE model types (got model_type=%s)\n", model_type.c_str());
+            return 1;
+        }
+        if (tp_size > 1 || pp_size > 1) {
+            std::fprintf(stderr, "Error: --lora is currently supported on a single GPU only (got --tp %d, --pp %d)\n", tp_size, pp_size);
+            return 1;
+        }
     }
     const char* mtp_weights_cli = std::getenv("XE_MTP_WEIGHTS");
     if (mtp_weights_cli && mtp_weights_cli[0] != '\0') {

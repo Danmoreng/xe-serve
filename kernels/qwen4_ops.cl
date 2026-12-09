@@ -11427,3 +11427,60 @@ kernel void qwen4_hc_comb_norm_inj_ar_host_bf16(
 }
 
 
+
+// Runtime PEFT LoRA for Qwen4 full-attention q_proj (fused q+gate) / v_proj (--lora).
+// y += scale * B @ (A @ x) in exact FP32, max rank 64, any M >= 1. Tiny register footprint by design:
+// no SLM, no unrolled weight tiles, one output element per lane or one dot product per subgroup.
+
+// A-projection: h_out[m, r] = sum_k bf16_to_f32(x[m, k]) * A[r, k]   (FP32 accumulation)
+// Grid: (R, M, 1), Local: (16, 1, 1) — one subgroup per (r, m) pair, lanes stride H in units of 16.
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void q4_lora_a_proj_bf16_f32(
+    global const ushort* restrict x_bf16,  // [M, H] BF16
+    global const float*  restrict A,       // [R, H] FP32 row-major
+    global float*        restrict h_out,   // [M, R] FP32 row-major
+    const int M,
+    const int H,
+    const int R
+) {
+    const int r = (int)get_group_id(0);
+    const int m = (int)get_group_id(1);
+    const int lane = (int)get_local_id(0);
+    if (r >= R || m >= M) return;
+    global const ushort* xrow = x_bf16 + (long)m * H;
+    global const float*  arow = A + (long)r * H;
+    float acc = 0.0f;
+    for (int k = lane; k < H; k += 16) {
+        acc = fma(bf16_to_f32(xrow[k]), arow[k], acc);
+    }
+    acc = sub_group_reduce_add(acc);
+    if (lane == 0) h_out[(long)m * R + r] = acc;
+}
+
+// B-projection fused add: dst[m, col_offset + n] += scale * sum_r B[n, r] * h_in[m, r]
+// FP32 accumulation, one round-to-nearest-even BF16 store per output element.
+// Grid: (ceil(N_out / 256), M, 1), Local: (256, 1, 1) — one work-item per output column n.
+kernel void q4_lora_b_add_f32_bf16(
+    global ushort*       restrict dst_bf16, // [M, dst_stride] BF16 (row stride = fused qkv+gate N)
+    global const float*  restrict B,        // [N_out, R] FP32 row-major
+    global const float*  restrict h_in,     // [M, R] FP32 row-major
+    const int M,
+    const int dst_stride,
+    const int col_offset,
+    const int N_out,
+    const int R,
+    const float scale
+) {
+    const int n = (int)get_group_id(0) * 256 + (int)get_local_id(0);
+    const int m = (int)get_group_id(1);
+    if (n >= N_out || m >= M) return;
+    global const float* hrow = h_in + (long)m * R;
+    global const float* brow = B + (long)n * R;
+    float acc = 0.0f;
+    for (int r = 0; r < R; ++r) {
+        acc = fma(brow[r], hrow[r], acc);
+    }
+    const long di = (long)m * dst_stride + col_offset + n;
+    const float upd = scale * acc;
+    dst_bf16[di] = f32_to_bf16(bf16_to_f32(dst_bf16[di]) + upd);
+}

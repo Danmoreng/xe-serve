@@ -4,6 +4,7 @@
 #include "hadamard_signs.hpp"
 #include "json_mini.hpp"
 #include "qwen4_i8_tiers.hpp"
+#include "qwen4_lora.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -1352,6 +1353,10 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_mtp_pre_norms_= l0_.get_kernel(mod_q4_, "qwen4_mtp_pre_fc_norms_bf16");
     k_mtp_add_emb_  = l0_.get_kernel(mod_q4_, "qwen4_mtp_add_fc_embed_bf16");
     k_bf16_to_f32_  = l0_.get_kernel(mod_q4_, "qwen4_bf16_to_f32");
+    // try_get_kernel: a stale prebuilt kernel pack without the LoRA kernels must keep serving non-LoRA
+    // models unchanged; --lora itself fails closed in load_config_and_weights when either is missing.
+    k_lora_a_proj_  = l0_.try_get_kernel(mod_q4_, "q4_lora_a_proj_bf16_f32");
+    k_lora_b_add_   = l0_.try_get_kernel(mod_q4_, "q4_lora_b_add_f32_bf16");
 
     // Reused GDN & Attention & LM head kernels
     k_gdn_conv_     = l0_.get_kernel(mod_gdn_, "qwen3_gdn_conv_silu_bf16");
@@ -1957,6 +1962,64 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
         }
     }
 
+    // Runtime PEFT LoRA (--lora / XE_LORA): exact FP32 q_proj/v_proj adapters on full-attention QSA layers.
+    // Fail closed on any malformed adapter; never silently ignored. Single-GPU only for now (CLI gates --tp/--pp).
+    const char* lora_env = std::getenv("XE_LORA");
+    if (lora_env && lora_env[0] != '\0') {
+        if (tp_size_ != 1 || layer_begin_ != 0 || layer_end_ != cfg_.num_layers) {
+            throw std::runtime_error("Fail-closed: --lora is supported on a single GPU only (no --tp/--pp layer sharding)");
+        }
+        float lora_user_scale = 1.0f;
+        if (const char* ls_env = std::getenv("XE_LORA_SCALE"); ls_env && ls_env[0] != '\0') {
+            char* end = nullptr;
+            lora_user_scale = std::strtof(ls_env, &end);
+            if (end == ls_env || *end != '\0' || !std::isfinite(lora_user_scale)) {
+                throw std::runtime_error("Fail-closed: --lora-scale must be a finite float (got '" + std::string(ls_env) + "')");
+            }
+        }
+        Qwen4LoraModelSpec lspec;
+        lspec.hidden_size  = cfg_.hidden_size;
+        lspec.num_layers   = cfg_.num_layers;
+        lspec.num_heads    = cfg_.num_heads;
+        lspec.num_kv_heads = cfg_.num_kv_heads;
+        lspec.head_dim     = cfg_.head_dim;
+        lspec.is_linear    = cfg_.is_linear;
+        if (k_lora_a_proj_ == nullptr || k_lora_b_add_ == nullptr) {
+            throw std::runtime_error("Fail-closed: --lora needs the q4_lora_* kernels in qwen4_ops; rebuild the kernel pack with kernels/build_all.sh");
+        }
+        const Qwen4LoraAdapter adapter = load_qwen4_lora_adapter(lora_env, lspec, lora_user_scale);
+        int n_q = 0, n_v = 0;
+        for (const auto& proj : adapter.projections) {
+            auto& lw = layers_[proj.layer];
+            auto upload_f32 = [&](const std::vector<float>& host) -> void* {
+                void* dev = l0_.alloc_device(host.size() * sizeof(float), 64);
+                l0_.h2d(dev, host.data(), host.size() * sizeof(float));
+                l0_.sync();
+                return dev;
+            };
+            void* dev_a = upload_f32(proj.a);
+            void* dev_b = upload_f32(proj.b);
+            if (proj.v_proj) {
+                if (lw.lora_v_rank != 0) throw std::runtime_error("Fail-closed: duplicate LoRA v_proj on layer " + std::to_string(proj.layer));
+                lw.lora_v_a = dev_a;
+                lw.lora_v_b = dev_b;
+                lw.lora_v_rank = proj.rank;
+                ++n_v;
+            } else {
+                if (lw.lora_q_rank != 0) throw std::runtime_error("Fail-closed: duplicate LoRA q_proj on layer " + std::to_string(proj.layer));
+                lw.lora_q_a = dev_a;
+                lw.lora_q_b = dev_b;
+                lw.lora_q_rank = proj.rank;
+                ++n_q;
+            }
+            lw.lora_scale = adapter.scale;
+        }
+        has_lora_ = true;
+        std::fprintf(stderr, "[lora] loaded %s: r=%d alpha=%.4g scale=%.6g, %d q_proj + %d v_proj projection(s), %zu params (%.1f KiB FP32)\n",
+                     lora_env, adapter.rank, adapter.lora_alpha, (double)adapter.scale, n_q, n_v,
+                     adapter.param_count(), (double)adapter.param_count() * 4.0 / 1024.0);
+    }
+
     // Native MTP layer (Rank 0 only in TP mode -> 0 exchanges during draft!)
     // MTP needs the embedding (first stage) and the pre-mixer residual (last stage): not supported across a pipeline.
     SafetensorsStore mtp_override_st;
@@ -2219,6 +2282,9 @@ void Qwen4Engine::alloc_scratch_and_kv() {
     ph_gdn.add(&d_wy_gend_,  (size_t)gdn_hv_local_ * max_wy_chunks * sizeof(float));
 
     ph_qsa.add(&d_qkv_gate_, (size_t)M * qsa_qkvg_dim * 2);
+    if (has_lora_) {
+        d_lora_h_ = l0_.alloc_device((size_t)M * 64 * sizeof(float), 64);
+    }
     ph_qsa.add(&d_q_,        (size_t)M * qsa_q_dim * 2);
     ph_qsa.add(&d_gate_,     (size_t)M * qsa_q_dim * 2);
     ph_qsa.add(&d_attn_out_, (size_t)M * qsa_q_dim * 2);
@@ -3896,6 +3962,32 @@ void Qwen4Engine::launch_gdn_wy_l2_pipe(const Q4LayerWeights& lw, int M, int Hk,
     }
 }
 
+void Qwen4Engine::launch_lora_qv(const Q4LayerWeights& lw, const void* x, int M) {
+    if (lw.lora_q_rank <= 0 && lw.lora_v_rank <= 0) return;
+    const int H = cfg_.hidden_size;
+    const int Hq = lw.attn_o_proj.K / cfg_.head_dim;
+    const int Hkv = (lw.qkv_gate_proj.N - Hq * 2 * cfg_.head_dim) / (2 * cfg_.head_dim);
+    const int D = cfg_.head_dim;
+    const int stride = lw.qkv_gate_proj.N;
+    const int q_cols = Hq * 2 * D;   // fused q + sigmoid gate columns [0, q_cols)
+    if (d_lora_h_ == nullptr) {
+        throw std::runtime_error("Fail-closed: LoRA hidden scratch is not allocated but a layer carries LoRA weights");
+    }
+    // q_proj LoRA spans the fused q+gate columns; v_proj LoRA spans the trailing v columns
+    // (layout verified against qwen4_qkv_gate_norm_rope_store_*: q+gate, then k, then v).
+    const struct { int rank; const void* a; const void* b; int col_off; int n_out; } jobs[2] = {
+        { lw.lora_q_rank, lw.lora_q_a, lw.lora_q_b, 0,                 q_cols },
+        { lw.lora_v_rank, lw.lora_v_a, lw.lora_v_b, q_cols + Hkv * D,  Hkv * D },
+    };
+    for (const auto& j : jobs) {
+        if (j.rank <= 0) continue;
+        l0_.launch(k_lora_a_proj_, (uint32_t)j.rank, (uint32_t)M, 1, 16, 1, 1,
+                   x, j.a, d_lora_h_, M, H, j.rank);
+        l0_.launch(k_lora_b_add_, (uint32_t)((j.n_out + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
+                   d_qkv_gate_, j.b, d_lora_h_, M, stride, j.col_off, j.n_out, j.rank, lw.lora_scale);
+    }
+}
+
 void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M, int bucket, void* x_prerot,
                              const Q4QsaChunkShape& chunk, bool exact_m1, int row0) {
     auto* positions = static_cast<int*>(d_positions_) + row0;
@@ -3915,6 +4007,7 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
 
     // 1. QKV+Gate projection + (1+w) QK-norm + partial RoPE + KV store
     launch_linear(lw.qkv_gate_proj, x, d_qkv_gate_, M, x_prerot, exact_m1);
+    launch_lora_qv(lw, x, M);
     if (mrope_step_active_) {
         if (kv_is_manifold()) {
             l0_.launch(k_qkv_gate_mrope_mf_, (uint32_t)(Hq + Hkv), (uint32_t)M, 1, 16, 1, 1,
@@ -9647,6 +9740,7 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
 
             // Batched QKV+Gate & Indexer QK projection across ALL M slots!
             launch_linear(lw.qkv_gate_proj, d_mixed_, d_qkv_gate_, M, xr_a);
+            launch_lora_qv(lw, d_mixed_, M);
             launch_bf16_linear(d_mixed_, lw.idx_qk_w, d_idx_qk_, M, cfg_.idx_qk_dim(), H);
 
             // All slots dense or all sparse share one launch per kernel; mixed buckets keep the per-span loop.

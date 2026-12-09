@@ -1,6 +1,8 @@
 #include "safetensors.hpp"
 #include "json_mini.hpp"
+#ifndef XE_SAFETENSORS_CPU_ONLY
 #include "l0_runtime.hpp"
+#endif
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
@@ -24,6 +26,7 @@ size_t dtype_itemsize(const std::string& dt) {
     throw std::runtime_error("Unsupported safetensors dtype: " + dt);
 }
 
+#ifndef XE_SAFETENSORS_CPU_ONLY
 constexpr size_t kIoAlign = 4096;
 
 size_t align_up_io(size_t v) {
@@ -116,8 +119,10 @@ void stream_pread_range_exact(int fd_dir, int fd_buf, uint64_t file_off, size_t 
                                  " of " + std::to_string(min_bytes) + " bytes");
     }
 }
+#endif // XE_SAFETENSORS_CPU_ONLY
 } // namespace
 
+#ifndef XE_SAFETENSORS_CPU_ONLY
 SafetensorsStore::H2DStream::H2DStream(L0Runtime& l0) : l0_(l0) {}
 
 SafetensorsStore::H2DStream::~H2DStream() noexcept {
@@ -221,6 +226,8 @@ void SafetensorsStore::h2d_from_tensor(L0Runtime& l0, const TensorView& tv, void
     H2DStream stream(l0);
     stream.upload(*this, tv, dst_dev);
 }
+
+#endif // XE_SAFETENSORS_CPU_ONLY
 
 void SafetensorsStore::read_tensor(const TensorView& tv, void* dst_host) const {
     if (tv.nbytes == 0) return;

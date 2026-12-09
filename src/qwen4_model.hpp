@@ -242,6 +242,15 @@ struct Q4LayerWeights {
     // QSA sparse attention
     Q4Linear qkv_gate_proj;         // fused [H -> 16*512 + 2*256 + 2*256 = 9216]
     Q4Linear attn_o_proj;           // [4096 -> H]
+    // Runtime PEFT LoRA (--lora): FP32 A/B on device, rank 0 = inactive. Applied to the fused
+    // qkv_gate_proj output right after launch_linear in launch_qsa (q+gate cols [0, Hq*2*D), v tail).
+    void* lora_q_a = nullptr;       // [lora_q_rank, H] FP32
+    void* lora_q_b = nullptr;       // [Hq*2*D, lora_q_rank] FP32
+    void* lora_v_a = nullptr;       // [lora_v_rank, H] FP32
+    void* lora_v_b = nullptr;       // [Hkv*D, lora_v_rank] FP32
+    int   lora_q_rank = 0;
+    int   lora_v_rank = 0;
+    float lora_scale  = 0.0f;       // (lora_alpha / r) * --lora-scale
     void* q_norm = nullptr;         // [256] BF16 (1+w)
     void* k_norm = nullptr;         // [256] BF16 (1+w)
     void* idx_qk_w = nullptr;       // [640, H] BF16
@@ -643,6 +652,8 @@ public:
     ze_kernel_handle_t k_mtp_pre_norms_ = nullptr;
     ze_kernel_handle_t k_mtp_add_emb_ = nullptr;
     ze_kernel_handle_t k_bf16_to_f32_ = nullptr;
+    ze_kernel_handle_t k_lora_a_proj_ = nullptr;  // q4_lora_a_proj_bf16_f32 (runtime PEFT LoRA, --lora)
+    ze_kernel_handle_t k_lora_b_add_  = nullptr;  // q4_lora_b_add_f32_bf16
 
     // Reused kernels from qwen3_gdn.cl, xe2_ops.cl, hf_int4_kernels.cl, xebit3_kernels.cl, qwen4_moe_kernels.cl
     ze_kernel_handle_t k_gdn_conv_ = nullptr;
@@ -906,6 +917,8 @@ public:
 
     // QSA scratch
     void* d_qkv_gate_ = nullptr;    // [M, 9216] BF16
+    void* d_lora_h_ = nullptr;      // [M, 64] FP32 LoRA hidden scratch (allocated only when --lora is active)
+    bool  has_lora_ = false;          // runtime PEFT LoRA active (--lora)
     void* d_q_ = nullptr;           // [M, 4096] BF16
     void* d_gate_ = nullptr;        // [M, 4096] BF16
     void* d_attn_out_ = nullptr;    // [M, 4096] BF16
@@ -1421,6 +1434,9 @@ private:
     void launch_gdn_wy_l2_pipe(const Q4LayerWeights& lw, int M, int Hk, int Hv, int c_qkv, int in_stride, int z_off, int ab_stride, int commit_flag, void* out_buf, int row0 = 0);
     void launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M, int bucket, void* x_prerot = nullptr,
                     const Q4QsaChunkShape& chunk = {}, bool exact_m1 = false, int row0 = 0);
+    // Runtime PEFT LoRA (--lora): y += scale * B @ (A @ x) on the fused qkv_gate output, FP32 exact.
+    // No-op when both ranks are 0; x is the same un-rotated BF16 [M, H] activation passed to launch_linear.
+    void launch_lora_qv(const Q4LayerWeights& lw, const void* x, int M);
     // QSA shape of the staged step; `replayable` is the form recorded into a cached command list.
     Q4QsaChunkShape step_qsa_shape(int M, int bucket, bool replayable) const {
         const int max_g = (max_seq_ + cfg_.indexer_compress_ratio - 1) / cfg_.indexer_compress_ratio;
