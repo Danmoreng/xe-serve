@@ -136,6 +136,7 @@ SUITES = [
     cpp("test_ngram_header_bounds_cpu"),
     cpp("test_safetensors_header_cpu", srcs=["src/safetensors.cpp"], flags=CPU_ONLY),
     cpp("test_vision_config_cpu", srcs=VIS + TOK + ["src/safetensors.cpp", "src/l0_runtime.cpp"], flags=GC + PTHREAD),
+    cpp("test_env_num_cpu"),
     # Python, standard library only.
     py("test_http_auth"),  # builds tests/http_mock_server.cpp itself; startup checks skip without build/xe-serve
     # Python, needs torch (CPU wheel), numpy and safetensors.
