@@ -69,7 +69,7 @@ Quick-start routes, exact launch commands, and honest performance expectations f
 
 **Plain, `--max-seq 32768`** (`K=130`, `6.92 GiB` of experts in VRAM):
 
-| Prompt tokens | Prefill tok/s | Decode tok/s | Decode cache hit |
+| Prompt tokens | Prefill tok/s (`v0.6.0`, B580 `#43`) | Decode tok/s (`v0.6.0`, B580 `#43`) | Decode cache hit |
 |---|---:|---:|---:|
 | `24` | `73` | **`69.8`** | `92.7%` |
 | `2,349` | `1,052` | **`72.2`** | `96.3%` |
@@ -78,7 +78,7 @@ Quick-start routes, exact launch commands, and honest performance expectations f
 
 **DFlash-2 `K=7`, `--max-seq 32768`** (`K=107`, `5.68 GiB` of experts in VRAM; output tokens identical to plain at every length, `ndiff = 0`):
 
-| Prompt tokens | Prefill tok/s | Decode tok/s | vs plain decode | Acceptance | Tokens per step |
+| Prompt tokens | Prefill tok/s (`v0.6.0`, B580 `#43`) | Decode tok/s (`v0.6.0`, B580 `#43`) | vs plain decode | Acceptance | Tokens per step |
 |---|---:|---:|---:|---:|---:|
 | `24` | — | **`97.5`** | `+40%` | `45.5%` | `4.10` |
 | `2,349` | `855` | **`66.9`** | `-7%` | `21.0%` | `2.40` |
@@ -89,7 +89,7 @@ The drafter takes about `1.2 GiB` of VRAM from the expert cache (`K` `130` → `
 
 **`--kv-quant int8`, `--max-seq 131072`** (`K=117`, `6.20 GiB` of experts in VRAM):
 
-| Prompt tokens | Prefill tok/s | Decode tok/s | Decode cache hit |
+| Prompt tokens | Prefill tok/s (`v0.6.0`, B580 `#43`) | Decode tok/s (`v0.6.0`, B580 `#43`) | Decode cache hit |
 |---|---:|---:|---:|
 | `24` | — | **`69.4`** | `92.4%` |
 | `30,874` | `1,591` | **`67.1`** | `94.7%` |
@@ -98,14 +98,14 @@ The drafter takes about `1.2 GiB` of VRAM from the expert cache (`K` `130` → `
 
 **Host layout chosen automatically at `32 GB` RAM:** PLE table streamed from NVMe (`residency=nvme, o_direct=yes`), routed experts fully mirrored in pinned host RAM (`13.55 GiB`, no Tier-3 reads). Model load `3.7 s` with a warm page cache.
 
-> **Do not benchmark MoE offload with `--bench-depth` (found by `@vogeligor-oss`).** It repeats the short prompt, and the model keeps repeating it, so the same experts stay hot. On this B580 that reported `3,115–3,207 tok/s` prefill (`8K–32K`), `79–84 tok/s` decode at `99.9–100%` hit, and `189–273 tok/s` DFlash-2 at `71–87%` acceptance. Real text gave about half the prefill rate (decode hit `92.7–96.3%`, prefill hit `28–52%`). Use real-text prompts via `--prompt-file`.
+> **Do not benchmark MoE offload with `--bench-depth` (found by `@vogeligor-oss`).** It repeats the short prompt, and the model keeps repeating it, so the same experts stay hot. On this B580 (`v0.6.0`, Issue `#43`) that reported `3,115–3,207 tok/s` prefill (`8K–32K`), `79–84 tok/s` decode at `99.9–100%` hit, and `189–273 tok/s` DFlash-2 at `71–87%` acceptance. Real text gave about half the prefill rate (decode hit `92.7–96.3%`, prefill hit `28–52%`). Use real-text prompts via `--prompt-file`.
 >
 > The desktop was rendering on the same card during these runs. That can lower decode speed (see Section 1, item 4); the size of the effect on a B580 was not measured.
 
 #### Native B580 `1207` MTP & `Gemma-4-12B-it-XeBit4 + DFlash` receipts `[measured native B580]` (`@vogeligor-oss`, Issue #49)
 
 **1. `Qwen4-35B-A3B-XeBit4.3` + `1207` MTP (`xe-serve v0.8.1`, `--moe-cache-slots auto --max-seq 32768 --no-vision`, greedy 256 tok, desktop on card, `n=1`):**
-All five variants produced identical tokens at every length (`ndiff = 0`). Decode `tok/s` (acceptance in parentheses):
+All five variants produced identical tokens at every length (`ndiff = 0`). Decode `tok/s` (`v0.8.1`, native B580 `#49`) (acceptance in parentheses):
 
 | Prompt | Plain (`K=130`) | DFlash-2 `K=7` (`K=107`) | Old MTP `K=3` (`K=119`) | **`1207` MTP `K=2`** (`K=119`) | **`1207` MTP `K=3`** (`K=119`) |
 |---|---:|---:|---:|---:|---:|
@@ -121,12 +121,12 @@ All five variants produced identical tokens at every length (`ndiff = 0`). Decod
 
 | Prompt length | Serial prefill | Serial decode | DFlash `K=4` (`ndiff = 0`) | DFlash `K=4` `XE_G4DF_BATCH_VERIFY=1` *(non-bit-exact)* |
 |---|---:|---:|---:|---:|
-| `0K` (`37` tok) | `954 tok/s` | `40.8 tok/s` | **`73.2 tok/s`** (`57.8%`, `3.27 tok/step`) | **`96.1 tok/s`** (`58.9%`) |
-| `2K` (`2,351`) | `1,290 tok/s` | `38.7 tok/s` | **`47.4 tok/s`** (`33.9%`, `2.34 tok/step`) | **`62.7 tok/s`** (`36.3%`) |
-| `8K` (`9,010`) | `862 tok/s` | `38.0 tok/s` | **`40.5 tok/s`** (`29.3%`, `2.16 tok/step`) | **`48.7 tok/s`** (`27.7%`) |
-| `32K` (`30,876`) | `423 tok/s` | `33.3 tok/s` | `28.3 tok/s` (`26.6%`, `2.06 tok/step`) | `33.2 tok/s` (`26.8%`) |
+| `0K` (`37` tok; `v0.8.0` B580 `#49`) | `954 tok/s` | `40.8 tok/s` | **`73.2 tok/s`** (`57.8%`, `3.27 tok/step`) | **`96.1 tok/s`** (`58.9%`) |
+| `2K` (`2,351`; `v0.8.0` B580 `#49`) | `1,290 tok/s` | `38.7 tok/s` | **`47.4 tok/s`** (`33.9%`, `2.34 tok/step`) | **`62.7 tok/s`** (`36.3%`) |
+| `8K` (`9,010`; `v0.8.0` B580 `#49`) | `862 tok/s` | `38.0 tok/s` | **`40.5 tok/s`** (`29.3%`, `2.16 tok/step`) | **`48.7 tok/s`** (`27.7%`) |
+| `32K` (`30,876`; `v0.8.0` B580 `#49`) | `423 tok/s` | `33.3 tok/s` | `28.3 tok/s` (`26.6%`, `2.06 tok/step`) | `33.2 tok/s` (`26.8%`) |
 
-`K=4` beats `K=7` at every length on native B580; at `32K`, serial decode (`33.3 tok/s`) edges out default `m_invariant` DFlash `K=4` (`28.3 tok/s`) because verify step latency grows to `59 ms`.
+`K=4` beats `K=7` at every length on native B580 in the `v0.8.0` `#49` receipt; at `32K`, serial decode (`33.3 tok/s`) edges out default `m_invariant` DFlash `K=4` (`28.3 tok/s`) because verify step latency grows to `59 ms`.
 
 #### Capped-B70 reference (not native B580 speeds)
 
@@ -149,10 +149,10 @@ These ran on a B70 limited to `11.2 GiB` and are faster than the native card. Th
     ```bash
     ./build/xe-serve --model /path/to/Qwen4-35B-A3B-XeBit4.3     --ngram-table /path/to/Qwen4-35B-A3B-PLE/ngram_lm4_row128.bin     --moe-cache-slots auto --moe-host-gb 12 --max-seq 65536 --no-vision --no-mtp --serve
     ```
-    - **Synthetic sweep** (single request, greedy, `64–128` new tokens; `prefill / decode tok/s`): `421` → `320.5 / 33.9` (prefill includes the one-time first-request warmup) · `1,534` → `1,023.3 / 43.6` · `5,970` → `1,797.5 / 39.6` · `23,728` → `1,714.1 / 39.3` · `42,957` → `1,634.3 / 42.5` · `63,851` → `1,603.5 / 41.7`. Setting that first row aside, decode holds at **`39.3–43.6 tok/s`** and prefill at **`1,603–1,797 tok/s`** from `6K` to `64K` prompts (**`41.7 tok/s`** decode at `64K`), matching the `~40–50 tok/s` derived band at its lower edge.
-    - **Real workload** (`82` requests from an accounting/RAG extraction job; avg `19,345`-token prompt, `124`-token output, `84.9%` prefix-cache reuse): **`42.3 tok/s`** decode, **`608 tok/s`** real prefill (**`4,017 tok/s`** effective with the prefix cache), **`7.8 s`** per request on average (`71` of `82` requests hit the cache).
+    - **Synthetic sweep** (`v0.6.0`, native B50 `#40`; single request, greedy, `64–128` new tokens; `prefill / decode tok/s`): `421` → `320.5 / 33.9` (prefill includes the one-time first-request warmup) · `1,534` → `1,023.3 / 43.6` · `5,970` → `1,797.5 / 39.6` · `23,728` → `1,714.1 / 39.3` · `42,957` → `1,634.3 / 42.5` · `63,851` → `1,603.5 / 41.7`. Setting that first row aside, decode holds at **`39.3–43.6 tok/s`** and prefill at **`1,603–1,797 tok/s`** from `6K` to `64K` prompts (**`41.7 tok/s`** decode at `64K`), matching the `~40–50 tok/s` derived band at its lower edge.
+    - **Real workload** (`v0.6.0`, native B50 `#40`; `82` requests from an accounting/RAG extraction job; avg `19,345`-token prompt, `124`-token output, `84.9%` prefix-cache reuse): **`42.3 tok/s`** decode, **`608 tok/s`** real prefill (**`4,017 tok/s`** effective with the prefix cache), **`7.8 s`** per request on average (`71` of `82` requests hit the cache).
     - **Residency lines:** `K=190 of 256 slots/layer × 40 layers` (`10.06 GiB` VRAM), **`12.09 GiB` pinned host**, Tier-3 `O_DIRECT`; `device total 14.06 GiB of 15.13 GiB`; PLE `LM4_GLOBAL_ROW128, 9.54 GiB, residency=nvme, o_direct=yes`. Load `24.96 s`, health in ~`35 s` (warm page cache).
-    - **`--moe-host-gb` is the decisive knob on this card.** `12 GiB` vs `8 GiB`: decode `41.5–42.2` vs `34.2 tok/s`, cold prefill `702–847` vs `128–256 tok/s`, and a prefill-heavy 7-case run took `164.5–195.7 s` vs `361.0 s` (about **`2.2×`**). `8 GiB` pushes experts onto the NVMe tier.
+    - **`--moe-host-gb` is the decisive knob on this card.** `12 GiB` vs `8 GiB` (`v0.6.0`, native B50 `#40`): decode `41.5–42.2` vs `34.2 tok/s`, cold prefill `702–847` vs `128–256 tok/s`, and a prefill-heavy 7-case run took `164.5–195.7 s` vs `361.0 s` (about **`2.2×`**). `8 GiB` pushes experts onto the NVMe tier.
     - **Go further — pin the full mirror:** the routed-expert set of `XeBit4.3` is `~13.6 GiB` (`13.55 GiB` full pinned mirror reported on B65, Issue #36). `--moe-host-gb 12` caps Tier 2 below that, so the coldest experts still come from NVMe. Raise it to `--moe-host-gb 14` (or leave `auto`, which pins the full set whenever `MemAvailable` covers it plus `4 GiB`) to hold every routed expert in pinned host RAM and remove Tier-3 expert reads entirely (startup prints `[moe-cache] tiers: full pinned mirror (...), no tier-3 reads`; the PLE table keeps streaming from NVMe under `residency=nvme`). It fails closed with an actionable message when host RAM cannot hold the mirror.
   - **Native B50 `1207` MTP + Vision receipt `[measured native B50]`** (`@arryndoestech`, post-`v0.9.0` PR `#58` branch, `Qwen4-35B-A3B-XeBit4.3`, `--moe-cache-slots auto --moe-host-gb auto --kv-quant int8 --max-seq 131072 --vision ... --mtp-k 2`): **`77.9 tok/s`** with `1207` MTP `K=2` + Vision vs **`51.4 tok/s`** plain (`+51.6%`, `ndiff = 0`, verified across `3k–88k` char prompts followed by image requests). The `131072` token context was configured but not filled end-to-end in this receipt, and the measurement is not a tagged-release run.
 
