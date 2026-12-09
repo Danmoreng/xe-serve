@@ -34,7 +34,7 @@
 
 Full measured tables, multi-context scaling, and honest hardware claim boundaries live in **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)** and **[`docs/HARDWARE-SETUP-GUIDE.md`](docs/HARDWARE-SETUP-GUIDE.md)**.
 
-| Your Rig | VRAM | Best Default Pick (`v0.10.0`) | Verified Context & Speed *(Measured Version & Receipt)* |
+| Your Rig | VRAM | Best Default Pick (`v0.12.0`) | Verified Context & Speed *(Measured Version & Receipt)* |
 |---|---:|---|---|
 | **1× Arc B570** | `10 GB` | `Gemma-4 12B Dense` (`8.82 GiB` resident) or `Qwen4-XeBit4.3` (`--moe-cache-slots auto`) | `32K` (`64K–128K` Qwen4 w/ `--kv-quant int8\|int4`); B70 `--vram-cap 9.2 GiB` fit (`v0.6.0`, needs native B570 receipt); add `--moe-host-gb 4` on `16 GB RAM` PCs |
 | **1× Arc B580** | `12 GB` | `Qwen4-35B-A3B-XeBit4.3` (`--moe-cache-slots auto --mtp-k 2`) or `Gemma-4 12B Dense` + DFlash `K=4` | **Native (`v0.8.0/v0.8.1`, `#43`/`#49`, `@vogeligor-oss`):** Qwen4 `1207` MTP **`98–123 tok/s`** (`0–32K`, `ndiff=0`, beats DFlash-2) · **`59.2`** @ `119K` (`128K` INT8 KV) · Gemma-4 12B **`40.8 → 73.2 tok/s`** DFlash `K=4` (`96.1` batched) |
@@ -67,7 +67,7 @@ xe-serve --list-devices
 > **Tip (`RLIMIT_MEMLOCK`):** `xe-serve` runs out of the box even under default memlock limits (`mmap-fast` PLE). Raising `ulimit -l unlimited` (or `LimitMEMLOCK=infinity` in systemd) pins the full table in RAM for zero page faults.
 
 ### Docker (GHCR, Prebuilt Intel Level Zero Runtime)
-Pull the official multi-stage container (Ubuntu 26.04 LTS + Intel Level Zero + all 66 Xe2 AOT & SPIR-V kernel binaries across 22 modules — zero Python, zero PyTorch):
+Pull the official multi-stage container (Ubuntu 26.04 LTS + Intel Level Zero + all 75 Xe2 AOT & SPIR-V kernel binaries across 25 modules — zero Python, zero PyTorch):
 
 ```bash
 docker pull ghcr.io/sergiiob/xe-serve:latest

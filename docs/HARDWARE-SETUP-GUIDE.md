@@ -1,4 +1,4 @@
-# Hardware Setup & Expectations Guide (`xe-serve v0.10.0`)
+# Hardware Setup & Expectations Guide (`xe-serve v0.12.0`)
 
 Quick-start routes, exact launch commands, and honest performance expectations for every Intel Arc Battlemage (`bmg_g21` / `bmg_g31`) card tier and host RAM budget.
 
@@ -9,7 +9,7 @@ Quick-start routes, exact launch commands, and honest performance expectations f
 > - **`[measured native B580]`**: Measured by the community on a real `1× Intel Arc B580` (`bmg_g21`, `12 GB`) — `@vogeligor-oss`, Issues `#43` (`v0.6.0`) and `#49` (`v0.8.0` / `v0.8.1`). See Section B.
 > - **`[measured native B60]`**: Measured by the community on a real `1× Intel Arc Pro B60` (`bmg_g21`, `24 GB`) — `@jds1-ai`, Issues `#3` (`v0.4.2`) and `#59` (`v0.8.1` / `v0.9.0`). See Section D.
 > - **`[measured native B65]`**: Measured by the community on a real `1× Intel Arc Pro B65` (`bmg_g31`, `0xe222`) — `@timnevits`, Issues `#36` (`v0.6.0`) and `#55` (`v0.9.0`). See Section D2.
-> - **`[derived bmg_g21]`**: Bandwidth-scaled estimate for native `Arc B570` (`380 GB/s`), `Arc B580` (`456 GB/s`), `Arc Pro B50` (`224 GB/s`), and `Arc Pro B60` (`456 GB/s`). A native receipt replaces the estimate for the model and shape it covers. All **22/22** AOT kernel modules compile with **0 B register spill** for both `bmg_g21` and `bmg_g31`.
+> - **`[derived bmg_g21]`**: Bandwidth-scaled estimate for native `Arc B570` (`380 GB/s`), `Arc B580` (`456 GB/s`), `Arc Pro B50` (`224 GB/s`), and `Arc Pro B60` (`456 GB/s`). A native receipt replaces the estimate for the model and shape it covers. All **25/25** AOT kernel modules compile with **0 B register spill** for both `bmg_g21` and `bmg_g31`.
 
 ---
 
@@ -17,20 +17,20 @@ Quick-start routes, exact launch commands, and honest performance expectations f
 
 1. **Driver & permissions:** Linux `xe` DRM + Intel Level Zero runtime; user in `render` and `video` groups (`/dev/dri/renderD128` readable).
 2. **Kernel pack compatibility:**
-   - **From `v0.9.0` -> `v0.10.0`:** **New kernel pack (ABI-3).** `v0.10.0` expands from `19` modules (`57` files) to **`22` modules (`66` files)** — adding `qwen4_kv_int4`, `qwen4_kv_int4_decode128`, and `qwen4_multislot`, plus the Xe2 prefill/decode overhaul and DFlash-2 XMX block attention (`0 B` spill on `bmg_g21` and `bmg_g31`).
+   - **From `v0.11.x` -> `v0.12.0`:** **New kernel pack.** `v0.12.0` ships **`25` modules (`75` files)** — `.spv`, `_bmg_g21.bin`, and `_bmg_g31.bin` — all with `0 B` register spills on both Battlemage targets.
    - **From `v0.6.0` or earlier:** Kernel packs are **ABI-incompatible** (`install.sh` fails closed rather than mixing them).
    - Refresh via `./install.sh --install-bin` or rebuild locally with `intel-ocloc`:
      ```bash
      bash kernels/build_all.sh
      cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
-     ./build/xe-serve --version   # xe-serve 0.10.0
+     ./build/xe-serve --version   # xe-serve 0.12.0
      ```
 3. **Bit-exact serving note:** Default `--serve` enables the Tier-2 hybrid prefix cache (aligned to natural 64-row GDN boundaries since PR #30, with async GPU D2D+BCS capture in `v0.7.1` and COW block deduplication in `v0.9.0`). Pass `--no-prefix-cache` if you need to disable caching altogether.
 4. **Keep the display off the inference GPU (Issue #29):** A desktop compositor (or browser) rendering on the same Arc card throttles decode. Reported symptom on `1× Arc Pro B70` (`Qwen4-35B-A3B-XeBit4.9`): GPU utilization stuck at `43–55%` and serial decode at about half speed. Fix: move all monitors to the iGPU (or run the card headless). Community result on `v0.7.1`: serial decode **`75.5 tok/s`** with the desktop on the card → **`107.8 tok/s`** after moving the display off it. One CPU core at `100%` during decode is normal (`L0Runtime::sync()` busy-waits on `zeCommandListHostSynchronize` for low-latency completion).
 
 ---
 
-## 2. Card-by-Card Setup Matrix (`v0.10.0`)
+## 2. Card-by-Card Setup Matrix (`v0.12.0`)
 
 ### A. `1× Intel Arc B570` (`10 GB` VRAM, `bmg_g21`)
 - **Best models:** `Qwen4-35B-A3B-XeBit4.3` (lossless MoE quality via 3-tier streaming), `Gemma-4-26B-A4B`, `Qwen3.8-27B-XeBit3`.
@@ -249,7 +249,7 @@ Make the checkpoint with `tools/quantize_gemma4_12b_xebit4.py` (steps in [`AGENT
 
 ---
 
-## 3. Agent Quick-Reference Flags (`v0.10.0`)
+## 3. Agent Quick-Reference Flags (`v0.12.0`)
 
 | Goal | Exact Flags | Notes |
 |---|---|---|
@@ -267,7 +267,7 @@ Make the checkpoint with `tools/quantize_gemma4_12b_xebit4.py` (steps in [`AGENT
 | Run `Qwen3.8-Flash-Next (180B)` multimodal | `--pp auto --devices all --max-seq 131072` | Native `out_hidden_size=2560` vision auto-loads (add `--no-vision` to save `~0.85 GiB` for `256K` BF16 KV) |
 | Hard cap thinking tokens (RFC #24) | `--thinking-token-budget <N>` | Forces `</think>` after `N` reasoning tokens (`0` disables, `-1` unlimited); works in Serial, MTP, DFlash-2, and HTTP APIs |
 | Disable async BCS prefix capture (control) | `XE_NO_ASYNC_PREFIX_CAPTURE=1` | Reverts to synchronous `d2h` snapshot capture for A/B debugging (Issue #34) |
-| Run via official GHCR container | `ghcr.io/sergiiob/xe-serve:v0.10.0` | `--device /dev/dri --group-add $(stat -c %g /dev/dri/renderD128) --ulimit memlock=-1:-1` |
+| Run via official GHCR container | `ghcr.io/sergiiob/xe-serve:v0.12.0` | `--device /dev/dri --group-add $(stat -c %g /dev/dri/renderD128) --ulimit memlock=-1:-1` |
 | Speculative decode boost (Qwen4-35B) | `--dflash <dir> --dflash-k 7` | `XE_DFLASH_DEFER_CTX=1` is default (`-14.6%` `p8` TTFT) |
 | Speculative decode boost (Gemma-4 12B Dense) | `--dflash <dir> --dflash-k 4` | Drafter directory is required; `XE_G4DF_BATCH_VERIFY=1` is faster but not verified bit-exact |
 | Looped-Qwen4 concurrent serving | `--loop [dir] --loop-depth 2\|3 --max-concurrent 4` | Rejects `--tp > 1` fail-closed |

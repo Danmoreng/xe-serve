@@ -11,7 +11,7 @@ Single binary · zero Python runtime · zero PyTorch · Docker optional · OpenA
 
 ## Quick Start (3 Commands)
 
-**Requirements:** Linux with Intel GPU compute runtime (`intel-level-zero-gpu` / `libze-dev`), `cmake >= 3.20`, and `g++` (C++20). `./install.sh` compiles all 19 Xe2 kernel modules locally with `ocloc` + `python3` (0-spill verified) or automatically downloads the SHA-256-verified prebuilt kernel pack (`bmg_g21`, `bmg_g31`, and portable `.spv`) from the GitHub Release.
+**Requirements:** Linux with Intel GPU compute runtime (`intel-level-zero-gpu` / `libze-dev`), `cmake >= 3.20`, and `g++` (C++20). `./install.sh` compiles all 25 Xe2 kernel modules locally with `ocloc` + `python3` (0-spill verified) or automatically downloads the SHA-256-verified prebuilt kernel pack (`bmg_g21`, `bmg_g31`, and portable `.spv`) from the GitHub Release.
 
 ```bash
 # 1. Clone and build (checks dependencies, prepares kernels, builds Release binary, checks GPUs)
@@ -367,7 +367,7 @@ hf download SergiioB/Qwen3.8-27B-DFlash2-XeBit4 --local-dir ./models/qwen38-dfla
 
 ## Rebuilding Kernels (Optional — Only If Editing `kernels/*.cl`)
 
-Kernel binaries (`.bin` and `.spv`) are gitignored and distributed via GitHub Releases (`xe-serve-kernels-v0.4.2.tar.gz`, SHA-256 verified by `./install.sh`) or built locally with Intel `ocloc` + `python3`:
+Kernel binaries (`.bin` and `.spv`) are gitignored and distributed via GitHub Releases (tarball name, version, and SHA-256 pinned by `KERNEL_PACK_VERSION` / `KERNELS_SHA256` in `install.sh`) or built locally with Intel `ocloc` + `python3`:
 
 ```bash
 bash kernels/build_all.sh
