@@ -11,6 +11,7 @@
 #include "qwen4_idx_rows.hpp"
 #include "qwen4_mlp_geometry.hpp"
 #include "qwen4_moe_residency.hpp"
+#include "qwen4_moe_route_order.hpp"
 #include "qwen4_moe_tiers.hpp"
 #include "qwen4_ngram.hpp"
 #include "qwen4_lora.hpp"
@@ -25,6 +26,7 @@
 #include "qwen4_verify_rows.hpp"
 #include "qwen4_qsa_topk.hpp"
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -1086,7 +1088,10 @@ public:
         uint64_t pre_hits = 0, pre_misses = 0, pre_waves = 0, pre_chunks = 0;
         uint64_t bytes_h2d = 0, bytes_h2d_pre = 0; // all copies / the prefill share
         double   stage_ms = 0.0;                 // host time in LRU planning + copy issue (+ prefill copy stalls)
-        double   route_ms = 0.0;                 // host time waiting for the router top-k D2H (includes prerequisite compute)
+        double   route_ms = 0.0;                 // host time blocked on the router top-k D2H (blocking order: includes prerequisite compute)
+        uint64_t route_syncs = 0;                // decode routing steps that blocked the host (one per layer per step)
+        uint64_t route_overlapped = 0;           // of those, steps whose shared expert was queued before the wait (XE_MOE_ROUTE_OVERLAP=1)
+        uint64_t copy_cmds = 0;                  // H2D copy commands issued for expert loads (decode + prefill)
     };
     // MoE cache state (moe_slots_ == 0: every expert resident)
     MoeCacheOptions moe_opt_;
@@ -1102,6 +1107,10 @@ public:
     bool moe_loads_pending_ = false;      // decode: BCS copies queued for this layer whose wait is not yet on the compute list
     std::vector<MoeLoad> moe_deferred_loads_; // decode misses planned but not queued, so the shared expert can be queued first
     int moe_deferred_idx_ = -1;             // class of moe_deferred_loads_; -1 if none
+    bool moe_route_overlap_ = false;        // XE_MOE_ROUTE_OVERLAP (read at init_moe_cache; default off)
+    bool moe_route_ev_ok_ = false;          // the copy-engine event pool has the router-readback event
+    Q4MoeRoutePhase moe_route_phase_;       // armed between moe_cache_route_begin and _finish
+    std::chrono::steady_clock::time_point moe_route_t0_{};
     // Host tiers (--moe-host-gb below the routed size): null = every routed expert is mirrored in pinned host RAM (moe_host_)
     std::unique_ptr<MoeTierStore> moe_tier_;
     std::vector<std::vector<const uint8_t*>> moe_init_src_;   // [model layer][tensor]: expert-major bytes valid during init (mirror or mapped checkpoint)
@@ -1325,8 +1334,17 @@ private:
     // MoE cache (moe_slots_ > 0). Order in launch_moe: router -> moe_cache_route (D2H ids + host sync, LRU plan,
     // slot ids / perm / tiles up) -> shared expert (overlaps the BCS expert copies) -> moe_cache_wait_loads ->
     // routed kernels on slot ids (decode) or moe_cache_prefill (waves of <= K experts).
+    // XE_MOE_ROUTE_OVERLAP=1 (decode, standalone shared expert): router -> moe_cache_route_begin (D2H ids + event) ->
+    // shared expert -> moe_cache_route_finish (wait that event only, plan, copies, slot ids) -> wait_loads -> routed.
+    // Same kernels on the same inputs in both orders (src/qwen4_moe_route_order.hpp).
     void init_moe_cache();
     void moe_cache_route(const Q4LayerWeights& lw, int M, bool defer_loads = false);
+    // Overlapped order (XE_MOE_ROUTE_OVERLAP=1): _begin queues the ids D2H plus a barrier event, the caller queues the
+    // slot-independent shared expert, _finish waits for that event only, plans, issues the copies and uploads slot ids.
+    void moe_cache_route_begin(const Q4LayerWeights& lw, int M);
+    void moe_cache_route_finish(const Q4LayerWeights& lw, int M);
+    void moe_cache_plan_decode(const Q4LayerWeights& lw, int M, bool defer_loads, std::chrono::steady_clock::time_point t0,
+                               std::chrono::steady_clock::time_point t1);
     void moe_cache_flush_deferred_loads();
     void moe_cache_wait_loads();
     void check_not_poisoned() const;

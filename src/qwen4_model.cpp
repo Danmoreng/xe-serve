@@ -4622,17 +4622,38 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
             if (will_group) l0_.launch(m16_sp ? k_moe_group_m16_ : k_moe_group_m8_, 1, 1, 1, (uint32_t)gs, 1, 1, d_topk_ids_, d_moe_grp_, P, cfg_.num_experts, cfg_.top_k);
         }
     }
-    if (mc && M <= step_decode_rows_) {
-        // Decode / verify: read the ids back, map experts to slots, queue the missing experts on the copy engine.
-        // The shared expert below runs while they copy; moe_cache_wait_loads() joins them before the routed kernels.
-        moe_cache_route(lw, M, /*defer_loads=*/true);
-        ids_p = d_slot_ids_;
-        // The fused router wrote the group table over expert ids; rebuild it over slot ids (same first-occurrence order).
-        if (will_group) l0_.launch(m16_sp ? k_moe_group_m16_ : k_moe_group_m8_, 1, 1, 1, (uint32_t)gs, 1, 1, d_slot_ids_, d_moe_grp_, P, lw.exp_gate_up.E, cfg_.top_k);
-    }
-
     const auto& eg = lw.exp_gate_up;
     const auto& ed = lw.exp_down;
+    void* eg_signs = eg.signs ? eg.signs : signs_by_k_.at(eg.K);
+    void* sh_signs = lw.sh_gate_up.signs ? lw.sh_gate_up.signs : signs_by_k_.at(lw.sh_gate_up.K);
+    void* ed_signs = ed.signs ? ed.signs : signs_by_k_.at(ed.K);
+    void* sd_signs = lw.sh_down.signs ? lw.sh_down.signs : signs_by_k_.at(lw.sh_down.K);
+    // Wave 4 D1-a: Fold shared expert into routed MoE decode kernels (-160 launches/step!)
+    static const bool enable_sh_fold = !env_flag_on("XE_NO_MOE_SH_FOLD");
+    const bool sh_fold = !has_sh_lora && enable_sh_fold && M <= moe_dec_max &&
+        eg.bits == 4 && ed.bits == 4 && lw.sh_gate_up.bits == 4 && lw.sh_down.bits == 4 &&
+        lw.sh_gate_up.K == eg.K && lw.sh_gate_up.N == 2 * I &&
+        lw.sh_down.K == ed.K && lw.sh_down.N == ed.N &&
+        sh_signs == eg_signs && sd_signs == ed_signs;
+    // Overlapped router readback (XE_MOE_ROUTE_OVERLAP=1): the standalone shared expert is queued before the host waits for the ids.
+    const bool route_overlap = q4_moe_route_overlapped({moe_route_overlap_ && moe_route_ev_ok_, mc, M, step_decode_rows_, sh_fold,
+                                                        l0_.has_copy_engine()});
+    if (mc && M <= step_decode_rows_) {
+        if (route_overlap) {
+            // Decode / verify: queue the ids readback behind the router; the shared expert below is queued next and the host
+            // waits for the readback after it (moe_cache_route_finish).
+            moe_cache_route_begin(lw, M);
+            ids_p = d_slot_ids_;
+        } else {
+            // Decode / verify: read the ids back, map experts to slots, queue the missing experts on the copy engine.
+            // The shared expert below runs while they copy; moe_cache_wait_loads() joins them before the routed kernels.
+            moe_cache_route(lw, M, /*defer_loads=*/true);
+            ids_p = d_slot_ids_;
+            // The fused router wrote the group table over expert ids; rebuild it over slot ids (same first-occurrence order).
+            if (will_group) l0_.launch(m16_sp ? k_moe_group_m16_ : k_moe_group_m8_, 1, 1, 1, (uint32_t)gs, 1, 1, d_slot_ids_, d_moe_grp_, P, lw.exp_gate_up.E, cfg_.top_k);
+        }
+    }
+
     // W8A16 INT8 routed experts (int8_g128). The decode kernels index top_k expert slots per token.
     const bool eg_i8 = q4_is_i8_tier(eg);
     const bool ed_i8 = q4_is_i8_tier(ed);
@@ -4641,21 +4662,11 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
         throw std::runtime_error("Fail-closed: INT8 tier routed experts need 1 <= top_k <= 16 (got " +
                                  std::to_string(cfg_.top_k) + ")");
     }
-    void* eg_signs = eg.signs ? eg.signs : signs_by_k_.at(eg.K);
-    void* sh_signs = lw.sh_gate_up.signs ? lw.sh_gate_up.signs : signs_by_k_.at(lw.sh_gate_up.K);
 
-    // Wave 4 D1-a: Fold shared expert into routed MoE decode kernels (-160 launches/step!)
-    void* ed_signs = ed.signs ? ed.signs : signs_by_k_.at(ed.K);
-    void* sd_signs = lw.sh_down.signs ? lw.sh_down.signs : signs_by_k_.at(lw.sh_down.K);
-    static const bool enable_sh_fold = !env_flag_on("XE_NO_MOE_SH_FOLD");
     // Live B70 A/B: fused MoE GU+Had128 regressed M=1 (-3.0 tok/s) and M=8 verify (+0.24 ms); opt-in XE_MOE_GU_HAD_FUSE=1.
     static const bool enable_moe_gu_had = env_switch("XE_MOE_GU_HAD_FUSE", false);
     const bool fuse_moe_gu_had = (enable_moe_gu_had && (I & 127) == 0 && d_moe_gu_cnt_ != nullptr);
-    if (!has_sh_lora && enable_sh_fold && M <= moe_dec_max &&
-        eg.bits == 4 && ed.bits == 4 && lw.sh_gate_up.bits == 4 && lw.sh_down.bits == 4 &&
-        lw.sh_gate_up.K == eg.K && lw.sh_gate_up.N == 2 * I &&
-        lw.sh_down.K == ed.K && lw.sh_down.N == ed.N &&
-        sh_signs == eg_signs && sd_signs == ed_signs) {
+    if (sh_fold) {
         if (moe_deferred_idx_ >= 0) {
             // Fused kernels read the slots directly, so deferred copies cannot overlap the shared expert here.
             moe_cache_flush_deferred_loads();
@@ -4801,6 +4812,13 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
         launch_linear(lw.sh_down, d_sh_act_, d_sh_out_, M, nullptr, exact_m1);
     }
     launch_lora_shared_down(lw, d_sh_out_, M);
+
+    if (route_overlap) {
+        // The shared expert is queued and running: wait for the router ids only, plan, queue the BCS copies, upload slot ids.
+        moe_cache_route_finish(lw, M);
+        // The fused router wrote the group table over expert ids; rebuild it over slot ids (same first-occurrence order).
+        if (will_group) l0_.launch(m16_sp ? k_moe_group_m16_ : k_moe_group_m8_, 1, 1, 1, (uint32_t)gs, 1, 1, d_slot_ids_, d_moe_grp_, P, lw.exp_gate_up.E, cfg_.top_k);
+    }
 
     // Miss copies go out after the shared expert is queued, hiding their submit/DMA burst under that compute.
     moe_cache_flush_deferred_loads();
@@ -5115,6 +5133,17 @@ std::string Qwen4Engine::moe_cache_summary() const {
         pre_total > 0 ? 100.0 * (double)s.pre_hits / pre_total : 0.0, (unsigned long long)s.pre_hits, (unsigned long long)pre_total,
         s.bytes_h2d / gib, (s.bytes_h2d - s.bytes_h2d_pre) / gib, s.bytes_h2d_pre / gib, s.stage_ms, s.route_ms);
     std::string out = buf;
+    {
+        char rb[384];
+        const double dec_bytes = (double)(s.bytes_h2d - s.bytes_h2d_pre);
+        const double toks = (double)std::max<uint64_t>(s.dec_tokens, 1);
+        std::snprintf(rb, sizeof(rb),
+            "\n[moe-route] order=%s route-syncs=%llu (overlapped %llu) route-wait %.1f ms (%.1f us/sync) | decode H2D %.2f MiB/token | %llu copy cmds",
+            moe_route_overlap_ ? "overlap" : "blocking", (unsigned long long)s.route_syncs, (unsigned long long)s.route_overlapped,
+            s.route_ms, s.route_syncs > 0 ? 1000.0 * s.route_ms / (double)s.route_syncs : 0.0,
+            dec_bytes / toks / 1048576.0, (unsigned long long)s.copy_cmds);
+        out += rb;
+    }
     if (moe_tier_) {
         const auto& d = moe_tier_->stats_decode();
         const auto& p = moe_tier_->stats_prefill();
@@ -5368,9 +5397,12 @@ void Qwen4Engine::init_moe_cache() {
     moe_debug_ = std::getenv("XE_MOE_DEBUG") != nullptr && std::string(std::getenv("XE_MOE_DEBUG")) == "1";
     moe_build_classes(groups, S_cls, global, rrip);
     use_graph_replay_ = false; // slot ids depend on this step's router output: every step runs on the immediate list
-    if (!l0_.init_copy_engine(2 * MoeResidency::kMaxWaves)) {
+    // 2 * kMaxWaves events for prefill waves (load + done), plus one for the decode router readback (moe_ev_route).
+    moe_route_ev_ok_ = l0_.init_copy_engine(2 * MoeResidency::kMaxWaves + 1);
+    if (!moe_route_ev_ok_) {
         std::fprintf(stderr, "[moe-cache] no copy-only engine on this device: expert uploads run on the compute list (no overlap)\n");
     }
+    moe_route_overlap_ = q4_moe_route_parse_switch("XE_MOE_ROUTE_OVERLAP", std::getenv("XE_MOE_ROUTE_OVERLAP"), false);
 
     // 5. Pinned staging + slot-id buffer. Decode uses P <= 64 pairs; prefill plans a whole chunk.
     const int P_max = max_batch_ * cfg_.top_k;
@@ -5608,6 +5640,8 @@ void Qwen4Engine::moe_cache_begin_forward(const Q4LayerWeights& lw, int M) {
 // copy_event(kMaxWaves + w) is signalled on the compute list once wave w's kernels finished. Decode uses ev_load(0).
 static ze_event_handle_t moe_ev_load(const L0Runtime& l0, int w) { return l0.copy_event((uint32_t)w); }
 static ze_event_handle_t moe_ev_done(const L0Runtime& l0, int w) { return l0.copy_event((uint32_t)(MoeResidency::kMaxWaves + w)); }
+// Signalled on the compute list once the router ids D2H (and everything before it) finished. Decode overlap order only.
+static ze_event_handle_t moe_ev_route(const L0Runtime& l0) { return l0.copy_event((uint32_t)(2 * MoeResidency::kMaxWaves)); }
 
 struct TierDrainGuard {
     MoeTierStore& st;
@@ -5630,6 +5664,7 @@ void Qwen4Engine::moe_cache_issue_one_load(MoeClass& mc, const MoeLoad& ld, size
         if (via_bcs) l0_.h2d_bcs(dst, src, ct.per_expert, sig);
         else l0_.h2d(dst, src, ct.per_expert);
         moe_stats_.bytes_h2d += ct.per_expert;
+        ++moe_stats_.copy_cmds;
         if (prefill) moe_stats_.bytes_h2d_pre += ct.per_expert;
     }
 }
@@ -5788,6 +5823,7 @@ void Qwen4Engine::moe_cache_stage_prefill_wave(MoeClass& mc, int layer, const st
 }
 
 void Qwen4Engine::moe_cache_rollback_on_error() noexcept {
+    moe_route_phase_.reset();
     if (moe_tier_) moe_tier_->drain_io_noexcept();
     l0_.active_cl_ = l0_.cmdlist_;
     bool drain_failed = false;
@@ -5907,11 +5943,44 @@ void Qwen4Engine::moe_cache_route(const Q4LayerWeights& lw, int M, bool defer_lo
     using clk = std::chrono::steady_clock;
     const auto t0 = clk::now();
     const int P = M * cfg_.top_k;
-    auto& mc = moe_classes_[lw.moe_cache_idx];
     moe_cache_begin_forward(lw, M);
     l0_.d2h(h_topk_ids_, d_topk_ids_, (size_t)P * sizeof(int));
     l0_.sync(); // drains the step so far: the ids are only valid after the router ran
-    const auto t1 = clk::now();
+    moe_cache_plan_decode(lw, M, defer_loads, t0, clk::now());
+}
+
+// Overlapped order, part 1: queue the ids D2H and a host-visible event behind it. The in-order compute list signals the
+// event once the router, the D2H and every earlier command (previous layer's routed kernels) have finished.
+void Qwen4Engine::moe_cache_route_begin(const Q4LayerWeights& lw, int M) {
+    if (!moe_route_ev_ok_) throw std::logic_error("moe_cache_route_begin: no copy-engine event pool");
+    const int P = M * cfg_.top_k;
+    moe_route_phase_.begin();
+    moe_cache_begin_forward(lw, M);
+    l0_.d2h(h_topk_ids_, d_topk_ids_, (size_t)P * sizeof(int));
+    l0_.event_host_reset(moe_ev_route(l0_));   // the previous layer's wait on this event retired before our router ran
+    l0_.ccs_barrier_signal(moe_ev_route(l0_));
+}
+
+// Overlapped order, part 2 (after the shared expert is queued): wait for the readback event only, then plan.
+// The GPU keeps running the shared expert while the host plans and issues the BCS copies. Loads are issued here,
+// not deferred: the shared expert is already queued.
+void Qwen4Engine::moe_cache_route_finish(const Q4LayerWeights& lw, int M) {
+    using clk = std::chrono::steady_clock;
+    const auto t0 = clk::now();
+    moe_route_phase_.finish();
+    l0_.event_host_sync(moe_ev_route(l0_));
+    ++moe_stats_.route_overlapped;
+    moe_cache_plan_decode(lw, M, /*defer_loads=*/false, t0, clk::now());
+}
+
+// Host planning shared by both orders. Precondition: h_topk_ids_ holds this step's router ids and every earlier
+// command (including the previous layer's routed kernels) has finished, so a victim slot is free to overwrite.
+void Qwen4Engine::moe_cache_plan_decode(const Q4LayerWeights& lw, int M, bool defer_loads, std::chrono::steady_clock::time_point t0,
+                                        std::chrono::steady_clock::time_point t1) {
+    using clk = std::chrono::steady_clock;
+    const int P = M * cfg_.top_k;
+    auto& mc = moe_classes_[lw.moe_cache_idx];
+    ++moe_stats_.route_syncs;
 
     MoeDecodePlan plan;
     try {
