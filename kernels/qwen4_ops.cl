@@ -11484,3 +11484,45 @@ kernel void q4_lora_b_add_f32_bf16(
     const float upd = scale * acc;
     dst_bf16[di] = f32_to_bf16(bf16_to_f32(dst_bf16[di]) + upd);
 }
+
+// Runtime PEFT LoRA on lm_head (--lora with an lm_head pair): logits[m, n] += scale * sum_r BT[r, n] * t[m, r]
+// in exact FP32 with FP32 logits (no BF16 store). t = A @ h comes from q4_lora_a_proj_bf16_f32. BT is the
+// PEFT B [V, R] transposed to [R, V] at load, so the 256 lanes of a work-group read 256 consecutive floats per
+// rank index. Each work-item handles one vocab column for up to 8 rows, so B is read once per 8 rows.
+// Grid: (ceil(V / 256), ceil(M / 8), 1), Local: (256, 1, 1). Only launched when an lm_head adapter is loaded.
+kernel void q4_lora_lmhead_add_f32(
+    global float*       restrict logits,  // [M, V] FP32, updated in place
+    global const float* restrict BT,      // [R, V] FP32 row-major
+    global const float* restrict t_in,    // [M, R] FP32 row-major
+    const int M,
+    const int V,
+    const int R,
+    const float scale
+) {
+    const int n = (int)get_group_id(0) * 256 + (int)get_local_id(0);
+    const int m0 = (int)get_group_id(1) * 8;
+    if (n >= V || m0 >= M) return;
+    const int rm = min(8, M - m0);
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f, acc4 = 0.0f, acc5 = 0.0f, acc6 = 0.0f, acc7 = 0.0f;
+    global const float* trow = t_in + (long)m0 * R;
+    for (int r = 0; r < R; ++r) {
+        const float b = BT[(long)r * V + n];
+        acc0 = fma(b, trow[r], acc0);
+        if (rm > 1) acc1 = fma(b, trow[(long)1 * R + r], acc1);
+        if (rm > 2) acc2 = fma(b, trow[(long)2 * R + r], acc2);
+        if (rm > 3) acc3 = fma(b, trow[(long)3 * R + r], acc3);
+        if (rm > 4) acc4 = fma(b, trow[(long)4 * R + r], acc4);
+        if (rm > 5) acc5 = fma(b, trow[(long)5 * R + r], acc5);
+        if (rm > 6) acc6 = fma(b, trow[(long)6 * R + r], acc6);
+        if (rm > 7) acc7 = fma(b, trow[(long)7 * R + r], acc7);
+    }
+    global float* lrow = logits + (long)m0 * V + n;
+    lrow[0] = lrow[0] + scale * acc0;
+    if (rm > 1) lrow[(long)1 * V] = lrow[(long)1 * V] + scale * acc1;
+    if (rm > 2) lrow[(long)2 * V] = lrow[(long)2 * V] + scale * acc2;
+    if (rm > 3) lrow[(long)3 * V] = lrow[(long)3 * V] + scale * acc3;
+    if (rm > 4) lrow[(long)4 * V] = lrow[(long)4 * V] + scale * acc4;
+    if (rm > 5) lrow[(long)5 * V] = lrow[(long)5 * V] + scale * acc5;
+    if (rm > 6) lrow[(long)6 * V] = lrow[(long)6 * V] + scale * acc6;
+    if (rm > 7) lrow[(long)7 * V] = lrow[(long)7 * V] + scale * acc7;
+}

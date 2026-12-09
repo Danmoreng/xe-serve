@@ -1357,6 +1357,7 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     // models unchanged; --lora itself fails closed in load_config_and_weights when either is missing.
     k_lora_a_proj_  = l0_.try_get_kernel(mod_q4_, "q4_lora_a_proj_bf16_f32");
     k_lora_b_add_   = l0_.try_get_kernel(mod_q4_, "q4_lora_b_add_f32_bf16");
+    k_lora_lmh_add_ = l0_.try_get_kernel(mod_q4_, "q4_lora_lmhead_add_f32");
 
     // Reused GDN & Attention & LM head kernels
     k_gdn_conv_     = l0_.get_kernel(mod_gdn_, "qwen3_gdn_conv_silu_bf16");
@@ -1989,6 +1990,7 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
         lspec.gdn_v_head_dim  = cfg_.gdn_v_head_dim;
         lspec.shared_expert_intermediate_size = cfg_.shared_expert_intermediate_size;
         lspec.is_linear    = cfg_.is_linear;
+        lspec.vocab_size   = cfg_.vocab_size;
         if (k_lora_a_proj_ == nullptr || k_lora_b_add_ == nullptr) {
             throw std::runtime_error("Fail-closed: --lora needs the q4_lora_* kernels in qwen4_ops; rebuild the kernel pack with kernels/build_all.sh");
         }
@@ -2019,9 +2021,30 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
             else if (qwen4_lora_module_is_gdn(proj.module)) ++n_gdn;
             else ++n_shared;
         }
+        if (adapter.has_lm_head) {
+            if (k_lora_lmh_add_ == nullptr) {
+                throw std::runtime_error("Fail-closed: --lora with an lm_head adapter needs the q4_lora_lmhead_add_f32 kernel in qwen4_ops; rebuild the kernel pack with kernels/build_all.sh");
+            }
+            if (vocab_local_ != cfg_.vocab_size || adapter.lm_head.out_dim != vocab_local_ || adapter.lm_head.in_dim != cfg_.hidden_size) {
+                throw std::runtime_error("Fail-closed: lm_head LoRA needs the full-vocabulary head (no vocab-parallel shard)");
+            }
+            // BT [rank, V]: the lanes of a work-group read consecutive vocab rows for one rank index.
+            const std::vector<float> bt = qwen4_lora_transpose_b(adapter.lm_head.b, adapter.lm_head.out_dim, adapter.lm_head.rank);
+            auto upload_f32 = [&](const std::vector<float>& host) -> void* {
+                void* dev = l0_.alloc_device(host.size() * sizeof(float), 64);
+                l0_.h2d(dev, host.data(), host.size() * sizeof(float));
+                l0_.sync();
+                return dev;
+            };
+            lm_lora_a_  = upload_f32(adapter.lm_head.a);
+            lm_lora_bt_ = upload_f32(bt);
+            lm_lora_rank_ = adapter.lm_head.rank;
+            lm_lora_scale_ = adapter.scale;
+        }
         has_lora_ = true;
-        std::fprintf(stderr, "[lora] loaded %s: r=%d alpha=%.4g scale=%.6g, %d QSA + %d GDN + %d shared-expert projection(s), %zu params (%.1f KiB FP32)\n",
+        std::fprintf(stderr, "[lora] loaded %s: r=%d alpha=%.4g scale=%.6g, %d QSA + %d GDN + %d shared-expert projection(s)%s, %zu params (%.1f KiB FP32)\n",
                      lora_env, adapter.rank, adapter.lora_alpha, (double)adapter.scale, n_qsa, n_gdn, n_shared,
+                     adapter.has_lm_head ? " + lm_head" : "",
                      adapter.param_count(), (double)adapter.param_count() * 4.0 / 1024.0);
     }
 
@@ -6834,6 +6857,9 @@ void Qwen4Engine::enqueue_lm_head(void* h_final, int M, bool use_shadow_draft, b
         l0_.launch(k_argmax_s2_, (uint32_t)M, 1, 1, 256, 1, 1,
                    d_wg_max_val_, d_wg_max_idx_, d_out_tok_, num_lm_wg_);
     }
+    if (lm_lora_rank_ > 0 && !(use_shadow_draft && has_shadow_lm_head_ && M == 1)) {
+        launch_lora_lm_head_delta(h_final, M, eff_V);
+    }
     if (compute_topk) {
         // qwen4_topk64_s1 lists 2048-logit chunks; d_topk_part_* hold 128 chunk lists per row.
         const int n_chunks = (eff_V + 2047) / 2048;
@@ -6855,6 +6881,30 @@ void Qwen4Engine::enqueue_lm_head(void* h_final, int M, bool use_shadow_draft, b
         l0_.d2h(h_topk_val_, d_topk_val_, (size_t)M * 64 * sizeof(float));
         l0_.d2h(h_topk_idx_, d_topk_idx_, (size_t)M * 64 * sizeof(int));
     }
+}
+
+// lm_head LoRA (--lora with an lm_head pair). The base head already wrote FP32 logits into d_logits_ and a fused
+// per-workgroup argmax that no longer matches them, so the delta is added to the logits and the argmax is
+// recomputed (argmax_f32_stage1 + argmax_reduce_stage2, M rows). h_final is the same BF16 hidden the base head read.
+void Qwen4Engine::launch_lora_lm_head_delta(const void* h_final, int M, int eff_V) {
+    if (lm_lora_rank_ < 1 || lm_lora_a_ == nullptr || lm_lora_bt_ == nullptr || k_lora_lmh_add_ == nullptr ||
+        d_lora_h_ == nullptr || eff_V != vocab_local_) {
+        throw std::runtime_error("Fail-closed: corrupt runtime lm_head LoRA state");
+    }
+    l0_.launch(k_lora_a_proj_, (uint32_t)lm_lora_rank_, (uint32_t)M, 1, 16, 1, 1,
+               h_final, lm_lora_a_, d_lora_h_, M, cfg_.hidden_size, lm_lora_rank_);
+    l0_.launch(k_lora_lmh_add_, (uint32_t)((eff_V + 255) / 256), (uint32_t)((M + 7) / 8), 1, 256, 1, 1,
+               d_logits_, lm_lora_bt_, d_lora_h_, M, eff_V, lm_lora_rank_, lm_lora_scale_);
+    // argmax_f32_stage1 scans 1024 logits per workgroup, so the grid must cover the whole vocabulary:
+    // num_lm_wg_ (128) would only see the first 131,072 of 248,320 ids.
+    const int argmax_wg = (eff_V + 1023) / 1024;
+    if ((size_t)argmax_wg > (size_t)std::max(num_lm_wg_, (cfg_.vocab_size + 7) / 8)) {
+        throw std::runtime_error("Fail-closed: lm_head LoRA argmax partials exceed the scratch buffer");
+    }
+    l0_.launch(k_argmax_s1_, (uint32_t)argmax_wg, (uint32_t)M, 1, 256, 1, 1,
+               d_logits_, d_wg_max_val_, d_wg_max_idx_, eff_V, argmax_wg);
+    l0_.launch(k_argmax_s2_, (uint32_t)M, 1, 1, 256, 1, 1,
+               d_wg_max_val_, d_wg_max_idx_, d_out_tok_, argmax_wg);
 }
 
 void Qwen4Engine::attach_loop_adapter(const std::string& kernel_dir, const std::string& loop_dir, int loop_depth) {
