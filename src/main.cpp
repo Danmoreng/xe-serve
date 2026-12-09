@@ -71,6 +71,27 @@ static std::vector<int> parse_csv_ints(const std::string& s) {
     return out;
 }
 
+// Comma-separated integers for topology flags (--devices, --pp-split). Every token must be a complete integer:
+// `0x`, `1y` and `1.9` are rejected instead of being read as 0, 1 and 1.
+static std::vector<int> parse_csv_ints_named(const std::string& csv, const char* what) {
+    std::vector<int> out;
+    size_t p = 0;
+    while (p < csv.size()) {
+        const size_t c = csv.find(',', p);
+        const std::string tok = (c == std::string::npos) ? csv.substr(p) : csv.substr(p, c - p);
+        size_t idx = 0;
+        int v = 0;
+        try { v = std::stoi(tok, &idx); } catch (...) { idx = 0; }
+        if (idx == 0 || idx != tok.size()) {
+            throw std::runtime_error(std::string(what) + " expects comma-separated integers (got '" + csv + "')");
+        }
+        out.push_back(v);
+        if (c == std::string::npos) break;
+        p = c + 1;
+    }
+    return out;
+}
+
 static std::string resolve_kernel_dir(const std::string& requested, bool explicit_flag) {
     if (explicit_flag) {
         if (!fs::is_directory(requested)) {
@@ -5299,6 +5320,30 @@ static int run_main(int argc, char** original_argv) {
         size_t idx = 0;
         float v = std::stof(s, &idx);
         if (idx != s.size()) throw std::runtime_error("Invalid float for " + flag + ": " + s);
+        if (!std::isfinite(v)) throw std::runtime_error(flag + " must be a finite number (got " + s + ")");
+        return v;
+    };
+    auto parse_f64 = [](const std::string& flag, const std::string& s) -> double {
+        size_t idx = 0;
+        double v = 0.0;
+        try {
+            v = std::stod(s, &idx);
+        } catch (const std::exception&) {
+            throw std::runtime_error("Invalid number for " + flag + ": " + s);
+        }
+        if (idx != s.size()) throw std::runtime_error("Invalid number for " + flag + ": " + s);
+        if (!std::isfinite(v)) throw std::runtime_error(flag + " must be a finite number (got " + s + ")");
+        return v;
+    };
+    auto parse_i64 = [](const std::string& flag, const std::string& s) -> long long {
+        size_t idx = 0;
+        long long v = 0;
+        try {
+            v = std::stoll(s, &idx);
+        } catch (const std::exception&) {
+            throw std::runtime_error("Invalid integer for " + flag + ": " + s);
+        }
+        if (idx != s.size()) throw std::runtime_error("Invalid integer for " + flag + ": " + s);
         return v;
     };
     auto next_val = [&](const std::string& flag, int& i) -> std::string {
@@ -5340,11 +5385,17 @@ static int run_main(int argc, char** original_argv) {
         else if (a == "--kv-unified") kv_unified_flag = 1;
         else if (a == "--no-kv-unified") kv_unified_flag = 0;
         else if (a == "--kv-pool-mb") {
-            kv_pool_mb = std::max<int64_t>(0, (int64_t)parse_int(a, next_val(a, i)));
+            const int mb = parse_int(a, next_val(a, i));
+            if (mb < 0) throw std::runtime_error("--kv-pool-mb must be >= 0 (0 = auto; got " + std::to_string(mb) + ")");
+            kv_pool_mb = mb;
             if (kv_pool_mb > 0 && kv_unified_flag < 0) kv_unified_flag = 1;
         }
         else if (a == "--decode-steps-per-prefill") decode_steps_per_prefill = parse_int(a, next_val(a, i));
-        else if (a == "--max-body-mb") max_body_mb = std::max(1, parse_int(a, next_val(a, i)));
+        else if (a == "--max-body-mb") {
+            const int mb = parse_int(a, next_val(a, i));
+            if (mb < 1) throw std::runtime_error("--max-body-mb must be >= 1 (got " + std::to_string(mb) + ")");
+            max_body_mb = mb;
+        }
         else if (a == "--sse-keep-alive-interval") {
             const int seconds = parse_int(a, next_val(a, i));
             if (seconds < 0) throw std::runtime_error("--sse-keep-alive-interval must be non-negative");
@@ -5417,9 +5468,15 @@ static int run_main(int argc, char** original_argv) {
         else if (a == "--int8-lm-head") { setenv("XE_INT8_LMH", "1", 1); unsetenv("XE_BF16_LMH"); }
         else if (a == "--no-mtp") setenv("XE_NO_MTP", "1", 1);
         else if (a == "--vram-cap") {
-            std::string cv = next_val(a, i);
-            if (std::stod(cv) <= 0.0) throw std::runtime_error("--vram-cap must be > 0 GiB");
-            setenv("XE_VRAM_CAP_GIB", cv.c_str(), 1);
+            // Strict: NaN used to pass `<= 0.0` and then vanish inside atof(), "8garbage" was accepted by
+            // std::stod without a full-consumption check, and "1e400" threw out_of_range instead of a message.
+            const double cap_gib = parse_f64(a, next_val(a, i));
+            if (cap_gib <= 0.0) throw std::runtime_error("--vram-cap must be > 0 GiB");
+            if (cap_gib > 1048576.0) throw std::runtime_error("--vram-cap must be <= 1048576 GiB");
+            // Hand XE_VRAM_CAP_GIB a normalised form so the L0Runtime re-parse cannot differ from this one.
+            char cap_txt[64];
+            std::snprintf(cap_txt, sizeof(cap_txt), "%.6g", cap_gib);
+            setenv("XE_VRAM_CAP_GIB", cap_txt, 1);
         }
         else if (a == "--vram-reserve-mb") vram_reserve_arg = next_val(a, i);
         else if (a == "--prefix-cache") { prefix_cache_enabled = true; if (prefix_cache_mb == 0) prefix_cache_mb = -1; }
@@ -5429,13 +5486,13 @@ static int run_main(int argc, char** original_argv) {
         else if (a == "--no-prefix-cache") { prefix_cache_enabled = false; prefix_cache_mb = 0; }
         else if (a == "--no-update-check") { check_updates = false; }
         else if (a == "--prefix-cache-mb") {
-            long long mb = std::stoll(next_val(a, i));
+            const long long mb = parse_i64(a, next_val(a, i));
             if (mb < 0 || mb > 262144) throw std::runtime_error("--prefix-cache-mb must be 0..262144");
             prefix_cache_mb = (int64_t)mb;
         }
         else if (a == "--no-think") { enable_thinking = false; default_reasoning_effort = ThinkEffort::Off; }
         else if (a == "--thinking-token-budget" && i + 1 < argc) {
-            thinking_token_budget = std::stoi(argv[++i]);
+            thinking_token_budget = parse_int(a, next_val(a, i));
             if (thinking_token_budget < -1) {
                 std::fprintf(stderr, "Error: --thinking-token-budget must be >= -1 (got %d)\n", thinking_token_budget);
                 return 1;
@@ -5478,6 +5535,10 @@ static int run_main(int argc, char** original_argv) {
     if (repl_mode) serve_mode = true;
 
     if (device_idx < 0) throw std::runtime_error("--device must be >= 0");
+    // Validate the topology CSVs before any model or GPU work so a typo in --devices / --pp-split fails
+    // immediately instead of after the checkpoint has been opened.
+    if (!devices_csv.empty() && devices_csv != "all") (void)parse_csv_ints_named(devices_csv, "--devices");
+    if (!pp_split_arg.empty()) (void)parse_csv_ints_named(pp_split_arg, "--pp-split");
     // API key (--api-key wins over XE_API_KEY). Fail closed: a key that is set but empty or malformed
     // must never start an unauthenticated server (e.g. XE_API_KEY=${UNSET_VAR} in a compose file).
     if (api_key_flag && !serve_mode) {
@@ -6163,18 +6224,7 @@ static int run_main(int argc, char** original_argv) {
         return rc;
     };
 
-    auto split_csv = [](const std::string& csv, const char* what) {
-        std::vector<int> out;
-        size_t p = 0;
-        while (p < csv.size()) {
-            size_t c = csv.find(',', p);
-            const std::string tok_s = (c == std::string::npos) ? csv.substr(p) : csv.substr(p, c - p);
-            try { out.push_back(std::stoi(tok_s)); } catch (...) { throw std::runtime_error(std::string(what) + " expects comma-separated integers (got '" + csv + "')"); }
-            if (c == std::string::npos) break;
-            p = c + 1;
-        }
-        return out;
-    };
+    auto split_csv = [](const std::string& csv, const char* what) { return parse_csv_ints_named(csv, what); };
     auto join_csv = [](const std::vector<int>& v) {
         std::string out;
         for (size_t i = 0; i < v.size(); ++i) out += (i ? "," : "") + std::to_string(v[i]);
@@ -6328,14 +6378,7 @@ static int run_main(int argc, char** original_argv) {
         }
         std::vector<int> dev_list;
         if (!devices_csv.empty()) {
-            size_t p = 0;
-            while (p < devices_csv.size()) {
-                size_t c = devices_csv.find(',', p);
-                std::string tok_s = (c == std::string::npos) ? devices_csv.substr(p) : devices_csv.substr(p, c - p);
-                dev_list.push_back(std::stoi(tok_s));
-                if (c == std::string::npos) break;
-                p = c + 1;
-            }
+            dev_list = parse_csv_ints_named(devices_csv, "--devices");
         } else {
             for (int r = 0; r < tp_size; ++r) dev_list.push_back(r);
         }
