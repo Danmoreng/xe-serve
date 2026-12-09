@@ -6,11 +6,13 @@ same device.
 
 ## Summary
 
-MTP peaks at `K=3` and then falls off sharply. DFlash-2 holds flat from `K=3` through `K=7`. The
-two cross at `K=4`.
+With the built-in MTP head, throughput peaks at `K=3` and then falls off sharply. DFlash-2 holds
+flat from `K=3` through `K=7`, and the two cross at `K=4`. The refreshed `1207` head moves the MTP
+peak to `K=4` and lifts it above everything else measured here.
 
-Best overall is MTP `K=3` at **173.37 tok/s**, which is +32.7% over serial and +22% over the
-`v0.5.0` published serial figure of 141.7 tok/s, on 17% less power.
+Best overall is the `1207` MTP head at `K=4`, **180.49 tok/s**, which is +38.2% over serial and
++27.4% over the `v0.5.0` published serial figure of 141.7 tok/s, on 17% less power. With the
+built-in head the best is `K=3` at 173.37 tok/s.
 
 ## Hardware & flags
 
@@ -26,8 +28,8 @@ Best overall is MTP `K=3` at **173.37 tok/s**, which is +32.7% over serial and +
 | Kernel pack | `v0.11.0-abi4` 0-spill AOT |
 | Engine | `xe-serve` `v0.11.0` (`feat/guidance-injection` build) |
 | Flags | `--no-think --no-update-check --max-tokens 512` |
-| Drafters | MTP from the model weights; DFlash-2 from `RadixArk/Qwen4-35B-A3B-Dflash2@cb9d9b2` via `addon install` |
-| Runs | n=3 for MTP, n=2 for DFlash-2 |
+| Drafters | MTP from the model weights, and the `1207` override from `SergiioB/Qwen4-35B-A3B-PLE/qwen4_mtp_1207_xebit4.safetensors`; DFlash-2 from `RadixArk/Qwen4-35B-A3B-Dflash2@cb9d9b2` via `addon install` |
+| Runs | n=3 for MTP `K=2..4`, n=1 elsewhere in the MTP sweeps, n=2 for DFlash-2 |
 
 ## MTP sweep (`tok/s`, median of n=3)
 
@@ -57,6 +59,28 @@ also flattens at 2.01, so the extra drafts do not convert into accepted output.
 | 5 | 169.41 | 11.24% | 32.7% | 2.21 |
 | 6 | 164.72 | 2.08% | 30.9% | 2.18 |
 | 7 | 169.05 | 1.08% | 33.0% | 2.24 |
+
+## The `1207` MTP head
+
+The refreshed `1207` head shipped as a standalone override in `v0.8.1`. It was downloaded and
+measured with the same prompt, device, and decode length (`SHA-256 99c4643a...`, `440.9 MiB`).
+
+| K | `1207` head | built-in head | delta | n |
+|---|---:|---:|---:|---:|
+| 1 | 158.44 | 166.63 | −4.9% | 1 |
+| 2 | 174.23 | 170.95 | +1.9% | 3 |
+| 3 | 173.98 | 173.37 | +0.4% | 3 |
+| **4** | **180.49** | 153.00 | **+18.0%** | 3 |
+| 5 | 161.44 | 139.70 | +15.6% | 1 |
+| 6 | 143.00 | 130.46 | +9.6% | 1 |
+| 7 | 132.24 | 122.89 | +7.6% | 1 |
+
+The override moves the peak from `K=3` to `K=4` and lifts it above every other configuration
+measured here. At `K=4` it accepts 300 tokens at 35.8%, against 257 at 38.3% for the built-in head
+at `K=3`, so it converts more drafts into output rather than merely drafting faster.
+
+The built-in head collapses past `K=3`; the `1207` head declines more gradually. At `K=4` the
+built-in head is 18.0% behind.
 
 ## Head to head
 
@@ -106,10 +130,7 @@ produce different text. That is expected under stochastic sampling and is not a 
   on possibly different hardware conditions. It is reported for context, not as a controlled delta.
 - **Concurrent batching.** All runs are single-stream. The published `C=32` figure of 688.3 tok/s
   is a different shape and was not measured here.
-- **The `1207` MTP head.** The MTP runs used the head inside the `XeBit4.9` weights. The refreshed
-  `1207` head shipped as a standalone override in `v0.8.1` and was not on the test machine. A single
-  `K=3` run with the override loaded produced a median of 173.56 tok/s against 173.37 for the
-  built-in head, so the two are within noise of each other on this shape. Other `K` values with the
-  override were not measured.
+- **The `1207` head at `K=5..7`.** Single runs only. The peak is established at `K=4` with n=3, but
+  the decline past it is measured once per value.
 - **The card model.** The device reports as `bmg_g31` with 30.30 GiB visible, consistent with a
   32 GB B70. The specific board was not recorded.
