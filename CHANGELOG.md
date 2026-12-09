@@ -27,6 +27,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 - **QSA top-512 on sign-bit scores:** words with the sign bit set (NaN payloads, negative values or poisoned scratch) now rank as `+0.0`; `v0.12.0` output was undefined on such rows. Indexer scores are ReLU sums, so real rows are unaffected.
+- **Batched native MTP diverged from serial greedy:** `--max-concurrent 3 --mtp-k 3` verified 3 x 4 = 12 rows per round on the same non-exact `M > 8` kernels, so each of 3 concurrent greedy requests produced a different, repeatable output (`ndiff = 6/6` on `1x B70`, `XeBit4.9`, `--kv-quant int8`, 400 tokens, first divergent token 13..62; `--mtp-k 2` = 9 rows also `6/6`, `--mtp-k 1` = 6 rows `0/6`). The multi-slot `exact_m1` fix above covers 9..16 rows. `C = 5..8` at `K = 3` sized 20..32 verify rows, where no exact kernel exists: the MTP round now uses the same `q4_spec_draft_cap` (`C = 5`: `K <= 2`, `C = 8`: `K <= 1`), admits at most 8 MTP slots, sizes the decode batch to 16 rows, and `forward_slots_batch(verify = true)` fails closed above 16 rows. After the fix `C = 3, K = 3` is `ndiff = 0/12` against serial.
+- **`--suffix-draft` was silently ignored with `--max-concurrent > 1` on Qwen4:** the multi-slot scheduler drafts with DFlash-2 only, so `--dflash --suffix-draft N --max-concurrent 2..4` ran without suffix drafting. It now exits with an error; suffix drafting stays available at `--max-concurrent 1`.
 
 ## [0.12.0] - 2026-12-09
 

@@ -5836,6 +5836,11 @@ static int run_main(int argc, char** original_argv) {
             std::fprintf(stderr, "Error: --suffix-draft on Qwen4 MoE must be in 0..15 (got %d)\n", suffix_k);
             return 1;
         }
+        // The multi-slot scheduler drafts with DFlash-2 only; it has no suffix drafter.
+        if (max_concurrent > 1) {
+            std::fprintf(stderr, "Error: --suffix-draft on Qwen4 MoE needs --max-concurrent 1 (the multi-slot scheduler has no suffix drafter)\n");
+            return 1;
+        }
     }
     const int suffix_cap = (qwen3_hybrid_type || qwen4_moe_type) ? xe2::kQ3MaxVerifyRows - 1 : 7;
     if (model_type != "inkling2_loop" && suffix_k > suffix_cap) {
