@@ -12,6 +12,7 @@
 #include "http_test_client.hpp"
 
 #include <signal.h>
+#include <stdlib.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -20,6 +21,8 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iterator>
+#include <mutex>
 #include <string>
 #include <thread>
 
@@ -249,6 +252,75 @@ void test_json_documents(int port) {
     }
 }
 
+// --- a backend failure is reported, logged and counted -----------------------------------------------
+
+double metric(int port, const std::string& name) {
+    Client c(port);
+    c.send("GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    const auto body = body_of(c.response());
+    const size_t at = body.find("\n" + name + " ");
+    check(at != std::string::npos, "metric " + name + " is exported");
+    return at == std::string::npos ? -1.0 : std::stod(body.substr(at + name.size() + 2));
+}
+
+std::string stream_to_end(int port, std::string_view path, std::string_view json) {
+    Client c(port);
+    c.send(post(json, path));
+    return c.until_closed();
+}
+
+void test_backend_failure(int port) {
+    check(metric(port, "xe_serve_requests_failed_total") == 0.0, "no failures counted at start");
+    g_backend.fail = true;
+
+    // Capture stderr: the server must log the failure, a stream hides it behind HTTP 200.
+    char log_path[] = "/tmp/xe-http-boundary-log-XXXXXX";
+    const int log_fd = ::mkstemp(log_path);
+    assert(log_fd >= 0);
+    std::fflush(stderr);
+    const int saved_stderr = ::dup(2);
+    ::dup2(log_fd, 2);
+
+    const auto plain = request(port, "/v1/completions", R"({"prompt":"a"})");
+    check(status_of(plain) == "HTTP/1.1 500 Internal Server Error", "non-stream failure is HTTP 500", status_of(plain));
+
+    const auto chat_stream = stream_to_end(port, "/v1/chat/completions",
+        R"({"messages":[{"role":"user","content":"a"}],"stream":true})");
+    check(has(chat_stream, "\"type\":\"server_error\""), "chat stream carries the error event", chat_stream);
+    check(!has(chat_stream, "[DONE]"), "no [DONE] after an error in a chat stream", chat_stream);
+
+    const auto text_stream = stream_to_end(port, "/v1/completions", R"({"prompt":"a","stream":true})");
+    check(has(text_stream, "Fail-closed: stub engine failure"), "completions stream carries the message", text_stream);
+    check(!has(text_stream, "[DONE]"), "no [DONE] after an error in a completions stream", text_stream);
+
+    const auto messages_stream = stream_to_end(port, "/v1/messages",
+        R"({"max_tokens":3,"stream":true,"messages":[{"role":"user","content":"a"}]})");
+    check(has(messages_stream, "event: error"), "Messages stream carries an error event", messages_stream);
+
+    const auto responses_stream = stream_to_end(port, "/v1/responses", R"({"input":"a","stream":true})");
+    check(has(responses_stream, "response.failed"), "Responses stream carries response.failed", responses_stream);
+
+    std::fflush(stderr);
+    ::dup2(saved_stderr, 2);
+    ::close(saved_stderr);
+    std::string log;
+    {
+        std::ifstream in(log_path);
+        log.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    ::close(log_fd);
+    ::unlink(log_path);
+    check(has(log, "[http] POST /v1/completions failed: Fail-closed: stub engine failure"),
+          "the server logs the failure with method and path", log);
+    check(has(log, "[http] POST /v1/messages failed:") && has(log, "[http] POST /v1/responses failed:"),
+          "Messages and Responses failures are logged too", log);
+
+    check(metric(port, "xe_serve_requests_failed_total") == 5.0, "five failed requests counted");
+    g_backend.fail = false;
+    check(status_of(request(port, "/v1/completions", R"({"prompt":"a"})")) == "HTTP/1.1 200 OK", "server still serves");
+    check(metric(port, "xe_serve_requests_failed_total") == 5.0, "a successful request does not count as a failure");
+}
+
 } // namespace
 
 int main() {
@@ -267,6 +339,8 @@ int main() {
         test_stop_strings(port);
         g_backend.reset();
         test_json_documents(port);
+        g_backend.reset();
+        test_backend_failure(port);
     });
 
     if (g_failures) {

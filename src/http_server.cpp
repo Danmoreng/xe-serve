@@ -1800,10 +1800,19 @@ int run_openai_http_server(
         } guard{conn_mu, active_conns, last_activity};
 
         bool sse_started = false;
+        // Every backend failure goes through here first: the client may only see it as an event inside
+        // a 200 stream, so the server has to log and count it itself.
+        const auto note_failure = [&](const std::string& message) {
+            metrics->record_failure();
+            std::fprintf(stderr, "[http] %s %s failed: %s\n", req.method.c_str(), req.path.c_str(), message.c_str());
+        };
         const auto send_server_error = [&](const std::string& message) {
+            note_failure(message);
             if (sse_started) {
+                // No "[DONE]": it is the success terminator, and a client that sees it after an error
+                // chunk can treat a failed request as complete.
                 send_str(cfd, "data: {\"error\":{\"message\":" + json_escape(message) +
-                              ",\"type\":\"server_error\"}}\n\ndata: [DONE]\n\n");
+                              ",\"type\":\"server_error\"}}\n\n");
             } else {
                 send_http_error(cfd, 500, "Internal Server Error", message, cfg.cors_origin, "server_error");
             }
@@ -2162,6 +2171,7 @@ int run_openai_http_server(
                 GenResult gen = run_generation(cfg, tok, generate_fn, prep, cfd, sink, *metrics);
                 heartbeat.stop();
                 if (gen.failed) {
+                    note_failure(gen.error);
                     if (stream) send_str(cfd, xe2::anthropic::MessageAssembler::error_event("api_error", gen.error));
                     else send_anthropic_error(cfd, 500, gen.error, cfg.cors_origin);
                     return;
@@ -2253,6 +2263,7 @@ int run_openai_http_server(
                 GenResult gen = run_generation(cfg, tok, generate_fn, prep, cfd, sink, *metrics);
                 heartbeat.stop();
                 if (gen.failed) {
+                    note_failure(gen.error);
                     if (stream) send_str(cfd, asm_resp.failed(gen.error));
                     else send_openai_error(cfd, 500, gen.error, "server_error", "", cfg.cors_origin);
                     return;
