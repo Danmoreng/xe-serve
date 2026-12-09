@@ -391,6 +391,65 @@ void test_sampling_ranges(int port) {
     check(g_backend.last.sampling.temperature == 2.0f, "temperature 2 reaches the backend unchanged");
 }
 
+// --- everything that can fail fast fails before the 200 header of a stream ---------------------------------
+
+void test_stream_prevalidation(int port) {
+    const std::string user = R"("messages":[{"role":"user","content":"a"}])";
+    const struct { const char* what; const char* path; std::string body; } cases[] = {
+        {"unsatisfiable response_format", "/v1/chat/completions",
+         "{" + user + R"(,"stream":true,"response_format":{"type":"json_schema","json_schema":{"name":"x","schema":{"type":"bogus"}}}})"},
+        {"response_format with stop strings", "/v1/chat/completions",
+         "{" + user + R"(,"stream":true,"stop":"x","response_format":{"type":"json_object"}})"},
+        {"tool schema that is not an object", "/v1/chat/completions",
+         "{" + user + R"(,"stream":true,"tools":[{"type":"function","function":{"name":"f","parameters":"nope"}}]})"},
+        {"tool_choice naming an unknown tool", "/v1/chat/completions",
+         "{" + user + R"(,"stream":true,"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}],)"
+         R"("tool_choice":{"type":"function","function":{"name":"g"}}})"},
+        {"max_tokens below 1", "/v1/completions", R"({"prompt":"a","stream":true,"max_tokens":0})"},
+        {"max_tokens of the wrong type", "/v1/completions", R"({"prompt":"a","stream":true,"max_tokens":"9"})"},
+        {"prompt longer than the context", "/v1/completions", "{\"prompt\":\"" + std::string(64, 'a') + "\",\"stream\":true}"},
+        {"chat prompt longer than the context", "/v1/chat/completions",
+         "{\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"" + std::string(64, 'a') + "\"}]}"},
+        {"Messages prompt longer than the context", "/v1/messages",
+         "{\"max_tokens\":3,\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"" + std::string(64, 'a') + "\"}]}"},
+        {"Messages without max_tokens", "/v1/messages", "{\"stream\":true," + user + "}"},
+        {"Responses prompt longer than the context", "/v1/responses",
+         "{\"stream\":true,\"input\":\"" + std::string(64, 'a') + "\"}"},
+        {"Responses with previous_response_id", "/v1/responses", R"({"stream":true,"input":"a","previous_response_id":"resp_1"})"},
+    };
+    for (const auto& c : cases) {
+        const auto r = request(port, c.path, c.body);
+        const std::string label = std::string(c.what) + " (stream:true)";
+        check(status_of(r) == "HTTP/1.1 400 Bad Request", label + " is HTTP 400, not a 200 stream", status_of(r) + " " + body_of(r));
+        check(header_of(r, "Content-Type").rfind("application/json", 0) == 0, label + " answers JSON, not an event stream", r);
+    }
+    check(g_backend.calls == 0, "none of them reached the backend");
+
+    // max_tokens above what is left of the context is a documented clamp (finish_reason "length"), not an error.
+    g_backend.tokens = 1000;
+    const auto clamped = request(port, "/v1/completions", "{\"prompt\":\"" + std::string(10, 'a') + "\",\"max_tokens\":100000}");
+    check(status_of(clamped) == "HTTP/1.1 200 OK", "max_tokens beyond the context is served", clamped);
+    check(g_backend.last.max_tokens == 32 - 10, "max_tokens is clamped to the room left in the context",
+          std::to_string(g_backend.last.max_tokens));
+    check(has(clamped, "\"finish_reason\":\"length\""), "and the answer says it stopped on length", clamped);
+    g_backend.reset();
+
+    // A failure that only the engine can report happens after the headers: it is one OpenAI-style error
+    // event (what the official SDKs raise as an API error), then the stream closes without [DONE].
+    g_backend.fail = true;
+    const auto failed = stream_to_end(port, "/v1/chat/completions", "{" + user + R"(,"stream":true})");
+    check(status_of(failed) == "HTTP/1.1 200 OK" && has(failed, "text/event-stream"), "an engine failure arrives inside the stream", failed);
+    const size_t at = failed.find("data: {\"error\":");
+    check(at != std::string::npos, "the failure is a data event with an error object", failed);
+    if (at != std::string::npos) {
+        const auto event = failed.substr(at + 6, failed.find("\n\n", at) - at - 6);
+        const auto doc = JsonParser::parse_document(event);
+        check(doc.type == JsonVal::Object && doc.has("error") && doc.at("error").has("message") && doc.at("error").has("type"),
+              "the error object has message and type", event);
+    }
+    g_backend.fail = false;
+}
+
 // --- idle and slow sockets cannot starve the worker pool -------------------------------------------------
 
 double seconds_since(std::chrono::steady_clock::time_point t0) {
@@ -624,6 +683,12 @@ int main() {
         HttpServerConfig cfg;
         cfg.api_key = "sekret";
         with_server(tok, cfg, [](int port) { test_auth_before_body(port); });
+    }
+
+    {
+        HttpServerConfig cfg;
+        cfg.max_seq = 32;
+        with_server(tok, cfg, [](int port) { test_stream_prevalidation(port); });
     }
 
     {
