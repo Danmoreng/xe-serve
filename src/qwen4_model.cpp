@@ -9683,6 +9683,9 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
 
     const int commit = verify ? 0 : 1;
     const int save = verify ? 1 : 0;
+    // Same rule as the single-slot verify body: 9..16 verify rows run the kernels that reduce in M=1 order.
+    // Rows are independent, so slots sharing the batch do not change a row's result.
+    const bool exact_m1 = verify && M > 8 && M <= kMaxSingleVerifyM;
     const auto span_size = [&](int row) {
         int n = 1;
         while (row + n < M && slot_ids[row + n] == slot_ids[row]) ++n;
@@ -9725,8 +9728,8 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
                 has_prev = false;
             }
 
-            launch_ple_linear(d_ple_in_, lw.ple_key_proj, d_ple_key_, M, cfg_.hc_dim(), cfg_.ple_embed_dim);
-            launch_ple_linear(d_ple_in_, lw.ple_val_proj, d_ple_val_, M, H, cfg_.ple_embed_dim);
+            launch_ple_linear(d_ple_in_, lw.ple_key_proj, d_ple_key_, M, cfg_.hc_dim(), cfg_.ple_embed_dim, exact_m1);
+            launch_ple_linear(d_ple_in_, lw.ple_val_proj, d_ple_val_, M, H, cfg_.ple_embed_dim, exact_m1);
             l0_.launch(k_ple_gate_norm_, (uint32_t)(H == 2048 && M >= 128 ? 1 : 4), (uint32_t)M, 1, 256, 1, 1,
                        d_ple_key_, d_ple_val_, d_hc_state_, lw.ple_norm_key, lw.ple_norm_query, lw.ple_norm_conv,
                        d_ple_gv_, d_ple_gvn_, H, cfg_.rms_norm_eps);
@@ -9743,9 +9746,9 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
         }
 
         // Batched Attention HC across ALL M concurrent slots!
-        void* rs_a = attn_hc_rot_signs(lw, M);
+        void* rs_a = attn_hc_rot_signs(lw, M, exact_m1);
         void* xr_a = launch_hc(lw.attn_hc, d_hc_state_, d_blk_out_, d_hc_inj_, has_prev, d_mixed_, d_hc_inj_, M,
-                               pending_ar_ms && has_prev, rs_a ? d_dense_x_rot_ : nullptr, rs_a);
+                               pending_ar_ms && has_prev, rs_a ? d_dense_x_rot_ : nullptr, rs_a, exact_m1);
         pending_ar_ms = false;
         if (!dflash_tap_slot_.empty() && dflash_tap_slot_[l] >= 0) {
             l0_.d2d(static_cast<uint16_t*>(dflash_taps_) + (size_t)dflash_tap_slot_[l] * max_batch_ * H,
@@ -9756,7 +9759,7 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
             int Hk = gdn_hk_local_, Hv = gdn_hv_local_, ab_stride = 2 * Hv;
             int c_qkv = 2 * Hk * cfg_.gdn_k_head_dim + Hv * cfg_.gdn_v_head_dim, in_stride = c_qkv + Hv * cfg_.gdn_v_head_dim, z_off = c_qkv;
             // Batched in_proj across ALL M slots!
-            launch_linear(lw.in_proj_qkvz, d_mixed_, d_qkvz_, M, xr_a);
+            launch_linear(lw.in_proj_qkvz, d_mixed_, d_qkvz_, M, xr_a, exact_m1);
             launch_lora_gdn_in(lw, d_mixed_, M);
             launch_bf16_linear(d_mixed_, lw.in_proj_ab_w, d_ab_, M, ab_stride, H);
             if (ms_rows) {
@@ -9795,7 +9798,7 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
                 }
             }
             // Batched norm_sigmoid_gate + out_proj + TP AllReduce across ALL M slots!
-            launch_gdn_output(lw, M, z_off, in_stride, Hv, true);
+            launch_gdn_output(lw, M, z_off, in_stride, Hv, true, nullptr, exact_m1);
             if (fuse_ar_ms) pending_ar_ms = true; else enqueue_tp_allreduce(d_blk_out_, M);
         } else {
             const int Hq = lw.attn_o_proj.K / cfg_.head_dim;
@@ -9806,7 +9809,7 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
             const int qkvg_stride = lw.qkv_gate_proj.N;
 
             // Batched QKV+Gate & Indexer QK projection across ALL M slots!
-            launch_linear(lw.qkv_gate_proj, d_mixed_, d_qkv_gate_, M, xr_a);
+            launch_linear(lw.qkv_gate_proj, d_mixed_, d_qkv_gate_, M, xr_a, exact_m1);
             launch_lora_qkv(lw, d_mixed_, M);
             launch_bf16_linear(d_mixed_, lw.idx_qk_w, d_idx_qk_, M, cfg_.idx_qk_dim(), H);
 
@@ -10019,16 +10022,16 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
                 }
             }
             // Batched output gate + o_proj + TP AllReduce across ALL M slots!
-            launch_qsa_output(lw, d_blk_out_, M, Hq * D, true);
+            launch_qsa_output(lw, d_blk_out_, M, Hq * D, true, exact_m1);
             if (fuse_ar_ms) pending_ar_ms = true; else enqueue_tp_allreduce(d_blk_out_, M);
         }
 
         // Batched MLP HC + Batched MoE + TP AllReduce across ALL M slots!
-        void* rs_m = mlp_hc_rot_signs(lw, M);
+        void* rs_m = mlp_hc_rot_signs(lw, M, exact_m1);
         void* xr_m = launch_hc(lw.mlp_hc, d_hc_state_, d_blk_out_, d_hc_inj_, true, d_mixed_, d_hc_inj_, M,
-                               pending_ar_ms, rs_m ? d_moe_x_rot_ : nullptr, rs_m);
+                               pending_ar_ms, rs_m ? d_moe_x_rot_ : nullptr, rs_m, exact_m1);
         pending_ar_ms = false;
-        launch_moe(lw, d_mixed_, d_blk_out_, M, xr_m != nullptr);
+        launch_moe(lw, d_mixed_, d_blk_out_, M, xr_m != nullptr, exact_m1);
         if (fuse_ar_ms && !next_will_flush) pending_ar_ms = true; else enqueue_tp_allreduce(d_blk_out_, M);
     };
 
@@ -10104,7 +10107,7 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
             m += n;
         }
     }
-    launch_hc(final_mixer_, d_hc_state_, nullptr, nullptr, false, d_mixed_, nullptr, M);
+    launch_hc(final_mixer_, d_hc_state_, nullptr, nullptr, false, d_mixed_, nullptr, M, false, nullptr, nullptr, exact_m1);
     enqueue_lm_head(d_mixed_, M, /*use_shadow_draft=*/false, compute_topk);
     l0_.d2h(h_out_tok_, d_out_tok_, (size_t)M * sizeof(int));
 }
