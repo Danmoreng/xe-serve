@@ -13,6 +13,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iterator>
 #include <string>
@@ -114,6 +115,121 @@ static void test_synthetic(bool gptq) {
     }
 }
 
+// gptq_sym4_g64: every linear input width must be a multiple of 64, so the tiny geometry is wider than above.
+static std::string tiny_sym4_config(const std::string& quant_override = "") {
+    const std::string q = quant_override.empty() ? R"({"quant_method": "gptq_sym4_g64", "bits": 4, "group_size": 64,
+      "sym": true, "zero_point": 8, "scale_dtype": "bfloat16", "nibble_order": "xe2_dpas_interleaved",
+      "experts_stacked": true, "modules_to_not_convert": ["backbone.embeddings", "lm_head"]})" : quant_override;
+    return R"({"quantization_config": )" + q + R"(,
+      "model_type": "nemotron_h", "hidden_size": 64, "num_hidden_layers": 4, "vocab_size": 96,
+      "layer_norm_epsilon": 1e-5, "layers_block_type": ["mamba", "moe", "attention", "moe"],
+      "mamba_num_heads": 16, "mamba_head_dim": 4, "n_groups": 2, "ssm_state_size": 8, "conv_kernel": 4,
+      "chunk_size": 16, "mamba_hidden_act": "silu", "use_conv_bias": true,
+      "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 16,
+      "n_routed_experts": 4, "num_experts_per_tok": 2, "moe_intermediate_size": 64,
+      "moe_shared_expert_intermediate_size": 128, "n_shared_experts": 1, "routed_scaling_factor": 2.5,
+      "norm_topk_prob": true, "n_group": 1, "topk_group": 1, "mlp_hidden_act": "relu2",
+      "num_nextn_predict_layers": 1, "mtp_layers_block_type": ["attention", "moe"]})";
+}
+
+static void test_synthetic_sym4() {
+    const NemotronHConfig c = parse_nemotron_h_config(JsonParser::parse(tiny_sym4_config()));
+    CHECK(c.quant == NemotronHQuant::GptqSym4G64 && c.quant_group_size == 64, "sym4 parse");
+    const Inventory good = inventory_of(c);
+    // 3 globals + 4 norms + mamba (2 linears x 2 + 6) + attention (4 x 2) + 2 x moe (2 + shared 2 x 2 + stacked 4).
+    const size_t want = 3 + 4 + (4 + 6) + 8 + 2 * (2 + 4 + 4);
+    CHECK(good.size() == want, "tiny sym4 inventory %zu, expected %zu", good.size(), want);
+    CHECK(validate_nemotron_h_tensors(c, good).matched == want, "sym4 round trip");
+
+    // in_proj K = 64, N = z 64 + xBC (64 + 2*2*8) + dt 16 = 176.
+    const std::string ip = "backbone.layers.0.mixer.in_proj";
+    CHECK(good.at(ip + ".q_pack").shape == std::vector<int64_t>({8, 176}) && good.at(ip + ".q_pack").dtype == "I32",
+          "q_pack I32 [K/8, N]");
+    CHECK(good.at(ip + ".q_scale").shape == std::vector<int64_t>({1, 176}) && good.at(ip + ".q_scale").dtype == "BF16",
+          "q_scale BF16 [K/64, N]");
+    const std::string ex = "backbone.layers.3.mixer.experts.";
+    CHECK(good.at(ex + "up_proj.q_pack").shape == std::vector<int64_t>({4, 8, 64}), "stacked up q_pack [E, H/8, I]");
+    CHECK(good.at(ex + "down_proj.q_scale").shape == std::vector<int64_t>({4, 1, 64}), "stacked down q_scale [E, I/64, H]");
+
+    {   // A GPTQ leftover is not part of the format.
+        Inventory inv = good;
+        inv[ip + ".qzeros"] = {"I32", {1, 22}};
+        expect_reject(c, inv, "unexpected tensor 'backbone.layers.0.mixer.in_proj.qzeros'", "sym4 leftover qzeros");
+    }
+    {   // Per-expert (unstacked) tensors are refused; the stacked pair is required.
+        Inventory inv = good;
+        inv.erase(ex + "up_proj.q_pack");
+        inv[ex + "0.up_proj.q_pack"] = {"I32", {8, 64}};
+        expect_reject(c, inv, "missing tensor 'backbone.layers.3.mixer.experts.up_proj.q_pack'", "sym4 unstacked experts");
+    }
+    {
+        Inventory inv = good;
+        inv[ex + "down_proj.q_pack"].shape[0] = 3;
+        expect_reject(c, inv, "experts.down_proj.q_pack' shape [3, 8, 64]", "sym4 expert count");
+    }
+    {
+        Inventory inv = good;
+        inv[ip + ".q_scale"].dtype = "F16";
+        expect_reject(c, inv, "q_scale' dtype F16", "sym4 scale dtype");
+    }
+
+    // The declaration must be complete and exact.
+    auto reject_cfg = [](const std::string& from, const std::string& to, const char* needle) {
+        std::string q = R"({"quant_method": "gptq_sym4_g64", "bits": 4, "group_size": 64, "sym": true, "zero_point": 8,
+          "scale_dtype": "bfloat16", "nibble_order": "xe2_dpas_interleaved", "experts_stacked": true,
+          "modules_to_not_convert": ["backbone.embeddings", "lm_head"]})";
+        const size_t p = q.find(from);
+        if (p == std::string::npos) { std::printf("test bug: '%s'\n", from.c_str()); std::exit(2); }
+        q.replace(p, from.size(), to);
+        std::string e;
+        try { (void)parse_nemotron_h_config(JsonParser::parse(tiny_sym4_config(q))); } catch (const std::exception& x) { e = x.what(); }
+        CHECK(!e.empty() && e.find(needle) != std::string::npos && e.find("fail-closed") != std::string::npos,
+              "sym4 config '%s' -> '%s': expected '%s', got '%s'", from.c_str(), to.c_str(), needle, e.c_str());
+    };
+    reject_cfg("\"group_size\": 64", "\"group_size\": 128", "group_size must be 64");
+    reject_cfg("\"zero_point\": 8", "\"zero_point\": 7", "zero_point must be 8");
+    reject_cfg("\"zero_point\": 8", "\"zero_point\": 0", "'zero_point' out of range");
+    reject_cfg("\"zero_point\": 8,", "", "missing 'zero_point'");
+    reject_cfg("\"scale_dtype\": \"bfloat16\"", "\"scale_dtype\": \"float16\"", "scale_dtype");
+    reject_cfg("\"nibble_order\": \"xe2_dpas_interleaved\"", "\"nibble_order\": \"low_first\"", "nibble_order");
+    reject_cfg("\"experts_stacked\": true", "\"experts_stacked\": false", "experts_stacked");
+    reject_cfg("\"sym\": true", "\"sym\": false", "sym must be true");
+    reject_cfg("\"bits\": 4", "\"bits\": 3", "bits must be 4");
+    reject_cfg("\"sym\": true", "\"sym\": true, \"desc_act\": false", "unknown gptq_sym4_g64 quantization_config field 'desc_act'");
+    reject_cfg("\"backbone.embeddings\", ", "", "modules_to_not_convert");
+}
+
+// Reference dequantization: hand-packed words in the XeBit4 order decode to the codes that were packed.
+static void test_sym4_dequant() {
+    const int64_t K = 128, N = 3;
+    std::vector<uint32_t> qp((K / 8) * N, 0);
+    std::vector<uint16_t> qs((K / 64) * N);
+    auto code = [](int64_t k, int64_t n) { return (int)((k * 7 + n * 5 + k / 9) % 16) - 8; };
+    for (int64_t k = 0; k < K; ++k) {
+        for (int64_t n = 0; n < N; ++n) {
+            const int j = (int)(k % 8);
+            const int shift = j < 4 ? 8 * j : 8 * (j - 4) + 4;  // byte b: low nibble k = b, high nibble k = b + 4
+            qp[(k / 8) * N + n] |= (uint32_t)(code(k, n) + 8) << shift;
+        }
+    }
+    // BF16 scales 2^-7 (0x3C00), -0.75 (0xBF40), 3.0 (0x4040), 2^-7 + 2^-14 (0x3C01).
+    const uint16_t sv[4] = {0x3C00, 0xBF40, 0x4040, 0x3C01};
+    const float sf[4] = {0.0078125f, -0.75f, 3.0f, 0.0078125f + 0.0078125f / 128.0f};
+    for (size_t i = 0; i < qs.size(); ++i) qs[i] = sv[i % 4];
+    int bad = 0;
+    for (int64_t k = 0; k < K; ++k) {
+        for (int64_t n = 0; n < N; ++n) {
+            const float want = sf[((k / 64) * N + n) % 4] * (float)code(k, n);
+            const float got = gptq_sym4_g64_weight(qp.data(), qs.data(), N, k, n);
+            bad += std::memcmp(&want, &got, sizeof want) != 0;
+        }
+    }
+    CHECK(bad == 0, "sym4 dequant: %d of %lld weights differ", bad, (long long)(K * N));
+    // The packed word for k = 0..7, n = 0 decodes positionally: k = 1 at bits 8..11, k = 4 at bits 4..7.
+    CHECK(((qp[0] >> 8) & 0xF) == (uint32_t)(code(1, 0) + 8) && ((qp[0] >> 4) & 0xF) == (uint32_t)(code(4, 0) + 8),
+          "sym4 nibble positions");
+}
+
 // Shape-only dry run on a real checkpoint directory.
 static void dry_run(const std::string& dir) {
     std::ifstream in(dir + "/config.json");
@@ -151,13 +267,17 @@ static void dry_run(const std::string& dir) {
         std::printf("dry run: %zu shards, %zu/%zu tensors match (dtype + shape), %.2f GiB by header, quant=%s g%d, "
                     "MTP declared=%d present=0\n",
                     st.num_files(), r.matched, r.expected, (double)r.bytes / (1ull << 30),
-                    c.quant == NemotronHQuant::None ? "none" : "gptq_w4_sym", c.quant_group_size, (int)r.mtp_declared);
+                    c.quant == NemotronHQuant::None ? "none" : c.quant == NemotronHQuant::GptqW4Sym ? "gptq_w4_sym"
+                                                                                                    : "gptq_sym4_g64",
+                    c.quant_group_size, (int)r.mtp_declared);
     }
 }
 
 int main(int argc, char** argv) {
     test_synthetic(true);
     test_synthetic(false);
+    test_synthetic_sym4();
+    test_sym4_dequant();
 
     // The published 3.5-Lightning geometry with GPTQ g64 expects 24,255 tensors (3 + 52 + 23 x 14 + 6 x 16 + 23 x 1034).
     {
@@ -180,6 +300,30 @@ int main(int argc, char** argv) {
             }
         }
         CHECK(found, "last expert qweight [336, 1856] keyed L51.moe.E127.up.qweight");
+    }
+
+    // The same geometry in gptq_sym4_g64: 3 + 52 + 23 x 10 + 6 x 8 + 23 x 10 = 563 tensors.
+    {
+        const char* cfg = R"({"model_type": "nemotron_h", "hidden_size": 2688, "num_hidden_layers": 52, "vocab_size": 131072,
+          "layer_norm_epsilon": 1e-5, "hybrid_override_pattern": "MEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEMEME",
+          "mamba_num_heads": 64, "mamba_head_dim": 64, "n_groups": 8, "ssm_state_size": 128, "conv_kernel": 4,
+          "chunk_size": 128, "mamba_hidden_act": "silu", "use_conv_bias": true, "num_attention_heads": 32,
+          "num_key_value_heads": 2, "head_dim": 128, "n_routed_experts": 128, "num_experts_per_tok": 6,
+          "moe_intermediate_size": 1856, "moe_shared_expert_intermediate_size": 3712, "n_shared_experts": 1,
+          "routed_scaling_factor": 2.5, "norm_topk_prob": true, "n_group": 1, "topk_group": 1, "mlp_hidden_act": "relu2",
+          "quantization_config": {"quant_method": "gptq_sym4_g64", "bits": 4, "group_size": 64, "sym": true,
+            "zero_point": 8, "scale_dtype": "bfloat16", "nibble_order": "xe2_dpas_interleaved", "experts_stacked": true,
+            "modules_to_not_convert": ["backbone.embeddings", "lm_head"]}})";
+        const NemotronHConfig c = parse_nemotron_h_config(JsonParser::parse(cfg));
+        const auto v = nemotron_h_expected_tensors(c);
+        CHECK(v.size() == 563, "published gptq_sym4_g64 inventory %zu", v.size());
+        bool found = false;
+        for (const auto& s : v) {
+            if (s.name == "backbone.layers.51.mixer.experts.down_proj.q_pack") {
+                found = s.shape == std::vector<int64_t>({128, 232, 2688}) && s.key == "L51.moe.experts.down.q_pack";
+            }
+        }
+        CHECK(found, "stacked down q_pack [128, 232, 2688] keyed L51.moe.experts.down.q_pack");
     }
 
     const char* dir = argc > 1 ? argv[1] : std::getenv("XE_NEMOTRON_H_DIR");

@@ -26,8 +26,10 @@ namespace xe2 {
 enum class NemotronHLayer : uint8_t { Mamba, Moe, Attention };
 
 enum class NemotronHQuant : uint8_t {
-    None,      // unquantized checkpoint (BF16 weights)
-    GptqW4Sym  // GPTQ 4-bit, symmetric, desc_act false, one group size for every quantized linear
+    None,        // unquantized checkpoint (BF16 weights)
+    GptqW4Sym,   // GPTQ 4-bit, symmetric, desc_act false, one group size for every quantized linear (repack source)
+    GptqSym4G64  // xe-serve gptq_sym4_g64: GPTQ codes repacked to the XeBit4 nibble order, BF16 scale per 64,
+                 // zero point 8, routed experts stacked [E, ...] (docs/QUANTIZING-MODELS.md 1.5)
 };
 
 struct NemotronHConfig {
@@ -63,7 +65,7 @@ struct NemotronHConfig {
     std::vector<NemotronHLayer> layers;
 
     NemotronHQuant quant = NemotronHQuant::None;
-    int quant_group_size = 0;  // GPTQ group along K
+    int quant_group_size = 0;  // quantization group along K (64 for GptqSym4G64)
 
     int mamba_inner() const { return mamba_num_heads * mamba_head_dim; }
     int mamba_conv_dim() const { return mamba_inner() + 2 * mamba_n_groups * ssm_state_size; }
@@ -163,8 +165,48 @@ inline const std::set<std::string>& known_keys() {
     return k;
 }
 
+// gptq_sym4_g64 declares every property of the layout; each key is required with exactly one value, so a checkpoint
+// written under a different contract (another group size, nibble order, scale dtype or unstacked experts) is refused
+// by name instead of being decoded wrongly.
+inline void parse_quant_gptq_sym4_g64(const JsonVal& q, NemotronHConfig& c) {
+    static const std::set<std::string> keys = {"quant_method", "bits", "group_size", "sym", "zero_point", "scale_dtype",
+                                                "nibble_order", "experts_stacked", "modules_to_not_convert"};
+    for (const auto& kv : q.obj) {
+        if (!keys.count(kv.first)) fail("unknown gptq_sym4_g64 quantization_config field '" + kv.first + "'");
+    }
+    for (const auto& k : keys) {
+        if (!q.has(k)) fail("gptq_sym4_g64 quantization_config is missing '" + k + "'");
+    }
+    if (req_int(q, "bits") != 4) fail("gptq_sym4_g64 bits must be 4");
+    if (req_int(q, "group_size") != 64) fail("gptq_sym4_g64 group_size must be 64");
+    if (!req_bool(q, "sym")) fail("gptq_sym4_g64 sym must be true");
+    if (req_int(q, "zero_point") != 8) fail("gptq_sym4_g64 zero_point must be 8");
+    if (req_str(q, "scale_dtype") != "bfloat16") fail("gptq_sym4_g64 scale_dtype must be 'bfloat16'");
+    if (req_str(q, "nibble_order") != "xe2_dpas_interleaved") {
+        fail("gptq_sym4_g64 nibble_order must be 'xe2_dpas_interleaved'");
+    }
+    if (!req_bool(q, "experts_stacked")) fail("gptq_sym4_g64 experts_stacked must be true");
+    const JsonVal& m = q.at("modules_to_not_convert");
+    std::set<std::string> got;
+    if (m.type != JsonVal::Array) fail("modules_to_not_convert must be an array");
+    for (const auto& e : m.arr) {
+        if (e.type != JsonVal::String) fail("modules_to_not_convert entries must be strings");
+        got.insert(e.str);
+    }
+    if (got != std::set<std::string>{"backbone.embeddings", "lm_head"} || m.arr.size() != 2) {
+        fail("modules_to_not_convert must be exactly [backbone.embeddings, lm_head]");
+    }
+    c.quant_group_size = 64;
+    c.quant = NemotronHQuant::GptqSym4G64;
+}
+
 inline void parse_quant(const JsonVal& q, NemotronHConfig& c) {
     if (q.type != JsonVal::Object) fail("quantization_config must be an object");
+    if (q.has("quant_method") && q.at("quant_method").type == JsonVal::String &&
+        q.at("quant_method").str == "gptq_sym4_g64") {
+        parse_quant_gptq_sym4_g64(q, c);
+        return;
+    }
     static const std::set<std::string> qkeys = {"quant_method", "bits", "group_size", "sym", "desc_act",
                                                  "damp_percent", "lm_head_quantized", "modules_to_not_convert"};
     for (const auto& kv : q.obj) {
@@ -322,11 +364,13 @@ inline NemotronHConfig parse_nemotron_h_config(const JsonVal& j) {
     // Cross-field geometry.
     if (c.count(NemotronHLayer::Mamba) == 0 || c.count(NemotronHLayer::Moe) == 0) fail("schedule needs mamba and moe layers");
     if (c.hidden_size % 64 != 0) fail("hidden_size must be a multiple of 64");
-    if (c.quant == NemotronHQuant::GptqW4Sym) {
+    if (c.quant != NemotronHQuant::None) {
         const int g = c.quant_group_size;
         for (int k : {c.hidden_size, c.mamba_inner(), c.q_dim(), c.moe_intermediate_size, c.shared_intermediate_size}) {
-            if (k % g != 0 || k % 8 != 0) fail("GPTQ group_size must divide every linear input width");
+            if (k % g != 0 || k % 8 != 0) fail("quantization group_size must divide every linear input width");
         }
+    }
+    if (c.quant == NemotronHQuant::GptqW4Sym) {
         for (int n : {c.mamba_in_proj_n(), c.hidden_size, c.q_dim(), c.kv_dim(), c.moe_intermediate_size,
                       c.shared_intermediate_size}) {
             if (n % 8 != 0) fail("every GPTQ linear output width must be a multiple of 8 (qzeros packing)");

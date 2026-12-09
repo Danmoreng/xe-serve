@@ -174,7 +174,9 @@ int main(int argc, char** argv) {
                 const NemotronHConfig c = parse(txt);
                 std::printf("real config: %d layers (%d mamba, %d moe, %d attention), quant=%s g%d, mtp_layers=%d\n",
                             c.num_layers, c.count(NemotronHLayer::Mamba), c.count(NemotronHLayer::Moe),
-                            c.count(NemotronHLayer::Attention), c.quant == NemotronHQuant::None ? "none" : "gptq_w4_sym",
+                            c.count(NemotronHLayer::Attention), c.quant == NemotronHQuant::None        ? "none"
+                            : c.quant == NemotronHQuant::GptqW4Sym ? "gptq_w4_sym"
+                                                                    : "gptq_sym4_g64",
                             c.quant_group_size, c.num_mtp_layers);
             }
         }

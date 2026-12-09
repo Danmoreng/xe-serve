@@ -9,11 +9,14 @@
 //   https://huggingface.co/nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16/blob/main/modeling_nemotron_h.py
 // GPTQ linear layout (quant_method gptq, sym, desc_act false): qweight I32 [K/8, N], qzeros I32 [K/G, N/8],
 // scales BF16 [K/G, N], g_idx I32 [K], for a linear with K inputs and N outputs and group size G.
+// gptq_sym4_g64 layout (docs/QUANTIZING-MODELS.md 1.5): q_pack I32 [K/8, N] and q_scale BF16 [K/64, N] per linear;
+// the routed experts of a layer are one stacked pair experts.{up,down}_proj.q_pack [E, K/8, N] / .q_scale [E, K/64, N].
 // MTP: the public code has no MTP module, so an MTP tensor set cannot be validated. All-absent is accepted and
 // reported (the engine must run without MTP); any `mtp.` tensor is rejected.
 #include "nemotron_h_config.hpp"
 
 #include <cstdint>
+#include <cstring>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -48,6 +51,11 @@ inline void add_linear(std::vector<NemotronHTensorSpec>& v, const NemotronHConfi
         return;
     }
     const int64_t G = c.quant_group_size;
+    if (c.quant == NemotronHQuant::GptqSym4G64) {
+        add(v, name + ".q_pack", "I32", {K / 8, N}, key + ".q_pack");
+        add(v, name + ".q_scale", "BF16", {K / G, N}, key + ".q_scale");
+        return;
+    }
     add(v, name + ".qweight", "I32", {K / 8, N}, key + ".qweight");
     add(v, name + ".qzeros", "I32", {K / G, N / 8}, key + ".qzeros");
     add(v, name + ".scales", "BF16", {K / G, N}, key + ".scales");
@@ -101,6 +109,14 @@ inline std::vector<NemotronHTensorSpec> nemotron_h_expected_tensors(const Nemotr
             add(v, m + "gate.e_score_correction_bias", "F32", {c.n_routed_experts}, k + "router_bias");
             add_linear(v, c, m + "shared_experts.up_proj", k + "shared.up", H, c.shared_intermediate_size);
             add_linear(v, c, m + "shared_experts.down_proj", k + "shared.down", c.shared_intermediate_size, H);
+            if (c.quant == NemotronHQuant::GptqSym4G64) {
+                const int64_t E = c.n_routed_experts, I = c.moe_intermediate_size, G = c.quant_group_size;
+                add(v, m + "experts.up_proj.q_pack", "I32", {E, H / 8, I}, k + "experts.up.q_pack");
+                add(v, m + "experts.up_proj.q_scale", "BF16", {E, H / G, I}, k + "experts.up.q_scale");
+                add(v, m + "experts.down_proj.q_pack", "I32", {E, I / 8, H}, k + "experts.down.q_pack");
+                add(v, m + "experts.down_proj.q_scale", "BF16", {E, I / G, H}, k + "experts.down.q_scale");
+                break;
+            }
             for (int e = 0; e < c.n_routed_experts; ++e) {
                 const std::string ep = m + "experts." + std::to_string(e) + ".", ek = k + "E" + std::to_string(e) + ".";
                 add_linear(v, c, ep + "up_proj", ek + "up", H, c.moe_intermediate_size);
@@ -111,6 +127,19 @@ inline std::vector<NemotronHTensorSpec> nemotron_h_expected_tensors(const Nemotr
         }
     }
     return v;
+}
+
+// Reference dequantization of one gptq_sym4_g64 weight W[n, k] of a linear with N outputs (row-major [K/8, N] words,
+// [K/64, N] BF16 scales). K offset j of a word sits at bit 8j (j < 4) or 8(j - 4) + 4 (j >= 4), the XeBit4 order.
+// Exact in FP32: a BF16 scale has 8 significant bits and |q| <= 8.
+inline float gptq_sym4_g64_weight(const uint32_t* q_pack, const uint16_t* q_scale, int64_t N, int64_t k, int64_t n) {
+    static constexpr int kShift[8] = {0, 8, 16, 24, 4, 12, 20, 28};
+    const uint32_t w = q_pack[(k / 8) * N + n];
+    const int q = (int)((w >> kShift[k % 8]) & 0xFu) - 8;
+    const uint32_t bits = (uint32_t)q_scale[(k / 64) * N + n] << 16;
+    float s;
+    std::memcpy(&s, &bits, sizeof s);
+    return s * (float)q;
 }
 
 struct NemotronHLayoutReport {
