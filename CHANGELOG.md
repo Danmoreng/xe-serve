@@ -8,6 +8,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-09
+
+> **Upgrading from `v0.11.x`?** Start with [`docs/AGENT-UPGRADE-v0.12.0.md`](docs/AGENT-UPGRADE-v0.12.0.md). All **25 AOT kernel modules** (**75 files** across `bmg_g21`, `bmg_g31`, and SPIR-V) compile with **`0 B` register spills**.
+>
+> **Prebuilt kernel pack:** `xe-serve-kernels-v0.12.0.tar.gz` (SHA-256 `cc6b754fd0593f717d9f6a5c669c072f23c49a419c909cc741d17eabefbc12b4`, fetched automatically by `./install.sh --install-bin`).
+
 ### Added
 - **Contributor skills pack:** repository-local `xe-serve-contracts`, `xe-serve-architecture`, and `xe-serve-kernel-pr` skills plus a hash-locked vendored copy of the public `intel-xpu-inference-optimisation` skill. `tools/sync_xpu_skill.sh` refreshes the vendored skill from a local checkout or upstream branch/tag and verifies payload hashes plus public-hygiene rules before release.
 - **Focused contributor skill suite:** six source-grounded deep-dive skills for speculative decoding, KV/prefix cache, quantization/MoE offload, serving protocols, multi-GPU/graph replay, and adding a model, plus a 10-skill routing table in `AGENTS.md` so contributors can load the exact PR-specific playbook.
@@ -18,6 +24,30 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Performance
 - **BF16 split-KV attention stage-2 reduce:** unroll complete 16-split blocks while preserving the original split order and bit-identical output. The kernel microbenchmark improved `18.645 -> 5.312 µs` (`3.51×`, `ndiff = 0`), and the rebuilt AOT pack keeps `0 B` spills on both `bmg_g21` and `bmg_g31`.
+
+---
+
+## [0.11.1] - 2026-12-09
+
+Code-only patch release. Uses the `v0.11.0` kernel pack unchanged.
+
+### Added
+- **Cross-engine `--eval-seq-logits`:** the `[S, L] -> [S, L, V]` row-logits evaluator now supports Qwen3 hybrid and Gemma 4 in addition to Qwen4 single-GPU/TP, using the same FP16 output format for cross-family and cross-KV-quant numerical comparisons.
+- **`tests/quality_gate_suite.py`:** unified quality gate with a zero-GPU CPU self-test, exact full-vocabulary FP32 KL / delta-PPL / Top-1 / Top-5 comparison of two `--eval-seq-logits` binaries, and a live HTTP battery for structured JSON extraction, multi-depth NIAH retrieval, tool calling, and reasoning-tag leaks.
+
+### Changed
+- **`response_format` (`json_object` / `json_schema`) speculative decoding (`XE_STRUCTURED_SPEC=1` opt-in):** exact grammar-constrained speculative verification for `--dflash`, `--mtp-k` and `--suffix-draft` on Qwen4 (single-slot and batched), Qwen3.5/3.8 hybrid (also `--dflash2`) and Gemma-4. Every verify row is masked with the grammar state of the tokens before it, drafts run greedy, and a draft is accepted only when it equals the target's selection. CPU parity with serial structured selection is verified (`tests/test_structured_speculative_cpu.cpp`, 2,304 runs / 141,776 tokens, `ndiff = 0`); kept opt-in until live GPU A/B measurement. Logprob requests, Llama and Inkling-2 structured requests decode serially.
+
+### Fixed
+- **Unified KV pool (Issues `#71`–`#74`):** VMEM bookkeeping is serialized and TP/PP prefix restore reserves capacity before starting per-rank threads, closing the concurrent eviction path behind the `#71` `SIGABRT`. TP startup logs each rank's pooled-token capacity and the group limit (`#72`; surplus pages on other ranks are never allocated). A prompt larger than the pool is rejected at admission; under pressure, including a refused device allocation that idle slots cannot cover, the request that needed the pages fails with a clear error and the others continue. Every case is logged as `[KV-POOL]` and counted in the new `xe_serve_kv_pool_exhausted_total` metric (`#73`). `/health` reports live total VRAM plus `vram_kv_pool_gib` (`#74`).
+- **Gemma 4 repeated reasoning channels (PR `#69`):** `<|channel>thought ... <channel|>` markers are structural on every occurrence. Repeated blocks route to `reasoning_content`, empty repetitions are suppressed, split control tokens remain buffered, and orphaned close markers no longer leak into `content`. Qwen/DeepSeek `<think>` terminal semantics and tool-call behavior are unchanged.
+
+### Verified on 2x Arc Pro B70
+- `tests/release_smoke_matrix.py --tp2`: all functional checks passed, `ndiff = 0` against the `v0.11.0` binary.
+- Greedy output identical to `v0.11.0` on 8 prompts in each of MTP, DFlash-2 and TP=2.
+- Speed, one short prompt, serial, one B70, alternating runs: median prefill 1000.7 (`v0.11.0`, n=8) vs 999.9 tok/s (`v0.11.1`, n=10). Both versions had slow outliers near 700 tok/s, which also tripped the matrix's single-sample 5% regression check once.
+- Forced KV-pool exhaustion: one request returned the pool error, the other completed, the server stayed up and served both again.
+- Not tested: `#71` crash reproduction (it did not reproduce on `v0.11.0` here), B50/B60/B65, structured speculative decoding.
 
 ---
 
