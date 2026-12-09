@@ -12,6 +12,7 @@
 #include "qwen4_mlp_geometry.hpp"
 #include "qwen4_moe_residency.hpp"
 #include "qwen4_moe_route_order.hpp"
+#include "qwen4_moe_route_dump.hpp"
 #include "qwen4_moe_tiers.hpp"
 #include "qwen4_ngram.hpp"
 #include "qwen4_lora.hpp"
@@ -1132,6 +1133,7 @@ public:
     int*  h_moe_tiles_ = nullptr;         // pinned [max_tiles * 3] prefill: (slot, start, len)
     int*  h_moe_nt_ = nullptr;            // pinned [64] prefill: tiles per wave
     std::vector<MoeWave> moe_waves_;
+    MoeRouteDump moe_route_dump_;         // XE_MOE_ROUTE_DUMP=<path>: router ids per decode step and layer (off: one bool test per layer)
 
     // Async Tier-2 prefix-cache capture (Issue #34): D2D stage mutable recurrent states (~68 MiB) on CCS,
     // then stream mutable + append-only [0..len) KV via BCS DMA into pinned host RAM in parallel with decode.
