@@ -1,6 +1,6 @@
 # Agent & Operator Upgrade Guide — `xe-serve v0.13.0`
 
-> **Kernel Pack Upgrade (`v0.12.0` -> `v0.13.0`):** `v0.13.0` needs a new 0-spill Xe2 kernel pack (`KERNEL_PACK_VERSION="v0.13.0"`). It adds the split QSA top-512 kernels (`qwen4_qsa_topk512_hist`, `qwen4_qsa_topk512_collect`), changes the `qwen4_qsa_topk512_select` arguments and adds the `lm_head` LoRA kernel (`qwen4_ops`: `124 -> 127` kernels). A `v0.12.0` pack fails closed with a rebuild message. `./install.sh --install-bin` fetches the pack and checks it against the SHA-256 pinned in `install.sh`.
+> **Kernel Pack Upgrade (`v0.12.0` -> `v0.13.0`):** `v0.13.0` needs a new 0-spill Xe2 kernel pack (`KERNEL_PACK_VERSION="v0.13.0"`). It adds the split QSA top-512 kernels (`qwen4_qsa_topk512_hist`, `qwen4_qsa_topk512_collect`), changes the `qwen4_qsa_topk512_select` arguments and adds the `lm_head` LoRA kernel (`qwen4_ops`: `124 -> 127` kernels), grows `xe2_ops` from `41` to `48` kernels for Gemma-4 E4B (PR `#76`) and rewrites the ManifoldKV prefill kernels (PR `#80`). Pack: `xe-serve-kernels-v0.13.0.tar.gz`, SHA-256 `bac8ed05589c986cc3af49465ce07518d579d123d595ac60506c1f350af26e2b`, 75 files across 25 modules, `0 B` spills on `bmg_g21` and `bmg_g31`. A `v0.12.0` pack fails closed with a rebuild message. `./install.sh --install-bin` fetches the pack and checks it against the SHA-256 pinned in `install.sh`.
 
 ---
 
@@ -84,12 +84,15 @@ Every request check that can fail (grammar compile, tool schema, `max_tokens`, p
 - **MoE expert-cache tools:** opt-in `XE_MOE_ROUTE_OVERLAP=1` (queues the shared expert before the router readback in cached-MoE decode), a `[moe-route]` summary line, `XE_MOE_ROUTE_DUMP=<path>` plus `tools/moe_route_sim.py` for offline cache-policy replay, and `tools/bench_moe_policy.py`. The `global` LRU default is unchanged.
 - **NemotronH checkpoint formats (no engine loads them yet):** `gptq_sym4_g64` with a lossless repack tool, the official `nvfp4_modelopt` checkpoint contract with a CPU reference dequantization, and `xebit4_mixed` with `tools/quantize_nemotron_h_xebit4.py`. These are file formats and tools only. There is no NemotronH inference, speed or quality claim in this release.
 - **Gemma-4 host profile windows** under `XE_SERVE_HOST_PROFILE=1`.
-- **`NOTICE`, `CITATION.cff` and SPDX headers** on every tracked source file.
+- **`NOTICE`, `CITATION.cff` and SPDX headers** on every tracked source file. The Docker image now carries `LICENSE` and `NOTICE` in `/opt/xe-serve/`.
+- **Qwen3 Hybrid DFlash-2 shared-KV Verify, experimental** (PR `#67`, `@Danmoreng`): opt-in with `XE_Q3_VERIFY_SHARED_KV=1` and the optional `qwen3_verify_shared_kv` kernel module, which is not in the default pack.
 
 ### E. Performance
 
 - **QSA top-512 selection split across workgroups.** Output is bit-identical to `v0.12.0`. One `B70`, `XeBit4.9`, greedy: decode top-k per QSA layer at 128K `~45 -> 20.7 µs` (decode step GPU time `8.25 -> 7.90 ms`), top-k over a 128K prefill `803 -> 700 ms`, kernel microbenchmark at 1M tokens `278.8 -> 24.9 µs`. At 8K and 32K the per-layer cost rises by about 1 µs.
 - **Greedy decode skips the GPU top-64 pass** unless the sampler reads it. `1× B70`, `XeBit4.9`, serial greedy, 6 A/B pairs: `7.576 -> 7.493 ms/token` (median), token ids identical.
+- **Gemma-4 E4B prefill and decode** (PR `#76`, `@jonasrodrigues93`): XMX prefill and decode attention, XMX PLE and LM head, a 1024-token default prefill chunk and a W4A8 path when the E4B MTP drafter is loaded. E4B only; `XE_G4_PREFILL_SIMT=1` and `XE_G4_DECODE_SIMT=1` restore the scalar paths.
+- **ManifoldKV prefill** (`manifold_2b`..`manifold_5b`, PR `#80`, `@riceharvest`): rewritten prefill kernels with the FWHT-256 pass fused into the epilogue. The contributor reports `int4`/`int8` prefill parity and about `1.9x` on `5b`; this release did not re-measure it.
 
 ### F. Community
 
@@ -100,6 +103,10 @@ Every request check that can fail (grammar compile, tool schema, `max_tokens`, p
 | `@timnevits` | Issue `#55`: B65 concurrency run that exposed the batched DFlash-2 divergence and the cache-miss report gap |
 | `@pamidur` | Issue `#81`: keep vision weights in RAM (`--vision-residency ram`) |
 | `@vogeligor-oss` | Issue `#82`: `lm_head` as a LoRA target |
+| `@jonasrodrigues93` | PR `#76`: Gemma-4 E4B prefill and decode speedups |
+| `@Danmoreng` | PR `#67`: Qwen3 Hybrid shared-KV Verify (experimental, opt-in) |
+| `@harpsychord` | PR `#79`: B70 190 W speculative-decode field report (`docs/BENCH-B70-190W-SPECULATIVE.md`; custom build, not a release receipt) |
+| `@riceharvest` | PR `#80`: ManifoldKV prefill kernels |
 
 ---
 
@@ -146,6 +153,8 @@ Full table: [`AGENTS.md`](../AGENTS.md), [`README.md`](../README.md), [`HARDWARE
 - No native B570, B580, B50, B60 or B65 run of `v0.13.0`. Card figures in the Quick Card Picker keep the version and receipt they were measured on.
 - The cost of the exact 9–16-row verify on DFlash-2 `C=2` and MTP `C=4` throughput was not measured.
 - NemotronH: no inference engine, no speed and no quality claim.
+- Gemma-4 E4B (PR `#76`) and ManifoldKV prefill (PR `#80`) speed and greedy parity were not re-measured for this release; the figures are the contributors'.
+- Qwen3 Hybrid shared-KV Verify (PR `#67`): end-to-end parity comes from the contributor; this release checked the kernel bit-exact and the CPU suites only.
 
 ---
 
