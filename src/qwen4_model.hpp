@@ -1530,6 +1530,9 @@ public:
     void attach_loop_adapter(const std::string& kernel_dir, const std::string& loop_dir, int loop_depth);
     void warmup_graphs(int max_verify_m, bool include_topk);
     void check_tp_errors();
+#ifdef XE_SERVE_FAULT_INJECT
+    void tp_fault_inject_overlap(bool after_drain);
+#endif
     // Merges the ranks' top-64 lists of `rows` rows into h_merged_topk_* (and each row's argmax into out_next).
     void merge_rank_topk(int rows, int* out_next_tokens);
     void reset_state();

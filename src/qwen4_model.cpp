@@ -8725,6 +8725,44 @@ void Qwen4TPGroup::warmup_graphs(int max_verify_m, bool include_topk) {
     for (auto& th : threads) th.join();
 }
 
+#ifdef XE_SERVE_FAULT_INJECT
+// Test-only fault injection for TP=2 overlap prefill steps (compiled only with -DXE_SERVE_FAULT_INJECT=ON).
+// XE_FAULT_TP_OVERLAP_STEP=N picks the Nth overlap step of the process (1-based). XE_FAULT_TP_OVERLAP selects:
+//   err   - after the step drains, write a barrier-timeout code into rank 1's error word (what check_tp_errors
+//           sees after a real peer-barrier timeout once the step has completed);
+//   stall - while the step is in flight, push rank 0's barrier epoch far ahead so its next peer barrier spins
+//           until the in-kernel timeout and reports err=1 itself.
+void Qwen4TPGroup::tp_fault_inject_overlap(bool after_drain) {
+    static const int target = [] {
+        const char* v = std::getenv("XE_FAULT_TP_OVERLAP_STEP");
+        return v ? std::atoi(v) : 0;
+    }();
+    static const std::string mode = [] {
+        const char* v = std::getenv("XE_FAULT_TP_OVERLAP");
+        return std::string(v ? v : "");
+    }();
+    static int step = 0;
+    if (target <= 0 || mode.empty()) return;
+    if (!after_drain) ++step;
+    if (step != target) return;
+    if (mode == "err" && after_drain) {
+        if (!ranks_[1]->d_tp_err_) return;
+        *static_cast<volatile uint32_t*>(ranks_[1]->d_tp_err_) = 77u;
+        std::fprintf(stderr, "[fault-inject] TP overlap step %d: wrote err=77 to rank 1 after drain\n", step);
+    } else if (mode == "stall" && !after_drain) {
+        // Read-modify-write rank 0's epoch word on its own queue order: copy out, bump, copy back.
+        uint32_t ep = 0;
+        ranks_[0]->l0_.sync();
+        ranks_[0]->l0_.d2h(&ep, ranks_[0]->d_tp_epoch_, sizeof(ep));
+        ranks_[0]->l0_.sync();
+        ep += (1u << 20);
+        ranks_[0]->l0_.h2d(ranks_[0]->d_tp_epoch_, &ep, sizeof(ep));
+        ranks_[0]->l0_.sync();
+        std::fprintf(stderr, "[fault-inject] TP overlap step %d: rank 0 epoch pushed to %u\n", step, ep);
+    }
+}
+#endif
+
 void Qwen4TPGroup::check_tp_errors() {
     if (tp_size_ <= 1) return;
     int bad_rank = -1;
@@ -8943,6 +8981,9 @@ void Qwen4TPGroup::forward_batch(const int* tok_ids, const int* positions, int M
         if (overlap_plan) overlap_plan->validate();
         clear_overlap_ptrs();
         if (overlap_plan) {
+#ifdef XE_SERVE_FAULT_INJECT
+            tp_fault_inject_overlap(/*after_drain=*/false);
+#endif
             for (int r = 0; r < tp_size_; ++r) {
                 ze_command_list_handle_t cl = ranks_[r]->pending_cl_;
                 if (!cl) throw std::runtime_error("Fail-closed: TP overlap rank prepared no command list");
@@ -8965,6 +9006,9 @@ void Qwen4TPGroup::forward_batch(const int* tok_ids, const int* positions, int M
         if (overlap_plan) {
             for (int r = 0; r < tp_size_; ++r) ranks_[r]->l0_.sync_bcs();
             overlap_plan->reset_events();
+#ifdef XE_SERVE_FAULT_INJECT
+            tp_fault_inject_overlap(/*after_drain=*/true);
+#endif
         }
         check_tp_errors();
         if (overlap_plan && overlap_plan->full && !tp_full_reported_) {
