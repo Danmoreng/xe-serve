@@ -11,7 +11,7 @@ Use this sequence for any OpenCL kernel, kernel launch geometry, command-list re
 
 1. Capture a production-like baseline with the exact model, quantization tier, context depth, concurrency, speculative mode, and sampling mode you intend to improve.
 2. Use `XE_SERVE_TS_PROFILE=1` for per-kernel GPU time and `XE_SERVE_HOST_PROFILE=1` for host phases. Read `docs/optimization_playbook.md` first: timestamp profiling disables graph replay/deferral, so it explains kernel placement but does not reproduce production wall time.
-3. Compute bytes and arithmetic floor for the candidate kernel. If the kernel is only a tiny share of end-to-end step time, or already near its memory/XMX floor, stop and document the arithmetic.
+3. Compute bytes and arithmetic floor for the candidate kernel. For Qwen4, `python3 skills/xe-serve-kernel-pr/scripts/qwen4_flops_bytes.py <checkpoint>/config.json --mode prefill|decode ...` lists every weight matmul with FLOPs and bytes from the checkpoint config and turns a measured time into achieved TOPS and GB/s against peaks you pass and cite (`--only dense` keeps the INT8 peak matched to the INT8 projections; dense W8A8 8K prefill is 23.02 TFLOP). It counts weight matmuls only, so attention, GDN recurrence and KV traffic still need their own arithmetic. Its tests: `python3 tests/test_qwen4_flops_bytes.py`. If the kernel is only a tiny share of end-to-end step time, or already near its memory/XMX floor, stop and document the arithmetic.
 4. State the expected end-to-end ceiling before editing: `step_ms_without_kernel / step_ms_total`, not isolated kernel speedup.
 
 ## 2. Inspect launch geometry and exactness constraints
