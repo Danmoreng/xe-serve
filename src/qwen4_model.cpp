@@ -1653,6 +1653,7 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
     // The routed-expert cache plans P = M * top_k <= 64 decode pairs (MoeDecodePlan::kMaxPairs): cap the decode batch to fit.
     if (moe_opt_.enabled && max_decode_batch_ * cfg_.top_k > MoeDecodePlan::kMaxPairs)
         max_decode_batch_ = std::max(1, MoeDecodePlan::kMaxPairs / cfg_.top_k);
+    step_decode_rows_ = max_decode_batch_;
     if (tp_size_ < 1 || tp_rank_ < 0 || tp_rank_ >= tp_size_ ||
         (cfg_.gdn_num_k_heads % tp_size_) != 0 || (cfg_.gdn_num_v_heads % tp_size_) != 0 ||
         (cfg_.num_heads % tp_size_) != 0 || (cfg_.moe_intermediate_size % (tp_size_ * 128)) != 0) {
@@ -3488,7 +3489,7 @@ bool Qwen4Engine::i8_tier_uses_w8a8_pre(const Q4Linear& lin, int M) const {
     if (!q4_is_i8_tier(lin)) return false;
     const i8tiers::Meta meta{lin.group_size, lin.had_block};
     if (!i8tiers::i8_is_had128(meta)) return false;
-    const int i8_dec_max = std::max(16, max_decode_batch_);
+    const int i8_dec_max = std::max(16, step_decode_rows_);
     static const bool force_bf16_pre = (std::getenv("XE_I8_PREFILL_BF16") != nullptr &&
                                         std::string(std::getenv("XE_I8_PREFILL_BF16")) == "1");
     return (M > i8_dec_max && !force_bf16_pre && (lin.K & 63) == 0 &&
@@ -3515,7 +3516,7 @@ void Qwen4Engine::launch_i8_tier_linear(const Q4Linear& lin, void* x, void* out,
                                  " exceeds the activation scratch envelope " + std::to_string(k_envelope));
     }
     const bool had = i8tiers::i8_is_had128(meta);
-    const int i8_dec_max = std::max(16, max_decode_batch_);
+    const int i8_dec_max = std::max(16, step_decode_rows_);
     if (i8_tier_uses_w8a8_pre(lin, M)) {
         // Wave 2B-2 + Track A3: W8A8 native INT8 DPAS (314 TOPS peak, 2x BF16!) on FWHT128-rotated dense activations.
         // When x_prerot == d_xi8_, the producer already fused FWHT128 + per-row INT8 quantization into d_xi8_ / d_sx_.
@@ -4153,7 +4154,7 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
         }
     }
     if (!use_sparse && m_dense == 0) {
-        if (M > max_decode_batch_) {
+        if (M > step_decode_rows_) {
             int sp0 = 0;
             for (int hb = 0; hb < gqa; hb += 8) {
                 if (kv_is_manifold()) {
@@ -4217,13 +4218,13 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
         const int q_end = sparse_q_off + sparse_m;
         // Keep [q_tile, score_stride] FP32 inside B70's 24 MiB L2 (<= 12 MiB) so topk512 hits L2. At an 8K context a
         // prefill launch covers 1536 rows (was 128): 12x fewer launches, each row computed exactly as before.
-        const int q_tile = qwen4_idx_q_tile(M, M > max_decode_batch_, score_stride);
+        const int q_tile = qwen4_idx_q_tile(M, M > step_decode_rows_, score_stride);
         for (int q0 = sparse_q_off; q0 < q_end; q0 += q_tile) {
             int qm = std::min(q_tile, q_end - q0);
             void* iq_tile  = static_cast<uint16_t*>(d_idx_q_) + (size_t)q0 * cfg_.idx_q_dim();
             void* pos_tile = positions + q0;
             void* sel_tile = static_cast<int*>(d_idx_sel_) + (size_t)q0 * cfg_.idx_sel_groups();
-            if (M > max_decode_batch_ || score_stride >= 1024) {
+            if (M > step_decode_rows_ || score_stride >= 1024) {
                 l0_.launch(k_idx_score_xmx_, (uint32_t)((score_stride + 63) / 64), (uint32_t)((qm + 15) / 16), 1, 128, 1, 1,
                            iq_tile, lw.idx_k_pool, pos_tile, d_idx_scores_, qm, score_stride);
             } else {
@@ -4233,7 +4234,7 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
             l0_.launch(k_idx_topk512_, (uint32_t)qm, 1, 1, 256, 1, 1,
                        d_idx_scores_, pos_tile, sel_tile, score_stride);
         }
-        if (M > max_decode_batch_) {
+        if (M > step_decode_rows_) {
             uint32_t n_tiles = (uint32_t)((sparse_m + 7) / 8);
             auto* idx_sel_sparse = static_cast<int*>(d_idx_sel_) + (size_t)sparse_q_off * cfg_.idx_sel_groups();
             auto* positions_sparse = positions + sparse_q_off;
@@ -4512,7 +4513,7 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
             if (will_group) l0_.launch(m16_sp ? k_moe_group_m16_ : k_moe_group_m8_, 1, 1, 1, (uint32_t)gs, 1, 1, d_topk_ids_, d_moe_grp_, P, cfg_.num_experts, cfg_.top_k);
         }
     }
-    if (mc && M <= max_decode_batch_) {
+    if (mc && M <= step_decode_rows_) {
         // Decode / verify: read the ids back, map experts to slots, queue the missing experts on the copy engine.
         // The shared expert below runs while they copy; moe_cache_wait_loads() joins them before the routed kernels.
         moe_cache_route(lw, M, /*defer_loads=*/true);
@@ -4696,7 +4697,7 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
     moe_cache_flush_deferred_loads();
 
     if (mc) {
-        if (M > max_decode_batch_) {
+        if (M > step_decode_rows_) {
             moe_cache_prefill(lw, x, M, I, M >= 256 && moe_tile_kernel(eg, true) != nullptr && moe_tile_kernel(ed, true) != nullptr);
             l0_.launch(k_moe_red_sh_, (uint32_t)(((H + 7) / 8 + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
                        d_exp_out_, d_topk_w_, d_sh_out_, d_sh_gate_, out, H, cfg_.top_k);
@@ -5403,6 +5404,7 @@ void Qwen4Engine::moe_build_classes(const std::vector<std::vector<int>>& groups,
 // expert e read from slot e (bottom of the slab), once from slot S-E+e (top of the slab). Slot contents are identical,
 // so the outputs must be bit-identical. A mismatch means addressing above 4 GiB is broken for these kernel modules.
 bool Qwen4Engine::moe_canary(std::string& why) {
+    step_decode_rows_ = q4_step_decode_rows(/*decode_step=*/true, max_decode_batch_);
     const int E = cfg_.num_experts;
     const int H = cfg_.hidden_size;
     constexpr uint64_t kSlabLimit = (4ULL << 30) - (64ULL << 10);
@@ -6041,12 +6043,13 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
     check_not_poisoned();
     if (!can_layer_major_prefill() || tok_ids == nullptr || n_tokens <= 0) return 0;
     if (pos0 < 0 || pos0 + n_tokens > max_seq_) throw std::runtime_error("Position exceeds max_seq");
-    if (chunk_size <= max_decode_batch_ || chunk_size > max_batch_) return 0;
+    step_decode_rows_ = q4_step_decode_rows(/*decode_step=*/false, max_decode_batch_);
+    if (chunk_size <= step_decode_rows_ || chunk_size > max_batch_) return 0;
 
     std::vector<int> cand_len;
     for (int off = 0; off < n_tokens;) {
         const int len = std::min(chunk_size, n_tokens - off);
-        if (len <= max_decode_batch_) break;
+        if (len <= step_decode_rows_) break;
         cand_len.push_back(len);
         off += len;
     }
@@ -6382,7 +6385,7 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                     }
                 } else {
                     launch_qsa(lw, d_mixed_, blk_out, Mc, bucket, attn_xr,
-                               q4_qsa_chunk_shape(Mc, max_decode_batch_, pos0 + sc_tok0 + c_off[(size_t)c] + Mc - 1,
+                               q4_qsa_chunk_shape(Mc, step_decode_rows_, pos0 + sc_tok0 + c_off[(size_t)c] + Mc - 1,
                                                   (max_seq_ + cfg_.indexer_compress_ratio - 1) / cfg_.indexer_compress_ratio));
                 }
 
@@ -7334,6 +7337,7 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
     // in flight on the replay queue, and only a barrier orders one command list behind another. Rank 0 happens to
     // be drained by the drafter's sync; TP ranks 1..N-1 are not.
     l0_.barrier();
+    step_decode_rows_ = q4_step_decode_rows(is_verify, max_decode_batch_);
     const bool force_stage_bank0 = (M <= max_decode_batch_);
     int* pos_stage = force_stage_bank0 ? h_pos_stage_ : cur_pos_stage();
     uint16_t* ple_stage = force_stage_bank0 ? h_ple_stage_ : cur_ple_stage();
@@ -7350,7 +7354,7 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
 
     int commit_flag = is_verify ? 0 : 1;
     int save_flag   = is_verify ? 1 : 0;
-    const bool exact_m1 = is_verify && M > 8 && M <= kMaxSingleVerifyM;
+    const bool exact_m1 = q4_verify_exact_m1(is_verify, M);
 
     // Wave 4 D2 (fused decode TP AR) & T1 (prefill sequence-parallel HC) — default ON for TP > 1!
     static const bool no_fused_ar = env_flag_on("XE_NO_TP_FUSED_AR");
@@ -7371,7 +7375,7 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
     const bool fuse_ar  = !no_fused_ar && i8_hc_ok && tp_size_ > 1 &&
                           (tp_peer_p2p_ ? (M == 1 || (force_fused_ar_m8 && M <= ar_max_m))
                                         : ((force_host_fused_ar && M <= ar_max_m) || (!no_host_fused_m8 && M >= 2 && M <= ar_max_m)));
-    const bool sp       = !no_tp_sp && tp_size_ > 1 && M > max_decode_batch_ && (M / tp_size_) > 8;
+    const bool sp       = !no_tp_sp && tp_size_ > 1 && M > step_decode_rows_ && (M / tp_size_) > 8;
     const int  sp_r0    = (M * tp_rank_) / tp_size_;
     const int  sp_rows  = (M * (tp_rank_ + 1)) / tp_size_ - sp_r0;
     const int  sp_start = std::max(cfg_.ple_layer_idx, 0);
@@ -7458,12 +7462,12 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
                 else           launch_linear(lw.gdn_out_proj, d_gdn_y_, out, M);
             } else {
             launch_bf16_linear(mixed, lw.in_proj_ab_w, d_ab_, M, ab_stride, H);
-            if (M >= 64 && M > max_decode_batch_ && !save_flag && commit_flag &&
+            if (M >= 64 && M > step_decode_rows_ && !save_flag && commit_flag &&
                 !env_flag_on("XE_NO_WY_GDN") && !env_flag_on("XE_NO_GDN_L2_PIPE")) {
                 launch_gdn_wy_l2_pipe(lw, M, Hk, Hv, c_qkv, in_stride, z_off, ab_stride, commit_flag, out, row0);
             } else {
                 bool conv_fused_ab = false;
-                if (M > max_decode_batch_ && !save_flag) {
+                if (M > step_decode_rows_ && !save_flag) {
                     int no_commit = 0;
                     l0_.launch(k_gdn_conv_pre_, (uint32_t)((c_qkv + 2047) / 2048), (uint32_t)((M + 15) / 16), 1, 256, 1, 1,
                                d_qkvz_, lw.conv1d_w, lw.conv_ring, d_qkv_conv_, positions,
@@ -7516,13 +7520,13 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
             }
             }
         } else {
-            const int end = M > max_decode_batch_ ? pos_stage[row0 + M - 1] : -1;
+            const int end = M > step_decode_rows_ ? pos_stage[row0 + M - 1] : -1;
             const bool depth_mode = (row0 || (tp_overlap_ && tp_overlap_->full)) && end >= 0;
             const int bkt = depth_mode ? depth_bucket(end) : bucket;
             const int max_g = (max_seq_ + cfg_.indexer_compress_ratio - 1) / cfg_.indexer_compress_ratio;
             const Q4QsaChunkShape chunk = depth_mode
-                ? q4_qsa_chunk_shape(M, max_decode_batch_, end, max_g)
-                : step_qsa_shape(M, bucket, replayable);
+                ? q4_qsa_chunk_shape(M, step_decode_rows_, end, max_g)
+                : step_qsa_shape(M, bucket, replayable, is_verify);
             launch_qsa(lw, mixed, out, M, bkt, attn_xr, chunk, exact_m1, row0);
         }
     };
@@ -7899,7 +7903,7 @@ void Qwen4Engine::forward_batch(const int* tok_ids, const int* positions, int M,
         char tag[96];
         std::snprintf(tag, sizeof(tag), "M=%d pos0=%d bkt=%d ver=%d", M, positions[0], bucket, is_verify ? 1 : 0);
         l0_.ts_dump(tag, wms);
-        if (bucket >= 2 && M > max_decode_batch_) {
+        if (bucket >= 2 && M > step_decode_rows_) {
             int n_tiles = (M + 7) / 8;
             std::vector<int> uc(n_tiles);
             l0_.d2h(uc.data(), d_qsa_union_cnt_, (size_t)n_tiles * sizeof(int));
@@ -8001,6 +8005,7 @@ void Qwen4Engine::ts_dump_commit(int n_commit, std::chrono::steady_clock::time_p
 }
 
 void Qwen4Engine::enqueue_mtp_body(int M, int bucket, bool from_target_h, bool compute_lm_head, bool compute_topk) {
+    step_decode_rows_ = q4_step_decode_rows(/*decode_step=*/true, max_decode_batch_);
     const int H = cfg_.hidden_size;
     l0_.h2d(d_positions_, h_pos_stage_, (size_t)M * sizeof(int));
     if (mrope_step_active_) l0_.h2d(d_mrope_pos_, h_mrope_stage_, (size_t)M * 3u * sizeof(int));
@@ -8275,7 +8280,7 @@ void Qwen4Engine::enqueue_tp_allreduce(void* buf, int M) {
         }
         return;
     }
-    if (M <= max_decode_batch_) {
+    if (M <= step_decode_rows_) {
         if (!tp_ar_small_1wg_) {
             // One WG per row (bit-identical to the single-WG kernel): the M rows are pushed and summed in parallel.
             l0_.launch(k_tp_ar_small_rows_, (uint32_t)M, 1u, 1u, 256u, 1u, 1u,
@@ -8362,7 +8367,7 @@ void Qwen4Engine::prepare_forward_batch_cl(int M, int bucket, bool compute_lm_he
         if (!tp_overlap_ && !l0_.ts_enabled_ && !mrope_step_active_) {
             const int stage_bank = (active_stage_bank_ && M > max_decode_batch_) ? 1 : 0;
             const Q4StepGraphKey key{M, active_slot_, bucket, compute_lm_head, is_verify,
-                                     step_qsa_shape(M, bucket, /*replayable=*/true), stage_bank};
+                                     step_qsa_shape(M, bucket, /*replayable=*/true, is_verify), stage_bank};
             auto it = graph_step_.find(key);
             if (it == graph_step_.end()) {
                 make_room_for_graph(graph_step_, kStepGraphCacheSize);
@@ -9671,6 +9676,11 @@ bool Qwen4Engine::ms_registry_current() {
 
 void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* positions, int M,
                                               bool compute_topk, bool verify) {
+    if (verify && M > kQ4ExactVerifyRows) {
+        throw std::runtime_error("Fail-closed: multi-slot verify M=" + std::to_string(M) +
+                                 " exceeds the bit-exact verify limit " + std::to_string(kQ4ExactVerifyRows));
+    }
+    step_decode_rows_ = q4_step_decode_rows(/*decode_step=*/true, max_decode_batch_);
     const int H = cfg_.hidden_size;
     l0_.h2d(d_positions_, h_pos_stage_, (size_t)M * sizeof(int));
     if (mrope_step_active_) l0_.h2d(d_mrope_pos_, h_mrope_stage_, (size_t)M * 3u * sizeof(int));
@@ -9683,6 +9693,9 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
 
     const int commit = verify ? 0 : 1;
     const int save = verify ? 1 : 0;
+    // Same rule as the single-slot verify body: 9..16 verify rows run the kernels that reduce in M=1 order.
+    // Rows are independent, so slots sharing the batch do not change a row's result.
+    const bool exact_m1 = q4_verify_exact_m1(verify, M);
     const auto span_size = [&](int row) {
         int n = 1;
         while (row + n < M && slot_ids[row + n] == slot_ids[row]) ++n;
@@ -9725,8 +9738,8 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
                 has_prev = false;
             }
 
-            launch_ple_linear(d_ple_in_, lw.ple_key_proj, d_ple_key_, M, cfg_.hc_dim(), cfg_.ple_embed_dim);
-            launch_ple_linear(d_ple_in_, lw.ple_val_proj, d_ple_val_, M, H, cfg_.ple_embed_dim);
+            launch_ple_linear(d_ple_in_, lw.ple_key_proj, d_ple_key_, M, cfg_.hc_dim(), cfg_.ple_embed_dim, exact_m1);
+            launch_ple_linear(d_ple_in_, lw.ple_val_proj, d_ple_val_, M, H, cfg_.ple_embed_dim, exact_m1);
             l0_.launch(k_ple_gate_norm_, (uint32_t)(H == 2048 && M >= 128 ? 1 : 4), (uint32_t)M, 1, 256, 1, 1,
                        d_ple_key_, d_ple_val_, d_hc_state_, lw.ple_norm_key, lw.ple_norm_query, lw.ple_norm_conv,
                        d_ple_gv_, d_ple_gvn_, H, cfg_.rms_norm_eps);
@@ -9743,9 +9756,9 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
         }
 
         // Batched Attention HC across ALL M concurrent slots!
-        void* rs_a = attn_hc_rot_signs(lw, M);
+        void* rs_a = attn_hc_rot_signs(lw, M, exact_m1);
         void* xr_a = launch_hc(lw.attn_hc, d_hc_state_, d_blk_out_, d_hc_inj_, has_prev, d_mixed_, d_hc_inj_, M,
-                               pending_ar_ms && has_prev, rs_a ? d_dense_x_rot_ : nullptr, rs_a);
+                               pending_ar_ms && has_prev, rs_a ? d_dense_x_rot_ : nullptr, rs_a, exact_m1);
         pending_ar_ms = false;
         if (!dflash_tap_slot_.empty() && dflash_tap_slot_[l] >= 0) {
             l0_.d2d(static_cast<uint16_t*>(dflash_taps_) + (size_t)dflash_tap_slot_[l] * max_batch_ * H,
@@ -9756,7 +9769,7 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
             int Hk = gdn_hk_local_, Hv = gdn_hv_local_, ab_stride = 2 * Hv;
             int c_qkv = 2 * Hk * cfg_.gdn_k_head_dim + Hv * cfg_.gdn_v_head_dim, in_stride = c_qkv + Hv * cfg_.gdn_v_head_dim, z_off = c_qkv;
             // Batched in_proj across ALL M slots!
-            launch_linear(lw.in_proj_qkvz, d_mixed_, d_qkvz_, M, xr_a);
+            launch_linear(lw.in_proj_qkvz, d_mixed_, d_qkvz_, M, xr_a, exact_m1);
             launch_lora_gdn_in(lw, d_mixed_, M);
             launch_bf16_linear(d_mixed_, lw.in_proj_ab_w, d_ab_, M, ab_stride, H);
             if (ms_rows) {
@@ -9795,7 +9808,7 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
                 }
             }
             // Batched norm_sigmoid_gate + out_proj + TP AllReduce across ALL M slots!
-            launch_gdn_output(lw, M, z_off, in_stride, Hv, true);
+            launch_gdn_output(lw, M, z_off, in_stride, Hv, true, nullptr, exact_m1);
             if (fuse_ar_ms) pending_ar_ms = true; else enqueue_tp_allreduce(d_blk_out_, M);
         } else {
             const int Hq = lw.attn_o_proj.K / cfg_.head_dim;
@@ -9806,7 +9819,7 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
             const int qkvg_stride = lw.qkv_gate_proj.N;
 
             // Batched QKV+Gate & Indexer QK projection across ALL M slots!
-            launch_linear(lw.qkv_gate_proj, d_mixed_, d_qkv_gate_, M, xr_a);
+            launch_linear(lw.qkv_gate_proj, d_mixed_, d_qkv_gate_, M, xr_a, exact_m1);
             launch_lora_qkv(lw, d_mixed_, M);
             launch_bf16_linear(d_mixed_, lw.idx_qk_w, d_idx_qk_, M, cfg_.idx_qk_dim(), H);
 
@@ -10019,16 +10032,16 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
                 }
             }
             // Batched output gate + o_proj + TP AllReduce across ALL M slots!
-            launch_qsa_output(lw, d_blk_out_, M, Hq * D, true);
+            launch_qsa_output(lw, d_blk_out_, M, Hq * D, true, exact_m1);
             if (fuse_ar_ms) pending_ar_ms = true; else enqueue_tp_allreduce(d_blk_out_, M);
         }
 
         // Batched MLP HC + Batched MoE + TP AllReduce across ALL M slots!
-        void* rs_m = mlp_hc_rot_signs(lw, M);
+        void* rs_m = mlp_hc_rot_signs(lw, M, exact_m1);
         void* xr_m = launch_hc(lw.mlp_hc, d_hc_state_, d_blk_out_, d_hc_inj_, true, d_mixed_, d_hc_inj_, M,
-                               pending_ar_ms, rs_m ? d_moe_x_rot_ : nullptr, rs_m);
+                               pending_ar_ms, rs_m ? d_moe_x_rot_ : nullptr, rs_m, exact_m1);
         pending_ar_ms = false;
-        launch_moe(lw, d_mixed_, d_blk_out_, M, xr_m != nullptr);
+        launch_moe(lw, d_mixed_, d_blk_out_, M, xr_m != nullptr, exact_m1);
         if (fuse_ar_ms && !next_will_flush) pending_ar_ms = true; else enqueue_tp_allreduce(d_blk_out_, M);
     };
 
@@ -10104,7 +10117,7 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
             m += n;
         }
     }
-    launch_hc(final_mixer_, d_hc_state_, nullptr, nullptr, false, d_mixed_, nullptr, M);
+    launch_hc(final_mixer_, d_hc_state_, nullptr, nullptr, false, d_mixed_, nullptr, M, false, nullptr, nullptr, exact_m1);
     enqueue_lm_head(d_mixed_, M, /*use_shadow_draft=*/false, compute_topk);
     l0_.d2h(h_out_tok_, d_out_tok_, (size_t)M * sizeof(int));
 }

@@ -21,6 +21,7 @@
 #include "qwen4_vision.hpp"
 #include "safetensors.hpp"
 #include "qwen4_qsa_score_stride.hpp"
+#include "qwen4_verify_rows.hpp"
 #include <array>
 #include <cstdint>
 #include <functional>
@@ -369,6 +370,9 @@ public:
     int max_seq_ = 32768;
     int max_batch_ = 1024;
     int max_decode_batch_ = 8;
+    // q4_step_decode_rows() of the step being enqueued: a step with M above it runs the prefill kernels. Every step
+    // body sets it at entry (prompt chunks: the serial threshold; decode, verify and MTP steps: max_decode_batch_).
+    int step_decode_rows_ = 8;
     int max_splits_ = 128;
     bool use_graph_replay_ = true;
     bool use_dpas_m1_ = false;
@@ -1014,7 +1018,7 @@ public:
 
     // Recorded Level-Zero graphs (6 depth buckets: <128, <2051 dense; <8K, <32K, <64K, >=64K sparse)
     // [slot][M][bucket][compute_topk]: greedy steps replay a graph without the top-64 pass.
-    static constexpr int kMaxSingleVerifyM = 16;
+    static constexpr int kMaxSingleVerifyM = kQ4ExactVerifyRows;
     ze_command_list_handle_t graph_m1_[kGraphSlots][6][2]{};
     ze_command_list_handle_t graph_verify_[kGraphSlots][kMaxSingleVerifyM + 1][6][2]{};
     ze_command_list_handle_t graph_commit_[kGraphSlots][32][kMaxSingleVerifyM + 1]{}; // slot, first verify row (0..31), committed rows (1..16)
@@ -1451,10 +1455,11 @@ private:
     void launch_lora_shared_gu(const Q4LayerWeights& lw, const void* x, int M);
     void launch_lora_shared_down(const Q4LayerWeights& lw, void* dst, int M);
     // QSA shape of the staged step; `replayable` is the form recorded into a cached command list.
-    Q4QsaChunkShape step_qsa_shape(int M, int bucket, bool replayable) const {
+    Q4QsaChunkShape step_qsa_shape(int M, int bucket, bool replayable, bool is_verify) const {
         const int max_g = (max_seq_ + cfg_.indexer_compress_ratio - 1) / cfg_.indexer_compress_ratio;
-        const int pos_max = (M > max_decode_batch_) ? cur_pos_stage()[M - 1] : -1;
-        const Q4QsaChunkShape exact = q4_qsa_chunk_shape(M, max_decode_batch_, pos_max, max_g);
+        const int decode_rows = q4_step_decode_rows(is_verify, max_decode_batch_);
+        const int pos_max = (M > decode_rows) ? cur_pos_stage()[M - 1] : -1;
+        const Q4QsaChunkShape exact = q4_qsa_chunk_shape(M, decode_rows, pos_max, max_g);
         return replayable ? q4_qsa_replay_shape(exact, bucket, max_g) : exact;
     }
     void launch_qsa_output(const Q4LayerWeights& lw, void* out, int M, int width, bool fuse_had, bool exact_m1 = false);

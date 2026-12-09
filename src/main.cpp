@@ -28,6 +28,7 @@
 #include "cli_repl.hpp"
 #include "qwen4_prefill_checkpoint.hpp"
 #include "qwen4_interleave_policy.hpp"
+#include "qwen4_verify_rows.hpp"
 #include <cmath>
 #include <optional>
 #include "tokenizer.hpp"
@@ -2784,7 +2785,7 @@ private:
         std::array<int, max_rows> slot_ids{}, tokens{}, positions{}, next{};
         std::array<int, max_rows * 64> topk_ids{};
         std::array<float, max_rows * 64> topk_vals{};
-        const int cap = (engine_.max_decode_batch_ - slots) / drafting_slots;
+        const int cap = xe2::q4_spec_draft_cap(engine_.max_decode_batch_, slots, drafting_slots);
         int rows = 0;
         bool need_topk = false, need_full_vocab = false;
 
@@ -2959,9 +2960,9 @@ private:
         return true;
     }
 
-    // Batched multi-slot native MTP (C = 1..max_decode_batch_/2, up to 32 rows, TP=1 & TP=2):
-    // drafts K per MTP-ready slot (e.g. C=4 K=3 -> 16 rows, C=8 K=3 -> 32 rows, C=16 K=1 -> 32 rows),
-    // verifies all slots in ONE forward_slots_batch(..., verify=true) call, and commits accepted spans!
+    // Batched multi-slot native MTP (C = 1..8, TP=1 & TP=2): drafts K per MTP-ready slot within the
+    // kQ4ExactVerifyRows = 16 exact verify rows (e.g. C=3 K=3 -> 12 rows, C=4 K=3 -> 16, C=8 K=3 -> K=1, 16),
+    // verifies all slots in ONE forward_slots_batch(..., verify=true) call, and commits accepted spans.
     bool run_mtp_round(std::vector<std::shared_ptr<Job>>& active, const std::vector<size_t>& indices,
                        std::vector<int>& free_slots) {
         if constexpr (std::is_same_v<EngineT, xe2::Qwen4PPGroup>) {
@@ -2970,7 +2971,7 @@ private:
         } else {
         if (mtp_k_ <= 0 || !engine_.cfg_.has_mtp) return false;
         const int slots = (int)indices.size();
-        const int max_mtp_slots = engine_.max_decode_batch_ / 2;
+        const int max_mtp_slots = std::min(engine_.max_decode_batch_, xe2::kQ4ExactVerifyRows) / 2;
         if (slots < 1 || slots > max_mtp_slots) return false;
         int mtp_slots = 0, primed_slots = 0;
         for (size_t idx : indices) {
@@ -2996,7 +2997,7 @@ private:
         std::array<float, max_rows * 64> topk_vals{};
         const int vocab = engine_.cfg_.vocab_size;
         std::vector<float> draft_full_logits;
-        const int cap = (primed_slots > 0) ? ((engine_.max_decode_batch_ - slots) / primed_slots) : 0;
+        const int cap = xe2::q4_spec_draft_cap(engine_.max_decode_batch_, slots, primed_slots);
         int rows = 0;
         bool need_topk = false, need_full_vocab = false;
 
@@ -6356,7 +6357,7 @@ static int run_main(int argc, char** original_argv) {
         const size_t kv_pool_bytes = (kv_pool_mb > 0) ? ((size_t)kv_pool_mb << 20) : 0;
         int req_decode_batch = std::max(8, max_concurrent);
         if (mtp_k > 0 && max_concurrent > 1) {
-            req_decode_batch = std::max(req_decode_batch, std::min(32, max_concurrent * (mtp_k + 1)));
+            req_decode_batch = std::max(req_decode_batch, std::min(xe2::kQ4ExactVerifyRows, max_concurrent * (mtp_k + 1)));
         }
         if (q4_ext_k > 7) {
             req_decode_batch = std::max(req_decode_batch, std::min(16, q4_ext_k + 1));
@@ -6502,10 +6503,10 @@ static int run_main(int argc, char** original_argv) {
         }
         if (!moe_cache.enabled && l0.total_vram_bytes_ >= (20ULL << 30)) {
             if (mtp_k > 0 && max_concurrent > 1) {
-                req_decode_batch = std::max(req_decode_batch, std::min(32, max_concurrent * (mtp_k + 1)));
+                req_decode_batch = std::max(req_decode_batch, std::min(xe2::kQ4ExactVerifyRows, max_concurrent * (mtp_k + 1)));
             }
             if (!dflash_dir.empty() && max_concurrent > 1 && max_concurrent <= 4) {
-                req_decode_batch = std::max(req_decode_batch, std::min(32, max_concurrent * (std::min(dflash_k, 7) + 1)));
+                req_decode_batch = std::max(req_decode_batch, std::min(xe2::kQ4ExactVerifyRows, max_concurrent * (std::min(dflash_k, 7) + 1)));
             }
         }
         if (prefill_chunk == 0 && !moe_cache.enabled && max_seq >= 4096 && l0.total_vram_bytes_ >= (20ULL << 30)) {
