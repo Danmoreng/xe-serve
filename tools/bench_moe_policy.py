@@ -120,8 +120,9 @@ def main() -> int:
                     "--kv-quant", "int8", "--no-vision", "--no-mtp", "--greedy", "--print-tokens",
                     "--no-update-check", "--moe-cache-slots", str(args.slots), "--moe-cache-policy", policy,
                 ]
+                cmd = ["timeout", str(args.timeout_s)] + cmd
                 if args.lock:
-                    cmd = ["flock", str(args.lock), "timeout", str(args.timeout_s)] + cmd
+                    cmd = ["flock", str(args.lock)] + cmd
                 print(f"run {kind} rep{rep} {policy}", flush=True)
                 t0 = time.time()
                 proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
