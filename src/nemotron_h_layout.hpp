@@ -1,0 +1,167 @@
+#pragma once
+// NemotronH checkpoint tensor map: the exact tensor inventory (name, dtype, shape) a nemotron_h checkpoint must hold
+// for a parsed config, and a header-only validator. No tensor bytes are read; callers pass names, dtypes and shapes
+// from safetensors headers. Every name maps to an engine key "<layer>.<block>.<slot>" so the future engine looks
+// tensors up by role, never by guessing from a shape.
+//
+// Names follow the checkpoint module tree of the public model code (backbone.layers.N.mixer.*, per-expert ModuleList
+// experts.E.up_proj / down_proj, gate.e_score_correction_bias):
+//   https://huggingface.co/nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16/blob/main/modeling_nemotron_h.py
+// GPTQ linear layout (quant_method gptq, sym, desc_act false): qweight I32 [K/8, N], qzeros I32 [K/G, N/8],
+// scales BF16 [K/G, N], g_idx I32 [K], for a linear with K inputs and N outputs and group size G.
+// MTP: the public code has no MTP module, so an MTP tensor set cannot be validated. All-absent is accepted and
+// reported (the engine must run without MTP); any `mtp.` tensor is rejected.
+#include "nemotron_h_config.hpp"
+
+#include <cstdint>
+#include <map>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace xe2 {
+
+struct NemotronHTensorSpec {
+    std::string name;   // checkpoint tensor name
+    std::string dtype;  // safetensors dtype string
+    std::vector<int64_t> shape;
+    std::string key;    // engine key, e.g. "L0.mamba.in_proj.qweight", "embed", "lm_head"
+};
+
+struct NemotronHTensorInfo {
+    std::string dtype;
+    std::vector<int64_t> shape;
+};
+
+namespace nemotron_h_layout_detail {
+
+inline void add(std::vector<NemotronHTensorSpec>& v, std::string name, const char* dtype, std::vector<int64_t> shape,
+                std::string key) {
+    v.push_back({std::move(name), dtype, std::move(shape), std::move(key)});
+}
+
+// One linear with K inputs and N outputs, stored as a BF16 weight [N, K] or as the four GPTQ tensors.
+inline void add_linear(std::vector<NemotronHTensorSpec>& v, const NemotronHConfig& c, const std::string& name,
+                       const std::string& key, int64_t K, int64_t N) {
+    if (c.quant == NemotronHQuant::None) {
+        add(v, name + ".weight", "BF16", {N, K}, key + ".weight");
+        return;
+    }
+    const int64_t G = c.quant_group_size;
+    add(v, name + ".qweight", "I32", {K / 8, N}, key + ".qweight");
+    add(v, name + ".qzeros", "I32", {K / G, N / 8}, key + ".qzeros");
+    add(v, name + ".scales", "BF16", {K / G, N}, key + ".scales");
+    add(v, name + ".g_idx", "I32", {K}, key + ".g_idx");
+}
+
+inline std::string shape_str(const std::vector<int64_t>& s) {
+    std::string o = "[";
+    for (size_t i = 0; i < s.size(); ++i) o += (i ? ", " : "") + std::to_string(s[i]);
+    return o + "]";
+}
+
+} // namespace nemotron_h_layout_detail
+
+inline std::vector<NemotronHTensorSpec> nemotron_h_expected_tensors(const NemotronHConfig& c) {
+    using namespace nemotron_h_layout_detail;
+    std::vector<NemotronHTensorSpec> v;
+    const int64_t H = c.hidden_size, V = c.vocab_size;
+    add(v, "backbone.embeddings.weight", "BF16", {V, H}, "embed");
+    add(v, "backbone.norm_f.weight", "BF16", {H}, "norm_f");
+    add(v, "lm_head.weight", "BF16", {V, H}, "lm_head");
+    for (int l = 0; l < c.num_layers; ++l) {
+        const std::string p = "backbone.layers." + std::to_string(l) + ".";
+        const std::string L = "L" + std::to_string(l) + ".";
+        add(v, p + "norm.weight", "BF16", {H}, L + "norm");
+        switch (c.layers[(size_t)l]) {
+        case NemotronHLayer::Mamba: {
+            const std::string m = p + "mixer.", k = L + "mamba.";
+            const int64_t heads = c.mamba_num_heads, I = c.mamba_inner(), CD = c.mamba_conv_dim();
+            add_linear(v, c, m + "in_proj", k + "in_proj", H, c.mamba_in_proj_n());
+            add_linear(v, c, m + "out_proj", k + "out_proj", I, H);
+            add(v, m + "conv1d.weight", "BF16", {CD, 1, c.conv_kernel}, k + "conv_w");
+            add(v, m + "conv1d.bias", "BF16", {CD}, k + "conv_b");
+            add(v, m + "A_log", "BF16", {heads}, k + "A_log");
+            add(v, m + "D", "BF16", {heads}, k + "D");
+            add(v, m + "dt_bias", "BF16", {heads}, k + "dt_bias");
+            add(v, m + "norm.weight", "BF16", {I}, k + "norm");
+            break;
+        }
+        case NemotronHLayer::Attention: {
+            const std::string m = p + "mixer.", k = L + "attn.";
+            add_linear(v, c, m + "q_proj", k + "q", H, c.q_dim());
+            add_linear(v, c, m + "k_proj", k + "k", H, c.kv_dim());
+            add_linear(v, c, m + "v_proj", k + "v", H, c.kv_dim());
+            add_linear(v, c, m + "o_proj", k + "o", c.q_dim(), H);
+            break;
+        }
+        case NemotronHLayer::Moe: {
+            const std::string m = p + "mixer.", k = L + "moe.";
+            add(v, m + "gate.weight", "BF16", {c.n_routed_experts, H}, k + "router");
+            add(v, m + "gate.e_score_correction_bias", "F32", {c.n_routed_experts}, k + "router_bias");
+            add_linear(v, c, m + "shared_experts.up_proj", k + "shared.up", H, c.shared_intermediate_size);
+            add_linear(v, c, m + "shared_experts.down_proj", k + "shared.down", c.shared_intermediate_size, H);
+            for (int e = 0; e < c.n_routed_experts; ++e) {
+                const std::string ep = m + "experts." + std::to_string(e) + ".", ek = k + "E" + std::to_string(e) + ".";
+                add_linear(v, c, ep + "up_proj", ek + "up", H, c.moe_intermediate_size);
+                add_linear(v, c, ep + "down_proj", ek + "down", c.moe_intermediate_size, H);
+            }
+            break;
+        }
+        }
+    }
+    return v;
+}
+
+struct NemotronHLayoutReport {
+    size_t expected = 0;
+    size_t matched = 0;
+    bool mtp_declared = false;  // config num_nextn_predict_layers == 1; on success the MTP tensors are absent
+    uint64_t bytes = 0;         // sum of matched tensor sizes from dtype x shape
+};
+
+// Validates a checkpoint tensor inventory against the config. Fails closed, naming the first offending tensor, on:
+// a missing tensor, a wrong dtype, a wrong shape, any tensor not in the map, and any `mtp.` tensor.
+inline NemotronHLayoutReport validate_nemotron_h_tensors(const NemotronHConfig& c,
+                                                         const std::map<std::string, NemotronHTensorInfo>& have) {
+    using nemotron_h_layout_detail::shape_str;
+    auto fail = [](const std::string& why) -> void {
+        throw std::runtime_error("NemotronH checkpoint: " + why + " (fail-closed)");
+    };
+    auto item = [](const std::string& dt) -> uint64_t {
+        if (dt == "F32" || dt == "I32") return 4;
+        if (dt == "BF16") return 2;
+        throw std::runtime_error("NemotronH checkpoint: unexpected dtype " + dt + " (fail-closed)");
+    };
+    NemotronHLayoutReport r;
+    r.mtp_declared = c.num_mtp_layers == 1;
+    for (const auto& kv : have) {
+        if (kv.first.rfind("mtp.", 0) == 0 || kv.first.find(".mtp.") != std::string::npos) {
+            fail("tensor '" + kv.first + "' belongs to an MTP layer, which has no public reference to validate against");
+        }
+    }
+    const std::vector<NemotronHTensorSpec> want = nemotron_h_expected_tensors(c);
+    r.expected = want.size();
+    for (const auto& s : want) {
+        auto it = have.find(s.name);
+        if (it == have.end()) fail("missing tensor '" + s.name + "'");
+        if (it->second.dtype != s.dtype) fail("tensor '" + s.name + "' dtype " + it->second.dtype + ", expected " + s.dtype);
+        if (it->second.shape != s.shape) {
+            fail("tensor '" + s.name + "' shape " + shape_str(it->second.shape) + ", expected " + shape_str(s.shape));
+        }
+        uint64_t n = item(s.dtype);
+        for (int64_t d : s.shape) n *= (uint64_t)d;
+        r.bytes += n;
+        ++r.matched;
+    }
+    if (have.size() != want.size()) {
+        std::map<std::string, bool> known;
+        for (const auto& s : want) known[s.name] = true;
+        for (const auto& kv : have) {
+            if (!known.count(kv.first)) fail("unexpected tensor '" + kv.first + "'");
+        }
+    }
+    return r;
+}
+
+} // namespace xe2
