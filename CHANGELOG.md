@@ -8,6 +8,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+- **Fail-closed input validation.** Malformed checkpoint headers, out-of-range environment variables and numeric
+  flags now stop startup with the offending value instead of being coerced. `XE_*` tuning variables are read by
+  `src/env_num.hpp`: an unset variable keeps its default, a set one must be a complete, in-range value, and the
+  boolean spellings are `0/1`, `true/false`, `yes/no`, `on/off` (previously every string except a literal `0`
+  counted as on, so `XE_NO_MTP=false` or `XE_NO_MTP= ` *enabled* the feature it was meant to disable).
+  `XE_VRAM_CAP_GIB=nan`, `=8x` and a set-but-empty `XE_VRAM_CAP_GIB` no longer silently leave VRAM uncapped;
+  `XE_NGRAM_CACHE_MB`, `XE_VISION_MAX_PIXELS`, `XE_DFLASH_COMPACT_V` and `XE_DFLASH_RING_V` reject out-of-range
+  values instead of being clamped. The Qwen4 n-gram PLE table loader bounds `num_rows` by the bytes the file
+  actually holds (a header claiming 2^63 rows used to wrap the size check and leave the gather indexing outside
+  a one-page mapping), and the safetensors header parser requires `dtype` to be a string, `shape` to be an array
+  of integers and `data_offsets` to be two integers.
+
 ## [0.12.0] - 2026-12-09
 
 > **Upgrading from `v0.11.x`?** Start with [`docs/AGENT-UPGRADE-v0.12.0.md`](docs/AGENT-UPGRADE-v0.12.0.md). All **25 AOT kernel modules** (**75 files** across `bmg_g21`, `bmg_g31`, and SPIR-V) compile with **`0 B` register spills**.

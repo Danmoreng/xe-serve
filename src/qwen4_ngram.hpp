@@ -28,6 +28,8 @@
 //   - mmap: demand-paged mmap + MADV_RANDOM (NO prefault, NO mlock, NO MADV_HUGEPAGE) + high-QD gather
 //   - auto: ram when MemAvailable >= table + 4 GiB (+ the routed-expert mirror when --moe-cache-slots is on), otherwise nvme (fallback mmap if O_DIRECT unavailable)
 
+#include "env_num.hpp"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -414,9 +416,8 @@ public:
         if (rmode.empty()) {
             if (const char* env_r = std::getenv("XE_NGRAM_RESIDENCY")) rmode = env_r;
         }
-        if (const char* env_c = std::getenv("XE_NGRAM_CACHE_MB")) {
-            long v = std::strtol(env_c, nullptr, 10);
-            if (v >= 16 && v <= 16384) cache_mb = (size_t)v;
+        if (std::getenv("XE_NGRAM_CACHE_MB") != nullptr) {
+            cache_mb = (size_t)env_int("XE_NGRAM_CACHE_MB", (long long)cache_mb, 16, 16384);
         }
         Qwen4NgramResidency req_mode = parse_residency(rmode);
 

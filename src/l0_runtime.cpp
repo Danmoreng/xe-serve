@@ -1,5 +1,6 @@
 #include <algorithm>
 #include "l0_runtime.hpp"
+#include "env_num.hpp"
 #include "vram_reserve.hpp"
 #include "spin_wait.hpp"
 #include <cstdlib>
@@ -235,8 +236,11 @@ L0Runtime::L0Runtime(int device_idx, ze_context_handle_t shared_ctx) {
         zeDeviceGetMemoryProperties(device_, &mem_cnt, mp.data());
         total_vram_bytes_ = mp[0].totalSize;
     }
-    if (const char* cap_env = std::getenv("XE_VRAM_CAP_GIB")) {
-        double cap_gib = std::atof(cap_env);
+    // Strict cap parsing: a set-but-empty or unparsable XE_VRAM_CAP_GIB stops startup instead of silently
+    // leaving VRAM uncapped (the old atof() turned "", "abc" and "nan" into 0.0 and "8x" into 8.0, and
+    // an out-of-range value such as "1e30" was an out-of-range float->uint64 conversion).
+    {
+        const double cap_gib = env_double("XE_VRAM_CAP_GIB", 0.0, 0.0, 1048576.0, EmptyIs::Error);
         if (cap_gib > 0.0) {
             uint64_t cap_bytes = (uint64_t)(cap_gib * 1073741824.0);
             if (total_vram_bytes_ == 0 || cap_bytes < total_vram_bytes_) {

@@ -25,6 +25,7 @@
 #include "sampler.hpp"
 #include "checkpoint_inspect.hpp"
 #include "cli_config.hpp"
+#include "env_num.hpp"
 #include "cli_repl.hpp"
 #include "qwen4_prefill_checkpoint.hpp"
 #include "qwen4_interleave_policy.hpp"
@@ -6183,8 +6184,8 @@ static int run_main(int argc, char** original_argv) {
     if (devices_csv == "all" || pp_auto) {
         std::vector<xe2::L0Runtime::GpuDeviceInfo> visible = xe2::L0Runtime::probe_devices();
         if (visible.empty()) throw std::runtime_error("--devices all / --pp auto found no Level Zero GPU (check /dev/dri/renderD* permissions)");
-        if (const char* cap_env = std::getenv("XE_VRAM_CAP_GIB")) {   // same simulated cap L0Runtime applies per device
-            const double cap_gib = std::atof(cap_env);
+        {   // same simulated cap L0Runtime applies per device, parsed the same strict way
+            const double cap_gib = xe2::env_double("XE_VRAM_CAP_GIB", 0.0, 0.0, 1048576.0, xe2::EmptyIs::Error);
             if (cap_gib > 0.0)
                 for (auto& d : visible) d.vram_bytes = std::min<uint64_t>(d.vram_bytes ? d.vram_bytes : UINT64_MAX, (uint64_t)(cap_gib * 1073741824.0));
         }
@@ -6458,8 +6459,7 @@ static int run_main(int argc, char** original_argv) {
         int chunk = (prefill_chunk > 0) ? prefill_chunk : ((max_seq >= 2048) ? 2048 : 1024);
         if (moe_cache.enabled && prefill_chunk == 0) {
             // Prefill scratch grows with the chunk; the cache wants the VRAM for expert slots instead.
-            const char* cap_env = std::getenv("XE_VRAM_CAP_GIB");
-            chunk = (cap_env != nullptr && std::atof(cap_env) <= 10.0) ? 512 : 1024;
+            chunk = (xe2::env_double("XE_VRAM_CAP_GIB", 0.0, 0.0, 1048576.0, xe2::EmptyIs::Error) <= 10.0) ? 512 : 1024;
         }
         if (moe_cache.enabled) {
             // VRAM the slots must leave free for allocations made after the engine: Vision (~1.0 GiB) and the DFlash drafter.

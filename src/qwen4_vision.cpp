@@ -1,4 +1,5 @@
 #include "qwen4_vision.hpp"
+#include "env_num.hpp"
 #include "json_mini.hpp"
 
 #include <algorithm>
@@ -498,9 +499,8 @@ void load_vision_config_from_dir(const std::string& dir, Qwen4VisionConfig& cfg)
         } catch (...) {
         }
     }
-    if (const char* env_mp = std::getenv("XE_VISION_MAX_PIXELS")) {
-        int mp = std::atoi(env_mp);
-        if (mp >= 65536 && mp <= 16777216) cfg.max_pixels = mp;
+    if (std::getenv("XE_VISION_MAX_PIXELS") != nullptr) {
+        cfg.max_pixels = (int)env_int("XE_VISION_MAX_PIXELS", cfg.max_pixels, 65536, 16777216);
     }
 }
 
