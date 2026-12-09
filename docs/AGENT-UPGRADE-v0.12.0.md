@@ -47,7 +47,7 @@ Math is exact FP32 `y += scale * B @ (A @ x)`; base quantized weights remain unc
 Two 0-spill OpenCL kernels implement the A projection and fused B add. CPU coverage validates all ten projections, PEFT prefix variants, rejection paths, random nonzero-`B` FP32 reference math, and bit-identical output for zero `B`.
 
 ### B. Split-KV attention stage-2 reduce optimization (`3.51×` kernel)
-`attn_gqa_bf16_stage2` now unrolls complete 16-split blocks while preserving split order and bit-identical output. The focused kernel measurement improved `18.645 -> 5.312 µs` (`3.51×`, `ndiff = 0`), corresponding to the measured `+1.54%` end-to-end decode improvement in the original validation workload. The rebuilt AOT pack remains at `0 B` spills on `bmg_g21` and `bmg_g31`.
+`attn_gqa_bf16_stage2` now unrolls complete 16-split blocks while preserving split order and bit-identical output. The focused kernel measurement improved `18.645 -> 5.312 µs` (`3.51×`, `ndiff = 0`), but the public release evidence does not record the measurement hardware, so treat it as a kernel microbenchmark rather than a card-specific receipt. The referenced `+1.54%` end-to-end decode improvement likewise lacks a public hardware-shaped receipt and is not reproduced here as a card claim. The rebuilt AOT pack remains at `0 B` spills on `bmg_g21` and `bmg_g31`.
 
 ### C. 10-skill contributor pack and hash-locked Intel XPU skill sync
 The repository now includes a 10-skill contributor pack under `skills/` covering contracts, architecture, kernel PRs, speculative decoding, KV/prefix cache, quantization/MoE offload, serving protocols, multi-GPU/graph replay, model bring-up, and the vendored public Intel XPU inference optimization skill.
@@ -80,4 +80,4 @@ cmake --build build -j --target test_qwen4_lora_cpu
 ./build/test_qwen4_lora_cpu
 ```
 
-Older upgrade hops remain available in [`docs/AGENT-UPGRADE-v0.11.0.md`](AGENT-UPGRADE-v0.11.0.md) and earlier files.
+Older upgrade hops remain available in [`docs/AGENT-UPGRADE-v0.11.1.md`](AGENT-UPGRADE-v0.11.1.md), [`docs/AGENT-UPGRADE-v0.11.0.md`](AGENT-UPGRADE-v0.11.0.md), and [`docs/AGENT-UPGRADE-v0.10.0.md`](AGENT-UPGRADE-v0.10.0.md). Operators moving directly from `v0.10.0` should read the chain in order: `v0.10.0` -> `v0.11.0` -> `v0.11.1` -> `v0.12.0`.
