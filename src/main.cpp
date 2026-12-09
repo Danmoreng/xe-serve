@@ -6615,7 +6615,9 @@ static int run_main(int argc, char** original_argv) {
         int chunk = (prefill_chunk > 0) ? prefill_chunk : ((max_seq >= 2048) ? 2048 : 1024);
         if (moe_cache.enabled && prefill_chunk == 0) {
             // Prefill scratch grows with the chunk; the cache wants the VRAM for expert slots instead.
-            chunk = (xe2::env_double("XE_VRAM_CAP_GIB", 0.0, 0.0, 1048576.0, xe2::EmptyIs::Error) <= 10.0) ? 512 : 1024;
+            // Unset or 0 means no cap (as in L0Runtime), so only a real cap of at most 10 GiB shrinks the chunk.
+            const double cap_gib = xe2::env_double("XE_VRAM_CAP_GIB", 0.0, 0.0, 1048576.0, xe2::EmptyIs::Error);
+            chunk = (cap_gib > 0.0 && cap_gib <= 10.0) ? 512 : 1024;
         }
         if (moe_cache.enabled) {
             // VRAM the slots must leave free for allocations made after the engine: Vision and the DFlash drafter.
