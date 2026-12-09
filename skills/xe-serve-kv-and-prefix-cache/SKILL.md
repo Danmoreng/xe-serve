@@ -46,7 +46,7 @@ Qwen4 full attention is not one uniform sparse path:
 - `Qwen4Engine::depth_bucket` buckets positions as `<128`, `<2051`, `<8192`, `<32768`, `<65536`, and deeper.
 - Position `2051` is the first sparse position. `q4_qsa_chunk_shape` in `src/qwen4_step_graph.hpp` computes `m_dense` for leading rows of a chunk that straddles that boundary and computes the exact score stride.
 - `q4_qsa_replay_shape` widens score stride to a power of two for replayed graphs. Widening changes storage location, not values, because score kernels stop at each query's own position.
-- `qwen4_qsa_score_stride` in `src/qwen4_qsa_score_stride.hpp` supplies bucket-stable caps `{512, 512, 2048, 8192, 16384, 262144}` or an exact stride for a position-specific submission.
+- `qwen4_qsa_score_stride` in `src/qwen4_qsa_score_stride.hpp` supplies bucket-stable caps `{512, 512, 2048, 8192, 16384, 262144}`; prefill chunks take `q4_qsa_chunk_shape` (exact) or `q4_qsa_replay_shape` (power-of-two, recorded lists) from `src/qwen4_step_graph.hpp`.
 - `qwen4_idx_q_tile` in `src/qwen4_idx_rows.hpp` sizes indexer query tiles so `[rows, score_stride]` FP32 scores fit a 12 MiB L2 target while retaining the old fixed tile floors at large strides.
 
 A chunk-boundary, depth-bucket, or stride change can invalidate recorded command lists. Include `M`, slot, bucket, lm-head/verify mode, QSA shape, and staging bank in graph keys exactly as `Q4StepGraphKey` does; never key only by depth.
