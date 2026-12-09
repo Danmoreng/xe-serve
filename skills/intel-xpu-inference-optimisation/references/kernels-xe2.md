@@ -170,7 +170,7 @@ All figures cite `xe-serve v0.11.0 CHANGELOG.md` unless another file is named.
 - **QSA XMX prefill v3:** double-buffered one-barrier SLM, 256-byte subgroup block IO, D-half QK split (`384 -> 256` DPAS/WG), and sparse-index prefetch four tiles ahead: `173 -> 53.4 ms` at 8K (`3.2x`) and `255 -> 81.1 ms` at 32K (`3.1x`).
 - **Low-GRF decode:** zero-SLM/zero-barrier `qwen4_i8_row_decode_nosplit` uses 8 N-blocks/WG and two-stage pipelined weight reads; Split-K4 HC uses 4 KiB SLM plus 32 KiB L2 partials and removes atomics (`-14.4%` HC at `M=8`).
 - **DFlash-2 XMX block attention:** `q4df_block_attn_xmx_bf16` uses 32 KiB double-buffered SLM and processes all `B <= 8` query rows per 8-head GQA tile, removing 8× redundant sliding-window K/V reads (`+9.1%` CLI 8K decode; `+15.3%` short `C=2`; `+28.8%` 6.4K `C=2`).
-- **High concurrency:** 13 pointer-table multi-slot kernels and small-M HC acceleration lift `C=32` continuous batching to **`688.3 tok/s`** (`+33.4%`, `ndiff = 0`).
+- **High concurrency:** 13 pointer-table multi-slot kernels and small-M HC acceleration lifted `C=32` continuous batching to `688.3 tok/s` (`+33.4%`) in `xe-serve` `v0.10.0`. That figure used non-exact `M > 8` kernels and did not meet `ndiff = 0`; it is retracted and superseded in `v0.13.0` by the exact-row decode path (`C=16` `-5.3%`, `C=32` `-12.7%` aggregate).
 
 ### 4.3a v0.9/v0.10 system-level numbers that change kernel priorities
 
