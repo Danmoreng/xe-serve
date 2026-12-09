@@ -35,7 +35,7 @@ All protocols converge into one validated OpenAI-shaped generation pipeline. `sr
 - system-prefix cache breakpoint calculation;
 - optional structured `response_format` construction.
 
-All validation failures intended for clients are HTTP 400. Do not turn malformed client input into a 500, and do not accept unsupported knobs silently.
+All validation failures intended for clients are HTTP 400. Do not turn malformed client input into a 500, and do not accept unsupported knobs silently. A knob of the wrong JSON type is a 400, never a default (`null` means unset); `n`/`best_of` other than 1, `echo`, `suffix` and a `stop` list over 16 strings or 1,024 bytes are 400 too. Every route parses the whole body with `JsonParser::parse_document`; `JsonParser::parse` ignores trailing data and is for trusted files only. With `--api-key`, `read_http_request` answers 401 from the headers before it buffers a body.
 
 Legacy OpenAI `functions` support is deliberately absent. The correct error is the existing migration message telling callers to use `tools` / `tool_choice`.
 
@@ -50,6 +50,8 @@ Legacy OpenAI `functions` support is deliberately absent. The correct error is t
 3. visible-text stop-string filtering;
 4. tool-call stream parsing;
 5. protocol-specific SSE encoding.
+
+SSE headers go out before the engine runs, so a backend failure arrives as an error event inside a `200` stream. `note_failure` in `handle_request` logs it and counts `xe_serve_requests_failed_total` for all four protocols; the OpenAI stream ends after the `server_error` chunk with no `[DONE]` (the success terminator).
 
 Do not reorder these stages. A partial UTF-8 sequence or partial control tag must never leak to a client. `partial_tag_suffix` in `src/tokenizer.cpp` exists to hold split tags across token pieces.
 
@@ -143,6 +145,7 @@ Narrow tests first:
 - `tests/test_protocols_and_agent.cpp` — GPU-free Anthropic Messages and OpenAI Responses adapter translation/SSE tests;
 - `tests/test_structured_output.cpp` — structured output stack;
 - `tests/test_http_pool.cpp` — HTTP worker/SSE lifecycle and structured-output interaction coverage.
+- `tests/test_http_boundary_cpu.cpp` — GPU-free request validation, JSON strictness, auth-before-body, backend-failure reporting; runs the real server against a stub backend (client in `tests/http_test_client.hpp`), and is in CI.
 
 Then run:
 
