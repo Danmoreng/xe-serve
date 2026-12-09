@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #pragma once
 // Gemma-4 text config: parsing, fail-closed geometry checks and small pure helpers shared by the engine,
 // the DFlash drafter and the CPU tests. No Level-Zero dependency.

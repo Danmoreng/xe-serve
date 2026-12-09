@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // Unit & fuzz test for Qwen4NgramTable O_DIRECT NVMe residency (LM4_GLOBAL_ROW128 & INT8_ROW128).
 // Verifies bit-exact parity between NVME (gather_nvme_prefill + decode_row_to_bf16) and RAM across
 // small/large chunk sizes (M=1..512), non-power-of-two cache slot counts, page-straddling rows,

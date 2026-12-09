@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #include "checkpoint_inspect.hpp"
 
 #include "hadamard_signs.hpp"

@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 xe-serve contributors
+
 """GPU qualification for Qwen4 DFlash-2 with two serving slots (requires a checkpoint)."""
 
 import argparse

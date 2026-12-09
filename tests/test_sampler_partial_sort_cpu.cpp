@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // Full-vocabulary sampling keeps only the top_k candidates. Sampler::build_dist selects them with a partial sort;
 // this test checks that it draws exactly the tokens the previous full sort drew, for the same seed, over random
 // rows with ties, non-finite logits, penalties, min_p, top_p and every top_k regime, and reports the cost per row.

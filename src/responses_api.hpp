@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #pragma once
 // OpenAI Responses API adapter: POST /v1/responses (the wire format of newer coding-agent CLIs).
 //

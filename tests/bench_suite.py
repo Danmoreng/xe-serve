@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 xe-serve contributors
+
 """Reproducible benchmark suite for xe-serve v0.2.0 (frozen Code / Math / Explain prompts)."""
 import argparse
 import re

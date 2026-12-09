@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 xe-serve contributors
+
 """Keeps hand-written kernel lists in step with the code. No GPU or ocloc needed.
 
 1. install.sh requires exactly the modules kernels/build_all.sh builds.

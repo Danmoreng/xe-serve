@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // GPU-free test of how the Qwen3 hybrid engine dispatches a speculative verify batch (src/qwen3_hybrid_layout.hpp):
 // which GEMM path every M takes, that the activation scratch holds it, the KV cache size per --kv-quant, and the split
 // count of each recorded graph.

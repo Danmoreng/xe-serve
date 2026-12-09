@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // CPU-only tests for the chat reasoning state (Tokenizer::chat_prompt_reasoning) and the
 // reasoning/content splitter that the HTTP server and CLI feed generated text through.
 //

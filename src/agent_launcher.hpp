@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #pragma once
 // Thin coding-agent launcher: `xe-serve agent <harness>` (alias `launch`),
 // `xe-serve env <harness>`, and `xe-serve stop`.

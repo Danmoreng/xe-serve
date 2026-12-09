@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #pragma once
 // Host-resident & Low-RAM NVMe-backed Qwen4 Per-Layer N-gram Embedding (PLE) table & O(1) exact hasher.
 // Supports:

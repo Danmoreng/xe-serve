@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // CPU-only unified KV-pool concurrency test. Level Zero is fault-injected below;
 // no GPU or driver is required.
 #include "../src/l0_runtime.hpp"

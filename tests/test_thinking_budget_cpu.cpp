@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // GPU-free unit tests for xe2::ThinkingBudget and parse_thinking_token_budget (RFC #24).
 //
 //   g++ -std=c++20 -O2 -Wall -Wextra -Isrc tests/test_thinking_budget_cpu.cpp -o /tmp/test_thinking_budget_cpu && /tmp/test_thinking_budget_cpu

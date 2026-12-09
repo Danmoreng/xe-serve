@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // CPU-only checks for dense Gemma-4 (google/gemma-4-12B-it) support and its DFlash drafter:
 //   1. Gemma-4 config parsing: dense vs MoE detection and the fail-closed geometry / config checks.
 //   2. decode_bucket boundaries (a verify batch is bit-exact with serial decode only inside one bucket).

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #include "json_mini.hpp"
 #include <fstream>
 #include "inkling2_dspark.hpp"

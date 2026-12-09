@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // CPU reference checks for the ManifoldKV row contract, Lloyd-Max codebooks, packing order,
 // and the orthonormal FWHT-256 used by kernels/qwen4_kv_manifold.cl. No GPU or Level-Zero runtime
 // (the header include only needs the usual Level-Zero development headers at compile time).

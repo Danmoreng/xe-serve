@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 xe-serve contributors
+
 """
 xe-serve Release Smoke Matrix — one-command pre-release verification covering:
   S1. Static & CPU gates (audit_static.py + all 5 C++ CPU unit suites incl. NVMe PLE fuzz)
@@ -115,7 +118,7 @@ def main():
 
     # S1a: Static audit
     rc, out, err, dt = run_cmd([sys.executable, str(ROOT / "tests" / "audit_static.py")])
-    record("S1a.static_audit", rc == 0, "6/6 static gates" if rc == 0 else (err or out)[-200:], dt)
+    record("S1a.static_audit", rc == 0, "8/8 static gates" if rc == 0 else (err or out)[-200:], dt)
 
     # S1b: All C++ CPU unit tests (including COW Tier-2, reasoning splitter, thinking budget, tool call, NVMe PLE fuzz)
     t_cpu0 = time.time()

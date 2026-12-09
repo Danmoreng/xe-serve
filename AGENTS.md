@@ -10,7 +10,7 @@ Standalone C++20 Level-Zero inference engine with custom 0-spill Xe2 (Battlemage
 - `kernels/` — OpenCL C sources + AOT packs (`*_bmg_g21.bin`, `*_bmg_g31.bin`, `*.spv`) built via `kernels/build_all.sh`.
 - `tools/` — `xe_census.py` (unified safetensors/GGUF effective-bpw census & fit table), `convert_ngram_lm4.py`, `quantize_gemma4_12b_xebit4.py` (dense `gemma-4-12B-it` BF16 -> `XeBit4`).
 - `docs/` — `AGENT-UPGRADE-v0.5.0.md` to `AGENT-UPGRADE-v0.10.0.md` (per-version upgrade guides & checklists), `QUANTIZATION-TIERS.md` (4-tier ladder & GPU picker), `BENCHMARKS.md`, `DRAFTING-ARCHITECTURE.md`, `CASCADIA.md` (when to use open-source Cascadia, shared vs separate files, planned Cascadia-side adapter; OSS `labscommunity/cascadia` only).
-- `tests/` — `audit_static.py` (6 static gates), `release_smoke_matrix.py`, unit tests (`test_*.cpp`), `test_tool_calling.py`.
+- `tests/` — `audit_static.py` (8 static gates), `release_smoke_matrix.py`, unit tests (`test_*.cpp`), `test_tool_calling.py`.
 - `CHANGELOG.md` — Keep-a-Changelog release history. Update on every user-visible change.
 
 ## Setup & build (Linux native)

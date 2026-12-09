@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // GPU-free checks for the EOS id lookup (src/eos_ids.hpp, header-only, no Level Zero).
 //
 //   g++ -std=c++20 -O2 -Wall -Wextra -Isrc tests/test_eos_ids_cpu.cpp -o /tmp/test_eos_ids_cpu && /tmp/test_eos_ids_cpu

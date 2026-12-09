@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // GPU-free test of the host tiers of the routed-expert cache (src/qwen4_moe_tiers.hpp).
 //   g++ -std=c++20 -O2 -Wall -Wextra -Isrc -pthread tests/test_moe_tiers_cpu.cpp -o test_moe_tiers_cpu
 //   XE_TIER_TEST_DIR=<dir on a real disk> ./test_moe_tiers_cpu     (default: the current directory; tmpfs has no O_DIRECT)

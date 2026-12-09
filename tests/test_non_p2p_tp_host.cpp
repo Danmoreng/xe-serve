@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // Bit-exact GPU regression for non-P2P GPU-direct Host-USM TP collectives (zero CPU sync, zero PCIe AtomicOp).
 // Exercises the Host-USM TP kernels (ar_host_small, hc_ar_host_fused [i8 + W8A16], tp_sum2,
 // rs_host_pipe, ag_host_pipe, copy+barrier_host+ar_host_reduce, and 80x-AR L0 command-list replay)

@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 xe-serve contributors
+
 """GPU-free API-key tests for the OpenAI HTTP server (--api-key / XE_API_KEY).
 
 Builds tests/http_mock_server.cpp (the real src/http_server.cpp with a stub backend) and checks which

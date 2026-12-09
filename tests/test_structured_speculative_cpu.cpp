@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // Parity of grammar-constrained speculative verify with serial structured decode (CPU only).
 //
 // The "target model" is a pure function of the token history, so verify row i of a speculative step holds exactly

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // Bit-exact CPU verification for Single-Pass M=9..16 Verify (Grouped MoE + W8A16 Decode HC + Router).
 //
 // Compile & run:

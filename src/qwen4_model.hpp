@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #pragma once
 // Native Qwen4-35B-A3B Xe2 Level-Zero Inference Engine (ADR-008)
 // Supports XeBit4, XeBit3.6m, XeBit3, and R0 (BF16 dense) checkpoints,

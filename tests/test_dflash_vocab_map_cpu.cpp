@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // GPU-free checks for the Qwen4 DFlash compact-head vocab map
 // (src/qwen4_dflash2.hpp: load, plan, ring seed, LRU eviction, remap, sidecar resolve).
 //

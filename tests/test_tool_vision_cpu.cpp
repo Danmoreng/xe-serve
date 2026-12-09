@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // CPU-only regression for Issue #46: images inside role="tool" messages.
 //
 // The chat request goes through the real OpenAI request parser (prepare_openai_request) with a stub

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // GPU-free regression for the JSON/SSE `timings` object and the Prometheus decode counters.
 // `predicted_per_second` counts only tokens produced inside `predicted_ms`: the first completion
 // token comes from prefill. `predicted_n` stays the full completion count.

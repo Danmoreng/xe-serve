@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // GPU-free residency planner for the Qwen4 routed-expert cache (--moe-cache-slots).
 //
 // Every residency decision lives here; the engine only applies the plans (copies, slot ids, tiles). That keeps the

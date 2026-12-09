@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #pragma once
 // Shared helpers for the protocol adapters (anthropic_api.hpp, responses_api.hpp).
 //

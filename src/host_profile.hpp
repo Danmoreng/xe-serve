@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #pragma once
 // Opt-in host phase timing (XE_SERVE_HOST_PROFILE=1). Phase times are exclusive: entering a nested phase stops the
 // outer phase's clock, so the phases plus `other` add up to the wall time of the window. Each thread has its own

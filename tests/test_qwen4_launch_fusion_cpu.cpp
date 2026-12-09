@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // Bit-exact CPU verification for Wave-2 Qwen4 Kernel Launch Diet & Glue Fusions (M = 1 and M = 2..8).
 //
 // Compile & run:

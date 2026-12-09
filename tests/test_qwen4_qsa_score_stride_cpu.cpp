@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // c++ -std=c++20 -Isrc tests/test_qwen4_qsa_score_stride_cpu.cpp -o /tmp/qsa-score-test && /tmp/qsa-score-test
 #include "qwen4_qsa_score_stride.hpp"
 

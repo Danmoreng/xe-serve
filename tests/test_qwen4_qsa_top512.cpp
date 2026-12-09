@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // QSA top-512 GPU regression for the radix fast path and the large tie-bucket fallback.
 // Build from the repository root with the Level Zero SDK:
 //   g++ -std=c++20 -O2 -Isrc tests/test_qwen4_qsa_top512.cpp src/l0_runtime.cpp -lze_loader -pthread -o /tmp/test_qwen4_qsa_top512

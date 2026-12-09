@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // CPU fault injection: construct two real L0Runtime objects, then fail the model
 // open. The shared context must outlive all queues and lists, even on unwind.
 // Build: g++ -std=c++20 -O1 -Isrc -ffunction-sections -fdata-sections tests/test_qwen4_tp_ctor.cpp src/{qwen4_model,l0_runtime,safetensors}.cpp -Wl,--gc-sections -lze_loader -pthread -o /tmp/test_qwen4_tp_ctor

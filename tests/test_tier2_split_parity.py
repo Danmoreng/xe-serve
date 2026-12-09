@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 xe-serve contributors
+
 """Cold-run parity of the Tier-2 prefix cache on Qwen4-35B-A3B (GPU + model required).
 
 What it guards

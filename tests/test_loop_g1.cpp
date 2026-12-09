@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // Gate G1: Direct op-level parity + M-invariance check for kernels/qwen4_loop.cl
 // against exact FP32 CPU reference (single BF16 RNE rounding at the end).
 #include "../src/l0_runtime.hpp"

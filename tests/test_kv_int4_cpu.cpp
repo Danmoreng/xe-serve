@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // CPU accuracy test for --kv-quant int4 (kernels/qwen4_kv_int4.cl): attention output with BF16 KV vs
 // INT8 KV vs packed group-32 INT4 KV on synthetic RMS-normed, partially rotated Q/K and heavy-tailed V.
 // The quantizers repeat the store kernels' arithmetic. Synthetic data: it ranks the formats, it does

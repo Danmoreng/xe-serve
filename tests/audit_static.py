@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 xe-serve contributors
+
 """Permanent static reliability & ABI gate for xe-serve.
 
 Catches:
@@ -7,6 +10,9 @@ Catches:
 3. C++ -Wall -Wextra -Wuninitialized warnings across src/*.cpp.
 4. install.sh bash syntax errors.
 5. Private host paths or LAN addresses accidentally leaked into public files.
+6. Async h2d(.data()) host-vector lifetimes.
+7. Docker build context, kernel-file count, and version parity.
+8. SPDX license header on every tracked source file (fix: python3 tests/add_spdx_headers.py).
 """
 import glob
 import os
@@ -17,6 +23,8 @@ import sys
 import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "tests"))
+import add_spdx_headers  # noqa: E402
 
 
 def check_macro_self_shadowing():
@@ -263,6 +271,16 @@ def check_docker_and_release_parity():
     )
 
 
+def check_spdx_headers():
+    missing = add_spdx_headers.missing_headers()
+    if missing:
+        raise AssertionError(
+            "Source files without an SPDX-License-Identifier header (run python3 tests/add_spdx_headers.py):\n  "
+            + "\n  ".join(missing[:40])
+        )
+    print(f"[PASS] SPDX license header check ({len(add_spdx_headers.tracked_sources())} tracked source files)")
+
+
 if __name__ == "__main__":
     check_macro_self_shadowing()
     check_kernel_abi()
@@ -271,4 +289,5 @@ if __name__ == "__main__":
     check_privacy()
     check_h2d_lifetimes()
     check_docker_and_release_parity()
+    check_spdx_headers()
     print("ALL STATIC STABILITY GATES PASSED!")

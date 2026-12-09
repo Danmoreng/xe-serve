@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #pragma OPENCL FP_CONTRACT OFF
 // Optimized Xe2 Battlemage OpenCL C kernels for xe2-serve (0-spill verified).
 

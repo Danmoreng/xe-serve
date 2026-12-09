@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #include "safetensors.hpp"
 #include "json_mini.hpp"
 #ifndef XE_SAFETENSORS_CPU_ONLY

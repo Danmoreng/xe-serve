@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #include "../src/cli_config.hpp"
 #include "../src/cli_repl.hpp"
 #include "../src/qwen4_prefill_checkpoint.hpp"

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // CPU unit tests for the TP-sharded Qwen4 DFlash-2 drafter helpers (src/qwen4_dflash2_tp.hpp):
 // geometry checks, BF16/INT8/W4 weight slicing, compact-head partitioning and ring routing,
 // vocab-parallel top-k merge and the host candidate-selector scorer.

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // GPU-free unit tests for Anthropic Messages API, OpenAI Responses API,
 // /v1/capabilities, --api-key auth, --idle-exit duration parsing, update-check
 // opt-outs, auto max-seq context sizing, and coding-agent launcher plans.

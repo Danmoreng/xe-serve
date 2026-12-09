@@ -8,6 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **Attribution hardening:** `NOTICE` (Apache-2.0 section 4(d) text, third-party items), an `SPDX-License-Identifier: Apache-2.0` header on every tracked source file under `src/`, `kernels/`, `tests/` and `tools/` (`tests/add_spdx_headers.py` adds them idempotently), and a new static gate 8 in `tests/audit_static.py` that fails when one is missing. The headers change the `kernels/*.cl` text, so the `install.sh` kernel source stamp changes: rebuild and re-pin the kernel pack at release. Compiled kernel outputs (`.spv`, `bmg_g21`, `bmg_g31`) are byte-identical with and without the header (25 modules, 100 files, `ocloc` build).
+
 ## [0.12.0] - 2026-12-09
 
 > **Upgrading from `v0.11.x`?** Start with [`docs/AGENT-UPGRADE-v0.12.0.md`](docs/AGENT-UPGRADE-v0.12.0.md). All **25 AOT kernel modules** (**75 files** across `bmg_g21`, `bmg_g31`, and SPIR-V) compile with **`0 B` register spills**.

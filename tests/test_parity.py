@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 xe-serve contributors
+
 """Parity & logit verification suite for xe-serve (Inkling-2-Mini, Gemma-4, Qwen3.8, Nanbeige4.3)."""
 import argparse
 import re

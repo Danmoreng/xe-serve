@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #include "qwen3_dflash2.hpp"
 #include "qwen3_hybrid_layout.hpp"
 #include "hadamard_signs.hpp"

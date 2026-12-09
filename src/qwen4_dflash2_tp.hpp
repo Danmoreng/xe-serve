@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #pragma once
 // Pure-CPU helpers for the tensor-parallel (XE_DFLASH_TP=1) Qwen4 DFlash-2 drafter.
 // Shared verbatim by src/qwen4_dflash2.cpp and tests/test_qwen4_dflash2_tp_cpu.cpp (no Level-Zero dependency).

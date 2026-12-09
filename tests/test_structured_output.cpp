@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #include "../src/json_mini.hpp"
 #include "../src/structured_output.hpp"
 #include "../src/sampler.hpp"

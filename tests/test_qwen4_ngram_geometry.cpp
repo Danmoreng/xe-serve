@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // CPU golden test for the width-parameterized Qwen4 n-gram PLE table (src/qwen4_ngram.hpp).
 // No GPU, no Level Zero. Writes synthetic tables to a temp directory and checks:
 //   - v1 header (16 heads = 2 x 8, Qwen4-35B-A3B, ple_embed_dim 2048) still gathers exactly as before,

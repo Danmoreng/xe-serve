@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #include <algorithm>
 #include "l0_runtime.hpp"
 #include "vram_reserve.hpp"
