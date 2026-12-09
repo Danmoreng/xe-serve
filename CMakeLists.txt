@@ -67,3 +67,11 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_nemotron_h_layout_cpu.cpp")
     target_compile_options(test_nemotron_h_layout_cpu PRIVATE -O2 -Wall -Wextra)
     target_compile_definitions(test_nemotron_h_layout_cpu PRIVATE XE_SAFETENSORS_CPU_ONLY)
 endif()
+
+# NemotronH routed relu^2 expert kernels on one GPU (synthetic xebit4_mixed weights; needs Level Zero and a kernel dir).
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_nemotron_h_moe_gpu.cpp")
+    add_executable(test_nemotron_h_moe_gpu EXCLUDE_FROM_ALL tests/test_nemotron_h_moe_gpu.cpp src/l0_runtime.cpp)
+    target_include_directories(test_nemotron_h_moe_gpu PRIVATE src)
+    target_compile_options(test_nemotron_h_moe_gpu PRIVATE -O2 -Wall -Wextra)
+    target_link_libraries(test_nemotron_h_moe_gpu PRIVATE ze_loader Threads::Threads)
+endif()
