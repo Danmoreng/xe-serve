@@ -20,11 +20,27 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq g++ cmake libze-dev python3
 
+      - name: Run CPU suites that existed before this job did (speculative verify rows, EOS ids, sampler penalties)
+        run: |
+          set -euo pipefail
+          GC="-ffunction-sections -fdata-sections -Wl,--gc-sections"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Isrc tests/test_eos_ids_cpu.cpp -o /tmp/t_eos
+          /tmp/t_eos
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Isrc tests/test_qwen3_verify_cpu.cpp -o /tmp/t_q3v
+          /tmp/t_q3v
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Isrc tests/test_sampler_unit.cpp -o /tmp/t_su
+          /tmp/t_su
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Isrc tests/test_dflash_ext_cpu.cpp -lpthread -o /tmp/t_dext
+          /tmp/t_dext
+          rm -f /tmp/t_eos /tmp/t_q3v /tmp/t_su /tmp/t_dext
+
       - name: Run 7 static stability, ABI, DMA, Docker-context & hygiene gates
         run: |
           python3 tests/audit_static.py
           python3 tests/test_kernel_manifest.py
           python3 tests/test_async_prefix_snapshot_protocol.py
+          python3 tests/test_kernel_spill_gate.py
+          python3 tests/test_install_pack_pin.py
 
       - name: Build & run all C++20 CPU unit suites (-Werror)
         run: |
@@ -72,6 +88,10 @@ jobs:
           /tmp/t_ho
           g++ -std=c++20 -O2 -Wall -Wextra -Werror $GC -Isrc tests/test_cli_serving.cpp $SRC -lpthread -o /tmp/t_cli
           /tmp/t_cli
-          rm -f /tmp/t_kv /tmp/t_ho /tmp/t_cli
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror $GC -Isrc tests/test_cli_validation_cpu.cpp $SRC -lpthread -o /tmp/t_cliv
+          /tmp/t_cliv
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror $GC -Isrc tests/test_http_frame_sse_cpu.cpp -lpthread -o /tmp/t_hfs
+          /tmp/t_hfs
+          rm -f /tmp/t_kv /tmp/t_ho /tmp/t_cli /tmp/t_cliv /tmp/t_hfs
           rm -f /tmp/t_so /tmp/t_ss
           rm -f /tmp/t_i8 /tmp/t_rs /tmp/t_tb /tmp/t_tcr /tmp/t_ng /tmp/t_sps /tmp/t_ple /tmp/t_hp /tmp/t_vr /tmp/t_mf /tmp/t_qs /tmp/t_lb
