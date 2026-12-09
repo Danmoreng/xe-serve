@@ -14,6 +14,7 @@
 #include <fstream>
 #include <limits>
 #include <map>
+#include <regex>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -320,9 +321,44 @@ inline bool is_supported_target_name(const std::string& t) {
 }
 
 inline bool is_all_dense_target_regex(const std::string& t) {
-    // Exact PEFT regex shipped by wolfiesch/Qwen4-35B-A3B-omp-v3-lora. It covers precisely the
-    // ten supported dense modules and no routed expert, embedding or lm_head module.
-    return t == "model\\.language_model\\.layers\\.\\d+\\.(self_attn\\.(q_proj|k_proj|v_proj|o_proj)|linear_attn\\.(in_proj_qkv|in_proj_z|out_proj)|mlp\\.shared_expert\\.(gate_proj|up_proj|down_proj))";
+    // PEFT may express targets as one regex rather than a leaf-module array. Validate behaviorally:
+    // the regex must compile, match at least one supported dense projection path, and match none of
+    // the fail-closed expert/embedding/lm_head paths. Tensor keys themselves are still strictly
+    // parsed and shape-checked later, so a broad prefix such as `.*` cannot smuggle a module in.
+    if (!is_supported_target_name(t)) {
+        try {
+            const std::regex re(t);
+            static const char* supported[] = {
+                "model.language_model.layers.39.self_attn.q_proj",
+                "model.language_model.layers.39.self_attn.k_proj",
+                "model.language_model.layers.39.self_attn.v_proj",
+                "model.language_model.layers.39.self_attn.o_proj",
+                "model.language_model.layers.0.linear_attn.in_proj_qkv",
+                "model.language_model.layers.0.linear_attn.in_proj_z",
+                "model.language_model.layers.0.linear_attn.out_proj",
+                "model.language_model.layers.0.mlp.shared_expert.gate_proj",
+                "model.language_model.layers.0.mlp.shared_expert.up_proj",
+                "model.language_model.layers.0.mlp.shared_expert.down_proj",
+            };
+            static const char* forbidden[] = {
+                "model.language_model.layers.0.mlp.experts.0.gate_proj",
+                "model.language_model.layers.0.mlp.gate_proj",
+                "model.language_model.embed_tokens",
+                "model.language_model.lm_head",
+                "lm_head", "embed_tokens", "mlp.experts",
+            };
+            bool any = false;
+            for (const char* x : supported) any = any || std::regex_search(x, re);
+            if (!any) return false;
+            for (const char* x : forbidden) {
+                if (std::regex_search(x, re)) return false;
+            }
+            return true;
+        } catch (const std::regex_error&) {
+            return false;
+        }
+    }
+    return false;
 }
 
 struct Qwen4LoraTargets {

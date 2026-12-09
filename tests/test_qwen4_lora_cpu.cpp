@@ -131,7 +131,7 @@ static std::string make_valid_atomicchat_adapter(const std::string& tag) {
         {key39("q_proj", "B"), {{8192, 8}, -0.002f, 0.00002f}},
         {key39("v_proj", "A"), {{8, 2048}, 0.003f, -0.00001f}},
         {key39("v_proj", "B"), {{512, 8}, -0.004f, 0.00003f}},
-    });
+    }, 8, 16.0, R"JSON(".*layers\.39\.self_attn\.(q_proj|v_proj)$")JSON");
     return dir;
 }
 
