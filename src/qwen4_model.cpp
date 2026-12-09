@@ -1400,7 +1400,6 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
         k_attn_dec_s1_mf_    = l0_.get_kernel(mod_kv_mf_128_, "qwen4_attn_gqa_m" + bs + "_d256");
         k_qsa_sparse_s1_mf_  = l0_.get_kernel(mod_kv_mf_128_, "qwen4_qsa_sparse_attn_stage1_m" + bs);
         k_qsa_xmx_pre_v2_mf_ = l0_.get_kernel(mod_kv_mf_,     "qwen4_qsa_xmx_prefill_v2_m" + bs);
-        k_fwht256_bf16_      = l0_.get_kernel(mod_kv_mf_128_, "qwen4_fwht256_bf16_inplace");
     }
     k_attn_dec_s2_  = l0_.get_kernel(mod_ops_, "attn_gqa_bf16_stage2");
     k_attn_pre_     = l0_.get_kernel(mod_ops_, "attn_prefill_gqa_bf16_d256");
@@ -4008,10 +4007,6 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
                            positions, d_attn_out_, m_dense, Hq, Hkv, scale, 0, hb);
             }
         }
-        if (kv_is_manifold()) {
-            const int n_rows = m_dense * Hq;
-            l0_.launch(k_fwht256_bf16_, (uint32_t)n_rows, 1, 1, 16, 1, 1, d_attn_out_, n_rows);
-        }
     }
     if (!use_sparse && m_dense == 0) {
         if (M > max_decode_batch_) {
@@ -4037,10 +4032,6 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
                                d_q_, lw.k_cache, lw.v_cache, d_qsa_union_g_, d_qsa_union_mask_, d_qsa_union_cnt_,
                                positions, d_attn_out_, M, Hq, Hkv, scale, sp0, hb);
                 }
-            }
-            if (kv_is_manifold()) {
-                const int n_rows = M * Hq;
-                l0_.launch(k_fwht256_bf16_, (uint32_t)n_rows, 1, 1, 16, 1, 1, d_attn_out_, n_rows);
             }
         } else {
             if (kv_is_manifold()) {
@@ -4124,10 +4115,6 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
                                q_sparse, lw.k_cache, lw.v_cache, d_qsa_union_g_, d_qsa_union_mask_, d_qsa_union_cnt_,
                                positions_sparse, attn_sparse, sparse_m, Hq, Hkv, scale, sp1, hb);
                 }
-            }
-            if (kv_is_manifold()) {
-                const int n_rows = sparse_m * Hq;
-                l0_.launch(k_fwht256_bf16_, (uint32_t)n_rows, 1, 1, 16, 1, 1, attn_sparse, n_rows);
             }
         } else {
             int sp_splits = std::min(num_splits, 64);

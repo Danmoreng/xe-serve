@@ -9,7 +9,7 @@ set -euo pipefail
 # Release version and compatible prebuilt kernel pack (75 files across 25 modules, 0 B spill on bmg_g21 and bmg_g31 + SPIR-V).
 XE_SERVE_VERSION="v0.11.1"
 KERNEL_PACK_VERSION="v0.11.0"
-KERNELS_SHA256="7711397612c437dd0d87be8d84e9e5bed87747efa1ed213fb3b7ed8ea43b879f"
+KERNELS_SHA256=""  # Rebuilt kernels/qwen4_kv_manifold.cl requires local ocloc build until next pack release.
 INSTALL_BIN=0
 
 for arg in "$@"; do
