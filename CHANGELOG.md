@@ -10,6 +10,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 - **Contributor skills pack:** repository-local `xe-serve-contracts`, `xe-serve-architecture`, and `xe-serve-kernel-pr` skills plus a hash-locked vendored copy of the public `intel-xpu-inference-optimisation` skill. `tools/sync_xpu_skill.sh` refreshes the vendored skill from a local checkout or upstream branch/tag and verifies payload hashes plus public-hygiene rules before release.
+- **Focused contributor skill suite:** six source-grounded deep-dive skills for speculative decoding, KV/prefix cache, quantization/MoE offload, serving protocols, multi-GPU/graph replay, and adding a model, plus a 10-skill routing table in `AGENTS.md` so contributors can load the exact PR-specific playbook.
 
 ## [0.11.1] - 2026-12-09
 

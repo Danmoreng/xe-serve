@@ -72,12 +72,20 @@ python3 tests/release_smoke_matrix.py --model <dir> [--dflash <dir>] [--tp2]
 
 ## Contributor Skills Pack
 
-Repository-local contributor skills live under `skills/` and install with the repository (or through the public skills installer):
+Repository-local contributor skills live under `skills/` and install with the repository (or through the public skills installer). Load the narrowest skill for the PR, then add `xe-serve-contracts` whenever correctness, privacy, ABI, or release evidence is in scope:
 
-- `skills/xe-serve-contracts/SKILL.md` — fail-closed engineering, kernel/ABI, DMA-lifetime, exactness, privacy, and release contracts.
-- `skills/xe-serve-architecture/SKILL.md` — source-grounded map of engines, hybrid attention, KV/prefix cache, speculative decoding, quantization tiers, and measured dead ends.
-- `skills/xe-serve-kernel-pr/SKILL.md` — end-to-end recipe for a measured, 0-spill, bit-exact Xe2 kernel optimization PR.
-- `skills/intel-xpu-inference-optimisation/SKILL.md` — vendored upstream Intel XPU/Xe2 inference-optimization and kernel-doctor references.
+| PR / question type | Skill to load |
+|---|---|
+| Engineering rules, fail-closed behavior, kernel ABI, DMA lifetime, privacy, release evidence | `skills/xe-serve-contracts/SKILL.md` |
+| Whole-repository orientation, engine map, architectural invariants, measured dead ends | `skills/xe-serve-architecture/SKILL.md` |
+| OpenCL/XMX kernel optimization, 0-spill proof, measured kernel PR | `skills/xe-serve-kernel-pr/SKILL.md` |
+| DFlash-2, `1207` MTP, DSpark, suffix drafting, adaptive K, speculative verify parity | `skills/xe-serve-speculative-decoding/SKILL.md` |
+| Unified paged KV, VRAM reserve, Tier-1/Tier-2 prefix cache, snapshots, QSA depth boundaries, `--kv-quant` | `skills/xe-serve-kv-and-prefix-cache/SKILL.md` |
+| XeBit/INT8 formats, Hadamard rotation, census accounting, MoE VRAM/RAM/NVMe residency, LM4 PLE | `skills/xe-serve-quantization-and-moe-offload/SKILL.md` |
+| OpenAI/Anthropic/Responses APIs, SSE, reasoning splitters, tools, structured outputs, metrics | `skills/xe-serve-serving-and-protocols/SKILL.md` |
+| `--tp`, `--pp`, P2P/host relay, command-list graphs, graph keys/invalidation, multi-slot batching | `skills/xe-serve-multi-gpu-and-graphs/SKILL.md` |
+| Adding a model architecture, checkpoint variant, tokenizer family, or conversion path | `skills/xe-serve-adding-a-model/SKILL.md` |
+| Upstream Intel XPU/Xe2 optimization and kernel-doctor reference material | `skills/intel-xpu-inference-optimisation/SKILL.md` |
 
 The vendored upstream skill is hash-locked by `skills/intel-xpu-inference-optimisation/.upstream-sync.json`. Before release, verify the payload and public-hygiene scan with:
 

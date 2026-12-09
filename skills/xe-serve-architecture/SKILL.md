@@ -99,3 +99,7 @@ These are documented in `docs/optimization_playbook.md` and source comments so c
 - Adaptive-K must learn verify cost online. A stale cost table once overcharged a verify row and cut the selected draft depth from 7 to 3.
 - Tensor parallelism must work without peer-to-peer. Host-USM relay is a supported path, not a debug hack.
 - `O_DIRECT` expert offload currently depends on aligned expert sizing; otherwise tier 3 falls back to buffered reads.
+
+## Focused deep dives
+
+Once the broad subsystem is clear, switch to the narrow contributor playbook instead of re-reading this map: speculative decoding (`skills/xe-serve-speculative-decoding/SKILL.md`), KV/prefix cache (`skills/xe-serve-kv-and-prefix-cache/SKILL.md`), quantization/MoE offload (`skills/xe-serve-quantization-and-moe-offload/SKILL.md`), serving protocols (`skills/xe-serve-serving-and-protocols/SKILL.md`), multi-GPU/graph replay (`skills/xe-serve-multi-gpu-and-graphs/SKILL.md`), or adding a model (`skills/xe-serve-adding-a-model/SKILL.md`).

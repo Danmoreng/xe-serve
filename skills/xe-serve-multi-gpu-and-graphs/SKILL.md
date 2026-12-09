@@ -1,0 +1,143 @@
+---
+name: xe-serve-multi-gpu-and-graphs
+description: Deep contributor guide to xe-serve tensor parallelism, pipeline parallelism, Level-Zero command-list graphs, fixed-pointer invariants, graph cache keys/invalidation, multi-slot batching, host profiling, and bounded spin synchronization. Use for PRs touching --tp, --pp, P2P or host relay, graph replay, batching, device topology, or synchronization performance.
+---
+
+# xe-serve multi-GPU and graphs
+
+Multi-GPU and graph replay are correctness systems built on fixed memory and event ordering. A graph is valid only while every embedded device pointer and shape key is invariant. A communication optimization is valid only when it preserves the same arithmetic order and bounded failure behavior in both P2P and non-P2P modes.
+
+## Subsystem map
+
+| Area | Main files | CPU-first tests |
+|---|---|---|
+| TP dependency scheduling | `src/qwen4_tp_pipeline.hpp`, TP code in `src/qwen4_model.cpp` | `tests/test_qwen4_tp_ctor.cpp`, `tests/test_non_p2p_tp_host.cpp` |
+| Pipeline splitting | `src/qwen4_pp_split.hpp` | `tests/test_qwen4_pp_split_cpu.cpp` |
+| Graph shape/key logic | `src/qwen4_step_graph.hpp`, graph code in `src/qwen4_model.cpp` | `tests/test_qwen4_qsa_score_stride_cpu.cpp`, `tests/test_qwen4_multi_slot_graph_cache.cpp` |
+| Multi-slot execution | `src/qwen4_model.cpp`, `src/qwen4_model.hpp` | `tests/test_qwen4_multi_slot_graph_cache.cpp` |
+| Host pipeline overlap | TP/PP orchestration in `src/qwen4_model.cpp` | `tests/test_host_pipeline_cpu.cpp` |
+| Host phase profiling | `src/host_profile.hpp` | inspect logs with `XE_SERVE_HOST_PROFILE=1` |
+| Bounded spin sync | `src/spin_wait.hpp` | compare blocking/sync behavior under load |
+
+## TP=2 execution model
+
+`--tp 2` constructs one shared Level-Zero context across both GPUs in `Qwen4TPGroup`. It checks `zeDeviceCanAccessPeer` for every pair and starts in direct P2P mode only when all peers can access each other. `XE_TP_NO_P2P` forces the non-P2P path. The startup log distinguishes:
+
+- direct P2P VRAM;
+- GPU-direct Host-USM write-combining relay with zero CPU synchronization.
+
+Do not treat non-P2P as an untested fallback. `tests/test_non_p2p_tp_host.cpp` covers host-relay behavior, and any communication PR should run both modes.
+
+`src/qwen4_tp_pipeline.hpp` is a pure dependency scheduler. `q4_tp_pipe_phase` emits hyper-connection, all-gather, block, reduce-scatter, pull, and wait operations for two ranks, two tiles, and either direct or relay mode. It deliberately tracks both destination readiness and outgoing DMA completion. Reusing a buffer only because the consumer read it is not enough if the copy engine still needs the source.
+
+The full-layer overlap path in `qwen4_model.cpp` records per-layer plans, validates rank ownership, tile rows, copy-event pool capacity, and matching rank dependency plans. It throws fail-closed errors when the plan records no eligible hyper-connection calls or event references are out of range. Preserve those checks; overlap bugs otherwise appear as rare corruption.
+
+## Communication invariants
+
+1. **Bounded peer waits.** A peer wait must eventually fall back or error; it cannot spin forever while appearing healthy.
+2. **No hidden CPU sync in the hot path.** The non-P2P relay is GPU-direct Host USM WC. If a change adds host blocking, say so and measure it.
+3. **Arithmetic order is part of the protocol.** Fused all-reduce, two-sum reduction, and host relay kernels are not interchangeable merely because they move the same bytes.
+4. **Event pools are finite.** Validate indexes before use; failure must be a construction-time or submission-time error, not memory corruption.
+5. **TP feature gates are explicit.** `--moe-cache-slots` is currently rejected for TP, and `--pp` has its own model-type restrictions in `src/main.cpp`.
+6. **DFlash TP is opt-in.** `XE_DFLASH_TP=1` has its own drafter-private reductions and sharding rules; do not confuse target-model TP with drafter TP.
+
+## Pipeline parallelism and `--pp auto`
+
+`src/qwen4_pp_split.hpp` is pure host logic and CPU-testable.
+
+Explicit `--pp N` uses `pp_balanced_bounds`: a byte-balanced deterministic split over contiguous decoder-layer ranges. `--pp auto` uses `pp_auto_plan`:
+
+1. if the full resident model fits on the largest candidate GPU, choose one stage;
+2. otherwise choose the fewest GPUs that hold the model resident, split by usable VRAM;
+3. otherwise use every candidate stage with routed experts streamed through the MoE cache unless the user explicitly disabled it;
+4. fail closed when even non-expert weights plus minimum slot room do not fit.
+
+`pp_capacity_bounds` minimizes the fullest stage's fill fraction. `front_extra` and `back_extra` represent stage-specific non-layer memory such as final mixer/lm-head ownership. `kPPStageReserveBytes` is 3 GiB per stage; `kPPMinSlotRoomBytes` is 1 GiB. Ties choose the earliest cut, making plans deterministic.
+
+The 4H hyper-connection state is part of the stage handoff. Do not pipeline only the final hidden state and assume the hyper-connection can be reconstructed later. `--pp > 1` is currently Qwen4 MoE-only and incompatible with MTP because the MTP head needs embedding and last hidden state on one GPU; `src/main.cpp` enforces that.
+
+## Command-list graph replay
+
+`src/qwen4_step_graph.hpp` defines the pure shape/key logic:
+
+- `Q4StepGraphKey` includes `M`, slot, depth bucket, lm-head/verify flags, QSA shape, and staging bank;
+- `q4_qsa_chunk_shape` identifies leading dense rows at the sparse boundary and exact score stride;
+- `q4_qsa_replay_shape` widens score stride to a power of two for replay without changing computed values;
+- `depth_bucket` keys graphs by stable position ranges.
+
+Graphs are recorded command lists. They embed device pointers and kernel shapes. They may be replayed only while those pointers and shapes are unchanged.
+
+Single-slot Qwen4 paths use specialized arrays for common cases:
+
+- `graph_m1_[slot][bucket][topk]` for `M=1` decode;
+- `graph_verify_[slot][M][bucket][topk]` for verify `M` up to `kMaxSingleVerifyM`;
+- `graph_commit_[slot][verify_row][n_commit]` for commit;
+- MTP-specific graph arrays for MTP decode/verify.
+
+TP uses `graph_step_` keyed by `Q4StepGraphKey` because shapes are more variable. Multi-slot uses `graph_multi_slot_` keyed by `MultiSlotGraphKey`.
+
+## Graph-cache lifetime and invalidation
+
+`CachedGraph` stores the command list plus the submission sequence when it was last replayed. `make_room_for_graph` evicts the oldest entry, waits until that submission is retired, destroys the command list, and erases it. Do not destroy a list merely because host code is done; the GPU may still execute it.
+
+Recording failure paths matter. `prepare_multi_slot_cl` aborts recording, destroys partially created lists, clears transient state, and rethrows. Preserve that exception behavior when refactoring.
+
+Graph replay is disabled or bypassed when invariants do not hold:
+
+- time-stamp profiling (`ts_enabled_`) forces non-replay/diagnostic paths;
+- multimodal MRoPE steps are excluded when positions are image-dependent;
+- MoE cache routing is host-dependent and cannot be captured as a fixed graph;
+- feature-specific scratch/pointers not fixed for the key require a new key or immediate execution;
+- `imm_dirty_` synchronizes immediate work before replay so ordering is not mixed incorrectly.
+
+`XE_NO_WARMUP_GRAPHS` disables startup pre-recording. Warmup itself is not correctness evidence; it only removes first-use recording cost.
+
+## Multi-slot batching
+
+`MultiSlotGraphKey` includes:
+
+- batch width `M`;
+- compute-topk and verify flags;
+- the serving slot id of every row;
+- each row's depth bucket.
+
+This is deliberate: graphs embed slot buffers, position-depth kernels, and vision/commit choices. Two batches with the same width but different slots are different graphs. `kMultiSlotGraphCacheSize` bounds memory; eviction follows the same submission-retirement rule.
+
+Multi-slot decode must preserve slot independence. Router state, KV rows, sampler state, MTP state, DFlash state, and structured-output checkpoints are per slot. Never merge rows just because the GPU batch is shared. `src/main.cpp` caps legal row counts and falls back when features such as INT4/ManifoldKV or model-specific kernels do not support a batched path.
+
+## Host profiling and synchronization
+
+`src/host_profile.hpp` is opt-in through `XE_SERVE_HOST_PROFILE=1`. Phases are exclusive: entering a nested phase stops the outer clock, so gather/record/submit/sync/topk-merge/accept/commit/idle plus `other` account for wall time. Use `HostScope` rather than manual enter/leave pairs.
+
+`src/spin_wait.hpp` implements bounded user-space polling for `XE_L0_SPIN_SYNC=1`: pause-spin for a short interval, yield until a hard limit, then enter the blocking wait. It is a latency tool, not a correctness requirement. Never replace bounded waits with unbounded spins in multi-GPU peer synchronization.
+
+## CPU-first verification
+
+Use these before any multi-GPU run:
+
+- `tests/test_qwen4_tp_ctor.cpp` — TP construction and support validation;
+- `tests/test_non_p2p_tp_host.cpp` — host-relay path;
+- `tests/test_qwen4_pp_split_cpu.cpp` — balanced and capacity-aware pipeline splits, planner failure modes;
+- `tests/test_qwen4_qsa_score_stride_cpu.cpp` — QSA boundary, stride, and bucket behavior used by graph keys;
+- `tests/test_qwen4_multi_slot_graph_cache.cpp` — key uniqueness, cache lifetime, invalidation expectations;
+- `tests/test_host_pipeline_cpu.cpp` — host-side overlap scheduling;
+- `tests/test_qwen4_dflash2_tp_cpu.cpp` when drafter TP is involved.
+
+Then run static and release gates:
+
+```bash
+python3 tests/audit_static.py
+python3 tests/test_kernel_manifest.py
+python3 tests/release_smoke_matrix.py --model <model-dir> --tp2
+```
+
+## PR evidence checklist
+
+1. State exact topology: GPU count, device order, `--tp`/`--pp`, P2P capability, and whether `XE_TP_NO_P2P=1` was tested.
+2. Report both single-slot and multi-slot behavior when graph keys or batching changed.
+3. Include first-use and steady-state timing separately; graph recording cost is not steady-state decode cost.
+4. Show graph-cache hit/miss/eviction reasoning and prove no fixed device pointer changed under a reused key.
+5. Prove dense/sparse boundary behavior around position 2051 for QSA graph changes.
+6. Prove exception safety for partial command-list recording and deferred commits.
+7. Include host-profile output when claiming lower sync/submit overhead.
+8. Never use private device topology, PCI addresses, or hostnames in public evidence.

@@ -1,0 +1,163 @@
+---
+name: xe-serve-serving-and-protocols
+description: Deep contributor guide to xe-serve HTTP serving and protocol behavior: OpenAI chat/completions, Anthropic Messages, Responses API, SSE streaming, reasoning splitters, tool calls, structured outputs, thinking budgets, cache telemetry, auth, metrics, and protocol tests. Use for PRs touching endpoints, request validation, streaming events, tool formatting, observability, or API compatibility.
+---
+
+# xe-serve serving and protocols
+
+All protocols converge into one validated OpenAI-shaped generation pipeline. `src/http_server.cpp` is explicit: protocols differ only in how they encode events. Preserve that architecture. Do not fork tokenization, sampling, reasoning, structured-output, tool parsing, or cache logic per endpoint.
+
+## Endpoint and file map
+
+| Surface | Main files | Notes |
+|---|---|---|
+| HTTP server / OpenAI endpoints | `src/http_server.cpp`, `src/http_server.hpp` | `/v1/chat/completions`, `/v1/completions`, `/tokenize`, `/detokenize`, `/v1/models`, `/v1/capabilities`, `/health`, `/metrics` |
+| Anthropic Messages | `src/anthropic_api.hpp` | `/v1/messages`, `/v1/messages/count_tokens`; adapted into the OpenAI-shaped request |
+| Responses API | `src/responses_api.hpp` | socket-free adapter for `/v1/responses`; stateful responses are refused |
+| Tool schema / streaming parser | `src/proto_common.hpp`, `src/gemma_tool_format.hpp`, model-family logic in `src/tokenizer.cpp` | server-side validation and incremental tool-call parsing |
+| Reasoning split | `src/tokenizer.hpp`, `src/tokenizer.cpp` | `Tokenizer::ReasoningSplitter`, family-specific structural tags |
+| Thinking budget | `src/thinking_budget.hpp` | `--thinking-token-budget` and request aliases |
+| Structured output | `src/structured_output.hpp`, `src/structured_speculative.hpp` | grammar masks, checkpoints, completion detection, speculative interaction |
+| Metrics / observability | `src/http_metrics.hpp`, `src/http_observability.hpp` | Prometheus text and cache-miss inspector data |
+
+`src/http_server.cpp` advertises the endpoint list in both startup output and `/v1/capabilities`. Keep those in sync when adding a route.
+
+## Shared request pipeline
+
+`prepare_openai_request` in `src/http_server.cpp` is the central validator/renderer. It handles:
+
+- chat versus completion prompts;
+- streaming flags and `stream_options.include_usage`;
+- thinking options and `parse_thinking_token_budget`;
+- legacy `functions` / `function_call` rejection with a clear migration error;
+- tool schema and `tool_choice` parsing;
+- stop strings, sampling limits, max-token/context validation;
+- system-prefix cache breakpoint calculation;
+- optional structured `response_format` construction.
+
+All validation failures intended for clients are HTTP 400. Do not turn malformed client input into a 500, and do not accept unsupported knobs silently.
+
+Legacy OpenAI `functions` support is deliberately absent. The correct error is the existing migration message telling callers to use `tools` / `tool_choice`.
+
+`logit_bias` is currently unsupported except for an absent/null/empty object. If implementing it, update `tests/test_logit_bias_cpu.cpp`, sampler plumbing, API validation, and changelog in the same PR.
+
+## Streaming contract
+
+`run_generation` in `src/http_server.cpp` feeds tokens through:
+
+1. UTF-8 stream decoding;
+2. `Tokenizer::ReasoningSplitter`;
+3. visible-text stop-string filtering;
+4. tool-call stream parsing;
+5. protocol-specific SSE encoding.
+
+Do not reorder these stages. A partial UTF-8 sequence or partial control tag must never leak to a client. `partial_tag_suffix` in `src/tokenizer.cpp` exists to hold split tags across token pieces.
+
+Logprob reports are buffered until the corresponding text/tool delta can be emitted. `HttpLogprobReports` buffers reports and `format_logprobs` tracks character offsets for multi-byte UTF-8. Never emit a standalone logprob object with no matching delta, and never treat byte offsets as character offsets.
+
+## Reasoning splitter semantics
+
+Family tags are structural, not interchangeable:
+
+- Gemma-4: `<|channel>thought\n` opens and `<channel|>` closes. Repeated nonempty thought blocks are new reasoning blocks even after one closed. Empty repetitions and orphaned close markers are structural noise and must not reach content.
+- Inkling: `<|content_thinking|>` opens and `<|content_text|>` closes.
+- Qwen/DeepSeek-style: `<think>` / `</think>`; once a block closes, repeated open markers are literal content, not a new reasoning block.
+
+`PromptReasoning::Open` means generation starts inside a reasoning block; `Closed` means the prompt already closed it, so later emitted block text is held and treated according to the family-specific contract. `ReasoningSplitter::finish` deliberately turns unclosed held text into content when reasoning was off; do not “fix” that without reading `tests/test_reasoning_splitter_cpu.cpp`.
+
+A tool call can end a reasoning block when it starts inside the block (`#48`). `thinking_tool_call_id` is passed into the splitter and the tool token itself remains content for the downstream parser.
+
+`--thinking-token-budget` uses `src/thinking_budget.hpp`. Accepted request aliases include direct names and reasoning/chat-template-kwargs variants; parse integers strictly. Budget zero disables thinking. The scheduler uses forced-close injection after the budget and must maintain exact speculative parity.
+
+## Tool calling
+
+`parse_tools_and_choice` validates schemas before prompt rendering. Family capability is delegated to the tokenizer (`Tokenizer::supports_tool_calling`); do not accept a tool schema and then discover midstream that the family cannot represent it.
+
+Important behavior:
+
+- Gemma tool declarations come from `src/gemma_tool_format.hpp`; rendering validates bare tool names and uppercases schema `type` strings without rewriting `enum`, `default`, or `const` values.
+- Qwen-style tool text is parsed incrementally in `ToolCallStreamParser`; partial JSON cannot be emitted as a final call.
+- Tool-choice prefill from `Tokenizer::chat_tool_choice_prefill` is pushed into the parser before generated tokens.
+- Structured `response_format` cannot combine with tools or stop strings; enforce the existing explicit error.
+
+Run `tests/test_tool_calling.py` for protocol/tool behavior and `tests/test_inspect_and_templates.cpp` when touching Gemma formatting.
+
+## Anthropic Messages adapter
+
+`src/anthropic_api.hpp` is a translation layer, not a second inference engine:
+
+- `/v1/messages` and `/v1/messages/count_tokens` become OpenAI-shaped bodies;
+- server `call_` ids are converted to conventional Anthropic `toolu_` ids on output;
+- thinking signatures are deterministic local FNV-1a placeholders, never client round-trip state;
+- reasoning effort is derived from budget bands (`<8192` low, `<24576` high, otherwise xhigh);
+- stop reasons map to `tool_use`, `max_tokens`, `stop_sequence`, or `end_turn`;
+- unsupported or future content is rejected or mapped explicitly rather than silently dropped.
+
+Anthropic `cache_control: {"type":"ephemeral"}` breakpoints are meaningful. The adapter records the last eligible system/user/assistant block as `_xe_cache_breakpoint_msg_idx`; `chat_system_prefix_tokens` verifies that the rendered prefix is an exact token prefix before setting `GenerateRequest::system_prefix_tokens`. Do not use message indexes blindly across templates.
+
+SSE events are generated by `anthropic_messages_sse`. Reasoning deltas carry thinking signatures, text deltas use `text_delta`, and tool input is streamed as partial JSON.
+
+## Responses API adapter
+
+`src/responses_api.hpp` is header-only and socket-free so it is testable without a server. It translates `instructions` plus input items into chat messages and rejects unsupported stateful use of `previous_response_id`. Unsupported media or unknown input parts become explicit placeholders plus warnings where the adapter supports that behavior; do not silently discard user content.
+
+Response output items are reconstructed from final reasoning/content and parsed tool calls. Reasoning budget parsing accepts multiple aliases, including `thinking_token_budget`, `reasoning_budget`, nested reasoning budget names, and chat-template-kwargs variants. Validate types exactly; strings that merely look numeric are not integers.
+
+The adapter owns API translation only. Generation, sampling, tool parsing, and structured output remain in the shared server path.
+
+## Structured output
+
+`src/structured_output.hpp` provides:
+
+- checkpoint/restore for speculative verification;
+- row-by-row grammar masks;
+- accepted-token mutation;
+- valid-prefix checking;
+- completion detection;
+- `sample_structured_target` for masked target sampling.
+
+The server builds `StructuredVocabulary` once per process/cache and rejects invalid schemas before generation. `XE_STRUCTURED_SPEC=1` opts into speculative structured decoding; `XE_NO_STRUCTURED_SPEC=1` forces serial. Logprobs also force the serial structured path. Do not mix draft tokens with grammar states from a different position.
+
+## Cache telemetry and observability
+
+`src/http_server.cpp` emits prefix-cache response headers:
+
+- `X-Xe-Cache-Status`
+- `X-Xe-Cache-Matched`
+- `X-Xe-Cache-Miss-Pos`
+- `X-Xe-Cache-Miss-Reason`
+
+`miss_reason` distinguishes causes such as `disabled`, `budget_zero`, `empty`, `token_mismatch`, `mode_mismatch_mtp`, `mode_mismatch_dflash`, `split_mismatch`, `image_mismatch`, and `prompt_shorter_than_cached`. Do not collapse distinct causes; cache-miss triage depends on them.
+
+`/metrics` is Prometheus-style text from `src/http_metrics.hpp`. `src/http_observability.hpp` adds cache-miss inspector state. Metrics must be bounded and allocation-conscious; no unbounded per-user label cardinality. Authentication applies to routes except health as implemented by the server configuration.
+
+## Tests and verification
+
+Narrow tests first:
+
+- `tests/test_http_observability.cpp` / `tests/test_http_server.py` — headers, metrics, inspector behavior;
+- `tests/test_reasoning_splitter_cpu.cpp` — family-specific reasoning edge cases;
+- `tests/test_logit_bias_cpu.cpp` — logit-bias validation/support boundary;
+- `tests/test_thinking_budget_cpu.cpp` — budget parsing and forced-close behavior;
+- `tests/test_tool_calling.py` — protocol-level tool calling;
+- `tests/test_protocols_and_agent.cpp` — GPU-free Anthropic Messages and OpenAI Responses adapter translation/SSE tests;
+- `tests/test_structured_output.cpp` — structured output stack;
+- `tests/test_http_pool.cpp` — HTTP worker/SSE lifecycle and structured-output interaction coverage.
+
+Then run:
+
+```bash
+python3 tests/audit_static.py
+python3 tests/test_kernel_manifest.py
+python3 tests/release_smoke_matrix.py --model <model-dir>
+```
+
+## PR review checklist
+
+1. Identify the endpoint adaptation layer changed and prove the shared internal request remains single-source.
+2. Include non-streaming and streaming examples; malformed UTF-8/control-tag splits matter.
+3. State exact error status/body for unsupported fields.
+4. Cover reasoning on/off, budget zero/nonzero, tool calls inside reasoning, and family-specific repeated reasoning blocks where relevant.
+5. Cover cache hit/miss headers and `/metrics` changes.
+6. Keep Anthropic, Responses, and OpenAI wire formats separate; no provider-specific fields leaking into another protocol.
+7. Update docs and `CHANGELOG.md` for every client-visible behavior change.
