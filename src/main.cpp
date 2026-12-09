@@ -2322,10 +2322,11 @@ static int run_verify_vision_ref(int device_idx, bool force_spirv,
                                  const std::string& vision_path,
                                  const std::string& model_dir,
                                  const std::string& png_path,
-                                 const std::string& ref_path) {
+                                 const std::string& ref_path,
+                                 xe2::VisionWeightResidency residency) {
     xe2::L0Runtime l0(device_idx);
     l0.force_spirv_ = force_spirv;
-    xe2::Qwen4VisionEncoder enc(l0, kernel_dir, vision_path, model_dir);
+    xe2::Qwen4VisionEncoder enc(l0, kernel_dir, vision_path, model_dir, residency);
 
     std::ifstream ifs(png_path, std::ios::binary);
     if (!ifs) throw std::runtime_error("Cannot open test image: " + png_path);
@@ -2402,6 +2403,17 @@ static int run_verify_vision_ref(int device_idx, bool force_spirv,
     std::printf("  block0   : cos=%.8f max_abs=%.6f\n", b0_cos, b0_max);
     std::printf("  merged   : cos=%.8f max_abs=%.6f (gate >= 0.9999)\n", mg_cos, mg_max);
     return (mg_cos >= 0.9999) ? 0 : 1;
+}
+
+// Startup line for a loaded vision encoder. Under vram it is the historical report of the resident weight VRAM;
+// under ram the weights sit in host RAM and the auto-sizers reserved room for one encode's transient instead.
+static void print_vision_enabled(const xe2::Qwen4VisionEncoder& enc, double weights_vram_mib, uint64_t reserve_bytes) {
+    if (enc.residency() == xe2::VisionWeightResidency::HostRam) {
+        std::printf("[vision] enabled (residency=ram: %.1f MiB of weights in host RAM, %.1f MiB of weight VRAM, %.1f MiB reserved for one encode)\n",
+                    (double)enc.host_weight_bytes() / 1048576.0, weights_vram_mib, (double)reserve_bytes / 1048576.0);
+        return;
+    }
+    std::printf("[vision] enabled (%.1f MiB weights + ~0.15 GiB scratch = ~1.0 GiB VRAM)\n", weights_vram_mib);
 }
 
 // Continuous Batching Scheduler for Qwen4-35B-A3B (--max-concurrent C)
@@ -5122,7 +5134,7 @@ static void print_usage() {
         "           [--api-key <key>] (or XE_API_KEY / XE_SERVE_API_KEY) [--idle-exit <duration>] [--cors-origin <origin>]\n"
         "           [--loop [DIR] [--loop-depth 2|3]] (experimental third-party Looped-Qwen4 add-on: layers 12-27 run 2-3x/tok;\n"
         "                                             T=3 ~half tok/s & +16.5 KiB VRAM/tok; install: xe-serve addon install loop)\n"
-        "           [--vision <file_or_dir> | --no-vision] [--image <path>] (Native Qwen4 Vision)\n"
+        "           [--vision <file_or_dir> | --no-vision] [--vision-residency vram|ram] [--image <path>] (Native Qwen4 Vision)\n"
         "           [--kernels <dir>] [--device 0] [--pp N|auto [--pp-split a[,b..]] [--devices csv|all]] [--max-seq 32768] [--kv-dtype bf16|bf16-shared|int8-shared]\n"
         "           [--kv-quant bf16|int8|int4|manifold_2b|manifold_3b|manifold_4b|manifold_5b] (full-attention KV cache, default bf16.\n"
         "                                       Qwen4 MoE: all modes, auto int8 with --moe-cache-slots at --max-seq >= 32768;\n"
@@ -5141,6 +5153,12 @@ static void print_usage() {
         "  --kv-pool-mb N                Cap unified paged KV pool size in MiB (0 = auto-size from free VRAM).\n"
         "  --vram-reserve-mb N           Driver/runtime VRAM headroom kept free during allocation and auto-sizing\n"
         "                                (128..16384 MiB, default 1024; env when the flag is omitted: XE_VRAM_RESERVE_MB).\n"
+        "  --vision-residency vram|ram   Qwen4 only: where the native Vision weights (851.8 MiB BF16) live. vram (default) keeps\n"
+        "                                them resident in VRAM (~1.0 GiB with scratch). ram keeps them in host RAM and stages one group\n"
+        "                                at a time through a 58.5 MiB VRAM arena while an image encodes, then releases it: no weight\n"
+        "                                VRAM between images. Each image pays the host-to-device copy and needs up to 620 MiB of free\n"
+        "                                VRAM while it encodes (default XE_VISION_MAX_PIXELS); the expert-cache auto-sizer reserves that\n"
+        "                                room instead of 1 GiB. Env when the flag is omitted: XE_VISION_RESIDENCY.\n"
         "  --decode-steps-per-prefill N  With --max-concurrent > 1: decode steps between two prefill chunks while\n"
         "                                slots are answering (1..64, default 1 = strict alternation)\n"
         "  --print-tokens               Print numeric token IDs in --prompt/--chat instead of decoded text\n"
@@ -5218,6 +5236,8 @@ static int run_main(int argc, char** original_argv) {
     std::string vision_path; // --vision [<file_or_dir>] (Qwen4 Vision ViT weights)
     bool want_vision = false;
     bool no_vision = false;  // --no-vision (explicitly disable vision to save ~1.0 GiB VRAM)
+    std::string vision_residency_arg; // --vision-residency <vram|ram>; XE_VISION_RESIDENCY when the flag is absent
+    bool vision_residency_flag = false;
     std::vector<std::string> cli_image_paths; // --image <path> for CLI multimodal chat
     std::string verify_vision_png;
     std::string verify_vision_ref;
@@ -5369,6 +5389,7 @@ static int run_main(int argc, char** original_argv) {
             if (i + 1 < argc && argv[i + 1][0] != '-') vision_path = argv[++i];
         }
         else if (a == "--no-vision") no_vision = true;
+        else if (a == "--vision-residency") { vision_residency_flag = true; vision_residency_arg = next_val(a, i); }
         else if (a == "--image") cli_image_paths.push_back(next_val(a, i));
         else if (a == "--verify-vision") {
             verify_vision_png = next_val(a, i);
@@ -5586,8 +5607,11 @@ static int run_main(int argc, char** original_argv) {
         kernel_dir = resolve_kernel_dir(kernel_dir, explicit_kernels);
         std::string vpath = xe2::vision::discover_vision_weights_path(model_dir, vision_path);
         if (vpath.empty()) throw std::runtime_error("--verify-vision requires --vision <path> or vision weights inside --model");
+        // --verify-vision is the Qwen4 vision tower by definition, so the checkpoint checks of the resolver are met.
+        const xe2::VisionResidencyInput residency_in{vision_residency_flag, vision_residency_arg,
+                                                     std::getenv("XE_VISION_RESIDENCY"), no_vision, true, true, "qwen4"};
         return run_verify_vision_ref(device_idx, force_spirv, kernel_dir, vpath, model_dir,
-                                     verify_vision_png, verify_vision_ref);
+                                     verify_vision_png, verify_vision_ref, xe2::resolve_vision_residency(residency_in));
     }
     if (!dflash_vocab_map.empty() && !want_dflash && dflash2_dir.empty()) {
         throw std::runtime_error("--dflash-vocab-map needs --dflash [drafter_dir] or --dflash2 <drafter_dir>");
@@ -5609,6 +5633,19 @@ static int run_main(int argc, char** original_argv) {
     const bool qwen4_moe_type = (model_type == "qwen4_moe" || model_type == "qwen4_moe_text" ||
                                  model_type == "qwen4_exp" || model_type == "qwen4_exp_text" || qwen4_dense_type);
     const bool qwen4_full_type = (model_type == "qwen4_moe" || model_type == "qwen4"); // --tp, --max-concurrent, --dflash
+    // Vision residency. The flag is a request and fails closed when the checkpoint cannot honour it; the environment
+    // alone is a default. Resolved once: the auto-sizers and both serving paths read it.
+    const std::string vision_weights_path = (qwen4_moe_type && !no_vision)
+        ? xe2::vision::discover_vision_weights_path(model_dir, vision_path) : std::string();
+    const xe2::VisionWeightResidency vision_residency = xe2::resolve_vision_residency({
+        vision_residency_flag, vision_residency_arg, std::getenv("XE_VISION_RESIDENCY"), no_vision,
+        !vision_weights_path.empty(), qwen4_moe_type, model_type});
+    uint64_t vision_reserve_bytes = 0; // VRAM the auto-sizers leave for the vision encoder
+    if (!vision_weights_path.empty()) {
+        xe2::Qwen4VisionConfig vision_cfg;
+        xe2::vision::load_vision_config_from_dir(model_dir, vision_cfg);
+        vision_reserve_bytes = xe2::vision::vision_vram_reserve_bytes(vision_cfg, vision_residency);
+    }
     if (qwen4_moe_type && moe_cache.enabled && moe_cache.slots > 0) {
         const int n_min = moe_cache.global ? 5 : 64;
         if (moe_cache.slots < n_min || moe_cache.slots > 512) {
@@ -6051,14 +6088,14 @@ static int run_main(int argc, char** original_argv) {
             }
             if (!resolved_vis.empty()) {
                 uint64_t vram_before = tp_engine.l0s_[0]->alloc_device_bytes_;
-                vision_enc = std::make_unique<xe2::Qwen4VisionEncoder>(*tp_engine.l0s_[0], kernel_dir, resolved_vis, model_dir);
+                vision_enc = std::make_unique<xe2::Qwen4VisionEncoder>(*tp_engine.l0s_[0], kernel_dir, resolved_vis, model_dir, vision_residency);
                 if (vision_enc->cfg_.out_hidden_size != tp_engine.cfg_.hidden_size) {
                     throw std::runtime_error("Fail-closed: vision out_hidden_size (" + std::to_string(vision_enc->cfg_.out_hidden_size) +
                                              ") does not match decoder hidden_size (" + std::to_string(tp_engine.cfg_.hidden_size) + ")");
                 }
                 double wt_mib = (double)(tp_engine.l0s_[0]->alloc_device_bytes_ - vram_before) / (1024.0 * 1024.0);
                 vision_vram_mib = (int)std::lround(wt_mib);
-                std::printf("[vision] enabled (%.1f MiB weights + ~0.15 GiB scratch = ~1.0 GiB VRAM)\n", wt_mib);
+                print_vision_enabled(*vision_enc, wt_mib, vision_reserve_bytes);
             }
         }
         if (eval_seq_in.empty()) {
@@ -6462,10 +6499,9 @@ static int run_main(int argc, char** original_argv) {
             chunk = (cap_env != nullptr && std::atof(cap_env) <= 10.0) ? 512 : 1024;
         }
         if (moe_cache.enabled) {
-            // VRAM the slots must leave free for allocations made after the engine: Vision (~1.0 GiB) and the DFlash drafter.
-            if (!no_vision && !xe2::vision::discover_vision_weights_path(model_dir, vision_path).empty()) {
-                moe_cache.reserve_bytes += 1ULL << 30;
-            }
+            // VRAM the slots must leave free for allocations made after the engine: Vision and the DFlash drafter.
+            // vram keeps the historical 1 GiB for the resident weights; ram needs only one encode's transient.
+            if (!vision_weights_path.empty()) moe_cache.reserve_bytes += vision_reserve_bytes;
             if (!dflash_dir.empty()) {
                 std::error_code ec;
                 uint64_t drafter_bytes = 0;
@@ -6521,9 +6557,7 @@ static int run_main(int argc, char** original_argv) {
                            : std::min(kv_all_slots, std::max<uint64_t>(kv_slot_bytes, 4ULL << 30));
                 if (max_concurrent > 1) est_bytes += (uint64_t)(max_concurrent - 1) * (76ULL << 20);
                 if (req_decode_batch > 8) est_bytes += 96ULL << 20;
-                if (!no_vision && !xe2::vision::discover_vision_weights_path(model_dir, vision_path).empty()) {
-                    est_bytes += 1ULL << 30;
-                }
+                est_bytes += vision_reserve_bytes;
                 if (!dflash_dir.empty()) est_bytes += 1536ULL << 20;
                 if (l0.total_vram_bytes_ > est_bytes + xe2::vram_reserve_bytes() + (2560ULL << 20)) {
                     chunk = 4096;
@@ -6548,14 +6582,14 @@ static int run_main(int argc, char** original_argv) {
             std::string resolved_vis = xe2::vision::discover_vision_weights_path(model_dir, vision_path);
             if (!resolved_vis.empty()) {
                 uint64_t vram_before = l0.alloc_device_bytes_;
-                vision_enc = std::make_unique<xe2::Qwen4VisionEncoder>(l0, kernel_dir, resolved_vis, model_dir);
+                vision_enc = std::make_unique<xe2::Qwen4VisionEncoder>(l0, kernel_dir, resolved_vis, model_dir, vision_residency);
                 if (vision_enc->cfg_.out_hidden_size != engine.cfg_.hidden_size) {
                     throw std::runtime_error("Fail-closed: vision out_hidden_size (" + std::to_string(vision_enc->cfg_.out_hidden_size) +
                                              ") does not match decoder hidden_size (" + std::to_string(engine.cfg_.hidden_size) + ")");
                 }
                 double wt_mib = (double)(l0.alloc_device_bytes_ - vram_before) / (1024.0 * 1024.0);
                 vision_vram_mib = (int)std::lround(wt_mib);
-                std::printf("[vision] enabled (%.1f MiB weights + ~0.15 GiB scratch = ~1.0 GiB VRAM)\n", wt_mib);
+                print_vision_enabled(*vision_enc, wt_mib, vision_reserve_bytes);
             }
         }
         if (eval_seq_in.empty()) {

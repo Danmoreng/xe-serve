@@ -120,10 +120,10 @@ void test_resolver() {
         in.flag_value = "ram";
         in.model_supports_vision = false;
         in.model_type = "gemma4";
-        check(throws_saying([&] { resolve_raw(in); }, "Qwen4 MoE only (got model_type=gemma4)"),
+        check(throws_saying([&] { resolve_raw(in); }, "needs a Qwen4 checkpoint (got model_type=gemma4)"),
               "resolver fail-closed: the flag on a model that cannot host vision names the model type");
         in.weights_found = false;
-        check(throws_saying([&] { resolve_raw(in); }, "Qwen4 MoE only"),
+        check(throws_saying([&] { resolve_raw(in); }, "needs a Qwen4 checkpoint"),
               "resolver fail-closed: an unsupported model is reported before missing weights");
     }
     {

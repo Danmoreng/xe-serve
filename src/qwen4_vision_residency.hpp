@@ -90,7 +90,7 @@ inline VisionWeightResidency resolve_vision_residency(const VisionResidencyInput
         throw std::runtime_error("--vision-residency cannot combine with --no-vision: it configures the vision encoder");
     }
     if (in.flag_given && !in.model_supports_vision) {
-        throw std::runtime_error("--vision-residency is Qwen4 MoE only (got model_type=" + in.model_type + ")");
+        throw std::runtime_error("--vision-residency needs a Qwen4 checkpoint (got model_type=" + in.model_type + ")");
     }
     if (in.flag_given && !in.weights_found) {
         throw std::runtime_error("--vision-residency needs vision weights: pass --vision <file_or_dir> or keep "
