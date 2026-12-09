@@ -1030,18 +1030,38 @@ bool parse_sampling_overrides(const JsonVal& body, const xe2::SamplingParams& de
     return true;
 }
 
-std::vector<std::string> parse_stop_strings(const JsonVal& body) {
-    std::vector<std::string> stops;
-    if (!body.has("stop")) return stops;
+// Every generated piece is scanned against every stop string on the backend's token callback, so an
+// unbounded list is an unbounded per-token cost for the whole scheduler, and a long stop string holds
+// output back until that many bytes exist. Both are capped.
+constexpr size_t kMaxStopStrings = 16;
+constexpr size_t kMaxStopStringBytes = 1024;
+
+bool parse_stop_strings(const JsonVal& body, std::vector<std::string>& stops, std::string& err) {
+    stops.clear();
+    if (!body.has("stop") || body.at("stop").type == JsonVal::Null) return true;
     const auto& sv = body.at("stop");
-    if (sv.type == JsonVal::String && !sv.str.empty()) {
-        stops.push_back(sv.str);
-    } else if (sv.type == JsonVal::Array) {
-        for (const auto& item : sv.arr) {
-            if (item.type == JsonVal::String && !item.str.empty()) stops.push_back(item.str);
-        }
+    const std::vector<JsonVal> single = {sv};
+    if (sv.type != JsonVal::String && sv.type != JsonVal::Array) {
+        err = "stop must be a string or an array of strings";
+        return false;
     }
-    return stops;
+    const auto& items = sv.type == JsonVal::Array ? sv.arr : single;
+    if (items.size() > kMaxStopStrings) {
+        err = "stop accepts at most " + std::to_string(kMaxStopStrings) + " strings";
+        return false;
+    }
+    for (const auto& item : items) {
+        if (item.type != JsonVal::String) {
+            err = "stop must be a string or an array of strings";
+            return false;
+        }
+        if (item.str.size() > kMaxStopStringBytes) {
+            err = "each stop string must be at most " + std::to_string(kMaxStopStringBytes) + " bytes";
+            return false;
+        }
+        if (!item.str.empty()) stops.push_back(item.str);
+    }
+    return true;
 }
 
 std::string build_timings_json(const GenerateStats& st) {
@@ -1399,7 +1419,7 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
     greq.max_tokens = (max_tok64 > (int64_t)avail) ? avail : (int)max_tok64;
     if (!parse_sampling_overrides(jbody, cfg.default_sampling, greq.sampling, e.message) ||
         !xe2::parse_logprobs(jbody, is_chat, greq.sampling, e.message)) return false;
-    greq.stop_strings = parse_stop_strings(jbody);
+    if (!parse_stop_strings(jbody, greq.stop_strings, e.message)) return false;
     greq.stop_on_eos = true;
     {
         const PromptReasoning prompt_reasoning = is_chat ? tok.chat_prompt_reasoning(cfg.model_family, p.chat_opt) : PromptReasoning::None;

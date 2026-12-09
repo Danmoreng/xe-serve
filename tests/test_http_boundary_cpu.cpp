@@ -181,6 +181,47 @@ void test_unsupported_shape_options(int port) {
     }
 }
 
+// --- stop strings: typed and bounded ----------------------------------------------------------------
+
+void test_stop_strings(int port) {
+    std::string many = R"({"prompt":"a","stop":[)";
+    for (int i = 0; i < 17; ++i) many += (i ? ",\"s" : "\"s") + std::to_string(i) + "\"";
+    many += "]}";
+    const std::string long_stop = R"({"prompt":"a","stop":")" + std::string(1025, 'x') + "\"}";
+    const struct { std::string body; const char* message; } bad[] = {
+        {R"({"prompt":"a","stop":5})", "stop must be a string or an array of strings"},
+        {R"({"prompt":"a","stop":{"a":1}})", "stop must be a string or an array of strings"},
+        {R"({"prompt":"a","stop":["x",3]})", "stop must be a string or an array of strings"},
+        {many, "stop accepts at most 16 strings"},
+        {long_stop, "each stop string must be at most 1024 bytes"},
+    };
+    for (const auto& c : bad) {
+        const auto r = request(port, "/v1/completions", c.body);
+        check(status_of(r) == "HTTP/1.1 400 Bad Request", "400 for " + c.body.substr(0, 60), status_of(r));
+        check(has(body_of(r), c.message), std::string("message '") + c.message + "'", body_of(r));
+    }
+    check(g_backend.calls == 0, "a refused request never reaches the backend");
+
+    std::string sixteen = R"({"prompt":"a","stop":[)";
+    for (int i = 0; i < 16; ++i) sixteen += (i ? ",\"s" : "\"s") + std::to_string(i) + "\"";
+    sixteen += "]}";
+    for (const char* body : {R"({"prompt":"a","stop":null})", R"({"prompt":"a","stop":"END"})"}) {
+        const auto r = request(port, "/v1/completions", body);
+        check(status_of(r) == "HTTP/1.1 200 OK", std::string("200 for ") + body, body_of(r));
+    }
+    check(status_of(request(port, "/v1/completions", sixteen)) == "HTTP/1.1 200 OK", "exactly 16 stop strings are accepted");
+    {
+        std::lock_guard lock(g_backend.mu);
+        check(g_backend.last.stop_strings.size() == 16, "all 16 stop strings reach the backend");
+    }
+    {
+        const auto ok = request(port, "/v1/completions", R"({"prompt":"a","stop":["END",""]})");
+        check(status_of(ok) == "HTTP/1.1 200 OK", "a short list with an empty entry is accepted");
+        std::lock_guard lock(g_backend.mu);
+        check(g_backend.last.stop_strings == std::vector<std::string>{"END"}, "empty stop strings are dropped");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -195,6 +236,8 @@ int main() {
         test_scalar_types(port);
         g_backend.reset();
         test_unsupported_shape_options(port);
+        g_backend.reset();
+        test_stop_strings(port);
     });
 
     if (g_failures) {
