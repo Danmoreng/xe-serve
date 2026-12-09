@@ -12,6 +12,7 @@
 #include "qwen4_moe_residency.hpp"
 #include "qwen4_moe_tiers.hpp"
 #include "qwen4_ngram.hpp"
+#include "qwen4_lora.hpp"
 #include "qwen4_pp_split.hpp"
 #include "qwen4_prefix_cache.hpp"
 #include "qwen4_step_graph.hpp"
@@ -20,6 +21,7 @@
 #include "qwen4_vision.hpp"
 #include "safetensors.hpp"
 #include "qwen4_qsa_score_stride.hpp"
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -211,6 +213,15 @@ struct Q4HyperConn {
     void* inject_w = nullptr; // [4, 4*H] BF16 (nullptr for final mixer)
 };
 
+struct Q4LoraDevProj {
+    void* a = nullptr;       // [rank, in_dim] FP32
+    void* b = nullptr;       // [out_dim, rank] FP32
+    int rank = 0;
+    int in_dim = 0;
+    int out_dim = 0;
+    bool active() const { return rank > 0; }
+};
+
 struct Q4LayerWeights {
     bool is_linear = false;
     Q4HyperConn attn_hc;
@@ -242,14 +253,9 @@ struct Q4LayerWeights {
     // QSA sparse attention
     Q4Linear qkv_gate_proj;         // fused [H -> 16*512 + 2*256 + 2*256 = 9216]
     Q4Linear attn_o_proj;           // [4096 -> H]
-    // Runtime PEFT LoRA (--lora): FP32 A/B on device, rank 0 = inactive. Applied to the fused
-    // qkv_gate_proj output right after launch_linear in launch_qsa (q+gate cols [0, Hq*2*D), v tail).
-    void* lora_q_a = nullptr;       // [lora_q_rank, H] FP32
-    void* lora_q_b = nullptr;       // [Hq*2*D, lora_q_rank] FP32
-    void* lora_v_a = nullptr;       // [lora_v_rank, H] FP32
-    void* lora_v_b = nullptr;       // [Hkv*D, lora_v_rank] FP32
-    int   lora_q_rank = 0;
-    int   lora_v_rank = 0;
+    // Runtime PEFT LoRA (--lora): FP32 A/B on device, rank 0 = inactive. One slot per dense
+    // projection enum; applied to the projection output immediately after its base launch.
+    std::array<Q4LoraDevProj, qwen4_lora_module_count()> lora{};
     float lora_scale  = 0.0f;       // (lora_alpha / r) * --lora-scale
     void* q_norm = nullptr;         // [256] BF16 (1+w)
     void* k_norm = nullptr;         // [256] BF16 (1+w)
@@ -1434,9 +1440,16 @@ private:
     void launch_gdn_wy_l2_pipe(const Q4LayerWeights& lw, int M, int Hk, int Hv, int c_qkv, int in_stride, int z_off, int ab_stride, int commit_flag, void* out_buf, int row0 = 0);
     void launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M, int bucket, void* x_prerot = nullptr,
                     const Q4QsaChunkShape& chunk = {}, bool exact_m1 = false, int row0 = 0);
-    // Runtime PEFT LoRA (--lora): y += scale * B @ (A @ x) on the fused qkv_gate output, FP32 exact.
-    // No-op when both ranks are 0; x is the same un-rotated BF16 [M, H] activation passed to launch_linear.
-    void launch_lora_qv(const Q4LayerWeights& lw, const void* x, int M);
+    // Runtime PEFT LoRA (--lora): y += scale * B @ (A @ x), FP32 exact. x is always the un-rotated
+    // BF16 activation of the projection; helpers no-op when their projection rank is 0.
+    void launch_lora_apply(const Q4LoraDevProj& proj, const void* x, void* dst, int M,
+                           int dst_stride, int col_offset, float scale);
+    void launch_lora_qkv(const Q4LayerWeights& lw, const void* x, int M);
+    void launch_lora_gdn_in(const Q4LayerWeights& lw, const void* x, int M);
+    void launch_lora_attn_out(const Q4LayerWeights& lw, void* out, int M);
+    void launch_lora_gdn_out(const Q4LayerWeights& lw, void* out, int M);
+    void launch_lora_shared_gu(const Q4LayerWeights& lw, const void* x, int M);
+    void launch_lora_shared_down(const Q4LayerWeights& lw, void* dst, int M);
     // QSA shape of the staged step; `replayable` is the form recorded into a cached command list.
     Q4QsaChunkShape step_qsa_shape(int M, int bucket, bool replayable) const {
         const int max_g = (max_seq_ + cfg_.indexer_compress_ratio - 1) / cfg_.indexer_compress_ratio;

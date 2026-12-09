@@ -43,10 +43,12 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_qwen3_tp_gpu.cpp")
 endif()
 
 # CPU-only unit test for runtime PEFT LoRA loading/validation/reference math (no GPU, no Level Zero).
-add_executable(test_qwen4_lora_cpu EXCLUDE_FROM_ALL
-    tests/test_qwen4_lora_cpu.cpp
-    src/safetensors.cpp
-)
-target_include_directories(test_qwen4_lora_cpu PRIVATE src)
-target_compile_options(test_qwen4_lora_cpu PRIVATE -O2 -Wall -Wextra)
-target_compile_definitions(test_qwen4_lora_cpu PRIVATE XE_SAFETENSORS_CPU_ONLY)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_qwen4_lora_cpu.cpp")
+    add_executable(test_qwen4_lora_cpu EXCLUDE_FROM_ALL
+        tests/test_qwen4_lora_cpu.cpp
+        src/safetensors.cpp
+    )
+    target_include_directories(test_qwen4_lora_cpu PRIVATE src)
+    target_compile_options(test_qwen4_lora_cpu PRIVATE -O2 -Wall -Wextra)
+    target_compile_definitions(test_qwen4_lora_cpu PRIVATE XE_SAFETENSORS_CPU_ONLY)
+endif()
