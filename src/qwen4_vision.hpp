@@ -213,9 +213,6 @@ void open_vision_safetensors(SafetensorsStore& st, const std::string& vision_pat
 // Fail-closed validation of all 333 BF16 model.visual.* tensors and exact shapes.
 bool validate_vision_safetensors(const SafetensorsStore& st, const Qwen4VisionConfig& cfg, std::string& err);
 
-// Loads vision_config overrides from <dir>/config.json if present.
-void load_vision_config_from_dir(const std::string& dir, Qwen4VisionConfig& cfg);
-
 } // namespace vision
 
 class Qwen4VisionEncoder {

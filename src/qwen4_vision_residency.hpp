@@ -101,6 +101,10 @@ inline VisionWeightResidency resolve_vision_residency(const VisionResidencyInput
 
 namespace vision {
 
+// Defined in qwen4_vision.cpp: applies the vision_config fields of <dir>/config.json and the XE_VISION_MAX_PIXELS
+// clamp to cfg. Declared here so GPU-free planners size an encoder from the same numbers the encoder will use.
+void load_vision_config_from_dir(const std::string& dir, Qwen4VisionConfig& cfg);
+
 // The only geometry the vision kernels and this planner implement.
 inline void check_supported_geometry(const Qwen4VisionConfig& cfg) {
     if (cfg.hidden_size != 1152 || cfg.num_heads != 16 || cfg.head_dim != 72 ||
