@@ -80,4 +80,4 @@ cmake --build build -j --target test_qwen4_lora_cpu
 ./build/test_qwen4_lora_cpu
 ```
 
-Older upgrade hops remain available in [`docs/AGENT-UPGRADE-v0.11.0.md`](AGENT-UPGRADE-v0.11.0.md) and earlier files.
+Older upgrade hops remain available in [`docs/AGENT-UPGRADE-v0.11.1.md`](AGENT-UPGRADE-v0.11.1.md), [`docs/AGENT-UPGRADE-v0.11.0.md`](AGENT-UPGRADE-v0.11.0.md), and [`docs/AGENT-UPGRADE-v0.10.0.md`](AGENT-UPGRADE-v0.10.0.md). Operators moving directly from `v0.10.0` should read the chain in order: `v0.10.0` -> `v0.11.0` -> `v0.11.1` -> `v0.12.0`.

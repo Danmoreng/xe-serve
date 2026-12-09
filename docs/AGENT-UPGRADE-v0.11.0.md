@@ -1,5 +1,7 @@
 # Agent & Operator Upgrade Guide — `xe-serve v0.11.0`
 
+> **Next patch hop:** [`docs/AGENT-UPGRADE-v0.11.1.md`](AGENT-UPGRADE-v0.11.1.md) (code-only; same kernel pack).
+
 > **Kernel Pack Upgrade (`v0.10.0` -> `v0.11.0`):** `v0.11.0` ships a new 0-spill Xe2 kernel pack (`KERNEL_PACK_VERSION="v0.11.0"`, SHA-256 `7711397612c437dd0d87be8d84e9e5bed87747efa1ed213fb3b7ed8ea43b879f`, **75 files across 25 modules** — adding `dflash_xmx`, `qwen4_kv_manifold`, `qwen4_kv_manifold_decode128`, Gemma 4 E4B `xe2_ops` kernels, single-pass `M = 9..16` verify kernels, and updated Qwen3/XeBit3/HF-INT4 prefill kernels, **`0 B` spill** on both `bmg_g21` and `bmg_g31` + SPIR-V). `./install.sh --install-bin` automatically fetches or rebuilds the pack.
 
 ---
