@@ -2,7 +2,7 @@
 """Live stress for the unified KV pool and the Tier-1/Tier-2 prefix cache (needs a running xe-serve).
 
 Start a Qwen4 server with a small pool so requests compete for pages, for example
-    xe-serve serve --model <qwen4-dir> --max-concurrent 4 --kv-unified --kv-pool-mb 192 --no-think
+    xe-serve serve --model <qwen4-dir> --max-concurrent 4 --kv-unified --kv-pool-mb 384 --max-seq 16384 --no-think
 
     python3 tests/stress_kv_pool_prefix.py stress  --url http://127.0.0.1:8000
     python3 tests/stress_kv_pool_prefix.py golden  --url http://127.0.0.1:8000 --out cache_on.json
@@ -67,11 +67,16 @@ class Server:
                 out[name] = float(val)
         return out
 
-    def chat(self, messages, max_tokens=8, stream=False, timeout=600):
+    def send(self, messages, max_tokens=8, stream=False, timeout=600):
+        """Sends the request and returns the open connection without reading the response."""
         body = json.dumps({"model": "x", "messages": messages, "max_tokens": max_tokens, "temperature": 0,
                            "stream": stream})
         c = self.conn(timeout)
         c.request("POST", "/v1/chat/completions", body, {"Content-Type": "application/json"})
+        return c
+
+    def chat(self, messages, max_tokens=8, stream=False, timeout=600):
+        c = self.send(messages, max_tokens, stream, timeout)
         return c, c.getresponse()
 
 
@@ -123,9 +128,10 @@ def stress(args):
                 rec["bad"].append(st[:1] + st[6:])
 
     def cancel(i):
+        # Hang up while the prompt is still prefilling: the request is sent, the response is never read.
         try:
-            c, _r = srv.chat(convo(900 + i, i, args.cancel_words), max_tokens=64, stream=True, timeout=30)
-            time.sleep(0.01 + 0.03 * (i % 4))
+            c = srv.send(convo(900 + i, i, args.cancel_words), max_tokens=64, stream=True, timeout=30)
+            time.sleep(0.05 + 0.1 * (i % 4))
             c.sock.shutdown(socket.SHUT_RDWR)
             c.close()
         except OSError:
@@ -227,9 +233,9 @@ def main():
     s.add_argument("--threads", type=int, default=6)
     s.add_argument("--prefixes", type=int, default=3)
     s.add_argument("--prefix-words", type=int, default=250, help="words in the shared prefix of each prompt")
-    s.add_argument("--cancel-words", type=int, default=1500, help="words in the prompt that is cancelled")
+    s.add_argument("--cancel-words", type=int, default=1200, help="words in the prompt that is cancelled")
     s.add_argument("--cancel-every", type=int, default=4)
-    s.add_argument("--pool-words", type=int, default=3000, help="words in the pool-sized prompt run once idle")
+    s.add_argument("--pool-words", type=int, default=3500, help="words in the pool-sized prompt run once idle")
     s.set_defaults(fn=stress)
     g = sub.add_parser("golden")
     g.add_argument("--url", default="http://127.0.0.1:8000")
