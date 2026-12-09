@@ -5,7 +5,6 @@
 #include "qwen4_model.hpp"
 #include "hadamard_signs.hpp"
 #include "json_mini.hpp"
-#include "qwen4_model.hpp"
 #include "qwen4_topk_merge.hpp"
 #include <algorithm>
 #include <chrono>
