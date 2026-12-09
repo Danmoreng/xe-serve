@@ -8,6 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **`XE_MOE_ROUTE_DUMP=<path>`:** opt-in dump of the router's expert ids per decode step and layer for the Qwen4 partial expert cache (`--moe-cache-slots`), so cache policies can be replayed offline with `tools/moe_route_sim.py` (global LRU, RRIP, per-layer LRU, Belady optimum, non-uniform per-layer splits). The ids come from the router, not the cache, so one dump replays under every slot count and policy. Unset costs one bool test per layer; an unwritable path, an empty value, a run without a partial cache, or a router id outside `[0, E)` fails closed. CPU test: `tests/test_moe_route_dump_cpu.cpp`.
+
 ## [0.12.0] - 2026-12-09
 
 > **Upgrading from `v0.11.x`?** Start with [`docs/AGENT-UPGRADE-v0.12.0.md`](docs/AGENT-UPGRADE-v0.12.0.md). All **25 AOT kernel modules** (**75 files** across `bmg_g21`, `bmg_g31`, and SPIR-V) compile with **`0 B` register spills**.

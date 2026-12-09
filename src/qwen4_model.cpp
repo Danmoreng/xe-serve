@@ -5023,13 +5023,18 @@ std::string Qwen4Engine::moe_cache_summary() const {
 }
 
 void Qwen4Engine::init_moe_cache() {
-    if (!moe_opt_.enabled) return;
+    const char* route_dump_path = std::getenv("XE_MOE_ROUTE_DUMP");
+    if (!moe_opt_.enabled) {
+        if (route_dump_path) throw std::runtime_error("Fail-closed: XE_MOE_ROUTE_DUMP records the expert-cache planner's input; it needs --moe-cache-slots <N> (N < 256)");
+        return;
+    }
     constexpr uint64_t GiB = 1ULL << 30;
     const int E = cfg_.num_experts;
     const int H = cfg_.hidden_size;
     const SafetensorsStore& st = *moe_store_;
     const int n_layers = local_layers();   // this stage's layers; per-layer arrays below are indexed locally (0 = layer_begin_)
     const int L0 = layer_begin_;
+    if (route_dump_path) moe_route_dump_.open(route_dump_path, (uint32_t)n_layers, (uint32_t)E, (uint32_t)cfg_.top_k);   // unwritable path: fail before the weights load
 
     // 1. Fail-closed census. Verified formats (gate_up bits / down bits): XeBit3 (3/3), XeBit4.3 (3/4), XeBit4.9 (4/4).
     // Every tensor is moved as opaque per-expert byte ranges (q_pack, u_pack, d_row, bias_corr; sizes read from the checkpoint
@@ -5120,6 +5125,7 @@ void Qwen4Engine::init_moe_cache() {
             layers_[L0 + l].exp_gate_up = load_q4_moe(l0_, st, lp + "gate_up_proj", E, H, 2 * cfg_.moe_intermediate_size, no_i8, &moe_load_stage);
             layers_[L0 + l].exp_down    = load_q4_moe(l0_, st, lp + "down_proj",    E, cfg_.moe_intermediate_size, H,  no_i8, &moe_load_stage);
         }
+        if (route_dump_path) throw std::runtime_error("Fail-closed: XE_MOE_ROUTE_DUMP needs a partial cache, but all experts fit; pass --moe-cache-slots <N> with N < " + std::to_string(E));
         moe_slots_ = 0;
         moe_owned_store_.reset();
         moe_store_ = nullptr;
@@ -5800,6 +5806,7 @@ void Qwen4Engine::moe_cache_route(const Q4LayerWeights& lw, int M, bool defer_lo
     moe_cache_begin_forward(lw, M);
     l0_.d2h(h_topk_ids_, d_topk_ids_, (size_t)P * sizeof(int));
     l0_.sync(); // drains the step so far: the ids are only valid after the router ran
+    if (moe_route_dump_.on() && moe_canary_base_ < 0) moe_route_dump_.record((uint32_t)moe_clock_cur_, lw.moe_layer, M, h_topk_ids_);   // the init canary re-runs the routed path on fixed input
     const auto t1 = clk::now();
 
     MoeDecodePlan plan;
