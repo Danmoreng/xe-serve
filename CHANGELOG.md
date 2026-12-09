@@ -8,6 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+- **Qwen4 greedy argmax on the BF16 LM head and the full-vocab draft head:** `argmax_f32_stage1` reduces 1,024 logits per work-group with no stride loop, but those two paths launched 128 groups, so ids >= 131,072 (including both EOS ids, `<|im_end|>` 248,046 and `<|endoftext|>` 248,044) could never be selected. The launch now uses `ceil(V / 1024)` groups. Default INT8 head, `M <= 8` BF16 head, Gemma-4, Llama and Qwen3 hybrid launches were not affected. New GPU test `tests/test_argmax_stage1_gpu.cpp`.
+
 ## [0.12.0] - 2026-12-09
 
 > **Upgrading from `v0.11.x`?** Start with [`docs/AGENT-UPGRADE-v0.12.0.md`](docs/AGENT-UPGRADE-v0.12.0.md). All **25 AOT kernel modules** (**75 files** across `bmg_g21`, `bmg_g31`, and SPIR-V) compile with **`0 B` register spills**.
