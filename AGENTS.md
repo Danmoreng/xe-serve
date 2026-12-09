@@ -66,9 +66,26 @@ One unified metric computed by `python3 tools/xe_census.py <dir|gguf> --int8-run
 Run before every commit or release:
 
 ```bash
-python3 tests/audit_static.py       # 6/6 static, ABI, warning, DMA & hygiene gates
+python3 tests/audit_static.py       # static, ABI, warning, DMA, Docker parity & hygiene gates
 python3 tests/release_smoke_matrix.py --model <dir> [--dflash <dir>] [--tp2]
 ```
+
+## Contributor Skills Pack
+
+Repository-local contributor skills live under `skills/` and install with the repository (or through the public skills installer):
+
+- `skills/xe-serve-contracts/SKILL.md` — fail-closed engineering, kernel/ABI, DMA-lifetime, exactness, privacy, and release contracts.
+- `skills/xe-serve-architecture/SKILL.md` — source-grounded map of engines, hybrid attention, KV/prefix cache, speculative decoding, quantization tiers, and measured dead ends.
+- `skills/xe-serve-kernel-pr/SKILL.md` — end-to-end recipe for a measured, 0-spill, bit-exact Xe2 kernel optimization PR.
+- `skills/intel-xpu-inference-optimisation/SKILL.md` — vendored upstream Intel XPU/Xe2 inference-optimization and kernel-doctor references.
+
+The vendored upstream skill is hash-locked by `skills/intel-xpu-inference-optimisation/.upstream-sync.json`. Before release, verify the payload and public-hygiene scan with:
+
+```bash
+./tools/sync_xpu_skill.sh --check
+```
+
+Use `./tools/sync_xpu_skill.sh --from <local_checkout>` or `./tools/sync_xpu_skill.sh --ref <branch_or_tag>` to refresh it from upstream.
 
 ## Community
 

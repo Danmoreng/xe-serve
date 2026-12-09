@@ -8,6 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **Contributor skills pack:** repository-local `xe-serve-contracts`, `xe-serve-architecture`, and `xe-serve-kernel-pr` skills plus a hash-locked vendored copy of the public `intel-xpu-inference-optimisation` skill. `tools/sync_xpu_skill.sh` refreshes the vendored skill from a local checkout or upstream branch/tag and verifies payload hashes plus public-hygiene rules before release.
+
 ## [0.11.1] - 2026-12-09
 
 Code-only patch release. Uses the `v0.11.0` kernel pack unchanged.
