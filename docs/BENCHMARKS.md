@@ -217,8 +217,8 @@ All `XeBit` KL/PPL numbers below were measured true-causally against the exact `
 - **Deep Stability & Production Hardening (`v0.3.2`):** Fixed full-vocab `topk_f32_stage1` coverage (`nwg=64/128` so tokens `>= 98,304` including `</think>` and `<|im_end|>` are always sampled cleanly in normal sampling and `TP=2`), per-slot recorded graph caches (`8` isolated slots for `--max-concurrent`), fail-closed `d_tp_err_` host check + 2-phase TP record-then-submit + bounded prefill CL cache, async `h2d()` lifetime audit gate, OpenAI `max_tokens` default + `ReasoningSplitter`-before-`StopStringFilter` + `reasoning_effort` + decoupled SSE queue + `POLLRDHUP` disconnect abort + `tests/audit_static.py` 6/6 static gates.
 - **Standalone Shared PLE Table Repo:** Published [`SergiioB/Qwen4-35B-A3B-PLE-Table`](https://huggingface.co/SergiioB/Qwen4-35B-A3B-PLE-Table) (`ngram_lm4_row128.bin`, `9.54 GiB`) so users switching tiers never re-download the PLE table.
 
-### Public Roadmap (Next)
-- **Serving & Memory:** Shared paged KV pool (`--kv-pool-tokens`) for 16-slot high-concurrency serving on single cards, dynamic prefix caching + live hybrid state snapshots, compressed `INT8` KV cache for `Qwen4-35B-A3B`, `TP=2` VRAM-sharded PLE (`0` bytes host RAM).
+### `v0.3`-Era Roadmap Follow-Up
+- **Serving & Memory:** The shared paged KV pool shipped as `--kv-pool-mb` (with `--kv-unified` enabled automatically where supported), alongside dynamic prefix caching, live hybrid state snapshots, compressed `INT8` KV cache for `Qwen4-35B-A3B`, and `TP=2` VRAM-sharded PLE.
 
 ## Performance on 1× Intel Arc Pro B70 (32 GB, 230 W)
 
@@ -234,7 +234,7 @@ All `xe-serve v0.2.0` rates below were measured live on **1× Intel Arc Pro B70 
 | **Nanbeige4.3-33B** (`XeBit4`) | `XeBit4 / A16 / BF16` | `T=0.6, p=0.95` | **6.3 s** | `26.3 tok/s` | **`29.8 tok/s`** Explain · **`27.7`** Code (`+ Suffix-4`) | **`28.1 tok/s`** `vLLM XPU` BF16-KV serial (`nanbeige43-33b-vllm-hf-int4-g16-v050-k8v4-sampled-16k-20261203` BF16-KV control, *provisional*, ~70 s load) | **0.94×** serial, **1.06×** peak Explain (`+ Suffix-4`); ~11× faster load |
 
 - **† Artifact status:** All XeBit checkpoints (`XeBit4`, `XeBit3.6m`, `XeBit3`) and the `DFlash-2` + `C-INT4` 32K draft `lm_head` bundle ([`SergiioB/Qwen3.8-27B-DFlash2-XeBit4`](https://huggingface.co/SergiioB/Qwen3.8-27B-DFlash2-XeBit4)) are published on Hugging Face (links below). Only the native `Inkling-2-Mini` checkpoint is not redistributed here.
-- **‡ Sampling disclosure:** Qwen3.8 Code rows run with `--no-think` and thinking-mode sampling (`T=1.0, top_p=0.95, top_k=20`) with **no presence/repetition penalty** (`xe-serve`'s sampler does not yet implement presence or repetition penalties). The `vLLM XPU` MTP4 incumbent (`73.4 tok/s`, `qwen38-27-draft-int4-p512-g128-c1`) ran at `T=0.7, top_p=0.8, presence_penalty=1.5` with `128` output tokens. `Explain` (thinking ON) rates: `63.4 tok/s` (`XeBit4`), `56.7 tok/s` (`XeBit3.6m`), `64.4 tok/s` (`XeBit3`), `103.8 tok/s` (`Gemma-4`), `52.4 tok/s` (`Inkling-2`).
+- **‡ Sampling disclosure:** Qwen3.8 Code rows run with `--no-think` and thinking-mode sampling (`T=1.0, top_p=0.95, top_k=20`) with **no presence/repetition penalty** (a historical comparison shape; current CLI and HTTP sampling do implement `min_p`, presence/frequency penalties, and repetition penalty). The `vLLM XPU` MTP4 incumbent (`73.4 tok/s`, `qwen38-27-draft-int4-p512-g128-c1`) ran at `T=0.7, top_p=0.8, presence_penalty=1.5` with `128` output tokens. `Explain` (thinking ON) rates: `63.4 tok/s` (`XeBit4`), `56.7 tok/s` (`XeBit3.6m`), `64.4 tok/s` (`XeBit3`), `103.8 tok/s` (`Gemma-4`), `52.4 tok/s` (`Inkling-2`).
 - **Long-context depth (`Gemma-4-26B-A4B`, serial, `max_seq=32768`, model-card sampling):** `98.1 tok/s` (0K) → `87.6 tok/s` (8K) → `74.5 tok/s` (28K fill via `--bench-depth 28000`).
 
 ### Why use `xe-serve`?
@@ -292,8 +292,8 @@ XeBit (`XeBit4`, `XeBit3.6m`, `XeBit3`) is a family of **Hadamard-rotated, group
 |---|---|---|
 | **GGUF** (`Q4_K_M`, `UD-Q4_K_XL`, `IQ4_XS`, etc.) | **No** (rejected fail-closed at load time) | [`llama.cpp`](https://github.com/ggml-org/llama.cpp) (SYCL / Vulkan) |
 | **Unquantized BF16 / FP16 / FP8 / AWQ / EXL2 / GPTQ-G128** | **No** (except Inkling-2-Mini's native `NVFP4/MXFP8`) | [`vLLM XPU`](https://github.com/SergiioB/intel-arc-pro-b70-inference-cookbook) |
-| **Multi-GPU Tensor Parallelism (`TP >= 2`) & Concurrent Batching** | **Yes for `Qwen4-35B-A3B`** (`--tp N`, `--max-concurrent 1..8`); single-GPU for older families | `xe-serve` (`Qwen4-35B-A3B`) or [`vLLM XPU`](https://github.com/SergiioB/vllm-hf-int4-g16-xpu) |
-| **Vision / Multimodal image inputs** | **No** (text-only decoder; vision towers are skipped safely) | `vLLM XPU` |
+| **Multi-GPU Tensor Parallelism (`TP >= 2`) & Concurrent Batching** | **Yes for `Qwen4-35B-A3B`** (`--tp N`, `--max-concurrent 1..32`); single-GPU for older families | `xe-serve` (`Qwen4-35B-A3B`) or [`vLLM XPU`](https://github.com/SergiioB/vllm-hf-int4-g16-xpu) |
+| **Vision / Multimodal image inputs** | **Yes when the checkpoint bundles a supported Qwen4 vision tower** (`--vision` / `--no-vision`); other vision towers are not supported | `vLLM XPU` for unsupported multimodal checkpoints |
 
 > **Summary:** Use `llama.cpp` for community GGUFs. Use `vLLM XPU` for general BF16/FP8/AWQ, multi-GPU TP=2, high-batch serving, or peak Inkling-2-Mini throughput. Use `xe-serve` for a **single-binary, zero-Python, 3.6–9 s warm NVMe load Intel Arc Xe2 engine** with native `XeBit4`/`XeBit3.6m`/`XeBit3` + `DFlash-2` / `Suffix-4` / `DSpark` serving.
 

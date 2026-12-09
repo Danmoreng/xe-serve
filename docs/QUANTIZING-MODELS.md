@@ -93,9 +93,11 @@ All 4 tiers share a strict one-variable progression. Quality figures are runtime
 | `ngram_lm4_row128.bin` *(Half-Size)* | Format `3` (`LM4_GLOBAL_ROW128`) | `64 B` (128 × 4-bit codebook indices) | **`9.54 GiB`** | Global 16-centroid Lloyd-Max Gaussian codebook (`20.12 dB` SQNR); ideal for 16–32 GB hosts |
 | `ngram_bf16.bin` *(Reference)* | Format `0` (`BF16`) | `256 B` (`128 × BF16`) | `38.15 GiB` | Lossless BF16 reference (also accelerates GPTQ Layer-1 gather via `--ngram-bf16`) |
 
-**Host residency modes (`xe-serve`):**
-- **`mmap-fast` (default):** Memory-maps the `.bin` file directly without `mlock()` pinning, giving **`~6.86 s`** cold CLI startup on `XeBit4.9 TP=1` and allowing the OS page cache to manage host RAM smoothly even on tight `RLIMIT_MEMLOCK` hosts.
-- **`--ngram-mlock` (optional):** Pins the mapped table into host RAM via `mlock()` for zero page-fault jitter on dedicated high-RAM servers.
+**Host residency modes (`xe-serve --ngram-residency <mode>`):**
+- **`auto` (default):** Uses RAM residency when `MemAvailable` covers the table plus a `4 GiB` margin and any MoE host-tier reserve; otherwise uses the bounded-cache NVMe path (`src/qwen4_ngram.hpp`).
+- **`ram`:** Loads the table into RAM and attempts full `mlock()` pinning. When the process `RLIMIT_MEMLOCK` is too low, it falls back to demand-paged RAM mmap rather than failing; on memory-tight hosts it still fails closed before load (`table + 4 GiB` must fit).
+- **`mmap`:** Demand-paged low-RAM mmap (`MADV_RANDOM`, no prefault and no `mlock()`).
+- **`nvme`:** Uses `O_DIRECT` row reads where available plus a direct-mapped row cache (`--ngram-cache-mb`, default `256 MiB`).
 
 ---
 
@@ -233,8 +235,7 @@ python3 tools/xe_census.py "$TIER_DIR" --int8-runtime-head
   --model "$TIER_DIR" \
   --ngram-table "$NGRAM" \
   --no-vision \
-  --eval-seq-logits <eval_token_ids.txt> \
-  --eval-logits-out /tmp/eval_logits.bin
+  --eval-seq-logits <eval_token_ids.bin> /tmp/eval_logits.bin
 
 # 4. End-to-end greedy parity (Serial == MTP-2 == DFlash-2, ndiff = 0), prefix cache & HTTP smoke
 python3 tests/release_smoke_matrix.py \

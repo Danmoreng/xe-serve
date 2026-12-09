@@ -36,7 +36,7 @@ Full measured tables, multi-context scaling, and honest hardware claim boundarie
 
 | Your Rig | VRAM | Best Default Pick (`v0.10.0`) | Verified Context & Speed *(Measured Version & Receipt)* |
 |---|---:|---|---|
-| **1× Arc B570** | `10 GB` | `Gemma-4 12B Dense` (`8.82 GiB` resident) or `Qwen4-XeBit4.3` (`--moe-cache-slots auto`) | `32K` (`64K–128K` Qwen4 w/ `--kv-quant int8\|int4`); B70 `--vram-cap 9.2 GiB` fit (`v0.6.0`, needs native B570 receipt); add `--moe-host-gb 4` on `16 GB RAM` PCs |
+| **1× Arc B570** | `10 GB` | `Gemma-4 12B Dense` (`8.82 GiB` resident) or `Qwen4-XeBit4.3` (`--moe-cache-slots auto`) | `32K` (`64K–128K` Qwen4 w/ `--kv-quant int8\|int4`); B70 `--vram-cap 9.2` fit (`v0.6.0`, needs native B570 receipt); add `--moe-host-gb 4` on `16 GB RAM` PCs |
 | **1× Arc B580** | `12 GB` | `Qwen4-35B-A3B-XeBit4.3` (`--moe-cache-slots auto --mtp-k 2`) or `Gemma-4 12B Dense` + DFlash `K=4` | **Native (`v0.8.0/v0.8.1`, `#43`/`#49`, `@vogeligor-oss`):** Qwen4 `1207` MTP **`98–123 tok/s`** (`0–32K`, `ndiff=0`, beats DFlash-2) · **`59.2`** @ `119K` (`128K` INT8 KV) · Gemma-4 12B **`40.8 → 73.2 tok/s`** DFlash `K=4` (`96.1` batched) |
 | **1× Arc Pro B50** | `16 GB` | `Qwen4-35B-A3B-XeBit4.3` (`--moe-cache-slots auto --moe-host-gb 14 --mtp-k 2`) or `Gemma-4 12B Dense` | **Native (`v0.6.0`, `#40`, `@VisorDTE`):** `39–44 tok/s` plain to `64K` (`4,017` eff. prefill) · **Native (`PR #58`, `@arryndoestech`):** **`77.9 tok/s`** `1207` MTP `K=2` + Vision (`51.4` plain, `ndiff=0`) |
 | **1× Arc Pro B60** | `24 GB` | `Qwen4-XeBit4.3` or `XeBit4.9` *(100% VRAM-resident, no cache needed)* | **Native (`v0.9.0`, `#59`, `@jds1-ai`):** **`98.9 tok/s`** plain · **`147.7–152.1 tok/s`** median `1207` MTP `K=3` (**`198.5`** code) · **`170 tok/s`** DFlash-2 (`v0.4.2`, `#3`) |
@@ -147,11 +147,11 @@ xe-serve stop
 | | `--ngram-table <file>` | Shared Qwen4 PLE table (`ngram_int8_row128.bin` or `ngram_lm4_row128.bin`) |
 | **Low-VRAM & KV** | `--moe-cache-slots <N\|auto\|off>` | Cache hot MoE experts in VRAM; stream misses from RAM or NVMe (`ndiff = 0`) |
 | | `--moe-host-gb <GiB\|auto>` | Cap pinned host RAM tier (enables direct zero-bounce NVMe reads on 16 GB RAM PCs) |
-| | `--kv-quant <bf16\|int8\|int4>` | Quantize Qwen4 full-attention KV cache (`int8` halves KV VRAM; `int4` cuts KV VRAM `~3.4×`) |
+| | `--kv-quant <bf16\|int8\|int4\|manifold_2b..5b>` | Quantize Qwen4 full-attention KV cache (`int8` halves KV VRAM; `int4` cuts KV VRAM `~3.4×`; exact Manifold values are `manifold_2b`, `manifold_3b`, `manifold_4b`, `manifold_5b`) |
 | **Speed & Reasoning** | `--dflash [dir]` | Optional third-party lossless drafter: Qwen4 DFlash-2 (`--dflash-k 7`; on a single GPU, `--max-concurrent 2` shares target verification across two requests; auto-skips unused MTP weights) or Gemma-4 12B Dense DFlash (`dir` required). |
-| | `--mtp-k <0..5>` | Native MTP draft depth (`0` = serial; ignored when `--dflash` is set) |
+| | `--mtp-k <0..7>` | Native MTP draft depth (`0` = serial; cannot be combined with `--dflash`) |
 | | `--loop [dir] --loop-depth 2\|3` | Optional experimental `Looped-Qwen4-35B-A3B` add-on |
-| | `--reasoning-effort <tier>` | Native thinking tier: `off`, `low`, `high` (default), `xhigh` (`--no-think` = `off`) |
+| | `--reasoning-effort <tier>` | Native thinking tier: `off`, `low`, `high` (default), `xhigh`; aliases include `none`, `minimal`, `medium` (= `high`), `max`/`ultra` (= `xhigh`) (`--no-think` = `off`) |
 | | `--thinking-token-budget <N>` | Hard cap on reasoning tokens before forcing `</think>` (`-1` unlimited, `0` disable; also via HTTP `thinking_token_budget` / Anthropic `thinking.budget_tokens`) |
 | | `--vision <path>` / `--no-vision` | Toggle native Qwen4 Vision (`27L ViT`) |
 | | `--vision-residency vram\|ram` | Keep the `851.8 MiB` ViT weights in VRAM (default) or in host RAM, copied through a `58.5 MiB` arena per image |
@@ -168,6 +168,7 @@ xe-serve stop
 
 ## Documentation & Community
 
+- **[`docs/CLI-REFERENCE.md`](docs/CLI-REFERENCE.md)** — Complete user-facing command-line flags, subcommands, defaults, accepted values, and supported environment variables.
 - **[`docs/HARDWARE-SETUP-GUIDE.md`](docs/HARDWARE-SETUP-GUIDE.md)** — Card-by-card launch commands (`B570 -> B70` & `16 GB RAM`), honest claim boundaries, and how to submit native benchmarks.
 - **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)** — Verified quiet-host performance tables, depth sweeps, and community receipts.
 - **[`docs/QUANTIZATION-TIERS.md`](docs/QUANTIZATION-TIERS.md)** — XeBit quantization ladder, GPU picker, and BF16-ref KL measurements.
