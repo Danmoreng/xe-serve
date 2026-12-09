@@ -73,6 +73,8 @@ Code-only patch release. Uses the `v0.11.0` kernel pack unchanged.
 - Speed, one short prompt, serial, one B70, alternating runs: median prefill 1000.7 (`v0.11.0`, n=8) vs 999.9 tok/s (`v0.11.1`, n=10). Both versions had slow outliers near 700 tok/s, which also tripped the matrix's single-sample 5% regression check once.
 - Forced KV-pool exhaustion: one request returned the pool error, the other completed, the server stayed up and served both again.
 - Not tested: `#71` crash reproduction (it did not reproduce on `v0.11.0` here), B50/B60/B65, structured speculative decoding.
+### Changed
+- **`timings` now emits llama-swap-compatible spec-decode fields:** `cache_n`, `draft_n`, `draft_n_accepted` and `draft_rounds` are added alongside the unchanged `spec_*` fields, so proxies such as llama-swap can interpret speculative-decode activity without patching the engine. `draft_rounds` counts verify passes that produced at least one draft candidate (`k > 0`) across every session runner and scheduler path — including the Qwen3-hybrid MTP and Qwen4 multi-slot MTP loops — and is omitted when zero. `prompt_n` now reports processed tokens (`prompt_tokens - cached_tokens`, llama-server semantics), so `prompt_n + cache_n == prompt_tokens` and `prompt_per_second` is consistent with `prompt_n` on cache hits; `cache_n` is clamped to `[0, prompt_tokens]`, matching the `/metrics` registry.
 
 ---
 

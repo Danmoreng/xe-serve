@@ -1024,29 +1024,37 @@ std::vector<std::string> parse_stop_strings(const JsonVal& body) {
 }
 
 std::string build_timings_json(const GenerateStats& st) {
-    int new_prompt_toks = std::max(0, st.prompt_tokens - st.cached_tokens);
+    // cache_n/processed follow the http_metrics.hpp contract: cached clamped to [0, prompt].
+    const int cache_n = st.cached_tokens < 0 ? 0 : std::min(st.cached_tokens, std::max(0, st.prompt_tokens));
+    const int new_prompt_toks = std::max(0, st.prompt_tokens - cache_n);
     double pre_tps = (st.prefill_ms > 0.0) ? (1000.0 * (new_prompt_toks > 0 ? new_prompt_toks : st.prompt_tokens) / st.prefill_ms) : 0.0;
     const int decoded = st.decode_tokens();
     double dec_tps = (decoded > 0 && st.decode_ms > 0.0) ? (1000.0 * decoded / st.decode_ms) : 0.0;
-    char buf[512];
+    // prompt_n is the llama-server contract: tokens actually processed
+    // (prompt_tokens - cached_tokens); the whole prompt is prompt_n + cache_n.
+    char buf[768];
     std::string json;
     if (st.spec_drafted > 0) {
         double acc = 100.0 * (double)st.spec_accepted / (double)st.spec_drafted;
         std::snprintf(buf, sizeof(buf),
-            "{\"prompt_n\":%d,\"prompt_ms\":%.2f,\"prompt_per_second\":%.2f,"
+            "{\"prompt_n\":%d,\"cache_n\":%d,\"prompt_ms\":%.2f,\"prompt_per_second\":%.2f,"
             "\"predicted_n\":%d,\"predicted_ms\":%.2f,\"predicted_per_second\":%.2f,"
-            "\"spec_drafted\":%d,\"spec_accepted\":%d,\"spec_accept_rate\":%.2f",
-            st.prompt_tokens, st.prefill_ms, pre_tps,
+            "\"spec_drafted\":%d,\"spec_accepted\":%d,\"spec_accept_rate\":%.2f,"
+            "\"draft_n\":%d,\"draft_n_accepted\":%d",
+            new_prompt_toks, cache_n, st.prefill_ms, pre_tps,
             st.completion_tokens, st.decode_ms, dec_tps,
-            st.spec_drafted, st.spec_accepted, acc);
+            st.spec_drafted, st.spec_accepted, acc,
+            st.spec_drafted, st.spec_accepted);
         json = buf;
         if (st.spec_batched_steps > 0)
             json += ",\"spec_batched_steps\":" + std::to_string(st.spec_batched_steps);
+        if (st.spec_rounds > 0)
+            json += ",\"draft_rounds\":" + std::to_string(st.spec_rounds);
     } else {
         std::snprintf(buf, sizeof(buf),
-            "{\"prompt_n\":%d,\"prompt_ms\":%.2f,\"prompt_per_second\":%.2f,"
+            "{\"prompt_n\":%d,\"cache_n\":%d,\"prompt_ms\":%.2f,\"prompt_per_second\":%.2f,"
             "\"predicted_n\":%d,\"predicted_ms\":%.2f,\"predicted_per_second\":%.2f",
-            st.prompt_tokens, st.prefill_ms, pre_tps,
+            new_prompt_toks, cache_n, st.prefill_ms, pre_tps,
             st.completion_tokens, st.decode_ms, dec_tps);
         json = buf;
     }
