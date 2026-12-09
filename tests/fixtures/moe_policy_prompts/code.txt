@@ -1,0 +1,181 @@
+Review this production C++20 cache-residency header. Explain the eviction invariants and identify any correctness risks.
+
+```cpp
+// GPU-free residency planner for the Qwen4 routed-expert cache (--moe-cache-slots).
+//
+// Every residency decision lives here; the engine only applies the plans (copies, slot ids, tiles). That keeps the
+// race proofs testable on the CPU with real routing traces (tests/test_moe_residency_cpu.cpp).
+//
+// Vocabulary
+//   key    = layer * E + expert                       (int32: a 1T-class MoE has 23k+ keys; int16 would overflow)
+//   slot   = one expert-sized region of a class slab  (id in [0, S))
+//   clock  = engine counter that advances by M after every forward call (NOT the sequence position)
+//   stamp  = token time (clock + token_in_call) * L + layer. Stamps compare fairly across layers, so the global
+//            victim is the least stamp among the L list heads.
+//
+// Policies
+//   global     decode misses evict the globally least recently used slot (argmin over the L layer-list heads).
+//   per-layer  layer l never owns more than quota = (S - F) / L slots while decoding (identical hit behaviour to a
+//              dedicated K-slot buffer per layer with K = quota).
+//   Prefill (M > 8) is per-layer in BOTH policies: a 1024-token chunk touches nearly every expert of a layer, so a
+//   global LRU would see a cyclic scan of L*E keys, evict the next layer's residents, and hit ~0.
+//
+// Prefill waves (see plan_prefill): wave 0 = resident hits (no copy). Waves 1.. load <= W missing experts each, in
+// (last token asc) order so the tail of the chunk stays resident for decode. A wave's loads may overwrite a slot that
+// an earlier wave of the same plan still reads; `fence` names the newest such wave (always < the wave's index). The
+// engine makes the copy engine wait for that wave's completion event before it copies.
+#pragma once
+
+#include <algorithm>
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace xe2 {
+
+struct MoeLoad {
+    int32_t key = -1;   // layer * E + expert
+    int32_t slot = -1;
+};
+
+struct MoeWave {
+    std::vector<int32_t> experts;  // experts the wave's tiles read (expert id within the layer), in tile order
+    std::vector<int32_t> slots;    // slots[i] holds experts[i] when the wave runs
+    std::vector<MoeLoad> loads;    // empty for wave 0 (hits)
+    int fence = -1;                // the copy engine waits for wave `fence` to finish before these loads; always < wave index
+};
+
+struct MoeDecodePlan {
+    static constexpr int kMaxPairs = 64;
+    int32_t slot_ids[kMaxPairs];   // slot per routed pair, in router order
+    int n_pairs = 0;
+    int n_distinct = 0;            // distinct experts of this step
+    std::vector<MoeLoad> loads;    // misses, in the order they were assigned (ascending last-use token)
+};
+
+struct MoePrefillPlan {
+    std::vector<MoeWave> waves;    // waves[0] = hits (may be empty), waves[1..] = loads
+    int n_hits = 0, n_misses = 0;  // distinct experts of the chunk: resident vs loaded
+};
+
+struct MoeResidencyStats {
+    uint64_t dec_hits = 0, dec_misses = 0;       // distinct (layer, step, expert) lookups
+    uint64_t pre_hits = 0, pre_misses = 0;       // distinct (layer, chunk, expert) lookups
+    uint64_t pre_calls = 0, pre_waves = 0;
+    uint64_t cross_layer_evictions_prefill = 0;  // slots taken from another layer to refill the float / grow a layer to quota
+    uint64_t float_refills = 0;                  // prefill plans that had to refill the float
+    int min_float_at_plan = INT32_MAX;           // smallest free-slot count right after the float refill of any prefill plan
+};
+
+class MoeResidency {
+public:
+    static constexpr int kMaxWaves = 64;
+
+    // L layers x E experts share S slots. W = prefill wave size, F = float (free slots a prefill plan starts with;
+    // -1 = 2W, 0 = none: the engine's one-buffer-per-layer layout, where loads queue on the in-order compute list).
+    MoeResidency(int L, int E, int S, int W, bool global, int float_slots = -1, bool rrip = false)
+        : L_(L), E_(E), S_(S), W_(W), global_(global), rrip_(rrip) {
+        if (rrip && !global) throw std::invalid_argument("MoeResidency: rrip replacement needs the global pool");
+        if (L < 1 || E < 1 || S < 1 || W < 1) throw std::invalid_argument("MoeResidency: L, E, S, W must be >= 1");
+        F_ = float_slots < 0 ? 2 * W : float_slots;
+        if ((int64_t)L * E > INT32_MAX) throw std::invalid_argument("MoeResidency: L*E exceeds int32");
+        if ((E + W - 1) / W + 1 > kMaxWaves) {
+            throw std::invalid_argument("MoeResidency: " + std::to_string(E) + " experts at wave size " + std::to_string(W) +
+                                        " need more than " + std::to_string(kMaxWaves) + " waves");
+        }
+        if (S < F_ + kMaxDecodePairs) {
+            throw std::invalid_argument("MoeResidency: S=" + std::to_string(S) + " < float " + std::to_string(F_) + " + 64 decode pins");
+        }
+        quota_ = (S - F_) / L;
+        if (global_) {
+            // 64 decode pins + float + 64 slots of slack: every decode step and every prefill plan finds a victim.
+            if (S < 64 + F_ + 64) {
+                throw std::invalid_argument("MoeResidency: global pool needs S >= 64 + float + 64 = " + std::to_string(64 + F_ + 64) +
+                                            " (got " + std::to_string(S) + ")");
+            }
+        } else if (quota_ < kMaxDecodePairs) {
+            throw std::invalid_argument("MoeResidency: per-layer policy needs quota >= 64 slots per layer (S=" + std::to_string(S) +
+                                        ", float " + std::to_string(F_) + ", L=" + std::to_string(L) + " gives " + std::to_string(quota_) + ")");
+        }
+        slot_of_.assign((size_t)L * E, -1);
+        key_of_.assign(S, -1);
+        prev_.assign(S, -1);
+        next_.assign(S, -1);
+        stamp_.assign(S, 0);
+        pin_.assign(S, 0);
+        ref_wave_.assign(S, -1);
+        ref_epoch_.assign(S, 0);
+        ltok_.assign(S, -1);
+        ltok_epoch_.assign(S, 0);
+        linked_.assign(S, 0);
+        rprev_.assign(S, -1);
+        rnext_.assign(S, -1);
+        rring_.assign(S, -1);
+        std::fill(rhead_, rhead_ + kRripR, -1);
+        std::fill(rtail_, rtail_ + kRripR, -1);
+        head_.assign(L, -1);
+        tail_.assign(L, -1);
+        owned_.assign(L, 0);
+        free_.reserve(S);
+        for (int s = S - 1; s >= 0; --s) free_.push_back(s);   // pop order: slot 0, 1, 2, ...
+        seen_.assign(E, 0);
+        last_.assign(E, -1);
+        cnt_.assign(E, 0);
+        uniq_.reserve(E);
+        hits_.reserve(E);
+        miss_.reserve(E);
+        touched_.reserve(2 * E);
+        order_out_.reserve(E);
+        plan_order_.reserve(S);
+    }
+
+    int layers() const { return L_; }
+    int experts() const { return E_; }
+    int slots() const { return S_; }
+    int wave_size() const { return W_; }
+    int float_slots() const { return F_; }
+    int quota() const { return quota_; }
+    bool global() const { return global_; }
+    bool rrip() const { return rrip_; }
+    int free_count() const { return (int)free_.size(); }
+
+    // Restore the pristine post-construction state after a device or host-I/O error. Statistics are cumulative and intentionally retained.
+    void reset() {
+        std::fill(slot_of_.begin(), slot_of_.end(), -1);
+        std::fill(key_of_.begin(), key_of_.end(), -1);
+        std::fill(prev_.begin(), prev_.end(), -1);
+        std::fill(next_.begin(), next_.end(), -1);
+        std::fill(stamp_.begin(), stamp_.end(), 0);
+        std::fill(pin_.begin(), pin_.end(), 0);
+        std::fill(ref_epoch_.begin(), ref_epoch_.end(), 0);
+        std::fill(ltok_epoch_.begin(), ltok_epoch_.end(), 0);
+        std::fill(ref_wave_.begin(), ref_wave_.end(), -1);
+        std::fill(ltok_.begin(), ltok_.end(), -1);
+        std::fill(linked_.begin(), linked_.end(), 0);
+        std::fill(rprev_.begin(), rprev_.end(), -1);
+        std::fill(rnext_.begin(), rnext_.end(), -1);
+        std::fill(rring_.begin(), rring_.end(), -1);
+        std::fill(rhead_, rhead_ + kRripR, -1);
+        std::fill(rtail_, rtail_ + kRripR, -1);
+        rbase_ = 0;
+        std::fill(head_.begin(), head_.end(), -1);
+        std::fill(tail_.begin(), tail_.end(), -1);
+        std::fill(owned_.begin(), owned_.end(), 0);
+        free_.clear();
+        for (int s = S_ - 1; s >= 0; --s) free_.push_back(s);
+        epoch_ = 0;
+        std::fill(seen_.begin(), seen_.end(), 0);
+        std::fill(last_.begin(), last_.end(), -1);
+        std::fill(cnt_.begin(), cnt_.end(), 0);
+        uniq_.clear(); hits_.clear(); miss_.clear(); touched_.clear();
+        order_cnt_.clear(); order_out_.clear();
+        plan_order_.clear();
+    }
+    int owned(int layer) const { return owned_[layer]; }
+    int slot_of(int layer, int expert) const { return slot_of_[(size_t)layer * E_ + expert]; }
+    bool resident(int layer, int expert) const { return slot_of(layer, expert) >= 0; }
+    const MoeResidencyStats& stats() const { return stats_; }
+
+    // Decode / verify step: P = M * top_k routed pairs (P <= 64). Hits are pinned first, the
+```
