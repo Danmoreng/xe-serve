@@ -995,6 +995,14 @@ bool parse_thinking_options(const JsonVal& body, bool default_thinking, ThinkEff
     return true;
 }
 
+constexpr double kMaxTemperature = 2.0;
+
+std::string json_number_text(const JsonVal& v) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%.6g", v.num);
+    return buf;
+}
+
 // Applies per-request sampling overrides. Returns false (with a client-facing reason) on values the
 // sampler could not honour, instead of silently substituting a different distribution.
 bool parse_sampling_overrides(const JsonVal& body, const xe2::SamplingParams& defaults, xe2::SamplingParams& s,
@@ -1003,22 +1011,28 @@ bool parse_sampling_overrides(const JsonVal& body, const xe2::SamplingParams& de
     for (const char* key : {"temperature", "top_p", "top_k", "seed"}) {
         if (!check_optional_number(body, key, err)) return false;
     }
+    // Ranges of the OpenAI API (Responses shares them); the Messages adapter narrows temperature to 0..1.
+    // A value outside them used to be clamped, so a client typo changed the distribution without a word.
     if (body.has("temperature") && body.at("temperature").type == JsonVal::Number) {
-        double t = body.at("temperature").as_double(defaults.temperature);
-        if (!std::isfinite(t)) { err = "temperature must be a finite number"; return false; }
+        const double t = body.at("temperature").as_double(defaults.temperature);
+        if (!(t >= 0.0 && t <= kMaxTemperature)) {
+            err = "temperature must be between 0 and 2 (got " + json_number_text(body.at("temperature")) + ")";
+            return false;
+        }
         s.temperature = (float)t;
-        if (s.temperature < 0.0f) s.temperature = 0.0f;
         if (s.temperature == 0.0f) {
             s.top_k = 0;
             s.top_p = 1.0f;
         }
     }
     if (body.has("top_p") && body.at("top_p").type == JsonVal::Number) {
-        double p = body.at("top_p").as_double(defaults.top_p);
-        if (!std::isfinite(p)) { err = "top_p must be a finite number"; return false; }
+        const double p = body.at("top_p").as_double(defaults.top_p);
+        if (!(p >= 0.0 && p <= 1.0)) {
+            err = "top_p must be between 0 and 1 (got " + json_number_text(body.at("top_p")) + ")";
+            return false;
+        }
         s.top_p = (float)p;
-        if (s.top_p <= 0.0f) s.top_p = 0.01f;
-        if (s.top_p > 1.0f) s.top_p = 1.0f;
+        if (s.top_p == 0.0f) s.top_p = 0.01f; // 0 keeps only the most likely token; the sampler needs a positive mass
     }
     if (body.has("top_k") && body.at("top_k").type == JsonVal::Number) {
         int64_t k = body.at("top_k").as_int(defaults.top_k);

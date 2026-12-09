@@ -236,6 +236,11 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
     for (const char* k : {"temperature", "top_p", "top_k"}) {
         if (const JsonVal* v = jget(in, k); v && v->type != JsonVal::Null) out.obj[k] = *v;
     }
+    // The Messages API accepts temperature 0..1 (the shared validator allows OpenAI's 0..2).
+    if (const JsonVal* v = jget(in, "temperature"); v && v->type == JsonVal::Number && !(v->num >= 0.0 && v->num <= 1.0)) {
+        err = "temperature: must be between 0 and 1";
+        return false;
+    }
     if (const JsonVal* ss = jget(in, "stop_sequences"); ss && ss->type != JsonVal::Null) {
         if (ss->type != JsonVal::Array) { err = "stop_sequences: must be an array of strings"; return false; }
         JsonVal stops = jv_arr();

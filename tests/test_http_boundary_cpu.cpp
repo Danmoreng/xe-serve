@@ -321,6 +321,64 @@ void test_backend_failure(int port) {
     check(metric(port, "xe_serve_requests_failed_total") == 5.0, "a successful request does not count as a failure");
 }
 
+// --- temperature and top_p outside their documented range are refused, not clamped -------------------------
+
+void test_sampling_ranges(int port) {
+    const struct { const char* knob; const char* value; const char* message; } bad[] = {
+        {"temperature", "-1", "temperature must be between 0 and 2 (got -1)"},
+        {"temperature", "-0.001", "temperature must be between 0 and 2"},
+        {"temperature", "2.5", "temperature must be between 0 and 2 (got 2.5)"},
+        {"temperature", "1e300", "temperature must be between 0 and 2 (got 1e+300)"},
+        {"temperature", "1e999", "temperature must be between 0 and 2"},
+        {"top_p", "-0.1", "top_p must be between 0 and 1 (got -0.1)"},
+        {"top_p", "1.5", "top_p must be between 0 and 1 (got 1.5)"},
+        {"top_p", "5", "top_p must be between 0 and 1 (got 5)"},
+        {"top_p", "1e300", "top_p must be between 0 and 1"},
+    };
+    for (const auto& c : bad) {
+        const std::string knob = std::string("\"") + c.knob + "\":" + c.value;
+        const struct { const char* path; std::string body; } routes[] = {
+            {"/v1/completions", "{\"prompt\":\"a\"," + knob + "}"},
+            {"/v1/completions", "{\"prompt\":\"a\",\"stream\":true," + knob + "}"},
+            {"/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"a\"}]," + knob + "}"},
+            {"/v1/messages", "{\"max_tokens\":3,\"messages\":[{\"role\":\"user\",\"content\":\"a\"}]," + knob + "}"},
+            {"/v1/responses", "{\"input\":\"a\"," + knob + "}"},
+        };
+        for (const auto& r : routes) {
+            const auto resp = request(port, r.path, r.body);
+            const std::string label = std::string(r.path) + " " + knob;
+            check(status_of(resp) == "HTTP/1.1 400 Bad Request", label + " is HTTP 400", status_of(resp));
+            // The Messages adapter states its own 0..1 temperature range.
+            const bool anthropic_range = std::string(r.path) == "/v1/messages" && std::string(c.knob) == "temperature";
+            check(has(resp, anthropic_range ? "must be between 0 and 1" : c.message), label + " says why", body_of(resp));
+        }
+    }
+    check(g_backend.calls == 0, "no out-of-range request reached the backend");
+
+    // Messages API: temperature is 0..1, so 1.5 is valid on the OpenAI routes only.
+    const std::string msg = R"({"max_tokens":3,"messages":[{"role":"user","content":"a"}],"temperature":)";
+    const auto over = request(port, "/v1/messages", msg + "1.5}");
+    check(status_of(over) == "HTTP/1.1 400 Bad Request" && has(over, "temperature: must be between 0 and 1") &&
+              has(over, "invalid_request_error"), "Messages: temperature 1.5 is refused", over);
+    check(status_of(request(port, "/v1/messages", msg + "1}")) == "HTTP/1.1 200 OK", "Messages: temperature 1 is accepted");
+    check(status_of(request(port, "/v1/completions", R"({"prompt":"a","temperature":1.5})")) == "HTTP/1.1 200 OK",
+          "completions: temperature 1.5 is accepted");
+
+    // The edges and ordinary values are accepted and reach the sampler unchanged.
+    for (const char* ok : {"0", "2", "0.7"}) {
+        const auto resp = request(port, "/v1/completions", std::string(R"({"prompt":"a","temperature":)") + ok + "}");
+        check(status_of(resp) == "HTTP/1.1 200 OK", std::string("temperature ") + ok + " is accepted", resp);
+    }
+    check(g_backend.last.sampling.temperature == 0.7f, "temperature 0.7 reaches the backend unchanged");
+    for (const char* ok : {"0", "0.95", "1"}) {
+        const auto resp = request(port, "/v1/responses", std::string(R"({"input":"a","top_p":)") + ok + "}");
+        check(status_of(resp) == "HTTP/1.1 200 OK", std::string("top_p ") + ok + " is accepted", resp);
+    }
+    check(status_of(request(port, "/v1/responses", R"({"input":"a","temperature":2})")) == "HTTP/1.1 200 OK",
+          "Responses: temperature 2 is accepted");
+    check(g_backend.last.sampling.temperature == 2.0f, "temperature 2 reaches the backend unchanged");
+}
+
 // --- a prompt the KV pool cannot hold is a 400 before any header, not a 500 or an error in a 200 stream ------
 
 std::string header_of(const std::string& response, const std::string& name) {
@@ -443,6 +501,8 @@ int main() {
         test_json_documents(port);
         g_backend.reset();
         test_backend_failure(port);
+        g_backend.reset();
+        test_sampling_ranges(port);
     });
 
     {
