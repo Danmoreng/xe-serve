@@ -608,8 +608,19 @@ Qwen4VisionEncoder::~Qwen4VisionEncoder() {
     free_host_weights();
 }
 
+// MemAvailable in bytes from /proc/meminfo, 0 when the host does not report it.
+static uint64_t host_mem_available_bytes() {
+    std::ifstream f("/proc/meminfo");
+    std::string line;
+    while (std::getline(f, line)) {
+        if (line.rfind("MemAvailable:", 0) == 0) return std::strtoull(line.c_str() + 13, nullptr, 10) * 1024ULL;
+    }
+    return 0;
+}
+
 void Qwen4VisionEncoder::load_host_weights(const SafetensorsStore& st) {
     host_layout_ = vision::plan_host_weights(cfg_);
+    vision::check_host_ram_available(host_layout_, host_mem_available_bytes());
     const size_t bytes = host_layout_.total_bytes;
     // Ordinary imported pages DMA without the first-touch and bounce cost of a zeMemAllocHost mapping. The import
     // entry point is private to the Intel driver, so fall back to a Level Zero host allocation where it is missing.

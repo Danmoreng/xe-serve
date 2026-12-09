@@ -460,6 +460,23 @@ void test_copy_host_weights() {
     check(sized.size() == 333 && written.size() == 333, "copy fail-closed: a short copy is reported after the last tensor");
 }
 
+void test_host_ram_check() {
+    const xe2::Qwen4VisionConfig cfg;
+    const xe2::vision::HostWeightLayout layout = xe2::vision::plan_host_weights(cfg);
+    const uint64_t need = (uint64_t)layout.total_bytes + xe2::vision::kHostRamHeadroomBytes;
+    check(!throws_saying([&] { xe2::vision::check_host_ram_available(layout, need); }, ""),
+          "host RAM: exactly the weights plus 1 GiB headroom is enough");
+    check(throws_saying([&] { xe2::vision::check_host_ram_available(layout, need - 1); }, "Fail-closed: --vision-residency ram needs"),
+          "host RAM fail-closed: one byte short is rejected");
+    check(throws_saying([&] { xe2::vision::check_host_ram_available(layout, 512ULL << 20); }, "use --vision-residency vram"),
+          "host RAM fail-closed: the error names the vram fallback");
+    check(throws_saying([&] { xe2::vision::check_host_ram_available(layout, 512ULL << 20); },
+                        "MemAvailable is 512 MiB"),
+          "host RAM fail-closed: the error reports MemAvailable in MiB");
+    check(!throws_saying([&] { xe2::vision::check_host_ram_available(layout, 0); }, ""),
+          "host RAM: an unreported MemAvailable skips the check");
+}
+
 } // namespace
 
 int main() {
@@ -468,6 +485,7 @@ int main() {
     test_geometry_gate();
     test_host_layout();
     test_copy_host_weights();
+    test_host_ram_check();
     test_scratch_plan();
     test_reserve();
     if (failures == 0) std::printf("all vision residency CPU checks passed\n");

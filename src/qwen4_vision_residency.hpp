@@ -208,10 +208,28 @@ inline HostWeightLayout plan_host_weights(const Qwen4VisionConfig& cfg) {
     return l;
 }
 
+// Host RAM the `ram` path leaves free after it pins the weights. The expert cache sizes its own host mirror from
+// MemAvailable and keeps 4 GiB free, so 1 GiB on top of the weights only guards the pinning itself.
+inline constexpr uint64_t kHostRamHeadroomBytes = 1ULL << 30;
+
+// Fails closed when the host cannot hold the weights. Linux overcommits, so without this check an allocation that
+// does not fit succeeds and the page-touch that follows ends in the OOM killer. mem_available_bytes == 0 means the
+// host did not report MemAvailable; the check is skipped then.
+inline void check_host_ram_available(const HostWeightLayout& layout, uint64_t mem_available_bytes) {
+    if (mem_available_bytes == 0) return;
+    const uint64_t need = (uint64_t)layout.total_bytes + kHostRamHeadroomBytes;
+    if (mem_available_bytes < need) {
+        const auto mib = [](uint64_t b) { return std::to_string(b >> 20); };
+        throw std::runtime_error("Fail-closed: --vision-residency ram needs " + mib(layout.total_bytes) +
+                                 " MiB of host RAM plus " + mib(kHostRamHeadroomBytes) + " MiB headroom, but MemAvailable is " +
+                                 mib(mem_available_bytes) + " MiB. Free host RAM or use --vision-residency vram");
+    }
+}
+
 // Applies the plan. size_of(name) returns a tensor's byte size and throws when the tensor is missing;
 // copy(name, dst, bytes) writes exactly `bytes` bytes and returns how many it wrote. Every tensor is measured against
 // the plan before anything is written, and the copy length is the planned size, never a size read from the
-// checkpoint: a checkpoint that disagrees with the plan cannot write past dst (plan_host_weights(cfg).total_bytes()).
+// checkpoint: a checkpoint that disagrees with the plan cannot write past dst (plan_host_weights(cfg).total_bytes).
 // Returns the number of tensors copied.
 template <class SizeOf, class Copy>
 size_t copy_host_weights(const Qwen4VisionConfig& cfg, uint8_t* dst, SizeOf&& size_of, Copy&& copy) {
