@@ -75,7 +75,7 @@ Build a differential harness that compares old vs new or exact reference vs new:
 - normal, small, large, and adversarial distributions;
 - NaN/Inf/signed-zero/subnormal cases where representable inputs can reach the kernel;
 - edge shapes: tails, non-aligned sizes, minimum/maximum `M`, depth boundaries (`128`, `2051`, `8K`, `32K`, `64K` when relevant), odd expert/head counts supported by the contract, and empty/single-row cases;
-- bit equality when the path feeds greedy/speculative decode; use a predeclared tolerance only for an explicitly approximate arm;
+- bit equality when the path feeds greedy/speculative decode; use a predeclared tolerance only for an explicitly approximate arm. For a lossy format (ManifoldKV, INT4 KV) the gate is KL / `rel_l2` versus BF16 plus `ndiff = 0` versus a CPU/FP32 reference of the same format, not equality with the previous kernel (`xe-serve-contracts`, contract 3);
 - batch invariance: row `r` alone must equal row `r` in every legal batch size.
 
 Run relevant CPU unit tests first, then OpenCL-level tests when available. `tests/test_qwen3_verify_kernels_ocl.py` is the model for comparing shipped kernel source bit-for-bit across serial and batched paths.
