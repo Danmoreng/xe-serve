@@ -985,7 +985,6 @@ public:
     void* d_topk_wit_idx_  = nullptr;
     void* d_topk_val_ = nullptr;
     void* d_topk_idx_ = nullptr;
-    int num_lm_wg_ = 0;
 
     // Pinned host staging buffers (bank 0 used by decode/graphs; bank 1 lazy-allocated for overlapped prefill gather)
     uint16_t* h_emb_stage_ = nullptr; // [max_batch_, 2048] BF16
