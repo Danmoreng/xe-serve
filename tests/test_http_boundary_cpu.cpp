@@ -222,6 +222,33 @@ void test_stop_strings(int port) {
     }
 }
 
+// --- the whole body must be one JSON object, on every endpoint --------------------------------------
+
+void test_json_documents(int port) {
+    const struct { const char* path; const char* ok; } routes[] = {
+        {"/v1/chat/completions", R"({"messages":[{"role":"user","content":"a"}]})"},
+        {"/v1/completions", R"({"prompt":"a"})"},
+        {"/v1/messages", R"({"max_tokens":3,"messages":[{"role":"user","content":"a"}]})"},
+        {"/v1/messages/count_tokens", R"({"messages":[{"role":"user","content":"a"}]})"},
+        {"/v1/responses", R"({"input":"a"})"},
+        {"/tokenize", R"({"prompt":"a"})"},
+    };
+    for (const auto& route : routes) {
+        const std::string path = route.path;
+        const auto good = request(port, path, std::string(route.ok) + " \n\t");
+        check(status_of(good) == "HTTP/1.1 200 OK", "trailing whitespace is fine on " + path, body_of(good));
+        for (const char* tail : {" garbage", "{}", R"( {"a":1})", "x"}) {
+            const auto r = request(port, path, std::string(route.ok) + tail);
+            check(status_of(r) == "HTTP/1.1 400 Bad Request", "trailing data is refused on " + path, status_of(r));
+            check(has(body_of(r), "Invalid JSON"), "trailing data message on " + path, body_of(r));
+        }
+        for (const char* body : {"[]", "7", "null", "", "{"}) {
+            const auto r = request(port, path, body);
+            check(status_of(r) == "HTTP/1.1 400 Bad Request", std::string("non-object body '") + body + "' on " + path, status_of(r));
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -238,6 +265,8 @@ int main() {
         test_unsupported_shape_options(port);
         g_backend.reset();
         test_stop_strings(port);
+        g_backend.reset();
+        test_json_documents(port);
     });
 
     if (g_failures) {

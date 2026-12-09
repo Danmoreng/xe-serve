@@ -1880,8 +1880,8 @@ int run_openai_http_server(
                                          req.path == "/v1/completions")) {
                 JsonVal jbody;
                 try {
-                    if (!JsonParser::try_parse_strict(req.body, jbody) || jbody.type != JsonVal::Object)
-                        throw std::runtime_error("Body must be a JSON object");
+                    jbody = JsonParser::parse_document(req.body);
+                    if (jbody.type != JsonVal::Object) throw std::runtime_error("Body must be a JSON object");
                 } catch (const std::exception& e) {
                     send_http_error(cfd, 400, "Bad Request", std::string("Invalid JSON: ") + e.what(), cfg.cors_origin);
                     return;
@@ -2095,7 +2095,7 @@ int run_openai_http_server(
                 const bool count_only = (req.path == "/v1/messages/count_tokens");
                 JsonVal jbody;
                 try {
-                    jbody = JsonParser::parse(req.body);
+                    jbody = JsonParser::parse_document(req.body);
                     if (jbody.type != JsonVal::Object) throw std::runtime_error("Body must be a JSON object");
                 } catch (const std::exception& e) {
                     send_anthropic_error(cfd, 400, std::string("Invalid JSON: ") + e.what(), cfg.cors_origin);
@@ -2186,7 +2186,7 @@ int run_openai_http_server(
             if (req.method == "POST" && req.path == "/v1/responses") {
                 JsonVal jbody;
                 try {
-                    jbody = JsonParser::parse(req.body);
+                    jbody = JsonParser::parse_document(req.body);
                     if (jbody.type != JsonVal::Object) throw std::runtime_error("Body must be a JSON object");
                 } catch (const std::exception& e) {
                     send_openai_error(cfd, 400, std::string("Invalid JSON: ") + e.what(), "invalid_request_error", "", cfg.cors_origin);
