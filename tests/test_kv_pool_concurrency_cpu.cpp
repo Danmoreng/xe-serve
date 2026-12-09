@@ -1,7 +1,6 @@
-// CPU-only unified KV-pool concurrency and TP balancing test. Level Zero is fault-injected below;
+// CPU-only unified KV-pool concurrency test. Level Zero is fault-injected below;
 // no GPU or driver is required.
 #include "../src/l0_runtime.hpp"
-#include "../src/qwen4_kv_pool.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -132,34 +131,6 @@ ze_result_t zeVirtualMemMap(ze_context_handle_t, const void*, size_t, ze_physica
 }
 ze_result_t zeVirtualMemUnmap(ze_context_handle_t, const void*, size_t) { return ok; }
 
-static void test_tp_balancing_math() {
-    constexpr size_t chunk = 2ULL << 20;
-    constexpr size_t rank0_bpt = 13312; // ~13.0 KiB/token: MTP + indexer on TP rank 0
-    constexpr size_t rank1_bpt = 11162; // ~10.9 KiB/token: no MTP/indexer replica on TP rank 1
-    const std::vector<size_t> max_chunks{2560, 2560};
-    const std::vector<size_t> bpt{rank0_bpt, rank1_bpt};
-    const std::vector<size_t> allocated{0, 0};
-    const auto caps = xe2::q4_tp_balanced_kv_pool_chunks(max_chunks, bpt, chunk, allocated);
-    assert(caps.size() == 2);
-    assert(caps[0] == max_chunks[0]);
-    assert(caps[1] < max_chunks[1]);
-    const size_t limiting = xe2::q4_kv_muldiv_floor(max_chunks[0], chunk, rank0_bpt);
-    assert(xe2::q4_kv_muldiv_floor(caps[1], chunk, rank1_bpt) >= limiting);
-    assert(caps[1] == xe2::q4_kv_chunks_for_tokens(limiting, rank1_bpt, chunk));
-    assert((max_chunks[1] - caps[1]) * chunk > 800ULL * 1024 * 1024);
-
-    const auto floor_caps = xe2::q4_tp_balanced_kv_pool_chunks(max_chunks, bpt, chunk, {0, caps[1] + 3});
-    assert(floor_caps[1] == caps[1] + 3);
-    assert(xe2::q4_kv_chunks_for_tokens(0, rank0_bpt, chunk) == 0);
-    bool threw = false;
-    try {
-        (void)xe2::q4_tp_balanced_kv_pool_chunks(max_chunks, {rank0_bpt}, chunk, allocated);
-    } catch (const std::invalid_argument&) {
-        threw = true;
-    }
-    assert(threw);
-}
-
 static void test_concurrent_vmem() {
     unsetenv("XE_SERVE_TS_PROFILE");
     std::vector<std::unique_ptr<xe2::L0Runtime>> runtimes;
@@ -229,8 +200,7 @@ static void test_concurrent_vmem() {
 }
 
 int main() {
-    test_tp_balancing_math();
     test_concurrent_vmem();
-    std::puts("PASS: unified KV pool TP balancing and concurrent VMEM ownership invariants");
+    std::puts("PASS: unified KV pool concurrent VMEM ownership invariants");
     return 0;
 }

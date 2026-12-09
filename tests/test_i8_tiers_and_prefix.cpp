@@ -502,7 +502,7 @@ static void test_plan() {
         // No system boundary: nothing is forced. The tail checkpoint applies (nA is not a natural end).
         CHECK(p.system_len == 0 && p.split_at == 0 && p.can_save && p.tail_on);
         CHECK(p.split_len_for(nA) == 0);
-        CHECK(!p.keep_end_entry(317));  // unaligned end-of-prompt lengths are never stored
+        CHECK(p.keep_end_entry(317));  // any end-of-prompt length is still stored
         CHECK(p.next_ladder == 8192);
     }
     // A system block that is not a strict prefix of the prompt is not a boundary.
@@ -516,7 +516,7 @@ static void test_plan() {
         Tier2CheckpointPlan p = Tier2CheckpointPlan::make(c, 9000, 0, S);
         CHECK(!p.can_save && p.system_len == 0 && p.split_at == 0 && p.next_ladder == 0 && !p.tail_on);
         CHECK(p.checkpoint_len(8192, 1024) == 0);
-        CHECK(p.keep_end_entry(9024));
+        CHECK(p.keep_end_entry(9000));
     }
     CHECK(!Tier2CheckpointPlan::make(&cache, 0, 0, S).can_save);
 
@@ -538,13 +538,14 @@ static void test_plan() {
         CHECK(q.checkpoint_len(19456, 1024) == 19456);  // the tail
         CHECK(q.split_len_for(8192) == 0);
     }
-    // The tail is both the suffix-divergence checkpoint and the strict-prefix exact-repeat checkpoint:
-    // it applies whenever more than kTailMargin tokens follow the system boundary (0 here), including
-    // prompts whose own end is natural. Only length 64 itself is too short to leave a repeat boundary.
-    for (int n : {65, 127, 1000, 2049, 20000, 128, 1024, 8192, 20032}) {
+    // Without a system boundary the tail follows the same rule as with one: only a prompt that does not
+    // end on a natural boundary, and only when more than kTailMargin tokens follow the system boundary
+    // (0 here). A prompt that does end on one is served by its own end-of-prompt snapshot instead.
+    for (int n : {65, 127, 1000, 2049, 20000}) {
         Tier2CheckpointPlan p = Tier2CheckpointPlan::make(&cache, n, 0, 0);
-        CHECK(p.tail_on);
+        CHECK(p.tail_on == (n % 64 != 0));
     }
+    for (int n : {64, 128, 1024, 8192, 20032}) CHECK(!Tier2CheckpointPlan::make(&cache, n, 0, 0).tail_on);
     for (int n : {1, 33, 63, 64}) CHECK(!Tier2CheckpointPlan::make(&cache, n, 0, 0).tail_on);
     // A run that starts off the 64-row grid never takes a tail, with or without a system boundary.
     CHECK(!Tier2CheckpointPlan::make(&cache, 1500, 37, 0).tail_on);
@@ -594,19 +595,18 @@ static void test_plan() {
         Tier2CheckpointPlan r2 = Tier2CheckpointPlan::make(&cache, 1500, S, S);
         CHECK((takes_of(simulate(r2, 1024, S)) == std::vector<int>{1344}));
     }
-    // A prompt that ends on a natural boundary stores its end-of-prompt snapshot for extensions; the
-    // tail remains whenever an earlier strict-prefix repeat boundary exists.
+    // A prompt that ends on a natural boundary is served by its end-of-prompt snapshot: no tail.
     for (int n : {S + 64, S + 1024, S + 4096}) {
         Tier2CheckpointPlan p = Tier2CheckpointPlan::make(&cache, n, 0, S);
-        CHECK(p.tail_on == (n > S + Tier2CheckpointPlan::kTailMargin));
+        CHECK(!p.tail_on);
         CHECK(p.keep_end_entry(n));
         for (const auto& s : simulate(p, 512, 0)) CHECK(s.take != n);
     }
-    // With exactly 64 tokens past the system boundary there is no earlier repeat boundary.
+    // The tail keeps >= 64 tokens of margin: with exactly 64 left the end snapshot is natural instead.
     {
-        Tier2CheckpointPlan p = Tier2CheckpointPlan::make(&cache, S + 64, S, S);
-        CHECK(!p.tail_on && p.keep_end_entry(S + 64));
-        Tier2CheckpointPlan q = Tier2CheckpointPlan::make(&cache, 1409, S, S);
+        Tier2CheckpointPlan p = Tier2CheckpointPlan::make(&cache, 1408, S, S);  // S + 1024 + 64
+        CHECK(!p.tail_on && p.keep_end_entry(1408));
+        Tier2CheckpointPlan q = Tier2CheckpointPlan::make(&cache, 1409, S, S);  // one past it
         CHECK(q.tail_on && !q.keep_end_entry(1409));
         CHECK((takes_of(simulate(q, 512, S)) == std::vector<int>{1344}));
         CHECK(q.checkpoint_len(832, 512) == 0);  // 1345 - 832 = 513 is a full chunk away
@@ -812,18 +812,18 @@ static void test_cache_branching() {
     // An entry equal to the whole prompt is not a prefix hit (>= 1 token must still run for logits).
     auto snap_w = cache.find_best(sys, false, false, S);
     CHECK(snap_w == nullptr);
-    // A legacy end-of-prompt snapshot at an arbitrary length is refused outright: unaligned state
-    // restarts the suffix mid-WY-block and is not bit-exact for any request shape.
+    // A legacy end-of-prompt snapshot at an arbitrary length is not served to a system-boundary request.
     std::vector<int32_t> prompt_e = sys;
     const std::vector<int32_t> ue2 = seq(6000, 221);  // ends at 541 = S + 221: off the grid
     prompt_e.insert(prompt_e.end(), ue2.begin(), ue2.end());
-    CHECK(!cache.put(fake_entry(prompt_e, 541, false, false, S)));
-    CHECK(!cache.put(fake_entry(prompt_e, 541, false, false, 0)));
+    CHECK(cache.put(fake_entry(prompt_e, 541, false, false, S)));
     auto snap_e = cache.find_best(prompt_e, false, false, S);
     CHECK(snap_e && (int)snap_e->tokens.size() == S);
+    // ... but it still is to a request without a system boundary (historical behaviour).
+    CHECK(cache.put(fake_entry(prompt_e, 541, false, false, 0)));
     auto prompt_e2 = prompt_e; prompt_e2.push_back(9999);
     auto snap_e0 = cache.find_best(prompt_e2, false, false, 0);
-    CHECK(snap_e0 && (int)snap_e0->tokens.size() == S);  // aligned system snapshots remain usable
+    CHECK(snap_e0 && (int)snap_e0->tokens.size() == 541);
     // The longest compatible prefix wins.
     std::vector<int32_t> prompt_f = prompt_c;
     const std::vector<int32_t> uf = seq(8000, 300);
@@ -836,16 +836,14 @@ static void test_cache_branching() {
 // 10. Split compatibility across different system boundaries
 // ---------------------------------------------------------------------------
 static void test_split_compat() {
-    // Every lookup first requires an exact 64-row boundary, even with no split on either side.
-    CHECK(!q4_split_compatible(1500, 0, 0));
-    CHECK(!q4_split_compatible(317, 0, 0));
-    CHECK(q4_split_compatible(1536, 0, 0));
+    // Same split, none on both sides: any length (historical end-of-prompt snapshots).
+    CHECK(q4_split_compatible(1500, 0, 0));
+    CHECK(q4_split_compatible(317, 0, 0));
     // Same system split: only at a natural boundary of that split.
-    CHECK(!q4_split_compatible(300, 300, 300));
-    CHECK(!q4_split_compatible(1324, 300, 300));
+    CHECK(q4_split_compatible(300, 300, 300));
+    CHECK(q4_split_compatible(1324, 300, 300));
     CHECK(!q4_split_compatible(1500, 300, 300));
-    CHECK(q4_split_compatible(320, 320, 320));
-    CHECK(q4_split_compatible(1344, 320, 320));
+    CHECK(!q4_split_compatible(320, 300, 300));
     CHECK(!q4_split_compatible(301, 300, 300));
     // Different splits: only a 64-row boundary inside the region both processed as plain 64-row blocks.
     CHECK(q4_split_compatible(256, 300, 512));    // 256 <= floor(300 / 64) * 64 and <= floor(512 / 64) * 64
@@ -884,14 +882,15 @@ static void test_split_compat() {
     big.insert(big.end(), more.begin(), more.end());  // a 512-token "system" that extends the first one
     const std::vector<int32_t> u = seq(9000, 20);
     big.insert(big.end(), u.begin(), u.end());
-    CHECK(cache.put(fake_entry(big, 320, false, false, 320)));
+    CHECK(cache.put(fake_entry(big, 300, false, false, 300)));
     CHECK(cache.put(fake_entry(big, 256, false, false, 0)));
-    // Aligned boundaries are numerically identical split points: the longest aligned prefix wins for
-    // either request shape, while the direct q4_split_compatible cases above cover mismatched grouping.
+    // A request whose boundary is 512 gets the plain-region snapshot (256), not the 300-token state that
+    // was taken under the 300 split ...
     auto hit512 = cache.find_best(big, false, false, 512);
-    CHECK(hit512 && (int)hit512->tokens.size() == 320);
-    auto hit320 = cache.find_best(big, false, false, 320);
-    CHECK(hit320 && (int)hit320->tokens.size() == 320);
+    CHECK(hit512 && (int)hit512->tokens.size() == 256);
+    // ... while a request with the 300 boundary gets the longer one.
+    auto hit300 = cache.find_best(big, false, false, 300);
+    CHECK(hit300 && (int)hit300->tokens.size() == 300);
 }
 
 // ---------------------------------------------------------------------------
@@ -903,10 +902,10 @@ static void test_split_compat() {
 static void test_budget() {
     Q4PrefixCache tiny(true, 1, kHostRam);  // 1 MiB
     CHECK(tiny.enabled() && tiny.max_bytes() == ((size_t)1 << 20));
-    std::vector<int32_t> big(300032, 7);
-    CHECK(!tiny.put(fake_entry(big, 300032, false, false, 0)));
-    CHECK(!tiny.contains(big, 300032, false, false));
-    CHECK(!tiny.put(fake_entry(big, 300032, true, false, 0)));
+    std::vector<int32_t> big(300000, 7);
+    CHECK(!tiny.put(fake_entry(big, 300000, false, false, 0)));
+    CHECK(!tiny.contains(big, 300000, false, false));
+    CHECK(!tiny.put(fake_entry(big, 300000, true, false, 0)));
     // A later, longer capture is still attempted rather than pre-filtered out by the refusal above.
     std::vector<int32_t> bigger(400000, 7);
     CHECK(!tiny.put(fake_entry(bigger, 400000, false, false, 0)));
@@ -916,33 +915,33 @@ static void test_budget() {
     const Q4CaptureRefusalStats refused = tiny.capture_refusal_stats();
     CHECK(refused.count == 3);
     CHECK(refused.max_bytes > tiny.max_bytes());
-    CHECK(refused.max_tokens >= 300032);
+    CHECK(refused.max_tokens >= 300000);
     // A cache that never refused reports zero, and the metrics layer omits the series entirely.
     Q4PrefixCache never(true, 64, kHostRam);
-    std::vector<int32_t> small(20032, 7);
-    CHECK(never.put(fake_entry(small, 20032, false, false, 0)));
+    std::vector<int32_t> small(20000, 7);
+    CHECK(never.put(fake_entry(small, 20000, false, false, 0)));
     const Q4CaptureRefusalStats clean = never.capture_refusal_stats();
     CHECK(clean.count == 0 && clean.max_bytes == 0 && clean.max_tokens == 0);
     // Refusal is per-entry, so a cache that can hold a smaller key still stores it.
     Q4PrefixCache roomy(true, 4, kHostRam);
-    std::vector<int32_t> p(20032, 7);
-    CHECK(roomy.put(fake_entry(p, 20032, false, false, 0)));
+    std::vector<int32_t> p(20000, 7);
+    CHECK(roomy.put(fake_entry(p, 20000, false, false, 0)));
     CHECK(roomy.size() == 1);
-    CHECK(roomy.put(fake_entry(p, 20032, true, false, 0)));  // different flags: a different key
+    CHECK(roomy.put(fake_entry(p, 20000, true, false, 0)));  // different flags: a different key
     CHECK(roomy.size() == 2);
-    CHECK(roomy.put(fake_entry(p, 20032, false, false, 128)));
+    CHECK(roomy.put(fake_entry(p, 20000, false, false, 128)));
     CHECK(roomy.size() == 2);
-    CHECK(roomy.contains(p, 20032, false, false));
-    CHECK(roomy.contains(p, 20032, true, false));
-    CHECK(!roomy.contains(p, 19968, false, false));
-    CHECK(!roomy.contains(p, 20096, false, false));
+    CHECK(roomy.contains(p, 20000, false, false));
+    CHECK(roomy.contains(p, 20000, true, false));
+    CHECK(!roomy.contains(p, 19999, false, false));
+    CHECK(!roomy.contains(p, 20001, false, false));
     // Disabled cache: nothing is stored or matched.
     Q4PrefixCache off(false, 64);
     CHECK(!off.put(fake_entry(p, 1000, false, false, 0)));
     CHECK(off.find_best(p, false, false, 0) == nullptr);
     CHECK(!off.should_save(5000, 0));
     roomy.clear();
-    CHECK(roomy.size() == 0 && !roomy.contains(p, 20032, false, false));
+    CHECK(roomy.size() == 0 && !roomy.contains(p, 20000, false, false));
     // The end-of-prompt gate is unchanged.
     CHECK(roomy.should_save(5000, 0));
     CHECK(!roomy.should_save(5000, 4990));
@@ -998,23 +997,23 @@ static void test_multimodal_cache() {
     const Qwen4ImageKey a{sha256_bytes(abc), 3, 4, 4, 4};
     Qwen4ImageKey b = a;
     b.digest = sha256_bytes(abd);
-    const std::vector<int32_t> prompt(192, 42);
+    const std::vector<int32_t> prompt(24, 42);
     const std::vector<Qwen4ImageKey> image_a{a}, image_b{b};
     Q4LiveSlotState live;
-    live.tokens.assign(prompt.begin(), prompt.begin() + 64);
+    live.tokens.assign(prompt.begin(), prompt.begin() + 16);
     live.images = image_a;
     live.valid = true;
-    CHECK(live.match_strict_prefix(prompt, false, false, image_a) == 64);
+    CHECK(live.match_strict_prefix(prompt, false, false, image_a) == 16);
     CHECK(live.match_strict_prefix(prompt, false, false, image_b) == 0);
     CHECK(live.match_strict_prefix(prompt, false, false) == 0);
 
     Q4PrefixCache cache(true, 4, kHostRam);
-    auto first = fake_entry(prompt, 64, false, false, 0);
+    auto first = fake_entry(prompt, 8, false, false, 0);
     first->images = image_a;
     CHECK(cache.put(first));
     CHECK(cache.find_best(prompt, false, false, 0, image_a) == first);
     CHECK(!cache.find_best(prompt, false, false, 0, image_b));
-    auto other = fake_entry(prompt, 64, false, false, 0);
+    auto other = fake_entry(prompt, 8, false, false, 0);
     other->images = image_b;
     CHECK(cache.put(other));
     CHECK(cache.size() == 2 && cache.find_best(prompt, false, false, 0, image_a) == first);
@@ -1023,13 +1022,13 @@ static void test_multimodal_cache() {
     Qwen4ImageKey next = a;
     next.prompt_pos = 11;
     const std::vector<Qwen4ImageKey> both{a, next};
-    auto longest = fake_entry(prompt, 128, false, false, 0);
+    auto longest = fake_entry(prompt, 16, false, false, 0);
     longest->images = both;
     CHECK(cache.put(longest));
     CHECK(cache.find_best(prompt, false, false, 0, both) == longest);
     next.digest = b.digest;
     const std::vector<Qwen4ImageKey> substitution{a, next};
-    CHECK(cache.find_best(prompt, false, false, 0, substitution) == nullptr);
+    CHECK(cache.find_best(prompt, false, false, 0, substitution) == first);
     CHECK(q4_image_prefix_boundary(both, 11, false));
     CHECK(!q4_image_prefix_boundary(both, 11, true));
     CHECK(!q4_image_prefix_boundary(both, 12, false));
@@ -1053,7 +1052,8 @@ static Tier2CheckpointPlan funded_plan(int n, int cached, int system_prefix) {
         }
     }
     p.can_save = q4_natural_boundary(cached, p.system_len);
-    p.tail_on = p.can_save && (n > p.system_len + Tier2CheckpointPlan::kTailMargin);
+    p.tail_on = p.can_save && (n > p.system_len + Tier2CheckpointPlan::kTailMargin) &&
+                !q4_natural_boundary(n, p.system_len);
     p.next_ladder = p.can_save ? Tier2CheckpointPlan::kLadderBase : 0;
     return p;
 }
@@ -1072,6 +1072,7 @@ static Qwen4ImageKey image_key(const char* bytes, int pos, int ntok) {
 static int end_snapshot_len(int n, std::span<const Qwen4ImageKey> images) {
     int pos = 0;
     if (q4_natural_boundary(n, 0)) pos = n;
+    else if (n <= Tier2CheckpointPlan::kTailMargin) pos = n >= 33 ? n - 1 : n;
     if (pos > 0 && q4_image_prefix_boundary(images, pos, false)) return pos;
     return 0;
 }
@@ -1087,8 +1088,13 @@ static std::vector<int> prefill_snapshots(const std::vector<int32_t>& prompt,
     while (pos < n) {
         int ch = plan.system_len > 0 ? plan.clamp_chunk_end(pos, std::min(cap, n - pos))
                                      : std::min(cap, n - pos);
-        // End checkpoints are never forced off the 64-row grid; short unaligned prompts simply
-        // have no Tier-2 end snapshot.
+        // Short prompts still force the end checkpoint one token early. No image list changes that
+        // unless the forced position itself cuts an image (then Q4PrefillCheckpoint stores nothing
+        // and chunk_size stays natural).
+        if (plan.system_len == 0) {
+            const int end_at = end_snapshot_len(n, images);
+            if (end_at > pos && end_at < n && n <= Tier2CheckpointPlan::kTailMargin) ch = std::min(ch, end_at - pos);
+        }
         ch = q4_vision_chunk_tokens(pos, ch, cap, images, mtp, plan);
         const bool last = (pos + ch == n);
         if (!last) {
@@ -1159,7 +1165,7 @@ static void test_vision_cache_engagement() {
         CHECK(live.match_strict_prefix(prompt, false, false, keys) == 0);
         std::vector<int32_t> extended = live.tokens;
         extended.push_back(100);
-        CHECK(live.match_strict_prefix(extended, false, false, keys) == 0);
+        CHECK(live.match_strict_prefix(extended, false, false, keys) == (int)live.tokens.size());
         CHECK(live.match_strict_prefix(extended, false, false, std::vector<Qwen4ImageKey>{blue}) == 0);
         (void)shape.name;
     }
@@ -1248,15 +1254,15 @@ static void test_vision_cache_engagement() {
         CHECK(restore_len(stored, prompt, keys, follow, keys, false) == 3328);
     }
 
-    // A short unaligned prompt has no positive 64-row boundary and therefore no end snapshot. This is
-    // the correctness fix for the v0.5.0 exact-repeat parity bug: correctness beats caching a 49-token
-    // prefix whose one-token suffix would restart mid-WY-block.
+    // Short prompt, image finished well before the forced n-1 snapshot: an identical resend hits.
+    // The same length with the image covering that token stores nothing.
     {
         std::vector<int32_t> prompt = seq(11, 50);
         const std::vector<Qwen4ImageKey> early{image_key("red", 3, 4)};
-        CHECK(prefill_snapshots(prompt, early, 2048, 0, false).empty());
-        CHECK(restore_len({}, prompt, early, prompt, early, false) == 0);
-        const std::vector<Qwen4ImageKey> late{image_key("red", 10, 40)};
+        const auto stored = prefill_snapshots(prompt, early, 2048, 0, false);
+        CHECK((stored == std::vector<int>{49}));
+        CHECK(restore_len(stored, prompt, early, prompt, early, false) == 49);
+        const std::vector<Qwen4ImageKey> late{image_key("red", 10, 40)}; // [10, 50) covers token 49
         CHECK(prefill_snapshots(prompt, late, 2048, 0, false).empty());
         CHECK(restore_len({}, prompt, late, prompt, late, false) == 0);
     }

@@ -1807,12 +1807,6 @@ ReasoningDelta Tokenizer::ReasoningSplitter::finish() {
             const size_t nz = hold_.find_first_not_of("\r\n");
             if (nz != std::string::npos) d.content = hold_.substr(nz);
         } else {
-            if (family_ == "gemma4" &&
-                (partial_tag_suffix(hold_, start_tag_) == hold_.size() ||
-                 partial_tag_suffix(hold_, end_tag_) == hold_.size())) {
-                hold_.clear();
-                return d;
-            }
             d.content = std::move(hold_);
         }
         hold_.clear();

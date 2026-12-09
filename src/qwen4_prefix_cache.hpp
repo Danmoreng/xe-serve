@@ -197,17 +197,14 @@ struct Q4LiveSlotState {
         valid = false;
     }
 
-    // Returns the exact strict-prefix match length (always < prompt.size() so >= 1 fresh token runs
-    // for logits), or 0. Tier-1 reuse obeys the same invariant as Tier-2 snapshots: the GDN WY
-    // recurrence is reproducible only at a 64-row boundary. A live slot cannot rewind its recurrent
-    // state, so an unaligned resident prefix must miss rather than restart the suffix mid-block.
+    // Returns exact strict-prefix match length (always < prompt.size() so >= 1 fresh token runs for logits), or 0.
     int match_strict_prefix(const std::vector<int>& prompt, bool need_mtp, bool need_dflash,
                             std::span<const Qwen4ImageKey> requested = {}) const {
         if (!valid || tokens.empty()) return 0;
         if (need_mtp && !has_mtp) return 0;
         if (need_dflash && !has_dflash) return 0;
         const size_t n = tokens.size();
-        if ((n & 63u) != 0 || n >= prompt.size()) return 0;
+        if (n >= prompt.size()) return 0;
         if (std::memcmp(tokens.data(), prompt.data(), n * sizeof(int32_t)) != 0) return 0;
         if (!q4_match_prefix_images(images, requested, static_cast<int>(n), need_mtp)) return 0;
         return (int)n;
@@ -244,8 +241,9 @@ struct Q4LiveSlotState {
 // "Natural" means 64-row aligned: a multiple of 64 before the system split, S + 64k after it
 // (q4_natural_boundary). A run that itself started from a non-natural length (a live slot or a legacy
 // end-of-prompt snapshot at an arbitrary n_prompt) groups its rows relative to that point, so nothing
-// it captures is reproducible elsewhere: it takes no mid-prompt snapshot. Every lookup path, with or
-// without a system boundary, restores only exact 64-row boundary entries; unaligned legacy snapshots miss.
+// it captures is reproducible elsewhere: it takes no mid-prompt snapshot, and a request with a system
+// boundary only restores natural-boundary entries. Requests without a system boundary keep the
+// historical behaviour: any stored strict prefix may be restored.
 // ---------------------------------------------------------------------------
 class Q4PrefixCache;
 
@@ -328,10 +326,10 @@ struct Tier2CheckpointPlan {
     // The system split an entry captured at `len` must carry (0: its rows saw plain 64-row blocks).
     int split_len_for(int len) const { return (system_len > 0 && len >= system_len) ? system_len : 0; }
 
-    // Whether the caller's end-of-prompt snapshot is worth storing: only an exact 64-row boundary,
-    // and for a system-boundary request only from a reproducible run onto a natural boundary.
+    // Whether the caller's end-of-prompt snapshot is worth storing: always for a request without a
+    // system boundary (historical behaviour), otherwise only from a reproducible run onto a boundary.
     bool keep_end_entry(int len) const {
-        return (len & 63) == 0 && (system_len == 0 || (can_save && q4_natural_boundary(len, system_len)));
+        return system_len == 0 || (can_save && q4_natural_boundary(len, system_len));
     }
 
     // True when a non-last chunk ending at `len` is a snapshot point. Does not advance the ladder.
@@ -425,12 +423,10 @@ inline int q4_vision_chunk_tokens(int pos, int max_len, int chunk_cap,
 
 // May a request whose prefill runs with system split `req_split` (0: none) restore a state of
 // `entry_len` tokens captured under `entry_split` and still be bit-exact against its own cold run?
-//   every entry:              only at an exact 64-row GDN WY boundary; unaligned legacy snapshots miss.
-//   same split, none:         yes, at that boundary.
+//   same split, none:         yes, any length (historical end-of-prompt snapshots).
 //   same system split:        only at a natural boundary of that split.
 //   otherwise:                only a 64-row boundary inside the region both processed as plain blocks.
 inline bool q4_split_compatible(int entry_len, int entry_split, int req_split) {
-    if ((entry_len & 63) != 0) return false;
     if (entry_split == req_split) return req_split == 0 || q4_natural_boundary(entry_len, req_split);
     const auto plain_limit = [](int s) { return s > 0 ? (s & ~63) : std::numeric_limits<int>::max(); };
     return (entry_len % 64) == 0 && entry_len <= plain_limit(entry_split) && entry_len <= plain_limit(req_split);
@@ -719,9 +715,6 @@ public:
 
     bool put(std::shared_ptr<Q4PrefixEntry> entry) {
         if (!enabled_ || max_bytes_ == 0 || !entry || entry->tokens.empty()) return false;
-        // Tier-2 states are only meaningful at a 64-row GDN WY boundary. Refusing unaligned entries
-        // here (including legacy end-of-prompt captures) is what makes every later restore bit-exact.
-        if ((entry->tokens.size() & 63u) != 0) return false;
         entry->recompute_bytes();
         std::lock_guard<std::mutex> lk(mu_);
         if (entry->total_bytes > max_bytes_) {
@@ -805,11 +798,7 @@ inline Tier2CheckpointPlan Tier2CheckpointPlan::make(const Q4PrefixCache* cache,
     // forces the final chunk to end at n_prompt - 1 (that regrouped the GDN recurrence on every request
     // with a cache budget and changed cold-run outputs), so the tail provides the reuse at a natural
     // 64-row boundary and the chunking stays whatever the caller's cap produces.
-    // The tail is also the exact-repeat checkpoint: even when the prompt itself ends on a boundary
-    // (and therefore stores a full end-of-prompt entry for extensions), the strict-prefix lookup of an
-    // identical repeat needs the last earlier natural chunk boundary. It is captured only at a chunk
-    // end the unperturbed prefill already has, so it does not regroup the cold run.
-    p.tail_on = p.can_save && (n_prompt > p.system_len + kTailMargin);
+    p.tail_on = p.can_save && (n_prompt > p.system_len + kTailMargin) && !q4_natural_boundary(n_prompt, p.system_len);
     p.next_ladder = p.can_save ? kLadderBase : 0;
     return p;
 }

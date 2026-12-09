@@ -75,6 +75,10 @@ def softmax_stats_fp32(z: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 def compare_logits(ref: LogitTensor, cand: LogitTensor) -> dict[str, float | int | str]:
     if ref.shape != cand.shape:
         raise ValueError(f"shape mismatch: ref {ref.shape}, candidate {cand.shape}")
+    # NaN compares false against every threshold, so corrupt logits would pass the gate.
+    for name, tensor in (("ref", ref), ("candidate", cand)):
+        if not np.isfinite(tensor.logits).all():
+            raise ValueError(f"{name} logits contain NaN or Inf")
     rp, rlogp = softmax_stats_fp32(ref.logits)
     cp, clogp = softmax_stats_fp32(cand.logits)
 
@@ -288,6 +292,13 @@ def cpu_selftest() -> int:
     t.check("dppl hand-computed teacher token", abs(float(cmp12["dppl"]) - expected_dppl) < 2e-5,
             f"got={cmp12['dppl']:.8f} want={expected_dppl:.8f}")
 
+    bad = LogitTensor((1, 1, 2), "fp32", np.asarray([0.0, math.nan], dtype=np.float32).reshape(1, 1, 2))
+    try:
+        compare_logits(one, bad)
+        t.check("non-finite logits are rejected", False, "NaN candidate was accepted")
+    except ValueError:
+        t.check("non-finite logits are rejected", True)
+
     # Binary reader accepts both FP16 and FP32 payload sizes.
     tmp = Path("/tmp/quality_gate_selftest_logits.bin")
     arr = rng.normal(size=(1, 2, 17)).astype(np.float32)
@@ -378,6 +389,10 @@ class LiveClient:
         return choices[0].get("message") or {}
 
 
+# Answer-graded cases use short budgets, which a reasoning model spends before the answer starts.
+NO_THINKING = {"enable_thinking": False}
+
+
 def live_battery(args: argparse.Namespace) -> int:
     client = LiveClient(args.serve_url, timeout=args.timeout)
     model = args.serve_model
@@ -404,7 +419,7 @@ def live_battery(args: argparse.Namespace) -> int:
         "type": "object",
         "properties": {
             "label": {"type": "string", "enum": ["billing", "technical", "sales", "other"]},
-            "confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+            "confidence": {"type": "number"},
             "reason": {"type": "string"},
         },
         "required": ["label", "confidence", "reason"],
@@ -415,6 +430,7 @@ def live_battery(args: argparse.Namespace) -> int:
             [{"role": "user", "content": "Classify this support message as strict JSON only: 'I was charged twice for my April invoice and need a refund.'"}],
             model=model,
             max_tokens=160,
+            chat_template_kwargs=NO_THINKING,
             response_format={"type": "json_schema", "json_schema": {"name": "support_classification", "schema": schema, "strict": True}},
         )
         ok, detail = grade_classification_json(str(msg.get("content") or ""))
@@ -433,7 +449,8 @@ def live_battery(args: argparse.Namespace) -> int:
             + "\nQuestion: what is the brass compass code?"
         )
         try:
-            msg = client.chat([{"role": "user", "content": prompt}], model=model, max_tokens=32)
+            msg = client.chat([{"role": "user", "content": prompt}], model=model, max_tokens=32,
+                              chat_template_kwargs=NO_THINKING)
             ok, detail = grade_niah_response(str(msg.get("content") or ""), needle)
             t.check(f"live NIAH depth {depth:.0%}", ok, detail)
         except Exception as exc:

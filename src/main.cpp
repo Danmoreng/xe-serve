@@ -2518,6 +2518,9 @@ public:
     std::condition_variable cv_;
     std::deque<std::shared_ptr<Job>> pending_;
     std::atomic<uint64_t> kv_pool_preemptions_{0};
+    // After a preemption nothing is admitted until the active count drops below this. Without it the victim
+    // is readmitted at once, takes the same pages back and no request ever finishes. Worker thread only.
+    size_t kv_admit_below_ = SIZE_MAX;
     std::atomic<uint64_t> kv_pool_exhausted_{0};
 
     // rows x vocab logits of the current speculative round. Grows only: a fresh vector per round would zero-fill
@@ -2763,6 +2766,7 @@ private:
         free_slots.push_back(victim_slot);
         active.erase(active.begin() + (ptrdiff_t)remove_idx);
         if (requeue) {
+            kv_admit_below_ = active.size();
             kv_pool_preemptions_.fetch_add(1, std::memory_order_relaxed);
             reset_job_for_requeue(victim);
             {
@@ -3315,7 +3319,8 @@ private:
                         ++it;
                     }
                 }
-                while (!pending_.empty() && !free_slots.empty()) {
+                while (!pending_.empty() && !free_slots.empty() && active.size() < kv_admit_below_) {
+                    kv_admit_below_ = SIZE_MAX;
                     // Priority admission: admit short prompts (<= 4096 tok) ahead of long queued prompts
                     // unless the oldest queued request has waited > 2.0 s (anti-starvation).
                     size_t pick_idx = 0;
@@ -6666,6 +6671,8 @@ static int run_main(int argc, char** original_argv) {
                                                           &prefix_cache, vision_enc.get(), decode_steps_per_prefill,
                                                           drafter_ptrs, std::min(dflash_k, 7));
                 hcfg.vram_gib = (double)l0.alloc_device_bytes_ / 1073741824.0;
+                hcfg.kv_pool_preemptions = [&sched] { return sched.kv_pool_preemptions(); };
+                hcfg.kv_pool_exhausted = [&sched] { return sched.kv_pool_exhausted(); };
                 return serve_or_repl(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
                     return sched.submit(req, std::move(cb));
                 });

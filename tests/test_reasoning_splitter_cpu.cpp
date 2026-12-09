@@ -168,6 +168,9 @@ static void test_tag_edges() {
     const Run orphan_close = feed("gemma4", PromptReasoning::Closed, {"answer", "<channel|>", " still answer"});
     CHECK(orphan_close.reasoning.empty());
     CHECK(orphan_close.content == "answer still answer");
+    // Control markers are single special tokens, so a held "<" at end of stream is answer text.
+    const Run trailing = feed("gemma4", PromptReasoning::Closed, {"operator <"});
+    CHECK(trailing.content == "operator <" && trailing.reasoning.empty());
 }
 
 // #48: with tools, a <tool_call> token inside the reasoning block ends it,

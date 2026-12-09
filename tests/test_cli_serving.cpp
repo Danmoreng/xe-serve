@@ -166,8 +166,8 @@ int main() {
 
     // Q4PrefillCheckpoint: chunking stays natural (no forced n_prompt - 1 boundary, which regrouped the GDN
     // rows of every cold run with a cache budget). A prompt ending on a 64-row boundary snapshots itself at
-    // the end of its last chunk; any other prompt takes no snapshot here (the Tier-2 tail checkpoint covers
-    // long prompts, and short unaligned prompts are too cheap to risk a mid-WY-block restore).
+    // the end of its last chunk; a short prompt keeps its forced boundary; any other prompt takes no
+    // snapshot here (the Tier-2 tail checkpoint covers it).
     Q4PrefixCache cache(true, 4, 64ULL << 30); // fixed host RAM: independent of this machine's MemAvailable
     std::vector<int> prompt(8192, 12);
     const Q4PrefillCheckpoint cold(&cache, prompt, 0);
@@ -196,10 +196,10 @@ int main() {
             c.save(pos, probe, false);
         }
         assert(probe.snapshots == 0);
-        // A short unaligned prompt has no positive 64-row boundary: one natural chunk, no snapshot.
+        // A short prompt keeps the forced boundary: its only chunk ends one token early.
         std::vector<int> shorty(50, 12);
         const Q4PrefillCheckpoint s(&cache, shorty, 0);
-        assert(s.chunk_size(0, 2048) == 50);
+        assert(s.chunk_size(0, 2048) == 49 && s.chunk_size(49, 2048) == 1);
         // A 64-token prompt is natural: one chunk, snapshot at its end.
         std::vector<int> natural64(64, 12);
         const Q4PrefillCheckpoint n64(&cache, natural64, 0);

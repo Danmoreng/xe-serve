@@ -12,9 +12,8 @@ A request that restores nothing must produce the same text with the prefix cache
      split shifted the grid and changed sampled tokens. The split is now rounded down to a multiple of 64
      (`xe2::q4_request_split`), which keeps the grid identical to an unsplit run.
   2. `Q4PrefillCheckpoint` clamped the last chunk to end at n_prompt - 1, which forwarded the final
-     prompt token as a chunk of its own and regrouped the same recurrence. End checkpoints are now kept
-     only on exact 64-row boundaries; the Tier-2 tail checkpoint provides repeat reuse at a natural
-     64-row boundary.
+     prompt token as a chunk of its own and regrouped the same recurrence. Prompts longer than 64 tokens
+     are no longer clamped; the Tier-2 tail checkpoint provides the reuse at a natural 64-row boundary.
 
 `tests/test_prefix_cache_parity.py` does not reach either path: it drives /v1/completions with raw
 prompts, so `system_prefix_tokens` is 0 and no system split is planned. This suite drives

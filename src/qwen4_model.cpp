@@ -4,7 +4,6 @@
 #include "hadamard_signs.hpp"
 #include "json_mini.hpp"
 #include "qwen4_i8_tiers.hpp"
-#include "qwen4_kv_pool.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -9265,7 +9264,7 @@ void Qwen4Engine::ensure_slot_kv_capacity(int slot_id, int needed_tokens) {
 
     auto map_or_throw = [&](int rid, size_t b) {
         if (rid >= 0 && !l0_.vmem_ensure_mapped(rid, b)) {
-            throw std::runtime_error("Unified KV pool failed to map physical GPU page (VRAM exhausted)");
+            throw Q4KvPoolExhausted(slot_id, req_tok, kv_pool_free_tokens(), kv_pool_capacity_tokens());
         }
     };
     for (size_t l = 0; l < st.vm_k_cache.size(); ++l) {
@@ -9310,7 +9309,6 @@ void Qwen4Engine::ensure_slot_kv_capacity(int slot_id, int needed_tokens) {
 size_t Qwen4Engine::reclaim_slot_kv(int slot_id) {
     if (!kv_unified_ || slot_id < 0 || slot_id >= (int)slots_.size()) return 0;
     auto& st = slots_[slot_id];
-    if (st.mapped_kv_tokens == 0) return 0;
     // Drain every in-flight immediate/recorded submission before unmapping any virtual page.
     l0_.sync();
     l0_.sync_queue();
@@ -10086,43 +10084,14 @@ void Qwen4Engine::forward_slots_batch(const int* slot_ids, const int* tok_ids, c
 void Qwen4TPGroup::init_slot_pool(int max_slots) {
     for (auto& rk : ranks_) rk->init_slot_pool(max_slots);
     if (!kv_unified() || tp_size_ <= 1) return;
-
-    std::vector<size_t> max_chunks((size_t)tp_size_), bytes_per_token((size_t)tp_size_), allocated((size_t)tp_size_);
-    size_t chunk_bytes = 0;
-    bool ready = true;
+    // Ranks need different bytes per token (rank 0 also holds the MTP KV), so one --kv-pool-mb gives them
+    // different capacities and the smallest limits the group. Pages are created on demand: the surplus on
+    // the other ranks is never allocated.
     for (int r = 0; r < tp_size_; ++r) {
-        auto& rt = ranks_[(size_t)r]->l0_;
-        if (!rt.vmem_ready() || ranks_[(size_t)r]->kv_bytes_per_token_ == 0) {
-            ready = false;
-            break;
-        }
-        const size_t rank_chunk = rt.vmem_chunk_bytes();
-        if (r == 0) chunk_bytes = rank_chunk;
-        if (rank_chunk != chunk_bytes) {
-            ready = false;
-            break;
-        }
-        max_chunks[(size_t)r] = rt.vmem_max_chunks();
-        bytes_per_token[(size_t)r] = ranks_[(size_t)r]->kv_bytes_per_token_;
-        allocated[(size_t)r] = rt.vmem_physical_chunks();
+        std::fprintf(stderr, "[Qwen4-TP%d] KV pool rank %d holds ~%dK pooled tokens (group limit ~%dK)\n",
+                     tp_size_, r, ranks_[(size_t)r]->kv_pool_capacity_tokens() / 1024,
+                     kv_pool_capacity_tokens() / 1024);
     }
-    if (!ready) return;
-
-    const std::vector<size_t> balanced = q4_tp_balanced_kv_pool_chunks(max_chunks, bytes_per_token, chunk_bytes, allocated);
-    uint64_t released_bytes = 0;
-    for (int r = 0; r < tp_size_; ++r) {
-        if (balanced[(size_t)r] >= max_chunks[(size_t)r]) continue;
-        released_bytes += (uint64_t)(max_chunks[(size_t)r] - balanced[(size_t)r]) * (uint64_t)chunk_bytes;
-        const size_t effective = ranks_[(size_t)r]->l0_.vmem_set_max_chunks(balanced[(size_t)r]);
-        std::fprintf(stderr,
-            "[Qwen4-TP%d] rank %d KV pool cap clamped: %zu -> %zu x %zu MiB pages (%.2f GiB, ~%dK rank tokens)\n",
-            tp_size_, r, max_chunks[(size_t)r], effective, chunk_bytes >> 20,
-            (double)(effective * chunk_bytes) / (1024.0 * 1024.0 * 1024.0),
-            ranks_[(size_t)r]->kv_pool_capacity_tokens() / 1024);
-    }
-    std::fprintf(stderr,
-        "[Qwen4-TP%d] Unified KV pool balanced: effective ~%dK pooled tokens across %d ranks (%.2f GiB unusable asymmetric budget released)\n",
-        tp_size_, kv_pool_capacity_tokens() / 1024, tp_size_, (double)released_bytes / (1024.0 * 1024.0 * 1024.0));
 }
 
 void Qwen4TPGroup::select_slot(int slot_id) {

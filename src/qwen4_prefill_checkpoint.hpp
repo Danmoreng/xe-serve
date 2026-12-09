@@ -11,6 +11,7 @@ class Q4PrefillCheckpoint {
     const std::vector<int>& prompt_;
     std::span<const Qwen4ImageKey> images_;
     int position_ = 0;          // snapshot length (0: none)
+    bool clamp_for_save_ = false;
 
     template <class Capture>
     void maybe_save(int pos, bool use_mtp, Capture capture) const {
@@ -31,24 +32,37 @@ public:
     //   - a prompt that ends on a natural 64-row boundary: the whole prompt. The end of the last chunk is
     //     already a natural boundary, nothing is forced, and a later prompt that extends this one restores
     //     it. (A strict prefix is required, so an identical repeat of such a prompt cannot use it.)
-    //   - any other prompt: no end snapshot here. There is no positive 64-row boundary at which a short
-    //     prompt can be captured, and forcing n_prompt - 1 for a longer one restarts the suffix mid-WY-block
-    //     (the v0.5.0 exact-repeat parity bug). The Tier-2 tail checkpoint provides exact-repeat reuse at a
-    //     natural 64-row chunk boundary instead.
+    //   - a prompt of at most Tier2CheckpointPlan::kTailMargin tokens that does not end on one: the prompt
+    //     minus its final token (a restore must forward at least one token for fresh logits), with the last
+    //     chunk forced to start there. Such a prompt fits in one chunk, so no other boundary exists.
+    //   - any other prompt: no snapshot here. Forcing the last chunk to end at n_prompt - 1 regrouped the
+    //     GDN recurrence on every request with a cache budget and changed cold-run outputs that restore
+    //     nothing. The Tier-2 tail checkpoint gives the same reuse at a natural boundary instead.
     Q4PrefillCheckpoint(Q4PrefixCache* cache, const std::vector<int>& prompt, int cached_tokens,
                         std::span<const Qwen4ImageKey> images = {})
         : cache_(cache), prompt_(prompt), images_(images) {
         const int length = static_cast<int>(prompt.size());
         if (!cache_ || !cache_->should_save(length, cached_tokens)) return;
         int pos = 0;
-        if (q4_natural_boundary(length, 0)) pos = length;
-        if (pos > 0 && q4_image_prefix_boundary(images_, pos, false)) position_ = pos;
+        bool clamp = false;
+        if (q4_natural_boundary(length, 0)) {
+            pos = length;
+        } else if (length <= Tier2CheckpointPlan::kTailMargin) {
+            pos = length >= 33 ? length - 1 : length;
+            clamp = true;
+        }
+        if (pos > 0 && q4_image_prefix_boundary(images_, pos, false)) {
+            position_ = pos;
+            clamp_for_save_ = clamp;
+        }
     }
 
-    // Chunk size for the chunk starting at `pos`: always natural (the caller's cap, bounded by the
-    // prompt end). Snapshot capture never perturbs the cold-run chunk partition.
+    // Chunk size for the chunk starting at `pos`: natural (the caller's cap, bounded by the prompt end)
+    // except for a short prompt that still needs its forced save boundary.
     int chunk_size(int pos, int limit) const {
-        return std::min(limit, static_cast<int>(prompt_.size()) - pos);
+        const int natural = std::min(limit, static_cast<int>(prompt_.size()) - pos);
+        if (!clamp_for_save_ || position_ <= pos) return natural;
+        return std::min(natural, position_ - pos);
     }
 
     template <class Engine>
