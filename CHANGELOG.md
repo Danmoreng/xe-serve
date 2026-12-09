@@ -10,6 +10,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 - **`gptq_sym4_g64` format and `tools/repack_gptq_sym4_g64.py` (NemotronH):** lossless repack of a symmetric GPTQ INT4 group-64 checkpoint (`4.25` bpw): codes and BF16 scales kept bit-for-bit, nibbles reordered to the `XeBit4` Xe2 DPAS order, routed experts stacked per layer, `qzeros`/`g_idx` checked and dropped. Fail-closed source checks, bounded host memory, resumable and idempotent. Contract in `docs/QUANTIZING-MODELS.md` section 1.5. No inference engine loads it yet.
+- **NemotronH `nvfp4_modelopt` checkpoint contract:** the config parser and tensor map accept NVIDIA's official ModelOpt `MIXED_PRECISION` NVFP4 release unmodified (NVFP4 experts and `lm_head`, FP8 Mamba projections, BF16 attention, BF16 MTP block; `18,487` tensors) only when every declared module list matches the layer schedule, and `nvfp4_weight` is a CPU reference dequantization. Contract in `docs/QUANTIZING-MODELS.md` section 1.6. Used as a reference format; no inference engine loads it yet.
 
 ## [0.12.0] - 2026-12-09
 
