@@ -31,7 +31,7 @@ a measured power-cap effect.
 | Power cap | **190 W** of 230 W stock; cap method/command not recorded |
 | Model | `SergiioB/Qwen4-35B-A3B-XeBit4.9` (`18.74 GiB` weights, `19.88 GiB` allocated); checkpoint revision not recorded |
 | Kernel pack | `v0.11.0` 0-spill AOT (`v0.11.0-abi4` source stamp) |
-| Engine | `xe-serve` `v0.11.0` plus unmerged `feat/guidance-injection` changes; exact commit not recorded |
+| Engine | `xe-serve` `v0.11.0` plus `feat/guidance-injection` changes from closed PR #86, which never shipped; exact commit not recorded |
 | Flags | `--no-think --no-update-check --max-tokens 512`; MTP rows add `--mtp-k K`, `1207` rows add `--mtp-weights`, and DFlash-2 rows add `--dflash --dflash-k K` |
 | Drafters | MTP from the model weights, and the `1207` override from `SergiioB/Qwen4-35B-A3B-PLE/qwen4_mtp_1207_xebit4.safetensors`; DFlash-2 from `RadixArk/Qwen4-35B-A3B-Dflash2@cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7` via `addon install` |
 | Sampling | Not stated explicitly for throughput; the report separately names checkpoint sampling (`temp=1.00, top_p=0.95, top_k=20, seed=42`) and a `--greedy` parity check |
@@ -148,8 +148,8 @@ produce different text. That is expected under stochastic sampling and is not a 
   figure is a condition of these measurements, not a measured delta. The command or sysfs values
   used to set and verify the cap were not recorded.
 - **The exact engine build.** The branch is identified as `feat/guidance-injection`, but its exact
-  commit is not recorded. Treat the results as a custom-build field report, not released
-  `v0.11.0` performance.
+  commit is not recorded, and closed PR #86 never shipped in any release. Treat the results as a
+  custom-build field report, not released `v0.11.0` or `v0.13.0` performance.
 - **The DFlash-2 adaptive-K state.** `XE_DFLASH_ADAPTIVE_K` was not recorded. The rows compare the
   `--dflash-k` setting under whatever adaptive-K state was active; they do not by themselves prove
   fixed-depth drafting cost.
@@ -164,8 +164,8 @@ produce different text. That is expected under stochastic sampling and is not a 
   be needed before ranking `K=5`.
 - **Cross-version comparisons.** Published figures come from different engine versions, prompt
   shapes, and hardware conditions. They are reported for context, not as controlled deltas.
-- **Concurrent batching.** All runs are single-stream. The published `C=32` figure of 688.3 tok/s
-  is a different shape and was not measured here.
+- **Concurrent batching.** All runs are single-stream. The `v0.10.0` `C=32` figure of 688.3 tok/s
+  came from non-exact `M > 8` kernels and is retracted; it was not measured here.
 - **The `1207` head at `K=5..7`.** Single runs only. The peak is established at `K=4` with n=3, but
   the decline past it is measured once per value.
 - **The card model.** The device reports as `bmg_g31` with 30.30 GiB visible, consistent with a
