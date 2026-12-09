@@ -14,10 +14,12 @@
 //   g++ -std=c++20 -O2 -Wall -Wextra -Werror -Isrc tests/test_gemma4_dense_cpu.cpp src/tokenizer.cpp -o /tmp/test_gemma4_dense_cpu
 //   /tmp/test_gemma4_dense_cpu
 #include "gemma4_config.hpp"
+#include "gemma4_xmx_policy.hpp"
 #include "gemma_tool_format.hpp"
 #include "tokenizer.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <stdexcept>
 #include <random>
@@ -302,6 +304,112 @@ void test_sliding_rings() {
     }(), "negative control: ring_cap == window breaks the first row of a 128-row chunk");
 }
 
+
+struct EnvGuard {
+    const char* name;
+    bool had_old = false;
+    std::string old;
+    explicit EnvGuard(const char* n, const char* value) : name(n) {
+        if (const char* cur = std::getenv(name)) { had_old = true; old = cur; }
+        if (value) ::setenv(name, value, 1);
+        else ::unsetenv(name);
+    }
+    ~EnvGuard() {
+        if (had_old) ::setenv(name, old.c_str(), 1);
+        else ::unsetenv(name);
+    }
+};
+
+void test_xmx_policy() {
+    const auto dense = parse(dense_cfg());
+    const auto moe = parse(moe_cfg());
+    const auto e4b = parse(e4b_cfg());
+
+    {
+        EnvGuard guard("XE_G4_DEC_FUSE", nullptr);
+        check(xe2::gemma4_env_switch("XE_G4_DEC_FUSE", true), "XE_G4_DEC_FUSE unset uses the default");
+    }
+    {
+        EnvGuard guard("XE_G4_DEC_FUSE", "0");
+        check(!xe2::gemma4_env_switch("XE_G4_DEC_FUSE", true), "XE_G4_DEC_FUSE=0 parses as false");
+    }
+    {
+        EnvGuard guard("XE_G4_DEC_FUSE", "1");
+        check(xe2::gemma4_env_switch("XE_G4_DEC_FUSE", false), "XE_G4_DEC_FUSE=1 parses as true");
+    }
+    bool invalid_rejected = true;
+    for (const char* bad : {"", "2", "true", "-1", "01", "junk"}) {
+        try {
+            (void)xe2::gemma4_parse_bool_switch("XE_G4_TEST", bad, false);
+            invalid_rejected = false;
+        } catch (const std::runtime_error& e) {
+            invalid_rejected = invalid_rejected && std::string(e.what()).find("must be 0 or 1") != std::string::npos;
+        }
+    }
+    check(invalid_rejected, "XE_G4 boolean parser rejects empty, non-binary, true, signed and padded values");
+
+    check(xe2::gemma4_prefill_max_batch(e4b, 0) == 1024, "E4B prefill chunk default is 1024");
+    check(xe2::gemma4_prefill_max_batch(e4b, 16) == 16 && xe2::gemma4_prefill_max_batch(e4b, 4096) == 4096,
+          "E4B prefill chunk accepts the 16..4096 multiple-of-16 contract");
+    check(throws_with([&] { (void)xe2::gemma4_prefill_max_batch(e4b, 15); }, "multiple of 16"),
+          "E4B prefill chunk rejects 15");
+    check(throws_with([&] { (void)xe2::gemma4_prefill_max_batch(e4b, 4097); }, "[16, 4096]"),
+          "E4B prefill chunk rejects 4097");
+    check(xe2::gemma4_prefill_max_batch(dense, 128) == 128, "dense 12B keeps the 128-row prefill batch");
+    check(throws_with([&] { (void)xe2::gemma4_prefill_max_batch(dense, 129); }, "needs Gemma-4 E4B"),
+          "dense 12B rejects --prefill-chunk 129");
+    check(throws_with([&] { (void)xe2::gemma4_prefill_max_batch(moe, 129); }, "needs Gemma-4 E4B"),
+          "26B-A4B rejects --prefill-chunk 129");
+
+    check(xe2::gemma4_use_xmx_prefill_full(e4b, true, 16, 8, 512, false, 0, false, true),
+          "E4B full-attention XMX prefill gate accepts its exact geometry");
+    check(xe2::gemma4_use_xmx_prefill_swa(e4b, true, 16, 8, 256, true, 1024, false, true),
+          "E4B sliding-window XMX prefill gate accepts its exact geometry");
+    check(!xe2::gemma4_use_xmx_prefill_full(dense, true, 16, 8, 512, false, 0, false, true) &&
+              !xe2::gemma4_use_xmx_prefill_swa(dense, true, 16, 8, 256, true, 1024, false, true),
+          "dense 12B never selects E4B XMX prefill, even with matching separate-KV geometry");
+    check(!xe2::gemma4_use_xmx_prefill_full(moe, true, 16, 8, 512, false, 0, false, true) &&
+              !xe2::gemma4_use_xmx_prefill_swa(moe, true, 16, 8, 256, true, 1024, false, true),
+          "26B-A4B never selects E4B XMX prefill, even with matching separate-KV geometry");
+    check(!xe2::gemma4_use_xmx_prefill_full(e4b, true, 8, 8, 512, false, 0, false, true),
+          "XMX prefill remains limited to M above the decode batch");
+
+    check(xe2::gemma4_use_xmx_decode_full(e4b, true, 1, 8, 512, false, 0, false, true),
+          "E4B full-attention XMX decode gate accepts its exact geometry");
+    check(!xe2::gemma4_use_xmx_decode_full(dense, true, 1, 8, 512, false, 0, false, true) &&
+              !xe2::gemma4_use_xmx_decode_full(moe, true, 1, 8, 512, false, 0, false, true),
+          "dense 12B and 26B-A4B never select E4B XMX decode");
+    check(!xe2::gemma4_use_xmx_decode_full(e4b, true, 9, 8, 512, false, 0, false, true),
+          "XMX decode remains limited to the decode/verify batch");
+
+    check(xe2::gemma4_use_xmx_lm_head(e4b, true, true), "E4B XMX LM-head gate accepts decode mode and default logits");
+    check(!xe2::gemma4_use_xmx_lm_head(dense, true, true) && !xe2::gemma4_use_xmx_lm_head(moe, true, true),
+          "dense 12B and 26B-A4B never select the E4B small-M XMX LM head");
+    check(xe2::gemma4_use_xmx_ple(e4b, true, true, 16, 8, 2560, 10752),
+          "E4B PLE uses XMX for prefill when prefill XMX is enabled");
+    check(!xe2::gemma4_use_xmx_ple(e4b, false, true, 16, 8, 2560, 10752),
+          "XE_G4_PREFILL_SIMT=1 restores scalar PLE projection during prefill");
+    check(!xe2::gemma4_use_xmx_ple(e4b, true, false, 1, 8, 2560, 10752),
+          "XE_G4_DECODE_SIMT=1 restores scalar PLE projection during decode");
+    check(!xe2::gemma4_use_xmx_ple(dense, true, true, 16, 8, 2560, 10752),
+          "dense 12B never selects the E4B XMX PLE projection");
+
+    check(xe2::gemma4_use_decode_fusions(e4b, true, true, 8, 8, false),
+          "E4B decode fusion gate accepts the decode W4A8 path");
+    check(!xe2::gemma4_use_decode_fusions(dense, true, true, 8, 8, false) &&
+              !xe2::gemma4_use_decode_fusions(moe, true, true, 8, 8, false),
+          "dense 12B and 26B-A4B never select E4B decode fusions");
+    check(xe2::gemma4_prune_shared_prefill(e4b, true, 16, 8, 0, false),
+          "E4B shared-KV prefill pruning is enabled in the XMX prefill path");
+    check(!xe2::gemma4_prune_shared_prefill(e4b, false, 16, 8, 0, false),
+          "XE_G4_PREFILL_SIMT=1 disables shared-KV prefill pruning");
+    check(!xe2::gemma4_prune_shared_prefill(dense, true, 16, 8, 0, false),
+          "dense 12B never selects E4B shared-KV prefill pruning");
+    check(xe2::gemma4_use_e4b_stage2(e4b, true) && !xe2::gemma4_use_e4b_stage2(e4b, false) &&
+              !xe2::gemma4_use_e4b_stage2(dense, true) && !xe2::gemma4_use_e4b_stage2(moe, true),
+          "E4B stage-2 selection is E4B-only and follows the scalar decode escape hatch");
+}
+
 void test_template() {
     Tokenizer tok;
     ChatTemplateOptions opt;
@@ -353,6 +461,7 @@ int main() {
     test_decode_bucket();
     test_label();
     test_sliding_rings();
+    test_xmx_policy();
     test_template();
     std::printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
