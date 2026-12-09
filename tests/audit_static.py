@@ -11,7 +11,7 @@ Catches:
 4. install.sh bash syntax errors.
 5. Private host paths or LAN addresses accidentally leaked into public files.
 6. Async h2d(.data()) host-vector lifetimes.
-7. Docker build context, kernel-file count and version parity.
+7. Docker build context, LICENSE and NOTICE in the runtime image, kernel-file count and version parity.
 8. Every tests/test_*.cpp and tests/test_*.py is run by CI (via tests/cpu_suites.py) or excluded with a reason.
 9. SPDX license header on every tracked source file (fix: python3 tests/add_spdx_headers.py).
 """
@@ -236,7 +236,18 @@ def check_docker_and_release_parity():
             f"Dockerfile kernel file gate (-ge {df_min}) != 3 * KERNEL_STEMS ({expected_files}) in install.sh"
         )
 
-    # 3. Verify CMake configures cleanly using ONLY the files/dirs COPY'd into Dockerfile's builder stage.
+    # 3. The runtime image must carry LICENSE and NOTICE (Apache-2.0 sections 4(a) and 4(d)).
+    stages = df_txt.split("\nFROM ")
+    runtime_stage = stages[-1] if len(stages) >= 2 else ""
+    for name in ("LICENSE", "NOTICE"):
+        if not os.path.isfile(os.path.join(ROOT, name)):
+            raise AssertionError(f"{name} is missing from the repository root")
+        if not re.search(r"^COPY\s+--from=builder\s+(?:\S+\s+)*/src/" + name + r"(\s|$)", runtime_stage, re.M):
+            raise AssertionError(f"Dockerfile final stage does not COPY {name} from the builder")
+        if not re.search(r"^COPY\s+(?!--from)[^\n]*\s" + name + r"\s", df_txt, re.M):
+            raise AssertionError(f"Dockerfile builder stage does not COPY {name} into /src")
+
+    # 4. Verify CMake configures cleanly using ONLY the files/dirs COPY'd into Dockerfile's builder stage.
     builder_stage = df_txt.split("FROM ", 2)[1] if df_txt.count("FROM ") >= 2 else df_txt
     copied = []
     for line in builder_stage.splitlines():
@@ -268,7 +279,7 @@ def check_docker_and_release_parity():
                     + (r.stderr or r.stdout)[-1500:]
                 )
     print(
-        f"[PASS] Docker context, kernel count ({expected_files} files), & version parity ({m_hpp.group(1)}) check"
+        f"[PASS] Docker context, LICENSE/NOTICE in runtime image, kernel count ({expected_files} files), & version parity ({m_hpp.group(1)}) check"
     )
 
 
