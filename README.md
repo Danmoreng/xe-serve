@@ -67,7 +67,7 @@ xe-serve --list-devices
 > **Tip (`RLIMIT_MEMLOCK`):** `xe-serve` runs out of the box even under default memlock limits (`mmap-fast` PLE). Raising `ulimit -l unlimited` (or `LimitMEMLOCK=infinity` in systemd) pins the full table in RAM for zero page faults.
 
 ### Docker (GHCR, Prebuilt Intel Level Zero Runtime)
-Pull the official multi-stage container (Ubuntu 26.04 LTS + Intel Level Zero + all 66 Xe2 AOT & SPIR-V kernel binaries across 22 modules — zero Python, zero PyTorch):
+Pull the official multi-stage container (Ubuntu 26.04 LTS + Intel Level Zero + all 75 Xe2 AOT & SPIR-V kernel binaries across 25 modules — zero Python, zero PyTorch):
 
 ```bash
 docker pull ghcr.io/sergiiob/xe-serve:latest
