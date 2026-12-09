@@ -68,10 +68,13 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_nemotron_h_layout_cpu.cpp")
     target_compile_definitions(test_nemotron_h_layout_cpu PRIVATE XE_SAFETENSORS_CPU_ONLY)
 endif()
 
-# NemotronH routed relu^2 expert kernels on one GPU (synthetic xebit4_mixed weights; needs Level Zero and a kernel dir).
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_nemotron_h_moe_gpu.cpp")
-    add_executable(test_nemotron_h_moe_gpu EXCLUDE_FROM_ALL tests/test_nemotron_h_moe_gpu.cpp src/l0_runtime.cpp)
-    target_include_directories(test_nemotron_h_moe_gpu PRIVATE src)
-    target_compile_options(test_nemotron_h_moe_gpu PRIVATE -O2 -Wall -Wextra)
-    target_link_libraries(test_nemotron_h_moe_gpu PRIVATE ze_loader Threads::Threads)
-endif()
+# NemotronH kernels on one GPU (synthetic weights; need Level Zero and a kernel dir): routed relu^2 expert chain
+# (qwen4_moe_kernels) and the Mamba-2 / gated-norm / relu^2 / router decode kernels (xe2_ops).
+foreach(nh_gpu test_nemotron_h_moe_gpu test_nemotron_h_ops_gpu)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/${nh_gpu}.cpp")
+        add_executable(${nh_gpu} EXCLUDE_FROM_ALL tests/${nh_gpu}.cpp src/l0_runtime.cpp)
+        target_include_directories(${nh_gpu} PRIVATE src)
+        target_compile_options(${nh_gpu} PRIVATE -O2 -Wall -Wextra)
+        target_link_libraries(${nh_gpu} PRIVATE ze_loader Threads::Threads)
+    endif()
+endforeach()

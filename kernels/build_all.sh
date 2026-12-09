@@ -17,9 +17,11 @@ outdir = root / "build"
 
 # (stem, cl_file, options, expected_kernel_count, check_all_zero_spill, dispatched_prefixes)
 TARGETS = [
+    # 46 = 41 + the NemotronH decode kernels nh_mamba_conv_silu_step_bf16, nh_mamba_ssm_step_bf16,
+    # nh_gated_rmsnorm_bf16, nh_relu2_bf16 and nh_router_sigmoid_topk.
     ("xe2_ops", "xe2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     41, True, None),
+     46, True, None),
     ("inkling2_ops", "inkling2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      41, True, None),
