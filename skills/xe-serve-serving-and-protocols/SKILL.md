@@ -127,7 +127,7 @@ The server builds `StructuredVocabulary` once per process/cache and rejects inva
 - `X-Xe-Cache-Miss-Pos`
 - `X-Xe-Cache-Miss-Reason`
 
-`miss_reason` distinguishes causes such as `disabled`, `budget_zero`, `empty`, `token_mismatch`, `mode_mismatch_mtp`, `mode_mismatch_dflash`, `split_mismatch`, `image_mismatch`, and `prompt_shorter_than_cached`. Do not collapse distinct causes; cache-miss triage depends on them.
+`miss_reason` distinguishes causes such as `disabled`, `budget_zero`, `empty`, `token_mismatch`, `mode_mismatch_mtp`, `mode_mismatch_dflash`, `split_mismatch`, `image_mismatch`, `prompt_shorter_than_cached`, `evicted_by_budget` and `capture_refused` (this prompt's own snapshot was evicted or declined; `miss_pos` is its length). Do not collapse distinct causes; cache-miss triage depends on them.
 
 `/metrics` is Prometheus-style text from `src/http_metrics.hpp`. `src/http_observability.hpp` adds cache-miss inspector state. Metrics must be bounded and allocation-conscious; no unbounded per-user label cardinality. Authentication applies to routes except health as implemented by the server configuration.
 
