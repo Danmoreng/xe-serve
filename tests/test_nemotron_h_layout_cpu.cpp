@@ -11,6 +11,7 @@
 #include "../src/nemotron_h_layout.hpp"
 #include "../src/safetensors.hpp"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -199,6 +200,126 @@ static void test_synthetic_sym4() {
     reject_cfg("\"backbone.embeddings\", ", "", "modules_to_not_convert");
 }
 
+// nvfp4_modelopt declaration for a schedule, as the ModelOpt release writes it (module lists derived per layer).
+static std::string nvfp4_decl(const std::vector<std::string>& sched, int E, bool mtp) {
+    std::string fp8, nv, ign = "\"backbone.embeddings\"", ql;
+    auto app = [](std::string& s, const std::string& x) { s += (s.empty() ? "" : ", ") + x; };
+    for (size_t l = 0; l < sched.size(); ++l) {
+        const std::string m = "backbone.layers." + std::to_string(l) + ".mixer.";
+        if (sched[l] == "mamba") {
+            for (const char* p : {"in_proj", "out_proj"}) {
+                app(fp8, "\"" + m + p + "\"");
+                app(ql, "\"" + m + p + "\": {\"quant_algo\": \"FP8\"}");
+            }
+            app(ign, "\"" + m + "conv1d\"");
+        } else if (sched[l] == "attention") {
+            for (const char* p : {"q_proj", "k_proj", "v_proj", "o_proj"}) app(ign, "\"" + m + p + "\"");
+        } else {
+            app(ign, "\"" + m + "gate\"");
+            std::vector<std::string> mods = {m + "shared_experts.up_proj", m + "shared_experts.down_proj"};
+            for (int e = 0; e < E; ++e) {
+                mods.push_back(m + "experts." + std::to_string(e) + ".up_proj");
+                mods.push_back(m + "experts." + std::to_string(e) + ".down_proj");
+            }
+            for (const auto& x : mods) {
+                app(nv, "\"" + x + "\"");
+                app(ql, "\"" + x + "\": {\"quant_algo\": \"W4A16_NVFP4\", \"group_size\": 16}");
+            }
+        }
+    }
+    app(nv, "\"lm_head\"");
+    app(ql, "\"lm_head\": {\"quant_algo\": \"W4A16_NVFP4\", \"group_size\": 16}");
+    if (mtp) app(ign, "\"mtp*\"");
+    return R"({"quant_method": "modelopt", "quant_algo": "MIXED_PRECISION",
+      "producer": {"name": "modelopt", "version": "0.44.0rc5"},
+      "kv_cache_scheme": {"dynamic": false, "num_bits": 8, "type": "float"},
+      "ignore": [)" + ign + R"(],
+      "config_groups": {"group_0": {"input_activations": {"dynamic": false, "num_bits": 8, "type": "float"},
+          "weights": {"dynamic": false, "num_bits": 8, "type": "float"}, "targets": [)" + fp8 + R"(]},
+        "group_1": {"weights": {"dynamic": false, "group_size": 16, "num_bits": 4, "type": "float"},
+          "targets": [)" + nv + R"(]}},
+      "quantized_layers": {)" + ql + "}}";
+}
+
+static const std::vector<std::string> kTinySched = {"mamba", "moe", "attention", "moe"};
+
+static void test_synthetic_nvfp4() {
+    const std::string decl = nvfp4_decl(kTinySched, 4, true);
+    const NemotronHConfig c = parse_nemotron_h_config(JsonParser::parse(tiny_sym4_config(decl)));
+    CHECK(c.quant == NemotronHQuant::Nvfp4ModelOpt && c.quant_group_size == 16, "nvfp4 parse");
+    const Inventory good = inventory_of(c);
+    // 2 globals + lm_head 3 + 4 norms + mamba (2 x 3 + 6) + attention (4 + 2 kv scales)
+    // + 2 x moe (2 router + shared 2 x 3 + 4 experts x 2 x 3) + MTP (8 + 6 + 4 experts x 2).
+    const size_t want = 2 + 3 + 4 + 12 + 6 + 2 * (2 + 6 + 24) + (8 + 6 + 8);
+    CHECK(good.size() == want, "tiny nvfp4 inventory %zu, expected %zu", good.size(), want);
+    const NemotronHLayoutReport r = validate_nemotron_h_tensors(c, good);
+    CHECK(r.matched == want, "nvfp4 round trip");
+
+    // mamba_num_heads 16 x head_dim 4 = 64 inner; in_proj N = 64 + (64 + 2*2*8) + 16 = 176, K = 64.
+    const std::string ip = "backbone.layers.0.mixer.in_proj.", up = "backbone.layers.1.mixer.experts.2.up_proj.",
+                      dn = "backbone.layers.3.mixer.experts.0.down_proj.";
+    CHECK(good.at(ip + "weight").dtype == "F8_E4M3" && good.at(ip + "weight").shape == std::vector<int64_t>({176, 64}),
+          "fp8 weight [N, K]");
+    CHECK(good.at(ip + "weight_scale").shape.empty() && good.at(ip + "input_scale").shape == std::vector<int64_t>({1}),
+          "fp8 scalar weight_scale, [1] input_scale");
+    CHECK(good.at(up + "weight").dtype == "U8" && good.at(up + "weight").shape == std::vector<int64_t>({64, 32}),
+          "nvfp4 up weight U8 [I, H/2]");
+    CHECK(good.at(dn + "weight_scale").dtype == "F8_E4M3" && good.at(dn + "weight_scale").shape == std::vector<int64_t>({64, 4}),
+          "nvfp4 down weight_scale [H, I/16]");
+    CHECK(good.at("lm_head.weight_scale_2").dtype == "F32" && good.at("lm_head.weight_scale_2").shape.empty(), "lm_head ws2");
+    CHECK(good.at("backbone.layers.1.mixer.gate.weight").dtype == "F32", "router F32");
+    CHECK(good.at("backbone.layers.2.mixer.q_proj.weight").dtype == "BF16", "attention BF16");
+
+    auto mut = [&](const char* what, const char* needle, auto&& edit) {
+        Inventory inv = good;
+        edit(inv);
+        expect_reject(c, inv, needle, what);
+    };
+    mut("ws dtype", "weight_scale' dtype F8_E5M2", [&](Inventory& i) { i[dn + "weight_scale"].dtype = "F8_E5M2"; });
+    mut("ws2 shape", "weight_scale_2' shape [1]", [&](Inventory& i) { i[up + "weight_scale_2"].shape = {1}; });
+    mut("no input_scale", "missing tensor 'backbone.layers.0.mixer.in_proj.input_scale'", [&](Inventory& i) { i.erase(ip + "input_scale"); });
+    mut("bf16 router", "gate.weight' dtype BF16", [&](Inventory& i) { i["backbone.layers.1.mixer.gate.weight"].dtype = "BF16"; });
+    mut("packed K", "weight' shape [64, 64]", [&](Inventory& i) { i[up + "weight"].shape = {64, 64}; });
+    mut("mtp missing", "missing tensor 'mtp.layers.1.mixer.experts.3.down_proj.weight'",
+        [&](Inventory& i) { i.erase("mtp.layers.1.mixer.experts.3.down_proj.weight"); });
+    mut("mtp extra", "unexpected tensor 'mtp.layers.2.norm.weight'", [&](Inventory& i) { i["mtp.layers.2.norm.weight"] = {"BF16", {64}}; });
+    mut("expert input_scale", "unexpected tensor", [&](Inventory& i) { i[up + "input_scale"] = {"F32", {1}}; });
+
+    // The declaration must match the schedule exactly.
+    auto reject_decl = [&](const std::string& from, const std::string& to, const char* needle) {
+        std::string q = decl;
+        const size_t p = q.find(from);
+        if (p == std::string::npos) { std::printf("test bug: '%s'\n", from.c_str()); std::exit(2); }
+        q.replace(p, from.size(), to);
+        std::string e;
+        try { (void)parse_nemotron_h_config(JsonParser::parse(tiny_sym4_config(q))); } catch (const std::exception& x) { e = x.what(); }
+        CHECK(!e.empty() && e.find(needle) != std::string::npos && e.find("fail-closed") != std::string::npos,
+              "nvfp4 decl '%s' -> '%s': expected '%s', got '%s'", from.c_str(), to.c_str(), needle, e.c_str());
+    };
+    const std::string q1 = "\"backbone.layers.1.mixer.experts.0.up_proj\": {\"quant_algo\": \"W4A16_NVFP4\", \"group_size\": 16}";
+    reject_decl("\"MIXED_PRECISION\"", "\"NVFP4\"", "quant_algo must be 'MIXED_PRECISION'");
+    reject_decl("\"quant_algo\": \"MIXED_PRECISION\",", "\"quant_algo\": \"MIXED_PRECISION\", \"awq_block_size\": 64,", "unknown modelopt");
+    reject_decl("\"name\": \"modelopt\"", "\"name\": \"other\"", "producer");
+    reject_decl("\"kv_cache_scheme\": {\"dynamic\": false, \"num_bits\": 8", "\"kv_cache_scheme\": {\"dynamic\": false, \"num_bits\": 16",
+                "kv_cache_scheme");
+    reject_decl(q1, "\"backbone.layers.1.mixer.experts.0.up_proj\": {\"quant_algo\": \"W4A16_NVFP4\", \"group_size\": 32}",
+                "experts.0.up_proj' must be");
+    reject_decl(q1 + ", ", "", "quantized_layers is missing 'backbone.layers.1.mixer.experts.0.up_proj'");
+    reject_decl("\"quantized_layers\": {", "\"quantized_layers\": {\"backbone.layers.2.mixer.q_proj\": {\"quant_algo\": \"FP8\"}, ",
+                "unexpected module 'backbone.layers.2.mixer.q_proj'");
+    reject_decl("\"input_activations\": {\"dynamic\": false", "\"input_activations\": {\"dynamic\": true", "input_activations");
+    reject_decl("\"weights\": {\"dynamic\": false, \"group_size\": 16, \"num_bits\": 4, \"type\": \"float\"}",
+                "\"input_activations\": {\"dynamic\": false, \"num_bits\": 4, \"type\": \"float\"}, "
+                "\"weights\": {\"dynamic\": false, \"group_size\": 16, \"num_bits\": 4, \"type\": \"float\"}",
+                "weight-only");
+    reject_decl(", \"lm_head\"]", "]", "NVFP4 targets must be exactly");
+    reject_decl(", \"mtp*\"", "", "ignore must list exactly");
+    reject_decl("\"ignore\": [", "\"ignore\": [\"backbone.norm_f\", ", "ignore must list exactly");
+    reject_decl("\"ignore\": [", "\"ignore\": [\"backbone.embeddings\", ", "twice");
+    reject_decl("\"config_groups\": {", "\"config_groups\": {\"group_9\": {\"weights\": {}, \"targets\": []}, ", "exactly 2 groups");
+    reject_decl("\"producer\": {\"name\": \"modelopt\", \"version\": \"0.44.0rc5\"},", "", "missing 'producer'");
+}
+
 // Reference dequantization: hand-packed words in the XeBit4 order decode to the codes that were packed.
 static void test_sym4_dequant() {
     const int64_t K = 128, N = 3;
@@ -353,6 +474,39 @@ static void test_xebit4_dequant() {
     CHECK(int8_had128_weight(w, sc, 2, 1, 1) == 31.75f && int8_had128_weight(w, sc, 2, 0, 0) == -63.5f, "int8 dequant");
 }
 
+// NVFP4 decoding: every E2M1 and E4M3 code against the arithmetic definition (sign, exponent with bias 1 / 7,
+// subnormals at the minimum exponent), and a hand-packed row through nvfp4_weight.
+static void test_nvfp4_dequant() {
+    static const float kE2M1[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    int bad = 0;
+    for (uint32_t c = 0; c < 16; ++c) {
+        const float want = (c & 8 ? -1.0f : 1.0f) * kE2M1[c & 7], got = nvfp4_e2m1(c);
+        bad += std::memcmp(&want, &got, sizeof want) != 0;
+    }
+    CHECK(bad == 0, "e2m1: %d of 16 codes differ", bad);
+    bad = 0;
+    for (uint32_t c = 0; c < 256; ++c) {
+        if ((c & 0x7F) == 0x7F) continue;  // NaN codes, rejected at load
+        const int e = (int)((c >> 3) & 0xF), m = (int)(c & 7);
+        const float mag = e == 0 ? std::ldexp((float)m / 8.0f, -6) : std::ldexp(1.0f + (float)m / 8.0f, e - 7);
+        const float want = (c & 0x80) ? -mag : mag, got = nvfp4_e4m3(c);
+        bad += std::memcmp(&want, &got, sizeof want) != 0;
+    }
+    CHECK(bad == 0, "e4m3: %d of 254 codes differ", bad);
+    CHECK(nvfp4_e4m3(0x7E) == 448.0f && nvfp4_e4m3(0x01) == 0x1p-9f, "e4m3 max 448, min subnormal 2^-9");
+
+    // One row, K = 32: codes k % 16, block scales 0x38 (1.0) and 0x31 (0.5625 = 2^-1 * 1.125), ws2 = 0.1f.
+    uint8_t w[16], ws[2] = {0x38, 0x31};
+    for (int b = 0; b < 16; ++b) w[b] = (uint8_t)(((2 * b + 1) % 16) << 4 | ((2 * b) % 16));
+    bad = 0;
+    for (int k = 0; k < 32; ++k) {
+        const float want = (kE2M1[(k % 16) & 7] * ((k % 16) & 8 ? -1.0f : 1.0f) * (k < 16 ? 1.0f : 0.5625f)) * 0.1f;
+        const float got = nvfp4_weight(w, ws, 0.1f, 32, 0, k);
+        bad += std::memcmp(&want, &got, sizeof want) != 0;
+    }
+    CHECK(bad == 0, "nvfp4_weight: %d of 32 weights differ", bad);
+}
+
 // Shape-only dry run on a real checkpoint directory.
 static void dry_run(const std::string& dir) {
     std::ifstream in(dir + "/config.json");
@@ -388,11 +542,10 @@ static void dry_run(const std::string& dir) {
     CHECK(err.empty(), "dry run rejected: %s", err.c_str());
     if (err.empty()) {
         std::printf("dry run: %zu shards, %zu/%zu tensors match (dtype + shape), %.2f GiB by header, quant=%s g%d, "
-                    "MTP declared=%d present=0\n",
+                    "MTP declared=%d present=%d\n",
                     st.num_files(), r.matched, r.expected, (double)r.bytes / (1ull << 30),
-                    c.quant == NemotronHQuant::None ? "none" : c.quant == NemotronHQuant::GptqW4Sym ? "gptq_w4_sym"
-                    : c.quant == NemotronHQuant::XeBit4Mixed ? "xebit4_mixed" : "gptq_sym4_g64",
-                    c.quant_group_size, (int)r.mtp_declared);
+                    quant_name(c.quant), c.quant_group_size, (int)r.mtp_declared,
+                    (int)(c.quant == NemotronHQuant::Nvfp4ModelOpt && r.mtp_declared));
     }
 }
 
@@ -403,6 +556,8 @@ int main(int argc, char** argv) {
     test_sym4_dequant();
     test_synthetic_xmix();
     test_xebit4_dequant();
+    test_synthetic_nvfp4();
+    test_nvfp4_dequant();
 
     // The published 3.5-Lightning geometry with GPTQ g64 expects 24,255 tensors (3 + 52 + 23 x 14 + 6 x 16 + 23 x 1034).
     {
@@ -476,6 +631,34 @@ int main(int argc, char** argv) {
             }
         }
         CHECK(found, "stacked padded down q_pack [128, 240, 2688] keyed L51.moe.experts.down.q_pack");
+    }
+
+    // The published geometry in nvfp4_modelopt: 3 globals + 52 norms + 23 mamba x 12 + 6 attention x 6
+    // + 23 moe x (2 + 6 + 128 x 6) + MTP 270 = 18,487 tensors, the inventory of the official release.
+    {
+        std::vector<std::string> sched;
+        for (char ch : std::string("MEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEMEME")) {
+            sched.push_back(ch == 'M' ? "mamba" : ch == 'E' ? "moe" : "attention");
+        }
+        const std::string cfg = R"({"model_type": "nemotron_h", "hidden_size": 2688, "num_hidden_layers": 52, "vocab_size": 131072,
+          "layer_norm_epsilon": 1e-5, "hybrid_override_pattern": "MEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEMEME",
+          "mamba_num_heads": 64, "mamba_head_dim": 64, "n_groups": 8, "ssm_state_size": 128, "conv_kernel": 4,
+          "chunk_size": 128, "mamba_hidden_act": "silu", "use_conv_bias": true, "num_attention_heads": 32,
+          "num_key_value_heads": 2, "head_dim": 128, "n_routed_experts": 128, "num_experts_per_tok": 6,
+          "moe_intermediate_size": 1856, "moe_shared_expert_intermediate_size": 3712, "n_shared_experts": 1,
+          "routed_scaling_factor": 2.5, "norm_topk_prob": true, "n_group": 1, "topk_group": 1, "mlp_hidden_act": "relu2",
+          "num_nextn_predict_layers": 1, "mtp_layers_block_type": ["attention", "moe"],
+          "quantization_config": )" + nvfp4_decl(sched, 128, true) + "}";
+        const NemotronHConfig c = parse_nemotron_h_config(JsonParser::parse(cfg));
+        const auto v = nemotron_h_expected_tensors(c);
+        CHECK(v.size() == 18487, "published nvfp4_modelopt inventory %zu", v.size());
+        bool found = false;
+        for (const auto& s : v) {
+            if (s.name == "backbone.layers.51.mixer.experts.127.down_proj.weight_scale") {
+                found = s.shape == std::vector<int64_t>({2688, 116}) && s.dtype == "F8_E4M3" && s.key == "L51.moe.E127.down.weight_scale";
+            }
+        }
+        CHECK(found, "last expert down weight_scale F8_E4M3 [2688, 116] keyed L51.moe.E127.down.weight_scale");
     }
 
     const char* dir = argc > 1 ? argv[1] : std::getenv("XE_NEMOTRON_H_DIR");

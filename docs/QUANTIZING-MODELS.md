@@ -98,6 +98,34 @@ where `nib(w, j) = (w >> s_j) & 0xF` with `s = [0, 8, 16, 24, 4, 12, 20, 28]`.
 
 **Conversion:** [`tools/repack_gptq_sym4_g64.py`](../tools/repack_gptq_sym4_g64.py) `repack SRC OUT` (numpy only). It rejects the source unless `quantization_config` is exactly `gptq` / `bits 4` / `group_size 64` / `sym` / `desc_act false` with `modules_to_not_convert [backbone.embeddings, lm_head]`, every quantized linear has `qweight`/`qzeros`/`scales`/`g_idx` with the expected dtypes and shapes, `qzeros` is all zero, `g_idx == arange(K) // 64`, every scale is finite, each MoE layer has experts `0 .. E-1` of one shape, and no `mtp.*` tensor exists. It reads one tensor (or one expert) at a time, writes each shard to `<name>.partial` and renames it when done, and records shard size and SHA-256 in `xe_repack_progress.json`; a rerun skips finished shards and writes identical bytes. `verify SRC OUT MODULE...` dequantizes modules from both directories and compares the FP32 bytes. `tests/test_repack_gptq_sym4_g64.py` covers losslessness, the nibble order, resume, and every rejection.
 
+### 1.6 `nvfp4_modelopt` (NemotronH, NVIDIA ModelOpt mixed-precision checkpoint, loaded unmodified)
+
+The official NVFP4 release of `nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B` (ModelOpt `MIXED_PRECISION`) is read as published; no conversion step exists. Four weight classes:
+
+| Modules | Format | Tensors for a linear with `K` inputs, `N` outputs |
+|---|---|---|
+| routed experts `experts.<e>.{up,down}_proj`, `shared_experts.{up,down}_proj`, `lm_head` | `W4A16_NVFP4`, group 16 | `weight` `U8 [N, K/2]`, `weight_scale` `F8_E4M3 [N, K/16]`, `weight_scale_2` `F32 []` |
+| Mamba `in_proj`, `out_proj` | `FP8` per-tensor weight and static per-tensor activation scale | `weight` `F8_E4M3 [N, K]`, `weight_scale` `F32 []`, `input_scale` `F32 [1]` |
+| attention `q/k/v/o_proj` | BF16 (excluded) | `weight` `BF16 [N, K]`; `k_proj.k_scale` and `v_proj.v_scale` `F32 [1]` (FP8 KV-cache scales) |
+| router `gate` | excluded | `gate.weight` `F32 [E, H]`, `gate.e_score_correction_bias` `F32 [E]` |
+
+Embeddings, `norm_f`, layer norms, `conv1d`, `A_log`, `D`, `dt_bias` and the Mamba gated norm keep the BF16 names and shapes of the unquantized checkpoint. The checkpoint also carries one BF16 MTP block (`mtp.layers.0`: `eh_proj`, `enorm`, `hnorm`, `norm`, attention `q/k/v/o_proj`; `mtp.layers.1`: `norm`, `final_layernorm`, router, shared expert and 128 routed experts), excluded from quantization by `"mtp*"`. For the published geometry the inventory is `18,487` tensors.
+
+**NVFP4 dequantization** (ModelOpt definition). Byte `b` of a `weight` row holds element `2b` in its low nibble and `2b + 1` in its high nibble. A nibble is E2M1: bit 3 sign, bits 2..1 exponent, bit 0 mantissa, values `{0, 0.5, 1, 1.5, 2, 3, 4, 6}`. `weight_scale` is E4M3 (bias 7, subnormals, no infinity, codes `0x7F`/`0xFF` are NaN):
+
+$$\hat{W}[n, k] = \text{e2m1}(\text{nib}_k) \cdot \text{e4m3}(\text{weight\_scale}[n, \lfloor k/16 \rfloor]) \cdot \text{weight\_scale\_2}$$
+
+The first product is exact in FP32 (2 and 4 significant bits); the multiply by `weight_scale_2` rounds once. Evaluating `e2m1 * (e4m3 * weight_scale_2)` instead (two roundings) differs by at most 1 ulp on a few percent of weights; xe-serve uses the single-rounding order above. `nvfp4_weight` in `src/nemotron_h_layout.hpp` is the CPU reference. The GPU kernels (`ink2_nvfp4_*` in `kernels/inkling2_ops.cl`) decode both codes through FP16 bit placement, which scales E2M1 by `2^-14` and E4M3 by `2^-8`, and apply `weight_scale_2 * 2^22` once per output row; the power-of-two factors are exact, so the decoded values are the same. Any E4M3 NaN code in a `weight_scale` or FP8 `weight` is rejected at load.
+
+**FP8 dequantization:** $\hat{W}[n, k] = \text{e4m3}(\text{weight}[n, k]) \cdot \text{weight\_scale}$. `input_scale` is the static activation scale of the W8A8 recipe; a W8A16 path does not use it.
+
+**Declaration** (`config.json` `quantization_config`, validated against the layer schedule; any other key or value is rejected):
+
+- `quant_method` `"modelopt"`, `quant_algo` `"MIXED_PRECISION"`, `producer.name` `"modelopt"`;
+- `kv_cache_scheme` `{"dynamic": false, "num_bits": 8, "type": "float"}`;
+- `quantized_layers`: exactly the `in_proj`/`out_proj` of every Mamba layer as `{"quant_algo": "FP8"}` and every routed expert, shared expert and `lm_head` as `{"quant_algo": "W4A16_NVFP4", "group_size": 16}`;
+- `config_groups`: one FP8 group (`weights` and `input_activations` `{"dynamic": false, "num_bits": 8, "type": "float"}`) whose `targets` are the FP8 modules, and one NVFP4 group (`weights` `{"dynamic": false, "group_size": 16, "num_bits": 4, "type": "float"}`, no activations) whose `targets` are the NVFP4 modules;
+- `ignore`: exactly `backbone.embeddings`, every Mamba `conv1d`, every MoE `gate`, the four attention projections of every attention layer, and `"mtp*"`.
 
 ### 1.7 `xebit4_mixed` (NemotronH, quantized from BF16)
 
