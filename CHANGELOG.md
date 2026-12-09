@@ -8,6 +8,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.11.1] - 2026-12-09
+
+Code-only patch release. Uses the `v0.11.0` kernel pack unchanged.
+
 ### Added
 - **Cross-engine `--eval-seq-logits`:** the `[S, L] -> [S, L, V]` row-logits evaluator now supports Qwen3 hybrid and Gemma 4 in addition to Qwen4 single-GPU/TP, using the same FP16 output format for cross-family and cross-KV-quant numerical comparisons.
 - **`tests/quality_gate_suite.py`:** unified quality gate with a zero-GPU CPU self-test, exact full-vocabulary FP32 KL / delta-PPL / Top-1 / Top-5 comparison of two `--eval-seq-logits` binaries, and a live HTTP battery for structured JSON extraction, multi-depth NIAH retrieval, tool calling, and reasoning-tag leaks.
