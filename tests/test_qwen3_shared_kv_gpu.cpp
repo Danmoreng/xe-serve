@@ -205,7 +205,7 @@ int main(int argc, char** argv) {
 
         if (!l0.ts_enabled_) return 0;
         for (int first : {64, 512, 1024, 2048, 8192, 16384, 32768}) {
-            for (int m : {1, 2, 4, 8}) {
+            for (int m : {1, 2, 4, 8, 16}) {
                 for (int i = 0; i < 2; ++i) {
                     run(false, first, m, -1, false);
                     run(true, first, m, -1, false);
