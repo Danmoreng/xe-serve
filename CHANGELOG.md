@@ -108,6 +108,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **BF16 split-KV attention stage-2 reduce:** unroll complete 16-split blocks while preserving the original split order and bit-identical output. The kernel microbenchmark improved `18.645 -> 5.312 µs` (`3.51×`, `ndiff = 0`), and the rebuilt AOT pack keeps `0 B` spills on both `bmg_g21` and `bmg_g31`.
 
 ---
+### Fixed
+- **ManifoldKV prefill throughput (`manifold_2b`..`manifold_5b`):** rewrote `qwen4_qsa_xmx_prefill_v2_m{2,3,4,5}` with double-buffered SLM staging, `i+2`/`i+3` prefetching, 4-tile sparse union lookahead, bank-conflict-free codebook LUTs, aligned planar `2+1` (`3b`) and `4+1` sign-magnitude (`5b`) layouts, deferred scalar K/V scaling, branchless `q4mf_quant_5b`, and fused in-epilogue FWHT-256 (removing the extra `qwen4_fwht256_bf16_inplace` launch per prefill layer). Matches or beats `int4` (`2b`/`4b`) and `int8` (`3b`) prefill latency and cuts `5b` by ~1.9x on Battlemage while keeping 0 spills on `bmg_g21` and `bmg_g31`.
 
 ## [0.11.1] - 2026-12-09
 
