@@ -50,6 +50,23 @@ Required outcomes:
 
 If the new kernel spills, fix the kernel. Widening the filter, removing the kernel from the gate, or moving the spill to another module is not a fix.
 
+### Kernel packs for GPU runs
+
+The binary loads one `.spv` and two `.bin` files per module (`bmg_g21`, `bmg_g31`) from a kernels directory. A binary and its pack must come from the same source tree.
+
+- **Stale or foreign pack:** a missing or mismatched kernel fails at launch with `zeKernelCreate failed for <kernel>` (`src/l0_runtime.cpp`). Old tags need the pack of their own tag.
+- **Pick the pack explicitly:** `--kernels <dir>` (`src/main.cpp`, `resolve_kernel_dir`; a missing directory is an error). Without the flag the binary uses `./kernels`, then `kernels/` beside the executable or one level above it. A source checkout's `kernels/` holds `.cl` files and no binaries until `install.sh` or `build_all.sh` fills it.
+- **Which pack is the release pack:** `install.sh` pins `KERNEL_PACK_VERSION` and `KERNELS_SHA256` (the SHA-256 of the `xe-serve-kernels-<version>.tar.gz` release asset). Compare against that, not against a directory listing.
+- **Changed one `.cl` file:** never rebuild into a shared pack. Copy the official pack into a scratch directory, copy `kernels/*.cl` and `kernels/build_all.sh` next to the binaries, make the copy writable (a pack unpacked from a read-only source fails with `PermissionError`), then rebuild only that module (`build_all.sh` writes beside itself):
+
+  ```bash
+  cp <official-pack>/* "$SCRATCH"/ && cp kernels/*.cl kernels/build_all.sh "$SCRATCH"/
+  chmod u+w "$SCRATCH"/* && (cd "$SCRATCH" && ONLY_STEMS=qwen4_kv_manifold,qwen4_kv_manifold_decode128 ./build_all.sh)
+  ```
+
+  `ONLY_STEMS` takes comma-separated module stems from `TARGETS` in `build_all.sh` and rejects unknown names. The 0-spill and kernel-count gates still run for the stems built. Measured (2026-12-09): the two ManifoldKV stems rebuilt in 21 s and the unchanged source reproduced the official `.bin` byte for byte. Run with `--kernels "$SCRATCH"`.
+- **`--vram-cap <GiB>` is a fit check:** it limits the VRAM the engine may use on the card you run on. Compute units, bandwidth and clocks stay those of that card. Label such a run `[measured capped-B70]` (the label in `docs/HARDWARE-SETUP-GUIDE.md`) and never present it as native `bmg_g21` silicon.
+
 ## 5. Prove correctness before benchmarking speed
 
 Build a differential harness that compares old vs new or exact reference vs new:
