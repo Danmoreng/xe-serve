@@ -2,7 +2,7 @@
 
 `xe-serve` has **4 verified, one-variable Qwen4-35B-A3B tiers** (`Compact → Standard → Ultra → Max`), all sharing **one** host/NVMe PLE table ([`SergiioB/Qwen4-35B-A3B-PLE`](https://huggingface.co/SergiioB/Qwen4-35B-A3B-PLE)) and bundling `qwen4_vision.safetensors` (`851.8 MiB`) inside every checkpoint. The tiers and their quality numbers date from `v0.5.0`.
 
-> **Upgrading?** See [`docs/AGENT-UPGRADE-v0.12.0.md`](AGENT-UPGRADE-v0.12.0.md). Native speeds per card are in [`docs/HARDWARE-SETUP-GUIDE.md`](HARDWARE-SETUP-GUIDE.md). The `v0.5.0` quiet-host `n=3` speed tables live in [`docs/BENCHMARKS.md`](BENCHMARKS.md). To reproduce or build these checkpoints yourself from upstream BF16, see **[`docs/QUANTIZING-MODELS.md`](QUANTIZING-MODELS.md)** and [`tools/`](../tools/).
+> **Upgrading?** See [`docs/AGENT-UPGRADE-v0.13.0.md`](AGENT-UPGRADE-v0.13.0.md). Native speeds per card are in [`docs/HARDWARE-SETUP-GUIDE.md`](HARDWARE-SETUP-GUIDE.md). The `v0.5.0` quiet-host `n=3` speed tables live in [`docs/BENCHMARKS.md`](BENCHMARKS.md). To reproduce or build these checkpoints yourself from upstream BF16, see **[`docs/QUANTIZING-MODELS.md`](QUANTIZING-MODELS.md)** and [`tools/`](../tools/).
 
 ---
 

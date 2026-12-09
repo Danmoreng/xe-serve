@@ -1,4 +1,4 @@
-# Hardware Setup & Expectations Guide (`xe-serve v0.12.0`)
+# Hardware Setup & Expectations Guide (`xe-serve v0.13.0`)
 
 Quick-start routes, exact launch commands, and honest performance expectations for every Intel Arc Battlemage (`bmg_g21` / `bmg_g31`) card tier and host RAM budget.
 
@@ -17,20 +17,23 @@ Quick-start routes, exact launch commands, and honest performance expectations f
 
 1. **Driver & permissions:** Linux `xe` DRM + Intel Level Zero runtime; user in `render` and `video` groups (`/dev/dri/renderD128` readable).
 2. **Kernel pack compatibility:**
+   - **From `v0.12.0` -> `v0.13.0`:** **New kernel pack** (split QSA top-512 kernels, changed `qwen4_qsa_topk512_select` arguments, `lm_head` LoRA kernel). A `v0.12.0` pack fails closed with a rebuild message. Also read [`AGENT-UPGRADE-v0.13.0.md`](AGENT-UPGRADE-v0.13.0.md): strict `XE_*` parsing, stricter HTTP validation and speculative depth caps change behaviour.
    - **From `v0.11.x` -> `v0.12.0`:** **New kernel pack.** `v0.12.0` ships **`25` modules (`75` files)** — `.spv`, `_bmg_g21.bin`, and `_bmg_g31.bin` — all with `0 B` register spills on both Battlemage targets.
    - **From `v0.6.0` or earlier:** Kernel packs are **ABI-incompatible** (`install.sh` fails closed rather than mixing them).
    - Refresh via `./install.sh --install-bin` or rebuild locally with `intel-ocloc`:
      ```bash
      bash kernels/build_all.sh
      cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
-     ./build/xe-serve --version   # xe-serve 0.12.0
+     ./build/xe-serve --version   # xe-serve 0.13.0
      ```
 3. **Bit-exact serving note:** Default `--serve` enables the Tier-2 hybrid prefix cache (aligned to natural 64-row GDN boundaries since PR #30, with async GPU D2D+BCS capture in `v0.7.1` and COW block deduplication in `v0.9.0`). Pass `--no-prefix-cache` if you need to disable caching altogether.
 4. **Keep the display off the inference GPU (Issue #29):** A desktop compositor (or browser) rendering on the same Arc card throttles decode. Reported symptom on `1× Arc Pro B70` (`Qwen4-35B-A3B-XeBit4.9`): GPU utilization stuck at `43–55%` and serial decode at about half speed. Fix: move all monitors to the iGPU (or run the card headless). Community result on `v0.7.1`: serial decode **`75.5 tok/s`** with the desktop on the card → **`107.8 tok/s`** after moving the display off it. One CPU core at `100%` during decode is normal (`L0Runtime::sync()` busy-waits on `zeCommandListHostSynchronize` for low-latency completion).
 
 ---
 
-## 2. Card-by-Card Setup Matrix (`v0.12.0`)
+## 2. Card-by-Card Setup Matrix (`v0.13.0`)
+
+> Only the `1× B70` exact-row batched decode figures (Section E and Section 3) were re-measured on `v0.13.0`. Every other figure keeps the version and receipt it was measured on.
 
 ### A. `1× Intel Arc B570` (`10 GB` VRAM, `bmg_g21`)
 - **Best models:** `Qwen4-35B-A3B-XeBit4.3` (lossless MoE quality via 3-tier streaming), `Gemma-4-26B-A4B`, `Qwen3.8-27B-XeBit3`.
@@ -172,7 +175,7 @@ These ran on a B70 limited to `11.2 GiB` and are faster than the native card. Th
 - **What to expect (`[measured native B65]` by `@timnevits`, Issues `#36` & `#55`):**
   - **`v0.9.0` `XeBit4.9` (`#55`, real-text prompts, 256 greedy tok, unified paged KV):**
     - Serial decode (`v0.9.0`, `#55`): **`118.6 tok/s`** (`0K`) · **`112.0`** (`8.2K`, `4,344 tok/s` prefill) · **`109.4`** (`32.8K`, `3,736` prefill) · **`100.8 tok/s`** (`131K`, `3,212` prefill).
-    - `1207` MTP `K=3` (`v0.9.0`, `#55`): **`169.5 tok/s`** (`C=1` short) · **`165.4`** (`8.2K`) · **`156.4`** (`32.8K`) · **`136.0`** (`131K`) · **`192.6 agg`** (`C=2`) · **`273.5 agg`** (`C=4`, `76.3/user`, `20.98 GiB` peak VRAM, `12/12` exact vs serial).
+    - `1207` MTP `K=3` (`v0.9.0`, `#55`): **`169.5 tok/s`** (`C=1` short) · **`165.4`** (`8.2K`) · **`156.4`** (`32.8K`) · **`136.0`** (`131K`) · **`192.6 agg`** (`C=2`) · **`273.5 agg`** (`C=4`, `76.3/user`, `20.98 GiB` peak VRAM, `12/12` exact vs serial). *`C=4` at `K=3` verifies 16 rows; this ran on the pre-`v0.13.0` kernels, which were not exact above 8 rows. Not re-measured on `v0.13.0`.*
     - Priority preemption (`#25`): short TTFT arriving `200 ms` into `28.7K` cold prefill dropped **`778 ms → 252 ms`**.
     - Dual `124K` DFlash-2 INT8-KV chats (`#50`, 4 GiB cache): `4/4` follow-up hits in **`0.73–1.52 s`** (`23.82 GiB` peak VRAM, byte-identical); alternating two `256K` BF16 chats (16 GiB cache): `4/4` hits in **`0.82–0.84 s`**.
   - **`v0.6.0` baseline (`#36`):** `XeBit4.3` uncapped `97.7` (`8K`) / `92.0` (`32K`); `Gemma-4-26B-A4B` uncapped `73.2` (`2K`) / `67.8` (`8K`).
@@ -192,7 +195,7 @@ These ran on a B70 limited to `11.2 GiB` and are faster than the native card. Th
   ```
 - **What to expect (`[measured B70]`, `xe-serve v0.10.0`):**
   - `XeBit4.9` prefill (real code corpus): **`11,850.5 tok/s`** (`8K` warm, `+83.3%` vs `v0.9.0`) · **`10,782.7 tok/s`** (`32K`, `+90.3%`) · **`8,789.3 tok/s`** (`128K` INT8 KV, `+73.8%`).
-  - `XeBit4.9` decode (`v0.10.0`, `ndiff = 0`): **`125.1 tok/s`** serial (`8K`) · **`382.2–403.7 tok/s`** CLI `DFlash-2 K=7` (`8K`, `ndiff_vs_M1 = 0/128`) · warm HTTP `C=1` `DFlash-2` **`341.7 tok/s`** short mean (`353.9` code / `396.8` json / `284.8` math / `263.2` `6.4K`) · warm HTTP `C=2` `DFlash-2` **`438.4 tok/s`** short agg / **`205.7 tok/s`** `6.4K` agg · warm HTTP `C=32` continuous batching ~~`688.3 tok/s`~~ *(`v0.10.0`, non-exact `M > 8` kernels, did not meet `ndiff = 0`; retracted, superseded in `v0.13.0` by exact-row decode at `-12.7%` `C=32`, `-5.3%` `C=16`)*.
+  - `XeBit4.9` decode (`v0.10.0`, `ndiff = 0`): **`125.1 tok/s`** serial (`8K`) · **`382.2–403.7 tok/s`** CLI `DFlash-2 K=7` (`8K`, `ndiff_vs_M1 = 0/128`) · warm HTTP `C=1` `DFlash-2` **`341.7 tok/s`** short mean (`353.9` code / `396.8` json / `284.8` math / `263.2` `6.4K`) · warm HTTP `C=2` `DFlash-2` **`438.4 tok/s`** short agg / **`205.7 tok/s`** `6.4K` agg *(16 verify rows on the pre-`v0.13.0` kernels; not re-measured)* · warm HTTP `C=32` continuous batching ~~`688.3 tok/s`~~ *(`v0.10.0`, non-exact `M > 8` kernels, did not meet `ndiff = 0`; retracted, superseded in `v0.13.0` by exact-row decode at `-12.7%` `C=32`, `-5.3%` `C=16`)* · `v0.13.0` exact-row aggregate (`ndiff = 0`, 256 tok/request, distinct prompts, A/B/A/B): **`509.4`** `C=8` · **`450.5`** `C=9` · **`579.6`** `C=16` · **`563.3 tok/s`** `C=32` (median of 6, 14 at `C=32`).
   - `XeBit4.3`: **`9,721.7 tok/s`** `8K` prefill (`+57.4%` vs `v0.9.0`), **`125.9 tok/s`** serial decode (`17.65 GiB` VRAM).
   - `Looped-Qwen4` (`v0.6.0`, measured B70; not a `v0.10.0` re-measurement): **`126.6 tok/s`** (`T=2, C=4`, `1.89×` vs `C=1`) · **`104.0 tok/s`** (`T=3, C=4`, `1.98×` vs `C=1`).
 
@@ -249,11 +252,11 @@ Make the checkpoint with `tools/quantize_gemma4_12b_xebit4.py` (steps in [`AGENT
 
 ---
 
-## 3. Agent Quick-Reference Flags (`v0.12.0`)
+## 3. Agent Quick-Reference Flags (`v0.13.0`)
 
 | Goal | Exact Flags | Notes |
 |---|---|---|
-| High-throughput `C=32` continuous batching (`v0.10.0`) | `--max-concurrent 32 --kv-quant int8` | Pointer-table multi-slot kernels (`qwen4_multislot`) + small-`M` HC + SIMD PLE (`v0.10.0` measured `688.3 tok/s` on `1× B70` with non-exact `M > 8` kernels and did not meet `ndiff = 0`; retracted. `v0.13.0` decodes above 8 rows on the exact-row path: `C=16` `-5.3%`, `C=32` `-12.7%` aggregate) |
+| High-throughput `C=32` continuous batching (`v0.13.0` exact-row: `563.3 tok/s` agg on `1× B70`) | `--max-concurrent 32 --kv-quant int8` | Pointer-table multi-slot kernels (`qwen4_multislot`) + small-`M` HC + SIMD PLE (`v0.10.0` measured `688.3 tok/s` on `1× B70` with non-exact `M > 8` kernels and did not meet `ndiff = 0`; retracted. `v0.13.0` decodes above 8 rows on the exact-row path: `C=16` `-5.3%`, `C=32` `-12.7%` aggregate) |
 | Packed 4-bit QSA KV cache (`v0.10.0`) | `--kv-quant int4` | `~3.4×` KV VRAM compression vs BF16 (`qwen4_kv_int4` / `_decode128`, `0 B` spill) |
 | Max prefill throughput on 32 GB cards (`v0.10.0`) | `--prefill-chunk 8192` | Auto-upgrades to `4096` when `>= 3.5 GiB` VRAM headroom; `8192` reaches `11,850.5 tok/s` (`8K`) on `1× B70` |
 | Drop-in `1207` MTP head upgrade (`v0.8.1+`) | `--mtp-weights <file.safetensors> --mtp-k 3` | Standalone `440.9 MiB` upgrade for existing Qwen4 XeBit checkpoints (`SergiioB/Qwen4-35B-A3B-PLE`); fresh HF downloads already bundle it |
@@ -267,7 +270,7 @@ Make the checkpoint with `tools/quantize_gemma4_12b_xebit4.py` (steps in [`AGENT
 | Run `Qwen3.8-Flash-Next (180B)` multimodal | `--pp auto --devices all --max-seq 131072` | Native `out_hidden_size=2560` vision auto-loads (add `--no-vision` to save `~0.85 GiB` for `256K` BF16 KV) |
 | Hard cap thinking tokens (RFC #24) | `--thinking-token-budget <N>` | Forces `</think>` after `N` reasoning tokens (`0` disables, `-1` unlimited); works in Serial, MTP, DFlash-2, and HTTP APIs |
 | Disable async BCS prefix capture (control) | `XE_NO_ASYNC_PREFIX_CAPTURE=1` | Reverts to synchronous `d2h` snapshot capture for A/B debugging (Issue #34) |
-| Run via official GHCR container | `ghcr.io/sergiiob/xe-serve:v0.12.0` | `--device /dev/dri --group-add $(stat -c %g /dev/dri/renderD128) --ulimit memlock=-1:-1` |
+| Run via official GHCR container | `ghcr.io/sergiiob/xe-serve:v0.13.0` | `--device /dev/dri --group-add $(stat -c %g /dev/dri/renderD128) --ulimit memlock=-1:-1` |
 | Speculative decode boost (Qwen4-35B) | `--dflash <dir> --dflash-k 7` | `XE_DFLASH_DEFER_CTX=1` is default (`-14.6%` `p8` TTFT) |
 | Speculative decode boost (Gemma-4 12B Dense) | `--dflash <dir> --dflash-k 4` | Drafter directory is required; `XE_G4DF_BATCH_VERIFY=1` is faster but not verified bit-exact |
 | Looped-Qwen4 concurrent serving | `--loop [dir] --loop-depth 2\|3 --max-concurrent 4` | Rejects `--tp > 1` fail-closed |
