@@ -6,6 +6,7 @@
 // 256-Expert MoE + Gated Shared Expert (40L), and Native Lossless MTP + XeBit4 Shadow Head.
 
 #include "host_profile.hpp"
+#include "kv_pool_admission.hpp"
 #include "l0_runtime.hpp"
 #include "qwen4_idx_rows.hpp"
 #include "qwen4_mlp_geometry.hpp"
@@ -82,19 +83,25 @@ constexpr const char* q4_kv_quant_name(Q4KvQuant quant) {
     return "bf16";
 }
 
+// A slot could not grow: the pool had fewer free chunks (after evicting every idle slot) than the grow
+// needed. Admission (xe2::kv_admit) is meant to make this unreachable; it stays as the invariant guard.
 class Q4KvPoolExhausted : public std::runtime_error {
 public:
     int slot_id = -1;
-    int needed_tokens = 0;
-    int free_tokens = 0;
-    int capacity_tokens = 0;
+    int needed_tokens = 0;          // positions the slot tried to cover
+    uint64_t needed_chunks = 0;     // chunks the grow had to add
+    uint64_t free_chunks = 0;       // chunks free when it gave up
+    uint64_t max_chunks = 0;        // pool size
+    int capacity_tokens = 0;        // largest single request the pool can hold
 
-    Q4KvPoolExhausted(int slot, int needed, int free_tok, int capacity_tok)
-        : std::runtime_error("Unified KV pool exhausted on slot " + std::to_string(slot) +
-                             " (needed " + std::to_string(needed) + " tokens, free " + std::to_string(free_tok) +
-                             ", capacity " + std::to_string(capacity_tok) +
-                             "; use --kv-quant int8 or int4, reduce --max-concurrent, or increase --kv-pool-mb)"),
-          slot_id(slot), needed_tokens(needed), free_tokens(free_tok), capacity_tokens(capacity_tok) {}
+    Q4KvPoolExhausted(int slot, int needed, uint64_t need_chunks, uint64_t free_ch, uint64_t max_ch, int capacity_tok)
+        : std::runtime_error("Unified KV pool exhausted on slot " + std::to_string(slot) + ": growing to " +
+                             std::to_string(needed) + " tokens needs " + std::to_string(need_chunks) +
+                             " more chunks, " + std::to_string(free_ch) + " of " + std::to_string(max_ch) +
+                             " are free (largest single request " + std::to_string(capacity_tok) +
+                             " tokens; use --kv-quant int8 or int4, reduce --max-concurrent, or increase --kv-pool-mb)"),
+          slot_id(slot), needed_tokens(needed), needed_chunks(need_chunks), free_chunks(free_ch), max_chunks(max_ch),
+          capacity_tokens(capacity_tok) {}
 };
 
 struct Qwen4Config {
@@ -394,7 +401,8 @@ public:
     bool kv_is_manifold() const { return q4_kv_is_manifold(kv_quant_); }
     bool kv_unified_ = false;          // Hardware-MMU unified paged KV pool (--kv-unified, RFC #25)
     size_t kv_pool_bytes_ = 0;         // Explicit physical KV pool budget in bytes (0 = auto from free VRAM)
-    size_t kv_bytes_per_token_ = 0;    // Approximate physical bytes per token per slot (for pool capacity stats)
+    std::vector<KvRangeShape> kv_slot_shapes_; // one slot's pooled ranges on this rank, in slot_kv_range_ids order
+    std::vector<int> slot_kv_range_ids(const Q4SlotState& st) const;
     std::function<bool()> kv_evict_idle_cb_; // Optional scheduler callback to evict an LRU idle slot when pool is full
     // Slot-0 unified VMEM range handles populated during alloc_scratch_and_kv() and moved into slots_[0].
     std::vector<int> slot0_vm_k_;
@@ -1197,8 +1205,15 @@ public:
         if (!kv_unified_ || slot_id < 0 || slot_id >= (int)slots_.size()) return max_seq_;
         return slots_[slot_id].mapped_kv_tokens;
     }
-    int kv_pool_free_tokens() const;
+    // Largest prompt + generation (tokens) one request can hold with the pool to itself, chunk-exact.
     int kv_pool_capacity_tokens() const;
+    // Chunks slot `slot_id` holds once it covers `tokens` positions; `fresh` = after a reset (no pages kept).
+    uint64_t kv_slot_commit_chunks(int slot_id, int tokens, bool fresh) const;
+    // Whether `incoming` fits next to `active` for their whole lives (see kv_pool_admission.hpp).
+    KvAdmitVerdict kv_pool_admit(std::span<const KvSlotTarget> active, const KvSlotTarget& incoming) const;
+    // Verdict for one request of `tokens` positions with the pool to itself.
+    KvAdmitVerdict kv_pool_alone(int tokens) const;
+    size_t kv_pool_chunk_bytes() const { return l0_.vmem_chunk_bytes(); }
     void copy_slot_mtp_h(int slot_id, int n_rows);
     void forward_slots_batch(const int* slot_ids, const int* tok_ids, const int* positions, int M,
                              int* out_next_tokens, bool compute_topk = true, bool verify = false);
@@ -1564,16 +1579,26 @@ public:
     int slot_mapped_kv_tokens(int slot_id) const {
         return ranks_.empty() ? max_seq_ : ranks_[0]->slot_mapped_kv_tokens(slot_id);
     }
-    int kv_pool_free_tokens() const {
-        int m = max_seq_;
-        for (const auto& rk : ranks_) m = std::min(m, rk->kv_pool_free_tokens());
-        return m;
-    }
     int kv_pool_capacity_tokens() const {
         int m = max_seq_;
         for (const auto& rk : ranks_) m = std::min(m, rk->kv_pool_capacity_tokens());
         return m;
     }
+    // Every rank maps its own copy of a slot's ranges, so a job must fit on each rank.
+    KvAdmitVerdict kv_pool_admit(std::span<const KvSlotTarget> active, const KvSlotTarget& incoming) const {
+        KvAdmitVerdict v;
+        for (size_t r = 0; r < ranks_.size(); ++r) {
+            const KvAdmitVerdict rv = ranks_[r]->kv_pool_admit(active, incoming);
+            v = r == 0 ? rv : kv_admit_worse(v, rv);
+        }
+        return v;
+    }
+    KvAdmitVerdict kv_pool_alone(int tokens) const {
+        KvAdmitVerdict v;
+        for (size_t r = 0; r < ranks_.size(); ++r) v = r == 0 ? ranks_[r]->kv_pool_alone(tokens) : kv_admit_worse(v, ranks_[r]->kv_pool_alone(tokens));
+        return v;
+    }
+    size_t kv_pool_chunk_bytes() const { return ranks_.empty() ? 0 : ranks_[0]->kv_pool_chunk_bytes(); }
     void copy_slot_mtp_h(int slot_id, int n_rows) { ranks_[0]->copy_slot_mtp_h(slot_id, n_rows); }
     void forward_slots_batch(const int* slot_ids, const int* tok_ids, const int* positions, int M,
                              int* out_next_tokens, bool compute_topk = true, bool verify = false);
@@ -1677,16 +1702,26 @@ public:
     int slot_mapped_kv_tokens(int slot_id) const {
         return ranks_.empty() ? max_seq_ : ranks_[0]->slot_mapped_kv_tokens(slot_id);
     }
-    int kv_pool_free_tokens() const {
-        int m = max_seq_;
-        for (const auto& rk : ranks_) m = std::min(m, rk->kv_pool_free_tokens());
-        return m;
-    }
     int kv_pool_capacity_tokens() const {
         int m = max_seq_;
         for (const auto& rk : ranks_) m = std::min(m, rk->kv_pool_capacity_tokens());
         return m;
     }
+    // Every rank maps its own copy of a slot's ranges, so a job must fit on each rank.
+    KvAdmitVerdict kv_pool_admit(std::span<const KvSlotTarget> active, const KvSlotTarget& incoming) const {
+        KvAdmitVerdict v;
+        for (size_t r = 0; r < ranks_.size(); ++r) {
+            const KvAdmitVerdict rv = ranks_[r]->kv_pool_admit(active, incoming);
+            v = r == 0 ? rv : kv_admit_worse(v, rv);
+        }
+        return v;
+    }
+    KvAdmitVerdict kv_pool_alone(int tokens) const {
+        KvAdmitVerdict v;
+        for (size_t r = 0; r < ranks_.size(); ++r) v = r == 0 ? ranks_[r]->kv_pool_alone(tokens) : kv_admit_worse(v, ranks_[r]->kv_pool_alone(tokens));
+        return v;
+    }
+    size_t kv_pool_chunk_bytes() const { return ranks_.empty() ? 0 : ranks_[0]->kv_pool_chunk_bytes(); }
     void copy_slot_mtp_h(int, int) {}
     void forward_slots_batch(const int* slot_ids, const int* tok_ids, const int* positions, int M,
                              int* out_next_tokens, bool compute_topk = true, bool verify = false);

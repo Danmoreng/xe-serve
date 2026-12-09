@@ -7,8 +7,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -59,6 +61,28 @@ public:
     bool force_spirv_ = false;
     bool dma_fault_poisoned_ = false;
     bool try_drain_for_teardown() noexcept;
+
+    // Host memory passed to h2d() or d2h() must outlive the copies. A scope that owns such memory holds
+    // one of these: an exception leaving the scope drains the immediate list first. A list that cannot be
+    // drained is marked poisoned, so teardown never frees memory the device may still touch.
+    class DmaUnwindGuard {
+    public:
+        explicit DmaUnwindGuard(L0Runtime& rt) noexcept : rt_(rt), uncaught_(std::uncaught_exceptions()) {}
+        DmaUnwindGuard(const DmaUnwindGuard&) = delete;
+        DmaUnwindGuard& operator=(const DmaUnwindGuard&) = delete;
+        ~DmaUnwindGuard() {
+            if (std::uncaught_exceptions() <= uncaught_) return;
+            try {
+                rt_.sync();
+            } catch (...) {
+                rt_.dma_fault_poisoned_ = true;
+            }
+        }
+
+    private:
+        L0Runtime& rt_;
+        const int uncaught_;
+    };
     mutable bool spirv_notified_ = false;
     uint64_t total_vram_bytes_ = 0;
     bool vram_capped_ = false;
@@ -108,6 +132,10 @@ public:
     mutable std::mutex vmem_mu_;
 
 private:
+    // Unmaps the range's pages above `keep_chunks`, top down, updating the book-keeping page by page.
+    ze_result_t vmem_trim_unlocked(VmemRange& r, size_t keep_chunks);
+    // Maps one more page at r.mapped_chunks. False leaves the range and the pool unchanged.
+    bool vmem_map_next_unlocked(VmemRange& r);
     size_t vmem_available_chunks_unlocked() const {
         if (!vmem_ready_) return 0;
         size_t unalloc = (vmem_phys_.size() < vmem_max_chunks_) ? (vmem_max_chunks_ - vmem_phys_.size()) : 0;
@@ -124,7 +152,6 @@ public:
     }
     bool vmem_init(size_t pool_bytes);
     int vmem_reserve(size_t bytes, void** out_va);
-    size_t vmem_needed_chunks(int range_id, size_t byte_end) const;
     size_t vmem_available_chunks() const {
         std::lock_guard<std::mutex> lk(vmem_mu_);
         return vmem_available_chunks_unlocked();
@@ -163,7 +190,20 @@ public:
         std::lock_guard<std::mutex> lk(vmem_mu_);
         return vmem_chunk_bytes_;
     }
-    bool vmem_ensure_mapped(int range_id, size_t byte_end);
+    // Grow request: range `range_id` must have its first `byte_end` bytes mapped.
+    struct VmemGrow {
+        int range_id;
+        size_t byte_end;
+    };
+    // All-or-nothing: either every range reaches its byte_end, or none changes and the call returns false
+    // (pool short, or the driver refused a page). A caller must never see a half-grown slot.
+    bool vmem_ensure_mapped_all(std::span<const VmemGrow> grows);
+    bool vmem_ensure_mapped(int range_id, size_t byte_end) {
+        const VmemGrow g{range_id, byte_end};
+        return vmem_ensure_mapped_all({&g, 1});
+    }
+    // Unmaps every page of the range. When the driver refuses an unmap this throws, and the book-keeping
+    // still matches the device: pages already returned stay returned, the rest stay owned by the range.
     size_t vmem_unmap_all(int range_id);
 
     // Zero-skew GPU kernel timestamp profiler (enabled via XE_SERVE_TS_PROFILE=1)

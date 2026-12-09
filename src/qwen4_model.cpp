@@ -2151,11 +2151,18 @@ void Qwen4Engine::alloc_scratch_and_kv() {
     for (int l = layer_begin_; l < layer_end_; ++l) {
         if (!layers_[l].is_linear) ++n_qsa_local;
     }
-    kv_bytes_per_token_ = (size_t)n_qsa_local * (2ULL * (size_t)qsa_hkv_local_ * (row.data + row.scale) +
-                          ((size_t)cfg_.indexer_head_dim * 2ULL) / (size_t)cfg_.indexer_compress_ratio);
-    if (cfg_.has_mtp && tp_rank_ == 0) {
-        kv_bytes_per_token_ += 2ULL * (size_t)cfg_.num_kv_heads * (row.data + row.scale) +
-                               ((size_t)cfg_.indexer_head_dim * 2ULL) / (size_t)cfg_.indexer_compress_ratio;
+    {
+        KvSlotGeometry g;
+        g.qsa_layers = n_qsa_local;
+        g.kv_row_bytes = (uint64_t)qsa_hkv_local_ * row.data;
+        g.scaled = kv_scaled();
+        g.kv_scale_bytes = (uint64_t)qsa_hkv_local_ * row.scale;
+        g.idx_group_tokens = (uint64_t)cfg_.indexer_compress_ratio;
+        g.idx_group_bytes = (uint64_t)cfg_.indexer_head_dim * 2ULL;
+        g.mtp = cfg_.has_mtp && tp_rank_ == 0;
+        g.mtp_row_bytes = (uint64_t)cfg_.num_kv_heads * row.data;
+        g.mtp_scale_bytes = (uint64_t)cfg_.num_kv_heads * row.scale;
+        kv_slot_shapes_ = kv_slot_ranges(g);
     }
 
     // Allocate fixed non-KV layer states first (PLE ring, GDN recurrent state, indexer ring)
@@ -2590,6 +2597,8 @@ Q4RankSnapshot Qwen4Engine::capture_rank_snapshot(int len, bool include_mtp) {
     l0_.sync();
     imm_dirty_ = false;
 
+    // `snap` holds the d2h destinations until the final sync below; an exception must not free them first.
+    const L0Runtime::DmaUnwindGuard dma_guard(l0_);
     const RankSnapshotSizes sizes(*this, len, include_mtp);
     Q4RankSnapshot snap;
     snap.len = len;
@@ -2686,7 +2695,9 @@ void Qwen4Engine::restore_rank_snapshot(const Q4RankSnapshot& snap, const std::v
     l0_.drain_deferred();
     ensure_slot_kv_capacity(active_slot_, snap.len);
     token_history_ = tokens;
-    // All source buffers belong to caller-owned `snap` and are synchronized by l0_.sync() below.
+    // All source buffers belong to caller-owned `snap` and are synchronized by l0_.sync() below. The caller
+    // may free `snap` once this throws, so an exception drains the copies first.
+    const L0Runtime::DmaUnwindGuard dma_guard(l0_);
     auto upload_vec = [&](void* dst, const std::vector<uint8_t>& src) {
         if (!src.empty()) {
             const void* ptr = src.data();
@@ -6033,7 +6044,7 @@ bool Qwen4Engine::can_layer_major_prefill() const {
 }
 
 void Qwen4Engine::check_not_poisoned() const {
-    if (fatal_dma_fault_) throw std::runtime_error("Fail-closed: engine poisoned after unrecoverable GPU DMA drain failure; restart process");
+    if (fatal_dma_fault_ || l0_.dma_fault_poisoned_) throw std::runtime_error("Fail-closed: engine poisoned after unrecoverable GPU DMA drain failure; restart process");
 }
 
 int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n_tokens, int chunk_size,
@@ -9303,10 +9314,11 @@ void Qwen4Engine::init_slot_pool(int max_slots) {
         if (max_slots > 1) {
             std::fprintf(stderr,
                 "[Qwen4] Unified paged KV pool ready: %d slots x max_seq=%d virtual (decode_batch=%d, rank=%d/%d) | "
-                "physical pool=%.2f GiB (%zu x %zu MiB pages, ~%dK pooled tokens, kv=%s) | base VRAM=%.2f GiB\n",
+                "physical pool=%.2f GiB (%zu x %zu MiB pages, %zu pooled ranges per slot, largest request %d tokens, kv=%s) | "
+                "base VRAM=%.2f GiB\n",
                 max_slots, max_seq_, max_decode_batch_, tp_rank_, tp_size_,
                 (double)(l0_.vmem_max_chunks() * chunk) / (1024.0 * 1024.0 * 1024.0),
-                l0_.vmem_max_chunks(), chunk >> 20, kv_pool_capacity_tokens() / 1024,
+                l0_.vmem_max_chunks(), chunk >> 20, kv_slot_shapes_.size(), kv_pool_capacity_tokens(),
                 q4_kv_quant_name(kv_quant_),
                 (double)l0_.alloc_device_bytes_ / (1024.0 * 1024.0 * 1024.0));
         }
@@ -9381,6 +9393,33 @@ void Qwen4Engine::reset_slot(int slot_id) {
     reset_state();
 }
 
+std::vector<int> Qwen4Engine::slot_kv_range_ids(const Q4SlotState& st) const {
+    // Same order as kv_slot_ranges(): per QSA layer K, V, indexer pool, [K scale, V scale]; then MTP.
+    std::vector<int> ids;
+    ids.reserve(kv_slot_shapes_.size());
+    const auto layer = [&](int k, int v, int pool, int ks, int vs) {
+        ids.push_back(k);
+        ids.push_back(v);
+        ids.push_back(pool);
+        if (kv_scaled()) {
+            ids.push_back(ks);
+            ids.push_back(vs);
+        }
+    };
+    for (size_t l = 0; l < st.vm_k_cache.size(); ++l) {
+        if (st.vm_k_cache[l] < 0) continue;
+        layer(st.vm_k_cache[l], st.vm_v_cache[l], st.vm_idx_k_pool[l], st.vm_k_scale[l], st.vm_v_scale[l]);
+    }
+    if (st.vm_mtp_k_cache >= 0) {
+        layer(st.vm_mtp_k_cache, st.vm_mtp_v_cache, st.vm_mtp_idx_k_pool, st.vm_mtp_k_scale, st.vm_mtp_v_scale);
+    }
+    if (ids.size() != kv_slot_shapes_.size() || std::find(ids.begin(), ids.end(), -1) != ids.end()) {
+        throw std::runtime_error("Unified KV pool: slot ranges (" + std::to_string(ids.size()) +
+                                 ") do not match the pool geometry (" + std::to_string(kv_slot_shapes_.size()) + ")");
+    }
+    return ids;
+}
+
 void Qwen4Engine::ensure_slot_kv_capacity(int slot_id, int needed_tokens) {
     if (!kv_unified_ || needed_tokens <= 0) return;
     if (slots_.empty()) init_slot_pool(1);
@@ -9390,71 +9429,29 @@ void Qwen4Engine::ensure_slot_kv_capacity(int slot_id, int needed_tokens) {
     auto& st = slots_[slot_id];
     if (req_tok <= st.mapped_kv_tokens) return; // O(1) hot path!
 
-    const Q4KvRow row = kv_row();
-    const size_t kv_bytes      = (size_t)req_tok * qsa_hkv_local_ * row.data;
-    const size_t scale_bytes   = (size_t)req_tok * qsa_hkv_local_ * row.scale;
-    const size_t pool_bytes    = (size_t)((req_tok + cfg_.indexer_compress_ratio - 1) / cfg_.indexer_compress_ratio) * cfg_.indexer_head_dim * 2;
-    const size_t mtp_kv_bytes  = (size_t)req_tok * cfg_.num_kv_heads * row.data;
-    const size_t mtp_sc_bytes  = (size_t)req_tok * cfg_.num_kv_heads * row.scale;
-
-    auto calc_needed = [&]() -> size_t {
-        size_t need = 0;
-        for (size_t l = 0; l < st.vm_k_cache.size(); ++l) {
-            if (st.vm_k_cache[l] < 0) continue;
-            need += l0_.vmem_needed_chunks(st.vm_k_cache[l], kv_bytes);
-            need += l0_.vmem_needed_chunks(st.vm_v_cache[l], kv_bytes);
-            need += l0_.vmem_needed_chunks(st.vm_idx_k_pool[l], pool_bytes);
-            if (kv_scaled()) {
-                need += l0_.vmem_needed_chunks(st.vm_k_scale[l], scale_bytes);
-                need += l0_.vmem_needed_chunks(st.vm_v_scale[l], scale_bytes);
-            }
-        }
-        if (st.vm_mtp_k_cache >= 0) {
-            need += l0_.vmem_needed_chunks(st.vm_mtp_k_cache, mtp_kv_bytes);
-            need += l0_.vmem_needed_chunks(st.vm_mtp_v_cache, mtp_kv_bytes);
-            need += l0_.vmem_needed_chunks(st.vm_mtp_idx_k_pool, pool_bytes);
-            if (kv_scaled()) {
-                need += l0_.vmem_needed_chunks(st.vm_mtp_k_scale, mtp_sc_bytes);
-                need += l0_.vmem_needed_chunks(st.vm_mtp_v_scale, mtp_sc_bytes);
-            }
-        }
-        return need;
-    };
-
-    const size_t need_chunks = calc_needed();
-    while (l0_.vmem_available_chunks() < need_chunks) {
+    // One transaction over every range of the slot: the pool maps all of them or none, so a failed grow
+    // never leaves a half-mapped slot that mapped_kv_tokens does not describe. The byte targets come from
+    // kv_slot_shapes_, the same table admission counts chunks with.
+    const std::vector<int> ids = slot_kv_range_ids(st);
+    std::vector<L0Runtime::VmemGrow> grows;
+    grows.reserve(ids.size());
+    for (size_t i = 0; i < ids.size(); ++i) grows.push_back({ids[i], (size_t)kv_range_bytes(kv_slot_shapes_[i], (uint64_t)req_tok)});
+    while (!l0_.vmem_ensure_mapped_all(grows)) {
         if (!kv_evict_idle_cb_ || !kv_evict_idle_cb_()) {
-            throw Q4KvPoolExhausted(slot_id, req_tok, kv_pool_free_tokens(), kv_pool_capacity_tokens());
-        }
-    }
-
-    auto map_or_throw = [&](int rid, size_t b) {
-        while (rid >= 0 && !l0_.vmem_ensure_mapped(rid, b)) {
-            if (kv_evict_idle_cb_ && kv_evict_idle_cb_()) continue;
-            throw Q4KvPoolExhausted(slot_id, req_tok, kv_pool_free_tokens(), kv_pool_capacity_tokens());
-        }
-    };
-    for (size_t l = 0; l < st.vm_k_cache.size(); ++l) {
-        if (st.vm_k_cache[l] < 0) continue;
-        map_or_throw(st.vm_k_cache[l], kv_bytes);
-        map_or_throw(st.vm_v_cache[l], kv_bytes);
-        map_or_throw(st.vm_idx_k_pool[l], pool_bytes);
-        if (kv_scaled()) {
-            map_or_throw(st.vm_k_scale[l], scale_bytes);
-            map_or_throw(st.vm_v_scale[l], scale_bytes);
-        }
-    }
-    if (st.vm_mtp_k_cache >= 0) {
-        map_or_throw(st.vm_mtp_k_cache, mtp_kv_bytes);
-        map_or_throw(st.vm_mtp_v_cache, mtp_kv_bytes);
-        map_or_throw(st.vm_mtp_idx_k_pool, pool_bytes);
-        if (kv_scaled()) {
-            map_or_throw(st.vm_mtp_k_scale, mtp_sc_bytes);
-            map_or_throw(st.vm_mtp_v_scale, mtp_sc_bytes);
+            const size_t chunk = l0_.vmem_chunk_bytes();
+            uint64_t need = 0;
+            for (const auto& g : grows) {
+                const uint64_t want = kv_chunks_for_bytes(g.byte_end, chunk);
+                const uint64_t have = l0_.vmem_range_mapped_chunks(g.range_id);
+                if (want > have) need += want - have;
+            }
+            throw Q4KvPoolExhausted(slot_id, req_tok, need, l0_.vmem_available_chunks(), l0_.vmem_max_chunks(),
+                                    kv_pool_capacity_tokens());
         }
     }
 
     // Compute exact covered token ceiling from the mapped chunk granularity (2 MiB -> 2,048 BF16 / 4,096 INT8 / 8,192 INT4 tokens at Hkv=2)
+    const Q4KvRow row = kv_row();
     const size_t chunk = l0_.vmem_chunk_bytes();
     const size_t kv_tok_stride = (size_t)qsa_hkv_local_ * row.data;
     const size_t mtp_tok_stride = (size_t)cfg_.num_kv_heads * row.data;
@@ -9481,32 +9478,37 @@ size_t Qwen4Engine::reclaim_slot_kv(int slot_id) {
     l0_.sync_queue();
     imm_dirty_ = false;
     size_t freed = 0;
-    for (size_t l = 0; l < st.vm_k_cache.size(); ++l) {
-        if (st.vm_k_cache[l] >= 0) freed += l0_.vmem_unmap_all(st.vm_k_cache[l]);
-        if (st.vm_v_cache[l] >= 0) freed += l0_.vmem_unmap_all(st.vm_v_cache[l]);
-        if (st.vm_k_scale[l] >= 0) freed += l0_.vmem_unmap_all(st.vm_k_scale[l]);
-        if (st.vm_v_scale[l] >= 0) freed += l0_.vmem_unmap_all(st.vm_v_scale[l]);
-        if (st.vm_idx_k_pool[l] >= 0) freed += l0_.vmem_unmap_all(st.vm_idx_k_pool[l]);
-    }
-    if (st.vm_mtp_k_cache >= 0) freed += l0_.vmem_unmap_all(st.vm_mtp_k_cache);
-    if (st.vm_mtp_v_cache >= 0) freed += l0_.vmem_unmap_all(st.vm_mtp_v_cache);
-    if (st.vm_mtp_k_scale >= 0) freed += l0_.vmem_unmap_all(st.vm_mtp_k_scale);
-    if (st.vm_mtp_v_scale >= 0) freed += l0_.vmem_unmap_all(st.vm_mtp_v_scale);
-    if (st.vm_mtp_idx_k_pool >= 0) freed += l0_.vmem_unmap_all(st.vm_mtp_idx_k_pool);
+    for (int id : slot_kv_range_ids(st)) freed += l0_.vmem_unmap_all(id);
     st.mapped_kv_tokens = 0;
     return freed;
 }
 
-int Qwen4Engine::kv_pool_free_tokens() const {
-    if (!kv_unified_ || !l0_.vmem_ready() || kv_bytes_per_token_ == 0) return max_seq_;
-    const size_t free_bytes = l0_.vmem_available_chunks() * l0_.vmem_chunk_bytes();
-    return (int)std::min<size_t>(free_bytes / kv_bytes_per_token_, (size_t)max_seq_ * std::max<size_t>(slots_.size(), 1));
+int Qwen4Engine::kv_pool_capacity_tokens() const {
+    if (!kv_unified_ || !l0_.vmem_ready() || kv_slot_shapes_.empty()) return max_seq_;
+    return (int)kv_max_tokens_alone(kv_slot_shapes_, l0_.vmem_chunk_bytes(), l0_.vmem_max_chunks(), (uint64_t)max_seq_);
 }
 
-int Qwen4Engine::kv_pool_capacity_tokens() const {
-    if (!kv_unified_ || !l0_.vmem_ready() || kv_bytes_per_token_ == 0) return max_seq_;
-    const size_t cap_bytes = l0_.vmem_max_chunks() * l0_.vmem_chunk_bytes();
-    return (int)std::min<size_t>(cap_bytes / kv_bytes_per_token_, (size_t)max_seq_ * std::max<size_t>(slots_.size(), 1));
+uint64_t Qwen4Engine::kv_slot_commit_chunks(int slot_id, int tokens, bool fresh) const {
+    if (slot_id < 0 || slot_id >= (int)slots_.size())
+        throw std::runtime_error("kv_slot_commit_chunks: slot_id out of range");
+    std::vector<uint64_t> mapped;
+    if (!fresh) {
+        for (int id : slot_kv_range_ids(slots_[slot_id])) mapped.push_back(l0_.vmem_range_mapped_chunks(id));
+    }
+    const uint64_t t = (uint64_t)std::clamp(tokens, 0, max_seq_);
+    return xe2::kv_slot_commit_chunks(kv_slot_shapes_, mapped, t, l0_.vmem_chunk_bytes());
+}
+
+KvAdmitVerdict Qwen4Engine::kv_pool_alone(int tokens) const {
+    const uint64_t t = (uint64_t)std::clamp(tokens, 0, max_seq_);
+    return kv_admit(0, xe2::kv_slot_commit_chunks(kv_slot_shapes_, {}, t, l0_.vmem_chunk_bytes()), l0_.vmem_max_chunks());
+}
+
+KvAdmitVerdict Qwen4Engine::kv_pool_admit(std::span<const KvSlotTarget> active, const KvSlotTarget& incoming) const {
+    uint64_t committed = 0;
+    for (const auto& a : active) committed += kv_slot_commit_chunks(a.slot_id, a.tokens, a.fresh);
+    return kv_admit(committed, kv_slot_commit_chunks(incoming.slot_id, incoming.tokens, incoming.fresh),
+                    l0_.vmem_max_chunks());
 }
 
 void Qwen4Engine::copy_slot_mtp_h(int slot_id, int n_rows) {

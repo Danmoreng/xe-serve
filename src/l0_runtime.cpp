@@ -995,74 +995,80 @@ int L0Runtime::vmem_reserve(size_t bytes, void** out_va) {
     return id;
 }
 
-size_t L0Runtime::vmem_needed_chunks(int range_id, size_t byte_end) const {
-    std::lock_guard<std::mutex> lk(vmem_mu_);
-    if (!vmem_ready_ || range_id < 0 || static_cast<size_t>(range_id) >= vmem_ranges_.size() || byte_end == 0) return 0;
-    const auto& r = vmem_ranges_[static_cast<size_t>(range_id)];
-    const size_t want = (byte_end + vmem_chunk_bytes_ - 1) / vmem_chunk_bytes_;
-    return (want > r.mapped_chunks) ? (want - r.mapped_chunks) : 0;
+ze_result_t L0Runtime::vmem_trim_unlocked(VmemRange& r, size_t keep_chunks) {
+    while (r.mapped_chunks > keep_chunks) {
+        const size_t c = r.mapped_chunks - 1;
+        const ze_result_t res =
+            zeVirtualMemUnmap(context_, static_cast<uint8_t*>(r.va_base) + c * vmem_chunk_bytes_, vmem_chunk_bytes_);
+        if (res != ZE_RESULT_SUCCESS) return res;
+        if (r.chunk_ids[c] >= 0) vmem_free_chunks_.push_back(r.chunk_ids[c]);
+        r.chunk_ids[c] = -1;
+        --r.mapped_chunks;
+    }
+    return ZE_RESULT_SUCCESS;
 }
 
-bool L0Runtime::vmem_ensure_mapped(int range_id, size_t byte_end) {
-    std::lock_guard<std::mutex> lk(vmem_mu_);
-    if (!vmem_ready_ || range_id < 0 || static_cast<size_t>(range_id) >= vmem_ranges_.size()) return false;
-    if (byte_end == 0) return true;
-    auto& r = vmem_ranges_[static_cast<size_t>(range_id)];
-    const size_t want = (byte_end + vmem_chunk_bytes_ - 1) / vmem_chunk_bytes_;
-    if (want <= r.mapped_chunks) return true;
-    if (want > r.chunk_ids.size()) {
-        throw std::runtime_error("vmem_ensure_mapped: byte_end exceeds reserved virtual range");
+bool L0Runtime::vmem_map_next_unlocked(VmemRange& r) {
+    const size_t c = r.mapped_chunks;
+    int phys_id = -1;
+    if (!vmem_free_chunks_.empty()) {
+        phys_id = vmem_free_chunks_.back();
+        vmem_free_chunks_.pop_back();
+    } else {
+        if (vmem_phys_.size() >= vmem_max_chunks_) return false;
+        ze_physical_mem_desc_t pd{};
+        pd.stype = ZE_STRUCTURE_TYPE_PHYSICAL_MEM_DESC;
+        pd.size = vmem_chunk_bytes_;
+        ze_physical_mem_handle_t pm = nullptr;
+        if (zePhysicalMemCreate(context_, device_, &pd, &pm) != ZE_RESULT_SUCCESS || !pm) return false;
+        phys_id = static_cast<int>(vmem_phys_.size());
+        vmem_phys_.push_back(pm);
+        alloc_device_bytes_ += vmem_chunk_bytes_;
     }
-    const size_t need = want - r.mapped_chunks;
+    void* chunk_va = static_cast<uint8_t*>(r.va_base) + c * vmem_chunk_bytes_;
+    if (zeVirtualMemMap(context_, chunk_va, vmem_chunk_bytes_, vmem_phys_[static_cast<size_t>(phys_id)], 0,
+                        ZE_MEMORY_ACCESS_ATTRIBUTE_READWRITE) != ZE_RESULT_SUCCESS) {
+        vmem_free_chunks_.push_back(phys_id);
+        return false;
+    }
+    r.chunk_ids[c] = phys_id;
+    r.mapped_chunks = c + 1;
+    return true;
+}
+
+bool L0Runtime::vmem_ensure_mapped_all(std::span<const VmemGrow> grows) {
+    std::lock_guard<std::mutex> lk(vmem_mu_);
+    if (!vmem_ready_) return false;
+    size_t need = 0;
+    for (const VmemGrow& g : grows) {
+        if (g.range_id < 0 || static_cast<size_t>(g.range_id) >= vmem_ranges_.size()) return false;
+        if (g.byte_end == 0) continue;
+        const auto& r = vmem_ranges_[static_cast<size_t>(g.range_id)];
+        const size_t want = (g.byte_end + vmem_chunk_bytes_ - 1) / vmem_chunk_bytes_;
+        if (want > r.chunk_ids.size()) {
+            throw std::runtime_error("vmem_ensure_mapped: byte_end exceeds reserved virtual range");
+        }
+        if (want > r.mapped_chunks) need += want - r.mapped_chunks;
+    }
     if (need > vmem_available_chunks_unlocked()) return false;
 
-    const size_t start_chunk = r.mapped_chunks;
-    for (size_t c = start_chunk; c < want; ++c) {
-        int phys_id = -1;
-        if (!vmem_free_chunks_.empty()) {
-            phys_id = vmem_free_chunks_.back();
-            vmem_free_chunks_.pop_back();
-        } else {
-            if (vmem_phys_.size() >= vmem_max_chunks_) {
-                for (size_t rc = start_chunk; rc < c; ++rc) {
-                    zeVirtualMemUnmap(context_, static_cast<uint8_t*>(r.va_base) + rc * vmem_chunk_bytes_, vmem_chunk_bytes_);
-                    vmem_free_chunks_.push_back(r.chunk_ids[rc]);
-                    r.chunk_ids[rc] = -1;
-                }
-                r.mapped_chunks = start_chunk;
-                return false;
+    // Range id and page count before this call, in first-touch order, so a refusal can undo exactly what
+    // this call mapped.
+    std::vector<std::pair<int, size_t>> before;
+    before.reserve(grows.size());
+    for (const VmemGrow& g : grows) {
+        if (g.byte_end == 0) continue;
+        auto& r = vmem_ranges_[static_cast<size_t>(g.range_id)];
+        const size_t want = (g.byte_end + vmem_chunk_bytes_ - 1) / vmem_chunk_bytes_;
+        if (want <= r.mapped_chunks) continue;
+        before.emplace_back(g.range_id, r.mapped_chunks);
+        while (r.mapped_chunks < want) {
+            if (vmem_map_next_unlocked(r)) continue;
+            for (auto it = before.rbegin(); it != before.rend(); ++it) {
+                (void)vmem_trim_unlocked(vmem_ranges_[static_cast<size_t>(it->first)], it->second);
             }
-            ze_physical_mem_desc_t pd{};
-            pd.stype = ZE_STRUCTURE_TYPE_PHYSICAL_MEM_DESC;
-            pd.size = vmem_chunk_bytes_;
-            ze_physical_mem_handle_t pm = nullptr;
-            if (zePhysicalMemCreate(context_, device_, &pd, &pm) != ZE_RESULT_SUCCESS || !pm) {
-                for (size_t rc = start_chunk; rc < c; ++rc) {
-                    zeVirtualMemUnmap(context_, static_cast<uint8_t*>(r.va_base) + rc * vmem_chunk_bytes_, vmem_chunk_bytes_);
-                    vmem_free_chunks_.push_back(r.chunk_ids[rc]);
-                    r.chunk_ids[rc] = -1;
-                }
-                r.mapped_chunks = start_chunk;
-                return false;
-            }
-            phys_id = static_cast<int>(vmem_phys_.size());
-            vmem_phys_.push_back(pm);
-            alloc_device_bytes_ += vmem_chunk_bytes_;
-        }
-        void* chunk_va = static_cast<uint8_t*>(r.va_base) + c * vmem_chunk_bytes_;
-        if (zeVirtualMemMap(context_, chunk_va, vmem_chunk_bytes_, vmem_phys_[static_cast<size_t>(phys_id)], 0,
-                            ZE_MEMORY_ACCESS_ATTRIBUTE_READWRITE) != ZE_RESULT_SUCCESS) {
-            vmem_free_chunks_.push_back(phys_id);
-            for (size_t rc = start_chunk; rc < c; ++rc) {
-                zeVirtualMemUnmap(context_, static_cast<uint8_t*>(r.va_base) + rc * vmem_chunk_bytes_, vmem_chunk_bytes_);
-                vmem_free_chunks_.push_back(r.chunk_ids[rc]);
-                r.chunk_ids[rc] = -1;
-            }
-            r.mapped_chunks = start_chunk;
             return false;
         }
-        r.chunk_ids[c] = phys_id;
-        r.mapped_chunks = c + 1;
     }
     return true;
 }
@@ -1071,17 +1077,9 @@ size_t L0Runtime::vmem_unmap_all(int range_id) {
     std::lock_guard<std::mutex> lk(vmem_mu_);
     if (!vmem_ready_ || range_id < 0 || static_cast<size_t>(range_id) >= vmem_ranges_.size()) return 0;
     auto& r = vmem_ranges_[static_cast<size_t>(range_id)];
-    const size_t freed = r.mapped_chunks;
-    for (size_t c = 0; c < r.mapped_chunks; ++c) {
-        void* chunk_va = static_cast<uint8_t*>(r.va_base) + c * vmem_chunk_bytes_;
-        ze_check(zeVirtualMemUnmap(context_, chunk_va, vmem_chunk_bytes_), "zeVirtualMemUnmap");
-        if (r.chunk_ids[c] >= 0) {
-            vmem_free_chunks_.push_back(r.chunk_ids[c]);
-            r.chunk_ids[c] = -1;
-        }
-    }
-    r.mapped_chunks = 0;
-    return freed;
+    const size_t before = r.mapped_chunks;
+    ze_check(vmem_trim_unlocked(r, 0), "zeVirtualMemUnmap");
+    return before;
 }
 
 } // namespace xe2

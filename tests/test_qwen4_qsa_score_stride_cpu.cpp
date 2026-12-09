@@ -31,4 +31,13 @@ static_assert(qwen4_qsa_score_stride(5, max_seq, ratio, first_long_chunk_end) ==
 static_assert(qwen4_qsa_score_stride(5, max_seq, ratio, first_long_chunk_end) < (long_prompt_tail + 1) / ratio);
 static_assert(qwen4_qsa_score_stride(5, max_seq, ratio) >= (long_prompt_tail + 1) / ratio);
 
+// --max-seq above one million tokens: the deepest bucket must still cover every compressed row, and the
+// bucket-stable width must never be narrower than the position-exact width of the same graph.
+static_assert(qwen4_qsa_score_stride(5, 2097152, ratio) == 2097152 / ratio);
+static_assert(qwen4_qsa_score_stride(5, 2097152, ratio) >= (2097152 - 1 + 1) / ratio);
+static_assert(qwen4_qsa_score_stride(5, 1500000, ratio) >= qwen4_qsa_score_stride(5, 1500000, ratio, 1499999));
+static_assert(qwen4_qsa_score_stride(5, 1500000, ratio, 1499999) == 375000); // clamped to the index size
+// The exact width follows the compress ratio argument, not a hard-coded 4.
+static_assert(qwen4_qsa_score_stride(5, max_seq, 8, 799999) == 100032); // 100000 rows, rounded up to 64
+
 int main() {}

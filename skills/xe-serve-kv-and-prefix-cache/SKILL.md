@@ -20,17 +20,22 @@ KV work is memory-consistency work. A fast cache that restores the wrong state, 
 
 ## Hardware-MMU unified paged KV
 
-`L0Runtime::vmem_init` chooses a target chunk of 2 MiB to match Xe2 large pages. `vmem_reserve` reserves a fixed virtual range; `vmem_ensure_mapped` allocates or reuses physical chunks and maps them; `vmem_unmap_all` returns physical chunks to the shared free list. Recorded command lists can therefore keep fixed device pointers while slots share one physical pool.
+`L0Runtime::vmem_init` chooses a target chunk of 2 MiB to match Xe2 large pages. `vmem_reserve` reserves a fixed virtual range; `vmem_ensure_mapped_all` grows every range of a slot in one all-or-nothing call (a refusal rolls back to the state before the call, and `vmem_unmap_all` keeps its books exact when the driver refuses an unmap), reusing or allocating physical chunks; `vmem_unmap_all` returns physical chunks to the shared free list. Recorded command lists can therefore keep fixed device pointers while slots share one physical pool.
 
 `Qwen4Engine` uses this for `--kv-unified` / `--kv-pool-mb`. Each QSA layer reserves K/V and indexer pool ranges; INT8/INT4/ManifoldKV also reserve scale rows. Rank 0 additionally reserves MTP ranges when native MTP is present. The startup log reports slots, virtual `max_seq`, physical pool bytes, page count, approximate pooled tokens, KV format, and base VRAM.
 
 Exhaustion semantics are deliberate:
 
-- `Q4KvPoolExhausted` carries slot id, needed tokens, free tokens, and capacity tokens.
+- Admission is chunk-exact: `src/kv_pool_admission.hpp` holds the per-range table (`kv_slot_ranges`) that `ensure_slot_kv_capacity` grows slots with, and the scheduler admits a job only when the sum of every running job's lifetime commit (`max(mapped, ceil(bytes(prompt + max_tokens) / chunk))` per range) plus its own fits the pool. Never estimate capacity as pool bytes / bytes per token: each of a slot's ~33 ranges rounds up to a whole chunk.
+- `kv_pool_capacity_tokens()` is the largest prompt + generation one request can hold alone; the HTTP layer refuses past it with 400 before any header. A job that fits only after others finish waits in the queue.
+- `Q4KvPoolExhausted` carries slot id, needed tokens, and the chunks needed, free, and in the pool. Admission makes it unreachable; it stays as the invariant guard.
 - The message tells the operator to use `--kv-quant int8 or int4`, reduce `--max-concurrent`, or increase `--kv-pool-mb`.
 - Under TP, rank capacities differ because rank 0 can hold MTP KV. `Qwen4TPGroup::init_slot_pool` computes the group limit as the minimum rank capacity; surplus pages on another rank are not a group resource.
 - The scheduler fails the request that needed the pages and lets unrelated slots continue. Do not requeue forever, poison the engine, or silently truncate the prompt.
 - Pool accounting is serialized through VMEM mutexes. New concurrency code must not map/unmap outside the owning lifetime contract.
+- A new pool path must be exercised with the driver fault injection in `tests/test_kv_pool_concurrency_cpu.cpp` (refused page, refused map, refused unmap, double-map/double-unmap counters). Host buffers handed to async `h2d`/`d2h` must outlive the copies on the exception path too: hold `L0Runtime::DmaUnwindGuard`.
+- CPU check: `tests/test_kv_pool_admission_cpu.cpp` (mock pool + scheduler; no admitted job may meet an exhausted pool).
+- Live check: `tests/stress_kv_pool_prefix.py` (small `--kv-pool-mb`, shared prefixes, cancels mid-prefill, then a pool-sized prompt once idle).
 
 `src/vram_reserve.hpp` reserves driver/runtime headroom before auto-sizing. On unconfigured small cards, `vram_reserve_kv_pool_bytes` clamps the default reserve for KV sizing; explicit user configuration wins.
 
@@ -100,6 +105,7 @@ Use the narrowest relevant test before any GPU run:
 - `tests/test_qwen4_idx_rows_cpu.cpp` — indexer row tiling and score-buffer sizing;
 - `tests/test_qwen4_qsa_score_stride_cpu.cpp` — stride and bucket behavior;
 - `tests/test_vram_reserve_cpu.cpp` — reserve parsing and sizing.
+- `tests/test_i8_tiers_and_prefix.cpp` — Tier-2 plan, COW dedup, budget and the Cache-Miss Inspector (including `evicted_by_budget` / `capture_refused`).
 
 Then run:
 
