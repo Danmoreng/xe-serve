@@ -1148,7 +1148,6 @@ public:
     void copy_host_stage_from(const Qwen4Engine& src, int M);
     void prepare_forward_batch_cl(int M, int bucket, bool compute_lm_head, bool is_verify);
     void submit_prepared_forward_cl();
-    void submit_forward_batch_async(int M, int bucket, bool compute_lm_head, bool is_verify);
     void finish_forward_batch_sync(int M, bool compute_lm_head, bool is_verify, int* out_next_tokens, float* dump_last_logits,
                                    bool group_recovers = false);
     void submit_commit_async(int n_commit, int verify_row = 0);
@@ -1310,8 +1309,6 @@ private:
     void moe_cache_issue_decode_loads(MoeClass& mc, const std::vector<MoeLoad>& loads);
     void moe_cache_stage_prefill_wave(MoeClass& mc, int layer, const std::vector<MoeLoad>& loads, int wave_idx, int fence,
                                      bool via_bcs, const std::vector<uint8_t>& warm_admit, int last_ring_wave[2]);
-    // Tier 2 / tier 3 sources for the loads of one decode step (ring_half < 0) or one prefill wave; null when the full mirror serves them.
-    const uint8_t* const* moe_tier_sources(const MoeClass& mc, const std::vector<MoeLoad>& loads, int ring_half, const uint8_t* admit_to_t2 = nullptr);
     void moe_build_classes(const std::vector<std::vector<int>>& groups, const std::vector<int>& slots, bool global, bool rrip);
     bool moe_canary(std::string& why);
     void moe_cache_prefill(const Q4LayerWeights& lw, void* x, int M, int I, bool use_t128);

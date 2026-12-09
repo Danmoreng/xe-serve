@@ -189,7 +189,6 @@ public:
 
     static void list_devices();
     static std::vector<GpuDeviceInfo> probe_devices();
-    static int device_count();
     static bool can_access_peer(const L0Runtime& a, const L0Runtime& b);
     explicit L0Runtime(int device_idx = 0, ze_context_handle_t shared_ctx = nullptr);
     ~L0Runtime();
@@ -234,7 +233,6 @@ public:
                   uint32_t wait_count = 0, ze_event_handle_t* waits = nullptr);
     void h2d_bcs(void* dst_dev, const void* src_host, size_t bytes, ze_event_handle_t signal_or_null);
     void d2h_bcs(void* dst_host, const void* src_dev, size_t bytes, ze_event_handle_t signal_or_null);
-    void bcs_barrier_signal(ze_event_handle_t ev);
     bool create_host_event_pair(ze_event_pool_handle_t& pool, ze_event_handle_t& ev0, ze_event_handle_t& ev1);
     void bcs_wait(ze_event_handle_t ev);
     void ccs_wait(ze_event_handle_t ev);
@@ -248,7 +246,6 @@ public:
     void barrier();
     void sync();
     ze_command_list_handle_t begin_record();
-    ze_command_list_handle_t begin_record_ooo();
     void end_record(ze_command_list_handle_t cl);
     void execute_recorded(ze_command_list_handle_t cl);
     void submit_recorded(ze_command_list_handle_t cl);

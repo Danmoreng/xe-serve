@@ -5585,25 +5585,6 @@ void Qwen4Engine::moe_cache_issue_decode_loads(MoeClass& mc, const std::vector<M
     moe_loads_pending_ = true;
 }
 
-// Capped host RAM: the bytes of every load of one layer, from tier 2 or read from the checkpoint (tier 3). All loads of a
-// decode step or a prefill wave belong to one layer. ring_half < 0: decode (misses enter tier 2); else prefill (misses
-// land in that half of the bounce ring and never enter tier 2). Compatibility wrapper for non-pipelined callers.
-const uint8_t* const* Qwen4Engine::moe_tier_sources(const MoeClass& mc, const std::vector<MoeLoad>& loads, int ring_half, const uint8_t* admit_to_t2) {
-    if (!moe_tier_ || loads.empty()) return nullptr;
-    const int E = cfg_.num_experts;
-    const int local = loads[0].key / E;
-    std::vector<int> experts(loads.size());
-    for (size_t i = 0; i < loads.size(); ++i) {
-        if (loads[i].key / E != local) throw std::runtime_error("Fail-closed: loads of one MoE step span two layers");
-        experts[i] = loads[i].key % E;
-    }
-    const int layer = mc.layers[local];
-    moe_src_buf_.resize(loads.size() * mc.tensors.size());
-    if (ring_half < 0) moe_tier_->resolve_decode(layer, experts.data(), (int)experts.size(), moe_src_buf_.data());
-    else moe_tier_->resolve_prefill(layer, experts.data(), (int)experts.size(), ring_half, moe_src_buf_.data(), admit_to_t2);
-    return moe_src_buf_.data();
-}
-
 // Stages one prefill wave. With a tiered host, tier-2 hits copy immediately; tier-3 misses are read in four-expert
 // slices, and slice k+1 reaches NVMe before slice k's BCS copies are submitted.
 void Qwen4Engine::moe_cache_stage_prefill_wave(MoeClass& mc, int layer, const std::vector<MoeLoad>& loads, int wave_idx,
@@ -8404,12 +8385,6 @@ void Qwen4Engine::submit_prepared_forward_cl() {
         recover_step_on_error(last_used_recorded_ || transient_cl_ != nullptr);
         throw;
     }
-}
-
-void Qwen4Engine::submit_forward_batch_async(int M, int bucket, bool compute_lm_head, bool is_verify) {
-    check_not_poisoned();
-    prepare_forward_batch_cl(M, bucket, compute_lm_head, is_verify);
-    submit_prepared_forward_cl();
 }
 
 void Qwen4Engine::finish_forward_batch_sync(int M, bool compute_lm_head, bool is_verify,

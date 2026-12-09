@@ -2152,16 +2152,6 @@ void Qwen3HybridEngine::forward_batch_tp(const int* tok_ids, const int* position
     if (dump_last_logits) read_logits_rows(dump_last_logits, rows - 1, 1);
 }
 
-bool Qwen3HybridEngine::ensure_host_embeddings() {
-    if (shard_.rank != 0 || embed_tokens_ == nullptr) return false;
-    if (!h_embed_tokens_.empty()) return true;
-    drain_deferred();
-    h_embed_tokens_.resize((size_t)cfg_.vocab_size * (size_t)cfg_.hidden_size);
-    l0_.d2h(h_embed_tokens_.data(), embed_tokens_, h_embed_tokens_.size() * sizeof(uint16_t));
-    l0_.sync();
-    return true;
-}
-
 bool Qwen3HybridEngine::ensure_lm_head_i8() {
     if (lm_head_i8_w_ != nullptr) return true;
     if (shard_.rank != 0 || lm_head_ == nullptr) return false;

@@ -359,7 +359,6 @@ public:
     void mtp_forward(const int* tok_ids, const int* positions, int M, bool from_target_h,
                      int* out_next_token, bool compute_lm_head = true, bool compute_topk = false);
 
-    bool ensure_host_embeddings();
     bool ensure_lm_head_i8();
 
     void enable_aux_taps(const std::vector<int>& layer_ids);
