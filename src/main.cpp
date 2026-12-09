@@ -4004,7 +4004,7 @@ static int run_qwen4_session(EngineT& engine,
                              is_last ? &out_tok : nullptr,
                              /*compute_lm_head=*/is_last,
                              need_full_logits ? logits_host.data() : nullptr,
-                             /*is_verify=*/false);
+                             /*is_verify=*/false, /*compute_topk=*/use_gpu_topk);
         if (is_last) {
             if (!dump_logits_path.empty()) {
                 std::ofstream ofs(dump_logits_path, std::ios::binary);
@@ -4117,7 +4117,7 @@ static int run_qwen4_session(EngineT& engine,
                 int next_tok = 0;
                 engine.forward_batch(&cur_tok, &pos, 1, &next_tok, true,
                                      (do_sample && !use_gpu_topk) ? logits_host.data() : nullptr,
-                                     /*is_verify=*/false);
+                                     /*is_verify=*/false, /*compute_topk=*/use_gpu_topk);
                 if (io.thinking_budget && io.thinking_budget->must_force_close()) {
                     next_tok = io.thinking_budget->apply_step(next_tok);
                     if (io.structured) io.structured->accept(next_tok);
@@ -4192,7 +4192,7 @@ static int run_qwen4_session(EngineT& engine,
                 v_pos[1 + d] = pos + 1 + d;
             }
             engine.forward_batch(v_toks.data(), v_pos.data(), M_ver, next_toks.data(),
-                                 /*compute_lm_head=*/true, nullptr, /*is_verify=*/true);
+                                 /*compute_lm_head=*/true, nullptr, /*is_verify=*/true, /*compute_topk=*/use_gpu_topk);
 
             std::optional<xe2::HostScope> accept_phase(std::in_place, xe2::HostPhase::Accept);
             int n_acc = 0;
@@ -4295,7 +4295,7 @@ static int run_qwen4_session(EngineT& engine,
             int next_tok = 0;
             engine.forward_batch(&cur_tok, &pos, 1, &next_tok, true,
                                  (do_sample && !use_gpu_topk) ? logits_host.data() : nullptr,
-                                 /*is_verify=*/false);
+                                 /*is_verify=*/false, /*compute_topk=*/use_gpu_topk);
             if (io.thinking_budget && io.thinking_budget->must_force_close()) {
                 next_tok = io.thinking_budget->apply_step(next_tok);
                 if (io.structured) io.structured->accept(next_tok);
