@@ -1336,7 +1336,9 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
         e.context_limit = context - 1;
         e.message = e.pool_limited
             ? "Prompt length (" + std::to_string(greq.prompt_ids.size()) + " tokens) does not fit the unified KV pool (capacity " +
-                  std::to_string(context) + " tokens, one must stay free to generate); shorten the prompt, start the server with "
+                  std::to_string(context) + " tokens, one must stay free to generate" +
+                  (cfg.kv_pool_explain ? "; " + cfg.kv_pool_explain((int)greq.prompt_ids.size() + 1) : std::string()) +
+                  "); shorten the prompt, start the server with "
                   "--kv-quant int8 or int4, lower --max-concurrent, or raise --kv-pool-mb"
             : "Prompt length (" + std::to_string(greq.prompt_ids.size()) +
                   ") exceeds server max_seq (" + std::to_string(cfg.max_seq) + ")";

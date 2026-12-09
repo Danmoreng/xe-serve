@@ -109,6 +109,8 @@ struct HttpServerConfig {
     // function = no limit beyond max_seq. A prompt that cannot fit is the client's input, so it is refused
     // with HTTP 400 before any response header is sent, and max_tokens is clamped to what remains.
     std::function<int()> kv_pool_capacity_tokens;
+    // Chunk-level reason for that refusal: what `tokens` positions need against the pool (optional).
+    std::function<std::string(int tokens)> kv_pool_explain;
     bool vision = false;
     int vision_vram_mib = 0;
     int loop_depth = 1;
