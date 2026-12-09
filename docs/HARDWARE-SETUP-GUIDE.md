@@ -4,7 +4,7 @@ Quick-start routes, exact launch commands, and honest performance expectations f
 
 > **Measurement & Claim Boundary:**
 > - **`[measured B70]`**: Measured directly on `1× Intel Arc Pro B70` (`bmg_g31`, `30.30 GiB` usable VRAM, `608 GB/s` HBM/GDDR, PCIe 4.0 x8).
-> - **`[measured capped-B70]`**: Measured on B70 using `--vram-cap` to enforce `15.0 / 11.2 / 9.2 GiB` VRAM budgets (validates VRAM residency, MoE slot count `K`, LRU hit rate, PCIe/NVMe transfer overhead, and `ndiff = 0` parity).
+> - **`[measured capped-B70, vX.Y.Z]`**: Measured on B70 using `--vram-cap` to enforce `15.0 / 11.2 / 9.2 GiB` VRAM budgets (validates VRAM residency, MoE slot count `K`, LRU hit rate, PCIe/NVMe transfer overhead, and `ndiff = 0` parity).
 > - **`[measured native B50]`**: Measured by the community on a real `1× Intel Arc Pro B50` (`bmg_g21`, PCI `8086:e212`) — `@VisorDTE` (Issue `#40`, `v0.6.0`) & `@arryndoestech` (PR `#58`, `1207` MTP + Vision). See Section C.
 > - **`[measured native B580]`**: Measured by the community on a real `1× Intel Arc B580` (`bmg_g21`, `12 GB`) — `@vogeligor-oss`, Issues `#43` (`v0.6.0`) and `#49` (`v0.8.0` / `v0.8.1`). See Section B.
 > - **`[measured native B60]`**: Measured by the community on a real `1× Intel Arc Pro B60` (`bmg_g21`, `24 GB`) — `@jds1-ai`, Issues `#3` (`v0.4.2`) and `#59` (`v0.8.1` / `v0.9.0`). See Section D.
@@ -45,8 +45,8 @@ Quick-start routes, exact launch commands, and honest performance expectations f
     ./build/xe-serve --model /path/to/gemma-4-26B-A4B-it-HF-INT4-G16-GPTQ       --moe-cache-slots auto --max-seq 32768 --serve
     ```
 - **What to expect:**
-  - `Qwen4-35B-A3B-XeBit4.3`: **`101.4 tok/s`** `[measured capped-B70 @ 9.2 GiB, K=93, 97.0% hit, ndiff=0]`; **`~60–75 tok/s`** `[derived bmg_g21, 32 GB RAM]` or **`~45–60 tok/s`** `[derived bmg_g21, 16 GB RAM + fast NVMe]`.
-  - `Gemma-4-26B-A4B`: **`80.0 tok/s`** `[measured capped-B70 @ 9.2 GiB, K=62, 96.4% hit, ndiff=0]`; **`~50–60 tok/s`** `[derived bmg_g21]`.
+  - `Qwen4-35B-A3B-XeBit4.3`: **`101.4 tok/s`** `[measured capped-B70, v0.6.0, @ 9.2 GiB, K=93, 97.0% hit, ndiff=0]`; **`~60–75 tok/s`** `[derived bmg_g21 from v0.6.0 capped-B70, 32 GB RAM]` or **`~45–60 tok/s`** `[derived bmg_g21 from v0.6.0 capped-B70, 16 GB RAM + fast NVMe]`.
+  - `Gemma-4-26B-A4B`: **`80.0 tok/s`** `[measured capped-B70, v0.6.0, @ 9.2 GiB, K=62, 96.4% hit, ndiff=0]`; **`~50–60 tok/s`** `[derived bmg_g21 from v0.6.0 capped-B70]`.
 
 ### B. `1× Intel Arc B580` (`12 GB` VRAM, `bmg_g21`) — Native Community Verified (`@vogeligor-oss`)
 - **Best models:** `Qwen4-35B-A3B-XeBit4.3` (add the DFlash-2 drafter when outputs are predictable), `Gemma-4-26B-A4B`, `Looped-Qwen4-35B-A3B`.
@@ -132,19 +132,19 @@ All five variants produced identical tokens at every length (`ndiff = 0`). Decod
 
 These ran on a B70 limited to `11.2 GiB` and are faster than the native card. This guide does not record their prompt text, so do not compare them with the native tables above.
 
-- Plain decode (`32K`): `101.1 tok/s` `[measured capped-B70 @ 11.2 GiB, K=128, 97.3% hit]`.
-- DFlash-2 (`32K`): `174.6 tok/s` (`3.85 tok/step`) `[measured capped-B70 @ 11.2 GiB, K=104]`.
-- `128K` with `--kv-quant int8`: `97.7 tok/s` (`+920` extra MoE slots vs BF16 KV, `ndiff=0`) `[measured capped-B70 @ 11.2 GiB]`.
-- `8K` prefill (prefix cache off, T3 layer-major automatic): `3,538 tok/s` (`1.91×` vs chunk-major, `-65.5%` H2D) `[measured capped-B70]`.
+- Plain decode (`32K`): `101.1 tok/s` `[measured capped-B70, v0.6.0, @ 11.2 GiB, K=128, 97.3% hit]`.
+- DFlash-2 (`32K`): `174.6 tok/s` (`3.85 tok/step`) `[measured capped-B70, v0.6.0, @ 11.2 GiB, K=104]`.
+- `128K` with `--kv-quant int8`: `97.7 tok/s` (`+920` extra MoE slots vs BF16 KV, `ndiff=0`) `[measured capped-B70, v0.6.0, @ 11.2 GiB]`.
+- `8K` prefill (prefix cache off, T3 layer-major automatic): `3,538 tok/s` (`1.91×` vs chunk-major, `-65.5%` H2D) `[measured capped-B70, v0.6.0]`.
 
 ### C. `1× Intel Arc Pro B50` (`16 GB` VRAM, `bmg_g21`) — Native Community Verified (`@VisorDTE`)
-- **Best models:** `Qwen4-35B-A3B-XeBit4.3` (`64K` BF16 KV or `128K+` with `--kv-quant int8`, + DFlash-2), `Gemma-4-26B-A4B` (nearly resident).
+- **Best models:** `Qwen4-35B-A3B-XeBit4.3` (`64K` BF16 KV measured natively; `128K` INT8 KV was configured but not filled in the PR `#58` receipt), `Gemma-4-26B-A4B` (nearly resident).
 - **Copy-paste launch:**
   ```bash
   ./build/xe-serve --model /path/to/Qwen4-35B-A3B-XeBit4.3     --moe-cache-slots auto --max-seq 65536 --no-vision --no-mtp --serve
   ```
 - **What to expect:**
-  - `Qwen4-35B-A3B-XeBit4.3`: **`104.5 tok/s`** (`K=187`, `97.8%` hit, `ndiff=0`) `[measured capped-B70 @ 15.0 GiB]`. Note: Pro B50 has narrower memory bandwidth (`224 GB/s`) than B580 (`456 GB/s`) / B70 (`608 GB/s`), so native decode is bandwidth-proportional (`~40–50 tok/s` plain, `~65–85 tok/s` with DFlash-2 `[derived bmg_g21]`; DFlash-2 not yet tested natively on B50) while holding far larger context and higher VRAM hit rates.
+  - `Qwen4-35B-A3B-XeBit4.3`: **`104.5 tok/s`** (`K=187`, `97.8%` hit, `ndiff=0`) `[measured capped-B70, v0.6.0, @ 15.0 GiB]`. Note: Pro B50 has narrower memory bandwidth (`224 GB/s`) than B580 (`456 GB/s`) / B70 (`608 GB/s`), so native decode is bandwidth-proportional (`~40–50 tok/s` plain, `~65–85 tok/s` with DFlash-2 `[derived bmg_g21 from v0.6.0 capped-B70]`; DFlash-2 not yet tested natively on B50) while holding far larger context and higher VRAM hit rates.
   - **First native B50 receipt `[measured native B50]`** (`@VisorDTE`, Issue #40, `v0.6.0`). Measured launch (`64K` BF16 KV, `LM4` PLE table streamed from NVMe; `--host/--port` bindings omitted):
     ```bash
     ./build/xe-serve --model /path/to/Qwen4-35B-A3B-XeBit4.3     --ngram-table /path/to/Qwen4-35B-A3B-PLE/ngram_lm4_row128.bin     --moe-cache-slots auto --moe-host-gb 12 --max-seq 65536 --no-vision --no-mtp --serve
@@ -154,7 +154,7 @@ These ran on a B70 limited to `11.2 GiB` and are faster than the native card. Th
     - **Residency lines:** `K=190 of 256 slots/layer × 40 layers` (`10.06 GiB` VRAM), **`12.09 GiB` pinned host**, Tier-3 `O_DIRECT`; `device total 14.06 GiB of 15.13 GiB`; PLE `LM4_GLOBAL_ROW128, 9.54 GiB, residency=nvme, o_direct=yes`. Load `24.96 s`, health in ~`35 s` (warm page cache).
     - **`--moe-host-gb` is the decisive knob on this card.** `12 GiB` vs `8 GiB`: decode `41.5–42.2` vs `34.2 tok/s`, cold prefill `702–847` vs `128–256 tok/s`, and a prefill-heavy 7-case run took `164.5–195.7 s` vs `361.0 s` (about **`2.2×`**). `8 GiB` pushes experts onto the NVMe tier.
     - **Go further — pin the full mirror:** the routed-expert set of `XeBit4.3` is `~13.6 GiB` (`13.55 GiB` full pinned mirror reported on B65, Issue #36). `--moe-host-gb 12` caps Tier 2 below that, so the coldest experts still come from NVMe. Raise it to `--moe-host-gb 14` (or leave `auto`, which pins the full set whenever `MemAvailable` covers it plus `4 GiB`) to hold every routed expert in pinned host RAM and remove Tier-3 expert reads entirely (startup prints `[moe-cache] tiers: full pinned mirror (...), no tier-3 reads`; the PLE table keeps streaming from NVMe under `residency=nvme`). It fails closed with an actionable message when host RAM cannot hold the mirror.
-  - **Native B50 `1207` MTP + Vision receipt `[measured native B50]`** (`@arryndoestech`, PR `#58`, `Qwen4-35B-A3B-XeBit4.3`, `--moe-cache-slots auto --moe-host-gb auto --kv-quant int8 --max-seq 131072 --vision ... --mtp-k 2`): **`77.9 tok/s`** with `1207` MTP `K=2` + Vision vs **`51.4 tok/s`** plain (`+51.6%`, `ndiff = 0`, verified across `3k–88k` char prompts followed by image requests).
+  - **Native B50 `1207` MTP + Vision receipt `[measured native B50]`** (`@arryndoestech`, post-`v0.9.0` PR `#58` branch, `Qwen4-35B-A3B-XeBit4.3`, `--moe-cache-slots auto --moe-host-gb auto --kv-quant int8 --max-seq 131072 --vision ... --mtp-k 2`): **`77.9 tok/s`** with `1207` MTP `K=2` + Vision vs **`51.4 tok/s`** plain (`+51.6%`, `ndiff = 0`, verified across `3k–88k` char prompts followed by image requests). The `131072` token context was configured but not filled end-to-end in this receipt, and the measurement is not a tagged-release run.
 
 ### D. `1× Intel Arc Pro B60` (`24 GB` VRAM, `bmg_g21`) — Native Community Verified (`@jds1-ai`)
 - **Best models:** `Qwen4-35B-A3B-XeBit4.3` or `XeBit4.9` and `Gemma-4-26B-A4B` fit **100% VRAM-resident** (no `--moe-cache-slots` needed!).
@@ -202,38 +202,38 @@ These ran on a B70 limited to `11.2 GiB` and are faster than the native card. Th
   ```bash
   ./build/xe-serve --model /path/to/Qwen4-35B-A3B-XeBit4.3     --moe-cache-slots auto --moe-host-gb 4 --max-seq 32768 --no-vision --no-mtp --serve
   ```
-- **What to expect (`[measured capped-B70 @ 9.2 GiB + 4 GiB RAM + NVMe]`):** **`66.6 tok/s`** (`code64`) to **`93.1 tok/s`** (`p2k`, `98.7%` hit), **`1,055 tok/s`** 8K prefill (`2.02×` vs chunk-major). Ensure the model directory lives on a fast local NVMe (not a slow HDD/network mount).
+- **What to expect (`[measured capped-B70, v0.6.0, @ 9.2 GiB + 4 GiB RAM + NVMe]`):** **`66.6 tok/s`** (`code64`) to **`93.1 tok/s`** (`p2k`, `98.7%` hit), **`1,055 tok/s`** 8K prefill (`2.02×` vs chunk-major). Ensure the model directory lives on a fast local NVMe (not a slow HDD/network mount).
 
 ---
 
 ### G. Running `Qwen3.8-Flash-Next (180B, XeBit3)` Across Every Card Tier
 
-Checkpoint: [`SergiioB/Qwen3.8-Flash-Next-XeBit3`](https://huggingface.co/SergiioB/Qwen3.8-Flash-Next-XeBit3) (`77.03 GiB` total: `53.2 GiB` GPU decoder + `23.8 GiB` NVMe PLE). **Native Vision (`out_hidden_size=2560`, `856.3 MiB` on stage 0) works out of the box in `v0.7.1`** (`64.3 tok/s` decode, `1,384–1,848 tok/s` prefill on `2× B70`). Add `--no-vision` only if you want to reclaim `~0.85 GiB` VRAM for full `256K` BF16 KV or tight low-VRAM caps.
+Checkpoint: [`SergiioB/Qwen3.8-Flash-Next-XeBit3`](https://huggingface.co/SergiioB/Qwen3.8-Flash-Next-XeBit3) (`77.03 GiB` total: `53.2 GiB` GPU decoder + `23.8 GiB` NVMe PLE). **Native Vision (`out_hidden_size=2560`, `856.3 MiB` on stage 0) works out of the box in `v0.7.1`** (`64.3 tok/s` decode, `1,384–1,848 tok/s` prefill, measured `2× B70` `bmg_g31`). Add `--no-vision` only if you want to reclaim `~0.85 GiB` VRAM for full `256K` BF16 KV or tight low-VRAM caps.
 
 - **`2× Intel Arc Pro B70` (`64 GB` VRAM, 100% resident up to full `256K`):**
   ```bash
   ./build/xe-serve --model /path/to/Qwen3.8-Flash-Next-XeBit3 \
     --pp auto --devices all --max-seq 262144 --no-vision --serve
   ```
-  `[measured B70]`: **`70.89 tok/s`** (`0K`) -> **`61.96`** (`2K`) -> **`60.80`** (`8K`) -> **`60.11`** (`32K`) -> **`57.42`** (`64K`) -> **`53.87`** (`128K`) -> **`44.00 tok/s`** (`256K MAX` BF16 KV, `28.45 / 28.98 GiB`); prefill **`1,476–2,286 tok/s`** (`1,831.6 tok/s` at `256K`). With `--kv-quant int8` at `256K`: `42.97 tok/s`, `26.97 / 27.51 GiB`, **`ndiff = 0 / 64`** vs BF16.
+  `[measured B70, v0.7.0]`: **`70.89 tok/s`** (`0K`) -> **`61.96`** (`2K`) -> **`60.80`** (`8K`) -> **`60.11`** (`32K`) -> **`57.42`** (`64K`) -> **`53.87`** (`128K`) -> **`44.00 tok/s`** (`256K MAX` BF16 KV, `28.45 / 28.98 GiB`); prefill **`1,476–2,286 tok/s`** (`1,831.6 tok/s` at `256K`). With `--kv-quant int8` at `256K`: `42.97 tok/s`, `26.97 / 27.51 GiB`, **`ndiff = 0 / 64`** vs BF16.
 - **`1× Intel Arc Pro B70` (`32 GB` VRAM, 3-tier `VRAM -> RAM -> NVMe`):**
   ```bash
   ./build/xe-serve --model /path/to/Qwen3.8-Flash-Next-XeBit3 \
     --moe-cache-slots auto --moe-host-gb 28 --max-seq 32768 --no-vision --serve
   ```
-  `[measured B70]`: **`30.15 tok/s`** (`2K`, `98.1%` hit), **`15.85 tok/s`** (`8K`, `89.3%` hit), **`14.40 tok/s`** (`0K`, `93.3%` hit), all **`ndiff = 0`** vs `2× B70`. Also fits full `max_seq = 262144` (`14.57 tok/s` at `8K` BF16 KV `ndiff = 0`, or `8.79 tok/s` at `32K` INT8 KV).
+  `[measured B70, v0.7.0]`: **`30.15 tok/s`** (`2K`, `98.1%` hit), **`15.85 tok/s`** (`8K`, `89.3%` hit), **`14.40 tok/s`** (`0K`, `93.3%` hit), all **`ndiff = 0`** vs `2× B70`. Also fits full `max_seq = 262144` (`14.57 tok/s` at `8K` BF16 KV `ndiff = 0`, or `8.79 tok/s` at `32K` INT8 KV).
 - **`1× Arc B570 (10 GB) / B580 (12 GB) / Pro B50 (16 GB)` + `16 GB RAM` PC:**
   ```bash
   ./build/xe-serve --model /path/to/Qwen3.8-Flash-Next-XeBit3 \
     --moe-cache-slots auto --moe-host-gb 4 --max-seq 4096 --no-vision --serve
   ```
-  `[fit-verified]` via B70 `--vram-cap` (`9.2 / 11.2 / 15.0 GiB` + `4 GiB` RAM): `63.0–86.0%` GPU cache hit, **`ndiff = 0 / 64`** vs `2× B70` resident. Native `bmg_g21` tok/s: **Needs native test** (please submit via the form below!).
+  `[fit-verified, v0.7.0]` via B70 `--vram-cap` (`9.2 / 11.2 / 15.0 GiB` + `4 GiB` RAM): `63.0–86.0%` GPU cache hit, **`ndiff = 0 / 64`** vs `2× B70` resident. Native `bmg_g21` tok/s: **Needs native test** (please submit via the form below!).
 
 ---
 
 ### H. `Gemma-4 12B Dense (XeBit4)` + DFlash
 
-Uses **`8.82 GiB`** of VRAM (`7.96 GiB` model + `0.86 GiB` drafter) at `32K` context, measured on a B70. That is under the capacity of every card from the `10 GB` B570 up to the `32 GB` B65/B70.
+Uses **`8.82 GiB`** of VRAM (`7.96 GiB` model + `0.86 GiB` drafter) at `32K` context, measured on a B70 (`bmg_g31`) in `v0.8.0`. That is under the capacity of every card from the `10 GB` B570 up to the `32 GB` B65/B70.
 
 Make the checkpoint with `tools/quantize_gemma4_12b_xebit4.py` (steps in [`AGENT-UPGRADE-v0.8.0.md`](AGENT-UPGRADE-v0.8.0.md), Section 3), then:
 
@@ -243,9 +243,9 @@ Make the checkpoint with `tools/quantize_gemma4_12b_xebit4.py` (steps in [`AGENT
   --max-seq 32768 --kv-dtype bf16-shared --serve
 ```
 
-- **`[measured B70]`** (OpenCL 512-token prompt): `53.9 tok/s` serial, `77.3 tok/s` DFlash `K=4`; greedy `ndiff = 0` (`3/3` short/medium prompts × `256` tokens at `K=7/4/1`, plus live sliding-window wrap past `2,048` tokens at `2,119`, `2,738`, and `4,784` prompt tokens).
-- **Opt-in `XE_G4DF_BATCH_VERIFY=1`:** `104.4 tok/s` sampled (`T=0.7`), `125.5 tok/s` greedy. Bit-exact parity is not verified on this path.
-- **Needs native test:** B570, B580, Pro B50, Pro B60 and B65. No speed or fit has been measured on them. The B570 has the least headroom, so keep the display off that card (Section 1, item 4).
+- **`[measured B70, v0.8.0]`** (OpenCL 512-token prompt): `53.9 tok/s` serial, `77.3 tok/s` DFlash `K=4`; greedy `ndiff = 0` (`3/3` short/medium prompts × `256` tokens at `K=7/4/1`, plus live sliding-window wrap past `2,048` tokens at `2,119`, `2,738`, and `4,784` prompt tokens).
+- **Opt-in `XE_G4DF_BATCH_VERIFY=1` (`v0.8.0`, measured B70):** `104.4 tok/s` sampled (`T=0.7`), `125.5 tok/s` greedy. Bit-exact parity is not verified on this path.
+- **Native coverage:** B580 has the Issue `#49` receipt in Section B. B570, Pro B50, Pro B60, and B65 still need native speed/fit tests. The B570 has the least headroom, so keep the display off that card (Section 1, item 4).
 
 ---
 
@@ -259,7 +259,7 @@ Make the checkpoint with `tools/quantize_gemma4_12b_xebit4.py` (steps in [`AGENT
 | Drop-in `1207` MTP head upgrade (`v0.8.1+`) | `--mtp-weights <file.safetensors> --mtp-k 3` | Standalone `440.9 MiB` upgrade for existing Qwen4 XeBit checkpoints (`SergiioB/Qwen4-35B-A3B-PLE`); fresh HF downloads already bundle it |
 | Dual concurrent `100K+` chats w/ DFlash-2 (`v0.10.0`) | `--dflash <dir> --dflash-k 7 --max-concurrent 2 --kv-quant int8` | XMX block attention + async `--serve` replay pipeline (`438.4 tok/s` short / `205.7 tok/s` `6.4K` agg on `1× B70`); auto-skips unused MTP weights (`-0.46 GiB` VRAM) |
 | Zero-config multi-GPU topology | `--pp auto --devices all` | Picks minimum resident cards or auto-enables 3-tier offload |
-| Explicit pipeline parallelism | `--pp <N> [--pp-split i,j,...]` | P2P hop (`~9.5 us` `M=1`) with pinned-host fallback |
+| Explicit pipeline parallelism | `--pp <N> [--pp-split i,j,...]` | P2P hop (`~9.5 us` `M=1`, `v0.7.0`, measured B70) with pinned-host fallback |
 | Keep short requests snappy during long prefill | `--decode-steps-per-prefill <N>` | Interleaves decode steps during prefill in `--serve` (PR #32) |
 | Low-VRAM auto MoE cache (`10–16 GB` cards) | `--moe-cache-slots auto` | Global cross-layer LRU default + auto `--kv-quant int8`; bit-exact (`ndiff=0`) |
 | Cap host RAM usage (16 GB PCs) | `--moe-host-gb <GiB\|auto>` | Enables Tier-3 NVMe offload (`O_DIRECT` when 4 KiB-aligned) |
