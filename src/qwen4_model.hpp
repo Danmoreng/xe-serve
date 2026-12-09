@@ -1302,7 +1302,7 @@ private:
     void invalidate_prefill_prefetch() noexcept { prefetch_ready_bank_ = -1; next_prefill_hint_ = {}; active_stage_bank_ = 0; }
     void gather_host_inputs(const int* tok_ids, int pos0, int M, bool commit_hist);
     void stage_commit_positions(const int* tok_ids, int pos0, int n_commit);
-    void launch_bf16_linear(void* x, void* w, void* out, int M, int N, int K);
+    void launch_bf16_linear(void* x, void* w, void* out, int M, int N, int K, bool exact_m1 = false);
     void launch_ple_linear(void* x, void* w, void* out, int M, int N, int K, bool exact_m1 = false);
     // M >= 2 and C % 4 == 0 uses the token-parallel 4-wide grid. M == 1 stays one channel per thread.
     void launch_ple_conv(void* gv, void* gvn, void* w, void* ring, void* hc, void* pos,

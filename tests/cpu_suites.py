@@ -136,6 +136,7 @@ SUITES = [
 # Suites that are in tests/ but are not run here, each with the reason. A reason that starts with KNOWN FAILING
 # means the suite is broken today and the gap is open; the runner prints those lines on every run.
 EXCLUDED = {
+    "test_qwen4_plain_batch_parity": "needs a Qwen4 model directory and a GPU",
     "test_qwen4_lora_lmhead_gpu": "needs a GPU (lm_head LoRA kernels vs FP64 reference)",
     "test_qwen4_vision_residency_gpu": "needs a GPU (vision weight residency A/B)",
     "test_qwen38_kernels_gpu": "needs a GPU (Level Zero device, compares kernels with CPU references)",
