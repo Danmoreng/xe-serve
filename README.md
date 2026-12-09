@@ -118,7 +118,7 @@ xe-serve serve \
   --ngram-table ~/models/Qwen4-35B-A3B-PLE/ngram_int8_row128.bin \
   --dflash --dflash-k 7 --max-seq 393216 --port 8000
 
-# 2x Arc Pro B70 (64 GB) — full 1M native context
+# 2x Arc Pro B70 (64 GB) — 1M-capable fit configuration (v0.5.0 fit calculation, not a speed receipt)
 xe-serve serve \
   --model ~/models/Qwen4-35B-A3B-XeBit4.9 \
   --ngram-table ~/models/Qwen4-35B-A3B-PLE/ngram_int8_row128.bin \
