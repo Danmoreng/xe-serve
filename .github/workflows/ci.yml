@@ -56,6 +56,8 @@ jobs:
           /tmp/t_mf
           g++ -std=c++20 -O2 -Wall -Wextra -Werror -Isrc tests/test_qwen4_qsa_score_stride_cpu.cpp -o /tmp/t_qs
           /tmp/t_qs
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Isrc tests/test_qwen4_qsa_top512_cpu.cpp -o /tmp/t_qt
+          /tmp/t_qt
           g++ -std=c++20 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Isrc \
             tests/test_logit_bias_cpu.cpp src/tokenizer.cpp src/qwen4_vision.cpp src/structured_output.cpp \
             -Wl,--gc-sections -lpthread -o /tmp/t_lb

@@ -23,6 +23,7 @@
 #include "safetensors.hpp"
 #include "qwen4_qsa_score_stride.hpp"
 #include "qwen4_verify_rows.hpp"
+#include "qwen4_qsa_topk.hpp"
 #include <array>
 #include <cstdint>
 #include <functional>
@@ -659,6 +660,8 @@ public:
     ze_kernel_handle_t k_idx_pool_mrope_ = nullptr;
     ze_kernel_handle_t k_idx_score_ = nullptr;
     ze_kernel_handle_t k_idx_topk512_ = nullptr;
+    ze_kernel_handle_t k_idx_topk_hist_ = nullptr;
+    ze_kernel_handle_t k_idx_topk_collect_ = nullptr;
     ze_kernel_handle_t k_qsa_sparse_s1_ = nullptr;
     ze_kernel_handle_t k_qsa_sparse_s1_i8_ = nullptr;
     ze_kernel_handle_t k_qsa_tile8_union_  = nullptr;
@@ -946,6 +949,9 @@ public:
     void* d_idx_q_ = nullptr;       // [M, 512] BF16
     void* d_idx_scores_ = nullptr;  // [rows, max_seq_/4] FP32, qwen4_idx_scores_floats(max_batch_, max_groups) floats
     void* d_idx_sel_ = nullptr;     // [max_batch_, 512] I32
+    void* d_idx_topk_hist_ = nullptr; // [min(M, kQsaTopkHistRows), 2048] U32, zero between top-512 launches
+    void* d_idx_topk_cand_ = nullptr; // [kQsaTopkCandRegions, 2048] I32 per-slice candidates
+    void* d_idx_topk_cnt_  = nullptr; // [kQsaTopkCandRegions] U32 per-slice candidate counts
     void* d_qsa_union_g_    = nullptr;
     void* d_qsa_union_mask_ = nullptr;
     void* d_qsa_union_cnt_  = nullptr;
@@ -1463,6 +1469,8 @@ private:
     void launch_lora_apply(const Q4LoraDevProj& proj, const void* x, void* dst, int M,
                            int dst_stride, int col_offset, float scale);
     void launch_lora_qkv(const Q4LayerWeights& lw, const void* x, int M);
+    // QSA top-512 over `rows` score rows of `score_stride` floats (the stride the score kernel used).
+    void launch_qsa_topk512(void* scores, void* positions, void* sel, int rows, int score_stride);
     void launch_lora_gdn_in(const Q4LayerWeights& lw, const void* x, int M);
     void launch_lora_attn_out(const Q4LayerWeights& lw, void* out, int M);
     void launch_lora_gdn_out(const Q4LayerWeights& lw, void* out, int M);
