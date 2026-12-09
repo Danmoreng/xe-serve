@@ -25,6 +25,8 @@ jobs:
           python3 tests/audit_static.py
           python3 tests/test_kernel_manifest.py
           python3 tests/test_async_prefix_snapshot_protocol.py
+          python3 tests/test_kernel_spill_gate.py
+          python3 tests/test_install_pack_pin.py
 
       - name: Build & run all C++20 CPU unit suites (-Werror)
         # The list of suites lives in tests/cpu_suites.py; audit_static.py gate 8 fails when a test file is in neither
