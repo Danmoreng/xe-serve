@@ -1,8 +1,12 @@
 #pragma once
 // Native Qwen4 Vision Encoder (qwen4_moe_vision: 27L ViT + 2x2 Spatial Merger)
 // and Interleaved 3D M-RoPE Position Planner for xe-serve.
+//
+// Qwen4VisionConfig and the weight-residency planner (--vision-residency) live in qwen4_vision_residency.hpp,
+// which needs no Level Zero headers.
 
 #include "l0_runtime.hpp"
+#include "qwen4_vision_residency.hpp"
 #include "safetensors.hpp"
 
 #include <algorithm>
@@ -13,35 +17,6 @@
 #include <vector>
 
 namespace xe2 {
-
-struct Qwen4VisionConfig {
-    int depth = 27;
-    int hidden_size = 1152;
-    int intermediate_size = 4304;
-    int num_heads = 16;
-    int head_dim = 72;
-    int in_channels = 3;
-    int patch_size = 16;
-    int spatial_merge_size = 2;
-    int temporal_patch_size = 2;
-    int out_hidden_size = 2048;
-    int num_position_embeddings = 2304; // 48 x 48
-    int pos_grid_side = 48;
-    float layernorm_eps = 1e-6f;
-    double rope_theta = 10000.0;
-
-    // Preprocessor defaults matching Qwen2VLImageProcessorFast / preprocessor_config.json
-    // Default max_pixels safely caps single-image VRAM at ~2048x2048 (4096 merged tokens);
-    // override up to 16777216 via XE_VISION_MAX_PIXELS.
-    int min_pixels = 65536;          // 256 * 256
-    int max_pixels = 2048 * 2048;    // 4194304
-
-    // Qwen4 multimodal special token IDs
-    int32_t vision_start_token_id = 248053;
-    int32_t vision_end_token_id   = 248054;
-    int32_t image_token_id        = 248056;
-    int32_t video_token_id        = 248057;
-};
 
 struct Qwen4MRoPEPlan {
     std::vector<int32_t> pos_t;

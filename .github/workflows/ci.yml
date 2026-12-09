@@ -50,6 +50,8 @@ jobs:
           /tmp/t_hp
           g++ -std=c++20 -O2 -Wall -Wextra -Werror -Isrc tests/test_vram_reserve_cpu.cpp -o /tmp/t_vr
           /tmp/t_vr
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Isrc tests/test_qwen4_vision_residency_cpu.cpp -o /tmp/t_vres
+          /tmp/t_vres
           g++ -std=c++20 -O2 -Wall -Wextra -Werror -Isrc tests/test_manifold_kv_cpu.cpp -o /tmp/t_mf
           /tmp/t_mf
           g++ -std=c++20 -O2 -Wall -Wextra -Werror -Isrc tests/test_qwen4_qsa_score_stride_cpu.cpp -o /tmp/t_qs
@@ -74,4 +76,4 @@ jobs:
           /tmp/t_cli
           rm -f /tmp/t_kv /tmp/t_ho /tmp/t_cli
           rm -f /tmp/t_so /tmp/t_ss
-          rm -f /tmp/t_i8 /tmp/t_rs /tmp/t_tb /tmp/t_tcr /tmp/t_ng /tmp/t_sps /tmp/t_ple /tmp/t_hp /tmp/t_vr /tmp/t_mf /tmp/t_qs /tmp/t_lb
+          rm -f /tmp/t_i8 /tmp/t_rs /tmp/t_tb /tmp/t_tcr /tmp/t_ng /tmp/t_sps /tmp/t_ple /tmp/t_hp /tmp/t_vr /tmp/t_mf /tmp/t_qs /tmp/t_lb /tmp/t_vres
