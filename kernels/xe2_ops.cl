@@ -783,14 +783,203 @@ kernel void attn_gqa_bf16_stage2(
 
     long ml_base = ((long)m * Hq + hq) * num_splits * 2;
     float global_m = -1e30f;
-    for (int s = 0; s < num_splits; ++s) {
-        float l = mid_ml[ml_base + s * 2 + 1];
-        if (l > 0.0f) global_m = fmax(global_m, mid_ml[ml_base + s * 2]);
+    int s0 = 0;
+    for (; s0 + 16 <= num_splits; s0 += 16) {
+        long mb = ml_base + (long)s0 * 2;
+        float m0 = mid_ml[mb + 0]; float l0 = mid_ml[mb + 1];
+        float m1 = mid_ml[mb + 2]; float l1 = mid_ml[mb + 3];
+        float m2 = mid_ml[mb + 4]; float l2 = mid_ml[mb + 5];
+        float m3 = mid_ml[mb + 6]; float l3 = mid_ml[mb + 7];
+        float m4 = mid_ml[mb + 8]; float l4 = mid_ml[mb + 9];
+        float m5 = mid_ml[mb + 10]; float l5 = mid_ml[mb + 11];
+        float m6 = mid_ml[mb + 12]; float l6 = mid_ml[mb + 13];
+        float m7 = mid_ml[mb + 14]; float l7 = mid_ml[mb + 15];
+        float m8 = mid_ml[mb + 16]; float l8 = mid_ml[mb + 17];
+        float m9 = mid_ml[mb + 18]; float l9 = mid_ml[mb + 19];
+        float m10 = mid_ml[mb + 20]; float l10 = mid_ml[mb + 21];
+        float m11 = mid_ml[mb + 22]; float l11 = mid_ml[mb + 23];
+        float m12 = mid_ml[mb + 24]; float l12 = mid_ml[mb + 25];
+        float m13 = mid_ml[mb + 26]; float l13 = mid_ml[mb + 27];
+        float m14 = mid_ml[mb + 28]; float l14 = mid_ml[mb + 29];
+        float m15 = mid_ml[mb + 30]; float l15 = mid_ml[mb + 31];
+        if (l0 > 0.0f) global_m = fmax(global_m, m0);
+        if (l1 > 0.0f) global_m = fmax(global_m, m1);
+        if (l2 > 0.0f) global_m = fmax(global_m, m2);
+        if (l3 > 0.0f) global_m = fmax(global_m, m3);
+        if (l4 > 0.0f) global_m = fmax(global_m, m4);
+        if (l5 > 0.0f) global_m = fmax(global_m, m5);
+        if (l6 > 0.0f) global_m = fmax(global_m, m6);
+        if (l7 > 0.0f) global_m = fmax(global_m, m7);
+        if (l8 > 0.0f) global_m = fmax(global_m, m8);
+        if (l9 > 0.0f) global_m = fmax(global_m, m9);
+        if (l10 > 0.0f) global_m = fmax(global_m, m10);
+        if (l11 > 0.0f) global_m = fmax(global_m, m11);
+        if (l12 > 0.0f) global_m = fmax(global_m, m12);
+        if (l13 > 0.0f) global_m = fmax(global_m, m13);
+        if (l14 > 0.0f) global_m = fmax(global_m, m14);
+        if (l15 > 0.0f) global_m = fmax(global_m, m15);
+    }
+    for (; s0 < num_splits; ++s0) {
+        float l = mid_ml[ml_base + s0 * 2 + 1];
+        if (l > 0.0f) global_m = fmax(global_m, mid_ml[ml_base + s0 * 2]);
     }
     float total_l = 0.0f;
     float acc0 = 0.0f, acc1 = 0.0f;
     long o_base = ((long)m * Hq + hq) * num_splits * D;
-    for (int s = 0; s < num_splits; ++s) {
+
+    int s = 0;
+    for (; s + 16 <= num_splits; s += 16) {
+        long mb = ml_base + (long)s * 2;
+        long ob = o_base + (long)s * D;
+        float m0 = mid_ml[mb + 0]; float l0 = mid_ml[mb + 1];
+        float m1 = mid_ml[mb + 2]; float l1 = mid_ml[mb + 3];
+        float m2 = mid_ml[mb + 4]; float l2 = mid_ml[mb + 5];
+        float m3 = mid_ml[mb + 6]; float l3 = mid_ml[mb + 7];
+        float m4 = mid_ml[mb + 8]; float l4 = mid_ml[mb + 9];
+        float m5 = mid_ml[mb + 10]; float l5 = mid_ml[mb + 11];
+        float m6 = mid_ml[mb + 12]; float l6 = mid_ml[mb + 13];
+        float m7 = mid_ml[mb + 14]; float l7 = mid_ml[mb + 15];
+        float m8 = mid_ml[mb + 16]; float l8 = mid_ml[mb + 17];
+        float m9 = mid_ml[mb + 18]; float l9 = mid_ml[mb + 19];
+        float m10 = mid_ml[mb + 20]; float l10 = mid_ml[mb + 21];
+        float m11 = mid_ml[mb + 22]; float l11 = mid_ml[mb + 23];
+        float m12 = mid_ml[mb + 24]; float l12 = mid_ml[mb + 25];
+        float m13 = mid_ml[mb + 26]; float l13 = mid_ml[mb + 27];
+        float m14 = mid_ml[mb + 28]; float l14 = mid_ml[mb + 29];
+        float m15 = mid_ml[mb + 30]; float l15 = mid_ml[mb + 31];
+        float o0 = mid_o[ob + 0 * D + lid];
+        float o1 = mid_o[ob + 1 * D + lid];
+        float o2 = mid_o[ob + 2 * D + lid];
+        float o3 = mid_o[ob + 3 * D + lid];
+        float o4 = mid_o[ob + 4 * D + lid];
+        float o5 = mid_o[ob + 5 * D + lid];
+        float o6 = mid_o[ob + 6 * D + lid];
+        float o7 = mid_o[ob + 7 * D + lid];
+        float o8 = mid_o[ob + 8 * D + lid];
+        float o9 = mid_o[ob + 9 * D + lid];
+        float o10 = mid_o[ob + 10 * D + lid];
+        float o11 = mid_o[ob + 11 * D + lid];
+        float o12 = mid_o[ob + 12 * D + lid];
+        float o13 = mid_o[ob + 13 * D + lid];
+        float o14 = mid_o[ob + 14 * D + lid];
+        float o15 = mid_o[ob + 15 * D + lid];
+        float q[16];
+        if (d_iters > 1) {
+            q[0] = mid_o[ob + 0 * D + lid + 256];
+            q[1] = mid_o[ob + 1 * D + lid + 256];
+            q[2] = mid_o[ob + 2 * D + lid + 256];
+            q[3] = mid_o[ob + 3 * D + lid + 256];
+            q[4] = mid_o[ob + 4 * D + lid + 256];
+            q[5] = mid_o[ob + 5 * D + lid + 256];
+            q[6] = mid_o[ob + 6 * D + lid + 256];
+            q[7] = mid_o[ob + 7 * D + lid + 256];
+            q[8] = mid_o[ob + 8 * D + lid + 256];
+            q[9] = mid_o[ob + 9 * D + lid + 256];
+            q[10] = mid_o[ob + 10 * D + lid + 256];
+            q[11] = mid_o[ob + 11 * D + lid + 256];
+            q[12] = mid_o[ob + 12 * D + lid + 256];
+            q[13] = mid_o[ob + 13 * D + lid + 256];
+            q[14] = mid_o[ob + 14 * D + lid + 256];
+            q[15] = mid_o[ob + 15 * D + lid + 256];
+        }
+        if (l0 > 0.0f) {
+            float w = exp(m0 - global_m);
+            total_l = fma(l0, w, total_l);
+            acc0 = fma(o0, w, acc0);
+            if (d_iters > 1) acc1 = fma(q[0], w, acc1);
+        }
+        if (l1 > 0.0f) {
+            float w = exp(m1 - global_m);
+            total_l = fma(l1, w, total_l);
+            acc0 = fma(o1, w, acc0);
+            if (d_iters > 1) acc1 = fma(q[1], w, acc1);
+        }
+        if (l2 > 0.0f) {
+            float w = exp(m2 - global_m);
+            total_l = fma(l2, w, total_l);
+            acc0 = fma(o2, w, acc0);
+            if (d_iters > 1) acc1 = fma(q[2], w, acc1);
+        }
+        if (l3 > 0.0f) {
+            float w = exp(m3 - global_m);
+            total_l = fma(l3, w, total_l);
+            acc0 = fma(o3, w, acc0);
+            if (d_iters > 1) acc1 = fma(q[3], w, acc1);
+        }
+        if (l4 > 0.0f) {
+            float w = exp(m4 - global_m);
+            total_l = fma(l4, w, total_l);
+            acc0 = fma(o4, w, acc0);
+            if (d_iters > 1) acc1 = fma(q[4], w, acc1);
+        }
+        if (l5 > 0.0f) {
+            float w = exp(m5 - global_m);
+            total_l = fma(l5, w, total_l);
+            acc0 = fma(o5, w, acc0);
+            if (d_iters > 1) acc1 = fma(q[5], w, acc1);
+        }
+        if (l6 > 0.0f) {
+            float w = exp(m6 - global_m);
+            total_l = fma(l6, w, total_l);
+            acc0 = fma(o6, w, acc0);
+            if (d_iters > 1) acc1 = fma(q[6], w, acc1);
+        }
+        if (l7 > 0.0f) {
+            float w = exp(m7 - global_m);
+            total_l = fma(l7, w, total_l);
+            acc0 = fma(o7, w, acc0);
+            if (d_iters > 1) acc1 = fma(q[7], w, acc1);
+        }
+        if (l8 > 0.0f) {
+            float w = exp(m8 - global_m);
+            total_l = fma(l8, w, total_l);
+            acc0 = fma(o8, w, acc0);
+            if (d_iters > 1) acc1 = fma(q[8], w, acc1);
+        }
+        if (l9 > 0.0f) {
+            float w = exp(m9 - global_m);
+            total_l = fma(l9, w, total_l);
+            acc0 = fma(o9, w, acc0);
+            if (d_iters > 1) acc1 = fma(q[9], w, acc1);
+        }
+        if (l10 > 0.0f) {
+            float w = exp(m10 - global_m);
+            total_l = fma(l10, w, total_l);
+            acc0 = fma(o10, w, acc0);
+            if (d_iters > 1) acc1 = fma(q[10], w, acc1);
+        }
+        if (l11 > 0.0f) {
+            float w = exp(m11 - global_m);
+            total_l = fma(l11, w, total_l);
+            acc0 = fma(o11, w, acc0);
+            if (d_iters > 1) acc1 = fma(q[11], w, acc1);
+        }
+        if (l12 > 0.0f) {
+            float w = exp(m12 - global_m);
+            total_l = fma(l12, w, total_l);
+            acc0 = fma(o12, w, acc0);
+            if (d_iters > 1) acc1 = fma(q[12], w, acc1);
+        }
+        if (l13 > 0.0f) {
+            float w = exp(m13 - global_m);
+            total_l = fma(l13, w, total_l);
+            acc0 = fma(o13, w, acc0);
+            if (d_iters > 1) acc1 = fma(q[13], w, acc1);
+        }
+        if (l14 > 0.0f) {
+            float w = exp(m14 - global_m);
+            total_l = fma(l14, w, total_l);
+            acc0 = fma(o14, w, acc0);
+            if (d_iters > 1) acc1 = fma(q[14], w, acc1);
+        }
+        if (l15 > 0.0f) {
+            float w = exp(m15 - global_m);
+            total_l = fma(l15, w, total_l);
+            acc0 = fma(o15, w, acc0);
+            if (d_iters > 1) acc1 = fma(q[15], w, acc1);
+        }
+    }
+    for (; s < num_splits; ++s) {
         float l = mid_ml[ml_base + s * 2 + 1];
         if (l > 0.0f) {
             float w = exp(mid_ml[ml_base + s * 2] - global_m);
