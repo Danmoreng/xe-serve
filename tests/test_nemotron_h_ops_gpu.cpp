@@ -2,8 +2,10 @@
 // at the published geometry (64 heads x 64, 8 groups, state 128, conv 4, gated-norm group 512, 128 experts top-6):
 //   nh_mamba_conv_silu_step_bf16, nh_mamba_ssm_step_bf16 (8 consecutive tokens, state carried), nh_gated_rmsnorm_bf16,
 //   nh_relu2_bf16, nh_router_sigmoid_topk.
+//   attn_gqa_bf16_d128 (+ stage2) at Hq 32 / Hkv 2 / D 128 with 1 and 8 splits.
 // Every kernel is checked on its own GPU input. A BF16 output must be the rounding of a value within 1e-5 of the
-// reference's absolute-term sum (FP32 accumulation and GPU exp/log ulps); router ids must match exactly.
+// reference's absolute-term sum (FP32 accumulation and GPU exp/log ulps; 1e-4 for attention, whose kernel uses
+// native_exp2); router ids must match exactly.
 //
 //   cmake --build build --target test_nemotron_h_ops_gpu
 //   flock /tmp/xe-gpu1.lock build/test_nemotron_h_ops_gpu <kernel_dir> [device_idx=1]
@@ -234,6 +236,65 @@ int main(int argc, char** argv) {
                   ids[TOPK + 5] == 100,
               "router tie row: got %d %d %d %d %d %d, want 1 3 7 9 50 100", ids[TOPK], ids[TOPK + 1], ids[TOPK + 2],
               ids[TOPK + 3], ids[TOPK + 4], ids[TOPK + 5]);
+    }
+
+    // ---- Decode attention at the NemotronH shape (Hq 32, Hkv 2: 16 query heads per KV head, D 128, no RoPE), with the
+    // engine's split counts: 1 (pos < 128) and 8 (split-KV + stage-2 merge). Error per element in units of the
+    // reference's sum_t p_t |v_t|; printed so a split path that is less accurate than the direct path shows up.
+    {
+        ze_kernel_handle_t k_attn = rt.get_kernel(mod, "attn_gqa_bf16_d128");
+        ze_kernel_handle_t k_s2 = rt.get_kernel(mod, "attn_gqa_bf16_stage2");
+        const int Hq = 32, Hkv = 2, D = 128, G = Hq / Hkv, T = 1600;
+        const float scale = 1.0f / std::sqrt((float)D);
+        const auto q = rand_bf16(rng, (size_t)Hq * D, 1.0f), kc = rand_bf16(rng, (size_t)T * Hkv * D, 1.0f),
+                   vc = rand_bf16(rng, (size_t)T * Hkv * D, 1.0f);
+        void* dq = d.up(q); void* dk = d.up(kc); void* dv = d.up(vc);
+        void* dpos = d.alloc(4); void* dout = d.alloc((size_t)Hq * D * 2);
+        void* dmo = d.alloc((size_t)Hq * 8 * D * 4); void* dml = d.alloc((size_t)Hq * 8 * 2 * 4);
+        for (int pos : {127, 128, 200, 1500}) {
+            // double reference with the kernel's FP32 pre-scaled query
+            std::vector<double> o((size_t)Hq * D), l1((size_t)Hq * D);
+            for (int h = 0; h < Hq; ++h) {
+                const int kh = h / G;
+                std::vector<double> s((size_t)pos + 1);
+                double mx = -1e300, sum = 0.0;
+                for (int t = 0; t <= pos; ++t) {
+                    double a = 0.0;
+                    for (int i = 0; i < D; ++i)
+                        a += (double)(bf2f(q[(size_t)h * D + i]) * scale) * bf2f(kc[((size_t)t * Hkv + kh) * D + i]);
+                    s[(size_t)t] = a; mx = std::max(mx, a);
+                }
+                for (double& x : s) { x = std::exp(x - mx); sum += x; }
+                for (int i = 0; i < D; ++i) {
+                    double acc = 0.0, aa = 0.0;
+                    for (int t = 0; t <= pos; ++t) {
+                        const double vv = bf2f(vc[((size_t)t * Hkv + kh) * D + i]);
+                        acc += s[(size_t)t] * vv; aa += s[(size_t)t] * std::fabs(vv);
+                    }
+                    o[(size_t)h * D + i] = acc / sum; l1[(size_t)h * D + i] = aa / sum;
+                }
+            }
+            for (int splits : {1, 8}) {
+                d.put(dpos, std::vector<int>{pos});
+                rt.launch(k_attn, (uint32_t)splits, (uint32_t)Hkv, 1u, (uint32_t)(G * 16), 1u, 1u, dq, dk, dv, dpos, dmo, dml,
+                          dout, Hq, Hkv, D, splits, 0, 0, scale);
+                if (splits > 1) rt.launch(k_s2, (uint32_t)Hq, 1u, 1u, (uint32_t)D, 1u, 1u, dmo, dml, dout, Hq, D, splits);
+                const auto out = d.down<uint16_t>(dout, (size_t)Hq * D);
+                int exact = 0, bad = 0;
+                double worst = 0.0;  // largest |gpu - ref| / l1 among the outputs outside the interval
+                for (size_t j = 0; j < out.size(); ++j) {
+                    const float g = bf2f(out[j]);
+                    exact += g == bfd(o[j]);
+                    if (!bf16_in(g, o[j] - 1e-4 * l1[j], o[j] + 1e-4 * l1[j])) {
+                        ++bad;
+                        worst = std::max(worst, std::fabs(g - o[j]) / l1[j]);
+                    }
+                }
+                std::printf("  attn pos %4d splits %d: %d/%zu exact bf16\n", pos, splits, exact, out.size());
+                CHECK(bad == 0, "attn pos %d splits %d: %d outputs beyond 1e-4 x l1 of the double reference (worst %.3g)", pos,
+                      splits, bad, worst);
+            }
+        }
     }
 
     std::printf("%s: %d checks, %d failed\n", g_fail ? "FAIL" : "PASS", g_pass + g_fail, g_fail);
