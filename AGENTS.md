@@ -67,7 +67,7 @@ One unified metric computed by `python3 tools/xe_census.py <dir|gguf> --int8-run
   - **NEVER** publish `--greedy` (`temp=0`) `tok/s` as a headline speed figure in `README.md`, release notes, charts, social cards, or posts. Use `--greedy` **strictly** for `ndiff = 0` bit-exactness verification. Every published decode, speculative, or concurrent `tok/s` claim MUST use **real model-card sampling** (e.g. `T=1.0, P=0.95, K=20` on Qwen4) via `tools/xe_release_bench.py`.
   - **Full-context scaling curves required:** Prefill and decode benchmarks MUST be measured and plotted **across the whole context window** (e.g. `4K → 16K → 32K → 64K → 128K → 256K / 512K+`) so real context-depth falloff is always visible — NEVER cherry-pick a single `0K` or `8K` point.
   - **Honest hardware provenance:** NEVER present `--vram-cap` simulations on B70 as native B570/B580/B50/B60 receipts; always label them explicitly `VRAM-cap sim on B70`.
-  - **Visual asset gate:** Inspect every generated `.png` visually before committing or posting to confirm zero overlap, zero clipping, zero greedy speed numbers, and accurate labels.
+  - **Visual asset gate:** Follow `skills/xe-serve-release-visuals/SKILL.md` (Swiss-editorial HTML/CSS + SVG at 2× DPI + `ffmpeg` animated explainers) and visually inspect every generated `.png`/video frame before committing or posting to confirm zero overlap, zero clipping, zero greedy speed numbers, and accurate labels.
 
 Run before every commit or release:
 
@@ -91,6 +91,7 @@ Repository-local contributor skills live under `skills/` and install with the re
 | OpenAI/Anthropic/Responses APIs, SSE, reasoning splitters, tools, structured outputs, metrics | `skills/xe-serve-serving-and-protocols/SKILL.md` |
 | `--tp`, `--pp`, P2P/host relay, command-list graphs, graph keys/invalidation, multi-slot batching | `skills/xe-serve-multi-gpu-and-graphs/SKILL.md` |
 | Adding a model architecture, checkpoint variant, tokenizer family, or conversion path | `skills/xe-serve-adding-a-model/SKILL.md` |
+| Release charts, social cards, animated explainers, consumer-first release copy, visual truth gates | `skills/xe-serve-release-visuals/SKILL.md` |
 | Upstream Intel XPU/Xe2 optimization and kernel-doctor reference material | `skills/intel-xpu-inference-optimisation/SKILL.md` |
 
 The vendored upstream skill is hash-locked by `skills/intel-xpu-inference-optimisation/.upstream-sync.json`. Before release, verify the payload and public-hygiene scan with:

@@ -19,6 +19,20 @@
 
 ---
 
+## Why `xe-serve`?
+
+General-purpose inference stacks are built to cover dozens of GPU vendors and backends. **`xe-serve` is purpose-built for Intel Arc Battlemage (`B570` → `Pro B70`)** — trading cross-vendor breadth for zero setup friction, desktop-friendly RAM requirements, and custom 0-spill Xe2 silicon efficiency:
+
+| What Matters on an Intel Arc PC | How `xe-serve` Delivers It Out of the Box |
+|---|---|
+| **Zero toolchain pain** | **1 native C++20 binary + 28 MB prebuilt 0-spill Level-Zero AOT kernel pack** (`78` binaries, SHA-256 verified) — **no Intel oneAPI, no SYCL compiler, no Python, no PyTorch**. Install in seconds, run right away. |
+| **Built for real desktop PCs (`10–32 GB` VRAM & `16 GB` RAM)** | Runs `Qwen4-35B-A3B` smoothly even on **16 GB host RAM PCs** (no 45–64 GB RAM requirement) using 3-tier `VRAM -> RAM -> O_DIRECT NVMe` MoE streaming, `LM4` (`9.54 GiB`) NVMe PLE, and opt-in **Tier-3 NVMe `XEP3 v1` prefix spillover** (`0` extra host RAM, `3.11×` faster `61K` return). |
+| **Single-card `1M` context & fast full-depth scaling** | Fits **`1,048,576` (`1M`) tokens** on one 32 GB GPU (`--kv-quant k8v4`) with native XMX prefill (**`11.2K tok/s`** @ `4K` INT8, **`1.5×–1.8×`** faster prompt ingestion) and stays fast at extreme depth: **`154 tok/s`** (`MTP-K2`) / **`109 tok/s`** (serial) live at **`505K` tokens** (real model-card sampling). |
+| **Zero-stall multi-user streaming** | Layer-sliced prefill (`--prefill-layer-slice 2`) keeps active streams smooth while another user sends an `8K` prompt — cutting **`p99 TBT` by `9.25×`** (`118.5 -> 12.8 ms`, worst stall `15.2×` lower), alongside exact multi-slot XMX (`536.1 tok/s` sampled `C=32`) and `C=16` DFlash-2 Swarm (`329.7 tok/s`). |
+| **5 model families, 3 APIs & open drafting** | Native engines for **Qwen4**, **Gemma-4**, **Qwen3.5/3.8**, **Inkling-2**, and **Llama/Qwen Dense**; drop-in **OpenAI** (`/v1/chat/completions`), **Anthropic** (`/v1/messages`), and **Stateful Responses** (`/v1/responses` with `previous_response_id`); one-command harness launcher (`xe-serve agent ...`); and **`XeDraft`** (open Apache-2.0 single-pass drafter contract + trainer in `tools/xedraft/`, engine loader & weights coming next). |
+
+---
+
 ## What's New in `v0.14.0`
 
 - **1M (`1,048,576`) Single-Card Qwen4 Context (`--kv-quant k8v4`) + Native XMX Prefill:** Asymmetric INT8-K / Manifold4b-V KV fits the full `1M` context in `30.30 GiB` VRAM on a single `32 GB` Arc Pro B70, with **`4.11×` faster** native XMX prefill and live real-sampled decode of **`154.0 tok/s` (`MTP-K2`) / `109.3 tok/s` (serial) at `505,431` tokens** (decode split `kl_p99 = 0.2066 < INT8 0.2198`, `98.4%` Top-5 hit; `--tp 1 --pp 1 --max-concurrent 1 --no-vision`).
