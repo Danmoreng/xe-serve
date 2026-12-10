@@ -13,14 +13,14 @@ namespace xe2 {
 
 // Waits until query() stops returning `busy`: polls with a CPU pause for `spin`, then yields between polls until
 // `limit`, then calls block(). Returns what query() or block() returned.
-template <class R, class Query, class Block>
+template <class Clock = std::chrono::steady_clock, class R, class Query, class Block>
 R spin_then_block(R busy, std::chrono::microseconds spin, std::chrono::microseconds limit, Query&& query,
                   Block&& block) {
-    const auto t0 = std::chrono::steady_clock::now();
+    const auto t0 = Clock::now();
     for (;;) {
         const R r = query();
         if (r != busy) return r;
-        const auto waited = std::chrono::steady_clock::now() - t0;
+        const auto waited = Clock::now() - t0;
         if (waited >= limit) return block();
         if (waited >= spin) {
             std::this_thread::yield();

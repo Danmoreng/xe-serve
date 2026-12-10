@@ -8,9 +8,9 @@
 #include "qwen4_step_graph.hpp"
 #include "spin_wait.hpp"
 
+#include <chrono>
 #include <cstdio>
 #include <string>
-#include <thread>
 #include <unordered_map>
 
 static int g_fail = 0;
@@ -88,34 +88,47 @@ static void test_step_graph_keys() {
 }
 
 static void test_host_profile() {
-    HostProfile& p = HostProfile::local();
-    p.reset();
-    const HostPhase outer = p.enter(HostPhase::Commit);
-    std::this_thread::sleep_for(std::chrono::milliseconds(2));
-    const HostPhase inner = p.enter(HostPhase::Sync);
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    p.leave(inner);
-    p.leave(outer);
+    using namespace std::chrono_literals;
+    const HostProfile::Clock::time_point start{};
+    HostProfile p;
+    p.reset(start);
+    const HostPhase outer = p.enter(HostPhase::Commit, start + 4ms);
+    const HostPhase inner = p.enter(HostPhase::Sync, start + 6ms);
+    p.leave(inner, start + 26ms);
+    p.leave(outer, start + 29ms);
     CHECK(p.count(HostPhase::Commit) == 1 && p.count(HostPhase::Sync) == 1);
-    CHECK(p.ms(HostPhase::Sync) >= 19.0);
-    CHECK(p.ms(HostPhase::Commit) >= 1.5 && p.ms(HostPhase::Commit) < 19.0); // the nested wait is not counted twice
-    const std::string s = p.summary();
-    CHECK(s.find("sync=") != std::string::npos && s.find("commit=") != std::string::npos);
-    CHECK(s.find("other=") != std::string::npos && s.rfind("wall=", 0) == 0);
+    CHECK(p.ms(HostPhase::Sync) == 20.0);
+    CHECK(p.ms(HostPhase::Commit) == 5.0); // 2ms before Sync, 3ms after it
+    const std::string s = p.summary(start + 35ms);
+    CHECK(s.find("sync=20.00ms/1") != std::string::npos && s.find("commit=5.00ms/1") != std::string::npos);
+    CHECK(s.find("other=10.00ms") != std::string::npos && s.rfind("wall=35.00ms |", 0) == 0);
 }
 
+struct SpinTestClock {
+    static inline std::chrono::microseconds elapsed{};
+    static auto now() { return elapsed; }
+};
+
 static void test_spin_wait() {
-    using std::chrono::microseconds;
+    using namespace std::chrono_literals;
     int queries = 0, blocks = 0;
     auto block = [&] { ++blocks; return 7; };
-    // Completes while polling.
-    CHECK(spin_then_block(1, microseconds(1000), microseconds(100000), [&] { return ++queries < 5 ? 1 : 0; }, block) == 0);
+    auto query = [&](int result) {
+        ++queries;
+        SpinTestClock::elapsed += 10us;
+        return result;
+    };
+    // Completes while polling, across the spin-to-yield transition.
+    SpinTestClock::elapsed = 0us;
+    CHECK(spin_then_block<SpinTestClock>(1, 20us, 100us, [&] { return query(queries < 4 ? 1 : 0); }, block) == 0);
     CHECK(queries == 5 && blocks == 0);
     // Still busy at the limit: blocks once and returns the blocking result.
-    CHECK(spin_then_block(1, microseconds(50), microseconds(500), [] { return 1; }, block) == 7);
-    CHECK(blocks == 1);
+    queries = 0;
+    SpinTestClock::elapsed = 0us;
+    CHECK(spin_then_block<SpinTestClock>(1, 20us, 50us, [&] { return query(1); }, block) == 7);
+    CHECK(queries == 5 && blocks == 1);
     // An error from the query comes straight back.
-    CHECK(spin_then_block(1, microseconds(1000), microseconds(100000), [] { return -3; }, block) == -3);
+    CHECK(spin_then_block<SpinTestClock>(1, 20us, 100us, [] { return -3; }, block) == -3);
     CHECK(blocks == 1);
 }
 

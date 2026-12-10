@@ -32,31 +32,31 @@ public:
         return p;
     }
 
-    HostPhase enter(HostPhase p) {
-        charge();
+    HostPhase enter(HostPhase p, Clock::time_point now = Clock::now()) {
+        charge(now);
         const HostPhase prev = cur_;
         cur_ = p;
         ++count_[(size_t)p];
         return prev;
     }
-    void leave(HostPhase prev) {
-        charge();
+    void leave(HostPhase prev, Clock::time_point now = Clock::now()) {
+        charge(now);
         cur_ = prev;
     }
-    void reset() {
+    void reset(Clock::time_point now = Clock::now()) {
         ns_.fill(0);
         count_.fill(0);
-        last_ = Clock::now();
+        last_ = now;
     }
     double ms(HostPhase p) const { return (double)ns_[(size_t)p] * 1e-6; }
     uint64_t count(HostPhase p) const { return count_[(size_t)p]; }
 
     // "wall=812.40ms | gather=1.20ms/340 record=0.00ms/0 ... other=3.10ms" for the window since the last reset().
-    std::string summary() {
+    std::string summary(Clock::time_point now = Clock::now()) {
         static constexpr const char* names[] = {"other", "gather", "record", "submit", "sync",
                                                 "topk_merge", "accept", "commit", "idle"};
         static_assert(sizeof(names) / sizeof(names[0]) == (size_t)HostPhase::Count);
-        charge();
+        charge(now);
         double wall = 0.0;
         for (int64_t v : ns_) wall += (double)v * 1e-6;
         char buf[96];
@@ -72,8 +72,7 @@ public:
     }
 
 private:
-    void charge() {
-        const Clock::time_point now = Clock::now();
+    void charge(Clock::time_point now) {
         ns_[(size_t)cur_] += std::chrono::duration_cast<std::chrono::nanoseconds>(now - last_).count();
         last_ = now;
     }
