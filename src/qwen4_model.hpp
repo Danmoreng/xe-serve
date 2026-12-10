@@ -12,6 +12,7 @@
 #include "kv_pool_admission.hpp"
 #include "l0_runtime.hpp"
 #include "qwen4_idx_rows.hpp"
+#include "qwen4_kv_layout.hpp"
 #include "qwen4_mlp_geometry.hpp"
 #include "qwen4_moe_residency.hpp"
 #include "qwen4_moe_route_order.hpp"
@@ -21,6 +22,7 @@
 #include "qwen4_lora.hpp"
 #include "qwen4_pp_split.hpp"
 #include "qwen4_prefix_cache.hpp"
+#include "qwen4_tp_int8.hpp"
 #include "qwen4_step_graph.hpp"
 #include "qwen4_tp_pipeline.hpp"
 #include "qwen4_loop_adapter.hpp"
@@ -39,56 +41,6 @@
 #include <vector>
 
 namespace xe2 {
-
-// Storage format of the QSA KV cache (--kv-quant).
-enum class Q4KvQuant { Bf16, Int8, Int4, Manifold2b, Manifold3b, Manifold4b, Manifold5b };
-
-constexpr bool q4_kv_is_manifold(Q4KvQuant quant) {
-    return quant == Q4KvQuant::Manifold2b || quant == Q4KvQuant::Manifold3b ||
-           quant == Q4KvQuant::Manifold4b || quant == Q4KvQuant::Manifold5b;
-}
-
-constexpr int q4_kv_manifold_bits(Q4KvQuant quant) {
-    switch (quant) {
-        case Q4KvQuant::Manifold2b: return 2;
-        case Q4KvQuant::Manifold3b: return 3;
-        case Q4KvQuant::Manifold4b: return 4;
-        case Q4KvQuant::Manifold5b: return 5;
-        default: return 0;
-    }
-}
-
-// Bytes of one (token, KV head) row of K or of V, and of that row's scales (0 = the format has none).
-struct Q4KvRow {
-    size_t data;
-    size_t scale;
-};
-
-constexpr Q4KvRow q4_kv_row(Q4KvQuant quant, int head_dim) {
-    switch (quant) {
-        case Q4KvQuant::Int8:       return {(size_t)head_dim, sizeof(float)};                                // one FP32 per head
-        case Q4KvQuant::Int4:       return {(size_t)head_dim / 2, (size_t)head_dim / 32 * sizeof(uint16_t)}; // one FP16 per 32 dims
-        case Q4KvQuant::Manifold2b: return {(size_t)head_dim / 4, sizeof(float)};                            // 64 B + 4 B FP32 scale
-        case Q4KvQuant::Manifold3b: return {(size_t)head_dim * 3 / 8, sizeof(float)};                        // 96 B + 4 B FP32 scale
-        case Q4KvQuant::Manifold4b: return {(size_t)head_dim / 2, sizeof(float)};                            // 128 B + 4 B FP32 scale
-        case Q4KvQuant::Manifold5b: return {(size_t)head_dim * 5 / 8, sizeof(float)};                        // 160 B + 4 B FP32 scale
-        case Q4KvQuant::Bf16: break;
-    }
-    return {(size_t)head_dim * sizeof(uint16_t), 0};
-}
-
-constexpr const char* q4_kv_quant_name(Q4KvQuant quant) {
-    switch (quant) {
-        case Q4KvQuant::Int8:       return "int8";
-        case Q4KvQuant::Int4:       return "int4";
-        case Q4KvQuant::Manifold2b: return "manifold_2b";
-        case Q4KvQuant::Manifold3b: return "manifold_3b";
-        case Q4KvQuant::Manifold4b: return "manifold_4b";
-        case Q4KvQuant::Manifold5b: return "manifold_5b";
-        case Q4KvQuant::Bf16: break;
-    }
-    return "bf16";
-}
 
 // A slot could not grow: the pool had fewer free chunks (after evicting every idle slot) than the grow
 // needed. Admission (xe2::kv_admit) is meant to make this unreachable; it stays as the invariant guard.
@@ -402,10 +354,27 @@ public:
     int vocab_start_ = 0;
     int vocab_local_ = 248320;
     bool tp_peer_p2p_ = false;
-    Q4KvQuant kv_quant_ = Q4KvQuant::Bf16;
-    Q4KvRow kv_row() const { return q4_kv_row(kv_quant_, cfg_.head_dim); }
-    bool kv_scaled() const { return kv_quant_ != Q4KvQuant::Bf16; }
-    bool kv_is_manifold() const { return q4_kv_is_manifold(kv_quant_); }
+    // QSA KV storage, per side (--kv-quant). Symmetric layouts keep K and V in one format; the one asymmetric layout
+    // is K = INT8 / V = Manifold4b (--kv-quant k8v4, the *_ki8_vmf4 kernels).
+    Q4KvLayout kv_layout_{};
+    // GDN recurrent S_state storage dtype (XE_GDN_SSTATE, VER-014 canary): FP32 default, opt-in BF16.
+    GdnStateDtype gdn_state_dtype_ = GdnStateDtype::F32;
+    size_t gdn_sstate_layer_bytes() const {
+        return static_cast<size_t>(
+            xe2::gdn_sstate_layer_bytes(gdn_state_dtype_, gdn_hv_local_, cfg_.gdn_k_head_dim, cfg_.gdn_v_head_dim));
+    }
+    Q4KvRow k_row() const { return q4_kv_row(kv_layout_.k_quant, cfg_.head_dim); }
+    Q4KvRow v_row() const { return q4_kv_row(kv_layout_.v_quant, cfg_.head_dim); }
+    // Scale bytes of one K or V row: equal on both sides for every supported layout (static_assert in qwen4_kv_layout.hpp).
+    size_t kv_scale_row() const { return k_row().scale; }
+    bool kv_asym() const { return kv_layout_.asymmetric(); }
+    bool kv_sym(Q4KvQuant quant) const { return kv_layout_ == Q4KvLayout::symmetric(quant); }
+    bool kv_scaled() const { return kv_scale_row() != 0; }
+    bool kv_is_manifold() const { return !kv_asym() && q4_kv_is_manifold(kv_layout_.k_quant); }  // symmetric ManifoldKV
+    size_t kv_sink_bytes(bool side_has_sink, int kv_heads) const {
+        return side_has_sink ? 4ULL * (size_t)kv_heads * (size_t)cfg_.head_dim * sizeof(uint16_t) : 0;
+    }
+    size_t mid_slots_ = 0;             // capacity of d_mid_o_ / d_mid_ml_ in (row, head, split) slots
     bool kv_unified_ = false;          // Hardware-MMU unified paged KV pool (--kv-unified, RFC #25)
     size_t kv_pool_bytes_ = 0;         // Explicit physical KV pool budget in bytes (0 = auto from free VRAM)
     std::vector<KvRangeShape> kv_slot_shapes_; // one slot's pooled ranges on this rank, in slot_kv_range_ids order
@@ -460,6 +429,10 @@ public:
     ze_kernel_handle_t k_attn_dec_s1_mf_    = nullptr;
     ze_kernel_handle_t k_qsa_sparse_s1_mf_  = nullptr;
     ze_kernel_handle_t k_qsa_xmx_pre_v2_mf_ = nullptr;
+    // Asymmetric K = INT8 / V = Manifold4b (qwen4_kv_manifold_decode128), loaded only for --kv-quant k8v4.
+    ze_kernel_handle_t k_qkv_gate_rope_asym_ = nullptr;
+    ze_kernel_handle_t k_attn_dec_s1_asym_   = nullptr;
+    ze_kernel_handle_t k_qsa_sparse_s1_asym_ = nullptr;
 
     // W8A16 INT8 tiers (qwen4_i8_tiers.cl). Both modules load lazily, only when a checkpoint actually
     // ships an i8_weight tensor (load_i8_tier_kernels): XeBit3 / XeBit3.6m / XeBit4 never pay for them.
@@ -625,6 +598,11 @@ public:
     ze_kernel_handle_t k_tp_sum2_             = nullptr;
     ze_kernel_handle_t k_tp_rs_host_pipe_     = nullptr;
     ze_kernel_handle_t k_tp_ag_host_pipe_     = nullptr;
+    ze_kernel_handle_t k_tp_quant_i8_         = nullptr; // qwen4_tp_quant_bf16_to_i8_blk128 (--tp-collective-dtype int8)
+    ze_kernel_handle_t k_tp_dequant_i8_       = nullptr; // qwen4_tp_dequant_add_i8_blk128_bf16
+    ze_kernel_handle_t k_tp_quant_slice_i8_   = nullptr; // qwen4_tp_quant_slice_i8_blk128 (SP RS/AG INT8)
+    ze_kernel_handle_t k_tp_rs_dequant_sum2_i8_ = nullptr; // qwen4_tp_rs_dequant_sum2_i8_bf16 (SP RS INT8)
+    ze_kernel_handle_t k_tp_ag_dequant_i8_    = nullptr; // qwen4_tp_ag_dequant_i8_bf16 (SP AG INT8)
     ze_kernel_handle_t k_bf16_lin_ = nullptr;
     ze_kernel_handle_t k_bf16_gemm_fast_ = nullptr;
     ze_kernel_handle_t k_bf16_gemm_v2_   = nullptr;
@@ -683,6 +661,8 @@ public:
     ze_kernel_handle_t k_qkv_gate_mrope_i8_ = nullptr;
     ze_kernel_handle_t k_attn_gate_mul_ = nullptr;
     ze_kernel_handle_t k_attn_dec_s1_ = nullptr;
+    ze_kernel_handle_t k_attn_dec_s1_xmx_ = nullptr;
+    bool attn_xmx_ = true;
     ze_kernel_handle_t k_attn_dec_s1_i8_ = nullptr;
     ze_kernel_handle_t k_attn_dec_s2_ = nullptr;
     ze_kernel_handle_t k_attn_pre_ = nullptr;
@@ -814,6 +794,7 @@ public:
     void* h_tp_flags_      = nullptr; // non-owning shared Host USM WC [tp_size * 64 * 32] uint32 (128B/flag)
     void* h_tp_ag_         = nullptr; // non-owning shared Host USM WC [2 * tp_ag_stride_] BF16
     int   tp_slot_stride_  = 0;       // max_batch * H ushorts
+    bool  tp_prefill_int8_ = false;   // q4_tp_use_int8(tp_prefill_int8_, M) picks INT8 AR / SP RS+AG
     int   tp_p2p_posted_flag_ = 0;    // XE_TP_P2P_POSTED_FLAG=1: P2P decode AR publishes its flag as a posted store
     bool  tp_ar_small_1wg_    = false; // XE_TP_AR_SMALL_1WG=1: P2P decode AR on the single-WG qwen4_tp_ar_small_bf16
     int   tp_ag_stride_    = 0;       // max_batch * 4 * H ushorts
@@ -840,10 +821,12 @@ public:
     struct MultiSlotGraphKey {
         uint8_t M = 0;
         uint8_t flags = 0;
+        uint8_t gdn_state_dtype = 0; // GdnStateDtype (0 = F32, 1 = BF16)
         std::array<uint8_t, 32> slots{};
         std::array<uint8_t, 32> buckets{};
         bool operator==(const MultiSlotGraphKey& o) const noexcept {
-            return M == o.M && flags == o.flags && slots == o.slots && buckets == o.buckets;
+            return M == o.M && flags == o.flags && gdn_state_dtype == o.gdn_state_dtype &&
+                   slots == o.slots && buckets == o.buckets;
         }
     };
     struct MultiSlotGraphKeyHash {
@@ -852,6 +835,7 @@ public:
             auto mix = [&](uint8_t b) { h ^= b; h *= 1099511628211ULL; };
             mix(k.M);
             mix(k.flags);
+            mix(k.gdn_state_dtype);
             for (int m = 0; m < k.M && m < 32; ++m) {
                 mix(k.slots[(size_t)m]);
                 mix(k.buckets[(size_t)m]);
@@ -1041,6 +1025,30 @@ public:
     ze_command_list_handle_t graph_mtp0_[kGraphSlots][9][6] = {};
     bool imm_dirty_ = false;
     int eval_prefill_rows_ = 0;         // rows in d_hc_state_ from the latest successful non-verify forward
+
+    // Dedicated per-slice staging arena for --prefill-layer-slice > 0.
+    // Lazily allocated on the first partial slice (0 bytes when --prefill-layer-slice == 0) so
+    // interleaved decode steps can overwrite d_hc_state_/d_positions_/d_ple_in_/dflash_taps_
+    // without clobbering the paused prefill slice.
+    void* d_slice_hc_stash_ = nullptr;          // [max_batch_, hc_dim] BF16
+    void* d_slice_ple_stash_ = nullptr;         // [max_batch_, ple_embed_dim] BF16
+    void* d_slice_positions_ = nullptr;         // [max_batch_] int32
+    void* d_slice_mrope_pos_ = nullptr;         // [max_batch_, 3] int32
+    void* d_slice_dflash_taps_stash_ = nullptr; // [n_taps, max_batch_, H] BF16 (when DFlash taps active)
+    size_t d_slice_hc_stash_bytes_ = 0;
+    size_t d_slice_ple_stash_bytes_ = 0;
+    size_t d_slice_positions_bytes_ = 0;
+    size_t d_slice_mrope_pos_bytes_ = 0;
+    size_t d_slice_dflash_taps_stash_bytes_ = 0;
+    bool   slice_in_flight_ = false;
+    int    slice_slot_ = -1;
+    int    slice_M_ = 0;
+    int    slice_next_layer_ = 0;
+    int    slice_bucket_ = 0;
+    bool   slice_mrope_active_ = false;
+    std::array<int, 3> slice_mrope_pool_prev_{};
+    std::vector<int>   slice_pos_host_;
+
     bool fatal_dma_fault_ = false;
     void poison_for_teardown() noexcept {
         fatal_dma_fault_ = true;
@@ -1121,6 +1129,12 @@ public:
     uint64_t moe_pinned_bytes_ = 0, moe_slot_vram_bytes_ = 0;
     void* d_slot_ids_ = nullptr;          // [P_max] I32: slot id per routed pair (replaces d_topk_ids_ for the routed kernels)
     int*  h_topk_ids_ = nullptr;          // pinned [P_max] router ids, read back after the router
+    int*  h_ue_ids_ = nullptr;            // opt-in [num_layers * max_decode_batch * top_k] per-layer router snapshots
+    std::vector<uint8_t> ue_seen_;        // one byte per model layer for the active forward pass
+    bool log_unique_experts_ = false;     // XE_LOG_UNIQUE_EXPERTS=1 only; no readback or sync when off
+    int ue_last_mean_ = 0, ue_last_min_ = 0, ue_last_max_ = 0, ue_last_layers_ = 0;
+    void ue_reset_forward();
+    void ue_finish_forward(int M, bool is_verify);
     int*  h_slot_ids_ = nullptr;          // pinned [P_max]
     int*  h_moe_perm_ = nullptr;          // pinned [P_max] prefill: sorted row -> pair
     int*  h_moe_tiles_ = nullptr;         // pinned [max_tiles * 3] prefill: (slot, start, len)
@@ -1150,7 +1164,7 @@ public:
     Qwen4Engine(L0Runtime& l0, const std::string& kernel_dir, const std::string& model_dir,
                 const std::string& ngram_path = "", int max_seq = 32768, int max_batch = 1024,
                 int tp_rank = 0, int tp_size = 1, const SafetensorsStore* shared_st = nullptr,
-                const MoeCacheOptions& moe_cache = MoeCacheOptions{}, Q4KvQuant kv_quant = Q4KvQuant::Bf16,
+                const MoeCacheOptions& moe_cache = MoeCacheOptions{}, Q4KvLayout kv_layout = Q4KvLayout{},
                 int layer_begin = 0, int layer_end = -1,
                 bool kv_unified = false, size_t kv_pool_bytes = 0,
                 int max_decode_batch = 8);
@@ -1171,6 +1185,10 @@ public:
                         bool use_peer_p2p);
     void setup_tp_host(void* h_recv, void* h_flags, void* h_ag, int ag_stride);
     void enqueue_tp_allreduce(void* buf, int M);
+    // --tp-collective-dtype int8: prefill (M > 32) all-reduces and SP RS/AG send INT8 + per-128 FP32 scales. Set once
+    // before any graph is recorded; throws when the rank cannot run it (TP != 2, H % 128, old kernel pack).
+    void set_tp_prefill_int8(bool on);
+    bool tp_prefill_int8() const { return tp_prefill_int8_; }
     void tp_reduce_scatter_rows(void* buf, int M);
     void tp_all_gather_rows(void* src, void* peer_table, int M, int row_elems);
     void copy_host_stage_from(const Qwen4Engine& src, int M);
@@ -1214,6 +1232,7 @@ public:
     void select_slot(int slot_id);
     void reset_slot(int slot_id);
     bool kv_unified() const { return kv_unified_; }
+    GdnStateDtype gdn_state_dtype() const { return gdn_state_dtype_; }
     void set_kv_evict_callback(std::function<bool()> cb) { kv_evict_idle_cb_ = std::move(cb); }
     void ensure_slot_kv_capacity(int slot_id, int needed_tokens);
     size_t reclaim_slot_kv(int slot_id);
@@ -1247,6 +1266,28 @@ public:
                        int* out_next_tokens, bool compute_lm_head = true,
                        float* dump_last_logits = nullptr, bool is_verify = false,
                        bool compute_topk = true);
+    // Resumable layer-sliced prefill for one contiguous token chunk over layers [layer_start, layer_stop).
+    // Preserves flushed d_hc_state_, positions, PLE input, and DFlash taps in dedicated stash buffers across
+    // interleaved decode steps. Full-range [0, cfg_.num_layers) delegates directly to forward_batch (0 stash bytes).
+    void prefill_chunk_layer_slice(const int* tok_ids, const int* positions, int M,
+                                   int layer_start, int layer_stop,
+                                   int* out_next_tokens, bool compute_lm_head = true,
+                                   float* dump_last_logits = nullptr,
+                                   bool compute_topk = true);
+    void abort_prefill_layer_slice() noexcept {
+        slice_in_flight_ = false;
+        slice_slot_ = -1;
+        slice_M_ = 0;
+        slice_next_layer_ = 0;
+        slice_bucket_ = 0;
+        slice_mrope_active_ = false;
+    }
+    bool prefill_layer_slice_in_flight() const noexcept { return slice_in_flight_; }
+    size_t prefill_slice_stash_bytes() const noexcept {
+        return d_slice_hc_stash_bytes_ + d_slice_ple_stash_bytes_ +
+               d_slice_positions_bytes_ + d_slice_mrope_pos_bytes_ +
+               d_slice_dflash_taps_stash_bytes_;
+    }
     bool can_layer_major_prefill() const;
     // Hint the next prefill chunk so forward_batch can overlap CPU embed + PLE gather into the alternate staging bank
     // while the GPU executes the current chunk. Consumed by the next forward_batch call.
@@ -1281,6 +1322,11 @@ public:
     // Scores rows [row0, row0 + rows) of the most recent non-verify prefill forward through the final
     // Hyper-Connection mixer and LM head. rows <= max_decode_batch_; the device logits buffer is decode-sized.
     void read_prefill_logits_rows(int row0, int rows, float* dst);
+    // Opt-in XE_LOG_UNIQUE_EXPERTS=1 telemetry for the most recently completed forward pass.
+    int last_unique_experts_mean() const { return ue_last_mean_; }
+    int last_unique_experts_min() const { return ue_last_min_; }
+    int last_unique_experts_max() const { return ue_last_max_; }
+    int last_unique_experts_layers() const { return ue_last_layers_; }
     // Full-vocab FP32 logits of ONE row of the most recent LM-head result (row < M), without copying
     // the other rows. Rows are vocab_local_-strided, exactly as topk_f32_stage1 indexes them.
     void read_logits_row(int row, float* dst);
@@ -1322,7 +1368,7 @@ private:
     void* launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_blk, void* prev_inj,
                     bool has_prev, void* mixed_out, void* inj_out, int M, bool ar_in = false,
                     void* rot_out = nullptr, void* rot_signs = nullptr, bool exact_m1 = false);
-    void launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M, bool x_rot_ready = false, bool exact_m1 = false);
+    void launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M, bool x_rot_ready = false, bool exact_m1 = false, int expert_row_base = 0);
     // Bucket the P routed pairs by expert into d_moe_tiles_ / d_moe_ntiles_ / d_moe_perm_ (and d_moe_inv_perm_ when
     // inv_perm). E + 1 <= 513 runs the stable multi-work-group sort; larger E falls back to the global-atomic kernels.
     void launch_moe_bucket(int P, int tile_sz, bool inv_perm);
@@ -1511,8 +1557,9 @@ private:
     void launch_lora_lm_head_delta(const void* h_final, int M, int eff_V);
     void launch_loop_entry(int pass_idx, void* A, void* S_prev, void* out_bf16, int rows);
     void launch_loop_mixer(int pass_idx, int mixer_idx, void* X_inout, void* S_prev, int rows);
+    void ensure_prefill_slice_stash();
     void enqueue_step_body(int M, int bucket, bool compute_lm_head, bool is_verify, bool compute_topk,
-                           bool replayable = false);
+                           bool replayable = false, int slice_layer_begin = -1, int slice_layer_end = -1);
     void enqueue_commit_body(int n_commit, int verify_row = 0);
     void enqueue_mtp_body(int M, int bucket, bool from_target_h, bool compute_lm_head, bool compute_topk);
     ze_command_list_handle_t get_or_record_m1_graph(int bucket, bool compute_topk);
@@ -1575,6 +1622,7 @@ private:
     void teardown() noexcept;
 public:
     void set_use_graph_replay(bool v);
+    void set_tp_prefill_int8(bool on);
     void attach_loop_adapter(const std::string& kernel_dir, const std::string& loop_dir, int loop_depth);
     void warmup_graphs(int max_verify_m, bool include_topk);
     void check_tp_errors();
@@ -1601,6 +1649,7 @@ public:
     void select_slot(int slot_id);
     void reset_slot(int slot_id);
     bool kv_unified() const { return !ranks_.empty() && ranks_[0]->kv_unified(); }
+    GdnStateDtype gdn_state_dtype() const { return ranks_.empty() ? GdnStateDtype::F32 : ranks_[0]->gdn_state_dtype(); }
     void set_kv_evict_callback(std::function<bool()> cb) {
         for (auto& rk : ranks_) rk->set_kv_evict_callback(cb);
     }
@@ -1633,12 +1682,28 @@ public:
     }
     size_t kv_pool_chunk_bytes() const { return ranks_.empty() ? 0 : ranks_[0]->kv_pool_chunk_bytes(); }
     void copy_slot_mtp_h(int slot_id, int n_rows) { ranks_[0]->copy_slot_mtp_h(slot_id, n_rows); }
+    int last_unique_experts_mean() const { return ranks_.empty() ? 0 : ranks_[0]->last_unique_experts_mean(); }
+    int last_unique_experts_min() const { return ranks_.empty() ? 0 : ranks_[0]->last_unique_experts_min(); }
+    int last_unique_experts_max() const { return ranks_.empty() ? 0 : ranks_[0]->last_unique_experts_max(); }
+    int last_unique_experts_layers() const { return ranks_.empty() ? 0 : ranks_[0]->last_unique_experts_layers(); }
     void forward_slots_batch(const int* slot_ids, const int* tok_ids, const int* positions, int M,
                              int* out_next_tokens, bool compute_topk = true, bool verify = false);
     void forward_batch(const int* tok_ids, const int* positions, int M,
                        int* out_next_tokens, bool compute_lm_head = true,
                        float* dump_last_logits = nullptr, bool is_verify = false,
                        bool compute_topk = true);
+    void prefill_chunk_layer_slice(const int* tok_ids, const int* positions, int M,
+                                   int layer_start, int layer_stop,
+                                   int* out_next_tokens, bool compute_lm_head = true,
+                                   float* dump_last_logits = nullptr,
+                                   bool compute_topk = true) {
+        if (layer_start == 0 && layer_stop == cfg_.num_layers) {
+            forward_batch(tok_ids, positions, M, out_next_tokens, compute_lm_head, dump_last_logits, false, compute_topk);
+            return;
+        }
+        throw std::runtime_error("Fail-closed: prefill_chunk_layer_slice is not supported with --tp > 1");
+    }
+    void abort_prefill_layer_slice() noexcept {}
     bool can_layer_major_prefill() const { return false; }
     void set_next_prefill_hint(const int* full_prompt, int full_prompt_len, int next_pos0, int next_M) {
         ranks_[0]->set_next_prefill_hint(full_prompt, full_prompt_len, next_pos0, next_M);
@@ -1724,6 +1789,7 @@ public:
     void select_slot(int slot_id);
     void reset_slot(int slot_id);
     bool kv_unified() const { return !ranks_.empty() && ranks_[0]->kv_unified(); }
+    GdnStateDtype gdn_state_dtype() const { return ranks_.empty() ? GdnStateDtype::F32 : ranks_[0]->gdn_state_dtype(); }
     void set_kv_evict_callback(std::function<bool()> cb) {
         for (auto& rk : ranks_) rk->set_kv_evict_callback(cb);
     }
@@ -1761,6 +1827,18 @@ public:
     void forward_batch(const int* tok_ids, const int* positions, int M, int* out_next_tokens,
                        bool compute_lm_head = true, float* dump_last_logits = nullptr, bool is_verify = false,
                        bool compute_topk = true);
+    void prefill_chunk_layer_slice(const int* tok_ids, const int* positions, int M,
+                                   int layer_start, int layer_stop,
+                                   int* out_next_tokens, bool compute_lm_head = true,
+                                   float* dump_last_logits = nullptr,
+                                   bool compute_topk = true) {
+        if (layer_start == 0 && layer_stop == cfg_.num_layers) {
+            forward_batch(tok_ids, positions, M, out_next_tokens, compute_lm_head, dump_last_logits, false, compute_topk);
+            return;
+        }
+        throw std::runtime_error("Fail-closed: prefill_chunk_layer_slice is not supported with --pp");
+    }
+    void abort_prefill_layer_slice() noexcept {}
     bool can_layer_major_prefill() const { return false; }
     void set_next_prefill_hint(const int*, int, int, int) {}
     int forward_prefill_layer_major(const int*, int, int, int, int*, bool, float*, bool = false,

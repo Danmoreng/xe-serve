@@ -106,3 +106,38 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_nemotron_h_layout_cpu.cpp")
     target_compile_options(test_nemotron_h_layout_cpu PRIVATE -O2 -Wall -Wextra)
     target_compile_definitions(test_nemotron_h_layout_cpu PRIVATE XE_SAFETENSORS_CPU_ONLY)
 endif()
+
+# CPU-only G1 grammar census and Agentic Turbo tests (no GPU, no Level Zero).
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/g1_grammar_census.cpp")
+    add_executable(g1_grammar_census EXCLUDE_FROM_ALL
+        tools/g1_grammar_census.cpp
+        src/structured_output.cpp
+        src/tokenizer.cpp
+    )
+    target_include_directories(g1_grammar_census PRIVATE src tools)
+    target_compile_options(g1_grammar_census PRIVATE -O2 -Wall -Wextra -Werror)
+endif()
+foreach(turbo_test test_agentic_turbo_cpu test_agentic_turbo_loop_cpu)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/${turbo_test}.cpp")
+        add_executable(${turbo_test} EXCLUDE_FROM_ALL
+            tests/${turbo_test}.cpp
+            src/structured_output.cpp
+            src/tokenizer.cpp
+        )
+        target_include_directories(${turbo_test} PRIVATE src tools)
+        target_compile_options(${turbo_test} PRIVATE -O2 -Wall -Wextra -Werror)
+    endif()
+endforeach()
+foreach(q4_cpu_test
+    test_q4_asymmetric_kv_cpu
+    test_qwen4_swarm_scheduler_cpu
+    test_gdn_bf16_sstate_cpu
+    test_qwen4_layer_slice_cpu
+    test_qwen4_pd_protocol_cpu
+    test_qwen4_tp_int8_ratio_cpu)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/${q4_cpu_test}.cpp")
+        add_executable(${q4_cpu_test} EXCLUDE_FROM_ALL tests/${q4_cpu_test}.cpp)
+        target_include_directories(${q4_cpu_test} PRIVATE src)
+        target_compile_options(${q4_cpu_test} PRIVATE -O2 -Wall -Wextra -Werror)
+    endif()
+endforeach()

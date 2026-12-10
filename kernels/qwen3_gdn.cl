@@ -535,6 +535,99 @@ kernel void qwen3_gdn_step_f32(
     }
 }
 
+inline float8 q3_bf16_to_f32_8(ushort8 b) {
+    return (float8)(
+        bf16_to_f32(b.s0), bf16_to_f32(b.s1), bf16_to_f32(b.s2), bf16_to_f32(b.s3),
+        bf16_to_f32(b.s4), bf16_to_f32(b.s5), bf16_to_f32(b.s6), bf16_to_f32(b.s7)
+    );
+}
+
+inline float8 q3_round_bf16_f8(float8 f) {
+    return q3_bf16_to_f32_8(intel_convert_bfloat168_as_ushort8(f));
+}
+
+// 4b. Gated DeltaNet BF16-stored / FP32-accumulated Recurrence (XE_GDN_SSTATE=bf16, VER-014).
+//     Loads/stores S_state as BF16 (256B block read/write = 2.0x less traffic); all recurrence math
+//     stays FP32 and rounds S to BF16 between tokens so M > 1 verify/commit is bit-exact with M = 1.
+//     Grid: (Hv, Dv / 8, 1), Local: (128, 1, 1) [8 subgroups x 16 lanes]
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void qwen3_gdn_step_bf16s(
+    global const ushort* restrict qkv_conv, // [M, 2*Hk*128 + Hv*128]
+    global const ushort* restrict ab_in,    // [M, 2*Hv] (a[0..Hv-1], b[Hv..2*Hv-1])
+    global const float*  restrict A_log,    // [Hv] FP32
+    global const float*  restrict dt_bias,  // [Hv] FP32
+    global ushort*       restrict S_state,  // [Hv, 128, 128] BF16
+    global ushort*       restrict o_out,    // [M, Hv*128] BF16 (used when write_out != 0)
+    const int M,
+    const int Hk,
+    const int Hv,
+    const int ab_stride,
+    const int commit_state,
+    const int write_out
+) {
+    int hv   = (int)get_group_id(0);
+    int vblk = (int)get_group_id(1);
+    int lid  = (int)get_local_id(0);
+    int sg   = lid >> 4;
+    int lane = lid & 15;
+    int v    = vblk * 8 + sg;
+    int hk   = hv / (Hv / Hk);
+
+    int q_dim = Hk * 128;
+    int k_dim = Hk * 128;
+    int c_qkv = q_dim + k_dim + Hv * 128;
+
+    float a_exp = exp(A_log[hv]);
+    float dt_b  = dt_bias[hv];
+    const float q_scale = 0.08838834764831845f; // 1 / sqrt(128)
+
+    // Load S[hv, v, 0..127] ONCE from BF16 into FP32 registers via coalesced 256B block_read_us8.
+    long s_off = ((long)hv * 128 + v) * 128;
+    global ushort* s_ptr = S_state + s_off;
+    float8 s_row = q3_bf16_to_f32_8(intel_sub_group_block_read_us8(s_ptr));
+
+    for (int t = 0; t < M; ++t) {
+        global const ushort* row_qkv = qkv_conv + (long)t * c_qkv;
+        ushort8 qp = intel_sub_group_block_read_us8(row_qkv + (long)hk * 128);
+        float8 qv = q3_bf16_to_f32_8(qp);
+        ushort8 kp = intel_sub_group_block_read_us8(row_qkv + (long)(q_dim + hk * 128));
+        float8 kv = q3_bf16_to_f32_8(kp);
+
+        float q_sq = sub_group_reduce_add(dot8(qv, qv));
+        float k_sq = sub_group_reduce_add(dot8(kv, kv));
+        qv *= (rsqrt(q_sq + 1e-6f) * q_scale);
+        kv *= rsqrt(k_sq + 1e-6f);
+
+        float a_val = bf16_to_f32(ab_in[(long)t * ab_stride + hv]);
+        float b_val = bf16_to_f32(ab_in[(long)t * ab_stride + Hv + hv]);
+        float x_a   = a_val + dt_b;
+        float sp    = (x_a <= 20.0f) ? log(1.0f + exp(x_a)) : x_a;
+        float decay = exp(-a_exp * sp);
+        float beta  = 1.0f / (1.0f + exp(-b_val));
+
+        float v_val = bf16_to_f32(row_qkv[q_dim + k_dim + hv * 128 + v]);
+
+        s_row *= decay;
+        float kv_mem = sub_group_reduce_add(dot8(s_row, kv));
+        float delta  = (v_val - kv_mem) * beta;
+        s_row = fma((float8)(delta), kv, s_row);
+
+        if (write_out) {
+            float o_val = sub_group_reduce_add(dot8(s_row, qv));
+            if (lane == 0) {
+                o_out[(long)t * (Hv * 128) + hv * 128 + v] = f32_to_bf16(o_val);
+            }
+        }
+        if (t + 1 < M) {
+            s_row = q3_round_bf16_f8(s_row);
+        }
+    }
+
+    if (commit_state) {
+        intel_sub_group_block_write_us8(s_ptr, intel_convert_bfloat168_as_ushort8(s_row));
+    }
+}
+
 // 5. GDN Per-Head Gated RMSNorm (plain norm_w, NOT 1+w, norm_before_gate=True):
 //    y[v] = rmsnorm(o, eps) * norm_w[v] * silu(z[v])
 //    1 subgroup per head, 8 elements/lane via 256B block reads/writes: 0 SLM, 0 barriers, bit-exact 8-partial reduction.

@@ -42,28 +42,30 @@ inline uint64_t kv_chunks_for_bytes(uint64_t bytes, uint64_t chunk_bytes) {
 struct KvSlotGeometry {
     int qsa_layers = 0;       // QSA layers owned by this rank
     uint64_t kv_row_bytes = 0;    // K (or V) bytes per token in a QSA layer of this rank (heads x row data)
+    uint64_t kv_v_row_bytes = 0;  // V bytes per token when asymmetric (0 = same as kv_row_bytes)
     bool scaled = false;          // the KV format has scale rows (every format but BF16)
     uint64_t kv_scale_bytes = 0;  // scale bytes per token per K (or V)
     uint64_t idx_group_tokens = 1;  // indexer compress ratio
     uint64_t idx_group_bytes = 0;   // indexer pool bytes per compressed row
     bool mtp = false;             // this rank holds the MTP layer
     uint64_t mtp_row_bytes = 0;
+    uint64_t mtp_v_row_bytes = 0; // MTP V bytes per token when asymmetric (0 = same as mtp_row_bytes)
     uint64_t mtp_scale_bytes = 0;
 };
 
 inline std::vector<KvRangeShape> kv_slot_ranges(const KvSlotGeometry& g) {
     std::vector<KvRangeShape> out;
-    const auto layer = [&](uint64_t row, uint64_t scale) {
-        out.push_back({1, row});
-        out.push_back({1, row});
+    const auto layer = [&](uint64_t k_row, uint64_t v_row, uint64_t scale) {
+        out.push_back({1, k_row});
+        out.push_back({1, v_row ? v_row : k_row});
         out.push_back({g.idx_group_tokens, g.idx_group_bytes});
         if (g.scaled) {
             out.push_back({1, scale});
             out.push_back({1, scale});
         }
     };
-    for (int l = 0; l < g.qsa_layers; ++l) layer(g.kv_row_bytes, g.kv_scale_bytes);
-    if (g.mtp) layer(g.mtp_row_bytes, g.mtp_scale_bytes);
+    for (int l = 0; l < g.qsa_layers; ++l) layer(g.kv_row_bytes, g.kv_v_row_bytes, g.kv_scale_bytes);
+    if (g.mtp) layer(g.mtp_row_bytes, g.mtp_v_row_bytes, g.mtp_scale_bytes);
     return out;
 }
 

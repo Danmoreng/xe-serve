@@ -14,6 +14,7 @@
 #include <limits>
 #include <map>
 #include <stdexcept>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -592,6 +593,64 @@ struct StructuredOutput::State {
         return allowed;
     }
 
+    // Jump-forward reads the candidate set of a DFA state through this summary, so a state seen before answers
+    // |A| == 1 from at most kForcedTopK entries instead of a vocabulary scan. The first query of a state pays
+    // one candidates() walk, which a following mask() of that state reuses from mask_cache. A state's candidates
+    // depend only on the state, so a summary never expires; the schema check of status-2 candidates reads the
+    // current text and runs on every query.
+    static constexpr size_t kForcedTopK = 64;
+    struct ForcedSummary {
+        int plain = 0;                             // status-1 candidates: allowed unless they are EOS
+        bool wide = false;                         // more than kForcedTopK candidates
+        std::vector<std::pair<int, uint8_t>> few;  // every candidate when !wide
+    };
+    std::unordered_map<int, ForcedSummary> forced_summaries;
+
+    const ForcedSummary& forced_summary() {
+        if (const auto found = forced_summaries.find(current); found != forced_summaries.end()) return found->second;
+        const auto& ids = candidates();
+        ForcedSummary summary;
+        size_t total = 0;
+        for (int i = 0; i < (int)ids.size(); ++i) {
+            if (!ids[i]) continue;
+            summary.plain += ids[i] == 1;
+            if (++total <= kForcedTopK) summary.few.emplace_back(i, ids[i]);
+        }
+        if (total > kForcedTopK) {
+            summary.wide = true;
+            summary.few = {};
+        }
+        return forced_summaries.emplace(current, std::move(summary)).first->second;
+    }
+
+    // The single token mask() leaves finite in this state when it is not EOS, else -1. Mirrors mask() line by
+    // line for a logits row of at least vocabulary size.
+    int forced_token(const std::set<int>& eos) {
+        if (thinking || thinking_start >= 0) return -1;
+        const bool done = accepting(current) && grammar.documents_match(text);
+        // A complete document keeps every EOS id allowed (EOS is in A); a terminal one allows nothing else.
+        if (done && (dfa[current].stacks.size() == 1 || std::ranges::any_of(eos, [](int id) { return id >= 0; })))
+            return -1;
+        int found = -1, count = 0;
+        const auto visit = [&](int token, uint8_t status) {
+            if (eos.contains(token)) return true;
+            if (status == 2 && !grammar.documents_match(text + tok.decode_token_raw(token, true))) return true;
+            found = token;
+            return ++count < 2;
+        };
+        const auto& summary = forced_summary();
+        if (!summary.wide) {
+            for (const auto& [token, status] : summary.few)
+                if (!visit(token, status)) return -1;
+        } else {
+            // Each EOS id removes at most one status-1 candidate.
+            if (summary.plain - (int)eos.size() >= 2) return -1;
+            const auto& ids = candidates();
+            for (int i = 0; i < (int)ids.size(); ++i)
+                if (ids[i] && !visit(i, ids[i])) return -1;
+        }
+        return count == 1 ? found : -1;
+    }
 };
 
 StructuredConstraintSpec parse_response_format(const JsonVal& body) {
@@ -699,6 +758,41 @@ void StructuredOutput::mask(float* logits, int size, const std::set<int>& eos) {
     if (!done) for (int i : eos) if (i >= 0 && i < size) logits[i] = blocked;
     if (std::none_of(logits, logits + size, [](float v) { return std::isfinite(v); }))
         throw std::runtime_error("no valid token can continue the structured response");
+}
+
+bool StructuredOutput::can_jump_forward(bool reports_logprobs) const {
+    return !reports_logprobs && !state_->thinking && state_->thinking_start < 0;
+}
+
+std::vector<int> StructuredOutput::probe_forced_run(int max_run, const std::set<int>& eos) {
+    std::vector<int> run;
+    if (max_run <= 0 || !can_jump_forward(false)) return run;
+    const auto committed = save_state();
+    try {
+        for (int token; (int)run.size() < max_run && (token = state_->forced_token(eos)) >= 0;) {
+            run.push_back(token);
+            accept(token);
+        }
+    } catch (...) {
+        restore_state(committed);
+        throw;
+    }
+    restore_state(committed);
+    return run;
+}
+
+void StructuredOutput::commit_forced_run(std::span<const int> tokens, const std::set<int>& eos) {
+    const auto committed = save_state();
+    try {
+        for (const int token : tokens) {
+            if (state_->forced_token(eos) != token)
+                throw std::logic_error("jump-forward token is not forced by the committed grammar state");
+            accept(token);
+        }
+    } catch (...) {
+        restore_state(committed);
+        throw;
+    }
 }
 
 void StructuredOutput::accept(int token) {

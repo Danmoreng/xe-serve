@@ -5,8 +5,10 @@
 
 #include <memory>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 struct JsonVal;
 class Tokenizer;
@@ -49,6 +51,19 @@ public:
     void accept(int token);
     bool prefix_is_valid(std::string_view text);
     bool complete() const;
+
+    // Agentic Turbo jump-forward. A row is forced when mask() would leave exactly one finite logit and that
+    // token is not in `eos` (|A| == 1, EOS not in A): masked greedy and masked sampling both emit it with
+    // probability 1. Returns up to max_run such tokens in order, derived from the committed state only; the
+    // live state is unchanged on return. Empty while a reasoning block is open or a reasoning-start token is
+    // still allowed, so jump-forward starts only after the close tag.
+    std::vector<int> probe_forced_run(int max_run, const std::set<int>& eos);
+    // Accepts a run from probe_forced_run. Each token is derived again from the committed state; a token that
+    // is not the forced one throws std::logic_error and leaves the state as it was before the call.
+    void commit_forced_run(std::span<const int> tokens, const std::set<int>& eos);
+    // Jump-forward skips the target logits of forced rows: off when the response reports logprobs, and while
+    // reasoning is open or can still open.
+    bool can_jump_forward(bool reports_logprobs) const;
 
 private:
     struct State;

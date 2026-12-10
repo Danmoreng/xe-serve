@@ -770,6 +770,226 @@ DEFINE_ATTN_PREFILL_GQA_BF16(attn_prefill_gqa_bf16_d256, 2)
 DEFINE_ATTN_PREFILL_GQA_BF16(attn_prefill_gqa_bf16_d512, 4)
 
 
+
+// 5-xmx. Row-packed decode attention for BF16 KV. The eight GQA rows of one token share one
+//        K/V stream and exactly fill one 8-row DPAS tile, so each 16-key K/V tile is read once
+//        per (split, kv head, token) instead of once per query head. Only SG0/SG1 accumulate
+//        the two D halves; all 16 SGs stage the double-buffered SLM tiles. Intended for G=8,
+//        D=256 decode rows with num_splits > 1 (short direct rows stay on the scalar kernel).
+#define XMXA_KT 2048
+#define XMXA_VT 2048
+#define XMXA_XT 2048
+
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void attn_gqa_xmx_d256(
+    global const ushort* restrict q_in,
+    global const ushort* restrict k_cache,
+    global const ushort* restrict v_cache,
+    global const int* restrict positions,
+    global float* restrict mid_o,
+    global float* restrict mid_ml,
+    global ushort* restrict out_direct,
+    const int Hq,
+    const int Hkv,
+    const int D,
+    const int num_splits,
+    const int sliding_window,
+    const int ring_cap,
+    const float scale
+) {
+    const int sp   = (int)get_group_id(0);
+    const int hkv  = (int)get_group_id(1);
+    const int m    = (int)get_group_id(2);
+    const int sg   = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    const int G    = Hq / Hkv;
+    if (D != 256 || G != 8) return;
+
+    const int pos = positions[m];
+    int row_splits;
+    if (sliding_window > 0) {
+        row_splits = (pos < 128) ? 1 : 16;
+    } else {
+        row_splits = (pos < 128) ? 1 : ((pos < 2048) ? 8 : ((pos < 8192) ? 16 :
+                     ((pos < 32768) ? 32 : ((pos < 65536) ? 64 : 128))));
+    }
+    if (row_splits > num_splits) row_splits = num_splits;
+    if (sp >= row_splits) {
+        if (num_splits > 1 && sg == 0 && lane == 0) {
+            for (int r = 0; r < 8; ++r) {
+                const int hq = hkv * 8 + r;
+                const long base_ml = (((long)m * Hq + hq) * num_splits + sp) * 2;
+                mid_ml[base_ml]     = -1e30f;
+                mid_ml[base_ml + 1] = 0.0f;
+            }
+        }
+        return;
+    }
+    const int t_start = (sliding_window > 0 && pos + 1 > sliding_window) ? (pos + 1 - sliding_window) : 0;
+    const int t_end = pos + 1;
+    const int total_len = t_end - t_start;
+    const int chunk = (total_len + row_splits - 1) / row_splits;
+    const int s0 = t_start + sp * chunk;
+    int s1 = s0 + chunk;
+    if (s1 > t_end) s1 = t_end;
+
+    local uint  k_slm[2 * XMXA_KT] __attribute__((aligned(64)));
+    local uint  v_slm[2 * XMXA_VT] __attribute__((aligned(64)));
+    local float x_slm[2 * XMXA_XT] __attribute__((aligned(64)));
+
+    const float LOG2E = 1.4426950408889634f;
+    const int dh = sg;                 // valid only on compute SGs 0/1
+    const int vp = sg & 7;             // V staging key pair
+    const int vh = sg >> 3;            // V staging D half
+    const int kv_row = 512;            // BF16 bytes per (token, kv head)
+    const int kv_tok = Hkv * kv_row;
+    global const uchar* kc = (global const uchar*)k_cache + hkv * kv_row + sg * (kv_row >> 4);
+    global const uchar* vc = (global const uchar*)v_cache + hkv * kv_row + vh * (kv_row >> 1);
+
+    #define XMXA_TOKEN(TI) (s0 + (TI) * 16 + lane)
+    #define XMXA_VALID(TI) ((TI) < n_tiles && XMXA_TOKEN(TI) < s1)
+    #define XMXA_LOAD_K(TI) { \
+        const int _xt = XMXA_TOKEN(TI); \
+        if (XMXA_VALID(TI)) { \
+            const int _xs = (ring_cap > 0) ? (_xt % ring_cap) : _xt; \
+            kr = vload8(0, (global const uint*)(kc + (ulong)(uint)_xs * (ulong)(uint)kv_tok)); \
+        } else { \
+            kr = (uint8)(0u); \
+        } \
+    }
+    #define XMXA_LOAD_V(TI) { \
+        int _xta = s0 + (TI) * 16 + 2 * vp; \
+        int _xtb = _xta + 1; \
+        const bool _xva = ((TI) < n_tiles && _xta < s1); \
+        const bool _xvb = ((TI) < n_tiles && _xtb < s1); \
+        _xta = (ring_cap > 0) ? (_xta % ring_cap) : _xta; \
+        _xtb = (ring_cap > 0) ? (_xtb % ring_cap) : _xtb; \
+        va = _xva ? intel_sub_group_block_read_us8((global const ushort*)(vc + (ulong)(uint)_xta * (ulong)(uint)kv_tok)) : (ushort8)(0); \
+        vb = _xvb ? intel_sub_group_block_read_us8((global const ushort*)(vc + (ulong)(uint)_xtb * (ulong)(uint)kv_tok)) : (ushort8)(0); \
+    }
+    #define XMXA_STORE_K(B) \
+        intel_sub_group_block_write8(k_slm + (B) * XMXA_KT + sg * 128, kr)
+    #define XMXA_STORE_V(B) { \
+        local uint* _xvs = v_slm + (B) * XMXA_VT + vh * 1024 + vp * 16; \
+        intel_sub_group_block_write(_xvs +   0, as_uint((ushort2)(va.s0, vb.s0))); \
+        intel_sub_group_block_write(_xvs + 128, as_uint((ushort2)(va.s1, vb.s1))); \
+        intel_sub_group_block_write(_xvs + 256, as_uint((ushort2)(va.s2, vb.s2))); \
+        intel_sub_group_block_write(_xvs + 384, as_uint((ushort2)(va.s3, vb.s3))); \
+        intel_sub_group_block_write(_xvs + 512, as_uint((ushort2)(va.s4, vb.s4))); \
+        intel_sub_group_block_write(_xvs + 640, as_uint((ushort2)(va.s5, vb.s5))); \
+        intel_sub_group_block_write(_xvs + 768, as_uint((ushort2)(va.s6, vb.s6))); \
+        intel_sub_group_block_write(_xvs + 896, as_uint((ushort2)(va.s7, vb.s7))); \
+    }
+
+    const int span = max(0, s1 - s0);
+    const int n_tiles = (span + 15) >> 4;
+    uint8 kr = (uint8)(0u);
+    ushort8 va = (ushort8)(0), vb = (ushort8)(0);
+
+    // Eight Q rows are this token's eight GQA heads. SG0/SG1 hold one 128-dim half each.
+    short8 q0 = (short8)(0), q1 = (short8)(0), q2 = (short8)(0), q3 = (short8)(0);
+    short8 q4 = (short8)(0), q5 = (short8)(0), q6 = (short8)(0), q7 = (short8)(0);
+    if (sg < 2) {
+        #define XMXA_QN(N,R) q##N.s##R = (short)q_in[((long)m * Hq + hkv * 8 + (R)) * 256 + dh * 128 + 16 * (N) + lane];
+        #define XMXA_QR(R) { XMXA_QN(0,R) XMXA_QN(1,R) XMXA_QN(2,R) XMXA_QN(3,R) XMXA_QN(4,R) XMXA_QN(5,R) XMXA_QN(6,R) XMXA_QN(7,R) }
+        XMXA_QR(0) XMXA_QR(1) XMXA_QR(2) XMXA_QR(3)
+        XMXA_QR(4) XMXA_QR(5) XMXA_QR(6) XMXA_QR(7)
+        #undef XMXA_QR
+        #undef XMXA_QN
+    }
+
+    XMXA_LOAD_K(0); XMXA_STORE_K(0);
+    XMXA_LOAD_K(1); XMXA_STORE_K(1);
+    XMXA_LOAD_V(0); XMXA_STORE_V(0);
+    XMXA_LOAD_K(2);
+    XMXA_LOAD_V(1);
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    float8 o0 = (float8)(0.0f), o1 = (float8)(0.0f), o2 = (float8)(0.0f), o3 = (float8)(0.0f);
+    float8 o4 = (float8)(0.0f), o5 = (float8)(0.0f), o6 = (float8)(0.0f), o7 = (float8)(0.0f);
+    float8 lp = (float8)(0.0f);
+    float8 m_max = (float8)(-1e30f);
+    local const uint* kqp = k_slm + 1024 * dh;
+    local const uint* vqp = v_slm + 1024 * dh;
+    local uint* xwp = (local uint*)(x_slm + sg * 128);
+    local const uint* xrp = (local const uint*)(x_slm + (sg ^ 1) * 128);
+
+    for (int i = 0; i < n_tiles; ++i) {
+        const int cur = i & 1;
+        float8 sc = (float8)(0.0f);
+        if (sg < 2) {
+            local const uint* kb = kqp + cur * XMXA_KT;
+            #define XMXA_QK(N) sc = intel_sub_group_bf16_bf16_matrix_mad_k16(q##N, as_int8(intel_sub_group_block_read8(kb + ((N) << 7))), sc);
+            XMXA_QK(0) XMXA_QK(1) XMXA_QK(2) XMXA_QK(3) XMXA_QK(4) XMXA_QK(5) XMXA_QK(6) XMXA_QK(7)
+            #undef XMXA_QK
+            intel_sub_group_block_write8(xwp + cur * XMXA_XT, as_uint8(sc));
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        XMXA_STORE_K(cur);       // tile i+2, already in registers
+        XMXA_LOAD_K(i + 3);
+        XMXA_STORE_V(cur ^ 1);   // tile i+1, already in registers
+        XMXA_LOAD_V(i + 2);
+        if (sg < 2) {
+            sc += as_float8(intel_sub_group_block_read8(xrp + cur * XMXA_XT));
+            sc *= scale;
+            if (!XMXA_VALID(i)) sc = (float8)(-1e30f);
+            const int inc = (sc.s0 > m_max.s0) | (sc.s1 > m_max.s1) | (sc.s2 > m_max.s2) | (sc.s3 > m_max.s3) |
+                            (sc.s4 > m_max.s4) | (sc.s5 > m_max.s5) | (sc.s6 > m_max.s6) | (sc.s7 > m_max.s7);
+            if (sub_group_ballot(inc != 0).x != 0u) {
+                float8 nm;
+                nm.s0 = fmax(m_max.s0, sub_group_reduce_max(sc.s0)); nm.s1 = fmax(m_max.s1, sub_group_reduce_max(sc.s1));
+                nm.s2 = fmax(m_max.s2, sub_group_reduce_max(sc.s2)); nm.s3 = fmax(m_max.s3, sub_group_reduce_max(sc.s3));
+                nm.s4 = fmax(m_max.s4, sub_group_reduce_max(sc.s4)); nm.s5 = fmax(m_max.s5, sub_group_reduce_max(sc.s5));
+                nm.s6 = fmax(m_max.s6, sub_group_reduce_max(sc.s6)); nm.s7 = fmax(m_max.s7, sub_group_reduce_max(sc.s7));
+                const float8 al = select((float8)(1.0f), native_exp2((m_max - nm) * LOG2E), isgreater(nm, m_max));
+                m_max = nm;
+                o0 *= al; o1 *= al; o2 *= al; o3 *= al;
+                o4 *= al; o5 *= al; o6 *= al; o7 *= al;
+                lp *= al;
+            }
+            const float8 pp = native_exp2((sc - m_max) * LOG2E);
+            lp += pp;
+            const short8 pb = as_short8(intel_convert_bfloat168_as_ushort8(pp));
+            local const uint* vb_ = vqp + cur * XMXA_VT;
+            #define XMXA_PV(N) o##N = intel_sub_group_bf16_bf16_matrix_mad_k16(pb, as_int8(intel_sub_group_block_read8(vb_ + ((N) << 7))), o##N);
+            XMXA_PV(0) XMXA_PV(1) XMXA_PV(2) XMXA_PV(3) XMXA_PV(4) XMXA_PV(5) XMXA_PV(6) XMXA_PV(7)
+            #undef XMXA_PV
+        }
+    }
+
+    if (sg < 2) {
+        #define XMXA_ROW_OUT(R) { \
+            const int hq = hkv * 8 + (R); \
+            const float lr = sub_group_reduce_add(lp.s##R); \
+            if (num_splits == 1) { \
+                const float inv_l = (lr > 0.0f) ? (1.0f / lr) : 0.0f; \
+                intel_sub_group_block_write_us8(out_direct + ((long)m * Hq + hq) * 256 + dh * 128, (ushort8)( \
+                    f32_to_bf16(o0.s##R * inv_l), f32_to_bf16(o1.s##R * inv_l), f32_to_bf16(o2.s##R * inv_l), f32_to_bf16(o3.s##R * inv_l), \
+                    f32_to_bf16(o4.s##R * inv_l), f32_to_bf16(o5.s##R * inv_l), f32_to_bf16(o6.s##R * inv_l), f32_to_bf16(o7.s##R * inv_l))); \
+            } else { \
+                const long base_o = (((long)m * Hq + hq) * num_splits + sp) * 256; \
+                float8 rv = (float8)(o0.s##R, o1.s##R, o2.s##R, o3.s##R, o4.s##R, o5.s##R, o6.s##R, o7.s##R); \
+                intel_sub_group_block_write8((global uint*)(mid_o + base_o + dh * 128), as_uint8(rv)); \
+                if (dh == 0 && lane == 0) { \
+                    const long base_ml = (((long)m * Hq + hq) * num_splits + sp) * 2; \
+                    mid_ml[base_ml] = m_max.s##R; \
+                    mid_ml[base_ml + 1] = lr; \
+                } \
+            } \
+        }
+        XMXA_ROW_OUT(0) XMXA_ROW_OUT(1) XMXA_ROW_OUT(2) XMXA_ROW_OUT(3)
+        XMXA_ROW_OUT(4) XMXA_ROW_OUT(5) XMXA_ROW_OUT(6) XMXA_ROW_OUT(7)
+        #undef XMXA_ROW_OUT
+    }
+
+    #undef XMXA_STORE_V
+    #undef XMXA_STORE_K
+    #undef XMXA_LOAD_V
+    #undef XMXA_LOAD_K
+    #undef XMXA_VALID
+    #undef XMXA_TOKEN
+}
+
 // 6. Attention Split-KV Stage 2 Reduce (only launched when num_splits > 1)
 kernel void attn_gqa_bf16_stage2(
     global const float* restrict mid_o,

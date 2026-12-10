@@ -32,6 +32,10 @@
 #include "cli_repl.hpp"
 #include "qwen4_prefill_checkpoint.hpp"
 #include "qwen4_interleave_policy.hpp"
+#include "qwen4_layer_slice.hpp"
+#include "qwen4_swarm_scheduler.hpp"
+#include "qwen4_tp_int8.hpp"
+#include "qwen4_tp_ratio.hpp"
 #include "qwen4_verify_rows.hpp"
 #include <cmath>
 #include <optional>
@@ -163,31 +167,20 @@ static xe2::Gemma4Config read_gemma4_config(const std::string& model_dir) {
     return xe2::parse_gemma4_text_config(root.has("text_config") ? root.at("text_config") : root);
 }
 
-// Physical VRAM one Qwen4 serving slot maps at full max_seq under unified paged KV. Each full-attention layer (and the
-// MTP layer) reserves separate K, V, [K/V scale,] and indexer-pool ranges (Qwen4Engine::alloc_scratch_and_kv), and each
-// range maps whole 2 MiB chunks, so the bytes round up per range.
-static uint64_t qwen4_paged_kv_slot_bytes(const std::string& model_dir, int max_seq, xe2::Q4KvQuant kv_quant, bool with_mtp) {
+// Physical VRAM one Qwen4 serving slot maps at full max_seq under unified paged KV (byte model: q4_kv_slot_bytes).
+static uint64_t qwen4_paged_kv_slot_bytes(const std::string& model_dir, int max_seq, xe2::Q4KvLayout kv_layout, bool with_mtp) {
     const std::string cfg_path = model_dir + "/config.json";
     std::ifstream ifs(cfg_path);
     if (!ifs) throw std::runtime_error("Cannot open " + cfg_path);
     const JsonVal root = JsonParser::parse(std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>()));
     const JsonVal& tc = root.has("text_config") ? root.at("text_config") : root;
-    uint64_t n_attn = with_mtp ? 1 : 0;
-    for (const auto& lt : tc.at("layer_types").arr) n_attn += (lt.as_str() == "linear_attention") ? 0 : 1;
-    const uint64_t kv_heads = (uint64_t)tc.at("num_key_value_heads").as_int();
-    const uint64_t head_dim = (uint64_t)tc.at("head_dim").as_int();
-    const uint64_t idx_dim  = tc.has("indexer_head_dim") ? (uint64_t)tc.at("indexer_head_dim").as_int() : 128;
-    const uint64_t idx_cr   = tc.has("indexer_compress_ratio") ? (uint64_t)tc.at("indexer_compress_ratio").as_int() : 4;
-    constexpr uint64_t kChunk = 2ULL << 20;
-    auto mapped = [](uint64_t b) { return (b + kChunk - 1) / kChunk * kChunk; };
-    const uint64_t seq = (uint64_t)max_seq;
-    const auto kv_r = xe2::q4_kv_row(kv_quant, (int)head_dim);
-    const uint64_t kv_bytes = seq * kv_heads * kv_r.data;
-    const uint64_t sc_bytes = seq * kv_heads * kv_r.scale;
-    const uint64_t per_layer = 2 * mapped(kv_bytes) +
-                               (sc_bytes ? 2 * mapped(sc_bytes) : 0ULL) +
-                               mapped((seq + idx_cr - 1) / idx_cr * idx_dim * 2);
-    return n_attn * per_layer;
+    std::vector<bool> is_linear;
+    for (const auto& lt : tc.at("layer_types").arr) is_linear.push_back(lt.as_str() == "linear_attention");
+    const xe2::Q4KvGeometry geom = xe2::q4_kv_geometry(
+        is_linear, (uint32_t)tc.at("num_key_value_heads").as_int(), (uint32_t)tc.at("head_dim").as_int(),
+        tc.has("indexer_head_dim") ? (uint32_t)tc.at("indexer_head_dim").as_int() : 128u,
+        tc.has("indexer_compress_ratio") ? (uint32_t)tc.at("indexer_compress_ratio").as_int() : 4u, with_mtp);
+    return xe2::q4_kv_slot_bytes(geom, kv_layout, (uint64_t)max_seq).total();
 }
 
 static xe2::SamplingParams load_model_card_sampling(const std::string& model_dir) {
@@ -2582,13 +2575,19 @@ public:
     EngineT& engine_;
     int max_slots_;
     int prefill_chunk_;
+    int prefill_layer_slice_ = 0;
     int mtp_k_;
     xe2::Qwen4InterleavePolicy interleave_;
+    xe2::PrefillSliceState active_slice_;
+    std::shared_ptr<Job> sliced_job_;
+    int sliced_eff_chunk_ = 0;
+    bool sliced_is_last_ = false;
     std::set<int> eos_ids_;
     xe2::Q4PrefixCache* prefix_cache_ = nullptr;
     xe2::Qwen4VisionEncoder* vision_encoder_ = nullptr;
-    std::array<xe2::Qwen4DFlash2Drafter*, 4> drafters_;
+    std::array<xe2::Qwen4DFlash2Drafter*, xe2::kSwarmMaxSlots> drafters_;
     int dflash_k_;
+    xe2::SwarmRoundState swarm_state_;
     std::vector<xe2::Q4LiveSlotState> slot_live_;
     uint64_t slot_tick_ = 0;
     std::mutex mu_;
@@ -2613,11 +2612,26 @@ public:
     Qwen4BatchScheduler(EngineT& engine, int max_slots, int prefill_chunk, int mtp_k,
                         const std::set<int>& eos_ids, xe2::Q4PrefixCache* prefix_cache = nullptr,
                         xe2::Qwen4VisionEncoder* vision_encoder = nullptr, int decode_steps_per_prefill = 1,
-                        std::array<xe2::Qwen4DFlash2Drafter*, 4> drafters = {}, int dflash_k = 0)
+                        std::array<xe2::Qwen4DFlash2Drafter*, xe2::kSwarmMaxSlots> drafters = {}, int dflash_k = 0,
+                        int prefill_layer_slice = 0)
         : engine_(engine), max_slots_(std::min(max_slots, 32)),
-          prefill_chunk_(prefill_chunk), mtp_k_(mtp_k), interleave_{std::max(1, decode_steps_per_prefill)}, eos_ids_(eos_ids),
+          prefill_chunk_(prefill_chunk), prefill_layer_slice_(prefill_layer_slice), mtp_k_(mtp_k),
+          interleave_{std::max(1, decode_steps_per_prefill)}, eos_ids_(eos_ids),
           prefix_cache_(prefix_cache), vision_encoder_(vision_encoder),
           drafters_(drafters), dflash_k_(dflash_k), slot_live_((size_t)std::min(max_slots, 32)) {
+        if (prefill_layer_slice_ < 0 || prefill_layer_slice_ > xe2::kQ4MaxLayerSlice) {
+            throw std::runtime_error("Fail-closed: --prefill-layer-slice must be in 0.." +
+                                     std::to_string(xe2::kQ4MaxLayerSlice));
+        }
+        if (prefill_layer_slice_ > 0 && prefill_layer_slice_ > engine_.cfg_.num_layers) {
+            throw std::runtime_error("Fail-closed: --prefill-layer-slice (" + std::to_string(prefill_layer_slice_) +
+                                     ") exceeds model num_layers (" + std::to_string(engine_.cfg_.num_layers) + ")");
+        }
+        if (drafters_[0] && (max_slots_ > xe2::kSwarmMaxSlots || engine_.max_decode_batch_ < max_slots_)) {
+            throw std::runtime_error("Fail-closed: batched --dflash needs " + std::to_string(max_slots_) +
+                                     " slot(s) <= " + std::to_string(xe2::kSwarmMaxSlots) + " and <= the decode batch (" +
+                                     std::to_string(engine_.max_decode_batch_) + ")");
+        }
         engine_.init_slot_pool(max_slots_);
         worker_ = std::thread([this]() { run_loop(); });
     }
@@ -2773,6 +2787,11 @@ private:
     }
 
     void finish_job(std::shared_ptr<Job>& j, std::vector<int>& free_slots, std::exception_ptr error = {}) {
+        if (sliced_job_ && sliced_job_->slot_id == j->slot_id) {
+            active_slice_.abort();
+            sliced_job_.reset();
+            engine_.abort_prefill_layer_slice();
+        }
         engine_.drain_deferred();
         engine_.flush_async_prefix_entry();
         if (error) {
@@ -2841,7 +2860,7 @@ private:
     bool run_dflash_round(std::vector<std::shared_ptr<Job>>& active, const std::vector<size_t>& indices,
                           std::vector<int>& free_slots) requires std::is_same_v<EngineT, xe2::Qwen4Engine> {
         const int slots = (int)indices.size();
-        if (slots < 1 || slots > 4) return false;
+        if (slots < 1 || slots > xe2::kSwarmMaxSlots) return false;
         const int drafting_slots = (int)std::count_if(indices.begin(), indices.end(),
                                                       [&](size_t i) { return active[i]->dflash != nullptr; });
         if (!drafting_slots) return false;
@@ -2849,8 +2868,9 @@ private:
         const uint64_t rec0 = engine_.graph_records();
         const auto t_round0 = std::chrono::steady_clock::now();
 
-        constexpr int max_rows = 32;
-        constexpr int max_draft_k = 7;
+        constexpr int max_rows = xe2::kMaxMultiSlotVerifyM;
+        constexpr int max_draft_k = xe2::kSwarmMaxDraftK;
+        constexpr int max_lanes = xe2::kSwarmMaxSlots;
         struct Draft {
             int row = 0;
             int k = 0;
@@ -2859,11 +2879,25 @@ private:
             std::array<int, max_draft_k * 64> ids;
             std::array<float, max_draft_k * 64> probs;
         };
-        std::array<Draft, 4> drafts;
+        std::array<Draft, max_lanes> drafts;
         std::array<int, max_rows> slot_ids{}, tokens{}, positions{}, next{};
         std::array<int, max_rows * 64> topk_ids{};
         std::array<float, max_rows * 64> topk_vals{};
-        const int cap = xe2::q4_spec_draft_cap(engine_.max_decode_batch_, slots, drafting_slots);
+
+        // Row budget: anchor per slot + k_i drafts, sum(1 + k_i) <= min(max_decode_batch_, 32).
+        std::array<int8_t, max_lanes> k_want;
+        k_want.fill(-1);
+        for (int i = 0; i < slots; ++i) {
+            const auto& j = *active[indices[i]];
+            if (!j.dflash) continue;
+            const int k = j.thinking_budget.must_force_close() ? 0
+                        : std::min({dflash_k_, j.dflash->max_draft(), max_draft_k,
+                                    j.req.max_tokens - j.completion_tokens - 1, engine_.max_seq_ - j.cur_pos - 2});
+            k_want[i] = (int8_t)std::max(0, k);
+        }
+        const auto plan = xe2::plan_swarm_round(xe2::SwarmCaps{}, engine_.max_decode_batch_,
+                                                (uint16_t)((1u << slots) - 1u), k_want, swarm_state_);
+        if (plan.rows == 0) return false;
         int rows = 0;
         bool need_topk = false, need_full_vocab = false;
 
@@ -2874,10 +2908,8 @@ private:
             auto& j = *active[indices[i]];
             auto& draft = drafts[i];
             if (auto* df = j.dflash) {
-                const int k = std::min({cap, dflash_k_, df->max_draft(), max_draft_k,
-                                        j.req.max_tokens - j.completion_tokens - 1,
-                                        engine_.max_seq_ - j.cur_pos - 2});
-                if (k > 0 && !j.thinking_budget.must_force_close()) {
+                const int k = plan.k_plan[i];
+                if (k > 0) {
                     draft.k_prop = k;
                     draft.selector_k = df->cfg().selector_top_k;
                     any_propose_ran = true;
@@ -2934,8 +2966,8 @@ private:
         int active_drafting = 0;
         for (int i = 0; i < slots; ++i) active_drafting += (drafts[i].k > 0) ? 1 : 0;
         const bool shared_verify = (slots >= 2 && active_drafting >= 2);
-        std::array<bool, 4> finished{};
-        std::array<std::exception_ptr, 4> errors{};
+        std::array<bool, max_lanes> finished{};
+        std::array<std::exception_ptr, max_lanes> errors{};
         for (int i = 0; i < slots; ++i) {
             auto& j = *active[indices[i]];
             const auto& draft = drafts[i];
@@ -3376,7 +3408,7 @@ private:
                         for (size_t fi = 0; fi < free_slots.size(); ++fi) {
                             int sid = free_slots[fi];
                             int mlen = slot_live_[(size_t)sid].match_strict_prefix(
-                                job->req.prompt_ids, want_mtp, want_dflash, job->vision.keys);
+                                job->req.prompt_ids, want_mtp, want_dflash, job->vision.keys, engine_.gdn_state_dtype());
                             if (mlen > best_live_len) {
                                 best_live_len = mlen;
                                 best_live_idx = (int)fi;
@@ -3389,7 +3421,7 @@ private:
                     if (pc_on) {
                         snap = prefix_cache_->find_best(job->req.prompt_ids, want_mtp, want_dflash,
                                                         xe2::q4_request_split(job->req.prompt_ids, job->req.system_prefix_tokens),
-                                                        job->vision.keys);
+                                                        job->vision.keys, engine_.gdn_state_dtype());
                         if (snap) snap_len = (int)snap->tokens.size();
                     }
 
@@ -3449,7 +3481,7 @@ private:
                                 prefix_cache_->diagnose_miss(
                                     job->req.prompt_ids, want_mtp, want_dflash,
                                     xe2::q4_request_split(job->req.prompt_ids, job->req.system_prefix_tokens),
-                                    job->vision.keys, job->cache_miss_pos, job->cache_miss_reason);
+                                    job->vision.keys, job->cache_miss_pos, job->cache_miss_reason, engine_.gdn_state_dtype());
                             }
                         }
                         if (auto* df = job->dflash) {
@@ -3517,14 +3549,39 @@ private:
                 if (has_long_pre && best_short < active.size()) priority_prefill_idx = best_short;
             }
 
-            // One pass from the cursor: the first prefilling job found takes this chunk.
+            // One pass from the cursor: the first prefilling job found takes this chunk (or resumes its
+            // paused layer slice when --prefill-layer-slice > 0, yielding between slices so decoding slots
+            // never stall behind a full 40-layer chunk).
             for (size_t scan = 0; run_prefill && scan < active.size(); ++scan) {
-                size_t i = (priority_prefill_idx < active.size() && scan == 0)
-                           ? priority_prefill_idx
-                           : ((prefill_cursor + scan) % active.size());
+                size_t i = active.size();
+                if (active_slice_.in_flight()) {
+                    for (size_t k = 0; k < active.size(); ++k) {
+                        if (active[k] == sliced_job_) { i = k; break; }
+                    }
+                    if (i == active.size()) {
+                        active_slice_.abort();
+                        sliced_job_.reset();
+                        engine_.abort_prefill_layer_slice();
+                        break;
+                    }
+                } else {
+                    i = (priority_prefill_idx < active.size() && scan == 0)
+                        ? priority_prefill_idx
+                        : ((prefill_cursor + scan) % active.size());
+                }
                 auto& j = active[i];
-                if (!j->prefilling) continue;
-                if (priority_prefill_idx == active.size()) prefill_cursor = (i + 1) % active.size();
+                if (!j->prefilling) {
+                    if (active_slice_.in_flight()) {
+                        active_slice_.abort();
+                        sliced_job_.reset();
+                        engine_.abort_prefill_layer_slice();
+                        break;
+                    }
+                    continue;
+                }
+                if (!active_slice_.in_flight() && priority_prefill_idx == active.size()) {
+                    prefill_cursor = (i + 1) % active.size();
+                }
                 if (j->cancelled.load(std::memory_order_relaxed)) {
                     j->finish_reason = "stop";
                     finish_job(j, free_slots);
@@ -3535,28 +3592,72 @@ private:
                 engine_.select_slot(j->slot_id);
                 if (j->vision.context.active()) engine_.set_vision_context(j->vision.context);
                 int n_prompt = (int)j->req.prompt_ids.size();
-                // Keep DFlash prefill chunking stable across C=1 and C=2. Changing QSA
-                // prefill shapes when the other slot starts decoding can change vision logits.
-                const int eff_chunk = has_decoding && !j->dflash ? std::min(prefill_chunk_, 512) : prefill_chunk_;
                 const xe2::Q4PrefillCheckpoint checkpoint(
                     j->tier2.system_len == 0 ? prefix_cache_ : nullptr,
                     j->req.prompt_ids, j->cached_tokens, j->vision.keys);
-                int ch = (j->tier2.system_len > 0)
-                    ? j->tier2.clamp_chunk_end(j->prefill_pos, std::min(eff_chunk, n_prompt - j->prefill_pos))
-                    : checkpoint.chunk_size(j->prefill_pos, eff_chunk);
-                if (prefix_cache_ && prefix_cache_->enabled()) {
-                    ch = xe2::q4_vision_chunk_tokens(
-                        j->prefill_pos, ch, eff_chunk, j->vision.keys, j->mtp_ready, j->tier2,
-                        [&](int len) {
-                            const size_t draft_bytes = j->dflash ? j->dflash->kv_snapshot_bytes(len) : 0;
-                            return engine_.prefix_snapshot_bytes(len, j->mtp_ready) + draft_bytes <= prefix_cache_->max_bytes();
-                        });
-                }
-                bool is_last = (j->prefill_pos + ch == n_prompt);
-                for (int k = 0; k < ch; ++k) pos_buf[k] = j->prefill_pos + k;
+                int eff_chunk = 0;
+                int ch = 0;
+                bool is_last = false;
                 int out_tok = 0;
-                engine_.forward_batch(&j->req.prompt_ids[j->prefill_pos], pos_buf.data(), ch,
-                                      is_last ? &out_tok : nullptr, is_last, nullptr, false);
+                if (prefill_layer_slice_ > 0) {
+                    if (!active_slice_.in_flight()) {
+                        // Keep DFlash prefill chunking stable across C=1 and C=2.
+                        eff_chunk = has_decoding && !j->dflash ? std::min(prefill_chunk_, 512) : prefill_chunk_;
+                        ch = (j->tier2.system_len > 0)
+                            ? j->tier2.clamp_chunk_end(j->prefill_pos, std::min(eff_chunk, n_prompt - j->prefill_pos))
+                            : checkpoint.chunk_size(j->prefill_pos, eff_chunk);
+                        if (prefix_cache_ && prefix_cache_->enabled()) {
+                            ch = xe2::q4_vision_chunk_tokens(
+                                j->prefill_pos, ch, eff_chunk, j->vision.keys, j->mtp_ready, j->tier2,
+                                [&](int len) {
+                                    const size_t draft_bytes = j->dflash ? j->dflash->kv_snapshot_bytes(len) : 0;
+                                    return engine_.prefix_snapshot_bytes(len, j->mtp_ready) + draft_bytes <= prefix_cache_->max_bytes();
+                                });
+                        }
+                        is_last = (j->prefill_pos + ch == n_prompt);
+                        active_slice_.begin_chunk(j->slot_id, j->prefill_pos, j->prefill_pos + ch,
+                                                  engine_.cfg_.num_layers, prefill_layer_slice_, is_last,
+                                                  engine_.cfg_.ple_layer_idx);
+                        sliced_job_ = j;
+                        sliced_eff_chunk_ = eff_chunk;
+                        sliced_is_last_ = is_last;
+                    } else {
+                        eff_chunk = sliced_eff_chunk_;
+                        ch = active_slice_.token_end - active_slice_.token_begin;
+                        is_last = sliced_is_last_;
+                    }
+                    const xe2::LayerSlicePlan plan = active_slice_.next_slice();
+                    for (int k = 0; k < ch; ++k) pos_buf[k] = plan.token_begin + k;
+                    const bool want_lm = plan.is_last_slice && is_last;
+                    engine_.prefill_chunk_layer_slice(&j->req.prompt_ids[plan.token_begin], pos_buf.data(), ch,
+                                                      plan.layer_begin, plan.layer_end,
+                                                      want_lm ? &out_tok : nullptr, want_lm, nullptr, true);
+                    active_slice_.complete_slice(plan);
+                    if (!plan.is_last_slice) {
+                        // Yield to decoding slots after this layer slice (~3.5 ms/layer) for <= 15 ms p99 TBT.
+                        break;
+                    }
+                    sliced_job_.reset();
+                } else {
+                    // Keep DFlash prefill chunking stable across C=1 and C=2. Changing QSA
+                    // prefill shapes when the other slot starts decoding can change vision logits.
+                    eff_chunk = has_decoding && !j->dflash ? std::min(prefill_chunk_, 512) : prefill_chunk_;
+                    ch = (j->tier2.system_len > 0)
+                        ? j->tier2.clamp_chunk_end(j->prefill_pos, std::min(eff_chunk, n_prompt - j->prefill_pos))
+                        : checkpoint.chunk_size(j->prefill_pos, eff_chunk);
+                    if (prefix_cache_ && prefix_cache_->enabled()) {
+                        ch = xe2::q4_vision_chunk_tokens(
+                            j->prefill_pos, ch, eff_chunk, j->vision.keys, j->mtp_ready, j->tier2,
+                            [&](int len) {
+                                const size_t draft_bytes = j->dflash ? j->dflash->kv_snapshot_bytes(len) : 0;
+                                return engine_.prefix_snapshot_bytes(len, j->mtp_ready) + draft_bytes <= prefix_cache_->max_bytes();
+                            });
+                    }
+                    is_last = (j->prefill_pos + ch == n_prompt);
+                    for (int k = 0; k < ch; ++k) pos_buf[k] = j->prefill_pos + k;
+                    engine_.forward_batch(&j->req.prompt_ids[j->prefill_pos], pos_buf.data(), ch,
+                                          is_last ? &out_tok : nullptr, is_last, nullptr, false);
+                }
                 if (auto* df = j->dflash) {
                     const int end = j->prefill_pos + ch;
                     const bool df_cache = prefix_cache_ && prefix_cache_->enabled();
@@ -3614,6 +3715,7 @@ private:
                         sl.images = j->vision.keys;
                         sl.has_mtp = j->mtp_ready;
                         sl.has_dflash = j->dflash != nullptr;
+                        sl.gdn_state_dtype = engine_.gdn_state_dtype();
                         sl.valid = true;
                         sl.last_used_tick = ++slot_tick_;
                         if (j->dflash) {
@@ -3677,6 +3779,95 @@ private:
             interleave_.on_decode();
 
             int M = (int)dec_indices.size();
+            // Agentic Turbo jump-forward (opt-in via XE_STRUCTURED_SPEC=1): batch-feed grammar-forced runs
+            // (p = 1.0, not EOS, outside reasoning, no logprobs) in exact M <= 8 chunks.
+            {
+                bool any_forced = false;
+                std::vector<std::pair<size_t, std::exception_ptr>> forced_done;
+                for (size_t idx : dec_indices) {
+                    auto& j = active[idx];
+                    if (!xe2::agentic_turbo_enabled(j->req.structured.get())) continue;
+                    const int remaining = j->req.max_tokens - j->completion_tokens;
+                    if (remaining <= 0 || j->cur_pos >= engine_.max_seq_) continue;
+                    ensure_full_rows(1);
+                    xe2::ForcedRunStep step;
+                    try {
+                        step = xe2::step_forced_run(
+                            j->cur_tok, j->cur_pos, remaining, engine_.max_seq_,
+                            j->sampler, j->req.sampling, j->req.structured.get(), eos_ids_,
+                            &j->thinking_budget, full_logits.data(), vocab_size,
+                            [&](const int* f_toks, const int* f_pos, int fm, float* out_last_logits) {
+                                engine_.drain_deferred();
+                                engine_.select_slot(j->slot_id);
+                                if constexpr (!std::is_same_v<EngineT, xe2::Qwen4PPGroup>) {
+                                    if (j->mtp_ready && !j->mtp_last_toks.empty()) {
+                                        engine_.copy_slot_mtp_h(j->slot_id, (int)j->mtp_last_toks.size());
+                                        engine_.mtp_forward(j->mtp_last_toks.data(), j->mtp_last_pos.data(),
+                                                            (int)j->mtp_last_toks.size(), true, nullptr, false, false);
+                                        j->mtp_last_toks.clear();
+                                        j->mtp_last_pos.clear();
+                                    }
+                                }
+                                if constexpr (std::is_same_v<EngineT, xe2::Qwen4PPGroup>) {
+                                    engine_.forward_batch(f_toks, f_pos, fm, nullptr, true, out_last_logits, /*is_verify=*/false);
+                                } else {
+                                    if (fm == 1) {
+                                        engine_.forward_batch(f_toks, f_pos, 1, nullptr, true, out_last_logits, /*is_verify=*/false);
+                                    } else {
+                                        engine_.forward_batch(f_toks, f_pos, fm, nullptr, true, out_last_logits, /*is_verify=*/true);
+                                        engine_.commit_verify(f_toks, f_pos[0], fm, /*defer=*/false);
+                                    }
+                                    if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
+                                        if (j->dflash) j->dflash->ingest_context(f_pos[0], fm, 0, /*defer=*/false);
+                                    }
+                                }
+                            },
+                            std::min(xe2::kAgenticTurboMaxBatch, engine_.max_decode_batch_));
+                    } catch (...) {
+                        any_forced = true;
+                        forced_done.emplace_back(idx, std::current_exception());
+                        continue;
+                    }
+                    if (!step.active()) continue;
+                    any_forced = true;
+                    auto& live = slot_live_[(size_t)j->slot_id];
+                    if (live.valid) {
+                        live.tokens.insert(live.tokens.end(), step.input_tokens.begin(), step.input_tokens.end());
+                    }
+                    if (j->mtp_ready) {
+                        j->mtp_primed = true;
+                        j->mtp_last_toks = step.emitted_tokens;
+                        j->mtp_last_pos = step.input_positions;
+                    }
+                    j->cur_pos += step.batch_size();
+                    j->cur_tok = step.next_token();
+                    j->spec_drafted += step.forced_count;
+                    j->spec_accepted += step.forced_count;
+                    const int n_emit = (int)step.emitted_tokens.size();
+                    for (int d = 0; d < n_emit; ++d) {
+                        const int tok = step.emitted_tokens[(size_t)d];
+                        j->record_generated_token();
+                        const bool eos = j->req.stop_on_eos && eos_ids_.count(tok) > 0;
+                        const bool keep = !eos && j->enqueue_token(tok);
+                        const bool length = j->completion_tokens >= j->req.max_tokens ||
+                                            (d + 1 == n_emit && j->cur_pos >= engine_.max_seq_);
+                        if (eos || !keep || length) {
+                            if (d + 1 < n_emit || (!keep && !eos)) live.invalidate();
+                            j->finish_reason = !eos && length ? "length" : "stop";
+                            forced_done.emplace_back(idx, std::exception_ptr{});
+                            break;
+                        }
+                    }
+                }
+                if (any_forced) {
+                    for (int k = (int)forced_done.size() - 1; k >= 0; --k) {
+                        const auto& [idx, error] = forced_done[(size_t)k];
+                        finish_job(active[idx], free_slots, error);
+                        active.erase(active.begin() + (ptrdiff_t)idx);
+                    }
+                    continue;
+                }
+            }
             if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
                 if (drafters_[0] && run_dflash_round(active, dec_indices, free_slots)) continue;
             }
@@ -3927,6 +4118,9 @@ private:
                 // isolates one victim first; every other exception still fails the whole batch turn closed.
                 std::exception_ptr ep = std::current_exception();
                 if (handle_kv_pool_exhaustion(active, free_slots, ep)) continue;
+                active_slice_.abort();
+                sliced_job_.reset();
+                engine_.abort_prefill_layer_slice();
                 if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
                     try { engine_.drain_deferred(); } catch (...) {}
                 }
@@ -3962,7 +4156,8 @@ static int run_qwen4_session(EngineT& engine,
                              xe2::Q4PrefixCache* prefix_cache = nullptr,
                              xe2::Q4LiveSlotState* live_state = nullptr,
                              Qwen4PromptVision* vision = nullptr,
-                             int system_prefix_tokens = 0) {
+                             int system_prefix_tokens = 0,
+                             int prefill_layer_slice = 0) {
     if (!xe2::structured_spec_allowed(io.structured) || sp.reports_logprobs()) mtp_k = 0;
     const bool use_mtp_early = (mtp_k > 0 && engine.cfg_.has_mtp);
     const std::span<const xe2::Qwen4ImageKey> image_keys = vision ? std::span<const xe2::Qwen4ImageKey>(vision->keys)
@@ -3971,9 +4166,9 @@ static int run_qwen4_session(EngineT& engine,
     int cached_tokens = 0;
     const bool pc_on = (prefix_cache != nullptr && prefix_cache->enabled() && dump_logits_path.empty());
     if (pc_on) {
-        int live_len = live_state ? live_state->match_strict_prefix(prompt, use_mtp_early, false, image_keys) : 0;
+        int live_len = live_state ? live_state->match_strict_prefix(prompt, use_mtp_early, false, image_keys, engine.gdn_state_dtype()) : 0;
         auto snap = prefix_cache->find_best(prompt, use_mtp_early, false,
-                                            xe2::q4_request_split(prompt, system_prefix_tokens), image_keys);
+                                            xe2::q4_request_split(prompt, system_prefix_tokens), image_keys, engine.gdn_state_dtype());
         if (live_state) live_state->invalidate();
         int snap_len = snap ? (int)snap->tokens.size() : 0;
         if (live_len >= snap_len && live_len > 0) {
@@ -3993,7 +4188,7 @@ static int run_qwen4_session(EngineT& engine,
                 io.stats->prefix_result = PrefixCacheResult::Miss;
                 prefix_cache->diagnose_miss(prompt, use_mtp_early, false,
                                             xe2::q4_request_split(prompt, system_prefix_tokens),
-                                            image_keys, io.stats->cache_miss_pos, io.stats->cache_miss_reason);
+                                            image_keys, io.stats->cache_miss_pos, io.stats->cache_miss_reason, engine.gdn_state_dtype());
             }
             prefix_cache->misses += 1;
         }
@@ -4041,7 +4236,7 @@ static int run_qwen4_session(EngineT& engine,
     const xe2::Q4PrefillCheckpoint checkpoint((pc_on && plan.system_len == 0) ? prefix_cache : nullptr, prompt, cached_tokens, image_keys);
     while (pos < n_prompt) {
         if (prefill_aborted(io, pos, n_prompt, t_pre0, cached_tokens)) return 0;
-        if (engine.can_layer_major_prefill() && !(vision && vision->context.active()) && !pc_on) {
+        if (prefill_layer_slice == 0 && engine.can_layer_major_prefill() && !(vision && vision->context.active()) && !pc_on) {
             const int lm_n = use_mtp ? (n_prompt - pos - 1) : (n_prompt - pos);
             const bool lm_want_lm = !use_mtp;
             const bool want_full_logits = lm_want_lm && (!dump_logits_path.empty() || (do_sample && !use_gpu_topk));
@@ -4085,7 +4280,7 @@ static int run_qwen4_session(EngineT& engine,
         if (pc_on) chunk = xe2::q4_vision_chunk_tokens(pos, chunk, prefill_chunk, image_keys, use_mtp, plan, snapshot_fits);
         bool is_last = (pos + chunk == n_prompt);
         for (int i = 0; i < chunk; ++i) positions_buf[i] = pos + i;
-        if (!is_last) {
+        if (!is_last && prefill_layer_slice == 0) {
             const int next_pos = pos + chunk;
             int next_chunk = (plan.system_len > 0)
                 ? plan.clamp_chunk_end(next_pos, std::min(prefill_chunk, n_prompt - next_pos))
@@ -4095,11 +4290,27 @@ static int run_qwen4_session(EngineT& engine,
         }
         int out_tok = 0;
         bool need_full_logits = is_last && (!dump_logits_path.empty() || (do_sample && !use_gpu_topk));
-        engine.forward_batch(&prompt[pos], positions_buf.data(), chunk,
-                             is_last ? &out_tok : nullptr,
-                             /*compute_lm_head=*/is_last,
-                             need_full_logits ? logits_host.data() : nullptr,
-                             /*is_verify=*/false, /*compute_topk=*/use_gpu_topk);
+        if (prefill_layer_slice > 0) {
+            xe2::PrefillSliceState sl;
+            sl.begin_chunk(0, pos, pos + chunk, engine.cfg_.num_layers, prefill_layer_slice, is_last,
+                           engine.cfg_.ple_layer_idx);
+            while (sl.in_flight()) {
+                const xe2::LayerSlicePlan sp_slice = sl.next_slice();
+                const bool want_lm = sp_slice.is_last_slice && is_last;
+                engine.prefill_chunk_layer_slice(&prompt[pos], positions_buf.data(), chunk,
+                                                 sp_slice.layer_begin, sp_slice.layer_end,
+                                                 want_lm ? &out_tok : nullptr, want_lm,
+                                                 (want_lm && need_full_logits) ? logits_host.data() : nullptr,
+                                                 /*compute_topk=*/use_gpu_topk);
+                sl.complete_slice(sp_slice);
+            }
+        } else {
+            engine.forward_batch(&prompt[pos], positions_buf.data(), chunk,
+                                 is_last ? &out_tok : nullptr,
+                                 /*compute_lm_head=*/is_last,
+                                 need_full_logits ? logits_host.data() : nullptr,
+                                 /*is_verify=*/false, /*compute_topk=*/use_gpu_topk);
+        }
         if (is_last) {
             if (!dump_logits_path.empty()) {
                 std::ofstream ofs(dump_logits_path, std::ios::binary);
@@ -4168,6 +4379,7 @@ static int run_qwen4_session(EngineT& engine,
         live_state->images.assign(image_keys.begin(), image_keys.end());
         live_state->has_mtp = use_mtp;
         live_state->has_dflash = false;
+        live_state->gdn_state_dtype = engine.gdn_state_dtype();
         live_state->valid = true;
     }
     if (pc_on && plan.system_len > 0 && prefix_cache->should_save(n_prompt, cached_tokens) && plan.keep_end_entry(n_prompt) &&
@@ -4192,6 +4404,56 @@ static int run_qwen4_session(EngineT& engine,
     auto t_dec0 = std::chrono::steady_clock::now();
     while (!hit_eos && (int)gen.size() < max_tokens && pos < engine.max_seq_) {
         int remaining = max_tokens - (int)gen.size();
+        if (xe2::agentic_turbo_enabled(io.structured)) {
+            const auto step = xe2::step_forced_run(
+                cur_tok, pos, remaining, engine.max_seq_,
+                sampler, sp, io.structured, eos_ids, io.thinking_budget,
+                logits_host.data(), vocab_size,
+                [&](const int* f_toks, const int* f_pos, int fm, float* out_last_logits) {
+                    if (use_mtp && !last_accepted_toks.empty()) {
+                        engine.mtp_forward(last_accepted_toks.data(), last_accepted_pos.data(),
+                                           (int)last_accepted_toks.size(), /*from_target_h=*/true,
+                                           nullptr, /*compute_lm_head=*/false, /*compute_topk=*/false);
+                        last_accepted_toks.clear();
+                        last_accepted_pos.clear();
+                    }
+                    if constexpr (std::is_same_v<EngineT, xe2::Qwen4PPGroup>) {
+                        engine.forward_batch(f_toks, f_pos, fm, nullptr, true, out_last_logits, /*is_verify=*/false);
+                    } else if (fm == 1) {
+                        engine.forward_batch(f_toks, f_pos, 1, nullptr, true, out_last_logits, /*is_verify=*/false);
+                    } else {
+                        engine.forward_batch(f_toks, f_pos, fm, nullptr, true, out_last_logits, /*is_verify=*/true);
+                        engine.commit_verify(f_toks, f_pos[0], fm, /*defer=*/use_mtp);
+                    }
+                },
+                std::min(xe2::kAgenticTurboMaxBatch, engine.max_decode_batch_));
+            if (step.active()) {
+                if (live_state && live_state->valid) {
+                    live_state->tokens.insert(live_state->tokens.end(), step.input_tokens.begin(), step.input_tokens.end());
+                }
+                if (use_mtp) {
+                    have_prefill_mtp_h = false;
+                    last_accepted_toks = step.emitted_tokens;
+                    last_accepted_pos = step.input_positions;
+                }
+                decode_steps += 1;
+                total_drafted += step.forced_count;
+                total_accepted += step.forced_count;
+                pos += step.batch_size();
+                cur_tok = step.next_token();
+                const int n_emit = (int)step.emitted_tokens.size();
+                for (int d = 0; d < n_emit && (int)gen.size() < max_tokens; ++d) {
+                    const int tok = step.emitted_tokens[(size_t)d];
+                    gen.push_back(tok);
+                    emit_token_if_cb(io, tok, hit_eos, is_eos(tok), stop_on_eos);
+                    if (hit_eos) {
+                        if (d + 1 < n_emit && live_state) live_state->invalidate();
+                        break;
+                    }
+                }
+                continue;
+            }
+        }
         int k_want = use_mtp ? std::min(mtp_k, std::min(remaining - 1, engine.max_seq_ - pos - 2)) : 0;
         if (k_want > 0) {
             auto td0 = std::chrono::steady_clock::now();
@@ -4495,7 +4757,8 @@ static int run_qwen4_dflash2_session(EngineT& engine,
                                      xe2::Q4PrefixCache* prefix_cache = nullptr,
                                      xe2::Q4LiveSlotState* live_state = nullptr,
                                      Qwen4PromptVision* vision = nullptr,
-                                     int system_prefix_tokens = 0) {
+                                     int system_prefix_tokens = 0,
+                                     int prefill_layer_slice = 0) {
     const std::span<const xe2::Qwen4ImageKey> image_keys = vision ? std::span<const xe2::Qwen4ImageKey>(vision->keys)
                                                                  : std::span<const xe2::Qwen4ImageKey>{};
     const bool do_sample = sp.needs_cpu_selection() || io.structured != nullptr;
@@ -4509,9 +4772,9 @@ static int run_qwen4_dflash2_session(EngineT& engine,
     int cached_tokens = 0;
     const bool pc_on = (prefix_cache != nullptr && prefix_cache->enabled() && dump_logits_path.empty());
     if (pc_on) {
-        int live_len = live_state ? live_state->match_strict_prefix(prompt, false, true, image_keys) : 0;
+        int live_len = live_state ? live_state->match_strict_prefix(prompt, false, true, image_keys, engine.gdn_state_dtype()) : 0;
         auto snap = prefix_cache->find_best(prompt, false, true,
-                                            xe2::q4_request_split(prompt, system_prefix_tokens), image_keys);
+                                            xe2::q4_request_split(prompt, system_prefix_tokens), image_keys, engine.gdn_state_dtype());
         if (live_state) live_state->invalidate();
         int snap_len = snap ? (int)snap->tokens.size() : 0;
         if (live_len >= snap_len && live_len > 0) {
@@ -4615,7 +4878,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
         if (pc_on) chunk = xe2::q4_vision_chunk_tokens(pos, chunk, prefill_chunk, image_keys, false, plan, snapshot_fits);
         const bool is_last = (pos + chunk == n_prompt);
         for (int i = 0; i < chunk; ++i) positions_buf[i] = pos + i;
-        if (!is_last) {
+        if (!is_last && prefill_layer_slice == 0) {
             const int next_pos = pos + chunk;
             int next_chunk = (plan.system_len > 0)
                 ? plan.clamp_chunk_end(next_pos, std::min(prefill_chunk, n_prompt - next_pos))
@@ -4624,12 +4887,29 @@ static int run_qwen4_dflash2_session(EngineT& engine,
             if (next_chunk > 16) engine.set_next_prefill_hint(prompt.data(), n_prompt, next_pos, next_chunk);
         }
         int out_tok = 0;
-        engine.forward_batch(&prompt[pos], positions_buf.data(), chunk,
-                             is_last ? &out_tok : nullptr,
-                             /*compute_lm_head=*/is_last,
-                             (is_last && ((do_sample && !use_gpu_topk) || !dump_logits_path.empty()))
-                                 ? logits_host.data() : nullptr,
-                             /*is_verify=*/false, /*compute_topk=*/use_gpu_topk);
+        float* df_dump_logits = (is_last && ((do_sample && !use_gpu_topk) || !dump_logits_path.empty()))
+                                ? logits_host.data() : nullptr;
+        if (prefill_layer_slice > 0) {
+            xe2::PrefillSliceState sl;
+            sl.begin_chunk(0, pos, pos + chunk, engine.cfg_.num_layers, prefill_layer_slice, is_last,
+                           engine.cfg_.ple_layer_idx);
+            while (sl.in_flight()) {
+                const xe2::LayerSlicePlan sp_slice = sl.next_slice();
+                const bool want_lm = sp_slice.is_last_slice && is_last;
+                engine.prefill_chunk_layer_slice(&prompt[pos], positions_buf.data(), chunk,
+                                                 sp_slice.layer_begin, sp_slice.layer_end,
+                                                 want_lm ? &out_tok : nullptr, want_lm,
+                                                 want_lm ? df_dump_logits : nullptr,
+                                                 /*compute_topk=*/use_gpu_topk);
+                sl.complete_slice(sp_slice);
+            }
+        } else {
+            engine.forward_batch(&prompt[pos], positions_buf.data(), chunk,
+                                 is_last ? &out_tok : nullptr,
+                                 /*compute_lm_head=*/is_last,
+                                 df_dump_logits,
+                                 /*is_verify=*/false, /*compute_topk=*/use_gpu_topk);
+        }
         int df_first = 0, df_last = 0;
         if (xe2::Q4DFlashIngestTracker::chunk_span(
                 pos, pos + chunk, plan, n_prompt,
@@ -4720,6 +5000,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
         live_state->images.assign(image_keys.begin(), image_keys.end());
         live_state->has_mtp = false;
         live_state->has_dflash = true;
+        live_state->gdn_state_dtype = engine.gdn_state_dtype();
         live_state->valid = true;
     }
     if (pc_on && plan.system_len > 0 && prefix_cache->should_save(n_prompt, cached_tokens) && plan.keep_end_entry(n_prompt) &&
@@ -4759,6 +5040,49 @@ static int run_qwen4_dflash2_session(EngineT& engine,
     auto t_dec0 = std::chrono::steady_clock::now();
     while (!hit_eos && (int)gen.size() < max_tokens && pos < engine.max_seq_) {
         const int remaining = max_tokens - (int)gen.size();
+        if (xe2::agentic_turbo_enabled(io.structured)) {
+            const auto step = xe2::step_forced_run(
+                cur_tok, pos, remaining, engine.max_seq_,
+                sampler, sp, io.structured, eos_ids, io.thinking_budget,
+                logits_host.data(), vocab_size,
+                [&](const int* f_toks, const int* f_pos, int fm, float* out_last_logits) {
+                    if (prefetched_propose && !prefetched_eager) df.sync_propose();
+                    prefetched_propose = false;
+                    prefetched_suffix_first = {};
+                    flush_pending_df_ctx(false);
+                    if (fm == 1) {
+                        engine.forward_batch(f_toks, f_pos, 1, nullptr, true, out_last_logits, /*is_verify=*/false);
+                        df.ingest_context(f_pos[0], 1, 0, /*defer=*/false);
+                    } else {
+                        engine.forward_batch(f_toks, f_pos, fm, nullptr, true, out_last_logits, /*is_verify=*/true);
+                        engine.commit_verify(f_toks, f_pos[0], fm, defer);
+                        df.ingest_context(f_pos[0], fm, 0, defer);
+                    }
+                },
+                std::min(xe2::kAgenticTurboMaxBatch, engine.max_decode_batch_));
+            if (step.active()) {
+                if (use_suffix) suffix.ingest(step.emitted_tokens.data(), step.emitted_tokens.size());
+                if (live_state && live_state->valid) {
+                    live_state->tokens.insert(live_state->tokens.end(), step.input_tokens.begin(), step.input_tokens.end());
+                }
+                decode_steps += 1;
+                total_drafted += step.forced_count;
+                total_accepted += step.forced_count;
+                pos += step.batch_size();
+                cur_tok = step.next_token();
+                const int n_emit = (int)step.emitted_tokens.size();
+                for (int d = 0; d < n_emit && (int)gen.size() < max_tokens; ++d) {
+                    const int tok = step.emitted_tokens[(size_t)d];
+                    gen.push_back(tok);
+                    emit_token_if_cb(io, tok, hit_eos, is_eos(tok), stop_on_eos);
+                    if (hit_eos) {
+                        if (d + 1 < n_emit && live_state) live_state->invalidate();
+                        break;
+                    }
+                }
+                continue;
+            }
+        }
         const int k_cap = std::min({k_max, remaining - 1, engine.max_seq_ - pos - 2});
         if (k_cap <= 0) {
             if (prefetched_propose && !prefetched_eager) df.sync_propose();
@@ -4955,7 +5279,24 @@ static int run_qwen4_dflash2_session(EngineT& engine,
         }
         accept_phase.reset();
         auto tv1 = std::chrono::steady_clock::now();
-        verify_ms += std::chrono::duration<double, std::milli>(tv1 - td1).count();
+        const double step_verify_ms = std::chrono::duration<double, std::milli>(tv1 - td1).count();
+        verify_ms += step_verify_ms;
+
+        xe2::VerifyFeedback feedback;
+        feedback.num_draft = k;
+        feedback.num_accepted = n_acc;
+        feedback.verify_ms = step_verify_ms;
+        feedback.accepted_nodes[0] = 0;
+        for (int d = 0; d < n_acc && d + 1 < xe2::kMaxDraftNodes; ++d) feedback.accepted_nodes[(size_t)d + 1] = d + 1;
+        if constexpr (requires { engine.last_unique_experts_mean(); }) {
+            feedback.unique_experts = engine.last_unique_experts_mean();
+        }
+        suffix.on_verify_result(feedback);
+        static const bool log_verify_feedback_ue = xe2::env_flag_on("XE_LOG_UNIQUE_EXPERTS");
+        if (log_verify_feedback_ue) {
+            std::fprintf(stderr, "[VerifyFeedback] drafted=%d accepted=%d verify_ms=%.3f unique_experts=%d\n",
+                         feedback.num_draft, feedback.num_accepted, feedback.verify_ms, feedback.unique_experts);
+        }
 
         if (io.thinking_budget && !io.structured) io.thinking_budget->apply_verify(draft_toks.data(), n_acc, bonus);
         engine.commit_verify(v_toks.data(), pos, 1 + n_acc, defer);
@@ -5103,7 +5444,8 @@ static int run_qwen4_any(EngineT& engine, xe2::Qwen4DFlash2Drafter* dflash, int 
                          xe2::Q4PrefixCache* prefix_cache = nullptr,
                          xe2::Q4LiveSlotState* live_state = nullptr,
                          Qwen4PromptVision* vision = nullptr,
-                         int system_prefix_tokens = 0) {
+                         int system_prefix_tokens = 0,
+                         int prefill_layer_slice = 0) {
     // CLI fails closed in run_main if --dflash has sampled top_k outside 1..64.
     // For HTTP requests (io.quiet) where OpenAI clients omit top_k (top_k == 0), fall back cleanly to non-spec decode.
     const bool http_unsupp_topk = io.quiet && !io.structured && sp.temperature > 0.0f && !sp.has_penalties() && (sp.top_k < 1 || sp.top_k > 64);
@@ -5116,10 +5458,11 @@ static int run_qwen4_any(EngineT& engine, xe2::Qwen4DFlash2Drafter* dflash, int 
     if (dflash && !http_unsupp_topk && xe2::structured_spec_allowed(io.structured) && !sp.reports_logprobs()) {
         return run_qwen4_dflash2_session(engine, *dflash, prompt, prefill_chunk, max_tokens, dflash_k, suffix_k,
                                          stop_on_eos, eos_ids, sp, dump_logits_path, io, prefix_cache, live_state,
-                                         vision, system_prefix_tokens);
+                                         vision, system_prefix_tokens, prefill_layer_slice);
     }
     return run_qwen4_session(engine, prompt, prefill_chunk, max_tokens, mtp_k, stop_on_eos, eos_ids, sp,
-                             dump_logits_path, io, prefix_cache, live_state, vision, system_prefix_tokens);
+                             dump_logits_path, io, prefix_cache, live_state, vision, system_prefix_tokens,
+                             prefill_layer_slice);
 }
 
 
@@ -5333,9 +5676,11 @@ static void print_usage() {
         "                                             T=3 ~half tok/s & +16.5 KiB VRAM/tok; install: xe-serve addon install loop)\n"
         "           [--vision <file_or_dir> | --no-vision] [--vision-residency vram|ram] [--image <path>] (Native Qwen4 Vision)\n"
         "           [--kernels <dir>] [--device 0] [--pp N|auto [--pp-split a[,b..]] [--devices csv|all]] [--max-seq 32768] [--kv-dtype bf16|bf16-shared|int8-shared]\n"
-        "           [--kv-quant bf16|int8|int4|manifold_2b|manifold_3b|manifold_4b|manifold_5b] (full-attention KV cache, default bf16.\n"
+        "           [--kv-quant bf16|int8|int4|manifold_2b|manifold_3b|manifold_4b|manifold_5b|k8v4] (full-attention KV cache, default bf16.\n"
         "                                       Qwen4 MoE: all modes, auto int8 with --moe-cache-slots at --max-seq >= 32768;\n"
-        "                                       int8 ~2.0x, manifold_5b ~3.1x, int4 ~3.6x, manifold_4b ~3.9x, manifold_3b ~5.1x, manifold_2b ~7.5x.\n"
+        "                                       int8 ~2.0x, k8v4 ~2.6x, manifold_5b ~3.1x, int4 ~3.6x, manifold_4b ~3.9x, manifold_3b ~5.1x, manifold_2b ~7.5x.\n"
+        "                                       k8v4 (alias asym): K=int8 / V=manifold_4b, 1M context on one 32 GB card; --tp/--pp 1,\n"
+        "                                       --max-concurrent 1 and no vision only.\n"
         "                                       Qwen3.5/3.8 hybrid: bf16|int8; Llama/Qwen dense: bf16|int8)\n"
         "           [--dflash2 <drafter_dir> [--dflash2-lmhead <c_int4.safetensors>] [--draft-k 1..15]] (also capped by the drafter's block_size - 1)\n"
         "           [--dflash [drafter_dir] [--dflash-k 1..15] [--dflash-vocab-map <ids.i32|auto>]] (alias --dflash-model; Qwen4 MoE and Qwen3.5/3.8 hybrid up to block_size - 1 <= 15, dense Gemma-4 1..7)\n"
@@ -5361,7 +5706,15 @@ static void print_usage() {
         "                                room instead of 1 GiB. Env when the flag is omitted: XE_VISION_RESIDENCY.\n"
         "  --decode-steps-per-prefill N  With --max-concurrent > 1: decode steps between two prefill chunks while\n"
         "                                slots are answering (1..64, default 1 = strict alternation)\n"
+        "  --prefill-layer-slice N       Qwen4 single-GPU: slice each prefill chunk at N-layer boundaries (0 = off, 1..40;\n"
+        "                                env alias XE_PREFILL_LAYER_SLICE=N) so concurrent decode interleaves between\n"
+        "                                layer slices (<= 15 ms p99 TBT target during long prefill; bit-exact ndiff = 0).\n"
+        "                                Rejects --pp, --tp > 1, and --loop.\n"
         "  --print-tokens               Print numeric token IDs in --prompt/--chat instead of decoded text\n"
+        "  --eval-seq-logits IN OUT     Write teacher-forced decode/verify row logits as [S,L,V] FP16.\n"
+        "  --eval-prefill-logits IN OUT Write row logits scored after the real chunked prefill path as [S,L,V] FP16\n"
+        "                                (single-GPU Qwen4; unsupported shapes fail closed).\n"
+        "  --eval-prefill-split P       With --eval-seq-logits: prefill [0,P), score [P,L) as [S,L-P,V] FP16.\n"
         "  --moe-cache-slots N|auto|off  Qwen4 MoE / Gemma-4-26B-A4B: keep N routed experts per layer-equivalent on the GPU and the rest\n"
         "                                in pinned host RAM or checkpoint-backed tiers (LRU, bit-exact). auto sizes N from free VRAM and keeps\n"
         "                                every expert resident when all fit. Qwen4 global/rrip accepts 5..512, per-layer 64..512; Gemma-4 accepts\n"
@@ -5384,7 +5737,12 @@ static void print_usage() {
         "                                proportion to usable VRAM (a 30.3 GiB and a 22.5 GiB card get 57 : 43); else every candidate GPU runs a\n"
         "                                stage and --moe-cache-slots auto turns on (--moe-cache-slots off forbids that and fails closed). An explicit\n"
         "                                --moe-cache-slots keeps your setting. Prints one 'topology' line. Ignores --device. Rejects --pp-split, --tp > 1, --loop.\n"
-        "  --devices csv|all             GPUs for --tp / --pp. all = every visible GPU (0..n-1). `--devices all` alone means --pp auto.\n\n"
+        "  --devices csv|all             GPUs for --tp / --pp. all = every visible GPU (0..n-1). `--devices all` alone means --pp auto.\n"
+        "  --tp-ratio A:B|auto           Qwen4 MoE --tp 2: rank0:rank1 share of each split dimension (128-aligned). Only 1:1 (the default)\n"
+        "                                runs today; other ratios and auto fail closed before model load until per-rank sharding lands.\n"
+        "  --tp-collective-dtype bf16|int8  Qwen4 MoE --tp 2: dtype of prefill (M > 32 rows) all-reduce and SP RS/AG collectives. int8 sends\n"
+        "                                per-128-block INT8 + FP32 scales (~1.94x fewer bytes) and is approximate; decode and speculative verify\n"
+        "                                (M <= 32) always stay exact BF16. Default bf16. Env alias when the flag is absent: XE_TP_PREFILL_INT8=0|1.\n\n"
         "Supported models (fail-closed DNR-014):\n"
         "  - Qwen3.5 / Qwen3.8 Hybrid (XeBit4, XeBit3.6m, XeBit3) + optional --dflash2\n"
         "  - Inkling-2-Mini (native NVFP4 / MXFP8) + built-in --dspark 1..7\n"
@@ -5465,8 +5823,11 @@ static int run_main(int argc, char** original_argv) {
     bool pp_set = false;        // --pp was given
     bool pp_auto = false;       // --pp auto (or --devices all without --pp/--tp): the planner picks pp, the split and the expert cache
     std::string pp_split_arg;   // --pp-split a[,b..]: first layer of stages 1..pp-1; empty = balance resident bytes
+    std::optional<xe2::TpRatio> tp_ratio;   // --tp-ratio A:B|auto
+    std::optional<std::string> tp_collective_dtype_arg; // --tp-collective-dtype bf16|int8
     int max_concurrent = 1;
     int decode_steps_per_prefill = 1;
+    std::optional<int> prefill_layer_slice_arg; // --prefill-layer-slice N (0 = off, 1..40); env XE_PREFILL_LAYER_SLICE
     int max_body_mb = 64;
     auto sse_keep_alive_interval = HttpServerConfig{}.sse_keep_alive_interval;
     double header_timeout_s = HttpServerConfig{}.header_timeout_seconds;
@@ -5586,6 +5947,8 @@ static int run_main(int argc, char** original_argv) {
         else if (a == "--kernels") { kernel_dir = next_val(a, i); explicit_kernels = true; }
         else if (a == "--device") device_idx = parse_int(a, next_val(a, i));
         else if (a == "--tp") tp_size = parse_int(a, next_val(a, i));
+        else if (a == "--tp-ratio") tp_ratio = xe2::q4_parse_tp_ratio(next_val(a, i));
+        else if (a == "--tp-collective-dtype") tp_collective_dtype_arg = next_val(a, i);
         else if (a == "--pp") {
             const std::string v = next_val(a, i);
             if (v == "auto") { pp_auto = true; pp_set = true; }
@@ -5603,6 +5966,7 @@ static int run_main(int argc, char** original_argv) {
             if (kv_pool_mb > 0 && kv_unified_flag < 0) kv_unified_flag = 1;
         }
         else if (a == "--decode-steps-per-prefill") decode_steps_per_prefill = parse_int(a, next_val(a, i));
+        else if (a == "--prefill-layer-slice") prefill_layer_slice_arg = parse_int(a, next_val(a, i));
         else if (a == "--max-body-mb") {
             const int mb = parse_int(a, next_val(a, i));
             if (mb < 1) throw std::runtime_error("--max-body-mb must be >= 1 (got " + std::to_string(mb) + ")");
@@ -5877,6 +6241,13 @@ static int run_main(int argc, char** original_argv) {
     if (loop_depth > 1 && !want_loop) throw std::runtime_error("--loop-depth > 1 requires --loop [adapter_dir]");
     if (tp_size > 1 && want_loop && (loop_depth == 0 || loop_depth > 1) && max_concurrent > 1)
         throw std::runtime_error("--tp > 1 with --loop currently requires --max-concurrent 1");
+    if (tp_ratio) xe2::q4_tp_ratio_check_supported(*tp_ratio, tp_size);
+    const bool tp_prefill_int8 =
+        xe2::q4_resolve_tp_collective_dtype(tp_collective_dtype_arg ? tp_collective_dtype_arg->c_str() : nullptr,
+                                            std::getenv("XE_TP_PREFILL_INT8")) == xe2::Q4TpCollectiveDtype::Int8;
+    if (tp_prefill_int8 && tp_size != 2)
+        throw std::runtime_error("--tp-collective-dtype int8 (or XE_TP_PREFILL_INT8=1) requires --tp 2 (got --tp " +
+                                 std::to_string(tp_size) + ")");
     if ((want_vision || !vision_path.empty()) && no_vision) throw std::runtime_error("--vision and --no-vision cannot both be specified");
     if (!verify_vision_png.empty()) {
         kernel_dir = resolve_kernel_dir(kernel_dir, explicit_kernels);
@@ -5898,6 +6269,10 @@ static int run_main(int argc, char** original_argv) {
     if (decode_steps_per_prefill > 1 && max_concurrent < 2)
         throw std::runtime_error("--decode-steps-per-prefill needs --max-concurrent >= 2 (it orders prefill and decode "
                                  "of different slots); it would be silently ignored");
+    const int prefill_layer_slice =
+        xe2::q4_resolve_prefill_layer_slice(prefill_layer_slice_arg, std::getenv("XE_PREFILL_LAYER_SLICE"));
+    // Fail closed at startup on invalid XE_STRUCTURED_SPEC (must be unset, "", "0", or "1").
+    (void)xe2::structured_spec_env_enabled();
     if (serve_mode) xe2::check_for_updates_async(XE_SERVE_VERSION, check_updates);
     if (model_dir.empty()) { print_usage(); return 1; }
 
@@ -5949,6 +6324,7 @@ static int run_main(int argc, char** original_argv) {
     if (max_concurrent > 8 && moe_cache.enabled) {
         throw std::runtime_error("--max-concurrent > 8 cannot combine with --moe-cache-slots (max 8 concurrent slots with MoE cache)");
     }
+    xe2::q4_check_prefill_layer_slice_supported(prefill_layer_slice, tp_size, pp_size, pp_auto, want_loop, qwen4_full_type);
     const bool qwen3_hybrid_type = (model_type == "qwen3_5" || model_type == "qwen3_5_text");
     const bool llama_dense_type = (model_type == "llama" || model_type == "qwen3");
     const bool gemma4_chunk_type = (model_type == "gemma4" || model_type == "gemma4_text");
@@ -5956,22 +6332,16 @@ static int run_main(int argc, char** original_argv) {
         // Gemma-4 validates the chunk in the engine (E4B up to 4096, the other Gemma-4 models 128).
         throw std::runtime_error("--prefill-chunk > 128 is only supported on qwen4_moe, qwen3_5 and Gemma-4 E4B");
     }
-    xe2::Q4KvQuant kv_quant = xe2::Q4KvQuant::Bf16;
-    if (kv_quant_str == "int8") kv_quant = xe2::Q4KvQuant::Int8;
-    else if (kv_quant_str == "int4") kv_quant = xe2::Q4KvQuant::Int4;
-    else if (kv_quant_str == "manifold_2b") kv_quant = xe2::Q4KvQuant::Manifold2b;
-    else if (kv_quant_str == "manifold_3b") kv_quant = xe2::Q4KvQuant::Manifold3b;
-    else if (kv_quant_str == "manifold_4b") kv_quant = xe2::Q4KvQuant::Manifold4b;
-    else if (kv_quant_str == "manifold_5b") kv_quant = xe2::Q4KvQuant::Manifold5b;
-    else if (kv_quant_str != "bf16") throw std::runtime_error("--kv-quant must be bf16, int8, int4, manifold_2b, manifold_3b, manifold_4b or manifold_5b (got " + kv_quant_str + ")");
-    if (qwen3_hybrid_type && kv_quant != xe2::Q4KvQuant::Bf16 && kv_quant != xe2::Q4KvQuant::Int8) {
+    xe2::Q4KvLayout kv_layout = xe2::q4_kv_layout_from_cli(kv_quant_str);
+    const xe2::Q4KvQuant kv_quant = kv_layout.asymmetric() ? xe2::Q4KvQuant::Bf16 : kv_layout.k_quant;
+    if (qwen3_hybrid_type && (kv_layout.asymmetric() || (kv_quant != xe2::Q4KvQuant::Bf16 && kv_quant != xe2::Q4KvQuant::Int8))) {
         throw std::runtime_error("--kv-quant " + kv_quant_str + " is not supported on Qwen3.5/3.8 hybrid models (use int8 or bf16)");
     }
-    if (llama_dense_type && kv_quant != xe2::Q4KvQuant::Bf16 && kv_quant != xe2::Q4KvQuant::Int8) {
+    if (llama_dense_type && (kv_layout.asymmetric() || (kv_quant != xe2::Q4KvQuant::Bf16 && kv_quant != xe2::Q4KvQuant::Int8))) {
         throw std::runtime_error("--kv-quant " + kv_quant_str + " is not supported on Llama/Qwen dense models (use int8 or bf16)");
     }
-    if (kv_quant != xe2::Q4KvQuant::Bf16 && !qwen4_moe_type && !qwen3_hybrid_type && !llama_dense_type) {
-        throw std::runtime_error("--kv-quant " + kv_quant_str + " is supported on Qwen4 MoE (int8, int4, manifold_2b..5b), Qwen3.5/3.8 hybrid (int8) and Llama/Qwen dense (int8) only (got model_type=" + model_type + ")");
+    if ((kv_layout.asymmetric() || kv_quant != xe2::Q4KvQuant::Bf16) && !qwen4_moe_type && !qwen3_hybrid_type && !llama_dense_type) {
+        throw std::runtime_error("--kv-quant " + kv_quant_str + " is supported on Qwen4 MoE (int8, int4, manifold_2b..5b, k8v4), Qwen3.5/3.8 hybrid (int8) and Llama/Qwen dense (int8) only (got model_type=" + model_type + ")");
     }
     const xe2::Q3KvQuant q3_kv_quant = (kv_quant == xe2::Q4KvQuant::Int8) ? xe2::Q3KvQuant::Int8 : xe2::Q3KvQuant::Bf16;
 
@@ -6080,9 +6450,9 @@ static int run_main(int argc, char** original_argv) {
             return 1;
         }
         if (serve_mode && max_concurrent > 1 &&
-            (max_concurrent > (moe_cache.enabled ? 2 : 4) || tp_size != 1 || pp_size != 1 || !loop_dir.empty())) {
+            (max_concurrent > (moe_cache.enabled ? 2 : xe2::kSwarmMaxSlots) || tp_size != 1 || pp_size != 1 || !loop_dir.empty())) {
             std::fprintf(stderr, "Error: batched --dflash requires 2..%d slots on one GPU without --loop\n",
-                         moe_cache.enabled ? 2 : 4);
+                         moe_cache.enabled ? 2 : xe2::kSwarmMaxSlots);
             return 1;
         }
     }
@@ -6555,6 +6925,11 @@ static int run_main(int argc, char** original_argv) {
         }
     }
 
+    if (kv_layout.asymmetric()) {
+        xe2::q4_kv_layout_check_serve(kv_layout, {qwen4_moe_type, tp_size, pp_size, max_concurrent,
+                                                  !no_vision && !xe2::vision::discover_vision_weights_path(model_dir, vision_path).empty()});
+    }
+
     auto make_http_cfg_for = [&](const std::string& device_name, uint64_t alloc_bytes) -> HttpServerConfig {
         HttpServerConfig hc;
         hc.host = host;
@@ -6647,6 +7022,10 @@ static int run_main(int argc, char** original_argv) {
             std::fprintf(stderr, "Error: --tp > 1 is currently supported on qwen4_moe and qwen3_5 (got %s)\n", model_type.c_str());
             return 1;
         }
+        if (qwen3_hybrid_type && (tp_ratio || tp_prefill_int8)) {
+            std::fprintf(stderr, "Error: --tp-ratio and --tp-collective-dtype int8 support Qwen4 MoE only (got %s)\n", model_type.c_str());
+            return 1;
+        }
         if (qwen3_hybrid_type && tp_size != 2) {
             std::fprintf(stderr, "Error: --tp for qwen3_5 supports exactly 2 GPUs (got %d)\n", tp_size);
             return 1;
@@ -6687,6 +7066,11 @@ static int run_main(int argc, char** original_argv) {
         req_decode_batch = std::clamp(req_decode_batch, 8, std::min(32, chunk));
         xe2::Qwen4TPGroup tp_engine(dev_list, force_spirv, kernel_dir, model_dir, ngram_table_path, max_seq, chunk, kv_quant,
                                     kv_unified, kv_pool_bytes, req_decode_batch);
+        tp_engine.set_tp_prefill_int8(tp_prefill_int8);
+        if (tp_prefill_int8) {
+            std::fprintf(stderr, "[Qwen4-TP2] prefill collectives (AR + SP RS/AG): INT8 per-128-block + FP32 scale for M > %d rows "
+                                 "(approximate); decode / verify stay exact BF16\n", xe2::kQ4TpInt8MaxExactRows);
+        }
         return serve_qwen4_group(tp_engine, chunk, "TP", tp_size);
     }
 
@@ -6798,16 +7182,16 @@ static int run_main(int argc, char** original_argv) {
                 moe_cache.reserve_bytes += drafter_bytes + (512ULL << 20);
             }
         }
-        if (!kv_quant_explicit && kv_quant == xe2::Q4KvQuant::Bf16 && moe_cache.enabled && max_seq >= 32768 &&
+        if (!kv_quant_explicit && kv_layout == xe2::Q4KvLayout::symmetric(xe2::Q4KvQuant::Bf16) && moe_cache.enabled && max_seq >= 32768 &&
             (model_type == "qwen4_moe" || model_type == "qwen4_moe_text")) {
-            kv_quant = xe2::Q4KvQuant::Int8;
+            kv_layout = xe2::Q4KvLayout::symmetric(xe2::Q4KvQuant::Int8);
             std::fprintf(stderr, "[Qwen4] Auto-enabling --kv-quant int8 for low-VRAM MoE offload (pass --kv-quant bf16 to override)\n");
         }
         // Demand-paged KV maps VRAM only as a slot's context grows. Older drivers without virtual memory fall back to
         // static KV inside Qwen4Engine. The loop adapter keeps static KV.
         const bool kv_unified = (kv_unified_flag == 1) || (kv_unified_flag == -1 && loop_depth <= 1);
         const size_t kv_pool_bytes = (kv_pool_mb > 0) ? ((size_t)kv_pool_mb << 20) : 0;
-        const uint64_t kv_slot_bytes = qwen4_paged_kv_slot_bytes(model_dir, max_seq, kv_quant, !xe2::env_flag_on("XE_NO_MTP"));
+        const uint64_t kv_slot_bytes = qwen4_paged_kv_slot_bytes(model_dir, max_seq, kv_layout, !xe2::env_flag_on("XE_NO_MTP"));
         const uint64_t kv_all_slots = kv_slot_bytes * (uint64_t)std::max(1, max_concurrent);
         if (kv_unified && moe_cache.enabled) {
             // The expert cache must leave the KV pages free. Reserve what every slot maps at max_seq, but past one full
@@ -6817,7 +7201,7 @@ static int run_main(int argc, char** original_argv) {
             moe_cache.reserve_bytes += kv_reserve + (64ULL << 20);
             std::fprintf(stderr, "[Qwen4] Unified paged KV reserve for the MoE cache: %.1f MiB (%d slot(s) x %.1f MiB at max_seq %d, kv=%s)\n",
                          (double)kv_reserve / 1048576.0, std::max(1, max_concurrent), (double)kv_slot_bytes / 1048576.0,
-                         max_seq, xe2::q4_kv_quant_name(kv_quant));
+                         max_seq, xe2::q4_kv_layout_name(kv_layout).c_str());
         }
         int req_decode_batch = std::max(8, max_concurrent);
         if (q4_ext_k > 7) {
@@ -6827,8 +7211,8 @@ static int run_main(int argc, char** original_argv) {
             if (mtp_k > 0 && max_concurrent > 1) {
                 req_decode_batch = std::max(req_decode_batch, std::min(xe2::kQ4ExactVerifyRows, max_concurrent * (mtp_k + 1)));
             }
-            if (!dflash_dir.empty() && max_concurrent > 1 && max_concurrent <= 4) {
-                req_decode_batch = std::max(req_decode_batch, std::min(xe2::kQ4ExactVerifyRows, max_concurrent * (std::min(dflash_k, 7) + 1)));
+            if (!dflash_dir.empty() && max_concurrent > 1 && max_concurrent <= xe2::kSwarmMaxSlots) {
+                req_decode_batch = std::max(req_decode_batch, std::min(xe2::kMaxMultiSlotVerifyM, max_concurrent * (std::min(dflash_k, 7) + 1)));
             }
         }
         if (prefill_chunk == 0 && !moe_cache.enabled && max_seq >= 4096 && l0.total_vram_bytes_ >= (20ULL << 30)) {
@@ -6852,9 +7236,15 @@ static int run_main(int argc, char** original_argv) {
             } catch (...) {}
         }
         req_decode_batch = std::clamp(req_decode_batch, 8, std::min(32, chunk));
-        xe2::Qwen4Engine engine(l0, kernel_dir, model_dir, ngram_table_path, max_seq, chunk, 0, 1, nullptr, moe_cache, kv_quant,
+        xe2::Qwen4Engine engine(l0, kernel_dir, model_dir, ngram_table_path, max_seq, chunk, 0, 1, nullptr, moe_cache, kv_layout,
                                 0, -1, kv_unified, kv_pool_bytes, req_decode_batch);
         if (no_graph) engine.use_graph_replay_ = false;
+        if (prefill_layer_slice > 0) {
+            xe2::q4_check_prefill_layer_slice_supported(prefill_layer_slice, tp_size, pp_size, pp_auto, want_loop,
+                                                        qwen4_full_type, engine.cfg_.num_layers);
+            std::printf("[prefill-layer-slice] enabled: %d layers/slice across %d layers (lazy stash arena)\n",
+                        prefill_layer_slice, engine.cfg_.num_layers);
+        }
         if (!loop_dir.empty() && loop_depth > 1) engine.attach_loop_adapter(kernel_dir, loop_dir, loop_depth);
         std::unique_ptr<xe2::Qwen4DFlash2Drafter> dflash;
         if (!dflash_dir.empty()) {
@@ -6920,10 +7310,10 @@ static int run_main(int argc, char** original_argv) {
                             : (prefix_cache.enabled() ? " only, host LRU=0 MiB" : ""));
             if (max_concurrent > 1) {
                 std::vector<std::unique_ptr<xe2::Qwen4DFlash2Drafter>> extra_dflash;
-                std::array<xe2::Qwen4DFlash2Drafter*, 4> drafter_ptrs{};
+                std::array<xe2::Qwen4DFlash2Drafter*, xe2::kSwarmMaxSlots> drafter_ptrs{};
                 if (dflash) {
                     drafter_ptrs[0] = dflash.get();
-                    const int n_df = std::min(max_concurrent, 4);
+                    const int n_df = std::min(max_concurrent, xe2::kSwarmMaxSlots);
                     for (int s = 1; s < n_df; ++s) {
                         extra_dflash.push_back(std::make_unique<xe2::Qwen4DFlash2Drafter>(
                             engine, kernel_dir, dflash_dir, model_dir, dflash_vocab_map, dflash.get()));
@@ -6932,7 +7322,7 @@ static int run_main(int argc, char** original_argv) {
                 }
                 Qwen4BatchScheduler<xe2::Qwen4Engine> sched(engine, max_concurrent, chunk, mtp_k, eos_ids,
                                                           &prefix_cache, vision_enc.get(), decode_steps_per_prefill,
-                                                          drafter_ptrs, std::min(dflash_k, 7));
+                                                          drafter_ptrs, std::min(dflash_k, 7), prefill_layer_slice);
                 hcfg.vram_gib = (double)l0.alloc_device_bytes_ / 1073741824.0;
                 hcfg.kv_pool_exhausted = [&sched] { return sched.kv_pool_exhausted(); };
                 return serve_or_repl(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
@@ -6949,7 +7339,7 @@ static int run_main(int argc, char** original_argv) {
                 Qwen4PromptVision vision(vision_enc.get(), req.prompt_ids, req.images);
                 run_qwen4_any(engine, dflash.get(), dflash_k, suffix_k, req.prompt_ids, chunk, req.max_tokens,
                               mtp_k, req.stop_on_eos, eos_ids, req.sampling, "", io, &prefix_cache, &live_state,
-                              &vision, req.system_prefix_tokens);
+                              &vision, req.system_prefix_tokens, prefill_layer_slice);
                 return st;
             });
         }
@@ -6969,7 +7359,7 @@ static int run_main(int argc, char** original_argv) {
         Qwen4PromptVision vision(vision_enc.get(), prompt, cli_images);
         int rc = run_qwen4_any(engine, dflash.get(), dflash_k, suffix_k, prompt, chunk, max_tokens,
                                mtp_k, stop_on_eos, eos_ids, sp, dump_logits_path, io,
-                               nullptr, nullptr, &vision);
+                               nullptr, nullptr, &vision, 0, prefill_layer_slice);
         finish_cli_io(dec);
         return rc;
     }

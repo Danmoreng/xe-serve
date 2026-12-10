@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #pragma once
+#include "qwen4_gdn_state.hpp"
 #include "sha256.hpp"
 
 #include <algorithm>
@@ -110,6 +111,7 @@ struct Q4CowBuf {
 struct Q4RankSnapshot {
     int len = 0;
     bool has_mtp = false;
+    GdnStateDtype gdn_state_dtype = GdnStateDtype::F32;
     std::vector<uint8_t> ple_conv_ring;
     std::vector<std::vector<uint8_t>> S_state;        // [num_layers] (non-empty for linear layers)
     std::vector<std::vector<uint8_t>> conv_ring;      // [num_layers]
@@ -157,6 +159,7 @@ struct Q4PrefixEntry {
     std::vector<Qwen4ImageKey> images;
     bool has_mtp = false;
     bool has_dflash = false;
+    GdnStateDtype gdn_state_dtype = GdnStateDtype::F32;
     // System-boundary split (Tier2CheckpointPlan) that was in force when this state was computed, 0 when
     // the captured rows were all processed as plain 64-row blocks. Restoring is only bit-exact for a
     // request that groups the GDN rows the same way below the restore point (q4_split_compatible).
@@ -184,12 +187,34 @@ struct Q4PrefixEntry {
     }
 };
 
+// Fail-closed validation before restoring a rank snapshot into device buffers: FP32 and BF16 S_state
+// snapshots must never mix (prevents half-garbage restore or 2x DMA overflow).
+inline void validate_q4_rank_snapshot_gdn_dtype(const Q4RankSnapshot& snap,
+                                                GdnStateDtype expected_dtype,
+                                                size_t expected_layer_bytes) {
+    if (snap.gdn_state_dtype != expected_dtype) {
+        throw std::runtime_error(
+            std::string("Fail-closed: Q4RankSnapshot GDN S_state dtype mismatch (snapshot=") +
+            gdn_sstate_dtype_name(snap.gdn_state_dtype) + ", engine=" +
+            gdn_sstate_dtype_name(expected_dtype) + ")");
+    }
+    for (size_t l = 0; l < snap.S_state.size(); ++l) {
+        if (!snap.S_state[l].empty() && snap.S_state[l].size() != expected_layer_bytes) {
+            throw std::runtime_error(
+                "Fail-closed: Q4RankSnapshot GDN S_state byte size mismatch at layer " + std::to_string(l) +
+                " (got " + std::to_string(snap.S_state[l].size()) + ", expected " +
+                std::to_string(expected_layer_bytes) + ")");
+        }
+    }
+}
+
 // Tracks the exact committed token sequence currently resident in a live GPU slot (Tier-1 zero-copy reuse).
 struct Q4LiveSlotState {
     std::vector<int32_t> tokens;
     std::vector<Qwen4ImageKey> images;
     bool has_mtp = false;
     bool has_dflash = false;
+    GdnStateDtype gdn_state_dtype = GdnStateDtype::F32;
     bool valid = false;
     uint64_t last_used_tick = 0;
 
@@ -198,13 +223,16 @@ struct Q4LiveSlotState {
         images.clear();
         has_mtp = false;
         has_dflash = false;
+        gdn_state_dtype = GdnStateDtype::F32;
         valid = false;
     }
 
     // Returns exact strict-prefix match length (always < prompt.size() so >= 1 fresh token runs for logits), or 0.
     int match_strict_prefix(const std::vector<int>& prompt, bool need_mtp, bool need_dflash,
-                            std::span<const Qwen4ImageKey> requested = {}) const {
+                            std::span<const Qwen4ImageKey> requested = {},
+                            GdnStateDtype need_gdn_dtype = GdnStateDtype::F32) const {
         if (!valid || tokens.empty()) return 0;
+        if (gdn_state_dtype != need_gdn_dtype) return 0;
         if (need_mtp && !has_mtp) return 0;
         if (need_dflash && !has_dflash) return 0;
         const size_t n = tokens.size();
@@ -558,7 +586,8 @@ class Q4PrefixCache {
         };
 
         for (const auto& ex : entries_) {
-            if (ex->split_len != entry.split_len || ex->ranks.size() != entry.ranks.size()) continue;
+            if (ex->split_len != entry.split_len || ex->gdn_state_dtype != entry.gdn_state_dtype ||
+                ex->ranks.size() != entry.ranks.size()) continue;
             const int lim_tok = std::min(n_tok, (int)ex->tokens.size());
             int common = 0;
             while (common < lim_tok && ex->tokens[common] == entry.tokens[common]) ++common;
@@ -680,11 +709,13 @@ public:
 
     // Exact-key lookup: an entry whose first `len` tokens are `tokens` and whose flags match is stored.
     bool contains(const std::vector<int32_t>& tokens, int len, bool with_mtp, bool with_dflash,
-                  std::span<const Qwen4ImageKey> requested = {}) const {
+                  std::span<const Qwen4ImageKey> requested = {},
+                  GdnStateDtype gdn_dtype = GdnStateDtype::F32) const {
         std::lock_guard<std::mutex> lk(mu_);
         if (len <= 0 || (size_t)len > tokens.size()) return false;
         for (const auto& e : entries_) {
-            if (e->has_mtp == with_mtp && e->has_dflash == with_dflash && (int)e->tokens.size() == len &&
+            if (e->gdn_state_dtype == gdn_dtype && e->has_mtp == with_mtp && e->has_dflash == with_dflash &&
+                (int)e->tokens.size() == len &&
                 std::memcmp(e->tokens.data(), tokens.data(), (size_t)len * sizeof(int32_t)) == 0 &&
                 q4_match_prefix_images(e->images, requested, len, with_mtp)) {
                 return true;
@@ -697,12 +728,14 @@ public:
     // request's Tier2CheckpointPlan::system_len, 0 when none) may restore bit-exactly.
     std::shared_ptr<const Q4PrefixEntry> find_best(const std::vector<int>& prompt,
                                                    bool need_mtp, bool need_dflash, int req_split = 0,
-                                                   std::span<const Qwen4ImageKey> requested = {}) {
+                                                   std::span<const Qwen4ImageKey> requested = {},
+                                                   GdnStateDtype need_gdn_dtype = GdnStateDtype::F32) {
         if (!enabled_ || max_bytes_ == 0 || prompt.size() < 2) return nullptr;
         std::lock_guard<std::mutex> lk(mu_);
         std::shared_ptr<Q4PrefixEntry> best;
         size_t best_len = 0;
         for (auto& e : entries_) {
+            if (e->gdn_state_dtype != need_gdn_dtype) continue;
             if (need_mtp && !e->has_mtp) continue;
             if (need_dflash && !e->has_dflash) continue;
             const size_t n = e->tokens.size();
@@ -721,7 +754,8 @@ public:
     // Cache-Miss Inspector: finds the closest stored prefix and explains why a miss occurred.
     void diagnose_miss(const std::vector<int>& prompt, bool need_mtp, bool need_dflash, int req_split,
                        std::span<const Qwen4ImageKey> requested,
-                       int& out_miss_pos, std::string& out_reason) const {
+                       int& out_miss_pos, std::string& out_reason,
+                       GdnStateDtype need_gdn_dtype = GdnStateDtype::F32) const {
         out_miss_pos = 0;
         if (!enabled_) { out_reason = "disabled"; return; }
         if (max_bytes_ == 0) { out_reason = "budget_zero"; return; }
@@ -736,7 +770,8 @@ public:
             while (c < lim && e->tokens[c] == prompt[c]) ++c;
             std::string r = "token_mismatch";
             if (c == (int)e->tokens.size() && e->tokens.size() < prompt.size()) {
-                if (need_mtp && !e->has_mtp) r = "mode_mismatch_mtp";
+                if (e->gdn_state_dtype != need_gdn_dtype) r = "mode_mismatch_gdn_sstate";
+                else if (need_mtp && !e->has_mtp) r = "mode_mismatch_mtp";
                 else if (need_dflash && !e->has_dflash) r = "mode_mismatch_dflash";
                 else if (!q4_split_compatible((int)e->tokens.size(), e->split_len, req_split)) r = "split_mismatch";
                 else if (!q4_match_prefix_images(e->images, requested, (int)e->tokens.size(), need_mtp)) r = "image_mismatch";
@@ -791,7 +826,8 @@ public:
         // Distinct image bytes can share all token IDs, including the image placeholders.
         for (size_t i = 0; i < entries_.size(); ++i) {
             const auto& e = entries_[i];
-            if (e->has_mtp == entry->has_mtp && e->has_dflash == entry->has_dflash &&
+            if (e->gdn_state_dtype == entry->gdn_state_dtype &&
+                e->has_mtp == entry->has_mtp && e->has_dflash == entry->has_dflash &&
                 e->tokens.size() == entry->tokens.size() && e->images == entry->images &&
                 std::memcmp(e->tokens.data(), entry->tokens.data(), e->tokens.size() * sizeof(int32_t)) == 0) {
                 account_remove_locked(*e);

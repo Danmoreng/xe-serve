@@ -9,6 +9,8 @@
 #include <cstdint>
 #include <limits>
 #include <random>
+#include <span>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -245,6 +247,21 @@ public:
         }
         if (p.reports_logprobs()) set_token_logprobs(report_, choice, p.logprob_top, logits, V);
         return record(choice, p);
+    }
+
+    // Advances the sampler over grammar-forced rows (exactly one finite logit) that jump-forward emits without
+    // sampling, exactly as sample_one() advances on such a row: one RNG draw per row unless greedy
+    // (build_dist() keeps the single survivor at weight 1 on every branch and draw_from_active() draws once),
+    // and the penalty count of each token. Logprob reports need the row's logits, so they throw.
+    void advance_forced_draws(std::span<const int> forced, const SamplingParams& p) {
+        if (p.reports_logprobs()) throw std::logic_error("jump-forward cannot report logprobs for forced rows");
+        for (const int token : forced) {
+            if (!(p.temperature <= 0.0f)) {
+                std::uniform_real_distribution<double> uni(0.0, 1.0);
+                (void)uni(rng_);
+            }
+            record(token, p);
+        }
     }
 
     // Exact lossless Target-Sample Matching against a point-mass draft candidate:

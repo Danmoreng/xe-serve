@@ -10,6 +10,7 @@
 // prefill_now(), call on_prefill() and advance one chunk of the next prefilling job (round-robin), then run one decode
 // step for every decoding job and call on_decode(). The trace of what ran is checked against the contract.
 #include "qwen4_interleave_policy.hpp"
+#include "qwen4_layer_slice.hpp"
 
 #include <cstdio>
 #include <string>
@@ -174,6 +175,49 @@ int main() {
         }
         std::printf("       model N=%-2d: short request 60 tokens in %5.1f s, long prompt done after %5.1f s\n",
                     n, ms_short / 1000.0, ms / 1000.0);
+    }
+
+    // Layer-sliced prefill + interleave policy: verify zero starvation and bounded TBT across slice_layers = 1, 4, 8, 10, 40.
+    for (int sl : {1, 4, 8, 10, 40}) {
+        xe2::Qwen4InterleavePolicy pol{1};
+        xe2::PrefillSliceState slice;
+        int long_chunks_left = 4;      // 4 x 512-token chunks = 2048 tokens across 40 layers
+        int long_pos = 0;
+        int short_decode_left = 40;
+        double max_tbt_ms = 0.0;
+        int slices_run = 0;
+        for (int it = 0; it < 2000 && (long_chunks_left > 0 || slice.in_flight() || short_decode_left > 0); ++it) {
+            const bool has_pre = (long_chunks_left > 0 || slice.in_flight());
+            const bool has_dec = (short_decode_left > 0);
+            double iter_ms = 0.0;
+            if (pol.prefill_now(has_pre, has_dec)) {
+                pol.on_prefill(has_dec);
+                if (!slice.in_flight()) {
+                    slice.begin_chunk(0, long_pos, long_pos + 512, 40, sl, long_chunks_left == 1, 1);
+                }
+                const auto plan = slice.next_slice();
+                iter_ms += 3.5 * (double)plan.layer_count();
+                slice.complete_slice(plan);
+                ++slices_run;
+                if (slice.chunk_done()) {
+                    long_pos += 512;
+                    --long_chunks_left;
+                }
+            }
+            if (has_dec) {
+                iter_ms += 8.5;
+                --short_decode_left;
+                pol.on_decode();
+                if (iter_ms > max_tbt_ms) max_tbt_ms = iter_ms;
+            }
+        }
+        const int expected_slices = 4 * ((40 + sl - 1) / sl);
+        check("layer-slice=" + std::to_string(sl) + ": completes all chunks & decode with zero starvation",
+              long_chunks_left == 0 && slice.chunk_done() && short_decode_left == 0 && slices_run == expected_slices);
+        if (sl == 1) {
+            check("layer-slice=1: max concurrent TBT <= 15.0 ms (got " + std::to_string(max_tbt_ms) + " ms)",
+                  max_tbt_ms <= 15.0);
+        }
     }
 
     if (g_failed) {
