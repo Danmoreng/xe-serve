@@ -22,11 +22,8 @@ namespace {
 
 [[noreturn]] void nh_fail(const std::string& why) { throw std::runtime_error("NemotronH engine: " + why + " (fail-closed)"); }
 
-// Attention split count for a position, the bucket order of the recorded graphs.
-constexpr int kSplits[6] = {1, 8, 16, 32, 64, 128};
-int split_bucket(int pos) {
-    return pos < 128 ? 0 : pos < 2048 ? 1 : pos < 8192 ? 2 : pos < 32768 ? 3 : pos < 65536 ? 4 : 5;
-}
+constexpr const int* kSplits = kNhSplits;
+int split_bucket(int pos) { return nh_split_bucket(pos); }
 
 } // namespace
 
@@ -374,6 +371,7 @@ void NemotronHEngine::step_body(int num_splits, bool head) {
             break;
         }
         }
+        if (!tap_slot_.empty() && tap_slot_[(size_t)l] >= 0) capture_tap(l, 1);
     }
     if (!head) return;  // the residual stream is per token; only the Mamba state and the KV cache persist
     const int V = c.vocab_size;
@@ -381,6 +379,28 @@ void NemotronHEngine::step_body(int num_splits, bool head) {
     l0_.launch(k_gemv_f32_, (uint32_t)((V + 127) / 128), 1u, 1u, 64u, 1u, 1u, d_norm_, lm_head_, d_logits_, 1, V, H, 0.0f);
     l0_.launch(k_argmax_s1_, (uint32_t)num_lm_wg_, 1u, 1u, 256u, 1u, 1u, d_logits_, d_wg_val_, d_wg_idx_, V, num_lm_wg_);
     l0_.launch(k_argmax_s2_, 1u, 1u, 1u, 256u, 1u, 1u, d_wg_val_, d_wg_idx_, d_out_tok_, num_lm_wg_);
+}
+
+// Mamba-2 chunk kernels: rows are [M, NP] in_proj outputs (xbc and dt point into them), conv rows [M, CD].
+void NemotronHEngine::mamba_conv_rows(const Layer& L, void* xbc, void* conv_out, int M) {
+    const NemotronHConfig& c = cfg_;
+    const int CD = c.mamba_conv_dim();
+    l0_.launch(k_conv_chunk_, (uint32_t)((CD + 255) / 256), (uint32_t)((M + 31) / 32), 1u, 256u, 1u, 1u, xbc,
+               L.conv_state, L.conv_w, L.conv_b, conv_out, CD, c.conv_kernel, c.mamba_in_proj_n(), M);
+}
+
+void NemotronHEngine::mamba_conv_state_rows(const Layer& L, void* xbc, int M) {
+    const NemotronHConfig& c = cfg_;
+    const int CD = c.mamba_conv_dim();
+    l0_.launch(k_conv_state_, (uint32_t)((CD + 255) / 256), 1u, 1u, 256u, 1u, 1u, xbc, L.conv_state, CD, c.conv_kernel,
+               c.mamba_in_proj_n(), M);
+}
+
+void NemotronHEngine::mamba_ssm_rows(const Layer& L, void* conv, void* dt, void* ssm_state, int M) {
+    const NemotronHConfig& c = cfg_;
+    l0_.launch(k_ssm_chunk_, (uint32_t)c.mamba_num_heads, (uint32_t)((c.mamba_head_dim + 63) / 64), 1u, 256u, 1u, 1u,
+               conv, dt, L.dt_bias, L.A_log, L.Dskip, ssm_state, d_y_, c.mamba_num_heads, c.mamba_head_dim, c.mamba_n_groups,
+               c.ssm_state_size, c.time_step_limit_min, c.time_step_limit_max, c.mamba_conv_dim(), c.mamba_in_proj_n(), M);
 }
 
 // M prompt tokens (2 <= M <= kMaxChunk, positions in d_pos_) through every layer in one pass. Mixer outputs go to
@@ -408,13 +428,9 @@ void NemotronHEngine::chunk_body(int M, bool head) {
             i8_rows(L.in_proj, d_xr_, d_zx_, M);  // [M, z | xBC | dt]
             void* xbc = static_cast<uint16_t*>(d_zx_) + I;
             void* dt = static_cast<uint16_t*>(d_zx_) + I + CD;
-            l0_.launch(k_conv_chunk_, (uint32_t)((CD + 255) / 256), (uint32_t)((M + 31) / 32), 1u, 256u, 1u, 1u, xbc,
-                       L.conv_state, L.conv_w, L.conv_b, d_conv_, CD, c.conv_kernel, NP, M);
-            l0_.launch(k_conv_state_, (uint32_t)((CD + 255) / 256), 1u, 1u, 256u, 1u, 1u, xbc, L.conv_state, CD,
-                       c.conv_kernel, NP, M);
-            l0_.launch(k_ssm_chunk_, (uint32_t)c.mamba_num_heads, (uint32_t)((c.mamba_head_dim + 63) / 64), 1u, 256u, 1u, 1u,
-                       d_conv_, dt, L.dt_bias, L.A_log, L.Dskip, L.ssm_state, d_y_, c.mamba_num_heads, c.mamba_head_dim,
-                       c.mamba_n_groups, c.ssm_state_size, c.time_step_limit_min, c.time_step_limit_max, CD, NP, M);
+            mamba_conv_rows(L, xbc, d_conv_, M);
+            mamba_conv_state_rows(L, xbc, M);
+            mamba_ssm_rows(L, d_conv_, dt, L.ssm_state, M);
             l0_.launch(k_gnorm_, (uint32_t)c.mamba_n_groups, m, 1u, 256u, 1u, 1u, d_y_, d_zx_, L.gnorm, d_g_, I, NP,
                        I / c.mamba_n_groups, eps);
             fwht(d_g_, signs_.at(I), d_gr_, I, M);
@@ -459,6 +475,7 @@ void NemotronHEngine::chunk_body(int M, bool head) {
             break;
         }
         }
+        if (!tap_slot_.empty() && tap_slot_[(size_t)l] >= 0) capture_tap(l, M);
     }
     if (!head) return;
     const int V = c.vocab_size;
@@ -473,6 +490,7 @@ void NemotronHEngine::chunk_body(int M, bool head) {
 void NemotronHEngine::forward_batch(const int* tok_ids, const int* positions, int M, int* out_next_tokens,
                                     bool compute_lm_head, float* dump_last_logits) {
     if (M < 1) nh_fail("forward_batch needs M >= 1");
+    if (verify_m_ > 0) nh_fail("forward_batch while a verify is pending (call commit_verify first)");
     if (positions[0] != 0 && positions[0] != next_pos_) {
         nh_fail("position " + std::to_string(positions[0]) + " does not continue the sequence (next " +
                 std::to_string(next_pos_) + "); the Mamba state cannot rewind");
@@ -575,8 +593,17 @@ void NemotronHEngine::read_all_logits(float* dst, int rows) {
 
 void NemotronHEngine::read_topk_logits(int rows, int K, float* out_val, int* out_idx) {
     if (rows != 1 || K < 1 || K > 64) nh_fail("read_topk_logits needs rows == 1 and K in [1, 64]");
+    topk_of_row(d_logits_, K, out_val, out_idx);
+}
+
+void NemotronHEngine::read_top64_and_mass(float temperature, GpuTop64Mass& out) {
+    top64_and_mass_of_row(d_logits_, temperature, out);
+}
+
+// The one launch site of the top-k kernels; serial decode reads d_logits_, verify reads its own rows.
+void NemotronHEngine::topk_of_row(void* logits, int K, float* out_val, int* out_idx) {
     const int num_wg = 128;
-    l0_.launch(k_topk_s1_, (uint32_t)num_wg, 1u, 1u, 256u, 1u, 1u, d_logits_, d_topk_part_val_, d_topk_part_idx_,
+    l0_.launch(k_topk_s1_, (uint32_t)num_wg, 1u, 1u, 256u, 1u, 1u, logits, d_topk_part_val_, d_topk_part_idx_,
                cfg_.vocab_size, K, num_wg);
     l0_.launch(k_topk_s2_, 1u, 1u, 1u, 256u, 1u, 1u, d_topk_part_val_, d_topk_part_idx_, d_topk_val_, d_topk_idx_,
                num_wg * K, K, cfg_.vocab_size);
@@ -585,13 +612,14 @@ void NemotronHEngine::read_topk_logits(int rows, int K, float* out_val, int* out
     l0_.sync();
 }
 
-void NemotronHEngine::read_top64_and_mass(float temperature, GpuTop64Mass& out) {
+// The one launch site of the top-64 + softmax-mass kernels (serial decode and verify rows).
+void NemotronHEngine::top64_and_mass_of_row(void* logits, float temperature, GpuTop64Mass& out) {
     constexpr int K = GpuTop64Mass::K, num_wg = GpuTop64Mass::kMassWorkGroups;
-    l0_.launch(k_topk_s1_, (uint32_t)num_wg, 1u, 1u, 256u, 1u, 1u, d_logits_, d_topk_part_val_, d_topk_part_idx_,
+    l0_.launch(k_topk_s1_, (uint32_t)num_wg, 1u, 1u, 256u, 1u, 1u, logits, d_topk_part_val_, d_topk_part_idx_,
                cfg_.vocab_size, K, num_wg);
     l0_.launch(k_topk_s2_, 1u, 1u, 1u, 256u, 1u, 1u, d_topk_part_val_, d_topk_part_idx_, d_topk_val_, d_topk_idx_,
                num_wg * K, K, cfg_.vocab_size);
-    l0_.launch(k_mass_s1_, (uint32_t)num_wg, 1u, 1u, 256u, 1u, 1u, d_logits_, d_topk_val_, d_mass_part_, cfg_.vocab_size,
+    l0_.launch(k_mass_s1_, (uint32_t)num_wg, 1u, 1u, 256u, 1u, 1u, logits, d_topk_val_, d_mass_part_, cfg_.vocab_size,
                temperature);
     l0_.launch(k_mass_s2_, 1u, 1u, 1u, 256u, 1u, 1u, d_mass_part_, d_mass_, num_wg);
     float mass_out[2];

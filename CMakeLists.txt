@@ -17,6 +17,8 @@ add_executable(xe-serve
     src/gemma4_mtp.cpp
     src/llama_model.cpp
     src/nemotron_h_model.cpp
+    src/nemotron_h_verify.cpp
+    src/nemotron_h_dflash.cpp
     src/qwen3_hybrid_model.cpp
     src/qwen3_dflash2.cpp
     src/qwen4_model.cpp
@@ -75,7 +77,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_qwen4_lora_cpu.cpp")
 endif()
 
 # CPU-only NemotronH stage-1 tests (config parser, reference math, tensor map). No GPU, no Level Zero.
-foreach(nh_test test_nemotron_h_config_cpu test_nemotron_h_ref_cpu)
+foreach(nh_test test_nemotron_h_config_cpu test_nemotron_h_ref_cpu test_nemotron_h_dflash_cpu test_nemotron_h_cli_cpu)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/${nh_test}.cpp")
         add_executable(${nh_test} EXCLUDE_FROM_ALL tests/${nh_test}.cpp)
         target_include_directories(${nh_test} PRIVATE src)
@@ -105,6 +107,14 @@ endif()
 
 # NemotronH kernels on one GPU (synthetic weights; need Level Zero and a kernel dir): routed relu^2 expert chain
 # (qwen4_moe_kernels) and the Mamba-2 / gated-norm / relu^2 / router decode kernels (xe2_ops).
+# NemotronH speculative verify + Mamba state commit vs serial decode on the real checkpoint (GPU, model dir).
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_nemotron_h_verify_gpu.cpp")
+    add_executable(test_nemotron_h_verify_gpu EXCLUDE_FROM_ALL tests/test_nemotron_h_verify_gpu.cpp src/l0_runtime.cpp
+                   src/nemotron_h_model.cpp src/nemotron_h_verify.cpp src/safetensors.cpp)
+    target_include_directories(test_nemotron_h_verify_gpu PRIVATE src)
+    target_compile_options(test_nemotron_h_verify_gpu PRIVATE -O2 -Wall -Wextra)
+    target_link_libraries(test_nemotron_h_verify_gpu PRIVATE ze_loader Threads::Threads)
+endif()
 foreach(nh_gpu test_nemotron_h_moe_gpu test_nemotron_h_ops_gpu)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/${nh_gpu}.cpp")
         add_executable(${nh_gpu} EXCLUDE_FROM_ALL tests/${nh_gpu}.cpp src/l0_runtime.cpp)

@@ -10,16 +10,26 @@
 // kMoeTile (token, expert) pairs that each read their expert's weights once).
 // The recurrent state only moves forward: a call must continue the sequence (positions[0] == the next position) or
 // restart it at position 0. `serve` runs one request at a time on this engine: every request restarts at position 0.
-// Speculative verify, TP/PP, prefix cache and multi-slot batching are not implemented and are rejected by the CLI.
+// Speculative verify (src/nemotron_h_verify.cpp) checks 1 + K rows with the decode kernels and leaves the Mamba state
+// alone until commit_verify replays the accepted rows. TP/PP, prefix cache and multi-slot batching are not implemented
+// and are rejected by the CLI.
 #include "l0_runtime.hpp"
 #include "nemotron_h_config.hpp"
 #include "sampler.hpp"
 
+#include <cstdint>
 #include <map>
 #include <string>
 #include <vector>
 
 namespace xe2 {
+
+// Split-KV decode attention: split count per position bucket. Serial decode and every verify row use the bucket of
+// their own position, so a row's attention arithmetic does not depend on the batch.
+inline constexpr int kNhSplits[6] = {1, 8, 16, 32, 64, 128};
+inline int nh_split_bucket(int pos) {
+    return pos < 128 ? 0 : pos < 2048 ? 1 : pos < 8192 ? 2 : pos < 32768 ? 3 : pos < 65536 ? 4 : 5;
+}
 
 class NemotronHEngine {
 public:
@@ -83,7 +93,27 @@ public:
     void read_top64_and_mass(float temperature, GpuTop64Mass& out);
     void read_all_logits(float* dst, int rows);
 
+    // ---- Speculative verify (src/nemotron_h_verify.cpp) ----
+    static constexpr int kMaxVerifyRows = 8;  // the anchor + up to 7 drafts
+    // Copy the output of each listed layer (residual stream after that layer, HF hidden_states[L + 1]) for every row of
+    // every later forward into tap slot j: d_taps_ [n_taps][kMaxChunk][H] BF16. Call before the first forward.
+    void enable_taps(const std::vector<int>& layer_ids);
+    // Rows pos..pos+M-1 (pos == the next position, 1 <= M <= kMaxVerifyRows) with the arithmetic of M serial decode
+    // steps: greedy next token of row r -> out_next[r]. The Mamba conv/SSM state does not move; commit_verify(n) must
+    // follow before any other forward. K/V of all M rows are written; rows past the commit are overwritten later.
+    void verify_rows(const int* tok_ids, int pos, int M, int* out_next);
+    // Advance the Mamba state over the first n verified rows (1 <= n <= M), as n serial steps would.
+    void commit_verify(int n);
+    // Logits of verify row r (same bits as the serial step's logits for that token).
+    void read_verify_logits(int row, float* dst);
+    void read_verify_topk(int row, int K, float* out_val, int* out_idx);
+    void read_verify_top64_and_mass(int row, float temperature, GpuTop64Mass& out);
+    // Debug / tests: every Mamba conv state then every SSM state, layer order (bytes as on the device).
+    std::vector<uint8_t> read_recurrent_state();
+    int next_pos() const { return next_pos_; }
+
 private:
+    friend class NemotronHDFlashDrafter;
     ze_module_handle_t mod_xe2_ = nullptr, mod_moe_ = nullptr, mod_moe_pre_ = nullptr, mod_i8_ = nullptr, mod_i8_pre_ = nullptr;
     ze_kernel_handle_t k_embed_ = nullptr, k_rmsnorm_ = nullptr, k_add_rmsnorm_ = nullptr, k_fwht_ = nullptr,
                        k_i8_ = nullptr, k_conv_ = nullptr, k_ssm_ = nullptr, k_gnorm_ = nullptr, k_relu2_ = nullptr,
@@ -160,6 +190,30 @@ private:
     int* h_chunk_pos_ = nullptr;
     ze_command_list_handle_t graphs_[6][2]{};  // [attention split bucket][with lm_head]
 
+    // speculative verify state
+    std::vector<int> tap_slot_;     // per layer: tap slot or -1
+    std::vector<int> tap_layers_;
+    void* d_taps_ = nullptr;        // [n_taps][kMaxChunk][H] BF16
+    std::vector<void*> v_zx_;       // per Mamba layer: verify rows of in_proj's output [kMaxVerifyRows, NP] BF16
+    std::vector<void*> v_conv_;     // per Mamba layer: verify rows of the conv output [kMaxVerifyRows, CD] BF16
+    void* d_ssm_tmp_ = nullptr;     // one layer's SSM state, scanned by verify instead of the live state
+    void* d_vmid_o_ = nullptr;      // verify split-attention partials [kMaxVerifyRows, Hq, 128, D] FP32
+    void* d_vmid_ml_ = nullptr;
+    void* d_vlogits_ = nullptr;     // [kMaxVerifyRows, V] FP32
+    void* d_vwg_val_ = nullptr;
+    void* d_vwg_idx_ = nullptr;
+    void* d_vout_ = nullptr;        // [kMaxVerifyRows] I32
+    int* h_vtok_ = nullptr;         // pinned [kMaxVerifyRows]
+    int* h_vpos_ = nullptr;
+    int* h_vout_ = nullptr;
+    int verify_m_ = 0;              // rows of the pending verify (0: none)
+    int verify_pos_ = 0;
+
+    void alloc_verify();
+    void verify_body(int M);
+    void capture_tap(int layer, int rows);
+    void i8_dec_rows(const I8Linear& lin, void* x, void* y, int M);
+
     void load(const std::string& kernel_dir, const std::string& model_dir);
     void reset_state();
     void step_body(int num_splits, bool head);
@@ -167,6 +221,13 @@ private:
     void i8(const I8Linear& lin, void* x, void* y);
     void i8_rows(const I8Linear& lin, void* x, void* y, int M);
     void fwht(void* x, void* signs, void* y, int K, int rows);
+    // Mamba-2 chunk kernels over M rows in token order; the one call site of each kernel's launch ABI.
+    // GPU top-k / top-64 + softmax mass of one FP32 logits row (d_logits_ or a verify row); one launch site each.
+    void topk_of_row(void* logits, int K, float* out_val, int* out_idx);
+    void top64_and_mass_of_row(void* logits, float temperature, GpuTop64Mass& out);
+    void mamba_conv_rows(const Layer& L, void* xbc, void* conv_out, int M);  // conv + SiLU; reads L.conv_state only
+    void mamba_conv_state_rows(const Layer& L, void* xbc, int M);            // shift M rows into L.conv_state
+    void mamba_ssm_rows(const Layer& L, void* conv, void* dt, void* ssm_state, int M);  // scan; updates ssm_state
 };
 
 } // namespace xe2
