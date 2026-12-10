@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
+#pragma once
+// NemotronH CLI rules (pure host code; tests/test_nemotron_h_cli_cpu.cpp): which flags the serial engine refuses,
+// when --dflash falls back to serial decode, the prompt chunk size and the draft depth of one DFlash round.
+#include <algorithm>
+#include <string>
+
+namespace xe2 {
+
+struct NemotronHCliRequest {
+    bool serve = false;
+    bool images = false;
+    int suffix_k = 0;
+    bool moe_cache = false;
+    std::string kv_dtype = "bf16", kv_quant = "bf16";
+    int tp = 1, pp = 1, max_concurrent = 1;
+    int mtp_k = 0;
+    bool loop = false;
+    bool ngram_table = false;
+    bool lora = false;
+    bool eval_seq_logits = false;
+    bool dflash = false;
+    bool dflash_dir = false;
+    int dflash_k = 0;
+    int dflash_max_k = 0;  // the drafter's largest depth
+    bool dflash_vocab_map = false;
+    bool dflash2 = false;
+};
+
+// The reason a NemotronH run is refused, or "" when the engine runs it.
+inline std::string nemotron_h_cli_refusal(const NemotronHCliRequest& r) {
+    if (r.serve) return "serve is not implemented yet; use --chat, --prompt or --prompt-file";
+    if (r.images) return "--image is not supported (text-only model)";
+    if (r.suffix_k > 0) return "--suffix-draft is not supported (the Mamba state cannot rewind a rejected draft)";
+    if (r.moe_cache) return "--moe-cache-slots is not supported yet (every expert is resident)";
+    if (r.kv_dtype != "bf16" || r.kv_quant != "bf16") return "only BF16 KV is supported (--kv-dtype bf16, no --kv-quant)";
+    if (r.tp != 1 || r.pp != 1 || r.max_concurrent != 1) {
+        return std::string("one GPU, one sequence only (--tp, --pp and --max-concurrent are refused") +
+               (r.dflash ? "; --dflash verifies one sequence)" : ")");
+    }
+    if (r.mtp_k > 0 || r.loop || r.ngram_table) return "--mtp-k, --loop and --ngram-table are not supported (use --dflash <drafter dir>)";
+    if (r.eval_seq_logits) return "--eval-seq-logits is not supported";
+    if (r.lora) return "--lora / XE_LORA is not supported";
+    if (r.dflash) {
+        if (!r.dflash_dir) return "--dflash needs the drafter directory";
+        if (r.dflash_k < 1 || r.dflash_k > r.dflash_max_k) return "--dflash-k must be in 1.." + std::to_string(r.dflash_max_k);
+        if (r.dflash_vocab_map) return "--dflash-vocab-map is not supported";
+        if (r.dflash2) return "--dflash2 is not supported (use --dflash)";
+    }
+    return "";
+}
+
+// Why a --dflash run decodes serially instead (checked before the drafter loads), or nullptr.
+inline const char* nemotron_h_dflash_bypass(bool logprobs, bool dump_logits, bool structured_output) {
+    if (logprobs) return "logprobs";
+    if (dump_logits) return "--dump-logits";
+    if (structured_output) return "structured output";
+    return nullptr;
+}
+
+// Prompt rows per forward: --prefill-chunk when set, at most kMaxChunk (the drafter's tap buffer holds one chunk).
+// Serial and DFlash runs share it, so both prefill the prompt in the same chunks.
+inline int nemotron_h_prefill_chunk(int prefill_chunk_flag, int max_chunk) {
+    return prefill_chunk_flag > 0 ? std::min(prefill_chunk_flag, max_chunk) : max_chunk;
+}
+
+// Drafts in one DFlash round at position pos: verify writes rows pos..pos+k (pos + k <= max_seq - 1), and the round
+// emits at most k + 1 tokens of the max_tokens budget (generated so far: n_gen).
+inline int nemotron_h_dflash_round_k(int k_max, int max_tokens, int n_gen, int max_seq, int pos) {
+    return std::max(0, std::min({k_max, max_tokens - n_gen - 1, max_seq - pos - 1}));
+}
+
+} // namespace xe2

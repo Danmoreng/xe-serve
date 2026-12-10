@@ -380,6 +380,28 @@ void NemotronHEngine::step_body(int num_splits, bool head) {
     l0_.launch(k_argmax_s2_, 1u, 1u, 1u, 256u, 1u, 1u, d_wg_val_, d_wg_idx_, d_out_tok_, num_lm_wg_);
 }
 
+// Mamba-2 chunk kernels: rows are [M, NP] in_proj outputs (xbc and dt point into them), conv rows [M, CD].
+void NemotronHEngine::mamba_conv_rows(const Layer& L, void* xbc, void* conv_out, int M) {
+    const NemotronHConfig& c = cfg_;
+    const int CD = c.mamba_conv_dim();
+    l0_.launch(k_conv_chunk_, (uint32_t)((CD + 255) / 256), (uint32_t)M, 1u, 256u, 1u, 1u, xbc, L.conv_state, L.conv_w,
+               L.conv_b, conv_out, CD, c.conv_kernel, c.mamba_in_proj_n());
+}
+
+void NemotronHEngine::mamba_conv_state_rows(const Layer& L, void* xbc, int M) {
+    const NemotronHConfig& c = cfg_;
+    const int CD = c.mamba_conv_dim();
+    l0_.launch(k_conv_state_, (uint32_t)((CD + 255) / 256), 1u, 1u, 256u, 1u, 1u, xbc, L.conv_state, CD, c.conv_kernel,
+               c.mamba_in_proj_n(), M);
+}
+
+void NemotronHEngine::mamba_ssm_rows(const Layer& L, void* conv, void* dt, void* ssm_state, int M) {
+    const NemotronHConfig& c = cfg_;
+    l0_.launch(k_ssm_chunk_, (uint32_t)c.mamba_num_heads, (uint32_t)(c.mamba_head_dim / 8), 1u, 128u, 1u, 1u, conv, dt,
+               L.dt_bias, L.A_log, L.Dskip, ssm_state, d_y_, c.mamba_num_heads, c.mamba_head_dim, c.mamba_n_groups,
+               c.ssm_state_size, c.time_step_limit_min, c.time_step_limit_max, c.mamba_conv_dim(), c.mamba_in_proj_n(), M);
+}
+
 // M prompt tokens (2 <= M <= kMaxChunk, positions in d_pos_) through every layer in one pass. Mixer outputs go to
 // d_delta_ [M, H]; with head, the last row continues to the lm_head and argmax.
 void NemotronHEngine::chunk_body(int M, bool head) {
@@ -405,13 +427,9 @@ void NemotronHEngine::chunk_body(int M, bool head) {
             i8_rows(L.in_proj, d_xr_, d_zx_, M);  // [M, z | xBC | dt]
             void* xbc = static_cast<uint16_t*>(d_zx_) + I;
             void* dt = static_cast<uint16_t*>(d_zx_) + I + CD;
-            l0_.launch(k_conv_chunk_, (uint32_t)((CD + 255) / 256), m, 1u, 256u, 1u, 1u, xbc, L.conv_state, L.conv_w,
-                       L.conv_b, d_conv_, CD, c.conv_kernel, NP);
-            l0_.launch(k_conv_state_, (uint32_t)((CD + 255) / 256), 1u, 1u, 256u, 1u, 1u, xbc, L.conv_state, CD,
-                       c.conv_kernel, NP, M);
-            l0_.launch(k_ssm_chunk_, (uint32_t)c.mamba_num_heads, (uint32_t)(c.mamba_head_dim / 8), 1u, 128u, 1u, 1u,
-                       d_conv_, dt, L.dt_bias, L.A_log, L.Dskip, L.ssm_state, d_y_, c.mamba_num_heads, c.mamba_head_dim,
-                       c.mamba_n_groups, c.ssm_state_size, c.time_step_limit_min, c.time_step_limit_max, CD, NP, M);
+            mamba_conv_rows(L, xbc, d_conv_, M);
+            mamba_conv_state_rows(L, xbc, M);
+            mamba_ssm_rows(L, d_conv_, dt, L.ssm_state, M);
             l0_.launch(k_gnorm_, (uint32_t)c.mamba_n_groups, m, 1u, 256u, 1u, 1u, d_y_, d_zx_, L.gnorm, d_g_, I, NP,
                        I / c.mamba_n_groups, eps);
             fwht(d_g_, signs_.at(I), d_gr_, I, M);

@@ -77,7 +77,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_qwen4_lora_cpu.cpp")
 endif()
 
 # CPU-only NemotronH stage-1 tests (config parser, reference math, tensor map). No GPU, no Level Zero.
-foreach(nh_test test_nemotron_h_config_cpu test_nemotron_h_ref_cpu test_nemotron_h_dflash_cpu)
+foreach(nh_test test_nemotron_h_config_cpu test_nemotron_h_ref_cpu test_nemotron_h_dflash_cpu test_nemotron_h_cli_cpu)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/${nh_test}.cpp")
         add_executable(${nh_test} EXCLUDE_FROM_ALL tests/${nh_test}.cpp)
         target_include_directories(${nh_test} PRIVATE src)

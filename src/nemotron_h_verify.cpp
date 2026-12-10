@@ -136,12 +136,9 @@ void NemotronHEngine::verify_body(int M) {
             void* xbc = static_cast<uint16_t*>(zx) + I;
             void* dt = static_cast<uint16_t*>(zx) + I + CD;
             // Conv over the rows with the live history (read only), then the scan on a copy of the live SSM state.
-            l0_.launch(k_conv_chunk_, (uint32_t)((CD + 255) / 256), m, 1u, 256u, 1u, 1u, xbc, L.conv_state, L.conv_w,
-                       L.conv_b, cv, CD, c.conv_kernel, NP);
+            mamba_conv_rows(L, xbc, cv, M);
             l0_.d2d(d_ssm_tmp_, L.ssm_state, ssm_bytes);
-            l0_.launch(k_ssm_chunk_, (uint32_t)c.mamba_num_heads, (uint32_t)(c.mamba_head_dim / 8), 1u, 128u, 1u, 1u, cv, dt,
-                       L.dt_bias, L.A_log, L.Dskip, d_ssm_tmp_, d_y_, c.mamba_num_heads, c.mamba_head_dim, c.mamba_n_groups,
-                       c.ssm_state_size, c.time_step_limit_min, c.time_step_limit_max, CD, NP, M);
+            mamba_ssm_rows(L, cv, dt, d_ssm_tmp_, M);
             l0_.launch(k_gnorm_, (uint32_t)c.mamba_n_groups, m, 1u, 256u, 1u, 1u, d_y_, zx, L.gnorm, d_g_, I, NP,
                        I / c.mamba_n_groups, eps);
             fwht(d_g_, signs_.at(I), d_gr_, I, M);
@@ -237,19 +234,15 @@ void NemotronHEngine::commit_verify(int n) {
     if (verify_m_ == 0) nv_fail("commit_verify without a pending verify");
     if (n < 1 || n > verify_m_) nv_fail("commit_verify needs 1 <= n <= " + std::to_string(verify_m_));
     const NemotronHConfig& c = cfg_;
-    const int I = c.mamba_inner(), NP = c.mamba_in_proj_n(), CD = c.mamba_conv_dim();
+    const int I = c.mamba_inner(), CD = c.mamba_conv_dim();
     for (int l = 0; l < c.num_layers; ++l) {
         const Layer& L = layers_[(size_t)l];
         if (L.type != NemotronHLayer::Mamba) continue;
         void* zx = v_zx_[(size_t)l];
         void* xbc = static_cast<uint16_t*>(zx) + I;
         void* dt = static_cast<uint16_t*>(zx) + I + CD;
-        l0_.launch(k_conv_state_, (uint32_t)((CD + 255) / 256), 1u, 1u, 256u, 1u, 1u, xbc, L.conv_state, CD, c.conv_kernel,
-                   NP, n);
-        l0_.launch(k_ssm_chunk_, (uint32_t)c.mamba_num_heads, (uint32_t)(c.mamba_head_dim / 8), 1u, 128u, 1u, 1u,
-                   v_conv_[(size_t)l], dt, L.dt_bias, L.A_log, L.Dskip, L.ssm_state, d_y_, c.mamba_num_heads,
-                   c.mamba_head_dim, c.mamba_n_groups, c.ssm_state_size, c.time_step_limit_min, c.time_step_limit_max, CD,
-                   NP, n);
+        mamba_conv_state_rows(L, xbc, n);
+        mamba_ssm_rows(L, v_conv_[(size_t)l], dt, L.ssm_state, n);
     }
     next_pos_ = verify_pos_ + n;
     verify_m_ = 0;

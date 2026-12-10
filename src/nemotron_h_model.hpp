@@ -216,6 +216,10 @@ private:
     void i8(const I8Linear& lin, void* x, void* y);
     void i8_rows(const I8Linear& lin, void* x, void* y, int M);
     void fwht(void* x, void* signs, void* y, int K, int rows);
+    // Mamba-2 chunk kernels over M rows in token order; the one call site of each kernel's launch ABI.
+    void mamba_conv_rows(const Layer& L, void* xbc, void* conv_out, int M);  // conv + SiLU; reads L.conv_state only
+    void mamba_conv_state_rows(const Layer& L, void* xbc, int M);            // shift M rows into L.conv_state
+    void mamba_ssm_rows(const Layer& L, void* conv, void* dt, void* ssm_state, int M);  // scan; updates ssm_state
 };
 
 } // namespace xe2

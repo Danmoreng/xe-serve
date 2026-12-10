@@ -19,6 +19,7 @@
 #include "inkling2_model.hpp"
 #include "json_mini.hpp"
 #include "llama_model.hpp"
+#include "nemotron_h_cli.hpp"
 #include "nemotron_h_dflash.hpp"
 #include "nemotron_h_model.hpp"
 #include "qwen3_hybrid_model.hpp"
@@ -1092,6 +1093,7 @@ static int run_llama_session(SerialEngine& engine,
 static int run_nemotron_h_dflash_session(xe2::NemotronHEngine& engine,
                                          xe2::NemotronHDFlashDrafter& drafter,
                                          const std::vector<int>& prompt,
+                                         int prefill_chunk,
                                          int max_tokens,
                                          int draft_k,
                                          bool stop_on_eos,
@@ -1111,7 +1113,7 @@ static int run_nemotron_h_dflash_session(xe2::NemotronHEngine& engine,
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
     };
 
-    // Prompt: chunks of at most kMaxChunk rows (the tap buffer holds one chunk), each ingested into the context.
+    // Prompt: chunks of prefill_chunk <= kMaxChunk rows (the tap buffer holds one chunk), each ingested into the context.
     const auto t_pre0 = now();
     const int n_prompt = (int)prompt.size();
     int pos = 0;
@@ -1119,7 +1121,7 @@ static int run_nemotron_h_dflash_session(xe2::NemotronHEngine& engine,
     std::vector<int> positions_buf(xe2::NemotronHEngine::kMaxChunk), prefill_out(xe2::NemotronHEngine::kMaxChunk);
     while (pos < n_prompt) {
         if (prefill_aborted(io, pos, n_prompt, t_pre0)) return 0;
-        const int chunk = std::min(xe2::NemotronHEngine::kMaxChunk, n_prompt - pos);
+        const int chunk = std::min(prefill_chunk, n_prompt - pos);
         const bool is_last = (pos + chunk == n_prompt);
         for (int i = 0; i < chunk; ++i) positions_buf[(size_t)i] = pos + i;
         engine.forward_batch(&prompt[(size_t)pos], positions_buf.data(), chunk, is_last ? prefill_out.data() : nullptr, is_last,
@@ -1174,8 +1176,7 @@ static int run_nemotron_h_dflash_session(xe2::NemotronHEngine& engine,
     std::vector<int> accept_hist((size_t)k_max + 1, 0);
     const auto t_dec0 = now();
     while (!hit_eos && (int)gen.size() < max_tokens && pos < engine.max_seq_) {
-        int k = std::min(k_max, max_tokens - (int)gen.size() - 1);
-        k = std::max(0, std::min(k, engine.max_seq_ - pos - 2));
+        const int k = xe2::nemotron_h_dflash_round_k(k_max, max_tokens, (int)gen.size(), engine.max_seq_, pos);
         if (k > 0) {
             const auto td = now();
             drafter.propose(cur_tok, pos, k, drafts.data());
@@ -5978,37 +5979,31 @@ static int run_main(int argc, char** original_argv) {
     const bool gemma4_chunk_type = (model_type == "gemma4" || model_type == "gemma4_text");
     // NemotronH runs on the serial single-GPU engine (src/nemotron_h_model.hpp); refuse what it does not implement.
     if (model_type == "nemotron_h") {
-        if (serve_mode) {
-            throw std::runtime_error("nemotron_h: serve is not implemented yet; use --chat, --prompt or --prompt-file (fail-closed)");
-        }
-        if (!cli_image_paths.empty()) throw std::runtime_error("nemotron_h: --image is not supported (text-only model)");
-        if (!chat_text.empty()) xe2::nemotron_h_check_chat_template(model_dir);
-        if (suffix_k > 0) {
-            throw std::runtime_error("nemotron_h: --suffix-draft is not supported (the Mamba state cannot rewind a rejected draft)");
-        }
-        if (moe_cache.enabled) {
-            throw std::runtime_error("nemotron_h: --moe-cache-slots is not supported yet (every expert is resident)");
-        }
-        if (kv_dtype_str != "bf16" || kv_quant_str != "bf16") {
-            throw std::runtime_error("nemotron_h: only BF16 KV is supported (--kv-dtype bf16, no --kv-quant)");
-        }
-        if (tp_size != 1 || pp_size != 1 || max_concurrent != 1) {
-            throw std::runtime_error(std::string("nemotron_h: one GPU, one sequence only (--tp, --pp and --max-concurrent are refused") +
-                                     (want_dflash ? "; --dflash verifies one sequence)" : ")"));
-        }
-        if (mtp_k > 0 || want_loop || !ngram_table_path.empty()) {
-            throw std::runtime_error("nemotron_h: --mtp-k, --loop and --ngram-table are not supported (use --dflash <drafter dir>)");
-        }
-        if (want_dflash) {
-            if (dflash_dir.empty()) throw std::runtime_error("nemotron_h: --dflash needs the drafter directory (fail-closed)");
-            if (dflash_k > xe2::NemotronHDFlashDrafter::kMaxDraft) {
-                throw std::runtime_error("nemotron_h: --dflash-k must be in 1.." + std::to_string(xe2::NemotronHDFlashDrafter::kMaxDraft));
-            }
-            if (!dflash_vocab_map.empty()) throw std::runtime_error("nemotron_h: --dflash-vocab-map is not supported");
-            if (!dflash2_dir.empty()) throw std::runtime_error("nemotron_h: --dflash2 is not supported (use --dflash)");
-        }
+        xe2::NemotronHCliRequest r;
+        r.serve = serve_mode;
+        r.images = !cli_image_paths.empty();
+        r.suffix_k = suffix_k;
+        r.moe_cache = moe_cache.enabled;
+        r.kv_dtype = kv_dtype_str;
+        r.kv_quant = kv_quant_str;
+        r.tp = tp_size;
+        r.pp = pp_size;
+        r.max_concurrent = max_concurrent;
+        r.mtp_k = mtp_k;
+        r.loop = want_loop;
+        r.ngram_table = !ngram_table_path.empty();
         const char* lora = std::getenv("XE_LORA");
-        if (lora && *lora) throw std::runtime_error("nemotron_h: --lora / XE_LORA is not supported");
+        r.lora = lora && *lora;
+        r.eval_seq_logits = !eval_seq_in.empty();
+        r.dflash = want_dflash;
+        r.dflash_dir = !dflash_dir.empty();
+        r.dflash_k = dflash_k;
+        r.dflash_max_k = xe2::NemotronHDFlashDrafter::kMaxDraft;
+        r.dflash_vocab_map = !dflash_vocab_map.empty();
+        r.dflash2 = !dflash2_dir.empty();
+        const std::string why = xe2::nemotron_h_cli_refusal(r);
+        if (!why.empty()) throw std::runtime_error("nemotron_h: " + why + " (fail-closed)");
+        if (!chat_text.empty()) xe2::nemotron_h_check_chat_template(model_dir);
     }
     if (!qwen4_moe_type && !qwen3_hybrid_type && !gemma4_chunk_type && model_type != "nemotron_h" && prefill_chunk > 128) {
         // Gemma-4 validates the chunk in the engine (E4B up to 4096, the other Gemma-4 models 128).
@@ -7038,19 +7033,22 @@ static int run_main(int argc, char** original_argv) {
         if (no_graph) engine.use_graph_replay_ = false;
         Tokenizer::StreamDecoder* dec = nullptr;
         SessionIO io = make_cli_io(dec);
+        // --prefill-chunk 1 runs the prompt one decode step per token; serial and DFlash share the chunk size.
+        const int chunk = xe2::nemotron_h_prefill_chunk(prefill_chunk, xe2::NemotronHEngine::kMaxChunk);
         if (!dflash_dir.empty()) {
-            xe2::NemotronHDFlashDrafter drafter(engine, kernel_dir, dflash_dir);
-            // Logprobs and --dump-logits run serial (the drafter's taps do not change the target's output).
-            if (!sp.reports_logprobs() && dump_logits_path.empty() && !io.structured) {
-                int rc = run_nemotron_h_dflash_session(engine, drafter, prompt, max_tokens, dflash_k, stop_on_eos, eos_ids, sp, io);
+            // Decided before the drafter loads: a bypassed run must not load it or enable the engine's taps.
+            const char* bypass = xe2::nemotron_h_dflash_bypass(sp.reports_logprobs(), !dump_logits_path.empty(), io.structured);
+            if (bypass) {
+                std::printf("[dflash-nh] bypassed: %s needs serial decode; the drafter is not loaded\n", bypass);
+            } else {
+                xe2::NemotronHDFlashDrafter drafter(engine, kernel_dir, dflash_dir);
+                int rc = run_nemotron_h_dflash_session(engine, drafter, prompt, chunk, max_tokens, dflash_k, stop_on_eos, eos_ids,
+                                                       sp, io);
                 finish_cli_io(dec);
                 return rc;
             }
         }
-        // The engine splits a forward into kMaxChunk-row passes; --prefill-chunk 1 runs the prompt one decode step per token.
-        int rc = run_llama_session(engine, prompt, (prefill_chunk > 0) ? prefill_chunk : xe2::NemotronHEngine::kMaxChunk,
-                                   max_tokens, 0, stop_on_eos,
-                                   eos_ids, sp, dump_logits_path, io);
+        int rc = run_llama_session(engine, prompt, chunk, max_tokens, 0, stop_on_eos, eos_ids, sp, dump_logits_path, io);
         finish_cli_io(dec);
         return rc;
     }
