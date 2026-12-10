@@ -69,7 +69,7 @@ void NemotronHEngine::load(const std::string& kernel_dir, const std::string& mod
     if (c.conv_kernel < 2) nh_fail("conv_kernel must be >= 2");
     if (E > 256 || c.top_k > 16) nh_fail("nh_router_sigmoid_topk needs E <= 256 and top_k <= 16");
     if (H % 64 != 0 || c.routed_down_k_pad % 64 != 0 || c.moe_intermediate_size % 16 != 0) {
-        nh_fail("nh_moe_x4_*_xmx_tile need K % 64 == 0 and the expert width % 16 == 0");
+        nh_fail("nh_pf_moe_x4_*_xmx_t64 need K % 64 == 0 and the expert width % 16 == 0");
     }
     if (c.ssm_state_size > 128) nh_fail("nh_mamba_ssm_chunk_bf16 keeps at most 128 state values per channel in registers");
     for (int k : {H, c.mamba_inner(), c.q_dim(), c.shared_intermediate_size}) {
@@ -84,6 +84,7 @@ void NemotronHEngine::load(const std::string& kernel_dir, const std::string& mod
 
     mod_xe2_ = l0_.load_module(kernel_dir, "xe2_ops");
     mod_moe_ = l0_.load_module(kernel_dir, "qwen4_moe_kernels_decode128", "-cl-std=CL3.0 -cl-mad-enable");
+    mod_moe_pre_ = l0_.load_module(kernel_dir, "qwen4_moe_kernels", "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread");
     mod_i8_ = l0_.load_module(kernel_dir, "qwen4_i8_tiers_decode128", "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt");
     mod_i8_pre_ = l0_.load_module(kernel_dir, "qwen4_i8_tiers",
                                   "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread "
@@ -113,8 +114,8 @@ void NemotronHEngine::load(const std::string& kernel_dir, const std::string& mod
     k_i8_pre_ = l0_.get_kernel(mod_i8_pre_, "qwen4_i8_row_prefill");
     k_bucket_hist_ = l0_.get_kernel(mod_moe_, "qwen4_moe_bucket_slm_hist");
     k_bucket_scatter_ = l0_.get_kernel(mod_moe_, "qwen4_moe_bucket_slm_scatter");
-    k_up_tile_ = l0_.get_kernel(mod_moe_, "nh_moe_x4_up_relu2_xmx_tile");
-    k_down_tile_ = l0_.get_kernel(mod_moe_, "nh_moe_x4_down_xmx_tile");
+    k_up_tile_ = l0_.get_kernel(mod_moe_pre_, "nh_pf_moe_x4_up_relu2_xmx_t64");
+    k_down_tile_ = l0_.get_kernel(mod_moe_pre_, "nh_pf_moe_x4_down_xmx_t64");
     k_moe_reduce_ = l0_.get_kernel(mod_moe_, "nh_moe_reduce_sorted_bf16");
     k_conv_chunk_ = l0_.get_kernel(mod_xe2_, "nh_mamba_conv_silu_chunk_bf16");
     k_conv_state_ = l0_.get_kernel(mod_xe2_, "nh_mamba_conv_state_chunk_bf16");
@@ -448,10 +449,10 @@ void NemotronHEngine::chunk_body(int M, bool head) {
             l0_.launch(k_bucket_hist_, nb, 1u, 1u, 256u, 1u, 1u, d_ids_, d_bk_counts_, E, P);
             l0_.launch(k_bucket_scatter_, nb, 1u, 1u, 256u, 1u, 1u, d_ids_, d_bk_counts_, d_bk_tiles_, d_bk_ntiles_,
                        d_bk_perm_, d_bk_inv_, E, P, kMoeTile);
-            l0_.launch(k_up_tile_, (uint32_t)((Kp + 63) / 64), max_tiles, 1u, 64u, 1u, 1u, d_xr_, L.up.q, L.up.u,
+            l0_.launch(k_up_tile_, (uint32_t)((Kp + 255) / 256), max_tiles, 1u, 64u, 1u, 1u, d_xr_, L.up.q, L.up.u,
                        L.up.d, d_bk_tiles_, d_bk_ntiles_, d_bk_perm_, d_act_, Ie, Kp, H, TK, E);
             fwht(d_act_, signs_.at(Kp), d_actr_, Kp, P);
-            l0_.launch(k_down_tile_, (uint32_t)((H + 63) / 64), max_tiles, 1u, 64u, 1u, 1u, d_actr_, L.down.q,
+            l0_.launch(k_down_tile_, (uint32_t)((H + 255) / 256), max_tiles, 1u, 64u, 1u, 1u, d_actr_, L.down.q,
                        L.down.u, L.down.d, d_bk_tiles_, d_bk_ntiles_, d_moe_y_, H, Kp, E);
             l0_.launch(k_moe_reduce_, (uint32_t)((H + 255) / 256), m, 1u, 256u, 1u, 1u, d_moe_y_, d_bk_inv_, d_ids_,
                        d_wts_, d_sh_, ones_, d_delta_, H, TK, E);

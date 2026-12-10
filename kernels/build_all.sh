@@ -129,7 +129,8 @@ TARGETS = [
     # 79 = 64 + M=9..16 single-pass + Track 2 fused gate_up stamps for I = 128/256/384 (the I = 512 one keeps the original name),
     # the token-major qwen4_moe_gather_i8_tok, the 256-GRF qwen4_moe_reduce_add_shared_inv_w_bf16 and the NemotronH
     # relu^2 up projection nh_moe_x4_up_relu2_prerot; 82 adds the NemotronH prompt-chunk grouped kernels
-    # nh_moe_x4_up_relu2_xmx_tile, nh_moe_x4_down_xmx_tile and nh_moe_reduce_sorted_bf16.
+    # nh_pf_moe_x4_up_relu2_xmx_t64 and nh_pf_moe_x4_down_xmx_t64 (dispatched from this 256-GRF build) and
+    # nh_moe_reduce_sorted_bf16.
     ("qwen4_moe_kernels", "qwen4_moe_kernels.cl",
      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
      82, True, None),

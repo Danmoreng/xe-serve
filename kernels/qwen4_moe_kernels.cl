@@ -6080,12 +6080,58 @@ kernel void nh_moe_x4_up_relu2_prerot(
 // =========================================================================
 #define NH_X4T_ROWS 16
 
-// Up projection + relu^2 for one 16-pair tile x 16 columns per sub-group (4 sub-groups = 64 columns).
+// Shared body of the prompt-chunk expert tiles: one 16-pair tile x 64 columns per sub-group (4 blocks of 16).
+// The 16 activation rows of a 64-wide K step are read once and feed all 4 column blocks, and the constant
+// offset product A x (-24) runs once per K group and row half instead of once per column block. Per column
+// block the DPAS and fma sequence is the one of the former 16-column kernels (offset product as the DPAS
+// accumulator input, then the scale fma), so every output keeps its bits.
+#define NH_PF_MOE_BODY(ROW_PTR, NOUT) \
+    const int8 b_m24 = (int8)(0xC1C0C1C0); \
+    float8 acc00 = (float8)(0.0f), acc01 = (float8)(0.0f), acc10 = (float8)(0.0f), acc11 = (float8)(0.0f); \
+    float8 acc20 = (float8)(0.0f), acc21 = (float8)(0.0f), acc30 = (float8)(0.0f), acc31 = (float8)(0.0f); \
+    const int v1 = nb + 16 < (NOUT), v2 = nb + 32 < (NOUT), v3 = nb + 48 < (NOUT); \
+    for (int kb = 0; kb < k64; ++kb) { \
+        uint w0[8], w1[8], w2[8], w3[8]; \
+        uint u0, u1 = 0u, u2 = 0u, u3 = 0u; \
+        intel_sub_group_2d_block_read_32b_8r16x1c((global void*)We, (NOUT) * 4, k8, (NOUT) * 4, (int2)(nb, kb * 8), w0); \
+        u0 = q4_load_u4_safe(Ue, kb, (NOUT), nb, lane); \
+        if (v1) { intel_sub_group_2d_block_read_32b_8r16x1c((global void*)We, (NOUT) * 4, k8, (NOUT) * 4, (int2)(nb + 16, kb * 8), w1); \
+                  u1 = q4_load_u4_safe(Ue, kb, (NOUT), nb + 16, lane); } \
+        if (v2) { intel_sub_group_2d_block_read_32b_8r16x1c((global void*)We, (NOUT) * 4, k8, (NOUT) * 4, (int2)(nb + 32, kb * 8), w2); \
+                  u2 = q4_load_u4_safe(Ue, kb, (NOUT), nb + 32, lane); } \
+        if (v3) { intel_sub_group_2d_block_read_32b_8r16x1c((global void*)We, (NOUT) * 4, k8, (NOUT) * 4, (int2)(nb + 48, kb * 8), w3); \
+                  u3 = q4_load_u4_safe(Ue, kb, (NOUT), nb + 48, lane); } \
+        ushort4 xa[NH_X4T_ROWS]; \
+        _Pragma("unroll") \
+        for (int r = 0; r < NH_X4T_ROWS; ++r) xa[r] = intel_sub_group_block_read_us4(ROW_PTR(r) + (kb << 6)); \
+        _Pragma("unroll") \
+        for (int g = 0; g < 4; ++g) { \
+            short8 a0, a1; \
+            a0.s0 = (short)xa[0][g];  a0.s1 = (short)xa[1][g];  a0.s2 = (short)xa[2][g];  a0.s3 = (short)xa[3][g]; \
+            a0.s4 = (short)xa[4][g];  a0.s5 = (short)xa[5][g];  a0.s6 = (short)xa[6][g];  a0.s7 = (short)xa[7][g]; \
+            a1.s0 = (short)xa[8][g];  a1.s1 = (short)xa[9][g];  a1.s2 = (short)xa[10][g]; a1.s3 = (short)xa[11][g]; \
+            a1.s4 = (short)xa[12][g]; a1.s5 = (short)xa[13][g]; a1.s6 = (short)xa[14][g]; a1.s7 = (short)xa[15][g]; \
+            const float8 m0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, b_m24, (float8)(0.0f)); \
+            const float8 m1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, b_m24, (float8)(0.0f)); \
+            NH_PF_MOE_BLK(w0, u0, acc00, acc01) \
+            if (v1) { NH_PF_MOE_BLK(w1, u1, acc10, acc11) } \
+            if (v2) { NH_PF_MOE_BLK(w2, u2, acc20, acc21) } \
+            if (v3) { NH_PF_MOE_BLK(w3, u3, acc30, acc31) } \
+        } \
+    }
+#define NH_PF_MOE_BLK(W_, U_, A0_, A1_) { \
+    const int8 _b = q4m_unpack_k16_bf16_plus16(W_[2 * g], W_[2 * g + 1]); \
+    const float8 _sc = (float8)((float)(((U_ >> (4 * g)) & 0xFu) + 1u)); \
+    A0_ = fma(_sc, intel_sub_group_bf16_bf16_matrix_mad_k16(a0, _b, m0), A0_); \
+    A1_ = fma(_sc, intel_sub_group_bf16_bf16_matrix_mad_k16(a1, _b, m1), A1_); \
+}
+
+// Up projection + relu^2 for one 16-pair tile x 64 columns per sub-group (4 sub-groups = 256 columns):
 //   OutAct[slot][col] = bf16(max(dot(x_rot[token(slot)], W_e[:, col]) * D[e][col], 0)^2), col < I; columns
-//   [I, Ip) are never written (the buffer's zero padding).
-// Grid: (ceil(I / 64), max_tiles, 1), Local: (64, 1, 1). K % 64 == 0.
+//   [I, Ip) are written as zero (the FWHT over Ip reads them).
+// Grid: (ceil(Ip / 256), max_tiles, 1), Local: (64, 1, 1). K % 64 == 0, I % 16 == 0. 256-GRF build.
 __attribute__((intel_reqd_sub_group_size(16)))
-kernel void nh_moe_x4_up_relu2_xmx_tile(
+kernel void nh_pf_moe_x4_up_relu2_xmx_t64(
     global const ushort* X_rot,  // [M, K] BF16 (FWHT128-rotated)
     global const uint*   W,      // [E, K/8, I] uint32
     global const ushort* U,      // [E, K/64, I] uint16
@@ -6101,13 +6147,13 @@ kernel void nh_moe_x4_up_relu2_xmx_tile(
     if (Tiles[3 * tile] < 0 || Tiles[3 * tile] >= E) return;  // invalid ids (bucket E): no row, the reduce adds 0
     const int sg   = (int)get_sub_group_id();
     const int lane = (int)get_sub_group_local_id();
-    const int n0   = (int)get_group_id(0) * 64 + sg * 16;
+    const int nb   = (int)get_group_id(0) * 256 + sg * 64;
     const int e     = Tiles[3 * tile + 0];
     const int slot0 = Tiles[3 * tile + 1];
     const int cnt   = Tiles[3 * tile + 2];
-    if (n0 >= I) {  // pad columns [I, Ip) are zero so the FWHT over Ip sees no stale data
-        const int col = n0 + lane;
-        if (col < Ip) for (int r = 0; r < cnt; ++r) OutAct[(long)(slot0 + r) * Ip + col] = 0;
+    if (nb >= I) {  // pad columns [I, Ip) are zero so the FWHT over Ip sees no stale data
+        for (int c = nb + lane; c < min(nb + 64, Ip); c += 16)
+            for (int r = 0; r < cnt; ++r) OutAct[(long)(slot0 + r) * Ip + c] = 0;
         return;
     }
     const int k8 = K >> 3, k64 = K >> 6;
@@ -6117,56 +6163,33 @@ kernel void nh_moe_x4_up_relu2_xmx_tile(
     global const ushort* xr[NH_X4T_ROWS];
     #pragma unroll
     for (int r = 0; r < NH_X4T_ROWS; ++r) xr[r] = X_rot + (long)(Perm[slot0 + min(r, cnt - 1)] / top_k) * K;
-    const int8 b_m24 = (int8)(0xC1C0C1C0);
-    float8 acc0 = (float8)(0.0f), acc1 = (float8)(0.0f);
-    for (int kb = 0; kb < k64; ++kb) {
-        uint w[8];
-        intel_sub_group_2d_block_read_32b_8r16x1c((global void*)We, I * 4, k8, I * 4, (int2)(n0, kb * 8), w);
-        const uint u4 = q4_load_u4_safe(Ue, kb, I, n0, lane);
-        ushort4 xa[NH_X4T_ROWS];
-        #pragma unroll
-        for (int r = 0; r < NH_X4T_ROWS; ++r) xa[r] = intel_sub_group_block_read_us4(xr[r] + (kb << 6));
-        #pragma unroll
-        for (int g = 0; g < 4; ++g) {
-            const int8 b = q4m_unpack_k16_bf16_plus16(w[2 * g], w[2 * g + 1]);
-            const float8 sc = (float8)((float)(((u4 >> (4 * g)) & 0xFu) + 1u));
-            short8 a0, a1;
-            a0.s0 = (short)xa[0][g];  a0.s1 = (short)xa[1][g];  a0.s2 = (short)xa[2][g];  a0.s3 = (short)xa[3][g];
-            a0.s4 = (short)xa[4][g];  a0.s5 = (short)xa[5][g];  a0.s6 = (short)xa[6][g];  a0.s7 = (short)xa[7][g];
-            a1.s0 = (short)xa[8][g];  a1.s1 = (short)xa[9][g];  a1.s2 = (short)xa[10][g]; a1.s3 = (short)xa[11][g];
-            a1.s4 = (short)xa[12][g]; a1.s5 = (short)xa[13][g]; a1.s6 = (short)xa[14][g]; a1.s7 = (short)xa[15][g];
-            float8 d0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, b_m24, (float8)(0.0f));
-            d0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, b, d0);
-            acc0 = fma(sc, d0, acc0);
-            float8 d1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, b_m24, (float8)(0.0f));
-            d1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, b, d1);
-            acc1 = fma(sc, d1, acc1);
-        }
+    #define NH_PF_UP_ROW(R) xr[R]
+    NH_PF_MOE_BODY(NH_PF_UP_ROW, I)
+    #undef NH_PF_UP_ROW
+    #define NH_PF_UP_OUT(C, A0_, A1_) { \
+        const int col = nb + 16 * (C) + lane; \
+        if (col < I) { \
+            const float dc = D[(long)e * I + col]; \
+            _Pragma("unroll") \
+            for (int r = 0; r < 8; ++r) { \
+                if (r < cnt) { const float u = fmax(A0_[r] * dc, 0.0f); \
+                    OutAct[(long)(slot0 + r) * Ip + col] = intel_convert_bfloat16_as_ushort(u * u); } \
+                if (r + 8 < cnt) { const float u = fmax(A1_[r] * dc, 0.0f); \
+                    OutAct[(long)(slot0 + r + 8) * Ip + col] = intel_convert_bfloat16_as_ushort(u * u); } \
+            } \
+        } else if (col < Ip) { \
+            for (int r = 0; r < cnt; ++r) OutAct[(long)(slot0 + r) * Ip + col] = 0; \
+        } \
     }
-    const int col = n0 + lane;
-    if (col >= I) {
-        if (col < Ip) for (int r = 0; r < cnt; ++r) OutAct[(long)(slot0 + r) * Ip + col] = 0;
-        return;
-    }
-    const float dc = D[(long)e * I + col];
-    #pragma unroll
-    for (int r = 0; r < 8; ++r) {
-        if (r < cnt) {
-            const float u = fmax(acc0[r] * dc, 0.0f);
-            OutAct[(long)(slot0 + r) * Ip + col] = intel_convert_bfloat16_as_ushort(u * u);
-        }
-        if (r + 8 < cnt) {
-            const float u = fmax(acc1[r] * dc, 0.0f);
-            OutAct[(long)(slot0 + r + 8) * Ip + col] = intel_convert_bfloat16_as_ushort(u * u);
-        }
-    }
+    NH_PF_UP_OUT(0, acc00, acc01) NH_PF_UP_OUT(1, acc10, acc11) NH_PF_UP_OUT(2, acc20, acc21) NH_PF_UP_OUT(3, acc30, acc31)
+    #undef NH_PF_UP_OUT
 }
 
-// Down projection for one 16-pair tile x 16 columns per sub-group: Y[slot][col] = bf16(dot(act_rot[slot], W_e[:, col])
+// Down projection for one 16-pair tile x 64 columns per sub-group: Y[slot][col] = bf16(dot(act_rot[slot], W_e[:, col])
 // * D[e][col]) (the per-expert value qwen4_moe_x4_down_red_prerot rounds before weighting).
-// Grid: (ceil(N / 64), max_tiles, 1), Local: (64, 1, 1). K % 64 == 0.
+// Grid: (ceil(N / 256), max_tiles, 1), Local: (64, 1, 1). K % 64 == 0, N % 16 == 0. 256-GRF build.
 __attribute__((intel_reqd_sub_group_size(16)))
-kernel void nh_moe_x4_down_xmx_tile(
+kernel void nh_pf_moe_x4_down_xmx_t64(
     global const ushort* Act_rot, // [P, K] BF16 rotated, sorted slot order
     global const uint*   W,       // [E, K/8, N] uint32
     global const ushort* U,       // [E, K/64, N] uint16
@@ -6181,51 +6204,33 @@ kernel void nh_moe_x4_down_xmx_tile(
     if (Tiles[3 * tile] < 0 || Tiles[3 * tile] >= E) return;
     const int sg   = (int)get_sub_group_id();
     const int lane = (int)get_sub_group_local_id();
-    const int n0   = (int)get_group_id(0) * 64 + sg * 16;
-    if (n0 >= N) return;
+    const int nb   = (int)get_group_id(0) * 256 + sg * 64;
+    if (nb >= N) return;
     const int e     = Tiles[3 * tile + 0];
     const int slot0 = Tiles[3 * tile + 1];
     const int cnt   = Tiles[3 * tile + 2];
     const int k8 = K >> 3, k64 = K >> 6;
     global const uint*   We = W + (long)e * k8 * N;
     global const ushort* Ue = U + (long)e * k64 * N;
-    const int8 b_m24 = (int8)(0xC1C0C1C0);
-    float8 acc0 = (float8)(0.0f), acc1 = (float8)(0.0f);
-    for (int kb = 0; kb < k64; ++kb) {
-        uint w[8];
-        intel_sub_group_2d_block_read_32b_8r16x1c((global void*)We, N * 4, k8, N * 4, (int2)(n0, kb * 8), w);
-        const uint u4 = q4_load_u4_safe(Ue, kb, N, n0, lane);
-        ushort4 xa[NH_X4T_ROWS];
-        #pragma unroll
-        for (int r = 0; r < NH_X4T_ROWS; ++r) {
-            xa[r] = intel_sub_group_block_read_us4(Act_rot + (long)(slot0 + min(r, cnt - 1)) * K + (kb << 6));
-        }
-        #pragma unroll
-        for (int g = 0; g < 4; ++g) {
-            const int8 b = q4m_unpack_k16_bf16_plus16(w[2 * g], w[2 * g + 1]);
-            const float8 sc = (float8)((float)(((u4 >> (4 * g)) & 0xFu) + 1u));
-            short8 a0, a1;
-            a0.s0 = (short)xa[0][g];  a0.s1 = (short)xa[1][g];  a0.s2 = (short)xa[2][g];  a0.s3 = (short)xa[3][g];
-            a0.s4 = (short)xa[4][g];  a0.s5 = (short)xa[5][g];  a0.s6 = (short)xa[6][g];  a0.s7 = (short)xa[7][g];
-            a1.s0 = (short)xa[8][g];  a1.s1 = (short)xa[9][g];  a1.s2 = (short)xa[10][g]; a1.s3 = (short)xa[11][g];
-            a1.s4 = (short)xa[12][g]; a1.s5 = (short)xa[13][g]; a1.s6 = (short)xa[14][g]; a1.s7 = (short)xa[15][g];
-            float8 d0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, b_m24, (float8)(0.0f));
-            d0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, b, d0);
-            acc0 = fma(sc, d0, acc0);
-            float8 d1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, b_m24, (float8)(0.0f));
-            d1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, b, d1);
-            acc1 = fma(sc, d1, acc1);
-        }
+    #define NH_PF_DN_ROW(R) (Act_rot + (long)(slot0 + min((R), cnt - 1)) * K)
+    NH_PF_MOE_BODY(NH_PF_DN_ROW, N)
+    #undef NH_PF_DN_ROW
+    #define NH_PF_DN_OUT(C, A0_, A1_) { \
+        const int col = nb + 16 * (C) + lane; \
+        if (col < N) { \
+            const float dc = D[(long)e * N + col]; \
+            _Pragma("unroll") \
+            for (int r = 0; r < 8; ++r) { \
+                if (r < cnt) Y[(long)(slot0 + r) * N + col] = intel_convert_bfloat16_as_ushort(fma(A0_[r], dc, 0.0f)); \
+                if (r + 8 < cnt) Y[(long)(slot0 + r + 8) * N + col] = intel_convert_bfloat16_as_ushort(fma(A1_[r], dc, 0.0f)); \
+            } \
+        } \
     }
-    const int col = n0 + lane;
-    if (col >= N) return;
-    const float dc = D[(long)e * N + col];
-    #pragma unroll
-    for (int r = 0; r < 8; ++r) {
-        if (r < cnt) Y[(long)(slot0 + r) * N + col] = intel_convert_bfloat16_as_ushort(fma(acc0[r], dc, 0.0f));
-        if (r + 8 < cnt) Y[(long)(slot0 + r + 8) * N + col] = intel_convert_bfloat16_as_ushort(fma(acc1[r], dc, 0.0f));
-    }
+    NH_PF_DN_OUT(0, acc00, acc01) NH_PF_DN_OUT(1, acc10, acc11) NH_PF_DN_OUT(2, acc20, acc21) NH_PF_DN_OUT(3, acc30, acc31)
+    #undef NH_PF_DN_OUT
 }
+#undef NH_PF_MOE_BLK
+#undef NH_PF_MOE_BODY
 
 // Weighted expert sum + shared expert, the epilogue of qwen4_moe_x4_down_red_prerot:
 //   Out[m][col] = bf16((Y[inv(m,0)] * w0 + Y[inv(m,1)] * w1 + ...) + bf16(ShOut[m][col]) * ShGate[m]), experts in the

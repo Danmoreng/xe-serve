@@ -80,7 +80,7 @@ public:
     void read_all_logits(float* dst, int rows);
 
 private:
-    ze_module_handle_t mod_xe2_ = nullptr, mod_moe_ = nullptr, mod_i8_ = nullptr, mod_i8_pre_ = nullptr;
+    ze_module_handle_t mod_xe2_ = nullptr, mod_moe_ = nullptr, mod_moe_pre_ = nullptr, mod_i8_ = nullptr, mod_i8_pre_ = nullptr;
     ze_kernel_handle_t k_embed_ = nullptr, k_rmsnorm_ = nullptr, k_add_rmsnorm_ = nullptr, k_fwht_ = nullptr,
                        k_i8_ = nullptr, k_conv_ = nullptr, k_ssm_ = nullptr, k_gnorm_ = nullptr, k_relu2_ = nullptr,
                        k_router_ = nullptr, k_up_ = nullptr, k_down_ = nullptr, k_qkv_store_ = nullptr, k_attn_ = nullptr,
