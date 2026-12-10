@@ -420,7 +420,7 @@ int main(int argc, char** argv) {
                 void* dtr = static_cast<uint16_t*>(ddtall) + (size_t)r0 * DS;
                 rt.launch(k_conv_c, (uint32_t)((CD + 255) / 256), (uint32_t)n, 1u, 256u, 1u, 1u, xr, dst, dw, db, dcoM, CD, K, XS);
                 rt.launch(k_conv_s, (uint32_t)((CD + 255) / 256), 1u, 1u, 256u, 1u, 1u, xr, dst, CD, K, XS, n);
-                rt.launch(k_ssm_c, (uint32_t)H, (uint32_t)(P / 8), 1u, 128u, 1u, 1u, dcoM, dtr, ddtb, dA, dD, dssm, dyM, H, P, G,
+                rt.launch(k_ssm_c, (uint32_t)H, (uint32_t)((P + 63) / 64), 1u, 256u, 1u, 1u, dcoM, dtr, ddtb, dA, dD, dssm, dyM, H, P, G,
                           N, dt_min, dt_max, CD, DS, n);
                 const auto c = d.down<uint16_t>(dcoM, (size_t)n * CD);
                 const auto yy = d.down<uint16_t>(dyM, (size_t)n * I);
@@ -431,7 +431,7 @@ int main(int argc, char** argv) {
             st = d.down<uint16_t>(dst, (size_t)(K - 1) * CD);
             ss = d.down<float>(dssm, (size_t)H * P * N);
         };
-        const std::vector<std::vector<int>> plans = {{1}, {2}, {3}, {5}, {37}, {2, 3}, {1, 39}, {17, 23}};
+        const std::vector<std::vector<int>> plans = {{1}, {2}, {3}, {5}, {16}, {17}, {37}, {2, 3}, {1, 39}, {17, 23}, {16, 16, 8}};
         for (const auto& plan : plans) {
             int M = 0;
             for (int n : plan) M += n;
