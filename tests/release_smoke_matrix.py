@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 xe-serve contributors
+
 """
 xe-serve Release Smoke Matrix — one-command pre-release verification covering:
-  S1. Static & CPU gates (audit_static.py + all 5 C++ CPU unit suites incl. NVMe PLE fuzz)
+  S1. Static & CPU gates (audit_static.py + every suite in tests/cpu_suites.py)
   S2. 1x GPU greedy parity (Serial == MTP K=2 == DFlash-2, --bf16-head)
   S3. 2x GPU TP=2 greedy parity (Serial == DFlash-2)
   S4. HTTP server: /health, /v1/models, /v1/capabilities, penalty fail-closed (400/200),
@@ -115,37 +118,13 @@ def main():
 
     # S1a: Static audit
     rc, out, err, dt = run_cmd([sys.executable, str(ROOT / "tests" / "audit_static.py")])
-    record("S1a.static_audit", rc == 0, "6/6 static gates" if rc == 0 else (err or out)[-200:], dt)
+    record("S1a.static_audit", rc == 0, "all static gates" if rc == 0 else (err or out)[-200:], dt)
 
-    # S1b: All C++ CPU unit tests (including COW Tier-2, reasoning splitter, thinking budget, tool call, NVMe PLE fuzz)
+    # S1b: every GPU-free suite in tests/cpu_suites.py (the same list CI runs; C++ and stdlib-only Python groups)
     t_cpu0 = time.time()
-    cpu_suites = [
-        ("test_qwen3_hybrid_layout_cpu", ["tests/test_qwen3_hybrid_layout_cpu.cpp"], []),
-        ("test_i8_tiers_and_prefix", ["tests/test_i8_tiers_and_prefix.cpp"], ["-lpthread"]),
-        ("test_reasoning_splitter_cpu", ["tests/test_reasoning_splitter_cpu.cpp", "src/tokenizer.cpp"], []),
-        ("test_thinking_budget_cpu", ["tests/test_thinking_budget_cpu.cpp"], []),
-        ("test_tool_call_reasoning_cpu", ["tests/test_tool_call_reasoning_cpu.cpp", "src/tokenizer.cpp", "src/qwen4_vision.cpp", "src/structured_output.cpp"], ["-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections", "-lpthread"]),
-        ("test_ngram_nvme_cpu", ["tests/test_ngram_nvme_cpu.cpp"], ["-lpthread"]),
-    ]
-    cpu_ok = True
-    cpu_details = []
-    with tempfile.TemporaryDirectory(prefix="xe_cpu_tests_") as cdir:
-        for sname, srcs, extra_flags in cpu_suites:
-            out_bin = str(Path(cdir) / sname)
-            ccmd = ["g++", "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", f"-I{ROOT / 'src'}"] + \
-                   [str(ROOT / s) for s in srcs] + extra_flags + ["-o", out_bin]
-            rc_c, o_c, e_c, _ = run_cmd(ccmd, timeout=120)
-            if rc_c != 0:
-                cpu_ok = False
-                cpu_details.append(f"{sname}:compile_fail({(e_c or o_c)[-120:]})")
-                continue
-            rc_r, o_r, e_r, _ = run_cmd([out_bin], timeout=120)
-            if rc_r != 0:
-                cpu_ok = False
-                cpu_details.append(f"{sname}:run_fail({(e_r or o_r)[-120:]})")
-            else:
-                cpu_details.append(f"{sname}:OK")
-    record("S1b.cpu_unit_suites", cpu_ok, ", ".join(cpu_details), time.time() - t_cpu0)
+    rc_s, o_s, e_s, _ = run_cmd([sys.executable, str(ROOT / "tests" / "cpu_suites.py"), "--group", "cpp,py"], timeout=1800)
+    summary = [ln for ln in (o_s or "").splitlines() if ln.startswith(("cpu_suites:", "FAILED:"))]
+    record("S1b.cpu_unit_suites", rc_s == 0, " | ".join(summary[-2:]) if summary else (e_s or o_s)[-200:], time.time() - t_cpu0)
 
     prompt = "Explain how a ring buffer avoids modulo division when its capacity is a power of two, and write a 10-line C++20 example."
 
@@ -154,6 +133,20 @@ def main():
                                 "--max-seq", "16384", "--prompt", prompt, "--max-tokens", "96", "--temp", "0", "--mtp-k", "0", "--print-tokens"])
     g1 = extract_token_ids(o1 + "\n" + e1); tps1 = extract_decode_tps(o1 + "\n" + e1); pre1 = extract_prefill_tps(o1 + "\n" + e1)
     record("S2a.1x_serial", rc1 == 0 and len(g1) > 20, f"pre={pre1:.1f} dec={tps1:.2f} tok/s ({len(g1)} toks)", dt1)
+
+    # S2a2: steady decode replays pre-recorded graphs. A nonzero decode `record` count is a replay miss, e.g. greedy
+    # asking for the top-64 variant that warmup did not record. Greedy and top-k sampled decode must both record 0.
+    prof_env = {"XE_SERVE_HOST_PROFILE": "1"}
+    rec_detail, rec_ok = [], True
+    for arm, arm_flags in (("greedy", ["--temp", "0"]), ("topk_sampled", ["--temp", "0.7", "--top-k", "40", "--seed", "7"])):
+        rc_r, o_r, e_r, dt_r = run_cmd([str(BIN), "--model", args.model, "--kernels", str(KDIR), *dev_args,
+                                        "--max-seq", "16384", "--prompt", prompt, "--max-tokens", "48", "--mtp-k", "0", *arm_flags],
+                                       env=prof_env)
+        m_r = re.search(r"\[HOST-PROFILE decode\].*?record=[0-9.]+ms/(\d+)", e_r)
+        n_rec = int(m_r.group(1)) if m_r else -1
+        rec_ok = rec_ok and rc_r == 0 and n_rec == 0
+        rec_detail.append(f"{arm}:record={n_rec}")
+    record("S2a2.steady_decode_zero_graph_record", rec_ok, ", ".join(rec_detail), dt_r)
 
     rc2, o2, e2, dt2 = run_cmd([str(BIN), "--model", args.model, "--kernels", str(KDIR), *dev_args,
                                 "--max-seq", "16384", "--prompt", prompt, "--max-tokens", "96", "--temp", "0", "--mtp-k", "2", "--print-tokens"])

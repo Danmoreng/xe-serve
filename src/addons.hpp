@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #pragma once
 // Optional model add-ons: pinned third-party artifacts xe-serve can install (through the `hf` CLI) and find.
 // Serving never touches the network. A missing add-on is an error that names the install command.

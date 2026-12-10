@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 xe-serve contributors
+
 """Permanent static reliability & ABI gate for xe-serve.
 
 Catches:
@@ -7,6 +10,10 @@ Catches:
 3. C++ -Wall -Wextra -Wuninitialized warnings across src/*.cpp.
 4. install.sh bash syntax errors.
 5. Private host paths or LAN addresses accidentally leaked into public files.
+6. Async h2d(.data()) host-vector lifetimes.
+7. Docker build context, LICENSE and NOTICE in the runtime image, kernel-file count and version parity.
+8. Every tests/test_*.cpp and tests/test_*.py is run by CI (via tests/cpu_suites.py) or excluded with a reason.
+9. SPDX license header on every tracked source file (fix: python3 tests/add_spdx_headers.py).
 """
 import glob
 import os
@@ -17,6 +24,8 @@ import sys
 import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "tests"))
+import add_spdx_headers  # noqa: E402
 
 
 def check_macro_self_shadowing():
@@ -227,7 +236,18 @@ def check_docker_and_release_parity():
             f"Dockerfile kernel file gate (-ge {df_min}) != 3 * KERNEL_STEMS ({expected_files}) in install.sh"
         )
 
-    # 3. Verify CMake configures cleanly using ONLY the files/dirs COPY'd into Dockerfile's builder stage.
+    # 3. The runtime image must carry LICENSE and NOTICE (Apache-2.0 sections 4(a) and 4(d)).
+    stages = df_txt.split("\nFROM ")
+    runtime_stage = stages[-1] if len(stages) >= 2 else ""
+    for name in ("LICENSE", "NOTICE"):
+        if not os.path.isfile(os.path.join(ROOT, name)):
+            raise AssertionError(f"{name} is missing from the repository root")
+        if not re.search(r"^COPY\s+--from=builder\s+(?:\S+\s+)*/src/" + name + r"(\s|$)", runtime_stage, re.M):
+            raise AssertionError(f"Dockerfile final stage does not COPY {name} from the builder")
+        if not re.search(r"^COPY\s+(?!--from)[^\n]*\s" + name + r"\s", df_txt, re.M):
+            raise AssertionError(f"Dockerfile builder stage does not COPY {name} into /src")
+
+    # 4. Verify CMake configures cleanly using ONLY the files/dirs COPY'd into Dockerfile's builder stage.
     builder_stage = df_txt.split("FROM ", 2)[1] if df_txt.count("FROM ") >= 2 else df_txt
     copied = []
     for line in builder_stage.splitlines():
@@ -259,8 +279,65 @@ def check_docker_and_release_parity():
                     + (r.stderr or r.stdout)[-1500:]
                 )
     print(
-        f"[PASS] Docker context, kernel count ({expected_files} files), & version parity ({m_hpp.group(1)}) check"
+        f"[PASS] Docker context, LICENSE/NOTICE in runtime image, kernel count ({expected_files} files), & version parity ({m_hpp.group(1)}) check"
     )
+
+
+def check_tests_wired_into_ci():
+    """A new tests/test_*.cpp or test_*.py must be added to tests/cpu_suites.py (SUITES, or EXCLUDED with a reason).
+
+    CI runs the suites through `python3 tests/cpu_suites.py --group <g>`, so a suite that is listed there and a group
+    that ci.yml calls are the whole chain. Tests that ci.yml names directly (the static gates) also count.
+    """
+    sys.path.insert(0, os.path.join(ROOT, "tests"))
+    import cpu_suites
+
+    ci = open(os.path.join(ROOT, ".github", "workflows", "ci.yml")).read()
+    listed = {s.name: s for s in cpu_suites.SUITES}
+    excluded = cpu_suites.EXCLUDED
+    problems = []
+    both = sorted(set(listed) & set(excluded))
+    if both:
+        problems.append("in both SUITES and EXCLUDED: " + ", ".join(both))
+    files = {}
+    for path in glob.glob(os.path.join(ROOT, "tests", "test_*")):
+        stem, ext = os.path.splitext(os.path.basename(path))
+        if ext in (".cpp", ".py"):
+            files[stem] = ext
+    for stem, ext in sorted(files.items()):
+        if stem in listed:
+            want = ".cpp" if listed[stem].kind == "cpp" else ".py"
+            if ext != want:
+                problems.append(f"{stem}{ext}: listed as kind {listed[stem].kind!r}")
+        elif stem in excluded:
+            if not excluded[stem].strip():
+                problems.append(f"{stem}: EXCLUDED needs a reason")
+        elif (stem + ext) not in ci:
+            problems.append(
+                f"tests/{stem}{ext} is not run by CI: add it to SUITES in tests/cpu_suites.py, or to EXCLUDED with the reason"
+            )
+    for name in sorted(set(listed) | set(excluded)):
+        if name not in files:
+            problems.append(f"tests/cpu_suites.py lists {name}, but tests/{name}.cpp|py does not exist")
+    if "tests/cpu_suites.py" not in ci:
+        problems.append(".github/workflows/ci.yml does not call tests/cpu_suites.py")
+    for group in sorted({s.kind for s in cpu_suites.SUITES}):
+        if f"--group {group}" not in ci:
+            problems.append(f"ci.yml never runs `tests/cpu_suites.py --group {group}`")
+    if problems:
+        raise AssertionError("Test suites not wired into CI:\n  " + "\n  ".join(problems))
+    known_failing = sorted(n for n, why in excluded.items() if why.startswith("KNOWN FAILING"))
+    for n in known_failing:
+        print(f"[WARN] {n} is excluded as KNOWN FAILING (tests/cpu_suites.py)")
+    print(f"[PASS] CI wiring: {len(listed)} suites run by CI, {len(excluded)} excluded with a reason, {len(files)} test files")
+def check_spdx_headers():
+    missing = add_spdx_headers.missing_headers()
+    if missing:
+        raise AssertionError(
+            "Source files without an SPDX-License-Identifier header (run python3 tests/add_spdx_headers.py):\n  "
+            + "\n  ".join(missing[:40])
+        )
+    print(f"[PASS] SPDX license header check ({len(add_spdx_headers.tracked_sources())} tracked source files)")
 
 
 if __name__ == "__main__":
@@ -271,4 +348,6 @@ if __name__ == "__main__":
     check_privacy()
     check_h2d_lifetimes()
     check_docker_and_release_parity()
+    check_tests_wired_into_ci()
+    check_spdx_headers()
     print("ALL STATIC STABILITY GATES PASSED!")

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #include "inkling2_model.hpp"
 #include "json_mini.hpp"
 #include <algorithm>
@@ -160,13 +163,11 @@ void Inkling2Engine::load_kernels(const std::string& kernel_dir) {
     k_attn_res_       = l0_.get_kernel(mod_, "ink2_attn_res");
     k_pair_rms_norm_  = l0_.get_kernel(mod_, "ink2_pair_rms_norm");
     k_blend_rms_norm_ = l0_.get_kernel(mod_, "ink2_blend_rms_norm");
-    k_bf16_gemv_bf16_ = l0_.get_kernel(mod_, "ink2_bf16_gemv_bf16");
     k_bf16_gemv_f32_  = l0_.get_kernel(mod_, "ink2_bf16_gemv_f32");
     k_ctrl_down_bf16_ = l0_.get_kernel(mod_, "ink2_ctrl_down_bf16");
     k_ctrl_up_f32_    = l0_.get_kernel(mod_, "ink2_ctrl_up_f32");
     k_nvfp4_w2_expert_ = l0_.get_kernel(mod_, "ink2_nvfp4_moe_w2_expert");
     k_moe_reduce_sconv_ = l0_.get_kernel(mod_, "ink2_moe_reduce_sconv");
-    k_qkv_proj_fused_   = l0_.get_kernel(mod_, "ink2_qkv_proj_fused");
     k_prologue_all_     = l0_.get_kernel(mod_, "ink2_attn_prologue_all");
     k_attn_local_1pass_ = l0_.get_kernel(mod_, "ink2_rel_attn_local_1pass");
     k_sconv_attn_res_m1_= l0_.get_kernel(mod_, "ink2_sconv_attn_res_m1");
@@ -184,13 +185,9 @@ void Inkling2Engine::load_kernels(const std::string& kernel_dir) {
     k_copy_tap_         = l0_.get_kernel(mod_, "ink2_copy_tap");
     k_router_topk_    = l0_.get_kernel(mod_, "ink2_router_topk");
     k_nvfp4_w13_      = l0_.get_kernel(mod_, "ink2_nvfp4_moe_w13_swiglu");
-    k_nvfp4_w2_       = l0_.get_kernel(mod_, "ink2_nvfp4_moe_w2_combine");
     k_mxfp8_w13_      = l0_.get_kernel(mod_, "ink2_mxfp8_moe_w13_swiglu");
     k_mxfp8_w2_       = l0_.get_kernel(mod_, "ink2_mxfp8_moe_w2_combine");
     k_sconv_static_   = l0_.get_kernel(mod_, "ink2_sconv_static");
-    k_prologue_kv_    = l0_.get_kernel(mod_, "ink2_attn_prologue_kv");
-    k_prologue_q_     = l0_.get_kernel(mod_, "ink2_attn_prologue_q");
-    k_prologue_rel_   = l0_.get_kernel(mod_, "ink2_attn_prologue_rel");
     k_attn_splitkv_   = l0_.get_kernel(mod_, "ink2_rel_attn_splitkv");
     k_attn_combine_   = l0_.get_kernel(mod_, "ink2_rel_attn_combine_gate_sink");
     k_argmax_         = l0_.get_kernel(mod_, "ink2_argmax");

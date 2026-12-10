@@ -35,7 +35,7 @@ All protocols converge into one validated OpenAI-shaped generation pipeline. `sr
 - system-prefix cache breakpoint calculation;
 - optional structured `response_format` construction.
 
-All validation failures intended for clients are HTTP 400. Do not turn malformed client input into a 500, and do not accept unsupported knobs silently.
+All validation failures intended for clients are HTTP 400. `temperature` is 0..2 and `top_p` 0..1 (0..1 temperature on `/v1/messages`); values outside are refused, not clamped. Do not turn malformed client input into a 500, and do not accept unsupported knobs silently. A knob of the wrong JSON type is a 400, never a default (`null` means unset); `n`/`best_of` other than 1, `echo`, `suffix` and a `stop` list over 16 strings or 1,024 bytes are 400 too. Every route parses the whole body with `JsonParser::parse_document`; `JsonParser::parse` ignores trailing data and is for trusted files only. With `--api-key`, `read_http_request` answers 401 from the headers before it buffers a body.
 
 Legacy OpenAI `functions` support is deliberately absent. The correct error is the existing migration message telling callers to use `tools` / `tool_choice`.
 
@@ -51,6 +51,10 @@ Legacy OpenAI `functions` support is deliberately absent. The correct error is t
 4. tool-call stream parsing;
 5. protocol-specific SSE encoding.
 
+SSE headers go out before the engine runs (they must, so keep-alives cover the queue wait). So every check that can fail from the request alone has to be in `prepare_openai_request`, where a failure is a real `400`: types and ranges, grammar compile, tool schemas, `max_tokens`, prompt length against `max_seq` **and against the KV pool** (`HttpServerConfig::kv_pool_capacity_tokens`, set from `main.cpp`). A new engine-side rejection of client input needs a matching pre-check there, not a `throw` in the backend. `max_tokens` above the room left (context or pool) is clamped and ends with `finish_reason:"length"`; it is not an error, because coding agents send large defaults. What is left after the headers is a failure only the engine can report: it is one `data: {"error":{"message","type":"server_error"}}` event (the shape the OpenAI SDKs raise as an API error; Messages sends `event: error`, Responses `response.failed`). `note_failure` in `handle_request` logs it and counts `xe_serve_requests_failed_total` for all four protocols; the OpenAI stream ends after that chunk with no `[DONE]` (the success terminator).
+
+Read budgets (`HttpServerConfig`, flags `--header-timeout`, `--keep-alive-timeout`, `--request-timeout`; defaults 15 s, 15 s, 300 s) are finite on purpose: there are only `max(8, 4 x --max-concurrent)` HTTP workers, and an idle socket holds one until its budget ends. A stream is never bound by them. The CORS preflight echoes the requested headers only when each is `x-stainless-*` or on the fixed SDK list (`cors_header_allowed`); the allowed origin is always the `--cors-origin` value.
+
 Do not reorder these stages. A partial UTF-8 sequence or partial control tag must never leak to a client. `partial_tag_suffix` in `src/tokenizer.cpp` exists to hold split tags across token pieces.
 
 Logprob reports are buffered until the corresponding text/tool delta can be emitted. `HttpLogprobReports` buffers reports and `format_logprobs` tracks character offsets for multi-byte UTF-8. Never emit a standalone logprob object with no matching delta, and never treat byte offsets as character offsets.
@@ -64,6 +68,8 @@ Family tags are structural, not interchangeable:
 - Qwen/DeepSeek-style: `<think>` / `</think>`; once a block closes, repeated open markers are literal content, not a new reasoning block.
 
 `PromptReasoning::Open` means generation starts inside a reasoning block; `Closed` means the prompt already closed it, so later emitted block text is held and treated according to the family-specific contract. `ReasoningSplitter::finish` deliberately turns unclosed held text into content when reasoning was off; do not “fix” that without reading `tests/test_reasoning_splitter_cpu.cpp`.
+
+`PromptReasoning` has three states and each one must reach every consumer of the token stream, not only the grammar: `None` (no block in the prompt, the model may open one), `Open` (thinking on, generation starts as reasoning) and `Closed` (thinking off, the prompt already holds an empty closed block). In v0.12.0 `prepare_openai_request` turned `Open` into `starts_in_thinking` for `StructuredOutput` (grammar) and nothing told the sampler about `Closed`, so the close control token stayed sampleable after a pre-closed prompt and only incidental grammar rejection kept it out. The v0.13 fix carries `Closed` into `SamplingParams::suppressed_token_id` (a server-internal veto, `-inf` in `Sampler::adjusted`). The veto is exact only on the full-vocabulary CPU selection path that structured requests use; other selection paths, such as GPU top-k, are outside that veto. Test with `tests/test_thinking_close_mask_cpu.cpp`, and cover all three states for any new constrained-decoding or speculative path.
 
 A tool call can end a reasoning block when it starts inside the block (`#48`). `thinking_tool_call_id` is passed into the splitter and the tool token itself remains content for the downstream parser.
 
@@ -99,7 +105,7 @@ SSE events are generated by `anthropic_messages_sse`. Reasoning deltas carry thi
 
 ## Responses API adapter
 
-`src/responses_api.hpp` is header-only and socket-free so it is testable without a server. It translates `instructions` plus input items into chat messages. The HTTP handler resolves `previous_response_id` before translation. Send `store: true` to keep input and output items in memory so later requests can send just the new input. The history is bounded and process-local. A missing or evicted response ID returns HTTP 404 with `previous_response_not_found`. Send request-level settings such as `instructions` and `tools` with the new request.
+`src/responses_api.hpp` is header-only and socket-free so it is testable without a server. It translates `instructions` plus input items into chat messages. The HTTP handler resolves `previous_response_id` and gives the adapter read-only spans before the shared request preparation path. Send `store: true` to keep input and output items in memory so later requests can send just the new input. The history is bounded and process-local. Unavailable response IDs return HTTP 404 with `previous_response_not_found`. Oversized stateful requests return 413 and temporary workspace contention returns 503 before SSE headers. Send request-level settings such as `instructions` and `tools` with the new request. See the [limits and lifetime in the README](../../README.md#stateful-responses).
 
 Unsupported media or unknown input parts become explicit placeholders plus warnings where the adapter supports that behavior; do not silently discard user content.
 
@@ -129,7 +135,7 @@ The server builds `StructuredVocabulary` once per process/cache and rejects inva
 - `X-Xe-Cache-Miss-Pos`
 - `X-Xe-Cache-Miss-Reason`
 
-`miss_reason` distinguishes causes such as `disabled`, `budget_zero`, `empty`, `token_mismatch`, `mode_mismatch_mtp`, `mode_mismatch_dflash`, `split_mismatch`, `image_mismatch`, and `prompt_shorter_than_cached`. Do not collapse distinct causes; cache-miss triage depends on them.
+`miss_reason` distinguishes causes such as `disabled`, `budget_zero`, `empty`, `token_mismatch`, `mode_mismatch_mtp`, `mode_mismatch_dflash`, `split_mismatch`, `image_mismatch`, `prompt_shorter_than_cached`, `evicted_by_budget` and `capture_refused` (this prompt's own snapshot was evicted or declined; `miss_pos` is its length). Do not collapse distinct causes; cache-miss triage depends on them.
 
 `/metrics` is Prometheus-style text from `src/http_metrics.hpp`. `src/http_observability.hpp` adds cache-miss inspector state. Metrics must be bounded and allocation-conscious; no unbounded per-user label cardinality. Authentication applies to routes except health as implemented by the server configuration.
 
@@ -145,6 +151,7 @@ Narrow tests first:
 - `tests/test_protocols_and_agent.cpp` — GPU-free Anthropic Messages and OpenAI Responses adapter translation/SSE tests;
 - `tests/test_structured_output.cpp` — structured output stack;
 - `tests/test_http_pool.cpp` — HTTP worker/SSE lifecycle and structured-output interaction coverage.
+- `tests/test_http_boundary_cpu.cpp` — GPU-free request validation, JSON strictness, auth-before-body, backend-failure reporting; runs the real server against a stub backend (client in `tests/http_test_client.hpp`), and is in CI. It also covers sampling ranges, pool-fit refusal, pre-header validation on streams, the CORS preflight and idle-socket timeouts; add a section there for every new boundary rule.
 
 Then run:
 

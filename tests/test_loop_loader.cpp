@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #include "../src/qwen4_loop_adapter.hpp"
 #include <cassert>
 #include <cstdio>

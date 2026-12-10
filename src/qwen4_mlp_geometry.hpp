@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #pragma once
 // The MLP of a Qwen4 layer: routed experts plus a gated shared expert (MoE), or one SwiGLU (num_experts == 0). The
 // dense MLP occupies the shared-expert slot of the engine: the same two projections, no router and no gate.

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #pragma once
 // OpenAI Responses API adapter: POST /v1/responses (the wire format of newer coding-agent CLIs).
 //
@@ -5,12 +8,14 @@
 // function_call, function_call_output, custom_tool_call[_output]) + tools onto the OpenAI
 // chat-completions body the server already validates and renders. Response side: ResponseAssembler
 // turns generation events into a Response object or the Responses SSE event sequence.
-// The HTTP server expands previous_response_id before translating the conversation.
+// The HTTP server resolves previous_response_id and supplies the ordered input segments.
 // Header-only and socket-free so it can be unit-tested without a GPU.
 #include "json_mini.hpp"
 #include "proto_common.hpp"
 
 #include <algorithm>
+#include <ranges>
+#include <span>
 #include <set>
 #include <string>
 #include <vector>
@@ -59,7 +64,7 @@ inline std::string content_text(const JsonVal& c, std::vector<std::string>& warn
             out += proto::kDocumentOmitted;
             warnings.push_back("input_file replaced with a text placeholder (model is text-only)");
         } else if (!ty.empty()) {
-            warnings.push_back("unsupported content part '" + ty.substr(0, 40) + "' skipped");
+            warnings.push_back("unsupported Responses content part skipped");
         }
     }
     return out;
@@ -124,7 +129,8 @@ inline JsonVal string_param_schema() {
 // string parameter `input` and reported back as custom_tool_call items.
 inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
                               std::vector<std::string>& warnings, std::set<std::string>& custom_tools,
-                              bool vision_enabled = false) {
+                              bool vision_enabled = false,
+                              std::span<const std::span<const JsonVal>> input_segments = {}) {
     if (in.type != JsonVal::Object) { err = "Body must be a JSON object"; return false; }
     if (const JsonVal* prev = jget(in, "previous_response_id"); prev && prev->type == JsonVal::String && !prev->str.empty()) {
         err = "previous_response_id must be resolved before translation";
@@ -133,13 +139,16 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
     out = jv_obj();
     custom_tools.clear();
 
-    if (const JsonVal* v = jget(in, "max_output_tokens"); v && v->type == JsonVal::Number) out.obj["max_tokens"] = *v;
+    if (const JsonVal* v = jget(in, "max_output_tokens"); v && v->type != JsonVal::Null) {
+        if (v->type != JsonVal::Number) { err = "max_output_tokens must be a number"; return false; }
+        out.obj["max_tokens"] = *v;
+    }
     for (const char* k : {"temperature", "top_p", "top_k", "min_p", "presence_penalty",
                           "frequency_penalty", "repetition_penalty", "typical_p", "seed",
                           "thinking_token_budget", "reasoning_budget", "chat_template_kwargs"}) {
         if (const JsonVal* v = jget(in, k); v && v->type != JsonVal::Null) out.obj[k] = *v;
     }
-    if (const JsonVal* v = jget(in, "stream"); v && v->type == JsonVal::Bool) out.obj["stream"] = *v;
+    if (const JsonVal* v = jget(in, "stream"); v && v->type != JsonVal::Null) out.obj["stream"] = *v;
     if (const JsonVal* r = jget(in, "reasoning"); r && r->type == JsonVal::Object) {
         JsonVal ro = jv_obj();
         if (const JsonVal* ef = jget(*r, "effort")) ro.obj["effort"] = *ef;
@@ -178,7 +187,7 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
             const JsonVal& t = tools->arr[i];
             const std::string ty = jget_str(t, "type");
             if (ty != "function" && ty != "custom") {
-                warnings.push_back("tool type '" + ty.substr(0, 40) + "' is not available locally and was skipped");
+                warnings.push_back("unsupported Responses tool type skipped");
                 continue;
             }
             const std::string name = jget_str(t, "name");
@@ -219,7 +228,7 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
                 o.obj["function"] = std::move(f);
                 out.obj["tool_choice"] = std::move(o);
             } else {
-                warnings.push_back("tool_choice type '" + ty.substr(0, 40) + "' treated as \"auto\"");
+                warnings.push_back("unsupported Responses tool_choice type treated as \"auto\"");
             }
         }
     }
@@ -233,13 +242,19 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
         msgs.arr.push_back(std::move(m));
     }
     const JsonVal* input = jget(in, "input");
-    if (!input || input->type == JsonVal::Null) { err = "Missing 'input'"; return false; }
-    if (input->type == JsonVal::String) {
+    if (input_segments.empty() && (!input || input->type == JsonVal::Null)) {
+        err = "Missing 'input'";
+        return false;
+    }
+    if (input_segments.empty() && input->type == JsonVal::String) {
         JsonVal m = jv_obj();
         m.obj["role"] = jv_str("user");
         m.obj["content"] = *input;
         msgs.arr.push_back(std::move(m));
-    } else if (input->type == JsonVal::Array) {
+    } else if (!input_segments.empty() || input->type == JsonVal::Array) {
+        const std::span<const JsonVal> single = input_segments.empty()
+            ? std::span<const JsonVal>(input->arr) : std::span<const JsonVal>{};
+        if (input_segments.empty()) input_segments = {&single, 1};
         long cur_assistant = -1; // index in msgs of the assistant turn still being assembled
         std::string pending_reasoning;
         auto new_assistant = [&]() -> JsonVal& {
@@ -264,9 +279,9 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
             c.obj["function"] = std::move(fn);
             a->obj["tool_calls"].arr.push_back(std::move(c));
         };
-        for (size_t i = 0; i < input->arr.size(); ++i) {
-            const JsonVal& it = input->arr[i];
-            const std::string where = "input[" + std::to_string(i) + "]";
+        size_t i = 0;
+        for (const JsonVal& it : input_segments | std::views::join) {
+            const std::string where = "input[" + std::to_string(i++) + "]";
             if (it.type != JsonVal::Object) { err = where + " must be an object"; return false; }
             std::string ty = jget_str(it, "type");
             if (ty.empty() && jget(it, "role")) ty = "message";
@@ -340,7 +355,7 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
                 cur_assistant = -1;
                 pending_reasoning.clear();
             } else {
-                warnings.push_back("input item type '" + ty.substr(0, 40) + "' is not supported and was skipped");
+                warnings.push_back("unsupported Responses input item skipped");
             }
         }
     } else {

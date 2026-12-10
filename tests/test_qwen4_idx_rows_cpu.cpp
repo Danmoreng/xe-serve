@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // CPU test for src/qwen4_idx_rows.hpp: rows per prefill QSA indexer launch and the score buffer they share.
 //
 // For every max_batch, max_seq and prefill shape the engine can produce:

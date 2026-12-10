@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #pragma once
 
 #include "http_worker_pool.hpp"
@@ -88,7 +91,8 @@ int read_chunk_trailers(std::string& stream, std::string& read_ahead, size_t lim
 }
 
 template <class Stop, class Read, class Handle, class ReadError>
-void run_http_connection(int fd, const Stop& stop, Read read, const Handle& handle, const ReadError& read_error) {
+void run_http_connection(int fd, const Stop& stop, Read read, const Handle& handle, const ReadError& read_error,
+                         double keep_alive_idle_seconds = 15.0) {
     timeval timeout{30, 0};
     ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
     ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
@@ -98,7 +102,7 @@ void run_http_connection(int fd, const Stop& stop, Read read, const Handle& hand
     constexpr int max_requests = 100;
     std::string read_ahead;
     for (int n = 1; n <= max_requests && !stop(); ++n) {
-        if (n > 1 && read_ahead.empty() && !wait_keepalive(fd, stop)) return;
+        if (n > 1 && read_ahead.empty() && !wait_keepalive(fd, stop, keep_alive_idle_seconds)) return;
         HttpRequest req;
         if (const int rc = read(fd, req, read_ahead)) {
             if (!stop() && !peer_disconnected(fd)) read_error(rc);

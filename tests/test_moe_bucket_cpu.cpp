@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // CPU work-group emulator for the multi-work-group MoE bucketing in kernels/qwen4_moe_kernels.cl:
 //   qwen4_moe_bucket_slm_hist + qwen4_moe_bucket_slm_scatter (Grid (NB, 1, 1), Local (256, 1, 1)).
 //

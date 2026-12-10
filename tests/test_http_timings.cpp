@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // GPU-free regression for the JSON/SSE `timings` object and the Prometheus decode counters.
 // `predicted_per_second` counts only tokens produced inside `predicted_ms`: the first completion
 // token comes from prefill. `predicted_n` stays the full completion count.
@@ -55,6 +58,67 @@ int main() {
     }
     // The report from PR #37: 256 tokens in 1235.08 ms -> 255 / 1.23508 s = 206.46 tok/s.
     check(timings(256, 1235.08).at("predicted_per_second").num == 206.46, "256-token report");
+
+    // llama-swap-compat fields: cache_n / draft_n / draft_n_accepted / draft_rounds.
+    {
+        GenerateStats st;
+        st.prompt_tokens = 100;
+        st.cached_tokens = 40;
+        st.prefill_ms = 50.0;
+        st.completion_tokens = 4;
+        st.decode_ms = 100.0;
+        st.spec_drafted = 8;
+        st.spec_accepted = 5;
+        st.spec_rounds = 3;
+        const JsonVal t = JsonParser::parse(build_timings_json(st));
+        check(t.at("prompt_n").as_int() == 60, "prompt_n is processed tokens (prompt - cached)");
+        check(t.at("cache_n").as_int() == 40, "cache_n is cached tokens");
+        check(t.at("prompt_n").as_int() + t.at("cache_n").as_int() == st.prompt_tokens,
+              "prompt_n + cache_n == prompt_tokens");
+        check(t.at("prompt_per_second").num == 1000.0 * 60.0 / 50.0,
+              "prompt_per_second is consistent with prompt_n on cache hits");
+        check(t.at("draft_n").as_int() == 8 && t.at("draft_n_accepted").as_int() == 5,
+              "draft_n/draft_n_accepted mirror spec_drafted/spec_accepted");
+        check(t.at("draft_rounds").as_int() == 3, "draft_rounds emitted when > 0");
+    }
+    {
+        // draft_rounds omitted when zero (both branches); cache_n present without speculation.
+        GenerateStats st;
+        st.prompt_tokens = 10;
+        st.cached_tokens = 10;
+        st.prefill_ms = 20.0;
+        st.completion_tokens = 4;
+        st.decode_ms = 125.0;
+        const JsonVal t = JsonParser::parse(build_timings_json(st));
+        check(t.at("cache_n").as_int() == 10, "cache_n emitted without speculation");
+        check(t.at("prompt_n").as_int() == 0, "fully cached prompt has prompt_n 0");
+        check(!t.has("draft_rounds"), "draft_rounds omitted when zero (non-spec branch)");
+        check(!t.has("draft_n"), "draft_n omitted when not drafting");
+        st.spec_drafted = 4;
+        st.spec_accepted = 2;
+        const JsonVal t2 = JsonParser::parse(build_timings_json(st));
+        check(!t2.has("draft_rounds"), "draft_rounds omitted when zero (spec branch)");
+        check(t2.at("draft_n").as_int() == 4, "draft_n present when drafting");
+    }
+    {
+        // Clamping: synthetic stats must never emit negative fields (http_metrics.hpp parity).
+        GenerateStats over;
+        over.prompt_tokens = 10;
+        over.cached_tokens = 25; // > prompt_tokens
+        over.prefill_ms = 20.0;
+        over.completion_tokens = 1;
+        const JsonVal t = JsonParser::parse(build_timings_json(over));
+        check(t.at("cache_n").as_int() == 10, "cache_n clamped to prompt_tokens");
+        check(t.at("prompt_n").as_int() == 0, "prompt_n clamped to >= 0");
+        GenerateStats neg;
+        neg.prompt_tokens = 10;
+        neg.cached_tokens = -3; // < 0
+        neg.prefill_ms = 20.0;
+        neg.completion_tokens = 1;
+        const JsonVal t2 = JsonParser::parse(build_timings_json(neg));
+        check(t2.at("cache_n").as_int() == 0, "negative cached clamped to 0");
+        check(t2.at("prompt_n").as_int() == 10, "negative cached leaves prompt_n == prompt_tokens");
+    }
 
     // Zero or one generated token: nothing decoded, so no rate, even with timer overhead.
     for (int n : {-1, 0, 1}) {

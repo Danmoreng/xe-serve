@@ -7,9 +7,9 @@ set -euo pipefail
 # a compatible SHA-256-verified release pack), builds Release binary, and checks GPUs.
 
 # Release version and compatible prebuilt kernel pack (75 files across 25 modules, 0 B spill on bmg_g21 and bmg_g31 + SPIR-V).
-XE_SERVE_VERSION="v0.12.0"
-KERNEL_PACK_VERSION="v0.12.0"
-KERNELS_SHA256="cc6b754fd0593f717d9f6a5c669c072f23c49a419c909cc741d17eabefbc12b4"
+XE_SERVE_VERSION="v0.13.0"
+KERNEL_PACK_VERSION="v0.13.0"
+KERNELS_SHA256="bac8ed05589c986cc3af49465ce07518d579d123d595ac60506c1f350af26e2b"
 INSTALL_BIN=0
 
 for arg in "$@"; do
@@ -62,7 +62,9 @@ fi
 echo "==> Checking Xe2 kernel binaries (AOT bmg_g21 + bmg_g31 + portable SPIR-V)..."
 # Every module kernels/build_all.sh builds (tests/test_kernel_manifest.py keeps the two lists equal).
 KERNEL_STEMS="xe2_ops inkling2_ops qwen3_gdn qwen3_dflash2 qwen4_dflash2 qwen4_dflash2_decode128 dflash_xmx inkling2_dspark xebit3_kernels xebit3_kernels_decode128 hf_int4_kernels hf_int4_kernels_decode128 qwen4_ops qwen4_ops_decode128 qwen4_kv_int4 qwen4_kv_int4_decode128 qwen4_kv_manifold qwen4_kv_manifold_decode128 qwen4_loop qwen4_vision qwen4_moe_kernels qwen4_moe_kernels_decode128 qwen4_i8_tiers qwen4_i8_tiers_decode128 qwen4_multislot"
-# Prints the first module that lacks a binary in the given directory (default: kernels).
+OPTIONAL_KERNEL_STEMS="qwen3_verify_shared_kv"
+
+# Prints the first required module that lacks a binary in the given directory (default: kernels).
 missing_kernel() {
   local dir="${1:-kernels}"
   local stem
@@ -77,7 +79,12 @@ need_kernels=0
 if [ -n "$(missing_kernel)" ]; then
   need_kernels=1
 fi
-SRC_SHA="v0.12.0-abi4:$(cat kernels/*.cl kernels/build_all.sh | sha256sum | awk '{print $1}')"
+required_sources=()
+for source in kernels/*.cl; do
+  stem="${source##*/}"
+  [[ " $OPTIONAL_KERNEL_STEMS " == *" ${stem%.cl} "* ]] || required_sources+=("$source")
+done
+SRC_SHA="v0.13.0-abi4:$(cat "${required_sources[@]}" kernels/build_all.sh | sha256sum | awk '{print $1}')"
 if [ "$need_kernels" -eq 0 ]; then
   stamp_src="$(cat kernels/.src_sha256 2>/dev/null || true)"
   if [ "$stamp_src" != "$SRC_SHA" ]; then
@@ -136,7 +143,7 @@ download_kernels() {
 if [ "$need_kernels" -eq 1 ]; then
   if command -v ocloc >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
     echo "==> Building all 25 Xe2 kernel modules locally with ocloc (0-spill verified)..."
-    if bash kernels/build_all.sh; then
+    if ONLY_STEMS="${KERNEL_STEMS// /,}" bash kernels/build_all.sh; then
       echo "$SRC_SHA" > kernels/.src_sha256
     else
       if [ -n "$KERNELS_SHA256" ]; then

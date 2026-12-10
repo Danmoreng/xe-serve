@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #pragma once
 // What a recorded Qwen4 step command list depends on. A command list keeps the kernel scalar arguments and grid
 // sizes it was recorded with, so every host value the step body reads has to be part of its cache key.

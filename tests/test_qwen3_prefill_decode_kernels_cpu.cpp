@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // CPU emulator & bit-exactness verification for Qwen3.8-27B prefill/decode kernel overhaul:
 //   1. Vectorized uint4 silu_mul_bf16 & qwen3_attn_gate_mul_bf16
 //   2. Vectorized uint4 1-barrier register-cached qwen3_(add_)rmsnorm_1pw(_tap)_bf16

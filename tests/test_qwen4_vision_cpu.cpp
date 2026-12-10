@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // CPU-only unit test suite for Native Qwen4 Vision (qwen4_moe_vision + interleaved 3D M-RoPE).
 // Requires NO GPU. Optional arguments:
 //   --png <test_256.png> --ref <ref_256.bin> --vision <file_or_dir> --tokenizer <model_dir>
@@ -72,6 +75,13 @@ void test_image_embedding_cache() {
     check(cache.find(a) == first && !cache.find(b) && cache.find(c) == third,
           "vision cache evicts by bytes and last use");
     check(active == second && active->at(0) == 18, "vision cache retains embeddings used by active prompts");
+    const auto stats = cache.stats();
+    check(stats.entries == 2 && stats.bytes == 16 && stats.hits == 4 &&
+              stats.misses == 2 && stats.evictions == 1, "vision cache exports aggregate counters");
+    xe2::Qwen4ImageCache disabled(0);
+    disabled.remember(a, first);
+    check(!disabled.find(a) && disabled.stats().entries == 0 && disabled.stats().bytes == 0,
+          "zero vision cache capacity leaves the caller's embeddings usable");
 }
 
 void test_smart_resize_and_bicubic() {

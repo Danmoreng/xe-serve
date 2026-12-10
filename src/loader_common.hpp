@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
+#pragma once
+// Checkpoint plumbing shared by the safetensors model loaders
+// (gemma4_model.cpp, llama_model.cpp, qwen3_hybrid_model.cpp): shape validation
+// and the Hadamard sign-vector upload loop.
+#include <cstdint>
+#include <initializer_list>
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
+
+#include "hadamard_signs.hpp"
+#include "json_mini.hpp"
+#include "l0_runtime.hpp"
+#include "safetensors.hpp"
+
+namespace xe2 {
+
+// Fail closed on any dtype, rank, shape or byte-size deviation from the
+// checkpoint contract the engine was written against.
+inline void check_tensor(const TensorView& tv, const std::string& name,
+                         const char* dtype, std::initializer_list<int64_t> shape) {
+    if (tv.dtype != dtype) {
+        throw std::runtime_error("Fail-closed dtype mismatch for " + name +
+                                 ": expected " + dtype + ", got " + tv.dtype);
+    }
+    if (tv.shape.size() != shape.size()) {
+        throw std::runtime_error("Fail-closed rank mismatch for " + name);
+    }
+    size_t idx = 0, elem = 1;
+    for (int64_t s : shape) {
+        if (tv.shape[idx] != s) {
+            throw std::runtime_error("Fail-closed shape mismatch for " + name +
+                                     " dim " + std::to_string(idx) + ": expected " +
+                                     std::to_string(s) + ", got " + std::to_string(tv.shape[idx]));
+        }
+        elem *= (size_t)s;
+        ++idx;
+    }
+    size_t bpe = (tv.dtype == "F32" || tv.dtype == "I32") ? 4 :
+                 (tv.dtype == "BF16" || tv.dtype == "F16" || tv.dtype == "I16") ? 2 : 1;
+    if (tv.nbytes != elem * bpe) {
+        throw std::runtime_error("Fail-closed byte-size mismatch for " + name);
+    }
+}
+
+// Generates, SHA-256 verifies and uploads the Hadamard sign vectors declared in
+// quant_config.sign_sha256_by_k, keyed by K. Fails closed on a malformed key, a
+// non-string digest or (inside make_hadamard_signs) a digest mismatch.
+inline void upload_hadamard_signs(L0Runtime& l0, const JsonVal& qc, uint64_t had_seed,
+                                  std::unordered_map<int, void*>& signs_by_k) {
+    const auto& sha_map = qc.at("sign_sha256_by_k").obj;
+    for (const auto& kv : sha_map) {
+        size_t parsed = 0;
+        int K = std::stoi(kv.first, &parsed);
+        if (parsed != kv.first.size() || K <= 0 || K % 64 != 0) {
+            throw std::runtime_error("Invalid sign_sha256_by_k key: " + kv.first);
+        }
+        if (kv.second.type != JsonVal::String) {
+            throw std::runtime_error("Non-string Hadamard SHA-256 for K=" + kv.first);
+        }
+        auto signs = make_hadamard_signs(K, had_seed, kv.second.as_str(), true);
+        void* d_s = l0.alloc_device(signs.size(), 64);
+        l0.h2d(d_s, signs.data(), signs.size());
+        l0.sync();
+        signs_by_k[K] = d_s;
+    }
+}
+
+} // namespace xe2

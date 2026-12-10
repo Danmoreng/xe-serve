@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #pragma once
 // Native Qwen4-35B-A3B Xe2 Level-Zero Inference Engine (ADR-008)
 // Supports XeBit4, XeBit3.6m, XeBit3, and R0 (BF16 dense) checkpoints,
@@ -6,10 +9,13 @@
 // 256-Expert MoE + Gated Shared Expert (40L), and Native Lossless MTP + XeBit4 Shadow Head.
 
 #include "host_profile.hpp"
+#include "kv_pool_admission.hpp"
 #include "l0_runtime.hpp"
 #include "qwen4_idx_rows.hpp"
 #include "qwen4_mlp_geometry.hpp"
 #include "qwen4_moe_residency.hpp"
+#include "qwen4_moe_route_order.hpp"
+#include "qwen4_moe_route_dump.hpp"
 #include "qwen4_moe_tiers.hpp"
 #include "qwen4_ngram.hpp"
 #include "qwen4_lora.hpp"
@@ -21,7 +27,10 @@
 #include "qwen4_vision.hpp"
 #include "safetensors.hpp"
 #include "qwen4_qsa_score_stride.hpp"
+#include "qwen4_verify_rows.hpp"
+#include "qwen4_qsa_topk.hpp"
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -81,19 +90,25 @@ constexpr const char* q4_kv_quant_name(Q4KvQuant quant) {
     return "bf16";
 }
 
+// A slot could not grow: the pool had fewer free chunks (after evicting every idle slot) than the grow
+// needed. Admission (xe2::kv_admit) is meant to make this unreachable; it stays as the invariant guard.
 class Q4KvPoolExhausted : public std::runtime_error {
 public:
     int slot_id = -1;
-    int needed_tokens = 0;
-    int free_tokens = 0;
-    int capacity_tokens = 0;
+    int needed_tokens = 0;          // positions the slot tried to cover
+    uint64_t needed_chunks = 0;     // chunks the grow had to add
+    uint64_t free_chunks = 0;       // chunks free when it gave up
+    uint64_t max_chunks = 0;        // pool size
+    int capacity_tokens = 0;        // largest single request the pool can hold
 
-    Q4KvPoolExhausted(int slot, int needed, int free_tok, int capacity_tok)
-        : std::runtime_error("Unified KV pool exhausted on slot " + std::to_string(slot) +
-                             " (needed " + std::to_string(needed) + " tokens, free " + std::to_string(free_tok) +
-                             ", capacity " + std::to_string(capacity_tok) +
-                             "; use --kv-quant int8 or int4, reduce --max-concurrent, or increase --kv-pool-mb)"),
-          slot_id(slot), needed_tokens(needed), free_tokens(free_tok), capacity_tokens(capacity_tok) {}
+    Q4KvPoolExhausted(int slot, int needed, uint64_t need_chunks, uint64_t free_ch, uint64_t max_ch, int capacity_tok)
+        : std::runtime_error("Unified KV pool exhausted on slot " + std::to_string(slot) + ": growing to " +
+                             std::to_string(needed) + " tokens needs " + std::to_string(need_chunks) +
+                             " more chunks, " + std::to_string(free_ch) + " of " + std::to_string(max_ch) +
+                             " are free (largest single request " + std::to_string(capacity_tok) +
+                             " tokens; use --kv-quant int8 or int4, reduce --max-concurrent, or increase --kv-pool-mb)"),
+          slot_id(slot), needed_tokens(needed), needed_chunks(need_chunks), free_chunks(free_ch), max_chunks(max_ch),
+          capacity_tokens(capacity_tok) {}
 };
 
 struct Qwen4Config {
@@ -369,6 +384,9 @@ public:
     int max_seq_ = 32768;
     int max_batch_ = 1024;
     int max_decode_batch_ = 8;
+    // q4_step_decode_rows() of the step being enqueued: a step with M above it runs the prefill kernels. Every step
+    // body sets it at entry (prompt chunks: the serial threshold; decode, verify and MTP steps: max_decode_batch_).
+    int step_decode_rows_ = 8;
     int max_splits_ = 128;
     bool use_graph_replay_ = true;
     bool use_dpas_m1_ = false;
@@ -390,7 +408,8 @@ public:
     bool kv_is_manifold() const { return q4_kv_is_manifold(kv_quant_); }
     bool kv_unified_ = false;          // Hardware-MMU unified paged KV pool (--kv-unified, RFC #25)
     size_t kv_pool_bytes_ = 0;         // Explicit physical KV pool budget in bytes (0 = auto from free VRAM)
-    size_t kv_bytes_per_token_ = 0;    // Approximate physical bytes per token per slot (for pool capacity stats)
+    std::vector<KvRangeShape> kv_slot_shapes_; // one slot's pooled ranges on this rank, in slot_kv_range_ids order
+    std::vector<int> slot_kv_range_ids(const Q4SlotState& st) const;
     std::function<bool()> kv_evict_idle_cb_; // Optional scheduler callback to evict an LRU idle slot when pool is full
     // Slot-0 unified VMEM range handles populated during alloc_scratch_and_kv() and moved into slots_[0].
     std::vector<int> slot0_vm_k_;
@@ -441,7 +460,6 @@ public:
     ze_kernel_handle_t k_attn_dec_s1_mf_    = nullptr;
     ze_kernel_handle_t k_qsa_sparse_s1_mf_  = nullptr;
     ze_kernel_handle_t k_qsa_xmx_pre_v2_mf_ = nullptr;
-    ze_kernel_handle_t k_fwht256_bf16_      = nullptr;
 
     // W8A16 INT8 tiers (qwen4_i8_tiers.cl). Both modules load lazily, only when a checkpoint actually
     // ships an i8_weight tensor (load_i8_tier_kernels): XeBit3 / XeBit3.6m / XeBit4 never pay for them.
@@ -502,17 +520,12 @@ public:
     ze_kernel_handle_t k_hc_comb_norm_inj_ = nullptr;
     ze_kernel_handle_t k_hc_down_silu_inj_ = nullptr;
     ze_kernel_handle_t k_hc_up_mix_fused_  = nullptr;
-    ze_kernel_handle_t k_hc_down_silu_inj_i8_ = nullptr;
-    ze_kernel_handle_t k_hc_up_mix_fused_i8_  = nullptr;
     ze_kernel_handle_t k_i8_gemm_fast_        = nullptr;
-    ze_kernel_handle_t k_lm_head_i8_gemv_     = nullptr;
     ze_kernel_handle_t k_idx_score_xmx_       = nullptr;
     ze_kernel_handle_t k_hc_comb_norm_q8_inj_ = nullptr;
     ze_kernel_handle_t k_hc_comb_norm_q8_inj_ar_ = nullptr;
     ze_kernel_handle_t k_hc_comb_norm_q8_inj_ar_host_ = nullptr;
     ze_kernel_handle_t k_hc_comb_norm_inj_ar_host_ = nullptr;
-    ze_kernel_handle_t k_hc_down_i8_xmx_silu_ = nullptr;
-    ze_kernel_handle_t k_hc_up_i8_xmx_mix_    = nullptr;
     ze_kernel_handle_t k_gdn_conv_pre_        = nullptr;
     ze_kernel_handle_t k_gdn_conv_commit_     = nullptr;
     ze_kernel_handle_t k_hc_lr_actq8_         = nullptr;
@@ -613,7 +626,6 @@ public:
     ze_kernel_handle_t k_tp_rs_host_pipe_     = nullptr;
     ze_kernel_handle_t k_tp_ag_host_pipe_     = nullptr;
     ze_kernel_handle_t k_bf16_lin_ = nullptr;
-    ze_kernel_handle_t k_bf16_lin_xmx_ = nullptr;
     ze_kernel_handle_t k_bf16_gemm_fast_ = nullptr;
     ze_kernel_handle_t k_bf16_gemm_v2_   = nullptr;
     ze_kernel_handle_t k_bf16_gemv_m_    = nullptr;
@@ -647,11 +659,11 @@ public:
     ze_kernel_handle_t k_idx_pool_mrope_ = nullptr;
     ze_kernel_handle_t k_idx_score_ = nullptr;
     ze_kernel_handle_t k_idx_topk512_ = nullptr;
+    ze_kernel_handle_t k_idx_topk_hist_ = nullptr;
+    ze_kernel_handle_t k_idx_topk_collect_ = nullptr;
     ze_kernel_handle_t k_qsa_sparse_s1_ = nullptr;
     ze_kernel_handle_t k_qsa_sparse_s1_i8_ = nullptr;
     ze_kernel_handle_t k_qsa_tile8_union_  = nullptr;
-    ze_kernel_handle_t k_qsa_sparse_pre8_  = nullptr;
-    ze_kernel_handle_t k_router_topk8_ = nullptr;
     ze_kernel_handle_t k_moe_red_sh_ = nullptr;
     ze_kernel_handle_t k_moe_red_sh_inv_ = nullptr;
     ze_kernel_handle_t k_moe_red_sh_inv_w_ = nullptr;     // qwen4_moe_reduce_add_shared_inv_w_bf16 (256-GRF, 1 KiB/SG)
@@ -660,6 +672,7 @@ public:
     ze_kernel_handle_t k_bf16_to_f32_ = nullptr;
     ze_kernel_handle_t k_lora_a_proj_ = nullptr;  // q4_lora_a_proj_bf16_f32 (runtime PEFT LoRA, --lora)
     ze_kernel_handle_t k_lora_b_add_  = nullptr;  // q4_lora_b_add_f32_bf16
+    ze_kernel_handle_t k_lora_lmh_add_ = nullptr; // q4_lora_lmhead_add_f32 (lm_head LoRA delta in FP32 logits space)
 
     // Reused kernels from qwen3_gdn.cl, xe2_ops.cl, hf_int4_kernels.cl, xebit3_kernels.cl, qwen4_moe_kernels.cl
     ze_kernel_handle_t k_gdn_conv_ = nullptr;
@@ -714,8 +727,6 @@ public:
     ze_kernel_handle_t k_moe_w4a8_tile128_ = nullptr;
     ze_kernel_handle_t k_moe_bscatter_ = nullptr;
     ze_kernel_handle_t k_moe_actq8_ = nullptr;
-    ze_kernel_handle_t k_moe_w4a8_dpas_ = nullptr;
-    ze_kernel_handle_t k_moe_w3a8_dpas_ = nullptr;
 
     std::unordered_map<int, void*> signs_by_k_;
     void* lm_head_bf16_ = nullptr;   // [V, 2048] BF16 (exact target!)
@@ -925,6 +936,12 @@ public:
     void* d_qkv_gate_ = nullptr;    // [M, 9216] BF16
     void* d_lora_h_ = nullptr;      // [M, 64] FP32 LoRA hidden scratch (allocated only when --lora is active)
     bool  has_lora_ = false;          // runtime PEFT LoRA active (--lora)
+    // lm_head LoRA (--lora with an lm_head pair): A [rank, H] and BT [rank, V] FP32 on device. Rank 0 = no delta,
+    // and enqueue_lm_head then launches exactly the kernels it launched before this feature existed.
+    void* lm_lora_a_  = nullptr;
+    void* lm_lora_bt_ = nullptr;
+    int   lm_lora_rank_ = 0;
+    float lm_lora_scale_ = 0.0f;
     void* d_q_ = nullptr;           // [M, 4096] BF16
     void* d_gate_ = nullptr;        // [M, 4096] BF16
     void* d_attn_out_ = nullptr;    // [M, 4096] BF16
@@ -934,6 +951,9 @@ public:
     void* d_idx_q_ = nullptr;       // [M, 512] BF16
     void* d_idx_scores_ = nullptr;  // [rows, max_seq_/4] FP32, qwen4_idx_scores_floats(max_batch_, max_groups) floats
     void* d_idx_sel_ = nullptr;     // [max_batch_, 512] I32
+    void* d_idx_topk_hist_ = nullptr; // [min(M, kQsaTopkHistRows), 2048] U32, zero between top-512 launches
+    void* d_idx_topk_cand_ = nullptr; // [kQsaTopkCandRegions, 2048] I32 per-slice candidates
+    void* d_idx_topk_cnt_  = nullptr; // [kQsaTopkCandRegions] U32 per-slice candidate counts
     void* d_qsa_union_g_    = nullptr;
     void* d_qsa_union_mask_ = nullptr;
     void* d_qsa_union_cnt_  = nullptr;
@@ -981,7 +1001,6 @@ public:
     void* d_topk_wit_idx_  = nullptr;
     void* d_topk_val_ = nullptr;
     void* d_topk_idx_ = nullptr;
-    int num_lm_wg_ = 0;
 
     // Pinned host staging buffers (bank 0 used by decode/graphs; bank 1 lazy-allocated for overlapped prefill gather)
     uint16_t* h_emb_stage_ = nullptr; // [max_batch_, 2048] BF16
@@ -1014,7 +1033,7 @@ public:
 
     // Recorded Level-Zero graphs (6 depth buckets: <128, <2051 dense; <8K, <32K, <64K, >=64K sparse)
     // [slot][M][bucket][compute_topk]: greedy steps replay a graph without the top-64 pass.
-    static constexpr int kMaxSingleVerifyM = 16;
+    static constexpr int kMaxSingleVerifyM = kQ4ExactVerifyRows;
     ze_command_list_handle_t graph_m1_[kGraphSlots][6][2]{};
     ze_command_list_handle_t graph_verify_[kGraphSlots][kMaxSingleVerifyM + 1][6][2]{};
     ze_command_list_handle_t graph_commit_[kGraphSlots][32][kMaxSingleVerifyM + 1]{}; // slot, first verify row (0..31), committed rows (1..16)
@@ -1062,7 +1081,10 @@ public:
         uint64_t pre_hits = 0, pre_misses = 0, pre_waves = 0, pre_chunks = 0;
         uint64_t bytes_h2d = 0, bytes_h2d_pre = 0; // all copies / the prefill share
         double   stage_ms = 0.0;                 // host time in LRU planning + copy issue (+ prefill copy stalls)
-        double   route_ms = 0.0;                 // host time waiting for the router top-k D2H (includes prerequisite compute)
+        double   route_ms = 0.0;                 // host time blocked on the router top-k D2H (blocking order: includes prerequisite compute)
+        uint64_t route_syncs = 0;                // decode routing steps that blocked the host (one per layer per step)
+        uint64_t route_overlapped = 0;           // of those, steps whose shared expert was queued before the wait (XE_MOE_ROUTE_OVERLAP=1)
+        uint64_t copy_cmds = 0;                  // H2D copy commands issued for expert loads (decode + prefill)
     };
     // MoE cache state (moe_slots_ == 0: every expert resident)
     MoeCacheOptions moe_opt_;
@@ -1078,6 +1100,10 @@ public:
     bool moe_loads_pending_ = false;      // decode: BCS copies queued for this layer whose wait is not yet on the compute list
     std::vector<MoeLoad> moe_deferred_loads_; // decode misses planned but not queued, so the shared expert can be queued first
     int moe_deferred_idx_ = -1;             // class of moe_deferred_loads_; -1 if none
+    bool moe_route_overlap_ = false;        // XE_MOE_ROUTE_OVERLAP (read at init_moe_cache; default off)
+    bool moe_route_ev_ok_ = false;          // the copy-engine event pool has the router-readback event
+    Q4MoeRoutePhase moe_route_phase_;       // armed between moe_cache_route_begin and _finish
+    std::chrono::steady_clock::time_point moe_route_t0_{};
     // Host tiers (--moe-host-gb below the routed size): null = every routed expert is mirrored in pinned host RAM (moe_host_)
     std::unique_ptr<MoeTierStore> moe_tier_;
     std::vector<std::vector<const uint8_t*>> moe_init_src_;   // [model layer][tensor]: expert-major bytes valid during init (mirror or mapped checkpoint)
@@ -1099,6 +1125,7 @@ public:
     int*  h_moe_tiles_ = nullptr;         // pinned [max_tiles * 3] prefill: (slot, start, len)
     int*  h_moe_nt_ = nullptr;            // pinned [64] prefill: tiles per wave
     std::vector<MoeWave> moe_waves_;
+    MoeRouteDump moe_route_dump_;         // XE_MOE_ROUTE_DUMP=<path>: router ids per decode step and layer (off: one bool test per layer)
 
     // Async Tier-2 prefix-cache capture (Issue #34): D2D stage mutable recurrent states (~68 MiB) on CCS,
     // then stream mutable + append-only [0..len) KV via BCS DMA into pinned host RAM in parallel with decode.
@@ -1148,7 +1175,6 @@ public:
     void copy_host_stage_from(const Qwen4Engine& src, int M);
     void prepare_forward_batch_cl(int M, int bucket, bool compute_lm_head, bool is_verify);
     void submit_prepared_forward_cl();
-    void submit_forward_batch_async(int M, int bucket, bool compute_lm_head, bool is_verify);
     void finish_forward_batch_sync(int M, bool compute_lm_head, bool is_verify, int* out_next_tokens, float* dump_last_logits,
                                    bool group_recovers = false);
     void submit_commit_async(int n_commit, int verify_row = 0);
@@ -1194,8 +1220,15 @@ public:
         if (!kv_unified_ || slot_id < 0 || slot_id >= (int)slots_.size()) return max_seq_;
         return slots_[slot_id].mapped_kv_tokens;
     }
-    int kv_pool_free_tokens() const;
+    // Largest prompt + generation (tokens) one request can hold with the pool to itself, chunk-exact.
     int kv_pool_capacity_tokens() const;
+    // Chunks slot `slot_id` holds once it covers `tokens` positions; `fresh` = after a reset (no pages kept).
+    uint64_t kv_slot_commit_chunks(int slot_id, int tokens, bool fresh) const;
+    // Whether `incoming` fits next to `active` for their whole lives (see kv_pool_admission.hpp).
+    KvAdmitVerdict kv_pool_admit(std::span<const KvSlotTarget> active, const KvSlotTarget& incoming) const;
+    // Verdict for one request of `tokens` positions with the pool to itself.
+    KvAdmitVerdict kv_pool_alone(int tokens) const;
+    size_t kv_pool_chunk_bytes() const { return l0_.vmem_chunk_bytes(); }
     void copy_slot_mtp_h(int slot_id, int n_rows);
     void forward_slots_batch(const int* slot_ids, const int* tok_ids, const int* positions, int M,
                              int* out_next_tokens, bool compute_topk = true, bool verify = false);
@@ -1271,7 +1304,7 @@ private:
     void invalidate_prefill_prefetch() noexcept { prefetch_ready_bank_ = -1; next_prefill_hint_ = {}; active_stage_bank_ = 0; }
     void gather_host_inputs(const int* tok_ids, int pos0, int M, bool commit_hist);
     void stage_commit_positions(const int* tok_ids, int pos0, int n_commit);
-    void launch_bf16_linear(void* x, void* w, void* out, int M, int N, int K);
+    void launch_bf16_linear(void* x, void* w, void* out, int M, int N, int K, bool exact_m1 = false);
     void launch_ple_linear(void* x, void* w, void* out, int M, int N, int K, bool exact_m1 = false);
     // M >= 2 and C % 4 == 0 uses the token-parallel 4-wide grid. M == 1 stays one channel per thread.
     void launch_ple_conv(void* gv, void* gvn, void* w, void* ring, void* hc, void* pos,
@@ -1294,8 +1327,17 @@ private:
     // MoE cache (moe_slots_ > 0). Order in launch_moe: router -> moe_cache_route (D2H ids + host sync, LRU plan,
     // slot ids / perm / tiles up) -> shared expert (overlaps the BCS expert copies) -> moe_cache_wait_loads ->
     // routed kernels on slot ids (decode) or moe_cache_prefill (waves of <= K experts).
+    // XE_MOE_ROUTE_OVERLAP=1 (decode, standalone shared expert): router -> moe_cache_route_begin (D2H ids + event) ->
+    // shared expert -> moe_cache_route_finish (wait that event only, plan, copies, slot ids) -> wait_loads -> routed.
+    // Same kernels on the same inputs in both orders (src/qwen4_moe_route_order.hpp).
     void init_moe_cache();
     void moe_cache_route(const Q4LayerWeights& lw, int M, bool defer_loads = false);
+    // Overlapped order (XE_MOE_ROUTE_OVERLAP=1): _begin queues the ids D2H plus a barrier event, the caller queues the
+    // slot-independent shared expert, _finish waits for that event only, plans, issues the copies and uploads slot ids.
+    void moe_cache_route_begin(const Q4LayerWeights& lw, int M);
+    void moe_cache_route_finish(const Q4LayerWeights& lw, int M);
+    void moe_cache_plan_decode(const Q4LayerWeights& lw, int M, bool defer_loads, std::chrono::steady_clock::time_point t0,
+                               std::chrono::steady_clock::time_point t1);
     void moe_cache_flush_deferred_loads();
     void moe_cache_wait_loads();
     void check_not_poisoned() const;
@@ -1310,8 +1352,6 @@ private:
     void moe_cache_issue_decode_loads(MoeClass& mc, const std::vector<MoeLoad>& loads);
     void moe_cache_stage_prefill_wave(MoeClass& mc, int layer, const std::vector<MoeLoad>& loads, int wave_idx, int fence,
                                      bool via_bcs, const std::vector<uint8_t>& warm_admit, int last_ring_wave[2]);
-    // Tier 2 / tier 3 sources for the loads of one decode step (ring_half < 0) or one prefill wave; null when the full mirror serves them.
-    const uint8_t* const* moe_tier_sources(const MoeClass& mc, const std::vector<MoeLoad>& loads, int ring_half, const uint8_t* admit_to_t2 = nullptr);
     void moe_build_classes(const std::vector<std::vector<int>>& groups, const std::vector<int>& slots, bool global, bool rrip);
     bool moe_canary(std::string& why);
     void moe_cache_prefill(const Q4LayerWeights& lw, void* x, int M, int I, bool use_t128);
@@ -1445,21 +1485,26 @@ private:
     void launch_lora_apply(const Q4LoraDevProj& proj, const void* x, void* dst, int M,
                            int dst_stride, int col_offset, float scale);
     void launch_lora_qkv(const Q4LayerWeights& lw, const void* x, int M);
+    // QSA top-512 over `rows` score rows of `score_stride` floats (the stride the score kernel used).
+    void launch_qsa_topk512(void* scores, void* positions, void* sel, int rows, int score_stride);
     void launch_lora_gdn_in(const Q4LayerWeights& lw, const void* x, int M);
     void launch_lora_attn_out(const Q4LayerWeights& lw, void* out, int M);
     void launch_lora_gdn_out(const Q4LayerWeights& lw, void* out, int M);
     void launch_lora_shared_gu(const Q4LayerWeights& lw, const void* x, int M);
     void launch_lora_shared_down(const Q4LayerWeights& lw, void* dst, int M);
     // QSA shape of the staged step; `replayable` is the form recorded into a cached command list.
-    Q4QsaChunkShape step_qsa_shape(int M, int bucket, bool replayable) const {
+    Q4QsaChunkShape step_qsa_shape(int M, int bucket, bool replayable, bool is_verify) const {
         const int max_g = (max_seq_ + cfg_.indexer_compress_ratio - 1) / cfg_.indexer_compress_ratio;
-        const int pos_max = (M > max_decode_batch_) ? cur_pos_stage()[M - 1] : -1;
-        const Q4QsaChunkShape exact = q4_qsa_chunk_shape(M, max_decode_batch_, pos_max, max_g);
+        const int decode_rows = q4_step_decode_rows(is_verify, max_decode_batch_);
+        const int pos_max = (M > decode_rows) ? cur_pos_stage()[M - 1] : -1;
+        const Q4QsaChunkShape exact = q4_qsa_chunk_shape(M, decode_rows, pos_max, max_g);
         return replayable ? q4_qsa_replay_shape(exact, bucket, max_g) : exact;
     }
     void launch_qsa_output(const Q4LayerWeights& lw, void* out, int M, int width, bool fuse_had, bool exact_m1 = false);
     void launch_gdn_output(const Q4LayerWeights& lw, int M, int z_off, int in_stride, int Hv, bool fuse_had, void* out_buf = nullptr, bool exact_m1 = false);
     void enqueue_lm_head(void* h_final, int M, bool use_shadow_draft, bool compute_topk);
+    // lm_head LoRA: logits += scale * B @ (A @ h) in FP32, then a fresh argmax over the corrected logits.
+    void launch_lora_lm_head_delta(const void* h_final, int M, int eff_V);
     void launch_loop_entry(int pass_idx, void* A, void* S_prev, void* out_bf16, int rows);
     void launch_loop_mixer(int pass_idx, int mixer_idx, void* X_inout, void* S_prev, int rows);
     void enqueue_step_body(int M, int bucket, bool compute_lm_head, bool is_verify, bool compute_topk,
@@ -1529,6 +1574,9 @@ public:
     void attach_loop_adapter(const std::string& kernel_dir, const std::string& loop_dir, int loop_depth);
     void warmup_graphs(int max_verify_m, bool include_topk);
     void check_tp_errors();
+#ifdef XE_SERVE_FAULT_INJECT
+    void tp_fault_inject_overlap(bool after_drain);
+#endif
     // Merges the ranks' top-64 lists of `rows` rows into h_merged_topk_* (and each row's argmax into out_next).
     void merge_rank_topk(int rows, int* out_next_tokens);
     void reset_state();
@@ -1560,16 +1608,26 @@ public:
     int slot_mapped_kv_tokens(int slot_id) const {
         return ranks_.empty() ? max_seq_ : ranks_[0]->slot_mapped_kv_tokens(slot_id);
     }
-    int kv_pool_free_tokens() const {
-        int m = max_seq_;
-        for (const auto& rk : ranks_) m = std::min(m, rk->kv_pool_free_tokens());
-        return m;
-    }
     int kv_pool_capacity_tokens() const {
         int m = max_seq_;
         for (const auto& rk : ranks_) m = std::min(m, rk->kv_pool_capacity_tokens());
         return m;
     }
+    // Every rank maps its own copy of a slot's ranges, so a job must fit on each rank.
+    KvAdmitVerdict kv_pool_admit(std::span<const KvSlotTarget> active, const KvSlotTarget& incoming) const {
+        KvAdmitVerdict v;
+        for (size_t r = 0; r < ranks_.size(); ++r) {
+            const KvAdmitVerdict rv = ranks_[r]->kv_pool_admit(active, incoming);
+            v = r == 0 ? rv : kv_admit_worse(v, rv);
+        }
+        return v;
+    }
+    KvAdmitVerdict kv_pool_alone(int tokens) const {
+        KvAdmitVerdict v;
+        for (size_t r = 0; r < ranks_.size(); ++r) v = r == 0 ? ranks_[r]->kv_pool_alone(tokens) : kv_admit_worse(v, ranks_[r]->kv_pool_alone(tokens));
+        return v;
+    }
+    size_t kv_pool_chunk_bytes() const { return ranks_.empty() ? 0 : ranks_[0]->kv_pool_chunk_bytes(); }
     void copy_slot_mtp_h(int slot_id, int n_rows) { ranks_[0]->copy_slot_mtp_h(slot_id, n_rows); }
     void forward_slots_batch(const int* slot_ids, const int* tok_ids, const int* positions, int M,
                              int* out_next_tokens, bool compute_topk = true, bool verify = false);
@@ -1673,16 +1731,26 @@ public:
     int slot_mapped_kv_tokens(int slot_id) const {
         return ranks_.empty() ? max_seq_ : ranks_[0]->slot_mapped_kv_tokens(slot_id);
     }
-    int kv_pool_free_tokens() const {
-        int m = max_seq_;
-        for (const auto& rk : ranks_) m = std::min(m, rk->kv_pool_free_tokens());
-        return m;
-    }
     int kv_pool_capacity_tokens() const {
         int m = max_seq_;
         for (const auto& rk : ranks_) m = std::min(m, rk->kv_pool_capacity_tokens());
         return m;
     }
+    // Every rank maps its own copy of a slot's ranges, so a job must fit on each rank.
+    KvAdmitVerdict kv_pool_admit(std::span<const KvSlotTarget> active, const KvSlotTarget& incoming) const {
+        KvAdmitVerdict v;
+        for (size_t r = 0; r < ranks_.size(); ++r) {
+            const KvAdmitVerdict rv = ranks_[r]->kv_pool_admit(active, incoming);
+            v = r == 0 ? rv : kv_admit_worse(v, rv);
+        }
+        return v;
+    }
+    KvAdmitVerdict kv_pool_alone(int tokens) const {
+        KvAdmitVerdict v;
+        for (size_t r = 0; r < ranks_.size(); ++r) v = r == 0 ? ranks_[r]->kv_pool_alone(tokens) : kv_admit_worse(v, ranks_[r]->kv_pool_alone(tokens));
+        return v;
+    }
+    size_t kv_pool_chunk_bytes() const { return ranks_.empty() ? 0 : ranks_[0]->kv_pool_chunk_bytes(); }
     void copy_slot_mtp_h(int, int) {}
     void forward_slots_batch(const int* slot_ids, const int* tok_ids, const int* positions, int M,
                              int* out_next_tokens, bool compute_topk = true, bool verify = false);

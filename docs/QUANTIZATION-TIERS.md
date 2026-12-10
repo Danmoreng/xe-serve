@@ -2,24 +2,24 @@
 
 `xe-serve` has **4 verified, one-variable Qwen4-35B-A3B tiers** (`Compact → Standard → Ultra → Max`), all sharing **one** host/NVMe PLE table ([`SergiioB/Qwen4-35B-A3B-PLE`](https://huggingface.co/SergiioB/Qwen4-35B-A3B-PLE)) and bundling `qwen4_vision.safetensors` (`851.8 MiB`) inside every checkpoint. The tiers and their quality numbers date from `v0.5.0`.
 
-> **Upgrading?** See [`docs/AGENT-UPGRADE-v0.8.0.md`](AGENT-UPGRADE-v0.8.0.md). Native speeds per card are in [`docs/HARDWARE-SETUP-GUIDE.md`](HARDWARE-SETUP-GUIDE.md). The `v0.5.0` quiet-host `n=3` speed tables live in [`docs/BENCHMARKS.md`](BENCHMARKS.md). To reproduce or build these checkpoints yourself from upstream BF16, see **[`docs/QUANTIZING-MODELS.md`](QUANTIZING-MODELS.md)** and [`tools/`](../tools/).
+> **Upgrading?** See [`docs/AGENT-UPGRADE-v0.13.0.md`](AGENT-UPGRADE-v0.13.0.md). Native speeds per card are in [`docs/HARDWARE-SETUP-GUIDE.md`](HARDWARE-SETUP-GUIDE.md). The `v0.5.0` quiet-host `n=3` speed tables live in [`docs/BENCHMARKS.md`](BENCHMARKS.md). To reproduce or build these checkpoints yourself from upstream BF16, see **[`docs/QUANTIZING-MODELS.md`](QUANTIZING-MODELS.md)** and [`tools/`](../tools/).
 
 ---
 
-## 1. Full Intel Arc Battlemage GPU Matrix (`--vram-cap` & Silicon Verified)
+## 1. Full Intel Arc Battlemage GPU Matrix (`--vram-cap` Fits vs Native Receipts)
 
-| GPU Configuration | VRAM & Bus | Arch | Recommended Qwen4 Tier | Verified Max Context (BF16 KV) | Notes |
+| GPU Configuration | VRAM & Bus | Arch | Recommended Qwen4 Tier | Max Context Fit / Receipt Boundary (BF16 KV) | Notes |
 |---|---|---|---:|---|---|
-| **1× Arc B570** | `10 GB` · `380 GB/s` | `bmg_g21` | **`XeBit4.3` Compact** (`--moe-cache-slots auto`) | `32K` | Capped-B70 fit only, no native receipt; pair **2× B570** for experimental `XeBit3` (~110K) |
-| **1× Arc B580** | `12 GB` · `456 GB/s` | `bmg_g21` | **`XeBit4.3` Compact** (`--moe-cache-slots auto`) | `32K` (`128K` with `--kv-quant int8`) | Native receipt (`#43`): `68–72 tok/s` decode up to `32K` |
+| **1× Arc B570** | `10 GB` · `380 GB/s` | `bmg_g21` | **`XeBit4.3` Compact** (`--moe-cache-slots auto`) | `32K` | `32K` fit-verified (`v0.6.0`, capped B70); `64K–128K` is fit-derived/unverified; pair **2× B570** for experimental `XeBit3` (~110K) |
+| **1× Arc B580** | `12 GB` · `456 GB/s` | `bmg_g21` | **`XeBit4.3` Compact** (`--moe-cache-slots auto`) | `32K` (`128K` with `--kv-quant int8`) | Native receipt (`v0.6.0`, `#43`): `68–72 tok/s` decode up to `32K` |
 | **2× Arc B580 (`--tp 2`)** | `24 GB` · `2× 456 GB/s` | `bmg_g21` | **`XeBit4.3` Compact** (`--no-mtp`) | **`128K`** | Verified fail-closed via `--vram-cap 11.2` per GPU |
-| **1× Arc Pro B50** | `16 GB` · `224 GB/s` | `bmg_g21` | **`XeBit4.3` Compact** (`--moe-cache-slots auto`) | `64K` | Native receipt (`#40`): `39.3–43.6 tok/s` decode from `1.5K` to `64K` |
-| **2× Arc Pro B50 (`--tp 2`)** | `32 GB` · `2× 224 GB/s` | `bmg_g21` | **`XeBit4.9` Standard** | **`256K`** (`320K` Compact) | Verified via `--vram-cap 15.0` per GPU |
-| **1× Arc Pro B60** | `24 GB` · `456 GB/s` | `bmg_g21` | **`XeBit4.3` Compact** / **`XeBit4.9` Standard** | **`224K`** (`256K --no-mtp`) / **`112K`** (`128K` headless / `144K --no-mtp`) | Verified via `--vram-cap 23.0` / `23.5`; live community B60 receipts (`#3`) |
-| **1× Arc Pro B65** | `32 GB` · `608 GB/s` | `bmg_g31` | **`XeBit4.9` Standard** (or `4.3` / `6.1`) | **`384K`** (`336K` Vision) · `448K` Compact · `192K–224K` Ultra | Exact same `bmg_g31` kernels & `608 GB/s` bus as B70 (20 vs 32 Xe-cores: decode ~0.85–0.95× B70; live B65 receipts `#7`) |
-| **1× Arc Pro B70** | `32 GB` · `608 GB/s` | `bmg_g31` | **`XeBit4.9` Standard** (or `4.3` / `6.1`) | **`384K`** (`336K` Vision) · `448K` Compact · `192K–224K` Ultra | Flagship reference card |
-| **2× Arc Pro B60 (`--tp 2`)** | `48 GB` · `2× 456 GB/s` | `bmg_g21` | **`XeBit6.1` Ultra** / **`XeBit4.9` Standard** | **`768K`** Ultra · **`960K`** Standard · `256K` Max | Live `2× B60` TP=2 community receipts (`#3`) |
-| **2× Arc Pro B65 / B70 (`--tp 2`)** | `64 GB` · `2× 608 GB/s` | `bmg_g31` | **`XeBit6.1` Ultra** (`1M+Vis`) / **`XeBit8.6` Max** (`896K`) | **`1M + Vision`** Ultra · **`896K`** Max | Ultra is the highest tier fitting native `1M + Vision`; Max puts all 256 experts in INT8 |
+| **1× Arc Pro B50** | `16 GB` · `224 GB/s` | `bmg_g21` | **`XeBit4.3` Compact** (`--moe-cache-slots auto`) | `64K` | Native receipt (`v0.6.0`, `#40`): `39.3–43.6 tok/s` decode from `1.5K` to `64K` |
+| **2× Arc Pro B50 (`--tp 2`)** | `32 GB` · `2× 224 GB/s` | `bmg_g21` | **`XeBit4.9` Standard** | **`256K`** (`320K` Compact) | `v0.5.0` `--vram-cap 15.0` per-GPU fit calculation, not a full-context speed receipt |
+| **1× Arc Pro B60** | `24 GB` · `456 GB/s` | `bmg_g21` | **`XeBit4.3` Compact** / **`XeBit4.9` Standard** | **`224K`** (`256K --no-mtp`) / **`112K`** (`128K` headless / `144K --no-mtp`) | `v0.5.0` `--vram-cap 23.0` / `23.5` fit calculations; live B60 speed receipts are `v0.4.2`/`v0.9.0` (`#3`/`#59`) and do not establish these max windows |
+| **1× Arc Pro B65** | `32 GB` · `608 GB/s` | `bmg_g31` | **`XeBit4.9` Standard** (or `4.3` / `6.1`) | **`384K`** (`336K` Vision) · `448K` Compact · `192K–224K` Ultra | Large windows are `v0.5.0` fit calculations; measured B65 receipts are `v0.6.0`/`v0.9.0` (`#36`/`#55`), with `131K` decode in `#55` |
+| **1× Arc Pro B70** | `32 GB` · `608 GB/s` | `bmg_g31` | **`XeBit4.9` Standard** (or `4.3` / `6.1`) | **`384K`** (`336K` Vision) · `448K` Compact · `192K–224K` Ultra | Large windows are `v0.5.0` fit calculations; measured B70 receipts reach `128K` prefill in `v0.10.0` |
+| **2× Arc Pro B60 (`--tp 2`)** | `48 GB` · `2× 456 GB/s` | `bmg_g21` | **`XeBit6.1` Ultra** / **`XeBit4.9` Standard** | **`768K`** Ultra · **`960K`** Standard · `256K` Max | Large windows are `v0.5.0` fit calculations; live `2× B60` speed receipts are `v0.4.2` (`#3`) at shorter context |
+| **2× Arc Pro B65 / B70 (`--tp 2`)** | `64 GB` · `2× 608 GB/s` | `bmg_g31` | **`XeBit6.1` Ultra** (`1M+Vis`) / **`XeBit8.6` Max** (`896K`) | **`1M + Vision`** Ultra · **`896K`** Max | `1M + Vision`/`896K` are `v0.5.0` fit calculations, not full-context speed receipts; Max puts all 256 experts in INT8 |
 
 ---
 
@@ -53,4 +53,4 @@ All quality metrics below were measured directly from `xe-serve v0.5.0 --eval-se
 
 - **Vision (`qwen4_vision.safetensors`, `851.8 MiB` bundled in all 4 tiers):** Adding `--vision` costs **`+1.0 GiB` VRAM** (`~44K` KV tokens on 1× GPU, `0` penalty at `1M` on 2× B65/B70). Two-different-images same-text prefix-cache isolation is verified live on B70.
 - **DFlash-2 Drafter (`--dflash [--dflash-k 1..7]`):** Install via `xe-serve addon install dflash` (pinned commit + SHA-256). Upstream `RadixArk/Qwen4-35B-A3B-Dflash2` declares no license file; it is strictly an optional third-party add-on and is **not bundled** with `xe-serve`.
-- **Looped Adapter (`--loop [--loop-depth 1|2|3]`):** Opt-in experimental third-party add-on for `sliderforthewin/Looped-Qwen4-35B-A3B` (MIT; install via `xe-serve addon install loop`). Exact VRAM overhead for `T=3` on `TP=1`: **`+0.2 GiB weights/buffers + 16.5 KiB/tok` KV** (**`+2.27 GiB`** at `128K`). Quiet-host `n=3` (`XeBit4.9`, `1× B70`, `--max-seq 12288`, `chunk=2048`, `--no-vision`, `--no-prefix-cache`, `54/512`): `60.19 tok/s` Serial / `123.90 tok/s` DFlash-K7 (`ndiff = 0`). `T=1` stays default.
+- **Looped Adapter (`--loop [--loop-depth 1|2|3]`):** Opt-in experimental third-party add-on for `sliderforthewin/Looped-Qwen4-35B-A3B` (MIT; install via `xe-serve addon install loop`). Exact VRAM overhead for `T=3` on `TP=1`: **`+0.2 GiB weights/buffers + 16.5 KiB/tok` KV** (**`+2.27 GiB`** at `128K`). Quiet-host `n=3` (`v0.5.0`, measured `1× B70`; `XeBit4.9`, `--max-seq 12288`, `chunk=2048`, `--no-vision`, `--no-prefix-cache`, `54/512`): `60.19 tok/s` Serial / `123.90 tok/s` DFlash-K7 (`ndiff = 0`). `T=1` stays default.

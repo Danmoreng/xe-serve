@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 xe-serve contributors
+
 """Export Qwen4-35B-A3B host-resident PLE N-gram tables in strict numeric shard order.
 
 Reads `model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0..127.weight`

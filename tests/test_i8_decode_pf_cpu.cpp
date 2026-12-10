@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // CPU sub-group emulator for the decode kernels of the Track-3 decode work:
 //   - qwen4_i8_row_decode_pf (KS = 1/2/4/8, any L1 prefetch depth) against qwen4_i8_row_decode_nosplit and
 //     qwen4_i8_row_decode, and M = 1 against M = 2..16;

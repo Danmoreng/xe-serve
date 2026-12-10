@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 xe-serve contributors
+
 """Same-binary TP=2 parity check on two peer-capable Xe GPUs (also forces host staging)."""
 import argparse
 from array import array

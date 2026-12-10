@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 xe-serve contributors
+
 """Kernel-level parity of the Qwen3 hybrid speculative-verify path, on any Intel OpenCL device.
 
 Runs the shipped kernel sources, not a re-implementation, with the launch shapes the engine uses, and checks bit for bit:

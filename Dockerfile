@@ -24,7 +24,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src
-COPY CMakeLists.txt install.sh LICENSE README.md ./
+COPY CMakeLists.txt install.sh LICENSE NOTICE README.md ./
 COPY src ./src
 COPY third_party ./third_party
 COPY kernels ./kernels
@@ -72,6 +72,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /opt/xe-serve
 COPY --from=builder /src/build/xe-serve /opt/xe-serve/build/xe-serve
 COPY --from=builder /src/kernels/*.bin /src/kernels/*.spv /opt/xe-serve/kernels/
+COPY --from=builder /src/LICENSE /src/NOTICE /opt/xe-serve/
 RUN ln -sf /opt/xe-serve/build/xe-serve /usr/local/bin/xe-serve
 
 EXPOSE 8000

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #pragma once
 // Pipeline-parallel stage split (--pp N) and the zero-config topology planner (--pp auto, --devices all).
 // Pure host logic, so a CPU test covers it (tests/test_qwen4_pp_split_cpu.cpp).

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #pragma once
 #include "sha256.hpp"
 
@@ -11,6 +14,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -449,6 +453,41 @@ class Q4PrefixCache {
     uint64_t tick_ = 0;
     std::vector<std::shared_ptr<Q4PrefixEntry>> entries_;
     std::unordered_map<const void*, size_t> block_refs_;
+
+    // Snapshots the cache declined or evicted, kept as (length, token hash) only. The Cache-Miss Inspector
+    // uses them to say a chat's own snapshot is gone. Without them a chat whose snapshot was dropped is
+    // reported against whatever stored entry shares its template header, e.g. token_mismatch at position 19.
+    struct DroppedPrefix {
+        uint64_t hash = 0;
+        size_t len = 0;
+        bool has_mtp = false;
+        bool has_dflash = false;
+        const char* reason = "";
+    };
+    static constexpr size_t kMaxDropped = 32;
+    std::vector<DroppedPrefix> dropped_;
+
+    static uint64_t hash_tokens(const int32_t* tokens, size_t n) {
+        uint64_t h = 1469598103934665603ULL;
+        for (size_t i = 0; i < n; ++i) {
+            h = (h ^ (uint32_t)tokens[i]) * 1099511628211ULL;
+        }
+        return h;
+    }
+    static bool same_drop(const DroppedPrefix& a, const DroppedPrefix& b) {
+        return a.len == b.len && a.hash == b.hash && a.has_mtp == b.has_mtp && a.has_dflash == b.has_dflash;
+    }
+    DroppedPrefix drop_key(const Q4PrefixEntry& e, const char* reason) const {
+        return DroppedPrefix{hash_tokens(e.tokens.data(), e.tokens.size()), e.tokens.size(), e.has_mtp, e.has_dflash, reason};
+    }
+    void remember_dropped_locked(const DroppedPrefix& d) {
+        std::erase_if(dropped_, [&](const DroppedPrefix& x) { return same_drop(x, d); });
+        if (dropped_.size() >= kMaxDropped) dropped_.erase(dropped_.begin());
+        dropped_.push_back(d);
+    }
+    void forget_dropped_locked(const DroppedPrefix& d) {
+        std::erase_if(dropped_, [&](const DroppedPrefix& x) { return same_drop(x, d); });
+    }
     template <typename Fn>
     static void for_each_cow_block(const Q4PrefixEntry& e, Fn&& fn) {
         auto visit_buf = [&](const Q4CowBuf& cb) {
@@ -711,6 +750,20 @@ public:
         }
         out_miss_pos = std::max(0, best_common);
         out_reason = best_reason;
+
+        // A snapshot of this very prompt prefix that was refused or evicted explains the miss better than
+        // the stored entry that merely shares a header with it, as long as it reaches further.
+        const DroppedPrefix* dropped = nullptr;
+        for (const auto& d : dropped_) {
+            if (d.len >= prompt.size() || (int)d.len <= std::max(0, best_common)) continue;
+            if ((need_mtp && !d.has_mtp) || (need_dflash && !d.has_dflash)) continue;
+            if (dropped && d.len <= dropped->len) continue;
+            if (hash_tokens(prompt.data(), d.len) == d.hash) dropped = &d;
+        }
+        if (dropped) {
+            out_miss_pos = (int)dropped->len;
+            out_reason = dropped->reason;
+        }
     }
 
     bool put(std::shared_ptr<Q4PrefixEntry> entry) {
@@ -732,6 +785,7 @@ public:
                 capture_refused_max_bytes = entry->total_bytes;
                 capture_refused_max_tokens = (uint64_t)entry->tokens.size();
             }
+            remember_dropped_locked(drop_key(*entry, "capture_refused"));
             return false;
         }
         // Distinct image bytes can share all token IDs, including the image placeholders.
@@ -753,12 +807,14 @@ public:
             for (size_t i = 1; i < entries_.size(); ++i) {
                 if (entries_[i]->lru_tick < entries_[victim]->lru_tick) victim = i;
             }
+            remember_dropped_locked(drop_key(*entries_[victim], "evicted_by_budget"));
             account_remove_locked(*entries_[victim]);
             entries_.erase(entries_.begin() + (ptrdiff_t)victim);
         }
         if (cur_bytes_ + entry_new_bytes_locked(*entry) > max_bytes_) return false;
         entry->lru_tick = ++tick_;
         account_add_locked(*entry);
+        forget_dropped_locked(drop_key(*entry, ""));
         entries_.push_back(std::move(entry));
         return true;
     }
@@ -767,6 +823,7 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         entries_.clear();
         block_refs_.clear();
+        dropped_.clear();
         cur_bytes_ = 0;
     }
 };

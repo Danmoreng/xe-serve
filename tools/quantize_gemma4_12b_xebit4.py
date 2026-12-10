@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 xe-serve contributors
+
 """Quantize dense Gemma-4 BF16 -> xe-serve XeBit4 (hf_int4_g16, Hadamard-128, Group-16 RTN).
 
 Bit-exact with src/hadamard_signs.hpp and src/gemma4_model.cpp.

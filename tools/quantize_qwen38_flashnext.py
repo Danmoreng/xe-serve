@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 xe-serve contributors
+
 """Pinned Qwen3.8-Flash-Next multi-tier XeBit producer (XeBit3 / XeBit4.3 / XeBit4).
 
 Streams the pinned FP8 source shards from Hugging Face one at a time, re-quantizes the routed MoE

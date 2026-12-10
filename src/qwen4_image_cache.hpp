@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #pragma once
 
 #include "sha256.hpp"
@@ -16,18 +19,29 @@ class Qwen4ImageCache {
 public:
     using Embeddings = std::shared_ptr<const std::vector<uint16_t>>;
 
-    explicit Qwen4ImageCache(size_t capacity_bytes = 512ULL * 1024 * 1024)
+    static constexpr size_t default_capacity_bytes = 512ULL << 20;
+    struct Stats {
+        size_t bytes = 0, entries = 0, hits = 0, misses = 0, evictions = 0;
+    };
+
+    explicit Qwen4ImageCache(size_t capacity_bytes = default_capacity_bytes)
         : capacity_bytes_(capacity_bytes) {}
 
     Embeddings find(const Sha256Digest& digest) {
+        if (!capacity_bytes_) return {};
         std::lock_guard lock(mutex_);
         const auto it = locate(digest);
-        if (it == entries_.end()) return {};
+        if (it == entries_.end()) {
+            ++stats_.misses;
+            return {};
+        }
+        ++stats_.hits;
         entries_.splice(entries_.begin(), entries_, it);
         return entries_.front().second;
     }
 
     void remember(const Sha256Digest& digest, Embeddings embeds) {
+        if (!capacity_bytes_ || !embeds) return;
         const size_t bytes = embeds->capacity() * sizeof(uint16_t);
         if (bytes == 0 || bytes > capacity_bytes_) return;
         std::lock_guard lock(mutex_);
@@ -36,12 +50,20 @@ public:
             entries_.splice(entries_.begin(), entries_, it);
             return;
         }
-        while (used_bytes_ > capacity_bytes_ - bytes) {
-            used_bytes_ -= entries_.back().second->capacity() * sizeof(uint16_t);
-            entries_.pop_back();
-        }
         entries_.emplace_front(digest, std::move(embeds));
-        used_bytes_ += bytes;
+        while (stats_.bytes > capacity_bytes_ - bytes) {
+            stats_.bytes -= entries_.back().second->capacity() * sizeof(uint16_t);
+            entries_.pop_back();
+            ++stats_.evictions;
+        }
+        stats_.bytes += bytes;
+    }
+
+    Stats stats() const {
+        std::lock_guard lock(mutex_);
+        auto out = stats_;
+        out.entries = entries_.size();
+        return out;
     }
 
 private:
@@ -53,8 +75,8 @@ private:
     }
 
     const size_t capacity_bytes_;
-    size_t used_bytes_ = 0;
-    std::mutex mutex_;
+    Stats stats_;
+    mutable std::mutex mutex_;
     Entries entries_;
 };
 

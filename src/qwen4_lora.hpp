@@ -1,8 +1,12 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #pragma once
 // Runtime PEFT LoRA loader and CPU reference for the dense Qwen4 projections.
 // The loader is intentionally fail-closed: every tensor in adapter_model.safetensors must be a complete
 // LoRA A/B pair on one of the ten supported dense projections, with the layer type and both matrix
-// shapes checked against the model geometry. Routed MoE experts, embeddings and lm_head are rejected.
+// shapes checked against the model geometry. The optional lm_head pair is A [r, hidden] / B [vocab, r] and is applied
+// in logits space. Routed MoE experts and embeddings are rejected.
 
 #include "json_mini.hpp"
 #include "safetensors.hpp"
@@ -81,6 +85,7 @@ struct Qwen4LoraModelSpec {
     int gdn_num_v_heads = 32;
     int gdn_v_head_dim = 128;
     int shared_expert_intermediate_size = 512;
+    int vocab_size = 248320;     // lm_head rows
     std::vector<bool> is_linear; // true = GDN linear-attention layer, false = full-attention QSA layer
 
     int q_proj_dim() const { return 2 * num_heads * head_dim; }     // fused query + sigmoid gate
@@ -107,10 +112,13 @@ struct Qwen4LoraAdapter {
     double lora_alpha = 0.0;
     float scale = 0.0f;        // (lora_alpha / rank) * user scale
     std::vector<Qwen4LoraProjection> projections;
+    bool has_lm_head = false;
+    Qwen4LoraProjection lm_head; // layer = -1; a [rank, hidden], b [vocab, rank] (PEFT layout, row-major FP32)
 
     size_t param_count() const {
         size_t n = 0;
         for (const auto& p : projections) n += p.a.size() + p.b.size();
+        if (has_lm_head) n += lm_head.a.size() + lm_head.b.size();
         return n;
     }
 };
@@ -167,6 +175,54 @@ inline void qwen4_lora_reference_apply(uint16_t* dst_bf16,
     }
 }
 
+// Transpose PEFT B [V, R] into the device layout BT [R, V] used by q4_lora_lmhead_add_f32, so the lanes of a
+// work-group read consecutive vocab rows for one rank index.
+inline std::vector<float> qwen4_lora_transpose_b(const std::vector<float>& B, int V, int R) {
+    if (V <= 0 || R <= 0 || B.size() != (size_t)V * (size_t)R) throw std::invalid_argument("qwen4_lora_transpose_b: invalid shape");
+    std::vector<float> bt(B.size());
+    for (int n = 0; n < V; ++n) {
+        for (int r = 0; r < R; ++r) bt[(size_t)r * (size_t)V + (size_t)n] = B[(size_t)n * (size_t)R + (size_t)r];
+    }
+    return bt;
+}
+
+// Exact CPU oracle for the lm_head delta: logits[m, n] += scale * sum_r B[n, r] * (sum_k A[r, k] * h[m, k]).
+// FP32 FMA accumulation in ascending k / r order, FP32 logits (no BF16 store). B == 0 leaves every logit
+// bit-identical. `bt` (optional, [R, V]) is read instead of `B` when non-null; the result is bit-equal.
+inline void qwen4_lora_reference_logits(float* logits,
+                                        const uint16_t* h_bf16,
+                                        const float* A,
+                                        const float* B,
+                                        const float* bt,
+                                        int M, int H, int R, int V,
+                                        float scale) {
+    if (!logits || !h_bf16 || !A || (!B && !bt)) throw std::invalid_argument("qwen4_lora_reference_logits: null input");
+    if (M < 0 || H <= 0 || R <= 0 || V <= 0) throw std::invalid_argument("qwen4_lora_reference_logits: invalid shape");
+    std::vector<float> t((size_t)M * (size_t)R, 0.0f);
+    for (int m = 0; m < M; ++m) {
+        for (int r = 0; r < R; ++r) {
+            float acc = 0.0f;
+            for (int k = 0; k < H; ++k) {
+                acc = std::fma(qwen4_lora_bf16_to_f32(h_bf16[(size_t)m * (size_t)H + (size_t)k]),
+                               A[(size_t)r * (size_t)H + (size_t)k], acc);
+            }
+            t[(size_t)m * (size_t)R + (size_t)r] = acc;
+        }
+    }
+    for (int m = 0; m < M; ++m) {
+        for (int n = 0; n < V; ++n) {
+            float acc = 0.0f;
+            for (int r = 0; r < R; ++r) {
+                const float b = bt ? bt[(size_t)r * (size_t)V + (size_t)n] : B[(size_t)n * (size_t)R + (size_t)r];
+                acc = std::fma(b, t[(size_t)m * (size_t)R + (size_t)r], acc);
+            }
+            const size_t di = (size_t)m * (size_t)V + (size_t)n;
+            const float upd = scale * acc;
+            logits[di] = logits[di] + upd;
+        }
+    }
+}
+
 namespace detail {
 
 struct Qwen4LoraKey {
@@ -197,6 +253,21 @@ inline bool parse_module_at(const std::string& key, size_t& pos,
             out = mods[i];
             return true;
         }
+    }
+    return false;
+}
+
+// lm_head lives outside model.layers: PEFT writes `base_model.model.lm_head.lora_{A,B}.weight`; the bare
+// `lm_head.lora_{A,B}.weight` form mirrors the stripped layer prefix. Nothing else is accepted.
+inline bool parse_lm_head_key(const std::string& key, bool& b_matrix) {
+    static const char* kPrefixes[] = {"base_model.model.lm_head.", "lm_head."};
+    for (const char* pfx_c : kPrefixes) {
+        const std::string pfx(pfx_c);
+        if (key.rfind(pfx, 0) != 0) continue;
+        const std::string tail = key.substr(pfx.size());
+        if (tail == "lora_A.weight") { b_matrix = false; return true; }
+        if (tail == "lora_B.weight") { b_matrix = true; return true; }
+        return false;
     }
     return false;
 }
@@ -317,13 +388,13 @@ inline int64_t json_required_int(const JsonVal& obj, const std::string& key) {
 inline bool is_supported_target_name(const std::string& t) {
     return t == "q_proj" || t == "k_proj" || t == "v_proj" || t == "o_proj" ||
            t == "in_proj_qkv" || t == "in_proj_z" || t == "out_proj" ||
-           t == "gate_proj" || t == "up_proj" || t == "down_proj";
+           t == "gate_proj" || t == "up_proj" || t == "down_proj" || t == "lm_head";
 }
 
 inline bool is_all_dense_target_regex(const std::string& t) {
     // PEFT may express targets as one regex rather than a leaf-module array. Validate behaviorally:
-    // the regex must compile, match at least one supported dense projection path, and match none of
-    // the fail-closed expert/embedding/lm_head paths. Tensor keys themselves are still strictly
+    // the regex must compile, match at least one supported dense projection or lm_head path, and match
+    // none of the fail-closed expert/embedding paths. Tensor keys themselves are still strictly
     // parsed and shape-checked later, so a broad prefix such as `.*` cannot smuggle a module in.
     if (!is_supported_target_name(t)) {
         try {
@@ -339,13 +410,13 @@ inline bool is_all_dense_target_regex(const std::string& t) {
                 "model.language_model.layers.0.mlp.shared_expert.gate_proj",
                 "model.language_model.layers.0.mlp.shared_expert.up_proj",
                 "model.language_model.layers.0.mlp.shared_expert.down_proj",
+                "lm_head",
             };
             static const char* forbidden[] = {
                 "model.language_model.layers.0.mlp.experts.0.gate_proj",
                 "model.language_model.layers.0.mlp.gate_proj",
                 "model.language_model.embed_tokens",
-                "model.language_model.lm_head",
-                "lm_head", "embed_tokens", "mlp.experts",
+                "embed_tokens", "mlp.experts",
             };
             bool any = false;
             for (const char* x : supported) any = any || std::regex_search(x, re);
@@ -373,7 +444,7 @@ inline void add_target_string(const std::string& s, Qwen4LoraTargets& out) {
     }
     if (!is_supported_target_name(s)) {
         throw std::runtime_error("Fail-closed: unsupported LoRA target module '" + s +
-            "' (supported: q_proj, k_proj, v_proj, o_proj, in_proj_qkv, in_proj_z, out_proj, gate_proj, up_proj, down_proj)");
+            "' (supported: q_proj, k_proj, v_proj, o_proj, in_proj_qkv, in_proj_z, out_proj, gate_proj, up_proj, down_proj, lm_head)");
     }
     out.names.insert(s);
 }
@@ -422,6 +493,7 @@ inline Qwen4LoraAdapter load_qwen4_lora_adapter(const std::string& adapter_dir,
     if (!std::isfinite(user_scale)) {
         throw std::runtime_error("Fail-closed: --lora-scale must be finite");
     }
+    if (spec.vocab_size <= 0) throw std::runtime_error("Fail-closed: invalid Qwen4 LoRA vocab size");
     if (spec.hidden_size <= 0 || spec.num_layers <= 0 || spec.num_heads <= 0 || spec.num_kv_heads <= 0 || spec.head_dim <= 0 ||
         spec.gdn_num_k_heads <= 0 || spec.gdn_k_head_dim <= 0 || spec.gdn_num_v_heads <= 0 || spec.gdn_v_head_dim <= 0 ||
         spec.shared_expert_intermediate_size <= 0 || (int)spec.is_linear.size() != spec.num_layers) {
@@ -459,7 +531,18 @@ inline Qwen4LoraAdapter load_qwen4_lora_adapter(const std::string& adapter_dir,
 
     struct Parts { std::string a_key, b_key; };
     std::map<std::pair<int, int>, Parts> parts;
+    Parts lm_parts;
     for (const auto& kv : st.tensors()) {
+        bool lm_b = false;
+        if (detail::parse_lm_head_key(kv.first, lm_b)) {
+            if (!targets.all_dense_regex && !targets.names.empty() && !targets.names.count("lm_head")) {
+                throw std::runtime_error("Fail-closed: LoRA tensor '" + kv.first + "' is not listed in target_modules");
+            }
+            std::string& slot = lm_b ? lm_parts.b_key : lm_parts.a_key;
+            if (!slot.empty()) throw std::runtime_error("Fail-closed: duplicate LoRA tensor '" + kv.first + "'");
+            slot = kv.first;
+            continue;
+        }
         detail::Qwen4LoraKey parsed;
         if (!detail::parse_qwen4_lora_key(kv.first, parsed)) {
             throw std::runtime_error("Fail-closed: unrecognized LoRA tensor/target module '" + kv.first + "'");
@@ -473,8 +556,9 @@ inline Qwen4LoraAdapter load_qwen4_lora_adapter(const std::string& adapter_dir,
         if (!slot.empty()) throw std::runtime_error("Fail-closed: duplicate LoRA tensor '" + kv.first + "'");
         slot = kv.first;
     }
-    if (parts.empty()) {
-        throw std::runtime_error("Fail-closed: LoRA adapter has no supported dense-projection tensors");
+    const bool has_lm = !lm_parts.a_key.empty() || !lm_parts.b_key.empty();
+    if (parts.empty() && !has_lm) {
+        throw std::runtime_error("Fail-closed: LoRA adapter has no supported dense-projection or lm_head tensors");
     }
 
     Qwen4LoraAdapter out;
@@ -524,6 +608,38 @@ inline Qwen4LoraAdapter load_qwen4_lora_adapter(const std::string& adapter_dir,
         p.a = detail::tensor_to_f32(ta, keys.a_key);
         p.b = detail::tensor_to_f32(tb, keys.b_key);
         out.projections.push_back(std::move(p));
+    }
+
+    if (has_lm) {
+        if (lm_parts.a_key.empty() || lm_parts.b_key.empty()) {
+            throw std::runtime_error("Fail-closed: incomplete LoRA A/B pair for lm_head");
+        }
+        const TensorView& ta = st.get(lm_parts.a_key);
+        const TensorView& tb = st.get(lm_parts.b_key);
+        if (ta.shape.size() != 2 || ta.shape[0] != rank || ta.shape[1] != spec.hidden_size) {
+            throw std::runtime_error("Fail-closed: LoRA A shape mismatch for " + lm_parts.a_key + " (expected [" +
+                                     std::to_string(rank) + ", " + std::to_string(spec.hidden_size) + "])");
+        }
+        if (tb.shape.size() != 2 || tb.shape[0] != spec.vocab_size || tb.shape[1] != rank) {
+            throw std::runtime_error("Fail-closed: LoRA B shape mismatch for " + lm_parts.b_key + " (expected [" +
+                                     std::to_string(spec.vocab_size) + ", " + std::to_string(rank) + "])");
+        }
+        Qwen4LoraProjection p;
+        p.layer = -1;
+        p.rank = rank;
+        p.in_dim = spec.hidden_size;
+        p.out_dim = spec.vocab_size;
+        p.a = detail::tensor_to_f32(ta, lm_parts.a_key);
+        p.b = detail::tensor_to_f32(tb, lm_parts.b_key);
+        // One non-finite delta word would poison every logit of its row (and with it the argmax), so the
+        // lm_head pair is checked here; the dense projections keep their existing contract.
+        for (const auto* v : {&p.a, &p.b}) {
+            for (float f : *v) {
+                if (!std::isfinite(f)) throw std::runtime_error("Fail-closed: LoRA lm_head tensor contains a non-finite value");
+            }
+        }
+        out.lm_head = std::move(p);
+        out.has_lm_head = true;
     }
     return out;
 }

@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 xe-serve contributors
+
 """
 Gate G2 & G6 verification harness for Looped-Qwen4-35B-A3B in xe-serve.
 Runs:

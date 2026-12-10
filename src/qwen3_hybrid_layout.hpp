@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #pragma once
 // Geometry of the Qwen3 hybrid engine that needs no GPU: what one tensor-parallel rank owns, which columns of a fused
 // projection and which inputs of an output projection it loads, how a verify batch is dispatched, the KV cache size, how

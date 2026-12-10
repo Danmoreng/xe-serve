@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #pragma once
 #include "qwen4_adaptive_k.hpp"
 #include "qwen4_dflash2_tp.hpp"

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #include "addons.hpp"
 #include "agent_launcher.hpp"
 #include "drafter.hpp"
@@ -25,15 +28,18 @@
 #include "sampler.hpp"
 #include "checkpoint_inspect.hpp"
 #include "cli_config.hpp"
+#include "env_num.hpp"
 #include "cli_repl.hpp"
 #include "qwen4_prefill_checkpoint.hpp"
 #include "qwen4_interleave_policy.hpp"
+#include "qwen4_verify_rows.hpp"
 #include <cmath>
 #include <optional>
 #include "tokenizer.hpp"
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -66,6 +72,27 @@ static std::vector<int> parse_csv_ints(const std::string& s) {
             if (idx != item.size()) throw std::runtime_error("Invalid token id in CSV: " + item);
             out.push_back(v);
         }
+    }
+    return out;
+}
+
+// Comma-separated integers for topology flags (--devices, --pp-split). Every token must be a complete integer:
+// `0x`, `1y` and `1.9` are rejected instead of being read as 0, 1 and 1.
+static std::vector<int> parse_csv_ints_named(const std::string& csv, const char* what) {
+    std::vector<int> out;
+    size_t p = 0;
+    while (p < csv.size()) {
+        const size_t c = csv.find(',', p);
+        const std::string tok = (c == std::string::npos) ? csv.substr(p) : csv.substr(p, c - p);
+        size_t idx = 0;
+        int v = 0;
+        try { v = std::stoi(tok, &idx); } catch (...) { idx = 0; }
+        if (idx == 0 || idx != tok.size()) {
+            throw std::runtime_error(std::string(what) + " expects comma-separated integers (got '" + csv + "')");
+        }
+        out.push_back(v);
+        if (c == std::string::npos) break;
+        p = c + 1;
     }
     return out;
 }
@@ -223,7 +250,8 @@ static void emit_token_if_cb(const SessionIO& io, int tid, bool& hit_eos, bool i
 
 static void fill_stats(const SessionIO& io, int n_prompt, int n_gen,
                        double prefill_ms, double dec_ms, bool hit_eos,
-                       int drafted, int accepted, int cached_tokens = 0) {
+                       int drafted, int accepted, int cached_tokens = 0,
+                       int spec_rounds = 0) {
     if (!io.stats) return;
     io.stats->prompt_tokens = n_prompt;
     io.stats->cached_tokens = cached_tokens;
@@ -234,6 +262,7 @@ static void fill_stats(const SessionIO& io, int n_prompt, int n_gen,
     io.stats->finish_reason = hit_eos ? "stop" : "length";
     io.stats->spec_drafted = drafted;
     io.stats->spec_accepted = accepted;
+    io.stats->spec_rounds = spec_rounds;
 }
 
 // Top of every prefill loop: a client that left (or a server that is stopping) must not keep the
@@ -396,6 +425,7 @@ static int run_gemma4_session(xe2::Gemma4Engine& engine,
         pos += chunk;
     }
     auto t_pre1 = std::chrono::steady_clock::now();
+    xe2::host_profile_report("prefill");
     double prefill_ms = std::chrono::duration<double, std::milli>(t_pre1 - t_pre0).count();
 
     if (!dump_logits_path.empty()) {
@@ -422,6 +452,7 @@ static int run_gemma4_session(xe2::Gemma4Engine& engine,
     int cur_tok = first_tok;
     int decode_steps = 0;
     int total_drafted = 0;
+    int spec_rounds = 0;
     int total_accepted = 0;
     bool hit_eos = false;
     emit_token_if_cb(io, first_tok, hit_eos, is_eos(first_tok), stop_on_eos, sampler.logprobs(sp));
@@ -499,6 +530,7 @@ static int run_gemma4_session(xe2::Gemma4Engine& engine,
             }
             decode_steps += 1;
             total_drafted += k;
+            if (k > 0) spec_rounds += 1;
             total_accepted += n_acc;
             for (int i = 0; i < n_acc && (int)gen.size() < max_tokens; ++i) {
                 int t = tree.tokens[1 + i];
@@ -545,11 +577,12 @@ static int run_gemma4_session(xe2::Gemma4Engine& engine,
         }
     }
     auto t_dec1 = std::chrono::steady_clock::now();
+    xe2::host_profile_report("decode");
     double dec_ms = std::chrono::duration<double, std::milli>(t_dec1 - t_dec0).count();
     int gen_after_first = (int)gen.size() - 1;
     double tok_s = (gen_after_first > 0 && dec_ms > 0.0) ? (gen_after_first * 1000.0 / dec_ms) : 0.0;
 
-    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, total_drafted, total_accepted, cached_tokens);
+    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, total_drafted, total_accepted, cached_tokens, spec_rounds);
     if (io.stats && live) {
         io.stats->prefix_result = (cached_tokens > 0) ? PrefixCacheResult::Live : PrefixCacheResult::Miss;
         io.stats->cache_miss_pos = miss_pos;
@@ -655,6 +688,7 @@ static int run_gemma4_spec_session(xe2::Gemma4Engine& engine,
         }
         pos += chunk;
     }
+    xe2::host_profile_report("prefill");
     const double prefill_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pre0).count();
     if (!io.quiet) {
         std::printf("[sampling] temp=%.2f top_p=%.2f top_k=%d seed=%llu (%s)\n",
@@ -672,6 +706,7 @@ static int run_gemma4_spec_session(xe2::Gemma4Engine& engine,
 
     int cur_tok = first_tok;
     int steps = 0, total_drafted = 0, total_accepted = 0;
+    int spec_rounds = 0;
     double draft_ms = 0.0, verify_ms = 0.0, ingest_ms = 0.0;
     std::vector<int> drafts(8), v_toks(8), v_pos(8), next_toks(8);
     std::vector<std::vector<int>> q_ids;
@@ -770,6 +805,7 @@ static int run_gemma4_spec_session(xe2::Gemma4Engine& engine,
             }
             verify_ms += ms_since(tv);
             total_drafted += k;
+            if (k > 0) spec_rounds += 1;
             if constexpr (!dflash) {
                 if (stop_on_eos) {
                     const auto end = drafts.begin() + n_acc;
@@ -801,10 +837,11 @@ static int run_gemma4_spec_session(xe2::Gemma4Engine& engine,
         pos += 1 + n_acc;
         cur_tok = bonus;
     }
+    xe2::host_profile_report("decode");
     const double dec_ms = ms_since(t_dec0);
     const int gen_after_first = (int)gen.size() - 1;
     const double tok_s = (gen_after_first > 0 && dec_ms > 0.0) ? (gen_after_first * 1000.0 / dec_ms) : 0.0;
-    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, total_drafted, total_accepted, cached_tokens);
+    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, total_drafted, total_accepted, cached_tokens, spec_rounds);
     if (io.stats && live) {
         io.stats->prefix_result = (cached_tokens > 0) ? PrefixCacheResult::Live : PrefixCacheResult::Miss;
         io.stats->cache_miss_pos = miss_pos;
@@ -895,6 +932,7 @@ static int run_llama_session(xe2::LlamaDenseEngine& engine,
     int cur_tok = first_tok;
     int decode_steps = 0;
     int total_drafted = 0;
+    int spec_rounds = 0;
     int total_accepted = 0;
     bool hit_eos = false;
     emit_token_if_cb(io, first_tok, hit_eos, is_eos(first_tok), stop_on_eos, sampler.logprobs(sp));
@@ -963,6 +1001,7 @@ static int run_llama_session(xe2::LlamaDenseEngine& engine,
             }
             decode_steps += 1;
             total_drafted += k;
+            if (k > 0) spec_rounds += 1;
             total_accepted += n_acc;
             for (int i = 0; i < n_acc && (int)gen.size() < max_tokens; ++i) {
                 int t = tree.tokens[1 + i];
@@ -1004,7 +1043,7 @@ static int run_llama_session(xe2::LlamaDenseEngine& engine,
     int gen_after_first = (int)gen.size() - 1;
     double tok_s = (gen_after_first > 0 && dec_ms > 0.0) ? (gen_after_first * 1000.0 / dec_ms) : 0.0;
 
-    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, total_drafted, total_accepted);
+    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, total_drafted, total_accepted, 0, spec_rounds);
     if (!io.quiet) {
         std::printf("\n[decode] %d tokens (%d steps) in %.2f ms -> %.2f tok/s",
                     gen_after_first, decode_steps, dec_ms, tok_s);
@@ -1138,6 +1177,7 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
     int cur_tok = first_tok;
     int decode_steps = 0;
     int total_drafted = 0;
+    int spec_rounds = 0;
     int total_accepted = 0;
     int mtp_reached[8] = {0}, mtp_acc_d[8] = {0};
     double draft_ms = 0.0, verify_ms = 0.0, commit_ms = 0.0;
@@ -1302,6 +1342,7 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
 
                 decode_steps += 1;
                 total_drafted += k_want;
+                if (k_want > 0) spec_rounds += 1;
                 total_accepted += n_acc;
                 for (int d = 0; d < k_want && d < 8; ++d) {
                     if (d <= n_acc) mtp_reached[d] += 1;
@@ -1402,6 +1443,7 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
 
             decode_steps += 1;
             total_drafted += k;
+            if (k > 0) spec_rounds += 1;
             total_accepted += n_acc;
             for (int i = 0; i < n_acc && (int)gen.size() < max_tokens; ++i) {
                 int t = tree.tokens[1 + i];
@@ -1449,7 +1491,7 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
     int gen_after_first = (int)gen.size() - 1;
     double tok_s = (gen_after_first > 0 && dec_ms > 0.0) ? (gen_after_first * 1000.0 / dec_ms) : 0.0;
 
-    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, total_drafted, total_accepted, cached_tokens);
+    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, total_drafted, total_accepted, cached_tokens, spec_rounds);
     if (io.stats && live) {
         io.stats->prefix_result = (cached_tokens > 0) ? PrefixCacheResult::Live : PrefixCacheResult::Miss;
         io.stats->cache_miss_pos = miss_pos;
@@ -1600,6 +1642,7 @@ static int run_qwen3_dflash2_session(xe2::Qwen3HybridEngine& engine,
     int cur_tok = first_tok;
     int decode_steps = 0;
     int total_drafted = 0;
+    int spec_rounds = 0;
     int total_accepted = 0;
     int reached[8] = {0}, acc_d[8] = {0}, k_hist[8] = {0};
     double draft_ms = 0.0, verify_ms = 0.0, sample_ms = 0.0, commit_ms = 0.0;
@@ -1750,6 +1793,7 @@ static int run_qwen3_dflash2_session(xe2::Qwen3HybridEngine& engine,
 
         decode_steps += 1;
         total_drafted += k;
+        if (k > 0) spec_rounds += 1;
         total_accepted += n_acc;
         k_hist[k] += 1;
         for (int d = 0; d < k && d < 8; ++d) {
@@ -1796,7 +1840,7 @@ static int run_qwen3_dflash2_session(xe2::Qwen3HybridEngine& engine,
     int gen_after_first = (int)gen.size() - 1;
     double tok_s = (gen_after_first > 0 && dec_ms > 0.0) ? (gen_after_first * 1000.0 / dec_ms) : 0.0;
 
-    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, total_drafted, total_accepted, cached_tokens);
+    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, total_drafted, total_accepted, cached_tokens, spec_rounds);
     if (io.stats && live) {
         io.stats->prefix_result = (cached_tokens > 0) ? PrefixCacheResult::Live : PrefixCacheResult::Miss;
         io.stats->cache_miss_pos = miss_pos;
@@ -1911,6 +1955,7 @@ static int run_inkling2_session(xe2::Inkling2Engine& engine,
     int cur_tok = first_tok;
     int decode_steps = 0;
     int total_drafted = 0;
+    int spec_rounds = 0;
     int total_accepted = 0;
     bool hit_eos = false;
     emit_token_if_cb(io, first_tok, hit_eos, is_eos(first_tok), stop_on_eos, sampler.logprobs(sp));
@@ -1960,6 +2005,7 @@ static int run_inkling2_session(xe2::Inkling2Engine& engine,
             }
             decode_steps += 1;
             total_drafted += k;
+            if (k > 0) spec_rounds += 1;
             total_accepted += n_acc;
             for (int i = 0; i < n_acc && (int)gen.size() < max_tokens; ++i) {
                 int t = tree.tokens[1 + i];
@@ -1993,7 +2039,7 @@ static int run_inkling2_session(xe2::Inkling2Engine& engine,
     int gen_after_first = (int)gen.size() - 1;
     double tok_s = (gen_after_first > 0 && dec_ms > 0.0) ? (gen_after_first * 1000.0 / dec_ms) : 0.0;
 
-    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, total_drafted, total_accepted);
+    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, total_drafted, total_accepted, 0, spec_rounds);
     if (!io.quiet) {
         std::printf("\n[decode] %d tokens (%d steps) in %.2f ms -> %.2f tok/s",
                     gen_after_first, decode_steps, dec_ms, tok_s);
@@ -2080,6 +2126,7 @@ static int run_inkling2_dspark_session(xe2::Inkling2Engine& engine,
     int cur_tok = first_tok;
     int decode_steps = 0;
     int total_drafted = 0;
+    int spec_rounds = 0;
     int total_accepted = 0;
     double draft_ms = 0.0, verify_ms = 0.0, sample_ms = 0.0, ingest_ms = 0.0;
     bool hit_eos = false;
@@ -2170,6 +2217,7 @@ static int run_inkling2_dspark_session(xe2::Inkling2Engine& engine,
         }
         decode_steps += 1;
         total_drafted += k;
+        if (k > 0) spec_rounds += 1;
         total_accepted += n_acc;
 
         for (int i = 0; i < n_acc && (int)gen.size() < max_tokens; ++i) {
@@ -2196,7 +2244,7 @@ static int run_inkling2_dspark_session(xe2::Inkling2Engine& engine,
     int gen_after_first = (int)gen.size() - 1;
     double tok_s = (gen_after_first > 0 && dec_ms > 0.0) ? (gen_after_first * 1000.0 / dec_ms) : 0.0;
 
-    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, total_drafted, total_accepted);
+    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, total_drafted, total_accepted, 0, spec_rounds);
     if (!io.quiet) {
         std::printf("\n[decode] %d tokens (%d steps) in %.2f ms -> %.2f tok/s",
                     gen_after_first, decode_steps, dec_ms, tok_s);
@@ -2320,10 +2368,11 @@ static int run_verify_vision_ref(int device_idx, bool force_spirv,
                                  const std::string& vision_path,
                                  const std::string& model_dir,
                                  const std::string& png_path,
-                                 const std::string& ref_path) {
+                                 const std::string& ref_path,
+                                 xe2::VisionWeightResidency residency) {
     xe2::L0Runtime l0(device_idx);
     l0.force_spirv_ = force_spirv;
-    xe2::Qwen4VisionEncoder enc(l0, kernel_dir, vision_path, model_dir);
+    xe2::Qwen4VisionEncoder enc(l0, kernel_dir, vision_path, model_dir, residency);
 
     std::ifstream ifs(png_path, std::ios::binary);
     if (!ifs) throw std::runtime_error("Cannot open test image: " + png_path);
@@ -2402,6 +2451,17 @@ static int run_verify_vision_ref(int device_idx, bool force_spirv,
     return (mg_cos >= 0.9999) ? 0 : 1;
 }
 
+// Startup line for a loaded vision encoder. Under vram it is the historical report of the resident weight VRAM;
+// under ram the weights sit in host RAM and the auto-sizers reserved room for one encode's transient instead.
+static void print_vision_enabled(const xe2::Qwen4VisionEncoder& enc, double weights_vram_mib, uint64_t reserve_bytes) {
+    if (enc.residency() == xe2::VisionWeightResidency::HostRam) {
+        std::printf("[vision] enabled (residency=ram: %.1f MiB of weights in host RAM, %.1f MiB of weight VRAM, %.1f MiB reserved for one encode)\n",
+                    (double)enc.host_weight_bytes() / 1048576.0, weights_vram_mib, (double)reserve_bytes / 1048576.0);
+        return;
+    }
+    std::printf("[vision] enabled (%.1f MiB weights + ~0.15 GiB scratch = ~1.0 GiB VRAM)\n", weights_vram_mib);
+}
+
 // Continuous Batching Scheduler for Qwen4-35B-A3B (--max-concurrent C)
 // Single GPU thread owns EngineT (Qwen4Engine or Qwen4TPGroup); HTTP threads
 // enqueue requests and stream SSE tokens concurrently with zero cross-slot bleed!
@@ -2426,6 +2486,7 @@ public:
         int spec_drafted = 0;
         int spec_accepted = 0;
         int spec_batched_steps = 0;
+        int spec_rounds = 0;
         xe2::Qwen4DFlash2Drafter* dflash = nullptr;
         xe2::Qwen4AdaptiveK dflash_policy;
         bool prefilling = true;
@@ -2555,16 +2616,23 @@ public:
     uint64_t kv_pool_exhausted() const { return kv_pool_exhausted_.load(std::memory_order_relaxed); }
 
     GenerateStats submit(const GenerateRequest& req, TokenCallback cb) {
+        int kv_capacity = 0;
         if (engine_.kv_unified()) {
-            const int capacity = engine_.kv_pool_capacity_tokens();
-            if (capacity > 0 && req.prompt_ids.size() > (size_t)capacity) {
-                const std::string msg = kv_pool_prompt_rejection_message(req, capacity);
-                std::fprintf(stderr, "[KV-POOL] admission rejected: prompt=%zu tokens exceeds unified pool capacity=%d tokens\n",
-                             req.prompt_ids.size(), capacity);
+            kv_capacity = engine_.kv_pool_capacity_tokens();
+            if (kv_capacity > 0 && req.prompt_ids.size() >= (size_t)kv_capacity) {
+                const std::string msg = kv_pool_prompt_rejection_message(req, kv_capacity);
+                std::fprintf(stderr, "[KV-POOL] admission rejected: prompt=%zu tokens, largest request the pool holds=%d tokens\n",
+                             req.prompt_ids.size(), kv_capacity);
                 throw std::runtime_error(msg);
             }
         }
         auto job = std::make_shared<Job>(req, std::move(cb));
+        // Generation stops where the pool would run out for this request alone (finish_reason "length"),
+        // so an admitted request never fails on a page it was promised. The HTTP layer clamps the same way.
+        if (kv_capacity > 0) {
+            const int room = kv_capacity - (int)req.prompt_ids.size();
+            if (job->req.max_tokens > room) job->req.max_tokens = room;
+        }
         job->t_enqueued = std::chrono::steady_clock::now();
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -2631,45 +2699,38 @@ private:
     }
 
     static std::string kv_pool_prompt_rejection_message(const GenerateRequest& req, int capacity) {
-        return "Unified KV pool cannot admit this request: prompt alone needs " +
-               std::to_string(req.prompt_ids.size()) + " tokens but the pool capacity is " +
-               std::to_string(capacity) + " tokens; reduce the prompt/context, use --kv-quant int8 or int4, "
+        return "Unified KV pool cannot admit this request: the prompt is " + std::to_string(req.prompt_ids.size()) +
+               " tokens and the largest request the pool can hold is " + std::to_string(capacity) +
+               " tokens (prompt + generation); reduce the prompt/context, use --kv-quant int8 or int4, "
                "reduce --max-concurrent, or increase --kv-pool-mb";
     }
 
-    static bool unpack_kv_pool_exhausted(std::exception_ptr ep, int& slot, int& needed, int& free_tok, int& capacity) {
+    // Every job's lifetime claim on the pool (see src/kv_pool_admission.hpp).
+    std::vector<xe2::KvSlotTarget> kv_active_targets(const std::vector<std::shared_ptr<Job>>& active) const {
+        std::vector<xe2::KvSlotTarget> out;
+        out.reserve(active.size());
+        for (const auto& aj : active) out.push_back({aj->slot_id, kv_pool_job_headroom_tokens(*aj, engine_.max_seq_), false});
+        return out;
+    }
+
+    static std::optional<xe2::Q4KvPoolExhausted> kv_pool_exhausted_of(std::exception_ptr ep) {
         try {
             if (ep) std::rethrow_exception(ep);
         } catch (const xe2::Q4KvPoolExhausted& e) {
-            slot = e.slot_id;
-            needed = e.needed_tokens;
-            free_tok = e.free_tokens;
-            capacity = e.capacity_tokens;
-            return true;
+            return e;
         } catch (...) {
         }
-        return false;
+        return std::nullopt;
     }
 
     bool handle_kv_pool_exhaustion(std::vector<std::shared_ptr<Job>>& active, std::vector<int>& free_slots,
                                    std::exception_ptr ep) {
-        int offending_slot = -1, needed = 0, exception_free = 0, exception_capacity = 0;
-        if (!unpack_kv_pool_exhausted(ep, offending_slot, needed, exception_free, exception_capacity)) return false;
+        const auto ex = kv_pool_exhausted_of(ep);
+        if (!ex) return false;
         kv_pool_exhausted_.fetch_add(1, std::memory_order_relaxed);
-
-        const int capacity = engine_.kv_pool_capacity_tokens();
-        const int free_tokens = engine_.kv_pool_free_tokens();
-        const int mapped_tokens = std::max(0, capacity - free_tokens);
-        int active_mapped = 0;
-        int active_projected = 0;
-        for (const auto& aj : active) {
-            active_mapped += engine_.slot_mapped_kv_tokens(aj->slot_id);
-            active_projected += kv_pool_job_headroom_tokens(*aj, engine_.max_seq_);
-        }
+        const int offending_slot = ex->slot_id;
         if (active.empty()) {
-            std::fprintf(stderr,
-                "[KV-POOL] exhaustion slot=%d needed=%d free=%d mapped=%d capacity=%d active=0 (exception free=%d capacity=%d); no active victim\n",
-                offending_slot, needed, free_tokens, mapped_tokens, capacity, exception_free, exception_capacity);
+            std::fprintf(stderr, "[KV-POOL] exhaustion with no active request: %s\n", ex->what());
             return false;
         }
 
@@ -2680,8 +2741,9 @@ private:
         if (remove_idx == active.size()) return false;
         auto victim = active[remove_idx];
         std::fprintf(stderr,
-            "[KV-POOL] exhaustion slot=%d needed=%d free=%d mapped=%d capacity=%d active=%zu mapped_tokens=%d projected_tokens=%d; failing slot=%d progress=%d+%d streamed=%s\n",
-            offending_slot, needed, free_tokens, mapped_tokens, capacity, active.size(), active_mapped, active_projected,
+            "[KV-POOL] exhaustion slot=%d needed=%d tokens (+%llu chunks) free=%llu/%llu chunks active=%zu; failing slot=%d progress=%d+%d streamed=%s\n",
+            offending_slot, ex->needed_tokens, (unsigned long long)ex->needed_chunks, (unsigned long long)ex->free_chunks,
+            (unsigned long long)ex->max_chunks, active.size(),
             victim->slot_id, victim->prefill_pos, victim->completion_tokens, victim->streamed_token ? "yes" : "no");
         try {
             finish_job(victim, free_slots, ep);
@@ -2734,6 +2796,7 @@ private:
         st.spec_drafted = j->spec_drafted;
         st.spec_accepted = j->spec_accepted;
         st.spec_batched_steps = j->spec_batched_steps;
+        st.spec_rounds = j->spec_rounds;
         st.finish_reason = j->finish_reason;
         free_slots.push_back(j->slot_id);
         j->finish_with_stats(st);
@@ -2782,7 +2845,7 @@ private:
         std::array<int, max_rows> slot_ids{}, tokens{}, positions{}, next{};
         std::array<int, max_rows * 64> topk_ids{};
         std::array<float, max_rows * 64> topk_vals{};
-        const int cap = (engine_.max_decode_batch_ - slots) / drafting_slots;
+        const int cap = xe2::q4_spec_draft_cap(engine_.max_decode_batch_, slots, drafting_slots);
         int rows = 0;
         bool need_topk = false, need_full_vocab = false;
 
@@ -2924,6 +2987,7 @@ private:
             j.spec_drafted += draft.k;
             j.spec_accepted += accepted;
             j.spec_batched_steps += shared_verify;
+            if (draft.k > 0) j.spec_rounds += 1;
             for (int d = 0; d <= accepted; ++d) {
                 const int token = d < accepted ? tokens[draft.row + d + 1] : bonus;
                 j.record_generated_token();
@@ -2957,9 +3021,9 @@ private:
         return true;
     }
 
-    // Batched multi-slot native MTP (C = 1..max_decode_batch_/2, up to 32 rows, TP=1 & TP=2):
-    // drafts K per MTP-ready slot (e.g. C=4 K=3 -> 16 rows, C=8 K=3 -> 32 rows, C=16 K=1 -> 32 rows),
-    // verifies all slots in ONE forward_slots_batch(..., verify=true) call, and commits accepted spans!
+    // Batched multi-slot native MTP (C = 1..8, TP=1 & TP=2): drafts K per MTP-ready slot within the
+    // kQ4ExactVerifyRows = 16 exact verify rows (e.g. C=3 K=3 -> 12 rows, C=4 K=3 -> 16, C=8 K=3 -> K=1, 16),
+    // verifies all slots in ONE forward_slots_batch(..., verify=true) call, and commits accepted spans.
     bool run_mtp_round(std::vector<std::shared_ptr<Job>>& active, const std::vector<size_t>& indices,
                        std::vector<int>& free_slots) {
         if constexpr (std::is_same_v<EngineT, xe2::Qwen4PPGroup>) {
@@ -2968,7 +3032,7 @@ private:
         } else {
         if (mtp_k_ <= 0 || !engine_.cfg_.has_mtp) return false;
         const int slots = (int)indices.size();
-        const int max_mtp_slots = engine_.max_decode_batch_ / 2;
+        const int max_mtp_slots = std::min(engine_.max_decode_batch_, xe2::kQ4ExactVerifyRows) / 2;
         if (slots < 1 || slots > max_mtp_slots) return false;
         int mtp_slots = 0, primed_slots = 0;
         for (size_t idx : indices) {
@@ -2994,7 +3058,7 @@ private:
         std::array<float, max_rows * 64> topk_vals{};
         const int vocab = engine_.cfg_.vocab_size;
         std::vector<float> draft_full_logits;
-        const int cap = (primed_slots > 0) ? ((engine_.max_decode_batch_ - slots) / primed_slots) : 0;
+        const int cap = xe2::q4_spec_draft_cap(engine_.max_decode_batch_, slots, primed_slots);
         int rows = 0;
         bool need_topk = false, need_full_vocab = false;
 
@@ -3152,6 +3216,7 @@ private:
             j.spec_drafted += draft.k;
             j.spec_accepted += accepted;
             j.spec_batched_steps += shared_verify ? 1 : 0;
+            if (draft.k > 0) j.spec_rounds += 1;
             for (int d = 0; d <= accepted; ++d) {
                 const int token = d < accepted ? tokens[draft.row + d + 1] : bonus;
                 j.record_generated_token();
@@ -3244,32 +3309,30 @@ private:
                             }
                         }
                     }
-                    // Unified KV admission: a prompt larger than the whole pool can never prefill, and
-                    // otherwise reserve each request's prompt + max_tokens headroom before oversubscribing.
+                    // Unified KV admission, chunk-exact (src/kv_pool_admission.hpp): the job is admitted only
+                    // when its prompt + max_tokens fits next to what every running job may still grow to, so
+                    // no admitted job can meet an exhausted pool. Idle slots' pages count as free (they are
+                    // evicted on demand). A job that fits only after others finish waits here, in order.
+                    std::vector<xe2::KvSlotTarget> kv_active;
+                    int kv_need_tokens = 0;
                     if (engine_.kv_unified()) {
-                        const int capacity = engine_.kv_pool_capacity_tokens();
-                        const size_t prompt_tokens = pending_[pick_idx]->req.prompt_ids.size();
-                        if (capacity > 0 && prompt_tokens > (size_t)capacity) {
+                        kv_active = kv_active_targets(active);
+                        kv_need_tokens = kv_pool_job_headroom_tokens(*pending_[pick_idx], engine_.max_seq_);
+                        // A reset slot is the least any slot can cost this job.
+                        const xe2::KvAdmitVerdict v =
+                            engine_.kv_pool_admit(kv_active, {free_slots.back(), kv_need_tokens, /*fresh=*/true});
+                        if (v.kind == xe2::KvAdmit::Never) {
                             auto job = pending_[pick_idx];
                             pending_.erase(pending_.begin() + (ptrdiff_t)pick_idx);
-                            const std::string msg = kv_pool_prompt_rejection_message(job->req, capacity);
-                            std::fprintf(stderr, "[KV-POOL] admission rejected: prompt=%zu tokens exceeds unified pool capacity=%d tokens\n",
-                                         prompt_tokens, capacity);
+                            const std::string msg = xe2::kv_admit_message(v, kv_need_tokens, engine_.kv_pool_capacity_tokens(),
+                                                                          engine_.kv_pool_chunk_bytes()) +
+                                                    "; reduce the prompt or max_tokens, use --kv-quant int8 or int4, "
+                                                    "reduce --max-concurrent, or increase --kv-pool-mb";
+                            std::fprintf(stderr, "[KV-POOL] admission rejected: %s\n", msg.c_str());
                             job->finish_with_error(std::make_exception_ptr(std::runtime_error(msg)));
                             continue;
                         }
-                        if (!active.empty()) {
-                            int reclaimable = 0;
-                            for (int sid : free_slots) reclaimable += engine_.slot_mapped_kv_tokens(sid);
-                            int active_unmapped = 0;
-                            for (const auto& aj : active) {
-                                const int mapped = engine_.slot_mapped_kv_tokens(aj->slot_id);
-                                const int target = kv_pool_job_headroom_tokens(*aj, engine_.max_seq_);
-                                if (target > mapped) active_unmapped += (target - mapped);
-                            }
-                            const int need_tok = kv_pool_job_headroom_tokens(*pending_[pick_idx], engine_.max_seq_);
-                            if (engine_.kv_pool_free_tokens() + reclaimable - active_unmapped < need_tok) break;
-                        }
+                        if (v.kind == xe2::KvAdmit::Wait) break;
                     }
                     auto job = pending_[pick_idx];
                     pending_.erase(pending_.begin() + (ptrdiff_t)pick_idx);
@@ -3314,6 +3377,13 @@ private:
 
                     int chosen_fi = (int)free_slots.size() - 1;
                     bool use_live = (best_live_idx >= 0 && best_live_len >= snap_len && best_live_len > 0);
+                    // A live slot keeps the pages of its longest past request. When those do not fit next to
+                    // the running jobs, reset the slot instead (the reset slot was checked above).
+                    if (use_live && engine_.kv_unified() &&
+                        engine_.kv_pool_admit(kv_active, {free_slots[(size_t)best_live_idx], kv_need_tokens, /*fresh=*/false}).kind !=
+                            xe2::KvAdmit::Fits) {
+                        use_live = false;
+                    }
                     if (use_live) {
                         chosen_fi = best_live_idx;
                     } else if (active.empty() && !pc_on) {
@@ -3343,6 +3413,8 @@ private:
                             prefix_cache_->saved_tokens += (uint64_t)best_live_len;
                         } else if (snap && snap_len > 0) {
                             engine_.select_slot(job->slot_id);
+                            // Drop the slot's old pages: admission counted this job from a reset slot.
+                            if (engine_.kv_unified()) engine_.reclaim_slot_kv(job->slot_id);
                             engine_.restore_prefix_entry(*snap);
                             job->prefill_pos = snap_len;
                             job->cached_tokens = snap_len;
@@ -3378,11 +3450,9 @@ private:
                         engine_.set_vision_context(job->vision.context);
                     } catch (...) {
                         const std::exception_ptr ep = std::current_exception();
-                        int slot = -1, needed = 0, free_tok = 0, capacity = 0;
-                        if (unpack_kv_pool_exhausted(ep, slot, needed, free_tok, capacity)) {
+                        if (const auto ex = kv_pool_exhausted_of(ep)) {
                             kv_pool_exhausted_.fetch_add(1, std::memory_order_relaxed);
-                            std::fprintf(stderr, "[KV-POOL] exhaustion at admission slot=%d needed=%d free=%d capacity=%d\n",
-                                         slot, needed, free_tok, capacity);
+                            std::fprintf(stderr, "[KV-POOL] exhaustion at admission: %s\n", ex->what());
                         }
                         finish_job(job, free_slots, ep);
                         continue;
@@ -3602,7 +3672,8 @@ private:
                 int k_want = std::min(mtp_k_, std::min(remaining - 1, engine_.max_seq_ - j->cur_pos - 2));
                 if (!j->mtp_primed || k_want <= 0) {
                     int next_tok = 0;
-                    engine_.forward_batch(&j->cur_tok, &j->cur_pos, 1, &next_tok, true, nullptr, false);
+                    engine_.forward_batch(&j->cur_tok, &j->cur_pos, 1, &next_tok, true, nullptr, false,
+                                          /*compute_topk=*/do_sample && !j->full_vocab);
                     if (j->req.structured) {
                         ensure_full_rows(1);
                         engine_.read_all_logits(full_logits.data(), 1);
@@ -3672,7 +3743,8 @@ private:
                 std::vector<int> v_toks(M_ver), v_pos(M_ver), v_next(M_ver);
                 v_toks[0] = j->cur_tok; v_pos[0] = j->cur_pos;
                 for (int d = 0; d < k_want; ++d) { v_toks[1 + d] = draft_toks[d]; v_pos[1 + d] = j->cur_pos + 1 + d; }
-                engine_.forward_batch(v_toks.data(), v_pos.data(), M_ver, v_next.data(), true, nullptr, true);
+                engine_.forward_batch(v_toks.data(), v_pos.data(), M_ver, v_next.data(), true, nullptr, true,
+                                      /*compute_topk=*/do_sample && !j->full_vocab);
                 std::optional<xe2::HostScope> accept_phase(std::in_place, xe2::HostPhase::Accept);
                 int n_acc = 0, bonus = 0;
                 if (j->req.structured) {
@@ -3726,6 +3798,7 @@ private:
                 engine_.commit_verify(v_toks.data(), j->cur_pos, 1 + n_acc, /*defer=*/true);
                 j->spec_drafted += k_want;
                 j->spec_accepted += n_acc;
+                if (k_want > 0) j->spec_rounds += 1;
                 if (slot_live_[(size_t)j->slot_id].valid) {
                     auto& stoks = slot_live_[(size_t)j->slot_id].tokens;
                     for (int cc = 0; cc < 1 + n_acc; ++cc) stoks.push_back(v_toks[cc]);
@@ -3774,15 +3847,21 @@ private:
             }
 
             next_toks.assign(M, 0);
+            // The GPU top-64 is read only for rows that sample from it; greedy, logprobs, penalties and structured rows do not.
+            bool need_topk = false;
+            for (int m = 0; m < M; ++m) {
+                const auto& jm = active[dec_indices[m]];
+                need_topk |= jm->req.sampling.needs_cpu_selection() && !jm->full_vocab;
+            }
             if (M == 1) {
                 // Single active user fallback (serial recorded-graph M=1 step)
                 engine_.select_slot(slot_ids[0]);
-                engine_.forward_batch(&tok_ids[0], &cur_positions[0], 1, &next_toks[0], true, nullptr, false);
+                engine_.forward_batch(&tok_ids[0], &cur_positions[0], 1, &next_toks[0], true, nullptr, false, need_topk);
             } else {
                 // Multi-user continuous batching: ALL weights shared across M concurrent users!
-                engine_.forward_slots_batch(slot_ids.data(), tok_ids.data(), cur_positions.data(), M, next_toks.data(), true);
+                engine_.forward_slots_batch(slot_ids.data(), tok_ids.data(), cur_positions.data(), M, next_toks.data(), need_topk);
             }
-            engine_.read_topk_logits(M, 64, topk_vals.data(), topk_idxs.data());
+            if (need_topk) engine_.read_topk_logits(M, 64, topk_vals.data(), topk_idxs.data());
 
             std::vector<std::pair<size_t, std::exception_ptr>> to_remove;
             for (int m = 0; m < M; ++m) {
@@ -4002,7 +4081,7 @@ static int run_qwen4_session(EngineT& engine,
                              is_last ? &out_tok : nullptr,
                              /*compute_lm_head=*/is_last,
                              need_full_logits ? logits_host.data() : nullptr,
-                             /*is_verify=*/false);
+                             /*is_verify=*/false, /*compute_topk=*/use_gpu_topk);
         if (is_last) {
             if (!dump_logits_path.empty()) {
                 std::ofstream ofs(dump_logits_path, std::ios::binary);
@@ -4060,6 +4139,7 @@ static int run_qwen4_session(EngineT& engine,
     int cur_tok = first_tok;
     int decode_steps = 0;
     int total_drafted = 0;
+    int spec_rounds = 0;
     int total_accepted = 0;
     int mtp_reached[8] = {0}, mtp_acc_d[8] = {0};
     double draft_ms = 0.0, verify_ms = 0.0, commit_ms = 0.0;
@@ -4115,7 +4195,7 @@ static int run_qwen4_session(EngineT& engine,
                 int next_tok = 0;
                 engine.forward_batch(&cur_tok, &pos, 1, &next_tok, true,
                                      (do_sample && !use_gpu_topk) ? logits_host.data() : nullptr,
-                                     /*is_verify=*/false);
+                                     /*is_verify=*/false, /*compute_topk=*/use_gpu_topk);
                 if (io.thinking_budget && io.thinking_budget->must_force_close()) {
                     next_tok = io.thinking_budget->apply_step(next_tok);
                     if (io.structured) io.structured->accept(next_tok);
@@ -4190,7 +4270,7 @@ static int run_qwen4_session(EngineT& engine,
                 v_pos[1 + d] = pos + 1 + d;
             }
             engine.forward_batch(v_toks.data(), v_pos.data(), M_ver, next_toks.data(),
-                                 /*compute_lm_head=*/true, nullptr, /*is_verify=*/true);
+                                 /*compute_lm_head=*/true, nullptr, /*is_verify=*/true, /*compute_topk=*/use_gpu_topk);
 
             std::optional<xe2::HostScope> accept_phase(std::in_place, xe2::HostPhase::Accept);
             int n_acc = 0;
@@ -4263,6 +4343,7 @@ static int run_qwen4_session(EngineT& engine,
 
             decode_steps += 1;
             total_drafted += k_want;
+            if (k_want > 0) spec_rounds += 1;
             total_accepted += n_acc;
             for (int d = 0; d < k_want && d < 8; ++d) {
                 if (d <= n_acc) mtp_reached[d] += 1;
@@ -4293,7 +4374,7 @@ static int run_qwen4_session(EngineT& engine,
             int next_tok = 0;
             engine.forward_batch(&cur_tok, &pos, 1, &next_tok, true,
                                  (do_sample && !use_gpu_topk) ? logits_host.data() : nullptr,
-                                 /*is_verify=*/false);
+                                 /*is_verify=*/false, /*compute_topk=*/use_gpu_topk);
             if (io.thinking_budget && io.thinking_budget->must_force_close()) {
                 next_tok = io.thinking_budget->apply_step(next_tok);
                 if (io.structured) io.structured->accept(next_tok);
@@ -4332,7 +4413,7 @@ static int run_qwen4_session(EngineT& engine,
             live_state->has_mtp = false;
         }
     }
-    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, total_drafted, total_accepted, cached_tokens);
+    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, total_drafted, total_accepted, cached_tokens, spec_rounds);
     if (!io.quiet) {
         std::printf("\n[decode] %d tokens (%d steps) in %.2f ms -> %.2f tok/s",
                     gen_after_first, decode_steps, dec_ms, tok_s);
@@ -4603,6 +4684,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
     int cur_tok = first_tok;
     int decode_steps = 0;
     int total_drafted = 0;
+    int spec_rounds = 0;
     int total_accepted = 0;
     int reached[16] = {0}, acc_d[16] = {0};
     int suffix_first_steps = 0, suffix_first_toks = 0;
@@ -4914,6 +4996,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
 
         decode_steps += 1;
         total_drafted += k;
+        if (k > 0) spec_rounds += 1;
         total_accepted += n_acc;
         for (int d = 0; d < k && d < 16; ++d) {
             if (d <= n_acc) reached[d] += 1;
@@ -4939,7 +5022,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
     int gen_after_first = (int)gen.size() - 1;
     double tok_s = (gen_after_first > 0 && dec_ms > 0.0) ? (gen_after_first * 1000.0 / dec_ms) : 0.0;
 
-    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, total_drafted, total_accepted, cached_tokens);
+    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, total_drafted, total_accepted, cached_tokens, spec_rounds);
     if (!io.quiet) {
         std::printf("\n[decode] %d tokens (%d steps) in %.2f ms -> %.2f tok/s",
                     gen_after_first, decode_steps, dec_ms, tok_s);
@@ -5120,7 +5203,7 @@ static void print_usage() {
         "           [--api-key <key>] (or XE_API_KEY / XE_SERVE_API_KEY) [--idle-exit <duration>] [--cors-origin <origin>]\n"
         "           [--loop [DIR] [--loop-depth 2|3]] (experimental third-party Looped-Qwen4 add-on: layers 12-27 run 2-3x/tok;\n"
         "                                             T=3 ~half tok/s & +16.5 KiB VRAM/tok; install: xe-serve addon install loop)\n"
-        "           [--vision <file_or_dir> | --no-vision] [--image <path>] (Native Qwen4 Vision)\n"
+        "           [--vision <file_or_dir> | --no-vision] [--vision-residency vram|ram] [--image <path>] (Native Qwen4 Vision)\n"
         "           [--kernels <dir>] [--device 0] [--pp N|auto [--pp-split a[,b..]] [--devices csv|all]] [--max-seq 32768] [--kv-dtype bf16|bf16-shared|int8-shared]\n"
         "           [--kv-quant bf16|int8|int4|manifold_2b|manifold_3b|manifold_4b|manifold_5b] (full-attention KV cache, default bf16.\n"
         "                                       Qwen4 MoE: all modes, auto int8 with --moe-cache-slots at --max-seq >= 32768;\n"
@@ -5128,17 +5211,32 @@ static void print_usage() {
         "                                       Qwen3.5/3.8 hybrid: bf16|int8)\n"
         "           [--dflash2 <drafter_dir> [--dflash2-lmhead <c_int4.safetensors>] [--draft-k 1..15]] (also capped by the drafter's block_size - 1)\n"
         "           [--dflash [drafter_dir] [--dflash-k 1..15] [--dflash-vocab-map <ids.i32|auto>]] (alias --dflash-model; Qwen4 MoE up to 15, Qwen3.5/3.8 hybrid & dense Gemma-4 1..7)\n"
-        "           [--dspark 1..7] [--suffix-draft 1..15] [--prefill-chunk N (Qwen4 MoE up to 8192; Qwen3.5 hybrid up to 4096, default auto)] [--int8-lm-head] [--bf16-hc] [--bf16-head] [--mtp-k 0..7] [--mtp-model <dir>] [--mtp-weights <file_or_dir>] [--lora <adapter_dir>] [--lora-scale <float>] [--no-mtp] [--vram-cap <GiB>] [--vram-reserve-mb N] [--moe-cache-slots <N|auto|off>] [--moe-cache-policy global|per-layer|rrip] [--moe-host-gb <GiB|auto>] [--prefix-cache-mb N] [--no-prefix-cache] [--no-update-check]\n           [--reasoning-effort off|low|high|xhigh] [--thinking-token-budget <N>] [--no-think]\n"
+        "           [--dspark 1..7] [--suffix-draft 1..15] [--prefill-chunk N (Qwen4 MoE up to 8192; Qwen3.5 hybrid and Gemma-4 E4B up to 4096, default auto)] [--int8-lm-head] [--bf16-hc] [--bf16-head] [--mtp-k 0..7] [--mtp-model <dir>] [--mtp-weights <file_or_dir>] [--lora <adapter_dir>] [--lora-scale <float>] [--no-mtp] [--vram-cap <GiB>] [--vram-reserve-mb N] [--moe-cache-slots <N|auto|off>] [--moe-cache-policy global|per-layer|rrip] [--moe-host-gb <GiB|auto>] [--prefix-cache-mb N] [--no-prefix-cache] [--no-update-check]\n           [--reasoning-effort off|low|high|xhigh] [--thinking-token-budget <N>] [--no-think]\n"
         "           [--chat <text> [--system <text>] | --prompt <text> | --prompt-ids <csv> | --prompt-file <path>]\n"
         "           [--max-tokens 128] [--greedy | --temp T --top-p P --top-k K --seed S]\n"
         "           [--min-p P] [--presence-penalty P] [--frequency-penalty P] [--repetition-penalty P]\n"
         "           [--cors-origin <origin>] [--force-spirv] [--stop-on-eos] [--version]\n\n"
         "  --sse-keep-alive-interval N   Idle streaming heartbeat in seconds (default: 30, 0 disables)\n"
+        "  --response-history-mb N        Retained Responses history in MiB (default 512, 0 disables history)\n"
+        "  --response-history-max-responses N  Retained response IDs (default 128, 0 disables history)\n"
+        "  --response-history-max-expanded-mb N  Expanded input per stateful request in MiB (default 128)\n"
+        "  --response-history-in-flight-mb N     Shared workspace budget in MiB (default 1024)\n"
+        "  --response-history-ttl N       Response ID lifetime in seconds (default 3600, 0 disables expiry)\n"
+        "  --vision-image-cache-mb N      Vision embedding cache in MiB (default 512, 0 disables cache)\n"
+        "  --header-timeout D            Max time for a client to send a complete request line and headers (default: 15s)\n"
+        "  --keep-alive-timeout D        Max idle wait for the next request on a kept-alive connection (default: 15s)\n"
+        "  --request-timeout D           Max time to receive a whole request, body included (default: 300s; streams are not bound)\n"
         "  --kv-unified / --no-kv-unified  Qwen4 MoE: hardware-MMU 2 MiB paged unified KV pool shared across all\n"
         "                                serving slots (Issue #25). Default ON on one GPU (not with --loop); --tp/--pp: ON when --max-concurrent > 1.\n"
         "  --kv-pool-mb N                Cap unified paged KV pool size in MiB (0 = auto-size from free VRAM).\n"
         "  --vram-reserve-mb N           Driver/runtime VRAM headroom kept free during allocation and auto-sizing\n"
         "                                (128..16384 MiB, default 1024; env when the flag is omitted: XE_VRAM_RESERVE_MB).\n"
+        "  --vision-residency vram|ram   Qwen4 only: where the native Vision weights (851.8 MiB BF16) live. vram (default) keeps\n"
+        "                                them resident in VRAM (~1.0 GiB with scratch). ram keeps them in host RAM and stages one group\n"
+        "                                at a time through a 58.5 MiB VRAM arena while an image encodes, then releases it: no weight\n"
+        "                                VRAM between images. Each image pays the host-to-device copy and needs up to 620 MiB of free\n"
+        "                                VRAM while it encodes (default XE_VISION_MAX_PIXELS); the expert-cache auto-sizer reserves that\n"
+        "                                room instead of 1 GiB. Env when the flag is omitted: XE_VISION_RESIDENCY.\n"
         "  --decode-steps-per-prefill N  With --max-concurrent > 1: decode steps between two prefill chunks while\n"
         "                                slots are answering (1..64, default 1 = strict alternation)\n"
         "  --print-tokens               Print numeric token IDs in --prompt/--chat instead of decoded text\n"
@@ -5216,6 +5314,8 @@ static int run_main(int argc, char** original_argv) {
     std::string vision_path; // --vision [<file_or_dir>] (Qwen4 Vision ViT weights)
     bool want_vision = false;
     bool no_vision = false;  // --no-vision (explicitly disable vision to save ~1.0 GiB VRAM)
+    std::string vision_residency_arg; // --vision-residency <vram|ram>; XE_VISION_RESIDENCY when the flag is absent
+    bool vision_residency_flag = false;
     std::vector<std::string> cli_image_paths; // --image <path> for CLI multimodal chat
     std::string verify_vision_png;
     std::string verify_vision_ref;
@@ -5242,7 +5342,33 @@ static int run_main(int argc, char** original_argv) {
     int max_concurrent = 1;
     int decode_steps_per_prefill = 1;
     int max_body_mb = 64;
+    xe2::responses::HistoryLimits response_history;
+    size_t vision_image_cache_bytes = xe2::Qwen4ImageCache::default_capacity_bytes;
+    size_t history_ttl_seconds = static_cast<size_t>(response_history.ttl.count());
+    struct ResponseLimitOption {
+        std::string_view flag;
+        const char* environment;
+        size_t& value;
+        size_t unit;
+        long long maximum;
+        bool from_cli = false;
+    };
+    constexpr size_t mib = 1ULL << 20;
+    constexpr long long max_mib = 1048576;
+    ResponseLimitOption response_limits[] = {
+        {"--response-history-mb", "XE_SERVE_RESPONSE_HISTORY_MB", response_history.bytes, mib, max_mib},
+        {"--response-history-max-responses", "XE_SERVE_RESPONSE_HISTORY_MAX_RESPONSES", response_history.responses, 1, 16384},
+        {"--response-history-max-expanded-mb", "XE_SERVE_RESPONSE_HISTORY_MAX_EXPANDED_MB",
+         response_history.expanded_bytes, mib, max_mib},
+        {"--response-history-in-flight-mb", "XE_SERVE_RESPONSE_HISTORY_IN_FLIGHT_MB",
+         response_history.in_flight_bytes, mib, max_mib},
+        {"--response-history-ttl", "XE_SERVE_RESPONSE_HISTORY_TTL", history_ttl_seconds, 1, 31536000},
+        {"--vision-image-cache-mb", "XE_SERVE_VISION_IMAGE_CACHE_MB", vision_image_cache_bytes, mib, max_mib},
+    };
     auto sse_keep_alive_interval = HttpServerConfig{}.sse_keep_alive_interval;
+    double header_timeout_s = HttpServerConfig{}.header_timeout_seconds;
+    double keep_alive_timeout_s = HttpServerConfig{}.keep_alive_idle_seconds;
+    double request_timeout_s = HttpServerConfig{}.request_timeout_seconds;
     std::string devices_csv;
     int max_seq = 32768;
     int max_tokens = 128;
@@ -5296,6 +5422,30 @@ static int run_main(int argc, char** original_argv) {
         size_t idx = 0;
         float v = std::stof(s, &idx);
         if (idx != s.size()) throw std::runtime_error("Invalid float for " + flag + ": " + s);
+        if (!std::isfinite(v)) throw std::runtime_error(flag + " must be a finite number (got " + s + ")");
+        return v;
+    };
+    auto parse_f64 = [](const std::string& flag, const std::string& s) -> double {
+        size_t idx = 0;
+        double v = 0.0;
+        try {
+            v = std::stod(s, &idx);
+        } catch (const std::exception&) {
+            throw std::runtime_error("Invalid number for " + flag + ": " + s);
+        }
+        if (idx != s.size()) throw std::runtime_error("Invalid number for " + flag + ": " + s);
+        if (!std::isfinite(v)) throw std::runtime_error(flag + " must be a finite number (got " + s + ")");
+        return v;
+    };
+    auto parse_i64 = [](const std::string& flag, const std::string& s) -> long long {
+        size_t idx = 0;
+        long long v = 0;
+        try {
+            v = std::stoll(s, &idx);
+        } catch (const std::exception&) {
+            throw std::runtime_error("Invalid integer for " + flag + ": " + s);
+        }
+        if (idx != s.size()) throw std::runtime_error("Invalid integer for " + flag + ": " + s);
         return v;
     };
     auto next_val = [&](const std::string& flag, int& i) -> std::string {
@@ -5337,11 +5487,26 @@ static int run_main(int argc, char** original_argv) {
         else if (a == "--kv-unified") kv_unified_flag = 1;
         else if (a == "--no-kv-unified") kv_unified_flag = 0;
         else if (a == "--kv-pool-mb") {
-            kv_pool_mb = std::max<int64_t>(0, (int64_t)parse_int(a, next_val(a, i)));
+            const int mb = parse_int(a, next_val(a, i));
+            if (mb < 0) throw std::runtime_error("--kv-pool-mb must be >= 0 (0 = auto; got " + std::to_string(mb) + ")");
+            kv_pool_mb = mb;
             if (kv_pool_mb > 0 && kv_unified_flag < 0) kv_unified_flag = 1;
         }
         else if (a == "--decode-steps-per-prefill") decode_steps_per_prefill = parse_int(a, next_val(a, i));
-        else if (a == "--max-body-mb") max_body_mb = std::max(1, parse_int(a, next_val(a, i)));
+        else if (a == "--max-body-mb") {
+            const int mb = parse_int(a, next_val(a, i));
+            if (mb < 1) throw std::runtime_error("--max-body-mb must be >= 1 (got " + std::to_string(mb) + ")");
+            max_body_mb = mb;
+        }
+        else if (a == "--header-timeout" || a == "--keep-alive-timeout" || a == "--request-timeout") {
+            // A socket that connects and stays silent holds one of the few HTTP workers until this runs out,
+            // so "never" (0) is refused: the limit has to be finite.
+            double& target = a == "--header-timeout" ? header_timeout_s
+                           : a == "--keep-alive-timeout" ? keep_alive_timeout_s : request_timeout_s;
+            std::string derr;
+            if (!xe2::proto::parse_duration_seconds(next_val(a, i), target, derr)) throw std::runtime_error(a + ": " + derr);
+            if (target <= 0.0) throw std::runtime_error(a + " must be greater than 0 (a finite limit is required)");
+        }
         else if (a == "--sse-keep-alive-interval") {
             const int seconds = parse_int(a, next_val(a, i));
             if (seconds < 0) throw std::runtime_error("--sse-keep-alive-interval must be non-negative");
@@ -5367,6 +5532,7 @@ static int run_main(int argc, char** original_argv) {
             if (i + 1 < argc && argv[i + 1][0] != '-') vision_path = argv[++i];
         }
         else if (a == "--no-vision") no_vision = true;
+        else if (a == "--vision-residency") { vision_residency_flag = true; vision_residency_arg = next_val(a, i); }
         else if (a == "--image") cli_image_paths.push_back(next_val(a, i));
         else if (a == "--verify-vision") {
             verify_vision_png = next_val(a, i);
@@ -5414,9 +5580,15 @@ static int run_main(int argc, char** original_argv) {
         else if (a == "--int8-lm-head") { setenv("XE_INT8_LMH", "1", 1); unsetenv("XE_BF16_LMH"); }
         else if (a == "--no-mtp") setenv("XE_NO_MTP", "1", 1);
         else if (a == "--vram-cap") {
-            std::string cv = next_val(a, i);
-            if (std::stod(cv) <= 0.0) throw std::runtime_error("--vram-cap must be > 0 GiB");
-            setenv("XE_VRAM_CAP_GIB", cv.c_str(), 1);
+            // Strict: NaN used to pass `<= 0.0` and then vanish inside atof(), "8garbage" was accepted by
+            // std::stod without a full-consumption check, and "1e400" threw out_of_range instead of a message.
+            const double cap_gib = parse_f64(a, next_val(a, i));
+            if (cap_gib <= 0.0) throw std::runtime_error("--vram-cap must be > 0 GiB");
+            if (cap_gib > 1048576.0) throw std::runtime_error("--vram-cap must be <= 1048576 GiB");
+            // Hand XE_VRAM_CAP_GIB a normalised form so the L0Runtime re-parse cannot differ from this one.
+            char cap_txt[64];
+            std::snprintf(cap_txt, sizeof(cap_txt), "%.6g", cap_gib);
+            setenv("XE_VRAM_CAP_GIB", cap_txt, 1);
         }
         else if (a == "--vram-reserve-mb") vram_reserve_arg = next_val(a, i);
         else if (a == "--prefix-cache") { prefix_cache_enabled = true; if (prefix_cache_mb == 0) prefix_cache_mb = -1; }
@@ -5426,13 +5598,13 @@ static int run_main(int argc, char** original_argv) {
         else if (a == "--no-prefix-cache") { prefix_cache_enabled = false; prefix_cache_mb = 0; }
         else if (a == "--no-update-check") { check_updates = false; }
         else if (a == "--prefix-cache-mb") {
-            long long mb = std::stoll(next_val(a, i));
+            const long long mb = parse_i64(a, next_val(a, i));
             if (mb < 0 || mb > 262144) throw std::runtime_error("--prefix-cache-mb must be 0..262144");
             prefix_cache_mb = (int64_t)mb;
         }
         else if (a == "--no-think") { enable_thinking = false; default_reasoning_effort = ThinkEffort::Off; }
         else if (a == "--thinking-token-budget" && i + 1 < argc) {
-            thinking_token_budget = std::stoi(argv[++i]);
+            thinking_token_budget = parse_int(a, next_val(a, i));
             if (thinking_token_budget < -1) {
                 std::fprintf(stderr, "Error: --thinking-token-budget must be >= -1 (got %d)\n", thinking_token_budget);
                 return 1;
@@ -5463,6 +5635,17 @@ static int run_main(int argc, char** original_argv) {
         else if (a == "--no-graph") no_graph = true;
         else if (a == "--force-spirv") force_spirv = true;
         else if (a == "--stop-on-eos") stop_on_eos = true;
+        else if (auto limit = std::ranges::find(response_limits, a, &ResponseLimitOption::flag);
+                 limit != std::end(response_limits)) {
+            const auto arg = next_val(a, i);
+            long long value = 0;
+            const auto end = arg.data() + arg.size();
+            const auto [last, ec] = std::from_chars(arg.data(), end, value);
+            if (ec != std::errc{} || last != end || value < 0 || value > limit->maximum)
+                throw std::runtime_error(a + " requires an integer in [0, " + std::to_string(limit->maximum) + "]");
+            limit->value = static_cast<size_t>(value) * limit->unit;
+            limit->from_cli = true;
+        }
         else if (const auto* option = xe2::sampling_filter_for_flag(a)) {
             const float value = parse_f32(a, next_val(a, i));
             if (!option->accepts(value)) throw std::runtime_error(a + " must be in " + option->interval);
@@ -5471,10 +5654,22 @@ static int run_main(int argc, char** original_argv) {
         else throw std::runtime_error("Unknown CLI flag: " + a);
     }
 
+    for (auto& limit : response_limits) {
+        if (!limit.from_cli) {
+            limit.value = static_cast<size_t>(xe2::env_int(limit.environment, limit.value / limit.unit,
+                                                           0, limit.maximum, xe2::EmptyIs::Error)) * limit.unit;
+        }
+    }
+    response_history.ttl = std::chrono::seconds(history_ttl_seconds);
+
     if (repl_mode && serve_mode) throw std::invalid_argument("Cannot combine repl with serve");
     if (repl_mode) serve_mode = true;
 
     if (device_idx < 0) throw std::runtime_error("--device must be >= 0");
+    // Validate the topology CSVs before any model or GPU work so a typo in --devices / --pp-split fails
+    // immediately instead of after the checkpoint has been opened.
+    if (!devices_csv.empty() && devices_csv != "all") (void)parse_csv_ints_named(devices_csv, "--devices");
+    if (!pp_split_arg.empty()) (void)parse_csv_ints_named(pp_split_arg, "--pp-split");
     // API key (--api-key wins over XE_API_KEY). Fail closed: a key that is set but empty or malformed
     // must never start an unauthenticated server (e.g. XE_API_KEY=${UNSET_VAR} in a compose file).
     if (api_key_flag && !serve_mode) {
@@ -5584,8 +5779,11 @@ static int run_main(int argc, char** original_argv) {
         kernel_dir = resolve_kernel_dir(kernel_dir, explicit_kernels);
         std::string vpath = xe2::vision::discover_vision_weights_path(model_dir, vision_path);
         if (vpath.empty()) throw std::runtime_error("--verify-vision requires --vision <path> or vision weights inside --model");
+        // --verify-vision is the Qwen4 vision tower by definition, so the checkpoint checks of the resolver are met.
+        const xe2::VisionResidencyInput residency_in{vision_residency_flag, vision_residency_arg,
+                                                     std::getenv("XE_VISION_RESIDENCY"), no_vision, true, true, "qwen4"};
         return run_verify_vision_ref(device_idx, force_spirv, kernel_dir, vpath, model_dir,
-                                     verify_vision_png, verify_vision_ref);
+                                     verify_vision_png, verify_vision_ref, xe2::resolve_vision_residency(residency_in));
     }
     if (!dflash_vocab_map.empty() && !want_dflash && dflash2_dir.empty()) {
         throw std::runtime_error("--dflash-vocab-map needs --dflash [drafter_dir] or --dflash2 <drafter_dir>");
@@ -5607,6 +5805,19 @@ static int run_main(int argc, char** original_argv) {
     const bool qwen4_moe_type = (model_type == "qwen4_moe" || model_type == "qwen4_moe_text" ||
                                  model_type == "qwen4_exp" || model_type == "qwen4_exp_text" || qwen4_dense_type);
     const bool qwen4_full_type = (model_type == "qwen4_moe" || model_type == "qwen4"); // --tp, --max-concurrent, --dflash
+    // Vision residency. The flag is a request and fails closed when the checkpoint cannot honour it; the environment
+    // alone is a default. Resolved once: the auto-sizers and both serving paths read it.
+    const std::string vision_weights_path = (qwen4_moe_type && !no_vision)
+        ? xe2::vision::discover_vision_weights_path(model_dir, vision_path) : std::string();
+    const xe2::VisionWeightResidency vision_residency = xe2::resolve_vision_residency({
+        vision_residency_flag, vision_residency_arg, std::getenv("XE_VISION_RESIDENCY"), no_vision,
+        !vision_weights_path.empty(), qwen4_moe_type, model_type});
+    uint64_t vision_reserve_bytes = 0; // VRAM the auto-sizers leave for the vision encoder
+    if (!vision_weights_path.empty()) {
+        xe2::Qwen4VisionConfig vision_cfg;
+        xe2::vision::load_vision_config_from_dir(model_dir, vision_cfg);
+        vision_reserve_bytes = xe2::vision::vision_vram_reserve_bytes(vision_cfg, vision_residency);
+    }
     if (qwen4_moe_type && moe_cache.enabled && moe_cache.slots > 0) {
         const int n_min = moe_cache.global ? 5 : 64;
         if (moe_cache.slots < n_min || moe_cache.slots > 512) {
@@ -5636,8 +5847,10 @@ static int run_main(int argc, char** original_argv) {
         throw std::runtime_error("--max-concurrent > 8 cannot combine with --moe-cache-slots (max 8 concurrent slots with MoE cache)");
     }
     const bool qwen3_hybrid_type = (model_type == "qwen3_5" || model_type == "qwen3_5_text");
-    if (!qwen4_moe_type && !qwen3_hybrid_type && prefill_chunk > 128) {
-        throw std::runtime_error("--prefill-chunk > 128 is only supported on qwen4_moe and qwen3_5");
+    const bool gemma4_chunk_type = (model_type == "gemma4" || model_type == "gemma4_text");
+    if (!qwen4_moe_type && !qwen3_hybrid_type && !gemma4_chunk_type && prefill_chunk > 128) {
+        // Gemma-4 validates the chunk in the engine (E4B up to 4096, the other Gemma-4 models 128).
+        throw std::runtime_error("--prefill-chunk > 128 is only supported on qwen4_moe, qwen3_5 and Gemma-4 E4B");
     }
     xe2::Q4KvQuant kv_quant = xe2::Q4KvQuant::Bf16;
     if (kv_quant_str == "int8") kv_quant = xe2::Q4KvQuant::Int8;
@@ -5827,6 +6040,11 @@ static int run_main(int argc, char** original_argv) {
             std::fprintf(stderr, "Error: --suffix-draft on Qwen4 MoE must be in 0..15 (got %d)\n", suffix_k);
             return 1;
         }
+        // The multi-slot scheduler drafts with DFlash-2 only; it has no suffix drafter.
+        if (max_concurrent > 1) {
+            std::fprintf(stderr, "Error: --suffix-draft on Qwen4 MoE needs --max-concurrent 1 (the multi-slot scheduler has no suffix drafter)\n");
+            return 1;
+        }
     }
     const int suffix_cap = (qwen3_hybrid_type || qwen4_moe_type) ? xe2::kQ3MaxVerifyRows - 1 : 7;
     if (model_type != "inkling2_loop" && suffix_k > suffix_cap) {
@@ -5988,7 +6206,9 @@ static int run_main(int argc, char** original_argv) {
     }
     auto eos_ids = eos_info.ids;
 
-    const auto serve_or_repl = [&](const HttpServerConfig& cfg, const Tokenizer& tokenizer, GenerateFn generate) {
+    const auto serve_or_repl = [&](HttpServerConfig cfg, const Tokenizer& tokenizer, GenerateFn generate) {
+        cfg.response_history = response_history;
+        cfg.vision_image_cache_bytes = vision_image_cache_bytes;
         if (repl_mode)
             return xe2::run_cli_repl(cfg, tokenizer, generate, system_text, max_tokens, std::cin, std::cout);
         return run_openai_http_server(cfg, tokenizer, std::move(generate));
@@ -6049,14 +6269,15 @@ static int run_main(int argc, char** original_argv) {
             }
             if (!resolved_vis.empty()) {
                 uint64_t vram_before = tp_engine.l0s_[0]->alloc_device_bytes_;
-                vision_enc = std::make_unique<xe2::Qwen4VisionEncoder>(*tp_engine.l0s_[0], kernel_dir, resolved_vis, model_dir);
+                vision_enc = std::make_unique<xe2::Qwen4VisionEncoder>(*tp_engine.l0s_[0], kernel_dir, resolved_vis, model_dir,
+                                                                    vision_residency, vision_image_cache_bytes);
                 if (vision_enc->cfg_.out_hidden_size != tp_engine.cfg_.hidden_size) {
                     throw std::runtime_error("Fail-closed: vision out_hidden_size (" + std::to_string(vision_enc->cfg_.out_hidden_size) +
                                              ") does not match decoder hidden_size (" + std::to_string(tp_engine.cfg_.hidden_size) + ")");
                 }
                 double wt_mib = (double)(tp_engine.l0s_[0]->alloc_device_bytes_ - vram_before) / (1024.0 * 1024.0);
                 vision_vram_mib = (int)std::lround(wt_mib);
-                std::printf("[vision] enabled (%.1f MiB weights + ~0.15 GiB scratch = ~1.0 GiB VRAM)\n", wt_mib);
+                print_vision_enabled(*vision_enc, wt_mib, vision_reserve_bytes);
             }
         }
         if (eval_seq_in.empty()) {
@@ -6087,6 +6308,9 @@ static int run_main(int argc, char** original_argv) {
             hcfg.max_concurrent = max_concurrent;
             hcfg.max_body_bytes = (size_t)max_body_mb * 1024ULL * 1024ULL;
             hcfg.sse_keep_alive_interval = sse_keep_alive_interval;
+            hcfg.header_timeout_seconds = header_timeout_s;
+            hcfg.keep_alive_idle_seconds = keep_alive_timeout_s;
+            hcfg.request_timeout_seconds = request_timeout_s;
             hcfg.default_sampling = sp;
             hcfg.default_thinking = enable_thinking;
             hcfg.default_reasoning_effort = default_reasoning_effort;
@@ -6106,8 +6330,15 @@ static int run_main(int argc, char** original_argv) {
                 hcfg.loop_zero_gates = tp_engine.ranks_[0]->loop_zero_gates();
             }
             hcfg.drafter = dflash ? "dflash" : (mtp_k > 0 ? "mtp" : "none");
+            // A prompt the unified KV pool cannot hold is refused as HTTP 400 before any header is sent.
+            hcfg.kv_pool_capacity_tokens = [&tp_engine] { return tp_engine.kv_unified() ? tp_engine.kv_pool_capacity_tokens() : 0; };
+            hcfg.kv_pool_explain = [&tp_engine](int tokens) {
+                return xe2::kv_admit_message(tp_engine.kv_pool_alone(tokens), tokens, tp_engine.kv_pool_capacity_tokens(),
+                                             tp_engine.kv_pool_chunk_bytes());
+            };
             if (vision_enc) {
                 xe2::Qwen4VisionEncoder* vp = vision_enc.get();
+                hcfg.vision_image_cache_stats = [vp] { return vp->image_cache_stats(); };
                 hcfg.vision_probe = [vp](const uint8_t* b, size_t n, int& gh, int& gw, int& nt, std::string& e) {
                     return vp->probe_image_tokens(b, n, gh, gw, nt, e);
                 };
@@ -6160,18 +6391,7 @@ static int run_main(int argc, char** original_argv) {
         return rc;
     };
 
-    auto split_csv = [](const std::string& csv, const char* what) {
-        std::vector<int> out;
-        size_t p = 0;
-        while (p < csv.size()) {
-            size_t c = csv.find(',', p);
-            const std::string tok_s = (c == std::string::npos) ? csv.substr(p) : csv.substr(p, c - p);
-            try { out.push_back(std::stoi(tok_s)); } catch (...) { throw std::runtime_error(std::string(what) + " expects comma-separated integers (got '" + csv + "')"); }
-            if (c == std::string::npos) break;
-            p = c + 1;
-        }
-        return out;
-    };
+    auto split_csv = [](const std::string& csv, const char* what) { return parse_csv_ints_named(csv, what); };
     auto join_csv = [](const std::vector<int>& v) {
         std::string out;
         for (size_t i = 0; i < v.size(); ++i) out += (i ? "," : "") + std::to_string(v[i]);
@@ -6181,8 +6401,8 @@ static int run_main(int argc, char** original_argv) {
     if (devices_csv == "all" || pp_auto) {
         std::vector<xe2::L0Runtime::GpuDeviceInfo> visible = xe2::L0Runtime::probe_devices();
         if (visible.empty()) throw std::runtime_error("--devices all / --pp auto found no Level Zero GPU (check /dev/dri/renderD* permissions)");
-        if (const char* cap_env = std::getenv("XE_VRAM_CAP_GIB")) {   // same simulated cap L0Runtime applies per device
-            const double cap_gib = std::atof(cap_env);
+        {   // same simulated cap L0Runtime applies per device, parsed the same strict way
+            const double cap_gib = xe2::env_double("XE_VRAM_CAP_GIB", 0.0, 0.0, 1048576.0, xe2::EmptyIs::Error);
             if (cap_gib > 0.0)
                 for (auto& d : visible) d.vram_bytes = std::min<uint64_t>(d.vram_bytes ? d.vram_bytes : UINT64_MAX, (uint64_t)(cap_gib * 1073741824.0));
         }
@@ -6237,6 +6457,9 @@ static int run_main(int argc, char** original_argv) {
         hc.vram_gib = (double)alloc_bytes / (1024.0 * 1024.0 * 1024.0);
         hc.max_seq = max_seq;
         hc.sse_keep_alive_interval = sse_keep_alive_interval;
+        hc.header_timeout_seconds = header_timeout_s;
+        hc.keep_alive_idle_seconds = keep_alive_timeout_s;
+        hc.request_timeout_seconds = request_timeout_s;
         hc.default_sampling = sp;
         hc.default_thinking = (model_type != "gemma4") ? enable_thinking : false;
         hc.default_reasoning_effort = hc.default_thinking ? default_reasoning_effort : ThinkEffort::Off;
@@ -6325,14 +6548,7 @@ static int run_main(int argc, char** original_argv) {
         }
         std::vector<int> dev_list;
         if (!devices_csv.empty()) {
-            size_t p = 0;
-            while (p < devices_csv.size()) {
-                size_t c = devices_csv.find(',', p);
-                std::string tok_s = (c == std::string::npos) ? devices_csv.substr(p) : devices_csv.substr(p, c - p);
-                dev_list.push_back(std::stoi(tok_s));
-                if (c == std::string::npos) break;
-                p = c + 1;
-            }
+            dev_list = parse_csv_ints_named(devices_csv, "--devices");
         } else {
             for (int r = 0; r < tp_size; ++r) dev_list.push_back(r);
         }
@@ -6354,7 +6570,7 @@ static int run_main(int argc, char** original_argv) {
         const size_t kv_pool_bytes = (kv_pool_mb > 0) ? ((size_t)kv_pool_mb << 20) : 0;
         int req_decode_batch = std::max(8, max_concurrent);
         if (mtp_k > 0 && max_concurrent > 1) {
-            req_decode_batch = std::max(req_decode_batch, std::min(32, max_concurrent * (mtp_k + 1)));
+            req_decode_batch = std::max(req_decode_batch, std::min(xe2::kQ4ExactVerifyRows, max_concurrent * (mtp_k + 1)));
         }
         if (q4_ext_k > 7) {
             req_decode_batch = std::max(req_decode_batch, std::min(16, q4_ext_k + 1));
@@ -6456,14 +6672,14 @@ static int run_main(int argc, char** original_argv) {
         int chunk = (prefill_chunk > 0) ? prefill_chunk : ((max_seq >= 2048) ? 2048 : 1024);
         if (moe_cache.enabled && prefill_chunk == 0) {
             // Prefill scratch grows with the chunk; the cache wants the VRAM for expert slots instead.
-            const char* cap_env = std::getenv("XE_VRAM_CAP_GIB");
-            chunk = (cap_env != nullptr && std::atof(cap_env) <= 10.0) ? 512 : 1024;
+            // Unset or 0 means no cap (as in L0Runtime), so only a real cap of at most 10 GiB shrinks the chunk.
+            const double cap_gib = xe2::env_double("XE_VRAM_CAP_GIB", 0.0, 0.0, 1048576.0, xe2::EmptyIs::Error);
+            chunk = (cap_gib > 0.0 && cap_gib <= 10.0) ? 512 : 1024;
         }
         if (moe_cache.enabled) {
-            // VRAM the slots must leave free for allocations made after the engine: Vision (~1.0 GiB) and the DFlash drafter.
-            if (!no_vision && !xe2::vision::discover_vision_weights_path(model_dir, vision_path).empty()) {
-                moe_cache.reserve_bytes += 1ULL << 30;
-            }
+            // VRAM the slots must leave free for allocations made after the engine: Vision and the DFlash drafter.
+            // vram keeps the historical 1 GiB for the resident weights; ram needs only one encode's transient.
+            if (!vision_weights_path.empty()) moe_cache.reserve_bytes += vision_reserve_bytes;
             if (!dflash_dir.empty()) {
                 std::error_code ec;
                 uint64_t drafter_bytes = 0;
@@ -6500,10 +6716,10 @@ static int run_main(int argc, char** original_argv) {
         }
         if (!moe_cache.enabled && l0.total_vram_bytes_ >= (20ULL << 30)) {
             if (mtp_k > 0 && max_concurrent > 1) {
-                req_decode_batch = std::max(req_decode_batch, std::min(32, max_concurrent * (mtp_k + 1)));
+                req_decode_batch = std::max(req_decode_batch, std::min(xe2::kQ4ExactVerifyRows, max_concurrent * (mtp_k + 1)));
             }
             if (!dflash_dir.empty() && max_concurrent > 1 && max_concurrent <= 4) {
-                req_decode_batch = std::max(req_decode_batch, std::min(32, max_concurrent * (std::min(dflash_k, 7) + 1)));
+                req_decode_batch = std::max(req_decode_batch, std::min(xe2::kQ4ExactVerifyRows, max_concurrent * (std::min(dflash_k, 7) + 1)));
             }
         }
         if (prefill_chunk == 0 && !moe_cache.enabled && max_seq >= 4096 && l0.total_vram_bytes_ >= (20ULL << 30)) {
@@ -6519,9 +6735,7 @@ static int run_main(int argc, char** original_argv) {
                            : std::min(kv_all_slots, std::max<uint64_t>(kv_slot_bytes, 4ULL << 30));
                 if (max_concurrent > 1) est_bytes += (uint64_t)(max_concurrent - 1) * (76ULL << 20);
                 if (req_decode_batch > 8) est_bytes += 96ULL << 20;
-                if (!no_vision && !xe2::vision::discover_vision_weights_path(model_dir, vision_path).empty()) {
-                    est_bytes += 1ULL << 30;
-                }
+                est_bytes += vision_reserve_bytes;
                 if (!dflash_dir.empty()) est_bytes += 1536ULL << 20;
                 if (l0.total_vram_bytes_ > est_bytes + xe2::vram_reserve_bytes() + (2560ULL << 20)) {
                     chunk = 4096;
@@ -6546,14 +6760,15 @@ static int run_main(int argc, char** original_argv) {
             std::string resolved_vis = xe2::vision::discover_vision_weights_path(model_dir, vision_path);
             if (!resolved_vis.empty()) {
                 uint64_t vram_before = l0.alloc_device_bytes_;
-                vision_enc = std::make_unique<xe2::Qwen4VisionEncoder>(l0, kernel_dir, resolved_vis, model_dir);
+                vision_enc = std::make_unique<xe2::Qwen4VisionEncoder>(l0, kernel_dir, resolved_vis, model_dir,
+                                                                    vision_residency, vision_image_cache_bytes);
                 if (vision_enc->cfg_.out_hidden_size != engine.cfg_.hidden_size) {
                     throw std::runtime_error("Fail-closed: vision out_hidden_size (" + std::to_string(vision_enc->cfg_.out_hidden_size) +
                                              ") does not match decoder hidden_size (" + std::to_string(engine.cfg_.hidden_size) + ")");
                 }
                 double wt_mib = (double)(l0.alloc_device_bytes_ - vram_before) / (1024.0 * 1024.0);
                 vision_vram_mib = (int)std::lround(wt_mib);
-                std::printf("[vision] enabled (%.1f MiB weights + ~0.15 GiB scratch = ~1.0 GiB VRAM)\n", wt_mib);
+                print_vision_enabled(*vision_enc, wt_mib, vision_reserve_bytes);
             }
         }
         if (eval_seq_in.empty()) {
@@ -6577,8 +6792,15 @@ static int run_main(int argc, char** original_argv) {
                 hcfg.loop_zero_gates = engine.loop_zero_gates();
             }
             hcfg.drafter = dflash ? "dflash" : (mtp_k > 0 ? "mtp" : "none");
+            // A prompt the unified KV pool cannot hold is refused as HTTP 400 before any header is sent.
+            hcfg.kv_pool_capacity_tokens = [&engine] { return engine.kv_unified() ? engine.kv_pool_capacity_tokens() : 0; };
+            hcfg.kv_pool_explain = [&engine](int tokens) {
+                return xe2::kv_admit_message(engine.kv_pool_alone(tokens), tokens, engine.kv_pool_capacity_tokens(),
+                                             engine.kv_pool_chunk_bytes());
+            };
             if (vision_enc) {
                 xe2::Qwen4VisionEncoder* vp = vision_enc.get();
+                hcfg.vision_image_cache_stats = [vp] { return vp->image_cache_stats(); };
                 hcfg.vision_probe = [vp](const uint8_t* b, size_t n, int& gh, int& gw, int& nt, std::string& e) {
                     return vp->probe_image_tokens(b, n, gh, gw, nt, e);
                 };
@@ -6691,8 +6913,9 @@ static int run_main(int argc, char** original_argv) {
     else if (kv_dtype_str == "bf16-shared") kv_dtype = xe2::KvDtype::BF16_SHARED;
     else if (kv_dtype_str == "int8-shared") kv_dtype = xe2::KvDtype::INT8_SHARED;
     else { std::fprintf(stderr, "Unsupported --kv-dtype: %s\n", kv_dtype_str.c_str()); return 1; }
-    int chunk = (prefill_chunk > 0) ? prefill_chunk : 128;
-    xe2::Gemma4Engine engine(l0, kernel_dir, model_dir, max_seq, kv_dtype, moe_cache);
+    xe2::Gemma4Engine engine(l0, kernel_dir, model_dir, max_seq, kv_dtype, moe_cache, prefill_chunk);
+    // The engine owns its prefill row limit (128, or the E4B chunk); never exceed it.
+    int chunk = (prefill_chunk > 0) ? std::min(prefill_chunk, engine.max_batch_) : engine.max_batch_;
     if (no_graph) engine.use_graph_replay_ = false;
     if (!eval_seq_in.empty()) return run_gemma4_eval_seq_logits(engine, eval_seq_in, eval_seq_out);
     std::unique_ptr<xe2::Gemma4DFlashDrafter> g4_dflash;

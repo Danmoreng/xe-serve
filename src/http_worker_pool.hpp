@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #pragma once
 
 #include <chrono>
@@ -23,9 +26,9 @@ inline bool peer_disconnected(int fd) {
 }
 
 template <class Stop>
-bool wait_keepalive(int fd, const Stop& stop) {
+bool wait_keepalive(int fd, const Stop& stop, double idle_seconds = 15.0) {
     using namespace std::chrono;
-    const auto deadline = steady_clock::now() + seconds(15);
+    const auto deadline = steady_clock::now() + duration_cast<steady_clock::duration>(duration<double>(idle_seconds));
     while (!stop() && steady_clock::now() < deadline) {
         pollfd pfd{fd, POLLIN | POLLRDHUP, 0};
         const int ready = ::poll(&pfd, 1, 200);
@@ -81,11 +84,12 @@ public:
     HttpWorkerPool& operator=(const HttpWorkerPool&) = delete;
     ~HttpWorkerPool() { stop(); }
 
-    // Ownership transfers to the pool on success only.
+    // Ownership transfers to the pool on success only. Capacity is workers + max_pending connections in total, so a
+    // descriptor that a free worker has not dequeued yet (thread not scheduled) does not count against the queue.
     bool enqueue(int fd) {
         {
             std::lock_guard lock(mu_);
-            if (stopping_ || pending_.size() >= max_pending_) return false;
+            if (stopping_ || pending_.size() + active_.size() >= threads_.size() + max_pending_) return false;
             pending_.push_back(fd);
         }
         cv_.notify_one();

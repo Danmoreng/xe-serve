@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #pragma once
 #include <cctype>
 #include <cmath>
@@ -31,6 +34,19 @@ struct JsonVal {
     double as_double(double def = 0.0) const { return type == Number ? num : def; }
     bool as_bool(bool def = false) const { return type == Bool ? b : def; }
     const std::string& as_str() const { return str; }
+
+    // Strict accessors for untrusted headers. as_int(def) silently returns `def` for a non-number and
+    // silently truncates a fractional number (128.9 -> 128); a checkpoint header must fail closed instead.
+    bool is_integral_number() const {
+        if (type != Number) return false;
+        if (is_int) return true;
+        return std::isfinite(num) && std::floor(num) == num &&
+               num >= -9223372036854775808.0 && num < 9223372036854775808.0;
+    }
+    int64_t req_int(const std::string& what) const {
+        if (!is_integral_number()) throw std::runtime_error("JSON field '" + what + "' must be an integer");
+        return i64;
+    }
 };
 
 inline void json_append_utf8(std::string& out, uint32_t cp) {
@@ -232,14 +248,20 @@ public:
         return jp.parse_val(0);
     }
     static JsonVal parse(const std::string& s) { return parse(s.data(), s.size()); }
+    // Whole-document parse: throws on a syntax error and on anything after the first value.
+    // parse() stops at the end of the first value and ignores the rest, which is right for embedded
+    // fragments but accepts `{"a":1} garbage` as a request body.
+    static JsonVal parse_document(const std::string& s, bool unique_fields = false) {
+        JsonParser jp(s.data(), s.size());
+        jp.unique_fields_ = unique_fields;
+        JsonVal v = jp.parse_val(0);
+        jp.skip_ws();
+        if (jp.p_ != jp.n_) throw std::runtime_error("JSON unexpected data after the first value");
+        return v;
+    }
     static bool try_parse_strict(const std::string& s, JsonVal& out, bool unique_fields = false) {
         try {
-            JsonParser jp(s.data(), s.size());
-            jp.unique_fields_ = unique_fields;
-            JsonVal v = jp.parse_val(0);
-            jp.skip_ws();
-            if (jp.p_ != jp.n_) return false;
-            out = std::move(v);
+            out = parse_document(s, unique_fields);
             return true;
         } catch (...) {
             return false;

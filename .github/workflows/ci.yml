@@ -20,58 +20,53 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq g++ cmake libze-dev python3
 
-      - name: Run 7 static stability, ABI, DMA, Docker-context & hygiene gates
+      - name: Run 8 static stability, ABI, DMA, Docker-context & hygiene gates
         run: |
           python3 tests/audit_static.py
           python3 tests/test_kernel_manifest.py
           python3 tests/test_async_prefix_snapshot_protocol.py
+          python3 tests/test_kernel_spill_gate.py
+          python3 tests/test_install_pack_pin.py
 
       - name: Build & run all C++20 CPU unit suites (-Werror)
+        # The list of suites lives in tests/cpu_suites.py; audit_static.py gate 8 fails when a test file is in neither
+        # SUITES nor EXCLUDED, so a new suite cannot be left out of CI.
+        run: python3 tests/cpu_suites.py --group cpp --jobs "$(nproc)"
+
+  python-and-binary:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install toolchain & Level-Zero headers
         run: |
-          set -euo pipefail
-          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Isrc tests/test_i8_tiers_and_prefix.cpp -lpthread -o /tmp/t_i8
-          /tmp/t_i8
-          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Isrc tests/test_reasoning_splitter_cpu.cpp src/tokenizer.cpp -o /tmp/t_rs
-          /tmp/t_rs
-          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Isrc tests/test_thinking_budget_cpu.cpp -o /tmp/t_tb
-          /tmp/t_tb
-          g++ -std=c++20 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Isrc \
-            tests/test_tool_call_reasoning_cpu.cpp src/tokenizer.cpp src/qwen4_vision.cpp src/structured_output.cpp \
-            -Wl,--gc-sections -lpthread -o /tmp/t_tcr
-          /tmp/t_tcr
-          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Isrc tests/test_ngram_nvme_cpu.cpp -lpthread -o /tmp/t_ng
-          /tmp/t_ng
-          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Isrc tests/test_sampler_partial_sort_cpu.cpp -o /tmp/t_sps
-          /tmp/t_sps
-          g++ -std=c++20 -O3 -Wall -Wextra -Werror -Isrc tests/test_ple_simd_cpu.cpp -lpthread -o /tmp/t_ple
-          /tmp/t_ple
-          XE_PLE_SCALAR=1 /tmp/t_ple
-          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Isrc tests/test_host_pipeline_cpu.cpp -lpthread -o /tmp/t_hp
-          /tmp/t_hp
-          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Isrc tests/test_vram_reserve_cpu.cpp -o /tmp/t_vr
-          /tmp/t_vr
-          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Isrc tests/test_manifold_kv_cpu.cpp -o /tmp/t_mf
-          /tmp/t_mf
-          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Isrc tests/test_qwen4_qsa_score_stride_cpu.cpp -o /tmp/t_qs
-          /tmp/t_qs
-          g++ -std=c++20 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Isrc \
-            tests/test_logit_bias_cpu.cpp src/tokenizer.cpp src/qwen4_vision.cpp src/structured_output.cpp \
-            -Wl,--gc-sections -lpthread -o /tmp/t_lb
-          /tmp/t_lb
-          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Isrc tests/test_structured_output.cpp src/tokenizer.cpp \
-            src/structured_output.cpp -o /tmp/t_so
-          /tmp/t_so
-          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Isrc tests/test_structured_speculative_cpu.cpp src/tokenizer.cpp \
-            src/structured_output.cpp -o /tmp/t_ss
-          /tmp/t_ss
-          GC="-ffunction-sections -fdata-sections -Wl,--gc-sections"
-          SRC="src/tokenizer.cpp src/qwen4_vision.cpp src/structured_output.cpp"
-          g++ -std=c++20 -O1 -g -fsanitize=thread $GC -Isrc tests/test_kv_pool_concurrency_cpu.cpp src/l0_runtime.cpp -lpthread -o /tmp/t_kv
-          /tmp/t_kv
-          g++ -std=c++20 -O2 -Wall -Wextra -Werror $GC -Isrc tests/test_http_observability.cpp $SRC -lpthread -o /tmp/t_ho
-          /tmp/t_ho
-          g++ -std=c++20 -O2 -Wall -Wextra -Werror $GC -Isrc tests/test_cli_serving.cpp $SRC -lpthread -o /tmp/t_cli
-          /tmp/t_cli
-          rm -f /tmp/t_kv /tmp/t_ho /tmp/t_cli
-          rm -f /tmp/t_so /tmp/t_ss
-          rm -f /tmp/t_i8 /tmp/t_rs /tmp/t_tb /tmp/t_tcr /tmp/t_ng /tmp/t_sps /tmp/t_ple /tmp/t_hp /tmp/t_vr /tmp/t_mf /tmp/t_qs /tmp/t_lb
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq g++ cmake libze-dev python3
+
+      - name: Build xe-serve (no GPU needed; the binary is only started for its CLI startup checks)
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j "$(nproc)" --target xe-serve
+
+      - name: Run GPU-free Python suites (API-key HTTP tests and startup checks)
+        run: python3 tests/cpu_suites.py --group py
+
+  python-torch-cpu:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install CPU torch, numpy and safetensors
+        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+          python -m pip install numpy safetensors
+
+      - name: Run quantizer CPU suites on synthetic checkpoints
+        run: python tests/cpu_suites.py --group py-torch

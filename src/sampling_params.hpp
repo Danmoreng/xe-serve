@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #pragma once
 
 #include <algorithm>
@@ -22,6 +25,9 @@ struct SamplingParams {
     float frequency_penalty = 0.0f;
     float repetition_penalty = 1.0f;
     int logprob_top = -1; // negative disables reporting, including for greedy decoding
+    // Server-internal hard veto (not a client sampling knob): currently the reasoning close token
+    // after a prompt that already closed reasoning. CPU selection must treat it as -inf.
+    int suppressed_token_id = -1;
 
     bool reports_logprobs() const { return logprob_top >= 0; }
     bool has_penalties() const {

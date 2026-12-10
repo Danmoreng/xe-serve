@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // CPU golden test for the W8A16 INT8 checkpoint tiers (src/qwen4_i8_tiers.hpp) and the Tier-2
 // system-boundary prefix-cache checkpoints (src/qwen4_prefix_cache.hpp). No GPU, no Level Zero: it
 // exercises the same tag validation, config declaration, TP slicing and reference math that
@@ -1441,6 +1444,89 @@ static void test_cow_dedup_and_miss_inspector() {
     CHECK(miss_pos == 0 && miss_reason == "empty");
 }
 
+// #55: two chats share only the chat-template header. When one chat's snapshot is refused or evicted, its
+// follow-up used to be reported as token_mismatch at the end of that header (position 19 on the B65 run),
+// the same answer as for an unrelated prompt. The inspector must name the dropped snapshot instead.
+static void test_miss_inspector_names_dropped_snapshots() {
+    constexpr int kHeader = 19;
+    const std::vector<int32_t> header = seq(100, kHeader);
+    auto chat = [&](int base, int body) {
+        std::vector<int32_t> t = header;
+        const std::vector<int32_t> b = seq(base, body);
+        t.insert(t.end(), b.begin(), b.end());
+        return t;
+    };
+    auto follow_up = [&](const std::vector<int32_t>& t) {
+        std::vector<int32_t> f = t;
+        const std::vector<int32_t> more = seq(50000, 27);
+        f.insert(f.end(), more.begin(), more.end());
+        return std::vector<int>(f.begin(), f.end());
+    };
+    const std::vector<int32_t> a = chat(3000, 20000), b = chat(9000, 20000), unrelated = chat(500000, 20000);
+    int pos = -1;
+    std::string reason;
+
+    // Budget fits one 20K-token snapshot (about 0.7 MiB of fake KV) but not two.
+    const size_t one = fake_entry(a, (int)a.size(), false, false, 0)->total_bytes;
+    Q4PrefixCache cache(true, 1, kHostRam);
+    CHECK(cache.max_bytes() >= one && cache.max_bytes() < 2 * one);
+    CHECK(cache.put(fake_entry(a, (int)a.size(), false, false, 0)));
+
+    // B arrives after A and evicts it: A's follow-up reports the eviction at A's own length.
+    CHECK(cache.put(fake_entry(b, (int)b.size(), false, false, 0)));
+    CHECK(cache.find_best(follow_up(a), false, false, 0) == nullptr);
+    cache.diagnose_miss(follow_up(a), false, false, 0, {}, pos, reason);
+    CHECK(pos == (int)a.size() && reason == "evicted_by_budget");
+    // B itself still hits, and an unrelated chat is still a plain token mismatch at the shared header.
+    CHECK(cache.find_best(follow_up(b), false, false, 0) != nullptr);
+    cache.diagnose_miss(follow_up(unrelated), false, false, 0, {}, pos, reason);
+    CHECK(pos == kHeader && reason == "token_mismatch");
+
+    // Storing A again clears the claim, so a later miss is not blamed on an eviction that was repaired.
+    CHECK(cache.put(fake_entry(a, (int)a.size(), false, false, 0)));
+    CHECK(cache.find_best(follow_up(a), false, false, 0) != nullptr);
+    cache.diagnose_miss(follow_up(b), false, false, 0, {}, pos, reason);
+    CHECK(pos == (int)b.size() && reason == "evicted_by_budget");
+    CHECK(cache.put(fake_entry(b, (int)b.size(), false, false, 0)));
+    // Both put() calls above evicted the other chat again; only the newest drop may be reported for it.
+    cache.diagnose_miss(follow_up(a), false, false, 0, {}, pos, reason);
+    CHECK(pos == (int)a.size() && reason == "evicted_by_budget");
+
+    // A snapshot larger than the whole budget is refused: the follow-up says so rather than blaming the header.
+    Q4PrefixCache tiny(true, 1, kHostRam);
+    const std::vector<int32_t> big = chat(1000, 300000);
+    CHECK(tiny.put(fake_entry(a, (int)a.size(), false, false, 0)));
+    CHECK(!tiny.put(fake_entry(big, (int)big.size(), false, false, 0)));
+    tiny.diagnose_miss(follow_up(big), false, false, 0, {}, pos, reason);
+    CHECK(pos == (int)big.size() && reason == "capture_refused");
+
+    // A dropped snapshot built for MTP does not explain a miss for a request that cannot use it differently:
+    // the mode flags must match what find_best would have required.
+    Q4PrefixCache modes(true, 1, kHostRam);
+    CHECK(modes.put(fake_entry(a, (int)a.size(), false, false, 0)));
+    CHECK(modes.put(fake_entry(b, (int)b.size(), true, false, 0)));
+    modes.diagnose_miss(follow_up(a), /*need_mtp=*/true, false, 0, {}, pos, reason);
+    CHECK(reason != "evicted_by_budget");
+    modes.diagnose_miss(follow_up(a), /*need_mtp=*/false, false, 0, {}, pos, reason);
+    CHECK(pos == (int)a.size() && reason == "evicted_by_budget");
+
+    // The record is bounded: 100 distinct dropped chats keep memory flat and the newest stay reportable.
+    Q4PrefixCache churn(true, 1, kHostRam);
+    std::vector<std::vector<int32_t>> chats;
+    for (int i = 0; i < 100; ++i) {
+        chats.push_back(chat(30000 + i * 5000, 20000));
+        CHECK(churn.put(fake_entry(chats.back(), (int)chats.back().size(), false, false, 0)));
+    }
+    churn.diagnose_miss(follow_up(chats[98]), false, false, 0, {}, pos, reason);
+    CHECK(pos == (int)chats[98].size() && reason == "evicted_by_budget");
+    churn.diagnose_miss(follow_up(chats[0]), false, false, 0, {}, pos, reason);
+    CHECK(pos == kHeader && reason == "token_mismatch"); // forgotten, and honestly unexplained
+
+    churn.clear();
+    churn.diagnose_miss(follow_up(chats[98]), false, false, 0, {}, pos, reason);
+    CHECK(pos == 0 && reason == "empty");
+}
+
 int main() {
     SECTION("INT8 tier tags: int8_g128 / int8_had128, VNNI (0,0) and unknown pairs rejected", test_tags);
     SECTION("fail-closed module validation: accept matrix + one reason per contract violation", test_validation);
@@ -1458,6 +1544,8 @@ int main() {
     SECTION("vision prefix engagement: probe shapes miss, image-safe tail hits, distinct images miss", test_vision_cache_engagement);
     SECTION("DFlash-2 long (>2048) Tier-2 ingest: system, ladder, and tail rings stay bit-exact", test_dflash_long_tier2_ingest);
     SECTION("COW Tier-2 KV block deduplication & Cache-Miss Inspector (#50)", test_cow_dedup_and_miss_inspector);
+    SECTION("Cache-Miss Inspector names refused and evicted snapshots instead of the shared header (#55)",
+            test_miss_inspector_names_dropped_snapshots);
 
     std::printf("%s: %d checks passed, %d failed\n", g_fail ? "FAILED" : "ALL PASSED", g_pass, g_fail);
     return g_fail ? 1 : 0;

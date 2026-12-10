@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #pragma once
 
 #include "http_server.hpp"
@@ -24,6 +27,7 @@ class HttpMetricsRegistry {
 
     std::atomic<uint64_t> running_{0}, waiting_{0};
     std::atomic<uint64_t> live_generated_{0};
+    std::atomic<uint64_t> failed_{0};
     mutable std::mutex totals_mu_;
     Totals totals_;
     std::function<uint64_t()> cache_bytes_;
@@ -65,6 +69,12 @@ public:
         live_generated_.fetch_add(1, std::memory_order_relaxed);
     }
 
+    // A request that ended with a backend error (HTTP 500, or an error event inside a stream that
+    // already answered 200). Counted so a failure that a stream hides from the status code is still visible.
+    void record_failure() {
+        failed_.fetch_add(1, std::memory_order_relaxed);
+    }
+
     void record(const GenerateStats& s) {
         const int prompt = std::max(0, s.prompt_tokens);
         const int cached = std::clamp(s.cached_tokens, 0, prompt);
@@ -89,7 +99,9 @@ public:
         }
     }
 
-    std::string prometheus() const {
+    std::string prometheus(const responses::ResponseHistory::Stats& history = {},
+                           const Qwen4ImageCache::Stats& images = {},
+                           size_t response_in_flight_bytes = 0, size_t response_busy = 0) const {
         Totals totals;
         {
             std::lock_guard lock(totals_mu_);
@@ -105,6 +117,8 @@ public:
         };
         append("xe_serve_num_requests_running", "gauge", "Generation requests admitted to a model slot.", running_.load());
         append("xe_serve_num_requests_waiting", "gauge", "Generation requests waiting for a model slot.", waiting_.load());
+        append("xe_serve_requests_failed_total", "counter", "Requests that ended with a backend error, including errors reported inside an SSE stream.",
+               failed_.load(std::memory_order_relaxed));
         append("xe_serve_prompt_tokens_total", "counter", "Prompt tokens in backend-accounted requests, including cache hits.", totals.prompt);
         append("xe_serve_cached_tokens_total", "counter", "Prompt tokens reused from the prefix cache.", totals.cached);
         append("xe_serve_prefill_tokens_total", "counter", "Prompt tokens computed in prefill, excluding cache hits.", totals.prefilled);
@@ -135,6 +149,21 @@ public:
             append("xe_serve_prefix_cache_capture_refused_tokens", "gauge",
                    "Prefix length of the largest declined snapshot.", r.max_tokens);
         }
+        append("xe_serve_response_history_bytes", "gauge", "Bytes accounted to stored Responses history.", history.bytes);
+        append("xe_serve_response_history_entries", "gauge", "Response IDs available for continuation.", history.entries);
+        append("xe_serve_response_history_hits_total", "counter", "Successful previous response lookups.", history.hits);
+        append("xe_serve_response_history_misses_total", "counter", "Unavailable previous response lookups.", history.misses);
+        append("xe_serve_response_history_evictions_total", "counter", "Response IDs evicted by capacity limits.", history.evictions);
+        append("xe_serve_response_history_expirations_total", "counter", "Response IDs expired by age.", history.expirations);
+        append("xe_serve_response_history_store_refused_total", "counter", "Responses declined for retention.", history.refused);
+        append("xe_serve_response_history_too_large_total", "counter", "Stateful inputs rejected by per-request limits.", history.too_large);
+        append("xe_serve_response_history_in_flight_bytes", "gauge", "Estimated bytes reserved by stateful requests.", response_in_flight_bytes);
+        append("xe_serve_response_history_busy_total", "counter", "Stateful requests rejected by the in-flight budget.", response_busy);
+        append("xe_serve_vision_image_cache_bytes", "gauge", "Bytes of embeddings owned by the vision cache.", images.bytes);
+        append("xe_serve_vision_image_cache_entries", "gauge", "Embeddings currently owned by the vision cache.", images.entries);
+        append("xe_serve_vision_image_cache_hits_total", "counter", "Vision embedding cache hits.", images.hits);
+        append("xe_serve_vision_image_cache_misses_total", "counter", "Vision embedding cache misses.", images.misses);
+        append("xe_serve_vision_image_cache_evictions_total", "counter", "Vision embedding capacity evictions.", images.evictions);
         return out.str();
     }
 };

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #pragma once
 
 #include "json_mini.hpp"
@@ -16,7 +19,8 @@ inline CliValue cli_value(std::string_view flag) {
         "cors-origin", "host", "served-model-name", "model", "kernels", "devices",
         "dflash2", "dflash2-lmhead", "dflash-vocab-map",
         "ngram-table", "ngram-residency", "kv-dtype", "kv-quant", "prompt-ids", "prompt-file",
-        "prompt", "system", "dump-logits", "api-key", "idle-exit", "reasoning-effort", "moe-cache-slots", "moe-cache-policy", "moe-host-gb", "pp-split"
+        "prompt", "system", "dump-logits", "api-key", "idle-exit", "reasoning-effort", "moe-cache-slots", "moe-cache-policy", "moe-host-gb", "pp-split",
+        "vision-residency"
     };
     // Switches that take an optional value: a bare `--dflash` / `--vision` / `--loop`, or one followed by a path.
     constexpr std::string_view optional_strings[]{"dflash", "dflash-model", "vision", "loop", "loop-adapter"};

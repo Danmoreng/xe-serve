@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #pragma once
 // Thin coding-agent launcher: `xe-serve agent <harness>` (alias `launch`),
 // `xe-serve env <harness>`, and `xe-serve stop`.
@@ -14,6 +17,7 @@
 #include "addons.hpp"
 #include "json_mini.hpp"
 #include "proto_common.hpp"
+#include "qwen4_vision_residency.hpp"
 #include "version.hpp"
 
 #include <arpa/inet.h>
@@ -992,6 +996,8 @@ inline int run_agent_or_env_subcommand(int argc, char** argv, bool env_only_mode
     int loop_depth = 0;
     std::string vision_path;
     bool no_vision = false;
+    std::string vision_residency_arg; // --vision-residency <vram|ram>; the server reads XE_VISION_RESIDENCY itself
+    bool vision_residency_flag = false;
     std::string reasoning_effort;
     int max_seq_override = 0;
     int tp_size = 0;
@@ -1028,6 +1034,7 @@ inline int run_agent_or_env_subcommand(int argc, char** argv, bool env_only_mode
                         "           [--max-seq N] [--tp N] [--devices csv] [--device N] [--max-concurrent N]\n"
                         "           [--served-model-name <id>] [--api-key <key>] [--idle-exit 15m | --keep]\n"
                         "           [--sync] [--dry-run] [-- <harness args...>]\n"
+                        "           [--vision <file_or_dir> | --no-vision] [--vision-residency vram|ram]\n"
                         "  xe-serve env <harness|openai> [--host 127.0.0.1] [--port 8000] [--api-key <key>]\n"
                         "  xe-serve stop [--port 8000] [--all]\n\n");
             print_harness_list();
@@ -1062,6 +1069,7 @@ inline int run_agent_or_env_subcommand(int argc, char** argv, bool env_only_mode
         else if (a == "--loop-depth") loop_depth = std::stoi(next_val(a, i));
         else if (a == "--vision") vision_path = next_val(a, i);
         else if (a == "--no-vision") no_vision = true;
+        else if (a == "--vision-residency") { vision_residency_flag = true; vision_residency_arg = next_val(a, i); }
         else if (a == "--no-prefix-cache") no_prefix_cache = true;
         else if (a == "--prefix-cache-mb") prefix_cache_mb = std::stoll(next_val(a, i));
         else if (a == "--dflash" || a == "--dflash-model") {
@@ -1082,6 +1090,14 @@ inline int run_agent_or_env_subcommand(int argc, char** argv, bool env_only_mode
     if (!vision_path.empty() && no_vision) {
         std::fprintf(stderr, "Error: --vision and --no-vision cannot both be specified\n");
         return 1;
+    }
+    if (vision_residency_flag) {
+        // Reject here, before a server or a harness is spawned. The server applies the same checks.
+        if (no_vision) {
+            std::fprintf(stderr, "Error: --vision-residency and --no-vision cannot both be specified\n");
+            return 1;
+        }
+        (void)xe2::parse_vision_residency(vision_residency_arg, "--vision-residency");
     }
     if (harness.empty()) { print_harness_list(); return 1; }
     const HarnessInfo* hinfo = find_harness(harness);
@@ -1233,7 +1249,15 @@ inline int run_agent_or_env_subcommand(int argc, char** argv, bool env_only_mode
                     std::fprintf(stderr, "Error: --loop currently requires --max-concurrent 1\n");
                     return 1;
                 }
-                csi.vision_vram_bytes = vision_enabled ? (1024ULL * 1024ULL * 1024ULL) : 0ULL;
+                // vram leaves the historical 1 GiB; ram needs only the transient VRAM of one encode.
+                const xe2::VisionWeightResidency vision_residency = xe2::resolve_vision_residency({
+                    vision_residency_flag, vision_residency_arg, std::getenv("XE_VISION_RESIDENCY"), no_vision,
+                    vision_enabled, true, "qwen4"});
+                if (vision_enabled) {
+                    xe2::Qwen4VisionConfig vcfg;
+                    xe2::vision::load_vision_config_from_dir(model_dir, vcfg);
+                    csi.vision_vram_bytes = xe2::vision::vision_vram_reserve_bytes(vcfg, vision_residency);
+                }
                 csi.loop_depth = eff_loop_depth;
                 csi.kv = im.kv;
                 ContextSizingResult csr = compute_auto_max_seq(csi);
@@ -1273,6 +1297,7 @@ inline int run_agent_or_env_subcommand(int argc, char** argv, bool env_only_mode
         if (loop_depth > 0) { srv_args.push_back("--loop-depth"); srv_args.push_back(std::to_string(loop_depth)); }
         if (no_vision) { srv_args.push_back("--no-vision"); }
         else if (!vision_path.empty()) { srv_args.push_back("--vision"); srv_args.push_back(vision_path); }
+        if (vision_residency_flag) { srv_args.push_back("--vision-residency"); srv_args.push_back(vision_residency_arg); }
         if (no_prefix_cache) srv_args.push_back("--no-prefix-cache");
         if (prefix_cache_mb >= 0) { srv_args.push_back("--prefix-cache-mb"); srv_args.push_back(std::to_string(prefix_cache_mb)); }
         if (want_dflash) { srv_args.push_back("--dflash"); if (!dflash_dir.empty()) srv_args.push_back(dflash_dir); }

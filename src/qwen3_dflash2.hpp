@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #pragma once
 #include "qwen3_hybrid_model.hpp"
 #include "qwen4_adaptive_k.hpp"

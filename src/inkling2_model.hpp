@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #pragma once
 #include "l0_runtime.hpp"
 #include "safetensors.hpp"
@@ -102,13 +105,11 @@ public:
     ze_kernel_handle_t k_attn_res_ = nullptr;
     ze_kernel_handle_t k_pair_rms_norm_ = nullptr;
     ze_kernel_handle_t k_blend_rms_norm_ = nullptr;
-    ze_kernel_handle_t k_bf16_gemv_bf16_ = nullptr;
     ze_kernel_handle_t k_bf16_gemv_f32_ = nullptr;
     ze_kernel_handle_t k_ctrl_down_bf16_ = nullptr;
     ze_kernel_handle_t k_ctrl_up_f32_ = nullptr;
     ze_kernel_handle_t k_nvfp4_w2_expert_ = nullptr;
     ze_kernel_handle_t k_moe_reduce_sconv_ = nullptr;
-    ze_kernel_handle_t k_qkv_proj_fused_ = nullptr;
     ze_kernel_handle_t k_prologue_all_ = nullptr;
     ze_kernel_handle_t k_attn_local_1pass_ = nullptr;
     ze_kernel_handle_t k_sconv_attn_res_m1_ = nullptr;
@@ -126,13 +127,9 @@ public:
     ze_kernel_handle_t k_copy_tap_ = nullptr;
     ze_kernel_handle_t k_router_topk_ = nullptr;
     ze_kernel_handle_t k_nvfp4_w13_ = nullptr;
-    ze_kernel_handle_t k_nvfp4_w2_ = nullptr;
     ze_kernel_handle_t k_mxfp8_w13_ = nullptr;
     ze_kernel_handle_t k_mxfp8_w2_ = nullptr;
     ze_kernel_handle_t k_sconv_static_ = nullptr;
-    ze_kernel_handle_t k_prologue_kv_ = nullptr;
-    ze_kernel_handle_t k_prologue_q_ = nullptr;
-    ze_kernel_handle_t k_prologue_rel_ = nullptr;
     ze_kernel_handle_t k_attn_splitkv_ = nullptr;
     ze_kernel_handle_t k_attn_combine_ = nullptr;
     ze_kernel_handle_t k_argmax_ = nullptr;

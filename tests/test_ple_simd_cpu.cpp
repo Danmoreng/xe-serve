@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // Bit-exact INT8_ROW128 PLE decode (AVX-512 / AVX2 / scalar) and gather_multi_positions.
 // No GPU. Compile and run three ways:
 //   g++ -std=c++20 -O2 -Wall -Wextra -Wuninitialized -Isrc -march=native        tests/test_ple_simd_cpu.cpp -o /tmp/test_ple_simd_native -lpthread

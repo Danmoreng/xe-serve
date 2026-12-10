@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // CPU work-group emulator for the S operand path of qwen4_gdn_wy_recur_c64 in kernels/qwen4_ops.cl
 // (Grid (4, Hv, 1), Local (128, 1, 1): 8 sub-groups of 16 lanes).
 //

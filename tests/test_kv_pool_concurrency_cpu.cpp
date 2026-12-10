@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // CPU-only unified KV-pool concurrency test. Level Zero is fault-injected below;
 // no GPU or driver is required.
 #include "../src/l0_runtime.hpp"
@@ -10,6 +13,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
+#include <set>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -22,6 +27,29 @@ std::atomic<uintptr_t> next_va{0x4000000000ULL};
 uintptr_t fresh_handle() {
     return next_handle.fetch_add(0x10, std::memory_order_relaxed);
 }
+
+// Driver fault injection. A countdown of N lets N calls through and fails the next one once;
+// -1 means never fail.
+std::atomic<int> fail_create_in{-1};
+std::atomic<int> fail_map_in{-1};
+std::atomic<int> fail_unmap_in{-1};
+std::atomic<int> fail_sync_in{-1};
+std::atomic<int> sync_calls{0};
+
+bool fault_now(std::atomic<int>& countdown) {
+    int v = countdown.load(std::memory_order_relaxed);
+    while (v >= 0) {
+        if (countdown.compare_exchange_weak(v, v == 0 ? -1 : v - 1, std::memory_order_relaxed)) return v == 0;
+    }
+    return false;
+}
+
+// Every virtual page the mock currently has mapped. The real driver rejects a double map and a double
+// unmap; the mock counts them so a book-keeping error fails the test instead of passing silently.
+std::mutex va_mu;
+std::set<uintptr_t> mapped_va;
+std::atomic<int> bad_map_calls{0};
+std::atomic<int> bad_unmap_calls{0};
 }
 
 ze_result_t zeInit(ze_init_flags_t) { return ok; }
@@ -86,7 +114,10 @@ ze_result_t zeCommandQueueCreate(ze_context_handle_t, ze_device_handle_t, const 
     *q = reinterpret_cast<ze_command_queue_handle_t>(fresh_handle());
     return ok;
 }
-ze_result_t zeCommandListHostSynchronize(ze_command_list_handle_t, uint64_t) { return ok; }
+ze_result_t zeCommandListHostSynchronize(ze_command_list_handle_t, uint64_t) {
+    sync_calls.fetch_add(1, std::memory_order_relaxed);
+    return fault_now(fail_sync_in) ? ZE_RESULT_ERROR_DEVICE_LOST : ok;
+}
 ze_result_t zeCommandQueueSynchronize(ze_command_queue_handle_t, uint64_t) { return ok; }
 ze_result_t zeCommandListDestroy(ze_command_list_handle_t) { return ok; }
 ze_result_t zeCommandQueueDestroy(ze_command_queue_handle_t) { return ok; }
@@ -121,15 +152,30 @@ ze_result_t zeVirtualMemReserve(ze_context_handle_t, const void*, size_t size, v
 ze_result_t zeVirtualMemFree(ze_context_handle_t, const void*, size_t) { return ok; }
 ze_result_t zePhysicalMemCreate(ze_context_handle_t, ze_device_handle_t, ze_physical_mem_desc_t*,
                                 ze_physical_mem_handle_t* pm) {
+    if (fault_now(fail_create_in)) return ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY;
     *pm = reinterpret_cast<ze_physical_mem_handle_t>(fresh_handle());
     return ok;
 }
 ze_result_t zePhysicalMemDestroy(ze_context_handle_t, ze_physical_mem_handle_t) { return ok; }
-ze_result_t zeVirtualMemMap(ze_context_handle_t, const void*, size_t, ze_physical_mem_handle_t, size_t,
+ze_result_t zeVirtualMemMap(ze_context_handle_t, const void* va, size_t, ze_physical_mem_handle_t, size_t,
                             ze_memory_access_attribute_t) {
+    if (fault_now(fail_map_in)) return ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY;
+    std::lock_guard<std::mutex> lk(va_mu);
+    if (!mapped_va.insert(reinterpret_cast<uintptr_t>(va)).second) {
+        bad_map_calls.fetch_add(1, std::memory_order_relaxed);
+        return ZE_RESULT_ERROR_INVALID_ARGUMENT;
+    }
     return ok;
 }
-ze_result_t zeVirtualMemUnmap(ze_context_handle_t, const void*, size_t) { return ok; }
+ze_result_t zeVirtualMemUnmap(ze_context_handle_t, const void* va, size_t) {
+    if (fault_now(fail_unmap_in)) return ZE_RESULT_ERROR_DEVICE_LOST;
+    std::lock_guard<std::mutex> lk(va_mu);
+    if (mapped_va.erase(reinterpret_cast<uintptr_t>(va)) == 0) {
+        bad_unmap_calls.fetch_add(1, std::memory_order_relaxed);
+        return ZE_RESULT_ERROR_INVALID_ARGUMENT;
+    }
+    return ok;
+}
 
 static void test_concurrent_vmem() {
     unsetenv("XE_SERVE_TS_PROFILE");
@@ -162,7 +208,6 @@ static void test_concurrent_vmem() {
                     const int range = ranges[ri][(size_t)((tid * 3 + iter) % ranges_per_rank)];
                     const size_t chunks = (size_t)((iter + tid) % range_chunks) + 1;
                     (void)rt.vmem_ensure_mapped(range, chunks * chunk);
-                    (void)rt.vmem_needed_chunks(range, chunks * chunk);
                     (void)rt.vmem_available_chunks();
                     (void)rt.vmem_mapped_chunks();
                     (void)rt.vmem_range_mapped_chunks(range);
@@ -199,8 +244,182 @@ static void test_concurrent_vmem() {
     }
 }
 
+// Book-keeping must describe the device exactly: every mapped chunk owns one distinct physical page,
+// unmapped chunks own none, free pages are unowned, and the mock driver sees the same number of mapped
+// virtual pages as the runtime counts.
+static size_t check_pool_books(xe2::L0Runtime& rt, const std::vector<int>& ranges) {
+    std::vector<int> owners(rt.vmem_physical_chunks(), 0);
+    size_t mapped_total = 0;
+    for (int rid : ranges) {
+        const auto& range = rt.vmem_ranges_[(size_t)rid];
+        for (size_t c = 0; c < range.chunk_ids.size(); ++c) {
+            if (c < range.mapped_chunks) {
+                const int phys = range.chunk_ids[c];
+                assert(phys >= 0 && (size_t)phys < owners.size());
+                assert(owners[(size_t)phys]++ == 0);
+                ++mapped_total;
+            } else {
+                assert(range.chunk_ids[c] == -1);
+            }
+        }
+    }
+    for (int phys : rt.vmem_free_chunks_) assert(owners[(size_t)phys]++ == 0);
+    assert(mapped_total == rt.vmem_mapped_chunks());
+    assert(rt.vmem_free_chunks_.size() + mapped_total == rt.vmem_physical_chunks());
+    {
+        std::lock_guard<std::mutex> lk(va_mu);
+        assert(mapped_va.size() == mapped_total);
+    }
+    assert(bad_map_calls.load() == 0 && bad_unmap_calls.load() == 0);
+    return mapped_total;
+}
+
+struct PoolFixture {
+    static constexpr size_t chunk = 2ULL << 20;
+    std::unique_ptr<xe2::L0Runtime> rt;
+    std::vector<int> ranges;
+    PoolFixture(size_t pool_chunks, int n_ranges, size_t range_chunks) : rt(std::make_unique<xe2::L0Runtime>(0)) {
+        assert(rt->vmem_init(pool_chunks * chunk));
+        for (int i = 0; i < n_ranges; ++i) ranges.push_back(rt->vmem_reserve(range_chunks * chunk, nullptr));
+    }
+    size_t mapped(int i) const { return rt->vmem_range_mapped_chunks(ranges[(size_t)i]); }
+    xe2::L0Runtime::VmemGrow grow(int i, size_t chunks) const { return {ranges[(size_t)i], chunks * chunk}; }
+};
+
+// A slot grows K, V, scale and index ranges together. A driver refusal on page N must leave every range as
+// it was; before, the pages mapped for the earlier ranges stayed mapped but unaccounted.
+static void test_grow_is_all_or_nothing() {
+    PoolFixture f(24, 3, 8);
+    const auto first = f.grow(0, 2);
+    assert(f.rt->vmem_ensure_mapped_all({&first, 1}));
+    assert(check_pool_books(*f.rt, f.ranges) == 2);
+    const size_t avail = f.rt->vmem_available_chunks();
+
+    // Map fault: A grows 3 pages, then B's first page is refused.
+    const xe2::L0Runtime::VmemGrow req[] = {f.grow(0, 5), f.grow(1, 3), f.grow(2, 3)};
+    fail_map_in = 3;
+    assert(!f.rt->vmem_ensure_mapped_all(req));
+    fail_map_in = -1;
+    assert(f.mapped(0) == 2 && f.mapped(1) == 0 && f.mapped(2) == 0);
+    assert(check_pool_books(*f.rt, f.ranges) == 2);
+    assert(f.rt->vmem_available_chunks() == avail);
+
+    // Physical-page fault on the 3rd new page.
+    fail_create_in = 2;
+    assert(!f.rt->vmem_ensure_mapped_all(req));
+    fail_create_in = -1;
+    assert(f.mapped(0) == 2 && f.mapped(1) == 0 && f.mapped(2) == 0);
+    assert(check_pool_books(*f.rt, f.ranges) == 2);
+    assert(f.rt->vmem_available_chunks() == avail);
+
+    // The same request succeeds once the driver recovers.
+    assert(f.rt->vmem_ensure_mapped_all(req));
+    assert(f.mapped(0) == 5 && f.mapped(1) == 3 && f.mapped(2) == 3);
+    assert(check_pool_books(*f.rt, f.ranges) == 11);
+}
+
+// A request the pool cannot hold maps nothing and touches no page.
+static void test_short_pool_maps_nothing() {
+    PoolFixture f(8, 3, 8);
+    const xe2::L0Runtime::VmemGrow req[] = {f.grow(0, 4), f.grow(1, 4), f.grow(2, 1)};
+    assert(!f.rt->vmem_ensure_mapped_all(req));
+    assert(f.mapped(0) == 0 && f.mapped(1) == 0 && f.mapped(2) == 0);
+    assert(f.rt->vmem_physical_chunks() == 0);
+    assert(check_pool_books(*f.rt, f.ranges) == 0);
+    const xe2::L0Runtime::VmemGrow fits[] = {f.grow(0, 4), f.grow(1, 4)};
+    assert(f.rt->vmem_ensure_mapped_all(fits));
+    assert(check_pool_books(*f.rt, f.ranges) == 8);
+}
+
+// A refused unmap throws, and the book-keeping still matches the device: the pages already returned stay
+// returned and the rest stay owned, so a retry unmaps each page exactly once. Before, the range kept its old
+// mapped count and the retry unmapped pages that were already gone.
+static void test_unmap_refusal_keeps_books() {
+    PoolFixture f(16, 2, 8);
+    const auto six = f.grow(0, 6);
+    assert(f.rt->vmem_ensure_mapped_all({&six, 1}));
+    fail_unmap_in = 2;
+    bool threw = false;
+    try {
+        (void)f.rt->vmem_unmap_all(f.ranges[0]);
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    fail_unmap_in = -1;
+    assert(threw);
+    assert(f.mapped(0) == 4);
+    assert(check_pool_books(*f.rt, f.ranges) == 4);
+    assert(f.rt->vmem_unmap_all(f.ranges[0]) == 4);
+    assert(f.mapped(0) == 0);
+    assert(check_pool_books(*f.rt, f.ranges) == 0);
+    assert(f.rt->vmem_available_chunks() == 16);
+}
+
+// The rollback itself can be refused. The failed grow still reports false and the books stay exact.
+static void test_rollback_refusal_keeps_books() {
+    PoolFixture f(16, 2, 8);
+    const xe2::L0Runtime::VmemGrow req[] = {f.grow(0, 3), f.grow(1, 3)};
+    fail_map_in = 3; // A takes 3 pages, B's first page is refused
+    fail_unmap_in = 0; // and the rollback's first unmap is refused too
+    assert(!f.rt->vmem_ensure_mapped_all(req));
+    fail_map_in = -1;
+    fail_unmap_in = -1;
+    assert(f.mapped(1) == 0);
+    const size_t left = check_pool_books(*f.rt, f.ranges);
+    assert(left == f.mapped(0) && left > 0);
+    assert(f.rt->vmem_unmap_all(f.ranges[0]) == left);
+    assert(check_pool_books(*f.rt, f.ranges) == 0);
+}
+
+// Snapshot capture and restore hand host buffers to asynchronous copies. When an exception unwinds past the
+// owner of those buffers (host memory pressure, a driver error), the copies must be drained first or the
+// device writes into freed heap.
+static void test_dma_guard_drains_on_unwind() {
+    xe2::L0Runtime rt(0);
+    sync_calls = 0;
+    { const xe2::L0Runtime::DmaUnwindGuard quiet(rt); }
+    assert(sync_calls.load() == 0); // a normal exit leaves the sync to the caller
+
+    try {
+        const xe2::L0Runtime::DmaUnwindGuard guard(rt);
+        throw std::runtime_error("bad_alloc stand-in");
+    } catch (const std::runtime_error&) {
+    }
+    assert(sync_calls.load() == 1);
+    assert(!rt.dma_fault_poisoned_);
+
+    // A guard created while another exception is already in flight does not drain for that one.
+    struct Outer {
+        xe2::L0Runtime& rt;
+        ~Outer() { const xe2::L0Runtime::DmaUnwindGuard inner(rt); }
+    };
+    try {
+        const Outer outer{rt};
+        throw std::runtime_error("outer");
+    } catch (const std::runtime_error&) {
+    }
+    assert(sync_calls.load() == 1);
+
+    // A list that cannot be drained is marked poisoned so teardown never frees memory the device still uses.
+    fail_sync_in = 0;
+    try {
+        const xe2::L0Runtime::DmaUnwindGuard guard(rt);
+        throw std::runtime_error("device lost");
+    } catch (const std::runtime_error&) {
+    }
+    fail_sync_in = -1;
+    assert(rt.dma_fault_poisoned_);
+}
+
 int main() {
     test_concurrent_vmem();
     std::puts("PASS: unified KV pool concurrent VMEM ownership invariants");
+    test_grow_is_all_or_nothing();
+    test_short_pool_maps_nothing();
+    test_unmap_refusal_keeps_books();
+    test_rollback_refusal_keeps_books();
+    std::puts("PASS: unified KV pool grow is all-or-nothing and the books survive driver refusals");
+    test_dma_guard_drains_on_unwind();
+    std::puts("PASS: DMA unwind guard drains copies when an exception leaves their owner");
     return 0;
 }

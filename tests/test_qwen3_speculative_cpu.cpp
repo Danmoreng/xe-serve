@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // GPU-free CPU unit tests for Qwen3.8-27B TP=2 speculative decode (DFlash-2 & Native MTP),
 // Adaptive-K verify cost/policy convergence, and MTP config/geometry validation.
 //

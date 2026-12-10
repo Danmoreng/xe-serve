@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #pragma once
 
 #include "gemma4_model.hpp"
@@ -67,6 +70,8 @@ private:
     void* d_wg_ids_ = nullptr;
 
     void project(void* input, void* weight, void* output, int K, int N);
+    // Copies the target state and runs `count` draft steps (no host sync inside).
+    void enqueue_propose(int bucket, int row, int count);
 };
 
 } // namespace xe2

@@ -18,7 +18,7 @@
     "references/kernel-doctor/05-sync.md": "5bf23326d96a514053ab2d1fa0829ee360dc97ac1dd4072abda09536148712e2",
     "references/kernel-doctor/06-compute.md": "00286c772ea650381434b82a9d0fba36810f9c59cda7068aad6dc67793a6861d",
     "references/kernel-doctor/07-redundant-work.md": "9ad2443254ff0b4e57e04f4f8a1f3aa8f6eead7940cd710b74668095f21b6e12",
-    "references/kernel-doctor/08-wrong-output.md": "85157d0944ee439682183d164f56d62348697b6073ede4126e4ecfc95f972ce0",
+    "references/kernel-doctor/08-wrong-output.md": "0ccecab5864ef9c6cb703b4cb67893ca57cd47873c183bcb73fec54924624e30",
     "references/kernel-doctor/09-measurement.md": "6205501b443a73fd65197d89922fc4c8d147d63c1977484caeea515d9becf4ce",
     "references/kernel-doctor/10-host-and-tiers.md": "a5b875aac6243465e6ce0ea40703ebe121454f5ac6b4659ccb1182d8ed3fc659",
     "references/kernel-doctor/11-contradictions.md": "06cc6328fbb05dc029ca5a81ecd9a357cf574d6d104f424331d54b9867d84b78",
@@ -26,7 +26,7 @@
     "references/kernel-doctor/13-cases-wrong-first-a.md": "ae46ea7d876b19332d364e93d8f0defa26aa2b56765e04748516a232b0a5f097",
     "references/kernel-doctor/14-cases-wrong-first-b.md": "fe5ad1d34929056cd962a3b5550a645dc5076cdec0941eedd953fd9751eca432",
     "references/kernel-doctor/15-cases-end-to-end.md": "752c354bbdca37f64f76915e76d90b864eb2930f0900fd9ba65fea1a07077c4e",
-    "references/kernels-xe2.md": "c47ed9b0f7dd36ffb0d28bbbf1f931546b8560bcff844bddc34689f71b100003",
+    "references/kernels-xe2.md": "9d1ab6b15a4852c4ae40dbd31976777dc36ee59fd472c7da2c1df80fb1139d15",
     "references/kv-and-context.md": "9a5cf942c50d292320dac2bfced29f61d937c680eff50c027a25d0d5731b715e",
     "references/levers.md": "39625a1aeef5dd2930b338922bbed995defa045d392057743bbefca31739dbe4",
     "references/methodology.md": "50ac2bcfc88f00aef518cbcff301eaf657f88fa6865e589848779af65550226c",
@@ -41,8 +41,8 @@
   },
   "payload_normalization": "xe-serve-public-hygiene-v1",
   "schema_version": 1,
-  "source_tree_state": "clean",
-  "synced_at_utc": "2026-12-09T12:51:31Z",
+  "source_tree_state": "dirty snapshot ahead of base commit",
+  "synced_at_utc": "2026-12-09T16:34:54Z",
   "upstream_base_commit_sha": "35f747113aada2ca1e7c14ca83fef5ba7b168741",
   "upstream_repo": "https://github.com/SergiioB/intel-xpu-inference-optimisation-skill"
 }

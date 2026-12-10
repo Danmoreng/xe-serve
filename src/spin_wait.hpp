@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #pragma once
 // Bounded user-space polling wait (XE_L0_SPIN_SYNC=1).
 #include <chrono>

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // CPU sub-group emulator for the epilogue of qwen4_moe_w4a8_dpas_tile256_bf16 (kernels/qwen4_moe_kernels.cl):
 // the store paths before and after the row scales (Sx), column scales (D) and bias moved into registers read once
 // after the K loop. The K loop is unchanged, so the accumulators are random INT32 inputs here.

@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 xe-serve contributors
+
 """Standalone Qwen4-35B-A3B XeBit4 / XeBit3 Quantizer (Hadamard-128 + Group-16 GPTQ/RTN).
 
 Produces per-layer staged XeBit4 (`hf_int4_g16/1`) and XeBit3 (`xebit3_g16_v1`) packed

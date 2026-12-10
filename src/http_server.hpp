@@ -1,5 +1,10 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #pragma once
+#include "qwen4_image_cache.hpp"
 #include "qwen4_prefix_cache.hpp"
+#include "response_history.hpp"
 #include "sampler.hpp"
 #include "structured_output.hpp"
 #include "tokenizer.hpp"
@@ -59,9 +64,10 @@ struct GenerateStats {
     int spec_drafted = 0;
     int spec_accepted = 0;
     int spec_batched_steps = 0; // verify passes with drafts from two independent requests
+    int spec_rounds = 0; // speculative decoding rounds: verify passes that drafted (k > 0)
     PrefixCacheResult prefix_result = PrefixCacheResult::Disabled;
     int cache_miss_pos = -1;            // Cache-Miss Inspector: first diverging token index (-1 when hit/disabled)
-    std::string cache_miss_reason;      // Cache-Miss Inspector: empty/token_mismatch/mode_mismatch_*/split_mismatch/image_mismatch/budget_zero
+    std::string cache_miss_reason;      // Cache-Miss Inspector: empty/token_mismatch/mode_mismatch_*/split_mismatch/image_mismatch/budget_zero/evicted_by_budget/capture_refused
 
     // Tokens produced inside decode_ms. The first completion token comes from prefill.
     int decode_tokens() const { return completion_tokens > 1 ? completion_tokens - 1 : 0; }
@@ -89,6 +95,14 @@ struct HttpServerConfig {
     int max_concurrent = 1;
     size_t max_body_bytes = 64ULL * 1024ULL * 1024ULL; // --max-body-mb (default 64 MiB for Vision & 256K+ prompts)
     std::chrono::milliseconds sse_keep_alive_interval{std::chrono::seconds(30)};
+    // Request-read budgets. A worker serves one connection at a time and there are only max(8, 4 x --max-concurrent)
+    // of them, so a socket that connects and says nothing must not keep one for minutes.
+    // header_timeout_seconds: from the moment a worker starts reading a request until its headers are complete.
+    // keep_alive_idle_seconds: how long a finished connection may wait for its next request.
+    // request_timeout_seconds: headers plus body, for a slow upload. Streams are not bound by any of them.
+    double header_timeout_seconds = 15.0;
+    double keep_alive_idle_seconds = 15.0;
+    double request_timeout_seconds = 300.0;
     xe2::SamplingParams default_sampling;
     bool default_thinking = true;
     ThinkEffort default_reasoning_effort = ThinkEffort::High;
@@ -105,6 +119,12 @@ struct HttpServerConfig {
     std::function<xe2::Q4CaptureRefusalStats()> prefix_cache_refusals;
     // Unified KV pool scheduler counter. Null when the backend has no unified paged KV pool.
     std::function<uint64_t()> kv_pool_exhausted;
+    // Largest prompt+generation (tokens) the backend's unified KV pool can hold for one request; 0 or a null
+    // function = no limit beyond max_seq. A prompt that cannot fit is the client's input, so it is refused
+    // with HTTP 400 before any response header is sent, and max_tokens is clamped to what remains.
+    std::function<int()> kv_pool_capacity_tokens;
+    // Chunk-level reason for that refusal: what `tokens` positions need against the pool (optional).
+    std::function<std::string(int tokens)> kv_pool_explain;
     bool vision = false;
     int vision_vram_mib = 0;
     int loop_depth = 1;
@@ -117,6 +137,9 @@ struct HttpServerConfig {
                                              int& out_grid_h, int& out_grid_w, int& out_num_tokens,
                                              std::string& err)>;
     VisionProbeFn vision_probe;
+    xe2::responses::HistoryLimits response_history;
+    size_t vision_image_cache_bytes = xe2::Qwen4ImageCache::default_capacity_bytes;
+    std::function<xe2::Qwen4ImageCache::Stats()> vision_image_cache_stats;
     std::string version = XE_SERVE_VERSION;
 };
 

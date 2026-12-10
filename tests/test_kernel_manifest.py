@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 xe-serve contributors
+
 """Keeps hand-written kernel lists in step with the code. No GPU or ocloc needed.
 
-1. install.sh requires exactly the modules kernels/build_all.sh builds.
+1. install.sh lists exactly the required and optional modules kernels/build_all.sh builds.
 2. In a module whose 0-spill gate checks only a prefix list, every kernel that src/ loads is on the list.
 """
 import ast
@@ -13,9 +16,10 @@ ROOT = Path(__file__).resolve().parent.parent
 build = (ROOT / "kernels/build_all.sh").read_text()
 targets = ast.literal_eval(build[build.index("TARGETS = ["):build.index("def ze_info_text")].split("=", 1)[1].strip())
 installed = re.search(r'^KERNEL_STEMS="([^"]*)"', (ROOT / "install.sh").read_text(), re.M).group(1).split()
+optional = re.search(r'^OPTIONAL_KERNEL_STEMS="([^"]*)"', (ROOT / "install.sh").read_text(), re.M).group(1).split()
 
 failures = [f"install.sh and build_all.sh differ on module {s}"
-            for s in sorted({t[0] for t in targets} ^ set(installed))]
+            for s in sorted({t[0] for t in targets} ^ set(installed + optional))]
 
 gated = {t[0]: t[5] for t in targets if not t[4]}
 load = re.compile(r'\b(\w+)\s*=\s*[\w.\->]*load_module\(\s*[^,]+,\s*"(\w+)"')
@@ -44,5 +48,6 @@ if checked == 0:
 for f in sorted(set(failures)):
     print(f"[FAIL] {f}")
 if not failures:
-    print(f"[PASS] {len(installed)} modules listed, {checked} gated kernel lookups covered")
+    print(f"[PASS] {len(installed)} required and {len(optional)} optional modules listed, "
+          f"{checked} gated kernel lookups covered")
 sys.exit(1 if failures else 0)

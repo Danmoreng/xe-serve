@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // CPU model of the SIMD16 DPAS operand layout, not an Intel ISA simulator.
 // Optional argv[1]: raw BF16 [256,2048] rows for a real-weight SQNR check.
 #include "qwen4_dflash_w4.hpp"

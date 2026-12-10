@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #include "qwen4_dflash2.hpp"
 #include "json_mini.hpp"
 #include "qwen4_dflash_w4.hpp"

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #pragma OPENCL FP_CONTRACT OFF
 // Native Qwen4 Vision (27L ViT + 2x2 Merger) & Interleaved 3D M-RoPE OpenCL Kernels
 // Target: Intel Arc Pro B50/B60 (bmg_g21), B65/B70 (bmg_g31), portable SPIR-V

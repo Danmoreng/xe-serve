@@ -1,4 +1,8 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #include "qwen3_dflash2.hpp"
+#include "env_num.hpp"
 #include "qwen3_hybrid_layout.hpp"
 #include "hadamard_signs.hpp"
 #include "json_mini.hpp"
@@ -466,17 +470,15 @@ void Qwen3DFlash2Drafter::init_compact_head(const std::string& vocab_map_path) {
         fixed = read_vocab_map_q3(vocab_map_path, V);
     } else {
         int n_stat = 65536;
-        if (const char* cv = std::getenv("XE_DFLASH_COMPACT_V")) {
-            if (cv[0] != '\0') n_stat = std::clamp(std::atoi(cv), 256, V);
-        }
+        // Strict: XE_DFLASH_COMPACT_V must be an integer in [256, V]. The old atoi()+clamp() silently turned
+        // "abc" into 256 and an oversized value into V, so a typo produced a different head shape than asked.
+        n_stat = (int)env_int("XE_DFLASH_COMPACT_V", n_stat, 256, V);
         n_stat = std::min(n_stat, V);
         fixed.resize((size_t)n_stat);
         std::iota(fixed.begin(), fixed.end(), 0);
     }
     int r_n = 4096;
-    if (const char* rv = std::getenv("XE_DFLASH_RING_V")) {
-        if (rv[0] != '\0') r_n = std::clamp(std::atoi(rv), 256, 32768);
-    }
+    r_n = (int)env_int("XE_DFLASH_RING_V", r_n, 256, 32768);
     static_n_ = (int)fixed.size();
     int hv = ((static_n_ + r_n + 15) / 16) * 16;
     if (hv >= V) {

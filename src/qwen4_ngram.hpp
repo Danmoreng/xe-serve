@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #pragma once
 // Host-resident & Low-RAM NVMe-backed Qwen4 Per-Layer N-gram Embedding (PLE) table & O(1) exact hasher.
 // Supports:
@@ -28,6 +31,8 @@
 //   - mmap: demand-paged mmap + MADV_RANDOM (NO prefault, NO mlock, NO MADV_HUGEPAGE) + high-QD gather
 //   - auto: ram when MemAvailable >= table + 4 GiB (+ the routed-expert mirror when --moe-cache-slots is on), otherwise nvme (fallback mmap if O_DIRECT unavailable)
 
+#include "env_num.hpp"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -42,6 +47,7 @@
 #include <iostream>
 #include <condition_variable>
 #include <functional>
+#include <limits>
 #include <mutex>
 #include <cstddef>
 #include <utility>
@@ -413,9 +419,8 @@ public:
         if (rmode.empty()) {
             if (const char* env_r = std::getenv("XE_NGRAM_RESIDENCY")) rmode = env_r;
         }
-        if (const char* env_c = std::getenv("XE_NGRAM_CACHE_MB")) {
-            long v = std::strtol(env_c, nullptr, 10);
-            if (v >= 16 && v <= 16384) cache_mb = (size_t)v;
+        if (std::getenv("XE_NGRAM_CACHE_MB") != nullptr) {
+            cache_mb = (size_t)env_int("XE_NGRAM_CACHE_MB", (long long)cache_mb, 16, 16384);
         }
         Qwen4NgramResidency req_mode = parse_residency(rmode);
 
@@ -465,6 +470,30 @@ public:
             float centroids[16];
             std::memcpy(centroids, hdr.reserved, sizeof(centroids));
             for (int i = 0; i < 16; ++i) lm4_lut_bf16[i] = f32_to_bf16_rn(centroids[i]);
+        }
+        // Fail closed on the row count before it is multiplied by anything. num_rows and row_bytes both come
+        // from the file header, so `kDataOffset + num_rows * row_bytes` can wrap to a small value: a 4096-byte
+        // file declaring num_rows = 2^63 passes a wrapped truncation test, mmap() then maps one page while every
+        // gather indexes rows out to 2^63 * row_bytes -> out-of-bounds read. Bound the row count by the bytes the
+        // file actually holds, in division form, so no untrusted product is ever computed.
+        if (num_rows == 0) {
+            close();
+            throw std::runtime_error("Fail-closed: Qwen4NgramTable num_rows == 0 in " + path);
+        }
+        if (row_bytes == 0) {
+            close();
+            throw std::runtime_error("Fail-closed: Qwen4NgramTable row_bytes == 0 in " + path);
+        }
+        const uint64_t data_bytes = (uint64_t)st.st_size - (uint64_t)kDataOffset;
+        if (num_rows > data_bytes / (uint64_t)row_bytes) {
+            close();
+            throw std::runtime_error("Fail-closed: Qwen4NgramTable num_rows=" + std::to_string(num_rows) +
+                                     " x row_bytes=" + std::to_string(row_bytes) + " needs more bytes than " + path +
+                                     " holds (" + std::to_string(data_bytes) + " data bytes)");
+        }
+        if (num_rows > (std::numeric_limits<uint64_t>::max() - (uint64_t)kDataOffset) / (uint64_t)row_bytes) {
+            close();
+            throw std::runtime_error("Fail-closed: Qwen4NgramTable byte size overflows uint64 for " + path);
         }
         uint64_t expected_bytes = kDataOffset + num_rows * (uint64_t)row_bytes;
         if ((uint64_t)st.st_size < expected_bytes) {

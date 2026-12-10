@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
+// GPU-free checks for the Qwen4 verify-row budget (src/qwen4_verify_rows.hpp).
+//
+//   g++ -std=c++20 -O2 -Wall -Wextra -Werror -Isrc tests/test_qwen4_verify_rows_cpu.cpp -o /tmp/test_q4_verify_rows && /tmp/test_q4_verify_rows
+//
+// Regression for GitHub issue #55: two DFlash slots with K=7 verify 16 rows in one batch. Rows 9..16 must run the
+// exact-M=1 kernels, and no speculative batch may exceed 16 rows, otherwise paired greedy output differs from serial.
+#include "qwen4_verify_rows.hpp"
+
+#include <algorithm>
+#include <cstdio>
+#include <string>
+
+static int g_failed = 0;
+
+static void check(const std::string& name, bool ok) {
+    std::printf("[%s] %s\n", ok ? "PASS" : "FAIL", name.c_str());
+    if (!ok) ++g_failed;
+}
+
+int main() {
+    using namespace xe2;
+
+    bool exact_range = true;
+    for (int rows = 1; rows <= 32; ++rows) {
+        const bool want = rows >= 9 && rows <= 16;
+        exact_range &= (q4_verify_exact_m1(true, rows) == want);
+        exact_range &= !q4_verify_exact_m1(false, rows);  // serial multi-slot decode never takes the exact path
+    }
+    check("exact_m1 is set for verify batches of 9..16 rows only", exact_range);
+
+    // Plain batched decode (no speculation) at --max-concurrent 9..32: a 9-row step ran the non-exact M > 8
+    // PLE, Hyper-Connection and MoE kernels and every copy of one prompt differed from serial greedy (ndiff 9/9).
+    bool plain_range = true;
+    for (int rows = 1; rows <= 32; ++rows) plain_range &= (q4_plain_exact_m1(rows) == (rows > 8));
+    check("plain decode takes the exact path for every step wider than 8 rows", plain_range);
+
+    check("16 rows are one slice", q4_exact_row_slices(16) == 1 && q4_exact_row_slice(16, 0).rows == 16);
+    check("17 rows split 9 + 8", q4_exact_row_slice(17, 0).begin == 0 && q4_exact_row_slice(17, 0).rows == 9 &&
+                                     q4_exact_row_slice(17, 1).begin == 9 && q4_exact_row_slice(17, 1).rows == 8);
+    check("32 rows split 16 + 16", q4_exact_row_slices(32) == 2 && q4_exact_row_slice(32, 1).begin == 16 &&
+                                       q4_exact_row_slice(32, 1).rows == 16);
+    check("an out-of-range slice is empty", q4_exact_row_slice(17, 2).rows == 0 && q4_exact_row_slice(0, 0).rows == 0);
+    bool tiles = true;
+    for (int rows = 1; rows <= 64; ++rows) {
+        int next = 0;
+        const int n = q4_exact_row_slices(rows);
+        tiles &= n == (rows + 15) / 16;
+        for (int g = 0; g < n; ++g) {
+            const Q4RowSlice sl = q4_exact_row_slice(rows, g);
+            tiles &= sl.begin == next && sl.rows >= 1 && sl.rows <= kQ4ExactVerifyRows;
+            tiles &= sl.rows * n >= rows - n && sl.rows * n <= rows + n;  // near-equal widths
+            next += sl.rows;
+        }
+        tiles &= next == rows;
+    }
+    check("slices of 1..64 rows tile the batch in order, each 1..16 rows wide", tiles);
+
+    check("2 slots x K=7 (16 rows) fit: cap 7", q4_spec_draft_cap(16, 2, 2) == 7);
+    check("3 slots: cap 4 (15 rows)", q4_spec_draft_cap(16, 3, 3) == 4);
+    check("4 slots: cap 3 (16 rows)", q4_spec_draft_cap(16, 4, 4) == 3);
+    check("one drafting slot next to a plain slot: cap 14 (callers clamp to the drafter limit)", q4_spec_draft_cap(16, 2, 1) == 14);
+    check("an engine buffer of 32 rows does not raise the cap above 16 rows", q4_spec_draft_cap(32, 4, 4) == 3);
+    check("an engine buffer of 8 rows keeps the old limit", q4_spec_draft_cap(8, 2, 2) == 3);
+    check("no drafting slot: cap 0", q4_spec_draft_cap(16, 2, 0) == 0);
+    check("no room left: cap 0", q4_spec_draft_cap(4, 4, 4) == 0);
+
+    bool within = true, maximal = true;
+    for (int buffer : {8, 12, 16, 24, 32}) {
+        for (int slots = 1; slots <= 4; ++slots) {
+            for (int drafting = 1; drafting <= slots; ++drafting) {
+                const int cap = q4_spec_draft_cap(buffer, slots, drafting);
+                const int rows = slots + cap * drafting;
+                within &= rows <= kQ4ExactVerifyRows && rows <= buffer;
+                const int more = slots + (cap + 1) * drafting;
+                maximal &= more > kQ4ExactVerifyRows || more > buffer;
+            }
+        }
+    }
+    check("slots + cap x drafting never exceeds 16 rows or the engine buffer", within);
+    check("the cap is the largest draft depth that stays in range", maximal);
+
+    // Batched MTP (src/main.cpp run_mtp_round): --max-concurrent 3 --mtp-k 3 sized a 12-row engine batch and
+    // verified 12 rows on the non-exact kernels; C=5..8 at K=3 sized 20..32 rows, past every exact kernel.
+    // Serving sizes the batch as min(16, C*(K+1)) and admits at most min(batch, 16) / 2 slots.
+    check("MTP C=3 K=3 keeps K=3 (12 rows)", q4_spec_draft_cap(std::min(16, 3 * 4), 3, 3) >= 3);
+    check("MTP C=4 K=3 keeps K=3 (16 rows)", q4_spec_draft_cap(std::min(16, 4 * 4), 4, 4) == 3);
+    check("MTP C=5 K=3 caps at K=2 (15 rows)", q4_spec_draft_cap(std::min(16, 5 * 4), 5, 5) == 2);
+    check("MTP C=8 K=3 caps at K=1 (16 rows)", q4_spec_draft_cap(std::min(16, 8 * 4), 8, 8) == 1);
+    bool mtp_within = true;
+    for (int c = 2; c <= 32; ++c) {
+        for (int k = 1; k <= 7; ++k) {
+            const int buffer = std::max({8, c, std::min(16, c * (k + 1))});
+            if (c > std::min(buffer, kQ4ExactVerifyRows) / 2) continue;  // batched MTP declines; plain decode
+            for (int primed = 1; primed <= c; ++primed) {
+                const int cap = q4_spec_draft_cap(buffer, c, primed);
+                const int rows = c + primed * (cap < k ? cap : k);
+                mtp_within &= rows <= kQ4ExactVerifyRows && rows <= buffer;
+            }
+        }
+    }
+    check("every batched MTP round (C=2..8, K=1..7, any primed subset) stays within 16 rows", mtp_within);
+
+    // A prompt chunk of 9..16 tokens ran the decode kernels when --max-concurrent / the draft depth raised the
+    // decode batch to 16, and the prefill kernels on a serial server (batch 8): greedy output changed with the server
+    // flags. A prompt chunk must pick its kernels exactly as the serial engine does, whatever the decode batch.
+    bool prefill_serial = true, decode_full = true;
+    for (int batch = 1; batch <= 32; ++batch) {
+        const int serial = batch < 8 ? batch : 8;  // the engine clamps a serial server's decode batch to 8
+        prefill_serial &= q4_step_decode_rows(false, batch) == q4_step_decode_rows(false, serial);
+        decode_full &= q4_step_decode_rows(true, batch) == batch;
+    }
+    check("a prompt chunk uses the serial decode/prefill threshold for every decode batch", prefill_serial);
+    check("decode and verify steps keep the whole decode batch", decode_full);
+    check("serial server: a 12-token prompt runs the prefill kernels", 12 > q4_step_decode_rows(false, 8));
+    check("C=4 MTP K=3 server: a 12-token prompt still runs the prefill kernels", 12 > q4_step_decode_rows(false, 16));
+    check("C=4 MTP K=3 server: a 16-row verify runs the decode kernels", 16 <= q4_step_decode_rows(true, 16));
+
+    std::printf("%s\n", g_failed ? "FAILED" : "ALL PASS");
+    return g_failed ? 1 : 0;
+}

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #include "qwen4_ngram.hpp"
 #include "safetensors.hpp"
 #include <fstream>

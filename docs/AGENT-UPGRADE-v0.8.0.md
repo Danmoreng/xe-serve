@@ -126,7 +126,7 @@ Recommended defaults, verified contexts, and exact measurement provenance (alway
 
 | Card | Recommended Model (`v0.8.0`) | Verified Context | Observed Speed & Measurement Reference |
 |---|---|---|---|
-| **1× Arc B570 (`10 GB`)** | `Gemma-4 12B Dense` (`8.82 GiB` resident) or `Qwen4-35B-A3B-XeBit4.3` | `32K` (`64K–128K` Qwen4 w/ `--kv-quant int8`) | `~60–75 tok/s` derived (`v0.6.0` B70 `--vram-cap 9.2 GiB` fit; needs native B570 test) |
+| **1× Arc B570 (`10 GB`)** | `Gemma-4 12B Dense` (`8.82 GiB` resident) or `Qwen4-35B-A3B-XeBit4.3` | `32K` (`64K–128K` Qwen4 w/ `--kv-quant int8`) | `~60–75 tok/s` derived (`v0.6.0` B70 `--vram-cap 9.2` fit; needs native B570 test) |
 | **1× Arc B580 (`12 GB`)** | `Qwen4-35B-A3B-XeBit4.3` (`--moe-cache-slots auto`) or `Gemma-4 12B Dense` | `32K` BF16 · `128K` INT8 KV | **Native `v0.6.0` (`#43`, `@vogeligor-oss`):** `68–72 tok/s` (`0–32K`), `59.2 tok/s` @ `119K`, up to `97.5 tok/s` DFlash-2 |
 | **1× Arc Pro B50 (`16 GB`)** | `Qwen4-35B-A3B-XeBit4.3` (`--moe-host-gb 14`) or `Gemma-4 12B Dense` | `64K` BF16 · `128K+` INT8 KV | **Native `v0.6.0` (`#40`, `@VisorDTE`):** `39–44 tok/s` flat (`1.5K–64K`), `4,017 tok/s` eff. prefill on 82-req RAG |
 | **1× Arc Pro B60 (`24 GB`)** | `Qwen4-35B-A3B-XeBit4.3` or `XeBit4.9` (100% resident) | `224K` (`4.3`) / `112–128K` (`4.9`) | **Native `v0.4.1/v0.4.2` (`#3`, `@jds1-ai`):** `95–105 tok/s` plain · `170 tok/s` DFlash-2 |

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #pragma once
 #include "sampling_params.hpp"
 #include "sampler_logprobs.hpp"
@@ -21,9 +24,11 @@ class Sampler {
     TokenLogprobInfo report_;
 
     const float* adjusted(const float* logits, int vocab, const SamplingParams& p) {
-        if (!p.has_penalties()) return logits;
+        const bool suppress = p.suppressed_token_id >= 0 && p.suppressed_token_id < vocab;
+        if (!p.has_penalties() && !suppress) return logits;
         adjusted_logits_.assign(logits, logits + vocab);
         penalties_.apply_to_logits(adjusted_logits_.data(), vocab, p);
+        if (suppress) adjusted_logits_[(size_t)p.suppressed_token_id] = -std::numeric_limits<float>::infinity();
         return adjusted_logits_.data();
     }
 

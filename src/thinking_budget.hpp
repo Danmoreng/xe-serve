@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #pragma once
 // Opt-in hard token budget for model reasoning blocks (RFC #24: --thinking-token-budget).
 //

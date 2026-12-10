@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // CPU-only regression for Issue #48: a tool call that starts before </think>.
 //
 // Qwen4 sometimes opens <tool_call> without closing its reasoning block first. The reasoning splitter used

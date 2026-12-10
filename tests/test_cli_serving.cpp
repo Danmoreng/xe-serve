@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #include "../src/cli_config.hpp"
 #include "../src/cli_repl.hpp"
 #include "../src/qwen4_prefill_checkpoint.hpp"
@@ -116,6 +119,23 @@ int main() {
             std::vector<std::string>{"exe", "--dflash", "--vision", "/vision", "--loop-adapter", "/loop"}));
     std::ofstream(config) << R"({"dflash":false,"vision":true,"loop":false})";
     assert((merge({"exe", "--config", config, "--no-vision"}) == std::vector<std::string>{"exe", "--no-vision"}));
+    // --vision-residency <vram|ram> takes one string value: a JSON config spells it as a string, the CLI overrides it,
+    // and a config that spells it as any other JSON type is rejected. The value itself is checked by the server.
+    std::ofstream(config) << R"({"vision_residency":"ram","max_tokens":5})";
+    assert((merge({"exe", "--config", config}) ==
+            std::vector<std::string>{"exe", "--max-tokens", "5", "--vision-residency", "ram"}));
+    assert((merge({"exe", "--config", config, "--vision-residency", "vram"}) ==
+            std::vector<std::string>{"exe", "--max-tokens", "5", "--vision-residency", "vram"}));
+    assert((merge({"exe", "--config", config, "--no-vision"}) ==
+            std::vector<std::string>{"exe", "--max-tokens", "5", "--vision-residency", "ram", "--no-vision"}));
+    assert((merge({"exe", "--vision-residency", "ram", "--prompt", "hi"}) ==
+            std::vector<std::string>{"exe", "--vision-residency", "ram", "--prompt", "hi"}));
+    for (const char* invalid : {R"({"vision_residency":true})", R"({"vision_residency":1})", R"({"vision_residency":null})"}) {
+        std::ofstream(config) << invalid;
+        bool rejected = false;
+        try { merge({"exe", "--config", config}); } catch (const std::invalid_argument&) { rejected = true; }
+        assert(rejected);
+    }
     std::ofstream(config) << R"({"dflash_model":"/draft","loop_adapter":"/loop"})";
     assert((merge({"exe", "--config", config}) ==
             std::vector<std::string>{"exe", "--dflash-model", "/draft", "--loop-adapter", "/loop"}));

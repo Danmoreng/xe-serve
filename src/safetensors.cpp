@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #include "safetensors.hpp"
 #include "json_mini.hpp"
 #ifndef XE_SAFETENSORS_CPU_ONLY
@@ -326,19 +329,36 @@ void SafetensorsStore::open_file(const std::string& path) {
             throw std::runtime_error("Corrupt safetensors header length in " + path);
         }
         JsonVal hdr = JsonParser::parse(reinterpret_cast<const char*>(ptr + 8), (size_t)hlen);
+        if (hdr.type != JsonVal::Object) {
+            throw std::runtime_error("safetensors header is not a JSON object in " + path);
+        }
         const uint8_t* data_base = ptr + 8 + hlen;
         const uint64_t data_sz = (uint64_t)(fsz - 8 - hlen);
 
         for (const auto& kv : hdr.obj) {
             if (kv.first == "__metadata__") continue;
             const auto& info = kv.second;
+            if (info.type != JsonVal::Object) {
+                throw std::runtime_error("safetensors tensor entry is not a JSON object: " + kv.first);
+            }
+            // Fail closed on field types. JsonVal::as_int()/as_str() coerce (a string or a fraction becomes a
+            // number, a non-string dtype becomes ""), which would turn a structurally invalid header into an
+            // accepted tensor with invented dimensions.
+            const JsonVal& dtv = info.at("dtype");
+            if (dtv.type != JsonVal::String || dtv.str.empty()) {
+                throw std::runtime_error("safetensors tensor '" + kv.first + "' has a non-string or empty dtype");
+            }
             TensorView tv;
-            tv.dtype = info.at("dtype").as_str();
+            tv.dtype = dtv.str;
             size_t item_sz = dtype_itemsize(tv.dtype);
 
+            const JsonVal& shp = info.at("shape");
+            if (shp.type != JsonVal::Array) {
+                throw std::runtime_error("safetensors tensor '" + kv.first + "' shape is not an array");
+            }
             size_t numel = 1;
-            for (const auto& d : info.at("shape").arr) {
-                int64_t dim = d.as_int();
+            for (const auto& d : shp.arr) {
+                int64_t dim = d.req_int("shape of " + kv.first);
                 if (dim < 0) throw std::runtime_error("Negative shape dim in tensor: " + kv.first);
                 if (dim > 0 && numel > std::numeric_limits<size_t>::max() / (size_t)dim) {
                     throw std::runtime_error("Shape overflow in tensor: " + kv.first);
@@ -351,12 +371,12 @@ void SafetensorsStore::open_file(const std::string& path) {
             }
             size_t expected_bytes = numel * item_sz;
 
-            const auto& offs = info.at("data_offsets").arr;
-            if (offs.size() != 2) {
+            const auto& offs = info.at("data_offsets");
+            if (offs.type != JsonVal::Array || offs.arr.size() != 2) {
                 throw std::runtime_error("Invalid data_offsets array size in tensor: " + kv.first);
             }
-            int64_t off0_s = offs[0].as_int();
-            int64_t off1_s = offs[1].as_int();
+            int64_t off0_s = offs.arr[0].req_int("data_offsets[0] of " + kv.first);
+            int64_t off1_s = offs.arr[1].req_int("data_offsets[1] of " + kv.first);
             if (off0_s < 0 || off1_s < off0_s || (uint64_t)off1_s > data_sz) {
                 throw std::runtime_error("Out-of-bounds data_offsets in tensor: " + kv.first);
             }

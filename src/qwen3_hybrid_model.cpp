@@ -1,9 +1,13 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #include "qwen3_hybrid_model.hpp"
+#include "host_util.hpp"
+#include "loader_common.hpp"
 #include "vram_reserve.hpp"
 #include "qwen4_model.hpp"
 #include "hadamard_signs.hpp"
 #include "json_mini.hpp"
-#include "qwen4_model.hpp"
 #include "qwen4_topk_merge.hpp"
 #include <algorithm>
 #include <chrono>
@@ -33,14 +37,6 @@ inline float bf16_to_f32_host(uint16_t b) {
     return f;
 }
 
-// Round to nearest even, as torch / numpy do when casting float32 to bfloat16.
-inline uint16_t f32_to_bf16_host(float f) {
-    uint32_t u;
-    std::memcpy(&u, &f, 4);
-    uint32_t lsb = (u >> 16) & 1u;
-    return (uint16_t)((u + 0x7FFFu + lsb) >> 16);
-}
-
 struct StagingBuf {
     L0Runtime& l0;
     SafetensorsStore::H2DStream& stream;
@@ -55,32 +51,6 @@ struct StagingBuf {
         cap = need;
     }
 };
-
-void check_tensor(const TensorView& tv, const std::string& name,
-                  const char* dtype, std::initializer_list<int64_t> shape) {
-    if (tv.dtype != dtype) {
-        throw std::runtime_error("Fail-closed dtype mismatch for " + name +
-                                 ": expected " + dtype + ", got " + tv.dtype);
-    }
-    if (tv.shape.size() != shape.size()) {
-        throw std::runtime_error("Fail-closed rank mismatch for " + name);
-    }
-    size_t idx = 0, elem = 1;
-    for (int64_t s : shape) {
-        if (tv.shape[idx] != s) {
-            throw std::runtime_error("Fail-closed shape mismatch for " + name +
-                                     " dim " + std::to_string(idx) + ": expected " +
-                                     std::to_string(s) + ", got " + std::to_string(tv.shape[idx]));
-        }
-        elem *= (size_t)s;
-        ++idx;
-    }
-    size_t bpe = (tv.dtype == "F32" || tv.dtype == "I32") ? 4 :
-                 (tv.dtype == "BF16" || tv.dtype == "F16" || tv.dtype == "I16") ? 2 : 1;
-    if (tv.nbytes != elem * bpe) {
-        throw std::runtime_error("Fail-closed byte-size mismatch for " + name);
-    }
-}
 
 void* upload_bf16(L0Runtime& l0, const SafetensorsStore& st, const std::string& name, size_t expected_elems,
                   SafetensorsStore::H2DStream* stream = nullptr) {
@@ -118,7 +88,7 @@ void* upload_as_bf16(L0Runtime& l0, const SafetensorsStore& st, const std::strin
         float f;
         std::memcpy(&f, tv.data + i * 4, 4);
         if (!std::isfinite(f)) throw std::runtime_error("Fail-closed non-finite value in " + name);
-        tmp[i] = f32_to_bf16_host(f);
+        tmp[i] = f32_to_bf16_rn(f);
     }
     void* dev = l0.alloc_device(expected_elems * 2, 64);
     l0.h2d(dev, tmp.data(), expected_elems * 2);
@@ -364,7 +334,7 @@ inline uint16_t f16_to_bf16_host(uint16_t h) {
     }
     float f = 0.0f;
     std::memcpy(&f, &f32_bits, 4);
-    return f32_to_bf16_host(f);
+    return f32_to_bf16_rn(f);
 }
 
 std::vector<uint16_t> read_tv_bf16_2d(const SafetensorsStore& st, const std::string& name,
@@ -411,7 +381,7 @@ Qwen3HybridEngine::Qwen3HybridEngine(L0Runtime& l0, const std::string& kernel_di
     : l0_(l0), max_seq_(max_seq), kv_quant_(kv_quant), shard_(shard), model_dir_(model_dir), mtp_weights_path_(mtp_weights_path) {
     auto t0 = std::chrono::steady_clock::now();
     load_kernels(kernel_dir);
-    load_config_and_weights(model_dir);
+    load_config_and_weights(model_dir, kernel_dir);
     alloc_scratch_and_kv(prefill_chunk, auto_vram_bytes);
     reset_state();
     if (cfg_.has_mtp && shard_.rank == 0) ensure_lm_head_i8();
@@ -444,7 +414,6 @@ void Qwen3HybridEngine::load_kernels(const std::string& kernel_dir) {
     mod_gdn_ = l0_.load_module(kernel_dir, "qwen3_gdn", "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
     mod_dec_ = l0_.load_module(kernel_dir, "hf_int4_kernels_decode128", "-cl-std=CL3.0 -cl-mad-enable");
     mod_xmx_ = l0_.load_module(kernel_dir, "hf_int4_kernels", "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread");
-    mod_i8_128_ = l0_.load_module(kernel_dir, "qwen4_i8_tiers_decode128", "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt");
 
     k_embed_           = l0_.get_kernel(mod_xe2_, "embed_lookup_scale_bf16");
     k_res_add_         = l0_.get_kernel(mod_xe2_, "residual_add_bf16");
@@ -564,7 +533,8 @@ void Qwen3HybridEngine::load_kernels(const std::string& kernel_dir) {
     }
 }
 
-void Qwen3HybridEngine::load_config_and_weights(const std::string& model_dir) {
+void Qwen3HybridEngine::load_config_and_weights(const std::string& model_dir,
+                                               const std::string& kernel_dir) {
     std::ifstream ifs(model_dir + "/config.json");
     if (!ifs) throw std::runtime_error("Cannot open " + model_dir + "/config.json");
     std::string txt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
@@ -623,6 +593,25 @@ void Qwen3HybridEngine::load_config_and_weights(const std::string& model_dir) {
         (cfg_.gdn_num_v_heads % cfg_.gdn_num_k_heads) != 0 ||
         (cfg_.num_heads % cfg_.num_kv_heads) != 0 || (cfg_.num_heads / cfg_.num_kv_heads) > 16) {
         throw std::runtime_error("Unsupported Qwen3Hybrid geometry for compiled kernels (ADR-006)");
+    }
+
+    if (const char* shared = std::getenv("XE_Q3_VERIFY_SHARED_KV");
+        shared != nullptr && shared[0] == '1' && shared[1] == '\0') {
+        if (kv_quant_ != Q3KvQuant::Bf16 || shard_.size != 1) {
+            throw std::runtime_error("XE_Q3_VERIFY_SHARED_KV=1 requires BF16 KV on one GPU");
+        }
+        if (cfg_.num_heads != 24 || cfg_.num_kv_heads != 4 || cfg_.head_dim != 256) {
+            throw std::runtime_error("XE_Q3_VERIFY_SHARED_KV=1 requires Q=24, KV=4, head_dim=256");
+        }
+        try {
+            auto module = l0_.load_module(kernel_dir, "qwen3_verify_shared_kv");
+            k_attn_verify_shared_kv_ = l0_.get_kernel(module, "q3_attn_verify_shared_kv");
+        } catch (const std::runtime_error& e) {
+            throw std::runtime_error(
+                std::string("XE_Q3_VERIFY_SHARED_KV=1: ") + e.what() +
+                "\nBuild the module with ONLY_STEMS=qwen3_verify_shared_kv bash kernels/build_all.sh.");
+        }
+        std::printf("[qwen3_hybrid] Shared-KV Verify enabled (XE_Q3_VERIFY_SHARED_KV=1)\n");
     }
 
     global_.H   = cfg_.hidden_size;
@@ -1729,6 +1718,11 @@ void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm
                                d_q_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, d_positions_,
                                d_mid_o_, d_mid_ml_, d_attn_out_,
                                Hq, Hkv, D, num_splits, sliding_window, ring_cap, attn_scale);
+                } else if (is_verify && M >= 2 && M <= 8 && k_attn_verify_shared_kv_ != nullptr) {
+                    l0_.launch(k_attn_verify_shared_kv_, (uint32_t)num_splits, (uint32_t)Hkv,
+                               (uint32_t)((M + 1) / 2), 96, 1, 1,
+                               d_q_, lw.k_cache, lw.v_cache, d_positions_,
+                               d_mid_o_, d_mid_ml_, d_attn_out_, M, num_splits, attn_scale);
                 } else {
                     l0_.launch(k_attn_dec_, (uint32_t)num_splits, (uint32_t)Hkv, (uint32_t)M,
                                (uint32_t)(gqa * 16), 1, 1,
@@ -2150,16 +2144,6 @@ void Qwen3HybridEngine::forward_batch_tp(const int* tok_ids, const int* position
     const int rows = M <= max_decode_batch_ ? M : 1;
     merge_candidates(rows, merged_val_, merged_idx_, out_next_tokens ? out_next_tokens + M - rows : nullptr);
     if (dump_last_logits) read_logits_rows(dump_last_logits, rows - 1, 1);
-}
-
-bool Qwen3HybridEngine::ensure_host_embeddings() {
-    if (shard_.rank != 0 || embed_tokens_ == nullptr) return false;
-    if (!h_embed_tokens_.empty()) return true;
-    drain_deferred();
-    h_embed_tokens_.resize((size_t)cfg_.vocab_size * (size_t)cfg_.hidden_size);
-    l0_.d2h(h_embed_tokens_.data(), embed_tokens_, h_embed_tokens_.size() * sizeof(uint16_t));
-    l0_.sync();
-    return true;
 }
 
 bool Qwen3HybridEngine::ensure_lm_head_i8() {

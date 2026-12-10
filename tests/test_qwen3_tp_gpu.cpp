@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // Native two-card integration gate. Run once per head format (default BF16,
 // XE_Q3_INT8_HEAD=1 for W8A16). Needs the current kernel pack and a Qwen3 checkpoint.
 //   cmake --build build --target test_qwen3_tp_gpu -j

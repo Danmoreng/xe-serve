@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #include "http_server.hpp"
 #include "thinking_budget.hpp"
 #include "qwen4_vision.hpp"
@@ -41,6 +44,7 @@
 #include <optional>
 #include <set>
 #include <sstream>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 
@@ -76,11 +80,50 @@ bool send_str(int fd, const std::string& s) {
     return send_all(fd, s.data(), s.size());
 }
 
-std::string build_cors_headers(const std::string& cors_origin) {
+// Request headers a browser may send cross-origin. The official OpenAI and Anthropic SDKs add the
+// x-stainless-* family (platform, runtime, retry, timeout), anthropic-* and openai-* headers to every call,
+// so a preflight that omits them blocks the SDK before the request is made. Access-Control-Allow-Headers
+// has no prefix wildcard, so a preflight echoes the requested names once every one of them is allowed.
+const char* const kCorsDefaultHeaders =
+    "Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta, anthropic-dangerous-direct-browser-access, "
+    "openai-organization, openai-project";
+
+bool cors_header_allowed(const std::string& lower_name) {
+    static const char* const exact[] = {"content-type", "authorization", "x-api-key", "anthropic-version", "anthropic-beta",
+                                        "anthropic-dangerous-direct-browser-access", "openai-organization", "openai-project"};
+    for (const char* e : exact) if (lower_name == e) return true;
+    constexpr std::string_view stainless = "x-stainless-";
+    if (lower_name.size() <= stainless.size() || lower_name.compare(0, stainless.size(), stainless) != 0) return false;
+    for (char c : lower_name) {
+        if (!(std::islower((unsigned char)c) || std::isdigit((unsigned char)c) || c == '-')) return false;
+    }
+    return true;
+}
+
+// Value for Access-Control-Allow-Headers on a preflight: the requested list when every name is allowed,
+// else the fixed list (the browser then refuses the unlisted header, as before).
+std::string cors_preflight_allow_headers(const std::string& requested) {
+    std::string echoed;
+    std::istringstream names(requested);
+    std::string name;
+    while (std::getline(names, name, ',')) {
+        const size_t b = name.find_first_not_of(" \t"), e = name.find_last_not_of(" \t");
+        if (b == std::string::npos) continue;
+        name = name.substr(b, e - b + 1);
+        if (!cors_header_allowed(to_lower_ascii(name))) return kCorsDefaultHeaders;
+        echoed += (echoed.empty() ? "" : ", ") + name;
+    }
+    return echoed.empty() ? std::string(kCorsDefaultHeaders) : echoed;
+}
+
+// The origin is whatever --cors-origin names, unchanged; with none configured no CORS header is sent.
+std::string build_cors_headers(const std::string& cors_origin, const std::string& allow_headers = kCorsDefaultHeaders,
+                               bool preflight = false) {
     if (cors_origin.empty()) return "";
     return "Access-Control-Allow-Origin: " + cors_origin + "\r\n"
-           "Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta\r\n"
-           "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
+           "Access-Control-Allow-Headers: " + allow_headers + "\r\n"
+           "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n" +
+           (preflight ? "Access-Control-Max-Age: 600\r\nVary: Access-Control-Request-Headers\r\n" : "");
 }
 
 bool send_http_body(int fd, int status, const char* status_text, const std::string& body,
@@ -166,22 +209,35 @@ bool send_sse_headers(int fd, const std::string& cors_origin) {
 
 using xe2::HttpRequest;
 
+bool is_health_path(const std::string& path) { return path == "/health" || path == "/v1/health"; }
+
+// Routes that answer without credentials even when --api-key is set: CORS preflight and the health probe.
+bool is_public_route(const HttpRequest& req) {
+    return req.method == "OPTIONS" || (req.method == "GET" && is_health_path(req.path));
+}
+
 constexpr size_t kMaxHeaderBytes = 64 * 1024;
 constexpr size_t kMaxBodyBytes = 16 * 1024 * 1024;
-// Total budget for reading one request (headers + body). The per-recv socket timeout alone lets a
-// trickle feed hold a worker thread for as long as it likes; this bounds it.
-constexpr double kMaxRequestReadSeconds = 300.0;
+// Budgets for reading one request. The per-recv socket timeout alone lets a trickle feed hold a worker
+// thread for as long as it likes; these bound it (HttpServerConfig documents the defaults).
+struct ReadLimits {
+    double header_seconds = 15.0;  // until the request line and headers are complete
+    double request_seconds = 300.0; // until the body is complete (counted from the start of the read)
+};
 
 // Returns 0 on success, or HTTP status code (400/408/413, 503 while the server is stopping) on error.
-int read_http_request(int fd, HttpRequest& req, std::string& read_ahead, size_t max_body_bytes = kMaxBodyBytes) {
+int read_http_request(int fd, HttpRequest& req, std::string& read_ahead, size_t max_body_bytes = kMaxBodyBytes,
+                      const std::string& api_key = "", const ReadLimits& limits = {}) {
     std::string raw;
     raw.swap(read_ahead);
     raw.reserve(4096);
     char buf[4096];
     size_t hdr_end = raw.find("\r\n\r\n");
     const auto t_start = std::chrono::steady_clock::now();
+    bool headers_done = false;
     auto read_expired = [&]() {
-        return std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count() > kMaxRequestReadSeconds;
+        const double budget = headers_done ? limits.request_seconds : limits.header_seconds;
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count() > budget;
     };
     // Waits for the next bytes in short slices so a shutdown is noticed even when the peer never
     // sends anything (a blocking recv would hold its thread, and the drain, for the socket timeout).
@@ -211,6 +267,7 @@ int read_http_request(int fd, HttpRequest& req, std::string& read_ahead, size_t 
         if (hdr_end == std::string::npos && raw.size() > kMaxHeaderBytes) return 413;
     }
     if (hdr_end > kMaxHeaderBytes) return 413;
+    headers_done = true;
 
     std::string hdr_block = raw.substr(0, hdr_end);
     std::string rest = raw.substr(hdr_end + 4);
@@ -236,6 +293,15 @@ int read_http_request(int fd, HttpRequest& req, std::string& read_ahead, size_t 
     }
     if (auto it = req.headers.find("connection"); it != req.headers.end())
         req.keep_alive = req.keep_alive && !xe2::connection_closes(it->second);
+
+    // A caller that cannot authenticate never gets its body buffered: one announced 64 MiB upload that
+    // is never sent used to hold a worker for the whole read budget. The handler sees the same
+    // headers, answers 401 and closes the connection.
+    if (!api_key.empty() && !is_public_route(req) && !xe2::proto::is_authorized_headers(req.headers, api_key)) {
+        read_ahead.clear();
+        req.keep_alive = false;
+        return 0;
+    }
 
     auto te_it = req.headers.find("transfer-encoding");
     bool is_chunked = te_it != req.headers.end();
@@ -852,7 +918,7 @@ bool extract_message_content(const JsonVal& content_val, bool vision_enabled,
                             err = "Chat content part type 'image_url' is not supported (this server is text only)";
                             return false;
                         }
-                        std::string url;
+                        std::string_view url;
                         if (part.has("image_url")) {
                             const auto& iu = part.at("image_url");
                             if (iu.type == JsonVal::String) url = iu.str;
@@ -894,12 +960,39 @@ bool extract_message_content(const JsonVal& content_val, bool vision_enabled,
     return true;
 }
 
+// Scalar request knobs. Absent and null mean "use the default"; any other JSON type is a client bug
+// and is refused. Falling back to the default hid it: "stream":"true" returned a plain body and
+// "max_tokens":"64" generated up to the context limit.
+bool read_optional_bool(const JsonVal& obj, const char* key, bool& out, bool& present, std::string& err) {
+    present = false;
+    if (!obj.has(key) || obj.at(key).type == JsonVal::Null) return true;
+    if (obj.at(key).type != JsonVal::Bool) {
+        err = std::string(key) + " must be a boolean";
+        return false;
+    }
+    out = obj.at(key).b;
+    present = true;
+    return true;
+}
+
+bool check_optional_number(const JsonVal& obj, const char* key, std::string& err) {
+    if (!obj.has(key) || obj.at(key).type == JsonVal::Null || obj.at(key).type == JsonVal::Number) return true;
+    err = std::string(key) + " must be a number";
+    return false;
+}
+
 // Resolves a request's thinking controls into chat-template options. Any explicit "off" wins over any
 // "on": a client that disables thinking never pays for it because of an effort word, and an effort of
 // off/none/false/0 wins over enable_thinking=true.
 //   effort source : reasoning_effort > reasoning.effort (OpenRouter style) > chat_template_kwargs.reasoning_effort
 //   switch source : enable_thinking > chat_template_kwargs.enable_thinking (JSON booleans only)
-void parse_thinking_options(const JsonVal& body, bool default_thinking, ThinkEffort default_effort, ChatTemplateOptions& opt) {
+bool parse_thinking_options(const JsonVal& body, bool default_thinking, ThinkEffort default_effort,
+                            ChatTemplateOptions& opt, std::string& err) {
+    if (body.has("chat_template_kwargs") && body.at("chat_template_kwargs").type != JsonVal::Null &&
+        body.at("chat_template_kwargs").type != JsonVal::Object) {
+        err = "chat_template_kwargs must be an object";
+        return false;
+    }
     const JsonVal* ctk = (body.has("chat_template_kwargs") && body.at("chat_template_kwargs").type == JsonVal::Object)
                              ? &body.at("chat_template_kwargs") : nullptr;
     const JsonVal* eff = nullptr;
@@ -934,13 +1027,9 @@ void parse_thinking_options(const JsonVal& body, bool default_thinking, ThinkEff
 
     bool have_et = false;
     bool et = false;
-    if (body.has("enable_thinking") && body.at("enable_thinking").type == JsonVal::Bool) {
-        et = body.at("enable_thinking").b;
-        have_et = true;
-    } else if (ctk && ctk->has("enable_thinking") && ctk->at("enable_thinking").type == JsonVal::Bool) {
-        et = ctk->at("enable_thinking").b;
-        have_et = true;
-    }
+    // A string such as "false" used to be ignored, which left thinking ON for a client that asked it off.
+    if (!read_optional_bool(body, "enable_thinking", et, have_et, err)) return false;
+    if (!have_et && ctk && !read_optional_bool(*ctk, "enable_thinking", et, have_et, err)) return false;
 
     bool thinking;
     if (eff_off) thinking = false;
@@ -950,40 +1039,52 @@ void parse_thinking_options(const JsonVal& body, bool default_thinking, ThinkEff
 
     opt.enable_thinking = thinking;
     opt.effort = thinking ? level : ThinkEffort::Off;
-    if (ctk && ctk->has("preserve_thinking") && ctk->at("preserve_thinking").type == JsonVal::Bool) {
-        opt.preserve_thinking = ctk->at("preserve_thinking").b;
+    if (ctk) {
+        bool preserve = false, have_preserve = false;
+        if (!read_optional_bool(*ctk, "preserve_thinking", preserve, have_preserve, err)) return false;
+        if (have_preserve) opt.preserve_thinking = preserve;
     }
+    return true;
+}
+
+constexpr double kMaxTemperature = 2.0;
+
+std::string json_number_text(const JsonVal& v) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%.6g", v.num);
+    return buf;
 }
 
 // Applies per-request sampling overrides. Returns false (with a client-facing reason) on values the
 // sampler could not honour, instead of silently substituting a different distribution.
 bool parse_sampling_overrides(const JsonVal& body, const xe2::SamplingParams& defaults, xe2::SamplingParams& s,
-                              std::string& err, bool strict_types) {
+                              std::string& err) {
     s = defaults;
-    if (strict_types) {
-        for (const char* key : {"temperature", "top_p", "top_k", "seed"}) {
-            if (body.has(key) && body.at(key).type != JsonVal::Null && body.at(key).type != JsonVal::Number) {
-                err = std::string(key) + " must be a number";
-                return false;
-            }
-        }
+    for (const char* key : {"temperature", "top_p", "top_k", "seed"}) {
+        if (!check_optional_number(body, key, err)) return false;
     }
+    // Ranges of the OpenAI API (Responses shares them); the Messages adapter narrows temperature to 0..1.
+    // A value outside them used to be clamped, so a client typo changed the distribution without a word.
     if (body.has("temperature") && body.at("temperature").type == JsonVal::Number) {
-        double t = body.at("temperature").as_double(defaults.temperature);
-        if (!std::isfinite(t)) { err = "temperature must be a finite number"; return false; }
+        const double t = body.at("temperature").as_double(defaults.temperature);
+        if (!(t >= 0.0 && t <= kMaxTemperature)) {
+            err = "temperature must be between 0 and 2 (got " + json_number_text(body.at("temperature")) + ")";
+            return false;
+        }
         s.temperature = (float)t;
-        if (s.temperature < 0.0f) s.temperature = 0.0f;
         if (s.temperature == 0.0f) {
             s.top_k = 0;
             s.top_p = 1.0f;
         }
     }
     if (body.has("top_p") && body.at("top_p").type == JsonVal::Number) {
-        double p = body.at("top_p").as_double(defaults.top_p);
-        if (!std::isfinite(p)) { err = "top_p must be a finite number"; return false; }
+        const double p = body.at("top_p").as_double(defaults.top_p);
+        if (!(p >= 0.0 && p <= 1.0)) {
+            err = "top_p must be between 0 and 1 (got " + json_number_text(body.at("top_p")) + ")";
+            return false;
+        }
         s.top_p = (float)p;
-        if (s.top_p <= 0.0f) s.top_p = 0.01f;
-        if (s.top_p > 1.0f) s.top_p = 1.0f;
+        if (s.top_p == 0.0f) s.top_p = 0.01f; // 0 keeps only the most likely token; the sampler needs a positive mass
     }
     if (body.has("top_k") && body.at("top_k").type == JsonVal::Number) {
         int64_t k = body.at("top_k").as_int(defaults.top_k);
@@ -1012,44 +1113,72 @@ bool parse_sampling_overrides(const JsonVal& body, const xe2::SamplingParams& de
     return true;
 }
 
-std::vector<std::string> parse_stop_strings(const JsonVal& body) {
-    std::vector<std::string> stops;
-    if (!body.has("stop")) return stops;
+// Every generated piece is scanned against every stop string on the backend's token callback, so an
+// unbounded list is an unbounded per-token cost for the whole scheduler, and a long stop string holds
+// output back until that many bytes exist. Both are capped.
+constexpr size_t kMaxStopStrings = 16;
+constexpr size_t kMaxStopStringBytes = 1024;
+
+bool parse_stop_strings(const JsonVal& body, std::vector<std::string>& stops, std::string& err) {
+    stops.clear();
+    if (!body.has("stop") || body.at("stop").type == JsonVal::Null) return true;
     const auto& sv = body.at("stop");
-    if (sv.type == JsonVal::String && !sv.str.empty()) {
-        stops.push_back(sv.str);
-    } else if (sv.type == JsonVal::Array) {
-        for (const auto& item : sv.arr) {
-            if (item.type == JsonVal::String && !item.str.empty()) stops.push_back(item.str);
-        }
+    const std::vector<JsonVal> single = {sv};
+    if (sv.type != JsonVal::String && sv.type != JsonVal::Array) {
+        err = "stop must be a string or an array of strings";
+        return false;
     }
-    return stops;
+    const auto& items = sv.type == JsonVal::Array ? sv.arr : single;
+    if (items.size() > kMaxStopStrings) {
+        err = "stop accepts at most " + std::to_string(kMaxStopStrings) + " strings";
+        return false;
+    }
+    for (const auto& item : items) {
+        if (item.type != JsonVal::String) {
+            err = "stop must be a string or an array of strings";
+            return false;
+        }
+        if (item.str.size() > kMaxStopStringBytes) {
+            err = "each stop string must be at most " + std::to_string(kMaxStopStringBytes) + " bytes";
+            return false;
+        }
+        if (!item.str.empty()) stops.push_back(item.str);
+    }
+    return true;
 }
 
 std::string build_timings_json(const GenerateStats& st) {
-    int new_prompt_toks = std::max(0, st.prompt_tokens - st.cached_tokens);
+    // cache_n/processed follow the http_metrics.hpp contract: cached clamped to [0, prompt].
+    const int cache_n = st.cached_tokens < 0 ? 0 : std::min(st.cached_tokens, std::max(0, st.prompt_tokens));
+    const int new_prompt_toks = std::max(0, st.prompt_tokens - cache_n);
     double pre_tps = (st.prefill_ms > 0.0) ? (1000.0 * (new_prompt_toks > 0 ? new_prompt_toks : st.prompt_tokens) / st.prefill_ms) : 0.0;
     const int decoded = st.decode_tokens();
     double dec_tps = (decoded > 0 && st.decode_ms > 0.0) ? (1000.0 * decoded / st.decode_ms) : 0.0;
-    char buf[512];
+    // prompt_n is the llama-server contract: tokens actually processed
+    // (prompt_tokens - cached_tokens); the whole prompt is prompt_n + cache_n.
+    char buf[768];
     std::string json;
     if (st.spec_drafted > 0) {
         double acc = 100.0 * (double)st.spec_accepted / (double)st.spec_drafted;
         std::snprintf(buf, sizeof(buf),
-            "{\"prompt_n\":%d,\"prompt_ms\":%.2f,\"prompt_per_second\":%.2f,"
+            "{\"prompt_n\":%d,\"cache_n\":%d,\"prompt_ms\":%.2f,\"prompt_per_second\":%.2f,"
             "\"predicted_n\":%d,\"predicted_ms\":%.2f,\"predicted_per_second\":%.2f,"
-            "\"spec_drafted\":%d,\"spec_accepted\":%d,\"spec_accept_rate\":%.2f",
-            st.prompt_tokens, st.prefill_ms, pre_tps,
+            "\"spec_drafted\":%d,\"spec_accepted\":%d,\"spec_accept_rate\":%.2f,"
+            "\"draft_n\":%d,\"draft_n_accepted\":%d",
+            new_prompt_toks, cache_n, st.prefill_ms, pre_tps,
             st.completion_tokens, st.decode_ms, dec_tps,
-            st.spec_drafted, st.spec_accepted, acc);
+            st.spec_drafted, st.spec_accepted, acc,
+            st.spec_drafted, st.spec_accepted);
         json = buf;
         if (st.spec_batched_steps > 0)
             json += ",\"spec_batched_steps\":" + std::to_string(st.spec_batched_steps);
+        if (st.spec_rounds > 0)
+            json += ",\"draft_rounds\":" + std::to_string(st.spec_rounds);
     } else {
         std::snprintf(buf, sizeof(buf),
-            "{\"prompt_n\":%d,\"prompt_ms\":%.2f,\"prompt_per_second\":%.2f,"
+            "{\"prompt_n\":%d,\"cache_n\":%d,\"prompt_ms\":%.2f,\"prompt_per_second\":%.2f,"
             "\"predicted_n\":%d,\"predicted_ms\":%.2f,\"predicted_per_second\":%.2f",
-            st.prompt_tokens, st.prefill_ms, pre_tps,
+            new_prompt_toks, cache_n, st.prefill_ms, pre_tps,
             st.completion_tokens, st.decode_ms, dec_tps);
         json = buf;
     }
@@ -1176,7 +1305,9 @@ struct PreparedChat {
 struct PrepError {
     std::string message;
     bool context_overflow = false; // prompt does not leave room for one generated token
+    bool pool_limited = false;     // the limit is the KV pool capacity, not max_seq (message names the remedies)
     int prompt_tokens = 0;
+    int context_limit = 0;         // largest accepted prompt length (tokens), set with context_overflow
 };
 
 // Token length of a chat prompt's leading system / developer block (system prompt + tool definitions).
@@ -1216,8 +1347,7 @@ struct StructuredVocabCache {
 bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, const JsonVal& jbody, bool is_chat,
                             bool count_only, PreparedChat& p, PrepError& e,
                             StructuredVocabCache* vocab_cache = nullptr,
-                            bool allow_prompt_ids = true, bool allow_empty_prompt = false,
-                            bool strict_sampling_types = false) {
+                            bool allow_prompt_ids = true, bool allow_empty_prompt = false) {
     p.is_chat = is_chat;
     if (jbody.has("logit_bias")) {
         const JsonVal& bias = jbody.at("logit_bias");
@@ -1226,14 +1356,43 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
             return false;
         }
     }
-    p.stream = jbody.has("stream") && jbody.at("stream").as_bool(false);
-    if (jbody.has("stream_options") && jbody.at("stream_options").type == JsonVal::Object) {
+    // Options that change the shape of the answer cannot be ignored: n=3 used to return one choice.
+    // Only the value that matches what the server does (one plain completion) is accepted.
+    for (const char* key : {"n", "best_of"}) {
+        if (!jbody.has(key) || jbody.at(key).type == JsonVal::Null) continue;
+        const JsonVal& v = jbody.at(key);
+        if (v.type != JsonVal::Number || !v.is_int || v.i64 != 1) {
+            e.message = std::string(key) + " is not supported: xe-serve returns exactly one choice (omit it or pass 1)";
+            return false;
+        }
+    }
+    if (!is_chat) {
+        if (jbody.has("echo") && jbody.at("echo").type != JsonVal::Null &&
+            !(jbody.at("echo").type == JsonVal::Bool && !jbody.at("echo").b)) {
+            e.message = "echo is not supported (omit it or pass false)";
+            return false;
+        }
+        if (jbody.has("suffix") && jbody.at("suffix").type != JsonVal::Null) {
+            e.message = "suffix is not supported (omit it)";
+            return false;
+        }
+    }
+    bool have_flag = false;
+    if (!read_optional_bool(jbody, "stream", p.stream, have_flag, e.message)) return false;
+    if (jbody.has("stream_options") && jbody.at("stream_options").type != JsonVal::Null) {
         const auto& so = jbody.at("stream_options");
-        if (so.has("include_usage")) p.include_usage = so.at("include_usage").as_bool(false);
+        if (so.type != JsonVal::Object) {
+            e.message = "stream_options must be an object";
+            return false;
+        }
+        if (!read_optional_bool(so, "include_usage", p.include_usage, have_flag, e.message)) {
+            e.message = "stream_options." + e.message;
+            return false;
+        }
     }
 
     p.chat_opt.add_generation_prompt = true;
-    parse_thinking_options(jbody, cfg.default_thinking, cfg.default_reasoning_effort, p.chat_opt);
+    if (!parse_thinking_options(jbody, cfg.default_thinking, cfg.default_reasoning_effort, p.chat_opt, e.message)) return false;
     int req_think_budget = -1;
     if (!xe2::parse_thinking_token_budget(jbody, cfg.default_thinking_token_budget, req_think_budget, e.message)) {
         return false;
@@ -1336,16 +1495,35 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
         return false;
     }
     if (count_only) return true;
-    if ((int)greq.prompt_ids.size() >= cfg.max_seq) {
+    // Room for prompt + generation: max_seq, or the unified KV pool when it is smaller. A prompt that
+    // cannot prefill is the client's input (HTTP 400 here, before any SSE header), not an engine failure.
+    int context = cfg.max_seq;
+    if (cfg.kv_pool_capacity_tokens) {
+        const int pool = cfg.kv_pool_capacity_tokens();
+        if (pool > 0 && pool < context) {
+            context = pool;
+            e.pool_limited = true;
+        }
+    }
+    if ((int)greq.prompt_ids.size() >= context) {
         e.context_overflow = true;
         e.prompt_tokens = (int)greq.prompt_ids.size();
-        e.message = "Prompt length (" + std::to_string(greq.prompt_ids.size()) +
-                    ") exceeds server max_seq (" + std::to_string(cfg.max_seq) + ")";
+        e.context_limit = context - 1;
+        e.message = e.pool_limited
+            ? "Prompt length (" + std::to_string(greq.prompt_ids.size()) + " tokens) does not fit the unified KV pool (capacity " +
+                  std::to_string(context) + " tokens, one must stay free to generate" +
+                  (cfg.kv_pool_explain ? "; " + cfg.kv_pool_explain((int)greq.prompt_ids.size() + 1) : std::string()) +
+                  "); shorten the prompt, start the server with "
+                  "--kv-quant int8 or int4, lower --max-concurrent, or raise --kv-pool-mb"
+            : "Prompt length (" + std::to_string(greq.prompt_ids.size()) +
+                  ") exceeds server max_seq (" + std::to_string(cfg.max_seq) + ")";
         return false;
     }
 
-    int avail = cfg.max_seq - (int)greq.prompt_ids.size();
+    int avail = context - (int)greq.prompt_ids.size();
     int64_t max_tok64 = avail;
+    if (!check_optional_number(jbody, "max_completion_tokens", e.message) ||
+        !check_optional_number(jbody, "max_tokens", e.message)) return false;
     if (jbody.has("max_completion_tokens") && jbody.at("max_completion_tokens").type == JsonVal::Number) {
         max_tok64 = jbody.at("max_completion_tokens").as_int(avail);
     } else if (jbody.has("max_tokens") && jbody.at("max_tokens").type == JsonVal::Number) {
@@ -1356,9 +1534,9 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
         return false;
     }
     greq.max_tokens = (max_tok64 > (int64_t)avail) ? avail : (int)max_tok64;
-    if (!parse_sampling_overrides(jbody, cfg.default_sampling, greq.sampling, e.message, strict_sampling_types) ||
+    if (!parse_sampling_overrides(jbody, cfg.default_sampling, greq.sampling, e.message) ||
         !xe2::parse_logprobs(jbody, is_chat, greq.sampling, e.message)) return false;
-    greq.stop_strings = parse_stop_strings(jbody);
+    if (!parse_stop_strings(jbody, greq.stop_strings, e.message)) return false;
     greq.stop_on_eos = true;
     {
         const PromptReasoning prompt_reasoning = is_chat ? tok.chat_prompt_reasoning(cfg.model_family, p.chat_opt) : PromptReasoning::None;
@@ -1387,6 +1565,11 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
                 const bool inkling = cfg.model_family == "inkling2" || cfg.model_family == "inkling2_loop";
                 const int thinking_start = is_chat && inkling && p.chat_opt.enable_thinking &&
                     p.chat_opt.effort != ThinkEffort::Off ? tok.token_to_id(rsplit.start_tag()) : -1;
+                // In a pre-closed reasoning prompt the close control token is impossible in the
+                // continuation. Structured requests always use full-vocabulary CPU selection, so
+                // this veto is exact there (including while the grammar is in its reasoning phase).
+                if (prompt_reasoning == PromptReasoning::Closed)
+                    greq.sampling.suppressed_token_id = greq.thinking_close_id;
                 greq.structured = std::make_shared<xe2::StructuredOutput>(format, tok,
                     vocab_cache->vocab, starts_in_thinking, rsplit.end_tag(), thinking_start);
             }
@@ -1715,13 +1898,24 @@ int run_openai_http_server(
     auto metrics = std::make_shared<xe2::HttpMetricsRegistry>(cfg.prefix_cache_bytes, cfg.prefix_cache_refusals,
                                                               cfg.kv_pool_exhausted);
     xe2::GpuRequestGate gpu_gate;
-    xe2::responses::ResponseHistory response_history;
+    const auto& history_limits = cfg.response_history;
+    xe2::responses::ResponseHistory response_history(history_limits);
+    xe2::responses::HistoryAdmission response_admission(history_limits.in_flight_bytes);
+    const size_t workers = (size_t)std::max(8, cfg.max_concurrent * 4);
+    std::cout << "[responses] history=" << (history_limits.enabled() ? "on" : "off")
+              << " bytes=" << history_limits.bytes << " count=" << history_limits.responses
+              << " expanded_bytes=" << history_limits.expanded_bytes
+              << " in_flight_bytes=" << history_limits.in_flight_bytes
+              << " ttl=" << (history_limits.ttl.count() ? std::to_string(history_limits.ttl.count()) + "s" : "off")
+              << " store_default=false http_workers=" << workers
+              << " vision_cache_bytes=" << (cfg.vision_image_cache_stats ? cfg.vision_image_cache_bytes : 0)
+              << '\n' << std::flush;
     std::mutex conn_mu;
     int active_conns = 0;
     // Last time a non-health request finished (guarded by conn_mu); drives --idle-exit.
     auto last_activity = std::chrono::steady_clock::now();
 
-    auto handle_request = [&](int cfd, const HttpRequest& req, bool keep_alive, bool& reused) {
+    auto handle_request = [&](int cfd, HttpRequest& req, bool keep_alive, bool& reused) {
         struct ActivityGuard {
             std::mutex& mu;
             int& count;
@@ -1740,25 +1934,38 @@ int run_openai_http_server(
         } guard{conn_mu, active_conns, last_activity};
 
         bool sse_started = false;
+        // Every backend failure goes through here first: the client may only see it as an event inside
+        // a 200 stream, so the server has to log and count it itself.
+        const auto note_failure = [&](const std::string& message) {
+            metrics->record_failure();
+            std::fprintf(stderr, "[http] %s %s failed: %s\n", req.method.c_str(), req.path.c_str(), message.c_str());
+        };
         const auto send_server_error = [&](const std::string& message) {
+            note_failure(message);
             if (sse_started) {
+                // No "[DONE]": it is the success terminator, and a client that sees it after an error
+                // chunk can treat a failed request as complete.
                 send_str(cfd, "data: {\"error\":{\"message\":" + json_escape(message) +
-                              ",\"type\":\"server_error\"}}\n\ndata: [DONE]\n\n");
+                              ",\"type\":\"server_error\"}}\n\n");
             } else {
                 send_http_error(cfd, 500, "Internal Server Error", message, cfg.cors_origin, "server_error");
             }
         };
         try {
             if (req.method == "OPTIONS") {
+                const auto requested = req.headers.find("access-control-request-headers");
                 std::string resp =
                     "HTTP/1.1 204 No Content\r\n" +
-                    build_cors_headers(cfg.cors_origin) +
+                    build_cors_headers(cfg.cors_origin,
+                                       requested == req.headers.end() ? std::string(kCorsDefaultHeaders)
+                                                                      : cors_preflight_allow_headers(requested->second),
+                                       /*preflight=*/true) +
                     "Connection: close\r\n\r\n";
                 send_str(cfd, resp);
                 return;
             }
 
-            const bool is_health = (req.path == "/health" || req.path == "/v1/health");
+            const bool is_health = is_health_path(req.path);
             if (is_health) guard.touch = false;
             if (req.method == "GET" && is_health) {
                 const double live_vram_gib = cfg.vram_bytes ? (double)cfg.vram_bytes() / 1073741824.0 : cfg.vram_gib;
@@ -1809,7 +2016,11 @@ int run_openai_http_server(
             }
 
             if (req.method == "GET" && req.path == "/metrics") {
-                reused = send_http_body(cfd, 200, "OK", metrics->prometheus(), cfg.cors_origin,
+                const auto images = cfg.vision_image_cache_stats
+                    ? cfg.vision_image_cache_stats() : xe2::Qwen4ImageCache::Stats{};
+                reused = send_http_body(cfd, 200, "OK",
+                    metrics->prometheus(response_history.stats(), images,
+                                        response_admission.used_bytes(), response_admission.rejected()), cfg.cors_origin,
                                         "text/plain; version=0.0.4; charset=utf-8", keep_alive) && keep_alive;
                 return;
             }
@@ -1820,8 +2031,8 @@ int run_openai_http_server(
                                          req.path == "/v1/completions")) {
                 JsonVal jbody;
                 try {
-                    if (!JsonParser::try_parse_strict(req.body, jbody) || jbody.type != JsonVal::Object)
-                        throw std::runtime_error("Body must be a JSON object");
+                    jbody = JsonParser::parse_document(req.body);
+                    if (jbody.type != JsonVal::Object) throw std::runtime_error("Body must be a JSON object");
                 } catch (const std::exception& e) {
                     send_http_error(cfd, 400, "Bad Request", std::string("Invalid JSON: ") + e.what(), cfg.cors_origin);
                     return;
@@ -1841,7 +2052,12 @@ int run_openai_http_server(
                 if (!prepare_openai_request(cfg, tok, jbody, is_chat, /*count_only=*/tokenize, prep, perr,
                                             tokenize ? nullptr : &structured_vocab_cache,
                                             /*allow_prompt_ids=*/!tokenize, /*allow_empty_prompt=*/tokenize)) {
-                    send_http_error(cfd, 400, "Bad Request", perr.message, cfg.cors_origin);
+                    if (perr.context_overflow) {
+                        send_openai_error(cfd, 400, perr.message, "invalid_request_error", "context_length_exceeded",
+                                          cfg.cors_origin);
+                    } else {
+                        send_http_error(cfd, 400, "Bad Request", perr.message, cfg.cors_origin);
+                    }
                     return;
                 }
                 if (tokenize) {
@@ -2035,7 +2251,7 @@ int run_openai_http_server(
                 const bool count_only = (req.path == "/v1/messages/count_tokens");
                 JsonVal jbody;
                 try {
-                    jbody = JsonParser::parse(req.body);
+                    jbody = JsonParser::parse_document(req.body);
                     if (jbody.type != JsonVal::Object) throw std::runtime_error("Body must be a JSON object");
                 } catch (const std::exception& e) {
                     send_anthropic_error(cfd, 400, std::string("Invalid JSON: ") + e.what(), cfg.cors_origin);
@@ -2053,8 +2269,9 @@ int run_openai_http_server(
                 PrepError perr;
                 if (!prepare_openai_request(cfg, tok, chat_body, /*is_chat=*/true, count_only, prep, perr)) {
                     send_anthropic_error(cfd, 400,
-                        perr.context_overflow ? xe2::anthropic::prompt_too_long_message(perr.prompt_tokens, cfg.max_seq - 1)
-                                              : perr.message,
+                        perr.context_overflow && !perr.pool_limited
+                            ? xe2::anthropic::prompt_too_long_message(perr.prompt_tokens, perr.context_limit)
+                            : perr.message,
                         cfg.cors_origin);
                     return;
                 }
@@ -2102,6 +2319,7 @@ int run_openai_http_server(
                 GenResult gen = run_generation(cfg, tok, generate_fn, prep, cfd, sink, *metrics);
                 heartbeat.stop();
                 if (gen.failed) {
+                    note_failure(gen.error);
                     if (stream) send_str(cfd, xe2::anthropic::MessageAssembler::error_event("api_error", gen.error));
                     else send_anthropic_error(cfd, 500, gen.error, cfg.cors_origin);
                     return;
@@ -2126,15 +2344,18 @@ int run_openai_http_server(
             if (req.method == "POST" && req.path == "/v1/responses") {
                 JsonVal jbody;
                 try {
-                    jbody = JsonParser::parse(req.body);
+                    jbody = JsonParser::parse_document(req.body);
                     if (jbody.type != JsonVal::Object) throw std::runtime_error("Body must be a JSON object");
                 } catch (const std::exception& e) {
                     send_openai_error(cfd, 400, std::string("Invalid JSON: ") + e.what(), "invalid_request_error", "", cfg.cors_origin);
                     return;
                 }
+                std::string{}.swap(req.body);
+                // Keep the reservation until history and prepared input are destroyed.
+                std::optional<xe2::responses::HistoryAdmission::Lease> history_lease;
                 xe2::responses::ResponseHistory::Request history;
                 using HistoryError = xe2::responses::ResponseHistory::Error;
-                switch (response_history.expand(jbody, history)) {
+                switch (response_history.resolve(jbody, history)) {
                     case HistoryError::None:
                         break;
                     case HistoryError::UnknownResponse:
@@ -2150,23 +2371,38 @@ int run_openai_http_server(
                                           "invalid_request_error", "", cfg.cors_origin);
                         return;
                 }
+                if (history.workspace_bytes) {
+                    history_lease.emplace(response_admission, history.workspace_bytes);
+                    if (!*history_lease) {
+                        send_openai_error(cfd, 503, "Responses history preparation budget is busy.",
+                                          "server_error", "response_history_busy", cfg.cors_origin);
+                        return;
+                    }
+                }
                 JsonVal chat_body;
                 std::string terr;
                 std::vector<std::string> warnings;
                 std::set<std::string> custom_tools;
-                if (!xe2::responses::translate_request(jbody, chat_body, terr, warnings, custom_tools, cfg.vision)) {
+                if (!xe2::responses::translate_request(jbody, chat_body, terr, warnings, custom_tools,
+                                                       cfg.vision, history.input_segments())) {
                     send_openai_error(cfd, 400, terr, "invalid_request_error", "", cfg.cors_origin);
                     return;
                 }
                 jbody = {};
+                if (!history.store) {
+                    history.previous.reset();
+                    std::vector<JsonVal>{}.swap(history.items);
+                }
                 log_warnings("responses", warnings);
                 PreparedChat prep;
                 PrepError perr;
                 if (!prepare_openai_request(cfg, tok, chat_body, /*is_chat=*/true, /*count_only=*/false, prep, perr,
                                             &structured_vocab_cache, /*allow_prompt_ids=*/true,
-                                            /*allow_empty_prompt=*/false, /*strict_sampling_types=*/true)) {
+                                            /*allow_empty_prompt=*/false)) {
                     if (perr.context_overflow) {
-                        send_openai_error(cfd, 400, xe2::responses::context_exceeded_message(perr.prompt_tokens, cfg.max_seq - 1),
+                        send_openai_error(cfd, 400,
+                                          perr.pool_limited ? perr.message
+                                                            : xe2::responses::context_exceeded_message(perr.prompt_tokens, perr.context_limit),
                                           "invalid_request_error", "context_length_exceeded", cfg.cors_origin);
                     } else {
                         send_openai_error(cfd, 400, perr.message, "invalid_request_error", "", cfg.cors_origin);
@@ -2214,6 +2450,7 @@ int run_openai_http_server(
                 GenResult gen = run_generation(cfg, tok, generate_fn, prep, cfd, sink, *metrics);
                 heartbeat.stop();
                 if (gen.failed) {
+                    note_failure(gen.error);
                     if (stream) send_str(cfd, asm_resp.failed(gen.error));
                     else send_openai_error(cfd, 500, gen.error, "server_error", "", cfg.cors_origin);
                     return;
@@ -2252,15 +2489,17 @@ int run_openai_http_server(
 
     auto handle_client = [&](int cfd) {
         xe2::run_http_connection(cfd, stop_requested,
-            [&](int fd, HttpRequest& req, std::string& ra) { return read_http_request(fd, req, ra, cfg.max_body_bytes); },
+            [&](int fd, HttpRequest& req, std::string& ra) {
+                return read_http_request(fd, req, ra, cfg.max_body_bytes, cfg.api_key,
+                                           ReadLimits{cfg.header_timeout_seconds, cfg.request_timeout_seconds});
+            },
             handle_request, [&](int rc) {
             if (rc == 413) send_http_error(cfd, 413, "Payload Too Large", "Request exceeds size limit", cfg.cors_origin);
             else if (rc == 408) send_http_error(cfd, 408, "Request Timeout", "Timed out while reading the request", cfg.cors_origin);
             else send_http_error(cfd, 400, "Bad Request", "Malformed HTTP request", cfg.cors_origin);
-        });
+        }, cfg.keep_alive_idle_seconds);
     };
 
-    const size_t workers = (size_t)std::max(8, cfg.max_concurrent * 4);
     std::unique_ptr<xe2::HttpWorkerPool> pool;
     try {
         pool = std::make_unique<xe2::HttpWorkerPool>(workers, workers, handle_client);
@@ -2270,7 +2509,15 @@ int run_openai_http_server(
         return 1;
     }
 
+    auto next_history_expiry = xe2::responses::ResponseHistory::Clock::now();
     while (!stop_requested()) {
+        if (history_limits.enabled() && history_limits.ttl.count()) {
+            const auto now = xe2::responses::ResponseHistory::Clock::now();
+            if (now >= next_history_expiry) {
+                response_history.stats(now);
+                next_history_expiry = now + std::chrono::seconds(1);
+            }
+        }
         if (cfg.idle_exit_seconds > 0) {
             std::lock_guard<std::mutex> lk(conn_mu);
             const double idle_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - last_activity).count();

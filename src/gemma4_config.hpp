@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #pragma once
 // Gemma-4 text config: parsing, fail-closed geometry checks and small pure helpers shared by the engine,
 // the DFlash drafter and the CPU tests. No Level-Zero dependency.
@@ -130,6 +133,30 @@ inline Gemma4Config parse_gemma4_text_config(const JsonVal& tc) {
 // every row maps to the same bucket.
 inline int gemma4_decode_bucket(int p) {
     return (p < 128) ? 0 : ((p < 2048) ? 1 : ((p < 8192) ? 2 : ((p < 32768) ? 3 : ((p < 65536) ? 4 : 5))));
+}
+
+struct Gemma4DecodeSplitShape {
+    int bucket;
+    int ns_sliding;
+    int ns_full;
+};
+
+// Launch-shape table used by both recorded and immediate decode paths. Sliding attention never needs more
+// than 16 splits because its sequence is capped by the sliding window; full attention grows to 128 splits.
+inline Gemma4DecodeSplitShape gemma4_decode_split_shape_for_bucket(int bucket) {
+    switch (bucket) {
+        case 0: return {0, 1, 1};
+        case 1: return {1, 16, 8};
+        case 2: return {2, 16, 16};
+        case 3: return {3, 16, 32};
+        case 4: return {4, 16, 64};
+        case 5: return {5, 16, 128};
+        default: throw std::runtime_error("Gemma-4 decode split-KV bucket out of range");
+    }
+}
+
+inline Gemma4DecodeSplitShape gemma4_decode_split_shape(int p) {
+    return gemma4_decode_split_shape_for_bucket(gemma4_decode_bucket(p));
 }
 
 // Rows the target sliding-layer ring buffer holds: the window plus one full prefill chunk (every row of a chunk

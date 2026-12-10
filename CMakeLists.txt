@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(xe_serve VERSION 0.12.0 LANGUAGES CXX)
+project(xe_serve VERSION 0.13.0 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
@@ -28,6 +28,10 @@ add_executable(xe-serve
 target_include_directories(xe-serve PRIVATE src)
 target_compile_options(xe-serve PRIVATE -O3 -Wall -Wextra)
 target_link_libraries(xe-serve PRIVATE ze_loader Threads::Threads)
+option(XE_SERVE_FAULT_INJECT "Test-only fault injection hooks (never for release builds)" OFF)
+if(XE_SERVE_FAULT_INJECT)
+    target_compile_definitions(xe-serve PRIVATE XE_SERVE_FAULT_INJECT)
+endif()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_qwen3_tp_gpu.cpp")
     add_executable(test_qwen3_tp_gpu EXCLUDE_FROM_ALL
@@ -42,6 +46,22 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_qwen3_tp_gpu.cpp")
     target_link_libraries(test_qwen3_tp_gpu PRIVATE ze_loader Threads::Threads)
 endif()
 
+# GPU A/B test for --vision-residency. Needs a 333-tensor BF16 vision file (real, or one from
+# tests/make_synth_vision_weights.py); see the file header for the command line.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_qwen4_vision_residency_gpu.cpp")
+    add_executable(test_qwen4_vision_residency_gpu EXCLUDE_FROM_ALL
+        tests/test_qwen4_vision_residency_gpu.cpp
+        src/qwen4_vision.cpp
+        src/safetensors.cpp
+        src/l0_runtime.cpp
+        src/tokenizer.cpp
+        src/structured_output.cpp
+    )
+    target_include_directories(test_qwen4_vision_residency_gpu PRIVATE src)
+    target_compile_options(test_qwen4_vision_residency_gpu PRIVATE -O2 -Wall -Wextra)
+    target_link_libraries(test_qwen4_vision_residency_gpu PRIVATE ze_loader Threads::Threads)
+endif()
+
 # CPU-only unit test for runtime PEFT LoRA loading/validation/reference math (no GPU, no Level Zero).
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_qwen4_lora_cpu.cpp")
     add_executable(test_qwen4_lora_cpu EXCLUDE_FROM_ALL
@@ -51,4 +71,19 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_qwen4_lora_cpu.cpp")
     target_include_directories(test_qwen4_lora_cpu PRIVATE src)
     target_compile_options(test_qwen4_lora_cpu PRIVATE -O2 -Wall -Wextra)
     target_compile_definitions(test_qwen4_lora_cpu PRIVATE XE_SAFETENSORS_CPU_ONLY)
+endif()
+
+# CPU-only NemotronH stage-1 tests (config parser, reference math, tensor map). No GPU, no Level Zero.
+foreach(nh_test test_nemotron_h_config_cpu test_nemotron_h_ref_cpu)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/${nh_test}.cpp")
+        add_executable(${nh_test} EXCLUDE_FROM_ALL tests/${nh_test}.cpp)
+        target_include_directories(${nh_test} PRIVATE src)
+        target_compile_options(${nh_test} PRIVATE -O2 -Wall -Wextra)
+    endif()
+endforeach()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_nemotron_h_layout_cpu.cpp")
+    add_executable(test_nemotron_h_layout_cpu EXCLUDE_FROM_ALL tests/test_nemotron_h_layout_cpu.cpp src/safetensors.cpp)
+    target_include_directories(test_nemotron_h_layout_cpu PRIVATE src)
+    target_compile_options(test_nemotron_h_layout_cpu PRIVATE -O2 -Wall -Wextra)
+    target_compile_definitions(test_nemotron_h_layout_cpu PRIVATE XE_SAFETENSORS_CPU_ONLY)
 endif()

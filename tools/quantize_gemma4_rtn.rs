@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 use std::{slice, thread};
 
 #[cfg(feature = "opencl")]

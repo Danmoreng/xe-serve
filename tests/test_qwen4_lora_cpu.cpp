@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // CPU-only tests for runtime PEFT LoRA loading and exact FP32 application math.
 // No GPU and no Level Zero: compile src/safetensors.cpp with XE_SAFETENSORS_CPU_ONLY.
 //
@@ -5,11 +8,14 @@
 //   /tmp/test_qwen4_lora_cpu
 #include "../src/qwen4_lora.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <random>
 #include <string>
 #include <unistd.h>
@@ -32,6 +38,7 @@ struct TensorSpec {
     std::vector<int64_t> shape;
     float base = 0.0f;
     float step = 0.0f;
+    std::string dtype = "F32"; // F32, BF16 (values rounded to BF16), or F64 (unsupported by the loader)
 };
 
 static void write_u64(std::ofstream& o, uint64_t v) {
@@ -57,9 +64,10 @@ static void write_adapter(const std::string& dir,
         const auto& [name, ts] = tensors[i];
         size_t numel = 1;
         for (int64_t d : ts.shape) numel *= (size_t)d;
-        const uint64_t bytes = (uint64_t)numel * 4;
+        const size_t esz = ts.dtype == "F32" ? 4 : (ts.dtype == "BF16" ? 2 : 8);
+        const uint64_t bytes = (uint64_t)numel * esz;
         if (i) hdr.push_back(',');
-        hdr += "\"" + name + "\":{\"dtype\":\"F32\",\"shape\":[";
+        hdr += "\"" + name + "\":{\"dtype\":\"" + ts.dtype + "\",\"shape\":[";
         for (size_t j = 0; j < ts.shape.size(); ++j) {
             if (j) hdr.push_back(',');
             hdr += std::to_string(ts.shape[j]);
@@ -69,7 +77,15 @@ static void write_adapter(const std::string& dir,
         data.resize(old + (size_t)bytes);
         for (size_t j = 0; j < numel; ++j) {
             const float v = ts.base + ts.step * (float)j;
-            std::memcpy(data.data() + old + 4 * j, &v, 4);
+            if (ts.dtype == "F32") {
+                std::memcpy(data.data() + old + 4 * j, &v, 4);
+            } else if (ts.dtype == "BF16") {
+                const uint16_t b = qwen4_lora_f32_to_bf16(v);
+                std::memcpy(data.data() + old + 2 * j, &b, 2);
+            } else {
+                const double d = v;
+                std::memcpy(data.data() + old + 8 * j, &d, 8);
+            }
         }
         off += bytes;
     }
@@ -328,6 +344,173 @@ static void test_reference_math() {
     }
 }
 
+// ---- lm_head target (issue #82): A [r, hidden], B [vocab, r], applied in FP32 logits space ----
+
+static Qwen4LoraModelSpec spec_small_vocab(int vocab) {
+    Qwen4LoraModelSpec s = spec40();
+    s.vocab_size = vocab;
+    return s;
+}
+
+static void test_lm_head_loading() {
+    // Real geometry and dtype of the Qwen4 Multilingual Fix adapter: r = alpha = 37, BF16, lm_head only.
+    {
+        const std::string dir = "/tmp/xe_q4_lora_test_lmh_real_" + std::to_string((long long)getpid());
+        write_adapter(dir, {
+            {"base_model.model.lm_head.lora_A.weight", {{37, 2048}, 0.001f, 0.0000001f, "BF16"}},
+            {"base_model.model.lm_head.lora_B.weight", {{248320, 37}, -0.01f, 0.000000002f, "BF16"}},
+        }, 37, 37.0, R"(["lm_head"])");
+        const auto ad = load_qwen4_lora_adapter(dir, spec40());
+        CHECK(ad.rank == 37);
+        CHECK(ad.scale == 1.0f);
+        CHECK(ad.projections.empty());
+        CHECK(ad.has_lm_head);
+        CHECK(ad.lm_head.layer == -1 && ad.lm_head.rank == 37 && ad.lm_head.in_dim == 2048 && ad.lm_head.out_dim == 248320);
+        CHECK(ad.lm_head.a.size() == (size_t)37 * 2048 && ad.lm_head.b.size() == (size_t)248320 * 37);
+        CHECK(ad.param_count() == (size_t)37 * 2048 + (size_t)248320 * 37);
+        // BF16 payload is widened exactly: element 5 of A.
+        CHECK(ad.lm_head.a[5] == qwen4_lora_bf16_to_f32(qwen4_lora_f32_to_bf16(0.001f + 0.0000001f * 5.0f)));
+        const auto half = load_qwen4_lora_adapter(dir, spec40(), 0.5f);
+        CHECK(half.scale == 0.5f);
+        std::filesystem::remove_all(dir);
+    }
+
+    // Both accepted key prefixes, string / array / regex target_modules.
+    const char* prefixes[] = {"base_model.model.lm_head.", "lm_head."};
+    const char* targets[] = {R"(["lm_head"])", R"("lm_head")", R"(".*lm_head")", R"(["q_proj","lm_head"])"};
+    for (const char* pfx : prefixes) {
+        for (const char* tg : targets) {
+            const std::string dir = "/tmp/xe_q4_lora_test_lmh_pfx_" + std::to_string((long long)getpid());
+            write_adapter(dir, {
+                {std::string(pfx) + "lora_A.weight", {{4, 2048}, 0.5f, 0.0f}},
+                {std::string(pfx) + "lora_B.weight", {{1000, 4}, 0.25f, 0.0f}},
+            }, 4, 8.0, tg);
+            const auto ad = load_qwen4_lora_adapter(dir, spec_small_vocab(1000));
+            CHECK(ad.has_lm_head && ad.lm_head.out_dim == 1000 && ad.scale == 2.0f);
+            CHECK(ad.lm_head.a[0] == 0.5f && ad.lm_head.b[999 * 4 + 3] == 0.25f);
+            std::filesystem::remove_all(dir);
+        }
+    }
+
+    // lm_head together with a dense projection (broad regex that matches both, and an explicit list).
+    for (const char* tg : {R"JSON(".*(layers\.39\.self_attn\.q_proj|lm_head)")JSON", R"(["q_proj","lm_head"])"}) {
+        const std::string dir = "/tmp/xe_q4_lora_test_lmh_mix_" + std::to_string((long long)getpid());
+        write_adapter(dir, {
+            {key39("q_proj", "A"), {{4, 2048}, 0.1f, 0.0f}},
+            {key39("q_proj", "B"), {{8192, 4}, 0.1f, 0.0f}},
+            {"base_model.model.lm_head.lora_A.weight", {{4, 2048}, 0.1f, 0.0f}},
+            {"base_model.model.lm_head.lora_B.weight", {{1000, 4}, 0.1f, 0.0f}},
+        }, 4, 8.0, tg);
+        const auto ad = load_qwen4_lora_adapter(dir, spec_small_vocab(1000));
+        CHECK(ad.projections.size() == 1 && ad.has_lm_head);
+        CHECK(ad.param_count() == (size_t)4 * 2048 + 8192 * 4 + 4 * 2048 + 1000 * 4);
+        std::filesystem::remove_all(dir);
+    }
+
+    // A dense-only adapter keeps has_lm_head == false.
+    {
+        const std::string dir = make_valid_atomicchat_adapter("lmh_none");
+        CHECK(!load_qwen4_lora_adapter(dir, spec40()).has_lm_head);
+        std::filesystem::remove_all(dir);
+    }
+}
+
+static void test_lm_head_fail_closed() {
+    auto expect_bad = [&](const char* tag,
+                          const std::vector<std::pair<std::string, TensorSpec>>& tensors,
+                          int r, const char* needle, const std::string& targets = R"(["lm_head"])",
+                          int vocab = 1000) {
+        const std::string dir = "/tmp/xe_q4_lora_test_lmhbad_" + std::string(tag) + "_" + std::to_string((long long)getpid());
+        write_adapter(dir, tensors, r, 8.0, targets);
+        CHECK(throws_with([&] { (void)load_qwen4_lora_adapter(dir, spec_small_vocab(vocab)); }, needle));
+        std::filesystem::remove_all(dir);
+    };
+    const std::string A = "base_model.model.lm_head.lora_A.weight", B = "base_model.model.lm_head.lora_B.weight";
+
+    expect_bad("onlyA", {{A, {{4, 2048}}}}, 4, "incomplete LoRA A/B pair for lm_head");
+    expect_bad("onlyB", {{B, {{1000, 4}}}}, 4, "incomplete LoRA A/B pair for lm_head");
+    expect_bad("shapeA_hidden", {{A, {{4, 2047}}}, {B, {{1000, 4}}}}, 4, "A shape mismatch");
+    expect_bad("shapeA_rank", {{A, {{5, 2048}}}, {B, {{1000, 4}}}}, 4, "A shape mismatch");
+    expect_bad("shapeB_vocab", {{A, {{4, 2048}}}, {B, {{999, 4}}}}, 4, "B shape mismatch");
+    expect_bad("shapeB_rank", {{A, {{4, 2048}}}, {B, {{1000, 5}}}}, 4, "B shape mismatch");
+    expect_bad("transposedB", {{A, {{4, 2048}}}, {B, {{4, 1000}}}}, 4, "B shape mismatch");
+    expect_bad("rank1d", {{A, {{4 * 2048}}}, {B, {{1000, 4}}}}, 4, "A shape mismatch");
+    expect_bad("dtype", {{A, {{4, 2048}, 0.0f, 0.0f, "F64"}}, {B, {{1000, 4}}}}, 4, "unsupported dtype");
+    expect_bad("nan_a", {{A, {{4, 2048}, std::nanf(""), 0.0f}}, {B, {{1000, 4}}}}, 4, "non-finite");
+    expect_bad("inf_b", {{A, {{4, 2048}}}, {B, {{1000, 4}, std::numeric_limits<float>::infinity(), 0.0f, "F32"}}}, 4, "non-finite");
+    expect_bad("notlisted", {{A, {{4, 2048}}}, {B, {{1000, 4}}}}, 4, "not listed", R"(["q_proj"])");
+    expect_bad("wrongprefix", {{"model.language_model.lm_head.lora_A.weight", {{4, 2048}}}}, 4, "unrecognized");
+    expect_bad("peft_default", {{"base_model.model.lm_head.lora_A.default.weight", {{4, 2048}}}}, 4, "unrecognized");
+    expect_bad("lm_head_bias", {{"base_model.model.lm_head.lora_embedding_A", {{4, 2048}}}}, 4, "unrecognized");
+    expect_bad("embed_tokens", {{"base_model.model.model.embed_tokens.lora_A.weight", {{4, 2048}}}}, 4, "unrecognized");
+    // The real vocabulary is checked against the model geometry, not against the file.
+    expect_bad("vocab_geometry", {{A, {{4, 2048}}}, {B, {{1000, 4}}}}, 4, "B shape mismatch", R"(["lm_head"])", 1001);
+
+    // Target regexes: lm_head-only and broad dense+lm_head regexes pass; anything that can reach embeddings or
+    // routed experts, or that matches no supported module, still fails.
+    for (const char* tg : {R"(".*")", R"("lm_head|embed_tokens")", R"("model\\.embed_tokens")", R"("mlp\\.experts\\..*")"}) {
+        expect_bad("regex", {{A, {{4, 2048}}}, {B, {{1000, 4}}}}, 4, "unsupported LoRA target module", tg);
+    }
+}
+
+static void test_lm_head_reference_math() {
+    std::mt19937 rng(8201);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    struct Shape { int M, H, R, V; };
+    // R = 37 matches the Multilingual Fix adapter; V is not a multiple of 256, M crosses the 8-row group.
+    const Shape shapes[] = {{1, 64, 37, 1000}, {2, 64, 4, 513}, {8, 40, 37, 777}, {9, 40, 5, 300}, {17, 33, 64, 259}};
+    for (const Shape& sh : shapes) {
+        const float scale = 0.8125f;
+        std::vector<uint16_t> h((size_t)sh.M * sh.H);
+        std::vector<float> A((size_t)sh.R * sh.H), B((size_t)sh.V * sh.R), logits0((size_t)sh.M * sh.V);
+        for (auto& v : h) v = qwen4_lora_f32_to_bf16(dist(rng));
+        for (auto& v : A) v = dist(rng) * 0.05f;
+        for (auto& v : B) v = dist(rng) * 0.5f;
+        for (auto& v : logits0) v = dist(rng) * 20.0f;
+        const std::vector<float> bt = qwen4_lora_transpose_b(B, sh.V, sh.R);
+
+        std::vector<float> got = logits0, via_bt = logits0;
+        qwen4_lora_reference_logits(got.data(), h.data(), A.data(), B.data(), nullptr, sh.M, sh.H, sh.R, sh.V, scale);
+        qwen4_lora_reference_logits(via_bt.data(), h.data(), A.data(), nullptr, bt.data(), sh.M, sh.H, sh.R, sh.V, scale);
+        CHECK(got == via_bt); // the device layout BT [R, V] reads the same values in the same order
+
+        // Independent double-precision oracle: the FP32 result must be within a tight relative tolerance.
+        double worst = 0.0;
+        int ndiff = 0;
+        for (int m = 0; m < sh.M; ++m) {
+            std::vector<double> t((size_t)sh.R, 0.0);
+            for (int r = 0; r < sh.R; ++r) {
+                for (int k = 0; k < sh.H; ++k) t[(size_t)r] += (double)qwen4_lora_bf16_to_f32(h[(size_t)m * sh.H + k]) * (double)A[(size_t)r * sh.H + k];
+            }
+            for (int n = 0; n < sh.V; ++n) {
+                double acc = 0.0;
+                for (int r = 0; r < sh.R; ++r) acc += (double)B[(size_t)n * sh.R + r] * t[(size_t)r];
+                const size_t i = (size_t)m * sh.V + n;
+                const double want = (double)logits0[i] + (double)scale * acc;
+                worst = std::max(worst, std::fabs((double)got[i] - want) / (1.0 + std::fabs(want)));
+                ndiff += (got[i] != logits0[i]);
+            }
+        }
+        CHECK(worst < 1e-5);
+        CHECK(ndiff > (int)(logits0.size() / 2)); // random nonzero B changes most logits
+
+        // B = 0 and scale = 0 leave every logit word bit-identical, except that an existing -0.0 logit becomes +0.0
+        // (x + (+0.0) rounds to +0.0). Both zeros compare equal, so no argmax or top-k result can change.
+        std::vector<float> zeroB((size_t)sh.V * sh.R, 0.0f), z = logits0, z2 = logits0;
+        const std::vector<float> zbt = qwen4_lora_transpose_b(zeroB, sh.V, sh.R);
+        qwen4_lora_reference_logits(z.data(), h.data(), A.data(), nullptr, zbt.data(), sh.M, sh.H, sh.R, sh.V, scale);
+        qwen4_lora_reference_logits(z2.data(), h.data(), A.data(), B.data(), nullptr, sh.M, sh.H, sh.R, sh.V, 0.0f);
+        CHECK(std::memcmp(z.data(), logits0.data(), z.size() * sizeof(float)) == 0);
+        CHECK(std::memcmp(z2.data(), logits0.data(), z2.size() * sizeof(float)) == 0);
+        std::vector<float> nz = {-0.0f, 1.0f}, nzr = nz;
+        const std::vector<float> a1(2, 0.0f), b1(2, 0.0f);
+        const uint16_t h1[2] = {0, 0};
+        qwen4_lora_reference_logits(nzr.data(), h1, a1.data(), b1.data(), nullptr, 1, 2, 1, 2, 1.0f);
+        CHECK(nzr[0] == nz[0] && nzr[1] == nz[1]);
+    }
+    CHECK(throws_with([] { std::vector<float> b(6); (void)qwen4_lora_transpose_b(b, 4, 2); }, "invalid shape"));
+}
+
 int main() {
     std::printf("test_qwen4_lora_cpu\n");
     test_valid_loading();
@@ -335,6 +518,9 @@ int main() {
     test_scale_and_config_errors();
     test_fail_closed();
     test_reference_math();
+    test_lm_head_loading();
+    test_lm_head_fail_closed();
+    test_lm_head_reference_math();
     std::printf("%s: %d passed, %d failed\n", g_fail ? "FAIL" : "PASS", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

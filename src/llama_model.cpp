@@ -1,4 +1,8 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #include "llama_model.hpp"
+#include "loader_common.hpp"
 #include "hadamard_signs.hpp"
 #include "json_mini.hpp"
 #include <algorithm>
@@ -27,32 +31,6 @@ struct StagingBuf {
         cap = need;
     }
 };
-
-void check_tensor(const TensorView& tv, const std::string& name,
-                  const char* dtype, std::initializer_list<int64_t> shape) {
-    if (tv.dtype != dtype) {
-        throw std::runtime_error("Fail-closed dtype mismatch for " + name +
-                                 ": expected " + dtype + ", got " + tv.dtype);
-    }
-    if (tv.shape.size() != shape.size()) {
-        throw std::runtime_error("Fail-closed rank mismatch for " + name);
-    }
-    size_t idx = 0, elem = 1;
-    for (int64_t s : shape) {
-        if (tv.shape[idx] != s) {
-            throw std::runtime_error("Fail-closed shape mismatch for " + name +
-                                     " dim " + std::to_string(idx) + ": expected " +
-                                     std::to_string(s) + ", got " + std::to_string(tv.shape[idx]));
-        }
-        elem *= (size_t)s;
-        ++idx;
-    }
-    size_t bpe = (tv.dtype == "F32" || tv.dtype == "I32") ? 4 :
-                 (tv.dtype == "BF16" || tv.dtype == "F16" || tv.dtype == "I16") ? 2 : 1;
-    if (tv.nbytes != elem * bpe) {
-        throw std::runtime_error("Fail-closed byte-size mismatch for " + name);
-    }
-}
 
 void* upload_raw(L0Runtime& l0, const SafetensorsStore& st, const std::string& name,
                  const char* expected_dtype, size_t expected_elems) {
@@ -324,22 +302,7 @@ void LlamaDenseEngine::load_config_and_weights(const std::string& model_dir) {
         l0_.check_vram_budget(est_w + est_kv + est_scratch, "Llama/Qwen-XeBit4 (weights + KV + scratch)");
     }
 
-    const auto& sha_map = qc.at("sign_sha256_by_k").obj;
-    for (const auto& kv : sha_map) {
-        size_t parsed = 0;
-        int K = std::stoi(kv.first, &parsed);
-        if (parsed != kv.first.size() || K <= 0 || K % 64 != 0) {
-            throw std::runtime_error("Invalid sign_sha256_by_k key: " + kv.first);
-        }
-        if (kv.second.type != JsonVal::String) {
-            throw std::runtime_error("Non-string Hadamard SHA-256 for K=" + kv.first);
-        }
-        auto signs = make_hadamard_signs(K, cfg_.had_seed, kv.second.as_str(), true);
-        void* d_s = l0_.alloc_device(signs.size(), 64);
-        l0_.h2d(d_s, signs.data(), signs.size());
-        l0_.sync();
-        signs_by_k_[K] = d_s;
-    }
+    upload_hadamard_signs(l0_, qc, cfg_.had_seed, signs_by_k_);
 
     SafetensorsStore st;
     st.open_dir(model_dir);

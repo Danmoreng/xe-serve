@@ -1,6 +1,10 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // CPU test of the host pipeline pieces: step-graph cache keys, phase timing and the spin wait.
 //   g++ -std=c++20 -O2 -Wall -Wextra -Isrc -pthread tests/test_host_pipeline_cpu.cpp -o /tmp/test_host_pipeline_cpu && /tmp/test_host_pipeline_cpu
 #include "host_profile.hpp"
+#include "qwen4_idx_rows.hpp"
 #include "qwen4_step_graph.hpp"
 #include "spin_wait.hpp"
 
@@ -19,7 +23,9 @@ static int bucket_of(int pos_max) {
 }
 
 // Replays a --tp prefill of `n_prompt` tokens through a step-graph cache and checks that every list a chunk replays
-// was recorded with a stride that covers the chunk and with the chunk's dense row count.
+// was recorded with a stride that covers the chunk and with the chunk's dense row count, and that the recorded
+// [q_tile, stride] indexer tile fits d_idx_scores_ (--prefill-chunk = max_batch = chunk). A list replayed with a
+// narrower stride than its chunk needs made topk512 read unwritten scratch: issue #65.
 static int replay_prompt(std::unordered_map<Q4StepGraphKey, Q4QsaChunkShape, Q4StepGraphKeyHash>& cache,
                          int n_prompt, int chunk, int slot, int max_groups) {
     int records = 0;
@@ -29,16 +35,20 @@ static int replay_prompt(std::unordered_map<Q4StepGraphKey, Q4QsaChunkShape, Q4S
         const int bucket = bucket_of(pos_max);
         const Q4QsaChunkShape exact = q4_qsa_chunk_shape(M, 8, pos_max, max_groups);
         const Q4QsaChunkShape replay = q4_qsa_replay_shape(exact, bucket, max_groups);
-        const Q4StepGraphKey key{M, slot, bucket, pos + M == n_prompt, false, replay};
+        const int stage_bank = (pos / chunk) & 1; // the prefetch alternates the host staging bank every chunk
+        const Q4StepGraphKey key{M, slot, bucket, pos + M == n_prompt, false, replay, stage_bank};
         auto it = cache.find(key);
         if (it == cache.end()) {
             it = cache.emplace(key, replay).first;
             ++records;
         }
         if (bucket >= 2) {
-            CHECK(it->second.score_stride >= (pos_max + 1) / 4);
-            CHECK(it->second.score_stride <= max_groups);
+            const int stride = it->second.score_stride;
+            CHECK(stride >= (pos_max + 1) / 4);
+            CHECK(stride <= max_groups);
             CHECK(it->second.m_dense == exact.m_dense);
+            const size_t rows = (size_t)std::min(qwen4_idx_q_tile(M, true, stride), M);
+            CHECK(rows * (size_t)stride <= qwen4_idx_scores_floats(chunk, (size_t)max_groups));
         }
     }
     return records;
@@ -64,6 +74,13 @@ static void test_step_graph_keys() {
         CHECK(first <= 16);                                              // a 128K prompt needs few lists
         CHECK(replay_prompt(cache, 131072, chunk, 0, max_groups) == 0);  // and the next request records none
         CHECK(replay_prompt(cache, 131072, chunk, 5, max_groups) == first); // another slot has its own pointers
+    }
+    // Issue #65 failed at 128K, 243K and 799K tokens on --tp 2: cover every chunk size up to --max-seq 1M.
+    for (int chunk : {512, 1024, 2048, 4096, 8192}) {
+        for (int n_prompt : {131072, 243000, 799101, 1048576}) {
+            std::unordered_map<Q4StepGraphKey, Q4QsaChunkShape, Q4StepGraphKeyHash> cache;
+            CHECK(replay_prompt(cache, n_prompt, chunk, 0, max_groups) > 0);
+        }
     }
     // A small --max-seq clamps the stride to the key-pool size.
     std::unordered_map<Q4StepGraphKey, Q4QsaChunkShape, Q4StepGraphKeyHash> small;

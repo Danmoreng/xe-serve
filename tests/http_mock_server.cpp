@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // GPU-free harness for the OpenAI HTTP layer: runs the real src/http_server.cpp against a stub
 // backend that generates nothing. No Level Zero, no model, no tokenizer file, so everything the
 // server decides before it reaches the model (routing, authentication, request validation, limits,

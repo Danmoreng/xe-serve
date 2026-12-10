@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 xe-serve contributors
+
 """
 Paired, same-session quality evaluation: stock Qwen4-35B-A3B (T=1) vs Looped-Qwen4 (T=2, T=3).
 Every item is objectively graded by Python unit tests or exact numeric verification (zero LLM-judge bias).

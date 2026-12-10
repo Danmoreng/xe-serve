@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // CPU-only regression for Issue #70: OpenAI logit_bias must fail closed instead of being ignored.
 //
 // Build & run (needs the Level Zero headers, not a GPU):
