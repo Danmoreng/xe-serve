@@ -5,6 +5,7 @@
 #include "sampling_params.hpp"
 #include "sampler_logprobs.hpp"
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -19,6 +20,7 @@ namespace xe2 {
 class Sampler {
     std::mt19937_64 rng_;
     std::vector<std::pair<int, float>> active_;
+    std::vector<uint32_t> keys_, keys_tmp_;  // keep_nucleus scratch
 
     TokenPenaltyState penalties_;
     std::vector<float> adjusted_logits_;
@@ -98,7 +100,10 @@ class Sampler {
             std::partial_sort(active_.begin(), active_.begin() + p.top_k, active_.end(), by_weight);
             active_.resize((size_t)p.top_k);
         } else if (p.top_p < 1.0f) {
-            std::sort(active_.begin(), active_.end(), by_weight);
+            const double kept = keep_nucleus(p.top_p);
+            const float inv_kept = (kept > 0.0) ? (float)(1.0 / kept) : 1.0f;
+            for (auto& kv : active_) kv.second *= inv_kept;
+            return;
         }
         double sum = 0.0;
         for (const auto& kv : active_) sum += kv.second;
@@ -116,6 +121,60 @@ class Sampler {
         }
         const float inv_sum = (sum > 0.0) ? (float)(1.0 / sum) : 1.0f;
         for (auto& kv : active_) kv.second *= inv_sum;
+    }
+
+    // Ascending LSD radix sort of 32-bit keys, 11 + 11 + 10 bits; a pass whose digit is the same for every key is skipped.
+    static void radix_sort_u32(std::vector<uint32_t>& a, std::vector<uint32_t>& tmp) {
+        const size_t n = a.size();
+        if (n < 2) return;
+        tmp.resize(n);
+        static constexpr int kShift[3] = {0, 11, 22};
+        uint32_t cnt[3][2048] = {};
+        for (uint32_t k : a) {
+            ++cnt[0][k & 2047u];
+            ++cnt[1][(k >> 11) & 2047u];
+            ++cnt[2][k >> 22];
+        }
+        for (int pass = 0; pass < 3; ++pass) {
+            uint32_t* c = cnt[pass];
+            const int sh = kShift[pass];
+            if (c[(a[0] >> sh) & 2047u] == n) continue;
+            uint32_t run = 0;
+            for (int d = 0; d < 2048; ++d) { const uint32_t x = c[d]; c[d] = run; run += x; }
+            for (uint32_t k : a) tmp[c[(k >> sh) & 2047u]++] = k;
+            a.swap(tmp);
+        }
+    }
+
+    // Top-p over every entry of active_ (no top_k cut). A full (weight desc, id asc) sort of 131K-248K entries cost
+    // ~10 ms per row at T = 1. Only two things depend on that order: the running double sum, which needs just the
+    // weights in descending order, and which entries the cut keeps. So this sorts the 32-bit weights alone (positive
+    // finite floats order like their bit patterns), sums them and finds the cut as the full sort would, then sorts only
+    // the entries whose weight reaches the cut weight. active_ ends up holding exactly the entries, in exactly the
+    // order, that the full sort followed by the cut kept. Returns their sum (the whole sum when one entry remains).
+    double keep_nucleus(float top_p) {
+        const size_t n = active_.size();
+        keys_.resize(n);
+        for (size_t i = 0; i < n; ++i) keys_[i] = std::bit_cast<uint32_t>(active_[i].second);
+        radix_sort_u32(keys_, keys_tmp_);
+        double sum = 0.0;
+        for (size_t i = n; i-- > 0;) sum += std::bit_cast<float>(keys_[i]);
+        if (n < 2) return sum;
+        const double thresh = (double)top_p * sum;
+        double cum = 0.0;
+        size_t keep = 0;
+        while (keep < n) {
+            cum += std::bit_cast<float>(keys_[n - 1 - keep]);
+            ++keep;
+            if (cum >= thresh) break;
+        }
+        const float w_cut = std::bit_cast<float>(keys_[n - keep]);
+        const auto mid = std::partition(active_.begin(), active_.end(), [w_cut](const auto& kv) { return kv.second >= w_cut; });
+        std::sort(active_.begin(), mid, [](const auto& a, const auto& b) {
+            return (a.second != b.second) ? (a.second > b.second) : (a.first < b.first);
+        });
+        active_.resize(keep);
+        return cum;
     }
 
     int draw_from_active() {
