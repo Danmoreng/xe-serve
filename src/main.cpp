@@ -5806,10 +5806,11 @@ static int run_main(int argc, char** original_argv) {
     const bool gemma4_chunk_type = (model_type == "gemma4" || model_type == "gemma4_text");
     // NemotronH runs on the serial single-GPU engine (src/nemotron_h_model.hpp); refuse what it does not implement.
     if (model_type == "nemotron_h") {
-        if (serve_mode || !chat_text.empty()) {
-            throw std::runtime_error("nemotron_h: the chat template is not implemented yet; use --prompt or --prompt-file "
-                                     "(--serve and --chat are refused, fail-closed)");
+        if (serve_mode) {
+            throw std::runtime_error("nemotron_h: serve is not implemented yet; use --chat, --prompt or --prompt-file (fail-closed)");
         }
+        if (!cli_image_paths.empty()) throw std::runtime_error("nemotron_h: --image is not supported (text-only model)");
+        if (!chat_text.empty()) xe2::nemotron_h_check_chat_template(model_dir);
         if (suffix_k > 0) {
             throw std::runtime_error("nemotron_h: --suffix-draft is not supported (the Mamba state cannot rewind a rejected draft)");
         }

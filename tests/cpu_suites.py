@@ -162,6 +162,7 @@ EXCLUDED = {
     "test_qwen3_tp_gpu": "needs a GPU pair and a Qwen3 model directory",
     "test_non_p2p_tp_host": "needs a GPU (Host-USM TP collectives)",
     "test_qwen4_qsa_top512": "needs a GPU (QSA top-512 radix selector)",
+    "test_nemotron_h_chat_cpu": "needs a NemotronH model directory (its tokenizer.json and chat_template.jinja)",
     "test_nemotron_h_moe_gpu": "needs a GPU and the kernel pack (NemotronH XeBit4 relu^2 expert chain vs CPU reference)",
     "test_nemotron_h_ops_gpu": "needs a GPU and the kernel pack (NemotronH Mamba-2 / router / norm kernels vs CPU reference)",
     "test_argmax_stage1_gpu": "needs a GPU (argmax launch geometry on Level Zero)",

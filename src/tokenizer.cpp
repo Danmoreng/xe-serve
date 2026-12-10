@@ -1061,7 +1061,8 @@ bool Tokenizer::is_supported_role(const std::string& role) {
 }
 
 bool Tokenizer::supports_tool_calling(const std::string& model_family) const {
-    if (model_family == "inkling2_loop" || model_family == "inkling2") return false;
+    // nemotron_h: the template's tool block and <tool_call> XML are not rendered yet (refused, fail-closed).
+    if (model_family == "inkling2_loop" || model_family == "inkling2" || model_family == "nemotron_h") return false;
     return model_family == "gemma4" || model_family == "qwen4_moe" || model_family == "qwen4_moe_text" || model_family == "qwen4_exp" || model_family == "qwen4_exp_text" ||
            model_family == "qwen4" || model_family == "qwen3_5" || model_family == "qwen3_5_text" ||
            model_family == "qwen3_next" || token_to_id("<|im_start|>") >= 0;
@@ -1401,6 +1402,72 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
         return;
     }
 
+    if (model_family == "nemotron_h") {
+        // NemotronH chat_template.jinja (SHA-256 checked by nemotron_h_check_chat_template), no tools:
+        // the system turn is always emitted (empty without a leading system message); assistant turns before the
+        // last user turn keep only the text after </think> behind an empty "<think></think>"; the generation prompt
+        // opens "<think>\n" (thinking) or closes "<think></think>".
+        auto trim = [](const std::string& x) {
+            const char* ws = " \t\n\r\f\v";
+            const size_t b0 = x.find_first_not_of(ws);
+            if (b0 == std::string::npos) return std::string();
+            return x.substr(b0, x.find_last_not_of(ws) - b0 + 1);
+        };
+        // Assistant text: the reasoning tags are tokenizer added tokens, matched in the text as the template's
+        // tokenizer does; everything between them is request data.
+        auto emit_assistant = [&](const std::string& x) {
+            size_t i = 0;
+            while (i < x.size()) {
+                const size_t a0 = x.find("<think>", i), a1 = x.find("</think>", i);
+                const size_t at = std::min(a0, a1);
+                if (at == std::string::npos) { dt(x.substr(i)); break; }
+                dt(x.substr(i, at - i));
+                sp(at == a1 ? "</think>" : "<think>");
+                i = at + (at == a1 ? 8 : 7);
+            }
+        };
+        size_t first = 0;
+        std::string system_message;
+        if (!messages.empty() && messages[0].role == "system") {
+            system_message = messages[0].content;
+            first = 1;
+        }
+        sp("<|im_start|>system\n");
+        dt(system_message);
+        sp("<|im_end|>\n");
+        size_t last_user = std::string::npos;
+        for (size_t i = first; i < messages.size(); ++i) if (messages[i].role == "user") last_user = i;
+        for (size_t i = first; i < messages.size(); ++i) {
+            const ChatMessage& m = messages[i];
+            if (m.role == "assistant") {
+                std::string content;
+                if (!trim(m.reasoning).empty()) {
+                    content = "<think>\n" + m.reasoning + "</think>" + m.content;
+                } else {
+                    content = m.content;
+                    if (content.find("<think>") == std::string::npos && content.find("</think>") == std::string::npos) {
+                        content = "<think></think>" + content;
+                    }
+                }
+                if (last_user != std::string::npos && i < last_user) {
+                    const size_t open = content.find("<think>"), close = content.rfind("</think>");
+                    if (open != std::string::npos && close != std::string::npos) {
+                        content = "<think></think>" + content.substr(close + 8);
+                    }
+                }
+                sp("<|im_start|>assistant\n");
+                emit_assistant(trim(content));
+                sp("<|im_end|>\n");
+            } else {
+                sp("<|im_start|>" + m.role + "\n");
+                dt(m.content);
+                sp("<|im_end|>\n");
+            }
+        }
+        if (add_gen) sp(thinking ? "<|im_start|>assistant\n<think>\n" : "<|im_start|>assistant\n<think></think>");
+        return;
+    }
+
     // Generic Llama / Qwen2 / Qwen3 / Nanbeige / Mistral
     if (token_to_id("<|im_start|>") >= 0) {
         bool has_sys = false;
@@ -1484,6 +1551,8 @@ PromptReasoning Tokenizer::chat_prompt_reasoning(const std::string& model_family
     if (model_family == "qwen4_moe" || model_family == "qwen4_moe_text" || model_family == "qwen4_exp" || model_family == "qwen4_exp_text" || model_family == "qwen4") return on_off;
     // qwen3_5: "<think>\n" / "<think>\n\n</think>\n\n"
     if (model_family == "qwen3_5" || model_family == "qwen3_5_text" || model_family == "qwen3_next") return on_off;
+    // nemotron_h: "<think>\n" / "<think></think>"
+    if (model_family == "nemotron_h") return on_off;
     // Generic ChatML emits a block only when the tokenizer has <think>; only qwen3 closes an empty one.
     if (token_to_id("<|im_start|>") >= 0 && token_to_id("<think>") >= 0) {
         if (thinking) return PromptReasoning::Open;

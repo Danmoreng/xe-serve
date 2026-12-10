@@ -88,6 +88,12 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_nemotron_h_layout_cpu.cpp")
     target_compile_options(test_nemotron_h_layout_cpu PRIVATE -O2 -Wall -Wextra)
     target_compile_definitions(test_nemotron_h_layout_cpu PRIVATE XE_SAFETENSORS_CPU_ONLY)
 endif()
+# NemotronH chat template vs the checkpoint's own template (argv: model dir, tests/fixtures/nemotron_h_chat/oracle.json).
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_nemotron_h_chat_cpu.cpp")
+    add_executable(test_nemotron_h_chat_cpu EXCLUDE_FROM_ALL tests/test_nemotron_h_chat_cpu.cpp src/tokenizer.cpp)
+    target_include_directories(test_nemotron_h_chat_cpu PRIVATE src)
+    target_compile_options(test_nemotron_h_chat_cpu PRIVATE -O2 -Wall -Wextra)
+endif()
 # CPU reference greedy generation on a real xebit4_mixed checkpoint (the oracle for the GPU engine's token ids).
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/nemotron_h_ref_generate.cpp")
     add_executable(nemotron_h_ref_generate EXCLUDE_FROM_ALL tests/nemotron_h_ref_generate.cpp src/safetensors.cpp)
