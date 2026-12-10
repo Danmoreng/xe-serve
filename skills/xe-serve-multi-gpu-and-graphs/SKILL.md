@@ -12,9 +12,10 @@ Multi-GPU and graph replay are correctness systems built on fixed memory and eve
 | Area | Main files | CPU-first tests |
 |---|---|---|
 | TP dependency scheduling | `src/qwen4_tp_pipeline.hpp`, TP code in `src/qwen4_model.cpp` | `tests/test_qwen4_tp_ctor.cpp`, `tests/test_non_p2p_tp_host.cpp` |
+| INT8 TP prefill collectives & `--tp-ratio` | `src/qwen4_tp_int8.hpp`, `src/qwen4_tp_ratio.hpp` | `tests/test_qwen4_tp_int8_ratio_cpu.cpp` |
 | Pipeline splitting | `src/qwen4_pp_split.hpp` | `tests/test_qwen4_pp_split_cpu.cpp` |
-| Graph shape/key logic | `src/qwen4_step_graph.hpp`, graph code in `src/qwen4_model.cpp` | `tests/test_qwen4_qsa_score_stride_cpu.cpp`, `tests/test_qwen4_multi_slot_graph_cache.cpp` |
-| Multi-slot execution | `src/qwen4_model.cpp`, `src/qwen4_model.hpp` | `tests/test_qwen4_multi_slot_graph_cache.cpp` |
+| Graph shape/key logic & GDN dtype isolation | `src/qwen4_step_graph.hpp`, `src/qwen4_gdn_state.hpp`, `src/qwen4_model.cpp` | `tests/test_qwen4_qsa_score_stride_cpu.cpp`, `tests/test_qwen4_multi_slot_graph_cache.cpp`, `tests/test_gdn_bf16_sstate_cpu.cpp` |
+| Multi-slot XMX dispatch & execution | `src/qwen4_multislot_dispatch.hpp`, `src/qwen4_model.*`, `kernels/xe2_ops.cl` | `tests/test_qwen4_multislot_exactness_cpu.cpp`, `tests/test_qwen4_multi_slot_graph_cache.cpp` |
 | Host pipeline overlap | TP/PP orchestration in `src/qwen4_model.cpp` | `tests/test_host_pipeline_cpu.cpp` |
 | Host phase profiling | `src/host_profile.hpp` | inspect logs with `XE_SERVE_HOST_PROFILE=1` |
 | Bounded spin sync | `src/spin_wait.hpp` | compare blocking/sync behavior under load |
@@ -40,6 +41,8 @@ The full-layer overlap path in `qwen4_model.cpp` records per-layer plans, valida
 4. **Event pools are finite.** Validate indexes before use; failure must be a construction-time or submission-time error, not memory corruption.
 5. **TP feature gates are explicit.** `--moe-cache-slots` is currently rejected for TP, and `--pp` has its own model-type restrictions in `src/main.cpp`.
 6. **DFlash TP is opt-in.** `XE_DFLASH_TP=1` has its own drafter-private reductions and sharding rules; do not confuse target-model TP with drafter TP.
+7. **Opt-in INT8 TP=2 prefill collectives (`--tp-collective-dtype int8` / `XE_TP_PREFILL_INT8=1`, `src/qwen4_tp_int8.hpp`):** uses per-128-block INT8 + FP32 scale across AllReduce and sequence-parallel Reduce-Scatter / All-Gather (non-overlap and BCS/CCS overlap, P2P and Host-USM), reducing collective wire bytes by **`1.94x`**. Strictly gated by `q4_tp_use_int8` to prefill rows **`M > 32` only**; decode and speculative verify (`M <= 32`) are hard-forced to exact BF16. Measured on 2× B70 (`XeBit4.9`): **`+9.36%`** P2P 11.1K (`12,021 -> 13,145 tok/s`), **`+6.55%`** P2P 16.7K (`13,045 -> 13,899`), and **`+14.28%`** Host-USM 11.1K (`11,433 -> 13,066`), cross-exact vs BF16.
+8. **`--tp-ratio` heterogeneous planner (`src/qwen4_tp_ratio.hpp`):** parses `auto` or `A:B` (`1..64`) and computes 128-aligned column splits / contiguous row bounds. Only symmetric `1:1` runs in `v0.14.0`; asymmetric ratios and `auto` fail closed before model load (`q4_tp_ratio_check_supported`) until per-rank weight sharding lands.
 
 ## Pipeline parallelism and `--pp auto`
 
@@ -60,10 +63,11 @@ The 4H hyper-connection state is part of the stage handoff. Do not pipeline only
 
 `src/qwen4_step_graph.hpp` defines the pure shape/key logic:
 
-- `Q4StepGraphKey` includes `M`, slot, depth bucket, lm-head/verify flags, QSA shape, and staging bank;
+- `Q4StepGraphKey` includes `M`, slot, depth bucket, lm-head/verify flags, QSA shape, `gdn_state_dtype` (`FP32` vs `XE_GDN_SSTATE=bf16` in `src/qwen4_gdn_state.hpp` so BF16 and FP32 state graphs never collide), and staging bank;
 - `q4_qsa_chunk_shape` identifies leading dense rows at the sparse boundary and exact score stride;
 - `q4_qsa_replay_shape` widens score stride to a power of two for replay without changing computed values;
 - `depth_bucket` keys graphs by stable position ranges.
+- **Independent drafter graph replay (`v0.14.0`, `src/qwen4_dflash2.cpp`):** `Qwen4DFlash2::use_graph_` is decoupled from target `use_graph_replay_` (honoring `--no-graph` / `XE_NO_GRAPH=1` / `XE_DFLASH_NO_GRAPH=1`). Because the drafter does not read target MoE router outputs, recorded drafter graphs remain active under `--moe-cache-slots`, `--pp`, and `XE_ADAPTIVE_K_U=1`, eliminating `~83` eager launches (`0.3–0.5 ms/propose`).
 
 Graphs are recorded command lists. They embed device pointers and kernel shapes. They may be replayed only while those pointers and shapes are unchanged.
 
@@ -104,6 +108,8 @@ Graph replay is disabled or bypassed when invariants do not hold:
 This is deliberate: graphs embed slot buffers, position-depth kernels, and vision/commit choices. Two batches with the same width but different slots are different graphs. `kMultiSlotGraphCacheSize` bounds memory; eviction follows the same submission-retirement rule.
 
 Multi-slot decode must preserve slot independence. Router state, KV rows, sampler state, MTP state, DFlash state, and structured-output checkpoints are per slot. Never merge rows just because the GPU batch is shared. `src/main.cpp` caps legal row counts and falls back when features such as INT4/ManifoldKV or model-specific kernels do not support a batched path.
+
+**Exact multi-slot XMX attention (`v0.14.0`, `qwen4_ms_attn_gqa_xmx_d256_s1`, `src/qwen4_multislot_dispatch.hpp`):** because `q4_bucket_splits(0) == 4` (`> 1`), single-slot `XE_ATTN_XMX=1` (now default ON) runs `attn_gqa_xmx_d256` on both bucket 0 (`pos < 128`) and bucket 1 (`128 <= pos < 2051`). Multi-slot dispatch (`q4_plan_ms_attn`) therefore routes bucket 0, bucket 1, and mixed bucket `0+1` to the 256-GRF pointer-table XMX kernel `qwen4_ms_attn_gqa_xmx_d256_s1` (`0 B` spill; 128-GRF spilled `7,296 B`), sets `ZE_KERNEL_INDIRECT_ACCESS_FLAG_DEVICE` on all pointer-table kernels, and fails safe to `FallbackPerSpan` if an older kernel pack lacks it. Measured on 1× B70 (`XeBit4.9`, 160 tok/req crossing `pos = 128`): `C=8` `461.01 tok/s` (`8/8` exact), `C=16` `577.38 tok/s` (`16/16` exact), and `C=32` `593.37 tok/s` (`32/32` exact vs `C=1`).
 
 ## Host profiling and synchronization
 

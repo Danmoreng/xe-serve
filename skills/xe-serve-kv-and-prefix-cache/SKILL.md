@@ -11,11 +11,13 @@ KV work is memory-consistency work. A fast cache that restores the wrong state, 
 
 | Component | Main files | Contract |
 |---|---|---|
-| Hardware-MMU KV pool | `src/l0_runtime.hpp`, `src/l0_runtime.cpp`, `src/qwen4_model.hpp`, `src/qwen4_model.cpp` | fixed virtual addresses, physical pages mapped on demand in 2 MiB chunks |
+| Hardware-MMU KV pool | `src/l0_runtime.hpp`, `src/l0_runtime.cpp`, `src/qwen4_model.hpp`, `src/qwen4_model.cpp`, `src/kv_pool_admission.hpp` | fixed virtual addresses, physical pages mapped on demand in 2 MiB chunks |
 | VRAM reserve | `src/vram_reserve.hpp` | `--vram-reserve-mb` / `XE_VRAM_RESERVE_MB`, fail-closed `128..16384 MiB` |
-| Tier-2 prefix cache | `src/qwen4_prefix_cache.hpp`, snapshot/restore code in `src/qwen4_model.cpp` | bit-exact host snapshots of all mutable hybrid state |
+| Qwen4 Tier-2 prefix cache | `src/qwen4_prefix_cache.hpp`, snapshot/restore code in `src/qwen4_model.cpp` | bit-exact host snapshots of all mutable hybrid state (dtype-tagged for GDN `S_state`) |
+| Qwen4 Tier-3 NVMe spillover (`XEP3 v1`) | `src/qwen4_nvme_prefix_cache.hpp`, `src/qwen4_prefix_cache.hpp` | opt-in 4096-aligned `O_DIRECT` + dual CRC32C NVMe persistence with strict layout/model/dtype checks |
+| Gemma-4 Tier-2 COW cache (`gemma4_t2_v1`) | `src/gemma4_prefix_cache.hpp`, `src/gemma4_model.*` | default ON (no drafter) 1024-pos COW blocks for sliding-window rings & shared-KV owners |
 | QSA shape and indexer rows | `src/qwen4_step_graph.hpp`, `src/qwen4_idx_rows.hpp`, `src/qwen4_qsa_score_stride.hpp` | dense below 2051, sparse at/after 2051, deterministic graph keys |
-| KV compression | `src/qwen4_model.hpp`, `kernels/qwen4_kv_int4.cl`, `kernels/qwen4_kv_manifold.cl` | BF16, INT8, INT4, ManifoldKV 2–5 bit layouts |
+| KV compression & per-side layout | `src/qwen4_kv_layout.hpp`, `src/qwen4_gdn_state.hpp`, `kernels/qwen4_kv_int4.cl`, `kernels/qwen4_kv_manifold.cl`, `kernels/xe2_ops.cl` | BF16, INT8, INT4, ManifoldKV 2–5b, asymmetric `k8v4` (`1M` on 1× B70), BF16 GDN `S_state`, Llama `d128` INT8 KV |
 | Cache observability | `src/http_metrics.hpp`, `src/http_observability.hpp` | hit/miss/refusal and KV-pool metrics must mean what they say |
 
 ## Hardware-MMU unified paged KV
@@ -72,39 +74,50 @@ The restore is bit-exact only under the documented row grouping. `Tier2Checkpoin
 
 “Natural” means 64-row aligned relative to the applicable system split. A run that started from a non-natural live/snapshot length cannot take reproducible mid-prompt snapshots. Image boundaries further constrain restore: `q4_image_prefix_boundary` and `q4_vision_chunk_tokens` prevent cutting through an image or an MTP image-token dependency.
 
-### Copy-on-write host blocks
+### Copy-on-write host blocks, Tier-3 NVMe spillover, and Gemma-4 Tier-2 (`v0.14.0`)
 
-`Q4CowBuf` stores QSA KV/indexer data in immutable shared 1024-token blocks. `Q4PrefixCache::deduplicate_cow_locked` shares blocks between entries when tokens, image boundaries, split compatibility, layer layout, and block byte layout match. Accounting is per shared block through `block_refs_`; do not charge one shared block multiple times or free it while any entry references it.
+`Q4CowBuf` stores QSA KV/indexer data in immutable shared 1024-token blocks. `Q4PrefixCache::deduplicate_cow_locked` shares blocks between entries when tokens, image boundaries, split compatibility, layer layout, `gdn_state_dtype`, and block byte layout match. Accounting is per shared block through `block_refs_`; do not charge one shared block multiple times or free it while any entry references it.
 
 The cache budget comes from host `MemAvailable`: disabled below 8 GiB, auto `min(4096 MiB, 25%)`, explicit `--prefix-cache-mb` clamped to 25%. Capture refusal is not a lookup miss. `capture_refused`, `capture_refused_max_bytes`, and `capture_refused_max_tokens` feed metrics so operators can size the budget.
 
+- **Tier-3 NVMe spillover (`XEP3 v1`, `src/qwen4_nvme_prefix_cache.hpp`):** opt-in via `--prefix-cache-nvme-dir <dir>` (or `XE_PREFIX_CACHE_NVME_DIR`) and `--prefix-cache-nvme-gb N` (`1..4096 GiB`, default `32`). Default is OFF (zero disk I/O, zero background writer threads). Cold snapshots evicted from Tier-2 RAM spill into 4096-aligned `XEP3 v1` files using atomic temp+rename writes, dual Castagnoli CRC32C checksums, bounded LRU quota, and `O_DIRECT` (falling back to buffered I/O + `POSIX_FADV_DONTNEED` on `tmpfs`/FUSE). Reload fails closed on any `kv_layout`, `gdn_state_dtype`, or `model_identity_hash` mismatch (`3.11x` faster `61K` alternating-session return E2E, `exact = True`).
+- **Gemma-4 Tier-2 COW (`gemma4_t2_v1`, `src/gemma4_prefix_cache.hpp`):** default ON for dense Gemma-4 when no drafter (`--dflash` / `--mtp-k`) is active (`XE_GEMMA4_PREFIX_CACHE=0` or `--no-prefix-cache` disables; `XE_GEMMA4_PREFIX_CACHE_MB` sets budget, default `min(4096 MiB, 25% of MemAvailable)`; explicit `=1` with a drafter fails closed). Shares immutable 1024-position blocks across sliding-window rings, shared-KV owners, and `BF16` / `BF16_SHARED` / `INT8_SHARED` layouts with identity and checksum validation before device writes (`4.96x` restore at `4.8K`, `exact = True`).
+- **`gdn_state_dtype` isolation (`src/qwen4_gdn_state.hpp`):** `XE_GDN_SSTATE=bf16` (opt-in; strict `"fp32"` / `"bf16"` parser) halves GDN recurrent `S_state` (`60 -> 30 MiB/slot`) while keeping FP32 recurrence accumulators (`+5.1%` at `65K`, 4/4 depths exact, KL pass). `Q4PrefixCache`, `Q4RankSnapshot`, `Q4LiveSlotState`, COW dedup, Tier-3 `XEP3 v1`, and recorded graph keys all carry `gdn_state_dtype` so FP32 and BF16 state can never mix.
+
 ## KV quantization formats
 
-`Q4KvQuant` in `src/qwen4_model.hpp` is the single source of truth: `Bf16`, `Int8`, `Int4`, and `Manifold2b..5b`. `q4_kv_row` defines exact per-token/per-head row bytes and scale bytes; never infer them from tensor shape or filename.
+`Q4KvQuant` and per-side `Q4KvLayout` (`src/qwen4_kv_layout.hpp`) are the single source of truth: symmetric `Bf16`, `Int8`, `Int4`, `Manifold2b..5b`, plus `v0.14.0` asymmetric **`k8v4`** (`--kv-quant k8v4` / `asym`: K=`Int8`, V=`Manifold4b`). Every other mixed K/V pair is rejected fail-closed. `q4_kv_row` defines exact per-token/per-head row bytes and scale bytes; `Q4RankSnapshotV2` versions and checksums both sides; never infer layout from tensor shape or filename.
 
 Current fail-closed constraints include:
 
-- INT4 and ManifoldKV Qwen4 kernels require `head_dim == 256`;
-- INT8 uses one FP32 scale per head row;
+- INT4, ManifoldKV, and `k8v4` Qwen4 kernels require `head_dim == 256`;
+- INT8 uses one FP32 scale per head row (and dense Llama/Qwen `d128` now also supports zero-spill `--kv-quant int8` via `kernels/xe2_ops.cl`, `XE_LLAMA_KV_INT8=0` forces BF16);
 - INT4 packs two values per byte and one FP16 scale per 32 dimensions;
 - ManifoldKV stores packed 2/3/4/5-bit rows plus one FP32 scale and keeps four exact BF16 attention sink tokens per K/V head;
+- **`k8v4` (`--kv-quant k8v4` / `asym`)** pairs INT8 rotated keys (no K sinks) with Manifold4b values + 4 BF16 V sinks and native XMX prefill (`qwen4_qsa_xmx_prefill_v2_ki8_vmf4`, `10,261 tok/s` @ `8K` / `9,366` @ `64K`, `XE_K8V4_XMX_PREFILL=0` A/B toggle). Fits `1,048,576` (`1M`) tokens on one 32 GB Arc Pro B70 (`30.30 GiB` allocated VRAM, `P-dec kl_p99 = 0.2066 < int8 0.2198`, `NC2` rejected). Deliberately narrow fail-closed scope: Qwen4 MoE only, `--tp 1`, `--pp 1`, `--max-concurrent 1`, and `--no-vision`;
 - some batched multi-slot and graph paths exclude INT4/ManifoldKV until their kernels are wired; follow the runtime fail-closed checks rather than forcing replay.
 
-The kernels live in `kernels/qwen4_kv_int4.cl` and `kernels/qwen4_kv_manifold.cl`. Any kernel edit must pass the zero-spill gate and bit-exact differential tests; compression is approximate only where the format is explicitly approximate. For a lossy format, bit equality with the old kernel is not the gate: use KL / `rel_l2` versus BF16 plus `ndiff = 0` versus a CPU/FP32 reference of the same format (`xe-serve-contracts`, contract 3). Snapshot and restore must cover data rows, scale rows, and sink rows together.
+The kernels live in `kernels/qwen4_kv_int4.cl`, `kernels/qwen4_kv_manifold.cl`, and `kernels/xe2_ops.cl`. Any kernel edit must pass the zero-spill gate (build-time + load-time `spillMemSize`) and bit-exact differential tests; compression is approximate only where the format is explicitly approximate. For a lossy format, bit equality with the old kernel is not the gate: use KL / `rel_l2` versus BF16 (`--eval-prefill-logits` + `tests/quality_gate_suite.py` with `--nc2-known-bad`) plus `ndiff = 0` versus a CPU/FP32 reference of the same format (`xe-serve-contracts`, contract 3). Snapshot and restore must cover data rows, scale rows, and sink rows together.
 
 ## CPU-first tests
 
 Use the narrowest relevant test before any GPU run:
 
 - `tests/test_kv_pool_concurrency_cpu.cpp` — VMEM/pool concurrency and exhaustion behavior;
+- `tests/test_kv_pool_admission_cpu.cpp` — chunk-exact admission table and scheduler queuing;
 - `tests/test_kv_int4_cpu.cpp` — INT4 row layout, packing, scales, and reference math;
 - `tests/test_manifold_kv_cpu.cpp` — ManifoldKV codebooks/layout/sink accounting;
+- `tests/test_q4_asymmetric_kv_cpu.cpp` — `Q4KvLayout` `k8v4`, `Q4RankSnapshotV2`, and VRAM byte model;
+- `tests/test_nvme_prefix_cache_cpu.cpp` — `XEP3 v1` Tier-3 NVMe spillover, CRC32C, LRU quota, and fail-closed reload;
+- `tests/test_gemma4_prefix_cache_cpu.cpp` — `gemma4_t2_v1` COW blocks, sliding-window rings, shared-KV owners;
+- `tests/test_gdn_bf16_sstate_cpu.cpp` — `XE_GDN_SSTATE=bf16` parsing, snapshot/graph dtype isolation;
+- `tests/test_llama_kv_i8_cpu.cpp` — dense Llama/Qwen `d128` INT8 KV layout;
 - `tests/test_async_prefix_snapshot_protocol.py` — asynchronous snapshot ordering and completion protocol;
 - `tests/test_prefix_cache_parity.py` — prefix restore parity expectations;
 - `tests/test_tier2_split_parity.py` — split-boundary compatibility;
 - `tests/test_qwen4_idx_rows_cpu.cpp` — indexer row tiling and score-buffer sizing;
 - `tests/test_qwen4_qsa_score_stride_cpu.cpp` — stride and bucket behavior;
-- `tests/test_vram_reserve_cpu.cpp` — reserve parsing and sizing.
+- `tests/test_vram_reserve_cpu.cpp` — reserve parsing and sizing;
 - `tests/test_i8_tiers_and_prefix.cpp` — Tier-2 plan, COW dedup, budget and the Cache-Miss Inspector (including `evicted_by_budget` / `capture_refused`).
 
 Then run:

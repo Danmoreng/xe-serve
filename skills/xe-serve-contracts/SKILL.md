@@ -16,7 +16,7 @@ description: Non-negotiable xe-serve engineering contracts for kernel, runtime, 
 
 ## Hard contracts
 
-### 1. Zero-spill kernel gate
+### 1. Zero-spill kernel gate (build-time + load-time)
 
 Every dispatched OpenCL kernel must compile with **0 bytes of spill on both `bmg_g21` and `bmg_g31`**:
 
@@ -24,12 +24,23 @@ Every dispatched OpenCL kernel must compile with **0 bytes of spill on both `bmg
 ./kernels/build_all.sh
 ```
 
-The script builds the 256-GRF module and the `_decode128` 128-GRF module where applicable. When adding or renaming a kernel:
+The script builds the 256-GRF module and the `_decode128` 128-GRF module where applicable (26 required modules / 78 files in `v0.14.0`, or 27 / 81 with optional `qwen3_verify_shared_kv`). When adding or renaming a kernel:
 
 - update the module's expected kernel count in `kernels/build_all.sh`;
-- add its prefix to the `_decode128` dispatched-prefix tuple when decode can dispatch it;
+- add its prefix to the `_decode128` dispatched-prefix tuple when decode can dispatch it (enforced by static gate `VER-019`);
 - keep `install.sh` `KERNEL_STEMS` aligned (covered by `tests/test_kernel_manifest.py`);
 - never hide a spill by removing a kernel from the dispatched filter.
+
+**Load-time Level-Zero spill gate (`v0.14.0`, `src/kernel_spill_gate.hpp`, `src/l0_runtime.*`):** `L0Runtime` inspects `zeKernelGetProperties().spillMemSize` on kernel creation. Required kernels fail closed at creation if `spillMemSize != 0`; optional probed kernels fail closed before first dispatch. This catches a SPIR-V JIT spill on an unseen Xe2 SKU instead of silently running a spilling kernel. `XE_ALLOW_KERNEL_SPILLS=1` (exact string `"1"` only) is a diagnostic override, never a supported serving mode.
+
+### 1b. Strict wire, cache, and drafter config contracts (`v0.14.0`)
+
+Binary caches, wire protocols, and drafter manifests must validate every field fail-closed:
+
+- **`XEP3 v1` Tier-3 NVMe prefix cache (`src/qwen4_nvme_prefix_cache.hpp`):** 4096-aligned files, atomic temp+rename writes, dual Castagnoli CRC32C checksums over header and payload, and strict `kv_layout`, `gdn_state_dtype`, and `model_identity_hash` equality on reload. Reject any mismatch instead of silently reusing.
+- **`P4DX v1` disaggregated P/D framing (`src/qwen4_pd_protocol.hpp`):** 32-byte little-endian `PdHeader` (magic `'P4DX'`, version `1`, per-frame CRC32C), exact geometry/KV dtype/epoch checks, and canonical SHA-256 digest over the logical snapshot on `PrefillDone`. Abort import on any mismatch, overlap, or truncation.
+- **`xedraft_config` (`src/xedraft_contract.hpp`):** strict key allowlist (`format_version: 1`, `block_size` `2..16`, `injection_rank` `16..512` multiple of 16, `compact_vocab_size > 0`, `hint_max_len` `1..16`, bool `in_place_lm_head`, strictly increasing `target_layer_ids`); unknown, missing, or mistyped keys fail closed. `plan_in_place_head` rejects out-of-range/duplicate IDs and TP shard violations; `validate_gdn_draft_tree` rejects any leaf whose parent disagrees with the live GDN state.
+- **`dspine_config` (`src/dspine_b16.hpp`) & Gemma-4 manifest v2 (`src/gemma4_config.hpp`):** reject unknown keys, unsupported transfer types (only `"elementwise_gate"`), or invalid `manifest_schema: 2` / `recipe_id` declarations fail-closed.
 
 ### 2. DMA lifetime safety
 
@@ -72,25 +83,30 @@ Run before every commit:
 ```bash
 python3 tests/audit_static.py
 python3 tests/test_kernel_manifest.py
+./tools/sync_xpu_skill.sh --check
 ```
 
-`tests/audit_static.py` currently enforces eight gates:
+`tests/audit_static.py` enforces eleven static gates:
 
 1. OpenCL macro self-shadowing after preprocessing;
-2. OpenCL kernel ↔ C++ launch ABI argument counts;
-3. C++ `-Wall -Wextra -Wuninitialized` syntax/warning cleanliness;
-4. `install.sh` Bash syntax;
-5. public hygiene/privacy scan;
-6. async `h2d(.data())` host-vector lifetimes;
-7. Docker build context, kernel-file count, and version parity;
-8. every `tests/test_*.cpp` / `test_*.py` is listed in `tests/cpu_suites.py` (run by CI) or excluded there with a reason;
-9. SPDX license header on every tracked source file under `src/`, `kernels/`, `tests/` and `tools/` (`python3 tests/add_spdx_headers.py` adds missing ones).
+2. OpenCL kernel ↔ C++ launch ABI argument counts **and** literal `get_kernel`/`try_get_kernel` name existence across `kernels/*.cl` (prevents a typo from silently disabling a fast path);
+3. `VER-019` `_decode128` spill-coverage gate across `kernels/build_all.sh` and `src/*.cpp` (every built kernel has spill coverage, and every kernel loaded from a filtered `*_decode128` module must match that module's 128-GRF 0-spill prefix tuple);
+4. C++ `-Wall -Wextra -Wuninitialized` syntax/warning cleanliness;
+5. `install.sh` Bash syntax;
+6. public hygiene/privacy scan (no private paths, LAN IPs, agent attribution, or internal host wording);
+7. async `h2d(.data())` host-vector lifetimes;
+8. Docker build context, `LICENSE`/`NOTICE` in runtime image, kernel-file count, and version/kernel-pack SHA parity;
+9. every `tests/test_*.cpp` / `test_*.py` is listed in `tests/cpu_suites.py` (run by CI) or excluded there with a reason;
+10. SPDX license header on every tracked source file under `src/`, `kernels/`, `tests/` and `tools/` (`python3 tests/add_spdx_headers.py` adds missing ones);
+11. `xe-core v2` header contract (`src/xe_core/*.hpp`: single directory, no `*_model.hpp` includes or engine identifiers, no heavy headers or `std::function` in hot headers, CPU suite compiles `-O0 -Werror` and `nm` proves `xe2::core::IDraftPipeline` is the only vtable).
 
-### 6. Release hygiene
+### 6. Release hygiene & cross-release benchmark gate
 
 - Update `CHANGELOG.md` for every user-visible change.
 - Put hardware, model, quantization, context, concurrency, sample count, and units next to every performance number.
 - Keep benchmark claims tied to a reproducible command or test file.
+- For release before/after claims, run `tools/xe_release_bench.py` (`run --profile standard --out before.json` -> upgrade -> `after.json` -> `compare`) using real model-card sampling (`temp=1.0, top_p=0.95, top_k=20, seed=42`), covering serial, MTP, DFlash-2, long-context `k8v4`/BF16 `S_state`, concurrent HTTP serve, 8K prefill `p99 TBT` stall, prefix-cache return TTFT, and VRAM/capacity.
+- For lossy KV/weight format quality claims, use `--eval-prefill-logits` / `--eval-prefill-split` with `tests/quality_gate_suite.py` (memmap chunked KL, `pos0` exclusion, `kl_p99`, paired block bootstrap, and `--nc2-known-bad` negative-control rejection).
 - Read the full diff for private paths, network addresses, credentials, and attribution; the automated scan is only a floor.
 
 ## Minimum verification ladder

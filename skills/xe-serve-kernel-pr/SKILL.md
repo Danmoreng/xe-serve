@@ -43,12 +43,24 @@ python3 tests/test_kernel_manifest.py
 
 Required outcomes:
 
+- **26-module / 78-file required kernel pack (`v0.14.0`):** `26` required modules (`78` files across `bmg_g21`, `bmg_g31`, and `.spv`; `27` modules / `81` files when optional `qwen3_verify_shared_kv` is built). Key `v0.14.0` kernel counts: `xe2_ops` (`53`), `qwen4_ops` / `qwen4_ops_decode128` (`137`), `qwen4_dflash2` / `qwen4_dflash2_decode128` (`27`), `qwen4_kv_manifold` / `qwen4_kv_manifold_decode128` (`26`), `qwen4_multislot` (`14`), `qwen3_gdn` (`16`), `qwen3_dflash2` (`12`), and the new `inkling2_ops_decode128` twin (`41`).
 - 0 spills for every dispatched kernel on both `bmg_g21` and `bmg_g31`;
 - exact kernel counts updated when kernels are added or removed;
-- every decode-dispatched prefix covered by the `_decode128` filter;
-- `install.sh` module list remains aligned.
+- every decode-dispatched prefix covered by the `_decode128` filter (enforced by static gate `VER-019` in `tests/audit_static.py`);
+- literal `get_kernel`/`try_get_kernel` lookup names exist in `kernels/*.cl` (enforced by static gate 2 — prevents a typo from silently disabling a fast path);
+- load-time `zeKernelGetProperties().spillMemSize == 0` (`src/kernel_spill_gate.hpp`): required kernels fail closed at creation and optional kernels fail closed before first dispatch (`XE_ALLOW_KERNEL_SPILLS=1` is diagnostic-only);
+- `install.sh` module list and `Dockerfile` file count remain aligned.
 
 If the new kernel spills, fix the kernel. Widening the filter, removing the kernel from the gate, or moving the spill to another module is not a fix.
+
+### Verified `v0.14.0` Xe2 kernel patterns to reuse
+
+- **Asymmetric `k8v4` XMX prefill (`qwen4_qsa_xmx_prefill_v2_ki8_vmf4` in `kernels/qwen4_kv_manifold.cl`):** reads INT8 rotated keys and Manifold4b values (plus 4 BF16 V sinks) and fuses the FWHT-256 unrotation in the SLM epilogue (`256 GRF`, `0 B` spill on `bmg_g21` & `bmg_g31`). Delivers `10,260.7 tok/s` (`8K`) / `9,916.7` (`32K`) / `9,365.7` (`64K`) (`3.95x–4.11x` vs decode-chunked fallback, exact).
+- **Pointer-table multi-slot XMX attention (`qwen4_ms_attn_gqa_xmx_d256_s1` in `kernels/xe2_ops.cl`):** matches single-slot `attn_gqa_xmx_d256` bit-for-bit across bucket 0, bucket 1, and mixed bucket `0+1` (`C=8/16/32` exact vs `C=1`). **Two critical Xe2 rules:** (1) keep wide XMX attention in a **256-GRF** module (`0 B` spill) rather than forcing 128-GRF (which spilled `7,296 B`); (2) declare `ZE_KERNEL_INDIRECT_ACCESS_FLAG_DEVICE` on every pointer-table kernel that dereferences device pointers stored inside an argument buffer (`k_ptrs`/`v_ptrs`).
+- **Single-pass `M = 9..16` INT8 DPAS (`q4df_i8_dpas_m16_{nosplit,ks8,ks16}` in `kernels/qwen4_dflash2.cl`):** reads each `W_vnni` tile once and issues two vertical 8-row int32 DPAS tiles (`y = 0` and `y = 8`), relying on hardware 2D block-read zero-padding for rows `>= M` and `16 KiB` SLM for `ks8`/`ks16` (`128 GRF`, `0 B` spill). Eliminates the 2× weight read of two 8-row slices (`-12.5%` draft latency on Gemma-4 INT8 KV).
+- **64-bit digit recombination above `K > 1024` (`kernels/hf_int4_kernels.cl`, `kernels/xebit3_kernels.cl`):** always recombine paired `c_hi` / `c_lo` INT8 DPAS digit accumulators in exact 64-bit integer arithmetic (`((long)c_hi << 8) + (long)c_lo`) before FP32 scaling to prevent int32 overflow (`tests/test_digit_combine_exact_cpu.cpp`).
+- **128-GRF decode twin (`inkling2_ops_decode128`):** compiling decode kernels in a separate 128-GRF twin alongside 256-GRF `inkling2_ops` raised Inkling-2 decode `54.45 -> 56.97 tok/s` (`+5.1%`, `ndiff = 0`, `XE_INK2_DEC128=0` rollback).
+- **Dense Llama/Qwen `d128` INT8 KV (`kernels/xe2_ops.cl`):** `llama_qkv_rope_store_i8`, `attn_gqa_i8_d128`, and `attn_prefill_gqa_i8_d128` provide zero-spill `2.0x` KV VRAM reduction (`XE_LLAMA_KV_INT8=0` forces BF16).
 
 ### Kernel packs for GPU runs
 

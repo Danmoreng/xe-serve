@@ -83,13 +83,14 @@ Run `python3 skills/intel-xpu-inference-optimisation/scripts/b70_ceiling.py --sp
 
 ---
 
-## 5. Single-Card Battlemage `bmg_g21` SKU Roofline Table (`B50` / `B570` / `B580` vs `B70`)
+## 5. Single-Card Battlemage SKU Roofline Table (`B50` / `B570` / `B580` / `B60` / `B70`)
 
 | SKU | Arch / Target | Xe-cores | VRAM (Usable Cap) | Pin BW | Practical Decode BW (~86%) | Target `Qwen4-35B-A3B` Weight Budget (`--no-mtp`) |
 |---|---|---:|---|---:|---:|---|
 | **Arc Pro B50** | `bmg_g21` | `16` | `16 GB` (`~15.0 GiB`) | `224 GB/s` | `~193 GB/s` | `<= 12.0–13.5 GiB` (fits `64K–128K` KV + DFlash-2) |
-| **Arc B580** | `bmg_g21` | `20` | `12 GB` (`~11.2 GiB`) | `456 GB/s` | `~392 GB/s` | `<= 9.0–10.2 GiB` (fits `32K–64K` KV) or hybrid host-RAM MoE |
 | **Arc B570** | `bmg_g21` | `18` | `10 GB` (`~9.2 GiB`) | `380 GB/s` | `~327 GB/s` | `<= 7.5–8.3 GiB` or hybrid host-RAM MoE (`--moe-host-layers` / cache) |
+| **Arc B580** | `bmg_g21` | `20` | `12 GB` (`~11.2 GiB`) | `456 GB/s` | `~392 GB/s` | `<= 9.0–10.2 GiB` (fits `32K–64K` KV) or hybrid host-RAM MoE |
+| **Arc Pro B60** | `bmg_g21` | `20` | `24 GB` (`~22.5 GiB`) | `456 GB/s` | `~392 GB/s` | `16.24–18.74 GiB` (`XeBit4.3` / `XeBit4.9` 100% resident) |
 | **Arc Pro B70** | `bmg_g31` | `32` | `32 GB` (`~30.5 GiB`) | `608 GB/s` | `~525 GB/s` | `16.24–23.66 GiB` (`XeBit4.3` / `4.9` / `6.1`), simulate `bmg_g21` via `--vram-cap` |
 
 *Always simulate `bmg_g21` capacity limits on B70 using `--vram-cap 15.0 / 11.2 / 9.2` AND compile kernels for `bmg_g21` explicitly (`0 B` spill required on both `bmg_g21` and `bmg_g31`). Scale B70 bandwidth-bound decode projections proportionally by pin BW (`224/608`, `380/608`, `456/608`), clearly labeled as derived until measured live on `bmg_g21` silicon (`R8`).*
@@ -97,14 +98,18 @@ Run `python3 skills/intel-xpu-inference-optimisation/scripts/b70_ceiling.py --sp
 
 ---
 
-## 6. `xe-serve v0.11.0` Battlemage Systems Ceiling Update
+## 6. `xe-serve v0.14.0` Battlemage Systems Ceiling Update
 
-All figures below cite the `xe-serve v0.11.0` checkout file named in parentheses.
+All figures below cite the `xe-serve` release checkout (`docs/AGENT-UPGRADE-v0.14.0.md`, `docs/DRAFTING-ARCHITECTURE.md`, `CHANGELOG.md`, `kernels/build_all.sh`).
 
-- **Kernel-pack gate shape:** `v0.11.0` ships **25 AOT modules / 75 files** (`bmg_g21` + `bmg_g31` + SPIR-V) with **`0 B` register spills** and SHA-256 `7711397612c437dd0d87be8d84e9e5bed87747efa1ed213fb3b7ed8ea43b879f` (`CHANGELOG.md`; `docs/AGENT-UPGRADE-v0.11.0.md`). `kernels/build_all.sh` compiles 25 target entries and enforces exact per-module kernel counts (`41`, `41`, `15`, `11`, `6`, `11`, `20`, `20`, `7`, `15`, `9`, `9`, `72`, `72`, `122`, `122`, `5`, `5`, `22`, `22`, `78`, `78`, `33`, `33`, `13`) plus the zero-spill gate (`kernels/build_all.sh`). The changelog’s prose lookup count is internally inconsistent (`250` vs `244`); direct compilation/counting of `grf_count=128` prefix-gated kernels at this commit yields `299` per device / `598` kernel-device lookups, so use `TARGETS` rather than prose as the gate.
-- **B70 physics used by the v0.11 kernels:** 32 Xe2 cores, 24 MiB L2 (the QSA row tiler keeps score tiles `<= 12 MiB`; `src/qwen4_model.cpp`), 128 KiB SLM per Xe-core (`references/ceilings.md` existing silicon table), and 608 GB/s pin bandwidth. Use **525 GB/s** as the conservative sustained-copy roofline, while optimized `M=1` decode streams in xe-serve report **560–574 GB/s** (`docs/BENCHMARKS.md`; `docs/optimization_playbook.md`).
-- **GRF occupancy arithmetic:** 256-GRF mode doubles per-thread registers but halves hardware threads per Xe-core (`64 -> 32`); decode/verify kernels are therefore built in separate 128-GRF zebins and large prefill tiles in 256-GRF zebins (`docs/optimization_playbook.md`; `kernels/build_all.sh`).
-- **Current prefill frontier:** Qwen4 TP=2 full-layer BCS/CCS overlap reaches **`13,109.5 tok/s`** on an `8,820`-token prompt, **`14,744.7 tok/s`** pure `8K` full-chunk prefill, and **`13,242.0 tok/s`** with non-P2P Host-USM staging (`docs/AGENT-UPGRADE-v0.11.0.md`). Qwen3.8-27B TP=2 reaches **`3,196.8 tok/s`** (`+18.4%`) with BCS AG+RS overlap (`CHANGELOG.md`).
-- **Current decode/verify frontier:** single-pass `M=9..16` verify reaches **`535.3 tok/s` `C=1`** on a code-refactor workload, **`3.35x`** its `159.31 tok/s` serial control, with a peak 16-token step rate of about **`973 tok/s`** (`CHANGELOG.md`; `docs/AGENT-UPGRADE-v0.11.0.md`).
-- **KV compression frontier:** packed INT4 QSA KV gives about **`3.4x`** KV VRAM reduction (`CHANGELOG.md`); ManifoldKV `manifold_2b..5b` spans **`3.12x–7.53x`** KV compression (`CHANGELOG.md`; `docs/AGENT-UPGRADE-v0.11.0.md`). Treat compression as a capacity/bandwidth lever only after its attention-quality lane is declared.
+- **Kernel-pack & load-time zero-spill gate (`v0.14.0`):** ships **26 required AOT modules / 78 files** (`bmg_g21` + `bmg_g31` + SPIR-V; `27` modules / `81` files with optional `qwen3_verify_shared_kv`) with **`0 B` register spills** (`SHA-256: 70b8eace24ac5dc30058c26e9760c2d133448f8d7e6e29aa62af1023575b313c`). Enforced at three layers: (1) `kernels/build_all.sh` `.ze_info` exact counts + `0 B` spill across both SKUs; (2) `tests/audit_static.py` `VER-019` `_decode128` spill-coverage gate and literal `get_kernel`/`try_get_kernel` existence gate; (3) runtime `zeKernelGetProperties().spillMemSize` fail-closed gate (`src/kernel_spill_gate.hpp`, failing required kernels at create and optional kernels before first dispatch).
+- **B70 physics used by the kernels:** 32 Xe2 cores, 24 MiB L2 (QSA row tiler keeps score tiles `<= 12 MiB`), 128 KiB SLM per Xe-core, and **608 GB/s** pin bandwidth (**456 GB/s** on B60/B580, **224 GB/s** on B50). Use **525 GB/s** as the conservative sustained-copy roofline on B70, while optimized `M=1` decode streams reach **560–574 GB/s**.
+- **GRF occupancy arithmetic:** 256-GRF mode doubles per-thread registers but halves hardware threads per Xe-core (`64 -> 32`). Keep latency-bound decode/verify kernels in 128-GRF twins (`*_decode128`, including `inkling2_ops_decode128` `+5.1%`) and large prefill or wide XMX attention kernels (e.g. `qwen4_ms_attn_gqa_xmx_d256_s1`, 0 B spill at 256-GRF vs `7,296 B` spill at 128-GRF) in 256-GRF modules.
+- **Single-card 1M context & asymmetric `k8v4` frontier (`v0.14.0`):** `--kv-quant k8v4` (K=INT8 + V=Manifold4b + 4 BF16 V sinks) fits `1,048,576` tokens on one 32 GB B70 (`30.30 GiB` VRAM) with native XMX prefill (`qwen4_qsa_xmx_prefill_v2_ki8_vmf4`, FWHT-256 unrotation fused in SLM epilogue) reaching **`10,260.7 tok/s`** (`8K`), **`9,916.7 tok/s`** (`32K`), and **`9,365.7 tok/s`** (`64K`) (`3.95x–4.11x` vs fallback, exact).
+- **Recurrent state & dense KV frontiers (`v0.14.0`):** `XE_GDN_SSTATE=bf16` halves GDN `S_state` (`60 -> 30 MiB/slot`, `-960 MiB` at `C=32`, `+5.1%` at `65K`, FP32 accumulators, 4/4 depths exact); dense Llama/Qwen `d128` gains zero-spill `--kv-quant int8` (`2.0x` KV VRAM savings).
+- **Verify scaling `V(M)/V(1)` & MoE locality ceiling (`v0.14.0`):**
+  - Sparse MoE (`Qwen4-35B-A3B`, 256E top-8): live B70 locality measures **`U(8) = 28–35`** unique experts/layer (`ρ ≈ 0.54` vs uniform-random `57.4`) and **`V(8)/V(1) ≈ 1.60x`** (`7.81 -> 12.52 ms`, `~0.575 ms/row` marginal).
+  - Dense 12B (`Gemma-4 12B`): current verify scales `2.22x` at `M=8` (`1.58x` at `M=5`), so `B=16` (`K=7..15`) only beats `B=8` once dense verify scales near-flat (`V(16)/V(8) < 1.2x`) AND a compact INT8 draft head replaces the `2.01 GB` full-vocab BF16 head.
+- **Multi-slot exact & TP=2 prefill frontiers (`v0.14.0`):** exact pointer-table XMX multi-slot decode reaches **`461.01` (`C=8`), `577.38` (`C=16`), and `593.37 tok/s` (`C=32`)** (`ndiff = 0` vs `C=1`); `C=16` DFlash-2 swarm reaches **`353–387 tok/s`** aggregate (`C=4 == C=16` exact); INT8 SP RS/AG TP=2 prefill collectives (`M > 32` only, `1.94x` wire reduction) lift 2× B70 prefill **`+9.36%`** P2P (`12,021 -> 13,145 tok/s` @ 11.1K) and **`+14.28%`** Host-USM (`11,433 -> 13,066 tok/s`).
+- **Prefill-stall latency frontier (`v0.14.0`):** `--prefill-layer-slice 2` drops concurrent decode `p99 TBT` **`9.25x`** (`118.5 -> 12.8 ms`, worst `280.5 -> 18.4 ms`) with exact output.
 - **Measurement arithmetic:** report `achieved_GB_s = bytes / median_us / 1e3`, `pct_of_peak = achieved_GB_s / 525 * 100`, and compare kernel medians only under controlled interleaving. Single-shot invocation order is not evidence (see `references/kernels-xe2.md` measurement protocol).

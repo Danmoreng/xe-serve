@@ -42,7 +42,7 @@ Use one metric everywhere:
 effective_bpw = 8 * decoder_weight_bytes / decoder_params
 ```
 
-`tools/xe_census.py` computes this for safetensors and GGUF, reports host/NVMe PLE engrams and MTP/shadow heads separately, and avoids counting output embeddings as input embeddings. Do not mix `bpw` with file size, VRAM, or allocated KV bytes.
+`tools/xe_census.py` computes this for safetensors and GGUF, reports host/NVMe PLE engrams and MTP/shadow heads separately, and avoids counting output embeddings as input embeddings. Do not mix `bpw` with file size, VRAM, or allocated KV bytes. In `v0.14.0`, `tools/xe_census.py` also honors declared `quantization_config.json` over `config.json`, validates Hadamard `sign_sha256_by_k` against tensor dimensions, drops the removed High tier label, and adds `--mxfp4-census` verifying the MXFP4-to-exact-INT8 exponent-span law (`tests/test_xe_census.py`, `tests/test_mxfp4_census.py`).
 
 ## W8A16 INT8 storage contract
 
@@ -69,7 +69,9 @@ XeBit names describe a compression recipe, not a permission to infer layout. Whe
 
 W3A8 means 3-bit weights with 8-bit activations. `src/qwen4_model.hpp` and `src/qwen4_model.cpp` owns packing/unpacking rules; `tests/test_w3a8_unpack_cpu.cpp` is the reference. Do not optimize unpacking by changing the bit order unless the converter, kernel, CPU test, and manifest all change together.
 
-`tools/quantize_gemma4_12b_xebit4.py` is the dense Gemma conversion path. Its validation requirements are intentionally strict; adding a model or variant requires declared tensor inventories rather than best-effort omission.
+`tools/quantize_gemma4_12b_xebit4.py` is the dense Gemma conversion path. Its validation requirements are intentionally strict; adding a model or variant requires declared tensor inventories rather than best-effort omission. In `v0.14.0`, `--gptq --calib-dir` adds Full-H GPTQ with a Cholesky damping ladder, masked Hessian calibration over post-template tokens, per-module `1.0001` RTN fallback, deterministic `recipe_id`, and `manifest_schema: 2`, validated fail-closed on load by `gemma4_validate_quant_manifest()` in `src/gemma4_config.hpp` (`tests/test_gemma4_gptq_cpu.py`, `tests/test_gemma4_dense_cpu.cpp`). This is a quantizer and manifest contract improvement, not a new measured quality tier claim.
+
+**Fast MoE decode/verify lookup invariant (`v0.14.0`):** `src/qwen4_model.cpp` previously had a `try_get_kernel` typo (`"qwen4_moe_x4_dn_bf16_xmx_grp_routed"` instead of `"qwen4_moe_x4_down_bf16_xmx_grp_routed"`) that silently disabled `moe_dec_fast_` and single-pass `M = 9..16` routed XMX MoE verification on INT8-shared tiers (`XeBit4.9`/`XeBit6.1`). Restoring the lookup improved `C=16` DFlash Swarm `+12.3%`, `C=2` DFlash-K7 `M=16` `+8.6%`, `DFlash-K7` `+2.9%`, and `XeBit4.9` serial `+1.8%` (`ndiff = 0`). Static gate 2 in `tests/audit_static.py` now permanently rejects any literal `get_kernel`/`try_get_kernel` name absent from `kernels/*.cl`.
 
 ## Adapters and re-quantization
 
@@ -120,6 +122,11 @@ CLI validation lives in `src/main.cpp`: Qwen4 global/rrip accepts 5..512 slots a
 - host-tier sizing checks `MemAvailable`, keeps 4 GiB headroom, accounts for the bounce ring, and fails closed if pinned memory cannot fit.
 
 `MoePreadPool` workers only pread and copy bounce memory; they never touch Level Zero. The caller must keep job arrays alive until `wait()` or drain. O_DIRECT can fall back to buffered reads for EOF/alignment/import failures, but correctness must never depend on page-cache residency.
+
+### Cold-expert execution paths on tight `10–12 GB` VRAM
+
+- **`L2 Design F` Direct Host-USM GPU reads — CLOSED dead end:** letting Xe2 GPU warps read uncached cold MoE experts directly over PCIe Host-USM regressed **`-31%`** vs BCS copy + VRAM because PCIe read latency stalls Xe2 warps. Do not re-attempt direct PCIe expert reads on Battlemage.
+- **`L1 / L1-v2` Hybrid CPU-GPU cold MoE (`XE_MOE_CPU_COLD`, opt-in approximate research arm, not shipped in `v0.14.0` serving):** evaluates uncached cold experts on write-back pinned host RAM via AVX2/VNNI K-split instead of evicting warm VRAM experts. Cuts PCIe H2D traffic `46–57%` and wins `-4%` to `-10%` true `ms/step` under tight `10–12 GB` VRAM (`B570`/`B580`) + MTP (`>= 15–20` misses/step), while staying explicitly approximate (outside `ndiff = 0`) and irrelevant on VRAM-resident `24–32 GB` cards.
 
 ## LM4 / n-gram PLE
 

@@ -9,9 +9,10 @@ This map reflects the real `src/`, `kernels/`, and `docs/` tree. Treat it as a r
 
 ## Runtime shell
 
-- `src/l0_runtime.*` owns Level-Zero device/context/queues, immediate and recorded command lists, copy-engine (BCS) overlap, module loading, timestamp profiling, device/host allocations, and the hardware-MMU virtual-memory pool. The central performance reason for the runtime is to keep GPU work queue-ordered while the host submits as little as possible.
+- `src/l0_runtime.*` owns Level-Zero device/context/queues, immediate and recorded command lists, copy-engine (BCS) overlap, module loading, load-time `zeKernelGetProperties().spillMemSize` fail-closed gating (`src/kernel_spill_gate.hpp`), timestamp profiling, device/host allocations, and the hardware-MMU virtual-memory pool. The central performance reason for the runtime is to keep GPU work queue-ordered while the host submits as little as possible.
+- `src/xe_core/` holds the five engine-agnostic `xe-core v2` foundation headers (`command_pipeline.hpp`, `draft_pipeline.hpp`, `manifest_v2.hpp`, `step_graph_cache.hpp`, `vmem_pool.hpp`): zero vtables outside `IDraftPipeline`, no `*_model.hpp` includes or engine identifiers, and no heavy standard headers in hot headers.
 - `src/main.cpp` wires CLI flags, model-family dispatch, decoding loops, acceptance/rejection logic, server mode, and speculative orchestration.
-- `src/http_server.*`, the API-protocol adapter headers, and `proto_common.hpp` implement the serving protocols without a Python runtime.
+- `src/http_server.*`, the API-protocol adapter headers, and `proto_common.hpp` implement the frozen HTTP API v1 serving surface (`/v1/capabilities` schema `v1`, `X-Xe-Exact` / `X-Xe-Exact-Reason`, reserved `501` `/v1/sessions/{id}/branches`) without a Python runtime.
 - `src/safetensors.*` parses checkpoint metadata and tensors directly. Loaders validate declared formats and geometry rather than guessing from filenames or shapes.
 
 ## Engine families
@@ -32,8 +33,9 @@ The families are separate because their persistent state, attention cadence, qua
 
 - **Hyper-Connections:** four parallel hidden streams (`hc_count=4`) are mixed by low-rank projections. They exist in the model architecture, so every attention/MLP boundary must preserve stream order, scaling, and reduction order. TP collectives are fused around these streams where profitable.
 - **Layer cadence:** the checkpoint's `layer_types` declare linear vs full attention. For Qwen4-35B-A3B the schedule is 30 GDN layers and 10 QSA full/sparse-attention layers in an every-fourth-layer cadence; the engine reads the declaration and then fail-closes on kernel-specialized geometry.
-- **GDN:** linear recurrence state and convolution rings persist per slot. Chunked prefill uses 64-row WY blocks; uncommitted speculative passes must leave state untouched until accepted tokens are committed.
+- **GDN:** linear recurrence state (`60 MiB/slot` FP32 default, or opt-in `30 MiB/slot` via `XE_GDN_SSTATE=bf16` in `src/qwen4_gdn_state.hpp` keeping FP32 recurrence accumulators and tagging snapshots/live state/graph keys by dtype) and convolution rings persist per slot. Chunked prefill uses 64-row WY blocks; uncommitted speculative passes must leave state untouched until accepted tokens are committed.
 - **QSA:** full attention uses an indexer with a 2,048-token budget compressed by 4. Positions below `2051` take the dense path; positions at or above `2051` use sparse QSA, with chunks straddling the boundary split into dense-leading and sparse rows (`src/qwen4_step_graph.hpp`). The depth buckets in `Qwen4Engine::depth_bucket` distinguish `<128`, `<2051`, `<8K`, `<32K`, `<64K`, and deeper shapes for recorded graphs and split-KV geometry.
+- **Layer-Sliced Prefill (`v0.14.0`):** `--prefill-layer-slice N` (`src/qwen4_layer_slice.hpp`, single-GPU Qwen4 only, incompatible with `--pp`/`--loop`) yields prefill chunks at N-layer boundaries using a lazily allocated inter-slice device stash so active decode slots interleave without stalling (`9.0x–9.25x` lower `p99 TBT`, `exact = True`). `src/qwen4_pd_protocol.hpp` defines the `P4DX v1` disaggregated prefill/decode binary wire contract (contract only; production disaggregated deployment is not yet claimed).
 - **PLE:** the large n-gram embedding table is host/NVMe-resident because putting it in VRAM would displace weights and KV. `src/qwen4_ngram.hpp` supports BF16, INT8-row128, and LM4 layouts with explicit binary headers.
 
 ## Memory, KV, and prefix reuse
@@ -42,21 +44,23 @@ The families are separate because their persistent state, attention cadence, qua
 
 `L0Runtime::VmemRange` reserves fixed virtual addresses while physical 2 MiB pages are mapped and unmapped dynamically (`zeVirtualMemReserve`, `zePhysicalMemCreate`, `zeVirtualMemMap`). This exists so recorded replay graphs can keep fixed kernel pointers while concurrent serving slots share one physical KV pool. `Qwen4Engine` uses it for the unified pool (`--kv-unified`, `--kv-pool-mb`); exhaustion fails the requesting slot rather than corrupting or stopping unrelated slots.
 
-### Tier-2 prefix cache
+### Tier-2 and Tier-3 prefix caches
 
-`src/qwen4_prefix_cache.hpp` snapshots every mutable structure needed to resume a prefix: PLE convolution ring, GDN recurrent state and convolution rings, QSA K/V/indexer state, optional MTP state, and optional DFlash rings. It is not a text cache; it is a bit-exact hybrid-state checkpoint system.
-
-- QSA KV and indexer blocks use copy-on-write `Q4CowBuf` chunks of 1,024 tokens so identical prefixes share immutable host blocks (`#50`).
-- Restore compatibility is constrained by GDN 64-row block alignment, system-prefix splits, image boundaries, and MTP ingestion. Those constraints are correctness requirements, not cache policy accidents.
-- The cache is bounded and LRU-evicted; capture can be refused when a snapshot cannot fit.
+- **Qwen4 Tier-2 (`src/qwen4_prefix_cache.hpp`):** snapshots every mutable structure needed to resume a prefix: PLE convolution ring, GDN recurrent state (tagged by `gdn_state_dtype`) and convolution rings, QSA K/V/indexer state, optional MTP state, and optional DFlash rings. It is a bit-exact hybrid-state checkpoint system, not a text cache. QSA KV and indexer blocks use copy-on-write `Q4CowBuf` chunks of 1,024 tokens (`#50`). Restore compatibility is constrained by GDN 64-row block alignment, system-prefix splits, image boundaries, and MTP ingestion.
+- **Qwen4 Tier-3 NVMe (`src/qwen4_nvme_prefix_cache.hpp`, `v0.14.0`):** opt-in spillover (`--prefix-cache-nvme-dir <dir> [--prefix-cache-nvme-gb N]`, default OFF with zero disk I/O or writer threads) persisting cold snapshots evicted from Tier-2 RAM in 4096-aligned `XEP3 v1` files using `O_DIRECT` (buffered + `POSIX_FADV_DONTNEED` fallback on `tmpfs`), atomic temp+rename, dual CRC32C checksums, and fail-closed `kv_layout`/`gdn_state_dtype`/`model_identity_hash` validation (`3.11x` faster `61K` return E2E).
+- **Gemma-4 Tier-2 COW (`src/gemma4_prefix_cache.hpp`, `gemma4_t2_v1`, `v0.14.0`):** default ON for dense Gemma-4 without a drafter (`XE_GEMMA4_PREFIX_CACHE=0` / `--no-prefix-cache` to disable; explicit `=1` with a drafter fails closed). Shares immutable 1,024-position blocks across sliding-window rings, shared-KV owners, and `BF16` / `BF16_SHARED` / `INT8_SHARED` layouts (`4.96x` restore at `4.8K`).
 
 ### KV compression
 
-`Q4KvQuant` supports BF16, per-row INT8, packed INT4, and ManifoldKV 2–5 bit formats. Row byte layouts are explicit in `q4_kv_row`. Compression exists to buy context capacity, but each format has separate storage, scale, sink, kernel, snapshot, and parity contracts; it is never just a smaller type cast.
+`Q4KvQuant` and per-side `Q4KvLayout` (`src/qwen4_kv_layout.hpp`) support symmetric BF16, per-row INT8, packed INT4, ManifoldKV 2–5 bit, and `v0.14.0` asymmetric **`k8v4`** (`--kv-quant k8v4` / `asym`: INT8 keys + Manifold4b values + 4 BF16 V sinks). Native XMX prefill (`qwen4_qsa_xmx_prefill_v2_ki8_vmf4` in `kernels/qwen4_kv_manifold.cl`) fits the full `1,048,576`-token context on one 32 GB Arc Pro B70 at `10.3K` (`8K`) / `9.4K tok/s` (`64K`) prefill (strictly scoped to single-GPU, `--max-concurrent 1`, `--no-vision` Qwen4 MoE). Dense Llama/Qwen models gain zero-spill `d128` `--kv-quant int8` (`2.0x` KV VRAM reduction). Compression is never a smaller type cast; each format owns explicit storage, scale, sink, kernel, snapshot, and parity contracts.
 
 ## MoE residency
 
 `src/qwen4_moe_tiers.hpp` implements the three-tier routed-expert path: VRAM slots, pinned host slots, then checkpoint files (with aligned direct-I/O where possible). The design exists because Qwen4's routed experts are too large for small cards, while a decode step touches only `top_k` of 256 experts per layer. Correct pinning and copy-engine upload matter as much as hit rate: a queued copy must never lose its source page.
+
+Two cold-expert hardware arms were evaluated for tight `10–12 GB` cards:
+- **`L2 Design F` (Direct Host-USM GPU reads — CLOSED dead end):** letting Xe2 warps read cold experts directly over PCIe Host-USM regressed `-31%` vs BCS copy + VRAM because PCIe round-trip latency stalls Xe2 warps.
+- **`L1` Hybrid CPU-GPU cold MoE (`XE_MOE_CPU_COLD`, opt-in approximate research arm, not shipped in `v0.14.0` serving):** evaluates uncached cold experts on write-back pinned host RAM via AVX2/VNNI K-split instead of evicting warm VRAM experts, cutting PCIe H2D `46–57%` and winning `-4%` to `-10%` `ms/step` under tight VRAM + MTP (`>= 15–20` misses/step).
 
 ## Speculative decoding
 
@@ -99,6 +103,9 @@ These are documented in `docs/optimization_playbook.md` and source comments so c
 - Adaptive-K must learn verify cost online. A stale cost table once overcharged a verify row and cut the selected draft depth from 7 to 3.
 - Tensor parallelism must work without peer-to-peer. Host-USM relay is a supported path, not a debug hack.
 - `O_DIRECT` expert offload currently depends on aligned expert sizing; otherwise tier 3 falls back to buffered reads.
+- Direct Host-USM PCIe GPU reads for cold MoE experts (`L2 Design F`) regress `-31%` vs BCS copy + VRAM because PCIe read latency stalls Xe2 warps; do not revisit without a different interconnect.
+- Coupling drafter graph replay to target `use_graph_replay_` needlessly kills drafter replay on every MoE-cache card, `--pp`, and `XE_ADAPTIVE_K_U=1`; keep `Qwen4DFlash2::use_graph_` independent.
+- See `docs/DRAFTING-ARCHITECTURE.md` for the full `v0.14.0` Xe2 drafting playbook and Day-0 model bring-up checklist.
 
 ## Focused deep dives
 

@@ -16,8 +16,13 @@
 - IF TP=2 or offload serializes copies with compute -> overlap CCS compute with BCS copy engine (2-microbatch TP prefill overlap; copy-engine routing/H2D events).
 - IF steady decode shows `record > 0` or first-step stall -> pre-warm recorded lists and lazy quantized heads at startup; gate adaptive-K recording past startup buckets.
 - IF tiny RAM host gathers (2-8 rows) wake a thread pool -> run on calling thread.
+- IF tight `10-12 GB` VRAM MoE + MTP hits `>= 15-20` cold expert misses/step -> evaluate cold experts on CPU AVX2/VNNI over write-back pinned RAM (`L1`, opt-in approximate) rather than direct Host-USM GPU reads (`L2 Design F`, `-31%` PCIe stall).
+- IF long prefill stalls concurrent streaming decode -> slice prefill at layer boundaries (`--prefill-layer-slice 2`: `9.25x` lower `p99 TBT`, `118.5 -> 12.8 ms`, exact).
+- IF multi-session long prefixes overflow Tier-2 host RAM -> spill cold snapshots to 4096-aligned `O_DIRECT` + dual-CRC32C NVMe files (`XEP3 v1`, `3.11x` faster `61K` return E2E, exact).
+- IF target disables graph replay (MoE cache, `--pp`, router readback) -> keep drafter command-list replay independent (`~83` eager launches = `0.3-0.5 ms/propose` saved).
 
 **Do not:**
+- Do not read cold MoE experts directly from Host-USM inside Xe2 GPU warps (`L2 Design F`: `-31%` vs BCS copy + VRAM due to PCIe latency stalling warps).
 - Do not build a custom file container (`.xec`) before profiling `/proc/self/io` (`DEC-002`: `.xec` + `zeMemAllocHost` slowed 20.33 -> 24.91 ms). Revisit only if syscall rate saturates Gen5 NVMe (`io_uring` over imported pages).
 - Do not add user-space spin-polling on L0 waits (`XE_L0_SPIN_SYNC=1`: compute-runtime already polls).
 - Do not free a host vector after `h2d()` before `sync()` (DMA UAF).

@@ -11,16 +11,17 @@ All protocols converge into one validated OpenAI-shaped generation pipeline. `sr
 
 | Surface | Main files | Notes |
 |---|---|---|
-| HTTP server / OpenAI endpoints | `src/http_server.cpp`, `src/http_server.hpp` | `/v1/chat/completions`, `/v1/completions`, `/tokenize`, `/detokenize`, `/v1/models`, `/v1/capabilities`, `/health`, `/metrics` |
+| HTTP server / OpenAI endpoints | `src/http_server.cpp`, `src/http_server.hpp` | `/v1/chat/completions`, `/v1/completions`, `/tokenize`, `/detokenize`, `/v1/models`, `/v1/capabilities` (schema `v1`), reserved `501` `POST /v1/sessions/{id}/branches`, `/health`, `/metrics` |
 | Anthropic Messages | `src/anthropic_api.hpp` | `/v1/messages`, `/v1/messages/count_tokens`; adapted into the OpenAI-shaped request |
 | Responses API | `src/responses_api.hpp` | socket-free adapter for `/v1/responses`; stateful responses are refused |
 | Tool schema / streaming parser | `src/proto_common.hpp`, `src/gemma_tool_format.hpp`, model-family logic in `src/tokenizer.cpp` | server-side validation and incremental tool-call parsing |
 | Reasoning split | `src/tokenizer.hpp`, `src/tokenizer.cpp` | `Tokenizer::ReasoningSplitter`, family-specific structural tags |
 | Thinking budget | `src/thinking_budget.hpp` | `--thinking-token-budget` and request aliases |
-| Structured output | `src/structured_output.hpp`, `src/structured_speculative.hpp` | grammar masks, checkpoints, completion detection, speculative interaction |
-| Metrics / observability | `src/http_metrics.hpp`, `src/http_observability.hpp` | Prometheus text and cache-miss inspector data |
+| Structured output & Agentic Turbo | `src/structured_output.hpp`, `src/structured_speculative.hpp`, `tools/g1_grammar_census` | grammar masks, checkpoints, completion detection, opt-in `XE_STRUCTURED_SPEC=1` exact forced-run jump-forward |
+| Layer-sliced prefill | `src/qwen4_layer_slice.hpp`, `src/qwen4_interleave_policy.hpp` | `--prefill-layer-slice N` (`1..40`), yields single-GPU Qwen4 prefill between layers to cut decode `p99 TBT` `9.0x–9.25x` |
+| Metrics / observability / bench | `src/http_metrics.hpp`, `src/http_observability.hpp`, `tools/xe_release_bench.py` | Prometheus text, cache-miss inspector, exactness headers, cross-release real-sampling benchmark |
 
-`src/http_server.cpp` advertises the endpoint list in both startup output and `/v1/capabilities`. Keep those in sync when adding a route.
+`src/http_server.cpp` advertises the endpoint list in both startup output and `/v1/capabilities` (schema `v1` in `v0.14.0`, carrying additive `schema_version`, `api_version`, `responses_stability`, `exact`, `sessions`, `kernel_pack`, and `build` fields, aligned with extended `--version` output). Keep startup output and `/v1/capabilities` in sync when adding a route, and keep `POST /v1/sessions/{id}/branches` returning `501` until session branching ships.
 
 ## Shared request pipeline
 
@@ -122,20 +123,28 @@ The adapter owns API translation only. Generation, sampling, tool parsing, and s
 - completion detection;
 - `sample_structured_target` for masked target sampling.
 
-The server builds `StructuredVocabulary` once per process/cache and rejects invalid schemas before generation. `XE_STRUCTURED_SPEC=1` opts into speculative structured decoding; `XE_NO_STRUCTURED_SPEC=1` forces serial. Logprobs also force the serial structured path. Do not mix draft tokens with grammar states from a different position.
+The server builds `StructuredVocabulary` once per process/cache and rejects invalid schemas before generation. `XE_STRUCTURED_SPEC=1` opts into speculative structured decoding and **Agentic Turbo** (`step_forced_run` in `src/structured_speculative.hpp`): exact jump-forward over grammar-forced token runs (`|A| == 1`, non-EOS, outside reasoning, no logprobs) in `M <= 8` batches with exact RNG advancement (`Sampler::advance_forced_draws`, `1.013x` on a 320-token JSON-schema generation, `exact = True`). `XE_NO_STRUCTURED_SPEC=1` forces serial. Logprobs also force the serial structured path. Do not mix draft tokens with grammar states from a different position.
 
-## Cache telemetry and observability
+## Zero-stall serving (`--prefill-layer-slice N`)
 
-`src/http_server.cpp` emits prefix-cache response headers:
+`--prefill-layer-slice N` (`1..40`, env alias `XE_PREFILL_LAYER_SLICE=N`, `src/qwen4_layer_slice.hpp`) lets single-GPU Qwen4 prefill chunks yield at N-layer boundaries using a lazy inter-slice device stash so active decode slots interleave between slices (single-GPU Qwen4 only; incompatible with `--pp` and `--loop`). Measured with concurrent prefill + decode: slice `2` drops `p99 TBT` by **`9.25x`** (`118.5 -> 12.8 ms`, worst `280.5 -> 18.4 ms`) on 8K release-bench prefill and **`9.0x`** (`136.2 -> 15.2 ms`) on 10K prefill (`exact = True`).
+
+## Cache telemetry, exactness headers, and observability
+
+`src/http_server.cpp` emits prefix-cache and exactness response headers:
 
 - `X-Xe-Cache-Status`
 - `X-Xe-Cache-Matched`
 - `X-Xe-Cache-Miss-Pos`
 - `X-Xe-Cache-Miss-Reason`
+- `X-Xe-Exact` — whether the request ran on an exact greedy/speculative path (`v0.14.0`; do not treat as proof outside the exact greedy contract)
+- `X-Xe-Exact-Reason` — machine-readable reason when exactness does not apply (`v0.14.0`)
 
 `miss_reason` distinguishes causes such as `disabled`, `budget_zero`, `empty`, `token_mismatch`, `mode_mismatch_mtp`, `mode_mismatch_dflash`, `split_mismatch`, `image_mismatch`, `prompt_shorter_than_cached`, `evicted_by_budget` and `capture_refused` (this prompt's own snapshot was evicted or declined; `miss_pos` is its length). Do not collapse distinct causes; cache-miss triage depends on them.
 
 `/metrics` is Prometheus-style text from `src/http_metrics.hpp`. `src/http_observability.hpp` adds cache-miss inspector state. Metrics must be bounded and allocation-conscious; no unbounded per-user label cardinality. Authentication applies to routes except health as implemented by the server configuration.
+
+For cross-release serving and latency verification, run `tools/xe_release_bench.py` (`run --profile standard --out before.json` / `after.json` + `compare`), which exercises real model-card sampling (`temp=1.0, top_p=0.95, top_k=20, seed=42`), concurrent HTTP serving, 8K prefill `p99 TBT` stall, prefix-cache return TTFT, and VRAM/context capacity (`tests/test_xe_release_bench.py`).
 
 ## Tests and verification
 
@@ -147,9 +156,11 @@ Narrow tests first:
 - `tests/test_thinking_budget_cpu.cpp` — budget parsing and forced-close behavior;
 - `tests/test_tool_calling.py` — protocol-level tool calling;
 - `tests/test_protocols_and_agent.cpp` — GPU-free Anthropic Messages and OpenAI Responses adapter translation/SSE tests;
-- `tests/test_structured_output.cpp` — structured output stack;
-- `tests/test_http_pool.cpp` — HTTP worker/SSE lifecycle and structured-output interaction coverage.
-- `tests/test_http_boundary_cpu.cpp` — GPU-free request validation, JSON strictness, auth-before-body, backend-failure reporting; runs the real server against a stub backend (client in `tests/http_test_client.hpp`), and is in CI. It also covers sampling ranges, pool-fit refusal, pre-header validation on streams, the CORS preflight and idle-socket timeouts; add a section there for every new boundary rule.
+- `tests/test_structured_output.cpp`, `tests/test_agentic_turbo_cpu.cpp`, `tests/test_agentic_turbo_loop_cpu.cpp` — structured output & Agentic Turbo forced-run jump-forward;
+- `tests/test_qwen4_layer_slice_cpu.cpp` & `tests/test_interleave_policy_cpu.cpp` — layer-sliced prefill yield & decode interleaving;
+- `tests/test_xe_release_bench.py` — cross-release benchmark CLI & report comparison;
+- `tests/test_http_pool.cpp` — HTTP worker/SSE lifecycle and structured-output interaction coverage;
+- `tests/test_http_boundary_cpu.cpp` — GPU-free request validation, JSON strictness, auth-before-body, backend-failure reporting, `/v1/capabilities` v1 schema, exactness headers, reserved `501` branches route; runs the real server against a stub backend (client in `tests/http_test_client.hpp`), and is in CI. It also covers sampling ranges, pool-fit refusal, pre-header validation on streams, the CORS preflight and idle-socket timeouts; add a section there for every new boundary rule.
 
 Then run:
 

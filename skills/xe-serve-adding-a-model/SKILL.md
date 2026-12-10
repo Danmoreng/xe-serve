@@ -21,6 +21,22 @@ Decide which of these you are adding:
 
 Do not blur these categories. A quantization variant normally belongs in the loader/quant path; a new recurrence or attention shape belongs in an engine; a chat-format-only difference may not need a new engine at all.
 
+### Day-0 Xe2 Bring-Up Checklist: Dense vs Sparse MoE / Hybrid (`v0.14.0`, `docs/DRAFTING-ARCHITECTURE.md`)
+
+Apply these silicon-proven priorities on Day 0 instead of rediscovering them:
+
+- **Measure `V(M)` and `U(M)` first:** before choosing `K`, drafter depth, or block size, measure verify scaling `V(M)/V(1)` at `M = 1, 4, 8, 16` — and for MoE run `XE_LOG_UNIQUE_EXPERTS=1` to measure real expert union `U(M)` (e.g. Qwen4 live B70 `U(8) = 28–35`, `ρ ≈ 0.54`, `V(8)/V(1) ≈ 1.60x`).
+- **New Dense model (e.g. `Qwen4-27B Dense`, `Gemma-4`, `Llama`):**
+  1. Quantize with `XeBit4` / `XeBit4.9` (`tools/xe_census.py` + `tools/quantize_*`), and verify exact 64-bit `long acc64` digit recombination (`((long)c_hi << 8) + (long)c_lo`) whenever `K > 1024`.
+  2. Ship a `decode128` twin + XMX BF16 decode attention (default ON), passing both build-time `0 B` spill (`bmg_g21` + `bmg_g31`), `VER-019` `_decode128` coverage, and the load-time `zeKernelGetProperties().spillMemSize` gate.
+  3. Wire the KV ladder: `bf16` -> `int8` (`2x` capacity, as in Llama `d128`) -> asymmetric `k8v4` (`2.6x` capacity + native XMX prefill if `head_dim = 256` and `1M` single-card target).
+  4. **Priority #1 accelerator:** ensure dense verify scales flat (`V(16)/V(1) ~ 1.1x`), then pair with a `DSpine B=16` / `XeDraft 5L` INT8 block drafter (`K = 7..15`) using a **compact 32K INT8 head** (or 16-row block-aligned in-place head with `<= 1.25x` read amplification) — **never** a `2 GB` full-vocab BF16 draft head.
+  5. Wire Tier-2 COW prefix cache (default ON), `--prefill-layer-slice N` for zero-stall serving, and INT8 TP=2 prefill collectives (`M > 32`) for `2×` setups.
+- **New Sparse MoE or Hybrid GDN/Mamba model (e.g. `Qwen4-Next`, `Qwen3.8`, `Nemotron-H`):**
+  1. Wire unified 2 MiB paged KV + `k8v4` (if full-attn `D=256`) + **`BF16` recurrent state** (`XE_GDN_SSTATE=bf16` pattern: `2x` less state VRAM with FP32 accumulators and dtype-tagged snapshots/graph keys) + 3-tier MoE cache (`VRAM -> pinned RAM -> O_DIRECT NVMe`) for `10–16 GB` cards.
+  2. Tier drafting by card VRAM: **MTP (`K=2..3`) + Suffix** on `10–16 GB` cards (zero extra drafter VRAM, maximizing MoE cache slots); **DFlash-2 / XeDraft (`5L` W8A16, independent drafter graph replay, engine-as-teacher)** + `C=16` Swarm on `24–32 GB` & `2× TP=2`. Skip GDN tree drafting (adaptive chains beat 16-row GDN trees by `12–37%`).
+  3. Qualify with `--eval-prefill-logits` full-vocab KL + `--nc2-known-bad` (`tests/quality_gate_suite.py`) and cross-release real-sampling benchmarks (`tools/xe_release_bench.py`).
+
 ## 1. Fail-closed `config.json` / `model_type` detection
 
 `src/main.cpp` owns CLI model detection. Current behavior:

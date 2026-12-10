@@ -7,9 +7,10 @@ description: >
   tok/s, cold prefill tok/s and TTFT, speculative decoding (DFlash2, DSpark, MTP),
   KV cache and SWA max-context tuning, 16-byte aligned packs, peer-store TP2, AOT
   CUTLASS Xe2 kernels, and energy (J/token) under live VRAM, thermal, and 3-class
-  correctness gates. Computes Intel Xe2 silicon rooflines first, uses the xe-serve v0.11.0
-  25-module/75-file dual-target zero-spill kernel floor as current primitives, checks closed arms
-  (DNR-001..DNR-057), runs noise-controlled AB/BA experiments with canary drift rejection,
+  correctness gates. Computes Intel Xe2 silicon rooflines first, uses the xe-serve v0.14.0
+  26-module/78-file dual-target zero-spill kernel floor (plus load-time spillMemSize and VER-019
+  decode128 gates) as current primitives, checks closed arms
+  (DNR-001..DNR-057 plus v0.14.0 dead ends), runs noise-controlled AB/BA experiments with canary drift rejection,
   and qualifies every winner with bit-exactness, realistic model-card sampling, and exact
   retrieval before publishing.
 ---
@@ -68,8 +69,8 @@ Read only the reference file needed for the current step:
 
 Run `scripts/b70_ceiling.py` before writing code or launching long sweeps (`references/ceilings.md`):
 
-- **Use measured sustained B70 constants, not marketing sheets:**
-  - Sustained GDDR6 bandwidth: **~521–528 GB/s** (not 608 GB/s peak).
+- **Use measured sustained Battlemage constants, not marketing sheets:**
+  - Peak GDDR6 bandwidth across Battlemage SKUs: **B70 `608 GB/s`** (**~521–528 GB/s** sustained copy), **B60 / B580 `456 GB/s`**, **B570 `380 GB/s`**, **B50 `224 GB/s`**.
   - Practical BF16 XMX compute: **~50% of ~157 TFLOPS** (~75–85 TFLOPS effective) on large GEMMs.
   - **No native FP4 or FP8 DPAS on Xe2 Battlemage:** NVFP4 / MXFP8 / INT4 / EXL3 weights save memory bandwidth and unpack to BF16/FP16 in registers (`W4A16`/`W8A16`).
 - **Decode ceiling (memory-bound):** `active_bytes_per_token / sustained_BW`. Include dense weights, routed experts (`top_k / n_experts`), loop passes (e.g. Inkling runs 24 stored layers across 48 visits), `lm_head`, and KV bytes at target depth.
