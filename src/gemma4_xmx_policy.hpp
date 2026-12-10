@@ -27,6 +27,24 @@ inline bool gemma4_is_e4b(const Gemma4Config& cfg) {
     return cfg.per_layer_input > 0;
 }
 
+inline bool gemma4_is_dense(const Gemma4Config& cfg) {
+    return !cfg.enable_moe;
+}
+
+// Default W4A16 16-bit digit-split XMX DPAS decode/verify path: enabled by default on dense non-E4B
+// Gemma-4 (e.g. 12B Dense) so M = 1 serial decode and M = 2..8 speculative verify run the exact same
+// integer-accumulated XMX DPAS path (bit-identical ndiff = 0, flat V(8)/V(1) scaling). E4B keeps its
+// existing MTP-activated path unless XE_G4_DEC_W4A8=1 is set; MoE keeps SIMT decode.
+inline bool gemma4_default_decode_w4a16_dpas(const Gemma4Config& cfg, bool decode_xmx) {
+    return decode_xmx && gemma4_is_dense(cfg) && !gemma4_is_e4b(cfg);
+}
+
+// Narrow-N / tall-K split-K=8 WG_N=1 DPAS schedule (bit-identical to sk4 under exact int32 accumulation):
+// doubles workgroup count and K-parallelism for N <= 6144 when K has at least 8 64-element blocks (K >= 512).
+inline bool gemma4_use_sk8_wgn1(int N, int K) {
+    return N > 0 && N <= 6144 && (K >> 6) >= 8;
+}
+
 inline int gemma4_prefill_max_batch(const Gemma4Config& cfg, int requested, int base_max_batch = 128) {
     if (gemma4_is_e4b(cfg)) {
         constexpr int kDefaultChunk = 1024;
@@ -62,7 +80,7 @@ inline bool gemma4_use_xmx_decode_full(const Gemma4Config& cfg, bool enabled, in
 }
 
 inline bool gemma4_use_xmx_lm_head(const Gemma4Config& cfg, bool decode_xmx, bool default_logits) {
-    return decode_xmx && gemma4_is_e4b(cfg) && default_logits;
+    return decode_xmx && gemma4_is_dense(cfg) && default_logits;
 }
 
 inline bool gemma4_use_xmx_ple(const Gemma4Config& cfg, bool prefill_xmx, bool decode_xmx,
@@ -73,8 +91,8 @@ inline bool gemma4_use_xmx_ple(const Gemma4Config& cfg, bool prefill_xmx, bool d
 
 inline bool gemma4_use_decode_fusions(const Gemma4Config& cfg, bool dec_fuse, bool dec_w4a8,
                                       int M, int max_decode_batch, bool force_w4a8) {
-    return gemma4_is_e4b(cfg) && dec_fuse && dec_w4a8 && M <= max_decode_batch && !force_w4a8 &&
-           !cfg.enable_moe && cfg.hidden_size <= 4096 && cfg.intermediate_size <= 10240;
+    return gemma4_is_dense(cfg) && dec_fuse && dec_w4a8 && M <= max_decode_batch && !force_w4a8 &&
+           cfg.hidden_size <= 4096 && (cfg.hidden_size % 128) == 0;
 }
 
 inline bool gemma4_prune_shared_prefill(const Gemma4Config& cfg, bool prefill_xmx, int M, int max_decode_batch,
@@ -84,7 +102,7 @@ inline bool gemma4_prune_shared_prefill(const Gemma4Config& cfg, bool prefill_xm
 }
 
 inline bool gemma4_use_e4b_stage2(const Gemma4Config& cfg, bool decode_xmx) {
-    return gemma4_is_e4b(cfg) && decode_xmx;
+    return gemma4_is_dense(cfg) && decode_xmx;
 }
 
 } // namespace xe2

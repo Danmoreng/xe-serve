@@ -6,6 +6,8 @@
 // projection and which inputs of an output projection it loads, how a verify batch is dispatched, the KV cache size, how
 // many activation bytes one prefill token costs, and the prefill chunk that fits in VRAM. Tested by
 // tests/test_qwen3_hybrid_layout_cpu.cpp and tests/test_qwen3_verify_cpu.cpp.
+#include "json_mini.hpp"
+
 #include <algorithm>
 #include <climits>
 #include <cstddef>
@@ -164,6 +166,99 @@ inline Q3LinearPlan q3_plan_linear(int M, int bits, int K, int decode_batch, boo
     int tile = 8;
     while (tile < rows && tile < 128) tile *= 2;
     return {a16 ? Q3Gemm::DpasA16 : Q3Gemm::DpasA8, tile, rows};
+}
+
+// Narrow-N / tall-K split-K=8 WG_N=1 DPAS schedule for decode/verify tiles (m8/m16/m32):
+// bit-identical to sk4 (exact integer DPAS accumulation), doubling WG count and K-parallelism for N <= 6144.
+// XeBit4 loops over 64-K blocks (K >> 6 >= 8 => K >= 512); XeBit3 loops over 128-K blocks (K >> 7 >= 8 => K >= 1024).
+inline bool q3_use_sk8_wgn1(int N, int K, int bits) {
+    if (N <= 0 || N > 6144) return false;
+    return (bits == 3) ? ((K >> 7) >= 8) : ((K >> 6) >= 8);
+}
+
+struct Q3QuantHeader {
+    std::string quant_method;
+    std::string layout;
+    std::string format_version;
+    std::string xebit_tier;
+    int default_bits = 4;
+    int default_had_block = 128;
+    uint64_t had_seed = 101;
+    bool require_sign_sha = false;
+};
+
+// Fail-closed validation of Qwen3Hybrid config.json quantization_config with clear actionable diagnostics
+// (never leaks raw "JSON missing key: layout" on upstream FP8 / AWQ / GPTQ / BF16 checkpoints).
+inline Q3QuantHeader q3_validate_quant_config(const JsonVal& root) {
+    if (!root.has("quantization_config") || root.at("quantization_config").type != JsonVal::Object) {
+        throw std::runtime_error(
+            "Missing quantization_config in config.json (fail-closed). "
+            "xe-serve Qwen3Hybrid runs XeBit4 / XeBit3.6m / XeBit3 checkpoints; "
+            "for raw BF16 or GGUF checkpoints, quantize to XeBit first or use vLLM / llama.cpp.");
+    }
+    const auto& qc = root.at("quantization_config");
+    if (!qc.has("quant_method") || qc.at("quant_method").type != JsonVal::String) {
+        throw std::runtime_error(
+            "Invalid quantization_config: missing string key 'quant_method' (fail-closed). "
+            "xe-serve Qwen3Hybrid requires an XeBit4 / XeBit3.6m / XeBit3 checkpoint.");
+    }
+    const std::string qm = qc.at("quant_method").as_str();
+    if (!qc.has("layout") || qc.at("layout").type != JsonVal::String) {
+        throw std::runtime_error(
+            "Unsupported quantization_config (quant_method='" + qm +
+            "', missing required 'layout' key — fail-closed). "
+            "This appears to be a non-XeBit checkpoint (e.g. upstream FP8 / AWQ / GPTQ / compressed-tensors). "
+            "xe-serve Qwen3Hybrid requires an XeBit4 (layout='xe2_dpas_native_v1'), "
+            "XeBit3 (layout='xebit3_g16_v1'), or XeBitMixed (layout='xebit_mixed_v1') checkpoint; "
+            "quantize to XeBit first or use vLLM / llama.cpp.");
+    }
+    const std::string layout = qc.at("layout").as_str();
+    const std::string fv = (qc.has("format_version") && qc.at("format_version").type == JsonVal::String)
+                               ? qc.at("format_version").as_str()
+                               : "";
+    Q3QuantHeader out;
+    out.quant_method = qm;
+    out.layout = layout;
+    out.format_version = fv;
+    if (layout == "xe2_dpas_native_v1" && (qm == "hf_int4_g16" || qm == "xebit4" || qm == "xebit")) {
+        out.default_bits = 4;
+        out.xebit_tier = qc.has("xebit_tier") ? qc.at("xebit_tier").as_str() : "XeBit4";
+        out.require_sign_sha = (fv == "hf_int4_g16/2");
+    } else if (layout == "xebit3_g16_v1" && (qm == "xebit3" || qm == "xebit")) {
+        out.default_bits = 3;
+        out.xebit_tier = qc.has("xebit_tier") ? qc.at("xebit_tier").as_str() : "XeBit3";
+        out.require_sign_sha = true;
+    } else if (layout == "xebit_mixed_v1" && qm == "xebit") {
+        out.default_bits = 0; // must come from quantized_modules[mod].bits
+        out.xebit_tier = qc.has("xebit_tier") ? qc.at("xebit_tier").as_str() : "XeBitMixed";
+        out.require_sign_sha = true;
+    } else {
+        throw std::runtime_error("Unsupported quant_method/layout (fail-closed): " + qm + " / " + layout);
+    }
+    if (!qc.has("group_size") || qc.at("group_size").type != JsonVal::Number || qc.at("group_size").as_int() != 16) {
+        throw std::runtime_error("Unsupported or missing group_size in quantization_config (require 16)");
+    }
+    if (!qc.has("rotation") || qc.at("rotation").type != JsonVal::String) {
+        throw std::runtime_error("Missing rotation in quantization_config (require Had128NoPerm or HadAutoNoPerm)");
+    }
+    const std::string rot = qc.at("rotation").as_str();
+    if (rot != "Had128NoPerm" && rot != "HadAutoNoPerm") {
+        throw std::runtime_error("Unsupported rotation (require Had128NoPerm or HadAutoNoPerm): " + rot);
+    }
+    if (out.require_sign_sha && !qc.has("sign_sha256_by_k")) {
+        throw std::runtime_error("Fail-closed: format " + fv + " requires sign_sha256_by_k");
+    }
+    if (qc.has("hadamard_block")) {
+        if (fv == "hf_int4_g16/2") {
+            throw std::runtime_error("Fail-closed: hf_int4_g16/2 must use per-module had_block, not legacy hadamard_block");
+        }
+        out.default_had_block = (int)qc.at("hadamard_block").as_int();
+        if (out.default_had_block != 128 && out.default_had_block != 64) {
+            throw std::runtime_error("Unsupported hadamard_block (require 128 or 64)");
+        }
+    }
+    out.had_seed = qc.has("had_seed") ? (uint64_t)qc.at("had_seed").as_int(101) : 101ULL;
+    return out;
 }
 
 // ---- full-attention KV cache ---------------------------------------------------------------------------------------

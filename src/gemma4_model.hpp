@@ -129,8 +129,9 @@ public:
     ze_kernel_handle_t k_add_rmsnorm_actq16_ = nullptr;
     bool dec_fuse_ = true;                                 // XE_G4_DEC_FUSE=0 turns the fusions off
     bool attn_dec_xmx_ = true;
-    bool dec_w4a8_ = false;          // W4A8 linear path for M <= 8 (set by the E4B MTP drafter)
+    bool dec_w4a8_ = false;          // W4A16 digit-split DPAS for M <= 8 (default ON on dense 12B; E4B MTP enables)
     bool dec_w4a8_forced_ = false;   // XE_G4_DEC_W4A8 overrides it
+    bool use_sk8_wgn1_ = true;       // XE_NO_SK8_WGN1=1 forces sk4 fallback for A/B
     int dec_split_len_ = 512;                              // keys per split-K block of the XMX decode kernel
     ze_kernel_handle_t k_attn_pre_swa_xmx_d256_ = nullptr; // sliding-window XMX prefill (BF16 ring K/V) // full-attention XMX prefill (separate BF16 K/V)
     bool attn_pre_xmx_ = true;
@@ -145,7 +146,9 @@ public:
     ze_kernel_handle_t k_topk_s1_ = nullptr;
     ze_kernel_handle_t k_topk_s2_ = nullptr;
     ze_kernel_handle_t k_dpas_m8_sk4_128_ = nullptr;
+    ze_kernel_handle_t k_dpas_m8_sk8_128_ = nullptr;
     ze_kernel_handle_t k_dpas_m16_sk4_128_ = nullptr;
+    ze_kernel_handle_t k_dpas_m16_sk8_128_ = nullptr;
     ze_kernel_handle_t k_fwht64_actq16_ = nullptr;
 
     ze_kernel_handle_t k_dec128_[9] = {};

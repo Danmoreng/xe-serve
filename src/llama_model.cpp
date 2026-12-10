@@ -271,26 +271,47 @@ void LlamaDenseEngine::load_config_and_weights(const std::string& model_dir) {
         k_attn_pre_ = l0_.get_kernel(mod_xe2_, "attn_prefill_gqa_bf16_d256");
     }
 
+    if (!root.has("quantization_config") || root.at("quantization_config").type != JsonVal::Object) {
+        throw std::runtime_error(
+            "Missing quantization_config in config.json (fail-closed). "
+            "xe-serve LlamaEngine runs XeBit4 (layout='xe2_dpas_native_v1') checkpoints; "
+            "for raw BF16 or GGUF checkpoints, quantize to XeBit first or use vLLM / llama.cpp.");
+    }
     const auto& qc = root.at("quantization_config");
+    if (!qc.has("quant_method") || qc.at("quant_method").type != JsonVal::String) {
+        throw std::runtime_error("Invalid quantization_config: missing string key 'quant_method' (fail-closed)");
+    }
     std::string qm = qc.at("quant_method").as_str();
     if (qm != "hf_int4_g16" && qm != "xebit" && qm != "xebit4") {
         throw std::runtime_error("Unsupported quant_method (fail-closed): " + qm);
     }
+    if (!qc.has("layout") || qc.at("layout").type != JsonVal::String) {
+        throw std::runtime_error(
+            "Unsupported quantization_config (quant_method='" + qm +
+            "', missing required 'layout' key — fail-closed). "
+            "xe-serve LlamaEngine requires an XeBit4 checkpoint with layout='xe2_dpas_native_v1'.");
+    }
     if (qc.at("layout").as_str() != "xe2_dpas_native_v1") {
         throw std::runtime_error("Unsupported layout (require xe2_dpas_native_v1): " + qc.at("layout").as_str());
     }
-    if (qc.at("group_size").as_int() != 16) {
-        throw std::runtime_error("Unsupported group_size (require 16)");
+    if (!qc.has("group_size") || qc.at("group_size").type != JsonVal::Number || qc.at("group_size").as_int() != 16) {
+        throw std::runtime_error("Unsupported or missing group_size (require 16)");
+    }
+    if (!qc.has("hadamard_block") || qc.at("hadamard_block").type != JsonVal::Number) {
+        throw std::runtime_error("Missing hadamard_block in quantization_config (require 64 or 128)");
     }
     cfg_.default_had_block = (int)qc.at("hadamard_block").as_int();
     if (cfg_.default_had_block != 64 && cfg_.default_had_block != 128) {
         throw std::runtime_error("Unsupported hadamard_block (require 64 or 128)");
     }
+    if (!qc.has("rotation") || qc.at("rotation").type != JsonVal::String) {
+        throw std::runtime_error("Missing rotation in quantization_config (require Had128NoPerm or Had64NoPerm)");
+    }
     std::string rot = qc.at("rotation").as_str();
     if (rot != "Had128NoPerm" && rot != "Had64NoPerm") {
         throw std::runtime_error("Unsupported rotation (fail-closed): " + rot);
     }
-    cfg_.had_seed = (uint64_t)qc.at("had_seed").as_int(101);
+    cfg_.had_seed = qc.has("had_seed") ? (uint64_t)qc.at("had_seed").as_int(101) : 101ULL;
 
     // Pre-upload fail-closed VRAM budget estimate (exact weights + KV + scratch)
     {

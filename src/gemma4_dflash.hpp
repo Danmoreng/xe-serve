@@ -7,6 +7,7 @@
 #include "qwen4_model.hpp"
 #include "sampler.hpp"
 #include <algorithm>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -70,6 +71,7 @@ struct G4DFlashLayer {
 class Gemma4DFlashDrafter {
 public:
     Gemma4DFlashDrafter(Gemma4Engine& target, const std::string& kernel_dir, const std::string& draft_dir);
+    ~Gemma4DFlashDrafter();
 
     const G4DFlashConfig& cfg() const { return cfg_; }
     // Drafts per step: the trained block holds the anchor plus block_size - 1 masks; the verify batch holds 8 rows.
@@ -106,9 +108,10 @@ private:
     ze_module_handle_t mod_q4_128_ = nullptr;   // qwen4_ops_decode128: row-wise INT8 activation quant
     ze_kernel_handle_t k_rmsnorm_ = nullptr;
     ze_kernel_handle_t k_add_rmsnorm_ = nullptr;
-    ze_kernel_handle_t k_embed_blk_ = nullptr;
     ze_kernel_handle_t k_ctx_kv_ = nullptr;
     ze_kernel_handle_t k_taps_gather_ = nullptr;
+    ze_kernel_handle_t k_taps_gather_dev_ = nullptr; // q4df_taps_gather_dev_bf16 (recorded ingest)
+    ze_kernel_handle_t k_ctx_kv_dev_ = nullptr;      // q4df_ctx_kv_norm_rope_store_dev_bf16 (recorded ingest)
     ze_kernel_handle_t k_qkv_rope_ = nullptr;
     ze_kernel_handle_t k_attn_split_ = nullptr;
     ze_kernel_handle_t k_attn_merge_ = nullptr;
@@ -157,6 +160,7 @@ private:
     void* d_xi8_ = nullptr;       // I8   [8, max K]
     void* d_xsx_ = nullptr;       // FP32 [8]
     void* d_anchor_ = nullptr;    // I32  [2] {anchor_pos, anchor_tok}
+    void* d_blk_toks_ = nullptr;  // I32  [16] {anchor_tok, mask_tok x (B-1)}
     void* d_logits_ = nullptr;    // FP32 [8, V]
     void* d_wg_val_ = nullptr;    // FP32 [8, num_lm_wg]
     void* d_wg_idx_ = nullptr;    // I32  [8, num_lm_wg]
@@ -166,9 +170,26 @@ private:
     void* d_tk_val_ = nullptr;    // FP32 [8, 64]
     void* d_tk_idx_ = nullptr;    // I32  [8, 64]
     int* h_anchor_ = nullptr;     // pinned [2]
+    int* h_blk_toks_ = nullptr;   // pinned [16]
     int* h_out_tok_ = nullptr;    // pinned [8]
     float* h_tk_val_ = nullptr;   // pinned [8, 64]
     int* h_tk_idx_ = nullptr;     // pinned [8, 64]
+
+    struct ProposeGraphKey {
+        int K = 0;
+        int q_top_k = 0;
+        int splits_sl = 0;
+        int splits_fl = 0;
+        bool operator<(const ProposeGraphKey& o) const {
+            if (K != o.K) return K < o.K;
+            if (q_top_k != o.q_top_k) return q_top_k < o.q_top_k;
+            if (splits_sl != o.splits_sl) return splits_sl < o.splits_sl;
+            return splits_fl < o.splits_fl;
+        }
+    };
+    bool use_graph_ = true;       // XE_DFLASH_NO_GRAPH=1 / XE_NO_GRAPH=1: eager fallback
+    ze_command_list_handle_t graph_ingest_[9] = {}; // [n] for n = 1..8, recorded lazily
+    std::map<ProposeGraphKey, ze_command_list_handle_t> graph_propose_;
 
     static constexpr int kMaxSplits = 16;
     static constexpr int kMaxBlock = 16;
@@ -183,6 +204,10 @@ private:
     void load_weights(const std::string& draft_dir);
     void alloc_scratch();
     void launch_proj(void* x, const Q4Linear& w, void* y, int B);
+    void enqueue_ingest_dev(int n);
+    ze_command_list_handle_t get_or_record_ingest_graph(int n);
+    void enqueue_propose_body(int K, int q_top_k, int splits_sl, int splits_fl);
+    ze_command_list_handle_t get_or_record_propose_graph(int K, int q_top_k, int splits_sl, int splits_fl);
 };
 
 } // namespace xe2

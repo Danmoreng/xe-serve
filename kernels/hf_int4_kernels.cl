@@ -183,8 +183,25 @@ DEFINE_FWHT_ACTQ(fused_fwht64_actq, 4, ushort4, intel_sub_group_block_read_us4, 
 // 2B. SINGLE-PASS FUSED BlockFWHT (128 or 64) + 16-BIT BALANCED DIGIT SPLIT
 //     Writes 2*M int8 rows (row 2*m = hi, row 2*m+1 = lo in [-128, 127])
 //     with xq = 256 * hi + lo in [-32639, 32639] and Sx[m] = rmax / 32639.0f.
+//     Caches up to FWHT_ACTQ_CACHED rotated blocks in registers (K <= 10240
+//     reads X_bf16 and rotates each block once) and uses block reads/writes
+//     for Signs and X_i8 — bit-identical to the scalar 2-pass formulation.
 // =========================================================================
-#define DEFINE_FWHT_ACTQ16(NAME, NJ, VEC_T, BLOCK_READ, FWHT, BLK_SHIFT)                            \
+#define FWHT_ACTQ16_STORE(NJ, BLOCK_WRITE, DST_HI, DST_LO, V, INV) {                                \
+    uchar o_hi_[NJ], o_lo_[NJ];                                                                     \
+    _Pragma("unroll")                                                                               \
+    for (int j = 0; j < (NJ); j++) {                                                                \
+        const int xq_ = (int)clamp(rint((V)[j] * (INV)), -32639.0f, 32639.0f);                      \
+        const int hi_ = ((xq_ + 32896) >> 8) - 128;                                                 \
+        const int lo_ = xq_ - hi_ * 256;                                                            \
+        o_hi_[j] = (uchar)(char)hi_;                                                                \
+        o_lo_[j] = (uchar)(char)lo_;                                                                \
+    }                                                                                               \
+    BLOCK_WRITE(DST_HI, FWHT_VLOAD##NJ(0, o_hi_));                                                  \
+    BLOCK_WRITE(DST_LO, FWHT_VLOAD##NJ(0, o_lo_));                                                  \
+}
+
+#define DEFINE_FWHT_ACTQ16(NAME, NJ, VEC_T, BLOCK_READ, SVEC_T, SIGN_READ, BLOCK_WRITE, FWHT, BLK_SHIFT) \
 __attribute__((intel_reqd_sub_group_size(16)))                                                      \
 kernel void NAME(                                                                                   \
     global const ushort* X_bf16,                                                                    \
@@ -203,21 +220,23 @@ kernel void NAME(                                                               
                                                                                                     \
     global const ushort* row_in = X_bf16 + (long)m * K;                                             \
     float local_max = 0.0f;                                                                         \
+    float vc[FWHT_ACTQ_CACHED * (NJ)];                                                              \
                                                                                                     \
-    for (int blk = sg; blk < nblocks; blk += 16) {                                                  \
-        const int base = blk << (BLK_SHIFT);                                                        \
-        VEC_T raw = BLOCK_READ(row_in + base);                                                      \
+    _Pragma("unroll")                                                                               \
+    for (int c = 0; c < FWHT_ACTQ_CACHED; c++) {                                                    \
+        const int blk = sg + 16 * c;                                                                \
+        if (blk < nblocks) {                                                                        \
+            private float* v = vc + c * (NJ);                                                       \
+            FWHT_ACTQ_BLOCK(NJ, VEC_T, BLOCK_READ, SVEC_T, SIGN_READ, FWHT, blk << (BLK_SHIFT), v); \
+            _Pragma("unroll")                                                                       \
+            for (int j = 0; j < (NJ); j++) local_max = fmax(local_max, fabs(v[j]));                 \
+        }                                                                                           \
+    }                                                                                               \
+    for (int blk = sg + 16 * FWHT_ACTQ_CACHED; blk < nblocks; blk += 16) {                          \
         float v[NJ];                                                                                \
+        FWHT_ACTQ_BLOCK(NJ, VEC_T, BLOCK_READ, SVEC_T, SIGN_READ, FWHT, blk << (BLK_SHIFT), v);     \
         _Pragma("unroll")                                                                           \
-        for (int j = 0; j < (NJ); j++) {                                                            \
-            int idx = base + j * 16 + lane;                                                         \
-            v[j] = intel_convert_as_bfloat16_float(raw[j]) * (float)Signs[idx];                     \
-        }                                                                                           \
-        FWHT(v, lane);                                                                              \
-        _Pragma("unroll")                                                                           \
-        for (int j = 0; j < (NJ); j++) {                                                            \
-            local_max = fmax(local_max, fabs(v[j]));                                                \
-        }                                                                                           \
+        for (int j = 0; j < (NJ); j++) local_max = fmax(local_max, fabs(v[j]));                     \
     }                                                                                               \
                                                                                                     \
     float sgm = sub_group_reduce_max(local_max);                                                    \
@@ -229,32 +248,28 @@ kernel void NAME(                                                               
     const float inv_scale = (rmax > 1e-30f) ? (32639.0f / rmax) : 0.0f;                             \
     if (lid == 0) Sx[m] = scale;                                                                    \
                                                                                                     \
-    global char* row_hi = X_i8 + (long)(2 * m) * K;                                                 \
-    global char* row_lo = X_i8 + (long)(2 * m + 1) * K;                                             \
-    for (int blk = sg; blk < nblocks; blk += 16) {                                                  \
+    global uchar* row_hi = (global uchar*)X_i8 + (long)(2 * m) * K;                                 \
+    global uchar* row_lo = (global uchar*)X_i8 + (long)(2 * m + 1) * K;                             \
+    _Pragma("unroll")                                                                               \
+    for (int c = 0; c < FWHT_ACTQ_CACHED; c++) {                                                    \
+        const int blk = sg + 16 * c;                                                                \
+        if (blk < nblocks) {                                                                        \
+            const int base = blk << (BLK_SHIFT);                                                    \
+            FWHT_ACTQ16_STORE(NJ, BLOCK_WRITE, row_hi + base, row_lo + base, vc + c * (NJ), inv_scale); \
+        }                                                                                           \
+    }                                                                                               \
+    for (int blk = sg + 16 * FWHT_ACTQ_CACHED; blk < nblocks; blk += 16) {                          \
         const int base = blk << (BLK_SHIFT);                                                        \
-        VEC_T rawq = BLOCK_READ(row_in + base);                                                     \
         float vq[NJ];                                                                               \
-        _Pragma("unroll")                                                                           \
-        for (int j = 0; j < (NJ); j++) {                                                            \
-            int idx = base + j * 16 + lane;                                                         \
-            vq[j] = intel_convert_as_bfloat16_float(rawq[j]) * (float)Signs[idx];                   \
-        }                                                                                           \
-        FWHT(vq, lane);                                                                             \
-        _Pragma("unroll")                                                                           \
-        for (int j = 0; j < (NJ); j++) {                                                            \
-            int idx = base + j * 16 + lane;                                                         \
-            int xq = (int)clamp(rint(vq[j] * inv_scale), -32639.0f, 32639.0f);                      \
-            int hi = ((xq + 32896) >> 8) - 128;                                                     \
-            int lo = xq - hi * 256;                                                                 \
-            row_hi[idx] = (char)hi;                                                                 \
-            row_lo[idx] = (char)lo;                                                                 \
-        }                                                                                           \
+        FWHT_ACTQ_BLOCK(NJ, VEC_T, BLOCK_READ, SVEC_T, SIGN_READ, FWHT, base, vq);                  \
+        FWHT_ACTQ16_STORE(NJ, BLOCK_WRITE, row_hi + base, row_lo + base, vq, inv_scale);            \
     }                                                                                               \
 }
 
-DEFINE_FWHT_ACTQ16(fused_fwht128_actq16, 8, ushort8, intel_sub_group_block_read_us8, fwht128_sg16, 7)
-DEFINE_FWHT_ACTQ16(fused_fwht64_actq16, 4, ushort4, intel_sub_group_block_read_us4, fwht64_sg16, 6)
+DEFINE_FWHT_ACTQ16(fused_fwht128_actq16, 8, ushort8, intel_sub_group_block_read_us8, uchar8, intel_sub_group_block_read_uc8,
+                   intel_sub_group_block_write_uc8, fwht128_sg16, 7)
+DEFINE_FWHT_ACTQ16(fused_fwht64_actq16, 4, ushort4, intel_sub_group_block_read_us4, uchar4, intel_sub_group_block_read_uc4,
+                   intel_sub_group_block_write_uc4, fwht64_sg16, 6)
 
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void hf_digit_combine_bf16(
@@ -652,9 +667,12 @@ kernel void NAME(                                                               
     }                                                                                            \
 }
 
-DEFINE_HF_DPAS_SMALLM_SLM(hf_dpas_m8_sk4,   8, 4, 2)
-DEFINE_HF_DPAS_SMALLM_SLM(hf_dpas_m16_sk4, 16, 4, 2)
-DEFINE_HF_DPAS_SMALLM_SLM(hf_dpas_m32_sk4, 32, 4, 2)
+DEFINE_HF_DPAS_SMALLM_SLM(hf_dpas_m8_sk4,       8, 4, 2)
+DEFINE_HF_DPAS_SMALLM_SLM(hf_dpas_m8_sk8_wgn1,  8, 8, 1)
+DEFINE_HF_DPAS_SMALLM_SLM(hf_dpas_m16_sk4,     16, 4, 2)
+DEFINE_HF_DPAS_SMALLM_SLM(hf_dpas_m16_sk8_wgn1,16, 8, 1)
+DEFINE_HF_DPAS_SMALLM_SLM(hf_dpas_m32_sk4,     32, 4, 2)
+DEFINE_HF_DPAS_SMALLM_SLM(hf_dpas_m32_sk8_wgn1,32, 8, 1)
 DEFINE_HF_DPAS_TALL(hf_dpas_m32_n16,       32, 1,  8, 2, 8)
 DEFINE_HF_DPAS_TALL(hf_dpas_m64_n16,       64, 1,  8, 2, 8)
 DEFINE_HF_DPAS_TALL(hf_dpas_m64_n16_wg16,  64, 1, 16, 2, 8)

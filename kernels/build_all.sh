@@ -74,18 +74,18 @@ TARGETS = [
      15, True, None),
     ("xebit3_kernels", "xebit3_kernels.cl",
      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
-     9, True, None),
+     12, True, None),
     ("xebit3_kernels_decode128", "xebit3_kernels.cl",
      "-cl-std=CL3.0 -cl-mad-enable",
-     9, False, (
+     12, False, (
          "xebit3_decode_fused", "xebit3_dpas_m8", "xebit3_dpas_m16", "xebit3_dpas_m32", "xebit3_dpas_m64",
      )),
     ("hf_int4_kernels", "hf_int4_kernels.cl",
      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
-     72, True, None),
+     75, True, None),
     ("hf_int4_kernels_decode128", "hf_int4_kernels.cl",
      "-cl-std=CL3.0 -cl-mad-enable",
-     72, False, (
+     75, False, (
          "hf_decode_fused", "hf_moe_pair", "fused_fwht",
          "hf_moe_bucket", "hf_moe_rotate", "hf_moe_tile",
          "hf_moe_actq16_scatter", "hf_moe_dpas_tile",

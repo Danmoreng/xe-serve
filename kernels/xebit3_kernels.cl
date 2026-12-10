@@ -453,9 +453,12 @@ kernel void NAME(                                                               
     }                                                                                            \
 }
 
-DEFINE_XEBIT3_DPAS_SMALLM_SLM(xebit3_dpas_m8_sk4,   8, 4, 2)
-DEFINE_XEBIT3_DPAS_SMALLM_SLM(xebit3_dpas_m16_sk4, 16, 4, 2)
-DEFINE_XEBIT3_DPAS_SMALLM_SLM(xebit3_dpas_m32_sk4, 32, 4, 2)
+DEFINE_XEBIT3_DPAS_SMALLM_SLM(xebit3_dpas_m8_sk4,       8, 4, 2)
+DEFINE_XEBIT3_DPAS_SMALLM_SLM(xebit3_dpas_m8_sk8_wgn1,  8, 8, 1)
+DEFINE_XEBIT3_DPAS_SMALLM_SLM(xebit3_dpas_m16_sk4,     16, 4, 2)
+DEFINE_XEBIT3_DPAS_SMALLM_SLM(xebit3_dpas_m16_sk8_wgn1,16, 8, 1)
+DEFINE_XEBIT3_DPAS_SMALLM_SLM(xebit3_dpas_m32_sk4,     32, 4, 2)
+DEFINE_XEBIT3_DPAS_SMALLM_SLM(xebit3_dpas_m32_sk8_wgn1,32, 8, 1)
 
 // =========================================================================
 // 3. TALL-M PREFILL XMX DPAS KERNELS (128-K 8r+4r loop! M=33..128, 256-GRF!)

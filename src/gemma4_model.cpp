@@ -417,6 +417,7 @@ void Gemma4Engine::load_kernels(const std::string& kdir) {
         dec_w4a8_ = gemma4_parse_bool_switch("XE_G4_DEC_W4A8", e, false);
         dec_w4a8_forced_ = true;
     }
+    use_sk8_wgn1_ = !gemma4_env_switch("XE_NO_SK8_WGN1", false);
     ts_decode_ = gemma4_env_switch("XE_G4_TS_DECODE", false);
     k_attn_pre_swa_xmx_d256_ = l0_.get_kernel(mod_ops_, "gemma4_attn_prefill_swa_xmx_d256");
     attn_pre_xmx_ = !gemma4_env_switch("XE_G4_PREFILL_SIMT", false);
@@ -442,7 +443,10 @@ void Gemma4Engine::load_kernels(const std::string& kdir) {
     k_argmax_s1_   = l0_.get_kernel(mod_ops_, "argmax_f32_stage1");
     k_argmax_s2_   = l0_.get_kernel(mod_ops_, "argmax_reduce_stage2");
     k_dpas_m8_sk4_128_  = l0_.get_kernel(mod_dec_, "hf_dpas_m8_sk4");
+    k_dpas_m8_sk8_128_  = l0_.get_kernel(mod_dec_, "hf_dpas_m8_sk8_wgn1");
     k_dpas_m16_sk4_128_ = l0_.get_kernel(mod_dec_, "hf_dpas_m16_sk4");
+    k_dpas_m16_sk8_128_ = l0_.get_kernel(mod_dec_, "hf_dpas_m16_sk8_wgn1");
+    k_fwht128_actq16_   = l0_.get_kernel(mod_dec_, "fused_fwht128_actq16");
     k_fwht64_actq16_    = l0_.get_kernel(mod_dec_, "fused_fwht64_actq16");
 
     for (int m = 1; m <= 8; ++m) {
@@ -464,8 +468,6 @@ void Gemma4Engine::load_kernels(const std::string& kdir) {
     k_moe_bcount_         = l0_.get_kernel(mod_dpas_, "hf_moe_bucket_count");
     k_moe_bscan_          = l0_.get_kernel(mod_dpas_, "hf_moe_bucket_scan");
     k_moe_bscatter_       = l0_.get_kernel(mod_dpas_, "hf_moe_bucket_scatter");
-    k_fwht128_actq16_     = l0_.get_kernel(mod_dpas_, "fused_fwht128_actq16");
-    k_fwht64_actq16_      = l0_.get_kernel(mod_dpas_, "fused_fwht64_actq16");
     k_moe_i8_scatter_     = l0_.get_kernel(mod_dpas_, "hf_moe_i8_scatter");
     k_moe_actq16_had64_   = l0_.get_kernel(mod_dpas_, "hf_moe_actq16_scatter_had64");
     k_moe_dpas_bf16_      = l0_.get_kernel(mod_dpas_, "hf_moe_dpas_tile_bf16");
@@ -476,8 +478,11 @@ void Gemma4Engine::load_config_and_weights(const std::string& model_dir) {
     const JsonVal& tc = root_cfg.has("text_config") ? root_cfg.at("text_config") : root_cfg;
     cfg_ = parse_gemma4_text_config(tc);
     max_batch_ = gemma4_prefill_max_batch(cfg_, requested_prefill_chunk_, max_batch_);
-    if (dec_w4a8_ && !gemma4_is_e4b(cfg_)) {
-        throw std::runtime_error("XE_G4_DEC_W4A8=1 requires Gemma-4 E4B (fail-closed)");
+    if (dec_w4a8_ && cfg_.enable_moe) {
+        throw std::runtime_error("XE_G4_DEC_W4A8=1 requires dense Gemma-4 (fail-closed)");
+    }
+    if (!dec_w4a8_forced_ && gemma4_default_decode_w4a16_dpas(cfg_, attn_dec_xmx_)) {
+        dec_w4a8_ = true;
     }
     if (cfg_.per_layer_input) {
         if (kv_dtype_ != KvDtype::BF16) {
@@ -793,8 +798,8 @@ void Gemma4Engine::alloc_scratch_and_kv() {
 }
 
 void Gemma4Engine::set_decode_w4a8(bool on) {
-    if (on && !gemma4_is_e4b(cfg_)) {
-        throw std::runtime_error("Gemma-4 decode W4A8 requires Gemma-4 E4B (fail-closed)");
+    if (on && cfg_.enable_moe) {
+        throw std::runtime_error("Gemma-4 decode W4A8 requires dense Gemma-4 (fail-closed)");
     }
     if (dec_w4a8_forced_ || on == dec_w4a8_) return;
     dec_w4a8_ = on;
@@ -847,18 +852,23 @@ void Gemma4Engine::launch_ple_project(void* in, void* w, void* out, int M, int K
 }
 
 void Gemma4Engine::launch_dpas_preq(const PackedLinear& lin, void* out, int M) {
-    uint32_t gx = (uint32_t)((lin.N + 31) / 32);
-    int M2 = 2 * M, dump2 = 2;
-    l0_.launch(k_dpas_m16_sk4_128_, gx, 1, 1, 128, 1, 1,
+    const int M2 = 2 * M, dump2 = 2;
+    const bool sk8 = use_sk8_wgn1_ && gemma4_use_sk8_wgn1(lin.N, lin.K);
+    const bool m8 = (M2 <= 8);
+    ze_kernel_handle_t k = sk8 ? (m8 ? k_dpas_m8_sk8_128_ : k_dpas_m16_sk8_128_)
+                               : (m8 ? k_dpas_m8_sk4_128_ : k_dpas_m16_sk4_128_);
+    const uint32_t gx = sk8 ? (uint32_t)((lin.N + 15) / 16) : (uint32_t)((lin.N + 31) / 32);
+    l0_.launch(k, gx, 1, 1, 128, 1, 1,
                d_xi8_, lin.q_pack, lin.u_pack, d_sx_, lin.d_row, lin.bias_corr,
                out, d_ci32_dummy_, M2, lin.N, lin.K, dump2);
 }
 
 void Gemma4Engine::launch_dense_linear(const PackedLinear& lin, void* x, void* out, int M, bool force_w4a8, bool m_inv) {
     void* signs = signs_by_k_.at(lin.K);
-    if (gemma4_is_e4b(cfg_) && dec_w4a8_ && M <= max_decode_batch_ && !force_w4a8) {
-        // E4B decode / verify: 16-bit activations as two INT8 digits and the m16 W4A8 DPAS kernel for every
-        // M <= 8 (integer accumulation, per-row scales), so M = 1 and verify rows match.
+    if (!cfg_.enable_moe && dec_w4a8_ && M <= max_decode_batch_ && !force_w4a8) {
+        // Dense Gemma-4 decode / verify (12B & E4B): 16-bit balanced digit activations + 128-GRF W4A16 DPAS
+        // for every M <= 8 (exact int32 accumulation, per-row scales, int64 digit combine), so M = 1 serial
+        // and M = 2..8 verify rows are bit-identical (ndiff = 0) with single-pass weight reuse.
         ze_kernel_handle_t k_act16 = (lin.had_block == 64) ? k_fwht64_actq16_ : k_fwht128_actq16_;
         l0_.launch(k_act16, (uint32_t)M, 1, 1, 256, 1, 1, x, signs, d_xi8_, d_sx_, lin.K);
         launch_dpas_preq(lin, out, M);
@@ -873,14 +883,9 @@ void Gemma4Engine::launch_dense_linear(const PackedLinear& lin, void* x, void* o
         return;
     }
     if (M <= 8 && !force_w4a8) {
-        uint32_t gx = (uint32_t)((lin.N + 31) / 32);
         ze_kernel_handle_t k_act16 = (lin.had_block == 64) ? k_fwht64_actq16_ : k_fwht128_actq16_;
         l0_.launch(k_act16, (uint32_t)M, 1, 1, 256, 1, 1, x, signs, d_xi8_, d_sx_, lin.K);
-        int M2 = 2 * M, dump2 = 2;
-        ze_kernel_handle_t k_d = (M2 <= 8) ? k_dpas_m8_sk4_128_ : k_dpas_m16_sk4_128_;
-        l0_.launch(k_d, gx, 1, 1, 128, 1, 1,
-                   d_xi8_, lin.q_pack, lin.u_pack, d_sx_, lin.d_row, lin.bias_corr,
-                   out, d_ci32_dummy_, M2, lin.N, lin.K, dump2);
+        launch_dpas_preq(lin, out, M);
         return;
     }
     // W4A8 XMX DPAS prefill path (DNR-052: 1.6x-1.7x faster than Digit-DPAS on dense!)
@@ -1813,7 +1818,7 @@ void Gemma4Engine::read_prefill_logits_rows(int row0, int rows, float* dst) {
     void* hid = static_cast<uint16_t*>(d_hidden_) + (size_t)row0 * H;
     l0_.launch(k_rmsnorm_, (uint32_t)rows, 1, 1, 256, 1, 1,
                hid, final_norm_, d_norm_, H, cfg_.rms_norm_eps);
-    if (rows == 1) {
+    if (rows == 1 && !gemma4_use_xmx_lm_head(cfg_, attn_dec_xmx_, true)) {
         l0_.launch(k_lm_head_, (uint32_t)num_lm_wg_, 1, 1, 128, 1, 1,
                    d_norm_, embed_tokens_, d_logits_, d_wg_max_val_, d_wg_max_idx_,
                    rows, cfg_.vocab_size, H, cfg_.final_logit_softcapping);

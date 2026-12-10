@@ -382,9 +382,16 @@ void test_xmx_policy() {
     check(!xe2::gemma4_use_xmx_decode_full(e4b, true, 9, 8, 512, false, 0, false, true),
           "XMX decode remains limited to the decode/verify batch");
 
-    check(xe2::gemma4_use_xmx_lm_head(e4b, true, true), "E4B XMX LM-head gate accepts decode mode and default logits");
-    check(!xe2::gemma4_use_xmx_lm_head(dense, true, true) && !xe2::gemma4_use_xmx_lm_head(moe, true, true),
-          "dense 12B and 26B-A4B never select the E4B small-M XMX LM head");
+    check(xe2::gemma4_use_xmx_lm_head(e4b, true, true) && xe2::gemma4_use_xmx_lm_head(dense, true, true),
+          "dense Gemma-4 (E4B and 12B) XMX LM-head gate accepts decode mode and default logits");
+    check(!xe2::gemma4_use_xmx_lm_head(dense, false, true) && !xe2::gemma4_use_xmx_lm_head(moe, true, true),
+          "XE_G4_DECODE_SIMT=1 disables XMX LM head on dense 12B, and 26B-A4B MoE stays on SIMT");
+    check(xe2::gemma4_default_decode_w4a16_dpas(dense, true) && !xe2::gemma4_default_decode_w4a16_dpas(dense, false) &&
+              !xe2::gemma4_default_decode_w4a16_dpas(e4b, true) && !xe2::gemma4_default_decode_w4a16_dpas(moe, true),
+          "dense 12B enables W4A16 Digit-DPAS decode/verify by default (XE_G4_DECODE_SIMT=1 rolls back)");
+    check(xe2::gemma4_use_sk8_wgn1(3840, 15360) && xe2::gemma4_use_sk8_wgn1(5120, 3840) &&
+              !xe2::gemma4_use_sk8_wgn1(8192, 3840) && !xe2::gemma4_use_sk8_wgn1(3840, 256),
+          "sk8_wgn1 triggers for narrow-N (<= 6144) with K >= 512 and skips wide N / tiny K");
     check(xe2::gemma4_use_xmx_ple(e4b, true, true, 16, 8, 2560, 10752),
           "E4B PLE uses XMX for prefill when prefill XMX is enabled");
     check(!xe2::gemma4_use_xmx_ple(e4b, false, true, 16, 8, 2560, 10752),
@@ -394,20 +401,22 @@ void test_xmx_policy() {
     check(!xe2::gemma4_use_xmx_ple(dense, true, true, 16, 8, 2560, 10752),
           "dense 12B never selects the E4B XMX PLE projection");
 
-    check(xe2::gemma4_use_decode_fusions(e4b, true, true, 8, 8, false),
-          "E4B decode fusion gate accepts the decode W4A8 path");
-    check(!xe2::gemma4_use_decode_fusions(dense, true, true, 8, 8, false) &&
+    check(xe2::gemma4_use_decode_fusions(e4b, true, true, 8, 8, false) &&
+              xe2::gemma4_use_decode_fusions(dense, true, true, 8, 8, false),
+          "dense Gemma-4 (E4B and 12B) decode fusion gate accepts the W4A16 DPAS path");
+    check(!xe2::gemma4_use_decode_fusions(dense, false, true, 8, 8, false) &&
               !xe2::gemma4_use_decode_fusions(moe, true, true, 8, 8, false),
-          "dense 12B and 26B-A4B never select E4B decode fusions");
+          "XE_G4_DEC_FUSE=0 disables dense 12B fusions, and 26B-A4B MoE never selects them");
     check(xe2::gemma4_prune_shared_prefill(e4b, true, 16, 8, 0, false),
           "E4B shared-KV prefill pruning is enabled in the XMX prefill path");
     check(!xe2::gemma4_prune_shared_prefill(e4b, false, 16, 8, 0, false),
           "XE_G4_PREFILL_SIMT=1 disables shared-KV prefill pruning");
     check(!xe2::gemma4_prune_shared_prefill(dense, true, 16, 8, 0, false),
           "dense 12B never selects E4B shared-KV prefill pruning");
-    check(xe2::gemma4_use_e4b_stage2(e4b, true) && !xe2::gemma4_use_e4b_stage2(e4b, false) &&
-              !xe2::gemma4_use_e4b_stage2(dense, true) && !xe2::gemma4_use_e4b_stage2(moe, true),
-          "E4B stage-2 selection is E4B-only and follows the scalar decode escape hatch");
+    check(xe2::gemma4_use_e4b_stage2(e4b, true) && xe2::gemma4_use_e4b_stage2(dense, true) &&
+              !xe2::gemma4_use_e4b_stage2(e4b, false) && !xe2::gemma4_use_e4b_stage2(dense, false) &&
+              !xe2::gemma4_use_e4b_stage2(moe, true),
+          "latency-hidden stage-2 selection covers dense Gemma-4 (E4B & 12B) and follows the scalar decode escape hatch");
 }
 
 void test_template() {
