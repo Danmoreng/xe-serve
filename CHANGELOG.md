@@ -9,7 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
-- **Qwen3.5-4B mixed W4/W8 checkpoints:** single-GPU support for the declared `q3_xebit4_w8_had128/1` format with row-scaled INT8 tied embeddings and optional Hadamard-128 W8 attention output projections. Verify preserves the serial W4 dot products. The default target head shares the expanded BF16 embedding table, with a resident W8A16 target head available through `XE_Q3_INT8_HEAD=1`.
+- **Qwen3.5-4B mixed W4/W8 checkpoints.** Single-GPU support for the declared `q3_xebit4_w8_had128/1` format with row-scaled INT8 tied embeddings and optional Hadamard-128 W8 attention output projections. Verify preserves the serial W4 dot products. The default target head shares the expanded BF16 embedding table, with a resident W8A16 target head available through `XE_Q3_INT8_HEAD=1`.
 
 ## [0.13.0] - 2026-12-10
 
