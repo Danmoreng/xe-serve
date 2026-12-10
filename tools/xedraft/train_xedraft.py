@@ -45,7 +45,7 @@ from xedraft_model import (SLOT_KNOWN, SlotIn, TargetRefs, XeDraftConfig, XeDraf
                            XeDraftModel, count_parameters, svd_init_injection)
 
 MAIN_DECAY = 0.9
-AUX_WEIGHT = 0.1
+AUX_WEIGHT = 0.03
 NEG_INF_CLAMP = -1e4   # log-probability floor; exp() of it is exactly 0 in FP32, so 0 * log terms stay finite
 
 
@@ -167,12 +167,11 @@ class BlockSampler:
         B, cap = self.block_size, self.hint_max_len - 1
         known, hint, hlen = [-1] * B, [-1] * B, [0] * B
         known[0] = int(seq[a])
-        # Known slots: one random span of 0..max_known slots among 1..B-1.
-        nk = rng.randint(0, self.max_known)
-        if nk:
-            s = rng.randint(1, B - nk)
-            for j in range(s, s + nk):
-                known[j] = int(seq[a + j])
+        # Known slots: leading prefix only (matches serving contract: anchor + optional grammar-forced prefix).
+        known_prefix_prob = getattr(self, "known_prefix_prob", 0.15)
+        nk = rng.randint(1, self.max_known) if (self.max_known > 0 and rng.random() < known_prefix_prob) else 0
+        for j in range(1, 1 + nk):
+            known[j] = int(seq[a + j])
         free = [j for j in range(1, B) if known[j] < 0]
         n, e = suffix_match(seq, a)
         if e >= 0 and rng.random() < self.real_hint_prob:
@@ -256,7 +255,7 @@ def losses(model: XeDraftModel, batch: Batch, refs: TargetRefs, aux_weight: floa
     main = (kl_rows(out.logits, batch.tgt_logp) * m * w).sum() / n_blocks
     aux = torch.zeros((), device=main.device)
     for lg in out.layer_logits:
-        aux = aux + (kl_rows(lg, batch.tgt_logp) * m).sum() / n_blocks
+        aux = aux + (kl_rows(lg, batch.tgt_logp) * m * w).sum() / n_blocks
     return main, aux_weight * aux, out
 
 

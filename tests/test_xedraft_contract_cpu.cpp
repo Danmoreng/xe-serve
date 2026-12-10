@@ -94,6 +94,19 @@ static void test_config() {
     }
     check(throws([] { (void)parse_xedraft_config(JsonParser::parse(R"({"xedraft_config": [1]})"), "t"); }),
           "config rejects: section not an object");
+
+    // Full 15-key schema emitted by tools/xedraft/export_xedraft_xe2.py must parse cleanly.
+    const char* kFullExportCfg = R"({"xedraft_config": {
+        "format_version": 1, "block_size": 16, "injection_rank": 256, "injection_transfer": "low_rank",
+        "compact_vocab_size": 32768, "target_vocab_size": 248320, "num_target_layers": 40,
+        "target_layer_ids": [19, 27, 35], "hint_max_len": 8, "in_place_lm_head": true,
+        "other_bucket": true, "context_window": 8192, "confidence_temperature": "per_depth",
+        "vocab_map_file": "dflash_vocab_map.i32",
+        "vocab_map_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}})";
+    const XeDraftConfig full = *parse_xedraft_config(JsonParser::parse(kFullExportCfg), "export");
+    check(full.target_vocab_size == 248320 && full.num_target_layers == 40 && full.context_window == 8192 &&
+              full.vocab_map_file == "dflash_vocab_map.i32" && full.vocab_map_sha256.size() == 64,
+          "config: full 15-key export_xedraft_xe2.py schema parses cleanly");
 }
 
 // ---------------------------------------------------------------- 2. slots
@@ -109,10 +122,10 @@ static void test_slots() {
     for (int i = 0; i < 3; ++i) ok = ok && s.slot[(size_t)i].hint_tok == -1 && s.slot[(size_t)i].hint_len == 0;
     for (int i = 3; i < 6; ++i) {
         ok = ok && s.slot[(size_t)i].known_tok == -1 && s.slot[(size_t)i].hint_tok == hint[i - 3] &&
-             s.slot[(size_t)i].hint_len == 4; // match length 6 clamped to hint_max_len 4
+             s.slot[(size_t)i].hint_len == 3; // match length 6 clamped to hint_max_len - 1 = 3 ([0..3] buckets)
     }
     for (int i = 6; i < 8; ++i) ok = ok && s.slot[(size_t)i].known_tok == -1 && s.slot[(size_t)i].hint_tok == -1;
-    check(ok, "slots: anchor, 2 forced known, 3 hints (hint_len clamped 6 -> 4), 2 masks");
+    check(ok, "slots: anchor, 2 forced known, 3 hints (hint_len clamped 6 -> 3), 2 masks");
 
     const XeDraftSlots plain = build_xedraft_slots(c, 1000, 7, {}, {}, 0);
     bool masks = plain.known == 1 && plain.hinted == 0;

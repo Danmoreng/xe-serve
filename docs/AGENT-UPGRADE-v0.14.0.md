@@ -31,6 +31,55 @@ Release page: <https://github.com/SergiioB/xe-serve/releases/tag/v0.14.0>
 
 ---
 
+## 1b. Measure Your Own Before / After Upgrade (`tools/xe_release_bench.py`)
+
+Before upgrading, capture a baseline receipt on your current `xe-serve` (`v0.13.0` or earlier) with **real model-card sampling** (`temp=1.0, top_p=0.95, top_k=20, seed=42`), then run the same command after upgrading to `v0.14.0` and print the side-by-side comparison (throughput, `p99 TBT`, VRAM, and max context capacity):
+
+```bash
+# 1. BEFORE upgrading (on your current v0.13.0 install)
+python3 tools/xe_release_bench.py run \
+  --model /models/Qwen4-35B-A3B-XeBit4.9 \
+  [--dflash /models/Qwen4-35B-A3B-Dflash2] \
+  --profile standard --out before_v013.json
+
+# 2. Upgrade to v0.14.0
+git pull --ff-only && ./install.sh --install-bin
+
+# 3. AFTER upgrading (on v0.14.0)
+python3 tools/xe_release_bench.py run \
+  --model /models/Qwen4-35B-A3B-XeBit4.9 \
+  [--dflash /models/Qwen4-35B-A3B-Dflash2] \
+  --profile standard --out after_v014.json
+
+# 4. Print side-by-side Markdown report (throughput, TBT, VRAM & capacity)
+python3 tools/xe_release_bench.py compare before_v013.json after_v014.json
+```
+
+Reference `v0.13.0 -> v0.14.0` receipt on `1× Arc Pro B70` (`Qwen4-35B-A3B-XeBit4.9`, real model-card sampling `T=1.0, P=0.95, K=20, seed=42`):
+
+| Scenario | `v0.13.0` | `v0.14.0` | Delta | Notes |
+|---|---:|---:|---:|---|
+| Serial Decode (sampled) | `128.94 tok/s` | **`132.09 tok/s`** | **`+2.44%`** | M3 XMX default ON + fast MoE fix |
+| MTP-K2 Speculative (sampled) | `173.82 tok/s` | **`174.85 tok/s`** | `+0.59%` | real sampled trajectory |
+| DFlash-2 K=7 Speculative (sampled) | `170.80 tok/s` | **`183.54 tok/s`** | **`+7.46%`** | beats MTP-K2 on real sampling |
+| Long-Ctx `k8v4` (`1M`-fit) | unsupported | **`8,883.2 tok/s` pre / `117.02` dec** | **new** | `18.82 GiB` VRAM (`-440 MiB` vs INT8 @ 8K) |
+| Long-Ctx BF16 GDN `S_state` | unsupported | **`9,519.7 tok/s` pre / `123.80` dec** | **new** | `2.0x` less GDN state VRAM (`60 -> 30 MiB/slot`) |
+| Concurrent Serve DFlash Swarm | `237.53 tok/s` (`C=4`) | **`259.06 tok/s`** (`C=8`) | **`+9.06%`** | scales up to `C=16` |
+| 8K Prefill Decode Stall (`p99 TBT`) | `118.5 ms` (no slice) | **`12.8 ms`** (`--prefill-layer-slice 2`) | **`9.25x` lower** | worst stall `280.5 -> 18.4 ms` (`15.2x` lower) |
+
+### VRAM, Memory & Context Capacity Summary (`v0.14.0`)
+
+| Area | Before (`v0.13.0`) | After (`v0.14.0`) | Benefit |
+|---|---|---|---|
+| **Single-card Qwen4 max context** (`32 GB` B70, `XeBit4.9`) | `526K` (BF16) / `991K` (INT8) | **`1,048,576` (`1M`)** via `--kv-quant k8v4` | Full `1M` context on 1 GPU with native XMX prefill (`10.3K tok/s`) |
+| **GDN recurrent `S_state` VRAM** (`Qwen4`) | `60.0 MiB / slot` (FP32) | **`30.0 MiB / slot`** (`XE_GDN_SSTATE=bf16`) | **`2.0x` reduction** (`-480 MiB` @ `C=16`, `-960 MiB` @ `C=32`, `+5.1%` @ 65K) |
+| **Cold session prefix retention** (`Qwen4`) | Evicted once Tier-2 RAM fills | **Tier-3 NVMe `XEP3 v1` (`O_DIRECT`)** | Zero extra host RAM; `3.11x` faster `61K` return E2E |
+| **Gemma-4 prefix cache** (dense, no drafter) | Re-prefill after Tier-1 eviction | **Tier-2 COW 1024-pos blocks (default ON)** | Shared immutable blocks; `4.96x` faster `4.8K` restore |
+| **Llama / Qwen dense KV VRAM** (`d128`) | BF16 KV only | **Zero-spill `--kv-quant int8`** | **`2.0x` KV VRAM reduction** on dense Llama/Qwen models |
+| **TP=2 prefill collective wire bytes** | BF16 (`2 B / elem`) | **INT8 + per-128 scale (`--tp-collective-dtype int8`)** | **`1.94x` less interconnect traffic** (`+9.4%` P2P / `+14.3%` Host-USM) |
+
+---
+
 ## 2. Read This First: Behaviour Changes
 
 1. **XMX BF16 decode attention is now default ON.** Qwen4 full-attention decode uses `attn_gqa_xmx_d256` when the shape is eligible. Set `XE_ATTN_XMX=0` to roll back to the previous path. The measured integrated serial result is `124.21 -> 129.20 tok/s` (`+4.1%`, `ndiff = 0`); the standalone A/B measurement was `+8.9%`.

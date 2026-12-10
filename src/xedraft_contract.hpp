@@ -36,15 +36,25 @@ struct XeDraftSlotIn {
     uint8_t hint_len = 0;
 };
 
-// xedraft_config of a drafter config.json. Every key is required and no other key is accepted.
+// xedraft_config of a drafter config.json. Required core keys + optional exporter metadata keys (strictly validated;
+// any unknown or mistyped key fails closed).
 struct XeDraftConfig {
     int format_version = 0;
     int block_size = 0;          // 2..16 slots, slot 0 = anchor
     int injection_rank = 0;      // DSpine low-rank injection, 16..512, multiple of 16 (one M = 16 DPAS tile)
     int compact_vocab_size = 0;  // rows of the compact head (--dflash-vocab-map)
-    int hint_max_len = 0;        // 1..16: hint_len above it is clamped
+    int hint_max_len = 0;        // 1..16: number of hint_len embedding buckets [0..hint_max_len - 1]
     bool in_place_lm_head = false; // compact head rows read from the target's lm_head by index
     std::vector<int> target_layer_ids; // tapped target layers, strictly increasing
+    // Optional metadata emitted by tools/xedraft/export_xedraft_xe2.py (validated when present).
+    std::string injection_transfer = "low_rank";
+    int target_vocab_size = 0;
+    int num_target_layers = 0;
+    bool other_bucket = true;
+    int context_window = 0;
+    std::string confidence_temperature = "per_depth";
+    std::string vocab_map_file;
+    std::string vocab_map_sha256;
 };
 
 [[noreturn]] inline void xedraft_config_fail(const std::string& who, const std::string& why) {
@@ -56,14 +66,18 @@ inline std::optional<XeDraftConfig> parse_xedraft_config(const JsonVal& root, co
     if (!root.has("xedraft_config")) return std::nullopt;
     const JsonVal& xc = root.at("xedraft_config");
     if (xc.type != JsonVal::Object) xedraft_config_fail(who, "must be an object");
-    static constexpr const char* kKeys[] = {"format_version", "block_size",   "injection_rank", "compact_vocab_size",
-                                            "hint_max_len",   "in_place_lm_head", "target_layer_ids"};
+    static constexpr const char* kReqKeys[] = {"format_version", "block_size",   "injection_rank", "compact_vocab_size",
+                                               "hint_max_len",   "in_place_lm_head", "target_layer_ids"};
+    static constexpr const char* kOptKeys[] = {"injection_transfer", "target_vocab_size", "num_target_layers",
+                                               "other_bucket",       "context_window",    "confidence_temperature",
+                                               "vocab_map_file",     "vocab_map_sha256"};
     for (const auto& kv : xc.obj) {
         bool known = false;
-        for (const char* k : kKeys) known = known || kv.first == k;
+        for (const char* k : kReqKeys) known = known || kv.first == k;
+        for (const char* k : kOptKeys) known = known || kv.first == k;
         if (!known) xedraft_config_fail(who, "key '" + kv.first + "' is not supported");
     }
-    for (const char* k : kKeys) {
+    for (const char* k : kReqKeys) {
         if (!xc.has(k)) xedraft_config_fail(who, std::string("needs ") + k);
     }
     auto int_in = [&](const char* key, int64_t lo, int64_t hi) {
@@ -95,6 +109,38 @@ inline std::optional<XeDraftConfig> parse_xedraft_config(const JsonVal& root, co
             xedraft_config_fail(who, "target_layer_ids must be strictly increasing");
         }
         c.target_layer_ids.push_back(static_cast<int>(v.i64));
+    }
+    if (xc.has("injection_transfer")) {
+        const JsonVal& v = xc.at("injection_transfer");
+        if (v.type != JsonVal::String || v.str != "low_rank") xedraft_config_fail(who, "injection_transfer must be 'low_rank'");
+        c.injection_transfer = v.str;
+    }
+    if (xc.has("target_vocab_size")) c.target_vocab_size = int_in("target_vocab_size", c.compact_vocab_size, INT32_MAX);
+    if (xc.has("num_target_layers")) c.num_target_layers = int_in("num_target_layers", 1, INT32_MAX);
+    if (xc.has("other_bucket")) {
+        const JsonVal& v = xc.at("other_bucket");
+        if (v.type != JsonVal::Bool) xedraft_config_fail(who, "other_bucket must be a bool");
+        c.other_bucket = v.b;
+    }
+    if (xc.has("context_window")) c.context_window = int_in("context_window", 1, INT32_MAX);
+    if (xc.has("confidence_temperature")) {
+        const JsonVal& v = xc.at("confidence_temperature");
+        if (v.type != JsonVal::String || v.str != "per_depth") {
+            xedraft_config_fail(who, "confidence_temperature must be 'per_depth'");
+        }
+        c.confidence_temperature = v.str;
+    }
+    if (xc.has("vocab_map_file")) {
+        const JsonVal& v = xc.at("vocab_map_file");
+        if (v.type != JsonVal::String || v.str.empty()) xedraft_config_fail(who, "vocab_map_file must be a non-empty string");
+        c.vocab_map_file = v.str;
+    }
+    if (xc.has("vocab_map_sha256")) {
+        const JsonVal& v = xc.at("vocab_map_sha256");
+        if (v.type != JsonVal::String || v.str.size() != 64) {
+            xedraft_config_fail(who, "vocab_map_sha256 must be a 64-hex SHA-256 string");
+        }
+        c.vocab_map_sha256 = v.str;
     }
     return c;
 }
@@ -135,7 +181,8 @@ inline XeDraftSlots build_xedraft_slots(const XeDraftConfig& cfg, int vocab_size
         if (s.known == s.n) break; // the grammar forces more than one block holds; the next step takes the rest
         s.slot[(size_t)s.known++].known_tok = t;
     }
-    const uint8_t len = static_cast<uint8_t>(std::min(hint_match_len, cfg.hint_max_len));
+    // hint_len_embed has `hint_max_len` buckets indexed [0, hint_max_len - 1].
+    const uint8_t len = static_cast<uint8_t>(std::min(hint_match_len, cfg.hint_max_len - 1));
     for (const int32_t t : hint) {
         check_tok(t, "hint");
         const int i = s.known + s.hinted;
@@ -158,6 +205,8 @@ struct InPlaceHeadGatherPlan {
     std::vector<int32_t> owned;     // compact indices this rank serves, ascending
     uint64_t row_bytes = 0;         // one lm_head row: hidden * bytes per weight + per-row scale bytes
     uint64_t copied_head_bytes = 0; // owned.size() * row_bytes
+    uint64_t unique_16row_blocks = 0; // distinct 16-row DPAS weight blocks touched in this shard
+    double read_amplification = 1.0;  // (unique_16row_blocks * 16) / owned.size(); >1.25x signals scattered map
     static constexpr uint64_t extra_weight_bytes = 0;
 
     // Every compact index this rank serves reads exactly its mapped target row, and no other index is served.
@@ -177,7 +226,8 @@ struct InPlaceHeadGatherPlan {
 
 inline InPlaceHeadGatherPlan plan_in_place_head(const XeDraftConfig& cfg, std::span<const int32_t> vocab_map,
                                                 int target_vocab, int vocab_start, int vocab_end, int hidden,
-                                                int weight_bytes, int row_scale_bytes) {
+                                                int weight_bytes, int row_scale_bytes,
+                                                double max_read_amp = 0.0) {
     auto fail = [](const std::string& why) {
         throw std::runtime_error("XeDraft in-place head: " + why + " (fail-closed)");
     };
@@ -209,6 +259,23 @@ inline InPlaceHeadGatherPlan plan_in_place_head(const XeDraftConfig& cfg, std::s
     p.row_bytes = static_cast<uint64_t>(hidden) * static_cast<uint64_t>(weight_bytes) +
                   static_cast<uint64_t>(row_scale_bytes);
     p.copied_head_bytes = static_cast<uint64_t>(p.owned.size()) * p.row_bytes;
+    // Xe2 INT8 DPAS target lm_head stores 16 vocab rows interleaved per 32 KB block; measure block amplification.
+    const size_t shard_blocks = static_cast<size_t>((vocab_end - vocab_start + 15) / 16);
+    std::vector<uint8_t> blk_hit(shard_blocks, 0);
+    for (int32_t c : p.owned) {
+        const size_t b = static_cast<size_t>(p.local_row[(size_t)c] / 16);
+        if (!blk_hit[b]) {
+            blk_hit[b] = 1;
+            ++p.unique_16row_blocks;
+        }
+    }
+    p.read_amplification = p.owned.empty() ? 1.0
+                                           : (static_cast<double>(p.unique_16row_blocks) * 16.0) /
+                                                 static_cast<double>(p.owned.size());
+    if (max_read_amp > 0.0 && p.read_amplification > max_read_amp) {
+        fail("vocab map 16-row block read amplification " + std::to_string(p.read_amplification) +
+             "x exceeds limit " + std::to_string(max_read_amp) + "x (use a block-aligned vocab map)");
+    }
     return p;
 }
 

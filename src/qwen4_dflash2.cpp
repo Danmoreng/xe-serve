@@ -378,7 +378,7 @@ Qwen4DFlash2Drafter::Qwen4DFlash2Drafter(Qwen4Engine& target, Qwen4TPGroup* tp_g
     use_ingest_i8_ = use_i8_ && !env_switch("XE_DFLASH_INGEST_BF16");
     use_fast_proj_ = use_i8_ && env_switch_default("XE_DFLASH_FAST_PROJ", true);
     use_xmx_attn_  = !env_switch("XE_DFLASH_NO_XMX_ATTN");
-    use_graph_     = !env_switch("XE_DFLASH_NO_GRAPH");
+    use_graph_     = !env_switch("XE_DFLASH_NO_GRAPH") && !env_switch("XE_NO_GRAPH");
     use_topk16_    = !env_switch("XE_DFLASH_TOPK64") && cfg_.selector_top_k <= 16;
     if ((head_w4_ && !fused_head_) || (fused_head_ && !use_topk16_))
         df_fail("W4 compact head requires fused head; fused head requires top-k <= 16 and TOPK64=0");
@@ -1514,7 +1514,7 @@ void Qwen4DFlash2Drafter::ingest_context(int pos0, int n, int r0, bool defer) {
         h_ingest_args2_[0] = pos0 + 8;
         h_ingest_args2_[1] = r0 + 8;
     }
-    if (use_graph_ && target_.use_graph_replay_ && !l0_.ts_enabled_) {
+    if (use_graph_ && !l0_.ts_enabled_) {
         for (auto& rk : ranks_) {
             ze_command_list_handle_t& g = rk->graph_ingest_[n];
             if (g == nullptr) {
@@ -1918,7 +1918,7 @@ bool Qwen4DFlash2Drafter::propose_submit(int anchor_tok, int anchor_pos, int K) 
     verify_cost_->note_submit();
     // With two drafter GPUs every list is recorded on both before either is submitted: a GPU never spins in the
     // all-reduce while the host still records its peer.
-    if (use_graph_ && target_.use_graph_replay_ && !l0_.ts_enabled_) {
+    if (use_graph_ && !l0_.ts_enabled_) {
         for (auto& rk : ranks_) {
             ze_command_list_handle_t& g = rk->graph_propose_[K][splits];
             if (g == nullptr) {

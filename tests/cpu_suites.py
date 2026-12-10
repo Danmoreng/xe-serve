@@ -161,6 +161,7 @@ SUITES = [
     py("test_qwen4_flops_bytes"),  # skills/ FLOPs and weight-bytes calculator
     py("test_http_auth"),  # builds tests/http_mock_server.cpp itself; startup checks skip without build/xe-serve
     py("test_xe_census"),
+    py("test_xe_release_bench"),
     # Python, needs torch (CPU wheel), numpy and safetensors.
     py("test_repack_gptq_sym4_g64", "py-torch"),  # numpy only; runs in the job that installs numpy
     py("test_mxfp4_census", "py-torch"),  # numpy only; runs in the job that installs numpy

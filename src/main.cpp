@@ -6133,7 +6133,7 @@ static int run_main(int argc, char** original_argv) {
         else if (a == "--seed") seed = parse_u64(a, next_val(a, i));
         else if (a == "--greedy") force_greedy = true;
         else if (a == "--print-tokens") print_token_ids = true;
-        else if (a == "--no-graph") no_graph = true;
+        else if (a == "--no-graph") { no_graph = true; setenv("XE_NO_GRAPH", "1", 1); }
         else if (a == "--force-spirv") force_spirv = true;
         else if (a == "--stop-on-eos") stop_on_eos = true;
         else if (const auto* option = xe2::sampling_filter_for_flag(a)) {
