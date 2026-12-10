@@ -95,6 +95,64 @@ kernel void dflash2_add_rmsnorm_plain_bf16(
     }
 }
 
+// 2b. DSpine adjacent-position injection (dspine_config transfer "elementwise_gate") fused into 2, out of place:
+//       h_out[m] = bf16(h_in[m] + delta[m] + gate[:] * inj_src[m - 1])   (injection term only when inj != 0, m >= 1)
+//     then plain RMSNorm of h_out[m] into norm_out[m]. With inj == 0 and h_in == h_out it gives the bits of
+//     dflash2_add_rmsnorm_plain_bf16 (same rounding points, FP_CONTRACT OFF).
+//     The host ping-pongs the residual (dspine_layer_bufs in src/dspine_b16.hpp): inj_src is the layer's input
+//     buffer, which no launch of the layer writes, so no work-group reads a row another work-group updates.
+//     h_in may equal h_out (a work-item reads, then writes, only its own elements); inj_src never equals h_out.
+//     Used by the Qwen3.5/3.8 hybrid and the dense Gemma-4 drafters. Grid: (B, 1, 1), Local: (256, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void dflash2_add_rmsnorm_inj_bf16(
+    global const ushort*          h_in,     // [B, H] residual read
+    global const ushort* restrict delta,    // [B, H]
+    global ushort*                h_out,    // [B, H] residual written (may be h_in)
+    global const ushort*          inj_src,  // [B, H] layer input (never h_out)
+    global const ushort* restrict inj_gate, // [H]
+    global const ushort* restrict w,        // [H] (plain w)
+    global ushort*       restrict norm_out, // [B, H]
+    const int H,
+    const float eps,
+    const int inj
+) {
+    int m = (int)get_group_id(0);
+    int lid = (int)get_local_id(0);
+    int sg = lid >> 4;
+    int lane = lid & 15;
+    local float sg_sums[16];
+    const int use_inj = inj && m >= 1;
+
+    global const ushort* hi = h_in + (long)m * H;
+    global const ushort* dr = delta + (long)m * H;
+    global ushort* ho = h_out + (long)m * H;
+    global const ushort* sp = use_inj ? (inj_src + (long)(m - 1) * H) : hi;
+    global ushort* orow = norm_out + (long)m * H;
+
+    float sum_sq = 0.0f;
+    for (int i = lid; i < H; i += 256) {
+        float t = bf16_to_f32(hi[i]) + bf16_to_f32(dr[i]);
+        if (use_inj) t = t + bf16_to_f32(inj_gate[i]) * bf16_to_f32(sp[i]);
+        ushort hb = f32_to_bf16(t);
+        ho[i] = hb;
+        float v = bf16_to_f32(hb);
+        sum_sq = fma(v, v, sum_sq);
+    }
+    sum_sq = sub_group_reduce_add(sum_sq);
+    if (lane == 0) sg_sums[sg] = sum_sq;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg == 0) {
+        float t = sub_group_reduce_add(sg_sums[lane]);
+        if (lane == 0) sg_sums[0] = rsqrt(t / (float)H + eps);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float inv_rms = sg_sums[0];
+
+    for (int i = lid; i < H; i += 256) {
+        orow[i] = f32_to_bf16(bf16_to_f32(ho[i]) * inv_rms * bf16_to_f32(w[i]));
+    }
+}
+
 // 3. Embed block [anchor_tok, mask_tok_id x K] from shared target embed_tokens
 //    Grid: (ceil(H / 256), B, 1), Local: (256, 1, 1)
 kernel void dflash2_embed_block_bf16(

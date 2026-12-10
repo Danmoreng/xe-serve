@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #pragma once
+#include "dspine_b16.hpp"
 #include "qwen4_adaptive_k.hpp"
 #include "qwen4_dflash2_tp.hpp"
 #include "qwen4_model.hpp"
@@ -41,6 +42,9 @@ struct Q4DFlash2Config {
     int selector_rank = 256;
     int selector_top_k = 16;
     std::vector<int> target_layer_ids;
+    // dspine_config {"transfer": "elementwise_gate", "gate_tensor": "layers.{l}.<name>"}: after every layer, row i of
+    // the residual adds g_l * (layer input of row i - 1). Empty = no injection (DFlash-2). Other transfers fail closed.
+    std::string dspine_gate_tensor;
 };
 
 struct Q4DFW4 {
@@ -67,8 +71,11 @@ struct Q4DFlash2Layer {
     // XE_DFLASH_BF16=1 leaves these empty.
     Q4Linear qkv_i8, kv_i8, o_i8, gate_up_i8, down_i8;
     Q4DFW4 qkv_w4, kv_w4, o_w4, gate_up_w4, down_w4;
-    void* k_cache = nullptr;                  // BF16 [ring_cap, Hkv, 128]
-    void* v_cache = nullptr;                  // BF16 [ring_cap, Hkv, 128]
+    void* k_cache = nullptr;                  // BF16 [ring_cap, Hkv, 128]; INT8 with XE_DF_KV_INT8=1
+    void* v_cache = nullptr;                  // BF16 [ring_cap, Hkv, 128]; INT8 with XE_DF_KV_INT8=1
+    void* k_scale = nullptr;                  // FP32 [ring_cap, Hkv] (XE_DF_KV_INT8=1)
+    void* v_scale = nullptr;                  // FP32 [ring_cap, Hkv] (XE_DF_KV_INT8=1)
+    void* inj_gate = nullptr;                 // BF16 [H] (dspine_config only)
     void* blk_k_save = nullptr;               // BF16 [8, Hkv, 128] (2-block chained DFlash-2 only)
     void* blk_v_save = nullptr;               // BF16 [8, Hkv, 128] (2-block chained DFlash-2 only)
 };
@@ -354,6 +361,8 @@ public:
     bool async_commit() const { return async_commit_; } // XE_ASYNC_COMMIT (default 1; =0 disables): single-sync deferred commit + ingest + propose pipeline.
     bool defer_ctx() const { return defer_ctx_; }
     bool chain_enabled() const { return chain_enabled_; }
+    bool b16() const { return b16_; }
+    bool kv_int8() const { return kv_i8_; }
     int ring_cap() const { return ring_cap_; }
     // Step timing model for adaptive K. Slot drafters share the first drafter's, and it outlives every request.
     Qwen4VerifyCost& verify_cost() { return *verify_cost_; }
@@ -404,7 +413,8 @@ private:
                         const Qwen4DFlash2Drafter* shared_weights, bool enable_chain);
 
     int tp_size() const { return tp_plan_.tp_size; } // GPUs the drafter itself runs on (1 unless XE_DFLASH_TP=1)
-    size_t kv_ring_bytes(int valid_tokens = -1) const; // one K (or V) ring of one layer on one GPU
+    size_t kv_ring_bytes(int valid_tokens = -1) const;  // one K (or V) ring of one layer on one GPU
+    size_t kv_scale_bytes(int valid_tokens = -1) const; // its FP32 scales (XE_DF_KV_INT8=1, else 0)
     // Bit k (1 <= k <= K): verifying k drafts from the anchor replays a list the target already holds. Every bit
     // is set when the target records no list for this step (eager path, mrope, profiler, engine slot >= 8).
     unsigned recorded_verify_mask(int K, bool topk) const;
@@ -444,11 +454,17 @@ private:
     bool async_commit_ = false;
     bool defer_ctx_ = false;
     bool chain_enabled_ = false;
+    // XE_DF_B16=1 (or a checkpoint block_size > 8): 16-row propose scratch and q4df_block_attn_xmx_m16_*.
+    // On a block_size <= 8 checkpoint the m16 kernel issues the 8-row kernel's operations (exact A/B control).
+    bool b16_ = false;
+    // XE_DF_KV_INT8=1: INT8 context K/V rings with FP32 per-(slot, kv head) scales, read by the m16 kernel.
+    bool kv_i8_ = false;
+    int draft_rows_ = 8;  // rows of h_blk_emb_ and the propose scratch: 8, or kQ4DraftMaxRows with b16_
     std::shared_ptr<Qwen4VerifyCost> verify_cost_;
     int target_slot_ = 0;       // engine slot this drafter serves: the one selected at its latest ingest_context
 
     // Pinned per-step inputs. Every drafter GPU copies them (the --tp ranks share one L0 context).
-    uint16_t* h_blk_emb_ = nullptr;     // pinned [8, H]: row 0 = anchor embedding, rows 1..7 = mask embedding
+    uint16_t* h_blk_emb_ = nullptr;     // pinned [draft_rows_, H]: row 0 = anchor embedding, then mask embeddings
     int* h_anchor_ = nullptr;           // pinned [2] {anchor_pos, anchor_tok}
     int* h_ingest_args_ = nullptr;      // pinned [2] {pos0, r0}
     int* h_ingest_args2_ = nullptr;     // pinned [2] {pos0+8, r0+8} for n = 9..16 recorded ingest
@@ -473,5 +489,8 @@ private:
     void check_tp_errors();
     void stage_chain_kv(int blk1_pos, int blk1_k);
 };
+
+static_assert(kQ4DraftMaxRows == Qwen4Engine::kMaxSingleVerifyM,
+              "one drafter block must fit one single-pass target verify");
 
 } // namespace xe2

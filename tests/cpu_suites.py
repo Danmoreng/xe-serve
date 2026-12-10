@@ -58,6 +58,7 @@ SUITES = [
     # Header-only or self-contained: g++ tests/<name>.cpp
     cpp("test_addons"),
     cpp("test_dflash_ext_cpu"),
+    cpp("test_dspine_b16_cpu"),
     cpp("test_dflash_vocab_map_cpu"),
     cpp("test_dflash_w4_cpu"),
     cpp("test_eos_ids_cpu"),

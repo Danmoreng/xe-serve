@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [Unreleased]
+
+### Added
+- **DSpine `B = 16` drafter support on all three DFlash families (Qwen4 DFlash-2, Qwen3.5/3.8 hybrid DFlash-2, dense Gemma-4 DFlash), all opt-in or checkpoint-declared.** Default `block_size <= 8` drafters issue the same launches as before.
+  - **Shared core (`src/dspine_b16.hpp`, `src/replay_ssm_commit.hpp`):** one `dspine_config` parser for the three drafters (`transfer: "elementwise_gate"`, `gate_tensor: "layers.{l}.<name>"`; any other key or transfer fails closed), one reader for `XE_DF_B16` / `XE_DF_KV_INT8` (`0/1`, `true/false`, `yes/no`, `on/off`), the 16-bit block-row mask, the 8-row slice helper, INT8 ring geometry and the ReplaySSM selective-commit row contract with its CPU reference.
+  - **Qwen4 DFlash-2:** the 16-row drafter attention `q4df_block_attn_xmx_m16_bf16`, the INT8 context ring `XE_DF_KV_INT8=1` (`q4df_ctx_kv_norm_rope_store_dev_i8` + `q4df_block_attn_xmx_m16_i8kv`, snapshots carry the scales) and `dspine_config` ping-pong injection (`q4df_gconv_post_add_rmsnorm_inj_bf16`). **`block_size` 9..16 checkpoints now load and run end to end:** the 8-row INT8 propose projections (`q4df_i8_dpas_m8_*`, `qwen4_i8_vnni_dpas_m8`), `q4df_w4_swiglu_m8`, `q4df_small_bf16_m8` and every draft head (`q4df_head_*_top16`, `qwen4_lm_head_i8_vnni_dpas`, `lm_head_bf16_gemv_softcap`) run a 9..16-row block as two 8-row slices, so each row gets the bits of an 8-row launch; W4 projections use the existing `q4df_w4_m16`. A 16-row block with `XE_DFLASH_TP=1` fails closed (8-row all-reduce slots).
+  - **Qwen3.5/3.8 hybrid DFlash-2 (for 16-row drafters such as a DSpine `b16` checkpoint):** `block_size` 2..16 (was 2..8), `XE_DF_B16=1` as the A/B control on `block_size <= 8` checkpoints, the m16 XMX attention, `XE_DF_KV_INT8=1` (same kernels as Qwen4; `XE_DFLASH_XMX_ATTN=0` with it fails closed) and `dspine_config` injection through the new `dflash2_add_rmsnorm_inj_bf16`. The hybrid session's per-depth statistics now hold 16 entries (they held 8 and would overflow at `k > 7`). Drafts per round still follow `--draft-k` / `--dflash-k` (default 7; pass up to `block_size - 1`).
+  - **Dense Gemma-4 DFlash:** `XE_DF_B16=1` drafts the full trained block (up to 16 rows, the same block as `XE_G4DF_BLOCK=block_size`; a different `XE_G4DF_BLOCK` fails closed). Drafts per round stay `<= 7` because the Gemma-4 target verifies 8 rows. `XE_DF_KV_INT8=1` stores every layer's ring (sliding and full) as INT8 and reads it with `q4df_block_attn_xmx_m16_i8kv`; `dspine_config` injection uses `dflash2_add_rmsnorm_inj_bf16`. `xe2_ops.cl` is unchanged.
+  - **Kernels:** `qwen3_dflash2` has 12 kernels (was 11), `qwen4_dflash2` 24 (was 20); all `0 B` spill on `bmg_g21` and `bmg_g31` with the local `ocloc`. The shipped AOT packs are not rebuilt in this change.
+  - **Tests:** `tests/test_dspine_b16_cpu.cpp` (in `tests/cpu_suites.py`) adds the `dspine_config` parser cases, 8-row slice coverage and per-row bit equality, per-family drafter rows and INT8 ring bytes (DSpine spec geometry `167,772,160 -> 86,507,520 B` per pass), and the Qwen3 hybrid and Gemma-4 injection schedules in 32 work-group orders. **Not tested: no GPU run.** Live `ndiff = 0` against serial greedy, acceptance and speed for every family and flag still need a GPU.
+
 ## [0.13.0] - 2026-12-10
 
 > **Upgrading from `v0.12.x`?** Start with [`docs/AGENT-UPGRADE-v0.13.0.md`](docs/AGENT-UPGRADE-v0.13.0.md). Two changes can stop an existing setup:

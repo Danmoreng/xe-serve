@@ -184,9 +184,37 @@ Qwen3DFlash2Drafter::Qwen3DFlash2Drafter(Qwen3HybridEngine& target,
     async_commit_  = env_flag_q3df("XE_ASYNC_COMMIT", true);
     defer_ctx_     = env_flag_q3df("XE_DFLASH_DEFER_CTX", true);
     verify_cost_   = std::make_shared<Qwen4VerifyCost>(target_.shard_.size);
+    const DspineEnv ds_env = dspine_env();
+    kv_i8_ = ds_env.kv_i8; // sizes the rings load_config_and_weights allocates
+    if (kv_i8_ && !use_xmx_attn_) {
+        throw std::runtime_error("DFlash2: XE_DF_KV_INT8=1 reads the rings with the XMX m16 kernel only: unset "
+                                 "XE_DFLASH_XMX_ATTN=0 (fail-closed)");
+    }
 
     load_kernels(kernel_dir);
     load_config_and_weights(draft_dir, c_lmhead_path);
+    b16_ = dspine_b16(ds_env.b16, cfg_.block_size);
+    draft_rows_ = dspine_draft_rows(b16_);
+    // Opt-in kernels: looked up only when used, so packs built before them still serve the default path.
+    const auto need = [](ze_kernel_handle_t k, const char* name) {
+        if (k == nullptr) {
+            throw std::runtime_error(std::string("DFlash2: kernel pack lacks ") + name +
+                                     ": rebuild with kernels/build_all.sh (fail-closed)");
+        }
+    };
+    if (kv_i8_) {
+        k_blk_attn_m16_i8_ = l0_.try_get_kernel(mod_q4df_, "q4df_block_attn_xmx_m16_i8kv");
+        need(k_blk_attn_m16_i8_, "q4df_block_attn_xmx_m16_i8kv");
+        k_ctx_kv_dev_i8_ = l0_.try_get_kernel(mod_q4df_128_, "q4df_ctx_kv_norm_rope_store_dev_i8");
+        need(k_ctx_kv_dev_i8_, "q4df_ctx_kv_norm_rope_store_dev_i8");
+    } else if (b16_ && use_xmx_attn_) {
+        k_blk_attn_m16_ = l0_.try_get_kernel(mod_q4df_, "q4df_block_attn_xmx_m16_bf16");
+        need(k_blk_attn_m16_, "q4df_block_attn_xmx_m16_bf16");
+    }
+    if (!cfg_.dspine_gate_tensor.empty()) {
+        k_add_rmsnorm_inj_ = l0_.try_get_kernel(mod_df2_, "dflash2_add_rmsnorm_inj_bf16");
+        need(k_add_rmsnorm_inj_, "dflash2_add_rmsnorm_inj_bf16");
+    }
     if (adaptive_k_ && max_draft() > Qwen4AdaptiveK::kMaxK) {
         throw std::runtime_error("DFlash2: XE_DFLASH_ADAPTIVE_K=1 supports block_size <= 8");
     }
@@ -223,9 +251,21 @@ Qwen3DFlash2Drafter::Qwen3DFlash2Drafter(Qwen3HybridEngine& target,
                 "ingest=%s, attn=%s, head=%s[%d], graph=%d, adaptK=%d, asyncCmt=%d, tp=%d) in %.1f ms | GPU alloc: %.2f GiB\n",
                 cfg_.num_layers, cfg_.hidden_size, cfg_.intermediate_size,
                 cfg_.num_heads, cfg_.num_kv_heads, cfg_.block_size, cfg_.selector_top_k, cfg_.sliding_window,
-                fc_is_i8_ ? "int8" : "bf16", use_xmx_attn_ ? "xmx" : "split", head_desc, head_v_,
+                fc_is_i8_ ? "int8" : "bf16",
+                kv_i8_ ? "xmx-m16-kv-int8" : !use_xmx_attn_ ? "split" : b16_ ? "xmx-m16" : "xmx", head_desc, head_v_,
                 use_graph_ ? 1 : 0, adaptive_k_ ? 1 : 0, async_commit_ ? 1 : 0, target_.shard_.size,
                 ms, l0_.alloc_device_bytes_ / 1073741824.0);
+    if (!cfg_.dspine_gate_tensor.empty()) {
+        std::printf("[dflash2] DSpine injection: elementwise gate %s, ping-pong residual\n", cfg_.dspine_gate_tensor.c_str());
+    }
+}
+
+size_t Qwen3DFlash2Drafter::kv_ring_bytes() const {
+    return (size_t)draft_kv_ring_bytes(ring_cap_, cfg_.num_kv_heads, 128, kv_i8_);
+}
+
+size_t Qwen3DFlash2Drafter::kv_scale_bytes() const {
+    return (size_t)draft_kv_scale_bytes(ring_cap_, cfg_.num_kv_heads, kv_i8_);
 }
 
 void Qwen3DFlash2Drafter::load_kernels(const std::string& kernel_dir) {
@@ -323,8 +363,10 @@ void Qwen3DFlash2Drafter::load_config_and_weights(const std::string& draft_dir,
         throw std::runtime_error("DFlash2: only selector_rank=256 is supported");
     if (cfg_.selector_top_k < 1 || cfg_.selector_top_k > 64)
         throw std::runtime_error("DFlash2: selector_top_k out of [1..64]");
-    if (cfg_.block_size < 2 || cfg_.block_size > 8)
-        throw std::runtime_error("DFlash2: block_size out of [2..8]");
+    if (cfg_.block_size < 2 || cfg_.block_size > kQ4DraftMaxRows || cfg_.block_size > kQ3MaxVerifyRows)
+        throw std::runtime_error("DFlash2: block_size out of [2.." + std::to_string(kQ4DraftMaxRows) +
+                                 "] (drafter rows, max verify batch)");
+    cfg_.dspine_gate_tensor = parse_dspine_config(root, "DFlash2 (Qwen3 hybrid)").gate_tensor;
     if (cfg_.mask_token_id < 0 || cfg_.mask_token_id >= cfg_.vocab_size)
         throw std::runtime_error("DFlash2: mask_token_id out of vocab range");
 
@@ -422,9 +464,15 @@ void Qwen3DFlash2Drafter::load_config_and_weights(const std::string& draft_dir,
         lw.mlp_gate_up    = load_fused_d2(l0_, st, stage, {lp + ".mlp.gate_proj", lp + ".mlp.up_proj"}, 128, cfg_.hidden_size, 2 * cfg_.intermediate_size);
         lw.mlp_down       = load_fused_d2(l0_, st, stage, {lp + ".mlp.down_proj"}, 128, cfg_.intermediate_size, cfg_.hidden_size);
 
-        size_t kv_bytes = (size_t)ring_cap_ * cfg_.num_kv_heads * 128 * 2;
-        lw.k_cache = l0_.alloc_device(kv_bytes, 64);
-        lw.v_cache = l0_.alloc_device(kv_bytes, 64);
+        if (!cfg_.dspine_gate_tensor.empty()) {
+            lw.inj_gate = upload_bf16_d2(l0_, st, dspine_gate_name(cfg_.dspine_gate_tensor, l), H);
+        }
+        lw.k_cache = l0_.alloc_device(kv_ring_bytes(), 64);
+        lw.v_cache = l0_.alloc_device(kv_ring_bytes(), 64);
+        if (kv_i8_) {
+            lw.k_scale = l0_.alloc_device(kv_scale_bytes(), 64);
+            lw.v_scale = l0_.alloc_device(kv_scale_bytes(), 64);
+        }
     }
 
     if (!c_lmhead_path.empty()) {
@@ -604,45 +652,47 @@ void Qwen3DFlash2Drafter::alloc_scratch() {
     size_t q_dim  = (size_t)cfg_.num_heads * 128;
     size_t conv_n = (size_t)(2 * cfg_.conv_kernel_size * (cfg_.hidden_size / cfg_.conv_group_size));
     size_t max_k  = std::max({fc_K, H, I, q_dim});
+    const size_t R = (size_t)draft_rows_; // propose block rows: 8, or 16 with XE_DF_B16 / block_size > 8
 
     d_fc_out_      = l0_.alloc_device(max_ctx * H * 2, 64);
     d_ctx_norm_    = l0_.alloc_device(max_ctx * H * 2, 64);
     d_ctx_kv_      = l0_.alloc_device(max_ctx * 2 * kv_dim * 2, 64);
-    d_h_           = l0_.alloc_device(8 * H * 2, 64);
+    d_h_           = l0_.alloc_device(R * H * 2, 64);
+    if (!cfg_.dspine_gate_tensor.empty()) d_h_alt_ = l0_.alloc_device(R * H * 2, 64);
     d_mask_rows_   = l0_.alloc_device((size_t)max_draft() * H * 2, 64);
     d_mask_ids_    = l0_.alloc_device((size_t)max_draft() * sizeof(int), 64);
-    d_norm_        = l0_.alloc_device(8 * H * 2, 64);
-    d_conv_coeff_  = l0_.alloc_device(8 * conv_n * 2, 64);
-    d_conv_out_    = l0_.alloc_device(8 * H * 2, 64);
-    d_qkv_         = l0_.alloc_device(8 * (q_dim + 2 * kv_dim) * 2, 64);
-    d_q_           = l0_.alloc_device(8 * q_dim * 2, 64);
-    d_kb_          = l0_.alloc_device(8 * kv_dim * 2, 64);
-    d_vb_          = l0_.alloc_device(8 * kv_dim * 2, 64);
-    d_attn_part_o_ = l0_.alloc_device(8ULL * cfg_.num_heads * 32 * 128 * sizeof(float), 64);
-    d_attn_part_ml_= l0_.alloc_device(8ULL * cfg_.num_heads * 32 * 2 * sizeof(float), 64);
-    d_attn_out_    = l0_.alloc_device(8 * q_dim * 2, 64);
-    d_o_out_       = l0_.alloc_device(8 * H * 2, 64);
-    d_mlp_gu_      = l0_.alloc_device(8 * 2 * I * 2, 64);
-    d_mlp_act_     = l0_.alloc_device(8 * I * 2, 64);
-    d_mlp_out_     = l0_.alloc_device(8 * H * 2, 64);
+    d_norm_        = l0_.alloc_device(R * H * 2, 64);
+    d_conv_coeff_  = l0_.alloc_device(R * conv_n * 2, 64);
+    d_conv_out_    = l0_.alloc_device(R * H * 2, 64);
+    d_qkv_         = l0_.alloc_device(R * (q_dim + 2 * kv_dim) * 2, 64);
+    d_q_           = l0_.alloc_device(R * q_dim * 2, 64);
+    d_kb_          = l0_.alloc_device(R * kv_dim * 2, 64);
+    d_vb_          = l0_.alloc_device(R * kv_dim * 2, 64);
+    d_attn_part_o_ = l0_.alloc_device(R * cfg_.num_heads * 32 * 128 * sizeof(float), 64);
+    d_attn_part_ml_= l0_.alloc_device(R * cfg_.num_heads * 32 * 2 * sizeof(float), 64);
+    d_attn_out_    = l0_.alloc_device(R * q_dim * 2, 64);
+    d_o_out_       = l0_.alloc_device(R * H * 2, 64);
+    d_mlp_gu_      = l0_.alloc_device(R * 2 * I * 2, 64);
+    d_mlp_act_     = l0_.alloc_device(R * I * 2, 64);
+    d_mlp_out_     = l0_.alloc_device(R * H * 2, 64);
 
     size_t v_eff = (size_t)head_v_;
     if (has_c_lmhead_) {
-        d_c_logits_bf16_ = l0_.alloc_device(8 * v_eff * 2, 64);
+        d_c_logits_bf16_ = l0_.alloc_device(R * v_eff * 2, 64);
     }
     if (head_kind_ == HeadKind::CompactInt8 || head_kind_ == HeadKind::TargetInt8) {
-        d_lm_wg_val_ = l0_.alloc_device(8ULL * (size_t)lm_wg_ * sizeof(float), 64);
-        d_lm_wg_idx_ = l0_.alloc_device(8ULL * (size_t)lm_wg_ * sizeof(int), 64);
+        d_lm_wg_val_ = l0_.alloc_device(R * (size_t)lm_wg_ * sizeof(float), 64);
+        d_lm_wg_idx_ = l0_.alloc_device(R * (size_t)lm_wg_ * sizeof(int), 64);
     }
-    d_unary_logits_  = l0_.alloc_device(8 * v_eff * sizeof(float), 64);
-    size_t topk_part_n = std::max<size_t>(8ULL * 128 * cfg_.selector_top_k,
-                                          8ULL * (size_t)topk16_chunks_ * 16);
+    d_unary_logits_  = l0_.alloc_device(R * v_eff * sizeof(float), 64);
+    size_t topk_part_n = std::max<size_t>(R * 128 * cfg_.selector_top_k,
+                                          R * (size_t)topk16_chunks_ * 16);
     d_topk_part_val_ = l0_.alloc_device(topk_part_n * sizeof(float), 64);
     d_topk_part_idx_ = l0_.alloc_device(topk_part_n * sizeof(int), 64);
-    d_cand_val_      = l0_.alloc_device(8ULL * cfg_.selector_top_k * sizeof(float), 64);
-    d_cand_idx_      = l0_.alloc_device(8ULL * cfg_.selector_top_k * sizeof(int), 64);
-    d_sel_hproj_     = l0_.alloc_device(8ULL * cfg_.selector_rank * 2, 64);
-    d_edge_scores_   = l0_.alloc_device(8ULL * cfg_.selector_top_k * cfg_.selector_top_k * sizeof(float), 64);
+    d_cand_val_      = l0_.alloc_device(R * cfg_.selector_top_k * sizeof(float), 64);
+    d_cand_idx_      = l0_.alloc_device(R * cfg_.selector_top_k * sizeof(int), 64);
+    d_sel_hproj_     = l0_.alloc_device(R * cfg_.selector_rank * 2, 64);
+    d_edge_scores_   = l0_.alloc_device(R * cfg_.selector_top_k * cfg_.selector_top_k * sizeof(float), 64);
     d_xi8_           = l0_.alloc_device(max_ctx * max_k, 64);
     d_sx_            = l0_.alloc_device(max_ctx * sizeof(float), 64);
     d_anchor_        = static_cast<int*>(l0_.alloc_device(64, 64));
@@ -650,8 +700,8 @@ void Qwen3DFlash2Drafter::alloc_scratch() {
 
     h_anchor_      = static_cast<int*>(l0_.alloc_host(64, 64));
     h_ingest_args_ = static_cast<int*>(l0_.alloc_host(64, 64));
-    h_cand_idx_    = static_cast<int*>(l0_.alloc_host(8ULL * cfg_.selector_top_k * sizeof(int), 64));
-    h_edge_scores_ = static_cast<float*>(l0_.alloc_host(8ULL * cfg_.selector_top_k * cfg_.selector_top_k * sizeof(float), 64));
+    h_cand_idx_    = static_cast<int*>(l0_.alloc_host(R * cfg_.selector_top_k * sizeof(int), 64));
+    h_edge_scores_ = static_cast<float*>(l0_.alloc_host(R * cfg_.selector_top_k * cfg_.selector_top_k * sizeof(float), 64));
 
     // Precompute scaled mask token embeddings on device once so graph replay only uploads 8 bytes {pos, tok}.
     std::vector<int> mask_ids((size_t)max_draft(), cfg_.mask_token_id);
@@ -664,10 +714,13 @@ void Qwen3DFlash2Drafter::alloc_scratch() {
 
 void Qwen3DFlash2Drafter::reset_state() {
     ingest_wait();
-    size_t kv_bytes = (size_t)ring_cap_ * cfg_.num_kv_heads * 128 * 2;
     for (auto& lw : layers_) {
-        l0_.memset_zero(lw.k_cache, kv_bytes);
-        l0_.memset_zero(lw.v_cache, kv_bytes);
+        l0_.memset_zero(lw.k_cache, kv_ring_bytes());
+        l0_.memset_zero(lw.v_cache, kv_ring_bytes());
+        if (kv_i8_) {
+            l0_.memset_zero(lw.k_scale, kv_scale_bytes());
+            l0_.memset_zero(lw.v_scale, kv_scale_bytes());
+        }
     }
     l0_.sync();
     lru_reset();
@@ -747,11 +800,7 @@ void Qwen3DFlash2Drafter::enqueue_ingest(int n_ctx, bool is_graph) {
     for (int l = 0; l < cfg_.num_layers; ++l) {
         auto& lw = layers_[l];
         launch_draft_linear(lw.kv_proj_ctx, d_ctx_norm_, d_ctx_kv_, n_ctx);
-        if (is_graph) {
-            l0_.launch(k_ctx_kv_dev_, (uint32_t)cfg_.num_kv_heads, (uint32_t)n_ctx, 1, 64, 1, 1,
-                       d_ctx_kv_, lw.k_norm, d_inv_freq_, lw.k_cache, lw.v_cache,
-                       d_ingest_args_, cfg_.num_kv_heads, ring_cap_, cfg_.rms_norm_eps);
-        }
+        if (is_graph) enqueue_ctx_kv_store(lw, n_ctx);
     }
 }
 
@@ -811,9 +860,21 @@ void Qwen3DFlash2Drafter::ingest_context(int pos0, int n_ctx, bool defer) {
     }
     l0_.launch(k_rmsnorm_, (uint32_t)n_ctx, 1, 1, 256, 1, 1,
                d_fc_out_, hidden_norm_w_, d_ctx_norm_, H, cfg_.rms_norm_eps);
+    if (kv_i8_) {
+        // The INT8 store reads {pos0} from the device, like the recorded ingest. The pinned args may still feed an
+        // H2D queued on the immediate list by an earlier deferred eager ingest: finish it before refilling them.
+        if (target_.imm_dirty_) { l0_.sync(); target_.imm_dirty_ = false; }
+        h_ingest_args_[0] = pos0;
+        h_ingest_args_[1] = skip;
+        l0_.h2d(d_ingest_args_, h_ingest_args_, 2 * sizeof(int));
+    }
     for (int l = 0; l < cfg_.num_layers; ++l) {
         auto& lw = layers_[l];
         launch_draft_linear(lw.kv_proj_ctx, d_ctx_norm_, d_ctx_kv_, n_ctx);
+        if (kv_i8_) {
+            enqueue_ctx_kv_store(lw, n_ctx);
+            continue;
+        }
         l0_.launch(k_ctx_kv_, (uint32_t)cfg_.num_kv_heads, (uint32_t)n_ctx, 1, 64, 1, 1,
                    d_ctx_kv_, lw.k_norm, d_inv_freq_, lw.k_cache, lw.v_cache,
                    pos0, cfg_.num_kv_heads, ring_cap_, cfg_.rms_norm_eps);
@@ -824,6 +885,19 @@ void Qwen3DFlash2Drafter::ingest_context(int pos0, int n_ctx, bool defer) {
         l0_.sync();
         target_.imm_dirty_ = false;
     }
+}
+
+// Context K-norm + RoPE + ring store of n_ctx projected rows at positions d_ingest_args_[0] + 0 .. n_ctx - 1.
+void Qwen3DFlash2Drafter::enqueue_ctx_kv_store(const DFlash2LayerWeights& lw, int n_ctx) {
+    if (kv_i8_) {
+        l0_.launch(k_ctx_kv_dev_i8_, (uint32_t)cfg_.num_kv_heads, (uint32_t)n_ctx, 1, 64, 1, 1,
+                   d_ctx_kv_, lw.k_norm, d_inv_freq_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale,
+                   d_ingest_args_, cfg_.num_kv_heads, ring_cap_, cfg_.rms_norm_eps);
+        return;
+    }
+    l0_.launch(k_ctx_kv_dev_, (uint32_t)cfg_.num_kv_heads, (uint32_t)n_ctx, 1, 64, 1, 1,
+               d_ctx_kv_, lw.k_norm, d_inv_freq_, lw.k_cache, lw.v_cache,
+               d_ingest_args_, cfg_.num_kv_heads, ring_cap_, cfg_.rms_norm_eps);
 }
 
 void Qwen3DFlash2Drafter::enqueue_propose(int K, int splits) {
@@ -843,14 +917,30 @@ void Qwen3DFlash2Drafter::enqueue_propose(int K, int splits) {
                target_.embed_tokens_, static_cast<int*>(d_anchor_) + 1, d_h_, H, cfg_.input_embedding_scale);
     l0_.d2d(static_cast<uint16_t*>(d_h_) + H, d_mask_rows_, (size_t)K * H * sizeof(uint16_t));
 
+    // DSpine (dspine_config): the residual ping-pongs between d_h_ (buffer 0, holds the block embeddings) and
+    // d_h_alt_. Layer l reads hbuf[layer_in] and writes hbuf[layer_out]; its MLP add (run at the start of layer
+    // l + 1, or before the head) adds g_l * hbuf[layer_in][row - 1], a buffer no launch of the layer writes.
+    const bool inject = !cfg_.dspine_gate_tensor.empty();
+    void* const hbuf[2] = {d_h_, d_h_alt_};
+    const auto mlp_add = [&](int l_prev, void* norm_w) { // the MLP residual add of layer l_prev, then norm_w
+        if (!inject) {
+            l0_.launch(k_add_rmsnorm_, (uint32_t)B, 1, 1, 256, 1, 1,
+                       d_h_, d_mlp_out_, norm_w, d_norm_, H, cfg_.rms_norm_eps);
+            return;
+        }
+        const DspineLayerBufs pb = dspine_layer_bufs(l_prev);
+        l0_.launch(k_add_rmsnorm_inj_, (uint32_t)B, 1, 1, 256, 1, 1,
+                   hbuf[pb.layer_out], d_mlp_out_, hbuf[pb.layer_out], hbuf[pb.layer_in], layers_[l_prev].inj_gate,
+                   norm_w, d_norm_, H, cfg_.rms_norm_eps, 1);
+    };
+
     for (int l = 0; l < cfg_.num_layers; ++l) {
         const auto& lw = layers_[l];
         if (l == 0) {
             l0_.launch(k_rmsnorm_, (uint32_t)B, 1, 1, 256, 1, 1,
                        d_h_, lw.input_layernorm, d_norm_, H, cfg_.rms_norm_eps);
         } else {
-            l0_.launch(k_add_rmsnorm_, (uint32_t)B, 1, 1, 256, 1, 1,
-                       d_h_, d_mlp_out_, lw.input_layernorm, d_norm_, H, cfg_.rms_norm_eps);
+            mlp_add(l - 1, lw.input_layernorm);
         }
 
         launch_draft_linear(lw.attn_conv_proj, d_norm_, d_conv_coeff_, B);
@@ -862,7 +952,15 @@ void Qwen3DFlash2Drafter::enqueue_propose(int K, int splits) {
         l0_.launch(k_qkv_rope_dev_, (uint32_t)(Hq + Hkv), (uint32_t)B, 1, 64, 1, 1,
                    d_qkv_, lw.q_norm, lw.k_norm, d_inv_freq_, d_q_, d_kb_, d_vb_,
                    d_anchor_, Hq, Hkv, cfg_.rms_norm_eps);
-        if (use_xmx_attn_) {
+        if (kv_i8_) {
+            l0_.launch(k_blk_attn_m16_i8_, (uint32_t)(Hkv * ((gqa + 7) / 8)), (uint32_t)splits, 1, 256, 1, 1,
+                       d_q_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, d_kb_, d_vb_, d_attn_part_o_,
+                       d_attn_part_ml_, d_anchor_, B, Hq, Hkv, cfg_.sliding_window, ring_cap_, causal, attn_scale);
+        } else if (use_xmx_attn_ && b16_) {
+            l0_.launch(k_blk_attn_m16_, (uint32_t)(Hkv * ((gqa + 7) / 8)), (uint32_t)splits, 1, 256, 1, 1,
+                       d_q_, lw.k_cache, lw.v_cache, d_kb_, d_vb_, d_attn_part_o_, d_attn_part_ml_,
+                       d_anchor_, B, Hq, Hkv, cfg_.sliding_window, ring_cap_, causal, attn_scale);
+        } else if (use_xmx_attn_) {
             l0_.launch(k_blk_attn_xmx_, (uint32_t)(Hkv * ((gqa + 7) / 8)), (uint32_t)splits, 1, 256, 1, 1,
                        d_q_, lw.k_cache, lw.v_cache, d_kb_, d_vb_, d_attn_part_o_, d_attn_part_ml_,
                        d_anchor_, B, Hq, Hkv, cfg_.sliding_window, ring_cap_, causal, attn_scale);
@@ -878,8 +976,15 @@ void Qwen3DFlash2Drafter::enqueue_propose(int K, int splits) {
         l0_.launch(k_gconv_, (uint32_t)((H + 255) / 256), (uint32_t)B, 1, 256, 1, 1,
                    d_o_out_, d_conv_coeff_, lw.attn_base_kernel, d_conv_out_,
                    B, H, cfg_.conv_group_size, post_side);
-        l0_.launch(k_add_rmsnorm_, (uint32_t)B, 1, 1, 256, 1, 1,
-                   d_h_, d_conv_out_, lw.post_attention_layernorm, d_norm_, H, cfg_.rms_norm_eps);
+        if (inject) {
+            const DspineLayerBufs hb = dspine_layer_bufs(l);
+            l0_.launch(k_add_rmsnorm_inj_, (uint32_t)B, 1, 1, 256, 1, 1,
+                       hbuf[hb.layer_in], d_conv_out_, hbuf[hb.layer_out], hbuf[hb.layer_in], lw.inj_gate,
+                       lw.post_attention_layernorm, d_norm_, H, cfg_.rms_norm_eps, 0);
+        } else {
+            l0_.launch(k_add_rmsnorm_, (uint32_t)B, 1, 1, 256, 1, 1,
+                       d_h_, d_conv_out_, lw.post_attention_layernorm, d_norm_, H, cfg_.rms_norm_eps);
+        }
 
         launch_draft_linear(lw.mlp_conv_proj, d_norm_, d_conv_coeff_, B);
         l0_.launch(k_gconv_, (uint32_t)((H + 255) / 256), (uint32_t)B, 1, 256, 1, 1,
@@ -894,8 +999,7 @@ void Qwen3DFlash2Drafter::enqueue_propose(int K, int splits) {
                    B, H, cfg_.conv_group_size, post_side);
     }
 
-    l0_.launch(k_add_rmsnorm_, (uint32_t)B, 1, 1, 256, 1, 1,
-               d_h_, d_mlp_out_, final_norm_w_, d_norm_, H, cfg_.rms_norm_eps);
+    mlp_add(cfg_.num_layers - 1, final_norm_w_);
     void* h_mask = static_cast<uint16_t*>(d_norm_) + H;
 
     const int top_k = cfg_.selector_top_k;
@@ -905,16 +1009,18 @@ void Qwen3DFlash2Drafter::enqueue_propose(int K, int splits) {
         int tot = K * v_eff;
         l0_.launch(k_bf16_to_f32_, (uint32_t)((tot + 255) / 256), 1, 1, 256, 1, 1,
                    d_c_logits_bf16_, d_unary_logits_, tot);
-    } else if (head_kind_ == HeadKind::CompactInt8) {
+    } else if (head_kind_ == HeadKind::CompactInt8 || head_kind_ == HeadKind::TargetInt8) {
+        const bool compact = (head_kind_ == HeadKind::CompactInt8);
         l0_.launch(target_.k_actq8_rows_, (uint32_t)K, 1, 1, 256, 1, 1, h_mask, d_xi8_, d_sx_, H);
-        l0_.launch(target_.k_lm_head_i8_vnni_, (uint32_t)lm_wg_, 1, 1, 128, 1, 1,
-                   d_xi8_, d_sx_, head_w_, head_sc_, d_unary_logits_,
-                   d_lm_wg_val_, d_lm_wg_idx_, K, v_eff, H);
-    } else if (head_kind_ == HeadKind::TargetInt8) {
-        l0_.launch(target_.k_actq8_rows_, (uint32_t)K, 1, 1, 256, 1, 1, h_mask, d_xi8_, d_sx_, H);
-        l0_.launch(target_.k_lm_head_i8_vnni_, (uint32_t)lm_wg_, 1, 1, 128, 1, 1,
-                   d_xi8_, d_sx_, target_.lm_head_i8_w_, target_.lm_head_i8_sc_, d_unary_logits_,
-                   d_lm_wg_val_, d_lm_wg_idx_, K, v_eff, H);
+        // qwen4_lm_head_i8_vnni_dpas covers 8 rows: K = 9..15 runs as 8-row slices into the same [K, ...] outputs.
+        for_each_row_slice(K, [&](int r0, int m) {
+            l0_.launch(target_.k_lm_head_i8_vnni_, (uint32_t)lm_wg_, 1, 1, 128, 1, 1,
+                       static_cast<int8_t*>(d_xi8_) + (size_t)r0 * H, static_cast<float*>(d_sx_) + r0,
+                       compact ? head_w_ : target_.lm_head_i8_w_, compact ? head_sc_ : target_.lm_head_i8_sc_,
+                       static_cast<float*>(d_unary_logits_) + (size_t)r0 * v_eff,
+                       static_cast<float*>(d_lm_wg_val_) + (size_t)r0 * lm_wg_,
+                       static_cast<int*>(d_lm_wg_idx_) + (size_t)r0 * lm_wg_, m, v_eff, H);
+        });
     } else if (target_.shard_.size > 1) {
         target_.draft_candidates(h_mask, d_unary_logits_, K, top_k, d_cand_val_, d_cand_idx_);
     } else {

@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #pragma once
+#include "dspine_b16.hpp"
 #include "qwen3_hybrid_model.hpp"
 #include "qwen4_adaptive_k.hpp"
 #include "sampler.hpp"
@@ -35,6 +36,9 @@ struct DFlash2Config {
     float input_embedding_scale = 1.0f;
     std::vector<int> target_layer_ids;
     uint64_t had_seed = 101;
+    // dspine_config {"transfer": "elementwise_gate", "gate_tensor": "layers.{l}.<name>"}: after every layer, row i
+    // of the residual adds g_l * (layer input of row i - 1). Empty = no injection (DFlash-2).
+    std::string dspine_gate_tensor;
 };
 
 struct DFlash2LayerWeights {
@@ -53,8 +57,11 @@ struct DFlash2LayerWeights {
     Q3PackedLinear mlp_gate_up;    // fused gate+up [H -> 2*I]
     Q3PackedLinear mlp_down;       // [I -> H]
 
-    void* k_cache = nullptr;       // BF16 [ring_cap, Hkv, 128]
-    void* v_cache = nullptr;       // BF16 [ring_cap, Hkv, 128]
+    void* k_cache = nullptr;       // BF16 [ring_cap, Hkv, 128]; INT8 with XE_DF_KV_INT8=1
+    void* v_cache = nullptr;       // BF16 [ring_cap, Hkv, 128]; INT8 with XE_DF_KV_INT8=1
+    void* k_scale = nullptr;       // FP32 [ring_cap, Hkv] (XE_DF_KV_INT8=1)
+    void* v_scale = nullptr;       // FP32 [ring_cap, Hkv] (XE_DF_KV_INT8=1)
+    void* inj_gate = nullptr;      // BF16 [H] (dspine_config only)
 };
 
 class Qwen3DFlash2Drafter {
@@ -87,6 +94,10 @@ public:
     ze_kernel_handle_t k_df_i8_m8_nosplit_ = nullptr;
     ze_kernel_handle_t k_df_i8_m8_ks8_ = nullptr;
     ze_kernel_handle_t k_i8_prefill_ = nullptr;
+    ze_kernel_handle_t k_blk_attn_m16_ = nullptr;     // b16_ without XE_DF_KV_INT8 (XMX attention)
+    ze_kernel_handle_t k_blk_attn_m16_i8_ = nullptr;  // XE_DF_KV_INT8=1
+    ze_kernel_handle_t k_ctx_kv_dev_i8_ = nullptr;    // XE_DF_KV_INT8=1
+    ze_kernel_handle_t k_add_rmsnorm_inj_ = nullptr;  // dspine_config
 
     enum class HeadKind { CompactCInt4, CompactInt8, TargetInt8, TargetBf16 };
     HeadKind head_kind_ = HeadKind::TargetBf16;
@@ -131,7 +142,8 @@ public:
     void* d_fc_out_ = nullptr;           // BF16 [max_ctx, H]
     void* d_ctx_norm_ = nullptr;         // BF16 [max_ctx, H]
     void* d_ctx_kv_ = nullptr;           // BF16 [max_ctx, 2*Hkv*128]
-    void* d_h_ = nullptr;                // BF16 [8, H]
+    void* d_h_ = nullptr;                // BF16 [rows, H]
+    void* d_h_alt_ = nullptr;            // BF16 [rows, H] DSpine ping-pong partner of d_h_ (dspine_config only)
     void* d_mask_rows_ = nullptr;        // BF16 [block_size - 1, H] pre-scaled mask embeddings
     void* d_mask_ids_ = nullptr;         // I32  [block_size - 1]
     void* d_norm_ = nullptr;             // BF16 [8, H]
@@ -168,7 +180,7 @@ public:
 
     static constexpr int kMaxSplitBuckets = 4;
     ze_command_list_handle_t graph_ingest_[9]{};
-    ze_command_list_handle_t graph_propose_[8][kMaxSplitBuckets]{};
+    ze_command_list_handle_t graph_propose_[kQ4DraftMaxRows][kMaxSplitBuckets]{}; // [K][split bucket]
     uint64_t ingest_seq_ = 0;
     bool use_graph_ = true;
     bool use_xmx_attn_ = true;
@@ -176,6 +188,13 @@ public:
     bool async_commit_ = false;
     bool defer_ctx_ = false;
     bool last_propose_was_graph_ = false;
+    // XE_DF_B16=1 (or a checkpoint block_size > 8): 16-row propose scratch, and with XMX attention
+    // q4df_block_attn_xmx_m16_bf16. On a block_size <= 8 checkpoint the m16 kernel issues the 8-row kernel's
+    // operations, so XE_DF_B16=1 there is an exact A/B control.
+    bool b16_ = false;
+    // XE_DF_KV_INT8=1: INT8 context K/V rings with FP32 per-(slot, kv head) scales, read by the m16 kernel.
+    bool kv_i8_ = false;
+    int draft_rows_ = kDraftSliceRows; // rows of the propose scratch: 8, or 16 with b16_
     std::shared_ptr<Qwen4VerifyCost> verify_cost_;
 
     Qwen3DFlash2Drafter(Qwen3HybridEngine& target,
@@ -185,6 +204,10 @@ public:
                         const std::string& vocab_map_path = "");
 
     int max_draft() const { return cfg_.block_size - 1; }
+    bool b16() const { return b16_; }
+    bool kv_int8() const { return kv_i8_; }
+    size_t kv_ring_bytes() const;  // one K (or V) ring of one layer
+    size_t kv_scale_bytes() const; // its FP32 scales (XE_DF_KV_INT8=1, else 0)
     bool adaptive_k() const { return adaptive_k_; }
     bool async_commit() const { return async_commit_; }
     bool defer_ctx() const { return defer_ctx_; }
@@ -216,6 +239,7 @@ private:
     void launch_draft_linear(const Q3PackedLinear& lin, void* x, void* out, int M);
     void enqueue_ingest(int n_ctx, bool is_graph);
     void enqueue_propose(int K, int splits);
+    void enqueue_ctx_kv_store(const DFlash2LayerWeights& lw, int n_ctx);
     void finish_sample(int K, const SamplingParams& sp, Sampler& sampler,
                        int* draft_out, int* q_ids_out, float* q_probs_out, float* conf_out);
 };

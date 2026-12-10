@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #pragma once
+#include "dspine_b16.hpp"
 #include "gemma4_model.hpp"
 #include "qwen4_model.hpp"
 #include "sampler.hpp"
@@ -41,6 +42,9 @@ struct G4DFlashConfig {
     std::vector<int> target_layer_ids;
     std::vector<bool> is_sliding; // per draft layer
     std::vector<bool> is_causal;  // per draft layer
+    // dspine_config {"transfer": "elementwise_gate", "gate_tensor": "layers.{l}.<name>"}: after every layer, row i
+    // of the residual adds g_l * (layer input of row i - 1). Empty = no injection (DFlash).
+    std::string dspine_gate_tensor;
 };
 
 struct G4DFlashLayer {
@@ -53,8 +57,11 @@ struct G4DFlashLayer {
     Q4Linear o;                               // INT8 VNNI [H, Hq * 128]
     Q4Linear gate_up;                         // INT8 VNNI [2 I, H] (gate rows, then up rows)
     Q4Linear down;                            // INT8 VNNI [H, I]
-    void* k_cache = nullptr;                  // BF16 [ring_cap, Hkv, 128]
-    void* v_cache = nullptr;                  // BF16 [ring_cap, Hkv, 128]
+    void* k_cache = nullptr;                  // BF16 [ring_cap, Hkv, 128]; INT8 with XE_DF_KV_INT8=1
+    void* v_cache = nullptr;                  // BF16 [ring_cap, Hkv, 128]; INT8 with XE_DF_KV_INT8=1
+    void* k_scale = nullptr;                  // FP32 [ring_cap, Hkv] (XE_DF_KV_INT8=1)
+    void* v_scale = nullptr;                  // FP32 [ring_cap, Hkv] (XE_DF_KV_INT8=1)
+    void* inj_gate = nullptr;                 // BF16 [H] (dspine_config only)
     int ring_cap = 0;
     int window = 0;                           // context keys visible to block row b: positions > anchor + b - window
     int causal = 0;                           // 1: block row b sees block rows 0..b only
@@ -66,7 +73,10 @@ public:
 
     const G4DFlashConfig& cfg() const { return cfg_; }
     // Drafts per step: the trained block holds the anchor plus block_size - 1 masks; the verify batch holds 8 rows.
+    // A 16-row block (XE_DF_B16=1, or XE_G4DF_BLOCK) shapes attention with its extra mask rows; drafts stay <= 7.
     int max_draft() const { return std::min(7, cfg_.block_size - 1); }
+    bool b16() const { return b16_; }
+    bool kv_int8() const { return kv_i8_; }
 
     // Project target tap rows r0 .. r0+n-1 of the last forward into the context K/V of every draft layer,
     // for target positions [pos0, pos0 + n). Call only for rows whose tokens are committed.
@@ -105,6 +115,9 @@ private:
     ze_kernel_handle_t k_i8_ks8_ = nullptr;
     ze_kernel_handle_t k_i8_ks16_ = nullptr;
     ze_kernel_handle_t k_silu_mul_ = nullptr;
+    ze_kernel_handle_t k_add_rmsnorm_inj_ = nullptr; // dspine_config
+    ze_kernel_handle_t k_attn_m16_i8_ = nullptr;     // XE_DF_KV_INT8=1 (XMX, reads the INT8 rings)
+    ze_kernel_handle_t k_ctx_kv_dev_i8_ = nullptr;   // XE_DF_KV_INT8=1
 
     // Weights
     Q4Linear fc_;                 // INT8 VNNI [H, n_taps * H]
@@ -118,7 +131,10 @@ private:
     void* d_fc_out_ = nullptr;    // BF16 [8, H]
     void* d_ctx_norm_ = nullptr;  // BF16 [8, H]
     void* d_ctx_kv_ = nullptr;    // BF16 [8, 2 * Hkv * 128]
-    void* d_h_ = nullptr;         // BF16 [8, H] residual stream
+    void* d_h_ = nullptr;         // BF16 [16, H] residual stream
+    void* d_h_alt_ = nullptr;     // BF16 [16, H] DSpine ping-pong partner of d_h_ (dspine_config only)
+    void* d_ing_args_ = nullptr;  // I32  [2 * ingest slices] {pos0 + 8 s, 0} (XE_DF_KV_INT8=1)
+    int* h_ing_args_ = nullptr;   // pinned mirror of d_ing_args_
     void* d_norm_ = nullptr;      // BF16 [8, H]
     void* d_qkv_ = nullptr;       // BF16 [8, (Hq + 2 Hkv) * 128]
     void* d_q_ = nullptr;         // BF16 [8, Hq, 128]
@@ -149,7 +165,9 @@ private:
 
     static constexpr int kMaxSplits = 16;
     static constexpr int kMaxBlock = 16;
-    int draft_block_ = 0; // XE_G4DF_BLOCK: 0 = anchor + K rows
+    int draft_block_ = 0; // XE_G4DF_BLOCK or XE_DF_B16=1: 0 = anchor + K rows
+    bool b16_ = false;    // XE_DF_B16=1: draft the full trained block, up to 16 rows
+    bool kv_i8_ = false;  // XE_DF_KV_INT8=1: INT8 context rings with FP32 per-(slot, kv head) scales
 
     void load_config(const std::string& draft_dir);
     void load_kernels(const std::string& kernel_dir);

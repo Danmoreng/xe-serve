@@ -29,9 +29,10 @@ TARGETS = [
     ("qwen3_gdn", "qwen3_gdn.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      15, True, None),
+    # 12 = 11 + the DSpine injection epilogue dflash2_add_rmsnorm_inj_bf16 (hybrid and Gemma-4 drafters).
     ("qwen3_dflash2", "qwen3_dflash2.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     11, True, None),
+     12, True, None),
     ("qwen3_verify_shared_kv", "qwen3_verify_shared_kv.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      1, True, None),
@@ -43,14 +44,16 @@ TARGETS = [
      11, True, None),
     ("qwen4_dflash2", "qwen4_dflash2.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     20, True, None),
+     24, True, None),
     ("qwen4_dflash2_decode128", "qwen4_dflash2.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
-     20, False, (
+     24, False, (
          "q4df_taps_gather_dev_bf16", "q4df_ctx_kv_norm_rope_store_dev_bf16",
+         "q4df_ctx_kv_norm_rope_store_dev_i8",
          "q4df_taps_gather_actq8_dev", "q4df_rmsnorm_actq8",
          "q4df_gconv_pre_actq8", "q4df_silu_mul_actq8",
          "q4df_attn_merge_actq8", "q4df_gconv_post_add_rmsnorm_bf16",
+         "q4df_gconv_post_add_rmsnorm_inj_bf16",
          "q4df_i8_dpas_m8_",
      )),
     # Loaded only for the drafter XMX/W4 switches; install.sh still requires it in every pack.

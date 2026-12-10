@@ -1643,7 +1643,8 @@ static int run_qwen3_dflash2_session(xe2::Qwen3HybridEngine& engine,
     int total_drafted = 0;
     int spec_rounds = 0;
     int total_accepted = 0;
-    int reached[8] = {0}, acc_d[8] = {0}, k_hist[8] = {0};
+    // Indexed by draft depth and by k: a block_size 9..16 drafter drafts up to 15 per round.
+    int reached[xe2::kQ3MaxVerifyRows] = {0}, acc_d[xe2::kQ3MaxVerifyRows] = {0}, k_hist[xe2::kQ3MaxVerifyRows] = {0};
     double draft_ms = 0.0, verify_ms = 0.0, sample_ms = 0.0, commit_ms = 0.0;
     bool hit_eos = false;
     emit_token_if_cb(io, first_tok, hit_eos, is_eos(first_tok), stop_on_eos);
@@ -1795,7 +1796,7 @@ static int run_qwen3_dflash2_session(xe2::Qwen3HybridEngine& engine,
         if (k > 0) spec_rounds += 1;
         total_accepted += n_acc;
         k_hist[k] += 1;
-        for (int d = 0; d < k && d < 8; ++d) {
+        for (int d = 0; d < k && d < xe2::kQ3MaxVerifyRows; ++d) {
             if (d <= n_acc) reached[d] += 1;
             if (d < n_acc)  acc_d[d] += 1;
         }
@@ -1857,7 +1858,7 @@ static int run_qwen3_dflash2_session(xe2::Qwen3HybridEngine& engine,
                         verify_ms / std::max(1, decode_steps),
                         sample_ms / std::max(1, decode_steps),
                         commit_ms / std::max(1, decode_steps));
-            for (int d = 0; d < k_max && d < 8; ++d) {
+            for (int d = 0; d < k_max && d < xe2::kQ3MaxVerifyRows; ++d) {
                 std::printf(" d%d=%d/%d(%.0f%%)", d, acc_d[d], reached[d],
                             reached[d] > 0 ? 100.0 * acc_d[d] / reached[d] : 0.0);
             }
@@ -5211,7 +5212,7 @@ static void print_usage() {
         "                                       int8 ~2.0x, manifold_5b ~3.1x, int4 ~3.6x, manifold_4b ~3.9x, manifold_3b ~5.1x, manifold_2b ~7.5x.\n"
         "                                       Qwen3.5/3.8 hybrid: bf16|int8)\n"
         "           [--dflash2 <drafter_dir> [--dflash2-lmhead <c_int4.safetensors>] [--draft-k 1..15]] (also capped by the drafter's block_size - 1)\n"
-        "           [--dflash [drafter_dir] [--dflash-k 1..15] [--dflash-vocab-map <ids.i32|auto>]] (alias --dflash-model; Qwen4 MoE up to 15, Qwen3.5/3.8 hybrid & dense Gemma-4 1..7)\n"
+        "           [--dflash [drafter_dir] [--dflash-k 1..15] [--dflash-vocab-map <ids.i32|auto>]] (alias --dflash-model; Qwen4 MoE and Qwen3.5/3.8 hybrid up to block_size - 1 <= 15, dense Gemma-4 1..7)\n"
         "           [--dspark 1..7] [--suffix-draft 1..15] [--prefill-chunk N (Qwen4 MoE up to 8192; Qwen3.5 hybrid and Gemma-4 E4B up to 4096, default auto)] [--int8-lm-head] [--bf16-hc] [--bf16-head] [--mtp-k 0..7] [--mtp-model <dir>] [--mtp-weights <file_or_dir>] [--lora <adapter_dir>] [--lora-scale <float>] [--no-mtp] [--vram-cap <GiB>] [--vram-reserve-mb N] [--moe-cache-slots <N|auto|off>] [--moe-cache-policy global|per-layer|rrip] [--moe-host-gb <GiB|auto>] [--prefix-cache-mb N] [--no-prefix-cache] [--no-update-check]\n           [--reasoning-effort off|low|high|xhigh] [--thinking-token-budget <N>] [--no-think]\n"
         "           [--chat <text> [--system <text>] | --prompt <text> | --prompt-ids <csv> | --prompt-file <path>]\n"
         "           [--max-tokens 128] [--greedy | --temp T --top-p P --top-k K --seed S]\n"
