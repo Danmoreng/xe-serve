@@ -78,6 +78,7 @@ Every request check that can fail (grammar compile, tool schema, `max_tokens`, p
 
 ### D. Added
 
+- **Stateful Responses.** Builds with this feature retain opted-in turns in memory and accept delta requests with `previous_response_id`. The client opts in with `store: true`. See the [README](../README.md#stateful-responses) for the API behavior and the [CLI reference](CLI-REFERENCE.md#stateful-responses) for retention, workspace, and vision-cache limits.
 - **`--vision-residency vram|ram`** (issue `#81`, `@pamidur`). `ram` keeps the 851.8 MiB of Qwen4 ViT weights in host RAM and streams one group at a time through a 58.5 MiB VRAM arena while an image encodes. `vram` stays the default. Measured on `1× B70` (`XeBit4.9`, `--max-seq 32768`, one 416×288 image, 2 runs): same output tokens (`ndiff = 0`), 795 MiB more free VRAM, about +72 ms per image that reaches the encoder.
 - **Runtime PEFT LoRA on `lm_head`** (issue `#82`, `@vogeligor-oss`). `--lora` now accepts `lm_head.lora_{A,B}`. The delta runs in FP32 logits space after the unchanged head. Without an `lm_head` adapter, the launched kernels are the same as before.
 - **llama-swap-compatible `timings` fields** (PR `#75`, `@celendis`): `cache_n`, `draft_n`, `draft_n_accepted`, `draft_rounds`. `prompt_n` now counts processed tokens (`prompt_tokens - cached_tokens`), so `prompt_n + cache_n == prompt_tokens`.

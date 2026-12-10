@@ -185,6 +185,8 @@ An unavailable ID returns HTTP 404 with `previous_response_not_found`. This incl
 
 Set any history capacity to zero to disable history, set TTL to zero to disable expiration, or set the vision cache capacity to zero to disable embedding reuse while keeping vision available. Flags override the corresponding environment values. Invalid values stop startup. The server prints the effective limits and exposes aggregate occupancy, hits, misses, evictions, and rejections on `/metrics`.
 
+The [CLI reference](docs/CLI-REFERENCE.md#stateful-responses) lists the accepted ranges for these settings.
+
 The server uses up to `max(8, 4 × --max-concurrent)` HTTP workers. Before translating a stateful request, it reserves four times the estimated JSON size of the expanded input and current request options. That estimate includes headroom for chat translation, image decoding, and history pinned by the request. The reservation lasts through queueing and generation. For example, two stateful inputs at the default 128 MiB cap nearly fill the default 1,024 MiB workspace budget, even with eight workers. HTTP 413 `request_too_large` means the request exceeds a size limit. HTTP 503 `response_history_busy` means other requests currently hold the available budget. These are accounting limits. Request parsing, stateless requests, unrelated caches, and backend allocations also affect process RSS.
 
 ### Privacy and lifetime
