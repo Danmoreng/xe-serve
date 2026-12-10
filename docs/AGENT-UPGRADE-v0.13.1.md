@@ -96,7 +96,7 @@ The direct OpenAI-shaped spellings are `thinking_token_budget`, `reasoning_budge
 - `gemma4_text` checkpoints now use the Gemma-4 family path everywhere instead of falling back to the generic chat template and `<think>` handling.
 - If the serve path or vocabulary cannot enforce a positive budget, the response is HTTP 400 before any header, including with `stream: true`. Example: a Llama-3 vocabulary without single-token reasoning tags.
 - A positive `--thinking-token-budget` that cannot be applied stops startup. The REPL now honors `--thinking-token-budget` on every supported engine; before `v0.13.1` it ignored the flag, including on Qwen4. A positive budget with `--prompt-ids` and no tokenizer now fails instead of being dropped.
-- Speed limit copied from the changelog: a budgeted request on Gemma-4 (DFlash, MTP), Qwen3.5 (DFlash-2, MTP) and Inkling-2 (DSpark) decodes serially. Suffix drafting on these engines waits until the reasoning block has closed; on Gemma-4, where a new block can open, it stays off for the whole request.
+- Speed limit copied from the changelog: a budgeted request on Gemma-4 (DFlash, MTP), Qwen3.5 (DFlash-2, MTP) and Inkling-2 (DSpark) and NemotronH (DFlash) decodes serially. Suffix drafting on these engines waits until the reasoning block has closed; on Gemma-4, where a new block can open, it stays off for the whole request.
 
 ---
 
@@ -111,7 +111,7 @@ This table was checked against the `v0.13.1` integration-branch code, not copied
 | explicit `--prefix-cache` or positive `--prefix-cache-mb` | startup error: no Mamba state snapshots (`--prefix-cache-mb 0` is only the zero/no-op spelling) |
 | CLI `--dflash` with a valid drafter | accepted, opt-in, one sequence; `--dflash-k` must be `1..7` |
 | `--dflash` in `serve` | startup error: `serve` does not support DFlash and would otherwise ignore it |
-| `--dflash` when no drafter directory resolves, a wrong-depth drafter, `--dflash-k` outside `1..7`, or `--dflash-vocab-map` | startup error |
+| `--dflash` without an explicit drafter directory, a wrong-depth drafter, `--dflash-k` outside `1..7`, or `--dflash-vocab-map` | startup error |
 | logprobs, `--dump-logits`, structured output, or a thinking-budget request with CLI `--dflash` | serial decode without loading the drafter |
 | `--mtp-k > 0`, `--loop`, `--ngram-table` | startup error: those speculative paths are not supported |
 | `--dflash2` or `--dspark` | startup error from the family/feature validation |
@@ -150,7 +150,7 @@ Relevant CPU coverage in this checkout:
 - `tests/test_nemotron_h_chat_cpu.cpp` — chat-template token ids against the oracle fixture (needs a NemotronH model directory).
 - `tests/test_nemotron_h_cli_cpu.cpp` — CLI validation, the `serve` DFlash refusal, serial bypasses, prompt chunks and round depth.
 - `tests/test_nemotron_h_dflash_cpu.cpp` — drafter config validation and the checkpoint-scoped plain-RoPE override.
-- `tests/test_nemotron_h_logit_gate_cpu.cpp` — the 5-prompt logit-gate manifest and threshold rules.
+- `tests/test_nemotron_h_logit_gate_cpu.py` — the 5-prompt logit-gate manifest and threshold rules.
 - `tests/test_sampler_nucleus_topk_cpu.cpp` — GPU top-64/top-p equivalence, tie and mass-rounding refusal cases.
 - `tests/test_thinking_budget_families_cpu.cpp`, `tests/test_thinking_budget_cpu.cpp` and `tests/test_http_boundary_cpu.cpp` — budget application/refusal and protocol boundary behavior.
 
