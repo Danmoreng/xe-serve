@@ -380,6 +380,9 @@ Qwen3HybridEngine::Qwen3HybridEngine(L0Runtime& l0, const std::string& kernel_di
                                      const std::string& mtp_weights_path)
     : l0_(l0), max_seq_(max_seq), kv_quant_(kv_quant), shard_(shard), model_dir_(model_dir), mtp_weights_path_(mtp_weights_path) {
     auto t0 = std::chrono::steady_clock::now();
+    exact_verify_ = env_flag_on("XE_Q3_VERIFY_EXACT");
+    if (exact_verify_ && shard_.size != 1)
+        throw std::runtime_error("XE_Q3_VERIFY_EXACT requires one GPU");
     load_kernels(kernel_dir);
     load_config_and_weights(model_dir, kernel_dir);
     alloc_scratch_and_kv(prefill_chunk, auto_vram_bytes);
@@ -1303,11 +1306,13 @@ void Qwen3HybridEngine::launch_dense_linear_prequant(const Q3PackedLinear& lin, 
 
 // One projection. q3_plan_linear picks the path; a verify batch of any M up to 16 is one activation-quantize launch
 // plus one XMX launch that reads the weights once.
-void Qwen3HybridEngine::launch_dense_linear(const Q3PackedLinear& lin, void* x, void* out, int M) {
+void Qwen3HybridEngine::launch_dense_linear(const Q3PackedLinear& lin, void* x, void* out, int M,
+                                           bool simt_verify) {
     void* signs = lin.signs;
     const bool b3 = lin.bits == 3;
     const bool had64 = lin.had_block == 64;
-    const Q3LinearPlan plan = q3_plan_linear(M, lin.bits, lin.K, max_decode_batch_, verify_w4a8_, use_dpas_m1_);
+    const Q3LinearPlan plan = simt_verify ? Q3LinearPlan{Q3Gemm::SimtPerRow, 0, M}
+                                        : q3_plan_linear(M, lin.bits, lin.K, max_decode_batch_, verify_w4a8_, use_dpas_m1_);
 
     if (plan.kind == Q3Gemm::SimtPerRow) {
         const uint32_t gx = (uint32_t)((lin.N + 31) / 32);
@@ -1504,7 +1509,7 @@ void Qwen3HybridEngine::enqueue_reduce_scatter(void* buf, int M) {
 // BCS overlap, compute peer-owned rows first and transfer them on BCS while CCS
 // projects our own rows, hiding PCIe reduce-scatter traffic behind XMX compute.
 void Qwen3HybridEngine::launch_row_proj_and_comm(const Q3PackedLinear& lin, void* x, void* out, int M,
-                                                 bool prequant, bool sp) {
+                                                 bool prequant, bool sp, bool simt_verify) {
     static const bool allow_rs_overlap = [] {
         const char* e = std::getenv("XE_Q3_RS_OVERLAP");
         return !(e && std::strcmp(e, "0") == 0);
@@ -1536,7 +1541,7 @@ void Qwen3HybridEngine::launch_row_proj_and_comm(const Q3PackedLinear& lin, void
         return;
     }
     if (prequant) launch_dense_linear_prequant(lin, out, M);
-    else          launch_dense_linear(lin, x, out, M);
+    else          launch_dense_linear(lin, x, out, M, simt_verify);
     if (sp) enqueue_reduce_scatter(out, M);
     else    enqueue_allreduce(out, M);
 }
@@ -1555,10 +1560,11 @@ void Qwen3HybridEngine::enqueue_gather(int M) {
 
 // Both ranks need all normalized rows for their column-parallel projection. The
 // copy engine sends owned rows while CCS projects those very rows (read/read).
-void Qwen3HybridEngine::launch_from_norm(const Q3PackedLinear& lin, void* out, int M, bool gather) {
+void Qwen3HybridEngine::launch_from_norm(const Q3PackedLinear& lin, void* out, int M, bool gather,
+                                        bool simt_verify) {
     if (!gather || !tp_.overlap || M % 256 != 0) {
         if (gather) enqueue_gather(M);
-        launch_dense_linear(lin, d_norm_, out, M);
+        launch_dense_linear(lin, d_norm_, out, M, simt_verify);
         return;
     }
     const int rank = shard_.rank, H = local_.H;
@@ -1612,6 +1618,8 @@ void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm
     l0_.launch(k_embed_, (uint32_t)((H + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
                embed_tokens_, tokens, d_hidden_, H, emb_scale);
 
+    // Match the serial FP32 dot products when verifying a greedy draft.
+    const bool simt_verify = is_verify && exact_verify_;
     int commit_flag = is_verify ? 0 : 1;
     const bool chunked_gdn = !is_verify && wy_sub_ > 0 && M >= 64;
     const bool sp = tp_.active_sp;
@@ -1668,21 +1676,21 @@ void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm
             if (lw.ab_fused) {
                 qkvz_stride = c_qkv_ + hv_d + 2 * Hv;
                 if (fuse_in) launch_dense_linear_prequant(lw.in_proj_qkvz, d_qkvz_, M);
-                else         launch_from_norm(lw.in_proj_qkvz, d_qkvz_, M, sp && l > 0);
+                else         launch_from_norm(lw.in_proj_qkvz, d_qkvz_, M, sp && l > 0, simt_verify);
                 ab_ptr = static_cast<uint16_t*>(d_qkvz_) + (c_qkv_ + hv_d);
                 ab_stride = qkvz_stride;
                 conv_ab_off = c_qkv_ + hv_d;
                 conv_ab_dim = 2 * Hv;
             } else {
-                launch_from_norm(lw.in_proj_qkvz, d_qkvz_, M, sp && l > 0);
+                launch_from_norm(lw.in_proj_qkvz, d_qkvz_, M, sp && l > 0, simt_verify);
                 ab_ptr = is_verify ? lw.ab_save : d_ab_;
-                launch_dense_linear(lw.in_proj_ab, d_norm_, ab_ptr, M);
+                launch_dense_linear(lw.in_proj_ab, d_norm_, ab_ptr, M, simt_verify);
             }
 
             const bool fuse_gdn = can_fuse_pre && lw.gdn_out_proj.had_block == 128 && dpas_safe_lin(lw.gdn_out_proj);
             if (chunked_gdn) {
                 enqueue_gdn_chunked(lw, M, ab_ptr, ab_stride, qkvz_stride, fuse_gdn);
-                launch_row_proj_and_comm(lw.gdn_out_proj, d_gdn_y_, d_o_out_, M, fuse_gdn, sp);
+                launch_row_proj_and_comm(lw.gdn_out_proj, d_gdn_y_, d_o_out_, M, fuse_gdn, sp, simt_verify);
             } else {
                 if (is_verify) {
                     l0_.launch(k_gdn_conv_verify_, (uint32_t)((c_qkv_ + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
@@ -1707,11 +1715,11 @@ void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm
                     l0_.launch(k_gdn_norm_gate_, (uint32_t)Hv, (uint32_t)M, 1, 16, 1, 1,
                                d_gdn_o_, d_qkvz_, lw.gdn_norm_w, d_gdn_y_, c_qkv_, qkvz_stride, Hv, cfg_.rms_norm_eps);
                 }
-                launch_row_proj_and_comm(lw.gdn_out_proj, d_gdn_y_, d_o_out_, M, fuse_gdn, sp);
+                launch_row_proj_and_comm(lw.gdn_out_proj, d_gdn_y_, d_o_out_, M, fuse_gdn, sp, simt_verify);
             }
         } else {
             if (fuse_in) launch_dense_linear_prequant(lw.qkv_gate_proj, d_qkv_gate_, M);
-            else         launch_from_norm(lw.qkv_gate_proj, d_qkv_gate_, M, sp && l > 0);
+            else         launch_from_norm(lw.qkv_gate_proj, d_qkv_gate_, M, sp && l > 0, simt_verify);
 
             const bool kv_int8 = kv_quant_ == Q3KvQuant::Int8;
             if (kv_int8) {
@@ -1777,7 +1785,7 @@ void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm
                 l0_.launch(k_attn_gate_mul_, (uint32_t)((Hq * D + 2047) / 2048), (uint32_t)M, 1, 256, 1, 1,
                            d_attn_out_, d_gate_, Hq * D);
             }
-            launch_row_proj_and_comm(lw.attn_o_proj, d_attn_out_, d_o_out_, M, fuse_attn, sp);
+            launch_row_proj_and_comm(lw.attn_o_proj, d_attn_out_, d_o_out_, M, fuse_attn, sp, simt_verify);
         }
 
         const bool fuse_mlp_in = can_fuse_pre && !sp && lw.mlp_gate_up.had_block == 128 &&
@@ -1790,7 +1798,7 @@ void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm
         } else {
             l0_.launch(k_add_rmsnorm_1pw_, (uint32_t)own.count, 1, 1, 256, 1, 1,
                        own_hidden, row_ptr(d_o_out_, own.begin, H), lw.post_attention_layernorm, own_norm, H, cfg_.rms_norm_eps);
-            launch_from_norm(lw.mlp_gate_up, d_mlp_gu_, M, sp);
+            launch_from_norm(lw.mlp_gate_up, d_mlp_gu_, M, sp, simt_verify);
         }
 
         const bool fuse_mlp_act = can_fuse_pre && lw.mlp_down.had_block == 128 &&
@@ -1802,7 +1810,7 @@ void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm
             l0_.launch(k_silu_mul_, (uint32_t)((I + 2047) / 2048), (uint32_t)M, 1, 256, 1, 1,
                        d_mlp_gu_, d_mlp_act_, I);
         }
-        launch_row_proj_and_comm(lw.mlp_down, d_mlp_act_, d_mlp_out_, M, fuse_mlp_act, sp);
+        launch_row_proj_and_comm(lw.mlp_down, d_mlp_act_, d_mlp_out_, M, fuse_mlp_act, sp, simt_verify);
     }
 
     if (!compute_lm_head) {
@@ -1903,6 +1911,8 @@ void Qwen3HybridEngine::invalidate_step_graphs() {
 }
 
 void Qwen3HybridEngine::set_gemm_numerics(bool verify_w4a8, bool dpas_m1) {
+    if (exact_verify_ && (verify_w4a8 || dpas_m1))
+        throw std::runtime_error("Exact Qwen3 verify requires serial SIMT-compatible projection numerics");
     std::vector<Qwen3HybridEngine*> ranks{this};
     ranks.insert(ranks.end(), peers_.begin(), peers_.end());
     for (Qwen3HybridEngine* e : ranks) {
