@@ -446,6 +446,10 @@ Qwen3HybridEngine::Qwen3HybridEngine(L0Runtime& l0, const std::string& kernel_di
         auto w8_transform_module = l0_.load_module(kernel_dir, "qwen4_moe_kernels_decode128",
                                                    "-cl-std=CL3.0 -cl-mad-enable");
         k_q3_fwht_bf16_ = l0_.get_kernel(w8_transform_module, "qwen4_fwht128_bf16");
+        if (!mod_i8_128_) {
+            mod_i8_128_ = l0_.load_module(kernel_dir, "qwen4_i8_tiers_decode128",
+                                         "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt");
+        }
         k_q3_w8_dec_ = l0_.get_kernel(mod_i8_128_, "qwen4_i8_row_decode");
         d_q3_w8_rot_ = l0_.alloc_device((size_t)max_decode_batch_ * local_.q_n() * 2, 64);
     }
