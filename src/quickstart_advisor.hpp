@@ -229,12 +229,12 @@ inline QuickstartPlan build_quickstart_plan(const HardwareInput& in) {
             "xe-serve serve"
             " --model " + p.model_dir +
             " --ngram-table ~/models/Qwen4-35B-A3B-PLE/" + p.ple_file +
-            " --dflash --dflash-k 7 --max-concurrent 16 --kv-quant int8 --max-seq 262144"
+            " --dflash --dflash-k 7 --max-concurrent 4 --kv-quant int8 --max-seq 262144"
             " --prefill-layer-slice 2" +
             (p.low_ram ? nvme_prefix_flags : std::string()) +
             " --port 8000";
-        p.notes.push_back("Full 1M (1,048,576) single-card context: add --kv-quant k8v4 --max-seq 1048576 --no-vision --max-concurrent 1.");
-        p.notes.push_back("Prefix XE_GDN_SSTATE=bf16 to halve GDN recurrent state VRAM (60 -> 30 MiB/slot) for C=16/32.");
+        p.notes.push_back("For peak aggregate throughput at C=16/32 (515-536 tok/s), omit --dflash and run plain --max-concurrent 16 (or 32) with XE_GDN_SSTATE=bf16 (halves GDN state VRAM 60 -> 30 MiB/slot).");
+        p.notes.push_back("Full 1M (1,048,576) single-card allocation fit (measured live to 505K): add --kv-quant k8v4 --max-seq 1048576 --no-vision --max-concurrent 1.");
     } else if (card.id == "b60_24g") {
         p.tier_id = "b60_24g";
         p.tier_label = "1x " + card.card_name;

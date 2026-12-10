@@ -497,6 +497,141 @@ def check_xe_core_contract():
     print(f"[PASS] xe-core v2 contract ({len(headers)} headers, vtables: IDraftPipeline only; {summary})")
 
 
+def check_doc_cli_flags_and_env():
+    """Gate A+D: every --flag in documented xe-serve commands and XE_* env var in active docs must exist in code."""
+    src_blob = ""
+    for p in sorted(glob.glob(f"{ROOT}/src/*.cpp") + glob.glob(f"{ROOT}/src/*.hpp")):
+        src_blob += open(p, errors="ignore").read() + "\n"
+    cli_src = open(f"{ROOT}/src/cli_config.hpp").read() if os.path.exists(f"{ROOT}/src/cli_config.hpp") else ""
+    known_flags = set(re.findall(r'==\s*"--([a-z0-9-]+)"', src_blob))
+    known_flags |= set(re.findall(r'\{"--([a-z0-9-]+)"', src_blob))
+    known_flags |= set(re.findall(r'"([a-z][a-z0-9-]+)"', cli_src))
+    known_flags |= {"help", "version", "json", "vram-gb", "ram-gb", "gpus", "arch", "prebuilt"}
+
+    doc_files = [f"{ROOT}/README.md", f"{ROOT}/AGENTS.md"] + sorted(glob.glob(f"{ROOT}/docs/*.md"))
+    bad_flags = []
+    total_uses = 0
+    for f in doc_files:
+        rel = os.path.relpath(f, ROOT)
+        lines = open(f).read().splitlines()
+        i = 0
+        while i < len(lines):
+            cmd, ln = lines[i], i + 1
+            while cmd.rstrip().endswith("\\") and i + 1 < len(lines):
+                i += 1
+                cmd = cmd.rstrip()[:-1] + " " + lines[i]
+            i += 1
+            m = re.search(r'(?:^|[\s`(|;&/])xe-serve(?:\s|$)(.*)', cmd)
+            if not m:
+                continue
+            prefix = cmd[:m.start()]
+            if re.search(r'--bin\s+\S*$', prefix) or "xe_release_bench.py" in prefix:
+                continue
+            tail = re.split(r'\s(?:&&|\|\||;)\s|`', m.group(1))[0]
+            for fl in re.findall(r'(?<![\w-])--([a-z0-9][a-z0-9-]*)', tail):
+                total_uses += 1
+                if fl not in known_flags:
+                    bad_flags.append(f"{rel}:{ln}: unknown flag --{fl}")
+
+    # Verify XE_* env vars mentioned in current public docs exist in src/ or tools/
+    code_blob = ""
+    for p in glob.glob(f"{ROOT}/src/*") + glob.glob(f"{ROOT}/src/*/*") + glob.glob(f"{ROOT}/tools/*.py") + glob.glob(f"{ROOT}/tools/*.sh"):
+        if os.path.isfile(p):
+            try:
+                code_blob += open(p, errors="ignore").read() + "\n"
+            except OSError:
+                pass
+    known_envs = set(re.findall(r'\b(XE_[A-Z0-9_]+)\b', code_blob))
+    # Allow explicit documented placeholder/example patterns
+    known_envs |= {"XE_SERVE_VERSION", "XE_PREFILL_TRACE"}
+    active_docs = [f"{ROOT}/README.md", f"{ROOT}/AGENTS.md"]
+    ver_m = re.search(r'XE_SERVE_VERSION\s+"([^"]+)"', open(f"{ROOT}/src/version.hpp").read())
+    if ver_m:
+        ug = f"{ROOT}/docs/AGENT-UPGRADE-v{ver_m.group(1)}.md"
+        if os.path.exists(ug):
+            active_docs.append(ug)
+    bad_envs = []
+    for f in active_docs:
+        rel = os.path.relpath(f, ROOT)
+        for ln, line in enumerate(open(f).read().splitlines(), 1):
+            for ev in re.findall(r'\b(XE_[A-Z0-9_]{3,})\b', line):
+                if ev.endswith("_"):
+                    continue
+                if ev not in known_envs:
+                    bad_envs.append(f"{rel}:{ln}: unknown env var {ev}")
+
+    if bad_flags or bad_envs:
+        raise AssertionError(
+            "Doc CLI/env parity failures:\n  " + "\n  ".join((bad_flags + bad_envs)[:40])
+        )
+    print(f"[PASS] Doc CLI flag & env var parity ({total_uses} flag uses across {len(doc_files)} docs, 0 unknown flags/envs)")
+
+
+def check_release_claim_and_sha_hygiene():
+    """Gate B+C: SHA parity across active release docs, no greedy headline tok/s, VRAM-cap provenance, bench version compare."""
+    ver_src = open(f"{ROOT}/src/version.hpp").read()
+    ver = re.search(r'XE_SERVE_VERSION\s+"([^"]+)"', ver_src).group(1)
+    inst_src = open(f"{ROOT}/install.sh").read()
+    sha_m = re.search(r'KERNELS_SHA256="([0-9a-f]{64})"', inst_src)
+    assert sha_m, "install.sh missing KERNELS_SHA256"
+    pack_sha = sha_m.group(1)
+
+    bad = []
+    # 1. Check kernel-pack SHA consistency in README, upgrade guide, and top CHANGELOG section
+    changelog = open(f"{ROOT}/CHANGELOG.md").read()
+    top_cl = changelog.split("\n## [")[1] if "\n## [" in changelog else changelog
+    sha_targets = [
+        ("README.md", open(f"{ROOT}/README.md").read()),
+        (f"docs/AGENT-UPGRADE-v{ver}.md", open(f"{ROOT}/docs/AGENT-UPGRADE-v{ver}.md").read() if os.path.exists(f"{ROOT}/docs/AGENT-UPGRADE-v{ver}.md") else ""),
+        ("CHANGELOG.md (top release)", top_cl),
+    ]
+    for label, text in sha_targets:
+        for found_sha in re.findall(r'xe-serve-kernels-v[0-9.]+[^\n]*?([0-9a-f]{64})|SHA-256[^`\n]*`([0-9a-f]{64})`', text):
+            val = found_sha[0] or found_sha[1]
+            if val and val != pack_sha:
+                bad.append(f"{label}: stale kernel-pack SHA {val[:12]}... (expected {pack_sha[:12]}...)")
+
+    # 2. Check no greedy headline tok/s and explicit VRAM-cap sim labeling in active docs
+    greedy_guard = re.compile(r'ndiff|parity|exact|NEVER|strictly|archival|retracted|fallback|verify', re.IGNORECASE)
+    vram_cap_guard = re.compile(r'sim|simulation|capped[- ]B70|not native|fit-verified|fit-derived', re.IGNORECASE)
+    hygiene_targets = [
+        ("README.md", open(f"{ROOT}/README.md").read()),
+        ("AGENTS.md", open(f"{ROOT}/AGENTS.md").read()),
+        ("CHANGELOG.md (top release)", top_cl),
+    ]
+    if os.path.exists(f"{ROOT}/docs/AGENT-UPGRADE-v{ver}.md"):
+        hygiene_targets.append((f"docs/AGENT-UPGRADE-v{ver}.md", open(f"{ROOT}/docs/AGENT-UPGRADE-v{ver}.md").read()))
+    for label, text in hygiene_targets:
+        for ln, line in enumerate(text.splitlines(), 1):
+            if "tok/s" in line and re.search(r'\b(greedy|--greedy|temp\s*=\s*0)\b', line, re.IGNORECASE):
+                if not greedy_guard.search(line):
+                    bad.append(f"{label}:{ln}: greedy tok/s headline without parity/NEVER guard: {line.strip()[:120]}")
+            if re.search(r'\b(B570|B580|B50|B60)\b', line) and re.search(r'--vram-cap|\b11\.2\s*Gi?B?\b|\b9\.2\s*GiB\b|\b15\.0\s*GiB\b', line):
+                if not vram_cap_guard.search(line):
+                    bad.append(f"{label}:{ln}: VRAM-cap run missing explicit sim/capped-B70 provenance label: {line.strip()[:120]}")
+
+    # 3. Verify xe_release_bench.py uses integer tuple version comparison (0.9.0 < 0.14.0)
+    bench_py = f"{ROOT}/tools/xe_release_bench.py"
+    if os.path.exists(bench_py):
+        bench_src = open(bench_py).read()
+        if 'version >= "0.' in bench_src:
+            bad.append("tools/xe_release_bench.py: string version compare (use version_tuple)")
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("_xe_release_bench_gate", bench_py)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        if not hasattr(mod, "version_tuple"):
+            bad.append("tools/xe_release_bench.py: missing version_tuple helper")
+        else:
+            vt = mod.version_tuple
+            if not (vt("0.9.0") < vt("0.13.0") < vt("0.14.0") and vt("v0.14.0") == (0, 14, 0)):
+                bad.append("tools/xe_release_bench.py: version_tuple ordering failed for 0.9.0 < 0.13.0 < 0.14.0")
+
+    if bad:
+        raise AssertionError("Release claim & SHA hygiene failures:\n  " + "\n  ".join(bad[:30]))
+    print(f"[PASS] Release claim, SHA parity ({pack_sha[:12]}...), VRAM-cap provenance & bench version gate")
+
+
 if __name__ == "__main__":
     check_macro_self_shadowing()
     check_kernel_abi()
@@ -509,4 +644,6 @@ if __name__ == "__main__":
     check_tests_wired_into_ci()
     check_spdx_headers()
     check_xe_core_contract()
+    check_doc_cli_flags_and_env()
+    check_release_claim_and_sha_hygiene()
     print("ALL STATIC STABILITY GATES PASSED!")

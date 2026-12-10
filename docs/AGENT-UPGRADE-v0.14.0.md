@@ -36,13 +36,16 @@ Release page: <https://github.com/SergiioB/xe-serve/releases/tag/v0.14.0>
 Before upgrading, capture a baseline receipt on your current `xe-serve` (`v0.13.0` or earlier) with **real model-card sampling** (`temp=1.0, top_p=0.95, top_k=20, seed=42`), then run the same command after upgrading to `v0.14.0` and print the side-by-side comparison (throughput, `p99 TBT`, VRAM, and max context capacity):
 
 ```bash
-# 1. BEFORE upgrading (on your current v0.13.0 install)
-python3 tools/xe_release_bench.py run \
+# 1. BEFORE upgrading (fetch the new bench script while your v0.13.0 binary is still installed)
+git fetch origin
+git show origin/main:tools/xe_release_bench.py > /tmp/xe_release_bench.py
+python3 /tmp/xe_release_bench.py run \
+  --bin ./build/xe-serve \
   --model /models/Qwen4-35B-A3B-XeBit4.9 \
   [--dflash /models/Qwen4-35B-A3B-Dflash2] \
   --profile standard --out before_v013.json
 
-# 2. Upgrade to v0.14.0
+# 2. Upgrade to v0.14.0 (binary + 78-file AOT kernel pack)
 git pull --ff-only && ./install.sh --install-bin
 
 # 3. AFTER upgrading (on v0.14.0)
@@ -59,35 +62,47 @@ Reference `v0.13.0 -> v0.14.0` receipt on `1× Arc Pro B70` (`Qwen4-35B-A3B-XeBi
 
 | Scenario | `v0.13.0` | `v0.14.0` | Delta | Notes |
 |---|---:|---:|---:|---|
-| Serial Decode (sampled) | `128.94 tok/s` | **`132.09 tok/s`** | **`+2.44%`** | M3 XMX default ON + fast MoE fix |
+| Serial Decode (sampled) | `128.94 tok/s` | **`132.09 tok/s`** | **`+2.44%`** | M3 XMX default ON (`pos <= 2048`) + fast MoE fix |
 | MTP-K2 Speculative (sampled) | `173.82 tok/s` | **`174.85 tok/s`** | `+0.59%` | real sampled trajectory (`n=2` code prompt) |
-| DFlash-2 K=7 Speculative (sampled) | `170.80 tok/s` | **`183.54 tok/s`** | **`+7.46%`** | `n=2` code prompt (`177.8–189.3`; overlaps MTP) |
-| Long-Ctx `k8v4` (`1M`-fit) | unsupported | **`8,883.2 tok/s` pre / `117.02` dec** | **new** | `18.82 GiB` VRAM (`-440 MiB` vs INT8 @ 8K) |
+| DFlash-2 K=7 Speculative (sampled) | `170.80 tok/s` | **`183.54 tok/s`** | **`+7.46%`** | whole-release delta (`n=2`, ranges overlap MTP) |
+| Long-Ctx INT8 Prefill (19K, `n=1`) | `9,480.0 tok/s` | `9,096.0 tok/s` | `-4.05%` | single-run `n=1` delta; full `4K→256K` INT8 curve is `+24% @ 4K`, flat `16K–256K` |
+| Long-Ctx `k8v4` (`1M`-fit) | unsupported | **`8,883.2 tok/s` pre / `117.02` dec** | **new** | `18.82 GiB` VRAM (`-440 MiB` vs INT8 @ 8K; `6–7%` slower prefill than INT8) |
 | Long-Ctx BF16 GDN `S_state` | unsupported | **`9,519.7 tok/s` pre / `123.80` dec** | **new** | `2.0x` less GDN state VRAM (`60 -> 30 MiB/slot`) |
-| Concurrent Serve Plain (`C=8`, sampled) | `348.58 tok/s` | **`342.09 tok/s`** | `-1.86%` | plain batching stays fastest for sampled `C=8` |
-| Concurrent Serve DFlash Swarm (sampled) | `237.53 tok/s` (`C=4`) | **`259.06 tok/s`** (`C=8`) | **`+9.06%`** | unlocks `C=5..16` DFlash swarm (capped at `C=4` in `v0.13.0`) |
-| 8K Prefill Decode Stall (`p99 TBT`) | `118.5 ms` (no slice) | **`12.8 ms`** (`--prefill-layer-slice 2`) | **`9.25x` lower** | worst stall `280.5 -> 18.4 ms` (`15.2x` lower) |
+| Prefix Cache Warm Return (`TTFT`) | `205.3 ms` | `227.3 ms` | `+10.7%` | slower warm TTFT in `v0.14.0` standard bench arm |
+| Concurrent Serve Plain (`C=8`, sampled) | `348.58 tok/s` (`p95 28.7 ms`) | **`342.09 tok/s`** (`p95 41.6 ms`) | `-1.86%` (`+45%` p95) | plain `C=16/32` scales to `515.2 / 536.1 tok/s` (`+13.7% / +12.1%`) |
+| Concurrent Serve DFlash Swarm (sampled) | `237.53 tok/s` (`C=4`) | **`259.06 tok/s`** (`C=8`) | **`+9.06%`** | unlocks `C=5..16` DFlash (`329.7 tok/s` @ `C=16`); use plain for `C>=8` peak throughput |
+| Concurrent Prefill Decode Stall (`p99 TBT`) | `118.5 ms` (no slice) | **`12.8 ms`** (`--prefill-layer-slice 2`) | **`9.25x` lower** | worst stall `280.5 -> 18.4 ms` (`15.2x` lower) |
 
 ### VRAM, Memory & Context Capacity Summary (`v0.14.0`)
 
 | Area | Before (`v0.13.0`) | After (`v0.14.0`) | Benefit |
 |---|---|---|---|
-| **Single-card Qwen4 max context** (`32 GB` B70, `XeBit4.9`) | `526K` (BF16) / `991K` (INT8) | **`1,048,576` (`1M`)** via `--kv-quant k8v4` | Full `1M` context on 1 GPU with native XMX prefill (`10.3K tok/s`) |
-| **GDN recurrent `S_state` VRAM** (`Qwen4`) | `60.0 MiB / slot` (FP32) | **`30.0 MiB / slot`** (`XE_GDN_SSTATE=bf16`) | **`2.0x` reduction** (`-480 MiB` @ `C=16`, `-960 MiB` @ `C=32`, `+5.1%` @ 65K) |
-| **Cold session prefix retention** (`Qwen4`) | Evicted once Tier-2 RAM fills | **Tier-3 NVMe `XEP3 v1` (`O_DIRECT`)** | Zero extra host RAM; `3.11x` faster `61K` return E2E |
+| **Single-card Qwen4 max context** (`32 GB` B70, `XeBit4.9`) | `526K` (BF16) / `991K` (INT8) | **`1,048,576` (`1M`)** allocation fit via `--kv-quant k8v4` | Full `1M` allocation fit on 1 GPU (measured live to `505K`) |
+| **GDN recurrent `S_state` VRAM** (`Qwen4`) | `60.0 MiB / slot` (FP32) | **`30.0 MiB / slot`** (`XE_GDN_SSTATE=bf16`) | **`2.0x` reduction** (`-480 MiB` @ `C=16`, `-960 MiB` @ `C=32`, exact parity) |
+| **Cold session prefix retention** (`Qwen4`) | Evicted once Tier-2 RAM fills | **Tier-3 NVMe `XEP3 v1` (`O_DIRECT`)** | Zero extra host RAM; `3.11x` faster `61K` return vs full re-prefill |
 | **Gemma-4 prefix cache** (dense, no drafter) | Re-prefill after Tier-1 eviction | **Tier-2 COW 1024-pos blocks (default ON)** | Shared immutable blocks; `4.96x` faster `4.8K` restore |
 | **Llama / Qwen dense KV VRAM** (`d128`) | BF16 KV only | **Zero-spill `--kv-quant int8`** | **`2.0x` KV VRAM reduction** on dense Llama/Qwen models |
-| **TP=2 prefill collective wire bytes** | BF16 (`2 B / elem`) | **INT8 + per-128 scale (`--tp-collective-dtype int8`)** | **`1.94x` less interconnect traffic** (`+9.4%` P2P / `+14.3%` Host-USM) |
+| **TP=2 prefill collective wire bytes** | BF16 (`2 B / elem`) | **INT8 + per-128 scale (`--tp-collective-dtype int8`)** | **`1.94x` computed wire-byte cut** (`+9.4%` P2P / `+14.3%` Host-USM prefill) |
 
 ---
 
-## 2. Read This First: Behaviour Changes
+## 2. Read This First: Behaviour Changes & Migration Gotchas (`v0.13.0 → v0.14.0`)
 
-1. **XMX BF16 decode attention is now default ON.** Qwen4 full-attention decode uses `attn_gqa_xmx_d256` when the shape is eligible. Set `XE_ATTN_XMX=0` to roll back to the previous path. The measured integrated serial result is `124.21 -> 129.20 tok/s` (`+4.1%`, `ndiff = 0`); the standalone A/B measurement was `+8.9%`.
-2. **Gemma-4 Tier-2 COW host prefix cache is default ON when no drafter is active.** It applies to dense Gemma-4 serving without `--dflash` or `--mtp-k`. Set `XE_GEMMA4_PREFIX_CACHE=0` or pass `--no-prefix-cache` to disable it. Explicitly forcing `XE_GEMMA4_PREFIX_CACHE=1` with a drafter fails closed.
-3. **Single-pass `M = 9..16` DSpine projection kernels are default ON for supported drafters.** They remove the old two-pass 8-row weight read. Set `XE_DF_M16_PROJ=0` to use the previous sliced path; any value outside the strict boolean spellings fails closed.
-4. **`--kv-quant k8v4` is deliberately narrow.** It is Qwen4 MoE only, one unsharded engine only (`--tp 1`, `--pp 1`), `--max-concurrent 1` only, and text-only (`--no-vision`) because there is no mRoPE KV-store kernel for image prompts.
-5. **Tier-3 NVMe prefix spillover is opt-in.** Nothing writes to disk unless `--prefix-cache-nvme-dir` (or `XE_PREFIX_CACHE_NVME_DIR`) is set. The default remains zero disk I/O and zero writer threads.
+Zero CLI flags or `XE_*` env vars were removed or renamed between `v0.13.0` and `v0.14.0`, but **six subtle defaults and strict parsers changed**. Check these before restarting existing systemd units or Docker Compose stacks:
+
+1. **Kernel pack refresh is mandatory (`25/75 → 26/78` files).** Running a `v0.14.0` binary against a `v0.13.0` `--kernels` directory fails closed at startup. Run `./install.sh --install-bin` (or `bash kernels/build_all.sh`) when upgrading.
+2. **Strict `XE_STRUCTURED_SPEC` spelling (`0` or `1` only — breaking vs `v0.13.0`).** `XE_STRUCTURED_SPEC=true|yes|on` was accepted in `v0.13.0` and now **refuses to start**. Update systemd/env scripts to `XE_STRUCTURED_SPEC=1` (or `0`).
+3. **HTTP `--top-k 0` sampling inheritance.** When a server starts with `--top-k 0` (or `--greedy`), OpenAI HTTP requests that specify `temperature > 0` without passing `"top_k"` now inherit the model card's `top_k` (e.g. `20` on Qwen4) so DFlash-2 stays active. Clients that explicitly want full-vocab sampling (`top_k = 0`) must send `"top_k": 0` in the request JSON.
+4. **Gemma-4 Tier-2 COW host prefix cache is default ON when no drafter is active.** It allocates up to `min(4096 MiB, MemAvailable / 4)` of host RAM (auto-disabled when `MemAvailable < 8 GiB`). On tight `16 GB` RAM hosts, cap or disable it with `XE_GEMMA4_PREFIX_CACHE_MB=1024` or `XE_GEMMA4_PREFIX_CACHE=0` (or `--no-prefix-cache`). Explicitly forcing `XE_GEMMA4_PREFIX_CACHE=1` alongside `--dflash`/`--mtp-k` fails closed.
+5. **Load-time `spillMemSize` gate (SPIR-V fallback users).** Non-`bmg_g21`/`bmg_g31` devices that fall back to `.spv` JIT will now fail closed if the driver JIT spills any required kernel. Use `XE_ALLOW_KERNEL_SPILLS=1` strictly as a diagnostic override and report the logged `[L0] kernel ... spillMemSize=` line.
+6. **Stateful Responses API `store` defaults to `false`.** Unlike OpenAI's default `store: true`, `xe-serve` keeps `store_default=false` so memory stays bounded. Clients using `previous_response_id` must send `"store": true`.
+7. **Other default-ON changes (all with clean rollbacks):**
+   - **XMX BF16 decode attention `d256` (`pos <= 2048`):** default ON; rollback `XE_ATTN_XMX=0`.
+   - **Single-pass `M = 9..16` DSpine projections:** default ON; rollback `XE_DF_M16_PROJ=0`.
+   - **Qwen4 fast MoE decode/verify fix:** default ON; rollback `XE_NO_MOE_DEC_FAST=1`.
+   - **`--kv-quant k8v4`:** Qwen4 MoE only, `--tp 1 --pp 1 --max-concurrent 1 --no-vision`.
+   - **Tier-3 NVMe prefix spillover (`--prefix-cache-nvme-dir`):** opt-in only; default is zero disk I/O and zero writer threads.
+   - **Docker `:latest`:** Compose stacks pinned to `ghcr.io/sergiiob/xe-serve:latest` pick up all `v0.14.0` defaults above; pin `:v0.13.0` if you need to defer migration.
 6. **The main performance opt-ins stay opt-in.** `XE_GDN_SSTATE=bf16`, `--tp-collective-dtype int8` and `XE_STRUCTURED_SPEC=1` are off unless requested.
 7. **The HTTP API surface is versioned.** `/v1/capabilities` now carries schema `v1`; responses carry exactness headers. The session-branch route exists as a reserved API and returns `501` until branching ships.
 
@@ -157,7 +172,7 @@ The best measured p99 inter-token latency reduction is `9.0x` at slice `2`. `v0.
 Qwen4 DFlash-2 gains a row-budgeted multi-slot swarm scheduler: up to 16 concurrent slots and 32 verify rows per round, while each slot's causal span remains within the exact `<= 16`-row verify path. Under real model-card sampling (`T=1.0, P=0.95, K=20, seed=42`, 160 output tokens/slot across distinct prompts on one Arc Pro B70), aggregate DFlash-2 throughput rises from `282.89 tok/s` (`v0.13.0` max `C=4`) to **`329.72 tok/s`** at `C=16` (`+16.55%`, `4x` concurrency), while maintaining bit-exact greedy parity (`C=4 == C=16`, `ndiff = 0`).
 
 Three additional speculative-decoding fixes land in `v0.14.0`:
-- **Independent drafter graph replay:** DFlash-2 propose/ingest graphs replay even when the target runs eager (for example on 10–16 GB MoE-cache cards), unless `--no-graph` / `XE_NO_GRAPH=1` is set (`+1.35%` on B580 `11.2 GiB` cap, `ndiff = 0`).
+- **Independent drafter graph replay:** DFlash-2 propose/ingest graphs replay even when the target runs eager (for example on 10–16 GB MoE-cache cards), unless `--no-graph` / `XE_NO_GRAPH=1` is set (`VRAM-cap sim on B70 (11.2 GiB)`, `ndiff = 0`).
 - **Device-side 16-byte unique-expert popcount (`XE_ADAPTIVE_K_U=1`):** two zero-spill kernels (`qwen4_ue_mark_bitmap`, `qwen4_ue_popcount_clear`) count unique routed experts per step on-device, keeping target graph replay enabled under `XE_ADAPTIVE_K_U=1`.
 - **HTTP `top_k` cliff fix:** OpenAI-compatible HTTP requests that raise `temperature > 0` without passing `top_k` now preserve the model card's `top_k` (e.g. `20` on Qwen4) even when the server started with `--greedy`, and explicit `top_k = 0` or `top_k > 64` HTTP requests stay on DFlash-2 via exact full-vocab Leviathan rejection sampling instead of silently falling back to serial decode.
 - **Gemma-4 BF16 KV XMX drafter attention:** `Gemma4DFlashDrafter` now dispatches `q4df_block_attn_xmx_bf16` / `q4df_block_attn_xmx_m16_bf16` on supported geometries (`XE_G4DF_NO_XMX_ATTN=1` rollback).

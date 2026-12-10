@@ -105,6 +105,14 @@ def parse_version(text: str) -> str:
     return first[0].strip() if first else "unknown"
 
 
+def version_tuple(v: str) -> Tuple[int, int, int]:
+    """Parse semantic version string into an integer (major, minor, patch) tuple."""
+    m = re.match(r"^\s*v?(\d+)\.(\d+)\.(\d+)", v or "")
+    if not m:
+        return (0, 0, 0)
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+
 def probe_binary(bin_path: str) -> Dict[str, Any]:
     """Detect xe-serve version and supported CLI flags without touching GPU."""
     ver_proc = subprocess.run(
@@ -121,7 +129,7 @@ def probe_binary(bin_path: str) -> Dict[str, Any]:
         "nvme_prefix_cache": "--prefix-cache-nvme-dir" in help_txt,
         "tp_collective_dtype": "--tp-collective-dtype" in help_txt,
         "vision_residency": "--vision-residency" in help_txt,
-        "gdn_sstate_bf16": version >= "0.14.0" or "k8v4" in help_txt,
+        "gdn_sstate_bf16": version_tuple(version) >= (0, 14, 0) or "k8v4" in help_txt,
         "dflash_c16": "k8v4" in help_txt and "--prefill-layer-slice" in help_txt,
     }
     return {"bin": bin_path, "version": version, "capabilities": caps}
@@ -233,8 +241,9 @@ def estimate_qwen4_vram_capacity(
     """Compute Qwen4-35B-A3B KV capacity (with 2 MiB paged chunk rounding) & GDN state footprint."""
     if gpu_vram_gib <= 0 or weights_gib <= 0:
         return {}
-    # Account for ~1.0 GiB driver reserve + ~0.55 GiB scratch/arena/GDN/misc overhead.
-    usable_gib = max(0.0, gpu_vram_gib - weights_gib - reserve_gib - 0.55)
+    # Account for ~1.0 GiB driver reserve + ~1.05 GiB scratch/arena/GDN/MTP runtime overhead
+    # (matches test_q4_asymmetric_kv_cpu: INT8 max 991,232 tok vs k8v4 max 1,048,576 tok on 30.30 GiB B70).
+    usable_gib = max(0.0, gpu_vram_gib - weights_gib - reserve_gib - 1.05)
     usable_bytes = int(usable_gib * (1024.0 ** 3))
     kv_layers = num_full_layers + (1 if with_mtp else 0)
     chunk = 2 * 1024 * 1024
@@ -1152,7 +1161,8 @@ def main() -> int:
     p_run.add_argument("--max-seq", type=int, default=32768)
     p_run.add_argument("--mtp-k", type=int, default=2)
     p_run.add_argument("--dflash-k", type=int, default=7)
-    p_run.add_argument("--no-vision", action="store_true", default=True)
+    p_run.add_argument("--no-vision", action="store_true", default=True, help="Disable vision encoder (default)")
+    p_run.add_argument("--with-vision", dest="no_vision", action="store_false", help="Enable vision encoder")
     p_run.add_argument("--vram-cap", type=float, default=0.0)
     p_run.add_argument("--moe-cache-slots", default="")
     p_run.add_argument("--nvme-dir", default="", help="Optional NVMe prefix-cache directory for S7")
