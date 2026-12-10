@@ -21,6 +21,8 @@
 //   7. Per-family rules: drafter rows, drafts per round and INT8 ring bytes for Qwen4, Qwen3 hybrid and Gemma-4.
 //   8. Qwen3 hybrid / Gemma-4 injection schedule: dflash2_add_rmsnorm_inj_bf16 with the ping-pong buffers each
 //      drafter binds gives the reference bits in every work-group order; inj = 0 in place is the plain add.
+//   9. DSpine-M16 projections: strict XE_DF_M16_PROJ parsing (unset/empty/1/0, invalid throws) and exact int32 +
+//      BF16 bit-for-bit parity between single-pass M=9..16 (nosplit, ks8, ks16) and 2x M=8 split slices.
 
 #include "dspine_b16.hpp"
 #include "json_mini.hpp"
@@ -695,6 +697,388 @@ void test_hybrid_gemma_injection() {
           "kernel source: dflash2_add_rmsnorm_inj_bf16 is the host mirror; dflash2_add_rmsnorm_plain_bf16 unchanged");
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// 9. DSpine-M16 single-pass M=9..16 INT8 XMX DPAS projections (XE_DF_M16_PROJ + exact int32/BF16 parity)
+
+void test_m16_proj_env() {
+    struct EnvRestore {
+        bool had = false;
+        std::string orig;
+        EnvRestore() {
+            if (const char* v = std::getenv("XE_DF_M16_PROJ")) {
+                had = true;
+                orig = v;
+            }
+        }
+        ~EnvRestore() {
+            if (had) ::setenv("XE_DF_M16_PROJ", orig.c_str(), 1);
+            else ::unsetenv("XE_DF_M16_PROJ");
+        }
+    } guard;
+
+    ::unsetenv("XE_DF_M16_PROJ");
+    const bool unset_ok = dspine_m16_proj_enabled() && !dspine_m16_proj_explicit_on();
+
+    ::setenv("XE_DF_M16_PROJ", "", 1);
+    const bool empty_ok = dspine_m16_proj_enabled() && !dspine_m16_proj_explicit_on();
+
+    ::setenv("XE_DF_M16_PROJ", "1", 1);
+    const bool one_ok = dspine_m16_proj_enabled() && dspine_m16_proj_explicit_on();
+
+    ::setenv("XE_DF_M16_PROJ", "0", 1);
+    const bool zero_ok = !dspine_m16_proj_enabled() && !dspine_m16_proj_explicit_on();
+
+    bool invalid_throws = true;
+    for (const char* bad : {"true", "false", "yes", "no", "on", "off", "2", "-1", " 1", "1 ", "01", "abc"}) {
+        ::setenv("XE_DF_M16_PROJ", bad, 1);
+        bool threw = false;
+        try {
+            (void)dspine_m16_proj_enabled();
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        if (!threw) invalid_throws = false;
+    }
+
+    check(unset_ok && empty_ok && one_ok && zero_ok,
+          "XE_DF_M16_PROJ: unset/empty -> true (non-explicit), '1' -> true (explicit), '0' -> false");
+    check(invalid_throws, "XE_DF_M16_PROJ: non-{0,1} values throw std::runtime_error (fail-closed)");
+}
+
+enum class M16Variant { Nosplit, Ks8, Ks16 };
+
+// Exact host mirror of q4df_i8_dpas_m8_{nosplit,ks8,ks16} (m in 1..8) returning both int32 sums and BF16 bits.
+void run_m8_oracle(M16Variant var, const int8_t* x, const float* sx, const int8_t* w, const float* ws,
+                   int32_t* acc_out, uint16_t* y_out, int m, int N, int K) {
+    const int n_k64 = K >> 6;
+    const int n_nb = N / 16;
+    if (var == M16Variant::Nosplit) {
+        const int n_wg = (N + 127) / 128;
+        for (int wg = 0; wg < n_wg; ++wg) {
+            for (int sg = 0; sg < 8; ++sg) {
+                const int nb = wg * 8 + sg;
+                if (nb * 16 >= N) continue;
+                for (int lane = 0; lane < 16; ++lane) {
+                    const int col = nb * 16 + lane;
+                    int32_t acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+                    for (int j = 0; j < n_k64; ++j) {
+                        for (int r = 0; r < 8; ++r) {
+                            for (int k = 0; k < 64; ++k) {
+                                const int32_t xv = (r < m) ? (int32_t)x[(size_t)r * K + (size_t)j * 64 + k] : 0;
+                                acc[r] += xv * (int32_t)w[(size_t)col * K + (size_t)j * 64 + k];
+                            }
+                        }
+                    }
+                    const float wsc = ws[col];
+                    for (int r = 0; r < 8; ++r) {
+                        if (r < m) {
+                            acc_out[(size_t)r * N + col] = acc[r];
+                            y_out[(size_t)r * N + col] = dspine_f32_to_bf16((float)acc[r] * sx[r] * wsc);
+                        }
+                    }
+                }
+            }
+        }
+    } else if (var == M16Variant::Ks8) {
+        const int n_wg = (N + 31) / 32;
+        const int j_per = (n_k64 + 7) >> 3;
+        for (int wg = 0; wg < n_wg; ++wg) {
+            int32_t slm[2][8][8][16]{};
+            for (int sg_n = 0; sg_n < 2; ++sg_n) {
+                const int nb = wg * 2 + sg_n;
+                const bool valid_nb = (nb * 16 < N);
+                for (int sk = 0; sk < 8; ++sk) {
+                    const int j0 = sk * j_per;
+                    const int j1 = std::min(j0 + j_per, n_k64);
+                    if (!valid_nb || j0 >= j1) continue;
+                    for (int lane = 0; lane < 16; ++lane) {
+                        const int col = nb * 16 + lane;
+                        int32_t acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+                        for (int j = j0; j < j1; ++j) {
+                            for (int r = 0; r < 8; ++r) {
+                                for (int k = 0; k < 64; ++k) {
+                                    const int32_t xv = (r < m) ? (int32_t)x[(size_t)r * K + (size_t)j * 64 + k] : 0;
+                                    acc[r] += xv * (int32_t)w[(size_t)col * K + (size_t)j * 64 + k];
+                                }
+                            }
+                        }
+                        for (int r = 0; r < 8; ++r) slm[sg_n][sk][r][lane] = acc[r];
+                    }
+                }
+            }
+            for (int sg_n = 0; sg_n < 2; ++sg_n) {
+                const int nb = wg * 2 + sg_n;
+                if (nb * 16 >= N) continue;
+                for (int sk = 0; sk < 8; ++sk) {
+                    if (sk >= m) continue;
+                    for (int lane = 0; lane < 16; ++lane) {
+                        int32_t s = 0;
+                        for (int i = 0; i < 8; ++i) s += slm[sg_n][i][sk][lane];
+                        const int col = nb * 16 + lane;
+                        acc_out[(size_t)sk * N + col] = s;
+                        y_out[(size_t)sk * N + col] = dspine_f32_to_bf16((float)s * sx[sk] * ws[col]);
+                    }
+                }
+            }
+        }
+    } else {
+        const int j_per = (n_k64 + 15) >> 4;
+        for (int nb = 0; nb < n_nb; ++nb) {
+            int32_t slm[16][8][16]{};
+            for (int sk = 0; sk < 16; ++sk) {
+                const int j0 = sk * j_per;
+                const int j1 = std::min(j0 + j_per, n_k64);
+                if (j0 >= j1) continue;
+                for (int lane = 0; lane < 16; ++lane) {
+                    const int col = nb * 16 + lane;
+                    int32_t acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+                    for (int j = j0; j < j1; ++j) {
+                        for (int r = 0; r < 8; ++r) {
+                            for (int k = 0; k < 64; ++k) {
+                                const int32_t xv = (r < m) ? (int32_t)x[(size_t)r * K + (size_t)j * 64 + k] : 0;
+                                acc[r] += xv * (int32_t)w[(size_t)col * K + (size_t)j * 64 + k];
+                            }
+                        }
+                    }
+                    for (int r = 0; r < 8; ++r) slm[sk][r][lane] = acc[r];
+                }
+            }
+            for (int sk = 0; sk < 8; ++sk) {
+                if (sk >= m) continue;
+                for (int lane = 0; lane < 16; ++lane) {
+                    int32_t s = 0;
+                    for (int i = 0; i < 16; ++i) s += slm[i][sk][lane];
+                    const int col = nb * 16 + lane;
+                    acc_out[(size_t)sk * N + col] = s;
+                    y_out[(size_t)sk * N + col] = dspine_f32_to_bf16((float)s * sx[sk] * ws[col]);
+                }
+            }
+        }
+    }
+}
+
+// Exact host mirror of q4df_i8_dpas_m16_{nosplit,ks8,ks16} (M in 1..16): reads each W tile once for both
+// rows 0..7 (y=0) and rows 8..15 (y=8, hardware zero-padded for rows >= M).
+void run_m16_oracle(M16Variant var, const int8_t* x, const float* sx, const int8_t* w, const float* ws,
+                    int32_t* acc_out, uint16_t* y_out, int M, int N, int K) {
+    const int n_k64 = K >> 6;
+    const int n_nb = N / 16;
+    if (var == M16Variant::Nosplit) {
+        const int n_wg = (N + 127) / 128;
+        for (int wg = 0; wg < n_wg; ++wg) {
+            for (int sg = 0; sg < 8; ++sg) {
+                const int nb = wg * 8 + sg;
+                if (nb * 16 >= N) continue;
+                for (int lane = 0; lane < 16; ++lane) {
+                    const int col = nb * 16 + lane;
+                    int32_t acc0[8] = {}, acc1[8] = {};
+                    for (int j = 0; j < n_k64; ++j) {
+                        for (int k = 0; k < 64; ++k) {
+                            const int32_t wv = (int32_t)w[(size_t)col * K + (size_t)j * 64 + k];
+                            for (int r = 0; r < 8; ++r) {
+                                const int32_t x0 = (r < M) ? (int32_t)x[(size_t)r * K + (size_t)j * 64 + k] : 0;
+                                const int32_t x1 = (r + 8 < M) ? (int32_t)x[(size_t)(r + 8) * K + (size_t)j * 64 + k] : 0;
+                                acc0[r] += x0 * wv;
+                                acc1[r] += x1 * wv;
+                            }
+                        }
+                    }
+                    const float wsc = ws[col];
+                    for (int r = 0; r < 8; ++r) {
+                        if (r < M) {
+                            acc_out[(size_t)r * N + col] = acc0[r];
+                            y_out[(size_t)r * N + col] = dspine_f32_to_bf16((float)acc0[r] * sx[r] * wsc);
+                        }
+                    }
+                    for (int r = 0; r < 8; ++r) {
+                        const int row = r + 8;
+                        if (row < M) {
+                            acc_out[(size_t)row * N + col] = acc1[r];
+                            y_out[(size_t)row * N + col] = dspine_f32_to_bf16((float)acc1[r] * sx[row] * wsc);
+                        }
+                    }
+                }
+            }
+        }
+    } else if (var == M16Variant::Ks8) {
+        const int n_wg = (N + 31) / 32;
+        const int j_per = (n_k64 + 7) >> 3;
+        for (int wg = 0; wg < n_wg; ++wg) {
+            int32_t slm[2][8][16][16]{};
+            for (int sg_n = 0; sg_n < 2; ++sg_n) {
+                const int nb = wg * 2 + sg_n;
+                const bool valid_nb = (nb * 16 < N);
+                for (int sk = 0; sk < 8; ++sk) {
+                    const int j0 = sk * j_per;
+                    const int j1 = std::min(j0 + j_per, n_k64);
+                    if (!valid_nb || j0 >= j1) continue;
+                    for (int lane = 0; lane < 16; ++lane) {
+                        const int col = nb * 16 + lane;
+                        int32_t acc0[8] = {}, acc1[8] = {};
+                        for (int j = j0; j < j1; ++j) {
+                            for (int k = 0; k < 64; ++k) {
+                                const int32_t wv = (int32_t)w[(size_t)col * K + (size_t)j * 64 + k];
+                                for (int r = 0; r < 8; ++r) {
+                                    const int32_t x0 = (r < M) ? (int32_t)x[(size_t)r * K + (size_t)j * 64 + k] : 0;
+                                    const int32_t x1 = (r + 8 < M) ? (int32_t)x[(size_t)(r + 8) * K + (size_t)j * 64 + k] : 0;
+                                    acc0[r] += x0 * wv;
+                                    acc1[r] += x1 * wv;
+                                }
+                            }
+                        }
+                        for (int r = 0; r < 8; ++r) {
+                            slm[sg_n][sk][r][lane] = acc0[r];
+                            slm[sg_n][sk][r + 8][lane] = acc1[r];
+                        }
+                    }
+                }
+            }
+            for (int sg_n = 0; sg_n < 2; ++sg_n) {
+                const int nb = wg * 2 + sg_n;
+                if (nb * 16 >= N) continue;
+                for (int sk = 0; sk < 8; ++sk) {
+                    for (int lane = 0; lane < 16; ++lane) {
+                        const int col = nb * 16 + lane;
+                        const float wsc = ws[col];
+                        if (sk < M) {
+                            int32_t s0 = 0;
+                            for (int i = 0; i < 8; ++i) s0 += slm[sg_n][i][sk][lane];
+                            acc_out[(size_t)sk * N + col] = s0;
+                            y_out[(size_t)sk * N + col] = dspine_f32_to_bf16((float)s0 * sx[sk] * wsc);
+                        }
+                        const int r1 = sk + 8;
+                        if (r1 < M) {
+                            int32_t s1 = 0;
+                            for (int i = 0; i < 8; ++i) s1 += slm[sg_n][i][r1][lane];
+                            acc_out[(size_t)r1 * N + col] = s1;
+                            y_out[(size_t)r1 * N + col] = dspine_f32_to_bf16((float)s1 * sx[r1] * wsc);
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        const int j_per = (n_k64 + 15) >> 4;
+        for (int nb = 0; nb < n_nb; ++nb) {
+            int32_t slm[16][16][16]{};
+            for (int sk = 0; sk < 16; ++sk) {
+                const int j0 = sk * j_per;
+                const int j1 = std::min(j0 + j_per, n_k64);
+                if (j0 >= j1) continue;
+                for (int lane = 0; lane < 16; ++lane) {
+                    const int col = nb * 16 + lane;
+                    int32_t acc0[8] = {}, acc1[8] = {};
+                    for (int j = j0; j < j1; ++j) {
+                        for (int k = 0; k < 64; ++k) {
+                            const int32_t wv = (int32_t)w[(size_t)col * K + (size_t)j * 64 + k];
+                            for (int r = 0; r < 8; ++r) {
+                                const int32_t x0 = (r < M) ? (int32_t)x[(size_t)r * K + (size_t)j * 64 + k] : 0;
+                                const int32_t x1 = (r + 8 < M) ? (int32_t)x[(size_t)(r + 8) * K + (size_t)j * 64 + k] : 0;
+                                acc0[r] += x0 * wv;
+                                acc1[r] += x1 * wv;
+                            }
+                        }
+                    }
+                    for (int r = 0; r < 8; ++r) {
+                        slm[sk][r][lane] = acc0[r];
+                        slm[sk][r + 8][lane] = acc1[r];
+                    }
+                }
+            }
+            for (int sk = 0; sk < 16; ++sk) {
+                if (sk >= M) continue;
+                for (int lane = 0; lane < 16; ++lane) {
+                    int32_t s = 0;
+                    for (int i = 0; i < 16; ++i) s += slm[i][sk][lane];
+                    const int col = nb * 16 + lane;
+                    acc_out[(size_t)sk * N + col] = s;
+                    y_out[(size_t)sk * N + col] = dspine_f32_to_bf16((float)s * sx[sk] * ws[col]);
+                }
+            }
+        }
+    }
+}
+
+void test_m16_proj_parity() {
+    struct Shape {
+        const char* name;
+        M16Variant var;
+        int N;
+        int K;
+    };
+    // Exercises all three dispatch regimes including partial WG tails (N%128!=0, N%32!=0) and uneven K splits.
+    const Shape shapes[] = {
+        {"nosplit (N=4112, K=64 tail-only)", M16Variant::Nosplit, 4112, 64},
+        {"nosplit (N=4112, K=192)",          M16Variant::Nosplit, 4112, 192},
+        {"ks8 (N=1040, K=320 <8 splits)",    M16Variant::Ks8,     1040, 320},
+        {"ks8 (N=1040, K=640 uneven)",       M16Variant::Ks8,     1040, 640},
+        {"ks16 (N=512, K=384 <16 splits)",   M16Variant::Ks16,    512,  384},
+        {"ks16 (N=512, K=1280 uneven)",      M16Variant::Ks16,    512,  1280},
+    };
+    constexpr uint16_t kSentinelBf16 = 0xBEEFu;
+    constexpr int32_t kSentinelI32 = 0x5A5A5A5A;
+
+    bool all_exact = true;
+    bool oob_untouched = true;
+    int cases = 0;
+
+    for (const auto& sh : shapes) {
+        std::mt19937 g(0xD516u ^ (uint32_t)(sh.N * 31 + sh.K));
+        std::uniform_int_distribution<int> q(-127, 127);
+        std::uniform_real_distribution<float> sc(0.0005f, 0.08f);
+
+        std::vector<int8_t> w((size_t)sh.N * sh.K);
+        std::vector<float> ws((size_t)sh.N);
+        for (size_t i = 0; i < w.size(); ++i) w[i] = (i % 97 == 0) ? (int8_t)-128 : (int8_t)q(g);
+        for (auto& v : ws) v = sc(g);
+        ws[0] = 0.0f; // zero-scale edge case
+
+        for (const int M : {9, 12, 15, 16}) {
+            std::vector<int8_t> x((size_t)M * sh.K);
+            std::vector<float> sx((size_t)M);
+            for (size_t i = 0; i < x.size(); ++i) x[i] = (i % 89 == 0) ? (int8_t)127 : (int8_t)q(g);
+            for (auto& v : sx) v = sc(g);
+            sx[M - 1] = -sx[M - 1]; // negative scale sign check
+
+            std::vector<int32_t> acc_split((size_t)kQ4DraftMaxRows * sh.N, kSentinelI32);
+            std::vector<uint16_t> y_split((size_t)kQ4DraftMaxRows * sh.N, kSentinelBf16);
+            for_each_row_slice(M, [&](int r0, int m) {
+                run_m8_oracle(sh.var, x.data() + (size_t)r0 * sh.K, sx.data() + r0, w.data(), ws.data(),
+                              acc_split.data() + (size_t)r0 * sh.N, y_split.data() + (size_t)r0 * sh.N,
+                              m, sh.N, sh.K);
+            });
+
+            std::vector<int32_t> acc_m16((size_t)kQ4DraftMaxRows * sh.N, kSentinelI32);
+            std::vector<uint16_t> y_m16((size_t)kQ4DraftMaxRows * sh.N, kSentinelBf16);
+            run_m16_oracle(sh.var, x.data(), sx.data(), w.data(), ws.data(),
+                           acc_m16.data(), y_m16.data(), M, sh.N, sh.K);
+
+            ++cases;
+            if (acc_m16 != acc_split || y_m16 != y_split) all_exact = false;
+            for (int r = M; r < kQ4DraftMaxRows; ++r) {
+                for (int c = 0; c < sh.N; ++c) {
+                    if (acc_m16[(size_t)r * sh.N + c] != kSentinelI32 ||
+                        y_m16[(size_t)r * sh.N + c] != kSentinelBf16) {
+                        oob_untouched = false;
+                    }
+                }
+            }
+        }
+    }
+    check(cases == 24 && all_exact,
+          "DSpine-M16 oracle: single-pass M in {9,12,15,16} matches 2x M=8 split bit-for-bit (int32 + BF16) across nosplit/ks8/ks16");
+    check(oob_untouched, "DSpine-M16 oracle: sentinel rows >= M remain untouched across all shapes");
+
+    std::ifstream f("kernels/qwen4_dflash2.cl");
+    const std::string src((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    check(src.find("kernel void q4df_i8_dpas_m16_nosplit(") != std::string::npos &&
+              src.find("kernel void q4df_i8_dpas_m16_ks8(") != std::string::npos &&
+              src.find("kernel void q4df_i8_dpas_m16_ks16(") != std::string::npos &&
+              src.find("local int slm[2][8][16][16];") != std::string::npos &&
+              src.find("local int slm[16][16][16];") != std::string::npos,
+          "kernel source: q4df_i8_dpas_m16_{nosplit,ks8,ks16} and 16 KiB SLM layouts present in kernels/qwen4_dflash2.cl");
+}
+
 } // namespace
 
 int main() {
@@ -708,6 +1092,8 @@ int main() {
     test_row_slices();
     test_family_rules();
     test_hybrid_gemma_injection();
+    test_m16_proj_env();
+    test_m16_proj_parity();
     if (g_fail) {
         std::printf("\n%d CHECK(S) FAILED\n", g_fail);
         return 1;

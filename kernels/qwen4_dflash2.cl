@@ -2180,3 +2180,245 @@ kernel void q4df_i8_dpas_m8_ks16(
         Y[(long)sk * N + col] = q4df_f32_to_bf16((float)s * X_sx[sk] * W_sc[col]);
     }
 }
+
+// =========================================================================
+// 11. Single-pass M = 9..16 INT8 XMX DPAS projection kernels (DSpine-M16).
+//     Reads each W_vnni tile ONCE and computes two 8-row DPAS tiles (rows 0..7 via y=0,
+//     rows 8..15 via y=8, relying on hardware 2D block read zero-padding for rows >= M).
+//     Bit-identical to two 8-row m8 slices: exact int32 sums + same FP32 scale order + RNE BF16.
+// =========================================================================
+
+// 11a. No-split M=9..16 DPAS for wide N >= 4096 (eliminates 2x weight read vs 2x m8_nosplit).
+//      Grid: (ceil(N / 128), 1, 1), Local: (128, 1, 1). N % 16 == 0, K % 64 == 0, 1 <= M <= 16.
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void q4df_i8_dpas_m16_nosplit(
+    global const char*  restrict X_i8,   // [M, K] INT8
+    global const float* restrict X_sx,   // [M] FP32
+    global const uint*  restrict W_vnni, // [N/16, K/32, 8, 16] uint32
+    global const float* restrict W_sc,   // [N] FP32
+    global ushort*      restrict Y,      // [M, N] BF16
+    const int M,
+    const int N,
+    const int K
+) {
+    const int sg   = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    const int nb   = (int)get_group_id(0) * 8 + sg;
+    if (nb * 16 >= N) return;
+
+    const int n_k64 = K >> 6;
+    global const uint* w_nb = W_vnni + (long)nb * (K >> 5) * 128;
+
+    int8 acc0 = (int8)(0);
+    int8 acc1 = (int8)(0);
+    if (n_k64 > 0) {
+        int8 b0 = as_int8(intel_sub_group_block_read8(w_nb));
+        int8 b1 = as_int8(intel_sub_group_block_read8(w_nb + 128));
+        #pragma unroll 1
+        for (int j = 0; j < n_k64 - 1; ++j) {
+            ushort ab[16];
+            intel_sub_group_2d_block_read_16b_8r16x2c(
+                (global void*)X_i8, K, M, K, (int2)(j * 32, 0), ab);
+            acc0 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[0])), b0, acc0);
+            acc0 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[8])), b1, acc0);
+            intel_sub_group_2d_block_read_16b_8r16x2c(
+                (global void*)X_i8, K, M, K, (int2)(j * 32, 8), ab);
+            const int8 nb0 = as_int8(intel_sub_group_block_read8(w_nb + (long)((j + 1) * 2 + 0) * 128));
+            acc1 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[0])), b0, acc1);
+            const int8 nb1 = as_int8(intel_sub_group_block_read8(w_nb + (long)((j + 1) * 2 + 1) * 128));
+            acc1 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[8])), b1, acc1);
+            b0 = nb0;
+            b1 = nb1;
+        }
+        {
+            ushort ab[16];
+            intel_sub_group_2d_block_read_16b_8r16x2c(
+                (global void*)X_i8, K, M, K, (int2)((n_k64 - 1) * 32, 0), ab);
+            acc0 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[0])), b0, acc0);
+            acc0 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[8])), b1, acc0);
+            intel_sub_group_2d_block_read_16b_8r16x2c(
+                (global void*)X_i8, K, M, K, (int2)((n_k64 - 1) * 32, 8), ab);
+            acc1 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[0])), b0, acc1);
+            acc1 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[8])), b1, acc1);
+        }
+    }
+
+    const int col = nb * 16 + lane;
+    const float wsc = W_sc[col];
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        if (r < M) {
+            Y[(long)r * N + col] = q4df_f32_to_bf16((float)acc0[r] * X_sx[r] * wsc);
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        const int row = r + 8;
+        if (row < M) {
+            Y[(long)row * N + col] = q4df_f32_to_bf16((float)acc1[r] * X_sx[row] * wsc);
+        }
+    }
+}
+
+// 11b. Contiguous split-K8 M=9..16 DPAS with 2 N-blocks per WG (qkv, o_proj, down, fc_i8_).
+//      16 KiB SLM (local int slm[2][8][16][16]); each sk reduces row sk and row sk + 8.
+//      Grid: (ceil(N / 32), 1, 1), Local: (256, 1, 1) [16 SGs = 2 nb x 8 ks]. N % 16 == 0, K % 64 == 0, 1 <= M <= 16.
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void q4df_i8_dpas_m16_ks8(
+    global const char*  restrict X_i8,   // [M, K] INT8
+    global const float* restrict X_sx,   // [M] FP32
+    global const uint*  restrict W_vnni, // [N/16, K/32, 8, 16] uint32
+    global const float* restrict W_sc,   // [N] FP32
+    global ushort*      restrict Y,      // [M, N] BF16
+    const int M,
+    const int N,
+    const int K
+) {
+    local int slm[2][8][16][16];
+    const int sg       = (int)get_sub_group_id();
+    const int lane     = (int)get_sub_group_local_id();
+    const int sg_n     = sg >> 3; // 0 or 1
+    const int sk       = sg & 7;  // 0..7
+    const int nb       = (int)get_group_id(0) * 2 + sg_n;
+    const int valid_nb = (nb * 16 < N);
+
+    const int n_k64 = K >> 6;
+    const int j_per = (n_k64 + 7) >> 3;
+    const int j0    = sk * j_per;
+    const int j1    = min(j0 + j_per, n_k64);
+
+    int8 acc0 = (int8)(0);
+    int8 acc1 = (int8)(0);
+    if (valid_nb && j0 < j1) {
+        global const uint* w_nb = W_vnni + (long)nb * (K >> 5) * 128;
+        int8 b0 = as_int8(intel_sub_group_block_read8(w_nb + (long)(j0 * 2 + 0) * 128));
+        int8 b1 = as_int8(intel_sub_group_block_read8(w_nb + (long)(j0 * 2 + 1) * 128));
+        #pragma unroll 1
+        for (int j = j0; j < j1 - 1; ++j) {
+            ushort ab[16];
+            intel_sub_group_2d_block_read_16b_8r16x2c(
+                (global void*)X_i8, K, M, K, (int2)(j * 32, 0), ab);
+            acc0 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[0])), b0, acc0);
+            acc0 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[8])), b1, acc0);
+            intel_sub_group_2d_block_read_16b_8r16x2c(
+                (global void*)X_i8, K, M, K, (int2)(j * 32, 8), ab);
+            const int8 nb0 = as_int8(intel_sub_group_block_read8(w_nb + (long)((j + 1) * 2 + 0) * 128));
+            acc1 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[0])), b0, acc1);
+            const int8 nb1 = as_int8(intel_sub_group_block_read8(w_nb + (long)((j + 1) * 2 + 1) * 128));
+            acc1 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[8])), b1, acc1);
+            b0 = nb0;
+            b1 = nb1;
+        }
+        {
+            ushort ab[16];
+            intel_sub_group_2d_block_read_16b_8r16x2c(
+                (global void*)X_i8, K, M, K, (int2)((j1 - 1) * 32, 0), ab);
+            acc0 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[0])), b0, acc0);
+            acc0 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[8])), b1, acc0);
+            intel_sub_group_2d_block_read_16b_8r16x2c(
+                (global void*)X_i8, K, M, K, (int2)((j1 - 1) * 32, 8), ab);
+            acc1 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[0])), b0, acc1);
+            acc1 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[8])), b1, acc1);
+        }
+    }
+
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        slm[sg_n][sk][r][lane]     = acc0[r];
+        slm[sg_n][sk][r + 8][lane] = acc1[r];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (valid_nb) {
+        const int col = nb * 16 + lane;
+        const float wsc = W_sc[col];
+        if (sk < M) {
+            int s0 = 0;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) s0 += slm[sg_n][i][sk][lane];
+            Y[(long)sk * N + col] = q4df_f32_to_bf16((float)s0 * X_sx[sk] * wsc);
+        }
+        const int r1 = sk + 8;
+        if (r1 < M) {
+            int s1 = 0;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) s1 += slm[sg_n][i][r1][lane];
+            Y[(long)r1 * N + col] = q4df_f32_to_bf16((float)s1 * X_sx[r1] * wsc);
+        }
+    }
+}
+
+// 11c. Contiguous split-K16 M=9..16 DPAS with 1 N-block per WG (narrow N < 1024, e.g. kv_proj N=512).
+//      16 KiB SLM (local int slm[16][16][16]); each sk (0..15) reduces row sk.
+//      Grid: (N / 16, 1, 1), Local: (256, 1, 1) [16 SGs = 1 nb x 16 ks]. N % 16 == 0, K % 64 == 0, 1 <= M <= 16.
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void q4df_i8_dpas_m16_ks16(
+    global const char*  restrict X_i8,   // [M, K] INT8
+    global const float* restrict X_sx,   // [M] FP32
+    global const uint*  restrict W_vnni, // [N/16, K/32, 8, 16] uint32
+    global const float* restrict W_sc,   // [N] FP32
+    global ushort*      restrict Y,      // [M, N] BF16
+    const int M,
+    const int N,
+    const int K
+) {
+    local int slm[16][16][16];
+    const int nb   = (int)get_group_id(0);
+    const int sk   = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+
+    const int n_k64 = K >> 6;
+    const int j_per = (n_k64 + 15) >> 4;
+    const int j0    = sk * j_per;
+    const int j1    = min(j0 + j_per, n_k64);
+
+    int8 acc0 = (int8)(0);
+    int8 acc1 = (int8)(0);
+    if (j0 < j1) {
+        global const uint* w_nb = W_vnni + (long)nb * (K >> 5) * 128;
+        int8 b0 = as_int8(intel_sub_group_block_read8(w_nb + (long)(j0 * 2 + 0) * 128));
+        int8 b1 = as_int8(intel_sub_group_block_read8(w_nb + (long)(j0 * 2 + 1) * 128));
+        #pragma unroll 1
+        for (int j = j0; j < j1 - 1; ++j) {
+            ushort ab[16];
+            intel_sub_group_2d_block_read_16b_8r16x2c(
+                (global void*)X_i8, K, M, K, (int2)(j * 32, 0), ab);
+            acc0 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[0])), b0, acc0);
+            acc0 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[8])), b1, acc0);
+            intel_sub_group_2d_block_read_16b_8r16x2c(
+                (global void*)X_i8, K, M, K, (int2)(j * 32, 8), ab);
+            const int8 nb0 = as_int8(intel_sub_group_block_read8(w_nb + (long)((j + 1) * 2 + 0) * 128));
+            acc1 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[0])), b0, acc1);
+            const int8 nb1 = as_int8(intel_sub_group_block_read8(w_nb + (long)((j + 1) * 2 + 1) * 128));
+            acc1 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[8])), b1, acc1);
+            b0 = nb0;
+            b1 = nb1;
+        }
+        {
+            ushort ab[16];
+            intel_sub_group_2d_block_read_16b_8r16x2c(
+                (global void*)X_i8, K, M, K, (int2)((j1 - 1) * 32, 0), ab);
+            acc0 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[0])), b0, acc0);
+            acc0 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[8])), b1, acc0);
+            intel_sub_group_2d_block_read_16b_8r16x2c(
+                (global void*)X_i8, K, M, K, (int2)((j1 - 1) * 32, 8), ab);
+            acc1 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[0])), b0, acc1);
+            acc1 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[8])), b1, acc1);
+        }
+    }
+
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        slm[sk][r][lane]     = acc0[r];
+        slm[sk][r + 8][lane] = acc1[r];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (sk < M) {
+        int s = 0;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) s += slm[i][sk][lane];
+        const int col = nb * 16 + lane;
+        Y[(long)sk * N + col] = q4df_f32_to_bf16((float)s * X_sx[sk] * W_sc[col]);
+    }
+}

@@ -77,6 +77,7 @@ public:
     int max_draft() const { return std::min(7, cfg_.block_size - 1); }
     bool b16() const { return b16_; }
     bool kv_int8() const { return kv_i8_; }
+    bool m16_proj() const { return m16_proj_; }
 
     // Project target tap rows r0 .. r0+n-1 of the last forward into the context K/V of every draft layer,
     // for target positions [pos0, pos0 + n). Call only for rows whose tokens are committed.
@@ -114,6 +115,9 @@ private:
     ze_kernel_handle_t k_i8_nosplit_ = nullptr;
     ze_kernel_handle_t k_i8_ks8_ = nullptr;
     ze_kernel_handle_t k_i8_ks16_ = nullptr;
+    ze_kernel_handle_t k_i8_m16_nosplit_ = nullptr;  // q4df_i8_dpas_m16_nosplit (mod_q4df_128_)
+    ze_kernel_handle_t k_i8_m16_ks8_ = nullptr;      // q4df_i8_dpas_m16_ks8 (mod_q4df_128_)
+    ze_kernel_handle_t k_i8_m16_ks16_ = nullptr;     // q4df_i8_dpas_m16_ks16 (mod_q4df_128_)
     ze_kernel_handle_t k_silu_mul_ = nullptr;
     ze_kernel_handle_t k_add_rmsnorm_inj_ = nullptr; // dspine_config
     ze_kernel_handle_t k_attn_m16_i8_ = nullptr;     // XE_DF_KV_INT8=1 (XMX, reads the INT8 rings)
@@ -168,6 +172,7 @@ private:
     int draft_block_ = 0; // XE_G4DF_BLOCK or XE_DF_B16=1: 0 = anchor + K rows
     bool b16_ = false;    // XE_DF_B16=1: draft the full trained block, up to 16 rows
     bool kv_i8_ = false;  // XE_DF_KV_INT8=1: INT8 context rings with FP32 per-(slot, kv head) scales
+    bool m16_proj_ = true; // XE_DF_M16_PROJ (default 1; =0 falls back to 2x m8 slices)
 
     void load_config(const std::string& draft_dir);
     void load_kernels(const std::string& kernel_dir);

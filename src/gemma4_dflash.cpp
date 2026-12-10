@@ -77,7 +77,7 @@ Gemma4DFlashDrafter::Gemma4DFlashDrafter(Gemma4Engine& target, const std::string
     const DspineEnv ds_env = dspine_env();
     b16_ = ds_env.b16;
     kv_i8_ = ds_env.kv_i8;
-    load_kernels(kernel_dir);
+    m16_proj_ = dspine_m16_proj_enabled();
     if (const char* e = std::getenv("XE_G4DF_BLOCK")) {
         const std::string v(e);
         const bool digits = !v.empty() && v.size() <= 2 && std::all_of(v.begin(), v.end(), [](char c) { return c >= '0' && c <= '9'; });
@@ -95,6 +95,7 @@ Gemma4DFlashDrafter::Gemma4DFlashDrafter(Gemma4Engine& target, const std::string
         }
         draft_block_ = full;
     }
+    load_kernels(kernel_dir);
     const size_t vram_before = l0_.alloc_device_bytes_;
     load_weights(draft_dir);
     alloc_scratch();
@@ -113,9 +114,11 @@ Gemma4DFlashDrafter::Gemma4DFlashDrafter(Gemma4Engine& target, const std::string
                 cfg_.block_size, cfg_.mask_token_id, kinds.c_str(), taps.c_str(), cfg_.input_embedding_scale,
                 cfg_.final_logit_softcapping, draft_block_ ? std::to_string(draft_block_).c_str() : "1+K", ms,
                 (l0_.alloc_device_bytes_ - vram_before) / 1073741824.0);
-    if (b16_ || kv_i8_ || !cfg_.dspine_gate_tensor.empty()) {
-        std::printf("[dflash-g4] opt-in: b16=%d kv=%s dspine=%s\n", b16_ ? 1 : 0, kv_i8_ ? "int8-xmx-m16" : "bf16",
-                    cfg_.dspine_gate_tensor.empty() ? "off" : cfg_.dspine_gate_tensor.c_str());
+    if (b16_ || kv_i8_ || !cfg_.dspine_gate_tensor.empty() || draft_block_ > kDraftSliceRows) {
+        std::printf("[dflash-g4] opt-in: b16=%d kv=%s dspine=%s m16_proj=%d\n", b16_ ? 1 : 0,
+                    kv_i8_ ? "int8-xmx-m16" : "bf16",
+                    cfg_.dspine_gate_tensor.empty() ? "off" : cfg_.dspine_gate_tensor.c_str(),
+                    m16_proj_ ? 1 : 0);
     }
 }
 
@@ -259,6 +262,14 @@ void Gemma4DFlashDrafter::load_kernels(const std::string& kernel_dir) {
         k_add_rmsnorm_inj_ = l0_.try_get_kernel(mod_df2_, "dflash2_add_rmsnorm_inj_bf16");
         need(k_add_rmsnorm_inj_, "dflash2_add_rmsnorm_inj_bf16");
     }
+    if (m16_proj_ && (b16_ || draft_block_ > kDraftSliceRows || dspine_m16_proj_explicit_on())) {
+        k_i8_m16_nosplit_ = l0_.try_get_kernel(mod_q4df_128_, "q4df_i8_dpas_m16_nosplit");
+        need(k_i8_m16_nosplit_, "q4df_i8_dpas_m16_nosplit");
+        k_i8_m16_ks8_ = l0_.try_get_kernel(mod_q4df_128_, "q4df_i8_dpas_m16_ks8");
+        need(k_i8_m16_ks8_, "q4df_i8_dpas_m16_ks8");
+        k_i8_m16_ks16_ = l0_.try_get_kernel(mod_q4df_128_, "q4df_i8_dpas_m16_ks16");
+        need(k_i8_m16_ks16_, "q4df_i8_dpas_m16_ks16");
+    }
 }
 
 void Gemma4DFlashDrafter::load_weights(const std::string& draft_dir) {
@@ -382,10 +393,27 @@ void Gemma4DFlashDrafter::alloc_scratch() {
     h_tk_idx_   = static_cast<int*>(l0_.alloc_host(R * 64 * sizeof(int), 64));
 }
 
-// y[B, N] = x[B, K] W^T: row-wise INT8 activations, then XMX i8 DPAS with exact int32 sums, 8 rows per launch.
+// y[B, N] = x[B, K] W^T: row-wise INT8 activations, then XMX i8 DPAS with exact int32 sums.
+// Uses single-pass M=9..16 kernels when B in 9..16 and XE_DF_M16_PROJ != 0, else 8-row slices.
 void Gemma4DFlashDrafter::launch_proj(void* x, const Q4Linear& w, void* y, int B) {
     const int N = w.N, K = w.K;
     l0_.launch(k_actq8_, (uint32_t)B, 1, 1, 256, 1, 1, x, d_xi8_, d_xsx_, K);
+    if (B > 8 && B <= 16 && m16_proj_) {
+        if (k_i8_m16_nosplit_ == nullptr || k_i8_m16_ks8_ == nullptr || k_i8_m16_ks16_ == nullptr) {
+            g4df_fail("kernel pack lacks q4df_i8_dpas_m16_*: rebuild with kernels/build_all.sh");
+        }
+        if (N >= 4096) {
+            l0_.launch(k_i8_m16_nosplit_, (uint32_t)((N + 127) / 128), 1, 1, 128, 1, 1,
+                       d_xi8_, d_xsx_, w.q_pack, w.d_row, y, B, N, K);
+        } else if (N >= 1024) {
+            l0_.launch(k_i8_m16_ks8_, (uint32_t)((N + 31) / 32), 1, 1, 256, 1, 1,
+                       d_xi8_, d_xsx_, w.q_pack, w.d_row, y, B, N, K);
+        } else {
+            l0_.launch(k_i8_m16_ks16_, (uint32_t)(N / 16), 1, 1, 256, 1, 1,
+                       d_xi8_, d_xsx_, w.q_pack, w.d_row, y, B, N, K);
+        }
+        return;
+    }
     for (int s = 0; s < B; s += 8) {
         const int m = std::min(8, B - s);
         void* xi = static_cast<int8_t*>(d_xi8_) + (size_t)s * K;

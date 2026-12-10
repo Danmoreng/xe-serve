@@ -32,6 +32,21 @@ struct DspineEnv {
 };
 inline DspineEnv dspine_env() { return {env_bool("XE_DF_B16"), env_bool("XE_DF_KV_INT8")}; }
 
+// Strict A/B switch for single-pass M=9..16 INT8 XMX DPAS drafter projections (q4df_i8_dpas_m16_*).
+// Unset or empty -> true; "1" -> true; "0" -> false (2x 8-row slice rollback); anything else fails closed.
+inline bool dspine_m16_proj_enabled() {
+    const char* v = std::getenv("XE_DF_M16_PROJ");
+    if (v == nullptr || v[0] == '\0') return true;
+    if (std::strcmp(v, "1") == 0) return true;
+    if (std::strcmp(v, "0") == 0) return false;
+    throw std::runtime_error("Fail-closed: XE_DF_M16_PROJ must be 0 or 1 (got '" + std::string(v) + "')");
+}
+
+inline bool dspine_m16_proj_explicit_on() {
+    const char* v = std::getenv("XE_DF_M16_PROJ");
+    return v != nullptr && std::strcmp(v, "1") == 0;
+}
+
 // Rows of a drafter's propose scratch: 16 with XE_DF_B16=1 or a block_size 9..16 checkpoint, else 8.
 // A block_size <= 8 checkpoint under XE_DF_B16=1 runs the same rows as without it (the A/B control).
 constexpr bool dspine_b16(bool env_b16, int block_size) { return env_b16 || block_size > kDraftSliceRows; }

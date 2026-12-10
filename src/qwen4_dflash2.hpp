@@ -363,6 +363,7 @@ public:
     bool chain_enabled() const { return chain_enabled_; }
     bool b16() const { return b16_; }
     bool kv_int8() const { return kv_i8_; }
+    bool m16_proj() const { return m16_proj_; }
     int ring_cap() const { return ring_cap_; }
     // Step timing model for adaptive K. Slot drafters share the first drafter's, and it outlives every request.
     Qwen4VerifyCost& verify_cost() { return *verify_cost_; }
@@ -459,6 +460,8 @@ private:
     bool b16_ = false;
     // XE_DF_KV_INT8=1: INT8 context K/V rings with FP32 per-(slot, kv head) scales, read by the m16 kernel.
     bool kv_i8_ = false;
+    // XE_DF_M16_PROJ (default 1; =0 falls back to 2x m8 slices): single-pass M=9..16 INT8 XMX DPAS projections.
+    bool m16_proj_ = true;
     int draft_rows_ = 8;  // rows of h_blk_emb_ and the propose scratch: 8, or kQ4DraftMaxRows with b16_
     std::shared_ptr<Qwen4VerifyCost> verify_cost_;
     int target_slot_ = 0;       // engine slot this drafter serves: the one selected at its latest ingest_context

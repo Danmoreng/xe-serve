@@ -93,6 +93,9 @@ public:
     ze_kernel_handle_t k_remap_ids_ = nullptr;
     ze_kernel_handle_t k_df_i8_m8_nosplit_ = nullptr;
     ze_kernel_handle_t k_df_i8_m8_ks8_ = nullptr;
+    ze_kernel_handle_t k_df_i8_m16_nosplit_ = nullptr;
+    ze_kernel_handle_t k_df_i8_m16_ks8_ = nullptr;
+    ze_kernel_handle_t k_df_i8_m16_ks16_ = nullptr;
     ze_kernel_handle_t k_i8_prefill_ = nullptr;
     ze_kernel_handle_t k_blk_attn_m16_ = nullptr;     // b16_ without XE_DF_KV_INT8 (XMX attention)
     ze_kernel_handle_t k_blk_attn_m16_i8_ = nullptr;  // XE_DF_KV_INT8=1
@@ -194,6 +197,8 @@ public:
     bool b16_ = false;
     // XE_DF_KV_INT8=1: INT8 context K/V rings with FP32 per-(slot, kv head) scales, read by the m16 kernel.
     bool kv_i8_ = false;
+    // XE_DF_M16_PROJ (default 1; =0 falls back to prefill/m8): single-pass M=9..16 INT8 XMX DPAS fc_i8_.
+    bool m16_proj_ = true;
     int draft_rows_ = kDraftSliceRows; // rows of the propose scratch: 8, or 16 with b16_
     std::shared_ptr<Qwen4VerifyCost> verify_cost_;
 
@@ -206,6 +211,7 @@ public:
     int max_draft() const { return cfg_.block_size - 1; }
     bool b16() const { return b16_; }
     bool kv_int8() const { return kv_i8_; }
+    bool m16_proj() const { return m16_proj_; }
     size_t kv_ring_bytes() const;  // one K (or V) ring of one layer
     size_t kv_scale_bytes() const; // its FP32 scales (XE_DF_KV_INT8=1, else 0)
     bool adaptive_k() const { return adaptive_k_; }
@@ -237,6 +243,7 @@ private:
     void lru_touch(int r);
     void alloc_scratch();
     void launch_draft_linear(const Q3PackedLinear& lin, void* x, void* out, int M);
+    void launch_fc_i8(int n_ctx);
     void enqueue_ingest(int n_ctx, bool is_graph);
     void enqueue_propose(int K, int splits);
     void enqueue_ctx_kv_store(const DFlash2LayerWeights& lw, int n_ctx);

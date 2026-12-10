@@ -164,6 +164,9 @@ struct Qwen4DFlash2Drafter::RankCtx {
     ze_kernel_handle_t k_i8_dpas_nosplit_ = nullptr;
     ze_kernel_handle_t k_i8_dpas_ks8_ = nullptr;
     ze_kernel_handle_t k_i8_dpas_ks16_ = nullptr;
+    ze_kernel_handle_t k_i8_dpas_m16_nosplit_ = nullptr;
+    ze_kernel_handle_t k_i8_dpas_m16_ks8_ = nullptr;
+    ze_kernel_handle_t k_i8_dpas_m16_ks16_ = nullptr;
     ze_kernel_handle_t k_block_attn_xmx_ = nullptr;
     ze_kernel_handle_t k_block_attn_m16_ = nullptr;    // b16_ without XE_DF_KV_INT8
     ze_kernel_handle_t k_block_attn_m16_i8_ = nullptr; // XE_DF_KV_INT8=1
@@ -354,6 +357,7 @@ Qwen4DFlash2Drafter::Qwen4DFlash2Drafter(Qwen4Engine& target, Qwen4TPGroup* tp_g
     const DspineEnv ds_env = dspine_env();
     b16_ = dspine_b16(ds_env.b16, cfg_.block_size);
     kv_i8_ = ds_env.kv_i8;
+    m16_proj_ = dspine_m16_proj_enabled();
     draft_rows_ = dspine_draft_rows(b16_);
     // The 8-row projection and head kernels run 9..16-row blocks as 8-row slices (for_each_row_slice). The
     // drafter TP all-reduce slots hold 8 rows; a 16-row block over XE_DFLASH_TP=1 is not wired.
@@ -364,8 +368,9 @@ Qwen4DFlash2Drafter::Qwen4DFlash2Drafter(Qwen4Engine& target, Qwen4TPGroup* tp_g
     if (kv_i8_ && chain_enabled_) df_fail("XE_DF_KV_INT8=1 and XE_DFLASH_CHAIN stage BF16 block K/V into the ring: pick one");
     if (kv_i8_ && env_switch("XE_DFLASH_NO_XMX_ATTN")) df_fail("XE_DF_KV_INT8=1 reads the rings with the XMX m16 kernel only");
     if (kv_i8_ && env_switch("XE_DFLASH_TP")) df_fail("XE_DF_KV_INT8=1 is not wired for XE_DFLASH_TP=1");
-    if (shared_weights && (shared_weights->b16_ != b16_ || shared_weights->kv_i8_ != kv_i8_)) {
-        df_fail("shared drafter XE_DF_B16 / XE_DF_KV_INT8 differ");
+    if (shared_weights && (shared_weights->b16_ != b16_ || shared_weights->kv_i8_ != kv_i8_ ||
+                           shared_weights->m16_proj_ != m16_proj_)) {
+        df_fail("shared drafter XE_DF_B16 / XE_DF_KV_INT8 / XE_DF_M16_PROJ differ");
     }
     if (small_xmx_ && (4 * (cfg_.hidden_size / cfg_.conv_group_size)) % 16) df_fail("small XMX requires N%16=0");
     if (shared_weights && shared_weights->use_w4_ != use_w4_) df_fail("shared drafter projection precision differs");
@@ -567,6 +572,14 @@ void Qwen4DFlash2Drafter::RankCtx::load_kernels(const std::string& kernel_dir) {
     if (!d_.cfg_.dspine_gate_tensor.empty()) {
         k_post_inj_ = l0_.try_get_kernel(mod_q4df_128_, "q4df_gconv_post_add_rmsnorm_inj_bf16");
         need(k_post_inj_, "q4df_gconv_post_add_rmsnorm_inj_bf16");
+    }
+    if (d_.m16_proj_ && d_.use_fast_proj_ && (d_.b16_ || dspine_m16_proj_explicit_on())) {
+        k_i8_dpas_m16_nosplit_ = l0_.try_get_kernel(mod_q4df_128_, "q4df_i8_dpas_m16_nosplit");
+        need(k_i8_dpas_m16_nosplit_, "q4df_i8_dpas_m16_nosplit");
+        k_i8_dpas_m16_ks8_ = l0_.try_get_kernel(mod_q4df_128_, "q4df_i8_dpas_m16_ks8");
+        need(k_i8_dpas_m16_ks8_, "q4df_i8_dpas_m16_ks8");
+        k_i8_dpas_m16_ks16_ = l0_.try_get_kernel(mod_q4df_128_, "q4df_i8_dpas_m16_ks16");
+        need(k_i8_dpas_m16_ks16_, "q4df_i8_dpas_m16_ks16");
     }
     k_attn_split_         = l0_.get_kernel(mod_q4df_, "q4df_block_attn_split_bf16");
     k_attn_merge_         = l0_.get_kernel(mod_q4df_, "q4df_attn_merge_bf16");
@@ -1571,10 +1584,26 @@ void Qwen4DFlash2Drafter::RankCtx::enqueue_draft_logits(void* h_rows, int K) {
     }
 }
 
-// INT8 VNNI DPAS matmul using already-quantized d_xi8_ / d_xsx_. The kernels cover 8 rows; a 9..16-row block
-// runs as 8-row slices (exact int32 sums per row, so every row gets the bits of the 8-row launch).
+// INT8 VNNI DPAS matmul using already-quantized d_xi8_ / d_xsx_. Uses single-pass M=9..16 kernels when
+// B in 9..16, XE_DF_M16_PROJ != 0 and use_fast_proj_, else 8-row slices (exact int32 sums per row).
 void Qwen4DFlash2Drafter::RankCtx::launch_i8_dpas(const Q4Linear& w_i8, void* y, int B, int N, int K) {
     if ((N & 15) != 0 || (K & 63) != 0) df_fail("fast INT8 DPAS needs N%16==0 and K%64==0");
+    if (B > 8 && B <= 16 && d_.m16_proj_ && d_.use_fast_proj_) {
+        if (k_i8_dpas_m16_nosplit_ == nullptr || k_i8_dpas_m16_ks8_ == nullptr || k_i8_dpas_m16_ks16_ == nullptr) {
+            df_fail("kernel pack lacks q4df_i8_dpas_m16_*: rebuild with kernels/build_all.sh");
+        }
+        if (N >= 4096) {
+            l0_.launch(k_i8_dpas_m16_nosplit_, (uint32_t)((N + 127) / 128), 1, 1, 128, 1, 1,
+                       d_xi8_, d_xsx_, w_i8.q_pack, w_i8.d_row, y, B, N, K);
+        } else if (N >= 1024) {
+            l0_.launch(k_i8_dpas_m16_ks8_, (uint32_t)((N + 31) / 32), 1, 1, 256, 1, 1,
+                       d_xi8_, d_xsx_, w_i8.q_pack, w_i8.d_row, y, B, N, K);
+        } else {
+            l0_.launch(k_i8_dpas_m16_ks16_, (uint32_t)(N / 16), 1, 1, 256, 1, 1,
+                       d_xi8_, d_xsx_, w_i8.q_pack, w_i8.d_row, y, B, N, K);
+        }
+        return;
+    }
     for_each_row_slice(B, [&](int r0, int m) {
         void* xi = static_cast<int8_t*>(d_xi8_) + (size_t)r0 * K;
         void* sx = static_cast<float*>(d_xsx_) + r0;

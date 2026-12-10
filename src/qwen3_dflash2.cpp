@@ -186,6 +186,7 @@ Qwen3DFlash2Drafter::Qwen3DFlash2Drafter(Qwen3HybridEngine& target,
     verify_cost_   = std::make_shared<Qwen4VerifyCost>(target_.shard_.size);
     const DspineEnv ds_env = dspine_env();
     kv_i8_ = ds_env.kv_i8; // sizes the rings load_config_and_weights allocates
+    m16_proj_ = dspine_m16_proj_enabled();
     if (kv_i8_ && !use_xmx_attn_) {
         throw std::runtime_error("DFlash2: XE_DF_KV_INT8=1 reads the rings with the XMX m16 kernel only: unset "
                                  "XE_DFLASH_XMX_ATTN=0 (fail-closed)");
@@ -214,6 +215,16 @@ Qwen3DFlash2Drafter::Qwen3DFlash2Drafter(Qwen3HybridEngine& target,
     if (!cfg_.dspine_gate_tensor.empty()) {
         k_add_rmsnorm_inj_ = l0_.try_get_kernel(mod_df2_, "dflash2_add_rmsnorm_inj_bf16");
         need(k_add_rmsnorm_inj_, "dflash2_add_rmsnorm_inj_bf16");
+    }
+    if (m16_proj_ && fc_is_i8_) {
+        k_df_i8_m16_nosplit_ = l0_.try_get_kernel(mod_q4df_128_, "q4df_i8_dpas_m16_nosplit");
+        k_df_i8_m16_ks8_     = l0_.try_get_kernel(mod_q4df_128_, "q4df_i8_dpas_m16_ks8");
+        k_df_i8_m16_ks16_    = l0_.try_get_kernel(mod_q4df_128_, "q4df_i8_dpas_m16_ks16");
+        if (b16_ || dspine_m16_proj_explicit_on()) {
+            need(k_df_i8_m16_nosplit_, "q4df_i8_dpas_m16_nosplit");
+            need(k_df_i8_m16_ks8_, "q4df_i8_dpas_m16_ks8");
+            need(k_df_i8_m16_ks16_, "q4df_i8_dpas_m16_ks16");
+        }
     }
     if (adaptive_k_ && max_draft() > Qwen4AdaptiveK::kMaxK) {
         throw std::runtime_error("DFlash2: XE_DFLASH_ADAPTIVE_K=1 supports block_size <= 8");
@@ -762,6 +773,38 @@ void Qwen3DFlash2Drafter::launch_draft_linear(const Q3PackedLinear& lin, void* x
     }
 }
 
+void Qwen3DFlash2Drafter::launch_fc_i8(int n_ctx) {
+    const int H = cfg_.hidden_size;
+    const int fc_K = (int)cfg_.target_layer_ids.size() * H;
+    if (n_ctx <= 8) {
+        if (H >= 4096) {
+            l0_.launch(k_df_i8_m8_nosplit_, (uint32_t)((H + 127) / 128), 1, 1, 128, 1, 1,
+                       d_xi8_, d_sx_, fc_i8_.q_pack, fc_i8_.d_row, d_fc_out_, n_ctx, H, fc_K);
+        } else {
+            l0_.launch(k_df_i8_m8_ks8_, (uint32_t)((H + 31) / 32), 1, 1, 256, 1, 1,
+                       d_xi8_, d_sx_, fc_i8_.q_pack, fc_i8_.d_row, d_fc_out_, n_ctx, H, fc_K);
+        }
+    } else if (n_ctx <= 16 && m16_proj_ && k_df_i8_m16_nosplit_ != nullptr &&
+               k_df_i8_m16_ks8_ != nullptr && k_df_i8_m16_ks16_ != nullptr) {
+        if (H >= 4096) {
+            l0_.launch(k_df_i8_m16_nosplit_, (uint32_t)((H + 127) / 128), 1, 1, 128, 1, 1,
+                       d_xi8_, d_sx_, fc_i8_.q_pack, fc_i8_.d_row, d_fc_out_, n_ctx, H, fc_K);
+        } else if (H >= 1024) {
+            l0_.launch(k_df_i8_m16_ks8_, (uint32_t)((H + 31) / 32), 1, 1, 256, 1, 1,
+                       d_xi8_, d_sx_, fc_i8_.q_pack, fc_i8_.d_row, d_fc_out_, n_ctx, H, fc_K);
+        } else {
+            l0_.launch(k_df_i8_m16_ks16_, (uint32_t)(H / 16), 1, 1, 256, 1, 1,
+                       d_xi8_, d_sx_, fc_i8_.q_pack, fc_i8_.d_row, d_fc_out_, n_ctx, H, fc_K);
+        }
+    } else {
+        uint32_t lsz = (n_ctx >= 256) ? 512u : 256u;
+        int m_tile = (int)(lsz >> 1);
+        l0_.launch(k_i8_prefill_, (uint32_t)((H + 255) / 256), (uint32_t)((n_ctx + m_tile - 1) / m_tile), 1,
+                   lsz, 1, 1,
+                   d_xi8_, d_sx_, fc_i8_.q_pack, fc_i8_.d_row, d_fc_out_, n_ctx, H, fc_K);
+    }
+}
+
 void Qwen3DFlash2Drafter::enqueue_ingest(int n_ctx, bool is_graph) {
     const int H = cfg_.hidden_size;
     const int fc_K = (int)cfg_.target_layer_ids.size() * H;
@@ -772,21 +815,7 @@ void Qwen3DFlash2Drafter::enqueue_ingest(int n_ctx, bool is_graph) {
     void* taps = target_.d_aux_taps_;
     if (fc_is_i8_) {
         l0_.launch(target_.k_actq8_rows_, (uint32_t)n_ctx, 1, 1, 256, 1, 1, taps, d_xi8_, d_sx_, fc_K);
-        if (n_ctx <= 8) {
-            if (H >= 4096) {
-                l0_.launch(k_df_i8_m8_nosplit_, (uint32_t)((H + 127) / 128), 1, 1, 128, 1, 1,
-                           d_xi8_, d_sx_, fc_i8_.q_pack, fc_i8_.d_row, d_fc_out_, n_ctx, H, fc_K);
-            } else {
-                l0_.launch(k_df_i8_m8_ks8_, (uint32_t)((H + 31) / 32), 1, 1, 256, 1, 1,
-                           d_xi8_, d_sx_, fc_i8_.q_pack, fc_i8_.d_row, d_fc_out_, n_ctx, H, fc_K);
-            }
-        } else {
-            uint32_t lsz = (n_ctx >= 256) ? 512u : 256u;
-            int m_tile = (int)(lsz >> 1);
-            l0_.launch(k_i8_prefill_, (uint32_t)((H + 255) / 256), (uint32_t)((n_ctx + m_tile - 1) / m_tile), 1,
-                       lsz, 1, 1,
-                       d_xi8_, d_sx_, fc_i8_.q_pack, fc_i8_.d_row, d_fc_out_, n_ctx, H, fc_K);
-        }
+        launch_fc_i8(n_ctx);
     } else {
         uint32_t gx = (uint32_t)((H + 63) / 64);
         uint32_t gy = (uint32_t)((n_ctx + 63) / 64);
@@ -837,21 +866,7 @@ void Qwen3DFlash2Drafter::ingest_context(int pos0, int n_ctx, bool defer) {
     void* taps = static_cast<uint16_t*>(target_.d_aux_taps_) + (size_t)skip * fc_K;
     if (fc_is_i8_) {
         l0_.launch(target_.k_actq8_rows_, (uint32_t)n_ctx, 1, 1, 256, 1, 1, taps, d_xi8_, d_sx_, fc_K);
-        if (n_ctx <= 8) {
-            if (H >= 4096) {
-                l0_.launch(k_df_i8_m8_nosplit_, (uint32_t)((H + 127) / 128), 1, 1, 128, 1, 1,
-                           d_xi8_, d_sx_, fc_i8_.q_pack, fc_i8_.d_row, d_fc_out_, n_ctx, H, fc_K);
-            } else {
-                l0_.launch(k_df_i8_m8_ks8_, (uint32_t)((H + 31) / 32), 1, 1, 256, 1, 1,
-                           d_xi8_, d_sx_, fc_i8_.q_pack, fc_i8_.d_row, d_fc_out_, n_ctx, H, fc_K);
-            }
-        } else {
-            uint32_t lsz = (n_ctx >= 256) ? 512u : 256u;
-            int m_tile = (int)(lsz >> 1);
-            l0_.launch(k_i8_prefill_, (uint32_t)((H + 255) / 256), (uint32_t)((n_ctx + m_tile - 1) / m_tile), 1,
-                       lsz, 1, 1,
-                       d_xi8_, d_sx_, fc_i8_.q_pack, fc_i8_.d_row, d_fc_out_, n_ctx, H, fc_K);
-        }
+        launch_fc_i8(n_ctx);
     } else {
         uint32_t gx = (uint32_t)((H + 63) / 64);
         uint32_t gy = (uint32_t)((n_ctx + 63) / 64);
