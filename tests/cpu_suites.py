@@ -168,6 +168,7 @@ SUITES = [
     py("test_quantize_nemotron_h_xebit4", "py-torch"),
     py("test_quantize_gemma4_12b_cpu", "py-torch"),
     py("test_quantize_qwen38_flashnext_cpu", "py-torch"),
+    py("test_xedraft_trainer_cpu", "py-torch"),  # tools/xedraft drafter, trainer and exporter
 ]
 
 # Suites that are in tests/ but are not run here, each with the reason. A reason that starts with KNOWN FAILING
