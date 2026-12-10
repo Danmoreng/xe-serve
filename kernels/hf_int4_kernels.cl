@@ -1014,7 +1014,7 @@ DEFINE_BF16_DPAS_TALL(bf16_m128_n16, 128, 1, 16, 2, 8)
 #define HF_DECODE_READ_SUM(x, m, j) sub_group_reduce_add(x)
 #define HF_DECODE_READ_SAVED_SUM(x, m, j) X_sum[((long)(m) * K + base) / 16 + (j)]
 
-#define HF_DECODE_BODY(M_VAL, NJ, VEC_T, BLOCK_READ, FWHT, BLK_SHIFT, TO_OUT, PREPARE_X, READ_SUM, TILE_N)                       \
+#define HF_DECODE_BODY(M_VAL, NJ, VEC_T, BLOCK_READ, FWHT, BLK_SHIFT, TO_OUT, PREPARE_X, READ_SUM, TILE_N, REUSE_UNPACK)                       \
     const int n0 = get_group_id(0) * (TILE_N);                                                            \
     const int sg = get_sub_group_id();                                                              \
     const int lane = get_sub_group_local_id();                                                      \
@@ -1045,30 +1045,54 @@ DEFINE_BF16_DPAS_TALL(bf16_m128_n16, 128, 1, 16, 2, 8)
                 const float ug1 = (float)(((u4_1 >> (4 * g4)) & 0xFu) + 1u);                        \
                 const uint wa0 = w0[2 * g4], wb0 = w0[2 * g4 + 1];                                  \
                 const uint wa1 = w1[2 * g4], wb1 = w1[2 * g4 + 1];                                  \
-                _Pragma("unroll") for (int m = 0; m < M_VAL; m++) {                                 \
-                    const float xl = xv[m][h * 4 + g4];                                             \
-                    const float xsum = READ_SUM(xl, m, h * 4 + g4);                                    \
-                    float s0 = -8.0f * xsum, s1 = -8.0f * xsum;                                     \
-                    float xb;                                                                       \
-                    xb = sub_group_broadcast(xl,  0); s0 = fma(xb, (float)( wa0        & 0xFu), s0); s1 = fma(xb, (float)( wa1        & 0xFu), s1); \
-                    xb = sub_group_broadcast(xl,  1); s0 = fma(xb, (float)((wa0 >>  8) & 0xFu), s0); s1 = fma(xb, (float)((wa1 >>  8) & 0xFu), s1); \
-                    xb = sub_group_broadcast(xl,  2); s0 = fma(xb, (float)((wa0 >> 16) & 0xFu), s0); s1 = fma(xb, (float)((wa1 >> 16) & 0xFu), s1); \
-                    xb = sub_group_broadcast(xl,  3); s0 = fma(xb, (float)((wa0 >> 24) & 0xFu), s0); s1 = fma(xb, (float)((wa1 >> 24) & 0xFu), s1); \
-                    xb = sub_group_broadcast(xl,  4); s0 = fma(xb, (float)((wa0 >>  4) & 0xFu), s0); s1 = fma(xb, (float)((wa1 >>  4) & 0xFu), s1); \
-                    xb = sub_group_broadcast(xl,  5); s0 = fma(xb, (float)((wa0 >> 12) & 0xFu), s0); s1 = fma(xb, (float)((wa1 >> 12) & 0xFu), s1); \
-                    xb = sub_group_broadcast(xl,  6); s0 = fma(xb, (float)((wa0 >> 20) & 0xFu), s0); s1 = fma(xb, (float)((wa1 >> 20) & 0xFu), s1); \
-                    xb = sub_group_broadcast(xl,  7); s0 = fma(xb, (float)((wa0 >> 28) & 0xFu), s0); s1 = fma(xb, (float)((wa1 >> 28) & 0xFu), s1); \
-                    xb = sub_group_broadcast(xl,  8); s0 = fma(xb, (float)( wb0        & 0xFu), s0); s1 = fma(xb, (float)( wb1        & 0xFu), s1); \
-                    xb = sub_group_broadcast(xl,  9); s0 = fma(xb, (float)((wb0 >>  8) & 0xFu), s0); s1 = fma(xb, (float)((wb1 >>  8) & 0xFu), s1); \
-                    xb = sub_group_broadcast(xl, 10); s0 = fma(xb, (float)((wb0 >> 16) & 0xFu), s0); s1 = fma(xb, (float)((wb1 >> 16) & 0xFu), s1); \
-                    xb = sub_group_broadcast(xl, 11); s0 = fma(xb, (float)((wb0 >> 24) & 0xFu), s0); s1 = fma(xb, (float)((wb1 >> 24) & 0xFu), s1); \
-                    xb = sub_group_broadcast(xl, 12); s0 = fma(xb, (float)((wb0 >>  4) & 0xFu), s0); s1 = fma(xb, (float)((wb1 >>  4) & 0xFu), s1); \
-                    xb = sub_group_broadcast(xl, 13); s0 = fma(xb, (float)((wb0 >> 12) & 0xFu), s0); s1 = fma(xb, (float)((wb1 >> 12) & 0xFu), s1); \
-                    xb = sub_group_broadcast(xl, 14); s0 = fma(xb, (float)((wb0 >> 20) & 0xFu), s0); s1 = fma(xb, (float)((wb1 >> 20) & 0xFu), s1); \
-                    xb = sub_group_broadcast(xl, 15); s0 = fma(xb, (float)((wb0 >> 28) & 0xFu), s0); s1 = fma(xb, (float)((wb1 >> 28) & 0xFu), s1); \
-                    acc0[m] = fma(s0, ug0, acc0[m]);                                                \
-                    acc1[m] = fma(s1, ug1, acc1[m]);                                                \
-                }                                                                                   \
+                if (REUSE_UNPACK) {                                                                     \
+                    float s0[M_VAL], s1[M_VAL];                                                         \
+                    _Pragma("unroll") for (int m = 0; m < M_VAL; m++) {                                 \
+                        const float xsum = READ_SUM(xv[m][h * 4 + g4], m, h * 4 + g4);                  \
+                        s0[m] = -8.0f * xsum;                                                           \
+                        s1[m] = -8.0f * xsum;                                                           \
+                    }                                                                                   \
+                    _Pragma("unroll") for (int k = 0; k < 16; k++) {                                    \
+                        /* Eight nibbles per word in byte-interleaved order. */                         \
+                        const int shift = 8 * (k & 3) + ((k & 4) ? 4 : 0);                              \
+                        const float q0 = (float)(((k < 8 ? wa0 : wb0) >> shift) & 0xFu);                \
+                        const float q1 = (float)(((k < 8 ? wa1 : wb1) >> shift) & 0xFu);                \
+                        _Pragma("unroll") for (int m = 0; m < M_VAL; m++) {                             \
+                            const float x = sub_group_broadcast(xv[m][h * 4 + g4], k);                  \
+                            s0[m] = fma(x, q0, s0[m]);                                                  \
+                            s1[m] = fma(x, q1, s1[m]);                                                  \
+                        }                                                                               \
+                    }                                                                                   \
+                    _Pragma("unroll") for (int m = 0; m < M_VAL; m++) {                                 \
+                        acc0[m] = fma(s0[m], ug0, acc0[m]);                                             \
+                        acc1[m] = fma(s1[m], ug1, acc1[m]);                                             \
+                    }                                                                                   \
+                } else {                                                                                \
+                    _Pragma("unroll") for (int m = 0; m < M_VAL; m++) {                                 \
+                        const float xl = xv[m][h * 4 + g4];                                             \
+                        const float xsum = READ_SUM(xl, m, h * 4 + g4);                                    \
+                        float s0 = -8.0f * xsum, s1 = -8.0f * xsum;                                     \
+                        float xb;                                                                       \
+                        xb = sub_group_broadcast(xl,  0); s0 = fma(xb, (float)( wa0        & 0xFu), s0); s1 = fma(xb, (float)( wa1        & 0xFu), s1); \
+                        xb = sub_group_broadcast(xl,  1); s0 = fma(xb, (float)((wa0 >>  8) & 0xFu), s0); s1 = fma(xb, (float)((wa1 >>  8) & 0xFu), s1); \
+                        xb = sub_group_broadcast(xl,  2); s0 = fma(xb, (float)((wa0 >> 16) & 0xFu), s0); s1 = fma(xb, (float)((wa1 >> 16) & 0xFu), s1); \
+                        xb = sub_group_broadcast(xl,  3); s0 = fma(xb, (float)((wa0 >> 24) & 0xFu), s0); s1 = fma(xb, (float)((wa1 >> 24) & 0xFu), s1); \
+                        xb = sub_group_broadcast(xl,  4); s0 = fma(xb, (float)((wa0 >>  4) & 0xFu), s0); s1 = fma(xb, (float)((wa1 >>  4) & 0xFu), s1); \
+                        xb = sub_group_broadcast(xl,  5); s0 = fma(xb, (float)((wa0 >> 12) & 0xFu), s0); s1 = fma(xb, (float)((wa1 >> 12) & 0xFu), s1); \
+                        xb = sub_group_broadcast(xl,  6); s0 = fma(xb, (float)((wa0 >> 20) & 0xFu), s0); s1 = fma(xb, (float)((wa1 >> 20) & 0xFu), s1); \
+                        xb = sub_group_broadcast(xl,  7); s0 = fma(xb, (float)((wa0 >> 28) & 0xFu), s0); s1 = fma(xb, (float)((wa1 >> 28) & 0xFu), s1); \
+                        xb = sub_group_broadcast(xl,  8); s0 = fma(xb, (float)( wb0        & 0xFu), s0); s1 = fma(xb, (float)( wb1        & 0xFu), s1); \
+                        xb = sub_group_broadcast(xl,  9); s0 = fma(xb, (float)((wb0 >>  8) & 0xFu), s0); s1 = fma(xb, (float)((wb1 >>  8) & 0xFu), s1); \
+                        xb = sub_group_broadcast(xl, 10); s0 = fma(xb, (float)((wb0 >> 16) & 0xFu), s0); s1 = fma(xb, (float)((wb1 >> 16) & 0xFu), s1); \
+                        xb = sub_group_broadcast(xl, 11); s0 = fma(xb, (float)((wb0 >> 24) & 0xFu), s0); s1 = fma(xb, (float)((wb1 >> 24) & 0xFu), s1); \
+                        xb = sub_group_broadcast(xl, 12); s0 = fma(xb, (float)((wb0 >>  4) & 0xFu), s0); s1 = fma(xb, (float)((wb1 >>  4) & 0xFu), s1); \
+                        xb = sub_group_broadcast(xl, 13); s0 = fma(xb, (float)((wb0 >> 12) & 0xFu), s0); s1 = fma(xb, (float)((wb1 >> 12) & 0xFu), s1); \
+                        xb = sub_group_broadcast(xl, 14); s0 = fma(xb, (float)((wb0 >> 20) & 0xFu), s0); s1 = fma(xb, (float)((wb1 >> 20) & 0xFu), s1); \
+                        xb = sub_group_broadcast(xl, 15); s0 = fma(xb, (float)((wb0 >> 28) & 0xFu), s0); s1 = fma(xb, (float)((wb1 >> 28) & 0xFu), s1); \
+                        acc0[m] = fma(s0, ug0, acc0[m]);                                                \
+                        acc1[m] = fma(s1, ug1, acc1[m]);                                                \
+                    }                                                                                   \
+                }                                                                                       \
             }                                                                                       \
         }                                                                                           \
     }                                                                                               \
@@ -1107,7 +1131,7 @@ kernel void NAME(                                                               
     const int N, const int K                                                                        \
 ) {                                                                                                 \
     local float slm_part[8][M_VAL][2][16];                                                          \
-    HF_DECODE_BODY(M_VAL, NJ, VEC_T, BLOCK_READ, FWHT, BLK_SHIFT, HF_BF16_OUT, HF_DECODE_PREPARE_FUSED, HF_DECODE_READ_SUM, 32)                      \
+    HF_DECODE_BODY(M_VAL, NJ, VEC_T, BLOCK_READ, FWHT, BLK_SHIFT, HF_BF16_OUT, HF_DECODE_PREPARE_FUSED, HF_DECODE_READ_SUM, 32, 0)                      \
 }
 
 // FP32 input from hf_moe_rotate_had128. Keep the fused kernel's eight K
@@ -1119,7 +1143,7 @@ kernel void NAME(global const float* X_rot, global const uint* W_base, global co
                  const int N, const int K) { \
     local float slm_part[8][M_VAL][2][16]; \
     HF_DECODE_BODY(M_VAL, 8, ushort8, intel_sub_group_block_read_us8, fwht128_sg16, 7, \
-                   HF_BF16_OUT, HF_DECODE_PREPARE_ROTATED, HF_DECODE_READ_SUM, TILE_N) \
+                   HF_BF16_OUT, HF_DECODE_PREPARE_ROTATED, HF_DECODE_READ_SUM, TILE_N, M_VAL > 1) \
 }
 
 #define DEFINE_HF_DECODE_SAVED_SUM(NAME, M_VAL) \
@@ -1129,7 +1153,7 @@ kernel void NAME(global const float* X_rot, global const float* X_sum, global co
                  global ushort* C_base, const int N, const int K) { \
     local float slm_part[8][M_VAL][2][16]; \
     HF_DECODE_BODY(M_VAL, 8, ushort8, intel_sub_group_block_read_us8, fwht128_sg16, 7, \
-                   HF_BF16_OUT, HF_DECODE_PREPARE_ROTATED, HF_DECODE_READ_SAVED_SUM, 32) \
+                   HF_BF16_OUT, HF_DECODE_PREPARE_ROTATED, HF_DECODE_READ_SAVED_SUM, 32, 1) \
 }
 
 DEFINE_HF_DECODE_SAVED_SUM(hf_decode_rotated_sum_m3, 3)
@@ -1192,7 +1216,7 @@ kernel void NAME(                                                               
     global const ushort* U_base = U + (long)e * (K >> 6) * N;                                       \
     global const float*  D_base = D + (long)e * N;                                                  \
     global const float*  B_base = (Bias != 0) ? Bias + (long)e * N : Bias;                          \
-    HF_DECODE_BODY(1, NJ, VEC_T, BLOCK_READ, FWHT, BLK_SHIFT, TO_OUT, HF_DECODE_PREPARE_FUSED, HF_DECODE_READ_SUM, 32)                               \
+    HF_DECODE_BODY(1, NJ, VEC_T, BLOCK_READ, FWHT, BLK_SHIFT, TO_OUT, HF_DECODE_PREPARE_FUSED, HF_DECODE_READ_SUM, 32, 0)                               \
 }
 
 DEFINE_HF_MOE_PAIR(hf_moe_pair_had128_bf16, 8, ushort8, intel_sub_group_block_read_us8, fwht128_sg16, 7, ushort, HF_BF16_OUT)
