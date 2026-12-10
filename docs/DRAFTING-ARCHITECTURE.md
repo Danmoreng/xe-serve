@@ -73,7 +73,7 @@ Every major primitive landed in `v0.14.0` solves a specific Xe2 hardware bottlen
 | **Multi-Slot XMX Attention + `C=16` Swarm** | Pointer-table XMX `qwen4_ms_attn_gqa_xmx_d256_s1` (`kernels/xe2_ops.cl`) + row-budgeted `plan_swarm_round` (`src/qwen4_swarm_scheduler.hpp`). | **High-concurrency serving (`C=4..32`)**: `593.37 tok/s` `C=32` plain (`32/32` exact) and `353–387 tok/s` `C=16` DFlash-2 swarm. | Pure single-user `C=1` CLI. |
 | **INT8 SP RS/AG TP=2 Prefill Collectives** | Per-128-block INT8 + FP32 scale P2P / Host-USM collectives for `M > 32`, hard-forced exact BF16 for `M <= 32` (`src/qwen4_tp_int8.hpp`). | **All multi-GPU `--tp 2` models** (both Dense and MoE!): `1.94x` fewer interconnect bytes (`+9.4%` P2P / `+14.3%` Host-USM prefill). | Single-GPU `--tp 1`. |
 | **Agentic Turbo (`XE_STRUCTURED_SPEC=1`)** | Exact jump-forward over grammar-forced runs (`p = 1.0`) in `M <= 8` chunks with exact RNG sync (`src/structured_speculative.hpp`). | **All models** running strict JSON Schema / tool-call grammars where multi-token syntax tokens are deterministic. | Free-form prose with no grammar constraints. |
-| **Hybrid CPU-GPU Cold-Expert MoE (`L1`, research branch)** | Evaluates uncached cold experts on write-back pinned RAM with AVX2/VNNI K-split instead of evicting warm VRAM experts (`src/qwen4_moe_cpu_cold.hpp`). | **Tight-VRAM MoE (`10–12 GB` B570/B580) + MTP** (`>= 15–20` misses/step): `-4%` to `-10%` true `ms/step`, `-46%` to `-57%` PCIe H2D. | Dense models, or VRAM-resident MoE (`>= 24 GB` B60/B70). |
+| **Hybrid CPU-GPU Cold-Expert MoE (`XE_MOE_CPU_COLD=1\|fast`, opt-in)** | Evaluates uncached host-RAM cold experts (`XeBit4` `4b/4b` & `XeBit3` `3b/4b`, `3b/3b`) on AVX2/AVX-512-VNNI while hot experts run on GPU without evicting warm VRAM slots (`src/qwen4_moe_cpu_cold.hpp`; explicitly outside strict `ndiff = 0`, default OFF). | **Tight-VRAM MoE (`10–12 GB` B570/B580) + MTP** (`>= 15–20` misses/step): `-4%` to `-10%` true `ms/step`, `-46%` to `-57%` PCIe H2D. | Dense models, VRAM-resident MoE (`>= 24 GB` B60/B70), or workloads requiring strict `ndiff = 0`. |
 
 ---
 
@@ -99,3 +99,25 @@ When a new model arrives, apply this checklist in order:
    - `ndiff = 0` greedy parity across `Serial == MTP == DFlash == C=8/16/32 == 3-tier MoE`.
    - Full-vocab KL divergence + NC2 known-bad control via `--eval-prefill-logits` & `quality_gate_suite.py`.
    - Cross-release real-sampling benchmark via `tools/xe_release_bench.py` (`before.json` vs `after.json`).
+
+### Case C: Nemotron-H & Nemotron-3.5-Lightning-30B-A3B DFlash (`v0.14.0` Foundation -> `v0.15.0` Engine)
+
+`v0.14.0` ships the full **offline contract, reference math, and quantizer foundation** for NVIDIA's Mamba-2 + MoE + Attention hybrid family (`NemotronH`), verified by 4 CI suites (`test_nemotron_h_config_cpu`, `test_nemotron_h_layout_cpu`, `test_nemotron_h_ref_cpu`, `test_quantize_nemotron_h_xebit4`):
+- **Checkpoint contracts (`src/nemotron_h_config.hpp`, `src/nemotron_h_layout.hpp`, `src/nemotron_h_ref.hpp`):** parses both NVIDIA's official `nvfp4_modelopt` `MIXED_PRECISION` release (`18,487` tensors) and `xe-serve`'s native **`xebit4_mixed`** format (`tools/quantize_nemotron_h_xebit4.py`, routed experts `XeBit4` Hadamard-128 with `down_proj` padded `1856 -> 1920`, shared expert / Mamba / attention `int8_had128`).
+- **Nemotron-3.5-Lightning-30B-A3B DFlash Drafter Blueprint (`DFlashDraftModel`):**
+  - Architecture: `model_type = "qwen3"`, **`6` full-attention layers**, `H = 2688`, `I = 6144`, `Hq = 32`, `Hkv = 2` (**`G = 16`**), **`head_dim = 128`**, `vocab_size = 131072`, `max_position_embeddings = 1,048,576` (YARN RoPE `factor = 128`, `orig = 8192`, `theta = 10000`), **`6` target hidden taps** (`target_layer_ids = [1, 5, 19, 29, 41, 51]`), `mask_token_id = 990`, `has_embed_tokens = true`, `has_lm_head = false` (shares target `lm_head`).
+  - **Day-0 Xe2 kernel reuse:** Because `head_dim = 128` and `G = 16`, this drafter maps **directly onto `xe-serve`'s existing 0-spill `q4df_block_attn_xmx[_m16]_bf16` and `_i8kv` XMX attention kernels** (no new attention kernel needed!) plus `q4df_i8_dpas_m16_*` single-pass projections once quantized to `int8_had128` / `XeBit4` — avoiding the `2.01 GB` full-vocab BF16 head bottleneck if paired with a block-aligned compact 32K head (`src/xedraft_contract.hpp`).
+  - **Remaining work for `v0.15.0` serving:** GPU Mamba-2 SSD scan + selective state kernel (`0 B` spills on `bmg_g21` & `bmg_g31`, BF16 SSM state option via the same pattern as `XE_GDN_SSTATE=bf16`), `NemotronHEngine` runtime wiring, and hooking the 6 target tap layers into `DFlashDraftModel`. No NemotronH inference engine or speed claim is made in `v0.14.0`.
+
+---
+
+## 5. `v0.14.0` Architecture & Drafter Readiness Matrix
+
+| Family / Mechanism | `v0.14.0` Status | Exact Serving Contract |
+|---|---|---|
+| **Qwen4-35B-A3B (`XeBit4.3`–`8.6`) + MTP / DFlash-2 / Swarm `C=16` / `1M k8v4` / Tier-3 NVMe** | **Shipped & live-verified** | `ndiff = 0` (`XE_MOE_CPU_COLD=1\|fast` opt-in approximate) |
+| **Gemma-4 12B Dense + E4B + 26B-A4B + DFlash (`B=8/16`, `m16`, XMX BF16 KV attn, Tier-2 COW)** | **Shipped & live-verified** | `ndiff = 0` (`XE_G4DF_BATCH_VERIFY=1` opt-in approximate) |
+| **Qwen3.5/3.8 Hybrid + DFlash-2 / `DSpine B=16` (`dspine_config`) + `Qwen3.8-Flash-Next` Quantizer** | **Shipped (hybrid + `dspine_config` + quantizer)** | `ndiff = 0`; upstream BF16 `DSpineDraftModel` fails closed |
+| **Inkling-2-Mini (`decode128` + DSpark) & Dense Llama/Qwen (`d128` INT8 KV)** | **Shipped & live-verified** | `ndiff = 0` |
+| **XeDraft (`src/xedraft_contract.hpp`, `tools/xedraft/` Apache-2.0)** | **Contract & trainer shipped (pre-pilot)** | Host contract + trainer verified (`163` CPU/PyTorch checks); engine loader waits for `V(9..16)` + engine-as-teacher pilot |
+| **Nemotron-H + Nemotron-3.5-Lightning DFlash (`src/nemotron_h_*`, `tools/quantize_nemotron_h_xebit4.py`)** | **Offline foundation & quantizer shipped** | `nvfp4_modelopt` + `xebit4_mixed` contracts verified (`4` CI suites); GPU Mamba-2 + DFlash serving planned for `v0.15.0` |

@@ -31,7 +31,9 @@
   - **INT8 `TP=2` Prefill Collectives (`--tp-collective-dtype int8`):** `1.94×` less interconnect traffic on `M > 32` prefill (`+9.4%` P2P / `+14.3%` Host-USM, `M <= 32` exact BF16, cross-exact).
   - **Low-VRAM Hybrid CPU+GPU Cold MoE (`XE_MOE_CPU_COLD=1|fast`, opt-in):** Evaluates cold host-RAM routed experts (`XeBit4` & `XeBit3` `3b/4b`, `3b/3b`) on AVX2/AVX-512-VNNI while hot experts run on GPU without evicting warm VRAM slots (explicitly outside strict `ndiff = 0`; default OFF).
   - **Locality-Aware Adaptive-K (`XE_ADAPTIVE_K_U=1`, opt-in):** Device-side 16-byte unique-expert popcount keeps target Level-Zero graph replay ON while adapting speculative depth `K` to routed expert locality.
-  - **Inkling-2 `decode128` (`+5.1%`, `ndiff = 0`), Llama/Qwen dense INT8 KV (`2.0×` less KV VRAM), Agentic Turbo (`XE_STRUCTURED_SPEC=1`), load-time `spillMemSize` gate, and `xe-core v2` / frozen HTTP API v1** (`/v1/capabilities` `schema_version: 1`, `X-Xe-Exact` headers).
+  - **Stateful Responses API & Qwen4 Vision Embedding Cache (`PR #87`, `@Danmoreng`):** `POST /v1/responses` now supports `store: true` and `previous_response_id` continuations with bounded history/TTL/metrics, plus a 512 MiB content-addressed vision embedding cache skipping ViT re-encoding across cold KV prefix misses.
+  - **Inkling-2 `decode128` (`+5.1%`, `ndiff = 0`), Llama/Qwen dense INT8 KV (`2.0×` less KV VRAM), Agentic Turbo (`XE_STRUCTURED_SPEC=1`), QSA compress-ratio geometry (`PR #95`), deterministic host tests (`PR #91`), native B65 receipts (`PR #92`), load-time `spillMemSize` gate, and `xe-core v2` / frozen HTTP API v1** (`/v1/capabilities` `schema_version: 1`, `X-Xe-Exact` headers).
+  - **Architecture & Drafting Playbook (`docs/DRAFTING-ARCHITECTURE.md`):** complete Day-0 Xe2 blueprint covering `DSpine B=16`, `XeDraft` (`tools/xedraft/`, Apache-2.0 contract + trainer), `Qwen4-27B Dense` readiness, and **`Nemotron-H` + `Nemotron-3.5-Lightning-30B-A3B` DFlash** (`nvfp4_modelopt` + `xebit4_mixed` offline foundation & quantizer).
 
 ---
 

@@ -221,12 +221,14 @@ The release measurement is deliberately modest: a 320-token JSON-schema generati
 - **Inkling-2 `decode128`:** a 128-GRF decode twin module is built beside the 256-GRF module. Measured decode improved `54.45 -> 56.97 tok/s` (`+5.1%`, `ndiff = 0`). `XE_INK2_DEC128=0` rolls back.
 - **Llama/Qwen dense INT8 KV (`d128`):** `--kv-quant int8` now has zero-spill INT8 store, decode and prefill attention kernels for dense Llama-family models. `XE_LLAMA_KV_INT8=0` forces BF16 KV.
 
-### J. Frozen HTTP API v1 surface
+### J. Frozen HTTP API v1 surface, Stateful Responses API (`PR #87`) & Community Fixes (`PR #91/#92/#95`)
 
 `/v1/capabilities` is now schema versioned. The response includes additive fields for `schema_version`, `api_version`, `responses_stability`, `exact`, `sessions`, `kernel_pack` and `build`. Responses also carry:
 
 - `X-Xe-Exact`: whether the request was served on an exact greedy/speculative path.
 - `X-Xe-Exact-Reason`: the machine-readable reason when exactness does not apply.
+
+`POST /v1/responses` now supports stateful continuations (`store: true` + `previous_response_id` with bounded retention/TTL/workspace limits, typed `404 previous_response_not_found`, and `503` workspace contention) alongside a 512 MiB Qwen4 Vision embedding cache (`PR #87`, `@Danmoreng`). `v0.14.0` also integrates `PR #95` (`@vogeligor-oss`, QSA chunk shape derived from indexer compress ratio, fixes `#90`), `PR #91` (`@timnevits`, deterministic host pipeline tests, fixes `#89`), and `PR #92` (`@timnevits`, native Arc Pro B65 `v0.13.0` receipts).
 
 `POST /v1/sessions/{id}/branches` is reserved in the API and returns `501` until session branching is implemented. Existing additive clients can key off `schema_version: 1`; do not parse the exactness headers as proof for sampling modes outside the exact greedy contract.
 
@@ -280,6 +282,7 @@ The rest of the Quick Card Picker recommendations from `v0.13.0` still apply. Fi
 ## 7. Opt-In Approximate Modes & Not Claimed in This Release
 
 - **`XE_MOE_CPU_COLD=1|fast` (opt-in low-VRAM CPU+GPU hybrid cold-expert MoE, default OFF):** Supports both `XeBit4` (`4b/4b`) and `XeBit3` (`3b/4b`, `3b/3b`) tiers for 10–12 GB Arc rigs where VRAM cannot hold all routed experts. Because CPU AVX2/AVX-512-VNNI INT8 dot products differ in rounding order from GPU XMX BF16, it is explicitly labeled outside the strict `ndiff = 0` exact-parity guarantee (`0` unpack bug verified across `XeBit4.9`/`XeBit4.3`; leave unset for bit-exact `ndiff = 0`).
+- **Nemotron-H & Nemotron-3.5-Lightning-30B-A3B DFlash:** `v0.14.0` ships the verified offline checkpoint contract (`nvfp4_modelopt` + `xebit4_mixed`), CPU reference math, quantizer (`tools/quantize_nemotron_h_xebit4.py`), and the Day-0 `DFlashDraftModel` (`G=16, head_dim=128`) Xe2 architecture blueprint in [`docs/DRAFTING-ARCHITECTURE.md`](DRAFTING-ARCHITECTURE.md). No NemotronH GPU inference engine or speed claim is made in `v0.14.0`.
 - **XeDraft is not a shipping end-to-end drafter in this guide.** Host-only contracts, training tooling or experimental scaffolding do not imply an integrated verified serving path.
 - **P4DX v1 is a wire-framing contract.** This release does not claim a production disaggregated prefill/decode deployment.
 - **Gemma-4 Full-H GPTQ** is a quantizer and manifest contract improvement, not a new measured quality tier.
