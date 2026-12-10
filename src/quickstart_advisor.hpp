@@ -345,7 +345,7 @@ inline QuickstartPlan build_quickstart_plan(const HardwareInput& in) {
 
 inline std::string format_quickstart_text(const QuickstartPlan& p) {
     std::ostringstream oss;
-    char hw_line[256];
+    char hw_line[512];
     std::snprintf(hw_line, sizeof(hw_line),
                   "  Tier:     %s (%s, %d GB/s)\n"
                   "  VRAM:     %dx %.1f GiB (%.1f GiB total)\n"
