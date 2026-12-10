@@ -1,6 +1,6 @@
 # Agent & Operator Upgrade Guide — `xe-serve v0.14.0`
 
-> **Kernel Pack Upgrade (`v0.13.0` -> `v0.14.0`):** `v0.14.0` needs a new 0-spill Xe2 kernel pack (`KERNEL_PACK_VERSION="v0.14.0"`, SHA-256 `70b8eace24ac5dc30058c26e9760c2d133448f8d7e6e29aa62af1023575b313c`). The pack ships `26` required modules (`78` files across `bmg_g21`, `bmg_g31` and SPIR-V; `27` modules / `81` files when optional `qwen3_verify_shared_kv` is built). It grows `qwen4_kv_manifold` to `26` kernels for asymmetric `k8v4` KV and native XMX prefill, `qwen4_dflash2` to `27` kernels for single-pass `M = 9..16` DSpine projections, `qwen4_ops` to `137` kernels, `qwen4_multislot` to `14` kernels, `xe2_ops` to `53` kernels, and adds the Inkling-2 `decode128` twin module. A `v0.13.0` pack fails closed with a rebuild message. `./install.sh --install-bin` fetches the pack and checks it against the SHA-256 pinned in `install.sh`.
+> **Kernel Pack Upgrade (`v0.13.0` -> `v0.14.0`):** `v0.14.0` needs a new 0-spill Xe2 kernel pack (`KERNEL_PACK_VERSION="v0.14.0"`, SHA-256 `2628cb98c293128d7a9c1f51fefb5af9762924c6b2d0821737a7a8fd8efb3b09`). The pack ships `26` required modules (`78` files across `bmg_g21`, `bmg_g31` and SPIR-V; `27` modules / `81` files when optional `qwen3_verify_shared_kv` is built). It grows `qwen4_kv_manifold` to `26` kernels for asymmetric `k8v4` KV and native XMX prefill, `qwen4_dflash2` to `27` kernels for single-pass `M = 9..16` DSpine projections, `qwen4_ops` to `139` kernels (including device-side unique-expert popcount), `qwen4_multislot` to `14` kernels, `xe2_ops` to `53` kernels, and adds the Inkling-2 `decode128` twin module. A `v0.13.0` pack fails closed with a rebuild message. `./install.sh --install-bin` fetches the pack and checks it against the SHA-256 pinned in `install.sh`.
 >
 > **Runtime spill gate:** required kernels now also fail closed at load time when `zeKernelGetProperties().spillMemSize` is nonzero. This catches a SPIR-V JIT spill on an unseen Xe2 SKU instead of silently running a slow kernel. `XE_ALLOW_KERNEL_SPILLS=1` is a diagnostic override only, not a supported serving mode.
 
@@ -152,9 +152,15 @@ Measured with a 10K prefill running concurrently with decode, `--prefill-chunk 4
 
 The best measured p99 inter-token latency reduction is `9.0x` at slice `2`. `v0.14.0` also carries the `P4DX v1` wire-framing contract for future disaggregated prefill/decode operation; the contract is present, but a production disaggregated serving deployment is not claimed in this release.
 
-### D. `C=16` DFlash-2 swarm and the fast MoE decode/verify fix
+### D. `C=16` DFlash-2 swarm, fast MoE fix, and drafter exactness/graph wins
 
 Qwen4 DFlash-2 gains a row-budgeted multi-slot swarm scheduler: up to 16 concurrent slots and 32 verify rows per round, while each slot's causal span remains within the exact `<= 16`-row verify path. In the original swarm receipt, aggregate throughput rose from `289.96 tok/s` at `C=4` to `386.94 tok/s` at `C=16` (`+33.4%`, 192 generated tokens per slot), with `C=4 == C=16` exact output.
+
+Three additional speculative-decoding fixes land in `v0.14.0`:
+- **Independent drafter graph replay:** DFlash-2 propose/ingest graphs replay even when the target runs eager (for example on 10–16 GB MoE-cache cards), unless `--no-graph` / `XE_NO_GRAPH=1` is set (`+1.35%` on B580 `11.2 GiB` cap, `ndiff = 0`).
+- **Device-side 16-byte unique-expert popcount (`XE_ADAPTIVE_K_U=1`):** two zero-spill kernels (`qwen4_ue_mark_bitmap`, `qwen4_ue_popcount_clear`) count unique routed experts per step on-device, keeping target graph replay enabled under `XE_ADAPTIVE_K_U=1`.
+- **HTTP `top_k` cliff fix:** OpenAI-compatible HTTP requests that raise `temperature > 0` without passing `top_k` now preserve the model card's `top_k` (e.g. `20` on Qwen4) even when the server started with `--greedy`, and explicit `top_k = 0` or `top_k > 64` HTTP requests stay on DFlash-2 via exact full-vocab Leviathan rejection sampling instead of silently falling back to serial decode.
+- **Gemma-4 BF16 KV XMX drafter attention:** `Gemma4DFlashDrafter` now dispatches `q4df_block_attn_xmx_bf16` / `q4df_block_attn_xmx_m16_bf16` on supported geometries (`XE_G4DF_NO_XMX_ATTN=1` rollback).
 
 A separate kernel lookup typo had silently disabled the fast grouped XMX MoE decode/verify path. Restoring it improves the shipping path in a same-binary A/B measurement on one Arc Pro B70:
 
@@ -267,13 +273,13 @@ The rest of the Quick Card Picker recommendations from `v0.13.0` still apply. Fi
 - `k8v4` is not a drop-in replacement for every workload: it currently excludes vision, tensor parallelism, pipeline parallelism and multi-slot serving.
 - Tier-3 NVMe prefix files are cache artifacts. They are validated against model identity, KV layout and GDN state dtype; do not copy them between incompatible builds or models and expect reuse.
 - `--prefill-layer-slice` is single-GPU Qwen4-only and cannot combine with `--pp` or `--loop`.
-- `XE_GDN_SSTATE=bf16`, `--tp-collective-dtype int8` and `XE_STRUCTURED_SPEC=1` are opt-in. Unset them to return to the default behavior.
-- `XE_DF_M16_PROJ=0`, `XE_ATTN_XMX=0`, `XE_INK2_DEC128=0` and `XE_LLAMA_KV_INT8=0` are rollback or A/B switches, not recommended defaults.
+- `XE_GDN_SSTATE=bf16`, `--tp-collective-dtype int8`, `XE_STRUCTURED_SPEC=1`, `XE_ADAPTIVE_K_U=1`, and `XE_MOE_CPU_COLD=1|fast` are opt-in. Unset them to return to the default behavior.
+- `XE_DF_M16_PROJ=0`, `XE_ATTN_XMX=0`, `XE_G4DF_NO_XMX_ATTN=1`, `XE_INK2_DEC128=0` and `XE_LLAMA_KV_INT8=0` are rollback or A/B switches, not recommended defaults.
 - `/v1/capabilities` schema `v1` is additive. Clients should tolerate future additive fields.
 
-## 7. Not Shipped or Not Claimed in This Release
+## 7. Opt-In Approximate Modes & Not Claimed in This Release
 
-- **L1 CPU+GPU hybrid cold-expert MoE is not shipped.** It remains a post-release research arm; no CPU cold-expert serving speed or quality claim is made here.
+- **`XE_MOE_CPU_COLD=1|fast` (opt-in low-VRAM CPU+GPU hybrid cold-expert MoE, default OFF):** Supports both `XeBit4` (`4b/4b`) and `XeBit3` (`3b/4b`, `3b/3b`) tiers for 10–12 GB Arc rigs where VRAM cannot hold all routed experts. Because CPU AVX2/AVX-512-VNNI INT8 dot products differ in rounding order from GPU XMX BF16, it is explicitly labeled outside the strict `ndiff = 0` exact-parity guarantee (`0` unpack bug verified across `XeBit4.9`/`XeBit4.3`; leave unset for bit-exact `ndiff = 0`).
 - **XeDraft is not a shipping end-to-end drafter in this guide.** Host-only contracts, training tooling or experimental scaffolding do not imply an integrated verified serving path.
 - **P4DX v1 is a wire-framing contract.** This release does not claim a production disaggregated prefill/decode deployment.
 - **Gemma-4 Full-H GPTQ** is a quantizer and manifest contract improvement, not a new measured quality tier.

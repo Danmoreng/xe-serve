@@ -150,6 +150,8 @@ CLI flags take precedence where both forms exist. Boolean parsing is not uniform
 | `XE_MOE_CACHE_SLOTS` | Alternative to `--moe-cache-slots`: `auto`, `off`/`0`, or integer `5..512` before family/policy narrowing. Empty behaves as unset; invalid non-empty values fail. |
 | `XE_MOE_CACHE_POLICY` | `global`, `per-layer`, or `rrip`. Empty behaves as unset; invalid non-empty values fail. |
 | `XE_MOE_HOST_GB` | `auto` or a positive finite GiB number. Empty behaves as unset; invalid non-empty values fail. |
+| `XE_MOE_CPU_COLD` | Opt-in hybrid CPU+GPU cold-expert MoE offload for low-VRAM (`10–12 GB`) Qwen4 rigs (`0` = default off, `1` = safe, `fast` = aggressive; supports `XeBit4` and `XeBit3` `3b/4b`, `3b/3b`). Outside strict `ndiff = 0` due to AVX2/AVX-512-VNNI vs GPU XMX rounding order; invalid values fail closed. |
+| `XE_ADAPTIVE_K_U` | Opt-in routed-expert-locality Adaptive-K scheduler for Qwen4 DFlash-2 (`0` = default off, `1` = on; strict fail-closed). Uses device-side 16-byte unique-expert popcount so target Level-Zero graph replay stays enabled. |
 | `XE_NGRAM_RESIDENCY` | `auto`, `ram`, `nvme`, or `mmap`; empty means `auto`, other invalid values fail. Normally set through `--ngram-residency`. |
 | `XE_NGRAM_CACHE_MB` | NVMe row-cache MiB. Parsed leniently: only integer results in `16..16384` override the default `256`; empty, malformed, or out-of-range values are silently ignored. Normally set through `--ngram-cache-mb`. |
 | `XE_VRAM_CAP_GIB` | Backing variable for `--vram-cap`. Parsed with `atof`; values `<= 0`, including malformed text, are silently ignored. Prefer the CLI flag, which validates positive input. |

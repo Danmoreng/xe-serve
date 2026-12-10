@@ -14,7 +14,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 > **Upgrading from `v0.13.0`?** Start with [`docs/AGENT-UPGRADE-v0.14.0.md`](docs/AGENT-UPGRADE-v0.14.0.md) — and run [`tools/xe_release_bench.py`](tools/xe_release_bench.py) **before** and **after** upgrading to measure real model-card sampling speeds, `p99 TBT`, and VRAM reductions on your own GPU.
 >
-> **Prebuilt kernel pack:** `xe-serve-kernels-v0.14.0.tar.gz` (SHA-256 `70b8eace24ac5dc30058c26e9760c2d133448f8d7e6e29aa62af1023575b313c`, 78 files across 26 required modules, `0 B` spills on `bmg_g21` and `bmg_g31` + SPIR-V, fetched automatically by `./install.sh --install-bin`).
+> **Prebuilt kernel pack:** `xe-serve-kernels-v0.14.0.tar.gz` (SHA-256 `2628cb98c293128d7a9c1f51fefb5af9762924c6b2d0821737a7a8fd8efb3b09`, 78 files across 26 required modules, `0 B` spills on `bmg_g21` and `bmg_g31` + SPIR-V, fetched automatically by `./install.sh --install-bin`).
 
 ### Added
 - **Cross-release before/after benchmark tool (`tools/xe_release_bench.py`, `tests/test_xe_release_bench.py`):** zero-dependency CLI measuring real model-card sampling (`temp=1.0, top_p=0.95, top_k=20, seed=42`) across serial, MTP, DFlash-2, 8K/16K INT8/`k8v4`/BF16 GDN `S_state`, concurrent HTTP serving, 8K prefill `p99 TBT` stall (`--prefill-layer-slice 2`), prefix-cache return TTFT, and VRAM/context capacity before and after any upgrade.
