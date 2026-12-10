@@ -159,6 +159,7 @@ SUITES = [
     cpp("test_llama_kv_i8_cpu"),
     cpp("test_gemma4_prefix_cache_cpu"),
     cpp("test_xe_core_cpu"),
+    cpp("test_quickstart_and_mem_summary_cpu"),
     # Python, standard library only.
     py("test_qwen4_flops_bytes"),  # skills/ FLOPs and weight-bytes calculator
     py("test_http_auth"),  # builds tests/http_mock_server.cpp itself; startup checks skip without build/xe-serve

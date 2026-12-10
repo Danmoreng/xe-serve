@@ -19,6 +19,8 @@
 #include "inkling2_model.hpp"
 #include "json_mini.hpp"
 #include "llama_model.hpp"
+#include "mem_summary.hpp"
+#include "quickstart_advisor.hpp"
 #include "qwen3_hybrid_model.hpp"
 #include "qwen3_dflash2.hpp"
 #include "qwen4_model.hpp"
@@ -5678,6 +5680,7 @@ static void print_usage() {
         "xe-serve " XE_SERVE_VERSION " — Native Intel Xe2 Level-Zero Inference Engine\n\n"
         "Usage:\n"
         "  xe-serve --list-devices\n"
+        "  xe-serve quickstart [--json] [--ram-gb N] [--vram-gb N] [--gpus N]\n"
         "  xe-serve inspect <model_dir> [--verify-sha256] [--json]\n"
         "  xe-serve repl --model <dir> [--system <text>] [--no-think] [--config <file.json>]\n"
         "  xe-serve agent|launch <harness> [--model <dir>] [--port 8000] [--max-seq N] [--idle-exit 15m | --keep] [--sync] [-- <args...>]\n"
@@ -5782,6 +5785,16 @@ static int run_main(int argc, char** original_argv) {
     if (argc >= 2) {
         const std::string cmd = original_argv[1];
         if (cmd == "inspect") return xe2::run_checkpoint_inspect(argc, original_argv);
+        if (cmd == "quickstart") {
+            auto probe_quickstart = []() -> std::vector<xe2::quickstart::DetectedGpu> {
+                std::vector<xe2::quickstart::DetectedGpu> out;
+                for (const auto& d : xe2::L0Runtime::probe_devices()) {
+                    out.push_back(xe2::quickstart::DetectedGpu{d.name, d.vram_bytes, d.device_id, d.arch_tag});
+                }
+                return out;
+            };
+            return xe2::quickstart::run_quickstart_subcommand(argc, original_argv, probe_quickstart);
+        }
         auto probe_gpus = []() -> std::vector<xe2::agent::GpuInfo> {
             std::vector<xe2::agent::GpuInfo> out;
             for (const auto& d : xe2::L0Runtime::probe_devices()) {
@@ -6816,7 +6829,12 @@ static int run_main(int argc, char** original_argv) {
         if (no_graph) tp_engine.set_use_graph_replay(false);
         if (!loop_dir.empty() && loop_depth > 1) tp_engine.attach_loop_adapter(kernel_dir, loop_dir, loop_depth);
         std::unique_ptr<xe2::Qwen4DFlash2Drafter> dflash;
+        std::vector<uint64_t> drafter_vram_by_rank(tp_engine.l0s_.size(), 0ULL);
         if (!dflash_dir.empty()) {
+            std::vector<uint64_t> before(tp_engine.l0s_.size(), 0ULL);
+            for (size_t r = 0; r < tp_engine.l0s_.size(); ++r) {
+                before[r] = tp_engine.l0s_[r]->alloc_device_bytes_.load(std::memory_order_relaxed);
+            }
             if constexpr (std::is_same_v<GroupT, xe2::Qwen4TPGroup>) {
                 // The group is passed so XE_DFLASH_TP=1 can split the drafter across its GPUs.
                 dflash = std::make_unique<xe2::Qwen4DFlash2Drafter>(tp_engine, kernel_dir, dflash_dir, model_dir,
@@ -6825,9 +6843,14 @@ static int run_main(int argc, char** original_argv) {
                 dflash = std::make_unique<xe2::Qwen4DFlash2Drafter>(*tp_engine.ranks_[0], kernel_dir, dflash_dir, model_dir,
                                                                     dflash_vocab_map, nullptr, q4_enable_chain);
             }
+            for (size_t r = 0; r < tp_engine.l0s_.size(); ++r) {
+                const uint64_t after = tp_engine.l0s_[r]->alloc_device_bytes_.load(std::memory_order_relaxed);
+                drafter_vram_by_rank[r] = (after >= before[r]) ? (after - before[r]) : 0ULL;
+            }
         }
         std::unique_ptr<xe2::Qwen4VisionEncoder> vision_enc;
         int vision_vram_mib = 0;
+        uint64_t vision_vram_bytes = 0;
         if (no_vision) {
             std::printf("[vision] disabled (--no-vision; saves ~1.0 GiB VRAM for KV cache)\n");
         } else {
@@ -6843,11 +6866,35 @@ static int run_main(int argc, char** original_argv) {
                     throw std::runtime_error("Fail-closed: vision out_hidden_size (" + std::to_string(vision_enc->cfg_.out_hidden_size) +
                                              ") does not match decoder hidden_size (" + std::to_string(tp_engine.cfg_.hidden_size) + ")");
                 }
-                double wt_mib = (double)(tp_engine.l0s_[0]->alloc_device_bytes_ - vram_before) / (1024.0 * 1024.0);
+                const uint64_t vram_after = tp_engine.l0s_[0]->alloc_device_bytes_.load(std::memory_order_relaxed);
+                vision_vram_bytes = (vram_after >= vram_before) ? (vram_after - vram_before) : 0ULL;
+                double wt_mib = (double)vision_vram_bytes / (1024.0 * 1024.0);
                 vision_vram_mib = (int)std::lround(wt_mib);
                 print_vision_enabled(*vision_enc, wt_mib, vision_reserve_bytes);
             }
         }
+        auto emit_group_mem_summary = [&](uint64_t pc_bytes, uint64_t pc_nvme_bytes) {
+            xe2::MemSummary ms;
+            uint64_t moe_host_total = 0;
+            for (size_t r = 0; r < tp_engine.ranks_.size(); ++r) {
+                const uint64_t vis_b = (r == 0) ? vision_vram_bytes : 0ULL;
+                ms.devices.push_back(tp_engine.ranks_[r]->vram_breakdown((int)r, vis_b, drafter_vram_by_rank[r]));
+                moe_host_total += tp_engine.ranks_[r]->moe_pinned_bytes_;
+            }
+            ms.ram.available_bytes = xe2::read_host_mem_available_bytes();
+            if (!tp_engine.ranks_.empty()) {
+                ms.ram.ple_table_bytes = tp_engine.ranks_[0]->ngram_table_.table_bytes();
+                ms.ram.ple_mode = tp_engine.ranks_[0]->ngram_table_.residency_mode_label();
+                if (ms.ram.ple_mode == "nvme") {
+                    ms.ram.ple_nvme_cache_bytes = (uint64_t)tp_engine.ranks_[0]->ngram_table_.cache_bytes();
+                }
+            }
+            ms.ram.moe_host_bytes = moe_host_total;
+            ms.ram.vision_ram_bytes = vision_enc ? vision_enc->host_weight_bytes() : 0ULL;
+            ms.ram.prefix_cache_bytes = pc_bytes;
+            ms.ram.prefix_nvme_quota_bytes = pc_nvme_bytes;
+            xe2::print_mem_summary_stderr(ms);
+        };
         if (eval_seq_in.empty() && eval_prefill_in.empty()) {
             const int wm = dflash ? (q4_ext_k + 1) : (mtp_k > 0 ? (mtp_k + 1) : 1);
             tp_engine.warmup_graphs(wm, /*include_topk=*/true);
@@ -6943,10 +6990,14 @@ static int run_main(int argc, char** original_argv) {
                 Qwen4BatchScheduler<GroupT> sched(tp_engine, max_concurrent, chunk, mtp_k, eos_ids,
                                                   &prefix_cache, vision_enc.get(), decode_steps_per_prefill);
                 hcfg.kv_pool_exhausted = [&sched] { return sched.kv_pool_exhausted(); };
+                emit_group_mem_summary(prefix_cache.enabled() ? (uint64_t)prefix_cache.max_bytes() : 0ULL,
+                                       nvme_store ? nvme_prefix_cli.max_bytes() : 0ULL);
                 return serve_or_repl(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
                     return sched.submit(req, std::move(cb));
                 });
             }
+            emit_group_mem_summary(prefix_cache.enabled() ? (uint64_t)prefix_cache.max_bytes() : 0ULL,
+                                   nvme_store ? nvme_prefix_cli.max_bytes() : 0ULL);
             xe2::Q4LiveSlotState live_state;
             return serve_or_repl(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
                 GenerateStats st;
@@ -6961,6 +7012,7 @@ static int run_main(int argc, char** original_argv) {
                 return st;
             });
         }
+        emit_group_mem_summary(0ULL, 0ULL);
         Tokenizer::StreamDecoder* dec = nullptr;
         SessionIO io = make_cli_io(dec);
         ChatTemplateOptions cli_copt;
@@ -7360,12 +7412,17 @@ static int run_main(int argc, char** original_argv) {
         }
         if (!loop_dir.empty() && loop_depth > 1) engine.attach_loop_adapter(kernel_dir, loop_dir, loop_depth);
         std::unique_ptr<xe2::Qwen4DFlash2Drafter> dflash;
+        uint64_t drafter_vram_bytes = 0;
         if (!dflash_dir.empty()) {
+            const uint64_t df_before = l0.alloc_device_bytes_.load(std::memory_order_relaxed);
             dflash = std::make_unique<xe2::Qwen4DFlash2Drafter>(engine, kernel_dir, dflash_dir, model_dir,
                                                                 dflash_vocab_map, nullptr, q4_enable_chain);
+            const uint64_t df_after = l0.alloc_device_bytes_.load(std::memory_order_relaxed);
+            drafter_vram_bytes = (df_after >= df_before) ? (df_after - df_before) : 0ULL;
         }
         std::unique_ptr<xe2::Qwen4VisionEncoder> vision_enc;
         int vision_vram_mib = 0;
+        uint64_t vision_vram_bytes = 0;
         if (no_vision) {
             std::printf("[vision] disabled (--no-vision; saves ~1.0 GiB VRAM for KV cache)\n");
         } else {
@@ -7378,11 +7435,28 @@ static int run_main(int argc, char** original_argv) {
                     throw std::runtime_error("Fail-closed: vision out_hidden_size (" + std::to_string(vision_enc->cfg_.out_hidden_size) +
                                              ") does not match decoder hidden_size (" + std::to_string(engine.cfg_.hidden_size) + ")");
                 }
-                double wt_mib = (double)(l0.alloc_device_bytes_ - vram_before) / (1024.0 * 1024.0);
+                const uint64_t vram_after = l0.alloc_device_bytes_.load(std::memory_order_relaxed);
+                vision_vram_bytes = (vram_after >= vram_before) ? (vram_after - vram_before) : 0ULL;
+                double wt_mib = (double)vision_vram_bytes / (1024.0 * 1024.0);
                 vision_vram_mib = (int)std::lround(wt_mib);
                 print_vision_enabled(*vision_enc, wt_mib, vision_reserve_bytes);
             }
         }
+        auto emit_single_mem_summary = [&](uint64_t pc_bytes, uint64_t pc_nvme_bytes, uint64_t extra_df_bytes) {
+            xe2::MemSummary ms;
+            ms.devices.push_back(engine.vram_breakdown(device_idx, vision_vram_bytes, drafter_vram_bytes + extra_df_bytes));
+            ms.ram.available_bytes = xe2::read_host_mem_available_bytes();
+            ms.ram.ple_table_bytes = engine.ngram_table_.table_bytes();
+            ms.ram.ple_mode = engine.ngram_table_.residency_mode_label();
+            if (ms.ram.ple_mode == "nvme") {
+                ms.ram.ple_nvme_cache_bytes = (uint64_t)engine.ngram_table_.cache_bytes();
+            }
+            ms.ram.moe_host_bytes = engine.moe_pinned_bytes_;
+            ms.ram.vision_ram_bytes = vision_enc ? vision_enc->host_weight_bytes() : 0ULL;
+            ms.ram.prefix_cache_bytes = pc_bytes;
+            ms.ram.prefix_nvme_quota_bytes = pc_nvme_bytes;
+            xe2::print_mem_summary_stderr(ms);
+        };
         if (eval_seq_in.empty() && eval_prefill_in.empty()) {
             const int wm = dflash ? (q4_ext_k + 1) : (mtp_k > 0 ? (mtp_k + 1) : 1);
             engine.warmup_graphs(wm, /*include_topk=*/serve_mode || (sp.temperature > 0.0f));
@@ -7447,7 +7521,9 @@ static int run_main(int argc, char** original_argv) {
             if (max_concurrent > 1) {
                 std::vector<std::unique_ptr<xe2::Qwen4DFlash2Drafter>> extra_dflash;
                 std::array<xe2::Qwen4DFlash2Drafter*, xe2::kSwarmMaxSlots> drafter_ptrs{};
+                uint64_t extra_df_bytes = 0;
                 if (dflash) {
+                    const uint64_t ex_before = l0.alloc_device_bytes_.load(std::memory_order_relaxed);
                     drafter_ptrs[0] = dflash.get();
                     const int n_df = std::min(max_concurrent, xe2::kSwarmMaxSlots);
                     for (int s = 1; s < n_df; ++s) {
@@ -7455,16 +7531,22 @@ static int run_main(int argc, char** original_argv) {
                             engine, kernel_dir, dflash_dir, model_dir, dflash_vocab_map, dflash.get()));
                         drafter_ptrs[(size_t)s] = extra_dflash.back().get();
                     }
+                    const uint64_t ex_after = l0.alloc_device_bytes_.load(std::memory_order_relaxed);
+                    extra_df_bytes = (ex_after >= ex_before) ? (ex_after - ex_before) : 0ULL;
                 }
                 Qwen4BatchScheduler<xe2::Qwen4Engine> sched(engine, max_concurrent, chunk, mtp_k, eos_ids,
                                                           &prefix_cache, vision_enc.get(), decode_steps_per_prefill,
                                                           drafter_ptrs, std::min(dflash_k, 7), prefill_layer_slice);
                 hcfg.vram_gib = (double)l0.alloc_device_bytes_ / 1073741824.0;
                 hcfg.kv_pool_exhausted = [&sched] { return sched.kv_pool_exhausted(); };
+                emit_single_mem_summary(prefix_cache.enabled() ? (uint64_t)prefix_cache.max_bytes() : 0ULL,
+                                        nvme_store ? nvme_prefix_cli.max_bytes() : 0ULL, extra_df_bytes);
                 return serve_or_repl(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
                     return sched.submit(req, std::move(cb));
                 });
             }
+            emit_single_mem_summary(prefix_cache.enabled() ? (uint64_t)prefix_cache.max_bytes() : 0ULL,
+                                    nvme_store ? nvme_prefix_cli.max_bytes() : 0ULL, 0ULL);
             xe2::Q4LiveSlotState live_state;
             return serve_or_repl(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
                 GenerateStats st;
@@ -7479,6 +7561,7 @@ static int run_main(int argc, char** original_argv) {
                 return st;
             });
         }
+        emit_single_mem_summary(0ULL, 0ULL, 0ULL);
         Tokenizer::StreamDecoder* dec = nullptr;
         SessionIO io = make_cli_io(dec);
         ChatTemplateOptions cli_copt;

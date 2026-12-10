@@ -1126,7 +1126,10 @@ Qwen4Engine::Qwen4Engine(L0Runtime& l0, const std::string& kernel_dir, const std
         }
     }
     load_multislot_kernels();
+    const uint64_t alloc_before_weights = l0_.alloc_device_bytes_.load(std::memory_order_relaxed);
     load_config_and_weights(model_dir, ngram_path, shared_st);
+    const uint64_t alloc_after_weights = l0_.alloc_device_bytes_.load(std::memory_order_relaxed);
+    vram_weights_bytes_ = (alloc_after_weights >= alloc_before_weights) ? (alloc_after_weights - alloc_before_weights) : 0ULL;
     if ((kv_sym(Q4KvQuant::Int4) || kv_is_manifold() || kv_asym()) && cfg_.head_dim != 256) {
         throw std::runtime_error("Fail-closed: --kv-quant " + q4_kv_layout_name(kv_layout_) + " kernels require head_dim 256 (got " + std::to_string(cfg_.head_dim) + ")");
     }
@@ -2610,6 +2613,7 @@ void Qwen4Engine::alloc_scratch_and_kv() {
                      (double)(l0_.vmem_max_chunks() * l0_.vmem_chunk_bytes()) / (1024.0 * 1024.0 * 1024.0),
                      (double)l0_.alloc_device_bytes_ / (1024.0 * 1024.0 * 1024.0));
     } else {
+        const uint64_t kv_alloc_before = l0_.alloc_device_bytes_.load(std::memory_order_relaxed);
         for (int l = layer_begin_; l < layer_end_; ++l) {
             auto& lw = layers_[l];
             if (lw.is_linear) continue;
@@ -2634,6 +2638,8 @@ void Qwen4Engine::alloc_scratch_and_kv() {
             if (v_sink_full) mtp_layer_.v_sink = l0_.alloc_device(v_sink_full, 64);
             mtp_layer_.idx_k_pool     = l0_.alloc_device(kpool_bytes, 64);
         }
+        const uint64_t kv_alloc_after = l0_.alloc_device_bytes_.load(std::memory_order_relaxed);
+        vram_static_kv_bytes_ += (kv_alloc_after >= kv_alloc_before) ? (kv_alloc_after - kv_alloc_before) : 0ULL;
         std::fprintf(stderr, "[Qwen4] Total VRAM allocated (weights + KV@%d + M=%d arena, kv=%s): %.2f GiB\n",
                      max_seq_, max_batch_, q4_kv_layout_name(kv_layout_).c_str(),
                      (double)l0_.alloc_device_bytes_ / (1024.0 * 1024.0 * 1024.0));
@@ -5318,6 +5324,42 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
 // =========================================================================
 // GPU LRU routed-expert cache (--moe-cache-slots)
 // =========================================================================
+
+VramBreakdown Qwen4Engine::vram_breakdown(int device_idx, uint64_t vision_vram_bytes, uint64_t drafter_vram_bytes) const {
+    VramBreakdown b;
+    b.device_idx = device_idx;
+    b.usable_bytes = l0_.total_vram_bytes_;
+    b.weights_bytes = vram_weights_bytes_;
+    b.moe_cache_bytes = moe_slot_vram_bytes_;
+    if (moe_slots_ > 0) {
+        const char* pol = moe_rrip_ ? "rrip" : (moe_global_ ? "global" : "per-layer");
+        b.moe_cache_note = std::to_string(moe_slots_) + " slots, " + pol;
+    } else {
+        b.moe_cache_note = "resident";
+    }
+    b.vision_vram_bytes = vision_vram_bytes;
+    b.drafter_vram_bytes = drafter_vram_bytes;
+    b.reserve_bytes = kv_unified_ ? vram_reserve_kv_pool_bytes(l0_.total_vram_bytes_) : vram_reserve_bytes();
+
+    const uint64_t dev_alloc = l0_.alloc_device_bytes_.load(std::memory_order_relaxed);
+    const uint64_t vmem_phys = l0_.vmem_physical_bytes();
+    const uint64_t fixed_alloc = (dev_alloc >= vmem_phys) ? (dev_alloc - vmem_phys) : dev_alloc;
+    const uint64_t accounted = b.weights_bytes + b.moe_cache_bytes + vram_static_kv_bytes_ +
+                               b.vision_vram_bytes + b.drafter_vram_bytes;
+    b.scratch_bytes = (fixed_alloc > accounted) ? (fixed_alloc - accounted) : 0ULL;
+
+    if (kv_unified_ && l0_.vmem_ready()) {
+        const uint64_t pool_cap = (uint64_t)l0_.vmem_max_chunks() * (uint64_t)l0_.vmem_chunk_bytes();
+        const uint64_t headroom = (b.usable_bytes > fixed_alloc + b.reserve_bytes)
+                                      ? (b.usable_bytes - fixed_alloc - b.reserve_bytes)
+                                      : 0ULL;
+        b.kv_pool_bytes = (headroom > 0) ? std::min(pool_cap, headroom) : pool_cap;
+    } else {
+        b.kv_pool_bytes = vram_static_kv_bytes_;
+    }
+    b.kv_note = q4_kv_layout_name(kv_layout_) + ", max_seq=" + std::to_string(max_seq_);
+    return b;
+}
 
 std::string Qwen4Engine::moe_cache_summary() const {
     const auto& s = moe_stats_;
@@ -10441,6 +10483,7 @@ void Qwen4Engine::init_slot_pool(int max_slots) {
                     if (v_sink_local) st.v_sink[l] = l0_.alloc_device(v_sink_local, 64);
                     st.vm_idx_k_pool[l] = l0_.vmem_reserve(kpool_bytes, &st.idx_k_pool[l]);
                 } else {
+                    const uint64_t kv_before = l0_.alloc_device_bytes_.load(std::memory_order_relaxed);
                     st.k_cache[l]        = l0_.alloc_device(k_per_qsa_local, 64);
                     st.v_cache[l]        = l0_.alloc_device(v_per_qsa_local, 64);
                     if (kv_scaled()) {
@@ -10450,6 +10493,8 @@ void Qwen4Engine::init_slot_pool(int max_slots) {
                     if (k_sink_local) st.k_sink[l] = l0_.alloc_device(k_sink_local, 64);
                     if (v_sink_local) st.v_sink[l] = l0_.alloc_device(v_sink_local, 64);
                     st.idx_k_pool[l]     = l0_.alloc_device(kpool_bytes, 64);
+                    const uint64_t kv_after = l0_.alloc_device_bytes_.load(std::memory_order_relaxed);
+                    vram_static_kv_bytes_ += (kv_after >= kv_before) ? (kv_after - kv_before) : 0ULL;
                 }
             }
         }
@@ -10467,6 +10512,7 @@ void Qwen4Engine::init_slot_pool(int max_slots) {
                 }
                 st.vm_mtp_idx_k_pool = l0_.vmem_reserve(kpool_bytes, &st.mtp_idx_k_pool);
             } else {
+                const uint64_t kv_before = l0_.alloc_device_bytes_.load(std::memory_order_relaxed);
                 st.mtp_k_cache        = l0_.alloc_device(k_per_qsa_full, 64);
                 st.mtp_v_cache        = l0_.alloc_device(v_per_qsa_full, 64);
                 if (kv_scaled()) {
@@ -10474,6 +10520,8 @@ void Qwen4Engine::init_slot_pool(int max_slots) {
                     st.mtp_v_scale    = l0_.alloc_device(kv_scale_full, 64);
                 }
                 st.mtp_idx_k_pool     = l0_.alloc_device(kpool_bytes, 64);
+                const uint64_t kv_after = l0_.alloc_device_bytes_.load(std::memory_order_relaxed);
+                vram_static_kv_bytes_ += (kv_after >= kv_before) ? (kv_after - kv_before) : 0ULL;
             }
         }
     }

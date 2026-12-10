@@ -8,6 +8,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **Startup VRAM & host RAM `[mem-summary]` resource breakdown tree (`src/mem_summary.hpp`, `src/qwen4_model.*`, `src/qwen4_ngram.hpp`, `src/main.cpp`, closes `#94`):** prints a single scannable `[mem-summary]` tree to `stderr` after engine allocation showing per-GPU VRAM (`weights`, `moe-cache`, `kv-pool`, `scratch`, optional `vision-vram`/`drafter`, `reserve`, and `total / usable`) and host RAM (`ple-table`, `moe-host`, `vision-ram`, `prefix-cache`, and `total budget`) without affecting `stdout` or JSON output.
+- **Hardware auto-advisor (`xe-serve quickstart`, `src/quickstart_advisor.hpp`, `src/main.cpp`):** auto-detects Intel Arc Battlemage GPUs (PCI ID + VRAM via Level-Zero) and host RAM (`/proc/meminfo`), or accepts `--vram-gb`, `--ram-gb`, `--gpus`, and `--json` overrides, emitting a copy-paste 3-step recipe (`hf download`, tuned `xe-serve serve`, and `xe-serve agent <claude|codex|pi|opencode>`) across all 7 Battlemage profiles (`B570 10G`, `B580 12G`, `Pro B50 16G`, `Pro B60 24G`, `Pro B65/B70 32G`, `2x TP=2`, and `16 GB RAM PC`).
+- **Prebuilt binary + 78-kernel release bundle packer & opt-in installer (`tools/package_release_bundle.sh`, `install.sh --prebuilt`):** builds deterministic, zero-symlink (`tar -h`) `xe-serve-v<VER>-linux-x86_64.tar.gz` bundles with `bin/xe-serve`, all 78 verified kernel binaries, `LICENSE`, `NOTICE`, and `SHA256SUMS` (`--dry-run` supported); `install.sh --prebuilt` verifies SHA-256 and installs `~/.local/bin/xe-serve` without requiring `cmake` or `g++`. CPU tests in `tests/test_quickstart_and_mem_summary_cpu.cpp`.
+
 ---
 
 ## [0.14.0] - 2026-12-10

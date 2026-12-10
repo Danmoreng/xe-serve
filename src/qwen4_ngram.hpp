@@ -249,6 +249,8 @@ public:
         cache_vals_.clear();
         cache_vals_.shrink_to_fit();
         cache_slots_ = 0;
+        table_bytes_ = 0;
+        residency_mode_label_ = "none";
         nvme_reads_.store(0, std::memory_order_relaxed);
         if (fd_ >= 0) { ::close(fd_); fd_ = -1; }
     }
@@ -503,6 +505,7 @@ public:
 
         size_t avail = read_mem_available_bytes();
         size_t table_bytes = (size_t)(num_rows * (uint64_t)row_bytes);
+        table_bytes_ = (uint64_t)table_bytes;
         bool fits_ram = (avail == 0) || (avail >= table_bytes + (4ULL << 30));
 
         if (req_mode == Qwen4NgramResidency::RAM) {
@@ -543,6 +546,7 @@ public:
             cache_keys_.assign(cache_slots_, UINT64_MAX);
             cache_vals_.assign(cache_slots_ * (size_t)row_bytes, 0);
             double cache_actual_mb = (double)(cache_keys_.size() * 8 + cache_vals_.size()) / (1024.0 * 1024.0);
+            residency_mode_label_ = "nvme";
             std::fprintf(stderr,
                          "[Qwen4-PLE] Loaded %s (%s, %.2f GiB, %llu rows, residency=nvme, o_direct=%s, cache=%.0f MiB / %zu slots)\n",
                          path.c_str(), fname, (double)table_bytes / (1024.0 * 1024.0 * 1024.0),
@@ -563,6 +567,7 @@ public:
         if (active_residency == Qwen4NgramResidency::MMAP) {
             // Demand-paged low-RAM mmap: MADV_RANDOM only, NO MADV_HUGEPAGE (avoids 2 MiB fault amp!), NO prefault, NO mlock!
             madvise(mapped_, mapped_size_, MADV_RANDOM);
+            residency_mode_label_ = "mmap-demand";
             std::fprintf(stderr,
                          "[Qwen4-PLE] Loaded %s (%s, %.2f GiB, %llu rows, residency=mmap-demand, mlock=no)\n",
                          path.c_str(), fname, (double)table_bytes / (1024.0 * 1024.0 * 1024.0),
@@ -591,6 +596,7 @@ public:
             mlocked_ = true;
             mlocked_bytes_ = mapped_size_;
             madvise(mapped_, mapped_size_, MADV_HUGEPAGE);
+            residency_mode_label_ = "ram-pinned";
             std::fprintf(stderr, "[Qwen4-PLE] Loaded %s (%s, %.2f GiB, %llu rows, residency=ram-pinned, mlock=yes)\n",
                          path.c_str(), fname, (double)table_bytes / (1024.0 * 1024.0 * 1024.0),
                          (unsigned long long)num_rows);
@@ -600,6 +606,7 @@ public:
         if (!force_prefault) {
             active_residency = Qwen4NgramResidency::MMAP;
             madvise(mapped_, mapped_size_, MADV_RANDOM);
+            residency_mode_label_ = "mmap-fast";
             double cur_gib = (have_rl && rl.rlim_cur != RLIM_INFINITY) ? ((double)rl.rlim_cur / 1073741824.0) : -1.0;
             std::fprintf(stderr,
                          "[Qwen4-PLE] Loaded %s (%s, %.2f GiB, %llu rows, residency=mmap-fast, mlock=no-rlimit[%.2f GiB]; "
@@ -629,6 +636,7 @@ public:
         for (auto& w : workers) w.join();
         for (uint64_t a : accs) sink ^= a;
         (void)sink;
+        residency_mode_label_ = "ram-prefault";
         std::fprintf(stderr, "[Qwen4-PLE] Loaded %s (%s, %.2f GiB, %llu rows, residency=ram-prefault, mlock=no-rlimit)\n",
                      path.c_str(), fname, (double)table_bytes / (1024.0 * 1024.0 * 1024.0),
                      (unsigned long long)num_rows);
@@ -787,6 +795,8 @@ public:
     size_t cache_slots() const { return cache_slots_; }
     size_t cache_bytes() const { return cache_keys_.size() * sizeof(uint64_t) + cache_vals_.size(); }
     uint64_t nvme_reads() const { return nvme_reads_.load(std::memory_order_relaxed); }   // preads since load()
+    uint64_t table_bytes() const { return table_bytes_; }
+    const std::string& residency_mode_label() const { return residency_mode_label_; }
 
     // Gather M consecutive tokens starting at `pos0` inside `tok_hist` -> `dst_bf16 [M, num_heads * head_dim]`
     // (== [M, ple_embed_dim]; 16 x 128 = 2048 for Qwen4-35B-A3B, 16 x 160 = 2560 for Flash-Next).
@@ -1037,6 +1047,8 @@ private:
     size_t mlocked_bytes_ = 0;
     bool use_o_direct_ = false;
     size_t cache_slots_ = 0;
+    uint64_t table_bytes_ = 0;
+    std::string residency_mode_label_ = "none";
     mutable std::vector<uint64_t> cache_keys_;
     mutable std::vector<uint8_t> cache_vals_;
     mutable std::array<std::mutex, kNumCacheShards> cache_mu_;

@@ -10,6 +10,7 @@
 
 #include "host_profile.hpp"
 #include "kv_pool_admission.hpp"
+#include "mem_summary.hpp"
 #include "l0_runtime.hpp"
 #include "qwen4_idx_rows.hpp"
 #include "qwen4_kv_layout.hpp"
@@ -1138,6 +1139,7 @@ public:
     ze_event_handle_t lm_meta_spare_ev_ = nullptr;
     bool lm_route_async_disabled_ = false;
     uint64_t moe_pinned_bytes_ = 0, moe_slot_vram_bytes_ = 0;
+    uint64_t vram_weights_bytes_ = 0, vram_static_kv_bytes_ = 0;
     void* d_slot_ids_ = nullptr;          // [P_max] I32: slot id per routed pair (replaces d_topk_ids_ for the routed kernels)
     int*  h_topk_ids_ = nullptr;          // pinned [P_max] router ids, read back after the router
     int*  h_ue_ids_ = nullptr;            // opt-in [num_layers * max_decode_batch * top_k] per-layer router snapshots (XE_LOG_UNIQUE_EXPERTS=1)
@@ -1218,6 +1220,7 @@ public:
     bool moe_rrip_ = false;
     MoeStats moe_stats_;
     std::string moe_cache_summary() const;
+    VramBreakdown vram_breakdown(int device_idx, uint64_t vision_vram_bytes = 0, uint64_t drafter_vram_bytes = 0) const;
 
     void setup_tp_peers(const std::vector<void*>& peer_recv_ptrs,
                         const std::vector<void*>& peer_flag_ptrs,
