@@ -153,9 +153,28 @@ const char* prefix_cache_status_str(PrefixCacheResult r) {
     }
 }
 
-std::string build_cache_headers(const GenerateStats& st) {
-    if (st.prefix_result == PrefixCacheResult::Disabled) return "";
+// Why the served path is outside the greedy parity guarantee, or nullptr when it is covered.
+// Derived from what ran (backend stats + the request's own sampling), never from CLI flags:
+// a drafter flag on a sampled request must not claim exactness.
+const char* response_inexact_reason(const GenerateStats& st, const xe2::SamplingParams& sp) {
+    if (!st.inexact_reason.empty()) return st.inexact_reason.c_str();
+    if (sp.temperature > 0.0f) return "sampling";
+    return nullptr;
+}
+
+// Headers of a completed non-streaming generation: X-Xe-Exact always, X-Xe-Cache-* when the
+// prefix cache is enabled. Streaming responses send their headers before decode starts, so they
+// carry neither.
+std::string build_generation_headers(const GenerateStats& st, const xe2::SamplingParams& sp) {
     std::string h;
+    if (const char* reason = response_inexact_reason(st, sp)) {
+        h += "X-Xe-Exact: false\r\nX-Xe-Exact-Reason: ";
+        h += reason;
+        h += "\r\n";
+    } else {
+        h += "X-Xe-Exact: true\r\n";
+    }
+    if (st.prefix_result == PrefixCacheResult::Disabled) return h;
     h += "X-Xe-Cache-Status: ";
     h += prefix_cache_status_str(st.prefix_result);
     h += "\r\nX-Xe-Cache-Matched: " + std::to_string(st.cached_tokens) + "\r\n";
@@ -1259,6 +1278,7 @@ const char* http_status_text(int status) {
         case 404: return "Not Found";
         case 413: return "Payload Too Large";
         case 429: return "Too Many Requests";
+        case 501: return "Not Implemented";
         case 503: return "Service Unavailable";
         default: return "Internal Server Error";
     }
@@ -1770,6 +1790,14 @@ bool is_loopback_host(const std::string& host) {
     return host == "127.0.0.1" || host == "localhost" || host.rfind("127.", 0) == 0;
 }
 
+// "/v1/sessions/{id}/branches" with a non-empty id that contains no '/'.
+bool is_session_branches_path(const std::string& path) {
+    constexpr std::string_view head = "/v1/sessions/", tail = "/branches";
+    if (path.size() <= head.size() + tail.size() || !path.starts_with(head) || !path.ends_with(tail)) return false;
+    const std::string_view id = std::string_view(path).substr(head.size(), path.size() - head.size() - tail.size());
+    return id.find('/') == std::string_view::npos;
+}
+
 std::string build_capabilities_json(const HttpServerConfig& cfg, const Tokenizer& tok) {
     ChatTemplateOptions think_opt;
     think_opt.enable_thinking = true;
@@ -1783,6 +1811,7 @@ std::string build_capabilities_json(const HttpServerConfig& cfg, const Tokenizer
         : (is_qwen4 ? "[\"off\",\"low\",\"high\",\"xhigh\"]" : "[\"off\",\"high\"]");
     const ThinkEffort eff_def = (!reasoning || !cfg.default_thinking) ? ThinkEffort::Off : cfg.default_reasoning_effort;
     return std::string("{\"object\":\"capabilities\"") +
+           ",\"schema_version\":" + std::to_string(XE_SERVE_CAPABILITIES_SCHEMA) +
            ",\"protocols\":[\"chat\",\"completions\",\"messages\",\"responses\"]" +
            ",\"endpoints\":[\"/v1/chat/completions\",\"/v1/completions\",\"/v1/messages\",\"/v1/messages/count_tokens\","
            "\"/v1/responses\",\"/v1/models\",\"/v1/capabilities\",\"/health\",\"/metrics\",\"/tokenize\",\"/detokenize\"]" +
@@ -1805,7 +1834,14 @@ std::string build_capabilities_json(const HttpServerConfig& cfg, const Tokenizer
            ",\"drafter\":" + json_escape(cfg.drafter.empty() ? "none" : cfg.drafter) +
            ",\"auth\":" + (cfg.api_key.empty() ? "false" : "true") +
            ",\"idle_exit_seconds\":" + idle +
-           ",\"version\":" + json_escape(cfg.version) + "}";
+           ",\"version\":" + json_escape(cfg.version) +
+           ",\"api_version\":\"" XE_SERVE_API_VERSION "\"" +
+           ",\"responses_stability\":\"beta\"" +
+           ",\"exact\":true" +      // non-streaming generations carry X-Xe-Exact
+           ",\"sessions\":false" +  // POST /v1/sessions/{id}/branches answers 501 until COW branching ships
+           ",\"kernel_pack\":{\"version\":\"" XE_SERVE_KERNEL_PACK_VERSION "\",\"schema\":" +
+           std::to_string(XE_SERVE_KERNEL_PACK_SCHEMA) + ",\"sha256\":\"" XE_SERVE_KERNEL_PACK_SHA256 "\"}" +
+           ",\"build\":{\"version\":\"" XE_SERVE_VERSION "\",\"commit\":\"" XE_SERVE_BUILD_COMMIT "\"}}";
 }
 
 } // namespace
@@ -2208,7 +2244,7 @@ int run_openai_http_server(
                                "\"timings\":" + build_timings_json(stats) + "}";
                     }
                     reused = send_http_json(cfd, 200, "OK", body, cfg.cors_origin, keep_alive,
-                                            build_cache_headers(stats)) && keep_alive;
+                                            build_generation_headers(stats, prep.greq.sampling)) && keep_alive;
                 }
                 return;
             }
@@ -2302,7 +2338,7 @@ int run_openai_http_server(
                     send_str(cfd, asm_msg.finish(stop_reason, stop_seq, usage));
                 } else {
                     reused = send_http_json(cfd, 200, "OK", asm_msg.message_json(stop_reason, stop_seq, usage),
-                                            cfg.cors_origin, keep_alive, build_cache_headers(gen.stats)) && keep_alive;
+                                            cfg.cors_origin, keep_alive, build_generation_headers(gen.stats, prep.greq.sampling)) && keep_alive;
                 }
                 return;
             }
@@ -2399,8 +2435,17 @@ int run_openai_http_server(
                 } else {
                     reused = send_http_json(cfd, 200, "OK",
                                             asm_resp.response_json(truncated ? "incomplete" : "completed", &usage, truncated),
-                                            cfg.cors_origin, keep_alive) && keep_alive;
+                                            cfg.cors_origin, keep_alive,
+                                            build_generation_headers(gen.stats, prep.greq.sampling)) && keep_alive;
                 }
+                return;
+            }
+
+            // Reserved v1 route for copy-on-write session branching. Fails closed until the engine has
+            // a COW KV pool; /v1/capabilities reports "sessions":false meanwhile.
+            if (req.method == "POST" && is_session_branches_path(req.path)) {
+                send_openai_error(cfd, 501, "Session branching is not available in this build",
+                                  "not_implemented_error", "branches_unavailable", cfg.cors_origin);
                 return;
             }
 

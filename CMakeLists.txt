@@ -28,6 +28,25 @@ add_executable(xe-serve
 target_include_directories(xe-serve PRIVATE src)
 target_compile_options(xe-serve PRIVATE -O3 -Wall -Wextra)
 target_link_libraries(xe-serve PRIVATE ze_loader Threads::Threads)
+
+# Build commit for --version and /v1/capabilities. Resolved at configure time; outside a git
+# checkout (Docker context, release tarball) src/version.hpp falls back to "unknown".
+# Override with -DXE_SERVE_BUILD_COMMIT=<12 hex>.
+if(NOT XE_SERVE_BUILD_COMMIT)
+    find_package(Git QUIET)
+    if(GIT_FOUND)
+        execute_process(COMMAND ${GIT_EXECUTABLE} -C ${CMAKE_CURRENT_SOURCE_DIR} rev-parse --short=12 HEAD
+                        OUTPUT_VARIABLE XE_SERVE_BUILD_COMMIT OUTPUT_STRIP_TRAILING_WHITESPACE
+                        ERROR_QUIET RESULT_VARIABLE _xe_git_rc)
+        if(NOT _xe_git_rc EQUAL 0)
+            unset(XE_SERVE_BUILD_COMMIT)
+        endif()
+    endif()
+endif()
+if(XE_SERVE_BUILD_COMMIT MATCHES "^[0-9a-f]+$")
+    target_compile_definitions(xe-serve PRIVATE XE_SERVE_BUILD_COMMIT="${XE_SERVE_BUILD_COMMIT}")
+endif()
+
 option(XE_SERVE_FAULT_INJECT "Test-only fault injection hooks (never for release builds)" OFF)
 if(XE_SERVE_FAULT_INJECT)
     target_compile_definitions(xe-serve PRIVATE XE_SERVE_FAULT_INJECT)

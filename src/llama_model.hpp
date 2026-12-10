@@ -49,8 +49,10 @@ struct LlamaLayerWeights {
     LlamaPackedLinear mlp_gate_up;
     LlamaPackedLinear mlp_down;
 
-    void* k_cache = nullptr; // [max_seq, Hkv, D] BF16
-    void* v_cache = nullptr; // [max_seq, Hkv, D] BF16
+    void* k_cache = nullptr; // [max_seq, Hkv, D] BF16 or INT8
+    void* v_cache = nullptr; // [max_seq, Hkv, D] BF16 or INT8
+    void* k_scale = nullptr; // [max_seq, Hkv] FP32 when kv_int8_
+    void* v_scale = nullptr; // [max_seq, Hkv] FP32 when kv_int8_
 };
 
 // Generic dense Llama / Qwen2 / Qwen3 / Nanbeige / Mistral XeBit4 (hf_int4_g16) engine.
@@ -62,6 +64,7 @@ public:
     int max_batch_ = 128;
     int max_decode_batch_ = 8;
     int max_splits_ = 128;
+    bool kv_int8_ = false;
     bool use_graph_replay_ = true;
     bool imm_dirty_ = false;
 
@@ -74,8 +77,11 @@ public:
     ze_kernel_handle_t k_add_rmsnorm_ = nullptr;
     ze_kernel_handle_t k_res_add_ = nullptr;
     ze_kernel_handle_t k_qkv_rope_ = nullptr;
+    ze_kernel_handle_t k_qkv_rope_i8_ = nullptr;
     ze_kernel_handle_t k_attn_dec_ = nullptr;
     ze_kernel_handle_t k_attn_pre_ = nullptr;
+    ze_kernel_handle_t k_attn_dec_i8_ = nullptr;
+    ze_kernel_handle_t k_attn_pre_i8_ = nullptr;
     ze_kernel_handle_t k_attn_s2_ = nullptr;
     ze_kernel_handle_t k_silu_mul_ = nullptr;
     ze_kernel_handle_t k_lm_head_xmx_ = nullptr;
@@ -147,7 +153,7 @@ public:
     int num_lm_wg_ = 0;
 
     LlamaDenseEngine(L0Runtime& l0, const std::string& kernel_dir,
-                     const std::string& model_dir, int max_seq = 32768);
+                     const std::string& model_dir, int max_seq = 32768, bool kv_int8 = false);
 
     void forward_batch(const int* tok_ids, const int* positions, int M,
                        int* out_next_tokens, bool compute_lm_head = true,

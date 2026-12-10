@@ -6,7 +6,7 @@ set -euo pipefail
 # (reusing complete local kernels, building with ocloc+python3, or downloading
 # a compatible SHA-256-verified release pack), builds Release binary, and checks GPUs.
 
-# Release version and compatible prebuilt kernel pack (75 files across 25 modules, 0 B spill on bmg_g21 and bmg_g31 + SPIR-V).
+# Release version and compatible prebuilt kernel pack (78 files across 26 modules, 0 B spill on bmg_g21 and bmg_g31 + SPIR-V).
 XE_SERVE_VERSION="v0.13.0"
 KERNEL_PACK_VERSION="v0.13.0"
 KERNELS_SHA256="bac8ed05589c986cc3af49465ce07518d579d123d595ac60506c1f350af26e2b"
@@ -61,7 +61,7 @@ fi
 
 echo "==> Checking Xe2 kernel binaries (AOT bmg_g21 + bmg_g31 + portable SPIR-V)..."
 # Every module kernels/build_all.sh builds (tests/test_kernel_manifest.py keeps the two lists equal).
-KERNEL_STEMS="xe2_ops inkling2_ops qwen3_gdn qwen3_dflash2 qwen4_dflash2 qwen4_dflash2_decode128 dflash_xmx inkling2_dspark xebit3_kernels xebit3_kernels_decode128 hf_int4_kernels hf_int4_kernels_decode128 qwen4_ops qwen4_ops_decode128 qwen4_kv_int4 qwen4_kv_int4_decode128 qwen4_kv_manifold qwen4_kv_manifold_decode128 qwen4_loop qwen4_vision qwen4_moe_kernels qwen4_moe_kernels_decode128 qwen4_i8_tiers qwen4_i8_tiers_decode128 qwen4_multislot"
+KERNEL_STEMS="xe2_ops inkling2_ops inkling2_ops_decode128 qwen3_gdn qwen3_dflash2 qwen4_dflash2 qwen4_dflash2_decode128 dflash_xmx inkling2_dspark xebit3_kernels xebit3_kernels_decode128 hf_int4_kernels hf_int4_kernels_decode128 qwen4_ops qwen4_ops_decode128 qwen4_kv_int4 qwen4_kv_int4_decode128 qwen4_kv_manifold qwen4_kv_manifold_decode128 qwen4_loop qwen4_vision qwen4_moe_kernels qwen4_moe_kernels_decode128 qwen4_i8_tiers qwen4_i8_tiers_decode128 qwen4_multislot"
 OPTIONAL_KERNEL_STEMS="qwen3_verify_shared_kv"
 
 # Prints the first required module that lacks a binary in the given directory (default: kernels).

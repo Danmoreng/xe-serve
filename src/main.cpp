@@ -394,6 +394,19 @@ static int run_gemma4_session(xe2::Gemma4Engine& engine,
             live->has_dflash = false;
         }
     }
+    // Tier-2 host prefix cache (default ON without drafters, XE_GEMMA4_PREFIX_CACHE=0 to disable):
+    // restore a cached prefix longer than Tier-1 holds.
+    if (engine.t2_cache_) {
+        const xe2::Gemma4T2Hit hit = engine.t2_restore(prompt, cached_tokens);
+        if (hit.len > cached_tokens) {
+            cached_tokens = hit.len;
+            if (live) {
+                live->clear();
+                live->tokens.assign(prompt.begin(), prompt.begin() + hit.len);
+                live->note_kv_write(hit.kv_written); // ring slots outside the restored rows bound later rewinds
+            }
+        }
+    }
     int pos = cached_tokens;
     int first_tok = 0;
     int n_prompt = (int)prompt.size();
@@ -426,6 +439,8 @@ static int run_gemma4_session(xe2::Gemma4Engine& engine,
     auto t_pre1 = std::chrono::steady_clock::now();
     xe2::host_profile_report("prefill");
     double prefill_ms = std::chrono::duration<double, std::milli>(t_pre1 - t_pre0).count();
+    // Snapshot before decode overwrites ring slots (adds the D2H of the uncached rows to time-to-first-token).
+    if (engine.t2_cache_) engine.t2_capture(prompt);
 
     if (!dump_logits_path.empty()) {
         std::ofstream ofs(dump_logits_path, std::ios::binary);
@@ -757,6 +772,7 @@ static int run_gemma4_spec_session(xe2::Gemma4Engine& engine,
                                                    std::string(std::getenv("XE_G4DF_BATCH_VERIFY")) == "1");
             engine.forward_batch(v_toks.data(), v_pos.data(), 1 + k, next_toks.data(), true, nullptr, false,
                                  /*m_invariant=*/!dflash || !g4df_batch_verify);
+            if (dflash && g4df_batch_verify && io.stats) io.stats->inexact_reason = "g4df_batch_verify";
             bool rejected = false;
             if (io.structured) {
                 engine.read_all_logits(logits_host.data(), 1 + k);
@@ -5107,79 +5123,174 @@ static int run_qwen4_any(EngineT& engine, xe2::Qwen4DFlash2Drafter* dflash, int 
 }
 
 
-template <typename EngineT, typename StepFn, typename ResetFn>
-static int run_eval_seq_logits_impl(EngineT& engine, const std::string& in_path, const std::string& out_path, StepFn&& step, ResetFn&& reset) {
+static uint16_t eval_f32_to_f16(float x) {
+    uint32_t u;
+    std::memcpy(&u, &x, 4);
+    uint32_t sign = (u >> 16) & 0x8000u;
+    int exp = (int)((u >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = u & 0x7FFFFFu;
+    if (exp <= 0) return (uint16_t)sign;
+    if (exp >= 31) return (uint16_t)(sign | 0x7C00u);
+    return (uint16_t)(sign | (((uint32_t)exp << 10) + ((mant + 0x1000u) >> 13)));
+}
+
+static void eval_write_f16_rows(std::ofstream& ofs, const float* src, std::vector<uint16_t>& tmp, size_t n) {
+    for (size_t i = 0; i < n; ++i) tmp[i] = eval_f32_to_f16(src[i]);
+    ofs.write(reinterpret_cast<const char*>(tmp.data()), (std::streamsize)(n * sizeof(uint16_t)));
+}
+
+template <typename EngineT, typename StepFn, typename ResetFn, typename PrefillFn>
+static int run_eval_seq_logits_impl(EngineT& engine, const std::string& in_path, const std::string& out_path,
+                                    int prefill_split, int prefill_chunk,
+                                    StepFn&& step, ResetFn&& reset, PrefillFn&& prefill_step) {
     std::ifstream ifs(in_path, std::ios::binary);
     if (!ifs) throw std::runtime_error("Cannot open --eval-seq-logits input: " + in_path);
     int32_t hdr[2] = {0, 0};
     ifs.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
     int S = hdr[0], L = hdr[1];
     if (S <= 0 || L <= 0) throw std::runtime_error("--eval-seq-logits invalid shape");
+    if (prefill_split < 0 || prefill_split >= L) {
+        throw std::runtime_error("--eval-prefill-split must satisfy 0 < P < input L");
+    }
+    if (prefill_split > 0 && prefill_chunk <= 0) throw std::runtime_error("--eval-prefill-split needs a positive prefill chunk");
     std::vector<int32_t> ids((size_t)S * L);
     ifs.read(reinterpret_cast<char*>(ids.data()), (std::streamsize)(ids.size() * sizeof(int32_t)));
     if (!ifs) throw std::runtime_error("--eval-seq-logits truncated input");
     const int V = engine.cfg_.vocab_size;
+    const int Lout = L - prefill_split;
     std::ofstream ofs(out_path, std::ios::binary);
     if (!ofs) throw std::runtime_error("Cannot open --eval-seq-logits output: " + out_path);
-    int32_t ohdr[3] = {S, L, V};
+    int32_t ohdr[3] = {S, Lout, V};
     ofs.write(reinterpret_cast<const char*>(ohdr), sizeof(ohdr));
 
-    auto f32_to_f16 = [](float x) -> uint16_t {
-        uint32_t u;
-        std::memcpy(&u, &x, 4);
-        uint32_t sign = (u >> 16) & 0x8000u;
-        int exp = (int)((u >> 23) & 0xFFu) - 127 + 15;
-        uint32_t mant = u & 0x7FFFFFu;
-        if (exp <= 0) return (uint16_t)sign;
-        if (exp >= 31) return (uint16_t)(sign | 0x7C00u);
-        return (uint16_t)(sign | (((uint32_t)exp << 10) + ((mant + 0x1000u) >> 13)));
-    };
-
-    std::vector<int> pos_buf(8), out_tok(8);
+    std::vector<int> pos_buf((size_t)std::max(8, prefill_chunk)), out_tok(8);
     std::vector<float> lg_f32((size_t)8 * V);
     std::vector<uint16_t> lg_f16((size_t)8 * V);
     auto t0 = std::chrono::steady_clock::now();
     for (int s = 0; s < S; ++s) {
         reset();
         const int* seq = ids.data() + (size_t)s * L;
-        for (int p0 = 0; p0 < L; p0 += 8) {
+        for (int p0 = 0; p0 < prefill_split; p0 += prefill_chunk) {
+            const int ch = std::min(prefill_chunk, prefill_split - p0);
+            for (int i = 0; i < ch; ++i) pos_buf[(size_t)i] = p0 + i;
+            prefill_step(seq + p0, pos_buf.data(), ch);
+        }
+        for (int p0 = prefill_split; p0 < L; p0 += 8) {
             int ch = std::min(8, L - p0);
-            for (int i = 0; i < ch; ++i) pos_buf[i] = p0 + i;
+            for (int i = 0; i < ch; ++i) pos_buf[(size_t)i] = p0 + i;
             step(seq + p0, pos_buf.data(), ch, out_tok.data(), lg_f32.data());
-            const size_t n = (size_t)ch * V;
-            for (size_t i = 0; i < n; ++i) lg_f16[i] = f32_to_f16(lg_f32[i]);
-            ofs.write(reinterpret_cast<const char*>(lg_f16.data()), (std::streamsize)(n * sizeof(uint16_t)));
+            eval_write_f16_rows(ofs, lg_f32.data(), lg_f16, (size_t)ch * V);
         }
     }
     double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    std::printf("[eval-seq-logits] S=%d L=%d V=%d -> %s in %.2fs\n", S, L, V, out_path.c_str(), dt);
+    if (prefill_split > 0) {
+        std::printf("[eval-seq-logits] S=%d L=%d P=%d scored_L=%d V=%d -> %s in %.2fs\n",
+                    S, L, prefill_split, Lout, V, out_path.c_str(), dt);
+    } else {
+        std::printf("[eval-seq-logits] S=%d L=%d V=%d -> %s in %.2fs\n", S, L, V, out_path.c_str(), dt);
+    }
+    return 0;
+}
+
+template <typename EngineT, typename PrefillFn, typename ReadRowsFn, typename ResetFn>
+static int run_eval_prefill_logits_impl(EngineT& engine, const std::string& in_path, const std::string& out_path,
+                                        int prefill_chunk, PrefillFn&& prefill_step, ReadRowsFn&& read_rows, ResetFn&& reset) {
+    if (prefill_chunk <= 0) throw std::runtime_error("--eval-prefill-logits needs a positive prefill chunk");
+    std::ifstream ifs(in_path, std::ios::binary);
+    if (!ifs) throw std::runtime_error("Cannot open --eval-prefill-logits input: " + in_path);
+    int32_t hdr[2] = {0, 0};
+    ifs.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+    int S = hdr[0], L = hdr[1];
+    if (S <= 0 || L <= 0) throw std::runtime_error("--eval-prefill-logits invalid shape");
+    std::vector<int32_t> ids((size_t)S * L);
+    ifs.read(reinterpret_cast<char*>(ids.data()), (std::streamsize)(ids.size() * sizeof(int32_t)));
+    if (!ifs) throw std::runtime_error("--eval-prefill-logits truncated input");
+    const int V = engine.cfg_.vocab_size;
+    std::ofstream ofs(out_path, std::ios::binary);
+    if (!ofs) throw std::runtime_error("Cannot open --eval-prefill-logits output: " + out_path);
+    int32_t ohdr[3] = {S, L, V};
+    ofs.write(reinterpret_cast<const char*>(ohdr), sizeof(ohdr));
+
+    constexpr int kScoreRows = 8;
+    std::vector<int> pos_buf((size_t)prefill_chunk);
+    std::vector<float> lg_f32((size_t)kScoreRows * V);
+    std::vector<uint16_t> lg_f16((size_t)kScoreRows * V);
+    auto t0 = std::chrono::steady_clock::now();
+    for (int s = 0; s < S; ++s) {
+        reset();
+        const int* seq = ids.data() + (size_t)s * L;
+        for (int p0 = 0; p0 < L; p0 += prefill_chunk) {
+            const int ch = std::min(prefill_chunk, L - p0);
+            for (int i = 0; i < ch; ++i) pos_buf[(size_t)i] = p0 + i;
+            prefill_step(seq + p0, pos_buf.data(), ch);
+            for (int row0 = 0; row0 < ch; row0 += kScoreRows) {
+                const int rows = std::min(kScoreRows, ch - row0);
+                read_rows(row0, rows, lg_f32.data());
+                eval_write_f16_rows(ofs, lg_f32.data(), lg_f16, (size_t)rows * V);
+            }
+        }
+    }
+    double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::printf("[eval-prefill-logits] S=%d L=%d V=%d chunk=%d -> %s in %.2fs\n",
+                S, L, V, prefill_chunk, out_path.c_str(), dt);
     return 0;
 }
 
 template <typename EngineT>
-static int run_qwen4_eval_seq_logits(EngineT& engine, const std::string& in_path, const std::string& out_path) {
-    return run_eval_seq_logits_impl(engine, in_path, out_path,
+static int run_qwen4_eval_seq_logits(EngineT& engine, const std::string& in_path, const std::string& out_path,
+                                     int prefill_split, int prefill_chunk) {
+    return run_eval_seq_logits_impl(engine, in_path, out_path, prefill_split, prefill_chunk,
         [&](const int* toks, const int* pos, int rows, int* out, float* logits) {
             engine.forward_batch(toks, pos, rows, out, /*compute_lm_head=*/true, nullptr,
                                  /*is_verify=*/true, /*compute_topk=*/false);
             engine.read_all_logits(logits, rows);
             engine.commit_verify(toks, pos[0], rows);
         },
+        [&] { engine.reset_state(); },
+        [&](const int* toks, const int* pos, int rows) {
+            engine.forward_batch(toks, pos, rows, nullptr, /*compute_lm_head=*/false, nullptr,
+                                 /*is_verify=*/false, /*compute_topk=*/false);
+        });
+}
+
+static int run_qwen4_eval_prefill_logits(xe2::Qwen4Engine& engine, const std::string& in_path, const std::string& out_path,
+                                         int prefill_chunk) {
+    return run_eval_prefill_logits_impl(engine, in_path, out_path, prefill_chunk,
+        [&](const int* toks, const int* pos, int rows) {
+            engine.forward_batch(toks, pos, rows, nullptr, /*compute_lm_head=*/false, nullptr,
+                                 /*is_verify=*/false, /*compute_topk=*/false);
+        },
+        [&](int row0, int rows, float* dst) { engine.read_prefill_logits_rows(row0, rows, dst); },
         [&] { engine.reset_state(); });
 }
 
-static int run_qwen3_eval_seq_logits(xe2::Qwen3HybridEngine& engine, const std::string& in_path, const std::string& out_path) {
-    return run_eval_seq_logits_impl(engine, in_path, out_path,
+static int run_qwen3_eval_seq_logits(xe2::Qwen3HybridEngine& engine, const std::string& in_path, const std::string& out_path,
+                                     int prefill_split, int prefill_chunk) {
+    return run_eval_seq_logits_impl(engine, in_path, out_path, prefill_split, prefill_chunk,
         [&](const int* toks, const int* pos, int rows, int* out, float* logits) {
             engine.forward_batch(toks, pos, rows, out, /*compute_lm_head=*/true, nullptr, /*is_verify=*/true);
             engine.read_all_logits(logits, rows);
             engine.commit_gdn_state(pos[0], rows);
         },
+        [&] { engine.reset_state(); },
+        [&](const int* toks, const int* pos, int rows) {
+            engine.forward_batch(toks, pos, rows, nullptr, /*compute_lm_head=*/false, nullptr, /*is_verify=*/false);
+        });
+}
+
+static int run_qwen3_eval_prefill_logits(xe2::Qwen3HybridEngine& engine, const std::string& in_path, const std::string& out_path,
+                                         int prefill_chunk) {
+    return run_eval_prefill_logits_impl(engine, in_path, out_path, prefill_chunk,
+        [&](const int* toks, const int* pos, int rows) {
+            engine.forward_batch(toks, pos, rows, nullptr, /*compute_lm_head=*/false, nullptr, /*is_verify=*/false);
+        },
+        [&](int row0, int rows, float* dst) { engine.read_prefill_logits_rows(row0, rows, dst); },
         [&] { engine.reset_state(); });
 }
 
-static int run_gemma4_eval_seq_logits(xe2::Gemma4Engine& engine, const std::string& in_path, const std::string& out_path) {
-    return run_eval_seq_logits_impl(engine, in_path, out_path,
+static int run_gemma4_eval_seq_logits(xe2::Gemma4Engine& engine, const std::string& in_path, const std::string& out_path,
+                                      int prefill_split, int prefill_chunk) {
+    return run_eval_seq_logits_impl(engine, in_path, out_path, prefill_split, prefill_chunk,
         [&](const int* toks, const int* pos, int rows, int* out, float* logits) {
             // m_invariant keeps every row on the decode-invariant kernel path, so logits do not depend
             // on whether the row was reached alone or as one row of the 8-row evaluation batch.
@@ -5187,6 +5298,21 @@ static int run_gemma4_eval_seq_logits(xe2::Gemma4Engine& engine, const std::stri
                                  /*force_prefill_w4a8=*/false, /*m_invariant=*/true);
             engine.read_all_logits(logits, rows);
         },
+        [] {},
+        [&](const int* toks, const int* pos, int rows) {
+            engine.forward_batch(toks, pos, rows, nullptr, /*compute_lm_head=*/false, nullptr,
+                                 /*force_prefill_w4a8=*/false, /*m_invariant=*/false);
+        });
+}
+
+static int run_gemma4_eval_prefill_logits(xe2::Gemma4Engine& engine, const std::string& in_path, const std::string& out_path,
+                                          int prefill_chunk) {
+    return run_eval_prefill_logits_impl(engine, in_path, out_path, prefill_chunk,
+        [&](const int* toks, const int* pos, int rows) {
+            engine.forward_batch(toks, pos, rows, nullptr, /*compute_lm_head=*/false, nullptr,
+                                 /*force_prefill_w4a8=*/false, /*m_invariant=*/false);
+        },
+        [&](int row0, int rows, float* dst) { engine.read_prefill_logits_rows(row0, rows, dst); },
         [] {});
 }
 
@@ -5210,7 +5336,7 @@ static void print_usage() {
         "           [--kv-quant bf16|int8|int4|manifold_2b|manifold_3b|manifold_4b|manifold_5b] (full-attention KV cache, default bf16.\n"
         "                                       Qwen4 MoE: all modes, auto int8 with --moe-cache-slots at --max-seq >= 32768;\n"
         "                                       int8 ~2.0x, manifold_5b ~3.1x, int4 ~3.6x, manifold_4b ~3.9x, manifold_3b ~5.1x, manifold_2b ~7.5x.\n"
-        "                                       Qwen3.5/3.8 hybrid: bf16|int8)\n"
+        "                                       Qwen3.5/3.8 hybrid: bf16|int8; Llama/Qwen dense: bf16|int8)\n"
         "           [--dflash2 <drafter_dir> [--dflash2-lmhead <c_int4.safetensors>] [--draft-k 1..15]] (also capped by the drafter's block_size - 1)\n"
         "           [--dflash [drafter_dir] [--dflash-k 1..15] [--dflash-vocab-map <ids.i32|auto>]] (alias --dflash-model; Qwen4 MoE and Qwen3.5/3.8 hybrid up to block_size - 1 <= 15, dense Gemma-4 1..7)\n"
         "           [--dspark 1..7] [--suffix-draft 1..15] [--prefill-chunk N (Qwen4 MoE up to 8192; Qwen3.5 hybrid and Gemma-4 E4B up to 4096, default auto)] [--int8-lm-head] [--bf16-hc] [--bf16-head] [--mtp-k 0..7] [--mtp-model <dir>] [--mtp-weights <file_or_dir>] [--lora <adapter_dir>] [--lora-scale <float>] [--no-mtp] [--vram-cap <GiB>] [--vram-reserve-mb N] [--moe-cache-slots <N|auto|off>] [--moe-cache-policy global|per-layer|rrip] [--moe-host-gb <GiB|auto>] [--prefix-cache-mb N] [--no-prefix-cache] [--no-update-check]\n           [--reasoning-effort off|low|high|xhigh] [--thinking-token-budget <N>] [--no-think]\n"
@@ -5300,6 +5426,10 @@ static int run_main(int argc, char** original_argv) {
     std::string dump_logits_path;
     std::string eval_seq_in;
     std::string eval_seq_out;
+    std::string eval_prefill_in;
+    std::string eval_prefill_out;
+    int eval_prefill_split = 0;
+    bool eval_prefill_split_set = false;
     std::string dflash2_dir;
     std::string dflash2_lmhead_path;
     bool want_dflash = false;
@@ -5429,7 +5559,14 @@ static int run_main(int argc, char** original_argv) {
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--help" || a == "-h") { print_usage(); return 0; }
-        else if (a == "--version" || a == "-V") { std::printf("xe-serve %s\n", XE_SERVE_VERSION); return 0; }
+        else if (a == "--version" || a == "-V") {
+            // One line, stable token order; "xe-serve <semver>" stays the leading prefix for older scripts.
+            std::printf("xe-serve %s (commit %s, kernel-pack %s/sha256 %.8s, pack-schema %d, api %s, features: %s)\n",
+                        XE_SERVE_VERSION, XE_SERVE_BUILD_COMMIT, XE_SERVE_KERNEL_PACK_VERSION,
+                        XE_SERVE_KERNEL_PACK_SHA256, XE_SERVE_KERNEL_PACK_SCHEMA, XE_SERVE_API_VERSION,
+                        XE_SERVE_FEATURES);
+            return 0;
+        }
         else if (a == "--list-devices") { xe2::L0Runtime::list_devices(); return 0; }
         else if (a == "--cors-origin") cors_origin = next_val(a, i);
         else if (a == "--api-key") { api_key = next_val(a, i); api_key_flag = true; }
@@ -5599,6 +5736,11 @@ static int run_main(int argc, char** original_argv) {
             eval_seq_in = next_val(a, i);
             eval_seq_out = next_val(a, i);
         }
+        else if (a == "--eval-prefill-logits") {
+            eval_prefill_in = next_val(a, i);
+            eval_prefill_out = next_val(a, i);
+        }
+        else if (a == "--eval-prefill-split") { eval_prefill_split = parse_int(a, next_val(a, i)); eval_prefill_split_set = true; }
         else if (a == "--temp") { cli_temp = parse_f32(a, next_val(a, i)); set_temp = true; }
         else if (a == "--top-p") { cli_top_p = parse_f32(a, next_val(a, i)); set_top_p = true; }
         else if (a == "--top-k") { cli_top_k = parse_int(a, next_val(a, i)); set_top_k = true; }
@@ -5616,6 +5758,13 @@ static int run_main(int argc, char** original_argv) {
         else throw std::runtime_error("Unknown CLI flag: " + a);
     }
 
+    if (!eval_seq_in.empty() && !eval_prefill_in.empty()) {
+        throw std::runtime_error("Cannot combine --eval-seq-logits with --eval-prefill-logits");
+    }
+    if (eval_prefill_split_set && eval_seq_in.empty()) {
+        throw std::runtime_error("--eval-prefill-split requires --eval-seq-logits");
+    }
+    if (eval_prefill_split_set && eval_prefill_split <= 0) throw std::runtime_error("--eval-prefill-split must satisfy 0 < P < input L");
     if (repl_mode && serve_mode) throw std::invalid_argument("Cannot combine repl with serve");
     if (repl_mode) serve_mode = true;
 
@@ -5801,6 +5950,7 @@ static int run_main(int argc, char** original_argv) {
         throw std::runtime_error("--max-concurrent > 8 cannot combine with --moe-cache-slots (max 8 concurrent slots with MoE cache)");
     }
     const bool qwen3_hybrid_type = (model_type == "qwen3_5" || model_type == "qwen3_5_text");
+    const bool llama_dense_type = (model_type == "llama" || model_type == "qwen3");
     const bool gemma4_chunk_type = (model_type == "gemma4" || model_type == "gemma4_text");
     if (!qwen4_moe_type && !qwen3_hybrid_type && !gemma4_chunk_type && prefill_chunk > 128) {
         // Gemma-4 validates the chunk in the engine (E4B up to 4096, the other Gemma-4 models 128).
@@ -5817,8 +5967,11 @@ static int run_main(int argc, char** original_argv) {
     if (qwen3_hybrid_type && kv_quant != xe2::Q4KvQuant::Bf16 && kv_quant != xe2::Q4KvQuant::Int8) {
         throw std::runtime_error("--kv-quant " + kv_quant_str + " is not supported on Qwen3.5/3.8 hybrid models (use int8 or bf16)");
     }
-    if (kv_quant != xe2::Q4KvQuant::Bf16 && !qwen4_moe_type && !qwen3_hybrid_type) {
-        throw std::runtime_error("--kv-quant " + kv_quant_str + " is supported on Qwen4 MoE (int8, int4, manifold_2b..5b) and Qwen3.5/3.8 hybrid (int8) only (got model_type=" + model_type + ")");
+    if (llama_dense_type && kv_quant != xe2::Q4KvQuant::Bf16 && kv_quant != xe2::Q4KvQuant::Int8) {
+        throw std::runtime_error("--kv-quant " + kv_quant_str + " is not supported on Llama/Qwen dense models (use int8 or bf16)");
+    }
+    if (kv_quant != xe2::Q4KvQuant::Bf16 && !qwen4_moe_type && !qwen3_hybrid_type && !llama_dense_type) {
+        throw std::runtime_error("--kv-quant " + kv_quant_str + " is supported on Qwen4 MoE (int8, int4, manifold_2b..5b), Qwen3.5/3.8 hybrid (int8) and Llama/Qwen dense (int8) only (got model_type=" + model_type + ")");
     }
     const xe2::Q3KvQuant q3_kv_quant = (kv_quant == xe2::Q4KvQuant::Int8) ? xe2::Q3KvQuant::Int8 : xe2::Q3KvQuant::Bf16;
 
@@ -5849,6 +6002,11 @@ static int run_main(int argc, char** original_argv) {
         }
     }
     const bool gemma4_type = (model_type == "gemma4" || model_type == "gemma4_text");
+    const bool eval_logits_requested = !eval_seq_in.empty() || !eval_prefill_in.empty();
+    const bool eval_logits_supported = qwen4_moe_type || qwen3_hybrid_type || gemma4_type;
+    if (eval_logits_requested && !eval_logits_supported) {
+        throw std::runtime_error("Fail-closed: --eval-seq-logits/--eval-prefill-logits are supported on Qwen4, Qwen3.5/3.8 hybrid, and Gemma-4 only (got model_type=" + model_type + ")");
+    }
     if (want_dflash && qwen3_hybrid_type) {
         if (!dflash2_dir.empty()) {
             std::fprintf(stderr, "Error: --dflash and --dflash2 cannot both be specified\n");
@@ -6231,11 +6389,12 @@ static int run_main(int argc, char** original_argv) {
                 print_vision_enabled(*vision_enc, wt_mib, vision_reserve_bytes);
             }
         }
-        if (eval_seq_in.empty()) {
+        if (eval_seq_in.empty() && eval_prefill_in.empty()) {
             const int wm = dflash ? (q4_ext_k + 1) : (mtp_k > 0 ? (mtp_k + 1) : 1);
             tp_engine.warmup_graphs(wm, /*include_topk=*/true);
         }
-        if (!eval_seq_in.empty()) return run_qwen4_eval_seq_logits(tp_engine, eval_seq_in, eval_seq_out);
+        if (!eval_seq_in.empty()) return run_qwen4_eval_seq_logits(tp_engine, eval_seq_in, eval_seq_out, eval_prefill_split, chunk);
+        if (!eval_prefill_in.empty()) throw std::runtime_error("Fail-closed: --eval-prefill-logits is not supported with --tp/--pp");
         if (serve_mode) {
             HttpServerConfig hcfg;
             hcfg.host = host; hcfg.port = port; hcfg.cors_origin = cors_origin;
@@ -6720,11 +6879,12 @@ static int run_main(int argc, char** original_argv) {
                 print_vision_enabled(*vision_enc, wt_mib, vision_reserve_bytes);
             }
         }
-        if (eval_seq_in.empty()) {
+        if (eval_seq_in.empty() && eval_prefill_in.empty()) {
             const int wm = dflash ? (q4_ext_k + 1) : (mtp_k > 0 ? (mtp_k + 1) : 1);
             engine.warmup_graphs(wm, /*include_topk=*/serve_mode || (sp.temperature > 0.0f));
         }
-        if (!eval_seq_in.empty()) return run_qwen4_eval_seq_logits(engine, eval_seq_in, eval_seq_out);
+        if (!eval_seq_in.empty()) return run_qwen4_eval_seq_logits(engine, eval_seq_in, eval_seq_out, eval_prefill_split, chunk);
+        if (!eval_prefill_in.empty()) return run_qwen4_eval_prefill_logits(engine, eval_prefill_in, eval_prefill_out, engine.max_batch_);
         if (serve_mode) {
             auto hcfg = make_http_cfg();
             hcfg.max_concurrent = max_concurrent;
@@ -6821,7 +6981,8 @@ static int run_main(int argc, char** original_argv) {
         }
         std::string q3_mtp_path = (mtp_weights_cli && mtp_weights_cli[0] != '\0') ? mtp_weights_cli : "";
         xe2::Qwen3HybridEngine engine(l0, kernel_dir, model_dir, max_seq, prefill_chunk, q3_kv_quant, {}, 0, q3_mtp_path);
-        if (!eval_seq_in.empty()) return run_qwen3_eval_seq_logits(engine, eval_seq_in, eval_seq_out);
+        if (!eval_seq_in.empty()) return run_qwen3_eval_seq_logits(engine, eval_seq_in, eval_seq_out, eval_prefill_split, engine.max_batch_);
+        if (!eval_prefill_in.empty()) return run_qwen3_eval_prefill_logits(engine, eval_prefill_in, eval_prefill_out, engine.max_batch_);
         return run_qwen3(engine, make_http_cfg);
     }
 
@@ -6831,7 +6992,13 @@ static int run_main(int argc, char** original_argv) {
             return 1;
         }
         int chunk = (prefill_chunk > 0) ? prefill_chunk : 128;
-        xe2::LlamaDenseEngine engine(l0, kernel_dir, model_dir, max_seq);
+        const char* llama_i8_env = std::getenv("XE_LLAMA_KV_INT8");
+        const bool llama_i8_env_off = llama_i8_env != nullptr && llama_i8_env[0] != '\0' && std::strcmp(llama_i8_env, "0") == 0;
+        const bool llama_kv_int8 = (kv_quant == xe2::Q4KvQuant::Int8 || (!kv_quant_explicit && xe2::env_flag_on("XE_LLAMA_KV_INT8"))) && !llama_i8_env_off;
+        if (kv_quant == xe2::Q4KvQuant::Int8 && !llama_kv_int8) {
+            std::fprintf(stderr, "[llama] XE_LLAMA_KV_INT8=0: using BF16 KV despite --kv-quant int8\n");
+        }
+        xe2::LlamaDenseEngine engine(l0, kernel_dir, model_dir, max_seq, llama_kv_int8);
         if (no_graph) engine.use_graph_replay_ = false;
         if (serve_mode) {
             return serve_or_repl(make_http_cfg(), tok, [&](const GenerateRequest& req, TokenCallback cb) {
@@ -6861,15 +7028,22 @@ static int run_main(int argc, char** original_argv) {
     else if (kv_dtype_str == "bf16-shared") kv_dtype = xe2::KvDtype::BF16_SHARED;
     else if (kv_dtype_str == "int8-shared") kv_dtype = xe2::KvDtype::INT8_SHARED;
     else { std::fprintf(stderr, "Unsupported --kv-dtype: %s\n", kv_dtype_str.c_str()); return 1; }
-    xe2::Gemma4Engine engine(l0, kernel_dir, model_dir, max_seq, kv_dtype, moe_cache, prefill_chunk);
+    const bool g4_has_drafter = !dflash_dir.empty() || mtp_k > 0;
+    xe2::Gemma4Engine engine(l0, kernel_dir, model_dir, max_seq, kv_dtype, moe_cache, prefill_chunk,
+                             /*allow_t2_default=*/prefix_cache_enabled, /*has_drafter=*/g4_has_drafter);
     // The engine owns its prefill row limit (128, or the E4B chunk); never exceed it.
     int chunk = (prefill_chunk > 0) ? std::min(prefill_chunk, engine.max_batch_) : engine.max_batch_;
     if (no_graph) engine.use_graph_replay_ = false;
-    if (!eval_seq_in.empty()) return run_gemma4_eval_seq_logits(engine, eval_seq_in, eval_seq_out);
+    if (!eval_seq_in.empty()) return run_gemma4_eval_seq_logits(engine, eval_seq_in, eval_seq_out, eval_prefill_split, chunk);
+    if (!eval_prefill_in.empty()) return run_gemma4_eval_prefill_logits(engine, eval_prefill_in, eval_prefill_out, chunk);
     std::unique_ptr<xe2::Gemma4DFlashDrafter> g4_dflash;
     if (!dflash_dir.empty()) g4_dflash = std::make_unique<xe2::Gemma4DFlashDrafter>(engine, kernel_dir, dflash_dir);
     std::unique_ptr<xe2::Gemma4MtpDrafter> g4_mtp;
     if (mtp_k > 0) g4_mtp = std::make_unique<xe2::Gemma4MtpDrafter>(engine, mtp_model_dir);
+    if (engine.t2_cache_ && (g4_dflash || g4_mtp)) {
+        throw std::runtime_error("Fail-closed: XE_GEMMA4_PREFIX_CACHE=1 (gemma4_t2_v1) does not snapshot drafter state; "
+                                 "drop --dflash / --mtp-k or set XE_GEMMA4_PREFIX_CACHE=0");
+    }
     // Logprobs, --dump-logits and structured output under XE_NO_STRUCTURED_SPEC=1 use the serial path.
     auto run_gemma4_any = [&](const std::vector<int>& p, int max_tok, bool stop_eos, const xe2::SamplingParams& s,
                               const std::string& dump_path, const SessionIO& io, SimpleLivePrefixState* live = nullptr) {

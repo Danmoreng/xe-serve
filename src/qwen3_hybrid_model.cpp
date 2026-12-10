@@ -1959,6 +1959,7 @@ void Qwen3HybridEngine::forward_batch(const int* tok_ids, const int* positions, 
                                       int* out_next_tokens, bool compute_lm_head,
                                       float* dump_last_logits, bool is_verify) {
     drain_deferred();
+    eval_prefill_rows_ = 0;
     if (M < 1 || M > max_batch_) {
         throw std::runtime_error("Qwen3HybridEngine::forward_batch M out of range [1.." + std::to_string(max_batch_) + "]");
     }
@@ -2034,6 +2035,7 @@ void Qwen3HybridEngine::forward_batch(const int* tok_ids, const int* positions, 
     enqueue_step_body(M, q3_bucket_splits(kv_quant_, bucket), compute_lm_head, is_verify);
 
     if (!compute_lm_head) {
+        if (!is_verify) eval_prefill_rows_ = M;
         if (l0_.ts_enabled_) { l0_.sync(); imm_dirty_ = false; ts_report(); }
         return;
     }
@@ -2436,6 +2438,25 @@ void Qwen3HybridEngine::read_all_logits(float* dst, int rows) {
         return;
     }
     read_logits_rows(dst, 0, rows);
+}
+
+void Qwen3HybridEngine::read_prefill_logits_rows(int row0, int rows, float* dst) {
+    if (shard_.size != 1 || !peers_.empty()) {
+        throw std::runtime_error("Fail-closed: prefill all-row logits require a single Qwen3Hybrid engine");
+    }
+    if (row0 < 0 || rows < 1 || row0 + rows > eval_prefill_rows_) {
+        throw std::runtime_error("Fail-closed: prefill logits row range is outside the latest compute_lm_head=false forward");
+    }
+    if (rows > max_decode_batch_) {
+        throw std::runtime_error("Fail-closed: prefill logits row slice exceeds the decode-sized logits buffer");
+    }
+    void* hid = static_cast<uint16_t*>(d_hidden_) + (size_t)row0 * local_.H;
+    l0_.launch(k_rmsnorm_1pw_, (uint32_t)rows, 1, 1, 256, 1, 1,
+               hid, final_norm_, d_norm_, local_.H, cfg_.rms_norm_eps);
+    project_head(d_norm_, d_logits_, rows);
+    l0_.d2h(dst, d_logits_, (size_t)rows * vocab_.count * sizeof(float));
+    l0_.sync();
+    imm_dirty_ = false;
 }
 
 void Qwen3HybridEngine::draft_candidates(void* hidden, void* local_logits, int rows, int k, void* vals, void* ids) {

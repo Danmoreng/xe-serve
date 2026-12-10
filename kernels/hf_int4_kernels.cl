@@ -272,7 +272,8 @@ kernel void hf_digit_combine_bf16(
     const int c_lo = C_i32[(long)(2 * row + 1) * N + col];
     const float s = Sx[row] * D_row[col];
     const float bc = (Bias != 0) ? Bias[col] : -0.0f;
-    const float acc = fma(fma(256.0f, (float)c_hi, (float)c_lo), s, bc);
+    const long acc64 = ((long)c_hi << 8) + (long)c_lo;
+    const float acc = fma((float)acc64, s, bc);
     C_bf16[(long)row * N + col] = intel_convert_bfloat16_as_ushort(acc);
 }
 
@@ -389,9 +390,9 @@ kernel void NAME(                                                               
                 for (int r = 0; r < 4; r++) {                                                    \
                     const int orow = (m0 >> 1) + 4 * i + r;                                      \
                     if (orow < M_orig) {                                                         \
-                        const float fv = fma(                                                    \
-                            fma(256.0f, (float)acc[i][2 * r], (float)acc[i][2 * r + 1]),         \
-                            Sx[orow] * dc, bc2);                                                 \
+                        const long comb64 = ((long)acc[i][2 * r] << 8)                           \
+                            + (long)acc[i][2 * r + 1];                                           \
+                        const float fv = fma((float)comb64, Sx[orow] * dc, bc2);                 \
                         C_bf16[(long)orow * N + col] = intel_convert_bfloat16_as_ushort(fv);     \
                     }                                                                            \
                 }                                                                                \
@@ -608,9 +609,8 @@ kernel void NAME(                                                               
                                 s_hi += slm_acc[k][wn][8 * i + 2 * r][lane];                     \
                                 s_lo += slm_acc[k][wn][8 * i + 2 * r + 1][lane];                 \
                             }                                                                    \
-                            const float fv = fma(                                                \
-                                fma(256.0f, (float)s_hi, (float)s_lo),                           \
-                                Sx[orow] * dc, bc2);                                             \
+                            const long comb64 = ((long)s_hi << 8) + (long)s_lo;                  \
+                            const float fv = fma((float)comb64, Sx[orow] * dc, bc2);             \
                             C_bf16[(long)orow * N + col] = intel_convert_bfloat16_as_ushort(fv); \
                         }                                                                        \
                     }                                                                            \
@@ -1362,8 +1362,9 @@ DEFINE_HF_MOE_TILE(hf_moe_tile_had64_f32, 4, 6, float, HF_F32_OUT)
 //        X_i8[2*idx] = hi, X_i8[2*idx + 1] = lo in [-128, 127] plus Sx[idx].
 //     2) hf_moe_dpas_tile_{bf16,f32}: streams each bucket tile (e, start, len)
 //        of up to 16 real tokens (32 digit rows) through exact INT8 XMX DPAS
-//        (intel_sub_group_i8_i8_matrix_mad_k32), combines 256*c_hi + c_lo in
-//        FP32 with Sx*D + Bias, and scatters back to C[Perm[start + m], col].
+//        (intel_sub_group_i8_i8_matrix_mad_k32), recombines 256*c_hi + c_lo in
+//        exact 64-bit integer arithmetic before scaling by Sx*D + Bias, and
+//        scatters back to C[Perm[start + m], col].
 // =========================================================================
 #define DEFINE_HF_MOE_ACTQ16_SCATTER(NAME, NJ, VEC_T, BLOCK_READ, FWHT, BLK_SHIFT)                  \
 __attribute__((intel_reqd_sub_group_size(16)))                                                      \
@@ -1528,8 +1529,9 @@ kernel void NAME(                                                               
                 const int m = q * 4 + r;                                                            \
                 if (m < len) {                                                                      \
                     const float s = Sx[start + m] * dc;                                             \
-                    const float fv = fma(                                                           \
-                        fma(256.0f, (float)acc[q][2 * r], (float)acc[q][2 * r + 1]), s, bc);        \
+                    const long comb64 = ((long)acc[q][2 * r] << 8)                                  \
+                        + (long)acc[q][2 * r + 1];                                                  \
+                    const float fv = fma((float)comb64, s, bc);                                     \
                     C[(long)Perm[start + m] * N + col] = TO_OUT(fv);                                \
                 }                                                                                   \
             }                                                                                       \

@@ -8,10 +8,12 @@
 #include "vram_reserve.hpp"
 #include "hadamard_signs.hpp"
 #include "json_mini.hpp"
+#include "qwen4_prefix_cache.hpp" // Q4PrefixCache::select_budget_bytes: one host-RAM budget rule for both Tier-2 caches
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <stdexcept>
@@ -267,7 +269,8 @@ void* upload_raw(L0Runtime& l0, const SafetensorsStore& st, const std::string& n
 
 Gemma4Engine::Gemma4Engine(L0Runtime& l0, const std::string& kernel_dir,
                            const std::string& model_dir, int max_seq, KvDtype kv_dtype,
-                           const MoeCacheOptions& moe_cache, int prefill_chunk)
+                           const MoeCacheOptions& moe_cache, int prefill_chunk,
+                           bool allow_t2_default, bool has_drafter)
     : l0_(l0), max_seq_(max_seq), kv_dtype_(kv_dtype), moe_opt_(moe_cache) {
     requested_prefill_chunk_ = prefill_chunk;
     auto t0 = std::chrono::steady_clock::now();
@@ -276,6 +279,7 @@ Gemma4Engine::Gemma4Engine(L0Runtime& l0, const std::string& kernel_dir,
     if (gemma4_use_e4b_stage2(cfg_, attn_dec_xmx_)) k_attn_s2_ = k_attn_s2_e4b_;   // E4B: latency-hidden stage 2 (same results)
     alloc_scratch_and_kv();
     init_moe_cache();
+    init_t2_cache(model_dir, allow_t2_default, has_drafter);
     if (use_graph_replay_) record_m1_graphs();
     l0_.sync();
     auto t1 = std::chrono::steady_clock::now();
@@ -291,6 +295,84 @@ Gemma4Engine::~Gemma4Engine() {
     if (moe_slots_ > 0 && (moe_stats_.hits + moe_stats_.misses + moe_stats_.pre_hits + moe_stats_.pre_misses) > 0) {
         std::fprintf(stderr, "%s\n", moe_cache_summary().c_str());
     }
+}
+
+namespace {
+// Gemma4PrefixCache device seam over the engine's KV planes. Copies go on the in-order compute list, after
+// every forward that wrote the rows; flush() is the sync that ends the host buffers' DMA lifetime.
+struct Gemma4T2L0Device {
+    L0Runtime& l0;
+    const std::vector<Gemma4T2OwnerLayout>& owners;
+    const std::vector<std::array<void*, kGemma4T2Planes>>& planes;
+
+    uint8_t* at(size_t o, int p, int slot0) const {
+        return static_cast<uint8_t*>(planes[o][(size_t)p]) + (size_t)slot0 * owners[o].row_bytes[(size_t)p];
+    }
+    void read_rows(size_t o, int p, int slot0, int rows, uint8_t* dst) {
+        l0.d2h(dst, at(o, p, slot0), (size_t)rows * owners[o].row_bytes[(size_t)p]);
+    }
+    void write_rows(size_t o, int p, int slot0, int rows, const uint8_t* src) {
+        l0.h2d(at(o, p, slot0), src, (size_t)rows * owners[o].row_bytes[(size_t)p]);
+    }
+    void flush() { l0.sync(); }
+};
+} // namespace
+
+void Gemma4Engine::init_t2_cache(const std::string& model_dir, bool allow_t2_default, bool has_drafter) {
+    if (!gemma4_t2_should_enable(std::getenv("XE_GEMMA4_PREFIX_CACHE"), has_drafter, allow_t2_default)) return;
+    int64_t budget_mb = -1;
+    if (const char* s = std::getenv("XE_GEMMA4_PREFIX_CACHE_MB"); s && *s) {
+        char* end = nullptr;
+        const long long v = std::strtoll(s, &end, 10);
+        if (*end || v < 0) throw std::runtime_error("Fail-closed: XE_GEMMA4_PREFIX_CACHE_MB must be a non-negative integer");
+        budget_mb = v;
+    }
+    const size_t budget = budget_mb == 0 ? 0 : Q4PrefixCache::select_budget_bytes(Q4PrefixCache::mem_available_bytes(), budget_mb);
+    if (budget == 0) {
+        std::fprintf(stderr, "[gemma4-t2] prefix cache disabled: host budget is 0 (needs >= 8 GiB MemAvailable)\n");
+        return;
+    }
+    std::vector<Gemma4T2LayerGeom> geom;
+    for (const auto& lw : layers_)
+        geom.push_back({lw.is_sliding, lw.k_eq_v, (uint32_t)lw.num_kv_heads, (uint32_t)lw.head_dim});
+    Gemma4T2Identity id;
+    id.kv_dtype = (uint32_t)kv_dtype_;
+    id.max_batch = (uint32_t)max_batch_;
+    const std::string fp = read_file_str(model_dir + "/config.json") + read_file_str(model_dir + "/quantization_config.json");
+    id.model_fingerprint = gemma4_t2_checksum(reinterpret_cast<const uint8_t*>(fp.data()), fp.size());
+    id.owners = gemma4_t2_owner_layouts(cfg_.kv_source, geom, id.kv_dtype,
+                                        (uint32_t)gemma4_sliding_ring_cap(cfg_.sliding_window, max_batch_),
+                                        (uint32_t)cfg_.sliding_window, (uint32_t)max_seq_);
+    // The snapshot layout must describe exactly the live allocation (alloc_scratch_and_kv).
+    t2_planes_.clear();
+    for (const auto& o : id.owners) {
+        const auto& lw = layers_[o.layer];
+        const bool ok = lw.k_cache && (uint32_t)lw.kv_cap == o.cap && (uint32_t)lw.ring_cap == o.ring_cap &&
+                        (lw.v_cache != nullptr) == (o.row_bytes[1] != 0) && (lw.u_scales != nullptr) == (o.row_bytes[2] != 0);
+        if (!ok) throw std::runtime_error("Fail-closed: gemma4_t2 layout disagrees with the KV allocation of layer " +
+                                          std::to_string(o.layer));
+        t2_planes_.push_back({lw.k_cache, lw.v_cache, lw.u_scales});
+    }
+    t2_cache_ = std::make_unique<Gemma4PrefixCache>(std::move(id), budget);
+    std::printf("[gemma4-t2] prefix cache on: budget %zu MiB, %zu KV owners, %zu host bytes/position\n",
+                budget >> 20, t2_cache_->identity().owners.size(), t2_cache_->bytes_per_position());
+}
+
+Gemma4T2Hit Gemma4Engine::t2_restore(const std::vector<int>& prompt, int min_len) {
+    if (!t2_cache_) return {};
+    auto [entry, len] = t2_cache_->find_best(prompt);
+    if (!entry || len <= min_len) return {};
+    Gemma4T2L0Device dev{l0_, t2_cache_->identity().owners, t2_planes_};
+    std::string why;
+    const Gemma4T2Hit hit = t2_cache_->restore(dev, *entry, len, why);
+    if (!why.empty()) std::fprintf(stderr, "[gemma4-t2] restore refused (%s): entry dropped, prefilling cold\n", why.c_str());
+    return hit;
+}
+
+void Gemma4Engine::t2_capture(const std::vector<int>& tokens) {
+    if (!t2_cache_) return;
+    Gemma4T2L0Device dev{l0_, t2_cache_->identity().owners, t2_planes_};
+    t2_cache_->capture(dev, tokens);
 }
 
 std::string Gemma4Engine::moe_cache_summary() const {
@@ -417,6 +499,7 @@ void Gemma4Engine::load_config_and_weights(const std::string& model_dir) {
     if (qm != "hf_int4_g16" && qm != "xebit" && qm != "xebit4") {
         throw std::runtime_error("Unsupported quant_method (fail-closed)");
     }
+    gemma4_validate_quant_manifest(qc);
     cfg_.had_seed = (uint64_t)qc.at("had_seed").as_int(101);
     // Dense checkpoints rotate every projection with one block size, stated in quantization_config.json; the MoE
     // checkpoint layout fixes Had-64 for the K=2112 dense down and the K=704 expert down projections.
@@ -1608,6 +1691,7 @@ void Gemma4Engine::record_m1_graphs() {
 void Gemma4Engine::forward_batch(const int* tok_ids, const int* positions, int M,
                                  int* out_next_tokens, bool compute_lm_head,
                                  float* dump_last_logits, bool force_prefill_w4a8, bool m_invariant) {
+    eval_prefill_rows_ = 0;
     if (M < 1 || M > max_batch_) {
         throw std::runtime_error("forward_batch M out of range [1.." + std::to_string(max_batch_) + "]");
     }
@@ -1696,7 +1780,10 @@ void Gemma4Engine::forward_batch(const int* tok_ids, const int* positions, int M
         l0_.ts_dump(tag, wms);
     }
 
-    if (!compute_lm_head) return;
+    if (!compute_lm_head) {
+        if (!m_invariant) eval_prefill_rows_ = M;
+        return;
+    }
 
     l0_.d2h(h_out_tok_, d_out_tok_, (size_t)lm_M * sizeof(int));
     if (dump_last_logits != nullptr) {
@@ -1713,6 +1800,32 @@ void Gemma4Engine::forward_batch(const int* tok_ids, const int* positions, int M
             out_next_tokens[M - 1] = h_out_tok_[0];
         }
     }
+}
+
+void Gemma4Engine::read_prefill_logits_rows(int row0, int rows, float* dst) {
+    if (row0 < 0 || rows < 1 || row0 + rows > eval_prefill_rows_) {
+        throw std::runtime_error("Fail-closed: prefill logits row range is outside the latest compute_lm_head=false forward");
+    }
+    if (rows > max_decode_batch_) {
+        throw std::runtime_error("Fail-closed: prefill logits row slice exceeds the decode-sized logits buffer");
+    }
+    const int H = cfg_.hidden_size;
+    void* hid = static_cast<uint16_t*>(d_hidden_) + (size_t)row0 * H;
+    l0_.launch(k_rmsnorm_, (uint32_t)rows, 1, 1, 256, 1, 1,
+               hid, final_norm_, d_norm_, H, cfg_.rms_norm_eps);
+    if (rows == 1) {
+        l0_.launch(k_lm_head_, (uint32_t)num_lm_wg_, 1, 1, 128, 1, 1,
+                   d_norm_, embed_tokens_, d_logits_, d_wg_max_val_, d_wg_max_idx_,
+                   rows, cfg_.vocab_size, H, cfg_.final_logit_softcapping);
+    } else {
+        uint32_t gx_xmx = (uint32_t)((cfg_.vocab_size + 127) / 128);
+        uint32_t gy_xmx = (uint32_t)((rows + 15) / 16);
+        l0_.launch(k_lm_head_xmx_, gx_xmx, gy_xmx, 1, 64, 1, 1,
+                   d_norm_, embed_tokens_, d_logits_, rows, cfg_.vocab_size, H, cfg_.final_logit_softcapping);
+    }
+    l0_.d2h(dst, d_logits_, (size_t)rows * cfg_.vocab_size * sizeof(float));
+    l0_.sync();
+    imm_dirty_ = false;
 }
 
 ze_command_list_handle_t Gemma4Engine::get_or_record_verify_graph(int M, int bucket, bool m_inv) {

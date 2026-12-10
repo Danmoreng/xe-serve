@@ -141,11 +141,19 @@ SUITES = [
     cpp("test_nemotron_h_config_cpu"),
     cpp("test_nemotron_h_layout_cpu", srcs=["src/safetensors.cpp"], flags=CPU_ONLY),
     cpp("test_nemotron_h_ref_cpu"),
+    cpp("test_digit_combine_exact_cpu"),
+    cpp("test_kernel_spill_gate_cpu"),
+    cpp("test_llama_kv_i8_cpu"),
+    cpp("test_gemma4_prefix_cache_cpu"),
+    cpp("test_xe_core_cpu"),
     # Python, standard library only.
     py("test_qwen4_flops_bytes"),  # skills/ FLOPs and weight-bytes calculator
     py("test_http_auth"),  # builds tests/http_mock_server.cpp itself; startup checks skip without build/xe-serve
+    py("test_xe_census"),
     # Python, needs torch (CPU wheel), numpy and safetensors.
     py("test_repack_gptq_sym4_g64", "py-torch"),  # numpy only; runs in the job that installs numpy
+    py("test_mxfp4_census", "py-torch"),  # numpy only; runs in the job that installs numpy
+    py("test_gemma4_gptq_cpu", "py-torch"),
     py("test_quantize_nemotron_h_xebit4", "py-torch"),
     py("test_quantize_gemma4_12b_cpu", "py-torch"),
     py("test_quantize_qwen38_flashnext_cpu", "py-torch"),

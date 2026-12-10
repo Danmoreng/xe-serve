@@ -95,6 +95,42 @@ int main() {
         const auto& endpoints = caps.at("endpoints").arr;
         for (const char* path : {"/metrics", "/tokenize", "/detokenize"})
             assert(std::ranges::any_of(endpoints, [path](const JsonVal& endpoint) { return endpoint.as_str() == path; }));
+        // v1 frozen capabilities schema: additive keys on top of the v0.12/v0.13 payload.
+        assert(caps.at("schema_version").as_int() == 1);
+        assert(caps.at("api_version").as_str() == "v1");
+        assert(caps.at("responses_stability").as_str() == "beta");
+        assert(caps.at("exact").as_bool() && !caps.at("sessions").as_bool(true));
+        assert(caps.at("kernel_pack").at("schema").as_int() == XE_SERVE_KERNEL_PACK_SCHEMA);
+        assert(caps.at("kernel_pack").at("version").as_str() == XE_SERVE_KERNEL_PACK_VERSION);
+        assert(caps.at("kernel_pack").at("sha256").as_str().size() == 64);
+        assert(caps.at("build").at("version").as_str() == XE_SERVE_VERSION);
+        assert(caps.at("version").as_str() == XE_SERVE_VERSION);
+    }
+    {
+        // X-Xe-Exact follows the request that ran: greedy => true, sampled => false + reason.
+        Client greedy(cfg.port);
+        greedy.send(post(R"({"prompt":"a","max_tokens":1})"));
+        const auto g = greedy.response();
+        assert(g.starts_with("HTTP/1.1 200") && g.find("X-Xe-Exact: true\r\n") != std::string::npos);
+        assert(g.find("X-Xe-Exact-Reason") == std::string::npos);
+        Client sampled(cfg.port);
+        sampled.send(post(R"({"prompt":"a","max_tokens":1,"temperature":0.7})"));
+        const auto s = sampled.response();
+        assert(s.find("X-Xe-Exact: false\r\nX-Xe-Exact-Reason: sampling\r\n") != std::string::npos);
+    }
+    {
+        // Reserved v1 session-branching route: fails closed with 501 until COW branching ships.
+        Client c(cfg.port);
+        c.send(post(R"({"from_prefix_tokens":16,"n":2})", "/v1/sessions/abc/branches"));
+        const auto r = c.response();
+        assert(r.starts_with("HTTP/1.1 501 Not Implemented"));
+        const auto err = JsonParser::parse(r.substr(r.find("\r\n\r\n") + 4)).at("error");
+        assert(err.at("type").as_str() == "not_implemented_error" && err.at("code").as_str() == "branches_unavailable");
+        for (const char* bad : {"/v1/sessions//branches", "/v1/sessions/a/b/branches", "/v1/sessions/branches"}) {
+            Client n(cfg.port);
+            n.send(post("{}", bad));
+            assert(n.response().starts_with("HTTP/1.1 404"));
+        }
     }
     {
         const auto send_responses = [&](std::string_view body) {

@@ -7975,6 +7975,7 @@ void Qwen4Engine::forward_batch(const int* tok_ids, const int* positions, int M,
                                 int* out_next_tokens, bool compute_lm_head,
                                 float* dump_last_logits, bool is_verify, bool compute_topk) {
     check_not_poisoned();
+    eval_prefill_rows_ = 0;
     if (M < 1 || M > max_batch_) throw std::runtime_error("Qwen4Engine::forward_batch M out of range");
     if (is_verify && M > std::min(max_decode_batch_, kMaxSingleVerifyM)) {
         throw std::runtime_error("Fail-closed: single-slot verify M=" + std::to_string(M) +
@@ -8075,10 +8076,31 @@ void Qwen4Engine::forward_batch(const int* tok_ids, const int* positions, int M,
     }
     imm_dirty_ = false;
     topk_ready_ = compute_lm_head && topk;
+    if (!is_verify) eval_prefill_rows_ = M;
     if (compute_lm_head && out_next_tokens) {
         int lm_M = is_verify ? M : 1;
         for (int i = 0; i < lm_M; ++i) out_next_tokens[i] = h_out_tok_[i];
     }
+}
+
+void Qwen4Engine::read_prefill_logits_rows(int row0, int rows, float* dst) {
+    check_not_poisoned();
+    if (tp_size_ != 1 || layer_begin_ != 0 || layer_end_ != cfg_.num_layers) {
+        throw std::runtime_error("Fail-closed: prefill all-row logits require a single full Qwen4 engine");
+    }
+    if (row0 < 0 || rows < 1 || row0 + rows > eval_prefill_rows_) {
+        throw std::runtime_error("Fail-closed: prefill logits row range is outside the latest non-verify forward");
+    }
+    if (rows > max_decode_batch_) {
+        throw std::runtime_error("Fail-closed: prefill logits row slice exceeds the decode-sized logits buffer");
+    }
+    void* src_hc = static_cast<uint16_t*>(d_hc_state_) + (size_t)row0 * cfg_.hc_dim();
+    launch_hc(final_mixer_, src_hc, nullptr, nullptr, false, d_mixed_, nullptr, rows,
+              false, nullptr, nullptr, false);
+    enqueue_lm_head(d_mixed_, rows, /*use_shadow_draft=*/false, /*compute_topk=*/false);
+    l0_.d2h(dst, d_logits_, (size_t)rows * cfg_.vocab_size * sizeof(float));
+    l0_.sync();
+    imm_dirty_ = false;
 }
 
 void Qwen4Engine::enqueue_commit_body(int n_commit, int verify_row) {

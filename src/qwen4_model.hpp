@@ -1040,6 +1040,7 @@ public:
     ze_command_list_handle_t graph_mtp1_[kGraphSlots][6]{};
     ze_command_list_handle_t graph_mtp0_[kGraphSlots][9][6] = {};
     bool imm_dirty_ = false;
+    int eval_prefill_rows_ = 0;         // rows in d_hc_state_ from the latest successful non-verify forward
     bool fatal_dma_fault_ = false;
     void poison_for_teardown() noexcept {
         fatal_dma_fault_ = true;
@@ -1277,6 +1278,9 @@ public:
         l0_.d2h(dst, d_logits_, (size_t)rows * cfg_.vocab_size * sizeof(float));
         l0_.sync();
     }
+    // Scores rows [row0, row0 + rows) of the most recent non-verify prefill forward through the final
+    // Hyper-Connection mixer and LM head. rows <= max_decode_batch_; the device logits buffer is decode-sized.
+    void read_prefill_logits_rows(int row0, int rows, float* dst);
     // Full-vocab FP32 logits of ONE row of the most recent LM-head result (row < M), without copying
     // the other rows. Rows are vocab_local_-strided, exactly as topk_f32_stage1 indexes them.
     void read_logits_row(int row, float* dst);

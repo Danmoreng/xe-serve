@@ -128,6 +128,29 @@ inline Gemma4Config parse_gemma4_text_config(const JsonVal& tc) {
     return c;
 }
 
+// quantization_config.json algorithm contract (tools/quantize_gemma4_12b_xebit4.py). No "algorithm": a v1 RTN
+// artifact. "gptq_full_h_uncentered": manifest_schema 2 with its recipe, calibration and parity arm. Anything else,
+// and any "quality" block whose negative control (NC2) was not rejected, is refused.
+inline void gemma4_validate_quant_manifest(const JsonVal& qc) {
+    auto fail = [](const std::string& why) { throw std::runtime_error("quantization_config.json: " + why + " (fail-closed)"); };
+    if (qc.has("algorithm")) {
+        const JsonVal& alg = qc.at("algorithm");
+        if (alg.type != JsonVal::String || alg.as_str() != "gptq_full_h_uncentered") fail("unknown quantization algorithm");
+        if (!qc.has("manifest_schema") || qc.at("manifest_schema").as_int(-1) != 2) fail("GPTQ needs manifest_schema 2");
+        if (!qc.has("algorithm_version") || qc.at("algorithm_version").as_int(-1) != 1) fail("unknown algorithm_version");
+        for (const char* k : {"calibration", "parity_arm", "damp_by_proj", "recipe_id", "capture_source"}) {
+            if (!qc.has(k)) fail(std::string("GPTQ manifest lacks ") + k);
+        }
+    } else if (qc.has("manifest_schema")) {
+        fail("manifest_schema without algorithm");
+    }
+    if (qc.has("quality")) {
+        const JsonVal& q = qc.at("quality");
+        if (!q.has("nc2_rejected") || q.at("nc2_rejected").type != JsonVal::Bool || !q.at("nc2_rejected").as_bool())
+            fail("quality gate without a rejected negative control (nc2_rejected)");
+    }
+}
+
 // Split-KV bucket of a decode step whose last row sits at position p: graph_m1_ / graph_verify_ index and the
 // (ns_sliding, ns_full) split counts of that step. A verify batch is bit-identical to serial decode only when
 // every row maps to the same bucket.

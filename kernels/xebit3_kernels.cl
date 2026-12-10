@@ -424,7 +424,8 @@ kernel void NAME(                                                               
                                 s_hi += slm_acc[k][wn][8 * i + 2 * r][lane];                     \
                                 s_lo += slm_acc[k][wn][8 * i + 2 * r + 1][lane];                 \
                             }                                                                    \
-                            const float fv = fma(fma(256.0f, (float)s_hi, (float)s_lo), Sx[orow] * dc, bc2); \
+                            const long comb64 = ((long)s_hi << 8) + (long)s_lo;                  \
+                            const float fv = fma((float)comb64, Sx[orow] * dc, bc2);             \
                             C_bf16[(long)orow * N + col] = intel_convert_bfloat16_as_ushort(fv); \
                         }                                                                        \
                     }                                                                            \

@@ -100,6 +100,31 @@ public:
 
     // Kernels
     ze_module_handle_t mod_ = nullptr;
+    ze_module_handle_t mod_dec128_ = nullptr;
+    bool use_dec128_ = false;
+    ze_kernel_handle_t k_embed_norm_128_ = nullptr;
+    ze_kernel_handle_t k_rms_norm_128_ = nullptr;
+    ze_kernel_handle_t k_attn_res_128_ = nullptr;
+    ze_kernel_handle_t k_pair_rms_norm_128_ = nullptr;
+    ze_kernel_handle_t k_blend_rms_norm_128_ = nullptr;
+    ze_kernel_handle_t k_bf16_gemv_f32_128_ = nullptr;
+    ze_kernel_handle_t k_ctrl_down_bf16_128_ = nullptr;
+    ze_kernel_handle_t k_ctrl_up_f32_128_ = nullptr;
+    ze_kernel_handle_t k_nvfp4_w2_expert_128_ = nullptr;
+    ze_kernel_handle_t k_moe_reduce_sconv_128_ = nullptr;
+    ze_kernel_handle_t k_prologue_all_128_ = nullptr;
+    ze_kernel_handle_t k_attn_local_1pass_128_ = nullptr;
+    ze_kernel_handle_t k_sconv_attn_res_m1_128_ = nullptr;
+    ze_kernel_handle_t k_moe_red_sconv_ar_m1_128_ = nullptr;
+    ze_kernel_handle_t k_msg_pair_rms_128_ = nullptr;
+    ze_kernel_handle_t k_router_topk_128_ = nullptr;
+    ze_kernel_handle_t k_nvfp4_w13_128_ = nullptr;
+    ze_kernel_handle_t k_mxfp8_w13_128_ = nullptr;
+    ze_kernel_handle_t k_mxfp8_w2_128_ = nullptr;
+    ze_kernel_handle_t k_sconv_static_128_ = nullptr;
+    ze_kernel_handle_t k_attn_splitkv_128_ = nullptr;
+    ze_kernel_handle_t k_attn_combine_128_ = nullptr;
+    ze_kernel_handle_t k_argmax_128_ = nullptr;
     ze_kernel_handle_t k_embed_norm_ = nullptr;
     ze_kernel_handle_t k_rms_norm_ = nullptr;
     ze_kernel_handle_t k_attn_res_ = nullptr;

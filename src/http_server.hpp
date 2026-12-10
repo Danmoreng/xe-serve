@@ -66,6 +66,10 @@ struct GenerateStats {
     PrefixCacheResult prefix_result = PrefixCacheResult::Disabled;
     int cache_miss_pos = -1;            // Cache-Miss Inspector: first diverging token index (-1 when hit/disabled)
     std::string cache_miss_reason;      // Cache-Miss Inspector: empty/token_mismatch/mode_mismatch_*/split_mismatch/image_mismatch/budget_zero/evicted_by_budget/capture_refused
+    // Set by the backend when the decode path that actually ran is outside the greedy parity
+    // guarantee (ndiff = 0 vs serial greedy), e.g. "g4df_batch_verify". Empty = covered.
+    // The server reports it as X-Xe-Exact: false + X-Xe-Exact-Reason.
+    std::string inexact_reason;
 
     // Tokens produced inside decode_ms. The first completion token comes from prefill.
     int decode_tokens() const { return completion_tokens > 1 ? completion_tokens - 1 : 0; }

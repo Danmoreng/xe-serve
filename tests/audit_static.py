@@ -14,7 +14,10 @@ Catches:
 7. Docker build context, LICENSE and NOTICE in the runtime image, kernel-file count and version parity.
 8. Every tests/test_*.cpp and tests/test_*.py is run by CI (via tests/cpu_suites.py) or excluded with a reason.
 9. SPDX license header on every tracked source file (fix: python3 tests/add_spdx_headers.py).
+10. VER-019 _decode128 spill-coverage gate across kernels/build_all.sh and src/*.cpp.
+11. xe-core v2 header contract: no vtable outside IDraftPipeline, no model/heavy includes, CPU suite.
 """
+import ast
 import glob
 import os
 import re
@@ -93,6 +96,92 @@ def check_kernel_abi():
     if mismatches:
         raise AssertionError(f"Kernel ABI arg-count mismatches: {mismatches}")
     print(f"[PASS] OpenCL <-> C++ kernel ABI check ({checked} launches verified across {len(k_sigs)} kernels, 0 mismatches)")
+
+
+def strip_cpp_comments(txt):
+    txt = re.sub(r"//.*", "", txt)
+    return re.sub(r"/\*.*?\*/", "", txt, flags=re.S)
+
+
+def _parse_build_all_targets():
+    txt = open(os.path.join(ROOT, "kernels", "build_all.sh")).read()
+    start = txt.index("TARGETS = [") + len("TARGETS = ")
+    depth = 0
+    end = None
+    for i, ch in enumerate(txt[start:], start):
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+            if depth == 0:
+                end = i + 1
+                break
+    if end is None:
+        raise AssertionError("Could not parse TARGETS table in kernels/build_all.sh")
+    try:
+        return ast.literal_eval(txt[start:end])
+    except Exception as e:
+        raise AssertionError(f"Could not literal-eval TARGETS in kernels/build_all.sh: {e}")
+
+
+def _preprocessed_kernel_names(cl_path):
+    r = subprocess.run(["gcc", "-E", "-P", "-x", "c", cl_path], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise AssertionError(f"gcc preprocessing failed for {cl_path}: {r.stderr[-500:]}")
+    return sorted(set(re.findall(r"\b(?:__)?kernel\s+void\s+([A-Za-z_]\w*)\s*\(", r.stdout)))
+
+
+def check_decode128_spill_coverage():
+    """VER-019: every built kernel must have spill coverage, and every kernel loaded from a
+    filtered *_decode128 module in src/*.cpp must match that module's 128-GRF 0-spill prefix tuple."""
+    targets = _parse_build_all_targets()
+    check_all_files = {cl_file for _stem, cl_file, _opts, _n, check_all, _pref in targets if check_all}
+    prefixes_by_stem = {
+        stem: tuple(pref or ())
+        for stem, _cl, _opts, _n, check_all, pref in targets
+        if not check_all
+    }
+    preprocessed = {}
+    bad = []
+    for stem, cl_file, _opts, _expected_n, check_all, prefixes in targets:
+        if check_all:
+            continue
+        if not prefixes:
+            bad.append(f"{stem}: check_all=False without a prefix tuple")
+            continue
+        path = os.path.join(ROOT, "kernels", cl_file)
+        if cl_file not in preprocessed:
+            preprocessed[cl_file] = _preprocessed_kernel_names(path)
+        if not any(any(k.startswith(p) for p in prefixes) for k in preprocessed[cl_file]):
+            bad.append(f"{stem}: prefix tuple matches zero kernels in {cl_file}")
+        if cl_file not in check_all_files:
+            for kname in preprocessed[cl_file]:
+                if not any(kname.startswith(p) for p in prefixes):
+                    bad.append(f"{stem}:{cl_file}:{kname}: kernel has neither check_all=True nor _decode128 prefix coverage")
+
+    # Parse every get_kernel(mod_var, "kname") whose mod_var was loaded from a *_decode128 stem
+    dispatched_checked = 0
+    for cpp in sorted(glob.glob(os.path.join(ROOT, "src", "*.cpp"))):
+        txt = open(cpp).read()
+        mod_to_stem = {}
+        for m in re.finditer(r'(\w+)\s*=\s*[^;\n]*load_module\s*\([^;\n]*"([A-Za-z0-9_]+_decode128)"', txt):
+            mod_to_stem[m.group(1)] = m.group(2)
+        if not mod_to_stem:
+            continue
+        for m in re.finditer(r'get_kernel\s*\(\s*(\w+)\s*,\s*"([A-Za-z0-9_]+)"', txt):
+            mod_var, kname = m.group(1), m.group(2)
+            stem = mod_to_stem.get(mod_var)
+            if not stem or stem not in prefixes_by_stem:
+                continue
+            dispatched_checked += 1
+            if not any(kname.startswith(p) for p in prefixes_by_stem[stem]):
+                bad.append(f"{os.path.basename(cpp)}:{stem}:{kname}: dispatched from _decode128 without prefix-tuple spill coverage")
+
+    if bad:
+        raise AssertionError(
+            "VER-019 _decode128 spill-coverage hole(s):\n  " + "\n  ".join(bad[:80])
+        )
+    print(f"[PASS] VER-019 _decode128 spill-coverage gate ({len(prefixes_by_stem)} filtered builds, {dispatched_checked} dispatched _decode128 lookups covered)")
 
 
 def check_cpp_warnings():
@@ -224,6 +313,15 @@ def check_docker_and_release_parity():
             f"Version mismatch: version.hpp={m_hpp.group(1)}, CMakeLists.txt={m_cm.group(1)}, install.sh={m_in.group(1)}"
         )
 
+    # 1b. The kernel pack the binary reports (--version, /v1/capabilities) is the one install.sh ships.
+    for macro, var in (("XE_SERVE_KERNEL_PACK_VERSION", "KERNEL_PACK_VERSION"), ("XE_SERVE_KERNEL_PACK_SHA256", "KERNELS_SHA256")):
+        m_macro = re.search(rf'#define\s+{macro}\s+"([^"]+)"', ver_txt)
+        m_var = re.search(rf'^{var}="([^"]+)"', inst_txt, re.M)
+        if not (m_macro and m_var):
+            raise AssertionError(f"Could not parse {macro} in src/version.hpp or {var} in install.sh")
+        if m_macro.group(1) != m_var.group(1):
+            raise AssertionError(f"Kernel pack mismatch: version.hpp {macro}={m_macro.group(1)}, install.sh {var}={m_var.group(1)}")
+
     # 2. Keep Dockerfile kernel binary count gate aligned with 3 * len(KERNEL_STEMS) in install.sh.
     m_stems = re.search(r'^KERNEL_STEMS="([^"]+)"', inst_txt, re.M)
     m_cnt = re.search(r'test\s+"\$\{count\}"\s+-ge\s+(\d+)', df_txt)
@@ -340,9 +438,62 @@ def check_spdx_headers():
     print(f"[PASS] SPDX license header check ({len(add_spdx_headers.tracked_sources())} tracked source files)")
 
 
+XE_CORE_COLD_HEADERS = {"manifest_v2.hpp"}  # load-time only: may use std::string
+XE_CORE_HOT_BANNED = re.compile(r"#include\s*<(?:string|iostream|mutex|unordered_map|functional)>")
+XE_CORE_MODEL_IDENT = re.compile(r"\b(?:Q4\w*|Q3\w*|Qwen\w*|Gemma\w*|Inkling\w*|Llama\w*)\b")
+
+
+def check_xe_core_contract():
+    bad = []
+    headers = sorted(glob.glob(f"{ROOT}/src/xe_core/*.hpp"))
+    if not headers:
+        raise AssertionError("src/xe_core/ has no headers (gate is blind)")
+    if os.path.isdir(f"{ROOT}/src/core"):
+        bad.append("src/core/ exists next to src/xe_core/: one xe-core directory only")
+    for path in headers:
+        bn = os.path.basename(path)
+        raw = open(path).read()
+        code = strip_cpp_comments(raw)
+        if re.search(r'#include\s*"[^"]*_model\.hpp"', code):
+            bad.append(f"xe_core/{bn}: includes a *_model.hpp (xe-core must not depend on an engine)")
+        if bn != "draft_pipeline.hpp" and re.search(r"\bvirtual\b", code):
+            bad.append(f"xe_core/{bn}: 'virtual' outside draft_pipeline.hpp")
+        if bn not in XE_CORE_COLD_HEADERS and XE_CORE_HOT_BANNED.search(code):
+            bad.append(f"xe_core/{bn}: hot header includes {XE_CORE_HOT_BANNED.search(code).group(0)}")
+        if bn not in XE_CORE_COLD_HEADERS and "std::function" in code:
+            bad.append(f"xe_core/{bn}: std::function in a hot header")
+        ident = XE_CORE_MODEL_IDENT.search(code)
+        if ident:
+            bad.append(f"xe_core/{bn}: engine identifier '{ident.group(0)}' in xe-core")
+    # Compile (-Werror, no optimisation so every vtable stays visible) and run the CPU suite, then
+    # prove the only xe-core type with a vtable is IDraftPipeline.
+    with tempfile.TemporaryDirectory(prefix="xe_core_gate_") as tmp:
+        exe = os.path.join(tmp, "test_xe_core_cpu")
+        r = subprocess.run(
+            ["g++", "-std=c++20", "-O0", "-Wall", "-Wextra", "-Werror", f"-I{ROOT}/src",
+             f"{ROOT}/tests/test_xe_core_cpu.cpp", "-o", exe],
+            capture_output=True, text=True,
+        )
+        if r.returncode != 0:
+            raise AssertionError("tests/test_xe_core_cpu.cpp failed to compile:\n" + (r.stderr or r.stdout)[-1500:])
+        run = subprocess.run([exe], capture_output=True, text=True, timeout=120)
+        if run.returncode != 0:
+            bad.append("tests/test_xe_core_cpu failed:\n" + (run.stdout + run.stderr)[-1500:])
+        nm = subprocess.run(["nm", "-C", exe], capture_output=True, text=True)
+        vtables = sorted(set(re.findall(r"vtable for (xe2::core::\w+)", nm.stdout)))
+        if nm.returncode != 0 or "xe2::core::IDraftPipeline" not in vtables:
+            bad.append("nm found no IDraftPipeline vtable: the vtable scan is blind")
+        bad += [f"unexpected vtable in xe-core: {v}" for v in vtables if v != "xe2::core::IDraftPipeline"]
+    if bad:
+        raise AssertionError("xe-core contract violations:\n  " + "\n  ".join(bad))
+    summary = run.stdout.strip().splitlines()[-1] if run.stdout.strip() else ""
+    print(f"[PASS] xe-core v2 contract ({len(headers)} headers, vtables: IDraftPipeline only; {summary})")
+
+
 if __name__ == "__main__":
     check_macro_self_shadowing()
     check_kernel_abi()
+    check_decode128_spill_coverage()
     check_cpp_warnings()
     check_install_sh()
     check_privacy()
@@ -350,4 +501,5 @@ if __name__ == "__main__":
     check_docker_and_release_parity()
     check_tests_wired_into_ci()
     check_spdx_headers()
+    check_xe_core_contract()
     print("ALL STATIC STABILITY GATES PASSED!")

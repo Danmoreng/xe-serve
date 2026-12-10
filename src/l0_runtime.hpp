@@ -3,6 +3,7 @@
 
 #pragma once
 #include "env_flag.hpp"
+#include "kernel_spill_gate.hpp"
 #include "host_profile.hpp"
 #include <level_zero/ze_api.h>
 #include <atomic>
@@ -110,6 +111,14 @@ public:
     std::vector<ze_module_handle_t> modules_;
     std::unordered_map<std::string, ze_kernel_handle_t> kernels_;
     std::unordered_map<ze_kernel_handle_t, std::string> kernel_names_;
+    struct KernelMemoryProps {
+        uint32_t spill_mem_size = 0;
+        uint32_t private_mem_size = 0;
+        uint32_t max_subgroup_size = 0;
+    };
+    std::unordered_map<ze_kernel_handle_t, KernelMemoryProps> kernel_mem_props_;
+    size_t spilling_kernel_count_ = 0;
+    bool allow_kernel_spills_ = false;
     std::vector<void*> device_allocs_;
     std::vector<void*> host_allocs_;
     ZexImportExtPtrFn  zex_import_ext_ptr_  = nullptr;
@@ -339,11 +348,14 @@ public:
             auto it = kernel_names_.find(k);
             ts_launch_names_.push_back(it != kernel_names_.end() ? it->second : "unknown");
         }
+        validate_kernel_dispatch(k);
         ze_check(zeCommandListAppendLaunchKernel(active_cl_, k, &gc, sig_ev, 0, nullptr),
                  "zeCommandListAppendLaunchKernel");
     }
 
 private:
+    void register_kernel_props(ze_kernel_handle_t k, const std::string& name, bool optional_kernel);
+    void validate_kernel_dispatch(ze_kernel_handle_t k) const;
     void* alloc_device_impl(size_t bytes, size_t align, bool uncompressed);
     template <class Wait> ze_result_t host_wait(Wait&& wait); // wait(timeout_ns) -> ze_result_t
     void drain_before_imm_append() {

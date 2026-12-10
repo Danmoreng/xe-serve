@@ -454,6 +454,29 @@ void test_template() {
           "E4B template with thinking on adds only the system think marker");
 }
 
+void test_quant_manifest() {
+    auto ok = [](const std::string& txt) {
+        try {
+            xe2::gemma4_validate_quant_manifest(JsonParser::parse(txt));
+            return true;
+        } catch (const std::runtime_error&) {
+            return false;
+        }
+    };
+    const std::string base = R"("quant_method":"hf_int4_g16","bits":4,"group_size":16,"had_block":128,"had_seed":101)";
+    const std::string gptq = base + R"(,"manifest_schema":2,"algorithm":"gptq_full_h_uncentered","algorithm_version":1,)"
+        R"("calibration":{},"parity_arm":{},"damp_by_proj":{},"recipe_id":"sha256:x","capture_source":"torch")";
+    check(ok("{" + base + "}"), "manifest: v1 RTN (no algorithm) loads");
+    check(ok("{" + gptq + "}"), "manifest: v2 GPTQ with recipe, calibration and parity arm loads");
+    check(!ok("{" + base + R"(,"algorithm":"awq"})"), "manifest: unknown algorithm is refused");
+    check(!ok("{" + base + R"(,"manifest_schema":2})"), "manifest: manifest_schema without algorithm is refused");
+    std::string no_arm = gptq;
+    no_arm.replace(no_arm.find(R"("parity_arm":{},)"), 16, "");
+    check(!ok("{" + no_arm + "}"), "manifest: GPTQ without parity_arm is refused");
+    check(!ok("{" + gptq + R"(,"quality":{"nc2_rejected":false}})"), "manifest: quality with nc2_rejected=false is refused");
+    check(ok("{" + gptq + R"(,"quality":{"nc2_rejected":true}})"), "manifest: quality with nc2_rejected=true loads");
+}
+
 } // namespace
 
 int main() {
@@ -463,6 +486,7 @@ int main() {
     test_sliding_rings();
     test_xmx_policy();
     test_template();
+    test_quant_manifest();
     std::printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

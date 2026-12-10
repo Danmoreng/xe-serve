@@ -366,8 +366,11 @@ public:
     void enable_aux_taps(const std::vector<int>& layer_ids);
     void read_topk_logits(int rows, int K, float* out_val, int* out_idx);
     void read_all_logits(float* dst, int rows);
+    // Scores rows [row0, row0 + rows) of the latest non-verify prefill forward.
+    void read_prefill_logits_rows(int row0, int rows, float* dst);
 
 private:
+    int eval_prefill_rows_ = 0; // rows in d_hidden_ from the latest successful non-verify forward
     friend class Qwen3HybridTPGroup;
     friend class Qwen3DFlash2Drafter;
     uint16_t* h_draft_input_ = nullptr;
