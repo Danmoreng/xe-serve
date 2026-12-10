@@ -386,6 +386,14 @@ Qwen3HybridEngine::Qwen3HybridEngine(L0Runtime& l0, const std::string& kernel_di
     load_kernels(kernel_dir);
     load_config_and_weights(model_dir, kernel_dir);
     alloc_scratch_and_kv(prefill_chunk, auto_vram_bytes);
+    verify_prerot_min_cols_ = (int)env_int("XE_Q3_VERIFY_PREROT_MIN_COLS", 0, 0, INT32_MAX);
+    if (verify_prerot_min_cols_ != 0 && shard_.size == 1) {
+        k_verify_rotate_ = l0_.get_kernel(mod_dec_, "hf_moe_rotate_had128");
+        k_verify_rotated_[0] = l0_.get_kernel(mod_dec_, "hf_decode_rotated_m3");
+        k_verify_rotated_[1] = l0_.get_kernel(mod_dec_, "hf_decode_rotated_m4");
+        const int max_k = std::max({local_.H, local_.I, local_.q_n(), local_.hv_d()});
+        d_verify_rotated_ = l0_.alloc_device((size_t)4 * max_k * sizeof(float), 64);
+    }
     reset_state();
     if (cfg_.has_mtp && shard_.rank == 0) ensure_lm_head_i8();
     greedy_mtp_vocab_ = (int)env_int("XE_Q3_MTP_DRAFT_VOCAB", 0, 0, cfg_.vocab_size);
@@ -1313,6 +1321,15 @@ void Qwen3HybridEngine::launch_dense_linear(const Q3PackedLinear& lin, void* x, 
     const bool had64 = lin.had_block == 64;
     const Q3LinearPlan plan = simt_verify ? Q3LinearPlan{Q3Gemm::SimtPerRow, 0, M}
                                         : q3_plan_linear(M, lin.bits, lin.K, max_decode_batch_, verify_w4a8_, use_dpas_m1_);
+
+    if (simt_verify && k_verify_rotate_ && lin.bits == 4 && lin.had_block == 128 &&
+        (M == 3 || M == 4) && lin.N >= verify_prerot_min_cols_) {
+        l0_.launch(k_verify_rotate_, 1, (uint32_t)M, 1, 128, 1, 1,
+                   x, signs, d_verify_rotated_, lin.K);
+        l0_.launch(k_verify_rotated_[M - 3], (uint32_t)((lin.N + 31) / 32), 1, 1, 128, 1, 1,
+                   d_verify_rotated_, lin.q_pack, lin.u_pack, lin.d_row, lin.bias_corr, out, lin.N, lin.K);
+        return;
+    }
 
     if (plan.kind == Q3Gemm::SimtPerRow) {
         const uint32_t gx = (uint32_t)((lin.N + 31) / 32);

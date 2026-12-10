@@ -390,6 +390,10 @@ private:
     friend class Qwen3HybridTPGroup;
     friend class Qwen3DFlash2Drafter;
     bool exact_verify_ = false;
+    int verify_prerot_min_cols_ = 0;
+    ze_kernel_handle_t k_verify_rotate_ = nullptr;
+    ze_kernel_handle_t k_verify_rotated_[2]{};
+    void* d_verify_rotated_ = nullptr;
     int greedy_mtp_vocab_ = 0;
     uint16_t* h_draft_input_ = nullptr;
     float* h_logits_stage_ = nullptr;

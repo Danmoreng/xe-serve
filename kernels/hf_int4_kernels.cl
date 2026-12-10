@@ -994,7 +994,24 @@ DEFINE_BF16_DPAS_TALL(bf16_m128_n16, 128, 1, 16, 2, 8)
 // =========================================================================
 // 6. HARDENED M=1..4 FUSED IN-REGISTER FWHT-128 + HF-INT4-G16 DECODE
 // =========================================================================
-#define HF_DECODE_BODY(M_VAL, NJ, VEC_T, BLOCK_READ, FWHT, BLK_SHIFT, TO_OUT)                       \
+#define HF_DECODE_PREPARE_FUSED(M_VAL, NJ, VEC_T, BLOCK_READ, FWHT) \
+        float sgn[NJ];                                                                              \
+        _Pragma("unroll") for (int j = 0; j < (NJ); j++) sgn[j] = (float)Signs[base + j * 16 + lane]; \
+        _Pragma("unroll") for (int m = 0; m < M_VAL; m++) {                                         \
+            VEC_T xraw = BLOCK_READ(X_base + (long)m * K + base);                                   \
+            _Pragma("unroll") for (int j = 0; j < (NJ); j++)                                        \
+                xv[m][j] = intel_convert_as_bfloat16_float(xraw[j]) * sgn[j];                       \
+            FWHT(xv[m], lane);                                                                      \
+        }
+
+#define HF_DECODE_PREPARE_ROTATED(M_VAL, NJ, VEC_T, BLOCK_READ, FWHT) \
+    _Pragma("unroll") for (int m = 0; m < M_VAL; m++) { \
+        const float8 rotated = as_float8(intel_sub_group_block_read8( \
+            (global const uint*)X_rot + (long)m * K + base)); \
+        _Pragma("unroll") for (int j = 0; j < (NJ); j++) xv[m][j] = rotated[j]; \
+    }
+
+#define HF_DECODE_BODY(M_VAL, NJ, VEC_T, BLOCK_READ, FWHT, BLK_SHIFT, TO_OUT, PREPARE_X)                       \
     const int n0 = get_group_id(0) * 32;                                                            \
     const int sg = get_sub_group_id();                                                              \
     const int lane = get_sub_group_local_id();                                                      \
@@ -1008,14 +1025,7 @@ DEFINE_BF16_DPAS_TALL(bf16_m128_n16, 128, 1, 16, 2, 8)
     for (int blk = sg; blk < n_blk; blk += 8) {                                                     \
         const int base = blk << (BLK_SHIFT);                                                        \
         float xv[M_VAL][NJ];                                                                        \
-        float sgn[NJ];                                                                              \
-        _Pragma("unroll") for (int j = 0; j < (NJ); j++) sgn[j] = (float)Signs[base + j * 16 + lane]; \
-        _Pragma("unroll") for (int m = 0; m < M_VAL; m++) {                                         \
-            VEC_T xraw = BLOCK_READ(X_base + (long)m * K + base);                                   \
-            _Pragma("unroll") for (int j = 0; j < (NJ); j++)                                        \
-                xv[m][j] = intel_convert_as_bfloat16_float(xraw[j]) * sgn[j];                       \
-            FWHT(xv[m], lane);                                                                      \
-        }                                                                                           \
+        PREPARE_X(M_VAL, NJ, VEC_T, BLOCK_READ, FWHT)                                              \
         _Pragma("unroll") for (int h = 0; h < (NJ) / 4; h++) {                                      \
             const int kb = blk * ((NJ) / 4) + h;                                                    \
             uint w0[8], w1[8];                                                                      \
@@ -1094,8 +1104,23 @@ kernel void NAME(                                                               
     const int N, const int K                                                                        \
 ) {                                                                                                 \
     local float slm_part[8][M_VAL][2][16];                                                          \
-    HF_DECODE_BODY(M_VAL, NJ, VEC_T, BLOCK_READ, FWHT, BLK_SHIFT, HF_BF16_OUT)                      \
+    HF_DECODE_BODY(M_VAL, NJ, VEC_T, BLOCK_READ, FWHT, BLK_SHIFT, HF_BF16_OUT, HF_DECODE_PREPARE_FUSED)                      \
 }
+
+// FP32 input from hf_moe_rotate_had128. Keep the fused kernel's eight K
+// partitions and accumulation order, including its BF16 output rounding.
+#define DEFINE_HF_DECODE_ROTATED(NAME, M_VAL) \
+__attribute__((intel_reqd_sub_group_size(16))) \
+kernel void NAME(global const float* X_rot, global const uint* W_base, global const ushort* U_base, \
+                 global const float* D_base, global const float* B_base, global ushort* C_base, \
+                 const int N, const int K) { \
+    local float slm_part[8][M_VAL][2][16]; \
+    HF_DECODE_BODY(M_VAL, 8, ushort8, intel_sub_group_block_read_us8, fwht128_sg16, 7, \
+                   HF_BF16_OUT, HF_DECODE_PREPARE_ROTATED) \
+}
+
+DEFINE_HF_DECODE_ROTATED(hf_decode_rotated_m3, 3)
+DEFINE_HF_DECODE_ROTATED(hf_decode_rotated_m4, 4)
 
 DEFINE_HF_DECODE_FUSED(hf_decode_fused_m1, 1, 8, ushort8, intel_sub_group_block_read_us8, fwht128_sg16, 7)
 DEFINE_HF_DECODE_FUSED(hf_decode_fused_m2, 2, 8, ushort8, intel_sub_group_block_read_us8, fwht128_sg16, 7)
@@ -1150,7 +1175,7 @@ kernel void NAME(                                                               
     global const ushort* U_base = U + (long)e * (K >> 6) * N;                                       \
     global const float*  D_base = D + (long)e * N;                                                  \
     global const float*  B_base = (Bias != 0) ? Bias + (long)e * N : Bias;                          \
-    HF_DECODE_BODY(1, NJ, VEC_T, BLOCK_READ, FWHT, BLK_SHIFT, TO_OUT)                               \
+    HF_DECODE_BODY(1, NJ, VEC_T, BLOCK_READ, FWHT, BLK_SHIFT, TO_OUT, HF_DECODE_PREPARE_FUSED)                               \
 }
 
 DEFINE_HF_MOE_PAIR(hf_moe_pair_had128_bf16, 8, ushort8, intel_sub_group_block_read_us8, fwht128_sg16, 7, ushort, HF_BF16_OUT)
