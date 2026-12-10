@@ -35,7 +35,7 @@ docker pull ghcr.io/sergiiob/xe-serve:v0.13.1
 
 - `model_type: nemotron_h` now selects `src/nemotron_h_model.*` for an exact `xebit4_mixed` checkpoint declaration. The engine runs the Mamba-2, attention and MoE layers on one Arc GPU.
 - The checkpoint parser is fail-closed: unknown config fields, a mismatched layer schedule, a different quantization recipe, missing or unexpected tensors, wrong dtypes and wrong shapes are rejected.
-- `--chat` renders the checkpoint's own chat template through the C++ implementation. The template is accepted only by SHA-256 from `chat_template.jinja` or `tokenizer_config.json`; a missing or different template is refused. Thinking is on by default, `--no-think` closes an empty think block, and earlier assistant turns keep only the text after their last `</think>`.
+- `--chat` renders the checkpoint's own chat template through the C++ implementation. The template is accepted only by SHA-256 from `chat_template.jinja` or `tokenizer_config.json`; a missing or different template is refused. Thinking is on by default, `--no-think` emits an empty closed think block, and earlier assistant turns keep only the text after their last `</think>`.
 - `serve` exposes OpenAI chat/completions, Anthropic Messages and Responses. `<think>...</think>` output is split into `reasoning_content` (Messages: `thinking` blocks), and the thinking-budget fields close the block after the requested number of tokens.
 - A prompt too long for `--max-seq` is refused with HTTP 400 `context_length_exceeded` before any header. Because the engine restarts at position 0 for every request, `--max-seq` is the whole admission limit.
 
@@ -68,10 +68,10 @@ NemotronH `serve` is the same single-GPU engine, not a batched server. The HTTP 
 
 ### D. Thinking budgets are applied or refused on every engine
 
-The following request spellings now share one rule across the serve paths: `thinking_token_budget`, `reasoning_budget`, `reasoning.budget_tokens`, Messages `thinking.budget_tokens` and Responses `reasoning.budget_tokens`.
+The direct OpenAI-shaped spellings are `thinking_token_budget`, `reasoning_budget`, `reasoning.budget_tokens`, `reasoning.max_tokens` and the `chat_template_kwargs` forms of the first two. Protocol translation maps Messages `thinking.budget_tokens` and Responses `reasoning.budget_tokens` / `reasoning.max_tokens` onto the same rule.
 
 - On Llama/Qwen3-dense, Gemma-4, Qwen3.5 hybrid, Inkling-2 and NemotronH, a positive budget closes reasoning after `N` reasoning tokens with that family's close token (`</think>`, `<channel|>` or `<|content_text|>`).
-- Qwen4 behavior is unchanged.
+- Qwen4 serve semantics are unchanged.
 - `-1`, `0` and an absent field behave as before.
 - If the serve path or vocabulary cannot enforce a positive budget, the response is HTTP 400 before any header, including with `stream: true`. Example: a Llama-3 vocabulary without single-token reasoning tags.
 - A positive `--thinking-token-budget` that cannot be applied stops startup. The REPL now honors `--thinking-token-budget` on every supported engine; before `v0.13.1` it ignored the flag, including on Qwen4. A positive budget with `--prompt-ids` and no tokenizer now fails instead of being dropped.
