@@ -440,6 +440,8 @@ public:
     ze_kernel_handle_t k_attn_dec_s1_asym_    = nullptr;
     ze_kernel_handle_t k_qsa_sparse_s1_asym_  = nullptr;
     ze_kernel_handle_t k_qsa_xmx_pre_v2_asym_ = nullptr;
+    // gqa = 12 single-pass variant (24 subgroups); nullptr with XE_QSA_G12_SINGLE_PASS=0.
+    ze_kernel_handle_t k_qsa_xmx_pre_v2_asym_g12_ = nullptr;
     bool k8v4_xmx_prefill_ = true;
 
     // W8A16 INT8 tiers (qwen4_i8_tiers.cl). Both modules load lazily, only when a checkpoint actually
@@ -507,6 +509,7 @@ public:
     ze_kernel_handle_t k_hc_up_mix_fused_  = nullptr;
     ze_kernel_handle_t k_i8_gemm_fast_        = nullptr;
     ze_kernel_handle_t k_idx_score_xmx_       = nullptr;
+    ze_kernel_handle_t k_idx_score_xmx_nb4_   = nullptr; // prefill variant, 32 groups per subgroup; nullptr with XE_QSA_IDX_SCORE_NB4=0
     ze_kernel_handle_t k_hc_comb_norm_q8_inj_ = nullptr;
     ze_kernel_handle_t k_hc_comb_norm_q8_inj_ar_ = nullptr;
     ze_kernel_handle_t k_hc_comb_norm_q8_inj_ar_host_ = nullptr;

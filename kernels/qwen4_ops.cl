@@ -4250,6 +4250,120 @@ kernel void qwen4_qsa_indexer_score_xmx_bf16(
     }
 }
 
+// =========================================================================
+// 14b. Prefill XMX BF16 QSA indexer score: the kernel above with 4 blocks of 8 K-groups per subgroup.
+//     Grid (ceil(score_stride/256), ceil(M/16)), Local (128, 1, 1).
+//     Each Q load (the DPAS B of 16 queries x 16 dims) feeds 4 K-blocks instead of 1, so Q is read a quarter as
+//     often per score. Every (block, head) accumulator takes the same DPAS chain as the kernel above (kh = 0,1,2,...),
+//     then ReLU, then sums heads 0..3: each stored score has the same bits.
+//     A block crossing score_stride is block-read too: rows past the surface height read as 0, and DPAS output row r
+//     depends only on K row r, so those rows feed only scores that are never stored.
+// =========================================================================
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void qwen4_qsa_indexer_score_xmx_bf16_nb4(
+    global const ushort* restrict iq_in,      // [M, 4, 128] BF16
+    global const ushort* restrict k_pool,     // [max_groups, 128] BF16
+    global const int*    restrict positions,  // [M]
+    global float*        restrict scores_out, // [M, score_stride] FP32
+    const int M,
+    const int score_stride
+) {
+    const int g_wg = (int)get_group_id(0) * 256;
+    const int m_wg = (int)get_group_id(1) * 16;
+    const int sg   = (int)get_local_id(0) >> 4;   // 0..7
+    const int lane = (int)get_local_id(0) & 15;
+    const int m    = m_wg + lane;
+    const int g0   = g_wg + sg * 32;
+
+    int comp = 0;
+    if (m < M) comp = (positions[m] + 1) >> 2;
+    const int max_cg = sub_group_reduce_max(comp);
+    // Uniform across the WG: every subgroup holds the same 16 queries.
+    if (g_wg >= max_cg || g_wg >= score_stride) return;
+    if (g0 >= max_cg || g0 >= score_stride) return;
+
+    const float inv_s = 0.08838834764831845f;
+    float8 a0[4], a1[4], a2[4], a3[4];
+    #pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        a0[b] = (float8)(0.0f); a1[b] = (float8)(0.0f); a2[b] = (float8)(0.0f); a3[b] = (float8)(0.0f);
+        intel_sub_group_2d_block_prefetch_16b_8r16x2c(
+            (global void*)k_pool, 128 * 2, score_stride, 128 * 2, (int2)(0, g0 + b * 8));
+    }
+    global const uint* q0p = (global const uint*)(iq_in);
+    global const uint* q1p = q0p;
+    global const uint* q2p = q0p;
+    global const uint* q3p = q0p;
+    if (m < M) {
+        global const ushort* qrow = iq_in + (long)m * 512;
+        q0p = (global const uint*)(qrow + 0 * 128);
+        q1p = (global const uint*)(qrow + 1 * 128);
+        q2p = (global const uint*)(qrow + 2 * 128);
+        q3p = (global const uint*)(qrow + 3 * 128);
+    }
+    for (int t = 0; t < 4; ++t) {
+        short8 ka[4], kb[4];
+        #pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            ushort raw[16];
+            if (t + 1 < 4) {
+                intel_sub_group_2d_block_prefetch_16b_8r16x2c(
+                    (global void*)k_pool, 128 * 2, score_stride, 128 * 2, (int2)((t + 1) * 32, g0 + b * 8));
+            }
+            intel_sub_group_2d_block_read_16b_8r16x2c(
+                (global void*)k_pool, 128 * 2, score_stride, 128 * 2, (int2)(t * 32, g0 + b * 8), raw);
+            ka[b] = as_short8(vload8(0, &raw[0]));
+            kb[b] = as_short8(vload8(0, &raw[8]));
+        }
+        const int kh = t * 2;
+        int8 h0, h1, h2, h3;
+        if (m < M) {
+            h0 = as_int8(vload8(kh, q0p));
+            h1 = as_int8(vload8(kh, q1p));
+            h2 = as_int8(vload8(kh, q2p));
+            h3 = as_int8(vload8(kh, q3p));
+        } else {
+            h0 = (int8)(0); h1 = (int8)(0); h2 = (int8)(0); h3 = (int8)(0);
+        }
+        #pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            a0[b] = intel_sub_group_bf16_bf16_matrix_mad_k16(ka[b], h0, a0[b]);
+            a1[b] = intel_sub_group_bf16_bf16_matrix_mad_k16(ka[b], h1, a1[b]);
+            a2[b] = intel_sub_group_bf16_bf16_matrix_mad_k16(ka[b], h2, a2[b]);
+            a3[b] = intel_sub_group_bf16_bf16_matrix_mad_k16(ka[b], h3, a3[b]);
+        }
+        if (m < M) {
+            h0 = as_int8(vload8(kh + 1, q0p));
+            h1 = as_int8(vload8(kh + 1, q1p));
+            h2 = as_int8(vload8(kh + 1, q2p));
+            h3 = as_int8(vload8(kh + 1, q3p));
+        }
+        #pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            a0[b] = intel_sub_group_bf16_bf16_matrix_mad_k16(kb[b], h0, a0[b]);
+            a1[b] = intel_sub_group_bf16_bf16_matrix_mad_k16(kb[b], h1, a1[b]);
+            a2[b] = intel_sub_group_bf16_bf16_matrix_mad_k16(kb[b], h2, a2[b]);
+            a3[b] = intel_sub_group_bf16_bf16_matrix_mad_k16(kb[b], h3, a3[b]);
+        }
+    }
+    if (m < M) {
+        #pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            float8 sum = fmax(a0[b], (float8)(0.0f));
+            sum += fmax(a1[b], (float8)(0.0f));
+            sum += fmax(a2[b], (float8)(0.0f));
+            sum += fmax(a3[b], (float8)(0.0f));
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const int g = g0 + b * 8 + r;
+                if (g < comp && g < score_stride) {
+                    scores_out[(long)m * score_stride + g] = sum[r] * inv_s;
+                }
+            }
+        }
+    }
+}
+
 // Publish this rank's arrival flag `ep` on every peer (called by one work-item, after a WG-wide
 // all-SVM-devices release barrier over the data stores).
 //   posted_flag = 0: atomic_store_explicit(release, all_svm_devices) on peer VRAM. This is a PCIe atomic

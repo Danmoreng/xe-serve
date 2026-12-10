@@ -624,6 +624,10 @@ inline uint q4mf_pre_tile_mask(const int J, const int tl, const int is_sparse, c
     barrier(CLK_LOCAL_MEM_FENCE);
 #define Q4MF_LUT_DECL_4(LUT, LID) \
     local uint LUT[4096] __attribute__((aligned(64))); \
+    Q4MF_LUT_FILL_4(LUT) \
+    barrier(CLK_LOCAL_MEM_FENCE);
+// Fills the 4096-word BF16 pair LUT; subgroups 0..15 each write 256 words.
+#define Q4MF_LUT_FILL_4(LUT) \
     { \
         const ushort _cb = f32_to_bf16(kMfCb4[lane]); \
         const uint _hi = (uint)sub_group_broadcast(_cb, sg) << 16; \
@@ -637,8 +641,7 @@ inline uint q4mf_pre_tile_mask(const int J, const int tl, const int is_sparse, c
             (uint)sub_group_broadcast(_cb, 10) | _hi, (uint)sub_group_broadcast(_cb, 11) | _hi, \
             (uint)sub_group_broadcast(_cb, 12) | _hi, (uint)sub_group_broadcast(_cb, 13) | _hi, \
             (uint)sub_group_broadcast(_cb, 14) | _hi, (uint)sub_group_broadcast(_cb, 15) | _hi)); \
-    } \
-    barrier(CLK_LOCAL_MEM_FENCE);
+    }
 #define Q4MF_LUT_DECL_5(LUT, LID) \
     local uint LUT[4096] __attribute__((aligned(64))); \
     { \
@@ -1911,6 +1914,9 @@ kernel void qwen4_qsa_sparse_s1_ki8_vmf4(
 // =========================================================================
 // Asymmetric K = INT8 / V = Manifold4b XMX FlashAttention prefill v2.
 //   Grid: ((M + 7) / 8, Hkv, 1), Local: (256, 1, 1) [16 SGs = 8 GQA heads x 2 D-halves].
+//   qwen4_qsa_xmx_prefill_v2_ki8_vmf4_g12: same grid, Local (384, 1, 1) [24 SGs = 12 GQA heads x 2 D-halves], so a
+//   gqa = 12 model stages each K/V tile once instead of once per 8-head pass. Both kernels run one body: subgroup
+//   (head, D-half) does the same arithmetic on the same SLM tile, so the output bits match the two-pass launch.
 //   Covers both dense (is_sparse = 0) and sparse QSA (is_sparse = 1, union_g / union_mask / union_cnt).
 //   K is rotated INT8 with no sink rows (positions 0..3 use k_cache + k_scale like every other token;
 //   INT8 -> BF16 conversion is exact). V is rotated Manifold4b with 4 exact rotated BF16 sink rows in
@@ -1926,22 +1932,30 @@ kernel void qwen4_qsa_sparse_s1_ki8_vmf4(
         as_uint8(intel_convert_bfloat1616_as_ushort16(convert_float16(as_char16(kr8)))) \
     );
 
-__attribute__((intel_reqd_sub_group_size(16)))
-kernel void qwen4_qsa_xmx_prefill_v2_ki8_vmf4(
-    global const ushort* restrict q_in,       // [M, Hq, 256] rotated BF16
-    global const char*   restrict k_cache,    // [max_seq, Hkv, 256] INT8 rotated
-    global const uchar*  restrict v_cache,    // [max_seq, Hkv, 128] Manifold4b codes
-    global const float*  restrict k_scale,    // [max_seq, Hkv] FP32
-    global const float*  restrict v_scale,    // [max_seq, Hkv] FP32
-    global const ushort* restrict v_sink,     // [4, Hkv, 256] BF16 rotated
-    global const int*    restrict union_g,    // [num_tiles, 4096]
-    global const uchar*  restrict union_mask, // [num_tiles, 4096]
-    global const int*    restrict union_cnt,  // [num_tiles]
-    global const int*    restrict positions,  // [M]
-    global ushort*       restrict out_direct, // [M, Hq, 256] unrotated BF16
-    const int M, const int Hq, const int Hkv, const float scale, const int is_sparse, const int head_base
+#define Q4KI8_PRE_PARAMS \
+    global const ushort* restrict q_in,       /* [M, Hq, 256] rotated BF16 */ \
+    global const char*   restrict k_cache,    /* [max_seq, Hkv, 256] INT8 rotated */ \
+    global const uchar*  restrict v_cache,    /* [max_seq, Hkv, 128] Manifold4b codes */ \
+    global const float*  restrict k_scale,    /* [max_seq, Hkv] FP32 */ \
+    global const float*  restrict v_scale,    /* [max_seq, Hkv] FP32 */ \
+    global const ushort* restrict v_sink,     /* [4, Hkv, 256] BF16 rotated */ \
+    global const int*    restrict union_g,    /* [num_tiles, 4096] */ \
+    global const uchar*  restrict union_mask, /* [num_tiles, 4096] */ \
+    global const int*    restrict union_cnt,  /* [num_tiles] */ \
+    global const int*    restrict positions,  /* [M] */ \
+    global ushort*       restrict out_direct, /* [M, Hq, 256] unrotated BF16 */ \
+    const int M, const int Hq, const int Hkv, const float scale, const int is_sparse
+#define Q4KI8_PRE_ARGS \
+    q_in, k_cache, v_cache, k_scale, v_scale, v_sink, union_g, union_mask, union_cnt, positions, out_direct, \
+    M, Hq, Hkv, scale, is_sparse
+
+// N_SG subgroups compute N_SG / 2 heads from head_base; subgroups 0..15 stage K/V (16 tokens x 256 dims per tile).
+// x_tile is the per-buffer size of the score exchange (N_SG * 128 floats). The caller fills lut_slm and syncs.
+__attribute__((always_inline))
+inline void q4ki8_xmx_prefill_v2_body(
+    Q4KI8_PRE_PARAMS, const int head_base,
+    local uint* slm_raw, local const uint* lut_slm, const int N_SG, const int x_tile
 ) {
-    local uint slm_raw[2 * Q4MF_PRE_KT + 2 * Q4MF_PRE_VT + 2 * Q4MF_PRE_XT] __attribute__((aligned(64)));
     local uint*  k_slm      = slm_raw;
     local uint*  v_slm      = slm_raw + 2 * Q4MF_PRE_KT;
     local float* x_slm      = (local float*)(slm_raw + 2 * Q4MF_PRE_KT + 2 * Q4MF_PRE_VT);
@@ -1950,7 +1964,7 @@ kernel void qwen4_qsa_xmx_prefill_v2_ki8_vmf4(
     const int hk     = (int)get_group_id(1);
     const int sg     = (int)get_sub_group_id();
     const int lane   = (int)get_sub_group_local_id();
-    Q4MF_LUT_DECL_4(lut_slm, 0)
+    const int stage  = (N_SG == 16) || (sg < 16);
     const int gqa_h  = sg >> 1;
     const int dh     = sg & 1;
     const int gqa_n  = Hq / Hkv;
@@ -2002,11 +2016,13 @@ kernel void qwen4_qsa_xmx_prefill_v2_ki8_vmf4(
     Q4MF_TILE(2, t2, _am2);
     Q4MF_TILE(3, t3, _am3);
     uint am_q = (_am0 & 0xFFu) | ((_am1 & 0xFFu) << 8) | ((_am2 & 0xFFu) << 16) | ((_am3 & 0xFFu) << 24);
-    Q4KI8_PRE_K_LOAD(t0); Q4KI8_PRE_K_STORE(0);
-    Q4KI8_PRE_K_LOAD(t1); Q4KI8_PRE_K_STORE(1);
-    Q4MF_LOAD_V(4, t0); Q4MF_STORE_V(4, 0, ta_cur, tb_cur);
-    Q4KI8_PRE_K_LOAD(t2);
-    Q4MF_LOAD_V(4, t1);
+    if (stage) {
+        Q4KI8_PRE_K_LOAD(t0); Q4KI8_PRE_K_STORE(0);
+        Q4KI8_PRE_K_LOAD(t1); Q4KI8_PRE_K_STORE(1);
+        Q4MF_LOAD_V(4, t0); Q4MF_STORE_V(4, 0, ta_cur, tb_cur);
+        Q4KI8_PRE_K_LOAD(t2);
+        Q4MF_LOAD_V(4, t1);
+    }
     float ks0 = Q4KI8_SCALE(k_scale, t0), ks1 = Q4KI8_SCALE(k_scale, t1), ks2 = Q4KI8_SCALE(k_scale, t2);
     float vs0 = Q4MF_SCALE(v_scale, t0),  vs1 = Q4MF_SCALE(v_scale, t1),  vs2 = Q4MF_SCALE(v_scale, t2);
     short8 q0 = (short8)(0), q1 = (short8)(0), q2 = (short8)(0), q3 = (short8)(0);
@@ -2049,15 +2065,17 @@ kernel void qwen4_qsa_xmx_prefill_v2_ki8_vmf4(
             sc = intel_sub_group_bf16_bf16_matrix_mad_k16(q5, as_int8(intel_sub_group_block_read8(kb + 128 * 5)), sc);
             sc = intel_sub_group_bf16_bf16_matrix_mad_k16(q6, as_int8(intel_sub_group_block_read8(kb + 128 * 6)), sc);
             sc = intel_sub_group_bf16_bf16_matrix_mad_k16(q7, as_int8(intel_sub_group_block_read8(kb + 128 * 7)), sc);
-            intel_sub_group_block_write8(xwp + cur * Q4MF_PRE_XT, as_uint8(sc));
+            intel_sub_group_block_write8(xwp + cur * x_tile, as_uint8(sc));
         }
         barrier(CLK_LOCAL_MEM_FENCE);
-        Q4KI8_PRE_K_STORE(cur);
-        Q4KI8_PRE_K_LOAD(t3);
-        Q4MF_STORE_V(4, cur ^ 1, ta_cur, tb_cur);
-        Q4MF_LOAD_V(4, t2);
+        if (stage) {
+            Q4KI8_PRE_K_STORE(cur);
+            Q4KI8_PRE_K_LOAD(t3);
+            Q4MF_STORE_V(4, cur ^ 1, ta_cur, tb_cur);
+            Q4MF_LOAD_V(4, t2);
+        }
         if (hvalid) {
-            sc += as_float8(intel_sub_group_block_read8(xrp + cur * Q4MF_PRE_XT));
+            sc += as_float8(intel_sub_group_block_read8(xrp + cur * x_tile));
             sc *= ks0;
             const uint _amc = am_q & 0xFFu;
             if (is_sparse || sub_group_ballot((_amc | inv_rows) != 0xFFu).x != 0u) {
@@ -2110,6 +2128,33 @@ kernel void qwen4_qsa_xmx_prefill_v2_ki8_vmf4(
         Q4MF_EPI_STORE_BF16(dh) Q4MF_EPI_STORE_BF16(dh + 2) Q4MF_EPI_STORE_BF16(dh + 4) Q4MF_EPI_STORE_BF16(dh + 6)
     }
 }
+
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void qwen4_qsa_xmx_prefill_v2_ki8_vmf4(Q4KI8_PRE_PARAMS, const int head_base) {
+    local uint slm_raw[2 * Q4MF_PRE_KT + 2 * Q4MF_PRE_VT + 2 * Q4MF_PRE_XT] __attribute__((aligned(64)));
+    const int sg   = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    Q4MF_LUT_DECL_4(lut_slm, 0)
+    q4ki8_xmx_prefill_v2_body(Q4KI8_PRE_ARGS, head_base, slm_raw, lut_slm, 16, Q4MF_PRE_XT);
+}
+
+// gqa = 12 in one pass: 24 subgroups, heads 0..11. The 48 KiB FWHT epilogue (12 heads x 8 rows x 256 BF16) fits the
+// 56 KiB of K/V/score buffers it reuses.
+#define Q4KI8_G12_XT (24 * 128)
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(384, 1, 1)))
+kernel void qwen4_qsa_xmx_prefill_v2_ki8_vmf4_g12(Q4KI8_PRE_PARAMS) {
+    local uint slm_raw[2 * Q4MF_PRE_KT + 2 * Q4MF_PRE_VT + 2 * Q4KI8_G12_XT] __attribute__((aligned(64)));
+    local uint lut_slm[4096] __attribute__((aligned(64)));
+    const int sg   = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    if (sg < 16) Q4MF_LUT_FILL_4(lut_slm)
+    barrier(CLK_LOCAL_MEM_FENCE);
+    q4ki8_xmx_prefill_v2_body(Q4KI8_PRE_ARGS, 0, slm_raw, lut_slm, 24, Q4KI8_G12_XT);
+}
+#undef Q4KI8_G12_XT
+#undef Q4KI8_PRE_ARGS
+#undef Q4KI8_PRE_PARAMS
 #undef Q4KI8_PRE_K_STORE
 #undef Q4KI8_PRE_K_LOAD
 #undef Q4KI8_SCALE

@@ -213,6 +213,7 @@ EXCLUDED = {
     "test_tp_full_prefill": "needs a model, a prompt file and two GPUs",
     "test_tool_calling": "needs a live server URL (the server needs a model and a GPU)",
     "test_qwen3_verify_kernels_ocl": "needs pyopencl and an Intel OpenCL runtime; prints SKIP and exits 0 without one",
+    "test_qwen4_qsa_g12_ocl": "needs pyopencl and an Intel Xe2 GPU (DPAS, 2D block reads); prints SKIP and exits 0 without one",
 }
 
 GROUPS = ("cpp", "py", "py-torch")

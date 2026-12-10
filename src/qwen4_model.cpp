@@ -1211,6 +1211,9 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_hc_up_mix_fused_  = l0_.get_kernel(mod_q4_128_, "qwen4_hc_up_mix_fused_bf16");
     k_i8_gemm_fast_        = l0_.get_kernel(mod_q4_, "qwen4_i8_gemm_xmx_fast");
     k_idx_score_xmx_       = l0_.get_kernel(mod_q4_,     "qwen4_qsa_indexer_score_xmx_bf16");
+    if (env_switch("XE_QSA_IDX_SCORE_NB4", true)) {
+        k_idx_score_xmx_nb4_ = l0_.get_kernel(mod_q4_, "qwen4_qsa_indexer_score_xmx_bf16_nb4");
+    }
     k_hc_comb_norm_q8_inj_ = l0_.get_kernel(mod_q4_128_, "qwen4_hc_comb_norm_actq8_inj_bf16");
     k_hc_comb_norm_q8_inj_ar_ = l0_.get_kernel(mod_q4_128_, "qwen4_hc_comb_norm_actq8_inj_ar_bf16");
     k_hc_comb_norm_q8_inj_ar_host_ = l0_.get_kernel(mod_q4_128_, "qwen4_hc_comb_norm_actq8_inj_ar_host_bf16");
@@ -1498,6 +1501,11 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
                     "Fail-closed: --kv-quant k8v4 XMX prefill requires qwen4_qsa_xmx_prefill_v2_ki8_vmf4, "
                     "missing from the loaded qwen4_kv_manifold kernel pack. "
                     "Rebuild the kernel pack with ./kernels/build_all.sh or set XE_K8V4_XMX_PREFILL=0.");
+            }
+            // Single-pass gqa = 12 prefill (launch_qsa uses it only when Hq / Hkv == 12); XE_QSA_G12_SINGLE_PASS=0 keeps
+            // the two 8-head passes.
+            if (env_switch("XE_QSA_G12_SINGLE_PASS", true)) {
+                k_qsa_xmx_pre_v2_asym_g12_ = l0_.get_kernel(mod_kv_mf_, "qwen4_qsa_xmx_prefill_v2_ki8_vmf4_g12");
             }
         }
     }
@@ -4449,6 +4457,14 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
                        d_mid_o_, d_mid_ml_, out_c, Hq, D, splits);
         }
     };
+    // gqa = 12 k8v4 XMX prefill in one launch: 24 subgroups stage each K/V tile once for all 12 heads instead of once
+    // per 8-head pass. Every (head, D-half) subgroup runs the two-pass arithmetic, so the output bits are the same.
+    const bool asym_g12 = kv_asym() && gqa == 12 && k_qsa_xmx_pre_v2_asym_g12_ != nullptr;
+    auto launch_asym_xmx_g12 = [&](uint32_t tiles, void* q, int* pos, void* o, int rows, int sparse) {
+        l0_.launch(k_qsa_xmx_pre_v2_asym_g12_, tiles, (uint32_t)Hkv, 1, 384, 1, 1,
+                   q, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, lw.v_sink,
+                   d_qsa_union_g_, d_qsa_union_mask_, d_qsa_union_cnt_, pos, o, rows, Hq, Hkv, scale, sparse);
+    };
 
     // 1. QKV+Gate projection + (1+w) QK-norm + partial RoPE + KV store
     launch_linear(lw.qkv_gate_proj, x, d_qkv_gate_, M, x_prerot, exact_m1);
@@ -4533,7 +4549,8 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
         launch_qsa_asym_dense(0, m_dense, num_splits);
     } else if (m_dense > 0) {
         const uint32_t dense_tiles = (uint32_t)((m_dense + 7) / 8);
-        for (int hb = 0; hb < gqa; hb += 8) {
+        if (asym_g12) launch_asym_xmx_g12(dense_tiles, d_q_, positions, d_attn_out_, m_dense, 0);
+        for (int hb = 0; hb < gqa && !asym_g12; hb += 8) {
             if (kv_asym()) {
                 l0_.launch(k_qsa_xmx_pre_v2_asym_, dense_tiles, (uint32_t)Hkv, 1, 256, 1, 1,
                            d_q_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, lw.v_sink,
@@ -4566,7 +4583,8 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
             launch_qsa_asym_dense(0, M, num_splits);
         } else if (M > step_decode_rows_) {
             int sp0 = 0;
-            for (int hb = 0; hb < gqa; hb += 8) {
+            if (asym_g12) launch_asym_xmx_g12((uint32_t)((M + 7) / 8), d_q_, positions, d_attn_out_, M, sp0);
+            for (int hb = 0; hb < gqa && !asym_g12; hb += 8) {
                 if (kv_asym()) {
                     l0_.launch(k_qsa_xmx_pre_v2_asym_, (uint32_t)((M + 7) / 8), (uint32_t)Hkv, 1, 256, 1, 1,
                                d_q_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, lw.v_sink,
@@ -4641,7 +4659,11 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
             void* iq_tile  = static_cast<uint16_t*>(d_idx_q_) + (size_t)q0 * cfg_.idx_q_dim();
             void* pos_tile = positions + q0;
             void* sel_tile = static_cast<int*>(d_idx_sel_) + (size_t)q0 * cfg_.idx_sel_groups();
-            if (M > step_decode_rows_ || score_stride >= 1024) {
+            if (M > step_decode_rows_ && k_idx_score_xmx_nb4_ != nullptr) {
+                // Prefill: each subgroup reuses one Q load for 32 groups (4x fewer Q reads per score), same score bits.
+                l0_.launch(k_idx_score_xmx_nb4_, (uint32_t)((score_stride + 255) / 256), (uint32_t)((qm + 15) / 16), 1, 128, 1, 1,
+                           iq_tile, lw.idx_k_pool, pos_tile, d_idx_scores_, qm, score_stride);
+            } else if (M > step_decode_rows_ || score_stride >= 1024) {
                 l0_.launch(k_idx_score_xmx_, (uint32_t)((score_stride + 63) / 64), (uint32_t)((qm + 15) / 16), 1, 128, 1, 1,
                            iq_tile, lw.idx_k_pool, pos_tile, d_idx_scores_, qm, score_stride);
             } else {
@@ -4661,7 +4683,8 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
             l0_.launch(k_qsa_tile8_union_, n_tiles, 1, 1, 256, 1, 1,
                        idx_sel_sparse, positions_sparse, d_qsa_union_g_, d_qsa_union_mask_, d_qsa_union_cnt_, sparse_m);
             int sp1 = 1;
-            for (int hb = 0; hb < gqa; hb += 8) {
+            if (asym_g12) launch_asym_xmx_g12(n_tiles, q_sparse, positions_sparse, attn_sparse, sparse_m, sp1);
+            for (int hb = 0; hb < gqa && !asym_g12; hb += 8) {
                 if (kv_asym()) {
                     l0_.launch(k_qsa_xmx_pre_v2_asym_, n_tiles, (uint32_t)Hkv, 1, 256, 1, 1,
                                q_sparse, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, lw.v_sink,
