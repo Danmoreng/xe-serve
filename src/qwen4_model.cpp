@@ -1386,6 +1386,8 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_argmax_s2_    = l0_.get_kernel(mod_ops_, "argmax_reduce_stage2");
     k_topk_s1_      = l0_.get_kernel(mod_ops_, "topk_f32_stage1");
     k_topk_s2_      = l0_.get_kernel(mod_ops_, "topk_f32_stage2");
+    k_mass_s1_      = l0_.get_kernel(mod_ops_, "logit_mass_f32_stage1");
+    k_mass_s2_      = l0_.get_kernel(mod_ops_, "logit_mass_f32_stage2");
 
     // Dense XeBit4 / XeBit3
     for (int m = 1; m <= 8; ++m) {
@@ -2387,6 +2389,8 @@ void Qwen4Engine::alloc_scratch_and_kv() {
     }
     d_topk_val_      = l0_.alloc_device((size_t)max_decode_batch_ * 64 * sizeof(float), 64);
     d_topk_idx_      = l0_.alloc_device((size_t)max_decode_batch_ * 64 * sizeof(int), 64);
+    d_mass_part_     = l0_.alloc_device(128 * sizeof(float), 64);
+    d_mass_          = l0_.alloc_device(sizeof(float), 64);
 
     // Pinned host staging. TP ranks share rank 0's stage (wired by Qwen4TPGroup after construction);
     // non-zero TP ranks never allocate a duplicate host copy.
@@ -8284,6 +8288,17 @@ void Qwen4Engine::read_topk_logits(int rows, int K, float* out_val, int* out_idx
                d_topk_part_val_, d_topk_part_idx_, d_topk_val_, d_topk_idx_, n_cand, K, cfg_.vocab_size);
     l0_.d2h(out_val, d_topk_val_, (size_t)rows * 64 * sizeof(float));
     l0_.d2h(out_idx, d_topk_idx_, (size_t)rows * 64 * sizeof(int));
+    l0_.sync();
+}
+
+void Qwen4Engine::read_top64_and_mass(float temperature, float* out_val, int* out_idx, float* out_mass) {
+    if (tp_size_ != 1) throw std::runtime_error("read_top64_and_mass: the logits are split over TP ranks");
+    read_topk_logits(1, 64, out_val, out_idx);  // d_topk_val_[0] (the row maximum) is the mass kernel's reference
+    constexpr int num_wg = 128;
+    l0_.launch(k_mass_s1_, (uint32_t)num_wg, 1u, 1u, 256u, 1u, 1u, d_logits_, d_topk_val_, d_mass_part_, cfg_.vocab_size,
+               temperature);
+    l0_.launch(k_mass_s2_, 1u, 1u, 1u, 256u, 1u, 1u, d_mass_part_, d_mass_, num_wg);
+    l0_.d2h(out_mass, d_mass_, sizeof(float));
     l0_.sync();
 }
 
