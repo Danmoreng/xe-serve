@@ -5567,21 +5567,22 @@ kernel void qwen4_tp_ag_dequant_i8_bf16(
 //     intel_sub_group_block_read8 reads 512B contiguous per SG directly into int8 b_w!
 // =========================================================================
 
-// 18a. Quantize Y_lr [M, 256] BF16 -> Y_lr_i8 [M, 256] INT8 + Y_lr_sx [M] FP32 (128-GRF!)
+// 18a. Quantize Y_lr [M, K_lr] BF16 -> Y_lr_i8 [M, K_lr] INT8 + Y_lr_sx [M] FP32 (128-GRF, K_lr = 256 or 320)
 //      Grid: (ceil(M / 8), 1, 1), Local: (128, 1, 1) [8 SGs = 8 rows]
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_hc_lr_actq8(
-    global const ushort* restrict Y_lr,    // [M, 256] BF16
-    global char*         restrict Y_lr_i8, // [M, 256] INT8
+    global const ushort* restrict Y_lr,    // [M, K_lr] BF16
+    global char*         restrict Y_lr_i8, // [M, K_lr] INT8
     global float*        restrict Y_lr_sx, // [M] FP32
-    const int M
+    const int M,
+    const int K_lr
 ) {
     int sg   = (int)get_sub_group_id();
     int lane = (int)get_sub_group_local_id();
     int m    = (int)get_group_id(0) * 8 + sg;
     if (m >= M) return;
 
-    global const ushort* xr = Y_lr + (long)m * 256;
+    global const ushort* xr = Y_lr + (long)m * K_lr;
     ushort8 a0 = intel_sub_group_block_read_us8(xr);
     ushort8 a1 = intel_sub_group_block_read_us8(xr + 128);
     float f0[8], f1[8];
@@ -5592,15 +5593,35 @@ kernel void qwen4_hc_lr_actq8(
         f1[j] = bf16_to_f32(a1[j]);
         lmax = fmax(lmax, fmax(fabs(f0[j]), fabs(f1[j])));
     }
+    float f2[4];
+    if (K_lr == 320) {
+        ushort4 a2 = intel_sub_group_block_read_us4(xr + 256);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            f2[j] = bf16_to_f32(a2[j]);
+            lmax = fmax(lmax, fabs(f2[j]));
+        }
+    }
     float amax = fmax(sub_group_reduce_max(lmax), 1e-12f);
     if (lane == 0) Y_lr_sx[m] = amax / 127.0f;
     float inv_s = 127.0f / amax;
 
-    global char* dr = Y_lr_i8 + (long)m * 256;
+    global uchar* dr = (global uchar*)Y_lr_i8 + (long)m * K_lr;
+    uchar o0[8], o1[8];
     #pragma unroll
     for (int j = 0; j < 8; ++j) {
-        dr[j * 16 + lane]       = (char)(int)rint(clamp(f0[j] * inv_s, -127.0f, 127.0f));
-        dr[128 + j * 16 + lane] = (char)(int)rint(clamp(f1[j] * inv_s, -127.0f, 127.0f));
+        o0[j] = (uchar)(char)(int)rint(clamp(f0[j] * inv_s, -127.0f, 127.0f));
+        o1[j] = (uchar)(char)(int)rint(clamp(f1[j] * inv_s, -127.0f, 127.0f));
+    }
+    intel_sub_group_block_write_uc8(dr,       vload8(0, o0));
+    intel_sub_group_block_write_uc8(dr + 128, vload8(0, o1));
+    if (K_lr == 320) {
+        uchar o2[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            o2[j] = (uchar)(char)(int)rint(clamp(f2[j] * inv_s, -127.0f, 127.0f));
+        }
+        intel_sub_group_block_write_uc4(dr + 256, vload4(0, o2));
     }
 }
 
@@ -6888,32 +6909,35 @@ kernel void qwen4_gdn_wy_prep_c64(
 
     // 3. Strict lower-triangular A = bet[i]*native_exp(G[i]-G[j])*(K @ K^T) and the causal
     //    QK = native_exp(G[i]-G[j])*(Q @ K^T), via XMX DPAS. Blocks above this SG's block-row are
-    //    zero (packed T, causal QK).
+    //    zero (packed T, causal QK) and skip native_exp entirely (50% fewer exp calls, bit-exact).
     for (int jb = 0; jb < 4; ++jb) {
-        int jj = jb * 16 + lane;
-        float8 a_acc = (float8)(0.0f), q_acc = (float8)(0.0f);
+        ushort qkb_w[8];
         if (jb <= bi) {
+            int jj = jb * 16 + lane;
+            float8 a_acc = (float8)(0.0f), q_acc = (float8)(0.0f);
             #pragma unroll
             for (int kb = 0; kb < 8; ++kb) {
                 int8 b_k = as_int8(vload8(kb * 64 + jj, (const local uint*)X_slm));
                 a_acc = intel_sub_group_bf16_bf16_matrix_mad_k16(k_a[kb], b_k, a_acc);
                 q_acc = intel_sub_group_bf16_bf16_matrix_mad_k16(q_a[kb], b_k, q_acc);
             }
+            float gj = G_slm[jj];
+            float8 t8;
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                int ii = i0 + r;
+                float e = (ii < L && jj <= ii) ? native_exp(G_slm[ii] - gj) : 0.0f;
+                float v = 0.0f;
+                if (ii < L && jj < ii) v = bet_slm[ii] * e * a_acc[r];
+                else if (ii == jj)     v = 1.0f;
+                t8[r] = v;
+                qkb_w[r] = (ii < L && jj <= ii) ? f32_to_bf16(e * q_acc[r]) : (ushort)0;
+            }
+            intel_sub_group_block_write8((local uint*)(T + ((((bi * (bi + 1)) >> 1) + jb) << 8) + (i0 & 15) * 16), as_uint8(t8));
+        } else {
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) qkb_w[r] = (ushort)0;
         }
-        float gj = G_slm[jj];
-        float8 t8;
-        ushort qkb_w[8];
-        #pragma unroll
-        for (int r = 0; r < 8; ++r) {
-            int ii = i0 + r;
-            float e = native_exp(G_slm[ii] - gj);
-            float v = 0.0f;
-            if (ii < L && jj < ii) v = bet_slm[ii] * e * a_acc[r];
-            else if (ii == jj)     v = 1.0f;
-            t8[r] = v;
-            qkb_w[r] = (ii < L && jj <= ii) ? f32_to_bf16(e * q_acc[r]) : (ushort)0;
-        }
-        if (jb <= bi) intel_sub_group_block_write8((local uint*)(T + ((((bi * (bi + 1)) >> 1) + jb) << 8) + (i0 & 15) * 16), as_uint8(t8));
         intel_sub_group_2d_block_write_16b_8r16x1c((global void*)(wy_qk + chunk_64_base), 64 * 2, 64, 64 * 2, (int2)(jb * 16, i0), qkb_w);
     }
     barrier(CLK_LOCAL_MEM_FENCE); // T written, K-row reads done -> repack X_slm
@@ -8073,13 +8097,19 @@ kernel void KNAME(                                                              
         global const ushort* w_ptr  = wy_w + c128;                                                      \
         global const ushort* qd_ptr = wy_qd + c128;                                                     \
         global const ushort* kd_ptr = wy_kd + c128;                                                     \
-        intel_sub_group_2d_block_prefetch_16b_8r16x2c((global void*)(wy_u + c128), 128 * 2, 64, 128 * 2, (int2)(v0, i0)); \
+        intel_sub_group_2d_block_prefetch_16b_8r16x2c((global void*)w_ptr, 128 * 2, 64, 128 * 2, (int2)(32, i0)); \
+        if (write_out) {                                                                                \
+            intel_sub_group_2d_block_prefetch_16b_8r16x2c((global void*)qd_ptr, 128 * 2, 64, 128 * 2, (int2)(32, i0)); \
+        }                                                                                               \
+        _Pragma("unroll")                                                                               \
         for (int kb2 = 0; kb2 < 4; ++kb2) {                                                             \
-            if (kb2 + 1 < 4) {                                                                          \
-                intel_sub_group_2d_block_prefetch_16b_8r16x2c((global void*)w_ptr, 128 * 2, 64, 128 * 2, (int2)((kb2 + 1) * 32, i0)); \
+            if (kb2 + 2 < 4) {                                                                          \
+                intel_sub_group_2d_block_prefetch_16b_8r16x2c((global void*)w_ptr, 128 * 2, 64, 128 * 2, (int2)((kb2 + 2) * 32, i0)); \
                 if (write_out) {                                                                        \
-                    intel_sub_group_2d_block_prefetch_16b_8r16x2c((global void*)qd_ptr, 128 * 2, 64, 128 * 2, (int2)((kb2 + 1) * 32, i0)); \
+                    intel_sub_group_2d_block_prefetch_16b_8r16x2c((global void*)qd_ptr, 128 * 2, 64, 128 * 2, (int2)((kb2 + 2) * 32, i0)); \
                 }                                                                                       \
+            } else if (kb2 == 2) {                                                                      \
+                intel_sub_group_2d_block_prefetch_16b_8r16x2c((global void*)(wy_u + c128), 128 * 2, 64, 128 * 2, (int2)(v0, i0)); \
             }                                                                                           \
             const q4o_ushort16 wb = __builtin_IB_subgroup_block_read_flat_u16_m8k16v2(                  \
                 (long)w_ptr, 128 * 2 - 1, 64 - 1, 128 * 2 - 1, (int2)(kb2 * 32, i0));                   \
@@ -8107,8 +8137,8 @@ kernel void KNAME(                                                              
                 oB = intel_sub_group_bf16_bf16_matrix_mad_k16(q1, s3, oB);                              \
             }                                                                                           \
         }                                                                                               \
-        ushort ub[16];                                                                                  \
-        intel_sub_group_2d_block_read_16b_8r16x2c((global void*)(wy_u + c128), 128 * 2, 64, 128 * 2, (int2)(v0, i0), ub); \
+        const q4o_ushort16 ub = __builtin_IB_subgroup_block_read_flat_u16_m8k16v2(                      \
+            (long)(wy_u + c128), 128 * 2 - 1, 64 - 1, 128 * 2 - 1, (int2)(v0, i0));                     \
         _Pragma("unroll")                                                                               \
         for (int r = 0; r < 8; r += 2) {                                                                \
             int t = i0 + r;                                                                             \
@@ -8472,6 +8502,113 @@ kernel void qwen4_gdn_norm_sigmoid_gate_had128_actq8(
         intel_sub_group_block_write_uc8(dr + (long)hv * 128, vload8(0, o));
     }
     #undef Q4_GDN_HAD_BLOCK
+}
+
+// Fused GDN gated RMSNorm + sigmoid gate + sign x FWHT-128 + per-row INT8 ActQ for XeBit4/XeBit3 gdn_out_proj (128-GRF, 0-spill).
+// Bit-identical to qwen4_gdn_norm_sigmoid_gate_bf16 -> fused_fwht128_actq: keeps rotated activations in FP32
+// across the row-max reduction, matches qwen4_gdn_norm_sigmoid_gate_bf16's FMA sum-of-squares tree, and matches
+// hf_int4_kernels.cl's 2.5-ULP division ISA via native_divide. Enables L2-hot 256/512-token pipelining inside
+// launch_gdn_wy_l2_pipe for W4/W3 checkpoints (eliminates d_gdn_o_ DRAM round-trip, d_gdn_y_ DRAM write+read,
+// and 36 separate fused_fwht128_actq launches per chunk).
+// Grid: (M, 1, 1), Local: (256, 1, 1) [16 SGs, caches up to 3 heads/SG in FP32 -> single-pass for Hv <= 48].
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void qwen4_gdn_norm_sig_fwht128_actq(
+    global const ushort* restrict o_in,    // [M, Hv*128] BF16
+    global const ushort* restrict z_in,    // [M, z_stride] BF16
+    global const ushort* restrict norm_w,  // [128] BF16 (plain w, NOT 1+w)
+    global const char*   restrict signs,   // [Hv*128] int8
+    global char*         restrict X_i8,    // [M, Hv*128] INT8
+    global float*        restrict X_sx,    // [M] FP32
+    const int z_offset,
+    const int z_stride,
+    const int Hv,
+    const int M,
+    const float eps
+) {
+    local float sg_max[16];
+    const int m    = (int)get_group_id(0);
+    if (m >= M) return;
+    const int lid  = (int)get_local_id(0);
+    const int sg   = lid >> 4;
+    const int lane = lid & 15;
+
+    const ushort8 nw_raw = intel_sub_group_block_read_us8(norm_w);
+    const long o_row = (long)m * (Hv * 128);
+    const long z_row = (long)m * z_stride + z_offset;
+
+    #define Q4_GDN_W4_BLOCK(HV, V_DST) { \
+        const ushort8 _ob  = intel_sub_group_block_read_us8(o_in + o_row + (long)(HV) * 128); \
+        const ushort8 _zb  = intel_sub_group_block_read_us8(z_in + z_row + (long)(HV) * 128); \
+        const char8   _sg8 = as_char8(intel_sub_group_block_read_uc8((global const uchar*)signs + (long)(HV) * 128)); \
+        const float8 _ov = (float8)( \
+            bf16_to_f32(_ob.s0), bf16_to_f32(_ob.s1), bf16_to_f32(_ob.s2), bf16_to_f32(_ob.s3), \
+            bf16_to_f32(_ob.s4), bf16_to_f32(_ob.s5), bf16_to_f32(_ob.s6), bf16_to_f32(_ob.s7)); \
+        const float _sq = fma(_ov.s0, _ov.s0, fma(_ov.s1, _ov.s1, fma(_ov.s2, _ov.s2, fma(_ov.s3, _ov.s3, \
+                          fma(_ov.s4, _ov.s4, fma(_ov.s5, _ov.s5, fma(_ov.s6, _ov.s6, _ov.s7 * _ov.s7))))))); \
+        const float _inv_r = rsqrt(sub_group_reduce_add(_sq) / 128.0f + eps); \
+        float _v[8]; \
+        _v[0] = bf16_to_f32(f32_to_bf16((bf16_to_f32(f32_to_bf16(_ov.s0 * _inv_r)) * bf16_to_f32(nw_raw.s0)) * (1.0f / (1.0f + exp(-bf16_to_f32(_zb.s0)))))) * (float)_sg8.s0; \
+        _v[1] = bf16_to_f32(f32_to_bf16((bf16_to_f32(f32_to_bf16(_ov.s1 * _inv_r)) * bf16_to_f32(nw_raw.s1)) * (1.0f / (1.0f + exp(-bf16_to_f32(_zb.s1)))))) * (float)_sg8.s1; \
+        _v[2] = bf16_to_f32(f32_to_bf16((bf16_to_f32(f32_to_bf16(_ov.s2 * _inv_r)) * bf16_to_f32(nw_raw.s2)) * (1.0f / (1.0f + exp(-bf16_to_f32(_zb.s2)))))) * (float)_sg8.s2; \
+        _v[3] = bf16_to_f32(f32_to_bf16((bf16_to_f32(f32_to_bf16(_ov.s3 * _inv_r)) * bf16_to_f32(nw_raw.s3)) * (1.0f / (1.0f + exp(-bf16_to_f32(_zb.s3)))))) * (float)_sg8.s3; \
+        _v[4] = bf16_to_f32(f32_to_bf16((bf16_to_f32(f32_to_bf16(_ov.s4 * _inv_r)) * bf16_to_f32(nw_raw.s4)) * (1.0f / (1.0f + exp(-bf16_to_f32(_zb.s4)))))) * (float)_sg8.s4; \
+        _v[5] = bf16_to_f32(f32_to_bf16((bf16_to_f32(f32_to_bf16(_ov.s5 * _inv_r)) * bf16_to_f32(nw_raw.s5)) * (1.0f / (1.0f + exp(-bf16_to_f32(_zb.s5)))))) * (float)_sg8.s5; \
+        _v[6] = bf16_to_f32(f32_to_bf16((bf16_to_f32(f32_to_bf16(_ov.s6 * _inv_r)) * bf16_to_f32(nw_raw.s6)) * (1.0f / (1.0f + exp(-bf16_to_f32(_zb.s6)))))) * (float)_sg8.s6; \
+        _v[7] = bf16_to_f32(f32_to_bf16((bf16_to_f32(f32_to_bf16(_ov.s7 * _inv_r)) * bf16_to_f32(nw_raw.s7)) * (1.0f / (1.0f + exp(-bf16_to_f32(_zb.s7)))))) * (float)_sg8.s7; \
+        q4o_fwht128_sg16(_v, lane); \
+        _Pragma("unroll") \
+        for (int _j = 0; _j < 8; ++_j) (V_DST)[_j] = _v[_j]; \
+    }
+
+    float lmax = 1e-12f;
+    float vc[3 * 8];
+    #pragma unroll
+    for (int c = 0; c < 3; ++c) {
+        const int hv = sg + 16 * c;
+        if (hv < Hv) {
+            private float* vp = vc + c * 8;
+            Q4_GDN_W4_BLOCK(hv, vp);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) lmax = fmax(lmax, fabs(vp[j]));
+        }
+    }
+    for (int hv = sg + 48; hv < Hv; hv += 16) {
+        float vb[8];
+        Q4_GDN_W4_BLOCK(hv, vb);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) lmax = fmax(lmax, fabs(vb[j]));
+    }
+
+    const float sgm = sub_group_reduce_max(lmax);
+    if (lane == 0) sg_max[sg] = sgm;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    const float rmax = sub_group_reduce_max(sg_max[lane]);
+    const float scale = native_divide(rmax, 127.0f);
+    const float inv_s = (rmax == 127.0f) ? 1.0f : native_divide(127.0f, rmax);
+    if (lid == 0) X_sx[m] = scale;
+
+    global uchar* dr = (global uchar*)X_i8 + o_row;
+    #pragma unroll
+    for (int c = 0; c < 3; ++c) {
+        const int hv = sg + 16 * c;
+        if (hv < Hv) {
+            const private float* vp = vc + c * 8;
+            uchar o[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) o[j] = (uchar)(char)(int)clamp(rint(vp[j] * inv_s), -127.0f, 127.0f);
+            intel_sub_group_block_write_uc8(dr + (long)hv * 128, vload8(0, o));
+        }
+    }
+    for (int hv = sg + 48; hv < Hv; hv += 16) {
+        float vb[8];
+        Q4_GDN_W4_BLOCK(hv, vb);
+        uchar o[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) o[j] = (uchar)(char)(int)clamp(rint(vb[j] * inv_s), -127.0f, 127.0f);
+        intel_sub_group_block_write_uc8(dr + (long)hv * 128, vload8(0, o));
+    }
+    #undef Q4_GDN_W4_BLOCK
 }
 
 // Track A3: Fused attention output sigmoid gate + sign x FWHT-128 + per-row INT8 actq8 (128-GRF, 0-spill).

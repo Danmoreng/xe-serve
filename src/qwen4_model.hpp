@@ -460,6 +460,7 @@ public:
     ze_kernel_handle_t k_i8_moe_pre_t128_ = nullptr; // qwen4_i8_moe_prefill_tile128 (zero-A_slm, 0-barrier)
     ze_kernel_handle_t k_i8_silu_had_ = nullptr;   // qwen4_i8_silu_mul_had128: fused shared silu_mul + FWHT128
     ze_kernel_handle_t k_i8_silu_had_actq8_ = nullptr; // qwen4_i8_silu_mul_had128_actq8: + per-row INT8 actq8
+    ze_kernel_handle_t k_silu_mul_fwht128_actq_ = nullptr; // qwen4_silu_mul_fwht128_actq: W4/W3 exact FP32-FWHT actq8
     ze_kernel_handle_t k_i8_silu_had_row_dec_ = nullptr; // qwen4_i8_silu_had128_row_decode: fused silu+had128+sh_down
     ze_kernel_handle_t k_i8_lmh_row_  = nullptr;   // qwen4_i8_lm_head_row_w8a16: lossless BF16-act per-row VNNI lm_head
     ze_kernel_handle_t k_hc_down_w8a16_dec_sk_ = nullptr; // qwen4_hc_down_w8a16_dec_sk (128-GRF, 0-spill)
@@ -476,6 +477,7 @@ public:
     ze_kernel_handle_t k_hc_down_sk8_reduce_    = nullptr; // qwen4_hc_down_sk8_reduce (tiny M=2..8 reduce -> Y_lr)
     ze_kernel_handle_t k_hc_down_w8a16_pre_    = nullptr; // qwen4_hc_down_w8a16_pre (256-GRF, 0-spill)
     ze_kernel_handle_t k_hc_down_w8a16_pre_v2_ = nullptr; // qwen4_hc_down_w8a16_pre_v2 (256-GRF, 128N x 32M flat-2D, 0-spill)
+    ze_kernel_handle_t k_hc_down_w8a16_pre_n64_= nullptr; // qwen4_hc_down_w8a16_pre_n64 (128-GRF, 64N x 32M flat-2D, 0-spill, N=320)
     ze_kernel_handle_t k_hc_down_w8a16_pre_s16_= nullptr; // qwen4_hc_down_w8a16_pre_s16 (128-GRF, bit-exact small-M 8Mx16N)
     ze_kernel_handle_t k_hc_up_w8a16_pre_      = nullptr; // qwen4_hc_up_w8a16_pre (256-GRF, 0-spill)
     ze_kernel_handle_t k_hc_up_w8a16_pre_v2_   = nullptr; // qwen4_hc_up_w8a16_pre_v2 (128-GRF, 16-SG parallel-stream, 0-spill)
@@ -635,6 +637,7 @@ public:
     ze_kernel_handle_t k_gdn_norm_had_ = nullptr;
     ze_kernel_handle_t k_attn_gate_had_= nullptr;
     ze_kernel_handle_t k_gdn_norm_had_actq8_ = nullptr;
+    ze_kernel_handle_t k_gdn_norm_sig_fwht128_actq_ = nullptr;
     ze_kernel_handle_t k_attn_gate_had_actq8_= nullptr;
     ze_kernel_handle_t k_gdn_prep_qkab_= nullptr;
     ze_kernel_handle_t k_gdn_step_pipe_= nullptr;
@@ -699,6 +702,7 @@ public:
     ze_kernel_handle_t k_dpas_m64_ = nullptr;
     ze_kernel_handle_t k_dpas_m128_wg8_ = nullptr;
     ze_kernel_handle_t k_dpas_m128_ = nullptr;
+    ze_kernel_handle_t k_dpas_m256_ = nullptr;
     ze_kernel_handle_t k_x3_dec128_m1_ = nullptr;
     ze_kernel_handle_t k_x3_dpas_m8_128_ = nullptr;
     ze_kernel_handle_t k_x3_dpas_m16_128_ = nullptr;
@@ -706,6 +710,7 @@ public:
     ze_kernel_handle_t k_x3_dpas_m64_ = nullptr;
     ze_kernel_handle_t k_x3_dpas_m128_wg8_ = nullptr;
     ze_kernel_handle_t k_x3_dpas_m128_ = nullptr;
+    ze_kernel_handle_t k_x3_dpas_m256_ = nullptr;
 
     // MoE kernels (XeBit4 + XeBit3 M=1..8 M-invariant AND W4A8/W3A8 32-tok prefill!)
     ze_kernel_handle_t k_moe_x4_pair_ = nullptr;
@@ -1421,11 +1426,14 @@ private:
     // M >= 2 and C % 4 == 0 uses the token-parallel 4-wide grid. M == 1 stays one channel per thread.
     void launch_ple_conv(void* gv, void* gvn, void* w, void* ring, void* hc, void* pos,
                          int M, int C, int commit_ring, int commit_only);
-    void launch_linear(const Q4Linear& lin, void* x, void* out, int M, void* x_prerot = nullptr, bool exact_m1 = false);
+    bool linear_writes_actq8_d_xi8(const Q4Linear& lin, int M, void* x_prerot, bool exact_m1) const;
+    void launch_linear(const Q4Linear& lin, void* x, void* out, int M, void* x_prerot = nullptr, bool exact_m1 = false,
+                       void* pre_xi8 = nullptr, void* pre_sx = nullptr);
     // launch_linear's W8A16 INT8 tier path (q4_is_i8_tier): rotates x itself for int8_had128 unless x_prerot
     // already holds FWHT128(signs * x). M <= 16 decode, M > 16 prefill. K % 128 == 0, N % 16 == 0.
     bool i8_tier_uses_w8a8_pre(const Q4Linear& lin, int M) const;
-    void launch_i8_tier_linear(const Q4Linear& lin, void* x, void* out, int M, void* x_prerot);
+    void launch_i8_tier_linear(const Q4Linear& lin, void* x, void* out, int M, void* x_prerot,
+                               void* pre_xi8 = nullptr, void* pre_sx = nullptr);
     // Returns rot_out when the INT8 decode HC also wrote FWHT-128(rot_signs * mixed_out) there, else nullptr.
     void* launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_blk, void* prev_inj,
                     bool has_prev, void* mixed_out, void* inj_out, int M, bool ar_in = false,
