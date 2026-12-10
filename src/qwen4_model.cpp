@@ -5706,7 +5706,8 @@ bool Qwen4Engine::moe_canary(std::string& why) {
     const int E = cfg_.num_experts;
     const int H = cfg_.hidden_size;
     constexpr uint64_t kSlabLimit = (4ULL << 30) - (64ULL << 10);
-    std::vector<int> Ms = {1, 8, 16};
+    std::vector<int> Ms = {1, 8};
+    if (max_batch_ >= 16) Ms.push_back(16);
     if (max_batch_ >= 256) Ms.push_back(256);
     const int Mmax = Ms.back();
     std::vector<uint16_t> hx((size_t)Mmax * H);

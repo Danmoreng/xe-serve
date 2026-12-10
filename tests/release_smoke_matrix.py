@@ -290,13 +290,13 @@ def main():
         ng_args = ["--ngram-table", args.ngram_table, "--ngram-residency", "nvme"] if args.ngram_table else []
         rc_lr, o_lr, e_lr, dt_lr = run_cmd([
             str(BIN), "--model", args.low_vram_model, "--kernels", str(KDIR), *dev_args, *ng_args,
-            "--moe-cache-slots", "off", "--prefill-chunk", "1024", "--max-seq", "65536", "--no-vision", "--no-mtp",
+            "--moe-cache-slots", "off", "--kv-quant", "bf16", "--prefill-chunk", "1024", "--max-seq", "65536", "--no-vision", "--no-mtp",
             "--reasoning-effort", "low", "--greedy", "--max-tokens", "96", "--print-tokens", "--chat", lv_prompt
         ], timeout=300)
         toks_lr = extract_token_ids(o_lr + "\n" + e_lr)
         rc_lc, o_lc, e_lc, dt_lc = run_cmd([
             str(BIN), "--model", args.low_vram_model, "--kernels", str(KDIR), *dev_args, *ng_args,
-            "--vram-cap", "15.1", "--moe-cache-slots", "auto", "--moe-host-gb", "12", "--prefill-chunk", "1024",
+            "--vram-cap", "15.1", "--moe-cache-slots", "auto", "--moe-host-gb", "12", "--kv-quant", "bf16", "--prefill-chunk", "1024",
             "--max-seq", "65536", "--no-vision", "--no-mtp", "--reasoning-effort", "low",
             "--greedy", "--max-tokens", "96", "--print-tokens", "--chat", lv_prompt
         ], timeout=300)

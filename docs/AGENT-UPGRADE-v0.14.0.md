@@ -1,0 +1,246 @@
+# Agent & Operator Upgrade Guide — `xe-serve v0.14.0`
+
+> **Kernel Pack Upgrade (`v0.13.0` -> `v0.14.0`):** `v0.14.0` needs a new 0-spill Xe2 kernel pack (`KERNEL_PACK_VERSION="v0.14.0"`). The pack has 27 modules (`81` files across `bmg_g21`, `bmg_g31` and SPIR-V). It grows `qwen4_kv_manifold` to `26` kernels for asymmetric `k8v4` KV and native XMX prefill, `qwen4_dflash2` to `27` kernels for single-pass `M = 9..16` DSpine projections, `qwen4_ops` to `137` kernels, `qwen4_multislot` to `14` kernels, `xe2_ops` to `53` kernels, and adds the Inkling-2 `decode128` twin module. A `v0.13.0` pack fails closed with a rebuild message. `./install.sh --install-bin` fetches the pack and checks it against the SHA-256 pinned in `install.sh`.
+>
+> **Runtime spill gate:** required kernels now also fail closed at load time when `zeKernelGetProperties().spillMemSize` is nonzero. This catches a SPIR-V JIT spill on an unseen Xe2 SKU instead of silently running a slow kernel. `XE_ALLOW_KERNEL_SPILLS=1` is a diagnostic override only, not a supported serving mode.
+
+---
+
+## 1. Upgrade Commands
+
+### Native Linux (Recommended)
+```bash
+cd /path/to/xe-serve
+git pull --ff-only
+./install.sh --install-bin          # fetches the SHA-256-verified v0.14.0 kernel pack & installs the binary
+xe-serve --version                  # xe-serve 0.14.0
+```
+
+### Docker (Official GHCR Image)
+```bash
+docker pull ghcr.io/sergiiob/xe-serve:v0.14.0   # or :latest
+docker run --rm --device /dev/dri --group-add "$(stat -c %g /dev/dri/renderD128)" \
+  --ulimit memlock=-1:-1 -p 8000:8000 -v ~/models:/models:ro \
+  ghcr.io/sergiiob/xe-serve:v0.14.0 \
+  serve --model /models/Qwen4-35B-A3B-XeBit4.9 \
+  --dflash --dflash-k 7 --max-concurrent 2 --kv-quant int8 --max-seq 262144 \
+  --host 0.0.0.0 --port 8000
+```
+
+Release page: <https://github.com/SergiioB/xe-serve/releases/tag/v0.14.0>
+
+---
+
+## 2. Read This First: Behaviour Changes
+
+1. **XMX BF16 decode attention is now default ON.** Qwen4 full-attention decode uses `attn_gqa_xmx_d256` when the shape is eligible. Set `XE_ATTN_XMX=0` to roll back to the previous path. The measured integrated serial result is `124.21 -> 129.20 tok/s` (`+4.1%`, `ndiff = 0`); the standalone A/B measurement was `+8.9%`.
+2. **Gemma-4 Tier-2 COW host prefix cache is default ON when no drafter is active.** It applies to dense Gemma-4 serving without `--dflash` or `--mtp-k`. Set `XE_GEMMA4_PREFIX_CACHE=0` or pass `--no-prefix-cache` to disable it. Explicitly forcing `XE_GEMMA4_PREFIX_CACHE=1` with a drafter fails closed.
+3. **Single-pass `M = 9..16` DSpine projection kernels are default ON for supported drafters.** They remove the old two-pass 8-row weight read. Set `XE_DF_M16_PROJ=0` to use the previous sliced path; any value outside the strict boolean spellings fails closed.
+4. **`--kv-quant k8v4` is deliberately narrow.** It is Qwen4 MoE only, one unsharded engine only (`--tp 1`, `--pp 1`), `--max-concurrent 1` only, and text-only (`--no-vision`) because there is no mRoPE KV-store kernel for image prompts.
+5. **Tier-3 NVMe prefix spillover is opt-in.** Nothing writes to disk unless `--prefix-cache-nvme-dir` (or `XE_PREFIX_CACHE_NVME_DIR`) is set. The default remains zero disk I/O and zero writer threads.
+6. **The main performance opt-ins stay opt-in.** `XE_GDN_SSTATE=bf16`, `--tp-collective-dtype int8` and `XE_STRUCTURED_SPEC=1` are off unless requested.
+7. **The HTTP API surface is versioned.** `/v1/capabilities` now carries schema `v1`; responses carry exactness headers. The session-branch route exists as a reserved API and returns `501` until branching ships.
+
+---
+
+## 3. What Changed in `v0.14.0`
+
+### A. One-card 1M context: `--kv-quant k8v4` with native XMX prefill
+
+Qwen4 MoE gains an asymmetric KV layout: INT8 keys plus ManifoldKV 4-bit values. It is integrated with the unified paged KV pool and v2 rank snapshots. On one 32 GB Arc Pro B70, the measured fit is the full `1,048,576` token context in `30.30 GiB` of allocated VRAM.
+
+The initial `k8v4` capability had capacity but slow fallback prefill. `v0.14.0` adds the native `qwen4_qsa_xmx_prefill_v2_ki8_vmf4` XMX kernel. Measured on one Arc Pro B70, `Qwen4-35B-A3B-XeBit4.9`, `--kv-quant k8v4 --no-vision --max-seq 1048576`:
+
+| Prompt | Fallback prefill | Native XMX prefill | Speedup |
+|---|---:|---:|---:|
+| `8K` measured shape | `2,523.1 tok/s` | `10,260.7 tok/s` | `4.07x` |
+| `32K` | `2,410.3 tok/s` | `9,916.7 tok/s` | `4.11x` |
+| `64K` | `2,371.5 tok/s` | `9,365.7 tok/s` | `3.95x` |
+
+The XMX path is exact against the fallback at all three measured depths, serial greedy matches MTP-K2 (`165.58-165.97 tok/s` in the 8K receipt), and the quality gates pass: `P-dec kl_p99 = 0.2066` versus `0.2198` for symmetric INT8 KV, with the NC2 known-bad control rejected. Set `XE_K8V4_XMX_PREFILL=0` only for A/B diagnosis.
+
+Ready-to-run shape:
+
+```bash
+xe-serve serve --model /models/Qwen4-35B-A3B-XeBit4.9 \
+  --kv-quant k8v4 --max-seq 1048576 --no-vision --max-concurrent 1 \
+  --host 0.0.0.0 --port 8000
+```
+
+### B. Tier-3 NVMe prefix cache spillover
+
+`--prefix-cache-nvme-dir <dir>` adds an opt-in Qwen4 MoE Tier-3 prefix-cache tier. Cold snapshots evicted from Tier-2 RAM spill to bounded-quota NVMe files instead of disappearing. The on-disk format is 4096-aligned `XEP3 v1` with atomic temporary-file-plus-rename writes, dual CRC32C checksums, and fail-closed validation of the KV layout, GDN state dtype and model identity. `--prefix-cache-nvme-gb N` sets the disk quota (`1..4096 GiB`, default `32`). O_DIRECT is used where the filesystem supports it; unsupported filesystems fall back to buffered I/O with `POSIX_FADV_DONTNEED`.
+
+Measured on one Arc Pro B70 with a tight host prefix budget and two alternating `61K` chats:
+
+| Shape | Tier-3 off | Tier-3 NVMe on | Result |
+|---|---:|---:|---:|
+| `61K` alternating sessions | `7,848.9 ms`, `0/61,236` cached | `2,521.1 ms`, `61,184/61,236` cached | `3.11x` return E2E, `exact = True` |
+| `9.6K` tight-RAM sessions | `1,430.6 ms`, `0/9,580` cached | `842.5 ms`, `9,536/9,580` cached | `1.70x` return E2E, `exact = True` |
+
+Example:
+
+```bash
+xe-serve serve --model /models/Qwen4-35B-A3B-XeBit4.9 \
+  --prefix-cache-mb 1024 \
+  --prefix-cache-nvme-dir /path/to/nvme/prefix-cache --prefix-cache-nvme-gb 64
+```
+
+Tier-3 files are cache artifacts, not a portable checkpoint format. A model, layout or state-dtype mismatch is rejected instead of being silently reused.
+
+### C. Zero-stall layer-sliced prefill
+
+`--prefill-layer-slice N` (`1..40`, or `XE_PREFILL_LAYER_SLICE=N`) lets a single-GPU Qwen4 prefill chunk yield at layer boundaries so active decode slots can interleave between slices. It is Qwen4-only, single-GPU only, and incompatible with `--pp` and `--loop`.
+
+Measured with a 10K prefill running concurrently with decode, `--prefill-chunk 4096`:
+
+| Slice | p95 TBT | p99 TBT | Worst TBT | Output |
+|---|---:|---:|---:|---|
+| off | `89.5 ms` | `136.2 ms` | `253.7 ms` | reference |
+| `--prefill-layer-slice 4` | `16.4 ms` | `20.6 ms` | `76.1 ms` | `exact = True` |
+| `--prefill-layer-slice 2` | `12.1 ms` | `15.2 ms` | `71.7 ms` | `exact = True` |
+
+The best measured p99 inter-token latency reduction is `9.0x` at slice `2`. `v0.14.0` also carries the `P4DX v1` wire-framing contract for future disaggregated prefill/decode operation; the contract is present, but a production disaggregated serving deployment is not claimed in this release.
+
+### D. `C=16` DFlash-2 swarm and the fast MoE decode/verify fix
+
+Qwen4 DFlash-2 gains a row-budgeted multi-slot swarm scheduler: up to 16 concurrent slots and 32 verify rows per round, while each slot's causal span remains within the exact `<= 16`-row verify path. In the original swarm receipt, aggregate throughput rose from `289.96 tok/s` at `C=4` to `386.94 tok/s` at `C=16` (`+33.4%`, 192 generated tokens per slot), with `C=4 == C=16` exact output.
+
+A separate kernel lookup typo had silently disabled the fast grouped XMX MoE decode/verify path. Restoring it improves the shipping path in a same-binary A/B measurement on one Arc Pro B70:
+
+| Shape | Before | After | Change | Parity |
+|---|---:|---:|---:|---|
+| `C=16` DFlash-2 swarm | `314.55 tok/s` | `353.18 tok/s` | `+12.28%` | cross-mode greedy `ndiff = 0` |
+| `C=2` DFlash-2 `K=7` (`M=16`) | `226.93 tok/s` | `246.37 tok/s` | `+8.57%` | `ndiff = 0` |
+| single-request DFlash-2 `K=7` (`M=8`) | `355.29 tok/s` | `365.64 tok/s` | `+2.91%` | `ndiff = 0` |
+| serial `M=1` | `124.74 tok/s` | `126.99 tok/s` | `+1.80%` | reference path |
+
+These A/B numbers use a different measurement shape from the 192-token swarm receipt above; do not compare the absolute values across tables. The release also adds a static gate that rejects literal kernel lookup names not defined in the OpenCL sources, so this class of typo cannot silently disable a fast path again.
+
+For plain batched multi-slot decode (`C = 2..32`), the release adds the pointer-table XMX attention kernel `qwen4_ms_attn_gqa_xmx_d256_s1` and exact dispatch coverage across attention buckets, with a fail-safe per-span fallback when an older kernel pack lacks it. Measured on one Arc Pro B70 (`Qwen4-35B-A3B-XeBit4.9`, 160 generated tokens/request crossing `pos = 128`), every tested batch matches `C=1` serial greedy bit-for-bit: `C=8` `461.01 tok/s` (`8/8` exact, `+0.28%` vs XMX off), `C=16` `577.38 tok/s` (`16/16` exact, `+0.41%`), and `C=32` `593.37 tok/s` (`32/32` exact, `+0.44%`).
+
+### E. DSpine `B=16` and single-pass `M = 9..16` projections
+
+DSpine block-size-16 support is standardized across all three DFlash families: Qwen4 DFlash-2, Qwen3.5/3.8 hybrid DFlash-2 and dense Gemma-4 DFlash. Default `block_size <= 8` drafters issue the same launches as before; `B=16` is opt-in or checkpoint-declared. INT8 drafter KV is available through `XE_DF_KV_INT8=1` where supported.
+
+The new `q4df_i8_dpas_m16_{nosplit,ks8,ks16}` kernels read each projection weight tile once for rows `0..15` instead of running two 8-row slices. Measured on dense Gemma-4 12B with a `block_size = 16` DFlash drafter, `K=4`:
+
+| Drafter KV | Draft latency before | Draft latency after | Change | End-to-end |
+|---|---:|---:|---:|---:|
+| BF16 | `6.73 ms` | `5.91 ms` | `-12.2%` | `45.48 -> 46.47 tok/s` (`+2.18%`) |
+| INT8 | `6.49 ms` | `5.68 ms` | `-12.5%` | `46.58 -> 47.64 tok/s` (`+2.28%`) |
+
+Both arms match serial greedy and match the A/B control exactly. The INT8-KV `B=16` draft step is now faster than the old default `B=5` draft step (`5.68 ms` versus `5.85 ms`).
+
+### F. Opt-in BF16 GDN `S_state`
+
+`XE_GDN_SSTATE=bf16` halves the storage and bandwidth of the Qwen4 GDN recurrent state while retaining FP32 recurrence accumulators. Prefix snapshots, live slot state and recorded graph keys are tagged by dtype, so BF16 and FP32 state cannot be mixed accidentally.
+
+The long-context canary measured FP32 versus BF16 state at 4K, 16K, 32K and 65K tokens. BF16 state matched FP32 greedily at every depth, also matched BF16 plus MTP-K2, and passed the full-vocabulary KL gates (`P-dec KL = 0.0154`, `p99 = 0.0950`, top-5 hit `99.0%`). It uses `30 MiB` rather than `60 MiB` per slot and improved 65K decode from `115.16` to `120.98 tok/s` (`+5.1%`). It remains opt-in in `v0.14.0`.
+
+### G. Opt-in INT8 TP=2 prefill collectives
+
+`--tp-collective-dtype int8` (or `XE_TP_PREFILL_INT8=1`) uses per-128-block INT8 plus FP32 scales for tensor-parallel prefill collectives, reducing collective wire bytes by about `1.94x`. It applies only to prefill rows `M > 32`; decode and speculative verify rows `M <= 32` remain exact BF16.
+
+Measured on two Arc Pro B70 cards with `Qwen4-35B-A3B-XeBit4.9`:
+
+| Transport / prompt | BF16 collectives | INT8 collectives | Change |
+|---|---:|---:|---:|
+| P2P, 11.1K | `12,020.7 tok/s` | `13,145.3 tok/s` | `+9.36%` |
+| P2P, 16.7K | `13,044.6 tok/s` | `13,898.5 tok/s` | `+6.55%` |
+| Host-USM, 11.1K | `11,433.0 tok/s` | `13,065.5 tok/s` | `+14.28%` |
+
+BF16 and INT8 collective outputs were cross-exact in the measured runs. The `--tp-ratio` planner is included for heterogeneous card splits; it does not change the default homogeneous planner.
+
+### H. Opt-in Agentic Turbo for structured output
+
+`XE_STRUCTURED_SPEC=1` enables exact jump-forward over grammar-forced token runs in structured output when the run is unambiguous, non-EOS, outside reasoning and does not request logprobs. RNG state advances exactly, so output parity is preserved.
+
+The release measurement is deliberately modest: a 320-token JSON-schema generation went from `124.58` to `126.14 tok/s` (`1.013x`, `exact = True`). Treat this as a correctness-preserving structured-output acceleration path, not a universal chat speedup.
+
+### I. Gemma-4, Inkling-2 and Llama/Qwen dense updates
+
+- **Gemma-4 Tier-2 COW host prefix cache (`gemma4_t2_v1`, default ON without a drafter):** copy-on-write 1024-position blocks cover sliding-window rings, shared-KV owners and `BF16` / `BF16_SHARED` / `INT8_SHARED` layouts. In the post-Tier-1-eviction 4,774-token serve receipt, restore time improved `3,542.1 -> 714.3 ms` (`4.96x`) with `4,773/4,774` tokens cached and exact output.
+- **Gemma-4 Full-H GPTQ quantizer and manifest v2:** `tools/quantize_gemma4_12b_xebit4.py --gptq --calib-dir` now has a Cholesky damping ladder, masked Hessian calibration over post-template tokens, per-module RTN fallback and deterministic `recipe_id` / `manifest_schema: 2` validation. This is a quantization tool and contract improvement; the release does not make a new quality claim for a GPTQ checkpoint.
+- **Inkling-2 `decode128`:** a 128-GRF decode twin module is built beside the 256-GRF module. Measured decode improved `54.45 -> 56.97 tok/s` (`+5.1%`, `ndiff = 0`). `XE_INK2_DEC128=0` rolls back.
+- **Llama/Qwen dense INT8 KV (`d128`):** `--kv-quant int8` now has zero-spill INT8 store, decode and prefill attention kernels for dense Llama-family models. `XE_LLAMA_KV_INT8=0` forces BF16 KV.
+
+### J. Frozen HTTP API v1 surface
+
+`/v1/capabilities` is now schema versioned. The response includes additive fields for `schema_version`, `api_version`, `responses_stability`, `exact`, `sessions`, `kernel_pack` and `build`. Responses also carry:
+
+- `X-Xe-Exact`: whether the request was served on an exact greedy/speculative path.
+- `X-Xe-Exact-Reason`: the machine-readable reason when exactness does not apply.
+
+`POST /v1/sessions/{id}/branches` is reserved in the API and returns `501` until session branching is implemented. Existing additive clients can key off `schema_version: 1`; do not parse the exactness headers as proof for sampling modes outside the exact greedy contract.
+
+---
+
+## 4. Measured `v0.14.0` Highlights
+
+| Capability | Measured result | Exactness / quality |
+|---|---|---|
+| 1M one-card `k8v4` | `1,048,576` tokens on one 32 GB B70; `10,260.7 tok/s` 8K prefill, `9,365.7` at 64K | exact at measured depths; KL and NC2 gates pass |
+| Tier-3 NVMe prefix cache | `3.11x` faster 61K alternating-session return | `exact = True` |
+| Layer-sliced prefill | `9.0x` lower p99 TBT at slice `2` | `exact = True` |
+| `C=16` DFlash-2 swarm | `386.94` versus `289.96` aggregate tok/s in the 192-token/slot receipt | `C4 == C16` exact |
+| Fast MoE decode/verify fix | `+12.28%` `C=16`, `+8.57%` `C=2 M=16` in the A/B receipt | cross-mode `ndiff = 0` |
+| Multi-slot XMX decode (`C=8/16/32`) | `461.01` (`C=8`), `577.38` (`C=16`), `593.37` (`C=32`) agg tok/s | `8/8`, `16/16`, `32/32` exact vs `C=1` |
+| DSpine-M16 projections | `-12.5%` INT8-KV draft latency on Gemma-4 12B | exact versus serial and A/B control |
+| M3 XMX decode attention | `+4.1%` integrated serial decode | `ndiff = 0` |
+| BF16 GDN `S_state` | `2x` less state VRAM; `+5.1%` at 65K | 4/4 depths exact, KL pass |
+| INT8 TP prefill collectives | `+9.36%` P2P, `+14.28%` Host-USM | BF16/INT8 cross-exact |
+| Gemma-4 Tier-2 COW cache | `4.96x` end-to-end restore after Tier-1 eviction | `exact = True` |
+| Inkling-2 `decode128` | `+5.1%` decode | `ndiff = 0` |
+
+---
+
+## 5. Quick Recipe Picker for `v0.14.0`
+
+| Goal | Recommended additions |
+|---|---|
+| Maximum one-card Qwen4 context on a 32 GB B70/B65 | `--kv-quant k8v4 --max-seq 1048576 --no-vision --max-concurrent 1` |
+| Multi-session long-context serving on limited host RAM | `--prefix-cache-mb 1024 --prefix-cache-nvme-dir /path/to/nvme/prefix-cache --prefix-cache-nvme-gb 64` |
+| Lower decode stalls while long prompts prefill | `--prefill-layer-slice 2` (or `4` on very large batches) |
+| High-concurrency DFlash-2 serving | `--dflash <drafter> --max-concurrent 16` within your VRAM budget |
+| Lower GDN state VRAM, opt-in | `XE_GDN_SSTATE=bf16` |
+| Faster 2-card prefill, opt-in | `--tp 2 --tp-collective-dtype int8` |
+| Structured-output acceleration, opt-in | `XE_STRUCTURED_SPEC=1` |
+
+The rest of the Quick Card Picker recommendations from `v0.13.0` still apply. Figures measured on capped VRAM shapes remain simulations of smaller cards, not native-card receipts.
+
+---
+
+## 6. Compatibility Notes
+
+- Rebuild or re-fetch the kernel pack. A `v0.13.0` pack is refused.
+- `k8v4` is not a drop-in replacement for every workload: it currently excludes vision, tensor parallelism, pipeline parallelism and multi-slot serving.
+- Tier-3 NVMe prefix files are cache artifacts. They are validated against model identity, KV layout and GDN state dtype; do not copy them between incompatible builds or models and expect reuse.
+- `--prefill-layer-slice` is single-GPU Qwen4-only and cannot combine with `--pp` or `--loop`.
+- `XE_GDN_SSTATE=bf16`, `--tp-collective-dtype int8` and `XE_STRUCTURED_SPEC=1` are opt-in. Unset them to return to the default behavior.
+- `XE_DF_M16_PROJ=0`, `XE_ATTN_XMX=0`, `XE_INK2_DEC128=0` and `XE_LLAMA_KV_INT8=0` are rollback or A/B switches, not recommended defaults.
+- `/v1/capabilities` schema `v1` is additive. Clients should tolerate future additive fields.
+
+## 7. Not Shipped or Not Claimed in This Release
+
+- **L1 CPU+GPU hybrid cold-expert MoE is not shipped.** It remains a post-release research arm; no CPU cold-expert serving speed or quality claim is made here.
+- **XeDraft is not a shipping end-to-end drafter in this guide.** Host-only contracts, training tooling or experimental scaffolding do not imply an integrated verified serving path.
+- **P4DX v1 is a wire-framing contract.** This release does not claim a production disaggregated prefill/decode deployment.
+- **Gemma-4 Full-H GPTQ** is a quantizer and manifest contract improvement, not a new measured quality tier.
+- No new native B570, B580, B50, B60 or B65 speed claim is made unless explicitly labeled as measured on that card. Capped-B70 results are simulations, not native receipts.
+
+---
+
+## 8. Verification Checklist
+
+```bash
+./tools/sync_xpu_skill.sh --check
+python3 tests/audit_static.py
+python3 tests/cpu_suites.py --group cpp,py
+python3 tests/test_kernel_manifest.py
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+xe-serve --version   # xe-serve 0.14.0
+```
+
+Older upgrade hops remain available in [`docs/AGENT-UPGRADE-v0.13.0.md`](AGENT-UPGRADE-v0.13.0.md), [`docs/AGENT-UPGRADE-v0.12.0.md`](AGENT-UPGRADE-v0.12.0.md) and [`docs/AGENT-UPGRADE-v0.11.1.md`](AGENT-UPGRADE-v0.11.1.md). Operators moving from `v0.12.x` should read `v0.13.0` first, then this guide.
