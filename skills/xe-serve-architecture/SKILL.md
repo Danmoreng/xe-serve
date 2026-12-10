@@ -60,7 +60,7 @@ The families are separate because their persistent state, attention cadence, qua
 
 Two cold-expert hardware arms were evaluated for tight `10–12 GB` cards:
 - **`L2 Design F` (Direct Host-USM GPU reads — CLOSED dead end):** letting Xe2 warps read cold experts directly over PCIe Host-USM regressed `-31%` vs BCS copy + VRAM because PCIe round-trip latency stalls Xe2 warps.
-- **`L1` Hybrid CPU-GPU cold MoE (`XE_MOE_CPU_COLD`, opt-in approximate research arm, not shipped in `v0.14.0` serving):** evaluates uncached cold experts on write-back pinned host RAM via AVX2/VNNI K-split instead of evicting warm VRAM experts, cutting PCIe H2D `46–57%` and winning `-4%` to `-10%` `ms/step` under tight VRAM + MTP (`>= 15–20` misses/step).
+- **`L1` Hybrid CPU-GPU cold MoE (`XE_MOE_CPU_COLD=1|fast`, opt-in approximate path, default OFF, outside strict `ndiff = 0`):** evaluates uncached cold experts (`XeBit4` and `XeBit3`, up to `top_k <= 16`) on write-back pinned host RAM via AVX2/VNNI K-split instead of evicting warm VRAM experts, cutting PCIe H2D `46–57%` on tight-VRAM rigs and lifting `Qwen3.8-Flash-Next 180B` (`XeBit3`, `1× B70`) decode to `77.50 tok/s` (`4.54×` over cold baseline).
 
 ## Speculative decoding
 
@@ -105,6 +105,15 @@ These are documented in `docs/optimization_playbook.md` and source comments so c
 - `O_DIRECT` expert offload currently depends on aligned expert sizing; otherwise tier 3 falls back to buffered reads.
 - Direct Host-USM PCIe GPU reads for cold MoE experts (`L2 Design F`) regress `-31%` vs BCS copy + VRAM because PCIe read latency stalls Xe2 warps; do not revisit without a different interconnect.
 - Coupling drafter graph replay to target `use_graph_replay_` needlessly kills drafter replay on every MoE-cache card, `--pp`, and `XE_ADAPTIVE_K_U=1`; keep `Qwen4DFlash2::use_graph_` independent.
+- Layer-major prefill (`forward_prefill_layer_major`): (1) `kL0Margin` must take `std::max(..., vram_reserve_bytes())` so `TempDevs` never exceeds `check_vram_budget`; (2) synchronous `page_state` (`stage_in`/`stage_out` with `l0_.sync()`) must be gated on `2 * 4 * (sc_page - 1) * (hc+blk+inj) * L * n_groups < saved_passes * cold_pass_bytes` (unguarded paging collapsed `180B` `32K/64K` prefill from `3.5K` to `1.5K tok/s`); (3) unify `d_lm_xi8`/`d_lm_sx`/`d_lm_exp_out` into contiguous `[P_sc]` slabs with sub-wave partitioning (`<= chunk_size * top_k` rows), pinned `h_lm_topk`, and 2-ahead fence-free BCS `stage()` before `wave 0`.
+- Exact non-lossy prefill dead ends (proven by Xe2 roofline arithmetic):
+  - Faster 100% bit-exact speculative prefill (prefill is already compute/DRAM-saturated).
+  - Ozaki / digit-split INT8 DPAS emulation of BF16 GEMMs on Xe2 (requires 3–4 slices = `3–8×` slower than BF16 DPAS).
+  - Blelloch parallel prefix scan over GDN `S_state` (`3×` work, non-bit-exact, GPU already saturated at `M=4096`).
+  - Strassen/Winograd and single cross-layer mega-kernels.
+  - Trusting `XE_SERVE_PROFILE=1` per-step ms as unperturbed wall time (inserts `162` forced GPU `sync()` barriers; use Level Zero HW global timestamps `zeCommandListAppendWriteGlobalTimestamp` for production profiling).
+- Exact `1× B70` vs `2× B70` prefill rooflines: `Qwen4-35B-A3B` (`4K`) hits a current-kernel DRAM traffic floor near `191.6 ms` (`14.1–15.9K tok/s` exact on `1× B70`), while `20.0–23.4K tok/s` exact requires `2× B70` (`--tp 2`) with compute-overlapped INT8 SP collectives.
+- SLM LUT ultra-low-bit formats (`QuIP# E8P`, `HYB-256`) choke on Xe2 LSC SLM ports and bank conflicts (`~6.5` eff. cycles/wt, capping B60/B70 at `236–441 GB/s`); lookup-free shift-register trellis (`EXL3 MUL1` with 1-cycle `dp4a`, zero SLM LUTs) is the Xe2-native path.
 - See `docs/DRAFTING-ARCHITECTURE.md` for the full `v0.14.0` Xe2 drafting playbook and Day-0 model bring-up checklist.
 
 ## Focused deep dives

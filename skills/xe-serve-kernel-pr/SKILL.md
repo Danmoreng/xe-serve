@@ -135,6 +135,14 @@ Required evidence depends on blast radius:
 - kernel/command-list/collective changes: one GPU, TP direct-P2P, and TP host relay (`XE_TP_NO_P2P=1`) when the path can run under TP;
 - real decode/prefill tok/s delta under the claimed operating point.
 
+## 7b. Battlemage Xe2 Microarchitecture & Profiling Laws (Verified)
+
+- **Decode `ALU1`-vs-GDDR6 budget (`M = 1..16`):** **Arc Pro B60** (`bmg_g21`, `20 Xe @ 2.40 GHz`, `456 GB/s`) is the tightest SKU on dequant ALU — only `3.37` pin / `3.92` sustained `ALU1` ops/wt at `2.0 bpw` (`4.21`/`4.90` at `2.5 bpw`), tighter than B70 (`4.72`/`5.46`), B580 (`4.00`/`4.65`), and Pro B50 (`5.94`/`6.90`). Always use explicit `ushort` (`16×32`) `mul` (never 3-cycle `u32×u32`), 1-cycle `dp4a` (`dot_acc_sat`) for sub-byte bit sums, and zero SLM LUTs.
+- **Prefill INT8 XMX (`367 TOPS`) vs BF16 XMX (`183.5 TFLOPS`):** on `256-GRF`, `128M × 16N/SG` unpacks half as many weights/lane per 256-clock INT8 DPAS step as `64M × 32N/SG`, doubling the `ALU1` hide budget from `2.00` to `4.00 ops/wt` with `0 B` spills.
+- **Unpack & prefetch hygiene:** never unpack the same weight block twice across `x0`/`x1` row halves inside a `K`-step, and never restrict 2D block prefetches to `sg == 0` when subgroups cover disjoint `n0`/`row0` tiles.
+- **L2 tile sizing on wide models (`H > 2048` / `Hv > 32`):** keep working sets inside B70's `24 MiB` L2 (`hc_m_sub = 512` for `H > 2048`; GDN WY `sub = 256` for `Hv > 32`).
+- **Profiling hygiene:** `XE_SERVE_PROFILE=1` inserts `162` forced GPU `sync()` barriers per prefill; prefer Level Zero global hardware timestamps (`zeCommandListAppendWriteGlobalTimestamp` on CCS + BCS) for true overlapped kernel attribution.
+
 ## 8. Final patch gate
 
 Before committing:
