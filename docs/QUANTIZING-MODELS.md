@@ -16,6 +16,21 @@ All conversion scripts live in [`tools/`](../tools/) and are standalone Python C
 
 ---
 
+## Qwen3.5-4B Dense text checkpoint
+
+`tools/quantize_qwen35_dense_xebit.py` accepts the unquantized tied-head [Qwen3.5-4B](https://huggingface.co/Qwen/Qwen3.5-4B) checkpoint. The default exports the existing XeBit4-G16 format with BF16 embeddings. `--mixed-w4-w8` selects the local 4.905 bpw Qwen3.5-4B recipe (`q3_xebit4_w8_had128/1`). It uses XeBit4-G16 for most projections, per-row Hadamard-128 INT8 for the eight attention output projections, and a single row-scaled INT8 tensor for the tied embeddings and LM head. The format is supported on one GPU. The export contains the text model and tokenizer.
+
+```bash
+hf download Qwen/Qwen3.5-4B --revision 851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a --local-dir ./qwen35-bf16
+python3 tools/quantize_qwen35_dense_xebit.py ./qwen35-bf16 ./qwen35-w4w8 \
+    --mixed-w4-w8 --mtp-output ./qwen35-mtp.safetensors
+./build/xe-serve inspect ./qwen35-w4w8 --json
+./build/xe-serve --model ./qwen35-w4w8 --mtp-weights ./qwen35-mtp.safetensors \
+    --mtp-k 2 --kv-quant bf16 --temp 0 --max-tokens 64 --prompt "Explain binary search."
+```
+
+The exporter requires PyTorch and safetensors. `--mtp-output` extracts the original one-layer BF16 drafter and verifies that the saved tensors match the source. It can be used with either target format. The default target head uses the expanded BF16 tied table. `XE_Q3_INT8_HEAD=1` enables the resident W8A16 target head. Keep the same head selection when comparing serial and MTP greedy output.
+
 ## 1. Architecture & Format Overview
 
 `xe-serve` combines three native Intel Xe2 (Battlemage) weight formats with fail-closed metadata declarations in `config.json` (`quantization_config`). Every module format is declared explicitly and verified at load time — the engine never infers storage formats from filenames or tensor shapes.
