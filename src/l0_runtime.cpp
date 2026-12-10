@@ -327,6 +327,7 @@ L0Runtime::~L0Runtime() {
                 }
                 zeVirtualMemFree(context_, r.va_base, r.reserved_bytes);
             }
+            for (auto pm : r.fixed_phys) if (pm) zePhysicalMemDestroy(context_, pm);
         }
         vmem_ranges_.clear();
         for (auto pm : vmem_phys_) {
@@ -1023,6 +1024,7 @@ int L0Runtime::vmem_reserve(size_t bytes, void** out_va) {
 }
 
 ze_result_t L0Runtime::vmem_trim_unlocked(VmemRange& r, size_t keep_chunks) {
+    keep_chunks = std::max(keep_chunks, r.fixed_chunks);
     while (r.mapped_chunks > keep_chunks) {
         const size_t c = r.mapped_chunks - 1;
         const ze_result_t res =
@@ -1101,12 +1103,66 @@ bool L0Runtime::vmem_ensure_mapped_all(std::span<const VmemGrow> grows) {
 }
 
 size_t L0Runtime::vmem_unmap_all(int range_id) {
+    return vmem_trim(range_id, 0);
+}
+
+size_t L0Runtime::vmem_trim(int range_id, size_t keep_chunks) {
     std::lock_guard<std::mutex> lk(vmem_mu_);
     if (!vmem_ready_ || range_id < 0 || static_cast<size_t>(range_id) >= vmem_ranges_.size()) return 0;
     auto& r = vmem_ranges_[static_cast<size_t>(range_id)];
     const size_t before = r.mapped_chunks;
-    ze_check(vmem_trim_unlocked(r, 0), "zeVirtualMemUnmap");
-    return before;
+    ze_check(vmem_trim_unlocked(r, keep_chunks), "zeVirtualMemUnmap");
+    return before - r.mapped_chunks;
+}
+
+int L0Runtime::vmem_reserve_elastic(size_t reserved_bytes, size_t fixed_bytes, void** out_va) {
+    std::lock_guard<std::mutex> lk(vmem_mu_);
+    if (!vmem_ready_ || vmem_chunk_bytes_ == 0) throw std::runtime_error("vmem_reserve_elastic called before vmem_init");
+    const size_t chunk = vmem_chunk_bytes_;
+    const size_t aligned = ((std::max<size_t>(reserved_bytes, 1) + chunk - 1) / chunk) * chunk;
+    const size_t fixed = (fixed_bytes + chunk - 1) / chunk;
+    if (fixed * chunk > aligned) throw std::invalid_argument("vmem_reserve_elastic: fixed part exceeds the reservation");
+    check_vram_budget(fixed * chunk, vram_capped_ ? "simulated --vram-cap" : "device allocation");
+    void* va = nullptr;
+    ze_check(zeVirtualMemReserve(context_, nullptr, aligned, &va), "zeVirtualMemReserve");
+    VmemRange r;
+    r.va_base = va;
+    r.reserved_bytes = aligned;
+    r.chunk_ids.assign(aligned / chunk, -1);
+    auto undo = [&]() {
+        for (size_t c = 0; c < r.mapped_chunks; ++c) zeVirtualMemUnmap(context_, static_cast<uint8_t*>(va) + c * chunk, chunk);
+        for (auto pm : r.fixed_phys) zePhysicalMemDestroy(context_, pm);
+        zeVirtualMemFree(context_, va, aligned);
+    };
+    for (size_t c = 0; c < fixed; ++c) {
+        ze_physical_mem_desc_t pd{};
+        pd.stype = ZE_STRUCTURE_TYPE_PHYSICAL_MEM_DESC;
+        pd.size = chunk;
+        ze_physical_mem_handle_t pm = nullptr;
+        ze_result_t res = zePhysicalMemCreate(context_, device_, &pd, &pm);
+        if (res == ZE_RESULT_SUCCESS && pm == nullptr) res = ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY;
+        if (res == ZE_RESULT_SUCCESS) {
+            r.fixed_phys.push_back(pm);
+            res = zeVirtualMemMap(context_, static_cast<uint8_t*>(va) + c * chunk, chunk, pm, 0, ZE_MEMORY_ACCESS_ATTRIBUTE_READWRITE);
+        }
+        if (res != ZE_RESULT_SUCCESS) {
+            undo();
+            ze_check(res, "vmem_reserve_elastic: fixed page");
+        }
+        r.mapped_chunks = c + 1;
+    }
+    r.fixed_chunks = fixed;
+    alloc_device_bytes_ += fixed * chunk;
+    const int id = static_cast<int>(vmem_ranges_.size());
+    try {
+        vmem_ranges_.push_back(std::move(r));
+    } catch (...) {
+        undo();
+        alloc_device_bytes_ -= fixed * chunk;
+        throw;
+    }
+    if (out_va) *out_va = va;
+    return id;
 }
 
 } // namespace xe2

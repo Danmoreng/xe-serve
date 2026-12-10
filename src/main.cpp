@@ -33,6 +33,7 @@
 #include "cli_config.hpp"
 #include "env_num.hpp"
 #include "cli_repl.hpp"
+#include "qwen4_moe_kv_lend.hpp"
 #include "qwen4_nvme_prefix_cache.hpp"
 #include "qwen4_prefill_checkpoint.hpp"
 #include "qwen4_interleave_policy.hpp"
@@ -5728,7 +5729,7 @@ static void print_usage() {
         "                                       Qwen3.5/3.8 hybrid: bf16|int8; Llama/Qwen dense: bf16|int8)\n"
         "           [--dflash2 <drafter_dir> [--dflash2-lmhead <c_int4.safetensors>] [--draft-k 1..15]] (also capped by the drafter's block_size - 1)\n"
         "           [--dflash [drafter_dir] [--dflash-k 1..15] [--dflash-vocab-map <ids.i32|auto>]] (alias --dflash-model; Qwen4 MoE and Qwen3.5/3.8 hybrid up to block_size - 1 <= 15, dense Gemma-4 1..7)\n"
-        "           [--dspark 1..7] [--suffix-draft 1..15] [--prefill-chunk N (Qwen4 MoE up to 8192; Qwen3.5 hybrid and Gemma-4 E4B up to 4096, default auto)] [--int8-lm-head] [--bf16-hc] [--bf16-head] [--mtp-k 0..7] [--mtp-model <dir>] [--mtp-weights <file_or_dir>] [--lora <adapter_dir>] [--lora-scale <float>] [--no-mtp] [--vram-cap <GiB>] [--vram-reserve-mb N] [--moe-cache-slots <N|auto|off>] [--moe-cache-policy global|per-layer|rrip] [--moe-host-gb <GiB|auto>] [--prefix-cache-mb N] [--prefix-cache-nvme-dir <dir>] [--prefix-cache-nvme-gb N] [--no-prefix-cache] [--no-update-check]\n           [--reasoning-effort off|low|high|xhigh] [--thinking-token-budget <N>] [--no-think]\n"
+        "           [--dspark 1..7] [--suffix-draft 1..15] [--prefill-chunk N (Qwen4 MoE up to 8192; Qwen3.5 hybrid and Gemma-4 E4B up to 4096, default auto)] [--int8-lm-head] [--bf16-hc] [--bf16-head] [--mtp-k 0..7] [--mtp-model <dir>] [--mtp-weights <file_or_dir>] [--lora <adapter_dir>] [--lora-scale <float>] [--no-mtp] [--vram-cap <GiB>] [--vram-reserve-mb N] [--moe-cache-slots <N|auto|off>] [--moe-cache-policy global|per-layer|rrip] [--moe-host-gb <GiB|auto>] [--moe-kv-lend 0|1] [--moe-hot-profile <path>] [--prefix-cache-mb N] [--prefix-cache-nvme-dir <dir>] [--prefix-cache-nvme-gb N] [--no-prefix-cache] [--no-update-check]\n           [--reasoning-effort off|low|high|xhigh] [--thinking-token-budget <N>] [--no-think]\n"
         "           [--chat <text> [--system <text>] | --prompt <text> | --prompt-ids <csv> | --prompt-file <path>]\n"
         "           [--max-tokens 128] [--greedy | --temp T --top-p P --top-k K --seed S]\n"
         "           [--min-p P] [--presence-penalty P] [--frequency-penalty P] [--repetition-penalty P]\n"
@@ -5776,6 +5777,12 @@ static void print_usage() {
         "                                the full set when MemAvailable covers it plus 4 GiB, else all the RAM that is free. A value below the\n"
         "                                routed size caps tier 2; the rest is read from the checkpoint on a miss (O_DIRECT where the disk allows it;\n"
         "                                bit-exact). Needs room for 320 experts. Env: XE_MOE_HOST_GB.\n"
+        "  --moe-kv-lend 0|1             Qwen4 MoE only, with --moe-cache-slots and --kv-unified: lend unmapped unified-KV pages to extra\n"
+        "                                expert slots while contexts are short, and take them back (drain, evict, unmap) before KV needs them.\n"
+        "                                A reserve of 1/16 of the pool is never lent. One residency class only. Bit-exact. Env: XE_MOE_KV_LEND.\n"
+        "  --moe-hot-profile PATH        Qwen4 MoE only, with --moe-cache-slots: persistent hot-expert ranking (XEH1, CRC32C, bound to the model\n"
+        "                                and layer range; a mismatch fails closed). Fills VRAM slots hottest-first at start, pre-stages the next\n"
+        "                                ranks into tier-2 host RAM, saves atomically on shutdown and every 300 s. Env: XE_MOE_HOT_PROFILE.\n"
         "  --prefix-cache-nvme-dir DIR   Qwen4 MoE only: opt-in Tier-3 NVMe prefix-cache spillover directory (XEP3 v1, O_DIRECT with buffered\n"
         "                                fallback, CRC32C fail-closed reload). Cold snapshots evicted from Tier-2 RAM spill here at zero RAM\n"
         "                                cost. Default OFF (zero disk I/O, zero threads). Env: XE_PREFIX_CACHE_NVME_DIR.\n"
@@ -5932,6 +5939,8 @@ static int run_main(int argc, char** original_argv) {
     std::string moe_cache_arg; // --moe-cache-slots <N|auto|off>; XE_MOE_CACHE_SLOTS when the flag is absent
     std::string moe_policy_arg; // --moe-cache-policy <global|per-layer|rrip>; XE_MOE_CACHE_POLICY when the flag is absent
     std::string moe_host_arg;   // --moe-host-gb <GiB|auto>; XE_MOE_HOST_GB when the flag is absent
+    std::optional<std::string> moe_kv_lend_arg;     // --moe-kv-lend <0|1>; XE_MOE_KV_LEND when the flag is absent
+    std::optional<std::string> moe_hot_profile_arg; // --moe-hot-profile <path>; XE_MOE_HOT_PROFILE when the flag is absent
     bool serve_mode = false;
     bool repl_mode = false;
     bool no_graph = false;
@@ -6127,6 +6136,8 @@ static int run_main(int argc, char** original_argv) {
         else if (a == "--moe-cache-slots") moe_cache_arg = next_val(a, i);
         else if (a == "--moe-cache-policy") moe_policy_arg = next_val(a, i);
         else if (a == "--moe-host-gb") moe_host_arg = next_val(a, i);
+        else if (a == "--moe-kv-lend") moe_kv_lend_arg = next_val(a, i);
+        else if (a == "--moe-hot-profile") moe_hot_profile_arg = next_val(a, i);
         else if (a == "--kv-dtype") kv_dtype_str = next_val(a, i);
         else if (a == "--kv-quant") { kv_quant_str = next_val(a, i); kv_quant_explicit = true; }
         else if (a == "--prompt-ids") prompt_csv = next_val(a, i);
@@ -6335,6 +6346,18 @@ static int run_main(int argc, char** original_argv) {
         if (moe_host_arg.empty()) {
             if (const char* env = std::getenv("XE_MOE_HOST_GB")) moe_host_arg = env;
         }
+        {
+            const bool from_cli = moe_kv_lend_arg.has_value();
+            const char* env = from_cli ? nullptr : std::getenv("XE_MOE_KV_LEND");
+            moe_cache.kv_lend = xe2::parse_moe_kv_lend(from_cli ? moe_kv_lend_arg->c_str() : env, from_cli ? "--moe-kv-lend" : "XE_MOE_KV_LEND");
+        }
+        if (!moe_hot_profile_arg) {
+            if (const char* env = std::getenv("XE_MOE_HOT_PROFILE")) moe_hot_profile_arg = env;
+        }
+        if (moe_hot_profile_arg) {
+            if (moe_hot_profile_arg->empty()) throw std::runtime_error("--moe-hot-profile (XE_MOE_HOT_PROFILE) needs a file path");
+            moe_cache.hot_profile = *moe_hot_profile_arg;
+        }
         if (!moe_host_arg.empty() && moe_host_arg != "auto") {
             size_t idx = 0;
             double gb = 0.0;
@@ -6431,6 +6454,10 @@ static int run_main(int argc, char** original_argv) {
     }
     if (qwen4_moe_type && moe_cache.host_gb >= 0.0 && !moe_cache.enabled) {
         throw std::runtime_error("--moe-host-gb needs --moe-cache-slots <N|auto>: it sizes the host side of the expert cache");
+    }
+    if (moe_cache.kv_lend || !moe_cache.hot_profile.empty()) {
+        if (!qwen4_moe_type) throw std::runtime_error("--moe-kv-lend and --moe-hot-profile are Qwen4 MoE only (got model_type=" + model_type + ")");
+        if (!moe_cache.enabled) throw std::runtime_error("--moe-kv-lend and --moe-hot-profile need --moe-cache-slots <N|auto>: they size and fill the expert cache");
     }
     if (model_type == "gemma4") {
         if (!moe_policy_arg.empty() && (moe_policy_arg == "global" || moe_policy_arg == "rrip")) {

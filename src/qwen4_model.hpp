@@ -16,6 +16,8 @@
 #include "qwen4_kv_layout.hpp"
 #include "qwen4_mlp_geometry.hpp"
 #include "qwen4_moe_cpu_cold.hpp"
+#include "qwen4_moe_hot_profile.hpp"
+#include "qwen4_moe_kv_lend.hpp"
 #include "qwen4_moe_residency.hpp"
 #include "qwen4_moe_route_order.hpp"
 #include "qwen4_moe_route_dump.hpp"
@@ -1087,7 +1089,7 @@ public:
     // on this step's router output).
     // One residency class = layers whose routed experts share one shape, one slab per tensor kind and one planner.
     // Slot ids are class-wide. Classes are built from the per-layer expert shape signature; the global policy pools every layer of a class.
-    struct MoeCacheTensor { void* dev = nullptr; size_t per_expert = 0; };   // slab: S * per_expert bytes
+    struct MoeCacheTensor { void* dev = nullptr; size_t per_expert = 0; int vm_range = -1; };   // slab: S * per_expert bytes; vm_range >= 0: elastic (--moe-kv-lend)
     struct MoeTensorRef { void** dev = nullptr; size_t per_expert = 0; };   // the Q4MoE pointer a slab is bound to
     struct MoeClass {
         std::vector<MoeCacheTensor> tensors;                // one entry per non-null Q4MoE tensor (gate_up, then down)
@@ -1109,6 +1111,7 @@ public:
     };
     // MoE cache state (moe_slots_ == 0: every expert resident)
     MoeCacheOptions moe_opt_;
+    std::string model_dir_;               // checkpoint directory (binds the --moe-hot-profile identity)
     std::vector<MoeClass> moe_classes_;
     std::vector<std::vector<uint8_t*>> moe_host_;        // [model layer][tensor]: pinned expert-major mirror
     std::vector<std::vector<MoeTensorRef>> moe_tensors_; // [model layer][tensor]
@@ -1162,6 +1165,16 @@ public:
     int*  h_moe_nt_ = nullptr;            // pinned [64] prefill: tiles per wave
     std::vector<MoeWave> moe_waves_;
     MoeRouteDump moe_route_dump_;         // XE_MOE_ROUTE_DUMP=<path>: router ids per decode step and layer (off: one bool test per layer)
+    // --moe-kv-lend: class 0's slab is elastic; the lender sizes the slots borrowed from the unified KV pool.
+    std::optional<MoeLendGeometry> moe_lend_geom_;
+    std::unique_ptr<MoeKvLender> moe_lend_;   // built at the first forward call, once the KV pool cap is final
+    // --moe-hot-profile: router counts, saved on shutdown and every kMoeHotSaveSeconds; warm start + tier-2 pre-staging at init.
+    static constexpr int kMoeHotSaveSeconds = 300;
+    std::unique_ptr<MoeHotProfile> moe_hot_;
+    std::string moe_hot_path_;
+    std::chrono::steady_clock::time_point moe_hot_saved_at_{};
+    MoeIoPlan moe_prestage_io_;               // tier-3 reads of the pre-staged experts; finished before the first forward call
+    bool moe_prestage_pending_ = false;
 
     // Breakthrough L1: Opt-in CPU+GPU hybrid cold-expert MoE (XE_MOE_CPU_COLD=1|fast, default OFF).
     // Declared after moe_tier_ so cpu_cold_pool_ shuts down before moe_tier_ and l0_ tear down.
@@ -1450,6 +1463,11 @@ private:
     void moe_cache_stage_prefill_wave(MoeClass& mc, int layer, const std::vector<MoeLoad>& loads, int wave_idx, int fence,
                                      bool via_bcs, const std::vector<uint8_t>& warm_admit, int last_ring_wave[2]);
     void moe_build_classes(const std::vector<std::vector<int>>& groups, const std::vector<int>& slots, bool global, bool rrip);
+    void moe_kv_lend_init();
+    void moe_kv_lend_grow();
+    void moe_kv_lend_reclaim(uint64_t need_chunks);
+    void moe_hot_init(const std::vector<std::string>& layer_sigs);
+    void moe_hot_save(const char* when) noexcept;
     bool moe_canary(std::string& why);
     void moe_cache_prefill(const Q4LayerWeights& lw, void* x, int M, int I, bool use_t128);
     // Tile GEMM kernel of one XeBit3 / XeBit4 routed projection. The bucket pass emits a single

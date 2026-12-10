@@ -19,7 +19,7 @@ inline CliValue cli_value(std::string_view flag) {
         "cors-origin", "host", "served-model-name", "model", "kernels", "devices",
         "dflash2", "dflash2-lmhead", "dflash-vocab-map",
         "ngram-table", "ngram-residency", "kv-dtype", "kv-quant", "prompt-ids", "prompt-file",
-        "prompt", "system", "dump-logits", "api-key", "idle-exit", "reasoning-effort", "moe-cache-slots", "moe-cache-policy", "moe-host-gb", "pp-split",
+        "prompt", "system", "dump-logits", "api-key", "idle-exit", "reasoning-effort", "moe-cache-slots", "moe-cache-policy", "moe-host-gb", "moe-kv-lend", "moe-hot-profile", "pp-split",
         "vision-residency", "prefix-cache-nvme-dir"
     };
     // Switches that take an optional value: a bare `--dflash` / `--vision` / `--loop`, or one followed by a path.

@@ -26,6 +26,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -698,6 +699,42 @@ public:
         }
     }
 
+    // Async pre-staging from a hot-expert ranking: queues tier-3 reads of `keys` (layer * E + expert, hottest first) into
+    // free tier-2 slots, skipping keys already in tier 2, until no slot is free. The hottest key lands at the LRU tail.
+    // Tier 2 maps the slots at once, so the caller must finish_io() before anything reads tier 2 (the engine finishes
+    // before its first forward call). `io` must outlive the reads. Returns the experts queued.
+    size_t start_prestage(std::span<const int32_t> keys, MoeIoPlan& io) {
+        if (io_pending_) throw std::logic_error("MoeTierStore::start_prestage: tier-3 I/O already pending");
+        io.clear();
+        std::vector<int32_t> pick;
+        const int64_t n_keys = (int64_t)E_ * (int64_t)cold_.size();
+        for (int32_t key : keys) {
+            if ((int)pick.size() >= host_.free_count()) break;
+            if (key < 0 || key >= n_keys) throw std::invalid_argument("MoeTierStore::start_prestage: key " + std::to_string(key) + " out of range");
+            if (host_.lookup(key) < 0) pick.push_back(key);
+        }
+        try {
+            for (size_t i = pick.size(); i-- > 0;) {
+                const int s = host_.take_free();
+                if (s < 0) throw std::logic_error("MoeTierStore::start_prestage: free slot count disagrees with the free list");
+                io.host_mutated = true;
+                io.job_begin.push_back(io.jobs.size());
+                add_jobs(io.jobs, pick[i] / E_, pick[i] % E_, slot_base(s));
+                io.job_end.push_back(io.jobs.size());
+                io.ready.push_back(0);
+                host_.assign(s, pick[i]);
+                ++io.n_t3;
+            }
+            start_io_slice(io, 0, (int)io.ready.size(), pst_);
+        } catch (...) {
+            if (io.host_mutated) { host_.reset(); epoch_ = 0; }
+            io.clear();
+            throw;
+        }
+        return pick.size();
+    }
+    const MoeTierStats& stats_prestage() const { return pst_; }
+
     bool start_decode_io(const MoeIoPlan& io, int first, int last) { return start_io_slice(io, first, last, dec_); }
     bool start_prefill_io(const MoeIoPlan& io, int first, int last) { return start_io_slice(io, first, last, pre_); }
     void finish_io() {
@@ -777,7 +814,7 @@ private:
     MoeIoMode mode_ = MoeIoMode::Buffered;
     std::string note_;
     uint64_t epoch_ = 0;
-    MoeTierStats dec_, pre_;
+    MoeTierStats dec_, pre_, pst_;   // decode, prefill, hot-profile pre-staging
     bool io_pending_ = false;
     MoeTierStats* pending_st_ = nullptr;
     size_t pending_experts_ = 0, pending_bytes_ = 0;

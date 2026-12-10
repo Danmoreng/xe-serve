@@ -1127,6 +1127,7 @@ Qwen4Engine::Qwen4Engine(L0Runtime& l0, const std::string& kernel_dir, const std
     }
     load_multislot_kernels();
     const uint64_t alloc_before_weights = l0_.alloc_device_bytes_.load(std::memory_order_relaxed);
+    model_dir_ = model_dir;
     load_config_and_weights(model_dir, ngram_path, shared_st);
     const uint64_t alloc_after_weights = l0_.alloc_device_bytes_.load(std::memory_order_relaxed);
     vram_weights_bytes_ = (alloc_after_weights >= alloc_before_weights) ? (alloc_after_weights - alloc_before_weights) : 0ULL;
@@ -1174,6 +1175,7 @@ Qwen4Engine::~Qwen4Engine() {
                            moe_cpu_cold_stats_.cpu_evals) > 0) {
         std::fprintf(stderr, "%s\n", moe_cache_summary().c_str());
     }
+    if (moe_hot_) moe_hot_save("shutdown");
 }
 
 void Qwen4Engine::load_kernels(const std::string& kdir) {
@@ -5390,6 +5392,15 @@ std::string Qwen4Engine::moe_cache_summary() const {
             dec_bytes / toks / 1048576.0, (unsigned long long)s.copy_cmds);
         out += rb;
     }
+    if (moe_lend_) {
+        const auto& ls = moe_lend_->stats();
+        char lb[384];
+        std::snprintf(lb, sizeof(lb),
+            "\n[moe-kv-lend] lent %d slots now (max %d of %d) | %llu grows (+%llu slots), %llu reclaims (-%llu slots) | reserve %llu pages",
+            moe_lend_->lent(), ls.max_lent, moe_lend_geom_->max_extra(), (unsigned long long)ls.grows, (unsigned long long)ls.slots_grown,
+            (unsigned long long)ls.reclaims, (unsigned long long)ls.slots_reclaimed, (unsigned long long)moe_lend_->reserve_chunks());
+        out += lb;
+    }
     if (moe_tier_) {
         const auto& d = moe_tier_->stats_decode();
         const auto& p = moe_tier_->stats_prefill();
@@ -5540,6 +5551,9 @@ void Qwen4Engine::init_moe_cache() {
         moe_store_ = nullptr;
         std::fprintf(stderr, "[moe-cache] all %d experts fit (%.2f GiB of %.2f GiB free): stock resident path, graph replay on\n",
                      E, pinned_store_bytes / (double)GiB, free_bytes / (double)GiB);
+        if (moe_opt_.kv_lend || !moe_opt_.hot_profile.empty()) {
+            std::fprintf(stderr, "[moe-cache] every expert is resident: --moe-kv-lend and --moe-hot-profile have nothing to do\n");
+        }
         return;
     }
     if (const char* w = std::getenv("XE_MOE_WAVE")) {
@@ -5760,6 +5774,9 @@ void Qwen4Engine::init_moe_cache() {
         moe_clock_ = moe_clock_cur_ = 0;
     }
 
+    if (moe_opt_.kv_lend) moe_kv_lend_init();
+    if (!moe_opt_.hot_profile.empty()) moe_hot_init(sig);   // reads moe_init_src_: before the mapping is released
+
     // The checkpoint mapping is no longer needed: the pinned mirror holds every routed expert, or tier 3 reads the shards by fd.
     moe_init_src_.clear();
     moe_owned_store_.reset();
@@ -5848,7 +5865,10 @@ void Qwen4Engine::init_moe_cache() {
 void Qwen4Engine::moe_build_classes(const std::vector<std::vector<int>>& groups, const std::vector<int>& slots, bool global, bool rrip) {
     const int E = cfg_.num_experts;
     for (auto& mc : moe_classes_) {
-        for (auto& ct : mc.tensors) l0_.free_device(ct.dev, (size_t)mc.S * ct.per_expert);
+        for (auto& ct : mc.tensors) {
+            if (ct.vm_range >= 0) throw std::logic_error("moe_build_classes: an elastic (--moe-kv-lend) slab cannot be rebuilt");
+            l0_.free_device(ct.dev, (size_t)mc.S * ct.per_expert);
+        }
     }
     moe_classes_.clear();
     moe_slot_vram_bytes_ = 0;
@@ -5877,6 +5897,154 @@ void Qwen4Engine::moe_build_classes(const std::vector<std::vector<int>>& groups,
         }
         mc.res = std::make_unique<MoeResidency>((int)mc.layers.size(), E, mc.S, moe_wave_, global, -1, rrip);
         moe_slots_ += mc.S;
+    }
+}
+
+// --moe-kv-lend: rebuild class 0's slabs as elastic virtual ranges. Slots [0, S) keep fixed pages; slots [S, S_max) map
+// unified-KV pool pages while the pool has headroom (moe_kv_lend_grow) and return them before KV needs them
+// (moe_kv_lend_reclaim). S_max keeps every tensor slab <= 4 GiB - 64 KiB, the range the AOT kernels address without the
+// canary, and never exceeds the class's expert count.
+void Qwen4Engine::moe_kv_lend_init() {
+    constexpr uint64_t kSlabLimit = (4ULL << 30) - (64ULL << 10);
+    if (!kv_unified_ || !l0_.vmem_ready()) {
+        throw std::runtime_error("Fail-closed: --moe-kv-lend needs the unified paged KV pool (--kv-unified) on a driver with "
+                                 "Level-Zero virtual memory; this engine runs static KV slots");
+    }
+    if (moe_classes_.size() != 1) {
+        throw std::runtime_error("Fail-closed: --moe-kv-lend lends to one residency class; this engine has " + std::to_string(moe_classes_.size()) +
+                                 " (layers with different expert shapes, or slabs regrouped below 4 GiB). Drop --moe-kv-lend.");
+    }
+    auto& mc = moe_classes_[0];
+    const int S = mc.S;
+    std::vector<uint64_t> pe;
+    for (const auto& ct : mc.tensors) pe.push_back(ct.per_expert);
+    const int s_max = (int)std::min<int64_t>(moe_lend_slot_cap(pe, kSlabLimit), (int64_t)mc.layers.size() * cfg_.num_experts);
+    if (s_max <= S) {
+        throw std::runtime_error("Fail-closed: --moe-kv-lend has no room to grow: the expert slab already holds " + std::to_string(S) +
+                                 " slots and the elastic limit (every tensor slab <= 4 GiB - 64 KiB, at most every expert of the class) is " +
+                                 std::to_string(s_max) + ". Drop --moe-kv-lend.");
+    }
+    for (auto& ct : mc.tensors) {
+        l0_.free_device(ct.dev, (size_t)S * ct.per_expert);
+        ct.dev = nullptr;
+        ct.vm_range = l0_.vmem_reserve_elastic((size_t)s_max * ct.per_expert, (size_t)S * ct.per_expert, &ct.dev);
+    }
+    for (const int l : mc.layers) {
+        for (size_t t = 0; t < mc.tensors.size(); ++t) *moe_tensors_[l][t].dev = mc.tensors[t].dev;
+        layers_[layer_begin_ + l].exp_gate_up.E = s_max;   // slot-id bound of the routed kernels
+        layers_[layer_begin_ + l].exp_down.E = s_max;
+    }
+    mc.S = s_max;
+    mc.res = std::make_unique<MoeResidency>((int)mc.layers.size(), cfg_.num_experts, s_max, moe_wave_, moe_global_, -1, moe_rrip_);
+    mc.res->set_active_slots(S);
+    moe_lend_geom_ = MoeLendGeometry{S, s_max, l0_.vmem_chunk_bytes(), pe};
+    uint64_t slot_bytes = 0;
+    for (uint64_t b : pe) slot_bytes += b;
+    std::fprintf(stderr, "[moe-kv-lend] %d fixed expert slots, up to %d more on free unified-KV pages (%.2f MiB per slot)\n",
+                 S, s_max - S, (double)slot_bytes / 1048576.0);
+}
+
+// Forward start: lend free pool pages to the expert cache in whole quanta, keeping the reserve free. New slots are unused
+// by anything queued, so no drain is needed. A refused map (the pool changed under us) leaves everything as it was.
+void Qwen4Engine::moe_kv_lend_grow() {
+    if (!moe_lend_) {
+        if (slots_.empty()) return;   // the KV pool cap is final once the slot pool exists
+        moe_lend_ = std::make_unique<MoeKvLender>(*moe_lend_geom_, moe_kv_lend_reserve_chunks(l0_.vmem_max_chunks()), kMoeKvLendQuantum);
+        std::fprintf(stderr, "[moe-kv-lend] pool %zu x %zu MiB pages, reserve %llu pages never lent, quantum %d slots\n",
+                     l0_.vmem_max_chunks(), l0_.vmem_chunk_bytes() >> 20, (unsigned long long)moe_lend_->reserve_chunks(), kMoeKvLendQuantum);
+    }
+    const int target = moe_lend_->grow_target(l0_.vmem_available_chunks());
+    if (target <= moe_lend_->lent()) return;
+    auto& mc = moe_classes_[0];
+    std::vector<L0Runtime::VmemGrow> grows;
+    for (const auto& ct : mc.tensors) grows.push_back({ct.vm_range, (size_t)(moe_lend_geom_->s_base + target) * ct.per_expert});
+    if (!l0_.vmem_ensure_mapped_all(grows)) return;
+    mc.res->set_active_slots(moe_lend_geom_->s_base + target);
+    moe_lend_->commit(target);
+}
+
+// Before KV maps `need_chunks` pages: give back lent slots until the pool covers the need plus the reserve. Both engines
+// drain first, because queued kernels may still read a retired slot and queued copies may still write one.
+void Qwen4Engine::moe_kv_lend_reclaim(uint64_t need_chunks) {
+    const int target = moe_lend_->reclaim_target(l0_.vmem_available_chunks(), need_chunks);
+    if (target >= moe_lend_->lent()) return;
+    if (moe_loads_pending_ || moe_deferred_idx_ >= 0) throw std::logic_error("moe_kv_lend_reclaim: expert loads are still being planned");
+    l0_.sync();
+    l0_.sync_queue();
+    if (l0_.has_copy_engine()) l0_.sync_bcs();
+    imm_dirty_ = false;
+    auto& mc = moe_classes_[0];
+    mc.res->set_active_slots(moe_lend_geom_->s_base + target);
+    for (size_t t = 0; t < mc.tensors.size(); ++t) {
+        l0_.vmem_trim(mc.tensors[t].vm_range, (size_t)moe_lend_geom_->tensor_chunks(t, target));
+    }
+    moe_lend_->commit(target);
+}
+
+// --moe-hot-profile: load the ranking (a missing file starts a new one), fill the VRAM slots hottest-first from the init
+// sources, and queue the next ranks into free tier-2 host slots. Tier-3 reads run on the pread pool while the server
+// finishes starting; moe_cache_begin_forward waits for them before the first planner call.
+void Qwen4Engine::moe_hot_init(const std::vector<std::string>& layer_sigs) {
+    const int E = cfg_.num_experts;
+    const int n_layers = local_layers();
+    const int L0 = layer_begin_;
+    const bool stage = L0 != 0 || layer_end_ != cfg_.num_layers;
+    moe_hot_path_ = moe_opt_.hot_profile + (stage ? ".layers" + std::to_string(L0) + "-" + std::to_string(layer_end_) : "");
+    const uint64_t id = moe_hot_profile_identity(model_dir_, L0, layer_end_, E, cfg_.top_k, layer_sigs);
+    std::optional<MoeHotProfile> loaded = MoeHotProfile::load(moe_hot_path_, id, n_layers, E);
+    const bool warm = loaded && loaded->pairs() > 0;
+    moe_hot_ = std::make_unique<MoeHotProfile>(loaded ? std::move(*loaded) : MoeHotProfile(id, n_layers, E));
+    moe_hot_saved_at_ = std::chrono::steady_clock::now();
+    if (!warm) {
+        std::fprintf(stderr, "[moe-hot] %s: no recorded routing yet; the cache starts cold and the profile is saved on shutdown and every %d s\n",
+                     moe_hot_path_.c_str(), kMoeHotSaveSeconds);
+        return;
+    }
+    const std::vector<int32_t> ranked = moe_hot_->ranked_keys();   // stage-local layer * E + expert
+    std::vector<std::vector<int32_t>> by_class(moe_classes_.size());
+    for (const int32_t k : ranked) {
+        const auto& lw = layers_[(size_t)(L0 + k / E)];
+        by_class[(size_t)lw.moe_cache_idx].push_back(lw.moe_local * E + k % E);
+    }
+    std::vector<uint8_t> in_vram((size_t)n_layers * E, 0);
+    uint64_t min_clock = 0;
+    size_t n_warm = 0;
+    for (size_t c = 0; c < moe_classes_.size(); ++c) {
+        auto& mc = moe_classes_[c];
+        uint64_t mc_clock = 0;
+        const std::vector<MoeLoad> loads = mc.res->warm_start(by_class[c], mc_clock);
+        min_clock = std::max(min_clock, mc_clock);
+        for (const MoeLoad& ld : loads) {
+            const int l = mc.layers[(size_t)(ld.key / E)], e = ld.key % E;
+            for (size_t t = 0; t < mc.tensors.size(); ++t) {
+                const auto& ct = mc.tensors[t];
+                l0_.h2d(static_cast<uint8_t*>(ct.dev) + (size_t)ld.slot * ct.per_expert,
+                        moe_init_src_[(size_t)l][t] + (size_t)e * ct.per_expert, ct.per_expert);
+            }
+            in_vram[(size_t)l * E + e] = 1;
+            if (++n_warm % 256 == 0) l0_.sync();   // bound the queued copies
+        }
+    }
+    l0_.sync();
+    moe_clock_ = moe_clock_cur_ = min_clock;   // every real use stamps newer than the warm entries
+    size_t n_staged = 0;
+    if (moe_tier_) {
+        std::vector<int32_t> rest;
+        for (const int32_t k : ranked) if (!in_vram[(size_t)k]) rest.push_back(k);
+        n_staged = moe_tier_->start_prestage(rest, moe_prestage_io_);
+        moe_prestage_pending_ = n_staged > 0;
+    }
+    std::fprintf(stderr, "[moe-hot] %s: %llu routed pairs on record; %zu experts warm in VRAM, %zu pre-staging into tier-2 host RAM\n",
+                 moe_hot_path_.c_str(), (unsigned long long)moe_hot_->pairs(), n_warm, n_staged);
+}
+
+void Qwen4Engine::moe_hot_save(const char* when) noexcept {
+    try {
+        moe_hot_->save_atomic(moe_hot_path_);
+        moe_hot_saved_at_ = std::chrono::steady_clock::now();
+    } catch (const std::exception& ex) {
+        // Serving does not depend on the file: report the failure and retry at the next save point.
+        std::fprintf(stderr, "[moe-hot] WARNING: %s save failed: %s\n", when, ex.what());
     }
 }
 
@@ -5973,6 +6141,17 @@ bool Qwen4Engine::moe_canary(std::string& why) {
 // Layer 0 opens a forward call: every layer of the call stamps with the same clock, then the clock advances by M.
 void Qwen4Engine::moe_cache_begin_forward(const Q4LayerWeights& lw, int M) {
     if (lw.moe_layer != 0) return;
+    if (moe_prestage_pending_) {   // tier 2 already maps the pre-staged slots: their reads must land before any lookup
+        moe_prestage_pending_ = false;
+        try {
+            moe_tier_->finish_io();
+        } catch (...) {
+            moe_tier_->reset();
+            throw;
+        }
+    }
+    if (moe_lend_geom_ && moe_canary_base_ < 0) moe_kv_lend_grow();
+    if (moe_hot_ && std::chrono::steady_clock::now() - moe_hot_saved_at_ >= std::chrono::seconds(kMoeHotSaveSeconds)) moe_hot_save("periodic");
     moe_clock_cur_ = moe_clock_;
     moe_clock_ += (uint64_t)M;
 }
@@ -6159,6 +6338,7 @@ void Qwen4Engine::moe_cache_rollback_on_error() noexcept {
     moe_cpu_cold_release_holds_noexcept();
     moe_cpu_cold_active_ = false;
     if (moe_tier_) moe_tier_->drain_io_noexcept();
+    moe_prestage_pending_ = false;   // the drain ended the pre-staging reads; the tier reset below drops their mappings
     l0_.active_cl_ = l0_.cmdlist_;
     bool drain_failed = false;
     try { l0_.sync(); } catch (...) { drain_failed = true; }
@@ -6329,6 +6509,7 @@ void Qwen4Engine::moe_cache_plan_decode(const Q4LayerWeights& lw, int M, bool de
     ++moe_stats_.route_syncs;
     // Both orders reach here with this step's ids in h_topk_ids_; the init canary re-runs the routed path on fixed input.
     if (moe_route_dump_.on() && moe_canary_base_ < 0) moe_route_dump_.record((uint32_t)moe_clock_cur_, lw.moe_layer, M, h_topk_ids_);
+    if (moe_hot_ && moe_canary_base_ < 0) moe_hot_->record(lw.moe_layer, h_topk_ids_, P);
 
     MoeDecodePlan plan;
     std::array<uint8_t, MoeDecodePlan::kMaxPairs> skip_pair{};
@@ -6517,6 +6698,7 @@ void Qwen4Engine::moe_cache_prefill(const Q4LayerWeights& lw, void* x, int M, in
         if (e < 0 || e >= E) throw std::runtime_error("Fail-closed: router produced expert id " + std::to_string(e) + " outside [0, " + std::to_string(E) + ")");
         ++cnt[e];
     }
+    if (moe_hot_ && moe_canary_base_ < 0) moe_hot_->record(lw.moe_layer, h_topk_ids_, P);
     MoePrefillPlan plan;
     try {
     if (moe_canary_base_ >= 0) {   // >4 GiB canary: one wave, every routed expert e is already in slot base + e
@@ -7139,6 +7321,7 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                     if (e < 0 || e >= E) throw std::runtime_error("Fail-closed: router produced expert id " + std::to_string(e) + " outside [0, " + std::to_string(E) + ")");
                     ++cnt_tot[(size_t)e];
                 }
+                if (moe_hot_ && moe_canary_base_ < 0) moe_hot_->record(lw.moe_layer, all_topk.data(), P_sc * top_k);
                 for (int c = 0; c < sc; ++c) {
                     const int base = c_off[(size_t)c] * top_k;
                     const int np = c_len[(size_t)c] * top_k;
@@ -10673,16 +10856,20 @@ void Qwen4Engine::ensure_slot_kv_capacity(int slot_id, int needed_tokens) {
     std::vector<L0Runtime::VmemGrow> grows;
     grows.reserve(ids.size());
     for (size_t i = 0; i < ids.size(); ++i) grows.push_back({ids[i], (size_t)kv_range_bytes(kv_slot_shapes_[i], (uint64_t)req_tok)});
+    auto need_chunks = [&]() {
+        const size_t chunk = l0_.vmem_chunk_bytes();
+        uint64_t need = 0;
+        for (const auto& g : grows) {
+            const uint64_t want = kv_chunks_for_bytes(g.byte_end, chunk);
+            const uint64_t have = l0_.vmem_range_mapped_chunks(g.range_id);
+            if (want > have) need += want - have;
+        }
+        return need;
+    };
+    if (moe_lend_ && moe_lend_->lent() > 0) moe_kv_lend_reclaim(need_chunks());   // KV outranks the loan
     while (!l0_.vmem_ensure_mapped_all(grows)) {
         if (!kv_evict_idle_cb_ || !kv_evict_idle_cb_()) {
-            const size_t chunk = l0_.vmem_chunk_bytes();
-            uint64_t need = 0;
-            for (const auto& g : grows) {
-                const uint64_t want = kv_chunks_for_bytes(g.byte_end, chunk);
-                const uint64_t have = l0_.vmem_range_mapped_chunks(g.range_id);
-                if (want > have) need += want - have;
-            }
-            throw Q4KvPoolExhausted(slot_id, req_tok, need, l0_.vmem_available_chunks(), l0_.vmem_max_chunks(),
+            throw Q4KvPoolExhausted(slot_id, req_tok, need_chunks(), l0_.vmem_available_chunks(), l0_.vmem_max_chunks(),
                                     kv_pool_capacity_tokens());
         }
     }

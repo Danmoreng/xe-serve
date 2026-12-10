@@ -17,6 +17,9 @@
 //   global     decode misses evict the globally least recently used slot (argmin over the L layer-list heads).
 //   per-layer  layer l never owns more than quota = (S - F) / L slots while decoding (identical hit behaviour to a
 //              dedicated K-slot buffer per layer with K = quota).
+//   elastic    --moe-kv-lend: slots [active, S) are out of the pool. set_active_slots grows or shrinks the window between
+//              forward calls; shrinking evicts the keys of the retired slots (qwen4_moe_kv_lend.hpp sizes the window).
+//   warm start warm_start fills an empty cache hottest-first from a hot-expert profile (qwen4_moe_hot_profile.hpp).
 //   Prefill (M > 8) is per-layer in BOTH policies: a 1024-token chunk touches nearly every expert of a layer, so a
 //   global LRU would see a cyclic scan of L*E keys, evict the next layer's residents, and hit ~0.
 //
@@ -28,6 +31,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -84,20 +88,9 @@ public:
             throw std::invalid_argument("MoeResidency: " + std::to_string(E) + " experts at wave size " + std::to_string(W) +
                                         " need more than " + std::to_string(kMaxWaves) + " waves");
         }
-        if (S < F_ + kMaxDecodePairs) {
-            throw std::invalid_argument("MoeResidency: S=" + std::to_string(S) + " < float " + std::to_string(F_) + " + 64 decode pins");
-        }
+        check_active(S);
+        active_ = S;
         quota_ = (S - F_) / L;
-        if (global_) {
-            // 64 decode pins + float + 64 slots of slack: every decode step and every prefill plan finds a victim.
-            if (S < 64 + F_ + 64) {
-                throw std::invalid_argument("MoeResidency: global pool needs S >= 64 + float + 64 = " + std::to_string(64 + F_ + 64) +
-                                            " (got " + std::to_string(S) + ")");
-            }
-        } else if (quota_ < kMaxDecodePairs) {
-            throw std::invalid_argument("MoeResidency: per-layer policy needs quota >= 64 slots per layer (S=" + std::to_string(S) +
-                                        ", float " + std::to_string(F_) + ", L=" + std::to_string(L) + " gives " + std::to_string(quota_) + ")");
-        }
         slot_of_.assign((size_t)L * E, -1);
         key_of_.assign(S, -1);
         prev_.assign(S, -1);
@@ -139,6 +132,67 @@ public:
     bool global() const { return global_; }
     bool rrip() const { return rrip_; }
     int free_count() const { return (int)free_.size(); }
+    int active_slots() const { return active_; }
+
+    // Elastic window (--moe-kv-lend): only slots [0, n) take keys. Growing frees slots [active, n); shrinking evicts the
+    // keys held in [n, active) and returns them. Precondition: no plan of this planner is in flight on the device (the
+    // engine drains the compute and copy engines before a shrink). n must satisfy the same minimum as the constructor.
+    std::vector<int32_t> set_active_slots(int n) {
+        if (n > S_) throw std::invalid_argument("MoeResidency: active slots " + std::to_string(n) + " > capacity " + std::to_string(S_));
+        check_active(n);
+        std::vector<int32_t> evicted;
+        if (n < active_) {
+            for (int s = n; s < active_; ++s) {
+                if (key_of_[s] < 0) continue;
+                evicted.push_back(key_of_[s]);
+                unlink(s);
+                disown(s);
+            }
+            free_.erase(std::remove_if(free_.begin(), free_.end(), [n](int32_t s) { return s >= n; }), free_.end());
+        } else {
+            for (int s = n - 1; s >= active_; --s) free_.push_back(s);   // pop order: lowest new slot first
+        }
+        active_ = n;
+        quota_ = (n - F_) / L_;
+        return evicted;
+    }
+
+    // Fills an empty cache from a ranking (class-local key = layer * E + expert, hottest first). Keeps the float free and,
+    // under the per-layer policy, every layer within its quota. Lists run coldest (head, evicted first) to hottest. All
+    // warm stamps are below `min_clock * L`: the engine starts its clock at >= min_clock so every real use is newer.
+    std::vector<MoeLoad> warm_start(std::span<const int32_t> keys_hot_first, uint64_t& min_clock) {
+        if ((int)free_.size() != active_) throw std::logic_error("MoeResidency::warm_start: the cache is not empty");
+        const size_t cap = (size_t)(active_ - F_);
+        std::vector<int32_t> take;
+        std::vector<int32_t> per_layer(L_, 0);
+        std::vector<uint8_t> seen((size_t)L_ * E_, 0);
+        for (int32_t key : keys_hot_first) {
+            if (take.size() == cap) break;
+            if (key < 0 || (int64_t)key >= (int64_t)L_ * E_) throw std::invalid_argument("MoeResidency::warm_start: key " + std::to_string(key) + " out of range");
+            if (seen[(size_t)key]) throw std::invalid_argument("MoeResidency::warm_start: duplicate key " + std::to_string(key));
+            seen[(size_t)key] = 1;
+            const int layer = key / E_;
+            if (!global_ && per_layer[layer] >= quota_) continue;
+            ++per_layer[layer];
+            take.push_back(key);
+        }
+        std::vector<MoeLoad> loads;
+        loads.reserve(take.size());
+        const size_t n = take.size();
+        for (size_t i = n; i-- > 0;) {
+            const int32_t key = take[i];
+            const int layer = key / E_;
+            const int s = free_.back();
+            free_.pop_back();
+            assign(layer, key, s);
+            if (rrip_) r_link(s, kRripIns);
+            stamp_[s] = (uint64_t)(n - 1 - i);
+            push_tail(layer, s);
+            loads.push_back({key, s});
+        }
+        min_clock = ((uint64_t)n + (uint64_t)L_ - 1) / (uint64_t)L_;
+        return loads;
+    }
 
     // Restore the pristine post-construction state after a device or host-I/O error. Statistics are cumulative and intentionally retained.
     void reset() {
@@ -163,7 +217,7 @@ public:
         std::fill(tail_.begin(), tail_.end(), -1);
         std::fill(owned_.begin(), owned_.end(), 0);
         free_.clear();
-        for (int s = S_ - 1; s >= 0; --s) free_.push_back(s);
+        for (int s = active_ - 1; s >= 0; --s) free_.push_back(s);
         epoch_ = 0;
         std::fill(seen_.begin(), seen_.end(), 0);
         std::fill(last_.begin(), last_.end(), -1);
@@ -417,8 +471,10 @@ public:
             if (s < 0 || s >= S_ || seen[s]) fail("free list corrupt");
             seen[s] = 1;
             if (key_of_[s] >= 0 || linked_[s]) fail("free slot still keyed or linked");
+            if (s >= active_) fail("free slot " + std::to_string(s) + " outside the active window");
         }
-        if ((int)free_.size() + n_keyed != S_) fail("free + keyed != S");
+        for (int s = active_; s < S_; ++s) if (key_of_[s] >= 0 || linked_[s]) fail("retired slot " + std::to_string(s) + " still keyed or linked");
+        if ((int)free_.size() + n_keyed != active_) fail("free + keyed != active slots");
         if (rrip_) {
             int n_ring = 0;
             for (int r = 0; r < kRripR; ++r) {
@@ -437,6 +493,23 @@ public:
     static constexpr int kMaxDecodePairs = 64;
 
 private:
+    // Minimum slot count for the policy: 64 decode pins + the float (+ 64 slots of slack for the global pool, so every
+    // decode step and every prefill plan finds a victim; per-layer: a quota of >= 64 slots per layer).
+    void check_active(int S) const {
+        if (S < F_ + kMaxDecodePairs) {
+            throw std::invalid_argument("MoeResidency: S=" + std::to_string(S) + " < float " + std::to_string(F_) + " + 64 decode pins");
+        }
+        if (global_) {
+            if (S < 64 + F_ + 64) {
+                throw std::invalid_argument("MoeResidency: global pool needs S >= 64 + float + 64 = " + std::to_string(64 + F_ + 64) +
+                                            " (got " + std::to_string(S) + ")");
+            }
+        } else if ((S - F_) / L_ < kMaxDecodePairs) {
+            throw std::invalid_argument("MoeResidency: per-layer policy needs quota >= 64 slots per layer (S=" + std::to_string(S) +
+                                        ", float " + std::to_string(F_) + ", L=" + std::to_string(L_) + " gives " + std::to_string((S - F_) / L_) + ")");
+        }
+    }
+
     uint64_t stamp_of(uint64_t clock, int tok, int layer) const { return (clock + (uint64_t)tok) * (uint64_t)L_ + (uint64_t)layer; }
 
     void check_shape(int layer, int P, int top_k) const {
@@ -593,6 +666,7 @@ private:
     }
 
     int L_, E_, S_, W_, F_ = 0, quota_ = 0;
+    int active_ = 0;                   // slots [0, active_) take keys (== S_ unless --moe-kv-lend shrank the window)
     bool global_;
 #ifndef XE2_RRIP_M
 #define XE2_RRIP_M 5
