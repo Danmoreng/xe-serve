@@ -1522,15 +1522,15 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
     greq.stop_on_eos = true;
     {
         const PromptReasoning prompt_reasoning = is_chat ? tok.chat_prompt_reasoning(cfg.model_family, p.chat_opt) : PromptReasoning::None;
-        const bool starts_in_thinking = prompt_reasoning == PromptReasoning::Open;
         Tokenizer::ReasoningSplitter rsplit_tb(cfg.model_family, prompt_reasoning);
-        greq.thinking_token_budget = req_think_budget;
-        greq.starts_in_thinking = starts_in_thinking;
-        greq.thinking_open_id = rsplit_tb.start_tag().empty() ? -1 : tok.token_to_id(rsplit_tb.start_tag());
         greq.thinking_close_id = rsplit_tb.end_tag().empty() ? -1 : tok.token_to_id(rsplit_tb.end_tag());
         // Tool requests: a tool call that starts before </think> also ends the reasoning block (#48).
         greq.thinking_tool_call_id =
             (p.tools_enabled && rsplit_tb.start_tag() == "<think>") ? tok.token_to_id("<tool_call>") : -1;
+        greq.thinking_budget = request_thinking_budget(tok, cfg.model_family, prompt_reasoning, req_think_budget,
+                                                       greq.thinking_tool_call_id);
+        if (!xe2::thinking_budget_supported(greq.thinking_budget, cfg.thinking_budget_enforced, cfg.model_family,
+                                            e.message)) return false;
     }
     if (vocab_cache) {
         const PromptReasoning prompt_reasoning = is_chat ? tok.chat_prompt_reasoning(cfg.model_family, p.chat_opt) : PromptReasoning::None;
@@ -1814,6 +1814,7 @@ int run_openai_http_server(
     const HttpServerConfig& cfg,
     const Tokenizer& tok,
     GenerateFn generate_fn) {
+    check_default_thinking_budget(cfg, tok);
     g_stop_server.store(0, std::memory_order_relaxed);
     ::signal(SIGPIPE, SIG_IGN);
     ::signal(SIGINT, handle_signal);

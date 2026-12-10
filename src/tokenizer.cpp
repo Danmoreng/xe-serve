@@ -1561,6 +1561,23 @@ PromptReasoning Tokenizer::chat_prompt_reasoning(const std::string& model_family
     return PromptReasoning::None;
 }
 
+xe2::ReasoningBlock Tokenizer::reasoning_block(const std::string& model_family) const {
+    const ReasoningSplitter tags(model_family, PromptReasoning::None);
+    xe2::ReasoningBlock b;
+    b.close_id = token_to_id(tags.end_tag());
+    if (model_family == "gemma4") {
+        // "<|channel>thought\n": the control token, then the channel name the model writes after it. The model
+        // may open a new thought block after one closed (ReasoningSplitter::push_gemma4).
+        static const std::string kOpen = "<|channel>";
+        b.open_id = token_to_id(kOpen);
+        b.open_tail = (int)encode(tags.start_tag().substr(kOpen.size()), /*add_bos=*/false, /*allow_special=*/false).size();
+        b.reopens = true;
+    } else {
+        b.open_id = token_to_id(tags.start_tag());
+    }
+    return b;
+}
+
 std::string Tokenizer::chat_tool_choice_prefill(const std::string& model_family, const ChatTemplateOptions& opt) const {
     if (!opt.add_generation_prompt || opt.tools_json.empty()) return "";
     if (chat_prompt_reasoning(model_family, opt) == PromptReasoning::Open) return "";

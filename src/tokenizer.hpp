@@ -2,6 +2,8 @@
 // Copyright 2026 xe-serve contributors
 
 #pragma once
+#include "thinking_budget.hpp"
+
 #include <array>
 #include <cstdint>
 #include <string>
@@ -115,6 +117,9 @@ public:
     // Reasoning state the generation prompt leaves the assistant in. Single source of truth for the
     // reasoning splitter, the thinking budget and structured output.
     PromptReasoning chat_prompt_reasoning(const std::string& model_family, const ChatTemplateOptions& opt) const;
+    // The family's reasoning-block tokens in this vocabulary, for xe2::ThinkingBudget. Ids are -1 when the
+    // tag is not a control token here (a Llama-3 vocabulary has no <think>), and then no budget applies.
+    xe2::ReasoningBlock reasoning_block(const std::string& model_family) const;
     // Assistant prefix forced by tool_choice="required" / {"type":"function",...} when thinking is off.
     std::string chat_tool_choice_prefill(const std::string& model_family, const ChatTemplateOptions& opt) const;
     // Indices of the messages carrying image parts, in the order the template renders their

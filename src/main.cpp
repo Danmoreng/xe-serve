@@ -218,10 +218,13 @@ struct SessionIO {
     // client's whole prefill would still run before the first token callback could notice.
     std::function<bool()> abort_probe = nullptr;
     xe2::StructuredOutput* structured = nullptr;
-    xe2::ThinkingBudget* thinking_budget = nullptr;
+    // This session's copy of the request's budget; null = no budget. Shared so a copied SessionIO counts once.
+    std::shared_ptr<xe2::ThinkingBudget> thinking_budget;
     std::function<void()> on_generated_token;
 
     bool should_abort() const { return abort_probe && abort_probe(); }
+    // Drafted tokens skip the budget, so serial-only sessions draft only once the budget is settled.
+    bool budget_blocks_drafts() const { return thinking_budget && !thinking_budget->settled(); }
 };
 
 static SessionIO make_server_io(const GenerateRequest& req, TokenCallback cb, GenerateStats& stats) {
@@ -233,7 +236,25 @@ static SessionIO make_server_io(const GenerateRequest& req, TokenCallback cb, Ge
     io.abort_probe = req.abort_probe;
     io.structured = req.structured.get();
     io.on_generated_token = req.on_generated_token;
+    if (req.thinking_budget.enabled()) io.thinking_budget = std::make_shared<xe2::ThinkingBudget>(req.thinking_budget);
     return io;
+}
+
+// One serial step under the thinking budget: once it is spent, the block's close token replaces the step's token
+// and nothing is sampled; otherwise pick() selects the token and the budget counts it.
+template <class PickFn>
+static int budgeted_token(const SessionIO& io, PickFn&& pick) {
+    if (!io.thinking_budget) return pick();
+    bool forced = false;
+    const int tok = io.thinking_budget->step(pick, forced);
+    if (forced && io.structured) io.structured->accept(tok);
+    return tok;
+}
+
+// Sessions without budget handling in their speculative verify must never receive a budget.
+static void require_no_thinking_budget(const SessionIO& io, const char* session) {
+    if (io.thinking_budget)
+        throw std::logic_error(std::string(session) + " does not apply a thinking budget; budgeted requests must take the serial session");
 }
 
 static void emit_token_if_cb(const SessionIO& io, int tid, bool& hit_eos, bool is_eos_tok, bool stop_on_eos,
@@ -419,8 +440,10 @@ static int run_gemma4_session(xe2::Gemma4Engine& engine,
             live->tokens.insert(live->tokens.end(), prompt.begin() + pos, prompt.begin() + pos + chunk);
         }
         if (is_last) {
-            first_tok = do_sample ? xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids)
-                                  : prefill_out_toks[chunk - 1];
+            first_tok = budgeted_token(io, [&] {
+                return do_sample ? xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids)
+                                 : prefill_out_toks[chunk - 1];
+            });
         }
         pos += chunk;
     }
@@ -463,7 +486,7 @@ static int run_gemma4_session(xe2::Gemma4Engine& engine,
         int k_limit = std::min(suffix_k, remaining - 1);
         k_limit = std::min(k_limit, std::max(0, engine.max_seq_ - pos - 2));
         xe2::DraftTree tree;
-        if (k_limit > 0) tree = drafter.propose(k_limit);
+        if (k_limit > 0 && !io.budget_blocks_drafts()) tree = drafter.propose(k_limit);
         int k = tree.num_draft;
         // Structured output keeps the bits of serial decode: every verify row stays in the anchor's split-KV bucket.
         while (io.structured && k > 0 && xe2::Gemma4Engine::decode_bucket(pos + k) != xe2::Gemma4Engine::decode_bucket(pos)) --k;
@@ -560,14 +583,16 @@ static int run_gemma4_session(xe2::Gemma4Engine& engine,
                 live->note_kv_write(pos + 1);
                 live->tokens.push_back(cur_tok);
             }
-            if (gpu_tk) {
-                float tk_v[64];
-                int   tk_i[64];
-                engine.read_topk_logits(1, sp.top_k, tk_v, tk_i);
-                next_tok = sampler.sample_from_topk(tk_v, tk_i, sp.top_k, sp);
-            } else if (do_sample) {
-                next_tok = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
-            }
+            next_tok = budgeted_token(io, [&] {
+                if (gpu_tk) {
+                    float tk_v[64];
+                    int   tk_i[64];
+                    engine.read_topk_logits(1, sp.top_k, tk_v, tk_i);
+                    return sampler.sample_from_topk(tk_v, tk_i, sp.top_k, sp);
+                }
+                if (do_sample) return xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
+                return next_tok;
+            });
             decode_steps += 1;
             pos += 1;
             gen.push_back(next_tok);
@@ -627,6 +652,7 @@ static int run_gemma4_spec_session(xe2::Gemma4Engine& engine,
                                      const xe2::SamplingParams& sp,
                                      const SessionIO& io = {},
                                      SimpleLivePrefixState* live = nullptr) {
+    require_no_thinking_budget(io, "Gemma-4 DFlash / MTP verify");
     auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
     constexpr bool dflash = std::is_same_v<Drafter, xe2::Gemma4DFlashDrafter>;
     const int vocab_size = engine.cfg_.vocab_size;
@@ -876,8 +902,7 @@ static int run_llama_session(SerialEngine& engine,
                              const SessionIO& io = {}) {
     auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
     const int vocab_size = engine.cfg_.vocab_size;
-    // The thinking budget is applied per serial step only (no apply_verify on the suffix-draft path).
-    if (io.structured || sp.reports_logprobs() || io.thinking_budget) suffix_k = 0;
+    if (io.structured || sp.reports_logprobs()) suffix_k = 0;
     const bool do_sample = (sp.needs_cpu_selection() || io.structured != nullptr);
     xe2::Sampler sampler(sp, prompt);
 
@@ -903,14 +928,10 @@ static int run_llama_session(SerialEngine& engine,
                              is_last,
                              need_logits ? logits_host.data() : nullptr);
         if (is_last) {
-            if (io.thinking_budget && io.thinking_budget->must_force_close()) {  // budget 0 with the block open
-                first_tok = io.thinking_budget->apply_step(prefill_out_toks[chunk - 1]);
-                if (io.structured) io.structured->accept(first_tok);
-            } else {
-                first_tok = do_sample ? xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids)
-                                      : prefill_out_toks[chunk - 1];
-                if (io.thinking_budget) io.thinking_budget->on_token(first_tok);
-            }
+            first_tok = budgeted_token(io, [&] {
+                return do_sample ? xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids)
+                                 : prefill_out_toks[chunk - 1];
+            });
         }
         pos += chunk;
     }
@@ -953,7 +974,7 @@ static int run_llama_session(SerialEngine& engine,
         int k_limit = std::min(suffix_k, remaining - 1);
         k_limit = std::min(k_limit, std::max(0, engine.max_seq_ - pos - 2));
         xe2::DraftTree tree;
-        if (k_limit > 0) tree = drafter.propose(k_limit);
+        if (k_limit > 0 && !io.budget_blocks_drafts()) tree = drafter.propose(k_limit);
         int k = tree.num_draft;
         if (k > 0) {
             std::vector<int> v_toks(1 + k), v_pos(1 + k), next_toks(1 + k);
@@ -1036,30 +1057,28 @@ static int run_llama_session(SerialEngine& engine,
             }
             engine.forward_batch(&cur_tok, &pos, 1, &next_tok, true,
                                  (do_sample && !gpu_tk && !gpu_nucleus) ? logits_host.data() : nullptr);
-            const bool force_close = io.thinking_budget && io.thinking_budget->must_force_close();
-            if (force_close) {  // the budget replaces the step's token with the block's close tag
-                next_tok = io.thinking_budget->apply_step(next_tok);
-                if (io.structured) io.structured->accept(next_tok);
-            } else if (gpu_tk) {
-                float tk_v[64];
-                int   tk_i[64];
-                engine.read_topk_logits(1, sp.top_k, tk_v, tk_i);
-                next_tok = sampler.sample_from_topk(tk_v, tk_i, sp.top_k, sp);
-            } else if (gpu_nucleus) {
-                if constexpr (requires(float* v, int* i) { engine.read_top64_and_mass(1.0f, v, i, v); }) {
-                    float tk_v[64], mass = 0.0f;
+            next_tok = budgeted_token(io, [&] {
+                if (gpu_tk) {
+                    float tk_v[64];
                     int   tk_i[64];
-                    engine.read_top64_and_mass(sp.temperature, tk_v, tk_i, &mass);
-                    if (!sampler.sample_nucleus_from_topk(tk_v, tk_i, 64, mass, sp, next_tok)) {
+                    engine.read_topk_logits(1, sp.top_k, tk_v, tk_i);
+                    return sampler.sample_from_topk(tk_v, tk_i, sp.top_k, sp);
+                }
+                if (gpu_nucleus) {
+                    if constexpr (requires(float* v, int* i) { engine.read_top64_and_mass(1.0f, v, i, v); }) {
+                        float tk_v[64], mass = 0.0f;
+                        int   tk_i[64];
+                        int tok = 0;
+                        engine.read_top64_and_mass(sp.temperature, tk_v, tk_i, &mass);
+                        if (sampler.sample_nucleus_from_topk(tk_v, tk_i, 64, mass, sp, tok)) return tok;
                         engine.read_all_logits(logits_host.data(), 1);
-                        next_tok = sampler.sample_one(logits_host.data(), vocab_size, sp);
                         nucleus_fallbacks += 1;
+                        return sampler.sample_one(logits_host.data(), vocab_size, sp);
                     }
                 }
-            } else if (do_sample) {
-                next_tok = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
-            }
-            if (io.thinking_budget && !force_close) io.thinking_budget->on_token(next_tok);
+                if (do_sample) return xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
+                return next_tok;
+            });
             decode_steps += 1;
             pos += 1;
             gen.push_back(next_tok);
@@ -1106,7 +1125,8 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
                                     const SessionIO& io = {},
                                     SimpleLivePrefixState* live = nullptr,
                                     int mtp_k = 0) {
-    const bool use_mtp = (mtp_k > 0 && engine.cfg_.has_mtp &&
+    // MTP verify does not apply the thinking budget: a budgeted request decodes serially.
+    const bool use_mtp = (mtp_k > 0 && engine.cfg_.has_mtp && !io.thinking_budget &&
                           xe2::structured_spec_allowed(io.structured) && !sp.reports_logprobs());
     int cached_tokens = 0;
     int miss_pos = -1;
@@ -1160,14 +1180,14 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
                              false);
         if (live) live->tokens.insert(live->tokens.end(), prompt.begin() + pos, prompt.begin() + pos + chunk);
         if (is_last) {
-            if (!do_sample) {
-                first_tok = prefill_out_toks[chunk - 1];
-            } else if (use_gpu_topk) {
-                engine.read_topk_logits(1, sp.top_k, tk_vals.data(), tk_idxs.data());
-                first_tok = sampler.sample_from_topk(tk_vals.data(), tk_idxs.data(), sp.top_k, sp);
-            } else {
-                first_tok = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
-            }
+            first_tok = budgeted_token(io, [&] {
+                if (!do_sample) return prefill_out_toks[chunk - 1];
+                if (use_gpu_topk) {
+                    engine.read_topk_logits(1, sp.top_k, tk_vals.data(), tk_idxs.data());
+                    return sampler.sample_from_topk(tk_vals.data(), tk_idxs.data(), sp.top_k, sp);
+                }
+                return xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
+            });
             if (use_mtp) {
                 for (int i = 0; i < chunk - 1; ++i) mtp_tok_buf[i] = prompt[pos + i + 1];
                 mtp_tok_buf[chunk - 1] = first_tok;
@@ -1408,7 +1428,7 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
         k_limit = std::min(k_limit, std::max(0, engine.max_seq_ - pos - 2));
         k_limit = std::min(k_limit, engine.max_decode_batch_ - 1);
         xe2::DraftTree tree;
-        if (k_limit > 0) tree = drafter.propose(k_limit);
+        if (k_limit > 0 && !io.budget_blocks_drafts()) tree = drafter.propose(k_limit);
         int k = tree.num_draft;
         if (k > 0) {
             std::vector<int> v_toks(1 + k), v_pos(1 + k), next_toks(1 + k);
@@ -1500,14 +1520,16 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
             engine.forward_batch(&cur_tok, &pos, 1, &next_tok, true,
                                  (do_sample && !gpu_tk) ? logits_host.data() : nullptr, false);
             if (live) live->tokens.push_back(cur_tok);
-            if (gpu_tk) {
-                float tk_v[64];
-                int   tk_i[64];
-                engine.read_topk_logits(1, sp.top_k, tk_v, tk_i);
-                next_tok = sampler.sample_from_topk(tk_v, tk_i, sp.top_k, sp);
-            } else if (do_sample) {
-                next_tok = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
-            }
+            next_tok = budgeted_token(io, [&] {
+                if (gpu_tk) {
+                    float tk_v[64];
+                    int   tk_i[64];
+                    engine.read_topk_logits(1, sp.top_k, tk_v, tk_i);
+                    return sampler.sample_from_topk(tk_v, tk_i, sp.top_k, sp);
+                }
+                if (do_sample) return xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
+                return next_tok;
+            });
             decode_steps += 1;
             pos += 1;
             gen.push_back(next_tok);
@@ -1581,6 +1603,7 @@ static int run_qwen3_dflash2_session(xe2::Qwen3HybridEngine& engine,
                                      const std::string& dump_logits_path,
                                      const SessionIO& io = {},
                                      SimpleLivePrefixState* live = nullptr) {
+    require_no_thinking_budget(io, "Qwen3.5 DFlash-2 verify");
     int cached_tokens = 0;
     int miss_pos = -1;
     std::string miss_reason;
@@ -1955,7 +1978,9 @@ static int run_inkling2_session(xe2::Inkling2Engine& engine,
                              need_logits ? logits_host.data() : nullptr,
                              false, false);
         if (is_last) {
-            first_tok = do_sample ? xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids) : out_tok;
+            first_tok = budgeted_token(io, [&] {
+                return do_sample ? xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids) : out_tok;
+            });
         }
         pos += chunk;
     }
@@ -1997,7 +2022,7 @@ static int run_inkling2_session(xe2::Inkling2Engine& engine,
         int k_limit = std::min(suffix_k, remaining - 1);
         k_limit = std::min(k_limit, std::max(0, engine.max_seq_ - pos - 2));
         xe2::DraftTree tree;
-        if (k_limit > 0) tree = drafter.propose(k_limit);
+        if (k_limit > 0 && !io.budget_blocks_drafts()) tree = drafter.propose(k_limit);
         int k = tree.num_draft;
         if (k > 0) {
             std::vector<int> v_toks(1 + k), v_pos(1 + k), next_toks(1 + k);
@@ -2056,7 +2081,9 @@ static int run_inkling2_session(xe2::Inkling2Engine& engine,
             int next_tok = 0;
             engine.forward_batch(&cur_tok, &pos, 1, &next_tok, false,
                                  do_sample ? logits_host.data() : nullptr, false, false);
-            if (do_sample) next_tok = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
+            next_tok = budgeted_token(io, [&] {
+                return do_sample ? xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids) : next_tok;
+            });
             decode_steps += 1;
             pos += 1;
             gen.push_back(next_tok);
@@ -2101,6 +2128,7 @@ static int run_inkling2_dspark_session(xe2::Inkling2Engine& engine,
                                        const xe2::SamplingParams& sp,
                                        const std::string& dump_logits_path,
                                        const SessionIO& io = {}) {
+    require_no_thinking_budget(io, "Inkling-2 DSpark verify");
     engine.reset_state();
     auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
     const int vocab_size = engine.cfg_.unpadded_vocab_size;
@@ -2589,8 +2617,7 @@ public:
             : req(r), on_token(std::move(cb)), sampler(r.sampling, r.prompt_ids) {
             // top_k 0 (disabled) or > 64 must not be silently truncated to the top 64 candidates.
             full_vocab = (r.structured != nullptr) || (r.sampling.needs_cpu_selection() && !r.sampling.uses_gpu_topk());
-            thinking_budget = xe2::ThinkingBudget(r.thinking_token_budget, r.starts_in_thinking,
-                                                  r.thinking_open_id, r.thinking_close_id, r.thinking_tool_call_id);
+            thinking_budget = r.thinking_budget;
         }
     };
 
@@ -4311,7 +4338,7 @@ static int run_qwen4_session(EngineT& engine,
             if (io.structured) {
                 engine.read_all_logits(logits_host.data(), M_ver);
                 const auto verdict = xe2::verify_structured_draft_tokens(sampler, logits_host.data(), vocab_size,
-                    draft_toks.data(), k_want, sp, *io.structured, eos_ids, io.thinking_budget);
+                    draft_toks.data(), k_want, sp, *io.structured, eos_ids, io.thinking_budget.get());
                 n_acc = verdict.accepted;
                 bonus = verdict.bonus;
             } else if (!do_sample) {
@@ -4665,7 +4692,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
             }
             if (io.structured) {
                 first_tok = xe2::verify_structured_draft_tokens(sampler, logits_host.data(), vocab_size, nullptr, 0,
-                    sp, *io.structured, eos_ids, io.thinking_budget).bonus;
+                    sp, *io.structured, eos_ids, io.thinking_budget.get()).bonus;
             } else if (!do_sample) {
                 first_tok = out_tok;
             } else if (use_gpu_topk) {
@@ -4786,7 +4813,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
             if (io.structured) {
                 engine.read_all_logits(logits_host.data(), 1);
                 next_tok = xe2::verify_structured_draft_tokens(sampler, logits_host.data(), vocab_size, nullptr, 0,
-                    sp, *io.structured, eos_ids, io.thinking_budget).bonus;
+                    sp, *io.structured, eos_ids, io.thinking_budget.get()).bonus;
             } else if (use_gpu_topk) {
                 engine.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
                 next_tok = sampler.sample_from_topk(topk_vals.data(), topk_idxs.data(), 64, sp);
@@ -4926,7 +4953,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
         if (io.structured) {
             engine.read_all_logits(logits_host.data(), m_ver);
             const auto verdict = xe2::verify_structured_draft_tokens(sampler, logits_host.data(), vocab_size,
-                draft_toks.data(), k, sp, *io.structured, eos_ids, io.thinking_budget);
+                draft_toks.data(), k, sp, *io.structured, eos_ids, io.thinking_budget.get());
             n_acc = verdict.accepted;
             bonus = verdict.bonus;
         } else if (!do_sample) {
@@ -6233,6 +6260,19 @@ static int run_main(int argc, char** original_argv) {
     // Helper for streaming text CLI output (--chat / --prompt)
     auto make_cli_io = [&](Tokenizer::StreamDecoder*& out_dec) -> SessionIO {
         SessionIO io;
+        if (thinking_token_budget >= 0) {
+            ChatTemplateOptions cli_copt;
+            cli_copt.add_generation_prompt = true;
+            cli_copt.enable_thinking = enable_thinking;
+            cli_copt.effort = enable_thinking ? default_reasoning_effort : ThinkEffort::Off;
+            const PromptReasoning cli_pr = chat_text.empty() ? PromptReasoning::None
+                                                             : tok.chat_prompt_reasoning(model_type, cli_copt);
+            const xe2::ThinkingBudget tb = request_thinking_budget(tok, model_type, cli_pr, thinking_token_budget);
+            std::string err;
+            if (!xe2::thinking_budget_supported(tb, /*path_enforces=*/true, model_type, err))
+                throw std::invalid_argument("--thinking-token-budget: " + err);
+            if (tb.enabled()) io.thinking_budget = std::make_shared<xe2::ThinkingBudget>(tb);
+        }
         if (text_mode && !print_token_ids) {
             io.print_tokens = false;
             out_dec = new Tokenizer::StreamDecoder(tok, /*skip_special=*/true);
@@ -6330,6 +6370,7 @@ static int run_main(int argc, char** original_argv) {
             hcfg.default_thinking = enable_thinking;
             hcfg.default_reasoning_effort = default_reasoning_effort;
             hcfg.default_thinking_token_budget = thinking_token_budget;
+            hcfg.thinking_budget_enforced = true;
             hcfg.api_key = api_key;
             hcfg.idle_exit_seconds = idle_exit_seconds;
             hcfg.version = XE_SERVE_VERSION;
@@ -6374,9 +6415,6 @@ static int run_main(int argc, char** original_argv) {
             return serve_or_repl(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
                 GenerateStats st;
                 SessionIO io = make_server_io(req, std::move(cb), st);
-                xe2::ThinkingBudget tb(req.thinking_token_budget, req.starts_in_thinking,
-                                       req.thinking_open_id, req.thinking_close_id, req.thinking_tool_call_id);
-                if (tb.enabled()) io.thinking_budget = &tb;
                 Qwen4PromptVision vision(vision_enc.get(), req.prompt_ids, req.images);
                 run_qwen4_any(tp_engine, dflash.get(), dflash_k, suffix_k, req.prompt_ids, chunk, req.max_tokens,
                               mtp_k, req.stop_on_eos, eos_ids, req.sampling, "", io, &prefix_cache, &live_state,
@@ -6386,17 +6424,6 @@ static int run_main(int argc, char** original_argv) {
         }
         Tokenizer::StreamDecoder* dec = nullptr;
         SessionIO io = make_cli_io(dec);
-        ChatTemplateOptions cli_copt;
-        cli_copt.add_generation_prompt = true;
-        cli_copt.enable_thinking = enable_thinking;
-        cli_copt.effort = enable_thinking ? default_reasoning_effort : ThinkEffort::Off;
-        const PromptReasoning cli_prompt_reasoning = chat_text.empty() ? PromptReasoning::None : tok.chat_prompt_reasoning(model_type, cli_copt);
-        const bool cli_starts_think = cli_prompt_reasoning == PromptReasoning::Open;
-        Tokenizer::ReasoningSplitter cli_rs(model_type, cli_prompt_reasoning);
-        xe2::ThinkingBudget cli_tb(thinking_token_budget, cli_starts_think,
-                                   cli_rs.start_tag().empty() ? -1 : tok.token_to_id(cli_rs.start_tag()),
-                                   cli_rs.end_tag().empty() ? -1 : tok.token_to_id(cli_rs.end_tag()));
-        if (cli_tb.enabled()) io.thinking_budget = &cli_tb;
         Qwen4PromptVision vision(vision_enc.get(), prompt, cli_images);
         int rc = run_qwen4_any(tp_engine, dflash.get(), dflash_k, suffix_k, prompt, chunk, max_tokens,
                                mtp_k, stop_on_eos, eos_ids, sp, dump_logits_path, io,
@@ -6503,12 +6530,13 @@ static int run_main(int argc, char** original_argv) {
                 hcfg.prefix_cache = prefix_cache_enabled;
                 hcfg.max_body_bytes = (size_t)max_body_mb * 1024ULL * 1024ULL;
                 hcfg.drafter = "dflash";
+                hcfg.thinking_budget_enforced = true; // budgeted requests take the serial session
                 SimpleLivePrefixState live_state;
                 SimpleLivePrefixState* live_ptr = prefix_cache_enabled ? &live_state : nullptr;
                 return serve_or_repl(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
                     GenerateStats st;
                     SessionIO io = make_server_io(req, std::move(cb), st);
-                    if (!xe2::structured_spec_allowed(io.structured) || req.sampling.reports_logprobs())
+                    if (!xe2::structured_spec_allowed(io.structured) || req.sampling.reports_logprobs() || io.thinking_budget)
                         run_qwen3_hybrid_session(engine, req.prompt_ids, chunk, req.max_tokens,
                             0, req.stop_on_eos, eos_ids, req.sampling, "", io, live_ptr, 0);
                     else
@@ -6519,8 +6547,10 @@ static int run_main(int argc, char** original_argv) {
             }
             Tokenizer::StreamDecoder* dec = nullptr;
             SessionIO io = make_cli_io(dec);
-            int rc = run_qwen3_dflash2_session(engine, dflash2, prompt, chunk, max_tokens,
-                                               draft_k, stop_on_eos, eos_ids, sp, dump_logits_path, io);
+            int rc = io.thinking_budget
+                ? run_qwen3_hybrid_session(engine, prompt, chunk, max_tokens, 0, stop_on_eos, eos_ids, sp, dump_logits_path, io)
+                : run_qwen3_dflash2_session(engine, dflash2, prompt, chunk, max_tokens,
+                                            draft_k, stop_on_eos, eos_ids, sp, dump_logits_path, io);
             finish_cli_io(dec);
             return rc;
         }
@@ -6529,6 +6559,7 @@ static int run_main(int argc, char** original_argv) {
             hcfg.prefix_cache = prefix_cache_enabled;
             hcfg.max_body_bytes = (size_t)max_body_mb * 1024ULL * 1024ULL;
             hcfg.drafter = (mtp_k > 0) ? "mtp" : "none";
+            hcfg.thinking_budget_enforced = true;
             SimpleLivePrefixState live_state;
             SimpleLivePrefixState* live_ptr = prefix_cache_enabled ? &live_state : nullptr;
             return serve_or_repl(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
@@ -6642,10 +6673,12 @@ static int run_main(int argc, char** original_argv) {
         if (dspark_k > 0) {
             xe2::Inkling2DSparkDrafter dspark(engine, kernel_dir, model_dir);
             if (serve_mode) {
-                return serve_or_repl(make_http_cfg(), tok, [&](const GenerateRequest& req, TokenCallback cb) {
+                auto hcfg = make_http_cfg();
+                hcfg.thinking_budget_enforced = true; // budgeted requests take the serial session
+                return serve_or_repl(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
                     GenerateStats st;
                     SessionIO io = make_server_io(req, std::move(cb), st);
-                    if (io.structured || req.sampling.reports_logprobs())
+                    if (io.structured || req.sampling.reports_logprobs() || io.thinking_budget)
                         run_inkling2_session(engine, req.prompt_ids, chunk, req.max_tokens,
                             0, req.stop_on_eos, eos_ids, req.sampling, "", io);
                     else
@@ -6656,13 +6689,17 @@ static int run_main(int argc, char** original_argv) {
             }
             Tokenizer::StreamDecoder* dec = nullptr;
             SessionIO io = make_cli_io(dec);
-            int rc = run_inkling2_dspark_session(engine, dspark, prompt, chunk, max_tokens,
-                                                 dspark_k, stop_on_eos, eos_ids, sp, dump_logits_path, io);
+            int rc = io.thinking_budget
+                ? run_inkling2_session(engine, prompt, chunk, max_tokens, 0, stop_on_eos, eos_ids, sp, dump_logits_path, io)
+                : run_inkling2_dspark_session(engine, dspark, prompt, chunk, max_tokens,
+                                              dspark_k, stop_on_eos, eos_ids, sp, dump_logits_path, io);
             finish_cli_io(dec);
             return rc;
         }
         if (serve_mode) {
-            return serve_or_repl(make_http_cfg(), tok, [&](const GenerateRequest& req, TokenCallback cb) {
+            auto hcfg = make_http_cfg();
+            hcfg.thinking_budget_enforced = true;
+            return serve_or_repl(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
                 GenerateStats st;
                 SessionIO io = make_server_io(req, std::move(cb), st);
                 run_inkling2_session(engine, req.prompt_ids, chunk, req.max_tokens,
@@ -6792,6 +6829,7 @@ static int run_main(int argc, char** original_argv) {
         if (serve_mode) {
             auto hcfg = make_http_cfg();
             hcfg.max_concurrent = max_concurrent;
+            hcfg.thinking_budget_enforced = true;
         hcfg.max_body_bytes = (size_t)max_body_mb * 1024ULL * 1024ULL;
             xe2::Q4PrefixCache prefix_cache(prefix_cache_enabled, prefix_cache_mb);
             hcfg.prefix_cache = prefix_cache.enabled();
@@ -6847,9 +6885,6 @@ static int run_main(int argc, char** original_argv) {
             return serve_or_repl(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
                 GenerateStats st;
                 SessionIO io = make_server_io(req, std::move(cb), st);
-                xe2::ThinkingBudget tb(req.thinking_token_budget, req.starts_in_thinking,
-                                       req.thinking_open_id, req.thinking_close_id, req.thinking_tool_call_id);
-                if (tb.enabled()) io.thinking_budget = &tb;
                 Qwen4PromptVision vision(vision_enc.get(), req.prompt_ids, req.images);
                 run_qwen4_any(engine, dflash.get(), dflash_k, suffix_k, req.prompt_ids, chunk, req.max_tokens,
                               mtp_k, req.stop_on_eos, eos_ids, req.sampling, "", io, &prefix_cache, &live_state,
@@ -6859,17 +6894,6 @@ static int run_main(int argc, char** original_argv) {
         }
         Tokenizer::StreamDecoder* dec = nullptr;
         SessionIO io = make_cli_io(dec);
-        ChatTemplateOptions cli_copt;
-        cli_copt.add_generation_prompt = true;
-        cli_copt.enable_thinking = enable_thinking;
-        cli_copt.effort = enable_thinking ? default_reasoning_effort : ThinkEffort::Off;
-        const PromptReasoning cli_prompt_reasoning = chat_text.empty() ? PromptReasoning::None : tok.chat_prompt_reasoning(model_type, cli_copt);
-        const bool cli_starts_think = cli_prompt_reasoning == PromptReasoning::Open;
-        Tokenizer::ReasoningSplitter cli_rs(model_type, cli_prompt_reasoning);
-        xe2::ThinkingBudget cli_tb(thinking_token_budget, cli_starts_think,
-                                   cli_rs.start_tag().empty() ? -1 : tok.token_to_id(cli_rs.start_tag()),
-                                   cli_rs.end_tag().empty() ? -1 : tok.token_to_id(cli_rs.end_tag()));
-        if (cli_tb.enabled()) io.thinking_budget = &cli_tb;
         Qwen4PromptVision vision(vision_enc.get(), prompt, cli_images);
         int rc = run_qwen4_any(engine, dflash.get(), dflash_k, suffix_k, prompt, chunk, max_tokens,
                                mtp_k, stop_on_eos, eos_ids, sp, dump_logits_path, io,
@@ -6900,12 +6924,10 @@ static int run_main(int argc, char** original_argv) {
             // position 0, which clears the recurrent state; no prefix cache (prefix_cache stays false).
             auto hcfg = make_http_cfg();
             hcfg.max_body_bytes = (size_t)max_body_mb * 1024ULL * 1024ULL;
+            hcfg.thinking_budget_enforced = true;
             return serve_or_repl(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
                 GenerateStats st;
                 SessionIO io = make_server_io(req, std::move(cb), st);
-                xe2::ThinkingBudget tb(req.thinking_token_budget, req.starts_in_thinking,
-                                       req.thinking_open_id, req.thinking_close_id, req.thinking_tool_call_id);
-                if (tb.enabled()) io.thinking_budget = &tb;
                 run_llama_session(engine, req.prompt_ids, chunk, req.max_tokens, 0, req.stop_on_eos, eos_ids,
                                   req.sampling, "", io);
                 return st;
@@ -6913,16 +6935,6 @@ static int run_main(int argc, char** original_argv) {
         }
         Tokenizer::StreamDecoder* dec = nullptr;
         SessionIO io = make_cli_io(dec);
-        ChatTemplateOptions cli_copt;
-        cli_copt.add_generation_prompt = true;
-        cli_copt.enable_thinking = enable_thinking;
-        cli_copt.effort = enable_thinking ? default_reasoning_effort : ThinkEffort::Off;
-        const PromptReasoning cli_pr = chat_text.empty() ? PromptReasoning::None : tok.chat_prompt_reasoning(model_type, cli_copt);
-        Tokenizer::ReasoningSplitter cli_rs(model_type, cli_pr);
-        xe2::ThinkingBudget cli_tb(thinking_token_budget, cli_pr == PromptReasoning::Open,
-                                   tok.is_loaded() ? tok.token_to_id(cli_rs.start_tag()) : -1,
-                                   tok.is_loaded() ? tok.token_to_id(cli_rs.end_tag()) : -1);
-        if (cli_tb.enabled()) io.thinking_budget = &cli_tb;
         int rc = run_llama_session(engine, prompt, chunk, max_tokens, 0, stop_on_eos,
                                    eos_ids, sp, dump_logits_path, io);
         finish_cli_io(dec);
@@ -6938,7 +6950,9 @@ static int run_main(int argc, char** original_argv) {
         xe2::LlamaDenseEngine engine(l0, kernel_dir, model_dir, max_seq);
         if (no_graph) engine.use_graph_replay_ = false;
         if (serve_mode) {
-            return serve_or_repl(make_http_cfg(), tok, [&](const GenerateRequest& req, TokenCallback cb) {
+            auto hcfg = make_http_cfg();
+            hcfg.thinking_budget_enforced = true;
+            return serve_or_repl(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
                 GenerateStats st;
                 SessionIO io = make_server_io(req, std::move(cb), st);
                 run_llama_session(engine, req.prompt_ids, chunk, req.max_tokens,
@@ -6974,10 +6988,10 @@ static int run_main(int argc, char** original_argv) {
     if (!dflash_dir.empty()) g4_dflash = std::make_unique<xe2::Gemma4DFlashDrafter>(engine, kernel_dir, dflash_dir);
     std::unique_ptr<xe2::Gemma4MtpDrafter> g4_mtp;
     if (mtp_k > 0) g4_mtp = std::make_unique<xe2::Gemma4MtpDrafter>(engine, mtp_model_dir);
-    // Logprobs, --dump-logits and structured output under XE_NO_STRUCTURED_SPEC=1 use the serial path.
+    // Logprobs, --dump-logits, a thinking budget and structured output under XE_NO_STRUCTURED_SPEC=1 use the serial path.
     auto run_gemma4_any = [&](const std::vector<int>& p, int max_tok, bool stop_eos, const xe2::SamplingParams& s,
                               const std::string& dump_path, const SessionIO& io, SimpleLivePrefixState* live = nullptr) {
-        if (xe2::structured_spec_allowed(io.structured) && !s.reports_logprobs() && dump_path.empty()) {
+        if (xe2::structured_spec_allowed(io.structured) && !s.reports_logprobs() && dump_path.empty() && !io.thinking_budget) {
             if (g4_dflash) return run_gemma4_spec_session(engine, *g4_dflash, p, chunk, max_tok, dflash_k, stop_eos, eos_ids, s, io, live);
             if (g4_mtp) return run_gemma4_spec_session(engine, *g4_mtp, p, chunk, max_tok, mtp_k, stop_eos, eos_ids, s, io, live);
         }
@@ -6987,6 +7001,7 @@ static int run_main(int argc, char** original_argv) {
         auto hcfg = make_http_cfg();
         hcfg.prefix_cache = prefix_cache_enabled;
         hcfg.drafter = g4_mtp ? "mtp" : (g4_dflash ? "dflash" : "none");
+        hcfg.thinking_budget_enforced = true; // budgeted requests take the serial session
         SimpleLivePrefixState live_state;
         SimpleLivePrefixState* live_ptr = prefix_cache_enabled ? &live_state : nullptr;
         return serve_or_repl(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {

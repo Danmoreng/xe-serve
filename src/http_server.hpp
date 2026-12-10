@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -40,10 +41,9 @@ struct GenerateRequest {
     std::function<void()> on_start;
     // Reports each token counted in completion_tokens, before EOS or socket handling.
     std::function<void()> on_generated_token;
-    // Opt-in hard token budget for reasoning blocks (RFC #24); -1 = uncapped.
-    int thinking_token_budget = -1;
-    bool starts_in_thinking = false;
-    int thinking_open_id = -1;
+    // Opt-in hard token budget for reasoning blocks (RFC #24), in its starting state; Disabled = uncapped.
+    // Built by request_thinking_budget. Each session works on its own copy.
+    xe2::ThinkingBudget thinking_budget;
     int thinking_close_id = -1;
     // Tool requests on <think> families: the <tool_call> token, which also ends a reasoning block; -1 = none.
     int thinking_tool_call_id = -1;
@@ -105,6 +105,9 @@ struct HttpServerConfig {
     bool default_thinking = true;
     ThinkEffort default_reasoning_effort = ThinkEffort::High;
     int default_thinking_token_budget = -1;
+    // Set by a serve path whose sessions apply GenerateRequest::thinking_budget. Off, a positive budget is
+    // refused with HTTP 400 (xe2::thinking_budget_supported) instead of being ignored.
+    bool thinking_budget_enforced = false;
     // Empty = no authentication. Otherwise every route except GET /health, GET /v1/health and CORS
     // preflight requires "Authorization: Bearer <api_key>" or "x-api-key: <api_key>" (--api-key / XE_API_KEY / XE_SERVE_API_KEY).
     std::string api_key;
@@ -137,6 +140,26 @@ struct HttpServerConfig {
     VisionProbeFn vision_probe;
     std::string version = XE_SERVE_VERSION;
 };
+
+// A request's reasoning budget in its starting state: `budget` (-1 = none) on the family's reasoning block, starting
+// where the prompt leaves the reasoning. The one constructor for the HTTP request path, the REPL and CLI prompts.
+inline xe2::ThinkingBudget request_thinking_budget(const Tokenizer& tok, const std::string& family,
+                                                   PromptReasoning prompt, int budget, int tool_call_id = -1) {
+    return xe2::ThinkingBudget(budget, prompt == PromptReasoning::Open, tok.reasoning_block(family), tool_call_id);
+}
+
+// --thinking-token-budget is the default of every request, so a value the serve path cannot apply fails at startup
+// instead of turning every request into an HTTP 400. Throws std::invalid_argument.
+inline void check_default_thinking_budget(const HttpServerConfig& cfg, const Tokenizer& tok) {
+    ChatTemplateOptions opt;
+    opt.enable_thinking = cfg.default_thinking;
+    opt.effort = cfg.default_reasoning_effort;
+    const xe2::ThinkingBudget probe = request_thinking_budget(tok, cfg.model_family,
+        tok.chat_prompt_reasoning(cfg.model_family, opt), cfg.default_thinking_token_budget);
+    std::string err;
+    if (!xe2::thinking_budget_supported(probe, cfg.thinking_budget_enforced, cfg.model_family, err))
+        throw std::invalid_argument("--thinking-token-budget: " + err);
+}
 
 int run_openai_http_server(
     const HttpServerConfig& cfg,

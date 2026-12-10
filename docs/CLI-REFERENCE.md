@@ -92,7 +92,7 @@ This reference covers the user-facing `xe-serve` command line. Values and defaul
 | `--print-tokens` | off | Print numeric token IDs instead of decoded text in CLI output. |
 | `--think` / `--no-think` | default thinking on | Enable/disable reasoning markup where the model supports it. |
 | `--reasoning-effort <tier>` / `--thinking <tier>` | default `high` | Canonical tiers are `off`, `low`, `high`, and `xhigh`. Accepted aliases are `none`/`false`/`0`/`disabled` for off, `minimal` for low, `medium` for high, and `max`/`ultra` for xhigh; parsing is case-insensitive and ignores whitespace. |
-| `--thinking-token-budget <N>` | default `-1` unlimited | Force end-of-thinking after `N` reasoning tokens; `0` disables thinking. Values below `-1` fail. |
+| `--thinking-token-budget <N>` | default `-1` unlimited | Force end-of-thinking after `N` reasoning tokens; `0` disables thinking. Values below `-1` fail, and so does a positive `N` on a checkpoint whose vocabulary has no single-token reasoning tags (Llama-3). A request's own budget overrides it; one the server cannot apply is an HTTP 400. |
 | `--greedy` / `--no-greedy` | model default | Force greedy decoding or allow the model/specified sampler. |
 | `--temp <T>` | model `generation_config.json` default | Temperature; must be `>= 0`, where `0` is greedy. |
 | `--top-p <P>` | model default | Nucleus probability in `(0, 1]`. |

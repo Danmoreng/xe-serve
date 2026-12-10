@@ -75,6 +75,8 @@ A tool call can end a reasoning block when it starts inside the block (`#48`). `
 
 `--thinking-token-budget` uses `src/thinking_budget.hpp`. Accepted request aliases include direct names and reasoning/chat-template-kwargs variants; parse integers strictly. Budget zero disables thinking. The scheduler uses forced-close injection after the budget and must maintain exact speculative parity.
 
+A budget is applied or refused, never ignored. `prepare_openai_request` builds `GenerateRequest::thinking_budget` with `request_thinking_budget` (family block tokens from `Tokenizer::reasoning_block`) and calls `xe2::thinking_budget_supported`. A positive budget is a 400 unless the serve path set `HttpServerConfig::thinking_budget_enforced` and the vocabulary has a single-token close tag. `make_server_io` copies the budget into `SessionIO`; serial steps go through `ThinkingBudget::step` (`budgeted_token` in `src/main.cpp`). A new engine or session sets the flag only once every route it can take applies the budget: either verify it with `apply_verify`, or route budgeted requests to the serial session (`require_no_thinking_budget` guards the speculative sessions that do not). Gemma-4 thought blocks can reopen (`ReasoningBlock::reopens`), and the `thought\n` header after `<|channel>` is never cut (`open_tail`). Test with `tests/test_thinking_budget_families_cpu.cpp`.
+
 ## Tool calling
 
 `parse_tools_and_choice` validates schemas before prompt rendering. Family capability is delegated to the tokenizer (`Tokenizer::supports_tool_calling`); do not accept a tool schema and then discover midstream that the family cannot represent it.
