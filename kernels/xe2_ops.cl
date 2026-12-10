@@ -3878,3 +3878,110 @@ kernel void nh_router_sigmoid_topk(
         }
     }
 }
+
+// ============================================================================
+// NemotronH prompt-chunk kernels: M tokens per launch with the per-token arithmetic of the step kernels above
+// (same operand order, same FP32 operations), so a chunk gives the bits of M serial steps.
+// ============================================================================
+
+// Causal depthwise conv + bias + SiLU over M tokens. Row m reads its K-1 left neighbours from x (rows m-K+1..m-1)
+// or, before the chunk start, from `state` (row K-1+src). `state` is not written; run
+// nh_mamba_conv_state_chunk_bf16 after this kernel.
+// Grid: (ceil(C / 256), M, 1), Local: (256, 1, 1)
+kernel void nh_mamba_conv_silu_chunk_bf16(
+    global const ushort* restrict x,      // [M, x_stride] BF16 (first C columns: the xBC slice)
+    global const ushort* restrict state,  // [K-1, C] BF16 (history before row 0, oldest first)
+    global const ushort* restrict w,      // [C, K] BF16
+    global const ushort* restrict bias,   // [C] BF16
+    global ushort*       restrict out,    // [M, C] BF16
+    const int C,
+    const int K,
+    const int x_stride
+) {
+    const int c = (int)get_global_id(0);
+    const int m = (int)get_group_id(1);
+    if (c >= C) return;
+    float acc = bf16_to_f32(bias[c]);
+    for (int j = 0; j < K - 1; ++j) {
+        const int src = m - (K - 1) + j;
+        const ushort hv = (src >= 0) ? x[(long)src * x_stride + c] : state[(long)(K - 1 + src) * C + c];
+        acc = fma(bf16_to_f32(w[(long)c * K + j]), bf16_to_f32(hv), acc);
+    }
+    acc = fma(bf16_to_f32(w[(long)c * K + K - 1]), bf16_to_f32(x[(long)m * x_stride + c]), acc);
+    out[(long)m * C + c] = f32_to_bf16(acc / (1.0f + exp(-acc)));
+}
+
+// Conv history after M tokens: state row j <- token M-(K-1)+j (from x, or the old state row M+j before the chunk).
+// Rows ascend, so old row M+j is read before any write reaches it.
+// Grid: (ceil(C / 256), 1, 1), Local: (256, 1, 1)
+kernel void nh_mamba_conv_state_chunk_bf16(
+    global const ushort* restrict x,      // [M, x_stride] BF16
+    global ushort*       restrict state,  // [K-1, C] BF16
+    const int C,
+    const int K,
+    const int x_stride,
+    const int M
+) {
+    const int c = (int)get_global_id(0);
+    if (c >= C) return;
+    for (int j = 0; j < K - 1; ++j) {
+        const int src = M - (K - 1) + j;
+        state[(long)j * C + c] = (src >= 0) ? x[(long)src * x_stride + c] : state[(long)(M + j) * C + c];
+    }
+}
+
+// Mamba-2 selective-state scan over M tokens, in token order, with the math of nh_mamba_ssm_step_bf16 per token.
+// The work-item keeps its 16-lane slice of s[h][p][:] in registers for the whole chunk (N <= 128).
+// Grid: (H, P / 8, 1), Local: (128, 1, 1)
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void nh_mamba_ssm_chunk_bf16(
+    global const ushort* restrict xbc,     // [M, xbc_stride] BF16 (conv output: x | B | C)
+    global const ushort* restrict dt_raw,  // [M, dt_stride] BF16 (dt slice of in_proj's output)
+    global const ushort* restrict dt_bias, // [H] BF16
+    global const ushort* restrict A_log,   // [H] BF16
+    global const ushort* restrict Dskip,   // [H] BF16
+    global float*        restrict ssm,     // [H, P, N] FP32
+    global ushort*       restrict y,       // [M, H*P] BF16
+    const int H, const int P, const int G, const int N,
+    const float dt_min, const float dt_max,
+    const int xbc_stride, const int dt_stride, const int M
+) {
+    const int h = (int)get_group_id(0);
+    const int p = (int)get_group_id(1) * 8 + (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    if (p >= P) return;
+    const int nj = N >> 4;
+    const float dtb = bf16_to_f32(dt_bias[h]);
+    const float negA = -exp(bf16_to_f32(A_log[h]));
+    const float dsk = bf16_to_f32(Dskip[h]);
+    const int g = h / (H / G);
+    global float* s = ssm + ((long)h * P + p) * N;
+    float sr[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) sr[j] = (j < nj) ? s[lane + 16 * j] : 0.0f;
+    for (int m = 0; m < M; ++m) {
+        const float v = bf16_to_f32(dt_raw[(long)m * dt_stride + h]) + dtb;
+        float dt = (v > 20.0f) ? v : log1p(exp(v));
+        dt = fmin(fmax(dt, dt_min), dt_max);
+        const float dA = exp(dt * negA);
+        global const ushort* row = xbc + (long)m * xbc_stride;
+        const float xv = bf16_to_f32(row[(long)h * P + p]);
+        global const ushort* Bg = row + (long)H * P + (long)g * N;
+        global const ushort* Cg = row + (long)H * P + (long)G * N + (long)g * N;
+        const float dtx = dt * xv;
+        float acc = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            if (j < nj) {
+                const int n = lane + 16 * j;
+                const float sn = fma(sr[j], dA, dtx * bf16_to_f32(Bg[n]));
+                sr[j] = sn;
+                acc = fma(sn, bf16_to_f32(Cg[n]), acc);
+            }
+        }
+        acc = sub_group_reduce_add(acc);
+        if (lane == 0) y[(long)m * H * P + (long)h * P + p] = f32_to_bf16(fma(dsk, xv, acc));
+    }
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) if (j < nj) s[lane + 16 * j] = sr[j];
+}

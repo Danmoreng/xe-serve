@@ -5829,9 +5829,9 @@ static int run_main(int argc, char** original_argv) {
         const char* lora = std::getenv("XE_LORA");
         if (lora && *lora) throw std::runtime_error("nemotron_h: --lora / XE_LORA is not supported");
     }
-    if (!qwen4_moe_type && !qwen3_hybrid_type && !gemma4_chunk_type && prefill_chunk > 128) {
+    if (!qwen4_moe_type && !qwen3_hybrid_type && !gemma4_chunk_type && model_type != "nemotron_h" && prefill_chunk > 128) {
         // Gemma-4 validates the chunk in the engine (E4B up to 4096, the other Gemma-4 models 128).
-        throw std::runtime_error("--prefill-chunk > 128 is only supported on qwen4_moe, qwen3_5 and Gemma-4 E4B");
+        throw std::runtime_error("--prefill-chunk > 128 is only supported on qwen4_moe, qwen3_5, nemotron_h and Gemma-4 E4B");
     }
     xe2::Q4KvQuant kv_quant = xe2::Q4KvQuant::Bf16;
     if (kv_quant_str == "int8") kv_quant = xe2::Q4KvQuant::Int8;
@@ -6857,7 +6857,9 @@ static int run_main(int argc, char** original_argv) {
         if (no_graph) engine.use_graph_replay_ = false;
         Tokenizer::StreamDecoder* dec = nullptr;
         SessionIO io = make_cli_io(dec);
-        int rc = run_llama_session(engine, prompt, (prefill_chunk > 0) ? prefill_chunk : 128, max_tokens, 0, stop_on_eos,
+        // The engine splits a forward into kMaxChunk-row passes; --prefill-chunk 1 runs the prompt one decode step per token.
+        int rc = run_llama_session(engine, prompt, (prefill_chunk > 0) ? prefill_chunk : xe2::NemotronHEngine::kMaxChunk,
+                                   max_tokens, 0, stop_on_eos,
                                    eos_ids, sp, dump_logits_path, io);
         finish_cli_io(dec);
         return rc;

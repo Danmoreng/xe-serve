@@ -4,6 +4,9 @@
 // GPU test: NemotronH routed relu^2 expert chain on xebit4_mixed weights (docs/QUANTIZING-MODELS.md 1.7), decode and
 // verify shapes M = 1..16, real geometry (H = 2688, I = 1856 padded to Ip = 1920, E = 128, top_k = 6):
 //   qwen4_fwht128_bf16 (K = H) -> nh_moe_x4_up_relu2_prerot -> qwen4_fwht128_bf16 (K = Ip) -> qwen4_moe_x4_down_red_prerot
+// and the prompt-chunk chain (pairs sorted by expert into 16-pair tiles; sorted rows checked in pair order via InvPerm):
+//   qwen4_moe_bucket_slm_hist/scatter -> nh_moe_x4_up_relu2_xmx_tile -> qwen4_fwht128_bf16 -> nh_moe_x4_down_xmx_tile
+//   -> nh_moe_reduce_sorted_bf16
 // Synthetic random weights, no checkpoint needed. Each kernel is checked on its own GPU input against a double-precision
 // CPU reference. The FP32 accumulation on the GPU is allowed to differ from the double value by at most
 // 1e-5 x the absolute-term sum of that dot product; every output must be the BF16 rounding of some value in that
@@ -145,6 +148,11 @@ int main(int argc, char** argv) {
     ze_kernel_handle_t k_fwht = rt.get_kernel(mod, "qwen4_fwht128_bf16");
     ze_kernel_handle_t k_up = rt.get_kernel(mod, "nh_moe_x4_up_relu2_prerot");
     ze_kernel_handle_t k_down = rt.get_kernel(mod, "qwen4_moe_x4_down_red_prerot");
+    ze_kernel_handle_t k_hist = rt.get_kernel(mod, "qwen4_moe_bucket_slm_hist");
+    ze_kernel_handle_t k_scat = rt.get_kernel(mod, "qwen4_moe_bucket_slm_scatter");
+    ze_kernel_handle_t k_up_t = rt.get_kernel(mod, "nh_moe_x4_up_relu2_xmx_tile");
+    ze_kernel_handle_t k_down_t = rt.get_kernel(mod, "nh_moe_x4_down_xmx_tile");
+    ze_kernel_handle_t k_red = rt.get_kernel(mod, "nh_moe_reduce_sorted_bf16");
     std::printf("device %d, kernels from %s\n", dev, kdir.c_str());
 
     constexpr int H = 2688, I = 1856, Ip = 1920, E = 128, TOPK = 6, MMAX = 16;
@@ -214,6 +222,43 @@ int main(int argc, char** argv) {
         return r;
     };
 
+    // Grouped (prefill) chain: pairs bucket-sorted by expert into tiles of <= 16 rows, one weight read per tile,
+    // then a reduce in pair order. Sorted rows are mapped back to pair order through InvPerm before checking.
+    constexpr int kTile = 16;
+    const int max_tiles = MMAX * TOPK / kTile + E + 1;
+    void* dCnt = d.alloc((size_t)(E + 1) * 4);
+    void* dTiles = d.alloc((size_t)max_tiles * 3 * 4);
+    void* dNT = d.alloc(4);
+    void* dPerm = d.alloc((size_t)MMAX * TOPK * 4);
+    void* dInv = d.alloc((size_t)MMAX * TOPK * 4);
+    void* dY = d.alloc((size_t)MMAX * TOPK * H * 2);
+    auto run_grouped = [&](int M, const std::vector<int>& id) {
+        rt.h2d(dIds, id.data(), (size_t)M * TOPK * 4);
+        rt.sync();
+        const int P = M * TOPK;
+        rt.launch(k_fwht, (uint32_t)(H / 128), (uint32_t)M, 1u, 16u, 1u, 1u, dX, dSH, dXr, H);
+        rt.launch(k_hist, 1u, 1u, 1u, 256u, 1u, 1u, dIds, dCnt, E, P);
+        rt.launch(k_scat, 1u, 1u, 1u, 256u, 1u, 1u, dIds, dCnt, dTiles, dNT, dPerm, dInv, E, P, kTile);
+        rt.launch(k_up_t, (uint32_t)(Ip / 64), (uint32_t)(P / kTile + E + 1), 1u, 64u, 1u, 1u, dXr, dWu, dUu, dDu, dTiles,
+                  dNT, dPerm, dAct, I, Ip, H, TOPK, E);
+        rt.launch(k_fwht, (uint32_t)(Ip / 128), (uint32_t)P, 1u, 16u, 1u, 1u, dAct, dSIp, dActR, Ip);
+        rt.launch(k_down_t, (uint32_t)(H / 64), (uint32_t)(P / kTile + E + 1), 1u, 64u, 1u, 1u, dActR, dWd, dUd, dDd,
+                  dTiles, dNT, dY, H, Ip, E);
+        rt.launch(k_red, (uint32_t)((H + 255) / 256), (uint32_t)M, 1u, 256u, 1u, 1u, dY, dInv, dIds, dW, dSh, dOnes, dOut,
+                  H, TOPK, E);
+        Run r;
+        r.xr = d.down<uint16_t>(dXr, (size_t)M * H);
+        const auto act = d.down<uint16_t>(dAct, (size_t)P * Ip), actr = d.down<uint16_t>(dActR, (size_t)P * Ip);
+        const auto inv = d.down<int>(dInv, (size_t)P);
+        r.act.resize(act.size()); r.actr.resize(actr.size());
+        for (int p = 0; p < P; ++p) {
+            std::copy_n(act.begin() + (size_t)inv[(size_t)p] * Ip, Ip, r.act.begin() + (size_t)p * Ip);
+            std::copy_n(actr.begin() + (size_t)inv[(size_t)p] * Ip, Ip, r.actr.begin() + (size_t)p * Ip);
+        }
+        r.out = d.down<uint16_t>(dOut, (size_t)M * H);
+        return r;
+    };
+
     const Run big = run(MMAX, ids);
     const int P = MMAX * TOPK;
 
@@ -221,69 +266,92 @@ int main(int argc, char** argv) {
     check_fwht("x", x, big.xr, sH, MMAX, H);
 
     // 2. Up + relu^2 against the double reference on the GPU's rotated input; pad columns exactly zero.
-    {
-        int bad = 0, exact = 0, pad_bad = 0, zeros = 0;
-        double worst = 0.0;
-        for (int p = 0; p < P; ++p) {
-            const int e = ids[(size_t)p], m = p / TOPK;
-            std::vector<double> xr(H);
-            for (int k = 0; k < H; ++k) xr[(size_t)k] = bf2f(big.xr[(size_t)m * H + k]);
-            for (int n = 0; n < I; ++n) {
-                double t = 0.0, l1 = 0.0;
-                for (int k = 0; k < H; ++k) {
-                    const double v = xr[(size_t)k] * up.code(e, k, n);
-                    t += v; l1 += std::fabs(v);
+    //    act is [P, Ip] in pair order (the grouped path's sorted rows are mapped back by InvPerm).
+    auto check_up = [&](const std::vector<uint16_t>& act, const std::vector<uint16_t>& xrv, const char* tag) {
+            int bad = 0, exact = 0, pad_bad = 0, zeros = 0;
+            double worst = 0.0;
+            for (int p = 0; p < P; ++p) {
+                const int e = ids[(size_t)p], m = p / TOPK;
+                std::vector<double> xr(H);
+                for (int k = 0; k < H; ++k) xr[(size_t)k] = bf2f(xrv[(size_t)m * H + k]);
+                for (int n = 0; n < I; ++n) {
+                    double t = 0.0, l1 = 0.0;
+                    for (int k = 0; k < H; ++k) {
+                        const double v = xr[(size_t)k] * up.code(e, k, n);
+                        t += v; l1 += std::fabs(v);
+                    }
+                    const double dd = up.d[(size_t)e * I + n];
+                    const double r = t * dd, tau = kTol * l1 * std::fabs(dd);
+                    auto f = [](double v) { const double a = v > 0.0 ? v : 0.0; return a * a; };
+                    const float got = bf2f(act[(size_t)p * Ip + n]);
+                    exact += got == bfd(f(r));
+                    zeros += got == 0.0f;
+                    bad += !bf16_in(got, f(r - tau), f(r + tau));  // relu^2 is nondecreasing
+                    if (r != 0.0) worst = std::max(worst, std::fabs(f(r) - got) / std::max(f(r), 1e-30));
                 }
-                const double dd = up.d[(size_t)e * I + n];
-                const double r = t * dd, tau = kTol * l1 * std::fabs(dd);
-                auto f = [](double v) { const double a = v > 0.0 ? v : 0.0; return a * a; };
-                const float got = bf2f(big.act[(size_t)p * Ip + n]);
-                exact += got == bfd(f(r));
-                zeros += got == 0.0f;
-                bad += !bf16_in(got, f(r - tau), f(r + tau));  // relu^2 is nondecreasing
-                if (r != 0.0) worst = std::max(worst, std::fabs(f(r) - got) / std::max(f(r), 1e-30));
+                for (int n = I; n < Ip; ++n) pad_bad += act[(size_t)p * Ip + n] != 0;
             }
-            for (int n = I; n < Ip; ++n) pad_bad += big.act[(size_t)p * Ip + n] != 0;
-        }
-        CHECK(bad == 0, "up relu2: %d of %d outputs outside the 1e-5 interval", bad, P * I);
-        CHECK(pad_bad == 0, "up relu2: %d pad outputs are not zero", pad_bad);
-        std::printf("  up relu2 P=%d I=%d: %d/%d equal bf16(double ref), %d relu zeros, %d outside tolerance, pad ok=%d\n",
-                    P, I, exact, P * I, zeros, bad, pad_bad == 0);
-    }
+            CHECK(bad == 0, "%s up relu2: %d of %d outputs outside the 1e-5 interval", tag, bad, P * I);
+            CHECK(pad_bad == 0, "%s up relu2: %d pad outputs are not zero", tag, pad_bad);
+            std::printf("  %s up relu2 P=%d I=%d: %d/%d equal bf16(double ref), %d relu zeros, %d outside tolerance, pad ok=%d\n",
+                        tag, P, I, exact, P * I, zeros, bad, pad_bad == 0);
+    };
+    check_up(big.act, big.xr, "pair");
 
     // 3. Activation rotation over the padded width.
     check_fwht("act", big.act, big.actr, sIp, P, Ip);
 
     // 4. Down + weighted reduce + shared add. Each expert output is rounded to BF16 inside the kernel, so the
     //    reference carries an interval per expert term and per final sum.
-    {
-        int bad = 0, exact = 0;
-        for (int m = 0; m < MMAX; ++m) {
-            for (int n = 0; n < H; ++n) {
-                double lo = 0.0, hi = 0.0, mid = 0.0, l1s = 0.0;
-                for (int k = 0; k < TOPK; ++k) {
-                    const int p = m * TOPK + k, e = ids[(size_t)p];
-                    double t = 0.0, l1 = 0.0;
-                    for (int kk = 0; kk < Ip; ++kk) {
-                        const double v = (double)bf2f(big.actr[(size_t)p * Ip + kk]) * dn.code(e, kk, n);
-                        t += v; l1 += std::fabs(v);
+    auto check_down = [&](const std::vector<uint16_t>& actr, const std::vector<uint16_t>& out, const char* tag) {
+            int bad = 0, exact = 0;
+            for (int m = 0; m < MMAX; ++m) {
+                for (int n = 0; n < H; ++n) {
+                    double lo = 0.0, hi = 0.0, mid = 0.0, l1s = 0.0;
+                    for (int k = 0; k < TOPK; ++k) {
+                        const int p = m * TOPK + k, e = ids[(size_t)p];
+                        double t = 0.0, l1 = 0.0;
+                        for (int kk = 0; kk < Ip; ++kk) {
+                            const double v = (double)bf2f(actr[(size_t)p * Ip + kk]) * dn.code(e, kk, n);
+                            t += v; l1 += std::fabs(v);
+                        }
+                        const double dd = dn.d[(size_t)e * H + n], r = t * dd, tau = kTol * l1 * std::fabs(dd);
+                        const double a = bfd(r - tau), b = bfd(r + tau), w = wts[(size_t)p];
+                        lo += std::min(a, b) * w; hi += std::max(a, b) * w; mid += bfd(r) * w;
+                        l1s += std::max(std::fabs(a), std::fabs(b)) * w;
                     }
-                    const double dd = dn.d[(size_t)e * H + n], r = t * dd, tau = kTol * l1 * std::fabs(dd);
-                    const double a = bfd(r - tau), b = bfd(r + tau), w = wts[(size_t)p];
-                    lo += std::min(a, b) * w; hi += std::max(a, b) * w; mid += bfd(r) * w;
-                    l1s += std::max(std::fabs(a), std::fabs(b)) * w;
+                    const double s = bf2f(sh[(size_t)m * H + n]);
+                    l1s += std::fabs(s);
+                    const double tau = kTol * l1s;
+                    const float got = bf2f(out[(size_t)m * H + n]);
+                    exact += got == bfd(mid + s);
+                    bad += !bf16_in(got, lo + s - tau, hi + s + tau);
                 }
-                const double s = bf2f(sh[(size_t)m * H + n]);
-                l1s += std::fabs(s);
-                const double tau = kTol * l1s;
-                const float got = bf2f(big.out[(size_t)m * H + n]);
-                exact += got == bfd(mid + s);
-                bad += !bf16_in(got, lo + s - tau, hi + s + tau);
             }
-        }
-        CHECK(bad == 0, "down reduce: %d of %d outputs outside the 1e-5 interval", bad, MMAX * H);
-        std::printf("  down+reduce+shared M=%d N=%d: %d/%d equal bf16(double ref), %d outside tolerance\n", MMAX, H, exact,
-                    MMAX * H, bad);
+            CHECK(bad == 0, "%s down reduce: %d of %d outputs outside the 1e-5 interval", tag, bad, MMAX * H);
+            std::printf("  %s down+reduce+shared M=%d N=%d: %d/%d equal bf16(double ref), %d outside tolerance\n", tag, MMAX, H, exact,
+                        MMAX * H, bad);
+    };
+    check_down(big.actr, big.out, "pair");
+
+    // 4b. Grouped chain on the same inputs. Stale pad data must not leak: fill the activation buffers first.
+    {
+        rt.h2d(dAct, std::vector<uint16_t>((size_t)P * Ip, 0x3F80).data(), (size_t)P * Ip * 2);
+        rt.sync();
+        const Run g = run_grouped(MMAX, ids);
+        check_up(g.act, g.xr, "grouped");
+        check_fwht("grouped act", g.act, g.actr, sIp, P, Ip);
+        check_down(g.actr, g.out, "grouped");
+        // Invalid ids contribute exactly zero (same bytes as valid ids with zero router weight).
+        std::vector<int> id2(ids.begin(), ids.begin() + 2 * TOPK);
+        id2[2] = -1; id2[TOPK + 4] = E;
+        const Run gi = run_grouped(2, id2);
+        std::vector<float> w2(wts.begin(), wts.begin() + 2 * TOPK);
+        w2[2] = 0.0f; w2[TOPK + 4] = 0.0f;
+        rt.h2d(dW, w2.data(), w2.size() * 4); rt.sync();
+        const Run g0 = run_grouped(2, std::vector<int>(ids.begin(), ids.begin() + 2 * TOPK));
+        CHECK(gi.out == g0.out, "grouped: invalid expert ids must contribute exactly zero");
+        rt.h2d(dW, wts.data(), wts.size() * 4); rt.sync();
     }
 
     // 5. Exact-row rule: every M in 1..16 reproduces the first M rows of the M = 16 batch bit for bit.

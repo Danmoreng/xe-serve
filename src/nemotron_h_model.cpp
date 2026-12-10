@@ -9,6 +9,7 @@
 #include "qwen4_i8_tiers.hpp"
 #include "safetensors.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -67,6 +68,13 @@ void NemotronHEngine::load(const std::string& kernel_dir, const std::string& mod
     if (GS % 256 != 0 || GS / 256 > 8) nh_fail("nh_gated_rmsnorm_bf16 needs a group of 256..2048 in steps of 256");
     if (c.conv_kernel < 2) nh_fail("conv_kernel must be >= 2");
     if (E > 256 || c.top_k > 16) nh_fail("nh_router_sigmoid_topk needs E <= 256 and top_k <= 16");
+    if (H % 64 != 0 || c.routed_down_k_pad % 64 != 0 || c.moe_intermediate_size % 16 != 0) {
+        nh_fail("nh_moe_x4_*_xmx_tile need K % 64 == 0 and the expert width % 16 == 0");
+    }
+    if (c.ssm_state_size > 128) nh_fail("nh_mamba_ssm_chunk_bf16 keeps at most 128 state values per channel in registers");
+    for (int k : {H, c.mamba_inner(), c.q_dim(), c.shared_intermediate_size}) {
+        if (k % 128 != 0) nh_fail("qwen4_i8_row_prefill needs every int8 input width to be a multiple of 128");
+    }
     if (H % 128 != 0 || c.routed_down_k_pad % 128 != 0 || c.moe_intermediate_size % 16 != 0) {
         nh_fail("the XeBit4 expert kernels need H and the padded down width to be multiples of 128");
     }
@@ -77,6 +85,9 @@ void NemotronHEngine::load(const std::string& kernel_dir, const std::string& mod
     mod_xe2_ = l0_.load_module(kernel_dir, "xe2_ops");
     mod_moe_ = l0_.load_module(kernel_dir, "qwen4_moe_kernels_decode128", "-cl-std=CL3.0 -cl-mad-enable");
     mod_i8_ = l0_.load_module(kernel_dir, "qwen4_i8_tiers_decode128", "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt");
+    mod_i8_pre_ = l0_.load_module(kernel_dir, "qwen4_i8_tiers",
+                                  "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread "
+                                  "-ze-opt-large-register-file");
     k_embed_ = l0_.get_kernel(mod_xe2_, "embed_lookup_scale_bf16");
     k_rmsnorm_ = l0_.get_kernel(mod_xe2_, "rmsnorm_bf16");
     k_add_rmsnorm_ = l0_.get_kernel(mod_xe2_, "add_rmsnorm_bf16");
@@ -97,6 +108,16 @@ void NemotronHEngine::load(const std::string& kernel_dir, const std::string& mod
     k_up_ = l0_.get_kernel(mod_moe_, "nh_moe_x4_up_relu2_prerot");
     k_down_ = l0_.get_kernel(mod_moe_, "qwen4_moe_x4_down_red_prerot");
     k_i8_ = l0_.get_kernel(mod_i8_, "qwen4_i8_row_decode_pf");
+    k_i8_pre_ = l0_.get_kernel(mod_i8_pre_, "qwen4_i8_row_prefill");
+    k_bucket_hist_ = l0_.get_kernel(mod_moe_, "qwen4_moe_bucket_slm_hist");
+    k_bucket_scatter_ = l0_.get_kernel(mod_moe_, "qwen4_moe_bucket_slm_scatter");
+    k_up_tile_ = l0_.get_kernel(mod_moe_, "nh_moe_x4_up_relu2_xmx_tile");
+    k_down_tile_ = l0_.get_kernel(mod_moe_, "nh_moe_x4_down_xmx_tile");
+    k_moe_reduce_ = l0_.get_kernel(mod_moe_, "nh_moe_reduce_sorted_bf16");
+    k_conv_chunk_ = l0_.get_kernel(mod_xe2_, "nh_mamba_conv_silu_chunk_bf16");
+    k_conv_state_ = l0_.get_kernel(mod_xe2_, "nh_mamba_conv_state_chunk_bf16");
+    k_ssm_chunk_ = l0_.get_kernel(mod_xe2_, "nh_mamba_ssm_chunk_bf16");
+    k_attn_pre_ = l0_.get_kernel(mod_xe2_, "attn_prefill_gqa_bf16_d128");
 
     SafetensorsStore st;
     st.open_dir(model_dir);
@@ -112,7 +133,16 @@ void NemotronHEngine::load(const std::string& kernel_dir, const std::string& mod
     const uint64_t kv_bytes = (uint64_t)c.count(NemotronHLayer::Attention) * 2 * (uint64_t)max_seq_ * Hkv * D * 2;
     const uint64_t state_bytes = (uint64_t)c.count(NemotronHLayer::Mamba) *
                                  ((uint64_t)c.mamba_inner() * c.ssm_state_size * 4 + (uint64_t)(c.conv_kernel - 1) * c.mamba_conv_dim() * 2);
-    l0_.check_vram_budget(weight_bytes + kv_bytes + state_bytes + (256ull << 20), "NemotronH weights + KV + state");
+    // Prompt-chunk scratch (kMaxChunk rows, allocated below): every per-row buffer, rounded up by 64 MiB of slack.
+    const uint64_t row_bytes = 2ull * (4 * H + 3 * std::max({H, c.mamba_inner(), c.q_dim(), c.shared_intermediate_size,
+                                                              c.routed_down_k_pad}) +
+                                       c.mamba_in_proj_n() + c.mamba_conv_dim() + c.mamba_inner() + c.q_dim() + 2 * c.kv_dim() +
+                                       2 * c.q_dim() + 3 * c.shared_intermediate_size + 2 * c.top_k * c.routed_down_k_pad +
+                                       c.top_k * H) +
+                               4ull * (E + 4 * c.top_k + 3);
+    const uint64_t scratch_bytes = (uint64_t)kMaxChunk * row_bytes + (64ull << 20);
+    l0_.check_vram_budget(weight_bytes + kv_bytes + state_bytes + scratch_bytes + (256ull << 20),
+                          "NemotronH weights + KV + state + prompt-chunk scratch");
 
     for (const auto& kv : c.hadamard_sign_sha256) {
         const std::vector<int8_t> s = make_hadamard_signs(kv.first, 101, kv.second, true);
@@ -202,24 +232,31 @@ void NemotronHEngine::load(const std::string& kernel_dir, const std::string& mod
     }
     l0_.sync();
 
-    // Scratch.
+    // Scratch: kMaxChunk rows of every per-token buffer (a decode step uses row 0).
     const int I = c.mamba_inner(), NP = c.mamba_in_proj_n(), CD = c.mamba_conv_dim(), V = c.vocab_size;
     const int S = c.shared_intermediate_size, Kp = c.routed_down_k_pad, QKV = c.q_dim() + 2 * c.kv_dim();
+    const int TK = c.top_k;
     const int wide = std::max({H, I, c.q_dim(), S, Kp});
+    const size_t R = (size_t)kMaxChunk;
     auto dev = [&](size_t bytes) {
         void* p = l0_.alloc_device(std::max<size_t>(bytes, 64), 64);
         l0_.memset_zero(p, std::max<size_t>(bytes, 64));
         return p;
     };
-    d_tok_ = dev(4); d_pos_ = dev(4);
-    d_hidden_ = dev((size_t)H * 2); d_norm_ = dev((size_t)H * 2); d_xr_ = dev((size_t)wide * 2);
-    d_zx_ = dev((size_t)NP * 2); d_conv_ = dev((size_t)CD * 2); d_y_ = dev((size_t)I * 2); d_g_ = dev((size_t)wide * 2);
-    d_gr_ = dev((size_t)wide * 2); d_delta_ = dev((size_t)H * 2);
-    d_qkv_ = dev((size_t)QKV * 2); d_q_ = dev((size_t)c.q_dim() * 2); d_attn_ = dev((size_t)c.q_dim() * 2);
+    d_tok_ = dev(R * 4); d_pos_ = dev(R * 4);
+    d_hidden_ = dev(R * H * 2); d_norm_ = dev(R * H * 2); d_xr_ = dev(R * wide * 2);
+    d_zx_ = dev(R * NP * 2); d_conv_ = dev(R * CD * 2); d_y_ = dev(R * I * 2); d_g_ = dev(R * wide * 2);
+    d_gr_ = dev(R * wide * 2); d_delta_ = dev(R * H * 2);
+    d_qkv_ = dev(R * QKV * 2); d_q_ = dev(R * c.q_dim() * 2); d_attn_ = dev(R * c.q_dim() * 2);
     d_mid_o_ = dev((size_t)Hq * 128 * D * 4); d_mid_ml_ = dev((size_t)Hq * 128 * 2 * 4);
-    d_rlogits_ = dev((size_t)E * 4); d_ids_ = dev((size_t)c.top_k * 4); d_wts_ = dev((size_t)c.top_k * 4);
-    d_su_ = dev((size_t)S * 2); d_sa_ = dev((size_t)S * 2); d_sar_ = dev((size_t)S * 2); d_sh_ = dev((size_t)H * 2);
-    d_act_ = dev((size_t)c.top_k * Kp * 2); d_actr_ = dev((size_t)c.top_k * Kp * 2);
+    d_rlogits_ = dev(R * E * 4); d_ids_ = dev(R * TK * 4); d_wts_ = dev(R * TK * 4);
+    d_su_ = dev(R * S * 2); d_sa_ = dev(R * S * 2); d_sar_ = dev(R * S * 2); d_sh_ = dev(R * H * 2);
+    d_act_ = dev(R * TK * Kp * 2); d_actr_ = dev(R * TK * Kp * 2);
+    {
+        const size_t P = R * TK, nb = (P + kBucketChunk - 1) / kBucketChunk, max_tiles = P / kMoeTile + E + 1;
+        d_bk_counts_ = dev(nb * (E + 1) * 4); d_bk_tiles_ = dev(max_tiles * 3 * 4); d_bk_ntiles_ = dev(4);
+        d_bk_perm_ = dev(P * 4); d_bk_inv_ = dev(P * 4); d_moe_y_ = dev(P * H * 2);
+    }
     d_logits_ = dev((size_t)V * 4);
     num_lm_wg_ = (V + 1023) / 1024;
     d_wg_val_ = dev((size_t)num_lm_wg_ * 4); d_wg_idx_ = dev((size_t)num_lm_wg_ * 4); d_out_tok_ = dev(4);
@@ -227,9 +264,9 @@ void NemotronHEngine::load(const std::string& kernel_dir, const std::string& mod
     d_topk_val_ = dev(64 * 4); d_topk_idx_ = dev(64 * 4);
     zero_inv_freq_ = dev((size_t)D / 2 * 4);
     dummy_ = dev(256);
-    one_ = dev(4);
-    const float one = 1.0f;
-    l0_.h2d(one_, &one, 4);
+    ones_ = dev(R * 4);
+    const std::vector<float> ones(R, 1.0f);
+    l0_.h2d(ones_, ones.data(), R * 4);
     l0_.sync();
     h_tok_ = static_cast<int*>(l0_.alloc_host(256 * sizeof(int), 64));
     h_pos_ = static_cast<int*>(l0_.alloc_host(256 * sizeof(int), 64));
@@ -237,6 +274,8 @@ void NemotronHEngine::load(const std::string& kernel_dir, const std::string& mod
     h_graph_pos_ = static_cast<int*>(l0_.alloc_host(64, 64));
     h_graph_out_ = static_cast<int*>(l0_.alloc_host(64, 64));
     h_out_ = static_cast<int*>(l0_.alloc_host(64, 64));
+    h_chunk_tok_ = static_cast<int*>(l0_.alloc_host(R * sizeof(int), 64));
+    h_chunk_pos_ = static_cast<int*>(l0_.alloc_host(R * sizeof(int), 64));
     reset_state();
 }
 
@@ -253,6 +292,12 @@ void NemotronHEngine::reset_state() {
 void NemotronHEngine::i8(const I8Linear& lin, void* x, void* y) {
     const uint32_t gx = (uint32_t)((lin.N + 16 * (8 / lin.ks) - 1) / (16 * (8 / lin.ks)));
     l0_.launch(k_i8_, gx, 1u, 1u, 128u, 1u, 1u, x, lin.w, lin.sc, y, 1, lin.N, lin.K, lin.ks, 4);
+}
+
+// M-row W8A16 XMX GEMM (64 x 128 output tile per work-group) on FWHT128-rotated BF16 rows, same VNNI weights as i8().
+void NemotronHEngine::i8_rows(const I8Linear& lin, void* x, void* y, int M) {
+    l0_.launch(k_i8_pre_, (uint32_t)((lin.N + 127) / 128), (uint32_t)((M + 63) / 64), 1u, 128u, 1u, 1u, x, lin.w, lin.sc, y,
+               M, lin.N, lin.K);
 }
 
 void NemotronHEngine::fwht(void* x, void* signs, void* y, int K, int rows) {
@@ -321,7 +366,7 @@ void NemotronHEngine::step_body(int num_splits, bool head) {
                        Ie, Kp, H, E, TK);
             fwht(d_act_, signs_.at(Kp), d_actr_, Kp, TK);
             l0_.launch(k_down_, (uint32_t)(H / 16), 1u, 1u, (uint32_t)(16 * TK), 1u, 1u, d_actr_, L.down.q, L.down.u, L.down.d,
-                       (void*)nullptr, d_ids_, d_wts_, d_sh_, one_, d_delta_, H, Kp, E, TK);
+                       (void*)nullptr, d_ids_, d_wts_, d_sh_, ones_, d_delta_, H, Kp, E, TK);
             break;
         }
         }
@@ -329,6 +374,93 @@ void NemotronHEngine::step_body(int num_splits, bool head) {
     if (!head) return;  // the residual stream is per token; only the Mamba state and the KV cache persist
     const int V = c.vocab_size;
     l0_.launch(k_add_rmsnorm_, 1u, 1u, 1u, 256u, 1u, 1u, d_hidden_, d_delta_, norm_f_, d_norm_, H, eps);
+    l0_.launch(k_gemv_f32_, (uint32_t)((V + 127) / 128), 1u, 1u, 64u, 1u, 1u, d_norm_, lm_head_, d_logits_, 1, V, H, 0.0f);
+    l0_.launch(k_argmax_s1_, (uint32_t)num_lm_wg_, 1u, 1u, 256u, 1u, 1u, d_logits_, d_wg_val_, d_wg_idx_, V, num_lm_wg_);
+    l0_.launch(k_argmax_s2_, 1u, 1u, 1u, 256u, 1u, 1u, d_wg_val_, d_wg_idx_, d_out_tok_, num_lm_wg_);
+}
+
+// M prompt tokens (2 <= M <= kMaxChunk, positions in d_pos_) through every layer in one pass. Mixer outputs go to
+// d_delta_ [M, H]; with head, the last row continues to the lm_head and argmax.
+void NemotronHEngine::chunk_body(int M, bool head) {
+    const NemotronHConfig& c = cfg_;
+    const int H = c.hidden_size, I = c.mamba_inner(), NP = c.mamba_in_proj_n(), CD = c.mamba_conv_dim();
+    const int Hq = c.num_heads, Hkv = c.num_kv_heads, D = c.head_dim, E = c.n_routed_experts, TK = c.top_k;
+    const int Ie = c.moe_intermediate_size, Kp = c.routed_down_k_pad, S = c.shared_intermediate_size;
+    const float eps = c.norm_eps;
+    const uint32_t m = (uint32_t)M;
+    void* sH = signs_.at(H);
+
+    l0_.launch(k_embed_, (uint32_t)((H + 255) / 256), m, 1u, 256u, 1u, 1u, embed_, d_tok_, d_hidden_, H, 1.0f);
+    for (int l = 0; l < c.num_layers; ++l) {
+        const Layer& L = layers_[(size_t)l];
+        if (l == 0) {
+            l0_.launch(k_rmsnorm_, m, 1u, 1u, 256u, 1u, 1u, d_hidden_, L.norm, d_norm_, H, eps);
+        } else {
+            l0_.launch(k_add_rmsnorm_, m, 1u, 1u, 256u, 1u, 1u, d_hidden_, d_delta_, L.norm, d_norm_, H, eps);
+        }
+        switch (L.type) {
+        case NemotronHLayer::Mamba: {
+            fwht(d_norm_, sH, d_xr_, H, M);
+            i8_rows(L.in_proj, d_xr_, d_zx_, M);  // [M, z | xBC | dt]
+            void* xbc = static_cast<uint16_t*>(d_zx_) + I;
+            void* dt = static_cast<uint16_t*>(d_zx_) + I + CD;
+            l0_.launch(k_conv_chunk_, (uint32_t)((CD + 255) / 256), m, 1u, 256u, 1u, 1u, xbc, L.conv_state, L.conv_w,
+                       L.conv_b, d_conv_, CD, c.conv_kernel, NP);
+            l0_.launch(k_conv_state_, (uint32_t)((CD + 255) / 256), 1u, 1u, 256u, 1u, 1u, xbc, L.conv_state, CD,
+                       c.conv_kernel, NP, M);
+            l0_.launch(k_ssm_chunk_, (uint32_t)c.mamba_num_heads, (uint32_t)(c.mamba_head_dim / 8), 1u, 128u, 1u, 1u,
+                       d_conv_, dt, L.dt_bias, L.A_log, L.Dskip, L.ssm_state, d_y_, c.mamba_num_heads, c.mamba_head_dim,
+                       c.mamba_n_groups, c.ssm_state_size, c.time_step_limit_min, c.time_step_limit_max, CD, NP, M);
+            l0_.launch(k_gnorm_, (uint32_t)c.mamba_n_groups, m, 1u, 256u, 1u, 1u, d_y_, d_zx_, L.gnorm, d_g_, I, NP,
+                       I / c.mamba_n_groups, eps);
+            fwht(d_g_, signs_.at(I), d_gr_, I, M);
+            i8_rows(L.out_proj, d_gr_, d_delta_, M);
+            break;
+        }
+        case NemotronHLayer::Attention: {
+            fwht(d_norm_, sH, d_xr_, H, M);
+            i8_rows(L.qkv, d_xr_, d_qkv_, M);
+            l0_.launch(k_qkv_store_, (uint32_t)(Hq + Hkv), m, 1u, (uint32_t)(D / 2), 1u, 1u, d_qkv_, d_pos_, zero_inv_freq_,
+                       dummy_, dummy_, d_q_, L.k_cache, L.v_cache, Hq, Hkv, D, 0, eps);
+            l0_.launch(k_attn_pre_, (uint32_t)((M + 7) / 8), (uint32_t)Hq, 1u, 128u, 1u, 1u, d_q_, L.k_cache, L.v_cache,
+                       d_pos_, d_attn_, M, Hq, Hkv, D, 0, 0, 1.0f / std::sqrt((float)D));
+            fwht(d_attn_, signs_.at(c.q_dim()), d_gr_, c.q_dim(), M);
+            i8_rows(L.o, d_gr_, d_delta_, M);
+            break;
+        }
+        case NemotronHLayer::Moe: {
+            l0_.launch(k_gemv_f32_, (uint32_t)((E + 127) / 128), (uint32_t)((M + 15) / 16), 1u, 64u, 1u, 1u, d_norm_,
+                       L.router, d_rlogits_, M, E, H, 0.0f);
+            l0_.launch(k_router_, m, 1u, 1u, 256u, 1u, 1u, d_rlogits_, L.router_bias, d_ids_, d_wts_, E, TK,
+                       c.norm_topk_prob ? 1 : 0, c.routed_scaling_factor);
+            fwht(d_norm_, sH, d_xr_, H, M);
+            i8_rows(L.sh_up, d_xr_, d_su_, M);
+            l0_.launch(k_relu2_, (uint32_t)((S + 255) / 256), m, 1u, 256u, 1u, 1u, d_su_, d_sa_, S);
+            fwht(d_sa_, signs_.at(S), d_sar_, S, M);
+            i8_rows(L.sh_down, d_sar_, d_sh_, M);
+            const int P = M * TK;
+            // Pairs sorted by expert into tiles of <= kMoeTile; each tile reads its expert's weights once.
+            const uint32_t nb = (uint32_t)((P + kBucketChunk - 1) / kBucketChunk);
+            const uint32_t max_tiles = (uint32_t)(P / kMoeTile + E + 1);
+            l0_.launch(k_bucket_hist_, nb, 1u, 1u, 256u, 1u, 1u, d_ids_, d_bk_counts_, E, P);
+            l0_.launch(k_bucket_scatter_, nb, 1u, 1u, 256u, 1u, 1u, d_ids_, d_bk_counts_, d_bk_tiles_, d_bk_ntiles_,
+                       d_bk_perm_, d_bk_inv_, E, P, kMoeTile);
+            l0_.launch(k_up_tile_, (uint32_t)((Kp + 63) / 64), max_tiles, 1u, 64u, 1u, 1u, d_xr_, L.up.q, L.up.u,
+                       L.up.d, d_bk_tiles_, d_bk_ntiles_, d_bk_perm_, d_act_, Ie, Kp, H, TK, E);
+            fwht(d_act_, signs_.at(Kp), d_actr_, Kp, P);
+            l0_.launch(k_down_tile_, (uint32_t)((H + 63) / 64), max_tiles, 1u, 64u, 1u, 1u, d_actr_, L.down.q,
+                       L.down.u, L.down.d, d_bk_tiles_, d_bk_ntiles_, d_moe_y_, H, Kp, E);
+            l0_.launch(k_moe_reduce_, (uint32_t)((H + 255) / 256), m, 1u, 256u, 1u, 1u, d_moe_y_, d_bk_inv_, d_ids_,
+                       d_wts_, d_sh_, ones_, d_delta_, H, TK, E);
+            break;
+        }
+        }
+    }
+    if (!head) return;
+    const int V = c.vocab_size;
+    void* hid = static_cast<uint16_t*>(d_hidden_) + (size_t)(M - 1) * H;
+    void* dlt = static_cast<uint16_t*>(d_delta_) + (size_t)(M - 1) * H;
+    l0_.launch(k_add_rmsnorm_, 1u, 1u, 1u, 256u, 1u, 1u, hid, dlt, norm_f_, d_norm_, H, eps);
     l0_.launch(k_gemv_f32_, (uint32_t)((V + 127) / 128), 1u, 1u, 64u, 1u, 1u, d_norm_, lm_head_, d_logits_, 1, V, H, 0.0f);
     l0_.launch(k_argmax_s1_, (uint32_t)num_lm_wg_, 1u, 1u, 256u, 1u, 1u, d_logits_, d_wg_val_, d_wg_idx_, V, num_lm_wg_);
     l0_.launch(k_argmax_s2_, 1u, 1u, 1u, 256u, 1u, 1u, d_wg_val_, d_wg_idx_, d_out_tok_, num_lm_wg_);
@@ -347,6 +479,40 @@ void NemotronHEngine::forward_batch(const int* tok_ids, const int* positions, in
         if (positions[i] >= max_seq_) nh_fail("position beyond max_seq");
     }
     if (positions[0] == 0) reset_state();
+
+    if (M >= 2) {
+        // Prompt chunks: immediate command list, synchronized per chunk (the pinned staging is reused).
+        l0_.sync();
+        for (int i0 = 0; i0 < M; i0 += kMaxChunk) {
+            const int n = std::min(kMaxChunk, M - i0);
+            const bool head = compute_lm_head && i0 + n == M;
+            std::memcpy(h_chunk_tok_, tok_ids + i0, (size_t)n * sizeof(int));
+            std::memcpy(h_chunk_pos_, positions + i0, (size_t)n * sizeof(int));
+            l0_.h2d(d_tok_, h_chunk_tok_, (size_t)n * sizeof(int));
+            l0_.h2d(d_pos_, h_chunk_pos_, (size_t)n * sizeof(int));
+            const auto t0 = std::chrono::steady_clock::now();
+            if (l0_.ts_enabled_) { l0_.sync(); l0_.ts_begin(); }  // XE_SERVE_TS_PROFILE=1: per-kernel GPU times
+            if (n == 1) {
+                step_body(kSplits[split_bucket(positions[i0])], head);
+            } else {
+                chunk_body(n, head);
+            }
+            if (head) l0_.d2h(h_out_, d_out_tok_, 4);
+            l0_.sync();
+            if (l0_.ts_enabled_) {
+                const std::string tag = "nemotron_h chunk M=" + std::to_string(n) + " pos0=" + std::to_string(positions[i0]);
+                l0_.ts_dump(tag.c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+            }
+            next_pos_ = positions[i0 + n - 1] + 1;
+        }
+        if (!compute_lm_head) return;
+        if (out_next_tokens) out_next_tokens[M - 1] = h_out_[0];
+        if (dump_last_logits) {
+            l0_.d2h(dump_last_logits, d_logits_, (size_t)cfg_.vocab_size * 4);
+            l0_.sync();
+        }
+        return;
+    }
 
     for (int i = 0; i < M; ++i) {
         const bool head = compute_lm_head && i == M - 1;
@@ -374,10 +540,17 @@ void NemotronHEngine::forward_batch(const int* tok_ids, const int* positions, in
             h_pos_[slot] = pos;
             l0_.h2d(d_tok_, &h_tok_[slot], 4);
             l0_.h2d(d_pos_, &h_pos_[slot], 4);
+            const auto t0 = std::chrono::steady_clock::now();
+            if (l0_.ts_enabled_) { l0_.sync(); l0_.ts_begin(); }  // XE_SERVE_TS_PROFILE=1 with --no-graph: one step
             step_body(kSplits[b], head);
             if (head) {
                 l0_.d2h(h_out_, d_out_tok_, 4);
                 l0_.sync();
+            }
+            if (l0_.ts_enabled_) {
+                l0_.sync();
+                const std::string tag = "nemotron_h step pos=" + std::to_string(pos);
+                l0_.ts_dump(tag.c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
             }
         }
         next_pos_ = pos + 1;

@@ -3,11 +3,14 @@
 
 #pragma once
 // NemotronH (model_type nemotron_h) on one GPU for xebit4_mixed checkpoints (docs/QUANTIZING-MODELS.md 1.7).
-// Serial decode: every token, prompt tokens included, runs one step through all layers (Mamba-2 conv + SSM state,
-// BF16 KV for the attention layers, XeBit4 routed experts + int8_had128 everything else, BF16 lm_head), then a greedy
-// argmax or the full FP32 logits. The recurrent state only moves forward: a call must continue the sequence
-// (positions[0] == the next position) or restart it at position 0. Speculative verify, TP/PP, prefix cache and
-// multi-slot batching are not implemented and are rejected by the CLI.
+// Decode: one token per step through all layers (Mamba-2 conv + SSM state, BF16 KV for the attention layers, XeBit4
+// routed experts + int8_had128 everything else, BF16 lm_head), then a greedy argmax or the full FP32 logits.
+// Prompt: chunks of up to kMaxChunk tokens per pass (int8 linears as W8A16 XMX GEMMs, the Mamba conv and SSM scan
+// in token order inside one launch, causal prefill attention, routed experts sorted by expert into tiles of up to
+// kMoeTile (token, expert) pairs that each read their expert's weights once).
+// The recurrent state only moves forward: a call must continue the sequence (positions[0] == the next position) or
+// restart it at position 0. Speculative verify, TP/PP, prefix cache and multi-slot batching are not implemented and
+// are rejected by the CLI.
 #include "l0_runtime.hpp"
 #include "nemotron_h_config.hpp"
 
@@ -53,6 +56,10 @@ public:
         X4Stack up, down;
     };
 
+    static constexpr int kMaxChunk = 1024;  // prompt rows per batched pass (scratch is sized for it)
+    static constexpr int kMoeTile = 16;     // pairs per expert tile (NH_X4T_ROWS in kernels/qwen4_moe_kernels.cl)
+    static constexpr int kBucketChunk = 2048;  // Q4_BUCKET_CHUNK in kernels/qwen4_moe_kernels.cl
+
     L0Runtime& l0_;
     NemotronHConfig cfg_;
     int max_seq_ = 0;
@@ -60,21 +67,24 @@ public:
 
     NemotronHEngine(L0Runtime& l0, const std::string& kernel_dir, const std::string& model_dir, int max_seq);
 
-    // Runs tok_ids[0..M) at positions[0..M) one step at a time. positions must be contiguous and either continue the
-    // current sequence or start a new one at 0 (which clears the recurrent state). With compute_lm_head, the greedy
-    // next token of the last row goes to out_next_tokens[M - 1] and its logits to dump_last_logits when given.
+    // Runs tok_ids[0..M) at positions[0..M): M == 1 as one decode step, M >= 2 in batched chunks of <= kMaxChunk rows.
+    // positions must be contiguous and either continue the current sequence or start a new one at 0 (which clears the
+    // recurrent state). With compute_lm_head, the greedy next token of the last row goes to out_next_tokens[M - 1] and
+    // its logits to dump_last_logits when given.
     void forward_batch(const int* tok_ids, const int* positions, int M, int* out_next_tokens, bool compute_lm_head = true,
                        float* dump_last_logits = nullptr);
     void read_topk_logits(int rows, int K, float* out_val, int* out_idx);
     void read_all_logits(float* dst, int rows);
 
 private:
-    ze_module_handle_t mod_xe2_ = nullptr, mod_moe_ = nullptr, mod_i8_ = nullptr;
+    ze_module_handle_t mod_xe2_ = nullptr, mod_moe_ = nullptr, mod_i8_ = nullptr, mod_i8_pre_ = nullptr;
     ze_kernel_handle_t k_embed_ = nullptr, k_rmsnorm_ = nullptr, k_add_rmsnorm_ = nullptr, k_fwht_ = nullptr,
                        k_i8_ = nullptr, k_conv_ = nullptr, k_ssm_ = nullptr, k_gnorm_ = nullptr, k_relu2_ = nullptr,
                        k_router_ = nullptr, k_up_ = nullptr, k_down_ = nullptr, k_qkv_store_ = nullptr, k_attn_ = nullptr,
                        k_attn_s2_ = nullptr, k_gemv_f32_ = nullptr, k_argmax_s1_ = nullptr, k_argmax_s2_ = nullptr,
-                       k_topk_s1_ = nullptr, k_topk_s2_ = nullptr;
+                       k_topk_s1_ = nullptr, k_topk_s2_ = nullptr, k_conv_chunk_ = nullptr, k_conv_state_ = nullptr,
+                       k_ssm_chunk_ = nullptr, k_attn_pre_ = nullptr, k_i8_pre_ = nullptr, k_bucket_hist_ = nullptr,
+                       k_bucket_scatter_ = nullptr, k_up_tile_ = nullptr, k_down_tile_ = nullptr, k_moe_reduce_ = nullptr;
 
     std::vector<Layer> layers_;
     void* embed_ = nullptr;
@@ -83,9 +93,9 @@ private:
     std::map<int, void*> signs_;  // Hadamard-128 sign vector per rotated input width K
     void* zero_inv_freq_ = nullptr;  // [head_dim / 2] zeros: the RoPE store with angle 0 is an exact copy (no RoPE)
     void* dummy_ = nullptr;
-    void* one_ = nullptr;  // FP32 1.0: the shared expert is ungated
+    void* ones_ = nullptr;  // FP32 1.0 per row: the shared expert is ungated
 
-    // per-step scratch (one token)
+    // scratch: kMaxChunk rows (a decode step uses row 0)
     void* d_tok_ = nullptr;
     void* d_pos_ = nullptr;
     void* d_hidden_ = nullptr;
@@ -119,6 +129,13 @@ private:
     void* d_topk_part_idx_ = nullptr;
     void* d_topk_val_ = nullptr;
     void* d_topk_idx_ = nullptr;
+    // prompt-chunk routed experts grouped by expert (qwen4 bucket sort): counts, tiles, slot permutations, per-slot rows
+    void* d_bk_counts_ = nullptr;
+    void* d_bk_tiles_ = nullptr;
+    void* d_bk_ntiles_ = nullptr;
+    void* d_bk_perm_ = nullptr;
+    void* d_bk_inv_ = nullptr;
+    void* d_moe_y_ = nullptr;
     int num_lm_wg_ = 0;
     int next_pos_ = 0;
 
@@ -129,12 +146,16 @@ private:
     int* h_graph_pos_ = nullptr;
     int* h_graph_out_ = nullptr;
     int* h_out_ = nullptr;
+    int* h_chunk_tok_ = nullptr;  // pinned [kMaxChunk] staging for a batched pass
+    int* h_chunk_pos_ = nullptr;
     ze_command_list_handle_t graphs_[6][2]{};  // [attention split bucket][with lm_head]
 
     void load(const std::string& kernel_dir, const std::string& model_dir);
     void reset_state();
     void step_body(int num_splits, bool head);
+    void chunk_body(int M, bool head);
     void i8(const I8Linear& lin, void* x, void* y);
+    void i8_rows(const I8Linear& lin, void* x, void* y, int M);
     void fwht(void* x, void* signs, void* y, int K, int rows);
 };
 

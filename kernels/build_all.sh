@@ -20,11 +20,12 @@ outdir = root / "build"
 
 # (stem, cl_file, options, expected_kernel_count, check_all_zero_spill, dispatched_prefixes)
 TARGETS = [
-    # 53 = 48 + the NemotronH decode kernels nh_mamba_conv_silu_step_bf16, nh_mamba_ssm_step_bf16,
-    # nh_gated_rmsnorm_bf16, nh_relu2_bf16 and nh_router_sigmoid_topk.
+    # 56 = 48 + the NemotronH kernels nh_mamba_conv_silu_step_bf16, nh_mamba_ssm_step_bf16,
+    # nh_gated_rmsnorm_bf16, nh_relu2_bf16, nh_router_sigmoid_topk, nh_mamba_conv_silu_chunk_bf16,
+    # nh_mamba_conv_state_chunk_bf16 and nh_mamba_ssm_chunk_bf16 (8 = 5 step + 3 prompt-chunk kernels).
     ("xe2_ops", "xe2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     53, True, None),
+     56, True, None),
     ("inkling2_ops", "inkling2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      41, True, None),
@@ -125,13 +126,14 @@ TARGETS = [
      )),
     # 79 = 64 + M=9..16 single-pass + Track 2 fused gate_up stamps for I = 128/256/384 (the I = 512 one keeps the original name),
     # the token-major qwen4_moe_gather_i8_tok, the 256-GRF qwen4_moe_reduce_add_shared_inv_w_bf16 and the NemotronH
-    # relu^2 up projection nh_moe_x4_up_relu2_prerot.
+    # relu^2 up projection nh_moe_x4_up_relu2_prerot; 82 adds the NemotronH prompt-chunk grouped kernels
+    # nh_moe_x4_up_relu2_xmx_tile, nh_moe_x4_down_xmx_tile and nh_moe_reduce_sorted_bf16.
     ("qwen4_moe_kernels", "qwen4_moe_kernels.cl",
      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
-     79, True, None),
+     82, True, None),
     ("qwen4_moe_kernels_decode128", "qwen4_moe_kernels.cl",
      "-cl-std=CL3.0 -cl-mad-enable",
-     79, False, (
+     82, False, (
          "qwen4_moe_x4_", "qwen4_moe_x3_", "qwen4_moe_xebit3_", "qwen4_fwht128_", "qwen4_x4_dec_prerot_",
          "qwen4_moe_group_", "qwen4_moe_bucket_slm", "qwen4_moe_gather_bf16", "qwen4_silu_mul_vec_bf16",
          "qwen4_moe_gather_i8", "qwen4_moe_silu_actq8_had128", "qwen4_moe_bucket_scan_par",

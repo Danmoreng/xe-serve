@@ -6069,3 +6069,191 @@ kernel void nh_moe_x4_up_relu2_prerot(
         OutAct[(long)p * Ip + col] = intel_convert_bfloat16_as_ushort(u * u);
     }
 }
+
+// =========================================================================
+// NemotronH prompt-chunk routed experts, grouped by expert (XeBit4 weights, BF16 activations, XMX DPAS).
+// The (token, expert) pairs are sorted by expert with qwen4_moe_bucket_slm_hist / _scatter (Tiles of <= 16 pairs of
+// one expert, Perm[slot] = pair, InvPerm[pair] = slot), so each expert's weights are read once per 16 pairs instead
+// of once per pair. Epilogues follow nh_moe_x4_up_relu2_prerot and qwen4_moe_x4_down_red_prerot (same scale,
+// relu^2, BF16 rounding points and expert summation order); only the K-dot accumulation order differs (DPAS).
+// Weight decode per 16-K group as qwen4_moe_x4_gu_silu_bf16_xmx_grp: (q + 16) - 24 = q - 8, times (u + 1).
+// =========================================================================
+#define NH_X4T_ROWS 16
+
+// Up projection + relu^2 for one 16-pair tile x 16 columns per sub-group (4 sub-groups = 64 columns).
+//   OutAct[slot][col] = bf16(max(dot(x_rot[token(slot)], W_e[:, col]) * D[e][col], 0)^2), col < I; columns
+//   [I, Ip) are never written (the buffer's zero padding).
+// Grid: (ceil(I / 64), max_tiles, 1), Local: (64, 1, 1). K % 64 == 0.
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void nh_moe_x4_up_relu2_xmx_tile(
+    global const ushort* X_rot,  // [M, K] BF16 (FWHT128-rotated)
+    global const uint*   W,      // [E, K/8, I] uint32
+    global const ushort* U,      // [E, K/64, I] uint16
+    global const float*  D,      // [E, I] fp32
+    global const int*    Tiles,  // [max_tiles, 3]: expert, first slot, pairs
+    global const int*    NTiles, // [1]
+    global const int*    Perm,   // [P] pair of each sorted slot
+    global ushort*       OutAct, // [P, Ip] BF16, sorted slot order
+    const int I, const int Ip, const int K, const int top_k, const int E
+) {
+    const int tile = (int)get_group_id(1);
+    if (tile >= NTiles[0]) return;
+    if (Tiles[3 * tile] < 0 || Tiles[3 * tile] >= E) return;  // invalid ids (bucket E): no row, the reduce adds 0
+    const int sg   = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    const int n0   = (int)get_group_id(0) * 64 + sg * 16;
+    const int e     = Tiles[3 * tile + 0];
+    const int slot0 = Tiles[3 * tile + 1];
+    const int cnt   = Tiles[3 * tile + 2];
+    if (n0 >= I) {  // pad columns [I, Ip) are zero so the FWHT over Ip sees no stale data
+        const int col = n0 + lane;
+        if (col < Ip) for (int r = 0; r < cnt; ++r) OutAct[(long)(slot0 + r) * Ip + col] = 0;
+        return;
+    }
+    const int k8 = K >> 3, k64 = K >> 6;
+    global const uint*   We = W + (long)e * k8 * I;
+    global const ushort* Ue = U + (long)e * k64 * I;
+    // Row r of the tile: token Perm[slot0 + r] / top_k (rows past cnt repeat the last pair; never stored).
+    global const ushort* xr[NH_X4T_ROWS];
+    #pragma unroll
+    for (int r = 0; r < NH_X4T_ROWS; ++r) xr[r] = X_rot + (long)(Perm[slot0 + min(r, cnt - 1)] / top_k) * K;
+    const int8 b_m24 = (int8)(0xC1C0C1C0);
+    float8 acc0 = (float8)(0.0f), acc1 = (float8)(0.0f);
+    for (int kb = 0; kb < k64; ++kb) {
+        uint w[8];
+        intel_sub_group_2d_block_read_32b_8r16x1c((global void*)We, I * 4, k8, I * 4, (int2)(n0, kb * 8), w);
+        const uint u4 = q4_load_u4_safe(Ue, kb, I, n0, lane);
+        ushort4 xa[NH_X4T_ROWS];
+        #pragma unroll
+        for (int r = 0; r < NH_X4T_ROWS; ++r) xa[r] = intel_sub_group_block_read_us4(xr[r] + (kb << 6));
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const int8 b = q4m_unpack_k16_bf16_plus16(w[2 * g], w[2 * g + 1]);
+            const float8 sc = (float8)((float)(((u4 >> (4 * g)) & 0xFu) + 1u));
+            short8 a0, a1;
+            a0.s0 = (short)xa[0][g];  a0.s1 = (short)xa[1][g];  a0.s2 = (short)xa[2][g];  a0.s3 = (short)xa[3][g];
+            a0.s4 = (short)xa[4][g];  a0.s5 = (short)xa[5][g];  a0.s6 = (short)xa[6][g];  a0.s7 = (short)xa[7][g];
+            a1.s0 = (short)xa[8][g];  a1.s1 = (short)xa[9][g];  a1.s2 = (short)xa[10][g]; a1.s3 = (short)xa[11][g];
+            a1.s4 = (short)xa[12][g]; a1.s5 = (short)xa[13][g]; a1.s6 = (short)xa[14][g]; a1.s7 = (short)xa[15][g];
+            float8 d0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, b_m24, (float8)(0.0f));
+            d0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, b, d0);
+            acc0 = fma(sc, d0, acc0);
+            float8 d1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, b_m24, (float8)(0.0f));
+            d1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, b, d1);
+            acc1 = fma(sc, d1, acc1);
+        }
+    }
+    const int col = n0 + lane;
+    if (col >= I) {
+        if (col < Ip) for (int r = 0; r < cnt; ++r) OutAct[(long)(slot0 + r) * Ip + col] = 0;
+        return;
+    }
+    const float dc = D[(long)e * I + col];
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        if (r < cnt) {
+            const float u = fmax(acc0[r] * dc, 0.0f);
+            OutAct[(long)(slot0 + r) * Ip + col] = intel_convert_bfloat16_as_ushort(u * u);
+        }
+        if (r + 8 < cnt) {
+            const float u = fmax(acc1[r] * dc, 0.0f);
+            OutAct[(long)(slot0 + r + 8) * Ip + col] = intel_convert_bfloat16_as_ushort(u * u);
+        }
+    }
+}
+
+// Down projection for one 16-pair tile x 16 columns per sub-group: Y[slot][col] = bf16(dot(act_rot[slot], W_e[:, col])
+// * D[e][col]) (the per-expert value qwen4_moe_x4_down_red_prerot rounds before weighting).
+// Grid: (ceil(N / 64), max_tiles, 1), Local: (64, 1, 1). K % 64 == 0.
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void nh_moe_x4_down_xmx_tile(
+    global const ushort* Act_rot, // [P, K] BF16 rotated, sorted slot order
+    global const uint*   W,       // [E, K/8, N] uint32
+    global const ushort* U,       // [E, K/64, N] uint16
+    global const float*  D,       // [E, N] fp32
+    global const int*    Tiles,   // [max_tiles, 3]
+    global const int*    NTiles,  // [1]
+    global ushort*       Y,       // [P, N] BF16, sorted slot order
+    const int N, const int K, const int E
+) {
+    const int tile = (int)get_group_id(1);
+    if (tile >= NTiles[0]) return;
+    if (Tiles[3 * tile] < 0 || Tiles[3 * tile] >= E) return;
+    const int sg   = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    const int n0   = (int)get_group_id(0) * 64 + sg * 16;
+    if (n0 >= N) return;
+    const int e     = Tiles[3 * tile + 0];
+    const int slot0 = Tiles[3 * tile + 1];
+    const int cnt   = Tiles[3 * tile + 2];
+    const int k8 = K >> 3, k64 = K >> 6;
+    global const uint*   We = W + (long)e * k8 * N;
+    global const ushort* Ue = U + (long)e * k64 * N;
+    const int8 b_m24 = (int8)(0xC1C0C1C0);
+    float8 acc0 = (float8)(0.0f), acc1 = (float8)(0.0f);
+    for (int kb = 0; kb < k64; ++kb) {
+        uint w[8];
+        intel_sub_group_2d_block_read_32b_8r16x1c((global void*)We, N * 4, k8, N * 4, (int2)(n0, kb * 8), w);
+        const uint u4 = q4_load_u4_safe(Ue, kb, N, n0, lane);
+        ushort4 xa[NH_X4T_ROWS];
+        #pragma unroll
+        for (int r = 0; r < NH_X4T_ROWS; ++r) {
+            xa[r] = intel_sub_group_block_read_us4(Act_rot + (long)(slot0 + min(r, cnt - 1)) * K + (kb << 6));
+        }
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const int8 b = q4m_unpack_k16_bf16_plus16(w[2 * g], w[2 * g + 1]);
+            const float8 sc = (float8)((float)(((u4 >> (4 * g)) & 0xFu) + 1u));
+            short8 a0, a1;
+            a0.s0 = (short)xa[0][g];  a0.s1 = (short)xa[1][g];  a0.s2 = (short)xa[2][g];  a0.s3 = (short)xa[3][g];
+            a0.s4 = (short)xa[4][g];  a0.s5 = (short)xa[5][g];  a0.s6 = (short)xa[6][g];  a0.s7 = (short)xa[7][g];
+            a1.s0 = (short)xa[8][g];  a1.s1 = (short)xa[9][g];  a1.s2 = (short)xa[10][g]; a1.s3 = (short)xa[11][g];
+            a1.s4 = (short)xa[12][g]; a1.s5 = (short)xa[13][g]; a1.s6 = (short)xa[14][g]; a1.s7 = (short)xa[15][g];
+            float8 d0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, b_m24, (float8)(0.0f));
+            d0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, b, d0);
+            acc0 = fma(sc, d0, acc0);
+            float8 d1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, b_m24, (float8)(0.0f));
+            d1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, b, d1);
+            acc1 = fma(sc, d1, acc1);
+        }
+    }
+    const int col = n0 + lane;
+    if (col >= N) return;
+    const float dc = D[(long)e * N + col];
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        if (r < cnt) Y[(long)(slot0 + r) * N + col] = intel_convert_bfloat16_as_ushort(fma(acc0[r], dc, 0.0f));
+        if (r + 8 < cnt) Y[(long)(slot0 + r + 8) * N + col] = intel_convert_bfloat16_as_ushort(fma(acc1[r], dc, 0.0f));
+    }
+}
+
+// Weighted expert sum + shared expert, the epilogue of qwen4_moe_x4_down_red_prerot:
+//   Out[m][col] = bf16((Y[inv(m,0)] * w0 + Y[inv(m,1)] * w1 + ...) + bf16(ShOut[m][col]) * ShGate[m]), experts in the
+//   router's order k = 0..top_k-1, each product rounded to FP32 before the sum; an invalid expert id adds 0.
+// Grid: (ceil(N / 256), M, 1), Local: (256, 1, 1)
+kernel void nh_moe_reduce_sorted_bf16(
+    global const ushort* Y,       // [P, N] BF16, sorted slot order
+    global const int*    InvPerm, // [P] slot of each pair
+    global const int*    Ids,     // [M, top_k] expert ids
+    global const float*  Weights, // [M, top_k]
+    global const ushort* ShOut,   // [M, N] BF16
+    global const float*  ShGate,  // [M] FP32
+    global ushort*       Out,     // [M, N] BF16
+    const int N, const int top_k, const int E
+) {
+    #pragma OPENCL FP_CONTRACT OFF
+    const int col = (int)get_global_id(0);
+    const int m   = (int)get_group_id(1);
+    if (col >= N) return;
+    const int p0 = m * top_k;
+    float sum = 0.0f;
+    for (int k = 0; k < top_k; ++k) {
+        const int e = Ids[p0 + k];
+        const float v = (e >= 0 && e < E)
+            ? intel_convert_as_bfloat16_float(Y[(long)InvPerm[p0 + k] * N + col]) * Weights[p0 + k] : 0.0f;
+        sum = (k == 0) ? v : sum + v;
+    }
+    const float sh = intel_convert_as_bfloat16_float(ShOut[(long)m * N + col]) * ShGate[m];
+    Out[(long)m * N + col] = intel_convert_bfloat16_as_ushort(sum + sh);
+}
+#undef NH_X4T_ROWS

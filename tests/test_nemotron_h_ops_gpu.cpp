@@ -6,6 +6,8 @@
 //   nh_mamba_conv_silu_step_bf16, nh_mamba_ssm_step_bf16 (8 consecutive tokens, state carried), nh_gated_rmsnorm_bf16,
 //   nh_relu2_bf16, nh_router_sigmoid_topk.
 //   attn_gqa_bf16_d128 (+ stage2) at Hq 32 / Hkv 2 / D 128 with 1 and 8 splits.
+//   Prompt-chunk kernels nh_mamba_conv_silu_chunk_bf16, nh_mamba_conv_state_chunk_bf16, nh_mamba_ssm_chunk_bf16:
+//   bit-identical to the same tokens through the step kernels (one or two chunks, non-zero start state).
 // Every kernel is checked on its own GPU input. A BF16 output must be the rounding of a value within 1e-5 of the
 // reference's absolute-term sum (FP32 accumulation and GPU exp/log ulps; 1e-4 for attention, whose kernel uses
 // native_exp2); router ids must match exactly.
@@ -297,6 +299,94 @@ int main(int argc, char** argv) {
                 CHECK(bad == 0, "attn pos %d splits %d: %d outputs beyond 1e-4 x l1 of the double reference (worst %.3g)", pos,
                       splits, bad, worst);
             }
+        }
+    }
+
+    // ---- Prompt-chunk kernels: nh_mamba_conv_silu_chunk_bf16 + nh_mamba_conv_state_chunk_bf16 + nh_mamba_ssm_chunk_bf16
+    // over M tokens must give the bits of M step launches (conv out, y, conv state, SSM state), from a non-zero state,
+    // with strided rows, and when a sequence is split into two chunks.
+    {
+        ze_kernel_handle_t k_conv_c = rt.get_kernel(mod, "nh_mamba_conv_silu_chunk_bf16");
+        ze_kernel_handle_t k_conv_s = rt.get_kernel(mod, "nh_mamba_conv_state_chunk_bf16");
+        ze_kernel_handle_t k_ssm_c = rt.get_kernel(mod, "nh_mamba_ssm_chunk_bf16");
+        const int H = 64, P = 64, G = 8, N = 128, K = 4, I = H * P, CD = I + 2 * G * N;
+        const int XS = CD + 96, DS = H + 32;  // row strides of the strided inputs (x slice and dt slice)
+        const float dt_min = 0.001f, dt_max = 0.1f;
+        const auto w = rand_bf16(rng, (size_t)CD * K, 0.3f), b = rand_bf16(rng, CD, 0.1f);
+        const auto dt_bias = rand_bf16(rng, H, 1.0f, -2.0f), A_log = rand_bf16(rng, H, 0.5f, 1.0f), Dsk = rand_bf16(rng, H, 0.5f);
+        void* dw = d.up(w); void* db = d.up(b); void* ddtb = d.up(dt_bias); void* dA = d.up(A_log); void* dD = d.up(Dsk);
+        const auto st0 = rand_bf16(rng, (size_t)(K - 1) * CD, 1.0f);
+        std::vector<float> ssm0((size_t)H * P * N);
+        {
+            std::normal_distribution<float> nd(0.0f, 0.5f);
+            for (auto& v : ssm0) v = nd(rng);
+        }
+        const int Mmax = 40;
+        const auto xall = rand_bf16(rng, (size_t)Mmax * XS, 1.0f), dtall = rand_bf16(rng, (size_t)Mmax * DS, 1.5f);
+        void* dxall = d.up(xall); void* ddtall = d.up(dtall);
+        void* dx1 = d.alloc((size_t)CD * 2); void* ddt1 = d.alloc((size_t)H * 2);
+        void* dco1 = d.alloc((size_t)CD * 2); void* dy1 = d.alloc((size_t)I * 2);
+        void* dcoM = d.alloc((size_t)Mmax * CD * 2); void* dyM = d.alloc((size_t)Mmax * I * 2);
+        void* dst = d.alloc((size_t)(K - 1) * CD * 2); void* dssm = d.alloc((size_t)H * P * N * 4);
+
+        // Reference: M step launches; returns conv rows, y rows, final states.
+        auto steps = [&](int M, std::vector<uint16_t>& co, std::vector<uint16_t>& y, std::vector<uint16_t>& st,
+                         std::vector<float>& ss) {
+            d.put(dst, st0); d.put(dssm, ssm0);
+            co.assign((size_t)M * CD, 0); y.assign((size_t)M * I, 0);
+            for (int m = 0; m < M; ++m) {
+                d.put(dx1, std::vector<uint16_t>(xall.begin() + (long)m * XS, xall.begin() + (long)m * XS + CD));
+                d.put(ddt1, std::vector<uint16_t>(dtall.begin() + (long)m * DS, dtall.begin() + (long)m * DS + H));
+                rt.launch(k_conv, (uint32_t)((CD + 255) / 256), 1u, 1u, 256u, 1u, 1u, dx1, dst, dw, db, dco1, CD, K);
+                rt.launch(k_ssm, (uint32_t)H, (uint32_t)(P / 8), 1u, 128u, 1u, 1u, dco1, ddt1, ddtb, dA, dD, dssm, dy1, H, P, G,
+                          N, dt_min, dt_max);
+                const auto c1 = d.down<uint16_t>(dco1, CD);
+                const auto y1 = d.down<uint16_t>(dy1, I);
+                std::copy(c1.begin(), c1.end(), co.begin() + (long)m * CD);
+                std::copy(y1.begin(), y1.end(), y.begin() + (long)m * I);
+            }
+            st = d.down<uint16_t>(dst, (size_t)(K - 1) * CD);
+            ss = d.down<float>(dssm, (size_t)H * P * N);
+        };
+        // Chunked: the rows [0, M) as chunks of the given sizes.
+        auto chunks = [&](const std::vector<int>& sizes, std::vector<uint16_t>& co, std::vector<uint16_t>& y,
+                          std::vector<uint16_t>& st, std::vector<float>& ss) {
+            d.put(dst, st0); d.put(dssm, ssm0);
+            int M = 0;
+            for (int n : sizes) M += n;
+            co.assign((size_t)M * CD, 0); y.assign((size_t)M * I, 0);
+            int r0 = 0;
+            for (int n : sizes) {
+                void* xr = static_cast<uint16_t*>(dxall) + (size_t)r0 * XS;
+                void* dtr = static_cast<uint16_t*>(ddtall) + (size_t)r0 * DS;
+                rt.launch(k_conv_c, (uint32_t)((CD + 255) / 256), (uint32_t)n, 1u, 256u, 1u, 1u, xr, dst, dw, db, dcoM, CD, K, XS);
+                rt.launch(k_conv_s, (uint32_t)((CD + 255) / 256), 1u, 1u, 256u, 1u, 1u, xr, dst, CD, K, XS, n);
+                rt.launch(k_ssm_c, (uint32_t)H, (uint32_t)(P / 8), 1u, 128u, 1u, 1u, dcoM, dtr, ddtb, dA, dD, dssm, dyM, H, P, G,
+                          N, dt_min, dt_max, CD, DS, n);
+                const auto c = d.down<uint16_t>(dcoM, (size_t)n * CD);
+                const auto yy = d.down<uint16_t>(dyM, (size_t)n * I);
+                std::copy(c.begin(), c.end(), co.begin() + (long)r0 * CD);
+                std::copy(yy.begin(), yy.end(), y.begin() + (long)r0 * I);
+                r0 += n;
+            }
+            st = d.down<uint16_t>(dst, (size_t)(K - 1) * CD);
+            ss = d.down<float>(dssm, (size_t)H * P * N);
+        };
+        const std::vector<std::vector<int>> plans = {{1}, {2}, {3}, {5}, {37}, {2, 3}, {1, 39}, {17, 23}};
+        for (const auto& plan : plans) {
+            int M = 0;
+            for (int n : plan) M += n;
+            std::vector<uint16_t> co_s, y_s, st_s, co_c, y_c, st_c;
+            std::vector<float> ss_s, ss_c;
+            steps(M, co_s, y_s, st_s, ss_s);
+            chunks(plan, co_c, y_c, st_c, ss_c);
+            const bool same = co_s == co_c && y_s == y_c && st_s == st_c &&
+                              std::memcmp(ss_s.data(), ss_c.data(), ss_s.size() * 4) == 0;
+            std::string desc;
+            for (int n : plan) desc += (desc.empty() ? "" : "+") + std::to_string(n);
+            std::printf("  mamba chunk %-6s: conv/y/conv-state/ssm-state %s the %d step launches\n", desc.c_str(),
+                        same ? "bit-identical to" : "DIFFER from", M);
+            CHECK(same, "chunk plan %s differs from %d steps", desc.c_str(), M);
         }
     }
 
