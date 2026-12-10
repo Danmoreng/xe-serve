@@ -6,7 +6,7 @@
     "examples/nemotron35-30a3-b70.json": "5f4e57fdf8931c2728a50ec4c2927bbe4493c481994d463074da9db8b22a5d7e",
     "examples/qwen38-27b-dense-b70.json": "f508e64a4f13b7ff8f34ffbfe7cfdc659277b8b1b5783793e21e4167fbb9bf65",
     "examples/qwen4-35b-a3b-b70.json": "19bf39cc95c4b36dd5a89548df1f62533394d3a8a2002804dc7d493a777441d4",
-    "references/ceilings.md": "67c4c6fbf8766707eceeabf3c36ca9cad761e2391c1eed54bd6457972c08cfbb",
+    "references/ceilings.md": "cfda12eff3084b17162c41f8101f778150df58308aaa54bdc3579a1a0b4f088b",
     "references/engines-and-topology.md": "cbe5cc5bcf02fd43a7f84d6210b8d29d9bae70bcbec4e518fc0b10677904bae8",
     "references/field-manual-and-case-study.md": "7bd4aeab5251ef16598c01d39b245bc7a2b6ae2c323603046367bd6b35f31460",
     "references/gotchas.md": "87e87c068d742f7248382a30b713455516aa8971d3b2e138fb528749b8568814",

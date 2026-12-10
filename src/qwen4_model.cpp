@@ -4166,9 +4166,12 @@ void Qwen4Engine::launch_gdn_wy_l2_pipe(const Q4LayerWeights& lw, int M, int Hk,
                                  k_gdn_norm_had_actq8_ != nullptr);
     void* gsigns = fuse_out_actq8 ? (lw.gdn_out_proj.signs ? lw.gdn_out_proj.signs : signs_by_k_.at(lw.gdn_out_proj.K)) : nullptr;
 
-    static const bool no_gdn_conv_wy_fuse = env_flag_on("XE_NO_GDN_CONV_WY_FUSE");
-    static const bool no_wy_recur_v2      = env_flag_on("XE_NO_GDN_WY_RECUR_V2");
-    const bool use_conv_wy_fuse = (!no_gdn_conv_wy_fuse && k_gdn_conv_wy_prep_ != nullptr &&
+    // Opt-in only: live B70 ablation showed the 3 bit-exact upgrades (WY recur v2 + MoE FGU v3 +
+    // HC pre v2/v3) are both faster (+6.23% @ 4K, +2.05% @ 32K, +1.64% @ 128K) and ndiff=0,
+    // whereas strided L2-norm inside conv_wy_prep_c64 adds minor rounding drift and slightly lower tok/s.
+    static const bool enable_gdn_conv_wy_fuse = env_flag_on("XE_GDN_CONV_WY_FUSE") && !env_flag_on("XE_NO_GDN_CONV_WY_FUSE");
+    static const bool no_wy_recur_v2          = env_flag_on("XE_NO_GDN_WY_RECUR_V2");
+    const bool use_conv_wy_fuse = (enable_gdn_conv_wy_fuse && k_gdn_conv_wy_prep_ != nullptr &&
                                    cfg_.gdn_k_head_dim == 128 && cfg_.gdn_v_head_dim == 128 &&
                                    Hk > 0 && Hv > 0 && (Hv % Hk) == 0 &&
                                    (in_stride & 31) == 0 && (c_qkv & 31) == 0);
