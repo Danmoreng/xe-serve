@@ -63,6 +63,10 @@ python3 tools/xe_release_bench.py compare before_v013.json after_v014.json
 
 ### Reference `v0.13.0 -> v0.14.0` Receipt (`1× Arc Pro B70`, `Qwen4-35B-A3B-XeBit4.9`, Real Sampling `T=1.0, P=0.95, K=20, seed=42`)
 
+<p align="center">
+  <img src="docs/assets/v014-b70-before-after.png" alt="xe-serve v0.13.0 vs v0.14.0 before/after comparison on 1x Intel Arc Pro B70 (real model-card sampling and exact multi-slot XMX)" width="100%" />
+</p>
+
 | Scenario | `v0.13.0` | `v0.14.0` | Delta | Notes |
 |---|---:|---:|---:|---|
 | **Serial Decode (sampled)** | `128.94 tok/s` | **`132.09 tok/s`** | **`+2.44%`** | M3 XMX default ON + fast MoE fix |
@@ -76,6 +80,10 @@ python3 tools/xe_release_bench.py compare before_v013.json after_v014.json
 
 ### VRAM, Memory & Context Capacity Reductions (`v0.14.0`)
 
+<p align="center">
+  <img src="docs/assets/v014-vram-and-context.png" alt="xe-serve v0.14.0 VRAM, host RAM, interconnect reductions and 1M single-card context leap" width="100%" />
+</p>
+
 | Area | Before (`v0.13.0`) | After (`v0.14.0`) | Benefit |
 |---|---|---|---|
 | **Single-card Qwen4 max context** (`32 GB` B70, `XeBit4.9`) | `526K` (BF16) / `991K` (INT8) | **`1,048,576` (`1M`)** via `--kv-quant k8v4` | Full `1M` context on 1 GPU with native XMX prefill (`10,261 tok/s` @ 8K) |
@@ -88,6 +96,10 @@ python3 tools/xe_release_bench.py compare before_v013.json after_v014.json
 ---
 
 ## Pick Your Card (`v0.14.0`)
+
+<p align="center">
+  <img src="docs/assets/v014-all-cards-v013-vs-v014.png" alt="xe-serve v0.13.0 vs v0.14.0 across Intel Arc Battlemage card tiers (B570, B580, Pro B50, Pro B60, Pro B70)" width="100%" />
+</p>
 
 Full measured tables, copy-paste recipes, and honest claim boundaries live in **[`docs/HARDWARE-SETUP-GUIDE.md`](docs/HARDWARE-SETUP-GUIDE.md)**, **[`docs/QUANTIZATION-TIERS.md`](docs/QUANTIZATION-TIERS.md)**, and **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)**. Peak GDDR6 bandwidths: **B70/B65 `608 GB/s` · B60 & B580 `456 GB/s` · B570 `380 GB/s` · Pro B50 `224 GB/s`**.
 
