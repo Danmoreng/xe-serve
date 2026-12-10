@@ -475,9 +475,11 @@ public:
     ze_kernel_handle_t k_hc_up_w8a16_dec_f_sk8_m1_ = nullptr; // qwen4_hc_up_w8a16_dec_f_sk8_m1 (fused L2 reduce + up)
     ze_kernel_handle_t k_hc_down_sk8_reduce_    = nullptr; // qwen4_hc_down_sk8_reduce (tiny M=2..8 reduce -> Y_lr)
     ze_kernel_handle_t k_hc_down_w8a16_pre_    = nullptr; // qwen4_hc_down_w8a16_pre (256-GRF, 0-spill)
+    ze_kernel_handle_t k_hc_down_w8a16_pre_v2_ = nullptr; // qwen4_hc_down_w8a16_pre_v2 (256-GRF, 128N x 32M flat-2D, 0-spill)
     ze_kernel_handle_t k_hc_down_w8a16_pre_s16_= nullptr; // qwen4_hc_down_w8a16_pre_s16 (128-GRF, bit-exact small-M 8Mx16N)
     ze_kernel_handle_t k_hc_up_w8a16_pre_      = nullptr; // qwen4_hc_up_w8a16_pre (256-GRF, 0-spill)
     ze_kernel_handle_t k_hc_up_w8a16_pre_v2_   = nullptr; // qwen4_hc_up_w8a16_pre_v2 (128-GRF, 16-SG parallel-stream, 0-spill)
+    ze_kernel_handle_t k_hc_up_w8a16_pre_v3_   = nullptr; // qwen4_hc_up_w8a16_pre_v3 (128-GRF, flat-2D + dedup prefetch, 0-spill)
     ze_kernel_handle_t k_hc_norm_q8_pre_       = nullptr; // qwen4_hc_norm_actq8_pre (opt-in XE_HC_W8A8 prefill HC)
     ze_kernel_handle_t k_hc_down_w8a8_pre_     = nullptr; // qwen4_hc_down_w8a8_pre (opt-in XE_HC_W8A8 prefill HC)
     ze_kernel_handle_t k_hc_up_w8a8_pre_       = nullptr; // qwen4_hc_up_w8a8_pre (opt-in XE_HC_W8A8 prefill HC)
@@ -530,7 +532,9 @@ public:
     ze_kernel_handle_t k_qsa_xmx_pre_v2_      = nullptr;
     ze_kernel_handle_t k_qsa_xmx_pre_v2_i8_   = nullptr;
     ze_kernel_handle_t k_gdn_wy_prep_         = nullptr;
+    ze_kernel_handle_t k_gdn_conv_wy_prep_    = nullptr;
     ze_kernel_handle_t k_gdn_wy_recur_        = nullptr;
+    ze_kernel_handle_t k_gdn_wy_recur_v2_     = nullptr;
     ze_kernel_handle_t k_fwht128_bf16_        = nullptr;
     ze_kernel_handle_t k_moe_x4_gu_prerot_    = nullptr;
     ze_kernel_handle_t k_moe_x4_dn_red_       = nullptr;
@@ -585,7 +589,8 @@ public:
     ze_kernel_handle_t k_moe_w3a8_tile64_     = nullptr;
     ze_kernel_handle_t k_moe_w3a8_tile128_    = nullptr;
     // Track 2: qwen4_moe_w4a8_gu_silu_had128_actq8[_i128|_i256|_i384] in slot I / 128 - 1 (I = 128..512).
-    ze_kernel_handle_t k_moe_w4a8_gu_silu_[4] = {nullptr, nullptr, nullptr, nullptr};
+    ze_kernel_handle_t k_moe_w4a8_gu_silu_[4]    = {nullptr, nullptr, nullptr, nullptr};
+    ze_kernel_handle_t k_moe_w4a8_gu_silu_v3_[4] = {nullptr, nullptr, nullptr, nullptr};
     ze_kernel_handle_t k_moe_w4a8_tile256_    = nullptr;
     ze_kernel_handle_t k_moe_gather_i8_       = nullptr;
     ze_kernel_handle_t k_moe_gather_i8_tok_   = nullptr;   // qwen4_moe_gather_i8_tok (token-major, via InvPerm)
