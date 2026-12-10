@@ -8,6 +8,7 @@
 // EOPNOTSUPP on tmpfs/FUSE), atomic crash-safe temp-file + rename writes, Castagnoli CRC32C over
 // header + payload, bounded LRU disk quota, single background writer thread with RAII join and
 // deterministic flush(), and strict fail-closed validation on reload.
+#include "crc32c.hpp"
 #include "qwen4_gdn_state.hpp"
 #include "qwen4_kv_layout.hpp"
 #include "qwen4_prefix_cache.hpp"
@@ -45,33 +46,7 @@ namespace xe2 {
 static_assert(std::endian::native == std::endian::little,
               "XEP3 v1 on-disk format assumes little-endian host byte order");
 
-// ---------------------------------------------------------------------------
-// 1. Castagnoli CRC32C (poly 0x82F63B78) — dedicated symbol to avoid ODR
-//    collisions with qwen4_pd_protocol.hpp.
-// ---------------------------------------------------------------------------
-inline constexpr std::array<uint32_t, 256> kXep3Crc32cTable = []() {
-    std::array<uint32_t, 256> tbl{};
-    for (uint32_t i = 0; i < 256; ++i) {
-        uint32_t c = i;
-        for (int b = 0; b < 8; ++b) {
-            c = (c & 1u) ? (0x82F63B78u ^ (c >> 1)) : (c >> 1);
-        }
-        tbl[i] = c;
-    }
-    return tbl;
-}();
-
-inline uint32_t xep3_crc32c(const uint8_t* data, size_t len, uint32_t init = 0) {
-    uint32_t c = ~init;
-    for (size_t i = 0; i < len; ++i) {
-        c = kXep3Crc32cTable[(c ^ data[i]) & 0xFFu] ^ (c >> 8);
-    }
-    return ~c;
-}
-
-inline uint32_t xep3_crc32c(std::span<const uint8_t> data, uint32_t init = 0) {
-    return xep3_crc32c(data.data(), data.size(), init);
-}
+// 1. CRC32C: xe_crc32c (src/crc32c.hpp).
 
 // ---------------------------------------------------------------------------
 // 2. XEP3 v1 binary format constants & 4096-byte aligned header
@@ -393,7 +368,7 @@ inline std::string hex_key_u64(uint64_t key_hash, uint32_t token_count) {
 inline uint32_t compute_header_crc32c(const Xep3FileHeader& hdr) {
     Xep3FileHeader copy = hdr;
     copy.header_crc32c = 0;
-    return xep3_crc32c(reinterpret_cast<const uint8_t*>(&copy), sizeof(copy));
+    return xe_crc32c(reinterpret_cast<const uint8_t*>(&copy), sizeof(copy));
 }
 
 inline bool all_zero(const uint8_t* p, size_t n) {
@@ -633,7 +608,7 @@ public:
             }
             const size_t take = std::min(n - off, avail_ - pos_);
             const uint8_t* src = buf_.ptr + pos_;
-            crc_ = xep3_crc32c(src, take, crc_);
+            crc_ = xe_crc32c(src, take, crc_);
             if (dst) std::memcpy(dst + off, src, take);
             pos_ += take;
             off += take;
@@ -1218,7 +1193,7 @@ private:
                 entry,
                 [&](const uint8_t* p, size_t n) {
                     payload_bytes += n;
-                    payload_crc = xep3_crc32c(p, n, payload_crc);
+                    payload_crc = xe_crc32c(p, n, payload_crc);
                 },
                 &rank_payload_bytes);
         } catch (const std::exception&) {

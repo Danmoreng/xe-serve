@@ -109,7 +109,7 @@ int main() {
     // 1. Known-answer vectors for CRC32C and SHA-256
     {
         const char* check_str = "123456789";
-        const uint32_t crc = xe2::pd_crc32c(reinterpret_cast<const uint8_t*>(check_str), 9);
+        const uint32_t crc = xe2::xe_crc32c(reinterpret_cast<const uint8_t*>(check_str), 9);
         check("CRC32C standard check vector ('123456789' == 0xE3069283)", crc == 0xE3069283u);
 
         xe2::PdSha256 h_empty;
@@ -253,7 +253,7 @@ int main() {
         auto tampered = stream_large;
         const size_t done_frame_off = tampered.size() - (sizeof(xe2::PdHeader) + sizeof(xe2::PdPrefillDone));
         tampered[tampered.size() - 1] ^= 0x01u; // flip last byte of SHA-256
-        const uint32_t new_crc = xe2::pd_crc32c(
+        const uint32_t new_crc = xe2::xe_crc32c(
             tampered.data() + done_frame_off + sizeof(xe2::PdHeader), sizeof(xe2::PdPrefillDone));
         tampered[done_frame_off + 24] = (uint8_t)(new_crc & 0xFFu);
         tampered[done_frame_off + 25] = (uint8_t)((new_crc >> 8) & 0xFFu);

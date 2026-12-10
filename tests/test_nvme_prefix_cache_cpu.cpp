@@ -8,7 +8,7 @@
 //   /tmp/test_nvme_prefix_cache_cpu
 #include "../src/cli_config.hpp"
 #include "../src/qwen4_nvme_prefix_cache.hpp"
-#include "../src/qwen4_pd_protocol.hpp" // verifies zero ODR collision with pd_crc32c
+#include "../src/qwen4_pd_protocol.hpp" // both headers share xe_crc32c: including both must not collide
 
 #include <cstdint>
 #include <cstdio>
@@ -260,12 +260,9 @@ static void flip_bit_in_file(const std::string& path, size_t byte_offset, uint8_
 // 1. Round-trip spill & reload across BF16, INT8, k8v4, and GDN BF16 S_state
 // ---------------------------------------------------------------------------
 static void test_round_trip_all_formats() {
-    // Verify Castagnoli CRC32C standard check vector ("123456789" -> 0xE3069283) and agreement with pd_crc32c.
+    // Castagnoli CRC32C standard check vector ("123456789" -> 0xE3069283).
     const uint8_t check_vec[9] = {'1','2','3','4','5','6','7','8','9'};
-    const uint32_t c_xep3 = xep3_crc32c(check_vec, 9);
-    const uint32_t c_pd   = pd_crc32c(check_vec, 9);
-    CHECK(c_xep3 == 0xE3069283u);
-    CHECK(c_xep3 == c_pd);
+    CHECK(xe_crc32c(check_vec, 9) == 0xE3069283u);
 
     struct FormatCase {
         const char* name;
