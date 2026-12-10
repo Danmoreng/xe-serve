@@ -55,15 +55,20 @@ def check_kernel_abi():
             args = [a.strip() for a in m.group(2).split(",") if a.strip()]
             k_sigs[m.group(1)] = (bn, len(args))
     mismatches = []
+    missing_literals = []
     checked = 0
     for path in sorted(glob.glob(f"{ROOT}/src/*.cpp")):
         bn = os.path.basename(path)
         txt = open(path).read()
-        k_map = {}
-        for m in re.finditer(r"(\w+(?:\[\w+\])?)\s*=\s*l0_\.(?:try_)?get_kernel\s*\([^,]+,\s*\"([^\"]+)\"", txt):
-            k_map[m.group(1)] = m.group(2)
         txt_nc = re.sub(r"//.*", "", txt)
         txt_nc = re.sub(r"/\*.*?\*/", "", txt_nc, flags=re.S)
+        k_map = {}
+        for m in re.finditer(r"(\w+(?:\[\w+\])?)\s*=\s*l0_\.(?:try_)?get_kernel\s*\([^,]+,\s*\"([^\"]+)\"", txt_nc):
+            k_map[m.group(1)] = m.group(2)
+        for m in re.finditer(r"\b(?:try_)?get_kernel\s*\([^,\n]+,\s*\"([A-Za-z0-9_]+)\"\s*\)", txt_nc):
+            if m.group(1) not in k_sigs:
+                ln = txt_nc[: m.start()].count("\n") + 1
+                missing_literals.append((bn, ln, m.group(1)))
         for m in re.finditer(r"l0_\.launch\s*\(", txt_nc):
             pos, depth, cur, args = m.end(), 1, [], []
             while pos < len(txt_nc) and depth > 0:
@@ -93,9 +98,11 @@ def check_kernel_abi():
                     if n_kargs != exp_n:
                         ln = txt_nc[: m.start()].count("\n") + 1
                         mismatches.append((bn, ln, kh, kname, kfn, n_kargs, exp_n))
+    if missing_literals:
+        raise AssertionError(f"Literal get_kernel/try_get_kernel names not found in kernels/*.cl: {missing_literals}")
     if mismatches:
         raise AssertionError(f"Kernel ABI arg-count mismatches: {mismatches}")
-    print(f"[PASS] OpenCL <-> C++ kernel ABI check ({checked} launches verified across {len(k_sigs)} kernels, 0 mismatches)")
+    print(f"[PASS] OpenCL <-> C++ kernel ABI check ({checked} launches verified across {len(k_sigs)} kernels, 0 mismatches, 0 missing literal lookups)")
 
 
 def strip_cpp_comments(txt):
