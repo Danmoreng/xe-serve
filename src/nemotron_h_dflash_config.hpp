@@ -26,8 +26,8 @@ struct NHDFlashConfig {
     int mask_token_id = 0;
     bool causal = false;
     std::vector<int> target_layer_ids;
-    std::vector<float> inv_freq;      // [head_dim / 2]
-    float attention_factor = 1.0f;    // YaRN mscale (1 for default RoPE)
+    std::vector<float> inv_freq;      // [head_dim / 2], plain RoPE at rope_theta
+    bool yarn_listed = false;         // the config lists YaRN, which is not applied (see the parser)
 };
 
 namespace nhdf_detail {
@@ -59,34 +59,6 @@ inline std::vector<int> int_list(const JsonVal& v, const char* what) {
 }
 
 } // namespace nhdf_detail
-
-// HF _compute_yarn_parameters / vLLM YaRNScalingRotaryEmbedding: inv_freq and the attention factor
-// (0.1 ln(factor) + 1, which multiplies cos and sin of both q and k).
-inline void nh_dflash_yarn(double theta, int dim, double factor, int original_max_pos, double beta_fast, double beta_slow,
-                           bool truncate, std::vector<float>& inv_freq, float& attention_factor) {
-    using namespace nhdf_detail;
-    if (!(factor >= 1.0) || original_max_pos <= 0 || dim <= 0 || dim % 2 != 0 || !(theta > 1.0)) {
-        nhdf_fail("invalid YaRN parameters");
-    }
-    auto corr_dim = [&](double rot) { return (dim * std::log(original_max_pos / (rot * 2.0 * M_PI))) / (2.0 * std::log(theta)); };
-    double low = corr_dim(beta_fast), high = corr_dim(beta_slow);
-    if (truncate) {
-        low = std::floor(low);
-        high = std::ceil(high);
-    }
-    low = std::max(low, 0.0);
-    high = std::min(high, (double)(dim - 1));
-    if (low == high) high += 0.001;
-    inv_freq.assign((size_t)dim / 2, 0.0f);
-    for (int i = 0; i < dim / 2; ++i) {
-        const double pos_freq = std::pow(theta, (double)(2 * i) / (double)dim);
-        const double extra = 1.0 / pos_freq, inter = 1.0 / (factor * pos_freq);
-        const double ramp = std::clamp(((double)i - low) / (high - low), 0.0, 1.0);
-        const double extra_w = 1.0 - ramp;
-        inv_freq[(size_t)i] = (float)(inter * (1.0 - extra_w) + extra * extra_w);
-    }
-    attention_factor = (float)(factor <= 1.0 ? 1.0 : 0.1 * std::log(factor) + 1.0);
-}
 
 // Parse and validate a drafter config.json; every unsupported field fails closed.
 inline NHDFlashConfig parse_nemotron_h_dflash_config(const std::string& text) {
@@ -173,24 +145,22 @@ inline NHDFlashConfig parse_nemotron_h_dflash_config(const std::string& text) {
     } else {
         theta = req_num(root, "rope_theta");
     }
-    const int D = c.head_dim;
-    if (rope_type == "default") {
-        c.inv_freq.resize((size_t)D / 2);
-        for (int i = 0; i < D / 2; ++i) c.inv_freq[(size_t)i] = (float)(1.0 / std::pow(theta, (double)(2 * i) / (double)D));
-        c.attention_factor = 1.0f;
-    } else if (rope_type == "yarn") {
-        const double factor = req_num(*rp, "factor");
-        const int orig = req_int(*rp, "original_max_position_embeddings");
-        if (root.has("max_position_embeddings") && std::fabs(req_num(root, "max_position_embeddings") / orig - factor) > 1e-9) {
-            nhdf_fail("YaRN factor != max_position_embeddings / original_max_position_embeddings");
+    // Plain RoPE at rope_theta for both listed rope types. The NemotronH DFlash checkpoint lists YaRN (factor 128),
+    // but its weights expect plain RoPE: with the YaRN frequencies and attention factor, teacher-forced acceptance
+    // falls from 75.9% to 53.8% (and 30.7% to 22.8% on a chat answer); the attention factor alone accounts for most of
+    // it. Drafts never change the output (the target verifies every token), so this choice only moves speed.
+    if (rope_type == "yarn") {
+        if (!(req_num(*rp, "factor") >= 1.0) || req_int(*rp, "original_max_position_embeddings") <= 0) {
+            nhdf_fail("invalid YaRN parameters");
         }
-        const double bf = is_null_or_absent(*rp, "beta_fast") ? 32.0 : req_num(*rp, "beta_fast");
-        const double bs = is_null_or_absent(*rp, "beta_slow") ? 1.0 : req_num(*rp, "beta_slow");
-        nh_dflash_yarn(theta, D, factor, orig, bf, bs, flag(*rp, "truncate", true), c.inv_freq, c.attention_factor);
-        if (!is_null_or_absent(*rp, "attention_factor")) c.attention_factor = (float)req_num(*rp, "attention_factor");
-    } else {
+        c.yarn_listed = true;
+    } else if (rope_type != "default") {
         nhdf_fail("rope_type '" + rope_type + "' is not supported (default or yarn)");
     }
+    if (!(theta > 1.0)) nhdf_fail("rope_theta must be > 1");
+    const int D = c.head_dim;
+    c.inv_freq.resize((size_t)D / 2);
+    for (int i = 0; i < D / 2; ++i) c.inv_freq[(size_t)i] = (float)(1.0 / std::pow(theta, (double)(2 * i) / (double)D));
     return c;
 }
 

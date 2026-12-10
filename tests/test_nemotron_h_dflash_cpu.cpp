@@ -2,9 +2,9 @@
 // Copyright 2026 xe-serve contributors
 
 // CPU test: NemotronH DFlash drafter config contract (src/nemotron_h_dflash_config.hpp).
-//   - The published Nemotron-3.5 Lightning DFlash config parses: taps, mask id, non-causal block, YaRN RoPE.
-//   - YaRN inv_freq and attention factor match the HF _compute_yarn_parameters formula (values computed with that
-//     formula in double precision: theta 1e4, dim 128, factor 128, original 8192, beta 32 / 1, ramp dims 25..50).
+//   - The published Nemotron-3.5 Lightning DFlash config parses: taps, mask id, non-causal block.
+//   - Its listed YaRN RoPE is recorded but not applied: inv_freq is plain theta^(-2i / D) (the weights expect plain
+//     RoPE; see the parser).
 //   - Every unsupported field fails closed.
 #include "nemotron_h_dflash_config.hpp"
 
@@ -63,19 +63,16 @@ int main() {
     CHECK(c.mask_token_id == 990 && !c.causal, "mask id / non-causal");
     CHECK((c.target_layer_ids == std::vector<int>{1, 5, 19, 29, 41, 51}), "target layer ids");
     CHECK(c.inv_freq.size() == 64, "inv_freq size");
-    const struct { int i; double v; } want[] = {{0, 1.0}, {10, 0.23713737056616555}, {25, 0.02738419634264361},
-                                                {37, 0.0025504924130562083}, {50, 5.8585485104098105e-06},
-                                                {63, 9.021734255386392e-07}};
-    for (const auto& w : want) {
-        CHECK(std::fabs(c.inv_freq[(size_t)w.i] - w.v) <= 1e-6 * w.v, ("yarn inv_freq[" + std::to_string(w.i) + "]").c_str());
+    for (int i : {0, 1, 25, 50, 63}) {
+        CHECK(std::fabs(c.inv_freq[(size_t)i] - std::pow(10000.0, -2.0 * i / 128.0)) <= 1e-6 * std::pow(10000.0, -2.0 * i / 128.0),
+              ("plain inv_freq[" + std::to_string(i) + "] despite the listed YaRN").c_str());
     }
-    CHECK(std::fabs(c.attention_factor - 1.4852030263919618) < 1e-6, "yarn attention factor 0.1 ln(128) + 1");
+    CHECK(c.yarn_listed, "listed YaRN recorded");
 
-    // Default RoPE: theta^(-2i / D), attention factor 1.
     const NHDFlashConfig d = parse_nemotron_h_dflash_config(
         edit(R"("rope_parameters": {"factor": 128.0, "original_max_position_embeddings": 8192, "rope_theta": 10000, "rope_type": "yarn"},)",
              R"("rope_parameters": {"rope_theta": 10000, "rope_type": "default"},)"));
-    CHECK(d.attention_factor == 1.0f && std::fabs(d.inv_freq[1] - std::pow(10000.0, -2.0 / 128.0)) < 1e-6, "default rope");
+    CHECK(!d.yarn_listed && d.inv_freq == c.inv_freq, "default rope gives the same frequencies");
 
     // Fail closed.
     CHECK(rejects(edit(R"("has_lm_head": false)", R"("has_lm_head": true)")), "has_lm_head true");
@@ -85,7 +82,7 @@ int main() {
     CHECK(rejects(edit(R"(, "sample_from_anchor": false})", R"(, "sample_from_anchor": true})")), "sample_from_anchor");
     CHECK(rejects(edit(R"(["full_attention", "full_attention", "full_attention")", R"(["sliding_attention", "full_attention", "full_attention")")), "sliding layer");
     CHECK(rejects(edit(R"("rope_type": "yarn")", R"("rope_type": "longrope")")), "unknown rope type");
-    CHECK(rejects(edit(R"("max_position_embeddings": 1048576)", R"("max_position_embeddings": 524288)")), "yarn factor mismatch");
+    CHECK(rejects(edit(R"("factor": 128.0)", R"("factor": 0.5)")), "invalid yarn factor");
     CHECK(rejects(edit(R"("rope_type": "yarn")", R"("rope_type": "yarn", "mscale": 0.7)")), "unknown rope field");
     CHECK(rejects(edit(R"(["DFlashDraftModel"])", R"(["DFlash2DraftModel"])")), "architecture");
     CHECK(rejects(edit(R"("model_type": "qwen3")", R"("model_type": "llama")")), "model_type");

@@ -90,6 +90,7 @@ NemotronHDFlashDrafter::NemotronHDFlashDrafter(NemotronHEngine& target, const st
     k_i8_ks16_ = l0_.get_kernel(mod_q4df_128_, "q4df_i8_dpas_m8_ks16");
     k_actq8_ = l0_.get_kernel(mod_q4_128_, "qwen4_actq8_rows");
     k_silu_mul_ = l0_.get_kernel(target_.mod_xe2_, "silu_mul_bf16");
+    k_bf16_gemm_ = l0_.get_kernel(mod_df2_, "dflash2_bf16_xmx_m64_bf16");
 
     const size_t vram_before = l0_.alloc_device_bytes_;
     load_weights(draft_dir);
@@ -99,10 +100,11 @@ NemotronHDFlashDrafter::NemotronHDFlashDrafter(NemotronHEngine& target, const st
     std::string taps;
     for (int L : cfg_.target_layer_ids) taps += (taps.empty() ? "" : ",") + std::to_string(L);
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    std::printf("[dflash-nh] %d layers (H=%d I=%d Hq=%d Hkv=%d mask=%d %s) taps=[%s] (output of layer L) rope_attn_factor=%.4f "
-                "proj=int8-vnni head=target-bf16 max_draft=%d in %.1f ms | drafter VRAM %.2f GiB\n",
+    std::printf("[dflash-nh] %d layers (H=%d I=%d Hq=%d Hkv=%d mask=%d %s) taps=[%s] (output of layer L) rope=plain%s "
+                "proj=fc-bf16,int8-vnni head=target-bf16 max_draft=%d in %.1f ms | drafter VRAM %.2f GiB\n",
                 cfg_.num_layers, cfg_.hidden_size, cfg_.intermediate_size, cfg_.num_heads, cfg_.num_kv_heads, cfg_.mask_token_id,
-                cfg_.causal ? "causal" : "non-causal", taps.c_str(), cfg_.attention_factor, kMaxDraft, ms,
+                cfg_.causal ? "causal" : "non-causal", taps.c_str(),
+                cfg_.yarn_listed ? " (config YaRN not applied)" : "", kMaxDraft, ms,
                 (l0_.alloc_device_bytes_ - vram_before) / 1073741824.0);
 }
 
@@ -110,7 +112,7 @@ void NemotronHDFlashDrafter::load_weights(const std::string& draft_dir) {
     const int64_t H = cfg_.hidden_size, I = cfg_.intermediate_size, V = cfg_.vocab_size;
     const int64_t Hq = cfg_.num_heads, Hkv = cfg_.num_kv_heads, D = cfg_.head_dim;
     const size_t kv_bytes = (size_t)target_.max_seq_ * Hkv * D * 2;
-    size_t want = (size_t)(H * n_taps_ * H) + (size_t)V * H * 2 +
+    size_t want = (size_t)(H * n_taps_ * H) * 2 + (size_t)V * H * 2 +
                   (size_t)cfg_.num_layers * ((size_t)((Hq + 2 * Hkv) * D * H + H * Hq * D + 3 * I * H) + 2 * kv_bytes);
     l0_.check_vram_budget(want, "DFlash (NemotronH) drafter");
 
@@ -130,7 +132,7 @@ void NemotronHDFlashDrafter::load_weights(const std::string& draft_dir) {
     for (const auto& kv : st.tensors()) {
         if (!expected.count(kv.first)) nhdf_fail("unexpected tensor " + kv.first);
     }
-    fc_ = int8_rows(l0_, {&expect_bf16(st, "fc.weight", {H, n_taps_ * H})}, n_taps_ * H);
+    fc_ = upload_bf16(l0_, expect_bf16(st, "fc.weight", {H, n_taps_ * H}));
     embed_ = upload_bf16(l0_, expect_bf16(st, "embed_tokens.weight", {V, H}));
     hidden_norm_w_ = upload_bf16(l0_, expect_bf16(st, "hidden_norm.weight", {H}));
     final_norm_w_ = upload_bf16(l0_, expect_bf16(st, "norm.weight", {H}));
@@ -230,7 +232,10 @@ void NemotronHDFlashDrafter::ingest_context(int pos0, int n, int r0) {
         const int m = std::min(kRows, n - s);
         l0_.launch(k_taps_gather_, (uint32_t)((n_taps_ * H / 8 + 63) / 64), (uint32_t)m, 1, 64, 1, 1, target_.d_taps_,
                    d_ctx_in_, H, n_taps_, NemotronHEngine::kMaxChunk, r0 + s);
-        launch_proj(d_ctx_in_, fc_, d_fc_out_, m);
+        // fc in BF16 (XMX, FP32 sums): row INT8 activations over the 6 concatenated taps, whose scales differ by layer,
+        // cost 7 points of acceptance (47.8% -> 54.9% on a 2K chat prompt).
+        l0_.launch(k_bf16_gemm_, (uint32_t)((H + 63) / 64), (uint32_t)((m + 63) / 64), 1, 64, 1, 1, d_ctx_in_, fc_, d_fc_out_, m,
+                   H, n_taps_ * H);
         l0_.launch(k_rmsnorm_, (uint32_t)m, 1, 1, 256, 1, 1, d_fc_out_, hidden_norm_w_, d_ctx_norm_, H, cfg_.rms_norm_eps);
         for (const auto& lw : layers_) {
             launch_proj(d_ctx_norm_, lw.kv, d_ctx_kv_, m);
@@ -251,7 +256,7 @@ void NemotronHDFlashDrafter::propose(int anchor_tok, int anchor_pos, int K, int*
     const int B = 1 + K;
     const int H = cfg_.hidden_size, I = cfg_.intermediate_size, Hq = cfg_.num_heads, Hkv = cfg_.num_kv_heads;
     const int G = Hq / Hkv, V = cfg_.vocab_size;
-    const float attn_scale = cfg_.attention_factor * cfg_.attention_factor / std::sqrt((float)cfg_.head_dim);
+    const float attn_scale = 1.0f / std::sqrt((float)cfg_.head_dim);
     const int window = target_.max_seq_ + 64;  // every context key
 
     h_anchor_[0] = anchor_pos;

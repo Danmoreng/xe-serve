@@ -55,11 +55,17 @@ void NemotronHEngine::enable_taps(const std::vector<int>& layer_ids) {
     l0_.sync();
 }
 
-// Tap slot of layer l <- hidden + delta (the residual stream after layer l), the bits the next add_rmsnorm writes.
-// d_norm_ takes the unused normalized rows; every caller rewrites it before reading it.
+// Tap slot of layer l <- HF hidden_states[l + 1]: hidden + delta (the residual stream after layer l, the bits the
+// next add_rmsnorm writes), except after the last layer, where HF returns the final norm_f output (last_hidden_state
+// replaces hidden_states[-1]), i.e. the lm_head input. d_norm_ is scratch here; every caller rewrites it before use.
 void NemotronHEngine::capture_tap(int l, int rows) {
     const int H = cfg_.hidden_size;
     void* dst = static_cast<uint16_t*>(d_taps_) + (size_t)tap_slot_[(size_t)l] * kMaxChunk * H;
+    if (l == cfg_.num_layers - 1) {
+        l0_.d2d(d_norm_, d_hidden_, (size_t)rows * H * 2);
+        l0_.launch(k_add_rmsnorm_, (uint32_t)rows, 1u, 1u, 256u, 1u, 1u, d_norm_, d_delta_, norm_f_, dst, H, cfg_.norm_eps);
+        return;
+    }
     l0_.d2d(dst, d_hidden_, (size_t)rows * H * 2);
     l0_.launch(k_add_rmsnorm_, (uint32_t)rows, 1u, 1u, 256u, 1u, 1u, dst, d_delta_, norm_f_, d_norm_, H, cfg_.norm_eps);
 }
