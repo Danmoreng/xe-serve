@@ -4,11 +4,15 @@
 Single binary · zero Python runtime · zero PyTorch · Docker optional · OpenAI-compatible HTTP/SSE server · 3.6–9 s warm NVMe model load.
 
 <p align="center">
-  <img src="assets/v014-b70-before-after.png" alt="xe-serve v0.13.0 vs v0.14.0 benchmarks on 1x Intel Arc Pro B70 (real model-card sampling and exact multi-slot XMX)" width="100%">
+  <img src="assets/v014-b70-before-after.png" alt="xe-serve v0.13.0 vs v0.14.0 benchmarks on 1x Intel Arc Pro B70 (100% real model-card sampling)" width="100%">
 </p>
 
 <p align="center">
-  <img src="assets/v014-all-cards-v013-vs-v014.png" alt="xe-serve v0.13.0 vs v0.14.0 across Intel Arc Battlemage card tiers (B570 10G through Pro B70 32G)" width="100%">
+  <img src="assets/v014-context-scaling-curve.png" alt="xe-serve v0.14.0 full context-depth scaling curve (4K to 505K live on 1x Arc Pro B70, real sampling)" width="100%">
+</p>
+
+<p align="center">
+  <img src="assets/v014-all-cards-v013-vs-v014.png" alt="xe-serve v0.13.0 vs v0.14.0 across Battlemage VRAM profiles (real sampling; VRAM-cap sims vs native B70)" width="100%">
 </p>
 
 <p align="center">

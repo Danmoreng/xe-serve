@@ -100,10 +100,13 @@ python3 tests/test_kernel_manifest.py
 10. SPDX license header on every tracked source file under `src/`, `kernels/`, `tests/` and `tools/` (`python3 tests/add_spdx_headers.py` adds missing ones);
 11. `xe-core v2` header contract (`src/xe_core/*.hpp`: single directory, no `*_model.hpp` includes or engine identifiers, no heavy headers or `std::function` in hot headers, CPU suite compiles `-O0 -Werror` and `nm` proves `xe2::core::IDraftPipeline` is the only vtable).
 
-### 6. Release hygiene & cross-release benchmark gate
+### 6. Release hygiene, benchmark rules & cross-release gate
 
 - Update `CHANGELOG.md` for every user-visible change.
-- Put hardware, model, quantization, context, concurrency, sample count, and units next to every performance number.
+- **NO greedy headline speeds (hard rule):** NEVER publish `--greedy` (`temp=0`) `tok/s` as a headline throughput claim in `README.md`, release notes, charts, social cards, or posts. Reserve `--greedy` strictly for `ndiff = 0` bit-exactness parity gates. Every published decode, speculative, or concurrent `tok/s` number MUST use **real model-card sampling** (e.g. `temp=1.0, top_p=0.95, top_k=20, seed=42` on Qwen4).
+- **Full-context scaling required (hard rule):** Always report and plot **both prefill and decode `tok/s` across the whole context window** (`4K -> 16K -> 32K -> 64K -> 128K -> 256K / 512K+`) so real depth falloff is transparent — never cherry-pick only `0K` or `8K`.
+- **Honest hardware provenance (hard rule):** Put hardware, model, quantization, context, concurrency, sampling config, sample count, and units next to every performance number. NEVER present `--vram-cap` simulations on B70 as native B570/B580/B50/B60 card receipts; always label them explicitly `VRAM-cap sim on B70`.
+- **Visual asset check:** Visually inspect every generated `.png` chart/social card before committing or publishing to catch overlapping text, clipped labels, or unlabelled simulations.
 - Keep benchmark claims tied to a reproducible command or test file.
 - For release before/after claims, run `tools/xe_release_bench.py` (`run --profile standard --out before.json` -> upgrade -> `after.json` -> `compare`) using real model-card sampling (`temp=1.0, top_p=0.95, top_k=20, seed=42`), covering serial, MTP, DFlash-2, long-context `k8v4`/BF16 `S_state`, concurrent HTTP serve, 8K prefill `p99 TBT` stall, prefix-cache return TTFT, and VRAM/capacity.
 - For lossy KV/weight format quality claims, use `--eval-prefill-logits` / `--eval-prefill-split` with `tests/quality_gate_suite.py` (memmap chunked KL, `pos0` exclusion, `kl_p99`, paired block bootstrap, and `--nc2-known-bad` negative-control rejection).

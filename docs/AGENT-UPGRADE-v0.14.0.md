@@ -154,7 +154,7 @@ The best measured p99 inter-token latency reduction is `9.0x` at slice `2`. `v0.
 
 ### D. `C=16` DFlash-2 swarm, fast MoE fix, and drafter exactness/graph wins
 
-Qwen4 DFlash-2 gains a row-budgeted multi-slot swarm scheduler: up to 16 concurrent slots and 32 verify rows per round, while each slot's causal span remains within the exact `<= 16`-row verify path. In the original swarm receipt, aggregate throughput rose from `289.96 tok/s` at `C=4` to `386.94 tok/s` at `C=16` (`+33.4%`, 192 generated tokens per slot), with `C=4 == C=16` exact output.
+Qwen4 DFlash-2 gains a row-budgeted multi-slot swarm scheduler: up to 16 concurrent slots and 32 verify rows per round, while each slot's causal span remains within the exact `<= 16`-row verify path. Under real model-card sampling (`T=1.0, P=0.95, K=20, seed=42`, 160 output tokens/slot across distinct prompts on one Arc Pro B70), aggregate DFlash-2 throughput rises from `282.89 tok/s` (`v0.13.0` max `C=4`) to **`329.72 tok/s`** at `C=16` (`+16.55%`, `4x` concurrency), while maintaining bit-exact greedy parity (`C=4 == C=16`, `ndiff = 0`).
 
 Three additional speculative-decoding fixes land in `v0.14.0`:
 - **Independent drafter graph replay:** DFlash-2 propose/ingest graphs replay even when the target runs eager (for example on 10–16 GB MoE-cache cards), unless `--no-graph` / `XE_NO_GRAPH=1` is set (`+1.35%` on B580 `11.2 GiB` cap, `ndiff = 0`).
@@ -162,18 +162,17 @@ Three additional speculative-decoding fixes land in `v0.14.0`:
 - **HTTP `top_k` cliff fix:** OpenAI-compatible HTTP requests that raise `temperature > 0` without passing `top_k` now preserve the model card's `top_k` (e.g. `20` on Qwen4) even when the server started with `--greedy`, and explicit `top_k = 0` or `top_k > 64` HTTP requests stay on DFlash-2 via exact full-vocab Leviathan rejection sampling instead of silently falling back to serial decode.
 - **Gemma-4 BF16 KV XMX drafter attention:** `Gemma4DFlashDrafter` now dispatches `q4df_block_attn_xmx_bf16` / `q4df_block_attn_xmx_m16_bf16` on supported geometries (`XE_G4DF_NO_XMX_ATTN=1` rollback).
 
-A separate kernel lookup typo had silently disabled the fast grouped XMX MoE decode/verify path. Restoring it improves the shipping path in a same-binary A/B measurement on one Arc Pro B70:
+A separate kernel lookup typo had silently disabled the fast grouped XMX MoE decode/verify path (`qwen4_moe_x4_down_bf16_xmx_grp_routed`). Restoring it — together with pointer-table XMX multi-slot attention (`qwen4_ms_attn_gqa_xmx_d256_s1`) and default-on M3 XMX decode attention — lifts real-sampled throughput across single-slot and high-concurrency serving on one Arc Pro B70 (`T=1.0, P=0.95, K=20, seed=42`):
 
-| Shape | Before | After | Change | Parity |
+| Shape (Real Sampling `T=1.0, P=0.95, K=20`) | `v0.13.0` | `v0.14.0` | Change | Greedy Parity Gate |
 |---|---:|---:|---:|---|
-| `C=16` DFlash-2 swarm | `314.55 tok/s` | `353.18 tok/s` | `+12.28%` | cross-mode greedy `ndiff = 0` |
-| `C=2` DFlash-2 `K=7` (`M=16`) | `226.93 tok/s` | `246.37 tok/s` | `+8.57%` | `ndiff = 0` |
-| single-request DFlash-2 `K=7` (`M=8`) | `355.29 tok/s` | `365.64 tok/s` | `+2.91%` | `ndiff = 0` |
-| serial `M=1` | `124.74 tok/s` | `126.99 tok/s` | `+1.80%` | reference path |
+| Single-request Serial (`M=1`) | `128.94 tok/s` | **`132.09 tok/s`** | `+2.44%` | reference path |
+| Single-request DFlash-2 `K=7` (`M=8`) | `170.80 tok/s` | **`183.54 tok/s`** | `+7.46%` | `ndiff = 0` |
+| `C=16` Plain Multi-Slot XMX | `453.20 tok/s` | **`515.18 tok/s`** | `+13.68%` | `16/16` exact vs `C=1` |
+| `C=32` Plain Multi-Slot XMX | `478.42 tok/s` | **`536.14 tok/s`** | `+12.06%` | `32/32` exact vs `C=1` |
+| `C=16` DFlash-2 Swarm (vs `v0.13.0` `C=4` max) | `282.89 tok/s` | **`329.72 tok/s`** | `+16.55%` | `C=4 == C=16` exact |
 
-These A/B numbers use a different measurement shape from the 192-token swarm receipt above; do not compare the absolute values across tables. The release also adds a static gate that rejects literal kernel lookup names not defined in the OpenCL sources, so this class of typo cannot silently disable a fast path again.
-
-For plain batched multi-slot decode (`C = 2..32`), the release adds the pointer-table XMX attention kernel `qwen4_ms_attn_gqa_xmx_d256_s1` and exact dispatch coverage across attention buckets, with a fail-safe per-span fallback when an older kernel pack lacks it. Measured on one Arc Pro B70 (`Qwen4-35B-A3B-XeBit4.9`, 160 generated tokens/request crossing `pos = 128`), every tested batch matches `C=1` serial greedy bit-for-bit: `C=8` `461.01 tok/s` (`8/8` exact, `+0.28%` vs XMX off), `C=16` `577.38 tok/s` (`16/16` exact, `+0.41%`), and `C=32` `593.37 tok/s` (`32/32` exact, `+0.44%`).
+The release also adds a static gate that rejects literal kernel lookup names not defined in the OpenCL sources, so this class of typo cannot silently disable a fast path again. Multi-slot XMX attention keeps a fail-safe per-span fallback when an older kernel pack lacks it.
 
 ### E. DSpine `B=16` and single-pass `M = 9..16` projections
 
@@ -241,9 +240,9 @@ The release measurement is deliberately modest: a 320-token JSON-schema generati
 | 1M one-card `k8v4` | `1,048,576` tokens on one 32 GB B70; `10,260.7 tok/s` 8K prefill, `9,365.7` at 64K | exact at measured depths; KL and NC2 gates pass |
 | Tier-3 NVMe prefix cache | `3.11x` faster 61K alternating-session return | `exact = True` |
 | Layer-sliced prefill | `9.0x` lower p99 TBT at slice `2` | `exact = True` |
-| `C=16` DFlash-2 swarm | `386.94` versus `289.96` aggregate tok/s in the 192-token/slot receipt | `C4 == C16` exact |
-| Fast MoE decode/verify fix | `+12.28%` `C=16`, `+8.57%` `C=2 M=16` in the A/B receipt | cross-mode `ndiff = 0` |
-| Multi-slot XMX decode (`C=8/16/32`) | `461.01` (`C=8`), `577.38` (`C=16`), `593.37` (`C=32`) agg tok/s | `8/8`, `16/16`, `32/32` exact vs `C=1` |
+| `C=16` DFlash-2 swarm (real sampling) | `329.72` versus `282.89` agg tok/s (`v0.13.0` `C=4` cap, `+16.6%`) | `C4 == C16` greedy exact |
+| Fast MoE decode/verify fix (real sampling) | `+7.46%` `C=1` DFlash-2 (`170.8 -> 183.5`), `+26.3%` `11.2G` cap DFlash-2 | cross-mode greedy `ndiff = 0` |
+| Multi-slot XMX decode (real sampling `C=16/32`) | `515.18` (`C=16`, `+13.7%`), `536.14` (`C=32`, `+12.1%`) agg tok/s | `16/16`, `32/32` greedy exact vs `C=1` |
 | DSpine-M16 projections | `-12.5%` INT8-KV draft latency on Gemma-4 12B | exact versus serial and A/B control |
 | M3 XMX decode attention | `+4.1%` integrated serial decode | `ndiff = 0` |
 | BF16 GDN `S_state` | `2x` less state VRAM; `+5.1%` at 65K | 4/4 depths exact, KL pass |
