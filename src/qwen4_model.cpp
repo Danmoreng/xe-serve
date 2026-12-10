@@ -6947,27 +6947,34 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
     const uint64_t xi8_b   = (uint64_t)chunk_size * H;
     const uint64_t sx_b    = (uint64_t)chunk_size * sizeof(float);
     const uint64_t p_chunk = (uint64_t)chunk_size * top_k;
-    const uint64_t tiles_one_b = (p_chunk / 32 + E + 1) * 3 * sizeof(int);
+    auto tiles_cap_for = [&](int sc) -> uint64_t {
+        const uint64_t p_sc = (uint64_t)sc * p_chunk;
+        return (p_sc / 64 + (uint64_t)E + (uint64_t)sc * 2 + 64) * 3 * sizeof(int);
+    };
     // page_state: hc/blk/inj of chunks 1..sc-1 live in pinned host and bounce through one device buffer.
-    // exp/topk/xi8 stay per chunk: every chunk consumes a loaded expert wave before the next wave evicts it.
+    // xi8/sx/exp_out are single contiguous [P_sc, ...] slabs so every MoE wave runs ONE merged batch
+    // across all sc chunks (100% tile128 fill, 1x weight reads, sc-fold fewer kernel launches).
     auto sc_bytes = [&](int sc, bool page_state) -> uint64_t {
         const uint64_t p_sc = (uint64_t)sc * p_chunk;
         const uint64_t state = page_state ? (hc_b + blk_b + inj_b)
                                           : (uint64_t)(sc - 1) * (hc_b + blk_b + inj_b);
         return state +
-               (uint64_t)(sc - 1) * (exp_b + topkw_b + shg_b) +
+               (uint64_t)sc * exp_b +
+               (uint64_t)(sc - 1) * (topkw_b + shg_b) +
                (uint64_t)sc * (xi8_b + sx_b) +
                (uint64_t)sc * chunk_size * sizeof(int) +       // positions
                p_sc * sizeof(int) +                            // topk ids
                p_sc * sizeof(int) +                            // permutation
-               (uint64_t)sc * tiles_one_b +                    // wave tiles
-               (uint64_t)sc * 64 * sizeof(int);                // wave tile counts
+               tiles_cap_for(sc) +                             // merged wave tiles
+               (uint64_t)(sc * 2 + 80) * sizeof(int);          // merged sub-wave tile counts
     };
 
     constexpr uint64_t kL0MarginStandalone = 1024ULL * 1024ULL * 1024ULL;
     constexpr uint64_t kL0MarginMoe = 256ULL * 1024ULL * 1024ULL;
     constexpr uint64_t kExtraSlack = 8ULL * 1024ULL * 1024ULL;
-    const uint64_t kL0Margin = (moe_slots_ > 0) ? kL0MarginMoe : kL0MarginStandalone;
+    const uint64_t kL0Margin = std::max(
+        (moe_slots_ > 0) ? kL0MarginMoe : kL0MarginStandalone,
+        vram_reserve_bytes());
     if (l0_.total_vram_bytes_ == 0) return 0; // fail closed: unknown VRAM falls back to chunk-major prefill
     // Map any demand-paged VMEM KV pages needed for this span before sizing layer-major scratch so
     // alloc_device_bytes_ reflects actual mapped KV and TempDevs can safely borrow unmapped KV reserve.
@@ -6983,8 +6990,24 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
         if (sc_bytes(sc, true) <= avail_vram) { sc_page = sc; break; }
     }
     auto n_groups = [&](int sc) -> int { return sc < 2 ? n_cand : (n_cand + sc - 1) / sc; };
-    // Page hc/blk/inj only when it cuts the number of full-model passes; otherwise the extra PCIe traffic is pure cost.
-    const bool page_state = sc_page >= 2 && n_groups(sc_page) < n_groups(sc_res);
+    // Estimate one full-model pass of cold expert H2D bytes across all MoE classes.
+    // Paging hc/blk/inj synchronously costs 4 * (sc_page - 1) * (hc+blk+inj) * L per group;
+    // only enable page_state when that synchronous PCIe traffic is strictly < half the saved async expert H2D.
+    uint64_t cold_pass_bytes = 0;
+    for (const auto& mc : moe_classes_) {
+        const uint64_t total_exp = (uint64_t)mc.layers.size() * (uint64_t)E;
+        const uint64_t res_exp = std::min<uint64_t>(total_exp, (uint64_t)std::max(0, mc.S));
+        uint64_t per_exp = 0;
+        for (const auto& t : mc.tensors) per_exp += t.per_expert;
+        cold_pass_bytes += (total_exp - res_exp) * per_exp;
+    }
+    const uint64_t saved_passes = (sc_page >= 2 && n_groups(sc_page) < n_groups(sc_res))
+        ? (uint64_t)(n_groups(sc_res) - n_groups(sc_page)) : 0;
+    const uint64_t page_io_bytes = (sc_page >= 2)
+        ? (4ULL * (uint64_t)(sc_page - 1) * (hc_b + blk_b + inj_b) * (uint64_t)cfg_.num_layers * (uint64_t)n_groups(sc_page))
+        : 0;
+    const bool page_state = (sc_page >= 2) && (saved_passes > 0) &&
+                            (page_io_bytes * 2ULL < saved_passes * cold_pass_bytes);
     const int max_sc = page_state ? sc_page : sc_res;
     if (max_sc < 2) return 0;
 
@@ -7060,13 +7083,11 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
         const size_t inj_bytes   = inj_b;
         const size_t topkw_bytes = topkw_b;
         const size_t shg_bytes   = shg_b;
-        const size_t exp_bytes   = exp_b;
-        const size_t xi8_bytes   = xi8_b;
-        const size_t sx_bytes    = sx_b;
         const size_t pos_bytes   = (size_t)P_sc * sizeof(int);
         const size_t ids_bytes   = (size_t)P_sc * top_k * sizeof(int);
-        const size_t tiles_cap   = (size_t)sc * ((size_t)chunk_size * top_k / 32 + E + 1) * 3 * sizeof(int);
-        const size_t nt_bytes    = (size_t)sc * 64 * sizeof(int);
+        const size_t max_subwaves = (size_t)sc * 2 + 80;
+        const size_t tiles_cap   = (size_t)tiles_cap_for(sc);
+        const size_t nt_bytes    = max_subwaves * sizeof(int);
 
         struct HostPages {
             L0Runtime& l0;
@@ -7104,7 +7125,7 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
         void* bounce_blk = nullptr;
         void* bounce_inj = nullptr;
         hc_buf[0] = d_hc_state_; blk_buf[0] = d_blk_out_; inj_buf[0] = d_hc_inj_;
-        topk_w_buf[0] = d_topk_w_; sh_gate_buf[0] = d_sh_gate_; exp_out_buf[0] = d_exp_out_;
+        topk_w_buf[0] = d_topk_w_; sh_gate_buf[0] = d_sh_gate_;
         if (page_state) {
             bounce_hc = td.alloc(hc_bytes);
             bounce_blk = td.alloc(blk_bytes);
@@ -7125,17 +7146,21 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
             }
             topk_w_buf[(size_t)c] = td.alloc(topkw_bytes);
             sh_gate_buf[(size_t)c] = td.alloc(shg_bytes);
-            exp_out_buf[(size_t)c] = td.alloc(exp_bytes);
         }
+        void* d_lm_exp_out = td.alloc((size_t)P_sc * (size_t)top_k * (size_t)H * 2);
+        void* d_lm_xi8     = td.alloc((size_t)P_sc * (size_t)H);
+        void* d_lm_sx      = td.alloc((size_t)P_sc * sizeof(float));
         for (int c = 0; c < sc; ++c) {
-            xi8_buf[(size_t)c] = td.alloc(xi8_bytes);
-            sx_buf[(size_t)c] = td.alloc(sx_bytes);
+            exp_out_buf[(size_t)c] = static_cast<uint16_t*>(d_lm_exp_out) + (size_t)c_off[(size_t)c] * (size_t)top_k * (size_t)H;
+            xi8_buf[(size_t)c]     = static_cast<char*>(d_lm_xi8) + (size_t)c_off[(size_t)c] * (size_t)H;
+            sx_buf[(size_t)c]      = static_cast<float*>(d_lm_sx) + (size_t)c_off[(size_t)c];
         }
         void* d_lm_positions_ = td.alloc(pos_bytes);
         void* d_lm_topk_ids_  = td.alloc(ids_bytes);
         void* d_lm_perm_      = td.alloc(ids_bytes);
         void* d_lm_tiles_     = td.alloc(tiles_cap);
         void* d_lm_nt_        = td.alloc(nt_bytes);
+        int* h_lm_topk        = static_cast<int*>(hp.alloc(ids_bytes));
         int* h_lm_perm        = static_cast<int*>(hp.alloc(ids_bytes));
         int* h_lm_tiles       = static_cast<int*>(hp.alloc(tiles_cap));
         int* h_lm_nt          = static_cast<int*>(hp.alloc(nt_bytes));
@@ -7338,42 +7363,30 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
 
                 auto& mc = moe_classes_[(size_t)lw.moe_cache_idx];
                 moe_cache_begin_forward(lw, P_sc);
-                auto all_topk_owner = std::make_unique<std::vector<int>>((size_t)P_sc * top_k);
-                std::vector<int>& all_topk = *all_topk_owner;
                 {
-                    DmaDrainGuard dma_guard(l0_, fatal_dma_fault_);
-                    dma_guard.pin(all_topk_owner);
                     const auto t_route0 = std::chrono::steady_clock::now();
                     if (lm_route_async) {
                         // The BCS copy depends only on the router barrier queued after the final chunk's top-k D2D.
-                        // It overlaps the shared-expert/activation-quant tail instead of draining the whole CCS list.
+                        // Using pinned h_lm_topk avoids per-layer driver bounce-pinning of unpinned host vectors.
                         l0_.bcs_wait(lm_router_ready_ev_);
-                        l0_.d2h_bcs(all_topk.data(), d_lm_topk_ids_, ids_bytes, lm_topk_d2h_ev_);
+                        l0_.d2h_bcs(h_lm_topk, d_lm_topk_ids_, ids_bytes, lm_topk_d2h_ev_);
                         l0_.event_host_sync(lm_topk_d2h_ev_);
                     } else {
-                        l0_.d2h(all_topk.data(), d_lm_topk_ids_, ids_bytes);
+                        l0_.d2h(h_lm_topk, d_lm_topk_ids_, ids_bytes);
                         l0_.sync();
                     }
-                    // The previous layer waited on its last wave's copy event, so the copy engine is idle.
-                    // A sync_bcs here drained it again on every layer.
                     moe_stats_.route_ms += std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - t_route0).count();
-                    dma_guard.disarm();
                 }
 
                 std::vector<int> cnt_tot((size_t)E, 0);
-                std::vector<std::vector<int>> cnt_c((size_t)sc, std::vector<int>((size_t)E, 0));
-                for (int p = 0; p < P_sc * top_k; ++p) {
-                    const int e = all_topk[(size_t)p];
+                const int P_pairs = P_sc * top_k;
+                for (int p = 0; p < P_pairs; ++p) {
+                    const int e = h_lm_topk[p];
                     if (e < 0 || e >= E) throw std::runtime_error("Fail-closed: router produced expert id " + std::to_string(e) + " outside [0, " + std::to_string(E) + ")");
                     ++cnt_tot[(size_t)e];
                 }
-                if (moe_hot_ && moe_canary_base_ < 0) moe_hot_->record(lw.moe_layer, all_topk.data(), P_sc * top_k);
-                for (int c = 0; c < sc; ++c) {
-                    const int base = c_off[(size_t)c] * top_k;
-                    const int np = c_len[(size_t)c] * top_k;
-                    for (int p = 0; p < np; ++p) ++cnt_c[(size_t)c][(size_t)all_topk[(size_t)base + p]];
-                }
+                if (moe_hot_ && moe_canary_base_ < 0) moe_hot_->record(lw.moe_layer, h_lm_topk, P_pairs);
 
                 try {
                     MoePrefillPlan plan;
@@ -7386,7 +7399,7 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                         }
                         plan.n_hits = (int)plan.waves[0].experts.size();
                     } else {
-                        plan = mc.res->plan_prefill(lw.moe_local, all_topk.data(), P_sc * top_k, top_k, moe_clock_cur_);
+                        plan = mc.res->plan_prefill(lw.moe_local, h_lm_topk, P_pairs, top_k, moe_clock_cur_);
                     }
                     moe_stats_.pre_hits += (uint64_t)plan.n_hits;
                     moe_stats_.pre_misses += (uint64_t)plan.n_misses;
@@ -7421,7 +7434,8 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                     }
 
                     const int nw = (int)plan.waves.size();
-                    struct SCWave { std::vector<MoeLoad> loads; int fence = -1; };
+                    struct SCWave { std::vector<MoeLoad> loads; int fence = -1; int sw0 = 0; int sw1 = 0; };
+                    struct SubWave { int row0 = 0; int rows = 0; int tile0 = 0; int ntiles = 0; };
                     std::vector<SCWave> waves((size_t)nw);
                     for (int w = 0; w < nw; ++w) {
                         waves[(size_t)w].loads = plan.waves[(size_t)w].loads;
@@ -7431,76 +7445,86 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                         if (waves[(size_t)w].fence >= w) throw std::runtime_error("Fail-closed: MoE prefill wave fence is not before its wave");
                     }
 
-                    std::vector<std::vector<int>> wave_rows0((size_t)sc, std::vector<int>((size_t)nw, 0));
-                    std::vector<std::vector<int>> wave_rows1((size_t)sc, std::vector<int>((size_t)nw, 0));
-                    std::vector<std::vector<int>> wave_tiles0((size_t)sc, std::vector<int>((size_t)nw, 0));
-                    std::vector<std::vector<int>> tile_sz_c((size_t)sc, std::vector<int>(1, 64));
-                    auto perm_all_owner = std::make_unique<std::vector<int>>((size_t)P_sc * top_k, 0);
+                    const auto& eg = lw.exp_gate_up;
+                    const auto& ed = lw.exp_down;
+                    const bool use_t128 = (P_sc >= 256 && moe_tile_kernel(eg, true) != nullptr && moe_tile_kernel(ed, true) != nullptr);
+                    const int tile_sz = use_t128 ? 128 : 64;
+                    const int max_sub_rows = chunk_size * top_k;
+
+                    auto perm_all_owner = std::make_unique<std::vector<int>>((size_t)P_pairs, 0);
                     auto tiles_all_owner = std::make_unique<std::vector<int>>();
-                    auto nt_all_owner = std::make_unique<std::vector<int>>((size_t)sc * 64, 0);
+                    auto nt_all_owner = std::make_unique<std::vector<int>>(max_subwaves, 0);
                     std::vector<int>& perm_all = *perm_all_owner;
                     std::vector<int>& tiles_all = *tiles_all_owner;
                     std::vector<int>& nt_all = *nt_all_owner;
-                    std::vector<int> tile_base((size_t)sc, 0);
-                    tiles_all.reserve((size_t)sc * ((size_t)chunk_size * top_k / 32 + E + 1) * 3);
+                    tiles_all.reserve(tiles_cap / sizeof(int));
 
-                    for (int c = 0; c < sc; ++c) {
-                        const auto& eg = lw.exp_gate_up;
-                        const auto& ed = lw.exp_down;
-                        const bool use_t128_c = (c_len[(size_t)c] >= 256 && moe_tile_kernel(eg, true) != nullptr && moe_tile_kernel(ed, true) != nullptr);
-                        tile_sz_c[(size_t)c][0] = use_t128_c ? 128 : 64;
-                        const int tile_sz = tile_sz_c[(size_t)c][0];
-                        tile_base[(size_t)c] = (int)tiles_all.size() / 3;
-                        std::vector<int> row_of((size_t)E, -1), fill((size_t)E, 0);
-                        int row = 0;
-                        for (int w = 0; w < nw; ++w) {
-                            const auto& pw = plan.waves[(size_t)w];
-                            wave_rows0[(size_t)c][(size_t)w] = row;
-                            wave_tiles0[(size_t)c][(size_t)w] = (int)tiles_all.size() / 3 - tile_base[(size_t)c];
-                            const int wave_row0 = row;
-                            int ntiles_wave = 0;
-                            for (size_t ie = 0; ie < pw.experts.size(); ++ie) {
-                                const int e = pw.experts[ie];
-                                const int cnt = cnt_c[(size_t)c][(size_t)e];
-                                if (cnt == 0) continue;
-                                row_of[(size_t)e] = row;
-                                for (int j = 0; j < cnt; j += tile_sz) {
-                                    const int slot = pw.slots[ie];
-                                    if (slot < 0 || slot >= mc.S) throw std::runtime_error("Fail-closed: MoE prefill plan produced invalid slot id " + std::to_string(slot) + " outside [0, " + std::to_string(mc.S) + ")");
-                                    tiles_all.push_back(slot);
-                                    tiles_all.push_back((row - wave_row0) + j);
-                                    tiles_all.push_back(std::min(tile_sz, cnt - j));
-                                    ++ntiles_wave;
-                                }
-                                row += cnt;
+                    std::vector<SubWave> subwaves;
+                    subwaves.reserve(max_subwaves);
+                    std::vector<int> row_of((size_t)E, -1), fill((size_t)E, 0);
+                    int row = 0;
+                    for (int w = 0; w < nw; ++w) {
+                        const auto& pw = plan.waves[(size_t)w];
+                        waves[(size_t)w].sw0 = (int)subwaves.size();
+                        SubWave cur{row, 0, (int)tiles_all.size() / 3, 0};
+                        auto flush_sw = [&]() {
+                            if (cur.rows <= 0) return;
+                            const size_t sw_idx = subwaves.size();
+                            if (sw_idx >= max_subwaves) throw std::runtime_error("Fail-closed: layer-major MoE sub-wave count exceeds allocation");
+                            nt_all[sw_idx] = cur.ntiles;
+                            subwaves.push_back(cur);
+                            cur = SubWave{cur.row0 + cur.rows, 0, (int)tiles_all.size() / 3, 0};
+                        };
+                        for (size_t ie = 0; ie < pw.experts.size(); ++ie) {
+                            const int e = pw.experts[ie];
+                            const int cnt = cnt_tot[(size_t)e];
+                            if (cnt == 0) continue;
+                            const int slot = pw.slots[ie];
+                            if (slot < 0 || slot >= mc.S) throw std::runtime_error("Fail-closed: MoE prefill plan produced invalid slot id " + std::to_string(slot) + " outside [0, " + std::to_string(mc.S) + ")");
+                            row_of[(size_t)e] = row;
+                            if (cur.rows > 0 && cur.rows + cnt > max_sub_rows && cnt <= max_sub_rows) {
+                                flush_sw();
                             }
-                            wave_rows1[(size_t)c][(size_t)w] = row;
-                            nt_all[(size_t)c * 64 + w] = ntiles_wave;
+                            int rem = cnt;
+                            while (rem > 0) {
+                                if (cur.rows >= max_sub_rows) flush_sw();
+                                const int take = std::min(rem, max_sub_rows - cur.rows);
+                                for (int j = 0; j < take; j += tile_sz) {
+                                    tiles_all.push_back(slot);
+                                    tiles_all.push_back(cur.rows + j);
+                                    tiles_all.push_back(std::min(tile_sz, take - j));
+                                    ++cur.ntiles;
+                                }
+                                cur.rows += take;
+                                rem -= take;
+                            }
+                            row += cnt;
                         }
-                        const int pair0 = c_off[(size_t)c] * top_k;
-                        const int npair = c_len[(size_t)c] * top_k;
-                        for (int p = 0; p < npair; ++p) {
-                            const int e = all_topk[(size_t)pair0 + p];
-                            const int dst = pair0 + row_of[(size_t)e] + fill[(size_t)e]++;
-                            if (row_of[(size_t)e] < 0 || dst < pair0 || dst >= pair0 + npair) throw std::runtime_error("Fail-closed: layer-major MoE permutation row out of range");
-                            perm_all[(size_t)dst] = p;
-                        }
+                        flush_sw();
+                        waves[(size_t)w].sw1 = (int)subwaves.size();
+                    }
+                    for (int p = 0; p < P_pairs; ++p) {
+                        const int e = h_lm_topk[p];
+                        const int dst = row_of[(size_t)e] + fill[(size_t)e]++;
+                        if (row_of[(size_t)e] < 0 || dst < 0 || dst >= P_pairs) throw std::runtime_error("Fail-closed: layer-major MoE permutation row out of range");
+                        perm_all[(size_t)dst] = p;
                     }
 
                     const size_t tiles_bytes = tiles_all.size() * sizeof(int);
                     if (tiles_bytes > tiles_cap) throw std::runtime_error("Fail-closed: layer-major MoE tile metadata exceeds its allocation");
+                    const size_t active_nt_bytes = std::max<size_t>(1, subwaves.size()) * sizeof(int);
                     if (lm_route_async) {
                         // The pinned staging pages are written only after this layer's router D2H completed. That D2H
                         // was queued behind the previous layer's metadata copies on the in-order BCS list, so those
                         // copies are known complete before the pages are reused. CCS waits on the final copy instead
                         // of draining the whole compute queue for three small metadata uploads.
                         std::memcpy(h_lm_perm, perm_all.data(), ids_bytes);
-                        std::memcpy(h_lm_tiles, tiles_all.data(), tiles_bytes);
-                        std::memcpy(h_lm_nt, nt_all.data(), nt_bytes);
+                        if (tiles_bytes > 0) std::memcpy(h_lm_tiles, tiles_all.data(), tiles_bytes);
+                        std::memcpy(h_lm_nt, nt_all.data(), active_nt_bytes);
                         l0_.event_host_reset(lm_meta_h2d_ev_);
                         l0_.h2d_bcs(d_lm_perm_, h_lm_perm, ids_bytes, nullptr);
-                        l0_.h2d_bcs(d_lm_tiles_, h_lm_tiles, tiles_bytes, nullptr);
-                        l0_.h2d_bcs(d_lm_nt_, h_lm_nt, nt_bytes, lm_meta_h2d_ev_);
+                        if (tiles_bytes > 0) l0_.h2d_bcs(d_lm_tiles_, h_lm_tiles, tiles_bytes, nullptr);
+                        l0_.h2d_bcs(d_lm_nt_, h_lm_nt, active_nt_bytes, lm_meta_h2d_ev_);
                         l0_.ccs_wait(lm_meta_h2d_ev_);
                     } else {
                         DmaDrainGuard dma_guard(l0_, fatal_dma_fault_);
@@ -7508,8 +7532,8 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                         dma_guard.pin(tiles_all_owner);
                         dma_guard.pin(nt_all_owner);
                         l0_.h2d(d_lm_perm_, perm_all.data(), ids_bytes);
-                        l0_.h2d(d_lm_tiles_, tiles_all.data(), tiles_bytes);
-                        l0_.h2d(d_lm_nt_, nt_all.data(), nt_bytes);
+                        if (tiles_bytes > 0) l0_.h2d(d_lm_tiles_, tiles_all.data(), tiles_bytes);
+                        l0_.h2d(d_lm_nt_, nt_all.data(), active_nt_bytes);
                         l0_.sync();
                         dma_guard.disarm();
                     }
@@ -7524,59 +7548,66 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                         const auto& wv = waves[(size_t)j];
                         moe_cache_stage_prefill_wave(mc, lw.moe_layer, wv.loads, j, wv.fence, via_bcs, warm_admit, last_ring_wave);
                     };
-                    auto gather_c = [&](int j, int c) {
-                        const int rows = wave_rows1[(size_t)c][(size_t)j] - wave_rows0[(size_t)c][(size_t)j];
-                        if (rows == 0) return;
-                        void* perm_w = static_cast<char*>(d_lm_perm_) + ((size_t)c_off[(size_t)c] * top_k + wave_rows0[(size_t)c][(size_t)j]) * sizeof(int);
-                        l0_.launch(k_moe_gather_i8_, (uint32_t)rows, 1, 1, 16, 1, 1,
-                                   xi8_buf[(size_t)c], sx_buf[(size_t)c], perm_w, d_moe_xi8_, d_moe_sx_, lw.exp_gate_up.K, top_k);
+                    ze_kernel_handle_t kmg = moe_tile_kernel(eg, use_t128);
+                    ze_kernel_handle_t kmd = moe_tile_kernel(ed, use_t128);
+                    void* sgn_d = ed.signs ? ed.signs : signs_by_k_.at(ed.K);
+                    auto gather_sw = [&](int sw_idx) {
+                        const auto& sw = subwaves[(size_t)sw_idx];
+                        if (sw.rows <= 0) return;
+                        void* perm_w = static_cast<char*>(d_lm_perm_) + (size_t)sw.row0 * sizeof(int);
+                        l0_.launch(k_moe_gather_i8_, (uint32_t)sw.rows, 1, 1, 16, 1, 1,
+                                   d_lm_xi8, d_lm_sx, perm_w, d_moe_xi8_, d_moe_sx_, eg.K, top_k);
                     };
-                    auto expert_gemms_c = [&](int j, int c) {
-                        const int rows = wave_rows1[(size_t)c][(size_t)j] - wave_rows0[(size_t)c][(size_t)j];
-                        const int nt = nt_all[(size_t)c * 64 + j];
-                        if (rows == 0 || nt == 0) return;
-                        const auto& eg = lw.exp_gate_up;
-                        const auto& ed = lw.exp_down;
-                        const bool use_t128_c = (tile_sz_c[(size_t)c][0] == 128);
-                        ze_kernel_handle_t kmg = moe_tile_kernel(eg, use_t128_c);
-                        ze_kernel_handle_t kmd = moe_tile_kernel(ed, use_t128_c);
-                        void* perm_w = static_cast<char*>(d_lm_perm_) + ((size_t)c_off[(size_t)c] * top_k + wave_rows0[(size_t)c][(size_t)j]) * sizeof(int);
-                        void* tiles_w = static_cast<char*>(d_lm_tiles_) + ((size_t)tile_base[(size_t)c] + wave_tiles0[(size_t)c][(size_t)j]) * 3 * sizeof(int);
-                        void* nt_w = static_cast<char*>(d_lm_nt_) + ((size_t)c * 64 + j) * sizeof(int);
-                        void* sgn_d = ed.signs ? ed.signs : signs_by_k_.at(ed.K);
-                        l0_.launch(kmg, (uint32_t)(nt * ((eg.N + 127) / 128)), 1, 1, 128, 1, 1,
+                    auto expert_gemms_sw = [&](int sw_idx) {
+                        const auto& sw = subwaves[(size_t)sw_idx];
+                        if (sw.rows <= 0 || sw.ntiles <= 0) return;
+                        void* perm_w  = static_cast<char*>(d_lm_perm_)  + (size_t)sw.row0 * sizeof(int);
+                        void* tiles_w = static_cast<char*>(d_lm_tiles_) + (size_t)sw.tile0 * 3 * sizeof(int);
+                        void* nt_w    = static_cast<char*>(d_lm_nt_)    + (size_t)sw_idx * sizeof(int);
+                        l0_.launch(kmg, (uint32_t)(sw.ntiles * ((eg.N + 127) / 128)), 1, 1, 128, 1, 1,
                                    d_moe_xi8_, d_moe_sx_, eg.q_pack, eg.u_pack, eg.d_row, eg.bias_corr,
-                                   (void*)nullptr, tiles_w, nt_w, d_exp_gu_, rows, eg.N, eg.K, eg.E);
-                        l0_.launch(k_moe_silu_actq8_, (uint32_t)rows, 1, 1, (uint32_t)(I / 8), 1, 1,
+                                   (void*)nullptr, tiles_w, nt_w, d_exp_gu_, sw.rows, eg.N, eg.K, eg.E);
+                        l0_.launch(k_moe_silu_actq8_, (uint32_t)sw.rows, 1, 1, (uint32_t)(I / 8), 1, 1,
                                    d_exp_gu_, sgn_d, (void*)nullptr, d_moe_xi8_, d_moe_sx_, I);
-                        l0_.launch(kmd, (uint32_t)(nt * ((ed.N + 127) / 128)), 1, 1, 128, 1, 1,
+                        l0_.launch(kmd, (uint32_t)(sw.ntiles * ((ed.N + 127) / 128)), 1, 1, 128, 1, 1,
                                    d_moe_xi8_, d_moe_sx_, ed.q_pack, ed.u_pack, ed.d_row, ed.bias_corr,
-                                   perm_w, tiles_w, nt_w, exp_out_buf[(size_t)c], rows, ed.N, ed.K, ed.E);
+                                   perm_w, tiles_w, nt_w, d_lm_exp_out, sw.rows, ed.N, ed.K, ed.E);
                     };
                     auto wave_done = [&](int j) {
                         if (via_bcs) l0_.ccs_barrier_signal(moe_ev_done(l0_, j));
                         if (moe_debug_) { l0_.sync(); l0_.sync_bcs(); }
                     };
                     if (via_bcs) {
-                        for (int c = 0; c < sc; ++c) { gather_c(0, c); expert_gemms_c(0, c); }
+                        // Pre-stage all fence-free waves (typically waves 1 & 2 into the 64-slot ping-pong ring)
+                        // immediately so BCS runs back-to-back during wave 0's resident-VRAM compute.
+                        int next_stage = 1;
+                        while (next_stage < nw && waves[(size_t)next_stage].fence < 0) stage(next_stage++);
+                        for (int sw_i = waves[0].sw0; sw_i < waves[0].sw1; ++sw_i) {
+                            gather_sw(sw_i);
+                            expert_gemms_sw(sw_i);
+                        }
                         wave_done(0);
-                        stage(1);
+                        while (next_stage < nw && waves[(size_t)next_stage].fence <= 0) stage(next_stage++);
                         for (int j = 1; j < nw; ++j) {
-                            int c0 = -1;
-                            for (int c = 0; c < sc; ++c) {
-                                if (wave_rows1[(size_t)c][(size_t)j] > wave_rows0[(size_t)c][(size_t)j]) { c0 = c; break; }
-                            }
-                            if (c0 >= 0) gather_c(j, c0);
+                            const int sw0 = waves[(size_t)j].sw0;
+                            const int sw1 = waves[(size_t)j].sw1;
+                            if (sw0 < sw1) gather_sw(sw0);
                             if (!waves[(size_t)j].loads.empty()) l0_.ccs_wait(moe_ev_load(l0_, j));
-                            if (c0 >= 0) expert_gemms_c(j, c0);
-                            for (int c = c0 + 1; c < sc; ++c) { gather_c(j, c); expert_gemms_c(j, c); }
+                            if (sw0 < sw1) expert_gemms_sw(sw0);
+                            for (int sw_i = sw0 + 1; sw_i < sw1; ++sw_i) {
+                                gather_sw(sw_i);
+                                expert_gemms_sw(sw_i);
+                            }
                             wave_done(j);
-                            stage(j + 1);
+                            while (next_stage < nw && waves[(size_t)next_stage].fence <= j) stage(next_stage++);
                         }
                     } else {
                         for (int j = 0; j < nw; ++j) {
                             stage(j);
-                            for (int c = 0; c < sc; ++c) { gather_c(j, c); expert_gemms_c(j, c); }
+                            for (int sw_i = waves[(size_t)j].sw0; sw_i < waves[(size_t)j].sw1; ++sw_i) {
+                                gather_sw(sw_i);
+                                expert_gemms_sw(sw_i);
+                            }
                             wave_done(j);
                         }
                     }
