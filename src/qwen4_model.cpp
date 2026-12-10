@@ -1446,12 +1446,22 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
         k_qsa_sparse_s1_mf_  = l0_.get_kernel(mod_kv_mf_128_, "qwen4_qsa_sparse_attn_stage1_m" + bs);
         k_qsa_xmx_pre_v2_mf_ = l0_.get_kernel(mod_kv_mf_,     "qwen4_qsa_xmx_prefill_v2_m" + bs);
     }
+    k8v4_xmx_prefill_ = q4_k8v4_xmx_prefill_enabled(std::getenv("XE_K8V4_XMX_PREFILL"));
     if (kv_asym()) {
-        // K = INT8 / V = Manifold4b has no XMX prefill kernel: prefill runs the decode and sparse stage-1 kernels.
         mod_kv_mf_128_ = l0_.load_module(kdir, "qwen4_kv_manifold_decode128", "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt");
         k_qkv_gate_rope_asym_ = l0_.get_kernel(mod_kv_mf_128_, "qwen4_qkv_gate_rope_ki8_vmf4");
         k_attn_dec_s1_asym_   = l0_.get_kernel(mod_kv_mf_128_, "qwen4_attn_gqa_ki8_vmf4_d256");
         k_qsa_sparse_s1_asym_ = l0_.get_kernel(mod_kv_mf_128_, "qwen4_qsa_sparse_s1_ki8_vmf4");
+        if (k8v4_xmx_prefill_) {
+            mod_kv_mf_ = l0_.load_module(kdir, "qwen4_kv_manifold", "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
+            k_qsa_xmx_pre_v2_asym_ = l0_.try_get_kernel(mod_kv_mf_, "qwen4_qsa_xmx_prefill_v2_ki8_vmf4");
+            if (k_qsa_xmx_pre_v2_asym_ == nullptr) {
+                throw std::runtime_error(
+                    "Fail-closed: --kv-quant k8v4 XMX prefill requires qwen4_qsa_xmx_prefill_v2_ki8_vmf4, "
+                    "missing from the loaded qwen4_kv_manifold kernel pack. "
+                    "Rebuild the kernel pack with ./kernels/build_all.sh or set XE_K8V4_XMX_PREFILL=0.");
+            }
+        }
     }
     k_attn_dec_s2_  = l0_.get_kernel(mod_ops_, "attn_gqa_bf16_stage2");
     k_attn_pre_     = l0_.get_kernel(mod_ops_, "attn_prefill_gqa_bf16_d256");
@@ -4210,9 +4220,11 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
         throw std::runtime_error("Fail-closed: QSA needs Hq = gqa * Hkv with 1 <= gqa <= 16 (Hq " + std::to_string(Hq) + ", Hkv " + std::to_string(Hkv) + ")");
     }
     const float scale = 1.0f / std::sqrt((float)D);
-    // K = INT8 / V = Manifold4b has no XMX prefill kernel. Every row runs the decode kernel (dense rows) or sparse
-    // stage 1 (indexer-selected rows), in row chunks that fit d_mid_o_. A row's arithmetic depends on neither M nor
-    // the chunk, so verify rows match serial decode bit for bit.
+    // K = INT8 / V = Manifold4b decode and verify rows (M <= step_decode_rows_), plus XE_K8V4_XMX_PREFILL=0 fallback,
+    // run the decode kernel (dense rows) or sparse stage 1 (indexer-selected rows) in row chunks that fit d_mid_o_.
+    // A row's arithmetic depends on neither M nor the chunk, so verify rows match serial decode bit for bit.
+    // Prompt prefill chunks (M > step_decode_rows_) run the native XMX prefill kernel unless opted out.
+    const bool asym_xmx_pre = kv_asym() && q4_k8v4_use_xmx_prefill(k8v4_xmx_prefill_, M, step_decode_rows_);
     auto asym_rows_per_launch = [&](int splits) {
         return std::max(1, (int)(mid_slots_ / ((size_t)Hq * (size_t)splits)));
     };
@@ -4327,12 +4339,17 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
     const int m_dense = chunk.m_dense;
     const int sparse_q_off = m_dense;
     const int sparse_m = M - sparse_q_off;
-    if (m_dense > 0 && kv_asym()) {
+    if (m_dense > 0 && kv_asym() && !asym_xmx_pre) {
         launch_qsa_asym_dense(0, m_dense, num_splits);
     } else if (m_dense > 0) {
         const uint32_t dense_tiles = (uint32_t)((m_dense + 7) / 8);
         for (int hb = 0; hb < gqa; hb += 8) {
-            if (kv_is_manifold()) {
+            if (kv_asym()) {
+                l0_.launch(k_qsa_xmx_pre_v2_asym_, dense_tiles, (uint32_t)Hkv, 1, 256, 1, 1,
+                           d_q_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, lw.v_sink,
+                           d_qsa_union_g_, d_qsa_union_mask_, d_qsa_union_cnt_,
+                           positions, d_attn_out_, m_dense, Hq, Hkv, scale, 0, hb);
+            } else if (kv_is_manifold()) {
                 l0_.launch(k_qsa_xmx_pre_v2_mf_, dense_tiles, (uint32_t)Hkv, 1, 256, 1, 1,
                            d_q_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, lw.k_sink, lw.v_sink,
                            d_qsa_union_g_, d_qsa_union_mask_, d_qsa_union_cnt_,
@@ -4355,12 +4372,17 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
         }
     }
     if (!use_sparse && m_dense == 0) {
-        if (kv_asym()) {
+        if (kv_asym() && !asym_xmx_pre) {
             launch_qsa_asym_dense(0, M, num_splits);
         } else if (M > step_decode_rows_) {
             int sp0 = 0;
             for (int hb = 0; hb < gqa; hb += 8) {
-                if (kv_is_manifold()) {
+                if (kv_asym()) {
+                    l0_.launch(k_qsa_xmx_pre_v2_asym_, (uint32_t)((M + 7) / 8), (uint32_t)Hkv, 1, 256, 1, 1,
+                               d_q_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, lw.v_sink,
+                               d_qsa_union_g_, d_qsa_union_mask_, d_qsa_union_cnt_,
+                               positions, d_attn_out_, M, Hq, Hkv, scale, sp0, hb);
+                } else if (kv_is_manifold()) {
                     l0_.launch(k_qsa_xmx_pre_v2_mf_, (uint32_t)((M + 7) / 8), (uint32_t)Hkv, 1, 256, 1, 1,
                                d_q_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, lw.k_sink, lw.v_sink,
                                d_qsa_union_g_, d_qsa_union_mask_, d_qsa_union_cnt_,
@@ -4438,7 +4460,7 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
             }
             launch_qsa_topk512(d_idx_scores_, pos_tile, sel_tile, qm, score_stride);
         }
-        if (kv_asym()) {
+        if (kv_asym() && !asym_xmx_pre) {
             launch_qsa_asym_sparse(sparse_q_off, sparse_m, std::min(num_splits, 64));
         } else if (M > step_decode_rows_) {
             uint32_t n_tiles = (uint32_t)((sparse_m + 7) / 8);
@@ -4450,7 +4472,12 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
                        idx_sel_sparse, positions_sparse, d_qsa_union_g_, d_qsa_union_mask_, d_qsa_union_cnt_, sparse_m);
             int sp1 = 1;
             for (int hb = 0; hb < gqa; hb += 8) {
-                if (kv_is_manifold()) {
+                if (kv_asym()) {
+                    l0_.launch(k_qsa_xmx_pre_v2_asym_, n_tiles, (uint32_t)Hkv, 1, 256, 1, 1,
+                               q_sparse, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, lw.v_sink,
+                               d_qsa_union_g_, d_qsa_union_mask_, d_qsa_union_cnt_,
+                               positions_sparse, attn_sparse, sparse_m, Hq, Hkv, scale, sp1, hb);
+                } else if (kv_is_manifold()) {
                     l0_.launch(k_qsa_xmx_pre_v2_mf_, n_tiles, (uint32_t)Hkv, 1, 256, 1, 1,
                                q_sparse, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, lw.k_sink, lw.v_sink,
                                d_qsa_union_g_, d_qsa_union_mask_, d_qsa_union_cnt_,

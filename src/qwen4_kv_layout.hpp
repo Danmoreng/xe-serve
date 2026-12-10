@@ -155,8 +155,8 @@ inline Q4KvLayout q4_kv_layout_from_cli(const std::string& s) {
 }
 
 // Serving options an asymmetric layout cannot run with yet. The K = INT8 / V = Manifold4b kernels exist for one
-// Qwen4 QSA engine on one GPU: plain-RoPE store, decode attention and sparse stage 1. There is no mRoPE store
-// (image prompts), no tensor- or pipeline-parallel sharding, and no multi-slot pointer-table kernel.
+// Qwen4 QSA engine on one GPU: plain-RoPE store, decode attention, sparse stage 1, and XMX prefill. There is no
+// mRoPE store (image prompts), no tensor- or pipeline-parallel sharding, and no multi-slot pointer-table kernel.
 struct Q4KvServeOptions {
     bool qwen4_moe = true;
     int tp = 1;
@@ -164,6 +164,21 @@ struct Q4KvServeOptions {
     int max_concurrent = 1;
     bool vision = false;
 };
+
+// Strict 0/1 switch for XE_K8V4_XMX_PREFILL (default true when unset; "0" falls back to chunked decode/sparse s1).
+inline bool q4_k8v4_xmx_prefill_enabled(const char* env_val) {
+    if (env_val == nullptr) return true;
+    const std::string v(env_val);
+    if (v == "1") return true;
+    if (v == "0") return false;
+    throw std::runtime_error("Fail-closed: XE_K8V4_XMX_PREFILL must be 0 or 1 (got '" + v + "')");
+}
+
+// Single dispatch gate for k8v4 XMX prefill: only prompt prefill batches (M > step_decode_rows) run the XMX kernel.
+// Decode and speculative verify steps (M <= step_decode_rows) always stay on the exact decode / sparse stage-1 path.
+inline constexpr bool q4_k8v4_use_xmx_prefill(bool xmx_enabled, int M, int step_decode_rows) {
+    return xmx_enabled && M > step_decode_rows;
+}
 
 inline void q4_kv_layout_check_serve(Q4KvLayout layout, const Q4KvServeOptions& o) {
     q4_kv_layout_check(layout);

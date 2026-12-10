@@ -828,21 +828,446 @@ static void test_engine_wiring_contract() {
         CHECK(q4_kv_max_seq_fit(g, kQ4KvLayoutKInt8VM4b, b70_usable, reserve, b70_usable, k1M) == 0);
         CHECK(q4_kv_max_seq_fit(g, kQ4KvLayoutKInt8VM4b, xebit49, reserve, b70_usable, 0) == 0);
     }
+
+    // XE_K8V4_XMX_PREFILL strict 0/1 env parsing (default ON when unset; anything other than "0"/"1" fails closed).
+    CHECK(q4_k8v4_xmx_prefill_enabled(nullptr) == true);
+    CHECK(q4_k8v4_xmx_prefill_enabled("1") == true);
+    CHECK(q4_k8v4_xmx_prefill_enabled("0") == false);
+    for (const char* bad : {"", "2", "-1", "true", "false", "yes", "no", "0 ", " 1", "on", "off"}) {
+        CHECK(throws([&] { q4_k8v4_xmx_prefill_enabled(bad); }));
+    }
+
+    // Dispatch gate: decode and verify (M <= step_decode_rows) stay on exact decode/sparse-s1; prefill uses XMX unless opted out.
+    for (int m = 1; m <= 8; ++m) CHECK(!q4_k8v4_use_xmx_prefill(true, m, 8));
+    for (int m : {9, 16, 64, 512}) CHECK(q4_k8v4_use_xmx_prefill(true, m, 8));
+    for (int m = 1; m <= 16; ++m) CHECK(!q4_k8v4_use_xmx_prefill(true, m, 16));  // verify step up to 16 rows
+    CHECK(q4_k8v4_use_xmx_prefill(true, 17, 16));
+    for (int m : {1, 8, 9, 16, 512}) CHECK(!q4_k8v4_use_xmx_prefill(false, m, 8));
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// 7. XMX prefill oracle (mirrors qwen4_qsa_xmx_prefill_v2_ki8_vmf4 vs scalar ki8_vmf4 reference)
+// ------------------------------------------------------------------------------------------------------------
+
+static uint16_t f32_to_bf16_bits(float f) {
+    const uint32_t u = std::bit_cast<uint32_t>(f);
+    return (uint16_t)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+}
+
+static float bf16_bits_to_f32(uint16_t b) {
+    return std::bit_cast<float>((uint32_t)b << 16);
+}
+
+// Scalar reference for sparse QSA attention (mirrors qwen4_qsa_sparse_s1_ki8_vmf4 + stage 2).
+static std::vector<float> attend_sparse_scalar(const std::vector<float>& q_scaled,
+                                               const std::vector<AsymRow>& rows,
+                                               const std::vector<int>& sel_groups,
+                                               int pos) {
+    std::vector<int> toks;
+    for (int g : sel_groups) {
+        if (g < 0) continue;
+        for (int k = 0; k < 4; ++k) toks.push_back(g * 4 + k);
+    }
+    const int tail_start = ((pos + 1) >> 2) * 4;
+    for (int t = tail_start; t <= pos; ++t) toks.push_back(t);
+
+    std::vector<float> o(D, 0.0f);
+    float m = -1e30f, l = 0.0f;
+    for (int t : toks) {
+        const float sc = kernel_score(q_scaled, rows[(size_t)t]);
+        const float nm = std::max(m, sc);
+        const float alpha = std::exp(m - nm), beta = std::exp(sc - nm);
+        for (int d = 0; d < D; ++d) o[d] = std::fma(v_deq(rows[(size_t)t], d), beta, o[d] * alpha);
+        l = std::fma(l, alpha, beta);
+        m = nm;
+    }
+    std::vector<float> unrot = fwht(o);
+    const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    for (float& x : unrot) x *= inv_l;
+    return unrot;
+}
+
+// Mirrors qwen4_qsa_xmx_prefill_v2_ki8_vmf4 tile schedule, BF16 DPAS QK/PV, K=INT8 (no k_sink),
+// V=Manifold4b LUT + 4 BF16 v_sink rows, causal/sparse masks, and fused BF16 SLM FWHT epilogue.
+static std::vector<std::vector<float>> xmx_prefill_ki8_vmf4_oracle(
+    const std::vector<std::vector<float>>& q_rot_bf16,  // [M][D]
+    const std::vector<AsymRow>& rows,
+    const std::vector<int>& positions,
+    const std::vector<std::vector<int>>& union_g,       // [n_q_tiles][...] when is_sparse
+    const std::vector<std::vector<uint8_t>>& union_mask,
+    float scale,
+    bool is_sparse
+) {
+    const int M = (int)q_rot_bf16.size();
+    std::vector<std::vector<float>> out(M, std::vector<float>(D, 0.0f));
+    const int n_q_tiles = (M + 7) / 8;
+
+    for (int wg_q = 0; wg_q < n_q_tiles; ++wg_q) {
+        const int m0 = wg_q * 8;
+        const int q_cnt = std::min(8, M - m0);
+        int pr[8];
+        for (int r = 0; r < 8; ++r) pr[r] = (r < q_cnt) ? positions[(size_t)(m0 + r)] : -1;
+        const int pos_last = pr[q_cnt - 1];
+        int pos_min = pr[0];
+        for (int r = 1; r < q_cnt; ++r) pos_min = std::min(pos_min, pr[r]);
+
+        int k_end = 0, n_union = 0, n_main = 0, tail_min = 0, tail_span = 0, n_tiles = 0;
+        if (!is_sparse) {
+            k_end = pos_last + 1;
+            n_tiles = (k_end + 15) >> 4;
+        } else {
+            n_union = (int)union_g[(size_t)wg_q].size();
+            n_main = (n_union + 3) >> 2;
+            tail_min = ((pr[0] + 1) >> 2) * 4;
+            tail_span = std::min(pos_last - tail_min + 1, 16);
+            n_tiles = n_main + ((tail_span > 0) ? 1 : 0);
+        }
+
+        // Pre-scaled BF16 Q DPAS A operands.
+        std::array<std::array<float, D>, 8> q_dpas{};
+        for (int r = 0; r < q_cnt; ++r) {
+            for (int d = 0; d < D; ++d) q_dpas[r][d] = bf16_round(q_rot_bf16[(size_t)(m0 + r)][d] * scale);
+        }
+
+        std::array<std::array<float, D>, 8> o{};
+        std::array<std::array<float, 16>, 8> lp{};
+        std::array<float, 8> m_max;
+        m_max.fill(-1e29f);
+
+        for (int ti = 0; ti < n_tiles; ++ti) {
+            int tok[16];
+            uint8_t am[16];
+            for (int lane = 0; lane < 16; ++lane) {
+                if (is_sparse && ti < n_main) {
+                    const int idx = ti * 4 + (lane >> 2);
+                    if (idx < n_union) {
+                        tok[lane] = (union_g[(size_t)wg_q][(size_t)idx] << 2) + (lane & 3);
+                        am[lane] = union_mask[(size_t)wg_q][(size_t)idx];
+                    } else {
+                        tok[lane] = -1;
+                        am[lane] = 0;
+                    }
+                } else if (!is_sparse) {
+                    const int t = ti * 16 + lane;
+                    tok[lane] = (t < k_end) ? t : -1;
+                    if (ti * 16 + 15 <= pos_min) {
+                        am[lane] = 0xFFu;
+                    } else if (tok[lane] < 0) {
+                        am[lane] = 0u;
+                    } else {
+                        uint8_t mask = 0;
+                        for (int r = 0; r < 8; ++r) if (pr[r] >= 0 && tok[lane] <= pr[r]) mask |= (uint8_t)(1u << r);
+                        am[lane] = mask;
+                    }
+                } else {
+                    tok[lane] = (ti == n_main && lane < tail_span) ? (tail_min + lane) : -1;
+                    uint8_t mask = 0;
+                    if (tok[lane] >= 0) {
+                        for (int r = 0; r < 8; ++r) {
+                            const int ts = ((pr[r] + 1) >> 2) * 4;
+                            if (pr[r] >= 0 && tok[lane] >= ts && tok[lane] <= pr[r]) mask |= (uint8_t)(1u << r);
+                        }
+                    }
+                    am[lane] = mask;
+                }
+            }
+
+            // QK DPAS (two D-halves summed in FP32, then multiplied by K scale; K has NO sink rows).
+            float sc[8][16];
+            for (int r = 0; r < 8; ++r) {
+                for (int lane = 0; lane < 16; ++lane) {
+                    const int t = tok[lane];
+                    float dh0 = 0.0f, dh1 = 0.0f;
+                    if (t >= 0) {
+                        const AsymRow& kr = rows[(size_t)t];
+                        for (int d = 0; d < 128; ++d) dh0 = std::fma(q_dpas[r][d], bf16_round((float)kr.k8[d]), dh0);
+                        for (int d = 128; d < 256; ++d) dh1 = std::fma(q_dpas[r][d], bf16_round((float)kr.k8[d]), dh1);
+                        sc[r][lane] = (dh0 + dh1) * kr.ks;
+                    } else {
+                        sc[r][lane] = 0.0f;
+                    }
+                    if (!((am[lane] >> r) & 1u)) sc[r][lane] = -1e30f;
+                }
+            }
+
+            // Online softmax rescale (per row, uniform across D-halves).
+            for (int r = 0; r < 8; ++r) {
+                float tile_max = m_max[r];
+                for (int lane = 0; lane < 16; ++lane) tile_max = std::max(tile_max, sc[r][lane]);
+                if (tile_max > m_max[r]) {
+                    const float al = std::exp(m_max[r] - tile_max);
+                    m_max[r] = tile_max;
+                    for (int d = 0; d < D; ++d) o[r][d] *= al;
+                    for (int lane = 0; lane < 16; ++lane) lp[r][lane] *= al;
+                }
+            }
+
+            // PV DPAS: pb = bf16(p * vs), V from exact BF16 v_sink (0..3) or BF16 LUT of Manifold4b (>= 4).
+            for (int r = 0; r < 8; ++r) {
+                float pb[16];
+                for (int lane = 0; lane < 16; ++lane) {
+                    const float p = std::exp(sc[r][lane] - m_max[r]);
+                    lp[r][lane] += p;
+                    const int t = tok[lane];
+                    const float vs = (t >= 4) ? rows[(size_t)t].vs : ((t >= 0) ? 1.0f : 0.0f);
+                    pb[lane] = bf16_round(p * vs);
+                }
+                for (int lane = 0; lane < 16; ++lane) {
+                    const int t = tok[lane];
+                    if (t < 0) continue;
+                    const AsymRow& vr = rows[(size_t)t];
+                    for (int d = 0; d < D; ++d) {
+                        const float v_bf16 = (t < 4)
+                            ? vr.v_sink[d]
+                            : bf16_round(kCb4[(vr.v4[v4_byte(d)] >> v4_shift(d)) & 15u]);
+                        o[r][d] = std::fma(pb[lane], v_bf16, o[r][d]);
+                    }
+                }
+            }
+        }
+
+        // Fused epilogue: normalize -> stage BF16 in SLM -> FWHT-256 -> BF16 store.
+        for (int r = 0; r < q_cnt; ++r) {
+            float l_sum = 0.0f;
+            for (int lane = 0; lane < 16; ++lane) l_sum += lp[r][lane];
+            const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+            std::vector<float> staged(D);
+            for (int d = 0; d < D; ++d) staged[d] = bf16_round(o[r][d] * inv_l);
+            std::vector<float> unrot = fwht(staged);
+            for (int d = 0; d < D; ++d) out[(size_t)(m0 + r)][d] = bf16_round(unrot[d]);
+        }
+    }
+    return out;
+}
+
+static void test_xmx_prefill_ki8_vmf4_oracle() {
+    std::mt19937 rng(202607);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::uniform_real_distribution<float> ud(0.25f, 4.0f);
+    const float scale = 1.0f / 16.0f;
+
+    // 1. Exact SLM staging / LUT bit-identity for K (INT8 -> BF16) and V (Manifold4b LUT + v_sink).
+    {
+        std::vector<float> kr(D), vr(D);
+        for (int d = 0; d < D; ++d) { kr[d] = nd(rng) * 3.0f; vr[d] = nd(rng) * 0.7f; }
+        std::vector<AsymRow> tile_rows(16);
+        for (int k = 0; k < 16; ++k) {
+            std::vector<float> kk(D), vv(D);
+            for (int d = 0; d < D; ++d) { kk[d] = nd(rng) * 2.5f; vv[d] = nd(rng) * 0.6f; }
+            tile_rows[(size_t)k] = encode_row(fwht(kk), fwht(vv), k);  // k=0..3 have v_sink, k=4..15 use v4
+        }
+
+        // K SLM layout: k_slm[sg * 128 + e * 16 + lane] holds BF16 pair (dims 16*sg+2e, 16*sg+2e+1) of key `lane`.
+        std::vector<uint32_t> k_slm(2048, 0);
+        for (int sg = 0; sg < 16; ++sg) {
+            for (int lane = 0; lane < 16; ++lane) {
+                for (int e = 0; e < 8; ++e) {
+                    const int d0 = 16 * sg + 2 * e;
+                    const uint16_t b0 = f32_to_bf16_bits((float)tile_rows[(size_t)lane].k8[d0]);
+                    const uint16_t b1 = f32_to_bf16_bits((float)tile_rows[(size_t)lane].k8[d0 + 1]);
+                    k_slm[(size_t)(sg * 128 + e * 16 + lane)] = (uint32_t)b0 | ((uint32_t)b1 << 16);
+                }
+            }
+        }
+        bool k_slm_ok = true;
+        for (int dh = 0; dh < 2; ++dh) {
+            for (int n = 0; n < 8; ++n) {
+                for (int e = 0; e < 8; ++e) {
+                    for (int lane = 0; lane < 16; ++lane) {
+                        const uint32_t w = k_slm[(size_t)(dh * 1024 + n * 128 + e * 16 + lane)];
+                        const int d0 = dh * 128 + n * 16 + 2 * e;
+                        k_slm_ok &= (bf16_bits_to_f32((uint16_t)(w & 0xFFFFu)) == (float)tile_rows[(size_t)lane].k8[d0]);
+                        k_slm_ok &= (bf16_bits_to_f32((uint16_t)(w >> 16)) == (float)tile_rows[(size_t)lane].k8[d0 + 1]);
+                    }
+                }
+            }
+        }
+        CHECK(k_slm_ok);  // INT8 -> BF16 in k_slm is 100% lossless and exact
+
+        // V LUT + SLM layout: v_slm[vh * 1024 + (lane>>1)*128 + vp*16 + (lane&1)*8 + j]
+        uint32_t lut[256];
+        for (int b = 0; b < 256; ++b) {
+            lut[b] = (uint32_t)f32_to_bf16_bits(kCb4[b & 15]) | ((uint32_t)f32_to_bf16_bits(kCb4[b >> 4]) << 16);
+        }
+        std::vector<uint32_t> v_slm(2048, 0);
+        for (int sg = 0; sg < 16; ++sg) {
+            const int vp = sg & 7, vh = sg >> 3;
+            const int ta = 2 * vp, tb = 2 * vp + 1;
+            for (int lane = 0; lane < 16; ++lane) {
+                uint32_t pa[4], pb[4];
+                auto fill_half = [&](int tk, uint32_t out4[4]) {
+                    if (tk < 4) {
+                        for (int j = 0; j < 4; ++j) {
+                            const int d0 = vh * 128 + lane * 8 + 2 * j;
+                            out4[j] = (uint32_t)f32_to_bf16_bits(tile_rows[(size_t)tk].v_sink[d0]) |
+                                      ((uint32_t)f32_to_bf16_bits(tile_rows[(size_t)tk].v_sink[d0 + 1]) << 16);
+                        }
+                    } else {
+                        const size_t base = (size_t)vh * 64 + (size_t)lane * 4;
+                        for (int j = 0; j < 4; ++j) out4[j] = lut[tile_rows[(size_t)tk].v4[base + (size_t)j]];
+                    }
+                };
+                fill_half(ta, pa);
+                fill_half(tb, pb);
+                const size_t dst = (size_t)vh * 1024 + (size_t)(lane >> 1) * 128 + (size_t)vp * 16 + (size_t)(lane & 1) * 8;
+                for (int j = 0; j < 4; ++j) {
+                    v_slm[dst + (size_t)(2 * j)]     = (pa[j] & 0xFFFFu) | (pb[j] << 16);
+                    v_slm[dst + (size_t)(2 * j + 1)] = (pa[j] >> 16) | (pb[j] & 0xFFFF0000u);
+                }
+            }
+        }
+        bool v_slm_ok = true;
+        for (int dh = 0; dh < 2; ++dh) {
+            for (int n = 0; n < 8; ++n) {
+                for (int vp = 0; vp < 8; ++vp) {
+                    for (int lane = 0; lane < 16; ++lane) {
+                        const uint32_t w = v_slm[(size_t)(dh * 1024 + n * 128 + vp * 16 + lane)];
+                        const int d = dh * 128 + n * 16 + lane;
+                        auto want = [&](int tk) {
+                            return (tk < 4) ? tile_rows[(size_t)tk].v_sink[d]
+                                            : bf16_round(kCb4[(tile_rows[(size_t)tk].v4[v4_byte(d)] >> v4_shift(d)) & 15u]);
+                        };
+                        v_slm_ok &= (bf16_bits_to_f32((uint16_t)(w & 0xFFFFu)) == want(2 * vp));
+                        v_slm_ok &= (bf16_bits_to_f32((uint16_t)(w >> 16)) == want(2 * vp + 1));
+                    }
+                }
+            }
+        }
+        CHECK(v_slm_ok);
+    }
+
+    // Build a 2120-token KV sequence for dense (including sinks & non-16-aligned lengths) and sparse QSA tests.
+    const int T = 2120;
+    std::vector<float> cs(D);
+    for (float& c : cs) c = ud(rng);
+    std::vector<AsymRow> rows;
+    rows.reserve(T);
+    for (int t = 0; t < T; ++t) {
+        std::vector<float> k(D), v(D);
+        for (int d = 0; d < D; ++d) {
+            k[d] = (nd(rng) * ((d % 31 == 0) ? 9.0f : 1.0f)) / cs[d];
+            v[d] = nd(rng) * 0.5f;
+        }
+        rows.push_back(encode_row(fwht(k), fwht(v), t));
+    }
+
+    auto make_q = [&](int M) {
+        std::vector<std::vector<float>> q(M, std::vector<float>(D));
+        for (int m = 0; m < M; ++m) {
+            std::vector<float> raw(D);
+            for (int d = 0; d < D; ++d) raw[d] = nd(rng) * 1.4f * cs[d];
+            std::vector<float> qr = fwht(raw);
+            for (int d = 0; d < D; ++d) q[(size_t)m][d] = bf16_round(qr[d]);
+        }
+        return q;
+    };
+
+    auto max_rel_vs_dense = [&](int pos0, int M) {
+        const auto q = make_q(M);
+        std::vector<int> pos(M);
+        for (int m = 0; m < M; ++m) pos[(size_t)m] = pos0 + m;
+        const auto xmx = xmx_prefill_ki8_vmf4_oracle(q, rows, pos, {}, {}, scale, false);
+        double worst = 0.0;
+        for (int m = 0; m < M; ++m) {
+            std::vector<float> qs(D);
+            for (int d = 0; d < D; ++d) qs[d] = q[(size_t)m][d] * scale;
+            const Oml sc = attend_split(qs, rows, 0, pos[(size_t)m] + 1);
+            std::vector<double> ref(D);
+            for (int d = 0; d < D; ++d) ref[d] = (double)sc.o[d] / (double)sc.l;
+            worst = std::max(worst, rel_l2(xmx[(size_t)m], ref));
+        }
+        return worst;
+    };
+
+    // 2. Dense causal: sink-only (M=4), non-8/non-16 aligned crossing sinks (M=19, pos=0..18),
+    //    and mid-context non-16-aligned chunk (M=35, pos=13..47) exercising unmasked + causal tiles.
+    const double err_sink_only = max_rel_vs_dense(0, 4);
+    const double err_dense_19  = max_rel_vs_dense(0, 19);
+    const double err_dense_35  = max_rel_vs_dense(13, 35);
+    std::printf("  XMX ki8_vmf4 vs scalar dense rel L2: sink-only(4)=%.2e, dense(0..18)=%.2e, dense(13..47)=%.2e\n",
+                err_sink_only, err_dense_19, err_dense_35);
+    CHECK(err_sink_only < 1.5e-2);
+    CHECK(err_dense_19  < 1.5e-2);
+    CHECK(err_dense_35  < 1.5e-2);
+
+    // 3. Sparse QSA top-k union + causal tail (M=19 non-8-aligned, pos=2050..2068, includes group 0 sinks,
+    //    partial union tiles, and tail lengths 0, 1, 2, 3).
+    {
+        const int pos0 = 2050, M = 19;
+        const auto q = make_q(M);
+        std::vector<int> pos(M);
+        for (int m = 0; m < M; ++m) pos[(size_t)m] = pos0 + m;
+        // Each query selects 24 valid groups (some shared, group 0 included on even rows, plus -1 padding).
+        std::vector<std::vector<int>> sel((size_t)M);
+        for (int m = 0; m < M; ++m) {
+            const int max_g = (pos[(size_t)m] + 1) >> 2;
+            std::vector<int> gs;
+            if ((m & 1) == 0) gs.push_back(0);  // sink group 0..3
+            gs.push_back(1);
+            gs.push_back(max_g - 1);
+            while ((int)gs.size() < 24) {
+                const int g = (int)(rng() % (unsigned)max_g);
+                if (std::find(gs.begin(), gs.end(), g) == gs.end()) gs.push_back(g);
+            }
+            std::sort(gs.begin(), gs.end());
+            gs.push_back(-1);  // verify -1 sentinel handling
+            sel[(size_t)m] = std::move(gs);
+        }
+
+        // Build per-8-row tile union (mirrors qwen4_qsa_tile8_union).
+        const int n_q_tiles = (M + 7) / 8;
+        std::vector<std::vector<int>> union_g((size_t)n_q_tiles);
+        std::vector<std::vector<uint8_t>> union_mask((size_t)n_q_tiles);
+        for (int wg = 0; wg < n_q_tiles; ++wg) {
+            const int m0 = wg * 8;
+            const int q_cnt = std::min(8, M - m0);
+            std::vector<int> all_g;
+            for (int r = 0; r < q_cnt; ++r) {
+                for (int g : sel[(size_t)(m0 + r)]) if (g >= 0) all_g.push_back(g);
+            }
+            std::sort(all_g.begin(), all_g.end());
+            all_g.erase(std::unique(all_g.begin(), all_g.end()), all_g.end());
+            for (int g : all_g) {
+                uint8_t mask = 0;
+                for (int r = 0; r < q_cnt; ++r) {
+                    const auto& s = sel[(size_t)(m0 + r)];
+                    if (std::find(s.begin(), s.end(), g) != s.end()) mask |= (uint8_t)(1u << r);
+                }
+                union_g[(size_t)wg].push_back(g);
+                union_mask[(size_t)wg].push_back(mask);
+            }
+        }
+
+        const auto xmx = xmx_prefill_ki8_vmf4_oracle(q, rows, pos, union_g, union_mask, scale, true);
+        double worst_sparse = 0.0;
+        for (int m = 0; m < M; ++m) {
+            std::vector<float> qs(D);
+            for (int d = 0; d < D; ++d) qs[d] = q[(size_t)m][d] * scale;
+            const auto sc = attend_sparse_scalar(qs, rows, sel[(size_t)m], pos[(size_t)m]);
+            std::vector<double> ref(sc.begin(), sc.end());
+            worst_sparse = std::max(worst_sparse, rel_l2(xmx[(size_t)m], ref));
+        }
+        std::printf("  XMX ki8_vmf4 vs scalar sparse QSA (M=%d, pos=%d..%d) rel L2: %.2e\n",
+                    M, pos0, pos0 + M - 1, worst_sparse);
+        CHECK(worst_sparse < 1.5e-2);
+    }
 }
 
 int main() {
-    std::printf("[1/6] geometry, slot bytes, 1M budget\n");
+    std::printf("[1/7] geometry, slot bytes, 1M budget\n");
     test_geometry_and_budget();
-    std::printf("[2/6] snapshot v2\n");
+    std::printf("[2/7] snapshot v2\n");
     test_snapshot_v2();
-    std::printf("[3/6] K=int8 / V=manifold_4b oracle\n");
+    std::printf("[3/7] K=int8 / V=manifold_4b oracle\n");
     test_asymmetric_oracle();
-    std::printf("[4/6] BF16 directed rounding\n");
+    std::printf("[4/7] BF16 directed rounding\n");
     test_bf16_directed_rounding();
-    std::printf("[5/6] Quest envelope admissibility\n");
+    std::printf("[5/7] Quest envelope admissibility\n");
     test_quest_admissible();
-    std::printf("[6/6] engine wiring contract: CLI, serve guards, per-side sizing, B70 max context\n");
+    std::printf("[6/7] engine wiring contract: CLI, serve guards, per-side sizing, B70 max context, env switch\n");
     test_engine_wiring_contract();
+    std::printf("[7/7] XMX prefill ki8_vmf4 oracle (dense, sinks, non-16-aligned, sparse QSA)\n");
+    test_xmx_prefill_ki8_vmf4_oracle();
     if (g_fail == 0) std::printf("ALL PASSED: %d checks passed, 0 failed\n", g_pass);
     else std::printf("FAILED: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
