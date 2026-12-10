@@ -19,6 +19,7 @@
 #include "inkling2_model.hpp"
 #include "json_mini.hpp"
 #include "llama_model.hpp"
+#include "nemotron_h_dflash.hpp"
 #include "nemotron_h_model.hpp"
 #include "qwen3_hybrid_model.hpp"
 #include "qwen3_dflash2.hpp"
@@ -1072,6 +1073,160 @@ static int run_llama_session(SerialEngine& engine,
                         100.0 * total_accepted / total_drafted,
                         (double)gen_after_first / std::max(1, decode_steps));
         }
+        std::printf("\n");
+        if (io.print_tokens) {
+            std::printf("[tokens]");
+            for (int t : gen) std::printf(" %d", t);
+            std::printf("\n");
+        }
+    }
+    return 0;
+}
+
+// NemotronH + DFlash block drafter (src/nemotron_h_dflash.hpp). One round: greedy drafts, one target verify of the
+// anchor + K drafts (NemotronHEngine::verify_rows), then the Mamba state advances over the committed rows only
+// (commit_verify) and those rows enter the drafter's context. Each emitted token is the target's own choice at its
+// row, made by the call serial decode makes there (argmax, GPU top-k, top-p from the GPU top-64, or the full row),
+// and the draft is accepted only when it equals that choice: greedy output equals serial greedy, and sampled output
+// equals serial sampled output for the same seed (one sampler draw per emitted token in both).
+static int run_nemotron_h_dflash_session(xe2::NemotronHEngine& engine,
+                                         xe2::NemotronHDFlashDrafter& drafter,
+                                         const std::vector<int>& prompt,
+                                         int max_tokens,
+                                         int draft_k,
+                                         bool stop_on_eos,
+                                         const std::set<int>& eos_ids,
+                                         const xe2::SamplingParams& sp,
+                                         const SessionIO& io = {}) {
+    if (io.structured || sp.reports_logprobs()) throw std::logic_error("nemotron_h dflash: structured output and logprobs run serial");
+    auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
+    const int vocab_size = engine.cfg_.vocab_size;
+    const bool do_sample = sp.needs_cpu_selection();
+    const bool gpu_tk = sp.uses_gpu_topk();
+    const bool gpu_nucleus = !gpu_tk && xe2::Sampler::nucleus_from_topk_ok(sp);
+    xe2::Sampler sampler(sp, prompt);
+    std::vector<float> logits_host(do_sample ? (size_t)vocab_size : 0);
+    auto now = [] { return std::chrono::steady_clock::now(); };
+    auto ms_since = [](std::chrono::steady_clock::time_point t) {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+    };
+
+    // Prompt: chunks of at most kMaxChunk rows (the tap buffer holds one chunk), each ingested into the context.
+    const auto t_pre0 = now();
+    const int n_prompt = (int)prompt.size();
+    int pos = 0;
+    int first_tok = 0;
+    std::vector<int> positions_buf(xe2::NemotronHEngine::kMaxChunk), prefill_out(xe2::NemotronHEngine::kMaxChunk);
+    while (pos < n_prompt) {
+        if (prefill_aborted(io, pos, n_prompt, t_pre0)) return 0;
+        const int chunk = std::min(xe2::NemotronHEngine::kMaxChunk, n_prompt - pos);
+        const bool is_last = (pos + chunk == n_prompt);
+        for (int i = 0; i < chunk; ++i) positions_buf[(size_t)i] = pos + i;
+        engine.forward_batch(&prompt[(size_t)pos], positions_buf.data(), chunk, is_last ? prefill_out.data() : nullptr, is_last,
+                             (is_last && do_sample) ? logits_host.data() : nullptr);
+        drafter.ingest_context(pos, chunk, 0);
+        if (is_last) {
+            first_tok = do_sample ? xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, nullptr, eos_ids)
+                                  : prefill_out[(size_t)chunk - 1];
+        }
+        pos += chunk;
+    }
+    const double prefill_ms = ms_since(t_pre0);
+    if (!io.quiet) {
+        std::printf("[sampling] temp=%.2f top_p=%.2f top_k=%d seed=%llu (%s)\n", sp.temperature, sp.top_p, sp.top_k,
+                    (unsigned long long)sp.seed, do_sample ? "sampled: greedy drafts, the target samples each row" : "greedy: exact argmax verify");
+        std::printf("[prefill] %d tokens in %.2f ms (%.1f tok/s), first_tok=%d\n", n_prompt, prefill_ms,
+                    n_prompt * 1000.0 / prefill_ms, first_tok);
+    }
+
+    std::vector<int> gen{first_tok};
+    bool hit_eos = false;
+    emit_token_if_cb(io, first_tok, hit_eos, is_eos(first_tok), stop_on_eos);
+    // The target's token at verify row r, chosen exactly as serial decode chooses it at that position.
+    int nucleus_fallbacks = 0;
+    auto target_choice = [&](int r, const int* greedy_rows) -> int {
+        if (!do_sample) return greedy_rows[r];
+        if (gpu_tk) {
+            float v[64];
+            int ids[64];
+            engine.read_verify_topk(r, sp.top_k, v, ids);
+            return sampler.sample_from_topk(v, ids, sp.top_k, sp);
+        }
+        if (gpu_nucleus) {
+            float v[64], mass = 0.0f;
+            int ids[64];
+            int tok = 0;
+            engine.read_verify_top64_and_mass(r, sp.temperature, v, ids, &mass);
+            if (sampler.sample_nucleus_from_topk(v, ids, 64, mass, sp, tok)) return tok;
+            nucleus_fallbacks += 1;
+            engine.read_verify_logits(r, logits_host.data());
+            return sampler.sample_one(logits_host.data(), vocab_size, sp);
+        }
+        engine.read_verify_logits(r, logits_host.data());
+        return xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, nullptr, eos_ids);
+    };
+
+    int cur_tok = first_tok;
+    int rounds = 0, total_drafted = 0, total_accepted = 0;
+    double draft_ms = 0.0, verify_ms = 0.0, commit_ms = 0.0;
+    const int k_max = std::min(draft_k, drafter.max_draft());
+    std::vector<int> drafts((size_t)k_max + 1), v_toks((size_t)k_max + 1), next_toks((size_t)k_max + 1);
+    std::vector<int> accept_hist((size_t)k_max + 1, 0);
+    const auto t_dec0 = now();
+    while (!hit_eos && (int)gen.size() < max_tokens && pos < engine.max_seq_) {
+        int k = std::min(k_max, max_tokens - (int)gen.size() - 1);
+        k = std::max(0, std::min(k, engine.max_seq_ - pos - 2));
+        if (k > 0) {
+            const auto td = now();
+            drafter.propose(cur_tok, pos, k, drafts.data());
+            draft_ms += ms_since(td);
+        }
+        const auto tv = now();
+        v_toks[0] = cur_tok;
+        for (int i = 0; i < k; ++i) v_toks[(size_t)i + 1] = drafts[(size_t)i];
+        engine.verify_rows(v_toks.data(), pos, 1 + k, next_toks.data());
+        int n_acc = 0;
+        int bonus = target_choice(0, next_toks.data());
+        while (n_acc < k && bonus == drafts[(size_t)n_acc]) {
+            ++n_acc;
+            bonus = target_choice(n_acc, next_toks.data());
+        }
+        verify_ms += ms_since(tv);
+        const auto tc = now();
+        engine.commit_verify(1 + n_acc);
+        drafter.ingest_context(pos, 1 + n_acc, 0);
+        commit_ms += ms_since(tc);
+        rounds += 1;
+        if (k > 0) {
+            total_drafted += k;
+            total_accepted += n_acc;
+            accept_hist[(size_t)n_acc] += 1;
+        }
+        for (int i = 0; i < n_acc && !hit_eos && (int)gen.size() < max_tokens; ++i) {
+            gen.push_back(drafts[(size_t)i]);
+            emit_token_if_cb(io, drafts[(size_t)i], hit_eos, is_eos(drafts[(size_t)i]), stop_on_eos);
+        }
+        if (!hit_eos && (int)gen.size() < max_tokens) {
+            gen.push_back(bonus);
+            emit_token_if_cb(io, bonus, hit_eos, is_eos(bonus), stop_on_eos);
+        }
+        pos += 1 + n_acc;
+        cur_tok = bonus;
+    }
+    const double dec_ms = ms_since(t_dec0);
+    const int gen_after_first = (int)gen.size() - 1;
+    const double tok_s = (gen_after_first > 0 && dec_ms > 0.0) ? (gen_after_first * 1000.0 / dec_ms) : 0.0;
+    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, total_drafted, total_accepted, 0, rounds);
+    if (!io.quiet) {
+        std::printf("\n[decode] %d tokens (%d steps) in %.2f ms -> %.2f tok/s", gen_after_first, rounds, dec_ms, tok_s);
+        std::printf(" [dflash-nh-K%d: drafted=%d accepted=%d accept_rate=%.1f%% tau=%.2f tok/round | draft=%.2fms "
+                    "verify=%.2fms commit=%.2fms per round]",
+                    k_max, total_drafted, total_accepted, total_drafted ? 100.0 * total_accepted / total_drafted : 0.0,
+                    (double)gen_after_first / std::max(1, rounds), draft_ms / std::max(1, rounds),
+                    verify_ms / std::max(1, rounds), commit_ms / std::max(1, rounds));
+        if (nucleus_fallbacks > 0) std::printf(" [top-p beyond the GPU top-64: %d rows]", nucleus_fallbacks);
+        std::printf("\n[dflash-nh] accepted drafts per round:");
+        for (size_t a = 0; a < accept_hist.size(); ++a) std::printf(" %zu:%d", a, accept_hist[a]);
         std::printf("\n");
         if (io.print_tokens) {
             std::printf("[tokens]");
@@ -5838,10 +5993,19 @@ static int run_main(int argc, char** original_argv) {
             throw std::runtime_error("nemotron_h: only BF16 KV is supported (--kv-dtype bf16, no --kv-quant)");
         }
         if (tp_size != 1 || pp_size != 1 || max_concurrent != 1) {
-            throw std::runtime_error("nemotron_h: one GPU, one sequence only (--tp, --pp and --max-concurrent are refused)");
+            throw std::runtime_error(std::string("nemotron_h: one GPU, one sequence only (--tp, --pp and --max-concurrent are refused") +
+                                     (want_dflash ? "; --dflash verifies one sequence)" : ")"));
         }
-        if (want_dflash || mtp_k > 0 || want_loop || !ngram_table_path.empty()) {
-            throw std::runtime_error("nemotron_h: speculative decoding (--dflash, --mtp-k, --loop, --ngram-table) is not supported");
+        if (mtp_k > 0 || want_loop || !ngram_table_path.empty()) {
+            throw std::runtime_error("nemotron_h: --mtp-k, --loop and --ngram-table are not supported (use --dflash <drafter dir>)");
+        }
+        if (want_dflash) {
+            if (dflash_dir.empty()) throw std::runtime_error("nemotron_h: --dflash needs the drafter directory (fail-closed)");
+            if (dflash_k > xe2::NemotronHDFlashDrafter::kMaxDraft) {
+                throw std::runtime_error("nemotron_h: --dflash-k must be in 1.." + std::to_string(xe2::NemotronHDFlashDrafter::kMaxDraft));
+            }
+            if (!dflash_vocab_map.empty()) throw std::runtime_error("nemotron_h: --dflash-vocab-map is not supported");
+            if (!dflash2_dir.empty()) throw std::runtime_error("nemotron_h: --dflash2 is not supported (use --dflash)");
         }
         const char* lora = std::getenv("XE_LORA");
         if (lora && *lora) throw std::runtime_error("nemotron_h: --lora / XE_LORA is not supported");
@@ -5916,8 +6080,8 @@ static int run_main(int argc, char** original_argv) {
         throw std::runtime_error("Gemma-4 MTP requires --mtp-model <E4B Assistant directory>");
     }
     if (want_dflash) {
-        if (!qwen4_full_type && !gemma4_type) {
-            std::fprintf(stderr, "Error: --dflash is for Qwen4 MoE, Qwen3.5/3.8 hybrid, and dense Gemma-4 (got model_type=%s)\n", model_type.c_str());
+        if (!qwen4_full_type && !gemma4_type && model_type != "nemotron_h") {
+            std::fprintf(stderr, "Error: --dflash is for Qwen4 MoE, Qwen3.5/3.8 hybrid, dense Gemma-4 and NemotronH (got model_type=%s)\n", model_type.c_str());
             return 1;
         }
         if (gemma4_type && dflash_dir.empty()) {
@@ -5949,7 +6113,7 @@ static int run_main(int argc, char** original_argv) {
             }
         }
         if (dflash_dir.empty()) dflash_dir = xe2::addons::resolve_dir("dflash", model_dir);
-        if (!gemma4_type) {
+        if (!gemma4_type && model_type != "nemotron_h") {
             // XE_DFLASH_COMPACT_V=0 is the full target head. Do not pick up a sidecar over that.
             // An explicit path or "auto" still loads the map (n_fixed 0 then keeps the whole file).
             const char* compact_env = std::getenv("XE_DFLASH_COMPACT_V");
@@ -6874,6 +7038,15 @@ static int run_main(int argc, char** original_argv) {
         if (no_graph) engine.use_graph_replay_ = false;
         Tokenizer::StreamDecoder* dec = nullptr;
         SessionIO io = make_cli_io(dec);
+        if (!dflash_dir.empty()) {
+            xe2::NemotronHDFlashDrafter drafter(engine, kernel_dir, dflash_dir);
+            // Logprobs and --dump-logits run serial (the drafter's taps do not change the target's output).
+            if (!sp.reports_logprobs() && dump_logits_path.empty() && !io.structured) {
+                int rc = run_nemotron_h_dflash_session(engine, drafter, prompt, max_tokens, dflash_k, stop_on_eos, eos_ids, sp, io);
+                finish_cli_io(dec);
+                return rc;
+            }
+        }
         // The engine splits a forward into kMaxChunk-row passes; --prefill-chunk 1 runs the prompt one decode step per token.
         int rc = run_llama_session(engine, prompt, (prefill_chunk > 0) ? prefill_chunk : xe2::NemotronHEngine::kMaxChunk,
                                    max_tokens, 0, stop_on_eos,

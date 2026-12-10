@@ -141,6 +141,7 @@ SUITES = [
     cpp("test_nemotron_h_config_cpu"),
     cpp("test_nemotron_h_layout_cpu", srcs=["src/safetensors.cpp"], flags=CPU_ONLY),
     cpp("test_nemotron_h_ref_cpu"),
+    cpp("test_nemotron_h_dflash_cpu"),
     # Python, standard library only.
     py("test_qwen4_flops_bytes"),  # skills/ FLOPs and weight-bytes calculator
     py("test_http_auth"),  # builds tests/http_mock_server.cpp itself; startup checks skip without build/xe-serve
@@ -166,6 +167,7 @@ EXCLUDED = {
     "test_nemotron_h_chat_cpu": "needs a NemotronH model directory (its tokenizer.json and chat_template.jinja)",
     "test_nemotron_h_moe_gpu": "needs a GPU and the kernel pack (NemotronH XeBit4 relu^2 expert chain vs CPU reference)",
     "test_nemotron_h_ops_gpu": "needs a GPU and the kernel pack (NemotronH Mamba-2 / router / norm kernels vs CPU reference)",
+    "test_nemotron_h_verify_gpu": "needs a GPU, the kernel pack and a NemotronH model directory (verify + Mamba state commit vs serial decode)",
     "test_argmax_stage1_gpu": "needs a GPU (argmax launch geometry on Level Zero)",
     "test_qwen4_prompt_chunk_parity": "needs a Qwen4 model directory and a GPU",
     "test_gemma4_prompt_chunk_parity": "needs a Gemma-4 model directory and a GPU",

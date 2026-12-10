@@ -22,11 +22,8 @@ namespace {
 
 [[noreturn]] void nh_fail(const std::string& why) { throw std::runtime_error("NemotronH engine: " + why + " (fail-closed)"); }
 
-// Attention split count for a position, the bucket order of the recorded graphs.
-constexpr int kSplits[6] = {1, 8, 16, 32, 64, 128};
-int split_bucket(int pos) {
-    return pos < 128 ? 0 : pos < 2048 ? 1 : pos < 8192 ? 2 : pos < 32768 ? 3 : pos < 65536 ? 4 : 5;
-}
+constexpr const int* kSplits = kNhSplits;
+int split_bucket(int pos) { return nh_split_bucket(pos); }
 
 } // namespace
 
@@ -373,6 +370,7 @@ void NemotronHEngine::step_body(int num_splits, bool head) {
             break;
         }
         }
+        if (!tap_slot_.empty() && tap_slot_[(size_t)l] >= 0) capture_tap(l, 1);
     }
     if (!head) return;  // the residual stream is per token; only the Mamba state and the KV cache persist
     const int V = c.vocab_size;
@@ -458,6 +456,7 @@ void NemotronHEngine::chunk_body(int M, bool head) {
             break;
         }
         }
+        if (!tap_slot_.empty() && tap_slot_[(size_t)l] >= 0) capture_tap(l, M);
     }
     if (!head) return;
     const int V = c.vocab_size;
@@ -472,6 +471,7 @@ void NemotronHEngine::chunk_body(int M, bool head) {
 void NemotronHEngine::forward_batch(const int* tok_ids, const int* positions, int M, int* out_next_tokens,
                                     bool compute_lm_head, float* dump_last_logits) {
     if (M < 1) nh_fail("forward_batch needs M >= 1");
+    if (verify_m_ > 0) nh_fail("forward_batch while a verify is pending (call commit_verify first)");
     if (positions[0] != 0 && positions[0] != next_pos_) {
         nh_fail("position " + std::to_string(positions[0]) + " does not continue the sequence (next " +
                 std::to_string(next_pos_) + "); the Mamba state cannot rewind");
