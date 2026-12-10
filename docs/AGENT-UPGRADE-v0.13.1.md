@@ -1,6 +1,6 @@
 # Agent & Operator Upgrade Guide — `xe-serve v0.13.1`
 
-`v0.13.1` adds the first NemotronH inference path and makes thinking budgets strict across every engine. It does not change the Qwen4 card-picker recommendations, quantization tiers, or speculative-decoding contracts from `v0.13.0`.
+`v0.13.1` adds the first NemotronH inference path, makes thinking budgets strict across every engine, tightens text-only HTTP input validation and speeds up NemotronH/Qwen4 top-p sampling and NemotronH prefill. It does not change the Qwen4 card-picker recommendations, quantization tiers, or speculative-decoding contracts from `v0.13.0`.
 
 ---
 
@@ -45,19 +45,27 @@ Every figure below is copied from the `v0.13.1` changelog and was measured on `1
 
 | Workload | Figure | Receipt |
 |---|---|---|
-| Card-sampling decode, empty context | `59.7 -> 102.9 tok/s` | `v0.13.1`, `1x B70`, median of 5 alternating runs |
-| Card-sampling decode, 4K context | `60.9 -> 106.5 tok/s` | `v0.13.1`, `1x B70`, median of 5 alternating runs |
-| Card-sampling decode, 16K context | `55.2 -> 95.5 tok/s` | `v0.13.1`, `1x B70`, median of 5 alternating runs |
-| Prompt prefill, 4K | `139.4 -> 2,831 tok/s` | `v0.13.1`, `1x B70`, median of 5 runs, token-by-token -> batched |
-| Prompt prefill, 16K | `129.5 -> 1,692 tok/s` | `v0.13.1`, `1x B70`, median of 5 runs, token-by-token -> batched |
+| Card-sampling decode, empty context | `59.5 -> 116.1 tok/s` | `v0.13.1`, `1x B70`, median of 5 alternating runs against the CPU sampler; includes the sort-free fallback (the top-64 path alone measured `102.4` in the same runs) |
+| Card-sampling decode, 4K context | `60.7 -> 110.2 tok/s` | `v0.13.1`, `1x B70`, median of 5 alternating runs against the CPU sampler; includes the sort-free fallback (the top-64 path alone measured `106.5` in the same runs) |
+| Card-sampling decode, 16K context | `55.2 -> 95.5 tok/s` | `v0.13.1`, `1x B70`; measured before the sort-free fallback change and not re-measured |
+| First batched prompt prefill, 4K | `139.4 -> 2,831 tok/s` | `v0.13.1`, `1x B70`, median of 5 runs, token-by-token -> batched |
+| First batched prompt prefill, 16K | `129.5 -> 1,692 tok/s` | `v0.13.1`, `1x B70`, median of 5 runs, token-by-token -> batched |
+| 4,096-row prompt chunks, 4K | `6,187 -> 7,184 tok/s` | `v0.13.1`, `1x B70`, `XE_SERVE_TS_PROFILE=1`, single run; comparison recorded for the move from 1,024-row to 4,096-row chunks |
+| 4,096-row prompt chunks, 16K | `5,641 -> 6,510 tok/s` | `v0.13.1`, `1x B70`, `XE_SERVE_TS_PROFILE=1`, single run; comparison recorded for the move from 1,024-row to 4,096-row chunks |
 | HTTP, 1,122-token prompt | TTFT `369 ms` (CLI prefill `360 ms`), decode `114.9 tok/s` (CLI `115.0`) | `v0.13.1`, `1x B70`, 230 W, 2,800 MHz, model-card sampling `temperature 1.0`, `top_p 0.95`, thinking on, 256 tokens, streamed, median of 5 |
 | HTTP, 8,794-token prompt | TTFT `3,932 ms` (CLI prefill `3,907 ms`), decode `109.1 tok/s` (CLI `109.4`) | `v0.13.1`, `1x B70`, 230 W, 2,800 MHz, model-card sampling `temperature 1.0`, `top_p 0.95`, thinking on, 256 tokens, streamed, median of 5 |
 
-The decode improvement comes from reading the GPU top-64 plus the whole-row softmax mass for model-card sampling (`temperature 1.0`, `top_p 0.95`, no `top_k`) instead of copying and sorting all 131,072 logits on every token. If the top-p set is wider than 64 tokens, the engine falls back to the full row. The changelog records fallback at `8-14%` of steps on two prompts, `3,840` identical sampled tokens for the same seeds and unchanged greedy output.
+The decode improvement comes from reading the GPU top-64 plus the whole-row softmax mass for model-card sampling (`temperature 1.0`, `top_p 0.95`, no `top_k`) instead of copying and sorting all 131,072 logits on every token. The GPU path is used only when the draw is proven identical: the nucleus cut must be unchanged within the stated float-mass rounding bound, and an equal-weight token past the 64 boundary must not be able to enter the nucleus. A row with a NaN takes the full row. When the proof fails, the full-row fallback radix-sorts the weights for the running sum and cut, then comparison-sorts only the entries the nucleus keeps. The changelog records fallback at `11.6%` of steps empty and `5.3%` at 4K, `2,560` identical sampled tokens for the same seeds and unchanged greedy output.
 
-The prefill improvement comes from batching prompt tokens through each layer in chunks of up to 1,024 rows. `--prefill-chunk 1` keeps the token-by-token path.
+The first batched-prefill implementation runs prompt tokens through each layer in chunks of up to 1,024 rows. Later `v0.13.1` entries move prompt attention to XMX, restage the SSM scan, widen the expert tiles, walk convolution tokens per channel and raise chunks to up to 4,096 rows. `--prefill-chunk 1` keeps the token-by-token path. The `v0.13.1` changelog's component receipts on `1x B70` are: attention GPU time `337 -> 15 ms` at 4K and `5,232 -> 240 ms` at 16K; SSM scan `114 -> 8.8 ms` per 1,024-token chunk; expert time `82 -> 68 ms` per 1,024-token chunk; convolution `6.4 -> 3.2 ms` per 1,024-token chunk.
 
-### C. `serve` on one GPU
+### C. Top-p sampling improvements beyond NemotronH
+
+- CPU `top_p` sampling with `top_k 0` no longer sorts the whole vocabulary. The sampler radix-sorts only the 32-bit weights for the running sum and cut, then sorts only the entries the nucleus keeps. The changelog says the kept tokens, their order and every sum are bit-identical to the old sampler, with CPU-test comparisons against the old full sort.
+- Qwen4 single-GPU serial decode with `top_k 0`, no penalties, no logprobs, no min-p and no structured output now uses the same GPU top-64 plus softmax-mass rule, falling back to the full row when the draw cannot be proven identical. `top_k 1..64` keeps its existing GPU top-k path; `top_k > 64`, `--tp`, MTP, DFlash-2 and `--max-concurrent > 1` keep the CPU sampler.
+- Qwen4 receipt copied from the changelog: `v0.13.1`, `1x B70`, `Qwen4-35B-A3B XeBit4.9`, `temperature 1.0`, `top_p 0.95`, `top_k 0`, 256 tokens, median of 5 alternating runs: `41.7 -> 129.0 tok/s` on a 17-token prompt, `44.4 -> 123.0` at 1K and `50.1 -> 126.1` at 4K. The same seeds produced `3,840` sampled tokens identical to the CPU sampler, and greedy output was unchanged (`ndiff = 0`).
+
+### D. `serve` on one GPU
 
 NemotronH `serve` is the same single-GPU engine, not a batched server. The HTTP gate serializes generation. The changelog receipt checked on `1x B70` that:
 
@@ -66,7 +74,7 @@ NemotronH `serve` is the same single-GPU engine, not a batched server. The HTTP 
 - same seeds gave the same text through HTTP and the CLI (10 of 10);
 - 50 sequential mixed requests with two mid-stream disconnects and one mid-prefill disconnect leave the server idle, keep the same answer to a probe prompt and keep the same GPU allocation.
 
-### D. Thinking budgets are applied or refused on every engine
+### E. Thinking budgets are applied or refused on every engine
 
 The direct OpenAI-shaped spellings are `thinking_token_budget`, `reasoning_budget`, `reasoning.budget_tokens`, `reasoning.max_tokens` and the `chat_template_kwargs` forms of the first two. Protocol translation maps Messages `thinking.budget_tokens` and Responses `reasoning.budget_tokens` / `reasoning.max_tokens` onto the same rule.
 
@@ -98,11 +106,9 @@ This table was checked against the `v0.13.1` integration-branch code, not copied
 | non-BF16 KV (`--kv-dtype` other than `bf16`, or `--kv-quant`) | startup error |
 | CLI `--image` | startup error: text-only model |
 | non-empty OpenAI `tools` array, or Anthropic/Responses tool entries that translation keeps as OpenAI function tools | HTTP 400 before generation: tool calling is unavailable for `nemotron_h` |
-| Anthropic server tools without `input_schema`, and Responses tool types other than `function`/`custom` | **not fail-closed as tools:** protocol translation skips them with a warning before family validation; if nothing else is kept, no tool-calling refusal occurs |
 | `tool` messages or assistant `tool_calls` | HTTP 400 before generation |
-| `tool_choice` | a required/function tool choice without a non-empty translated tools array is HTTP 400; inert `auto`/`none` without tools is accepted because it requests no tool use. Responses object types other than `function`/`custom` are treated as `auto` with a warning. |
+| `tool_choice` | a required/function tool choice without a non-empty translated tools array is HTTP 400; inert `auto`/`none` without tools is accepted because it requests no tool use. |
 | OpenAI `image_url` content parts | HTTP 400 because this server is text-only |
-| Anthropic `image` blocks and Responses `input_image` | **not fail-closed in `v0.13.1`:** protocol translation replaces them with the text placeholder `[image omitted: model is text-only]`. Do not rely on image inputs being rejected on those two protocols. |
 
 ---
 
@@ -110,6 +116,7 @@ This table was checked against the `v0.13.1` integration-branch code, not copied
 
 - **Gemma-4 live prefix reuse can change greedy repeats.** Copied from the `v0.13.1` changelog: on Gemma-4 a repeated prompt that hits the live prefix cache (`X-Xe-Cache-Status: live`) can give different greedy output than the first, cold run. Measured on `v0.13.0` without a budget (`1x B70`, 12B XeBit4 + DFlash, 700 tokens): cold run about 616 reasoning tokens, both live repeats about 533. With `--no-prefix-cache`, three budget-32 runs were identical. Use `--no-prefix-cache` when greedy runs must repeat.
 - NemotronH has no prefix cache, no speculative decoding, no multi-slot batching, no tensor/pipeline parallelism, no LoRA path and no vision path in this release.
+- Anthropic/Responses translation still replaces or drops some unsupported content (images on text-only servers, documents, some unknown blocks, several tool/reasoning fields). Use `/v1/chat/completions` when exactness of the request matters.
 - NemotronH `mtp.*` tensors are not part of the `xebit4_mixed` inference format.
 - This guide makes no NemotronH quality claim and no speed claim on B570, B580, B50, B60 or B65; the only speed receipts above are the cited `1x B70` changelog measurements.
 
@@ -123,6 +130,7 @@ Relevant CPU coverage in this checkout:
 - `tests/test_nemotron_h_layout_cpu.cpp` — exact tensor inventory, dtype, shape and quantization declarations.
 - `tests/test_nemotron_h_ref_cpu.cpp` — CPU reference math.
 - `tests/test_nemotron_h_chat_cpu.cpp` — chat-template token ids against the oracle fixture (needs a NemotronH model directory).
+- `tests/test_sampler_nucleus_topk_cpu.cpp` — GPU top-64/top-p equivalence, tie and mass-rounding refusal cases.
 - `tests/test_thinking_budget_families_cpu.cpp`, `tests/test_thinking_budget_cpu.cpp` and `tests/test_http_boundary_cpu.cpp` — budget application/refusal and protocol boundary behavior.
 
 GPU-specific NemotronH tests are `tests/test_nemotron_h_moe_gpu.cpp` and `tests/test_nemotron_h_ops_gpu.cpp`; they are not part of the CPU-only suite.
