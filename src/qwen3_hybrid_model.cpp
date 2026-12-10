@@ -2295,17 +2295,27 @@ void Qwen3HybridEngine::enqueue_mtp_body(int M, int num_splits, bool from_target
                d_qkv_gate_, positions, d_inv_freq_, mtp_layer_.q_norm, mtp_layer_.k_norm,
                d_q_, d_gate_, mtp_layer_.k_cache, mtp_layer_.v_cache, Hq, Hkv, cfg_.rms_norm_eps);
 
+    // Every catchup row contributes K/V, but only the last hidden row seeds the next draft.
+    static const bool prune_catchup = env_flag_on("XE_Q3_MTP_PRUNE_CATCHUP");
+    const int first = prune_catchup && from_target_h && compute_lm_head &&
+                      M <= max_decode_batch_ ? M - 1 : 0;
+    const void* query = row_ptr(d_q_, first, Hq * D);
+    const void* gate = row_ptr(d_gate_, first, Hq * D);
+    void* hidden = row_ptr(d_mtp_in_h_, first, H);
+    positions = static_cast<const int*>(positions) + first;
+    M -= first;
+
     if (M > max_decode_batch_) {
         const int dense = 0;
         for (int head_base = 0; head_base < gqa; head_base += 8) {
             l0_.launch(k_attn_pre_, (uint32_t)((M + 7) / 8), (uint32_t)Hkv, 1, 256, 1, 1,
-                       d_q_, mtp_layer_.k_cache, mtp_layer_.v_cache, d_dummy_, d_dummy_, d_dummy_,
+                       query, mtp_layer_.k_cache, mtp_layer_.v_cache, d_dummy_, d_dummy_, d_dummy_,
                        positions, d_attn_out_, M, Hq, Hkv, attn_scale, dense, head_base);
         }
     } else {
         l0_.launch(k_attn_dec_, (uint32_t)num_splits, (uint32_t)Hkv, (uint32_t)M,
                    (uint32_t)(gqa * 16), 1, 1,
-                   d_q_, mtp_layer_.k_cache, mtp_layer_.v_cache, positions,
+                   query, mtp_layer_.k_cache, mtp_layer_.v_cache, positions,
                    d_mid_o_, d_mid_ml_, d_attn_out_,
                    Hq, Hkv, D, num_splits, 0, 0, attn_scale);
         if (num_splits > 1) {
@@ -2314,20 +2324,19 @@ void Qwen3HybridEngine::enqueue_mtp_body(int M, int num_splits, bool from_target
         }
     }
     l0_.launch(k_attn_gate_mul_, (uint32_t)((Hq * D + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
-               d_attn_out_, d_gate_, Hq * D);
+               d_attn_out_, gate, Hq * D);
     launch_mtp_linear(mtp_layer_.attn_o_proj, d_attn_out_, d_o_out_, M);
 
     l0_.launch(k_add_rmsnorm_1pw_, (uint32_t)M, 1, 1, 256, 1, 1,
-               d_mtp_in_h_, d_o_out_, mtp_layer_.post_attention_layernorm, d_norm_, H, cfg_.rms_norm_eps);
+               hidden, d_o_out_, mtp_layer_.post_attention_layernorm, d_norm_, H, cfg_.rms_norm_eps);
     launch_mtp_linear(mtp_layer_.mlp_gate_up, d_norm_, d_mlp_gu_, M);
     l0_.launch(k_silu_mul_, (uint32_t)((I + 2047) / 2048), (uint32_t)M, 1, 256, 1, 1,
                d_mlp_gu_, d_mlp_act_, I);
     launch_mtp_linear(mtp_layer_.mlp_down, d_mlp_act_, d_mlp_out_, M);
     l0_.launch(k_res_add_, (uint32_t)((H + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
-               d_mtp_in_h_, d_mlp_out_, H);
-    if (M > 1) {
-        void* last_h = static_cast<uint16_t*>(d_mtp_in_h_) + (size_t)(M - 1) * H;
-        l0_.d2d(d_mtp_in_h_, last_h, (size_t)H * sizeof(uint16_t));
+               hidden, d_mlp_out_, H);
+    if (first != 0 || M > 1) {
+        l0_.d2d(d_mtp_in_h_, row_ptr(hidden, M - 1, H), (size_t)H * sizeof(uint16_t));
     }
 
     if (!compute_lm_head) return;
