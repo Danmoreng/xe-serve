@@ -120,9 +120,30 @@ This reference covers the user-facing `xe-serve` command line. Values and defaul
 | `--cors-origin <origin>` | unset | Emit CORS headers only for the configured origin. |
 | `--decode-steps-per-prefill <1..64>` | default `1` | Decode steps interleaved per prefill chunk under concurrency; requires `--max-concurrent >= 2` when greater than `1`. |
 | `--prefill-layer-slice <0..40>` | default `0` (off) | Single-GPU Qwen4 MoE: slice each prefill chunk at `N`-layer boundaries (`1..40`) so active decode slots interleave between slices; incompatible with `--tp > 1`, `--pp > 1`, and `--loop`. Env: `XE_PREFILL_LAYER_SLICE`. |
-| `--max-body-mb <N>` | default `64` | Maximum HTTP JSON body in MiB; parser clamps values below `1` to `1`. |
+| `--max-body-mb <N>` | default `64` | Maximum HTTP JSON body in MiB. Requires an integer of at least `1`. |
 | `--sse-keep-alive-interval <seconds>` | default `30` | Idle SSE heartbeat; `0` disables. |
 | `--update-check` / `--no-update-check` | default enabled | Non-blocking, cached release notification in server mode. |
+
+### Stateful Responses
+
+On `POST /v1/responses`, send `"store": true` to opt into in-memory retention, then use the final response's ID as `previous_response_id` with the next turn's new input. The local default is `store: false`. See the [README](../README.md#stateful-responses) for the request flow, privacy and retention details.
+
+Set these options with command-line flags or environment variables. CLI flags take precedence. Values must be whole decimal integers in the listed ranges. An explicitly empty environment value fails startup.
+
+| Option | Environment variable | Range and default | What it controls |
+|---|---|---|---|
+| `--response-history-mb <N>` | `XE_SERVE_RESPONSE_HISTORY_MB` | `0..1048576` MiB, default `512` | Accounted memory for retained history across the server. |
+| `--response-history-max-responses <N>` | `XE_SERVE_RESPONSE_HISTORY_MAX_RESPONSES` | `0..16384`, default `128` | Retained response IDs across the server. |
+| `--response-history-max-expanded-mb <N>` | `XE_SERVE_RESPONSE_HISTORY_MAX_EXPANDED_MB` | `0..1048576` MiB, default `128` | Combined retained and new input per stateful request. |
+| `--response-history-in-flight-mb <N>` | `XE_SERVE_RESPONSE_HISTORY_IN_FLIGHT_MB` | `0..1048576` MiB, default `1024` | Shared workspace budget for concurrent stateful requests. |
+| `--response-history-ttl <N>` | `XE_SERVE_RESPONSE_HISTORY_TTL` | `0..31536000` seconds, default `3600` | Lifetime of an ID from the time it is stored. `0` disables expiration by age. |
+| `--vision-image-cache-mb <N>` | `XE_SERVE_VISION_IMAGE_CACHE_MB` | `0..1048576` MiB, default `512` | Separate Qwen4 vision embedding cache. `0` disables embedding reuse while vision remains available. |
+
+Set any of the four history capacity options to `0` to disable response retention. Capacity pressure evicts the least recently used IDs. The server reports effective limits at startup and aggregate cache and workspace counters at `/metrics`.
+
+The workspace reservation is four times the estimated memory used by the expanded input and current request options. It covers preparation, queueing, and generation. These budgets account for one part of host RAM. The HTTP transport limit (`--max-body-mb`), model context limit, and other cache budgets still apply.
+
+An unavailable ID returns HTTP 404 with `previous_response_not_found`. A request that exceeds a size limit returns HTTP 413 with `request_too_large`. Temporary contention on the shared workspace budget returns HTTP 503 with `response_history_busy`.
 
 ## Precision and validation switches
 
@@ -141,6 +162,8 @@ Developer-only toggles such as `--bench-depth`, `--verify-w4a8`, `--dpas-m1`, an
 ## User-facing environment variables
 
 CLI flags take precedence where both forms exist. Boolean parsing is not uniform across the runtime, so use the exact values shown below.
+
+The [Stateful Responses](#stateful-responses) table lists the history and vision embedding cache variables.
 
 | Variable | Meaning and parse behavior |
 |---|---|

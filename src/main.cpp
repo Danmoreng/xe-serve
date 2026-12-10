@@ -44,6 +44,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -2289,7 +2290,7 @@ static constexpr std::chrono::milliseconds kAbortProbeInterval{250};
 class Qwen4PromptVision {
     xe2::Qwen4VisionEncoder* encoder_ = nullptr;
     const std::vector<RequestImage>* images_ = nullptr;
-    std::vector<std::vector<uint16_t>> embeds_;
+    std::vector<xe2::Qwen4ImageCache::Embeddings> embeds_;
 
 public:
     xe2::Qwen4VisionContext context;
@@ -2344,17 +2345,15 @@ public:
             const auto& key = keys[i];
             if (key.prompt_pos + key.num_tokens <= cached_tokens) continue;
             const auto& image = (*images_)[i];
-            int gh = 0, gw = 0;
             std::string err;
             auto& embeds = embeds_[i];
-            if (!encoder_->encode_image(image.bytes.data(), image.bytes.size(), gh, gw, embeds, err)) {
+            embeds = encoder_->prompt_embeddings(
+                key.digest, image.bytes.data(), image.bytes.size(),
+                key.grid_h, key.grid_w, key.num_tokens, err);
+            if (!embeds) {
                 throw std::runtime_error("Vision encode failed for image " + std::to_string(i) + ": " + err);
             }
-            if (gh != key.grid_h || gw != key.grid_w ||
-                embeds.size() != static_cast<size_t>(key.num_tokens) * encoder_->cfg_.out_hidden_size) {
-                throw std::runtime_error("Image embedding token span mismatch");
-            }
-            context.spans[i].embeds_bf16 = embeds.data();
+            context.spans[i].embeds_bf16 = embeds->data();
         }
     }
 };
@@ -5705,6 +5704,12 @@ static void print_usage() {
         "           [--min-p P] [--presence-penalty P] [--frequency-penalty P] [--repetition-penalty P]\n"
         "           [--cors-origin <origin>] [--force-spirv] [--stop-on-eos] [--version]\n\n"
         "  --sse-keep-alive-interval N   Idle streaming heartbeat in seconds (default: 30, 0 disables)\n"
+        "  --response-history-mb N        Retained Responses history in MiB (default 512, 0 disables history)\n"
+        "  --response-history-max-responses N  Retained response IDs (default 128, 0 disables history)\n"
+        "  --response-history-max-expanded-mb N  Expanded input per stateful request in MiB (default 128)\n"
+        "  --response-history-in-flight-mb N     Shared workspace budget in MiB (default 1024)\n"
+        "  --response-history-ttl N       Response ID lifetime in seconds (default 3600, 0 disables expiry)\n"
+        "  --vision-image-cache-mb N      Vision embedding cache in MiB (default 512, 0 disables cache)\n"
         "  --header-timeout D            Max time for a client to send a complete request line and headers (default: 15s)\n"
         "  --keep-alive-timeout D        Max idle wait for the next request on a kept-alive connection (default: 15s)\n"
         "  --request-timeout D           Max time to receive a whole request, body included (default: 300s; streams are not bound)\n"
@@ -5848,6 +5853,29 @@ static int run_main(int argc, char** original_argv) {
     int decode_steps_per_prefill = 1;
     std::optional<int> prefill_layer_slice_arg; // --prefill-layer-slice N (0 = off, 1..40); env XE_PREFILL_LAYER_SLICE
     int max_body_mb = 64;
+    xe2::responses::HistoryLimits response_history;
+    size_t vision_image_cache_bytes = xe2::Qwen4ImageCache::default_capacity_bytes;
+    size_t history_ttl_seconds = static_cast<size_t>(response_history.ttl.count());
+    struct ResponseLimitOption {
+        std::string_view flag;
+        const char* environment;
+        size_t& value;
+        size_t unit;
+        long long maximum;
+        bool from_cli = false;
+    };
+    constexpr size_t mib = 1ULL << 20;
+    constexpr long long max_mib = 1048576;
+    ResponseLimitOption response_limits[] = {
+        {"--response-history-mb", "XE_SERVE_RESPONSE_HISTORY_MB", response_history.bytes, mib, max_mib},
+        {"--response-history-max-responses", "XE_SERVE_RESPONSE_HISTORY_MAX_RESPONSES", response_history.responses, 1, 16384},
+        {"--response-history-max-expanded-mb", "XE_SERVE_RESPONSE_HISTORY_MAX_EXPANDED_MB",
+         response_history.expanded_bytes, mib, max_mib},
+        {"--response-history-in-flight-mb", "XE_SERVE_RESPONSE_HISTORY_IN_FLIGHT_MB",
+         response_history.in_flight_bytes, mib, max_mib},
+        {"--response-history-ttl", "XE_SERVE_RESPONSE_HISTORY_TTL", history_ttl_seconds, 1, 31536000},
+        {"--vision-image-cache-mb", "XE_SERVE_VISION_IMAGE_CACHE_MB", vision_image_cache_bytes, mib, max_mib},
+    };
     auto sse_keep_alive_interval = HttpServerConfig{}.sse_keep_alive_interval;
     double header_timeout_s = HttpServerConfig{}.header_timeout_seconds;
     double keep_alive_timeout_s = HttpServerConfig{}.keep_alive_idle_seconds;
@@ -6145,6 +6173,17 @@ static int run_main(int argc, char** original_argv) {
         else if (a == "--no-graph") { no_graph = true; setenv("XE_NO_GRAPH", "1", 1); }
         else if (a == "--force-spirv") force_spirv = true;
         else if (a == "--stop-on-eos") stop_on_eos = true;
+        else if (auto limit = std::ranges::find(response_limits, a, &ResponseLimitOption::flag);
+                 limit != std::end(response_limits)) {
+            const auto arg = next_val(a, i);
+            long long value = 0;
+            const auto end = arg.data() + arg.size();
+            const auto [last, ec] = std::from_chars(arg.data(), end, value);
+            if (ec != std::errc{} || last != end || value < 0 || value > limit->maximum)
+                throw std::runtime_error(a + " requires an integer in [0, " + std::to_string(limit->maximum) + "]");
+            limit->value = static_cast<size_t>(value) * limit->unit;
+            limit->from_cli = true;
+        }
         else if (const auto* option = xe2::sampling_filter_for_flag(a)) {
             const float value = parse_f32(a, next_val(a, i));
             if (!option->accepts(value)) throw std::runtime_error(a + " must be in " + option->interval);
@@ -6160,6 +6199,14 @@ static int run_main(int argc, char** original_argv) {
         throw std::runtime_error("--eval-prefill-split requires --eval-seq-logits");
     }
     if (eval_prefill_split_set && eval_prefill_split <= 0) throw std::runtime_error("--eval-prefill-split must satisfy 0 < P < input L");
+
+    for (auto& limit : response_limits) {
+        if (!limit.from_cli) {
+            limit.value = static_cast<size_t>(xe2::env_int(limit.environment, limit.value / limit.unit,
+                                                           0, limit.maximum, xe2::EmptyIs::Error)) * limit.unit;
+        }
+    }
+    response_history.ttl = std::chrono::seconds(history_ttl_seconds);
     if (repl_mode && serve_mode) throw std::invalid_argument("Cannot combine repl with serve");
     if (repl_mode) serve_mode = true;
 
@@ -6727,7 +6774,9 @@ static int run_main(int argc, char** original_argv) {
     }
     auto eos_ids = eos_info.ids;
 
-    const auto serve_or_repl = [&](const HttpServerConfig& cfg, const Tokenizer& tokenizer, GenerateFn generate) {
+    const auto serve_or_repl = [&](HttpServerConfig cfg, const Tokenizer& tokenizer, GenerateFn generate) {
+        cfg.response_history = response_history;
+        cfg.vision_image_cache_bytes = vision_image_cache_bytes;
         if (repl_mode)
             return xe2::run_cli_repl(cfg, tokenizer, generate, system_text, max_tokens, std::cin, std::cout);
         return run_openai_http_server(cfg, tokenizer, std::move(generate));
@@ -6788,7 +6837,8 @@ static int run_main(int argc, char** original_argv) {
             }
             if (!resolved_vis.empty()) {
                 uint64_t vram_before = tp_engine.l0s_[0]->alloc_device_bytes_;
-                vision_enc = std::make_unique<xe2::Qwen4VisionEncoder>(*tp_engine.l0s_[0], kernel_dir, resolved_vis, model_dir, vision_residency);
+                vision_enc = std::make_unique<xe2::Qwen4VisionEncoder>(*tp_engine.l0s_[0], kernel_dir, resolved_vis, model_dir,
+                                                                    vision_residency, vision_image_cache_bytes);
                 if (vision_enc->cfg_.out_hidden_size != tp_engine.cfg_.hidden_size) {
                     throw std::runtime_error("Fail-closed: vision out_hidden_size (" + std::to_string(vision_enc->cfg_.out_hidden_size) +
                                              ") does not match decoder hidden_size (" + std::to_string(tp_engine.cfg_.hidden_size) + ")");
@@ -6872,6 +6922,7 @@ static int run_main(int argc, char** original_argv) {
             };
             if (vision_enc) {
                 xe2::Qwen4VisionEncoder* vp = vision_enc.get();
+                hcfg.vision_image_cache_stats = [vp] { return vp->image_cache_stats(); };
                 hcfg.vision_probe = [vp](const uint8_t* b, size_t n, int& gh, int& gw, int& nt, std::string& e) {
                     return vp->probe_image_tokens(b, n, gh, gw, nt, e);
                 };
@@ -7321,7 +7372,8 @@ static int run_main(int argc, char** original_argv) {
             std::string resolved_vis = xe2::vision::discover_vision_weights_path(model_dir, vision_path);
             if (!resolved_vis.empty()) {
                 uint64_t vram_before = l0.alloc_device_bytes_;
-                vision_enc = std::make_unique<xe2::Qwen4VisionEncoder>(l0, kernel_dir, resolved_vis, model_dir, vision_residency);
+                vision_enc = std::make_unique<xe2::Qwen4VisionEncoder>(l0, kernel_dir, resolved_vis, model_dir,
+                                                                    vision_residency, vision_image_cache_bytes);
                 if (vision_enc->cfg_.out_hidden_size != engine.cfg_.hidden_size) {
                     throw std::runtime_error("Fail-closed: vision out_hidden_size (" + std::to_string(vision_enc->cfg_.out_hidden_size) +
                                              ") does not match decoder hidden_size (" + std::to_string(engine.cfg_.hidden_size) + ")");
@@ -7375,6 +7427,7 @@ static int run_main(int argc, char** original_argv) {
             };
             if (vision_enc) {
                 xe2::Qwen4VisionEncoder* vp = vision_enc.get();
+                hcfg.vision_image_cache_stats = [vp] { return vp->image_cache_stats(); };
                 hcfg.vision_probe = [vp](const uint8_t* b, size_t n, int& gh, int& gw, int& nt, std::string& e) {
                     return vp->probe_image_tokens(b, n, gh, gw, nt, e);
                 };

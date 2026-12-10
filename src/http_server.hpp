@@ -2,7 +2,9 @@
 // Copyright 2026 xe-serve contributors
 
 #pragma once
+#include "qwen4_image_cache.hpp"
 #include "qwen4_prefix_cache.hpp"
+#include "response_history.hpp"
 #include "sampler.hpp"
 #include "structured_output.hpp"
 #include "tokenizer.hpp"
@@ -143,6 +145,9 @@ struct HttpServerConfig {
                                              int& out_grid_h, int& out_grid_w, int& out_num_tokens,
                                              std::string& err)>;
     VisionProbeFn vision_probe;
+    xe2::responses::HistoryLimits response_history;
+    size_t vision_image_cache_bytes = xe2::Qwen4ImageCache::default_capacity_bytes;
+    std::function<xe2::Qwen4ImageCache::Stats()> vision_image_cache_stats;
     std::string version = XE_SERVE_VERSION;
 };
 

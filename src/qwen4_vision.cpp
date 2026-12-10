@@ -578,8 +578,9 @@ Qwen4VisionEncoder::Qwen4VisionEncoder(L0Runtime& l0,
                                        const std::string& kernel_dir,
                                        const std::string& vision_path,
                                        const std::string& model_dir,
-                                       VisionWeightResidency residency)
-    : l0_(l0), residency_(residency) {
+                                       VisionWeightResidency residency,
+                                       size_t image_cache_bytes)
+    : image_cache_(image_cache_bytes), l0_(l0), residency_(residency) {
     vision::load_vision_config_from_dir(model_dir, cfg_);
     vision::check_supported_geometry(cfg_);
 
@@ -977,6 +978,23 @@ bool Qwen4VisionEncoder::encode_image(const uint8_t* bytes, size_t len,
                                       out_grid_h, out_grid_w, patches_bf16, nullptr);
     encode_patches(patches_bf16.data(), out_grid_h, out_grid_w, out_embeds_bf16);
     return true;
+}
+
+Qwen4ImageCache::Embeddings Qwen4VisionEncoder::prompt_embeddings(
+    const Sha256Digest& digest, const uint8_t* bytes, size_t len,
+    int grid_h, int grid_w, int tokens, std::string& err) {
+    if (auto cached = image_cache_.find(digest)) return cached;
+
+    auto embeds = std::make_shared<std::vector<uint16_t>>();
+    int actual_h = 0, actual_w = 0;
+    if (!encode_image(bytes, len, actual_h, actual_w, *embeds, err)) return {};
+    if (actual_h != grid_h || actual_w != grid_w ||
+        embeds->size() != static_cast<size_t>(tokens) * cfg_.out_hidden_size) {
+        err = "Image embedding token span mismatch";
+        return {};
+    }
+    image_cache_.remember(digest, embeds);
+    return embeds;
 }
 
 } // namespace xe2

@@ -9,6 +9,7 @@
 // which needs no Level Zero headers.
 
 #include "l0_runtime.hpp"
+#include "qwen4_image_cache.hpp"
 #include "qwen4_vision_residency.hpp"
 #include "safetensors.hpp"
 
@@ -16,6 +17,7 @@
 #include <array>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -95,7 +97,7 @@ inline uint64_t hash_bytes_fnv1a64(const uint8_t* data, size_t len) {
     return h;
 }
 
-inline bool decode_base64(const std::string& b64, std::vector<uint8_t>& out, std::string& err) {
+inline bool decode_base64(std::string_view b64, std::vector<uint8_t>& out, std::string& err) {
     static const int8_t kDec[256] = {
         -1,-1,-1,-1,-1,-1,-1,-1,-1,-2,-2,-1,-1,-2,-1,-1,
         -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
@@ -149,14 +151,14 @@ inline bool decode_base64(const std::string& b64, std::vector<uint8_t>& out, std
     return true;
 }
 
-inline bool parse_image_data_uri(const std::string& url, std::vector<uint8_t>& out_bytes, std::string& err) {
+inline bool parse_image_data_uri(std::string_view url, std::vector<uint8_t>& out_bytes, std::string& err) {
     // Expect: data:image/<subtype>;base64,<payload> (case-insensitive prefix)
     if (url.size() < 18) {
         err = "Invalid image_url: expected a data:image/...;base64,... URI";
         return false;
     }
     auto lower_prefix = [&](size_t n) {
-        std::string s = url.substr(0, std::min(n, url.size()));
+        std::string s(url.substr(0, n));
         for (char& ch : s) if (ch >= 'A' && ch <= 'Z') ch = char(ch - 'A' + 'a');
         return s;
     };
@@ -229,12 +231,14 @@ public:
                        const std::string& kernel_dir,
                        const std::string& vision_path,
                        const std::string& model_dir = "",
-                       VisionWeightResidency residency = VisionWeightResidency::Device);
+                       VisionWeightResidency residency = VisionWeightResidency::Device,
+                       size_t image_cache_bytes = Qwen4ImageCache::default_capacity_bytes);
     ~Qwen4VisionEncoder();
 
     Qwen4VisionEncoder(const Qwen4VisionEncoder&) = delete;
     Qwen4VisionEncoder& operator=(const Qwen4VisionEncoder&) = delete;
 
+    Qwen4ImageCache::Stats image_cache_stats() const { return image_cache_.stats(); }
     VisionWeightResidency residency() const { return residency_; }
     // Bytes of ViT weights held in host RAM (0 under `vram`).
     uint64_t host_weight_bytes() const { return host_weights_ ? (uint64_t)host_layout_.total_bytes : 0; }
@@ -249,6 +253,10 @@ public:
                       std::vector<uint16_t>& out_embeds_bf16,
                       std::string& err);
 
+    Qwen4ImageCache::Embeddings prompt_embeddings(
+        const Sha256Digest& digest, const uint8_t* bytes, size_t len,
+        int grid_h, int grid_w, int tokens, std::string& err);
+
     // Runs 27L ViT + merger directly on pre-built [grid_h*grid_w, 1536] BF16 patches.
     // Optional debug outputs receive post-pos_embed and post-block0 FP32 activations when non-null.
     void encode_patches(const uint16_t* patches_bf16, int grid_h, int grid_w,
@@ -262,6 +270,8 @@ public:
                             std::string& err) const;
 
 private:
+    Qwen4ImageCache image_cache_;
+
     struct BlockWeights {
         void* norm1_w = nullptr;
         void* norm1_b = nullptr;

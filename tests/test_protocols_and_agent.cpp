@@ -11,14 +11,17 @@
 #include "anthropic_api.hpp"
 #include "proto_common.hpp"
 #include "responses_api.hpp"
+#include "response_history.hpp"
 #include "update_check.hpp"
 #include "version.hpp"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -254,15 +257,204 @@ static void test_responses_request_and_sse() {
               out.at("messages").arr[3].at("content").as_str() == "clean",
           "responses: function_call_output mapped to tool role");
 
-    // String input shorthand + stateless rejection of previous_response_id
+    // String input shorthand and continuation through the session store.
     JsonVal str_in = JsonParser::parse(R"({"input":"hello"})");
     JsonVal str_out;
     check(responses::translate_request(str_in, str_out, err, warnings, custom_tools) &&
               str_out.at("messages").arr.size() == 1 && str_out.at("messages").arr[0].at("content").as_str() == "hello",
           "responses: string input shorthand translated");
-    JsonVal prev_in = JsonParser::parse(R"({"previous_response_id":"resp_old","input":"hi"})");
-    check(!responses::translate_request(prev_in, str_out, err, warnings, custom_tools),
-          "responses: stateless server refuses previous_response_id");
+    responses::ResponseHistory history({.bytes = 1024 * 1024, .responses = 2});
+    using HistoryError = responses::ResponseHistory::Error;
+    JsonVal first = JsonParser::parse(R"({"store":true,"input":"hello"})");
+    responses::ResponseHistory::Request first_request;
+    check(history.resolve(first, first_request) == HistoryError::None,
+          "responses: store first request");
+    history.remember("resp_old", std::move(first_request), {
+        R"({"type":"function_call","call_id":"call_1","name":"capture","arguments":"{}"})"
+    });
+    JsonVal prev_in = JsonParser::parse(
+        R"({"previous_response_id":"resp_old","store":true,"input":[{"type":"function_call_output","call_id":"call_1","output":[{"type":"input_image","image_url":"data:image/jpeg;base64,abc"}]}]})");
+    responses::ResponseHistory::Request next_request;
+    check(history.resolve(prev_in, next_request) == HistoryError::None &&
+              responses::translate_request(prev_in, str_out, err, warnings, custom_tools, true, next_request.input_segments()) &&
+              str_out.at("messages").arr.size() == 3 &&
+              str_out.at("messages").arr[1].at("tool_calls").arr[0].at("id").str == "call_1" &&
+              str_out.at("messages").arr[2].at("content").arr[0].at("image_url").at("url").str ==
+                  "data:image/jpeg;base64,abc",
+          "responses: assemble stored tool call and new image result");
+    const auto full = JsonParser::parse(
+        R"({"input":[{"role":"user","content":"hello"},{"type":"function_call","call_id":"call_1","name":"capture","arguments":"{}"},{"type":"function_call_output","call_id":"call_1","output":[{"type":"input_image","image_url":"data:image/jpeg;base64,abc"}]}]})");
+    JsonVal full_out;
+    check(responses::translate_request(full, full_out, err, warnings, custom_tools, true) &&
+              json_stringify(full_out) == json_stringify(str_out),
+          "responses: segmented multimodal translation matches full replay");
+    history.remember("resp_new", std::move(next_request), {
+        R"({"type":"message","role":"assistant","content":[{"type":"output_text","text":"a bird"}]})"
+    });
+    JsonVal other_in = JsonParser::parse(R"({"store":true,"input":"separate conversation"})");
+    responses::ResponseHistory::Request other_request;
+    check(history.resolve(other_in, other_request) == HistoryError::None,
+          "responses: separate history");
+    history.remember("resp_other", std::move(other_request), {});
+    JsonVal check_eviction = JsonParser::parse(R"({"previous_response_id":"resp_old","input":"hi"})");
+    responses::ResponseHistory::Request evicted;
+    check(history.resolve(check_eviction, evicted) == HistoryError::UnknownResponse,
+          "responses: expired identifier is rejected");
+    JsonVal branch = JsonParser::parse(R"({"previous_response_id":"resp_new","input":"still there?"})");
+    responses::ResponseHistory::Request branch_request;
+    check(history.resolve(branch, branch_request) == HistoryError::None &&
+              branch_request.input_segments().size() == 3 && branch_request.input_segments().front().size() == 2,
+          "responses: live descendants retain evicted ancestors");
+
+    responses::ResponseHistory replay({.bytes = 32 * 1024, .responses = 16});
+    JsonVal archived = JsonParser::parse(R"({"store":true,"input":"inspect the frame"})");
+    archived.obj["input"].str.append(6000, 'x');
+    responses::ResponseHistory::Request archived_request;
+    check(replay.resolve(archived, archived_request) == HistoryError::None,
+          "responses: expand original history before storing actual assembled output");
+    responses::ResponseAssembler output("resp_actual", "qwen4-35b", 1700000000, {"custom"});
+    output.reasoning("Checking the frame");
+    output.text("I will inspect it.");
+    output.tool_call(proto::ToolCallOut{"call_regular", "capture", "{}"});
+    output.tool_call(proto::ToolCallOut{"call_custom", "custom", R"({"input":"label"})"});
+    output.finish(proto::UsageCounts{}, true);
+    check(replay.remember(output.id(), std::move(archived_request), output.output_items()),
+          "responses: retain actual incomplete output with reasoning, text and two tools");
+    JsonVal result_in = JsonParser::parse(
+        R"({"previous_response_id":"resp_actual","store":true,"input":[{"type":"function_call_output","call_id":"call_regular","output":"frame"},{"type":"custom_tool_call_output","call_id":"call_custom","output":"labelled"}]})");
+    responses::ResponseHistory::Request result_request;
+    const bool round_trip = replay.resolve(result_in, result_request) == HistoryError::None &&
+        responses::translate_request(result_in, str_out, err, warnings, custom_tools, false, result_request.input_segments());
+    check(round_trip && str_out.at("messages").arr.size() == 4 &&
+              str_out.at("messages").arr[1].at("reasoning").str == "Checking the frame" &&
+              str_out.at("messages").arr[1].at("content").str == "I will inspect it." &&
+              str_out.at("messages").arr[1].at("tool_calls").arr.size() == 2 &&
+              str_out.at("messages").arr[3].at("tool_call_id").str == "call_custom",
+          "responses: replay reproduces the assistant turn and both tool calls");
+    check(replay.remember("resp_result", std::move(result_request), {}),
+          "responses: shared segments are charged only once");
+    std::string previous = "resp_result";
+    for (int i = 0; i < 3; ++i) {
+        auto follow_up = JsonParser::parse(R"({"store":true,"input":"continue"})");
+        follow_up.obj["previous_response_id"] = proto::jv_str(previous);
+        responses::ResponseHistory::Request follow_up_request;
+        const auto next = "resp_shared_" + std::to_string(i);
+        check(replay.resolve(follow_up, follow_up_request) == HistoryError::None &&
+                  replay.remember(next, std::move(follow_up_request), {}),
+              "responses: keep a short continuation that shares a large ancestor");
+        previous = next;
+    }
+    JsonVal one_off = JsonParser::parse(R"({"previous_response_id":"resp_actual","store":false,"input":"read only"})");
+    one_off.obj["input"].str.append(40000, 'x');
+    responses::ResponseHistory::Request one_off_request;
+    check(replay.resolve(one_off, one_off_request) == HistoryError::None &&
+              !replay.remember("resp_read_only", std::move(one_off_request), {}),
+          "responses: read-only continuation can exceed the storage budget");
+
+    responses::ResponseHistory small({.bytes = 2048, .responses = 4});
+    JsonVal nested = JsonParser::parse(R"({"store":true,"input":[{"role":"user","content":"start","metadata":[]}]})");
+    auto& metadata = nested.obj.at("input").arr[0].obj.at("metadata").arr;
+    metadata.resize(200);
+    responses::ResponseHistory::Request small_request;
+    check(small.resolve(nested, small_request) == HistoryError::None &&
+              !small.remember("resp_large", std::move(small_request), {}),
+          "responses: retention accounts for nested JSON nodes");
+
+    using namespace std::chrono_literals;
+    const auto start = responses::ResponseHistory::Clock::time_point{};
+    responses::ResponseHistory expiring({.ttl = 2s});
+    auto parent = JsonParser::parse(R"({"store":true,"input":"parent"})");
+    responses::ResponseHistory::Request parent_request;
+    check(expiring.resolve(parent, parent_request, start) == HistoryError::None &&
+              expiring.remember("resp_parent", std::move(parent_request), {}, start),
+          "responses: seed an expiring response");
+    auto child = JsonParser::parse(R"({"store":true,"input":"child","previous_response_id":"resp_parent"})");
+    responses::ResponseHistory::Request child_request;
+    check(expiring.resolve(child, child_request, start + 1s) == HistoryError::None,
+          "responses: lookup before the age limit");
+    auto pinned = child_request.input_segments().front();
+    const auto before_expiry = expiring.stats(start + 1s);
+    const auto expired = expiring.stats(start + 2s);
+    check(before_expiry.entries == 1 && expired.entries == 0 && expired.expirations == 1 && expired.bytes == 0 &&
+              pinned.front().at("content").str == "parent",
+          "responses: TTL releases the ID while an in-flight continuation retains the input");
+    check(expiring.remember("resp_child", std::move(child_request), {}, start + 2s),
+          "responses: a continuation admitted before expiration can finish");
+    auto next = JsonParser::parse(R"({"input":"next","previous_response_id":"resp_child"})");
+    responses::ResponseHistory::Request next_child;
+    check(expiring.resolve(next, next_child, start + 3s) == HistoryError::None &&
+              next_child.input_segments().size() == 3 &&
+              next_child.input_segments().front().front().at("content").str == "parent",
+          "responses: newer IDs retain shared ancestors after old IDs expire");
+
+    responses::ResponseHistory disabled({.bytes = 0});
+    auto off = JsonParser::parse(R"({"store":true,"input":"a"})");
+    responses::ResponseHistory::Request off_request;
+    check(disabled.resolve(off, off_request) == HistoryError::None && !off_request.store &&
+              off_request.input_segments().empty() && off.has("input") && disabled.stats().refused == 1,
+          "responses: disabled history leaves stateless input intact");
+    responses::ResponseHistory timeless({.expanded_bytes = 1024, .ttl = 0s});
+    auto seed = JsonParser::parse(R"({"store":true,"input":"small"})");
+    responses::ResponseHistory::Request seed_request;
+    check(timeless.resolve(seed, seed_request, start) == HistoryError::None &&
+              timeless.remember("resp_seed", std::move(seed_request), {}, start) &&
+              timeless.stats(start + 24h).entries == 1,
+          "responses: zero TTL leaves capacity-based retention active");
+    auto oversize = JsonParser::parse(R"({"input":"large","previous_response_id":"resp_seed"})");
+    oversize.obj["input"].str.append(1024, 'x');
+    responses::ResponseHistory::Request oversize_request;
+    check(timeless.resolve(oversize, oversize_request, start + 24h) == HistoryError::TooLarge &&
+              timeless.stats(start + 24h).too_large == 1,
+          "responses: expanded input has a separate per-request limit");
+    auto output_seed = JsonParser::parse(R"({"store":true,"input":"small"})");
+    responses::ResponseHistory::Request output_request;
+    check(timeless.resolve(output_seed, output_request, start) == HistoryError::None &&
+              !timeless.remember("resp_oversize", std::move(output_request),
+                                {R"({"type":"message","content":")" + std::string(1024, 'x') + R"("})"}, start),
+          "responses: refuse to store output that already exceeds the expanded limit");
+
+    responses::HistoryAdmission admission(100);
+    bool rejected = false;
+    {
+        responses::HistoryAdmission::Lease active(admission, 75);
+        std::thread worker([&] {
+            responses::HistoryAdmission::Lease competing(admission, 26);
+            rejected = !competing;
+        });
+        worker.join();
+        check(active && rejected && admission.used_bytes() == 75 && admission.rejected() == 1,
+              "responses: concurrent preparation is charged before admission");
+    }
+    check(admission.used_bytes() == 0 &&
+              static_cast<bool>(responses::HistoryAdmission::Lease(admission, 100)),
+          "responses: release workspace budget on scope exit");
+
+    responses::ResponseHistory concurrent({.bytes = 64 * 1024, .responses = 16, .ttl = 2s});
+    auto root = JsonParser::parse(R"({"store":true,"input":"shared frame history"})");
+    responses::ResponseHistory::Request root_request;
+    check(concurrent.resolve(root, root_request, start) == HistoryError::None &&
+              concurrent.remember("resp_root", std::move(root_request), {}, start),
+          "responses: seed shared history for concurrent readers");
+    std::atomic<bool> shared_ok{true};
+    std::vector<std::jthread> writers;
+    for (int worker = 0; worker < 4; ++worker) {
+        writers.emplace_back([&, worker] {
+            for (int turn = 0; turn < 24; ++turn) {
+                auto input = JsonParser::parse(R"({"store":true,"input":"branch","previous_response_id":"resp_root"})");
+                responses::ResponseHistory::Request fork;
+                const auto id = "resp_branch_" + std::to_string(worker) + "_" + std::to_string(turn);
+                if (concurrent.resolve(input, fork, start + 1s) != HistoryError::None ||
+                    !concurrent.remember(id, std::move(fork), {}, start + 1s)) shared_ok = false;
+                const auto snapshot = concurrent.stats(start + 1s);
+                if (snapshot.entries > 16 || snapshot.bytes > 64 * 1024) shared_ok = false;
+            }
+        });
+    }
+    for (auto& writer : writers) writer.join();
+    const auto retired = concurrent.stats(start + 3s);
+    check(shared_ok && retired.entries == 0 && retired.bytes == 0 &&
+              retired.evictions > 0 && retired.expirations == 16,
+          "responses: concurrent branches share ancestry through eviction and TTL cleanup");
 
     // SSE + non-streaming ResponseAssembler + cached_tokens
     responses::ResponseAssembler ra("resp_test1", "qwen4-35b", 1700000000, custom_tools);

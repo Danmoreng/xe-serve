@@ -99,7 +99,9 @@ public:
         }
     }
 
-    std::string prometheus() const {
+    std::string prometheus(const responses::ResponseHistory::Stats& history = {},
+                           const Qwen4ImageCache::Stats& images = {},
+                           size_t response_in_flight_bytes = 0, size_t response_busy = 0) const {
         Totals totals;
         {
             std::lock_guard lock(totals_mu_);
@@ -147,6 +149,21 @@ public:
             append("xe_serve_prefix_cache_capture_refused_tokens", "gauge",
                    "Prefix length of the largest declined snapshot.", r.max_tokens);
         }
+        append("xe_serve_response_history_bytes", "gauge", "Bytes accounted to stored Responses history.", history.bytes);
+        append("xe_serve_response_history_entries", "gauge", "Response IDs available for continuation.", history.entries);
+        append("xe_serve_response_history_hits_total", "counter", "Successful previous response lookups.", history.hits);
+        append("xe_serve_response_history_misses_total", "counter", "Unavailable previous response lookups.", history.misses);
+        append("xe_serve_response_history_evictions_total", "counter", "Response IDs evicted by capacity limits.", history.evictions);
+        append("xe_serve_response_history_expirations_total", "counter", "Response IDs expired by age.", history.expirations);
+        append("xe_serve_response_history_store_refused_total", "counter", "Responses declined for retention.", history.refused);
+        append("xe_serve_response_history_too_large_total", "counter", "Stateful inputs rejected by per-request limits.", history.too_large);
+        append("xe_serve_response_history_in_flight_bytes", "gauge", "Estimated bytes reserved by stateful requests.", response_in_flight_bytes);
+        append("xe_serve_response_history_busy_total", "counter", "Stateful requests rejected by the in-flight budget.", response_busy);
+        append("xe_serve_vision_image_cache_bytes", "gauge", "Bytes of embeddings owned by the vision cache.", images.bytes);
+        append("xe_serve_vision_image_cache_entries", "gauge", "Embeddings currently owned by the vision cache.", images.entries);
+        append("xe_serve_vision_image_cache_hits_total", "counter", "Vision embedding cache hits.", images.hits);
+        append("xe_serve_vision_image_cache_misses_total", "counter", "Vision embedding cache misses.", images.misses);
+        append("xe_serve_vision_image_cache_evictions_total", "counter", "Vision embedding capacity evictions.", images.evictions);
         return out.str();
     }
 };

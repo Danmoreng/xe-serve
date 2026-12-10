@@ -248,6 +248,35 @@ xe-serve stop
 
 ---
 
+## Stateful Responses
+
+On `POST /v1/responses`, xe-serve defaults `store` to `false`. This is a deliberate deviation from OpenAI's default of `true`. Set `"store": true` on each turn you want to continue from. Use the final response's `id` as `previous_response_id` and send just the new input items. For streams, use the terminal event's `store` value to check whether the response was retained. Supply request-level options such as `instructions` and `tools` on each request.
+
+An unavailable ID returns HTTP 404 with `previous_response_not_found`. This includes IDs from requests that omitted `store`, expired or evicted IDs, and IDs from before a server restart. Clients can replay the full history to seed a new chain. The model context window and HTTP body limit still apply. A continuation can read a retained ID with `store: false` and leave its own response unretained.
+
+### Serving limits
+
+| Flag | Environment variable | Default |
+|---|---|---:|
+| `--response-history-mb` | `XE_SERVE_RESPONSE_HISTORY_MB` | 512 MiB |
+| `--response-history-max-responses` | `XE_SERVE_RESPONSE_HISTORY_MAX_RESPONSES` | 128 IDs |
+| `--response-history-max-expanded-mb` | `XE_SERVE_RESPONSE_HISTORY_MAX_EXPANDED_MB` | 128 MiB per stateful request |
+| `--response-history-in-flight-mb` | `XE_SERVE_RESPONSE_HISTORY_IN_FLIGHT_MB` | 1,024 MiB total |
+| `--response-history-ttl` | `XE_SERVE_RESPONSE_HISTORY_TTL` | 3,600 seconds |
+| `--vision-image-cache-mb` | `XE_SERVE_VISION_IMAGE_CACHE_MB` | 512 MiB of embeddings |
+
+Set any history capacity to zero to disable history, set TTL to zero to disable expiration, or set the vision cache capacity to zero to disable embedding reuse while keeping vision available. Flags override the corresponding environment values. Invalid values stop startup. The server prints the effective limits and exposes aggregate occupancy, hits, misses, evictions, and rejections on `/metrics`.
+
+The [CLI reference](docs/CLI-REFERENCE.md#stateful-responses) lists the accepted ranges for these settings.
+
+The server uses up to `max(8, 4 × --max-concurrent)` HTTP workers. Before translating a stateful request, it reserves four times the estimated JSON size of the expanded input and current request options. That estimate includes headroom for chat translation, image decoding, and history pinned by the request. The reservation lasts through queueing and generation. For example, two stateful inputs at the default 128 MiB cap nearly fill the default 1,024 MiB workspace budget, even with eight workers. HTTP 413 `request_too_large` means the request exceeds a size limit. HTTP 503 `response_history_busy` means other requests currently hold the available budget. These are accounting limits. Request parsing, stateless requests, unrelated caches, and backend allocations also affect process RSS.
+
+### Privacy and lifetime
+
+Responses history is single-tenant. All callers of the same server instance share the response-ID namespace, including callers using the same API key. Treat response IDs as sensitive. The history store holds input items and generated output items in memory only, including text, reasoning items, tool calls and results, and inline image JSON. It does not write those items to disk or log them. Restarting clears the store.
+
+TTL starts when a response is retained. Expiring or evicting an ID removes its lookup entry. Input items can remain available through a newer stored response in the same chain or a request already in flight. The prefix cache and vision embedding cache have separate controls and lifetimes.
+
 ## Documentation & Community
 
 - **[`docs/AGENT-UPGRADE-v0.14.0.md`](docs/AGENT-UPGRADE-v0.14.0.md)** — `v0.14.0` upgrade guide, kernel-pack SHA-256, behavior changes, and verification checklist.

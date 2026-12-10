@@ -62,6 +62,7 @@ struct Backend {
     std::atomic<int> calls{0};
     std::atomic<int> tokens{2};       // tokens emitted per request
     std::atomic<bool> fail{false};    // throw std::runtime_error instead of generating
+    std::atomic<bool> blocked{false};
     std::atomic<int> token_ms{0};     // pause before each token
     GenerateRequest last;             // copy of the most recent request
     std::mutex mu;
@@ -78,6 +79,7 @@ struct Backend {
             last = req;
         }
         ++calls;
+        blocked.wait(true);
         if (fail) throw std::runtime_error("Fail-closed: stub engine failure");
         GenerateStats s;
         s.prompt_tokens = (int)req.prompt_ids.size();
@@ -284,6 +286,106 @@ std::string stream_to_end(int port, std::string_view path, std::string_view json
     return c.until_closed();
 }
 
+JsonVal completed_response(const std::string& stream) {
+    constexpr std::string_view event = "event: response.completed\ndata: ";
+    const auto start = stream.find(event);
+    if (start == std::string::npos) return {};
+    const auto payload = start + event.size();
+    return JsonParser::parse(stream.substr(payload, stream.find('\n', payload) - payload))
+        .at("response");
+}
+
+void test_responses_continuation(int port) {
+    constexpr std::string_view route = "/v1/responses";
+    const auto stream = stream_to_end(port, route, R"({"input":"a","stream":true,"store":true})");
+    const auto first = completed_response(stream);
+    check(status_of(stream) == "HTTP/1.1 200 OK" && first.has("id") &&
+              first.at("store").as_bool(false), "SSE completion confirms the response is retained", stream);
+    if (!first.has("id")) return;
+
+    const std::string id = first.at("id").str;
+    const auto delta = [&](const std::string& previous) {
+        return R"({"input":"a","stream":true,"store":false,"previous_response_id":)" +
+            json_escape(previous) + "}";
+    };
+    const auto next = completed_response(stream_to_end(port, route, delta(id)));
+    check(next.has("id") && next.at("previous_response_id").str == id &&
+              !next.at("store").as_bool(true),
+          "the stored ID is available immediately and read-only continuation is supported");
+    if (!next.has("id")) return;
+    std::vector<int32_t> continued_ids;
+    {
+        std::lock_guard lock(g_backend.mu);
+        continued_ids = g_backend.last.prompt_ids;
+    }
+    auto full = JsonParser::parse(R"({"input":[{"role":"user","content":"a"}]})");
+    for (const auto& item : first.at("output").arr) full.obj["input"].arr.push_back(item);
+    full.obj["input"].arr.push_back(JsonParser::parse(R"({"role":"user","content":"a"})"));
+    check(status_of(request(port, route, json_stringify(full))) == "HTTP/1.1 200 OK",
+          "the full conversation can be replayed as a stateless request");
+    {
+        std::lock_guard lock(g_backend.mu);
+        check(g_backend.last.prompt_ids == continued_ids, "continuation and full replay give identical backend prompt IDs");
+    }
+    const auto transient = request(port, route, delta(next.at("id").str));
+    check(status_of(transient) == "HTTP/1.1 404 Not Found" &&
+              has(body_of(transient), "previous_response_not_found"),
+          "a non-stored continuation ID is unavailable", transient);
+    check(metric(port, "xe_serve_response_history_entries") == 1.0 &&
+              metric(port, "xe_serve_response_history_hits_total") == 1.0 &&
+              metric(port, "xe_serve_response_history_misses_total") == 1.0 &&
+              metric(port, "xe_serve_response_history_in_flight_bytes") == 0.0 &&
+              metric(port, "xe_serve_vision_image_cache_entries") == 0.0,
+          "metrics count retained IDs and lookups and release working memory");
+    Client c(port);
+    c.send("GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    const auto stats = body_of(c.response());
+    check(!has(stats, id) && !has(stats, next.at("id").str), "Prometheus metrics omit response identifiers");
+}
+
+void test_responses_expiration(int port) {
+    constexpr std::string_view route = "/v1/responses";
+    const auto response = request(port, route, R"({"input":"a","store":true})");
+    const auto first = JsonParser::parse(body_of(response));
+    check(first.has("id") && first.at("store").as_bool(false), "a response with a TTL is initially retained", response);
+    if (!first.has("id")) return;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    const auto expired = request(port, route, R"({"input":"a","stream":true,"previous_response_id":)" +
+                                 json_escape(first.at("id").str) + "}");
+    check(status_of(expired) == "HTTP/1.1 404 Not Found" &&
+              header_of(expired, "Content-Type").starts_with("application/json") &&
+              has(body_of(expired), "previous_response_not_found") &&
+              metric(port, "xe_serve_response_history_expirations_total") == 1.0,
+          "expired IDs fail before SSE and increment TTL metrics", expired);
+}
+
+void test_responses_admission(int port) {
+    constexpr std::string_view route = "/v1/responses";
+    g_backend.blocked = true;
+    const std::string near_budget = R"({"store":true,"input":")" + std::string(1600, 'a') + R"("})";
+    std::string first;
+    std::jthread active([&] { first = request(port, route, near_budget); });
+    for (int attempt = 0; g_backend.calls == 0 && attempt < 400; ++attempt)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    Client competing(port);
+    competing.send(post(near_budget, route));
+    const bool refused_while_busy = competing.readable(2000);
+    g_backend.blocked = false;
+    g_backend.blocked.notify_all();
+    const auto busy = competing.response();
+    active.join();
+    check(refused_while_busy && status_of(first) == "HTTP/1.1 200 OK" &&
+              status_of(busy) == "HTTP/1.1 503 Service Unavailable" &&
+              has(body_of(busy), "response_history_busy"),
+          "temporary workspace pressure fails before generation", busy);
+    check(metric(port, "xe_serve_response_history_busy_total") == 1.0 &&
+              status_of(request(port, route, near_budget)) == "HTTP/1.1 200 OK",
+          "released workspace accepts a retry");
+    const auto oversized = request(port, route, R"({"store":true,"input":")" + std::string(4096, 'a') + R"("})");
+    check(status_of(oversized) == "HTTP/1.1 413 Payload Too Large" &&
+              has(body_of(oversized), "request_too_large"), "permanent workspace limit reports 413", oversized);
+}
+
 void test_backend_failure(int port) {
     check(metric(port, "xe_serve_requests_failed_total") == 0.0, "no failures counted at start");
     g_backend.fail = true;
@@ -418,7 +520,6 @@ void test_stream_prevalidation(int port) {
         {"Messages without max_tokens", "/v1/messages", "{\"stream\":true," + user + "}"},
         {"Responses prompt longer than the context", "/v1/responses",
          "{\"stream\":true,\"input\":\"" + std::string(64, 'a') + "\"}"},
-        {"Responses with previous_response_id", "/v1/responses", R"({"stream":true,"input":"a","previous_response_id":"resp_1"})"},
     };
     for (const auto& c : cases) {
         const auto r = request(port, c.path, c.body);
@@ -426,6 +527,12 @@ void test_stream_prevalidation(int port) {
         check(status_of(r) == "HTTP/1.1 400 Bad Request", label + " is HTTP 400, not a 200 stream", status_of(r) + " " + body_of(r));
         check(header_of(r, "Content-Type").rfind("application/json", 0) == 0, label + " answers JSON, not an event stream", r);
     }
+    const auto unknown = request(port, "/v1/responses",
+        R"({"stream":true,"input":"a","previous_response_id":"resp_1"})");
+    check(status_of(unknown) == "HTTP/1.1 404 Not Found" &&
+              header_of(unknown, "Content-Type").starts_with("application/json") &&
+              has(body_of(unknown), "previous_response_not_found"),
+          "unknown Responses ID fails with typed 404 before opening SSE", unknown);
     check(g_backend.calls == 0, "none of them reached the backend");
 
     // max_tokens above what is left of the context is a documented clamp (finish_reason "length"), not an error.
@@ -733,6 +840,18 @@ int main() {
         g_backend.reset();
         test_sampling_ranges(port);
     });
+
+    with_server(tok, HttpServerConfig{}, test_responses_continuation);
+    {
+        HttpServerConfig cfg;
+        cfg.response_history.ttl = std::chrono::seconds(1);
+        with_server(tok, cfg, test_responses_expiration);
+    }
+    {
+        HttpServerConfig cfg;
+        cfg.response_history.in_flight_bytes = 12 * 1024;
+        with_server(tok, cfg, test_responses_admission);
+    }
 
     {
         HttpServerConfig cfg;

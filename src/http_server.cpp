@@ -13,6 +13,7 @@
 #include "http_worker_pool.hpp"
 #include "sampling_filter_json.hpp"
 #include "json_mini.hpp"
+#include "response_history.hpp"
 #include "responses_api.hpp"
 
 #include <arpa/inet.h>
@@ -21,11 +22,13 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/random.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -934,7 +937,7 @@ bool extract_message_content(const JsonVal& content_val, bool vision_enabled,
                             err = "Chat content part type 'image_url' is not supported (this server is text only)";
                             return false;
                         }
-                        std::string url;
+                        std::string_view url;
                         if (part.has("image_url")) {
                             const auto& iu = part.at("image_url");
                             if (iu.type == JsonVal::String) url = iu.str;
@@ -1297,6 +1300,21 @@ void send_anthropic_error(int fd, int status, const std::string& message, const 
 void send_openai_error(int fd, int status, const std::string& message, const std::string& type,
                        const std::string& code, const std::string& cors_origin) {
     send_http_json(fd, status, http_status_text(status), xe2::responses::error_body(message, type, code), cors_origin);
+}
+
+// A response ID grants access to its continuation. Use unguessable IDs, including on loopback.
+std::string random_response_id() {
+    uint8_t bytes[24];
+    ssize_t n;
+    do { n = ::getrandom(bytes, sizeof(bytes), 0); } while (n < 0 && errno == EINTR);
+    if (n != sizeof(bytes)) throw std::runtime_error("Could not allocate a response ID");
+    const char* hex = "0123456789abcdef";
+    std::string id = "resp_";
+    for (uint8_t b : bytes) {
+        id += hex[b >> 4];
+        id += hex[b & 15];
+    }
+    return id;
 }
 
 struct PreparedChat {
@@ -1921,12 +1939,24 @@ int run_openai_http_server(
     auto metrics = std::make_shared<xe2::HttpMetricsRegistry>(cfg.prefix_cache_bytes, cfg.prefix_cache_refusals,
                                                               cfg.kv_pool_exhausted);
     xe2::GpuRequestGate gpu_gate;
+    const auto& history_limits = cfg.response_history;
+    xe2::responses::ResponseHistory response_history(history_limits);
+    xe2::responses::HistoryAdmission response_admission(history_limits.in_flight_bytes);
+    const size_t workers = (size_t)std::max(8, cfg.max_concurrent * 4);
+    std::cout << "[responses] history=" << (history_limits.enabled() ? "on" : "off")
+              << " bytes=" << history_limits.bytes << " count=" << history_limits.responses
+              << " expanded_bytes=" << history_limits.expanded_bytes
+              << " in_flight_bytes=" << history_limits.in_flight_bytes
+              << " ttl=" << (history_limits.ttl.count() ? std::to_string(history_limits.ttl.count()) + "s" : "off")
+              << " store_default=false http_workers=" << workers
+              << " vision_cache_bytes=" << (cfg.vision_image_cache_stats ? cfg.vision_image_cache_bytes : 0)
+              << '\n' << std::flush;
     std::mutex conn_mu;
     int active_conns = 0;
     // Last time a non-health request finished (guarded by conn_mu); drives --idle-exit.
     auto last_activity = std::chrono::steady_clock::now();
 
-    auto handle_request = [&](int cfd, const HttpRequest& req, bool keep_alive, bool& reused) {
+    auto handle_request = [&](int cfd, HttpRequest& req, bool keep_alive, bool& reused) {
         struct ActivityGuard {
             std::mutex& mu;
             int& count;
@@ -2027,7 +2057,11 @@ int run_openai_http_server(
             }
 
             if (req.method == "GET" && req.path == "/metrics") {
-                reused = send_http_body(cfd, 200, "OK", metrics->prometheus(), cfg.cors_origin,
+                const auto images = cfg.vision_image_cache_stats
+                    ? cfg.vision_image_cache_stats() : xe2::Qwen4ImageCache::Stats{};
+                reused = send_http_body(cfd, 200, "OK",
+                    metrics->prometheus(response_history.stats(), images,
+                                        response_admission.used_bytes(), response_admission.rejected()), cfg.cors_origin,
                                         "text/plain; version=0.0.4; charset=utf-8", keep_alive) && keep_alive;
                 return;
             }
@@ -2357,13 +2391,48 @@ int run_openai_http_server(
                     send_openai_error(cfd, 400, std::string("Invalid JSON: ") + e.what(), "invalid_request_error", "", cfg.cors_origin);
                     return;
                 }
+                std::string{}.swap(req.body);
+                // Keep the reservation until history and prepared input are destroyed.
+                std::optional<xe2::responses::HistoryAdmission::Lease> history_lease;
+                xe2::responses::ResponseHistory::Request history;
+                using HistoryError = xe2::responses::ResponseHistory::Error;
+                switch (response_history.resolve(jbody, history)) {
+                    case HistoryError::None:
+                        break;
+                    case HistoryError::UnknownResponse:
+                        send_openai_error(cfd, 404, "Previous response is no longer available.",
+                                          "invalid_request_error", "previous_response_not_found", cfg.cors_origin);
+                        return;
+                    case HistoryError::TooLarge:
+                        send_openai_error(cfd, 413, "Expanded Responses input exceeds the server's memory limit.",
+                                          "invalid_request_error", "request_too_large", cfg.cors_origin);
+                        return;
+                    case HistoryError::InvalidInput:
+                        send_openai_error(cfd, 400, "Invalid input, store, or previous_response_id.",
+                                          "invalid_request_error", "", cfg.cors_origin);
+                        return;
+                }
+                if (history.workspace_bytes) {
+                    history_lease.emplace(response_admission, history.workspace_bytes);
+                    if (!*history_lease) {
+                        send_openai_error(cfd, 503, "Responses history preparation budget is busy.",
+                                          "server_error", "response_history_busy", cfg.cors_origin);
+                        return;
+                    }
+                }
                 JsonVal chat_body;
                 std::string terr;
                 std::vector<std::string> warnings;
                 std::set<std::string> custom_tools;
-                if (!xe2::responses::translate_request(jbody, chat_body, terr, warnings, custom_tools, cfg.vision)) {
+                if (!xe2::responses::translate_request(jbody, chat_body, terr, warnings, custom_tools,
+                                                       cfg.vision, history.input_segments())) {
                     send_openai_error(cfd, 400, terr, "invalid_request_error", "", cfg.cors_origin);
                     return;
+                }
+                jbody = {};
+                if (!history.store) {
+                    history.previous.reset();
+                    std::vector<JsonVal>{}.swap(history.items);
                 }
                 log_warnings("responses", warnings);
                 PreparedChat prep;
@@ -2381,9 +2450,11 @@ int run_openai_http_server(
                     }
                     return;
                 }
+                chat_body = {};
                 const bool stream = prep.stream;
-                xe2::responses::ResponseAssembler asm_resp(xe2::proto::make_id("resp_"), cfg.model_id,
+                xe2::responses::ResponseAssembler asm_resp(random_response_id(), cfg.model_id,
                                                            (long long)std::time(nullptr), custom_tools);
+                asm_resp.history(history.previous_id, history.store);
 
                 auto metric_request = std::make_shared<xe2::HttpMetricsRegistry::Request>(metrics);
                 prep.greq.on_start = [metric_request] { metric_request->start(); };
@@ -2435,11 +2506,15 @@ int run_openai_http_server(
                         (int)tok.encode(gen.full_reasoning, /*add_bos=*/false, /*allow_special=*/false).size());
                 }
                 const bool truncated = (gen.stats.finish_reason == "length");
+                const std::string timings = build_timings_json(gen.stats);
+                const std::string final_items = asm_resp.finish_items();
+                asm_resp.stored(response_history.remember(asm_resp.id(), std::move(history), asm_resp.output_items()));
                 if (stream) {
-                    send_str(cfd, asm_resp.finish(usage, truncated));
+                    send_str(cfd, final_items + asm_resp.finish(usage, truncated, timings));
                 } else {
-                    reused = send_http_json(cfd, 200, "OK",
-                                            asm_resp.response_json(truncated ? "incomplete" : "completed", &usage, truncated),
+                    const std::string json = asm_resp.response_json(
+                        truncated ? "incomplete" : "completed", &usage, truncated, timings);
+                    reused = send_http_json(cfd, 200, "OK", json,
                                             cfg.cors_origin, keep_alive,
                                             build_generation_headers(gen.stats, prep.greq.sampling)) && keep_alive;
                 }
@@ -2475,7 +2550,6 @@ int run_openai_http_server(
         }, cfg.keep_alive_idle_seconds);
     };
 
-    const size_t workers = (size_t)std::max(8, cfg.max_concurrent * 4);
     std::unique_ptr<xe2::HttpWorkerPool> pool;
     try {
         pool = std::make_unique<xe2::HttpWorkerPool>(workers, workers, handle_client);
@@ -2485,7 +2559,15 @@ int run_openai_http_server(
         return 1;
     }
 
+    auto next_history_expiry = xe2::responses::ResponseHistory::Clock::now();
     while (!stop_requested()) {
+        if (history_limits.enabled() && history_limits.ttl.count()) {
+            const auto now = xe2::responses::ResponseHistory::Clock::now();
+            if (now >= next_history_expiry) {
+                response_history.stats(now);
+                next_history_expiry = now + std::chrono::seconds(1);
+            }
+        }
         if (cfg.idle_exit_seconds > 0) {
             std::lock_guard<std::mutex> lk(conn_mu);
             const double idle_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - last_activity).count();
