@@ -1410,7 +1410,14 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_attn_gate_mul_= l0_.get_kernel(mod_gdn_, "qwen3_attn_gate_mul_bf16");
     k_attn_dec_s1_  = l0_.get_kernel(mod_ops_, "attn_gqa_bf16_d256");
     if (attn_pf_) k_attn_dec_s1_ = l0_.get_kernel(mod_ops_, "attn_gqa_bf16_d256_pf");
-    if (attn_xmx_) k_attn_dec_s1_xmx_ = l0_.get_kernel(mod_ops_, "attn_gqa_xmx_d256");
+    if (attn_xmx_) {
+        k_attn_dec_s1_xmx_ = l0_.get_kernel(mod_ops_, "attn_gqa_xmx_d256");
+        k_ms_attn_s1_xmx_  = l0_.try_get_kernel(mod_ops_, "qwen4_ms_attn_gqa_xmx_d256_s1");
+        if (k_ms_attn_s1_xmx_ != nullptr) {
+            ze_check(zeKernelSetIndirectAccess(k_ms_attn_s1_xmx_, ZE_KERNEL_INDIRECT_ACCESS_FLAG_DEVICE),
+                     "zeKernelSetIndirectAccess(ms_attn_xmx)");
+        }
+    }
     k_attn_dec_s1_i8_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_attn_gqa_i8_d256");
     if (kv_sym(Q4KvQuant::Int8)) {
         std::vector<std::string> missing_i8;
@@ -1543,6 +1550,15 @@ void Qwen4Engine::load_multislot_kernels() {
         k_ms_idx_score_ == nullptr || k_ms_sparse_s1_ == nullptr || k_ms_sparse_s1_i8_ == nullptr) {
         std::fprintf(stderr, "[Qwen4] Notice: batched multi-slot decode off, the loaded qwen4_multislot module is missing kernels.\n");
         mod_q4_ms_ = nullptr;
+        return;
+    }
+    // Every pointer-table kernel dereferences device USM allocations loaded from d_ms_tbl_.
+    // Declare indirect device access so Level Zero keeps all slot allocations resident across graph replay.
+    for (ze_kernel_handle_t k : {k_ms_gdn_core_, k_ms_attn_s1_, k_ms_attn_s1_i8_, k_ms_qkv_rope_,
+                                 k_ms_qkv_rope_i8_, k_ms_idx_qk_prep_, k_ms_idx_pool_,
+                                 k_ms_idx_score_, k_ms_sparse_s1_, k_ms_sparse_s1_i8_}) {
+        ze_check(zeKernelSetIndirectAccess(k, ZE_KERNEL_INDIRECT_ACCESS_FLAG_DEVICE),
+                 "zeKernelSetIndirectAccess(ms)");
     }
 }
 
@@ -10692,7 +10708,7 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
             launch_lora_qkv(lw, d_mixed_, M);
             launch_bf16_linear(d_mixed_, lw.idx_qk_w, d_idx_qk_, M, cfg_.idx_qk_dim(), H, exact_m1);
 
-            // All slots dense or all sparse share one launch per kernel; mixed buckets keep the per-span loop.
+            // All slots dense or all sparse share one launch per kernel; mixed dense+sparse buckets keep the per-span loop.
             // The sparse score writes one row per slot into d_idx_scores_, which holds min(max_batch_, 128) rows.
             int ms_max_b = 0, ms_min_b = 5;
             for (int m = 0; m < M; ++m) {
@@ -10700,8 +10716,10 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
                 ms_max_b = std::max(ms_max_b, b);
                 ms_min_b = std::min(ms_min_b, b);
             }
-            const bool ms_attn = ms_rows && (ms_max_b < 2 || (ms_min_b >= 2 && M <= std::min(max_batch_, 128)));
-            if (ms_attn) {
+            const Q4MsAttnPlan ms_plan = q4_plan_ms_attn(
+                ms_rows, kv_sym(Q4KvQuant::Int8), attn_xmx_, k_ms_attn_s1_xmx_ != nullptr,
+                ms_min_b, ms_max_b, M, std::min(max_batch_, 128), gqa, D);
+            if (ms_plan.mode != Q4MsAttnMode::FallbackPerSpan) {
                 void* k_ptrs    = ms_col(0, state_l);
                 void* v_ptrs    = ms_col(1, state_l);
                 void* ks_ptrs   = ms_col(2, state_l);
@@ -10722,13 +10740,18 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
                            d_idx_qk_, ring_ptrs, d_inv_freq_, lw.idx_k_ln, pool_ptrs, d_positions_, cfg_.rms_norm_eps);
                 l0_.launch(k_ms_idx_qk_prep_, 5u, 1u, (uint32_t)M, 64, 1, 1,
                            d_idx_qk_, d_positions_, d_inv_freq_, lw.idx_q_ln, ring_ptrs, d_idx_q_, cfg_.rms_norm_eps);
-                if (ms_max_b < 2) {
-                    const int num_splits = bucket_splits(ms_max_b);
-                    if (kv_sym(Q4KvQuant::Int8)) {
+                if (ms_plan.mode != Q4MsAttnMode::Sparse) {
+                    const int num_splits = ms_plan.num_splits;
+                    if (ms_plan.mode == Q4MsAttnMode::DenseInt8) {
                         l0_.launch(k_ms_attn_s1_i8_, (uint32_t)num_splits, (uint32_t)Hkv, (uint32_t)M,
                                    (uint32_t)(gqa * 16), 1, 1,
                                    d_q_, k_ptrs, v_ptrs, ks_ptrs, vs_ptrs, d_positions_,
                                    d_mid_o_, d_mid_ml_, d_attn_out_, Hq, Hkv, D, num_splits, scale);
+                    } else if (ms_plan.mode == Q4MsAttnMode::DenseBf16Xmx) {
+                        l0_.launch(k_ms_attn_s1_xmx_, (uint32_t)num_splits, (uint32_t)Hkv, (uint32_t)M,
+                                   256, 1, 1,
+                                   d_q_, k_ptrs, v_ptrs, d_positions_, d_mid_o_, d_mid_ml_, d_attn_out_,
+                                   Hq, Hkv, D, num_splits, scale);
                     } else {
                         l0_.launch(k_ms_attn_s1_, (uint32_t)num_splits, (uint32_t)Hkv, (uint32_t)M,
                                    (uint32_t)(gqa * 16), 1, 1,
@@ -10743,7 +10766,7 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
                     int score_stride = 0;
                     for (int m = 0; m < M; ++m)
                         score_stride = std::max(score_stride, bucket_score_stride(depth_bucket(positions[m])));
-                    const int sp_splits = std::min(bucket_splits(ms_max_b), 64);
+                    const int sp_splits = ms_plan.num_splits;
                     l0_.launch(k_ms_idx_score_, (uint32_t)((score_stride + 15) / 16), 1u, (uint32_t)M, 256, 1, 1,
                                d_idx_q_, pool_ptrs, d_positions_, d_idx_scores_, score_stride);
                     launch_qsa_topk512(d_idx_scores_, d_positions_, d_idx_sel_, M, score_stride);

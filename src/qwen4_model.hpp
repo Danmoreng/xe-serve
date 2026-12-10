@@ -18,6 +18,7 @@
 #include "qwen4_moe_route_order.hpp"
 #include "qwen4_moe_route_dump.hpp"
 #include "qwen4_moe_tiers.hpp"
+#include "qwen4_multislot_dispatch.hpp"
 #include "qwen4_ngram.hpp"
 #include "qwen4_lora.hpp"
 #include "qwen4_pp_split.hpp"
@@ -860,6 +861,7 @@ public:
     ze_kernel_handle_t k_ms_build_        = nullptr;   // qwen4_ms_build_tables
     ze_kernel_handle_t k_ms_gdn_core_     = nullptr;   // qwen4_ms_gdn_decode_core_m1
     ze_kernel_handle_t k_ms_attn_s1_      = nullptr;   // qwen4_ms_attn_gqa_bf16_d256_s1
+    ze_kernel_handle_t k_ms_attn_s1_xmx_  = nullptr;   // qwen4_ms_attn_gqa_xmx_d256_s1 (256-GRF, xe2_ops)
     ze_kernel_handle_t k_ms_attn_s1_i8_   = nullptr;   // qwen4_ms_attn_gqa_i8_d256_s1
     ze_kernel_handle_t k_ms_attn_s2_      = nullptr;   // qwen4_ms_attn_stage2
     ze_kernel_handle_t k_ms_qkv_rope_     = nullptr;   // qwen4_ms_qkv_gate_rope_store_bf16
@@ -1516,15 +1518,8 @@ private:
         if (m1_router_fuses_x_rot(lw, M)) return nullptr;
         return eg.signs ? eg.signs : signs_by_k_.at(eg.K);
     }
-    int depth_bucket(int pos_max) const {
-        if (pos_max < 128)   return 0;
-        if (pos_max < 2051)  return 1;
-        if (pos_max < 8192)  return 2;
-        if (pos_max < 32768) return 3;
-        if (pos_max < 65536) return 4;
-        return 5;
-    }
-    int bucket_splits(int b) const { return (b == 0) ? 4 : ((b == 1) ? 16 : 32); }
+    int depth_bucket(int pos_max) const { return q4_depth_bucket(pos_max); }
+    int bucket_splits(int b) const { return q4_bucket_splits(b); }
     int bucket_score_stride(int b) const {
         return qwen4_qsa_score_stride(b, max_seq_, cfg_.indexer_compress_ratio);
     }

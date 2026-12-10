@@ -1328,16 +1328,24 @@ kernel void qwen4_ms_qsa_sparse_s1(
             #pragma unroll
             for (int d = 0; d < 8; ++d) dp = fma(qv[8 + d], ms_bf16_to_f32(k_hi[d]), dp);
             const float sc = sub_group_reduce_add(dp);
-            const float new_m = fmax(m_max, sc);
-            const float alpha = native_exp(m_max - new_m);
-            const float p_val = native_exp(sc - new_m);
-            #pragma unroll
-            for (int d = 0; d < 8; ++d) {
-                ov[d]     = fma(p_val, ms_bf16_to_f32(v_lo[d]), ov[d] * alpha);
-                ov[8 + d] = fma(p_val, ms_bf16_to_f32(v_hi[d]), ov[8 + d] * alpha);
+            if (sc > m_max) {
+                const float alpha = native_exp(m_max - sc);
+                #pragma unroll
+                for (int d = 0; d < 8; ++d) {
+                    ov[d]     = ov[d] * alpha + ms_bf16_to_f32(v_lo[d]);
+                    ov[8 + d] = ov[8 + d] * alpha + ms_bf16_to_f32(v_hi[d]);
+                }
+                l_sum = fma(l_sum, alpha, 1.0f);
+                m_max = sc;
+            } else {
+                const float p_val = native_exp(sc - m_max);
+                #pragma unroll
+                for (int d = 0; d < 8; ++d) {
+                    ov[d]     = fma(p_val, ms_bf16_to_f32(v_lo[d]), ov[d]);
+                    ov[8 + d] = fma(p_val, ms_bf16_to_f32(v_hi[d]), ov[8 + d]);
+                }
+                l_sum += p_val;
             }
-            l_sum = fma(l_sum, alpha, p_val);
-            m_max = new_m;
         }
         if (nxt_ntok > 0) MS_QSA_STAGE(nxt_buf)
         cur_buf = nxt_buf;
@@ -1511,15 +1519,21 @@ kernel void qwen4_ms_qsa_sparse_s1_i8(
             dp = fma(qv[1].s2, k1.s2, dp); dp = fma(qv[1].s3, k1.s3, dp);
             dp = fma(qv[1].s4, k1.s4, dp); dp = fma(qv[1].s5, k1.s5, dp);
             dp = fma(qv[1].s6, k1.s6, dp); dp = fma(qv[1].s7, k1.s7, dp);
-            const float sc    = sub_group_reduce_add(dp) * ks_slm[cur_buf][t];
-            const float new_m = fmax(m_max, sc);
-            const float alpha = native_exp2((m_max - new_m) * LOG2E);
-            const float p_val = native_exp2((sc - new_m) * LOG2E);
-            const float pv_s  = p_val * vs_slm[cur_buf][t];
-            ov[0] = fma(convert_float8(vt8[lane]),      (float8)(pv_s), ov[0] * alpha);
-            ov[1] = fma(convert_float8(vt8[16 + lane]), (float8)(pv_s), ov[1] * alpha);
-            l_sum = fma(l_sum, alpha, p_val);
-            m_max = new_m;
+            const float sc = sub_group_reduce_add(dp) * ks_slm[cur_buf][t];
+            if (sc > m_max) {
+                const float alpha = native_exp2((m_max - sc) * LOG2E);
+                const float pv_s  = vs_slm[cur_buf][t];
+                ov[0] = fma(convert_float8(vt8[lane]),      (float8)(pv_s), ov[0] * alpha);
+                ov[1] = fma(convert_float8(vt8[16 + lane]), (float8)(pv_s), ov[1] * alpha);
+                l_sum = fma(l_sum, alpha, 1.0f);
+                m_max = sc;
+            } else {
+                const float p_val = native_exp2((sc - m_max) * LOG2E);
+                const float pv_s  = p_val * vs_slm[cur_buf][t];
+                ov[0] = fma(convert_float8(vt8[lane]),      (float8)(pv_s), ov[0]);
+                ov[1] = fma(convert_float8(vt8[16 + lane]), (float8)(pv_s), ov[1]);
+                l_sum += p_val;
+            }
         }
         MS_SP_STAGE(nxt_buf, nxt_tp)
         cur_buf = nxt_buf;
