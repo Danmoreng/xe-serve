@@ -380,7 +380,7 @@ int main(int argc, char** argv) {
             std::normal_distribution<float> nd(0.0f, 0.5f);
             for (auto& v : ssm0) v = nd(rng);
         }
-        const int Mmax = 40;
+        const int Mmax = 97;  // the 97-row plans run the SSM double buffer past t0 = 64 and the conv window past 3 blocks
         const auto xall = rand_bf16(rng, (size_t)Mmax * XS, 1.0f), dtall = rand_bf16(rng, (size_t)Mmax * DS, 1.5f);
         void* dxall = d.up(xall); void* ddtall = d.up(dtall);
         void* dx1 = d.alloc((size_t)CD * 2); void* ddt1 = d.alloc((size_t)H * 2);
@@ -432,7 +432,7 @@ int main(int argc, char** argv) {
             st = d.down<uint16_t>(dst, (size_t)(K - 1) * CD);
             ss = d.down<float>(dssm, (size_t)H * P * N);
         };
-        const std::vector<std::vector<int>> plans = {{1}, {2}, {3}, {5}, {16}, {17}, {37}, {2, 3}, {1, 39}, {17, 23}, {16, 16, 8}};
+        const std::vector<std::vector<int>> plans = {{1}, {2}, {3}, {5}, {16}, {17}, {37}, {2, 3}, {1, 39}, {17, 23}, {16, 16, 8}, {97}, {30, 67}};
         for (const auto& plan : plans) {
             int M = 0;
             for (int n : plan) M += n;
