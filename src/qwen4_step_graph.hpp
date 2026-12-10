@@ -8,23 +8,34 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
+#include <string>
+
+#include "qwen4_qsa_score_stride.hpp"
 
 namespace xe2 {
 
-// The two values the QSA prefill dispatch derives from the chunk's position (first sparse position: 2051).
+// The two values the QSA prefill dispatch derives from the chunk's position.
 struct Q4QsaChunkShape {
-    int m_dense = 0;      // leading rows of a chunk straddling position 2051 that run dense attention
+    int m_dense = 0;      // leading rows of a chunk straddling the first sparse position that run dense attention
     int score_stride = 0; // indexer score row stride in groups; 0 = the depth bucket's default
     bool operator==(const Q4QsaChunkShape&) const = default;
 };
 
 // Exact shape of one chunk of M rows ending at pos_max. A decode step (M <= max_decode_batch) has the default shape.
-inline Q4QsaChunkShape q4_qsa_chunk_shape(int M, int max_decode_batch, int pos_max, int max_groups) {
+// `idx` is the checkpoint's indexer geometry (Q4Config::qsa_index()): the dense/sparse boundary and the group count
+// of a position both follow its compress ratio. A geometry outside its domain fails closed.
+inline Q4QsaChunkShape q4_qsa_chunk_shape(int M, int max_decode_batch, int pos_max, int max_groups, Q4QsaIndexGeometry idx) {
+    if (!idx.valid()) {
+        throw std::invalid_argument("Fail-closed: q4_qsa_chunk_shape needs indexer compress ratio >= 1 and budget >= ratio (got ratio " +
+                                    std::to_string(idx.compress_ratio) + ", budget " + std::to_string(idx.budget) + ")");
+    }
     Q4QsaChunkShape s;
     if (M <= max_decode_batch || pos_max < 0) return s;
     const int pos0 = pos_max - M + 1;
-    if (pos0 >= 0 && pos0 < 2051 && pos_max >= 2051) s.m_dense = std::min(M, (2051 - pos0) & ~7);
-    s.score_stride = std::min(max_groups, std::max(64, (((pos_max + 1) >> 2) + 63) & ~63));
+    const int sparse0 = idx.first_sparse_pos();
+    if (pos0 >= 0 && pos0 < sparse0 && pos_max >= sparse0) s.m_dense = std::min(M, (sparse0 - pos0) & ~7);
+    s.score_stride = std::min(max_groups, std::max(64, (idx.groups_at(pos_max) + 63) & ~63));
     return s;
 }
 

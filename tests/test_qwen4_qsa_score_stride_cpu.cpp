@@ -23,4 +23,27 @@ static_assert(qwen4_qsa_score_stride(5, 2097152, ratio) == 2097152 / ratio);
 static_assert(qwen4_qsa_score_stride(5, 1500000, ratio) == 375000);
 static_assert(qwen4_qsa_score_stride(5, max_seq, 8) == max_seq / 8);
 
+// The sparse buckets follow the compress ratio: a bucket's stride covers the groups of its last position. A fixed
+// 2048 / 8192 / 16384 was only right at ratio 4 and left half of the groups unscored at ratio 2.
+static_assert(qwen4_qsa_score_stride(2, max_seq, 2) == 8192 / 2);
+static_assert(qwen4_qsa_score_stride(3, max_seq, 2) == 32768 / 2);
+static_assert(qwen4_qsa_score_stride(4, max_seq, 2) == 65536 / 2);
+static_assert(qwen4_qsa_score_stride(2, max_seq, 8) == 8192 / 8);
+static_assert(qwen4_qsa_score_stride(3, max_seq, 8) == 32768 / 8);
+static_assert(qwen4_qsa_score_stride(4, max_seq, 8) == 65536 / 8);
+// A ratio that does not divide the bucket end rounds up to the next 64 groups.
+static_assert(qwen4_qsa_score_stride(2, max_seq, 3) == 2752 && 2752 >= 8192 / 3 && 2752 % 64 == 0);
+// --max-seq still clamps every bucket.
+static_assert(qwen4_qsa_score_stride(4, 16384, 2) == 8192);
+
+// Dense/sparse boundary: the first position with more complete groups than the selection holds.
+using xe2::Q4QsaIndexGeometry;
+static_assert(Q4QsaIndexGeometry{4, 2048}.first_sparse_pos() == 2051);
+static_assert(Q4QsaIndexGeometry{2, 2048}.first_sparse_pos() == 2049);
+static_assert(Q4QsaIndexGeometry{8, 2048}.first_sparse_pos() == 2055);
+static_assert(Q4QsaIndexGeometry{4, 2048}.groups_at(2050) == 512 && Q4QsaIndexGeometry{4, 2048}.groups_at(2051) == 513);
+static_assert(Q4QsaIndexGeometry{4, 2048}.kernels_support());
+static_assert(!Q4QsaIndexGeometry{2, 2048}.kernels_support() && !Q4QsaIndexGeometry{8, 2048}.kernels_support());
+static_assert(!Q4QsaIndexGeometry{4, 1024}.kernels_support());
+
 int main() {}

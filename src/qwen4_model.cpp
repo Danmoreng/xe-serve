@@ -1730,7 +1730,7 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
         if (cfg_.hc_lowrank != 256 && cfg_.hc_lowrank != 320) bad.push_back("hc_lowrank not in {256, 320}: the HC up-projection kernels are qualified for K_lr = 256 and 320 only");
         if (cfg_.gdn_conv_kernel != 4) bad.push_back("linear_conv_kernel_dim != 4: GDN convolution kernels assume kernel width 4");
         if (cfg_.ple_conv_kernel != 4) bad.push_back("ple_conv_kernel_size != 4: PLE convolution kernels assume kernel width 4");
-        if (cfg_.indexer_compress_ratio != 4 || cfg_.indexer_budget != 2048) bad.push_back("QSA indexer compression/budget != 4x/2048: pooling and topk512 kernels assume those constants");
+        if (!cfg_.qsa_index().kernels_support()) bad.push_back("QSA indexer compression/budget != 4x/2048: pooling and topk512 kernels assume those constants");
         // PLE: key/value projections are BF16 GEMVs with K = ple_embed_dim (gemv_s8: K % 128 == 0, any N) and an M > 8 GEMM
         // (K % 32 == 0); the gate/norm/conv kernels run on H and 4H only. ple_embed_dim 2048 and 2560 run on silicon in
         // tests/test_qwen38_kernels_gpu.cpp.
@@ -6994,7 +6994,8 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                 } else {
                     launch_qsa(lw, d_mixed_, blk_out, Mc, bucket, attn_xr,
                                q4_qsa_chunk_shape(Mc, step_decode_rows_, pos0 + sc_tok0 + c_off[(size_t)c] + Mc - 1,
-                                                  (max_seq_ + cfg_.indexer_compress_ratio - 1) / cfg_.indexer_compress_ratio));
+                                                  (max_seq_ + cfg_.indexer_compress_ratio - 1) / cfg_.indexer_compress_ratio,
+                                                  cfg_.qsa_index()));
                 }
 
                 void* mrs = mlp_hc_rot_signs(lw, Mc);
@@ -8344,7 +8345,7 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
             const int bkt = depth_mode ? depth_bucket(end) : bucket;
             const int max_g = (max_seq_ + cfg_.indexer_compress_ratio - 1) / cfg_.indexer_compress_ratio;
             const Q4QsaChunkShape chunk = depth_mode
-                ? q4_qsa_chunk_shape(M, step_decode_rows_, end, max_g)
+                ? q4_qsa_chunk_shape(M, step_decode_rows_, end, max_g, cfg_.qsa_index())
                 : step_qsa_shape(M, bucket, replayable, is_verify);
             launch_qsa(lw, mixed, out, M, bkt, attn_xr, chunk, exact_m1, row0);
         }
@@ -8635,7 +8636,7 @@ void Qwen4Engine::warmup_graphs(int max_verify_m, bool include_topk) {
     auto t0 = std::chrono::steady_clock::now();
     const bool topk_greedy = (tp_size_ > 1);
     const int max_m = std::clamp(max_verify_m, 1, std::min(max_decode_batch_, kMaxSingleVerifyM));
-    const int max_b = (max_seq_ > 2051) ? 2 : ((max_seq_ > 512) ? 1 : 0);
+    const int max_b = (max_seq_ > cfg_.qsa_index().first_sparse_pos()) ? 2 : ((max_seq_ > 512) ? 1 : 0);
     int n_rec = 0;
     for (int b = 0; b <= max_b; ++b) {
         get_or_record_m1_graph(b, topk_greedy);
