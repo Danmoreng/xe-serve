@@ -20,9 +20,11 @@ outdir = root / "build"
 
 # (stem, cl_file, options, expected_kernel_count, check_all_zero_spill, dispatched_prefixes)
 TARGETS = [
+    # 53 = 48 + the NemotronH decode kernels nh_mamba_conv_silu_step_bf16, nh_mamba_ssm_step_bf16,
+    # nh_gated_rmsnorm_bf16, nh_relu2_bf16 and nh_router_sigmoid_topk.
     ("xe2_ops", "xe2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     48, True, None),
+     53, True, None),
     ("inkling2_ops", "inkling2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      41, True, None),
@@ -121,18 +123,19 @@ TARGETS = [
          "qwen4_qkv_gate_norm_rope_store_m", "qwen4_qkv_gate_norm_mrope_store_m",
          "qwen4_attn_gqa_m", "qwen4_qsa_sparse_attn_stage1_m", "qwen4_fwht256_bf16_inplace",
      )),
-    # 78 = 64 + M=9..16 single-pass + Track 2 fused gate_up stamps for I = 128/256/384 (the I = 512 one keeps the original name),
-    # the token-major qwen4_moe_gather_i8_tok and the 256-GRF qwen4_moe_reduce_add_shared_inv_w_bf16.
+    # 79 = 64 + M=9..16 single-pass + Track 2 fused gate_up stamps for I = 128/256/384 (the I = 512 one keeps the original name),
+    # the token-major qwen4_moe_gather_i8_tok, the 256-GRF qwen4_moe_reduce_add_shared_inv_w_bf16 and the NemotronH
+    # relu^2 up projection nh_moe_x4_up_relu2_prerot.
     ("qwen4_moe_kernels", "qwen4_moe_kernels.cl",
      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
-     78, True, None),
+     79, True, None),
     ("qwen4_moe_kernels_decode128", "qwen4_moe_kernels.cl",
      "-cl-std=CL3.0 -cl-mad-enable",
-     78, False, (
+     79, False, (
          "qwen4_moe_x4_", "qwen4_moe_x3_", "qwen4_moe_xebit3_", "qwen4_fwht128_", "qwen4_x4_dec_prerot_",
          "qwen4_moe_group_", "qwen4_moe_bucket_slm", "qwen4_moe_gather_bf16", "qwen4_silu_mul_vec_bf16",
          "qwen4_moe_gather_i8", "qwen4_moe_silu_actq8_had128", "qwen4_moe_bucket_scan_par",
-         "qwen4_moe_actq8_scatter_had128",
+         "qwen4_moe_actq8_scatter_had128", "nh_moe_",
      )),
     # W8A16 INT8 tiers (XeBit4.9 / 5.5 / 6.2 / 8.3): one source, two GRF budgets. The prefill GEMMs are
     # dispatched from the 256-GRF build, the M-invariant decode kernels from the 128-GRF build.

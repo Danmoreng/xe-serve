@@ -207,6 +207,29 @@ private:
 };
 
 // ---------------------------------------------------------------------------
+// VNNI tile order of the W8A16 decode/prefill kernels: [N, K] row-major INT8 -> [N/16, K/32, 8, 16] uint32, so one
+// intel_sub_group_block_read8 gives lane c the eight 4-byte K groups of column nb * 16 + c (DPAS B operand).
+// ---------------------------------------------------------------------------
+inline std::vector<uint32_t> i8_pack_vnni(const int8_t* src, int N, int K) {
+    if ((N & 15) != 0 || (K & 31) != 0) {
+        throw std::runtime_error("i8_pack_vnni requires N % 16 == 0 and K % 32 == 0");
+    }
+    const int nb_tot = N >> 4, kb_tot = K >> 5;
+    std::vector<uint32_t> dst((size_t)nb_tot * kb_tot * 128);
+    for (int nb = 0; nb < nb_tot; ++nb) {
+        for (int kb = 0; kb < kb_tot; ++kb) {
+            uint32_t* out = dst.data() + ((size_t)nb * kb_tot + kb) * 128;
+            for (int c = 0; c < 16; ++c) {
+                for (int r = 0; r < 8; ++r) {
+                    std::memcpy(&out[r * 16 + c], src + (size_t)(nb * 16 + c) * K + kb * 32 + 4 * r, 4);
+                }
+            }
+        }
+    }
+    return dst;
+}
+
+// ---------------------------------------------------------------------------
 // K-split count of the W8A16 decode GEMV qwen4_i8_row_decode_pf. It is a function of (N, K) only, never
 // of M, so serial decode (M = 1) and speculative verify (M = 2..8) run the same DPAS chains and the same
 // SLM reduction tree (greedy ndiff = 0).

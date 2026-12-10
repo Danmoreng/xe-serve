@@ -19,6 +19,7 @@
 #include "inkling2_model.hpp"
 #include "json_mini.hpp"
 #include "llama_model.hpp"
+#include "nemotron_h_model.hpp"
 #include "qwen3_hybrid_model.hpp"
 #include "qwen3_dflash2.hpp"
 #include "qwen4_model.hpp"
@@ -861,7 +862,9 @@ static int run_gemma4_spec_session(xe2::Gemma4Engine& engine,
     return 0;
 }
 
-static int run_llama_session(xe2::LlamaDenseEngine& engine,
+// Serial greedy/sampled session for the dense Llama engine and the NemotronH engine (same forward_batch contract).
+template <class SerialEngine>
+static int run_llama_session(SerialEngine& engine,
                              const std::vector<int>& prompt,
                              int prefill_chunk,
                              int max_tokens,
@@ -5801,6 +5804,30 @@ static int run_main(int argc, char** original_argv) {
     }
     const bool qwen3_hybrid_type = (model_type == "qwen3_5" || model_type == "qwen3_5_text");
     const bool gemma4_chunk_type = (model_type == "gemma4" || model_type == "gemma4_text");
+    // NemotronH runs on the serial single-GPU engine (src/nemotron_h_model.hpp); refuse what it does not implement.
+    if (model_type == "nemotron_h") {
+        if (serve_mode || !chat_text.empty()) {
+            throw std::runtime_error("nemotron_h: the chat template is not implemented yet; use --prompt or --prompt-file "
+                                     "(--serve and --chat are refused, fail-closed)");
+        }
+        if (suffix_k > 0) {
+            throw std::runtime_error("nemotron_h: --suffix-draft is not supported (the Mamba state cannot rewind a rejected draft)");
+        }
+        if (moe_cache.enabled) {
+            throw std::runtime_error("nemotron_h: --moe-cache-slots is not supported yet (every expert is resident)");
+        }
+        if (kv_dtype_str != "bf16" || kv_quant_str != "bf16") {
+            throw std::runtime_error("nemotron_h: only BF16 KV is supported (--kv-dtype bf16, no --kv-quant)");
+        }
+        if (tp_size != 1 || pp_size != 1 || max_concurrent != 1) {
+            throw std::runtime_error("nemotron_h: one GPU, one sequence only (--tp, --pp and --max-concurrent are refused)");
+        }
+        if (want_dflash || mtp_k > 0 || want_loop || !ngram_table_path.empty()) {
+            throw std::runtime_error("nemotron_h: speculative decoding (--dflash, --mtp-k, --loop, --ngram-table) is not supported");
+        }
+        const char* lora = std::getenv("XE_LORA");
+        if (lora && *lora) throw std::runtime_error("nemotron_h: --lora / XE_LORA is not supported");
+    }
     if (!qwen4_moe_type && !qwen3_hybrid_type && !gemma4_chunk_type && prefill_chunk > 128) {
         // Gemma-4 validates the chunk in the engine (E4B up to 4096, the other Gemma-4 models 128).
         throw std::runtime_error("--prefill-chunk > 128 is only supported on qwen4_moe, qwen3_5 and Gemma-4 E4B");
@@ -6822,6 +6849,17 @@ static int run_main(int argc, char** original_argv) {
         xe2::Qwen3HybridEngine engine(l0, kernel_dir, model_dir, max_seq, prefill_chunk, q3_kv_quant, {}, 0, q3_mtp_path);
         if (!eval_seq_in.empty()) return run_qwen3_eval_seq_logits(engine, eval_seq_in, eval_seq_out);
         return run_qwen3(engine, make_http_cfg);
+    }
+
+    if (model_type == "nemotron_h") {
+        xe2::NemotronHEngine engine(l0, kernel_dir, model_dir, max_seq);
+        if (no_graph) engine.use_graph_replay_ = false;
+        Tokenizer::StreamDecoder* dec = nullptr;
+        SessionIO io = make_cli_io(dec);
+        int rc = run_llama_session(engine, prompt, (prefill_chunk > 0) ? prefill_chunk : 128, max_tokens, 0, stop_on_eos,
+                                   eos_ids, sp, dump_logits_path, io);
+        finish_cli_io(dec);
+        return rc;
     }
 
     if (model_type == "llama" || model_type == "qwen3") {

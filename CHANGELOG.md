@@ -6,6 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [Unreleased]
+
+### Added
+- **NemotronH engine (`xebit4_mixed`, single GPU, greedy, `--prompt-file` only):** `src/nemotron_h_model.*` runs Mamba-2, attention and MoE layers on one Arc GPU. A checkpoint whose `config.json` declares `nemotron_h` loads this engine. `--chat`/`serve`, suffix drafting, the MoE cache and non-BF16 KV fail closed. New kernels: `nh_moe_x4_up_relu2_prerot` (routed relu² XeBit4 up projection, `qwen4_moe_kernels`), plus `nh_mamba_conv_silu_step_bf16`, `nh_mamba_ssm_step_bf16`, `nh_gated_rmsnorm_bf16`, `nh_relu2_bf16` and `nh_router_sigmoid_topk` (`xe2_ops`). All compile with 0 spills on `bmg_g21` and `bmg_g31`. Tests: `test_nemotron_h_moe_gpu` and `test_nemotron_h_ops_gpu` (GPU, synthetic weights) and `nemotron_h_ref_generate` (CPU greedy reference on a real checkpoint, the oracle for engine token ids).
+
 ## [0.13.0] - 2026-12-10
 
 > **Upgrading from `v0.12.x`?** Start with [`docs/AGENT-UPGRADE-v0.13.0.md`](docs/AGENT-UPGRADE-v0.13.0.md). Two changes can stop an existing setup:

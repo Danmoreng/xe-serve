@@ -16,6 +16,7 @@ add_executable(xe-serve
     src/gemma4_dflash.cpp
     src/gemma4_mtp.cpp
     src/llama_model.cpp
+    src/nemotron_h_model.cpp
     src/qwen3_hybrid_model.cpp
     src/qwen3_dflash2.cpp
     src/qwen4_model.cpp
@@ -87,3 +88,22 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_nemotron_h_layout_cpu.cpp")
     target_compile_options(test_nemotron_h_layout_cpu PRIVATE -O2 -Wall -Wextra)
     target_compile_definitions(test_nemotron_h_layout_cpu PRIVATE XE_SAFETENSORS_CPU_ONLY)
 endif()
+# CPU reference greedy generation on a real xebit4_mixed checkpoint (the oracle for the GPU engine's token ids).
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/nemotron_h_ref_generate.cpp")
+    add_executable(nemotron_h_ref_generate EXCLUDE_FROM_ALL tests/nemotron_h_ref_generate.cpp src/safetensors.cpp)
+    target_include_directories(nemotron_h_ref_generate PRIVATE src)
+    target_compile_options(nemotron_h_ref_generate PRIVATE -O2 -Wall -Wextra)
+    target_compile_definitions(nemotron_h_ref_generate PRIVATE XE_SAFETENSORS_CPU_ONLY)
+    target_link_libraries(nemotron_h_ref_generate PRIVATE Threads::Threads)
+endif()
+
+# NemotronH kernels on one GPU (synthetic weights; need Level Zero and a kernel dir): routed relu^2 expert chain
+# (qwen4_moe_kernels) and the Mamba-2 / gated-norm / relu^2 / router decode kernels (xe2_ops).
+foreach(nh_gpu test_nemotron_h_moe_gpu test_nemotron_h_ops_gpu)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/${nh_gpu}.cpp")
+        add_executable(${nh_gpu} EXCLUDE_FROM_ALL tests/${nh_gpu}.cpp src/l0_runtime.cpp)
+        target_include_directories(${nh_gpu} PRIVATE src)
+        target_compile_options(${nh_gpu} PRIVATE -O2 -Wall -Wextra)
+        target_link_libraries(${nh_gpu} PRIVATE ze_loader Threads::Threads)
+    endif()
+endforeach()

@@ -6010,3 +6010,62 @@ kernel void qwen4_moe_x4_gu_silu_had128_bf16_xmx_grp(
         q4m_fwht128_block_sg16(OutAct, rot_signs, OutRot, rrow, I, ((int)get_group_id(0) >> 3) << 7, lane);
     }
 }
+
+// =========================================================================
+// NemotronH routed experts (xebit4_mixed, docs/QUANTIZING-MODELS.md 1.7): non-gated relu^2 up projection.
+//   OutAct[p, c] = bf16(max(D[e, c] * sum_k X_rot[p / in_div, k] * u * q, 0)^2)   for c < I
+//   OutAct[p, c] = 0                                                              for I <= c < Ip (down_proj K pad)
+// One weight stream (no gate half), otherwise the reduction order of qwen4_moe_x4_gu_silu_prerot: 4 SGs stride the
+// 128-blocks of K, fixed-order SLM sum 0..3, so a row's bytes do not depend on M. An invalid expert id writes zeros.
+// The padded activation then goes through qwen4_fwht128_bf16 (K = Ip) and qwen4_moe_x4_down_red_prerot (K = Ip).
+//     Grid: (Ip / 16, P, 1), Local: (64, 1, 1)
+// =========================================================================
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void nh_moe_x4_up_relu2_prerot(
+    global const ushort* X_rot,  // [M, K] BF16 (FWHT128-rotated)
+    global const uint*   W,      // [E, K/8, I] uint32
+    global const ushort* U,      // [E, K/64, I] uint16
+    global const float*  D,      // [E, I] fp32
+    global const int*    Ids,    // [P] expert id per pair
+    global ushort*       OutAct, // [P, Ip] BF16
+    const int I, const int Ip, const int K, const int E, const int in_div
+) {
+    local float slm_part[4][16];
+    const int n0 = (int)get_group_id(0) * 16;
+    const int p  = (int)get_group_id(1);
+    const int sg = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    const int col = n0 + lane;
+    const int e = Ids[p];
+    if (n0 >= I || e < 0 || e >= E) {
+        if (sg == 0 && col < Ip) OutAct[(long)p * Ip + col] = (ushort)0;
+        return;
+    }
+    global const ushort* xr = X_rot + (long)(p / in_div) * K;
+    const int k8 = K >> 3, k64 = K >> 6;
+    global const uint*   We = W + (long)e * k8 * I;
+    global const ushort* Ue = U + (long)e * k64 * I;
+    float acc = 0.0f;
+    for (int blk = sg; blk < (K >> 7); blk += 4) {
+        ushort8 xraw = intel_sub_group_block_read_us8(xr + (blk << 7));
+        #pragma unroll
+        for (int half_i = 0; half_i < 2; ++half_i) {
+            const int kb = blk * 2 + half_i;
+            uint w[8];
+            intel_sub_group_2d_block_read_32b_8r16x1c((global void*)We, I * 4, k8, I * 4, (int2)(n0, kb * 8), w);
+            const uint u4 = q4_load_u4_safe(Ue, kb, I, n0, lane);
+            #pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                const float xl = intel_convert_as_bfloat16_float(xraw[half_i * 4 + g]);
+                acc = fma((float)(((u4 >> (4 * g)) & 0xFu) + 1u), q4_dot16_u4_single_lane(xl, w[2 * g], w[2 * g + 1]), acc);
+            }
+        }
+    }
+    slm_part[sg][lane] = acc;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg == 0 && col < I) {
+        const float t = slm_part[0][lane] + slm_part[1][lane] + slm_part[2][lane] + slm_part[3][lane];
+        const float u = fmax(t * D[(long)e * I + col], 0.0f);
+        OutAct[(long)p * Ip + col] = intel_convert_bfloat16_as_ushort(u * u);
+    }
+}

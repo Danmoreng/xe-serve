@@ -3700,3 +3700,181 @@ kernel void gemma4_attn_stage2(
     dst[lid] = f32_to_bf16(acc0 * inv_l);
     if (d_iters > 1) dst[lid + 256] = f32_to_bf16(acc1 * inv_l);
 }
+
+// ============================================================================
+// NemotronH (nemotron_h) decode kernels: Mamba-2 mixer step, gated group RMSNorm, relu^2, sigmoid top-k router.
+// Math: src/nemotron_h_ref.hpp. One token per launch for the recurrent kernels (state advances once per call).
+// ============================================================================
+
+// Causal depthwise conv (kernel K, left history K-1 rows in `state`, oldest first) + bias + SiLU, one token:
+//   out[c] = bf16(silu(b[c] + sum_{j<K-1} w[c][j] * state[j][c] + w[c][K-1] * x[c])); then state shifts by one row.
+// Grid: (ceil(C / 256), 1, 1), Local: (256, 1, 1)
+kernel void nh_mamba_conv_silu_step_bf16(
+    global const ushort* restrict x,      // [C] BF16 (the xBC slice of in_proj's output)
+    global ushort*       restrict state,  // [K-1, C] BF16
+    global const ushort* restrict w,      // [C, K] BF16
+    global const ushort* restrict bias,   // [C] BF16
+    global ushort*       restrict out,    // [C] BF16
+    const int C,
+    const int K
+) {
+    const int c = (int)get_global_id(0);
+    if (c >= C) return;
+    const float xv = bf16_to_f32(x[c]);
+    float acc = bf16_to_f32(bias[c]);
+    for (int j = 0; j < K - 1; ++j) acc = fma(bf16_to_f32(w[(long)c * K + j]), bf16_to_f32(state[(long)j * C + c]), acc);
+    acc = fma(bf16_to_f32(w[(long)c * K + K - 1]), xv, acc);
+    out[c] = f32_to_bf16(acc / (1.0f + exp(-acc)));
+    for (int j = 0; j < K - 2; ++j) state[(long)j * C + c] = state[(long)(j + 1) * C + c];
+    state[(long)(K - 2) * C + c] = x[c];
+}
+
+// Mamba-2 selective-state step, one token. Head h, channel p, state n (G groups, head h reads group h / (H / G)):
+//   dt = clamp(softplus(dt_raw[h] + dt_bias[h]), dt_min, dt_max),  dA = exp(dt * -exp(A_log[h]))
+//   s[h][p][n] = s * dA + (dt * B[g][n]) * x[h][p],   y[h][p] = bf16(sum_n s * C[g][n] + D[h] * x[h][p])
+// xbc = [x (H*P) | B (G*N) | C (G*N)] after the conv. State is FP32 [H, P, N].
+// Grid: (H, P / 8, 1), Local: (128, 1, 1) (subgroup s owns channel p = 8 * group_id(1) + s; lane owns n = lane + 16 j)
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void nh_mamba_ssm_step_bf16(
+    global const ushort* restrict xbc,     // [H*P + 2*G*N] BF16
+    global const ushort* restrict dt_raw,  // [H] BF16 (dt slice of in_proj's output)
+    global const ushort* restrict dt_bias, // [H] BF16
+    global const ushort* restrict A_log,   // [H] BF16
+    global const ushort* restrict Dskip,   // [H] BF16
+    global float*        restrict ssm,     // [H, P, N] FP32
+    global ushort*       restrict y,       // [H*P] BF16
+    const int H, const int P, const int G, const int N,
+    const float dt_min, const float dt_max
+) {
+    const int h = (int)get_group_id(0);
+    const int p = (int)get_group_id(1) * 8 + (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    if (p >= P) return;
+    const float v = bf16_to_f32(dt_raw[h]) + bf16_to_f32(dt_bias[h]);
+    float dt = (v > 20.0f) ? v : log1p(exp(v));
+    dt = fmin(fmax(dt, dt_min), dt_max);
+    const float dA = exp(dt * -exp(bf16_to_f32(A_log[h])));
+    const int g = h / (H / G);
+    const float xv = bf16_to_f32(xbc[(long)h * P + p]);
+    global const ushort* Bg = xbc + (long)H * P + (long)g * N;
+    global const ushort* Cg = xbc + (long)H * P + (long)G * N + (long)g * N;
+    global float* s = ssm + ((long)h * P + p) * N;
+    const float dtx = dt * xv;
+    float acc = 0.0f;
+    for (int n = lane; n < N; n += 16) {
+        const float sn = fma(s[n], dA, dtx * bf16_to_f32(Bg[n]));
+        s[n] = sn;
+        acc = fma(sn, bf16_to_f32(Cg[n]), acc);
+    }
+    acc = sub_group_reduce_add(acc);
+    if (lane == 0) y[(long)h * P + p] = f32_to_bf16(fma(bf16_to_f32(Dskip[h]), xv, acc));
+}
+
+// Gated group RMSNorm (norm_before_gate = false): g = y * silu(z); out = bf16(g * rsqrt(mean_group(g^2) + eps) * w).
+// Grid: (I / GS, M, 1), Local: (256, 1, 1). GS % 256 == 0, GS / 256 <= 8.
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void nh_gated_rmsnorm_bf16(
+    global const ushort* restrict y,    // [M, I] BF16
+    global const ushort* restrict z,    // [M, z_stride] BF16 (first I columns used)
+    global const ushort* restrict w,    // [I] BF16
+    global ushort*       restrict out,  // [M, I] BF16
+    const int I, const int z_stride, const int GS, const float eps
+) {
+    local float sg_sums[16];
+    const int grp = (int)get_group_id(0);
+    const int m = (int)get_group_id(1);
+    const int lid = (int)get_local_id(0);
+    const int sg = lid >> 4, lane = lid & 15;
+    const long base = (long)grp * GS;
+    float gv[8];
+    float ss = 0.0f;
+    const int per = GS >> 8;
+    for (int j = 0; j < per; ++j) {
+        const long i = base + lid + (j << 8);
+        const float zv = bf16_to_f32(z[(long)m * z_stride + i]);
+        const float g = bf16_to_f32(y[(long)m * I + i]) * (zv / (1.0f + exp(-zv)));
+        gv[j] = g;
+        ss = fma(g, g, ss);
+    }
+    ss = sub_group_reduce_add(ss);
+    if (lane == 0) sg_sums[sg] = ss;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg == 0) {
+        const float t = sub_group_reduce_add(sg_sums[lane]);
+        if (lane == 0) sg_sums[0] = rsqrt(t / (float)GS + eps);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const float r = sg_sums[0];
+    for (int j = 0; j < per; ++j) {
+        const long i = base + lid + (j << 8);
+        out[(long)m * I + i] = f32_to_bf16(gv[j] * r * bf16_to_f32(w[i]));
+    }
+}
+
+// relu^2: out = bf16(max(x, 0)^2). Grid: (ceil(N / 256), M, 1), Local: (256, 1, 1)
+kernel void nh_relu2_bf16(
+    global const ushort* restrict x, global ushort* restrict out, const int N
+) {
+    const int i = (int)get_global_id(0);
+    const int m = (int)get_group_id(1);
+    if (i >= N) return;
+    const float v = fmax(bf16_to_f32(x[(long)m * N + i]), 0.0f);
+    out[(long)m * N + i] = f32_to_bf16(v * v);
+}
+
+// Sigmoid top-k router with selection bias (n_group = 1): score = sigmoid(logit), choice = score + bias,
+// top_k largest choices (ties: lower expert index), ids written in ascending expert order, weights =
+// score / (sum of selected scores in ascending order + 1e-20) * scale (norm != 0), else score * scale.
+// Grid: (M, 1, 1), Local: (256, 1, 1). E <= 256, top_k <= 16.
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void nh_router_sigmoid_topk(
+    global const float* restrict logits, // [M, E] FP32
+    global const float* restrict bias,   // [E] FP32
+    global int*         restrict ids,    // [M, top_k]
+    global float*       restrict wts,    // [M, top_k]
+    const int E, const int top_k, const int norm, const float scale
+) {
+    local float s_val[16];
+    local int   s_idx[16];
+    local int   s_sel[16];
+    local float s_score[256];
+    const int m = (int)get_group_id(0);
+    const int lid = (int)get_local_id(0);
+    const int sg = lid >> 4, lane = lid & 15;
+    float score = 0.0f, choice = -INFINITY;
+    if (lid < E) {
+        score = 1.0f / (1.0f + exp(-logits[(long)m * E + lid]));
+        choice = score + bias[lid];
+    }
+    s_score[lid] = score;
+    for (int k = 0; k < top_k; ++k) {
+        const float mx = sub_group_reduce_max(choice);
+        const int cand = sub_group_reduce_min((choice == mx && lid < E) ? lid : 1 << 20);
+        if (lane == 0) { s_val[sg] = mx; s_idx[sg] = cand; }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (sg == 0) {
+            const float v = s_val[lane];
+            const float gm = sub_group_reduce_max(v);
+            const int gi = sub_group_reduce_min(v == gm ? s_idx[lane] : 1 << 20);
+            if (lane == 0) s_sel[k] = gi;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (lid == s_sel[k]) choice = -INFINITY;
+    }
+    if (lid == 0) {
+        int sel[16];
+        for (int k = 0; k < top_k; ++k) {
+            int v = s_sel[k], j = k;
+            while (j > 0 && sel[j - 1] > v) { sel[j] = sel[j - 1]; --j; }
+            sel[j] = v;
+        }
+        float sum = 0.0f;
+        for (int k = 0; k < top_k; ++k) sum += s_score[sel[k]];
+        for (int k = 0; k < top_k; ++k) {
+            float wv = s_score[sel[k]];
+            if (norm) wv = wv / (sum + 1e-20f);
+            ids[(long)m * top_k + k] = sel[k];
+            wts[(long)m * top_k + k] = wv * scale;
+        }
+    }
+}

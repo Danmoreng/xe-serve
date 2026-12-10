@@ -71,23 +71,6 @@ float dpas_row(float c, const float* a, const float* b) {
     return s;
 }
 
-// pack_i8_to_vnni (src/qwen4_model.cpp): [N, K] INT8 -> [N/16, K/32, 8, 16] uint32.
-std::vector<uint32_t> pack_vnni(const std::vector<int8_t>& w, int N, int K) {
-    const int nb_tot = N >> 4, kb_tot = K >> 5;
-    std::vector<uint32_t> dst((size_t)nb_tot * kb_tot * 128);
-    for (int nb = 0; nb < nb_tot; ++nb)
-        for (int kb = 0; kb < kb_tot; ++kb) {
-            uint32_t* out = dst.data() + ((size_t)nb * kb_tot + kb) * 128;
-            for (int c = 0; c < 16; ++c)
-                for (int r = 0; r < 8; ++r) {
-                    uint32_t v;
-                    std::memcpy(&v, w.data() + (size_t)(nb * 16 + c) * K + kb * 32 + 4 * r, 4);
-                    out[r * 16 + c] = v;
-                }
-        }
-    return dst;
-}
-
 // intel_sub_group_block_read8 on one 512-byte tile: lane l gets tile[j * 16 + l], j = 0..7.
 // q4t_i8x16_to_bf16(half ? .hi : .lo) -> DPAS B column l, k = 0..15 (int k = 4 * j + byte).
 void tile_b(const uint32_t* tile, int lane, int half, float b[16]) {
@@ -112,7 +95,7 @@ Dense make_dense(int N, int K, std::mt19937& rng) {
     Dense d;
     d.N = N;
     d.K = K;
-    d.w = pack_vnni(w, N, K);
+    d.w = xe2::i8tiers::i8_pack_vnni(w.data(), N, K);
     d.sc.resize(N);
     for (auto& v : d.sc) v = s(rng);
     return d;
