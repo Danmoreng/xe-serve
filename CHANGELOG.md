@@ -6,6 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [Unreleased]
+
+### Fixed
+- **Qwen4 MTP decode:** replayed drafts build and copy the GPU top-64 list only when the caller requests it.
+
 ## [0.13.0] - 2026-12-10
 
 > **Upgrading from `v0.12.x`?** Start with [`docs/AGENT-UPGRADE-v0.13.0.md`](docs/AGENT-UPGRADE-v0.13.0.md). Two changes can stop an existing setup:

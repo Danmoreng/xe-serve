@@ -1037,8 +1037,8 @@ public:
     ze_command_list_handle_t graph_m1_[kGraphSlots][6][2]{};
     ze_command_list_handle_t graph_verify_[kGraphSlots][kMaxSingleVerifyM + 1][6][2]{};
     ze_command_list_handle_t graph_commit_[kGraphSlots][32][kMaxSingleVerifyM + 1]{}; // slot, first verify row (0..31), committed rows (1..16)
-    ze_command_list_handle_t graph_mtp1_[kGraphSlots][6]{};
-    ze_command_list_handle_t graph_mtp0_[kGraphSlots][9][6] = {};
+    ze_command_list_handle_t graph_mtp1_[kGraphSlots][6][2]{};
+    ze_command_list_handle_t graph_mtp0_[kGraphSlots][9][6][2]{};
     bool imm_dirty_ = false;
     bool fatal_dma_fault_ = false;
     void poison_for_teardown() noexcept {
@@ -1514,8 +1514,8 @@ private:
     ze_command_list_handle_t get_or_record_m1_graph(int bucket, bool compute_topk);
     ze_command_list_handle_t get_or_record_verify_graph(int M, int bucket, bool compute_topk);
     ze_command_list_handle_t get_or_record_commit_graph(int n_commit, int verify_row = 0);
-    ze_command_list_handle_t get_or_record_mtp1_graph(int bucket);
-    ze_command_list_handle_t get_or_record_mtp0_graph(int M, int bucket);
+    ze_command_list_handle_t get_or_record_mtp1_graph(int bucket, bool compute_topk);
+    ze_command_list_handle_t get_or_record_mtp0_graph(int M, int bucket, bool compute_topk);
 };
 
 
