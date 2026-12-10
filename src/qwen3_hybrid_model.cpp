@@ -610,18 +610,25 @@ void Qwen3HybridEngine::load_config_and_weights(const std::string& model_dir,
         throw std::runtime_error("Unsupported Qwen3Hybrid geometry for compiled kernels (ADR-006)");
     }
 
-    if (env_flag_on("XE_Q3_VERIFY_SHARED_KV")) {
+    const bool paired_heads = env_flag_on("XE_Q3_VERIFY_SHARED_KV_2X2");
+    if (paired_heads || env_flag_on("XE_Q3_VERIFY_SHARED_KV")) {
         if (kv_quant_ != Q3KvQuant::Bf16 || shard_.size != 1) {
             throw std::runtime_error("XE_Q3_VERIFY_SHARED_KV=1 requires BF16 KV on one GPU");
         }
         if ((cfg_.num_heads != 16 && cfg_.num_heads != 24) || cfg_.num_kv_heads != 4 || cfg_.head_dim != 256) {
             throw std::runtime_error("XE_Q3_VERIFY_SHARED_KV=1 requires Q=16 or 24, KV=4, head_dim=256");
         }
+        if (paired_heads && cfg_.num_heads != 16) {
+            throw std::runtime_error("XE_Q3_VERIFY_SHARED_KV_2X2=1 requires Q=16, KV=4, head_dim=256");
+        }
         try {
             auto module = l0_.load_module(kernel_dir, "qwen3_verify_shared_kv");
             k_attn_verify_shared_kv_ = cfg_.num_heads == 16
                 ? l0_.get_kernel(module, "q3_attn_verify_shared_kv_16h")
                 : l0_.get_kernel(module, "q3_attn_verify_shared_kv");
+            if (paired_heads) {
+                k_attn_verify_shared_kv_2x2_ = l0_.get_kernel(module, "q3_attn_verify_shared_kv_2x2");
+            }
         } catch (const std::runtime_error& e) {
             throw std::runtime_error(
                 std::string("XE_Q3_VERIFY_SHARED_KV=1: ") + e.what() +
@@ -1112,6 +1119,41 @@ void Qwen3HybridEngine::alloc_scratch_and_kv(int prefill_chunk, uint64_t auto_vr
         h_mtp_tok_       = static_cast<int*>(l0_.alloc_host(64, 64));
         h_mtp_pos_       = static_cast<int*>(l0_.alloc_host(64, 64));
         h_mtp_out_       = static_cast<int*>(l0_.alloc_host(64, 64));
+        if (shard_.size == 1 && env_flag_on("XE_Q3_GPU_MTP_COMMIT")) {
+            h_mtp_chain_ = std::construct_at(static_cast<MtpChainIo*>(l0_.alloc_host(sizeof(MtpChainIo), 64)));
+            d_mtp_chain_tokens_ = static_cast<int*>(l0_.alloc_device(kMtpChainRows * sizeof(int), 64));
+            d_mtp_chain_positions_ = static_cast<int*>(l0_.alloc_device(sizeof(h_mtp_chain_->draft_positions), 64));
+            k_mtp_finish_device_ = l0_.get_kernel(mod_gdn_, "qwen3_mtp_finish_device");
+            k_mtp_prepare_device_ = l0_.get_kernel(mod_gdn_, "qwen3_mtp_prepare_device");
+            d_mtp_chain_result_ = static_cast<MtpChainResult*>(l0_.alloc_device(sizeof(MtpChainResult), 64));
+
+            // Each linear layer has its own persistent state and saved Verify projections.
+            static_assert(sizeof(uintptr_t) == sizeof(uint64_t));
+            std::vector<std::array<uintptr_t, 7>> table;
+            for (const auto& layer : layers_) {
+                if (!layer.is_linear) continue;
+                table.push_back({
+                    reinterpret_cast<uintptr_t>(layer.raw_qkv_save),
+                    reinterpret_cast<uintptr_t>(layer.conv1d_w),
+                    reinterpret_cast<uintptr_t>(layer.conv_ring),
+                    reinterpret_cast<uintptr_t>(layer.ab_save),
+                    reinterpret_cast<uintptr_t>(layer.A_log),
+                    reinterpret_cast<uintptr_t>(layer.dt_bias),
+                    reinterpret_cast<uintptr_t>(layer.S_state),
+                });
+            }
+            if (!table.empty()) {
+                k_gdn_conv_commit_layers_ = l0_.get_kernel(mod_gdn_, "qwen3_gdn_conv_commit_layers");
+                k_gdn_step_commit_layers_ = l0_.get_kernel(mod_gdn_, "qwen3_gdn_step_commit_layers");
+                gdn_commit_layer_count_ = (uint32_t)table.size();
+                const size_t table_bytes = table.size() * sizeof(table[0]);
+                d_gdn_commit_layers_ = l0_.alloc_device(table_bytes, 64);
+                const size_t scratch_bytes = table.size() * kMtpChainRows * c_qkv_ * sizeof(uint16_t);
+                d_gdn_commit_scratch_ = l0_.alloc_device(scratch_bytes, 64);
+                l0_.h2d(d_gdn_commit_layers_, table.data(), table_bytes);
+                l0_.sync();
+            }
+        }
     }
 
     if (wy_sub_ > 0) {
@@ -1554,7 +1596,8 @@ void Qwen3HybridEngine::enqueue_gdn_step(const Q3LayerWeights& lw, void* ab_ptr,
     }
 }
 
-void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm_head, bool is_verify) {
+void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm_head, bool is_verify,
+                                         const void* tokens) {
     const int H = cfg_.hidden_size;
     const int Hq = local_.Hq;
     const int Hkv = local_.Hkv;
@@ -1567,7 +1610,7 @@ void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm
     const float emb_scale = 1.0f;
 
     l0_.launch(k_embed_, (uint32_t)((H + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
-               embed_tokens_, d_tok_ids_, d_hidden_, H, emb_scale);
+               embed_tokens_, tokens, d_hidden_, H, emb_scale);
 
     int commit_flag = is_verify ? 0 : 1;
     const bool chunked_gdn = !is_verify && wy_sub_ > 0 && M >= 64;
@@ -1706,8 +1749,10 @@ void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm
                                d_mid_o_, d_mid_ml_, d_attn_out_,
                                Hq, Hkv, D, num_splits, sliding_window, ring_cap, attn_scale);
                 } else if (is_verify && M >= 2 && M <= (Hq == 16 ? 4 : 8) && k_attn_verify_shared_kv_ != nullptr) {
-                    l0_.launch(k_attn_verify_shared_kv_, (uint32_t)num_splits, (uint32_t)Hkv,
-                               (uint32_t)((M + 1) / 2), (uint32_t)(gqa * 16), 1, 1,
+                    const bool paired_heads = k_attn_verify_shared_kv_2x2_ && num_splits >= 64;
+                    l0_.launch(paired_heads ? k_attn_verify_shared_kv_2x2_ : k_attn_verify_shared_kv_,
+                               (uint32_t)num_splits, (uint32_t)Hkv,
+                               (uint32_t)((M + 1) / 2), paired_heads ? 32u : (uint32_t)(gqa * 16), 1, 1,
                                d_q_, lw.k_cache, lw.v_cache, d_positions_,
                                d_mid_o_, d_mid_ml_, d_attn_out_, M, num_splits, attn_scale);
                 } else {
@@ -1829,7 +1874,7 @@ ze_command_list_handle_t Qwen3HybridEngine::record_step(int M, int bucket, bool 
     l0_.h2d(d_tok_ids_,   h_tok, (size_t)M * sizeof(int));
     l0_.h2d(d_positions_, h_pos, (size_t)M * sizeof(int));
     // Split-attention work grows with the position: one recorded graph per bucket.
-    enqueue_step_body(M, q3_bucket_splits(kv_quant_, bucket), compute_lm_head, is_verify);
+    enqueue_step_body(M, q3_bucket_splits(kv_quant_, bucket), compute_lm_head, is_verify, d_tok_ids_);
     if (compute_lm_head && shard_.size == 1) {
         const int lm_M = (M <= max_decode_batch_) ? M : 1;
         l0_.d2h(h_graph_out_, d_out_tok_, (size_t)lm_M * sizeof(int));
@@ -1852,6 +1897,8 @@ void Qwen3HybridEngine::invalidate_step_graphs() {
     for (auto& verify : graph_step_)
         for (auto& row : verify)
             for (auto& cl : row) { l0_.destroy_recorded(cl); cl = nullptr; }
+    for (const auto& entry : graph_mtp_chain_) l0_.destroy_recorded(entry.second);
+    graph_mtp_chain_.clear();
     graph_mode_ = mode;
 }
 
@@ -1884,6 +1931,17 @@ void Qwen3HybridEngine::enqueue_commit(int n_commit) {
                    d_positions_, n_commit, c_qkv_, c_qkv_, z0, z0, commit_ring, save_raw);
         enqueue_gdn_step(lw, lw.ab_save, ab_stride_save, n_commit, commit_state, write_out);
     }
+}
+
+void Qwen3HybridEngine::enqueue_commit_device() {
+    if (gdn_commit_layer_count_ == 0) return;
+    const int Hk = local_.Hk, Hv = local_.Hv;
+    l0_.launch(k_gdn_conv_commit_layers_, (uint32_t)((c_qkv_ + 255) / 256), 1, gdn_commit_layer_count_,
+               256, 1, 1, d_gdn_commit_layers_, d_gdn_commit_scratch_, d_positions_, d_mtp_chain_result_,
+               c_qkv_, kMtpChainRows);
+    l0_.launch(k_gdn_step_commit_layers_, (uint32_t)Hv, (uint32_t)(cfg_.gdn_v_head_dim / 8),
+               gdn_commit_layer_count_, 128, 1, 1, d_gdn_commit_layers_, d_gdn_commit_scratch_,
+               d_mtp_chain_result_, Hk, Hv, c_qkv_, kMtpChainRows);
 }
 
 void Qwen3HybridEngine::drain_deferred() {
@@ -2019,7 +2077,7 @@ void Qwen3HybridEngine::forward_batch(const int* tok_ids, const int* positions, 
     int lm_M = (M <= max_decode_batch_) ? M : 1;
 
     imm_dirty_ = true;
-    enqueue_step_body(M, q3_bucket_splits(kv_quant_, bucket), compute_lm_head, is_verify);
+    enqueue_step_body(M, q3_bucket_splits(kv_quant_, bucket), compute_lm_head, is_verify, d_tok_ids_);
 
     if (!compute_lm_head) {
         if (!is_verify) eval_prefill_rows_ = M;
@@ -2208,15 +2266,15 @@ void Qwen3HybridEngine::launch_mtp_linear(const Q3PackedLinear& lin, void* x, vo
     }
 }
 
-void Qwen3HybridEngine::enqueue_mtp_body(int M, int num_splits, bool from_target_h,
-                                         bool compute_lm_head, int draft_vocab) {
+void Qwen3HybridEngine::enqueue_mtp_body(int M, int num_splits, bool from_target_h, bool compute_lm_head, int draft_vocab,
+                                         const void* tokens, const void* positions, void* next_token) {
     const int H = global_.H, Hq = global_.Hq, Hkv = global_.Hkv, D = global_.D, I = global_.I;
     const int gqa = Hq / Hkv;
     const float emb_scale = 1.0f;
     const float attn_scale = 1.0f / std::sqrt((float)D);
 
     l0_.launch(k_embed_, (uint32_t)((H + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
-               embed_tokens_, d_tok_ids_, d_mtp_embed_tmp_, H, emb_scale);
+               embed_tokens_, tokens, d_mtp_embed_tmp_, H, emb_scale);
 
     void* h_src = from_target_h ? d_hidden_ : d_mtp_in_h_;
     l0_.launch(k_rmsnorm_1pw_, (uint32_t)M, 1, 1, 256, 1, 1,
@@ -2234,7 +2292,7 @@ void Qwen3HybridEngine::enqueue_mtp_body(int M, int num_splits, bool from_target
                d_mtp_in_h_, mtp_layer_.input_layernorm, d_norm_, H, cfg_.rms_norm_eps);
     launch_mtp_linear(mtp_layer_.qkv_gate_proj, d_norm_, d_qkv_gate_, M);
     l0_.launch(k_qkv_gate_rope_, (uint32_t)(Hq + Hkv), (uint32_t)M, 1, 16, 1, 1,
-               d_qkv_gate_, d_positions_, d_inv_freq_, mtp_layer_.q_norm, mtp_layer_.k_norm,
+               d_qkv_gate_, positions, d_inv_freq_, mtp_layer_.q_norm, mtp_layer_.k_norm,
                d_q_, d_gate_, mtp_layer_.k_cache, mtp_layer_.v_cache, Hq, Hkv, cfg_.rms_norm_eps);
 
     if (M > max_decode_batch_) {
@@ -2242,12 +2300,12 @@ void Qwen3HybridEngine::enqueue_mtp_body(int M, int num_splits, bool from_target
         for (int head_base = 0; head_base < gqa; head_base += 8) {
             l0_.launch(k_attn_pre_, (uint32_t)((M + 7) / 8), (uint32_t)Hkv, 1, 256, 1, 1,
                        d_q_, mtp_layer_.k_cache, mtp_layer_.v_cache, d_dummy_, d_dummy_, d_dummy_,
-                       d_positions_, d_attn_out_, M, Hq, Hkv, attn_scale, dense, head_base);
+                       positions, d_attn_out_, M, Hq, Hkv, attn_scale, dense, head_base);
         }
     } else {
         l0_.launch(k_attn_dec_, (uint32_t)num_splits, (uint32_t)Hkv, (uint32_t)M,
                    (uint32_t)(gqa * 16), 1, 1,
-                   d_q_, mtp_layer_.k_cache, mtp_layer_.v_cache, d_positions_,
+                   d_q_, mtp_layer_.k_cache, mtp_layer_.v_cache, positions,
                    d_mid_o_, d_mid_ml_, d_attn_out_,
                    Hq, Hkv, D, num_splits, 0, 0, attn_scale);
         if (num_splits > 1) {
@@ -2285,13 +2343,13 @@ void Qwen3HybridEngine::enqueue_mtp_body(int M, int num_splits, bool from_target
                    d_xi8_, d_sx_, lm_head_i8_w_, lm_head_i8_sc_, d_logits_,
                    d_wg_max_val_, d_wg_max_idx_, 1, draft_vocab, H);
         l0_.launch(k_argmax_s2_, 1, 1, 1, 256, 1, 1,
-                   d_wg_max_val_, d_wg_max_idx_, d_out_tok_, nwg_i8);
+                   d_wg_max_val_, d_wg_max_idx_, next_token, nwg_i8);
     } else {
         project_head(d_norm_, d_logits_, 1);
         l0_.launch(k_argmax_s1_, (uint32_t)num_lm_wg_, 1, 1, 256, 1, 1,
                    d_logits_, d_wg_max_val_, d_wg_max_idx_, vocab_.count, num_lm_wg_);
         l0_.launch(k_argmax_s2_, 1, 1, 1, 256, 1, 1,
-                   d_wg_max_val_, d_wg_max_idx_, d_out_tok_, num_lm_wg_);
+                   d_wg_max_val_, d_wg_max_idx_, next_token, num_lm_wg_);
     }
 }
 
@@ -2304,7 +2362,8 @@ ze_command_list_handle_t Qwen3HybridEngine::get_or_record_mtp_graph(int M, int b
     auto cl = l0_.begin_record();
     l0_.h2d(d_tok_ids_,   h_mtp_tok_, (size_t)M * sizeof(int));
     l0_.h2d(d_positions_, h_mtp_pos_, (size_t)M * sizeof(int));
-    enqueue_mtp_body(M, q3_bucket_splits(Q3KvQuant::Bf16, bucket), from_target_h, true, draft_vocab);
+    enqueue_mtp_body(M, q3_bucket_splits(Q3KvQuant::Bf16, bucket), from_target_h, true,
+                     draft_vocab, d_tok_ids_, d_positions_, d_out_tok_);
     l0_.d2h(h_mtp_out_, d_out_tok_, sizeof(int));
     l0_.end_record(cl);
     slot = cl;
@@ -2364,7 +2423,8 @@ void Qwen3HybridEngine::mtp_forward(const int* tok_ids, const int* positions, in
     l0_.h2d(d_tok_ids_,   ht, (size_t)M * sizeof(int));
     l0_.h2d(d_positions_, hp, (size_t)M * sizeof(int));
     imm_dirty_ = true;
-    enqueue_mtp_body(M, q3_bucket_splits(Q3KvQuant::Bf16, bucket), from_target_h, compute_lm_head, draft_vocab);
+    enqueue_mtp_body(M, q3_bucket_splits(Q3KvQuant::Bf16, bucket), from_target_h, compute_lm_head,
+                     draft_vocab, d_tok_ids_, d_positions_, d_out_tok_);
     if (!compute_lm_head) {
         if (l0_.ts_enabled_) { l0_.sync(); imm_dirty_ = false; }
         return;
@@ -2373,6 +2433,101 @@ void Qwen3HybridEngine::mtp_forward(const int* tok_ids, const int* positions, in
     l0_.sync();
     imm_dirty_ = false;
     if (out_next_token) *out_next_token = h_out_tok_[0];
+}
+
+ze_command_list_handle_t Qwen3HybridEngine::record_mtp_chain(const MtpChainKey& key) {
+    auto& io = *h_mtp_chain_;
+    const int verify_rows = 1 + key.draft_count;
+    auto cl = l0_.begin_record();
+    try {
+        if (key.reuse_device_result) {
+            l0_.launch(k_mtp_prepare_device_, 1, 1, 1, 1, 1, 1,
+                       d_mtp_chain_result_, d_tok_ids_, d_mtp_chain_positions_, d_mtp_chain_tokens_,
+                       d_positions_, key.catchup_rows, key.draft_count, cfg_.mtp_pos_shift);
+        } else {
+            l0_.h2d(d_tok_ids_, io.catchup_tokens, (size_t)key.catchup_rows * sizeof(int));
+            l0_.h2d(d_mtp_chain_positions_, io.draft_positions, sizeof(io.draft_positions));
+            l0_.h2d(d_mtp_chain_tokens_, &io.anchor_token, sizeof(io.anchor_token));
+            l0_.h2d(d_positions_, io.verify_positions, (size_t)verify_rows * sizeof(int));
+        }
+        for (int step = 0; step < key.draft_count; ++step) {
+            const bool catchup = step == 0;
+            const void* tokens = catchup ? d_tok_ids_ : d_mtp_chain_tokens_ + step;
+            const int* positions = d_mtp_chain_positions_ + (catchup ? 0 : kMtpChainRows + step - 1);
+            enqueue_mtp_body(catchup ? key.catchup_rows : 1,
+                             q3_bucket_splits(Q3KvQuant::Bf16, key.draft_buckets[step]),
+                             catchup, true, greedy_mtp_vocab_ > 0 ? greedy_mtp_vocab_ : cfg_.vocab_size,
+                             tokens, positions, d_mtp_chain_tokens_ + step + 1);
+        }
+        enqueue_step_body(verify_rows, q3_bucket_splits(kv_quant_, key.verify_bucket), true, true,
+                          d_mtp_chain_tokens_);
+        l0_.launch(k_mtp_finish_device_, 1, 1, 1, 1, 1, 1,
+                   d_mtp_chain_tokens_, d_out_tok_, d_positions_, d_mtp_chain_result_, key.draft_count);
+        enqueue_commit_device();
+        l0_.d2h(&io.result, d_mtp_chain_result_, sizeof(io.result));
+        l0_.end_record(cl);
+        return cl;
+    } catch (...) {
+        l0_.abort_record();
+        l0_.destroy_recorded(cl);
+        throw;
+    }
+}
+
+bool Qwen3HybridEngine::try_mtp_chain(const int* catchup_tokens, const int* catchup_positions, int catchup_rows,
+                                      int anchor_token, int anchor_position, int draft_count,
+                                      int* verify_tokens, int& accepted, int& bonus, bool reuse_device_result) {
+    if (!h_mtp_chain_ || !use_graph_replay_ || l0_.ts_enabled_ ||
+        draft_count < 1 || draft_count > kMtpChainDrafts || draft_count + 1 > max_decode_batch_ ||
+        catchup_rows < 1 || catchup_rows > kMtpChainRows || catchup_rows > max_batch_ ||
+        anchor_position < catchup_rows || anchor_position >= max_seq_ - draft_count ||
+        anchor_token < 0 || anchor_token >= cfg_.vocab_size) {
+        return false;
+    }
+
+    const int64_t shifted_begin = (int64_t)anchor_position - catchup_rows + cfg_.mtp_pos_shift;
+    const int64_t shifted_last = shifted_begin + catchup_rows + draft_count - 2;
+    if (shifted_begin < 0 || shifted_last >= max_seq_) return false;
+    for (int row = 0; row < catchup_rows; ++row) {
+        if (catchup_tokens[row] < 0 || catchup_tokens[row] >= cfg_.vocab_size ||
+            catchup_positions[row] != anchor_position - catchup_rows + row) return false;
+    }
+
+    auto& io = *h_mtp_chain_;
+    const bool reuse = reuse_device_result &&
+                       io.result.committed_rows == catchup_rows && io.result.next_position == anchor_position;
+    MtpChainKey key{catchup_rows, draft_count, {}, q3_split_bucket(anchor_position + draft_count), reuse};
+    key.draft_buckets[0] = q3_split_bucket((int)(shifted_begin + catchup_rows - 1));
+    for (int step = 1; step < draft_count; ++step) {
+        key.draft_buckets[step] = q3_split_bucket((int)(shifted_begin + catchup_rows + step - 1));
+    }
+
+    if (!reuse) {
+        std::copy_n(catchup_tokens, catchup_rows, io.catchup_tokens);
+        for (int row = 0; row < catchup_rows; ++row) io.draft_positions[row] = (int)(shifted_begin + row);
+        for (int step = 1; step < draft_count; ++step) {
+            io.draft_positions[kMtpChainRows + step - 1] = (int)(shifted_begin + catchup_rows + step - 1);
+        }
+        io.anchor_token = anchor_token;
+        for (int row = 0; row <= draft_count; ++row) io.verify_positions[row] = anchor_position + row;
+    }
+
+    if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
+    invalidate_step_graphs();
+    auto& cl = graph_mtp_chain_[key];
+    if (!cl) cl = record_mtp_chain(key);
+    // The previous deferred GDN commit is ordered before the chain on this queue. The chain
+    // uses its own pinned buffers, so preparing its inputs cannot overwrite the commit inputs.
+    l0_.execute_recorded(cl);
+    commit_seq_ = 0;
+    if (io.result.committed_rows < 1 || io.result.committed_rows > 1 + draft_count ||
+        io.result.next_position != anchor_position + io.result.committed_rows) {
+        throw std::runtime_error("Invalid device MTP result");
+    }
+    accepted = io.result.committed_rows - 1;
+    bonus = io.result.tokens[io.result.committed_rows];
+    std::copy_n(io.result.tokens, io.result.committed_rows, verify_tokens);
+    return true;
 }
 
 void Qwen3HybridEngine::enable_aux_taps(const std::vector<int>& layer_ids) {

@@ -46,14 +46,16 @@ void fill_values(std::vector<uint16_t>& data, uint32_t seed) {
 int main(int argc, char** argv) {
     bool force_spirv = false;
     bool dense = false;
+    bool paired_heads = false;
     for (int i = 2; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--force-spirv") force_spirv = true;
         else if (arg == "--dense") dense = true;
+        else if (arg == "--dense-2x2") dense = paired_heads = true;
         else return 2;
     }
     if (argc < 2) {
-        std::fprintf(stderr, "usage: test_qwen3_shared_kv_gpu KERNELS [--force-spirv] [--dense]\n");
+        std::fprintf(stderr, "usage: test_qwen3_shared_kv_gpu KERNELS [--force-spirv] [--dense|--dense-2x2]\n");
         return 2;
     }
     const int heads_q = dense ? 16 : 24;
@@ -65,7 +67,8 @@ int main(int argc, char** argv) {
         auto candidate = l0.load_module(argv[1], "qwen3_verify_shared_kv");
         auto stage1 = l0.get_kernel(stock, "attn_gqa_bf16_d256_pf");
         auto stage2 = l0.get_kernel(stock, "attn_gqa_bf16_stage2");
-        auto shared = l0.get_kernel(candidate, dense ? "q3_attn_verify_shared_kv_16h" : "q3_attn_verify_shared_kv");
+        auto shared = l0.get_kernel(candidate, paired_heads ? "q3_attn_verify_shared_kv_2x2"
+            : dense ? "q3_attn_verify_shared_kv_16h" : "q3_attn_verify_shared_kv");
         const size_t query_elements = max_rows * heads_q * dim;
         const size_t kv_elements = static_cast<size_t>(capacity) * heads_kv * dim;
         auto d_query = l0.alloc_device(query_elements * sizeof(uint16_t));
@@ -108,7 +111,7 @@ int main(int argc, char** argv) {
             if (repeat >= 0) l0.ts_begin();
             const int splits = split_count(positions[m - 1]);
             if (use_shared && m >= 2) {
-                l0.launch(shared, splits, heads_kv, (m + 1) / 2, local_size, 1, 1,
+                l0.launch(shared, splits, heads_kv, (m + 1) / 2, paired_heads ? 32u : local_size, 1, 1,
                           d_query, d_key, d_value, d_pos, d_mid, d_stats, d_out, m, splits, score_scale);
             } else {
                 l0.launch(stage1, splits, heads_kv, m, local_size, 1, 1,

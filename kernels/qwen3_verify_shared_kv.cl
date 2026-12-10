@@ -174,6 +174,88 @@ inline __attribute__((always_inline)) void attn_verify_shared_kv(
     store_query(qa, first, hq, lane, sp, splits, heads_q, mid, stats, out);
     if (paired) store_query(qb, second, hq, lane, sp, splits, heads_q, mid, stats, out);
 }
+// Two query heads and up to two verify rows consume each K/V load.
+#define Q3V_HEAD_PAIR_PREFETCH 2
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(32, 1, 1)))
+kernel void q3_attn_verify_shared_kv_2x2(
+    global const uint4* restrict query,
+    global const uint4* restrict keys,
+    global const uint4* restrict values,
+    global const int* restrict positions,
+    global float* restrict mid,
+    global float* restrict stats,
+    global ushort* restrict out,
+    int rows,
+    int splits,
+    float scale
+) {
+    const int heads_q = 16;
+    const int sp = get_group_id(0);
+    const int hkv = get_group_id(1);
+    const int first = 2 * get_group_id(2);
+    const bool paired = first + 1 < rows;
+    const int lane = get_sub_group_local_id();
+    const int hq = hkv * (heads_q / HEADS_KV) + 2 * get_sub_group_id();
+    const Split a = split_for_position(positions[first], sp, splits);
+    const Split b = paired ? split_for_position(positions[first + 1], sp, splits) : (Split){0, 0};
+    const bool use_a = a.begin < a.end;
+    const bool use_b = b.begin < b.end;
+    Query qa = query_init(query + (first * heads_q + hq) * (HEAD_DIM / 8), lane, scale, use_a);
+    const int second = paired ? first + 1 : first;
+    Query qb = query_init(query + (second * heads_q + hq) * (HEAD_DIM / 8), lane, scale, use_b);
+
+    Query qa1 = query_init(query + (first * heads_q + hq + 1) * (HEAD_DIM / 8),
+                                       lane, scale, use_a);
+    Query qb1 = query_init(query + (second * heads_q + hq + 1) * (HEAD_DIM / 8),
+                                       lane, scale, use_b);
+
+    // Typically these spans overlap. A changed split count at a depth boundary can
+    // place them far apart. Traverse that union in order without visiting its gap.
+    Split low = !use_a || (use_b && b.begin < a.begin) ? b : a;
+    Split high = !use_a || (use_b && b.begin < a.begin) ? a : b;
+    if (!use_a || !use_b) high = (Split){0, 0};
+    if (high.begin < high.end && high.begin <= low.end) {
+        low.end = max(low.end, high.end);
+        high = (Split){0, 0};
+    }
+    const int span_count = high.begin < high.end ? 2 : 1;
+    for (int i = 0; i < span_count; ++i) {
+        const Split span = i == 0 ? low : high;
+        uint4 key0[Q3V_HEAD_PAIR_PREFETCH], key1[Q3V_HEAD_PAIR_PREFETCH], val0[Q3V_HEAD_PAIR_PREFETCH], val1[Q3V_HEAD_PAIR_PREFETCH];
+        #pragma unroll
+        for (int r = 0; r < Q3V_HEAD_PAIR_PREFETCH; ++r) {
+            if (span.begin + r < span.end) LOAD_KV(r, span.begin + r);
+        }
+        for (int t = span.begin; t < span.end; t += Q3V_HEAD_PAIR_PREFETCH) {
+            #pragma unroll
+            for (int r = 0; r < Q3V_HEAD_PAIR_PREFETCH; ++r) {
+                const int token = t + r;
+                if (token < span.end) {
+                    const float8 k0 = unpack_bf16(key0[r]), k1 = unpack_bf16(key1[r]);
+                    const float8 v0 = unpack_bf16(val0[r]), v1 = unpack_bf16(val1[r]);
+                    if (token >= a.begin && token < a.end) {
+                        query_step(&qa, k0, k1, v0, v1);
+                        query_step(&qa1, k0, k1, v0, v1);
+                    }
+                    if (token >= b.begin && token < b.end) {
+                        query_step(&qb, k0, k1, v0, v1);
+                        query_step(&qb1, k0, k1, v0, v1);
+                    }
+                }
+                if (token + Q3V_HEAD_PAIR_PREFETCH < span.end) LOAD_KV(r, token + Q3V_HEAD_PAIR_PREFETCH);
+            }
+        }
+    }
+
+    store_query(qa, first, hq, lane, sp, splits, heads_q, mid, stats, out);
+    store_query(qa1, first, hq + 1, lane, sp, splits, heads_q, mid, stats, out);
+    if (paired) {
+        store_query(qb, second, hq, lane, sp, splits, heads_q, mid, stats, out);
+        store_query(qb1, second, hq + 1, lane, sp, splits, heads_q, mid, stats, out);
+    }
+}
+#undef Q3V_HEAD_PAIR_PREFETCH
 #undef LOAD_KV
 
 __attribute__((intel_reqd_sub_group_size(16)))

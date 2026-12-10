@@ -1405,7 +1405,9 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
     int spec_rounds = 0;
     int total_accepted = 0;
     int mtp_reached[8] = {0}, mtp_acc_d[8] = {0};
-    double draft_ms = 0.0, verify_ms = 0.0, commit_ms = 0.0;
+    double draft_ms = 0.0, verify_ms = 0.0, commit_ms = 0.0, chain_ms = 0.0;
+    int chain_rounds = 0;
+    bool reuse_device_result = false;
     bool have_prefill_mtp_h = use_mtp;
     std::vector<int> last_accepted_toks, last_accepted_pos;
     bool hit_eos = false;
@@ -1413,6 +1415,8 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
 
     auto t_dec0 = std::chrono::steady_clock::now();
     while (!hit_eos && (int)gen.size() < max_tokens && pos < engine.max_seq_) {
+        const bool previous_device_commit = reuse_device_result;
+        reuse_device_result = false;
         int remaining = max_tokens - (int)gen.size();
         if (use_mtp) {
             int k_want = std::min(mtp_k, std::min(remaining - 1, engine.max_seq_ - pos - 2));
@@ -1442,65 +1446,67 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
                 }
 
                 auto td0 = std::chrono::steady_clock::now();
-                std::vector<int> draft_toks(k_want);
+                const int M_ver = 1 + k_want;
+                std::vector<int> v_toks(M_ver), next_toks(M_ver);
+                int* draft_toks = v_toks.data() + 1;
                 std::vector<std::vector<int>> q_ids(k_want);
                 std::vector<std::vector<float>> q_probs(k_want);
                 const bool sample_draft = do_sample && !sp.has_penalties() && !io.structured;
-                int d0_greedy = 0;
-                engine.mtp_forward(last_accepted_toks.data(), last_accepted_pos.data(),
-                                   (int)last_accepted_toks.size(), /*from_target_h=*/true,
-                                   &d0_greedy, /*compute_lm_head=*/true, /*compute_topk=*/use_gpu_topk,
-                                   /*greedy_draft=*/!do_sample);
-                if (!sample_draft) {
-                    draft_toks[0] = d0_greedy;
-                } else if (use_gpu_topk) {
-                    engine.read_topk_logits(1, 64, tk_vals.data(), tk_idxs.data());
-                    draft_toks[0] = sampler.sample_topk_with_probs(tk_vals.data(), tk_idxs.data(), 64, sp,
-                                                                   q_ids[0], q_probs[0]);
-                } else {
-                    engine.read_all_logits(logits_host.data(), 1);
-                    draft_toks[0] = sampler.sample_one(logits_host.data(), vocab_size, sp);
-                }
-
-                for (int d = 1; d < k_want; ++d) {
-                    int dp = pos + d - 1;
-                    int dt = draft_toks[d - 1];
-                    int dg = 0;
-                    engine.mtp_forward(&dt, &dp, 1, /*from_target_h=*/false,
-                                       &dg, /*compute_lm_head=*/true, /*compute_topk=*/use_gpu_topk,
-                                       /*greedy_draft=*/!do_sample);
-                    if (!sample_draft) {
-                        draft_toks[d] = dg;
-                    } else if (use_gpu_topk) {
-                        engine.read_topk_logits(1, 64, tk_vals.data(), tk_idxs.data());
-                        draft_toks[d] = sampler.sample_topk_with_probs(tk_vals.data(), tk_idxs.data(), 64, sp,
-                                                                       q_ids[d], q_probs[d]);
-                    } else {
-                        engine.read_all_logits(logits_host.data(), 1);
-                        draft_toks[d] = sampler.sample_one(logits_host.data(), vocab_size, sp);
-                    }
-                }
-                auto td1 = std::chrono::steady_clock::now();
-                draft_ms += std::chrono::duration<double, std::milli>(td1 - td0).count();
-
-                auto tv0 = std::chrono::steady_clock::now();
-                int M_ver = 1 + k_want;
-                std::vector<int> v_toks(M_ver), v_pos(M_ver), next_toks(M_ver);
-                v_toks[0] = cur_tok;
-                v_pos[0] = pos;
-                for (int d = 0; d < k_want; ++d) {
-                    v_toks[1 + d] = draft_toks[d];
-                    v_pos[1 + d] = pos + 1 + d;
-                }
-                engine.forward_batch(v_toks.data(), v_pos.data(), M_ver, next_toks.data(), true,
-                                     (do_sample && !use_gpu_topk) ? logits_host.data() : nullptr, true);
-
                 int n_acc = 0;
                 int bonus = 0;
-                if (io.structured) {
+                const bool gpu_chain = !do_sample && !io.structured && engine.try_mtp_chain(
+                    last_accepted_toks.data(), last_accepted_pos.data(), (int)last_accepted_toks.size(),
+                    cur_tok, pos, k_want, v_toks.data(), n_acc, bonus, previous_device_commit);
+                auto tv0 = td0;
+                if (!gpu_chain) {
+                    int d0_greedy = 0;
+                    engine.mtp_forward(last_accepted_toks.data(), last_accepted_pos.data(),
+                                       (int)last_accepted_toks.size(), /*from_target_h=*/true,
+                                       &d0_greedy, /*compute_lm_head=*/true, /*compute_topk=*/use_gpu_topk, /*greedy_draft=*/!do_sample);
+                    if (!sample_draft) {
+                        draft_toks[0] = d0_greedy;
+                    } else if (use_gpu_topk) {
+                        engine.read_topk_logits(1, 64, tk_vals.data(), tk_idxs.data());
+                        draft_toks[0] = sampler.sample_topk_with_probs(tk_vals.data(), tk_idxs.data(), 64, sp,
+                                                                       q_ids[0], q_probs[0]);
+                    } else {
+                        engine.read_all_logits(logits_host.data(), 1);
+                        draft_toks[0] = sampler.sample_one(logits_host.data(), vocab_size, sp);
+                    }
+
+                    for (int d = 1; d < k_want; ++d) {
+                        int dp = pos + d - 1;
+                        int dt = draft_toks[d - 1];
+                        int dg = 0;
+                        engine.mtp_forward(&dt, &dp, 1, /*from_target_h=*/false,
+                                           &dg, /*compute_lm_head=*/true, /*compute_topk=*/use_gpu_topk, /*greedy_draft=*/!do_sample);
+                        if (!sample_draft) {
+                            draft_toks[d] = dg;
+                        } else if (use_gpu_topk) {
+                            engine.read_topk_logits(1, 64, tk_vals.data(), tk_idxs.data());
+                            draft_toks[d] = sampler.sample_topk_with_probs(tk_vals.data(), tk_idxs.data(), 64, sp,
+                                                                           q_ids[d], q_probs[d]);
+                        } else {
+                            engine.read_all_logits(logits_host.data(), 1);
+                            draft_toks[d] = sampler.sample_one(logits_host.data(), vocab_size, sp);
+                        }
+                    }
+                    tv0 = std::chrono::steady_clock::now();
+                    draft_ms += std::chrono::duration<double, std::milli>(tv0 - td0).count();
+
+                    std::vector<int> v_pos(M_ver);
+                    v_toks[0] = cur_tok;
+                    for (int d = 0; d < M_ver; ++d) v_pos[d] = pos + d;
+                    engine.forward_batch(v_toks.data(), v_pos.data(), M_ver, next_toks.data(), true,
+                                         (do_sample && !use_gpu_topk) ? logits_host.data() : nullptr, true);
+                }
+
+                if (gpu_chain) {
+                    reuse_device_result = true;
+                } else if (io.structured) {
                     engine.read_all_logits(logits_host.data(), M_ver);
                     const auto verdict = xe2::verify_structured_draft_tokens(sampler, logits_host.data(), vocab_size,
-                        draft_toks.data(), k_want, sp, *io.structured, eos_ids);
+                        draft_toks, k_want, sp, *io.structured, eos_ids);
                     n_acc = verdict.accepted;
                     bonus = verdict.bonus;
                 } else if (!do_sample) {
@@ -1557,10 +1563,16 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
                     }
                 }
                 auto tv1 = std::chrono::steady_clock::now();
-                verify_ms += std::chrono::duration<double, std::milli>(tv1 - tv0).count();
+                const double round_ms = std::chrono::duration<double, std::milli>(tv1 - tv0).count();
+                if (gpu_chain) {
+                    ++chain_rounds;
+                    chain_ms += round_ms;
+                } else {
+                    verify_ms += round_ms;
+                }
 
                 auto tc0 = std::chrono::steady_clock::now();
-                engine.commit_gdn_state(pos, 1 + n_acc, /*defer=*/true);
+                if (!gpu_chain) engine.commit_gdn_state(pos, 1 + n_acc, /*defer=*/true);
                 if (live) {
                     for (int cc = 0; cc < 1 + n_acc; ++cc) live->tokens.push_back(v_toks[cc]);
                 }
@@ -1741,6 +1753,10 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
                 for (int d = 0; d < mtp_k && d < 8; ++d) {
                     std::printf(" d%d=%d/%d(%.0f%%)", d, mtp_acc_d[d], mtp_reached[d],
                                 mtp_reached[d] > 0 ? 100.0 * mtp_acc_d[d] / mtp_reached[d] : 0.0);
+                }
+                if (chain_rounds > 0) {
+                    std::printf(" | GPU chain: rounds=%d, draft+verify=%.2fms",
+                                chain_rounds, chain_ms / chain_rounds);
                 }
                 std::printf("]");
             } else {

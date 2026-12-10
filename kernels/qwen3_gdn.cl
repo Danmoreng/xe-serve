@@ -353,14 +353,14 @@ kernel void qwen3_add_rmsnorm_1pw_tap_bf16(
 //    Reads raw_in[m * in_stride + c], uses ONLY pre-batch history (pos0-3..pos0-1) from conv_ring[16, C].
 //    If save_raw != 0: writes raw_save[m * C + c] = raw_in[m * in_stride + c] (for speculative commit).
 //    If commit_ring != 0: writes ONLY the last min(M, 3) raw positions to conv_ring[(pos0+m)&15, c].
-kernel void qwen3_gdn_conv_silu_bf16(
-    global const ushort* restrict raw_in,    // [M, in_stride]
-    global const ushort* restrict conv_w,    // [C, 4] BF16 (oldest..newest)
-    global ushort*       restrict conv_ring, // [16, C] BF16
-    global ushort*       restrict qkv_conv,  // [M, C] BF16
-    global ushort*       restrict raw_save,  // [M, C] BF16 or dummy
-    global ushort*       restrict ab_save,   // [M, ab_dim] BF16 or dummy (copied when save_raw && ab_dim > 0)
-    global const int*    restrict positions, // [M] (contiguous from pos0)
+inline void q3_gdn_conv_silu_bf16(
+    global const ushort* restrict raw_in,
+    global const ushort* restrict conv_w,
+    global ushort*       restrict conv_ring,
+    global ushort*       restrict qkv_conv,
+    global ushort*       restrict raw_save,
+    global ushort*       restrict ab_save,
+    global const int*    restrict positions,
     const int M,
     const int C,
     const int in_stride,
@@ -406,6 +406,26 @@ kernel void qwen3_gdn_conv_silu_bf16(
         p2 = p1;
         p1 = cur;
     }
+}
+
+kernel void qwen3_gdn_conv_silu_bf16(
+    global const ushort* restrict raw_in,
+    global const ushort* restrict conv_w,
+    global ushort*       restrict conv_ring,
+    global ushort*       restrict qkv_conv,
+    global ushort*       restrict raw_save,
+    global ushort*       restrict ab_save,
+    global const int*    restrict positions,
+    const int M,
+    const int C,
+    const int in_stride,
+    const int ab_offset,
+    const int ab_dim,
+    const int commit_ring,
+    const int save_raw
+) {
+    q3_gdn_conv_silu_bf16(raw_in, conv_w, conv_ring, qkv_conv, raw_save, ab_save,
+                          positions, M, C, in_stride, ab_offset, ab_dim, commit_ring, save_raw);
 }
 
 // 3b. Verify variant of the conv above: one work-group row per token, so M = 2..16 run in parallel instead of as a
@@ -454,14 +474,13 @@ kernel void qwen3_gdn_conv_silu_verify_bf16(
 // 4. Gated DeltaNet FP32 Recurrence (Dk=128, Dv=128) — 0-SLM, 0-spill, exact M-invariant!
 //    Grid: (Hv, Dv / 8, 1), Local: (128, 1, 1) [8 subgroups x 16 lanes]
 //    Each subgroup owns 1 row v of S[hv, v, 0..127] (float8 per lane = 128 FP32 dims).
-__attribute__((intel_reqd_sub_group_size(16)))
-kernel void qwen3_gdn_step_f32(
-    global const ushort* restrict qkv_conv, // [M, 2*Hk*128 + Hv*128]
-    global const ushort* restrict ab_in,    // [M, 2*Hv] (a[0..Hv-1], b[Hv..2*Hv-1])
-    global const float*  restrict A_log,    // [Hv] FP32
-    global const float*  restrict dt_bias,  // [Hv] FP32
-    global float*        restrict S_state,  // [Hv, 128, 128] FP32
-    global ushort*       restrict o_out,    // [M, Hv*128] BF16 (used when write_out != 0)
+inline void q3_gdn_step_f32(
+    global const ushort* restrict qkv_conv,
+    global const ushort* restrict ab_in,
+    global const float*  restrict A_log,
+    global const float*  restrict dt_bias,
+    global float*        restrict S_state,
+    global ushort*       restrict o_out,
     const int M,
     const int Hk,
     const int Hv,
@@ -533,6 +552,93 @@ kernel void qwen3_gdn_step_f32(
     if (commit_state) {
         intel_sub_group_block_write8(s_ptr, as_uint8(s_row));
     }
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void qwen3_gdn_step_f32(
+    global const ushort* restrict qkv_conv,
+    global const ushort* restrict ab_in,
+    global const float*  restrict A_log,
+    global const float*  restrict dt_bias,
+    global float*        restrict S_state,
+    global ushort*       restrict o_out,
+    const int M,
+    const int Hk,
+    const int Hv,
+    const int ab_stride,
+    const int commit_state,
+    const int write_out
+) {
+    q3_gdn_step_f32(qkv_conv, ab_in, A_log, dt_bias, S_state, o_out,
+                    M, Hk, Hv, ab_stride, commit_state, write_out);
+}
+
+// Each layer owns its ring, recurrence state, and slice of the convolution output.
+typedef struct {
+    ulong raw;
+    ulong weights;
+    ulong ring;
+    ulong ab;
+    ulong a_log;
+    ulong bias;
+    ulong state;
+} Q3CommitLayer;
+
+kernel void qwen3_gdn_conv_commit_layers(
+    global const Q3CommitLayer* layers, global ushort* scratch,
+    global const int* positions, global const int* result, const int C, const int max_rows
+) {
+    const int layer = (int)get_group_id(2);
+    const Q3CommitLayer ptr = layers[layer];
+    q3_gdn_conv_silu_bf16((global const ushort*)ptr.raw, (global const ushort*)ptr.weights,
+                          (global ushort*)ptr.ring, scratch + (long)layer * max_rows * C, 0, 0,
+                          positions, result[0], C, C, 0, 0, 1, 0);
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void qwen3_gdn_step_commit_layers(
+    global const Q3CommitLayer* layers, global const ushort* scratch,
+    global const int* result, const int Hk, const int Hv, const int C, const int max_rows
+) {
+    const int layer = (int)get_group_id(2);
+    const Q3CommitLayer ptr = layers[layer];
+    q3_gdn_step_f32(scratch + (long)layer * max_rows * C, (global const ushort*)ptr.ab,
+                    (global const float*)ptr.a_log, (global const float*)ptr.bias,
+                    (global float*)ptr.state, 0, result[0], Hk, Hv, 2 * Hv, 1, 0);
+}
+
+// One in-order work-item resolves the greedy prefix before any recurrent state is written.
+// Result layout: committed row count, next position, anchor, accepted drafts, bonus.
+kernel void qwen3_mtp_finish_device(
+    global const int* proposed, global const int* target, global const int* positions,
+    global int* result, const int draft_count
+) {
+    int accepted = 0;
+    for (; accepted < draft_count; ++accepted) {
+        if (proposed[1 + accepted] != target[accepted]) break;
+    }
+    result[0] = 1 + accepted;
+    result[1] = positions[0] + 1 + accepted;
+    for (int row = 0; row <= accepted; ++row) result[2 + row] = proposed[row];
+    result[3 + accepted] = target[accepted];
+}
+
+kernel void qwen3_mtp_prepare_device(
+    global const int* result, global int* catchup_tokens, global int* draft_positions,
+    global int* proposed, global int* verify_positions,
+    const int catchup_rows, const int draft_count, const int position_shift
+) {
+    const int position = result[1];
+    for (int row = 0; row < catchup_rows; ++row) {
+        catchup_tokens[row] = result[3 + row];
+        draft_positions[row] = position - catchup_rows + row + position_shift;
+    }
+    proposed[0] = result[2 + catchup_rows];
+    // Catch-up reserves space for up to four positions, followed by up to two draft positions.
+    for (int step = 1; step < draft_count; ++step) {
+        draft_positions[4 + step - 1] = position + step - 1 + position_shift;
+    }
+    for (int row = 0; row <= draft_count; ++row) verify_positions[row] = position + row;
 }
 
 inline float8 q3_bf16_to_f32_8(ushort8 b) {

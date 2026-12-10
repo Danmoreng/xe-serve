@@ -7,6 +7,7 @@
 #include "safetensors.hpp"
 #include <array>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -160,6 +161,7 @@ public:
     ze_kernel_handle_t k_tp_ar_host_pipe_ = nullptr;
     ze_kernel_handle_t k_attn_s2_ = nullptr;
     ze_kernel_handle_t k_attn_verify_shared_kv_ = nullptr;
+    ze_kernel_handle_t k_attn_verify_shared_kv_2x2_ = nullptr;
     ze_kernel_handle_t k_silu_mul_ = nullptr;
     ze_kernel_handle_t k_silu_mul_fwht_ = nullptr;
     ze_kernel_handle_t k_lm_head_xmx_ = nullptr;
@@ -369,6 +371,12 @@ public:
                      int* out_next_token, bool compute_lm_head = true, bool compute_topk = false,
                      bool greedy_draft = false);
 
+    // Greedy MTP on one GPU. A successful round commits GDN state and returns
+    // the anchor, accepted drafts and bonus. False leaves inference state untouched.
+    bool try_mtp_chain(const int* catchup_tokens, const int* catchup_positions, int catchup_rows,
+                       int anchor_token, int anchor_position, int draft_count,
+                       int* verify_tokens, int& accepted, int& bonus, bool reuse_device_result);
+
     bool ensure_lm_head_i8();
 
     void enable_aux_taps(const std::vector<int>& layer_ids);
@@ -387,12 +395,49 @@ private:
     void* d_draft_input_ = nullptr;
     void* d_draft_logits_ = nullptr;
 
+    static constexpr int kMtpChainDrafts = 3;
+    static constexpr int kMtpChainRows = kMtpChainDrafts + 1;
+    struct MtpChainResult {
+        int committed_rows;
+        int next_position;
+        int tokens[kMtpChainRows + 1];  // anchor, committed drafts, bonus
+    };
+    static_assert(sizeof(MtpChainResult) == (kMtpChainRows + 3) * sizeof(int));
+    struct MtpChainIo {
+        MtpChainResult result{};
+        int catchup_tokens[kMtpChainRows]{};
+        int draft_positions[kMtpChainRows + kMtpChainDrafts - 1]{};
+        int verify_positions[kMtpChainRows]{};
+        int anchor_token = 0;
+    };
+    struct MtpChainKey {
+        int catchup_rows;
+        int draft_count;
+        std::array<int, kMtpChainDrafts> draft_buckets;
+        int verify_bucket;
+        bool reuse_device_result;
+        auto operator<=>(const MtpChainKey&) const = default;
+    };
+    ze_kernel_handle_t k_mtp_finish_device_ = nullptr;
+    ze_kernel_handle_t k_mtp_prepare_device_ = nullptr;
+    ze_kernel_handle_t k_gdn_conv_commit_layers_ = nullptr;
+    ze_kernel_handle_t k_gdn_step_commit_layers_ = nullptr;
+    void* d_gdn_commit_layers_ = nullptr;
+    void* d_gdn_commit_scratch_ = nullptr;
+    uint32_t gdn_commit_layer_count_ = 0;
+    MtpChainResult* d_mtp_chain_result_ = nullptr;
+    MtpChainIo* h_mtp_chain_ = nullptr;
+    int* d_mtp_chain_tokens_ = nullptr;
+    int* d_mtp_chain_positions_ = nullptr;
+    std::map<MtpChainKey, ze_command_list_handle_t> graph_mtp_chain_;
+
     void load_kernels(const std::string& kernel_dir);
     void load_config_and_weights(const std::string& model_dir, const std::string& kernel_dir);
     void load_mtp_weights();
     void alloc_scratch_and_kv(int prefill_chunk, uint64_t auto_vram_bytes);
     ze_command_list_handle_t get_or_record_step(int M, int bucket, bool is_verify);
     ze_command_list_handle_t get_or_record_mtp_graph(int M, int bucket, bool from_target_h, int draft_vocab);
+    ze_command_list_handle_t record_mtp_chain(const MtpChainKey& key);
     ze_command_list_handle_t record_step(int M, int bucket, bool compute_lm_head, bool is_verify,
                                          const int* h_tok, const int* h_pos);
     void forward_batch_tp(const int* tok_ids, const int* positions, int M, int* out_next_tokens,
@@ -404,6 +449,7 @@ private:
     void enqueue_gdn_chunked(const Q3LayerWeights& lw, int M, void* ab_ptr, int ab_stride, int qkvz_stride,
                              bool fuse_out_actq);
     void enqueue_commit(int n_commit);
+    void enqueue_commit_device();
     void enqueue_gdn_step(const Q3LayerWeights& lw, void* ab_ptr, int ab_stride, int M, int commit_state, int write_out);
     std::string ts_tag(const std::string& step) const; // XE_SERVE_TS_PROFILE: prefixes the rank under --tp
     void enqueue_allreduce(void* buf, int M);
@@ -416,8 +462,9 @@ private:
     void merge_candidates(int rows, float* vals, int* ids, int* next);
     void read_logits_rows(float* dst, int start, int rows);
     void invalidate_step_graphs();
-    void enqueue_step_body(int M, int num_splits, bool compute_lm_head, bool is_verify);
-    void enqueue_mtp_body(int M, int num_splits, bool from_target_h, bool compute_lm_head, int draft_vocab);
+    void enqueue_step_body(int M, int num_splits, bool compute_lm_head, bool is_verify, const void* tokens);
+    void enqueue_mtp_body(int M, int num_splits, bool from_target_h, bool compute_lm_head, int draft_vocab,
+                          const void* tokens, const void* positions, void* next_token);
 };
 
 // --tp N: one Qwen3HybridEngine per GPU in a shared Level-Zero context. Every projection is split (heads for the
