@@ -20,14 +20,14 @@ inline CliValue cli_value(std::string_view flag) {
         "dflash2", "dflash2-lmhead", "dflash-vocab-map",
         "ngram-table", "ngram-residency", "kv-dtype", "kv-quant", "prompt-ids", "prompt-file",
         "prompt", "system", "dump-logits", "api-key", "idle-exit", "reasoning-effort", "moe-cache-slots", "moe-cache-policy", "moe-host-gb", "pp-split",
-        "vision-residency"
+        "vision-residency", "prefix-cache-nvme-dir"
     };
     // Switches that take an optional value: a bare `--dflash` / `--vision` / `--loop`, or one followed by a path.
     constexpr std::string_view optional_strings[]{"dflash", "dflash-model", "vision", "loop", "loop-adapter"};
     constexpr std::string_view integers[]{
         "port", "device", "tp", "pp", "max-concurrent", "max-seq", "max-tokens", "suffix-draft",
         "dspark", "dflash-k", "draft-k", "ngram-cache-mb", "mtp-k", "bench-depth",
-        "prefill-chunk", "prefix-cache-mb", "top-k", "seed", "max-body-mb", "sse-keep-alive-interval", "loop-depth",
+        "prefill-chunk", "prefix-cache-mb", "prefix-cache-nvme-gb", "top-k", "seed", "max-body-mb", "sse-keep-alive-interval", "loop-depth",
         "decode-steps-per-prefill", "thinking-token-budget"
     };
     constexpr std::string_view numbers[]{"temp", "top-p", "min-p", "presence-penalty", "frequency-penalty", "repetition-penalty", "vram-cap"};

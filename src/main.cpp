@@ -30,6 +30,7 @@
 #include "cli_config.hpp"
 #include "env_num.hpp"
 #include "cli_repl.hpp"
+#include "qwen4_nvme_prefix_cache.hpp"
 #include "qwen4_prefill_checkpoint.hpp"
 #include "qwen4_interleave_policy.hpp"
 #include "qwen4_layer_slice.hpp"
@@ -5684,7 +5685,7 @@ static void print_usage() {
         "                                       Qwen3.5/3.8 hybrid: bf16|int8; Llama/Qwen dense: bf16|int8)\n"
         "           [--dflash2 <drafter_dir> [--dflash2-lmhead <c_int4.safetensors>] [--draft-k 1..15]] (also capped by the drafter's block_size - 1)\n"
         "           [--dflash [drafter_dir] [--dflash-k 1..15] [--dflash-vocab-map <ids.i32|auto>]] (alias --dflash-model; Qwen4 MoE and Qwen3.5/3.8 hybrid up to block_size - 1 <= 15, dense Gemma-4 1..7)\n"
-        "           [--dspark 1..7] [--suffix-draft 1..15] [--prefill-chunk N (Qwen4 MoE up to 8192; Qwen3.5 hybrid and Gemma-4 E4B up to 4096, default auto)] [--int8-lm-head] [--bf16-hc] [--bf16-head] [--mtp-k 0..7] [--mtp-model <dir>] [--mtp-weights <file_or_dir>] [--lora <adapter_dir>] [--lora-scale <float>] [--no-mtp] [--vram-cap <GiB>] [--vram-reserve-mb N] [--moe-cache-slots <N|auto|off>] [--moe-cache-policy global|per-layer|rrip] [--moe-host-gb <GiB|auto>] [--prefix-cache-mb N] [--no-prefix-cache] [--no-update-check]\n           [--reasoning-effort off|low|high|xhigh] [--thinking-token-budget <N>] [--no-think]\n"
+        "           [--dspark 1..7] [--suffix-draft 1..15] [--prefill-chunk N (Qwen4 MoE up to 8192; Qwen3.5 hybrid and Gemma-4 E4B up to 4096, default auto)] [--int8-lm-head] [--bf16-hc] [--bf16-head] [--mtp-k 0..7] [--mtp-model <dir>] [--mtp-weights <file_or_dir>] [--lora <adapter_dir>] [--lora-scale <float>] [--no-mtp] [--vram-cap <GiB>] [--vram-reserve-mb N] [--moe-cache-slots <N|auto|off>] [--moe-cache-policy global|per-layer|rrip] [--moe-host-gb <GiB|auto>] [--prefix-cache-mb N] [--prefix-cache-nvme-dir <dir>] [--prefix-cache-nvme-gb N] [--no-prefix-cache] [--no-update-check]\n           [--reasoning-effort off|low|high|xhigh] [--thinking-token-budget <N>] [--no-think]\n"
         "           [--chat <text> [--system <text>] | --prompt <text> | --prompt-ids <csv> | --prompt-file <path>]\n"
         "           [--max-tokens 128] [--greedy | --temp T --top-p P --top-k K --seed S]\n"
         "           [--min-p P] [--presence-penalty P] [--frequency-penalty P] [--repetition-penalty P]\n"
@@ -5726,6 +5727,10 @@ static void print_usage() {
         "                                the full set when MemAvailable covers it plus 4 GiB, else all the RAM that is free. A value below the\n"
         "                                routed size caps tier 2; the rest is read from the checkpoint on a miss (O_DIRECT where the disk allows it;\n"
         "                                bit-exact). Needs room for 320 experts. Env: XE_MOE_HOST_GB.\n"
+        "  --prefix-cache-nvme-dir DIR   Qwen4 MoE only: opt-in Tier-3 NVMe prefix-cache spillover directory (XEP3 v1, O_DIRECT with buffered\n"
+        "                                fallback, CRC32C fail-closed reload). Cold snapshots evicted from Tier-2 RAM spill here at zero RAM\n"
+        "                                cost. Default OFF (zero disk I/O, zero threads). Env: XE_PREFIX_CACHE_NVME_DIR.\n"
+        "  --prefix-cache-nvme-gb N      Max disk quota in GiB for Tier-3 NVMe prefix cache (1..4096, default 32). Env: XE_PREFIX_CACHE_NVME_GB.\n"
         "  --pp N|auto                   Qwen4 MoE only: pipeline parallelism, N stages on N GPUs (--devices csv|all, default 0..N-1). Stage s runs a\n"
         "                                layer range and passes the 4H hyper-connection state to stage s+1 (P2P copy, pinned-host fallback). Gives\n"
         "                                capacity, not speed: stages run one after another. Output is bit-identical to --pp 1. Works with resident\n"
@@ -5860,6 +5865,10 @@ static int run_main(int argc, char** original_argv) {
     bool prefix_cache_enabled = true;
     bool check_updates = true;
     int64_t prefix_cache_mb = -1; // -1 => auto (min(4096 MiB, 25% MemAvailable) when >= 8 GiB free, else 0); N => min(N MiB, 25% MemAvailable)
+    bool prefix_cache_nvme_dir_set = false;
+    std::string prefix_cache_nvme_dir_arg;
+    bool prefix_cache_nvme_gb_set = false;
+    std::string prefix_cache_nvme_gb_arg;
     int kv_unified_flag = -1;     // -1 => auto (single GPU: ON unless --loop; --tp/--pp: ON when max_concurrent > 1); 0 => off; 1 => on
     bool kv_quant_explicit = false; // --kv-quant given: never auto-switch the KV dtype
     int64_t kv_pool_mb = 0;       // --kv-pool-mb <MiB> (0 => auto from free VRAM)
@@ -6076,6 +6085,14 @@ static int run_main(int argc, char** original_argv) {
             if (mb < 0 || mb > 262144) throw std::runtime_error("--prefix-cache-mb must be 0..262144");
             prefix_cache_mb = (int64_t)mb;
         }
+        else if (a == "--prefix-cache-nvme-dir") {
+            prefix_cache_nvme_dir_set = true;
+            prefix_cache_nvme_dir_arg = next_val(a, i);
+        }
+        else if (a == "--prefix-cache-nvme-gb") {
+            prefix_cache_nvme_gb_set = true;
+            prefix_cache_nvme_gb_arg = next_val(a, i);
+        }
         else if (a == "--no-think") { enable_thinking = false; default_reasoning_effort = ThinkEffort::Off; }
         else if (a == "--thinking-token-budget" && i + 1 < argc) {
             thinking_token_budget = parse_int(a, next_val(a, i));
@@ -6173,6 +6190,13 @@ static int run_main(int argc, char** original_argv) {
     if (dspark_k < 0) throw std::runtime_error("--dspark must be >= 0");
     if (bench_depth < 0) throw std::runtime_error("--bench-depth must be >= 0");
     if (prefill_chunk < 0 || prefill_chunk > 8192) throw std::runtime_error("--prefill-chunk must be in 0..8192 (0 = auto)");
+    const xe2::NvmePrefixCliOptions nvme_prefix_cli = xe2::resolve_nvme_prefix_cli(
+        prefix_cache_enabled,
+        prefix_cache_nvme_dir_set, prefix_cache_nvme_dir_arg,
+        prefix_cache_nvme_gb_set, prefix_cache_nvme_gb_arg);
+    if (nvme_prefix_cli.enabled) {
+        xe2::verify_nvme_prefix_dir_writable(nvme_prefix_cli.dir);
+    }
     {
         const char* reserve_env = std::getenv("XE_VRAM_RESERVE_MB");
         const bool use_env = vram_reserve_arg.empty() && reserve_env != nullptr;
@@ -6799,6 +6823,20 @@ static int run_main(int argc, char** original_argv) {
             hcfg.idle_exit_seconds = idle_exit_seconds;
             hcfg.version = XE_SERVE_VERSION;
             xe2::Q4PrefixCache prefix_cache(prefix_cache_enabled, prefix_cache_mb);
+            std::shared_ptr<xe2::NvmePrefixStore> nvme_store;
+            if (nvme_prefix_cli.enabled && prefix_cache.enabled() && prefix_cache.max_bytes() > 0) {
+                xe2::NvmePrefixConfig ncfg;
+                ncfg.dir = nvme_prefix_cli.dir;
+                ncfg.max_bytes = nvme_prefix_cli.max_bytes();
+                ncfg.kv_layout = kv_layout;
+                ncfg.model_identity_hash = xe2::compute_q4_model_identity_hash(
+                    model_dir, tp_engine.cfg_.num_layers, tp_engine.cfg_.hidden_size,
+                    tp_engine.cfg_.num_kv_heads, tp_engine.cfg_.head_dim, tp_engine.cfg_.vocab_size,
+                    tp_size, pp_size, tp_engine.ranks_[0]->has_loop_adapter() ? tp_engine.ranks_[0]->loop_depth() : 1,
+                    std::string(par_label) + "=" + std::to_string(par_size));
+                nvme_store = std::make_shared<xe2::NvmePrefixStore>(std::move(ncfg));
+                prefix_cache.attach_tier3(nvme_store);
+            }
             hcfg.prefix_cache = prefix_cache.enabled();
             hcfg.prefix_cache_bytes = [&prefix_cache] { return prefix_cache.cur_bytes(); };
             hcfg.prefix_cache_refusals = [&prefix_cache] { return prefix_cache.capture_refusal_stats(); };
@@ -6822,11 +6860,18 @@ static int run_main(int argc, char** original_argv) {
                     return vp->probe_image_tokens(b, n, gh, gw, nt, e);
                 };
             }
-            std::printf("[prefix-cache] %s (live-slot reuse%s)\n",
+            std::string t3_note;
+            if (nvme_store) {
+                t3_note = " + nvme tier3=" + nvme_prefix_cli.dir + " (quota=" +
+                          std::to_string(nvme_prefix_cli.max_gb) + " GiB, io=" +
+                          xe2::nvme_io_mode_name(nvme_store->io_mode()) + ")";
+            }
+            std::printf("[prefix-cache] %s (live-slot reuse%s%s)\n",
                         prefix_cache.enabled() ? "enabled" : "disabled",
                         (prefix_cache.enabled() && prefix_cache.max_bytes() > 0)
                             ? (" + host LRU budget=" + std::to_string(prefix_cache.max_bytes() >> 20) + " MiB").c_str()
-                            : (prefix_cache.enabled() ? " only, host LRU=0 MiB" : ""));
+                            : (prefix_cache.enabled() ? " only, host LRU=0 MiB" : ""),
+                        t3_note.c_str());
             if (max_concurrent > 1) {
                 Qwen4BatchScheduler<GroupT> sched(tp_engine, max_concurrent, chunk, mtp_k, eos_ids,
                                                   &prefix_cache, vision_enc.get(), decode_steps_per_prefill);
@@ -7280,6 +7325,20 @@ static int run_main(int argc, char** original_argv) {
             hcfg.max_concurrent = max_concurrent;
         hcfg.max_body_bytes = (size_t)max_body_mb * 1024ULL * 1024ULL;
             xe2::Q4PrefixCache prefix_cache(prefix_cache_enabled, prefix_cache_mb);
+            std::shared_ptr<xe2::NvmePrefixStore> nvme_store;
+            if (nvme_prefix_cli.enabled && prefix_cache.enabled() && prefix_cache.max_bytes() > 0) {
+                xe2::NvmePrefixConfig ncfg;
+                ncfg.dir = nvme_prefix_cli.dir;
+                ncfg.max_bytes = nvme_prefix_cli.max_bytes();
+                ncfg.kv_layout = kv_layout;
+                ncfg.model_identity_hash = xe2::compute_q4_model_identity_hash(
+                    model_dir, engine.cfg_.num_layers, engine.cfg_.hidden_size,
+                    engine.cfg_.num_kv_heads, engine.cfg_.head_dim, engine.cfg_.vocab_size,
+                    /*tp_size=*/1, /*pp_size=*/1, engine.has_loop_adapter() ? engine.loop_depth() : 1,
+                    "single");
+                nvme_store = std::make_shared<xe2::NvmePrefixStore>(std::move(ncfg));
+                prefix_cache.attach_tier3(nvme_store);
+            }
             hcfg.prefix_cache = prefix_cache.enabled();
             hcfg.prefix_cache_bytes = [&prefix_cache] { return prefix_cache.cur_bytes(); };
             hcfg.prefix_cache_refusals = [&prefix_cache] { return prefix_cache.capture_refusal_stats(); };
@@ -7303,11 +7362,18 @@ static int run_main(int argc, char** original_argv) {
                     return vp->probe_image_tokens(b, n, gh, gw, nt, e);
                 };
             }
-            std::printf("[prefix-cache] %s (live-slot reuse%s)\n",
+            std::string t3_note;
+            if (nvme_store) {
+                t3_note = " + nvme tier3=" + nvme_prefix_cli.dir + " (quota=" +
+                          std::to_string(nvme_prefix_cli.max_gb) + " GiB, io=" +
+                          xe2::nvme_io_mode_name(nvme_store->io_mode()) + ")";
+            }
+            std::printf("[prefix-cache] %s (live-slot reuse%s%s)\n",
                         prefix_cache.enabled() ? "enabled" : "disabled",
                         (prefix_cache.enabled() && prefix_cache.max_bytes() > 0)
                             ? (" + host LRU budget=" + std::to_string(prefix_cache.max_bytes() >> 20) + " MiB").c_str()
-                            : (prefix_cache.enabled() ? " only, host LRU=0 MiB" : ""));
+                            : (prefix_cache.enabled() ? " only, host LRU=0 MiB" : ""),
+                        t3_note.c_str());
             if (max_concurrent > 1) {
                 std::vector<std::unique_ptr<xe2::Qwen4DFlash2Drafter>> extra_dflash;
                 std::array<xe2::Qwen4DFlash2Drafter*, xe2::kSwarmMaxSlots> drafter_ptrs{};

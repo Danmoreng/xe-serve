@@ -77,6 +77,7 @@ SUITES = [
     cpp("test_moe_tiers_cpu", flags=["-pthread"]),
     cpp("test_moe_tile256_epilogue_cpu", flags=["-ffp-contract=off"]),
     cpp("test_ngram_nvme_cpu", flags=PTHREAD),
+    cpp("test_nvme_prefix_cache_cpu", flags=PTHREAD),
     cpp("test_ple_simd_cpu", opt=["-O3", "-Wall", "-Wextra", "-Werror"], flags=PTHREAD,
         env_runs=[{}, {"XE_PLE_SCALAR": "1"}]),
     cpp("test_prefill_glue_cpu", opt=["-O3", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"],
