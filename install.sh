@@ -6,10 +6,10 @@ set -euo pipefail
 # (reusing complete local kernels, building with ocloc+python3, or downloading
 # a compatible SHA-256-verified release pack), builds Release binary, and checks GPUs.
 
-# Release version and compatible prebuilt kernel pack (78 files across 26 modules, 0 B spill on bmg_g21 and bmg_g31 + SPIR-V).
-XE_SERVE_VERSION="v0.13.0"
-KERNEL_PACK_VERSION="v0.13.0"
-KERNELS_SHA256="bac8ed05589c986cc3af49465ce07518d579d123d595ac60506c1f350af26e2b"
+# Release version and compatible prebuilt kernel pack (78 files across 26 required modules, 0 B spill on bmg_g21 and bmg_g31 + SPIR-V).
+XE_SERVE_VERSION="v0.14.0"
+KERNEL_PACK_VERSION="v0.14.0"
+KERNELS_SHA256="70b8eace24ac5dc30058c26e9760c2d133448f8d7e6e29aa62af1023575b313c"
 INSTALL_BIN=0
 
 for arg in "$@"; do
@@ -84,7 +84,7 @@ for source in kernels/*.cl; do
   stem="${source##*/}"
   [[ " $OPTIONAL_KERNEL_STEMS " == *" ${stem%.cl} "* ]] || required_sources+=("$source")
 done
-SRC_SHA="v0.13.0-abi4:$(cat "${required_sources[@]}" kernels/build_all.sh | sha256sum | awk '{print $1}')"
+SRC_SHA="v0.14.0-abi1:$(cat "${required_sources[@]}" kernels/build_all.sh | sha256sum | awk '{print $1}')"
 if [ "$need_kernels" -eq 0 ]; then
   stamp_src="$(cat kernels/.src_sha256 2>/dev/null || true)"
   if [ "$stamp_src" != "$SRC_SHA" ]; then
@@ -142,7 +142,7 @@ download_kernels() {
 
 if [ "$need_kernels" -eq 1 ]; then
   if command -v ocloc >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
-    echo "==> Building all 25 Xe2 kernel modules locally with ocloc (0-spill verified)..."
+    echo "==> Building all 26 Xe2 kernel modules locally with ocloc (0-spill verified)..."
     if ONLY_STEMS="${KERNEL_STEMS// /,}" bash kernels/build_all.sh; then
       echo "$SRC_SHA" > kernels/.src_sha256
     else
