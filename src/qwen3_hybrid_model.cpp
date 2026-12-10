@@ -2395,8 +2395,12 @@ void Qwen3HybridEngine::enqueue_mtp_body(int M, int num_splits, bool from_target
 
     // Every catchup row contributes K/V, but only the last hidden row seeds the next draft.
     static const bool prune_catchup = env_flag_on("XE_Q3_MTP_PRUNE_CATCHUP");
-    const int first = prune_catchup && from_target_h && compute_lm_head &&
-                      M <= max_decode_batch_ ? M - 1 : 0;
+    // The W8 drafter uses the same integer projection chain at M=1 and M<=4.
+    // Keep the original row count for W4 drafters, which select different matmul paths.
+    const bool exact_catchup = mtp_layer_.attn_o_proj.bits == 8 && mtp_layer_.mlp_gate_up.bits == 8 &&
+                               mtp_layer_.mlp_down.bits == 8;
+    const int first = prune_catchup && exact_catchup && from_target_h && compute_lm_head &&
+                      M <= kMtpChainRows && M <= max_decode_batch_ ? M - 1 : 0;
     const void* query = row_ptr(d_q_, first, Hq * D);
     const void* gate = row_ptr(d_gate_, first, Hq * D);
     void* hidden = row_ptr(d_mtp_in_h_, first, H);
