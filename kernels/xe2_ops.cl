@@ -4121,12 +4121,12 @@ kernel void nh_mamba_conv_state_chunk_bf16(
 
 // Mamba-2 selective-state scan over M tokens, in token order, with the math of nh_mamba_ssm_step_bf16 per token
 // (same fma order per state element, same sub-group reduction), so y and the final state equal M step launches bit
-// for bit. Tokens are staged in blocks of 16: B, C, x and dt/dA of block b+1 are read into registers while block b
+// for bit. Tokens are staged in blocks of 32: B, C, x and dt/dA of block b+1 are read into registers while block b
 // runs from SLM (double-buffered, one barrier per block); softplus/exp run once per token, not once per channel.
 // Sub-group sg owns channels p = 64 * group_id(1) + 4 * sg + i (i < 4) and keeps their state slices
-// s[p][lane + 16 j] in registers; lane t of the sub-group collects y of block token t and stores it at block end.
-// Grid: (H, ceil(P / 64), 1), Local: (256, 1, 1). N % 16 == 0, N <= 128, P % 4 == 0.
-#define NHS_T 16                // tokens per staged block
+// s[p][lane + 16 j] in registers; lane l collects y of block tokens l and 16 + l and stores them at block end.
+// Grid: (H, ceil(P / 64), 1), Local: (256, 1, 1). N % 16 == 0, N <= 128, P % 4 == 0. SLM 40 KiB.
+#define NHS_T 32                // tokens per staged block
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void nh_mamba_ssm_chunk_bf16(
     global const ushort* restrict xbc,     // [M, xbc_stride] BF16 (conv output: x | B | C)
@@ -4140,9 +4140,9 @@ kernel void nh_mamba_ssm_chunk_bf16(
     const float dt_min, const float dt_max,
     const int xbc_stride, const int dt_stride, const int M
 ) {
-    local ushort b_s[2][NHS_T * 128];
-    local ushort c_s[2][NHS_T * 128];
-    local ushort x_s[2][NHS_T * 64];
+    local ushort b_s[2][NHS_T * 128] __attribute__((aligned(64)));
+    local ushort c_s[2][NHS_T * 128] __attribute__((aligned(64)));
+    local ushort x_s[2][NHS_T * 64] __attribute__((aligned(64)));
     local float  dt_s[2][NHS_T];
     local float  da_s[2][NHS_T];
     const int h = (int)get_group_id(0);
@@ -4166,33 +4166,74 @@ kernel void nh_mamba_ssm_chunk_bf16(
         for (int j = 0; j < 8; ++j) sr[i][j] = (p < P && j < nj) ? ssm[((long)h * P + p) * N + lane + 16 * j] : 0.0f;
     }
 
-    // Staging map: B / C segment lid -> token lid / n8, dims 8 * (lid % n8) .. +7; x: token lid >> 4, channels
-    // pbase + 4 * (lid & 15) .. +3; dt: sub-group 0, token = lane.
-    const int bt = lid / n8, bseg = lid - bt * n8;
-    const int xt = lid >> 4, xc = pbase + 4 * (lid & 15);
-    ushort8 rb = (ushort8)(0), rc = (ushort8)(0);
-    ushort4 rx = (ushort4)(0);
+    // Staging map, two slots q per work-item: B / C segment e = lid + 256 q -> token e / n8, dims 8 * (e % n8) .. +7;
+    // x: token e >> 4, channels pbase + 4 * (e & 15) .. +3; dt: sub-groups 0 and 1, token 16 * sg + lane.
+    ushort8 rb0 = (ushort8)(0), rc0 = (ushort8)(0), rb1 = (ushort8)(0), rc1 = (ushort8)(0);
+    ushort4 rx0 = (ushort4)(0), rx1 = (ushort4)(0);
     ushort  rdt = 0;
-    #define NHS_LOAD(T0) { \
-        const int _m = (T0) + bt; \
-        if (bt < NHS_T && _m < M) { \
-            global const ushort* _row = xbc + (long)_m * xbc_stride; \
-            rb = vload8(0, _row + boff + 8 * bseg); \
-            rc = vload8(0, _row + coff + 8 * bseg); \
+    #define NHS_LOAD1(T0, Q, RB, RC, RX) { \
+        const int _e = lid + 256 * (Q), _bt = _e / n8, _bs = _e - _bt * n8; \
+        if (_bt < NHS_T && (T0) + _bt < M) { \
+            global const ushort* _row = xbc + (long)((T0) + _bt) * xbc_stride; \
+            RB = vload8(0, _row + boff + 8 * _bs); \
+            RC = vload8(0, _row + coff + 8 * _bs); \
         } \
-        const int _mx = (T0) + xt; \
-        if (xc < P && _mx < M) rx = vload4(0, xbc + (long)_mx * xbc_stride + (long)h * P + xc); \
-        if (sg == 0 && (T0) + lane < M) rdt = dt_raw[(long)((T0) + lane) * dt_stride + h]; \
+        const int _xt = _e >> 4, _xc = pbase + 4 * (_e & 15); \
+        if (_xc < P && (T0) + _xt < M) RX = vload4(0, xbc + (long)((T0) + _xt) * xbc_stride + (long)h * P + _xc); \
+    }
+    #define NHS_LOAD(T0) { \
+        NHS_LOAD1(T0, 0, rb0, rc0, rx0) \
+        NHS_LOAD1(T0, 1, rb1, rc1, rx1) \
+        if (sg < NHS_T / 16 && (T0) + 16 * sg + lane < M) rdt = dt_raw[(long)((T0) + 16 * sg + lane) * dt_stride + h]; \
+    }
+    #define NHS_STORE1(BUF, Q, RB, RC, RX) { \
+        const int _e = lid + 256 * (Q), _bt = _e / n8, _bs = _e - _bt * n8; \
+        if (_bt < NHS_T) { vstore8(RB, 0, &b_s[BUF][_bt * N + 8 * _bs]); vstore8(RC, 0, &c_s[BUF][_bt * N + 8 * _bs]); } \
+        vstore4(RX, 0, &x_s[BUF][(_e >> 4) * 64 + 4 * (_e & 15)]); \
     }
     #define NHS_STORE(BUF) { \
-        if (bt < NHS_T) { vstore8(rb, 0, &b_s[BUF][bt * N + 8 * bseg]); vstore8(rc, 0, &c_s[BUF][bt * N + 8 * bseg]); } \
-        vstore4(rx, 0, &x_s[BUF][xt * 64 + 4 * (lid & 15)]); \
-        if (sg == 0) { \
+        NHS_STORE1(BUF, 0, rb0, rc0, rx0) \
+        NHS_STORE1(BUF, 1, rb1, rc1, rx1) \
+        if (sg < NHS_T / 16) { \
             const float _v = bf16_to_f32(rdt) + dtb; \
             float _dt = (_v > 20.0f) ? _v : log1p(exp(_v)); \
             _dt = fmin(fmax(_dt, dt_min), dt_max); \
-            dt_s[BUF][lane] = _dt; \
-            da_s[BUF][lane] = exp(_dt * negA); \
+            dt_s[BUF][16 * sg + lane] = _dt; \
+            da_s[BUF][16 * sg + lane] = exp(_dt * negA); \
+        } \
+    }
+    // One token t of buffer BUF; its y lands in lane t - T16 of YV. NJ is 8 (N = 128: straight-line code, so the
+    // compiler can interleave the 4 channels) or nj (guarded per state block).
+    #define NHS_TOKEN(BUF, T, T16, YV, NJ) { \
+        const float dt = dt_s[BUF][T], dA = da_s[BUF][T]; \
+        ushort8 _bb = (ushort8)(0), _cc = (ushort8)(0); \
+        if ((NJ) == 8) { \
+            _bb = intel_sub_group_block_read_us8(&b_s[BUF][(T) * N]); \
+            _cc = intel_sub_group_block_read_us8(&c_s[BUF][(T) * N]); \
+        } else { \
+            _Pragma("unroll") \
+            for (int j = 0; j < 8; ++j) if (j < (NJ)) { \
+                _bb[j] = b_s[BUF][(T) * N + lane + 16 * j]; _cc[j] = c_s[BUF][(T) * N + lane + 16 * j]; } \
+        } \
+        const ushort4 _xq = vload4(0, &x_s[BUF][(T) * 64 + 4 * sg]); \
+        float bv[8], cv[8]; \
+        _Pragma("unroll") \
+        for (int j = 0; j < 8; ++j) { bv[j] = bf16_to_f32(_bb[j]); cv[j] = bf16_to_f32(_cc[j]); } \
+        _Pragma("unroll") \
+        for (int i = 0; i < 4; ++i) { \
+            const float xv = bf16_to_f32(_xq[i]); \
+            const float dtx = dt * xv; \
+            float acc = 0.0f; \
+            _Pragma("unroll") \
+            for (int j = 0; j < 8; ++j) { \
+                if (j < (NJ)) { \
+                    const float sn = fma(sr[i][j], dA, dtx * bv[j]); \
+                    sr[i][j] = sn; \
+                    acc = fma(sn, cv[j], acc); \
+                } \
+            } \
+            acc = sub_group_reduce_add(acc); \
+            YV[i] = (lane == (T) - (T16)) ? fma(dsk, xv, acc) : YV[i]; \
         } \
     }
 
@@ -4202,40 +4243,29 @@ kernel void nh_mamba_ssm_chunk_bf16(
         barrier(CLK_LOCAL_MEM_FENCE);
         if (t0 + NHS_T < M) NHS_LOAD(t0 + NHS_T);
         const int nt = min(NHS_T, M - t0);
-        float yv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        for (int t = 0; t < nt; ++t) {
-            const float dt = dt_s[buf][t], dA = da_s[buf][t];
-            float bv[8], cv[8];
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                bv[j] = (j < nj) ? bf16_to_f32(b_s[buf][t * N + lane + 16 * j]) : 0.0f;
-                cv[j] = (j < nj) ? bf16_to_f32(c_s[buf][t * N + lane + 16 * j]) : 0.0f;
-            }
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const float xv = bf16_to_f32(x_s[buf][t * 64 + 4 * sg + i]);
-                const float dtx = dt * xv;
-                float acc = 0.0f;
-                #pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    if (j < nj) {
-                        const float sn = fma(sr[i][j], dA, dtx * bv[j]);
-                        sr[i][j] = sn;
-                        acc = fma(sn, cv[j], acc);
-                    }
-                }
-                acc = sub_group_reduce_add(acc);
-                if (lane == t) yv[i] = fma(dsk, xv, acc);
-            }
+        float ya[4] = {0.0f, 0.0f, 0.0f, 0.0f}, yb[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (nj == 8) {
+            for (int t = 0; t < min(nt, 16); ++t) NHS_TOKEN(buf, t, 0, ya, 8)
+            for (int t = 16; t < nt; ++t) NHS_TOKEN(buf, t, 16, yb, 8)
+        } else {
+            for (int t = 0; t < min(nt, 16); ++t) NHS_TOKEN(buf, t, 0, ya, nj)
+            for (int t = 16; t < nt; ++t) NHS_TOKEN(buf, t, 16, yb, nj)
         }
         const int p0 = pbase + 4 * sg;
-        if (lane < nt && p0 < P) {
-            vstore4((ushort4)(f32_to_bf16(yv[0]), f32_to_bf16(yv[1]), f32_to_bf16(yv[2]), f32_to_bf16(yv[3])), 0,
-                    y + (long)(t0 + lane) * H * P + (long)h * P + p0);
+        if (p0 < P) {
+            if (lane < nt)
+                vstore4((ushort4)(f32_to_bf16(ya[0]), f32_to_bf16(ya[1]), f32_to_bf16(ya[2]), f32_to_bf16(ya[3])), 0,
+                        y + (long)(t0 + lane) * H * P + (long)h * P + p0);
+            if (16 + lane < nt)
+                vstore4((ushort4)(f32_to_bf16(yb[0]), f32_to_bf16(yb[1]), f32_to_bf16(yb[2]), f32_to_bf16(yb[3])), 0,
+                        y + (long)(t0 + 16 + lane) * H * P + (long)h * P + p0);
         }
     }
+    #undef NHS_TOKEN
     #undef NHS_STORE
+    #undef NHS_STORE1
     #undef NHS_LOAD
+    #undef NHS_LOAD1
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
         const int p = pbase + 4 * sg + i;
