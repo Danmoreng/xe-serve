@@ -88,16 +88,17 @@ This table was checked against the `v0.13.1` integration-branch code, not copied
 | `--max-concurrent > 1` | startup error: one GPU, one sequence only |
 | `--tp` or `--pp` other than `1` | startup error |
 | explicit `--prefix-cache` or positive `--prefix-cache-mb` | startup error: no Mamba state snapshots (`--prefix-cache-mb 0` is only the zero/no-op spelling) |
-| `--dflash`, `--mtp-k`, `--loop`, `--ngram-table` | startup error: speculative decoding is not supported |
+| `--dflash`, `--mtp-k > 0`, `--loop`, `--ngram-table` | startup error: speculative decoding is not supported |
 | `--dflash2` or `--dspark` | startup error from the family/feature validation |
 | `--suffix-draft` | startup error: the Mamba state cannot rewind a rejected draft |
 | `--lora` / `XE_LORA` | startup error |
-| `--moe-cache-slots` | startup error: every expert is resident |
+| `--moe-cache-slots auto` or a positive slot count | startup error: every expert is resident (`off`/`0` is only the zero/no-op spelling) |
 | non-BF16 KV (`--kv-dtype` other than `bf16`, or `--kv-quant`) | startup error |
 | CLI `--image` | startup error: text-only model |
-| non-empty `tools` array | HTTP 400 before generation on OpenAI-shaped requests; Anthropic and Responses tool arrays are translated into the same refusal |
+| non-empty OpenAI `tools` array, or Anthropic/Responses tool entries that translation keeps as OpenAI function tools | HTTP 400 before generation: tool calling is unavailable for `nemotron_h` |
+| Anthropic server tools without `input_schema`, and Responses tool types other than `function`/`custom` | **not fail-closed as tools:** protocol translation skips them with a warning before family validation; if nothing else is kept, no tool-calling refusal occurs |
 | `tool` messages or assistant `tool_calls` | HTTP 400 before generation |
-| `tool_choice` | a required/function tool choice without a usable tools array is HTTP 400; inert `auto`/`none` without tools is accepted because it requests no tool use |
+| `tool_choice` | a required/function tool choice without a non-empty translated tools array is HTTP 400; inert `auto`/`none` without tools is accepted because it requests no tool use. Responses object types other than `function`/`custom` are treated as `auto` with a warning. |
 | OpenAI `image_url` content parts | HTTP 400 because this server is text-only |
 | Anthropic `image` blocks and Responses `input_image` | **not fail-closed in `v0.13.1`:** protocol translation replaces them with the text placeholder `[image omitted: model is text-only]`. Do not rely on image inputs being rejected on those two protocols. |
 
