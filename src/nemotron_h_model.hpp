@@ -6,7 +6,7 @@
 // Decode: one token per step through all layers (Mamba-2 conv + SSM state, BF16 KV for the attention layers, XeBit4
 // routed experts + int8_had128 everything else, BF16 lm_head), then a greedy argmax or the full FP32 logits.
 // Prompt: chunks of up to kMaxChunk tokens per pass (int8 linears as W8A16 XMX GEMMs, the Mamba conv and SSM scan
-// in token order inside one launch, causal prefill attention, routed experts sorted by expert into tiles of up to
+// in token order inside one launch, XMX causal prefill attention, routed experts sorted by expert into tiles of up to
 // kMoeTile (token, expert) pairs that each read their expert's weights once).
 // The recurrent state only moves forward: a call must continue the sequence (positions[0] == the next position) or
 // restart it at position 0. `serve` runs one request at a time on this engine: every request restarts at position 0.
@@ -57,7 +57,9 @@ public:
         X4Stack up, down;
     };
 
-    static constexpr int kMaxChunk = 1024;  // prompt rows per batched pass (scratch is sized for it)
+    // Prompt rows per batched pass (scratch is sized for it, about 0.9 GiB): 4,096 rows keep the int8 GEMMs and the
+    // expert tiles fuller than 1,024 (4K prompt 6,187 -> 7,184 tok/s on 1x B70, TS profile).
+    static constexpr int kMaxChunk = 4096;
     static constexpr int kMoeTile = 16;     // pairs per expert tile (NH_X4T_ROWS in kernels/qwen4_moe_kernels.cl)
     static constexpr int kBucketChunk = 2048;  // Q4_BUCKET_CHUNK in kernels/qwen4_moe_kernels.cl
 
@@ -82,7 +84,7 @@ public:
     void read_all_logits(float* dst, int rows);
 
 private:
-    ze_module_handle_t mod_xe2_ = nullptr, mod_moe_ = nullptr, mod_i8_ = nullptr, mod_i8_pre_ = nullptr;
+    ze_module_handle_t mod_xe2_ = nullptr, mod_moe_ = nullptr, mod_moe_pre_ = nullptr, mod_i8_ = nullptr, mod_i8_pre_ = nullptr;
     ze_kernel_handle_t k_embed_ = nullptr, k_rmsnorm_ = nullptr, k_add_rmsnorm_ = nullptr, k_fwht_ = nullptr,
                        k_i8_ = nullptr, k_conv_ = nullptr, k_ssm_ = nullptr, k_gnorm_ = nullptr, k_relu2_ = nullptr,
                        k_router_ = nullptr, k_up_ = nullptr, k_down_ = nullptr, k_qkv_store_ = nullptr, k_attn_ = nullptr,

@@ -145,6 +145,7 @@ SUITES = [
     # Python, standard library only.
     py("test_qwen4_flops_bytes"),  # skills/ FLOPs and weight-bytes calculator
     py("test_http_auth"),  # builds tests/http_mock_server.cpp itself; startup checks skip without build/xe-serve
+    py("test_nemotron_h_logit_gate_cpu"),  # manifest and decision rules of the NemotronH logit gate
     # Python, needs torch (CPU wheel), numpy and safetensors.
     py("test_repack_gptq_sym4_g64", "py-torch"),  # numpy only; runs in the job that installs numpy
     py("test_quantize_nemotron_h_xebit4", "py-torch"),
@@ -165,6 +166,7 @@ EXCLUDED = {
     "test_non_p2p_tp_host": "needs a GPU (Host-USM TP collectives)",
     "test_qwen4_qsa_top512": "needs a GPU (QSA top-512 radix selector)",
     "test_nemotron_h_chat_cpu": "needs a NemotronH model directory (its tokenizer.json and chat_template.jinja)",
+    "test_nemotron_h_logit_gate": "needs a GPU, a NemotronH xebit4_mixed checkpoint and the CPU reference logits",
     "test_nemotron_h_moe_gpu": "needs a GPU and the kernel pack (NemotronH XeBit4 relu^2 expert chain vs CPU reference)",
     "test_nemotron_h_ops_gpu": "needs a GPU and the kernel pack (NemotronH Mamba-2 / router / norm kernels vs CPU reference)",
     "test_argmax_stage1_gpu": "needs a GPU (argmax launch geometry on Level Zero)",

@@ -2982,6 +2982,195 @@ kernel void gemma4_attn_prefill_xmx_d512(
     }
 }
 
+// =========================================================================
+// GQA XMX FlashAttention prefill, D = 128, BF16 KV [max_seq, Hkv, 128], dense causal (NemotronH).
+// Derived from qsa3_prefill (qwen4_ops.cl): same K/V SLM operand layouts, pipeline and online softmax.
+// Grid: (ceil(M / 8), Hkv, 1), Local: (256, 1, 1) = 16 SGs = 16 GQA heads (Hq / Hkv <= 16; SGs past the
+// group run on zeros and store nothing). Each SG holds 8 query rows x all 128 dims of Q as 8 DPAS A
+// operands (unscaled BF16, exact) and 8 rows x 128 dims of O, so no partial-score exchange is needed.
+// Per 16-key tile: 8 QK DPAS, scores x (scale * log2 e) in FP32, online softmax in the exp2 domain,
+// P split into BF16 hi + lo, 16 PV DPAS. K and V are double-buffered in SLM (16 KiB), one barrier per tile:
+// after barrier i a SG stages K of tile i+2 and V of tile i+1. Work-groups run last rows first
+// (causal load balance).
+// =========================================================================
+#define NHX_KT 1024  // k_slm dwords per tile: 64 dim pairs x 16 keys
+#define NHX_VT 1024  // v_slm dwords per tile: 8 dim blocks x 8 key pairs x 16 dims
+
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void attn_prefill_gqa_xmx_d128(
+    global const ushort* restrict q_in,       // [M, Hq, 128] BF16
+    global const ushort* restrict k_cache,    // [max_seq, Hkv, 128] BF16
+    global const ushort* restrict v_cache,    // [max_seq, Hkv, 128] BF16
+    global const int*    restrict positions,  // [M], contiguous ascending
+    global ushort*       restrict out_direct, // [M, Hq, 128]
+    const int M,
+    const int Hq,
+    const int Hkv,
+    const float scale
+) {
+    local uint k_slm[2 * NHX_KT] __attribute__((aligned(64)));   // 8 KiB
+    local uint v_slm[2 * NHX_VT] __attribute__((aligned(64)));   // 8 KiB
+
+    const int wg_q  = (int)get_num_groups(0) - 1 - (int)get_group_id(0);
+    const int hk    = (int)get_group_id(1);
+    const int sg    = (int)get_sub_group_id();         // 0..15 = GQA head
+    const int lane  = (int)get_sub_group_local_id();   // 0..15
+    const int gqa_n = Hq / Hkv;
+    const int hvalid = sg < gqa_n;
+    const int hq    = hk * gqa_n + sg;
+    const int m0    = wg_q * 8;
+    const int q_cnt = min(8, M - m0);
+    const ulong kv_tok = (ulong)Hkv * 128;    // ushorts per token
+    const int vp    = sg & 7;                 // V staging: key pair (keys 2vp, 2vp+1)
+    const int vh    = sg >> 3;                // V staging: D-half (4 dim blocks)
+    const float qk_scale = scale * 1.4426950408889634f;
+
+    const int pos_l = (lane < q_cnt) ? positions[m0 + lane] : -1;
+    int8 pr;
+    pr.s0 = sub_group_broadcast(pos_l, 0); pr.s1 = sub_group_broadcast(pos_l, 1);
+    pr.s2 = sub_group_broadcast(pos_l, 2); pr.s3 = sub_group_broadcast(pos_l, 3);
+    pr.s4 = sub_group_broadcast(pos_l, 4); pr.s5 = sub_group_broadcast(pos_l, 5);
+    pr.s6 = sub_group_broadcast(pos_l, 6); pr.s7 = sub_group_broadcast(pos_l, 7);
+    const int pos_last = sub_group_broadcast(pos_l, q_cnt - 1);
+    const int pos_min  = sub_group_reduce_min((lane < q_cnt) ? pos_l : INT_MAX);
+    const uint inv_rows = (0xFFu << q_cnt) & 0xFFu;   // rows past M: never stored, so never masked
+
+    // Q (8 rows x 128 dims) as 8 DPAS A operands: qKK.sR = Q[R][16*KK + lane].
+    short8 q0 = (short8)(0), q1 = (short8)(0), q2 = (short8)(0), q3 = (short8)(0);
+    short8 q4 = (short8)(0), q5 = (short8)(0), q6 = (short8)(0), q7 = (short8)(0);
+    if (hvalid) {
+        #define NHX_LOAD_Q_ROW(R) if ((R) < q_cnt) { \
+            const ushort8 _nv = intel_sub_group_block_read_us8(q_in + ((long)(m0 + (R)) * Hq + hq) * 128); \
+            q0.s##R = (short)_nv.s0; q1.s##R = (short)_nv.s1; q2.s##R = (short)_nv.s2; q3.s##R = (short)_nv.s3; \
+            q4.s##R = (short)_nv.s4; q5.s##R = (short)_nv.s5; q6.s##R = (short)_nv.s6; q7.s##R = (short)_nv.s7; \
+        }
+        NHX_LOAD_Q_ROW(0) NHX_LOAD_Q_ROW(1) NHX_LOAD_Q_ROW(2) NHX_LOAD_Q_ROW(3)
+        NHX_LOAD_Q_ROW(4) NHX_LOAD_Q_ROW(5) NHX_LOAD_Q_ROW(6) NHX_LOAD_Q_ROW(7)
+        #undef NHX_LOAD_Q_ROW
+    }
+
+    const int k_end   = pos_last + 1;
+    const int n_tiles = (k_end + 15) >> 4;
+
+    // SG sg stages dim pairs 4*sg..4*sg+3 of all 16 keys of K (lane = key), and key pair vp of
+    // D-half vh of V. An empty slot keeps the previous contents: its row mask is 0.
+    uint4   kr = (uint4)(0u);
+    ushort4 va = (ushort4)(0), vb = (ushort4)(0);
+    global const ushort* kc = k_cache + hk * 128 + sg * 8;
+    global const ushort* vc = v_cache + hk * 128 + vh * 64;
+    #define NHX_LOAD_K(TL) { \
+        if ((TL) >= 0) kr = vload4(0, (global const uint*)(kc + (ulong)(uint)(TL) * kv_tok)); \
+    }
+    #define NHX_LOAD_V(TL) { \
+        const int _nta = sub_group_broadcast((TL), 2 * vp); \
+        const int _ntb = sub_group_broadcast((TL), 2 * vp + 1); \
+        va = (_nta >= 0) ? intel_sub_group_block_read_us4(vc + (ulong)(uint)_nta * kv_tok) : (ushort4)(0); \
+        vb = (_ntb >= 0) ? intel_sub_group_block_read_us4(vc + (ulong)(uint)_ntb * kv_tok) : (ushort4)(0); \
+    }
+    #define NHX_STORE_K(B) intel_sub_group_block_write4(k_slm + (B) * NHX_KT + sg * 64, kr);
+    #define NHX_STORE_V(B) { \
+        local uint* _nvs = v_slm + (B) * NHX_VT + vh * 512 + vp * 16; \
+        intel_sub_group_block_write(_nvs +   0, as_uint((ushort2)(va.s0, vb.s0))); \
+        intel_sub_group_block_write(_nvs + 128, as_uint((ushort2)(va.s1, vb.s1))); \
+        intel_sub_group_block_write(_nvs + 256, as_uint((ushort2)(va.s2, vb.s2))); \
+        intel_sub_group_block_write(_nvs + 384, as_uint((ushort2)(va.s3, vb.s3))); \
+    }
+    #define NHX_TILE(J, TOK, AM) { \
+        TOK = g4x_tile_token_dense((J), lane, k_end); \
+        AM  = g4x_tile_mask_dense((J), TOK, pr, pos_min); \
+    }
+
+    int t0, t1, t2, t3;
+    uint am0, am1, am2, am3;
+    NHX_TILE(0, t0, am0);
+    NHX_TILE(1, t1, am1);
+    NHX_TILE(2, t2, am2);
+    NHX_TILE(3, t3, am3);
+    NHX_LOAD_K(t0); NHX_STORE_K(0);
+    NHX_LOAD_K(t1); NHX_STORE_K(1);
+    NHX_LOAD_V(t0); NHX_STORE_V(0);
+    NHX_LOAD_K(t2);
+    NHX_LOAD_V(t1);
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    float8 o0 = (float8)(0.0f), o1 = (float8)(0.0f), o2 = (float8)(0.0f), o3 = (float8)(0.0f);
+    float8 o4 = (float8)(0.0f), o5 = (float8)(0.0f), o6 = (float8)(0.0f), o7 = (float8)(0.0f);
+    float8 lp    = (float8)(0.0f);
+    float8 m_max = (float8)(-1e29f);
+
+    for (int i = 0; i < n_tiles; ++i) {
+        const int cur = i & 1;
+        float8 sc = (float8)(0.0f);
+        if (hvalid) {
+            local const uint* kb = k_slm + cur * NHX_KT;
+            #define NHX_QK(N) sc = intel_sub_group_bf16_bf16_matrix_mad_k16(q##N, as_int8(intel_sub_group_block_read8(kb + 128 * N)), sc);
+            NHX_QK(0) NHX_QK(1) NHX_QK(2) NHX_QK(3) NHX_QK(4) NHX_QK(5) NHX_QK(6) NHX_QK(7)
+            #undef NHX_QK
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        NHX_STORE_K(cur);            // tile i+2
+        NHX_LOAD_K(t3);              // tile i+3
+        NHX_STORE_V(cur ^ 1);        // tile i+1
+        NHX_LOAD_V(t2);              // tile i+2
+        if (hvalid) {
+            sc *= qk_scale;
+            if (sub_group_ballot((am0 | inv_rows) != 0xFFu).x != 0u) {
+                #define NHX_MASK_ROW(R) sc.s##R = ((am0 >> (R)) & 1u) ? sc.s##R : -1e30f;
+                NHX_MASK_ROW(0) NHX_MASK_ROW(1) NHX_MASK_ROW(2) NHX_MASK_ROW(3)
+                NHX_MASK_ROW(4) NHX_MASK_ROW(5) NHX_MASK_ROW(6) NHX_MASK_ROW(7)
+                #undef NHX_MASK_ROW
+            }
+            const int inc = (sc.s0 > m_max.s0) | (sc.s1 > m_max.s1) | (sc.s2 > m_max.s2) | (sc.s3 > m_max.s3) |
+                            (sc.s4 > m_max.s4) | (sc.s5 > m_max.s5) | (sc.s6 > m_max.s6) | (sc.s7 > m_max.s7);
+            if (sub_group_ballot(inc != 0).x != 0u) {
+                float8 nm;
+                nm.s0 = fmax(m_max.s0, sub_group_reduce_max(sc.s0)); nm.s1 = fmax(m_max.s1, sub_group_reduce_max(sc.s1));
+                nm.s2 = fmax(m_max.s2, sub_group_reduce_max(sc.s2)); nm.s3 = fmax(m_max.s3, sub_group_reduce_max(sc.s3));
+                nm.s4 = fmax(m_max.s4, sub_group_reduce_max(sc.s4)); nm.s5 = fmax(m_max.s5, sub_group_reduce_max(sc.s5));
+                nm.s6 = fmax(m_max.s6, sub_group_reduce_max(sc.s6)); nm.s7 = fmax(m_max.s7, sub_group_reduce_max(sc.s7));
+                const float8 al = select((float8)(1.0f), native_exp2(m_max - nm), isgreater(nm, m_max));
+                m_max = nm;
+                o0 *= al; o1 *= al; o2 *= al; o3 *= al;
+                o4 *= al; o5 *= al; o6 *= al; o7 *= al;
+                lp *= al;
+            }
+            const float8 p = native_exp2(sc - m_max);   // masked keys: exp2(<= -9e29) = 0
+            lp += p;
+            // P = hi + lo as two BF16 operands (16 mantissa bits): PV matches FP32 P to ~2^-17 relative.
+            const ushort8 ph = intel_convert_bfloat168_as_ushort8(p);
+            const short8 pb = as_short8(ph);
+            const short8 pl = as_short8(intel_convert_bfloat168_as_ushort8(p - as_float8(convert_uint8(ph) << 16)));
+            local const uint* vb_ = v_slm + cur * NHX_VT;
+            #define NHX_PV(N) { const int8 _nvb = as_int8(intel_sub_group_block_read8(vb_ + 128 * N)); \
+                o##N = intel_sub_group_bf16_bf16_matrix_mad_k16(pb, _nvb, o##N); \
+                o##N = intel_sub_group_bf16_bf16_matrix_mad_k16(pl, _nvb, o##N); }
+            NHX_PV(0) NHX_PV(1) NHX_PV(2) NHX_PV(3) NHX_PV(4) NHX_PV(5) NHX_PV(6) NHX_PV(7)
+            #undef NHX_PV
+        }
+        am0 = am1; am1 = am2; am2 = am3;
+        t2 = t3;
+        NHX_TILE(i + 4, t3, am3);
+    }
+    #undef NHX_TILE
+    #undef NHX_STORE_V
+    #undef NHX_STORE_K
+    #undef NHX_LOAD_V
+    #undef NHX_LOAD_K
+
+    if (hvalid) {
+        #define NHX_STORE_ROW(R) if ((R) < q_cnt) { \
+            const float _nl = sub_group_reduce_add(lp.s##R); \
+            const float _ni = (_nl > 0.0f) ? (1.0f / _nl) : 0.0f; \
+            intel_sub_group_block_write_us8(out_direct + ((long)(m0 + (R)) * Hq + hq) * 128, (ushort8)( \
+                f32_to_bf16(o0.s##R * _ni), f32_to_bf16(o1.s##R * _ni), f32_to_bf16(o2.s##R * _ni), f32_to_bf16(o3.s##R * _ni), \
+                f32_to_bf16(o4.s##R * _ni), f32_to_bf16(o5.s##R * _ni), f32_to_bf16(o6.s##R * _ni), f32_to_bf16(o7.s##R * _ni))); \
+        }
+        NHX_STORE_ROW(0) NHX_STORE_ROW(1) NHX_STORE_ROW(2) NHX_STORE_ROW(3)
+        NHX_STORE_ROW(4) NHX_STORE_ROW(5) NHX_STORE_ROW(6) NHX_STORE_ROW(7)
+        #undef NHX_STORE_ROW
+    }
+}
+
 // Gemma-4 E4B PLE projection on XMX for prefill (M > 8): out[m][n] = bf16(bf16(sum_k in[m][k] * W[n][k]) * scale),
 // the rounding of gemma4_ple_project_bf16 with FP32 DPAS accumulation. Same tiling as lm_head_bf16_xmx_f32.
 // Grid: (ceil(N / 128), ceil(M / 16), 1), Local: (64, 1, 1); K % 32 == 0, N % 32 == 0.
@@ -3886,8 +4075,11 @@ kernel void nh_router_sigmoid_topk(
 
 // Causal depthwise conv + bias + SiLU over M tokens. Row m reads its K-1 left neighbours from x (rows m-K+1..m-1)
 // or, before the chunk start, from `state` (row K-1+src). `state` is not written; run
-// nh_mamba_conv_state_chunk_bf16 after this kernel.
-// Grid: (ceil(C / 256), M, 1), Local: (256, 1, 1)
+// nh_mamba_conv_state_chunk_bf16 after this kernel. Each work-item walks NHC_T consecutive tokens of one channel
+// with the last K-1 inputs in registers (one x read per token; weights and bias read once); the per-token
+// arithmetic is that of nh_mamba_conv_silu_step_bf16. K <= 8.
+// Grid: (ceil(C / 256), ceil(M / NHC_T), 1), Local: (256, 1, 1)
+#define NHC_T 32
 kernel void nh_mamba_conv_silu_chunk_bf16(
     global const ushort* restrict x,      // [M, x_stride] BF16 (first C columns: the xBC slice)
     global const ushort* restrict state,  // [K-1, C] BF16 (history before row 0, oldest first)
@@ -3896,19 +4088,34 @@ kernel void nh_mamba_conv_silu_chunk_bf16(
     global ushort*       restrict out,    // [M, C] BF16
     const int C,
     const int K,
-    const int x_stride
+    const int x_stride,
+    const int M
 ) {
     const int c = (int)get_global_id(0);
-    const int m = (int)get_group_id(1);
+    const int m0 = (int)get_group_id(1) * NHC_T;
     if (c >= C) return;
-    float acc = bf16_to_f32(bias[c]);
-    for (int j = 0; j < K - 1; ++j) {
-        const int src = m - (K - 1) + j;
-        const ushort hv = (src >= 0) ? x[(long)src * x_stride + c] : state[(long)(K - 1 + src) * C + c];
-        acc = fma(bf16_to_f32(w[(long)c * K + j]), bf16_to_f32(hv), acc);
+    float wv[8], hv[8];                            // hv[j]: input of row m - (K-1) + j, j < K-1
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        wv[j] = (j < K) ? bf16_to_f32(w[(long)c * K + j]) : 0.0f;
+        const int src = m0 - (K - 1) + j;
+        hv[j] = (j < K - 1) ? bf16_to_f32((src >= 0) ? x[(long)src * x_stride + c] : state[(long)(K - 1 + src) * C + c]) : 0.0f;
     }
-    acc = fma(bf16_to_f32(w[(long)c * K + K - 1]), bf16_to_f32(x[(long)m * x_stride + c]), acc);
-    out[(long)m * C + c] = f32_to_bf16(acc / (1.0f + exp(-acc)));
+    const float b = bf16_to_f32(bias[c]);
+    const int m_end = min(m0 + NHC_T, M);
+    for (int m = m0; m < m_end; ++m) {
+        const float xv = bf16_to_f32(x[(long)m * x_stride + c]);
+        float acc = b;
+        #pragma unroll
+        for (int j = 0; j < 7; ++j) if (j < K - 1) acc = fma(wv[j], hv[j], acc);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) if (j == K - 1) acc = fma(wv[j], xv, acc);
+        out[(long)m * C + c] = f32_to_bf16(acc / (1.0f + exp(-acc)));
+        #pragma unroll
+        for (int j = 0; j < 6; ++j) if (j < K - 2) hv[j] = hv[j + 1];
+        #pragma unroll
+        for (int j = 0; j < 7; ++j) if (j == K - 2) hv[j] = xv;
+    }
 }
 
 // Conv history after M tokens: state row j <- token M-(K-1)+j (from x, or the old state row M+j before the chunk).
@@ -3930,9 +4137,14 @@ kernel void nh_mamba_conv_state_chunk_bf16(
     }
 }
 
-// Mamba-2 selective-state scan over M tokens, in token order, with the math of nh_mamba_ssm_step_bf16 per token.
-// The work-item keeps its 16-lane slice of s[h][p][:] in registers for the whole chunk (N <= 128).
-// Grid: (H, P / 8, 1), Local: (128, 1, 1)
+// Mamba-2 selective-state scan over M tokens, in token order, with the math of nh_mamba_ssm_step_bf16 per token
+// (same fma order per state element, same sub-group reduction), so y and the final state equal M step launches bit
+// for bit. Tokens are staged in blocks of 32: B, C, x and dt/dA of block b+1 are read into registers while block b
+// runs from SLM (double-buffered, one barrier per block); softplus/exp run once per token, not once per channel.
+// Sub-group sg owns channels p = 64 * group_id(1) + 4 * sg + i (i < 4) and keeps their state slices
+// s[p][lane + 16 j] in registers; lane l collects y of block tokens l and 16 + l and stores them at block end.
+// Grid: (H, ceil(P / 64), 1), Local: (256, 1, 1). N % 16 == 0, N <= 128, P % 4 == 0. SLM 40 KiB.
+#define NHS_T 32                // tokens per staged block
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void nh_mamba_ssm_chunk_bf16(
     global const ushort* restrict xbc,     // [M, xbc_stride] BF16 (conv output: x | B | C)
@@ -3946,44 +4158,138 @@ kernel void nh_mamba_ssm_chunk_bf16(
     const float dt_min, const float dt_max,
     const int xbc_stride, const int dt_stride, const int M
 ) {
+    local ushort b_s[2][NHS_T * 128] __attribute__((aligned(64)));
+    local ushort c_s[2][NHS_T * 128] __attribute__((aligned(64)));
+    local ushort x_s[2][NHS_T * 64] __attribute__((aligned(64)));
+    local float  dt_s[2][NHS_T];
+    local float  da_s[2][NHS_T];
     const int h = (int)get_group_id(0);
-    const int p = (int)get_group_id(1) * 8 + (int)get_sub_group_id();
+    const int lid = (int)get_local_id(0);
+    const int sg = (int)get_sub_group_id();
     const int lane = (int)get_sub_group_local_id();
-    if (p >= P) return;
+    const int pbase = (int)get_group_id(1) * 64;
     const int nj = N >> 4;
+    const int n8 = N >> 3;                       // ushort8 segments per B / C row
     const float dtb = bf16_to_f32(dt_bias[h]);
     const float negA = -exp(bf16_to_f32(A_log[h]));
     const float dsk = bf16_to_f32(Dskip[h]);
     const int g = h / (H / G);
-    global float* s = ssm + ((long)h * P + p) * N;
-    float sr[8];
+    const long boff = (long)H * P + (long)g * N, coff = (long)H * P + (long)G * N + (long)g * N;
+
+    float sr[4][8];
     #pragma unroll
-    for (int j = 0; j < 8; ++j) sr[j] = (j < nj) ? s[lane + 16 * j] : 0.0f;
-    for (int m = 0; m < M; ++m) {
-        const float v = bf16_to_f32(dt_raw[(long)m * dt_stride + h]) + dtb;
-        float dt = (v > 20.0f) ? v : log1p(exp(v));
-        dt = fmin(fmax(dt, dt_min), dt_max);
-        const float dA = exp(dt * negA);
-        global const ushort* row = xbc + (long)m * xbc_stride;
-        const float xv = bf16_to_f32(row[(long)h * P + p]);
-        global const ushort* Bg = row + (long)H * P + (long)g * N;
-        global const ushort* Cg = row + (long)H * P + (long)G * N + (long)g * N;
-        const float dtx = dt * xv;
-        float acc = 0.0f;
+    for (int i = 0; i < 4; ++i) {
+        const int p = pbase + 4 * sg + i;
         #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            if (j < nj) {
-                const int n = lane + 16 * j;
-                const float sn = fma(sr[j], dA, dtx * bf16_to_f32(Bg[n]));
-                sr[j] = sn;
-                acc = fma(sn, bf16_to_f32(Cg[n]), acc);
-            }
-        }
-        acc = sub_group_reduce_add(acc);
-        if (lane == 0) y[(long)m * H * P + (long)h * P + p] = f32_to_bf16(fma(dsk, xv, acc));
+        for (int j = 0; j < 8; ++j) sr[i][j] = (p < P && j < nj) ? ssm[((long)h * P + p) * N + lane + 16 * j] : 0.0f;
     }
+
+    // Staging map, two slots q per work-item: B / C segment e = lid + 256 q -> token e / n8, dims 8 * (e % n8) .. +7;
+    // x: token e >> 4, channels pbase + 4 * (e & 15) .. +3; dt: sub-groups 0 and 1, token 16 * sg + lane.
+    ushort8 rb0 = (ushort8)(0), rc0 = (ushort8)(0), rb1 = (ushort8)(0), rc1 = (ushort8)(0);
+    ushort4 rx0 = (ushort4)(0), rx1 = (ushort4)(0);
+    ushort  rdt = 0;
+    #define NHS_LOAD1(T0, Q, RB, RC, RX) { \
+        const int _e = lid + 256 * (Q), _bt = _e / n8, _bs = _e - _bt * n8; \
+        if (_bt < NHS_T && (T0) + _bt < M) { \
+            global const ushort* _row = xbc + (long)((T0) + _bt) * xbc_stride; \
+            RB = vload8(0, _row + boff + 8 * _bs); \
+            RC = vload8(0, _row + coff + 8 * _bs); \
+        } \
+        const int _xt = _e >> 4, _xc = pbase + 4 * (_e & 15); \
+        if (_xc < P && (T0) + _xt < M) RX = vload4(0, xbc + (long)((T0) + _xt) * xbc_stride + (long)h * P + _xc); \
+    }
+    #define NHS_LOAD(T0) { \
+        NHS_LOAD1(T0, 0, rb0, rc0, rx0) \
+        NHS_LOAD1(T0, 1, rb1, rc1, rx1) \
+        if (sg < NHS_T / 16 && (T0) + 16 * sg + lane < M) rdt = dt_raw[(long)((T0) + 16 * sg + lane) * dt_stride + h]; \
+    }
+    #define NHS_STORE1(BUF, Q, RB, RC, RX) { \
+        const int _e = lid + 256 * (Q), _bt = _e / n8, _bs = _e - _bt * n8; \
+        if (_bt < NHS_T) { vstore8(RB, 0, &b_s[BUF][_bt * N + 8 * _bs]); vstore8(RC, 0, &c_s[BUF][_bt * N + 8 * _bs]); } \
+        vstore4(RX, 0, &x_s[BUF][(_e >> 4) * 64 + 4 * (_e & 15)]); \
+    }
+    #define NHS_STORE(BUF) { \
+        NHS_STORE1(BUF, 0, rb0, rc0, rx0) \
+        NHS_STORE1(BUF, 1, rb1, rc1, rx1) \
+        if (sg < NHS_T / 16) { \
+            const float _v = bf16_to_f32(rdt) + dtb; \
+            float _dt = (_v > 20.0f) ? _v : log1p(exp(_v)); \
+            _dt = fmin(fmax(_dt, dt_min), dt_max); \
+            dt_s[BUF][16 * sg + lane] = _dt; \
+            da_s[BUF][16 * sg + lane] = exp(_dt * negA); \
+        } \
+    }
+    // One token t of buffer BUF; its y lands in lane t - T16 of YV. NJ is 8 (N = 128: straight-line code, so the
+    // compiler can interleave the 4 channels) or nj (guarded per state block).
+    #define NHS_TOKEN(BUF, T, T16, YV, NJ) { \
+        const float dt = dt_s[BUF][T], dA = da_s[BUF][T]; \
+        ushort8 _bb = (ushort8)(0), _cc = (ushort8)(0); \
+        if ((NJ) == 8) { \
+            _bb = intel_sub_group_block_read_us8(&b_s[BUF][(T) * N]); \
+            _cc = intel_sub_group_block_read_us8(&c_s[BUF][(T) * N]); \
+        } else { \
+            _Pragma("unroll") \
+            for (int j = 0; j < 8; ++j) if (j < (NJ)) { \
+                _bb[j] = b_s[BUF][(T) * N + lane + 16 * j]; _cc[j] = c_s[BUF][(T) * N + lane + 16 * j]; } \
+        } \
+        const ushort4 _xq = vload4(0, &x_s[BUF][(T) * 64 + 4 * sg]); \
+        float bv[8], cv[8]; \
+        _Pragma("unroll") \
+        for (int j = 0; j < 8; ++j) { bv[j] = bf16_to_f32(_bb[j]); cv[j] = bf16_to_f32(_cc[j]); } \
+        _Pragma("unroll") \
+        for (int i = 0; i < 4; ++i) { \
+            const float xv = bf16_to_f32(_xq[i]); \
+            const float dtx = dt * xv; \
+            float acc = 0.0f; \
+            _Pragma("unroll") \
+            for (int j = 0; j < 8; ++j) { \
+                if (j < (NJ)) { \
+                    const float sn = fma(sr[i][j], dA, dtx * bv[j]); \
+                    sr[i][j] = sn; \
+                    acc = fma(sn, cv[j], acc); \
+                } \
+            } \
+            acc = sub_group_reduce_add(acc); \
+            YV[i] = (lane == (T) - (T16)) ? fma(dsk, xv, acc) : YV[i]; \
+        } \
+    }
+
+    NHS_LOAD(0);
+    for (int t0 = 0, buf = 0; t0 < M; t0 += NHS_T, buf ^= 1) {
+        NHS_STORE(buf);
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (t0 + NHS_T < M) NHS_LOAD(t0 + NHS_T);
+        const int nt = min(NHS_T, M - t0);
+        float ya[4] = {0.0f, 0.0f, 0.0f, 0.0f}, yb[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (nj == 8) {
+            for (int t = 0; t < min(nt, 16); ++t) NHS_TOKEN(buf, t, 0, ya, 8)
+            for (int t = 16; t < nt; ++t) NHS_TOKEN(buf, t, 16, yb, 8)
+        } else {
+            for (int t = 0; t < min(nt, 16); ++t) NHS_TOKEN(buf, t, 0, ya, nj)
+            for (int t = 16; t < nt; ++t) NHS_TOKEN(buf, t, 16, yb, nj)
+        }
+        const int p0 = pbase + 4 * sg;
+        if (p0 < P) {
+            if (lane < nt)
+                vstore4((ushort4)(f32_to_bf16(ya[0]), f32_to_bf16(ya[1]), f32_to_bf16(ya[2]), f32_to_bf16(ya[3])), 0,
+                        y + (long)(t0 + lane) * H * P + (long)h * P + p0);
+            if (16 + lane < nt)
+                vstore4((ushort4)(f32_to_bf16(yb[0]), f32_to_bf16(yb[1]), f32_to_bf16(yb[2]), f32_to_bf16(yb[3])), 0,
+                        y + (long)(t0 + 16 + lane) * H * P + (long)h * P + p0);
+        }
+    }
+    #undef NHS_TOKEN
+    #undef NHS_STORE
+    #undef NHS_STORE1
+    #undef NHS_LOAD
+    #undef NHS_LOAD1
     #pragma unroll
-    for (int j = 0; j < 8; ++j) if (j < nj) s[lane + 16 * j] = sr[j];
+    for (int i = 0; i < 4; ++i) {
+        const int p = pbase + 4 * sg + i;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) if (p < P && j < nj) ssm[((long)h * P + p) * N + lane + 16 * j] = sr[i][j];
+    }
 }
 
 // =========================================================================

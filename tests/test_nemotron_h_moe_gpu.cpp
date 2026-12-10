@@ -5,7 +5,7 @@
 // verify shapes M = 1..16, real geometry (H = 2688, I = 1856 padded to Ip = 1920, E = 128, top_k = 6):
 //   qwen4_fwht128_bf16 (K = H) -> nh_moe_x4_up_relu2_prerot -> qwen4_fwht128_bf16 (K = Ip) -> qwen4_moe_x4_down_red_prerot
 // and the prompt-chunk chain (pairs sorted by expert into 16-pair tiles; sorted rows checked in pair order via InvPerm):
-//   qwen4_moe_bucket_slm_hist/scatter -> nh_moe_x4_up_relu2_xmx_tile -> qwen4_fwht128_bf16 -> nh_moe_x4_down_xmx_tile
+//   qwen4_moe_bucket_slm_hist/scatter -> nh_pf_moe_x4_up_relu2_xmx_t64 -> qwen4_fwht128_bf16 -> nh_pf_moe_x4_down_xmx_t64
 //   -> nh_moe_reduce_sorted_bf16
 // Synthetic random weights, no checkpoint needed. Each kernel is checked on its own GPU input against a double-precision
 // CPU reference. The FP32 accumulation on the GPU is allowed to differ from the double value by at most
@@ -14,7 +14,7 @@
 // and every row of an M-row batch is bit-identical to the same row run alone (exact-row rule).
 //
 //   cmake --build build --target test_nemotron_h_moe_gpu
-//   flock /tmp/xe-gpu1.lock build/test_nemotron_h_moe_gpu <kernel_dir> [device_idx=1]
+//   flock /tmp/xe-gpu<N>.lock build/test_nemotron_h_moe_gpu <kernel_dir> [device_idx=1]
 #include "../src/hadamard_signs.hpp"
 #include "../src/l0_runtime.hpp"
 #include "../src/nemotron_h_layout.hpp"
@@ -150,8 +150,9 @@ int main(int argc, char** argv) {
     ze_kernel_handle_t k_down = rt.get_kernel(mod, "qwen4_moe_x4_down_red_prerot");
     ze_kernel_handle_t k_hist = rt.get_kernel(mod, "qwen4_moe_bucket_slm_hist");
     ze_kernel_handle_t k_scat = rt.get_kernel(mod, "qwen4_moe_bucket_slm_scatter");
-    ze_kernel_handle_t k_up_t = rt.get_kernel(mod, "nh_moe_x4_up_relu2_xmx_tile");
-    ze_kernel_handle_t k_down_t = rt.get_kernel(mod, "nh_moe_x4_down_xmx_tile");
+    auto mod_pf = rt.load_module(kdir, "qwen4_moe_kernels");  // 256-GRF build: the prompt-chunk expert tiles
+    ze_kernel_handle_t k_up_t = rt.get_kernel(mod_pf, "nh_pf_moe_x4_up_relu2_xmx_t64");
+    ze_kernel_handle_t k_down_t = rt.get_kernel(mod_pf, "nh_pf_moe_x4_down_xmx_t64");
     ze_kernel_handle_t k_red = rt.get_kernel(mod, "nh_moe_reduce_sorted_bf16");
     std::printf("device %d, kernels from %s\n", dev, kdir.c_str());
 
@@ -239,10 +240,10 @@ int main(int argc, char** argv) {
         rt.launch(k_fwht, (uint32_t)(H / 128), (uint32_t)M, 1u, 16u, 1u, 1u, dX, dSH, dXr, H);
         rt.launch(k_hist, 1u, 1u, 1u, 256u, 1u, 1u, dIds, dCnt, E, P);
         rt.launch(k_scat, 1u, 1u, 1u, 256u, 1u, 1u, dIds, dCnt, dTiles, dNT, dPerm, dInv, E, P, kTile);
-        rt.launch(k_up_t, (uint32_t)(Ip / 64), (uint32_t)(P / kTile + E + 1), 1u, 64u, 1u, 1u, dXr, dWu, dUu, dDu, dTiles,
+        rt.launch(k_up_t, (uint32_t)((Ip + 255) / 256), (uint32_t)(P / kTile + E + 1), 1u, 64u, 1u, 1u, dXr, dWu, dUu, dDu, dTiles,
                   dNT, dPerm, dAct, I, Ip, H, TOPK, E);
         rt.launch(k_fwht, (uint32_t)(Ip / 128), (uint32_t)P, 1u, 16u, 1u, 1u, dAct, dSIp, dActR, Ip);
-        rt.launch(k_down_t, (uint32_t)(H / 64), (uint32_t)(P / kTile + E + 1), 1u, 64u, 1u, 1u, dActR, dWd, dUd, dDd,
+        rt.launch(k_down_t, (uint32_t)((H + 255) / 256), (uint32_t)(P / kTile + E + 1), 1u, 64u, 1u, 1u, dActR, dWd, dUd, dDd,
                   dTiles, dNT, dY, H, Ip, E);
         rt.launch(k_red, (uint32_t)((H + 255) / 256), (uint32_t)M, 1u, 256u, 1u, 1u, dY, dInv, dIds, dW, dSh, dOnes, dOut,
                   H, TOPK, E);
