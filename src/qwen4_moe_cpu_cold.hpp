@@ -177,6 +177,27 @@ inline CpuColdMoeConfig parse_cpu_cold_moe_config_from_env() {
                                      std::getenv("XE_MOE_CPU_COLD_THREADS"));
 }
 
+// Maximum routed experts per token supported by GPU routed-expert kernels (Q4_TOPK_MAX = 16).
+// Covers both Qwen4-35B-A3B (E=256, top_k=8) and Qwen3.8-Flash-Next (E=512, top_k=10).
+inline constexpr int kCpuColdMaxTopK = 16;
+inline constexpr int kCpuColdMaxPairs = 64;
+
+inline constexpr bool cpu_cold_moe_layer_eligible(int gu_bits, int dn_bits, bool gu_i8, bool dn_i8,
+                                                  int top_k, int H, int I, int gu_K, int gu_N, int dn_N) noexcept {
+    return (gu_bits == 3 || gu_bits == 4) && (dn_bits == 3 || dn_bits == 4) &&
+           !gu_i8 && !dn_i8 &&
+           top_k >= 1 && top_k <= kCpuColdMaxTopK &&
+           H > 0 && (H & 127) == 0 &&
+           I > 0 && (I & 127) == 0 &&
+           gu_K == H && gu_N == 2 * I && dn_N == H;
+}
+
+inline constexpr bool cpu_cold_moe_step_eligible(int M, int step_decode_rows, int top_k) noexcept {
+    return M >= 1 && M <= 8 && M <= step_decode_rows &&
+           top_k >= 1 && top_k <= kCpuColdMaxTopK &&
+           M * top_k <= kCpuColdMaxPairs;
+}
+
 // =========================================================================
 // Exact BF16 / FWHT-128 / XeBit4 Math Primitives
 // =========================================================================

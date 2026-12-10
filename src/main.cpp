@@ -5729,7 +5729,7 @@ static void print_usage() {
         "                                room instead of 1 GiB. Env when the flag is omitted: XE_VISION_RESIDENCY.\n"
         "  --decode-steps-per-prefill N  With --max-concurrent > 1: decode steps between two prefill chunks while\n"
         "                                slots are answering (1..64, default 1 = strict alternation)\n"
-        "  --prefill-layer-slice N       Qwen4 single-GPU: slice each prefill chunk at N-layer boundaries (0 = off, 1..40;\n"
+        "  --prefill-layer-slice N       Qwen4 single-GPU: slice each prefill chunk at N-layer boundaries (0 = off, 1..num_layers up to 64;\n"
         "                                env alias XE_PREFILL_LAYER_SLICE=N) so concurrent decode interleaves between\n"
         "                                layer slices (<= 15 ms p99 TBT target during long prefill; bit-exact ndiff = 0).\n"
         "                                Rejects --pp, --tp > 1, and --loop.\n"
@@ -5864,7 +5864,7 @@ static int run_main(int argc, char** original_argv) {
     std::optional<std::string> tp_collective_dtype_arg; // --tp-collective-dtype bf16|int8
     int max_concurrent = 1;
     int decode_steps_per_prefill = 1;
-    std::optional<int> prefill_layer_slice_arg; // --prefill-layer-slice N (0 = off, 1..40); env XE_PREFILL_LAYER_SLICE
+    std::optional<int> prefill_layer_slice_arg; // --prefill-layer-slice N (0 = off, 1..num_layers up to 64); env XE_PREFILL_LAYER_SLICE
     int max_body_mb = 64;
     xe2::responses::HistoryLimits response_history;
     size_t vision_image_cache_bytes = xe2::Qwen4ImageCache::default_capacity_bytes;

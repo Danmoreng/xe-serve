@@ -4478,8 +4478,8 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
                            d_q_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, positions,
                            d_mid_o_, d_mid_ml_, d_attn_out_,
                            Hq, Hkv, D, num_splits, 0, 0, scale);
-            } else if (attn_xmx_ && num_splits > 1 && gqa == 8 && D == 256) {
-                l0_.launch(k_attn_dec_s1_xmx_, (uint32_t)num_splits, (uint32_t)Hkv, (uint32_t)M,
+            } else if (attn_xmx_ && num_splits > 1 && q4_xmx_attn_gqa_supported(gqa, D)) {
+                l0_.launch(k_attn_dec_s1_xmx_, (uint32_t)num_splits, q4_xmx_attn_grid_y(Hkv, gqa), (uint32_t)M,
                            256, 1, 1,
                            d_q_, lw.k_cache, lw.v_cache, positions,
                            d_mid_o_, d_mid_ml_, d_attn_out_,
@@ -4714,9 +4714,10 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
     // W8A16 INT8 routed experts (int8_g128). The decode kernels index top_k expert slots per token.
     const bool eg_i8 = q4_is_i8_tier(eg);
     const bool ed_i8 = q4_is_i8_tier(ed);
-    const bool cpu_cold_eligible = moe_cpu_cold_on_ && mc && M <= 8 && M <= step_decode_rows_ &&
-        (eg.bits == 3 || eg.bits == 4) && (ed.bits == 3 || ed.bits == 4) && !eg_i8 && !ed_i8 &&
-        cfg_.top_k == 8 && (I & 127) == 0 && (H & 127) == 0 && moe_canary_base_ < 0 &&
+    const bool cpu_cold_eligible = moe_cpu_cold_on_ && mc &&
+        cpu_cold_moe_step_eligible(M, step_decode_rows_, cfg_.top_k) &&
+        cpu_cold_moe_layer_eligible(eg.bits, ed.bits, eg_i8, ed_i8, cfg_.top_k, H, I, eg.K, eg.N, ed.N) &&
+        moe_canary_base_ < 0 &&
         lw.moe_layer >= 0 && lw.moe_layer < (int)moe_cpu_cold_layers_.size() &&
         moe_cpu_cold_layers_[(size_t)lw.moe_layer].eligible;
 
@@ -5773,10 +5774,8 @@ void Qwen4Engine::init_moe_cache() {
             auto& cm = cold_maps[(size_t)l];
             const auto& eg = lw.exp_gate_up;
             const auto& ed = lw.exp_down;
-            const bool ok = (eg.bits == 3 || eg.bits == 4) && (ed.bits == 3 || ed.bits == 4) &&
-                            !q4_is_i8_tier(eg) && !q4_is_i8_tier(ed) &&
-                            cfg_.top_k == 8 && (ed.K & 127) == 0 && (H & 127) == 0 &&
-                            eg.K == H && eg.N == 2 * ed.K && ed.N == H &&
+            const bool ok = cpu_cold_moe_layer_eligible(eg.bits, ed.bits, q4_is_i8_tier(eg), q4_is_i8_tier(ed),
+                                                        cfg_.top_k, H, ed.K, eg.K, eg.N, ed.N) &&
                             cm.gu_w >= 0 && cm.gu_u >= 0 && cm.gu_d >= 0 &&
                             cm.dn_w >= 0 && cm.dn_u >= 0 && cm.dn_d >= 0;
             if (!ok) continue;
@@ -5821,8 +5820,8 @@ void Qwen4Engine::init_moe_cache() {
                 cpu_cold_isa_name(cpu_cold_pool_->isa()), eligible_layers, n_layers);
         } else {
             std::fprintf(stderr,
-                "[moe-cpu-cold] requested (%s) but 0/%d layers are XeBit3/XeBit4 (3b/3b, 3b/4b, 4b/4b) top_k=8 eligible; staying on GPU BCS path\n",
-                cpu_cold_moe_mode_name(moe_cpu_cold_cfg_.mode), n_layers);
+                "[moe-cpu-cold] requested (%s) but 0/%d layers are XeBit3/XeBit4 (3b/3b, 3b/4b, 4b/4b) top_k<=%d eligible (top_k=%d); staying on GPU BCS path\n",
+                cpu_cold_moe_mode_name(moe_cpu_cold_cfg_.mode), n_layers, kCpuColdMaxTopK, cfg_.top_k);
         }
     }
     std::fprintf(stderr,
@@ -11120,7 +11119,7 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
                                    d_q_, k_ptrs, v_ptrs, ks_ptrs, vs_ptrs, d_positions_,
                                    d_mid_o_, d_mid_ml_, d_attn_out_, Hq, Hkv, D, num_splits, scale);
                     } else if (ms_plan.mode == Q4MsAttnMode::DenseBf16Xmx) {
-                        l0_.launch(k_ms_attn_s1_xmx_, (uint32_t)num_splits, (uint32_t)Hkv, (uint32_t)M,
+                        l0_.launch(k_ms_attn_s1_xmx_, (uint32_t)num_splits, q4_xmx_attn_grid_y(Hkv, gqa), (uint32_t)M,
                                    256, 1, 1,
                                    d_q_, k_ptrs, v_ptrs, d_positions_, d_mid_o_, d_mid_ml_, d_attn_out_,
                                    Hq, Hkv, D, num_splits, scale);
@@ -11247,8 +11246,8 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
                                        (uint32_t)(gqa * 16), 1, 1,
                                        q_m, sl.k_cache[state_l], sl.v_cache[state_l], sl.k_scale[state_l], sl.v_scale[state_l], pos_m,
                                        d_mid_o_, d_mid_ml_, ao_m, Hq, Hkv, D, num_splits, 0, 0, scale);
-                        } else if (attn_xmx_ && num_splits > 1 && gqa == 8 && D == 256) {
-                            l0_.launch(k_attn_dec_s1_xmx_, (uint32_t)num_splits, (uint32_t)Hkv, (uint32_t)n,
+                        } else if (attn_xmx_ && num_splits > 1 && q4_xmx_attn_gqa_supported(gqa, D)) {
+                            l0_.launch(k_attn_dec_s1_xmx_, (uint32_t)num_splits, q4_xmx_attn_grid_y(Hkv, gqa), (uint32_t)n,
                                        256, 1, 1,
                                        q_m, sl.k_cache[state_l], sl.v_cache[state_l], pos_m,
                                        d_mid_o_, d_mid_ml_, ao_m, Hq, Hkv, D, num_splits, 0, 0, scale);

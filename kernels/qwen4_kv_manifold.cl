@@ -1091,23 +1091,23 @@ kernel void qwen4_attn_gqa_m##BITS##_d256( \
     const float LOG2E = 1.4426950408889634f; \
     float m_max = -1e30f; \
     float l_sum = 0.0f; \
-    /* Cooperative 8-SG SLM staging when G == 8 (standard Qwen4 GQA) for 8x less global bandwidth! */ \
+    /* Cooperative 8-SG SLM staging when G >= 8 (Qwen4 G=8 and Flash-Next G=12) for Gx less global bandwidth! */ \
     local uint  dk_slm[1][8][Q4MF_SLM_UINTS_##BITS] __attribute__((aligned(64))); \
     local uint  dv_slm[1][8][Q4MF_SLM_UINTS_##BITS] __attribute__((aligned(64))); \
     local float dks_slm[8]; \
     local float dvs_slm[8]; \
-    if (G == 8) { \
+    if (G >= 8) { \
         for (int tb = s0; tb < s1; tb += 8) { \
             const int ntok = min(8, s1 - tb); \
-            const int my_t = (sg < ntok) ? (tb + sg) : tb; \
-            const int my_slot = (ring_cap > 0) ? (my_t % ring_cap) : my_t; \
-            const long so_ = (long)my_slot * Hkv + hkv; \
-            global const uchar* K_cache = k_cache; \
-            global const uchar* V_cache = v_cache; \
-            Q4MF_ISSUE_##BITS(so_, ki0, ki1, ki2, vi0, vi1, vi2) \
-            const float ksi = k_scale[so_]; \
-            const float vsi = v_scale[so_]; \
             if (sg < ntok) { \
+                const int my_t = tb + sg; \
+                const int my_slot = (ring_cap > 0) ? (my_t % ring_cap) : my_t; \
+                const long so_ = (long)my_slot * Hkv + hkv; \
+                global const uchar* K_cache = k_cache; \
+                global const uchar* V_cache = v_cache; \
+                Q4MF_ISSUE_##BITS(so_, ki0, ki1, ki2, vi0, vi1, vi2) \
+                const float ksi = k_scale[so_]; \
+                const float vsi = v_scale[so_]; \
                 Q4MF_STAGE_TO_##BITS(dk_slm, dv_slm, 0, ki0, ki1, ki2, vi0, vi1, vi2) \
                 if (lane == 0) { dks_slm[sg] = ksi; dvs_slm[sg] = vsi; } \
             } \
@@ -1322,14 +1322,16 @@ kernel void qwen4_qsa_sparse_attn_stage1_m##BITS( \
         cur_buf = nxt_buf; \
         cur_ntok = nxt_ntok; \
     } \
-    q4mf_fwht256_sg16(&ov0, &ov1, lane); \
-    const long mo = (((long)m * Hq + hq) * num_splits + sid) * 256; \
-    vstore8(ov0, 0, Mid_o + mo + lane * 8); \
-    vstore8(ov1, 0, Mid_o + mo + 128 + lane * 8); \
-    if (lane == 0) { \
-        const long ml = (((long)m * Hq + hq) * num_splits + sid) * 2; \
-        Mid_ml[ml + 0] = m_max; \
-        Mid_ml[ml + 1] = l_sum; \
+    if (head_base + sg < gqa) { \
+        q4mf_fwht256_sg16(&ov0, &ov1, lane); \
+        const long mo = (((long)m * Hq + hq) * num_splits + sid) * 256; \
+        vstore8(ov0, 0, Mid_o + mo + lane * 8); \
+        vstore8(ov1, 0, Mid_o + mo + 128 + lane * 8); \
+        if (lane == 0) { \
+            const long ml = (((long)m * Hq + hq) * num_splits + sid) * 2; \
+            Mid_ml[ml + 0] = m_max; \
+            Mid_ml[ml + 1] = l_sum; \
+        } \
     } \
 } \
 \
@@ -1657,22 +1659,22 @@ kernel void qwen4_attn_gqa_ki8_vmf4_d256(
     const float LOG2E = 1.4426950408889634f;
     float m_max = -1e30f;
     float l_sum = 0.0f;
-    // G == 8 (standard Qwen4 GQA): the 8 sub-groups stage 8 tokens' K/V rows into SLM once instead of 8 times.
+    // G >= 8 (Qwen4 G=8 and Flash-Next G=12): 8 sub-groups stage 8 tokens' K/V rows into SLM once instead of G times.
     local uint  dk_slm[8][64] __attribute__((aligned(64)));
     local uint  dv_slm[8][32] __attribute__((aligned(64)));
     local float dks_slm[8];
     local float dvs_slm[8];
-    if (G == 8) {
+    if (G >= 8) {
         for (int tb = s0; tb < s1; tb += 8) {
             const int ntok = min(8, s1 - tb);
-            const int my_t = (sg < ntok) ? (tb + sg) : tb;
-            const int my_slot = (ring_cap > 0) ? (my_t % ring_cap) : my_t;
-            const long so_ = (long)my_slot * Hkv + hkv;
-            const uint4 kp = intel_sub_group_block_read4((global const uint*)(k_cache + so_ * 256));
-            const uint2 vp = intel_sub_group_block_read2((global const uint*)(v_cache + so_ * 128));
-            const float ksi = k_scale[so_];
-            const float vsi = v_scale[so_];
             if (sg < ntok) {
+                const int my_t = tb + sg;
+                const int my_slot = (ring_cap > 0) ? (my_t % ring_cap) : my_t;
+                const long so_ = (long)my_slot * Hkv + hkv;
+                const uint4 kp = intel_sub_group_block_read4((global const uint*)(k_cache + so_ * 256));
+                const uint2 vp = intel_sub_group_block_read2((global const uint*)(v_cache + so_ * 128));
+                const float ksi = k_scale[so_];
+                const float vsi = v_scale[so_];
                 dk_slm[sg][lane] = kp.s0; dk_slm[sg][16 + lane] = kp.s1;
                 dk_slm[sg][32 + lane] = kp.s2; dk_slm[sg][48 + lane] = kp.s3;
                 dv_slm[sg][lane] = vp.s0; dv_slm[sg][16 + lane] = vp.s1;
@@ -1893,14 +1895,16 @@ kernel void qwen4_qsa_sparse_s1_ki8_vmf4(
         cur_buf = nxt_buf;
         cur_ntok = nxt_ntok;
     }
-    q4mf_fwht256_sg16(&ov0, &ov1, lane);
-    const long mo = (((long)m * Hq + hq) * num_splits + sid) * 256;
-    vstore8(ov0, 0, Mid_o + mo + lane * 8);
-    vstore8(ov1, 0, Mid_o + mo + 128 + lane * 8);
-    if (lane == 0) {
-        const long ml = (((long)m * Hq + hq) * num_splits + sid) * 2;
-        Mid_ml[ml + 0] = m_max;
-        Mid_ml[ml + 1] = l_sum;
+    if (head_base + sg < gqa) {
+        q4mf_fwht256_sg16(&ov0, &ov1, lane);
+        const long mo = (((long)m * Hq + hq) * num_splits + sid) * 256;
+        vstore8(ov0, 0, Mid_o + mo + lane * 8);
+        vstore8(ov1, 0, Mid_o + mo + 128 + lane * 8);
+        if (lane == 0) {
+            const long ml = (((long)m * Hq + hq) * num_splits + sid) * 2;
+            Mid_ml[ml + 0] = m_max;
+            Mid_ml[ml + 1] = l_sum;
+        }
     }
 }
 

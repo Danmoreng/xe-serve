@@ -35,9 +35,10 @@
 
 namespace xe2 {
 
-inline constexpr int kQ4MaxLayerSlice = 40;
+inline constexpr int kQ4MaxLayerSlice = 64;
 
-// Strict decimal parser for --prefill-layer-slice N / XE_PREFILL_LAYER_SLICE=N (0 = off, 1..40).
+// Strict decimal parser for --prefill-layer-slice N / XE_PREFILL_LAYER_SLICE=N (0 = off, 1..64;
+// runtime startup checks N <= model num_layers, covering both 40L Qwen4 and 48L Qwen3.8-Flash-Next).
 inline int q4_parse_prefill_layer_slice_str(std::string_view s, const char* source) {
     if (s.empty()) {
         throw std::invalid_argument(std::string(source) + " must be an integer in 0.." +

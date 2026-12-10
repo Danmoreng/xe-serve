@@ -4,6 +4,7 @@
 #pragma once
 #include "dspine_b16.hpp"
 #include "qwen4_adaptive_k.hpp"
+#include "qwen4_dflash2_config.hpp"
 #include "qwen4_dflash2_tp.hpp"
 #include "qwen4_model.hpp"
 #include "sampler.hpp"
@@ -18,34 +19,12 @@
 
 namespace xe2 {
 
-// DFlash-2 block drafter for Qwen4-35B-A3B (RadixArk/Qwen4-35B-A3B-Dflash2: DFlash2DraftModel, BF16, 5 layers).
+// DFlash-2 block drafter for Qwen4 / Qwen3.8-Flash-Next (DFlash2DraftModel, BF16, 5 layers).
 // Context: the HC-mixed attention input of target layer L+1 for each target layer L (feat_tap=1), captured by
 // Qwen4Engine::enable_dflash_taps. By default the drafter runs on TP rank 0 only (zero cross-GPU traffic).
 // XE_DFLASH_TP=1 with --tp 2 (opt-in) splits it across both GPUs: column-parallel Q|K|V and gate|up,
 // row-parallel o_proj and down_proj with a drafter-private all-reduce after each, half the KV rings and half
 // the draft head per GPU, and the CandidateSelector codebooks in host RAM.
-struct Q4DFlash2Config {
-    int hidden_size = 2048;
-    int intermediate_size = 6144;
-    int num_layers = 5;
-    int num_heads = 16;
-    int num_kv_heads = 2;
-    int head_dim = 128;
-    int vocab_size = 248320;
-    int sliding_window = 2048;
-    float rms_norm_eps = 1e-6f;
-    double rope_theta = 10000000.0;
-    bool is_causal = true;
-    int block_size = 8;
-    int mask_token_id = 248077;
-    int conv_group_size = 16;
-    int selector_rank = 256;
-    int selector_top_k = 16;
-    std::vector<int> target_layer_ids;
-    // dspine_config {"transfer": "elementwise_gate", "gate_tensor": "layers.{l}.<name>"}: after every layer, row i of
-    // the residual adds g_l * (layer input of row i - 1). Empty = no injection (DFlash-2). Other transfers fail closed.
-    std::string dspine_gate_tensor;
-};
 
 struct Q4DFW4 {
     void* words = nullptr;
@@ -356,7 +335,7 @@ public:
     ~Qwen4DFlash2Drafter();
 
     const Q4DFlash2Config& cfg() const { return cfg_; }
-    int max_draft() const { return cfg_.block_size - 1; }
+    int max_draft() const { return q4_dflash2_effective_max_draft(cfg_.block_size, target_.max_decode_batch_); }
     bool adaptive_k() const { return adaptive_k_; }     // XE_DFLASH_ADAPTIVE_K (default 1; =0 disables): confidence-calibrated adaptive K stopping rule.
     bool async_commit() const { return async_commit_; } // XE_ASYNC_COMMIT (default 1; =0 disables): single-sync deferred commit + ingest + propose pipeline.
     bool defer_ctx() const { return defer_ctx_; }

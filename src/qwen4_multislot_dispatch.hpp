@@ -43,9 +43,20 @@ struct Q4MsAttnPlan {
     int num_splits = 1;
 };
 
+// M3 XMX BF16 decode attention (attn_gqa_xmx_d256 / qwen4_ms_attn_gqa_xmx_d256_s1) processes up to
+// 8 GQA query heads per work-group across n_hg = ceil(gqa / 8) work-groups per KV head. Supports
+// both Qwen4-35B-A3B (gqa = 8 -> n_hg = 1) and Qwen3.8-Flash-Next (gqa = 12 -> n_hg = 2).
+inline constexpr bool q4_xmx_attn_gqa_supported(int gqa, int D) {
+    return D == 256 && gqa >= 8 && gqa <= 16;
+}
+
+inline constexpr uint32_t q4_xmx_attn_grid_y(int Hkv, int gqa) {
+    return static_cast<uint32_t>(Hkv * ((gqa + 7) / 8));
+}
+
 // Choose the multi-slot QSA attention path so every row executes the exact same arithmetic as
 // single-slot launch_qsa (and the per-span loop). Because q4_bucket_splits(0) == 4 (> 1),
-// single-slot BF16 GQA=8 D=256 runs attn_gqa_xmx_d256 for BOTH bucket 0 (pos < 128) and
+// single-slot BF16 GQA in [8..16] D=256 runs attn_gqa_xmx_d256 for BOTH bucket 0 (pos < 128) and
 // bucket 1 (128 <= pos < 2051) whenever attn_xmx is enabled. Multi-slot therefore selects
 // qwen4_ms_attn_gqa_xmx_d256_s1 across bucket 0, bucket 1, and mixed bucket 0+1 (where
 // pos < 128 rows run row_splits=1 and idle splits are skipped by stage 2 identically to
@@ -59,7 +70,7 @@ inline Q4MsAttnPlan q4_plan_ms_attn(bool ms_rows, bool kv_int8, bool attn_xmx, b
     if (ms_max_b < 2) {
         const int num_splits = q4_bucket_splits(ms_max_b);
         if (kv_int8) return {Q4MsAttnMode::DenseInt8, num_splits};
-        const bool want_xmx = attn_xmx && num_splits > 1 && gqa == 8 && D == 256;
+        const bool want_xmx = attn_xmx && num_splits > 1 && q4_xmx_attn_gqa_supported(gqa, D);
         if (want_xmx) {
             if (!has_ms_xmx) return {Q4MsAttnMode::FallbackPerSpan, 1};
             return {Q4MsAttnMode::DenseBf16Xmx, num_splits};

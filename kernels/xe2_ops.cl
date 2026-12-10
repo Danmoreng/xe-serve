@@ -798,12 +798,15 @@ kernel void attn_gqa_xmx_d256(
     const float scale
 ) {
     const int sp   = (int)get_group_id(0);
-    const int hkv  = (int)get_group_id(1);
+    const int g1   = (int)get_group_id(1);
     const int m    = (int)get_group_id(2);
     const int sg   = (int)get_sub_group_id();
     const int lane = (int)get_sub_group_local_id();
     const int G    = Hq / Hkv;
-    if (D != 256 || G != 8) return;
+    if (D != 256 || G < 1 || G > 16 || Hq != G * Hkv) return;
+    const int n_hg      = (G + 7) >> 3;
+    const int hkv       = g1 / n_hg;
+    const int head_base = (g1 - hkv * n_hg) * 8;
 
     const int pos = positions[m];
     int row_splits;
@@ -817,7 +820,8 @@ kernel void attn_gqa_xmx_d256(
     if (sp >= row_splits) {
         if (num_splits > 1 && sg == 0 && lane == 0) {
             for (int r = 0; r < 8; ++r) {
-                const int hq = hkv * 8 + r;
+                if (head_base + r >= G) break;
+                const int hq = hkv * G + head_base + r;
                 const long base_ml = (((long)m * Hq + hq) * num_splits + sp) * 2;
                 mid_ml[base_ml]     = -1e30f;
                 mid_ml[base_ml + 1] = 0.0f;
@@ -886,11 +890,12 @@ kernel void attn_gqa_xmx_d256(
     uint8 kr = (uint8)(0u);
     ushort8 va = (ushort8)(0), vb = (ushort8)(0);
 
-    // Eight Q rows are this token's eight GQA heads. SG0/SG1 hold one 128-dim half each.
+    // Up to 8 GQA query heads starting at head_base (1 pass for G <= 8, 2 passes for G = 9..16 e.g. Flash-Next G = 12).
+    // SG0/SG1 hold one 128-dim half each.
     short8 q0 = (short8)(0), q1 = (short8)(0), q2 = (short8)(0), q3 = (short8)(0);
     short8 q4 = (short8)(0), q5 = (short8)(0), q6 = (short8)(0), q7 = (short8)(0);
     if (sg < 2) {
-        #define XMXA_QN(N,R) q##N.s##R = (short)q_in[((long)m * Hq + hkv * 8 + (R)) * 256 + dh * 128 + 16 * (N) + lane];
+        #define XMXA_QN(N,R) q##N.s##R = (head_base + (R) < G) ? (short)q_in[((long)m * Hq + hkv * G + head_base + (R)) * 256 + dh * 128 + 16 * (N) + lane] : (short)0;
         #define XMXA_QR(R) { XMXA_QN(0,R) XMXA_QN(1,R) XMXA_QN(2,R) XMXA_QN(3,R) XMXA_QN(4,R) XMXA_QN(5,R) XMXA_QN(6,R) XMXA_QN(7,R) }
         XMXA_QR(0) XMXA_QR(1) XMXA_QR(2) XMXA_QR(3)
         XMXA_QR(4) XMXA_QR(5) XMXA_QR(6) XMXA_QR(7)
@@ -958,8 +963,8 @@ kernel void attn_gqa_xmx_d256(
     }
 
     if (sg < 2) {
-        #define XMXA_ROW_OUT(R) { \
-            const int hq = hkv * 8 + (R); \
+        #define XMXA_ROW_OUT(R) if (head_base + (R) < G) { \
+            const int hq = hkv * G + head_base + (R); \
             const float lr = sub_group_reduce_add(lp.s##R); \
             if (num_splits == 1) { \
                 const float inv_l = (lr > 0.0f) ? (1.0f / lr) : 0.0f; \
@@ -1016,12 +1021,15 @@ kernel void qwen4_ms_attn_gqa_xmx_d256_s1(
     const float scale
 ) {
     const int sp   = (int)get_group_id(0);
-    const int hkv  = (int)get_group_id(1);
+    const int g1   = (int)get_group_id(1);
     const int m    = (int)get_group_id(2);
     const int sg   = (int)get_sub_group_id();
     const int lane = (int)get_sub_group_local_id();
     const int G    = Hq / Hkv;
-    if (D != 256 || G != 8) return;
+    if (D != 256 || G < 1 || G > 16 || Hq != G * Hkv) return;
+    const int n_hg      = (G + 7) >> 3;
+    const int hkv       = g1 / n_hg;
+    const int head_base = (g1 - hkv * n_hg) * 8;
 
     const int pos = positions[m];
     int row_splits = (pos < 128) ? 1 : ((pos < 2048) ? 8 : ((pos < 8192) ? 16 :
@@ -1030,7 +1038,8 @@ kernel void qwen4_ms_attn_gqa_xmx_d256_s1(
     if (sp >= row_splits) {
         if (num_splits > 1 && sg == 0 && lane == 0) {
             for (int r = 0; r < 8; ++r) {
-                const int hq = hkv * 8 + r;
+                if (head_base + r >= G) break;
+                const int hq = hkv * G + head_base + r;
                 const long base_ml = (((long)m * Hq + hq) * num_splits + sp) * 2;
                 mid_ml[base_ml]     = -1e30f;
                 mid_ml[base_ml + 1] = 0.0f;
@@ -1096,11 +1105,12 @@ kernel void qwen4_ms_attn_gqa_xmx_d256_s1(
     uint8 kr = (uint8)(0u);
     ushort8 va = (ushort8)(0), vb = (ushort8)(0);
 
-    // Eight Q rows are this token's eight GQA heads. SG0/SG1 hold one 128-dim half each.
+    // Up to 8 GQA query heads starting at head_base (1 pass for G <= 8, 2 passes for G = 9..16 e.g. Flash-Next G = 12).
+    // SG0/SG1 hold one 128-dim half each.
     short8 q0 = (short8)(0), q1 = (short8)(0), q2 = (short8)(0), q3 = (short8)(0);
     short8 q4 = (short8)(0), q5 = (short8)(0), q6 = (short8)(0), q7 = (short8)(0);
     if (sg < 2) {
-        #define MS_XMXA_QN(N,R) q##N.s##R = (short)q_in[((long)m * Hq + hkv * 8 + (R)) * 256 + dh * 128 + 16 * (N) + lane];
+        #define MS_XMXA_QN(N,R) q##N.s##R = (head_base + (R) < G) ? (short)q_in[((long)m * Hq + hkv * G + head_base + (R)) * 256 + dh * 128 + 16 * (N) + lane] : (short)0;
         #define MS_XMXA_QR(R) { MS_XMXA_QN(0,R) MS_XMXA_QN(1,R) MS_XMXA_QN(2,R) MS_XMXA_QN(3,R) MS_XMXA_QN(4,R) MS_XMXA_QN(5,R) MS_XMXA_QN(6,R) MS_XMXA_QN(7,R) }
         MS_XMXA_QR(0) MS_XMXA_QR(1) MS_XMXA_QR(2) MS_XMXA_QR(3)
         MS_XMXA_QR(4) MS_XMXA_QR(5) MS_XMXA_QR(6) MS_XMXA_QR(7)
@@ -1168,8 +1178,8 @@ kernel void qwen4_ms_attn_gqa_xmx_d256_s1(
     }
 
     if (sg < 2) {
-        #define MS_XMXA_ROW_OUT(R) { \
-            const int hq = hkv * 8 + (R); \
+        #define MS_XMXA_ROW_OUT(R) if (head_base + (R) < G) { \
+            const int hq = hkv * G + head_base + (R); \
             const float lr = sub_group_reduce_add(lp.s##R); \
             if (num_splits == 1) { \
                 const float inv_l = (lr > 0.0f) ? (1.0f / lr) : 0.0f; \

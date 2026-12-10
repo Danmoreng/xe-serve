@@ -170,8 +170,16 @@ int main() {
         check("CLI overrides env (CLI=8, env=4 -> 8)", xe2::q4_resolve_prefill_layer_slice(8, "4") == 8);
         check("CLI=0 overrides env=4 -> 0", xe2::q4_resolve_prefill_layer_slice(0, "4") == 0);
         check("rejects negative CLI (-1)", throws_any([] { xe2::q4_resolve_prefill_layer_slice(-1, nullptr); }));
-        check("rejects >40 CLI (41)", throws_any([] { xe2::q4_resolve_prefill_layer_slice(41, nullptr); }));
-        check("rejects >40 env ('41')", throws_any([] { xe2::q4_resolve_prefill_layer_slice(std::nullopt, "41"); }));
+        check("accepts 48L CLI (48)", xe2::q4_resolve_prefill_layer_slice(48, nullptr) == 48);
+        check("accepts 64 CLI (kQ4MaxLayerSlice)", xe2::q4_resolve_prefill_layer_slice(64, nullptr) == 64);
+        check("rejects >64 CLI (65)", throws_any([] { xe2::q4_resolve_prefill_layer_slice(65, nullptr); }));
+        check("rejects >64 env ('65')", throws_any([] { xe2::q4_resolve_prefill_layer_slice(std::nullopt, "65"); }));
+        check("rejects slice > 40 on 40L model fail-closed",
+              throws_any([] { xe2::q4_check_prefill_layer_slice_supported(41, 1, 1, false, false, true, 40); }));
+        check("allows slice 48 on 48L Flash-Next model",
+              !throws_any([] { xe2::q4_check_prefill_layer_slice_supported(48, 1, 1, false, false, true, 48); }));
+        check("rejects slice 49 on 48L Flash-Next model fail-closed",
+              throws_any([] { xe2::q4_check_prefill_layer_slice_supported(49, 1, 1, false, false, true, 48); }));
         check("rejects non-numeric env ('4x')", throws_any([] { xe2::q4_resolve_prefill_layer_slice(std::nullopt, "4x"); }));
         check("rejects negative env ('-2')", throws_any([] { xe2::q4_resolve_prefill_layer_slice(std::nullopt, "-2"); }));
 

@@ -402,7 +402,7 @@ Qwen4DFlash2Drafter::Qwen4DFlash2Drafter(Qwen4Engine& target, Qwen4TPGroup* tp_g
         ranks_.push_back(std::make_unique<RankCtx>(*this, r == 0 ? target_ : *tp_group_->ranks_[(size_t)r], r));
         ranks_.back()->load_kernels(kernel_dir);
     }
-    adaptive_k_    = env_switch_default("XE_DFLASH_ADAPTIVE_K", true);
+    adaptive_k_    = env_switch_default("XE_DFLASH_ADAPTIVE_K", max_draft() <= Qwen4AdaptiveK::kMaxK);
     async_commit_  = env_switch_default("XE_ASYNC_COMMIT", true);
     defer_ctx_     = env_switch_default("XE_DFLASH_DEFER_CTX", true);
     if (adaptive_k_ && max_draft() > Qwen4AdaptiveK::kMaxK) df_fail("XE_DFLASH_ADAPTIVE_K=1 covers block_size <= 8");
@@ -887,138 +887,9 @@ void Qwen4DFlash2Drafter::load_config(const std::string& draft_dir) {
     std::ifstream ifs(draft_dir + "/config.json");
     if (!ifs) df_fail("cannot open " + draft_dir + "/config.json");
     std::string txt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-    JsonVal root = JsonParser::parse(txt);
-
-    auto req_int = [](const JsonVal& o, const char* k) -> int {
-        if (!o.has(k) || o.at(k).type != JsonVal::Number) df_fail(std::string("config needs integer ") + k);
-        return (int)o.at(k).as_int();
-    };
-    auto req_num = [](const JsonVal& o, const char* k) -> double {
-        if (!o.has(k) || o.at(k).type != JsonVal::Number) df_fail(std::string("config needs number ") + k);
-        return o.at(k).as_double();
-    };
-    // Keys this port does not implement must be absent or carry their neutral value.
-    auto neutral_null = [](const JsonVal& o, const char* k) {
-        if (o.has(k) && o.at(k).type != JsonVal::Null) df_fail(std::string("unsupported non-null ") + k);
-    };
-    auto neutral_bool = [](const JsonVal& o, const char* k, bool want) {
-        if (o.has(k) && (o.at(k).type != JsonVal::Bool || o.at(k).as_bool() != want)) {
-            df_fail(std::string("unsupported ") + k + " (need " + (want ? "true" : "false") + ")");
-        }
-    };
-    auto neutral_num = [](const JsonVal& o, const char* k, double want) {
-        if (o.has(k) && o.at(k).type != JsonVal::Null &&
-            (o.at(k).type != JsonVal::Number || o.at(k).as_double() != want)) {
-            df_fail(std::string("unsupported ") + k + " (need " + std::to_string(want) + ")");
-        }
-    };
-    auto neutral_str = [](const JsonVal& o, const char* k, const char* want) {
-        if (o.has(k) && (o.at(k).type != JsonVal::String || o.at(k).as_str() != want)) {
-            df_fail(std::string("unsupported ") + k + " (need " + want + ")");
-        }
-    };
-
-    bool is_df2 = false;
-    if (root.has("architectures") && root.at("architectures").type == JsonVal::Array) {
-        for (const auto& a : root.at("architectures").arr) {
-            if (a.type == JsonVal::String && a.as_str() == "DFlash2DraftModel") is_df2 = true;
-        }
-    }
-    if (!is_df2) df_fail("architectures must contain DFlash2DraftModel");
-    if (root.has("quantization_config")) df_fail("quantized drafter checkpoints are not supported (BF16 only)");
-
-    cfg_.hidden_size       = req_int(root, "hidden_size");
-    cfg_.intermediate_size = req_int(root, "intermediate_size");
-    cfg_.num_layers        = req_int(root, "num_hidden_layers");
-    cfg_.num_heads         = req_int(root, "num_attention_heads");
-    cfg_.num_kv_heads      = req_int(root, "num_key_value_heads");
-    cfg_.head_dim          = req_int(root, "head_dim");
-    cfg_.vocab_size        = req_int(root, "vocab_size");
-    cfg_.sliding_window    = req_int(root, "sliding_window");
-    cfg_.rms_norm_eps      = (float)req_num(root, "rms_norm_eps");
-    if (!root.has("is_causal") || root.at("is_causal").type != JsonVal::Bool) df_fail("config needs boolean is_causal");
-    cfg_.is_causal = root.at("is_causal").as_bool();
-    neutral_str(root, "hidden_act", "silu");
-    neutral_bool(root, "use_gemma_norm", false);
-    neutral_bool(root, "attention_bias", false);
-    neutral_bool(root, "attention_sink_bias", false);
-    neutral_bool(root, "rope_is_neox_style", true);
-    if (!root.has("rope_parameters") || root.at("rope_parameters").type != JsonVal::Object) {
-        df_fail("config needs rope_parameters");
-    }
-    const auto& rp = root.at("rope_parameters");
-    cfg_.rope_theta = req_num(rp, "rope_theta");
-    neutral_str(rp, "rope_type", "default");
-    neutral_num(rp, "partial_rotary_factor", 1.0);
-    neutral_bool(rp, "use_fope", false);
-    if (root.has("layer_types")) {
-        const auto& lt = root.at("layer_types");
-        if (lt.type != JsonVal::Array || (int)lt.arr.size() != cfg_.num_layers) df_fail("layer_types size != num_hidden_layers");
-        for (const auto& t : lt.arr) {
-            if (t.type != JsonVal::String || t.as_str() != "sliding_attention") df_fail("only sliding_attention layers are supported");
-        }
-    }
-
-    if (!root.has("dflash_config") || root.at("dflash_config").type != JsonVal::Object) df_fail("config needs dflash_config");
-    const auto& dc = root.at("dflash_config");
-    cfg_.block_size      = req_int(dc, "block_size");
-    cfg_.mask_token_id   = req_int(dc, "mask_token_id");
-    cfg_.conv_group_size = req_int(dc, "conv_group_size");
-    cfg_.selector_rank   = req_int(dc, "selector_rank");
-    cfg_.selector_top_k  = req_int(dc, "selector_top_k");
-    if (req_int(dc, "conv_kernel_size") != 2) df_fail("only conv_kernel_size=2 is supported");
-    if (dc.has("num_target_layers") && dc.at("num_target_layers").type != JsonVal::Null &&
-        dc.at("num_target_layers").as_int(-1) != target_.cfg_.num_layers) {
-        df_fail("dflash_config.num_target_layers != target num_layers");
-    }
-    if (root.has("num_target_layers") && root.at("num_target_layers").type != JsonVal::Null &&
-        root.at("num_target_layers").as_int(-1) != target_.cfg_.num_layers) {
-        df_fail("num_target_layers != target num_layers");
-    }
-    neutral_str(dc, "attention_mode", "gqa");
-    neutral_null(dc, "projector_type");
-    neutral_null(dc, "attention_value_scale");
-    neutral_null(dc, "final_logit_softcapping");
-    neutral_num(dc, "output_multiplier", 1.0);
-    neutral_num(dc, "input_embedding_scale", 1.0);
-    neutral_bool(dc, "attention_sink_bias", false);
-    if (dc.has("block_size") && root.has("block_size") && root.at("block_size").as_int(-1) != cfg_.block_size) {
-        df_fail("block_size disagrees between config and dflash_config");
-    }
-    cfg_.dspine_gate_tensor = parse_dspine_config(root, "DFlash2 (Qwen4)").gate_tensor;
-    if (!dc.has("target_layer_ids") || dc.at("target_layer_ids").type != JsonVal::Array) df_fail("dflash_config needs target_layer_ids");
-    for (const auto& v : dc.at("target_layer_ids").arr) {
-        if (v.type != JsonVal::Number) df_fail("target_layer_ids must be integers");
-        cfg_.target_layer_ids.push_back((int)v.as_int());
-    }
-
     const auto& tc = target_.cfg_;
-    if (cfg_.hidden_size != tc.hidden_size) df_fail("hidden_size != target hidden_size");
-    if (cfg_.vocab_size != tc.vocab_size) df_fail("vocab_size != target vocab_size");
-    if (cfg_.head_dim != 128) df_fail("only head_dim=128 is supported");
-    if (cfg_.num_heads <= 0 || cfg_.num_kv_heads <= 0 || cfg_.num_heads % cfg_.num_kv_heads != 0 ||
-        cfg_.num_heads / cfg_.num_kv_heads > 16) {
-        df_fail("need num_attention_heads % num_key_value_heads == 0 and a GQA group of at most 16");
-    }
-    if (cfg_.hidden_size % 128 != 0 || cfg_.intermediate_size % 128 != 0) df_fail("hidden/intermediate size must be multiples of 128");
-    if (cfg_.conv_group_size <= 0 || cfg_.hidden_size % cfg_.conv_group_size != 0) df_fail("conv_group_size must divide hidden_size");
-    if (cfg_.selector_rank != 256) df_fail("only selector_rank=256 is supported");
-    if (cfg_.selector_top_k < 1 || cfg_.selector_top_k > 64) df_fail("selector_top_k out of [1..64]");
-    if (cfg_.block_size < 2 || cfg_.block_size > kQ4DraftMaxRows || cfg_.block_size > target_.max_decode_batch_) {
-        df_fail("block_size " + std::to_string(cfg_.block_size) + " out of [2.." +
-                std::to_string(std::min(kQ4DraftMaxRows, target_.max_decode_batch_)) + "] (drafter rows, max verify batch)");
-    }
-    if (cfg_.mask_token_id < 0 || cfg_.mask_token_id >= cfg_.vocab_size) df_fail("mask_token_id out of vocab range");
-    if (cfg_.sliding_window < 1) df_fail("sliding_window must be >= 1");
-    if (cfg_.target_layer_ids.empty()) df_fail("target_layer_ids is empty");
-    for (size_t i = 0; i < cfg_.target_layer_ids.size(); ++i) {
-        const int L = cfg_.target_layer_ids[i];
-        // feat_tap=1 reads the HC-mixed attention input of layer L+1, so L+1 must exist.
-        if (L < 0 || L + 1 >= tc.num_layers) df_fail("target layer " + std::to_string(L) + " has no layer L+1 to tap");
-        for (size_t j = 0; j < i; ++j) {
-            if (cfg_.target_layer_ids[j] == L) df_fail("duplicate target layer " + std::to_string(L));
-        }
-    }
+    cfg_ = parse_qwen4_dflash2_config_json(
+        txt, Q4DFlash2TargetGeometry{tc.hidden_size, tc.num_layers, tc.vocab_size, target_.max_decode_batch_});
     n_taps_ = (int)cfg_.target_layer_ids.size();
     ring_cap_ = std::max(2048, cfg_.sliding_window);
 }
@@ -1903,7 +1774,7 @@ void Qwen4DFlash2Drafter::RankCtx::enqueue_propose(int K, int splits) {
 }
 
 bool Qwen4DFlash2Drafter::propose_submit(int anchor_tok, int anchor_pos, int K) {
-    if (K < 1 || K > cfg_.block_size - 1) df_fail("propose K out of range [1 .. block_size-1]");
+    if (K < 1 || K > max_draft()) df_fail("propose K out of range [1 .. max_draft]");
     if (anchor_tok < 0 || anchor_tok >= cfg_.vocab_size) df_fail("anchor token out of vocab range");
     if (anchor_pos < 0) df_fail("negative anchor position");
     const int H = cfg_.hidden_size;

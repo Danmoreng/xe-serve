@@ -89,6 +89,7 @@ SUITES = [
     cpp("test_qwen3_prefill_decode_kernels_cpu"),
     cpp("test_qwen3_speculative_cpu"),
     cpp("test_qwen3_verify_cpu"),
+    cpp("test_qwen38_flashnext_v014_cpu", flags=PTHREAD),
     cpp("test_qwen4_dense_mlp_cpu"),
     cpp("test_qwen4_dflash2_tp_cpu"),
     cpp("test_qwen4_idx_rows_cpu"),

@@ -99,12 +99,15 @@ void test_dispatch_rules() {
         require(p1.mode == Q4MsAttnMode::DenseBf16Scalar && p1.num_splits == 16,
                 "mixed b=0+1 attn_xmx=false must dispatch DenseBf16Scalar");
     }
-    // Non-GQA8 (e.g. Flash-Next gqa=12) or D!=256: single-slot uses scalar BF16, so multi-slot matches.
+    // Flash-Next gqa=12 D=256 dispatches multi-pass XMX (n_hg=2, grid_y=Hkv*2); gqa<8 or D!=256 stays scalar BF16.
     {
-        const auto pg = q4_plan_ms_attn(true, false, true, true, 0, 1, 8, 128, 12, 256);
+        const auto p12 = q4_plan_ms_attn(true, false, true, true, 0, 1, 8, 128, 12, 256);
+        require(p12.mode == Q4MsAttnMode::DenseBf16Xmx && p12.num_splits == 16 && q4_xmx_attn_grid_y(2, 12) == 4u,
+                "Flash-Next gqa=12 D=256 attn_xmx=true must dispatch DenseBf16Xmx with grid_y=4");
+        const auto pg = q4_plan_ms_attn(true, false, true, true, 0, 1, 8, 128, 4, 256);
         const auto pd = q4_plan_ms_attn(true, false, true, true, 0, 1, 8, 128, 8, 512);
         require(pg.mode == Q4MsAttnMode::DenseBf16Scalar && pd.mode == Q4MsAttnMode::DenseBf16Scalar,
-                "gqa!=8 or D!=256 must dispatch DenseBf16Scalar");
+                "gqa<8 or D!=256 must dispatch DenseBf16Scalar");
     }
     // INT8 KV ignores attn_xmx and selects DenseInt8.
     {
