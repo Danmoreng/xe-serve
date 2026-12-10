@@ -59,6 +59,27 @@ From our multi-model hardware, math, and training audits (`v0.14.0`):
 
 ---
 
+## Qwen3.5-4B single-request native MTP
+
+With the official one-layer MTP sidecar, `--mtp-k 2` and `--mtp-k 3` verify three and four rows in a full round. `XE_Q3_VERIFY_EXACT=1` uses the serial SIMT arithmetic for Verify on one GPU. Keep the target head, checkpoint, and sampling parameters fixed when comparing K=0 and MTP.
+
+The following opt-ins are independent of the on-disk checkpoint layout. Build the `qwen3_gdn`, `qwen3_verify_shared_kv`, `hf_int4_kernels`, and `hf_int4_kernels_decode128` modules from the same revision before enabling them.
+
+```bash
+ONLY_STEMS=qwen3_gdn,qwen3_verify_shared_kv,hf_int4_kernels,hf_int4_kernels_decode128 \
+    ./kernels/build_all.sh
+export XE_Q3_VERIFY_EXACT=1 XE_Q3_GPU_MTP_COMMIT=1 XE_Q3_MTP_PRUNE_CATCHUP=1
+export XE_Q3_VERIFY_SHARED_KV_2X2=1 XE_Q3_MTP_DRAFT_VOCAB=65536
+export XE_Q3_VERIFY_PREROT_MIN_COLS=1 XE_Q3_VERIFY_FUSE_NORM_ROT=1
+export XE_Q3_VERIFY_M3_SAVED_SUMS=1 XE_Q3_VERIFY_M4_NARROW=1
+./build/xe-serve --model ./qwen35-xebit4 --mtp-weights ./qwen35-mtp.safetensors \
+    --mtp-k 2 --kv-quant bf16 --temp 0 --max-tokens 128 --prompt "Explain binary search."
+```
+
+The shared-KV flag requires BF16 KV on one GPU. The limited vocabulary applies to greedy draft proposals. Verify still uses the full target vocabulary. Catchup pruning applies to one to four rows with the native W8 drafter. It writes every row's K/V entries and runs the rest of the draft layer for the final row.
+
+---
+
 ## 3. Core `v0.14.0` Architectural Primitives (Where Each Shines)
 
 Every major primitive landed in `v0.14.0` solves a specific Xe2 hardware bottleneck and generalizes cleanly across model families:
