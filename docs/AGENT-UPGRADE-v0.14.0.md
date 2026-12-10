@@ -107,7 +107,7 @@ The initial `k8v4` capability had capacity but slow fallback prefill. `v0.14.0` 
 | `32K` | `2,410.3 tok/s` | `9,916.7 tok/s` | `4.11x` |
 | `64K` | `2,371.5 tok/s` | `9,365.7 tok/s` | `3.95x` |
 
-The XMX path is exact against the fallback at all three measured depths, serial greedy matches MTP-K2 (`165.58-165.97 tok/s` in the 8K receipt), and the quality gates pass: `P-dec kl_p99 = 0.2066` versus `0.2198` for symmetric INT8 KV, with the NC2 known-bad control rejected. Set `XE_K8V4_XMX_PREFILL=0` only for A/B diagnosis.
+The XMX path is exact against the fallback at all three measured depths, serial greedy matches MTP-K2 (`ndiff = 0`), and the quality gates pass: decode-split `kl_p99 = 0.2066` versus `0.2198` for symmetric INT8 KV (paired prefill delta `+0.0048` KL, prefill `p99` `0.221` vs `0.190`), with the NC2 known-bad control rejected. Set `XE_K8V4_XMX_PREFILL=0` only for A/B diagnosis.
 
 Ready-to-run shape:
 
@@ -230,6 +230,15 @@ The release measurement is deliberately modest: a 320-token JSON-schema generati
 `POST /v1/responses` now supports stateful continuations (`store: true` + `previous_response_id` with bounded retention/TTL/workspace limits, typed `404 previous_response_not_found`, and `503` workspace contention) alongside a 512 MiB Qwen4 Vision embedding cache (`PR #87`, `@Danmoreng`). `v0.14.0` also integrates `PR #95` (`@vogeligor-oss`, QSA chunk shape derived from indexer compress ratio, fixes `#90`), `PR #91` (`@timnevits`, deterministic host pipeline tests, fixes `#89`), and `PR #92` (`@timnevits`, native Arc Pro B65 `v0.13.0` receipts).
 
 `POST /v1/sessions/{id}/branches` is reserved in the API and returns `501` until session branching is implemented. Existing additive clients can key off `schema_version: 1`; do not parse the exactness headers as proof for sampling modes outside the exact greedy contract.
+
+### K. `XeDraft` (Apache-2.0 Open Drafter Architecture & Trainer) + Quality Trade-Offs
+
+`v0.14.0` introduces the complete open **XeDraft** foundation designed specifically for Intel Xe2 silicon physics alongside the [`docs/DRAFTING-ARCHITECTURE.md`](DRAFTING-ARCHITECTURE.md) Day-0 playbook:
+
+- **Engine contract (`src/xedraft_contract.hpp`, 100 CPU checks):** strict `xedraft_config` v1 schema, anchor/known-prefix/suffix-hint/mask slot builder, block-aligned **in-place 32K INT8 `lm_head`** planner (`0 B` extra weight VRAM vs `67.2 MB` for a copied INT8 head, with optional `read_amplification <= 1.25x` guard for Xe2's 16-row DPAS layout), and zero-snapshot GDN tree validator.
+- **Apache-2.0 PyTorch trainer & exporter (`tools/xedraft/`, 63 PyTorch checks):** self-distillation trainer with leading-prefix known spans, depth-decayed aux loss, streaming `O(1 batch)` temperature calibration, offline `--pilot-eval`, and fail-closed `export_xedraft_xe2.py --check`. *(No XeDraft weights or serving speedups are shipped yet; weights follow once `V(9..16)` and the engine-as-teacher pilot run.)*
+- **Full-context speculative scaling (`4K -> 505K`, real sampling `T=1.0, P=0.95, K=20` on 1× B70):** `v0.14.0` INT8 + DFlash-7 runs **`209.4 -> 168.9 tok/s`** across `4K -> 253K`; `v0.14.0` `k8v4` (`1M`-fit + BF16 `S_state`) + MTP-K2 runs **`157.3 -> 154.0 tok/s`** all the way out to **`505,431` tokens live on a single 32 GB GPU** (serial no-drafter: `124.9 -> 115.7 tok/s` INT8 @ `253K`, `117.0 -> 109.3 tok/s` `k8v4` @ `505K`).
+- **Measured quality trade-offs (full 248,320-vocab KL vs exact BF16/FP32):** `XE_GDN_SSTATE=bf16` (`KL 0.0154`, `p99 0.0950`, `99.0%` Top-5), `--kv-quant int8` (`KL 0.0288`, `p99 0.2198`, `99.0%` Top-5), `--kv-quant k8v4` (`KL 0.0337`, decode-split `p99 0.2066 < INT8`, `98.4%` Top-5, paired prefill delta vs INT8 only `+0.0048` KL; NC2 control `manifold_2b` at `KL 0.0757` rejected by gate).
 
 ---
 

@@ -8,7 +8,15 @@ Single binary · zero Python runtime · zero PyTorch · Docker optional · OpenA
 </p>
 
 <p align="center">
-  <img src="assets/v014-context-scaling-curve.png" alt="xe-serve v0.14.0 full context-depth scaling curve (4K to 505K live on 1x Arc Pro B70, real sampling)" width="100%">
+  <img src="assets/v014-context-scaling-curve.png" alt="xe-serve v0.14.0 full context-depth scaling curve (4K to 505K live on 1x Arc Pro B70: DFlash-7, k8v4 MTP-K2, and serial decode under real sampling)" width="100%">
+</p>
+
+<p align="center">
+  <img src="assets/v014-quality-vs-efficiency.png" alt="xe-serve v0.14.0 quality vs memory trade-off across KV/state quantization and XeBit weight tiers" width="100%">
+</p>
+
+<p align="center">
+  <img src="assets/v014-xedraft-architecture.png" alt="xe-serve v0.14.0 XeDraft open Apache-2.0 drafter architecture and DSpine B=16 speculative stack" width="100%">
 </p>
 
 <p align="center">

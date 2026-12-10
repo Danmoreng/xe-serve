@@ -21,7 +21,8 @@
 
 ## What's New in `v0.14.0`
 
-- **1M (`1,048,576`) Single-Card Qwen4 Context (`--kv-quant k8v4`) + Native XMX Prefill:** Asymmetric INT8-K / Manifold4b-V KV fits the full `1M` context in `30.30 GiB` VRAM on a single `32 GB` Arc Pro B70, with **`4.11×` faster** native XMX prefill (**`10,261 tok/s`** @ `8K`, **`9,917`** @ `32K`, **`9,366`** @ `64K`, `exact = True`, `P-dec kl_p99 = 0.2066 < int8 0.2198`; `--tp 1 --pp 1 --max-concurrent 1 --no-vision`).
+- **1M (`1,048,576`) Single-Card Qwen4 Context (`--kv-quant k8v4`) + Native XMX Prefill:** Asymmetric INT8-K / Manifold4b-V KV fits the full `1M` context in `30.30 GiB` VRAM on a single `32 GB` Arc Pro B70, with **`4.11×` faster** native XMX prefill and live real-sampled decode of **`154.0 tok/s` (`MTP-K2`) / `109.3 tok/s` (serial) at `505,431` tokens** (decode split `kl_p99 = 0.2066 < INT8 0.2198`, `98.4%` Top-5 hit; `--tp 1 --pp 1 --max-concurrent 1 --no-vision`).
+- **Introducing `XeDraft` (Apache-2.0) + `DSpine B=16` & `m16` Single-Pass Drafting:** Ships the complete open **XeDraft** engine contract (`src/xedraft_contract.hpp`), PyTorch self-distillation trainer & exporter (`tools/xedraft/`, Apache-2.0, block-aligned in-place 32K `lm_head` = `0 B` extra VRAM, engine-as-teacher blueprint), standardized **`DSpine B=16` + single-pass `M = 9..16` XMX projections** across Qwen4, Qwen3.5/3.8, and Gemma-4 (`-12.5%` draft latency), locality-aware **`XE_ADAPTIVE_K_U=1`** with 16-byte device popcount keeping target graph replay ON, independent drafter graph replay on `10–16 GB` cards, HTTP `top_k` cliff fix, and the Day-0 **Nemotron-H + Nemotron-3.5-Lightning DFlash** architecture playbook ([`docs/DRAFTING-ARCHITECTURE.md`](docs/DRAFTING-ARCHITECTURE.md)). *(Trained XeDraft weights are planned next; no XeDraft serving speed is claimed yet.)*
 - **Tier-3 NVMe `XEP3 v1` (`O_DIRECT`) Prefix Cache Spillover (`--prefix-cache-nvme-dir`):** Opt-in bounded-quota NVMe spillover with dual CRC32C checksums and fail-closed identity validation delivers **`3.11×` faster `61K` alternating-session return** (`7,848.9 -> 2,521.1 ms`, `99.92%` cached, `exact = True`) at **zero extra host RAM**.
 - **Zero-Stall Layer-Sliced Prefill (`--prefill-layer-slice 2`):** Single-GPU Qwen4 prefill yields at N-layer boundaries so active decode streams interleave cleanly — cutting `8K` prefill decode stall **`p99 TBT` by `9.25×`** (`118.5 -> 12.8 ms`) and **worst stall by `15.2×`** (`280.5 -> 18.4 ms`, `exact = True`; `10K` `--prefill-chunk 4096`: `p99 136.2 -> 15.2 ms`, `9.0×`).
 - **Exact Multi-Slot XMX (`536.1 tok/s` sampled `C=32`), `C=16` DFlash-2 Swarm & Fast MoE Fix:** Under real model-card sampling (`T=1.0, P=0.95, K=20, seed=42`) on 1× Arc Pro B70, pointer-table XMX multi-slot decode climbs **`453.2 -> 515.2 tok/s`** at `C=16` (**`+13.7%`**) and **`478.4 -> 536.1 tok/s`** at `C=32` (**`+12.1%`**), with bit-exact greedy parity (`32/32` `ndiff = 0`); row-budgeted **`C=16` DFlash-2 Swarm** climbs **`282.9 (v0.13 max C=4) -> 329.7 tok/s`** (**`+16.6%`**, `4×` concurrency, `ndiff = 0` on greedy parity); restoring the fast grouped MoE decode/verify lookup lifts real-sampled `C=1` DFlash-2 **`+7.5%`** (`170.8 -> 183.5 tok/s`, guarded by a permanent static literal-kernel-name gate).
@@ -82,18 +83,49 @@ python3 tools/xe_release_bench.py compare before_v013.json after_v014.json
 ### Full Context-Depth Scaling Curve (`4K -> 505K` Live on `1× Arc Pro B70`, Real Sampling `T=1.0, P=0.95, K=20`)
 
 <p align="center">
-  <img src="docs/assets/v014-context-scaling-curve.png" alt="xe-serve v0.14.0 full context-depth scaling curve from 4K to 505K on 1x Intel Arc Pro B70 (prefill and decode tok/s, real model-card sampling)" width="100%" />
+  <img src="docs/assets/v014-context-scaling-curve.png" alt="xe-serve v0.14.0 full context-depth scaling curve from 4K to 505K on 1x Intel Arc Pro B70 (prefill, speculative DFlash/MTP, and serial decode tok/s under real model-card sampling)" width="100%" />
 </p>
 
-| Prompt Depth | `v0.13.0` INT8 Prefill / Decode | `v0.14.0` INT8 Prefill / Decode | `v0.14.0` `k8v4` (`1M`-fit + BF16 `S_state`) Prefill / Decode |
-|---:|---:|---:|---:|
-| **`4,024` tok** | `9,053.9` / `122.66 tok/s` | **`11,235.0`** / **`124.85 tok/s`** | `10,491.2` / `116.96 tok/s` |
-| **`15,729` tok** | `9,995.4` / `121.31 tok/s` | **`10,007.4`** / **`121.76 tok/s`** | `9,325.1` / `120.95 tok/s` |
-| **`31,393` tok** | `9,403.5` / `121.33 tok/s` | **`9,439.9`** / `120.30 tok/s` | `8,788.1` / `118.08 tok/s` |
-| **`62,721` tok** | `8,848.1` / `118.61 tok/s` | `8,806.0` / **`120.58 tok/s`** | `8,235.4` / `117.36 tok/s` |
-| **`126,426` tok** | `8,098.1` / `118.17 tok/s` | `8,061.8` / **`119.82 tok/s`** | `7,532.1` / `116.13 tok/s` |
-| **`252,786` tok** | `7,027.3` / `115.08 tok/s` | `7,001.8` / **`115.70 tok/s`** (`92.7%` ret.) | `6,567.2` / `113.34 tok/s` |
-| **`505,411` tok** | — | — | **`5,324.5`** / **`109.32 tok/s`** *(live on 1× 32 GB GPU)* |
+| Prompt Depth | `v0.14.0` INT8 + **DFlash-7** *(Prefill / Spec Decode)* | `v0.14.0` `k8v4` `1M`-fit + **MTP-K2** *(Prefill / Spec Decode)* | `v0.14.0` INT8 **Serial** *(no drafter)* | `v0.14.0` `k8v4` **Serial** *(no drafter)* |
+|---:|---:|---:|---:|---:|
+| **`~4K` tok** | `10,375` / **`209.36 tok/s`** | `9,926` / **`157.30 tok/s`** | `11,235` / `124.85 tok/s` | `10,491` / `116.96 tok/s` |
+| **`~16K` tok** | `9,997` / **`156.98 tok/s`** | `8,805` / **`174.46 tok/s`** | `10,007` / `121.76 tok/s` | `9,325` / `120.95 tok/s` |
+| **`~31K` tok** | `9,459` / **`171.67 tok/s`** | `8,280` / **`159.79 tok/s`** | `9,440` / `120.30 tok/s` | `8,788` / `118.08 tok/s` |
+| **`~63K` tok** | `8,890` / **`172.73 tok/s`** | `7,746` / **`166.24 tok/s`** | `8,806` / `120.58 tok/s` | `8,235` / `117.36 tok/s` |
+| **`~126K` tok** | `8,176` / **`179.26 tok/s`** | `7,076` / **`139.99 tok/s`** | `8,062` / `119.82 tok/s` | `7,532` / `116.13 tok/s` |
+| **`~253K` tok** | `7,105` / **`168.87 tok/s`** | `6,173` / **`171.31 tok/s`** | `7,002` / `115.70 tok/s` | `6,567` / `113.34 tok/s` |
+| **`~505K` tok** | — *(needs `k8v4` for `1M` fit)* | **`5,008`** / **`154.01 tok/s`** *(live on 1× 32 GB GPU)* | — | `5,325` / `109.32 tok/s` |
+
+### Quality vs Memory Trade-Off: What You Win & What You Lose (`v0.14.0`)
+
+<p align="center">
+  <img src="docs/assets/v014-quality-vs-efficiency.png" alt="xe-serve v0.14.0 quality vs memory trade-off across KV/state quantization and XeBit weight tiers" width="100%" />
+</p>
+
+| Precision Setting (`Qwen4-35B-A3B`) | What You WIN | What You LOSE (Full-Vocab KL ↓ vs Exact BF16/FP32) | Top-5 Ref Argmax Hit ↑ | Gate |
+|---|---|---:|---:|---|
+| **`BF16 KV` + `FP32 S_state`** | Zero KV/state quantization loss (`526K` max 1× B70) | `0.0000` (exact reference) | `100.0%` | Reference |
+| **`XE_GDN_SSTATE=bf16`** (opt-in) | **`2.0×` less GDN state VRAM** (`60 -> 30 MiB/slot`), `+5.1%` @ 65K | `0.0154` mean / `0.0950` `p99` | **`99.02%`** | **PASS** (`4/4` depths exact) |
+| **`--kv-quant int8`** | **`2.0×` less KV VRAM** (`991K` max 1× B70) | `0.0288` dec / `0.2198` `p99` | **`99.02%`** | **PASS** |
+| **`--kv-quant k8v4`** (`v0.14.0`) | **Full `1M` (`1,048,576`) on 1 GPU** (`-60%` KV bytes vs BF16) | `0.0337` dec / **`0.2066` `p99`** *(lower than INT8 on decode split)* | **`98.43%`** | **PASS** (`+0.0048` paired prefill KL vs INT8) |
+| *`manifold_2b` (NC2 control)* | *(Not shipped — negative control)* | `0.0757` mean / `0.4607` `p99` (`2.4×` worse) | `94.62%` | **REJECTED** |
+
+| Weight Tier (`Qwen4-35B-A3B`) | `bpw` / Weight VRAM | Best Cards | WT2 KL ↓ (`Top-1 / Top-5`) | Code KL ↓ (`Top-1 / Top-5`) |
+|---|---:|---|---:|---:|
+| **`XeBit4.3` Compact** | `4.29 bpw` / `16.24 GiB` | `B570` / `B580` / `Pro B50` / `B60` | `0.1111` (`86.0% / 98.9%`) | `0.1840` (`90.8% / 98.7%`) |
+| **`XeBit4.9` Standard** | `4.91 bpw` / `18.74 GiB` | **`1× B60/B65/B70` default** / `2× B50` | **`0.0658`** (`89.2% / 99.7%`) | **`0.1162`** (`92.6% / 99.5%`) |
+| **`XeBit6.1` Ultra** | `6.11 bpw` / `23.66 GiB` | `1× B70` max quality / `2× B60/B70` | **`0.0521`** (`90.5% / 99.7%`) | **`0.1076`** (`92.4% / 99.6%`) |
+| **`XeBit8.6` Max** | `8.56 bpw` / `32.22 GiB` | `2× B60` / `2× B70` (`--tp 2`) | **`0.0319`** (`91.6% / 99.8%`) | **`0.0685`** (`94.1% / 99.5%`) |
+
+### `XeDraft` (Apache-2.0) & Zero-Stall Serving Architecture (`v0.14.0`)
+
+<p align="center">
+  <img src="docs/assets/v014-xedraft-architecture.png" alt="xe-serve v0.14.0 XeDraft open Apache-2.0 drafter architecture, DSpine B=16, in-place 32K lm_head, and 16B device popcount" width="100%" />
+</p>
+
+<p align="center">
+  <img src="docs/assets/v014-layer-slice-demo.gif" alt="Zero-stall layer-sliced prefill animation: 118.5 ms p99 freeze vs 12.8 ms smooth streaming (9.25x lower stall)" width="100%" />
+</p>
 
 ### VRAM, Memory & Context Capacity Reductions (`v0.14.0`)
 
