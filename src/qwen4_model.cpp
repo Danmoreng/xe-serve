@@ -7105,20 +7105,6 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
         (moe_slots_ > 0) ? kL0MarginMoe : kL0MarginStandalone,
         vram_reserve_bytes());
     if (l0_.total_vram_bytes_ == 0) return 0; // fail closed: unknown VRAM falls back to chunk-major prefill
-    // Map any demand-paged VMEM KV pages needed for this span before sizing layer-major scratch so
-    // alloc_device_bytes_ reflects actual mapped KV and TempDevs can safely borrow unmapped KV reserve.
-    ensure_slot_kv_capacity(active_slot_, pos0 + n_tokens);
-    const uint64_t avail_vram = (l0_.total_vram_bytes_ > l0_.alloc_device_bytes_ + kL0Margin + kExtraSlack)
-        ? (l0_.total_vram_bytes_ - l0_.alloc_device_bytes_ - kL0Margin - kExtraSlack)
-        : 0;
-    int sc_res = 0, sc_page = 0;
-    for (int sc = n_cand; sc >= 2; --sc) {
-        if (sc_bytes(sc, false) <= avail_vram) { sc_res = sc; break; }
-    }
-    for (int sc = n_cand; sc >= 2; --sc) {
-        if (sc_bytes(sc, true) <= avail_vram) { sc_page = sc; break; }
-    }
-    auto n_groups = [&](int sc) -> int { return sc < 2 ? n_cand : (n_cand + sc - 1) / sc; };
     // Estimate one full-model pass of cold expert H2D bytes across all MoE classes.
     // Paging hc/blk/inj synchronously costs 4 * (sc_page - 1) * (hc+blk+inj) * L per group;
     // only enable page_state when that synchronous PCIe traffic is strictly < half the saved async expert H2D.
@@ -7130,15 +7116,6 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
         for (const auto& t : mc.tensors) per_exp += t.per_expert;
         cold_pass_bytes += (total_exp - res_exp) * per_exp;
     }
-    const uint64_t saved_passes = (sc_page >= 2 && n_groups(sc_page) < n_groups(sc_res))
-        ? (uint64_t)(n_groups(sc_res) - n_groups(sc_page)) : 0;
-    const uint64_t page_io_bytes = (sc_page >= 2)
-        ? (4ULL * (uint64_t)(sc_page - 1) * (hc_b + blk_b + inj_b) * (uint64_t)cfg_.num_layers * (uint64_t)n_groups(sc_page))
-        : 0;
-    const bool page_state = (sc_page >= 2) && (saved_passes > 0) &&
-                            (page_io_bytes * 2ULL < saved_passes * cold_pass_bytes);
-    const int max_sc = page_state ? sc_page : sc_res;
-    if (max_sc < 2) return 0;
 
     struct TempDevs {
         L0Runtime& l0;
@@ -7186,15 +7163,41 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
         }
     };
 
-    int done = 0;
-    ensure_slot_kv_capacity(active_slot_, pos0 + n_tokens);
-    // The candidate chunks are contiguous and evenly sized except for a possible final partial chunk.
-    // Process them in groups of at least two; a single leftover chunk intentionally falls back to forward_batch.
+    // Process candidate chunks in dynamically sized groups of >= 2. Map demand-paged VMEM KV pages
+    // incrementally per group (rather than all pos0 + n_tokens up front) so long 128K-256K prompts
+    // keep borrowing unmapped KV reserve for layer-major scratch across every group that still fits.
     int chunk_pos = 0;
-    done = 0;
+    int done = 0;
     while (chunk_pos < n_cand) {
         if (should_abort && should_abort()) break;
-        const int sc = std::min(max_sc, n_cand - chunk_pos);
+        const int rem_cand = n_cand - chunk_pos;
+        if (rem_cand < 2) break;
+        auto pick_group = [&](int limit) -> std::pair<int, bool> {
+            const uint64_t avail = (l0_.total_vram_bytes_ > l0_.alloc_device_bytes_ + kL0Margin + kExtraSlack)
+                ? (l0_.total_vram_bytes_ - l0_.alloc_device_bytes_ - kL0Margin - kExtraSlack)
+                : 0;
+            int sr = 0, sp = 0;
+            for (int cand = limit; cand >= 2; --cand) {
+                if (sc_bytes(cand, false) <= avail) { sr = cand; break; }
+            }
+            for (int cand = limit; cand >= 2; --cand) {
+                if (sc_bytes(cand, true) <= avail) { sp = cand; break; }
+            }
+            auto ng = [&](int s) -> int { return s < 2 ? rem_cand : (rem_cand + s - 1) / s; };
+            const uint64_t saved = (sp >= 2 && ng(sp) < ng(sr)) ? (uint64_t)(ng(sr) - ng(sp)) : 0;
+            const uint64_t page_io = (sp >= 2)
+                ? (4ULL * (uint64_t)(sp - 1) * (hc_b + blk_b + inj_b) * (uint64_t)cfg_.num_layers * (uint64_t)ng(sp))
+                : 0;
+            const bool ps = (sp >= 2) && (saved > 0) && (page_io * 2ULL < saved * cold_pass_bytes);
+            return {ps ? sp : sr, ps};
+        };
+        auto [sc_try, ps_try] = pick_group(rem_cand);
+        (void)ps_try;
+        if (sc_try < 2) break;
+        int P_try = 0;
+        for (int c = 0; c < sc_try; ++c) P_try += cand_len[(size_t)chunk_pos + c];
+        ensure_slot_kv_capacity(active_slot_, pos0 + done + P_try);
+        auto [sc, page_state] = pick_group(sc_try);
         if (sc < 2) break;
         std::vector<int> c_off((size_t)sc), c_len((size_t)sc);
         int P_sc = 0;
