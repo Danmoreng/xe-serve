@@ -387,12 +387,31 @@ Qwen3HybridEngine::Qwen3HybridEngine(L0Runtime& l0, const std::string& kernel_di
     load_config_and_weights(model_dir, kernel_dir);
     alloc_scratch_and_kv(prefill_chunk, auto_vram_bytes);
     verify_prerot_min_cols_ = (int)env_int("XE_Q3_VERIFY_PREROT_MIN_COLS", 0, 0, INT32_MAX);
-    if (verify_prerot_min_cols_ != 0 && shard_.size == 1) {
+    serial_prerot_min_cols_ = (int)env_int("XE_Q3_SERIAL_PREROT_MIN_COLS", 0, 0, INT32_MAX);
+    const bool fuse_norm_rotate = env_flag_on("XE_Q3_VERIFY_FUSE_NORM_ROT");
+    const bool save_m3_sums = env_flag_on("XE_Q3_VERIFY_M3_SAVED_SUMS");
+    fuse_verify_norm_ = fuse_norm_rotate;
+    serial_fuse_norm_rotate_ = serial_prerot_min_cols_ != 0 && env_flag_on("XE_Q3_SERIAL_FUSE_NORM_ROT");
+    if ((verify_prerot_min_cols_ != 0 || serial_prerot_min_cols_ != 0) && shard_.size == 1) {
         k_verify_rotate_ = l0_.get_kernel(mod_dec_, "hf_moe_rotate_had128");
-        k_verify_rotated_[0] = l0_.get_kernel(mod_dec_, "hf_decode_rotated_m3");
-        k_verify_rotated_[1] = l0_.get_kernel(mod_dec_, "hf_decode_rotated_m4");
+        if (serial_prerot_min_cols_ != 0) {
+            k_serial_rotated_ = l0_.get_kernel(mod_dec_, "hf_decode_rotated_m1");
+        }
+        if (verify_prerot_min_cols_ != 0) {
+            k_verify_rotated_[0] = l0_.get_kernel(mod_dec_, "hf_decode_rotated_m3");
+            k_verify_rotated_[1] = l0_.get_kernel(mod_dec_, "hf_decode_rotated_m4");
+        }
+        if (local_.H == 2560 && ((verify_prerot_min_cols_ != 0 && fuse_norm_rotate) || serial_fuse_norm_rotate_)) {
+            k_verify_norm_rotate_ = l0_.get_kernel(mod_gdn_, "qwen3_rmsnorm_1pw_fwht128_fp32");
+        }
         const int max_k = std::max({local_.H, local_.I, local_.q_n(), local_.hv_d()});
-        d_verify_rotated_ = l0_.alloc_device((size_t)4 * max_k * sizeof(float), 64);
+        const int rows = verify_prerot_min_cols_ != 0 ? 4 : 1;
+        d_verify_rotated_ = l0_.alloc_device((size_t)rows * max_k * sizeof(float), 64);
+        if (verify_prerot_min_cols_ != 0 && save_m3_sums) {
+            k_verify_rotate_sum_ = l0_.get_kernel(mod_dec_, "hf_moe_rotate_sum_had128");
+            k_verify_rotated_sum_m3_ = l0_.get_kernel(mod_dec_, "hf_decode_rotated_sum_m3");
+            d_verify_act_sums_ = l0_.alloc_device((size_t)3 * ((max_k + 15) / 16) * sizeof(float), 64);
+        }
     }
     reset_state();
     if (cfg_.has_mtp && shard_.rank == 0) ensure_lm_head_i8();
@@ -1312,6 +1331,12 @@ void Qwen3HybridEngine::launch_dense_linear_prequant(const Q3PackedLinear& lin, 
                out, d_ci32_dummy_, M, lin.N, lin.K, dump);
 }
 
+void Qwen3HybridEngine::launch_rotated_projection(ze_kernel_handle_t kernel, const Q3PackedLinear& lin,
+                                                   void* out) {
+    l0_.launch(kernel, (uint32_t)((lin.N + 31) / 32), 1, 1, 128, 1, 1,
+               d_verify_rotated_, lin.q_pack, lin.u_pack, lin.d_row, lin.bias_corr, out, lin.N, lin.K);
+}
+
 // One projection. q3_plan_linear picks the path; a verify batch of any M up to 16 is one activation-quantize launch
 // plus one XMX launch that reads the weights once.
 void Qwen3HybridEngine::launch_dense_linear(const Q3PackedLinear& lin, void* x, void* out, int M,
@@ -1322,13 +1347,27 @@ void Qwen3HybridEngine::launch_dense_linear(const Q3PackedLinear& lin, void* x, 
     const Q3LinearPlan plan = simt_verify ? Q3LinearPlan{Q3Gemm::SimtPerRow, 0, M}
                                         : q3_plan_linear(M, lin.bits, lin.K, max_decode_batch_, verify_w4a8_, use_dpas_m1_);
 
-    if (simt_verify && k_verify_rotate_ && lin.bits == 4 && lin.had_block == 128 &&
-        (M == 3 || M == 4) && lin.N >= verify_prerot_min_cols_) {
-        l0_.launch(k_verify_rotate_, 1, (uint32_t)M, 1, 128, 1, 1,
-                   x, signs, d_verify_rotated_, lin.K);
-        l0_.launch(k_verify_rotated_[M - 3], (uint32_t)((lin.N + 31) / 32), 1, 1, 128, 1, 1,
-                   d_verify_rotated_, lin.q_pack, lin.u_pack, lin.d_row, lin.bias_corr, out, lin.N, lin.K);
-        return;
+    if (plan.kind == Q3Gemm::SimtPerRow && k_verify_rotate_ && lin.bits == 4 && lin.had_block == 128) {
+        ze_kernel_handle_t rotated = nullptr;
+        if (M == 1 && lin.N >= serial_prerot_min_cols_) {
+            rotated = k_serial_rotated_;
+        } else if (simt_verify && (M == 3 || M == 4) && lin.N >= verify_prerot_min_cols_) {
+            rotated = k_verify_rotated_[M - 3];
+        }
+        if (rotated && M == 3 && k_verify_rotate_sum_) {
+            l0_.launch(k_verify_rotate_sum_, 1, (uint32_t)M, 1, 128, 1, 1,
+                       x, signs, d_verify_rotated_, d_verify_act_sums_, lin.K);
+            l0_.launch(k_verify_rotated_sum_m3_, (uint32_t)((lin.N + 31) / 32), 1, 1, 128, 1, 1,
+                       d_verify_rotated_, d_verify_act_sums_, lin.q_pack, lin.u_pack, lin.d_row,
+                       lin.bias_corr, out, lin.N, lin.K);
+            return;
+        }
+        if (rotated) {
+            l0_.launch(k_verify_rotate_, 1, (uint32_t)M, 1, 128, 1, 1,
+                       x, signs, d_verify_rotated_, lin.K);
+            launch_rotated_projection(rotated, lin, out);
+            return;
+        }
     }
 
     if (plan.kind == Q3Gemm::SimtPerRow) {
@@ -1651,6 +1690,16 @@ void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm
         return (int64_t)lin.K * bound <= (int64_t)INT32_MAX;
     };
 
+    const bool serial_rotate_norm = M == 1 && serial_fuse_norm_rotate_ && k_serial_rotated_;
+    const bool verify_rotate_norm = simt_verify && (M == 3 || M == 4) && fuse_verify_norm_;
+    const auto norm_projection = serial_rotate_norm ? k_serial_rotated_ :
+                                 verify_rotate_norm ? k_verify_rotated_[M - 3] : nullptr;
+    const auto can_rotate_norm = [&](const Q3PackedLinear& lin) {
+        return norm_projection && k_verify_norm_rotate_ && lin.K == H &&
+               lin.bits == 4 && lin.had_block == 128 &&
+               lin.N >= (serial_rotate_norm ? serial_prerot_min_cols_ : verify_prerot_min_cols_);
+    };
+
     for (int l = 0; l < cfg_.num_layers; ++l) {
         const auto& lw = layers_[l];
         int tap_idx = -1;
@@ -1664,7 +1713,12 @@ void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm
         const bool fuse_in = can_fuse_pre && (!sp || l == 0) && first_single && tap_idx < 0 &&
                              first_lin.had_block == 128 && (H % 128 == 0) && dpas_safe_lin(first_lin);
 
-        if (fuse_in) {
+        const bool rotate_in = first_single && tap_idx < 0 && can_rotate_norm(first_lin);
+        if (rotate_in) {
+            l0_.launch(k_verify_norm_rotate_, (uint32_t)M, 1, 1, 256, 1, 1, d_hidden_,
+                       l == 0 ? nullptr : d_mlp_out_, lw.input_layernorm, first_lin.signs,
+                       d_verify_rotated_, cfg_.rms_norm_eps);
+        } else if (fuse_in) {
             if (l == 0) {
                 l0_.launch(k_rmsnorm_1pw_fwht_, (uint32_t)M, 1, 1, 256, 1, 1,
                            d_hidden_, lw.input_layernorm, first_lin.signs, d_xi8_, d_sx_, H, cfg_.rms_norm_eps);
@@ -1692,7 +1746,8 @@ void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm
             int conv_ab_off = 0, conv_ab_dim = 0;
             if (lw.ab_fused) {
                 qkvz_stride = c_qkv_ + hv_d + 2 * Hv;
-                if (fuse_in) launch_dense_linear_prequant(lw.in_proj_qkvz, d_qkvz_, M);
+                if (rotate_in) launch_rotated_projection(norm_projection, lw.in_proj_qkvz, d_qkvz_);
+                else if (fuse_in) launch_dense_linear_prequant(lw.in_proj_qkvz, d_qkvz_, M);
                 else         launch_from_norm(lw.in_proj_qkvz, d_qkvz_, M, sp && l > 0, simt_verify);
                 ab_ptr = static_cast<uint16_t*>(d_qkvz_) + (c_qkv_ + hv_d);
                 ab_stride = qkvz_stride;
@@ -1735,7 +1790,8 @@ void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm
                 launch_row_proj_and_comm(lw.gdn_out_proj, d_gdn_y_, d_o_out_, M, fuse_gdn, sp, simt_verify);
             }
         } else {
-            if (fuse_in) launch_dense_linear_prequant(lw.qkv_gate_proj, d_qkv_gate_, M);
+            if (rotate_in) launch_rotated_projection(norm_projection, lw.qkv_gate_proj, d_qkv_gate_);
+            else if (fuse_in) launch_dense_linear_prequant(lw.qkv_gate_proj, d_qkv_gate_, M);
             else         launch_from_norm(lw.qkv_gate_proj, d_qkv_gate_, M, sp && l > 0, simt_verify);
 
             const bool kv_int8 = kv_quant_ == Q3KvQuant::Int8;
@@ -1807,7 +1863,12 @@ void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm
 
         const bool fuse_mlp_in = can_fuse_pre && !sp && lw.mlp_gate_up.had_block == 128 &&
                                  (H % 128 == 0) && dpas_safe_lin(lw.mlp_gate_up);
-        if (fuse_mlp_in) {
+        if (can_rotate_norm(lw.mlp_gate_up)) {
+            l0_.launch(k_verify_norm_rotate_, (uint32_t)M, 1, 1, 256, 1, 1,
+                       d_hidden_, d_o_out_, lw.post_attention_layernorm, lw.mlp_gate_up.signs,
+                       d_verify_rotated_, cfg_.rms_norm_eps);
+            launch_rotated_projection(norm_projection, lw.mlp_gate_up, d_mlp_gu_);
+        } else if (fuse_mlp_in) {
             l0_.launch(k_add_rmsnorm_1pw_fwht_, (uint32_t)M, 1, 1, 256, 1, 1,
                        d_hidden_, d_o_out_, lw.post_attention_layernorm, lw.mlp_gate_up.signs,
                        d_xi8_, d_sx_, H, cfg_.rms_norm_eps);

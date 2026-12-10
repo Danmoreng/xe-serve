@@ -391,9 +391,17 @@ private:
     friend class Qwen3DFlash2Drafter;
     bool exact_verify_ = false;
     int verify_prerot_min_cols_ = 0;
+    int serial_prerot_min_cols_ = 0;
+    bool serial_fuse_norm_rotate_ = false;
+    bool fuse_verify_norm_ = false;
     ze_kernel_handle_t k_verify_rotate_ = nullptr;
+    ze_kernel_handle_t k_verify_norm_rotate_ = nullptr;
+    ze_kernel_handle_t k_serial_rotated_ = nullptr;
     ze_kernel_handle_t k_verify_rotated_[2]{};
     void* d_verify_rotated_ = nullptr;
+    void* d_verify_act_sums_ = nullptr;
+    ze_kernel_handle_t k_verify_rotate_sum_ = nullptr;
+    ze_kernel_handle_t k_verify_rotated_sum_m3_ = nullptr;
     int greedy_mtp_vocab_ = 0;
     uint16_t* h_draft_input_ = nullptr;
     float* h_logits_stage_ = nullptr;
@@ -447,6 +455,7 @@ private:
                                          const int* h_tok, const int* h_pos);
     void forward_batch_tp(const int* tok_ids, const int* positions, int M, int* out_next_tokens,
                           bool compute_lm_head, float* dump_last_logits, bool is_verify);
+    void launch_rotated_projection(ze_kernel_handle_t kernel, const Q3PackedLinear& lin, void* out);
     void launch_dense_linear(const Q3PackedLinear& lin, void* x, void* out, int M, bool simt_verify = false);
     void launch_dense_linear_prequant(const Q3PackedLinear& lin, void* out, int M, int row_off = 0);
     void launch_row_proj_and_comm(const Q3PackedLinear& lin, void* x, void* out, int M, bool prequant, bool sp, bool simt_verify);

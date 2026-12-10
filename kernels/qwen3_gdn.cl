@@ -1332,6 +1332,59 @@ kernel void qwen3_gdn_norm_gate_fwht128_actq(
     #undef Q3_GDN_FUSED_HEAD
 }
 
+// Preserve the BF16 residual and normalization rounding and the original
+// RMSNorm reduction order before producing FP32 Hadamard activations.
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void qwen3_rmsnorm_1pw_fwht128_fp32(
+    global ushort* restrict hidden,
+    global const ushort* restrict delta,
+    global const ushort* restrict w,
+    global const char* restrict signs,
+    global float* restrict rotated,
+    const float eps
+) {
+    const int H = 2560;
+    const int row = (int)get_group_id(0);
+    const int lid = (int)get_local_id(0);
+    const int sg = lid >> 4;
+    const int lane = lid & 15;
+    local uint4 residual[2560 / 8];
+    local float sg_sums[16];
+    global uint4* h4 = (global uint4*)(hidden + (long)row * H);
+
+    float sum_sq = 0.0f;
+    for (int v = lid; v < H / 8; v += 256) {
+        uint4 hb = h4[v];
+        if (delta) {
+            const global uint4* d4 = (const global uint4*)(delta + (long)row * H);
+            hb = q3_u4_add_bf16(hb, d4[v], &sum_sq);
+            h4[v] = hb;
+        } else {
+            sum_sq += q3_u4_sumsq(hb);
+        }
+        residual[v] = hb;
+    }
+    sum_sq = sub_group_reduce_add(sum_sq);
+    if (lane == 0) sg_sums[sg] = sum_sq;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const float inv_rms = rsqrt(sub_group_reduce_add(sg_sums[lane]) / (float)H + eps);
+
+    const local ushort* h = (const local ushort*)residual;
+    for (int block = sg; block < H / 128; block += 16) {
+        const int base = block * 128;
+        const ushort8 weight = intel_sub_group_block_read_us8(w + base);
+        const uchar8 sign = intel_sub_group_block_read_uc8((global const uchar*)signs + base);
+        float v[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float norm = bf16_to_f32(h[base + 16 * j + lane]) * inv_rms * (1.0f + bf16_to_f32(weight[j]));
+            v[j] = bf16_to_f32(f32_to_bf16(norm)) * (float)(char)sign[j];
+        }
+        q3_fwht128_sg16(v, lane);
+        intel_sub_group_block_write8((global uint*)rotated + (long)row * H + base, as_uint8(vload8(0, v)));
+    }
+}
+
 // 8d. Fused SwiGLU (SiLU(gate)*up) + Sign*FWHT128 + Per-Token INT8 ActQ.
 //     Bit-exact with silu_mul_bf16 -> fused_fwht128_actq; eliminates d_mlp_act_ DRAM traffic (142.6 MB/layer!).
 //     Grid: (M, 1, 1), Local: (512, 1, 1) [32 SGs x 5 cached blocks = single-pass up to I = 20,480].

@@ -1011,7 +1011,10 @@ DEFINE_BF16_DPAS_TALL(bf16_m128_n16, 128, 1, 16, 2, 8)
         _Pragma("unroll") for (int j = 0; j < (NJ); j++) xv[m][j] = rotated[j]; \
     }
 
-#define HF_DECODE_BODY(M_VAL, NJ, VEC_T, BLOCK_READ, FWHT, BLK_SHIFT, TO_OUT, PREPARE_X)                       \
+#define HF_DECODE_READ_SUM(x, m, j) sub_group_reduce_add(x)
+#define HF_DECODE_READ_SAVED_SUM(x, m, j) X_sum[((long)(m) * K + base) / 16 + (j)]
+
+#define HF_DECODE_BODY(M_VAL, NJ, VEC_T, BLOCK_READ, FWHT, BLK_SHIFT, TO_OUT, PREPARE_X, READ_SUM)                       \
     const int n0 = get_group_id(0) * 32;                                                            \
     const int sg = get_sub_group_id();                                                              \
     const int lane = get_sub_group_local_id();                                                      \
@@ -1044,7 +1047,7 @@ DEFINE_BF16_DPAS_TALL(bf16_m128_n16, 128, 1, 16, 2, 8)
                 const uint wa1 = w1[2 * g4], wb1 = w1[2 * g4 + 1];                                  \
                 _Pragma("unroll") for (int m = 0; m < M_VAL; m++) {                                 \
                     const float xl = xv[m][h * 4 + g4];                                             \
-                    const float xsum = sub_group_reduce_add(xl);                                    \
+                    const float xsum = READ_SUM(xl, m, h * 4 + g4);                                    \
                     float s0 = -8.0f * xsum, s1 = -8.0f * xsum;                                     \
                     float xb;                                                                       \
                     xb = sub_group_broadcast(xl,  0); s0 = fma(xb, (float)( wa0        & 0xFu), s0); s1 = fma(xb, (float)( wa1        & 0xFu), s1); \
@@ -1104,7 +1107,7 @@ kernel void NAME(                                                               
     const int N, const int K                                                                        \
 ) {                                                                                                 \
     local float slm_part[8][M_VAL][2][16];                                                          \
-    HF_DECODE_BODY(M_VAL, NJ, VEC_T, BLOCK_READ, FWHT, BLK_SHIFT, HF_BF16_OUT, HF_DECODE_PREPARE_FUSED)                      \
+    HF_DECODE_BODY(M_VAL, NJ, VEC_T, BLOCK_READ, FWHT, BLK_SHIFT, HF_BF16_OUT, HF_DECODE_PREPARE_FUSED, HF_DECODE_READ_SUM)                      \
 }
 
 // FP32 input from hf_moe_rotate_had128. Keep the fused kernel's eight K
@@ -1116,9 +1119,22 @@ kernel void NAME(global const float* X_rot, global const uint* W_base, global co
                  const int N, const int K) { \
     local float slm_part[8][M_VAL][2][16]; \
     HF_DECODE_BODY(M_VAL, 8, ushort8, intel_sub_group_block_read_us8, fwht128_sg16, 7, \
-                   HF_BF16_OUT, HF_DECODE_PREPARE_ROTATED) \
+                   HF_BF16_OUT, HF_DECODE_PREPARE_ROTATED, HF_DECODE_READ_SUM) \
 }
 
+#define DEFINE_HF_DECODE_SAVED_SUM(NAME, M_VAL) \
+__attribute__((intel_reqd_sub_group_size(16))) \
+kernel void NAME(global const float* X_rot, global const float* X_sum, global const uint* W_base, \
+                 global const ushort* U_base, global const float* D_base, global const float* B_base, \
+                 global ushort* C_base, const int N, const int K) { \
+    local float slm_part[8][M_VAL][2][16]; \
+    HF_DECODE_BODY(M_VAL, 8, ushort8, intel_sub_group_block_read_us8, fwht128_sg16, 7, \
+                   HF_BF16_OUT, HF_DECODE_PREPARE_ROTATED, HF_DECODE_READ_SAVED_SUM) \
+}
+
+DEFINE_HF_DECODE_SAVED_SUM(hf_decode_rotated_sum_m3, 3)
+
+DEFINE_HF_DECODE_ROTATED(hf_decode_rotated_m1, 1)
 DEFINE_HF_DECODE_ROTATED(hf_decode_rotated_m3, 3)
 DEFINE_HF_DECODE_ROTATED(hf_decode_rotated_m4, 4)
 
@@ -1175,7 +1191,7 @@ kernel void NAME(                                                               
     global const ushort* U_base = U + (long)e * (K >> 6) * N;                                       \
     global const float*  D_base = D + (long)e * N;                                                  \
     global const float*  B_base = (Bias != 0) ? Bias + (long)e * N : Bias;                          \
-    HF_DECODE_BODY(1, NJ, VEC_T, BLOCK_READ, FWHT, BLK_SHIFT, TO_OUT, HF_DECODE_PREPARE_FUSED)                               \
+    HF_DECODE_BODY(1, NJ, VEC_T, BLOCK_READ, FWHT, BLK_SHIFT, TO_OUT, HF_DECODE_PREPARE_FUSED, HF_DECODE_READ_SUM)                               \
 }
 
 DEFINE_HF_MOE_PAIR(hf_moe_pair_had128_bf16, 8, ushort8, intel_sub_group_block_read_us8, fwht128_sg16, 7, ushort, HF_BF16_OUT)
@@ -1257,6 +1273,33 @@ kernel void NAME(global const ushort* X, global const char* Signs, global float*
 
 DEFINE_HF_MOE_ROTATE(hf_moe_rotate_had128, 8, ushort8, intel_sub_group_block_read_us8, fwht128_sg16, 7)
 DEFINE_HF_MOE_ROTATE(hf_moe_rotate_had64, 4, ushort4, intel_sub_group_block_read_us4, fwht64_sg16, 6)
+
+// Produce the FP32 transform together with each 16-value sum in exactly
+// the subgroup reduction order used by the projection.
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void hf_moe_rotate_sum_had128(global const ushort* X, global const char* Signs,
+                                     global float* Xr, global float* Xs, const int K) {
+    const int row = get_group_id(1);
+    const int sg = get_sub_group_id();
+    const int lane = get_sub_group_local_id();
+    for (int blk = sg; blk < K / 128; blk += 8) {
+        const int base = blk * 128;
+        const long offset = (long)row * K + base;
+        const ushort8 xraw = intel_sub_group_block_read_us8(X + offset);
+        float v[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            v[j] = intel_convert_as_bfloat16_float(xraw[j]) * (float)Signs[base + j * 16 + lane];
+        }
+        fwht128_sg16(v, lane);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            Xr[offset + j * 16 + lane] = v[j];
+            const float sum = sub_group_reduce_add(v[j]);
+            if (lane == 0) Xs[offset / 16 + j] = sum;
+        }
+    }
+}
 
 // Tile body for a row class of M_VAL (the tile holds `len` <= M_VAL real rows;
 // padding rows repeat the last one and are never stored).  The expert's Q and
