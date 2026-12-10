@@ -2389,8 +2389,8 @@ void Qwen4Engine::alloc_scratch_and_kv() {
     }
     d_topk_val_      = l0_.alloc_device((size_t)max_decode_batch_ * 64 * sizeof(float), 64);
     d_topk_idx_      = l0_.alloc_device((size_t)max_decode_batch_ * 64 * sizeof(int), 64);
-    d_mass_part_     = l0_.alloc_device(128 * sizeof(float), 64);
-    d_mass_          = l0_.alloc_device(sizeof(float), 64);
+    d_mass_part_     = l0_.alloc_device(2 * GpuTop64Mass::kMassWorkGroups * sizeof(float), 64);
+    d_mass_          = l0_.alloc_device(2 * sizeof(float), 64);
 
     // Pinned host staging. TP ranks share rank 0's stage (wired by Qwen4TPGroup after construction);
     // non-zero TP ranks never allocate a duplicate host copy.
@@ -8291,15 +8291,18 @@ void Qwen4Engine::read_topk_logits(int rows, int K, float* out_val, int* out_idx
     l0_.sync();
 }
 
-void Qwen4Engine::read_top64_and_mass(float temperature, float* out_val, int* out_idx, float* out_mass) {
+void Qwen4Engine::read_top64_and_mass(float temperature, GpuTop64Mass& out) {
     if (tp_size_ != 1) throw std::runtime_error("read_top64_and_mass: the logits are split over TP ranks");
-    read_topk_logits(1, 64, out_val, out_idx);  // d_topk_val_[0] (the row maximum) is the mass kernel's reference
-    constexpr int num_wg = 128;
+    constexpr int K = GpuTop64Mass::K, num_wg = GpuTop64Mass::kMassWorkGroups;
+    read_topk_logits(1, K, out.val, out.idx);  // d_topk_val_/d_topk_idx_ row 0: the mass kernel's max and boundary
     l0_.launch(k_mass_s1_, (uint32_t)num_wg, 1u, 1u, 256u, 1u, 1u, d_logits_, d_topk_val_, d_mass_part_, cfg_.vocab_size,
                temperature);
     l0_.launch(k_mass_s2_, 1u, 1u, 1u, 256u, 1u, 1u, d_mass_part_, d_mass_, num_wg);
-    l0_.d2h(out_mass, d_mass_, sizeof(float));
+    float mass_out[2];
+    l0_.d2h(mass_out, d_mass_, sizeof(mass_out));
     l0_.sync();
+    out.mass = mass_out[0];
+    out.row_has_nan = mass_out[1] != 0.0f;
 }
 
 void Qwen4Engine::read_logits_row(int row, float* dst) {

@@ -863,6 +863,10 @@ static int run_gemma4_spec_session(xe2::Gemma4Engine& engine,
 }
 
 // Serial greedy/sampled session for the dense Llama engine and the NemotronH engine (same forward_batch contract).
+// The sessions pick the GPU top-p path with `if constexpr (requires ...)`: keep these engines on it.
+static_assert(requires(xe2::NemotronHEngine& e, xe2::GpuTop64Mass& g) { e.read_top64_and_mass(1.0f, g); });
+static_assert(requires(xe2::Qwen4Engine& e, xe2::GpuTop64Mass& g) { e.read_top64_and_mass(1.0f, g); });
+
 template <class SerialEngine>
 static int run_llama_session(SerialEngine& engine,
                              const std::vector<int>& prompt,
@@ -1024,7 +1028,7 @@ static int run_llama_session(SerialEngine& engine,
             int next_tok = 0;
             bool gpu_tk = sp.uses_gpu_topk() && !io.structured;
             bool gpu_nucleus = false;  // top-p from the GPU top-64 + softmax mass (engines that provide it)
-            if constexpr (requires(float* v, int* i) { engine.read_top64_and_mass(1.0f, v, i, v); }) {
+            if constexpr (requires(xe2::GpuTop64Mass& g) { engine.read_top64_and_mass(1.0f, g); }) {
                 gpu_nucleus = !io.structured && xe2::Sampler::nucleus_from_topk_ok(sp);
             }
             engine.forward_batch(&cur_tok, &pos, 1, &next_tok, true,
@@ -1035,11 +1039,10 @@ static int run_llama_session(SerialEngine& engine,
                 engine.read_topk_logits(1, sp.top_k, tk_v, tk_i);
                 next_tok = sampler.sample_from_topk(tk_v, tk_i, sp.top_k, sp);
             } else if (gpu_nucleus) {
-                if constexpr (requires(float* v, int* i) { engine.read_top64_and_mass(1.0f, v, i, v); }) {
-                    float tk_v[64], mass = 0.0f;
-                    int   tk_i[64];
-                    engine.read_top64_and_mass(sp.temperature, tk_v, tk_i, &mass);
-                    if (!sampler.sample_nucleus_from_topk(tk_v, tk_i, 64, mass, sp, next_tok)) {
+                if constexpr (requires(xe2::GpuTop64Mass& g) { engine.read_top64_and_mass(1.0f, g); }) {
+                    xe2::GpuTop64Mass g;
+                    engine.read_top64_and_mass(sp.temperature, g);
+                    if (!sampler.sample_nucleus_from_topk(g, vocab_size, sp, next_tok)) {
                         engine.read_all_logits(logits_host.data(), 1);
                         next_tok = sampler.sample_one(logits_host.data(), vocab_size, sp);
                         nucleus_fallbacks += 1;
@@ -4027,7 +4030,7 @@ static int run_qwen4_session(EngineT& engine,
     const bool use_gpu_topk = sp.uses_gpu_topk() && !io.structured;
     // top-p with no top_k on one GPU: the decode step reads the GPU top-64 + softmax mass instead of the full row.
     bool gpu_nucleus = false;
-    if constexpr (requires(float* v, int* i) { engine.read_top64_and_mass(1.0f, v, i, v); }) {
+    if constexpr (requires(xe2::GpuTop64Mass& g) { engine.read_top64_and_mass(1.0f, g); }) {
         gpu_nucleus = !io.structured && xe2::Sampler::nucleus_from_topk_ok(sp);
     }
     const bool use_mtp = (mtp_k > 0 && engine.cfg_.has_mtp);
@@ -4411,10 +4414,10 @@ static int run_qwen4_session(EngineT& engine,
                         engine.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
                         next_tok = sampler.sample_from_topk(topk_vals.data(), topk_idxs.data(), 64, sp);
                     } else if (gpu_nucleus) {
-                        if constexpr (requires(float* v, int* i) { engine.read_top64_and_mass(1.0f, v, i, v); }) {
-                            float mass = 0.0f;
-                            engine.read_top64_and_mass(sp.temperature, topk_vals.data(), topk_idxs.data(), &mass);
-                            if (!sampler.sample_nucleus_from_topk(topk_vals.data(), topk_idxs.data(), 64, mass, sp, next_tok)) {
+                        if constexpr (requires(xe2::GpuTop64Mass& g) { engine.read_top64_and_mass(1.0f, g); }) {
+                            xe2::GpuTop64Mass g;
+                            engine.read_top64_and_mass(sp.temperature, g);
+                            if (!sampler.sample_nucleus_from_topk(g, vocab_size, sp, next_tok)) {
                                 engine.read_all_logits(logits_host.data(), 1);
                                 next_tok = sampler.sample_one(logits_host.data(), vocab_size, sp);
                                 nucleus_fallbacks += 1;

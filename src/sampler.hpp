@@ -17,6 +17,34 @@
 namespace xe2 {
 
 
+// What an engine's GPU top-p readback returns: the topk kernels plus kernels/xe2_ops.cl logit_mass_f32_stage1/2.
+struct GpuTop64Mass {
+    static constexpr int K = 64;
+    static constexpr int kMassWorkGroups = 128;  // logit_mass_f32_stage1 grid (256 lanes each); see logit_mass_rel_bound
+    float val[K];           // the K largest logits, value descending, ties by lower id
+    int idx[K];
+    float mass = 0.0f;         // float sum of exp((v - max) / T) over finite v > max - 30 T
+    bool row_has_nan = false;  // the top-k order is then not trusted
+};
+
+// Bound on |M_ref - M_gpu| / M_gpu, where M_ref is the double sum sample_one forms (weights by CPU expf, descending
+// order) and M_gpu the float GpuTop64Mass::mass of the same row. Every weight is positive, so a float sum along any
+// binary tree in which no term passes more than d roundings is within gamma_d = d u / (1 - d u) of its exact value
+// (u = 2^-24). The kernels give d = (L - 1) + 15 + 15 (stage 1: L = ceil(V / (num_wg * 256)) terms per lane in
+// order, then two 16-value sub-group sums, each at most 15 roundings deep in any order) + (L2 - 1) + 15 + 15
+// (stage 2, L2 = ceil(num_wg / 256)). Each GPU weight differs from the CPU expf weight by at most 4 ulp <= 8u
+// relative (OpenCL exp <= 3 ulp, glibc expf < 1 ulp; the argument (v - max) * (1 / T) rounds identically). A
+// contracted cutoff may move terms of weight < 1e-13 in or out, and M >= 1 (the maximum contributes exp(0) = 1):
+// V * 1e-13 relative. The double reference sum adds V * 2^-53. Second-order terms are covered by the 1.01 factor.
+inline double logit_mass_rel_bound(int V, int num_wg = GpuTop64Mass::kMassWorkGroups) {
+    const double u = 0x1p-24;
+    const long lanes = (long)num_wg * 256;
+    const long L = (V + lanes - 1) / lanes, L2 = (num_wg + 255) / 256;
+    const double d = (double)((L - 1) + 30 + (L2 - 1) + 30);
+    const double gamma = d * u / (1.0 - d * u);
+    return 1.01 * (gamma + 8.0 * u + (double)V * 1e-13 + (double)V * 0x1p-53);
+}
+
 class Sampler {
     std::mt19937_64 rng_;
     std::vector<std::pair<int, float>> active_;
@@ -307,35 +335,48 @@ public:
         return record(choice, p);
     }
 
-    // Top-p sampling from the K largest logits instead of the whole vocabulary. Valid only for the settings below:
-    // there sample_one keeps every finite logit v > max - 30 T, sorts them by weight exp((v - max) / T), cuts at
-    // top_p x (their total weight) and draws once. `mass` is that total weight, summed on the GPU (float, other
-    // order, so it can differ from the CPU sum in the last bits). When the K weights reach top_p x mass the nucleus
-    // lies inside them, and this builds the same weights in the same order, cuts at the same place and makes the
-    // same single draw. Otherwise it draws nothing and returns false; the caller then runs sample_one on the full row.
+    // Top-p sampling from the GPU top-64 instead of the whole vocabulary. Valid only for the settings below: there
+    // sample_one keeps every finite logit v > max - 30 T, sorts them by (weight exp((v - max) / T) desc, id asc),
+    // cuts at the first prefix whose double sum reaches top_p x (the double sum of all kept weights) and draws once.
+    // This builds the same weights for the 64 listed logits in the same order and draws only when both facts below
+    // are proven; otherwise it draws nothing and returns false, and the caller runs sample_one on the full row.
+    //  1. The cut lands on the same prefix for every total mass inside the error bound of the GPU float sum
+    //     (logit_mass_rel_bound): the prefix sums are the reference's own, only the total is uncertain.
+    //  2. The last kept weight is strictly greater than the weight of the 64th logit. Every token past the 64 has a
+    //     logit <= the 64th, so (expf is monotone: glibc evaluates it in double and rounds once) a weight <= the
+    //     64th weight: none of them, and no weight tie with a lower token id, can enter that prefix. This holds
+    //     whatever order the top-k kernel gives equal logits.
     static bool nucleus_from_topk_ok(const SamplingParams& p) {
         return p.temperature > 0.0f && p.top_k == 0 && p.top_p < 1.0f && p.min_p <= 0.0f && !p.has_penalties() &&
                !p.reports_logprobs() && p.suppressed_token_id < 0;
     }
-    bool sample_nucleus_from_topk(const float* vals, const int* idxs, int K, double mass, const SamplingParams& p,
-                                  int& out_token) {
+    bool sample_nucleus_from_topk(const GpuTop64Mass& g, int V, const SamplingParams& p, int& out_token) {
         if (!nucleus_from_topk_ok(p)) throw std::logic_error("sample_nucleus_from_topk: unsupported sampling settings");
         const float inv_t = 1.0f / p.temperature;
-        if (K < 1 || !std::isfinite(vals[0]) || !std::isfinite(inv_t) || !(mass > 0.0) || !std::isfinite(mass)) return false;
-        const float mx = vals[0];
+        if (!std::isfinite(inv_t) || g.row_has_nan || !(g.mass > 0.0f) || !std::isfinite(g.mass)) return false;
+        for (int i = 0; i < GpuTop64Mass::K; ++i) {
+            if (!std::isfinite(g.val[i])) return false;  // +inf max, or fewer than 64 finite logits: full row
+        }
+        const float mx = g.val[0];
         const float cutoff = mx - 30.0f * p.temperature;
         active_.clear();
-        for (int i = 0; i < K; ++i) {
-            if (std::isfinite(vals[i]) && vals[i] > cutoff) active_.emplace_back(idxs[i], std::exp((vals[i] - mx) * inv_t));
+        for (int i = 0; i < GpuTop64Mass::K; ++i) {
+            if (g.val[i] > cutoff) active_.emplace_back(g.idx[i], std::exp((g.val[i] - mx) * inv_t));
         }
         std::sort(active_.begin(), active_.end(), [](const auto& a, const auto& b) {
             return (a.second != b.second) ? (a.second > b.second) : (a.first < b.first);
         });
-        const double thresh = (double)p.top_p * mass;
+        const double err = logit_mass_rel_bound(V);
+        const double mass = (double)g.mass;
+        const double thresh_lo = (double)p.top_p * (mass * (1.0 - err));
+        const double thresh_hi = (double)p.top_p * (mass * (1.0 + err));
         double cum = 0.0;
         size_t keep = 0;
-        while (keep < active_.size() && cum < thresh) cum += active_[keep++].second;
-        if (cum < thresh) return false;  // the nucleus reaches past the K values
+        while (keep < active_.size() && cum < thresh_lo) cum += active_[keep++].second;
+        if (cum < thresh_hi) return false;  // past the 64 values, or the cut depends on the rounding of the mass
+        const float last = g.val[GpuTop64Mass::K - 1];
+        const float w_out = last > cutoff ? std::exp((last - mx) * inv_t) : 0.0f;
+        if (!(active_[keep - 1].second > w_out)) return false;  // a token past the 64 could enter the prefix
         active_.resize(keep);
         const float inv_sum = (float)(1.0 / cum);
         for (auto& kv : active_) kv.second *= inv_sum;
