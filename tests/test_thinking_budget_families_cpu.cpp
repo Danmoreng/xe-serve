@@ -63,7 +63,8 @@ Tokenizer make_tokenizer(bool with_reasoning_tags, bool gemma_native = false) {
     if (with_reasoning_tags) {
         json += R"(,{"id":12,"content":"<think>","special":true},{"id":13,"content":"</think>","special":true},
           {"id":14,"content":"<|channel>","special":true},{"id":15,"content":"<channel|>","special":true},
-          {"id":16,"content":"<|content_thinking|>","special":true},{"id":17,"content":"<|content_text|>","special":true})";
+          {"id":16,"content":"<|content_thinking|>","special":true},{"id":17,"content":"<|content_text|>","special":true},
+          {"id":18,"content":"<tool_call>","special":true},{"id":19,"content":"</tool_call>","special":true})";
     }
     json += "]}";
     std::ofstream(dir / "tokenizer.json") << json;
@@ -361,6 +362,41 @@ void test_state_from_prompt_ids(const Tokenizer& tok, const Tokenizer& native) {
               "gemma4 completion ending in <|channel>thought\\n: budget applies (" + whole.error + ")");
         check(run_script(tok, "gemma4", false, R"({"prompt":"<|channel>"})", {kA}).prepared,
               "gemma4 completion ending in <|channel>: served without a budget");
+    }
+
+    // An empty block is the prompt's own (thinking off) only at the end of the prompt, or before the template's
+    // tool-choice prefill; with anything else after it, it is an earlier turn's block (review of 9dc294b5).
+    check(tok.prompt_reasoning("qwen4_moe", {kThink, kThinkEnd, kAnswer}) == PromptReasoning::None,
+          "<think></think>answer: an earlier turn's empty block, state None");
+    check(tok.prompt_reasoning("gemma4", {kChannel, kThought, kNl, kChannelEnd, kA}) == PromptReasoning::None,
+          "<|channel>thought\\n<channel|>a: an earlier turn's empty block, state None");
+    check(tok.prompt_reasoning("gemma4", {kChannel, kThought, kNl, kChannelEnd, kNl}) == PromptReasoning::Closed &&
+              tok.prompt_reasoning("qwen4_moe", {kThink, kThinkEnd, kNl}) == PromptReasoning::Closed,
+          "an empty block at the end of the prompt (whitespace after it) is Closed");
+    {
+        std::string body = kToolContinuation;
+        body.replace(body.find(R"("content":"","tool_calls")"), 12, R"("content":"","reasoning_content":" ")");
+        body.erase(body.find(R"(,"thinking_token_budget":1)"), 26); // no budget: the splitter alone
+        const Scripted g = run_script(tok, "gemma4", true, body, {kChannel, kThought, kNl, kA, kA});
+        check(g.prepared && g.prompt == PromptReasoning::None,
+              "gemma4 tool continuation after a whitespace-only earlier thought: state None (" + g.error + ")");
+        check(g.r.full_reasoning == "aa" && g.r.full_content.empty(),
+              "gemma4 tool continuation after a whitespace-only earlier thought: the new thought block is reasoning "
+              "(reasoning='" + g.r.full_reasoning + "' content='" + g.r.full_content + "')");
+    }
+    {
+        // Thinking off with a forced tool call: the template renders the prefill right after the empty block.
+        const std::string body = R"({"messages":[{"role":"user","content":"Hi"}],
+          "tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{}}}}],
+          "tool_choice":"required","chat_template_kwargs":{"enable_thinking":false}})";
+        check(run_script(tok, "qwen4_moe", true, body, {}).prompt == PromptReasoning::Closed,
+              "qwen4 thinking off + tool_choice required: the empty block before the prefill is Closed");
+        ChatTemplateOptions off;
+        off.enable_thinking = false;
+        off.effort = ThinkEffort::Off;
+        check(tok.prompt_reasoning("gemma4", tok.encode_chat("gemma4", {ChatMessage{"user", "Hi", ""}}, off)) ==
+                  PromptReasoning::Closed,
+              "gemma4 one-shot thinking off still ends at <channel|>: Closed");
     }
 
     // gemma4_text checkpoints are the gemma4 family: the channel block, not <think>.

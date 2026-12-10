@@ -150,10 +150,12 @@ private:
     bool forced_ = false;
 };
 
-// The one rule for whether a request's budget can be honoured. false sets err, which the server sends as HTTP 400
-// before any response header. -1 asks for nothing and 0 turns thinking off in the prompt, so both always pass. A
-// positive budget needs a serve path that applies budgets (HttpServerConfig::thinking_budget_enforced) and a
-// reasoning block the engine can close with one token (`budget` is enabled); otherwise it would be ignored.
+// The serve-path half of the rule for whether a request's budget can be honoured (request_thinking_budget in
+// src/http_server.hpp runs it after refusing every budget >= 0, 0 included, on a prompt that stops inside the open
+// tag). false sets err, which the server sends as HTTP 400 before any response header. Here -1 asks for nothing and 0
+// turns thinking off in the prompt, so both pass. A positive budget needs a serve path that applies budgets
+// (HttpServerConfig::thinking_budget_enforced) and a reasoning block the engine can close with one token (`budget` is
+// enabled); otherwise it would be ignored.
 inline bool thinking_budget_supported(const ThinkingBudget& budget, bool path_enforces, const std::string& family,
                                       std::string& err) {
     if (budget.budget() <= 0 || (path_enforces && budget.enabled())) return true;

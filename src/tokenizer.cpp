@@ -1540,7 +1540,8 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
     if (add_gen) sp("assistant: ");
 }
 
-PromptReasoning Tokenizer::prompt_reasoning(const std::string& model_family, const std::vector<int32_t>& ids) const {
+PromptReasoning Tokenizer::prompt_reasoning(const std::string& model_family, const std::vector<int32_t>& ids,
+                                            const std::string& tool_choice_prefill) const {
     const xe2::ReasoningBlock b = reasoning_block(model_family);
     if (b.open_id < 0 || b.close_id < 0) return PromptReasoning::None;
     const auto last = [&](int id) {
@@ -1564,13 +1565,17 @@ PromptReasoning Tokenizer::prompt_reasoning(const std::string& model_family, con
         const ptrdiff_t to = std::min((ptrdiff_t)ids.size(), open + 1 + (ptrdiff_t)header.size());
         return after_open(to).compare(0, header.size(), header) == 0 ? PromptReasoning::Open : PromptReasoning::Unknown;
     }
-    // The last block is closed. It is the prompt's own empty block (thinking off) when nothing but the header and
-    // whitespace sits inside it; a block with reasoning in it belongs to an earlier turn.
-    const std::string text = after_open(close);
-    if (text.compare(0, header.size(), header) == 0 &&
-        text.find_first_not_of(" \t\r\n", header.size()) == std::string::npos)
-        return PromptReasoning::Closed;
-    return PromptReasoning::None;
+    // The last block is closed. It is the prompt's own empty block (thinking off) only when nothing but the header and
+    // whitespace sits inside it and nothing but whitespace and the template's tool-choice prefill follows it. Anything
+    // else after it (an answer, a tool call, another turn) makes it an earlier turn's block.
+    static constexpr const char* kWs = " \t\r\n";
+    const std::string inside = after_open(close);
+    if (inside.compare(0, header.size(), header) != 0 || inside.find_first_not_of(kWs, header.size()) != std::string::npos)
+        return PromptReasoning::None;
+    const std::string after = decode(std::vector<int32_t>(ids.begin() + close + 1, ids.end()), /*skip_special=*/false);
+    const size_t start = std::min(after.size(), after.find_first_not_of(kWs));
+    return after.compare(start, std::string::npos, tool_choice_prefill) == 0 ? PromptReasoning::Closed
+                                                                            : PromptReasoning::None;
 }
 
 xe2::ReasoningBlock Tokenizer::reasoning_block(const std::string& model_family) const {

@@ -1522,7 +1522,8 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
     if (!parse_stop_strings(jbody, greq.stop_strings, e.message)) return false;
     greq.stop_on_eos = true;
     // Read from the final prompt ids, so chat, completions, Messages, Responses and tool continuations agree.
-    p.prompt_reasoning = tok.prompt_reasoning(cfg.model_family, greq.prompt_ids);
+    p.prompt_reasoning = tok.prompt_reasoning(cfg.model_family, greq.prompt_ids,
+                                              is_chat ? tok.chat_tool_choice_prefill(cfg.model_family, p.chat_opt) : "");
     const PromptReasoning prompt_reasoning = p.prompt_reasoning;
     const Tokenizer::ReasoningSplitter rsplit(cfg.model_family, prompt_reasoning);
     greq.thinking_close_id = rsplit.end_tag().empty() ? -1 : tok.token_to_id(rsplit.end_tag());

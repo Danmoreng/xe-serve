@@ -126,7 +126,10 @@ public:
     // Reasoning state the final prompt ids leave the model in, read from the family's reasoning tags in those ids
     // (not from request flags). The single source for the reasoning splitter, the thinking budget and structured
     // output, on every entry point: chat, completions, Messages, Responses, the REPL and CLI prompts.
-    PromptReasoning prompt_reasoning(const std::string& model_family, const std::vector<int32_t>& prompt_ids) const;
+    // `tool_choice_prefill` is the request's chat_tool_choice_prefill: the template renders it right after the empty
+    // block of a thinking-off prompt.
+    PromptReasoning prompt_reasoning(const std::string& model_family, const std::vector<int32_t>& prompt_ids,
+                                     const std::string& tool_choice_prefill = "") const;
     // The family's reasoning-block tokens in this vocabulary, for xe2::ThinkingBudget. Ids are -1 when the
     // tag is not a control token here (a Llama-3 vocabulary has no <think>), and then no budget applies.
     xe2::ReasoningBlock reasoning_block(const std::string& model_family) const;
