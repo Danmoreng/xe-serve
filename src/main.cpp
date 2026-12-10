@@ -6337,10 +6337,7 @@ static int run_main(int argc, char** original_argv) {
     if (sp.temperature < 0.0f) throw std::runtime_error("--temp must be >= 0");
     if (sp.top_p <= 0.0f || sp.top_p > 1.0f) throw std::runtime_error("--top-p must be in (0, 1]");
     if (sp.top_k < 0) throw std::runtime_error("--top-k must be >= 0");
-    // NemotronH verifies each row with the call serial decode makes there (top-p falls back to the full row), so any
-    // top_k samples exactly; the top-64 limit is the Qwen4 sampled verify's.
-    if (!dflash_dir.empty() && !gemma4_type && model_type != "nemotron_h" && sp.temperature > 0.0f && !sp.has_penalties() &&
-        (sp.top_k < 1 || sp.top_k > 64)) {
+    if (!dflash_dir.empty() && xe2::dflash_sampled_needs_topk64(model_type, sp.temperature, sp.has_penalties(), sp.top_k)) {
         throw std::runtime_error("--dflash with sampled decoding (temperature " + std::to_string(sp.temperature) +
                                  ") needs --top-k 1..64 (got " + std::to_string(sp.top_k) +
                                  "): drafts are verified against the exact GPU top-64 list. Use --greedy or set --top-k");

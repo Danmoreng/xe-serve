@@ -7,6 +7,7 @@
 //     drafter loads.
 //   - Serial and DFlash runs prefill the prompt in the same chunks: --prefill-chunk when set, at most kMaxChunk.
 //   - A DFlash round drafts up to the last cache row (pos + k <= max_seq - 1) and within the token budget.
+//   - Sampled --dflash: top_k outside 1..64 stays refused on every engine except Gemma-4 and NemotronH.
 #include "nemotron_h_cli.hpp"
 
 #include <cstdio>
@@ -103,6 +104,17 @@ int main() {
     CHECK(nemotron_h_dflash_round_k(7, 4096, 1, 32768, 32760) == 7, "rows 32760..32767 fit: pos + 7 = max_seq - 1");
     CHECK(nemotron_h_dflash_round_k(7, 4096, 1, 32768, 32761) == 6, "one row short of the end");
     CHECK(nemotron_h_dflash_round_k(7, 4096, 1, 32768, 32767) == 0, "last row: verify the anchor only");
+
+    // Sampled --dflash rule (model card sampling: temperature 1.0, top_p 0.95, top_k 0).
+    for (const char* mt : {"qwen4_moe", "qwen3_5", "qwen3_5_text", "qwen3", "llama", "unknown"}) {
+        CHECK(dflash_sampled_needs_topk64(mt, 1.0f, false, 0), (std::string(mt) + ": top_k 0 refused").c_str());
+        CHECK(dflash_sampled_needs_topk64(mt, 1.0f, false, 65), (std::string(mt) + ": top_k 65 refused").c_str());
+        CHECK(!dflash_sampled_needs_topk64(mt, 1.0f, false, 20), (std::string(mt) + ": top_k 20 allowed").c_str());
+        CHECK(!dflash_sampled_needs_topk64(mt, 0.0f, false, 0), (std::string(mt) + ": greedy allowed").c_str());
+    }
+    for (const char* mt : {"nemotron_h", "gemma4", "gemma4_text"}) {
+        CHECK(!dflash_sampled_needs_topk64(mt, 1.0f, false, 0), (std::string(mt) + ": top_k 0 allowed").c_str());
+    }
 
     std::printf("test_nemotron_h_cli_cpu: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

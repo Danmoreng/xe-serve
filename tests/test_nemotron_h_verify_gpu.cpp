@@ -11,6 +11,8 @@
 // Negative controls: committing one row more (the wrong token) must give a different state, and the state after
 // j + 1 rows must differ from the one after j + 2 (the comparison can fail).
 // Prompt lengths cross the split-attention buckets (verify rows at positions 124..131 straddle 128).
+// Sampled decoding: every verify row whose inputs match serial decode must give the serial step's full FP32 logit
+// row, GPU top-k list and GPU top-64 + softmax mass bit for bit, so any sampler draw on that row is serial's draw.
 //
 //   cmake --build build --target test_nemotron_h_verify_gpu
 //   flock /tmp/xe-gpu0.lock build/test_nemotron_h_verify_gpu <kernel_dir> <model_dir> [device_idx=0]
@@ -19,6 +21,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <random>
 #include <string>
 #include <vector>
@@ -57,12 +60,26 @@ int main(int argc, char** argv) {
         // Serial reference: t[0] from the prompt, t[s + 1] from the step at position n + s; S[s] after s steps.
         std::vector<int> t((size_t)K + 3);
         std::vector<std::vector<uint8_t>> S((size_t)K + 3);
+        // Serial row data of the step at position n + s (the row verify row s must reproduce).
+        struct RowData {
+            std::vector<float> logits;
+            float tk_v[20], t64_v[2][64], mass[2];
+            int tk_i[20], t64_i[2][64];
+        };
+        const int V = e.cfg_.vocab_size;
+        const float temps[2] = {1.0f, 0.6f};
+        std::vector<RowData> R((size_t)K + 2);
         prefill(e, prompt, t[0]);
         S[0] = e.read_recurrent_state();
         for (int s = 0; s <= K + 1; ++s) {
             int p = n + s;
             e.forward_batch(&t[(size_t)s], &p, 1, &t[(size_t)s + 1], true);
             S[(size_t)s + 1] = e.read_recurrent_state();
+            RowData& rd = R[(size_t)s];
+            rd.logits.resize((size_t)V);
+            e.read_all_logits(rd.logits.data(), 1);
+            e.read_topk_logits(1, 20, rd.tk_v, rd.tk_i);
+            for (int q = 0; q < 2; ++q) e.read_top64_and_mass(temps[q], rd.t64_v[q], rd.t64_i[q], &rd.mass[q]);
         }
         CHECK(S[1] != S[2], "n=%d: consecutive serial states are equal (the comparison would be blind)", n);
 
@@ -78,6 +95,28 @@ int main(int argc, char** argv) {
                 bool rows_ok = true;
                 for (int r = 0; r <= j; ++r) rows_ok = rows_ok && out[(size_t)r] == t[(size_t)r + 1];
                 CHECK(rows_ok, "n=%d j=%d: verify rows 0..j differ from serial decode", n, j);
+                if (extra == 0) {
+                    std::vector<float> lg((size_t)V);
+                    for (int r = 0; r <= j; ++r) {
+                        const RowData& rd = R[(size_t)r];
+                        e.read_verify_logits(r, lg.data());
+                        CHECK(std::memcmp(lg.data(), rd.logits.data(), (size_t)V * 4) == 0,
+                              "n=%d j=%d row %d: FP32 logits differ from the serial step", n, j, r);
+                        float tv[20];
+                        int ti[20];
+                        e.read_verify_topk(r, 20, tv, ti);
+                        CHECK(std::memcmp(tv, rd.tk_v, sizeof tv) == 0 && std::memcmp(ti, rd.tk_i, sizeof ti) == 0,
+                              "n=%d j=%d row %d: GPU top-20 differs from the serial step", n, j, r);
+                        for (int q = 0; q < 2; ++q) {
+                            float v64[64], mass = 0.0f;
+                            int i64[64];
+                            e.read_verify_top64_and_mass(r, temps[q], v64, i64, &mass);
+                            CHECK(std::memcmp(v64, rd.t64_v[q], sizeof v64) == 0 && std::memcmp(i64, rd.t64_i[q], sizeof i64) == 0 &&
+                                      std::memcmp(&mass, &rd.mass[q], 4) == 0,
+                                  "n=%d j=%d row %d T=%.1f: GPU top-64 + mass differ from the serial step", n, j, r, temps[q]);
+                        }
+                    }
+                }
                 const int commit = j + 1 + extra;  // extra == 1: the negative control also commits the wrong row
                 e.commit_verify(commit);
                 const std::vector<uint8_t> st = e.read_recurrent_state();

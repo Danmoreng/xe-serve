@@ -592,8 +592,17 @@ void NemotronHEngine::read_all_logits(float* dst, int rows) {
 
 void NemotronHEngine::read_topk_logits(int rows, int K, float* out_val, int* out_idx) {
     if (rows != 1 || K < 1 || K > 64) nh_fail("read_topk_logits needs rows == 1 and K in [1, 64]");
+    topk_of_row(d_logits_, K, out_val, out_idx);
+}
+
+void NemotronHEngine::read_top64_and_mass(float temperature, float* out_val, int* out_idx, float* out_mass) {
+    top64_and_mass_of_row(d_logits_, temperature, out_val, out_idx, out_mass);
+}
+
+// The one launch site of the top-k kernels; serial decode reads d_logits_, verify reads its own rows.
+void NemotronHEngine::topk_of_row(void* logits, int K, float* out_val, int* out_idx) {
     const int num_wg = 128;
-    l0_.launch(k_topk_s1_, (uint32_t)num_wg, 1u, 1u, 256u, 1u, 1u, d_logits_, d_topk_part_val_, d_topk_part_idx_,
+    l0_.launch(k_topk_s1_, (uint32_t)num_wg, 1u, 1u, 256u, 1u, 1u, logits, d_topk_part_val_, d_topk_part_idx_,
                cfg_.vocab_size, K, num_wg);
     l0_.launch(k_topk_s2_, 1u, 1u, 1u, 256u, 1u, 1u, d_topk_part_val_, d_topk_part_idx_, d_topk_val_, d_topk_idx_,
                num_wg * K, K, cfg_.vocab_size);
@@ -602,13 +611,14 @@ void NemotronHEngine::read_topk_logits(int rows, int K, float* out_val, int* out
     l0_.sync();
 }
 
-void NemotronHEngine::read_top64_and_mass(float temperature, float* out_val, int* out_idx, float* out_mass) {
+// The one launch site of the top-64 + softmax-mass kernels (serial decode and verify rows).
+void NemotronHEngine::top64_and_mass_of_row(void* logits, float temperature, float* out_val, int* out_idx, float* out_mass) {
     constexpr int K = 64, num_wg = 128;
-    l0_.launch(k_topk_s1_, (uint32_t)num_wg, 1u, 1u, 256u, 1u, 1u, d_logits_, d_topk_part_val_, d_topk_part_idx_,
+    l0_.launch(k_topk_s1_, (uint32_t)num_wg, 1u, 1u, 256u, 1u, 1u, logits, d_topk_part_val_, d_topk_part_idx_,
                cfg_.vocab_size, K, num_wg);
     l0_.launch(k_topk_s2_, 1u, 1u, 1u, 256u, 1u, 1u, d_topk_part_val_, d_topk_part_idx_, d_topk_val_, d_topk_idx_,
                num_wg * K, K, cfg_.vocab_size);
-    l0_.launch(k_mass_s1_, (uint32_t)num_wg, 1u, 1u, 256u, 1u, 1u, d_logits_, d_topk_val_, d_mass_part_, cfg_.vocab_size,
+    l0_.launch(k_mass_s1_, (uint32_t)num_wg, 1u, 1u, 256u, 1u, 1u, logits, d_topk_val_, d_mass_part_, cfg_.vocab_size,
                temperature);
     l0_.launch(k_mass_s2_, 1u, 1u, 1u, 256u, 1u, 1u, d_mass_part_, d_mass_, num_wg);
     l0_.d2h(out_val, d_topk_val_, (size_t)K * 4);
