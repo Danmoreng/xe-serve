@@ -1,5 +1,5 @@
 {
- "about": "NemotronH prompt (prefill) logit-parity gate. Each prompt's last-row FP32 logits from xe-serve --dump-logits are compared with the CPU reference from tests/nemotron_h_ref_generate.cpp (double precision, BF16 rounding where the engine stores BF16). Run: tests/test_nemotron_h_logit_gate.py.",
+ "about": "NemotronH prompt (prefill) logit-parity gate. Each prompt's last-row FP32 logits from xe-serve --dump-logits are compared with the CPU reference from tests/nemotron_h_ref_generate.cpp (double precision, BF16 rounding where the engine stores BF16). Run: tests/test_nemotron_h_logit_gate.py. Scope: batched prefill at the default --prefill-chunk. The token-by-token path (--prefill-chunk 1, the decode step kernels) is a different arithmetic and is not gated here; at v0.13.1 it scores mean of means 0.1152, worst max 1.2472, and tf5 picks 2100 (reference 1044, reference margin 0.082), bit-identical before and after the v0.13.1 merges.",
  "model": {
   "checkpoint": "NemotronH 30B-A3B xebit4_mixed",
   "config_sha256": "f5096d924b6600f4edfb2f3c20a4cc9470b05e784e6ab038eaef47c762063db0",
