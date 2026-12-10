@@ -1,4 +1,4 @@
-# Hardware Setup & Expectations Guide (`xe-serve v0.13.0`)
+# Hardware Setup & Expectations Guide (`xe-serve v0.13.1`)
 
 Quick-start routes, exact launch commands, and honest performance expectations for every Intel Arc Battlemage (`bmg_g21` / `bmg_g31`) card tier and host RAM budget.
 
@@ -17,6 +17,7 @@ Quick-start routes, exact launch commands, and honest performance expectations f
 
 1. **Driver & permissions:** Linux `xe` DRM + Intel Level Zero runtime; user in `render` and `video` groups (`/dev/dri/renderD128` readable).
 2. **Kernel pack compatibility:**
+   - **From `v0.13.0` -> `v0.13.1`:** **New kernel pack** (same `25` modules and `75` files; adds the NemotronH Mamba, router, MoE and prompt-attention kernels and the top-p softmax-mass kernels). A `v0.13.0` pack fails closed with a rebuild message. Also read [`AGENT-UPGRADE-v0.13.1.md`](AGENT-UPGRADE-v0.13.1.md): positive thinking budgets that an engine cannot apply now return HTTP 400.
    - **From `v0.12.0` -> `v0.13.0`:** **New kernel pack** (split QSA top-512 kernels, changed `qwen4_qsa_topk512_select` arguments, `lm_head` LoRA kernel). A `v0.12.0` pack fails closed with a rebuild message. Also read [`AGENT-UPGRADE-v0.13.0.md`](AGENT-UPGRADE-v0.13.0.md): strict `XE_*` parsing, stricter HTTP validation and speculative depth caps change behaviour.
    - **From `v0.11.x` -> `v0.12.0`:** **New kernel pack.** `v0.12.0` ships **`25` modules (`75` files)** — `.spv`, `_bmg_g21.bin`, and `_bmg_g31.bin` — all with `0 B` register spills on both Battlemage targets.
    - **From `v0.6.0` or earlier:** Kernel packs are **ABI-incompatible** (`install.sh` fails closed rather than mixing them).
@@ -31,9 +32,9 @@ Quick-start routes, exact launch commands, and honest performance expectations f
 
 ---
 
-## 2. Card-by-Card Setup Matrix (`v0.13.0`)
+## 2. Card-by-Card Setup Matrix (`v0.13.1`)
 
-> Only the `1× B70` exact-row batched decode figures (Section E and Section 3) were re-measured on `v0.13.0`. Every other figure keeps the version and receipt it was measured on.
+> Only the `1× B70` exact-row batched decode figures (Section E and Section 3) were re-measured on `v0.13.0`; `v0.13.1` changes no Qwen4 or Gemma-4 figure (Qwen4 greedy output identical to `v0.13.0`). Every other figure keeps the version and receipt it was measured on. NemotronH (`v0.13.1`, `1x B70` only) is in [`AGENT-UPGRADE-v0.13.1.md`](AGENT-UPGRADE-v0.13.1.md).
 
 ### A. `1× Intel Arc B570` (`10 GB` VRAM, `bmg_g21`)
 - **Best models:** `Qwen4-35B-A3B-XeBit4.3` (lossless MoE quality via 3-tier streaming), `Gemma-4-26B-A4B`, `Qwen3.8-27B-XeBit3`.
@@ -252,7 +253,7 @@ Make the checkpoint with `tools/quantize_gemma4_12b_xebit4.py` (steps in [`AGENT
 
 ---
 
-## 3. Agent Quick-Reference Flags (`v0.13.0`)
+## 3. Agent Quick-Reference Flags (`v0.13.1`)
 
 | Goal | Exact Flags | Notes |
 |---|---|---|
@@ -270,7 +271,7 @@ Make the checkpoint with `tools/quantize_gemma4_12b_xebit4.py` (steps in [`AGENT
 | Run `Qwen3.8-Flash-Next (180B)` multimodal | `--pp auto --devices all --max-seq 131072` | Native `out_hidden_size=2560` vision auto-loads (add `--no-vision` to save `~0.85 GiB` for `256K` BF16 KV) |
 | Hard cap thinking tokens (RFC #24) | `--thinking-token-budget <N>` | Forces `</think>` after `N` reasoning tokens (`0` disables, `-1` unlimited); works in Serial, MTP, DFlash-2, and HTTP APIs |
 | Disable async BCS prefix capture (control) | `XE_NO_ASYNC_PREFIX_CAPTURE=1` | Reverts to synchronous `d2h` snapshot capture for A/B debugging (Issue #34) |
-| Run via official GHCR container | `ghcr.io/sergiiob/xe-serve:v0.13.0` | `--device /dev/dri --group-add $(stat -c %g /dev/dri/renderD128) --ulimit memlock=-1:-1` |
+| Run via official GHCR container | `ghcr.io/sergiiob/xe-serve:v0.13.1` | `--device /dev/dri --group-add $(stat -c %g /dev/dri/renderD128) --ulimit memlock=-1:-1` |
 | Speculative decode boost (Qwen4-35B) | `--dflash <dir> --dflash-k 7` | `XE_DFLASH_DEFER_CTX=1` is default (`-14.6%` `p8` TTFT) |
 | Speculative decode boost (Gemma-4 12B Dense) | `--dflash <dir> --dflash-k 4` | Drafter directory is required; `XE_G4DF_BATCH_VERIFY=1` is faster but not verified bit-exact |
 | Looped-Qwen4 concurrent serving | `--loop [dir] --loop-depth 2\|3 --max-concurrent 4` | Rejects `--tp > 1` fail-closed |

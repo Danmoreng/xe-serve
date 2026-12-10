@@ -7,9 +7,9 @@ set -euo pipefail
 # a compatible SHA-256-verified release pack), builds Release binary, and checks GPUs.
 
 # Release version and compatible prebuilt kernel pack (75 files across 25 modules, 0 B spill on bmg_g21 and bmg_g31 + SPIR-V).
-XE_SERVE_VERSION="v0.13.0"
-KERNEL_PACK_VERSION="v0.13.0"
-KERNELS_SHA256="bac8ed05589c986cc3af49465ce07518d579d123d595ac60506c1f350af26e2b"
+XE_SERVE_VERSION="v0.13.1"
+KERNEL_PACK_VERSION="v0.13.1"
+KERNELS_SHA256="72efb04154e6bf9dedd2e1378d823db66668fd121f9abdf0e35eff4a507d39be"
 INSTALL_BIN=0
 
 for arg in "$@"; do
@@ -84,7 +84,7 @@ for source in kernels/*.cl; do
   stem="${source##*/}"
   [[ " $OPTIONAL_KERNEL_STEMS " == *" ${stem%.cl} "* ]] || required_sources+=("$source")
 done
-SRC_SHA="v0.13.0-abi4:$(cat "${required_sources[@]}" kernels/build_all.sh | sha256sum | awk '{print $1}')"
+SRC_SHA="v0.13.1-abi4:$(cat "${required_sources[@]}" kernels/build_all.sh | sha256sum | awk '{print $1}')"
 if [ "$need_kernels" -eq 0 ]; then
   stamp_src="$(cat kernels/.src_sha256 2>/dev/null || true)"
   if [ "$stamp_src" != "$SRC_SHA" ]; then

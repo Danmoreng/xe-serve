@@ -62,6 +62,8 @@ The decode improvement comes from reading the GPU top-64 plus the whole-row soft
 
 The first batched-prefill implementation runs prompt tokens through each layer in chunks of up to 1,024 rows. Later `v0.13.1` entries move prompt attention to XMX, restage the SSM scan, widen the expert tiles, walk convolution tokens per channel and raise chunks to up to 4,096 rows. `--prefill-chunk 1` keeps the token-by-token path. The `v0.13.1` changelog's component receipts on `1x B70` are: attention GPU time `337 -> 15 ms` at 4K and `5,232 -> 240 ms` at 16K; SSM scan `114 -> 8.8 ms` per 1,024-token chunk; expert time `82 -> 68 ms` per 1,024-token chunk; convolution `6.4 -> 3.2 ms` per 1,024-token chunk.
 
+Re-measured on the final merged `v0.13.1` binary (`1x B70`, same kernels as the release pack): greedy serial `119.70 tok/s` vs K7 `109.43 tok/s` on the hard-text prompt (acceptance `21.2%`, median of 5, output identical); K7 `180.30 tok/s` at 150 W on the chat prompt (acceptance `54.9%`, median of 5); a 4,488-token multi-chunk prompt `114.01 -> 158.68 tok/s` K7 (output identical); model-card sampling `117.01 tok/s` (median of 3); peak VRAM with the drafter `21.66 GiB`.
+
 ### C. Top-p sampling improvements beyond NemotronH
 
 - CPU `top_p` sampling with `top_k 0` no longer sorts the whole vocabulary. The sampler radix-sorts only the 32-bit weights for the running sum and cut, then sorts only the entries the nucleus keeps. The changelog says the kept tokens, their order and every sum are bit-identical to the old sampler, with CPU-test comparisons against the old full sort.
