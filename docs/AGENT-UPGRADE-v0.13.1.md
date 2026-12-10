@@ -72,7 +72,9 @@ The direct OpenAI-shaped spellings are `thinking_token_budget`, `reasoning_budge
 
 - On Llama/Qwen3-dense, Gemma-4, Qwen3.5 hybrid, Inkling-2 and NemotronH, a positive budget closes reasoning after `N` reasoning tokens with that family's close token (`</think>`, `<channel|>` or `<|content_text|>`).
 - Qwen4 serve semantics are unchanged.
-- `-1`, `0` and an absent field behave as before.
+- `-1`, `0` and an absent field behave as before, with one fail-closed exception below.
+- The starting state is read once from the final prompt token ids, not guessed from request flags. A raw completion or CLI prompt that already opened `<think>` starts the budget inside that block. An empty closed block counts as thinking-off only when nothing but whitespace and the request's tool-choice prefill follows it; an earlier turn's empty block no longer hides a later reasoning block. A prompt that stops inside the Gemma-4 open tag (`<|channel>` without the `thought\n` header) is ambiguous, so any explicit budget — `0` included — is HTTP 400.
+- `gemma4_text` checkpoints now use the Gemma-4 family path everywhere instead of falling back to the generic chat template and `<think>` handling.
 - If the serve path or vocabulary cannot enforce a positive budget, the response is HTTP 400 before any header, including with `stream: true`. Example: a Llama-3 vocabulary without single-token reasoning tags.
 - A positive `--thinking-token-budget` that cannot be applied stops startup. The REPL now honors `--thinking-token-budget` on every supported engine; before `v0.13.1` it ignored the flag, including on Qwen4. A positive budget with `--prompt-ids` and no tokenizer now fails instead of being dropped.
 - Speed limit copied from the changelog: a budgeted request on Gemma-4 (DFlash, MTP), Qwen3.5 (DFlash-2, MTP) and Inkling-2 (DSpark) decodes serially. Suffix drafting on these engines waits until the reasoning block has closed; on Gemma-4, where a new block can open, it stays off for the whole request.
