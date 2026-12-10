@@ -47,9 +47,10 @@ inline const std::vector<AddonSpec>& registry() {
           {"mlx/default_t2/loop_adapter_mlx.json", nullptr},
           {"README.md", nullptr}}},
         {"dflash", "Qwen4-35B-A3B-Dflash2", "RadixArk/Qwen4-35B-A3B-Dflash2",
-         "cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7", "not declared upstream", "config.json",
+         "162f0a55c9d0649a91eaf7d4514df15f6c5c95c8", "Apache-2.0", "config.json",
          {{"model.safetensors", "50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d"},
           {"config.json", "62812584d0cb5a1824a8141d7996cd546a97df952fe785a8e6e0c07e96a0801f"},
+          {"LICENSE", nullptr},
           {"README.md", nullptr}}},
     };
     return r;

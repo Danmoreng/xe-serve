@@ -35,4 +35,4 @@ their own upstream terms.
 1. loop: sliderforthewin/Looped-Qwen4-35B-A3B, commit
    7b08957d6bf36562a825e3c248285c37f6c361b6, license declared upstream: MIT.
 2. dflash: RadixArk/Qwen4-35B-A3B-Dflash2, commit
-   cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7, no license declared upstream.
+   162f0a55c9d0649a91eaf7d4514df15f6c5c95c8, license declared upstream: Apache-2.0.
