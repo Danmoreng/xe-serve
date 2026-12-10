@@ -284,8 +284,8 @@ public:
     using Q3Graphs = std::array<ze_command_list_handle_t, kQ3SplitBuckets>;
     std::array<std::array<Q3Graphs, kQ3MaxVerifyRows + 1>, 2> graph_step_{};
     std::array<ze_command_list_handle_t, kQ3MaxVerifyRows + 1> graph_commit_{};
-    ze_command_list_handle_t graph_mtp0_[9][kQ3SplitBuckets]{}; // lazy-recorded MTP chain graphs (is_k0=false, M=1..8)
-    ze_command_list_handle_t graph_mtp1_[kQ3SplitBuckets]{};    // lazy-recorded MTP K=1 graphs (is_k0=true, M=1)
+    std::array<std::array<Q3Graphs, kQ3MaxVerifyRows + 1>, 2> graph_mtp0_{}; // full/limited vocabulary x M x split bucket
+    std::array<Q3Graphs, 2> graph_mtp1_{};                                   // full/limited vocabulary x split bucket
     bool verify_w4a8_ = false;                      // opt-in W4A8 verify arm (default: W4A16 16-bit digit-split DPAS)
     bool use_dpas_m1_ = false;                      // match verify DPAS numerics at M=1 for exact ndiff=0 parity
     std::vector<int> aux_tap_layers_;               // 0-based post-layer residual tap IDs (e.g. {5,19,33,47,61})
@@ -366,7 +366,8 @@ public:
     // - from_target_h=false (M=1): consumes tok_ids[0] + d_mtp_in_h_[0], runs pre-norm+fc then mtp_layer_
     // Leaves last-row post-mtp_layer_ hidden state in d_mtp_in_h_[0]; if compute_lm_head, fills out_next_token.
     void mtp_forward(const int* tok_ids, const int* positions, int M, bool from_target_h,
-                     int* out_next_token, bool compute_lm_head = true, bool compute_topk = false);
+                     int* out_next_token, bool compute_lm_head = true, bool compute_topk = false,
+                     bool greedy_draft = false);
 
     bool ensure_lm_head_i8();
 
@@ -380,6 +381,7 @@ private:
     int eval_prefill_rows_ = 0; // rows in d_hidden_ from the latest successful non-verify forward
     friend class Qwen3HybridTPGroup;
     friend class Qwen3DFlash2Drafter;
+    int greedy_mtp_vocab_ = 0;
     uint16_t* h_draft_input_ = nullptr;
     float* h_logits_stage_ = nullptr;
     void* d_draft_input_ = nullptr;
@@ -390,7 +392,7 @@ private:
     void load_mtp_weights();
     void alloc_scratch_and_kv(int prefill_chunk, uint64_t auto_vram_bytes);
     ze_command_list_handle_t get_or_record_step(int M, int bucket, bool is_verify);
-    ze_command_list_handle_t get_or_record_mtp_graph(int M, int bucket, bool from_target_h);
+    ze_command_list_handle_t get_or_record_mtp_graph(int M, int bucket, bool from_target_h, int draft_vocab);
     ze_command_list_handle_t record_step(int M, int bucket, bool compute_lm_head, bool is_verify,
                                          const int* h_tok, const int* h_pos);
     void forward_batch_tp(const int* tok_ids, const int* positions, int M, int* out_next_tokens,
@@ -415,7 +417,7 @@ private:
     void read_logits_rows(float* dst, int start, int rows);
     void invalidate_step_graphs();
     void enqueue_step_body(int M, int num_splits, bool compute_lm_head, bool is_verify);
-    void enqueue_mtp_body(int M, int num_splits, bool from_target_h, bool compute_lm_head, bool compute_topk);
+    void enqueue_mtp_body(int M, int num_splits, bool from_target_h, bool compute_lm_head, int draft_vocab);
 };
 
 // --tp N: one Qwen3HybridEngine per GPU in a shared Level-Zero context. Every projection is split (heads for the

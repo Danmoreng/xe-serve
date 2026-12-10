@@ -385,6 +385,14 @@ Qwen3HybridEngine::Qwen3HybridEngine(L0Runtime& l0, const std::string& kernel_di
     alloc_scratch_and_kv(prefill_chunk, auto_vram_bytes);
     reset_state();
     if (cfg_.has_mtp && shard_.rank == 0) ensure_lm_head_i8();
+    greedy_mtp_vocab_ = (int)env_int("XE_Q3_MTP_DRAFT_VOCAB", 0, 0, cfg_.vocab_size);
+    if (greedy_mtp_vocab_ != 0) {
+        if (greedy_mtp_vocab_ % 128 != 0 || shard_.size != 1 || !cfg_.has_mtp || !lm_head_i8_w_) {
+            throw std::runtime_error("XE_Q3_MTP_DRAFT_VOCAB requires single-GPU native MTP with an INT8 draft head "
+                                     "and a vocabulary prefix that is a multiple of 128");
+        }
+        std::printf("[qwen3_mtp] Greedy draft head scans %d/%d vocabulary rows\n", greedy_mtp_vocab_, cfg_.vocab_size);
+    }
     if (shard_.size == 1)
         for (int b = 0; b < 6; ++b) get_or_record_step(1, b, false);
     auto t1 = std::chrono::steady_clock::now();
@@ -2201,7 +2209,7 @@ void Qwen3HybridEngine::launch_mtp_linear(const Q3PackedLinear& lin, void* x, vo
 }
 
 void Qwen3HybridEngine::enqueue_mtp_body(int M, int num_splits, bool from_target_h,
-                                         bool compute_lm_head, bool /*compute_topk*/) {
+                                         bool compute_lm_head, int draft_vocab) {
     const int H = global_.H, Hq = global_.Hq, Hkv = global_.Hkv, D = global_.D, I = global_.I;
     const int gqa = Hq / Hkv;
     const float emb_scale = 1.0f;
@@ -2270,10 +2278,12 @@ void Qwen3HybridEngine::enqueue_mtp_body(int M, int num_splits, bool from_target
                d_mtp_in_h_, d_mtp_norm_w_, d_norm_, H, cfg_.rms_norm_eps);
     if (lm_head_i8_w_ != nullptr && k_lm_head_i8_vnni_ != nullptr) {
         l0_.launch(k_actq8_rows_, 1, 1, 1, 256, 1, 1, d_norm_, d_xi8_, d_sx_, H);
-        const int nwg_i8 = (cfg_.vocab_size + 127) / 128;
+        // The VNNI allocation is contiguous in vocabulary blocks. The greedy drafter can
+        // scan a prefix of those blocks; target Verify still projects the complete vocabulary.
+        const int nwg_i8 = (draft_vocab + 127) / 128;
         l0_.launch(k_lm_head_i8_vnni_, (uint32_t)nwg_i8, 1, 1, 128, 1, 1,
                    d_xi8_, d_sx_, lm_head_i8_w_, lm_head_i8_sc_, d_logits_,
-                   d_wg_max_val_, d_wg_max_idx_, 1, cfg_.vocab_size, H);
+                   d_wg_max_val_, d_wg_max_idx_, 1, draft_vocab, H);
         l0_.launch(k_argmax_s2_, 1, 1, 1, 256, 1, 1,
                    d_wg_max_val_, d_wg_max_idx_, d_out_tok_, nwg_i8);
     } else {
@@ -2285,14 +2295,16 @@ void Qwen3HybridEngine::enqueue_mtp_body(int M, int num_splits, bool from_target
     }
 }
 
-ze_command_list_handle_t Qwen3HybridEngine::get_or_record_mtp_graph(int M, int bucket, bool from_target_h) {
-    ze_command_list_handle_t& slot = from_target_h ? graph_mtp0_[M][bucket] : graph_mtp1_[bucket];
+ze_command_list_handle_t Qwen3HybridEngine::get_or_record_mtp_graph(int M, int bucket, bool from_target_h,
+                                                                   int draft_vocab) {
+    const bool limited = draft_vocab != cfg_.vocab_size;
+    auto& slot = from_target_h ? graph_mtp0_[limited][M][bucket] : graph_mtp1_[limited][bucket];
     if (slot != nullptr) return slot;
     ensure_lm_head_i8();
     auto cl = l0_.begin_record();
     l0_.h2d(d_tok_ids_,   h_mtp_tok_, (size_t)M * sizeof(int));
     l0_.h2d(d_positions_, h_mtp_pos_, (size_t)M * sizeof(int));
-    enqueue_mtp_body(M, q3_bucket_splits(Q3KvQuant::Bf16, bucket), from_target_h, /*compute_lm_head=*/true, /*compute_topk=*/false);
+    enqueue_mtp_body(M, q3_bucket_splits(Q3KvQuant::Bf16, bucket), from_target_h, true, draft_vocab);
     l0_.d2h(h_mtp_out_, d_out_tok_, sizeof(int));
     l0_.end_record(cl);
     slot = cl;
@@ -2300,7 +2312,8 @@ ze_command_list_handle_t Qwen3HybridEngine::get_or_record_mtp_graph(int M, int b
 }
 
 void Qwen3HybridEngine::mtp_forward(const int* tok_ids, const int* positions, int M, bool from_target_h,
-                                    int* out_next_token, bool compute_lm_head, bool compute_topk) {
+                                    int* out_next_token, bool compute_lm_head, bool compute_topk,
+                                    bool greedy_draft) {
     if (shard_.rank != 0 || !cfg_.has_mtp) {
         throw std::runtime_error("mtp_forward requires rank 0 with loaded MTP weights");
     }
@@ -2318,6 +2331,8 @@ void Qwen3HybridEngine::mtp_forward(const int* tok_ids, const int* positions, in
     }
 
     const int bucket = q3_split_bucket(positions[M - 1] + cfg_.mtp_pos_shift);
+    const int draft_vocab = greedy_draft && !compute_topk && greedy_mtp_vocab_ != 0
+                            ? greedy_mtp_vocab_ : cfg_.vocab_size;
     const bool replay = use_graph_replay_ && compute_lm_head && !l0_.ts_enabled_ && M <= max_decode_batch_;
     if (replay) {
         if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
@@ -2325,7 +2340,7 @@ void Qwen3HybridEngine::mtp_forward(const int* tok_ids, const int* positions, in
             // Drain only rank 0's commit before touching rank 0 graph state? Wait: h_mtp_tok_/h_mtp_pos_ are
             // separate from h_graph_pos_, and rank 0's in-order queue serializes commit_gdn_state before cl!
         }
-        ze_command_list_handle_t cl = get_or_record_mtp_graph(M, bucket, from_target_h);
+        ze_command_list_handle_t cl = get_or_record_mtp_graph(M, bucket, from_target_h, draft_vocab);
         for (int i = 0; i < M; ++i) {
             h_mtp_tok_[i] = tok_ids[i];
             h_mtp_pos_[i] = positions[i] + cfg_.mtp_pos_shift;
@@ -2349,7 +2364,7 @@ void Qwen3HybridEngine::mtp_forward(const int* tok_ids, const int* positions, in
     l0_.h2d(d_tok_ids_,   ht, (size_t)M * sizeof(int));
     l0_.h2d(d_positions_, hp, (size_t)M * sizeof(int));
     imm_dirty_ = true;
-    enqueue_mtp_body(M, q3_bucket_splits(Q3KvQuant::Bf16, bucket), from_target_h, compute_lm_head, compute_topk);
+    enqueue_mtp_body(M, q3_bucket_splits(Q3KvQuant::Bf16, bucket), from_target_h, compute_lm_head, draft_vocab);
     if (!compute_lm_head) {
         if (l0_.ts_enabled_) { l0_.sync(); imm_dirty_ = false; }
         return;
