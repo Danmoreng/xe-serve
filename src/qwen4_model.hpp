@@ -596,6 +596,9 @@ public:
     // Track 2: qwen4_moe_w4a8_gu_silu_had128_actq8[_i128|_i256|_i384] in slot I / 128 - 1 (I = 128..512).
     ze_kernel_handle_t k_moe_w4a8_gu_silu_[4]    = {nullptr, nullptr, nullptr, nullptr};
     ze_kernel_handle_t k_moe_w4a8_gu_silu_v3_[4] = {nullptr, nullptr, nullptr, nullptr};
+    // Wave 5B: fused XeBit3 gate_up + SiLU*up + FWHT-128 + INT8 actq8 for I in {512, 640}.
+    ze_kernel_handle_t k_moe_w3a8_gu_silu_i512_  = nullptr;
+    ze_kernel_handle_t k_moe_w3a8_gu_silu_i640_  = nullptr;
     ze_kernel_handle_t k_moe_w4a8_tile256_    = nullptr;
     ze_kernel_handle_t k_moe_gather_i8_       = nullptr;
     ze_kernel_handle_t k_moe_gather_i8_tok_   = nullptr;   // qwen4_moe_gather_i8_tok (token-major, via InvPerm)
@@ -1498,6 +1501,18 @@ private:
         if (q4_is_i8_tier(m)) return k_i8_moe_pre_t128_;
         return moe_tile_kernel(m, true);
     }
+    // Wave 5B: eligibility check and dispatcher for fused XeBit3 gate_up + SiLU*up + FWHT-128 + INT8 actq8.
+    bool moe_w3a8_fused_gu_ok(const Q4MoE& eg, const Q4MoE& ed, int I_exp, bool use_t128) const {
+        static const bool no_moe_fused_gu = env_flag_on("XE_NO_MOE_FUSED_GU");
+        if (no_moe_fused_gu || !use_t128 || q4_is_i8_tier(eg) || q4_is_i8_tier(ed)) return false;
+        if (eg.bits != 3 || ed.K != I_exp || eg.N != 2 * I_exp || (eg.K & 63) != 0) return false;
+        if (I_exp == 640) return k_moe_w3a8_gu_silu_i640_ != nullptr;
+        if (I_exp == 512) return k_moe_w3a8_gu_silu_i512_ != nullptr;
+        return false;
+    }
+    void launch_moe_w3a8_fused_gu(int I_exp, uint32_t max_tiles,
+                                  void* xi8, void* sx, const Q4MoE& eg, void* ed_signs,
+                                  void* tiles, void* ntiles, void* out_xi8, void* out_sx, int P);
     // launch_linear's XeBit4 decode path, which reads x FWHT-128-rotated (from x_prerot or its own rotation).
     bool linear_takes_prerot(const Q4Linear& lin, int M) const {
         if (q4_is_i8_tier(lin) && lin.had_block == 128) {

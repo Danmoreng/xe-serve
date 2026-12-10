@@ -37,23 +37,27 @@ static void unpack_ref(uint32_t lo0, uint32_t lo1, uint32_t hi, uint32_t u0, uin
     for (int i = 0; i < 4; ++i) out[4 + i] = swar_u4(n[4 + i], u1, y1_lo, y1_inv);
 }
 
+static uint32_t dswap(uint32_t x, uint32_t m, uint32_t d) {
+    const uint32_t t = ((x >> d) ^ x) & m;
+    return x ^ t ^ (t << d);
+}
+
 static int32_t s8_from_u3(uint32_t nib4, uint16_t u) {
     return (int32_t)((nib4 * (uint32_t)u + (0x80808080u - (uint32_t)u * 0x04040404u)) ^ 0x80808080u);
 }
 
 static void unpack_new(uint32_t lo0, uint32_t lo1, uint32_t hi, uint16_t u0, uint16_t u1, int32_t out[8]) {
-    const uint32_t n[8] = {
-        pack4_3b( lo0        & 0xFFu,  hi        & 0xFu),
-        pack4_3b((lo0 >>  8) & 0xFFu, (hi >>  4) & 0xFu),
-        pack4_3b((lo0 >> 16) & 0xFFu, (hi >>  8) & 0xFu),
-        pack4_3b((lo0 >> 24) & 0xFFu, (hi >> 12) & 0xFu),
-        pack4_3b( lo1        & 0xFFu, (hi >> 16) & 0xFu),
-        pack4_3b((lo1 >>  8) & 0xFFu, (hi >> 20) & 0xFu),
-        pack4_3b((lo1 >> 16) & 0xFFu, (hi >> 24) & 0xFu),
-        pack4_3b((lo1 >> 24) & 0xFFu, (hi >> 28) & 0xFu)
-    };
-    for (int i = 0; i < 4; ++i) out[i]     = s8_from_u3(n[i],     u0);
-    for (int i = 0; i < 4; ++i) out[4 + i] = s8_from_u3(n[4 + i], u1);
+    const uint32_t l0 = dswap(dswap(lo0, 0x0000F0F0u, 12u), 0x00CC00CCu, 6u);
+    const uint32_t l1 = dswap(dswap(lo1, 0x0000F0F0u, 12u), 0x00CC00CCu, 6u);
+    const uint32_t h  = dswap(dswap(hi,  0x0000CCCCu, 14u), 0x00AA00AAu, 7u);
+    out[0] = s8_from_u3(((l0     ) & 0x03030303u) | ((h << 2) & 0x04040404u), u0);
+    out[1] = s8_from_u3(((l0 >> 2) & 0x03030303u) | ((h >> 2) & 0x04040404u), u0);
+    out[2] = s8_from_u3(((l0 >> 4) & 0x03030303u) | ((h << 1) & 0x04040404u), u0);
+    out[3] = s8_from_u3(((l0 >> 6) & 0x03030303u) | ((h >> 3) & 0x04040404u), u0);
+    out[4] = s8_from_u3(((l1     ) & 0x03030303u) | ((h     ) & 0x04040404u), u1);
+    out[5] = s8_from_u3(((l1 >> 2) & 0x03030303u) | ((h >> 4) & 0x04040404u), u1);
+    out[6] = s8_from_u3(((l1 >> 4) & 0x03030303u) | ((h >> 1) & 0x04040404u), u1);
+    out[7] = s8_from_u3(((l1 >> 6) & 0x03030303u) | ((h >> 5) & 0x04040404u), u1);
 }
 
 int main() {

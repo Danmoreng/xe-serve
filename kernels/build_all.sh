@@ -136,14 +136,13 @@ TARGETS = [
          "qwen4_attn_gqa_m", "qwen4_qsa_sparse_attn_stage1_m", "qwen4_fwht256_bf16_inplace",
          "qwen4_qkv_gate_rope_ki8_vmf4", "qwen4_attn_gqa_ki8_vmf4_d256", "qwen4_qsa_sparse_s1_ki8_vmf4",
      )),
-    # 78 = 64 + M=9..16 single-pass + Track 2 fused gate_up stamps for I = 128/256/384 (the I = 512 one keeps the original name),
-    # the token-major qwen4_moe_gather_i8_tok and the 256-GRF qwen4_moe_reduce_add_shared_inv_w_bf16.
+    # 84 = 82 + Wave 5B fused XeBit3 gate_up + SiLU*up + FWHT-128 + actq8 kernels for I = 512 and I = 640.
     ("qwen4_moe_kernels", "qwen4_moe_kernels.cl",
      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
-     82, True, None),
+     84, True, None),
     ("qwen4_moe_kernels_decode128", "qwen4_moe_kernels.cl",
      "-cl-std=CL3.0 -cl-mad-enable",
-     82, False, (
+     84, False, (
          "qwen4_moe_x4_", "qwen4_moe_x3_", "qwen4_moe_xebit3_", "qwen4_fwht128_", "qwen4_x4_dec_prerot_",
          "qwen4_moe_group_", "qwen4_moe_bucket_slm", "qwen4_moe_gather_bf16", "qwen4_silu_mul_vec_bf16",
          "qwen4_moe_gather_i8", "qwen4_moe_silu_actq8_had128", "qwen4_moe_bucket_scan_par",

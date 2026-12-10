@@ -1330,6 +1330,8 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_moe_w4a8_gu_silu_v3_[1] = l0_.try_get_kernel(mod_q4m_, "qwen4_moe_w4a8_gu_silu_had128_actq8_v3_i256");
     k_moe_w4a8_gu_silu_v3_[2] = l0_.try_get_kernel(mod_q4m_, "qwen4_moe_w4a8_gu_silu_had128_actq8_v3_i384");
     k_moe_w4a8_gu_silu_v3_[3] = l0_.try_get_kernel(mod_q4m_, "qwen4_moe_w4a8_gu_silu_had128_actq8_v3");
+    k_moe_w3a8_gu_silu_i512_  = l0_.try_get_kernel(mod_q4m_, "qwen4_moe_w3a8_gu_silu_had128_actq8_i512");
+    k_moe_w3a8_gu_silu_i640_  = l0_.try_get_kernel(mod_q4m_, "qwen4_moe_w3a8_gu_silu_had128_actq8_i640");
     k_moe_w4a8_tile256_    = l0_.try_get_kernel(mod_q4m_, "qwen4_moe_w4a8_dpas_tile256_bf16");
     k_moe_bucket_hist_     = l0_.get_kernel(mod_q4m128_, "qwen4_moe_bucket_slm_hist");
     k_moe_bucket_scatter_  = l0_.get_kernel(mod_q4m128_, "qwen4_moe_bucket_slm_scatter");
@@ -4834,6 +4836,23 @@ void Qwen4Engine::launch_moe_bucket(int P, int tile_sz, bool inv_perm) {
     l0_.launch(k_moe_bscatter_, (uint32_t)((P + 15) / 16), 1, 1, 16, 1, 1, d_topk_ids_, d_moe_counts_, d_moe_perm_, E, P);
 }
 
+void Qwen4Engine::launch_moe_w3a8_fused_gu(
+    int I_exp, uint32_t max_tiles,
+    void* xi8, void* sx, const Q4MoE& eg, void* ed_signs,
+    void* tiles, void* ntiles, void* out_xi8, void* out_sx, int P) {
+    if (I_exp == 640) {
+        l0_.launch(k_moe_w3a8_gu_silu_i640_, max_tiles * 2u, 1u, 1u, 320u, 1u, 1u,
+                   xi8, sx, eg.q_pack, eg.u_pack, eg.d_row, eg.bias_corr,
+                   ed_signs, tiles, ntiles, out_xi8, out_sx, P, eg.K, eg.E);
+    } else if (I_exp == 512) {
+        l0_.launch(k_moe_w3a8_gu_silu_i512_, max_tiles * 2u, 1u, 1u, 512u, 1u, 1u,
+                   xi8, sx, eg.q_pack, eg.u_pack, eg.d_row, eg.bias_corr,
+                   ed_signs, tiles, ntiles, out_xi8, out_sx, P, eg.K, eg.E);
+    } else {
+        throw std::runtime_error("Fail-closed: fused W3A8 MoE gate_up supports only I in {512, 640}, got " + std::to_string(I_exp));
+    }
+}
+
 void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M, bool x_rot_ready, bool exact_m1, int expert_row_base) {
     if (cfg_.num_experts == 0) {
         launch_dense_mlp(lw, x, out, M, exact_m1);
@@ -5382,17 +5401,21 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
         // qwen4_moe_silu_actq8_had128 runs one 128-block per subgroup, I % 128 == 0 and I <= 2048 (I = 640 -> 5 SGs).
         const bool sorted_inter = sorted_inter_pre;
         void* gu_perm = sorted_inter ? nullptr : d_moe_perm_;
-        static const bool no_moe_fused_gu = (std::getenv("XE_NO_MOE_FUSED_GU") && std::atoi(std::getenv("XE_NO_MOE_FUSED_GU")) != 0);
+        const int I_exp = ed.K;
+        static const bool no_moe_fused_gu = env_flag_on("XE_NO_MOE_FUSED_GU");
         // Track 2: one stamped kernel per I, 128 <= I <= 512 by 128 (TP=1/2/4 of Qwen4-35B-A3B: I = 512/256/128).
         // Beyond that the work-group would need more than the 512 threads of a 256-GRF build: unfused path.
         const int gu_slot = (I >> 7) - 1;
-        const bool fused_gu_silu_q8 =
+        const bool fused_w4_gu_silu_q8 =
             !no_moe_fused_gu && (I & 127) == 0 && I >= 128 && I <= 512 &&
             k_moe_w4a8_gu_silu_[gu_slot] != nullptr &&
             sorted_inter && use_t128 &&
             !eg_i8 && !ed_i8 &&
             eg.bits == 4 && ed.bits == 4 &&
             eg.N == 2 * I && (eg.K & 63) == 0;
+        const bool fused_w3_gu_silu_q8 =
+            sorted_inter && moe_w3a8_fused_gu_ok(eg, ed, I_exp, use_t128);
+        const bool fused_gu_silu_q8 = fused_w4_gu_silu_q8 || fused_w3_gu_silu_q8;
 
         if (eg_i8) {
             if (use_t128 && sorted_inter && eg.K <= H) {
@@ -5418,7 +5441,13 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
                                d_xi8_, d_sx_, d_moe_perm_, d_moe_xi8_, d_moe_sx_, eg.K, cfg_.top_k);
                 }
             }
-            if (fused_gu_silu_q8) {
+            if (fused_w3_gu_silu_q8) {
+                // Fused XeBit3 gate_up + SiLU*up + FWHT-128 + INT8 actq8 -> OutXi8 in d_exp_gu_, OutSx in d_exp_act_
+                launch_moe_w3a8_fused_gu(I_exp, (uint32_t)max_tiles,
+                                         d_moe_xi8_, d_moe_sx_, eg,
+                                         (ed.signs ? ed.signs : signs_by_k_.at(ed.K)),
+                                         d_moe_tiles_, d_moe_ntiles_, d_exp_gu_, d_exp_act_, P);
+            } else if (fused_w4_gu_silu_q8) {
                 // Fused gate_up + SiLU*up + FWHT-128 + INT8 actq8 -> OutXi8 in d_exp_gu_, OutSx in d_exp_act_ (zero extra VRAM)
                 static const bool no_moe_fused_gu_v3 = env_flag_on("XE_NO_MOE_FUSED_GU_V3");
                 ze_kernel_handle_t k_fgu = (!no_moe_fused_gu_v3 && k_moe_w4a8_gu_silu_v3_[gu_slot] != nullptr)
@@ -6958,6 +6987,8 @@ void Qwen4Engine::moe_cache_prefill(const Q4LayerWeights& lw, void* x, int M, in
     char* const gu8 = static_cast<char*>(d_exp_gu_);
     ze_kernel_handle_t kmg = moe_tile_kernel(eg, use_t128);
     ze_kernel_handle_t kmd = moe_tile_kernel(ed, use_t128);
+    const int I_exp = ed.K;
+    const bool fused_w3_gu = moe_w3a8_fused_gu_ok(eg, ed, I_exp, use_t128);
     const int nw = (int)moe_waves_.size();
     const bool via_bcs = l0_.has_copy_engine();
     for (int w = 0; w < nw; ++w) {
@@ -6993,15 +7024,24 @@ void Qwen4Engine::moe_cache_prefill(const Q4LayerWeights& lw, void* x, int M, in
         if (rows == 0 || nt == 0) return;
         void* tiles_w = static_cast<char*>(d_moe_tiles_) + (size_t)wv.tiles0 * 3 * sizeof(int);
         void* nt_w    = static_cast<char*>(d_moe_ntiles_) + (size_t)j * sizeof(int);
-        l0_.launch(kmg, (uint32_t)(nt * ((eg.N + 127) / 128)), 1, 1, 128, 1, 1,
-                   d_moe_xi8_, d_moe_sx_, eg.q_pack, eg.u_pack, eg.d_row, eg.bias_corr,
-                   (void*)nullptr, tiles_w, nt_w, d_exp_gu_, P, eg.N, eg.K, eg.E);
-        l0_.launch(k_moe_silu_actq8_, (uint32_t)rows, 1, 1, (uint32_t)(I / 8), 1, 1,
-                   gu8 + (size_t)wv.rows0 * 2 * I * 2, sgn_d, (void*)nullptr,
-                   xi8 + (size_t)wv.rows0 * I, sx8 + (size_t)wv.rows0 * sizeof(float), I);
-        l0_.launch(kmd, (uint32_t)(nt * ((ed.N + 127) / 128)), 1, 1, 128, 1, 1,
-                   d_moe_xi8_, d_moe_sx_, ed.q_pack, ed.u_pack, ed.d_row, ed.bias_corr,
-                   d_moe_perm_, tiles_w, nt_w, d_exp_out_, P, ed.N, ed.K, ed.E);
+        if (fused_w3_gu) {
+            launch_moe_w3a8_fused_gu(I_exp, (uint32_t)nt,
+                                     d_moe_xi8_, d_moe_sx_, eg, sgn_d,
+                                     tiles_w, nt_w, d_exp_gu_, d_exp_act_, P);
+            l0_.launch(kmd, (uint32_t)(nt * ((ed.N + 127) / 128)), 1, 1, 128, 1, 1,
+                       d_exp_gu_, d_exp_act_, ed.q_pack, ed.u_pack, ed.d_row, ed.bias_corr,
+                       d_moe_perm_, tiles_w, nt_w, d_exp_out_, P, ed.N, ed.K, ed.E);
+        } else {
+            l0_.launch(kmg, (uint32_t)(nt * ((eg.N + 127) / 128)), 1, 1, 128, 1, 1,
+                       d_moe_xi8_, d_moe_sx_, eg.q_pack, eg.u_pack, eg.d_row, eg.bias_corr,
+                       (void*)nullptr, tiles_w, nt_w, d_exp_gu_, P, eg.N, eg.K, eg.E);
+            l0_.launch(k_moe_silu_actq8_, (uint32_t)rows, 1, 1, (uint32_t)(I / 8), 1, 1,
+                       gu8 + (size_t)wv.rows0 * 2 * I * 2, sgn_d, (void*)nullptr,
+                       xi8 + (size_t)wv.rows0 * I, sx8 + (size_t)wv.rows0 * sizeof(float), I);
+            l0_.launch(kmd, (uint32_t)(nt * ((ed.N + 127) / 128)), 1, 1, 128, 1, 1,
+                       d_moe_xi8_, d_moe_sx_, ed.q_pack, ed.u_pack, ed.d_row, ed.bias_corr,
+                       d_moe_perm_, tiles_w, nt_w, d_exp_out_, P, ed.N, ed.K, ed.E);
+        }
     };
     auto wave_done = [&](int j) {
         if (via_bcs) l0_.ccs_barrier_signal(moe_ev_done(l0_, j));
@@ -7698,6 +7738,8 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                     };
                     ze_kernel_handle_t kmg = moe_tile_kernel(eg, use_t128);
                     ze_kernel_handle_t kmd = moe_tile_kernel(ed, use_t128);
+                    const int I_exp = ed.K;
+                    const bool fused_w3_gu = moe_w3a8_fused_gu_ok(eg, ed, I_exp, use_t128);
                     void* sgn_d = ed.signs ? ed.signs : signs_by_k_.at(ed.K);
                     auto gather_sw = [&](int sw_idx) {
                         const auto& sw = subwaves[(size_t)sw_idx];
@@ -7712,14 +7754,23 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                         void* perm_w  = static_cast<char*>(d_lm_perm_)  + (size_t)sw.row0 * sizeof(int);
                         void* tiles_w = static_cast<char*>(d_lm_tiles_) + (size_t)sw.tile0 * 3 * sizeof(int);
                         void* nt_w    = static_cast<char*>(d_lm_nt_)    + (size_t)sw_idx * sizeof(int);
-                        l0_.launch(kmg, (uint32_t)(sw.ntiles * ((eg.N + 127) / 128)), 1, 1, 128, 1, 1,
-                                   d_moe_xi8_, d_moe_sx_, eg.q_pack, eg.u_pack, eg.d_row, eg.bias_corr,
-                                   (void*)nullptr, tiles_w, nt_w, d_exp_gu_, sw.rows, eg.N, eg.K, eg.E);
-                        l0_.launch(k_moe_silu_actq8_, (uint32_t)sw.rows, 1, 1, (uint32_t)(I / 8), 1, 1,
-                                   d_exp_gu_, sgn_d, (void*)nullptr, d_moe_xi8_, d_moe_sx_, I);
-                        l0_.launch(kmd, (uint32_t)(sw.ntiles * ((ed.N + 127) / 128)), 1, 1, 128, 1, 1,
-                                   d_moe_xi8_, d_moe_sx_, ed.q_pack, ed.u_pack, ed.d_row, ed.bias_corr,
-                                   perm_w, tiles_w, nt_w, d_lm_exp_out, sw.rows, ed.N, ed.K, ed.E);
+                        if (fused_w3_gu) {
+                            launch_moe_w3a8_fused_gu(I_exp, (uint32_t)sw.ntiles,
+                                                     d_moe_xi8_, d_moe_sx_, eg, sgn_d,
+                                                     tiles_w, nt_w, d_exp_gu_, d_exp_act_, sw.rows);
+                            l0_.launch(kmd, (uint32_t)(sw.ntiles * ((ed.N + 127) / 128)), 1, 1, 128, 1, 1,
+                                       d_exp_gu_, d_exp_act_, ed.q_pack, ed.u_pack, ed.d_row, ed.bias_corr,
+                                       perm_w, tiles_w, nt_w, d_lm_exp_out, sw.rows, ed.N, ed.K, ed.E);
+                        } else {
+                            l0_.launch(kmg, (uint32_t)(sw.ntiles * ((eg.N + 127) / 128)), 1, 1, 128, 1, 1,
+                                       d_moe_xi8_, d_moe_sx_, eg.q_pack, eg.u_pack, eg.d_row, eg.bias_corr,
+                                       (void*)nullptr, tiles_w, nt_w, d_exp_gu_, sw.rows, eg.N, eg.K, eg.E);
+                            l0_.launch(k_moe_silu_actq8_, (uint32_t)sw.rows, 1, 1, (uint32_t)(I / 8), 1, 1,
+                                       d_exp_gu_, sgn_d, (void*)nullptr, d_moe_xi8_, d_moe_sx_, I);
+                            l0_.launch(kmd, (uint32_t)(sw.ntiles * ((ed.N + 127) / 128)), 1, 1, 128, 1, 1,
+                                       d_moe_xi8_, d_moe_sx_, ed.q_pack, ed.u_pack, ed.d_row, ed.bias_corr,
+                                       perm_w, tiles_w, nt_w, d_lm_exp_out, sw.rows, ed.N, ed.K, ed.E);
+                        }
                     };
                     auto wave_done = [&](int j) {
                         if (via_bcs) l0_.ccs_barrier_signal(moe_ev_done(l0_, j));
