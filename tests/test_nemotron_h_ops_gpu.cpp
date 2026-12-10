@@ -6,6 +6,7 @@
 //   nh_mamba_conv_silu_step_bf16, nh_mamba_ssm_step_bf16 (8 consecutive tokens, state carried), nh_gated_rmsnorm_bf16,
 //   nh_relu2_bf16, nh_router_sigmoid_topk.
 //   attn_gqa_bf16_d128 (+ stage2) at Hq 32 / Hkv 2 / D 128 with 1 and 8 splits.
+//   attn_prefill_gqa_xmx_d128 (prompt attention) for M rows from position 0 and from mid-sequence offsets.
 //   Prompt-chunk kernels nh_mamba_conv_silu_chunk_bf16, nh_mamba_conv_state_chunk_bf16, nh_mamba_ssm_chunk_bf16:
 //   bit-identical to the same tokens through the step kernels (one or two chunks, non-zero start state).
 // Every kernel is checked on its own GPU input. A BF16 output must be the rounding of a value within 1e-5 of the
@@ -13,7 +14,7 @@
 // native_exp2); router ids must match exactly.
 //
 //   cmake --build build --target test_nemotron_h_ops_gpu
-//   flock /tmp/xe-gpu1.lock build/test_nemotron_h_ops_gpu <kernel_dir> [device_idx=1]
+//   flock /tmp/xe-gpu<N>.lock build/test_nemotron_h_ops_gpu <kernel_dir> [device_idx=1]
 #include "../src/l0_runtime.hpp"
 #include "../src/nemotron_h_ref.hpp"
 
@@ -299,6 +300,64 @@ int main(int argc, char** argv) {
                 CHECK(bad == 0, "attn pos %d splits %d: %d outputs beyond 1e-4 x l1 of the double reference (worst %.3g)", pos,
                       splits, bad, worst);
             }
+        }
+    }
+
+    // ---- Prompt attention: attn_prefill_gqa_xmx_d128 (XMX) against the double reference, M query rows at positions
+    // pos0..pos0+M-1 over keys 0..pos. Tolerance 2e-4 x l1 (BF16 output rounding plus the hi/lo BF16 split of P).
+    // The scalar attn_prefill_gqa_bf16_d128 runs on the same inputs; its error is printed for comparison.
+    {
+        ze_kernel_handle_t k_x = rt.get_kernel(mod, "attn_prefill_gqa_xmx_d128");
+        ze_kernel_handle_t k_s = rt.get_kernel(mod, "attn_prefill_gqa_bf16_d128");
+        const int Hq = 32, Hkv = 2, D = 128, G = Hq / Hkv, T = 1400;
+        const float scale = 1.0f / std::sqrt((float)D);
+        const auto kc = rand_bf16(rng, (size_t)T * Hkv * D, 1.0f), vc = rand_bf16(rng, (size_t)T * Hkv * D, 1.0f);
+        void* dk = d.up(kc); void* dv = d.up(vc);
+        struct Case { int M, pos0; float qsd; };
+        for (const Case cs : {Case{2, 0, 1.0f}, Case{5, 0, 1.0f}, Case{37, 0, 1.0f}, Case{129, 0, 2.0f}, Case{16, 15, 1.0f},
+                              Case{100, 1203, 1.0f}, Case{64, 1000, 4.0f}}) {
+            const int M = cs.M;
+            const auto q = rand_bf16(rng, (size_t)M * Hq * D, cs.qsd);
+            std::vector<int> pos((size_t)M);
+            for (int m = 0; m < M; ++m) pos[(size_t)m] = cs.pos0 + m;
+            void* dq = d.up(q); void* dpos = d.up(pos);
+            void* dox = d.alloc((size_t)M * Hq * D * 2); void* dos = d.alloc((size_t)M * Hq * D * 2);
+            rt.launch(k_x, (uint32_t)((M + 7) / 8), (uint32_t)Hkv, 1u, 256u, 1u, 1u, dq, dk, dv, dpos, dox, M, Hq, Hkv, scale);
+            rt.launch(k_s, (uint32_t)((M + 7) / 8), (uint32_t)Hq, 1u, 128u, 1u, 1u, dq, dk, dv, dpos, dos, M, Hq, Hkv, D, 0, 0,
+                      scale);
+            const auto ox = d.down<uint16_t>(dox, (size_t)M * Hq * D), os = d.down<uint16_t>(dos, (size_t)M * Hq * D);
+            int bad = 0;
+            double ex_sum = 0.0, ex_max = 0.0, es_sum = 0.0, es_max = 0.0;
+            for (int m = 0; m < M; ++m) {
+                for (int h = 0; h < Hq; ++h) {
+                    const int kh = h / G, P = pos[(size_t)m];
+                    std::vector<double> sv((size_t)P + 1);
+                    double mx = -1e300, sum = 0.0;
+                    for (int t = 0; t <= P; ++t) {
+                        double a = 0.0;
+                        for (int i = 0; i < D; ++i)
+                            a += (double)bf2f(q[((size_t)m * Hq + h) * D + i]) * bf2f(kc[((size_t)t * Hkv + kh) * D + i]);
+                        sv[(size_t)t] = a * scale; mx = std::max(mx, sv[(size_t)t]);
+                    }
+                    for (double& x : sv) { x = std::exp(x - mx); sum += x; }
+                    for (int i = 0; i < D; ++i) {
+                        double acc = 0.0, aa = 0.0;
+                        for (int t = 0; t <= P; ++t) {
+                            const double vv = bf2f(vc[((size_t)t * Hkv + kh) * D + i]);
+                            acc += sv[(size_t)t] * vv; aa += sv[(size_t)t] * std::fabs(vv);
+                        }
+                        const double o = acc / sum, l1 = aa / sum;
+                        const size_t j = ((size_t)m * Hq + h) * D + i;
+                        const double ex = std::fabs(bf2f(ox[j]) - o) / l1, es = std::fabs(bf2f(os[j]) - o) / l1;
+                        ex_sum += ex; ex_max = std::max(ex_max, ex); es_sum += es; es_max = std::max(es_max, es);
+                        bad += !bf16_in(bf2f(ox[j]), o - 2e-4 * l1, o + 2e-4 * l1);
+                    }
+                }
+            }
+            const double n = (double)M * Hq * D;
+            std::printf("  prefill attn M %3d pos0 %4d q_sd %.0f: |err|/l1 xmx mean %.2e max %.2e | scalar mean %.2e max %.2e\n",
+                        M, cs.pos0, cs.qsd, ex_sum / n, ex_max, es_sum / n, es_max);
+            CHECK(bad == 0, "prefill attn M %d pos0 %d: %d xmx outputs beyond 2e-4 x l1 of the double reference", M, cs.pos0, bad);
         }
     }
 

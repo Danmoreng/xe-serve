@@ -62,8 +62,8 @@ void NemotronHEngine::load(const std::string& kernel_dir, const std::string& mod
     const int H = c.hidden_size, E = c.n_routed_experts, D = c.head_dim, Hq = c.num_heads, Hkv = c.num_kv_heads;
     const int GS = c.mamba_inner() / c.mamba_n_groups;
     // Kernel geometry limits (each check names the kernel that needs it).
-    if (D != 128) nh_fail("attn_gqa_bf16_d128 needs head_dim 128");
-    if (Hq % Hkv != 0 || Hq / Hkv > 16) nh_fail("attn_gqa_bf16_d128 needs Hq % Hkv == 0 and Hq / Hkv <= 16");
+    if (D != 128) nh_fail("attn_gqa_bf16_d128 and attn_prefill_gqa_xmx_d128 need head_dim 128");
+    if (Hq % Hkv != 0 || Hq / Hkv > 16) nh_fail("attn_gqa_bf16_d128 and attn_prefill_gqa_xmx_d128 need Hq % Hkv == 0 and Hq / Hkv <= 16");
     if (c.mamba_head_dim % 8 != 0 || c.ssm_state_size % 16 != 0) nh_fail("nh_mamba_ssm_step_bf16 needs head_dim % 8 and state % 16");
     if (GS % 256 != 0 || GS / 256 > 8) nh_fail("nh_gated_rmsnorm_bf16 needs a group of 256..2048 in steps of 256");
     if (c.conv_kernel < 2) nh_fail("conv_kernel must be >= 2");
@@ -119,7 +119,7 @@ void NemotronHEngine::load(const std::string& kernel_dir, const std::string& mod
     k_conv_chunk_ = l0_.get_kernel(mod_xe2_, "nh_mamba_conv_silu_chunk_bf16");
     k_conv_state_ = l0_.get_kernel(mod_xe2_, "nh_mamba_conv_state_chunk_bf16");
     k_ssm_chunk_ = l0_.get_kernel(mod_xe2_, "nh_mamba_ssm_chunk_bf16");
-    k_attn_pre_ = l0_.get_kernel(mod_xe2_, "attn_prefill_gqa_bf16_d128");
+    k_attn_pre_ = l0_.get_kernel(mod_xe2_, "attn_prefill_gqa_xmx_d128");
 
     SafetensorsStore st;
     st.open_dir(model_dir);
@@ -425,8 +425,8 @@ void NemotronHEngine::chunk_body(int M, bool head) {
             i8_rows(L.qkv, d_xr_, d_qkv_, M);
             l0_.launch(k_qkv_store_, (uint32_t)(Hq + Hkv), m, 1u, (uint32_t)(D / 2), 1u, 1u, d_qkv_, d_pos_, zero_inv_freq_,
                        dummy_, dummy_, d_q_, L.k_cache, L.v_cache, Hq, Hkv, D, 0, eps);
-            l0_.launch(k_attn_pre_, (uint32_t)((M + 7) / 8), (uint32_t)Hq, 1u, 128u, 1u, 1u, d_q_, L.k_cache, L.v_cache,
-                       d_pos_, d_attn_, M, Hq, Hkv, D, 0, 0, 1.0f / std::sqrt((float)D));
+            l0_.launch(k_attn_pre_, (uint32_t)((M + 7) / 8), (uint32_t)Hkv, 1u, 256u, 1u, 1u, d_q_, L.k_cache, L.v_cache,
+                       d_pos_, d_attn_, M, Hq, Hkv, 1.0f / std::sqrt((float)D));
             fwht(d_attn_, signs_.at(c.q_dim()), d_gr_, c.q_dim(), M);
             i8_rows(L.o, d_gr_, d_delta_, M);
             break;

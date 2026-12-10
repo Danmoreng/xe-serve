@@ -23,10 +23,11 @@ TARGETS = [
     # 58 = 48 + the NemotronH kernels nh_mamba_conv_silu_step_bf16, nh_mamba_ssm_step_bf16,
     # nh_gated_rmsnorm_bf16, nh_relu2_bf16, nh_router_sigmoid_topk, nh_mamba_conv_silu_chunk_bf16,
     # nh_mamba_conv_state_chunk_bf16 and nh_mamba_ssm_chunk_bf16 (8 = 5 step + 3 prompt-chunk kernels)
-    # + logit_mass_f32_stage1/2 (top-p sampling from the GPU top-64).
+    # + logit_mass_f32_stage1/2 (top-p sampling from the GPU top-64); 59 adds the NemotronH XMX prompt attention
+    # attn_prefill_gqa_xmx_d128.
     ("xe2_ops", "xe2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     58, True, None),
+     59, True, None),
     ("inkling2_ops", "inkling2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      41, True, None),

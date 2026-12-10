@@ -2982,6 +2982,195 @@ kernel void gemma4_attn_prefill_xmx_d512(
     }
 }
 
+// =========================================================================
+// GQA XMX FlashAttention prefill, D = 128, BF16 KV [max_seq, Hkv, 128], dense causal (NemotronH).
+// Derived from qsa3_prefill (qwen4_ops.cl): same K/V SLM operand layouts, pipeline and online softmax.
+// Grid: (ceil(M / 8), Hkv, 1), Local: (256, 1, 1) = 16 SGs = 16 GQA heads (Hq / Hkv <= 16; SGs past the
+// group run on zeros and store nothing). Each SG holds 8 query rows x all 128 dims of Q as 8 DPAS A
+// operands (unscaled BF16, exact) and 8 rows x 128 dims of O, so no partial-score exchange is needed.
+// Per 16-key tile: 8 QK DPAS, scores x (scale * log2 e) in FP32, online softmax in the exp2 domain,
+// P split into BF16 hi + lo, 16 PV DPAS. K and V are double-buffered in SLM (16 KiB), one barrier per tile:
+// after barrier i a SG stages K of tile i+2 and V of tile i+1. Work-groups run last rows first
+// (causal load balance).
+// =========================================================================
+#define NHX_KT 1024  // k_slm dwords per tile: 64 dim pairs x 16 keys
+#define NHX_VT 1024  // v_slm dwords per tile: 8 dim blocks x 8 key pairs x 16 dims
+
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void attn_prefill_gqa_xmx_d128(
+    global const ushort* restrict q_in,       // [M, Hq, 128] BF16
+    global const ushort* restrict k_cache,    // [max_seq, Hkv, 128] BF16
+    global const ushort* restrict v_cache,    // [max_seq, Hkv, 128] BF16
+    global const int*    restrict positions,  // [M], contiguous ascending
+    global ushort*       restrict out_direct, // [M, Hq, 128]
+    const int M,
+    const int Hq,
+    const int Hkv,
+    const float scale
+) {
+    local uint k_slm[2 * NHX_KT] __attribute__((aligned(64)));   // 8 KiB
+    local uint v_slm[2 * NHX_VT] __attribute__((aligned(64)));   // 8 KiB
+
+    const int wg_q  = (int)get_num_groups(0) - 1 - (int)get_group_id(0);
+    const int hk    = (int)get_group_id(1);
+    const int sg    = (int)get_sub_group_id();         // 0..15 = GQA head
+    const int lane  = (int)get_sub_group_local_id();   // 0..15
+    const int gqa_n = Hq / Hkv;
+    const int hvalid = sg < gqa_n;
+    const int hq    = hk * gqa_n + sg;
+    const int m0    = wg_q * 8;
+    const int q_cnt = min(8, M - m0);
+    const ulong kv_tok = (ulong)Hkv * 128;    // ushorts per token
+    const int vp    = sg & 7;                 // V staging: key pair (keys 2vp, 2vp+1)
+    const int vh    = sg >> 3;                // V staging: D-half (4 dim blocks)
+    const float qk_scale = scale * 1.4426950408889634f;
+
+    const int pos_l = (lane < q_cnt) ? positions[m0 + lane] : -1;
+    int8 pr;
+    pr.s0 = sub_group_broadcast(pos_l, 0); pr.s1 = sub_group_broadcast(pos_l, 1);
+    pr.s2 = sub_group_broadcast(pos_l, 2); pr.s3 = sub_group_broadcast(pos_l, 3);
+    pr.s4 = sub_group_broadcast(pos_l, 4); pr.s5 = sub_group_broadcast(pos_l, 5);
+    pr.s6 = sub_group_broadcast(pos_l, 6); pr.s7 = sub_group_broadcast(pos_l, 7);
+    const int pos_last = sub_group_broadcast(pos_l, q_cnt - 1);
+    const int pos_min  = sub_group_reduce_min((lane < q_cnt) ? pos_l : INT_MAX);
+    const uint inv_rows = (0xFFu << q_cnt) & 0xFFu;   // rows past M: never stored, so never masked
+
+    // Q (8 rows x 128 dims) as 8 DPAS A operands: qKK.sR = Q[R][16*KK + lane].
+    short8 q0 = (short8)(0), q1 = (short8)(0), q2 = (short8)(0), q3 = (short8)(0);
+    short8 q4 = (short8)(0), q5 = (short8)(0), q6 = (short8)(0), q7 = (short8)(0);
+    if (hvalid) {
+        #define NHX_LOAD_Q_ROW(R) if ((R) < q_cnt) { \
+            const ushort8 _nv = intel_sub_group_block_read_us8(q_in + ((long)(m0 + (R)) * Hq + hq) * 128); \
+            q0.s##R = (short)_nv.s0; q1.s##R = (short)_nv.s1; q2.s##R = (short)_nv.s2; q3.s##R = (short)_nv.s3; \
+            q4.s##R = (short)_nv.s4; q5.s##R = (short)_nv.s5; q6.s##R = (short)_nv.s6; q7.s##R = (short)_nv.s7; \
+        }
+        NHX_LOAD_Q_ROW(0) NHX_LOAD_Q_ROW(1) NHX_LOAD_Q_ROW(2) NHX_LOAD_Q_ROW(3)
+        NHX_LOAD_Q_ROW(4) NHX_LOAD_Q_ROW(5) NHX_LOAD_Q_ROW(6) NHX_LOAD_Q_ROW(7)
+        #undef NHX_LOAD_Q_ROW
+    }
+
+    const int k_end   = pos_last + 1;
+    const int n_tiles = (k_end + 15) >> 4;
+
+    // SG sg stages dim pairs 4*sg..4*sg+3 of all 16 keys of K (lane = key), and key pair vp of
+    // D-half vh of V. An empty slot keeps the previous contents: its row mask is 0.
+    uint4   kr = (uint4)(0u);
+    ushort4 va = (ushort4)(0), vb = (ushort4)(0);
+    global const ushort* kc = k_cache + hk * 128 + sg * 8;
+    global const ushort* vc = v_cache + hk * 128 + vh * 64;
+    #define NHX_LOAD_K(TL) { \
+        if ((TL) >= 0) kr = vload4(0, (global const uint*)(kc + (ulong)(uint)(TL) * kv_tok)); \
+    }
+    #define NHX_LOAD_V(TL) { \
+        const int _nta = sub_group_broadcast((TL), 2 * vp); \
+        const int _ntb = sub_group_broadcast((TL), 2 * vp + 1); \
+        va = (_nta >= 0) ? intel_sub_group_block_read_us4(vc + (ulong)(uint)_nta * kv_tok) : (ushort4)(0); \
+        vb = (_ntb >= 0) ? intel_sub_group_block_read_us4(vc + (ulong)(uint)_ntb * kv_tok) : (ushort4)(0); \
+    }
+    #define NHX_STORE_K(B) intel_sub_group_block_write4(k_slm + (B) * NHX_KT + sg * 64, kr);
+    #define NHX_STORE_V(B) { \
+        local uint* _nvs = v_slm + (B) * NHX_VT + vh * 512 + vp * 16; \
+        intel_sub_group_block_write(_nvs +   0, as_uint((ushort2)(va.s0, vb.s0))); \
+        intel_sub_group_block_write(_nvs + 128, as_uint((ushort2)(va.s1, vb.s1))); \
+        intel_sub_group_block_write(_nvs + 256, as_uint((ushort2)(va.s2, vb.s2))); \
+        intel_sub_group_block_write(_nvs + 384, as_uint((ushort2)(va.s3, vb.s3))); \
+    }
+    #define NHX_TILE(J, TOK, AM) { \
+        TOK = g4x_tile_token_dense((J), lane, k_end); \
+        AM  = g4x_tile_mask_dense((J), TOK, pr, pos_min); \
+    }
+
+    int t0, t1, t2, t3;
+    uint am0, am1, am2, am3;
+    NHX_TILE(0, t0, am0);
+    NHX_TILE(1, t1, am1);
+    NHX_TILE(2, t2, am2);
+    NHX_TILE(3, t3, am3);
+    NHX_LOAD_K(t0); NHX_STORE_K(0);
+    NHX_LOAD_K(t1); NHX_STORE_K(1);
+    NHX_LOAD_V(t0); NHX_STORE_V(0);
+    NHX_LOAD_K(t2);
+    NHX_LOAD_V(t1);
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    float8 o0 = (float8)(0.0f), o1 = (float8)(0.0f), o2 = (float8)(0.0f), o3 = (float8)(0.0f);
+    float8 o4 = (float8)(0.0f), o5 = (float8)(0.0f), o6 = (float8)(0.0f), o7 = (float8)(0.0f);
+    float8 lp    = (float8)(0.0f);
+    float8 m_max = (float8)(-1e29f);
+
+    for (int i = 0; i < n_tiles; ++i) {
+        const int cur = i & 1;
+        float8 sc = (float8)(0.0f);
+        if (hvalid) {
+            local const uint* kb = k_slm + cur * NHX_KT;
+            #define NHX_QK(N) sc = intel_sub_group_bf16_bf16_matrix_mad_k16(q##N, as_int8(intel_sub_group_block_read8(kb + 128 * N)), sc);
+            NHX_QK(0) NHX_QK(1) NHX_QK(2) NHX_QK(3) NHX_QK(4) NHX_QK(5) NHX_QK(6) NHX_QK(7)
+            #undef NHX_QK
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        NHX_STORE_K(cur);            // tile i+2
+        NHX_LOAD_K(t3);              // tile i+3
+        NHX_STORE_V(cur ^ 1);        // tile i+1
+        NHX_LOAD_V(t2);              // tile i+2
+        if (hvalid) {
+            sc *= qk_scale;
+            if (sub_group_ballot((am0 | inv_rows) != 0xFFu).x != 0u) {
+                #define NHX_MASK_ROW(R) sc.s##R = ((am0 >> (R)) & 1u) ? sc.s##R : -1e30f;
+                NHX_MASK_ROW(0) NHX_MASK_ROW(1) NHX_MASK_ROW(2) NHX_MASK_ROW(3)
+                NHX_MASK_ROW(4) NHX_MASK_ROW(5) NHX_MASK_ROW(6) NHX_MASK_ROW(7)
+                #undef NHX_MASK_ROW
+            }
+            const int inc = (sc.s0 > m_max.s0) | (sc.s1 > m_max.s1) | (sc.s2 > m_max.s2) | (sc.s3 > m_max.s3) |
+                            (sc.s4 > m_max.s4) | (sc.s5 > m_max.s5) | (sc.s6 > m_max.s6) | (sc.s7 > m_max.s7);
+            if (sub_group_ballot(inc != 0).x != 0u) {
+                float8 nm;
+                nm.s0 = fmax(m_max.s0, sub_group_reduce_max(sc.s0)); nm.s1 = fmax(m_max.s1, sub_group_reduce_max(sc.s1));
+                nm.s2 = fmax(m_max.s2, sub_group_reduce_max(sc.s2)); nm.s3 = fmax(m_max.s3, sub_group_reduce_max(sc.s3));
+                nm.s4 = fmax(m_max.s4, sub_group_reduce_max(sc.s4)); nm.s5 = fmax(m_max.s5, sub_group_reduce_max(sc.s5));
+                nm.s6 = fmax(m_max.s6, sub_group_reduce_max(sc.s6)); nm.s7 = fmax(m_max.s7, sub_group_reduce_max(sc.s7));
+                const float8 al = select((float8)(1.0f), native_exp2(m_max - nm), isgreater(nm, m_max));
+                m_max = nm;
+                o0 *= al; o1 *= al; o2 *= al; o3 *= al;
+                o4 *= al; o5 *= al; o6 *= al; o7 *= al;
+                lp *= al;
+            }
+            const float8 p = native_exp2(sc - m_max);   // masked keys: exp2(<= -9e29) = 0
+            lp += p;
+            // P = hi + lo as two BF16 operands (16 mantissa bits): PV matches FP32 P to ~2^-17 relative.
+            const ushort8 ph = intel_convert_bfloat168_as_ushort8(p);
+            const short8 pb = as_short8(ph);
+            const short8 pl = as_short8(intel_convert_bfloat168_as_ushort8(p - as_float8(convert_uint8(ph) << 16)));
+            local const uint* vb_ = v_slm + cur * NHX_VT;
+            #define NHX_PV(N) { const int8 _nvb = as_int8(intel_sub_group_block_read8(vb_ + 128 * N)); \
+                o##N = intel_sub_group_bf16_bf16_matrix_mad_k16(pb, _nvb, o##N); \
+                o##N = intel_sub_group_bf16_bf16_matrix_mad_k16(pl, _nvb, o##N); }
+            NHX_PV(0) NHX_PV(1) NHX_PV(2) NHX_PV(3) NHX_PV(4) NHX_PV(5) NHX_PV(6) NHX_PV(7)
+            #undef NHX_PV
+        }
+        am0 = am1; am1 = am2; am2 = am3;
+        t2 = t3;
+        NHX_TILE(i + 4, t3, am3);
+    }
+    #undef NHX_TILE
+    #undef NHX_STORE_V
+    #undef NHX_STORE_K
+    #undef NHX_LOAD_V
+    #undef NHX_LOAD_K
+
+    if (hvalid) {
+        #define NHX_STORE_ROW(R) if ((R) < q_cnt) { \
+            const float _nl = sub_group_reduce_add(lp.s##R); \
+            const float _ni = (_nl > 0.0f) ? (1.0f / _nl) : 0.0f; \
+            intel_sub_group_block_write_us8(out_direct + ((long)(m0 + (R)) * Hq + hq) * 128, (ushort8)( \
+                f32_to_bf16(o0.s##R * _ni), f32_to_bf16(o1.s##R * _ni), f32_to_bf16(o2.s##R * _ni), f32_to_bf16(o3.s##R * _ni), \
+                f32_to_bf16(o4.s##R * _ni), f32_to_bf16(o5.s##R * _ni), f32_to_bf16(o6.s##R * _ni), f32_to_bf16(o7.s##R * _ni))); \
+        }
+        NHX_STORE_ROW(0) NHX_STORE_ROW(1) NHX_STORE_ROW(2) NHX_STORE_ROW(3)
+        NHX_STORE_ROW(4) NHX_STORE_ROW(5) NHX_STORE_ROW(6) NHX_STORE_ROW(7)
+        #undef NHX_STORE_ROW
+    }
+}
+
 // Gemma-4 E4B PLE projection on XMX for prefill (M > 8): out[m][n] = bf16(bf16(sum_k in[m][k] * W[n][k]) * scale),
 // the rounding of gemma4_ple_project_bf16 with FP32 DPAS accumulation. Same tiling as lm_head_bf16_xmx_f32.
 // Grid: (ceil(N / 128), ceil(M / 16), 1), Local: (64, 1, 1); K % 32 == 0, N % 32 == 0.
