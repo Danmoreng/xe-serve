@@ -24,7 +24,9 @@ namespace xe2 {
 //   attention: sliding layers are causal inside the block with a context window; full layers see every context
 //              key and every block key (config is_causal overrides both).
 //   logits   : norm -> target tied embedding head -> tanh softcap (final_logit_softcapping).
-// Projections run as row-wise INT8 VNNI (XMX DPAS, M <= 8); the draft head is the target BF16 head.
+// Projections run as row-wise INT8 VNNI (XMX DPAS, M <= 8); the draft head is the target BF16 head, or with
+// XE_G4DF_COMPACT_V=N a row-wise INT8 VNNI copy of the first N rows of it (q4df_i8_lm_head_inplace_m8: N * H bytes
+// per propose instead of V * H * 2). Drafts then come from ids [0, N); the target verify is unchanged.
 struct G4DFlashConfig {
     int hidden_size = 3840;
     int intermediate_size = 7680;
@@ -128,6 +130,7 @@ private:
     ze_kernel_handle_t k_attn_m16_bf16_ = nullptr;   // q4df_block_attn_xmx_m16_bf16 (B <= 16, head_dim=128)
     ze_kernel_handle_t k_attn_m16_i8_ = nullptr;     // XE_DF_KV_INT8=1 (XMX, reads the INT8 rings)
     ze_kernel_handle_t k_ctx_kv_dev_i8_ = nullptr;   // XE_DF_KV_INT8=1
+    ze_kernel_handle_t k_lmh_blk_m8_ = nullptr;      // q4df_i8_lm_head_inplace_m8 (XE_G4DF_COMPACT_V)
 
     // Weights
     Q4Linear fc_;                 // INT8 VNNI [H, n_taps * H]
@@ -199,10 +202,19 @@ private:
     bool m16_proj_ = true; // XE_DF_M16_PROJ (default 1; =0 falls back to 2x m8 slices)
     bool use_xmx_attn_ = true; // BF16 KV XMX block attention (XE_G4DF_NO_XMX_ATTN=1 rolls back to scalar split)
 
+    // XE_G4DF_COMPACT_V=N (0 = off, else a multiple of 16 in [16, V]): compact INT8 draft head over ids [0, N).
+    // Compact row r is token r, so its indices need no remap.
+    int compact_v_ = 0;
+    Q4Linear head_i8_;               // INT8 VNNI [compact_v_, H] + FP32 row scales
+    void* d_head_blk_ = nullptr;     // I32 [compact_v_ / 16] block table: every entry a copied block
+    void* d_head_logits_ = nullptr;  // FP32 [kMaxBlock, compact_v_] raw logits (softcap applied on the host)
+    int head_lm_wg_ = 0;             // argmax stage-1 work-groups over compact_v_
+
     void load_config(const std::string& draft_dir);
     void load_kernels(const std::string& kernel_dir);
     void load_weights(const std::string& draft_dir);
     void alloc_scratch();
+    void build_compact_head();
     void launch_proj(void* x, const Q4Linear& w, void* y, int B);
     void enqueue_ingest_dev(int n);
     ze_command_list_handle_t get_or_record_ingest_graph(int n);

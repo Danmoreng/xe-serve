@@ -309,6 +309,7 @@ public:
         return r;
     }
     double rho() const { return rho_; }
+    int rho_samples() const { return rho_n_; }
 
     // conf[0..k_cap-1]: top_prob_t1 of each step's selector row (propose's conf_out). Returns k in [1, k_cap].
     int choose(const float* conf, int k_cap, const Qwen4VerifyCost& cost) {
@@ -498,6 +499,102 @@ private:
     int u_experts_ = 0, u_top_k_ = 0; // > 0: XE_ADAPTIVE_K_U=1
     double rho_ = 1.0;
     int rho_n_ = 0;
+};
+
+// XE_DFLASH_LOCALITY_K: unset = auto (on when every condition below holds), 0 = off, 1 = on or stop startup.
+enum class LocalityKMode { Auto, Off, On };
+inline LocalityKMode locality_k_mode() {
+    const char* v = std::getenv("XE_DFLASH_LOCALITY_K");
+    if (v == nullptr || v[0] == '\0') return LocalityKMode::Auto;
+    if (std::strcmp(v, "0") == 0) return LocalityKMode::Off;
+    if (std::strcmp(v, "1") == 0) return LocalityKMode::On;
+    throw std::runtime_error("Fail-closed: XE_DFLASH_LOCALITY_K must be 0 or 1 (got '" + std::string(v) + "')");
+}
+
+// The serving facts the C = 1 locality ceiling needs. Every one must hold; the first that does not is the reason.
+struct LocalityKInputs {
+    LocalityKMode mode = LocalityKMode::Auto;
+    bool expert_union = false;  // XE_ADAPTIVE_K_U=1
+    bool adaptive_k = true;     // XE_DFLASH_ADAPTIVE_K is not 0
+    int max_concurrent = 1;
+    bool moe_cache = false;     // --moe-cache-slots / host offload active
+    int gpus = 1;               // --tp * --pp
+    int block_size = 0;         // drafter block_size (0 = unknown)
+    int dflash_k = 7;           // --dflash-k or its default
+    bool dflash_k_set = false;  // the user pinned --dflash-k: it stays a hard ceiling
+};
+
+struct LocalityKPlan {
+    int base = 0;       // ceiling while locality is not confirmed (--dflash-k)
+    int full = 0;       // ceiling once it is: min(block_size - 1, 15); == base when off
+    const char* why_off = nullptr;
+    bool on() const { return full > base; }
+};
+
+// Throws when XE_DFLASH_LOCALITY_K=1 asks for the ceiling and a condition fails (fail-closed); auto stays off quietly.
+inline LocalityKPlan plan_locality_k(const LocalityKInputs& in) {
+    LocalityKPlan p;
+    p.base = p.full = in.dflash_k;
+    const int full = std::min(in.block_size - 1, Qwen4AdaptiveK::kMaxK);
+    if (in.mode == LocalityKMode::Off) p.why_off = "XE_DFLASH_LOCALITY_K=0";
+    else if (!in.expert_union) p.why_off = "needs XE_ADAPTIVE_K_U=1";
+    else if (!in.adaptive_k) p.why_off = "needs XE_DFLASH_ADAPTIVE_K on";
+    else if (in.max_concurrent != 1) p.why_off = "C >= 2 keeps the swarm caps";
+    else if (in.moe_cache) p.why_off = "the MoE expert cache keeps K <= --dflash-k";
+    else if (in.gpus != 1) p.why_off = "needs one GPU (no --tp / --pp)";
+    else if (in.dflash_k_set) p.why_off = "--dflash-k pins the ceiling";
+    else if (full <= in.dflash_k) p.why_off = "needs a drafter block_size >= 9";
+    if (p.why_off == nullptr) {
+        p.full = full;
+    } else if (in.mode == LocalityKMode::On) {
+        throw std::runtime_error(std::string("Fail-closed: XE_DFLASH_LOCALITY_K=1: ") + p.why_off);
+    }
+    return p;
+}
+
+// C = 1 locality ceiling: how many drafts one DFlash-2 step may propose. It starts at base and lifts to full while
+// the request's verify rows reuse experts (rho EMA < kRhoOn: extra rows cost little MoE traffic) and drafts reach
+// the end of the base ceiling often (tail EMA >= kTailOn). It drops back when rho > kRhoOff or the tail EMA falls
+// under kTailOff. A tail sample is a finished step that verified >= base drafts: hit = accepted >= base.
+// Inputs are finished steps only, so the ceiling is history and the adaptive stopping rule stays exact; greedy
+// output is the same for every ceiling.
+class Qwen4LocalityKCeiling {
+public:
+    static constexpr double kRhoOn = 0.70, kRhoOff = 0.80;
+    static constexpr double kTailOn = 0.40, kTailOff = 0.25, kTailAlpha = 0.125;
+    static constexpr int kMinSamples = 8;
+
+    Qwen4LocalityKCeiling(int base, int full) : base_(base), full_(std::max(base, full)) {}
+
+    int cap() const { return lifted_ ? full_ : base_; }
+    bool lifted() const { return lifted_; }
+    int lifts() const { return lifts_; }
+    double tail() const { return tail_; }
+
+    // A finished step: k drafts verified, n_acc accepted. rho / rho_samples: Qwen4AdaptiveK::rho() / rho_samples().
+    void observe(int k, int n_acc, double rho, int rho_samples) {
+        if (full_ == base_) return;
+        if (k >= base_) {
+            const double hit = n_acc >= base_ ? 1.0 : 0.0;
+            tail_ = tail_n_++ == 0 ? hit : tail_ + kTailAlpha * (hit - tail_);
+        }
+        const bool ready = tail_n_ >= kMinSamples && rho_samples >= kMinSamples;
+        if (!lifted_) {
+            if (ready && rho < kRhoOn && tail_ >= kTailOn) {
+                lifted_ = true;
+                ++lifts_;
+            }
+        } else if (rho > kRhoOff || tail_ < kTailOff) {
+            lifted_ = false;
+        }
+    }
+
+private:
+    int base_, full_;
+    bool lifted_ = false;
+    int lifts_ = 0;
+    double tail_ = 0.0;
+    int tail_n_ = 0;
 };
 
 } // namespace xe2

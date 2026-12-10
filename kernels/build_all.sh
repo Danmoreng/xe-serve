@@ -51,19 +51,20 @@ TARGETS = [
     ("qwen4_vision", "qwen4_vision.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      11, True, None),
+    # 29 = 27 + the block-indexed INT8 draft lm_head q4df_i8_lm_head_inplace_m8 / _m16 (read in place, M <= 16).
     ("qwen4_dflash2", "qwen4_dflash2.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     27, True, None),
+     29, True, None),
     ("qwen4_dflash2_decode128", "qwen4_dflash2.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
-     27, False, (
+     29, False, (
          "q4df_taps_gather_dev_bf16", "q4df_ctx_kv_norm_rope_store_dev_bf16",
          "q4df_ctx_kv_norm_rope_store_dev_i8",
          "q4df_taps_gather_actq8_dev", "q4df_rmsnorm_actq8",
          "q4df_gconv_pre_actq8", "q4df_silu_mul_actq8",
          "q4df_attn_merge_actq8", "q4df_gconv_post_add_rmsnorm_bf16",
          "q4df_gconv_post_add_rmsnorm_inj_bf16",
-         "q4df_i8_dpas_m8_", "q4df_i8_dpas_m16_",
+         "q4df_i8_dpas_m8_", "q4df_i8_dpas_m16_", "q4df_i8_lm_head_inplace_",
      )),
     # Loaded only for the drafter XMX/W4 switches; install.sh still requires it in every pack.
     ("dflash_xmx", "dflash_xmx.cl",

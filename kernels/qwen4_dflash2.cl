@@ -2422,3 +2422,95 @@ kernel void q4df_i8_dpas_m16_ks16(
         Y[(long)sk * N + col] = q4df_f32_to_bf16((float)s * X_sx[sk] * W_sc[col]);
     }
 }
+
+// =========================================================================
+// 12. Block-indexed INT8 VNNI draft lm_head (single weight read for M = 1..16).
+//     The head is a table of 16-row blocks. Entry b >= 0 reads block b of the target's own INT8 VNNI
+//     lm_head in place (no copy, 0 extra weight bytes); entry b < 0 reads block (-1 - b) of a copied
+//     head (the compact ring, or a whole copied compact head). Compact slot s = 16 * i + lane of table
+//     entry i gets logits[r, s] = (float)acc[r] * X_sx[r] * scale[row]: exact int32 sums and the FP32
+//     order of qwen4_lm_head_i8_vnni_dpas, so a table of copied blocks reproduces that kernel bit for bit.
+//     _m8 covers M <= 8 (one DPAS tile). _m16 covers M <= 16 and reads every weight tile once for both
+//     8-row tiles (rows >= M read as zero via the 2D block read height). Slots s >= V are not written.
+//     Grid: (ceil(n_blk / 8), 1, 1), Local: (128, 1, 1) [8 SGs x 16 slots]. H % 64 == 0.
+// =========================================================================
+inline void q4df_lmh_blk(
+    global const char*  restrict X_i8,    // [M, H] INT8
+    global const float* restrict X_sx,    // [M] FP32
+    global const uint*  restrict W_tgt,   // [V_tgt/16, H/32, 8, 16] target lm_head (read in place)
+    global const float* restrict sc_tgt,  // [V_tgt]
+    global const uint*  restrict W_cp,    // [n_cp/16, H/32, 8, 16] copied rows
+    global const float* restrict sc_cp,   // [n_cp]
+    global const int*   restrict blk,     // [ceil(V/16)] table entries
+    global float*       restrict logits,  // [M, V] FP32
+    const int M, const int V, const int H, const int two
+) {
+    const int sg   = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    const int b    = (int)get_group_id(0) * 8 + sg;
+    if (b * 16 >= V) return;
+    const int e    = blk[b];
+    const int cp   = e < 0;
+    const int rb   = cp ? -1 - e : e;
+    const int n_k64 = H >> 6;
+    global const uint* w_nb = (cp ? W_cp : W_tgt) + (long)rb * (H >> 5) * 128;
+
+    int8 acc0 = (int8)(0);
+    int8 acc1 = (int8)(0);
+    int8 b0 = as_int8(intel_sub_group_block_read8(w_nb));
+    int8 b1 = as_int8(intel_sub_group_block_read8(w_nb + 128));
+    #pragma unroll 1
+    for (int j = 0; j < n_k64; ++j) {
+        const int nxt = (j + 1 < n_k64) ? (j + 1) : j; // last iteration re-reads its own tile (L1 hit)
+        ushort ab[16];
+        intel_sub_group_2d_block_read_16b_8r16x2c((global void*)X_i8, H, M, H, (int2)(j * 32, 0), ab);
+        acc0 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[0])), b0, acc0);
+        acc0 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[8])), b1, acc0);
+        if (two) {
+            intel_sub_group_2d_block_read_16b_8r16x2c((global void*)X_i8, H, M, H, (int2)(j * 32, 8), ab);
+        }
+        const int8 nb0 = as_int8(intel_sub_group_block_read8(w_nb + (long)(nxt * 2 + 0) * 128));
+        if (two) acc1 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[0])), b0, acc1);
+        const int8 nb1 = as_int8(intel_sub_group_block_read8(w_nb + (long)(nxt * 2 + 1) * 128));
+        if (two) acc1 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[8])), b1, acc1);
+        b0 = nb0;
+        b1 = nb1;
+    }
+
+    const int s = b * 16 + lane;
+    if (s >= V) return;
+    const float wsc = cp ? sc_cp[rb * 16 + lane] : sc_tgt[rb * 16 + lane];
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        if (r < M) logits[(long)r * V + s] = (float)acc0[r] * X_sx[r] * wsc;
+    }
+    if (two) {
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const int row = r + 8;
+            if (row < M) logits[(long)row * V + s] = (float)acc1[r] * X_sx[row] * wsc;
+        }
+    }
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void q4df_i8_lm_head_inplace_m8(
+    global const char* restrict X_i8, global const float* restrict X_sx,
+    global const uint* restrict W_tgt, global const float* restrict sc_tgt,
+    global const uint* restrict W_cp, global const float* restrict sc_cp,
+    global const int* restrict blk, global float* restrict logits,
+    const int M, const int V, const int H
+) {
+    q4df_lmh_blk(X_i8, X_sx, W_tgt, sc_tgt, W_cp, sc_cp, blk, logits, M, V, H, 0);
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void q4df_i8_lm_head_inplace_m16(
+    global const char* restrict X_i8, global const float* restrict X_sx,
+    global const uint* restrict W_tgt, global const float* restrict sc_tgt,
+    global const uint* restrict W_cp, global const float* restrict sc_cp,
+    global const int* restrict blk, global float* restrict logits,
+    const int M, const int V, const int H
+) {
+    q4df_lmh_blk(X_i8, X_sx, W_tgt, sc_tgt, W_cp, sc_cp, blk, logits, M, V, H, 1);
+}

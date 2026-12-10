@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #include "qwen4_dflash2.hpp"
+#include "draft_head_blocks.hpp"
 #include "json_mini.hpp"
 #include "qwen4_dflash_w4.hpp"
 
@@ -188,6 +189,8 @@ struct Qwen4DFlash2Drafter::RankCtx {
     ze_kernel_handle_t k_remap_ids_ = nullptr;
     ze_kernel_handle_t k_w4_m8_ = nullptr, k_w4_m16_ = nullptr, k_w4_swiglu_ = nullptr, k_small_xmx_ = nullptr;
     ze_kernel_handle_t k_head_w4_ = nullptr, k_head_i8_top16_ = nullptr, k_gather_w4_ = nullptr;
+    // Block-indexed INT8 head (q4df_i8_lm_head_inplace_m8 / _m16): XE_DFLASH_HEAD_INPLACE=1, or 9..16 head rows.
+    ze_kernel_handle_t k_lmh_blk_m8_ = nullptr, k_lmh_blk_m16_ = nullptr;
     // XE_DFLASH_TP=1 only
     ze_kernel_handle_t k_tp_ar_host_small_ = nullptr;
     ze_kernel_handle_t k_tp_ar_small_rows_ = nullptr;
@@ -222,6 +225,13 @@ struct Qwen4DFlash2Drafter::RankCtx {
     void* d_head_ids_ = nullptr;     // I32  [head_v_pad] row -> token id (remaps the top-k indices)
     void* d_head_pairs_ = nullptr;   // I32  [head_v_, 2] {row, id} for q4df_head_gather_rows
     int* h_head_pairs_ = nullptr;    // pinned [head_v_, 2]
+    // Copied head rows start at this compact row. 0, or static_n with XE_DFLASH_HEAD_INPLACE=1: rows below it are
+    // read in place from the target's INT8 lm_head, and d_head_w_ / d_head_sc_ / the gather pairs hold the ring only.
+    int head_copy0_ = 0;
+    // Block table of the block-indexed head (draft_head_blocks.hpp): entry >= 0 = target block read in place,
+    // < 0 = copied block. Built only when the block kernels are loaded.
+    void* d_head_blk_ = nullptr;     // I32 [head_blk_n_]
+    int head_blk_n_ = 0;
 
     // Weights (this GPU's shard)
     void* fc_w_ = nullptr;              // BF16 [H, n_taps * H]
@@ -288,6 +298,9 @@ struct Qwen4DFlash2Drafter::RankCtx {
     void build_compact_head(DflashCompactState state); // head_split_ / head_w0_.. must already be set
     void put_head_rows(int n);       // gather h_head_pairs_[0, n) into the compact head, then sync
     void update_head_rows(const std::vector<int>& rows);
+    void upload_head_table(const std::vector<int32_t>& table);
+    // The block-indexed head serves this K: always under XE_DFLASH_HEAD_INPLACE=1, else 9..16 rows in one pass.
+    bool block_head(int K) const { return d_head_blk_ != nullptr && (d_.head_inplace_ || K > kDraftSliceRows); }
     void enqueue_ingest_slice(int n, void* d_args, const int* h_args);
     void enqueue_ctx_kv_store(const Q4DFlash2Layer& lw, int n, void* d_args);
     // Everything ingest_context() runs on the GPU for n = 1..16: H2D of h_ingest_args_, tap gather + fc + norm,
@@ -350,6 +363,7 @@ Qwen4DFlash2Drafter::Qwen4DFlash2Drafter(Qwen4Engine& target, Qwen4TPGroup* tp_g
     use_w4_ = env_switch("XE_DFLASH_W4");
     head_w4_ = env_switch("XE_DFLASH_HEAD_W4");
     fused_head_ = env_switch_default("XE_DFLASH_FUSED_HEAD", head_w4_);
+    head_inplace_ = env_switch("XE_DFLASH_HEAD_INPLACE");
     small_xmx_ = env_switch("XE_DFLASH_SMALL_XMX");
     const bool bf16 = env_switch("XE_DFLASH_BF16");
     if (use_w4_ && (bf16 || env_switch("XE_DFLASH_INGEST_BF16") || !env_switch_default("XE_DFLASH_FAST_PROJ", true)))
@@ -382,6 +396,11 @@ Qwen4DFlash2Drafter::Qwen4DFlash2Drafter(Qwen4Engine& target, Qwen4TPGroup* tp_g
     use_topk16_    = !env_switch("XE_DFLASH_TOPK64") && cfg_.selector_top_k <= 16;
     if ((head_w4_ && !fused_head_) || (fused_head_ && !use_topk16_))
         df_fail("W4 compact head requires fused head; fused head requires top-k <= 16 and TOPK64=0");
+    if (head_inplace_ && (head_w4_ || fused_head_)) {
+        df_fail("XE_DFLASH_HEAD_INPLACE=1 reads the target's INT8 rows: unset XE_DFLASH_HEAD_W4 / XE_DFLASH_FUSED_HEAD");
+    }
+    if (head_inplace_ && env_switch("XE_DFLASH_TP")) df_fail("XE_DFLASH_HEAD_INPLACE=1 is not wired for XE_DFLASH_TP=1");
+    if (shared_weights && shared_weights->head_inplace_ != head_inplace_) df_fail("shared drafter XE_DFLASH_HEAD_INPLACE differs");
     if (!cfg_.dspine_gate_tensor.empty() && !(use_fast_proj_ || use_w4_)) {
         df_fail("dspine_config injection runs in the fused INT8/W4 propose path: unset XE_DFLASH_BF16 / XE_DFLASH_FAST_PROJ=0");
     }
@@ -405,7 +424,7 @@ Qwen4DFlash2Drafter::Qwen4DFlash2Drafter(Qwen4Engine& target, Qwen4TPGroup* tp_g
     adaptive_k_    = env_switch_default("XE_DFLASH_ADAPTIVE_K", max_draft() <= Qwen4AdaptiveK::kMaxK);
     async_commit_  = env_switch_default("XE_ASYNC_COMMIT", true);
     defer_ctx_     = env_switch_default("XE_DFLASH_DEFER_CTX", true);
-    if (adaptive_k_ && max_draft() > Qwen4AdaptiveK::kMaxK) df_fail("XE_DFLASH_ADAPTIVE_K=1 covers block_size <= 8");
+    if (adaptive_k_ && max_draft() > Qwen4AdaptiveK::kMaxK) df_fail("XE_DFLASH_ADAPTIVE_K=1 covers block_size <= 16");
     verify_cost_ = shared_weights ? shared_weights->verify_cost_ : std::make_shared<Qwen4VerifyCost>(target_.tp_size_);
 
     // Draft head: the compact INT8 head when asked for, the XeBit4 shadow head when the target ships one
@@ -415,6 +434,9 @@ Qwen4DFlash2Drafter::Qwen4DFlash2Drafter(Qwen4Engine& target, Qwen4TPGroup* tp_g
     const int default_compact_v = (!want_shadow && target_.use_int8_lmh_ && vocab_map.empty() && cfg_.vocab_size > 65536) ? 65536 : 0;
     const int n_fixed = env_int("XE_DFLASH_COMPACT_V", default_compact_v, 0, cfg_.vocab_size);
     if (fused_head_ && n_fixed == 0 && vocab_map.empty()) df_fail("fused head requires the compact draft head");
+    if (head_inplace_ && n_fixed == 0 && vocab_map.empty()) {
+        df_fail("XE_DFLASH_HEAD_INPLACE=1 reads the compact head in place: it needs XE_DFLASH_COMPACT_V or --dflash-vocab-map");
+    }
     if (n_fixed > 0 || !vocab_map.empty()) {
         if (want_shadow) df_fail("XE_DFLASH_COMPACT_V / --dflash-vocab-map and XE_DFLASH_SHADOW_HEAD=1 exclude each other");
         head_ = Head::CompactInt8;
@@ -429,6 +451,12 @@ Qwen4DFlash2Drafter::Qwen4DFlash2Drafter(Qwen4Engine& target, Qwen4TPGroup* tp_g
             rk->head_id_offset_ = rk->target_.vocab_start_;
             rk->lm_wg_ = (head_ == Head::TargetInt8) ? (rk->head_v_ + 127) / 128 : (rk->head_v_ + 7) / 8;
             head_v_ += rk->head_v_;
+            // 9..16 head rows read every target block once: the table names the whole shard in place.
+            if (head_ == Head::TargetInt8 && rk->k_lmh_blk_m16_ != nullptr) {
+                std::vector<int32_t> all((size_t)((rk->head_v_ + kHeadBlockRows - 1) / kHeadBlockRows));
+                std::iota(all.begin(), all.end(), 0);
+                rk->upload_head_table(head_block_table(all, 0));
+            }
         }
     }
     for (auto& rk : ranks_) {
@@ -490,11 +518,19 @@ Qwen4DFlash2Drafter::Qwen4DFlash2Drafter(Qwen4Engine& target, Qwen4TPGroup* tp_g
     for (int L : cfg_.target_layer_ids) taps += (taps.empty() ? "" : ",") + std::to_string(L);
     const char* head_name = (head_ == Head::Shadow)     ? "shadow-xebit4"
                           : (head_ == Head::TargetInt8) ? "target-int8"
-                          : (head_ == Head::TargetBf16) ? "target-bf16" : (head_w4_ ? "compact-w4" : "compact-int8");
+                          : (head_ == Head::TargetBf16) ? "target-bf16"
+                          : head_w4_ ? "compact-w4" : head_inplace_ ? "compact-int8-inplace" : "compact-int8";
     std::string head_cover;
     if (head_ == Head::CompactInt8) {
         head_cover = " (" + std::to_string(static_n_) + (vocab_map.empty() ? " first ids" : " map ids") + " + " +
                      std::to_string(ring_n_) + " ring" + (ranks_[0]->far_.q_pack ? ", far rows from the target checkpoint" : "") + ")";
+        if (head_inplace_) {
+            char buf[160];
+            std::snprintf(buf, sizeof(buf), " [in place: %d blocks, %.2fx rows per requested id, %.1f MiB not copied]",
+                          static_n_ / kHeadBlockRows, inplace_read_amp_,
+                          (double)static_n_ * (cfg_.hidden_size + 4) / 1048576.0);
+            head_cover += buf;
+        }
     } else if (head_ != Head::Shadow && target_.tp_size_ > 1 && tp_size() == 1) {
         // Under TP the target head on rank 0 holds ids [0, V/2) only: drafts never propose ids above it.
         head_cover = " (TP rank-0 shard: draft ids < V only)";
@@ -602,6 +638,13 @@ void Qwen4DFlash2Drafter::RankCtx::load_kernels(const std::string& kernel_dir) {
         k_tp_ar_small_rows_ = l0_.try_get_kernel(target_.mod_q4_128_, "qwen4_tp_ar_small_rows_bf16");
         k_tp_ar_small_      = l0_.get_kernel(target_.mod_q4_128_, "qwen4_tp_ar_small_bf16");
     }
+    // The block-indexed head: every XE_DFLASH_HEAD_INPLACE=1 step, and 9..16-row heads when XE_DF_M16_PROJ is on.
+    if (!d_.head_w4_ && !d_.fused_head_ && (d_.head_inplace_ || (d_.b16_ && d_.m16_proj_))) {
+        k_lmh_blk_m8_ = l0_.try_get_kernel(mod_q4df_128_, "q4df_i8_lm_head_inplace_m8");
+        need(k_lmh_blk_m8_, "q4df_i8_lm_head_inplace_m8");
+        k_lmh_blk_m16_ = l0_.try_get_kernel(mod_q4df_128_, "q4df_i8_lm_head_inplace_m16");
+        need(k_lmh_blk_m16_, "q4df_i8_lm_head_inplace_m16");
+    }
     if (!(d_.use_w4_ || d_.small_xmx_ || d_.fused_head_)) return;
     const auto xmx = l0_.load_module(kernel_dir, "dflash_xmx", flags128);
     if (d_.use_w4_) {
@@ -634,6 +677,18 @@ void Qwen4DFlash2Drafter::init_compact_head(int n_fixed, const std::string& targ
     }
     // n_fixed == 0 with a map keeps every file id. The no-map path always passes n_fixed == mapped.size().
     const int ring_n = env_int("XE_DFLASH_COMPACT_RING", 4096, 0, 4096);
+    if (head_inplace_) {
+        // XE_DFLASH_HEAD_INPLACE=1: the fixed rows are whole 16-row blocks of the target head, read in place. The
+        // fixed ids widen to the union of their blocks; the rest of the map keeps its order and seeds the ring.
+        if (n_fixed > (int)mapped.size()) {
+            dflash_vocab_fail("XE_DFLASH_COMPACT_V=" + std::to_string(n_fixed) + " exceeds the " +
+                              std::to_string(mapped.size()) + " ids in --dflash-vocab-map");
+        }
+        InPlaceMap widened = widen_map_in_place(mapped, n_fixed, target_.vocab_local_, V, kInPlaceMaxReadAmp);
+        mapped.swap(widened.ids);
+        n_fixed = widened.n_fixed;
+        inplace_read_amp_ = widened.read_amplification;
+    }
     // Validates the whole map. A one-GPU drafter runs this table as is.
     DflashCompactState whole = make_dflash_compact_state(mapped, n_fixed, ring_n, V);
     static_n_ = whole.static_n;
@@ -647,6 +702,8 @@ void Qwen4DFlash2Drafter::init_compact_head(int n_fixed, const std::string& targ
         const size_t pad = (rows + 15) / 16 * 16;
         return pad * (head_w4_ ? H / 2 : H) + pad * (head_w4_ ? H / 128 : 1) * sizeof(float) + pad * 4 + rows * 8;
     };
+    // In place, only the ring is copied; the id table still covers every row.
+    const size_t copied_rows = head_inplace_ ? (size_t)whole.ring_n : whole.slot_id.size();
     const TensorView* lm = nullptr;
     SafetensorsStore st;
     const auto target_lm_head = [&]() {
@@ -682,7 +739,8 @@ void Qwen4DFlash2Drafter::init_compact_head(int n_fixed, const std::string& targ
         const RankCtx* src = shared ? shared->ranks_[0].get() : nullptr;
         const bool reuse_far = need_far && src && src->far_.q_pack && src->head_split_ == split;
         const size_t far_bytes = (need_far && !reuse_far) ? (size_t)(V - split) * (H + 4) : 0;
-        l0_.check_vram_budget(head_bytes(whole.slot_id.size()) + far_bytes, "DFlash2 (Qwen4) compact draft head");
+        l0_.check_vram_budget(head_bytes(copied_rows) + whole.slot_id.size() * 4 + far_bytes,
+                              "DFlash2 (Qwen4) compact draft head");
         if (reuse_far) {
             rk.far_ = src->far_;
         } else if (need_far) {
@@ -750,36 +808,71 @@ void Qwen4DFlash2Drafter::RankCtx::build_compact_head(DflashCompactState state) 
     compact_ = std::move(state);
     head_v_ = (int)compact_.slot_id.size();
     lm_wg_ = (head_v_ + 127) / 128;
+    head_copy0_ = d_.head_inplace_ ? compact_.static_n : 0;
+    const int copy_rows = head_v_ - head_copy0_;
     const size_t H = (size_t)d_.cfg_.hidden_size;
     const size_t head_v_pad = ((size_t)head_v_ + 15) / 16 * 16;
-    const size_t weight_bytes = head_v_pad * (d_.head_w4_ ? H / 2 : H);
-    const size_t scale_bytes = head_v_pad * (d_.head_w4_ ? H / 128 : 1) * sizeof(float);
-    d_head_w_     = l0_.alloc_device(weight_bytes, 64);
-    d_head_sc_    = l0_.alloc_device(scale_bytes, 64);
-    d_head_ids_   = l0_.alloc_device(head_v_pad * sizeof(int), 64);
-    d_head_pairs_ = l0_.alloc_device((size_t)head_v_ * 2 * sizeof(int), 64);
-    h_head_pairs_ = static_cast<int*>(l0_.alloc_host((size_t)head_v_ * 2 * sizeof(int), 64));
-    // The lm-head kernel reads whole 16-row blocks and masks rows >= head_v_: keep the padding rows zero.
-    l0_.memset_zero(d_head_w_, weight_bytes);
-    l0_.memset_zero(d_head_sc_, scale_bytes);
-    l0_.memset_zero(d_head_ids_, head_v_pad * sizeof(int));
-    for (int s = 0; s < head_v_; ++s) {
-        h_head_pairs_[2 * s] = s;
-        h_head_pairs_[2 * s + 1] = compact_.slot_id[s];
+    const size_t copy_pad = ((size_t)copy_rows + 15) / 16 * 16;
+    const size_t weight_bytes = copy_pad * (d_.head_w4_ ? H / 2 : H);
+    const size_t scale_bytes = copy_pad * (d_.head_w4_ ? H / 128 : 1) * sizeof(float);
+    if (copy_pad > 0) {
+        d_head_w_  = l0_.alloc_device(weight_bytes, 64);
+        d_head_sc_ = l0_.alloc_device(scale_bytes, 64);
+        // The lm-head kernels read whole 16-row blocks and mask rows >= head_v_: keep the padding rows zero.
+        l0_.memset_zero(d_head_w_, weight_bytes);
+        l0_.memset_zero(d_head_sc_, scale_bytes);
     }
-    put_head_rows(head_v_);
+    d_head_ids_   = l0_.alloc_device(head_v_pad * sizeof(int), 64);
+    d_head_pairs_ = l0_.alloc_device((size_t)std::max(1, copy_rows) * 2 * sizeof(int), 64);
+    h_head_pairs_ = static_cast<int*>(l0_.alloc_host((size_t)std::max(1, copy_rows) * 2 * sizeof(int), 64));
+    l0_.memset_zero(d_head_ids_, head_v_pad * sizeof(int));
+    std::vector<int32_t> in_place;
+    if (head_copy0_ > 0) {
+        // Row r < head_copy0_ is target row slot_id[r]: whole aligned blocks, as plan_in_place_blocks laid them out.
+        if (head_copy0_ % kHeadBlockRows != 0) df_fail("in-place head rows are not whole 16-row blocks");
+        for (int r = 0; r < head_copy0_; r += kHeadBlockRows) {
+            const int id0 = compact_.slot_id[(size_t)r];
+            for (int l = 0; l < kHeadBlockRows; ++l) {
+                if (compact_.slot_id[(size_t)(r + l)] != id0 + l || id0 % kHeadBlockRows != 0) {
+                    df_fail("in-place head row " + std::to_string(r + l) + " is not row " + std::to_string(l) +
+                            " of an aligned target block");
+                }
+            }
+            in_place.push_back(id0 / kHeadBlockRows);
+        }
+        l0_.h2d(d_head_ids_, compact_.slot_id.data(), (size_t)head_copy0_ * sizeof(int));
+        l0_.sync();
+    }
+    if (k_lmh_blk_m16_ != nullptr) upload_head_table(head_block_table(in_place, copy_rows));
+    for (int s = 0; s < copy_rows; ++s) {
+        h_head_pairs_[2 * s] = s;
+        h_head_pairs_[2 * s + 1] = compact_.slot_id[(size_t)(head_copy0_ + s)];
+    }
+    put_head_rows(copy_rows);
 }
 
+void Qwen4DFlash2Drafter::RankCtx::upload_head_table(const std::vector<int32_t>& table) {
+    if (table.empty()) df_fail("empty draft head block table");
+    head_blk_n_ = (int)table.size();
+    d_head_blk_ = l0_.alloc_device(table.size() * sizeof(int32_t), 64);
+    l0_.h2d(d_head_blk_, table.data(), table.size() * sizeof(int32_t));
+    l0_.sync();
+}
+
+// h_head_pairs_ rows are relative to head_copy0_: the gather writes the copied block and ids [head_copy0_, ...).
 void Qwen4DFlash2Drafter::RankCtx::put_head_rows(int n) {
     const int H = d_.cfg_.hidden_size;
-    l0_.h2d(d_head_pairs_, h_head_pairs_, (size_t)n * 2 * sizeof(int));
-    if (d_.head_w4_)
-        l0_.launch(k_gather_w4_, (uint32_t)n, (uint32_t)(H / 128), 1, 16, 1, 1,
+    if (n > 0) {
+        void* ids = static_cast<int*>(d_head_ids_) + head_copy0_;
+        l0_.h2d(d_head_pairs_, h_head_pairs_, (size_t)n * 2 * sizeof(int));
+        if (d_.head_w4_)
+            l0_.launch(k_gather_w4_, (uint32_t)n, (uint32_t)(H / 128), 1, 16, 1, 1,
+                       head_w0_, head_sc0_, head_w1_, head_sc1_, d_head_pairs_,
+                       d_head_w_, d_head_sc_, ids, head_split_, H);
+        else l0_.launch(k_head_gather_, (uint32_t)n, 1, 1, 64, 1, 1,
                    head_w0_, head_sc0_, head_w1_, head_sc1_, d_head_pairs_,
-                   d_head_w_, d_head_sc_, d_head_ids_, head_split_, H);
-    else l0_.launch(k_head_gather_, (uint32_t)n, 1, 1, 64, 1, 1,
-               head_w0_, head_sc0_, head_w1_, head_sc1_, d_head_pairs_,
-               d_head_w_, d_head_sc_, d_head_ids_, head_split_, H / 32);
+                   d_head_w_, d_head_sc_, ids, head_split_, H / 32);
+    }
     // Sync before h_head_pairs_ is refilled and before a recorded propose() reads the head.
     l0_.sync();
     target_.imm_dirty_ = false;
@@ -788,8 +881,10 @@ void Qwen4DFlash2Drafter::RankCtx::put_head_rows(int n) {
 void Qwen4DFlash2Drafter::RankCtx::update_head_rows(const std::vector<int>& rows) {
     if (rows.empty()) return;
     for (size_t m = 0; m < rows.size(); ++m) {
-        h_head_pairs_[2 * m] = rows[m];
-        h_head_pairs_[2 * m + 1] = compact_.slot_id[rows[m]];
+        // Only ring rows change, and the ring sits above every in-place row.
+        if (rows[m] < head_copy0_) df_fail("compact head update names in-place row " + std::to_string(rows[m]));
+        h_head_pairs_[2 * m] = rows[m] - head_copy0_;
+        h_head_pairs_[2 * m + 1] = compact_.slot_id[(size_t)rows[m]];
     }
     put_head_rows((int)rows.size());
 }
@@ -1433,6 +1528,16 @@ void Qwen4DFlash2Drafter::RankCtx::enqueue_draft_logits(void* h_rows, int K) {
     } else if (d_.head_ == Head::TargetInt8 || d_.head_ == Head::CompactInt8) {
         const bool compact = (d_.head_ == Head::CompactInt8);
         l0_.launch(k_lmh_actq8_, (uint32_t)K, 1, 1, 256, 1, 1, h_rows, d_lm_xi8_, d_lm_sx_, H);
+        if (block_head(K)) {
+            // One pass over the block table for all K rows: target blocks read in place, copied blocks from
+            // d_head_w_. Same logits as the 8-row slices below (exact int32 sums, same FP32 order).
+            void* cp_w = d_head_w_ ? d_head_w_ : target_.lm_head_i8_w_;
+            void* cp_sc = d_head_sc_ ? d_head_sc_ : target_.lm_head_i8_sc_;
+            l0_.launch(K > kDraftSliceRows ? k_lmh_blk_m16_ : k_lmh_blk_m8_, (uint32_t)((head_blk_n_ + 7) / 8), 1, 1,
+                       128, 1, 1, d_lm_xi8_, d_lm_sx_, target_.lm_head_i8_w_, target_.lm_head_i8_sc_, cp_w, cp_sc,
+                       d_head_blk_, d_logits_, K, head_v_, H);
+            return;
+        }
         for_each_row_slice(K, [&](int r0, int m) {
             void* xi = static_cast<int8_t*>(d_lm_xi8_) + (size_t)r0 * H;
             void* sx = f32_at(d_lm_sx_, (size_t)r0);

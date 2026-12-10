@@ -3,6 +3,7 @@
 
 #pragma once
 #include "dspine_b16.hpp"
+#include "json_mini.hpp"
 #include "qwen4_adaptive_k.hpp"
 #include "qwen4_dflash2_config.hpp"
 #include "qwen4_dflash2_tp.hpp"
@@ -317,6 +318,27 @@ inline std::string resolve_dflash_vocab_map(const std::string& spec, const std::
     return found[0].string();
 }
 
+// block_size of a DFlash-2 drafter checkpoint (config.json dflash_config.block_size), read before the target engine
+// exists so its verify batch can hold one drafter block. 0 when the file or the key is missing or out of range:
+// the drafter constructor then stops with the exact problem. Unparsable JSON stops here.
+inline int peek_dflash2_block_size(const std::string& draft_dir) {
+    std::ifstream ifs(draft_dir + "/config.json");
+    if (!ifs) return 0;
+    const std::string txt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    JsonVal root;
+    try {
+        root = JsonParser::parse(txt);
+    } catch (const std::exception& e) {
+        throw std::runtime_error("DFlash2 (Qwen4): cannot parse " + draft_dir + "/config.json: " + e.what() +
+                                 " (fail-closed)");
+    }
+    if (!root.has("dflash_config") || root.at("dflash_config").type != JsonVal::Object) return 0;
+    const JsonVal& dc = root.at("dflash_config");
+    if (!dc.has("block_size") || !dc.at("block_size").is_integral_number()) return 0;
+    const int64_t b = dc.at("block_size").i64;
+    return (b >= 2 && b <= kQ4DraftMaxRows) ? (int)b : 0;
+}
+
 class Qwen4DFlash2Drafter {
 public:
     // target_dir: the target checkpoint (BF16 lm_head.weight rows for compact-head ids beyond this rank's shard).
@@ -423,6 +445,11 @@ private:
     std::vector<uint8_t> fixed_mask_; // XE_DFLASH_TP=1 CompactInt8: [V] 1 = the id has a fixed row on some GPU
     bool use_i8_ = true;        // XE_DFLASH_BF16=1: BF16 GEMV projections (A/B reference)
     bool use_w4_ = false, head_w4_ = false, fused_head_ = false, small_xmx_ = false;
+    // XE_DFLASH_HEAD_INPLACE=1: the compact head's fixed rows are whole 16-row blocks of the target's INT8 lm_head,
+    // read in place by q4df_i8_lm_head_inplace_m8 / _m16 (0 copied weight bytes); only the ring is copied.
+    bool head_inplace_ = false;
+    double inplace_read_amp_ = 1.0; // rows read per requested fixed id (1.0 for the first N ids)
+    static constexpr double kInPlaceMaxReadAmp = 2.0;
     bool use_ingest_i8_ = true; // XE_DFLASH_INGEST_BF16=1: BF16 fc_w_ + kv_proj in ingest_context (n <= 8)
     bool use_fast_proj_ = true; // XE_DFLASH_FAST_PROJ=0: unfused + qwen4_i8_vnni_dpas_m8 (A/B switch)
     bool use_xmx_attn_ = true;  // XE_DFLASH_NO_XMX_ATTN=1: scalar q4df_block_attn_split_bf16 fallback

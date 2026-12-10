@@ -129,6 +129,7 @@ foreach(turbo_test test_agentic_turbo_cpu test_agentic_turbo_loop_cpu)
     endif()
 endforeach()
 foreach(q4_cpu_test
+    test_bandwidth_drafting_cpu
     test_dspine_b16_cpu
     test_q4_asymmetric_kv_cpu
     test_qwen4_swarm_scheduler_cpu

@@ -2,6 +2,8 @@
 // Copyright 2026 xe-serve contributors
 
 #include "gemma4_dflash.hpp"
+#include "draft_head_blocks.hpp"
+#include "env_num.hpp"
 #include "json_mini.hpp"
 #include "safetensors.hpp"
 
@@ -124,10 +126,17 @@ Gemma4DFlashDrafter::Gemma4DFlashDrafter(Gemma4Engine& target, const std::string
         }
         draft_block_ = full;
     }
+    compact_v_ = (int)env_int("XE_G4DF_COMPACT_V", 0, 0, cfg_.vocab_size);
+    if (compact_v_ != 0 && (compact_v_ < kHeadBlockRows || compact_v_ % kHeadBlockRows != 0)) {
+        g4df_fail("XE_G4DF_COMPACT_V must be 0 or a multiple of 16 in [16, " + std::to_string(cfg_.vocab_size) +
+                  "] (got " + std::to_string(compact_v_) + ")");
+    }
+    if (compact_v_ != 0 && cfg_.hidden_size % 64 != 0) g4df_fail("XE_G4DF_COMPACT_V needs hidden_size % 64 == 0");
     load_kernels(kernel_dir);
     const size_t vram_before = l0_.alloc_device_bytes_;
     load_weights(draft_dir);
     alloc_scratch();
+    if (compact_v_ != 0) build_compact_head();
     target_.enable_dflash_taps(cfg_.target_layer_ids);
 
     std::string taps, kinds;
@@ -138,10 +147,11 @@ Gemma4DFlashDrafter::Gemma4DFlashDrafter(Gemma4Engine& target, const std::string
     }
     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     std::printf("[dflash-g4] %d layers (H=%d I=%d Hq=%d Hkv=%d block=%d mask=%d attn=[%s]) taps=[%s] (output of layer L) "
-                "emb_scale=%.4f softcap=%.1f draft_block=%s proj=int8-vnni head=target-bf16 replay=%s in %.1f ms | drafter VRAM %.2f GiB\n",
+                "emb_scale=%.4f softcap=%.1f draft_block=%s proj=int8-vnni head=%s replay=%s in %.1f ms | drafter VRAM %.2f GiB\n",
                 cfg_.num_layers, cfg_.hidden_size, cfg_.intermediate_size, cfg_.num_heads, cfg_.num_kv_heads,
                 cfg_.block_size, cfg_.mask_token_id, kinds.c_str(), taps.c_str(), cfg_.input_embedding_scale,
                 cfg_.final_logit_softcapping, draft_block_ ? std::to_string(draft_block_).c_str() : "1+K",
+                compact_v_ ? ("compact-int8 ids [0, " + std::to_string(compact_v_) + ")").c_str() : "target-bf16",
                 use_graph_ ? "graph" : "eager", ms,
                 (l0_.alloc_device_bytes_ - vram_before) / 1073741824.0);
     if (b16_ || kv_i8_ || !use_xmx_attn_ || !cfg_.dspine_gate_tensor.empty() || draft_block_ > kDraftSliceRows) {
@@ -303,6 +313,10 @@ void Gemma4DFlashDrafter::load_kernels(const std::string& kernel_dir) {
         k_add_rmsnorm_inj_ = l0_.try_get_kernel(mod_df2_, "dflash2_add_rmsnorm_inj_bf16");
         need(k_add_rmsnorm_inj_, "dflash2_add_rmsnorm_inj_bf16");
     }
+    if (compact_v_ != 0) {
+        k_lmh_blk_m8_ = l0_.try_get_kernel(mod_q4df_128_, "q4df_i8_lm_head_inplace_m8");
+        need(k_lmh_blk_m8_, "q4df_i8_lm_head_inplace_m8");
+    }
     if (m16_proj_ && (b16_ || draft_block_ > kDraftSliceRows || dspine_m16_proj_explicit_on())) {
         k_i8_m16_nosplit_ = l0_.try_get_kernel(mod_q4df_128_, "q4df_i8_dpas_m16_nosplit");
         need(k_i8_m16_nosplit_, "q4df_i8_dpas_m16_nosplit");
@@ -435,6 +449,24 @@ void Gemma4DFlashDrafter::alloc_scratch() {
     h_out_tok_  = static_cast<int*>(l0_.alloc_host(R * sizeof(int), 64));
     h_tk_val_   = static_cast<float*>(l0_.alloc_host(R * 64 * sizeof(float), 64));
     h_tk_idx_   = static_cast<int*>(l0_.alloc_host(R * 64 * sizeof(int), 64));
+}
+
+// XE_G4DF_COMPACT_V: row-wise INT8 VNNI of the first compact_v_ rows of the tied embedding head (same rounding as
+// every other drafter INT8 weight). The BF16 rows are read back once at load time.
+void Gemma4DFlashDrafter::build_compact_head() {
+    const size_t H = (size_t)cfg_.hidden_size, N = (size_t)compact_v_;
+    l0_.check_vram_budget(N * H + N * sizeof(float) + N / kHeadBlockRows * sizeof(int32_t) + kMaxBlock * N * sizeof(float),
+                          "DFlash (Gemma-4) compact INT8 draft head");
+    std::vector<uint16_t> rows(N * H);
+    l0_.d2h(rows.data(), target_.embed_tokens_, rows.size() * sizeof(uint16_t));
+    l0_.sync();
+    head_i8_ = upload_bf16_rows_as_int8_vnni(l0_, rows.data(), compact_v_, cfg_.hidden_size);
+    const std::vector<int32_t> table = head_block_table({}, compact_v_);
+    d_head_blk_ = l0_.alloc_device(table.size() * sizeof(int32_t), 64);
+    l0_.h2d(d_head_blk_, table.data(), table.size() * sizeof(int32_t));
+    d_head_logits_ = l0_.alloc_device(kMaxBlock * N * sizeof(float), 64);
+    head_lm_wg_ = (compact_v_ + 1023) / 1024;
+    l0_.sync();
 }
 
 // y[B, N] = x[B, K] W^T: row-wise INT8 activations, then XMX i8 DPAS with exact int32 sums.
@@ -625,22 +657,36 @@ void Gemma4DFlashDrafter::enqueue_propose_body(int K, int q_top_k, int splits_sl
         }
     }
 
-    // Draft head over block rows 1..K: target tied embedding [V, H] + softcap.
+    // Draft head over block rows 1..K: target tied embedding [V, H] + softcap, or the compact INT8 head over ids
+    // [0, compact_v_) (raw logits; the softcap is monotone, so argmax and top-k need none, and the host applies it
+    // to the sampled top-k values below).
     void* norm_rows = static_cast<uint16_t*>(d_norm_) + (size_t)H;
-    l0_.launch(target_.k_lm_head_xmx_, (uint32_t)((V + 127) / 128), (uint32_t)((K + 15) / 16), 1, 64, 1, 1,
-               norm_rows, target_.embed_tokens_, d_logits_, K, V, H, cfg_.final_logit_softcapping);
+    const bool compact = compact_v_ != 0;
+    const int head_v = compact ? compact_v_ : V;
+    const int lm_wg = compact ? head_lm_wg_ : num_lm_wg_;
+    void* logits = compact ? d_head_logits_ : d_logits_;
+    if (compact) {
+        if (K > kDraftSliceRows) g4df_fail("the compact INT8 draft head covers K <= 8");
+        l0_.launch(k_actq8_, (uint32_t)K, 1, 1, 256, 1, 1, norm_rows, d_xi8_, d_xsx_, H);
+        l0_.launch(k_lmh_blk_m8_, (uint32_t)((compact_v_ / kHeadBlockRows + 7) / 8), 1, 1, 128, 1, 1,
+                   d_xi8_, d_xsx_, head_i8_.q_pack, head_i8_.d_row, head_i8_.q_pack, head_i8_.d_row,
+                   d_head_blk_, d_head_logits_, K, compact_v_, H);
+    } else {
+        l0_.launch(target_.k_lm_head_xmx_, (uint32_t)((V + 127) / 128), (uint32_t)((K + 15) / 16), 1, 64, 1, 1,
+                   norm_rows, target_.embed_tokens_, d_logits_, K, V, H, cfg_.final_logit_softcapping);
+    }
     if (q_top_k == 0) {
-        l0_.launch(target_.k_argmax_s1_, (uint32_t)num_lm_wg_, (uint32_t)K, 1, 256, 1, 1,
-                   d_logits_, d_wg_val_, d_wg_idx_, V, num_lm_wg_);
-        l0_.launch(target_.k_argmax_s2_, (uint32_t)K, 1, 1, 256, 1, 1, d_wg_val_, d_wg_idx_, d_out_tok_, num_lm_wg_);
+        l0_.launch(target_.k_argmax_s1_, (uint32_t)lm_wg, (uint32_t)K, 1, 256, 1, 1,
+                   logits, d_wg_val_, d_wg_idx_, head_v, lm_wg);
+        l0_.launch(target_.k_argmax_s2_, (uint32_t)K, 1, 1, 256, 1, 1, d_wg_val_, d_wg_idx_, d_out_tok_, lm_wg);
         l0_.d2h(h_out_tok_, d_out_tok_, (size_t)K * sizeof(int));
         return;
     }
     const int num_wg = 128;
     l0_.launch(target_.k_topk_s1_, (uint32_t)num_wg, (uint32_t)K, 1, 256, 1, 1,
-               d_logits_, d_tk_part_val_, d_tk_part_idx_, V, q_top_k, num_wg);
+               logits, d_tk_part_val_, d_tk_part_idx_, head_v, q_top_k, num_wg);
     l0_.launch(target_.k_topk_s2_, 1, (uint32_t)K, 1, 256, 1, 1,
-               d_tk_part_val_, d_tk_part_idx_, d_tk_val_, d_tk_idx_, num_wg * q_top_k, q_top_k, V);
+               d_tk_part_val_, d_tk_part_idx_, d_tk_val_, d_tk_idx_, num_wg * q_top_k, q_top_k, head_v);
     l0_.d2h(h_tk_val_, d_tk_val_, (size_t)K * q_top_k * sizeof(float));
     l0_.d2h(h_tk_idx_, d_tk_idx_, (size_t)K * q_top_k * sizeof(int));
 }
@@ -692,6 +738,11 @@ void Gemma4DFlashDrafter::propose(int anchor_tok, int anchor_pos, int K, int* dr
     if (q_top_k == 0) {
         for (int i = 0; i < K; ++i) draft_out[i] = h_out_tok_[i];
         return;
+    }
+    if (compact_v_ != 0 && cfg_.final_logit_softcapping > 0.0f) {
+        // The BF16 head's softcap (lm_head_bf16_xmx_f32), applied to the K x q_top_k values the sampler reads.
+        const float cap = cfg_.final_logit_softcapping, inv = 1.0f / cap;
+        for (int i = 0; i < K * q_top_k; ++i) h_tk_val_[i] = cap * std::tanh(h_tk_val_[i] * inv);
     }
     q_ids->resize(K);
     q_probs->resize(K);
