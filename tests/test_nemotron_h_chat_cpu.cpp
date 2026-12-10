@@ -71,7 +71,7 @@ int main(int argc, char** argv) {
                     got == want ? "identical to the checkpoint template" : "DIFFERENT");
         CHECK(got == want, "%s: first difference at id %zu (got %zu ids, oracle %zu)", c.at("name").str.c_str(), first,
               got.size(), want.size());
-        const PromptReasoning pr = tok.chat_prompt_reasoning("nemotron_h", opt);
+        const PromptReasoning pr = tok.prompt_reasoning("nemotron_h", got);
         CHECK(pr == (opt.enable_thinking ? PromptReasoning::Open : PromptReasoning::Closed), "%s: prompt reasoning state",
               c.at("name").str.c_str());
     }

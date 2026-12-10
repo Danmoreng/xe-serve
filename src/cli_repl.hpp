@@ -78,9 +78,14 @@ inline int run_cli_repl(const HttpServerConfig& cfg, const Tokenizer& tok, const
         }
         request.max_tokens = std::min(max_tokens, cfg.max_seq - (int)request.prompt_ids.size());
         request.sampling = cfg.default_sampling;
-        const PromptReasoning prompt_reasoning = tok.chat_prompt_reasoning(cfg.model_family, opt);
-        request.thinking_budget = request_thinking_budget(tok, cfg.model_family, prompt_reasoning,
-                                                          cfg.default_thinking_token_budget);
+        const PromptReasoning prompt_reasoning = tok.prompt_reasoning(cfg.model_family, request.prompt_ids);
+        std::string budget_err;
+        if (!request_thinking_budget(tok, cfg.model_family, prompt_reasoning, cfg.default_thinking_token_budget,
+                                     cfg.thinking_budget_enforced, request.thinking_budget, budget_err)) {
+            out << "--thinking-token-budget: " << budget_err << '\n';
+            history.pop_back();
+            continue;
+        }
         Tokenizer::StreamDecoder stream(tok, false);
         Tokenizer::ReasoningSplitter splitter(cfg.model_family, prompt_reasoning);
         ChatMessage assistant{"assistant", ""};

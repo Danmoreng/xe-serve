@@ -46,10 +46,15 @@ constexpr int32_t kThink = 12, kThinkEnd = 13, kChannel = 14, kChannelEnd = 15, 
 
 constexpr int kNaturalThought = 6; // reasoning tokens the scripted model writes before it closes on its own
 
-Tokenizer make_tokenizer(bool with_reasoning_tags) {
+// `gemma_native`: a config.json that makes the Gemma-4 template native-thinking (the model opens its own thought block).
+Tokenizer make_tokenizer(bool with_reasoning_tags, bool gemma_native = false) {
     const auto dir = std::filesystem::temp_directory_path() /
-                     ("xe-budget-families-" + std::to_string(getpid()) + (with_reasoning_tags ? "-tags" : "-plain"));
+                     ("xe-budget-families-" + std::to_string(getpid()) + (with_reasoning_tags ? "-tags" : "-plain") +
+                      (gemma_native ? "-native" : ""));
     std::filesystem::create_directories(dir);
+    if (gemma_native)
+        std::ofstream(dir / "config.json")
+            << R"({"model_type":"gemma4","text_config":{"model_type":"gemma4_text","hidden_size_per_layer_input":256}})";
     // "thought" is built by merges, so the open tag "<|channel>thought\n" has a 2-token tail as in Gemma-4's own vocabulary.
     std::string json = R"({"model":{"type":"BPE","vocab":{"a":0,"Answer.":1,"thought":2,"Ċ":3,
         "t":20,"h":21,"o":22,"u":23,"g":24,"th":25,"tho":26,"thou":27,"thoug":28,"though":29},
@@ -110,7 +115,7 @@ Outcome run(const Tokenizer& tok, const Family& f, bool enforced, bool thinking,
     o.prep_error = e.message;
     if (!o.prepared) return o;
     o.budget_enabled = p.greq.thinking_budget.enabled();
-    const PromptReasoning prompt_reasoning = tok.chat_prompt_reasoning(f.name, p.chat_opt);
+    const PromptReasoning prompt_reasoning = p.prompt_reasoning;
     // A model that reasons kNaturalThought tokens, closes, then answers. It opens the block itself when the prompt
     // did not (Inkling, or thinking off).
     GenerateFn gen = [&](const GenerateRequest& req, TokenCallback cb) {
@@ -239,6 +244,134 @@ void test_server_default(const Tokenizer& tok, const Tokenizer& plain) {
     check(threw, "startup: --thinking-token-budget on a Llama-3 vocabulary is refused");
 }
 
+// A model that writes `script` token by token through the request's budget (the session step, as make_server_io
+// copies it). A forced close replaces the token the model wanted; the model then skips to the answer after its own close.
+struct Scripted {
+    bool prepared = false;
+    std::string error;
+    PromptReasoning prompt = PromptReasoning::None;
+    std::vector<int32_t> emitted;
+    int forced = 0;
+    GenResult r;
+};
+
+Scripted run_script(const Tokenizer& tok, const std::string& family, bool is_chat, const std::string& body,
+                    std::vector<int32_t> script) {
+    HttpServerConfig cfg;
+    cfg.model_family = family;
+    cfg.max_seq = 1 << 16;
+    cfg.thinking_budget_enforced = true;
+    Scripted s;
+    PreparedChat p;
+    PrepError e;
+    s.prepared = prepare_openai_request(cfg, tok, JsonParser::parse(body), is_chat, /*count_only=*/false, p, e);
+    s.error = e.message;
+    if (!s.prepared) return s;
+    s.prompt = p.prompt_reasoning;
+    GenerateFn gen = [&](const GenerateRequest& req, TokenCallback cb) {
+        xe2::ThinkingBudget tb = req.thinking_budget;
+        GenerateStats st;
+        for (size_t i = 0; i < script.size(); ++i) {
+            bool forced = false;
+            const int32_t t = tb.enabled() ? tb.step([&] { return script[i]; }, forced) : script[i];
+            if (forced) {
+                ++s.forced;
+                for (size_t j = i; j < script.size(); ++j)
+                    if (script[j] == t) { i = j; break; }
+            }
+            s.emitted.push_back(t);
+            if (!cb(t, nullptr)) break;
+            ++st.completion_tokens;
+        }
+        st.finish_reason = "stop";
+        return st;
+    };
+    xe2::HttpMetricsRegistry metrics;
+    s.r = run_generation(cfg, tok, gen, p, /*cfd=*/-1, GenSink{}, metrics);
+    return s;
+}
+
+const char* kToolContinuation = R"({"messages":[{"role":"user","content":"Hi"},
+    {"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{}"}}]},
+    {"role":"tool","tool_call_id":"call_1","content":"{}"}],
+  "tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{}}}}],
+  "chat_template_kwargs":{"enable_thinking":true},"thinking_token_budget":1})";
+
+// The budget starts where the final prompt ids leave the reasoning, not where request flags suggest (review of
+// v014/tbudget2-d: each case below accepted a budget and then ignored it, or counted visible text as reasoning).
+void test_state_from_prompt_ids(const Tokenizer& tok, const Tokenizer& native) {
+    // /v1/completions (and CLI --prompt / --prompt-ids) whose prompt already opened <think>.
+    const Scripted comp = run_script(tok, "qwen3", false, R"({"prompt":"<think>","thinking_token_budget":1,"max_tokens":4})",
+                                     {kA, kA, kA});
+    check(comp.prepared && comp.prompt == PromptReasoning::Open, "completion ending in <think>: prompt state is Open");
+    check(comp.forced == 1 && comp.emitted == std::vector<int32_t>{kA, kThinkEnd, kA},
+          "completion ending in <think>: budget 1 forces </think> after one reasoning token");
+    {
+        xe2::ThinkingBudget tb;
+        std::string err;
+        const std::vector<int32_t> ids{kA, kThink};
+        check(request_thinking_budget(tok, "qwen3", tok.prompt_reasoning("qwen3", ids), 1, true, tb, err) &&
+                  tb.phase() == xe2::ThinkingBudget::Phase::InThink,
+              "CLI --prompt-ids ending in <think>: the budget starts inside the block");
+    }
+
+    // Gemma-4 tool continuation, template opens no new thought block: the answer is visible text, never counted.
+    const Scripted g_cont = run_script(tok, "gemma4", true, kToolContinuation, {kAnswer, kAnswer});
+    check(g_cont.prepared && g_cont.prompt == PromptReasoning::None,
+          "gemma4 tool continuation (non-native): prompt state is None (" + g_cont.error + ")");
+    check(g_cont.forced == 0 && g_cont.r.full_reasoning.empty() && g_cont.r.full_content == "Answer.Answer.",
+          "gemma4 tool continuation (non-native): no stray <channel|>, answer stays content (reasoning='" +
+              g_cont.r.full_reasoning + "' content='" + g_cont.r.full_content + "')");
+
+    // Native-thinking Gemma-4 tool continuation: the template ends with <|channel>thought\n, so the budget applies.
+    const Scripted g_native = run_script(native, "gemma4", true, kToolContinuation, {kA, kA, kA, kChannelEnd, kAnswer});
+    check(g_native.prepared && g_native.prompt == PromptReasoning::Open,
+          "gemma4 tool continuation (native): prompt state is Open (" + g_native.error + ")");
+    check(g_native.forced == 1 && g_native.r.full_reasoning == "a" && g_native.r.full_content == "Answer.",
+          "gemma4 tool continuation (native): budget 1 stops the thought block after one token (reasoning='" +
+              g_native.r.full_reasoning + "' content='" + g_native.r.full_content + "')");
+
+    // Gemma-4 one-shot CLI renders with thinking off (an empty closed block), whatever --think says.
+    {
+        ChatTemplateOptions off;
+        off.enable_thinking = false;
+        off.effort = ThinkEffort::Off;
+        const auto ids = tok.encode_chat("gemma4", {ChatMessage{"user", "Hi", ""}}, off);
+        xe2::ThinkingBudget tb;
+        std::string err;
+        const PromptReasoning pr = tok.prompt_reasoning("gemma4", ids);
+        check(pr == PromptReasoning::Closed && request_thinking_budget(tok, "gemma4", pr, 1, true, tb, err) &&
+                  tb.phase() == xe2::ThinkingBudget::Phase::BeforeThink,
+              "gemma4 CLI thinking off: the budget waits for a block the model opens");
+        bool forced = false;
+        const int t0 = tb.step([] { return kAnswer; }, forced);
+        const int t1 = tb.step([] { return kAnswer; }, forced);
+        check(t0 == kAnswer && t1 == kAnswer && !tb.forced() && tb.thinking_tokens() == 0,
+              "gemma4 CLI thinking off: answer tokens are not counted and no close is injected");
+    }
+
+    // Gemma-4 prompts that stop inside the open tag cannot be followed exactly: a budget is refused.
+    {
+        const Scripted cut = run_script(tok, "gemma4", false, R"({"prompt":"<|channel>","thinking_token_budget":4})", {kA});
+        check(!cut.prepared && cut.error.find("inside the 'gemma4' reasoning open tag") != std::string::npos,
+              "gemma4 completion ending in <|channel>: budget refused with 400: " + cut.error);
+        const Scripted whole = run_script(tok, "gemma4", false,
+                                          R"({"prompt":"<|channel>thought\n","thinking_token_budget":1})", {kA, kA});
+        check(whole.prepared && whole.prompt == PromptReasoning::Open && whole.forced == 1,
+              "gemma4 completion ending in <|channel>thought\\n: budget applies (" + whole.error + ")");
+        check(run_script(tok, "gemma4", false, R"({"prompt":"<|channel>"})", {kA}).prepared,
+              "gemma4 completion ending in <|channel>: served without a budget");
+    }
+
+    // gemma4_text checkpoints are the gemma4 family: the channel block, not <think>.
+    check(canonical_model_family("gemma4_text") == "gemma4" && canonical_model_family("gemma4_unified") == "gemma4" &&
+              canonical_model_family("qwen4_moe") == "qwen4_moe",
+          "gemma4_text and gemma4_unified normalise to gemma4");
+    const xe2::ReasoningBlock b = tok.reasoning_block(canonical_model_family("gemma4_text"));
+    check(b.open_id == kChannel && b.close_id == kChannelEnd && b.open_tail == 2 && b.reopens,
+          "gemma4_text: <|channel>thought\\n / <channel|> block");
+}
+
 } // namespace
 
 int main() {
@@ -249,6 +382,7 @@ int main() {
     test_thinking_off_gemma_reopen(tok);
     test_no_reasoning_vocabulary(plain);
     test_server_default(tok, plain);
+    test_state_from_prompt_ids(tok, make_tokenizer(true, /*gemma_native=*/true));
     std::printf("%s: %d checks passed, %d failed\n", g_fail ? "FAILED" : "ALL PASSED", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

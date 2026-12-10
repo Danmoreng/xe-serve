@@ -142,10 +142,25 @@ struct HttpServerConfig {
 };
 
 // A request's reasoning budget in its starting state: `budget` (-1 = none) on the family's reasoning block, starting
-// where the prompt leaves the reasoning. The one constructor for the HTTP request path, the REPL and CLI prompts.
-inline xe2::ThinkingBudget request_thinking_budget(const Tokenizer& tok, const std::string& family,
-                                                   PromptReasoning prompt, int budget, int tool_call_id = -1) {
-    return xe2::ThinkingBudget(budget, prompt == PromptReasoning::Open, tok.reasoning_block(family), tool_call_id);
+// where the final prompt ids leave the reasoning (Tokenizer::prompt_reasoning). The one constructor for the HTTP
+// request path, the REPL and CLI prompts. false sets err (HTTP 400 before headers, or a CLI / startup error): a budget
+// is applied exactly or refused, never accepted and ignored.
+inline bool request_thinking_budget(const Tokenizer& tok, const std::string& family, PromptReasoning prompt, int budget,
+                                    bool path_enforces, xe2::ThinkingBudget& out, std::string& err, int tool_call_id = -1) {
+    if (prompt == PromptReasoning::Unknown && budget >= 0) {
+        err = "thinking budget " + std::to_string(budget) + " cannot be enforced: the prompt ends inside the '" + family +
+              "' reasoning open tag; end the prompt before or after the whole tag, or omit the budget";
+        return false;
+    }
+    out = xe2::ThinkingBudget(budget, prompt == PromptReasoning::Open, tok.reasoning_block(family), tool_call_id);
+    return xe2::thinking_budget_supported(out, path_enforces, family, err);
+}
+
+// Where a one-message chat prompt rendered with `opt` leaves the reasoning: the server defaults, for the startup budget
+// check and /v1/capabilities.
+inline PromptReasoning default_prompt_reasoning(const Tokenizer& tok, const std::string& family,
+                                                const ChatTemplateOptions& opt) {
+    return tok.prompt_reasoning(family, tok.encode_chat(family, {ChatMessage{"user", "hi", ""}}, opt));
 }
 
 // --thinking-token-budget is the default of every request, so a value the serve path cannot apply fails at startup
@@ -154,10 +169,10 @@ inline void check_default_thinking_budget(const HttpServerConfig& cfg, const Tok
     ChatTemplateOptions opt;
     opt.enable_thinking = cfg.default_thinking;
     opt.effort = cfg.default_reasoning_effort;
-    const xe2::ThinkingBudget probe = request_thinking_budget(tok, cfg.model_family,
-        tok.chat_prompt_reasoning(cfg.model_family, opt), cfg.default_thinking_token_budget);
+    xe2::ThinkingBudget probe;
     std::string err;
-    if (!xe2::thinking_budget_supported(probe, cfg.thinking_budget_enforced, cfg.model_family, err))
+    if (!request_thinking_budget(tok, cfg.model_family, default_prompt_reasoning(tok, cfg.model_family, opt),
+                                 cfg.default_thinking_token_budget, cfg.thinking_budget_enforced, probe, err))
         throw std::invalid_argument("--thinking-token-budget: " + err);
 }
 

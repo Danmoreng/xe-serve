@@ -151,9 +151,7 @@ static std::string detect_model_type(const std::string& model_dir) {
     if (!j.has("model_type") || j.at("model_type").type != JsonVal::String) {
         throw std::runtime_error("Missing string model_type in " + cfg_path);
     }
-    std::string mt = j.at("model_type").as_str();
-    if (mt == "gemma4_unified" || mt == "gemma4_unified_text") return "gemma4";
-    return mt;
+    return canonical_model_family(j.at("model_type").as_str());
 }
 
 static xe2::Gemma4Config read_gemma4_config(const std::string& model_dir) {
@@ -1057,28 +1055,30 @@ static int run_llama_session(SerialEngine& engine,
             }
             engine.forward_batch(&cur_tok, &pos, 1, &next_tok, true,
                                  (do_sample && !gpu_tk && !gpu_nucleus) ? logits_host.data() : nullptr);
-            next_tok = budgeted_token(io, [&] {
-                if (gpu_tk) {
-                    float tk_v[64];
+            const bool force_close = io.thinking_budget && io.thinking_budget->must_force_close();
+            if (force_close) {  // the budget replaces the step's token with the block's close tag
+                next_tok = io.thinking_budget->apply_step(next_tok);
+                if (io.structured) io.structured->accept(next_tok);
+            } else if (gpu_tk) {
+                float tk_v[64];
+                int   tk_i[64];
+                engine.read_topk_logits(1, sp.top_k, tk_v, tk_i);
+                next_tok = sampler.sample_from_topk(tk_v, tk_i, sp.top_k, sp);
+            } else if (gpu_nucleus) {
+                if constexpr (requires(float* v, int* i) { engine.read_top64_and_mass(1.0f, v, i, v); }) {
+                    float tk_v[64], mass = 0.0f;
                     int   tk_i[64];
-                    engine.read_topk_logits(1, sp.top_k, tk_v, tk_i);
-                    return sampler.sample_from_topk(tk_v, tk_i, sp.top_k, sp);
-                }
-                if (gpu_nucleus) {
-                    if constexpr (requires(float* v, int* i) { engine.read_top64_and_mass(1.0f, v, i, v); }) {
-                        float tk_v[64], mass = 0.0f;
-                        int   tk_i[64];
-                        int tok = 0;
-                        engine.read_top64_and_mass(sp.temperature, tk_v, tk_i, &mass);
-                        if (sampler.sample_nucleus_from_topk(tk_v, tk_i, 64, mass, sp, tok)) return tok;
+                    engine.read_top64_and_mass(sp.temperature, tk_v, tk_i, &mass);
+                    if (!sampler.sample_nucleus_from_topk(tk_v, tk_i, 64, mass, sp, next_tok)) {
                         engine.read_all_logits(logits_host.data(), 1);
+                        next_tok = sampler.sample_one(logits_host.data(), vocab_size, sp);
                         nucleus_fallbacks += 1;
-                        return sampler.sample_one(logits_host.data(), vocab_size, sp);
                     }
                 }
-                if (do_sample) return xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
-                return next_tok;
-            });
+            } else if (do_sample) {
+                next_tok = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
+            }
+            if (io.thinking_budget && !force_close) io.thinking_budget->on_token(next_tok);
             decode_steps += 1;
             pos += 1;
             gen.push_back(next_tok);
@@ -5865,7 +5865,7 @@ static int run_main(int argc, char** original_argv) {
         throw std::runtime_error("--max-concurrent > 8 cannot combine with --moe-cache-slots (max 8 concurrent slots with MoE cache)");
     }
     const bool qwen3_hybrid_type = (model_type == "qwen3_5" || model_type == "qwen3_5_text");
-    const bool gemma4_chunk_type = (model_type == "gemma4" || model_type == "gemma4_text");
+    const bool gemma4_chunk_type = (model_type == "gemma4");
     // NemotronH runs on the serial single-GPU engine (src/nemotron_h_model.hpp); refuse what it does not implement.
     if (model_type == "nemotron_h") {
         if (!cli_image_paths.empty()) throw std::runtime_error("nemotron_h: --image is not supported (text-only model)");
@@ -5939,7 +5939,7 @@ static int run_main(int argc, char** original_argv) {
             loop_depth = lc.depth;
         }
     }
-    const bool gemma4_type = (model_type == "gemma4" || model_type == "gemma4_text");
+    const bool gemma4_type = (model_type == "gemma4");
     if (want_dflash && qwen3_hybrid_type) {
         if (!dflash2_dir.empty()) {
             std::fprintf(stderr, "Error: --dflash and --dflash2 cannot both be specified\n");
@@ -6135,10 +6135,10 @@ static int run_main(int argc, char** original_argv) {
         return 1;
     }
 
-    // Load native C++ tokenizer when needed (--serve, --chat, or --prompt)
+    // Load native C++ tokenizer when needed (--serve, --chat, --prompt, or a budget: its reasoning tags)
     Tokenizer tok;
     const bool text_mode = !chat_text.empty() || !prompt_text.empty();
-    if (serve_mode || text_mode) {
+    if (serve_mode || text_mode || thinking_token_budget >= 0) {
         auto tt0 = std::chrono::steady_clock::now();
         if (!tok.load(model_dir)) {
             std::fprintf(stderr, "Error: failed to load %s/tokenizer.json\n", model_dir.c_str());
@@ -6261,15 +6261,11 @@ static int run_main(int argc, char** original_argv) {
     auto make_cli_io = [&](Tokenizer::StreamDecoder*& out_dec) -> SessionIO {
         SessionIO io;
         if (thinking_token_budget >= 0) {
-            ChatTemplateOptions cli_copt;
-            cli_copt.add_generation_prompt = true;
-            cli_copt.enable_thinking = enable_thinking;
-            cli_copt.effort = enable_thinking ? default_reasoning_effort : ThinkEffort::Off;
-            const PromptReasoning cli_pr = chat_text.empty() ? PromptReasoning::None
-                                                             : tok.chat_prompt_reasoning(model_type, cli_copt);
-            const xe2::ThinkingBudget tb = request_thinking_budget(tok, model_type, cli_pr, thinking_token_budget);
+            // --chat, --prompt and --prompt-ids alike: the state the final prompt ids leave the model in.
+            xe2::ThinkingBudget tb;
             std::string err;
-            if (!xe2::thinking_budget_supported(tb, /*path_enforces=*/true, model_type, err))
+            if (!request_thinking_budget(tok, model_type, tok.prompt_reasoning(model_type, prompt), thinking_token_budget,
+                                         /*path_enforces=*/true, tb, err))
                 throw std::invalid_argument("--thinking-token-budget: " + err);
             if (tb.enabled()) io.thinking_budget = std::make_shared<xe2::ThinkingBudget>(tb);
         }
@@ -6968,7 +6964,7 @@ static int run_main(int argc, char** original_argv) {
         return rc;
     }
 
-    if (model_type != "gemma4" && model_type != "gemma4_text") {
+    if (model_type != "gemma4") {
         throw std::runtime_error(
             "Unsupported model_type '" + model_type + "' (fail-closed DNR-014). "
             "Supported families: qwen3_5 / qwen3_5_text (XeBit4/3.6m/3), inkling2_loop (NVFP4/MXFP8), gemma4 (XeBit4), llama (XeBit4). "

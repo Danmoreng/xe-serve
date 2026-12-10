@@ -1540,24 +1540,36 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
     if (add_gen) sp("assistant: ");
 }
 
-PromptReasoning Tokenizer::chat_prompt_reasoning(const std::string& model_family, const ChatTemplateOptions& opt) const {
-    if (!opt.add_generation_prompt) return PromptReasoning::None;
-    if (model_family == "inkling2_loop" || model_family == "inkling2") return PromptReasoning::None;
-    const bool thinking = opt.enable_thinking && opt.effort != ThinkEffort::Off;
-    const PromptReasoning on_off = thinking ? PromptReasoning::Open : PromptReasoning::Closed;
-    // gemma4: "<|channel>thought\n" / "<|channel>thought\n<channel|>"
-    if (model_family == "gemma4") return gemma4_native_thinking_ ? PromptReasoning::None : on_off;
-    // qwen4: "<think>" / "<think></think>"
-    if (model_family == "qwen4_moe" || model_family == "qwen4_moe_text" || model_family == "qwen4_exp" || model_family == "qwen4_exp_text" || model_family == "qwen4") return on_off;
-    // qwen3_5: "<think>\n" / "<think>\n\n</think>\n\n"
-    if (model_family == "qwen3_5" || model_family == "qwen3_5_text" || model_family == "qwen3_next") return on_off;
-    // nemotron_h: "<think>\n" / "<think></think>"
-    if (model_family == "nemotron_h") return on_off;
-    // Generic ChatML emits a block only when the tokenizer has <think>; only qwen3 closes an empty one.
-    if (token_to_id("<|im_start|>") >= 0 && token_to_id("<think>") >= 0) {
-        if (thinking) return PromptReasoning::Open;
-        return model_family == "qwen3" ? PromptReasoning::Closed : PromptReasoning::None;
+PromptReasoning Tokenizer::prompt_reasoning(const std::string& model_family, const std::vector<int32_t>& ids) const {
+    const xe2::ReasoningBlock b = reasoning_block(model_family);
+    if (b.open_id < 0 || b.close_id < 0) return PromptReasoning::None;
+    const auto last = [&](int id) {
+        for (size_t i = ids.size(); i-- > 0;)
+            if (ids[i] == id) return (ptrdiff_t)i;
+        return (ptrdiff_t)-1;
+    };
+    const ptrdiff_t open = last(b.open_id), close = last(b.close_id);
+    if (open < 0) return PromptReasoning::None;
+    // Text after the open token, up to `to`. Gemma-4's open tag goes on with a "thought\n" header in plain tokens.
+    const auto after_open = [&](ptrdiff_t to) {
+        return decode(std::vector<int32_t>(ids.begin() + open + 1, ids.begin() + to), /*skip_special=*/false);
+    };
+    std::string header;
+    if (b.open_tail > 0) {
+        const ReasoningSplitter tags(model_family, PromptReasoning::None);
+        header = tags.start_tag().substr(decode_token_raw(b.open_id, false).size());
     }
+    if (open > close) {
+        // Every header token holds at least one byte, so header.size() tokens cover the header.
+        const ptrdiff_t to = std::min((ptrdiff_t)ids.size(), open + 1 + (ptrdiff_t)header.size());
+        return after_open(to).compare(0, header.size(), header) == 0 ? PromptReasoning::Open : PromptReasoning::Unknown;
+    }
+    // The last block is closed. It is the prompt's own empty block (thinking off) when nothing but the header and
+    // whitespace sits inside it; a block with reasoning in it belongs to an earlier turn.
+    const std::string text = after_open(close);
+    if (text.compare(0, header.size(), header) == 0 &&
+        text.find_first_not_of(" \t\r\n", header.size()) == std::string::npos)
+        return PromptReasoning::Closed;
     return PromptReasoning::None;
 }
 
@@ -1580,7 +1592,9 @@ xe2::ReasoningBlock Tokenizer::reasoning_block(const std::string& model_family) 
 
 std::string Tokenizer::chat_tool_choice_prefill(const std::string& model_family, const ChatTemplateOptions& opt) const {
     if (!opt.add_generation_prompt || opt.tools_json.empty()) return "";
-    if (chat_prompt_reasoning(model_family, opt) == PromptReasoning::Open) return "";
+    // With thinking on the template opens a reasoning block (render_chat_spans), which the model closes before any call.
+    if (opt.enable_thinking && opt.effort != ThinkEffort::Off && (model_family == "gemma4" || token_to_id("<think>") >= 0))
+        return "";
     if (model_family == "gemma4" && (opt.tool_choice_mode == "required" || opt.tool_choice_mode == "function")) {
         if (opt.enable_thinking && opt.effort != ThinkEffort::Off) return "";
         const bool legacy = token_to_id("<|tool_call>") < 0 && token_to_id("<|call>") >= 0;

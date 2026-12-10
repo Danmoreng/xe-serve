@@ -1281,6 +1281,7 @@ struct PreparedChat {
     ChatTemplateOptions chat_opt;
     std::unordered_map<std::string, ToolParamSchema> tool_schemas;
     bool tools_enabled = false;
+    PromptReasoning prompt_reasoning = PromptReasoning::None; // Tokenizer::prompt_reasoning of greq.prompt_ids
     GenerateRequest greq;
 };
 
@@ -1520,22 +1521,18 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
         !xe2::parse_logprobs(jbody, is_chat, greq.sampling, e.message)) return false;
     if (!parse_stop_strings(jbody, greq.stop_strings, e.message)) return false;
     greq.stop_on_eos = true;
-    {
-        const PromptReasoning prompt_reasoning = is_chat ? tok.chat_prompt_reasoning(cfg.model_family, p.chat_opt) : PromptReasoning::None;
-        Tokenizer::ReasoningSplitter rsplit_tb(cfg.model_family, prompt_reasoning);
-        greq.thinking_close_id = rsplit_tb.end_tag().empty() ? -1 : tok.token_to_id(rsplit_tb.end_tag());
-        // Tool requests: a tool call that starts before </think> also ends the reasoning block (#48).
-        greq.thinking_tool_call_id =
-            (p.tools_enabled && rsplit_tb.start_tag() == "<think>") ? tok.token_to_id("<tool_call>") : -1;
-        greq.thinking_budget = request_thinking_budget(tok, cfg.model_family, prompt_reasoning, req_think_budget,
-                                                       greq.thinking_tool_call_id);
-        if (!xe2::thinking_budget_supported(greq.thinking_budget, cfg.thinking_budget_enforced, cfg.model_family,
-                                            e.message)) return false;
-    }
+    // Read from the final prompt ids, so chat, completions, Messages, Responses and tool continuations agree.
+    p.prompt_reasoning = tok.prompt_reasoning(cfg.model_family, greq.prompt_ids);
+    const PromptReasoning prompt_reasoning = p.prompt_reasoning;
+    const Tokenizer::ReasoningSplitter rsplit(cfg.model_family, prompt_reasoning);
+    greq.thinking_close_id = rsplit.end_tag().empty() ? -1 : tok.token_to_id(rsplit.end_tag());
+    // Tool requests: a tool call that starts before </think> also ends the reasoning block (#48).
+    greq.thinking_tool_call_id =
+        (p.tools_enabled && rsplit.start_tag() == "<think>") ? tok.token_to_id("<tool_call>") : -1;
+    if (!request_thinking_budget(tok, cfg.model_family, prompt_reasoning, req_think_budget, cfg.thinking_budget_enforced,
+                                 greq.thinking_budget, e.message, greq.thinking_tool_call_id)) return false;
     if (vocab_cache) {
-        const PromptReasoning prompt_reasoning = is_chat ? tok.chat_prompt_reasoning(cfg.model_family, p.chat_opt) : PromptReasoning::None;
         const bool starts_in_thinking = prompt_reasoning == PromptReasoning::Open;
-        Tokenizer::ReasoningSplitter rsplit(cfg.model_family, prompt_reasoning);
         try {
             const auto format = xe2::parse_response_format(jbody);
             if (format.grammar) {
@@ -1590,11 +1587,8 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
     GenResult r;
     const bool is_chat = p.is_chat;
     const bool tools_enabled = p.tools_enabled;
-    // Open: generation starts inside a reasoning block. Closed: the prompt already closed it (thinking off).
-    const PromptReasoning prompt_reasoning = is_chat ? tok.chat_prompt_reasoning(cfg.model_family, p.chat_opt) : PromptReasoning::None;
-
     Tokenizer::StreamDecoder sdec(tok, /*skip_special=*/false);
-    Tokenizer::ReasoningSplitter rsplit(cfg.model_family, prompt_reasoning);
+    Tokenizer::ReasoningSplitter rsplit(cfg.model_family, p.prompt_reasoning);
     rsplit.set_tool_call_token(p.greq.thinking_tool_call_id);
     StopStringFilter stop_filter(p.greq.stop_strings);
     const bool gemma = (cfg.model_family == "gemma4");
@@ -1774,7 +1768,7 @@ std::string build_capabilities_json(const HttpServerConfig& cfg, const Tokenizer
     ChatTemplateOptions think_opt;
     think_opt.enable_thinking = true;
     think_opt.effort = ThinkEffort::High;
-    const bool reasoning = tok.chat_prompt_reasoning(cfg.model_family, think_opt) == PromptReasoning::Open;
+    const bool reasoning = default_prompt_reasoning(tok, cfg.model_family, think_opt) == PromptReasoning::Open;
     const bool tools = family_supports_tools(cfg.model_family, tok);
     char idle[32];
     std::snprintf(idle, sizeof(idle), "%.0f", cfg.idle_exit_seconds > 0 ? cfg.idle_exit_seconds : 0.0);

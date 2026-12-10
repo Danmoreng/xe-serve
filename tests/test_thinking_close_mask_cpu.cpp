@@ -107,7 +107,7 @@ void test_thinking_off() {
     PreparedChat p = prepare(f, false);
     check(p.chat_opt.enable_thinking == false && p.chat_opt.effort == ThinkEffort::Off,
           "enable_thinking=false resolves to effort off");
-    check(f.tok.chat_prompt_reasoning("qwen4_moe", p.chat_opt) == PromptReasoning::Closed,
+    check(p.prompt_reasoning == PromptReasoning::Closed,
           "qwen4 thinking-off prompt is already closed");
     check(p.greq.structured != nullptr, "response_format creates the grammar constraint");
     check(p.greq.sampling.suppressed_token_id == f.think_close,
@@ -139,7 +139,7 @@ void test_thinking_off() {
 void test_thinking_on_unchanged() {
     const Fixture f;
     PreparedChat p = prepare(f, true);
-    check(f.tok.chat_prompt_reasoning("qwen4_moe", p.chat_opt) == PromptReasoning::Open,
+    check(p.prompt_reasoning == PromptReasoning::Open,
           "qwen4 thinking-on prompt is open");
     check(p.greq.sampling.suppressed_token_id == -1,
           "thinking on: no close-token veto is installed");

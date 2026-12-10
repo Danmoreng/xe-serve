@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 xe-serve contributors
 
-// CPU-only tests for the chat reasoning state (Tokenizer::chat_prompt_reasoning) and the
+// CPU-only tests for the prompt reasoning state (Tokenizer::prompt_reasoning) and the
 // reasoning/content splitter that the HTTP server and CLI feed generated text through.
 //
 // Regression (PR #41): with --no-think (or enable_thinking=false / reasoning_effort=off) the qwen3_5
@@ -68,13 +68,39 @@ static ChatTemplateOptions thinking_opts(bool enable, ThinkEffort effort) {
     return o;
 }
 
+// A vocabulary with every family's reasoning tags as control tokens, and "thought" + newline as text so the Gemma-4
+// "<|channel>thought\n" header encodes and decodes (byte-level: "Ċ" = newline).
+static Tokenizer tagged_tokenizer() {
+    const auto dir = std::filesystem::temp_directory_path() / ("xe-reasoning-tags-" + std::to_string(getpid()));
+    std::filesystem::create_directory(dir);
+    std::ofstream(dir / "tokenizer.json") << R"({
+      "model":{"type":"BPE","vocab":{"h":0,"i":1,"Ċ":3,"t":20,"o":22,"u":23,"g":24,"th":25,"tho":26,"thou":27,
+        "thoug":28,"though":29,"thought":30},
+        "merges":["t h","th o","tho u","thou g","thoug h","though t"]},
+      "added_tokens":[{"id":10,"content":"<|im_start|>","special":true},{"id":11,"content":"<|im_end|>","special":true},
+        {"id":12,"content":"<think>","special":true},{"id":13,"content":"</think>","special":true},
+        {"id":14,"content":"<|channel>","special":true},{"id":15,"content":"<channel|>","special":true},
+        {"id":16,"content":"<|content_thinking|>","special":true},{"id":17,"content":"<|content_text|>","special":true}]
+    })";
+    Tokenizer tok;
+    CHECK(tok.load(dir.string()));
+    std::filesystem::remove_all(dir);
+    return tok;
+}
+
+// The state a one-message chat prompt rendered with `opt` leaves the model in, read from its token ids.
+static PromptReasoning state(const Tokenizer& tok, const std::string& fam, const ChatTemplateOptions& opt) {
+    return tok.prompt_reasoning(fam, tok.encode_chat(fam, {{"user", "hi"}}, opt));
+}
+
 static void test_no_think_regression() {
     const Tokenizer tok; // built-in templates render without a loaded vocabulary
+    const Tokenizer tagged = tagged_tokenizer();
     const ChatTemplateOptions off = thinking_opts(false, ThinkEffort::Off);
     const std::vector<ChatMessage> msgs{{"user", "Say hello"}};
     for (const char* fam : {"qwen3_5", "qwen3_5_text", "qwen3_next"}) {
         CHECK(tok.apply_chat_template(fam, msgs, off).ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"));
-        CHECK(tok.chat_prompt_reasoning(fam, off) == PromptReasoning::Closed);
+        CHECK(state(tagged, fam, off) == PromptReasoning::Closed);
     }
 
     // The reported failure: the model ignores the closed block, opens another one and never closes it
@@ -109,13 +135,12 @@ static void test_no_think_regression() {
     CHECK(plain.deltas[0].content == "Hel"); // streamed, not held
 
     // Request-level switches resolve to the same Closed prompt as --no-think.
-    CHECK(tok.chat_prompt_reasoning("qwen3_5", thinking_opts(true, ThinkEffort::Off)) == PromptReasoning::Closed);
-    CHECK(tok.chat_prompt_reasoning("qwen3_5", thinking_opts(false, ThinkEffort::High)) == PromptReasoning::Closed);
+    CHECK(state(tagged, "qwen3_5", thinking_opts(true, ThinkEffort::Off)) == PromptReasoning::Closed);
+    CHECK(state(tagged, "qwen3_5", thinking_opts(false, ThinkEffort::High)) == PromptReasoning::Closed);
 }
 
 static void test_thinking_on() {
-    const Tokenizer tok;
-    CHECK(tok.chat_prompt_reasoning("qwen3_5", thinking_opts(true, ThinkEffort::High)) == PromptReasoning::Open);
+    CHECK(state(tagged_tokenizer(), "qwen3_5", thinking_opts(true, ThinkEffort::High)) == PromptReasoning::Open);
     // Reasoning streams piece by piece; the answer follows </think> without its leading newlines.
     const Run r = feed("qwen3_5", PromptReasoning::Open, {"Let me", " think.", "</think>", "\n\n", "Answer", "."});
     CHECK(r.reasoning == "Let me think." && r.content == "Answer.");
@@ -217,7 +242,7 @@ static void test_tool_call_ends_reasoning() {
     CHECK(none.reasoning.empty() && none.content == "Sure. <tool_call>");
 }
 
-// chat_prompt_reasoning must describe the generation prompt each template actually renders.
+// prompt_reasoning, read from the token ids, must agree with the generation prompt text each template renders.
 static void check_family(const Tokenizer& tok, const std::string& fam, bool thinking) {
     const std::vector<ChatMessage> msgs{{"user", "hi"}};
     ChatTemplateOptions opt = thinking_opts(thinking, thinking ? ThinkEffort::High : ThinkEffort::Off);
@@ -229,7 +254,7 @@ static void check_family(const Tokenizer& tok, const std::string& fam, bool thin
     const std::string gen = full.substr(head.size());
     const Tokenizer::ReasoningSplitter tags(fam, PromptReasoning::None);
     const size_t open_at = gen.find(tags.start_tag());
-    const PromptReasoning got = tok.chat_prompt_reasoning(fam, opt);
+    const PromptReasoning got = state(tok, fam, opt);
     PromptReasoning want = PromptReasoning::None;
     if (open_at != std::string::npos)
         want = gen.find(tags.end_tag(), open_at + tags.start_tag().size()) != std::string::npos ? PromptReasoning::Closed
@@ -240,14 +265,14 @@ static void check_family(const Tokenizer& tok, const std::string& fam, bool thin
     CHECK(want != PromptReasoning::Open ||
           gen.find_first_not_of(" \n", open_at + tags.start_tag().size()) == std::string::npos);
     no_gen.enable_thinking = thinking;
-    CHECK(tok.chat_prompt_reasoning(fam, no_gen) == PromptReasoning::None);
+    CHECK(state(tok, fam, no_gen) == PromptReasoning::None);
 }
 
 static void test_family_matrix() {
-    const Tokenizer bare;
+    const Tokenizer tagged = tagged_tokenizer();
     for (const char* fam : {"gemma4", "qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text", "qwen4",
                             "qwen3_5", "qwen3_5_text", "qwen3_next", "inkling2", "inkling2_loop", "llama"})
-        for (bool thinking : {true, false}) check_family(bare, fam, thinking);
+        for (bool thinking : {true, false}) check_family(tagged, fam, thinking);
 
     // Generic ChatML depends on the vocabulary: build one with <|im_start|> and <think>.
     const auto dir = std::filesystem::temp_directory_path() / ("xe-reasoning-" + std::to_string(getpid()));
@@ -262,8 +287,8 @@ static void test_family_matrix() {
     std::filesystem::remove_all(dir);
     for (const char* fam : {"qwen3", "qwen2"})
         for (bool thinking : {true, false}) check_family(chatml, fam, thinking);
-    CHECK(chatml.chat_prompt_reasoning("qwen3", thinking_opts(false, ThinkEffort::Off)) == PromptReasoning::Closed);
-    CHECK(chatml.chat_prompt_reasoning("qwen2", thinking_opts(false, ThinkEffort::Off)) == PromptReasoning::None);
+    CHECK(state(chatml, "qwen3", thinking_opts(false, ThinkEffort::Off)) == PromptReasoning::Closed);
+    CHECK(state(chatml, "qwen2", thinking_opts(false, ThinkEffort::Off)) == PromptReasoning::None);
 }
 
 int main() {
@@ -272,7 +297,7 @@ int main() {
         {"thinking on: open prompt streams reasoning, then content", test_thinking_on},
         {"tag edges: split tags, text around blocks, other families", test_tag_edges},
         {"tool call inside the reasoning block ends it (#48)", test_tool_call_ends_reasoning},
-        {"family matrix: chat_prompt_reasoning matches the rendered prompt", test_family_matrix},
+        {"family matrix: prompt_reasoning matches the rendered prompt", test_family_matrix},
     };
     for (const auto& s : sections) {
         const int before = g_fail;
