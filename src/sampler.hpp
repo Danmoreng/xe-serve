@@ -343,11 +343,12 @@ public:
     //  1. The cut lands on the same prefix for every total mass inside the error bound of the GPU float sum
     //     (logit_mass_rel_bound): the prefix sums are the reference's own, only the total is uncertain.
     //  2. The last kept weight is strictly greater than the weight of the 64th logit. Every token past the 64 has a
-    //     logit <= the 64th, so (expf is monotone: glibc evaluates it in double and rounds once) a weight <= the
+    //     logit <= the 64th, so (expf is monotone here: no inversion in an exhaustive scan of every float in [-104, 0] on glibc; the C
+    //     standard does not promise it, so a libm without that property would need this rechecked) a weight <= the
     //     64th weight: none of them, and no weight tie with a lower token id, can enter that prefix. This holds
     //     whatever order the top-k kernel gives equal logits.
     static bool nucleus_from_topk_ok(const SamplingParams& p) {
-        return p.temperature > 0.0f && p.top_k == 0 && p.top_p < 1.0f && p.min_p <= 0.0f && !p.has_penalties() &&
+        return p.temperature > 0.0f && p.top_k == 0 && p.top_p > 0.0f && p.top_p < 1.0f && p.min_p <= 0.0f && !p.has_penalties() &&
                !p.reports_logprobs() && p.suppressed_token_id < 0;
     }
     bool sample_nucleus_from_topk(const GpuTop64Mass& g, int V, const SamplingParams& p, int& out_token) {
@@ -355,7 +356,7 @@ public:
         const float inv_t = 1.0f / p.temperature;
         if (!std::isfinite(inv_t) || g.row_has_nan || !(g.mass > 0.0f) || !std::isfinite(g.mass)) return false;
         for (int i = 0; i < GpuTop64Mass::K; ++i) {
-            if (!std::isfinite(g.val[i])) return false;  // +inf max, or fewer than 64 finite logits: full row
+            if (!std::isfinite(g.val[i])) return false;  // fewer than 64 finite logits (the top-k kernels drop non-finite ones): full row
         }
         const float mx = g.val[0];
         const float cutoff = mx - 30.0f * p.temperature;
