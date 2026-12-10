@@ -4075,8 +4075,11 @@ kernel void nh_router_sigmoid_topk(
 
 // Causal depthwise conv + bias + SiLU over M tokens. Row m reads its K-1 left neighbours from x (rows m-K+1..m-1)
 // or, before the chunk start, from `state` (row K-1+src). `state` is not written; run
-// nh_mamba_conv_state_chunk_bf16 after this kernel.
-// Grid: (ceil(C / 256), M, 1), Local: (256, 1, 1)
+// nh_mamba_conv_state_chunk_bf16 after this kernel. Each work-item walks NHC_T consecutive tokens of one channel
+// with the last K-1 inputs in registers (one x read per token; weights and bias read once); the per-token
+// arithmetic is that of nh_mamba_conv_silu_step_bf16. K <= 8.
+// Grid: (ceil(C / 256), ceil(M / NHC_T), 1), Local: (256, 1, 1)
+#define NHC_T 32
 kernel void nh_mamba_conv_silu_chunk_bf16(
     global const ushort* restrict x,      // [M, x_stride] BF16 (first C columns: the xBC slice)
     global const ushort* restrict state,  // [K-1, C] BF16 (history before row 0, oldest first)
@@ -4085,19 +4088,34 @@ kernel void nh_mamba_conv_silu_chunk_bf16(
     global ushort*       restrict out,    // [M, C] BF16
     const int C,
     const int K,
-    const int x_stride
+    const int x_stride,
+    const int M
 ) {
     const int c = (int)get_global_id(0);
-    const int m = (int)get_group_id(1);
+    const int m0 = (int)get_group_id(1) * NHC_T;
     if (c >= C) return;
-    float acc = bf16_to_f32(bias[c]);
-    for (int j = 0; j < K - 1; ++j) {
-        const int src = m - (K - 1) + j;
-        const ushort hv = (src >= 0) ? x[(long)src * x_stride + c] : state[(long)(K - 1 + src) * C + c];
-        acc = fma(bf16_to_f32(w[(long)c * K + j]), bf16_to_f32(hv), acc);
+    float wv[8], hv[8];                            // hv[j]: input of row m - (K-1) + j, j < K-1
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        wv[j] = (j < K) ? bf16_to_f32(w[(long)c * K + j]) : 0.0f;
+        const int src = m0 - (K - 1) + j;
+        hv[j] = (j < K - 1) ? bf16_to_f32((src >= 0) ? x[(long)src * x_stride + c] : state[(long)(K - 1 + src) * C + c]) : 0.0f;
     }
-    acc = fma(bf16_to_f32(w[(long)c * K + K - 1]), bf16_to_f32(x[(long)m * x_stride + c]), acc);
-    out[(long)m * C + c] = f32_to_bf16(acc / (1.0f + exp(-acc)));
+    const float b = bf16_to_f32(bias[c]);
+    const int m_end = min(m0 + NHC_T, M);
+    for (int m = m0; m < m_end; ++m) {
+        const float xv = bf16_to_f32(x[(long)m * x_stride + c]);
+        float acc = b;
+        #pragma unroll
+        for (int j = 0; j < 7; ++j) if (j < K - 1) acc = fma(wv[j], hv[j], acc);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) if (j == K - 1) acc = fma(wv[j], xv, acc);
+        out[(long)m * C + c] = f32_to_bf16(acc / (1.0f + exp(-acc)));
+        #pragma unroll
+        for (int j = 0; j < 6; ++j) if (j < K - 2) hv[j] = hv[j + 1];
+        #pragma unroll
+        for (int j = 0; j < 7; ++j) if (j == K - 2) hv[j] = xv;
+    }
 }
 
 // Conv history after M tokens: state row j <- token M-(K-1)+j (from x, or the old state row M+j before the chunk).

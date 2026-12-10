@@ -418,7 +418,8 @@ int main(int argc, char** argv) {
             for (int n : sizes) {
                 void* xr = static_cast<uint16_t*>(dxall) + (size_t)r0 * XS;
                 void* dtr = static_cast<uint16_t*>(ddtall) + (size_t)r0 * DS;
-                rt.launch(k_conv_c, (uint32_t)((CD + 255) / 256), (uint32_t)n, 1u, 256u, 1u, 1u, xr, dst, dw, db, dcoM, CD, K, XS);
+                rt.launch(k_conv_c, (uint32_t)((CD + 255) / 256), (uint32_t)((n + 31) / 32), 1u, 256u, 1u, 1u, xr, dst, dw, db, dcoM,
+                          CD, K, XS, n);
                 rt.launch(k_conv_s, (uint32_t)((CD + 255) / 256), 1u, 1u, 256u, 1u, 1u, xr, dst, CD, K, XS, n);
                 rt.launch(k_ssm_c, (uint32_t)H, (uint32_t)((P + 63) / 64), 1u, 256u, 1u, 1u, dcoM, dtr, ddtb, dA, dD, dssm, dyM, H, P, G,
                           N, dt_min, dt_max, CD, DS, n);
