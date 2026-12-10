@@ -390,6 +390,7 @@ Qwen3HybridEngine::Qwen3HybridEngine(L0Runtime& l0, const std::string& kernel_di
     serial_prerot_min_cols_ = (int)env_int("XE_Q3_SERIAL_PREROT_MIN_COLS", 0, 0, INT32_MAX);
     const bool fuse_norm_rotate = env_flag_on("XE_Q3_VERIFY_FUSE_NORM_ROT");
     const bool save_m3_sums = env_flag_on("XE_Q3_VERIFY_M3_SAVED_SUMS");
+    const bool narrow_verify_m4 = env_flag_on("XE_Q3_VERIFY_M4_NARROW");
     fuse_verify_norm_ = fuse_norm_rotate;
     serial_fuse_norm_rotate_ = serial_prerot_min_cols_ != 0 && env_flag_on("XE_Q3_SERIAL_FUSE_NORM_ROT");
     if ((verify_prerot_min_cols_ != 0 || serial_prerot_min_cols_ != 0) && shard_.size == 1) {
@@ -400,6 +401,9 @@ Qwen3HybridEngine::Qwen3HybridEngine(L0Runtime& l0, const std::string& kernel_di
         if (verify_prerot_min_cols_ != 0) {
             k_verify_rotated_[0] = l0_.get_kernel(mod_dec_, "hf_decode_rotated_m3");
             k_verify_rotated_[1] = l0_.get_kernel(mod_dec_, "hf_decode_rotated_m4");
+            if (narrow_verify_m4) {
+                k_verify_rotated_m4_n16_ = l0_.get_kernel(mod_dec_, "hf_decode_rotated_m4_n16");
+            }
         }
         if (local_.H == 2560 && ((verify_prerot_min_cols_ != 0 && fuse_norm_rotate) || serial_fuse_norm_rotate_)) {
             k_verify_norm_rotate_ = l0_.get_kernel(mod_gdn_, "qwen3_rmsnorm_1pw_fwht128_fp32");
@@ -1333,7 +1337,13 @@ void Qwen3HybridEngine::launch_dense_linear_prequant(const Q3PackedLinear& lin, 
 
 void Qwen3HybridEngine::launch_rotated_projection(ze_kernel_handle_t kernel, const Q3PackedLinear& lin,
                                                    void* out) {
-    l0_.launch(kernel, (uint32_t)((lin.N + 31) / 32), 1, 1, 128, 1, 1,
+    uint32_t cols = 32;
+    if (k_verify_rotated_m4_n16_ && kernel == k_verify_rotated_[1] &&
+        lin.N == 2560 && (lin.K == 4096 || lin.K == 9216)) {
+        cols = 16;
+        kernel = k_verify_rotated_m4_n16_;
+    }
+    l0_.launch(kernel, (lin.N + cols - 1) / cols, 1, 1, 128, 1, 1,
                d_verify_rotated_, lin.q_pack, lin.u_pack, lin.d_row, lin.bias_corr, out, lin.N, lin.K);
 }
 

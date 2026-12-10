@@ -1014,12 +1014,12 @@ DEFINE_BF16_DPAS_TALL(bf16_m128_n16, 128, 1, 16, 2, 8)
 #define HF_DECODE_READ_SUM(x, m, j) sub_group_reduce_add(x)
 #define HF_DECODE_READ_SAVED_SUM(x, m, j) X_sum[((long)(m) * K + base) / 16 + (j)]
 
-#define HF_DECODE_BODY(M_VAL, NJ, VEC_T, BLOCK_READ, FWHT, BLK_SHIFT, TO_OUT, PREPARE_X, READ_SUM)                       \
-    const int n0 = get_group_id(0) * 32;                                                            \
+#define HF_DECODE_BODY(M_VAL, NJ, VEC_T, BLOCK_READ, FWHT, BLK_SHIFT, TO_OUT, PREPARE_X, READ_SUM, TILE_N)                       \
+    const int n0 = get_group_id(0) * (TILE_N);                                                            \
     const int sg = get_sub_group_id();                                                              \
     const int lane = get_sub_group_local_id();                                                      \
     if (n0 >= N) return;                                                                            \
-    const bool has1 = (n0 + 16 < N);                                                                \
+    const bool has1 = (TILE_N) == 32 && n0 + 16 < N;                                                                \
                                                                                                     \
     const int n_blk = K >> (BLK_SHIFT);                                                             \
     float acc0[M_VAL], acc1[M_VAL];                                                                 \
@@ -1087,7 +1087,7 @@ DEFINE_BF16_DPAS_TALL(bf16_m128_n16, 128, 1, 16, 2, 8)
                 t0 += slm_part[s][m][0][lane]; t1 += slm_part[s][m][1][lane];                       \
             }                                                                                       \
             if (c0 < N) C_base[(long)m * N + c0] = TO_OUT(fma(t0, d0, b0));                         \
-            if (c1 < N) C_base[(long)m * N + c1] = TO_OUT(fma(t1, d1, b1));                         \
+            if ((TILE_N) == 32 && c1 < N) C_base[(long)m * N + c1] = TO_OUT(fma(t1, d1, b1));                         \
         }                                                                                           \
     }
 
@@ -1107,19 +1107,19 @@ kernel void NAME(                                                               
     const int N, const int K                                                                        \
 ) {                                                                                                 \
     local float slm_part[8][M_VAL][2][16];                                                          \
-    HF_DECODE_BODY(M_VAL, NJ, VEC_T, BLOCK_READ, FWHT, BLK_SHIFT, HF_BF16_OUT, HF_DECODE_PREPARE_FUSED, HF_DECODE_READ_SUM)                      \
+    HF_DECODE_BODY(M_VAL, NJ, VEC_T, BLOCK_READ, FWHT, BLK_SHIFT, HF_BF16_OUT, HF_DECODE_PREPARE_FUSED, HF_DECODE_READ_SUM, 32)                      \
 }
 
 // FP32 input from hf_moe_rotate_had128. Keep the fused kernel's eight K
 // partitions and accumulation order, including its BF16 output rounding.
-#define DEFINE_HF_DECODE_ROTATED(NAME, M_VAL) \
+#define DEFINE_HF_DECODE_ROTATED(NAME, M_VAL, TILE_N) \
 __attribute__((intel_reqd_sub_group_size(16))) \
 kernel void NAME(global const float* X_rot, global const uint* W_base, global const ushort* U_base, \
                  global const float* D_base, global const float* B_base, global ushort* C_base, \
                  const int N, const int K) { \
     local float slm_part[8][M_VAL][2][16]; \
     HF_DECODE_BODY(M_VAL, 8, ushort8, intel_sub_group_block_read_us8, fwht128_sg16, 7, \
-                   HF_BF16_OUT, HF_DECODE_PREPARE_ROTATED, HF_DECODE_READ_SUM) \
+                   HF_BF16_OUT, HF_DECODE_PREPARE_ROTATED, HF_DECODE_READ_SUM, TILE_N) \
 }
 
 #define DEFINE_HF_DECODE_SAVED_SUM(NAME, M_VAL) \
@@ -1129,14 +1129,15 @@ kernel void NAME(global const float* X_rot, global const float* X_sum, global co
                  global ushort* C_base, const int N, const int K) { \
     local float slm_part[8][M_VAL][2][16]; \
     HF_DECODE_BODY(M_VAL, 8, ushort8, intel_sub_group_block_read_us8, fwht128_sg16, 7, \
-                   HF_BF16_OUT, HF_DECODE_PREPARE_ROTATED, HF_DECODE_READ_SAVED_SUM) \
+                   HF_BF16_OUT, HF_DECODE_PREPARE_ROTATED, HF_DECODE_READ_SAVED_SUM, 32) \
 }
 
 DEFINE_HF_DECODE_SAVED_SUM(hf_decode_rotated_sum_m3, 3)
 
-DEFINE_HF_DECODE_ROTATED(hf_decode_rotated_m1, 1)
-DEFINE_HF_DECODE_ROTATED(hf_decode_rotated_m3, 3)
-DEFINE_HF_DECODE_ROTATED(hf_decode_rotated_m4, 4)
+DEFINE_HF_DECODE_ROTATED(hf_decode_rotated_m1, 1, 32)
+DEFINE_HF_DECODE_ROTATED(hf_decode_rotated_m3, 3, 32)
+DEFINE_HF_DECODE_ROTATED(hf_decode_rotated_m4, 4, 32)
+DEFINE_HF_DECODE_ROTATED(hf_decode_rotated_m4_n16, 4, 16)
 
 DEFINE_HF_DECODE_FUSED(hf_decode_fused_m1, 1, 8, ushort8, intel_sub_group_block_read_us8, fwht128_sg16, 7)
 DEFINE_HF_DECODE_FUSED(hf_decode_fused_m2, 2, 8, ushort8, intel_sub_group_block_read_us8, fwht128_sg16, 7)
@@ -1191,7 +1192,7 @@ kernel void NAME(                                                               
     global const ushort* U_base = U + (long)e * (K >> 6) * N;                                       \
     global const float*  D_base = D + (long)e * N;                                                  \
     global const float*  B_base = (Bias != 0) ? Bias + (long)e * N : Bias;                          \
-    HF_DECODE_BODY(1, NJ, VEC_T, BLOCK_READ, FWHT, BLK_SHIFT, TO_OUT, HF_DECODE_PREPARE_FUSED, HF_DECODE_READ_SUM)                               \
+    HF_DECODE_BODY(1, NJ, VEC_T, BLOCK_READ, FWHT, BLK_SHIFT, TO_OUT, HF_DECODE_PREPARE_FUSED, HF_DECODE_READ_SUM, 32)                               \
 }
 
 DEFINE_HF_MOE_PAIR(hf_moe_pair_had128_bf16, 8, ushort8, intel_sub_group_block_read_us8, fwht128_sg16, 7, ushort, HF_BF16_OUT)

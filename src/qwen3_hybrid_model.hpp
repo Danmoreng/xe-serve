@@ -398,6 +398,7 @@ private:
     ze_kernel_handle_t k_verify_norm_rotate_ = nullptr;
     ze_kernel_handle_t k_serial_rotated_ = nullptr;
     ze_kernel_handle_t k_verify_rotated_[2]{};
+    ze_kernel_handle_t k_verify_rotated_m4_n16_ = nullptr;
     void* d_verify_rotated_ = nullptr;
     void* d_verify_act_sums_ = nullptr;
     ze_kernel_handle_t k_verify_rotate_sum_ = nullptr;
