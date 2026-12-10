@@ -74,6 +74,9 @@ public:
     void forward_batch(const int* tok_ids, const int* positions, int M, int* out_next_tokens, bool compute_lm_head = true,
                        float* dump_last_logits = nullptr);
     void read_topk_logits(int rows, int K, float* out_val, int* out_idx);
+    // The 64 largest last-row logits (descending, ties by lower id) and the softmax mass the CPU top-p sampler would
+    // sum over the whole vocabulary at this temperature (kernels/xe2_ops.cl logit_mass_f32_stage1).
+    void read_top64_and_mass(float temperature, float* out_val, int* out_idx, float* out_mass);
     void read_all_logits(float* dst, int rows);
 
 private:
@@ -84,7 +87,8 @@ private:
                        k_attn_s2_ = nullptr, k_gemv_f32_ = nullptr, k_argmax_s1_ = nullptr, k_argmax_s2_ = nullptr,
                        k_topk_s1_ = nullptr, k_topk_s2_ = nullptr, k_conv_chunk_ = nullptr, k_conv_state_ = nullptr,
                        k_ssm_chunk_ = nullptr, k_attn_pre_ = nullptr, k_i8_pre_ = nullptr, k_bucket_hist_ = nullptr,
-                       k_bucket_scatter_ = nullptr, k_up_tile_ = nullptr, k_down_tile_ = nullptr, k_moe_reduce_ = nullptr;
+                       k_bucket_scatter_ = nullptr, k_up_tile_ = nullptr, k_down_tile_ = nullptr, k_moe_reduce_ = nullptr,
+                       k_mass_s1_ = nullptr, k_mass_s2_ = nullptr;
 
     std::vector<Layer> layers_;
     void* embed_ = nullptr;
@@ -129,6 +133,8 @@ private:
     void* d_topk_part_idx_ = nullptr;
     void* d_topk_val_ = nullptr;
     void* d_topk_idx_ = nullptr;
+    void* d_mass_part_ = nullptr;
+    void* d_mass_ = nullptr;
     // prompt-chunk routed experts grouped by expert (qwen4 bucket sort): counts, tiles, slot permutations, per-slot rows
     void* d_bk_counts_ = nullptr;
     void* d_bk_tiles_ = nullptr;

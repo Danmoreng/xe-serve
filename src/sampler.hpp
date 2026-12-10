@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <limits>
 #include <random>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -245,6 +246,42 @@ public:
         }
         if (p.reports_logprobs()) set_token_logprobs(report_, choice, p.logprob_top, logits, V);
         return record(choice, p);
+    }
+
+    // Top-p sampling from the K largest logits instead of the whole vocabulary. Valid only for the settings below:
+    // there sample_one keeps every finite logit v > max - 30 T, sorts them by weight exp((v - max) / T), cuts at
+    // top_p x (their total weight) and draws once. `mass` is that total weight, summed on the GPU (float, other
+    // order, so it can differ from the CPU sum in the last bits). When the K weights reach top_p x mass the nucleus
+    // lies inside them, and this builds the same weights in the same order, cuts at the same place and makes the
+    // same single draw. Otherwise it draws nothing and returns false; the caller then runs sample_one on the full row.
+    static bool nucleus_from_topk_ok(const SamplingParams& p) {
+        return p.temperature > 0.0f && p.top_k == 0 && p.top_p < 1.0f && p.min_p <= 0.0f && !p.has_penalties() &&
+               !p.reports_logprobs() && p.suppressed_token_id < 0;
+    }
+    bool sample_nucleus_from_topk(const float* vals, const int* idxs, int K, double mass, const SamplingParams& p,
+                                  int& out_token) {
+        if (!nucleus_from_topk_ok(p)) throw std::logic_error("sample_nucleus_from_topk: unsupported sampling settings");
+        const float inv_t = 1.0f / p.temperature;
+        if (K < 1 || !std::isfinite(vals[0]) || !std::isfinite(inv_t) || !(mass > 0.0) || !std::isfinite(mass)) return false;
+        const float mx = vals[0];
+        const float cutoff = mx - 30.0f * p.temperature;
+        active_.clear();
+        for (int i = 0; i < K; ++i) {
+            if (std::isfinite(vals[i]) && vals[i] > cutoff) active_.emplace_back(idxs[i], std::exp((vals[i] - mx) * inv_t));
+        }
+        std::sort(active_.begin(), active_.end(), [](const auto& a, const auto& b) {
+            return (a.second != b.second) ? (a.second > b.second) : (a.first < b.first);
+        });
+        const double thresh = (double)p.top_p * mass;
+        double cum = 0.0;
+        size_t keep = 0;
+        while (keep < active_.size() && cum < thresh) cum += active_[keep++].second;
+        if (cum < thresh) return false;  // the nucleus reaches past the K values
+        active_.resize(keep);
+        const float inv_sum = (float)(1.0 / cum);
+        for (auto& kv : active_) kv.second *= inv_sum;
+        out_token = record(draw_from_active(), p);
+        return true;
     }
 
     // Exact lossless Target-Sample Matching against a point-mass draft candidate:

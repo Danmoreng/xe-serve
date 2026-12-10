@@ -3985,3 +3985,57 @@ kernel void nh_mamba_ssm_chunk_bf16(
     #pragma unroll
     for (int j = 0; j < 8; ++j) if (j < nj) s[lane + 16 * j] = sr[j];
 }
+
+// =========================================================================
+// Softmax mass of the logits the CPU top-p sampler keeps (src/sampler.hpp build_dist with top_k = 0, no min-p):
+// sum of exp((v - mx) * (1 / T)) over every finite logit v > mx - 30 T, where mx = TopVal[0] is the largest logit
+// (topk_f32_stage2 output). With the top-64 values it lets the host draw top-p exactly from 64 logits whenever they
+// reach top_p x mass. Stage 1: Grid (num_wg, 1, 1), Local (256, 1, 1), one partial per work-group.
+// Stage 2: Grid (1, 1, 1), Local (256, 1, 1), sums the num_wg partials in a fixed order.
+// =========================================================================
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void logit_mass_f32_stage1(
+    global const float* restrict logits,  // [V]
+    global const float* restrict top_val, // [K >= 1], top_val[0] = max finite logit
+    global float*       restrict part,    // [num_wg]
+    const int V,
+    const float temperature
+) {
+    local float s_sum[16];
+    const int lid = (int)get_local_id(0);
+    const int nwg = (int)get_num_groups(0);
+    const float mx = top_val[0];
+    const float inv_t = 1.0f / temperature;
+    const float cutoff = mx - 30.0f * temperature;
+    float s = 0.0f;
+    for (int i = (int)get_group_id(0) * 256 + lid; i < V; i += nwg * 256) {
+        const float v = logits[i];
+        if (isfinite(v) && v > cutoff) s += exp((v - mx) * inv_t);
+    }
+    s = sub_group_reduce_add(s);
+    if (get_sub_group_local_id() == 0) s_sum[get_sub_group_id()] = s;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lid < 16) {
+        const float t = sub_group_reduce_add(s_sum[lid]);
+        if (lid == 0) part[get_group_id(0)] = t;
+    }
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void logit_mass_f32_stage2(
+    global const float* restrict part, // [n]
+    global float*       restrict mass, // [1]
+    const int n
+) {
+    local float s_sum[16];
+    const int lid = (int)get_local_id(0);
+    float s = 0.0f;
+    for (int i = lid; i < n; i += 256) s += part[i];
+    s = sub_group_reduce_add(s);
+    if (get_sub_group_local_id() == 0) s_sum[get_sub_group_id()] = s;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lid < 16) {
+        const float t = sub_group_reduce_add(s_sum[lid]);
+        if (lid == 0) mass[0] = t;
+    }
+}

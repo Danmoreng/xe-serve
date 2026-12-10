@@ -936,6 +936,7 @@ static int run_llama_session(SerialEngine& engine,
     int total_drafted = 0;
     int spec_rounds = 0;
     int total_accepted = 0;
+    int nucleus_fallbacks = 0;  // GPU top-64 steps whose top-p nucleus needed the full logits
     bool hit_eos = false;
     emit_token_if_cb(io, first_tok, hit_eos, is_eos(first_tok), stop_on_eos, sampler.logprobs(sp));
 
@@ -1022,13 +1023,28 @@ static int run_llama_session(SerialEngine& engine,
         } else {
             int next_tok = 0;
             bool gpu_tk = sp.uses_gpu_topk() && !io.structured;
+            bool gpu_nucleus = false;  // top-p from the GPU top-64 + softmax mass (engines that provide it)
+            if constexpr (requires(float* v, int* i) { engine.read_top64_and_mass(1.0f, v, i, v); }) {
+                gpu_nucleus = !io.structured && xe2::Sampler::nucleus_from_topk_ok(sp);
+            }
             engine.forward_batch(&cur_tok, &pos, 1, &next_tok, true,
-                                 (do_sample && !gpu_tk) ? logits_host.data() : nullptr);
+                                 (do_sample && !gpu_tk && !gpu_nucleus) ? logits_host.data() : nullptr);
             if (gpu_tk) {
                 float tk_v[64];
                 int   tk_i[64];
                 engine.read_topk_logits(1, sp.top_k, tk_v, tk_i);
                 next_tok = sampler.sample_from_topk(tk_v, tk_i, sp.top_k, sp);
+            } else if (gpu_nucleus) {
+                if constexpr (requires(float* v, int* i) { engine.read_top64_and_mass(1.0f, v, i, v); }) {
+                    float tk_v[64], mass = 0.0f;
+                    int   tk_i[64];
+                    engine.read_top64_and_mass(sp.temperature, tk_v, tk_i, &mass);
+                    if (!sampler.sample_nucleus_from_topk(tk_v, tk_i, 64, mass, sp, next_tok)) {
+                        engine.read_all_logits(logits_host.data(), 1);
+                        next_tok = sampler.sample_one(logits_host.data(), vocab_size, sp);
+                        nucleus_fallbacks += 1;
+                    }
+                }
             } else if (do_sample) {
                 next_tok = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
             }
@@ -1049,6 +1065,7 @@ static int run_llama_session(SerialEngine& engine,
     if (!io.quiet) {
         std::printf("\n[decode] %d tokens (%d steps) in %.2f ms -> %.2f tok/s",
                     gen_after_first, decode_steps, dec_ms, tok_s);
+        if (nucleus_fallbacks > 0) std::printf(" [top-p beyond the GPU top-64: %d steps]", nucleus_fallbacks);
         if (total_drafted > 0) {
             std::printf(" [suffix-draft: drafted=%d accepted=%d accept_rate=%.1f%% avg_tok_per_step=%.2f]",
                         total_drafted, total_accepted,

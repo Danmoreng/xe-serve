@@ -94,6 +94,7 @@ SUITES = [
     cpp("test_qwen4_qsa_top512_cpu"),
     cpp("test_qwen4_verify_rows_cpu"),
     cpp("test_sampler_partial_sort_cpu"),
+    cpp("test_sampler_nucleus_topk_cpu"),
     cpp("test_sampler_unit"),
     cpp("test_sampling_topk_need_cpu"),
     cpp("test_spec_sampling_dist_cpu"),
