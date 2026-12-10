@@ -637,7 +637,7 @@ inline NemotronHConfig parse_nemotron_h_config(const JsonVal& j) {
     return c;
 }
 
-// --chat renders NemotronH prompts with a C++ copy of one chat template (Tokenizer, family "nemotron_h"). The
+// --chat and serve render NemotronH prompts with a C++ copy of one chat template (Tokenizer, family "nemotron_h"). The
 // checkpoint must ship that exact template (chat_template.jinja, else tokenizer_config.json "chat_template"):
 // a missing or different template is refused instead of rendered with the wrong format.
 inline constexpr const char* kNemotronHChatTemplateSha256 =
@@ -657,13 +657,13 @@ inline void nemotron_h_check_chat_template(const std::string& model_dir) {
     }
     if (tmpl.empty()) {
         throw std::runtime_error("nemotron_h: no chat template in " + model_dir +
-                                 " (chat_template.jinja or tokenizer_config.json \"chat_template\"); --chat needs one (fail-closed)");
+                                 " (chat_template.jinja or tokenizer_config.json \"chat_template\"); --chat and serve need one (fail-closed)");
     }
     const std::string got = sha256_hex(sha256_bytes(std::span<const uint8_t>(
         reinterpret_cast<const uint8_t*>(tmpl.data()), tmpl.size())));
     if (got != kNemotronHChatTemplateSha256) {
         throw std::runtime_error("nemotron_h: chat template SHA-256 " + got + " is not the supported template " +
-                                 kNemotronHChatTemplateSha256 + "; --chat would render a different format (fail-closed)");
+                                 kNemotronHChatTemplateSha256 + "; --chat and serve would render a different format (fail-closed)");
     }
 }
 

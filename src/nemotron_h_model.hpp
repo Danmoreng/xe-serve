@@ -9,8 +9,8 @@
 // in token order inside one launch, causal prefill attention, routed experts sorted by expert into tiles of up to
 // kMoeTile (token, expert) pairs that each read their expert's weights once).
 // The recurrent state only moves forward: a call must continue the sequence (positions[0] == the next position) or
-// restart it at position 0. Speculative verify, TP/PP, prefix cache and multi-slot batching are not implemented and
-// are rejected by the CLI.
+// restart it at position 0. `serve` runs one request at a time on this engine: every request restarts at position 0.
+// Speculative verify, TP/PP, prefix cache and multi-slot batching are not implemented and are rejected by the CLI.
 #include "l0_runtime.hpp"
 #include "nemotron_h_config.hpp"
 

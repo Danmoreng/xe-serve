@@ -876,7 +876,8 @@ static int run_llama_session(SerialEngine& engine,
                              const SessionIO& io = {}) {
     auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
     const int vocab_size = engine.cfg_.vocab_size;
-    if (io.structured || sp.reports_logprobs()) suffix_k = 0;
+    // The thinking budget is applied per serial step only (no apply_verify on the suffix-draft path).
+    if (io.structured || sp.reports_logprobs() || io.thinking_budget) suffix_k = 0;
     const bool do_sample = (sp.needs_cpu_selection() || io.structured != nullptr);
     xe2::Sampler sampler(sp, prompt);
 
@@ -902,8 +903,14 @@ static int run_llama_session(SerialEngine& engine,
                              is_last,
                              need_logits ? logits_host.data() : nullptr);
         if (is_last) {
-            first_tok = do_sample ? xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids)
-                                  : prefill_out_toks[chunk - 1];
+            if (io.thinking_budget && io.thinking_budget->must_force_close()) {  // budget 0 with the block open
+                first_tok = io.thinking_budget->apply_step(prefill_out_toks[chunk - 1]);
+                if (io.structured) io.structured->accept(first_tok);
+            } else {
+                first_tok = do_sample ? xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids)
+                                      : prefill_out_toks[chunk - 1];
+                if (io.thinking_budget) io.thinking_budget->on_token(first_tok);
+            }
         }
         pos += chunk;
     }
@@ -1029,7 +1036,11 @@ static int run_llama_session(SerialEngine& engine,
             }
             engine.forward_batch(&cur_tok, &pos, 1, &next_tok, true,
                                  (do_sample && !gpu_tk && !gpu_nucleus) ? logits_host.data() : nullptr);
-            if (gpu_tk) {
+            const bool force_close = io.thinking_budget && io.thinking_budget->must_force_close();
+            if (force_close) {  // the budget replaces the step's token with the block's close tag
+                next_tok = io.thinking_budget->apply_step(next_tok);
+                if (io.structured) io.structured->accept(next_tok);
+            } else if (gpu_tk) {
                 float tk_v[64];
                 int   tk_i[64];
                 engine.read_topk_logits(1, sp.top_k, tk_v, tk_i);
@@ -1048,6 +1059,7 @@ static int run_llama_session(SerialEngine& engine,
             } else if (do_sample) {
                 next_tok = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
             }
+            if (io.thinking_budget && !force_close) io.thinking_budget->on_token(next_tok);
             decode_steps += 1;
             pos += 1;
             gen.push_back(next_tok);
@@ -5386,6 +5398,7 @@ static int run_main(int argc, char** original_argv) {
     ThinkEffort default_reasoning_effort = ThinkEffort::High;
     int thinking_token_budget = -1;
     bool prefix_cache_enabled = true;
+    bool prefix_cache_asked = false; // --prefix-cache or --prefix-cache-mb N > 0 on the command line
     bool check_updates = true;
     int64_t prefix_cache_mb = -1; // -1 => auto (min(4096 MiB, 25% MemAvailable) when >= 8 GiB free, else 0); N => min(N MiB, 25% MemAvailable)
     int kv_unified_flag = -1;     // -1 => auto (single GPU: ON unless --loop; --tp/--pp: ON when max_concurrent > 1); 0 => off; 1 => on
@@ -5583,7 +5596,11 @@ static int run_main(int argc, char** original_argv) {
             setenv("XE_VRAM_CAP_GIB", cap_txt, 1);
         }
         else if (a == "--vram-reserve-mb") vram_reserve_arg = next_val(a, i);
-        else if (a == "--prefix-cache") { prefix_cache_enabled = true; if (prefix_cache_mb == 0) prefix_cache_mb = -1; }
+        else if (a == "--prefix-cache") {
+            prefix_cache_enabled = true;
+            prefix_cache_asked = true;
+            if (prefix_cache_mb == 0) prefix_cache_mb = -1;
+        }
         else if (a == "--update-check") check_updates = true;
         else if (a == "--think") enable_thinking = true;
         else if (a == "--no-greedy") force_greedy = false;
@@ -5593,6 +5610,7 @@ static int run_main(int argc, char** original_argv) {
             const long long mb = parse_i64(a, next_val(a, i));
             if (mb < 0 || mb > 262144) throw std::runtime_error("--prefix-cache-mb must be 0..262144");
             prefix_cache_mb = (int64_t)mb;
+            prefix_cache_asked = prefix_cache_asked || mb > 0;
         }
         else if (a == "--no-think") { enable_thinking = false; default_reasoning_effort = ThinkEffort::Off; }
         else if (a == "--thinking-token-budget" && i + 1 < argc) {
@@ -5823,11 +5841,13 @@ static int run_main(int argc, char** original_argv) {
     const bool gemma4_chunk_type = (model_type == "gemma4" || model_type == "gemma4_text");
     // NemotronH runs on the serial single-GPU engine (src/nemotron_h_model.hpp); refuse what it does not implement.
     if (model_type == "nemotron_h") {
-        if (serve_mode) {
-            throw std::runtime_error("nemotron_h: serve is not implemented yet; use --chat, --prompt or --prompt-file (fail-closed)");
-        }
         if (!cli_image_paths.empty()) throw std::runtime_error("nemotron_h: --image is not supported (text-only model)");
-        if (!chat_text.empty()) xe2::nemotron_h_check_chat_template(model_dir);
+        // serve renders every chat request with the C++ copy of the checkpoint's template: refuse a different one.
+        if (serve_mode || !chat_text.empty()) xe2::nemotron_h_check_chat_template(model_dir);
+        if (prefix_cache_asked) {
+            throw std::runtime_error("nemotron_h: the prefix cache is not supported (no Mamba state snapshots); "
+                                     "drop --prefix-cache / --prefix-cache-mb");
+        }
         if (suffix_k > 0) {
             throw std::runtime_error("nemotron_h: --suffix-draft is not supported (the Mamba state cannot rewind a rejected draft)");
         }
@@ -6872,11 +6892,38 @@ static int run_main(int argc, char** original_argv) {
     if (model_type == "nemotron_h") {
         xe2::NemotronHEngine engine(l0, kernel_dir, model_dir, max_seq);
         if (no_graph) engine.use_graph_replay_ = false;
+        // The engine splits a forward into kMaxChunk-row passes; --prefill-chunk 1 runs the prompt one decode step per token.
+        const int chunk = (prefill_chunk > 0) ? prefill_chunk : xe2::NemotronHEngine::kMaxChunk;
+        if (serve_mode) {
+            // One sequence: KV for max_seq and the Mamba state are allocated with the engine, so max_seq is the whole
+            // admission limit (prepare_openai_request refuses a longer prompt with HTTP 400). Each request starts at
+            // position 0, which clears the recurrent state; no prefix cache (prefix_cache stays false).
+            auto hcfg = make_http_cfg();
+            hcfg.max_body_bytes = (size_t)max_body_mb * 1024ULL * 1024ULL;
+            return serve_or_repl(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
+                GenerateStats st;
+                SessionIO io = make_server_io(req, std::move(cb), st);
+                xe2::ThinkingBudget tb(req.thinking_token_budget, req.starts_in_thinking,
+                                       req.thinking_open_id, req.thinking_close_id, req.thinking_tool_call_id);
+                if (tb.enabled()) io.thinking_budget = &tb;
+                run_llama_session(engine, req.prompt_ids, chunk, req.max_tokens, 0, req.stop_on_eos, eos_ids,
+                                  req.sampling, "", io);
+                return st;
+            });
+        }
         Tokenizer::StreamDecoder* dec = nullptr;
         SessionIO io = make_cli_io(dec);
-        // The engine splits a forward into kMaxChunk-row passes; --prefill-chunk 1 runs the prompt one decode step per token.
-        int rc = run_llama_session(engine, prompt, (prefill_chunk > 0) ? prefill_chunk : xe2::NemotronHEngine::kMaxChunk,
-                                   max_tokens, 0, stop_on_eos,
+        ChatTemplateOptions cli_copt;
+        cli_copt.add_generation_prompt = true;
+        cli_copt.enable_thinking = enable_thinking;
+        cli_copt.effort = enable_thinking ? default_reasoning_effort : ThinkEffort::Off;
+        const PromptReasoning cli_pr = chat_text.empty() ? PromptReasoning::None : tok.chat_prompt_reasoning(model_type, cli_copt);
+        Tokenizer::ReasoningSplitter cli_rs(model_type, cli_pr);
+        xe2::ThinkingBudget cli_tb(thinking_token_budget, cli_pr == PromptReasoning::Open,
+                                   tok.is_loaded() ? tok.token_to_id(cli_rs.start_tag()) : -1,
+                                   tok.is_loaded() ? tok.token_to_id(cli_rs.end_tag()) : -1);
+        if (cli_tb.enabled()) io.thinking_budget = &cli_tb;
+        int rc = run_llama_session(engine, prompt, chunk, max_tokens, 0, stop_on_eos,
                                    eos_ids, sp, dump_logits_path, io);
         finish_cli_io(dec);
         return rc;
