@@ -19,7 +19,8 @@ namespace xe2 {
 //   block    : [anchor, mask x K] rows of the drafter's own embed_tokens (no embedding scale),
 //              q/k/v + q_norm/k_norm + RoPE at positions [anchor_pos, anchor_pos + K]; every draft layer sees every
 //              context key and every block key (dflash_config.causal false) or the block rows up to its own (true).
-//   RoPE     : plain NeoX RoPE at rope_theta; a listed YaRN is not applied (see parse_nemotron_h_dflash_config).
+//   RoPE     : default or YaRN (rope_parameters); YaRN's attention factor multiplies cos and sin of q and k, which
+//              is the attention scale times attention_factor^2. A checkpoint in kNhDflashPlainRope runs plain RoPE.
 //   logits   : norm -> the target's BF16 lm_head (has_lm_head false), no softcap.
 // fc runs in BF16; the layer projections run as row-wise INT8 VNNI (XMX DPAS, M <= 8). Drafts never change the target's output: the target
 // verifies every row (NemotronHEngine::verify_rows) and only committed rows enter the context.
@@ -67,6 +68,7 @@ private:
     };
     void* fc_ = nullptr;  // BF16 [H, n_taps * H]
     ze_kernel_handle_t k_bf16_gemm_ = nullptr;
+    std::string rope_desc_;  // startup line
     void* embed_ = nullptr;
     void* hidden_norm_w_ = nullptr;
     void* final_norm_w_ = nullptr;

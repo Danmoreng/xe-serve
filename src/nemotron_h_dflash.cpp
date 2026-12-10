@@ -100,11 +100,11 @@ NemotronHDFlashDrafter::NemotronHDFlashDrafter(NemotronHEngine& target, const st
     std::string taps;
     for (int L : cfg_.target_layer_ids) taps += (taps.empty() ? "" : ",") + std::to_string(L);
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    std::printf("[dflash-nh] %d layers (H=%d I=%d Hq=%d Hkv=%d mask=%d %s) taps=[%s] (output of layer L) rope=plain%s "
+    std::printf("[dflash-nh] %d layers (H=%d I=%d Hq=%d Hkv=%d mask=%d %s) taps=[%s] (output of layer L) rope=%s "
                 "proj=fc-bf16,int8-vnni head=target-bf16 max_draft=%d in %.1f ms | drafter VRAM %.2f GiB\n",
                 cfg_.num_layers, cfg_.hidden_size, cfg_.intermediate_size, cfg_.num_heads, cfg_.num_kv_heads, cfg_.mask_token_id,
                 cfg_.causal ? "causal" : "non-causal", taps.c_str(),
-                cfg_.yarn_listed ? " (config YaRN not applied)" : "", kMaxDraft, ms,
+                rope_desc_.c_str(), kMaxDraft, ms,
                 (l0_.alloc_device_bytes_ - vram_before) / 1073741824.0);
 }
 
@@ -134,7 +134,22 @@ void NemotronHDFlashDrafter::load_weights(const std::string& draft_dir) {
     }
     fc_ = upload_bf16(l0_, expect_bf16(st, "fc.weight", {H, n_taps_ * H}));
     embed_ = upload_bf16(l0_, expect_bf16(st, "embed_tokens.weight", {V, H}));
-    hidden_norm_w_ = upload_bf16(l0_, expect_bf16(st, "hidden_norm.weight", {H}));
+    const TensorView* hn = &expect_bf16(st, "hidden_norm.weight", {H});
+    const TensorView* qn0 = &expect_bf16(st, "layers.0.self_attn.q_norm.weight", {D});
+    const TensorView* kn0 = &expect_bf16(st, "layers.0.self_attn.k_norm.weight", {D});
+    const uint64_t fp = nh_dflash_norm_fingerprint({{hn->data, hn->nbytes}, {qn0->data, qn0->nbytes}, {kn0->data, kn0->nbytes}});
+    char fps[24];
+    std::snprintf(fps, sizeof fps, "%016llx", (unsigned long long)fp);
+    if (const char* name = nh_dflash_apply_plain_rope_override(cfg_, fp)) {
+        rope_desc_ = std::string("plain (config YaRN not applied: ") + name + ", weights " + fps + ")";
+    } else if (cfg_.rope_type == "yarn") {
+        char b[96];
+        std::snprintf(b, sizeof b, "yarn x%.0f attn_factor=%.4f (weights %s)", cfg_.yarn_factor, cfg_.attention_factor, fps);
+        rope_desc_ = b;
+    } else {
+        rope_desc_ = "plain";
+    }
+    hidden_norm_w_ = upload_bf16(l0_, *hn);
     final_norm_w_ = upload_bf16(l0_, expect_bf16(st, "norm.weight", {H}));
     layers_.resize((size_t)cfg_.num_layers);
     for (int l = 0; l < cfg_.num_layers; ++l) {
@@ -256,7 +271,7 @@ void NemotronHDFlashDrafter::propose(int anchor_tok, int anchor_pos, int K, int*
     const int B = 1 + K;
     const int H = cfg_.hidden_size, I = cfg_.intermediate_size, Hq = cfg_.num_heads, Hkv = cfg_.num_kv_heads;
     const int G = Hq / Hkv, V = cfg_.vocab_size;
-    const float attn_scale = 1.0f / std::sqrt((float)cfg_.head_dim);
+    const float attn_scale = cfg_.attention_factor * cfg_.attention_factor / std::sqrt((float)cfg_.head_dim);
     const int window = target_.max_seq_ + 64;  // every context key
 
     h_anchor_[0] = anchor_pos;
