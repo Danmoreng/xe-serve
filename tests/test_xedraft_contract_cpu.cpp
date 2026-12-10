@@ -419,12 +419,84 @@ static void test_adaptive_u() {
     }
 }
 
+// ---------------------------------------------------------------- 6. Device-side UE bitmap popcount & replay-safe zeroing
+static void test_ue_bitmap_popcount() {
+    constexpr int kLayers = 40;
+    std::vector<uint32_t> bm((size_t)kLayers * kUeBitmapWordsPerLayer, 0u);
+
+    // Empty bitmap: active_layers = 0, min/max/sum/mean = 0.
+    {
+        const UeBitmapSummary s = ue_bitmap_popcount_and_clear(bm.data(), kLayers);
+        check(s.sum == 0 && s.min_u == 0 && s.max_u == 0 && s.active_layers == 0 && s.rounded_mean() == 0,
+              "ue_bitmap: empty bitmap returns zero summary");
+    }
+
+    // Step 1: 40 layers, E=512 (covering both Qwen4 E=256 and Flash-Next E=512 word boundaries),
+    // duplicates within layer + out-of-range guards, verify exact match against host unique count + full zeroing.
+    {
+        std::mt19937 rng(20261210u);
+        uint32_t exp_sum = 0, exp_min = 9999u, exp_max = 0;
+        for (int l = 0; l < kLayers; ++l) {
+            const int E = (l & 1) ? 512 : 256;
+            std::vector<int> ids;
+            std::vector<uint8_t> seen((size_t)E, 0);
+            uint32_t uniq = 0;
+            // Include boundary ids 0, 31, 32, E-1 and duplicates plus out-of-range guards.
+            const int fixed[] = {0, 31, 32, E - 1, 31, 0, -1, E, 999};
+            for (int v : fixed) {
+                ids.push_back(v);
+                if (v >= 0 && v < E && !seen[(size_t)v]) { seen[(size_t)v] = 1; ++uniq; }
+            }
+            for (int j = 0; j < 24; ++j) {
+                const int e = (int)(rng() % (unsigned)E);
+                ids.push_back(e);
+                if (!seen[(size_t)e]) { seen[(size_t)e] = 1; ++uniq; }
+            }
+            // Mark in two slices (simulating multi-slot slice union via atomic_or).
+            const int mid = (int)ids.size() / 2;
+            ue_bitmap_mark_layer(bm.data(), l, ids.data(), mid, E);
+            ue_bitmap_mark_layer(bm.data(), l, ids.data() + mid, (int)ids.size() - mid, E);
+            exp_sum += uniq;
+            exp_min = std::min(exp_min, uniq);
+            exp_max = std::max(exp_max, uniq);
+        }
+        const UeBitmapSummary s1 = ue_bitmap_popcount_and_clear(bm.data(), kLayers);
+        const int exp_mean = (int)((exp_sum + (uint32_t)kLayers / 2u) / (uint32_t)kLayers);
+        check(s1.sum == exp_sum && s1.min_u == exp_min && s1.max_u == exp_max &&
+                  s1.active_layers == (uint32_t)kLayers && s1.rounded_mean() == exp_mean,
+              "ue_bitmap: exact popcount, min, max, active_layers and rounded_mean across 40 layers (E=256/512)");
+
+        bool all_zero = true;
+        for (uint32_t w : bm) all_zero = all_zero && (w == 0u);
+        check(all_zero, "ue_bitmap: popcount_and_clear zeroes every word for replay safety");
+    }
+
+    // Step 2 (replayed command list): only a subset of layers active (e.g., PP stage or sparse MoE layers);
+    // zero residual contamination from Step 1.
+    {
+        const int l0_ids[] = {5, 5, 12, 255};          // 3 unique
+        const int l7_ids[] = {0, 1, 2, 3, 4, 5, 6, 7}; // 8 unique
+        const int l39_ids[] = {511, 511, 510, 0, 64};  // 4 unique
+        ue_bitmap_mark_layer(bm.data(), 0, l0_ids, 4, 256);
+        ue_bitmap_mark_layer(bm.data(), 7, l7_ids, 8, 256);
+        ue_bitmap_mark_layer(bm.data(), 39, l39_ids, 5, 512);
+        const UeBitmapSummary s2 = ue_bitmap_popcount_and_clear(bm.data(), kLayers);
+        // sum = 3 + 8 + 4 = 15, active_layers = 3, rounded_mean = (15 + 1) / 3 = 5, min = 3, max = 8.
+        check(s2.sum == 15 && s2.min_u == 3 && s2.max_u == 8 && s2.active_layers == 3 && s2.rounded_mean() == 5,
+              "ue_bitmap: second replay has zero step-1 leakage and handles partial active layers");
+        const UeBitmapSummary s3 = ue_bitmap_popcount_and_clear(bm.data(), kLayers);
+        check(s3.sum == 0 && s3.active_layers == 0 && s3.min_u == 0 && s3.max_u == 0,
+              "ue_bitmap: back-to-back clear without marks stays clean zero");
+    }
+}
+
 int main() {
     test_config();
     test_slots();
     test_head();
     test_trees();
     test_adaptive_u();
+    test_ue_bitmap_popcount();
     std::printf("%s (%d failures)\n", g_fail ? "FAILED" : "ALL PASS", g_fail);
     return g_fail ? 1 : 0;
 }

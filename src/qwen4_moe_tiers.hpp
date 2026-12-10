@@ -74,7 +74,8 @@ struct MoeColdRow {
 class MoeHostTier {
 public:
     MoeHostTier(int n_keys, int n_slots)
-        : slot_of_key_(n_keys, -1), key_of_slot_(n_slots, -1), prev_(n_slots, -1), next_(n_slots, -1), pin_(n_slots, 0) {
+        : slot_of_key_(n_keys, -1), key_of_slot_(n_slots, -1), prev_(n_slots, -1), next_(n_slots, -1),
+          pin_(n_slots, 0), hold_(n_slots, 0) {
         if (n_keys <= 0 || n_slots <= 0) throw std::invalid_argument("MoeHostTier: needs keys and slots");
         for (int s = 0; s < n_slots; ++s) push_tail(s);
     }
@@ -84,6 +85,7 @@ public:
         std::fill(prev_.begin(), prev_.end(), -1);
         std::fill(next_.begin(), next_.end(), -1);
         std::fill(pin_.begin(), pin_.end(), 0);
+        std::fill(hold_.begin(), hold_.end(), 0);
         resident_ = 0;
         head_ = tail_ = -1;
         for (int s = 0; s < slots(); ++s) push_tail(s);
@@ -93,10 +95,17 @@ public:
     int key_of(int slot) const { return key_of_slot_.at(slot); }
     void touch(int slot) { unlink(slot); push_tail(slot); }
     void pin(int slot, uint64_t epoch) { pin_.at(slot) = epoch; }
-    // Oldest slot not pinned by `epoch`; its previous key is unmapped. -1 when every slot is pinned.
+    void acquire_hold(int slot) { ++hold_.at(slot); }
+    void release_hold(int slot) {
+        uint32_t& h = hold_.at(slot);
+        if (h == 0) throw std::logic_error("MoeHostTier::release_hold: hold underflow");
+        --h;
+    }
+    uint32_t hold_count(int slot) const { return hold_.at(slot); }
+    // Oldest slot not pinned by `epoch` and not externally held; its previous key is unmapped. -1 when every slot is pinned/held.
     int take_victim(uint64_t epoch) {
         for (int s = head_; s >= 0; s = next_[s]) {
-            if (pin_[s] == epoch) continue;
+            if (pin_[s] == epoch || hold_[s] > 0) continue;
             if (key_of_slot_[s] >= 0) { slot_of_key_[key_of_slot_[s]] = -1; key_of_slot_[s] = -1; --resident_; }
             return s;
         }
@@ -139,6 +148,7 @@ public:
 private:
     std::vector<int> slot_of_key_, key_of_slot_, prev_, next_;
     std::vector<uint64_t> pin_;
+    std::vector<uint32_t> hold_;
     int resident_ = 0;
     int head_ = -1, tail_ = -1;
     void unlink(int s) {
@@ -568,6 +578,26 @@ public:
         drain_io_noexcept();
         host_.reset();
         epoch_ = 0;
+    }
+
+    // Pins a resident Tier-2 host slot for asynchronous CPU cold-expert reads so concurrent
+    // prepare_decode() calls cannot evict it until release_tier2_hold(out_slot) is called.
+    // Returns false (without mutating Tier-2) when (layer, expert) is not resident in Tier-2.
+    bool try_acquire_tier2(int layer, int expert, const uint8_t** out, int& out_slot) {
+        const int s = host_.lookup(layer * E_ + expert);
+        if (s < 0) {
+            out_slot = -1;
+            return false;
+        }
+        host_.touch(s);
+        host_.acquire_hold(s);
+        fill_out(layer, expert, slot_base(s), out);
+        out_slot = s;
+        return true;
+    }
+
+    void release_tier2_hold(int slot) {
+        if (slot >= 0) host_.release_hold(slot);
     }
 
     // Decode prepare: tier-2 hits are valid immediately (`ready[i] = 1`); misses take unpinned victims and their jobs

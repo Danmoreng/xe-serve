@@ -14,6 +14,7 @@
 #include "qwen4_idx_rows.hpp"
 #include "qwen4_kv_layout.hpp"
 #include "qwen4_mlp_geometry.hpp"
+#include "qwen4_moe_cpu_cold.hpp"
 #include "qwen4_moe_residency.hpp"
 #include "qwen4_moe_route_order.hpp"
 #include "qwen4_moe_route_dump.hpp"
@@ -710,8 +711,12 @@ public:
     ze_kernel_handle_t k_moe_w4a8_tile128_ = nullptr;
     ze_kernel_handle_t k_moe_bscatter_ = nullptr;
     ze_kernel_handle_t k_moe_actq8_ = nullptr;
+    ze_kernel_handle_t k_res_add_ = nullptr;
+    ze_kernel_handle_t k_ue_mark_bitmap_ = nullptr;
+    ze_kernel_handle_t k_ue_popcount_clear_ = nullptr;
 
     std::unordered_map<int, void*> signs_by_k_;
+    std::unordered_map<int, std::vector<int8_t>> host_signs_by_k_;
     void* lm_head_bf16_ = nullptr;   // [V, 2048] BF16 (exact target!)
     void* lm_head_i8_w_  = nullptr;
     void* lm_head_i8_sc_ = nullptr;
@@ -1057,6 +1062,7 @@ public:
     void poison_for_teardown() noexcept {
         fatal_dma_fault_ = true;
         l0_.dma_fault_poisoned_ = true;
+        if (cpu_cold_pool_) { cpu_cold_pool_->drain_noexcept(); (void)cpu_cold_pool_.release(); }
         if (moe_tier_) { moe_tier_->drain_io_noexcept(); (void)moe_tier_.release(); }
         if (logits_d2h_stage_) {
             (void)logits_d2h_stage_.release();
@@ -1133,14 +1139,19 @@ public:
     uint64_t moe_pinned_bytes_ = 0, moe_slot_vram_bytes_ = 0;
     void* d_slot_ids_ = nullptr;          // [P_max] I32: slot id per routed pair (replaces d_topk_ids_ for the routed kernels)
     int*  h_topk_ids_ = nullptr;          // pinned [P_max] router ids, read back after the router
-    int*  h_ue_ids_ = nullptr;            // opt-in [num_layers * max_decode_batch * top_k] per-layer router snapshots
-    std::vector<uint8_t> ue_seen_;        // one byte per model layer for the active forward pass
-    // XE_LOG_UNIQUE_EXPERTS=1 or XE_ADAPTIVE_K_U=1: read back the router ids of each decode/verify forward. Off: no
-    // readback or sync. ue_print_ (XE_LOG_UNIQUE_EXPERTS=1 only) prints one [MoE-U] line per forward.
+    int*  h_ue_ids_ = nullptr;            // opt-in [num_layers * max_decode_batch * top_k] per-layer router snapshots (XE_LOG_UNIQUE_EXPERTS=1)
+    void* d_ue_bitmap_ = nullptr;         // device [num_layers, 16] uint32 bitset (512 bits/layer, replay-safe self-clearing)
+    void* d_ue_out_ = nullptr;            // device [4] uint32: {sum, min, max, active_layers} (16 bytes)
+    uint32_t* h_ue_out_ = nullptr;        // pinned [4] uint32: 16-byte D2H readback per forward (XE_ADAPTIVE_K_U=1)
+    std::vector<uint8_t> ue_seen_;        // one byte per model layer for the active forward pass (host dump mode)
+    // XE_LOG_UNIQUE_EXPERTS=1: host per-layer router readback + [MoE-U] log (disables graph replay).
+    // XE_ADAPTIVE_K_U=1 alone: device-side 16-byte bitmap popcount + self-clear (keeps graph replay ON).
     bool ue_collect_ = false;
     bool ue_print_ = false;
+    bool ue_device_count_ = false;
     int ue_last_mean_ = 0, ue_last_min_ = 0, ue_last_max_ = 0, ue_last_layers_ = 0;
     void ue_reset_forward();
+    void ue_enqueue_popcount_clear();
     void ue_finish_forward(int M, bool is_verify);
     int*  h_slot_ids_ = nullptr;          // pinned [P_max]
     int*  h_moe_perm_ = nullptr;          // pinned [P_max] prefill: sorted row -> pair
@@ -1148,6 +1159,28 @@ public:
     int*  h_moe_nt_ = nullptr;            // pinned [64] prefill: tiles per wave
     std::vector<MoeWave> moe_waves_;
     MoeRouteDump moe_route_dump_;         // XE_MOE_ROUTE_DUMP=<path>: router ids per decode step and layer (off: one bool test per layer)
+
+    // Breakthrough L1: Opt-in CPU+GPU hybrid cold-expert MoE (XE_MOE_CPU_COLD=1|fast, default OFF).
+    // Declared after moe_tier_ so cpu_cold_pool_ shuts down before moe_tier_ and l0_ tear down.
+    struct MoeCpuColdLayerMap {
+        int gu_w = -1, gu_u = -1, gu_d = -1, gu_b = -1;
+        int dn_w = -1, dn_u = -1, dn_d = -1, dn_b = -1;
+        int gu_bits = 4, dn_bits = 4;
+        bool eligible = false;
+        const int8_t* ed_signs = nullptr;
+    };
+    CpuColdMoeConfig moe_cpu_cold_cfg_;
+    bool moe_cpu_cold_on_ = false;
+    bool moe_cpu_cold_active_ = false;
+    std::vector<MoeCpuColdLayerMap> moe_cpu_cold_layers_;
+    std::vector<int> moe_cpu_cold_t2_holds_;
+    CpuColdMissTracker moe_cpu_cold_tracker_;
+    CpuColdStats moe_cpu_cold_stats_;
+    uint16_t* h_cpu_x_rot_   = nullptr;   // pinned cached [cpu_max_m, H] BF16
+    float*    h_cpu_topk_w_  = nullptr;   // pinned cached [cpu_max_m * top_k] FP32
+    uint16_t* h_cpu_moe_out_ = nullptr;   // pinned cached [cpu_max_m, H] BF16
+    void*     d_cpu_moe_out_ = nullptr;   // device [cpu_max_m, H] BF16
+    std::unique_ptr<CpuColdMoePool> cpu_cold_pool_;
 
     // Async Tier-2 prefix-cache capture (Issue #34): D2D stage mutable recurrent states (~68 MiB) on CCS,
     // then stream mutable + append-only [0..len) KV via BCS DMA into pinned host RAM in parallel with decode.
@@ -1388,13 +1421,16 @@ private:
     // shared expert -> moe_cache_route_finish (wait that event only, plan, copies, slot ids) -> wait_loads -> routed.
     // Same kernels on the same inputs in both orders (src/qwen4_moe_route_order.hpp).
     void init_moe_cache();
-    void moe_cache_route(const Q4LayerWeights& lw, int M, bool defer_loads = false);
+    void moe_cache_route(const Q4LayerWeights& lw, int M, bool defer_loads = false, bool cpu_cold = false);
     // Overlapped order (XE_MOE_ROUTE_OVERLAP=1): _begin queues the ids D2H plus a barrier event, the caller queues the
     // slot-independent shared expert, _finish waits for that event only, plans, issues the copies and uploads slot ids.
-    void moe_cache_route_begin(const Q4LayerWeights& lw, int M);
-    void moe_cache_route_finish(const Q4LayerWeights& lw, int M);
-    void moe_cache_plan_decode(const Q4LayerWeights& lw, int M, bool defer_loads, std::chrono::steady_clock::time_point t0,
+    void moe_cache_route_begin(const Q4LayerWeights& lw, int M, bool cpu_cold = false);
+    void moe_cache_route_finish(const Q4LayerWeights& lw, int M, bool cpu_cold = false);
+    void moe_cache_plan_decode(const Q4LayerWeights& lw, int M, bool defer_loads, bool cpu_cold,
+                               std::chrono::steady_clock::time_point t0,
                                std::chrono::steady_clock::time_point t1);
+    void moe_cpu_cold_finish(void* out, int M, int H);
+    void moe_cpu_cold_release_holds_noexcept() noexcept;
     void moe_cache_flush_deferred_loads();
     void moe_cache_wait_loads();
     void check_not_poisoned() const;

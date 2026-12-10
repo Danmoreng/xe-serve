@@ -73,6 +73,7 @@ SUITES = [
     cpp("test_m16_single_pass_cpu"),
     cpp("test_manifold_kv_cpu"),
     cpp("test_moe_bucket_cpu"),
+    cpp("test_moe_cpu_cold_cpu", flags=PTHREAD),
     cpp("test_moe_residency_cpu"),
     cpp("test_moe_tiers_cpu", flags=["-pthread"]),
     cpp("test_moe_tile256_epilogue_cpu", flags=["-ffp-contract=off"]),

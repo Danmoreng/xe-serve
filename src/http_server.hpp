@@ -106,6 +106,10 @@ struct HttpServerConfig {
     double keep_alive_idle_seconds = 15.0;
     double request_timeout_seconds = 300.0;
     xe2::SamplingParams default_sampling;
+    // Model-card top_k from generation_config.json (preserved even when the server starts with --greedy
+    // so OpenAI HTTP requests that raise temperature > 0 without setting top_k inherit the model card's
+    // top_k for fast exact GPU top-64 DFlash-2, while explicit top_k=0 requests are never distorted).
+    int model_card_top_k = 0;
     bool default_thinking = true;
     ThinkEffort default_reasoning_effort = ThinkEffort::High;
     int default_thinking_token_budget = -1;

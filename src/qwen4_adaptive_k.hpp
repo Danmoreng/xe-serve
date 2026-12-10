@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -27,6 +28,61 @@ inline bool adaptive_k_u_enabled() {
 inline double expected_unique_experts(int m, int e = 256, int k = 8) {
     if (m < 1 || e < 1 || k < 1 || k > e) return 0.0;
     return (double)e * (1.0 - std::pow(1.0 - (double)k / (double)e, (double)m));
+}
+
+// Device-side 16-byte unique-expert bitmap contract (mirrors qwen4_ue_mark_bitmap + qwen4_ue_popcount_clear).
+// Each layer occupies 16 uint32 words = 512 bits (covers E <= 512: Qwen4 E=256, Flash-Next E=512).
+// Popcount-and-clear zeroes the bitmap in place so recorded command lists are 100% replay-safe.
+inline constexpr int kUeBitmapWordsPerLayer = 16;
+inline constexpr int kUeBitmapMaxExperts = kUeBitmapWordsPerLayer * 32;
+
+struct UeBitmapSummary {
+    uint32_t sum = 0;
+    uint32_t min_u = 0;
+    uint32_t max_u = 0;
+    uint32_t active_layers = 0;
+
+    int rounded_mean() const noexcept {
+        if (active_layers == 0) return 0;
+        return static_cast<int>((static_cast<uint64_t>(sum) + active_layers / 2u) / active_layers);
+    }
+};
+
+inline void ue_bitmap_mark_layer(uint32_t* bitmap, int layer, const int* topk_ids, int P, int E) noexcept {
+    if (!bitmap || !topk_ids || layer < 0 || P <= 0 || E <= 0) return;
+    const int cap = std::min(E, kUeBitmapMaxExperts);
+    uint32_t* row = bitmap + static_cast<size_t>(layer) * kUeBitmapWordsPerLayer;
+    for (int i = 0; i < P; ++i) {
+        const int e = topk_ids[i];
+        if (e >= 0 && e < cap) {
+            row[e >> 5] |= (1u << (e & 31));
+        }
+    }
+}
+
+inline UeBitmapSummary ue_bitmap_popcount_and_clear(uint32_t* bitmap, int num_layers) noexcept {
+    UeBitmapSummary out{};
+    if (!bitmap || num_layers <= 0) return out;
+    uint32_t umin = 0xFFFFFFFFu;
+    for (int layer = 0; layer < num_layers; ++layer) {
+        uint32_t* row = bitmap + static_cast<size_t>(layer) * kUeBitmapWordsPerLayer;
+        uint32_t u = 0;
+        for (int w = 0; w < kUeBitmapWordsPerLayer; ++w) {
+            const uint32_t bits = row[w];
+            if (bits != 0u) {
+                u += static_cast<uint32_t>(std::popcount(bits));
+                row[w] = 0u;
+            }
+        }
+        if (u > 0u) {
+            out.sum += u;
+            umin = std::min(umin, u);
+            out.max_u = std::max(out.max_u, u);
+            out.active_layers += 1u;
+        }
+    }
+    out.min_u = (out.active_layers > 0u) ? umin : 0u;
+    return out;
 }
 
 // T = 1 softmax probability of the best finite score in a DFlash-2 selector row: the drafter's own

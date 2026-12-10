@@ -3391,10 +3391,17 @@ private:
                     const bool want_mtp = (!drafters_[0] && spec_ok && !job->req.sampling.reports_logprobs() &&
                                            mtp_k_ > 0 && engine_.cfg_.has_mtp);
                     const auto& sampling = job->req.sampling;
-                    // Structured requests verify on full-vocab rows against greedy drafts, so any top_k is exact.
-                    const bool want_dflash = drafters_[0] && spec_ok && !sampling.reports_logprobs() &&
-                        (job->req.structured || !sampling.needs_cpu_selection() || sampling.has_penalties() ||
-                         sampling.uses_gpu_topk());
+                    // Every non-logprobs request (including explicit top_k=0 or top_k>64) stays on DFlash-2:
+                    // uses_gpu_topk() uses the fast GPU top-64 path; full_vocab uses exact full-vocab Leviathan
+                    // rejection sampling (verify_draft_token_dist) with zero distribution distortion.
+                    const bool want_dflash = drafters_[0] && spec_ok && !sampling.reports_logprobs();
+                    if (want_dflash && !job->req.structured && sampling.temperature > 0.0f &&
+                        !sampling.has_penalties() && !sampling.uses_gpu_topk()) {
+                        std::fprintf(stderr,
+                            "[dflash] note: sampled HTTP request has top_k=%d (outside GPU top-64 fast path); "
+                            "verifying via exact full-vocab Leviathan rejection sampling (pass top_k in 1..64 for fast GPU top-k)\n",
+                            sampling.top_k);
+                    }
                     const bool pc_on = prefix_cache_ && prefix_cache_->enabled();
                     try {
                         job->vision = Qwen4PromptVision(vision_encoder_, job->req.prompt_ids, job->req.images);
@@ -4765,7 +4772,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
     const bool do_sample = sp.needs_cpu_selection() || io.structured != nullptr;
     const bool use_gpu_topk = sp.uses_gpu_topk() && !io.structured;
     const xe2::SamplingParams draft_sp = xe2::structured_draft_sampling(sp, io.structured);
-    if (!io.structured && sp.temperature > 0.0f && !sp.has_penalties() && (sp.top_k < 1 || sp.top_k > 64)) {
+    if (!io.quiet && !io.structured && sp.temperature > 0.0f && !sp.has_penalties() && (sp.top_k < 1 || sp.top_k > 64)) {
         throw std::runtime_error("DFlash-2 sampled decoding needs top_k in 1..64 (got " + std::to_string(sp.top_k) +
                                  "): drafts are verified against the exact GPU top-64 list. Use greedy or set top_k");
     }
@@ -5453,15 +5460,17 @@ static int run_qwen4_any(EngineT& engine, xe2::Qwen4DFlash2Drafter* dflash, int 
                          int system_prefix_tokens = 0,
                          int prefill_layer_slice = 0) {
     // CLI fails closed in run_main if --dflash has sampled top_k outside 1..64.
-    // For HTTP requests (io.quiet) where OpenAI clients omit top_k (top_k == 0), fall back cleanly to non-spec decode.
-    const bool http_unsupp_topk = io.quiet && !io.structured && sp.temperature > 0.0f && !sp.has_penalties() && (sp.top_k < 1 || sp.top_k > 64);
-    if (dflash && http_unsupp_topk) {
-        static std::atomic<bool> logged_topk_fb{false};
-        if (!logged_topk_fb.exchange(true)) {
-            std::fprintf(stderr, "[dflash] note: sampled HTTP request has top_k=%d (DFlash sampling supports 1..64); falling back to serial decode for this request\n", sp.top_k);
-        }
+    // For HTTP requests (io.quiet) that explicitly pass top_k=0 or top_k>64, stay on DFlash-2 using
+    // exact full-vocab Leviathan rejection sampling (never silently falling back to serial decode or
+    // distorting the requested distribution), and log a per-request note.
+    if (dflash && io.quiet && !io.structured && sp.temperature > 0.0f && !sp.has_penalties() &&
+        !sp.reports_logprobs() && (sp.top_k < 1 || sp.top_k > 64)) {
+        std::fprintf(stderr,
+            "[dflash] note: sampled HTTP request has top_k=%d (outside GPU top-64 fast path); "
+            "verifying via exact full-vocab Leviathan rejection sampling (pass top_k in 1..64 for fast GPU top-k)\n",
+            sp.top_k);
     }
-    if (dflash && !http_unsupp_topk && xe2::structured_spec_allowed(io.structured) && !sp.reports_logprobs()) {
+    if (dflash && xe2::structured_spec_allowed(io.structured) && !sp.reports_logprobs()) {
         return run_qwen4_dflash2_session(engine, *dflash, prompt, prefill_chunk, max_tokens, dflash_k, suffix_k,
                                          stop_on_eos, eos_ids, sp, dump_logits_path, io, prefix_cache, live_state,
                                          vision, system_prefix_tokens, prefill_layer_slice);
@@ -6680,6 +6689,7 @@ static int run_main(int argc, char** original_argv) {
     }
 
     xe2::SamplingParams sp = load_model_card_sampling(model_dir);
+    const int model_card_top_k = sp.top_k;
     sp.seed = seed;
     xe2::copy_sampling_filters(cli_sampling, sp);
     if (force_greedy) { sp.temperature = 0.0f; sp.top_p = 1.0f; sp.top_k = 0; }
@@ -6821,6 +6831,7 @@ static int run_main(int argc, char** original_argv) {
             hcfg.keep_alive_idle_seconds = keep_alive_timeout_s;
             hcfg.request_timeout_seconds = request_timeout_s;
             hcfg.default_sampling = sp;
+            hcfg.model_card_top_k = model_card_top_k;
             hcfg.default_thinking = enable_thinking;
             hcfg.default_reasoning_effort = default_reasoning_effort;
             hcfg.default_thinking_token_budget = thinking_token_budget;
@@ -6995,6 +7006,7 @@ static int run_main(int argc, char** original_argv) {
         hc.keep_alive_idle_seconds = keep_alive_timeout_s;
         hc.request_timeout_seconds = request_timeout_s;
         hc.default_sampling = sp;
+        hc.model_card_top_k = model_card_top_k;
         hc.default_thinking = (model_type != "gemma4") ? enable_thinking : false;
         hc.default_reasoning_effort = hc.default_thinking ? default_reasoning_effort : ThinkEffort::Off;
         hc.default_thinking_token_budget = thinking_token_budget;

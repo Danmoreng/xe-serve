@@ -1074,7 +1074,7 @@ std::string json_number_text(const JsonVal& v) {
 // Applies per-request sampling overrides. Returns false (with a client-facing reason) on values the
 // sampler could not honour, instead of silently substituting a different distribution.
 bool parse_sampling_overrides(const JsonVal& body, const xe2::SamplingParams& defaults, xe2::SamplingParams& s,
-                              std::string& err) {
+                              std::string& err, int model_card_top_k = 0) {
     s = defaults;
     for (const char* key : {"temperature", "top_p", "top_k", "seed"}) {
         if (!check_optional_number(body, key, err)) return false;
@@ -1102,12 +1102,17 @@ bool parse_sampling_overrides(const JsonVal& body, const xe2::SamplingParams& de
         s.top_p = (float)p;
         if (s.top_p == 0.0f) s.top_p = 0.01f; // 0 keeps only the most likely token; the sampler needs a positive mass
     }
-    if (body.has("top_k") && body.at("top_k").type == JsonVal::Number) {
+    const bool explicit_top_k = body.has("top_k") && body.at("top_k").type == JsonVal::Number;
+    if (explicit_top_k) {
         int64_t k = body.at("top_k").as_int(defaults.top_k);
         // Out-of-int values used to wrap through the (int) cast (2^32 became 0 = "disabled").
         if (k < 0) k = 0;
         if (k > 2147483647LL) k = 2147483647LL;
         s.top_k = (int)k;
+    } else if (s.temperature > 0.0f && s.top_k == 0 && model_card_top_k > 0) {
+        // OpenAI clients omit top_k; inherit the model-card top_k when sampling is enabled and the
+        // server default had top_k=0 (e.g. started with --greedy), never altering explicit top_k=0.
+        s.top_k = model_card_top_k;
     }
     if (!xe2::parse_sampling_filters(body, s, err)) return false;
     if (body.has("typical_p") && body.at("typical_p").type != JsonVal::Null) {
@@ -1536,7 +1541,7 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
         return false;
     }
     greq.max_tokens = (max_tok64 > (int64_t)avail) ? avail : (int)max_tok64;
-    if (!parse_sampling_overrides(jbody, cfg.default_sampling, greq.sampling, e.message) ||
+    if (!parse_sampling_overrides(jbody, cfg.default_sampling, greq.sampling, e.message, cfg.model_card_top_k) ||
         !xe2::parse_logprobs(jbody, is_chat, greq.sampling, e.message)) return false;
     if (!parse_stop_strings(jbody, greq.stop_strings, e.message)) return false;
     greq.stop_on_eos = true;

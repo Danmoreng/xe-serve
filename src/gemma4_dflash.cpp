@@ -78,6 +78,15 @@ Gemma4DFlashDrafter::Gemma4DFlashDrafter(Gemma4Engine& target, const std::string
     b16_ = ds_env.b16;
     kv_i8_ = ds_env.kv_i8;
     m16_proj_ = dspine_m16_proj_enabled();
+    if (const char* e = std::getenv("XE_G4DF_NO_XMX_ATTN")) {
+        const std::string v(e);
+        if (v.empty() || v == "0") use_xmx_attn_ = true;
+        else if (v == "1") use_xmx_attn_ = false;
+        else g4df_fail("XE_G4DF_NO_XMX_ATTN must be 0 or 1 (got '" + v + "')");
+    }
+    if (kv_i8_ && !use_xmx_attn_) {
+        g4df_fail("XE_DF_KV_INT8=1 requires XMX block attention (cannot combine with XE_G4DF_NO_XMX_ATTN=1)");
+    }
     if (const char* e = std::getenv("XE_G4DF_BLOCK")) {
         const std::string v(e);
         const bool digits = !v.empty() && v.size() <= 2 && std::all_of(v.begin(), v.end(), [](char c) { return c >= '0' && c <= '9'; });
@@ -114,9 +123,12 @@ Gemma4DFlashDrafter::Gemma4DFlashDrafter(Gemma4Engine& target, const std::string
                 cfg_.block_size, cfg_.mask_token_id, kinds.c_str(), taps.c_str(), cfg_.input_embedding_scale,
                 cfg_.final_logit_softcapping, draft_block_ ? std::to_string(draft_block_).c_str() : "1+K", ms,
                 (l0_.alloc_device_bytes_ - vram_before) / 1073741824.0);
-    if (b16_ || kv_i8_ || !cfg_.dspine_gate_tensor.empty() || draft_block_ > kDraftSliceRows) {
+    if (b16_ || kv_i8_ || !use_xmx_attn_ || !cfg_.dspine_gate_tensor.empty() || draft_block_ > kDraftSliceRows) {
+        const char* kv_mode = kv_i8_ ? "int8-xmx-m16"
+                            : (use_xmx_attn_ && (k_attn_m16_bf16_ != nullptr || k_attn_xmx_bf16_ != nullptr)
+                               ? "bf16-xmx" : "bf16-scalar");
         std::printf("[dflash-g4] opt-in: b16=%d kv=%s dspine=%s m16_proj=%d\n", b16_ ? 1 : 0,
-                    kv_i8_ ? "int8-xmx-m16" : "bf16",
+                    kv_mode,
                     cfg_.dspine_gate_tensor.empty() ? "off" : cfg_.dspine_gate_tensor.c_str(),
                     m16_proj_ ? 1 : 0);
     }
@@ -257,6 +269,13 @@ void Gemma4DFlashDrafter::load_kernels(const std::string& kernel_dir) {
         need(k_attn_m16_i8_, "q4df_block_attn_xmx_m16_i8kv");
         k_ctx_kv_dev_i8_ = l0_.try_get_kernel(mod_q4df_128_, "q4df_ctx_kv_norm_rope_store_dev_i8");
         need(k_ctx_kv_dev_i8_, "q4df_ctx_kv_norm_rope_store_dev_i8");
+    } else if (use_xmx_attn_) {
+        // Fail-safe lookup: older kernel packs fall back to scalar k_attn_split_ cleanly.
+        k_attn_xmx_bf16_ = l0_.try_get_kernel(mod_q4df_, "q4df_block_attn_xmx_bf16");
+        k_attn_m16_bf16_ = l0_.try_get_kernel(mod_q4df_, "q4df_block_attn_xmx_m16_bf16");
+        if (k_attn_xmx_bf16_ == nullptr && k_attn_m16_bf16_ == nullptr) {
+            use_xmx_attn_ = false;
+        }
     }
     if (!cfg_.dspine_gate_tensor.empty()) {
         k_add_rmsnorm_inj_ = l0_.try_get_kernel(mod_df2_, "dflash2_add_rmsnorm_inj_bf16");
@@ -508,10 +527,24 @@ void Gemma4DFlashDrafter::propose(int anchor_tok, int anchor_pos, int K, int* dr
                    d_qkv_, lw.q_norm, lw.k_norm, d_inv_freq_, d_q_, d_kb_, d_vb_, d_anchor_, Hq, Hkv, cfg_.rms_norm_eps);
         const int n_ctx = std::min(anchor_pos, lw.window - 1);
         const int splits = std::max(1, std::min(kMaxSplits, (n_ctx + B + 127) / 128));
+        const bool xmx_geom_ok = use_xmx_attn_ && cfg_.head_dim == 128 &&
+                                 Hkv > 0 && Hq == Hkv * G && G >= 1 && G <= 16 && B >= 1 && B <= 16;
         if (kv_i8_) {
             l0_.launch(k_attn_m16_i8_, (uint32_t)(Hkv * ((G + 7) / 8)), (uint32_t)splits, 1, 256, 1, 1,
                        d_q_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, d_kb_, d_vb_, d_part_o_, d_part_ml_,
                        d_anchor_, B, Hq, Hkv, lw.window, lw.ring_cap, lw.causal, attn_scale);
+        } else if (xmx_geom_ok && B > 8 && k_attn_m16_bf16_ != nullptr) {
+            l0_.launch(k_attn_m16_bf16_, (uint32_t)(Hkv * ((G + 7) / 8)), (uint32_t)splits, 1, 256, 1, 1,
+                       d_q_, lw.k_cache, lw.v_cache, d_kb_, d_vb_, d_part_o_, d_part_ml_, d_anchor_,
+                       B, Hq, Hkv, lw.window, lw.ring_cap, lw.causal, attn_scale);
+        } else if (xmx_geom_ok && B <= 8 && k_attn_xmx_bf16_ != nullptr) {
+            l0_.launch(k_attn_xmx_bf16_, (uint32_t)(Hkv * ((G + 7) / 8)), (uint32_t)splits, 1, 256, 1, 1,
+                       d_q_, lw.k_cache, lw.v_cache, d_kb_, d_vb_, d_part_o_, d_part_ml_, d_anchor_,
+                       B, Hq, Hkv, lw.window, lw.ring_cap, lw.causal, attn_scale);
+        } else if (xmx_geom_ok && k_attn_m16_bf16_ != nullptr) {
+            l0_.launch(k_attn_m16_bf16_, (uint32_t)(Hkv * ((G + 7) / 8)), (uint32_t)splits, 1, 256, 1, 1,
+                       d_q_, lw.k_cache, lw.v_cache, d_kb_, d_vb_, d_part_o_, d_part_ml_, d_anchor_,
+                       B, Hq, Hkv, lw.window, lw.ring_cap, lw.causal, attn_scale);
         } else {
             l0_.launch(k_attn_split_, (uint32_t)Hkv, (uint32_t)B, (uint32_t)splits, (uint32_t)(16 * G), 1, 1,
                        d_q_, lw.k_cache, lw.v_cache, d_kb_, d_vb_, d_part_o_, d_part_ml_, d_anchor_,

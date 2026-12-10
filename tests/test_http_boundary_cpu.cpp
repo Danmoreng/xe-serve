@@ -658,6 +658,58 @@ void test_auth_before_body(int port) {
     }
 }
 
+void test_http_topk_model_card_inheritance(int port) {
+    // Server started with --greedy (default_sampling: T=0, top_k=0) and model_card_top_k=20.
+    // 1. Default greedy request stays greedy (T=0, top_k=0).
+    {
+        const auto r = request(port, "/v1/completions", R"({"prompt":"a","stream":false})");
+        check(status_of(r) == "HTTP/1.1 200 OK", "greedy default returns 200", body_of(r));
+        std::lock_guard lock(g_backend.mu);
+        check(g_backend.last.sampling.temperature == 0.0f && g_backend.last.sampling.top_k == 0,
+              "greedy default keeps T=0 and top_k=0");
+    }
+    // 2. OpenAI client sets temperature>0 without top_k -> inherits model_card_top_k=20 (uses_gpu_topk=true).
+    {
+        const auto r = request(port, "/v1/completions", R"({"prompt":"a","temperature":0.7,"stream":false})");
+        check(status_of(r) == "HTTP/1.1 200 OK", "omitted top_k with T>0 returns 200", body_of(r));
+        std::lock_guard lock(g_backend.mu);
+        check(g_backend.last.sampling.top_k == 20 && g_backend.last.sampling.uses_gpu_topk(),
+              "omitted top_k with T>0 inherits model_card_top_k=20 (fast GPU top-k path)");
+    }
+    // 3. OpenAI client passes top_k:null with temperature>0 -> treated as omitted, inherits model_card_top_k=20.
+    {
+        const auto r = request(port, "/v1/completions", R"({"prompt":"a","temperature":0.8,"top_k":null,"stream":false})");
+        check(status_of(r) == "HTTP/1.1 200 OK", "null top_k with T>0 returns 200", body_of(r));
+        std::lock_guard lock(g_backend.mu);
+        check(g_backend.last.sampling.top_k == 20 && g_backend.last.sampling.uses_gpu_topk(),
+              "null top_k with T>0 inherits model_card_top_k=20");
+    }
+    // 4. Explicit top_k=0 with temperature>0 is NEVER distorted (preserved as 0 for exact full-vocab verification).
+    {
+        const auto r = request(port, "/v1/completions", R"({"prompt":"a","temperature":0.7,"top_k":0,"stream":false})");
+        check(status_of(r) == "HTTP/1.1 200 OK", "explicit top_k=0 with T>0 returns 200", body_of(r));
+        std::lock_guard lock(g_backend.mu);
+        check(g_backend.last.sampling.top_k == 0 && !g_backend.last.sampling.uses_gpu_topk(),
+              "explicit top_k=0 with T>0 is preserved untouched");
+    }
+    // 5. Explicit top_k=100 with temperature>0 is NEVER distorted.
+    {
+        const auto r = request(port, "/v1/completions", R"({"prompt":"a","temperature":0.7,"top_k":100,"stream":false})");
+        check(status_of(r) == "HTTP/1.1 200 OK", "explicit top_k=100 with T>0 returns 200", body_of(r));
+        std::lock_guard lock(g_backend.mu);
+        check(g_backend.last.sampling.top_k == 100 && !g_backend.last.sampling.uses_gpu_topk(),
+              "explicit top_k=100 with T>0 is preserved untouched");
+    }
+    // 6. Explicit temperature=0 keeps greedy top_k=0 even when model_card_top_k=20.
+    {
+        const auto r = request(port, "/v1/completions", R"({"prompt":"a","temperature":0.0,"stream":false})");
+        check(status_of(r) == "HTTP/1.1 200 OK", "explicit T=0 returns 200", body_of(r));
+        std::lock_guard lock(g_backend.mu);
+        check(g_backend.last.sampling.temperature == 0.0f && g_backend.last.sampling.top_k == 0,
+              "explicit T=0 stays greedy with top_k=0");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -718,6 +770,14 @@ int main() {
         HttpServerConfig cfg;
         cfg.kv_pool_capacity_tokens = [] { return 8; };
         with_server(tok, cfg, [](int port) { test_pool_capacity(port); });
+    }
+
+    {
+        HttpServerConfig cfg;
+        cfg.default_sampling.temperature = 0.0f;
+        cfg.default_sampling.top_k = 0;
+        cfg.model_card_top_k = 20;
+        with_server(tok, cfg, [](int port) { test_http_topk_model_card_inheritance(port); });
     }
 
     if (g_failures) {

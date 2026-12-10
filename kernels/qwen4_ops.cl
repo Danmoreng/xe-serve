@@ -12884,3 +12884,88 @@ kernel void q4_lora_lmhead_add_f32(
     if (rm > 6) lrow[(long)6 * V] = lrow[(long)6 * V] + scale * acc6;
     if (rm > 7) lrow[(long)7 * V] = lrow[(long)7 * V] + scale * acc7;
 }
+
+// Device-side unique-expert bitmap marker (XE_ADAPTIVE_K_U=1, replay-safe, 0-spill).
+// Marks each routed expert id in topk_ids[0..P-1] into bitmap[layer * 16 + (e >> 5)] via atomic_or.
+// Grid: (1, 1, 1), Local: (16, 1, 1) — 1 subgroup, supports up to 512 experts per layer.
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void qwen4_ue_mark_bitmap(
+    global const int* restrict topk_ids, // [P] routed expert ids for this layer
+    global uint*               bitmap,   // [num_layers, 16] uint32 bitset (512 bits/layer)
+    const int layer,
+    const int P,
+    const int E
+) {
+    const int lane = (int)get_local_id(0);
+    global uint* row = bitmap + (long)layer * 16;
+    for (int i = lane; i < P; i += 16) {
+        const int e = topk_ids[i];
+        if (e >= 0 && e < E && e < 512) {
+            atomic_or(row + (e >> 5), 1u << (e & 31));
+        }
+    }
+}
+
+// Device-side unique-expert bitmap popcount + self-clearing reduction (replay-safe, 0-spill).
+// Computes {sum, min, max, active_layers} into out[0..3] (16 bytes) and clears bitmap to 0.
+// Grid: (1, 1, 1), Local: (64, 1, 1) — handles arbitrary num_layers (loops by 64).
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void qwen4_ue_popcount_clear(
+    global uint* restrict bitmap,   // [num_layers, 16] uint32 bitset (cleared to 0 in place)
+    global uint* restrict out,      // [4] uint32: {sum, min, max, active_layers}
+    const int num_layers
+) {
+    const int lid  = (int)get_local_id(0);
+    const int sg   = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+
+    uint my_sum = 0u;
+    uint my_min = 0xFFFFFFFFu;
+    uint my_max = 0u;
+    uint my_cnt = 0u;
+
+    for (int layer = lid; layer < num_layers; layer += 64) {
+        global uint* row = bitmap + (long)layer * 16;
+        uint u = 0u;
+        #pragma unroll
+        for (int w = 0; w < 16; ++w) {
+            const uint bits = row[w];
+            if (bits != 0u) {
+                u += popcount(bits);
+                row[w] = 0u;
+            }
+        }
+        if (u > 0u) {
+            my_sum += u;
+            my_min = min(my_min, u);
+            my_max = max(my_max, u);
+            my_cnt += 1u;
+        }
+    }
+
+    const uint sg_sum = sub_group_reduce_add(my_sum);
+    const uint sg_min = sub_group_reduce_min(my_min);
+    const uint sg_max = sub_group_reduce_max(my_max);
+    const uint sg_cnt = sub_group_reduce_add(my_cnt);
+
+    local uint s_sum[4], s_min[4], s_max[4], s_cnt[4];
+    if (lane == 0) {
+        s_sum[sg] = sg_sum;
+        s_min[sg] = sg_min;
+        s_max[sg] = sg_max;
+        s_cnt[sg] = sg_cnt;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (lid == 0) {
+        const uint tot_sum = s_sum[0] + s_sum[1] + s_sum[2] + s_sum[3];
+        const uint tot_cnt = s_cnt[0] + s_cnt[1] + s_cnt[2] + s_cnt[3];
+        uint tot_min = min(min(s_min[0], s_min[1]), min(s_min[2], s_min[3]));
+        const uint tot_max = max(max(s_max[0], s_max[1]), max(s_max[2], s_max[3]));
+        if (tot_cnt == 0u) tot_min = 0u;
+        out[0] = tot_sum;
+        out[1] = tot_min;
+        out[2] = tot_max;
+        out[3] = tot_cnt;
+    }
+}

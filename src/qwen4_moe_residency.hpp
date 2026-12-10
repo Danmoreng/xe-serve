@@ -180,14 +180,29 @@ public:
     // Decode / verify step: P = M * top_k routed pairs (P <= 64). Hits are pinned first, then every miss takes a victim
     // that is not pinned. The caller issues plan.loads, uploads plan.slot_ids and runs the routed kernels on slot ids.
     MoeDecodePlan route_decode(int layer, const int32_t* ids, int P, int top_k, uint64_t clock) {
+        return route_decode_partial(layer, ids, nullptr, P, top_k, clock);
+    }
+
+    // Decode / verify step with optional per-pair skip mask (e.g. CPU-offloaded cold experts).
+    // Pairs with skip_pair[p] != 0 receive slot_ids[p] = -1 and cause zero VRAM evictions and zero BCS loads.
+    MoeDecodePlan route_decode_partial(int layer, const int32_t* ids, const uint8_t* skip_pair, int P, int top_k, uint64_t clock) {
         check_call(layer, ids, P, top_k);
         if (P > MoeDecodePlan::kMaxPairs) throw std::invalid_argument("MoeResidency::route_decode: more than 64 routed pairs");
         ++epoch_;
         uniq_.clear();
         for (int p = 0; p < P; ++p) {
+            if (skip_pair != nullptr && skip_pair[p] != 0) continue;
             const int e = ids[p];
             if (seen_[e] != epoch_) { seen_[e] = epoch_; uniq_.push_back(e); }
             last_[e] = p / top_k;
+        }
+        if (skip_pair != nullptr) {
+            for (int p = 0; p < P; ++p) {
+                if (skip_pair[p] != 0 && seen_[ids[p]] == epoch_) {
+                    throw std::logic_error("MoeResidency::route_decode_partial: inconsistent skip mask for expert " +
+                                           std::to_string(ids[p]));
+                }
+            }
         }
         std::stable_sort(uniq_.begin(), uniq_.end(), [&](int a, int b) { return last_[a] < last_[b]; });
         MoeDecodePlan plan;
@@ -213,7 +228,9 @@ public:
             stamp_[s] = stamp_of(clock, last_[e], layer);
             push_tail(layer, s);
         }
-        for (int p = 0; p < P; ++p) plan.slot_ids[p] = slot_of_[(size_t)layer * E_ + ids[p]];
+        for (int p = 0; p < P; ++p) {
+            plan.slot_ids[p] = (skip_pair != nullptr && skip_pair[p] != 0) ? -1 : slot_of_[(size_t)layer * E_ + ids[p]];
+        }
         return plan;
     }
 
