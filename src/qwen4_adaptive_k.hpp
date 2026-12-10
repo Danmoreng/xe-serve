@@ -5,9 +5,29 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
+#include <stdexcept>
+#include <string>
 
 namespace xe2 {
+
+// XE_ADAPTIVE_K_U: price verify rows by the expert union U(M) as well as by M. Unset, empty or "0": off (the
+// policy is the M-only policy, bit for bit). "1": on. Any other value stops startup.
+inline bool adaptive_k_u_enabled() {
+    const char* v = std::getenv("XE_ADAPTIVE_K_U");
+    if (v == nullptr || v[0] == '\0' || std::strcmp(v, "0") == 0) return false;
+    if (std::strcmp(v, "1") == 0) return true;
+    throw std::runtime_error("Fail-closed: XE_ADAPTIVE_K_U must be 0 or 1 (got '" + std::string(v) + "')");
+}
+
+// Expected distinct experts that m rows touch in one MoE layer when each row picks k of e experts uniformly at
+// random: e * (1 - (1 - k/e)^m). Qwen4 (e = 256, k = 8): U(1) = 8, U(4) = 30.5, U(8) = 57.4, U(16) = 102.
+inline double expected_unique_experts(int m, int e = 256, int k = 8) {
+    if (m < 1 || e < 1 || k < 1 || k > e) return 0.0;
+    return (double)e * (1.0 - std::pow(1.0 - (double)k / (double)e, (double)m));
+}
 
 // T = 1 softmax probability of the best finite score in a DFlash-2 selector row: the drafter's own
 // confidence in that step. 0 when no score is finite. Under greedy decoding the chosen candidate is the
@@ -50,6 +70,10 @@ public:
     //   1x : endpoints from M = 1 serial (8.3 ms wall) and M = 8 verify (13.6 ms GPU active); +0.85 ms/row.
     //   TP : 2x B70. Slope 0.27 ms per row from the M = 4 and M = 8 timestamp profiles. The M = 8 level is
     //        anchored on the 10.1 ms mean verify wall time of a K = 7 run, whose mix of M was not logged.
+    //
+    // Expert-union split (used only under XE_ADAPTIVE_K_U=1). The MoE part of the M = 16 prior is 67% on 1 GPU
+    // (about 15 of 22.4 ms: 102 experts x 40 layers x 1.93 MB at 520 GB/s) and 57.5% on TP = 2 (8.8 of 15.3 ms),
+    // both derived, not measured per M. Below M = 16 it follows the random-routing union U(M) / U(16).
     explicit Qwen4VerifyCost(int tp_world) : fixed_prior_(tp_world > 1 ? 1.5 : 1.7) {
         static constexpr double one[kBins] = {
             9.20, 10.00, 10.85, 11.70, 12.55, 13.40, 14.25,
@@ -60,9 +84,20 @@ public:
             10.45, 10.72, 10.99, 11.26, 11.53, 11.80, 12.07, 12.34
         };
         for (int i = 0; i < kBins; ++i) prior_[i] = ver_[i] = tp_world > 1 ? tp[i] : one[i];
+        moe_ref_ms_ = (tp_world > 1 ? 0.575 : 0.67) * prior_[kBins - 1];
     }
 
     // One step that recorded no command list: m_ver verify rows took verify_ms, the rest of the step fixed_ms.
+    // XE_ADAPTIVE_K_U=1 passes the step's locality rho = U_measured / U_random(m_ver): the sample is moved to
+    // rho = 1 before it enters its bin, so the curve stays the random-routing curve ver_ms_at() prices from.
+    // rho <= 0: the step has no expert telemetry, and the sample enters as measured.
+    void observe(int m_ver, double verify_ms, double fixed_ms, double rho) {
+        if (m_ver >= kMinM && m_ver <= kMaxM && usable(verify_ms) && rho > 0.0 && std::isfinite(rho)) {
+            verify_ms -= moe_ms(m_ver) * (std::clamp(rho, kRhoMin, kRhoMax) - 1.0);
+        }
+        observe(m_ver, verify_ms, fixed_ms);
+    }
+
     void observe(int m_ver, double verify_ms, double fixed_ms) {
         if (usable(fixed_ms)) fixed_.add(fixed_ms);
         if (m_ver < kMinM || m_ver > kMaxM || !usable(verify_ms)) return;
@@ -77,6 +112,23 @@ public:
     }
 
     double ver_ms(int m) const { return ver_[std::clamp(m, kMinM, kMaxM) - kMinM]; }
+    // MoE part of ver_ms(m) under random routing: moe_ref_ms * U(m) / U(16).
+    double moe_ms(int m) const {
+        m = std::clamp(m, kMinM, kMaxM);
+        return moe_ref_ms_ * expected_unique_experts(m) / expected_unique_experts(kMaxM);
+    }
+    // Verify time of m rows whose experts overlap with locality rho (1 = random routing, < 1 = rows share
+    // experts): V(m, rho) = ver_ms(m) + moe_ms(m) * (rho - 1), i.e. the dense part plus rho * the MoE part.
+    // A row never makes a verify cheaper: where the TP prior's slope (0.27 ms/row) is below the MoE union's
+    // slope at small M, the curve is held at its value for m - 1.
+    double ver_ms_at(int m, double rho) const {
+        m = std::clamp(m, kMinM, kMaxM);
+        rho = std::clamp(rho, kRhoMin, kRhoMax);
+        double v = 0.0;
+        for (int j = kMinM; j <= m; ++j) v = std::max(v, ver_ms(j) + moe_ms(j) * (rho - 1.0));
+        return v;
+    }
+    static constexpr double kRhoMin = 0.35, kRhoMax = 1.15;
     double fixed_ms() const { return fixed_.measured() ? fixed_.value : fixed_prior_; }
     int samples(int m) const { return bin_[std::clamp(m, kMinM, kMaxM) - kMinM].n; }
     // A slot's draft was submitted. The submits between two finishes are the slots of one round.
@@ -130,6 +182,7 @@ private:
     double prior_[kBins] = {};
     double ver_[kBins] = {};
     double fixed_prior_;
+    double moe_ref_ms_ = 0.0;
     unsigned recorded_ = ~0u;
     int slots_ = 0;
     bool round_done_ = false;
@@ -162,6 +215,12 @@ private:
 // Looking at draft d's own probability, or at a later row (which depends on draft d), conditions the test at
 // depth d on its own draw and biases sampled output (tests/test_wave3_cpu.cpp measures both). Greedy output
 // is the same for every k, as long as the verify rows are M-invariant.
+//
+// XE_ADAPTIVE_K_U=1 (enable_expert_union): verify rows are priced at the request's expert locality,
+// cost.ver_ms_at(M, rho), instead of cost.ver_ms(M). rho is an EMA (0.25) of clamp(U / U_random(M), 0.35, 1.15)
+// over finished verify steps (observe_experts), so it is history only and the stopping rule stays exact.
+// Code that reuses experts across rows (rho ~ 0.65) makes extra rows cheaper and raises k; prose (rho ~ 1) does
+// not. Off, the policy calls cost.ver_ms() exactly as before.
 class Qwen4AdaptiveK {
 public:
     static constexpr int kMaxK = Qwen4VerifyCost::kMaxM - 1;  // drafts per step (block_size - 1)
@@ -172,6 +231,28 @@ public:
     Qwen4AdaptiveK() {
         for (int d = 0; d < kMaxK; ++d) ema_acc_[d] = kAccPrior;
     }
+
+    // Turns on expert-union pricing for a target with `experts` routed experts, `top_k` per row.
+    void enable_expert_union(int experts, int top_k) {
+        if (experts < 2 || top_k < 1 || top_k >= experts) {
+            throw std::runtime_error("Fail-closed: XE_ADAPTIVE_K_U=1 needs a MoE target (experts=" +
+                                     std::to_string(experts) + ", top_k=" + std::to_string(top_k) + ")");
+        }
+        u_experts_ = experts;
+        u_top_k_ = top_k;
+    }
+    bool expert_union() const { return u_experts_ > 0; }
+
+    // Locality of one finished verify step of m_ver rows, from VerifyFeedback::unique_experts (mean over layers).
+    // Returns the step's clamped rho, or 0 when the sample carries no information (off, M < 2, no telemetry).
+    double observe_experts(int m_ver, int unique_experts) {
+        if (!expert_union() || m_ver < 2 || unique_experts <= 0) return 0.0;
+        const double u_rand = expected_unique_experts(m_ver, u_experts_, u_top_k_);
+        const double r = std::clamp((double)unique_experts / u_rand, Qwen4VerifyCost::kRhoMin, Qwen4VerifyCost::kRhoMax);
+        rho_ = rho_n_++ == 0 ? r : rho_ + kRhoAlpha * (r - rho_);
+        return r;
+    }
+    double rho() const { return rho_; }
 
     // conf[0..k_cap-1]: top_prob_t1 of each step's selector row (propose's conf_out). Returns k in [1, k_cap].
     int choose(const float* conf, int k_cap, const Qwen4VerifyCost& cost) {
@@ -216,7 +297,7 @@ public:
             const double rate = score(p, k, cost);
             for (unsigned m = cand & ~avail; m; m &= m - 1) {
                 const int a = std::countr_zero(m);
-                const double ms = cost.fixed_ms() + cost.ver_ms(a + 1);
+                const double ms = cost.fixed_ms() + ver(cost, a + 1);
                 saved_ms_[a] += std::max(0.0, expected_tokens(p, a) / rate - ms);
             }
         }
@@ -239,7 +320,7 @@ public:
             reach *= pd;
             e_tok += reach;
         }
-        const double base_score = e_tok / (fixed + cost.ver_ms(k1 + 1));
+        const double base_score = e_tok / (fixed + ver(cost, k1 + 1));
         double best_score = base_score;
         int best_k2 = 0;
         // Predict Block-2 per-token acceptance by blending per-depth EMA with Block-1's tail confidence
@@ -256,7 +337,7 @@ public:
             const double pd = blend(ema_acc_[k1 + j - 1], tail_conf);
             reach *= pd;
             e_tok += reach;
-            const double s = e_tok / (fixed + d2 + cost.ver_ms(k1 + j + 1));
+            const double s = e_tok / (fixed + d2 + ver(cost, k1 + j + 1));
             if (s > best_score) {
                 best_score = s;
                 best_k2 = j;
@@ -282,8 +363,8 @@ public:
             for (int i = 0; i < k1 + k2_cap; ++i) {
                 reach *= p[i];
                 e_tok += reach;
-                if (i + 1 == k1 + j) stop = e_tok / (fixed + cost.ver_ms(k1 + j + 1));
-                else if (i + 1 > k1 + j) cont = std::max(cont, e_tok / (fixed + cost.ver_ms(i + 2)));
+                if (i + 1 == k1 + j) stop = e_tok / (fixed + ver(cost, k1 + j + 1));
+                else if (i + 1 > k1 + j) cont = std::max(cont, e_tok / (fixed + ver(cost, i + 2)));
             }
             if (!(cont > stop)) break;
             k2 = j + 1;
@@ -304,13 +385,13 @@ public:
             e_tok += reach;
         }
         const double suf_prior = std::clamp(0.55 + 0.08 * (double)match_len, 0.60, 0.96);
-        double best_score = e_tok / (fixed + cost.ver_ms(k1 + 1));
+        double best_score = e_tok / (fixed + ver(cost, k1 + 1));
         int best_s = 0;
         for (int j = 1; j <= cap; ++j) {
             const double pd = std::clamp(0.50 * ema_acc_[k1 + j - 1] + 0.50 * suf_prior, 0.10, 0.98);
             reach *= pd;
             e_tok += reach;
-            const double s = e_tok / (fixed + cost.ver_ms(k1 + j + 1));
+            const double s = e_tok / (fixed + ver(cost, k1 + j + 1));
             if (s > best_score) {
                 best_score = s;
                 best_s = j;
@@ -332,7 +413,7 @@ public:
     double ema_acc(int d) const { return ema_acc_[d]; }
 
 private:
-    static constexpr double kAccPrior = 0.78, kAccPriorN = 4.0, kAccAlpha = 0.12;
+    static constexpr double kAccPrior = 0.78, kAccPriorN = 4.0, kAccAlpha = 0.12, kRhoAlpha = 0.25;
 
     static unsigned upto(int k) { return ((2u << k) - 1u) & ~1u; } // bits 1..k
     static int highest(unsigned m) { return std::bit_width(m) - 1; }
@@ -342,8 +423,11 @@ private:
         for (int j = 0; j < k; ++j) { reach *= p[j]; e_tok += reach; }
         return e_tok;
     }
-    static double score(const double* p, int k, const Qwen4VerifyCost& cost) {
-        return expected_tokens(p, k) / (cost.fixed_ms() + cost.ver_ms(k + 1));
+    double ver(const Qwen4VerifyCost& cost, int m) const {
+        return expert_union() ? cost.ver_ms_at(m, rho_) : cost.ver_ms(m);
+    }
+    double score(const double* p, int k, const Qwen4VerifyCost& cost) const {
+        return expected_tokens(p, k) / (cost.fixed_ms() + ver(cost, k + 1));
     }
 
     static double blend(double acc, double conf) {
@@ -355,6 +439,9 @@ private:
     int n_obs_[kMaxK] = {};
     double saved_ms_[kMaxK + 1] = {}; // [k]: time k would have saved while its list was missing
     int steps_ = 0;
+    int u_experts_ = 0, u_top_k_ = 0; // > 0: XE_ADAPTIVE_K_U=1
+    double rho_ = 1.0;
+    int rho_n_ = 0;
 };
 
 } // namespace xe2

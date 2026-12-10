@@ -5029,6 +5029,9 @@ static int run_qwen4_dflash2_session(EngineT& engine,
     std::vector<int> v_toks((size_t)k_max + 1), v_pos((size_t)k_max + 1), next_toks((size_t)k_max + 1);
     const bool adaptive = df.adaptive_k();
     xe2::Qwen4AdaptiveK policy;
+    // XE_ADAPTIVE_K_U=1: price verify rows at the request's expert locality (VerifyFeedback::unique_experts).
+    static const bool adaptive_u = xe2::adaptive_k_u_enabled();
+    if (adaptive && adaptive_u) policy.enable_expert_union(engine.cfg_.num_experts, engine.cfg_.top_k);
     xe2::Qwen4VerifyCost& cost = df.verify_cost();
     int k_hist[16] = {0};
 
@@ -5343,13 +5346,15 @@ static int run_qwen4_dflash2_session(EngineT& engine,
         }
         if (adaptive) {
             policy.observe(k, n_acc);
+            // 0 unless XE_ADAPTIVE_K_U=1 and the step has telemetry: then cost.observe sees the sample at rho = 1.
+            const double step_rho = policy.observe_experts(m_ver, feedback.unique_experts);
             const double ms_d = std::chrono::duration<double, std::milli>(td1 - td0).count();
             const double ms_v = std::chrono::duration<double, std::milli>(tv1 - td1).count();
             const double ms_c = std::chrono::duration<double, std::milli>(tc1 - tv1).count();
             // A step that recorded a command list is not a timing sample; skip fixed_ms update on 0-draft / 2-block steps.
             if (graph_records(engine) == rec0) {
                 const double fixed_obs = (used_suffix_first_step || used_chain_step) ? -1.0 : (ms_d + ms_c);
-                cost.observe(m_ver, ms_v, fixed_obs);
+                cost.observe(m_ver, ms_v, fixed_obs, step_rho);
             }
         }
         if (k >= 1 && k < 16) k_hist[k] += 1;

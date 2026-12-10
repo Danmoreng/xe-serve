@@ -1135,7 +1135,10 @@ public:
     int*  h_topk_ids_ = nullptr;          // pinned [P_max] router ids, read back after the router
     int*  h_ue_ids_ = nullptr;            // opt-in [num_layers * max_decode_batch * top_k] per-layer router snapshots
     std::vector<uint8_t> ue_seen_;        // one byte per model layer for the active forward pass
-    bool log_unique_experts_ = false;     // XE_LOG_UNIQUE_EXPERTS=1 only; no readback or sync when off
+    // XE_LOG_UNIQUE_EXPERTS=1 or XE_ADAPTIVE_K_U=1: read back the router ids of each decode/verify forward. Off: no
+    // readback or sync. ue_print_ (XE_LOG_UNIQUE_EXPERTS=1 only) prints one [MoE-U] line per forward.
+    bool ue_collect_ = false;
+    bool ue_print_ = false;
     int ue_last_mean_ = 0, ue_last_min_ = 0, ue_last_max_ = 0, ue_last_layers_ = 0;
     void ue_reset_forward();
     void ue_finish_forward(int M, bool is_verify);

@@ -10,6 +10,7 @@
 #include "json_mini.hpp"
 #include "qwen4_i8_tiers.hpp"
 #include "qwen4_lora.hpp"
+#include "qwen4_adaptive_k.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -1112,8 +1113,9 @@ Qwen4Engine::Qwen4Engine(L0Runtime& l0, const std::string& kernel_dir, const std
     if (moe_opt_.enabled && tp_size_ != 1) {
         throw std::runtime_error("Fail-closed: --moe-cache-slots supports --tp 1 only (got --tp " + std::to_string(tp_size_) + ")");
     }
-    log_unique_experts_ = env_flag_on("XE_LOG_UNIQUE_EXPERTS");
-    if (log_unique_experts_) use_graph_replay_ = false; // router snapshots are host-dependent and cannot be captured in a replay graph
+    ue_print_ = env_flag_on("XE_LOG_UNIQUE_EXPERTS");
+    ue_collect_ = ue_print_ || adaptive_k_u_enabled();
+    if (ue_collect_) use_graph_replay_ = false; // router snapshots are host-dependent and cannot be captured in a replay graph
     load_kernels(kernel_dir);
     load_multislot_kernels();
     load_config_and_weights(model_dir, ngram_path, shared_st);
@@ -2520,7 +2522,7 @@ void Qwen4Engine::alloc_scratch_and_kv() {
     h_out_tok_   = static_cast<int*>(l0_.alloc_host((size_t)max_decode_batch_ * sizeof(int), 64));
     h_topk_val_  = static_cast<float*>(l0_.alloc_host((size_t)max_decode_batch_ * 64 * sizeof(float), 64));
     h_topk_idx_  = static_cast<int*>(l0_.alloc_host((size_t)max_decode_batch_ * 64 * sizeof(int), 64));
-    if (log_unique_experts_) {
+    if (ue_collect_) {
         h_ue_ids_ = static_cast<int*>(l0_.alloc_host((size_t)cfg_.num_layers * max_decode_batch_ * cfg_.top_k * sizeof(int), 64));
         ue_seen_.assign((size_t)cfg_.num_layers, 0);
     }
@@ -4772,7 +4774,7 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
     const int ue_layer = (lw.moe_layer >= 0) ? lw.moe_layer
                        : ((&lw >= layers_.data() && &lw < layers_.data() + layers_.size())
                           ? (int)(&lw - layers_.data()) : -1);
-    if (log_unique_experts_ && M <= max_decode_batch_ && h_ue_ids_ != nullptr &&
+    if (ue_collect_ && M <= max_decode_batch_ && h_ue_ids_ != nullptr &&
         ue_layer >= 0 && ue_layer < cfg_.num_layers) {
         if (expert_row_base < 0 || expert_row_base + M > max_decode_batch_) {
             throw std::runtime_error("Fail-closed: unique-expert telemetry row slice exceeds the decode staging buffer");
@@ -8369,13 +8371,13 @@ void Qwen4Engine::warmup_graphs(int max_verify_m, bool include_topk) {
 }
 
 void Qwen4Engine::ue_reset_forward() {
-    if (!log_unique_experts_ || ue_seen_.empty()) return;
+    if (!ue_collect_ || ue_seen_.empty()) return;
     std::fill(ue_seen_.begin(), ue_seen_.end(), 0);
     ue_last_mean_ = ue_last_min_ = ue_last_max_ = ue_last_layers_ = 0;
 }
 
 void Qwen4Engine::ue_finish_forward(int M, bool is_verify) {
-    if (!log_unique_experts_ || h_ue_ids_ == nullptr || M > max_decode_batch_) return;
+    if (!ue_collect_ || h_ue_ids_ == nullptr || M > max_decode_batch_) return;
     long long usum = 0;
     int umin = cfg_.num_experts + 1, umax = 0, nlayers = 0;
     std::vector<uint8_t> seen((size_t)cfg_.num_experts);
@@ -8401,7 +8403,7 @@ void Qwen4Engine::ue_finish_forward(int M, bool is_verify) {
     ue_last_min_ = umin;
     ue_last_max_ = umax;
     ue_last_mean_ = (int)((usum + nlayers / 2) / nlayers);
-    std::fprintf(stderr, "[MoE-U] M=%d verify=%d layers=%d U_mean=%d U_min=%d U_max=%d\n",
+    if (ue_print_) std::fprintf(stderr, "[MoE-U] M=%d verify=%d layers=%d U_mean=%d U_min=%d U_max=%d\n",
                  M, is_verify ? 1 : 0, nlayers, ue_last_mean_, ue_last_min_, ue_last_max_);
 }
 
@@ -9188,7 +9190,7 @@ void Qwen4Engine::prepare_forward_batch_cl(int M, int bucket, bool compute_lm_he
     }
     if (tp_size_ > 1) {
         if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
-        if (!tp_overlap_ && !l0_.ts_enabled_ && !mrope_step_active_ && !log_unique_experts_) {
+        if (!tp_overlap_ && !l0_.ts_enabled_ && !mrope_step_active_ && !ue_collect_) {
             const int stage_bank = (active_stage_bank_ && M > max_decode_batch_) ? 1 : 0;
             const Q4StepGraphKey key{M, active_slot_, bucket, compute_lm_head, is_verify,
                                      step_qsa_shape(M, bucket, /*replayable=*/true, is_verify), stage_bank,

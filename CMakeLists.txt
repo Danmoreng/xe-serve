@@ -135,7 +135,8 @@ foreach(q4_cpu_test
     test_gdn_bf16_sstate_cpu
     test_qwen4_layer_slice_cpu
     test_qwen4_pd_protocol_cpu
-    test_qwen4_tp_int8_ratio_cpu)
+    test_qwen4_tp_int8_ratio_cpu
+    test_xedraft_contract_cpu)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/${q4_cpu_test}.cpp")
         add_executable(${q4_cpu_test} EXCLUDE_FROM_ALL tests/${q4_cpu_test}.cpp)
         target_include_directories(${q4_cpu_test} PRIVATE src)

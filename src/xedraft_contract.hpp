@@ -1,0 +1,277 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
+#pragma once
+// Engine-side contract of an XeDraft drafter: the per-slot block input, the xedraft_config section of the drafter
+// config.json, the in-place compact LM head plan, and the draft-tree shapes a GDN target verifies without state
+// snapshots. Host code only, no GPU; tests/test_xedraft_contract_cpu.cpp checks every rule.
+//
+// Data shapes:
+//   XeDraftSlotIn   [block_size]  known token (fact, p = 1), hint token (suffix-matcher evidence) and hint length
+//   XeDraftConfig                 the declared drafter geometry; nothing is inferred from tensor names or shapes
+//   InPlaceHeadGatherPlan         compact vocab index -> row of the target's own lm_head (this rank's shard)
+//   DraftTree (drafter.hpp)       validated by validate_gdn_draft_tree before a GDN verify may run it
+#include "drafter.hpp"
+#include "json_mini.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace xe2 {
+
+inline constexpr int kXeDraftMaxSlots = 16;
+
+// One block slot. known_tok >= 0: a token fixed before drafting (slot 0 is the anchor; then grammar-forced tokens).
+// known_tok = -1: the drafter predicts this slot. hint_tok >= 0 on a predicted slot: the suffix matcher's proposal,
+// with hint_len = the matched n-gram length (its reliability), clamped to hint_max_len.
+struct XeDraftSlotIn {
+    int32_t known_tok = -1;
+    int32_t hint_tok = -1;
+    uint8_t hint_len = 0;
+};
+
+// xedraft_config of a drafter config.json. Every key is required and no other key is accepted.
+struct XeDraftConfig {
+    int format_version = 0;
+    int block_size = 0;          // 2..16 slots, slot 0 = anchor
+    int injection_rank = 0;      // DSpine low-rank injection, 16..512, multiple of 16 (one M = 16 DPAS tile)
+    int compact_vocab_size = 0;  // rows of the compact head (--dflash-vocab-map)
+    int hint_max_len = 0;        // 1..16: hint_len above it is clamped
+    bool in_place_lm_head = false; // compact head rows read from the target's lm_head by index
+    std::vector<int> target_layer_ids; // tapped target layers, strictly increasing
+};
+
+[[noreturn]] inline void xedraft_config_fail(const std::string& who, const std::string& why) {
+    throw std::runtime_error(who + ": xedraft_config " + why + " (fail-closed)");
+}
+
+// Absent section: not an XeDraft drafter (nullopt). Present: every key validated or the load stops.
+inline std::optional<XeDraftConfig> parse_xedraft_config(const JsonVal& root, const std::string& who) {
+    if (!root.has("xedraft_config")) return std::nullopt;
+    const JsonVal& xc = root.at("xedraft_config");
+    if (xc.type != JsonVal::Object) xedraft_config_fail(who, "must be an object");
+    static constexpr const char* kKeys[] = {"format_version", "block_size",   "injection_rank", "compact_vocab_size",
+                                            "hint_max_len",   "in_place_lm_head", "target_layer_ids"};
+    for (const auto& kv : xc.obj) {
+        bool known = false;
+        for (const char* k : kKeys) known = known || kv.first == k;
+        if (!known) xedraft_config_fail(who, "key '" + kv.first + "' is not supported");
+    }
+    for (const char* k : kKeys) {
+        if (!xc.has(k)) xedraft_config_fail(who, std::string("needs ") + k);
+    }
+    auto int_in = [&](const char* key, int64_t lo, int64_t hi) {
+        const JsonVal& v = xc.at(key);
+        if (!v.is_integral_number()) xedraft_config_fail(who, std::string(key) + " must be an integer");
+        if (v.i64 < lo || v.i64 > hi) {
+            xedraft_config_fail(who, std::string(key) + " = " + std::to_string(v.i64) + " outside [" +
+                                         std::to_string(lo) + ", " + std::to_string(hi) + "]");
+        }
+        return static_cast<int>(v.i64);
+    };
+    XeDraftConfig c;
+    c.format_version = int_in("format_version", 1, 1);
+    c.block_size = int_in("block_size", 2, kXeDraftMaxSlots);
+    c.injection_rank = int_in("injection_rank", 16, 512);
+    if (c.injection_rank % 16 != 0) xedraft_config_fail(who, "injection_rank must be a multiple of 16");
+    c.compact_vocab_size = int_in("compact_vocab_size", 1, INT32_MAX);
+    c.hint_max_len = int_in("hint_max_len", 1, kXeDraftMaxSlots);
+    const JsonVal& ip = xc.at("in_place_lm_head");
+    if (ip.type != JsonVal::Bool) xedraft_config_fail(who, "in_place_lm_head must be a bool");
+    c.in_place_lm_head = ip.b;
+    const JsonVal& ids = xc.at("target_layer_ids");
+    if (ids.type != JsonVal::Array || ids.arr.empty()) xedraft_config_fail(who, "target_layer_ids must be a non-empty array");
+    for (const JsonVal& v : ids.arr) {
+        if (!v.is_integral_number() || v.i64 < 0 || v.i64 > INT32_MAX) {
+            xedraft_config_fail(who, "target_layer_ids must hold non-negative integers");
+        }
+        if (!c.target_layer_ids.empty() && v.i64 <= c.target_layer_ids.back()) {
+            xedraft_config_fail(who, "target_layer_ids must be strictly increasing");
+        }
+        c.target_layer_ids.push_back(static_cast<int>(v.i64));
+    }
+    return c;
+}
+
+// The block input of one draft step. Slot 0 = anchor. Then the grammar-forced tokens (known, p = 1.0) as far as the
+// block reaches. Then one predicted slot per suffix hint, positionally (hint[j] is the proposal for the j-th
+// predicted slot). Every other slot is a mask. A token outside [0, vocab_size) stops the step.
+struct XeDraftSlots {
+    std::array<XeDraftSlotIn, kXeDraftMaxSlots> slot{};
+    int n = 0;     // block_size
+    int known = 0; // leading known slots, anchor included
+    int hinted = 0;
+};
+
+inline XeDraftSlots build_xedraft_slots(const XeDraftConfig& cfg, int vocab_size, int32_t anchor_tok,
+                                        std::span<const int32_t> forced, std::span<const int32_t> hint,
+                                        int hint_match_len) {
+    if (cfg.block_size < 2 || cfg.block_size > kXeDraftMaxSlots) {
+        throw std::runtime_error("XeDraft slots: block_size " + std::to_string(cfg.block_size) + " outside [2, 16]");
+    }
+    if (cfg.hint_max_len < 1 || cfg.hint_max_len > kXeDraftMaxSlots) {
+        throw std::runtime_error("XeDraft slots: hint_max_len outside [1, 16]");
+    }
+    auto check_tok = [&](int32_t t, const char* what) {
+        if (t < 0 || t >= vocab_size) {
+            throw std::runtime_error(std::string("XeDraft slots: ") + what + " token " + std::to_string(t) +
+                                     " outside [0, " + std::to_string(vocab_size) + ")");
+        }
+    };
+    if (hint_match_len < 0) throw std::runtime_error("XeDraft slots: negative hint match length");
+    XeDraftSlots s;
+    s.n = cfg.block_size;
+    check_tok(anchor_tok, "anchor");
+    s.slot[0].known_tok = anchor_tok;
+    s.known = 1;
+    for (const int32_t t : forced) {
+        check_tok(t, "forced");
+        if (s.known == s.n) break; // the grammar forces more than one block holds; the next step takes the rest
+        s.slot[(size_t)s.known++].known_tok = t;
+    }
+    const uint8_t len = static_cast<uint8_t>(std::min(hint_match_len, cfg.hint_max_len));
+    for (const int32_t t : hint) {
+        check_tok(t, "hint");
+        const int i = s.known + s.hinted;
+        if (i == s.n) break;
+        s.slot[(size_t)i].hint_tok = t;
+        s.slot[(size_t)i].hint_len = len;
+        ++s.hinted;
+    }
+    return s;
+}
+
+// The compact head read in place from the target's lm_head: compact index c reads target row vocab_map[c]. Under
+// TP each rank holds rows [vocab_start, vocab_end) and serves the compact indices that land there (rank-local
+// top-k, then the merge the verify head already uses). No head copy exists, so the drafter adds 0 bytes of weight
+// VRAM; copied_head_bytes is what a copy of this rank's rows would have cost.
+struct InPlaceHeadGatherPlan {
+    int target_vocab = 0;
+    int vocab_start = 0, vocab_end = 0;
+    std::vector<int32_t> local_row; // [compact]: row inside this rank's shard, or -1 (another rank's)
+    std::vector<int32_t> owned;     // compact indices this rank serves, ascending
+    uint64_t row_bytes = 0;         // one lm_head row: hidden * bytes per weight + per-row scale bytes
+    uint64_t copied_head_bytes = 0; // owned.size() * row_bytes
+    static constexpr uint64_t extra_weight_bytes = 0;
+
+    // Every compact index this rank serves reads exactly its mapped target row, and no other index is served.
+    bool remap_exact(std::span<const int32_t> vocab_map) const {
+        if (vocab_map.size() != local_row.size()) return false;
+        size_t o = 0;
+        for (size_t c = 0; c < vocab_map.size(); ++c) {
+            const bool mine = vocab_map[c] >= vocab_start && vocab_map[c] < vocab_end;
+            if (mine != (local_row[c] >= 0)) return false;
+            if (!mine) continue;
+            if (vocab_start + local_row[c] != vocab_map[c]) return false;
+            if (o >= owned.size() || owned[o++] != static_cast<int32_t>(c)) return false;
+        }
+        return o == owned.size();
+    }
+};
+
+inline InPlaceHeadGatherPlan plan_in_place_head(const XeDraftConfig& cfg, std::span<const int32_t> vocab_map,
+                                                int target_vocab, int vocab_start, int vocab_end, int hidden,
+                                                int weight_bytes, int row_scale_bytes) {
+    auto fail = [](const std::string& why) {
+        throw std::runtime_error("XeDraft in-place head: " + why + " (fail-closed)");
+    };
+    if (!cfg.in_place_lm_head) fail("config does not declare in_place_lm_head");
+    if (vocab_map.size() != static_cast<size_t>(cfg.compact_vocab_size)) {
+        fail("vocab map holds " + std::to_string(vocab_map.size()) + " ids, compact_vocab_size is " +
+             std::to_string(cfg.compact_vocab_size));
+    }
+    if (target_vocab < 1 || cfg.compact_vocab_size > target_vocab) fail("compact vocab larger than the target vocab");
+    if (vocab_start < 0 || vocab_start >= vocab_end || vocab_end > target_vocab) {
+        fail("shard [" + std::to_string(vocab_start) + ", " + std::to_string(vocab_end) + ") outside [0, " +
+             std::to_string(target_vocab) + ")");
+    }
+    if (hidden < 1 || weight_bytes < 1 || row_scale_bytes < 0) fail("bad row geometry");
+    InPlaceHeadGatherPlan p;
+    p.target_vocab = target_vocab;
+    p.vocab_start = vocab_start;
+    p.vocab_end = vocab_end;
+    p.local_row.assign(vocab_map.size(), -1);
+    std::vector<uint8_t> seen(static_cast<size_t>(target_vocab), 0);
+    for (size_t c = 0; c < vocab_map.size(); ++c) {
+        const int32_t t = vocab_map[c];
+        if (t < 0 || t >= target_vocab) fail("vocab map id " + std::to_string(t) + " outside the target vocab");
+        if (seen[(size_t)t]++) fail("vocab map names target id " + std::to_string(t) + " twice");
+        if (t < vocab_start || t >= vocab_end) continue;
+        p.local_row[c] = t - vocab_start;
+        p.owned.push_back(static_cast<int32_t>(c));
+    }
+    p.row_bytes = static_cast<uint64_t>(hidden) * static_cast<uint64_t>(weight_bytes) +
+                  static_cast<uint64_t>(row_scale_bytes);
+    p.copied_head_bytes = static_cast<uint64_t>(p.owned.size()) * p.row_bytes;
+    return p;
+}
+
+// Draft-tree shapes a GDN target verifies without state snapshots. Verify walks rows 0..n in order on one
+// recurrent state S:
+//   restart row  parent[i] == 0: S is reloaded from the committed state before the row
+//   chain row    parent[i] == i - 1: S continues from row i - 1
+//   leaf row     no children: computed from the current S, its update is not carried to the next row
+// Node i must be one of these (parent[0] == -1 for the root). That rule alone still admits a leaf whose parent is
+// not the node S currently holds (chain 1-2-3 with 3 a non-leaf, then leaf 4 under 1: S holds row 3, not row 1).
+// So the validator also replays the walk and requires S to hold exactly parent[i] at every row i. depth and the
+// ancestor mask must agree with parent. Anything else throws; a verify never guesses.
+[[noreturn]] inline void gdn_tree_fail(int i, const std::string& why) {
+    throw std::invalid_argument("GDN draft tree: node " + std::to_string(i) + " " + why + " (fail-closed)");
+}
+
+inline void validate_gdn_draft_tree(const DraftTree& t) {
+    if (t.num_draft < 0 || t.num_draft >= kMaxDraftNodes) gdn_tree_fail(0, "num_draft outside [0, 15]");
+    const int n = t.num_draft + 1;
+    if (t.parent[0] != -1) gdn_tree_fail(0, "is the root and needs parent -1");
+    if (t.depth[0] != 0 || t.mask[0] != 1u) gdn_tree_fail(0, "is the root and needs depth 0, mask 1");
+    std::array<bool, kMaxDraftNodes> has_child{};
+    for (int i = 1; i < n; ++i) {
+        const int p = t.parent[(size_t)i];
+        if (p < 0 || p >= i) gdn_tree_fail(i, "has parent " + std::to_string(p) + ", not an earlier node");
+        has_child[(size_t)p] = true;
+        if (t.tokens[(size_t)i] < 0) gdn_tree_fail(i, "has a negative token");
+        if (t.depth[(size_t)i] != t.depth[(size_t)p] + 1) gdn_tree_fail(i, "depth disagrees with its parent");
+        if (t.mask[(size_t)i] != (uint16_t)(t.mask[(size_t)p] | (1u << i))) gdn_tree_fail(i, "ancestor mask disagrees with its parent");
+    }
+    int holds = 0; // node whose post-row state S holds; 0 = committed state
+    for (int i = 1; i < n; ++i) {
+        const int p = t.parent[(size_t)i];
+        const bool leaf = !has_child[(size_t)i];
+        if (p != i - 1 && p != 0 && !leaf) gdn_tree_fail(i, "forks mid-chain and continues below the fork");
+        if (p == 0) holds = 0; // restart row
+        if (holds != p) {
+            gdn_tree_fail(i, "needs the state after node " + std::to_string(p) + " but S holds node " +
+                                 std::to_string(holds));
+        }
+        if (!leaf) holds = i;
+    }
+}
+
+// Root-first path to `node` (root 0, ..., node), length depth[node] + 1. Node order is position order, so this is
+// the K/V gather order of node's QSA row (keys at pos0 + depth) and, for the accepted node, the rows a ReplaySSM
+// commit replays (replay_commit_rows with parent = tree.parent).
+struct GdnTreePath {
+    std::array<int, kMaxDraftNodes> rows{};
+    int n = 0;
+};
+
+inline GdnTreePath gdn_tree_path(const DraftTree& t, int node) {
+    if (node < 0 || node > t.num_draft) gdn_tree_fail(node, "is not in the tree");
+    GdnTreePath path;
+    path.n = t.depth[(size_t)node] + 1;
+    for (int i = node, j = path.n - 1; j >= 0; --j) {
+        if (i < 0) gdn_tree_fail(node, "has a broken parent chain");
+        path.rows[(size_t)j] = i;
+        i = t.parent[(size_t)i];
+    }
+    if (path.rows[0] != 0) gdn_tree_fail(node, "does not reach the root at its depth");
+    return path;
+}
+
+} // namespace xe2
