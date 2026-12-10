@@ -5542,6 +5542,7 @@ static int run_main(int argc, char** original_argv) {
     ThinkEffort default_reasoning_effort = ThinkEffort::High;
     int thinking_token_budget = -1;
     bool prefix_cache_enabled = true;
+    bool prefix_cache_asked = false;  // --prefix-cache given (and not undone by a later --no-prefix-cache)
     bool check_updates = true;
     int64_t prefix_cache_mb = -1; // -1 => auto (min(4096 MiB, 25% MemAvailable) when >= 8 GiB free, else 0); N => min(N MiB, 25% MemAvailable)
     int kv_unified_flag = -1;     // -1 => auto (single GPU: ON unless --loop; --tp/--pp: ON when max_concurrent > 1); 0 => off; 1 => on
@@ -5739,11 +5740,11 @@ static int run_main(int argc, char** original_argv) {
             setenv("XE_VRAM_CAP_GIB", cap_txt, 1);
         }
         else if (a == "--vram-reserve-mb") vram_reserve_arg = next_val(a, i);
-        else if (a == "--prefix-cache") { prefix_cache_enabled = true; if (prefix_cache_mb == 0) prefix_cache_mb = -1; }
+        else if (a == "--prefix-cache") { prefix_cache_enabled = true; prefix_cache_asked = true; if (prefix_cache_mb == 0) prefix_cache_mb = -1; }
         else if (a == "--update-check") check_updates = true;
         else if (a == "--think") enable_thinking = true;
         else if (a == "--no-greedy") force_greedy = false;
-        else if (a == "--no-prefix-cache") { prefix_cache_enabled = false; prefix_cache_mb = 0; }
+        else if (a == "--no-prefix-cache") { prefix_cache_enabled = false; prefix_cache_asked = false; prefix_cache_mb = 0; }
         else if (a == "--no-update-check") { check_updates = false; }
         else if (a == "--prefix-cache-mb") {
             const long long mb = parse_i64(a, next_val(a, i));
@@ -5984,6 +5985,7 @@ static int run_main(int argc, char** original_argv) {
         r.images = !cli_image_paths.empty();
         r.suffix_k = suffix_k;
         r.moe_cache = moe_cache.enabled;
+        r.prefix_cache = xe2::nemotron_h_prefix_cache_requested(prefix_cache_asked, prefix_cache_mb);
         r.kv_dtype = kv_dtype_str;
         r.kv_quant = kv_quant_str;
         r.tp = tp_size;

@@ -3,6 +3,7 @@
 
 // CPU test: NemotronH CLI rules (src/nemotron_h_cli.hpp).
 //   - Flags the serial engine does not implement are refused, including --eval-seq-logits.
+//   - An explicit --prefix-cache or --prefix-cache-mb N > 0 is refused; the default and --no-prefix-cache are not.
 //   - --dflash falls back to serial decode for logprobs, --dump-logits and structured output, decided before the
 //     drafter loads.
 //   - Serial and DFlash runs prefill the prompt in the same chunks: --prefill-chunk when set, at most kMaxChunk.
@@ -47,6 +48,21 @@ int main() {
         NemotronHCliRequest d = dflash_ok();
         d.eval_seq_logits = true;
         CHECK(refused(d, "--eval-seq-logits"), "--eval-seq-logits refused with --dflash");
+    }
+    // Prefix-cache flags: NemotronH has no prefix cache, so a request for one fails closed.
+    {
+        CHECK(!nemotron_h_prefix_cache_requested(false, -1), "global default (auto) is not a request");
+        CHECK(!nemotron_h_prefix_cache_requested(false, 0), "--no-prefix-cache is not a request");
+        CHECK(nemotron_h_prefix_cache_requested(true, -1), "--prefix-cache is a request");
+        CHECK(nemotron_h_prefix_cache_requested(false, 512), "--prefix-cache-mb 512 is a request");
+        NemotronHCliRequest r;
+        r.prefix_cache = nemotron_h_prefix_cache_requested(true, -1);
+        CHECK(refused(r, "--prefix-cache"), "--prefix-cache refused");
+        NemotronHCliRequest d = dflash_ok();
+        d.prefix_cache = nemotron_h_prefix_cache_requested(false, 512);
+        CHECK(refused(d, "--prefix-cache"), "--prefix-cache-mb 512 refused with --dflash");
+        d.prefix_cache = nemotron_h_prefix_cache_requested(false, 0);
+        CHECK(nemotron_h_cli_refusal(d).empty(), "--no-prefix-cache accepted with --dflash");
     }
     // Other refusals.
     {

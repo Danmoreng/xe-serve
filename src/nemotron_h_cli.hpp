@@ -15,6 +15,7 @@ struct NemotronHCliRequest {
     bool images = false;
     int suffix_k = 0;
     bool moe_cache = false;
+    bool prefix_cache = false;  // --prefix-cache or a positive --prefix-cache-mb (the global default is not a request)
     std::string kv_dtype = "bf16", kv_quant = "bf16";
     int tp = 1, pp = 1, max_concurrent = 1;
     int mtp_k = 0;
@@ -36,6 +37,7 @@ inline std::string nemotron_h_cli_refusal(const NemotronHCliRequest& r) {
     if (r.images) return "--image is not supported (text-only model)";
     if (r.suffix_k > 0) return "--suffix-draft is not supported (the Mamba state cannot rewind a rejected draft)";
     if (r.moe_cache) return "--moe-cache-slots is not supported yet (every expert is resident)";
+    if (r.prefix_cache) return "--prefix-cache and --prefix-cache-mb > 0 are not supported (no prefix cache; --no-prefix-cache is accepted)";
     if (r.kv_dtype != "bf16" || r.kv_quant != "bf16") return "only BF16 KV is supported (--kv-dtype bf16, no --kv-quant)";
     if (r.tp != 1 || r.pp != 1 || r.max_concurrent != 1) {
         return std::string("one GPU, one sequence only (--tp, --pp and --max-concurrent are refused") +
@@ -52,6 +54,10 @@ inline std::string nemotron_h_cli_refusal(const NemotronHCliRequest& r) {
     }
     return "";
 }
+
+// Whether the prefix-cache flags ask for a cache: --prefix-cache (asked) or --prefix-cache-mb N > 0. The global
+// default (mb -1, auto), --no-prefix-cache (mb 0) and --prefix-cache-mb 0 do not.
+inline bool nemotron_h_prefix_cache_requested(bool asked, long long prefix_cache_mb) { return asked || prefix_cache_mb > 0; }
 
 // Why a --dflash run decodes serially instead (checked before the drafter loads), or nullptr.
 inline const char* nemotron_h_dflash_bypass(bool logprobs, bool dump_logits, bool structured_output) {
