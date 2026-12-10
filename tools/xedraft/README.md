@@ -39,9 +39,9 @@ Per-slot inputs mirror the serving struct: `known_tok` (`-1` = none; the anchor 
 
 For an anchor at position `a`, slot `i` predicts the token at `a + i`. The target distribution is the target's next-token distribution at row `a + i - 1`, folded onto the compact vocab plus one "other" bucket that holds the mass of every id outside the map.
 
-- Main: `sum_i 0.9^i * KL(p_target || q_i)` over slots `i >= 1` that are not known.
-- Auxiliary: `0.1 * sum_{l < L-1} sum_i KL(p_target || head(h[l][i]))`, so every layer's state lives in the head's output-embedding space (what makes the injection meaningful).
-- Calibration (`--calibrate-temp`): only the 16 temperatures train, on held-out data, with cross-entropy to the target argmax. The adaptive-K policy reads these confidences.
+- Main: `sum_i 0.9^i * KL(p_target || q_i)` over slots `i >= 1` that are not known (leading-prefix-only known spans during training, matching serving).
+- Auxiliary: `0.03 * sum_{l < L-1} sum_i 0.9^i * KL(p_target || head(h[l][i]))`, depth-decayed so intermediate layers stay aligned to the head's output space without starving the final layer.
+- Calibration (`--calibrate-temp`): streams held-out batches (`O(1 batch)` memory) to fit the 16 per-depth temperatures with cross-entropy to the target argmax (for the future XeDraft engine loader and adaptive-K policy; no XeDraft loader is wired in `v0.14.0`).
 
 ## Requirements
 
@@ -69,7 +69,7 @@ Check the license of every prompt set before use. See "Licensing" below.
 
 ## 3. F6 pilot (go / no-go, about 3-5 H100-hours, estimate)
 
-Volume: about 50 M tokens of target output. One H100 80 GB holds an FP8 or BF16-sharded target next to the drafter.
+Volume: about 50 M tokens of target output. **Hardware note:** full BF16 `Qwen4-35B-A3B` is `113.65 GB` and does not fit on a single 80 GB GPU; real training requires either multi-GPU sharding (`2× 80 GB`), a quantized teacher, or an engine-as-teacher backend (recommended because it also eliminates the BF16-vs-XeBit4.9 top-1 agreement ceiling).
 
 ```bash
 python3 tools/xedraft/train_xedraft.py --target hf --target-path <Qwen4-35B-A3B dir> \
@@ -84,7 +84,7 @@ python3 tools/xedraft/train_xedraft.py ... --pilot-eval --pilot-hints     # F9: 
 
 `--pilot-eval` writes `runs/pilot/pilot_eval.json`: `tau` (mean tokens per verify step, bonus token included), `p_by_depth` (acceptance at depth `i` given depth `i - 1`), `p_geometric` (the `p` with `1 + sum_{j=1..15} p^j = tau`, the number the projection tables use), and the confidence calibration error.
 
-**Taps.** The serving path taps the HC-mixed attention input of target layer `L + 1` for `L` in `target_layer_ids` (default `[19, 27, 35]`, the same layers as the DFlash-2 add-on). `--tap-module-template` (default `model.layers.{L1}.input_layernorm`, its input is captured) must produce the same vectors. Before the pilot, compare a few positions against the engine's taps. A mismatch here is the F10 risk.
+**Taps (F10 blocker before pilot).** The serving path taps `d_mixed_` — the HC-mixed attention input of target layer `L + 1` for `L` in `target_layer_ids` (default `[19, 27, 35]`). `Qwen4` layers have **no `input_layernorm`**, so the placeholder `--tap-module-template` fails closed at startup until pointed at the exact HC-mixed module and verified numerically (cosine + argmax parity) against real engine taps.
 
 **Decision.** Run the DFlash-2 add-on on the same held-out prompts (live, `ndiff = 0`, tokens per step from the engine log). If XeDraft's prose `p` is less than 0.03 above DFlash-2's, stop and do not run the full job.
 

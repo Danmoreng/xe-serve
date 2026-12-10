@@ -285,21 +285,46 @@ def ece(conf: torch.Tensor, correct: torch.Tensor, bins: int = 10) -> float:
 
 def calibrate_temperature(model: XeDraftModel, batches: Sequence[Batch], refs: TargetRefs, iters: int = 100,
                           lr: float = 0.05) -> dict:
-    """Fit one temperature per depth on held-out batches; every other weight stays frozen. Objective: NLL of the
-    target argmax (what greedy verify accepts) under the calibrated drafter distribution."""
+    """Fit one temperature per depth on held-out batches; every other weight stays frozen. Streams per batch so
+    calibration memory stays O(1 batch) instead of O(held-out dataset)."""
     model.eval()
-    with torch.no_grad():
-        outs = [model(b.taps, b.anchors, b.slots, refs).logits.float() for b in batches]
-    labels = [compact_label(b.tgt_argmax, refs) for b in batches]
-    masks = [b.loss_mask for b in batches]
+    B = model.cfg.block_size
+
+    # Pre-cache CPU-side compact logits only when tiny (smoke/unit tests), otherwise recompute streaming per batch.
+    total_rows = sum(int(b.loss_mask.sum()) for b in batches)
+    total_bytes = sum(int(b.anchors.numel()) * B * (model.cfg.compact_vocab_size + 1) * 4 for b in batches)
+    cache_in_ram = total_bytes <= 256 * 1024 * 1024  # <= 256 MiB
+    cached = None
+    if cache_in_ram:
+        with torch.no_grad():
+            cached = [
+                (model(b.taps, b.anchors, b.slots, refs).logits.float(), compact_label(b.tgt_argmax, refs), b.loss_mask)
+                for b in batches
+            ]
+
+    def iter_logits():
+        if cached is not None:
+            for item in cached:
+                yield item
+        else:
+            for b in batches:
+                with torch.no_grad():
+                    o = model(b.taps, b.anchors, b.slots, refs).logits.float()
+                yield o, compact_label(b.tgt_argmax, refs), b.loss_mask
 
     def nll_and_ece():
+        nll_sum = 0.0
+        confs, corrs = [], []
         with torch.no_grad():
-            lg = torch.cat([model.calibrated(o)[m] for o, m in zip(outs, masks)])
-            y = torch.cat([l[m] for l, m in zip(labels, masks)])
-            pr = lg.softmax(-1)
-            conf, pred = pr.max(-1)
-            return float(F.cross_entropy(lg, y)), ece(conf, pred == y)
+            for o, l, m in iter_logits():
+                lg = model.calibrated(o)[m]
+                y = l[m]
+                nll_sum += float(F.cross_entropy(lg, y, reduction="sum"))
+                pr = lg.softmax(-1)
+                conf, pred = pr.max(-1)
+                confs.append(conf.cpu())
+                corrs.append((pred == y).cpu())
+        return nll_sum / max(1, total_rows), ece(torch.cat(confs), torch.cat(corrs))
 
     nll0, ece0 = nll_and_ece()
     frozen = [(p, p.requires_grad) for p in model.parameters()]
@@ -307,11 +332,12 @@ def calibrate_temperature(model: XeDraftModel, batches: Sequence[Batch], refs: T
         p.requires_grad_(False)
     model.log_temp.requires_grad_(True)
     opt = torch.optim.Adam([model.log_temp], lr=lr)
+    denom = max(1, total_rows)
     for _ in range(iters):
         opt.zero_grad()
-        loss = sum(F.cross_entropy(model.calibrated(o)[m], l[m], reduction="sum") for o, l, m in zip(outs, labels, masks))
-        loss = loss / sum(int(m.sum()) for m in masks)
-        loss.backward()
+        for o, l, m in iter_logits():
+            loss_b = F.cross_entropy(model.calibrated(o)[m], l[m], reduction="sum") / denom
+            loss_b.backward()
         opt.step()
     for p, rg in frozen:
         p.requires_grad_(rg)

@@ -60,11 +60,12 @@ Reference `v0.13.0 -> v0.14.0` receipt on `1× Arc Pro B70` (`Qwen4-35B-A3B-XeBi
 | Scenario | `v0.13.0` | `v0.14.0` | Delta | Notes |
 |---|---:|---:|---:|---|
 | Serial Decode (sampled) | `128.94 tok/s` | **`132.09 tok/s`** | **`+2.44%`** | M3 XMX default ON + fast MoE fix |
-| MTP-K2 Speculative (sampled) | `173.82 tok/s` | **`174.85 tok/s`** | `+0.59%` | real sampled trajectory |
-| DFlash-2 K=7 Speculative (sampled) | `170.80 tok/s` | **`183.54 tok/s`** | **`+7.46%`** | beats MTP-K2 on real sampling |
+| MTP-K2 Speculative (sampled) | `173.82 tok/s` | **`174.85 tok/s`** | `+0.59%` | real sampled trajectory (`n=2` code prompt) |
+| DFlash-2 K=7 Speculative (sampled) | `170.80 tok/s` | **`183.54 tok/s`** | **`+7.46%`** | `n=2` code prompt (`177.8–189.3`; overlaps MTP) |
 | Long-Ctx `k8v4` (`1M`-fit) | unsupported | **`8,883.2 tok/s` pre / `117.02` dec** | **new** | `18.82 GiB` VRAM (`-440 MiB` vs INT8 @ 8K) |
 | Long-Ctx BF16 GDN `S_state` | unsupported | **`9,519.7 tok/s` pre / `123.80` dec** | **new** | `2.0x` less GDN state VRAM (`60 -> 30 MiB/slot`) |
-| Concurrent Serve DFlash Swarm | `237.53 tok/s` (`C=4`) | **`259.06 tok/s`** (`C=8`) | **`+9.06%`** | scales up to `C=16` |
+| Concurrent Serve Plain (`C=8`, sampled) | `348.58 tok/s` | **`342.09 tok/s`** | `-1.86%` | plain batching stays fastest for sampled `C=8` |
+| Concurrent Serve DFlash Swarm (sampled) | `237.53 tok/s` (`C=4`) | **`259.06 tok/s`** (`C=8`) | **`+9.06%`** | unlocks `C=5..16` DFlash swarm (capped at `C=4` in `v0.13.0`) |
 | 8K Prefill Decode Stall (`p99 TBT`) | `118.5 ms` (no slice) | **`12.8 ms`** (`--prefill-layer-slice 2`) | **`9.25x` lower** | worst stall `280.5 -> 18.4 ms` (`15.2x` lower) |
 
 ### VRAM, Memory & Context Capacity Summary (`v0.14.0`)
@@ -179,7 +180,7 @@ The new `q4df_i8_dpas_m16_{nosplit,ks8,ks16}` kernels read each projection weigh
 | BF16 | `6.73 ms` | `5.91 ms` | `-12.2%` | `45.48 -> 46.47 tok/s` (`+2.18%`) |
 | INT8 | `6.49 ms` | `5.68 ms` | `-12.5%` | `46.58 -> 47.64 tok/s` (`+2.28%`) |
 
-Both arms match serial greedy and match the A/B control exactly. The INT8-KV `B=16` draft step is now faster than the old default `B=5` draft step (`5.68 ms` versus `5.85 ms`).
+Both arms match serial greedy and match the A/B control exactly. The INT8-KV `B=16` draft step is now faster than the old default `B=5` draft step (`5.68 ms` versus `5.85 ms`). *(Note: this table isolates the `m16` draft-kernel win; on dense Gemma-4 `B=16` still trails `B=8` end-to-end by ~5–6% on chat prompts because target verify scales ~2.2x at `M=8` and the full BF16 draft head dominates propose latency.)*
 
 ### F. Opt-in BF16 GDN `S_state`
 
