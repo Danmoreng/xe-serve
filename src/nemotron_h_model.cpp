@@ -264,7 +264,7 @@ void NemotronHEngine::load(const std::string& kernel_dir, const std::string& mod
     d_wg_val_ = dev((size_t)num_lm_wg_ * 4); d_wg_idx_ = dev((size_t)num_lm_wg_ * 4); d_out_tok_ = dev(4);
     d_topk_part_val_ = dev((size_t)128 * 64 * 4); d_topk_part_idx_ = dev((size_t)128 * 64 * 4);
     d_topk_val_ = dev(64 * 4); d_topk_idx_ = dev(64 * 4);
-    d_mass_part_ = dev(128 * 4); d_mass_ = dev(4);
+    d_mass_part_ = dev(2 * GpuTop64Mass::kMassWorkGroups * 4); d_mass_ = dev(2 * 4);
     zero_inv_freq_ = dev((size_t)D / 2 * 4);
     dummy_ = dev(256);
     ones_ = dev(R * 4);
@@ -584,8 +584,8 @@ void NemotronHEngine::read_topk_logits(int rows, int K, float* out_val, int* out
     l0_.sync();
 }
 
-void NemotronHEngine::read_top64_and_mass(float temperature, float* out_val, int* out_idx, float* out_mass) {
-    constexpr int K = 64, num_wg = 128;
+void NemotronHEngine::read_top64_and_mass(float temperature, GpuTop64Mass& out) {
+    constexpr int K = GpuTop64Mass::K, num_wg = GpuTop64Mass::kMassWorkGroups;
     l0_.launch(k_topk_s1_, (uint32_t)num_wg, 1u, 1u, 256u, 1u, 1u, d_logits_, d_topk_part_val_, d_topk_part_idx_,
                cfg_.vocab_size, K, num_wg);
     l0_.launch(k_topk_s2_, 1u, 1u, 1u, 256u, 1u, 1u, d_topk_part_val_, d_topk_part_idx_, d_topk_val_, d_topk_idx_,
@@ -593,10 +593,13 @@ void NemotronHEngine::read_top64_and_mass(float temperature, float* out_val, int
     l0_.launch(k_mass_s1_, (uint32_t)num_wg, 1u, 1u, 256u, 1u, 1u, d_logits_, d_topk_val_, d_mass_part_, cfg_.vocab_size,
                temperature);
     l0_.launch(k_mass_s2_, 1u, 1u, 1u, 256u, 1u, 1u, d_mass_part_, d_mass_, num_wg);
-    l0_.d2h(out_val, d_topk_val_, (size_t)K * 4);
-    l0_.d2h(out_idx, d_topk_idx_, (size_t)K * 4);
-    l0_.d2h(out_mass, d_mass_, 4);
+    float mass_out[2];
+    l0_.d2h(out.val, d_topk_val_, (size_t)K * 4);
+    l0_.d2h(out.idx, d_topk_idx_, (size_t)K * 4);
+    l0_.d2h(mass_out, d_mass_, 8);
     l0_.sync();
+    out.mass = mass_out[0];
+    out.row_has_nan = mass_out[1] != 0.0f;
 }
 
 } // namespace xe2

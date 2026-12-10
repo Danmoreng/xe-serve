@@ -3988,54 +3988,80 @@ kernel void nh_mamba_ssm_chunk_bf16(
 
 // =========================================================================
 // Softmax mass of the logits the CPU top-p sampler keeps (src/sampler.hpp build_dist with top_k = 0, no min-p):
-// sum of exp((v - mx) * (1 / T)) over every finite logit v > mx - 30 T, where mx = TopVal[0] is the largest logit
-// (topk_f32_stage2 output). With the top-64 values it lets the host draw top-p exactly from 64 logits whenever they
-// reach top_p x mass. Stage 1: Grid (num_wg, 1, 1), Local (256, 1, 1), one partial per work-group.
-// Stage 2: Grid (1, 1, 1), Local (256, 1, 1), sums the num_wg partials in a fixed order.
+// sum of exp((v - mx) * (1 / T)) over every finite logit v > mx - 30 T, where mx = top_val[0] is the largest logit
+// (top-k output), plus a flag for a NaN anywhere in the row (the host then distrusts the top-k and uses the full
+// row). The host bounds the float rounding of this sum (src/sampler.hpp logit_mass_rel_bound): each lane adds
+// ceil(V / (num_wg * 256)) terms in order, then two 16-wide sub-group reductions per stage, two stages.
+// Stage 1: Grid (num_wg, 1, 1), Local (256, 1, 1); part[g] = mass partial, part[num_wg + g] = 1 if NaN seen, else 0.
+// Stage 2: Grid (1, 1, 1), Local (256, 1, 1); out[0] = mass, out[1] = 1 if the row holds a NaN, else 0.
 // =========================================================================
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void logit_mass_f32_stage1(
     global const float* restrict logits,  // [V]
     global const float* restrict top_val, // [K >= 1], top_val[0] = max finite logit
-    global float*       restrict part,    // [num_wg]
+    global float*       restrict part,    // [2 * num_wg]
     const int V,
     const float temperature
 ) {
     local float s_sum[16];
+    local int   s_nan[16];
     const int lid = (int)get_local_id(0);
     const int nwg = (int)get_num_groups(0);
     const float mx = top_val[0];
     const float inv_t = 1.0f / temperature;
     const float cutoff = mx - 30.0f * temperature;
     float s = 0.0f;
+    int has_nan = 0;
     for (int i = (int)get_group_id(0) * 256 + lid; i < V; i += nwg * 256) {
         const float v = logits[i];
         if (isfinite(v) && v > cutoff) s += exp((v - mx) * inv_t);
+        has_nan |= isnan(v) ? 1 : 0;
     }
     s = sub_group_reduce_add(s);
-    if (get_sub_group_local_id() == 0) s_sum[get_sub_group_id()] = s;
+    has_nan = sub_group_reduce_max(has_nan);
+    if (get_sub_group_local_id() == 0) {
+        s_sum[get_sub_group_id()] = s;
+        s_nan[get_sub_group_id()] = has_nan;
+    }
     barrier(CLK_LOCAL_MEM_FENCE);
     if (lid < 16) {
         const float t = sub_group_reduce_add(s_sum[lid]);
-        if (lid == 0) part[get_group_id(0)] = t;
+        const int n = sub_group_reduce_max(s_nan[lid]);
+        if (lid == 0) {
+            part[get_group_id(0)] = t;
+            part[nwg + get_group_id(0)] = n ? 1.0f : 0.0f;
+        }
     }
 }
 
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void logit_mass_f32_stage2(
-    global const float* restrict part, // [n]
-    global float*       restrict mass, // [1]
+    global const float* restrict part, // [2 * n] from stage 1
+    global float*       restrict out,  // [2]: mass, NaN flag
     const int n
 ) {
     local float s_sum[16];
+    local float s_nan[16];
     const int lid = (int)get_local_id(0);
     float s = 0.0f;
-    for (int i = lid; i < n; i += 256) s += part[i];
+    float f = 0.0f;
+    for (int i = lid; i < n; i += 256) {
+        s += part[i];
+        f = fmax(f, part[n + i]);
+    }
     s = sub_group_reduce_add(s);
-    if (get_sub_group_local_id() == 0) s_sum[get_sub_group_id()] = s;
+    f = sub_group_reduce_max(f);
+    if (get_sub_group_local_id() == 0) {
+        s_sum[get_sub_group_id()] = s;
+        s_nan[get_sub_group_id()] = f;
+    }
     barrier(CLK_LOCAL_MEM_FENCE);
     if (lid < 16) {
         const float t = sub_group_reduce_add(s_sum[lid]);
-        if (lid == 0) mass[0] = t;
+        const float g = sub_group_reduce_max(s_nan[lid]);
+        if (lid == 0) {
+            out[0] = t;
+            out[1] = g;
+        }
     }
 }

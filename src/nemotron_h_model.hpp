@@ -13,6 +13,7 @@
 // Speculative verify, TP/PP, prefix cache and multi-slot batching are not implemented and are rejected by the CLI.
 #include "l0_runtime.hpp"
 #include "nemotron_h_config.hpp"
+#include "sampler.hpp"
 
 #include <map>
 #include <string>
@@ -74,9 +75,10 @@ public:
     void forward_batch(const int* tok_ids, const int* positions, int M, int* out_next_tokens, bool compute_lm_head = true,
                        float* dump_last_logits = nullptr);
     void read_topk_logits(int rows, int K, float* out_val, int* out_idx);
-    // The 64 largest last-row logits (descending, ties by lower id) and the softmax mass the CPU top-p sampler would
-    // sum over the whole vocabulary at this temperature (kernels/xe2_ops.cl logit_mass_f32_stage1).
-    void read_top64_and_mass(float temperature, float* out_val, int* out_idx, float* out_mass);
+    // The 64 largest last-row logits (descending, ties by lower id), the softmax mass the CPU top-p sampler would sum
+    // over the whole vocabulary at this temperature and whether the row holds a NaN (kernels/xe2_ops.cl
+    // logit_mass_f32_stage1/2), for Sampler::sample_nucleus_from_topk.
+    void read_top64_and_mass(float temperature, GpuTop64Mass& out);
     void read_all_logits(float* dst, int rows);
 
 private:
