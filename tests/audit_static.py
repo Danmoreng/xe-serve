@@ -696,9 +696,23 @@ def check_readme_hygiene():
         if len(c_lines) > 90:
             bad.append(f"docs/CASCADIA.md has {len(c_lines)} lines (max 90). Keep it simple, direct, and free of bloat.")
 
+    for lang_file in ("README.zh-CN.md", "README.ja.md"):
+        lp = f"{ROOT}/{lang_file}"
+        if not os.path.exists(lp):
+            continue
+        ltxt = open(lp).read()
+        llines = ltxt.splitlines()
+        if len(llines) > 200:
+            bad.append(f"{lang_file} has {len(llines)} lines (max 200)")
+        for m in forbidden_headings.finditer(ltxt):
+            bad.append(f"{lang_file} contains changelog/release-delta heading: {m.group(0)!r}")
+        for tok in ("README.md", "docs/CASCADIA.md", "./install.sh --install-bin", "xe-serve quickstart", "xe_release_bench.py report", "native-hardware-benchmark.yml", "model-request.yml", "CHANGELOG.md"):
+            if tok not in ltxt:
+                bad.append(f"{lang_file} drifted from README.md: missing {tok!r}")
+
     if bad:
         raise AssertionError("README & onboarding hygiene failures:\n  " + "\n  ".join(bad))
-    print(f"[PASS] README.md, CASCADIA.md & issue-template onboarding gate (README {len(lines)}/200 lines)")
+    print(f"[PASS] README.md, translations, CASCADIA.md & issue-template onboarding gate (README {len(lines)}/200 lines)")
 
 
 if __name__ == "__main__":
