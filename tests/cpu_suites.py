@@ -10,7 +10,8 @@ Every tests/test_*.cpp and tests/test_*.py must be in SUITES, in EXCLUDED (with 
 .github/workflows/ci.yml directly. tests/audit_static.py gate 8 enforces that, so a new suite cannot be added
 and then forgotten. The runner prints the excluded suites on every run so a known failure stays visible.
 
-Groups: cpp (g++ build + run), py (stdlib only), py-torch (needs torch, numpy, safetensors; own CI job).
+Groups: cpp (C++ build + run), py (stdlib only), py-torch (needs torch, numpy, safetensors; own CI job).
+Set CXX to the compiler executable for the C++ suites, HTTP mock and static audit (default: g++).
 `--group all` runs every group.
 """
 import argparse
@@ -251,7 +252,8 @@ def run_suite(s, build_dir, compile_timeout, run_timeout):
     log, t0 = [], time.time()
     if s.kind == "cpp":
         exe = str(Path(build_dir) / s.name)
-        cmd = ["g++", "-std=c++20", *s.opt, "-Isrc", f"tests/{s.name}.cpp", *s.srcs, *s.flags, "-o", exe]
+        cmd = [os.environ.get("CXX") or "g++", "-std=c++20", *s.opt, "-Isrc", f"tests/{s.name}.cpp",
+               *s.srcs, *s.flags, "-o", exe]
         rc, out, _ = run(cmd, compile_timeout)
         if rc != 0:
             return False, time.time() - t0, "COMPILE FAILED: " + " ".join(cmd) + "\n" + out[-3000:]

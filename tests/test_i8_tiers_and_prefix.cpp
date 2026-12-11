@@ -111,6 +111,11 @@ static void test_validation() {
     CHECK(i8_validate_module(g128, ti("I8", {64, 256}), ti("F32", {64, 2}), false, 0, 256, 64) == "");
     CHECK(i8_validate_module(had, ti("I8", {64, 256}), ti("F32", {64}), false, 0, 256, 64) == "");
     CHECK(i8_validate_module(g128, ti("I8", {4, 64, 256}), ti("F32", {4, 64, 2}), true, 4, 256, 64) == "");
+    // Reusing the output vectors must replace the entire group shape with a single per-row dimension.
+    std::vector<int64_t> weights, scales;
+    i8_expected_shapes(g128, true, 4, 256, 64, weights, scales);
+    i8_expected_shapes(had, false, 0, 256, 64, weights, scales);
+    CHECK(scales == std::vector<int64_t>{64});
     // A per-row scale never passes for a g128 declaration, nor a group scale for had128.
     CHECK(i8_validate_module(g128, ti("I8", {64, 256}), ti("F32", {64}), false, 0, 256, 64).find("i8_scale shape must be [64, 2] for int8_g128") != std::string::npos);
     CHECK(i8_validate_module(had, ti("I8", {64, 256}), ti("F32", {64, 2}), false, 0, 256, 64).find("i8_scale shape must be [64] for int8_had128") != std::string::npos);

@@ -193,9 +193,9 @@ def check_decode128_spill_coverage():
 
 def check_cpp_warnings():
     r = subprocess.run(
-        ["bash", "-c", f"cd {ROOT} && g++ -std=c++20 -O2 -Wall -Wextra -Wuninitialized -Wno-unused-parameter -Isrc -fsyntax-only src/*.cpp 2>&1"],
-        capture_output=True,
-        text=True,
+        [os.environ.get("CXX") or "g++", "-std=c++20", "-O2", "-Wall", "-Wextra", "-Wuninitialized",
+         "-Wno-unused-parameter", "-Isrc", "-fsyntax-only", *sorted(glob.glob(f"{ROOT}/src/*.cpp"))],
+        cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
     )
     bad = [l for l in r.stdout.splitlines() if "warning:" in l or "error:" in l]
     if r.returncode != 0 or bad:
@@ -477,7 +477,7 @@ def check_xe_core_contract():
     with tempfile.TemporaryDirectory(prefix="xe_core_gate_") as tmp:
         exe = os.path.join(tmp, "test_xe_core_cpu")
         r = subprocess.run(
-            ["g++", "-std=c++20", "-O0", "-Wall", "-Wextra", "-Werror", f"-I{ROOT}/src",
+            [os.environ.get("CXX") or "g++", "-std=c++20", "-O0", "-Wall", "-Wextra", "-Werror", f"-I{ROOT}/src",
              f"{ROOT}/tests/test_xe_core_cpu.cpp", "-o", exe],
             capture_output=True, text=True,
         )
