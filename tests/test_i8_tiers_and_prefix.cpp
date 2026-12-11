@@ -18,6 +18,7 @@
 #include <random>
 #include <string>
 #include <vector>
+#include <unistd.h>
 
 using xe2::i8tiers::I8TierTable;
 using xe2::i8tiers::Meta;
@@ -1527,6 +1528,73 @@ static void test_miss_inspector_names_dropped_snapshots() {
     CHECK(pos == 0 && reason == "empty");
 }
 
+// Resident set size of this process in bytes (Linux /proc/self/statm), 0 when unavailable.
+static size_t self_rss_bytes() {
+    FILE* f = std::fopen("/proc/self/statm", "r");
+    if (!f) return 0;
+    unsigned long size = 0, resident = 0;
+    const int n = std::fscanf(f, "%lu %lu", &size, &resident);
+    std::fclose(f);
+    return n == 2 ? (size_t)resident * (size_t)sysconf(_SC_PAGESIZE) : 0;
+}
+
+static void test_page_backed_cow_blocks() {
+    // 1. Q4PageAllocator: page-aligned, zero-filled storage; resize default-initialises on top of zero pages.
+    {
+        xe2::Q4PageBytes b(3 * 4096 + 17);
+        CHECK(((uintptr_t)b.data() % 4096) == 0);
+        bool zero = true;
+        for (uint8_t v : b) zero &= (v == 0);
+        CHECK(zero);
+        b.assign(b.size(), 0xA5);
+        CHECK(b.front() == 0xA5 && b.back() == 0xA5);
+        xe2::Q4PageBytes empty;
+        CHECK(empty.empty() && empty.data() == nullptr);
+    }
+    // 2. Freed COW blocks go back to the kernel at once (no allocator heap holds them).
+    const size_t rss0 = self_rss_bytes();
+    if (rss0 == 0) return; // no /proc: nothing more to measure
+    constexpr size_t kBig = 96ULL << 20;
+    {
+        std::vector<uint8_t> raw(kBig, 0x3C);
+        xe2::Q4CowBuf buf;
+        buf.assign_flat(raw.data(), raw.size(), 512 * 1024); // 192 blocks of 512 KiB, like INT8 QSA KV
+        CHECK(buf.blocks.size() == kBig / (512 * 1024));
+        CHECK(buf == raw);
+        raw.clear();
+        raw.shrink_to_fit();
+        const size_t rss_held = self_rss_bytes();
+        CHECK(rss_held >= rss0 + kBig - (8ULL << 20));
+        buf.clear();
+        const size_t rss_freed = self_rss_bytes();
+        CHECK(rss_freed + kBig - (8ULL << 20) <= rss_held);
+    }
+    // 3. Entries the prefix cache evicts release their KV blocks before put() returns.
+    {
+        constexpr size_t kHostRam = 64ULL << 30;
+        Q4PrefixCache cache(true, 64, kHostRam); // 64 MiB budget: one 40 MiB entry fits, two do not
+        auto make_entry = [](int bias) {
+            auto e = std::make_shared<Q4PrefixEntry>();
+            e->tokens.resize(4096);
+            for (int i = 0; i < 4096; ++i) e->tokens[i] = bias + i;
+            e->ranks.resize(1);
+            e->ranks[0].len = 4096;
+            e->ranks[0].k_cache.resize(1);
+            std::vector<uint8_t> raw(40ULL << 20, (uint8_t)bias);
+            e->ranks[0].k_cache[0].assign_flat(raw.data(), raw.size(), 512 * 1024);
+            return e;
+        };
+        CHECK(cache.put(make_entry(1)));
+        const size_t rss_one = self_rss_bytes();
+        CHECK(cache.put(make_entry(100000)));
+        CHECK(cache.size() == 1);
+        const size_t rss_after_evict = self_rss_bytes();
+        CHECK(rss_after_evict <= rss_one + (8ULL << 20));
+        cache.clear();
+        CHECK(self_rss_bytes() + (32ULL << 20) <= rss_after_evict);
+    }
+}
+
 int main() {
     SECTION("INT8 tier tags: int8_g128 / int8_had128, VNNI (0,0) and unknown pairs rejected", test_tags);
     SECTION("fail-closed module validation: accept matrix + one reason per contract violation", test_validation);
@@ -1546,6 +1614,8 @@ int main() {
     SECTION("COW Tier-2 KV block deduplication & Cache-Miss Inspector (#50)", test_cow_dedup_and_miss_inspector);
     SECTION("Cache-Miss Inspector names refused and evicted snapshots instead of the shared header (#55)",
             test_miss_inspector_names_dropped_snapshots);
+    SECTION("page-backed COW blocks: zero-filled, and freed or evicted snapshots leave the resident set",
+            test_page_backed_cow_blocks);
 
     std::printf("%s: %d checks passed, %d failed\n", g_fail ? "FAILED" : "ALL PASSED", g_pass, g_fail);
     return g_fail ? 1 : 0;

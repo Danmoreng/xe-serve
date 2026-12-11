@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [Unreleased]
+
+### Fixed
+- **Host RAM grew far past the prefix-cache budget on long-running servers.** Tier-2 snapshot KV blocks (`Q4CowBuf`, 512 KiB each for INT8 QSA KV on Qwen4-35B-A3B) were `std::vector`s allocated by several worker threads, so glibc served them from per-thread arenas. When the LRU evicted or replaced an entry, or `put()` refused one, the freed blocks stayed in the arena heaps instead of going back to the kernel: after 12 h of agent traffic one `xe-serve` held 26 GiB of anonymous memory (11.6 GiB resident + 14.5 GiB swapped) with a 4 GiB cache budget, and the host ran out of RAM and swap. Live check on a running server (1x Arc Pro B65, `Qwen4-35B-A3B XeBit4.9`, `--kv-quant int8 --max-seq 344064 --mtp-k 4`, `xe_serve_prefix_cache_bytes` 3.55 GB): 156 arena heaps of 64 MiB, 10.4 GiB resident + 2.3 GiB swapped; one `malloc_trim(0)` dropped it to 4.7 GiB + 1.1 GiB. Snapshot blocks now come from `Q4PageAllocator` (`src/host_page_alloc.hpp`: one `mmap` per block, `munmap` on free): Qwen4 `Q4CowBuf` blocks, including those read back from the NVMe tier, and Gemma-4 Tier-2 blocks (`Gemma4T2Block::bytes`). `Q4PrefixCache::put()` destroys the entries it drops after releasing its lock and then calls `malloc_trim(0)` for the remaining malloc'd state buffers (`XE_NO_MALLOC_TRIM=1` turns the trim off). Snapshot contents, accounting, dedup and restore are unchanged. Test: new section in `tests/test_i8_tiers_and_prefix.cpp` (zero-filled page-aligned blocks; freed and evicted snapshots leave the resident set).
+
+---
+
 ## [0.14.0] - 2026-12-10
 
 > **Upgrading from `v0.13.0`?** Start with [`docs/AGENT-UPGRADE-v0.14.0.md`](docs/AGENT-UPGRADE-v0.14.0.md) — run `xe-serve quickstart` for an auto-detected Battlemage recipe, and run [`tools/xe_release_bench.py`](tools/xe_release_bench.py) **before** and **after** upgrading to measure real model-card sampling speeds, `p99 TBT`, and VRAM reductions on your own GPU.

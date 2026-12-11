@@ -24,6 +24,7 @@
 //   void write_rows(size_t owner, int plane, int slot0, int rows, const uint8_t* src);
 //   void flush();  // every queued read/write is complete; host buffers may be released after it
 // with slot ranges that never wrap (the cache splits ring ranges at the wrap point).
+#include "host_page_alloc.hpp"
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -172,7 +173,7 @@ inline uint64_t gemma4_t2_checksum(const uint8_t* p, size_t n) {
 struct Gemma4T2Block {
     int row0 = 0;
     int rows = 0;
-    std::vector<uint8_t> bytes;
+    Q4PageBytes bytes; // mmap-backed: an evicted block goes back to the kernel at once
     uint64_t checksum = 0;
 };
 using Gemma4T2BlockRef = std::shared_ptr<const Gemma4T2Block>;

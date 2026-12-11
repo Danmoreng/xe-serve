@@ -2795,7 +2795,7 @@ Q4RankSnapshot Qwen4Engine::capture_rank_snapshot(int len, bool include_mtp) {
         const uint8_t* src_u8 = static_cast<const uint8_t*>(src_dev);
         for (size_t off = 0; off < nbytes; off += step) {
             const size_t bl = std::min(step, nbytes - off);
-            auto blk = std::make_shared<std::vector<uint8_t>>(bl);
+            auto blk = std::make_shared<Q4PageBytes>(bl);
             l0_.d2h(blk->data(), src_u8 + off, bl);
             dst.blocks.push_back(std::move(blk));
         }
