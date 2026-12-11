@@ -9554,23 +9554,23 @@ void Qwen4Engine::enqueue_mtp_body(int M, int bucket, bool from_target_h, bool c
     l0_.d2h(h_out_tok_, d_out_tok_, sizeof(int));
 }
 
-ze_command_list_handle_t Qwen4Engine::get_or_record_mtp1_graph(int bucket) {
-    const int s = active_slot_;
-    if (graph_mtp1_[s][bucket] != nullptr) return graph_mtp1_[s][bucket];
+ze_command_list_handle_t Qwen4Engine::get_or_record_mtp1_graph(int bucket, bool compute_topk) {
+    auto& graph = graph_mtp1_[active_slot_][bucket][compute_topk ? 1 : 0];
+    if (graph != nullptr) return graph;
     auto cl = l0_.begin_record();
-    enqueue_mtp_body(1, bucket, /*from_target_h=*/false, /*compute_lm_head=*/true, /*compute_topk=*/true);
+    enqueue_mtp_body(1, bucket, /*from_target_h=*/false, /*compute_lm_head=*/true, compute_topk);
     l0_.end_record(cl);
-    graph_mtp1_[s][bucket] = cl;
+    graph = cl;
     return cl;
 }
 
-ze_command_list_handle_t Qwen4Engine::get_or_record_mtp0_graph(int M, int bucket) {
-    const int s = active_slot_;
-    if (graph_mtp0_[s][M][bucket] != nullptr) return graph_mtp0_[s][M][bucket];
+ze_command_list_handle_t Qwen4Engine::get_or_record_mtp0_graph(int M, int bucket, bool compute_topk) {
+    auto& graph = graph_mtp0_[active_slot_][M][bucket][compute_topk ? 1 : 0];
+    if (graph != nullptr) return graph;
     auto cl = l0_.begin_record();
-    enqueue_mtp_body(M, bucket, /*from_target_h=*/true, /*compute_lm_head=*/true, /*compute_topk=*/true);
+    enqueue_mtp_body(M, bucket, /*from_target_h=*/true, /*compute_lm_head=*/true, compute_topk);
     l0_.end_record(cl);
-    graph_mtp0_[s][M][bucket] = cl;
+    graph = cl;
     return cl;
 }
 
@@ -9611,8 +9611,8 @@ void Qwen4Engine::mtp_forward(const int* tok_ids, const int* positions, int M, b
     if (use_graph_replay_ && !mrope_step_active_ && !from_target_h && M == 1 && compute_lm_head) {
         try {
             if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
-            l0_.execute_recorded(get_or_record_mtp1_graph(bucket));
-            topk_ready_ = true;
+            l0_.execute_recorded(get_or_record_mtp1_graph(bucket, compute_topk));
+            topk_ready_ = compute_topk;
             if (out_next_tok) *out_next_tok = h_out_tok_[0];
             return;
         } catch (...) {
@@ -9623,8 +9623,8 @@ void Qwen4Engine::mtp_forward(const int* tok_ids, const int* positions, int M, b
     if (use_graph_replay_ && !mrope_step_active_ && from_target_h && M >= 1 && M <= std::min(max_decode_batch_, 8) && compute_lm_head) {
         try {
             if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
-            l0_.execute_recorded(get_or_record_mtp0_graph(M, bucket));
-            topk_ready_ = true;
+            l0_.execute_recorded(get_or_record_mtp0_graph(M, bucket, compute_topk));
+            topk_ready_ = compute_topk;
             if (out_next_tok) *out_next_tok = h_out_tok_[0];
             return;
         } catch (...) {
