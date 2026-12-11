@@ -2324,6 +2324,7 @@ void Qwen4Engine::alloc_scratch_and_kv() {
         d_tp_peer_flags_ = l0_.alloc_device((size_t)tp_size_ * sizeof(uint64_t), 64);
         d_tp_peer_mixed_ = l0_.alloc_device((size_t)tp_size_ * sizeof(uint64_t), 64);
         d_tp_peer_state_ = l0_.alloc_device((size_t)tp_size_ * sizeof(uint64_t), 64);
+        l0_.memset_zero(d_tp_recv_, (size_t)2 * tp_size_ * tp_slot_stride_ * 2);
         l0_.memset_zero(d_tp_flags_, (size_t)tp_size_ * sizeof(uint32_t));
         l0_.memset_zero(d_tp_epoch_, kTpEpochBytes);
         std::memset(d_tp_err_, 0, 64);
@@ -2795,7 +2796,7 @@ Q4RankSnapshot Qwen4Engine::capture_rank_snapshot(int len, bool include_mtp) {
         const uint8_t* src_u8 = static_cast<const uint8_t*>(src_dev);
         for (size_t off = 0; off < nbytes; off += step) {
             const size_t bl = std::min(step, nbytes - off);
-            auto blk = std::make_shared<std::vector<uint8_t>>(bl);
+            auto blk = std::make_shared<Q4PageBytes>(bl);
             l0_.d2h(blk->data(), src_u8 + off, bl);
             dst.blocks.push_back(std::move(blk));
         }
@@ -9554,23 +9555,23 @@ void Qwen4Engine::enqueue_mtp_body(int M, int bucket, bool from_target_h, bool c
     l0_.d2h(h_out_tok_, d_out_tok_, sizeof(int));
 }
 
-ze_command_list_handle_t Qwen4Engine::get_or_record_mtp1_graph(int bucket) {
-    const int s = active_slot_;
-    if (graph_mtp1_[s][bucket] != nullptr) return graph_mtp1_[s][bucket];
+ze_command_list_handle_t Qwen4Engine::get_or_record_mtp1_graph(int bucket, bool compute_topk) {
+    auto& graph = graph_mtp1_[active_slot_][bucket][compute_topk ? 1 : 0];
+    if (graph != nullptr) return graph;
     auto cl = l0_.begin_record();
-    enqueue_mtp_body(1, bucket, /*from_target_h=*/false, /*compute_lm_head=*/true, /*compute_topk=*/true);
+    enqueue_mtp_body(1, bucket, /*from_target_h=*/false, /*compute_lm_head=*/true, compute_topk);
     l0_.end_record(cl);
-    graph_mtp1_[s][bucket] = cl;
+    graph = cl;
     return cl;
 }
 
-ze_command_list_handle_t Qwen4Engine::get_or_record_mtp0_graph(int M, int bucket) {
-    const int s = active_slot_;
-    if (graph_mtp0_[s][M][bucket] != nullptr) return graph_mtp0_[s][M][bucket];
+ze_command_list_handle_t Qwen4Engine::get_or_record_mtp0_graph(int M, int bucket, bool compute_topk) {
+    auto& graph = graph_mtp0_[active_slot_][M][bucket][compute_topk ? 1 : 0];
+    if (graph != nullptr) return graph;
     auto cl = l0_.begin_record();
-    enqueue_mtp_body(M, bucket, /*from_target_h=*/true, /*compute_lm_head=*/true, /*compute_topk=*/true);
+    enqueue_mtp_body(M, bucket, /*from_target_h=*/true, /*compute_lm_head=*/true, compute_topk);
     l0_.end_record(cl);
-    graph_mtp0_[s][M][bucket] = cl;
+    graph = cl;
     return cl;
 }
 
@@ -9611,8 +9612,8 @@ void Qwen4Engine::mtp_forward(const int* tok_ids, const int* positions, int M, b
     if (use_graph_replay_ && !mrope_step_active_ && !from_target_h && M == 1 && compute_lm_head) {
         try {
             if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
-            l0_.execute_recorded(get_or_record_mtp1_graph(bucket));
-            topk_ready_ = true;
+            l0_.execute_recorded(get_or_record_mtp1_graph(bucket, compute_topk));
+            topk_ready_ = compute_topk;
             if (out_next_tok) *out_next_tok = h_out_tok_[0];
             return;
         } catch (...) {
@@ -9623,8 +9624,8 @@ void Qwen4Engine::mtp_forward(const int* tok_ids, const int* positions, int M, b
     if (use_graph_replay_ && !mrope_step_active_ && from_target_h && M >= 1 && M <= std::min(max_decode_batch_, 8) && compute_lm_head) {
         try {
             if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
-            l0_.execute_recorded(get_or_record_mtp0_graph(M, bucket));
-            topk_ready_ = true;
+            l0_.execute_recorded(get_or_record_mtp0_graph(M, bucket, compute_topk));
+            topk_ready_ = compute_topk;
             if (out_next_tok) *out_next_tok = h_out_tok_[0];
             return;
         } catch (...) {
@@ -9764,24 +9765,44 @@ void Qwen4Engine::tp_reduce_scatter_rows(void* buf, int M) {
         const int peer_r0 = (M * peer) / 2;
         const int peer_r1 = (M * (peer + 1)) / 2;
         const int peer_elems = (peer_r1 - peer_r0) * H;
-        const int slot_byte_stride = 4 * tp_slot_stride_;
-        const size_t my_off = (size_t)tp_rank_ * (size_t)tp_slot_stride_ * 2u;
-        const size_t peer_off = (size_t)peer * (size_t)tp_slot_stride_ * 2u;
-        void* send_base = static_cast<uint8_t*>(tp_peer_p2p_ ? tp_peer_recv_host_[(size_t)peer] : h_tp_recv_) + my_off;
-        void* recv_base = static_cast<uint8_t*>(tp_peer_p2p_ ? d_tp_recv_ : h_tp_recv_) + peer_off;
         void* peer_slice = static_cast<uint16_t*>(buf) + (size_t)peer_r0 * (size_t)H;
         void* own_slice = static_cast<uint16_t*>(buf) + (size_t)own_r0 * (size_t)H;
         const uint32_t gx_q = (uint32_t)(((size_t)(peer_elems / kQ4TpInt8Block) * 16u + 255u) / 256u);
-        l0_.launch(k_tp_quant_slice_i8_, gx_q, 1u, 1u, 256u, 1u, 1u,
-                   peer_slice, send_base, d_tp_epoch_, d_tp_err_, peer_elems, slot_byte_stride, 0);
+        const uint32_t gx = (uint32_t)(((size_t)(own_elems >> 3) + 255u) / 256u);
         if (tp_peer_p2p_) {
+            // Issue #107: never pass a remote peer pointer to CCS quant_slice or rely on un-flushed
+            // L3 P2P shader stores for 4-byte scales. Quantize locally, transfer via l0_.d2d(), sync
+            // with k_tp_barrier_ + l0_.barrier(), and dequantize from the local recv slot.
+            const int slot = (++tp_large_slot_) & 1;
+            const auto lay = q4_tp_int8_p2p_layout((size_t)tp_slot_stride_);
+            const size_t send_wire = q4_tp_int8_wire_bytes((size_t)peer_elems);
+            const size_t recv_wire = q4_tp_int8_wire_bytes((size_t)own_elems);
+            if (send_wire > lay.slot_bytes || recv_wire > lay.slot_bytes ||
+                lay.total_bytes > (size_t)2 * (size_t)tp_size_ * (size_t)tp_slot_stride_ * 2u) {
+                throw std::runtime_error("Fail-closed: INT8 TP RS P2P staging exceeded d_tp_recv_ slot");
+            }
+            void* local_send = static_cast<uint8_t*>(d_tp_recv_) + lay.send_off;
+            void* peer_recv  = static_cast<uint8_t*>(tp_peer_recv_host_[(size_t)peer]) + lay.recv_off[(size_t)slot];
+            void* own_recv   = static_cast<uint8_t*>(d_tp_recv_) + lay.recv_off[(size_t)slot];
+            l0_.launch(k_tp_quant_slice_i8_, gx_q, 1u, 1u, 256u, 1u, 1u,
+                       peer_slice, local_send, d_tp_epoch_, d_tp_err_, peer_elems, 0, 0);
+            l0_.d2d(peer_recv, local_send, send_wire);
             l0_.launch(k_tp_barrier_, 1u, 1u, 1u, 1u, 1u, 1u,
                        d_tp_peer_flags_, d_tp_epoch_, d_tp_err_, tp_rank_, tp_size_);
-        } else {
-            l0_.launch(k_tp_barrier_host_, 1u, 1u, 1u, 1u, 1u, 1u,
-                       h_tp_flags_, d_tp_epoch_, d_tp_err_, tp_rank_, tp_size_);
+            l0_.barrier();
+            l0_.launch(k_tp_rs_dequant_sum2_i8_, gx, 1u, 1u, 256u, 1u, 1u,
+                       own_slice, own_recv, d_tp_epoch_, d_tp_err_, tp_rank_, own_elems, 0);
+            return;
         }
-        const uint32_t gx = (uint32_t)(((size_t)(own_elems >> 3) + 255u) / 256u);
+        const int slot_byte_stride = 4 * tp_slot_stride_;
+        const size_t my_off = (size_t)tp_rank_ * (size_t)tp_slot_stride_ * 2u;
+        const size_t peer_off = (size_t)peer * (size_t)tp_slot_stride_ * 2u;
+        void* send_base = static_cast<uint8_t*>(h_tp_recv_) + my_off;
+        void* recv_base = static_cast<uint8_t*>(h_tp_recv_) + peer_off;
+        l0_.launch(k_tp_quant_slice_i8_, gx_q, 1u, 1u, 256u, 1u, 1u,
+                   peer_slice, send_base, d_tp_epoch_, d_tp_err_, peer_elems, slot_byte_stride, 0);
+        l0_.launch(k_tp_barrier_host_, 1u, 1u, 1u, 1u, 1u, 1u,
+                   h_tp_flags_, d_tp_epoch_, d_tp_err_, tp_rank_, tp_size_);
         l0_.launch(k_tp_rs_dequant_sum2_i8_, gx, 1u, 1u, 256u, 1u, 1u,
                    own_slice, recv_base, d_tp_epoch_, d_tp_err_, tp_rank_, own_elems, slot_byte_stride);
         return;
@@ -9815,28 +9836,41 @@ void Qwen4Engine::tp_all_gather_rows(void* src, void* peer_table, int M, int row
         const int peer_r0 = (M * peer) / 2;
         const int peer_r1 = (M * (peer + 1)) / 2;
         const int peer_elems = (peer_r1 - peer_r0) * row_elems;
-        // P2P: peer owns the entire epoch slot of our d_tp_recv_ (4 * max_batch * H bytes >= wire_bytes(own_rows * 4H)).
-        // Host: each rank owns half of an h_tp_ag_ epoch slot (tp_ag_stride_ = 4 * max_batch * H bytes).
-        const int slot_byte_stride = tp_peer_p2p_ ? (4 * tp_slot_stride_) : (2 * tp_ag_stride_);
-        void* send_base = tp_peer_p2p_
-            ? tp_peer_recv_host_[(size_t)peer]
-            : static_cast<void*>(static_cast<uint8_t*>(h_tp_ag_) + (size_t)tp_rank_ * (size_t)tp_ag_stride_);
-        void* recv_base = tp_peer_p2p_
-            ? d_tp_recv_
-            : static_cast<void*>(static_cast<uint8_t*>(h_tp_ag_) + (size_t)peer * (size_t)tp_ag_stride_);
         void* own_slice = static_cast<uint16_t*>(src) + (size_t)own_r0 * (size_t)row_elems;
         void* peer_slice = static_cast<uint16_t*>(src) + (size_t)peer_r0 * (size_t)row_elems;
         const uint32_t gx_q = (uint32_t)(((size_t)(own_elems / kQ4TpInt8Block) * 16u + 255u) / 256u);
-        l0_.launch(k_tp_quant_slice_i8_, gx_q, 1u, 1u, 256u, 1u, 1u,
-                   own_slice, send_base, d_tp_epoch_, d_tp_err_, own_elems, slot_byte_stride, 1);
+        const uint32_t gx = (uint32_t)(((size_t)(peer_elems >> 3) + 255u) / 256u);
         if (tp_peer_p2p_) {
+            // Issue #107: local quantize + l0_.d2d() + barrier + L3 invalidate + local dequantize.
+            const int slot = (++tp_large_slot_) & 1;
+            const auto lay = q4_tp_int8_p2p_layout((size_t)tp_slot_stride_);
+            const size_t send_wire = q4_tp_int8_wire_bytes((size_t)own_elems);
+            const size_t recv_wire = q4_tp_int8_wire_bytes((size_t)peer_elems);
+            if (send_wire > lay.slot_bytes || recv_wire > lay.slot_bytes ||
+                lay.total_bytes > (size_t)2 * (size_t)tp_size_ * (size_t)tp_slot_stride_ * 2u) {
+                throw std::runtime_error("Fail-closed: INT8 TP AG P2P staging exceeded d_tp_recv_ slot");
+            }
+            void* local_send = static_cast<uint8_t*>(d_tp_recv_) + lay.send_off;
+            void* peer_recv  = static_cast<uint8_t*>(tp_peer_recv_host_[(size_t)peer]) + lay.recv_off[(size_t)slot];
+            void* own_recv   = static_cast<uint8_t*>(d_tp_recv_) + lay.recv_off[(size_t)slot];
+            l0_.launch(k_tp_quant_slice_i8_, gx_q, 1u, 1u, 256u, 1u, 1u,
+                       own_slice, local_send, d_tp_epoch_, d_tp_err_, own_elems, 0, 1);
+            l0_.d2d(peer_recv, local_send, send_wire);
             l0_.launch(k_tp_barrier_, 1u, 1u, 1u, 1u, 1u, 1u,
                        d_tp_peer_flags_, d_tp_epoch_, d_tp_err_, tp_rank_, tp_size_);
-        } else {
-            l0_.launch(k_tp_barrier_host_, 1u, 1u, 1u, 1u, 1u, 1u,
-                       h_tp_flags_, d_tp_epoch_, d_tp_err_, tp_rank_, tp_size_);
+            l0_.barrier();
+            l0_.launch(k_tp_ag_dequant_i8_, gx, 1u, 1u, 256u, 1u, 1u,
+                       peer_slice, own_recv, d_tp_epoch_, peer_elems, 0);
+            return;
         }
-        const uint32_t gx = (uint32_t)(((size_t)(peer_elems >> 3) + 255u) / 256u);
+        // Host: each rank owns half of an h_tp_ag_ epoch slot (tp_ag_stride_ = 4 * max_batch * H bytes).
+        const int slot_byte_stride = 2 * tp_ag_stride_;
+        void* send_base = static_cast<uint8_t*>(h_tp_ag_) + (size_t)tp_rank_ * (size_t)tp_ag_stride_;
+        void* recv_base = static_cast<uint8_t*>(h_tp_ag_) + (size_t)peer * (size_t)tp_ag_stride_;
+        l0_.launch(k_tp_quant_slice_i8_, gx_q, 1u, 1u, 256u, 1u, 1u,
+                   own_slice, send_base, d_tp_epoch_, d_tp_err_, own_elems, slot_byte_stride, 1);
+        l0_.launch(k_tp_barrier_host_, 1u, 1u, 1u, 1u, 1u, 1u,
+                   h_tp_flags_, d_tp_epoch_, d_tp_err_, tp_rank_, tp_size_);
         l0_.launch(k_tp_ag_dequant_i8_, gx, 1u, 1u, 256u, 1u, 1u,
                    peer_slice, recv_base, d_tp_epoch_, peer_elems, slot_byte_stride);
         return;
@@ -9885,23 +9919,22 @@ void Qwen4Engine::set_tp_prefill_int8(bool on) {
 void Qwen4Engine::enqueue_tp_allreduce(void* buf, int M) {
     if (tp_size_ <= 1) return;
     int n_elems = M * cfg_.hidden_size;
-    if (q4_tp_use_int8(tp_prefill_int8_, M)) {
-        // Every rank quantizes its own partial too and all ranks sum the same INT8 bytes in rank order,
-        // so the replicated hidden state stays identical across ranks. Slot = GPU epoch, as in the scatter path.
+    // Issue #107: never run k_tp_quant_i8_ over direct P2P (4-byte scale CCS P2P stores are not
+    // L3-coherent across qwen4_tp_barrier_peer). In normal SP mode, only layer 0 attention calls
+    // enqueue_tp_allreduce (1/80 collectives), so keeping non-SP AR exact BF16 under normal SP
+    // guarantees P2P == Host-USM bit-exactness across all prompt lengths M > 32.
+    static const bool no_tp_sp = env_flag_on("XE_NO_TP_SP");
+    if (!tp_peer_p2p_ && no_tp_sp && q4_tp_use_int8(tp_prefill_int8_, M)) {
+        // Host-USM non-SP INT8 all-reduce: every rank writes into shared Host USM WC buffer.
         const uint32_t gx_q = (uint32_t)(((size_t)(n_elems / kQ4TpInt8Block) * 16u + 255u) / 256u);
         l0_.launch(k_tp_quant_i8_, gx_q, 1u, 1u, 256u, 1u, 1u,
-                   buf, d_tp_peer_bufs_, tp_peer_p2p_ ? d_tp_recv_ : h_tp_recv_, d_tp_epoch_, d_tp_err_,
-                   tp_peer_p2p_ ? 0 : 1, tp_rank_, tp_size_, n_elems, tp_slot_stride_);
-        if (tp_peer_p2p_) {
-            l0_.launch(k_tp_barrier_, 1u, 1u, 1u, 1u, 1u, 1u,
-                       d_tp_peer_flags_, d_tp_epoch_, d_tp_err_, tp_rank_, tp_size_);
-        } else {
-            l0_.launch(k_tp_barrier_host_, 1u, 1u, 1u, 1u, 1u, 1u,
-                       h_tp_flags_, d_tp_epoch_, d_tp_err_, tp_rank_, tp_size_);
-        }
+                   buf, d_tp_peer_bufs_, h_tp_recv_, d_tp_epoch_, d_tp_err_,
+                   1, tp_rank_, tp_size_, n_elems, tp_slot_stride_);
+        l0_.launch(k_tp_barrier_host_, 1u, 1u, 1u, 1u, 1u, 1u,
+                   h_tp_flags_, d_tp_epoch_, d_tp_err_, tp_rank_, tp_size_);
         const uint32_t gx = (uint32_t)(((size_t)(n_elems >> 3) + 255u) / 256u);
         l0_.launch(k_tp_dequant_i8_, gx, 1u, 1u, 256u, 1u, 1u,
-                   buf, tp_peer_p2p_ ? d_tp_recv_ : h_tp_recv_, d_tp_epoch_, tp_size_, n_elems, tp_slot_stride_);
+                   buf, h_tp_recv_, d_tp_epoch_, tp_size_, n_elems, tp_slot_stride_);
         return;
     }
     if (!tp_peer_p2p_) {

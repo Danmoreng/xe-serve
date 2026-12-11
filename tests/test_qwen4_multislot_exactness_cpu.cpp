@@ -463,10 +463,25 @@ void test_kernel_source_and_build_invariants() {
             "qwen4_ms_attn_gqa_xmx_d256_s1 must preserve exact XMX DPAS ((N) << 7) addressing");
     require(ms.find("if (sc > m_max)") != std::string::npos,
             "qwen4_multislot.cl sparse attention must use exact if (sc > m_max) branch");
-    require(bld.find("53, True, None") != std::string::npos,
-            "build_all.sh must gate xe2_ops at 53 kernels with all-kernel 0-spill");
-    require(bld.find("14, True, None") != std::string::npos,
-            "build_all.sh must gate qwen4_multislot at 14 kernels with all-kernel 0-spill");
+    auto require_all_zero_spill_gate = [&](const char* mod_name, int min_kernels) {
+        const std::string needle = std::string("(\"") + mod_name + "\",";
+        const size_t pos = bld.find(needle);
+        require(pos != std::string::npos, "build_all.sh must define kernel module");
+        const size_t end = bld.find("),", pos);
+        require(end != std::string::npos, "build_all.sh module tuple must terminate");
+        const std::string tuple = bld.substr(pos, end - pos + 2);
+        const size_t gate = tuple.find(", True, None),");
+        require(gate != std::string::npos, "build_all.sh must enforce all-kernel 0-spill (True, None)");
+        size_t num_end = gate;
+        while (num_end > 0 && (tuple[num_end - 1] == ' ' || tuple[num_end - 1] == '\t')) --num_end;
+        size_t num_start = num_end;
+        while (num_start > 0 && tuple[num_start - 1] >= '0' && tuple[num_start - 1] <= '9') --num_start;
+        require(num_start < num_end, "build_all.sh must specify integer kernel count");
+        const int count = std::stoi(tuple.substr(num_start, num_end - num_start));
+        require(count >= min_kernels, "build_all.sh kernel count must not drop below gated baseline");
+    };
+    require_all_zero_spill_gate("xe2_ops", 64);
+    require_all_zero_spill_gate("qwen4_multislot", 14);
 }
 
 } // namespace

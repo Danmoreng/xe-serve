@@ -5982,6 +5982,9 @@ static void print_usage() {
         "  --kv-unified / --no-kv-unified  Qwen4 MoE: hardware-MMU 2 MiB paged unified KV pool shared across all\n"
         "                                serving slots (Issue #25). Default ON on one GPU (not with --loop); --tp/--pp: ON when --max-concurrent > 1.\n"
         "  --kv-pool-mb N                Cap unified paged KV pool size in MiB (0 = auto-size from free VRAM).\n"
+        "  --default-max-tokens N        Serve mode: default output token cap (used for both KV admission and generation)\n"
+        "                                when a request omits max_tokens / max_completion_tokens / max_output_tokens\n"
+        "                                (default unset = fill remaining context up to max_seq / KV pool; Issue #98).\n"
         "  --vram-reserve-mb N           Driver/runtime VRAM headroom kept free during allocation and auto-sizing\n"
         "                                (128..16384 MiB, default 1024; env when the flag is omitted: XE_VRAM_RESERVE_MB).\n"
         "  --vision-residency vram|ram   Qwen4 only: where the native Vision weights (851.8 MiB BF16) live. vram (default) keeps\n"
@@ -6165,6 +6168,7 @@ static int run_main(int argc, char** original_argv) {
     std::string devices_csv;
     int max_seq = 32768;
     int max_tokens = 128;
+    int default_max_tokens = 0;
     int suffix_k = 0;
     int dspark_k = 0;
     int draft_k = 7;
@@ -6324,6 +6328,11 @@ static int run_main(int argc, char** original_argv) {
         }
         else if (a == "--max-seq") max_seq = parse_int(a, next_val(a, i));
         else if (a == "--max-tokens") max_tokens = parse_int(a, next_val(a, i));
+        else if (a == "--default-max-tokens") {
+            const int n = parse_int(a, next_val(a, i));
+            if (n < 1) throw std::runtime_error("--default-max-tokens must be >= 1 (got " + std::to_string(n) + ")");
+            default_max_tokens = n;
+        }
         else if (a == "--suffix-draft") suffix_k = parse_int(a, next_val(a, i));
         else if (a == "--dspark") dspark_k = parse_int(a, next_val(a, i));
         else if (a == "--dflash2") dflash2_dir = next_val(a, i);
@@ -7250,6 +7259,7 @@ static int run_main(int argc, char** original_argv) {
                 return total;
             };
             hcfg.max_seq = max_seq;
+            hcfg.default_max_tokens = default_max_tokens;
             hcfg.max_concurrent = max_concurrent;
             hcfg.max_body_bytes = (size_t)max_body_mb * 1024ULL * 1024ULL;
             hcfg.sse_keep_alive_interval = sse_keep_alive_interval;
@@ -7420,6 +7430,7 @@ static int run_main(int argc, char** original_argv) {
         hc.device_name = device_name;
         hc.vram_gib = (double)alloc_bytes / (1024.0 * 1024.0 * 1024.0);
         hc.max_seq = max_seq;
+        hc.default_max_tokens = default_max_tokens;
         hc.sse_keep_alive_interval = sse_keep_alive_interval;
         hc.header_timeout_seconds = header_timeout_s;
         hc.keep_alive_idle_seconds = keep_alive_timeout_s;

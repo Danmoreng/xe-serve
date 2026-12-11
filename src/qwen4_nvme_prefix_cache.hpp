@@ -667,7 +667,7 @@ public:
         size_t left = static_cast<size_t>(tot_bytes);
         while (left > 0) {
             const size_t len = std::min(step, left);
-            auto blk = std::make_shared<std::vector<uint8_t>>(len);
+            auto blk = std::make_shared<Q4PageBytes>(len);
             if (!read_bytes(blk->data(), len)) return false;
             out.blocks.push_back(std::move(blk));
             left -= len;

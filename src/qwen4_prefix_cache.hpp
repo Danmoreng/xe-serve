@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #pragma once
+#include "host_page_alloc.hpp"
 #include "qwen4_gdn_state.hpp"
 #include "sha256.hpp"
 
@@ -56,7 +57,7 @@ inline bool q4_match_prefix_images(std::span<const Qwen4ImageKey> stored,
 // shared_ptr blocks in host RAM, eliminating ladder & multi-turn KV duplication (#50).
 struct Q4CowBuf {
     static constexpr int kBlockTokens = 1024;
-    std::vector<std::shared_ptr<const std::vector<uint8_t>>> blocks;
+    std::vector<std::shared_ptr<const Q4PageBytes>> blocks; // mmap-backed: unmapped when the last owner drops it
     size_t block_bytes = 0; // bytes per full kBlockTokens block (0 => unsplit single block)
     size_t total_bytes = 0;
 
@@ -85,7 +86,7 @@ struct Q4CowBuf {
         blocks.reserve((nbytes + step - 1) / step);
         for (size_t off = 0; off < nbytes; off += step) {
             const size_t len = std::min(step, nbytes - off);
-            auto blk = std::make_shared<std::vector<uint8_t>>(len);
+            auto blk = std::make_shared<Q4PageBytes>(len);
             if (data) std::memcpy(blk->data(), data + off, len);
             blocks.push_back(std::move(blk));
         }
@@ -926,6 +927,14 @@ private:
     bool put_impl(std::shared_ptr<Q4PrefixEntry> entry, bool count_refusal) {
         if (!enabled_ || max_bytes_ == 0 || !entry || entry->tokens.empty()) return false;
         entry->recompute_bytes();
+        // Declared first so it runs last: after the lock is released and after every snapshot this call
+        // drops (below) has been freed, hand the remaining malloc'd state buffers back to the kernel.
+        // The mmap-backed KV blocks are unmapped as soon as their last owner goes.
+        struct ReleaseFreeHeap {
+            bool on = false;
+            ~ReleaseFreeHeap() { if (on) q4_release_free_heap(); }
+        } release_after;
+        std::vector<std::shared_ptr<Q4PrefixEntry>> dropped_entries; // destroyed outside mu_
         std::shared_ptr<Q4PrefixTier3> t3_owned;
         Q4PrefixTier3* t3 = nullptr;
         std::vector<std::shared_ptr<Q4PrefixEntry>> evicted_to_spill;
@@ -950,6 +959,8 @@ private:
                     }
                     remember_dropped_locked(drop_key(*entry, "capture_refused"));
                 }
+                dropped_entries.push_back(std::move(entry));
+                release_after.on = true;
                 return false;
             }
             // Distinct image bytes can share all token IDs, including the image placeholders.
@@ -960,7 +971,9 @@ private:
                     e->tokens.size() == entry->tokens.size() && e->images == entry->images &&
                     std::memcmp(e->tokens.data(), entry->tokens.data(), e->tokens.size() * sizeof(int32_t)) == 0) {
                     account_remove_locked(*e);
+                    dropped_entries.push_back(std::move(entries_[i]));
                     entries_.erase(entries_.begin() + (ptrdiff_t)i);
+                    release_after.on = true;
                     break;
                 }
             }
@@ -981,7 +994,9 @@ private:
                     evicted_to_spill.push_back(std::move(victim_entry));
                 } else {
                     remember_dropped_locked(drop_key(*victim_entry, "evicted_by_budget"));
+                    dropped_entries.push_back(std::move(victim_entry));
                 }
+                release_after.on = true;
             }
             if (cur_bytes_ + entry_new_bytes_locked(*entry) <= max_bytes_) {
                 entry->lru_tick = ++tick_;
@@ -989,6 +1004,9 @@ private:
                 forget_dropped_locked(drop_key(*entry, ""));
                 entries_.push_back(std::move(entry));
                 stored = true;
+            } else {
+                dropped_entries.push_back(std::move(entry));
+                release_after.on = true;
             }
         }
         // Hand evicted cold entries off to Tier-3 outside mu_ so NVMe spillover never blocks RAM lookups.
