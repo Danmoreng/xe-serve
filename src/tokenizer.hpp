@@ -164,6 +164,7 @@ public:
             : tok_(tok), skip_special_(skip_special), strip_initial_space_(strip_initial_space) {}
         std::string push(int32_t id);
         std::string finish();
+        size_t buffered_bytes() const { return pending_bytes_.size(); }
     private:
         const Tokenizer& tok_;
         bool skip_special_ = true;
@@ -184,6 +185,7 @@ public:
         void set_tool_call_token(int32_t id) { tool_call_id_ = id; }
         ReasoningDelta push(int32_t id, const std::string& decoded_piece);
         ReasoningDelta finish();
+        size_t buffered_bytes() const { return hold_.size(); }
     private:
         ReasoningDelta push_gemma4(int32_t id, const std::string& decoded_piece);
         std::string family_;

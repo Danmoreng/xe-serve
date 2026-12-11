@@ -92,7 +92,9 @@ struct Backend {
         for (int i = 0; i < n && i < req.max_tokens; ++i) {
             if (token_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(token_ms));
             ++s.completion_tokens;
-            if (!cb(ids.empty() ? 0 : ids[(size_t)i], nullptr)) break;
+            const int token = ids.empty() ? 0 : ids[(size_t)i];
+            const xe2::TokenLogprobInfo report{token, -0.5, {}};
+            if (!cb(token, req.sampling.reports_logprobs() ? &report : nullptr)) break;
         }
         s.finish_reason = s.completion_tokens >= req.max_tokens ? "length" : "stop";
         return s;
@@ -290,6 +292,48 @@ std::string stream_to_end(int port, std::string_view path, std::string_view json
     Client c(port);
     c.send(post(json, path));
     return c.until_closed();
+}
+
+void test_stop_logprobs(int port, int think_end, int merged) {
+    auto script = [](std::vector<int> ids) {
+        std::lock_guard lock(g_backend.mu);
+        g_backend.script = std::move(ids);
+    };
+    constexpr auto route = "/v1/completions";
+    constexpr auto body = R"({"prompt":"a","stop":"BC","logprobs":1})";
+    script({'X', 'A', 'B', 'C'});
+    const auto plain = body_of(request(port, route, body));
+    check(has(plain, R"("text":"XA")") && has(plain, R"("tokens":["X","A"])") &&
+          has(plain, R"("text_offset":[0,1])"), "stop prefix is absent from completion logprobs", plain);
+    const auto sse = stream_to_end(port, route, R"({"prompt":"a","stop":"BC","logprobs":1,"stream":true})");
+    check(has(sse, R"("text":"X","finish_reason":null,"logprobs":{"tokens":["X"])") &&
+          has(sse, R"("text":"A","finish_reason":null,"logprobs":{"tokens":["A"])") &&
+          !has(sse, R"("B")") && has(sse, "[DONE]"), "each text delta carries only its own reports", sse);
+
+    // The safe substring of a partially stopped token may be shown. Its ID would disclose the rest.
+    script({'X', merged, 'C'}); // merged = "AB"
+    const auto cut = body_of(request(port, route, body));
+    check(has(cut, R"("text":"XA")") && has(cut, R"("tokens":["X"])") &&
+          has(cut, R"("token_ids":[88])"), "stop inside a token omits its whole report", cut);
+
+    // A non-matching suffix must drain at EOF. The two bytes of é count as one character.
+    script({0xc3, 0xa9, 'B'});
+    const auto eof = body_of(request(port, route, body));
+    check(has(eof, R"("text":"éB")") && has(eof, R"("token_ids":[195,169,66])") &&
+          has(eof, R"("text_offset":[0,1,1])"), "split UTF-8 token reports and pending suffix drain at EOF", eof);
+
+    // A stop in reasoning is ordinary text. The same stop in content must suppress both reports.
+    script({'B', 'C', think_end, 'A', 'B', 'C'});
+    for (bool stream : {false, true}) {
+        const std::string chat = R"({"messages":[{"role":"user","content":"hi"}],"enable_thinking":true,)"
+                                 R"("stop":"BC","logprobs":true,"stream":)" + std::string(stream ? "true}" : "false}");
+        const auto response = stream ? stream_to_end(port, "/v1/chat/completions", chat)
+                                     : request(port, "/v1/chat/completions", chat);
+        for (const char* chosen : {R"("token":"A")", R"("token":"B")", R"("token":"C")"}) {
+            check(has(response, chosen) && response.find(chosen) == response.rfind(chosen),
+                  "chat delivers each visible or reasoning report exactly once", response);
+        }
+    }
 }
 
 JsonVal completed_response(const std::string& stream) {
@@ -1072,6 +1116,7 @@ int main() {
             if (u == "\"" || u == "\\") u = "\\" + u;
             add_vocab(u);
         }
+        const int merged = add_vocab("AB");
         NemotronIds id{};
         for (auto [name, slot] : {std::pair<const char*, int*>{"<|im_start|>", &id.im_start}, {"<|im_end|>", &id.im_end},
                                   {"<think>", &id.think}, {"</think>", &id.think_end}}) {
@@ -1087,7 +1132,11 @@ int main() {
         HttpServerConfig cfg;
         cfg.model_family = "nemotron_h";
         cfg.thinking_budget_enforced = true; // as the NemotronH serve path in src/main.cpp
-        with_server(nh, cfg, [&](int port) { test_nemotron_h(port, nh, id); });
+        with_server(nh, cfg, [&](int port) {
+            test_nemotron_h(port, nh, id);
+            g_backend.reset();
+            test_stop_logprobs(port, id.think_end, merged);
+        });
     }
 
     {

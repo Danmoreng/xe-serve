@@ -124,6 +124,10 @@ This reference covers the user-facing `xe-serve` command line. Values and defaul
 | `--sse-keep-alive-interval <seconds>` | default `30` | Idle SSE heartbeat; `0` disables. |
 | `--update-check` / `--no-update-check` | default enabled | Non-blocking, cached release notification in server mode. |
 
+### Stop sequences and token probabilities
+
+On `/v1/completions` and `/v1/chat/completions`, requests with both `stop` and `logprobs` receive a token report once the stop filter releases the whole token. When a stop begins within a token, the response includes its visible prefix and omits that token's report. The same rule applies to streaming and buffered responses.
+
 ### Stateful Responses
 
 On `POST /v1/responses`, send `"store": true` to opt into in-memory retention, then use the final response's ID as `previous_response_id` with the next turn's new input. The local default is `store: false`. See the [README](../README.md#stateful-responses) for the request flow, privacy and retention details.

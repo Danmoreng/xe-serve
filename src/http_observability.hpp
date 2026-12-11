@@ -8,6 +8,7 @@
 
 #include <array>
 #include <charconv>
+#include <deque>
 #include <iterator>
 #include <span>
 #include <set>
@@ -208,6 +209,8 @@ class HttpLogprobReports {
     size_t offset_ = 0;
 
 public:
+    void record(HttpLogprob row) { pending_.push_back(std::move(row)); }
+
     void record(const TokenLogprobInfo* info, std::string_view bytes) {
         if (!info) return;
         pending_.push_back({*info, offset_});
@@ -226,6 +229,58 @@ public:
 
     std::string response_field(const Tokenizer& tok, bool chat) const {
         return ",\"logprobs\":" + format_logprobs(tok, delivered_, chat);
+    }
+};
+
+// Only used for logprobs + stop. The decoder and reasoning splitter may hold input
+// bytes between callbacks. Once they classify a token as content, wait for the stop
+// filter to release its *last* byte. A match inside a token suppresses its entire
+// report, including the selected token ID and alternatives.
+class StopLogprobBuffer {
+    struct Row {
+        size_t end;
+        HttpLogprob report;
+    };
+    std::deque<Row> input_, content_;
+    size_t input_bytes_ = 0, consumed_ = 0, content_bytes_ = 0, released_ = 0, offset_ = 0;
+    HttpLogprobReports& ready_;
+
+public:
+    explicit StopLogprobBuffer(HttpLogprobReports& ready) : ready_(ready) {}
+
+    void record(const TokenLogprobInfo* info, std::string_view bytes) {
+        input_bytes_ += bytes.size();
+        if (info) {
+            input_.push_back({input_bytes_, {*info, offset_}});
+            offset_ += utf8_token_characters(bytes);
+        }
+    }
+
+    void split(const ReasoningDelta& d, size_t buffered) {
+        // A held U+FFFD may use more decoded bytes than the invalid input.
+        const size_t end = input_bytes_ - std::min(buffered, input_bytes_ - consumed_);
+        content_bytes_ += d.content.size();
+        while (!input_.empty() && input_.front().end <= end) {
+            auto& row = input_.front();
+            if (!d.content.empty()) {
+                // If decoding changed the byte count (replacement characters or
+                // stripped controls), conservatively wait for the whole piece.
+                const size_t tail = end - consumed_ == d.content.size() ? end - row.end : 0;
+                content_.push_back({content_bytes_ - tail, std::move(row.report)});
+            } else if (!d.reasoning.empty()) {
+                ready_.record(std::move(row.report));
+            }
+            input_.pop_front();
+        }
+        consumed_ = end;
+    }
+
+    void release(size_t bytes) {
+        released_ += bytes;
+        while (!content_.empty() && content_.front().end <= released_) {
+            ready_.record(std::move(content_.front().report));
+            content_.pop_front();
+        }
     }
 };
 

@@ -1610,7 +1610,7 @@ struct GenSink {
     std::function<bool(const std::string&)> on_content;
     std::function<bool(const ParsedToolCall&)> on_tool_call;
     std::function<bool()> on_wait; // polled while the request is queued or prefilling (keep-alives)
-    std::function<void(const xe2::TokenLogprobInfo*, const std::string&)> on_token_logprob;
+    xe2::HttpLogprobReports* logprobs = nullptr;
 };
 
 struct GenResult {
@@ -1635,6 +1635,8 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
     Tokenizer::ReasoningSplitter rsplit(cfg.model_family, p.prompt_reasoning);
     rsplit.set_tool_call_token(p.greq.thinking_tool_call_id);
     StopStringFilter stop_filter(p.greq.stop_strings);
+    std::optional<xe2::StopLogprobBuffer> stop_reports;
+    if (sink.logprobs && stop_filter.active()) stop_reports.emplace(*sink.logprobs);
     const bool gemma = (cfg.model_family == "gemma4");
     ToolCallStreamParser tool_parser(p.tool_schemas, gemma,
         gemma && tok.token_to_id("<|tool_call>") < 0 && tok.token_to_id("<|call>") >= 0);
@@ -1671,6 +1673,7 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
 
     auto emit_safe_content = [&](const std::string& safe) -> bool {
         if (safe.empty()) return true;
+        if (stop_reports) stop_reports->release(safe.size());
         if (!tools_enabled) {
             return emit_delta(ReasoningDelta{"", safe});
         }
@@ -1681,9 +1684,8 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
     };
 
     // P1-7: Split reasoning BEFORE stop-string filtering so stop strings only match visible content!
-    auto feed_visible = [&](int32_t tid, const std::string& text) -> bool {
-        if (text.empty()) return true;
-        ReasoningDelta d = is_chat ? rsplit.push(tid, text) : ReasoningDelta{"", text};
+    auto feed_split = [&](const ReasoningDelta& d) -> bool {
+        if (stop_reports) stop_reports->split(d, sdec.buffered_bytes() + rsplit.buffered_bytes());
         if (!d.reasoning.empty()) {
             if (!emit_delta(ReasoningDelta{d.reasoning, ""})) return false;
         }
@@ -1694,6 +1696,10 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
             }
         }
         return !stop_filter.stopped();
+    };
+    auto feed_visible = [&](int32_t tid, const std::string& text) -> bool {
+        if (text.empty()) return true;
+        return feed_split(is_chat ? rsplit.push(tid, text) : ReasoningDelta{"", text});
     };
 
     int cb_tok_count = 0;
@@ -1735,12 +1741,14 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
                 if (is_chat) {
                     std::string pre = sdec.finish();
                     if (!pre.empty() && !feed_visible(-1, pre)) return false;
+                    if (stop_reports) stop_reports->record(nullptr, raw_tok);
                     if (!feed_visible(tid, raw_tok)) return false;
                 }
                 return true;
             }
             std::string piece = sdec.push(tid);
-            if (sink.on_token_logprob) sink.on_token_logprob(info, raw_tok);
+            if (stop_reports) stop_reports->record(info, raw_tok);
+            else if (sink.logprobs) sink.logprobs->record(info, raw_tok);
             return feed_visible(tid, piece);
         });
     } catch (const std::exception& ex) {
@@ -1759,12 +1767,7 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
             feed_visible(-1, tail);
         }
         if (is_chat && !stop_filter.stopped()) {
-            ReasoningDelta rd = rsplit.finish();
-            if (!rd.reasoning.empty()) emit_delta(ReasoningDelta{rd.reasoning, ""});
-            if (!rd.content.empty()) {
-                std::string safe = stop_filter.push(rd.content);
-                if (!safe.empty()) emit_safe_content(safe);
-            }
+            feed_split(rsplit.finish());
         }
         if (stop_filter.stopped()) r.stats.finish_reason = "stop";
         if (!stop_filter.stopped()) {
@@ -2160,9 +2163,7 @@ int run_openai_http_server(
                                           ",\"choices\":[{\"index\":0,\"text\":" + json_escape(txt) + ",\"finish_reason\":null" + logprobs_field + "}]}\n\n");
                 };
                 GenSink sink;
-                sink.on_token_logprob = [&](const xe2::TokenLogprobInfo* info, const std::string& raw_tok) {
-                    token_reports.record(info, raw_tok);
-                };
+                if (prep.greq.sampling.reports_logprobs()) sink.logprobs = &token_reports;
                 if (stream) {
                     sink.on_reasoning = [&](const std::string& st) -> bool {
                         return is_chat ? chat_chunk("{\"reasoning_content\":" + json_escape(st) + "}") : text_chunk(st);
