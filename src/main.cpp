@@ -3335,7 +3335,7 @@ private:
         const int vocab = engine_.cfg_.vocab_size;
         std::vector<float> draft_full_logits;
         const int cap = xe2::q4_spec_draft_cap(engine_.max_decode_batch_, slots, primed_slots);
-        int proposing = 0;
+        int dense_drafters = 0;
         for (int i = 0; i < slots; ++i) {
             auto& j = *active[indices[i]];
             if (!j.mtp_ready || !j.mtp_primed || j.thinking_budget.must_force_close() ||
@@ -3343,9 +3343,11 @@ private:
             const int remaining = j.req.max_tokens - j.completion_tokens;
             drafts[i].k = std::max(0, std::min({cap, mtp_k_, max_draft_k, remaining - 1,
                                                 engine_.max_seq_ - j.cur_pos - 2}));
-            if (drafts[i].k > 0) ++proposing;
+            if (adaptive_mtp_k_ && xe2::q4_mtp_dense_draft(j.cur_pos, drafts[i].k,
+                                                            engine_.cfg_.qsa_index().first_sparse_pos()))
+                ++dense_drafters;
         }
-        const int round_k = xe2::q4_mtp_round_k(mtp_k_, slots, proposing, adaptive_mtp_k_);
+        const int round_k = xe2::q4_mtp_round_k(mtp_k_, slots, dense_drafters, adaptive_mtp_k_);
         int rows = 0;
         bool need_topk = false, need_full_vocab = false;
 

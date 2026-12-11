@@ -54,10 +54,16 @@ constexpr int q4_spec_draft_cap(int max_decode_batch, int slots, int drafting_sl
     return room > 0 ? room / drafting_slots : 0;
 }
 
-// Two active K=3 drafters share a six-row verify when enabled. Decide before
-// drawing either proposal. The exact row budget and request limits still apply.
-constexpr int q4_mtp_round_k(int configured_k, int slots, int proposing, bool adaptive) {
-    return adaptive && configured_k == 3 && slots == 2 && proposing == 2 ? 2 : configured_k;
+// Classify the original span before shortening either draft. Keep K unchanged
+// if a verify would cross into sparse attention, even on just one slot.
+constexpr bool q4_mtp_dense_draft(int pos, int proposals, int first_sparse_pos) {
+    return proposals > 0 && pos < first_sparse_pos - proposals;
+}
+
+// Two dense K=3 drafters share at most six verify rows. The exact row budget
+// and request-specific limits still apply.
+constexpr int q4_mtp_round_k(int configured_k, int slots, int dense_drafters, bool adaptive) {
+    return adaptive && configured_k == 3 && slots == 2 && dense_drafters == 2 ? 2 : configured_k;
 }
 
 // Rows the serial engine (`--max-concurrent 1`, no drafter) runs with the decode kernels: the floor of max_decode_batch.

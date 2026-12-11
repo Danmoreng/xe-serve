@@ -70,8 +70,12 @@ int main() {
     check("MTP adaptive K: solo, two drafters, solo again",
           q4_mtp_round_k(3, 1, 1, true) == 3 && q4_mtp_round_k(3, 2, 2, true) == 2 &&
           q4_mtp_round_k(3, 1, 1, true) == 3);
-    check("a priming, finishing or non-drafting peer leaves the remaining draft at K=3",
+    check("a priming, finishing or sparse peer leaves the remaining draft at K=3",
           q4_mtp_round_k(3, 2, 1, true) == 3);
+    check("only active drafts ending before the first sparse row qualify",
+          !q4_mtp_dense_draft(128, 0, 2051) && q4_mtp_dense_draft(2047, 3, 2051) &&
+          !q4_mtp_dense_draft(2048, 3, 2051) && !q4_mtp_dense_draft(4096, 2, 2051) &&
+          q4_mtp_dense_draft(250, 1, 252) && !q4_mtp_dense_draft(251, 1, 252));
     bool adaptive_scope = true;
     for (int k = 0; k <= 7; ++k) {
         for (int slots = 1; slots <= 8; ++slots) {

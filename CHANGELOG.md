@@ -14,7 +14,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
-- Set `XE_MTP_ADAPTIVE_K=1` with Qwen4 `--mtp-k 3` on a single GPU to cap each draft at two tokens when two requests propose tokens together. A solo request keeps its configured depth.
+- Set `XE_MTP_ADAPTIVE_K=1` with Qwen4 `--mtp-k 3` on a single GPU to cap each draft at two tokens when two requests propose tokens together and both verification spans stay within dense attention. Solo and sparse rounds keep their configured depth.
 
 ## [0.14.1] - 2026-12-11
 
