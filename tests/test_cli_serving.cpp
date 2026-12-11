@@ -256,12 +256,27 @@ int main() {
     for (int pos = 0; pos < (int)prompt.size();) {
         pos += cold.chunk_size(pos, 2048);
         mtp_target.committed = pos;
-        cold.save(pos, mtp_target, true);
+        cold.save(pos, mtp_target, true, /*first_token=*/7);
     }
     assert(mtp_target.snapshots == 1);
     assert(!cache.find_best(prompt, true, false));
     const auto mtp_match = cache.find_best(extended, true, false);
     assert(mtp_match && mtp_match->tokens.size() == prompt.size());
+    auto other = extended;
+    other[prompt.size()] = 42;
+    assert(!cache.find_best(other, true, false));
+    assert(cache.find_best(other, false, false) == mtp_match);
+
+    // At a short prompt's forced checkpoint the lookahead comes from the
+    // prompt, even if the caller supplied a different generated token.
+    const std::vector<int> short_prompt(50, 23);
+    const Q4PrefillCheckpoint short_cp(&cache, short_prompt, 0);
+    mtp_target.committed = 49;
+    short_cp.save(49, mtp_target, true, /*first_token=*/7);
+    assert(cache.find_best(short_prompt, true, false));
+    auto fork = short_prompt;
+    fork.back() = 7;
+    assert(!cache.find_best(fork, true, false));
 
     cache.clear();
     Target dflash_target;

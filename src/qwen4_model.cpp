@@ -2962,7 +2962,9 @@ std::shared_ptr<Q4PrefixEntry> Qwen4Engine::capture_prefix_prefix(const std::vec
     if (len <= 0 || len >= (int)prompt.size()) {
         throw std::runtime_error("capture_prefix_prefix: len must be a strict prefix length");
     }
-    return capture_prefix_entry(std::vector<int32_t>(prompt.begin(), prompt.begin() + len), include_mtp);
+    auto entry = capture_prefix_entry(std::vector<int32_t>(prompt.begin(), prompt.begin() + len), include_mtp);
+    if (entry->has_mtp) entry->mtp_next_token = prompt[len];
+    return entry;
 }
 
 bool Qwen4Engine::begin_async_rank_snapshot(int len, bool include_mtp) {
@@ -3244,18 +3246,20 @@ void Qwen4Engine::cancel_async_rank_snapshot() noexcept {
 }
 
 void Qwen4Engine::enqueue_async_prefix_entry(Q4PrefixCache& cache, std::vector<int32_t> tokens, bool include_mtp,
-                                             int split_len, std::vector<Qwen4ImageKey> images) {
+                                             int split_len, std::vector<Qwen4ImageKey> images, int mtp_next_token) {
     flush_async_prefix_entry();
     const int len = (int)tokens.size();
     if (len <= 0 || len > max_seq_) return;
     if (begin_async_rank_snapshot(len, include_mtp)) {
         pending_snap_.cache = &cache;
         pending_snap_.tokens = std::move(tokens);
+        pending_snap_.mtp_next_token = include_mtp ? mtp_next_token : -1;
         pending_snap_.split_len = split_len;
         pending_snap_.images = std::move(images);
         return;
     }
     auto entry = capture_prefix_entry(tokens, include_mtp);
+    if (entry->has_mtp) entry->mtp_next_token = mtp_next_token;
     entry->split_len = split_len;
     entry->images = std::move(images);
     cache.put(std::move(entry));
@@ -3272,6 +3276,7 @@ void Qwen4Engine::flush_async_prefix_entry() {
         auto entry = std::make_shared<Q4PrefixEntry>();
         entry->tokens = std::move(tokens);
         entry->has_mtp = has_mtp;
+        entry->mtp_next_token = pending_snap_.mtp_next_token;
         entry->gdn_state_dtype = gdn_state_dtype_;
         entry->split_len = split_len;
         entry->images = std::move(images);
@@ -10550,11 +10555,13 @@ std::shared_ptr<Q4PrefixEntry> Qwen4TPGroup::capture_prefix_prefix(const std::ve
     if (len <= 0 || len >= (int)prompt.size()) {
         throw std::runtime_error("capture_prefix_prefix: len must be a strict prefix length");
     }
-    return capture_prefix_entry(std::vector<int32_t>(prompt.begin(), prompt.begin() + len), include_mtp);
+    auto entry = capture_prefix_entry(std::vector<int32_t>(prompt.begin(), prompt.begin() + len), include_mtp);
+    if (entry->has_mtp) entry->mtp_next_token = prompt[len];
+    return entry;
 }
 
 void Qwen4TPGroup::enqueue_async_prefix_entry(Q4PrefixCache& cache, std::vector<int32_t> tokens, bool include_mtp,
-                                              int split_len, std::vector<Qwen4ImageKey> images) {
+                                              int split_len, std::vector<Qwen4ImageKey> images, int mtp_next_token) {
     flush_async_prefix_entry();
     const int len = (int)tokens.size();
     if (len <= 0 || len > max_seq_) return;
@@ -10570,12 +10577,14 @@ void Qwen4TPGroup::enqueue_async_prefix_entry(Q4PrefixCache& cache, std::vector<
         pending_group_snap_.cache = &cache;
         pending_group_snap_.tokens = std::move(tokens);
         pending_group_snap_.include_mtp = (include_mtp && cfg_.has_mtp);
+        pending_group_snap_.mtp_next_token = include_mtp ? mtp_next_token : -1;
         pending_group_snap_.split_len = split_len;
         pending_group_snap_.images = std::move(images);
         return;
     }
     for (int r = 0; r < tp_size_; ++r) ranks_[(size_t)r]->cancel_async_rank_snapshot();
     auto entry = capture_prefix_entry(tokens, include_mtp);
+    if (entry->has_mtp) entry->mtp_next_token = mtp_next_token;
     entry->split_len = split_len;
     entry->images = std::move(images);
     cache.put(std::move(entry));
@@ -10589,6 +10598,7 @@ void Qwen4TPGroup::flush_async_prefix_entry() {
         auto entry = std::make_shared<Q4PrefixEntry>();
         entry->tokens = std::move(st.tokens);
         entry->has_mtp = st.include_mtp;
+        entry->mtp_next_token = st.mtp_next_token;
         entry->gdn_state_dtype = gdn_state_dtype();
         entry->split_len = st.split_len;
         entry->images = std::move(st.images);
@@ -12355,7 +12365,7 @@ std::shared_ptr<Q4PrefixEntry> Qwen4PPGroup::capture_prefix_prefix(const std::ve
 }
 
 void Qwen4PPGroup::enqueue_async_prefix_entry(Q4PrefixCache& cache, std::vector<int32_t> tokens, bool include_mtp,
-                                              int split_len, std::vector<Qwen4ImageKey> images) {
+                                              int split_len, std::vector<Qwen4ImageKey> images, int /*mtp_next_token*/) {
     flush_async_prefix_entry();
     (void)include_mtp;
     const int len = (int)tokens.size();

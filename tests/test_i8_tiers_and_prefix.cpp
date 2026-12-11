@@ -740,6 +740,71 @@ static std::vector<int32_t> seq(int base, int n) {
     return v;
 }
 
+static void test_mtp_lookahead() {
+    Q4PrefixCache cache(true, 64, kHostRam);
+    auto a = seq(42, 2112);
+    auto b = a;
+    b[2048] = 0; // token zero is a valid lookahead
+    xe2::Q4LiveSlotState live;
+    live.tokens = first(a, 2048);
+    live.valid = live.has_mtp = true;
+    CHECK(live.match_strict_prefix(a, true, false) == 0);
+    live.mtp_next_token = a[2048];
+    CHECK(live.match_strict_prefix(a, true, false) == 2048);
+    CHECK(live.match_strict_prefix(b, true, false) == 0);
+    CHECK(live.match_strict_prefix(b, false, false) == 2048);
+    live.invalidate();
+    CHECK(live.mtp_next_token == -1);
+
+    auto make = [&](const std::vector<int32_t>& tokens, int n) {
+        auto e = fake_entry(tokens, n, true, false, 0);
+        e->mtp_next_token = tokens[n];
+        auto& r = e->ranks[0];
+        constexpr int block = xe2::Q4CowBuf::kBlockTokens;
+        std::vector<uint8_t> bytes(n, 5);
+        r.k_cache[0].assign_flat(bytes.data(), bytes.size(), block);
+        bytes.back() = static_cast<uint8_t>(tokens[n]);
+        r.mtp_k_cache.assign_flat(bytes.data(), bytes.size(), block);
+        r.mtp_v_scale.assign_flat(bytes.data(), bytes.size(), block);
+        r.mtp_idx_k_pool.assign_flat(bytes.data(), bytes.size(), block);
+        return e;
+    };
+    auto shorter = make(a, 1024);
+    auto left = make(a, 2048);
+    auto right = make(b, 2048);
+    CHECK(cache.put(shorter));
+    CHECK(cache.put(left));
+    CHECK(cache.find_best(a, true, false) == left);
+    CHECK(cache.find_best(b, true, false) == shorter);
+    CHECK(cache.find_best(b, false, false) == left);
+    CHECK(!cache.contains(b, 2048, true, false));
+    CHECK(cache.put(right));
+    CHECK(cache.find_best(a, true, false) == left);
+    CHECK(cache.find_best(b, true, false) == right);
+    const auto& l = left->ranks[0];
+    const auto& r = right->ranks[0];
+    CHECK(l.k_cache[0].blocks[1] == r.k_cache[0].blocks[1]);
+    CHECK(l.mtp_k_cache.blocks[0] == shorter->ranks[0].mtp_k_cache.blocks[0]);
+    CHECK(l.mtp_k_cache.blocks[0] == r.mtp_k_cache.blocks[0]);
+    CHECK(l.mtp_k_cache.blocks[1] != r.mtp_k_cache.blocks[1]);
+    CHECK(l.mtp_v_scale.blocks[1] != r.mtp_v_scale.blocks[1]);
+    CHECK(l.mtp_idx_k_pool.blocks[1] != r.mtp_idx_k_pool.blocks[1]);
+    CHECK(r.mtp_k_cache.blocks[1]->data()[1023] == 0);
+
+    // An unbound pre-fix snapshot may itself have stale MTP rows in earlier
+    // blocks. Promoting it for target-only use must not contaminate new entries.
+    cache.clear();
+    auto legacy = make(a, 2048);
+    legacy->mtp_next_token = -1;
+    CHECK(cache.put(legacy));
+    CHECK(!cache.find_best(a, true, false));
+    CHECK(cache.find_best(a, false, false) == legacy);
+    auto fresh = make(a, 1024);
+    CHECK(cache.put(fresh));
+    CHECK(fresh->ranks[0].k_cache[0].blocks[0] == legacy->ranks[0].k_cache[0].blocks[0]);
+    CHECK(fresh->ranks[0].mtp_k_cache.blocks[0] != legacy->ranks[0].mtp_k_cache.blocks[0]);
+}
+
 static void test_cache_branching() {
     Q4PrefixCache cache(true, 64, kHostRam);
     const int S = 320;
@@ -1605,6 +1670,7 @@ int main() {
     SECTION("Tier-2 plan: system split, ladder rungs, tail boundary, off-grid runs, inactive cache", test_plan);
     SECTION("chunking invariant: every boundary and checkpoint is a 64-row GDN boundary", test_chunk_invariant);
     SECTION("prefix cache: branching chat turns hit the system snapshot and restore it byte-exact", test_cache_branching);
+    SECTION("MTP lookahead protects live slots, snapshot branches and COW boundaries", test_mtp_lookahead);
     SECTION("split compatibility across different system boundaries", test_split_compat);
     SECTION("budget: oversized snapshots refused per key, without poisoning other lengths", test_budget);
     SECTION("budget selection: auto 4096 MiB cap, explicit up to 25% MemAvailable, overflow-safe", test_budget_selection);

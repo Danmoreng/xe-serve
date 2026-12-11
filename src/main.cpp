@@ -2593,7 +2593,8 @@ static void put_qwen4_midprompt_snapshot(xe2::Q4PrefixCache& cache, EngineT& eng
         std::vector<int32_t> prefix(prompt.begin(), prompt.begin() + take);
         const auto prefix_images = xe2::q4_prefix_images(images, take);
         std::vector<xe2::Qwen4ImageKey> imgs(prefix_images.begin(), prefix_images.end());
-        engine.enqueue_async_prefix_entry(cache, std::move(prefix), with_mtp, plan.split_len_for(take), std::move(imgs));
+        engine.enqueue_async_prefix_entry(cache, std::move(prefix), with_mtp, plan.split_len_for(take),
+                                          std::move(imgs), prompt[take]);
     } catch (...) {}
 }
 
@@ -3033,6 +3034,9 @@ private:
                     engine_.copy_slot_mtp_h(j->slot_id, (int)j->mtp_last_toks.size());
                     engine_.mtp_forward(j->mtp_last_toks.data(), j->mtp_last_pos.data(),
                                         (int)j->mtp_last_toks.size(), true, nullptr, false, false);
+                    auto& live = slot_live_[(size_t)j->slot_id];
+                    live.mtp_next_token = j->mtp_last_pos.back() + 1 == (int)live.tokens.size()
+                                              ? j->mtp_last_toks.back() : -1;
                 } catch (...) {
                     slot_live_[(size_t)j->slot_id].has_mtp = false;
                 }
@@ -3943,6 +3947,7 @@ private:
                         sl.tokens = j->req.prompt_ids;
                         sl.images = j->vision.keys;
                         sl.has_mtp = j->mtp_ready;
+                        sl.mtp_next_token = j->mtp_ready ? first_tok : -1;
                         sl.has_dflash = j->dflash != nullptr;
                         sl.gdn_state_dtype = engine_.gdn_state_dtype();
                         sl.valid = true;
@@ -3956,11 +3961,11 @@ private:
                                 engine_.prefix_snapshot_bytes(n_prompt, j->mtp_ready) <= prefix_cache_->max_bytes()) {
                                 try {
                                     engine_.enqueue_async_prefix_entry(*prefix_cache_, j->req.prompt_ids, j->mtp_ready,
-                                                                       j->tier2.split_len_for(n_prompt), j->vision.keys);
+                                                                       j->tier2.split_len_for(n_prompt), j->vision.keys, first_tok);
                                 } catch (...) {}
                             }
                         } else {
-                            checkpoint.save(n_prompt, engine_, j->mtp_ready);
+                            checkpoint.save(n_prompt, engine_, j->mtp_ready, first_tok);
                         }
                     }
                     const bool length = j->completion_tokens >= j->req.max_tokens || j->cur_pos >= engine_.max_seq_;
@@ -4581,7 +4586,7 @@ static int run_qwen4_session(EngineT& engine,
             put_qwen4_midprompt_snapshot(*prefix_cache, engine, plan, prompt, pos + chunk, prefill_chunk, use_mtp, image_keys);
         }
         pos += chunk;
-        checkpoint.save(pos, engine, use_mtp);
+        checkpoint.save(pos, engine, use_mtp, first_tok);
     }
     auto t_pre1 = std::chrono::steady_clock::now();
     xe2::host_profile_report("prefill");
@@ -4613,6 +4618,7 @@ static int run_qwen4_session(EngineT& engine,
         live_state->tokens = prompt;
         live_state->images.assign(image_keys.begin(), image_keys.end());
         live_state->has_mtp = use_mtp;
+        live_state->mtp_next_token = use_mtp ? first_tok : -1;
         live_state->has_dflash = false;
         live_state->gdn_state_dtype = engine.gdn_state_dtype();
         live_state->valid = true;
@@ -4621,7 +4627,8 @@ static int run_qwen4_session(EngineT& engine,
         engine.prefix_snapshot_bytes(n_prompt, use_mtp) <= prefix_cache->max_bytes()) {
         try {
             std::vector<xe2::Qwen4ImageKey> imgs(image_keys.begin(), image_keys.end());
-            engine.enqueue_async_prefix_entry(*prefix_cache, prompt, use_mtp, plan.split_len_for(n_prompt), std::move(imgs));
+            engine.enqueue_async_prefix_entry(*prefix_cache, prompt, use_mtp, plan.split_len_for(n_prompt),
+                                              std::move(imgs), first_tok);
         } catch (...) {}
     }
 
@@ -4934,6 +4941,8 @@ static int run_qwen4_session(EngineT& engine,
             engine.mtp_forward(last_accepted_toks.data(), last_accepted_pos.data(),
                                (int)last_accepted_toks.size(), /*from_target_h=*/true,
                                nullptr, /*compute_lm_head=*/false, /*compute_topk=*/false);
+            live_state->mtp_next_token = last_accepted_pos.back() + 1 == (int)live_state->tokens.size()
+                                             ? last_accepted_toks.back() : -1;
         } catch (...) {
             live_state->has_mtp = false;
         }
