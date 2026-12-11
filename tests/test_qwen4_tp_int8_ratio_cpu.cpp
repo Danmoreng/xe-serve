@@ -14,8 +14,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <random>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -599,6 +602,87 @@ void test_int8_sp_rs_ag_roundtrip() {
     for (int M = 33; M <= 128; ++M) CHECK(xe2::q4_tp_use_int8(true, M));
 }
 
+void test_issue107_p2p_layout_and_invariants() {
+    // 1. P2P non-overlap staging layout fits strictly inside d_tp_recv_ (8 * tp_slot_stride bytes),
+    //    is 64-byte aligned, pairwise disjoint, and covers every short/odd/full M (Issue #107).
+    const int H = 2048;
+    for (int max_batch : {64, 256, 2048, 4096, 8192}) {
+        const size_t stride = (size_t)max_batch * (size_t)H;
+        const size_t alloc_bytes = 8u * stride;
+        const auto lay = xe2::q4_tp_int8_p2p_layout(stride);
+        CHECK(lay.slot_bytes > 0);
+        CHECK((lay.slot_bytes % 64u) == 0);
+        CHECK((lay.recv_off[0] % 64u) == 0);
+        CHECK((lay.recv_off[1] % 64u) == 0);
+        CHECK((lay.send_off % 64u) == 0);
+        CHECK(lay.recv_off[0] + lay.slot_bytes <= lay.recv_off[1]);
+        CHECK(lay.recv_off[1] + lay.slot_bytes <= lay.send_off);
+        CHECK(lay.send_off + lay.slot_bytes == lay.total_bytes);
+        CHECK(lay.total_bytes <= alloc_bytes);
+
+        for (int M : {33, 34, 35, 50, 51, 63, 64, 127, 128, 512, 2048, 2908, 4096, 8192}) {
+            if (M > max_batch) continue;
+            for (int row_elems : {H, 4 * H}) {
+                for (int r = 0; r < 2; ++r) {
+                    const int r0 = (M * r) / 2;
+                    const int r1 = (M * (r + 1)) / 2;
+                    const size_t elems = (size_t)(r1 - r0) * (size_t)row_elems;
+                    CHECK(elems > 0 && (elems % xe2::kQ4TpInt8Block) == 0);
+                    CHECK(xe2::q4_tp_int8_wire_bytes(elems) <= lay.slot_bytes);
+                }
+            }
+        }
+    }
+
+    // 2. Odd/short Issue #107 prompt lengths (33, 35, 51) round-trip bit-identically across ranks.
+    std::mt19937 rng(107);
+    for (int M : {33, 35, 51}) {
+        const size_t n = (size_t)M * (size_t)H;
+        const auto p0 = random_bf16(n, rng, 1.0f);
+        const auto p1 = random_bf16(n, rng, 1.0f);
+        const auto rt = int8_sp_rs_ag_roundtrip(p0, p1, M, H);
+        CHECK(!rt.bad);
+        CHECK(cosine(rt.out, exact_sum({p0, p1})) > 0.999);
+    }
+
+    // 3. Source-level guard (Issue #107): prevent reintroducing direct peer-pointer CCS writes or
+    //    uninitialized d_tp_recv_ in Qwen4Engine TP=2 INT8 collectives.
+    const std::filesystem::path root = std::filesystem::path(__FILE__).parent_path().parent_path();
+    std::ifstream in(root / "src" / "qwen4_model.cpp");
+    CHECK(static_cast<bool>(in));
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    const std::string src = ss.str();
+
+    CHECK(src.find("l0_.memset_zero(d_tp_recv_,") != std::string::npos);
+
+    auto slice_fn = [&](const char* sig) {
+        const size_t pos = src.find(sig);
+        CHECK(pos != std::string::npos);
+        const size_t next = src.find("\nvoid Qwen4Engine::", pos + 1);
+        return (pos == std::string::npos) ? std::string() : src.substr(pos, next == std::string::npos ? std::string::npos : next - pos);
+    };
+    const std::string rs_fn = slice_fn("void Qwen4Engine::tp_reduce_scatter_rows(");
+    const std::string ag_fn = slice_fn("void Qwen4Engine::tp_all_gather_rows(");
+    const std::string ar_fn = slice_fn("void Qwen4Engine::enqueue_tp_allreduce(");
+
+    // P2P RS/AG must quantize into local_send and transfer via l0_.d2d() + l0_.barrier(), never
+    // passing tp_peer_recv_host_ directly into k_tp_quant_slice_i8_.
+    CHECK(rs_fn.find("q4_tp_int8_p2p_layout(") != std::string::npos);
+    CHECK(rs_fn.find("l0_.d2d(peer_recv, local_send, send_wire)") != std::string::npos);
+    CHECK(rs_fn.find("l0_.barrier();") != std::string::npos);
+    CHECK(rs_fn.find("tp_peer_p2p_ ? tp_peer_recv_host_") == std::string::npos);
+
+    CHECK(ag_fn.find("q4_tp_int8_p2p_layout(") != std::string::npos);
+    CHECK(ag_fn.find("l0_.d2d(peer_recv, local_send, send_wire)") != std::string::npos);
+    CHECK(ag_fn.find("l0_.barrier();") != std::string::npos);
+    CHECK(ag_fn.find("? tp_peer_recv_host_") == std::string::npos);
+
+    // enqueue_tp_allreduce must never launch k_tp_quant_i8_ on direct P2P (must gate on !tp_peer_p2p_).
+    CHECK(ar_fn.find("!tp_peer_p2p_") != std::string::npos);
+    CHECK(ar_fn.find("tp_peer_p2p_ ? d_tp_recv_ : h_tp_recv_") == std::string::npos);
+}
+
 } // namespace
 
 int main() {
@@ -615,6 +699,7 @@ int main() {
     test_int8_dynamic_range();
     test_int8_non_finite_guard();
     test_int8_sp_rs_ag_roundtrip();
+    test_issue107_p2p_layout_and_invariants();
     if (failures != 0) {
         std::fprintf(stderr, "test_qwen4_tp_int8_ratio_cpu: %d FAILED\n", failures);
         return 1;

@@ -62,4 +62,28 @@ inline constexpr size_t q4_tp_int8_wire_bytes(size_t n_elems) {
 }
 inline constexpr size_t q4_tp_bf16_wire_bytes(size_t n_elems) { return n_elems * 2u; }
 
+// Non-overlap P2P INT8 staging layout inside d_tp_recv_ (allocated as 8 * tp_slot_stride bytes for TP=2).
+// Each rank quantizes locally into `send_off` (never passing a remote peer pointer to a CCS kernel),
+// transfers `wire_bytes` to peer's `recv_off[slot]` via l0_.d2d(), synchronizes via k_tp_barrier_ +
+// l0_.barrier(), and dequantizes locally from `recv_off[slot]` with slot_byte_stride = 0.
+// Each region holds 2.5 * tp_slot_stride bytes (rounded down to 64 B), fitting up to max_batch/2 * 4H
+// INT8+scale bytes (<= 2.0625 * tp_slot_stride) with 3 * 2.5 = 7.5 <= 8.0 * tp_slot_stride total.
+struct Q4TpInt8P2pLayout {
+    size_t slot_bytes = 0;
+    size_t recv_off[2]{};
+    size_t send_off = 0;
+    size_t total_bytes = 0;
+};
+
+inline constexpr Q4TpInt8P2pLayout q4_tp_int8_p2p_layout(size_t tp_slot_stride) {
+    const size_t slot = ((tp_slot_stride * 5u) / 2u) & ~size_t(63u);
+    Q4TpInt8P2pLayout lay{};
+    lay.slot_bytes = slot;
+    lay.recv_off[0] = 0;
+    lay.recv_off[1] = slot;
+    lay.send_off = 2u * slot;
+    lay.total_bytes = 3u * slot;
+    return lay;
+}
+
 } // namespace xe2

@@ -175,6 +175,25 @@ def main():
                                                    "--tp", "2", "--max-seq", "16384", "--prompt", prompt, "--max-tokens", "96", "--temp", "0", "--dflash", args.dflash])
             gtpd = extract_gen(o_tpd); t_tpd = extract_decode_tps(o_tpd + "\n" + e_tpd)
             record("S3b.tp2_dflash2_parity", r_tpd == 0 and gtpd == gtp1, f"bit_exact={gtpd == gtp1}, {t_tpd:.2f} tok/s", dt_tpd)
+        # Issue #107 regression: short prompts just above the M > 32 INT8 threshold must pass
+        # cleanly on direct P2P and match Host-USM (XE_TP_NO_P2P=1) bit-for-bit.
+        p_short = ("Explain briefly how discrete GPUs execute tensor-parallel matrix multiplications "
+                   "across two PCIe cards with direct peer memory access and why alignment matters.")
+        r_i8p, o_i8p, e_i8p, dt_i8p = run_cmd([str(BIN), "--model", args.model, "--kernels", str(KDIR),
+                                               "--tp", "2", "--tp-collective-dtype", "int8", "--max-seq", "4096",
+                                               "--prompt", p_short, "--max-tokens", "32", "--temp", "0", "--mtp-k", "0"])
+        env_host = os.environ.copy()
+        env_host["XE_TP_NO_P2P"] = "1"
+        t0_i8h = time.time()
+        p_i8h = subprocess.run([str(BIN), "--model", args.model, "--kernels", str(KDIR),
+                                "--tp", "2", "--tp-collective-dtype", "int8", "--max-seq", "4096",
+                                "--prompt", p_short, "--max-tokens", "32", "--temp", "0", "--mtp-k", "0"],
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env_host)
+        gi8p, gi8h = extract_gen(o_i8p), extract_gen(p_i8h.stdout)
+        record("S3c.tp2_int8_short_prompt_parity",
+               r_i8p == 0 and p_i8h.returncode == 0 and len(gi8p) > 10 and gi8p == gi8h,
+               f"p2p_rc={r_i8p}, host_rc={p_i8h.returncode}, exact={gi8p == gi8h}",
+               dt_i8p + (time.time() - t0_i8h))
 
     # S4: Serve mode (penalties, prefix cache Tier-1/Tier-2, X-Xe-Cache-* inspector, tool calling C=4)
     srv_cmd = [str(BIN), "--model", args.model, "--kernels", str(KDIR), *dev_args, "--serve",
