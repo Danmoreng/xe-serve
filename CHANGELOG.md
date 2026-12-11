@@ -6,6 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [Unreleased]
+
+### Fixed
+- Qwen and Hermes tool calls preserve literal function tags in JSON arguments. Unknown tool names and incomplete Qwen4 XML calls remain text instead of producing calls with missing arguments.
+
 ## [0.14.1] - 2026-12-11
 
 > **Binary-only stability & bugfix release — zero kernel pack rebuild required:** reuses the verified `v0.14.0` 78-file AOT kernel pack (`xe-serve-kernels-v0.14.0.tar.gz`, SHA-256 `bf2708b37bb85fe5dec639e72528fc4a7d181d0c701989f335736b4847f13133`). Existing `v0.14.0` users only need to rebuild or update the `xe-serve` binary (`./install.sh --install-bin`).
