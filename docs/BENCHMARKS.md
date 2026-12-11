@@ -4,27 +4,15 @@
 Single binary · zero Python runtime · zero PyTorch · Docker optional · OpenAI-compatible HTTP/SSE server · 3.6–9 s warm NVMe model load.
 
 <p align="center">
-  <img src="assets/v014-b70-before-after.png" alt="xe-serve v0.13.0 vs v0.14.0 benchmarks on 1x Intel Arc Pro B70 (100% real model-card sampling)" width="100%">
+  <img src="assets/v014-release-overview.png" alt="xe-serve v0.14.0 release highlights on 1x Intel Arc Pro B70 (100% real model-card sampling)" width="100%">
 </p>
 
 <p align="center">
-  <img src="assets/v014-context-scaling-curve.png" alt="xe-serve v0.14.0 full context-depth scaling curve (4K to 505K live on 1x Arc Pro B70: DFlash-7, k8v4 MTP-K2, and serial decode under real sampling)" width="100%">
+  <img src="assets/v014-context-scaling-curve.png" alt="xe-serve v0.14.0 full context-depth scaling curve (4K to 505K live on 1x Arc Pro B70: Qwen4-35B and 180B Flash-Next under real sampling)" width="100%">
 </p>
 
 <p align="center">
-  <img src="assets/v014-quality-vs-efficiency.png" alt="xe-serve v0.14.0 quality vs memory trade-off across KV/state quantization and XeBit weight tiers" width="100%">
-</p>
-
-<p align="center">
-  <img src="assets/v014-xedraft-architecture.png" alt="xe-serve v0.14.0 XeDraft open Apache-2.0 drafter architecture and DSpine B=16 speculative stack" width="100%">
-</p>
-
-<p align="center">
-  <img src="assets/v014-all-cards-v013-vs-v014.png" alt="xe-serve v0.13.0 vs v0.14.0 across Battlemage VRAM profiles (real sampling; VRAM-cap sims vs native B70)" width="100%">
-</p>
-
-<p align="center">
-  <img src="assets/v014-cross-model-breakthroughs.png" alt="xe-serve v0.14.0 cross-model and production serving breakthroughs" width="100%">
+  <img src="assets/v014-cards-and-quality.png" alt="xe-serve v0.14.0 Battlemage card picker (native vs VRAM-cap sim) and KV/weight quality trade-offs" width="100%">
 </p>
 
 ---
@@ -277,7 +265,7 @@ All `xe-serve v0.2.0` rates below were measured live on **1× Intel Arc Pro B70 
 XeBit (`XeBit4`, `XeBit3.6m`, `XeBit3`) is a family of **Hadamard-rotated, group-size-16 (`G16`)** weight formats packed specifically for Intel Xe2 2D block reads and XMX DPAS instructions. Instead of dequantizing weights into a temporary BF16 buffer in VRAM, `xe-serve` unpacks weights directly inside registers via bit-exact SWAR arithmetic and feeds them straight into XMX systolic arrays.
 
 <p align="center">
-  <img src="assets/v014-vram-and-context.png" alt="xe-serve v0.14.0 VRAM reductions and 1M single-card context leap" width="100%">
+  <img src="assets/v014-cards-and-quality.png" alt="xe-serve v0.14.0 Battlemage cards, VRAM reductions, and KV/weight quality trade-offs" width="100%">
 </p>
 
 ### Tier Comparison (`Qwen3.8-27B`, 64-layer true-causal evaluation vs BF16)
