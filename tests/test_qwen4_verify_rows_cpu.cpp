@@ -67,6 +67,24 @@ int main() {
     check("no drafting slot: cap 0", q4_spec_draft_cap(16, 2, 0) == 0);
     check("no room left: cap 0", q4_spec_draft_cap(4, 4, 4) == 0);
 
+    check("MTP adaptive K: solo, two drafters, solo again",
+          q4_mtp_round_k(3, 1, 1, true) == 3 && q4_mtp_round_k(3, 2, 2, true) == 2 &&
+          q4_mtp_round_k(3, 1, 1, true) == 3);
+    check("a priming, finishing or non-drafting peer leaves the remaining draft at K=3",
+          q4_mtp_round_k(3, 2, 1, true) == 3);
+    bool adaptive_scope = true;
+    for (int k = 0; k <= 7; ++k) {
+        for (int slots = 1; slots <= 8; ++slots) {
+            for (int proposing = 0; proposing <= slots; ++proposing) {
+                adaptive_scope &= q4_mtp_round_k(k, slots, proposing, false) == k;
+                const int depth = q4_mtp_round_k(k, slots, proposing, true);
+                if (k != 3 || slots != 2 || proposing != 2) adaptive_scope &= depth == k;
+                adaptive_scope &= depth <= k;
+            }
+        }
+    }
+    check("adaptive K preserves every other configuration and never raises the requested K", adaptive_scope);
+
     bool within = true, maximal = true;
     for (int buffer : {8, 12, 16, 24, 32}) {
         for (int slots = 1; slots <= 4; ++slots) {

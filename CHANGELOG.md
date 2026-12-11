@@ -6,6 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [Unreleased]
+
+### Fixed
+
+- When a Qwen4 MTP request finishes, the remaining request now restores its own verified hidden rows before drafting alone. This preserves its draft state across changes in concurrency.
+
+### Added
+
+- Set `XE_MTP_ADAPTIVE_K=1` with Qwen4 `--mtp-k 3` on a single GPU to cap each draft at two tokens when two requests propose tokens together. A solo request keeps its configured depth.
+
 ## [0.14.1] - 2026-12-11
 
 > **Binary-only stability & bugfix release — zero kernel pack rebuild required:** reuses the verified `v0.14.0` 78-file AOT kernel pack (`xe-serve-kernels-v0.14.0.tar.gz`, SHA-256 `bf2708b37bb85fe5dec639e72528fc4a7d181d0c701989f335736b4847f13133`). Existing `v0.14.0` users only need to rebuild or update the `xe-serve` binary (`./install.sh --install-bin`).

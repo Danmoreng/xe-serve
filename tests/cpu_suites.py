@@ -192,6 +192,7 @@ EXCLUDED = {
     "test_qwen3_shared_kv_gpu": "needs a GPU (shared-KV Verify kernel vs CPU reference)",
     "test_gemma4_e4b_xmx_parity": "needs a Gemma-4 E4B model directory and a GPU",
     "test_qwen4_plain_batch_parity": "needs a Qwen4 model directory and a GPU",
+    "test_qwen4_mtp_handoff": "needs Qwen4 MTP weights and a GPU",
     "test_qwen4_lora_lmhead_gpu": "needs a GPU (lm_head LoRA kernels vs FP64 reference)",
     "test_qwen4_vision_residency_gpu": "needs a GPU (vision weight residency A/B)",
     "test_qwen38_kernels_gpu": "needs a GPU (Level Zero device, compares kernels with CPU references)",
