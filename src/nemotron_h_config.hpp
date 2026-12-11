@@ -17,8 +17,11 @@
 // - Neither file implements the MTP layer (upstream drops `mtp.*` keys on load), so MTP is parsed, not trusted.
 #include "hadamard_signs.hpp"
 #include "json_mini.hpp"
+#include "sha256.hpp"
 
 #include <cstdint>
+#include <fstream>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <set>
@@ -632,6 +635,36 @@ inline NemotronHConfig parse_nemotron_h_config(const JsonVal& j) {
         }
     }
     return c;
+}
+
+// --chat and serve render NemotronH prompts with a C++ copy of one chat template (Tokenizer, family "nemotron_h"). The
+// checkpoint must ship that exact template (chat_template.jinja, else tokenizer_config.json "chat_template"):
+// a missing or different template is refused instead of rendered with the wrong format.
+inline constexpr const char* kNemotronHChatTemplateSha256 =
+    "58933db77d3099b4f78c55a38347a72e1ea05b97d6bd8f38775303dc0194e0a9";
+
+inline void nemotron_h_check_chat_template(const std::string& model_dir) {
+    std::string tmpl;
+    std::ifstream jf(model_dir + "/chat_template.jinja", std::ios::binary);
+    if (jf) {
+        tmpl.assign(std::istreambuf_iterator<char>(jf), std::istreambuf_iterator<char>());
+    } else {
+        std::ifstream tf(model_dir + "/tokenizer_config.json", std::ios::binary);
+        if (tf) {
+            const JsonVal tc = JsonParser::parse(std::string(std::istreambuf_iterator<char>(tf), std::istreambuf_iterator<char>()));
+            if (tc.has("chat_template") && tc.at("chat_template").type == JsonVal::String) tmpl = tc.at("chat_template").str;
+        }
+    }
+    if (tmpl.empty()) {
+        throw std::runtime_error("nemotron_h: no chat template in " + model_dir +
+                                 " (chat_template.jinja or tokenizer_config.json \"chat_template\"); --chat and serve need one (fail-closed)");
+    }
+    const std::string got = sha256_hex(sha256_bytes(std::span<const uint8_t>(
+        reinterpret_cast<const uint8_t*>(tmpl.data()), tmpl.size())));
+    if (got != kNemotronHChatTemplateSha256) {
+        throw std::runtime_error("nemotron_h: chat template SHA-256 " + got + " is not the supported template " +
+                                 kNemotronHChatTemplateSha256 + "; --chat and serve would render a different format (fail-closed)");
+    }
 }
 
 } // namespace xe2

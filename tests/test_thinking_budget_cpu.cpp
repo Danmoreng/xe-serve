@@ -147,6 +147,82 @@ int main() {
         check(!parse("{\"thinking_token_budget\": \"64\"}", -1, b, err), "rejects string");
     }
 
+    // 9. step(): the serial session step. A forced step never calls pick().
+    {
+        xe2::ThinkingBudget b(2, true, OPEN, CLOSE);
+        int picks = 0;
+        bool forced = true;
+        auto pick = [&] { ++picks; return 7; };
+        check(b.step(pick, forced) == 7 && !forced && b.step(pick, forced) == 7 && !forced, "step: two picked tokens");
+        check(b.step(pick, forced) == CLOSE && forced && picks == 2, "step: third step forces CLOSE without picking");
+        check(b.step(pick, forced) == 7 && !forced && b.settled(), "step: after the close the model picks again");
+        xe2::ThinkingBudget off(-1, true, OPEN, CLOSE);
+        check(off.settled() && off.step(pick, forced) == 7 && !forced, "step: disabled budget only picks");
+    }
+
+    // 10. Multi-token open tag (Gemma-4 "<|channel>thought\n"): the tail after the open token is never counted
+    //     and a close is never forced inside it.
+    {
+        const xe2::ReasoningBlock g4{OPEN, 2, CLOSE, true};
+        constexpr int THOUGHT = 5, NL = 6, A = 7;
+        xe2::ThinkingBudget b(1, false, g4);
+        check(b.phase() == xe2::ThinkingBudget::Phase::BeforeThink && !b.settled(), "g4: thinking off waits for an open");
+        bool forced = false;
+        std::vector<int> out;
+        const int model[] = {OPEN, THOUGHT, NL, A, A, A};
+        for (int i = 0, m = 0; i < 6; ++i) {
+            const int t = b.step([&] { return model[m++]; }, forced);
+            out.push_back(t);
+        }
+        check((out == std::vector<int>{OPEN, THOUGHT, NL, A, CLOSE, A}), "g4: budget 1 closes after one thought token, not inside the tag");
+        check(!b.settled(), "g4: a reopening family is never settled");
+
+        // Budget 0 with the block already open (thinking on): the close is the first token.
+        xe2::ThinkingBudget z(0, true, g4);
+        check(z.step([] { return A; }, forced) == CLOSE && forced, "g4: budget 0 in an open block forces at once");
+    }
+
+    // 11. Reopening family: every block counts toward one budget; a block opened after it is spent closes after its tag.
+    {
+        const xe2::ReasoningBlock g4{OPEN, 2, CLOSE, true};
+        constexpr int THOUGHT = 5, NL = 6, A = 7, TXT = 8;
+        xe2::ThinkingBudget b(3, true, g4);
+        bool forced = false;
+        const int model[] = {A, A, CLOSE, TXT, OPEN, THOUGHT, NL, A, A, A, A};
+        std::vector<int> out;
+        int m = 0;
+        for (int i = 0; i < 11 && m < 11; ++i) out.push_back(b.step([&] { return model[m++]; }, forced));
+        check((out == std::vector<int>{A, A, CLOSE, TXT, OPEN, THOUGHT, NL, A, CLOSE, A, A}),
+              "g4 reopen: 2 + 1 thought tokens, then the second block is closed");
+        check(b.thinking_tokens() == 3, "g4 reopen: the count spans both blocks");
+        xe2::ThinkingBudget again(1, true, g4);
+        for (int t : {A, CLOSE, OPEN, THOUGHT, NL}) again.on_token(t);
+        check(again.must_force_close(), "g4 reopen: a block opened with the budget spent closes right after its tag");
+
+        // A non-reopening family (Qwen) ignores a later open: it is content by contract.
+        xe2::ThinkingBudget q(1, true, OPEN, CLOSE);
+        for (int t : {CLOSE, OPEN, A, A}) q.on_token(t);
+        check(q.settled() && !q.must_force_close(), "qwen: an open after the close is not a new block");
+    }
+
+    // 12. thinking_budget_supported: the one rule the server applies before any header.
+    {
+        std::string err;
+        const xe2::ThinkingBudget none(-1, false, -1, -1), zero(0, false, -1, -1), no_block(64, false, -1, -1),
+            ok(64, true, OPEN, CLOSE);
+        check(xe2::thinking_budget_supported(none, false, "llama", err), "supported: -1 always passes");
+        check(xe2::thinking_budget_supported(zero, false, "llama", err), "supported: 0 always passes (prompt turns thinking off)");
+        check(xe2::thinking_budget_supported(ok, true, "qwen4", err), "supported: enforcing path with a block passes");
+        err.clear();
+        check(!xe2::thinking_budget_supported(ok, false, "gemma4", err) &&
+                  err.find("not supported by the 'gemma4' serve path") != std::string::npos,
+              "supported: a path that does not apply budgets refuses");
+        err.clear();
+        check(!xe2::thinking_budget_supported(no_block, true, "llama", err) &&
+                  err.find("no reasoning block") != std::string::npos,
+              "supported: a family without a closable block refuses");
+    }
+
     std::printf("[thinking-budget] %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

@@ -133,7 +133,8 @@ If the model needs new OpenCL kernels:
 - tool capability through `supports_tool_calling`;
 - tool-choice prefill through `chat_tool_choice_prefill`;
 - image message ordering if multimodal;
-- `chat_prompt_reasoning` and `Tokenizer::ReasoningSplitter`.
+- `Tokenizer::reasoning_block` (the tags `Tokenizer::prompt_reasoning` reads from the prompt ids) and `Tokenizer::ReasoningSplitter`;
+- a new `model_type` spelling of an existing family goes in `canonical_model_family`, never in per-site string checks.
 
 Reasoning tags are structural protocol. Do not reuse Qwen `<think>` semantics for a family whose control tokens repeat or nest differently. Gemma-4 repeated thought channels, Inkling content tags, and Qwen/DeepSeek literal tags intentionally behave differently.
 

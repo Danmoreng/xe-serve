@@ -111,6 +111,7 @@ SUITES = [
     cpp("test_qwen4_tp_int8_ratio_cpu"),
     cpp("test_qwen4_verify_rows_cpu"),
     cpp("test_sampler_partial_sort_cpu"),
+    cpp("test_sampler_nucleus_topk_cpu"),
     cpp("test_sampler_unit"),
     cpp("test_sampling_topk_need_cpu"),
     cpp("test_spec_sampling_dist_cpu"),
@@ -133,6 +134,7 @@ SUITES = [
     cpp("test_http_pool", srcs=["src/http_server.cpp"] + HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_http_timings", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_logit_bias_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
+    cpp("test_thinking_budget_families_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_tool_call_reasoning_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_tool_vision_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_inspect_and_templates", srcs=["src/checkpoint_inspect.cpp", "src/safetensors.cpp"] + HTTP_SRC,
@@ -166,11 +168,14 @@ SUITES = [
     cpp("test_gemma4_prefix_cache_cpu"),
     cpp("test_xe_core_cpu"),
     cpp("test_quickstart_and_mem_summary_cpu"),
+    cpp("test_nemotron_h_dflash_cpu"),
+    cpp("test_nemotron_h_cli_cpu"),
     # Python, standard library only.
     py("test_qwen4_flops_bytes"),  # skills/ FLOPs and weight-bytes calculator
     py("test_http_auth"),  # builds tests/http_mock_server.cpp itself; startup checks skip without build/xe-serve
     py("test_xe_census"),
     py("test_xe_release_bench"),
+    py("test_nemotron_h_logit_gate_cpu"),  # manifest and decision rules of the NemotronH logit gate
     # Python, needs torch (CPU wheel), numpy and safetensors.
     py("test_repack_gptq_sym4_g64", "py-torch"),  # numpy only; runs in the job that installs numpy
     py("test_mxfp4_census", "py-torch"),  # numpy only; runs in the job that installs numpy
@@ -193,6 +198,11 @@ EXCLUDED = {
     "test_qwen3_tp_gpu": "needs a GPU pair and a Qwen3 model directory",
     "test_non_p2p_tp_host": "needs a GPU (Host-USM TP collectives)",
     "test_qwen4_qsa_top512": "needs a GPU (QSA top-512 radix selector)",
+    "test_nemotron_h_chat_cpu": "needs a NemotronH model directory (its tokenizer.json and chat_template.jinja)",
+    "test_nemotron_h_logit_gate": "needs a GPU, a NemotronH xebit4_mixed checkpoint and the CPU reference logits",
+    "test_nemotron_h_moe_gpu": "needs a GPU and the kernel pack (NemotronH XeBit4 relu^2 expert chain vs CPU reference)",
+    "test_nemotron_h_ops_gpu": "needs a GPU and the kernel pack (NemotronH Mamba-2 / router / norm kernels vs CPU reference)",
+    "test_nemotron_h_verify_gpu": "needs a GPU, the kernel pack and a NemotronH model directory (verify + Mamba state commit vs serial decode)",
     "test_argmax_stage1_gpu": "needs a GPU (argmax launch geometry on Level Zero)",
     "test_qwen4_prompt_chunk_parity": "needs a Qwen4 model directory and a GPU",
     "test_gemma4_prompt_chunk_parity": "needs a Gemma-4 model directory and a GPU",
@@ -262,7 +272,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--group", default="cpp,py", help="comma list of cpp, py, py-torch, or all (default cpp,py)")
     ap.add_argument("--only", default="", help="comma list of suite names")
-    ap.add_argument("--jobs", type=int, default=os.cpu_count() or 2)
+    ap.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 2)
     ap.add_argument("--compile-timeout", type=int, default=300)
     ap.add_argument("--run-timeout", type=int, default=120)
     ap.add_argument("--list", action="store_true", help="print suites and exclusions, run nothing")

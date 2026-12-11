@@ -54,6 +54,7 @@ docker run --rm --device /dev/dri --group-add "$(stat -c %g /dev/dri/renderD128)
 ### D. `#49` MTP Layer-Major Prefill + Gemma-4 / Qwen3 Cross-Architecture Wins
 - **Layer-Major Prefill with `--mtp-k > 0` (`#49`):** Under `--moe-cache-slots`, MTP prefill now uses layer-major superchunks instead of chunk-major (`360 -> 200` chunks `-44%`, H2D `36.23 -> 24.84 GiB` `-31.4%`, `B580`-cap `8.5K` prefill `1,867 -> 2,386 tok/s` `+27.8%`, `ndiff = 0`).
 - **Gemma-4 & Qwen3 Hybrid:** Wired `attn_gqa_bf16_d256_pf` (default ON) and zero-copy Tier-1 live-slot prefix reuse (`cached_tokens` + `X-Xe-Cache-Status: live`). Verified on Gemma-4 12B Dense + DFlash `K=4`: `3,864` cached tokens (`3.09 s -> 0.60 s` = `5.15×` faster, `ndiff = 0`).
+- **Correction (2026-12-10):** the `ndiff = 0` statement above does not hold for repeated greedy requests served from the live prefix cache; they can differ from a cold run. Measured 2026-12-10 on Gemma-4 12B XeBit4: budget-32 run, `265` cold vs `349` live tokens; with `--no-prefix-cache`, `3/3` runs were identical; `v0.13.0` without a budget, `~616` cold vs `~533` live tokens. Use `--no-prefix-cache` when greedy repetitions must match until this is fixed.
 
 ---
 

@@ -18,6 +18,7 @@
 #include "qwen4_moe_cpu_cold.hpp"
 #include "qwen4_moe_hot_profile.hpp"
 #include "qwen4_moe_kv_lend.hpp"
+#include "sampler.hpp"
 #include "qwen4_moe_residency.hpp"
 #include "qwen4_moe_route_order.hpp"
 #include "qwen4_moe_route_dump.hpp"
@@ -695,6 +696,8 @@ public:
     ze_kernel_handle_t k_argmax_s2_ = nullptr;
     ze_kernel_handle_t k_topk_s1_ = nullptr;
     ze_kernel_handle_t k_topk_s2_ = nullptr;
+    ze_kernel_handle_t k_mass_s1_ = nullptr;
+    ze_kernel_handle_t k_mass_s2_ = nullptr;
     ze_kernel_handle_t k_topk64_s1_ = nullptr;
     ze_kernel_handle_t k_topk64_s2_ = nullptr;
 
@@ -1013,6 +1016,8 @@ public:
     void* d_topk_wit_val_  = nullptr; // XE_TOPK_FAST: [max_decode_batch_, 128] chunk witnesses
     void* d_topk_wit_idx_  = nullptr;
     void* d_topk_val_ = nullptr;
+    void* d_mass_part_ = nullptr;  // [2 * 128] logit_mass_f32_stage1 partials
+    void* d_mass_ = nullptr;       // [2] mass, NaN flag
     void* d_topk_idx_ = nullptr;
 
     // Pinned host staging buffers (bank 0 used by decode/graphs; bank 1 lazy-allocated for overlapped prefill gather)
@@ -1388,6 +1393,11 @@ public:
                      int* out_next_tok, bool compute_lm_head = true, bool compute_topk = true);
 
     void read_topk_logits(int rows, int K, float* out_val, int* out_idx);
+    // Single GPU only (a TP rank holds a vocabulary shard): the 64 largest logits of row 0 of the most recent LM-head
+    // result (as read_topk_logits), the softmax mass the CPU top-p sampler sums over the whole vocabulary at this
+    // temperature and whether the row holds a NaN (kernels/xe2_ops.cl logit_mass_f32_stage1/2), for
+    // Sampler::sample_nucleus_from_topk.
+    void read_top64_and_mass(float temperature, GpuTop64Mass& out);
     void read_all_logits(float* dst, int rows) {
         l0_.d2h(dst, d_logits_, (size_t)rows * cfg_.vocab_size * sizeof(float));
         l0_.sync();

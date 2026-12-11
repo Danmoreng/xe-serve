@@ -5,6 +5,7 @@
 #include "sampling_params.hpp"
 #include "sampler_logprobs.hpp"
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -17,9 +18,38 @@
 namespace xe2 {
 
 
+// What an engine's GPU top-p readback returns: the topk kernels plus kernels/xe2_ops.cl logit_mass_f32_stage1/2.
+struct GpuTop64Mass {
+    static constexpr int K = 64;
+    static constexpr int kMassWorkGroups = 128;  // logit_mass_f32_stage1 grid (256 lanes each); see logit_mass_rel_bound
+    float val[K];           // the K largest logits, value descending, ties by lower id
+    int idx[K];
+    float mass = 0.0f;         // float sum of exp((v - max) / T) over finite v > max - 30 T
+    bool row_has_nan = false;  // the top-k order is then not trusted
+};
+
+// Bound on |M_ref - M_gpu| / M_gpu, where M_ref is the double sum sample_one forms (weights by CPU expf, descending
+// order) and M_gpu the float GpuTop64Mass::mass of the same row. Every weight is positive, so a float sum along any
+// binary tree in which no term passes more than d roundings is within gamma_d = d u / (1 - d u) of its exact value
+// (u = 2^-24). The kernels give d = (L - 1) + 15 + 15 (stage 1: L = ceil(V / (num_wg * 256)) terms per lane in
+// order, then two 16-value sub-group sums, each at most 15 roundings deep in any order) + (L2 - 1) + 15 + 15
+// (stage 2, L2 = ceil(num_wg / 256)). Each GPU weight differs from the CPU expf weight by at most 4 ulp <= 8u
+// relative (OpenCL exp <= 3 ulp, glibc expf < 1 ulp; the argument (v - max) * (1 / T) rounds identically). A
+// contracted cutoff may move terms of weight < 1e-13 in or out, and M >= 1 (the maximum contributes exp(0) = 1):
+// V * 1e-13 relative. The double reference sum adds V * 2^-53. Second-order terms are covered by the 1.01 factor.
+inline double logit_mass_rel_bound(int V, int num_wg = GpuTop64Mass::kMassWorkGroups) {
+    const double u = 0x1p-24;
+    const long lanes = (long)num_wg * 256;
+    const long L = (V + lanes - 1) / lanes, L2 = (num_wg + 255) / 256;
+    const double d = (double)((L - 1) + 30 + (L2 - 1) + 30);
+    const double gamma = d * u / (1.0 - d * u);
+    return 1.01 * (gamma + 8.0 * u + (double)V * 1e-13 + (double)V * 0x1p-53);
+}
+
 class Sampler {
     std::mt19937_64 rng_;
     std::vector<std::pair<int, float>> active_;
+    std::vector<uint32_t> keys_, keys_tmp_;  // keep_nucleus scratch
 
     TokenPenaltyState penalties_;
     std::vector<float> adjusted_logits_;
@@ -99,7 +129,10 @@ class Sampler {
             std::partial_sort(active_.begin(), active_.begin() + p.top_k, active_.end(), by_weight);
             active_.resize((size_t)p.top_k);
         } else if (p.top_p < 1.0f) {
-            std::sort(active_.begin(), active_.end(), by_weight);
+            const double kept = keep_nucleus(p.top_p);
+            const float inv_kept = (kept > 0.0) ? (float)(1.0 / kept) : 1.0f;
+            for (auto& kv : active_) kv.second *= inv_kept;
+            return;
         }
         double sum = 0.0;
         for (const auto& kv : active_) sum += kv.second;
@@ -117,6 +150,60 @@ class Sampler {
         }
         const float inv_sum = (sum > 0.0) ? (float)(1.0 / sum) : 1.0f;
         for (auto& kv : active_) kv.second *= inv_sum;
+    }
+
+    // Ascending LSD radix sort of 32-bit keys, 11 + 11 + 10 bits; a pass whose digit is the same for every key is skipped.
+    static void radix_sort_u32(std::vector<uint32_t>& a, std::vector<uint32_t>& tmp) {
+        const size_t n = a.size();
+        if (n < 2) return;
+        tmp.resize(n);
+        static constexpr int kShift[3] = {0, 11, 22};
+        uint32_t cnt[3][2048] = {};
+        for (uint32_t k : a) {
+            ++cnt[0][k & 2047u];
+            ++cnt[1][(k >> 11) & 2047u];
+            ++cnt[2][k >> 22];
+        }
+        for (int pass = 0; pass < 3; ++pass) {
+            uint32_t* c = cnt[pass];
+            const int sh = kShift[pass];
+            if (c[(a[0] >> sh) & 2047u] == n) continue;
+            uint32_t run = 0;
+            for (int d = 0; d < 2048; ++d) { const uint32_t x = c[d]; c[d] = run; run += x; }
+            for (uint32_t k : a) tmp[c[(k >> sh) & 2047u]++] = k;
+            a.swap(tmp);
+        }
+    }
+
+    // Top-p over every entry of active_ (no top_k cut). A full (weight desc, id asc) sort of 131K-248K entries cost
+    // ~10 ms per row at T = 1. Only two things depend on that order: the running double sum, which needs just the
+    // weights in descending order, and which entries the cut keeps. So this sorts the 32-bit weights alone (positive
+    // finite floats order like their bit patterns), sums them and finds the cut as the full sort would, then sorts only
+    // the entries whose weight reaches the cut weight. active_ ends up holding exactly the entries, in exactly the
+    // order, that the full sort followed by the cut kept. Returns their sum (the whole sum when one entry remains).
+    double keep_nucleus(float top_p) {
+        const size_t n = active_.size();
+        keys_.resize(n);
+        for (size_t i = 0; i < n; ++i) keys_[i] = std::bit_cast<uint32_t>(active_[i].second);
+        radix_sort_u32(keys_, keys_tmp_);
+        double sum = 0.0;
+        for (size_t i = n; i-- > 0;) sum += std::bit_cast<float>(keys_[i]);
+        if (n < 2) return sum;
+        const double thresh = (double)top_p * sum;
+        double cum = 0.0;
+        size_t keep = 0;
+        while (keep < n) {
+            cum += std::bit_cast<float>(keys_[n - 1 - keep]);
+            ++keep;
+            if (cum >= thresh) break;
+        }
+        const float w_cut = std::bit_cast<float>(keys_[n - keep]);
+        const auto mid = std::partition(active_.begin(), active_.end(), [w_cut](const auto& kv) { return kv.second >= w_cut; });
+        std::sort(active_.begin(), mid, [](const auto& a, const auto& b) {
+            return (a.second != b.second) ? (a.second > b.second) : (a.first < b.first);
+        });
+        active_.resize(keep);
+        return cum;
     }
 
     int draw_from_active() {
@@ -262,6 +349,56 @@ public:
             }
             record(token, p);
         }
+    }
+
+    // Top-p sampling from the GPU top-64 instead of the whole vocabulary. Valid only for the settings below: there
+    // sample_one keeps every finite logit v > max - 30 T, sorts them by (weight exp((v - max) / T) desc, id asc),
+    // cuts at the first prefix whose double sum reaches top_p x (the double sum of all kept weights) and draws once.
+    // This builds the same weights for the 64 listed logits in the same order and draws only when both facts below
+    // are proven; otherwise it draws nothing and returns false, and the caller runs sample_one on the full row.
+    //  1. The cut lands on the same prefix for every total mass inside the error bound of the GPU float sum
+    //     (logit_mass_rel_bound): the prefix sums are the reference's own, only the total is uncertain.
+    //  2. The last kept weight is strictly greater than the weight of the 64th logit. Every token past the 64 has a
+    //     logit <= the 64th, so (expf is monotone here: no inversion in an exhaustive scan of every float in [-104, 0] on glibc; the C
+    //     standard does not promise it, so a libm without that property would need this rechecked) a weight <= the
+    //     64th weight: none of them, and no weight tie with a lower token id, can enter that prefix. This holds
+    //     whatever order the top-k kernel gives equal logits.
+    static bool nucleus_from_topk_ok(const SamplingParams& p) {
+        return p.temperature > 0.0f && p.top_k == 0 && p.top_p > 0.0f && p.top_p < 1.0f && p.min_p <= 0.0f && !p.has_penalties() &&
+               !p.reports_logprobs() && p.suppressed_token_id < 0;
+    }
+    bool sample_nucleus_from_topk(const GpuTop64Mass& g, int V, const SamplingParams& p, int& out_token) {
+        if (!nucleus_from_topk_ok(p)) throw std::logic_error("sample_nucleus_from_topk: unsupported sampling settings");
+        const float inv_t = 1.0f / p.temperature;
+        if (!std::isfinite(inv_t) || g.row_has_nan || !(g.mass > 0.0f) || !std::isfinite(g.mass)) return false;
+        for (int i = 0; i < GpuTop64Mass::K; ++i) {
+            if (!std::isfinite(g.val[i])) return false;  // fewer than 64 finite logits (the top-k kernels drop non-finite ones): full row
+        }
+        const float mx = g.val[0];
+        const float cutoff = mx - 30.0f * p.temperature;
+        active_.clear();
+        for (int i = 0; i < GpuTop64Mass::K; ++i) {
+            if (g.val[i] > cutoff) active_.emplace_back(g.idx[i], std::exp((g.val[i] - mx) * inv_t));
+        }
+        std::sort(active_.begin(), active_.end(), [](const auto& a, const auto& b) {
+            return (a.second != b.second) ? (a.second > b.second) : (a.first < b.first);
+        });
+        const double err = logit_mass_rel_bound(V);
+        const double mass = (double)g.mass;
+        const double thresh_lo = (double)p.top_p * (mass * (1.0 - err));
+        const double thresh_hi = (double)p.top_p * (mass * (1.0 + err));
+        double cum = 0.0;
+        size_t keep = 0;
+        while (keep < active_.size() && cum < thresh_lo) cum += active_[keep++].second;
+        if (cum < thresh_hi) return false;  // past the 64 values, or the cut depends on the rounding of the mass
+        const float last = g.val[GpuTop64Mass::K - 1];
+        const float w_out = last > cutoff ? std::exp((last - mx) * inv_t) : 0.0f;
+        if (!(active_[keep - 1].second > w_out)) return false;  // a token past the 64 could enter the prefix
+        active_.resize(keep);
+        const float inv_sum = (float)(1.0 / cum);
+        for (auto& kv : active_) kv.second *= inv_sum;
+        out_token = record(draw_from_active(), p);
+        return true;
     }
 
     // Exact lossless Target-Sample Matching against a point-mass draft candidate:

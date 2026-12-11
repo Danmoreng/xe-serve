@@ -1061,7 +1061,8 @@ bool Tokenizer::is_supported_role(const std::string& role) {
 }
 
 bool Tokenizer::supports_tool_calling(const std::string& model_family) const {
-    if (model_family == "inkling2_loop" || model_family == "inkling2") return false;
+    // nemotron_h: the template's tool block and <tool_call> XML are not rendered yet (refused, fail-closed).
+    if (model_family == "inkling2_loop" || model_family == "inkling2" || model_family == "nemotron_h") return false;
     return model_family == "gemma4" || model_family == "qwen4_moe" || model_family == "qwen4_moe_text" || model_family == "qwen4_exp" || model_family == "qwen4_exp_text" ||
            model_family == "qwen4" || model_family == "qwen3_5" || model_family == "qwen3_5_text" ||
            model_family == "qwen3_next" || token_to_id("<|im_start|>") >= 0;
@@ -1401,6 +1402,72 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
         return;
     }
 
+    if (model_family == "nemotron_h") {
+        // NemotronH chat_template.jinja (SHA-256 checked by nemotron_h_check_chat_template), no tools:
+        // the system turn is always emitted (empty without a leading system message); assistant turns before the
+        // last user turn keep only the text after </think> behind an empty "<think></think>"; the generation prompt
+        // opens "<think>\n" (thinking) or closes "<think></think>".
+        auto trim = [](const std::string& x) {
+            const char* ws = " \t\n\r\f\v";
+            const size_t b0 = x.find_first_not_of(ws);
+            if (b0 == std::string::npos) return std::string();
+            return x.substr(b0, x.find_last_not_of(ws) - b0 + 1);
+        };
+        // Assistant text: the reasoning tags are tokenizer added tokens, matched in the text as the template's
+        // tokenizer does; everything between them is request data.
+        auto emit_assistant = [&](const std::string& x) {
+            size_t i = 0;
+            while (i < x.size()) {
+                const size_t a0 = x.find("<think>", i), a1 = x.find("</think>", i);
+                const size_t at = std::min(a0, a1);
+                if (at == std::string::npos) { dt(x.substr(i)); break; }
+                dt(x.substr(i, at - i));
+                sp(at == a1 ? "</think>" : "<think>");
+                i = at + (at == a1 ? 8 : 7);
+            }
+        };
+        size_t first = 0;
+        std::string system_message;
+        if (!messages.empty() && messages[0].role == "system") {
+            system_message = messages[0].content;
+            first = 1;
+        }
+        sp("<|im_start|>system\n");
+        dt(system_message);
+        sp("<|im_end|>\n");
+        size_t last_user = std::string::npos;
+        for (size_t i = first; i < messages.size(); ++i) if (messages[i].role == "user") last_user = i;
+        for (size_t i = first; i < messages.size(); ++i) {
+            const ChatMessage& m = messages[i];
+            if (m.role == "assistant") {
+                std::string content;
+                if (!trim(m.reasoning).empty()) {
+                    content = "<think>\n" + m.reasoning + "</think>" + m.content;
+                } else {
+                    content = m.content;
+                    if (content.find("<think>") == std::string::npos && content.find("</think>") == std::string::npos) {
+                        content = "<think></think>" + content;
+                    }
+                }
+                if (last_user != std::string::npos && i < last_user) {
+                    const size_t open = content.find("<think>"), close = content.rfind("</think>");
+                    if (open != std::string::npos && close != std::string::npos) {
+                        content = "<think></think>" + content.substr(close + 8);
+                    }
+                }
+                sp("<|im_start|>assistant\n");
+                emit_assistant(trim(content));
+                sp("<|im_end|>\n");
+            } else {
+                sp("<|im_start|>" + m.role + "\n");
+                dt(m.content);
+                sp("<|im_end|>\n");
+            }
+        }
+        if (add_gen) sp(thinking ? "<|im_start|>assistant\n<think>\n" : "<|im_start|>assistant\n<think></think>");
+        return;
+    }
+
     // Generic Llama / Qwen2 / Qwen3 / Nanbeige / Mistral
     if (token_to_id("<|im_start|>") >= 0) {
         bool has_sys = false;
@@ -1473,28 +1540,66 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
     if (add_gen) sp("assistant: ");
 }
 
-PromptReasoning Tokenizer::chat_prompt_reasoning(const std::string& model_family, const ChatTemplateOptions& opt) const {
-    if (!opt.add_generation_prompt) return PromptReasoning::None;
-    if (model_family == "inkling2_loop" || model_family == "inkling2") return PromptReasoning::None;
-    const bool thinking = opt.enable_thinking && opt.effort != ThinkEffort::Off;
-    const PromptReasoning on_off = thinking ? PromptReasoning::Open : PromptReasoning::Closed;
-    // gemma4: "<|channel>thought\n" / "<|channel>thought\n<channel|>"
-    if (model_family == "gemma4") return gemma4_native_thinking_ ? PromptReasoning::None : on_off;
-    // qwen4: "<think>" / "<think></think>"
-    if (model_family == "qwen4_moe" || model_family == "qwen4_moe_text" || model_family == "qwen4_exp" || model_family == "qwen4_exp_text" || model_family == "qwen4") return on_off;
-    // qwen3_5: "<think>\n" / "<think>\n\n</think>\n\n"
-    if (model_family == "qwen3_5" || model_family == "qwen3_5_text" || model_family == "qwen3_next") return on_off;
-    // Generic ChatML emits a block only when the tokenizer has <think>; only qwen3 closes an empty one.
-    if (token_to_id("<|im_start|>") >= 0 && token_to_id("<think>") >= 0) {
-        if (thinking) return PromptReasoning::Open;
-        return model_family == "qwen3" ? PromptReasoning::Closed : PromptReasoning::None;
+PromptReasoning Tokenizer::prompt_reasoning(const std::string& model_family, const std::vector<int32_t>& ids,
+                                            const std::string& tool_choice_prefill) const {
+    const xe2::ReasoningBlock b = reasoning_block(model_family);
+    if (b.open_id < 0 || b.close_id < 0) return PromptReasoning::None;
+    const auto last = [&](int id) {
+        for (size_t i = ids.size(); i-- > 0;)
+            if (ids[i] == id) return (ptrdiff_t)i;
+        return (ptrdiff_t)-1;
+    };
+    const ptrdiff_t open = last(b.open_id), close = last(b.close_id);
+    if (open < 0) return PromptReasoning::None;
+    // Text after the open token, up to `to`. Gemma-4's open tag goes on with a "thought\n" header in plain tokens.
+    const auto after_open = [&](ptrdiff_t to) {
+        return decode(std::vector<int32_t>(ids.begin() + open + 1, ids.begin() + to), /*skip_special=*/false);
+    };
+    std::string header;
+    if (b.open_tail > 0) {
+        const ReasoningSplitter tags(model_family, PromptReasoning::None);
+        header = tags.start_tag().substr(decode_token_raw(b.open_id, false).size());
     }
-    return PromptReasoning::None;
+    if (open > close) {
+        // Every header token holds at least one byte, so header.size() tokens cover the header.
+        const ptrdiff_t to = std::min((ptrdiff_t)ids.size(), open + 1 + (ptrdiff_t)header.size());
+        return after_open(to).compare(0, header.size(), header) == 0 ? PromptReasoning::Open : PromptReasoning::Unknown;
+    }
+    // The last block is closed. It is the prompt's own empty block (thinking off) only when nothing but the header and
+    // whitespace sits inside it and nothing but whitespace and the template's tool-choice prefill follows it. Anything
+    // else after it (an answer, a tool call, another turn) makes it an earlier turn's block.
+    static constexpr const char* kWs = " \t\r\n";
+    const std::string inside = after_open(close);
+    if (inside.compare(0, header.size(), header) != 0 || inside.find_first_not_of(kWs, header.size()) != std::string::npos)
+        return PromptReasoning::None;
+    const std::string after = decode(std::vector<int32_t>(ids.begin() + close + 1, ids.end()), /*skip_special=*/false);
+    const size_t start = std::min(after.size(), after.find_first_not_of(kWs));
+    return after.compare(start, std::string::npos, tool_choice_prefill) == 0 ? PromptReasoning::Closed
+                                                                            : PromptReasoning::None;
+}
+
+xe2::ReasoningBlock Tokenizer::reasoning_block(const std::string& model_family) const {
+    const ReasoningSplitter tags(model_family, PromptReasoning::None);
+    xe2::ReasoningBlock b;
+    b.close_id = token_to_id(tags.end_tag());
+    if (model_family == "gemma4") {
+        // "<|channel>thought\n": the control token, then the channel name the model writes after it. The model
+        // may open a new thought block after one closed (ReasoningSplitter::push_gemma4).
+        static const std::string kOpen = "<|channel>";
+        b.open_id = token_to_id(kOpen);
+        b.open_tail = (int)encode(tags.start_tag().substr(kOpen.size()), /*add_bos=*/false, /*allow_special=*/false).size();
+        b.reopens = true;
+    } else {
+        b.open_id = token_to_id(tags.start_tag());
+    }
+    return b;
 }
 
 std::string Tokenizer::chat_tool_choice_prefill(const std::string& model_family, const ChatTemplateOptions& opt) const {
     if (!opt.add_generation_prompt || opt.tools_json.empty()) return "";
-    if (chat_prompt_reasoning(model_family, opt) == PromptReasoning::Open) return "";
+    // With thinking on the template opens a reasoning block (render_chat_spans), which the model closes before any call.
+    if (opt.enable_thinking && opt.effort != ThinkEffort::Off && (model_family == "gemma4" || token_to_id("<think>") >= 0))
+        return "";
     if (model_family == "gemma4" && (opt.tool_choice_mode == "required" || opt.tool_choice_mode == "function")) {
         if (opt.enable_thinking && opt.effort != ThinkEffort::Off) return "";
         const bool legacy = token_to_id("<|tool_call>") < 0 && token_to_id("<|call>") >= 0;

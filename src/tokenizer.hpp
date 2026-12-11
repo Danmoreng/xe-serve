@@ -2,6 +2,8 @@
 // Copyright 2026 xe-serve contributors
 
 #pragma once
+#include "thinking_budget.hpp"
+
 #include <array>
 #include <cstdint>
 #include <string>
@@ -65,11 +67,20 @@ inline bool parse_think_effort_str(const std::string& raw, ThinkEffort& out) {
     return false;
 }
 
-// Where the generation prompt leaves the assistant turn's reasoning block.
+// One family name per architecture, applied once where a checkpoint's model_type is read (detect_model_type).
+// Templates, reasoning tags and engines know only these names.
+inline std::string canonical_model_family(const std::string& model_type) {
+    if (model_type == "gemma4_text" || model_type == "gemma4_unified" || model_type == "gemma4_unified_text") return "gemma4";
+    return model_type;
+}
+
+// Where the prompt leaves the model's reasoning block (Tokenizer::prompt_reasoning).
 enum class PromptReasoning {
-    None,   // the prompt has no reasoning block: the model may open one
-    Open,   // the prompt opened the block (thinking on): generation starts as reasoning
-    Closed, // the prompt opened and closed an empty block (thinking off): the turn's reasoning is over
+    None,    // no reasoning block is open: the model may open one
+    Open,    // the prompt opened the block (thinking on): generation starts as reasoning
+    Closed,  // the prompt ends with an empty block it closed (thinking off): the turn's reasoning is over
+    Unknown, // the prompt stops inside the open tag (Gemma-4 "<|channel>" without its "thought\n" header):
+             // nothing can follow it exactly, so a thinking budget is refused
 };
 
 struct ChatTemplateOptions {
@@ -112,9 +123,16 @@ public:
         const std::vector<ChatMessage>& messages,
         bool add_generation_prompt,
         bool enable_thinking) const;
-    // Reasoning state the generation prompt leaves the assistant in. Single source of truth for the
-    // reasoning splitter, the thinking budget and structured output.
-    PromptReasoning chat_prompt_reasoning(const std::string& model_family, const ChatTemplateOptions& opt) const;
+    // Reasoning state the final prompt ids leave the model in, read from the family's reasoning tags in those ids
+    // (not from request flags). The single source for the reasoning splitter, the thinking budget and structured
+    // output, on every entry point: chat, completions, Messages, Responses, the REPL and CLI prompts.
+    // `tool_choice_prefill` is the request's chat_tool_choice_prefill: the template renders it right after the empty
+    // block of a thinking-off prompt.
+    PromptReasoning prompt_reasoning(const std::string& model_family, const std::vector<int32_t>& prompt_ids,
+                                     const std::string& tool_choice_prefill = "") const;
+    // The family's reasoning-block tokens in this vocabulary, for xe2::ThinkingBudget. Ids are -1 when the
+    // tag is not a control token here (a Llama-3 vocabulary has no <think>), and then no budget applies.
+    xe2::ReasoningBlock reasoning_block(const std::string& model_family) const;
     // Assistant prefix forced by tool_choice="required" / {"type":"function",...} when thinking is off.
     std::string chat_tool_choice_prefill(const std::string& model_family, const ChatTemplateOptions& opt) const;
     // Indices of the messages carrying image parts, in the order the template renders their

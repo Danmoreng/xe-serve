@@ -1,0 +1,390 @@
+[
+ {
+  "name": "user_think",
+  "enable_thinking": true,
+  "messages": [
+   {
+    "role": "user",
+    "content": "What is the capital of France?"
+   }
+  ],
+  "ids": [
+   10,
+   25708,
+   1010,
+   11,
+   1010,
+   10,
+   3263,
+   1010,
+   7493,
+   1395,
+   1278,
+   8961,
+   1307,
+   5498,
+   1063,
+   11,
+   1010,
+   10,
+   1503,
+   19464,
+   1010,
+   12,
+   1010
+  ],
+  "text": "<|im_start|>system\n<|im_end|>\n<|im_start|>user\nWhat is the capital of France?<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ {
+  "name": "user_nothink",
+  "enable_thinking": false,
+  "messages": [
+   {
+    "role": "user",
+    "content": "What is the capital of France?"
+   }
+  ],
+  "ids": [
+   10,
+   25708,
+   1010,
+   11,
+   1010,
+   10,
+   3263,
+   1010,
+   7493,
+   1395,
+   1278,
+   8961,
+   1307,
+   5498,
+   1063,
+   11,
+   1010,
+   10,
+   1503,
+   19464,
+   1010,
+   12,
+   13
+  ],
+  "text": "<|im_start|>system\n<|im_end|>\n<|im_start|>user\nWhat is the capital of France?<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ },
+ {
+  "name": "system_user",
+  "enable_thinking": true,
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a terse assistant."
+   },
+   {
+    "role": "user",
+    "content": "Name three primes."
+   }
+  ],
+  "ids": [
+   10,
+   25708,
+   1010,
+   4568,
+   1584,
+   1261,
+   24166,
+   27089,
+   1046,
+   11,
+   1010,
+   10,
+   3263,
+   1010,
+   2266,
+   3300,
+   84844,
+   1046,
+   11,
+   1010,
+   10,
+   1503,
+   19464,
+   1010,
+   12,
+   1010
+  ],
+  "text": "<|im_start|>system\nYou are a terse assistant.<|im_end|>\n<|im_start|>user\nName three primes.<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ {
+  "name": "unicode",
+  "enable_thinking": false,
+  "messages": [
+   {
+    "role": "user",
+    "content": "¿Qué hora es en 東京? Emoji: 🚀 tabs\tand\nnewlines  "
+   }
+  ],
+  "ids": [
+   10,
+   25708,
+   1010,
+   11,
+   1010,
+   10,
+   3263,
+   1010,
+   15870,
+   33935,
+   28392,
+   1823,
+   1418,
+   48798,
+   1063,
+   4682,
+   26303,
+   1058,
+   119685,
+   1154,
+   1128,
+   49324,
+   1009,
+   1421,
+   1010,
+   3080,
+   21067,
+   1256,
+   11,
+   1010,
+   10,
+   1503,
+   19464,
+   1010,
+   12,
+   13
+  ],
+  "text": "<|im_start|>system\n<|im_end|>\n<|im_start|>user\n¿Qué hora es en 東京? Emoji: 🚀 tabs\tand\nnewlines  <|im_end|>\n<|im_start|>assistant\n<think></think>"
+ },
+ {
+  "name": "multi_turn_history",
+  "enable_thinking": true,
+  "messages": [
+   {
+    "role": "system",
+    "content": "Be brief."
+   },
+   {
+    "role": "user",
+    "content": "2+2?"
+   },
+   {
+    "role": "assistant",
+    "content": "<think>\nadd them</think>4"
+   },
+   {
+    "role": "user",
+    "content": "And 3+3?"
+   }
+  ],
+  "ids": [
+   10,
+   25708,
+   1010,
+   5934,
+   13426,
+   1046,
+   11,
+   1010,
+   10,
+   3263,
+   1010,
+   1050,
+   1043,
+   1050,
+   1063,
+   11,
+   1010,
+   10,
+   1503,
+   19464,
+   1010,
+   12,
+   13,
+   1052,
+   11,
+   1010,
+   10,
+   3263,
+   1010,
+   4998,
+   1032,
+   1051,
+   1043,
+   1051,
+   1063,
+   11,
+   1010,
+   10,
+   1503,
+   19464,
+   1010,
+   12,
+   1010
+  ],
+  "text": "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\n2+2?<|im_end|>\n<|im_start|>assistant\n<think></think>4<|im_end|>\n<|im_start|>user\nAnd 3+3?<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ {
+  "name": "history_reasoning_field",
+  "enable_thinking": false,
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi"
+   },
+   {
+    "role": "assistant",
+    "content": "Hello!",
+    "reasoning_content": "greet back"
+   },
+   {
+    "role": "user",
+    "content": "Bye"
+   }
+  ],
+  "ids": [
+   10,
+   25708,
+   1010,
+   11,
+   1010,
+   10,
+   3263,
+   1010,
+   37133,
+   11,
+   1010,
+   10,
+   1503,
+   19464,
+   1010,
+   12,
+   13,
+   22177,
+   1033,
+   11,
+   1010,
+   10,
+   3263,
+   1010,
+   3606,
+   1101,
+   11,
+   1010,
+   10,
+   1503,
+   19464,
+   1010,
+   12,
+   13
+  ],
+  "text": "<|im_start|>system\n<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think></think>Hello!<|im_end|>\n<|im_start|>user\nBye<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ },
+ {
+  "name": "history_plain_assistant",
+  "enable_thinking": true,
+  "messages": [
+   {
+    "role": "user",
+    "content": "Ping"
+   },
+   {
+    "role": "assistant",
+    "content": "  Pong  "
+   },
+   {
+    "role": "user",
+    "content": "Again"
+   }
+  ],
+  "ids": [
+   10,
+   25708,
+   1010,
+   11,
+   1010,
+   10,
+   3263,
+   1010,
+   1080,
+   1302,
+   11,
+   1010,
+   10,
+   1503,
+   19464,
+   1010,
+   12,
+   13,
+   1032,
+   1390,
+   1706,
+   11,
+   1010,
+   10,
+   3263,
+   1010,
+   50975,
+   11,
+   1010,
+   10,
+   1503,
+   19464,
+   1010,
+   12,
+   1010
+  ],
+  "text": "<|im_start|>system\n<|im_end|>\n<|im_start|>user\nPing<|im_end|>\n<|im_start|>assistant\n<think></think>  Pong<|im_end|>\n<|im_start|>user\nAgain<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ {
+  "name": "trailing_assistant",
+  "enable_thinking": false,
+  "messages": [
+   {
+    "role": "user",
+    "content": "Start"
+   },
+   {
+    "role": "assistant",
+    "content": "<think>r</think> kept "
+   }
+  ],
+  "ids": [
+   10,
+   25708,
+   1010,
+   11,
+   1010,
+   10,
+   3263,
+   1010,
+   8431,
+   11,
+   1010,
+   10,
+   1503,
+   19464,
+   1010,
+   12,
+   1114,
+   13,
+   11141,
+   11,
+   1010,
+   10,
+   1503,
+   19464,
+   1010,
+   12,
+   13
+  ],
+  "text": "<|im_start|>system\n<|im_end|>\n<|im_start|>user\nStart<|im_end|>\n<|im_start|>assistant\n<think>r</think> kept<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ }
+]
