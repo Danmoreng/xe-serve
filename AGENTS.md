@@ -69,6 +69,7 @@ One unified metric computed by `python3 tools/xe_census.py <dir|gguf> --int8-run
   - **Full-context scaling curves required:** Prefill and decode benchmarks MUST be measured and plotted **across the whole context window** (e.g. `4K → 16K → 32K → 64K → 128K → 256K / 512K+`) so real context-depth falloff is always visible — NEVER cherry-pick a single `0K` or `8K` point.
   - **Honest hardware provenance:** NEVER present `--vram-cap` simulations on B70 as native B570/B580/B50/B60 receipts; always label them explicitly `VRAM-cap sim on B70`.
   - **Visual asset gate:** Follow `skills/xe-serve-release-visuals/SKILL.md` (Swiss-editorial HTML/CSS + SVG at 2× DPI + `ffmpeg` animated explainers) and visually inspect every generated `.png`/video frame before committing or posting to confirm zero overlap, zero clipping, zero greedy speed numbers, and accurate labels.
+- **README conciseness & zero-changelog gate:** Keep `README.md` concise (`<= 200` lines), evergreen, and scannable with clear real-sampled numbers and a direct link to `CHANGELOG.md`. **NEVER** add `## What's New`, release-delta walls, or per-version before/after sections to `README.md` — all release deltas belong in `CHANGELOG.md` and `docs/AGENT-UPGRADE-v*.md`, full benchmark tables in `docs/BENCHMARKS.md`, and full CLI flag docs in `docs/CLI-REFERENCE.md`. Enforced permanently by `check_readme_hygiene()` in `tests/audit_static.py`.
 
 Run before every commit or release:
 

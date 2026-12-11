@@ -653,6 +653,27 @@ def check_release_claim_and_sha_hygiene():
     print(f"[PASS] Release claim, SHA parity ({pack_sha[:12]}...), VRAM-cap provenance & bench version gate")
 
 
+def check_readme_hygiene():
+    """Enforce concise, evergreen README.md: NO changelog / 'What's New' walls (route to CHANGELOG.md)."""
+    readme_path = f"{ROOT}/README.md"
+    text = open(readme_path).read()
+    lines = text.splitlines()
+    bad = []
+    if len(lines) > 200:
+        bad.append(f"README.md has {len(lines)} lines (max 200). Keep README concise and move details to CHANGELOG.md / docs/.")
+    forbidden_headings = re.compile(
+        r'^#{1,3}\s+(?:What\'?s\s+New|Release\s+Notes|Changelog|Reference\s+`?v\d+\.\d+)',
+        re.IGNORECASE | re.MULTILINE,
+    )
+    for m in forbidden_headings.finditer(text):
+        bad.append(f"README.md contains changelog/release-delta heading: {m.group(0)!r} (put release deltas in CHANGELOG.md)")
+    if "CHANGELOG.md" not in text:
+        bad.append("README.md must link to CHANGELOG.md")
+    if bad:
+        raise AssertionError("README hygiene failures:\n  " + "\n  ".join(bad))
+    print(f"[PASS] README.md conciseness & zero-changelog gate ({len(lines)}/200 lines)")
+
+
 if __name__ == "__main__":
     check_macro_self_shadowing()
     check_kernel_abi()
@@ -667,4 +688,5 @@ if __name__ == "__main__":
     check_xe_core_contract()
     check_doc_cli_flags_and_env()
     check_release_claim_and_sha_hygiene()
+    check_readme_hygiene()
     print("ALL STATIC STABILITY GATES PASSED!")
