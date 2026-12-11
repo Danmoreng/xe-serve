@@ -325,12 +325,13 @@ def stream_chat_request(
     seed: int,
     timeout_s: float = 300.0,
 ) -> Dict[str, Any]:
-    """Stream one OpenAI /v1/chat/completions SSE request and measure TTFT + TBT."""
+    """Use server token counts and measure client-visible SSE text arrival times."""
     payload = {
         "model": "xe-serve",
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": max_tokens,
         "stream": True,
+        "stream_options": {"include_usage": True},
         "temperature": temp,
         "top_p": top_p,
         "top_k": top_k,
@@ -339,56 +340,79 @@ def stream_chat_request(
     body = json.dumps(payload).encode("utf-8")
     t_start = time.perf_counter()
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout_s)
-    conn.request("POST", "/v1/chat/completions", body=body, headers={"Content-Type": "application/json"})
-    resp = conn.getresponse()
-    if resp.status != 200:
-        err = resp.read().decode("utf-8", errors="replace")
-        conn.close()
-        return {"ok": False, "status": resp.status, "error": err[:300]}
-
+    status = 0
     chunk_times: List[float] = []
-    usage: Dict[str, Any] = {}
-    token_chunks = 0
-    while True:
-        raw = resp.readline()
-        if not raw:
-            break
-        line = raw.decode("utf-8", errors="replace").strip()
-        if not line.startswith("data:"):
-            continue
-        data = line[5:].strip()
-        if data == "[DONE]":
-            break
-        try:
+    usage = None
+    timings = {}
+    try:
+        conn.request("POST", "/v1/chat/completions", body=body, headers={"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        status = resp.status
+        if status != 200:
+            return {"ok": False, "status": status, "error": resp.read(300).decode("utf-8", errors="replace")}
+        while True:
+            raw = resp.readline()
+            if not raw:
+                raise ValueError("SSE stream ended before [DONE]")
+            line = raw.decode("utf-8").strip()
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if data == "[DONE]":
+                break
             obj = json.loads(data)
-        except Exception:
-            continue
-        if "usage" in obj and isinstance(obj["usage"], dict):
-            usage = obj["usage"]
-        choices = obj.get("choices") or []
-        if choices:
-            delta = choices[0].get("delta") or {}
-            if delta.get("content") or delta.get("reasoning_content"):
-                chunk_times.append(time.perf_counter())
-                token_chunks += 1
-    t_end = time.perf_counter()
-    conn.close()
+            if not isinstance(obj, dict) or "error" in obj:
+                raise ValueError(f"SSE error: {str(obj)[:300]}")
+            if obj.get("usage") is not None:
+                if usage is not None or not isinstance(obj["usage"], dict):
+                    raise ValueError("Invalid or duplicate SSE usage")
+                usage = obj["usage"]
+                timings = obj.get("timings") or {}
+            choices = obj.get("choices", [])
+            if not isinstance(choices, list) or (choices and not isinstance(choices[0], dict)):
+                raise ValueError("Invalid SSE choices")
+            if choices:
+                delta = choices[0].get("delta") or {}
+                if not isinstance(delta, dict):
+                    raise ValueError("Invalid SSE delta")
+                if delta.get("content") or delta.get("reasoning_content"):
+                    chunk_times.append(time.perf_counter())
+        t_end = time.perf_counter()
+        if not chunk_times:
+            raise ValueError("No text or reasoning deltas")
+        if not usage or any(type(usage.get(k)) is not int or usage[k] <= 0
+                            for k in ("completion_tokens", "prompt_tokens")):
+            raise ValueError("Missing or invalid SSE token usage")
+        comp_toks, prompt_toks = usage["completion_tokens"], usage["prompt_tokens"]
+        details = usage.get("prompt_tokens_details") or {}
+        if not isinstance(details, dict):
+            raise ValueError("Invalid SSE prompt token details")
+        cached_toks = details.get("cached_tokens")
+        if cached_toks is not None and (type(cached_toks) is not int or not 0 <= cached_toks <= prompt_toks):
+            raise ValueError("Invalid SSE cached_tokens")
+    except (OSError, http.client.HTTPException, ValueError) as exc:
+        return {"ok": False, "status": status, "error": str(exc)[:300]}
+    finally:
+        conn.close()
 
-    ttft_ms = (chunk_times[0] - t_start) * 1000.0 if chunk_times else (t_end - t_start) * 1000.0
+    ttft_ms = (chunk_times[0] - t_start) * 1000.0
+    # Keep v1 tbt_* field names for compatibility. SSE deltas can merge or hide tokens.
     tbts_ms = [(chunk_times[i] - chunk_times[i - 1]) * 1000.0 for i in range(1, len(chunk_times))]
-    comp_toks = int(usage.get("completion_tokens") or token_chunks)
-    prompt_toks = int(usage.get("prompt_tokens") or 0)
-    cached_toks = int((usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
-    dec_s = max(1e-6, (chunk_times[-1] - chunk_times[0]) if len(chunk_times) >= 2 else (t_end - t_start))
+    decode_tps = timings.get("predicted_per_second") if isinstance(timings, dict) else None
+    if type(decode_tps) not in (float, int) or not math.isfinite(decode_tps) or decode_tps < 0:
+        decode_tps = (comp_toks - 1) / max(1e-6, t_end - chunk_times[0])
     return {
         "ok": True,
         "status": 200,
+        "request_start": t_start,
+        "first_delta": chunk_times[0],
+        "last_delta": chunk_times[-1],
         "prompt_tokens": prompt_toks,
         "cached_tokens": cached_toks,
         "completion_tokens": comp_toks,
         "ttft_ms": round(ttft_ms, 2),
         "total_ms": round((t_end - t_start) * 1000.0, 2),
-        "decode_tps": round((max(1, comp_toks - 1)) / dec_s, 2),
+        "decode_tps": round(decode_tps, 2),
         "tbt_p50_ms": round(percentile(tbts_ms, 50), 2),
         "tbt_p95_ms": round(percentile(tbts_ms, 95), 2),
         "tbt_p99_ms": round(percentile(tbts_ms, 99), 2),
@@ -542,7 +566,8 @@ def run_serve_concurrent_scenario(
 
     ok = [r for r in results if r.get("ok")]
     if len(ok) != concurrency:
-        return {"status": "error", "ok_count": len(ok), "concurrency": concurrency, "error": str(results[:2])}
+        failed = [r for r in results if not r.get("ok")]
+        return {"status": "error", "ok_count": len(ok), "concurrency": concurrency, "error": str(failed[:2])}
     total_toks = sum(r["completion_tokens"] for r in ok)
     agg_tps = total_toks / wall_s
     parsed = parse_cli_metrics(srv_log)
@@ -573,7 +598,7 @@ def run_layer_slice_tbt_scenario(
     top_k: int,
     seed: int,
 ) -> Dict[str, Any]:
-    """Measure active decode TBT stall while a concurrent 8K prefill arrives."""
+    """Measure gaps in streamed text during a concurrent long prefill."""
     port = find_free_port()
     extra = list(serve_extra)
     if slice_layers > 0:
@@ -623,6 +648,8 @@ def run_layer_slice_tbt_scenario(
         pass
     if not dec_res.get("ok") or not pre_res.get("ok"):
         return {"status": "error", "decode": dec_res, "prefill": pre_res}
+    if not dec_res["first_delta"] < pre_res["request_start"] < dec_res["last_delta"]:
+        return {"status": "error", "error": "Prefill request did not start during streamed decode"}
     return {
         "status": "ok",
         "slice_layers": slice_layers,
@@ -684,6 +711,9 @@ def run_prefix_cache_scenario(
         pass
     if not cold.get("ok") or not warm.get("ok"):
         return {"status": "error", "cold": cold, "warm": warm}
+    if cold["cached_tokens"] != 0 or not warm["cached_tokens"]:
+        return {"status": "error", "error": "Expected a cold request followed by a confirmed cache hit",
+                "cold_cached_tokens": cold["cached_tokens"], "warm_cached_tokens": warm["cached_tokens"]}
     speedup = cold["ttft_ms"] / max(1e-3, warm["ttft_ms"])
     return {
         "status": "ok",
@@ -766,7 +796,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             gpu_arch = res["gpu_arch"]
 
     # S1: Serial Decode (real model-card sampling)
-    print("[S1] Serial decode (real sampling)...", flush=True)
+    print("[S1] Serial decode...", flush=True)
     s1 = run_cli_scenario(
         bin_path,
         base_args,
@@ -782,7 +812,7 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     # S2: Built-in MTP (Qwen4)
     if is_qwen4:
-        print(f"[S2] MTP-K{args.mtp_k} decode (real sampling)...", flush=True)
+        print(f"[S2] MTP-K{args.mtp_k} decode...", flush=True)
         s2 = run_cli_scenario(
             bin_path,
             base_args,
@@ -797,7 +827,7 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     # S3: DFlash-2 / DFlash (when provided)
     if args.dflash:
-        print(f"[S3] DFlash K={args.dflash_k} decode (real sampling)...", flush=True)
+        print(f"[S3] DFlash K={args.dflash_k} decode...", flush=True)
         s3 = run_cli_scenario(
             bin_path,
             base_args,
@@ -862,7 +892,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     # S5..S7: Concurrent serve, layer-sliced TBT, and prefix cache (standard / monster)
     if args.profile in ("standard", "monster"):
         serve_c = 8 if gpu_vram_gib >= 20.0 else 4
-        print(f"[S5a] Concurrent HTTP serve C={serve_c} plain (real sampling)...", flush=True)
+        print(f"[S5a] Concurrent HTTP serve C={serve_c} plain...", flush=True)
         s5a = run_serve_concurrent_scenario(
             bin_path,
             base_args,
@@ -875,11 +905,11 @@ def cmd_run(args: argparse.Namespace) -> int:
             args.seed,
         )
         scenarios["S5a_serve_plain_concurrent"] = s5a
-        print(f"      -> agg={s5a.get('aggregate_tps')} tok/s | p95_tbt={s5a.get('tbt_p95_ms')} ms", flush=True)
+        print(f"      -> agg={s5a.get('aggregate_tps')} tok/s | p95 SSE gap={s5a.get('tbt_p95_ms')} ms", flush=True)
 
         if args.dflash and is_qwen4:
             df_c = 8 if (caps["dflash_c16"] and gpu_vram_gib >= 22.0) else (4 if gpu_vram_gib >= 20.0 else 2)
-            print(f"[S5b] Concurrent HTTP serve C={df_c} DFlash-2 swarm (real sampling)...", flush=True)
+            print(f"[S5b] Concurrent HTTP serve C={df_c} DFlash-2 swarm...", flush=True)
             s5b = run_serve_concurrent_scenario(
                 bin_path,
                 base_args,
@@ -895,7 +925,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             print(f"      -> agg={s5b.get('aggregate_tps')} tok/s | C={df_c}", flush=True)
 
         if is_qwen4:
-            print("[S6a] Concurrent 8K prefill TBT stall (default, slice=off)...", flush=True)
+            print("[S6a] SSE gaps during concurrent prefill (default, slice=off)...", flush=True)
             s6_off = run_layer_slice_tbt_scenario(
                 bin_path, base_args, ["--max-seq", str(max_seq), "--kv-quant", "int8", "--no-mtp"],
                 0, temp, top_p, top_k, args.seed,
@@ -904,7 +934,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             print(f"      -> p95={s6_off.get('tbt_p95_ms')} ms | p99={s6_off.get('tbt_p99_ms')} ms | max={s6_off.get('tbt_max_ms')} ms", flush=True)
 
             if caps["prefill_layer_slice"]:
-                print("[S6b] Concurrent 8K prefill TBT stall (--prefill-layer-slice 2, v0.14+)...", flush=True)
+                print("[S6b] SSE gaps during concurrent prefill (--prefill-layer-slice 2, v0.14+)...", flush=True)
                 s6_on = run_layer_slice_tbt_scenario(
                     bin_path, base_args, ["--max-seq", str(max_seq), "--kv-quant", "int8", "--no-mtp"],
                     2, temp, top_p, top_k, args.seed,
@@ -989,6 +1019,20 @@ def fmt_delta(before: Optional[float], after: Optional[float], lower_is_better: 
     return f"{pct:+.2f}%"
 
 
+def sampled_receipt(receipt: Dict[str, Any]) -> bool:
+    cfg = receipt.get("config") or {}
+    temp = cfg.get("temp")
+    return cfg.get("sampling") != "greedy" and type(temp) in (float, int) and math.isfinite(temp) and temp > 0
+
+
+def vram_label(receipt: Dict[str, Any]) -> str:
+    cap = (receipt.get("config") or {}).get("vram_cap")
+    if not cap:
+        return ""
+    gpu = (receipt.get("host") or {}).get("gpu_name", "unknown GPU")
+    return f"VRAM-cap sim on {'B70' if 'B70' in gpu else gpu} ({cap} GiB)"
+
+
 def build_comparison_markdown(before: Dict[str, Any], after: Dict[str, Any]) -> str:
     vb = before.get("binary", {}).get("version", "before")
     va = after.get("binary", {}).get("version", "after")
@@ -997,6 +1041,8 @@ def build_comparison_markdown(before: Dict[str, Any], after: Dict[str, Any]) -> 
     cfg = after.get("config", {})
     sb = before.get("scenarios", {})
     sa = after.get("scenarios", {})
+    if not all(sampled_receipt(r) for r in (before, after)):
+        return "Throughput comparison omitted. Both receipts must document positive-temperature sampling.\n"
 
     lines: List[str] = [
         f"## xe-serve Release Benchmark: `{vb}` -> `{va}`",
@@ -1010,6 +1056,9 @@ def build_comparison_markdown(before: Dict[str, Any], after: Dict[str, Any]) -> 
         f"| Scenario | `{vb}` | `{va}` | Delta | Notes |",
         "|---|---:|---:|---:|---|",
     ]
+    for label, receipt in (("After", after), ("Before", before)):
+        if simulation := vram_label(receipt):
+            lines.insert(1, f"\n**{label}** {simulation}")
 
     def add_tps_row(key: str, label: str, field: str = "decode_tps_median", unit: str = "tok/s", note_fn=None) -> None:
         rb = sb.get(key) or {}
@@ -1061,7 +1110,7 @@ def build_comparison_markdown(before: Dict[str, Any], after: Dict[str, Any]) -> 
         "S5a_serve_plain_concurrent",
         "Concurrent Serve Plain (agg)",
         field="aggregate_tps",
-        note_fn=lambda b, a: f"C={a.get('concurrency', b.get('concurrency', '?'))}, p95 TBT: {b.get('tbt_p95_ms', '?')} -> {a.get('tbt_p95_ms', '?')} ms",
+        note_fn=lambda b, a: f"C={a.get('concurrency', b.get('concurrency', '?'))}, p95 SSE gap {b.get('tbt_p95_ms', '?')} -> {a.get('tbt_p95_ms', '?')} ms",
     )
     add_tps_row(
         "S5b_serve_dflash_concurrent",
@@ -1075,7 +1124,7 @@ def build_comparison_markdown(before: Dict[str, Any], after: Dict[str, Any]) -> 
     s6_on_a = sa.get("S6b_tbt_stall_layer_slice2") or {}
     if s6_off_b.get("status") == "ok" and s6_on_a.get("status") == "ok":
         lines.append(
-            f"| 8K Prefill Decode Stall (`p99 TBT`) | {s6_off_b['tbt_p99_ms']:.1f} ms (no slice) "
+            f"| Concurrent prefill (p99 SSE gap) | {s6_off_b['tbt_p99_ms']:.1f} ms (no slice) "
             f"| {s6_on_a['tbt_p99_ms']:.1f} ms (`slice=2`) "
             f"| **{fmt_delta(s6_off_b['tbt_p99_ms'], s6_on_a['tbt_p99_ms'], lower_is_better=True)}** "
             f"| worst: {s6_off_b['tbt_max_ms']:.1f} -> {s6_on_a['tbt_max_ms']:.1f} ms |"
@@ -1264,27 +1313,57 @@ def collect_hardware_inventory(bin_path: str = "") -> Dict[str, Any]:
 
 
 def sanitize_receipt_for_public(receipt: Dict[str, Any]) -> Dict[str, Any]:
-    """Return a copy of a benchmark receipt safe to paste in public GitHub issues (no local paths or hostnames)."""
-    clean = json.loads(json.dumps(receipt))
-    if isinstance(clean.get("binary"), dict):
-        clean["binary"].pop("bin", None)
-    if isinstance(clean.get("host"), dict):
-        clean["host"].pop("hostname", None)
-    if isinstance(clean.get("model"), dict):
-        clean["model"].pop("model_dir", None)
-    # Strip any accidental local filesystem paths in string values
-    path_re = re.compile(r"/(?:home|Users|mnt|data|media|tmp|opt|var)/[^\s\"'`]+")
+    """Export known fields only. Raw logs, commands, errors and unrecognized fields stay local."""
+    def fields(src: dict, labels: str = "", numbers: str = "") -> dict:
+        out = {}
+        for key in labels.split():
+            value = src.get(key)
+            if isinstance(value, str) and value.isprintable():
+                # PCIe link speeds contain a slash. Discard paths even in user-supplied labels.
+                plain = value.replace("GT/s", "") if key.startswith("pcie_") else value
+                if not re.search(r"[/\\|`<>]", plain):
+                    out[key] = value
+        for key in numbers.split():
+            value = src.get(key)
+            if type(value) in (int, float, bool) and math.isfinite(value):
+                out[key] = value
+        return out
 
-    def _scrub(obj: Any) -> Any:
-        if isinstance(obj, str):
-            return path_re.sub("<local-path>", obj)
-        if isinstance(obj, list):
-            return [_scrub(x) for x in obj]
-        if isinstance(obj, dict):
-            return {k: _scrub(v) for k, v in obj.items()}
-        return obj
-
-    return _scrub(clean)
+    clean = fields(receipt, "schema timestamp_utc")
+    clean["binary"] = fields(receipt.get("binary") or {}, "version")
+    clean["model"] = fields(receipt.get("model") or {}, "model_name model_type", "weights_gib max_position_embeddings")
+    clean["config"] = fields(receipt.get("config") or {}, "profile sampling moe_cache_slots",
+                             "temp top_p top_k seed max_seq dflash vram_cap")
+    host = receipt.get("host") or {}
+    clean["host"] = fields(host, "os kernel arch gpu_name gpu_arch", "gpu_vram_gib")
+    hw = host.get("hardware_inventory")
+    if hw:
+        inv = fields(hw, "distro kernel arch cpu_model", "cpu_threads ram_total_gib ram_available_gib nvme_devices")
+        inv["intel_gpus"] = [fields(g, "pci_id pcie_current pcie_max", "index rebar_bar2_gib display_connected")
+                             for g in hw.get("intel_gpus") or []]
+        inv["runtime_packages"] = fields(hw.get("runtime_packages") or {}, "libze1 libze-intel-gpu1 intel-opencl-icd")
+        clean["host"]["hardware_inventory"] = inv
+    clean["vram_and_capacity"] = fields(receipt.get("vram_and_capacity") or {}, numbers=(
+        "weights_gib gpu_vram_gib usable_kv_gib max_ctx_bf16 max_ctx_int8 max_ctx_k8v4 k8v4_supported "
+        "gdn_sstate_fp32_mib_per_slot gdn_sstate_bf16_mib_per_slot gdn_bf16_sstate_supported nvme_prefix_cache_supported"))
+    clean["scenarios"] = {}
+    for name in ("S1_serial_sampled", "S2_mtp_sampled", "S3_dflash_sampled", "S4a_long_int8_kv",
+                 "S4b_long_k8v4_1m", "S4c_long_gdn_bf16_sstate", "S5a_serve_plain_concurrent",
+                 "S5b_serve_dflash_concurrent", "S6a_tbt_stall_default", "S6b_tbt_stall_layer_slice2",
+                 "S7_prefix_cache_return"):
+        row = (receipt.get("scenarios") or {}).get(name)
+        if not row or row.get("status") not in ("ok", "unsupported", "error"):
+            continue
+        result = {"status": row["status"]}
+        if row["status"] == "ok" and sampled_receipt(receipt):
+            result.update(fields(row, "kv_mode", (
+                "repeats prompt_tokens gen_tokens decode_tps_median prefill_tps_median prefill_ms_median "
+                "avg_tok_per_step vram_weights_gib vram_allocated_gib kv_pool_max_gib scratch_mib moe_cache_vram_gib "
+                "concurrency total_tokens wall_s aggregate_tps per_slot_tps_median ttft_p50_ms ttft_p95_ms "
+                "slice_layers decode_tps tbt_p50_ms tbt_p95_ms tbt_p99_ms tbt_max_ms interfering_prompt_tokens "
+                "interfering_ttft_ms cached_tokens cold_ttft_ms warm_ttft_ms ttft_speedup_x")))
+        clean["scenarios"][name] = result
+    return clean
 
 
 def build_hardware_report_markdown(receipt: Dict[str, Any]) -> str:
@@ -1297,7 +1376,7 @@ def build_hardware_report_markdown(receipt: Dict[str, Any]) -> str:
     cfg = pub.get("config", {})
     sc = pub.get("scenarios", {})
 
-    gpu_label = host.get("gpu_name", "Intel Arc GPU")
+    gpu_label = host.get("gpu_name", "unknown")
     if host.get("gpu_arch") and host.get("gpu_arch") != "unknown":
         gpu_label += f" (`{host.get('gpu_arch')}`"
         if host.get("gpu_vram_gib"):
@@ -1305,7 +1384,7 @@ def build_hardware_report_markdown(receipt: Dict[str, Any]) -> str:
         gpu_label += ")"
 
     lines: List[str] = [
-        f"## Native Hardware & Cross-Card Benchmark Report (`xe-serve {ver}`)",
+        f"## {vram_label(pub) or 'Native Hardware & Cross-Card Benchmark Report'} (`xe-serve {ver}`)",
         "",
         "### Hardware & Runtime Profile (Sanitized)",
         "",
@@ -1315,10 +1394,10 @@ def build_hardware_report_markdown(receipt: Dict[str, Any]) -> str:
         f"| **Primary GPU** | {gpu_label} |",
         f"| **CPU** | {hw.get('cpu_model', 'unknown')} ({hw.get('cpu_threads', '?')} threads) |",
         f"| **Host RAM** | `{hw.get('ram_total_gib', '?')} GiB` total (`{hw.get('ram_available_gib', '?')} GiB` available) |",
-        f"| **NVMe Drives** | `{hw.get('nvme_devices', 0)}` detected |",
-        f"| **OS & Kernel** | {hw.get('distro', host.get('os', 'Linux'))} · Linux `{hw.get('kernel', '?')}` (`{hw.get('arch', host.get('arch', '?'))}`) |",
-        f"| **Model** | `{model.get('model_name', 'unknown')}` (`{model.get('model_type', '?')}`, `{model.get('weights_gib', '?')} GiB`) |",
-        f"| **Sampling** | `{cfg.get('sampling', 'model-card')}` (`T={cfg.get('temp')}`, `P={cfg.get('top_p')}`, `K={cfg.get('top_k')}`, `seed={cfg.get('seed')}`) |",
+        f"| **NVMe Drives** | `{hw.get('nvme_devices', 'unknown')}` |",
+        f"| **OS & Kernel** | {hw.get('distro', host.get('os', 'unknown'))} · `{hw.get('kernel', host.get('kernel', '?'))}` (`{hw.get('arch', host.get('arch', '?'))}`) |",
+        f"| **Model** | `{model.get('model_name', 'unknown')}` (`{model.get('model_type', '?')}`, `{model.get('weights_gib', pub['vram_and_capacity'].get('weights_gib', '?'))} GiB`) |",
+        f"| **Sampling** | `{cfg.get('sampling', 'unknown')}` (`T={cfg.get('temp')}`, `P={cfg.get('top_p')}`, `K={cfg.get('top_k')}`, `seed={cfg.get('seed')}`) |",
     ]
     pkgs = hw.get("runtime_packages") or {}
     if pkgs:
@@ -1331,16 +1410,20 @@ def build_hardware_report_markdown(receipt: Dict[str, Any]) -> str:
             "",
             "#### Detected Intel GPU Topology",
             "",
-            "| # | PCI ID | PCIe Link (Current / Max) | ReBAR (BAR2) | Display Attached |",
+            "| # | PCI ID | PCIe Endpoint (Current / Max) | ReBAR (BAR2) | Display Attached |",
             "|---:|---|---|---:|---|",
         ]
         for g in intel_gpus:
             bar = f"{g['rebar_bar2_gib']} GiB" if g.get("rebar_bar2_gib") is not None else "unknown"
-            disp = "yes (note: desktop compositor can cut decode speed)" if g.get("display_connected") else "no"
+            disp = {True: "yes", False: "no"}.get(g.get("display_connected"), "unknown")
             lines.append(
                 f"| {g.get('index', 0)} | `{g.get('pci_id', '?')}` | `{g.get('pcie_current', '?')}` / `{g.get('pcie_max', '?')}` | {bar} | {disp} |"
             )
 
+    if not sampled_receipt(pub):
+        lines += ["", "Throughput omitted. Greedy runs are for parity checks only. "
+                  "Reporting speed requires documented positive-temperature sampling.", ""]
+        return "\n".join(lines)
     lines += [
         "",
         "### Benchmark Results (Real Sampling)",
@@ -1372,7 +1455,7 @@ def build_hardware_report_markdown(receipt: Dict[str, Any]) -> str:
     _add_row("S4b_long_k8v4_1m", "Long-Context `k8v4`", "Prefill", "prefill_tps_median", "tok/s",
              lambda r: f"decode {r.get('decode_tps_median', 0):.1f} tok/s")
     _add_row("S5a_serve_plain_concurrent", "Concurrent Serve (Plain)", "Aggregate", "aggregate_tps", "tok/s",
-             lambda r: f"C={r.get('concurrency', '?')}, p95 TBT {r.get('tbt_p95_ms', '?')} ms")
+             lambda r: f"C={r.get('concurrency', '?')}, p95 SSE gap {r.get('tbt_p95_ms', '?')} ms")
     _add_row("S5b_serve_dflash_concurrent", "Concurrent Serve (DFlash)", "Aggregate", "aggregate_tps", "tok/s",
              lambda r: f"C={r.get('concurrency', '?')}")
 
@@ -1380,7 +1463,7 @@ def build_hardware_report_markdown(receipt: Dict[str, Any]) -> str:
     s6b = sc.get("S6b_tbt_stall_layer_slice2") or {}
     if s6a.get("status") == "ok" and s6b.get("status") == "ok":
         lines.append(
-            f"| Concurrent Prefill Stall (`--prefill-layer-slice 2`) | `p99 TBT` | "
+            f"| Concurrent Prefill Stall (`--prefill-layer-slice 2`) | p99 SSE gap | "
             f"**{s6a['tbt_p99_ms']:.1f} -> {s6b['tbt_p99_ms']:.1f} ms** | "
             f"worst {s6a['tbt_max_ms']:.1f} -> {s6b['tbt_max_ms']:.1f} ms |"
         )
@@ -1403,8 +1486,6 @@ def build_hardware_report_markdown(receipt: Dict[str, Any]) -> str:
 def cmd_report(args: argparse.Namespace) -> int:
     if args.from_receipt:
         receipt = json.loads(Path(args.from_receipt).read_text(encoding="utf-8"))
-        if not (receipt.get("host") or {}).get("hardware_inventory"):
-            receipt.setdefault("host", {})["hardware_inventory"] = collect_hardware_inventory(args.bin or "")
     else:
         if not args.model:
             print("Error: --model is required unless --from-receipt is provided.", file=sys.stderr)
@@ -1442,9 +1523,10 @@ def cmd_report(args: argparse.Namespace) -> int:
     out_md = Path(args.out)
     out_md.parent.mkdir(parents=True, exist_ok=True)
     out_md.write_text(md, encoding="utf-8")
-    ver = receipt.get("binary", {}).get("version", "latest")
-    gpu = receipt.get("host", {}).get("gpu_name", "Intel Arc")
-    model_name = receipt.get("model", {}).get("model_name", "model")
+    public = sanitize_receipt_for_public(receipt)
+    ver = public["binary"].get("version", "unknown")
+    gpu = vram_label(public) or public["host"].get("gpu_name", "unknown GPU")
+    model_name = public["model"].get("model_name", "model")
     print(f"\nWrote sanitized hardware & benchmark report -> {out_md}", flush=True)
     print("Nothing was uploaded. Inspect the file, then optionally submit it via:", flush=True)
     print(

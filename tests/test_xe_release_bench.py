@@ -5,10 +5,12 @@
 
 from __future__ import annotations
 
+import io
 import json
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
@@ -56,6 +58,54 @@ def test_percentiles_and_delta() -> None:
     assert rb.percentile(vals, 95) == 48.0
     assert rb.fmt_delta(100.0, 112.5) == "+12.50%"
     assert "9.00x faster" in rb.fmt_delta(135.0, 15.0, lower_is_better=True)
+
+
+def test_stream_usage_and_errors() -> None:
+    def request(*events):
+        body = "".join(f"data: {e if isinstance(e, str) else json.dumps(e)}\n\n" for e in events)
+        with patch.object(rb.http.client, "HTTPConnection") as factory:
+            conn = factory.return_value
+            response = conn.getresponse.return_value
+            response.status = 200
+            response.readline.side_effect = io.BytesIO(body.encode()).readline
+            result = rb.stream_chat_request(8080, "test", 32, 1, 0.95, 20, 42)
+            assert json.loads(conn.request.call_args.kwargs["body"])["stream_options"] == {"include_usage": True}
+            conn.close.assert_called_once()
+            return result
+
+    text = {"choices": [{"delta": {"content": "answer"}}]}
+    thought = {"choices": [{"delta": {"reasoning_content": "reasoning"}}]}
+    usage = {"prompt_tokens": 34, "completion_tokens": 27, "prompt_tokens_details": {"cached_tokens": 33}}
+    final = {"choices": [], "usage": usage, "timings": {"predicted_per_second": 120.5}}
+    with patch.object(rb.time, "perf_counter", side_effect=[1.0, 1.1, 1.2, 1.3]):
+        r = request(thought, text, final, "[DONE]")
+    assert r["ok"] and (r["prompt_tokens"], r["cached_tokens"], r["completion_tokens"]) == (34, 33, 27)
+    assert r["decode_tps"] == 120.5 and r["ttft_ms"] == 100 and r["tbt_max_ms"] == 100
+    for events in (
+        (text, final), (text, "[DONE]"), (text, {"error": {"message": "failed"}}, final, "[DONE]"),
+        (text, "{", final, "[DONE]"), (text, final, final, "[DONE]"), (final, "[DONE]"),
+        (text, {"usage": dict(usage, completion_tokens=True)}, "[DONE]"),
+        (text, {"usage": dict(usage, prompt_tokens_details={"cached_tokens": 35})}, "[DONE]"),
+    ):
+        failure = request(*events)
+        assert not failure["ok"] and "decode_tps" not in failure, events
+
+
+def test_http_scenarios_require_evidence() -> None:
+    args = ("xe-serve", [], [])
+    sampling = (1, 0.95, 20, 42)
+    with patch.object(rb, "find_free_port", return_value=8080), patch.object(rb.subprocess, "Popen"), \
+            patch.object(rb, "wait_server_ready", return_value=True), patch.object(rb.time, "sleep"), \
+            patch.object(rb, "stream_chat_request") as stream:
+        stream.side_effect = [{"ok": True}, {"ok": False, "error": "stream failed"}]
+        assert rb.run_serve_concurrent_scenario(*args, 1, 8, *sampling)["status"] == "error"
+        stream.side_effect = lambda port, prompt, *rest: {
+            "ok": True, "first_delta": 1.0, "last_delta": 2.0, "request_start": 3.0}
+        assert rb.run_layer_slice_tbt_scenario(*args, 2, *sampling)["status"] == "error"
+        for cold, warm, status in ((1, 10, "error"), (0, 0, "error"), (0, None, "error"), (0, 10, "ok")):
+            stream.side_effect = [{"ok": True, "cached_tokens": x, "ttft_ms": 5, "prompt_tokens": 20}
+                                  for x in (cold, warm)]
+            assert rb.run_prefix_cache_scenario(*args, 100, *sampling)["status"] == status
 
 
 def test_comparison_markdown() -> None:
@@ -177,22 +227,47 @@ def test_hardware_report_and_sanitization() -> None:
     assert "122.10 tok/s" in md
     assert "secret-private-host" not in md
     assert "/home/alice" not in md
+    assert "16.0 GT/s PCIe x8" in md
+    sample["scenarios"]["S3_dflash_sampled"] = {
+        "status": "error", "error": "Could not read /srv/private/model", "runs": [{"note": "local log"}]}
+    sample["scenarios"]["S1_serial_sampled"]["extra"] = "private field"
+    sample["host"]["hardware_inventory"]["xe_serve_devices"] = ["raw output"]
+    public = rb.sanitize_receipt_for_public(sample)
+    assert public["scenarios"]["S3_dflash_sampled"] == {"status": "error"}
+    assert "extra" not in public["scenarios"]["S1_serial_sampled"]
+    assert "xe_serve_devices" not in public["host"]["hardware_inventory"]
+    assert "error" in sample["scenarios"]["S3_dflash_sampled"]
 
     with tempfile.TemporaryDirectory() as td:
+        del sample["host"]["hardware_inventory"]
+        sample["host"]["kernel"] = "original-kernel"
         rec_p = Path(td) / "rec.json"
         out_md = Path(td) / "hardware_report.md"
         rec_p.write_text(json.dumps(sample))
         sys.argv = ["xe_release_bench.py", "report", "--from-receipt", str(rec_p), "--out", str(out_md)]
-        assert rb.main() == 0
+        with patch.object(rb, "collect_hardware_inventory", side_effect=AssertionError("foreign hardware")):
+            assert rb.main() == 0
         txt = out_md.read_text()
         assert "Native Hardware & Cross-Card Benchmark Report" in txt
-        assert "/home/alice" not in txt
+        assert "original-kernel" in txt and "Ubuntu 24.04" in txt
+        assert "/home/alice" not in txt and "/srv/private" not in txt
+
+    sample["config"]["vram_cap"] = 11.2
+    sample["host"]["gpu_name"] = "Intel Arc Pro B70"
+    assert "VRAM-cap sim on B70" in rb.build_hardware_report_markdown(sample).splitlines()[0]
+    assert "VRAM-cap sim on B70" in rb.build_comparison_markdown(sample, sample)
+    for mode, temp in (("greedy", 1.0), ("model-card", 0), ("model-card", None)):
+        sample["config"].update(sampling=mode, temp=temp)
+        for report in (rb.build_hardware_report_markdown(sample), rb.build_comparison_markdown(sample, sample)):
+            assert "Real Sampling" not in report and "tok/s" not in report and "122.1" not in report
 
 
 if __name__ == "__main__":
     test_parse_cli_metrics()
     test_estimate_qwen4_vram_capacity_b70()
     test_percentiles_and_delta()
+    test_stream_usage_and_errors()
+    test_http_scenarios_require_evidence()
     test_comparison_markdown()
     test_long_prompt_deterministic()
     test_version_tuple_ordering()
