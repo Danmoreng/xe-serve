@@ -1,0 +1,75 @@
+name: Model Support Request
+description: Don't see the model you want? Request a new model architecture or quantized XeBit checkpoint in a structured format.
+title: "[Model Request] <org/model-name>"
+labels: ["model-request"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Don't see the model you want to run on Intel Arc Battlemage? Fill out the fields below so we can evaluate architecture fit, memory budget, and quantization path without back-and-forth.
+
+        Already supported model families: **Qwen4 MoE**, **Gemma-4** (Dense 12B & MoE 26B), **Qwen3.5 / Qwen3.8 Hybrid**, **Inkling-2**, **Nemotron-H Lightning**, and **Llama / Qwen Dense**.
+        *(Need Windows, Intel AI PC iGPUs like Panther Lake, or multi-machine LAN splitting? Check [Cascadia](https://github.com/labscommunity/cascadia) / [`docs/CASCADIA.md`](https://github.com/SergiioB/xe-serve/blob/main/docs/CASCADIA.md).)*
+
+  - type: input
+    id: hf_repo
+    attributes:
+      label: Exact Hugging Face Repository ID & License
+      description: Link or exact `org/repo-name` on Hugging Face plus its license (e.g. Apache-2.0, MIT).
+      placeholder: "e.g. deepseek-ai/DeepSeek-V4.1-Flash (MIT)"
+    validations:
+      required: true
+
+  - type: textarea
+    id: architecture
+    attributes:
+      label: Architecture Details (from config.json)
+      description: Paste `model_type`, `architectures`, parameter count (total / active), attention type (GQA / MLA / GDN / Mamba / QSA), context length, and whether it has Vision or MTP/DFlash drafter weights.
+      placeholder: |
+        - model_type: ...
+        - architectures: [...]
+        - Total / active params: e.g. 30B / 3B active MoE
+        - Attention / recurrence: e.g. GQA / MLA / GDN / Mamba-2
+        - Max context: e.g. 131072
+        - Vision / MTP / DFlash available?: yes / no (link if yes)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: target_hardware
+    attributes:
+      label: Your Target Intel Arc Hardware
+      options:
+        - "1x Arc B570 (10 GB)"
+        - "1x Arc B580 (12 GB)"
+        - "1x Arc Pro B50 (16 GB)"
+        - "1x Arc Pro B60 (24 GB)"
+        - "1x Arc Pro B65 / B70 (32 GB)"
+        - "2x Arc Pro B50 / B60 / B65 / B70 (TP=2 / PP=2)"
+        - "Other (describe below)"
+    validations:
+      required: true
+
+  - type: input
+    id: host_ram
+    attributes:
+      label: Host RAM & Use Case
+      placeholder: "e.g. 32 GB RAM — local coding agent (Claude Code / OpenCode), long-context tool calling"
+    validations:
+      required: true
+
+  - type: textarea
+    id: notes
+    attributes:
+      label: Why This Model Matters & Extra Notes
+      description: Link any existing quantization notes, GGUF/AutoRound checkpoints, or benchmark baselines if relevant.
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: tester
+    attributes:
+      label: Community Testing
+      options:
+        - label: I can test a quantized checkpoint on my Intel Arc GPU and share a `xe_release_bench.py report` receipt
+          required: false

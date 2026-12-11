@@ -940,15 +940,19 @@ def cmd_run(args: argparse.Namespace) -> int:
         vram_summary["gdn_bf16_sstate_supported"] = caps["gdn_sstate_bf16"]
         vram_summary["nvme_prefix_cache_supported"] = caps["nvme_prefix_cache"]
 
+    hw_inventory = collect_hardware_inventory(bin_path)
+
     receipt = {
         "schema": "xe_release_bench_v1",
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         "host": {
-            "os": platform.platform(),
+            "os": hw_inventory.get("distro", platform.system()),
+            "kernel": hw_inventory.get("kernel", platform.release()),
             "arch": platform.machine(),
             "gpu_name": gpu_name,
             "gpu_arch": gpu_arch,
             "gpu_vram_gib": gpu_vram_gib,
+            "hardware_inventory": hw_inventory,
         },
         "binary": probe,
         "model": model_info,
@@ -1131,6 +1135,327 @@ def build_comparison_markdown(before: Dict[str, Any], after: Dict[str, Any]) -> 
     return "\n".join(lines) + "\n"
 
 
+def _read_text_quiet(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+
+
+def _parse_bar2_gib(resource_text: str) -> Optional[float]:
+    lines = [ln.strip() for ln in resource_text.splitlines() if ln.strip()]
+    if len(lines) <= 2:
+        return None
+    parts = lines[2].split()
+    if len(parts) < 2:
+        return None
+    try:
+        start = int(parts[0], 16)
+        end = int(parts[1], 16)
+        if end > start:
+            return round((end - start + 1) / (1024.0 ** 3), 2)
+    except ValueError:
+        pass
+    return None
+
+
+def collect_hardware_inventory(bin_path: str = "") -> Dict[str, Any]:
+    """Collect a privacy-sanitized hardware & driver profile (no hostnames, IPs, or local paths)."""
+    distro = platform.system()
+    os_release = _read_text_quiet(Path("/etc/os-release"))
+    m_pretty = re.search(r'^PRETTY_NAME="?([^"\n]+)"?', os_release, re.M)
+    if m_pretty:
+        distro = m_pretty.group(1).strip()
+
+    cpu_model = platform.processor() or "unknown"
+    cpuinfo = _read_text_quiet(Path("/proc/cpuinfo"))
+    m_cpu = re.search(r"^model name\s*:\s*(.+)$", cpuinfo, re.M)
+    if m_cpu:
+        cpu_model = re.sub(r"\s+", " ", m_cpu.group(1).strip())
+
+    ram_total_gib: Optional[float] = None
+    ram_avail_gib: Optional[float] = None
+    meminfo = _read_text_quiet(Path("/proc/meminfo"))
+    m_tot = re.search(r"^MemTotal:\s*(\d+)\s*kB", meminfo, re.M)
+    m_av = re.search(r"^MemAvailable:\s*(\d+)\s*kB", meminfo, re.M)
+    if m_tot:
+        ram_total_gib = round(int(m_tot.group(1)) / (1024.0 * 1024.0), 1)
+    if m_av:
+        ram_avail_gib = round(int(m_av.group(1)) / (1024.0 * 1024.0), 1)
+
+    nvme_count = 0
+    sys_block = Path("/sys/block")
+    if sys_block.is_dir():
+        nvme_count = sum(1 for p in sys_block.iterdir() if p.name.startswith("nvme"))
+
+    gpus: List[Dict[str, Any]] = []
+    pci_root = Path("/sys/bus/pci/devices")
+    if pci_root.is_dir():
+        for idx, dev in enumerate(sorted(pci_root.iterdir())):
+            vendor = _read_text_quiet(dev / "vendor").lower()
+            pci_class = _read_text_quiet(dev / "class").lower()
+            if vendor != "0x8086" or not pci_class.startswith("0x03"):
+                continue
+            device_id = _read_text_quiet(dev / "device").lower().replace("0x", "")
+            cur_spd = _read_text_quiet(dev / "current_link_speed")
+            cur_w = _read_text_quiet(dev / "current_link_width")
+            max_spd = _read_text_quiet(dev / "max_link_speed")
+            max_w = _read_text_quiet(dev / "max_link_width")
+            bar2_gib = _parse_bar2_gib(_read_text_quiet(dev / "resource"))
+            display_connected = False
+            drm_dir = dev / "drm"
+            if drm_dir.is_dir():
+                for card_dir in drm_dir.iterdir():
+                    if not card_dir.name.startswith("card"):
+                        continue
+                    for conn in card_dir.glob(f"{card_dir.name}-*"):
+                        if _read_text_quiet(conn / "status").lower() == "connected":
+                            display_connected = True
+            gpus.append(
+                {
+                    "index": len(gpus),
+                    "pci_id": f"8086:{device_id}" if device_id else "8086:unknown",
+                    "pcie_current": f"{cur_spd} x{cur_w}".strip() if (cur_spd or cur_w) else "unknown",
+                    "pcie_max": f"{max_spd} x{max_w}".strip() if (max_spd or max_w) else "unknown",
+                    "rebar_bar2_gib": bar2_gib,
+                    "display_connected": display_connected,
+                }
+            )
+
+    packages: Dict[str, str] = {}
+    if shutil.which("dpkg-query"):
+        for pkg in ("libze1", "libze-intel-gpu1", "intel-opencl-icd"):
+            try:
+                cp = subprocess.run(
+                    ["dpkg-query", "-W", "-f=${Version}", pkg],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                if cp.returncode == 0 and cp.stdout.strip():
+                    packages[pkg] = cp.stdout.strip()
+            except Exception:
+                pass
+
+    devices_list: List[str] = []
+    if bin_path and Path(bin_path).exists():
+        try:
+            cp = subprocess.run([bin_path, "--list-devices"], capture_output=True, text=True, timeout=15)
+            for ln in (cp.stdout + "\n" + cp.stderr).splitlines():
+                s = ln.strip()
+                if s and ("Intel" in s or "Arc" in s or "Device" in s or "VRAM" in s or "GiB" in s):
+                    devices_list.append(re.sub(r"/[^\s]+", "<path>", s))
+        except Exception:
+            pass
+
+    return {
+        "distro": distro,
+        "kernel": platform.release(),
+        "arch": platform.machine(),
+        "cpu_model": cpu_model,
+        "cpu_threads": os.cpu_count() or 0,
+        "ram_total_gib": ram_total_gib,
+        "ram_available_gib": ram_avail_gib,
+        "nvme_devices": nvme_count,
+        "intel_gpus": gpus,
+        "runtime_packages": packages,
+        "xe_serve_devices": devices_list[:8],
+    }
+
+
+def sanitize_receipt_for_public(receipt: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a copy of a benchmark receipt safe to paste in public GitHub issues (no local paths or hostnames)."""
+    clean = json.loads(json.dumps(receipt))
+    if isinstance(clean.get("binary"), dict):
+        clean["binary"].pop("bin", None)
+    if isinstance(clean.get("host"), dict):
+        clean["host"].pop("hostname", None)
+    if isinstance(clean.get("model"), dict):
+        clean["model"].pop("model_dir", None)
+    # Strip any accidental local filesystem paths in string values
+    path_re = re.compile(r"/(?:home|Users|mnt|data|media|tmp|opt|var)/[^\s\"'`]+")
+
+    def _scrub(obj: Any) -> Any:
+        if isinstance(obj, str):
+            return path_re.sub("<local-path>", obj)
+        if isinstance(obj, list):
+            return [_scrub(x) for x in obj]
+        if isinstance(obj, dict):
+            return {k: _scrub(v) for k, v in obj.items()}
+        return obj
+
+    return _scrub(clean)
+
+
+def build_hardware_report_markdown(receipt: Dict[str, Any]) -> str:
+    """Format a sanitized cross-card hardware + benchmark receipt for GitHub Issue submission."""
+    pub = sanitize_receipt_for_public(receipt)
+    ver = pub.get("binary", {}).get("version", "unknown")
+    host = pub.get("host", {})
+    hw = host.get("hardware_inventory") or {}
+    model = pub.get("model", {})
+    cfg = pub.get("config", {})
+    sc = pub.get("scenarios", {})
+
+    gpu_label = host.get("gpu_name", "Intel Arc GPU")
+    if host.get("gpu_arch") and host.get("gpu_arch") != "unknown":
+        gpu_label += f" (`{host.get('gpu_arch')}`"
+        if host.get("gpu_vram_gib"):
+            gpu_label += f", `{host.get('gpu_vram_gib'):.2f} GiB` L0 VRAM"
+        gpu_label += ")"
+
+    lines: List[str] = [
+        f"## Native Hardware & Cross-Card Benchmark Report (`xe-serve {ver}`)",
+        "",
+        "### Hardware & Runtime Profile (Sanitized)",
+        "",
+        "| Field | Value |",
+        "|---|---|",
+        f"| **xe-serve Version** | `{ver}` |",
+        f"| **Primary GPU** | {gpu_label} |",
+        f"| **CPU** | {hw.get('cpu_model', 'unknown')} ({hw.get('cpu_threads', '?')} threads) |",
+        f"| **Host RAM** | `{hw.get('ram_total_gib', '?')} GiB` total (`{hw.get('ram_available_gib', '?')} GiB` available) |",
+        f"| **NVMe Drives** | `{hw.get('nvme_devices', 0)}` detected |",
+        f"| **OS & Kernel** | {hw.get('distro', host.get('os', 'Linux'))} · Linux `{hw.get('kernel', '?')}` (`{hw.get('arch', host.get('arch', '?'))}`) |",
+        f"| **Model** | `{model.get('model_name', 'unknown')}` (`{model.get('model_type', '?')}`, `{model.get('weights_gib', '?')} GiB`) |",
+        f"| **Sampling** | `{cfg.get('sampling', 'model-card')}` (`T={cfg.get('temp')}`, `P={cfg.get('top_p')}`, `K={cfg.get('top_k')}`, `seed={cfg.get('seed')}`) |",
+    ]
+    pkgs = hw.get("runtime_packages") or {}
+    if pkgs:
+        pkg_str = ", ".join(f"`{k}={v}`" for k, v in sorted(pkgs.items()))
+        lines.append(f"| **Level-Zero / Driver Packages** | {pkg_str} |")
+
+    intel_gpus = hw.get("intel_gpus") or []
+    if intel_gpus:
+        lines += [
+            "",
+            "#### Detected Intel GPU Topology",
+            "",
+            "| # | PCI ID | PCIe Link (Current / Max) | ReBAR (BAR2) | Display Attached |",
+            "|---:|---|---|---:|---|",
+        ]
+        for g in intel_gpus:
+            bar = f"{g['rebar_bar2_gib']} GiB" if g.get("rebar_bar2_gib") is not None else "unknown"
+            disp = "yes (note: desktop compositor can cut decode speed)" if g.get("display_connected") else "no"
+            lines.append(
+                f"| {g.get('index', 0)} | `{g.get('pci_id', '?')}` | `{g.get('pcie_current', '?')}` / `{g.get('pcie_max', '?')}` | {bar} | {disp} |"
+            )
+
+    lines += [
+        "",
+        "### Benchmark Results (Real Sampling)",
+        "",
+        "| Scenario | Metric | Value | Notes |",
+        "|---|---|---:|---|",
+    ]
+
+    def _add_row(key: str, label: str, metric: str, field: str, unit: str, note_fn=None) -> None:
+        r = sc.get(key) or {}
+        if not r:
+            return
+        if r.get("status") == "ok" and r.get(field) is not None:
+            val = f"**{r[field]:.2f} {unit}**"
+            note = note_fn(r) if note_fn else ""
+        else:
+            val = f"`{r.get('status', 'n/a')}`"
+            note = r.get("note", "")
+        lines.append(f"| {label} | {metric} | {val} | {note} |")
+
+    _add_row("S1_serial_sampled", "Serial Decode", "Decode", "decode_tps_median", "tok/s",
+             lambda r: f"prefill {r.get('prefill_tps_median', 0):.0f} tok/s")
+    _add_row("S2_mtp_sampled", "MTP Speculative", "Decode", "decode_tps_median", "tok/s",
+             lambda r: f"avg {r.get('avg_tok_per_step', 'n/a')} tok/step")
+    _add_row("S3_dflash_sampled", "DFlash-2 Speculative", "Decode", "decode_tps_median", "tok/s",
+             lambda r: f"avg {r.get('avg_tok_per_step', 'n/a')} tok/step")
+    _add_row("S4a_long_int8_kv", "Long-Context INT8 KV", "Prefill", "prefill_tps_median", "tok/s",
+             lambda r: f"decode {r.get('decode_tps_median', 0):.1f} tok/s")
+    _add_row("S4b_long_k8v4_1m", "Long-Context `k8v4`", "Prefill", "prefill_tps_median", "tok/s",
+             lambda r: f"decode {r.get('decode_tps_median', 0):.1f} tok/s")
+    _add_row("S5a_serve_plain_concurrent", "Concurrent Serve (Plain)", "Aggregate", "aggregate_tps", "tok/s",
+             lambda r: f"C={r.get('concurrency', '?')}, p95 TBT {r.get('tbt_p95_ms', '?')} ms")
+    _add_row("S5b_serve_dflash_concurrent", "Concurrent Serve (DFlash)", "Aggregate", "aggregate_tps", "tok/s",
+             lambda r: f"C={r.get('concurrency', '?')}")
+
+    s6a = sc.get("S6a_tbt_stall_default") or {}
+    s6b = sc.get("S6b_tbt_stall_layer_slice2") or {}
+    if s6a.get("status") == "ok" and s6b.get("status") == "ok":
+        lines.append(
+            f"| Concurrent Prefill Stall (`--prefill-layer-slice 2`) | `p99 TBT` | "
+            f"**{s6a['tbt_p99_ms']:.1f} -> {s6b['tbt_p99_ms']:.1f} ms** | "
+            f"worst {s6a['tbt_max_ms']:.1f} -> {s6b['tbt_max_ms']:.1f} ms |"
+        )
+
+    compact_json = json.dumps(pub, indent=2)
+    lines += [
+        "",
+        "<details>",
+        "<summary>Structured JSON Receipt (sanitized for cross-card comparison)</summary>",
+        "",
+        "```json",
+        compact_json,
+        "```",
+        "</details>",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def cmd_report(args: argparse.Namespace) -> int:
+    if args.from_receipt:
+        receipt = json.loads(Path(args.from_receipt).read_text(encoding="utf-8"))
+        if not (receipt.get("host") or {}).get("hardware_inventory"):
+            receipt.setdefault("host", {})["hardware_inventory"] = collect_hardware_inventory(args.bin or "")
+    else:
+        if not args.model:
+            print("Error: --model is required unless --from-receipt is provided.", file=sys.stderr)
+            return 2
+        out_json = args.out_json or str(Path(args.out).with_suffix(".json"))
+        run_ns = argparse.Namespace(
+            model=args.model,
+            dflash=args.dflash,
+            bin=args.bin,
+            kernels=args.kernels,
+            device=args.device,
+            profile=args.profile,
+            sampling=args.sampling,
+            temp=args.temp,
+            top_p=args.top_p,
+            top_k=args.top_k,
+            seed=args.seed,
+            max_seq=args.max_seq,
+            mtp_k=args.mtp_k,
+            dflash_k=args.dflash_k,
+            no_vision=args.no_vision,
+            vram_cap=args.vram_cap,
+            moe_cache_slots=args.moe_cache_slots,
+            nvme_dir=args.nvme_dir,
+            extra_args=args.extra_args,
+            label=args.label,
+            out=out_json,
+        )
+        rc = cmd_run(run_ns)
+        if rc != 0:
+            return rc
+        receipt = json.loads(Path(out_json).read_text(encoding="utf-8"))
+
+    md = build_hardware_report_markdown(receipt)
+    out_md = Path(args.out)
+    out_md.parent.mkdir(parents=True, exist_ok=True)
+    out_md.write_text(md, encoding="utf-8")
+    ver = receipt.get("binary", {}).get("version", "latest")
+    gpu = receipt.get("host", {}).get("gpu_name", "Intel Arc")
+    model_name = receipt.get("model", {}).get("model_name", "model")
+    print(f"\nWrote sanitized hardware & benchmark report -> {out_md}", flush=True)
+    print("Nothing was uploaded. Inspect the file, then optionally submit it via:", flush=True)
+    print(
+        f'  gh issue create --repo SergiioB/xe-serve --label benchmark,community-hardware '
+        f'--title "[Benchmark] {gpu} - {model_name} (xe-serve {ver})" --body-file "{out_md}"',
+        flush=True,
+    )
+    print("Or paste its contents into: https://github.com/SergiioB/xe-serve/issues/new?template=native-hardware-benchmark.yml", flush=True)
+    return 0
+
+
 def cmd_compare(args: argparse.Namespace) -> int:
     before = json.loads(Path(args.before).read_text())
     after = json.loads(Path(args.after).read_text())
@@ -1143,32 +1468,41 @@ def cmd_compare(args: argparse.Namespace) -> int:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="xe-serve Before/After Release Benchmark Tool")
+    ap = argparse.ArgumentParser(description="xe-serve Before/After Release Benchmark & Community Hardware Report Tool")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
+    def _add_run_args(p: argparse.ArgumentParser, model_required: bool) -> None:
+        p.add_argument("--model", required=model_required, default="", help="Path to model checkpoint directory")
+        p.add_argument("--dflash", default="", help="Optional DFlash / DFlash-2 drafter directory")
+        p.add_argument("--bin", default="", help="Path to xe-serve binary (default: xe-serve in PATH or ./build/xe-serve)")
+        p.add_argument("--kernels", default="", help="Optional kernel pack directory")
+        p.add_argument("--device", type=int, default=0, help="GPU device index (default: 0)")
+        p.add_argument("--profile", choices=["quick", "standard", "monster"], default="quick" if not model_required else "standard")
+        p.add_argument("--sampling", choices=["model-card", "greedy"], default="model-card")
+        p.add_argument("--temp", type=float, default=DEFAULT_TEMP)
+        p.add_argument("--top-p", type=float, default=DEFAULT_TOP_P)
+        p.add_argument("--top-k", type=int, default=DEFAULT_TOP_K)
+        p.add_argument("--seed", type=int, default=DEFAULT_SEED)
+        p.add_argument("--max-seq", type=int, default=32768)
+        p.add_argument("--mtp-k", type=int, default=2)
+        p.add_argument("--dflash-k", type=int, default=7)
+        p.add_argument("--no-vision", action="store_true", default=True, help="Disable vision encoder (default)")
+        p.add_argument("--with-vision", dest="no_vision", action="store_false", help="Enable vision encoder")
+        p.add_argument("--vram-cap", type=float, default=0.0)
+        p.add_argument("--moe-cache-slots", default="")
+        p.add_argument("--nvme-dir", default="", help="Optional NVMe prefix-cache directory for S7")
+        p.add_argument("--extra-args", default="", help="Extra CLI args forwarded to xe-serve")
+        p.add_argument("--label", default="", help="Optional version label override for pre-release receipts")
+
     p_run = sub.add_parser("run", help="Run benchmark suite and write a JSON receipt")
-    p_run.add_argument("--model", required=True, help="Path to model checkpoint directory")
-    p_run.add_argument("--dflash", default="", help="Optional DFlash / DFlash-2 drafter directory")
-    p_run.add_argument("--bin", default="", help="Path to xe-serve binary (default: xe-serve in PATH or ./build/xe-serve)")
-    p_run.add_argument("--kernels", default="", help="Optional kernel pack directory")
-    p_run.add_argument("--device", type=int, default=0, help="GPU device index (default: 0)")
-    p_run.add_argument("--profile", choices=["quick", "standard", "monster"], default="standard")
-    p_run.add_argument("--sampling", choices=["model-card", "greedy"], default="model-card")
-    p_run.add_argument("--temp", type=float, default=DEFAULT_TEMP)
-    p_run.add_argument("--top-p", type=float, default=DEFAULT_TOP_P)
-    p_run.add_argument("--top-k", type=int, default=DEFAULT_TOP_K)
-    p_run.add_argument("--seed", type=int, default=DEFAULT_SEED)
-    p_run.add_argument("--max-seq", type=int, default=32768)
-    p_run.add_argument("--mtp-k", type=int, default=2)
-    p_run.add_argument("--dflash-k", type=int, default=7)
-    p_run.add_argument("--no-vision", action="store_true", default=True, help="Disable vision encoder (default)")
-    p_run.add_argument("--with-vision", dest="no_vision", action="store_false", help="Enable vision encoder")
-    p_run.add_argument("--vram-cap", type=float, default=0.0)
-    p_run.add_argument("--moe-cache-slots", default="")
-    p_run.add_argument("--nvme-dir", default="", help="Optional NVMe prefix-cache directory for S7")
-    p_run.add_argument("--extra-args", default="", help="Extra CLI args forwarded to xe-serve")
-    p_run.add_argument("--label", default="", help="Optional version label override for pre-release receipts")
+    _add_run_args(p_run, model_required=True)
     p_run.add_argument("--out", required=True, help="Output JSON receipt path")
+
+    p_rep = sub.add_parser("report", help="Generate a sanitized hardware + benchmark Markdown report for GitHub issues")
+    _add_run_args(p_rep, model_required=False)
+    p_rep.add_argument("--from-receipt", default="", help="Format an existing JSON receipt instead of running benchmarks")
+    p_rep.add_argument("--out-json", default="", help="Optional JSON output path when running benchmarks")
+    p_rep.add_argument("--out", default="hardware_report.md", help="Output Markdown report path (default: hardware_report.md)")
 
     p_cmp = sub.add_parser("compare", help="Compare before.json and after.json receipts")
     p_cmp.add_argument("before", help="Before-upgrade JSON receipt")
@@ -1179,6 +1513,8 @@ def main() -> int:
     args = ap.parse_args()
     if args.cmd == "run":
         return cmd_run(args)
+    if args.cmd == "report":
+        return cmd_report(args)
     if args.cmd == "compare":
         return cmd_compare(args)
     return 1

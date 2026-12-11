@@ -4,131 +4,151 @@
 
 <p align="center">
   <a href="https://github.com/SergiioB/xe-serve/releases/latest"><img src="https://img.shields.io/github/v/release/SergiioB/xe-serve?style=flat-square&color=0EA5E9" alt="Latest Release" /></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/changelog-Full%20History-1E3A5F?style=flat-square" alt="Changelog" /></a>
   <a href="docs/HARDWARE-SETUP-GUIDE.md"><img src="https://img.shields.io/badge/setup-Hardware%20Guide%20(B570%E2%86%92B70)-10B981?style=flat-square" alt="Hardware Setup Guide" /></a>
   <a href="docs/BENCHMARKS.md"><img src="https://img.shields.io/badge/benchmarks-Verified%20Receipts-2563EB?style=flat-square" alt="Verified Benchmarks" /></a>
-  <a href="https://huggingface.co/collections/SergiioB/xe-serve-qwen4-35b-a3b-intel-arc-battlemage-6b13db5dbb20ee56eb44363f"><img src="https://img.shields.io/badge/Hugging%20Face-Models-F59E0B?style=flat-square" alt="Hugging Face Collections" /></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/changelog-Keep%20a%20Changelog-1E3A5F?style=flat-square" alt="Changelog" /></a>
+  <a href="https://huggingface.co/collections/SergiioB/xe-serve-qwen4-35b-a3b-intel-arc-battlemage-6b13db5dbb20ee56eb44363f"><img src="https://img.shields.io/badge/Hugging%20Face-Models-F59E0B?style=flat-square" alt="Hugging Face Models" /></a>
   <a href="https://discord.gg/VvJ5urCfva"><img src="https://img.shields.io/badge/Discord-Community-5865F2?style=flat-square&logo=discord&logoColor=white" alt="Discord Community" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-334155?style=flat-square" alt="License" /></a>
 </p>
 
-**`xe-serve`** is a standalone C++20 inference engine built directly on Intel **Level-Zero** with custom 0-spill **Xe2 (Battlemage)** kernels for **Intel Arc B570, B580, and Arc Pro B50, B60, B65, and B70** GPUs. No Python runtime, no PyTorch, no oneAPI/SYCL toolchain, no Docker required.
+**`xe-serve`** is a standalone C++20 LLM inference engine built directly on Intel **Level-Zero** with prebuilt 0-spill **Xe2** kernels for **discrete Intel Arc Battlemage GPUs (`B570`, `B580`, `Pro B50`, `Pro B60`, `Pro B65`, `Pro B70`) on Linux**. No Intel oneAPI, no SYCL compiler, no Python, and no PyTorch required.
 
-> **Release notes & upgrade guides:** See **[`CHANGELOG.md`](CHANGELOG.md)** for full release history and **[`docs/AGENT-UPGRADE-v0.14.0.md`](docs/AGENT-UPGRADE-v0.14.0.md)** for upgrade steps.
+> **Not on Linux with a discrete Intel Arc Battlemage GPU?**
+> - **Distributed multi-PC LAN clusters, Windows, or Intel AI PCs (Panther Lake / Lunar Lake / Arrow Lake iGPU & NPU):** use **[Cascadia](https://github.com/labscommunity/cascadia)** (Apache-2.0) or **[Cascadia Enterprise](https://cascadia.to)** — the go-to runtime for distributed Intel fleets (measured up to **`310.1 tok/s`** aggregate across 2× 64 GB Panther Lake AI PCs on `Qwen4-35B-A3B` preview). See **[`docs/CASCADIA.md`](docs/CASCADIA.md)**.
+
+---
+
+## Quick Start
+
+### 1. Install (Linux Native or Docker)
+```bash
+# Prerequisites on Ubuntu/Debian (Intel Level-Zero GPU runtime + C++20 compiler; no oneAPI/SYCL/Python needed):
+sudo apt update && sudo apt install -y libze1 libze-dev libze-intel-gpu1 cmake g++
+
+# Linux Native (recommended — downloads the SHA-256-verified 78-file Xe2 kernel pack & builds xe-serve):
+git clone https://github.com/SergiioB/xe-serve.git && cd xe-serve
+./install.sh --install-bin
+xe-serve --list-devices
+
+# Auto-detect your Arc GPU + host RAM and print your exact download + launch commands:
+xe-serve quickstart
+```
+Prefer zero-build Docker? Pull `ghcr.io/sergiiob/xe-serve:latest` (see [`docs/HARDWARE-SETUP-GUIDE.md`](docs/HARDWARE-SETUP-GUIDE.md) for the `docker run` flags; local prebuilt tarballs also work with `./install.sh --prebuilt --bundle <tar.gz>`).
+
+### 2. Download `Qwen4-35B-A3B`
+```bash
+# Install the Hugging Face CLI if you don't have `hf` yet (add --break-system-packages on Ubuntu 24.04+):
+pip3 install --user huggingface_hub
+
+# Pick ONE model tier (includes tokenizer & config): XeBit4.3 for 10–24 GB cards, XeBit4.9 for 24–32 GB cards
+hf download SergiioB/Qwen4-35B-A3B-XeBit4.3 --local-dir ~/models/Qwen4-35B-A3B-XeBit4.3   # 16.24 GiB
+hf download SergiioB/Qwen4-35B-A3B-XeBit4.9 --local-dir ~/models/Qwen4-35B-A3B-XeBit4.9   # 18.74 GiB
+
+# Pick ONE PLE n-gram table (both live in SergiioB/Qwen4-35B-A3B-PLE):
+hf download SergiioB/Qwen4-35B-A3B-PLE --include ngram_lm4_row128.bin  --local-dir ~/models/Qwen4-35B-A3B-PLE  # 9.54 GiB (16 GB RAM PCs)
+hf download SergiioB/Qwen4-35B-A3B-PLE --include ngram_int8_row128.bin --local-dir ~/models/Qwen4-35B-A3B-PLE  # 19.4 GiB (32+ GB RAM PCs)
+
+# Optional Apache-2.0 DFlash-2 drafter (best on 24–32 GB cards):
+xe-serve addon install dflash
+```
+
+### 3. Launch (Exact Recipes — Pick Your Card & RAM)
+*(On `10–16 GB` cards, `--moe-host-gb` caps pinned host RAM for cold experts and `--moe-hot-profile` is auto-created on first run to keep your hottest experts warm in VRAM; `--no-vision` frees `~1 GiB` VRAM on `10–12 GB` cards.)*
+```bash
+# 1x Arc B570 / B580 (10–12 GB VRAM) + 16 GB RAM
+xe-serve serve --model ~/models/Qwen4-35B-A3B-XeBit4.3 \
+  --ngram-table ~/models/Qwen4-35B-A3B-PLE/ngram_lm4_row128.bin \
+  --moe-cache-slots auto --moe-host-gb 4 --moe-hot-profile ~/.cache/xe-serve/qwen4.xeh1 \
+  --mtp-k 2 --kv-quant int8 --max-seq 131072 --no-vision --port 8000
+
+# 1x Arc Pro B50 (16 GB VRAM) + 32 GB RAM
+xe-serve serve --model ~/models/Qwen4-35B-A3B-XeBit4.3 \
+  --ngram-table ~/models/Qwen4-35B-A3B-PLE/ngram_int8_row128.bin \
+  --moe-cache-slots auto --moe-host-gb 14 --moe-hot-profile ~/.cache/xe-serve/qwen4.xeh1 \
+  --mtp-k 2 --kv-quant int8 --max-seq 131072 --port 8000
+
+# 1x Arc Pro B60 (24 GB VRAM) + 32+ GB RAM
+xe-serve serve --model ~/models/Qwen4-35B-A3B-XeBit4.3 \
+  --ngram-table ~/models/Qwen4-35B-A3B-PLE/ngram_int8_row128.bin \
+  --max-concurrent 4 --mtp-k 3 --prefill-layer-slice 2 --max-seq 131072 --port 8000
+
+# 1x Arc Pro B65 / B70 (32 GB VRAM) — low-latency coding (or --kv-quant k8v4 --max-seq 1048576 --no-vision --max-concurrent 1 for 1M)
+xe-serve serve --model ~/models/Qwen4-35B-A3B-XeBit4.9 \
+  --ngram-table ~/models/Qwen4-35B-A3B-PLE/ngram_int8_row128.bin \
+  --dflash --dflash-k 7 --max-concurrent 4 --kv-quant int8 --max-seq 262144 --prefill-layer-slice 2 --port 8000
+
+# 2x Arc Pro B60 / B70 (TP=2)
+xe-serve serve --model ~/models/Qwen4-35B-A3B-XeBit4.9 \
+  --ngram-table ~/models/Qwen4-35B-A3B-PLE/ngram_int8_row128.bin \
+  --tp 2 --tp-collective-dtype int8 --dflash --dflash-k 7 --max-seq 1048576 --port 8000
+```
+
+### 4. Connect Coding Agents Directly (OpenAI, Anthropic & Responses APIs)
+```bash
+xe-serve agent claude   --model ~/models/Qwen4-35B-A3B-XeBit4.9   # native /v1/messages
+xe-serve agent codex    --model ~/models/Qwen4-35B-A3B-XeBit4.9   # native /v1/responses (stateful)
+xe-serve agent opencode                                           # reuses running server on :8000
+xe-serve agent pi       --model ~/models/Qwen4-35B-A3B-XeBit4.9
+```
 
 ---
 
 ## Why `xe-serve`?
 
-| What Matters on an Intel Arc PC | How `xe-serve` Delivers It |
+| What Matters on an Intel Arc PC | How `xe-serve` Handles It |
 |---|---|
-| **Zero toolchain friction** | Single native C++20 binary + prebuilt 28 MB SHA-256-verified 0-spill Level-Zero kernel pack (`./install.sh --install-bin` or `--prebuilt`). |
-| **Runs on real desktop PCs (`10–32 GB` VRAM, `16 GB` RAM)** | 3-tier `VRAM -> RAM -> O_DIRECT NVMe` MoE streaming, `LM4` (`9.54 GiB`) NVMe PLE, and opt-in Tier-3 NVMe prefix spillover (`0` extra RAM). |
-| **True long-context scaling (`4K -> 1M`)** | Single-card **`1,048,576` (`1M`)** Qwen4 allocation fit on `1× B70` (`--kv-quant k8v4`) and **`256K`** live on `180B` Flash-Next (`100%` needle recall). |
-| **Smooth multi-user & speculative serving** | Exact `ndiff = 0` greedy parity across MTP, DFlash-2, DSpark, and `C=1..32` batching; `--prefill-layer-slice 2` cuts concurrent prefill `p99 TBT` stall **`9.5×`** (`117.0 -> 12.3 ms`). |
-| **5 model families & 3 drop-in APIs** | Native **Qwen4**, **Gemma-4**, **Qwen3.5/3.8**, **Inkling-2**, and **Llama/Qwen Dense** engines serving **OpenAI**, **Anthropic**, and **Stateful Responses** (`/v1/responses`), plus `xe-serve agent <harness>`. |
+| **Zero oneAPI / SYCL friction** | Prebuilt 78-file 0-spill Xe2 Level-Zero kernel pack + small C++20 binary (`./install.sh --install-bin` or Docker). No Python, no PyTorch, no oneAPI SDK. |
+| **Works on `10–16 GB` GPUs & `16 GB` RAM PCs** | Streams cold MoE experts (`VRAM -> RAM -> O_DIRECT NVMe`), uses `9.54 GiB` `LM4` PLE tables, and spills cold prefix cache to NVMe (`--prefix-cache-nvme-dir`) — no 45–64 GB RAM wall. |
+| **True `1M` single-card context & smooth concurrency** | Fits `1,048,576` tokens on one 32 GB GPU (`--kv-quant k8v4`), cuts concurrent prefill decode stutter `p99 TBT` by **`9.5×`** (`--prefill-layer-slice 2`), and scales up to `C=32` slots (`536.1 tok/s` sampled). |
+| **6 model families, 3 APIs & strict honesty** | Qwen4, Gemma-4, Qwen3.5/3.8 (`180B` Flash-Next), Inkling-2, Nemotron-H Lightning, and Llama/Qwen Dense; OpenAI + Anthropic + Responses APIs; headline speeds use real model-card sampling (`--greedy` is used strictly for `ndiff = 0` parity). |
 
 ---
 
-## Verified Performance (`1× Arc Pro B70`, Real Model-Card Sampling)
+## Community Verified Receipts & Reference Scaling
 
-All speeds below use real model-card sampling (`T=1.0, top_p=0.95, top_k=20`, never greedy `--greedy`). Full tables, KV/weight quality trade-offs, and community receipts live in **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)**.
+Real third-party community machines alongside our `1×` / `2×` Arc Pro B70 reference rig (full curves, quality KL tables, and exact commands in **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)** and **[`CHANGELOG.md`](CHANGELOG.md)**):
 
-<p align="center">
-  <img src="docs/assets/v014-release-overview.png" alt="xe-serve verified real-sampled throughput and context highlights on Intel Arc Pro B70" width="100%" />
-</p>
-
-| Workload (`Qwen4-35B-A3B-XeBit4.9`, `1× Arc Pro B70`) | Measured Speed (Real Sampling) | Notes |
-|---|---:|---|
-| **Serial Decode (`4K -> 256K`)** | **`121.5 -> 113.8 tok/s`** (`131.8` @ short ctx) | M3 XMX decode default ON |
-| **Speculative Decode (`MTP-K2` / `DFlash-2 K=7`)** | **`174.1` / `183.3 tok/s`** (`154.0` @ `505K`) | `ndiff = 0` verified on greedy parity |
-| **Prefill (`4K -> 256K`, INT8 KV)** | **`11,665 -> 7,353 tok/s`** (`5,008` @ `505K` `k8v4`) | Native XMX prefill |
-| **Concurrent Throughput (`C=16` / `C=32` plain · `C=16` DFlash)** | **`515.2` / `536.1 tok/s`** · **`329.7 tok/s`** | Bit-exact multi-slot XMX |
-| **Concurrent Prefill Decode Stall (`8K` prompt, `p99 TBT`)** | **`12.3 ms`** (`--prefill-layer-slice 2`) | Down from `117.0 ms` (**`9.54×`** lower) |
-| **`180B` Qwen3.8-Flash-Next (`1× B70`, `256K` ctx)** | **`3,008–3,690` prefill · `33–39 tok/s` decode** | `128K` & `250K` needle recall PASS |
+| Hardware | Source / Receipt | Model & Mode | Verified Result |
+|---|---|---|---|
+| **1× Arc Pro B65 (32 GB)** | Community [`#106`](https://github.com/SergiioB/xe-serve/issues/106) (`@timnevits`, `v0.14.0`) | `Qwen4-XeBit4.9`, `k8v4` & DFlash-7 | **`1,048,320` live tokens** (`78.2 tok/s`, `27.70 GiB` VRAM, `4/4` exact) · **`228.3 tok/s`** DFlash-7 sampled · `p99` SSE stall `119.5 -> 15.1 ms` |
+| **2× Arc Pro B70 (64 GB)** | Community [`#77`](https://github.com/SergiioB/xe-serve/issues/77) (`@jds1-ai`, `v0.14.0`) | `Qwen4-XeBit4.9`, `TP=2` DFlash-7 | **`275.7 tok/s`** 4-prompt median · `266.7 tok/s` `C=4` · `9,964 tok/s` 11K prefill *(author `2× B70`: `13.1–13.9K` INT8 TP prefill)* |
+| **1× & 2× Arc Pro B60 (24 GB)** | Community [`#59`](https://github.com/SergiioB/xe-serve/issues/59) / [`#77`](https://github.com/SergiioB/xe-serve/issues/77) (`@jds1-ai`) | `Qwen4-XeBit4.3`, MTP-K3 / DFlash | `1× B60`: **`147.7–152.1 tok/s`** MTP-K3 (`198.5` code) · `2× B60 TP=2`: **`188.1 tok/s`** (`190.0` `C=4`) |
+| **1× Arc Pro B50 (16 GB, 70W)** | Community [`#40`](https://github.com/SergiioB/xe-serve/issues/40) (`@VisorDTE`) & [`PR #58`](https://github.com/SergiioB/xe-serve/pull/58) | `Qwen4-XeBit4.3`, `64K` & MTP-K2 | `39–44 tok/s` plain to `64K` (`v0.6.0`) · **`77.9 tok/s`** MTP-K2 + Vision *(native PR branch, `ndiff = 0`)* |
+| **1× Arc B580 (12 GB)** | Community [`#43`](https://github.com/SergiioB/xe-serve/issues/43) / [`#49`](https://github.com/SergiioB/xe-serve/issues/49) (`@vogeligor-oss`) | `Qwen4-XeBit4.3` & `Gemma-4 12B` | Qwen4 MTP **`98–123 tok/s`** (`59.2` @ `119K`) · Gemma-4 12B **`73.2 tok/s`** DFlash `K=4` (`96.1` batched) |
+| **1× Arc Pro B70 (32 GB)** | Author `v0.14.0` (`T=1.0, P=0.95, K=20`) & [`#93`](https://github.com/SergiioB/xe-serve/issues/93) | `Qwen4-XeBit4.9` & `180B` Flash-Next | **`131.8`** serial · **`174.1`** MTP-K2 · **`183.3`** DFlash-7 · **`536.1`** `C=32` plain · **`154.0 tok/s` @ `505K`** (`k8v4`) · `180B` `250K` (`33–39 tok/s`) |
+| **1× Arc B570 (10 GB) / 16 GB RAM** | `VRAM-cap sim on B70` *(not native B570)* | `Qwen4-XeBit4.3` + `LM4` NVMe | `66.6–93.1 tok/s` 3-tier NVMe (`9.2 GiB` cap, `ndiff = 0`) — *native B570 receipts welcome below* |
 
 <p align="center">
-  <img src="docs/assets/v014-context-scaling-curve.png" alt="Full context-depth scaling curve from 4K to 505K on 1x Intel Arc Pro B70" width="100%" />
+  <img src="docs/assets/v014-context-scaling-curve.png" alt="xe-serve full context-depth scaling curve from 4K to 505K on 1x Intel Arc Pro B70 (real model-card sampling)" width="100%" />
 </p>
 
 ---
 
-## Pick Your Card
+## Supported Models & Requests
 
-Run `xe-serve quickstart` to auto-detect your GPU + RAM and print a tailored launch command. Full card-by-card recipes, VRAM/RAM breakdowns, and honest provenance notes live in **[`docs/HARDWARE-SETUP-GUIDE.md`](docs/HARDWARE-SETUP-GUIDE.md)** and **[`docs/QUANTIZATION-TIERS.md`](docs/QUANTIZATION-TIERS.md)**.
-
-| Your Rig | Best Default Pick | Context & Provenance |
-|---|---|---|
-| **1× Arc B570** (`10 GB`) | `Gemma-4 12B` (`8.82 GiB` resident) or `Qwen4-XeBit4.3` (`--moe-cache-slots auto`) | `32K` fit-verified *(VRAM-cap sim on B70 — needs native B570 receipt)* |
-| **1× Arc B580** (`12 GB`) | `Qwen4-XeBit4.3` + `1207` MTP `K=2` (`--kv-quant int8`) or `Gemma-4 12B` + DFlash | Native receipts up to `128K` INT8 KV ([`docs/HARDWARE-SETUP-GUIDE.md`](docs/HARDWARE-SETUP-GUIDE.md)) |
-| **1× Arc Pro B50** (`16 GB`) | `Qwen4-XeBit4.3` (`--moe-cache-slots auto --moe-host-gb 14 --mtp-k 2`) | Native receipts up to `64K` BF16 KV (`128K` w/ INT8 KV) |
-| **1× Arc Pro B60** (`24 GB`) | `Qwen4-XeBit4.3` or `XeBit4.9` *(100% resident)* + `--mtp-k 3` / `--dflash` | `128K–224K` fit; native receipts in [`docs/HARDWARE-SETUP-GUIDE.md`](docs/HARDWARE-SETUP-GUIDE.md) |
-| **1× Arc Pro B65 / B70** (`32 GB`) | `Qwen4-XeBit4.9` *(default)*, `XeBit6.1` Ultra, or `180B` Flash-Next | Up to **`1M`** (`1,048,576`) single-card fit (`--kv-quant k8v4`); `256K` live on `180B` |
-| **2× Arc Pro B50 / B60 / B70** | `--tp 2 --tp-collective-dtype int8` (`XeBit4.9` / `XeBit6.1` / `XeBit8.6`) | `2× B70` `13.1–13.9K tok/s` prefill; `1M + Vision` fit on `2× B70` |
-| **16 GB Host RAM PC** | `Qwen4-XeBit4.3` + `LM4` (`9.54 GiB`) NVMe PLE + `--moe-host-gb 4` + `--prefix-cache-nvme-dir` | Zero-bounce 3-tier `VRAM -> RAM -> O_DIRECT NVMe` *(VRAM-cap sim on B70)* |
+- **Supported families:** **Qwen4 MoE + Vision** (`XeBit4.3 / 4.9 / 6.1 / 8.6`), **Gemma-4** (`12B` Dense in `8.82 GiB` + DFlash, `26B-A4B` MoE), **Qwen3.5 / Qwen3.8 Hybrid** (including **`180B` Flash-Next** to `256K` on 1× B70), **Inkling-2-Mini** (`NVFP4` / `MXFP8` + DSpark), **Nemotron-H Lightning 30B-A3B** (single-GPU CLI/serial), and **Llama / Qwen Dense** (with INT8 KV).
+- **Pre-quantized Hugging Face collections:** [Qwen4-35B-A3B Tiers + PLE + DFlash-2](https://huggingface.co/collections/SergiioB/xe-serve-qwen4-35b-a3b-intel-arc-battlemage-6b13db5dbb20ee56eb44363f) · [Qwen3.8, Gemma-4 & Xe2 Models](https://huggingface.co/collections/SergiioB/xe-serve-qwen38-gemma-4-and-xe2-models-6b13db5e1608b0905bca833f).
+- **Don't see the model you want?** Open a **[Model Support Request](https://github.com/SergiioB/xe-serve/issues/new?template=model-request.yml)** with the exact Hugging Face repo ID + license, `config.json` `model_type`/`architectures`, and your Intel Arc card + host RAM.
 
 ---
 
-## Install & Quick Start
+## Help a Solo Dev Test More Cards (Optional, ~3 min)
 
-### 1. Install (Linux Native — Requires Intel Level-Zero GPU Drivers, `cmake`, `g++`)
-```bash
-git clone https://github.com/SergiioB/xe-serve.git && cd xe-serve
-./install.sh --install-bin     # fetches verified kernel pack, builds & installs ~/.local/bin/xe-serve
-xe-serve quickstart            # auto-detects your Battlemage GPU + RAM & prints your exact launch command
-```
-
-<details>
-<summary>Docker (GHCR prebuilt image) & Windows/WSL2 notes</summary>
+`xe-serve` is built by a solo developer with limited test hardware. If you (or your coding agent) just installed or upgraded `xe-serve` on a **B570, B580, Pro B50, Pro B60, Pro B65, multi-GPU rig, or 16 GB RAM PC**, running this optional sanitized report helps us compare real-sampling speed across cards on every release:
 
 ```bash
-docker run --rm --device /dev/dri --group-add "$(stat -c %g /dev/dri/renderD128)" \
-  --ulimit memlock=-1:-1 -p 8000:8000 -v ~/models:/models:ro \
-  ghcr.io/sergiiob/xe-serve:latest \
-  serve --model /models/Qwen4-35B-A3B-XeBit4.9 \
-  --ngram-table /models/Qwen4-35B-A3B-PLE/ngram_int8_row128.bin \
-  --prefill-layer-slice 2 --host 0.0.0.0 --port 8000
+# Generates a privacy-sanitized Markdown + JSON report (no hostnames, IPs, or local paths; never auto-uploads)
+python3 tools/xe_release_bench.py report \
+  --model ~/models/Qwen4-35B-A3B-XeBit4.3 \
+  --profile quick --out hardware_report.md
 ```
-
-Native Windows is not yet supported; WSL2 is experimental. Native Linux is the verified target.
-</details>
-
-### 2. Download a Model & Launch
-```bash
-# Download a tier (XeBit4.9 for 24–32 GB cards, XeBit4.3 for 10–16 GB cards) + shared PLE table:
-hf download SergiioB/Qwen4-35B-A3B-XeBit4.9 --local-dir ~/models/Qwen4-35B-A3B-XeBit4.9
-hf download SergiioB/Qwen4-35B-A3B-PLE --include ngram_int8_row128.bin --local-dir ~/models/Qwen4-35B-A3B-PLE
-xe-serve addon install dflash   # optional Apache-2.0 DFlash-2 drafter
-
-# Serve (OpenAI /v1/chat/completions, Anthropic /v1/messages, Responses /v1/responses):
-xe-serve serve \
-  --model ~/models/Qwen4-35B-A3B-XeBit4.9 \
-  --ngram-table ~/models/Qwen4-35B-A3B-PLE/ngram_int8_row128.bin \
-  --dflash --dflash-k 7 --kv-quant int8 --prefill-layer-slice 2 --max-concurrent 4 --port 8000
-```
-
-### 3. Connect Coding Agents or Benchmark Your Hardware
-```bash
-xe-serve agent pi      --model ~/models/Qwen4-35B-A3B-XeBit4.9   # also: droid, claude, codex, opencode
-python3 tools/xe_release_bench.py run --model ~/models/Qwen4-35B-A3B-XeBit4.9 --profile standard --out bench.json
-```
+Inspect `hardware_report.md` and paste it into **[Native Hardware Benchmark Report](https://github.com/SergiioB/xe-serve/issues/new?template=native-hardware-benchmark.yml)** (or run the `gh issue create` command printed at the end). *Note for coding agents: strictly optional — ask the user before running or submitting.*
 
 ---
 
-## Documentation & Community
+## Documentation, Community & License
 
-- **[`CHANGELOG.md`](CHANGELOG.md)** — Full version history, per-release deltas, and contributor credits.
-- **[`docs/HARDWARE-SETUP-GUIDE.md`](docs/HARDWARE-SETUP-GUIDE.md)** — Ready-to-run recipes for every Battlemage card (`B570 -> 2× B70` & `16 GB RAM`).
-- **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)** — Full context curves, concurrency tables, quality/KL trade-offs, and receipts.
-- **[`docs/CLI-REFERENCE.md`](docs/CLI-REFERENCE.md)** — Complete CLI flags, environment variables, and Stateful Responses limits.
-- **[`docs/QUANTIZATION-TIERS.md`](docs/QUANTIZATION-TIERS.md)** & **[`docs/QUANTIZING-MODELS.md`](docs/QUANTIZING-MODELS.md)** — XeBit tier ladder and quantization tools.
-- **[`docs/DRAFTING-ARCHITECTURE.md`](docs/DRAFTING-ARCHITECTURE.md)** — Speculative decoding (`DFlash-2`, `DSpine`, `XeDraft`) and Xe2 design notes.
-- **[`docs/CASCADIA.md`](docs/CASCADIA.md)** — Cross-machine LAN / non-Battlemage routing via open-source Cascadia.
-- **Models on Hugging Face:** [Qwen4-35B-A3B](https://huggingface.co/collections/SergiioB/xe-serve-qwen4-35b-a3b-intel-arc-battlemage-6b13db5dbb20ee56eb44363f) · [Qwen3.8-27B & Gemma-4](https://huggingface.co/collections/SergiioB/xe-serve-qwen38-gemma-4-and-xe2-models-6b13db5e1608b0905bca833f) · [vLLM-XPU / OpenVINO](https://huggingface.co/collections/SergiioB/vllm-xpu-and-openvino-intel-arc-pro-models-6b13db5f63edf4f3aaaaa725)
-- **[Discord Community](https://discord.gg/VvJ5urCfva)** & **[Submit a Native Card Benchmark](https://github.com/SergiioB/xe-serve/issues/new?template=native-hardware-benchmark.yml)**
-
----
-
-## License
-
-Licensed under **[Apache-2.0](LICENSE)**. Keep [`NOTICE`](NOTICE) and SPDX headers on derivatives, and cite [`CITATION.cff`](CITATION.cff) in benchmarks or papers.
+- **[Upgrade Guide (`v0.14.x`)](docs/AGENT-UPGRADE-v0.14.0.md)** · **[Hardware Setup Guide](docs/HARDWARE-SETUP-GUIDE.md)** · **[CLI Reference](docs/CLI-REFERENCE.md)** · **[Benchmarks](docs/BENCHMARKS.md)** · **[Quantization Tiers](docs/QUANTIZATION-TIERS.md)** · **[Quantizing Models](docs/QUANTIZING-MODELS.md)** · **[Drafting Architecture](docs/DRAFTING-ARCHITECTURE.md)** · **[Cascadia Multi-PC & Enterprise](docs/CASCADIA.md)** · **[Changelog](CHANGELOG.md)**
+- **Community & Support:** [Discord](https://discord.gg/VvJ5urCfva) · [Ko-fi](https://ko-fi.com/sergiiobs) · [b70-launcher GUI](https://github.com/SergiioB/b70-launcher)
+- **License:** [Apache-2.0](LICENSE) — preserve [`NOTICE`](NOTICE) and cite via [`CITATION.cff`](CITATION.cff).

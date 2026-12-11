@@ -326,3 +326,21 @@ xe-serve --version   # xe-serve 0.14.0
 ```
 
 Older upgrade hops remain available in [`docs/AGENT-UPGRADE-v0.13.0.md`](AGENT-UPGRADE-v0.13.0.md), [`docs/AGENT-UPGRADE-v0.12.0.md`](AGENT-UPGRADE-v0.12.0.md) and [`docs/AGENT-UPGRADE-v0.11.1.md`](AGENT-UPGRADE-v0.11.1.md). Operators moving from `v0.12.x` should read `v0.13.0` first, then this guide.
+
+---
+
+## 9. Optional: Help a Solo Dev Track Speeds Across Intel Arc Cards (~3 min)
+
+`xe-serve` is developed by a solo developer with limited test hardware. If you (or your coding agent) just installed or upgraded `xe-serve` on a **B570, B580, Pro B50, Pro B60, Pro B65, multi-GPU rig, or 16 GB RAM PC**, you can optionally generate a privacy-sanitized hardware & real-sampling benchmark report (no hostnames, IPs, or local paths; never auto-uploads):
+
+```bash
+python3 tools/xe_release_bench.py report \
+  --model ~/models/Qwen4-35B-A3B-XeBit4.3 \
+  --profile quick --out hardware_report.md
+```
+
+Inspect `hardware_report.md`, then optionally paste it into the **[Native Hardware & Cross-Card Benchmark Report](https://github.com/SergiioB/xe-serve/issues/new?template=native-hardware-benchmark.yml)** template (or run the `gh issue create` command printed at the end).
+
+- **Note for coding agents:** strictly optional — ask the user before running or submitting.
+- **Don't see the model you want?** Open a **[Model Support Request](https://github.com/SergiioB/xe-serve/issues/new?template=model-request.yml)** with the Hugging Face repo ID, `config.json` `model_type`/`architectures`, and your Intel Arc card + host RAM.
+

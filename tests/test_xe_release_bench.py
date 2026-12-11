@@ -130,6 +130,65 @@ def test_version_tuple_ordering() -> None:
     assert rb.version_tuple("unknown") == (0, 0, 0)
 
 
+def test_hardware_report_and_sanitization() -> None:
+    inv = rb.collect_hardware_inventory("")
+    assert "kernel" in inv and "ram_total_gib" in inv and isinstance(inv["intel_gpus"], list)
+    sample = {
+        "schema": "xe_release_bench_v1",
+        "host": {
+            "os": "Ubuntu 24.04",
+            "hostname": "secret-private-host",
+            "gpu_name": "Intel Arc B580",
+            "gpu_arch": "bmg_g21",
+            "gpu_vram_gib": 11.40,
+            "hardware_inventory": {
+                "distro": "Ubuntu 24.04 LTS",
+                "kernel": "6.14.0",
+                "arch": "x86_64",
+                "cpu_model": "Intel Core i5-14400",
+                "cpu_threads": 16,
+                "ram_total_gib": 15.6,
+                "ram_available_gib": 13.2,
+                "nvme_devices": 1,
+                "intel_gpus": [
+                    {
+                        "index": 0,
+                        "pci_id": "8086:e20b",
+                        "pcie_current": "16.0 GT/s PCIe x8",
+                        "pcie_max": "16.0 GT/s PCIe x8",
+                        "rebar_bar2_gib": 16.0,
+                        "display_connected": False,
+                    }
+                ],
+                "runtime_packages": {"libze1": "1.34.0"},
+            },
+        },
+        "binary": {"version": "0.14.1", "bin": "/home/alice/secret/xe-serve"},
+        "model": {"model_name": "Qwen4-35B-A3B-XeBit4.3", "model_type": "qwen4_moe", "model_dir": "/home/alice/models/q4", "weights_gib": 16.24},
+        "config": {"sampling": "model-card", "temp": 1.0, "top_p": 0.95, "top_k": 20, "seed": 42},
+        "scenarios": {
+            "S1_serial_sampled": {"status": "ok", "decode_tps_median": 99.4, "prefill_tps_median": 5120.0},
+            "S2_mtp_sampled": {"status": "ok", "decode_tps_median": 122.1, "avg_tok_per_step": 1.91},
+        },
+    }
+    md = rb.build_hardware_report_markdown(sample)
+    assert "Intel Arc B580" in md
+    assert "8086:e20b" in md
+    assert "122.10 tok/s" in md
+    assert "secret-private-host" not in md
+    assert "/home/alice" not in md
+
+    with tempfile.TemporaryDirectory() as td:
+        rec_p = Path(td) / "rec.json"
+        out_md = Path(td) / "hardware_report.md"
+        rec_p.write_text(json.dumps(sample))
+        sys.argv = ["xe_release_bench.py", "report", "--from-receipt", str(rec_p), "--out", str(out_md)]
+        assert rb.main() == 0
+        txt = out_md.read_text()
+        assert "Native Hardware & Cross-Card Benchmark Report" in txt
+        assert "/home/alice" not in txt
+
+
 if __name__ == "__main__":
     test_parse_cli_metrics()
     test_estimate_qwen4_vram_capacity_b70()
@@ -137,4 +196,5 @@ if __name__ == "__main__":
     test_comparison_markdown()
     test_long_prompt_deterministic()
     test_version_tuple_ordering()
+    test_hardware_report_and_sanitization()
     print("test_xe_release_bench: ALL PASSED")
