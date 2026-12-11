@@ -6966,10 +6966,14 @@ static int run_main(int argc, char** original_argv) {
         std::fprintf(stderr, "Model supports --suffix-draft <= %d (got %d)\n", suffix_cap, suffix_k);
         return 1;
     }
-    const int q4_ext_k = (qwen4_moe_type && !dflash_dir.empty())
-        ? std::min(15, (dflash_k > 7) ? std::max(dflash_k, suffix_k) : (dflash_k + suffix_k))
+    const int df_block = (qwen4_moe_type && !dflash_dir.empty()) ? xe2::peek_dflash2_block_size(dflash_dir) : 0;
+    const int q4_ext_k = df_block > 0
+        ? std::min(15, (dflash_k >= df_block) ? std::max(dflash_k, suffix_k) : (dflash_k + suffix_k))
         : 0;
-    const bool q4_enable_chain = (qwen4_moe_type && !dflash_dir.empty() && dflash_k > 7);
+    const auto q4_chain_default = [&](int verify_rows) {
+        return !(serve_mode && max_concurrent > 1) &&
+               xe2::q4_dflash2_needs_chain(dflash_k, df_block, verify_rows);
+    };
     if (!dflash2_lmhead_path.empty() && dflash2_dir.empty()) {
         std::fprintf(stderr, "Error: --dflash2-lmhead requires --dflash2 <drafter_dir>\n");
         return 1;
@@ -7179,6 +7183,7 @@ static int run_main(int argc, char** original_argv) {
             for (size_t r = 0; r < tp_engine.l0s_.size(); ++r) {
                 before[r] = tp_engine.l0s_[r]->alloc_device_bytes_.load(std::memory_order_relaxed);
             }
+            const bool q4_enable_chain = q4_chain_default(tp_engine.max_decode_batch_);
             if constexpr (std::is_same_v<GroupT, xe2::Qwen4TPGroup>) {
                 // The group is passed so XE_DFLASH_TP=1 can split the drafter across its GPUs.
                 dflash = std::make_unique<xe2::Qwen4DFlash2Drafter>(tp_engine, kernel_dir, dflash_dir, model_dir,
@@ -7717,7 +7722,6 @@ static int run_main(int argc, char** original_argv) {
         }
         // One DFlash-2 drafter block must fit one verify batch (a block_size 16 drafter loads with the default
         // --dflash-k), and the C = 1 locality ceiling may draft up to that block.
-        const int df_block = dflash_dir.empty() ? 0 : xe2::peek_dflash2_block_size(dflash_dir);
         req_decode_batch = std::max(req_decode_batch, df_block);
         xe2::LocalityKPlan locality_k;
         if (!dflash_dir.empty()) {
@@ -7784,7 +7788,7 @@ static int run_main(int argc, char** original_argv) {
         if (!dflash_dir.empty()) {
             const uint64_t df_before = l0.alloc_device_bytes_.load(std::memory_order_relaxed);
             dflash = std::make_unique<xe2::Qwen4DFlash2Drafter>(engine, kernel_dir, dflash_dir, model_dir,
-                                                                dflash_vocab_map, nullptr, q4_enable_chain);
+                                                                dflash_vocab_map, nullptr, q4_chain_default(engine.max_decode_batch_));
             const uint64_t df_after = l0.alloc_device_bytes_.load(std::memory_order_relaxed);
             drafter_vram_bytes = (df_after >= df_before) ? (df_after - df_before) : 0ULL;
         }
