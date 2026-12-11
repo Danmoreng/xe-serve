@@ -115,6 +115,21 @@ public:
         return tok;
     }
 
+    // Number of selectable target rows, including the bonus row. A rejected draft ends
+    // verification, so only the all-accepted prefix can reach a later row. Simulate it
+    // on a copy to handle open, close and tool tags without advancing the real budget.
+    // If a forced close is reached, skip its draw (and penalty update) and let
+    // apply_verify supply the bonus. The GPU can still verify the original batch.
+    int sampleable_rows(const int* drafts, int k) const {
+        if (settled()) return k + 1;
+        auto probe = *this;
+        for (int i = 0; i < k; ++i) {
+            if (probe.must_force_close()) return i;
+            probe.on_token(drafts[i]);
+        }
+        return probe.must_force_close() ? k : k + 1;
+    }
+
     // Speculative verify step (MTP & DFlash-2): call BEFORE commit_verify(v_toks, pos, 1 + n_acc).
     // Truncates n_acc at the exact draft index where the budget fires and replaces bonus with close_id_,
     // matching serial decode token-for-token and KV-for-KV.

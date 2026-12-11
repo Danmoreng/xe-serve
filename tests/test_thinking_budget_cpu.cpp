@@ -6,6 +6,7 @@
 //   g++ -std=c++20 -O2 -Wall -Wextra -Isrc tests/test_thinking_budget_cpu.cpp -o /tmp/test_thinking_budget_cpu && /tmp/test_thinking_budget_cpu
 
 #include "thinking_budget.hpp"
+#include "sampler.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -221,6 +222,47 @@ int main() {
         check(!xe2::thinking_budget_supported(no_block, true, "llama", err) &&
                   err.find("no reasoning block") != std::string::npos,
               "supported: a family without a closable block refuses");
+    }
+
+    // 13. Only an accepted prefix can reach a later row. Count the bonus as a
+    // selectable row unless a forced close occupies it. Probing cannot mutate state.
+    {
+        constexpr int TOOL = 102;
+        const int drafts[] = {OPEN, 10, 11, 12};
+        for (int k = 0; k <= 4; ++k) {
+            xe2::ThinkingBudget b(2, false, OPEN, CLOSE, TOOL);
+            check(b.sampleable_rows(drafts, k) == std::min(k + 1, 3), "late open, cutoff including bonus");
+            check(b.phase() == xe2::ThinkingBudget::Phase::BeforeThink && !b.forced(), "probe preserves state");
+        }
+        for (int end : {TOOL, CLOSE}) {
+            xe2::ThinkingBudget b(2, true, OPEN, CLOSE, TOOL);
+            const int early[] = {10, end, 11};
+            check(b.sampleable_rows(early, 3) == 4, "early close keeps all rows");
+        }
+        xe2::ThinkingBudget zero(0, true, OPEN, CLOSE);
+        check(zero.sampleable_rows(nullptr, 0) == 0, "forced single step skips bonus draw");
+    }
+
+    // 14. With frequency penalties, even a rejected draft records the sampled
+    // replacement. Drawing on the forced row would penalize ID 1 on the next step.
+    for (int k : {1, 2}) {
+        xe2::SamplingParams p;
+        p.frequency_penalty = 1.0f;
+        xe2::Sampler sampler(p, {});
+        xe2::ThinkingBudget b(2, true, 4, 3);
+        const float first[] = {5, 0, 0, 0, 0}, discarded[] = {0, 3, 1, 0, 0}, next[] = {0, 3, 2.5f, 0, 0};
+        b.on_token(sampler.sample_one(first, 5, p));
+        const int drafts[] = {0, 2};
+        const int rows = b.sampleable_rows(drafts, k);
+        check(rows == 1, "stop before forced row inside draft or at bonus");
+        int accepted = 0, bonus = -1;
+        for (; accepted < k && accepted < rows; ++accepted) {
+            if (!sampler.verify_draft_token(accepted ? discarded : first, 5, drafts[accepted], p, bonus)) break;
+        }
+        if (accepted == k && accepted < rows) bonus = sampler.sample_one(discarded, 5, p);
+        b.apply_verify(drafts, accepted, bonus);
+        check(accepted == 1 && bonus == 3 && b.forced(), "only one draft precedes forced close");
+        check(sampler.sample_one(next, 5, p) == 1, "discarded replacement never enters penalty history");
     }
 
     std::printf("[thinking-budget] %d passed, %d failed\n", g_pass, g_fail);

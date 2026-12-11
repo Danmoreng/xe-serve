@@ -3204,7 +3204,8 @@ private:
                     accepted = verdict.accepted;
                     bonus = verdict.bonus;
                 } else {
-                    for (; accepted < draft.k; ++accepted) {
+                    const int sample_rows = j.thinking_budget.sampleable_rows(tokens.data() + draft.row + 1, draft.k);
+                    for (; accepted < draft.k && accepted < sample_rows; ++accepted) {
                         const int row = draft.row + accepted;
                         const int candidate = tokens[row + 1];
                         const size_t q = (size_t)accepted * draft.selector_k;
@@ -3222,11 +3223,9 @@ private:
                         }
                         if (!match) break;
                     }
-                    if (accepted == draft.k) {
+                    if (accepted == draft.k && accepted < sample_rows) {
                         const int row = draft.row + accepted;
-                        if (j.thinking_budget.must_force_close()) {
-                            bonus = j.thinking_budget.forced_close_token();
-                        } else if (!sp.needs_cpu_selection()) {
+                        if (!sp.needs_cpu_selection()) {
                             bonus = next[row];
                         } else if (j.full_vocab) {
                             bonus = j.sampler.sample_one(logits + (size_t)row * vocab, vocab, sp);
@@ -3419,7 +3418,8 @@ private:
                     accepted = verdict.accepted;
                     bonus = verdict.bonus;
                 } else {
-                    for (; accepted < draft.k; ++accepted) {
+                    const int sample_rows = j.thinking_budget.sampleable_rows(tokens.data() + draft.row + 1, draft.k);
+                    for (; accepted < draft.k && accepted < sample_rows; ++accepted) {
                         const int row = draft.row + accepted;
                         const int candidate = tokens[row + 1];
                         bool match = false;
@@ -3445,11 +3445,9 @@ private:
                         }
                         if (!match) break;
                     }
-                    if (accepted == draft.k) {
+                    if (accepted == draft.k && accepted < sample_rows) {
                         const int row = draft.row + accepted;
-                        if (j.thinking_budget.must_force_close()) {
-                            bonus = j.thinking_budget.forced_close_token();
-                        } else if (!do_sample) {
+                        if (!do_sample) {
                             bonus = next[row];
                         } else if (j.full_vocab) {
                             bonus = j.sampler.sample_one(logits + (size_t)row * vocab, vocab, sp);
@@ -4117,15 +4115,18 @@ private:
                         engine_.read_all_logits(full_logits.data(), 1);
                         next_tok = xe2::verify_structured_draft_tokens(j->sampler, full_logits.data(), vocab_size, nullptr, 0,
                             j->req.sampling, *j->req.structured, eos_ids_, &j->thinking_budget).bonus;
-                    } else if (do_sample) {
-                        if (j->full_vocab) {
-                            ensure_full_rows(1);
-                            engine_.read_all_logits(full_logits.data(), 1);
-                            next_tok = j->sampler.sample_one(full_logits.data(), vocab_size, j->req.sampling);
-                        } else {
+                    } else {
+                        bool forced = false;
+                        next_tok = j->thinking_budget.step([&] {
+                            if (!do_sample) return next_tok;
+                            if (j->full_vocab) {
+                                ensure_full_rows(1);
+                                engine_.read_all_logits(full_logits.data(), 1);
+                                return j->sampler.sample_one(full_logits.data(), vocab_size, j->req.sampling);
+                            }
                             engine_.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
-                            next_tok = j->sampler.sample_from_topk(topk_vals.data(), topk_idxs.data(), 64, j->req.sampling);
-                        }
+                            return j->sampler.sample_from_topk(topk_vals.data(), topk_idxs.data(), 64, j->req.sampling);
+                        }, forced);
                     }
                     if (slot_live_[(size_t)j->slot_id].valid) slot_live_[(size_t)j->slot_id].tokens.push_back(j->cur_tok);
                     j->mtp_primed = true;
@@ -4185,6 +4186,8 @@ private:
                                       /*compute_topk=*/do_sample && !j->full_vocab);
                 std::optional<xe2::HostScope> accept_phase(std::in_place, xe2::HostPhase::Accept);
                 int n_acc = 0, bonus = 0;
+                const int sample_rows = j->req.structured ? M_ver
+                    : j->thinking_budget.sampleable_rows(draft_toks.data(), k_want);
                 if (j->req.structured) {
                     ensure_full_rows(M_ver);
                     engine_.read_all_logits(full_logits.data(), M_ver);
@@ -4200,7 +4203,7 @@ private:
                     ensure_full_rows(M_ver);
                     engine_.read_all_logits(full_logits.data(), M_ver);
                     bool rejected = false;
-                    for (int d = 0; d < k_want; ++d) {
+                    for (int d = 0; d < k_want && d < sample_rows; ++d) {
                         int repl = 0;
                         if (j->sampler.verify_draft_token(full_logits.data() + (size_t)d * vocab_size, vocab_size, draft_toks[d],
                                                           j->req.sampling, repl)) {
@@ -4209,13 +4212,13 @@ private:
                             bonus = repl; rejected = true; break;
                         }
                     }
-                    if (!rejected) {
+                    if (!rejected && sample_rows == M_ver) {
                         bonus = j->sampler.sample_one(full_logits.data() + (size_t)k_want * vocab_size, vocab_size, j->req.sampling);
                     }
                 } else {
                     engine_.read_topk_logits(M_ver, 64, topk_vals.data(), topk_idxs.data());
                     bool rejected = false;
-                    for (int d = 0; d < k_want; ++d) {
+                    for (int d = 0; d < k_want && d < sample_rows; ++d) {
                         int repl = 0;
                         if (j->sampler.verify_draft_token_dist_topk(topk_vals.data() + (size_t)d * 64,
                                                                     topk_idxs.data() + (size_t)d * 64, 64,
@@ -4226,7 +4229,7 @@ private:
                             bonus = repl; rejected = true; break;
                         }
                     }
-                    if (!rejected) {
+                    if (!rejected && sample_rows == M_ver) {
                         bonus = j->sampler.sample_from_topk(topk_vals.data() + (size_t)k_want * 64,
                                                             topk_idxs.data() + (size_t)k_want * 64, 64, j->req.sampling);
                     }
@@ -4790,6 +4793,8 @@ static int run_qwen4_session(EngineT& engine,
             std::optional<xe2::HostScope> accept_phase(std::in_place, xe2::HostPhase::Accept);
             int n_acc = 0;
             int bonus = 0;
+            const int sample_rows = io.thinking_budget && !io.structured
+                ? io.thinking_budget->sampleable_rows(draft_toks.data(), k_want) : M_ver;
             if (io.structured) {
                 engine.read_all_logits(logits_host.data(), M_ver);
                 const auto verdict = xe2::verify_structured_draft_tokens(sampler, logits_host.data(), vocab_size,
@@ -4805,7 +4810,7 @@ static int run_qwen4_session(EngineT& engine,
             } else if (use_gpu_topk) {
                 engine.read_topk_logits(M_ver, 64, topk_vals.data(), topk_idxs.data());
                 bool rejected = false;
-                for (int d = 0; d < k_want; ++d) {
+                for (int d = 0; d < k_want && d < sample_rows; ++d) {
                     const float* rv = topk_vals.data() + (size_t)d * 64;
                     const int*   ri = topk_idxs.data() + (size_t)d * 64;
                     int repl = 0;
@@ -4819,7 +4824,7 @@ static int run_qwen4_session(EngineT& engine,
                         break;
                     }
                 }
-                if (!rejected) {
+                if (!rejected && sample_rows == M_ver) {
                     const float* rv = topk_vals.data() + (size_t)k_want * 64;
                     const int*   ri = topk_idxs.data() + (size_t)k_want * 64;
                     bonus = sampler.sample_from_topk(rv, ri, 64, sp);
@@ -4827,7 +4832,7 @@ static int run_qwen4_session(EngineT& engine,
             } else {
                 engine.read_all_logits(logits_host.data(), M_ver);
                 bool rejected = false;
-                for (int d = 0; d < k_want; ++d) {
+                for (int d = 0; d < k_want && d < sample_rows; ++d) {
                     const float* row = logits_host.data() + (size_t)d * vocab_size;
                     int repl = 0;
                     if (sampler.verify_draft_token(row, vocab_size, draft_toks[d], sp, repl)) {
@@ -4838,7 +4843,7 @@ static int run_qwen4_session(EngineT& engine,
                         break;
                     }
                 }
-                if (!rejected) {
+                if (!rejected && sample_rows == M_ver) {
                     bonus = sampler.sample_one(logits_host.data() + (size_t)k_want * vocab_size, vocab_size, sp);
                 }
             }
@@ -5186,13 +5191,15 @@ static int run_qwen4_dflash2_session(EngineT& engine,
             if (io.structured) {
                 first_tok = xe2::verify_structured_draft_tokens(sampler, logits_host.data(), vocab_size, nullptr, 0,
                     sp, *io.structured, eos_ids, io.thinking_budget.get()).bonus;
-            } else if (!do_sample) {
-                first_tok = out_tok;
-            } else if (use_gpu_topk) {
-                engine.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
-                first_tok = sampler.sample_from_topk(topk_vals.data(), topk_idxs.data(), 64, sp);
             } else {
-                first_tok = sampler.sample_one(logits_host.data(), vocab_size, sp);
+                first_tok = budgeted_token(io, [&] {
+                    if (!do_sample) return out_tok;
+                    if (use_gpu_topk) {
+                        engine.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
+                        return sampler.sample_from_topk(topk_vals.data(), topk_idxs.data(), 64, sp);
+                    }
+                    return sampler.sample_one(logits_host.data(), vocab_size, sp);
+                });
             }
         } else if (pc_on) {
             // Save system / ladder / tail checkpoints whenever the drafter's sliding window is complete at `take`.
@@ -5222,7 +5229,6 @@ static int run_qwen4_dflash2_session(EngineT& engine,
     xe2::host_profile_report("prefill");
     double prefill_ms = std::chrono::duration<double, std::milli>(t_pre1 - t_pre0).count();
 
-    if (io.thinking_budget && !io.structured) first_tok = io.thinking_budget->apply_step(first_tok);
     std::vector<int> gen;
     gen.reserve(max_tokens);
     gen.push_back(first_tok);
@@ -5354,14 +5360,17 @@ static int run_qwen4_dflash2_session(EngineT& engine,
                 engine.read_all_logits(logits_host.data(), 1);
                 next_tok = xe2::verify_structured_draft_tokens(sampler, logits_host.data(), vocab_size, nullptr, 0,
                     sp, *io.structured, eos_ids, io.thinking_budget.get()).bonus;
-            } else if (use_gpu_topk) {
-                engine.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
-                next_tok = sampler.sample_from_topk(topk_vals.data(), topk_idxs.data(), 64, sp);
-            } else if (do_sample) {
-                engine.read_all_logits(logits_host.data(), 1);
-                next_tok = sampler.sample_one(logits_host.data(), vocab_size, sp);
+            } else {
+                next_tok = budgeted_token(io, [&] {
+                    if (!do_sample) return next_tok;
+                    if (use_gpu_topk) {
+                        engine.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
+                        return sampler.sample_from_topk(topk_vals.data(), topk_idxs.data(), 64, sp);
+                    }
+                    engine.read_all_logits(logits_host.data(), 1);
+                    return sampler.sample_one(logits_host.data(), vocab_size, sp);
+                });
             }
-            if (io.thinking_budget && !io.structured) next_tok = io.thinking_budget->apply_step(next_tok);
             df.ingest_context(pos, 1, 0);
             if (use_suffix) suffix.ingest(&next_tok, 1);
             if (live_state && live_state->valid) live_state->tokens.push_back(cur_tok);
@@ -5502,8 +5511,10 @@ static int run_qwen4_dflash2_session(EngineT& engine,
         } else {
             if (use_gpu_topk) engine.read_topk_logits(m_ver, 64, topk_vals.data(), topk_idxs.data());
             else engine.read_all_logits(logits_host.data(), m_ver);
+            const int sample_rows = io.thinking_budget
+                ? io.thinking_budget->sampleable_rows(draft_toks.data(), k) : m_ver;
             bool rejected = false;
-            for (int d = 0; d < k; ++d) {
+            for (int d = 0; d < k && d < sample_rows; ++d) {
                 int repl = 0;
                 bool accepted = false;
                 if (draft_is_suffix[(size_t)d]) {
@@ -5529,12 +5540,13 @@ static int run_qwen4_dflash2_session(EngineT& engine,
                     break;
                 }
             }
-            if (!rejected) {
+            if (!rejected && sample_rows == m_ver) {
                 bonus = use_gpu_topk
                     ? sampler.sample_from_topk(topk_vals.data() + (size_t)k * 64, topk_idxs.data() + (size_t)k * 64, 64, sp)
                     : sampler.sample_one(logits_host.data() + (size_t)k * vocab_size, vocab_size, sp);
             }
         }
+        if (io.thinking_budget && !io.structured) io.thinking_budget->apply_verify(draft_toks.data(), n_acc, bonus);
         accept_phase.reset();
         auto tv1 = std::chrono::steady_clock::now();
         const double step_verify_ms = std::chrono::duration<double, std::milli>(tv1 - td1).count();
@@ -5567,7 +5579,6 @@ static int run_qwen4_dflash2_session(EngineT& engine,
                          feedback.num_draft, feedback.num_accepted, feedback.verify_ms, feedback.unique_experts);
         }
 
-        if (io.thinking_budget && !io.structured) io.thinking_budget->apply_verify(draft_toks.data(), n_acc, bonus);
         engine.commit_verify(v_toks.data(), pos, 1 + n_acc, defer);
         df.ingest_context(pos, 1 + n_acc, 0, defer); // taps of the committed verify rows 0..n_acc (recorded for 1..16!)
 

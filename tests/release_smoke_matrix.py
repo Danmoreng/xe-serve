@@ -230,6 +230,20 @@ def main():
             record("S4e.cache_miss_inspector", insp_ok,
                    f"cold=({h1.get('x-xe-cache-status')}/{h1.get('x-xe-cache-miss-reason')}), warm=({h2.get('x-xe-cache-status')}/{h2.get('x-xe-cache-matched')})")
 
+            # One request on a multi-slot server takes the MTP priming path. Logprobs
+            # disable drafting for the reference. Compare the answer after the forced
+            # close too, since an extra sampler draw can change frequency penalties.
+            for budget in (1, 4):
+                req = {"messages": [{"role": "user", "content": "What is 13579 times 2468? Show the steps."}],
+                       "enable_thinking": True, "thinking_token_budget": budget, "temperature": 0,
+                       "frequency_penalty": 1.8, "max_tokens": 30}
+                cr, ref = http_req(chat_url, {**req, "logprobs": True, "top_logprobs": 0})
+                cm, mtp = http_req(chat_url, req)
+                drafted = mtp.get("timings", {}).get("spec_drafted", 0)
+                same = (cr == cm == 200 and ref["choices"][0]["message"] == mtp["choices"][0]["message"])
+                record(f"S4f.mtp_budget_{budget}", same and drafted > 0,
+                       f"reference={cr}, mtp={cm}, drafted={drafted}, same_message={same}")
+
             # Tool calling suite
             tc_script = ROOT / "tests" / "test_tool_calling.py"
             if tc_script.exists():
