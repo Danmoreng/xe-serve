@@ -62,10 +62,12 @@ This reference covers the user-facing `xe-serve` command line. Values and defaul
 | `--ngram-cache-mb <N>` | default `256` | NVMe row-cache budget. The environment-backed parser applies values only in `16..16384`; other values are ignored rather than rejected. |
 | `--prefix-cache` / `--no-prefix-cache` | default enabled | Enable or disable Tier-2 prefix caching (also enables Gemma-4 Tier-2 COW host cache by default when no drafter is active). |
 | `--prefix-cache-mb <0..262144>` | auto | Explicit host-memory cap in MiB. When at least `8 GiB` is available, auto means up to `4096 MiB`, capped at `25%` of `MemAvailable`; explicit values are also capped to `25%` of `MemAvailable`. Below `8 GiB` available, the Tier-2 host cache budget is `0`. |
-| `--prefix-cache-nvme-dir <dir>` | off | Qwen4 MoE opt-in Tier-3 NVMe prefix-cache spillover directory (`XEP3 v1`, `O_DIRECT` with buffered fallback, dual CRC32C, fail-closed model/layout/dtype check; cannot combine with `--no-prefix-cache`). Env: `XE_PREFIX_CACHE_NVME_DIR`. |
+| `--prefix-cache-nvme-dir <dir>` | off | Qwen4 MoE Tier-3 NVMe prefix spillover. Each server needs its own directory. A locked `xe-serve-xep3-v1/` subdirectory holds snapshots (`XEP3 v1`, `O_DIRECT` with buffered fallback, dual CRC32C). Cannot combine with `--no-prefix-cache`. Env: `XE_PREFIX_CACHE_NVME_DIR`. |
 | `--prefix-cache-nvme-gb <1..4096>` | default `32` | Max disk quota in GiB for Tier-3 NVMe prefix cache. Env: `XE_PREFIX_CACHE_NVME_GB`. |
 | `--vram-cap <GiB>` | uncapped | Simulate a smaller hard VRAM capacity for fit testing. Must be positive on the CLI. |
 | `--vram-reserve-mb <128..16384>` | default `1024` | Driver/runtime VRAM headroom used by allocation and auto-sizing; strict integer parsing. |
+
+**NVMe cache upgrades.** Files from older versions directly under the selected directory stay untouched and no longer load. On restart, reuse requires matching KV layout, state dtype and model identity. The identity includes input paths, Linux device and inode numbers, sizes, nanosecond change and modification times, and inference settings such as the LoRA scale. This avoids rereading the entire checkpoint. Use a fresh cache directory after restoring filesystems or changing inputs on storage that cannot reliably distinguish file revisions.
 
 ## Speculative decoding
 

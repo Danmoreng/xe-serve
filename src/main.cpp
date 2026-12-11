@@ -7166,6 +7166,33 @@ static int run_main(int argc, char** original_argv) {
         }
     };
 
+    // Sample both sides of model loading so a concurrent checkpoint replacement
+    // cannot label an already-loaded model with its successor's cache identity.
+    const auto nvme_sources = [&]() -> std::string {
+        if (!nvme_prefix_cli.enabled || !qwen4_moe_type || !serve_mode) return {};
+        auto env = [](const char* name) {
+            const char* value = std::getenv(name);
+            return std::string(value ? value : "");
+        };
+        return xe2::q4_nvme_source_tag(
+            {model_dir, ngram_table_path, env("XE_LORA"), env("XE_MTP_WEIGHTS"), loop_dir,
+             vision_weights_path, dflash_dir, dflash_vocab_map, kernel_dir},
+            {XE_SERVE_VERSION, XE_SERVE_BUILD_COMMIT, env("XE_LORA_SCALE"), env("XE_LOOP_ZERO_GATES"),
+             env("XE_BF16_HC"), env("XE_MOE_CPU_COLD"), env("XE_DF_KV_INT8"), env("XE_DFLASH_TP"),
+             env("XE_DFLASH_W4"), env("XE_DFLASH_BF16"), env("XE_DFLASH_INGEST_BF16"),
+             std::to_string(tp_prefill_int8), std::to_string(force_spirv)});
+    };
+    const auto initial_sources = nvme_sources();
+    const auto nvme_identity = [&](const xe2::Qwen4Engine& engine, const std::string& placement) {
+        if (initial_sources != nvme_sources())
+            throw std::runtime_error("XEP3 inputs changed during model loading, restart with stable files");
+        const auto& cfg = engine.cfg_;
+        return xe2::compute_q4_model_identity_hash(
+            model_dir, cfg.num_layers, cfg.hidden_size, cfg.num_kv_heads, cfg.head_dim, cfg.vocab_size,
+            tp_size, pp_size, engine.has_loop_adapter() ? engine.loop_depth() : 1,
+            initial_sources + placement + (moe_cache.enabled ? "/cached" : "/resident"));
+    };
+
     // Serving body shared by the tensor-parallel and pipeline-parallel groups: both expose the surface the Qwen4
     // serving templates use (forward_batch, slots, prefix snapshots, logits readback).
     auto serve_qwen4_group = [&](auto& tp_engine, int chunk, const char* par_label, int par_size) -> int {
@@ -7288,11 +7315,9 @@ static int run_main(int argc, char** original_argv) {
                 ncfg.dir = nvme_prefix_cli.dir;
                 ncfg.max_bytes = nvme_prefix_cli.max_bytes();
                 ncfg.kv_layout = kv_layout;
-                ncfg.model_identity_hash = xe2::compute_q4_model_identity_hash(
-                    model_dir, tp_engine.cfg_.num_layers, tp_engine.cfg_.hidden_size,
-                    tp_engine.cfg_.num_kv_heads, tp_engine.cfg_.head_dim, tp_engine.cfg_.vocab_size,
-                    tp_size, pp_size, tp_engine.ranks_[0]->has_loop_adapter() ? tp_engine.ranks_[0]->loop_depth() : 1,
-                    std::string(par_label) + "=" + std::to_string(par_size));
+                std::string placement = par_label;
+                for (const auto& rank : tp_engine.ranks_) placement += "/" + std::to_string(rank->local_layers());
+                ncfg.model_identity_hash = nvme_identity(*tp_engine.ranks_[0], placement);
                 nvme_store = std::make_shared<xe2::NvmePrefixStore>(std::move(ncfg));
                 prefix_cache.attach_tier3(nvme_store);
             }
@@ -7322,7 +7347,7 @@ static int run_main(int argc, char** original_argv) {
             }
             std::string t3_note;
             if (nvme_store) {
-                t3_note = " + nvme tier3=" + nvme_prefix_cli.dir + " (quota=" +
+                t3_note = " + nvme tier3=" + nvme_store->config().dir + " (quota=" +
                           std::to_string(nvme_prefix_cli.max_gb) + " GiB, io=" +
                           xe2::nvme_io_mode_name(nvme_store->io_mode()) + ")";
             }
@@ -7843,11 +7868,7 @@ static int run_main(int argc, char** original_argv) {
                 ncfg.dir = nvme_prefix_cli.dir;
                 ncfg.max_bytes = nvme_prefix_cli.max_bytes();
                 ncfg.kv_layout = kv_layout;
-                ncfg.model_identity_hash = xe2::compute_q4_model_identity_hash(
-                    model_dir, engine.cfg_.num_layers, engine.cfg_.hidden_size,
-                    engine.cfg_.num_kv_heads, engine.cfg_.head_dim, engine.cfg_.vocab_size,
-                    /*tp_size=*/1, /*pp_size=*/1, engine.has_loop_adapter() ? engine.loop_depth() : 1,
-                    "single");
+                ncfg.model_identity_hash = nvme_identity(engine, "single");
                 nvme_store = std::make_shared<xe2::NvmePrefixStore>(std::move(ncfg));
                 prefix_cache.attach_tier3(nvme_store);
             }
@@ -7877,7 +7898,7 @@ static int run_main(int argc, char** original_argv) {
             }
             std::string t3_note;
             if (nvme_store) {
-                t3_note = " + nvme tier3=" + nvme_prefix_cli.dir + " (quota=" +
+                t3_note = " + nvme tier3=" + nvme_store->config().dir + " (quota=" +
                           std::to_string(nvme_prefix_cli.max_gb) + " GiB, io=" +
                           xe2::nvme_io_mode_name(nvme_store->io_mode()) + ")";
             }

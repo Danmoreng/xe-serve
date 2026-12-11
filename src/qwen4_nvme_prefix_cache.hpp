@@ -9,6 +9,7 @@
 // header + payload, bounded LRU disk quota, single background writer thread with RAII join and
 // deterministic flush(), and strict fail-closed validation on reload.
 #include "crc32c.hpp"
+#include "json_mini.hpp"
 #include "qwen4_gdn_state.hpp"
 #include "qwen4_kv_layout.hpp"
 #include "qwen4_prefix_cache.hpp"
@@ -26,18 +27,23 @@
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
 #include <vector>
 
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -239,6 +245,61 @@ inline NvmePrefixCliOptions resolve_nvme_prefix_cli(
     return out;
 }
 
+// Version the source tag independently of the XEP3 layout. File metadata keeps
+// restart validation off the multi-GiB weight / PLE data path. Include both the
+// logical filename and its resolved target (including symlinked HF snapshots).
+inline std::string q4_nvme_source_tag(const std::vector<std::string>& sources,
+                                      const std::vector<std::string>& settings) {
+    namespace fs = std::filesystem;
+    std::string tag = "q4-sources-v1";
+    auto add = [&](const std::string& value) {
+        tag += std::to_string(value.size()) + ":" + value;
+    };
+    add(std::to_string(settings.size()));
+    for (const auto& value : settings) add(value);
+    for (const auto& source : sources) {
+        if (source.empty()) { add(""); continue; }
+        const auto root = fs::canonical(source);
+        add(root.string());
+        std::set<fs::path> files;
+        if (fs::is_directory(root)) {
+            for (const auto& entry : fs::directory_iterator(root)) {
+                const auto& path = entry.path();
+                const auto ext = path.extension();
+                if (ext == ".json" || ext == ".safetensors" || ext == ".bin" || ext == ".spv")
+                    files.insert(path);
+                // Weight shards referenced by an index can live in subdirectories.
+                if (path.filename() == "model.safetensors.index.json") {
+                    std::ifstream in(path);
+                    if (!in) throw std::runtime_error("Cannot fingerprint XEP3 shard index: " + path.string());
+                    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                    const auto index = JsonParser::parse(text);
+                    for (const auto& [_, shard] : index.at("weight_map").obj)
+                        files.insert(root / shard.as_str());
+                }
+            }
+        } else {
+            files.insert(root);
+        }
+        add(std::to_string(files.size()));
+        for (const auto& path : files) {
+            struct stat st{};
+            if (::stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode))
+                throw std::runtime_error("Cannot fingerprint XEP3 input: " + path.string());
+            add(path.string());
+            add(fs::canonical(path).string());
+            add(std::to_string(st.st_dev));
+            add(std::to_string(st.st_ino));
+            add(std::to_string(st.st_size));
+            add(std::to_string(st.st_mtim.tv_sec));
+            add(std::to_string(st.st_mtim.tv_nsec));
+            add(std::to_string(st.st_ctim.tv_sec));
+            add(std::to_string(st.st_ctim.tv_nsec));
+        }
+    }
+    return tag;
+}
+
 inline uint64_t compute_q4_model_identity_hash(const std::string& model_path,
                                                int num_layers, int hidden_size,
                                                int num_kv_heads, int head_dim,
@@ -363,6 +424,28 @@ inline std::string hex_key_u64(uint64_t key_hash, uint32_t token_count) {
     std::snprintf(buf, sizeof(buf), "%016llx_%u",
                   static_cast<unsigned long long>(key_hash), token_count);
     return std::string(buf);
+}
+
+// Only our exact key format is eligible for cleanup or indexing.
+inline bool cache_filename(std::string_view name, bool temporary) {
+    auto decimal = [](std::string_view s) {
+        return !s.empty() && s.find_first_not_of("0123456789") == std::string_view::npos;
+    };
+    if (temporary) {
+        if (!name.starts_with(".tmp.")) return false;
+        name.remove_prefix(5);
+        for (int i = 0; i < 2; ++i) { // writer PID and sequence number
+            const auto dot = name.rfind('.');
+            if (dot == name.npos || !decimal(name.substr(dot + 1))) return false;
+            name = name.substr(0, dot);
+        }
+    } else {
+        if (!name.ends_with(".xep3")) return false;
+        name.remove_suffix(5);
+    }
+    return name.size() > 17 && name[16] == '_' &&
+           name.substr(0, 16).find_first_not_of("0123456789abcdef") == name.npos &&
+           decimal(name.substr(17));
 }
 
 inline uint32_t compute_header_crc32c(const Xep3FileHeader& hdr) {
@@ -811,8 +894,8 @@ inline void verify_nvme_prefix_dir_writable(const std::string& dir) {
                                      "': " + ec.message());
         }
     }
-    const std::string probe = dir + "/.tmp.probe." + std::to_string(::getpid());
-    const int fd = ::open(probe.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    std::string probe = dir + "/.xe-serve-probe.XXXXXX";
+    const int fd = ::mkostemp(probe.data(), O_CLOEXEC);
     if (fd < 0) {
         throw std::runtime_error("Fail-closed: --prefix-cache-nvme-dir '" + dir +
                                  "' is not writable: " + std::strerror(errno));
@@ -858,6 +941,11 @@ private:
     static constexpr size_t kMaxDropped = 64;
 
     NvmePrefixConfig cfg_;
+    // Keep the lock through the writer join, including on constructor failure.
+    struct DirectoryLock {
+        int fd = -1;
+        ~DirectoryLock() { if (fd >= 0) ::close(fd); }
+    } lock_;
     std::atomic<NvmeIoMode> io_mode_{NvmeIoMode::Direct};
     std::atomic<bool> logged_buffered_fallback_{false};
     std::atomic<uint64_t> tmp_seq_{0};
@@ -922,7 +1010,7 @@ private:
 
     int open_write_fd(const std::string& path, bool& used_direct_out) {
         if (io_mode_.load(std::memory_order_relaxed) == NvmeIoMode::Direct) {
-            const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_DIRECT, 0600);
+            const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_DIRECT, 0600);
             if (fd >= 0) {
                 used_direct_out = true;
                 return fd;
@@ -934,11 +1022,29 @@ private:
             switch_to_buffered(errno);
         }
         used_direct_out = false;
-        return ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        return ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     }
 
     void probe_dir_and_io_mode() {
         verify_nvme_prefix_dir_writable(cfg_.dir);
+        cfg_.dir += "/xe-serve-xep3-v1";
+        if (::mkdir(cfg_.dir.c_str(), 0700) != 0 && errno != EEXIST)
+            throw std::runtime_error("Cannot create XEP3 directory: " + cfg_.dir);
+        lock_.fd = ::open(cfg_.dir.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW);
+        if (lock_.fd < 0 || ::flock(lock_.fd, LOCK_EX | LOCK_NB) != 0)
+            throw std::runtime_error("Cannot lock XEP3 directory '" + cfg_.dir + "': " + std::strerror(errno));
+        // Never adopt a populated foreign directory, even if its name happens to match.
+        constexpr const char* marker = ".xe-serve-owned";
+        struct stat st{};
+        if (::fstatat(lock_.fd, marker, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+            if (errno != ENOENT || !std::filesystem::is_empty(cfg_.dir))
+                throw std::runtime_error("Refusing unmarked XEP3 directory: " + cfg_.dir);
+            const int fd = ::openat(lock_.fd, marker, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+            if (fd < 0) throw std::runtime_error("Cannot mark XEP3 directory: " + cfg_.dir);
+            ::close(fd);
+        } else if (!S_ISREG(st.st_mode)) {
+            throw std::runtime_error("Invalid XEP3 directory marker: " + cfg_.dir);
+        }
         const std::string probe = cfg_.dir + "/.tmp.odirect_probe." + std::to_string(::getpid());
         nvme_prefix_detail::AlignedBuf page(kXep3Align);
         std::memset(page.ptr, 0, kXep3Align);
@@ -954,10 +1060,9 @@ private:
             ::unlink(probe.c_str());
             if (used_direct && is_direct_unsupported_errno(werr)) {
                 switch_to_buffered(werr);
-                fd = ::open(probe.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+                fd = ::open(probe.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
                 if (fd < 0 || !nvme_prefix_detail::write_all_fd(fd, page.ptr, kXep3Align, werr)) {
-                    if (fd >= 0) ::close(fd);
-                    ::unlink(probe.c_str());
+                    if (fd >= 0) { ::close(fd); ::unlink(probe.c_str()); }
                     throw std::runtime_error("Fail-closed: buffered probe write failed in '" + cfg_.dir +
                                              "': " + std::strerror(werr ? werr : errno));
                 }
@@ -1115,21 +1220,23 @@ private:
             if (ec) break;
             const std::string name = dir_ent.path().filename().string();
             const std::string full = dir_ent.path().string();
-            if (name.rfind(".tmp.", 0) == 0) {
+            if (!fs::is_regular_file(dir_ent.symlink_status(ec))) continue;
+            if (nvme_prefix_detail::cache_filename(name, true)) {
                 if (::unlink(full.c_str()) == 0) ++startup_tmp_cleaned_;
                 continue;
             }
-            if (name.size() <= 5 || name.substr(name.size() - 5) != ".xep3") continue;
+            if (!nvme_prefix_detail::cache_filename(name, false)) continue;
 
             Xep3FileHeader hdr{};
             uint64_t file_size = 0;
             const NvmeLoadStatus st = read_header_only(full, hdr, file_size);
             if (st != NvmeLoadStatus::Ok) {
                 // Structurally corrupt file: remove fail-closed.
-                ::unlink(full.c_str());
+                if (st != NvmeLoadStatus::IoError) ::unlink(full.c_str());
                 tier3_corrupt_rejects_.fetch_add(1, std::memory_order_relaxed);
                 continue;
             }
+            if (name != nvme_prefix_detail::hex_key_u64(hdr.entry_key_hash, hdr.token_count) + ".xep3") continue;
             const Q4KvLayout file_layout{
                 *q4_kv_quant_from_wire(hdr.kv_k_quant),
                 *q4_kv_quant_from_wire(hdr.kv_v_quant)
@@ -1303,12 +1410,9 @@ private:
         if (!wrote && retry) {
             wrote = do_write_attempt(retry);
         }
-        if (!wrote) {
-            ::unlink(tmp_path.c_str());
-            return false;
-        }
+        if (!wrote) return false; // do_write_attempt only unlinks files it exclusively created
 
-        if (::rename(tmp_path.c_str(), final_path.c_str()) != 0) {
+        if (::renameat2(AT_FDCWD, tmp_path.c_str(), AT_FDCWD, final_path.c_str(), RENAME_NOREPLACE) != 0) {
             ::unlink(tmp_path.c_str());
             return false;
         }

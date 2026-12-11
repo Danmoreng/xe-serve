@@ -584,11 +584,6 @@ static void test_cross_dtype_layout_model_mismatch() {
 // ---------------------------------------------------------------------------
 static void test_lru_quota_and_tmp_cleanup() {
     TempDir td("quota");
-    // Create stale .tmp.* files before startup.
-    const fs::path tmp1 = td.path / ".tmp.deadbeef.12345.0";
-    const fs::path tmp2 = td.path / ".tmp.cafebabe.12345.1";
-    { std::ofstream(tmp1) << "partial"; std::ofstream(tmp2) << "crash"; }
-    CHECK(fs::exists(tmp1) && fs::exists(tmp2));
 
     const Q4KvLayout layout = Q4KvLayout::symmetric(Q4KvQuant::Bf16);
     const uint64_t model_hash = compute_q4_model_identity_hash(
@@ -610,6 +605,13 @@ static void test_lru_quota_and_tmp_cleanup() {
     ncfg.model_identity_hash = model_hash;
     ncfg.kv_layout = layout;
 
+    // Simulate an interrupted write inside a previously initialized cache.
+    fs::path managed;
+    { NvmePrefixStore init(ncfg); managed = init.config().dir; }
+    const fs::path tmp1 = managed / ".tmp.00000000deadbeef_256.12345.0";
+    const fs::path tmp2 = managed / ".tmp.00000000cafebabe_256.12345.1";
+    { std::ofstream(tmp1) << "partial"; std::ofstream(tmp2) << "crash"; }
+    CHECK(fs::exists(tmp1) && fs::exists(tmp2));
     NvmePrefixStore store(ncfg);
     CHECK(store.startup_tmp_cleaned() == 2);
     CHECK(!fs::exists(tmp1) && !fs::exists(tmp2));
@@ -652,8 +654,90 @@ static void test_lru_quota_and_tmp_cleanup() {
 }
 
 // ---------------------------------------------------------------------------
-// 6. Strict CLI & environment validation
+// 6. Protect unrelated files and other writers, including through directory aliases.
 // ---------------------------------------------------------------------------
+static void test_directory_isolation() {
+    TempDir td("isolation");
+    NvmePrefixConfig cfg;
+    cfg.dir = td.str();
+    const auto managed = td.path / "xe-serve-xep3-v1";
+    const auto old_probe = td.path / (".tmp.probe." + std::to_string(::getpid()));
+    const auto unrelated = td.path / ".tmp.keep";
+    const auto unrelated_xep3 = td.path / "notes.xep3";
+    for (const auto& file : {old_probe, unrelated, unrelated_xep3}) std::ofstream(file) << "keep";
+
+    fs::create_directory(managed);
+    const auto foreign = managed / ".tmp.00000000deadbeef_256.12345.1";
+    std::ofstream(foreign) << "keep";
+    CHECK(throws_with([&] { NvmePrefixStore invalid(cfg); }, "unmarked"));
+    CHECK(fs::file_size(foreign) == 4);
+    fs::remove(foreign);
+    const auto symlink = managed / ".tmp.00000000deadbeef_256.12345.2";
+    {
+        NvmePrefixStore first(cfg);
+        std::ofstream(foreign) << "in flight";
+        std::ofstream(managed / ".tmp.keep") << "keep";
+        std::ofstream(managed / "notes.xep3") << "keep";
+        fs::create_symlink(unrelated, symlink);
+        NvmePrefixConfig alias = cfg;
+        alias.dir += "/.";
+        CHECK(throws_with([&] { NvmePrefixStore second(alias); }, "lock"));
+        CHECK(fs::exists(foreign));
+    }
+    NvmePrefixStore reopened(cfg);
+    CHECK(reopened.startup_tmp_cleaned() == 1);
+    CHECK(!fs::exists(foreign));
+    CHECK(fs::is_symlink(symlink));
+    for (const auto& file : {old_probe, unrelated, unrelated_xep3, managed / ".tmp.keep", managed / "notes.xep3"})
+        CHECK(fs::file_size(file) == 4);
+}
+
+// 7. Restart after changing an input while preserving shape and logical model path.
+static void test_source_identity() {
+    TempDir td("identity");
+    const auto model = td.path / "model", lora = td.path / "adapter";
+    fs::create_directories(model / "shards");
+    fs::create_directory(lora);
+    const auto weights = model / "shards" / "part.safetensors";
+    const auto adapter = lora / "adapter_model.safetensors";
+    const auto ple = td.path / "table.bin";
+    std::ofstream(model / "model.safetensors.index.json") << R"({"weight_map":{"w":"shards/part.safetensors"}})";
+    for (const auto& file : {weights, adapter, ple}) std::ofstream(file) << "v1";
+    auto identity = [&](const std::string& scale) {
+        const auto tag = q4_nvme_source_tag({model.string(), lora.string(), ple.string()}, {scale});
+        return compute_q4_model_identity_hash(model.string(), 40, 2048, 2, 256, 248320, 1, 1, 1, tag);
+    };
+    NvmePrefixConfig cfg;
+    cfg.dir = (td.path / "cache").string();
+    cfg.model_identity_hash = identity("1");
+    const auto tokens = make_tokens(400, 256);
+    auto snap = make_rich_entry(tokens, cfg.kv_layout, GdnStateDtype::F32, false, false, 0, 1, 16384, 3);
+    {
+        NvmePrefixStore store(cfg);
+        CHECK(store.spill_sync(snap));
+    }
+    auto indexed = [&](uint64_t hash) {
+        auto restart = cfg;
+        restart.model_identity_hash = hash;
+        return NvmePrefixStore(restart).stats().entry_count;
+    };
+    CHECK(indexed(identity("1")) == 1);
+    CHECK(indexed(identity("0.5")) == 0);
+    for (const auto& file : {adapter, ple, weights}) {
+        const auto before = identity("1");
+        const auto stamp = fs::last_write_time(file);
+        const auto replacement = td.path / "replacement";
+        std::ofstream(replacement) << "v2";
+        fs::last_write_time(replacement, stamp);
+        fs::rename(replacement, file);
+        CHECK(identity("1") != before);
+        CHECK(indexed(identity("1")) == 0);
+    }
+    fs::remove(weights);
+    CHECK(throws_with([&] { (void)identity("1"); }, "fingerprint"));
+}
+
+// 8. Strict CLI & environment validation
 static void test_cli_and_env_validation() {
     // Default OFF when unset.
     {
@@ -730,6 +814,8 @@ int main() {
             test_cross_dtype_layout_model_mismatch);
     SECTION("LRU disk quota enforcement, oversized refusal & stale .tmp.* cleanup on startup",
             test_lru_quota_and_tmp_cleanup);
+    SECTION("Scoped cleanup and exclusive writer lifetime", test_directory_isolation);
+    SECTION("Restart across LoRA, PLE and checkpoint changes", test_source_identity);
     SECTION("Strict CLI & env validation (--prefix-cache-nvme-dir / --prefix-cache-nvme-gb)",
             test_cli_and_env_validation);
 
