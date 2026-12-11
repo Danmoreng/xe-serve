@@ -1,6 +1,6 @@
 # Agent & Operator Upgrade Guide — `xe-serve v0.14.0`
 
-> **Kernel Pack Upgrade (`v0.13.0` -> `v0.14.0`):** `v0.14.0` needs a new 0-spill Xe2 kernel pack (`KERNEL_PACK_VERSION="v0.14.0"`, SHA-256 `3406a1f5c9430c8cf550ee67672eff83edd66be2342a4e0fdff2991fcb977f6d`). The pack ships `26` required modules (`78` files across `bmg_g21`, `bmg_g31` and SPIR-V; `27` modules / `81` files when optional `qwen3_verify_shared_kv` is built). It updates `qwen4_kv_manifold` (`26` kernels, `k8v4` + native XMX prefill + `G=12`), `qwen4_dflash2` (`29` kernels, `M=9..16` DSpine + block-indexed in-place INT8 head), `qwen4_ops` (`142` kernels), `qwen4_moe_kernels` (`82` kernels), `qwen4_i8_tiers` (`35` kernels), `qwen4_multislot` (`14` kernels), `hf_int4_kernels` (`75` kernels, `sk8_wgn1`), `xebit3_kernels` (`12` kernels, `sk8_wgn1`), `xe2_ops` (`53` kernels, multi-slot XMX + `G=12`), and adds `inkling2_ops_decode128`. A `v0.13.0` pack fails closed with a rebuild message. `./install.sh --install-bin` (or `./install.sh --prebuilt` for zero-build install) verifies the pinned SHA-256 automatically.
+> **Kernel Pack Upgrade (`v0.13.0` -> `v0.14.0`):** `v0.14.0` needs a new 0-spill Xe2 kernel pack (`KERNEL_PACK_VERSION="v0.14.0"`, SHA-256 `5ee0cc2698ce6b32e6d812005e4363457c3169d496d15598b535224b60f14517`). The pack ships `26` required modules (`78` files across `bmg_g21`, `bmg_g31` and SPIR-V; `27` modules / `81` files when optional `qwen3_verify_shared_kv` is built). It updates `qwen4_kv_manifold` (`27` kernels, `k8v4` + native XMX prefill + single-pass `G=12`), `qwen4_dflash2` (`29` kernels, `M=9..16` DSpine + block-indexed in-place INT8 head), `qwen4_ops` (`144` kernels, `nb4` prefill indexer + `K_lr=320` HC), `qwen4_moe_kernels` (`84` kernels, fused W4A8/W3A8 `gate_up` + `q4_dswap` unpack), `qwen4_i8_tiers` (`37` kernels, fused W4/W3 ActQ8 + 128-GRF `n64` HC down), `qwen4_multislot` (`14` kernels), `hf_int4_kernels` (`75` kernels, `sk8_wgn1`), `xebit3_kernels` (`12` kernels, `sk8_wgn1`), `xe2_ops` (`53` kernels, multi-slot XMX + `G=12`), and adds `inkling2_ops_decode128`. A `v0.13.0` pack fails closed with a rebuild message. `./install.sh --install-bin` (or `./install.sh --prebuilt` for zero-build install) verifies the pinned SHA-256 automatically.
 >
 > **Runtime spill gate:** required kernels now also fail closed at load time when `zeKernelGetProperties().spillMemSize` is nonzero. This catches a SPIR-V JIT spill on an unseen Xe2 SKU instead of silently running a slow kernel. `XE_ALLOW_KERNEL_SPILLS=1` is a diagnostic override only, not a supported serving mode.
 
@@ -62,16 +62,16 @@ Reference `v0.13.0 -> v0.14.0` receipt on `1× Arc Pro B70` (`Qwen4-35B-A3B-XeBi
 
 | Scenario | `v0.13.0` | `v0.14.0` | Delta | Notes |
 |---|---:|---:|---:|---|
-| Serial Decode (sampled) | `128.94 tok/s` | **`132.09 tok/s`** | **`+2.44%`** | M3 XMX default ON (`pos <= 2048`) + fast MoE fix |
-| MTP-K2 Speculative (sampled) | `173.82 tok/s` | **`174.85 tok/s`** | `+0.59%` | real sampled trajectory (`n=2` code prompt) |
-| DFlash-2 K=7 Speculative (sampled) | `170.80 tok/s` | **`183.54 tok/s`** | **`+7.46%`** | whole-release delta (`n=2`, ranges overlap MTP) |
-| Long-Ctx INT8 Prefill (19K, `n=1`) | `9,480.0 tok/s` | `9,096.0 tok/s` | `-4.05%` | single-run `n=1` delta; full `4K→256K` INT8 curve is `+24% @ 4K`, flat `16K–256K` |
-| Long-Ctx `k8v4` (`1M`-fit) | unsupported | **`8,883.2 tok/s` pre / `117.02` dec** | **new** | `18.82 GiB` VRAM (`-440 MiB` vs INT8 @ 8K; `6–7%` slower prefill than INT8) |
-| Long-Ctx BF16 GDN `S_state` | unsupported | **`9,519.7 tok/s` pre / `123.80` dec** | **new** | `2.0x` less GDN state VRAM (`60 -> 30 MiB/slot`) |
-| Prefix Cache Warm Return (`TTFT`) | `205.3 ms` | `227.3 ms` | `+10.7%` | slower warm TTFT in `v0.14.0` standard bench arm |
-| Concurrent Serve Plain (`C=8`, sampled) | `348.58 tok/s` (`p95 28.7 ms`) | **`342.09 tok/s`** (`p95 41.6 ms`) | `-1.86%` (`+45%` p95) | plain `C=16/32` scales to `515.2 / 536.1 tok/s` (`+13.7% / +12.1%`) |
-| Concurrent Serve DFlash Swarm (sampled) | `237.53 tok/s` (`C=4`) | **`259.06 tok/s`** (`C=8`) | **`+9.06%`** | unlocks `C=5..16` DFlash (`329.7 tok/s` @ `C=16`); use plain for `C>=8` peak throughput |
-| Concurrent Prefill Decode Stall (`p99 TBT`) | `118.5 ms` (no slice) | **`12.8 ms`** (`--prefill-layer-slice 2`) | **`9.25x` lower** | worst stall `280.5 -> 18.4 ms` (`15.2x` lower) |
+| Serial Decode (sampled) | `128.94 tok/s` | **`131.82 tok/s`** | **`+2.23%`** | M3 XMX default ON (`pos <= 2048`) + fast MoE fix |
+| MTP-K2 Speculative (sampled) | `173.82 tok/s` | **`174.12 tok/s`** | `+0.17%` | real sampled trajectory (`avg 1.93 tok/step`) |
+| DFlash-2 K=7 Speculative (sampled) | `170.80 tok/s` | **`183.34 tok/s`** | **`+7.34%`** | real sampled trajectory (`avg 2.41 tok/step`) |
+| Long-Ctx INT8 Prefill (19K) | `9,480.0 tok/s` | **`9,479.1 tok/s`** | `0.00%` | zero regression; `4K→256K` INT8 curve reaches **`11,665 → 7,353 tok/s`** |
+| Long-Ctx `k8v4` (`1M`-fit) | unsupported | **`8,997.1 tok/s` pre / `116.84` dec** | **new** | `18.82 GiB` VRAM (`-440 MiB` vs INT8 @ 8K; `4K→256K`: `11,051 → 6,770 tok/s`) |
+| Long-Ctx BF16 GDN `S_state` | unsupported | **`9,631.7 tok/s` pre / `124.32` dec** | **new** | `2.0x` less GDN state VRAM (`60 -> 30 MiB/slot`) |
+| Prefix Cache Warm Return (`TTFT`) | `205.3 ms` | `218.4 ms` | `+6.4%` | `4.54x` faster than cold (`991.8 -> 218.4 ms`) |
+| Concurrent Serve Plain (`C=8`, sampled) | `348.58 tok/s` (`p95 28.7 ms`) | **`345.92 tok/s`** (`p95 36.3 ms`) | `-0.76%` | plain `C=16/32` scales to `515.2 / 536.1 tok/s` (`+13.7% / +12.1%`) |
+| Concurrent Serve DFlash Swarm (sampled) | `237.53 tok/s` (`C=4`) | **`254.43 tok/s`** (`C=8`) | **`+7.11%`** | unlocks `C=5..16` DFlash (`329.7 tok/s` @ `C=16`); use plain for `C>=8` peak throughput |
+| Concurrent Prefill Decode Stall (`p99 TBT`) | `117.0 ms` (no slice) | **`12.3 ms`** (`--prefill-layer-slice 2`) | **`9.54x` lower** | worst stall `278.3 -> 18.8 ms` (`14.84x` lower) |
 
 ### VRAM, Memory & Context Capacity Summary (`v0.14.0`)
 

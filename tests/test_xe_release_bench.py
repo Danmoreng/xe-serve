@@ -118,10 +118,23 @@ def test_long_prompt_deterministic() -> None:
     assert len(p1.splitlines()) > 200
 
 
+def test_version_tuple_ordering() -> None:
+    assert rb.parse_version("xe-serve 0.9.0 (commit abcdef123456)") == "0.9.0"
+    assert rb.parse_version("xe-serve 0.14.0") == "0.14.0"
+    assert rb.version_tuple("0.9.0") == (0, 9, 0)
+    assert rb.version_tuple("0.13.0") == (0, 13, 0)
+    assert rb.version_tuple("0.14.0") == (0, 14, 0)
+    assert rb.version_tuple("0.9.0") < rb.version_tuple("0.14.0")
+    assert rb.version_tuple("0.13.0") < rb.version_tuple("0.14.0")
+    assert rb.version_tuple("0.14.0") < rb.version_tuple("1.0.0")
+    assert rb.version_tuple("unknown") == (0, 0, 0)
+
+
 if __name__ == "__main__":
     test_parse_cli_metrics()
     test_estimate_qwen4_vram_capacity_b70()
     test_percentiles_and_delta()
     test_comparison_markdown()
     test_long_prompt_deterministic()
+    test_version_tuple_ordering()
     print("test_xe_release_bench: ALL PASSED")

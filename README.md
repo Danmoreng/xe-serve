@@ -36,7 +36,7 @@ General-purpose inference stacks are built to cover dozens of GPU vendors and ba
 ## What's New in `v0.14.0`
 
 - **Turnkey UX (`xe-serve quickstart`, `[mem-summary]` Issue `#94`, `install.sh --prebuilt`), Elastic KV↔MoE Lending & Hot-Expert Profiles (`--moe-kv-lend 1`, `--moe-hot-profile`):** Auto-detect your Battlemage GPU + RAM for a 3-step copy-paste recipe (`xe-serve quickstart`), inspect exact per-GPU VRAM & host RAM allocation at startup (`[mem-summary]`), install zero-build prebuilt Linux bundles (`./install.sh --prebuilt`), and warm-start low-VRAM MoE cards (`3.72×` faster warm-start prefill & `3.4×` less H2D on `VRAM-cap sim on B70 (11.2 GiB)` for `B580` capacity, `ndiff = 0`, with `-3.4%` decode trade-off when KV lending is active).
-- **180B `Qwen3.8-Flash-Next` (`256K` live on `1× B70`), Gemma-4 12B Dense (`+23.7%` DFlash `ndiff = 0`), & Bandwidth-Breaking Drafting:** First-class `G=12`/`E=512`/`top_k=10` `k8v4` + unified multi-chunk layer-major MoE waves bring **`Qwen3.8-Flash-Next 180B`** (`XeBit3`, `48L`) to **`256K` (`262,144`) context** on one `32 GB` Arc Pro B70 (`4K: 2,418`, `8K: 3,179`, `16K: 3,569`, **`32K: 3,514`**, **`64K: 3,447`**, **`128K: 3,276 tok/s`**, **`250K: 2,267 tok/s`** prefill with `100%` needle recall at `128K` & `250K`, real sampling); unified XMX + `sk8_wgn1` + DFlash graph replay lifts dense `Gemma-4 12B` DFlash `K=4` from `63.6 ->` **`78.7 tok/s`** (`+23.7%`, `ndiff = 0` by default); and block-indexed in-place INT8 draft head (`XE_DFLASH_HEAD_INPLACE=1`) + suffix cascade (`--suffix-draft 8 --dflash`) lift Qwen4 code-edit DFlash-2 from `267.0 ->` **`279.1 tok/s`** (`+4.5%`, `ndiff = 0`).
+- **180B `Qwen3.8-Flash-Next` (`256K` live on `1× B70`), Gemma-4 12B Dense (`+62.5%` DFlash `ndiff = 0`), & Bandwidth-Breaking Drafting:** First-class `G=12`/`E=512`/`top_k=10` `k8v4` single-pass XMX + fused W3A8 MoE + unified layer-major waves bring **`Qwen3.8-Flash-Next 180B`** (`XeBit3`, `48L`) to **`256K` (`262,144`) context** on one `32 GB` Arc Pro B70 (`4K: 2,412`, `8K: 3,230`, `16K: 3,690`, **`32K: 3,619`**, **`64K: 3,649`**, **`128K: 3,496 tok/s`**, **`250K: 3,008 tok/s`** prefill, `33–39 tok/s` decode, `100%` needle recall at `128K` & `250K`, `ndiff = 0` parity, real sampling); unified XMX + `sk8_wgn1` + DFlash graph replay lifts dense `Gemma-4 12B` (`8.82 GiB` VRAM) from `54.3` serial to **`88.3 tok/s`** DFlash `K=4` (`+62.5%`, `n=2` real sampling, `ndiff = 0` by default); and block-indexed in-place INT8 draft head (`XE_DFLASH_HEAD_INPLACE=1`) + suffix cascade (`--suffix-draft 8 --dflash`) lift Qwen4 code-edit DFlash-2 from `267.0 ->` **`279.1 tok/s`** (`+4.5%`, `ndiff = 0`).
 - **1M (`1,048,576`) Single-Card Qwen4 Allocation Fit (`--kv-quant k8v4`) + Native XMX Prefill:** Asymmetric INT8-K / Manifold4b-V KV fits the full `1M` context in `30.30 GiB` VRAM on a single `32 GB` Arc Pro B70 (vs `991K` INT8), with **`4.11×` faster** native XMX prefill vs `v0.14.0`'s scalar fallback (`6–7%` below INT8 prefill across `4K–256K`) and live real-sampled decode of **`154.0 tok/s` (`MTP-K2` @ `505,431` tok) / `109.3 tok/s` (serial @ `505,411` tok)** (`--tp 1 --pp 1 --max-concurrent 1 --no-vision`).
 - **Introducing `XeDraft` (Apache-2.0) + `DSpine B=16` & `m16` Single-Pass Drafting:** Ships the complete open **XeDraft** engine contract (`src/xedraft_contract.hpp`), PyTorch self-distillation trainer & exporter (`tools/xedraft/`, Apache-2.0, block-aligned in-place 32K `lm_head` = `0 B` extra VRAM, engine-as-teacher blueprint), standardized **`DSpine B=16` + single-pass `M = 9..16` XMX projections** across Qwen4, Qwen3.5/3.8, and Gemma-4 (`-12.5%` opt-in `XE_DF_B16=1` draft latency, `+2.3%` E2E), locality-aware **`XE_ADAPTIVE_K_U=1`** with 16-byte device popcount keeping target graph replay ON, independent drafter graph replay on `10–16 GB` cards, HTTP `top_k` cliff fix, and the Day-0 **Nemotron-H + Nemotron-3.5-Lightning DFlash** architecture playbook ([`docs/DRAFTING-ARCHITECTURE.md`](docs/DRAFTING-ARCHITECTURE.md)). *(Trained XeDraft weights are planned next; no XeDraft serving speed is claimed yet.)*
 - **Tier-3 NVMe `XEP3 v1` (`O_DIRECT`) Prefix Cache Spillover (`--prefix-cache-nvme-dir`):** Opt-in bounded-quota NVMe spillover with dual CRC32C checksums and fail-closed identity validation delivers **`3.11×` faster `61K` alternating-session return** vs full re-prefill (`7,848.9 -> 2,521.1 ms`, `99.92%` cached, `exact = True`) at **zero extra host RAM**.
@@ -59,8 +59,11 @@ General-purpose inference stacks are built to cover dozens of GPU vendors and ba
 Measure your own before-and-after upgrade gains with **real model-card sampling** (`temp=1.0, top_p=0.95, top_k=20, seed=42`) across serial, MTP, DFlash-2, long-context `k8v4`/BF16 `S_state`, concurrent HTTP serving, `8K` prefill `p99 TBT` stall, and VRAM/context capacity:
 
 ```bash
-# 1. BEFORE upgrading (on your current v0.13.0 install)
-python3 tools/xe_release_bench.py run \
+# 1. BEFORE upgrading (fetch the bench script while your v0.13.0 binary is still installed)
+git fetch origin
+git show origin/main:tools/xe_release_bench.py > /tmp/xe_release_bench.py
+python3 /tmp/xe_release_bench.py run \
+  --bin ./build/xe-serve \
   --model ~/models/Qwen4-35B-A3B-XeBit4.9 \
   [--dflash ~/models/Qwen4-35B-A3B-Dflash2] \
   --profile standard --out before_v013.json
@@ -81,47 +84,48 @@ python3 tools/xe_release_bench.py compare before_v013.json after_v014.json
 ### Reference `v0.13.0 -> v0.14.0` Receipt (`1× Arc Pro B70`, `Qwen4-35B-A3B-XeBit4.9`, Real Sampling `T=1.0, P=0.95, K=20, seed=42`)
 
 <p align="center">
-  <img src="docs/assets/v014-b70-before-after.png" alt="xe-serve v0.13.0 vs v0.14.0 before/after comparison on 1x Intel Arc Pro B70 (real model-card sampling and exact multi-slot XMX)" width="100%" />
+  <img src="docs/assets/v014-release-overview.png" alt="xe-serve v0.14.0 release highlights on Intel Arc Battlemage (real model-card sampling)" width="100%" />
 </p>
 
 | Scenario | `v0.13.0` | `v0.14.0` | Delta | Notes |
 |---|---:|---:|---:|---|
-| **Serial Decode (sampled)** | `128.94 tok/s` | **`132.09 tok/s`** | **`+2.44%`** | M3 XMX default ON + fast MoE fix |
-| **MTP-K2 Speculative (sampled)** | `173.82 tok/s` | **`174.85 tok/s`** | `+0.59%` | real sampled trajectory (`n=2` code prompt) |
-| **DFlash-2 K=7 Speculative (sampled)** | `170.80 tok/s` | **`183.54 tok/s`** | **`+7.46%`** | `n=2` code prompt (`177.8–189.3`; overlaps MTP) |
-| **Long-Ctx `k8v4` (`1M`-fit)** | unsupported | **`8,883.2` pre / `117.02` dec** | **new** | `18.82 GiB` VRAM (`-440 MiB` vs INT8 @ 8K) |
-| **Long-Ctx BF16 GDN `S_state`** | unsupported | **`9,519.7` pre / `123.80` dec** | **new** | `2.0×` less GDN state VRAM (`60 -> 30 MiB/slot`) |
+| **Serial Decode (sampled)** | `128.94 tok/s` | **`131.82 tok/s`** | **`+2.23%`** | M3 XMX default ON + fast MoE fix |
+| **MTP-K2 Speculative (sampled)** | `173.82 tok/s` | **`174.12 tok/s`** | `+0.17%` | real sampled trajectory (`avg 1.93 tok/step`) |
+| **DFlash-2 K=7 Speculative (sampled)** | `170.80 tok/s` | **`183.34 tok/s`** | **`+7.34%`** | real sampled trajectory (`avg 2.41 tok/step`) |
+| **Long-Ctx INT8 (19K)** | `9,480.0 tok/s` | **`9,479.1 tok/s`** | `0.00%` | zero regression; `4K→256K` curve rises to **`11,665 → 7,353 tok/s`** |
+| **Long-Ctx `k8v4` (`1M`-fit)** | unsupported | **`8,997.1` pre / `116.84` dec** | **new** | `18.82 GiB` VRAM (`-440 MiB` vs INT8 @ 8K) |
+| **Long-Ctx BF16 GDN `S_state`** | unsupported | **`9,631.7` pre / `124.32` dec** | **new** | `2.0×` less GDN state VRAM (`60 -> 30 MiB/slot`) |
 | **Concurrent Serve Plain (`C=16`, sampled)** | `453.20 tok/s` | **`515.18 tok/s`** | **`+13.68%`** | exact pointer-table XMX (`16/16` `ndiff=0` on parity check) |
 | **Concurrent Serve Plain (`C=32`, sampled)** | `478.42 tok/s` | **`536.14 tok/s`** | **`+12.06%`** | exact pointer-table XMX (`32/32` `ndiff=0` on parity check) |
 | **Concurrent Serve DFlash Swarm (sampled)** | `282.89 tok/s` (`C=4` max) | **`329.72 tok/s`** (`C=16`) | **`+16.55%`** | unlocks `C=5..16` DFlash swarm (`4×` concurrent slots) |
-| **8K Prefill Decode Stall (`p99 TBT`)** | `118.5 ms` (no slice) | **`12.8 ms`** (`--prefill-layer-slice 2`) | **`9.25×` lower** | worst stall `280.5 -> 18.4 ms` (**`15.2×` lower**) |
+| **8K Prefill Decode Stall (`p99 TBT`)** | `117.0 ms` (no slice) | **`12.3 ms`** (`--prefill-layer-slice 2`) | **`9.54×` lower** | worst stall `278.3 -> 18.8 ms` (**`14.84×` lower**) |
 
 ### Full Context-Depth Scaling Curve (`4K -> 505K` Live on `1× Arc Pro B70`, Real Sampling `T=1.0, P=0.95, K=20`)
 
 <p align="center">
-  <img src="docs/assets/v014-context-scaling-curve.png" alt="xe-serve v0.14.0 full context-depth scaling curve from 4K to 505K on 1x Intel Arc Pro B70 (prefill, speculative DFlash/MTP, and serial decode tok/s under real model-card sampling)" width="100%" />
+  <img src="docs/assets/v014-context-scaling-curve.png" alt="xe-serve v0.14.0 full context-depth scaling curve from 4K to 505K on 1x Intel Arc Pro B70 (Qwen4-35B and 180B Flash-Next prefill and real-sampled decode)" width="100%" />
 </p>
 
-| Prompt Depth | `v0.14.0` INT8 + **DFlash-7** *(Prefill / Spec Decode)* | `v0.14.0` `k8v4` `1M`-fit + **MTP-K2** *(Prefill / Spec Decode)* | `v0.14.0` INT8 **Serial** *(no drafter)* | `v0.14.0` `k8v4` **Serial** *(no drafter)* |
+| Prompt Depth | `v0.14.0` INT8 + **DFlash-7** *(Prefill / Spec Decode)* | `v0.14.0` `k8v4` `1M`-fit + **MTP-K2** *(Prefill / Spec Decode)* | `v0.14.0` INT8 **Serial** *(no drafter)* | `180B` **Flash-Next** `k8v4` *(Prefill / Decode)* |
 |---:|---:|---:|---:|---:|
-| **`~4K` tok** | `10,375` / **`209.36 tok/s`** | `9,926` / **`157.30 tok/s`** | `11,235` / `124.85 tok/s` | `10,491` / `116.96 tok/s` |
-| **`~16K` tok** | `9,997` / **`156.98 tok/s`** | `8,805` / **`174.46 tok/s`** | `10,007` / `121.76 tok/s` | `9,325` / `120.95 tok/s` |
-| **`~31K` tok** | `9,459` / **`171.67 tok/s`** | `8,280` / **`159.79 tok/s`** | `9,440` / `120.30 tok/s` | `8,788` / `118.08 tok/s` |
-| **`~63K` tok** | `8,890` / **`172.73 tok/s`** | `7,746` / **`166.24 tok/s`** | `8,806` / `120.58 tok/s` | `8,235` / `117.36 tok/s` |
-| **`~126K` tok** | `8,176` / **`179.26 tok/s`** | `7,076` / **`139.99 tok/s`** | `8,062` / `119.82 tok/s` | `7,532` / `116.13 tok/s` |
-| **`~253K` tok** | `7,105` / **`168.87 tok/s`** | `6,173` / **`171.31 tok/s`** | `7,002` / `115.70 tok/s` | `6,567` / `113.34 tok/s` |
-| **`~505K` tok** | — *(needs `k8v4` for `1M` fit)* | **`5,008`** / **`154.01 tok/s`** *(live on 1× 32 GB GPU)* | — | `5,325` / `109.32 tok/s` |
+| **`~4K` tok** | **`11,665`** / **`171.8 tok/s`** | **`11,051`** / **`171.8 tok/s`** | `11,525` / `121.5 tok/s` | `2,412` / `35.4 tok/s` |
+| **`~16K` tok** | **`10,203`** / **`141.1 tok/s`** | **`9,552`** / **`169.9 tok/s`** | `10,199` / `119.4 tok/s` | `3,690` / `33.8 tok/s` |
+| **`~32K` tok** | **`9,525`** / **`159.6 tok/s`** | **`8,891`** / **`158.2 tok/s`** | `9,544` / `118.4 tok/s` | `3,619` / `34.4 tok/s` |
+| **`~64K` tok** | **`8,941`** / **`146.9 tok/s`** | **`8,308`** / **`163.0 tok/s`** | `8,955` / `116.8 tok/s` | `3,649` / `33.2 tok/s` |
+| **`~128K` tok** | **`8,357`** / **`170.7 tok/s`** | **`7,742`** / **`151.7 tok/s`** | `8,375` / `116.3 tok/s` | `3,496` / `39.0 tok/s` *(needle ✓)* |
+| **`~256K` tok** | **`7,353`** / **`171.3 tok/s`** | **`6,770`** / **`170.5 tok/s`** | `7,350` / `113.8 tok/s` | `3,008` / `38.9 tok/s` *(250K needle ✓)* |
+| **`~505K` tok** | — *(needs `k8v4` for `1M` fit)* | **`5,008`** / **`154.0 tok/s`** *(live on 1× 32 GB GPU)* | — | — |
 
-### Quality vs Memory Trade-Off: What You Win & What You Lose (`v0.14.0`)
+### Quality vs Memory & Pick Your Battlemage Card (`v0.14.0`)
 
 <p align="center">
-  <img src="docs/assets/v014-quality-vs-efficiency.png" alt="xe-serve v0.14.0 quality vs memory trade-off across KV/state quantization and XeBit weight tiers" width="100%" />
+  <img src="docs/assets/v014-cards-and-quality.png" alt="xe-serve v0.14.0 Battlemage card picker (B570 to 2x B70), VRAM reductions, and KV/weight quality trade-offs" width="100%" />
 </p>
 
 | Precision Setting (`Qwen4-35B-A3B`) | What You WIN | What You LOSE (Full-Vocab KL ↓ vs Exact BF16/FP32) | Top-5 Ref Argmax Hit ↑ | Gate |
 |---|---|---:|---:|---|
 | **`BF16 KV` + `FP32 S_state`** | Zero KV/state quantization loss (`526K` max 1× B70) | `0.0000` (exact reference) | `100.0%` | Reference |
-| **`XE_GDN_SSTATE=bf16`** (opt-in) | **`2.0×` less GDN state VRAM** (`60 -> 30 MiB/slot`), `+5.1%` @ 65K | `0.0154` mean / `0.0950` `p99` | **`99.02%`** | **PASS** (`4/4` depths exact) |
+| **`XE_GDN_SSTATE=bf16`** (opt-in) | **`2.0×` less GDN state VRAM** (`60 -> 30 MiB/slot`, `-960 MiB` @ `C=32`) | `0.0154` mean / `0.0950` `p99` | **`99.02%`** | **PASS** (`4/4` depths exact) |
 | **`--kv-quant int8`** | **`2.0×` less KV VRAM** (`991K` max 1× B70) | `0.0288` dec / `0.2198` `p99` | **`99.02%`** | **PASS** |
 | **`--kv-quant k8v4`** (`v0.14.0`) | **Full `1M` (`1,048,576`) on 1 GPU** (`-60%` KV bytes vs BF16) | `0.0337` dec / **`0.2066` `p99`** *(lower than INT8 on decode split)* | **`98.43%`** | **PASS** (`+0.0048` paired prefill KL vs INT8) |
 | *`manifold_2b` (NC2 control)* | *(Not shipped — negative control)* | `0.0757` mean / `0.4607` `p99` (`2.4×` worse) | `94.62%` | **REJECTED** |
@@ -133,26 +137,18 @@ python3 tools/xe_release_bench.py compare before_v013.json after_v014.json
 | **`XeBit6.1` Ultra** | `6.11 bpw` / `23.66 GiB` | `1× B70` max quality / `2× B60/B70` | **`0.0521`** (`90.5% / 99.7%`) | **`0.1076`** (`92.4% / 99.6%`) |
 | **`XeBit8.6` Max** | `8.56 bpw` / `32.22 GiB` | `2× B60` / `2× B70` (`--tp 2`) | **`0.0319`** (`91.6% / 99.8%`) | **`0.0685`** (`94.1% / 99.5%`) |
 
-### `XeDraft` (Apache-2.0) & Zero-Stall Serving Architecture (`v0.14.0`)
+### Zero-Stall Prefill Streaming (`--prefill-layer-slice 2`)
 
 <p align="center">
-  <img src="docs/assets/v014-xedraft-architecture.png" alt="xe-serve v0.14.0 XeDraft open Apache-2.0 drafter architecture, DSpine B=16, in-place 32K lm_head, and 16B device popcount" width="100%" />
-</p>
-
-<p align="center">
-  <img src="docs/assets/v014-layer-slice-demo.gif" alt="Zero-stall layer-sliced prefill animation: 118.5 ms p99 freeze vs 12.8 ms smooth streaming (9.25x lower stall)" width="100%" />
+  <img src="docs/assets/v014-layer-slice-demo.gif" alt="Zero-stall layer-sliced prefill animation: 117.0 ms p99 freeze vs 12.3 ms smooth streaming (9.54x lower stall)" width="100%" />
 </p>
 
 ### VRAM, Memory & Context Capacity Reductions (`v0.14.0`)
 
-<p align="center">
-  <img src="docs/assets/v014-vram-and-context.png" alt="xe-serve v0.14.0 VRAM, host RAM, interconnect reductions and 1M single-card context leap" width="100%" />
-</p>
-
 | Area | Before (`v0.13.0`) | After (`v0.14.0`) | Benefit |
 |---|---|---|---|
-| **Single-card Qwen4 max context** (`32 GB` B70, `XeBit4.9`) | `526K` (BF16) / `991K` (INT8) | **`1,048,576` (`1M`)** via `--kv-quant k8v4` | Full `1M` context on 1 GPU with native XMX prefill (`10,261 tok/s` @ 8K) |
-| **GDN recurrent `S_state` VRAM** (`Qwen4`) | `60.0 MiB / slot` (FP32) | **`30.0 MiB / slot`** (`XE_GDN_SSTATE=bf16`) | **`2.0×` reduction** (`-480 MiB` @ `C=16`, `-960 MiB` @ `C=32`, `+5.1%` @ 65K) |
+| **Single-card Qwen4 max context** (`32 GB` B70, `XeBit4.9`) | `526K` (BF16) / `991K` (INT8) | **`1,048,576` (`1M`)** via `--kv-quant k8v4` | Full `1M` fit on 1 GPU (`11,051 -> 6,770 tok/s` across `4K->256K`, measured live to `505K`) |
+| **GDN recurrent `S_state` VRAM** (`Qwen4`) | `60.0 MiB / slot` (FP32) | **`30.0 MiB / slot`** (`XE_GDN_SSTATE=bf16`) | **`2.0×` reduction** (`-480 MiB` @ `C=16`, `-960 MiB` @ `C=32`, `4/4` depths exact) |
 | **Cold session prefix retention** (`Qwen4`) | Evicted once Tier-2 RAM fills | **Tier-3 NVMe `XEP3 v1` (`O_DIRECT`)** | Zero extra host RAM; `3.11×` faster `61K` return E2E |
 | **Gemma-4 prefix cache** (dense, no drafter) | Re-prefill after Tier-1 eviction | **Tier-2 COW 1024-pos blocks (default ON)** | Shared immutable blocks; `4.96×` faster `4.8K` restore |
 | **Llama / Qwen dense KV VRAM** (`d128`) | BF16 KV only | **Zero-spill `--kv-quant int8`** | **`2.0×` KV VRAM reduction** on dense Llama/Qwen models |
@@ -161,10 +157,6 @@ python3 tools/xe_release_bench.py compare before_v013.json after_v014.json
 ---
 
 ## Pick Your Card (`v0.14.0`)
-
-<p align="center">
-  <img src="docs/assets/v014-all-cards-v013-vs-v014.png" alt="xe-serve v0.13.0 vs v0.14.0 across Intel Arc Battlemage card tiers (B570, B580, Pro B50, Pro B60, Pro B70)" width="100%" />
-</p>
 
 Full measured tables, copy-paste recipes, and honest claim boundaries live in **[`docs/HARDWARE-SETUP-GUIDE.md`](docs/HARDWARE-SETUP-GUIDE.md)**, **[`docs/QUANTIZATION-TIERS.md`](docs/QUANTIZATION-TIERS.md)**, and **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)**. Peak GDDR6 bandwidths: **B70/B65 `608 GB/s` · B60 & B580 `456 GB/s` · B570 `380 GB/s` · Pro B50 `224 GB/s`**.
 
@@ -247,11 +239,13 @@ xe-serve addon install loop
 
 ### 2. Start the Server (Pick Your Hardware Tier)
 ```bash
-# 10–16 GB Arc (B570 / B580 / Pro B50) — auto MoE cache + 1207 MTP (add --moe-host-gb 4 on 16 GB RAM PCs)
+# 10–16 GB Arc (B570 / B580 / Pro B50) — auto MoE cache + warm hot-expert profile + 1207 MTP
+# (add --moe-host-gb 4 and use ngram_lm4_row128.bin on 16 GB RAM PCs)
 xe-serve serve \
   --model ~/models/Qwen4-35B-A3B-XeBit4.3 \
   --ngram-table ~/models/Qwen4-35B-A3B-PLE/ngram_int8_row128.bin \
-  --moe-cache-slots auto --mtp-k 2 --kv-quant int8 --max-seq 131072 --no-vision --port 8000
+  --moe-cache-slots auto --moe-hot-profile ~/.cache/xe-serve/qwen4.xeh1 \
+  --mtp-k 2 --kv-quant int8 --max-seq 131072 --no-vision --port 8000
 
 # 1x Arc Pro B60 (24 GB) — resident XeBit4.3 + 1207 MTP K=3 + zero-stall layer-sliced prefill
 xe-serve serve \
@@ -259,18 +253,25 @@ xe-serve serve \
   --ngram-table ~/models/Qwen4-35B-A3B-PLE/ngram_int8_row128.bin \
   --max-concurrent 4 --mtp-k 3 --prefill-layer-slice 2 --max-seq 131072 --port 8000
 
-# 1x Arc Pro B70 (32 GB) — daily driver: DFlash-2 swarm + zero-stall prefill + Tier-3 NVMe spillover
+# 1x Arc Pro B70 (32 GB) — low-latency coding (C=1..4): DFlash-2 + zero-stall prefill + NVMe spillover
+# (for peak C=16..32 aggregate throughput, drop --dflash and use --max-concurrent 16 or 32)
 XE_GDN_SSTATE=bf16 xe-serve serve \
   --model ~/models/Qwen4-35B-A3B-XeBit4.9 \
   --ngram-table ~/models/Qwen4-35B-A3B-PLE/ngram_int8_row128.bin \
-  --dflash --dflash-k 7 --max-concurrent 16 --kv-quant int8 --max-seq 262144 \
+  --dflash --dflash-k 7 --max-concurrent 4 --kv-quant int8 --max-seq 262144 \
   --prefill-layer-slice 2 --prefix-cache-nvme-dir ~/cache/xe-nvme --prefix-cache-nvme-gb 64 --port 8000
 
-# 1x Arc Pro B70 (32 GB) — full 1M (1,048,576) single-card context with native XMX k8v4 prefill
+# 1x Arc Pro B70 (32 GB) — full 1M (1,048,576) single-card context fit with native XMX k8v4 prefill
 xe-serve serve \
   --model ~/models/Qwen4-35B-A3B-XeBit4.9 \
   --ngram-table ~/models/Qwen4-35B-A3B-PLE/ngram_int8_row128.bin \
   --kv-quant k8v4 --max-seq 1048576 --no-vision --max-concurrent 1 --port 8000
+
+# 1x Arc Pro B70 (32 GB, 64 GB host RAM) — 180B Qwen3.8-Flash-Next at 256K context (3.0K–3.7K prefill)
+xe-serve serve \
+  --model ~/models/Qwen3.8-Flash-Next-XeBit3 \
+  --moe-cache-slots auto --moe-host-gb 46.1 --moe-hot-profile ~/.cache/xe-serve/fn180.xeh1 \
+  --kv-quant k8v4 --max-seq 262144 --no-vision --no-mtp --prefill-chunk 4096 --port 8000
 
 # 2x Arc Pro B70 (64 GB) — TP=2 + INT8 prefill collectives (+9.4% P2P / +14.3% Host-USM)
 xe-serve serve \

@@ -583,6 +583,7 @@ def check_release_claim_and_sha_hygiene():
     sha_targets = [
         ("README.md", open(f"{ROOT}/README.md").read()),
         (f"docs/AGENT-UPGRADE-v{ver}.md", open(f"{ROOT}/docs/AGENT-UPGRADE-v{ver}.md").read() if os.path.exists(f"{ROOT}/docs/AGENT-UPGRADE-v{ver}.md") else ""),
+        ("docs/HARDWARE-SETUP-GUIDE.md", open(f"{ROOT}/docs/HARDWARE-SETUP-GUIDE.md").read() if os.path.exists(f"{ROOT}/docs/HARDWARE-SETUP-GUIDE.md") else ""),
         ("CHANGELOG.md (top release)", top_cl),
     ]
     for label, text in sha_targets:
@@ -590,6 +591,26 @@ def check_release_claim_and_sha_hygiene():
             val = found_sha[0] or found_sha[1]
             if val and val != pack_sha:
                 bad.append(f"{label}: stale kernel-pack SHA {val[:12]}... (expected {pack_sha[:12]}...)")
+
+    # 1b. Verify backticked repo paths in active release docs actually exist on disk
+    path_pat = re.compile(r'`((?:src|tools|tests|kernels|docs)/[A-Za-z0-9_./-]+)`')
+    for label, text in [
+        ("README.md", open(f"{ROOT}/README.md").read()),
+        ("AGENTS.md", open(f"{ROOT}/AGENTS.md").read()),
+        (f"docs/AGENT-UPGRADE-v{ver}.md", open(f"{ROOT}/docs/AGENT-UPGRADE-v{ver}.md").read() if os.path.exists(f"{ROOT}/docs/AGENT-UPGRADE-v{ver}.md") else ""),
+        ("CHANGELOG.md (top release)", top_cl),
+    ]:
+        for ln, line in enumerate(text.splitlines(), 1):
+            for pm in path_pat.finditer(line):
+                relp = pm.group(1)
+                if any(c in relp for c in "*<>"):
+                    continue
+                fullp = os.path.join(ROOT, relp)
+                if relp.endswith("/"):
+                    if not os.path.isdir(fullp):
+                        bad.append(f"{label}:{ln}: missing repo dir `{relp}`")
+                elif not os.path.exists(fullp):
+                    bad.append(f"{label}:{ln}: missing repo file `{relp}`")
 
     # 2. Check no greedy headline tok/s and explicit VRAM-cap sim labeling in active docs
     greedy_guard = re.compile(r'ndiff|parity|exact|NEVER|strictly|archival|retracted|fallback|verify', re.IGNORECASE)
