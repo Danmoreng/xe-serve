@@ -1143,7 +1143,7 @@ kernel void NAME(global const float* X_rot, global const uint* W_base, global co
                  const int N, const int K) { \
     local float slm_part[8][M_VAL][2][16]; \
     HF_DECODE_BODY(M_VAL, 8, ushort8, intel_sub_group_block_read_us8, fwht128_sg16, 7, \
-                   HF_BF16_OUT, HF_DECODE_PREPARE_ROTATED, HF_DECODE_READ_SUM, TILE_N, M_VAL > 1) \
+                   HF_BF16_OUT, HF_DECODE_PREPARE_ROTATED, HF_DECODE_READ_SUM, TILE_N, 1) \
 }
 
 #define DEFINE_HF_DECODE_SAVED_SUM(NAME, M_VAL) \
@@ -1158,7 +1158,6 @@ kernel void NAME(global const float* X_rot, global const float* X_sum, global co
 
 DEFINE_HF_DECODE_SAVED_SUM(hf_decode_rotated_sum_m3, 3)
 
-DEFINE_HF_DECODE_ROTATED(hf_decode_rotated_m1, 1, 32)
 DEFINE_HF_DECODE_ROTATED(hf_decode_rotated_m3, 3, 32)
 DEFINE_HF_DECODE_ROTATED(hf_decode_rotated_m4, 4, 32)
 DEFINE_HF_DECODE_ROTATED(hf_decode_rotated_m4_n16, 4, 16)

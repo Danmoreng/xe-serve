@@ -390,13 +390,11 @@ private:
     friend class Qwen3HybridTPGroup;
     friend class Qwen3DFlash2Drafter;
     bool exact_verify_ = false;
+    bool gpu_mtp_commit_ = false;
+    bool prune_mtp_catchup_ = false;
     int verify_prerot_min_cols_ = 0;
-    int serial_prerot_min_cols_ = 0;
-    bool serial_fuse_norm_rotate_ = false;
-    bool fuse_verify_norm_ = false;
     ze_kernel_handle_t k_verify_rotate_ = nullptr;
     ze_kernel_handle_t k_verify_norm_rotate_ = nullptr;
-    ze_kernel_handle_t k_serial_rotated_ = nullptr;
     ze_kernel_handle_t k_verify_rotated_[2]{};
     ze_kernel_handle_t k_verify_rotated_m4_n16_ = nullptr;
     void* d_verify_rotated_ = nullptr;

@@ -90,10 +90,10 @@ TARGETS = [
      )),
     ("hf_int4_kernels", "hf_int4_kernels.cl",
      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
-     81, True, None),
+     80, True, None),
     ("hf_int4_kernels_decode128", "hf_int4_kernels.cl",
      "-cl-std=CL3.0 -cl-mad-enable",
-     81, False, (
+     80, False, (
          "hf_decode_fused", "hf_decode_rotated", "hf_moe_pair", "fused_fwht",
          "hf_moe_bucket", "hf_moe_rotate", "hf_moe_tile",
          "hf_moe_actq16_scatter", "hf_moe_dpas_tile",

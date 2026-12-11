@@ -381,37 +381,31 @@ Qwen3HybridEngine::Qwen3HybridEngine(L0Runtime& l0, const std::string& kernel_di
     : l0_(l0), max_seq_(max_seq), kv_quant_(kv_quant), shard_(shard), model_dir_(model_dir), mtp_weights_path_(mtp_weights_path) {
     auto t0 = std::chrono::steady_clock::now();
     exact_verify_ = env_flag_on("XE_Q3_VERIFY_EXACT");
-    if (exact_verify_ && shard_.size != 1)
-        throw std::runtime_error("XE_Q3_VERIFY_EXACT requires one GPU");
+    verify_prerot_min_cols_ = (int)env_int("XE_Q3_VERIFY_PREROT_MIN_COLS", 0, 0, INT32_MAX);
+    greedy_mtp_vocab_ = (int)env_int("XE_Q3_MTP_DRAFT_VOCAB", 0, 0, INT32_MAX);
+    gpu_mtp_commit_ = env_flag_on("XE_Q3_GPU_MTP_COMMIT");
+    prune_mtp_catchup_ = env_flag_on("XE_Q3_MTP_PRUNE_CATCHUP");
+    if (verify_prerot_min_cols_ != 0 && !exact_verify_)
+        throw std::runtime_error("XE_Q3_VERIFY_PREROT_MIN_COLS requires XE_Q3_VERIFY_EXACT=1");
     load_kernels(kernel_dir);
     load_config_and_weights(model_dir, kernel_dir);
     alloc_scratch_and_kv(prefill_chunk, auto_vram_bytes);
-    verify_prerot_min_cols_ = (int)env_int("XE_Q3_VERIFY_PREROT_MIN_COLS", 0, 0, INT32_MAX);
-    serial_prerot_min_cols_ = (int)env_int("XE_Q3_SERIAL_PREROT_MIN_COLS", 0, 0, INT32_MAX);
     const bool fuse_norm_rotate = env_flag_on("XE_Q3_VERIFY_FUSE_NORM_ROT");
     const bool save_m3_sums = env_flag_on("XE_Q3_VERIFY_M3_SAVED_SUMS");
     const bool narrow_verify_m4 = env_flag_on("XE_Q3_VERIFY_M4_NARROW");
-    fuse_verify_norm_ = fuse_norm_rotate;
-    serial_fuse_norm_rotate_ = serial_prerot_min_cols_ != 0 && env_flag_on("XE_Q3_SERIAL_FUSE_NORM_ROT");
-    if ((verify_prerot_min_cols_ != 0 || serial_prerot_min_cols_ != 0) && shard_.size == 1) {
+    if (verify_prerot_min_cols_ != 0) {
         k_verify_rotate_ = l0_.get_kernel(mod_dec_, "hf_moe_rotate_had128");
-        if (serial_prerot_min_cols_ != 0) {
-            k_serial_rotated_ = l0_.get_kernel(mod_dec_, "hf_decode_rotated_m1");
+        k_verify_rotated_[0] = l0_.get_kernel(mod_dec_, "hf_decode_rotated_m3");
+        k_verify_rotated_[1] = l0_.get_kernel(mod_dec_, "hf_decode_rotated_m4");
+        if (narrow_verify_m4) {
+            k_verify_rotated_m4_n16_ = l0_.get_kernel(mod_dec_, "hf_decode_rotated_m4_n16");
         }
-        if (verify_prerot_min_cols_ != 0) {
-            k_verify_rotated_[0] = l0_.get_kernel(mod_dec_, "hf_decode_rotated_m3");
-            k_verify_rotated_[1] = l0_.get_kernel(mod_dec_, "hf_decode_rotated_m4");
-            if (narrow_verify_m4) {
-                k_verify_rotated_m4_n16_ = l0_.get_kernel(mod_dec_, "hf_decode_rotated_m4_n16");
-            }
-        }
-        if (local_.H == 2560 && ((verify_prerot_min_cols_ != 0 && fuse_norm_rotate) || serial_fuse_norm_rotate_)) {
+        if (fuse_norm_rotate) {
             k_verify_norm_rotate_ = l0_.get_kernel(mod_gdn_, "qwen3_rmsnorm_1pw_fwht128_fp32");
         }
         const int max_k = std::max({local_.H, local_.I, local_.q_n(), local_.hv_d()});
-        const int rows = verify_prerot_min_cols_ != 0 ? 4 : 1;
-        d_verify_rotated_ = l0_.alloc_device((size_t)rows * max_k * sizeof(float), 64);
-        if (verify_prerot_min_cols_ != 0 && save_m3_sums) {
+        d_verify_rotated_ = l0_.alloc_device((size_t)4 * max_k * sizeof(float), 64);
+        if (save_m3_sums) {
             k_verify_rotate_sum_ = l0_.get_kernel(mod_dec_, "hf_moe_rotate_sum_had128");
             k_verify_rotated_sum_m3_ = l0_.get_kernel(mod_dec_, "hf_decode_rotated_sum_m3");
             d_verify_act_sums_ = l0_.alloc_device((size_t)3 * ((max_k + 15) / 16) * sizeof(float), 64);
@@ -419,11 +413,10 @@ Qwen3HybridEngine::Qwen3HybridEngine(L0Runtime& l0, const std::string& kernel_di
     }
     reset_state();
     if (cfg_.has_mtp && shard_.rank == 0) ensure_lm_head_i8();
-    greedy_mtp_vocab_ = (int)env_int("XE_Q3_MTP_DRAFT_VOCAB", 0, 0, cfg_.vocab_size);
     if (greedy_mtp_vocab_ != 0) {
-        if (greedy_mtp_vocab_ % 128 != 0 || shard_.size != 1 || !cfg_.has_mtp || !lm_head_i8_w_) {
-            throw std::runtime_error("XE_Q3_MTP_DRAFT_VOCAB requires single-GPU native MTP with an INT8 draft head "
-                                     "and a vocabulary prefix that is a multiple of 128");
+        if (greedy_mtp_vocab_ > cfg_.vocab_size || greedy_mtp_vocab_ % 128 != 0 || !cfg_.has_mtp || !lm_head_i8_w_) {
+            throw std::runtime_error("XE_Q3_MTP_DRAFT_VOCAB requires native MTP with an INT8 draft head "
+                                     "and a prefix within the vocabulary that is a multiple of 128");
         }
         std::printf("[qwen3_mtp] Greedy draft head scans %d/%d vocabulary rows\n", greedy_mtp_vocab_, cfg_.vocab_size);
     }
@@ -644,16 +637,25 @@ void Qwen3HybridEngine::load_config_and_weights(const std::string& model_dir,
         throw std::runtime_error("Unsupported Qwen3Hybrid geometry for compiled kernels (ADR-006)");
     }
 
+    const Q3QuantHeader qh = q3_validate_quant_config(root);
+    const bool shared_kv = env_flag_on("XE_Q3_VERIFY_SHARED_KV");
     const bool paired_heads = env_flag_on("XE_Q3_VERIFY_SHARED_KV_2X2");
-    if (paired_heads || env_flag_on("XE_Q3_VERIFY_SHARED_KV")) {
+    const bool shared_kv_4b = (shared_kv && cfg_.num_heads == 16) || paired_heads;
+    if (exact_verify_ || gpu_mtp_commit_ || prune_mtp_catchup_ || greedy_mtp_vocab_ != 0 || shared_kv_4b) {
+        const bool qwen35_4b_xebit4 = qh.layout == "xe2_dpas_native_v1" &&
+            cfg_.num_layers == 32 && cfg_.hidden_size == 2560 && cfg_.intermediate_size == 9216 &&
+            cfg_.num_heads == 16 && cfg_.num_kv_heads == 4 && cfg_.vocab_size == 248320 &&
+            cfg_.tie_word_embeddings;
+        if (!qwen35_4b_xebit4 || shard_.size != 1)
+            throw std::runtime_error("Qwen3.5-4B MTP and Verify opt-ins require a native XeBit4 checkpoint on one GPU");
+    }
+
+    if (shared_kv || paired_heads) {
         if (kv_quant_ != Q3KvQuant::Bf16 || shard_.size != 1) {
             throw std::runtime_error("XE_Q3_VERIFY_SHARED_KV=1 requires BF16 KV on one GPU");
         }
         if ((cfg_.num_heads != 16 && cfg_.num_heads != 24) || cfg_.num_kv_heads != 4 || cfg_.head_dim != 256) {
             throw std::runtime_error("XE_Q3_VERIFY_SHARED_KV=1 requires Q=16 or 24, KV=4, head_dim=256");
-        }
-        if (paired_heads && cfg_.num_heads != 16) {
-            throw std::runtime_error("XE_Q3_VERIFY_SHARED_KV_2X2=1 requires Q=16, KV=4, head_dim=256");
         }
         try {
             auto module = l0_.load_module(kernel_dir, "qwen3_verify_shared_kv");
@@ -687,7 +689,6 @@ void Qwen3HybridEngine::load_config_and_weights(const std::string& model_dir,
     c_qkv_ = local_.c_qkv();
 
     // Fail-closed quantization_config validation (DNR-014 + ADR-006 + ADR-007 XeBit3/XeBit3.6m)
-    const Q3QuantHeader qh = q3_validate_quant_config(root);
     const auto& qc = root.at("quantization_config");
     const int default_bits = qh.default_bits;
     const int default_hb = qh.default_had_block;
@@ -1153,7 +1154,7 @@ void Qwen3HybridEngine::alloc_scratch_and_kv(int prefill_chunk, uint64_t auto_vr
         h_mtp_tok_       = static_cast<int*>(l0_.alloc_host(64, 64));
         h_mtp_pos_       = static_cast<int*>(l0_.alloc_host(64, 64));
         h_mtp_out_       = static_cast<int*>(l0_.alloc_host(64, 64));
-        if (shard_.size == 1 && env_flag_on("XE_Q3_GPU_MTP_COMMIT")) {
+        if (gpu_mtp_commit_) {
             h_mtp_chain_ = std::construct_at(static_cast<MtpChainIo*>(l0_.alloc_host(sizeof(MtpChainIo), 64)));
             d_mtp_chain_tokens_ = static_cast<int*>(l0_.alloc_device(kMtpChainRows * sizeof(int), 64));
             d_mtp_chain_positions_ = static_cast<int*>(l0_.alloc_device(sizeof(h_mtp_chain_->draft_positions), 64));
@@ -1179,6 +1180,10 @@ void Qwen3HybridEngine::alloc_scratch_and_kv(int prefill_chunk, uint64_t auto_vr
             if (!table.empty()) {
                 k_gdn_conv_commit_layers_ = l0_.get_kernel(mod_gdn_, "qwen3_gdn_conv_commit_layers");
                 k_gdn_step_commit_layers_ = l0_.get_kernel(mod_gdn_, "qwen3_gdn_step_commit_layers");
+                for (auto k : {k_gdn_conv_commit_layers_, k_gdn_step_commit_layers_}) {
+                    ze_check(zeKernelSetIndirectAccess(k, ZE_KERNEL_INDIRECT_ACCESS_FLAG_DEVICE),
+                             "zeKernelSetIndirectAccess(q3 GDN commit)");
+                }
                 gdn_commit_layer_count_ = (uint32_t)table.size();
                 const size_t table_bytes = table.size() * sizeof(table[0]);
                 d_gdn_commit_layers_ = l0_.alloc_device(table_bytes, 64);
@@ -1357,14 +1362,9 @@ void Qwen3HybridEngine::launch_dense_linear(const Q3PackedLinear& lin, void* x, 
     const Q3LinearPlan plan = simt_verify ? Q3LinearPlan{Q3Gemm::SimtPerRow, 0, M}
                                         : q3_plan_linear(M, lin.bits, lin.K, max_decode_batch_, verify_w4a8_, use_dpas_m1_);
 
-    if (plan.kind == Q3Gemm::SimtPerRow && k_verify_rotate_ && lin.bits == 4 && lin.had_block == 128) {
-        ze_kernel_handle_t rotated = nullptr;
-        if (M == 1 && lin.N >= serial_prerot_min_cols_) {
-            rotated = k_serial_rotated_;
-        } else if (simt_verify && (M == 3 || M == 4) && lin.N >= verify_prerot_min_cols_) {
-            rotated = k_verify_rotated_[M - 3];
-        }
-        if (rotated && M == 3 && k_verify_rotate_sum_) {
+    if (simt_verify && k_verify_rotate_ && (M == 3 || M == 4) &&
+        lin.bits == 4 && lin.had_block == 128 && lin.N >= verify_prerot_min_cols_) {
+        if (M == 3 && k_verify_rotate_sum_) {
             l0_.launch(k_verify_rotate_sum_, 1, (uint32_t)M, 1, 128, 1, 1,
                        x, signs, d_verify_rotated_, d_verify_act_sums_, lin.K);
             l0_.launch(k_verify_rotated_sum_m3_, (uint32_t)((lin.N + 31) / 32), 1, 1, 128, 1, 1,
@@ -1372,12 +1372,10 @@ void Qwen3HybridEngine::launch_dense_linear(const Q3PackedLinear& lin, void* x, 
                        lin.bias_corr, out, lin.N, lin.K);
             return;
         }
-        if (rotated) {
-            l0_.launch(k_verify_rotate_, 1, (uint32_t)M, 1, 128, 1, 1,
-                       x, signs, d_verify_rotated_, lin.K);
-            launch_rotated_projection(rotated, lin, out);
-            return;
-        }
+        l0_.launch(k_verify_rotate_, 1, (uint32_t)M, 1, 128, 1, 1,
+                   x, signs, d_verify_rotated_, lin.K);
+        launch_rotated_projection(k_verify_rotated_[M - 3], lin, out);
+        return;
     }
 
     if (plan.kind == Q3Gemm::SimtPerRow) {
@@ -1700,14 +1698,12 @@ void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm
         return (int64_t)lin.K * bound <= (int64_t)INT32_MAX;
     };
 
-    const bool serial_rotate_norm = M == 1 && serial_fuse_norm_rotate_ && k_serial_rotated_;
-    const bool verify_rotate_norm = simt_verify && (M == 3 || M == 4) && fuse_verify_norm_;
-    const auto norm_projection = serial_rotate_norm ? k_serial_rotated_ :
-                                 verify_rotate_norm ? k_verify_rotated_[M - 3] : nullptr;
+    const auto norm_projection = simt_verify && k_verify_norm_rotate_ && (M == 3 || M == 4)
+                               ? k_verify_rotated_[M - 3] : nullptr;
     const auto can_rotate_norm = [&](const Q3PackedLinear& lin) {
-        return norm_projection && k_verify_norm_rotate_ && lin.K == H &&
+        return norm_projection && lin.K == H &&
                lin.bits == 4 && lin.had_block == 128 &&
-               lin.N >= (serial_rotate_norm ? serial_prerot_min_cols_ : verify_prerot_min_cols_);
+               lin.N >= verify_prerot_min_cols_;
     };
 
     for (int l = 0; l < cfg_.num_layers; ++l) {
@@ -2394,12 +2390,11 @@ void Qwen3HybridEngine::enqueue_mtp_body(int M, int num_splits, bool from_target
                d_q_, d_gate_, mtp_layer_.k_cache, mtp_layer_.v_cache, Hq, Hkv, cfg_.rms_norm_eps);
 
     // Every catchup row contributes K/V, but only the last hidden row seeds the next draft.
-    static const bool prune_catchup = env_flag_on("XE_Q3_MTP_PRUNE_CATCHUP");
     // The W8 drafter uses the same integer projection chain at M=1 and M<=4.
     // Keep the original row count for W4 drafters, which select different matmul paths.
     const bool exact_catchup = mtp_layer_.attn_o_proj.bits == 8 && mtp_layer_.mlp_gate_up.bits == 8 &&
                                mtp_layer_.mlp_down.bits == 8;
-    const int first = prune_catchup && exact_catchup && from_target_h && compute_lm_head &&
+    const int first = prune_mtp_catchup_ && exact_catchup && from_target_h && compute_lm_head &&
                       M <= kMtpChainRows && M <= max_decode_batch_ ? M - 1 : 0;
     const void* query = row_ptr(d_q_, first, Hq * D);
     const void* gate = row_ptr(d_gate_, first, Hq * D);

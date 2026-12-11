@@ -63,7 +63,7 @@ From our multi-model hardware, math, and training audits (`v0.14.0`):
 
 With the official one-layer MTP sidecar, `--mtp-k 2` and `--mtp-k 3` verify three and four rows in a full round. `XE_Q3_VERIFY_EXACT=1` uses the serial SIMT arithmetic for Verify on one GPU. Keep the target head, checkpoint, and sampling parameters fixed when comparing K=0 and MTP.
 
-The following opt-ins are independent of the on-disk checkpoint layout. Build the `qwen3_gdn`, `qwen3_verify_shared_kv`, `hf_int4_kernels`, and `hf_int4_kernels_decode128` modules from the same revision before enabling them.
+This recipe uses the native Qwen3.5-4B XeBit4 checkpoint. Its decoder projections use 4-bit weights, with about 6.04 effective bits per weight including the tied BF16 embedding and LM head. Build the `qwen3_gdn`, `qwen3_verify_shared_kv`, `hf_int4_kernels`, and `hf_int4_kernels_decode128` modules from the same revision before enabling these opt-ins.
 
 ```bash
 ONLY_STEMS=qwen3_gdn,qwen3_verify_shared_kv,hf_int4_kernels,hf_int4_kernels_decode128 \
@@ -76,7 +76,7 @@ export XE_Q3_VERIFY_M3_SAVED_SUMS=1 XE_Q3_VERIFY_M4_NARROW=1
     --mtp-k 2 --kv-quant bf16 --temp 0 --max-tokens 128 --prompt "Explain binary search."
 ```
 
-The shared-KV flag requires BF16 KV on one GPU. The limited vocabulary applies to greedy draft proposals. Verify still uses the full target vocabulary. Catchup pruning applies to one to four rows with the native W8 drafter. It writes every row's K/V entries and runs the rest of the draft layer for the final row.
+The shared-KV flag requires BF16 KV on one GPU. The vocabulary prefix applies to greedy draft proposals. Verify uses the full target vocabulary. Catchup pruning uses the native MTP sidecar's runtime INT8 projections to preserve row arithmetic. It writes every row's K/V entries and runs the rest of the draft layer for the final row.
 
 ---
 
