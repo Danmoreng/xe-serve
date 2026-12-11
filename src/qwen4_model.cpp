@@ -4388,7 +4388,7 @@ void Qwen4Engine::launch_qsa_topk512(void* scores, void* positions, void* sel, i
 }
 
 void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M, int bucket, void* x_prerot,
-                             const Q4QsaChunkShape& chunk, bool exact_m1, int row0) {
+                             const Q4QsaChunkShape& chunk, bool exact_m1, int row0, bool cache_only) {
     auto* positions = static_cast<int*>(d_positions_) + row0;
     const int num_splits = bucket_splits(bucket);
     const bool use_sparse = (bucket >= 2);
@@ -4524,6 +4524,9 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
                    d_idx_qk_, positions, d_inv_freq_, lw.idx_q_ln, d_idx_q_, lw.idx_raw_k_ring,
                    M, cfg_.rms_norm_eps);
     }
+
+    // Prompt-only MTP needs both the KV store and the indexer's pooled and raw keys.
+    if (cache_only) return;
 
     // 3. Attention: keep the chunk at its original size while switching attention modes at the
     // exact dense/sparse boundary. The first dense rows never need index scores or a tile union.
@@ -9538,7 +9541,15 @@ void Qwen4Engine::enqueue_mtp_body(int M, int bucket, bool from_target_h, bool c
     void* rs_a = attn_hc_rot_signs(mtp_layer_, M);
     void* xr_a = launch_hc(mtp_layer_.attn_hc, d_hc_state_, nullptr, nullptr, false, d_mixed_, d_hc_inj_, M, false,
                            rs_a ? d_dense_x_rot_ : nullptr, rs_a);
-    launch_qsa(mtp_layer_, d_mixed_, d_blk_out_, M, bucket, xr_a);
+    // Large text prompt chunks feed the one-layer MTP cache, with no draft requested.
+    // The first actual draft recomputes d_mtp_h_ from freshly verified target hidden
+    // states before any chained draft consumes it. Keep every decode path unchanged.
+    static const bool cache_only_enabled = env_switch("XE_PERF_MTP_CACHE_ONLY", false);
+    const bool cache_only = cache_only_enabled && from_target_h && !compute_lm_head &&
+                            !compute_topk && M > max_decode_batch_ && tp_size_ == 1 && !pp_stage() &&
+                            !loop_.enabled && moe_slots_ == 0 && !mrope_step_active_ && vision_ctx_.spans.empty();
+    launch_qsa(mtp_layer_, d_mixed_, d_blk_out_, M, bucket, xr_a, {}, false, 0, cache_only);
+    if (cache_only) return;
     void* rs_m = mlp_hc_rot_signs(mtp_layer_, M);
     void* xr_m = launch_hc(mtp_layer_.mlp_hc, d_hc_state_, d_blk_out_, d_hc_inj_, true, d_mixed_, d_hc_inj_, M, false,
                            rs_m ? d_moe_x_rot_ : nullptr, rs_m);

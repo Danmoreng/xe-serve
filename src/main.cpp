@@ -4625,12 +4625,8 @@ static int run_qwen4_session(EngineT& engine,
         } catch (...) {}
     }
 
-    // For MTP step 0 right after prefill: we already fed prompt[n_prompt-1] + first_tok into MTP
-    // above, and saved d_mtp_h_! Actually to predict draft[0] for pos=n_prompt from prefill's
-    // target_h[n_prompt-1], we simply run lm_head or re-run 1-token MTP on the first decode step.
-    // Simpler & exact: during decode loop, whenever we have accepted (1 + n_acc) tokens at
-    // [prev_pos .. prev_pos + n_acc], we feed them to MTP on the next draft step.
-    // Right after prefill, d_mtp_h_ holds the MTP post-layer hidden at (n_prompt - 1)!
+    // Prompt ingestion may populate only the MTP caches. Prime the first draft from
+    // the target before chaining any steps that read d_mtp_h_.
     bool have_prefill_mtp_h = use_mtp;
     std::vector<int> last_accepted_toks;
     std::vector<int> last_accepted_pos;
@@ -4696,16 +4692,8 @@ static int run_qwen4_session(EngineT& engine,
             std::vector<std::vector<int>> q_ids(k_want);
             std::vector<std::vector<float>> q_probs(k_want);
 
-            // Draft step 0: if coming straight from prefill, d_mtp_h_ was just updated at (n_prompt - 1)
-            // -> run MTP final mixer on d_mtp_h_ via 1-token draft or feed last_accepted_toks!
-            // Actually, feeding (last_accepted_toks, last_accepted_pos) with from_target_h=true
-            // produces draft_toks[0] directly! Right after prefill, target_h at (n_prompt-1) is at
-            // d_h_pre_mixer_[last_chunk - 1], so handle prefill cleanly by skipping MTP on step 0
-            // (1 serial step) OR even cleaner: always feed the last prompt token + first_tok!
             if (have_prefill_mtp_h) {
-                // Step 0 after prefill: d_mtp_h_ is already at (n_prompt-1) -> predict draft_toks[0]
-                // by running a 1-step serial target first? Wait: even faster — just use 1 serial step
-                // to prime d_h_pre_mixer_[0] (costs 1 step out of 128+ and keeps MTP 100% uniform!).
+                // A serial target step puts the first generated token's state in row zero.
                 have_prefill_mtp_h = false;
                 int next_tok = 0;
                 engine.forward_batch(&cur_tok, &pos, 1, &next_tok, true,
