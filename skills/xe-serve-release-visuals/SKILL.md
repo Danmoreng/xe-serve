@@ -155,7 +155,7 @@ Each major/minor release (`v0.14.0+`) should assemble this compact, non-redundan
 | **6. Animated Streaming / Latency Explainer** (`.mp4` + optional `.gif`) | `1280×720` `30 fps` MP4 | Visually feel zero-stall layer-sliced prefill (`p99 TBT` drop) or instant warm-cache return side by side |
 
 ### Consumer-first release copy mapping
-Draft release copy in `.private/` (untracked) covering four tailored channels — zero dense number-walls, scannable formatting, and explicit asset mapping for every slot:
+Draft release copy in an untracked local directory covering four tailored channels — zero dense number-walls, scannable formatting, and explicit asset mapping for every slot:
 1. **GitHub Release Notes:** Plain-English headline summary → "Why upgrade?" bullets → reproducible `tools/xe_release_bench.py` snippet → collapsible/compact receipts & contributor credits.
 2. **5-post X / social thread:** 1 crisp takeaway + 1 visual or animated video per post, readable on mobile in under 10 seconds per post.
 3. **Community technical post (`r/LocalLLaMA`, `r/IntelArc`):** Respectful, fact-first positioning ("Why a native Level-Zero engine for Arc?"), real-world desktop RAM/VRAM fit (`10–32 GB` VRAM, `16 GB` host RAM), full context curve, honest trade-offs, and copy-paste launch commands.
@@ -165,7 +165,7 @@ Draft release copy in `.private/` (untracked) covering four tailored channels �
 
 ## 5. Repo hygiene for visual scripts and receipts
 
-- Keep raw receipt JSONs, temporary HTML sources, frame directories, and draft social copy under `.private/` (never committed).
+- Keep raw receipt JSONs, temporary HTML sources, frame directories, and draft social copy in a local gitignored directory (never committed).
 - Commit only finished, visually verified public assets under `docs/assets/` and public documentation (`README.md`, `CHANGELOG.md`, `docs/*.md`, `skills/`).
 - Before committing, always run:
 
