@@ -654,7 +654,7 @@ def check_release_claim_and_sha_hygiene():
 
 
 def check_readme_hygiene():
-    """Enforce concise, evergreen README.md: NO changelog / 'What's New' walls (route to CHANGELOG.md)."""
+    """Enforce concise, evergreen README.md & clean release onboarding structure (no changelog walls)."""
     readme_path = f"{ROOT}/README.md"
     text = open(readme_path).read()
     lines = text.splitlines()
@@ -667,11 +667,38 @@ def check_readme_hygiene():
     )
     for m in forbidden_headings.finditer(text):
         bad.append(f"README.md contains changelog/release-delta heading: {m.group(0)!r} (put release deltas in CHANGELOG.md)")
-    if "CHANGELOG.md" not in text:
-        bad.append("README.md must link to CHANGELOG.md")
+    top35 = "\n".join(lines[:35])
+    top50 = "\n".join(lines[:50])
+    if "docs/CASCADIA.md" not in top35:
+        bad.append("README.md must keep the Cascadia multi-PC/Windows/AI-PC signpost within the first 35 lines")
+    if not re.search(r'^##\s+Quick\s+Start\b', top50, re.IGNORECASE | re.MULTILINE):
+        bad.append("README.md must place '## Quick Start' within the first 50 lines (never bury install/launch below walls of text)")
+    for req_token, desc in [
+        ("CHANGELOG.md", "CHANGELOG.md link"),
+        ("xe-serve quickstart", "`xe-serve quickstart` command"),
+        ("xe_release_bench.py report", "optional `xe_release_bench.py report` command"),
+        ("native-hardware-benchmark.yml", "native hardware benchmark issue template link"),
+        ("model-request.yml", "model support request issue template link"),
+    ]:
+        if req_token not in text:
+            bad.append(f"README.md missing required onboarding element: {desc} ({req_token!r})")
+
+    bench_tmpl = f"{ROOT}/.github/ISSUE_TEMPLATE/native-hardware-benchmark.yml"
+    if os.path.exists(bench_tmpl):
+        bt = open(bench_tmpl).read()
+        m_title = re.search(r'^title:\s*(.+)$', bt, re.MULTILINE)
+        if m_title and re.search(r'v\d+\.\d+\.\d+', m_title.group(1)):
+            bad.append(f"native-hardware-benchmark.yml title hardcodes a release version ({m_title.group(1).strip()}); keep it version-agnostic (<version>)")
+
+    cascadia_path = f"{ROOT}/docs/CASCADIA.md"
+    if os.path.exists(cascadia_path):
+        c_lines = open(cascadia_path).read().splitlines()
+        if len(c_lines) > 90:
+            bad.append(f"docs/CASCADIA.md has {len(c_lines)} lines (max 90). Keep it simple, direct, and free of bloat.")
+
     if bad:
-        raise AssertionError("README hygiene failures:\n  " + "\n  ".join(bad))
-    print(f"[PASS] README.md conciseness & zero-changelog gate ({len(lines)}/200 lines)")
+        raise AssertionError("README & onboarding hygiene failures:\n  " + "\n  ".join(bad))
+    print(f"[PASS] README.md, CASCADIA.md & issue-template onboarding gate (README {len(lines)}/200 lines)")
 
 
 if __name__ == "__main__":
