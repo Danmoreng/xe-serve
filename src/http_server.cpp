@@ -1547,7 +1547,7 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
     }
 
     int avail = context - (int)greq.prompt_ids.size();
-    int64_t max_tok64 = avail;
+    int64_t max_tok64 = (cfg.default_max_tokens > 0) ? (int64_t)cfg.default_max_tokens : (int64_t)avail;
     if (!check_optional_number(jbody, "max_completion_tokens", e.message) ||
         !check_optional_number(jbody, "max_tokens", e.message)) return false;
     if (jbody.has("max_completion_tokens") && jbody.at("max_completion_tokens").type == JsonVal::Number) {
@@ -1836,6 +1836,7 @@ std::string build_capabilities_json(const HttpServerConfig& cfg, const Tokenizer
            ",\"model\":" + json_escape(cfg.model_id) +
            ",\"family\":" + json_escape(cfg.model_family) +
            ",\"max_seq\":" + std::to_string(cfg.max_seq) +
+           ",\"default_max_tokens\":" + (cfg.default_max_tokens > 0 ? std::to_string(cfg.default_max_tokens) : std::string("null")) +
            ",\"max_concurrent\":" + std::to_string(cfg.max_concurrent) +
            ",\"tools\":" + (tools ? "true" : "false") +
            ",\"reasoning\":" + (reasoning ? "true" : "false") +
@@ -1915,6 +1916,7 @@ int run_openai_http_server(
               << " | model=" << cfg.model_id
               << " | family=" << cfg.model_family
               << " | max_seq=" << cfg.max_seq
+              << (cfg.default_max_tokens > 0 ? (" | default_max_tokens=" + std::to_string(cfg.default_max_tokens)) : std::string())
               << " | max_concurrent=" << cfg.max_concurrent
               << " | auth=" << (cfg.api_key.empty() ? "none" : "api-key") << "\n"
               << "[http] Endpoints: GET /health, GET /metrics, GET /v1/models, GET /v1/capabilities, "

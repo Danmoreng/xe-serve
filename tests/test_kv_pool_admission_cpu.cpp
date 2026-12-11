@@ -121,7 +121,7 @@ struct SimJob {
 };
 
 struct SimResult {
-    int admitted = 0, finished = 0, refused = 0, exhausted = 0, waits = 0, live_hits = 0, live_dropped = 0;
+    int admitted = 0, finished = 0, refused = 0, exhausted = 0, waits = 0, live_hits = 0, live_dropped = 0, peak_running = 0;
 };
 
 // Scheduler with the engine's admission rule. Prefill writes `chunk` positions per step, decode one.
@@ -176,6 +176,9 @@ SimResult simulate(MockPool& pool, std::deque<SimJob> pending, int chunk, int ma
             active[(size_t)slot] = j;
             pending.pop_front();
             ++r.admitted;
+            int running_now = 0;
+            for (const auto& a : active) if (a) ++running_now;
+            if (running_now > r.peak_running) r.peak_running = running_now;
         }
         for (int s = 0; s < slots; ++s) {
             if (!active[(size_t)s]) continue;
@@ -333,6 +336,27 @@ int main() {
         check(wrong_refusal == 0, "300 random mixes: refused exactly the jobs that cannot fit alone");
         check(unfinished == 0, "300 random mixes: every admitted job finished (no deadlock)");
         (void)live;
+    }
+
+    // Issue #98 regression: with --max-seq 131072, 6 slots, INT8 KV and a 2,305-chunk pool,
+    // clients omitting max_tokens reserve max_seq - prompt and cap concurrency at 2; setting
+    // --default-max-tokens 32768 unlocks 5 concurrent 20K-prompt slots with 0 exhaustion.
+    {
+        const int max_seq = 131072;
+        const int prompt = 20000;
+        MockPool pool_uncapped(int8, 2305, 6);
+        std::deque<SimJob> jobs_uncapped;
+        for (int i = 0; i < 6; ++i) jobs_uncapped.push_back({prompt, max_seq - prompt, {}, -1, 0, 0, false});
+        const SimResult r_uncapped = simulate(pool_uncapped, jobs_uncapped, 4096, max_seq);
+        check(r_uncapped.exhausted == 0 && r_uncapped.finished == 6 && r_uncapped.peak_running <= 3,
+              "Issue #98 baseline: uncapped max_seq - prompt limits concurrency on a 2,305-chunk pool");
+
+        MockPool pool_capped(int8, 2305, 6);
+        std::deque<SimJob> jobs_capped;
+        for (int i = 0; i < 6; ++i) jobs_capped.push_back({prompt, 32768, {}, -1, 0, 0, false});
+        const SimResult r_capped = simulate(pool_capped, jobs_capped, 4096, max_seq);
+        check(r_capped.exhausted == 0 && r_capped.finished == 6 && r_capped.peak_running >= 5,
+              "Issue #98 fix: --default-max-tokens 32768 admits >=5 concurrent 20K-prompt jobs with 0 exhaustion");
     }
 
     std::printf("%d passed, %d failed\n", passes, failures);

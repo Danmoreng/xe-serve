@@ -145,6 +145,9 @@ int main() {
         dur("1h30", 0.0, false, "a trailing number with no unit is rejected");
     }
 
+    check(cli_value("default-max-tokens") == CliValue::Integer,
+          "default-max-tokens is registered as an Integer option for --config");
+
     if (g_fail) {
         std::fprintf(stderr, "\n%d CHECK(S) FAILED\n", g_fail);
         return 1;

@@ -1112,6 +1112,87 @@ int main() {
         with_server(tok, cfg, [](int port) { test_thinking_budget_refused(port, "no reasoning block"); });
     }
 
+    {
+        // Issue #98: --default-max-tokens caps requests that omit max_tokens / max_completion_tokens /
+        // max_output_tokens (or pass null), while explicit client values still override and clamp to avail.
+        HttpServerConfig cfg;
+        cfg.max_seq = 128;
+        cfg.default_max_tokens = 24;
+        with_server(tok, cfg, [&](int port) {
+            // 1. /v1/capabilities reports default_max_tokens.
+            {
+                Client c(port);
+                c.send("GET /v1/capabilities HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+                const std::string r = c.response();
+                check(has(status_of(r), "200"), "default-max-tokens: /v1/capabilities returns 200", status_of(r));
+                check(has(body_of(r), "\"default_max_tokens\":24"),
+                      "default-max-tokens: /v1/capabilities exposes default_max_tokens", body_of(r));
+            }
+            // 2. /v1/chat/completions omitting max_tokens uses default_max_tokens.
+            {
+                const std::string body = R"({"model":"stub","messages":[{"role":"user","content":"a"}]})";
+                const std::string r = request(port, "/v1/chat/completions", body);
+                check(has(status_of(r), "200"), "default-max-tokens: chat without max_tokens returns 200", status_of(r));
+                std::lock_guard lock(g_backend.mu);
+                check(g_backend.last.max_tokens == 24, "default-max-tokens: chat omitted max_tokens uses 24",
+                      std::to_string(g_backend.last.max_tokens));
+            }
+            // 3. /v1/chat/completions with "max_tokens": null also uses default_max_tokens.
+            {
+                const std::string body = R"({"model":"stub","messages":[{"role":"user","content":"a"}],"max_tokens":null})";
+                const std::string r = request(port, "/v1/chat/completions", body);
+                check(has(status_of(r), "200"), "default-max-tokens: chat null max_tokens returns 200", status_of(r));
+                std::lock_guard lock(g_backend.mu);
+                check(g_backend.last.max_tokens == 24, "default-max-tokens: chat null max_tokens uses 24",
+                      std::to_string(g_backend.last.max_tokens));
+            }
+            // 4. Explicit max_tokens and max_completion_tokens override default_max_tokens (and still clamp to avail).
+            {
+                const std::string body = R"({"model":"stub","messages":[{"role":"user","content":"a"}],"max_tokens":50})";
+                const std::string r = request(port, "/v1/chat/completions", body);
+                check(has(status_of(r), "200"), "default-max-tokens: explicit max_tokens returns 200", status_of(r));
+                std::lock_guard lock(g_backend.mu);
+                check(g_backend.last.max_tokens == 50, "default-max-tokens: explicit max_tokens overrides 24",
+                      std::to_string(g_backend.last.max_tokens));
+            }
+            {
+                const std::string body = R"({"model":"stub","messages":[{"role":"user","content":"a"}],"max_completion_tokens":12})";
+                const std::string r = request(port, "/v1/chat/completions", body);
+                check(has(status_of(r), "200"), "default-max-tokens: explicit max_completion_tokens returns 200", status_of(r));
+                std::lock_guard lock(g_backend.mu);
+                check(g_backend.last.max_tokens == 12, "default-max-tokens: explicit max_completion_tokens overrides 24",
+                      std::to_string(g_backend.last.max_tokens));
+            }
+            // 5. /v1/completions and /v1/responses inherit default_max_tokens when omitted.
+            {
+                const std::string body = R"({"model":"stub","prompt":"a"})";
+                const std::string r = request(port, "/v1/completions", body);
+                check(has(status_of(r), "200"), "default-max-tokens: completions without max_tokens returns 200", status_of(r));
+                std::lock_guard lock(g_backend.mu);
+                check(g_backend.last.max_tokens == 24, "default-max-tokens: completions omitted max_tokens uses 24",
+                      std::to_string(g_backend.last.max_tokens));
+            }
+            {
+                const std::string body = R"({"model":"stub","input":"a"})";
+                const std::string r = request(port, "/v1/responses", body);
+                check(has(status_of(r), "200"), "default-max-tokens: responses without max_output_tokens returns 200", status_of(r));
+                std::lock_guard lock(g_backend.mu);
+                check(g_backend.last.max_tokens == 24, "default-max-tokens: responses omitted max_output_tokens uses 24",
+                      std::to_string(g_backend.last.max_tokens));
+            }
+            // 6. When remaining context is smaller than default_max_tokens, clamp to remaining context.
+            {
+                const std::string prompt(120, 'a');
+                const std::string body = std::string(R"({"model":"stub","prompt":")") + prompt + R"("})";
+                const std::string r = request(port, "/v1/completions", body);
+                check(has(status_of(r), "200"), "default-max-tokens: tight prompt clamps to avail", status_of(r));
+                std::lock_guard lock(g_backend.mu);
+                check(g_backend.last.max_tokens == 8, "default-max-tokens: clamped to max_seq - prompt (8)",
+                      std::to_string(g_backend.last.max_tokens));
+            }
+        });
+    }
+
     if (g_failures) {
         std::fprintf(stderr, "test_http_boundary_cpu: %d failure(s)\n", g_failures);
         return 1;
