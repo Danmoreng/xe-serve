@@ -4,7 +4,7 @@
 #pragma once
 // Single source of the release version shown by --version, /health, /v1/capabilities and the
 // update check. Keep in sync with project(VERSION) in CMakeLists.txt.
-#define XE_SERVE_VERSION "0.14.0"
+#define XE_SERVE_VERSION "0.14.1"
 
 // Kernel pack this binary is built for. Keep equal to KERNEL_PACK_VERSION / KERNELS_SHA256 in
 // install.sh (tests/audit_static.py enforces it). The binary does not verify the pack at runtime;

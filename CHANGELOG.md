@@ -6,7 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
-## [Unreleased]
+## [0.14.1] - 2026-12-11
+
+> **Binary-only stability & bugfix release — zero kernel pack rebuild required:** reuses the verified `v0.14.0` 78-file AOT kernel pack (`xe-serve-kernels-v0.14.0.tar.gz`, SHA-256 `bf2708b37bb85fe5dec639e72528fc4a7d181d0c701989f335736b4847f13133`). Existing `v0.14.0` users only need to rebuild or update the `xe-serve` binary (`./install.sh --install-bin`).
 
 ### Added
 - **Server default output cap (`--default-max-tokens N`, closes `#98`):** adds a serve-mode CLI and `--config` option (`src/http_server.{hpp,cpp}`, `src/main.cpp`, `src/cli_config.hpp`) applied to both unified KV-pool admission and generation whenever a `/v1/chat/completions`, `/v1/completions`, or `/v1/responses` request omits `max_tokens` / `max_completion_tokens` / `max_output_tokens` (or passes `null`), preventing clients that omit output caps from reserving `max_seq - prompt` and capping multi-slot concurrency; explicit per-request caps still override and clamp to remaining context. Exposed in `/v1/capabilities`. Regression tests in `tests/test_http_boundary_cpu.cpp`, `tests/test_cli_validation_cpu.cpp`, and `tests/test_kv_pool_admission_cpu.cpp`.
