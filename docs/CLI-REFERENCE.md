@@ -184,6 +184,7 @@ The [Stateful Responses](#stateful-responses) table lists the history and vision
 | `XE_GDN_SSTATE` | Opt-in Qwen4 GDN recurrent state storage dtype: `fp32` (default) or `bf16` (halves state VRAM from `60` to `30 MiB/slot` while keeping FP32 recurrence accumulators). Any other non-empty value fails closed. |
 | `XE_PREFILL_LAYER_SLICE` | Alternative to `--prefill-layer-slice` (`0` = off, `1..40`); strict integer parsing. |
 | `XE_PERF_MTP_CACHE_ONLY` | Qwen4, `0` (default) or `1`. For large text prompt chunks with resident experts on one GPU, populate MTP KV and index state and skip unused attention and expert outputs. Drafting still runs the full layer. |
+| `XE_PERF_PLE_HINT` | Qwen4, `0` (default) or `1`. On one GPU, let the multi-slot scheduler overlap next-chunk n-gram reads with unsliced prefill for a sole active text request with resident experts. Reuse requires matching token IDs and up to two preceding tokens. Can be used with or without MTP. |
 | `XE_PREFIX_CACHE_NVME_DIR`, `XE_PREFIX_CACHE_NVME_GB` | Alternatives to `--prefix-cache-nvme-dir` and `--prefix-cache-nvme-gb` (`1..4096`, default `32`). |
 | `XE_TP_PREFILL_INT8` | Alternative to `--tp-collective-dtype int8` on Qwen4 `--tp 2` (`M > 32` prefill collectives only). |
 | `XE_GEMMA4_PREFIX_CACHE`, `XE_GEMMA4_PREFIX_CACHE_MB` | Controls Gemma-4 Tier-2 COW host prefix cache (default ON when no drafter is active; `0` disables; explicit `1` with a drafter fails closed). |

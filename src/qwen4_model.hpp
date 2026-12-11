@@ -1032,6 +1032,8 @@ public:
     int       prefetch_pos0_ = 0;
     int       prefetch_M_ = 0;
     uint64_t  prefetch_hash_ = 0;
+    bool scheduler_ple_hint_ = false;
+    std::vector<int> prefetch_inputs_;  // preceding two tokens + the chunk for an exact scheduler hit
     struct PrefillPrefetchHint {
         const int* full_prompt = nullptr;
         int full_prompt_len = 0;

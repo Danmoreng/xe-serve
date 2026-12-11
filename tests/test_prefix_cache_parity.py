@@ -39,6 +39,7 @@ success, 1 on any gate failure.
 """
 import argparse
 import json
+import os
 import signal
 import subprocess
 import sys
@@ -99,7 +100,8 @@ SEQUENCE = [
 # ---------------------------------------------------------------------------
 
 class Server:
-    def __init__(self, binary, model, kernels, device, port, extra_args, log_path, max_seq, max_concurrent, mtp_k):
+    def __init__(self, binary, model, kernels, device, port, extra_args, log_path, max_seq, max_concurrent, mtp_k,
+                 env=None):
         cmd = [
             str(binary), "--serve",
             "--model", str(model),
@@ -115,7 +117,7 @@ class Server:
         self.port = port
         self.log_path = Path(log_path)
         self._log = open(self.log_path, "w")
-        self.proc = subprocess.Popen(cmd, stdout=self._log, stderr=subprocess.STDOUT, cwd=str(REPO))
+        self.proc = subprocess.Popen(cmd, stdout=self._log, stderr=subprocess.STDOUT, cwd=str(REPO), env=env)
 
     def wait_ready(self, timeout_s):
         url = f"http://127.0.0.1:{self.port}/health"
@@ -167,9 +169,15 @@ def generate(port, prompt, max_tokens, timeout_s=600):
 
 
 def run_phase(name, args, port, extra_args, logdir):
+    env = None
+    if args.check_prefill_opts:
+        # Force multiple staging-bank swaps even on the short prefix fixtures.
+        extra_args = [*extra_args, "--prefill-chunk", "256", "--prefill-layer-slice", "0"]
+        enabled = "0" if name == "baseline" else "1"
+        env = dict(os.environ, XE_PERF_MTP_CACHE_ONLY=enabled, XE_PERF_PLE_HINT=enabled)
     print(f"\n=== phase '{name}': port {port} {' '.join(extra_args)}")
     srv = Server(args.bin, args.model, args.kernels, args.device, port, extra_args,
-                 Path(logdir) / f"{name}.log", args.max_seq, args.max_concurrent, args.mtp_k)
+                 Path(logdir) / f"{name}.log", args.max_seq, args.max_concurrent, args.mtp_k, env=env)
     try:
         srv.wait_ready(args.load_timeout)
         results = []
@@ -215,7 +223,12 @@ def main():
     ap.add_argument("--evict-mb", type=int, default=250,
                     help="tiny budget for the eviction phase (forces LRU eviction)")
     ap.add_argument("--load-timeout", type=int, default=300)
+    ap.add_argument("--check-prefill-opts", action="store_true",
+                    help="Compare Qwen4 MTP cache-only + PLE prefetch against both off, then test cache reuse "
+                         "and eviction with both on. Uses an extra server on port-base + 3.")
     args = ap.parse_args()
+    if args.check_prefill_opts and (args.mtp_k < 1 or args.max_concurrent < 2):
+        ap.error("--check-prefill-opts requires MTP and at least two scheduler slots")
 
     failures = []
     notes = []
@@ -227,6 +240,17 @@ def main():
         srv_b, base = run_phase("baseline", args, args.port_base, ["--no-prefix-cache"], logdir)
         assert_startup_mode(srv_b, "disabled", "baseline")
         srv_b.stop()
+        if args.check_prefill_opts:
+            srv_p, optimized = run_phase("prefill", args, args.port_base + 3, ["--no-prefix-cache"], logdir)
+            srv_p.stop()
+            assert_startup_mode(srv_p, "disabled", "prefill")
+            if base[0]["prompt_tokens"] < 3 * 256:
+                raise RuntimeError("P1 must span at least three full prefill chunks")
+            for ref, got in zip(base, optimized, strict=True):
+                if not ref["text"] or ref["text"] != got["text"] or ref["prompt_tokens"] != got["prompt_tokens"]:
+                    failures.append(f"Prefill parity: '{ref['label']}' empty or differs with both switches on")
+            # Keep the cache hit timing comparison on the same prefill path.
+            base = optimized
         base_by_label = {}
         for r in base:
             base_by_label.setdefault(r["label"], []).append(r)

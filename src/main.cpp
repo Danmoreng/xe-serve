@@ -3884,6 +3884,20 @@ private:
                     }
                     is_last = (j->prefill_pos + ch == n_prompt);
                     for (int k = 0; k < ch; ++k) pos_buf[k] = j->prefill_pos + k;
+                    if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
+                        // Only issue a hint when this text prompt is the sole active job.
+                        // The normal chunk plan remains authoritative on the next iteration.
+                        if (engine_.scheduler_ple_hint_ && active.size() == 1 && !is_last &&
+                            ch > engine_.max_decode_batch_ && !j->dflash && !j->vision.context.active() &&
+                            j->vision.keys.empty() && engine_.moe_slots_ == 0 && !engine_.has_loop_adapter()) {
+                            const int next_pos = j->prefill_pos + ch;
+                            const int next_m = j->tier2.system_len > 0
+                                ? j->tier2.clamp_chunk_end(next_pos, std::min(eff_chunk, n_prompt - next_pos))
+                                : checkpoint.chunk_size(next_pos, eff_chunk);
+                            if (next_m > engine_.max_decode_batch_)
+                                engine_.set_next_prefill_hint(j->req.prompt_ids.data(), n_prompt, next_pos, next_m);
+                        }
+                    }
                     engine_.forward_batch(&j->req.prompt_ids[j->prefill_pos], pos_buf.data(), ch,
                                           is_last ? &out_tok : nullptr, is_last, nullptr, false);
                 }

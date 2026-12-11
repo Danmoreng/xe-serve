@@ -11,6 +11,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Changed
 
 - Qwen4 can skip the MTP attention and expert outputs that large text prompt chunks discard. Set `XE_PERF_MTP_CACHE_ONLY=1` to opt in on a single GPU with resident experts.
+- Set `XE_PERF_PLE_HINT=1` to let the Qwen4 multi-slot scheduler prepare the next prompt chunk's n-gram embeddings while the GPU processes the current chunk. This applies to one active text request and works independently of the MTP option.
 
 ## [0.14.1] - 2026-12-11
 

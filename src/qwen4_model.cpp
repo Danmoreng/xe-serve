@@ -1658,6 +1658,7 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
     cfg_.hc_lowrank = tc.has("hc_lowrank") ? (int)tc.at("hc_lowrank").as_int() : 256;
     cfg_.num_layers = (int)tc.at("num_hidden_layers").as_int();
     if (layer_end_ < 0) layer_end_ = cfg_.num_layers;
+    scheduler_ple_hint_ = env_switch("XE_PERF_PLE_HINT", false) && tp_size_ == 1 && !pp_stage();
     if (layer_begin_ < 0 || layer_begin_ >= layer_end_ || layer_end_ > cfg_.num_layers) {
         throw std::runtime_error("Fail-closed: pipeline stage layers [" + std::to_string(layer_begin_) + ", " + std::to_string(layer_end_) +
                                  ") outside 0.." + std::to_string(cfg_.num_layers));
@@ -3324,6 +3325,10 @@ void Qwen4Engine::prefetch_next_chunk(PrefillPrefetchHint hint, int M, bool is_v
             if (tid < 0 || tid >= cfg_.vocab_size) { ok = false; break; }
         }
         if (ok) {
+            // PLE hashes use a two-token history across chunk boundaries. Keep a copy
+            // for exact validation even if a different job is admitted between chunks.
+            if (scheduler_ple_hint_)
+                prefetch_inputs_.assign(next_toks - std::min(2, hint.next_pos0), next_toks + hint.next_M);
             ngram_table_.gather_batch_with_embeds(hint.full_prompt, hint.next_pos0, hint.next_M, dst_ple,
                                                   h_embed_tokens_.data(), cfg_.hidden_size,
                                                   dst_emb, dst_pos);
@@ -3343,9 +3348,17 @@ void Qwen4Engine::gather_host_inputs(const int* tok_ids, int pos0, int M, bool c
     check_not_poisoned();
     const HostScope prof(HostPhase::Gather);
     const bool use_vis = vision_ctx_.active();
+    const auto exact_hint = [&] {
+        if (!scheduler_ple_hint_) return true;
+        const int prev = std::min(2, pos0);
+        return pos0 >= 0 && prefetch_inputs_.size() == (size_t)(prev + M) &&
+               (prev == 0 || ((int)token_history_.size() >= pos0 &&
+                std::equal(prefetch_inputs_.begin(), prefetch_inputs_.begin() + prev, token_history_.begin() + (pos0 - prev)))) &&
+               std::equal(prefetch_inputs_.begin() + prev, prefetch_inputs_.end(), tok_ids);
+    };
     if (commit_hist && !use_vis && M > max_decode_batch_ && prefetch_ready_bank_ >= 0 &&
         prefetch_pos0_ == pos0 && prefetch_M_ == M &&
-        prefetch_hash_ == q4_hash_tokens(tok_ids, M)) {
+        prefetch_hash_ == q4_hash_tokens(tok_ids, M) && exact_hint()) {
         if ((int)token_history_.size() < pos0 + M) token_history_.resize((size_t)(pos0 + M), cfg_.eos_token_id);
         std::memcpy(token_history_.data() + pos0, tok_ids, (size_t)M * sizeof(int));
         mrope_step_active_ = false;
@@ -9217,6 +9230,9 @@ void Qwen4Engine::ue_finish_forward(int M, bool is_verify) {
 void Qwen4Engine::forward_batch(const int* tok_ids, const int* positions, int M,
                                 int* out_next_tokens, bool compute_lm_head,
                                 float* dump_last_logits, bool is_verify, bool compute_topk) {
+    // Consume the borrowed prompt pointer on entry, including early exits.
+    const PrefillPrefetchHint hint = next_prefill_hint_;
+    next_prefill_hint_ = {};
     check_not_poisoned();
     eval_prefill_rows_ = 0;
     ue_reset_forward();
@@ -9276,8 +9292,6 @@ void Qwen4Engine::forward_batch(const int* tok_ids, const int* positions, int M,
         }
     }
 
-    const PrefillPrefetchHint hint = next_prefill_hint_;
-    next_prefill_hint_ = {};
     auto t_ts0 = std::chrono::steady_clock::now();
     if (l0_.ts_enabled_) l0_.ts_begin();
     try {
@@ -9524,9 +9538,12 @@ void Qwen4Engine::ts_dump_commit(int n_commit, std::chrono::steady_clock::time_p
 void Qwen4Engine::enqueue_mtp_body(int M, int bucket, bool from_target_h, bool compute_lm_head, bool compute_topk) {
     step_decode_rows_ = q4_step_decode_rows(/*decode_step=*/true, max_decode_batch_);
     const int H = cfg_.hidden_size;
-    l0_.h2d(d_positions_, h_pos_stage_, (size_t)M * sizeof(int));
+    // Recorded decode graphs always bind bank zero. Only large immediate prompt
+    // feeds can use the second bank after the target forward has synchronized.
+    const bool alternate = M > max_decode_batch_ && active_stage_bank_ == 1;
+    l0_.h2d(d_positions_, alternate ? h_pos_prefetch_ : h_pos_stage_, (size_t)M * sizeof(int));
     if (mrope_step_active_) l0_.h2d(d_mrope_pos_, h_mrope_stage_, (size_t)M * 3u * sizeof(int));
-    l0_.h2d(d_emb_in_,    h_emb_stage_, (size_t)M * H * 2);
+    l0_.h2d(d_emb_in_, alternate ? h_emb_prefetch_ : h_emb_stage_, (size_t)M * H * 2);
 
     void* h_src = from_target_h ? d_h_pre_mixer_ : d_mtp_h_;
     int grp = cfg_.mtp_grouped_2048 ? 1 : 0;
@@ -9592,8 +9609,11 @@ void Qwen4Engine::mtp_forward(const int* tok_ids, const int* positions, int M, b
     if (!cfg_.has_mtp || M < 1 || M > max_batch_) {
         throw std::runtime_error("mtp_forward invalid state/M");
     }
-    active_stage_bank_ = 0;
-    if (prefetch_ready_bank_ == 0) prefetch_ready_bank_ = -1; // bank 0 (h_emb_stage_/h_pos_stage_) is overwritten below
+    active_stage_bank_ = (scheduler_ple_hint_ && prefetch_ready_bank_ == 0 && M > max_decode_batch_ &&
+                          from_target_h && !compute_lm_head && !vision_ctx_.active()) ? 1 : 0;
+    if (prefetch_ready_bank_ == active_stage_bank_) prefetch_ready_bank_ = -1;
+    auto* const mtp_pos = cur_pos_stage();
+    auto* const mtp_emb = cur_emb_stage();
     const int H = cfg_.hidden_size;
     const bool use_vis = vision_ctx_.active();
     mrope_step_active_ = use_vis;
@@ -9608,18 +9628,18 @@ void Qwen4Engine::mtp_forward(const int* tok_ids, const int* positions, int M, b
                 }
             }
         }
-        std::memcpy(h_emb_stage_ + (size_t)m * H, src_emb, (size_t)H * 2);
+        std::memcpy(mtp_emb + (size_t)m * H, src_emb, (size_t)H * 2);
         int mp = positions[m] + cfg_.mtp_pos_shift;
         if (mp < 0 || mp >= max_seq_) throw std::runtime_error("mtp_forward position exceeds max_seq");
-        h_pos_stage_[m] = mp;
+        mtp_pos[m] = mp;
         if (use_vis) {
             const auto rp = vision_ctx_.rotary_position(mp);
             std::copy(rp.begin(), rp.end(), h_mrope_stage_ + m * 3);
         }
     }
-    if (use_vis) mrope_pool_prev_ = vision_ctx_.rotary_position(h_pos_stage_[0] & ~3);
-    ensure_slot_kv_capacity(active_slot_, h_pos_stage_[M - 1] + 1);
-    int bucket = depth_bucket(h_pos_stage_[M - 1]);
+    if (use_vis) mrope_pool_prev_ = vision_ctx_.rotary_position(mtp_pos[0] & ~3);
+    ensure_slot_kv_capacity(active_slot_, mtp_pos[M - 1] + 1);
+    int bucket = depth_bucket(mtp_pos[M - 1]);
     if (use_graph_replay_ && !mrope_step_active_ && !from_target_h && M == 1 && compute_lm_head) {
         try {
             if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
