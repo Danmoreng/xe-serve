@@ -1102,8 +1102,9 @@ bool parse_sampling_overrides(const JsonVal& body, const xe2::SamplingParams& de
             err = "top_p must be between 0 and 1 (got " + json_number_text(body.at("top_p")) + ")";
             return false;
         }
+        // Both nucleus filters keep the first candidate before testing the cumulative mass.
+        // Zero therefore selects just the best token, even with an unrestricted vocabulary.
         s.top_p = (float)p;
-        if (s.top_p == 0.0f) s.top_p = 0.01f; // 0 keeps only the most likely token; the sampler needs a positive mass
     }
     const bool explicit_top_k = body.has("top_k") && body.at("top_k").type == JsonVal::Number;
     if (explicit_top_k) {
