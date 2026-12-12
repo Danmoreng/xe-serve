@@ -108,7 +108,7 @@ def test_stream_usage_and_errors() -> None:
 def test_http_scenarios_require_evidence() -> None:
     args = ("xe-serve", [], [])
     sampling = (1, 0.95, 20, 42)
-    with patch.object(rb, "find_free_port", return_value=8080), patch.object(rb.subprocess, "Popen"), \
+    with patch.object(rb, "find_free_port", return_value=8080), patch.object(rb.subprocess, "Popen") as popen, \
             patch.object(rb, "wait_server_ready", return_value=True), patch.object(rb.time, "sleep"), \
             patch.object(rb, "stream_chat_request") as stream:
         stream.side_effect = [{"ok": True}, {"ok": False, "error": "stream failed"}]
@@ -121,6 +121,12 @@ def test_http_scenarios_require_evidence() -> None:
         stream.side_effect = lambda port, prompt, *rest: {
             "ok": True, "first_delta": 1.0, "last_delta": 2.0, "request_start": 3.0}
         assert rb.run_layer_slice_tbt_scenario(*args, 2, *sampling)["status"] == "error"
+        assert popen.call_args.args[0][-2:] == ["--prefill-layer-slice", "2"]
+        # Set the baseline explicitly where available. v0.13 does not recognize this flag.
+        rb.run_layer_slice_tbt_scenario(*args, 0, *sampling, supports_slice=True)
+        assert popen.call_args.args[0][-2:] == ["--prefill-layer-slice", "0"]
+        rb.run_layer_slice_tbt_scenario(*args, 0, *sampling)
+        assert "--prefill-layer-slice" not in popen.call_args.args[0]
         for cold, warm, status in ((1, 10, "error"), (0, 0, "error"), (0, None, "error"), (0, 10, "ok")):
             stream.side_effect = [{"ok": True, "cached_tokens": x, "ttft_ms": 5, "prompt_tokens": 20}
                                   for x in (cold, warm)]
@@ -170,7 +176,9 @@ def test_comparison_markdown() -> None:
     assert "p95 SSE gap n/a -> 0.0 ms" in md
     assert "p95 SSE gap n/a" in rb.build_hardware_report_markdown(before)
     assert "1,048,576" in md
-    assert "8.96x faster" in md
+    assert "8.96x faster" not in md
+    assert "`slice=off`) | 136.2 ms | 136.2 ms | **+0.0%**" in md
+    assert "`slice=2`) | n/a | 15.2 ms | **n/a**" in md
     assert "XEP3 v1" in md
 
     with tempfile.TemporaryDirectory() as td:
@@ -184,11 +192,57 @@ def test_comparison_markdown() -> None:
         assert out_md.is_file() and "`0.13.0` -> `0.14.0`" in out_md.read_text()
 
 
+def test_prefill_comparison_by_slice() -> None:
+    off, sliced = "S6a_tbt_stall_default", "S6b_tbt_stall_layer_slice2"
+    receipt = {
+        "config": {"sampling": "model-card", "temp": 1, "top_p": 0.95, "top_k": 20},
+        "scenarios": {
+            off: {"status": "ok", "slice_layers": 0, "tbt_p99_ms": 120, "tbt_max_ms": 130},
+            sliced: {"status": "ok", "slice_layers": 2, "tbt_p99_ms": 12, "tbt_max_ms": 15},
+        },
+    }
+    same = rb.build_comparison_markdown(receipt, receipt)
+    assert same.count("**+0.0%**") == 2 and "faster" not in same
+    assert "worst: 130.0 ms -> 130.0 ms" in same and "worst: 15.0 ms -> 15.0 ms" in same
+    report = rb.build_hardware_report_markdown(receipt)
+    assert "same build" in report and "120.0 ms -> 12.0 ms" in report
+
+    before = rb.sanitize_receipt_for_public(receipt)
+    before["scenarios"][off]["tbt_p99_ms"] = 60
+    before["scenarios"][sliced].update(tbt_p99_ms=24, tbt_max_ms=30)
+    md = rb.build_comparison_markdown(before, receipt)
+    assert "60.0 ms | 120.0 ms | **+100.0%**" in md
+    assert "24.0 ms | 12.0 ms | **-50.0% (2.00x faster)**" in md
+    for previous, label in (({"status": "unsupported"}, "unsupported"), ({"status": "error"}, "error"),
+                            ({"status": "ok", "tbt_p99_ms": None}, "n/a"),
+                            ({"status": "ok", "slice_layers": 0, "tbt_p99_ms": 120}, "slice mismatch")):
+        before["scenarios"][sliced] = previous
+        assert f"| {label} | 12.0 ms | **n/a**" in rb.build_comparison_markdown(before, receipt)
+        assert f"| 12.0 ms | {label} | **n/a**" in rb.build_comparison_markdown(receipt, before)
+        assert f"60.0 ms -> {label}" in rb.build_hardware_report_markdown(before)
+
+
 def test_long_prompt_deterministic() -> None:
     p1 = rb.make_long_prompt(4096)
     p2 = rb.make_long_prompt(4096)
     assert p1 == p2
     assert len(p1.splitlines()) > 200
+
+
+def test_greedy_extra_args() -> None:
+    probe = {"version": "0.14.1", "capabilities": {}}
+    with tempfile.TemporaryDirectory() as td, patch.object(rb, "probe_binary", return_value=probe), \
+            patch.object(rb, "collect_hardware_inventory", return_value={}), \
+            patch.object(rb, "run_cli_scenario", return_value={"status": "ok", "decode_tps_median": 111}) as run:
+        out = Path(td) / "bench.json"
+        argv = ["xe_release_bench.py", "run", "--bin", sys.executable, "--model", td, "--profile", "quick",
+                "--extra-args=--greedy", "--out", str(out)]
+        with patch.object(sys, "argv", argv), patch.object(sys, "stdout", io.StringIO()):
+            assert rb.main() == 0
+        receipt = json.loads(out.read_text())
+        assert run.call_args.args[5] == ["--greedy"]
+        assert receipt["config"]["sampling"] == "greedy" and receipt["config"]["temp"] == 0
+        assert "tok/s" not in rb.build_hardware_report_markdown(receipt)
 
 
 def test_version_tuple_ordering() -> None:
@@ -279,9 +333,16 @@ def test_hardware_report_and_sanitization() -> None:
     sample["host"]["gpu_name"] = "Intel Arc Pro B70"
     assert "VRAM-cap sim on B70" in rb.build_hardware_report_markdown(sample).splitlines()[0]
     assert "VRAM-cap sim on B70" in rb.build_comparison_markdown(sample, sample)
-    for mode, temp in (("greedy", 1.0), ("model-card", 0), ("model-card", None)):
-        sample["config"].update(sampling=mode, temp=temp)
-        for report in (rb.build_hardware_report_markdown(sample), rb.build_comparison_markdown(sample, sample)):
+    for k in (0, 2, 20):
+        sample["config"].update(top_k=k, top_p=1)
+        assert "122.10 tok/s" in rb.build_hardware_report_markdown(sample)
+    for change in ({"sampling": "greedy"}, {"temp": 0}, {"temp": None}, {"top_k": 1}, {"top_p": 0},
+                   {"top_k": False}, {"top_k": -1}, {"top_p": True}, {"top_p": None}, {"top_p": 1.1}):
+        invalid = dict(sample, config=dict(sample["config"], **change))
+        public = rb.sanitize_receipt_for_public(invalid)
+        assert public["scenarios"]["S2_mtp_sampled"] == {"status": "ok"}
+        for report in (rb.build_hardware_report_markdown(invalid), rb.build_comparison_markdown(invalid, sample),
+                       rb.build_comparison_markdown(sample, invalid)):
             assert "Real Sampling" not in report and "tok/s" not in report and "122.1" not in report
 
 
@@ -292,7 +353,9 @@ if __name__ == "__main__":
     test_stream_usage_and_errors()
     test_http_scenarios_require_evidence()
     test_comparison_markdown()
+    test_prefill_comparison_by_slice()
     test_long_prompt_deterministic()
+    test_greedy_extra_args()
     test_version_tuple_ordering()
     test_hardware_report_and_sanitization()
     print("test_xe_release_bench: ALL PASSED")

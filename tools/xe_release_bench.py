@@ -8,6 +8,11 @@ with real model-card sampling across serial, speculative, long-context,
 concurrent serving, layer-sliced prefill, prefix-cache, and VRAM/capacity
 scenarios, then compare the two JSON receipts side-by-side.
 
+The compare command matches concurrent prefill runs by layer slice. Older builds
+without the option contribute only the default run. The report command shows
+the effect of slicing within one build. Local JSON retains diagnostic measurements.
+Public speed figures require sampling with T > 0, 0 < P <= 1 and K = 0 or K >= 2.
+
 Usage:
   python3 tools/xe_release_bench.py run --model <dir> [--dflash <dir>] --out before.json
   # ... upgrade xe-serve ...
@@ -41,6 +46,9 @@ DEFAULT_TEMP = 1.0
 DEFAULT_TOP_P = 0.95
 DEFAULT_TOP_K = 20
 DEFAULT_SEED = 42
+
+S6_SCENARIOS = (("S6a_tbt_stall_default", 0), ("S6b_tbt_stall_layer_slice2", 2))
+SAMPLING_REQUIREMENTS = "model-card sampling with T > 0, 0 < P <= 1 and either K = 0 or K >= 2"
 
 SHORT_CODE_PROMPT = (
     "Design a clean, production-grade C++20 bounded MPMC ring buffer with "
@@ -619,11 +627,15 @@ def run_layer_slice_tbt_scenario(
     top_p: float,
     top_k: int,
     seed: int,
+    *,
+    supports_slice: bool = False,
 ) -> Dict[str, Any]:
     """Measure gaps in streamed text during a concurrent long prefill."""
     port = find_free_port()
     extra = list(serve_extra)
-    if slice_layers > 0:
+    # Override XE_PREFILL_LAYER_SLICE even for the baseline. Older binaries
+    # lack this flag entirely and can only run the default scenario.
+    if supports_slice or slice_layers > 0:
         extra += ["--prefill-layer-slice", str(slice_layers)]
     cmd = [
         bin_path,
@@ -760,7 +772,11 @@ def cmd_run(args: argparse.Namespace) -> int:
     model_info = detect_model_family(args.model)
     is_qwen4 = "qwen4" in (model_info.get("model_type") or "").lower()
 
-    if args.sampling == "greedy":
+    # The binary gives --greedy precedence over all sampling flags. Keep the
+    # receipt and HTTP scenarios consistent when it comes from --extra-args.
+    extra_args = (args.extra_args or "").split()
+    sampling = "greedy" if "--greedy" in extra_args else args.sampling
+    if sampling == "greedy":
         temp, top_p, top_k = 0.0, 1.0, 0
         sampling_args = ["--greedy"]
     else:
@@ -785,8 +801,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         base_args += ["--vram-cap", str(args.vram_cap)]
     if args.moe_cache_slots:
         base_args += ["--moe-cache-slots", args.moe_cache_slots]
-    if args.extra_args:
-        base_args += args.extra_args.split()
+    base_args += [arg for arg in extra_args if arg != "--greedy"]
 
     max_seq = args.max_seq
     repeats = 1 if args.profile == "quick" else 2
@@ -795,7 +810,7 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     print(
         f"=== xe-serve Release Benchmark ({probe['version']}, profile={args.profile}, "
-        f"sampling={args.sampling} T={temp} P={top_p} K={top_k} seed={args.seed}) ===",
+        f"sampling={sampling} T={temp} P={top_p} K={top_k} seed={args.seed}) ===",
         flush=True,
     )
     print(f"Model: {model_info['model_name']} ({model_info['model_type']}) | Caps: {caps}", flush=True)
@@ -950,7 +965,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             print("[S6a] SSE gaps during concurrent prefill (default, slice=off)...", flush=True)
             s6_off = run_layer_slice_tbt_scenario(
                 bin_path, base_args, ["--max-seq", str(max_seq), "--kv-quant", "int8", "--no-mtp"],
-                0, temp, top_p, top_k, args.seed,
+                0, temp, top_p, top_k, args.seed, supports_slice=caps["prefill_layer_slice"],
             )
             scenarios["S6a_tbt_stall_default"] = s6_off
             print(f"      -> p95={s6_off.get('tbt_p95_ms')} ms | p99={s6_off.get('tbt_p99_ms')} ms | max={s6_off.get('tbt_max_ms')} ms", flush=True)
@@ -1010,7 +1025,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         "model": model_info,
         "config": {
             "profile": args.profile,
-            "sampling": args.sampling,
+            "sampling": sampling,
             "temp": temp,
             "top_p": top_p,
             "top_k": top_k,
@@ -1036,15 +1051,37 @@ def fmt_delta(before: Optional[float], after: Optional[float], lower_is_better: 
         return "n/a"
     pct = ((after - before) / before) * 100.0
     if lower_is_better:
-        ratio = before / max(1e-6, after)
-        return f"{pct:+.1f}% ({ratio:.2f}x faster)"
+        if 0 < after < before:
+            return f"{pct:+.1f}% ({before / after:.2f}x faster)"
+        return f"{pct:+.1f}%"
     return f"{pct:+.2f}%"
 
 
 def sampled_receipt(receipt: Dict[str, Any]) -> bool:
     cfg = receipt.get("config") or {}
-    temp = cfg.get("temp")
-    return cfg.get("sampling") != "greedy" and type(temp) in (float, int) and math.isfinite(temp) and temp > 0
+    temp, p, k = cfg.get("temp"), cfg.get("top_p"), cfg.get("top_k")
+    # The v1 runner records all three settings. Positive temperature alone
+    # cannot undo a filter that leaves just one candidate. K=0 disables top-k.
+    return (cfg.get("sampling") == "model-card"
+            and type(temp) in (float, int) and 0 < temp < math.inf
+            and type(p) in (float, int) and 0 < p <= 1
+            and type(k) is int and (k == 0 or k >= 2))
+
+
+def prefill_gaps(row: Dict[str, Any], layers: int) -> Tuple[Optional[float], str, str]:
+    """Return p99 for comparisons and display cells for p99 and maximum."""
+    status = row.get("status")
+    if status != "ok":
+        return None, status if status in ("unsupported", "error") else "n/a", "n/a"
+    # Older receipts can identify the variant by scenario key alone.
+    recorded = row.get("slice_layers", layers)
+    if type(recorded) is not int or recorded != layers:
+        return None, "slice mismatch", "n/a"
+    p99, worst = row.get("tbt_p99_ms"), row.get("tbt_max_ms")
+    if type(p99) not in (int, float) or not 0 <= p99 < math.inf:
+        return None, "n/a", "n/a"
+    maximum = f"{worst:.1f} ms" if type(worst) in (int, float) and 0 <= worst < math.inf else "n/a"
+    return p99, f"{p99:.1f} ms", maximum
 
 
 def vram_label(receipt: Dict[str, Any]) -> str:
@@ -1064,7 +1101,7 @@ def build_comparison_markdown(before: Dict[str, Any], after: Dict[str, Any]) -> 
     sb = before.get("scenarios", {})
     sa = after.get("scenarios", {})
     if not all(sampled_receipt(r) for r in (before, after)):
-        return "Throughput comparison omitted. Both receipts must document positive-temperature sampling.\n"
+        return f"Throughput comparison omitted. Both receipts require {SAMPLING_REQUIREMENTS}.\n"
 
     lines: List[str] = [
         f"## xe-serve Release Benchmark: `{vb}` -> `{va}`",
@@ -1141,15 +1178,16 @@ def build_comparison_markdown(before: Dict[str, Any], after: Dict[str, Any]) -> 
         note_fn=lambda b, a: f"C={b.get('concurrency', '?')} -> C={a.get('concurrency', '?')}",
     )
 
-    # Layer-slice TBT row (lower is better)
-    s6_off_b = sb.get("S6a_tbt_stall_default") or {}
-    s6_on_a = sa.get("S6b_tbt_stall_layer_slice2") or {}
-    if s6_off_b.get("status") == "ok" and s6_on_a.get("status") == "ok":
+    # The release delta holds the slice setting fixed. A missing baseline
+    # for slice=2 (e.g. v0.13) cannot be replaced with a no-slice result.
+    for key, layers in S6_SCENARIOS:
+        if key not in sb and key not in sa:
+            continue
+        b, before_ms, before_max = prefill_gaps(sb.get(key) or {}, layers)
+        a, after_ms, after_max = prefill_gaps(sa.get(key) or {}, layers)
         lines.append(
-            f"| Concurrent prefill (p99 SSE gap) | {s6_off_b['tbt_p99_ms']:.1f} ms (no slice) "
-            f"| {s6_on_a['tbt_p99_ms']:.1f} ms (`slice=2`) "
-            f"| **{fmt_delta(s6_off_b['tbt_p99_ms'], s6_on_a['tbt_p99_ms'], lower_is_better=True)}** "
-            f"| worst: {s6_off_b['tbt_max_ms']:.1f} -> {s6_on_a['tbt_max_ms']:.1f} ms |"
+            f"| Concurrent prefill (p99 SSE gap, `slice={layers or 'off'}`) | {before_ms} | {after_ms} "
+            f"| **{fmt_delta(b, a, lower_is_better=True)}** | worst: {before_max} -> {after_max} |"
         )
 
     # Prefix cache return TTFT row
@@ -1443,8 +1481,7 @@ def build_hardware_report_markdown(receipt: Dict[str, Any]) -> str:
             )
 
     if not sampled_receipt(pub):
-        lines += ["", "Throughput omitted. Greedy runs are for parity checks only. "
-                  "Reporting speed requires documented positive-temperature sampling.", ""]
+        lines += ["", f"Throughput omitted. Reporting speed requires {SAMPLING_REQUIREMENTS}.", ""]
         return "\n".join(lines)
     lines += [
         "",
@@ -1481,13 +1518,13 @@ def build_hardware_report_markdown(receipt: Dict[str, Any]) -> str:
     _add_row("S5b_serve_dflash_concurrent", "Concurrent Serve (DFlash)", "Aggregate", "aggregate_tps", "tok/s",
              lambda r: f"C={r.get('concurrency', '?')}")
 
-    s6a = sc.get("S6a_tbt_stall_default") or {}
-    s6b = sc.get("S6b_tbt_stall_layer_slice2") or {}
-    if s6a.get("status") == "ok" and s6b.get("status") == "ok":
+    if any(key in sc for key, _ in S6_SCENARIOS):
+        (_, off, off_max), (_, sliced, sliced_max) = (
+            prefill_gaps(sc.get(key) or {}, layers) for key, layers in S6_SCENARIOS
+        )
         lines.append(
-            f"| Concurrent Prefill Stall (`--prefill-layer-slice 2`) | p99 SSE gap | "
-            f"**{s6a['tbt_p99_ms']:.1f} -> {s6b['tbt_p99_ms']:.1f} ms** | "
-            f"worst {s6a['tbt_max_ms']:.1f} -> {s6b['tbt_max_ms']:.1f} ms |"
+            f"| Concurrent prefill (same build, `slice=off` -> `slice=2`) | p99 SSE gap | "
+            f"**{off} -> {sliced}** | worst {off_max} -> {sliced_max} |"
         )
 
     compact_json = json.dumps(pub, indent=2)
