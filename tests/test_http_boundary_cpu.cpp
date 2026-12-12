@@ -301,6 +301,43 @@ JsonVal completed_response(const std::string& stream) {
         .at("response");
 }
 
+void test_response_token_budget(const Tokenizer& tok) {
+    using History = xe2::responses::ResponseHistory;
+    const auto store = [&](History& h, const std::string& id) {
+        auto body = JsonParser::parse(R"({"store":true,"input":"a"})");
+        History::Request req;
+        check(h.resolve(body, req) == History::Error::None, "create a cacheable response");
+        Tokenizer::ChatEncoding encoding;
+        Tokenizer::ChatReuse reuse{nullptr, &encoding};
+        tok.encode_chat("qwen4", {{"user", "a"}}, ChatTemplateOptions{}, &reuse);
+        h.stage_tokens(req, std::move(encoding), 0);
+        check(h.remember(id, std::move(req), {}), "cache pressure does not prevent retention");
+    };
+    History probe({.token_cache_bytes = 1 << 20});
+    store(probe, "probe");
+    const auto one = probe.stats().token_cache_bytes;
+    check(one > 0, "test encoding consumes space");
+
+    History h({.responses = 2, .token_cache_bytes = one});
+    store(h, "first");
+    store(h, "second");
+    auto read = [&](const std::string& id) {
+        auto body = JsonParser::parse(R"({"input":"a","previous_response_id":)" + json_escape(id) + "}");
+        History::Request req;
+        check(h.resolve(body, req) == History::Error::None, "cached or uncached response ID remains valid");
+        return req;
+    };
+    check(!read("first").prior_tokens, "only the oldest encoding was dropped");
+    {
+        auto pinned = read("second");
+        store(h, "third");
+        store(h, "fourth");
+        check(pinned.prior_tokens && !read("fourth").prior_tokens && h.stats().token_cache_bytes == one,
+              "an in-flight reader keeps its charge even after ID eviction");
+    }
+    check(h.stats().token_cache_bytes == 0, "the last reader releases the token cache lease");
+}
+
 void test_responses_continuation(int port) {
     constexpr std::string_view route = "/v1/responses";
     const auto stream = stream_to_end(port, route, R"({"input":"a","stream":true,"store":true})");
@@ -361,7 +398,8 @@ void test_responses_expiration(int port) {
     check(status_of(expired) == "HTTP/1.1 404 Not Found" &&
               header_of(expired, "Content-Type").starts_with("application/json") &&
               has(body_of(expired), "previous_response_not_found") &&
-              metric(port, "xe_serve_response_history_expirations_total") == 1.0,
+              metric(port, "xe_serve_response_history_expirations_total") == 1.0 &&
+              metric(port, "xe_serve_response_token_cache_bytes") == 0.0,
           "expired IDs fail before SSE and increment TTL metrics", expired);
 }
 
@@ -993,10 +1031,22 @@ int main() {
         test_sampling_ranges(port);
     });
 
-    with_server(tok, HttpServerConfig{}, test_responses_continuation);
+    test_response_token_budget(tok);
+    for (size_t budget : {0, 1, 1 << 20}) {
+        HttpServerConfig cfg;
+        cfg.response_history.token_cache_bytes = budget;
+        with_server(tok, cfg, [&](int port) {
+            test_responses_continuation(port);
+            const auto used = metric(port, "xe_serve_response_token_cache_bytes");
+            const auto reused = metric(port, "xe_serve_response_token_cache_reused_tokens_total");
+            check(used <= budget && (budget > 1 ? used > 0 && reused > 0 : used == 0 && reused == 0),
+                  "read-only continuation reuses tokens only when the encoding fits");
+        });
+    }
     {
         HttpServerConfig cfg;
         cfg.response_history.ttl = std::chrono::seconds(1);
+        cfg.response_history.token_cache_bytes = 1 << 20;
         with_server(tok, cfg, test_responses_expiration);
     }
     {

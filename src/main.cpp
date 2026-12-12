@@ -5974,6 +5974,7 @@ static void print_usage() {
         "  --response-history-max-responses N  Retained response IDs (default 128, 0 disables history)\n"
         "  --response-history-max-expanded-mb N  Expanded input per stateful request in MiB (default 128)\n"
         "  --response-history-in-flight-mb N     Shared workspace budget in MiB (default 1024)\n"
+        "  --response-token-cache-mb N    Cache rendered Responses spans and tokens in MiB (default 0, off)\n"
         "  --response-history-ttl N       Response ID lifetime in seconds (default 3600, 0 disables expiry)\n"
         "  --vision-image-cache-mb N      Vision embedding cache in MiB (default 512, 0 disables cache)\n"
         "  --header-timeout D            Max time for a client to send a complete request line and headers (default: 15s)\n"
@@ -6165,6 +6166,7 @@ static int run_main(int argc, char** original_argv) {
         {"--response-history-in-flight-mb", "XE_SERVE_RESPONSE_HISTORY_IN_FLIGHT_MB",
          response_history.in_flight_bytes, mib, max_mib},
         {"--response-history-ttl", "XE_SERVE_RESPONSE_HISTORY_TTL", history_ttl_seconds, 1, 31536000},
+        {"--response-token-cache-mb", "XE_SERVE_RESPONSE_TOKEN_CACHE_MB", response_history.token_cache_bytes, mib, max_mib},
         {"--vision-image-cache-mb", "XE_SERVE_VISION_IMAGE_CACHE_MB", vision_image_cache_bytes, mib, max_mib},
     };
     auto sse_keep_alive_interval = HttpServerConfig{}.sse_keep_alive_interval;

@@ -137,9 +137,12 @@ Set these options with command-line flags or environment variables. CLI flags ta
 | `--response-history-max-expanded-mb <N>` | `XE_SERVE_RESPONSE_HISTORY_MAX_EXPANDED_MB` | `0..1048576` MiB, default `128` | Combined retained and new input per stateful request. |
 | `--response-history-in-flight-mb <N>` | `XE_SERVE_RESPONSE_HISTORY_IN_FLIGHT_MB` | `0..1048576` MiB, default `1024` | Shared workspace budget for concurrent stateful requests. |
 | `--response-history-ttl <N>` | `XE_SERVE_RESPONSE_HISTORY_TTL` | `0..31536000` seconds, default `3600` | Lifetime of an ID from the time it is stored. `0` disables expiration by age. |
+| `--response-token-cache-mb <N>` | `XE_SERVE_RESPONSE_TOKEN_CACHE_MB` | `0..1048576` MiB, default `0` | Optional extra RAM for rendered prompt spans and token IDs of stored Responses. |
 | `--vision-image-cache-mb <N>` | `XE_SERVE_VISION_IMAGE_CACHE_MB` | `0..1048576` MiB, default `512` | Separate Qwen4 vision embedding cache. `0` disables embedding reuse while vision remains available. |
 
 Set any of the four history capacity options to `0` to disable response retention. Capacity pressure evicts the least recently used IDs. The server reports effective limits at startup and aggregate cache and workspace counters at `/metrics`.
+
+With `--response-token-cache-mb` enabled, a stored response may retain the rendered input, including instructions and tool definitions, for the lifetime of the ID. Each continuation still renders its own template. It reuses token IDs only for identical leading spans and never inherits earlier request settings. A read-only continuation can reuse a previous encoding but does not store a new one. The separate budget includes encodings pinned by active requests. Under pressure, the server drops least recently used encodings without dropping response IDs. Monitor `xe_serve_response_token_cache_bytes` and `xe_serve_response_token_cache_reused_tokens_total` at `/metrics`. These counters are independent of GPU prefix-cache hits.
 
 The workspace reservation is four times the estimated memory used by the expanded input and current request options. It covers preparation, queueing, and generation. These budgets account for one part of host RAM. The HTTP transport limit (`--max-body-mb`), model context limit, and other cache budgets still apply.
 

@@ -150,6 +150,8 @@ public:
                    "Prefix length of the largest declined snapshot.", r.max_tokens);
         }
         append("xe_serve_response_history_bytes", "gauge", "Bytes accounted to stored Responses history.", history.bytes);
+        append("xe_serve_response_token_cache_bytes", "gauge", "Bytes charged for cached Responses prompt encodings.", history.token_cache_bytes);
+        append("xe_serve_response_token_cache_reused_tokens_total", "counter", "Prompt tokens reused during Responses encoding.", history.reused_tokens);
         append("xe_serve_response_history_entries", "gauge", "Response IDs available for continuation.", history.entries);
         append("xe_serve_response_history_hits_total", "counter", "Successful previous response lookups.", history.hits);
         append("xe_serve_response_history_misses_total", "counter", "Unavailable previous response lookups.", history.misses);

@@ -94,7 +94,42 @@ struct ChatTemplateOptions {
 };
 
 class Tokenizer {
+    // One piece of a rendered chat prompt. `scaffold` text is template-owned and may contain
+    // control tokens; request text (message content / reasoning) is encoded with special tokens
+    // disabled so chat markup typed by a user can never become a control token.
+    struct ChatSpan {
+        std::string text;
+        bool scaffold = false;
+        int32_t direct_token = -1;
+        int direct_count = 0;
+        bool operator==(const ChatSpan&) const = default;
+    };
+
 public:
+    // Only the rendered prefix can be shared. A new request may change earlier
+    // spans through template options, tool ordering, or reasoning visibility.
+    class ChatEncoding {
+        friend class Tokenizer;
+        const Tokenizer* owner_ = nullptr;
+        std::vector<ChatSpan> spans_;
+        std::vector<size_t> ends_;
+        std::vector<int32_t> ids_;
+    public:
+        bool empty() const { return ids_.empty(); }
+        size_t allocation_bytes() const {
+            size_t bytes = spans_.capacity() * sizeof(ChatSpan) + ends_.capacity() * sizeof(size_t)
+                         + ids_.capacity() * sizeof(int32_t);
+            for (const auto& s : spans_) bytes += s.text.capacity() + 1;
+            return bytes;
+        }
+    };
+    struct ChatReuse {
+        const ChatEncoding* previous = nullptr;
+        ChatEncoding* capture = nullptr;
+        size_t reused_tokens = 0;
+        size_t capture_limit = SIZE_MAX;
+    };
+
     enum class Mode {
         ByteLevelQwen2,
         ByteLevelO200k,
@@ -116,7 +151,7 @@ public:
     std::vector<int32_t> encode_chat(
         const std::string& model_family,
         const std::vector<ChatMessage>& messages,
-        const ChatTemplateOptions& opt) const;
+        const ChatTemplateOptions& opt, ChatReuse* reuse = nullptr) const;
     // Legacy convenience overload: thinking on at the default (high) effort, or off.
     std::vector<int32_t> encode_chat(
         const std::string& model_family,
@@ -221,15 +256,6 @@ private:
     std::vector<AddedToken> added_tokens_;
     std::array<std::vector<size_t>, 256> added_by_first_byte_;
 
-    // One piece of a rendered chat prompt. `scaffold` text is template-owned and may contain
-    // control tokens; request text (message content / reasoning) is encoded with special tokens
-    // disabled so chat markup typed by a user can never become a control token.
-    struct ChatSpan {
-        std::string text;
-        bool scaffold = false;
-        int32_t direct_token = -1;
-        int direct_count = 0;
-    };
     // Renders the template, then fails closed (std::invalid_argument) when a message carries image
     // parts the template did not render: every image must become exactly one <|image_pad|> run.
     void build_chat_spans(const std::string& model_family, const std::vector<ChatMessage>& messages,

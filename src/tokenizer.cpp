@@ -1687,19 +1687,42 @@ std::vector<int32_t> Tokenizer::encode_chat(
 std::vector<int32_t> Tokenizer::encode_chat(
     const std::string& model_family,
     const std::vector<ChatMessage>& messages,
-    const ChatTemplateOptions& opt) const {
+    const ChatTemplateOptions& opt, ChatReuse* reuse) const {
     // Span-wise anti-injection encoding for every family: template scaffolding may use control
     // tokens, request text (content and reasoning) is always encoded as plain text.
     std::vector<ChatSpan> spans;
     build_chat_spans(model_family, messages, opt, spans);
     std::vector<int32_t> out;
-    for (const auto& s : spans) {
+    std::vector<size_t> ends;
+    const auto* previous = reuse ? reuse->previous : nullptr;
+    auto* capture = reuse ? reuse->capture : nullptr;
+    size_t i = 0;
+    if (capture) ends.reserve(spans.size());
+    if (previous && previous->owner_ == this) {
+        // Each span is encoded independently. Never cross a changed boundary
+        // or compare just the text: scaffold and plain input have different rules.
+        while (i < spans.size() && i < previous->spans_.size() && spans[i] == previous->spans_[i]) ++i;
+        if (i) {
+            out.insert(out.end(), previous->ids_.begin(), previous->ids_.begin() + previous->ends_[i - 1]);
+            if (capture) ends.insert(ends.end(), previous->ends_.begin(), previous->ends_.begin() + i);
+        }
+    }
+    if (reuse) reuse->reused_tokens = out.size();
+    for (; i < spans.size(); ++i) {
+        const auto& s = spans[i];
         if (s.direct_count > 0 && s.direct_token >= 0) {
             out.insert(out.end(), (size_t)s.direct_count, s.direct_token);
-            continue;
+        } else {
+            auto v = encode(s.text, /*add_bos=*/false, /*allow_special=*/s.scaffold);
+            out.insert(out.end(), v.begin(), v.end());
         }
-        auto v = encode(s.text, /*add_bos=*/false, /*allow_special=*/s.scaffold);
-        out.insert(out.end(), v.begin(), v.end());
+        if (capture) ends.push_back(out.size());
+    }
+    if (capture && out.size() <= reuse->capture_limit / sizeof(int32_t)) {
+        capture->ids_ = out;
+        capture->spans_ = std::move(spans);
+        capture->ends_ = std::move(ends);
+        capture->owner_ = this;
     }
     return out;
 }

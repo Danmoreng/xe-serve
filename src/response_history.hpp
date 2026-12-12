@@ -5,6 +5,7 @@
 
 #include "json_mini.hpp"
 #include "proto_common.hpp"
+#include "tokenizer.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -25,6 +26,7 @@ struct HistoryLimits {
     size_t expanded_bytes = 128ULL << 20;
     std::chrono::seconds ttl{3600};
     size_t in_flight_bytes = 1024ULL << 20;
+    size_t token_cache_bytes = 0;
 
     bool enabled() const {
         return bytes && responses && expanded_bytes && in_flight_bytes;
@@ -78,6 +80,17 @@ private:
 // Flat snapshots share immutable items. Ancestors stay alive while referenced by
 // another stored response or by an in-flight reader after eviction.
 class ResponseHistory {
+    // A token cache lease follows the last reader, even if its ID expires or
+    // the entry loses its encoding while a continuation is being prepared.
+    struct CachedTokens {
+        std::shared_ptr<HistoryAdmission> budget;
+        HistoryAdmission::Lease lease;
+        Tokenizer::ChatEncoding encoding;
+
+        CachedTokens(std::shared_ptr<HistoryAdmission> pool, size_t bytes, Tokenizer::ChatEncoding&& data)
+            : budget(std::move(pool)), lease(*budget, bytes), encoding(std::move(data)) {}
+    };
+
     struct Segment {
         Segment(std::vector<JsonVal>&& value, size_t size) : items(std::move(value)), bytes(size) {}
 
@@ -102,6 +115,7 @@ public:
         size_t bytes = 0, entries = 0;
         size_t hits = 0, misses = 0, evictions = 0, expirations = 0;
         size_t refused = 0, too_large = 0;
+        size_t token_cache_bytes = 0, reused_tokens = 0;
     };
 
     struct Request {
@@ -110,6 +124,8 @@ public:
         size_t workspace_bytes = 0;
         std::shared_ptr<const Snapshot> previous;
         std::vector<JsonVal> items;
+        std::shared_ptr<const CachedTokens> prior_tokens;
+        std::shared_ptr<const CachedTokens> pending_tokens;
 
         // Views remain valid until this request releases its snapshot and items.
         std::vector<std::span<const JsonVal>> input_segments() const {
@@ -126,7 +142,27 @@ public:
 
     enum class Error { None, InvalidInput, UnknownResponse, TooLarge };
 
-    explicit ResponseHistory(HistoryLimits limits = {}) : limits_(limits) {}
+    explicit ResponseHistory(HistoryLimits limits = {}) : limits_(limits) {
+        if (limits.enabled() && limits.token_cache_bytes)
+            token_budget_ = std::make_shared<HistoryAdmission>(limits.token_cache_bytes);
+    }
+
+    // Only successful remember() publishes the captured encoding. Lack of
+    // space must never evict a response ID or prevent generation.
+    void stage_tokens(Request& request, Tokenizer::ChatEncoding capture, size_t reused) {
+        request.prior_tokens.reset();
+        if (!token_budget_) return;
+        const size_t bytes = sizeof(CachedTokens) + capture.allocation_bytes();
+        std::lock_guard lock(mutex_);
+        stats_.reused_tokens += reused;
+        if (!request.store || capture.empty() || bytes > limits_.token_cache_bytes) return;
+        const auto room = [&] { return token_budget_->used_bytes() <= limits_.token_cache_bytes - bytes; };
+        for (auto it = entries_.rbegin(); !room() && it != entries_.rend(); ++it) {
+            if (it->tokens.use_count() == 1) it->tokens.reset();
+        }
+        if (room())
+            request.pending_tokens = std::make_shared<CachedTokens>(token_budget_, bytes, std::move(capture));
+    }
 
     Error resolve(JsonVal& body, Request& request, Clock::time_point now = Clock::now()) {
         if (const auto* store = proto::jget(body, "store"); store && store->type != JsonVal::Null) {
@@ -140,7 +176,7 @@ public:
         if (const auto* prev = proto::jget(body, "previous_response_id"); prev && prev->type != JsonVal::Null) {
             if (prev->type != JsonVal::String || prev->str.empty()) return Error::InvalidInput;
             request.previous_id = prev->str;
-            request.previous = lookup(request.previous_id, now);
+            request.previous = lookup(request, now);
             if (!request.previous) return Error::UnknownResponse;
         }
         if (!request.previous && !request.store) return Error::None;
@@ -204,7 +240,7 @@ public:
         {
             std::lock_guard lock(mutex_);
             expire_locked(now, retired);
-            entries_.emplace_front(std::move(id), std::move(snapshot), overhead, now);
+            entries_.emplace_front(std::move(id), std::move(snapshot), overhead, now, std::move(request.pending_tokens));
             const auto& entry = entries_.front();
             stats_.bytes += entry.overhead;
             for (const auto& segment : entry.snapshot->segments) {
@@ -224,6 +260,7 @@ public:
         expire_locked(now, retired);
         Stats out = stats_;
         out.entries = entries_.size();
+        if (token_budget_) out.token_cache_bytes = token_budget_->used_bytes();
         return out;
     }
 
@@ -235,6 +272,7 @@ private:
         std::shared_ptr<const Snapshot> snapshot;
         size_t overhead;
         Clock::time_point stored_at;
+        std::shared_ptr<const CachedTokens> tokens;
     };
     using Entries = std::list<Entry>;
 
@@ -273,23 +311,25 @@ private:
         }
     }
 
-    std::shared_ptr<const Snapshot> lookup(const std::string& id, Clock::time_point now) {
+    std::shared_ptr<const Snapshot> lookup(Request& request, Clock::time_point now) {
         Entries retired;
         std::lock_guard lock(mutex_);
         expire_locked(now, retired);
         const auto it = std::find_if(entries_.begin(), entries_.end(), [&](const Entry& entry) {
-            return entry.id == id;
+            return entry.id == request.previous_id;
         });
         if (it == entries_.end()) {
             ++stats_.misses;
             return {};
         }
         ++stats_.hits;
+        request.prior_tokens = it->tokens;
         entries_.splice(entries_.begin(), entries_, it);
         return entries_.front().snapshot;
     }
 
     const HistoryLimits limits_;
+    std::shared_ptr<HistoryAdmission> token_budget_;
     Stats stats_;
     std::mutex mutex_;
     Entries entries_;
