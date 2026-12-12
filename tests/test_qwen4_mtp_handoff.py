@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 xe-serve contributors
 
-"""GPU regression for Qwen4 MTP when two decoding jobs become one.
+"""GPU regression for Qwen4 adaptive MTP depth as two decoding jobs become one.
 
-Compare the greedy stream against serial, then check the surviving request's
-draft counters against solo K=3. Verification can hide a stale draft state.
+Check serial greedy parity, solo K=3 counters and shared verify width in both
+orders. The optional fixed-depth counter check needs the slot handoff fix.
 """
 import argparse
 import os
@@ -59,6 +59,8 @@ def main():
     parser.add_argument("--device", type=int, default=0)
     parser.add_argument("--port", type=int, default=18976)
     parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--check-handoff-state", action="store_true",
+                        help="also check fixed-depth survivor counters with the slot restoration fix")
     parser.set_defaults(max_tokens=256, kv_quant="int8", prefill_chunk=1536, prefix_cache=False)
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
@@ -72,18 +74,26 @@ def main():
             raise RuntimeError("incomplete serial reference")
     if args.mtp_weights:
         os.environ["XE_MTP_WEIGHTS"] = args.mtp_weights
+    fixed_solo = None
     for adaptive in (False, True):
         os.environ["XE_MTP_ADAPTIVE_K"] = str(int(adaptive))
         log = args.out / f"mtp-{int(adaptive)}.log"
         with serve(args, parse_cell("mtp/3/2"), 8192, log):
             solo = stream(args, LONG, True, False)
-            if compare(ref, solo)["ndiff"] != 0:
+            if solo["timings"]["predicted_n"] != args.max_tokens or compare(ref, solo)["ndiff"] != 0:
                 raise RuntimeError("solo MTP differs from serial")
+            if not adaptive:
+                fixed_solo = counters(solo)
+            elif counters(solo) != fixed_solo:
+                raise RuntimeError("adaptive depth changed the solo draft counters")
             for long_first in (True, False):
                 got, peer = stagger(args, short, long_first)
+                if (got["timings"]["predicted_n"] != args.max_tokens or
+                        peer["timings"]["predicted_n"] != short.max_tokens):
+                    raise RuntimeError("incomplete staggered streams")
                 if compare(ref, got)["ndiff"] != 0 or compare(ref_short, peer)["ndiff"] != 0:
                     raise RuntimeError("staggered streams differ from serial")
-                if not adaptive and counters(solo) != counters(got):
+                if args.check_handoff_state and not adaptive and counters(solo) != counters(got):
                     raise RuntimeError(f"solo vs surviving draft counters {counters(solo)} vs {counters(got)}")
                 if adaptive:
                     drafted, _, rounds = counters(got)

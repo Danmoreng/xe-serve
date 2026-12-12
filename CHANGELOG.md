@@ -8,13 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-### Fixed
-
-- When a Qwen4 MTP request finishes, the remaining request now restores its own verified hidden rows before drafting alone. This preserves its draft state across changes in concurrency.
-
 ### Added
 
-- Set `XE_MTP_ADAPTIVE_K=1` with Qwen4 `--mtp-k 3` on a single GPU to cap each draft at two tokens when two requests propose tokens together and both verification spans stay within dense attention. Solo and sparse rounds keep their configured depth.
+- To reduce long streaming gaps, set `XE_MTP_ADAPTIVE_K=1` with Qwen4 `--mtp-k 3` on a single GPU to cap each draft at two tokens when two requests propose tokens together and both verification spans stay within dense attention. Solo and sparse rounds keep their configured depth.
 
 ## [0.14.1] - 2026-12-11
 

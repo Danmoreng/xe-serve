@@ -76,6 +76,19 @@ int main() {
           !q4_mtp_dense_draft(128, 0, 2051) && q4_mtp_dense_draft(2047, 3, 2051) &&
           !q4_mtp_dense_draft(2048, 3, 2051) && !q4_mtp_dense_draft(4096, 2, 2051) &&
           q4_mtp_dense_draft(250, 1, 252) && !q4_mtp_dense_draft(251, 1, 252));
+    bool pair_limits = true;
+    for (int a = 0; a <= 3; ++a) {
+        for (int b = 0; b <= 3; ++b) {
+            for (int pos : {2047, 2048, 2049, 2050, 2051}) {
+                const int dense = int(q4_mtp_dense_draft(pos, a, 2051)) + int(q4_mtp_dense_draft(128, b, 2051));
+                const int k = q4_mtp_round_k(3, 2, dense, true);
+                const bool cap_pair = a > 0 && b > 0 && pos + a < 2051;
+                pair_limits &= std::min(a, k) == (cap_pair && a == 3 ? 2 : a);
+                pair_limits &= std::min(b, k) == (cap_pair && b == 3 ? 2 : b);
+            }
+        }
+    }
+    check("both drafts respect partial budgets and the original sparse boundary", pair_limits);
     bool adaptive_scope = true;
     for (int k = 0; k <= 7; ++k) {
         for (int slots = 1; slots <= 8; ++slots) {

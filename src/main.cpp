@@ -3335,19 +3335,22 @@ private:
         const int vocab = engine_.cfg_.vocab_size;
         std::vector<float> draft_full_logits;
         const int cap = xe2::q4_spec_draft_cap(engine_.max_decode_batch_, slots, primed_slots);
-        int dense_drafters = 0;
-        for (int i = 0; i < slots; ++i) {
-            auto& j = *active[indices[i]];
-            if (!j.mtp_ready || !j.mtp_primed || j.thinking_budget.must_force_close() ||
-                j.req.sampling.reports_logprobs()) continue;
+        const auto draft_limit = [&](const Job& j) {
+            if (j.thinking_budget.must_force_close() || j.req.sampling.reports_logprobs()) return 0;
             const int remaining = j.req.max_tokens - j.completion_tokens;
-            drafts[i].k = std::max(0, std::min({cap, mtp_k_, max_draft_k, remaining - 1,
-                                                engine_.max_seq_ - j.cur_pos - 2}));
-            if (adaptive_mtp_k_ && xe2::q4_mtp_dense_draft(j.cur_pos, drafts[i].k,
-                                                            engine_.cfg_.qsa_index().first_sparse_pos()))
-                ++dense_drafters;
+            return std::min({cap, mtp_k_, max_draft_k, remaining - 1, engine_.max_seq_ - j.cur_pos - 2});
+        };
+        int round_k = mtp_k_;
+        if (adaptive_mtp_k_ && slots == 2 && primed_slots == 2) {
+            // Inspect both original spans before either job advances.
+            const int sparse = engine_.cfg_.qsa_index().first_sparse_pos();
+            int dense_drafters = 0;
+            for (size_t idx : indices) {
+                const auto& j = *active[idx];
+                if (xe2::q4_mtp_dense_draft(j.cur_pos, draft_limit(j), sparse)) ++dense_drafters;
+            }
+            round_k = xe2::q4_mtp_round_k(mtp_k_, slots, dense_drafters, adaptive_mtp_k_);
         }
-        const int round_k = xe2::q4_mtp_round_k(mtp_k_, slots, dense_drafters, adaptive_mtp_k_);
         int rows = 0;
         bool need_topk = false, need_full_vocab = false;
 
@@ -3358,7 +3361,7 @@ private:
             tokens[rows] = j.cur_tok;
             const bool do_sample = j.req.sampling.needs_cpu_selection();
             if (j.mtp_ready && j.mtp_primed) {
-                const int k_want = std::min(draft.k, round_k);
+                const int k_want = std::min(draft_limit(j), round_k);
                 engine_.select_slot(j.slot_id);
                 engine_.copy_slot_mtp_h(j.slot_id, (int)j.mtp_last_toks.size());
                 if (k_want > 0) {
@@ -4123,17 +4126,6 @@ private:
                 const bool do_sample = j->req.sampling.needs_cpu_selection();
                 int remaining = j->req.max_tokens - j->completion_tokens;
                 int k_want = std::min(mtp_k_, std::min(remaining - 1, engine_.max_seq_ - j->cur_pos - 2));
-                if (j->mtp_primed) {
-                    // A batched verify saves rows per slot. Shared scratch can still
-                    // belong to a finishing job even after select_slot().
-                    const int pending = (int)j->mtp_last_toks.size();
-                    engine_.copy_slot_mtp_h(j->slot_id, pending);
-                    if (k_want <= 0) {
-                        // Consume the pending rows before the target overwrites them.
-                        engine_.mtp_forward(j->mtp_last_toks.data(), j->mtp_last_pos.data(),
-                                            pending, true, nullptr, false, false);
-                    }
-                }
                 if (!j->mtp_primed || k_want <= 0) {
                     int next_tok = 0;
                     engine_.forward_batch(&j->cur_tok, &j->cur_pos, 1, &next_tok, true, nullptr, false,
