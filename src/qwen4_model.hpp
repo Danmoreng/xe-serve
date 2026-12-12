@@ -633,6 +633,7 @@ public:
     ze_kernel_handle_t k_router_group_m8_ = nullptr;
     ze_kernel_handle_t k_router_group_m16_ = nullptr;
     ze_kernel_handle_t k_router_gemv_m1_  = nullptr;
+    ze_kernel_handle_t k_router_gemv_grp_m4_ = nullptr;
     ze_kernel_handle_t k_router_gemv_grp_m8_ = nullptr;
     ze_kernel_handle_t k_router_gemv_grp_m16_ = nullptr;
     ze_kernel_handle_t k_hc_comb_norm_gen_ = nullptr; // width-generic combine + grouped RMSNorm (H % 8 == 0, H <= 4096)

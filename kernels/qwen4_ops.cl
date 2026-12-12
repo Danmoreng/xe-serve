@@ -12951,8 +12951,7 @@ kernel void qwen4_qsa_indexer_qk_pool_bf16(
 // 33. Fused M=1..8 MoE Router GEMV + Softmax Top-8 + Shared Gate + Group-M8 + Optional FWHT-128
 //     Eliminates 40 standalone router GEMV launches on M=2..8 verify (bit-exact with s8_m{M} + group_m8!).
 //     Grid: (65, 1, 1), Local: (256, 1, 1) [N = 257, E = 256, top_k = 8, K % 128 == 0]
-__attribute__((intel_reqd_sub_group_size(16)))
-kernel void qwen4_router_gemv_topk8_group_m8(
+__attribute__((always_inline)) inline void q4o_router_gemv_topk8_group(
     global const ushort* restrict X,             // [M, K] BF16
     global const ushort* restrict W,             // [257, K] BF16
     global ushort*                router_logits, // [M, 257] BF16
@@ -12964,7 +12963,10 @@ kernel void qwen4_router_gemv_topk8_group_m8(
     global const char*   restrict rot_signs,     // [K] int8 or 0
     global ushort*       restrict x_rot_out,     // [M, K] BF16 rotated or 0
     const int M,
-    const int K
+    const int K,
+    const int slots,                            // 64 in the general path, 32 for exactly four rows
+    local float slm0[2][8][8], local float slm1[2][8][8],
+    local int* s_e, local int* s_lead, local int* is_last_slm
 ) {
     const int wg    = (int)get_group_id(0);      // 0..64
     const int lid   = (int)get_local_id(0);
@@ -12972,12 +12974,6 @@ kernel void qwen4_router_gemv_topk8_group_m8(
     const int lane  = (int)get_sub_group_local_id();
     const int r_loc = sg >> 3;                   // 0..1
     const int ksg   = sg & 7;                    // 0..7 (exact s8_m K-order)
-
-    local float slm0[2][8][8];
-    local float slm1[2][8][8];
-    local int   s_e[64];
-    local int   s_lead[64];
-    local int   is_last_slm;
 
     if (wg < 64) {
         const int col0 = wg * 4 + r_loc;
@@ -13115,10 +13111,10 @@ kernel void qwen4_router_gemv_topk8_group_m8(
                                   memory_order_relaxed, memory_scope_device);
             is_last = 1;
         }
-        is_last_slm = is_last;
+        *is_last_slm = is_last;
     }
     barrier(CLK_LOCAL_MEM_FENCE);
-    if (!is_last_slm) return;
+    if (!*is_last_slm) return;
     atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acquire, memory_scope_device);
 
     if (sg < M) {
@@ -13177,13 +13173,13 @@ kernel void qwen4_router_gemv_topk8_group_m8(
             topk_w[(long)sg * 8 + lane]   = bf16_to_f32(f32_to_bf16(best_v[lane] * inv_w));
             s_e[sg * 8 + lane] = (id >= 0 && id < 256) ? id : -1;
         }
-    } else if (sg < 8) {
+    } else if (sg < slots / 8) {
         if (lane < 8) s_e[sg * 8 + lane] = -1;
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 
     const int P = M * 8;
-    if (lid < 64) {
+    if (lid < slots) {
         const int q = lid;
         const int e = (q < P) ? s_e[q] : -1;
         int lead = (e >= 0) ? 1 : 0;
@@ -13197,9 +13193,9 @@ kernel void qwen4_router_gemv_topk8_group_m8(
     if (lid < 64) {
         const int q = lid;
         const int e = (q < P) ? s_e[q] : -1;
-        const int lead = s_lead[q];
+        const int lead = (q < slots) ? s_lead[q] : 0;
         int u = 0, n_groups = 0;
-        for (int j = 0; j < 64; ++j) {
+        for (int j = 0; j < slots; ++j) {
             n_groups += s_lead[j];
             if (j < q) u += s_lead[j];
         }
@@ -13221,6 +13217,33 @@ kernel void qwen4_router_gemv_topk8_group_m8(
             Grp[128 + q] = 0;
         }
     }
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void qwen4_router_gemv_topk8_group_m8(
+    global const ushort* restrict X, global const ushort* restrict W, global ushort* router_logits,
+    global int* restrict topk_ids, global float* restrict topk_w, global float* restrict sh_gate,
+    global int* restrict Grp, global uint* cnt, global const char* restrict rot_signs,
+    global ushort* restrict x_rot_out, const int M, const int K
+) {
+    local float slm0[2][8][8], slm1[2][8][8];
+    local int s_e[64], s_lead[64], is_last_slm;
+    q4o_router_gemv_topk8_group(X, W, router_logits, topk_ids, topk_w, sh_gate, Grp, cnt,
+                               rot_signs, x_rot_out, M, K, 64, slm0, slm1, s_e, s_lead, &is_last_slm);
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void qwen4_router_gemv_topk8_group_m4(
+    global const ushort* restrict X, global const ushort* restrict W, global ushort* router_logits,
+    global int* restrict topk_ids, global float* restrict topk_w, global float* restrict sh_gate,
+    global int* restrict Grp, global uint* cnt, global const char* restrict rot_signs,
+    global ushort* restrict x_rot_out, const int M, const int K
+) {
+    local float slm0[2][8][8], slm1[2][8][8];
+    local int s_e[64], s_lead[64], is_last_slm;
+    if (M != 4) return;
+    q4o_router_gemv_topk8_group(X, W, router_logits, topk_ids, topk_w, sh_gate, Grp, cnt,
+                               rot_signs, x_rot_out, 4, K, 32, slm0, slm1, s_e, s_lead, &is_last_slm);
 }
 
 // 33b. Fused M=9..16 MoE Router GEMV + Softmax Top-8 + Shared Gate + Group-M16 + Optional FWHT-128

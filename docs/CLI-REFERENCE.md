@@ -173,6 +173,7 @@ The [Stateful Responses](#stateful-responses) table lists the history and vision
 | `XE_MOE_CACHE_SLOTS` | Alternative to `--moe-cache-slots`: `auto`, `off`/`0`, or integer `5..512` before family/policy narrowing. Empty behaves as unset; invalid non-empty values fail. |
 | `XE_MOE_CACHE_POLICY` | `global`, `per-layer`, or `rrip`. Empty behaves as unset; invalid non-empty values fail. |
 | `XE_MOE_HOST_GB` | `auto` or a positive finite GiB number. Empty behaves as unset; invalid non-empty values fail. |
+| `XE_MOE_ROUTER_M4` | Experimental Qwen4 fused MoE routing for exactly four input rows, including a full single-request MTP K=3 verify. Unset or `0` keeps the standard router. Set `1` with a rebuilt kernel pack. Other values fail at Qwen4 startup. |
 | `XE_MOE_CPU_COLD` | Opt-in hybrid CPU+GPU cold-expert MoE offload for low-VRAM (`10–12 GB`) Qwen4 rigs (`0` = default off, `1` = safe, `fast` = aggressive; supports `XeBit4` and `XeBit3` `3b/4b`, `3b/3b`). Outside strict `ndiff = 0` due to AVX2/AVX-512-VNNI vs GPU XMX rounding order; invalid values fail closed. |
 | `XE_ADAPTIVE_K_U` | Opt-in routed-expert-locality Adaptive-K scheduler for Qwen4 DFlash-2 (`0` = default off, `1` = on; strict fail-closed). Uses device-side 16-byte unique-expert popcount so target Level-Zero graph replay stays enabled. |
 | `XE_NGRAM_RESIDENCY` | `auto`, `ram`, `nvme`, or `mmap`; empty means `auto`, other invalid values fail. Normally set through `--ngram-residency`. |
@@ -194,3 +195,15 @@ The [Stateful Responses](#stateful-responses) table lists the history and vision
 | `XE_TP_NO_P2P`, `XE_PP_NO_P2P` | Force tensor-/pipeline-parallel traffic off direct P2P copies. Unset, empty, and `0` are off; any other value is on. |
 
 All other `XE_*` variables in `src/` are implementation, A/B, rollback, or diagnostics controls. Their meanings and defaults can change with kernel work; use them only when a bug report or release note explicitly asks for them.
+
+### Checking four-row MoE routing
+
+The existing kernel pack supports the default path. For `XE_MOE_ROUTER_M4=1`, rebuild the Qwen4 operations modules in a private copy of the complete kernel directory with matching sources and `build_all.sh`. Missing kernels fail at load time. The specialized router applies only where the fused grouped top-8 path is already active. The group table still has 64 entries per field, including the unused tail.
+
+```bash
+ONLY_STEMS=qwen4_ops,qwen4_ops_decode128 bash "$PACK/build_all.sh"
+g++ -std=c++20 -O2 -Isrc tests/test_qwen4_router_m4_gpu.cpp src/l0_runtime.cpp -lze_loader -pthread -o test_router_m4
+./test_router_m4 "$PACK" 0 "$ORIGINAL_PACK"
+```
+
+The test compares logits, IDs, weights, shared gates, group tables and optional rotated activations bit for bit. It also checks the arrival counter and guard regions. The optional final argument enables a comparison against the original router for all row counts from one to eight. For a live comparison, run the same binary and `--kernels "$PACK"` with `XE_MOE_ROUTER_M4=0` and `XE_MOE_ROUTER_M4=1`.
