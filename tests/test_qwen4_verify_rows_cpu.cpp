@@ -8,10 +8,13 @@
 // Regression for GitHub issue #55: two DFlash slots with K=7 verify 16 rows in one batch. Rows 9..16 must run the
 // exact-M=1 kernels, and no speculative batch may exceed 16 rows, otherwise paired greedy output differs from serial.
 #include "qwen4_verify_rows.hpp"
+#include "sampler.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <string>
+#include <vector>
 
 static int g_failed = 0;
 
@@ -20,8 +23,56 @@ static void check(const std::string& name, bool ok) {
     if (!ok) ++g_failed;
 }
 
+static void check_mtp_logits() {
+    using namespace xe2;
+    constexpr int shadow = 320, local = 256, vocab = 512;
+    const int count = q4_mtp_logit_count(true, shadow, local, vocab);
+    check("rank 0 uses the full shadow head even when wider than its target shard", count == shadow);
+    check("without a shadow head only the local target shard is readable",
+          q4_mtp_logit_count(false, 0, local, vocab) == local);
+    auto invalid = [](bool has_shadow, int rows, int shard, int target) {
+        try {
+            q4_mtp_logit_count(has_shadow, rows, shard, target);
+        } catch (const std::invalid_argument&) {
+            return true;
+        }
+        return false;
+    };
+    check("invalid draft widths and target vocabularies fail closed",
+          invalid(true, 0, local, vocab) && invalid(true, vocab + 1, local, vocab) &&
+          invalid(false, shadow, -1, vocab) && invalid(false, shadow, vocab + 1, vocab) &&
+          invalid(true, shadow, local, 0));
+
+    // Poison the first stale entry after the draft head. The same token is valid for target verification.
+    std::array<float, vocab> logits{};
+    logits[shadow] = 100.0f;
+    SamplingParams p;
+    p.temperature = 1.0f;
+    p.top_p = 0.95f;
+    for (int k : {0, 65, 256}) {
+        p.top_k = k;
+        Sampler draft, target;
+        const int proposal = draft.sample_one(logits.data(), count, p);
+        int replacement = -1;
+        const bool accepted = target.verify_draft_token(logits.data(), vocab, proposal, p, replacement);
+        check("CPU MTP excludes the stale tail and the target retains it at top_k=" + std::to_string(k),
+              !p.uses_gpu_topk() && proposal >= 0 && proposal < shadow && !accepted && replacement == shadow);
+    }
+
+    p.top_k = 20;
+    std::array<int, 64> ids{};
+    for (int i = 0; i < 64; ++i) ids[i] = i;
+    Sampler topk, reference;
+    std::vector<int> q_ids;
+    std::vector<float> q_probs;
+    const int proposal = topk.sample_topk_with_probs(logits.data(), ids.data(), 64, p, q_ids, q_probs);
+    check("top_k=20 still uses the GPU top-64 candidates",
+          p.uses_gpu_topk() && proposal == reference.sample_one(logits.data(), count, p));
+}
+
 int main() {
     using namespace xe2;
+    check_mtp_logits();
 
     bool exact_range = true;
     for (int rows = 1; rows <= 32; ++rows) {

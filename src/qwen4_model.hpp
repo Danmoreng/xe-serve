@@ -1398,6 +1398,14 @@ public:
     // temperature and whether the row holds a NaN (kernels/xe2_ops.cl logit_mass_f32_stage1/2), for
     // Sampler::sample_nucleus_from_topk.
     void read_top64_and_mass(float temperature, GpuTop64Mass& out);
+    // The draft head writes only this prefix of the shared logits buffer.
+    // Its tail can still contain target logits from the previous verify.
+    int read_mtp_logits(float* dst) {
+        const int n = q4_mtp_logit_count(has_shadow_lm_head_, lm_head_draft_.N, vocab_local_, cfg_.vocab_size);
+        l0_.d2h(dst, d_logits_, (size_t)n * sizeof(float));
+        l0_.sync();
+        return n;
+    }
     void read_all_logits(float* dst, int rows) {
         l0_.d2h(dst, d_logits_, (size_t)rows * cfg_.vocab_size * sizeof(float));
         l0_.sync();
@@ -1825,6 +1833,10 @@ public:
                      bool from_target_h, int* out_next_token,
                      bool compute_lm_head = true, bool compute_topk = true);
     void read_topk_logits(int M, int K, float* out_vals, int* out_idxs);
+    int read_mtp_logits(float* dst) {
+        if (!last_was_mtp_) throw std::runtime_error("MTP logits require a preceding draft");
+        return ranks_[0]->read_mtp_logits(dst);
+    }
     void read_all_logits(float* dst, int rows);
     void read_logits_row(int row, float* dst);
 };
@@ -1959,6 +1971,7 @@ public:
         throw std::runtime_error("Fail-closed: MTP is not supported with --pp");
     }
     void read_topk_logits(int M, int K, float* out_vals, int* out_idxs) { ranks_.back()->read_topk_logits(M, K, out_vals, out_idxs); }
+    int read_mtp_logits(float*) { throw std::runtime_error("MTP is not supported with --pp"); }
     void read_all_logits(float* dst, int rows) { ranks_.back()->read_all_logits(dst, rows); }
     void read_logits_row(int row, float* dst) { ranks_.back()->read_logits_row(row, dst); }
 };

@@ -3351,13 +3351,13 @@ private:
                     draft.sample_draft = do_sample && !j.req.sampling.has_penalties() && !j.req.structured;
                     int d0_g = 0;
                     engine_.mtp_forward(j.mtp_last_toks.data(), j.mtp_last_pos.data(),
-                                        (int)j.mtp_last_toks.size(), true, &d0_g, true, draft.sample_draft);
+                                        (int)j.mtp_last_toks.size(), true, &d0_g, true, draft.sample_draft && !j.full_vocab);
                     if (!draft.sample_draft) {
                         tokens[rows + 1] = d0_g;
                     } else if (j.full_vocab) {
                         if ((int)draft_full_logits.size() < vocab) draft_full_logits.resize((size_t)vocab);
-                        engine_.read_all_logits(draft_full_logits.data(), 1);
-                        tokens[rows + 1] = j.sampler.sample_one(draft_full_logits.data(), vocab, j.req.sampling);
+                        const int draft_vocab = engine_.read_mtp_logits(draft_full_logits.data());
+                        tokens[rows + 1] = j.sampler.sample_one(draft_full_logits.data(), draft_vocab, j.req.sampling);
                     } else {
                         engine_.read_topk_logits(1, 64, topk_vals.data(), topk_ids.data());
                         tokens[rows + 1] = j.sampler.sample_topk_with_probs(topk_vals.data(), topk_ids.data(), 64,
@@ -3365,12 +3365,12 @@ private:
                     }
                     for (int d = 1; d < k_want; ++d) {
                         int dp = j.cur_pos + d - 1, dt = tokens[rows + d], dg = 0;
-                        engine_.mtp_forward(&dt, &dp, 1, false, &dg, true, draft.sample_draft);
+                        engine_.mtp_forward(&dt, &dp, 1, false, &dg, true, draft.sample_draft && !j.full_vocab);
                         if (!draft.sample_draft) {
                             tokens[rows + 1 + d] = dg;
                         } else if (j.full_vocab) {
-                            engine_.read_all_logits(draft_full_logits.data(), 1);
-                            tokens[rows + 1 + d] = j.sampler.sample_one(draft_full_logits.data(), vocab, j.req.sampling);
+                            const int draft_vocab = engine_.read_mtp_logits(draft_full_logits.data());
+                            tokens[rows + 1 + d] = j.sampler.sample_one(draft_full_logits.data(), draft_vocab, j.req.sampling);
                         } else {
                             engine_.read_topk_logits(1, 64, topk_vals.data(), topk_ids.data());
                             tokens[rows + 1 + d] = j.sampler.sample_topk_with_probs(topk_vals.data(), topk_ids.data(), 64,
@@ -4150,14 +4150,14 @@ private:
                 const bool sample_draft = do_sample && !j->req.sampling.has_penalties() && !j->req.structured;
                 int d0_g = 0;
                 engine_.mtp_forward(j->mtp_last_toks.data(), j->mtp_last_pos.data(),
-                                    (int)j->mtp_last_toks.size(), true, &d0_g, true, sample_draft);
+                                    (int)j->mtp_last_toks.size(), true, &d0_g, true, sample_draft && !j->full_vocab);
                 if (!sample_draft) {
                     draft_toks[0] = d0_g;
                 } else if (j->full_vocab) {
                     // Draft from the shadow head's full logits; verification below is target-sample matching.
                     ensure_full_rows(1);
-                    engine_.read_all_logits(full_logits.data(), 1);
-                    draft_toks[0] = j->sampler.sample_one(full_logits.data(), vocab_size, j->req.sampling);
+                    const int draft_vocab = engine_.read_mtp_logits(full_logits.data());
+                    draft_toks[0] = j->sampler.sample_one(full_logits.data(), draft_vocab, j->req.sampling);
                 } else {
                     engine_.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
                     draft_toks[0] = j->sampler.sample_topk_with_probs(topk_vals.data(), topk_idxs.data(), 64,
@@ -4165,12 +4165,12 @@ private:
                 }
                 for (int d = 1; d < k_want; ++d) {
                     int dp = j->cur_pos + d - 1, dt = draft_toks[d - 1], dg = 0;
-                    engine_.mtp_forward(&dt, &dp, 1, false, &dg, true, sample_draft);
+                    engine_.mtp_forward(&dt, &dp, 1, false, &dg, true, sample_draft && !j->full_vocab);
                     if (!sample_draft) {
                         draft_toks[d] = dg;
                     } else if (j->full_vocab) {
-                        engine_.read_all_logits(full_logits.data(), 1);
-                        draft_toks[d] = j->sampler.sample_one(full_logits.data(), vocab_size, j->req.sampling);
+                        const int draft_vocab = engine_.read_mtp_logits(full_logits.data());
+                        draft_toks[d] = j->sampler.sample_one(full_logits.data(), draft_vocab, j->req.sampling);
                     } else {
                         engine_.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
                         draft_toks[d] = j->sampler.sample_topk_with_probs(topk_vals.data(), topk_idxs.data(), 64,
@@ -4749,8 +4749,8 @@ static int run_qwen4_session(EngineT& engine,
                 draft_toks[0] = sampler.sample_topk_with_probs(topk_vals.data(), topk_idxs.data(), 64, sp,
                                                                q_ids[0], q_probs[0]);
             } else {
-                engine.read_all_logits(logits_host.data(), 1);
-                draft_toks[0] = sampler.sample_one(logits_host.data(), vocab_size, sp);
+                const int draft_vocab = engine.read_mtp_logits(logits_host.data());
+                draft_toks[0] = sampler.sample_one(logits_host.data(), draft_vocab, sp);
             }
 
             // Chain draft_toks[1..k_want-1] using MTP's own d_mtp_h_
@@ -4767,8 +4767,8 @@ static int run_qwen4_session(EngineT& engine,
                     draft_toks[d] = sampler.sample_topk_with_probs(topk_vals.data(), topk_idxs.data(), 64, sp,
                                                                    q_ids[d], q_probs[d]);
                 } else {
-                    engine.read_all_logits(logits_host.data(), 1);
-                    draft_toks[d] = sampler.sample_one(logits_host.data(), vocab_size, sp);
+                    const int draft_vocab = engine.read_mtp_logits(logits_host.data());
+                    draft_toks[d] = sampler.sample_one(logits_host.data(), draft_vocab, sp);
                 }
             }
             auto td1 = std::chrono::steady_clock::now();

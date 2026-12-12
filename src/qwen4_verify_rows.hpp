@@ -2,6 +2,8 @@
 // Copyright 2026 xe-serve contributors
 
 #pragma once
+#include <stdexcept>
+
 // Row budget of one Qwen4 target verify batch (header-only, CPU-testable: tests/test_qwen4_verify_rows_cpu.cpp).
 //
 // Greedy speculation must match serial greedy bit for bit, so every verify row has to be computed by kernels
@@ -15,6 +17,15 @@
 namespace xe2 {
 
 inline constexpr int kQ4ExactVerifyRows = 16;
+
+// Only the active draft head's output is initialized. A shadow head lives on rank 0
+// and can be wider than that rank's shard of the target vocabulary.
+inline int q4_mtp_logit_count(bool has_shadow, int shadow_rows, int local_vocab, int target_vocab) {
+    const int count = has_shadow ? shadow_rows : local_vocab;
+    if (target_vocab <= 0 || count <= 0 || count > target_vocab)
+        throw std::invalid_argument("Qwen4 MTP logit count outside the target vocabulary");
+    return count;
+}
 
 // Rows [begin, begin + rows) of a batch that one exact kernel launch covers.
 struct Q4RowSlice {
