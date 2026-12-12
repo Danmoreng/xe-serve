@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [Unreleased]
+
+### Added
+- [Optional offline Ideogram 4.6 Dev experiment](docs/IMAGEGEN-EXPERIMENT.md) with native Qwen tokenization, 64-bit seeds, variable geometry, selectable samplers and schedules, structured prompts, an [offline layout editor](tools/imagegen/layout.html), Magic Prompt, VAE reference editing, masked img2img, Snapback and an offline paired ComfyUI report. Retain the fixed 1024 × 1024 capture for regression testing. The default build and serving API remain unchanged.
+
+### Changed
+- Accelerated native image generation with tiled FP32 text projections, an optional split-BF16 XMX encoder, batched gate preparation, attention rescaling only on new maxima, exact VAE input reuse and lossless Paeth PNG encoding.
+
+### Documentation
+- Added an [engineering proposal for optional image generation on Intel Arc](docs/IMAGE-GENERATION.md) and a [README diagram](README.md#proposed-image-generation-path). The study covers a single-B70 H3 Image case study, a native Ideogram 4.6 Dev implementation plan, weight formats and estimated memory limits by resolution.
+
 ## [0.14.1] - 2026-12-11
 
 > **Binary-only stability & bugfix release — zero kernel pack rebuild required:** reuses the verified `v0.14.0` 78-file AOT kernel pack (`xe-serve-kernels-v0.14.0.tar.gz`, SHA-256 `bf2708b37bb85fe5dec639e72528fc4a7d181d0c701989f335736b4847f13133`). Existing `v0.14.0` users only need to rebuild or update the `xe-serve` binary (`./install.sh --install-bin`).

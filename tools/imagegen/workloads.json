@@ -1,0 +1,13 @@
+[
+  {"name":"orbit","prompt":"A navy book cover with the title \"ORBIT 42\" in white, one orange circle below","seed":42},
+  {"name":"orbit-seed","prompt":"A navy book cover with the title \"ORBIT 42\" in white, one orange circle below","seed":43},
+  {"name":"portrait","prompt":"Candid film photograph of a 55-year-old woman potter in a cobalt blue work shirt and heavy canvas apron. She cups a freshly thrown clay bowl in her hands. Warm light from a high workshop window on the left, shelves softly out of focus, fine film grain.","seed":71253},
+  {"name":"type","prompt":"A Swiss modernist concert poster on cream paper. Large black uppercase text reads \"NACHTZUG\". Below it a single line of red text reads \"BERLIN 22:15\". A stylized black train on diagonal tracks. Precisely aligned typography.","seed":1977},
+  {"name":"mountains","prompt":"Wide panoramic photograph of a glacier lake at dawn, two tiny yellow kayaks in the middle distance, mist drifting through pine trees, snow-capped Alps reflected in the water. Cinematic natural lighting.","seed":123456789,"width":1344,"height":768},
+  {"name":"motion","prompt":"A red fox leaps across a stream, water droplets frozen against the morning sun, mossy rocks, sharp wildlife photography, eye level.","seed":0,"width":768,"height":1024},
+  {"name":"objects","prompt":"Three objects in a row on a pale lavender plinth. Left, a transparent green glass sphere. Center, a small matte yellow cube. Right, a tall polished copper cone. Soft studio light from above, crisp shadows, minimalist product photograph.","seed":1307},
+  {"name":"unicode","prompt":"Eine kleine japanische Teestube im Regen, warm leuchtende Papierlaternen, ein blaues Schild mit der weißen Aufschrift „お茶“, feine Tuschelinien und Aquarell auf rauem Papier.","seed":4294967297,"width":768,"height":768},
+  {"name":"json","prompt":"{\"description\":\"An Art Deco travel poster for the moon. A silver rocket arcs across a vast black sky, framed by a ring of golden stars.\",\"style\":\"layered screen print\",\"text\":\"LUNA\"}","seed":603,"width":512,"height":768},
+  {"name":"heun","prompt":"An isometric pixel art greenhouse filled with exotic plants and a single orange cat asleep by the door, pastel blue background.","seed":4711,"width":512,"height":512,"steps":7,"sampler":"heun"},
+  {"name":"dpmpp","prompt":"A tiny coastal lighthouse at dusk, hand cut paper collage, navy blue waves with sharp white crests.","seed":129,"width":512,"height":512,"steps":12,"sampler":"dpmpp_2m","scheduler":"simple"}
+]

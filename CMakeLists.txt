@@ -192,3 +192,45 @@ foreach(nh_gpu test_nemotron_h_moe_gpu test_nemotron_h_ops_gpu)
         target_link_libraries(${nh_gpu} PRIVATE ze_loader Threads::Threads)
     endif()
 endforeach()
+
+option(XE_SERVE_IMAGEGEN "Build the experimental offline Ideogram image runner" OFF)
+if(XE_SERVE_IMAGEGEN)
+    add_executable(xe-imagegen
+        src/imagegen/main.cpp
+        src/imagegen/device.cpp
+        src/imagegen/denoise.cpp
+        src/imagegen/condition.cpp
+        src/imagegen/decoder.cpp
+        src/imagegen/encoder.cpp
+        src/imagegen/generate.cpp
+        src/imagegen/magic.cpp
+        src/imagegen/magic_vision.cpp
+        src/imagegen/magic_prompt.cpp
+        src/imagegen/request.cpp
+        src/imagegen/structured.cpp
+        src/imagegen/prompt.cpp
+        src/imagegen/snapback.cpp
+        src/imagegen/sampling.cpp
+        src/imagegen/plan.cpp
+        src/safetensors.cpp
+        src/l0_runtime.cpp
+    )
+    find_package(PNG REQUIRED)
+    find_package(nlohmann_json REQUIRED)
+    find_package(ICU REQUIRED COMPONENTS uc i18n)
+    find_package(JPEG QUIET)
+    if(JPEG_FOUND)
+        target_compile_definitions(xe-imagegen PRIVATE XE_IMAGEGEN_JPEG)
+        target_link_libraries(xe-imagegen PRIVATE JPEG::JPEG)
+    endif()
+    target_compile_definitions(xe-imagegen PRIVATE XE_IMAGEGEN_METRICS)
+    target_include_directories(xe-imagegen PRIVATE src)
+    target_compile_options(xe-imagegen PRIVATE -O3 -Wall -Wextra)
+    target_link_libraries(xe-imagegen PRIVATE ze_loader Threads::Threads PNG::PNG ICU::uc ICU::i18n nlohmann_json::nlohmann_json)
+    # SHA-NI acceleration for multi-GiB checkpoints; portable implementation otherwise.
+    find_package(OpenSSL QUIET COMPONENTS Crypto)
+    if(OpenSSL_FOUND)
+        target_link_libraries(xe-imagegen PRIVATE OpenSSL::Crypto)
+        target_compile_definitions(xe-imagegen PRIVATE XE_IMAGEGEN_OPENSSL)
+    endif()
+endif()

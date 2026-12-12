@@ -94,6 +94,11 @@ public:
     bool vram_capped_ = false;
     uint64_t max_alloc_bytes_ = 0;
     std::atomic<uint64_t> alloc_device_bytes_{0};
+#ifdef XE_IMAGEGEN_METRICS
+    // Single-stream offline runner only. Count submitted copies independently
+    // of model code, including copies from the bounded file uploader.
+    uint64_t image_h2d_bytes_ = 0, image_d2h_bytes_ = 0, image_peak_bytes_ = 0;
+#endif
 
     // Compression policy for device buffers that a peer GPU writes (TP all-reduce / all-gather targets).
     // Compute-runtime 26.35+ on kernel 7.2.7+ may compress Xe2 device memory; residency made with

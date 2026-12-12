@@ -1,0 +1,107 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="786" viewBox="0 0 1200 786" role="img" aria-labelledby="title description">
+  <title id="title">Ideogram 4.6 Dev on one Arc Pro B70 — proposed weight lifetimes</title>
+  <desc id="description">Encode the prompt once, release the text encoder, keep the full diffusion transformer on the GPU for all 12 steps, then make room for the decoder. With a 32 GiB budget, 3 GiB reserved and three full-size BF16 decoder buffers, estimated space for retained transformer weights falls from 27.34 GiB at 1024 squared to 4.84 GiB at 4096 squared. These are planning estimates.</desc>
+  <style>
+    text { font-family: Arial, Helvetica, sans-serif; fill: #F1F5F9 }
+    .mono { font-family: Consolas, 'Liberation Mono', monospace; font-size: 17px; font-weight: 700; letter-spacing: 1px }
+    .big { font-size: 45px; font-weight: 700; letter-spacing: -1px }
+    .head { font-size: 27px; font-weight: 700 }
+    .body { font-size: 21px }
+    .small { font-size: 18px }
+    .key { font-size: 21px; font-weight: 700 }
+    .sub { fill: #A7B6CC }
+    .cyan { fill: #22D3EE }
+    .amber { fill: #F59E0B }
+    .panel { fill: #101622; stroke: #1E293B }
+    .bar { fill: #26354B }
+  </style>
+  <rect width="1200" height="786" fill="#090D14"/>
+  <text x="44" y="46" class="mono cyan">IDEOGRAM 4.6 DEV   /   TEXT TO IMAGE</text>
+  <text x="1156" y="46" text-anchor="end" class="mono amber">PROPOSAL   /   ESTIMATES ONLY</text>
+  <text x="42" y="107" class="big">Load the transformer once for all 12 steps</text>
+  <text x="44" y="148" class="body sub">Arc Pro B70   ·   32 GiB budget   ·   one image   ·   no chat model on the GPU</text>
+
+  <rect x="44" y="180" width="310" height="206" rx="6" class="panel"/>
+  <text x="66" y="216" class="mono sub">01   /   QWEN3-VL-8B</text>
+  <text x="66" y="256" class="head">Encode the prompt</text>
+  <text x="66" y="293" class="body">Load ~15.2 GiB BF16.</text>
+  <text x="66" y="325" class="body sub">Keep the prompt features.</text>
+  <text x="66" y="357" class="body cyan">Release the encoder.</text>
+
+  <rect x="390" y="180" width="420" height="206" rx="6" class="panel"/>
+  <text x="412" y="216" class="mono cyan">02   /   DIFFUSION TRANSFORMER</text>
+  <text x="412" y="256" class="head">Denoise the latent</text>
+  <text x="412" y="293" class="body">Load ~17.3 GiB BF16 or ~9.5 GiB INT8.</text>
+  <g fill="#22D3EE">
+    <rect x="412" y="311" width="27" height="15" rx="2"/>
+    <rect x="443.7" y="311" width="27" height="15" rx="2"/>
+    <rect x="475.4" y="311" width="27" height="15" rx="2"/>
+    <rect x="507.1" y="311" width="27" height="15" rx="2"/>
+    <rect x="538.8" y="311" width="27" height="15" rx="2"/>
+    <rect x="570.5" y="311" width="27" height="15" rx="2"/>
+    <rect x="602.2" y="311" width="27" height="15" rx="2"/>
+    <rect x="633.9" y="311" width="27" height="15" rx="2"/>
+    <rect x="665.6" y="311" width="27" height="15" rx="2"/>
+    <rect x="697.3" y="311" width="27" height="15" rx="2"/>
+    <rect x="729" y="311" width="27" height="15" rx="2"/>
+    <rect x="760.7" y="311" width="27" height="15" rx="2"/>
+  </g>
+  <text x="412" y="357" class="body cyan">Reuse all 34 blocks at every step.</text>
+
+  <rect x="846" y="180" width="310" height="206" rx="6" class="panel"/>
+  <text x="868" y="216" class="mono sub">03   /   VAE DECODER</text>
+  <text x="868" y="256" class="head">Decode to pixels</text>
+  <text x="868" y="293" class="body">Keep the final latent.</text>
+  <text x="868" y="325" class="body sub">Load ≤0.16 GiB of weights.</text>
+  <text x="868" y="357" class="body cyan">Write PNG on the CPU.</text>
+  <path d="M361 283h21m-9-9 9 9-9 9 M817 283h21m-9-9 9 9-9 9" fill="none" stroke="#22D3EE" stroke-width="3"/>
+
+  <text x="44" y="443" class="head">How much of the transformer can stay during decode?</text>
+  <text x="44" y="480" class="body sub">Free only the shortfall. A new seed can reuse the prompt features and any weights still on the GPU.</text>
+
+  <g class="sub">
+    <text x="44" y="528" class="mono sub">OUTPUT</text>
+    <text x="278" y="528" class="mono sub">ROOM FOR WEIGHTS  /  GiB</text>
+    <text x="795" y="528" text-anchor="middle" class="mono sub">BF16  /  17.32 GiB</text>
+    <text x="1052" y="528" text-anchor="middle" class="mono sub">INT8  /  9.50 GiB</text>
+  </g>
+  <path d="M44 542H1156 M44 706H1156" stroke="#26354B"/>
+  <g transform="translate(0 571)">
+    <text x="44" class="key">1024²</text>
+    <text x="236" text-anchor="end" class="body sub">1.05 MP</text>
+    <rect x="278" y="-15" width="272" height="15" rx="2" class="bar"/>
+    <rect x="278" y="-15" width="232.39" height="15" rx="2" fill="#3B82F6"/>
+    <text x="626" text-anchor="end" class="key">27.34</text>
+    <text x="795" text-anchor="middle" class="body cyan">Keep all</text>
+    <text x="1052" text-anchor="middle" class="body cyan">Keep all</text>
+  </g>
+  <g transform="translate(0 610)">
+    <text x="44" class="key">2048²</text>
+    <text x="236" text-anchor="end" class="body sub">4.19 MP</text>
+    <rect x="278" y="-15" width="272" height="15" rx="2" class="bar"/>
+    <rect x="278" y="-15" width="194.14" height="15" rx="2" fill="#3B82F6"/>
+    <text x="626" text-anchor="end" class="key">22.84</text>
+    <text x="795" text-anchor="middle" class="body cyan">Keep all</text>
+    <text x="1052" text-anchor="middle" class="body cyan">Keep all</text>
+  </g>
+  <g transform="translate(0 649)">
+    <text x="44" class="key">3072²</text>
+    <text x="236" text-anchor="end" class="body sub">9.44 MP</text>
+    <rect x="278" y="-15" width="272" height="15" rx="2" class="bar"/>
+    <rect x="278" y="-15" width="130.39" height="15" rx="2" fill="#3B82F6"/>
+    <text x="626" text-anchor="end" class="key">15.34</text>
+    <text x="795" text-anchor="middle" class="body amber">Free 1.98 GiB</text>
+    <text x="1052" text-anchor="middle" class="body cyan">Keep all</text>
+  </g>
+  <g transform="translate(0 688)">
+    <text x="44" class="key">4096²</text>
+    <text x="236" text-anchor="end" class="body sub">16.78 MP</text>
+    <rect x="278" y="-15" width="272" height="15" rx="2" class="bar"/>
+    <rect x="278" y="-15" width="41.14" height="15" rx="2" fill="#3B82F6"/>
+    <text x="626" text-anchor="end" class="key">4.84</text>
+    <text x="795" text-anchor="middle" class="body amber">Free 12.48 GiB</text>
+    <text x="1052" text-anchor="middle" class="body amber">Free 4.66 GiB</text>
+  </g>
+  <text x="44" y="737" class="small sub">Decode estimate with 3 GiB reserved, 0.16 GiB for the VAE and three full-frame 256-channel BF16 buffers.</text>
+  <text x="44" y="764" class="small sub">Tiling could keep more weights resident. Actual limits require GPU measurements. INT8 uses the proposed group-128 layout.</text>
+</svg>

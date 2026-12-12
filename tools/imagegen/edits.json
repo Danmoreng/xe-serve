@@ -1,0 +1,6 @@
+[
+  {"name":"edit","prompt":"Change only the orange circle to a bright green circle. Keep the navy background and white lettering exactly as they are.","seed":720,"reference":["orbit.png"]},
+  {"name":"edit-snap","prompt":"Change only the orange circle to a bright green circle. Keep the navy background and white lettering exactly as they are.","seed":720,"reference":["orbit.png"],"snapback":true},
+  {"name":"img2img","prompt":"A navy blue vintage book cover reading ORBIT 42 in white and a copper planet, worn linen texture","seed":137,"steps":6,"denoise":0.45,"init":"orbit.png"},
+  {"name":"cfg","prompt":"A hand-painted yellow ceramic teapot in a sunlit kitchen, flower pattern, watercolor on textured paper.","negative":"monochrome, black and white","cfg":1.5,"seed":141,"steps":8,"width":512,"height":512}
+]

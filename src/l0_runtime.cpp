@@ -594,6 +594,9 @@ void* L0Runtime::alloc_device_impl(size_t bytes, size_t align, bool uncompressed
     ze_check(zeMemAllocDevice(context_, &ddesc, bytes, align, device_, &ptr), "zeMemAllocDevice");
     device_allocs_.push_back(ptr);
     alloc_device_bytes_ += bytes;
+#ifdef XE_IMAGEGEN_METRICS
+    image_peak_bytes_ = std::max(image_peak_bytes_, alloc_device_bytes_.load());
+#endif
     return ptr;
 }
 
@@ -767,6 +770,9 @@ void L0Runtime::h2d_bcs(void* dst_dev, const void* src_host, size_t bytes, ze_ev
     if (bytes == 0) throw std::runtime_error("h2d_bcs of zero bytes cannot signal its event");
     if (!copy_cl_) throw std::runtime_error("h2d_bcs without a copy engine (call init_copy_engine first)");
     ze_check(zeCommandListAppendMemoryCopy(copy_cl_, dst_dev, src_host, bytes, signal_or_null, 0, nullptr), "h2d_bcs");
+#ifdef XE_IMAGEGEN_METRICS
+    image_h2d_bytes_ += bytes;
+#endif
 }
 
 void L0Runtime::d2h_bcs(void* dst_host, const void* src_dev, size_t bytes, ze_event_handle_t signal_or_null) {
@@ -815,12 +821,18 @@ void L0Runtime::h2d(void* dst_dev, const void* src_host, size_t bytes) {
     if (bytes == 0) return;
     drain_before_imm_append();
     ze_check(zeCommandListAppendMemoryCopy(active_cl_, dst_dev, src_host, bytes, nullptr, 0, nullptr), "h2d");
+#ifdef XE_IMAGEGEN_METRICS
+    image_h2d_bytes_ += bytes;
+#endif
 }
 
 void L0Runtime::d2h(void* dst_host, const void* src_dev, size_t bytes) {
     if (bytes == 0) return;
     drain_before_imm_append();
     ze_check(zeCommandListAppendMemoryCopy(active_cl_, dst_host, src_dev, bytes, nullptr, 0, nullptr), "d2h");
+#ifdef XE_IMAGEGEN_METRICS
+    image_d2h_bytes_ += bytes;
+#endif
 }
 
 void L0Runtime::d2d(void* dst_dev, const void* src_dev, size_t bytes) {

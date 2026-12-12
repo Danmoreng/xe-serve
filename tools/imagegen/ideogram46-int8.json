@@ -1,0 +1,39 @@
+{
+  "version": 1,
+  "model_type": "ideogram-4.6-dev",
+  "layout": "comfy",
+  "precision": "int8_convrot",
+  "components": {
+    "encoder": [
+      {
+        "path": "text_encoders/qwen3vl_8b_int8_convrot.safetensors",
+        "bytes": 9350798360,
+        "sha256": "8bfd0f6e12abf2d2d697ecc888e5e90b0d6741d6708f05799f53afa560452e8f"
+      }
+    ],
+    "dit": [
+      {
+        "path": "diffusion_models/ideogram_4.6_int8_convrot.safetensors",
+        "bytes": 9588217306,
+        "sha256": "065b12b2ccd96cf7a79a89d8bb8bd932e7fd756b24ed249c980d1a712042d5af"
+      }
+    ],
+    "vae": [
+      {
+        "path": "vae/flux2-vae.safetensors",
+        "bytes": 336211292,
+        "sha256": "868fe7b343cc8f3a19dbcfcafbc3d5f888802be3f89bd81b65b3621a066ce8f3"
+      }
+    ]
+  },
+  "request": {
+    "width": 1024,
+    "height": 1024,
+    "text_rows": 29
+  },
+  "profile": {
+    "device_bytes": 34242297856,
+    "reserve_bytes": 3221225472,
+    "max_alloc_bytes": 2147483648
+  }
+}

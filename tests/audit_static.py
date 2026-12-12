@@ -57,7 +57,7 @@ def check_kernel_abi():
     mismatches = []
     missing_literals = []
     checked = 0
-    for path in sorted(glob.glob(f"{ROOT}/src/*.cpp")):
+    for path in sorted(glob.glob(f"{ROOT}/src/**/*.cpp", recursive=True) + glob.glob(f"{ROOT}/src/imagegen/*.hpp")):
         bn = os.path.basename(path)
         txt = open(path).read()
         txt_nc = re.sub(r"//.*", "", txt)
@@ -193,7 +193,7 @@ def check_decode128_spill_coverage():
 
 def check_cpp_warnings():
     r = subprocess.run(
-        ["bash", "-c", f"cd {ROOT} && g++ -std=c++20 -O2 -Wall -Wextra -Wuninitialized -Wno-unused-parameter -Isrc -fsyntax-only src/*.cpp 2>&1"],
+        ["bash", "-c", f"cd {ROOT} && g++ -std=c++20 -O2 -Wall -Wextra -Wuninitialized -Wno-unused-parameter -Isrc -fsyntax-only src/*.cpp src/imagegen/*.cpp -DXE_IMAGEGEN_METRICS 2>&1"],
         capture_output=True,
         text=True,
     )
@@ -278,7 +278,7 @@ def check_privacy():
 
 def check_h2d_lifetimes():
     bad = []
-    for p in sorted(glob.glob(f"{ROOT}/src/*.cpp")):
+    for p in sorted(glob.glob(f"{ROOT}/src/**/*.cpp", recursive=True)):
         lines = open(p).read().splitlines()
         for i, l in enumerate(lines, 1):
             if "h2d(" in l and ".data()" in l:
@@ -500,7 +500,7 @@ def check_xe_core_contract():
 def check_doc_cli_flags_and_env():
     """Gate A+D: every --flag in documented xe-serve commands and XE_* env var in active docs must exist in code."""
     src_blob = ""
-    for p in sorted(glob.glob(f"{ROOT}/src/*.cpp") + glob.glob(f"{ROOT}/src/*.hpp")):
+    for p in sorted(glob.glob(f"{ROOT}/src/**/*.cpp", recursive=True) + glob.glob(f"{ROOT}/src/*.hpp")):
         src_blob += open(p, errors="ignore").read() + "\n"
     cli_src = open(f"{ROOT}/src/cli_config.hpp").read() if os.path.exists(f"{ROOT}/src/cli_config.hpp") else ""
     known_flags = set(re.findall(r'==\s*"--([a-z0-9-]+)"', src_blob))

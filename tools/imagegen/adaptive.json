@@ -1,0 +1,3 @@
+[
+  {"name":"adaptive","prompt":"Steam rising from a cup of black tea, ink drawing.","width":256,"height":256,"steps":4,"seed":81,"sampler":"dpm_adaptive"}
+]

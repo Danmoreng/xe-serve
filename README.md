@@ -133,6 +133,12 @@ Real third-party community machines alongside our `1×` / `2×` Arc Pro B70 refe
 - **Pre-quantized Hugging Face collections:** [Qwen4-35B-A3B Tiers + PLE + DFlash-2](https://huggingface.co/collections/SergiioB/xe-serve-qwen4-35b-a3b-intel-arc-battlemage-6b13db5dbb20ee56eb44363f) · [Qwen3.8, Gemma-4 & Xe2 Models](https://huggingface.co/collections/SergiioB/xe-serve-qwen38-gemma-4-and-xe2-models-6b13db5e1608b0905bca833f).
 - **Don't see the model you want?** Open a **[Model Support Request](https://github.com/SergiioB/xe-serve/issues/new?template=model-request.yml)** with the exact Hugging Face repo ID + license, `config.json` `model_type`/`architectures`, and your Intel Arc card + host RAM.
 
+### Proposed image generation path
+
+The optional [offline experiment](docs/IMAGEGEN-EXPERIMENT.md) runs **Ideogram 4.6 Dev** on a B70 from UTF-8 prompts and seeds through PNG. It supports reference edits, Snapback, structured prompts, Magic Prompt and sampler selection in C++20 with OpenCL C and Level Zero. The text server has no image endpoint. The [engineering study](docs/IMAGE-GENERATION.md#ideogram-weight-lifetimes) explains the loading schedule, [resolution estimates by card](docs/IMAGE-GENERATION.md#how-many-megapixels-fit) and [weight formats](docs/IMAGE-GENERATION.md#native-weight-formats).
+
+![Proposed Ideogram run on a B70. Release the encoder after the prompt, reuse the transformer for all 12 steps, then free only enough weights for the decoder.](docs/assets/ideogram-46-residency.svg)
+
 ---
 
 ## Help a Solo Dev Test More Cards (Optional, ~3 min)

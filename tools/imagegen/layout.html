@@ -1,0 +1,908 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: Apache-2.0
+     Copyright 2026 xe-serve contributors -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src blob: data:; base-uri 'none'; form-action 'none'">
+<title>Layout editor · Ideogram 4.6</title>
+<style>
+:root {
+  --ink:#212321; --muted:#656861; --line:#ddded9; --soft:#f4f4f1; --white:#fff;
+  --accent:#c4381e; --active:#fff0eb; --mono:ui-monospace,"Liberation Mono",monospace;
+  color:var(--ink); background:var(--white); font:14px/1.45 system-ui,sans-serif;
+}
+* { box-sizing:border-box }
+[hidden] { display:none !important }
+body { margin:0; height:100vh; height:100dvh; display:grid; grid-template-rows:auto minmax(0,1fr) auto }
+header, footer, .row, .actions, .tools, .caption { display:flex; align-items:center; gap:8px }
+header, footer { padding:13px 20px; flex-wrap:wrap }
+header { border-bottom:1px solid var(--line) }
+footer { border-top:1px solid var(--line) }
+h1, h2, p { margin:0 }
+h1 { font-size:18px; letter-spacing:-.6px; font-weight:690 }
+h2 { font-size:14px; letter-spacing:-.2px; font-weight:680 }
+small, .muted, .caption { font-size:12px; color:var(--muted) }
+.brand { color:var(--accent); margin-right:3px }
+.tag, .index, #scale, .eyebrow { font:11px/1.5 var(--mono); letter-spacing:.06em; text-transform:uppercase; color:var(--muted) }
+.tag { padding:3px 7px; background:var(--soft); border-radius:4px }
+.grow, .row > label { flex:1; min-width:0 }
+.spacer { margin-left:auto }
+button, input, select, textarea { font:inherit; font-size:13px; color:inherit; border:1px solid var(--line); background:white; border-radius:6px; min-width:0 }
+button {
+  display:inline-flex; align-items:center; justify-content:center; gap:6px;
+  font-weight:550; padding:0 11px; height:34px; cursor:pointer; white-space:nowrap; flex-shrink:0;
+}
+button svg { width:16px; height:16px; stroke:currentColor; fill:none; stroke-width:1.75; stroke-linejoin:round; stroke-linecap:round }
+button:hover:not(:disabled) { background:#eeeFEB; border-color:#c5c6c1 }
+button:disabled { opacity:.38; cursor:default }
+button.icon { width:32px; height:32px; padding:0 }
+button.plain { border-color:transparent; background:transparent }
+button.primary { background:var(--ink); color:white; border-color:var(--ink) }
+button.primary:hover:not(:disabled) { background:#424640 }
+button[aria-pressed=true], button[aria-pressed=true]:hover { color:white; background:var(--accent); border-color:var(--accent) }
+button.danger:hover:not(:disabled) { color:var(--accent); background:var(--active) }
+:focus-visible { outline:2px solid var(--accent); outline-offset:2px }
+main { display:grid; min-height:0; grid-template-columns:clamp(246px,21vw,318px) minmax(0,1fr) clamp(264px,22vw,340px) }
+aside { min-height:0; overflow:auto; scrollbar-width:thin }
+section { padding:17px 18px; display:grid; gap:12px }
+section + section { border-top:1px solid var(--line) }
+label, .field { font-size:12px; font-weight:550; color:#545750; display:grid; gap:5px }
+input, select, textarea { display:block; padding:7px 9px; font-weight:400; width:100%; line-height:1.45; color:var(--ink) }
+textarea { min-height:58px; resize:vertical }
+input[type=number], #filename { font-family:var(--mono); font-variant-numeric:tabular-nums }
+input[type=range] { padding:0; accent-color:var(--accent) }
+.palette { display:flex; flex-wrap:wrap; gap:6px }
+.swatch { position:relative }
+input[type=color] { padding:0; cursor:pointer; width:32px; height:32px; overflow:hidden; border:1px solid #0002 }
+input[type=color]::-webkit-color-swatch-wrapper { padding:0 }
+input[type=color]::-webkit-color-swatch { border:none }
+input[type=color]::-moz-color-swatch { border:none }
+.swatch button { position:absolute; right:-4px; top:-5px; width:16px; height:16px; padding:0; line-height:1; font-size:13px; border-radius:50% }
+.palette input[type=text] { width:79px; padding:4px 6px; font:12px var(--mono) }
+#desk {
+  display:grid; grid-template-rows:auto auto 1fr auto; min-height:0; min-width:0; gap:12px; padding:16px;
+  background:radial-gradient(#0001 .75px, transparent .9px) center / 14px 14px,#e9e9e5;
+  border-inline:1px solid var(--line);
+}
+.tools {
+  justify-self:center; justify-content:center; flex-wrap:wrap; gap:2px; background:white;
+  border-radius:9px; padding:4px; box-shadow:0 1px 3px #0001,0 0 0 1px #0001;
+}
+.tools button { border-color:transparent; height:32px; padding:0 9px }
+.divider { width:1px; height:20px; margin:0 4px; background:var(--line) }
+#overlayControls { width:min(340px,100%); justify-self:center }
+#mat { grid-row:3; min-height:0; min-width:0; position:relative; margin:10px 12px }
+#paper {
+  position:absolute; top:50%; left:50%; transform:translate(-50%,-50%); touch-action:none; user-select:none;
+  background:#fff; box-shadow:0 1px 3px #15191422,0 12px 25px #15191416;
+}
+#paper.draw { cursor:crosshair }
+#paper.grid::after {
+  content:""; position:absolute; inset:0; pointer-events:none; z-index:3; opacity:.47;
+  background:linear-gradient(to right,#56758b88 1px, transparent 1px),linear-gradient(to bottom,#56758b88 1px,transparent 1px);
+  background-size:10% 10%;
+}
+#overlay { position:absolute; inset:0; width:100%; height:100%; object-fit:fill; pointer-events:none }
+.region { position:absolute; cursor:move; outline:1px dashed #6e6f6980; display:grid; place-items:center }
+.region:hover { outline-color:var(--accent) }
+.region.selected { outline:2px solid var(--accent) }
+.region .content { width:100%; height:100%; overflow:hidden; position:absolute; display:grid; place-items:center; pointer-events:none }
+.region .lettering { font:900 100px/1 "Arial",sans-serif; white-space:pre; text-align:center; letter-spacing:-.04em }
+.region .content svg { width:100%; height:100%; position:absolute }
+.region .placeholder { font-size:12px; font-weight:600; color:#393c37; text-align:center; padding:8px; overflow-wrap:anywhere; background:repeating-linear-gradient(135deg,#ebece7ce 0 6px,#e1e3dfce 6px 7px) }
+.region .handle { width:12px; height:12px; border-radius:3px; border:1.5px solid var(--accent); background:white; position:absolute; transform:translate(-50%,-50%); z-index:4 }
+#paper.draw .region { pointer-events:none }
+#paper.tracing .region { background:#fff3; outline-color:#777 }
+#paper.tracing .selected { background:#e9452226; outline-color:var(--accent) }
+.caption { justify-content:space-between; flex-wrap:wrap; gap:4px }
+#regions { display:grid; gap:4px; max-height:220px; overflow:auto; scrollbar-width:thin }
+.layer { display:flex; width:100%; justify-content:flex-start; border-color:transparent; padding:0 9px; gap:10px; height:39px; text-align:left }
+.layer > .grow { overflow:hidden; text-overflow:ellipsis }
+.layer[aria-current=true] { border-color:#edb3a5; color:#9b2714; background:var(--active) }
+.layer .chip { width:12px; height:12px; border:1px solid #0002; border-radius:3px }
+#bounds { display:grid; grid-template-columns:1fr 1fr; gap:8px }
+#filename { width:13ch; min-width:13ch }
+code { font:12px/1.6 var(--mono); display:block; overflow-wrap:anywhere; user-select:all }
+dialog { width:min(650px,95vw); padding:18px; border:none; border-radius:10px; color:inherit }
+dialog::backdrop { background:#1a1b1966 }
+#json { margin:14px 0; height:55vh; font:13px/1.5 var(--mono); background:var(--soft); white-space:pre; resize:none }
+#message { position:fixed; z-index:7; bottom:85px; left:50%; transform:translateX(-50%); background:var(--ink); color:white; border-radius:7px; padding:10px 16px; width:max-content; max-width:90vw; overflow-wrap:anywhere }
+@media (max-width:1120px) {
+  section { padding:14px }
+  #desk { padding:12px 8px }
+  .tools button { padding:0 6px }
+  .tools .divider { display:none }
+}
+@media (max-width:930px), (max-height:510px) {
+  body { display:block; height:auto }
+  main { grid-template-columns:1fr 1fr }
+  #desk { grid-column:1/-1; grid-row:1; height:clamp(460px,76vh,860px); border-bottom:1px solid var(--line) }
+  aside { overflow:visible }
+  #inspector { grid-row:2; grid-column:1; border-right:1px solid var(--line) }
+  header, footer { padding:12px }
+  #command { flex-basis:100%; order:1 }
+}
+@media (max-width:600px) {
+  main { display:flex; flex-direction:column }
+  #desk { order:-2; height:clamp(390px,108vw + 118px,76vh) }
+  #inspector { order:-1; border:0; border-bottom:1px solid var(--line) }
+  header .actions { width:100%; gap:4px; flex-wrap:wrap }
+  header .actions button { padding:0 6px }
+  header .actions .icon { width:27px }
+  #undo { margin-left:auto }
+  .tools button { font-size:12px }
+  .tools button svg { display:none }
+  footer { gap:5px }
+  footer button { padding:0 6px; font-size:12px }
+  footer .eyebrow { display:none }
+}
+</style>
+</head>
+<body>
+<header>
+  <div class="row">
+    <svg class="brand" width="26" height="26" viewBox="0 0 26 26" fill="currentColor" aria-hidden="true">
+      <path d="M0 0h12v17H0zM14 0h12v8H14zM14 10h12v16H14zM0 19h12v7H0z"/>
+    </svg>
+    <h1>Layout editor</h1><span class="tag">Ideogram 4.6</span>
+  </div>
+  <div class="actions spacer">
+    <button class="plain" id="new">New</button><button class="plain" id="example">Example</button>
+    <button class="icon plain" title="Undo (Ctrl Z)" aria-label="Undo" id="undo" data-icon="undo"></button>
+    <button class="icon plain" title="Redo (Ctrl Shift Z)" aria-label="Redo" id="redo" data-icon="redo"></button>
+    <button id="open" data-icon="up">Import JSON</button>
+    <input type="file" id="file" accept=".json,application/json" hidden>
+    <button id="save" class="primary" data-icon="down">Export JSON</button>
+  </div>
+</header>
+<main>
+  <aside aria-label="Canvas and prompt">
+    <section>
+      <div class="row"><h2>Canvas</h2><span class="spacer eyebrow">Pixels</span></div>
+      <div class="row">
+        <label>Width<input id="width" type="number" min="256" max="8192" step="16"></label>
+        <button id="swap" class="icon plain" title="Swap dimensions" aria-label="Swap dimensions" data-icon="swap"></button>
+        <label>Height<input id="height" type="number" min="256" max="8192" step="16"></label>
+      </div>
+      <select aria-label="Size preset" id="presets">
+        <option value="">Custom size</option>
+        <option value="1024x1024">Square · 1024 × 1024</option>
+        <option value="896x1344">Poster · 896 × 1344</option>
+        <option value="1344x896">Landscape · 1344 × 896</option>
+        <option value="768x1344">Portrait · 768 × 1344</option>
+        <option value="1344x768">Wide · 1344 × 768</option>
+        <option value="2048x2048">Square · 2048 × 2048</option>
+      </select>
+    </section>
+    <section>
+      <h2>Scene</h2>
+      <label>Description<textarea id="high_level_description" rows="5" placeholder="What should the image show?"></textarea></label>
+      <label>Background<textarea id="background" rows="3" placeholder="Setting, surface, negative space…"></textarea></label>
+    </section>
+    <section>
+      <h2>Style</h2>
+      <select id="style" aria-label="Style">
+        <option value="none">Unspecified</option>
+        <option value="art_style">Art &amp; design</option>
+        <option value="photo">Photography</option>
+      </select>
+      <div id="styleFields" style="display:grid;gap:12px">
+        <label><span id="detailLabel">Art direction</span><input id="detail"></label>
+        <div class="field">Global palette<div class="palette" id="globalPalette"></div></div>
+        <label>Medium<input id="medium" placeholder="Oil on linen"></label>
+        <label>Lighting<input id="lighting" placeholder="Late afternoon sun"></label>
+        <label>Aesthetics<input id="aesthetics" placeholder="Quiet, restrained"></label>
+      </div>
+    </section>
+    <section>
+      <label>Model prompt indentation<input id="indent" type="number" min="0" max="8"></label>
+      <small>Everything stays in this tab. Export a JSON file to keep your work.</small>
+    </section>
+  </aside>
+  <div id="desk">
+    <div class="tools" role="group" aria-label="Canvas tools">
+      <button data-tool="select" data-icon="select" title="Select and move (V)">Select</button>
+      <button data-tool="text" data-icon="text" title="Draw text (T)">Text</button>
+      <button data-tool="obj" data-icon="obj" title="Draw object (R)">Object</button>
+      <span class="divider"></span>
+      <button id="grid" data-icon="grid" aria-pressed="false" title="Show grid (G)">Grid</button>
+      <button id="trace" data-icon="image" title="Trace a local image, stretched to the canvas">Overlay</button>
+      <input id="image" type="file" accept="image/png,image/jpeg,image/webp" hidden>
+    </div>
+    <div id="overlayControls" hidden class="row">
+      <label for="opacity">Opacity</label><input id="opacity" type="range" min="0" max="100" value="70">
+      <button id="removeOverlay">Remove guide</button>
+    </div>
+    <div id="mat"><div id="paper" role="group" aria-label="Layout preview">
+      <img id="overlay" alt="Local tracing guide" draggable="false" hidden>
+      <div id="art"></div>
+    </div></div>
+    <div class="caption"><span id="hint">Layout preview · Objects are placeholders</span><span id="scale"></span></div>
+  </div>
+  <aside id="inspector" aria-label="Region inspector">
+    <section>
+      <div class="row"><h2>Regions</h2><span class="tag" id="count"></span><small class="spacer">Prompt order</small></div>
+      <div id="regions"></div>
+      <div class="row" id="regionActions">
+        <button class="icon" id="earlier" data-icon="earlier" title="Move earlier" aria-label="Move earlier"></button>
+        <button class="icon" id="later" data-icon="later" title="Move later" aria-label="Move later"></button>
+        <button class="icon spacer" id="duplicate" data-icon="copy" title="Duplicate (Ctrl D)" aria-label="Duplicate"></button>
+        <button class="icon danger" id="delete" data-icon="trash" title="Delete region" aria-label="Delete region"></button>
+      </div>
+    </section>
+    <section id="noSelection"><p class="muted">Choose Text or Object, then draw on the canvas. Click once to place a default box.</p></section>
+    <section id="properties">
+      <div class="row"><h2>Region details</h2><span class="spacer eyebrow" id="number"></span></div>
+      <label>Type<select id="type"><option value="obj">Object</option><option value="text">Text</option></select></label>
+      <label id="textField">Exact text<textarea id="text" rows="2" placeholder="Words to appear verbatim"></textarea></label>
+      <label>Description<textarea id="desc" rows="3" placeholder="Shape, typeface, placement…"></textarea></label>
+      <div class="field">Region palette<div class="palette" id="localPalette"></div></div>
+    </section>
+    <section id="position">
+      <div class="row"><h2>Position &amp; size</h2><span class="eyebrow spacer">Pixels</span></div>
+      <div id="bounds">
+        <label>X<input type="number" id="x" min="0"></label>
+        <label>Y<input type="number" id="y" min="0"></label>
+        <label>Width<input type="number" id="w" min="1"></label>
+        <label>Height<input type="number" id="h" min="1"></label>
+      </div>
+      <small>Arrow keys move a region. Hold Shift for larger steps. Positions snap to the model’s 1000-unit grid.</small>
+    </section>
+  </aside>
+</main>
+<footer>
+  <span class="eyebrow">Run in ImageGen</span><input id="filename" aria-label="Export filename" value="poster.json" maxlength="96">
+  <code id="command" class="grow" title="Save the JSON alongside ./imagegen and run this command from ImageGen"></code>
+  <button id="copy" data-icon="copy">Copy command</button>
+  <button id="preview">View JSON</button>
+</footer>
+<dialog id="dialog">
+  <div class="row"><h2>Structured prompt</h2><button id="close" class="spacer">Close</button></div>
+  <textarea id="json" readonly aria-label="Exported JSON"></textarea>
+  <div class="row"><small class="grow">Save the JSON alongside ./imagegen and run the command from ImageGen. Overlay guides stay local.</small><button id="copyJson">Copy JSON</button></div>
+</dialog>
+<div id="message" role="status" hidden></div>
+
+<!-- Example artwork belongs only to the layout preview. -->
+<template id="train">
+  <svg viewBox="0 0 850 450" preserveAspectRatio="none" fill="currentColor" aria-hidden="true">
+    <circle cx="635" cy="113" r="106" fill="var(--sun)"/>
+    <g transform="translate(-60 226) rotate(-14)">
+      <path d="M0 166H950v19H0zM0 202H950v38H0z"/>
+      <path d="M0 0h220v140H0zM232 0h226v140H232zM470 0h155c53 0 77 19 124 64l24 23q29 33-9 53H470z"/>
+      <path fill="var(--stock)" d="M0 31h57v35H0zM72 31h58v35H72zM145 31h58v35h-58zM249 31h58v35h-58zM322 31h48v35h-48zM385 31h56v35h-56zM487 31h56v35h-56zM558 31h53v35h-53zM628 31h52q15 0 53 35H628zM0 91h756l10 10H0z"/>
+      <path d="M429 0l-65-33 57-31h30l-65 31 66 33zM314-67h160v6H314z"/>
+      <circle cx="178" cy="140" r="23"/><circle cx="272" cy="140" r="23"/><circle cx="413" cy="140" r="23"/>
+      <circle cx="511" cy="140" r="23"/><circle cx="693" cy="140" r="23"/>
+    </g>
+  </svg>
+</template>
+<script id="poster" type="application/json">
+{
+  "high_level_description": "A Swiss modernist concert poster on cream paper, with one large heading, a single line of red text and an illustration of a train.",
+  "style": "art_style",
+  "art_style": "Swiss international typographic style",
+  "medium": "offset print",
+  "color_palette": ["#FFF9E5", "#171717", "#DB2717"],
+  "background": "A plain cream square poster with ample blank space.",
+  "elements": [
+    {"type":"text","text":"NACHTZUG","bbox":[100,75,240,925],"desc":"One black uppercase heading in bold sans serif, centered","color_palette":["#171717"]},
+    {"type":"text","text":"BERLIN 22:15","bbox":[280,75,360,600],"desc":"Small red uppercase line, left aligned","color_palette":["#DB2717"]},
+    {"type":"obj","bbox":[470,75,920,925],"desc":"Graphic black silhouette of a single train on diagonal tracks, filling the lower half of the poster"}
+  ]
+}
+</script>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const example = JSON.parse($('poster').textContent);
+const paths = {
+  undo:'M9 4 3 10l6 6M3 10h11q7 0 7 9', redo:'m15 4 6 6-6 6m6-6H10q-7 0-7 9',
+  up:'M4 15v5h16v-5M12 16V3m-6 6 6-6 6 6', down:'M4 16v5h16v-5M12 3v13m-6-6 6 6 6-6',
+  select:'M4 3 20 12l-7 1-4 7Z', text:'M4 7V4h16v3M12 4v16m-4 0h8',
+  obj:'M4 4h16v16H4z', grid:'M3 3h18v18H3zM3 9h18M3 15h18M9 3v18M15 3v18',
+  image:'M3 4h18v16H3zM3 17l5-5 4 4 4-5 5 5M8 8h1v1H8Z',
+  earlier:'M5 12l7-7 7 7M12 5v14', later:'M5 12l7 7 7-7m-7 7V5',
+  swap:'M3 8h18l-5-5M21 16H3l5 5', copy:'M8 8h12v12H8zM15 4H4v11',
+  trash:'M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7'
+};
+function icon(name) {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg','svg');
+  const path = document.createElementNS(svg.namespaceURI,'path');
+  svg.setAttribute('viewBox','0 0 24 24');
+  svg.setAttribute('aria-hidden','true');
+  path.setAttribute('d',paths[name]);
+  svg.append(path);
+  return svg;
+}
+document.querySelectorAll('[data-icon]').forEach(button => button.prepend(icon(button.dataset.icon)));
+function node(tag, className, value='') {
+  const item = document.createElement(tag);
+  item.className = className;
+  item.textContent = value;
+  return item;
+}
+let messageTimer;
+function notify(text) {
+  const el = $('message');
+  clearTimeout(messageTimer);
+  el.textContent = text;
+  el.hidden = false;
+  messageTimer = setTimeout(() => el.hidden = true, 3800);
+}
+
+// Keep coordinates in the same integer space as structured.cpp. A canvas
+// resize changes pixel units while retaining the composition.
+const clamp = (n, low=0, high=1000) => Math.min(high,Math.max(low,n));
+function roundGrid(n) {
+  const x = clamp(n), a = Math.floor(x);
+  return x-a === .5 ? a + a%2 : Math.round(x);
+}
+function sortedBox(y,x,b,r) {
+  return [Math.min(y,b),Math.min(x,r),Math.max(y,b),Math.max(x,r)];
+}
+function check(ok, error) {
+  if (!ok) throw new Error(error);
+}
+function fields(item, allowed) {
+  check(item && typeof item === 'object' && !Array.isArray(item),'Expected a JSON object');
+  for (const key of Object.keys(item)) check(allowed.includes(key),'Unknown field: ' + key);
+}
+function string(item,key,fallback='') {
+  if (!Object.hasOwn(item,key)) return fallback;
+  check(typeof item[key] === 'string',key + ' must be a string');
+  return item[key];
+}
+function sizeCheck(w,h) {
+  check([w,h].every(n => Number.isInteger(n) && n>=256 && n<=8192 && n%16===0),
+    'Use multiples of 16 between 256 and 8192 pixels.');
+  check(w*h<=2048*2048 && w<=6*h && h<=6*w,'Use at most 4,194,304 pixels and a ratio within 6:1.');
+}
+function hex(value) {
+  check(typeof value === 'string' && /^#?[a-f0-9]{6}$/i.test(value),'Use a six-digit hex color such as #CD3119.');
+  return '#' + value.slice(-6).toUpperCase();
+}
+function colors(item,limit) {
+  check(!('palette' in item && 'color_palette' in item),'Specify one palette per region.');
+  const raw = 'palette' in item ? item.palette : 'color_palette' in item ? item.color_palette : [];
+  check(Array.isArray(raw),'Use an array of hex colors.');
+  const result = raw.filter(c => c!=='').map(hex);
+  check(result.length<=limit,'Palette limit is ' + limit + ' colors.');
+  return result;
+}
+const sceneKeys = ['high_level_description','background','aesthetics','lighting','medium'];
+function readLayout(raw) {
+  const styleKeys = ['style','photo','art_style'];
+  fields(raw,[...sceneKeys,...styleKeys,'width','height','indent','color_palette','boxes','elements']);
+  const {width=1024,height=1024,indent=2} = raw;
+  sizeCheck(width,height);
+  check(Number.isInteger(indent) && indent>=0 && indent<=8,'Use 0–8 for indentation.');
+  const nested = typeof raw.style === 'object';
+  const details = nested ? raw.style : raw;
+  if (nested) {
+    fields(details,styleKeys);
+    check(!('photo' in raw || 'art_style' in raw),'Keep style details inside the style object.');
+  }
+  const style = string(details,'style','none');
+  check(['photo','art_style','none'].includes(style),'Use photo, art_style or none.');
+  const result = {width,height,indent,style,color_palette:colors(raw,16)};
+  for (const key of sceneKeys) result[key] = string(raw,key);
+  for (const key of ['photo','art_style']) result[key] = string(details,key);
+
+  const pixels = 'boxes' in raw;
+  check(!(pixels && 'elements' in raw),'Use either boxes or elements.');
+  const list = pixels ? raw.boxes : 'elements' in raw ? raw.elements : [];
+  check(Array.isArray(list),'Use an ordered array of regions.');
+  result.elements = list.map((item,i) => {
+    const metaKeys = ['type','text','desc','palette','color_palette'];
+    const coords = ['x','y','width','height'];
+    let source = item, box;
+    if (pixels) {
+      fields(item,[...coords,...metaKeys,'metadata']);
+      if ('metadata' in item) {
+        fields(item,[...coords,'metadata']);
+        fields(item.metadata,metaKeys);
+        source = item.metadata;
+      }
+      check(coords.every(key => Number.isFinite(item[key])),'Missing pixel coordinates.');
+      const x = item.x/width, y = item.y/height;
+      box = [y,x,y+item.height/height,x+item.width/width].map(x => x*1000);
+    } else {
+      fields(item,[...metaKeys,'bbox']);
+      box = item.bbox;
+    }
+    check(Array.isArray(box) && box.length===4 && box.every(Number.isFinite),'Expected four coordinates in region '+(i+1));
+    const type = string(source,'type','obj'), text = string(source,'text');
+    check(type==='text' || (type==='obj' && !text),'Choose type text for lettering or obj for objects.');
+    return {type,text,desc:string(source,'desc'),color_palette:colors(source,5),bbox:sortedBox(...box.map(roundGrid))};
+  });
+  return result;
+}
+function encodeLayout(layout) {
+  const {width,height,style,indent,elements} = layout;
+  const output = {width,height};
+  for (const key of ['high_level_description','background']) if (layout[key]) output[key] = layout[key];
+  if (style!=='none') {
+    output.style = style;
+    for (const key of [style,'aesthetics','lighting','medium']) if (layout[key]) output[key] = layout[key];
+    if (layout.color_palette.length) output.color_palette = layout.color_palette;
+  }
+  if (indent!==2) output.indent = indent;
+  output.elements = elements.map(({type,text,desc,bbox,color_palette}) => {
+    const region = {type,bbox,desc};
+    if (type==='text') region.text = text;
+    if (color_palette.length) region.color_palette = color_palette;
+    return region;
+  });
+  return JSON.stringify(output,null,2)+'\n';
+}
+
+// History stores edits, not intermediate frames of a single drag or keystrokes.
+let doc = readLayout(example), selected = 0, tool = 'select', drag = null, guide = '';
+const past = [], future = [];
+const current = () => doc.elements[selected];
+const snapshot = () => JSON.stringify([doc,selected,$('filename').value]);
+let typing = null;
+function historyButtons() {
+  $('undo').disabled = !past.length;
+  $('redo').disabled = !future.length;
+}
+function remember(before) {
+  typing = null;
+  if (before===snapshot()) return;
+  past.push(before);
+  if (past.length>50) past.shift();
+  future.length = 0;
+  historyButtons();
+}
+function change(action) {
+  const before = snapshot();
+  action();
+  remember(before);
+  render();
+}
+function restore(from,to) {
+  if (drag || !from.length) return;
+  typing = null;
+  to.push(snapshot());
+  [doc,selected,$('filename').value] = JSON.parse(from.pop());
+  setTool('select');
+  render();
+}
+$('undo').onclick = () => restore(past,future);
+$('redo').onclick = () => restore(future,past);
+function bind(id,write,after=paint) {
+  const field = $(id);
+  field.oninput = () => {
+    const before = typing!==field && snapshot();
+    write(field.value);
+    if (before) remember(before);
+    typing = field;
+    after();
+  };
+  field.onblur = () => typing = null;
+}
+for (const key of sceneKeys) bind(key,value => doc[key]=value);
+bind('detail',value => doc[doc.style]=value);
+for (const key of ['text','desc']) bind(key,value => current()[key]=value,() => { paint(); layers(); });
+$('style').onchange = e => change(() => doc.style=e.target.value);
+$('type').onchange = e => change(() => current().type=e.target.value);
+$('indent').onchange = e => change(() => doc.indent=clamp(Math.round(+e.target.value),0,8));
+function resize(width,height) {
+  try {
+    sizeCheck(width,height);
+    change(() => Object.assign(doc,{width,height}));
+  } catch (error) {
+    notify(error.message);
+    render();
+  }
+}
+$('width').onchange = $('height').onchange = () => resize(+$('width').value,+$('height').value);
+$('swap').onclick = () => resize(doc.height,doc.width);
+$('presets').onchange = e => { if (e.target.value) resize(...e.target.value.split('x').map(Number)); };
+
+function palette(id,entry,max) {
+  const area = $(id), values = entry.color_palette;
+  area.replaceChildren();
+  values.forEach((value,i) => {
+    const wrap = node('span','swatch'), picker = node('input',''), remove = node('button','','×');
+    picker.type = 'color';
+    picker.value = value;
+    picker.title = value;
+    picker.setAttribute('aria-label','Change '+value);
+    picker.onchange = () => change(() => values[i]=hex(picker.value));
+    remove.title = 'Remove '+value;
+    remove.setAttribute('aria-label',remove.title);
+    remove.onclick = () => change(() => values.splice(i,1));
+    wrap.append(picker,remove);
+    area.append(wrap);
+  });
+  if (values.length>=max) return;
+  const input = node('input',''), add = node('button','icon','+');
+  input.type = 'text';
+  input.placeholder = '#RRGGBB';
+  input.maxLength = 7;
+  input.setAttribute('aria-label','Hex color');
+  add.title = 'Add color';
+  add.setAttribute('aria-label',add.title);
+  add.onclick = () => {
+    try {
+      const color = hex(input.value.trim() || '#242424');
+      change(() => values.push(color));
+    } catch (error) { notify(error.message); }
+  };
+  input.onkeydown = e => { if (e.key==='Enter') add.click(); };
+  area.append(input,add);
+}
+
+const paper = $('paper');
+const handles = ['nw','n','ne','e','se','s','sw','w'];
+function paint() {
+  const {width,height} = $('mat').getBoundingClientRect();
+  const scale = Math.min(width/doc.width,height/doc.height);
+  const w = doc.width*scale, h = doc.height*scale;
+  const palette = doc.style==='none' ? [] : doc.color_palette;
+  const stock = palette[0] || '#FFFFFF';
+  const ink = palette[1] || '#1E211F';
+  paper.style.width = w+'px';
+  paper.style.height = h+'px';
+  paper.style.backgroundColor = stock;
+  paper.style.setProperty('--stock',stock);
+  paper.style.setProperty('--sun',palette[2] || '#DB2717');
+  $('scale').textContent = doc.width+' × '+doc.height+' · '+Math.round(scale*100)+'%';
+  const art = $('art');
+  art.replaceChildren();
+  doc.elements.forEach((el,i) => {
+    const [y,x,b,r] = el.bbox;
+    const region = node('div','region'+(i===selected ? ' selected' : ''));
+    region.dataset.index = i;
+    Object.assign(region.style,{top:y/10+'%',left:x/10+'%',width:(r-x)/10+'%',height:(b-y)/10+'%'});
+    const content = node('div','content');
+    content.style.color = el.color_palette[0] || ink;
+    if (!guide) {
+      if (el.type==='text') {
+        content.append(node('span','lettering',el.text || 'Text'));
+      } else if (el.desc===example.elements[2].desc) {
+        content.append($('train').content.cloneNode(true));
+      } else {
+        content.classList.add('placeholder');
+        content.textContent = el.desc || 'Object '+(i+1);
+        if (el.color_palette.length) content.style.background = el.color_palette[0]+'50';
+      }
+      region.append(content);
+    }
+    if (i===selected && tool==='select') {
+      for (const direction of handles) {
+        const handle = node('div','handle');
+        handle.dataset.handle = direction;
+        handle.style.left = direction.includes('w') ? '0' : direction.includes('e') ? '100%' : '50%';
+        handle.style.top = direction.includes('n') ? '0' : direction.includes('s') ? '100%' : '50%';
+        handle.style.cursor = direction+'-resize';
+        region.append(handle);
+      }
+    }
+    art.append(region);
+  });
+  // Measure after insertion to fit multiline text with the local system font.
+  const sizes = Array.from(art.querySelectorAll('.lettering'),label => {
+    const parent = label.parentElement;
+    return [label,Math.min(parent.clientWidth/Math.max(1,label.offsetWidth),parent.clientHeight/Math.max(1,label.offsetHeight))];
+  });
+  for (const [label,scale] of sizes) label.style.fontSize = scale*100+'px';
+}
+new ResizeObserver(paint).observe($('mat'));
+function layers() {
+  const list = $('regions');
+  const count = doc.elements.length;
+  $('count').textContent = count;
+  list.replaceChildren();
+  doc.elements.forEach((item,i) => {
+    const button = node('button','layer');
+    const name = item.type==='text' ? item.text || 'Text' : item.desc || 'Object';
+    const color = node('span','chip');
+    color.style.background = item.color_palette[0] || 'transparent';
+    button.setAttribute('aria-current',String(i===selected));
+    button.title = name;
+    button.append(node('span','index',String(i+1).padStart(2,'0')),icon(item.type),node('span','grow',name),color);
+    button.onclick = () => { selected=i; setTool('select'); render(); };
+    list.append(button);
+  });
+  $('regionActions').hidden = !current();
+  $('earlier').disabled = selected<=0;
+  $('later').disabled = selected>=count-1;
+}
+function bounds() {
+  if (!current()) return;
+  const [y,x,b,r] = current().bbox;
+  const values = {x:x*doc.width,y:y*doc.height,w:(r-x)*doc.width,h:(b-y)*doc.height};
+  for (const key in values) $(key).value = Math.round(values[key]/1000);
+}
+function render() {
+  for (const key of [...sceneKeys,'width','height','style','indent']) $(key).value = doc[key];
+  const size = doc.width+'x'+doc.height;
+  $('presets').value = Array.from($('presets').options).some(o => o.value===size) ? size : '';
+  $('styleFields').hidden = doc.style==='none';
+  $('detailLabel').textContent = doc.style==='photo' ? 'Photography direction' : 'Art direction';
+  $('detail').value = doc[doc.style] || '';
+  palette('globalPalette',doc,16);
+  layers();
+  const region = current();
+  $('properties').hidden = $('position').hidden = !region;
+  $('noSelection').hidden = !!region;
+  if (region) {
+    $('number').textContent = String(selected+1).padStart(2,'0');
+    for (const key of ['type','text','desc']) $(key).value = region[key];
+    $('textField').hidden = region.type!=='text';
+    bounds();
+    palette('localPalette',region,5);
+  }
+  historyButtons();
+  updateCommand();
+  paint();
+}
+
+function move([y,x,b,r],dx,dy) {
+  dx = clamp(dx,-x,1000-r);
+  dy = clamp(dy,-y,1000-b);
+  return [y+dy,x+dx,b+dy,r+dx];
+}
+for (const key of ['x','y','w','h']) $(key).onchange = e => change(() => {
+  const box = current().bbox;
+  const [y,x,b,r] = box;
+  const amount = roundGrid(+e.target.value/('xw'.includes(key) ? doc.width : doc.height)*1000);
+  if (key==='x') current().bbox = move(box,amount-x,0);
+  if (key==='y') current().bbox = move(box,0,amount-y);
+  if (key==='w') box[3] = Math.min(1000,x+Math.max(1,amount));
+  if (key==='h') box[2] = Math.min(1000,y+Math.max(1,amount));
+});
+function reorder(step) {
+  change(() => {
+    const [region] = doc.elements.splice(selected,1);
+    selected += step;
+    doc.elements.splice(selected,0,region);
+  });
+}
+$('earlier').onclick = () => reorder(-1);
+$('later').onclick = () => reorder(1);
+$('duplicate').onclick = () => {
+  if (!current()) return;
+  change(() => {
+    const copy = structuredClone(current());
+    copy.bbox = move(copy.bbox,copy.bbox[3]>975 ? -25 : 25,copy.bbox[2]>975 ? -25 : 25);
+    doc.elements.splice(++selected,0,copy);
+  });
+};
+$('delete').onclick = () => {
+  if (current()) change(() => {
+    doc.elements.splice(selected,1);
+    selected = Math.min(selected,doc.elements.length-1);
+  });
+};
+
+function setTool(mode) {
+  tool = mode;
+  paper.classList.toggle('draw',tool!=='select');
+  for (const button of document.querySelectorAll('[data-tool]'))
+    button.setAttribute('aria-pressed',String(button.dataset.tool===tool));
+  $('hint').textContent = tool!=='select' ? 'Drag to draw · Click to place · Esc to cancel' :
+    guide ? 'Tracing guide · Excluded from export' : 'Layout preview · Objects are placeholders';
+  paint();
+}
+for (const button of document.querySelectorAll('[data-tool]')) button.onclick = () => setTool(button.dataset.tool);
+$('grid').onclick = () => $('grid').setAttribute('aria-pressed',String(paper.classList.toggle('grid')));
+function point(event) {
+  const rect = paper.getBoundingClientRect();
+  return [roundGrid((event.clientX-rect.left)*1000/rect.width),roundGrid((event.clientY-rect.top)*1000/rect.height)];
+}
+paper.onpointerdown = e => {
+  if (drag || !e.isPrimary || e.button!==0) return;
+  e.preventDefault();
+  document.activeElement.blur();
+  const [x,y] = point(e), drawing = tool!=='select';
+  const hit = e.target.closest('.region');
+  if (!drawing) {
+    selected = hit ? Number(hit.dataset.index) : -1;
+    if (!hit) { render(); return; }
+  }
+  const before = snapshot();
+  if (drawing) {
+    selected = doc.elements.length;
+    doc.elements.push({type:tool,text:'',desc:'',color_palette:[],bbox:[y,x,y,x]});
+  }
+  drag = {x,y,drawing,before,id:e.pointerId,box:current().bbox.slice(),handle:e.target.dataset.handle};
+  paper.setPointerCapture(e.pointerId);
+  render();
+};
+paper.onpointermove = e => {
+  if (!drag || drag.id!==e.pointerId) return;
+  const [x,y] = point(e), {box,handle} = drag;
+  const dx = x-drag.x, dy = y-drag.y;
+  let next;
+  if (drag.drawing) next = sortedBox(y,x,drag.y,drag.x);
+  else if (!handle) next = move(box,dx,dy);
+  else {
+    let [top,left,bottom,right] = box;
+    if (handle.includes('n')) top = clamp(top+dy,0,bottom-1);
+    if (handle.includes('s')) bottom = clamp(bottom+dy,top+1,1000);
+    if (handle.includes('w')) left = clamp(left+dx,0,right-1);
+    if (handle.includes('e')) right = clamp(right+dx,left+1,1000);
+    next = [top,left,bottom,right];
+  }
+  current().bbox = next;
+  bounds();
+  paint();
+};
+function finish(cancel=false) {
+  if (!drag) return;
+  const {before,drawing,x,y,id} = drag;
+  drag = null;
+  if (paper.hasPointerCapture(id)) paper.releasePointerCapture(id);
+  if (cancel) [doc,selected,$('filename').value] = JSON.parse(before);
+  else {
+    if (drawing) {
+      const [top,left,bottom,right] = current().bbox;
+      if (bottom-top<4 || right-left<4) {
+        const halfH = current().type==='text' ? 65 : 130;
+        const cy = clamp(y,halfH,1000-halfH), cx = clamp(x,180,820);
+        current().bbox = [cy-halfH,cx-180,cy+halfH,cx+180];
+      }
+    }
+    remember(before);
+  }
+  setTool('select');
+  render();
+  if (drawing && !cancel) {
+    $('regions').scrollTop = $('regions').scrollHeight;
+    if (window.innerWidth>930) $(current().type==='text' ? 'text' : 'desc').focus({preventScroll:true});
+  }
+}
+paper.onpointerup = e => { if (drag?.id===e.pointerId) finish(); };
+paper.onpointercancel = paper.onlostpointercapture = e => { if (drag?.id===e.pointerId) finish(true); };
+document.addEventListener('keydown',e => {
+  if ($('dialog').open || e.target.matches('input,textarea,select') || e.altKey) return;
+  const key = e.key.toLowerCase();
+  if (key==='escape') {
+    finish(true);
+    setTool('select');
+    return;
+  }
+  if (drag) return;
+  if (e.ctrlKey || e.metaKey) {
+    if (!['z','y','d'].includes(key)) return;
+    e.preventDefault();
+    $(key==='d' ? 'duplicate' : key==='y' || e.shiftKey ? 'redo' : 'undo').click();
+    return;
+  }
+  if (key==='v') setTool('select');
+  if (key==='t') setTool('text');
+  if (key==='r') setTool('obj');
+  if (key==='g') $('grid').click();
+  if (!current()) return;
+  if (key==='delete' || key==='backspace') {
+    e.preventDefault();
+    $('delete').click();
+  }
+  const arrows = {arrowleft:[-1,0],arrowright:[1,0],arrowup:[0,-1],arrowdown:[0,1]};
+  if (Object.hasOwn(arrows,key)) {
+    e.preventDefault();
+    const [dx,dy] = arrows[key], step = e.shiftKey ? 10 : 1;
+    change(() => current().bbox=move(current().bbox,dx*step,dy*step));
+  }
+});
+
+// Only raster images can be guides. Never insert file contents as markup.
+function showGuide(url) {
+  if (guide) URL.revokeObjectURL(guide);
+  guide = url;
+  if (url) $('overlay').src = url;
+  else $('overlay').removeAttribute('src');
+  $('overlayControls').hidden = $('overlay').hidden = !url;
+  $('overlay').style.opacity = $('opacity').value/100;
+  paper.classList.toggle('tracing',!!url);
+  setTool('select');
+}
+$('trace').onclick = () => $('image').click();
+$('removeOverlay').onclick = () => showGuide('');
+$('opacity').oninput = e => $('overlay').style.opacity = e.target.value/100;
+$('image').onchange = async e => {
+  const [file] = e.target.files;
+  e.target.value = '';
+  if (!file) return;
+  if (!['image/png','image/jpeg','image/webp'].includes(file.type)) return notify('Choose a PNG, JPEG or WebP guide.');
+  const url = URL.createObjectURL(file);
+  const image = new Image();
+  image.src = url;
+  try {
+    await image.decode();
+    showGuide(url);
+    if (image.width*doc.height!==image.height*doc.width) notify('Guide fitted to canvas. Match its aspect ratio to avoid stretching.');
+  } catch {
+    URL.revokeObjectURL(url);
+    notify('Could not open this image.');
+  }
+};
+
+function filename() {
+  const base = $('filename').value.trim().replace(/\.json$/i,'').replace(/[^a-zA-Z0-9._-]+/g,'-').replace(/^[.-]+/,'');
+  return (base || 'layout')+'.json';
+}
+function updateCommand() {
+  $('command').textContent = './imagegen --structured '+filename()+' --width '+doc.width+' --height '+doc.height+' --seed 42';
+}
+$('filename').oninput = updateCommand;
+$('filename').onchange = () => { $('filename').value=filename(); updateCommand(); };
+function loadLayout(raw,name) {
+  const layout = readLayout(raw);
+  change(() => {
+    doc = layout;
+    selected = doc.elements.length ? 0 : -1;
+    $('filename').value = name;
+    $('filename').value = filename();
+    showGuide('');
+  });
+}
+$('new').onclick = () => loadLayout({},'layout.json');
+$('example').onclick = () => loadLayout(example,'poster.json');
+$('open').onclick = () => $('file').click();
+$('file').onchange = async e => {
+  const [file] = e.target.files;
+  e.target.value = '';
+  if (!file) return;
+  try {
+    check(file.size<=2*1024*1024,'Choose a layout smaller than 2 MiB.');
+    const raw = JSON.parse(await file.text());
+    if (!drag) loadLayout(raw,file.name);
+  } catch (error) { notify(error.message); }
+};
+$('save').onclick = () => {
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(new Blob([encodeLayout(doc)],{type:'application/json'}));
+  link.download = filename();
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(link.href),30000);
+  notify('Save '+filename()+' alongside ./imagegen, then run the command from ImageGen.');
+};
+async function copy(value,button) {
+  try {
+    await navigator.clipboard.writeText(value);
+  } catch {
+    // file:// clipboard access depends on browser permissions.
+    const temp = node('textarea','');
+    temp.style.cssText = 'position:fixed;left:-10000px;top:0';
+    temp.value = value;
+    ($('dialog').open ? $('dialog') : document.body).append(temp);
+    temp.select();
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch {}
+    temp.remove();
+    if (!ok) {
+      if ($('dialog').open) { $('json').focus(); $('json').select(); }
+      else {
+        const range = document.createRange();
+        range.selectNodeContents($('command'));
+        window.getSelection().removeAllRanges();
+        window.getSelection().addRange(range);
+      }
+      button.title = 'Selection ready. Press Ctrl C to copy.';
+      return;
+    }
+  }
+  const text = button.lastChild;
+  const original = text.textContent;
+  text.textContent = 'Copied';
+  button.disabled = true;
+  setTimeout(() => { text.textContent=original; button.disabled=false; },1400);
+}
+$('copy').onclick = () => copy($('command').textContent,$('copy'));
+$('preview').onclick = () => { $('json').value=encodeLayout(doc); $('dialog').showModal(); };
+$('close').onclick = () => $('dialog').close();
+$('copyJson').onclick = () => copy($('json').value,$('copyJson'));
+setTool('select');
+render();
+</script>
+</body>
+</html>

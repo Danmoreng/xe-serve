@@ -24,7 +24,7 @@ failures = [f"install.sh and build_all.sh differ on module {s}"
 gated = {t[0]: t[5] for t in targets if not t[4]}
 load = re.compile(r'\b(\w+)\s*=\s*[\w.\->]*load_module\(\s*[^,]+,\s*"(\w+)"')
 lookup = re.compile(r'(?:try_)?get_kernel\(\s*([^,;]+?)\s*,\s*"(\w+)"')
-sources = {p: p.read_text() for p in sorted((ROOT / "src").glob("*.[ch]pp"))}
+sources = {p: p.read_text() for p in sorted((ROOT / "src").rglob("*.[ch]pp"))}
 # A module handle may be declared in one file and used through another (target_.mod_q4_128_).
 shared = {}
 for text in sources.values():

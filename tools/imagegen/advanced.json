@@ -1,0 +1,11 @@
+[
+  {"name":"tail","prompt":"A studio photo of a violet vase holding yellow tulips.","seed":"18446744073709551615","width":528,"height":400,"steps":17},
+  {"name":"custom","prompt":"A blue and amber vector illustration of the night sky.","seed":0,"width":512,"height":384,"steps":7,"scheduler":"custom","sigmas":[0.9998,0.97,0.92,0.79,0.64,0.41,0.19,0.0]},
+  {"name":"multi","prompt":"A product image of two different books standing next to each other on a white shelf.","reference":["orbit.png","second.png"],"seed":19,"width":512,"height":384,"steps":7},
+  {"name":"inpaint","prompt":"A book cover reading ORBIT 42 in white and a copper moon","init":"orbit.png","noise_mask":"orbit.png","mask_channel":"red","steps":4,"denoise":0.4,"seed":10,"sampler":"ddim","snapback":true,"mask":"orbit.png","shade_match":false},
+  {"name":"sde-gpu","prompt":"A meadow with red poppies.","width":384,"height":384,"steps":7,"seed":782,"sampler":"dpmpp_2m_sde_gpu"},
+  {"name":"sde-replay","prompt":"A meadow with red poppies.","width":384,"height":384,"steps":7,"seed":782,"sampler":"dpmpp_2m_sde_gpu"},
+  {"name":"clip","prompt":"A meadow with red poppies.","width":384,"height":384,"steps":7,"seed":782,"sampler":"dpmpp_2m_sde_gpu","scheduler":"simple"},
+  {"name":"watch","prompt":"Editorial close-up of a mechanical pocket watch on burgundy velvet.","seed":9001,"width":384,"height":384,"steps":8},
+  {"name":"cat","prompt":"A sleepy tortoiseshell cat nestled in a yellow blanket, colored pencil sketch.","seed":41,"width":384,"height":384,"steps":8}
+]

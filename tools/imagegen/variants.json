@@ -1,0 +1,14 @@
+[
+  {"name":"print","prompt":"A cream train ticket with the single word \"NACHTZUG\" in bold black lettering and a small red train icon, top-down product photograph.","seed":1977,"width":768,"height":512},
+  {"name":"water","prompt":"An indigo woodcut of two herons fishing in a moonlit pond, ripples in the water.","seed":1717,"width":512,"height":512,"sampler":"euler_ancestral","steps":8},
+  {"name":"sde","prompt":"A terracotta coffee mug with a gold handle on a sage green table, sunlit still life.","seed":1297,"width":512,"height":512,"sampler":"dpmpp_2m_sde","steps":8},
+  {"name":"cfgpp","prompt":"A green tram passing through old Vienna at sunset, gouache illustration.","negative":"monochrome","cfg":1.2,"seed":32,"width":512,"height":512,"sampler":"euler_cfg_pp","steps":6},
+  {"name":"karras","prompt":"Editorial close-up of a mechanical pocket watch on burgundy velvet.","seed":9001,"width":384,"height":384,"scheduler":"karras","steps":8},
+  {"name":"exponential","prompt":"A sleepy tortoiseshell cat nestled in a yellow blanket, colored pencil sketch.","seed":41,"width":384,"height":384,"scheduler":"exponential","steps":8},
+  {"name":"beta","prompt":"Simple vector emblem of a white mountain and rising sun on a blue field.","seed":42,"width":384,"height":384,"scheduler":"beta","steps":8},
+  {"name":"normal","prompt":"Study of an oak leaf in green watercolor, white background.","seed":348,"width":384,"height":384,"scheduler":"normal","steps":8},
+  {"name":"ddim","prompt":"A small red cabin under the aurora, geometric landscape illustration.","seed":716,"width":384,"height":384,"scheduler":"ddim_uniform","sampler":"ddim","steps":8},
+  {"name":"sgm","prompt":"A lime-green bicycle parked against a coral wall in spring sunshine.","seed":99,"width":384,"height":384,"scheduler":"sgm_uniform","steps":8},
+  {"name":"linquad","prompt":"Vintage botanical print of a purple iris with three leaves.","seed":440,"width":384,"height":384,"scheduler":"linear_quadratic","steps":8},
+  {"name":"kl","prompt":"A pair of origami cranes, pink and yellow, on a white desk.","seed":127,"width":384,"height":384,"scheduler":"kl_optimal","steps":8}
+]

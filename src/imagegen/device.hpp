@@ -1,0 +1,39 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+#pragma once
+#include "block.hpp"
+#include "l0_runtime.hpp"
+#include <chrono>
+
+namespace xe2::imagegen {
+
+using Clock = std::chrono::steady_clock;
+inline double elapsed_ms(Clock::time_point start) {
+    return std::chrono::duration<double, std::milli>(Clock::now()-start).count();
+}
+
+using Weights = std::map<std::string, void*>;
+
+// A single command stream owns all device allocations until the job ends.
+struct Device {
+    L0Runtime l0_;
+    SafetensorsStore::H2DStream stream{l0_};
+    ze_module_handle_t image;
+    ze_kernel_handle_t mm, wide, norm, rotate, attention, swiglu;
+    int rows;
+    uint16_t *a, *h, *qkv;
+    size_t transferred = 0;
+    bool use_wide;
+    bool prepared_mods = false;
+    Device(int n, const std::string& dir);
+    void* upload(const SafetensorsStore& store, const TensorView& t, void* dest = nullptr);
+    void block(const Weights& dev, void* x, void* modulation, void* rope);
+};
+
+int render(const std::filesystem::path& manifest, const std::filesystem::path& inputs,
+           const std::string& kernels, const std::filesystem::path& output,
+           const std::filesystem::path& capture, bool benchmark);
+int denoise(const std::filesystem::path& manifest, const std::filesystem::path& capture,
+            const std::string& kernels, const std::filesystem::path& output);
+
+} // namespace xe2::imagegen

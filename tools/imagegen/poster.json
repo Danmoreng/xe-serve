@@ -1,0 +1,13 @@
+{
+  "high_level_description": "A Swiss modernist concert poster on cream paper, with one large heading, a single line of red text and an illustration of a train.",
+  "style": "art_style",
+  "art_style": "Swiss international typographic style",
+  "medium": "offset print",
+  "color_palette": ["#FFF9E5", "#171717", "#DB2717"],
+  "background": "A plain cream square poster with ample blank space.",
+  "elements": [
+    {"type":"text","text":"NACHTZUG","bbox":[100,75,240,925],"desc":"One black uppercase heading in bold sans serif, centered","color_palette":["#171717"]},
+    {"type":"text","text":"BERLIN 22:15","bbox":[280,75,360,600],"desc":"Small red uppercase line, left aligned","color_palette":["#DB2717"]},
+    {"type":"obj","bbox":[470,75,920,925],"desc":"Graphic black silhouette of a single train on diagonal tracks, filling the lower half of the poster"}
+  ]
+}
