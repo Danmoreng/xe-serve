@@ -480,7 +480,7 @@ std::string ascii_trim(std::string_view in) {
     return std::string(in.substr(a, b - a));
 }
 
-bool is_all_ascii_ws(const std::string& in) {
+bool is_all_ascii_ws(std::string_view in) {
     for (char c : in) {
         if (c != ' ' && c != '\t' && c != '\r' && c != '\n') return false;
     }
@@ -587,8 +587,14 @@ bool parse_xml_tool_call(std::string_view body,
         const auto key = ascii_trim(body.substr(0, param_gt));
         if (key.empty() || key.find('<') != std::string::npos || args.obj.contains(key)) return false;
         body.remove_prefix(param_gt + 1);
-        const size_t end = body.find(param_close);
-        if (end == std::string_view::npos || body.substr(0, end).find(param_open) != std::string_view::npos) return false;
+        // Qwen4 has no control ID for </parameter>. Limit the search to this
+        // field, then prefer a final closing line over literal tags in its value.
+        // Keep inline syntax strict, including duplicate inline closing tags.
+        const auto field = body.substr(0, body.find(param_open));
+        const size_t end = field.rfind(param_close);
+        if (end == field.npos) return false;
+        if (field.find(param_close) != end &&
+            (!(field.starts_with('\n') || field.starts_with("\r\n")) || field[end - 1] != '\n')) return false;
         const auto value = strip_one_outer_newline(body.substr(0, end));
         const auto& types = schema->second.param_types;
         const auto type = types.find(key);
@@ -607,7 +613,7 @@ bool parse_tool_call_body(const std::string& body,
     const std::string trimmed = ascii_trim(body);
     if (!trimmed.empty() && trimmed[0] == '{') {
         JsonVal jv;
-        if (!JsonParser::try_parse_strict(trimmed, jv) || jv.type != JsonVal::Object) return false;
+        if (!JsonParser::try_parse_strict(trimmed, jv, /*unique_fields=*/true) || jv.type != JsonVal::Object) return false;
         if (!jv.has("name") || jv.at("name").type != JsonVal::String || !schemas.contains(jv.at("name").str)) return false;
         out.name = jv.at("name").str;
         if (!jv.has("arguments") || jv.at("arguments").type == JsonVal::Null) {
@@ -619,13 +625,13 @@ bool parse_tool_call_body(const std::string& body,
             JsonVal parsed_args;
             if (astr.empty()) {
                 out.arguments_json = "{}";
-            } else if (JsonParser::try_parse_strict(astr, parsed_args) && parsed_args.type == JsonVal::Object) {
+            } else if (JsonParser::try_parse_strict(astr, parsed_args, /*unique_fields=*/true) && parsed_args.type == JsonVal::Object) {
                 out.arguments_json = json_stringify(parsed_args);
             } else {
-                out.arguments_json = jv.at("arguments").str;
+                return false;
             }
         } else {
-            out.arguments_json = json_stringify(jv.at("arguments"));
+            return false;
         }
         return true;
     }
@@ -640,14 +646,39 @@ public:
           open_(gemma ? (legacy_gemma ? "<|call>" : "<|tool_call>") : "<tool_call>"),
           close_(gemma ? (legacy_gemma ? "<call|>" : "<tool_call|>") : "</tool_call>") {}
 
+    // Enable after consuming the template's synthetic tool_choice prefix. Only
+    // generated control tokens can frame a call from here on.
+    void use_qwen_controls(const Tokenizer& tok) {
+        const auto open = tok.token_to_id(open_), close = tok.token_to_id(close_);
+        if (open < 0 || close < 0 || !tok.is_special_token(open) || !tok.is_special_token(close)) return;
+        open_id_ = open;
+        close_id_ = close;
+        visible_bytes_ = received_bytes_;
+    }
+
+    // Stop strings can delay or split a tag. Mark its end in visible UTF-8 bytes
+    // before filtering and consume it only once all its bytes cleared the filter.
+    void note_visible_token(int32_t id, std::string_view piece) {
+        if (open_id_ < 0) return;
+        visible_bytes_ += piece.size();
+        if ((id == open_id_ && piece.ends_with(open_)) || (id == close_id_ && piece.ends_with(close_))) {
+            if (next_control_ == control_ends_.size()) {
+                control_ends_.clear();
+                next_control_ = 0;
+            }
+            control_ends_.push_back(visible_bytes_);
+        }
+    }
+
     ToolParseOut push(const std::string& text) {
         ToolParseOut out;
         if (text.empty()) return out;
         hold_ += text;
+        received_bytes_ += text.size();
 
         while (true) {
             if (!in_call_) {
-                size_t pos = hold_.find(open_);
+                size_t pos = open_id_ >= 0 ? find_control(open_) : hold_.find(open_);
                 if (pos != std::string::npos) {
                     std::string pre = hold_.substr(0, pos);
                     if (!pre.empty() && !(next_index_ > 0 && is_all_ascii_ws(pre))) {
@@ -657,22 +688,21 @@ public:
                     in_call_ = true;
                     continue;
                 }
-                // If we already emitted a tool call and only whitespace has arrived since,
-                // buffer it briefly so `</tool_call>\n<tool_call>` does not leak "\n" into content.
-                if (next_index_ > 0 && is_all_ascii_ws(hold_)) {
-                    break;
-                }
                 size_t keep = 0;
                 for (size_t k = std::min(hold_.size(), open_.size() - 1); k > 0; --k) {
                     if (hold_.compare(hold_.size() - k, k, open_, 0, k) == 0) { keep = k; break; }
                 }
+                // Also hold whitespace before a partial second opener. A stop
+                // filter can split the tag even if it was a single control ID.
+                if (next_index_ > 0 && is_all_ascii_ws(std::string_view(hold_).substr(0, hold_.size() - keep))) break;
                 if (hold_.size() > keep) {
                     out.content += hold_.substr(0, hold_.size() - keep);
                     hold_.erase(0, hold_.size() - keep);
                 }
                 break;
             } else {
-                size_t pos = gemma_ ? xe2::find_gemma_call_end(hold_, close_) : hold_.find(close_);
+                size_t pos = gemma_ ? xe2::find_gemma_call_end(hold_, close_)
+                           : open_id_ >= 0 ? find_control(close_) : find_text_close();
                 if (pos != std::string::npos) {
                     std::string body = hold_.substr(0, pos);
                     hold_.erase(0, pos + close_.size());
@@ -720,6 +750,54 @@ public:
     }
 
 private:
+    size_t find_control(std::string_view tag) {
+        while (next_control_ < control_ends_.size() && control_ends_[next_control_] <= received_bytes_) {
+            const size_t end = control_ends_[next_control_++];
+            const size_t base = received_bytes_ - hold_.size();
+            if (end >= base + tag.size() && std::string_view(hold_).substr(0, end - base).ends_with(tag))
+                return end - base - tag.size();
+        }
+        return std::string::npos;
+    }
+
+    // Text-only tokenizers and direct parser users have no control IDs. Ignore
+    // close spellings inside quoted JSON strings or an unfinished XML parameter.
+    size_t find_text_close() const {
+        const std::string_view text = hold_;
+        size_t pos = text.find(close_);
+        if (pos == text.npos) return pos;
+        const size_t start = text.find_first_not_of(" \t\r\n");
+        if (text.substr(start).starts_with('{')) {
+            bool quoted = false;
+            for (size_t i = start; i < text.size(); ++i) {
+                if (quoted && text[i] == '\\') ++i;
+                else if (quoted && (text[i] == '\r' || text[i] == '\n')) return pos; // malformed string
+                else if (text[i] == '"') {
+                    quoted = !quoted;
+                    // A broken string can run into the first key of the next
+                    // call. A real end quote must be followed by JSON punctuation.
+                    if (!quoted && i > pos) {
+                        const size_t next = text.find_first_not_of(" \t\r\n", i + 1);
+                        if (next != text.npos && std::string_view(":,]}").find(text[next]) == text.npos) return pos;
+                    }
+                } else if (!quoted && text.substr(i).starts_with(close_)) return i;
+            }
+            return text.npos;
+        }
+        if (!text.substr(start).starts_with("<function=")) return pos;
+        while (pos != text.npos) {
+            const size_t param = text.rfind("<parameter=", pos);
+            if (param == text.npos || text.substr(param, pos - param).find("</parameter>") != text.npos) break;
+            const size_t next = text.find(close_, pos + close_.size());
+            if (text.find(open_, pos + close_.size()) < next) break; // next call after a truncated parameter
+            pos = next;
+        }
+        return pos;
+    }
+
+    int32_t open_id_ = -1, close_id_ = -1;
+    size_t visible_bytes_ = 0, received_bytes_ = 0, next_control_ = 0;
+    std::vector<size_t> control_ends_;
     const std::unordered_map<std::string, ToolParamSchema>& schemas_;
     bool gemma_;
     std::string open_, close_;
@@ -1640,6 +1718,7 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
     if (tools_enabled) {
         const std::string tc_prefill = tok.chat_tool_choice_prefill(cfg.model_family, p.chat_opt);
         if (!tc_prefill.empty()) tool_parser.push(tc_prefill);
+        if (cfg.model_family.starts_with("qwen4")) tool_parser.use_qwen_controls(tok);
     }
 
     auto emit_delta = [&](const ReasoningDelta& d) -> bool {
@@ -1687,6 +1766,7 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
             if (!emit_delta(ReasoningDelta{d.reasoning, ""})) return false;
         }
         if (!d.content.empty()) {
+            if (tools_enabled) tool_parser.note_visible_token(tid, d.content);
             std::string safe = stop_filter.push(d.content);
             if (!safe.empty()) {
                 if (!emit_safe_content(safe)) return false;

@@ -50,7 +50,9 @@ Tokenizer make_tokenizer() {
     std::ofstream(dir / "tokenizer.json") << R"({
       "model":{"type":"BPE","vocab":{
         "LetĠmeĠcheckĠtheĠweather.":0,"Ċ":1,
-        "Ċ<function=get_weather>Ċ<parameter=city>ĊMadridĊ</parameter>Ċ</function>Ċ":2,"Sunny.":3},"merges":[]},
+        "Ċ<function=get_weather>Ċ<parameter=city>ĊMadridĊ</parameter>Ċ</function>Ċ":2,"Sunny.":3,
+        "Ċ<function=get_weather>Ċ":4,"<parameter=city>Ċ":5,"Ċ</parameter>Ċ</function>Ċ":6,
+        "</":510,"tool":13766,"_call":13042,">":29,"parameter":15704,"<":27},"merges":[]},
       "added_tokens":[
         {"id":248045,"content":"<|im_start|>","special":true},{"id":248046,"content":"<|im_end|>","special":true},
         {"id":248058,"content":"<tool_call>","special":true},{"id":248059,"content":"</tool_call>","special":true},
@@ -74,14 +76,15 @@ struct Outcome {
     GenResult r;
 };
 
-Outcome run(const Tokenizer& tok, bool tools, bool thinking, const std::vector<int32_t>& script) {
+Outcome run(const Tokenizer& tok, bool tools, bool thinking, const std::vector<int32_t>& script,
+            const std::string& extra = "") {
     HttpServerConfig cfg;
     cfg.model_family = "qwen4_moe";
     cfg.max_seq = 1 << 16;
     std::string body = R"({"messages":[{"role":"user","content":"Weather in Madrid?"}],"chat_template_kwargs":{"enable_thinking":)";
     body += thinking ? "true}" : "false}";
     if (tools) body += std::string(R"(,"tools":)") + kTools;
-    body += "}";
+    body += extra + "}";
     Outcome o;
     PreparedChat p;
     PrepError e;
@@ -149,10 +152,46 @@ void test_issue48() {
           "no tools: text after the token stays reasoning (unchanged)");
 }
 
+void test_qwen_controls() {
+    const Tokenizer tok = make_tokenizer();
+    // Ordinary Qwen4 IDs spelling the same bytes as a control tag.
+    const std::vector<int32_t> payload = {510, 13766, 13042, 29};
+    const auto literal = [&](const Outcome& o, const std::string& value) {
+        return o.prepared && !o.r.failed && o.r.full_content.empty() && o.r.tool_calls.size() == 1 &&
+               o.r.tool_calls[0].name == "get_weather" && o.r.tool_calls[0].arguments_json == "{\"city\":\"" + value + "\"}";
+    };
+    const auto script = [&](std::vector<int32_t> prefix) {
+        prefix.insert(prefix.end(), payload.begin(), payload.end());
+        prefix.insert(prefix.end(), {6, kToolCallEnd});
+        return prefix;
+    };
+    check(literal(run(tok, true, true, script({kPlan, kToolCall, 4, 5})), "</tool_call>"),
+          "reasoning -> control -> ordinary closing text -> real closing control");
+    check(literal(run(tok, true, false, script({5}),
+                      R"(,"tool_choice":{"type":"function","function":{"name":"get_weather"}})"), "</tool_call>"),
+          "named tool choice prefills the opener and function");
+    check(literal(run(tok, true, false, script({4, 5}), R"(,"tool_choice":"required","stop":"UNSEEN")"), "</tool_call>"),
+          "required tool choice and stop filter splitting the closing token");
+    check(literal(run(tok, true, false, {kToolCall, 4, 5, 510, 15704, 29, 6, kToolCallEnd}), "</parameter>"),
+          "ordinary parameter closer on the value line");
+    const auto plain = run(tok, true, false, {27, 13766, 13042, 29, kBody, 510, 13766, 13042, 29});
+    check(plain.prepared && plain.r.tool_calls.empty() &&
+          plain.r.full_content == "<tool_call>" + tok.decode_token_raw(kBody, false) + "</tool_call>",
+          "a complete example written as ordinary tokens stays text");
+    const auto bad = run(tok, true, false, {kToolCall, kBody, 510, 13766, 13042, 29, kAnswer, kToolCallEnd});
+    check(bad.prepared && bad.r.tool_calls.empty() && bad.r.full_content.ends_with("</tool_call>Sunny.</tool_call>"),
+          "a text closer after a valid body cannot prematurely emit a call");
+    const auto two = run(tok, true, false, {kToolCall, kBody, kToolCallEnd, kNl, kToolCall, kBody, kToolCallEnd},
+                         R"(,"stop":"a long stop that buffers several complete control tokens but is never present in the response")");
+    check(two.prepared && two.r.full_content.empty() && two.r.tool_calls.size() == 2 &&
+          two.r.tool_calls[0].index == 0 && two.r.tool_calls[1].index == 1, "two calls buffered by stop filter");
+}
+
 } // namespace
 
 int main() {
     test_issue48();
+    test_qwen_controls();
     std::printf("%s: %d checks passed, %d failed\n", g_fail ? "FAILED" : "ALL PASSED", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

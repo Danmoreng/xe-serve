@@ -9,7 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Fixed
-- Qwen and Hermes tool calls preserve literal function tags in JSON arguments. Unknown tool names and incomplete Qwen4 XML calls remain text instead of producing calls with missing arguments.
+- Qwen and Hermes tool calls preserve literal tags in JSON strings. Qwen4 distinguishes tool control IDs from ordinary text and accepts literal closing tags in multiline parameter values. Unknown names, malformed argument objects and incomplete parameters remain text.
 
 ## [0.14.1] - 2026-12-11
 
