@@ -57,6 +57,9 @@ public:
         H2DStream& operator=(const H2DStream&) = delete;
 
         void upload(const SafetensorsStore& st, const TensorView& tv, void* dst_dev);
+#ifdef XE_IMAGEGEN_METRICS
+        uint64_t cached_bytes() const { return cached_bytes_; }
+#endif
 
     private:
         struct Fds { int dir = -1, buf = -1; };
@@ -67,6 +70,9 @@ public:
         uint8_t* stage_[2] = {nullptr, nullptr};
         bool imported_[2] = {false, false};
         bool direct_ok_ = true;
+#ifdef XE_IMAGEGEN_METRICS
+        uint64_t cached_bytes_ = 0;
+#endif
         std::unordered_map<std::string, Fds> fds_;
 
         void ensure_stage();

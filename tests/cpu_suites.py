@@ -85,6 +85,7 @@ SUITES = [
     py("test_imagegen_comfy"),
     py("test_imagegen_magic"),
     py("test_imagegen_comparison"),
+    py("test_imagegen_gallery", "py-torch"),  # Pillow, no checkpoint needed
     cpp("test_imagegen_magic_prompt", srcs=["src/imagegen/magic_prompt.cpp"]),
     cpp("test_imagegen_magic_vision", srcs=["src/imagegen/magic_vision.cpp"],
         flags=CPU_ONLY + ["-ljpeg", "-DXE_IMAGEGEN_JPEG"]),
@@ -222,6 +223,7 @@ EXCLUDED = {
     "test_nemotron_h_moe_gpu": "needs a GPU and the kernel pack (NemotronH XeBit4 relu^2 expert chain vs CPU reference)",
     "test_nemotron_h_ops_gpu": "needs a GPU and the kernel pack (NemotronH Mamba-2 / router / norm kernels vs CPU reference)",
     "test_nemotron_h_verify_gpu": "needs a GPU, the kernel pack and a NemotronH model directory (verify + Mamba state commit vs serial decode)",
+    "test_imagegen_layout_gpu": "needs Xe2, ideogram46 and qwen4_ops kernels, no checkpoint",
     "test_argmax_stage1_gpu": "needs a GPU (argmax launch geometry on Level Zero)",
     "test_qwen4_prompt_chunk_parity": "needs a Qwen4 model directory and a GPU",
     "test_gemma4_prompt_chunk_parity": "needs a Gemma-4 model directory and a GPU",

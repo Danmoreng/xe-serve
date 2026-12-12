@@ -117,6 +117,14 @@ do
 done
 ```
 
+Use the English gallery to inspect one or more suites. It requires Python 3.10+ and Pillow. Pass the comparison folder names directly under the run root.
+
+```bash
+"$P" -B "$T/gallery.py" "$R" comparison-all comparison-extended comparison-samplers
+```
+
+Open `$R/gallery.html` to see the images side by side, move a slider, magnify the same crop in both images or amplify pixel differences. Expand the timing table to compare processing stages. **Save comparison PNG** downloads the pair with settings and single-run timings. The export omits the prompt, file paths and original metadata. Inspect both images and the case name before sharing. A repeated suite also includes medians and ranges. Prompt text is preserved verbatim. Keep the original runs and comparison folders in place. The gallery verifies the source reports and images before writing the page. A browser may restrict canvas reads for local files. For exact difference rendering in that case, serve a reviewed copy over HTTP. Check all prompts, input files and report paths before sharing.
+
 For a single transferable page, add `--standalone` to `compare_suite.py`. The additional `standalone.html` embeds verified RGB images as lossless PNGs, omitting file metadata. It still includes the prompts, seeds and visible image content. Use `--jobs` to include source images. Open the regular `index.html` beside its two original run folders. The viewer links full-size PNGs. The report verifies the model and workload digests, case order, token IDs, initial noise SHA-256, sigma grids and actual solver evaluation times. It accepts a joint or split CFG evaluation. A derivative call and its corrector must both be present. Initial noise agreement alone does not establish agreement on the stochastic draws inside a sampler. The native run now fingerprints image inputs as well. Earlier reports only have image hashes from the ComfyUI run. For controlled Magic Prompt tests, expand once, then use the identical resulting text on both sides.
 
 - `all` includes [11 generation rows](../tools/imagegen/workloads.json) plus [four editing and guidance rows](../tools/imagegen/edits.json). It varies prompt, seed, resolution, script, rendering style and model controls.
@@ -126,6 +134,53 @@ For a single transferable page, add `--standalone` to `compare_suite.py`. The ad
 - `samplers` fixes the same scene, initial noise and eight-step 384 × 384 grid for 45 KSampler entries. DPM adaptive picks different intervals depending on denoiser outputs, so it is tested independently. Midpoint is a native extension.
 
 For every row record wall time from graph execution through synchronized PNG output. Both sides include tokenization and noise generation. Both retain model state across rows. The first row includes model loading. Both exclude executable or interpreter startup, file verification and setup. The native timer also excludes input validation, tokenizer construction and Level Zero initialization. The reference includes CLIP tokenizer construction, observation hooks and per-node synchronization. Filesystem caches were not purged. Use `session_s` and the separate startup and Magic Prompt fields for process-level estimates. A one-shot CLI invocation can spend longer on preflight than the generation itself. SSIM is averaged across RGB channels using an 11 × 11 Gaussian window with sigma 1.5. MAE is in 8-bit levels. Neither metric checks lettering, counts or instruction following.
+
+#### Packed weight comparison
+
+The checkpoint stays in the published INT8 ConvRot format. On BMG-G31 the loader reconstructs the same BF16 values and writes them once in `[N/32, K/16, 2, 8, 16, 2]` order. Each subgroup reads adjacent pairs of BF16 weights directly from a 32-channel panel. This removes transposing reads from all five projection matrices in each diffusion block. The encoder, VAE and prompt rewriter retain their separate layouts. The device holds one expanded copy. No files are repacked on disk.
+
+For 4,096 or more joint positions the G31 attention kernel shares two banks of keys and values across 16 subgroups in 32 KiB of workgroup memory. Inactive query lanes still participate in the barriers. Small requests and BMG-G21 use the previous attention path. Softmax, the BF16 matrix product sequence and the FP32 reductions keep their original order.
+
+After SHA-256 verification, the image loader checks whether each large transfer is already in the file cache. A buffered read copies a resident range into the same pinned staging banks used by direct I/O. Cold ranges and unsupported probes follow the existing path. Keep checkpoint files immutable throughout a run. As before, preflight verifies a file at read time and does not lock it against later changes. The text service does not enable this cache path.
+
+For a control run set `XE_IMAGEGEN_ROW_MAJOR=1`, `XE_IMAGEGEN_NO_SLM=1` or `XE_IMAGEGEN_DIRECT_UPLOAD=1` independently. Unset the variables to restore defaults. Each result records `packed_dit`, `shared_attention` for the final denoiser call and `cached_upload_bytes` staged from resident pages. To verify the kernels independently on a free Xe2 device, use the same build and kernel directory as above.
+
+```bash
+cmake --build build --target test_imagegen_layout_gpu -j4
+build/test_imagegen_layout_gpu kernels
+```
+
+The test needs no model files. It compares H256 conversion, matrix products and attention against the original kernels, including partial tiles and two random seeds. For image-level validation, run the `warm` workload above and compare its RGB hashes with the same jobs from the earlier build.
+
+Intel Arc Pro B70, 180 W, INT8 ConvRot, 1024 × 1024, batch 1, Euler, Ideogram scheduler, 12 steps, CFG 1. The table shows medians in seconds for three runs per case in the same order after a warm-up. Both native builds use the same saved ComfyUI reference runs. Times cover processing through PNG output and exclude process startup, preflight and Magic Prompt.
+
+| Case | Previous native | Packed native | ComfyUI | Time saved vs. ComfyUI | Median SSIM vs. ComfyUI |
+|---|---:|---:|---:|---:|---:|
+| Portrait | 18.04 | 14.18 | 22.48 | 36.9% | 0.98216 |
+| Structured poster | 21.56 | 17.31 | 24.22 | 28.6% | 0.97390 |
+| Reference edit | 22.55 | 17.41 | 26.29 | 33.8% | 0.99856 |
+| Snapback edit | 22.27 | 17.22 | 25.89 | 33.5% | 0.99996 |
+
+All 12 timed images matched their previous native RGB hashes. The native and ComfyUI images differ.
+
+For the four matched-grid suites, the packed build reproduced all 82 previous native RGB hashes, evaluation grids, peak allocation counters and transfer counts. Each case was measured once per version against the saved ComfyUI results. The range was 29.5% to 80.6% less time than ComfyUI. The 45 sampler cases reuse one small scene. Use the mixed suite for a broader estimate.
+
+| Suite | Images | Previous native (s) | Packed native (s) | ComfyUI (s) | Time saved vs. ComfyUI |
+|---|---:|---:|---:|---:|---:|
+| Prompts and edits | 15 | 211.29 | 162.30 | 287.64 | 43.6% |
+| Schedulers and layout | 13 | 61.06 | 44.88 | 127.36 | 64.8% |
+| Advanced inputs | 9 | 35.94 | 25.37 | 78.45 | 67.7% |
+| Sampler sweep | 45 | 118.04 | 89.37 | 434.46 | 79.4% |
+
+To isolate upload time, launch a fresh process for each trial, after the checkpoint pages are warm. Use the packed build for both paths. Run direct, cached, cached, direct, direct, cached in that order. Reproduce the input with this command using a new output directory each time.
+
+```bash
+build/xe-imagegen generate "$M" kernels "$R/upload-1" --prompt Sunflower --width 256 --height 256 --steps 2 --seed 187
+```
+
+Prefix the direct trials with `XE_IMAGEGEN_DIRECT_UPLOAD=1`. Median DiT loading went from 2.713 to 0.720 s and text encoding including loading went from 2.217 to 0.596 s. Median session time including preflight went from 10.31 to 6.47 s. All six RGB hashes matched. These results depend on file cache residency. They do not predict cold storage latency.
+
+The measurements below describe the earlier implementations.
 
 #### Timing the optimized kernels
 

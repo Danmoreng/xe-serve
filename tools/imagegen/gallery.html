@@ -1,0 +1,573 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: Apache-2.0
+     Copyright 2026 xe-serve contributors -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' file:; base-uri 'none'; form-action 'none'">
+<title>Native vs. ComfyUI · Image comparison</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#141f29;background:#f5f4ed;font:15px/1.5 system-ui,sans-serif;--accent:#b63513;--line:#caccbf}
+main,header{max-width:1410px;padding:0 4vw;margin:auto}header{display:flex;justify-content:space-between;align-items:center;padding-top:20px;padding-bottom:20px;border-bottom:1px solid var(--line);gap:10px;flex-wrap:wrap}
+small,b.mono,figcaption,.eyebrow{font:600 12px ui-monospace,monospace;letter-spacing:.06em;text-transform:uppercase}
+a{color:inherit;text-underline-offset:4px}a:hover{color:var(--accent)}header a{margin-right:16px;font-weight:600}
+h1,h2,p{margin:0}h1{font-size:clamp(34px,4.2vw,68px);letter-spacing:-.06em;line-height:1.04;margin-bottom:8px}h2{font-size:23px;letter-spacing:-.04em;margin-bottom:7px}
+p{color:#46535f}nav{display:flex;gap:7px;flex-wrap:wrap;padding:20px 0}
+button,select{background:transparent;color:inherit;font:inherit;border:1px solid var(--line);border-radius:7px;padding:7px 13px;cursor:pointer}
+button[aria-pressed=true]{background:#132231;color:white;border-color:#132231}button:hover,select:hover{border-color:var(--accent)}button:focus-visible,a:focus-visible{outline:2px solid #e66623;outline-offset:3px}
+#overview{display:grid;grid-template-columns:1fr 1fr;align-items:center;padding:27px 0 7px;gap:20px}
+#stats{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;padding:13px 0;border-block:1px solid var(--line)}
+#stats span{display:grid;gap:2px}strong{font-size:clamp(19px,2.1vw,36px);letter-spacing:-.04em}
+#stats span:nth-child(3),.eyebrow{color:var(--accent)}.small{font-size:13px}#stage{display:grid;grid-template-columns:minmax(0,2fr) minmax(265px,.78fr);gap:14px;margin:17px 0 25px}
+figure{margin:0}figcaption{padding:0 0 10px;display:flex;justify-content:space-between;gap:5px}
+figure img{display:block;width:100%;aspect-ratio:1;object-fit:contain;background:#e4e3db;border:1px solid var(--line)}
+[hidden]{display:none!important}
+#toolbar,#modes,#amplify{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+#toolbar{justify-content:space-between;padding-top:14px;border-top:1px solid var(--line);font-size:14px}
+#amplify{font-size:13px}#amplify button{padding:5px 9px}#gain{width:clamp(84px,12vw,160px);accent-color:var(--accent);cursor:pointer}
+#level{display:inline-block;width:3ch;color:var(--accent);text-align:right;font-weight:700;font-variant-numeric:tabular-nums}
+#labels,#pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+#labels a{display:flex;justify-content:space-between;flex-wrap:wrap;gap:2px 6px;text-decoration:none}
+#labels a:hover{text-decoration:underline}#pair{position:relative;isolation:isolate;overflow:hidden}
+#pair.loading{opacity:0}#pair>a{min-width:0}#guide{margin-top:9px}
+#stage:is([data-view=slide],[data-view=delta]) #frames{max-width:max(340px,calc(66vh * var(--ratio)));margin:auto}
+#stage:is([data-view=slide],[data-view=delta]) #pair{aspect-ratio:var(--ratio);display:block}
+#stage:is([data-view=slide],[data-view=delta]) #pair>a,#diff,#split{position:absolute;inset:0;width:100%;height:100%}
+#stage:is([data-view=slide],[data-view=delta]) #pair img{width:100%;height:100%;border:0;aspect-ratio:auto}
+[data-view=slide] #c{clip-path:inset(0 0 0 var(--split,50%))}
+#split{margin:0;opacity:0;cursor:ew-resize;touch-action:pan-y pinch-zoom;appearance:none}
+#split::-webkit-slider-thumb{appearance:none;width:1px;height:20px}
+#split::-moz-range-thumb{border:0;width:1px;height:20px}
+#divider{pointer-events:none;position:absolute;inset:0 auto 0 var(--split,50%);width:2px;background:white;transform:translateX(-50%);box-shadow:0 0 4px #000b}
+#divider::after{content:"↔";position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);background:#132231;color:white;font:22px/36px system-ui;text-align:center;width:36px;border:2px solid white;border-radius:50%;box-shadow:0 2px 6px #0006}
+#split:focus-visible+#divider::after{background:var(--accent);outline:3px solid white;outline-offset:3px}
+[data-view=delta] #pair{background:black;pointer-events:none}
+[data-view=delta] #pair.fallback #c{mix-blend-mode:difference}
+[data-view=delta] #pair.fallback{filter:brightness(var(--gain,8))}
+#pixels{padding:9px 0;border-block:1px solid var(--line);font-size:13px;font-variant-numeric:tabular-nums;white-space:pre-line}
+#pixels b{font-size:15px}
+aside{padding:0 0 0 16px}#select{display:flex;gap:5px;margin:7px 0 13px}select{min-width:0;flex:1}
+#desc{margin:8px 0;font:14px/1.55 system-ui;max-height:170px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}
+#info{margin:8px 0;font:13px/1.65 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
+#note{margin:15px 0;padding-left:13px;border-left:3px solid var(--accent)}
+#link,#share{font-weight:700;color:var(--accent)}.section{padding:22px 0;border-top:1px solid var(--line)}
+#savePng{margin-top:14px;background:#132231;color:white;font-weight:650;line-height:1.55}
+#savePng:disabled{opacity:.55;cursor:wait}#saveStatus:not(:empty){margin-top:5px}
+#actions{display:flex;flex-wrap:wrap;gap:6px 16px}
+#sharebox{margin-top:8px}#address{width:100%;font-size:16px;padding:7px;border-radius:4px;border:1px solid var(--line)}
+#timings{border-top:1px solid var(--line);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+#timings summary{cursor:pointer;padding:15px 0;font-weight:650;font-size:17px}
+#timings summary::marker,#timings summary:hover,#timingCase{color:var(--accent)}
+#totals{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(150px,100%),1fr));gap:10px 20px;margin-bottom:12px}
+#totals span{display:flex;flex-direction:column;gap:1px}#totals b{font-size:21px}
+#phases{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(370px,100%),1fr));align-items:start;gap:14px 28px;margin:12px 0}
+#phases h3{margin:0 0 6px;font-size:16px}
+#phases ul{list-style:none;padding:0;margin:0;font-size:13px}
+#phases li{margin:2px 0;padding:4px 7px;display:grid;grid-template-columns:minmax(0,1fr) max-content;gap:6px;background:linear-gradient(to right,var(--bar) var(--fill),#e8e8df var(--fill))}
+#nativePhases{--bar:#ffcfb5}#comfyPhases{--bar:#bbd7df}
+#scope{padding-bottom:18px}#timingMeta{margin-bottom:5px}
+table{width:100%;border-collapse:collapse;white-space:nowrap;font-variant-numeric:tabular-nums}
+td,th{text-align:right;border-top:1px solid var(--line);padding:8px}td:first-child,th:first-child{text-align:left}td:first-child button,th button{border:0;padding:0;font-weight:600}tr.active{background:#ffdfcd}tr:hover{background:#f2e7d6}
+
+@media(max-width:970px){#stage{grid-template-columns:minmax(0,1fr)}#overview{grid-template-columns:1fr}aside{padding:0}#desc{max-height:86px}figcaption{font-size:10px}#stats{grid-template-columns:1fr 1fr}header a{font-size:13px}nav button,#modes button{font-size:13px;padding:6px 9px}}
+@media(max-width:520px){#modes{width:100%;gap:4px}#modes button{flex:1;padding-inline:3px;font-size:12px}#labels,#pair{gap:7px}#labels a{flex-direction:column}#amplify{width:100%}#gain{flex:1}}
+#table,#repeatTable{overflow-x:auto;margin:15px 0 18px}
+#repeats td button+button{margin-left:12px}
+#repeats td small{display:block;color:#46535f}
+#tabs button,h2{overflow-wrap:anywhere;max-width:100%}
+#title{margin-top:0}#stats strong{font-variant-numeric:tabular-nums}
+#stage[data-view=lens] #pair a{position:relative;cursor:crosshair;align-self:start}
+#stage[data-view=lens] #pair img{width:100%;height:auto;aspect-ratio:var(--ratio);touch-action:none;user-select:none;border:0}
+#stage[data-view=lens] #frames{max-width:max(340px,calc(46vh * var(--ratio)));margin:auto}
+#stage[data-view=lens] #pair a::after{content:"";position:absolute;left:var(--x);top:var(--y);transform:translate(-50%,-50%);height:14px;width:14px;border:2px solid white;box-shadow:0 0 0 1px #222;border-radius:50%;pointer-events:none}
+#detail{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin-top:12px}
+#detail div{height:clamp(124px,22vh,245px);position:relative;overflow:hidden;background:#d6d5ca}
+#detail img{position:absolute;max-width:none;image-rendering:pixelated}
+#detail span{position:absolute;inset:auto auto 6px 6px;background:#132231;color:white;font:600 12px system-ui;padding:3px 6px}
+#lensControls{display:flex;align-items:center;gap:12px}#coordinate{font-variant-numeric:tabular-nums}
+@media(max-width:480px){#modes{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}}
+</style>
+</head>
+<body>
+<header><b class="mono">xe-imagegen · render comparisons</b>
+<div><a href="#cases">Case results</a><a href="#repeats" id="repeatLink" hidden>Repeated runs</a><a id="report">Suite report ↗</a></div></header>
+<main>
+<div id="overview">
+<div><h1>Native vs. ComfyUI</h1><p>Image quality and render time</p></div>
+<div id="stats"></div>
+</div>
+<noscript>Enable JavaScript to inspect the images and timings.</noscript>
+<nav id="tabs" aria-label="Comparison suites"></nav>
+<div id="toolbar">
+<div id="modes" role="group" aria-label="Comparison view">
+<button data-mode="both" aria-pressed="true">Side by side</button>
+<button data-mode="slide" aria-pressed="false">Slider</button>
+<button data-mode="delta" aria-pressed="false">Pixel difference</button>
+<button data-mode="lens" aria-pressed="false">Magnifier</button>
+</div>
+<div id="lensControls" hidden><label for="zoom">Zoom</label><select id="zoom"><option value="1">1×</option><option value="2" selected>2×</option><option value="4">4×</option><option value="8">8×</option></select><output id="coordinate"></output></div>
+<div id="amplify" hidden>
+<label for="gain">Gain <output id="level" for="gain">8×</output></label>
+<input id="gain" type="range" min="1" max="16" value="8" step="1">
+<button data-gain="1" aria-pressed="false">1×</button><button data-gain="8" aria-pressed="true">8×</button>
+</div></div>
+<div id="stage" data-view="both">
+<div><figure id="frames">
+<figcaption id="labels"><a id="nl">xe-imagegen <b id="nt"></b></a><a id="cl">ComfyUI <b id="ct"></b></a></figcaption>
+<div id="pair">
+<a id="n"><img alt="Native render" id="ni"></a>
+<a id="c"><img alt="ComfyUI reference" id="ci"></a>
+<canvas id="diff" hidden role="img" aria-label="Absolute difference in each red, green and blue channel"></canvas>
+<input id="split" type="range" min="0" max="100" step="0.1" value="50" hidden aria-label="Percentage of the native image visible on the left">
+<span id="divider" hidden aria-hidden="true"></span>
+</div></figure>
+<div id="detail" hidden><div><img id="nzoom" alt="Magnified native detail"><span>Native</span></div><div><img id="czoom" alt="Magnified ComfyUI detail"><span>ComfyUI</span></div></div>
+<p id="guide" class="small"></p></div>
+<aside><div class="eyebrow" id="counter"></div><div id="select"><button aria-label="Previous case" id="prev">←</button><select aria-label="Test case" id="case"></select><button aria-label="Next case" id="next">→</button></div>
+<div id="info"></div><div id="pixels" role="status"></div><p id="desc"></p><p id="note"></p>
+<div id="actions"><a id="share">Share this view</a><a id="link">Open full comparison ↗</a></div>
+<div id="sharebox" hidden><input readonly id="address" aria-label="Direct link to this view"><p id="copyStatus" role="status" class="small"></p></div>
+<button id="savePng" type="button" disabled title="Download both images and settings without the prompt">Save comparison PNG</button>
+<p id="saveStatus" role="status" class="small"></p></aside>
+</div>
+<details id="timings">
+<summary>Timing breakdown · <span id="timingCase"></span></summary>
+<div id="totals"></div>
+<p id="timingMeta"></p><p id="cacheMeta" class="small"></p>
+<div id="phases">
+<div><h3>Native · processing stages</h3><ul id="nativePhases"></ul></div>
+<div><h3>ComfyUI · nodes</h3><ul id="comfyPhases"></ul></div>
+</div>
+<p class="small" id="scope">Each row covers one render per engine. The native timer starts with input processing. The ComfyUI timer starts when the graph runs. Both stop after the PNG is saved. The timings exclude process startup, device setup, preflight checks, prompt expansion and subsequent checksums. Each bar shows a share of the corresponding total. ComfyUI sums calls by node type, including GPU synchronization. SamplerCustomAdvanced may also include model transfers. Native stages and ComfyUI nodes cover different parts of the work.</p>
+</details>
+<section class="section" id="cases">
+<h2 id="title"></h2>
+<p>Times include saving the PNG and loading the models on the first case. They exclude startup, preflight checks and prompt expansion. The summary compares total time across all cases in this suite. Speedup divides ComfyUI time by native time.</p>
+<p style="margin-top:8px" class="small">SSIM measures structural similarity. MAE is the mean absolute difference per color channel on a 0–255 scale. Exact RGB matches require all three channels to agree. Select a column heading to sort, or a case to open its images.</p>
+<div id="table"></div>
+</section>
+<section class="section" id="repeats" hidden>
+<h2>Repeated runs</h2>
+<p>Median times with ranges in seconds and median SSIM for matched pairs. This table excludes the initial warm-up. Select a run to inspect its images.</p>
+<div id="repeatTable"></div>
+</section>
+</main>
+<script type="application/json" id="reports">__REPORTS__</script>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+const data=JSON.parse($('reports').textContent);
+let group,index,order,sortKey,direction;
+const seconds=x=>x.toFixed(2)+' s', num=(x,d=3)=>x.toFixed(d);
+function el(tag,text,parent){const item=document.createElement(tag);item.textContent=text;parent.append(item);return item}
+let activeRow, revision=0, pixels, repaint;
+const percent=new Intl.NumberFormat('en-US',{style:'percent',maximumFractionDigits:5});
+const count=new Intl.NumberFormat('en-US');
+const decimal=new Intl.NumberFormat('en-US',{maximumFractionDigits:3});
+const phases={
+ input_ms:'Input and noise',image_encoder_ms:'Reference images and masks',encoder_ms:'Text encoding',
+ conditioning_ms:'Conditioning',dit_load_ms:'DiT loading',denoise_ms:'Denoising',
+ decode_ms:'VAE decoding',post_ms:'Postprocessing',png_ms:'PNG export'
+};
+function phaseList(list,values,totalMs,scale){
+ list.replaceChildren();
+ if(!Object.keys(values).length){
+  el('li','No stage timings in this report.',list);
+  return;
+ }
+ let remaining=totalMs;
+ function add(name,ms){
+  const li=el('li','',list);
+  li.style.setProperty('--fill',Math.min(100,Math.max(0,ms/totalMs*100))+'%');
+  el('span',name,li);
+  el('b',ms>0&&ms<0.01?'< 0.01 ms':num(ms,2)+' ms',li);
+ }
+ for(const [key,value] of Object.entries(values)){
+  const ms=value*scale;
+  add(Object.hasOwn(phases,key)?phases[key]:key,ms);
+  remaining-=ms;
+ }
+ if(remaining>=0.01)add('Other processing',remaining);
+}
+function showTimings(r){
+ $('timingCase').textContent=r.name;
+ $('totals').replaceChildren();
+ function total(label,value){
+  const span=el('span','',$('totals'));
+  el('small',label,span);el('b',seconds(value),span);
+ }
+ total('Native',r.native_s);
+ total('ComfyUI',r.comfy_s);
+ $('timingMeta').textContent='Sampler '+r.sampler+' · Scheduler '+r.scheduler+' · '+r.steps+' steps · CFG '+
+  decimal.format(r.cfg)+' · Denoise '+decimal.format(r.denoise)+' · Model calls '+r.native_evaluations+
+  ' native, '+r.comfy_evaluations+' ComfyUI';
+ const cache=hit=>hit?'reused':'recomputed';
+ $('cacheMeta').textContent=(index===0?'The first image includes model loading. ':'Models were already loaded. ')+
+  'Native positive conditioning was '+cache(r.native_reused)+'. ComfyUI positive text embeddings were '+cache(r.comfy_reused)+'.'+
+  (r.timestep_reused==null?'':' Native timestep embeddings were '+cache(r.timestep_reused)+'.');
+ if(r.vae_hits)$('cacheMeta').textContent+=' The native engine reused the cached VAE encoding of the unchanged reference image.';
+ phaseList($('nativePhases'),r.native_ms,r.native_s*1000,1);
+ phaseList($('comfyPhases'),r.node_s,r.comfy_s*1000,1000);
+}
+let restoring=false;
+function syncLink(keepSection=false){
+ if(restoring||!group)return;
+ const view=$('stage').dataset.view;
+ const params=new URLSearchParams({case:group.items[index].name,view,suite:group.slug});
+ if(view==='lens'){
+  params.set('x',focus.x.toFixed(5));params.set('y',focus.y.toFixed(5));params.set('zoom',$('zoom').value);
+ }
+ if(view==='delta'&&$('gain').value!=='8')params.set('gain',$('gain').value);
+ if(view==='slide'&&$('split').value!=='50')params.set('position',$('split').value);
+ const url=new URL(location.href);
+ url.search='';url.hash='';
+ if(location.protocol==='file:')url.hash=params.toString();
+ else url.search=params.toString();
+ $('share').href=$('address').value=url.href;
+ $('sharebox').hidden=true;
+ const section=location.hash;
+ if(keepSection&&['#cases','#repeats'].includes(section))url.hash=section;
+ if(url.href!==location.href){
+  try{history.replaceState(null,'',url.href)}catch{/* Some browsers forbid history changes on file URLs. */}
+ }
+}
+$('share').onclick=async e=>{
+ if(e.ctrlKey||e.shiftKey||e.metaKey||e.altKey)return;
+ e.preventDefault();
+ const address=$('address');
+ syncLink();$('sharebox').hidden=false;address.focus();address.select();
+ $('copyStatus').textContent='Link selected. Copy it to share this view.';
+ try{
+  // The selected link also works in browsers without clipboard access.
+  if(navigator.clipboard?.writeText)await navigator.clipboard.writeText(address.value);
+  else if(!document.execCommand('copy'))return;
+  $('copyStatus').textContent='Link copied.';
+ }catch{/* Leave the selected address available for manual copying. */}
+};
+function readLink(){
+ const params=new URLSearchParams(location.hash.includes('=')?location.hash.slice(1):location.search);
+ const wanted=params.get('case'),view=params.get('view');
+ const requested=data.find(g=>g.slug===params.get('suite'));
+ const matches=g=>g.items.some(r=>r.name===wanted);
+ const suite=requested&&matches(requested)?requested:data.find(matches)||requested||data[0];
+ const row=suite.items.findIndex(r=>r.name===wanted);
+ const gain=Number(params.get('gain')),position=Number(params.get('position')||50);
+ restoring=true;
+ if(view==='lens'){
+  const coord=k=>params.has(k)&&Number(params.get(k))>=0&&Number(params.get(k))<=1?Number(params.get(k)):.5;
+  focus={x:coord('x'),y:coord('y')};
+  $('zoom').value=['1','2','4','8'].includes(params.get('zoom'))?params.get('zoom'):'2';
+ }
+ changeGain(String(Number.isInteger(gain)&&gain>=1&&gain<=16?gain:8));
+ $('split').value=Number.isFinite(position)&&position>=0&&position<=100?position:50;
+ $('pair').style.setProperty('--split',$('split').value+'%');
+ changeView(['both','slide','delta','lens'].includes(view)?view:'both');
+ openGroup(suite,Math.max(0,row));
+ restoring=false;
+ syncLink(true);
+}
+function difference(a,b){
+ // Keep the absolute differences in the first buffer, reusing the second for display.
+ let exact=0,peak=0;
+ for(let i=0;i<a.length;i+=4){
+  const r=Math.abs(a[i]-b[i]),g=Math.abs(a[i+1]-b[i+1]),blue=Math.abs(a[i+2]-b[i+2]);
+  a[i]=r;a[i+1]=g;a[i+2]=blue;
+  if(!(r|g|blue))exact++;
+  peak=Math.max(peak,r,g,blue);
+ }
+ return {exact,peak};
+}
+function paint(){
+ repaint=0;
+ if(!pixels||$('stage').dataset.view!=='delta')return;
+ const {raw,display,ctx}=pixels, out=display.data, gain=Number($('gain').value);
+ // ImageData clamps the amplified values to [0,255]. The statistics use the original pixels.
+ for(let i=0;i<raw.length;i+=4){
+  out[i]=raw[i]*gain;out[i+1]=raw[i+1]*gain;out[i+2]=raw[i+2]*gain;out[i+3]=255;
+ }
+ ctx.putImageData(display,0,0);
+ $('diff').hidden=false;
+}
+function changeGain(value){
+ $('gain').value=value;
+ $('level').textContent=value+'×';
+ $('pair').style.setProperty('--gain',value);
+ for(const b of $('amplify').querySelectorAll('button'))b.setAttribute('aria-pressed',String(b.dataset.gain===value));
+ if(!repaint)repaint=requestAnimationFrame(paint);
+}
+let focus={x:.5,y:.5};
+function magnify(){
+ if(!activeRow||$('stage').dataset.view!=='lens')return;
+ const w=activeRow.width,h=activeRow.height;
+ const x=Math.min(w-1,Math.max(0,Math.floor(focus.x*w)));
+ const y=Math.min(h-1,Math.max(0,Math.floor(focus.y*h)));
+ const factor=Number($('zoom').value);
+ const at=i=>(i+.5)*factor;
+ for(const k of ['n','c']){
+  const image=$(k+'i'),detail=$(k+'zoom');
+  if(detail.src!==image.src)detail.src=image.src;
+  detail.style.width=w*factor+'px';detail.style.height=h*factor+'px';
+  detail.style.left=Math.round(detail.parentElement.clientWidth/2-at(x))+'px';
+  detail.style.top=Math.round(detail.parentElement.clientHeight/2-at(y))+'px';
+  $(k).style.setProperty('--x',100*(x+.5)/w+'%');
+  $(k).style.setProperty('--y',100*(y+.5)/h+'%');
+ }
+ $('coordinate').textContent='x '+x+' · y '+y;
+}
+function focusHere(e){
+ if($('stage').dataset.view!=='lens')return;
+ const box=e.currentTarget.getBoundingClientRect();
+ focus={x:(e.clientX-box.left)/box.width,y:(e.clientY-box.top)/box.height};
+ magnify();
+}
+for(const k of ['ni','ci']){
+ $(k).addEventListener('pointermove',focusHere);
+ $(k).addEventListener('pointerdown',focusHere);
+ $(k).addEventListener('pointerleave',()=>{if($('stage').dataset.view==='lens')syncLink()});
+ $(k).addEventListener('click',e=>{if($('stage').dataset.view==='lens'){e.preventDefault();focusHere(e)}});
+}
+$('zoom').onchange=()=>{magnify();syncLink()};
+window.addEventListener('resize',magnify);
+function changeView(view){
+ $('stage').dataset.view=view;
+ for(const b of $('modes').children)b.setAttribute('aria-pressed',String(b.dataset.mode===view));
+ for(const k of ['c','n'])$(k).tabIndex=view==='both'?0:-1;
+ $('amplify').hidden=view!=='delta';
+ $('detail').hidden=$('lensControls').hidden=view!=='lens';
+ magnify();
+ $('split').hidden=$('divider').hidden=view!=='slide';
+ $('diff').hidden=true;
+ $('guide').textContent={
+  lens:'Point at or tap either image above. Both close-ups show the same pixel coordinates.',
+  both:'Select an image or its title to open the full-resolution PNG.',
+  slide:'Drag the divider to compare the native render on the left with ComfyUI on the right.',
+  delta:'Black marks identical pixels. Colors show the absolute difference in each RGB channel. Gain affects only the display.'
+ }[view];
+ paint();
+ syncLink();
+}
+for(const b of $('modes').children)b.onclick=()=>changeView(b.dataset.mode);
+for(const b of $('amplify').querySelectorAll('button'))b.onclick=()=>{changeGain(b.dataset.gain);syncLink()};
+$('gain').oninput=e=>changeGain(e.target.value);
+$('split').oninput=e=>$('pair').style.setProperty('--split',e.target.value+'%');
+$('gain').onchange=$('split').onchange=()=>syncLink();
+function showMetrics(exact,peak,total){
+ $('pixels').replaceChildren();
+ el('b',percent.format(exact/total)+' exact RGB match',$('pixels'));
+ $('pixels').append('\n'+count.format(exact)+' of '+count.format(total)+' pixels\nMaximum channel difference '+peak+' / 255');
+}
+async function showPair(r){
+ if(activeRow===r)return;
+ activeRow=r;
+ $('savePng').disabled=true;$('saveStatus').textContent='';
+ const ticket=++revision, pair=$('pair'), canvas=$('diff'), n=$('ni'), c=$('ci');
+ pixels=null;
+ canvas.hidden=true;canvas.width=0;
+ pair.classList.add('loading','fallback');
+ $('frames').style.setProperty('--ratio',r.width/r.height);
+ $('pixels').textContent='Loading image pair…';
+ for(const k of ['c','n']){
+  $(k+'l').href=$(k).href=$(k+'i').src=r[k];
+  $(k+'t').textContent=seconds(k==='c'?r.comfy_s:r.native_s);
+ }
+ try{
+  await Promise.all([n.decode(),c.decode()]);
+ }catch{
+  if(ticket!==revision)return;
+  pair.classList.remove('loading');
+  $('pixels').textContent='Could not load both images. Check the original files.';
+  activeRow=null;
+  return;
+ }
+ if(ticket!==revision)return;
+ pair.classList.remove('loading');
+ magnify();
+ const w=n.naturalWidth,h=n.naturalHeight,total=w*h;
+ if(!total||w!==c.naturalWidth||h!==c.naturalHeight){
+  $('pixels').textContent='The images have different dimensions. A pixel-by-pixel comparison is unavailable.';
+  return;
+ }
+ $('savePng').disabled=false;
+ try{
+  canvas.width=w;canvas.height=h;
+  const ctx=canvas.getContext('2d',{alpha:false,willReadFrequently:true});
+  ctx.drawImage(n,0,0);
+  const raw=ctx.getImageData(0,0,w,h).data;
+  ctx.drawImage(c,0,0);
+  const display=ctx.getImageData(0,0,w,h);
+  const {exact,peak}=difference(raw,display.data);
+  pixels={ctx,raw,display};
+  pair.classList.remove('fallback');
+  showMetrics(exact,peak,total);
+  paint();
+ }catch{
+  // Browsers often block canvas readback for local file URLs. The stacked images still blend.
+  pixels=null;canvas.hidden=true;canvas.width=0;
+  pair.classList.add('fallback');
+  showMetrics(r.exact,r.max_abs,total);
+  $('pixels').append('\nThe values come from the original PNGs. This browser can only approximate the difference view.');
+ }
+}
+// Export the loaded pair, independent of slider, magnifier and difference settings.
+// Render at 2× and start from an empty canvas so source metadata stays out of the PNG.
+function comparisonCard(row,caseNumber){
+ const images=[$('ni'),$('ci')];
+ const {naturalWidth:w,naturalHeight:h}=images[0];
+ if(!w||!h||images[1].naturalWidth!==w||images[1].naturalHeight!==h)throw Error('Image size mismatch');
+ const width=900,pad=24,gap=14,col=(width-2*pad-gap)/2;
+ const frameHeight=Math.min(700,Math.max(150,Math.round(h*col/w)));
+ const imageY=128,footer=imageY+frameHeight;
+ const canvas=document.createElement('canvas');
+ const ctx=canvas.getContext('2d',{alpha:false});
+ const ink='#112334',muted='#465767',accent='#aa3519',green='#006951';
+ function rect(x,y,w,h,color){
+  ctx.fillStyle=color;ctx.fillRect(x,y,w,h);
+ }
+ function text(value,x,y,size,weight,color,max,align='left'){
+  ctx.textAlign=align;ctx.fillStyle=color;
+  ctx.font=weight+' '+size+'px system-ui, sans-serif';
+  ctx.fillText(value,x,y,max);
+ }
+ // Only short case IDs and sampler identifiers can enter the graphic or filename.
+ const identifier=(value,fallback)=>/^[a-zA-Z0-9_-]{1,60}$/.test(value)&&value!==row.prompt?value:fallback;
+ const name=identifier(row.name,'case-'+caseNumber);
+ const sampler=identifier(row.sampler,'custom'),scheduler=identifier(row.scheduler,'custom');
+ const source=[w+' × '+h,'Seed '+row.seed,'Sampler '+sampler];
+ const sampling=['Scheduler '+scheduler,row.steps+(row.steps===1?' step':' steps'),'CFG '+row.cfg,'Denoise '+row.denoise];
+ const line=source.concat(sampling).join('  ·  ');
+ ctx.font='650 15px system-ui, sans-serif';
+ const lines=ctx.measureText(line).width<=width-2*pad?[line]:[source.join('  ·  '),sampling.join('  ·  ')];
+ const scopeY=footer+49+22*(lines.length-1);
+ const height=scopeY+40;
+ canvas.width=2*width;canvas.height=2*height;
+ ctx.scale(2,2);
+ ctx.imageSmoothingQuality='high';
+ rect(0,0,width,height,'#f8f8f3');
+ rect(pad,19,10,10,accent);
+ text('XE-IMAGEGEN   /   IMAGE COMPARISON',pad+18,29,13,750,accent,390);
+ text('MATCHED RENDER SETTINGS',width-pad,29,13,700,green,425,'right');
+ text(name,pad,69,32,750,ink,610);
+ text('SSIM  '+num(row.ssim,4),width-pad,68,22,650,ink,222,'right');
+ rect(pad,84,width-2*pad,1,'#bcc5c2');
+ rect(width/2,95,1,23,'#bcc5c2');
+ const scale=Math.min(col/w,frameHeight/h),dw=w*scale,dh=h*scale;
+ images.forEach((image,i)=>{
+  const left=pad+i*(col+gap);
+  text(i?'ComfyUI':'Native · xe-imagegen',left,115,19,650,ink,col*.61);
+  text(seconds(i?row.comfy_s:row.native_s),left+col,115,23,750,ink,col*.38,'right');
+  rect(left,imageY,col,frameHeight,'#e5e8e4');
+  ctx.drawImage(image,left+(col-dw)/2,imageY+(frameHeight-dh)/2,dw,dh);
+ });
+ lines.forEach((value,i)=>text(value,pad,footer+25+22*i,15,650,ink,width-2*pad));
+ text('One render per engine  ·  '+(caseNumber===1?'Includes model loading':'Models already loaded')+
+      '  ·  Input or graph start through PNG export',pad,scopeY,14,500,muted,width-2*pad);
+ text('xe-imagegen generate  /  comfy_suite.py  ·  Excludes startup, preflight checks and prompt expansion',
+      pad,scopeY+21,13,500,muted,width-2*pad);
+ return {canvas,name};
+}
+$('savePng').onclick=async()=>{
+ const ticket=revision,button=$('savePng'),status=$('saveStatus');
+ button.disabled=true;status.textContent='Preparing PNG…';
+ try{
+  const {canvas,name}=comparisonCard(activeRow,index+1);
+  const blob=await new Promise(resolve=>canvas.toBlob(resolve,'image/png'));
+  if(ticket!==revision)return;
+  if(!blob)throw Error('PNG encoding failed');
+  const link=document.createElement('a');
+  const url=URL.createObjectURL(blob);
+  link.href=url;link.download='comparison-'+name+'.png';
+  document.body.append(link);link.click();link.remove();
+  setTimeout(()=>URL.revokeObjectURL(url),30000);
+  status.textContent='Download requested. The PNG includes both renders and settings, without the prompt.';
+ }catch(error){
+  if(ticket!==revision)return;
+  status.textContent=error.name==='SecurityError'?
+   'This browser blocks local image export. Open the gallery and both images on the same HTTP origin to save a PNG.':
+   'Could not create the PNG. Check both images and try again.';
+ }finally{
+  if(ticket===revision)button.disabled=false;
+ }
+};
+function select(i){
+ index=(i+group.items.length)%group.items.length;
+ const r=group.items[index];
+ showPair(r);
+ $('counter').textContent='Case '+(index+1)+' of '+group.items.length;
+ $('case').selectedIndex=index;
+ $('info').textContent=r.width+' × '+r.height+'   ·   Seed '+r.seed+'\n'+r.sampler+'   /   '+r.scheduler+'\n'+r.steps+' steps   ·   '+r.native_evaluations+' native model calls\nSSIM '+num(r.ssim)+'   ·   MAE '+num(r.mae,2);
+ $('link').href=group.index+'#pair'+index;
+ $('desc').textContent=r.prompt+(r.negative?'\n\nNegative prompt\n'+r.negative:'');
+ $('desc').scrollTop=0;
+ const note=r.preserved==null?'':'The native edit preserved '+percent.format(r.preserved)+' of the original pixels exactly.';
+ $('note').textContent=note;$('note').hidden=!note;
+ showTimings(r);
+ syncLink();
+ $('table').querySelectorAll('tbody tr').forEach(t=>t.classList.toggle('active',Number(t.dataset.row)===index));
+}
+function draw(){
+ const fields=[['name','Case'],['native_s','Native'],['comfy_s','ComfyUI'],['speedup','Speedup'],['ssim','SSIM'],['mae','MAE'],['match','Exact RGB match'],['native_evaluations','Native calls']];
+ $('table').replaceChildren();const t=el('table','',$('table')),h=el('tr','',el('thead','',t));
+ for(const [key,name] of fields)el('button',name+(key===sortKey?(direction===1?' ↑':' ↓'):''),el('th','',h)).onclick=()=>{
+ direction=sortKey===key?-direction:1;sortKey=key;
+ order.sort((a,b)=>{let x=group.items[a][key],y=group.items[b][key];return direction*(x<y?-1:x>y?1:0)});draw()};
+ const body=el('tbody','',t);
+ order.forEach(i=>{const r=group.items[i],row=el('tr','',body);row.dataset.row=i;
+ const b=el('button',r.name,el('td','',row));b.onclick=()=>{select(i);$('stage').scrollIntoView({block:'center'})};
+ [seconds(r.native_s),seconds(r.comfy_s),num(r.speedup,2)+'×',num(r.ssim),num(r.mae,2),percent.format(r.match),r.native_evaluations].forEach(v=>el('td',v,row))});
+ select(index);
+}
+function drawRepeats(g){
+ const parent=$('repeatTable');
+ parent.replaceChildren();
+ $('repeats').hidden=$('repeatLink').hidden=!g.repeats.length;
+ if(!g.repeats.length)return;
+ const table=el('table','',parent);
+ const header=el('tr','',el('thead','',table));
+ for(const label of ['Runs','Native','ComfyUI','Speedup','Median SSIM'])el('th',label,header);
+ const body=el('tbody','',table);
+ for(const repeat of g.repeats){
+  const row=el('tr','',body),links=el('td','',row);
+  for(const name of repeat.names){
+   el('button',name,links).onclick=()=>{
+    select(g.items.findIndex(r=>r.name===name));
+    $('stage').scrollIntoView({block:'center'});
+   };
+  }
+  for(const [median,min,max] of [repeat.native,repeat.comfy]){
+   const cell=el('td',seconds(median),row);
+   el('small',num(min,2)+'–'+num(max,2),cell);
+  }
+  el('td',num(repeat.comfy[0]/repeat.native[0],2)+'×',row);
+  el('td',num(repeat.ssim,4),row);
+ }
+}
+function openGroup(g,initial=0){
+ group=g;index=initial;sortKey='';order=g.items.map((_,i)=>i);
+ const m=g.stats;
+ $('stats').replaceChildren();
+ for(const [key,value] of [['Native',seconds(m.native_s)],['ComfyUI',seconds(m.comfy_s)],[m.reduction_pct<0?'Extra time':'Time saved',num(Math.abs(m.reduction_pct),1)+'%'],['Median SSIM',num(g.ssim)]]){
+ const span=el('span','',$('stats'));el('small',key,span);el('strong',value,span)}
+ Array.from($('tabs').children).forEach((b,i)=>b.setAttribute('aria-pressed',String(g===data[i])));
+ $('case').replaceChildren();g.items.forEach((r,i)=>el('option',r.name,$('case')));
+ $('title').textContent=g.slug;
+ $('report').href=g.report;
+ drawRepeats(g);
+ draw();
+}
+data.forEach(g=>el('button',g.slug+' · '+g.items.length,$('tabs')).onclick=()=>openGroup(g));
+$('prev').onclick=()=>select(index-1);$('next').onclick=()=>select(index+1);
+$('case').onchange=e=>select(e.target.selectedIndex);
+document.onkeydown=e=>{if(!['SELECT','INPUT'].includes(e.target.tagName)&&!e.altKey&&!e.ctrlKey&&!e.metaKey){if(e.key==='ArrowRight')select(index+1);if(e.key==='ArrowLeft')select(index-1)}};
+// file URLs use the fragment for view state. Jump to the table without losing that state.
+for(const anchor of document.querySelectorAll('header a[href^="#"]')){
+ anchor.onclick=e=>{
+  e.preventDefault();
+  $(anchor.hash.slice(1)).scrollIntoView();
+ };
+}
+window.addEventListener('popstate',readLink);
+readLink();
+</script>
+</body>
+</html>

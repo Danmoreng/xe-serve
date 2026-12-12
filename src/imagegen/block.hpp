@@ -29,6 +29,13 @@ inline std::map<std::string, Shape> block_weights() {
     };
 }
 
+// BF16 element offset within an XMX panel, shared by fixture import
+// and the independent post-conversion check. One panel spans 32 rows.
+inline constexpr size_t packed_offset(int row, int col, int k) {
+    return size_t(row & ~31)*k + (col & ~15)*32 + (row & 16)*16 +
+           (col & 14)*16 + (row & 15)*2 + (col & 1);
+}
+
 inline float from_bf16(uint16_t u) { return std::bit_cast<float>(uint32_t(u) << 16); }
 
 // Time owns all bins except the first 20 interleaved height/width pairs.

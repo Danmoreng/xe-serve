@@ -195,6 +195,14 @@ endforeach()
 
 option(XE_SERVE_IMAGEGEN "Build the experimental offline Ideogram image runner" OFF)
 if(XE_SERVE_IMAGEGEN)
+    add_executable(test_imagegen_layout_gpu EXCLUDE_FROM_ALL
+        tests/test_imagegen_layout_gpu.cpp src/imagegen/device.cpp
+        src/safetensors.cpp src/l0_runtime.cpp)
+    target_compile_definitions(test_imagegen_layout_gpu PRIVATE XE_IMAGEGEN_METRICS)
+    target_include_directories(test_imagegen_layout_gpu PRIVATE src)
+    target_compile_options(test_imagegen_layout_gpu PRIVATE -O2 -Wall -Wextra)
+    target_link_libraries(test_imagegen_layout_gpu PRIVATE ze_loader Threads::Threads)
+
     add_executable(xe-imagegen
         src/imagegen/main.cpp
         src/imagegen/device.cpp

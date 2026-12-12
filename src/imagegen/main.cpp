@@ -22,7 +22,18 @@ static int run_block(BlockFixture& f, const std::string& dir, int repeats, bool 
     const auto start = Clock::now();
     for (auto& [name, t] : f.store.tensors()) {
         if (name == "positions" || name == "block0_output") continue;
-        dev[name] = device.upload(f.store, t);
+        if (device.packed && name.ends_with(".weight") && t.shape.size() == 2) {
+            const int rows = int(t.shape[0]), k = int(t.shape[1]);
+            const auto* src = reinterpret_cast<const uint16_t*>(t.data);
+            std::vector<uint16_t> panel(t.nbytes / 2);
+            for (int r = 0; r < rows; ++r)
+                for (int c = 0; c < k; ++c) panel[packed_offset(r,c,k)] = src[r*k+c];
+            L0Runtime::DmaUnwindGuard guard(l0_);
+            dev[name] = l0_.alloc_device(t.nbytes);
+            l0_.h2d(dev[name], panel.data(), t.nbytes);
+            l0_.sync();
+            device.transferred += t.nbytes;
+        } else dev[name] = device.upload(f.store, t);
     }
     l0_.sync();
     const double staging = elapsed_ms(start);

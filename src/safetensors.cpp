@@ -7,6 +7,9 @@
 #include "l0_runtime.hpp"
 #endif
 #include <algorithm>
+#ifdef XE_IMAGEGEN_METRICS
+#include <cstdlib>
+#endif
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
@@ -122,6 +125,33 @@ void stream_pread_range_exact(int fd_dir, int fd_buf, uint64_t file_off, size_t 
                                  " of " + std::to_string(min_bytes) + " bytes");
     }
 }
+
+#ifdef XE_IMAGEGEN_METRICS
+// The image planner already reads the full checkpoint for SHA-256. Reuse
+// page-cache hits without giving Level Zero a pointer to a pageable mapping.
+// A cold range or unsupported residency probe keeps the regular I/O path.
+bool stage_cached_pages(int fd, void* mapping, size_t off, size_t len, uint8_t* dst) {
+    static const long page = ::sysconf(_SC_PAGESIZE);
+    if (page < 4096 || len > SafetensorsStore::H2DStream::kChunkBytes) return false;
+    const size_t skew = off % size_t(page);
+    auto* start = static_cast<uint8_t*>(mapping) + (off - skew);
+    const size_t bytes = skew + len;
+    unsigned char resident[SafetensorsStore::H2DStream::kChunkBytes / 4096 + 1];
+    if (::mincore(start, bytes, resident) != 0) return false;
+    for (size_t i = 0; i <= (bytes - 1) / size_t(page); ++i)
+        if (!(resident[i] & 1)) return false;
+    // Copy directly from the page cache into the bank. Avoid installing
+    // process PTEs for shard pages, and allow the same pages to be reused.
+    size_t done = 0;
+    while (done < len) {
+        const auto n = ::pread(fd, dst + done, len - done, off_t(off + done));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        done += size_t(n);
+    }
+    return true;
+}
+#endif
 #endif // XE_SAFETENSORS_CPU_ONLY
 } // namespace
 
@@ -202,6 +232,9 @@ void SafetensorsStore::H2DStream::upload(const SafetensorsStore& st, const Tenso
     if (tv.file_off > mf.size || tv.nbytes > mf.size - tv.file_off) {
         throw std::runtime_error("H2DStream::upload: tensor byte range exceeds its shard");
     }
+#ifdef XE_IMAGEGEN_METRICS
+    L0Runtime::DmaUnwindGuard guard(l0_);
+#endif
     if (tv.nbytes < kMinStreamBytes) {
         l0_.h2d(dst_dev, tv.data, tv.nbytes);
         l0_.sync();
@@ -210,13 +243,29 @@ void SafetensorsStore::H2DStream::upload(const SafetensorsStore& st, const Tenso
 
     ensure_stage();
     const Fds& f = fds_for(st, tv.file_idx);
+#ifdef XE_IMAGEGEN_METRICS
+    const bool cached = !std::getenv("XE_IMAGEGEN_DIRECT_UPLOAD") &&
+                        tv.data == static_cast<const uint8_t*>(mf.base) + tv.file_off;
+    if (cached) {
+        struct stat source{}, reader{};
+        if (::fstat(mf.fd, &source) || ::fstat(f.buf, &reader) ||
+            source.st_dev != reader.st_dev || source.st_ino != reader.st_ino ||
+            source.st_size != static_cast<off_t>(mf.size))
+            throw std::runtime_error("H2DStream: checkpoint replaced or resized");
+    }
+#endif
     size_t done = 0;
     int bank = 0;
     while (done < tv.nbytes) {
         const size_t len = std::min(kChunkBytes, tv.nbytes - done);
         size_t skew = 0;
-        stream_pread_range_exact(f.dir, f.buf, tv.file_off + done, len,
-                                 stage_[bank], kStageCap, skew, direct_ok_);
+#ifdef XE_IMAGEGEN_METRICS
+        if (cached && stage_cached_pages(mf.fd, mf.base, tv.file_off + done, len, stage_[bank]))
+            cached_bytes_ += len;
+        else
+#endif
+            stream_pread_range_exact(f.dir, f.buf, tv.file_off + done, len,
+                                     stage_[bank], kStageCap, skew, direct_ok_);
         if (done != 0) l0_.sync();
         l0_.h2d(static_cast<uint8_t*>(dst_dev) + done, stage_[bank] + skew, len);
         done += len;

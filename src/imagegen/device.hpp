@@ -24,6 +24,9 @@ struct Device {
     uint16_t *a, *h, *qkv;
     size_t transferred = 0;
     bool use_wide;
+    bool packed;
+    ze_kernel_handle_t packed_gemm = nullptr, shared_attention = nullptr;
+    bool use_shared_attention(int n) const { return shared_attention && n >= 4096; }
     bool prepared_mods = false;
     Device(int n, const std::string& dir);
     void* upload(const SafetensorsStore& store, const TensorView& t, void* dest = nullptr);

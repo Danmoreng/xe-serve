@@ -39,14 +39,24 @@ struct Resident {
                 blocks[i][key] = out;
                 gpu.upload(source, w, codes);
                 gpu.upload(source, s, scales);
-                l0_.launch(convert, k/256, n, 1, 16, 1, 1, codes, scales, out, k);
+                const int group = gpu.packed ? 16 : 1;
+                l0_.launch(convert, k/256, n/group, 1, group*16, 1, 1, codes, scales, out, k);
                 if (i == 0 && fixture) {
                     // Inspect a complete row sample against the independently
                     // dequantized reference. Detect wrong basis or scaling early.
                     std::vector<uint16_t> first(16*k);
                     L0Runtime::DmaUnwindGuard guard(l0_);
-                    l0_.d2h(first.data(), out, first.size()*2);
-                    l0_.sync();
+                    if (gpu.packed) {
+                        std::vector<uint16_t> panel(32*k);
+                        L0Runtime::DmaUnwindGuard read_guard(l0_);
+                        l0_.d2h(panel.data(), out, panel.size()*2);
+                        l0_.sync();
+                        for (int r = 0; r < 16; ++r)
+                            for (int c = 0; c < k; ++c) first[r*k+c] = panel[packed_offset(r,c,k)];
+                    } else {
+                        l0_.d2h(first.data(), out, first.size()*2);
+                        l0_.sync();
+                    }
                     auto target = view<uint16_t>(fixture->store.get(key)).first(first.size());
                     conversion_error = std::max(conversion_error, compare(first,target).relative_l2);
                 }

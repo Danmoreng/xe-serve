@@ -26,6 +26,23 @@ void rejects(Fn fn, const std::string& reason) {
     throw std::runtime_error("expected rejection: " + reason);
 }
 
+// Independently enumerate the packed memory dimensions. Every valid
+// index must occur once, including boundaries between adjacent panels.
+void test_packed() {
+    for (int k : {256,hidden,ffn}) {
+        size_t expected = 0;
+        for (int panel = 0; panel < 64; panel += 32)
+            for (int tile = 0; tile < k; tile += 16)
+                for (int side : {0,16})
+                    for (int pair = 0; pair < 8; ++pair)
+                        for (int lane = 0; lane < 16; ++lane)
+                            for (int half = 0; half < 2; ++half)
+                                check(packed_offset(panel+side+lane,tile+2*pair+half,k) == expected++,
+                                      "packed BF16 tile order");
+        check(expected == 64u*k, "packed element count");
+    }
+}
+
 void test_metrics() {
     using Pair = std::array<std::uint16_t, 2>;
     const Pair target{0x4040, 0x4080}; // [3,4]
@@ -194,6 +211,7 @@ int main() {
         // An entirely new relative path still lies in this checkout.
         if (fs::exists(".git"))
             rejects([] { check_output("new-run/seed-42"); }, "outside Git");
+        test_packed();
         test_metrics();
         test_trajectory();
         test_rotary();

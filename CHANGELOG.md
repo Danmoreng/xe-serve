@@ -9,9 +9,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
+- English multi-suite image gallery with linked crops, a slider, amplified pixel differences, stage timings, repeated-run summaries and local PNG export.
 - [Optional offline Ideogram 4.6 Dev experiment](docs/IMAGEGEN-EXPERIMENT.md) with native Qwen tokenization, 64-bit seeds, variable geometry, selectable samplers and schedules, structured prompts, an [offline layout editor](tools/imagegen/layout.html), Magic Prompt, VAE reference editing, masked img2img, Snapback and an offline paired ComfyUI report. Retain the fixed 1024 × 1024 capture for regression testing. The default build and serving API remain unchanged.
 
 ### Changed
+- Pack the Ideogram diffusion weights for Xe2 matrix reads on BMG-G31, share attention tiles for large inputs and reuse verified file pages during image uploads. See [measurements and controls](docs/IMAGEGEN-EXPERIMENT.md#packed-weight-comparison).
 - Accelerated native image generation with tiled FP32 text projections, an optional split-BF16 XMX encoder, batched gate preparation, attention rescaling only on new maxima, exact VAE input reuse and lossless Paeth PNG encoding.
 
 ### Documentation

@@ -498,6 +498,7 @@ int generate(const fs::path& manifest, const std::string& kernels, const fs::pat
         const auto& o = job.sampling;
         const auto stem = std::to_string(index)+"-"+job.name;
         const auto start = Clock::now();
+        const auto cached_before = gpu.stream.cached_bytes();
         runtime.image_peak_bytes_ = runtime.alloc_device_bytes_.load();
         const auto up = runtime.image_h2d_bytes_, down = runtime.image_d2h_bytes_;
         auto ids = tokens(job.prompt);
@@ -554,6 +555,8 @@ int generate(const fs::path& manifest, const std::string& kernels, const fs::pat
             << ",\"dit_load_ms\":" << load_ms << ",\"denoise_ms\":" << denoise_ms
             << ",\"decode_ms\":" << decode_ms << ",\"post_ms\":" << post_ms << ",\"png_ms\":" << png_ms
             << ",\"through_png_s\":" << through_png_s << ",\"in_loop_upload_bytes\":" << loop_uploads
+            << ",\"packed_dit\":" << gpu.packed << ",\"shared_attention\":" << gpu.use_shared_attention(gpu.rows)
+            << ",\"cached_upload_bytes\":" << gpu.stream.cached_bytes()-cached_before
             << ",\"peak_device_bytes\":" << runtime.image_peak_bytes_
             << ",\"h2d_bytes\":" << runtime.image_h2d_bytes_-up << ",\"d2h_bytes\":" << runtime.image_d2h_bytes_-down << '}';
         write(output/(stem+".json"),row.str());

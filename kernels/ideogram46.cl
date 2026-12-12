@@ -161,8 +161,9 @@ SG16 kernel void id46_attention(
     }
 }
 
-// H256 ConvRot import. Groups (K/256,N,1), local (16,1,1), aligned
-// row-major I8[N,K] -> BF16[N,K] with a single F32 scale per output row.
+// H256 ConvRot import. Local size 16 reads one row per workgroup.
+// Local size 256 imports 16 rows per group and packs the result for XMX.
+// Row-major I8[N,K] -> BF16 with one F32 scale per output row.
 // Each radix-4 digit applies the regular H4 (negative antidiagonal).
 // The integer reduction is exact. Scaling at the end can round differently
 // from a dense FP32 dequantize-then-multiply reference near cancellation.
@@ -171,7 +172,8 @@ SG16 kernel void id46_attention(
 SG16 kernel void id46_convrot(
     global const char* weight, global const float* scale, global ushort* out, int k
 ) {
-    const int row = get_group_id(1);
+    const int sg = get_sub_group_id(), lane = get_sub_group_local_id();
+    const int row = get_group_id(1) * get_num_sub_groups() + sg;
     const int base = row * k + get_group_id(0) * 256;
     const float factor = scale[row] * (1.0f / 16.0f);
     global const uchar* src = (global const uchar*)weight + base;
@@ -198,8 +200,25 @@ SG16 kernel void id46_convrot(
         const int sum = (b[j] + b[j ^ 4]) + (b[j ^ 8] - b[j ^ 12]);
         result[j] = bf((float)sum * factor);
     }
-    intel_sub_group_block_write_us8(out + base, result.lo);
-    intel_sub_group_block_write_us8(out + base + 128, result.hi);
+    if (get_num_sub_groups() == 1) {
+        intel_sub_group_block_write_us8(out + base, result.lo);
+        intel_sub_group_block_write_us8(out + base + 128, result.hi);
+        return;
+    }
+    // Exchange 16 rows and 16 columns within each 16x256 group.
+    // The padding shifts the bank of each row by a dword.
+    local ushort tile[16][258];
+    #pragma unroll
+    for (int j = 0; j < 16; ++j)
+        tile[sg][16*j + lane] = result[j];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const int col = get_group_id(0)*256 + sg*16;
+    const int dst = (row & ~31)*k + col*32 + (row & 16)*16;
+    uint8 pairs;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j)
+        pairs[j] = as_uint(vload2(j, &tile[lane][16*sg]));
+    intel_sub_group_block_write8((global uint*)(out+dst), pairs);
 }
 
 // Both projections use a 32-row x
@@ -827,6 +846,156 @@ SG16 kernel void id46_enc_linear_xmx(global const float* x, global const char* w
                 const int index = t*n + channel;
                 if (t < tokens) out[index] = add_residual ? out[index] + values[i] : values[i];
             }
+        }
+    }
+}
+
+// Fixed DiT projections. Every subgroup computes 64 rows x 32 channels.
+// W is [N/32,K/16,2,8,16,2] in BF16. The last two values are one DPAS
+// pair. Reading a contiguous panel replaces four transposing block reads
+// per K step. Keep the two 16-term products in their original order.
+SG16 kernel void id46_packed_gemm(
+    global const ushort* restrict input, global const ushort* restrict weight,
+    global ushort* restrict output, int rows, int cols, int k
+) {
+    // Traverse up to eight adjacent 512-channel groups per row panel.
+    const int groups = get_num_groups(0), height = get_num_groups(1);
+    const int index = get_group_id(1)*groups + get_group_id(0);
+    const int panel = index / (8*height);
+    const int within = index - panel*8*height;
+    const int width = min(8, groups - panel*8);
+    const int y = within / width, x = panel*8 + within - y*width;
+    const int sg = get_sub_group_id();
+    const int col = x*512 + (sg%16)*32, row = y*128 + (sg/16)*64;
+    if (row >= rows) return;
+    float8 lo[8] = {0}, hi[8] = {0};
+    __attribute__((opencl_unroll_hint(1)))
+    for (int t = 0; t < k; t += 32) {
+        if (sg%16 == 0 && t+64 < k) {
+            intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)input, 2*k, rows, 2*k, (int2)(t+64,row));
+            intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)input, 2*k, rows, 2*k, (int2)(t+64,row+32));
+        }
+        ushort a[2][64];
+        #pragma unroll
+        for (int j = 0; j < 2; ++j)
+            intel_sub_group_2d_block_read_16b_32r16x2c((global void*)input, 2*k, rows, 2*k, (int2)(t,row+32*j), a[j]);
+        global const uint* base = (global const uint*)(weight + col*k + t*32);
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int8 w0 = as_int8(intel_sub_group_block_read8(base + i*256));
+            const int8 w1 = as_int8(intel_sub_group_block_read8(base + i*256 + 128));
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const short8 v = as_short8(vload8(i*4+j%4, a[j/4]));
+                lo[j] = intel_sub_group_bf16_bf16_matrix_mad_k16(v, w0, lo[j]);
+                hi[j] = intel_sub_group_bf16_bf16_matrix_mad_k16(v, w1, hi[j]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        ushort c[8], d[8];
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            c[r] = bf(lo[j][r]);
+            d[r] = bf(hi[j][r]);
+        }
+        intel_sub_group_2d_block_write_16b_8r16x1c((global void*)output, 2*cols, rows, 2*cols, (int2)(col,row+8*j), c);
+        intel_sub_group_2d_block_write_16b_8r16x1c((global void*)output, 2*cols, rows, 2*cols, (int2)(col+16,row+8*j), d);
+    }
+}
+
+// Local size 256, one workgroup per (128 queries, head). Each of the
+// 16 subgroups loads 16 channels from 16 K and V rows. Keep all subgroups
+// active for the barrier, including those outside the partial query tile.
+__attribute__((reqd_work_group_size(256,1,1)))
+SG16 kernel void id46_attention_slm(
+    global const ushort* qkv, global ushort* out, int rows
+) {
+    const int q0 = (get_group_id(0) * (get_local_size(0)/16) + get_sub_group_id()) * 8;
+    const int h = get_group_id(1) * 256;
+    const int lane = get_sub_group_local_id();
+    const int sg = get_sub_group_id();
+    local uint8 keys[2][16][16], values[2][16][16];
+    short8 q[16];
+    float8 result[16];
+    #pragma unroll
+    for (int d = 0; d < 16; d += 2) {
+        ushort tile[16];
+        intel_sub_group_2d_block_read_16b_8r16x2c((global void*)(qkv + h),
+            2*256, rows, 2*PITCH, (int2)(d*16, min(q0, rows-1)), tile);
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            q[d+i] = as_short8(vload8(i, tile));
+            result[d+i] = (float8)(0);
+        }
+    }
+    float8 maximum = (float8)(-INFINITY), sum = (float8)(0);
+    {
+        const int t = 0;
+        uint key[8], val[8];
+        intel_sub_group_2d_block_read_transpose_32b_16r8x1c((global void*)qkv,
+            2*PITCH, rows, 2*PITCH, (int2)((D+h)/2 + 8*sg, t), key);
+        intel_sub_group_2d_block_read_transform_16b_16r16x1c((global void*)qkv,
+            2*PITCH, rows, 2*PITCH, (int2)(2*D+h + 16*sg, t), val);
+        keys[0][sg][lane] = vload8(0, key);
+        values[0][sg][lane] = vload8(0, val);
+    }
+    __attribute__((opencl_unroll_hint(1)))
+    for (int t = 0; t < rows; t += 16) {
+        const int bank = (t / 16) & 1;
+        // Issue the next K/V reads before the SLM fence so they can
+        // overlap the barrier. The last iteration discards this load.
+        const int ahead = min(t + 16, rows - 1);
+        uint key[8], val[8];
+        intel_sub_group_2d_block_read_transpose_32b_16r8x1c((global void*)qkv,
+            2*PITCH, rows, 2*PITCH, (int2)((D+h)/2 + 8*sg, ahead), key);
+        intel_sub_group_2d_block_read_transform_16b_16r16x1c((global void*)qkv,
+            2*PITCH, rows, 2*PITCH, (int2)(2*D+h + 16*sg, ahead), val);
+        // Wait for this bank to be ready and all readers of the other
+        // bank to finish before writing the next K/V tile there.
+        barrier(CLK_LOCAL_MEM_FENCE);
+        keys[bank ^ 1][sg][lane] = vload8(0, key);
+        values[bank ^ 1][sg][lane] = vload8(0, val);
+        float8 score = (float8)(0);
+        #pragma unroll
+        for (int d = 0; d < 16; ++d) {
+            const int8 k = as_int8(keys[bank][d][lane]);
+            score = intel_sub_group_bf16_bf16_matrix_mad_k16(q[d], k, score);
+        }
+        score = t + lane < rows ? score * 0.0625f : (float8)(-INFINITY);
+        // For most tiles no query sets a new running maximum. Then
+        // exp(old_max - next_max) is exactly 1 for every row. One
+        // uniform vote bypasses eight reductions and the rescaling
+        // of all 128 accumulator registers without changing the order
+        // of the DPAS operations or the online denominator updates.
+        if (sub_group_any(any(score > maximum))) {
+            float8 next;
+            #pragma unroll
+            for (int r = 0; r < 8; ++r)
+                next[r] = fmax(maximum[r], sub_group_reduce_max(score[r]));
+            const float8 scale = exp(maximum - next);
+            maximum = next;
+            sum *= scale;
+            #pragma unroll
+            for (int d = 0; d < 16; ++d) result[d] *= scale;
+        }
+        const float8 p = exp(score - maximum);
+        sum += p;
+        const short8 prob = as_short8(intel_convert_bfloat168_as_ushort8(p));
+        #pragma unroll
+        for (int d = 0; d < 16; ++d) {
+            const int8 v = as_int8(values[bank][d][lane]);
+            result[d] = intel_sub_group_bf16_bf16_matrix_mad_k16(prob, v, result[d]);
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        const float inv = 1.0f / sub_group_reduce_add(sum[r]);
+        if (q0 + r < rows) {
+            #pragma unroll
+            for (int d = 0; d < 16; ++d)
+                out[(q0+r)*D + h + 16*d + lane] = bf(result[d][r] * inv);
         }
     }
 }

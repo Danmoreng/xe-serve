@@ -19,6 +19,10 @@ Device::Device(int n, const std::string& dir) : rows(n) {
     wide = l0_.get_kernel(ops, "qwen4_bf16_gemm_xmx_v2");
     const auto* disable = std::getenv("XE_NO_BF16_V2");
     use_wide = !disable || std::atoi(disable) == 0;
+    packed = use_wide && l0_.arch_tag_ == "bmg_g31" && !std::getenv("XE_IMAGEGEN_ROW_MAJOR");
+    if (packed) packed_gemm = l0_.get_kernel(image, "id46_packed_gemm");
+    if (l0_.arch_tag_ == "bmg_g31" && !std::getenv("XE_IMAGEGEN_NO_SLM"))
+        shared_attention = l0_.get_kernel(image, "id46_attention_slm");
     n = std::max(n, image_rows); // minimum staging and tiled feed-forward workspace
     a = static_cast<uint16_t*>(l0_.alloc_device(2ULL*n*hidden));
     h = static_cast<uint16_t*>(l0_.alloc_device(2ULL*n*hidden));
@@ -46,7 +50,11 @@ void Device::block(const Weights& dev, void* x, void* modulation, void* rope) {
     auto* up = gate + tile*m;
     auto* down = up;
     auto gemm = [&](const void* input, const char* weight, void* output, int rows, int cols, int k) {
-        if (use_wide && rows >= 128) {
+        if (packed) {
+            static_assert(d%512 == 0 && m%512 == 0);
+            l0_.launch(packed_gemm, cols/512, (rows+127)/128, 1, 512, 1, 1,
+                       input, dev.at(weight), output, rows, cols, k);
+        } else if (use_wide && rows >= 128) {
             // B70 sweep at 4125 rows selected 16 subgroups across channels.
             constexpr int mm_sg = 32, mm_nsg = 16, tm = 128, tn = 512;
             l0_.launch(wide, (cols+tn-1)/tn, (rows+tm-1)/tm, 1, mm_sg*16, 1, 1,
@@ -63,7 +71,10 @@ void Device::block(const Weights& dev, void* x, void* modulation, void* rope) {
     l0_.launch(rotate, n, 18, 2, 16, 1, 1, qkv,
                dev.at("attention.norm_q.weight"), dev.at("attention.norm_k.weight"), rope);
     constexpr int attn_sg = 16, queries = attn_sg * 8;
-    l0_.launch(attention, (n+queries-1)/queries, 18, 1, attn_sg*16, 1, 1, qkv, a, n);
+    if (use_shared_attention(n))
+        l0_.launch(shared_attention, (n+queries-1)/queries, 18, 1, attn_sg*16, 1, 1, qkv, a, n);
+    else
+        l0_.launch(attention, (n+queries-1)/queries, 18, 1, attn_sg*16, 1, 1, qkv, a, n);
     gemm(a, "attention.o.weight", qkv, n, d, d);
     rms(qkv, "attention_norm2.weight", h, x, 1, n);
     rms(h, "ffn_norm1.weight", a, h, 2, n);
