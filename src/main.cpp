@@ -3344,44 +3344,8 @@ private:
                 const int remaining = j.req.max_tokens - j.completion_tokens;
                 const int k_want = (j.thinking_budget.must_force_close() || j.req.sampling.reports_logprobs())
                                    ? 0 : std::min({cap, mtp_k_, max_draft_k, remaining - 1, engine_.max_seq_ - j.cur_pos - 2});
-                engine_.select_slot(j.slot_id);
-                engine_.copy_slot_mtp_h(j.slot_id, (int)j.mtp_last_toks.size());
-                if (k_want > 0) {
-                    draft.k = k_want;
-                    draft.sample_draft = do_sample && !j.req.sampling.has_penalties() && !j.req.structured;
-                    int d0_g = 0;
-                    engine_.mtp_forward(j.mtp_last_toks.data(), j.mtp_last_pos.data(),
-                                        (int)j.mtp_last_toks.size(), true, &d0_g, true, draft.sample_draft);
-                    if (!draft.sample_draft) {
-                        tokens[rows + 1] = d0_g;
-                    } else if (j.full_vocab) {
-                        if ((int)draft_full_logits.size() < vocab) draft_full_logits.resize((size_t)vocab);
-                        engine_.read_all_logits(draft_full_logits.data(), 1);
-                        tokens[rows + 1] = j.sampler.sample_one(draft_full_logits.data(), vocab, j.req.sampling);
-                    } else {
-                        engine_.read_topk_logits(1, 64, topk_vals.data(), topk_ids.data());
-                        tokens[rows + 1] = j.sampler.sample_topk_with_probs(topk_vals.data(), topk_ids.data(), 64,
-                                                                            j.req.sampling, draft.q_ids[0], draft.q_probs[0]);
-                    }
-                    for (int d = 1; d < k_want; ++d) {
-                        int dp = j.cur_pos + d - 1, dt = tokens[rows + d], dg = 0;
-                        engine_.mtp_forward(&dt, &dp, 1, false, &dg, true, draft.sample_draft);
-                        if (!draft.sample_draft) {
-                            tokens[rows + 1 + d] = dg;
-                        } else if (j.full_vocab) {
-                            engine_.read_all_logits(draft_full_logits.data(), 1);
-                            tokens[rows + 1 + d] = j.sampler.sample_one(draft_full_logits.data(), vocab, j.req.sampling);
-                        } else {
-                            engine_.read_topk_logits(1, 64, topk_vals.data(), topk_ids.data());
-                            tokens[rows + 1 + d] = j.sampler.sample_topk_with_probs(topk_vals.data(), topk_ids.data(), 64,
-                                                                                    j.req.sampling, draft.q_ids[d], draft.q_probs[d]);
-                        }
-                    }
-                } else {
-                    // Keep MTP KV state synchronized even on a k=0 step.
-                    engine_.mtp_forward(j.mtp_last_toks.data(), j.mtp_last_pos.data(),
-                                        (int)j.mtp_last_toks.size(), true, nullptr, false, false);
-                }
+                draft.k = std::max(0, k_want);
+                draft.sample_draft = do_sample && !j.req.sampling.has_penalties() && !j.req.structured;
             }
             for (int d = 0; d <= draft.k; ++d) {
                 slot_ids[rows + d] = j.slot_id;
@@ -3390,6 +3354,74 @@ private:
             rows += 1 + draft.k;
             need_topk |= (do_sample || j.req.structured != nullptr) && !j.full_vocab;
             need_full_vocab |= j.full_vocab;
+        }
+
+        // A sampler and its sparse proposal distributions belong to the job.
+        // Advancing both slots one depth at a time leaves their RNG order intact.
+        auto take_proposal = [&](int i, int d, int greedy, int lane) {
+            auto& j = *active[indices[i]];
+            auto& draft = drafts[i];
+            int& token = tokens[draft.row + d + 1];
+            if (!draft.sample_draft) {
+                token = greedy;
+            } else if (j.full_vocab) {
+                if ((int)draft_full_logits.size() < vocab) draft_full_logits.resize((size_t)vocab);
+                engine_.read_all_logits(draft_full_logits.data(), 1);
+                token = j.sampler.sample_one(draft_full_logits.data(), vocab, j.req.sampling);
+            } else {
+                token = j.sampler.sample_topk_with_probs(topk_vals.data() + lane * 64, topk_ids.data() + lane * 64, 64,
+                                                        j.req.sampling, draft.q_ids[d], draft.q_probs[d]);
+            }
+        };
+        bool paired = false;
+        if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
+            if (slots == 2 && mtp_k_ == 3 && engine_.can_pair_mtp() && !need_full_vocab &&
+                drafts[0].sample_draft == drafts[1].sample_draft &&
+                xe2::q4_mtp_pair_shape(drafts[0].k, drafts[1].k, (int)active[indices[0]]->mtp_last_toks.size(),
+                                       (int)active[indices[1]]->mtp_last_toks.size())) {
+                const bool sample = drafts[0].sample_draft;
+                for (int d = 0; d < drafts[0].k; ++d) {
+                    std::array<xe2::Qwen4Engine::MtpLane, 2> lanes;
+                    for (int i = 0; i < 2; ++i) {
+                        auto& j = *active[indices[i]];
+                        const int row = drafts[i].row;
+                        if (d == 0) {
+                            lanes[i] = {j.slot_id, j.mtp_last_toks.data(), j.mtp_last_pos.data(), (int)j.mtp_last_toks.size()};
+                        } else {
+                            lanes[i] = {j.slot_id, &tokens[row + d], &positions[row + d - 1], 1};
+                        }
+                    }
+                    int greedy[2]{};
+                    engine_.mtp_forward_pair(lanes, d == 0, greedy, sample);
+                    if (sample) engine_.read_topk_logits(2, 64, topk_vals.data(), topk_ids.data());
+                    for (int i = 0; i < 2; ++i) take_proposal(i, d, greedy[i], i);
+                }
+                paired = true;
+            }
+        }
+        if (!paired) {
+            for (int i = 0; i < slots; ++i) {
+                auto& j = *active[indices[i]];
+                if (!j.mtp_ready || !j.mtp_primed) continue;
+                auto& draft = drafts[i];
+                const int pending = (int)j.mtp_last_toks.size();
+                engine_.select_slot(j.slot_id);
+                engine_.copy_slot_mtp_h(j.slot_id, pending);
+                if (draft.k == 0) {
+                    // Keep MTP KV state synchronized even on a k=0 step.
+                    engine_.mtp_forward(j.mtp_last_toks.data(), j.mtp_last_pos.data(), pending, true, nullptr, false, false);
+                    continue;
+                }
+                for (int d = 0; d < draft.k; ++d) {
+                    int greedy = 0;
+                    engine_.mtp_forward(d ? &tokens[draft.row + d] : j.mtp_last_toks.data(),
+                                        d ? &positions[draft.row + d - 1] : j.mtp_last_pos.data(),
+                                        d ? 1 : pending, d == 0, &greedy, true, draft.sample_draft);
+                    if (draft.sample_draft && !j.full_vocab)
+                        engine_.read_topk_logits(1, 64, topk_vals.data(), topk_ids.data());
+                    take_proposal(i, d, greedy, 0);
+                }
+            }
         }
 
         if (slots == 1) {

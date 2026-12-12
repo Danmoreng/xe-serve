@@ -1007,7 +1007,7 @@ public:
 
     // LM head & top-K scratch
     void* d_logits_ = nullptr;
-    void* d_draft_logits_bf16_ = nullptr;      // [max_decode_batch_, V] FP32
+    void* d_draft_logits_bf16_ = nullptr;      // [V] BF16, also fits two slim shadow rows if 2*N <= V
     void* d_wg_max_val_ = nullptr;
     void* d_wg_max_idx_ = nullptr;
     void* d_out_tok_ = nullptr;
@@ -1055,6 +1055,8 @@ public:
     ze_command_list_handle_t graph_m1_[kGraphSlots][6][2]{};
     ze_command_list_handle_t graph_verify_[kGraphSlots][kMaxSingleVerifyM + 1][6][2]{};
     ze_command_list_handle_t graph_commit_[kGraphSlots][32][kMaxSingleVerifyM + 1]{}; // slot, first verify row (0..31), committed rows (1..16)
+    bool mtp_draft_pair_ = false;
+    std::unordered_map<unsigned, CachedGraph> graph_mtp_pair_;
     ze_command_list_handle_t graph_mtp1_[kGraphSlots][6][2]{};
     ze_command_list_handle_t graph_mtp0_[kGraphSlots][9][6][2]{};
     bool imm_dirty_ = false;
@@ -1387,6 +1389,15 @@ public:
     void sync_replay_queue() { l0_.sync_queue(); }
     uint64_t graph_records() const { return l0_.records_; }
 
+    struct MtpLane {
+        int slot;
+        const int* tokens;
+        const int* positions;
+        int rows;
+    };
+    bool can_pair_mtp() const;
+    void mtp_forward_pair(const std::array<MtpLane, 2>& lanes, bool from_target_h, int* out_next, bool compute_topk);
+
     // Native MTP step (M >= 1 for step 0 feeding accepted tokens, M=1 for chained draft steps 1..K-1)
     // Uses XeBit4 shadow lm_head for fast drafting (~0.99 ms/step) while target stays exact BF16!
     void mtp_forward(const int* tok_ids, const int* positions, int M, bool from_target_h,
@@ -1658,7 +1669,7 @@ private:
     }
     void launch_qsa_output(const Q4LayerWeights& lw, void* out, int M, int width, bool fuse_had, bool exact_m1 = false);
     void launch_gdn_output(const Q4LayerWeights& lw, int M, int z_off, int in_stride, int Hv, bool fuse_had, void* out_buf = nullptr, bool exact_m1 = false);
-    void enqueue_lm_head(void* h_final, int M, bool use_shadow_draft, bool compute_topk);
+    void enqueue_lm_head(void* h_final, int M, bool use_shadow_draft, bool compute_topk, int readback_row = 0);
     // lm_head LoRA: logits += scale * B @ (A @ h) in FP32, then a fresh argmax over the corrected logits.
     void launch_lora_lm_head_delta(const void* h_final, int M, int eff_V);
     void launch_loop_entry(int pass_idx, void* A, void* S_prev, void* out_bf16, int rows);
@@ -1667,7 +1678,8 @@ private:
     void enqueue_step_body(int M, int bucket, bool compute_lm_head, bool is_verify, bool compute_topk,
                            bool replayable = false, int slice_layer_begin = -1, int slice_layer_end = -1);
     void enqueue_commit_body(int n_commit, int verify_row = 0);
-    void enqueue_mtp_body(int M, int bucket, bool from_target_h, bool compute_lm_head, bool compute_topk);
+    void enqueue_mtp_body(int M, int bucket, bool from_target_h, bool compute_lm_head, bool compute_topk, int lane = 0);
+    int stage_mtp_inputs(const int* tok_ids, const int* positions, int M, int lane);
     ze_command_list_handle_t get_or_record_m1_graph(int bucket, bool compute_topk);
     ze_command_list_handle_t get_or_record_verify_graph(int M, int bucket, bool compute_topk);
     ze_command_list_handle_t get_or_record_commit_graph(int n_commit, int verify_row = 0);

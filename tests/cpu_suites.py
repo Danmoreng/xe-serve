@@ -191,6 +191,8 @@ SUITES = [
 EXCLUDED = {
     "test_qwen3_shared_kv_gpu": "needs a GPU (shared-KV Verify kernel vs CPU reference)",
     "test_gemma4_e4b_xmx_parity": "needs a Gemma-4 E4B model directory and a GPU",
+    "test_qwen4_mtp_pair": "needs a two-slot Qwen4 MTP server with host profiling",
+    "test_qwen4_mtp_head_gpu": "needs a GPU and a Qwen4 checkpoint with a slim XeBit4 MTP head",
     "test_qwen4_plain_batch_parity": "needs a Qwen4 model directory and a GPU",
     "test_qwen4_lora_lmhead_gpu": "needs a GPU (lm_head LoRA kernels vs FP64 reference)",
     "test_qwen4_vision_residency_gpu": "needs a GPU (vision weight residency A/B)",

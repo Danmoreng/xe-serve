@@ -181,6 +181,7 @@ The [Stateful Responses](#stateful-responses) table lists the history and vision
 | `XE_VISION_MAX_PIXELS` | Override the vision image pixel cap, default `4194304`. Uses `atoi`; only values in `65536..16777216` apply, and malformed/out-of-range values are silently ignored. |
 | `XE_SERVE_MODEL` | Fallback model directory for `xe-serve agent` when `--model` is absent; empty is ignored. It is not a substitute for `--model` in the main inference command. |
 | `XE_SERVE_ADDONS` | Override the add-on installation root; empty is ignored. |
+| `XE_MTP_DRAFT_PAIR` | Set to `1` to replay both Qwen4 text drafts in one ordered command list per depth on one GPU with `--max-concurrent 2 --mtp-k 3`. Requires graph replay, matching proposal depths and compatible greedy or top-k sampling. Compatible slim XeBit4 heads also batch the final mixer and vocabulary projection across both slots. Other head layouts retain per-slot readouts. Ineligible rounds use the usual per-slot drafts. Unset or `0` disables pairing. Other values fail startup. |
 | `XE_GDN_SSTATE` | Opt-in Qwen4 GDN recurrent state storage dtype: `fp32` (default) or `bf16` (halves state VRAM from `60` to `30 MiB/slot` while keeping FP32 recurrence accumulators). Any other non-empty value fails closed. |
 | `XE_PREFILL_LAYER_SLICE` | Alternative to `--prefill-layer-slice` (`0` = off, `1..40`); strict integer parsing. |
 | `XE_PREFIX_CACHE_NVME_DIR`, `XE_PREFIX_CACHE_NVME_GB` | Alternatives to `--prefix-cache-nvme-dir` and `--prefix-cache-nvme-gb` (`1..4096`, default `32`). |

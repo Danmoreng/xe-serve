@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <set>
 #include <string>
 
 static int g_failed = 0;
@@ -102,6 +103,35 @@ int main() {
         }
     }
     check("every batched MTP round (C=2..8, K=1..7, any primed subset) stays within 16 rows", mtp_within);
+
+    // A paired graph embeds the two KV pointers, both depths, the staging
+    // strides, readback layout and whether hidden rows come from the target.
+    bool pair_shapes = true;
+    for (int k0 = 0; k0 <= 4; ++k0) {
+        for (int k1 = 0; k1 <= 4; ++k1) {
+            for (int a = 0; a <= 5; ++a) {
+                for (int b = 0; b <= 5; ++b) {
+                    const bool eligible = k0 == k1 && k0 >= 1 && k0 <= 3 && a >= 1 && a <= 4 && b >= 1 && b <= 4;
+                    pair_shapes &= q4_mtp_pair_shape(k0, k1, a, b) == eligible;
+                }
+            }
+        }
+    }
+    check("paired drafting requires equal positive depths and two disjoint input spans", pair_shapes);
+    std::set<unsigned> keys;
+    for (int slot = 0; slot < 2; ++slot) {
+        for (int b0 = 0; b0 < 6; ++b0) {
+            for (int b1 = 0; b1 < 6; ++b1) {
+                for (bool topk : {false, true}) {
+                    keys.insert(q4_mtp_pair_key(slot, b0, b1, 1, 1, false, topk));
+                    for (int a = 1; a <= 4; ++a)
+                        for (int b = 1; b <= 4; ++b)
+                            keys.insert(q4_mtp_pair_key(slot, b0, b1, a, b, true, topk));
+                }
+            }
+        }
+    }
+    check("each legal paired draft graph has a distinct key", keys.size() == 2 * 6 * 6 * 2 * (1 + 4 * 4));
 
     // A prompt chunk of 9..16 tokens ran the decode kernels when --max-concurrent / the draft depth raised the
     // decode batch to 16, and the prefill kernels on a serial server (batch 8): greedy output changed with the server

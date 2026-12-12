@@ -1166,6 +1166,7 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     attn_pf_   = env_switch("XE_ATTN_PF", true);
     attn_xmx_  = env_switch("XE_ATTN_XMX", true);
     topk_fast_ = env_switch("XE_TOPK_FAST", true);
+    mtp_draft_pair_ = env_switch("XE_MTP_DRAFT_PAIR", false);
     mod_ops_    = l0_.load_module(kdir, "xe2_ops", "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
     mod_gdn_    = l0_.load_module(kdir, "qwen3_gdn", "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
     mod_q4_     = l0_.load_module(kdir, "qwen4_ops", "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
@@ -7860,22 +7861,25 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
 }
 
 
-void Qwen4Engine::enqueue_lm_head(void* h_final, int M, bool use_shadow_draft, bool compute_topk) {
+void Qwen4Engine::enqueue_lm_head(void* h_final, int M, bool use_shadow_draft, bool compute_topk, int readback_row) {
     if (M < 1 || M > max_decode_batch_) {
         throw std::runtime_error("Fail-closed: enqueue_lm_head M=" + std::to_string(M) +
                                  " outside 1.." + std::to_string(max_decode_batch_));
     }
-    int eff_V = (use_shadow_draft && has_shadow_lm_head_ && M == 1) ? lm_head_draft_.N : vocab_local_;
+    const bool shadow = use_shadow_draft && has_shadow_lm_head_;
+    const int eff_V = shadow ? lm_head_draft_.N : vocab_local_;
     if (tp_size_ > 1 && !use_shadow_draft) compute_topk = true;
-    if (use_shadow_draft && has_shadow_lm_head_ && M == 1) {
-        eff_V = lm_head_draft_.N; // Slim 65,536 (or full 248,320) lossless XeBit4 shadow draft head!
-        launch_linear(lm_head_draft_, h_final, d_draft_logits_bf16_, 1);
-        l0_.launch(k_bf16_to_f32_, (uint32_t)((eff_V + 255) / 256), 1, 1, 256, 1, 1,
-                   d_draft_logits_bf16_, d_logits_, eff_V);
+    if (shadow) {
+        if (M > 2 || eff_V > cfg_.vocab_size / M)
+            throw std::runtime_error("Shadow head exceeds BF16 draft scratch");
+        const int elements = M * eff_V;
+        launch_linear(lm_head_draft_, h_final, d_draft_logits_bf16_, M);
+        l0_.launch(k_bf16_to_f32_, (uint32_t)((elements + 255) / 256), 1, 1, 256, 1, 1,
+                   d_draft_logits_bf16_, d_logits_, elements);
         const int argmax_wg = argmax_stage1_groups(eff_V);
-        l0_.launch(k_argmax_s1_, (uint32_t)argmax_wg, 1u, 1, 256, 1, 1,
+        l0_.launch(k_argmax_s1_, (uint32_t)argmax_wg, (uint32_t)M, 1, 256, 1, 1,
                    d_logits_, d_wg_max_val_, d_wg_max_idx_, eff_V, argmax_wg);
-        l0_.launch(k_argmax_s2_, 1u, 1, 1, 256, 1, 1,
+        l0_.launch(k_argmax_s2_, (uint32_t)M, 1, 1, 256, 1, 1,
                    d_wg_max_val_, d_wg_max_idx_, d_out_tok_, argmax_wg);
     } else if (use_int8_lmh_) {
         uint32_t nwg = (uint32_t)((eff_V + 127) / 128);
@@ -7932,7 +7936,7 @@ void Qwen4Engine::enqueue_lm_head(void* h_final, int M, bool use_shadow_draft, b
         l0_.launch(k_argmax_s2_, (uint32_t)M, 1, 1, 256, 1, 1,
                    d_wg_max_val_, d_wg_max_idx_, d_out_tok_, argmax_wg);
     }
-    if (lm_lora_rank_ > 0 && !(use_shadow_draft && has_shadow_lm_head_ && M == 1)) {
+    if (lm_lora_rank_ > 0 && !shadow) {
         launch_lora_lm_head_delta(h_final, M, eff_V);
     }
     if (compute_topk) {
@@ -7953,8 +7957,8 @@ void Qwen4Engine::enqueue_lm_head(void* h_final, int M, bool use_shadow_draft, b
             l0_.launch(k_topk64_s2_, 1u, (uint32_t)M, 1, 256, 1, 1,
                        d_topk_part_val_, d_topk_part_idx_, d_topk_val_, d_topk_idx_, n_chunks, 64);
         }
-        l0_.d2h(h_topk_val_, d_topk_val_, (size_t)M * 64 * sizeof(float));
-        l0_.d2h(h_topk_idx_, d_topk_idx_, (size_t)M * 64 * sizeof(int));
+        l0_.d2h(h_topk_val_ + readback_row * 64, d_topk_val_, (size_t)M * 64 * sizeof(float));
+        l0_.d2h(h_topk_idx_ + readback_row * 64, d_topk_idx_, (size_t)M * 64 * sizeof(int));
     }
 }
 
@@ -9518,14 +9522,16 @@ void Qwen4Engine::ts_dump_commit(int n_commit, std::chrono::steady_clock::time_p
     l0_.ts_dump(tag, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
 }
 
-void Qwen4Engine::enqueue_mtp_body(int M, int bucket, bool from_target_h, bool compute_lm_head, bool compute_topk) {
+void Qwen4Engine::enqueue_mtp_body(int M, int bucket, bool from_target_h, bool compute_lm_head, bool compute_topk, int lane) {
     step_decode_rows_ = q4_step_decode_rows(/*decode_step=*/true, max_decode_batch_);
     const int H = cfg_.hidden_size;
-    l0_.h2d(d_positions_, h_pos_stage_, (size_t)M * sizeof(int));
+    const int first = lane * kQ4MtpLaneRows;
+    l0_.h2d(d_positions_, h_pos_stage_ + first, (size_t)M * sizeof(int));
     if (mrope_step_active_) l0_.h2d(d_mrope_pos_, h_mrope_stage_, (size_t)M * 3u * sizeof(int));
-    l0_.h2d(d_emb_in_,    h_emb_stage_, (size_t)M * H * 2);
+    l0_.h2d(d_emb_in_,    h_emb_stage_ + (size_t)first * H, (size_t)M * H * 2);
 
-    void* h_src = from_target_h ? d_h_pre_mixer_ : d_mtp_h_;
+    auto* chain = static_cast<uint16_t*>(d_mtp_h_) + (size_t)lane * cfg_.hc_dim();
+    void* h_src = from_target_h ? d_h_pre_mixer_ : chain;
     int grp = cfg_.mtp_grouped_2048 ? 1 : 0;
     l0_.launch(k_mtp_pre_norms_, (uint32_t)M, 1, 1, 256, 1, 1,
                d_emb_in_, h_src, mtp_pre_emb_norm_, mtp_pre_hid_norm_,
@@ -9546,13 +9552,13 @@ void Qwen4Engine::enqueue_mtp_body(int M, int bucket, bool from_target_h, bool c
     l0_.launch(k_hc_comb_only_, (uint32_t)((H + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
                d_hc_state_, d_blk_out_, d_hc_inj_, H);
     void* last_hc = static_cast<uint16_t*>(d_hc_state_) + (size_t)(M - 1) * cfg_.hc_dim();
-    l0_.d2d(d_mtp_h_, last_hc, cfg_.hc_dim() * 2);
+    l0_.d2d(chain, last_hc, cfg_.hc_dim() * 2);
 
     if (!compute_lm_head) return;
 
     launch_hc(mtp_mixer_, last_hc, nullptr, nullptr, false, d_mixed_, nullptr, 1);
-    enqueue_lm_head(d_mixed_, 1, /*use_shadow_draft=*/true, compute_topk);
-    l0_.d2h(h_out_tok_, d_out_tok_, sizeof(int));
+    enqueue_lm_head(d_mixed_, 1, /*use_shadow_draft=*/true, compute_topk, lane);
+    l0_.d2h(h_out_tok_ + lane, d_out_tok_, sizeof(int));
 }
 
 ze_command_list_handle_t Qwen4Engine::get_or_record_mtp1_graph(int bucket, bool compute_topk) {
@@ -9575,17 +9581,14 @@ ze_command_list_handle_t Qwen4Engine::get_or_record_mtp0_graph(int M, int bucket
     return cl;
 }
 
-void Qwen4Engine::mtp_forward(const int* tok_ids, const int* positions, int M, bool from_target_h,
-                              int* out_next_tok, bool compute_lm_head, bool compute_topk) {
-    check_not_poisoned();
-    if (!cfg_.has_mtp || M < 1 || M > max_batch_) {
-        throw std::runtime_error("mtp_forward invalid state/M");
-    }
+int Qwen4Engine::stage_mtp_inputs(const int* tok_ids, const int* positions, int M, int lane) {
     active_stage_bank_ = 0;
     if (prefetch_ready_bank_ == 0) prefetch_ready_bank_ = -1; // bank 0 (h_emb_stage_/h_pos_stage_) is overwritten below
     const int H = cfg_.hidden_size;
     const bool use_vis = vision_ctx_.active();
     mrope_step_active_ = use_vis;
+    const int first = lane * kQ4MtpLaneRows;
+    auto* pos = h_pos_stage_ + first;
     for (int m = 0; m < M; ++m) {
         const uint16_t* src_emb = h_embed_tokens_.data() + (size_t)tok_ids[m] * H;
         if (!vision_ctx_.spans.empty()) {
@@ -9597,18 +9600,107 @@ void Qwen4Engine::mtp_forward(const int* tok_ids, const int* positions, int M, b
                 }
             }
         }
-        std::memcpy(h_emb_stage_ + (size_t)m * H, src_emb, (size_t)H * 2);
+        std::memcpy(h_emb_stage_ + (size_t)(first + m) * H, src_emb, (size_t)H * 2);
         int mp = positions[m] + cfg_.mtp_pos_shift;
         if (mp < 0 || mp >= max_seq_) throw std::runtime_error("mtp_forward position exceeds max_seq");
-        h_pos_stage_[m] = mp;
+        pos[m] = mp;
         if (use_vis) {
             const auto rp = vision_ctx_.rotary_position(mp);
             std::copy(rp.begin(), rp.end(), h_mrope_stage_ + m * 3);
         }
     }
-    if (use_vis) mrope_pool_prev_ = vision_ctx_.rotary_position(h_pos_stage_[0] & ~3);
-    ensure_slot_kv_capacity(active_slot_, h_pos_stage_[M - 1] + 1);
-    int bucket = depth_bucket(h_pos_stage_[M - 1]);
+    if (use_vis) mrope_pool_prev_ = vision_ctx_.rotary_position(pos[0] & ~3);
+    ensure_slot_kv_capacity(active_slot_, pos[M - 1] + 1);
+    return depth_bucket(pos[M - 1]);
+}
+
+bool Qwen4Engine::can_pair_mtp() const {
+    if (!mtp_draft_pair_ || !cfg_.has_mtp || tp_size_ != 1 || pp_stage() ||
+        !use_graph_replay_ || l0_.ts_enabled_ || slots_.size() != 2 || vision_ctx_.active() ||
+        max_batch_ < 2 * kQ4MtpLaneRows || max_decode_batch_ < 2 * kQ4MtpLaneRows) return false;
+    for (const auto& slot : slots_) {
+        if (!slot.mtp_h_save || slot.mrope_delta != 0 || slot.mrope_tail.pos >= 0) return false;
+    }
+    return true;
+}
+
+void Qwen4Engine::mtp_forward_pair(const std::array<MtpLane, 2>& lanes, bool from_target_h,
+                                    int* out_next, bool compute_topk) {
+    check_not_poisoned();
+    if (!can_pair_mtp() || lanes[0].slot < 0 || lanes[0].slot > 1 || lanes[1].slot != 1 - lanes[0].slot)
+        throw std::runtime_error("mtp_forward_pair invalid slot pair");
+    // All mapping and host writes precede recording/submission. No lane may
+    // reuse another lane's pinned input or readback until the list retires.
+    int buckets[2];
+    for (int i = 0; i < 2; ++i) {
+        const auto& lane = lanes[i];
+        if (lane.rows < 1 || lane.rows > (from_target_h ? kQ4MtpLaneRows : 1))
+            throw std::runtime_error("mtp_forward_pair invalid span");
+        select_slot(lane.slot);
+        buckets[i] = stage_mtp_inputs(lane.tokens, lane.positions, lane.rows, i);
+    }
+    const unsigned key = q4_mtp_pair_key(lanes[0].slot, buckets[0], buckets[1],
+                                         lanes[0].rows, lanes[1].rows, from_target_h, compute_topk);
+    try {
+        if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
+        auto graph = graph_mtp_pair_.find(key);
+        if (graph == graph_mtp_pair_.end()) {
+            make_room_for_graph(graph_mtp_pair_, 64);
+            ze_command_list_handle_t cl = nullptr;
+            try {
+                // The M=2 XeBit4 XMX kernel keeps the M=1 split-K reduction
+                // order. Both slim rows must fit in the one-vocabulary scratch.
+                // These properties are fixed for the lifetime of the graph.
+                const auto& head = lm_head_draft_;
+                const bool pair_head = has_shadow_lm_head_ && use_xmx_dense_ && head.bits == 4 &&
+                    head.N > 0 && head.N <= cfg_.vocab_size / 2 && (head.N & 3) == 0 &&
+                    head.K == 2048 && cfg_.hidden_size == head.K && cfg_.hc_lowrank == 256 && cfg_.hc_count == 4 &&
+                    mtp_mixer_.down_proj.bits == 4 && mtp_mixer_.up_proj.bits == 4;
+                cl = l0_.begin_record();
+                for (int i = 0; i < 2; ++i) {
+                    const auto& lane = lanes[i];
+                    select_slot(lane.slot);
+                    // Preserve the usual ordering of the shared scratch, including
+                    // the target rows copied before proposal zero. Only the chain
+                    // state survives until the next draft depth, one row per lane.
+                    if (from_target_h)
+                        l0_.d2d(d_h_pre_mixer_, slots_[lane.slot].mtp_h_save, (size_t)lane.rows * cfg_.hc_dim() * 2);
+                    enqueue_mtp_body(lane.rows, buckets[i], from_target_h, !pair_head, compute_topk, i);
+                }
+                if (pair_head) {
+                    // The lane bodies saved their last HC rows contiguously.
+                    // Without a previous block the mixer leaves the chain intact.
+                    launch_hc(mtp_mixer_, d_mtp_h_, nullptr, nullptr, false, d_mixed_, nullptr, 2);
+                    enqueue_lm_head(d_mixed_, 2, /*use_shadow_draft=*/true, compute_topk);
+                    l0_.d2h(h_out_tok_, d_out_tok_, 2 * sizeof(int));
+                }
+                l0_.end_record(cl);
+                graph = graph_mtp_pair_.emplace(key, CachedGraph{cl, 0}).first;
+            } catch (...) {
+                l0_.abort_record();
+                if (cl) {
+                    try { l0_.destroy_recorded(cl); } catch (...) {}
+                }
+                throw;
+            }
+        }
+        l0_.execute_recorded(graph->second.commands);
+        graph->second.last_submission = l0_.submit_seq_;
+        topk_ready_ = compute_topk;
+        std::copy_n(h_out_tok_, 2, out_next);
+    } catch (...) {
+        recover_step_on_error(true);
+        throw;
+    }
+}
+
+void Qwen4Engine::mtp_forward(const int* tok_ids, const int* positions, int M, bool from_target_h,
+                              int* out_next_tok, bool compute_lm_head, bool compute_topk) {
+    check_not_poisoned();
+    if (!cfg_.has_mtp || M < 1 || M > max_batch_) {
+        throw std::runtime_error("mtp_forward invalid state/M");
+    }
+    const int bucket = stage_mtp_inputs(tok_ids, positions, M, 0);
     if (use_graph_replay_ && !mrope_step_active_ && !from_target_h && M == 1 && compute_lm_head) {
         try {
             if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }

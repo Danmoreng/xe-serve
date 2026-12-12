@@ -54,6 +54,23 @@ constexpr int q4_spec_draft_cap(int max_decode_batch, int slots, int drafting_sl
     return room > 0 ? room / drafting_slots : 0;
 }
 
+// Two text lanes can replay one MTP depth together. Each gets four staging rows
+// for the K=3 target span, and one row for its chained hidden state and output.
+inline constexpr int kQ4MtpLaneRows = 4;
+constexpr bool q4_mtp_pair_shape(int k0, int k1, int rows0, int rows1) {
+    return k0 > 0 && k0 == k1 && k0 < kQ4MtpLaneRows &&
+           rows0 > 0 && rows0 <= kQ4MtpLaneRows && rows1 > 0 && rows1 <= kQ4MtpLaneRows;
+}
+
+// Physical slot order fixes the KV pointers. Bucket, row count and readback
+// choice fix the kernel launches. Chained proposals always have one input row.
+constexpr unsigned q4_mtp_pair_key(int first_slot, int bucket0, int bucket1, int rows0, int rows1,
+                                   bool from_target, bool topk) {
+    return unsigned(first_slot) | (unsigned(bucket0) << 1) | (unsigned(bucket1) << 4) |
+           (unsigned(rows0) << 7) | (unsigned(rows1) << 10) | (unsigned(from_target) << 13) |
+           (unsigned(topk) << 14);
+}
+
 // Rows the serial engine (`--max-concurrent 1`, no drafter) runs with the decode kernels: the floor of max_decode_batch.
 inline constexpr int kQ4SerialDecodeRows = 8;
 
