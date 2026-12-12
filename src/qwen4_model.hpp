@@ -1033,6 +1033,9 @@ public:
     int       prefetch_M_ = 0;
     uint64_t  prefetch_hash_ = 0;
     bool scheduler_ple_hint_ = false;
+    // Test-only counts, indexed by the scheduler slot. Empty during normal serving.
+    struct PrefillPathCounts { int prepared = 0, reused = 0, mtp_only = 0; };
+    std::vector<PrefillPathCounts> test_prefill_paths_;
     std::vector<int> prefetch_inputs_;  // preceding two tokens + the chunk for an exact scheduler hit
     struct PrefillPrefetchHint {
         const int* full_prompt = nullptr;

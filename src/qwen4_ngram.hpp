@@ -115,6 +115,18 @@ static_assert(sizeof(Qwen4NgramHeader) <= 4096 && sizeof(Qwen4NgramHeaderV2) <= 
 static_assert(offsetof(Qwen4NgramHeader, reserved) == 320 && offsetof(Qwen4NgramHeaderV2, reserved) == 584,
               "header layout changed: update RESERVED_OFFSET in tools/convert_ngram_lm4.py");
 
+// The prepared PLE rows depend on the chunk and up to two tokens before it.
+// Check the history at pos0 even if the slot already holds later tokens.
+inline bool ngram_prefetch_matches(const std::vector<int>& prepared, const std::vector<int32_t>& history,
+                                   int pos0, const int* tok_ids, int M) {
+    if (pos0 < 0 || history.size() < (size_t)pos0 || M < 0) return false;
+    const int prev = std::min(2, pos0);
+    if (prepared.size() != (size_t)prev + (size_t)M) return false;
+    const auto first = prepared.begin() + prev;
+    return std::equal(prepared.begin(), first, history.begin() + (pos0 - prev)) &&
+           std::equal(first, prepared.end(), tok_ids);
+}
+
 // Persistent PLE workers. 0 (the default) selects clamp(hardware_concurrency, 8, 16).
 inline int ngram_worker_thread_count(int n_threads = 0) {
     if (n_threads <= 0) {

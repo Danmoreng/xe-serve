@@ -3679,6 +3679,9 @@ private:
                     std::swap(free_slots[(size_t)chosen_fi], free_slots.back());
                     job->slot_id = free_slots.back();
                     free_slots.pop_back();
+                    if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
+                        if (!engine_.test_prefill_paths_.empty()) engine_.test_prefill_paths_[job->slot_id] = {};
+                    }
                     if (want_dflash) job->dflash = (job->slot_id >= 0 && job->slot_id < (int)drafters_.size()) ? drafters_[job->slot_id] : nullptr;
                     job->t_start = std::chrono::steady_clock::now();
                     try {
@@ -3949,6 +3952,13 @@ private:
                     j->cur_tok = first_tok;
                     j->cur_pos = n_prompt;
                     j->prefilling = false;
+                    if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
+                        if (!engine_.test_prefill_paths_.empty()) {
+                            const auto& c = engine_.test_prefill_paths_[j->slot_id];
+                            std::fprintf(stderr, "[prefill-test] prepared=%d reused=%d mtp_only=%d\n",
+                                         c.prepared, c.reused, c.mtp_only);
+                        }
+                    }
                     j->record_generated_token();
                     bool eos = (j->req.stop_on_eos && eos_ids_.count(first_tok) > 0);
                     bool keep = !eos && j->enqueue_token(first_tok);

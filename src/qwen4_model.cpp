@@ -3336,6 +3336,7 @@ void Qwen4Engine::prefetch_next_chunk(PrefillPrefetchHint hint, int M, bool is_v
             prefetch_pos0_ = hint.next_pos0;
             prefetch_M_ = hint.next_M;
             prefetch_hash_ = q4_hash_tokens(next_toks, hint.next_M);
+            if (!test_prefill_paths_.empty()) ++test_prefill_paths_[active_slot_].prepared;
         } else {
             prefetch_ready_bank_ = -1;
         }
@@ -3348,21 +3349,15 @@ void Qwen4Engine::gather_host_inputs(const int* tok_ids, int pos0, int M, bool c
     check_not_poisoned();
     const HostScope prof(HostPhase::Gather);
     const bool use_vis = vision_ctx_.active();
-    const auto exact_hint = [&] {
-        if (!scheduler_ple_hint_) return true;
-        const int prev = std::min(2, pos0);
-        return pos0 >= 0 && prefetch_inputs_.size() == (size_t)(prev + M) &&
-               (prev == 0 || ((int)token_history_.size() >= pos0 &&
-                std::equal(prefetch_inputs_.begin(), prefetch_inputs_.begin() + prev, token_history_.begin() + (pos0 - prev)))) &&
-               std::equal(prefetch_inputs_.begin() + prev, prefetch_inputs_.end(), tok_ids);
-    };
     if (commit_hist && !use_vis && M > max_decode_batch_ && prefetch_ready_bank_ >= 0 &&
         prefetch_pos0_ == pos0 && prefetch_M_ == M &&
-        prefetch_hash_ == q4_hash_tokens(tok_ids, M) && exact_hint()) {
+        prefetch_hash_ == q4_hash_tokens(tok_ids, M) &&
+        (!scheduler_ple_hint_ || ngram_prefetch_matches(prefetch_inputs_, token_history_, pos0, tok_ids, M))) {
         if ((int)token_history_.size() < pos0 + M) token_history_.resize((size_t)(pos0 + M), cfg_.eos_token_id);
         std::memcpy(token_history_.data() + pos0, tok_ids, (size_t)M * sizeof(int));
         mrope_step_active_ = false;
         active_stage_bank_ = prefetch_ready_bank_;
+        if (!test_prefill_paths_.empty()) ++test_prefill_paths_[active_slot_].reused;
         prefetch_ready_bank_ = -1;
         return;
     }
@@ -9566,7 +9561,10 @@ void Qwen4Engine::enqueue_mtp_body(int M, int bucket, bool from_target_h, bool c
                             !compute_topk && M > max_decode_batch_ && tp_size_ == 1 && !pp_stage() &&
                             !loop_.enabled && moe_slots_ == 0 && !mrope_step_active_ && vision_ctx_.spans.empty();
     launch_qsa(mtp_layer_, d_mixed_, d_blk_out_, M, bucket, xr_a, {}, false, 0, cache_only);
-    if (cache_only) return;
+    if (cache_only) {
+        if (!test_prefill_paths_.empty()) ++test_prefill_paths_[active_slot_].mtp_only;
+        return;
+    }
     void* rs_m = mlp_hc_rot_signs(mtp_layer_, M);
     void* xr_m = launch_hc(mtp_layer_.mlp_hc, d_hc_state_, d_blk_out_, d_hc_inj_, true, d_mixed_, d_hc_inj_, M, false,
                            rs_m ? d_moe_x_rot_ : nullptr, rs_m);
@@ -10889,6 +10887,7 @@ void Qwen4Engine::init_slot_pool(int max_slots) {
 
     int old_n = (int)slots_.size();
     slots_.resize(max_slots);
+    if (env_switch("XE_TEST_PREFILL_PATHS", false)) test_prefill_paths_.resize(max_slots);
 
     // Slot 0 wraps the primary already-allocated buffers -> ZERO extra VRAM at C=1!
     if (old_n == 0) {
