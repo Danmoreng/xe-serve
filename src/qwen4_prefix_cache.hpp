@@ -257,6 +257,19 @@ struct Q4LiveSlotState {
         if (!q4_match_prefix_images(images, requested, static_cast<int>(n), need_mtp)) return 0;
         return (int)n;
     }
+
+    // Only on a miss, before the live slot is invalidated. Prefer an actual
+    // prefix boundary over an equally long partial match in a snapshot.
+    void diagnose_mtp_miss(const std::vector<int>& prompt, std::span<const Qwen4ImageKey> requested,
+                           GdnStateDtype dtype, int& pos, std::string& reason) const {
+        const int n = (int)tokens.size();
+        if (!valid || !has_mtp || gdn_state_dtype != dtype || n == 0 || n < pos ||
+            tokens.size() >= prompt.size() || mtp_next_token == prompt[n]) return;
+        if (!std::equal(tokens.begin(), tokens.end(), prompt.begin()) ||
+            !q4_match_prefix_images(images, requested, n, true)) return;
+        pos = n;
+        reason = mtp_next_token < 0 ? "live_mtp_lookahead_missing" : "live_mtp_lookahead_mismatch";
+    }
 };
 
 // ---------------------------------------------------------------------------
@@ -910,13 +923,15 @@ public:
                     if (c == (int)e->tokens.size() && e->tokens.size() < prompt.size()) {
                         if (e->gdn_state_dtype != need_gdn_dtype) r = "mode_mismatch_gdn_sstate";
                         else if (need_mtp && !e->has_mtp) r = "mode_mismatch_mtp";
+                        else if (need_mtp && !e->matches_mtp(prompt))
+                            r = e->mtp_next_token < 0 ? "mtp_lookahead_missing" : "mtp_lookahead_mismatch";
                         else if (need_dflash && !e->has_dflash) r = "mode_mismatch_dflash";
                         else if (!q4_split_compatible((int)e->tokens.size(), e->split_len, req_split)) r = "split_mismatch";
                         else if (!q4_match_prefix_images(e->images, requested, (int)e->tokens.size(), need_mtp)) r = "image_mismatch";
                     } else if (c == (int)prompt.size()) {
                         r = "prompt_shorter_than_cached";
                     }
-                    if (c > best_common) {
+                    if (c > best_common || (c == best_common && best_reason == "token_mismatch")) {
                         best_common = c;
                         best_reason = std::move(r);
                     }

@@ -1889,7 +1889,7 @@ public:
             } else if (need_mtp && !ie.has_mtp) {
                 r = "tier3_mode_mismatch_mtp";
             } else if (need_mtp && (ie.mtp_next_token < 0 || ie.mtp_next_token != prompt[ie.token_count])) {
-                r = "tier3_token_mismatch";
+                r = ie.mtp_next_token < 0 ? "tier3_mtp_lookahead_missing" : "tier3_mtp_lookahead_mismatch";
             } else if (need_dflash && !ie.has_dflash) {
                 r = "tier3_mode_mismatch_dflash";
             } else if (!q4_split_compatible(static_cast<int>(ie.token_count), ie.split_len, req_split)) {

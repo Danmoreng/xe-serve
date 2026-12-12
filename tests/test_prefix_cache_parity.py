@@ -112,6 +112,11 @@ class Server:
             "--mtp-k", str(mtp_k),
             "--no-update-check",
         ] + list(extra_args)
+        # A large auto chunk can swallow P1 without a single intermediate
+        # checkpoint. Its last MTP row need not match either suffix. Give all
+        # phases the same natural checkpoint inside the shared prefix.
+        if mtp_k > 0 and "--prefill-chunk" not in cmd:
+            cmd += ["--prefill-chunk", "256"]
         self.port = port
         self.log_path = Path(log_path)
         self._log = open(self.log_path, "w")
@@ -162,6 +167,7 @@ def generate(port, prompt, max_tokens, timeout_s=600):
     return {
         "text": resp["choices"][0]["text"],
         "prompt_tokens": resp.get("usage", {}).get("prompt_tokens", 0),
+        "cache_n": resp.get("timings", {}).get("cache_n"),
         "prompt_ms": resp.get("timings", {}).get("prompt_ms", 0.0),
     }
 
@@ -176,6 +182,10 @@ def run_phase(name, args, port, extra_args, logdir):
         for label, prompt in SEQUENCE:
             t0 = time.time()
             r = generate(port, prompt, args.max_tokens)
+            if name == "cache" and label == "P2" and args.mtp_k > 0:
+                if not 0 < (r["cache_n"] or 0) <= results[0]["prompt_tokens"]:
+                    raise RuntimeError("P2 did not reuse a shared MTP prefix")
+                print(f"  P2 reused {r['cache_n']} tokens from P1")
             r["label"] = label
             r["wall_s"] = time.time() - t0
             results.append(r)

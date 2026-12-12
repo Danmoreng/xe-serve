@@ -748,11 +748,32 @@ static void test_mtp_lookahead() {
     xe2::Q4LiveSlotState live;
     live.tokens = first(a, 2048);
     live.valid = live.has_mtp = true;
+    int pos = 0;
+    std::string reason;
+    auto diagnose_live = [&](const std::vector<int>& prompt) {
+        live.diagnose_mtp_miss(prompt, {}, xe2::GdnStateDtype::F32, pos, reason);
+    };
     CHECK(live.match_strict_prefix(a, true, false) == 0);
+    diagnose_live(a);
+    CHECK(pos == 2048 && reason == "live_mtp_lookahead_missing");
     live.mtp_next_token = a[2048];
     CHECK(live.match_strict_prefix(a, true, false) == 2048);
     CHECK(live.match_strict_prefix(b, true, false) == 0);
     CHECK(live.match_strict_prefix(b, false, false) == 2048);
+    reason.clear();
+    pos = 0;
+    diagnose_live(a);
+    diagnose_live(live.tokens);
+    auto different = b;
+    different[2047] = 0;
+    diagnose_live(different);
+    CHECK(pos == 0 && reason.empty());
+    diagnose_live(b);
+    CHECK(pos == 2048 && reason == "live_mtp_lookahead_mismatch");
+    pos = 2049;
+    reason = "token_mismatch";
+    diagnose_live(b);
+    CHECK(pos == 2049 && reason == "token_mismatch");
     live.invalidate();
     CHECK(live.mtp_next_token == -1);
 
@@ -772,8 +793,13 @@ static void test_mtp_lookahead() {
     auto shorter = make(a, 1024);
     auto left = make(a, 2048);
     auto right = make(b, 2048);
-    CHECK(cache.put(shorter));
     CHECK(cache.put(left));
+    CHECK(!cache.find_best(b, true, false));
+    cache.diagnose_miss(b, true, false, 0, {}, pos, reason);
+    CHECK(pos == 2048 && reason == "mtp_lookahead_mismatch");
+    cache.diagnose_miss(different, true, false, 0, {}, pos, reason);
+    CHECK(pos == 2047 && reason == "token_mismatch");
+    CHECK(cache.put(shorter));
     CHECK(cache.find_best(a, true, false) == left);
     CHECK(cache.find_best(b, true, false) == shorter);
     CHECK(cache.find_best(b, false, false) == left);
@@ -798,6 +824,8 @@ static void test_mtp_lookahead() {
     legacy->mtp_next_token = -1;
     CHECK(cache.put(legacy));
     CHECK(!cache.find_best(a, true, false));
+    cache.diagnose_miss(a, true, false, 0, {}, pos, reason);
+    CHECK(pos == 2048 && reason == "mtp_lookahead_missing");
     CHECK(cache.find_best(a, false, false) == legacy);
     auto fresh = make(a, 1024);
     CHECK(cache.put(fresh));

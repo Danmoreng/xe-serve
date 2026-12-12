@@ -331,6 +331,11 @@ static void test_round_trip_all_formats() {
                 auto fork = followup;
                 fork.back() = 0;
                 CHECK(!reopened.find_and_load(fork, true, c.dflash, 256, orig->images, c.gdn, 0));
+                int pos = -1;
+                std::string reason;
+                CHECK(reopened.diagnose_miss(fork, true, c.dflash, 256, orig->images, c.gdn, -1, pos, reason));
+                CHECK(pos == (int)tokens.size() && reason == "tier3_mtp_lookahead_mismatch");
+                CHECK(!reopened.diagnose_miss(fork, false, c.dflash, 256, orig->images, c.gdn, -1, pos, reason));
                 NvmeLoadStatus status = NvmeLoadStatus::Ok;
                 CHECK(!reopened.load_entry_from_file(reopened.entry_path_for_key(key), c.gdn, &fork,
                                                      orig->images, true, c.dflash, &status));
@@ -350,6 +355,10 @@ static void test_round_trip_all_formats() {
                 const auto old_key = reopened.make_entry_key(*legacy);
                 CHECK(old_key != key);
                 CHECK(reopened.spill_sync(legacy));
+                int pos = -1;
+                std::string reason;
+                CHECK(reopened.diagnose_miss(followup, true, c.dflash, 256, orig->images, c.gdn, -1, pos, reason));
+                CHECK(pos == (int)tokens.size() && reason == "tier3_mtp_lookahead_missing");
                 const auto path = reopened.entry_path_for_key(old_key);
                 CHECK(!reopened.load_entry_from_file(path, c.gdn, &followup, orig->images, true, c.dflash));
                 CHECK(reopened.load_entry_from_file(path, c.gdn, &followup, orig->images, false, c.dflash));
