@@ -684,7 +684,17 @@ static void test_directory_isolation() {
         CHECK(throws_with([&] { NvmePrefixStore second(alias); }, "lock"));
         CHECK(fs::exists(foreign));
     }
+    // A restart can reuse the PID of a process interrupted during the I/O probe.
+    const auto probe = managed / (".tmp.odirect_probe." + std::to_string(::getpid()));
+    const fs::path retry = probe.string() + ".1";
+    for (const auto& file : {probe, retry}) std::ofstream(file) << "keep";
     NvmePrefixStore reopened(cfg);
+    for (const auto& file : {probe, retry}) {
+        std::string contents;
+        std::getline(std::ifstream(file), contents);
+        CHECK(contents == "keep");
+    }
+    CHECK(!fs::exists(probe.string() + ".2"));
     CHECK(reopened.startup_tmp_cleaned() == 1);
     CHECK(!fs::exists(foreign));
     CHECK(fs::is_symlink(symlink));

@@ -1045,24 +1045,33 @@ private:
         } else if (!S_ISREG(st.st_mode)) {
             throw std::runtime_error("Invalid XEP3 directory marker: " + cfg_.dir);
         }
-        const std::string probe = cfg_.dir + "/.tmp.odirect_probe." + std::to_string(::getpid());
+        const std::string base = cfg_.dir + "/.tmp.odirect_probe." + std::to_string(::getpid());
         nvme_prefix_detail::AlignedBuf page(kXep3Align);
         std::memset(page.ptr, 0, kXep3Align);
         bool used_direct = false;
-        int fd = open_write_fd(probe, used_direct);
-        if (fd < 0) {
+        auto open_probe = [&] {
+            // A prior process may have crashed with the same PID. Preserve its file.
+            for (int attempt = 0; attempt < 64; ++attempt) {
+                const auto probe = attempt == 0 ? base : base + "." + std::to_string(attempt);
+                const int fd = open_write_fd(probe, used_direct);
+                if (fd >= 0) {
+                    ::unlink(probe.c_str()); // The descriptor owns the probe during the write.
+                    return fd;
+                }
+                if (errno != EEXIST) break;
+            }
             throw std::runtime_error("Fail-closed: cannot open probe file in '" + cfg_.dir +
                                      "': " + std::strerror(errno));
-        }
+        };
+        int fd = open_probe();
         int werr = 0;
         if (!nvme_prefix_detail::write_all_fd(fd, page.ptr, kXep3Align, werr)) {
             ::close(fd);
-            ::unlink(probe.c_str());
             if (used_direct && is_direct_unsupported_errno(werr)) {
                 switch_to_buffered(werr);
-                fd = ::open(probe.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-                if (fd < 0 || !nvme_prefix_detail::write_all_fd(fd, page.ptr, kXep3Align, werr)) {
-                    if (fd >= 0) { ::close(fd); ::unlink(probe.c_str()); }
+                fd = open_probe();
+                if (!nvme_prefix_detail::write_all_fd(fd, page.ptr, kXep3Align, werr)) {
+                    ::close(fd);
                     throw std::runtime_error("Fail-closed: buffered probe write failed in '" + cfg_.dir +
                                              "': " + std::strerror(werr ? werr : errno));
                 }
@@ -1072,7 +1081,6 @@ private:
             }
         }
         ::close(fd);
-        ::unlink(probe.c_str());
     }
 
     void remember_dropped_locked(const DroppedRecord& d) {

@@ -10,6 +10,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 - Isolate Qwen4 NVMe prefix snapshots in a locked cache subdirectory. Startup preserves unrelated files and rejects stale snapshots after changes to weights, adapters, LoRA scale or the PLE table. Existing top-level cache files are left untouched.
+- Retry the NVMe I/O probe under a fresh name when a restart reuses the PID of an interrupted process.
 
 ## [0.14.1] - 2026-12-11
 
