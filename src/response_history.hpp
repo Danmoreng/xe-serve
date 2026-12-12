@@ -255,11 +255,16 @@ public:
     }
 
     Stats stats(Clock::time_point now = Clock::now()) {
-        Entries retired;
-        std::lock_guard lock(mutex_);
-        expire_locked(now, retired);
-        Stats out = stats_;
-        out.entries = entries_.size();
+        Stats out;
+        {
+            Entries retired;
+            std::lock_guard lock(mutex_);
+            expire_locked(now, retired);
+            out = stats_;
+            out.entries = entries_.size();
+        }
+        // Release expired entries outside the mutex before reading the budget.
+        // Active readers still hold their leases and remain charged.
         if (token_budget_) out.token_cache_bytes = token_budget_->used_bytes();
         return out;
     }

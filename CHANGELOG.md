@@ -10,7 +10,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
-- `--response-token-cache-mb` optionally reuses tokenized input spans on `previous_response_id` continuations. It defaults to off and has a separate RAM budget.
+- `--response-token-cache-mb` optionally reuses tokenized input spans on `previous_response_id` continuations. It defaults to off and has a separate RAM budget. Metrics release expired charges on the first scrape and include encodings still held by readers.
 
 ## [0.14.1] - 2026-12-11
 

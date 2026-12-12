@@ -303,7 +303,7 @@ JsonVal completed_response(const std::string& stream) {
 
 void test_response_token_budget(const Tokenizer& tok) {
     using History = xe2::responses::ResponseHistory;
-    const auto store = [&](History& h, const std::string& id) {
+    const auto store = [&](History& h, const std::string& id, History::Clock::time_point now = History::Clock::now()) {
         auto body = JsonParser::parse(R"({"store":true,"input":"a"})");
         History::Request req;
         check(h.resolve(body, req) == History::Error::None, "create a cacheable response");
@@ -311,7 +311,7 @@ void test_response_token_budget(const Tokenizer& tok) {
         Tokenizer::ChatReuse reuse{nullptr, &encoding};
         tok.encode_chat("qwen4", {{"user", "a"}}, ChatTemplateOptions{}, &reuse);
         h.stage_tokens(req, std::move(encoding), 0);
-        check(h.remember(id, std::move(req), {}), "cache pressure does not prevent retention");
+        check(h.remember(id, std::move(req), {}, now), "cache pressure does not prevent retention");
     };
     History probe({.token_cache_bytes = 1 << 20});
     store(probe, "probe");
@@ -336,6 +336,27 @@ void test_response_token_budget(const Tokenizer& tok) {
               "an in-flight reader keeps its charge even after ID eviction");
     }
     check(h.stats().token_cache_bytes == 0, "the last reader releases the token cache lease");
+
+    // Let stats() itself expire both entries. A lookup before the first
+    // scrape would mask a stale charge for the entry without a reader.
+    const auto ttl = std::chrono::seconds(1);
+    const auto start = History::Clock::now();
+    History expiring({.ttl = ttl, .token_cache_bytes = 2 * one});
+    store(expiring, "held", start);
+    store(expiring, "free", start);
+    {
+        History::Request reader;
+        auto body = JsonParser::parse(R"({"input":"a","previous_response_id":"held"})");
+        check(expiring.resolve(body, reader, start) == History::Error::None && reader.prior_tokens,
+              "reader pins one of the two encodings");
+        check(expiring.stats(start).token_cache_bytes == 2 * one, "both encodings are charged before TTL");
+        const auto first = expiring.stats(start + ttl);
+        check(first.entries == 0 && first.expirations == 2 && first.token_cache_bytes == one,
+              "the first scrape after TTL charges only the pinned encoding");
+    }
+    check(expiring.stats(start + ttl).token_cache_bytes == 0, "expired encoding released by last reader");
+    store(expiring, "unheld", start + ttl);
+    check(expiring.stats(start + 2 * ttl).token_cache_bytes == 0, "TTL clears an unpinned charge on the first scrape");
 }
 
 void test_responses_continuation(int port) {
