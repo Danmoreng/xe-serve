@@ -307,9 +307,9 @@ JsonVal account(const Job& job, const Components& weights, bool expand) {
     // Reuse QKV for the 512-row FFN gate, up and down tiles.
     const Bytes tiles = 512 * (4608 + 2 * 12288) * 2;
     const Bytes arena = 3 * hidden + std::max(qkv, tiles);
-    const Bytes scratch = arena + 2 * latent + align(rows * 2048);
+    const Bytes scratch = arena + silu_table_bytes + 2 * latent + align(rows * 2048);
     const Bytes denoise = job.reserve + dit + prompt + scratch;
-    const Bytes decode = job.reserve + vae + prompt + latent + 3 * frame;
+    const Bytes decode = job.reserve + silu_table_bytes + vae + prompt + latent + 3 * frame;
     largest = std::max({largest, taps, qkv, tiles, frame});
 
     // Keep prompt rows for another seed. Evict whole aligned weight allocations

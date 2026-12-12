@@ -22,6 +22,7 @@ from urllib.parse import quote
 import comfy_reference as ref
 from comfy_reference import require
 import comfy_suite
+from gallery import MODE_LABELS, render_mode
 
 
 SIGMA_TOLERANCE = 2e-6
@@ -87,6 +88,7 @@ def match(native, comfy):
     for key in ("manifest_sha256", "jobs_sha256"):
         require(valid_hash(native[key]) and native[key] == comfy[key], f"mismatched {key}")
     require(native["results"] and len(native["results"]) == len(comfy["results"]), "missing workload rows")
+    mode = render_mode(native)
     if "input_image_sha256" in native:
         require(native["input_image_sha256"] == comfy.get("input_image_sha256", {}),
                 "different input images across backends")
@@ -138,6 +140,7 @@ def match(native, comfy):
         require(same_evaluations(n["eval_sigmas"], c["eval_sigmas"], c["cfg"], c["sampler"]),
                 f"{name}: mismatched denoiser evaluations")
         denoiser_calls(n, c)
+    return mode
 
 
 def png(root, row):
@@ -267,7 +270,7 @@ def warm_repeats(roots, runs, pairs, trials):
 
 def compare(native, comfy, out, jobs=None, *, embedded=None, repeats=None):
     n, c = [json.loads((root / "report.json").read_text(encoding="utf-8")) for root in (native, comfy)]
-    match(n, c)
+    mode = match(n, c)
     if jobs:
         require(ref.sha256(jobs) == c["jobs_sha256"], "jobs file differs from the measured workload")
         inputs = comfy_suite.load_jobs(jobs)
@@ -287,7 +290,8 @@ def compare(native, comfy, out, jobs=None, *, embedded=None, repeats=None):
         if cr["scheduler"] == "custom":
             pair["sigmas"] = cr["sigmas"]
         pair.update(native_png=os.path.relpath(npng, out), comfy_png=os.path.relpath(cpng, out),
-                    encoder_mode=nr.get("encoder_mode", "unspecified"),
+                    encoder_mode=nr.get("encoder_mode", "unspecified"), render_mode=mode,
+                    qkv_int8=nr.get("qkv_int8", False), ffn_int8=nr.get("ffn_int8", False),
                     native_rgb_sha256=nr["rgb_sha256"], comfy_rgb_sha256=cr["rgb_sha256"],
                     native_s=nt, comfy_s=ct, speedup=ct/nt, reduction_pct=100*(1-nt/ct),
                     native_reused=nr["conditioning_reused"], comfy_reused=cr["conditioning_reused"],
@@ -326,7 +330,8 @@ def compare(native, comfy, out, jobs=None, *, embedded=None, repeats=None):
     extra = {}
     if repeats is not None:
         extra["repeats"] = warm_repeats((native, comfy), (n, c), pairs, repeats)
-    return dict(**extra, complete=True, manifest_sha256=n["manifest_sha256"], jobs_sha256=n["jobs_sha256"],
+    return dict(**extra, complete=True, render_mode=mode,
+                manifest_sha256=n["manifest_sha256"], jobs_sha256=n["jobs_sha256"],
                 comfy_revision=c["comfy_revision"], native_report_sha256=ref.sha256(native/"report.json"),
                 comfy_report_sha256=ref.sha256(comfy/"report.json"), sigma_tolerance=SIGMA_TOLERANCE,
                 edit_threshold_rgb8=EDIT_THRESHOLD, timings=timings,
@@ -476,12 +481,13 @@ footer{padding-top:25px;max-width:100ch}
 def page_parts(report, embedded=None):
     rows = report["results"]
     all_rows = report["timings"]["all"]
+    mode_label = MODE_LABELS[render_mode(report)]
     tabs = "".join(f'<a href="#pair{i}">{i+1:02d} {escape(p["name"])}</a>' for i, p in enumerate(rows))
     report_link = '<a href="report.json">Open the full report ↗</a>' if embedded is None else ""
     yield f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Ideogram 4.6 · Native vs ComfyUI</title><style>{STYLE}</style></head>
-<body><header><small>Intel B70 &nbsp; / &nbsp; Ideogram 4.6 Dev &nbsp; / &nbsp; {len(rows)} matched jobs</small>
+<body><header><small>Intel B70 &nbsp; / &nbsp; Ideogram 4.6 Dev &nbsp; / &nbsp; {len(rows)} matched jobs · Native · {mode_label}</small>
 <h1>Native vs ComfyUI</h1>
 <div class="summary"><div>Native total<strong>{all_rows["native_s"]:.2f} s</strong></div>
 <div>ComfyUI total<strong>{all_rows["comfy_s"]:.2f} s</strong></div>
@@ -493,7 +499,9 @@ def page_parts(report, embedded=None):
     for i, pair in enumerate(rows):
         yield card(i, pair, embedded)
     yield f"""</main>
-<footer>Times include PNG encoding and the first model load. Raw RGB8 MAE and PSNR use a range of 255.
+<footer>All native modes load the same INT8 checkpoint. Quality uses BF16 projections.
+Speed uses INT8 for QKV and feed-forward projections.
+Times include PNG encoding and the first model load. Raw RGB8 MAE and PSNR use a range of 255.
 SSIM averages RGB channels with an 11 × 11 Gaussian window (σ 1.5). These scores measure pixel similarity.
 For edits, changed area counts pixels whose mean absolute channel change from the source reaches {EDIT_THRESHOLD}.
 Exact matches require all three channels to agree. {report_link}</footer>

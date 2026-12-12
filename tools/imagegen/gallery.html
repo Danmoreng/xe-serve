@@ -94,7 +94,7 @@ td,th{text-align:right;border-top:1px solid var(--line);padding:8px}td:first-chi
 <div><a href="#cases">Case results</a><a href="#repeats" id="repeatLink" hidden>Repeated runs</a><a id="report">Suite report ↗</a></div></header>
 <main>
 <div id="overview">
-<div><h1>Native vs. ComfyUI</h1><p>Image quality and render time</p></div>
+<div><h1>Native vs. ComfyUI</h1><p id="precision">Image quality and render time</p></div>
 <div id="stats"></div>
 </div>
 <noscript>Enable JavaScript to inspect the images and timings.</noscript>
@@ -143,7 +143,7 @@ td,th{text-align:right;border-top:1px solid var(--line);padding:8px}td:first-chi
 </details>
 <section class="section" id="cases">
 <h2 id="title"></h2>
-<p>Times include saving the PNG and loading the models on the first case. They exclude startup, preflight checks and prompt expansion. The summary compares total time across all cases in this suite. Speedup divides ComfyUI time by native time.</p>
+<p>All native modes load the same INT8 checkpoint. Quality uses BF16 projections. Speed uses INT8 for QKV and feed-forward projections. Times include saving the PNG and loading the models on the first case. They exclude startup, preflight checks and prompt expansion. The summary compares total time across all cases in this suite. Speedup divides ComfyUI time by native time.</p>
 <p style="margin-top:8px" class="small">SSIM measures structural similarity. MAE is the mean absolute difference per color channel on a 0–255 scale. Exact RGB matches require all three channels to agree. Select a column heading to sort, or a case to open its images.</p>
 <div id="table"></div>
 </section>
@@ -454,7 +454,7 @@ function comparisonCard(row,caseNumber){
  const scale=Math.min(col/w,frameHeight/h),dw=w*scale,dh=h*scale;
  images.forEach((image,i)=>{
   const left=pad+i*(col+gap);
-  text(i?'ComfyUI':'Native · xe-imagegen',left,115,19,650,ink,col*.61);
+  text(i?'ComfyUI':'Native · '+row.mode_label,left,115,19,650,ink,col*.61);
   text(seconds(i?row.comfy_s:row.native_s),left+col,115,23,750,ink,col*.38,'right');
   rect(left,imageY,col,frameHeight,'#e5e8e4');
   ctx.drawImage(image,left+(col-dw)/2,imageY+(frameHeight-dh)/2,dw,dh);
@@ -493,6 +493,7 @@ function select(i){
  index=(i+group.items.length)%group.items.length;
  const r=group.items[index];
  showPair(r);
+ $('precision').textContent='Native · '+r.mode_label+' · image quality and render time';
  $('counter').textContent='Case '+(index+1)+' of '+group.items.length;
  $('case').selectedIndex=index;
  $('info').textContent=r.width+' × '+r.height+'   ·   Seed '+r.seed+'\n'+r.sampler+'   /   '+r.scheduler+'\n'+r.steps+' steps   ·   '+r.native_evaluations+' native model calls\nSSIM '+num(r.ssim)+'   ·   MAE '+num(r.mae,2);

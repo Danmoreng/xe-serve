@@ -17,13 +17,13 @@ The optional build needs the normal Level Zero headers and loader, Intel ocloc w
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DXE_SERVE_IMAGEGEN=ON
 cmake --build build --target xe-imagegen -j4
-ONLY_STEMS=qwen4_ops,qwen4_vision,ideogram46 ./kernels/build_all.sh
+ONLY_STEMS=qwen4_ops,qwen4_vision,qwen4_i8_tiers,ideogram46 ./kernels/build_all.sh
 M=../models/ideogram46-int8.json
 test -e "$M" || cp tools/imagegen/ideogram46-int8.json "$M"
 build/xe-imagegen plan "$M"
 ```
 
-The planner hashes the full files and checks headers, ranges, shapes, component markers, ConvRot descriptors, allocation limits and phase budgets. It can inspect BF16 inventories. The tested renderer requires the single-file INT8 ConvRot components and room for the expanded DiT alongside the decoder. The three AOT modules must pass zero-spill checks on both Battlemage targets. The optional module is outside the required text pack. To return to the default build, configure with `-DXE_SERVE_IMAGEGEN=OFF` and build only `xe-serve`.
+The planner hashes the full files and checks headers, ranges, shapes, component markers, ConvRot descriptors, allocation limits and phase budgets. It can inspect BF16 inventories. The tested renderer requires the single-file INT8 ConvRot components and room for the expanded DiT alongside the decoder. Quality uses three AOT modules. Speed and the legacy INT8 QKV experiment also require `qwen4_i8_tiers`. All four modules must pass zero-spill checks on both Battlemage targets. The optional module is outside the required text pack. To return to the default build, configure with `-DXE_SERVE_IMAGEGEN=OFF` and build only `xe-serve`.
 
 ### Generate from a prompt
 
@@ -50,13 +50,14 @@ Open [the layout editor](../tools/imagegen/layout.html) directly in a modern bro
 
 | Control | Behavior |
 |---|---|
+| `--mode` | [Quality and Speed](#quality-and-speed) select BF16 (default) or INT8 projections in the diffusion blocks. Both load the same INT8 checkpoint. |
 | `--seed` | Unsigned 64-bit decimal, default 0. Jobs accept numeric literals and quoted decimal strings. Use strings above 2^53 when passing through JavaScript. Initial FP32 noise reproduces PyTorch CPU MT19937 in NCHW order. As in Torch, seeds differing only in the upper 32 bits can give the same initial noise. |
 | `--width`, `--height` | Default 1024 × 1024. Multiples of 16, 256–8192 per side, up to 6:1 and 4,194,304 pixels. The device profile can restrict this further. |
 | `--sampler`, `--steps` | Euler, 12 steps by default. Choose 1–200 intervals. `options` lists all 46 names in the pinned KSampler menu plus midpoint. Multi-stage solvers can make more calls per step. DPM adaptive recomputes three timesteps per trial and stops after 600 evaluations. |
 | `--scheduler` | `ideogram4` uses the 4.6 defaults `--mu 1.25 --std 2.25 --alpha 0.25`. Choose any of the nine BasicScheduler grids, or `--scheduler custom --sigmas '[0.99,0.8,0.35,0]'`. Some solvers need strictly decreasing times or at least two intervals. Invalid grids are rejected. |
 | `--cfg`, `--negative` | CFG 1 uses the positive text only. Other values run the negative branch as well. Most CFG++ samplers use both predictions even at 1. At unit guidance `cfgpp_ud10_ab` substitutes the positive prediction for the missing unconditional branch, following the reference history solver. The default negative prompt is empty. |
 | `--eta`, `--s-noise` | Both default to 1. Stochastic updates use host FP32 noise. The B70 Philox implementation follows XPU draws. DPM++ SDE uses CPU Brownian increments, with Philox for `*_gpu` variants. Transcendental rounding can differ from Torch. |
-| `--encoder-mode` | `tiled` (default) shares inputs across eight columns while preserving the original FP32 sum order. `reference` runs the original single-column kernel. `xmx` splits each activation into two BF16 terms and uses two FP32 accumulators. It is faster for long prompts and can change image details at the same seed. This option applies to the diffusion text features only. |
+| `--encoder-mode` | Quality uses `tiled`. Speed selects `xmx` for positive prompts of 128 or more tokens and `tiled` for shorter prompts. An explicit choice takes precedence. The `tiled` path shares inputs across eight columns while preserving the original FP32 sum order. `reference` runs the original single-column kernel. `xmx` splits each activation into two BF16 terms and uses two FP32 accumulators. It is faster for long prompts and can change image details at the same seed. This option applies to the diffusion text features only. |
 | `--jobs FILE` | Ordered JSON array of up to 1024 requests, one image at a time. Use underscore keys such as `prompt_file` and `s_noise`. Paths are relative to the list. Use `reference` for a path or array of paths. `structured` takes an object. `name` is an optional filename label. |
 
 The image encoder accepts 1–2048 real rendered text tokens. Raw padding markers are rejected. The runner independently reuses the most recent matching text and reference projection and matching timestep grid. With sufficient headroom, multi-job runs also retain the 36 INT8 language blocks, independently of the expanded BF16 DiT. Set `XE_IMAGEGEN_STREAM_ENCODER=1` for the lower-memory streaming path. The default memory profile reserves 3 GiB. Allocation counters measure the engine's own device buffers and exclude driver overhead.
@@ -135,6 +136,141 @@ For a single transferable page, add `--standalone` to `compare_suite.py`. The ad
 
 For every row record wall time from graph execution through synchronized PNG output. Both sides include tokenization and noise generation. Both retain model state across rows. The first row includes model loading. Both exclude executable or interpreter startup, file verification and setup. The native timer also excludes input validation, tokenizer construction and Level Zero initialization. The reference includes CLIP tokenizer construction, observation hooks and per-node synchronization. Filesystem caches were not purged. Use `session_s` and the separate startup and Magic Prompt fields for process-level estimates. A one-shot CLI invocation can spend longer on preflight than the generation itself. SSIM is averaged across RGB channels using an 11 × 11 Gaussian window with sigma 1.5. MAE is in 8-bit levels. Neither metric checks lettering, counts or instruction following.
 
+#### Quality and Speed
+
+Both modes use the same verified INT8 ConvRot files. **Quality** expands the large diffusion transformer (DiT) matrices into BF16 once when loading. This is the default render path. It cannot recover information lost when the checkpoint was quantized. **Speed** keeps the signed INT8 weights in XMX-friendly VNNI order and also quantizes the input to each large projection. These W8A8 projections change the pixels and sometimes the composition. Use Speed to explore ideas, then run Quality with the same prompt and seed for a fresh render. Save both outputs.
+
+```bash
+build/xe-imagegen generate "$M" kernels "$R/ideas" --jobs "$T/workloads.json" --mode speed
+build/xe-imagegen generate "$M" kernels "$R/finals" --mode quality --jobs "$T/workloads.json"
+build/xe-imagegen generate "$M" kernels "$R/quick" --mode speed \
+    --prompt 'A blue ceramic teapot in a sunny kitchen' --seed 114 --steps 8
+```
+
+A session holds one set of weights. The CLI accepts `--mode` on either side of `--jobs FILE`. Native JSON jobs can also set `"mode":"speed"` or `"mode":"quality"` consistently across the file. Conflicting modes are rejected. For paired tests, keep the same jobs file for both engines and select the native mode on the command line. An explicit mode overrides the older `XE_IMAGEGEN_QKV_INT8` control. Neither mode changes step count, sampler, guidance or schedule. Fewer steps are a separate tradeoff.
+
+The report records `render_mode`, `precision`, `encoder_mode`, `qkv_int8`, `ffn_int8` and `norm_quant`. The `shared_attention` and `fast_attention` fields refer to the final denoiser call. When guidance runs both branches, their row counts can differ. Check `fast_attention_positive` and `fast_attention_negative` for the individual paths. The `silu_table` field indicates that the GPU built the BF16 SiLU table. The `packed_dit` flag describes the BF16 layout policy. Speed always packs its INT8 codes into VNNI order. The gallery labels each mode and verifies the precision against the native run. The same conservative BF16 memory admission checks apply in both modes.
+
+To export a portable, English three-way comparison, use the standard `warm` and `samplers` suites from `make_suite.py`. Generate both native modes with the same jobs. Compare each to the same saved ComfyUI run for its suite, using `--warm-repeats 3` on the two warm comparisons. Pass the four comparison folders under the common root in this order.
+
+```bash
+"$P" -B "$T/compare_modes.py" "$R" quality-warm speed-warm quality-samplers speed-samplers
+```
+
+Open `$R/Quality-Speed.html` to compare four repeated scenes and the single lighthouse example with linked zoom. The file embeds the first RGB image from each set, stripped of PNG metadata. Times and similarity scores for repeated cases are medians. Check the images before sharing.
+
+**What changed on the B70**
+
+1. **Precision selection.** Trials kept selected layers or initial denoiser evaluations in BF16. On the 384 × 384 lighthouse with DPM++ SDE GPU, two initial BF16 evaluations raised SSIM against the previous native BF16 output from 0.611 to 0.854. On a portrait, that policy took 9.66 s versus 8.69 s with all large projections in INT8 in the same experiment. Speed uses INT8 in all 34 blocks and all evaluations. Quality retains BF16 throughout those projections.
+2. **Feed-forward network (FFN).** Each block expands a token from 4,608 to 12,288 channels, gates the result and projects it back. A fused kernel computes gate, up and SwiGLU from the same input tiles. A second H256 rotation and per-token quantization supplies the down projection. QKV, attention output and FFN down reuse the [Qwen4 W8A8 prefill kernel](../kernels/qwen4_i8_tiers.cl). Increasing the down projection tile from 128 to 256 rows at 4,096 positions saved about 11% of that kernel's time at 4,125 and 5,149 positions.
+3. **Attention.** Quality shares key and value tiles in local memory starting at 768 positions. Speed switches at 598 and uses a faster exponential in the online softmax. On the two long shapes this saved about 17% of attention time. Set `XE_IMAGEGEN_NO_FAST_ATTN=1` for the regular softmax in Speed.
+4. **Residual and normalization.** Speed combines post-normalization, the residual, the next input normalization and the H256 quantizer. On 4,125 rows the combined stage took 0.465 ms versus 0.614 ms separately. Set `XE_IMAGEGEN_NO_QUANT_FUSION=1` to separate the quantizer. A trial that included the output projection itself took 8.25 ms versus 1.69 ms in the BF16 control, so that projection remains separate.
+5. **Startup.** Speed repacks on the GPU by default. For local cache experiments, point `XE_IMAGEGEN_PACKED_CACHE` at a private directory (0700) outside the repository. Treat these 170 files as model weights. The loader still verifies the source files, binds each panel to its checkpoint and layout, checks its digest and records hits and misses on the first row. The cache occupied 8.07 GiB. Populating it took 8.92 s in the DiT load stage. Two full hits took 2.05 and 3.03 s versus a median of 1.13 s across three runs without it. Use a multi-image session to amortize startup.
+
+**Shared optimizations**
+
+The gate has already been rounded to BF16 when SwiGLU applies SiLU. A single GPU kernel evaluates the same expression for every possible 16-bit input once, using the same rounding and division settings. Each fused gate/up projection reads the result using the gate bits as an index. The table costs 128 KiB for the session. A GPU test checks every finite BF16 encoding against the original SwiGLU operation with a unit up projection. No extra host transfer is needed.
+
+At 4,125 and 5,149 positions, the Speed gate/up kernel with cooperative scale loads, vector conversion and table lookup saved 13.2% and 13.4% respectively. The Quality kernel with narrower panels and table lookup saved 5.7% and 5.9%. Quality also uses a 256 × 256 BF16 tile and prefetches weight panels in attention output and FFN down for at least 4,096 positions. This saved 2.2–4.6% on those projections in isolation. These are individual kernel timings. The table below measures complete renders.
+
+**Measurements on one Arc Pro B70 at 180 W**
+
+One warm-up and three interleaved repetitions of each case per mode. The table shows medians through PNG for 1024 × 1024, Euler, 12 steps, CFG 1, `ideogram4`. ComfyUI entries come from the earlier saved reference. The earlier W8A8 prototype quantized QKV and FFN gate/up only. Speed also used the split-BF16 XMX text encoder on the structured poster. The other three prompts used the tiled FP32 encoder in both modes.
+
+| Scene | Quality (s) | Earlier prototype (s) | Speed (s) | ComfyUI (s) | Time saved vs. Quality | Throughput gain vs. Quality | SSIM vs. ComfyUI, Quality / Speed |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Portrait | 12.29 | 9.79 | 8.03 | 22.48 | 34.7% | 53.0% | 0.98216 / 0.98381 |
+| Structured poster | 14.03 | 11.38 | 9.00 | 24.22 | 35.8% | 55.9% | 0.97390 / 0.92672 |
+| Reference edit | 15.37 | 12.35 | 10.33 | 26.29 | 32.8% | 48.7% | 0.99856 / 0.99840 |
+| Snapback edit | 15.30 | 12.28 | 10.22 | 25.89 | 33.2% | 49.7% | 0.99996 / 0.99996 |
+
+For a fixed workload, the time saving is `1 − Speed time / Quality time`. The throughput gain is `Quality time / Speed time − 1`. Against the earlier prototype, Speed increased throughput by 19.5–26.4%. The highest tracked device allocation in the warm suite fell from 24.87 GiB to 16.89 GiB. Each native mode produced the same RGB hash in all three trials of each case.
+
+| Fixed-grid suite | Cases | Quality (s) | Speed (s) | ComfyUI (s) | Speed faster than Quality | Median SSIM vs. ComfyUI, Quality / Speed |
+|---|---:|---:|---:|---:|---:|---:|
+| Prompts and edits | 15 | 141.22 | 94.89 | 287.64 | 15/15 | 0.98895 / 0.98208 |
+| Schedulers and structure | 13 | 37.67 | 25.10 | 127.36 | 13/13 | 0.97867 / 0.97192 |
+| Advanced inputs | 9 | 22.64 | 15.54 | 78.45 | 9/9 | 0.99370 / 0.98892 |
+| Samplers | 45 | 80.71 | 50.45 | 434.46 | 45/45 | 0.95304 / 0.92885 |
+
+Each suite total includes model loading on the first row. These are single runs per case with the same initial noise, solver evaluation grids and denoiser call counts. DPM adaptive is separate. Quality matched the previous native BF16 RGB hashes in all 82 cases. Speed beat the recorded ComfyUI time in 82 of 82, with 0 exact RGB matches to Quality. SSIM against ComfyUI on the lighthouse print with `dpmpp_sde_gpu` at seed 1965 fell from 0.96924 to 0.61478. Inspect text, object placement and stochastic sampler outputs before choosing a final image.
+
+Compared with the immediately preceding build, the shared optimizations saved 2.9–4.7% in Quality and 1.8–3.1% in Speed on the four warm medians. All 218 native renders in the new build matched their respective pre-optimization RGB digests, including the independent adaptive jobs and the reduced-step previews. The extra table increased tracked peak memory by 128 KiB.
+
+**Optional previews**
+
+The same four scenes were also timed in Speed with `--steps 8` or `--steps 6`. These settings change the sampling grid. The time ratios against Quality at 12 steps were 2.16–2.20× and 2.77–2.82× respectively. They are separate from the 12-step performance comparison.
+
+| Scene | Speed 8 (s) | Speed 6 (s) | SSIM vs. Quality 12 at 8 / 6 steps |
+|---|---:|---:|---:|
+| Portrait | 5.65 | 4.43 | 0.80582 / 0.75727 |
+| Structured poster | 6.37 | 5.00 | 0.75744 / 0.78127 |
+| Reference edit | 7.12 | 5.51 | 0.99783 / 0.99741 |
+| Snapback edit | 7.06 | 5.44 | 0.99989 / 0.99984 |
+
+#### XMX fusion and input reuse
+
+On BMG-G31 the image path borrows four techniques from the text kernels. The model files, prompt processing, sampler and numerical precision stay the same. The changes are confined to the optional image executable and its kernels.
+
+| Text kernel | Adaptation for images |
+|---|---|
+| [Qwen4 BF16 XMX v2](../kernels/qwen4_ops.cl) | The DiT keeps the 32-channel BF16 weight layout. The text encoder visits all token rows in a 256-channel panel and moves tail handling out of the inner loop. Its default INT8 projections retain FP32 FMA and reduction order. |
+| [Qwen4 fused gate and up](../kernels/qwen4_moe_kernels.cl) | Each subgroup computes 64 rows and 16 channels from both dense matrices. It rounds both projections and SiLU at the original BF16 boundaries. Only the SwiGLU product reaches the QKV workspace. The down projection can then reuse the normalized input buffer. |
+| [Qwen3 residual RMSNorm](../kernels/qwen3_gdn.cl) | The post-norm, gated residual update and next pre-norm share the rounded residual in registers. The final block ends at the residual. Each new prediction starts with an independent pre-norm. |
+| [Xe2 256-wide attention](../kernels/xe2_ops.cl) | Read and rotate adjacent Q/K heads in blocks. For at least 4,096 positions, issue aligned workgroup-local reads and prefetch K and V two tiles ahead. Each query still attends to the entire sequence. The attention scores and online softmax retain their arithmetic order. |
+
+At 4,125 joint positions the two intermediate projection matrices would each hold 4,125 × 12,288 BF16 values. Removing their separate stores and reads avoids about 405.5 MB of logical memory traffic per block. Actual DRAM traffic depends on cache hits. With 34 blocks and 12 model evaluations the block loop issues 3,276 launches, down from 6,936. This count excludes the rest of the pipeline. A timestamp trace of the original standalone block showed only 0.006 ms of idle gaps in 24.469 ms, so launch count alone explains little of the improvement.
+
+For independent controls, set one of `XE_IMAGEGEN_NO_ENC_PANEL=1`, `XE_IMAGEGEN_NO_FUSED_FFN=1`, `XE_IMAGEGEN_NO_FUSED_NORM=1` or `XE_IMAGEGEN_NO_BLOCK_ROPE=1` and start a fresh process. The JSON fields `encoder_panels`, `fused_ffn`, `fused_norm` and `block_rope` describe the selected paths. A reused caption skips encoder computation. The existing `XE_IMAGEGEN_NO_SLM=1` selects the direct attention kernel. Use the previous revision for a complete packed-build comparison. G21 retains the earlier dispatch and has only been checked by offline compilation for this experiment.
+
+#### Optional INT8 QKV
+
+To use the [Qwen4 W8A8 prefill kernel](../kernels/qwen4_i8_tiers.cl) in the 34 diffusion blocks, build the additional module and enable the switch for one `generate` process. The optional GPU test compares rotation, packing and scaled integer products with an independent CPU calculation. Run it on an idle device.
+
+```bash
+ONLY_STEMS=qwen4_i8_tiers ./kernels/build_all.sh
+cmake --build build --target test_imagegen_layout_gpu -j4
+build/test_imagegen_layout_gpu kernels --qkv-w8a8
+XE_IMAGEGEN_QKV_INT8=1 build/xe-imagegen generate "$M" kernels "$R/qkv" --prompt 'A blue ceramic teapot in a sunny kitchen' --seed 114
+```
+
+Without an explicit mode, the legacy environment variable selects a QKV-only experiment. By default (unset or `0`), ConvRot QKV weights are expanded once into packed BF16. With `1`, the loader repacks the original signed bytes into VNNI order and retains the output scales. Each layer applies the 256-element Hadamard transform to its input, quantizes each token row, computes integer dot products on XMX and rescales to BF16. Other projections, fixed-input fixtures and text serving remain unchanged. Reports identify this mode by `precision=int8_convrot_qkv_w8a8_other_bf16` and `qkv_int8=true`.
+
+On 4,125 captured input rows, the first QKV projection took 3.18 ms including 0.29 ms of input conversion, down from 5.52 ms with packed BF16. Relative L2 error against BF16 was 0.00664. The peak device allocation counter in the warm suite fell by 1.98 GiB. The planner still checks the full BF16 budget. This experiment makes no claim about larger resolutions.
+
+The following medians use the same B70, warm-up, 12-step 1024 × 1024 workload and saved ComfyUI reference as the fused measurements below. Each mode reproduced its own RGB hashes across three timed renders per scene. Switching precision changes the pixels. Inspect fine text, faces and edit boundaries alongside SSIM.
+
+| Case | Fused (s) | INT8 QKV (s) | ComfyUI (s) | Time saved vs. fused | Time saved vs. ComfyUI | INT8 QKV SSIM vs. ComfyUI |
+|---|---:|---:|---:|---:|---:|---:|
+| Portrait | 12.81 | 11.80 | 22.48 | 7.9% | 47.5% | 0.98256 |
+| Structured poster | 14.42 | 13.32 | 24.22 | 7.7% | 45.0% | 0.97239 |
+| Reference edit | 16.05 | 14.74 | 26.29 | 8.2% | 43.9% | 0.99850 |
+| Snapback edit | 15.91 | 14.72 | 25.89 | 7.5% | 43.2% | 0.99995 |
+
+Across the 82 fixed-grid cases below, INT8 QKV reduced time by 42.9–83.5% relative to the recorded ComfyUI runs. All 82 beat the fused BF16 time in this single pass. None of their RGB hashes matched BF16. For the 15 mixed prompts and edits, totals were 137.27 s with INT8 QKV, 148.98 s with fused BF16 and 287.64 s with ComfyUI. Median SSIM against ComfyUI decreased from 0.98895 to 0.98107. In the 45 sampler cases it decreased from 0.95304 to 0.94187. The largest drop came from the 384 × 384 lighthouse print with `dpmpp_sde_gpu` at seed 1965. SSIM fell from 0.96924 to 0.65442 as the clouds and waves changed. This measures agreement with a specific render. It does not establish a general quality ranking. Keep the default for regression comparisons.
+
+#### Fused build measurements
+
+Intel Arc Pro B70 at 180 W, INT8 ConvRot, 1024 × 1024, batch 1, CFG 1, 12 Euler steps on the Ideogram schedule. Each entry is a median of three timed runs after one warm-up. Times include PNG output and exclude startup, verification and prompt expansion. Both native builds use the same recorded ComfyUI runs.
+
+| Case | Packed (s) | Fused (s) | ComfyUI (s) | Time saved vs. packed | Time saved vs. ComfyUI | Median SSIM vs. ComfyUI |
+|---|---:|---:|---:|---:|---:|---:|
+| Portrait | 14.18 | 12.81 | 22.48 | 9.6% | 43.0% | 0.98216 |
+| Structured poster | 17.31 | 14.42 | 24.22 | 16.6% | 40.4% | 0.97390 |
+| Reference edit | 17.41 | 16.05 | 26.29 | 7.8% | 38.9% | 0.99856 |
+| Snapback edit | 17.22 | 15.91 | 25.89 | 7.6% | 38.5% | 0.99996 |
+
+All 12 timed renders retained the previous native RGB hashes. ComfyUI produces different pixels. The poster has 386 text tokens. Its median encoder time fell from 2.33 s to 0.74 s, while denoising fell from 14.32 s to 13.00 s. The edits process additional reference positions in every dense block and attention pass. Snapback restores small changes after decoding.
+
+On the four matched-grid suites, the fused build reproduced all 82 packed RGB hashes, token sequences, noise digests, evaluation grids, peak allocation counters and transfer counts. It saved at least 40% against ComfyUI on 79 of 82 cases. Each case ran once per version and the first case includes model loading. The 45 sampler cases share a scene. DPM Adaptive uses a different evaluation grid and is excluded.
+
+| Suite | Images | Packed (s) | Fused (s) | ComfyUI (s) | Time saved vs. ComfyUI |
+|---|---:|---:|---:|---:|---:|
+| Prompts and edits | 15 | 162.30 | 148.98 | 287.64 | 48.2% |
+| Schedulers | 13 | 44.88 | 39.13 | 127.36 | 69.3% |
+| Advanced inputs | 9 | 25.37 | 23.36 | 78.45 | 70.2% |
+| Samplers | 45 | 89.37 | 83.79 | 434.46 | 80.7% |
+
 #### Packed weight comparison
 
 The checkpoint stays in the published INT8 ConvRot format. On BMG-G31 the loader reconstructs the same BF16 values and writes them once in `[N/32, K/16, 2, 8, 16, 2]` order. Each subgroup reads adjacent pairs of BF16 weights directly from a 32-channel panel. This removes transposing reads from all five projection matrices in each diffusion block. The encoder, VAE and prompt rewriter retain their separate layouts. The device holds one expanded copy. No files are repacked on disk.
@@ -150,7 +286,7 @@ cmake --build build --target test_imagegen_layout_gpu -j4
 build/test_imagegen_layout_gpu kernels
 ```
 
-The test needs no model files. It compares H256 conversion, matrix products and attention against the original kernels, including partial tiles and two random seeds. For image-level validation, run the `warm` workload above and compare its RGB hashes with the same jobs from the earlier build.
+The test needs no model files. It compares H256 conversion, matrix products, Q/K rotation, attention, fused SwiGLU, both normalization outputs and text projections against their controls, including partial tiles and two random seeds. For image-level validation, run the `warm` workload above and compare its RGB hashes with the same jobs from the earlier build.
 
 Intel Arc Pro B70, 180 W, INT8 ConvRot, 1024 × 1024, batch 1, Euler, Ideogram scheduler, 12 steps, CFG 1. The table shows medians in seconds for three runs per case in the same order after a warm-up. Both native builds use the same saved ComfyUI reference runs. Times cover processing through PNG output and exclude process startup, preflight and Magic Prompt.
 
@@ -293,7 +429,7 @@ The reports include individual wall times through PNG and device placements. Col
 ## Fixed-input execution and memory
 
 - The text-only encoder streams Qwen3-VL matrices through shared scratch. It rotates FP32 activations against H256 INT8 codes and saves 13 unnormalized hidden states in token, hidden, tap order. It reads no vision tower or LM head.
-- The caption projection, sinusoidal timestep MLP and all modulation vectors run once on a caption change. The 170 large block matrices are expanded to BF16 at load time. The 34 blocks then stay resident for 12 steps. Noncausal 256-wide attention uses online softmax and XMX. QKV storage doubles as tiled SwiGLU workspace.
+- The caption projection, sinusoidal timestep MLP and all modulation vectors run once on a caption change. The 170 large block matrices are expanded to BF16 at load time. The 34 blocks then stay resident for 12 steps. Noncausal 256-wide attention uses online softmax and XMX. QKV storage doubles as the SwiGLU workspace.
 - The decoder uses BF16 convolutions, full-frame GroupNorm statistics, bounded convolution tiles and query batches for the 128² attention. The CPU handles latent layout and inverse normalization, clamps RGB and writes a lossless PNG.
 - The runner counts explicit Level Zero transfers. A warm seed must upload exactly 3 MiB, comprising FP32 initial latent and BF16 decoder input. Any host upload in the 12-step loop fails the run. The native peak counts requested device allocation bytes, excluding driver overhead. PyTorch reports its own allocator's allocated and reserved peaks.
 

@@ -77,6 +77,41 @@ SG16 kernel void id46_qk_rope(
     }
 }
 
+// Adjacent workgroups rotate all 36 Q/K heads from the same row.
+// Each lane reads both split halves once and keeps them through RMSNorm.
+SG16 kernel void id46_qk_rope_block(
+    global ushort* qkv, global const ushort* qgain, global const ushort* kgain,
+    global const float2* rope
+) {
+    const int i = get_group_id(0);
+    const int row = i / 36, head = i % 18, k = (i / 18) % 2;
+    const int lane = get_sub_group_local_id();
+    global ushort* x = qkv + row * PITCH + k * D + head * 256;
+    global const ushort* w = k ? kgain : qgain;
+    ushort xval[16], wval[16];
+    vstore8(intel_sub_group_block_read_us8(x),0,xval);
+    vstore8(intel_sub_group_block_read_us8(x+128),1,xval);
+    vstore8(intel_sub_group_block_read_us8(w),0,wval);
+    vstore8(intel_sub_group_block_read_us8(w+128),1,wval);
+    float sum = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        const float v = expand_bf(xval[j]);
+        sum = fma(v, v, sum);
+    }
+    const float inv = 1.0f / sqrt(sub_group_reduce_add(sum) / 256.0f + 1e-5f);
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const float2 cs = rope[row*128 + lane + 16*j];
+        const float a = round_bf(expand_bf(xval[j]) * inv * expand_bf(wval[j]));
+        const float b = round_bf(expand_bf(xval[j+8]) * inv * expand_bf(wval[j+8]));
+        xval[j] = bf(cs.x * a - cs.y * b);
+        xval[j+8] = bf(cs.y * a + cs.x * b);
+    }
+    intel_sub_group_block_write_us8(x,vload8(0,xval));
+    intel_sub_group_block_write_us8(x+128,vload8(1,xval));
+}
+
 kernel void id46_swiglu(global ushort* gate, global const ushort* up) {
     const int j = get_global_id(0);
     const float x = expand_bf(gate[j]);
@@ -850,40 +885,68 @@ SG16 kernel void id46_enc_linear_xmx(global const float* x, global const char* w
     }
 }
 
+// The input to SiLU has already been rounded to a raw BF16 word. Generate
+// all possible outputs once, on the same device, with the same FP flags.
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void id46_gu_table(global ushort* table) {
+    const uint bits = get_global_id(0);
+    const float gate = expand_bf((ushort)bits);
+    table[bits] = bf(gate / (1.0f + exp(-gate)));
+}
+
 // Fixed DiT projections. Every subgroup computes 64 rows x 32 channels.
 // W is [N/32,K/16,2,8,16,2] in BF16. The last two values are one DPAS
 // pair. Reading a contiguous panel replaces four transposing block reads
 // per K step. Keep the two 16-term products in their original order.
-SG16 kernel void id46_packed_gemm(
+// The paired variant assigns both sets of accumulators to the same 16
+// channels. W1 and W3 reuse A and the rounded product is the only store.
+// Each entry point specializes this helper at compile time.
+static inline __attribute__((always_inline)) void id46_project(
     global const ushort* restrict input, global const ushort* restrict weight,
-    global ushort* restrict output, int rows, int cols, int k
+    global const ushort* up, global ushort* restrict output, int rows, int cols, int k,
+    global const ushort* silu, int paired, int tall
 ) {
-    // Traverse up to eight adjacent 512-channel groups per row panel.
+    // Paired groups read two independent matrices. Narrower panels
+    // keep the total weight footprint small enough for adjacent rows.
     const int groups = get_num_groups(0), height = get_num_groups(1);
     const int index = get_group_id(1)*groups + get_group_id(0);
-    const int panel = index / (8*height);
-    const int within = index - panel*8*height;
-    const int width = min(8, groups - panel*8);
-    const int y = within / width, x = panel*8 + within - y*width;
+    const int span = paired ? 4 : 8;
+    const int panel = index / (span*height);
+    const int within = index - panel*span*height;
+    const int width = min(span, groups - panel*span);
+    const int y = within / width, x = panel*span + within - y*width;
     const int sg = get_sub_group_id();
-    const int col = x*512 + (sg%16)*32, row = y*128 + (sg/16)*64;
+    const int across = tall ? 8 : 16;
+    const int col = (x*across + sg%across)*(paired ? 16 : 32);
+    const int row = y*(tall ? 256 : 128) + (sg/across)*64;
     if (row >= rows) return;
     float8 lo[8] = {0}, hi[8] = {0};
     __attribute__((opencl_unroll_hint(1)))
     for (int t = 0; t < k; t += 32) {
-        if (sg%16 == 0 && t+64 < k) {
+        if (sg%across == 0 && t+64 < k) {
             intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)input, 2*k, rows, 2*k, (int2)(t+64,row));
             intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)input, 2*k, rows, 2*k, (int2)(t+64,row+32));
+        }
+        if (tall && sg < 8 && t+64 < k) {
+            // A 32-channel panel is k rows of 64 bytes. One subgroup
+            // prefetches both K16 halves for four 64-row consumers.
+            global const ushort* panel_w = weight + col*k;
+            intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)panel_w,64,k,64,(int2)(0,t+64));
+            intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)panel_w,64,k,64,(int2)(0,t+80));
         }
         ushort a[2][64];
         #pragma unroll
         for (int j = 0; j < 2; ++j)
             intel_sub_group_2d_block_read_16b_32r16x2c((global void*)input, 2*k, rows, 2*k, (int2)(t,row+32*j), a[j]);
-        global const uint* base = (global const uint*)(weight + col*k + t*32);
+        // Packed 32-channel tiles store the upper half 256 BF16 words
+        // after the lower half. In paired mode select that half for both W.
+        const int offset = (col & ~31)*k + t*32 + (col & 16)*16;
+        global const uint* base = (global const uint*)(weight + offset);
+        global const uint* other = paired ? (global const uint*)(up + offset) : base + 128;
         #pragma unroll
         for (int i = 0; i < 2; ++i) {
             const int8 w0 = as_int8(intel_sub_group_block_read8(base + i*256));
-            const int8 w1 = as_int8(intel_sub_group_block_read8(base + i*256 + 128));
+            const int8 w1 = as_int8(intel_sub_group_block_read8(other + i*256));
             #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 const short8 v = as_short8(vload8(i*4+j%4, a[j/4]));
@@ -897,26 +960,57 @@ SG16 kernel void id46_packed_gemm(
         ushort c[8], d[8];
         #pragma unroll
         for (int r = 0; r < 8; ++r) {
-            c[r] = bf(lo[j][r]);
-            d[r] = bf(hi[j][r]);
+            if (paired) {
+                // Preserve both projection roundings and the SiLU rounding.
+                const ushort v = bf(lo[j][r]);
+                c[r] = bf(expand_bf(silu[v]) * round_bf(hi[j][r]));
+            } else {
+                c[r] = bf(lo[j][r]);
+                d[r] = bf(hi[j][r]);
+            }
         }
         intel_sub_group_2d_block_write_16b_8r16x1c((global void*)output, 2*cols, rows, 2*cols, (int2)(col,row+8*j), c);
-        intel_sub_group_2d_block_write_16b_8r16x1c((global void*)output, 2*cols, rows, 2*cols, (int2)(col+16,row+8*j), d);
+        if (!paired)
+            intel_sub_group_2d_block_write_16b_8r16x1c((global void*)output, 2*cols, rows, 2*cols, (int2)(col+16,row+8*j), d);
     }
+}
+
+SG16 kernel void id46_packed_gemm(
+    global const ushort* restrict input, global const ushort* restrict weight,
+    global ushort* restrict output, int rows, int cols, int k
+) {
+    id46_project(input, weight, 0, output, rows, cols, k, 0, 0, 0);
+}
+
+// A 256 x 256 workgroup tile for attention output and FFN down on long inputs.
+SG16 kernel void id46_packed_tall(
+    global const ushort* restrict input, global const ushort* restrict weight,
+    global ushort* restrict output, int rows, int cols, int k
+) {
+    id46_project(input, weight, 0, output, rows, cols, k, 0, 0, 1);
+}
+
+SG16 kernel void id46_packed_swiglu(
+    global const ushort* restrict input, global const ushort* restrict gate,
+    global const ushort* restrict up, global ushort* restrict output, int rows, int cols, int k,
+    global const ushort* restrict silu
+) {
+    id46_project(input, gate, up, output, rows, cols, k, silu, 1, 0);
 }
 
 // Local size 256, one workgroup per (128 queries, head). Each of the
 // 16 subgroups loads 16 channels from 16 K and V rows. Keep all subgroups
 // active for the barrier, including those outside the partial query tile.
-__attribute__((reqd_work_group_size(256,1,1)))
-SG16 kernel void id46_attention_slm(
-    global const ushort* qkv, global ushort* out, int rows
+// Keep the full attention grid in both modes. Speed uses the Xe2 text
+// kernel's base-2 exponential on centered logits. Quality retains exp().
+static inline void id46_attention_tiles(
+    global const ushort* qkv, global ushort* out, int rows, int fast,
+    local uint (*keys)[16][128], local uint (*values)[16][128]
 ) {
     const int q0 = (get_group_id(0) * (get_local_size(0)/16) + get_sub_group_id()) * 8;
     const int h = get_group_id(1) * 256;
     const int lane = get_sub_group_local_id();
     const int sg = get_sub_group_id();
-    local uint8 keys[2][16][16], values[2][16][16];
     short8 q[16];
     float8 result[16];
     #pragma unroll
@@ -938,8 +1032,8 @@ SG16 kernel void id46_attention_slm(
             2*PITCH, rows, 2*PITCH, (int2)((D+h)/2 + 8*sg, t), key);
         intel_sub_group_2d_block_read_transform_16b_16r16x1c((global void*)qkv,
             2*PITCH, rows, 2*PITCH, (int2)(2*D+h + 16*sg, t), val);
-        keys[0][sg][lane] = vload8(0, key);
-        values[0][sg][lane] = vload8(0, val);
+        intel_sub_group_block_write8(keys[0][sg], vload8(0, key));
+        intel_sub_group_block_write8(values[0][sg], vload8(0, val));
     }
     __attribute__((opencl_unroll_hint(1)))
     for (int t = 0; t < rows; t += 16) {
@@ -955,37 +1049,45 @@ SG16 kernel void id46_attention_slm(
         // Wait for this bank to be ready and all readers of the other
         // bank to finish before writing the next K/V tile there.
         barrier(CLK_LOCAL_MEM_FENCE);
-        keys[bank ^ 1][sg][lane] = vload8(0, key);
-        values[bank ^ 1][sg][lane] = vload8(0, val);
+        intel_sub_group_block_write8(keys[bank ^ 1][sg], vload8(0, key));
+        intel_sub_group_block_write8(values[bank ^ 1][sg], vload8(0, val));
+        // Subgroups 0 to 7 prefetch K, 8 to 15 prefetch V. Each
+        // subgroup requests 16 rows of 32 contiguous BF16 values.
+        const int px = D + h + (sg & 7)*32 + (sg >= 8 ? D : 0);
+        const int py = min(t + 32, rows - 1);
+        intel_sub_group_2d_block_prefetch_16b_16r16x2c((global void*)qkv,
+            2*PITCH, rows, 2*PITCH, (int2)(px, py));
         float8 score = (float8)(0);
         #pragma unroll
         for (int d = 0; d < 16; ++d) {
-            const int8 k = as_int8(keys[bank][d][lane]);
+            const int8 k = as_int8(intel_sub_group_block_read8(keys[bank][d]));
             score = intel_sub_group_bf16_bf16_matrix_mad_k16(q[d], k, score);
         }
-        score = t + lane < rows ? score * 0.0625f : (float8)(-INFINITY);
+        score *= 0.0625f;
+        if (t + 16 > rows)
+            score = select(score, (float8)(-INFINITY), (int8)(-(t + lane >= rows)));
         // For most tiles no query sets a new running maximum. Then
         // exp(old_max - next_max) is exactly 1 for every row. One
         // uniform vote bypasses eight reductions and the rescaling
         // of all 128 accumulator registers without changing the order
         // of the DPAS operations or the online denominator updates.
-        if (sub_group_any(any(score > maximum))) {
+        if (sub_group_ballot(any(score > maximum) != 0).x != 0u) {
             float8 next;
             #pragma unroll
             for (int r = 0; r < 8; ++r)
                 next[r] = fmax(maximum[r], sub_group_reduce_max(score[r]));
-            const float8 scale = exp(maximum - next);
+            const float8 scale = fast ? native_exp2((maximum - next)*1.4426950408889634f) : exp(maximum - next);
             maximum = next;
             sum *= scale;
             #pragma unroll
             for (int d = 0; d < 16; ++d) result[d] *= scale;
         }
-        const float8 p = exp(score - maximum);
+        const float8 p = fast ? native_exp2((score - maximum)*1.4426950408889634f) : exp(score - maximum);
         sum += p;
         const short8 prob = as_short8(intel_convert_bfloat168_as_ushort8(p));
         #pragma unroll
         for (int d = 0; d < 16; ++d) {
-            const int8 v = as_int8(values[bank][d][lane]);
+            const int8 v = as_int8(intel_sub_group_block_read8(values[bank][d]));
             result[d] = intel_sub_group_bf16_bf16_matrix_mad_k16(prob, v, result[d]);
         }
     }
@@ -998,4 +1100,424 @@ SG16 kernel void id46_attention_slm(
                 out[(q0+r)*D + h + 16*d + lane] = bf(result[d][r] * inv);
         }
     }
+}
+
+__attribute__((reqd_work_group_size(256,1,1)))
+SG16 kernel void id46_attention_slm(
+    global const ushort* qkv, global ushort* out, int rows
+) {
+    // Each subgroup writes a contiguous 16x8 dword panel in DPAS lane order.
+    local uint keys[2][16][128] __attribute__((aligned(64)));
+    local uint values[2][16][128] __attribute__((aligned(64)));
+    id46_attention_tiles(qkv, out, rows, 0, keys, values);
+}
+
+__attribute__((reqd_work_group_size(256,1,1)))
+SG16 kernel void id46_attention_speed(
+    global const ushort* qkv, global ushort* out, int rows
+) {
+    // Each subgroup writes a contiguous 16x8 dword panel in DPAS lane order.
+    local uint keys[2][16][128] __attribute__((aligned(64)));
+    local uint values[2][16][128] __attribute__((aligned(64)));
+    id46_attention_tiles(qkv, out, rows, 1, keys, values);
+}
+
+// View each 4608-channel row as 18 rows of 256 BF16 elements. Subgroup
+// lanes retain the same strided reduction order used by id46_norm.
+static inline void id46_read_norm(global const ushort* src, int sg, private ushort* tile) {
+    intel_sub_group_2d_block_read_16b_16r16x1c((global void*)src,
+        512, 18, 512, (int2)(sg*16,0), tile);
+    intel_sub_group_2d_block_read_16b_2r16x1c((global void*)src,
+        512, 18, 512, (int2)(sg*16,16), tile+16);
+}
+
+static inline void id46_write_norm(global ushort* out, int sg, private ushort* tile) {
+    intel_sub_group_2d_block_write_16b_8r16x1c((global void*)out,
+        512, 18, 512, (int2)(sg*16,0), tile);
+    intel_sub_group_2d_block_write_16b_8r16x1c((global void*)out,
+        512, 18, 512, (int2)(sg*16,8), tile+8);
+    intel_sub_group_2d_block_write_16b_2r16x1c((global void*)out,
+        512, 18, 512, (int2)(sg*16,16), tile+16);
+}
+
+// Fuse a post-norm, gated residual update and the following pre-norm.
+// A gate row is immediately followed by the next scale, even across blocks.
+// The standalone final FFN has no successor and stays on id46_norm.
+// As in qwen3_add_rmsnorm_1pw_bf16, cache the rounded residual in registers
+// and let each subgroup reduce the same 16 partials after a single barrier.
+// Preserve the original strided FMA order and separate BF16 roundings.
+static inline void id46_residual_norm(
+    global const ushort* src, global const ushort* post_gain, global const ushort* gate,
+    global const ushort* residual, global ushort* out, global const ushort* pre_gain,
+    private ushort* o, local float (*sums)[16], int prepared, int quant
+) {
+    const int row = get_group_id(0), tid = get_local_id(0);
+    const int lane = tid & 15, sg = tid >> 4;
+    float sum = 0.0f;
+    float values[D/256];
+    if (!quant || sg < 16) {
+        ushort src_tile[18];
+        id46_read_norm(src + row*D, sg, src_tile);
+        #pragma unroll
+        for (int r = 0; r < D/256; ++r) {
+            const float v = expand_bf(src_tile[r]);
+            values[r] = v;
+            sum = fma(v, v, sum);
+        }
+        sum = sub_group_reduce_add(sum);
+        if (!lane) sums[0][sg] = sum;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (!quant || sg < 16) {
+        const float inv = 1.0f / sqrt(sub_group_reduce_add(sums[0][lane]) / D + 1e-5f);
+
+        sum = 0.0f;
+        ushort residual_tile[18];
+        id46_read_norm(residual + row*D, sg, residual_tile);
+        ushort gate_tile[18];
+        id46_read_norm(gate, sg, gate_tile);
+        ushort post_gain_tile[18];
+        id46_read_norm(post_gain, sg, post_gain_tile);
+        #pragma unroll
+        for (int r = 0; r < D/256; ++r) {
+            const float a = round_bf(values[r] * inv * expand_bf(post_gain_tile[r]));
+            float g = expand_bf(gate_tile[r]);
+            if (!prepared) g = round_bf(tanh(g));
+            const ushort h = bf(expand_bf(residual_tile[r]) + round_bf(g * a));
+            o[r] = h;
+            const float v = expand_bf(h);
+            values[r] = v;
+            sum = fma(v, v, sum);
+        }
+        id46_write_norm(out + row*D, sg, o);
+        sum = sub_group_reduce_add(sum);
+        if (!lane) sums[1][sg] = sum;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (!quant || sg < 16) {
+        const float inv_next = 1.0f / sqrt(sub_group_reduce_add(sums[1][lane]) / D + 1e-5f);
+        ushort scale_tile[18];
+        id46_read_norm(gate+D, sg, scale_tile);
+        ushort pre_gain_tile[18];
+        id46_read_norm(pre_gain, sg, pre_gain_tile);
+
+        #pragma unroll
+        for (int r = 0; r < D/256; ++r) {
+            const float a = round_bf(values[r] * inv_next * expand_bf(pre_gain_tile[r]));
+            float s = expand_bf(scale_tile[r]);
+            if (!prepared) s = round_bf(1.0f + s);
+            o[r] = bf(s * a);
+        }
+    }
+}
+
+__attribute__((reqd_work_group_size(256,1,1)))
+SG16 kernel void id46_norm_bridge(
+    global const ushort* src, global const ushort* post_gain, global const ushort* gate,
+    global const ushort* residual, global ushort* out, global const ushort* pre_gain,
+    global ushort* next, int prepared
+) {
+    local float sums[2][16];
+    ushort o[18];
+    id46_residual_norm(src,post_gain,gate,residual,out,pre_gain,o,sums,prepared,0);
+    id46_write_norm(next + get_group_id(0)*D, get_sub_group_id(), o);
+}
+
+// Like qwen4_bf16_gemm_xmx_v2, visit all rows of a panel before advancing
+// across N. Each 256-channel INT8 panel spans 1 MiB (K=4096) or 3 MiB
+// (K=12288). Groups (8*ceil(tokens/4),N/256,1), local (64,1,1).
+// Preserve the tiled FP32 FMA and reduction order, including for tails.
+SG16 kernel void id46_enc_linear_panel(global const float* x, global const char* weight,
+    global const float* scale, global float* out, int k, int add_residual, int tokens) {
+    const int col = get_group_id(1)*256 + (get_group_id(0)&7)*32 + get_sub_group_id()*8;
+    const int row = (get_group_id(0)>>3)*4, n = get_num_groups(1)*256;
+    const int lane = get_sub_group_local_id();
+    float4 sums[8][4] = {0};
+    __attribute__((opencl_unroll_hint(1)))
+    for (int j = 0; j < k; j += 64) {
+        float4 a[4];
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            // Duplicate the final input row for unused slots. Only live
+            // rows reach the store below, so K needs no divergent branches.
+            const int off = min(row+r, tokens-1)*k + j;
+            a[r] = vload4(lane, x + off);
+        }
+        #pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            const float4 b = convert_float4(vload4(lane, weight + (col+c)*k + j));
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) sums[c][r] = fma(a[r], b, sums[c][r]);
+        }
+    }
+    #pragma unroll
+    for (int c = 0; c < 8; ++c) {
+        const float s = scale[col+c];
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const float2 pair = sums[c][r].lo + sums[c][r].hi;
+            const float value = sub_group_reduce_add(pair.x + pair.y) * s;
+            const int index = (row+r)*n + col+c;
+            if (!lane && row+r < tokens) out[index] = add_residual ? out[index] + value : value;
+        }
+    }
+}
+
+// FWHT-256, with the normalization folded into the row scale.
+inline float id46_h256_tile(ushort16 bits, float* a) {
+    float b[16];
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        float x = expand_bf(bits[j]), y = sub_group_shuffle_xor(x, 1);
+        x = (x + y) + sub_group_shuffle_xor(x - y, 2);
+        y = sub_group_shuffle_xor(x, 4);
+        a[j] = (x + y) + sub_group_shuffle_xor(x - y, 8);
+    }
+    #pragma unroll
+    for (int j = 0; j < 16; ++j)
+        b[j] = (a[j] + a[j ^ 1]) + (a[j ^ 2] - a[j ^ 3]);
+    float m = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        a[j] = (b[j] + b[j ^ 4]) + (b[j ^ 8] - b[j ^ 12]);
+        m = fmax(m, fabs(a[j]));
+    }
+    return sub_group_reduce_max(m);
+}
+
+inline float id46_h256(global const ushort* src, int base, float* a) {
+    const ushort16 bits = (ushort16)(intel_sub_group_block_read_us8(src + base),
+                                     intel_sub_group_block_read_us8(src + base + 128));
+    return id46_h256_tile(bits, a);
+}
+
+inline void id46_store_codes(global uchar* dst, int base, float* a, float inv) {
+    char16 codes;
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) codes[j] = convert_char_sat_rte(inv * a[j]);
+    intel_sub_group_block_write_uc8(dst + base, as_uchar8(codes.lo));
+    intel_sub_group_block_write_uc8(dst + base + 128, as_uchar8(codes.hi));
+}
+
+inline void id46_quantize_hidden(ushort16 bits, global uchar* dst, global float* scales,
+                                 local float* maxima) {
+    const int row = get_group_id(0), sg = get_sub_group_id(), lane = get_sub_group_local_id();
+    const int base = row*D + sg*256;
+    float a[16];
+    float m = id46_h256_tile(bits, a);
+    if (!lane) maxima[sg] = m;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    m = sub_group_reduce_max(fmax(maxima[lane], maxima[min(17, lane+16)]));
+    if (get_local_id(0) == 0) scales[row] = m / (127.0f * 16.0f);
+    const float inv = m > 0.0f ? 127.0f / m : 0.0f;
+    id46_store_codes(dst, base, a, inv);
+}
+
+// Optional W8A8 attention projection. Apply the checkpoint's symmetric
+// H256 basis to the activations instead of undoing it on the weights.
+// Each of the 18 SG16s owns 256 columns. All 4,608 columns share one
+// activation scale. Fold the Hadamard normalization into the output scale.
+__attribute__((reqd_work_group_size(288,1,1)))
+SG16 kernel void id46_qkv_quant(
+    global const ushort* src, global uchar* dst, global float* scales
+) {
+    const int row = get_group_id(0), sg = get_sub_group_id();
+    const int base = row*D + sg*256;
+    local float maxima[18];
+    const ushort16 bits = (ushort16)(intel_sub_group_block_read_us8(src + base),
+                                     intel_sub_group_block_read_us8(src + base + 128));
+    id46_quantize_hidden(bits, dst, scales, maxima);
+}
+
+// Sixteen subgroups keep the RMS reduction order. All eighteen then
+// read one H256 panel each, avoiding a BF16 store and reload per element.
+// The gate and following scale have already been prepared by generate.
+__attribute__((reqd_work_group_size(288,1,1)))
+SG16 kernel void id46_norm_quant(
+    global const ushort* src, global const ushort* post_gain, global const ushort* gate,
+    global const ushort* residual, global ushort* out, global const ushort* pre_gain,
+    global uchar* dst, global float* scales
+) {
+    local uint tile[D/2] __attribute__((aligned(64)));
+    local float sums[2][16], maxima[18];
+    const int tid = get_local_id(0), sg = get_sub_group_id();
+    ushort o[18];
+    id46_residual_norm(src,post_gain,gate,residual,out,pre_gain,o,sums,1,1);
+    if (sg < 16) {
+        #pragma unroll
+        for (int j = 0; j < 9; ++j)
+            tile[j*256+tid] = as_uint((ushort2)(o[2*j],o[2*j+1]));
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const int off = (sg/2)*256;
+    const uint16 packed = (uint16)(intel_sub_group_block_read8(tile+off),
+                                   intel_sub_group_block_read8(tile+off+128));
+    id46_quantize_hidden(convert_ushort16(packed >> ((sg&1)*16)), dst, scales, maxima);
+}
+
+// The FFN down projection has 48 groups of 256 columns. Each
+// subgroup rotates two groups and shares a single scale for the row.
+__attribute__((reqd_work_group_size(384,1,1)))
+SG16 kernel void id46_down_quant(
+    global const ushort* src, global uchar* dst, global float* scales
+) {
+    const int row = get_group_id(0), sg = get_sub_group_id(), lane = get_sub_group_local_id();
+    const int base = row*12288 + sg*512;
+    float a[16], b[16];
+    float m = id46_h256(src, base, a);
+    m = fmax(m, id46_h256(src, base + 256, b));
+    local float maxima[24];
+    if (!lane) maxima[sg] = m;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    m = sub_group_reduce_max(fmax(maxima[lane], maxima[min(23, lane+16)]));
+    if (get_local_id(0) == 0) scales[row] = m / (127.0f * 16.0f);
+    const float inv = m > 0.0f ? 127.0f / m : 0.0f;
+    id46_store_codes(dst, base, a, inv);
+    id46_store_codes(dst, base+256, b, inv);
+}
+
+// Transpose groups of four signed bytes into Qwen4 VNNI order.
+// Global grid (K/4, N, 1), with 16 output channels per packed tile.
+kernel void id46_qkv_pack(global const uint* weight, global uint* dest, int k) {
+    const int c = get_global_id(0), row = get_global_id(1);
+    dest[((row/16)*(k/4) + c)*16 + row%16] = weight[row*(k/4) + c];
+}
+
+typedef ushort id46_ushort64 __attribute__((ext_vector_type(64)));
+id46_ushort64 __builtin_IB_subgroup_block_read_flat_u16_m32k16v2(long base, int width_m1, int height_m1, int pitch_m1, int2 coord);
+
+// Derived from qwen4_i8_row_w8a8_prefill. One workgroup handles a
+// 128x128 output tile. Two separate VNNI panels share the 64x16 tile
+// coordinates per subgroup and each K64 activation payload.
+// Groups (N/128, ceil(M/128), 1), local (256, 1, 1). K % 64 == 0.
+__attribute__((reqd_work_group_size(256,1,1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void id46_gu_w8(
+    global const char*   restrict activation_codes,   // [M,K] H256 INT8
+    global const float*  restrict activation_scales,  // [M]
+    global const uint*   restrict packed_w1,          // [N/16,K/32,128]
+    global const float*  restrict scales_w1,          // [N]
+    global const uint*   restrict packed_w3,          // [N/16,K/32,128]
+    global const float*  restrict scales_w3,          // [N]
+    global ushort*       restrict output,             // [M,N] BF16
+    const int M, const int N, const int K,
+    global const ushort* restrict silu
+) {
+    const int gx_tot = (int)get_num_groups(0);
+    const int gy_tot = (int)get_num_groups(1);
+    const int lin_wg = (int)get_group_id(1) * gx_tot + (int)get_group_id(0);
+    const int panel_n = 8;
+    const int wg_per_panel = panel_n * gy_tot;
+    const int panel_id = lin_wg / wg_per_panel;
+    const int rem      = lin_wg - panel_id * wg_per_panel;
+    const int first_nx = panel_id * panel_n;
+    const int pn_w     = min(panel_n, gx_tot - first_nx);
+    const int wg_y     = rem / pn_w;
+    const int wg_x     = first_nx + (rem - wg_y * pn_w);
+
+    const int sg     = (int)get_sub_group_id();
+    const int lane   = (int)get_sub_group_local_id();
+    const int rm0 = wg_y * 128 + (sg >> 3) * 64;
+    const int nb = wg_x * 8 + (sg & 7);
+    if (rm0 >= M || nb*16 >= N) return;
+    const int kb_tot = K >> 5;
+    const long offset = (long)nb * kb_tot * 128;
+    global const uint* wt0 = packed_w1 + offset;
+    global const uint* wt1 = packed_w3 + offset;
+
+    // Prime the first two K64 steps.
+    if ((sg & 7) == 0) {
+        intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)activation_codes, K, M, K, (int2)(0, rm0));
+        intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)activation_codes, K, M, K, (int2)(0, rm0 + 32));
+        if (2 < kb_tot) {
+            intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)activation_codes, K, M, K, (int2)(32, rm0));
+            intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)activation_codes, K, M, K, (int2)(32, rm0 + 32));
+        }
+    }
+    if ((sg >> 3) == 0) {
+        intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)wt0, 64, kb_tot * 8, 64, (int2)(0, 0));
+        intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)wt1, 64, kb_tot * 8, 64, (int2)(0, 0));
+        if (2 < kb_tot) {
+            intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)wt0, 64, kb_tot * 8, 64, (int2)(0, 16));
+            intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)wt1, 64, kb_tot * 8, 64, (int2)(0, 16));
+        }
+    }
+
+    int8 c0 = (int8)(0), c1 = (int8)(0), c2 = (int8)(0), c3 = (int8)(0);   // gate, rows  0..31
+    int8 c4 = (int8)(0), c5 = (int8)(0), c6 = (int8)(0), c7 = (int8)(0);   // gate, rows 32..63
+    int8 d0 = (int8)(0), d1 = (int8)(0), d2 = (int8)(0), d3 = (int8)(0);   // up, rows  0..31
+    int8 d4 = (int8)(0), d5 = (int8)(0), d6 = (int8)(0), d7 = (int8)(0);   // up, rows 32..63
+
+    #define W8_LDB(WT, KB) as_int8(intel_sub_group_block_read8((WT) + (long)(KB) * 128))
+    // 32 rows x k64: elements 0..31 are the k32 step KB, elements 32..63 the step KB + 1 (one row per element).
+    #define W8_LDX(KB, ROW) \
+        __builtin_IB_subgroup_block_read_flat_u16_m32k16v2((long)activation_codes, K - 1, M - 1, K - 1, (int2)((KB) * 16, (ROW)))
+    #define W8_MM(XB, RB, B0, B1, C, D) { \
+        const short8 _a = as_short8(__builtin_shufflevector(XB, XB, 8 * (RB), 8 * (RB) + 1, 8 * (RB) + 2, \
+                                    8 * (RB) + 3, 8 * (RB) + 4, 8 * (RB) + 5, 8 * (RB) + 6, 8 * (RB) + 7)); \
+        C = intel_sub_group_i8_i8_matrix_mad_k32(_a, B0, C); \
+        D = intel_sub_group_i8_i8_matrix_mad_k32(_a, B1, D); }
+    // One k32 step of one 32-row chunk: 8-row blocks RB0..RB0+3 of XB (RB0 = 0: step KB, RB0 = 4: step KB + 1).
+    #define W8_GRP(XB, RB0, B0, B1, A0, A1, A2, A3, E0, E1, E2, E3) \
+        W8_MM(XB, (RB0) + 0, B0, B1, A0, E0); W8_MM(XB, (RB0) + 1, B0, B1, A1, E1); \
+        W8_MM(XB, (RB0) + 2, B0, B1, A2, E2); W8_MM(XB, (RB0) + 3, B0, B1, A3, E3);
+
+    int8 ba0 = W8_LDB(wt0, 0), ba1 = W8_LDB(wt1, 0);
+    for (int kb = 0; kb < kb_tot; kb += 2) {
+        if (kb + 4 < kb_tot) {
+            if ((sg & 7) == 0) {
+                intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)activation_codes, K, M, K, (int2)((kb + 4) * 16, rm0));
+                intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)activation_codes, K, M, K, (int2)((kb + 4) * 16, rm0 + 32));
+            }
+            if ((sg >> 3) == 0) {
+                // A column block's W is [K/32 x 512 B] contiguous: view it as 64-byte rows, 8 rows per k32 block.
+                intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)wt0, 64, kb_tot * 8, 64, (int2)(0, (kb + 4) * 8));
+                intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)wt1, 64, kb_tot * 8, 64, (int2)(0, (kb + 4) * 8));
+            }
+        }
+        const id46_ushort64 x0 = W8_LDX(kb, rm0);
+        const id46_ushort64 x1 = W8_LDX(kb, rm0 + 32);
+        // Start x0 DPAS immediately while x1 finishes arriving; hide bb0/bb1 loads behind x1 DPAS.
+        W8_GRP(x0, 0, ba0, ba1, c0, c1, c2, c3, d0, d1, d2, d3);
+        const int8 bb0 = W8_LDB(wt0, kb + 1), bb1 = W8_LDB(wt1, kb + 1);
+        W8_GRP(x1, 0, ba0, ba1, c4, c5, c6, c7, d4, d5, d6, d7);
+        const int kn = min(kb + 2, kb_tot - 2);   // stay inside this column block's W on the last step
+        ba0 = W8_LDB(wt0, kn); ba1 = W8_LDB(wt1, kn);
+        W8_GRP(x0, 4, bb0, bb1, c0, c1, c2, c3, d0, d1, d2, d3);
+        W8_GRP(x1, 4, bb0, bb1, c4, c5, c6, c7, d4, d5, d6, d7);
+    }
+    #undef W8_GRP
+    #undef W8_MM
+    #undef W8_LDX
+    #undef W8_LDB
+
+    // Match two W8A8 projections followed by the BF16 id46_swiglu.
+    // 2D stores clip the bottom tile. Clamp only scale reads for dead rows.
+    const int col = nb*16;
+    const float s1 = scales_w1[col + lane], s3 = scales_w3[col + lane];
+    // Four loads cover all 64 row scales. Broadcast each scale from
+    // its source lane within this subgroup. Dead rows use the last scale.
+    float stripe[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i)
+        stripe[i] = activation_scales[min(rm0 + i*16 + lane, M-1)];
+    #define GU_STORE(C,D,OFF) { \
+        float8 sx; \
+        _Pragma("unroll") \
+        for (int r = 0; r < 8; ++r) \
+            sx[r] = sub_group_broadcast(stripe[(OFF)/16], ((OFF)+r)&15); \
+        const ushort8 gate = intel_convert_bfloat168_as_ushort8(convert_float8(C) * sx * s1); \
+        const ushort8 up = intel_convert_bfloat168_as_ushort8(convert_float8(D) * sx * s3); \
+        float8 product; \
+        _Pragma("unroll") \
+        for (int r = 0; r < 8; ++r) \
+            product[r] = expand_bf(silu[gate[r]]) * expand_bf(up[r]); \
+        ushort tile[8]; \
+        vstore8(intel_convert_bfloat168_as_ushort8(product), 0, tile); \
+        intel_sub_group_2d_block_write_16b_8r16x1c((global void*)output, 2*N, M, 2*N, \
+                                                    (int2)(col, rm0 + (OFF)), tile); \
+    }
+    GU_STORE(c0,d0, 0); GU_STORE(c1,d1, 8); GU_STORE(c2,d2,16); GU_STORE(c3,d3,24);
+    GU_STORE(c4,d4,32); GU_STORE(c5,d5,40); GU_STORE(c6,d6,48); GU_STORE(c7,d7,56);
+    #undef GU_STORE
 }

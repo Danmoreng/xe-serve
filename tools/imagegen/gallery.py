@@ -14,14 +14,39 @@ import statistics
 import tempfile
 from urllib.parse import quote
 
-from PIL import Image, ImageChops
-
 TEMPLATE = Path(__file__).with_name("gallery.html")
+RENDER_PRECISIONS = {
+    "quality": "int8_convrot_to_bf16",
+    "speed": "int8_convrot_dit_w8a8",
+    "qkv_only": "int8_convrot_qkv_w8a8_other_bf16",
+}
+MODE_LABELS = {"quality": "Quality · BF16", "speed": "Speed · INT8", "qkv_only": "Experimental INT8 QKV"}
 
 
 def require(ok, message):
     if not ok:
         raise ValueError(message)
+
+
+def render_mode(run):
+    """Resolve the single native mode shared by all cases in a measured run or comparison."""
+    if "precision" in run:
+        mode = next((key for key, value in RENDER_PRECISIONS.items() if value == run["precision"]), None)
+        require(mode is not None, "unknown native precision")
+        require(run.get("render_mode", mode) == mode, "render mode conflicts with native precision")
+    elif "render_mode" in run:
+        mode = run["render_mode"]
+        require(isinstance(mode, str) and mode in RENDER_PRECISIONS, "unknown native render mode")
+    else:
+        # Legacy comparisons recorded just the per-case flags, or neither
+        # flag before the first INT8 projection experiment.
+        first = run["results"][0]
+        mode = "speed" if first.get("ffn_int8") else "qkv_only" if first.get("qkv_int8") else "quality"
+    for row in run["results"]:
+        require(row.get("render_mode", mode) == mode, "inconsistent native render mode")
+        require(row.get("qkv_int8", False) is (mode != "quality"), "inconsistent QKV precision")
+        require(row.get("ffn_int8", False) is (mode == "speed"), "inconsistent FFN precision")
+    return mode
 
 
 def number(value):
@@ -68,6 +93,8 @@ def source(root, folder, comparison, side):
 
 
 def verify_png(path, row, pair, side):
+    from PIL import Image
+
     require(path.suffix.lower() == ".png", "expected a PNG file path")
     raw = path.read_bytes()
     if "png_sha256" in row:
@@ -80,7 +107,9 @@ def verify_png(path, row, pair, side):
         return im.copy()
 
 
-def item(root, folder, pair, sources, index):
+def item(root, folder, pair, sources, index, mode):
+    from PIL import ImageChops
+
     name = pair["name"]
     require(isinstance(name, str) and name, "missing case name")
     require(all(isinstance(pair[k], str) for k in ("prompt", "sampler", "scheduler")), f"{name}: invalid text")
@@ -113,7 +142,9 @@ def item(root, folder, pair, sources, index):
         images.append(verify_png(path, row, pair, side))
         data[side[0]] = url(root, path)
         if side == "native":
-            data.update(native_ms={k: v for k, v in row.items() if k.endswith("_ms")},
+            data.update(render_mode=mode, mode_label=MODE_LABELS[mode],
+                        qkv_int8=row.get("qkv_int8", False), ffn_int8=row.get("ffn_int8", False),
+                        native_ms={k: v for k, v in row.items() if k.endswith("_ms")},
                         timestep_reused=row.get("timestep_reused"), vae_hits=row.get("vae_cache_hits", 0))
         else:
             data["node_s"] = row.get("node_s", {})
@@ -174,12 +205,15 @@ def collect(root, name):
     pairs = doc["results"]
     sources = {side: source(root, directory, doc, side) for side in ("native", "comfy")}
     require(all(len(run["results"]) == len(pairs) for _, run in sources.values()), "source row count mismatch")
-    items = [item(root, directory, pair, sources, i) for i, pair in enumerate(pairs)]
+    mode = render_mode(sources["native"][1])
+    require(render_mode(doc) == mode, "comparison render mode differs from the native run")
+    items = [item(root, directory, pair, sources, i, mode) for i, pair in enumerate(pairs)]
     require(len({r["name"] for r in items}) == len(items), "duplicate case name")
     native = sum(r["native_s"] for r in items)
     comfy = sum(r["comfy_s"] for r in items)
     stats = dict(native_s=native, comfy_s=comfy, reduction_pct=100 * (1 - native / comfy))
-    return dict(slug=name, index=url(root, index), report=url(root, directory / "report.json"), items=items,
+    return dict(slug=name, render_mode=mode, index=url(root, index), report=url(root, directory / "report.json"),
+                items=items,
                 stats=stats, ssim=statistics.median(r["ssim"] for r in items),
                 repeats=repeats(doc.get("repeats", []), items))
 

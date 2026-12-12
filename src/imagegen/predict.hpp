@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 #pragma once
 #include "condition.hpp"
+#include "packed_cache.hpp"
 
 namespace xe2::imagegen {
 
@@ -10,11 +11,12 @@ struct Resident {
     void *in_w, *in_b, *image_role, *ref_role, *out_w, *out_b;
     double conversion_error = 0;
 
-    Resident(Device& gpu, const SafetensorsStore& source, const BlockFixture* fixture) {
+    Resident(Device& gpu, const SafetensorsStore& source, const BlockFixture* fixture,
+             PackedCache* cache = nullptr) {
         auto& l0_ = gpu.l0_;
         auto convert = l0_.get_kernel(gpu.image, "id46_convrot");
-        // The largest matrix is fused QKV. One staging allocation is
-        // reused across every layer. No quantized copy survives loading.
+        auto pack = gpu.qkv_prefill ? l0_.get_kernel(gpu.image, "id46_qkv_pack") : nullptr;
+        // The largest matrix is fused QKV. Reuse staging across layers.
         constexpr size_t codes_size = size_t(3)*hidden*hidden, scales_size = size_t(3)*hidden*sizeof(float);
         auto* codes = l0_.alloc_device(codes_size);
         auto* scales = l0_.alloc_device(scales_size);
@@ -35,6 +37,25 @@ struct Resident {
                       s.nbytes <= scales_size, "unsupported matrix layout");
                 for (auto v : view<float>(s))
                     check(v > 0 && std::isfinite(v), "invalid ConvRot scale");
+                if (pack && (gpu.gu_w8 || key == "attention.qkv.weight")) {
+                    // Preserve the original H256 codes and per-output scales.
+                    auto* packed = l0_.alloc_device(w.nbytes);
+                    blocks[i][key] = packed;
+                    blocks[i][key+"_scale"] = gpu.upload(source, s);
+                    if (cache) {
+                        // get() unmaps the preceding entry. Drain DMA while
+                        // this mapping is still live, including error paths.
+                        const auto bytes = cache->get(name,n,k,{w.data,w.nbytes});
+                        L0Runtime::DmaUnwindGuard guard(l0_);
+                        l0_.h2d(packed,bytes.data(),bytes.size());
+                        l0_.sync();
+                        gpu.transferred += bytes.size();
+                    } else {
+                        gpu.upload(source, w, codes);
+                        l0_.launch(pack, k/256, n, 1, 64, 1, 1, codes, packed, k);
+                    }
+                    continue;
+                }
                 auto* out = l0_.alloc_device(2*w.nbytes);
                 blocks[i][key] = out;
                 gpu.upload(source, w, codes);
@@ -98,7 +119,8 @@ struct Predict {
         l0_.launch(embed, 72,(patches+31)/32,1, 64,1,1, latent, weights.in_w, weights.in_b,
                    weights.image_role, weights.ref_role, gpu.h, prefix, patches);
         for (int j = 0; j < layers; ++j)
-            gpu.block(weights.blocks[j], gpu.h, cond.mods+(i*layers+j)*4*hidden, rope);
+            gpu.block(weights.blocks[j], gpu.h, cond.mods+(i*layers+j)*4*hidden, rope,
+                      j != 0, j+1 < layers ? &weights.blocks[j+1] : nullptr);
         l0_.launch(finish, patches,1,1, 256,1,1, gpu.h, cond.last+i*hidden, gpu.a, prefix);
         l0_.launch(velocity, 2,(patches+31)/32,1, 64,1,1, gpu.a, weights.out_w, weights.out_b, v, patches);
     }

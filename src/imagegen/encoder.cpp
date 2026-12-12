@@ -59,14 +59,18 @@ std::vector<float> encode(Device& gpu, const SafetensorsStore& encoder, std::spa
     const auto rotate = l0_.get_kernel(gpu.image, "id46_enc_rotate");
     // The FP32 tiled path shares each activation across several output
     // channels. The split-BF16 XMX path changes the reduction and is only
-    // for explicit quality/performance comparisons. All three read the
+    // used in Speed for long prompts or by explicit request. All three read the
     // same cached or streamed INT8 matrices and use the same scratch.
-    static_assert(width % 128 == 0 && kv % 128 == 0 && inner % 128 == 0);
+    static_assert(width % 256 == 0 && kv % 256 == 0 && inner % 256 == 0);
+    // Keep eight adjacent 32-channel tiles together while traversing all
+    // token rows. This preserves the row-major INT8 cache and FP32 order.
+    const bool panel = mode == "tiled" && gpu.encoder_panels;
     ze_kernel_handle_t linear;
     int tile_n, tile_m;
     if (mode == "tiled") {
-        linear = l0_.get_kernel(gpu.image, "id46_enc_linear_tiled");
-        tile_n = 32;
+        linear = panel ? l0_.get_kernel(gpu.image, "id46_enc_linear_panel")
+                       : l0_.get_kernel(gpu.image, "id46_enc_linear_tiled");
+        tile_n = panel ? 256 : 32;
         tile_m = 4;
     } else if (mode == "xmx") {
         linear = l0_.get_kernel(gpu.image, "id46_enc_linear_xmx");
@@ -153,7 +157,10 @@ std::vector<float> encode(Device& gpu, const SafetensorsStore& encoder, std::spa
             throw std::invalid_argument("Qwen3-VL matrix exceeds staging budget");
         auto* w = staged(key+".weight",m.codes,codes);
         auto* s = staged(key+".weight_scale",m.scales,scales);
-        l0_.launch(linear, n/tile_n,(tokens+tile_m-1)/tile_m,1, 64,1,1,
+        const int rows = (tokens+tile_m-1)/tile_m;
+        const int gx = panel ? 8*rows : n/tile_n;
+        const int gy = panel ? n/tile_n : rows;
+        l0_.launch(linear, gx,gy,1, 64,1,1,
                    input, w, s, output, cols, int(output == h), tokens);
     };
     size_t tap = 0;

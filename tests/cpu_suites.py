@@ -77,6 +77,7 @@ SUITES = [
         flags=["-licui18n", "-licuuc"]),
     cpp("test_imagegen_pixels", srcs=["src/safetensors.cpp"], flags=CPU_ONLY),
     cpp("test_imagegen_convrot"),
+    cpp("test_imagegen_packed_cache", flags=PTHREAD),
     cpp("test_imagegen_block", srcs=["src/safetensors.cpp"], flags=CPU_ONLY),
     cpp("test_imagegen_request", srcs=["src/imagegen/request.cpp", "src/imagegen/structured.cpp",
         "src/imagegen/snapback.cpp", "src/imagegen/sampling.cpp", "src/imagegen/prompt.cpp"],

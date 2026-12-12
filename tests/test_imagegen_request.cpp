@@ -22,7 +22,19 @@ void reject(const std::string& object) {
 
 int main() try {
     auto single = parse(R"({"prompt":"雨","seed":"18446744073709551615"})");
-    require(single.encoder_mode == "tiled");
+    require(single.encoder_mode == "tiled" && single.mode.empty());
+    require(parse(R"({"prompt":"x","mode":"speed"})").mode == "speed");
+    require(parse(R"({"prompt":"x","mode":"quality"})").mode == "quality");
+    reject(R"({"prompt":"x","mode":"fast"})");
+    reject(R"({"prompt":"x","mode":null})");
+    reject(R"({"prompt":"x","mode":""})");
+    {
+        char mode[] = "--mode", speed[] = "speed", prompt[] = "--prompt";
+        char* args[] = {mode, speed, prompt, mode};
+        std::string hash;
+        auto rows = read_requests(4,args,hash);
+        require(rows.size()==1 && rows[0].mode=="speed" && rows[0].prompt=="--mode");
+    }
     require(parse(R"({"prompt":"x","encoder_mode":"xmx"})").encoder_mode == "xmx");
     require(parse(R"({"prompt":"x","encoder_mode":"reference"})").encoder_mode == "reference");
     reject(R"({"prompt":"x","encoder_mode":"unknown"})");
@@ -36,7 +48,9 @@ int main() try {
     require(batch.size()==3 && batch[0].seed==9223372036854775807ULL &&
             batch[1].seed==9223372036854775809ULL && batch[1].magic.seed==18446744073709551615ULL &&
             batch[2].seed==single.seed);
-    for (const auto* bad : {R"([{"prompt":"x","seed":18446744073709551616}])",
+    for (const auto* bad : {R"([{"prompt":"x","mode":"quality"},{"prompt":"y","mode":"speed"}])",
+                            R"([{"prompt":"x","mode":"speed"},{"prompt":"y"}])",
+                            R"([{"prompt":"x","seed":18446744073709551616}])",
                             R"([{"prompt":"x","seed":9223372036854775808,"seed":7}])",
                             R"([{"prompt":"x","seed":9.223372036854776e18}])"}) {
         bool rejected = false;

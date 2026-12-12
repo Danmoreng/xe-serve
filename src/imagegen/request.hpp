@@ -10,6 +10,9 @@ namespace xe2::imagegen {
 
 struct Request {
     std::string name = "image", prompt, negative;
+    // A generation process owns a single resident DiT weight layout.
+    std::string mode;
+    bool explicit_encoder = false;
     std::string encoder_mode = "tiled";
     std::uint64_t seed = 0;
     SamplingOptions sampling;

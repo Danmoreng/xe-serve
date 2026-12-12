@@ -28,6 +28,10 @@ int integer(const JsonVal& value) {
     require(value.is_int && std::abs(number(value)) <= 1000000, "integer out of range");
     return int(value.i64);
 }
+std::string checked_mode(std::string_view mode) {
+    require(mode == "quality" || mode == "speed", "mode must be quality or speed");
+    return std::string(mode);
+}
 bool boolean(const JsonVal& value) {
     require(value.type == JsonVal::Bool, "expected boolean");
     return value.b;
@@ -71,7 +75,7 @@ JsonVal cli_fields(int count, char** args) {
     auto fields = proto::jv_obj();
     static const std::set<std::string> strings{
         "seed","magic_seed","magic_lora","name","prompt","prompt_file","negative","sampler","scheduler","mask","mask_channel","noise_mask","init",
-        "encoder_mode"
+        "mode","encoder_mode"
     };
     for (int i = 0; i < count; ++i) {
         std::string key = args[i];
@@ -115,7 +119,9 @@ Request parse_request(const JsonVal& fields, const fs::path& base) {
         else if (key == "prompt_file") r.prompt = read_input(base / string_value(v));
         else if (key == "structured") r.prompt = structured_prompt(v);
         else if (key == "negative") r.negative = string_value(v);
+        else if (key == "mode") r.mode = checked_mode(string_value(v));
         else if (key == "encoder_mode") {
+            r.explicit_encoder = true;
             r.encoder_mode = string_value(v);
             require(r.encoder_mode == "tiled" || r.encoder_mode == "reference" || r.encoder_mode == "xmx",
                     "encoder_mode must be tiled, reference or xmx");
@@ -180,13 +186,31 @@ Request parse_request(const JsonVal& fields, const fs::path& base) {
 }
 
 std::vector<Request> read_requests(int count, char** args, std::string& jobs_hash) {
+    // Keep --mode out of the jobs digest so the very same workload can
+    // be compared in either precision. Never scan free-form prompt values.
+    std::string mode;
+    if (count == 4 && std::string_view(args[0]) == "--mode" && std::string_view(args[2]) == "--jobs") {
+        mode = checked_mode(args[1]);
+        args += 2;
+        count -= 2;
+    } else if (count == 4 && std::string_view(args[0]) == "--jobs" && std::string_view(args[2]) == "--mode") {
+        mode = checked_mode(args[3]);
+        count -= 2;
+    }
     if (count != 2 || std::string_view(args[0]) != "--jobs") return {parse_request(cli_fields(count,args))};
     const fs::path file(args[1]);
     const auto data = read_input(file);
     Sha256 sha;
     sha.update({reinterpret_cast<const uint8_t*>(data.data()),data.size()});
     jobs_hash = sha256_hex(sha.finish());
-    return parse_jobs(data,file.parent_path());
+    auto jobs = parse_jobs(data,file.parent_path());
+    if (!mode.empty()) {
+        for (auto& job : jobs) {
+            require(job.mode.empty() || job.mode == mode, "conflicting mode in jobs file");
+            job.mode = mode;
+        }
+    }
+    return jobs;
 }
 
 std::vector<Request> parse_jobs(const std::string& data, const fs::path& base) {
@@ -209,6 +233,7 @@ std::vector<Request> parse_jobs(const std::string& data, const fs::path& base) {
             field = proto::jv_str(std::to_string(value.get<uint64_t>()));
         }
         result.push_back(parse_request(fields,base));
+        require(result.front().mode == result.back().mode, "all jobs must use one mode");
     }
     return result;
 }

@@ -117,7 +117,7 @@ struct Workspace {
         const uint64_t weights = expanded.at("retained_dit_bytes").i64 + expanded.at("evicted_dit_bytes").i64;
         // Allow both directions of the VAE, its im2col tile, staging, partial
         // spatial sums, long-caption and noise workspaces, and rotary tables.
-        expected = profile.at("reserve_bytes").i64 + weights + 3*frame + uint64_t(rows)*hidden*10 +
+        expected = profile.at("reserve_bytes").i64 + weights + silu_table_bytes + 3*frame + uint64_t(rows)*hidden*10 +
                    2*taps + 640ULL*1024*1024 + branches*(mods+uint64_t(refs+2048)*hidden*2+rows*1024ULL);
         check(largest <= uint64_t(profile.at("max_alloc_bytes").i64) &&
               expected <= uint64_t(profile.at("device_bytes").i64), "dynamic request exceeds device memory profile");
@@ -389,6 +389,7 @@ std::string describe(const Request& r, const Tokens& ids, const Tokens& negative
       << ",\"negative_token_ids\":" << (negative.empty()?"null":array(negative))
       << ",\"noise_sha256\":" << json_escape(hash_bytes(draw.data(),draw.size()*4))
       << ",\"sigmas\":" << array(r.schedule.sigmas) << ",\"eval_sigmas\":" << array(r.schedule.eval_sigmas);
+    if (!r.mode.empty()) s << ",\"render_mode\":" << json_escape(r.mode);
     if (!r.magic_lora.empty())
         s << ",\"original_prompt\":" << json_escape(r.original_prompt)
           << ",\"magic_seed\":" << r.magic.seed;
@@ -412,9 +413,24 @@ std::string rgb_hash(const Image& image) {
 int generate(const fs::path& manifest, const std::string& kernels, const fs::path& output,
              std::vector<Request> jobs, const std::string& jobs_hash, bool preview) {
     const auto begin = Clock::now();
-    if (!preview) check_output(output);
+    check(!jobs.empty(), "missing image jobs");
+    const auto& mode = jobs.front().mode;
+    const bool speed = mode == "speed";
+    bool qkv_int8 = speed;
+    // Explicit mode wins over the older QKV-only experiment.
+    if (!preview) {
+        check_output(output);
+        if (const auto* legacy = std::getenv("XE_IMAGEGEN_QKV_INT8"); legacy && mode.empty()) {
+            check(std::string_view(legacy) == "0" || std::string_view(legacy) == "1",
+                  "XE_IMAGEGEN_QKV_INT8 must be 0 or 1");
+            qkv_int8 = *legacy == '1';
+        }
+    }
+    const char* cache_dir = speed ? std::getenv("XE_IMAGEGEN_PACKED_CACHE") : nullptr;
+    check(!cache_dir || *cache_dir, "expected a private packed cache directory");
     const auto base = fs::canonical(manifest).parent_path();
-    const auto doc = JsonParser::parse_document(read_input(manifest),true);
+    const auto manifest_text = read_input(manifest);
+    const auto doc = JsonParser::parse_document(manifest_text,true);
     const Format format(base/"tokenizer");
     Workspace ws;
     for (auto& job : jobs) ws.include(job);
@@ -444,6 +460,9 @@ int generate(const fs::path& manifest, const std::string& kernels, const fs::pat
             rewrite_ms += elapsed_ms(start);
         }
         auto ids = tokens(job.prompt);
+        // Long prompts amortize the split-BF16 encoder. Preserve explicit
+        // encoder selection and the FP32 reduction order in Quality.
+        if (speed && !job.explicit_encoder && ids.size() >= 128) job.encoder_mode = "xmx";
         auto negative = !job.needs_negative() ? Tokens{} : tokens(job.negative);
         if (!job.reference.empty())
             check(ids.size()>3 && (negative.empty() || negative.size()>3),"reference conditioning requires a text prefix");
@@ -453,6 +472,8 @@ int generate(const fs::path& manifest, const std::string& kernels, const fs::pat
     }
     if (preview) return 0;
     const auto inventory = plan(manifest);
+    check(inventory.at("manifest_sha256").as_str() == hash_bytes(manifest_text.data(),manifest_text.size()),
+          "manifest changed during preflight");
     check(inventory.at("precision").as_str() == "int8_convrot","requires INT8 ConvRot checkpoints");
     ws.admit(doc.at("profile"), inventory.at("bf16_expanded"));
     if (!created) check(fs::create_directories(output),"cannot create run directory");
@@ -464,6 +485,21 @@ int generate(const fs::path& manifest, const std::string& kernels, const fs::pat
     gpu.prepared_mods = true;
     auto& runtime = gpu.l0_;
     check(runtime.device_id_ == 0xe223 && runtime.total_vram_bytes_ >= ws.expected,"requires an admitted B70");
+    // This is a process-wide precision choice. The conservative BF16
+    // admission profile stays in force, including the encoder cache check.
+    if (qkv_int8) {
+        auto tiers = runtime.load_module(kernels, "qwen4_i8_tiers");
+        gpu.qkv_quant = runtime.get_kernel(gpu.image, "id46_qkv_quant");
+        gpu.qkv_prefill = runtime.get_kernel(tiers, "qwen4_i8_row_w8a8_prefill");
+        if (speed) {
+            gpu.gu_w8 = runtime.get_kernel(gpu.image, "id46_gu_w8");
+            gpu.down_quant = runtime.get_kernel(gpu.image, "id46_down_quant");
+            if (gpu.norm_bridge && !std::getenv("XE_IMAGEGEN_NO_QUANT_FUSION"))
+                gpu.norm_quant = runtime.get_kernel(gpu.image, "id46_norm_quant");
+            if (gpu.shared_attention && !std::getenv("XE_IMAGEGEN_NO_FAST_ATTN"))
+                gpu.speed_attention = runtime.get_kernel(gpu.image, "id46_attention_speed");
+        }
+    }
     // Retain only the 36 INT8 language blocks for a multi-image session.
     // 6,951,997,152 bytes including metadata at the pinned revision.
     constexpr uint64_t cache_budget = 7000000000;
@@ -481,13 +517,18 @@ int generate(const fs::path& manifest, const std::string& kernels, const fs::pat
         check(parts.size() == 1,"expected one checkpoint per component");
         store.open_file((base/parts[0].at("path").as_str()).string());
     };
+    std::optional<PackedCache> cache;
+    if (cache_dir) cache.emplace(cache_dir,doc.at("components").at("dit").arr.at(0).at("sha256").as_str());
     std::optional<Resident> weights;
     std::optional<Decoder> decoder;
     Context positive,negative;
     LastVaeInput vae_input;
     std::ostringstream report;
+    const auto* render_mode = speed ? "speed" : qkv_int8 ? "qkv_only" : "quality";
+    const auto* precision = speed ? "int8_convrot_dit_w8a8" : gpu.qkv_prefill ? "int8_convrot_qkv_w8a8_other_bf16" : "int8_convrot_to_bf16";
     report << std::setprecision(10) << "{\"mode\":\"generate\",\"device\":" << json_escape(runtime.device_name_)
-           << ",\"precision\":\"int8_convrot_to_bf16\",\"manifest_sha256\":" << json_escape(inventory.at("manifest_sha256").as_str())
+           << ",\"render_mode\":" << json_escape(render_mode)
+           << ",\"precision\":" << json_escape(precision) << ",\"manifest_sha256\":" << json_escape(inventory.at("manifest_sha256").as_str())
            << ",\"jobs_sha256\":" << json_escape(jobs_hash) << ",\"preflight_ms\":" << preflight_ms
            << ",\"magic_prompt_ms\":" << rewrite_ms << ",\"device_setup_ms\":" << device_ms << ",\"tokenizer_load_ms\":" << tokenizer_ms
            << ",\"input_image_sha256\":" << input_hashes
@@ -520,7 +561,19 @@ int generate(const fs::path& manifest, const std::string& kernels, const fs::pat
         if (job.evaluates_negative()) negative.prepare(gpu,ws,encoder,dit,neg,images.refs,job);
         else negative.clear(gpu);
         const auto load = Clock::now();
-        if (!weights) weights.emplace(gpu,dit,nullptr);
+        if (!weights) {
+            weights.emplace(gpu,dit,nullptr,cache ? &*cache : nullptr);
+            if (gpu.qkv_prefill) {
+                // Both allocations are smaller than the admitted QKV arena.
+                // Allocate only after the compressed weights have replaced the
+                // BF16 copies. All 34 layers and both branches reuse this pair.
+                constexpr uint64_t saved = uint64_t(layers)*3*hidden*(hidden-sizeof(float));
+                const size_t stride = speed ? ffn : hidden;
+                check(uint64_t(ws.rows)*(stride+sizeof(float)) <= saved, "INT8 scratch exceeds budget");
+                gpu.activation_codes = runtime.alloc_device(size_t(ws.rows)*stride);
+                gpu.activation_scales = runtime.alloc_device(size_t(ws.rows)*sizeof(float));
+            }
+        }
         const auto load_ms = elapsed_ms(load);
         const auto sample = Clock::now();
         uint64_t loop_uploads = 0;
@@ -556,6 +609,18 @@ int generate(const fs::path& manifest, const std::string& kernels, const fs::pat
             << ",\"decode_ms\":" << decode_ms << ",\"post_ms\":" << post_ms << ",\"png_ms\":" << png_ms
             << ",\"through_png_s\":" << through_png_s << ",\"in_loop_upload_bytes\":" << loop_uploads
             << ",\"packed_dit\":" << gpu.packed << ",\"shared_attention\":" << gpu.use_shared_attention(gpu.rows)
+            << ",\"fused_ffn\":" << bool(gpu.gu_w8 || gpu.packed_swiglu) << ",\"fused_norm\":" << bool(gpu.norm_bridge) << ",\"block_rope\":" << gpu.block_rope
+            << ",\"qkv_int8\":" << bool(gpu.qkv_prefill) << ",\"ffn_int8\":" << speed
+            << ",\"silu_table\":" << bool(gpu.silu_values)
+            << ",\"norm_quant\":" << bool(gpu.norm_quant)
+            << ",\"fast_attention\":" << bool(gpu.speed_attention && gpu.use_shared_attention(gpu.rows))
+            << ",\"fast_attention_positive\":" << bool(gpu.speed_attention &&
+                gpu.use_shared_attention(positive.prefix + int(draw.size()/128)))
+            << ",\"fast_attention_negative\":" << bool(gpu.speed_attention && job.evaluates_negative() &&
+                gpu.use_shared_attention(negative.prefix + int(draw.size()/128)))
+            << ",\"packed_cache_hits\":" << (!index && cache ? cache->hits() : 0)
+            << ",\"packed_cache_misses\":" << (!index && cache ? cache->misses() : 0)
+            << ",\"encoder_panels\":" << (gpu.encoder_panels && job.encoder_mode == "tiled")
             << ",\"cached_upload_bytes\":" << gpu.stream.cached_bytes()-cached_before
             << ",\"peak_device_bytes\":" << runtime.image_peak_bytes_
             << ",\"h2d_bytes\":" << runtime.image_h2d_bytes_-up << ",\"d2h_bytes\":" << runtime.image_d2h_bytes_-down << '}';

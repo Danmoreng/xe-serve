@@ -39,6 +39,32 @@ def reports():
 
 
 class Comparison(unittest.TestCase):
+    def test_native_render_modes(self):
+        _, native, comfy = reports()
+        self.assertEqual(comparison.match(native, comfy), "quality")
+        for mode, precision, qkv, ffn in (
+                ("quality", "int8_convrot_to_bf16", False, False),
+                ("speed", "int8_convrot_dit_w8a8", True, True),
+                ("qkv_only", "int8_convrot_qkv_w8a8_other_bf16", True, False)):
+            run = dict(native, render_mode=mode, precision=precision)
+            row = dict(native["results"][0], qkv_int8=qkv, ffn_int8=ffn)
+            with self.subTest(mode=mode):
+                for case in (row, dict(row, render_mode=mode)):
+                    self.assertEqual(comparison.match(dict(run, results=[case]), comfy), mode)
+                for bad in (dict(row, render_mode="speed" if mode == "quality" else "quality"),
+                            dict(row, qkv_int8=not qkv), dict(row, ffn_int8=not ffn),
+                            dict(row, qkv_int8=int(qkv)), dict(row, ffn_int8=int(ffn))):
+                    with self.assertRaises(ValueError):
+                        comparison.match(dict(run, results=[bad]), comfy)
+        for bad in (dict(native, render_mode="unknown"), dict(native, precision=None),
+                    dict(native, render_mode="quality", precision="int8_convrot_dit_w8a8")):
+            with self.assertRaises(ValueError):
+                comparison.match(bad, comfy)
+        native["results"].append(dict(native["results"][0], name="other", qkv_int8=True))
+        comfy["results"].append(dict(comfy["results"][0], name="other"))
+        with self.assertRaisesRegex(ValueError, "inconsistent QKV precision"):
+            comparison.match(native, comfy)
+
     def test_interleaved_repeats(self):
         _, native, comfy = reports()
         pairs = []
@@ -351,9 +377,40 @@ class Comparison(unittest.TestCase):
                 rgb.save(root / name)
 
     @unittest.skipUnless(IMAGE_DEPS, "reference Python needed for PNG checks")
+    def test_mode_exports(self):
+        from PIL import Image
+        _, native, comfy = reports()
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            image = Image.linear_gradient("L").convert("RGB")
+            for kind, run in (("native", native), ("comfy", comfy)):
+                (root / kind).mkdir()
+                row = run["results"][0]
+                image.save(root / kind / row["png"])
+                row["rgb_sha256"] = hashlib.sha256(image.tobytes()).hexdigest()
+            ref.write_json(root / "comfy/report.json", comfy)
+            for mode, label in (("quality", "Quality · BF16"), ("speed", "Speed · INT8")):
+                native.update(render_mode=mode)
+                native["results"][0].update(render_mode=mode, qkv_int8=mode == "speed", ffn_int8=mode == "speed")
+                ref.write_json(root / "native/report.json", native)
+                embedded = {}
+                doc = comparison.compare(root/"native", root/"comfy", root/"out", embedded=embedded)
+                pair, = doc["results"]
+                self.assertEqual(doc["render_mode"], mode)
+                self.assertEqual(pair["render_mode"], mode)
+                self.assertIs(pair["qkv_int8"], mode == "speed")
+                self.assertIs(pair["ffn_int8"], mode == "speed")
+                self.assertIn(label, comparison.html(doc))
+                self.assertIn(label, "".join(comparison.page_parts(doc, embedded)))
+
+    @unittest.skipUnless(IMAGE_DEPS, "reference Python needed for PNG checks")
     def test_cli_and_digests(self):
         from PIL import Image, PngImagePlugin
         job, native, comfy = reports()
+        native["precision"] = "int8_convrot_qkv_w8a8_other_bf16"
+        with self.assertRaisesRegex(ValueError, "inconsistent QKV precision"):
+            comparison.match(native, comfy)
+        native["results"][0]["qkv_int8"] = True
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)
             jobs = root / "input.json"
@@ -390,6 +447,11 @@ class Comparison(unittest.TestCase):
             self.assertEqual(pair["identical_rgb_fraction"], 65535/65536)
             self.assertEqual(report["timings"]["all"]["speedup"], 2.)
             page = (out / "index.html").read_text()
+            self.assertEqual(report["render_mode"], "qkv_only")
+            self.assertEqual(pair["render_mode"], "qkv_only")
+            self.assertFalse(pair["ffn_int8"])
+            self.assertTrue(pair["qkv_int8"])
+            self.assertIn("Experimental INT8 QKV", page)
             self.assertIn("18446744073709551615", page)
             self.assertIn("../native/a%20%231.png", page)
             self.assertIn("Identical RGB pixels · Native vs ComfyUI", page)

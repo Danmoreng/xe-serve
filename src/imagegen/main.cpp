@@ -35,6 +35,9 @@ static int run_block(BlockFixture& f, const std::string& dir, int repeats, bool 
             device.transferred += t.nbytes;
         } else dev[name] = device.upload(f.store, t);
     }
+    // Build the SiLU table before recording. Otherwise every graph
+    // replay would repeat this one-time setup inside the timed block.
+    if (device.packed_swiglu) device.silu_table();
     l0_.sync();
     const double staging = elapsed_ms(start);
     auto dispatch = [&] {
@@ -94,7 +97,7 @@ int main(int argc, char** argv) try {
         for (auto name : sampler_names) std::cout << ' ' << name;
         std::cout << "\nSchedulers";
         for (auto name : scheduler_names) std::cout << ' ' << name;
-        std::cout << "\nText encoder modes tiled reference xmx\n";
+        std::cout << "\nText encoder modes tiled reference xmx\nGeneration modes quality (default) speed\n";
         return 0;
     }
     if (cmd == "structured" && argc == 3) {
@@ -134,8 +137,8 @@ int main(int argc, char** argv) try {
         BlockFixture fixture(argv[2]);
         return run_block(fixture, argv[3], count, argc == 6);
     }
-    std::cerr << "usage: xe-imagegen generate MANIFEST KERNEL_DIR NEW_DIR --prompt TEXT [--seed N] [--width W --height H]\n"
-                 "       xe-imagegen generate MANIFEST KERNEL_DIR NEW_DIR --jobs FILE.json\n"
+    std::cerr << "usage: xe-imagegen generate MANIFEST KERNEL_DIR NEW_DIR --prompt TEXT [--mode quality|speed] [--seed N] [--width W --height H]\n"
+                 "       xe-imagegen generate MANIFEST KERNEL_DIR NEW_DIR --jobs FILE.json [--mode quality|speed]\n"
                  "       xe-imagegen inspect MANIFEST --prompt-file TEXT_FILE [--sampler NAME --scheduler NAME --steps N]\n"
                  "       xe-imagegen magic MANIFEST KERNEL_DIR LORA NEW_DIR --prompt TEXT [--image FILE]\n"
                  "       xe-imagegen snapback EDIT.png REFERENCE.png NEW.png [--mask FILE --mask-channel red]\n"

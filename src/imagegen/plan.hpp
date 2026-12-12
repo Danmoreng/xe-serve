@@ -12,6 +12,9 @@
 
 namespace xe2::imagegen {
 
+// One BF16 SiLU result per possible BF16 gate encoding.
+inline constexpr uint64_t silu_table_bytes = (1ULL << 16) * sizeof(uint16_t);
+
 // Inventory and budget checks only. These do not replace a loader's exact
 // tensor mapping, tokenizer validation or device-side allocation checks.
 struct TensorSpec {
