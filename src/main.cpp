@@ -7178,7 +7178,7 @@ static int run_main(int argc, char** original_argv) {
             {model_dir, ngram_table_path, env("XE_LORA"), env("XE_MTP_WEIGHTS"), loop_dir,
              vision_weights_path, dflash_dir, dflash_vocab_map, kernel_dir},
             {XE_SERVE_VERSION, XE_SERVE_BUILD_COMMIT, env("XE_LORA_SCALE"), env("XE_LOOP_ZERO_GATES"),
-             env("XE_BF16_HC"), env("XE_MOE_CPU_COLD"), env("XE_DF_KV_INT8"), env("XE_DFLASH_TP"),
+             env("XE_MOE_CPU_COLD"), env("XE_DF_KV_INT8"), env("XE_DFLASH_TP"),
              env("XE_DFLASH_W4"), env("XE_DFLASH_BF16"), env("XE_DFLASH_INGEST_BF16"),
              std::to_string(tp_prefill_int8), std::to_string(force_spirv)});
     };

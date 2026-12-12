@@ -251,12 +251,22 @@ inline NvmePrefixCliOptions resolve_nvme_prefix_cli(
 inline std::string q4_nvme_source_tag(const std::vector<std::string>& sources,
                                       const std::vector<std::string>& settings) {
     namespace fs = std::filesystem;
-    std::string tag = "q4-sources-v1";
+    std::string tag = "q4-sources-v2";
     auto add = [&](const std::string& value) {
         tag += std::to_string(value.size()) + ":" + value;
     };
     add(std::to_string(settings.size()));
     for (const auto& value : settings) add(value);
+    // Hyper-Connections feed every layer's cached state. Both quantization
+    // and the projection/reduction path can affect those rows. Preserve the
+    // distinction between unset and explicitly disabled (e.g. XE_HC_FAST).
+    for (const char* name : {"XE_BF16_HC", "XE_HC_W8A8", "XE_LEGACY_W8A8_HC",
+                             "XE_HC_FAST", "XE_HC_ROT_FUSE", "XE_HC_SK8", "XE_HC_SK4_M8",
+                             "XE_NO_HC_SK4_M8", "XE_HC_PRE_M_SUB", "XE_HC_PRE_S16_MAX_M",
+                             "XE_NO_HC_PRE_V2", "XE_HC_DOWN_N64", "XE_NO_HC_UP_V2"}) {
+        const char* value = std::getenv(name);
+        add(value ? std::string(name) + "=" + value : name);
+    }
     for (const auto& source : sources) {
         if (source.empty()) { add(""); continue; }
         const auto root = fs::canonical(source);
@@ -963,6 +973,15 @@ private:
     // On-disk index protected by index_mu_
     mutable std::mutex index_mu_;
     std::unordered_map<std::string, IndexEntry> index_;
+    // Incompatible snapshots still consume the directory quota. They never
+    // receive hits, so startup mtime order is sufficient for their entire life.
+    // Keep them out of the lookup index and Cache-Miss Inspector.
+    struct InactiveFile {
+        std::string path;
+        uint64_t disk_bytes;
+        uint64_t lru_tick;
+    };
+    std::deque<InactiveFile> inactive_;
     uint64_t cur_disk_bytes_ = 0;
     uint64_t lru_tick_ = 0;
     std::vector<DroppedRecord> dropped_;
@@ -1199,36 +1218,43 @@ private:
         return st_code;
     }
 
+    // Failed removals must not create fictitious free space for the writer.
+    bool remove_file_locked(const auto& file) {
+        if (::unlink(file.path.c_str()) != 0 && errno != ENOENT) return false;
+        cur_disk_bytes_ -= file.disk_bytes;
+        return true;
+    }
+
     void evict_lru_locked(uint64_t bytes_needed) {
-        while (!index_.empty() && cur_disk_bytes_ + bytes_needed > cfg_.max_bytes) {
-            auto victim_it = index_.begin();
-            for (auto it = std::next(index_.begin()); it != index_.end(); ++it) {
-                if (it->second.lru_tick < victim_it->second.lru_tick) {
-                    victim_it = it;
-                }
+        while (cur_disk_bytes_ > cfg_.max_bytes - bytes_needed) {
+            auto oldest = std::min_element(index_.begin(), index_.end(), [](const auto& a, const auto& b) {
+                return a.second.lru_tick < b.second.lru_tick;
+            });
+            if (!inactive_.empty() &&
+                (oldest == index_.end() || inactive_.front().lru_tick < oldest->second.lru_tick)) {
+                if (!remove_file_locked(inactive_.front())) break;
+                inactive_.pop_front();
+            } else {
+                if (oldest == index_.end() || !remove_file_locked(oldest->second)) break;
+                const auto& victim = oldest->second;
+                remember_dropped_locked(DroppedRecord{
+                    victim.token_hash_64, victim.token_count, victim.has_mtp, victim.has_dflash,
+                    victim.gdn_state_dtype, "tier3_evicted_by_quota"});
+                index_.erase(oldest);
             }
-            const IndexEntry victim = victim_it->second;
-            ::unlink(victim.path.c_str());
-            cur_disk_bytes_ = (cur_disk_bytes_ >= victim.disk_bytes)
-                ? (cur_disk_bytes_ - victim.disk_bytes) : 0;
-            remember_dropped_locked(DroppedRecord{
-                victim.token_hash_64, victim.token_count, victim.has_mtp, victim.has_dflash,
-                victim.gdn_state_dtype, "tier3_evicted_by_quota"});
-            index_.erase(victim_it);
             tier3_evictions_.fetch_add(1, std::memory_order_relaxed);
         }
     }
 
     void startup_scan() {
         namespace fs = std::filesystem;
-        std::error_code ec;
         std::vector<std::pair<int64_t, IndexEntry>> discovered;
 
-        for (const auto& dir_ent : fs::directory_iterator(cfg_.dir, ec)) {
-            if (ec) break;
+        // A partial scan would leave the writer with an understated quota.
+        for (const auto& dir_ent : fs::directory_iterator(cfg_.dir)) {
             const std::string name = dir_ent.path().filename().string();
             const std::string full = dir_ent.path().string();
-            if (!fs::is_regular_file(dir_ent.symlink_status(ec))) continue;
+            if (!fs::is_regular_file(dir_ent.symlink_status())) continue;
             if (nvme_prefix_detail::cache_filename(name, true)) {
                 if (::unlink(full.c_str()) == 0) ++startup_tmp_cleaned_;
                 continue;
@@ -1239,8 +1265,9 @@ private:
             uint64_t file_size = 0;
             const NvmeLoadStatus st = read_header_only(full, hdr, file_size);
             if (st != NvmeLoadStatus::Ok) {
-                // Structurally corrupt file: remove fail-closed.
-                if (st != NvmeLoadStatus::IoError) ::unlink(full.c_str());
+                if (st == NvmeLoadStatus::IoError)
+                    throw std::runtime_error("Cannot read XEP3 header: " + full);
+                // A filename alone does not establish ownership.
                 tier3_corrupt_rejects_.fetch_add(1, std::memory_order_relaxed);
                 continue;
             }
@@ -1249,10 +1276,6 @@ private:
                 *q4_kv_quant_from_wire(hdr.kv_k_quant),
                 *q4_kv_quant_from_wire(hdr.kv_v_quant)
             };
-            // Leave valid files belonging to another model or KV layout untouched (fail-closed ignore).
-            if (hdr.model_identity_hash != cfg_.model_identity_hash || file_layout != cfg_.kv_layout) {
-                continue;
-            }
 
             struct stat fst{};
             int64_t mtime_ns = 0;
@@ -1283,17 +1306,24 @@ private:
                   [](const auto& a, const auto& b) { return a.first < b.first; });
         std::lock_guard<std::mutex> lk(index_mu_);
         for (auto& [_, ie] : discovered) {
+            cur_disk_bytes_ += ie.disk_bytes;
             if (ie.disk_bytes > cfg_.max_bytes) {
-                ::unlink(ie.path.c_str());
+                if (!remove_file_locked(ie))
+                    throw std::runtime_error("Cannot remove oversized XEP3 snapshot: " + ie.path);
                 tier3_evictions_.fetch_add(1, std::memory_order_relaxed);
                 continue;
             }
             ie.lru_tick = ++lru_tick_;
-            cur_disk_bytes_ += ie.disk_bytes;
+            if (ie.model_identity_hash != cfg_.model_identity_hash || ie.kv_layout != cfg_.kv_layout) {
+                inactive_.push_back({std::move(ie.path), ie.disk_bytes, ie.lru_tick});
+                continue;
+            }
             std::string k = ie.key;
             index_[std::move(k)] = std::move(ie);
         }
         evict_lru_locked(0);
+        if (cur_disk_bytes_ > cfg_.max_bytes)
+            throw std::runtime_error("Cannot enforce XEP3 directory quota: " + cfg_.dir);
     }
 
     bool write_entry_to_disk(const std::string& key, const Q4PrefixEntry& entry) {
@@ -1899,13 +1929,10 @@ public:
 
                 // Fail-closed: unlink & remove corrupt/invalid files, never crash or DMA garbage.
                 if (status != NvmeLoadStatus::TokenMismatch && status != NvmeLoadStatus::ImageMismatch) {
-                    ::unlink(cand.path.c_str());
                     {
                         std::lock_guard<std::mutex> lk(index_mu_);
                         auto it = index_.find(cand.key);
-                        if (it != index_.end()) {
-                            cur_disk_bytes_ = (cur_disk_bytes_ >= it->second.disk_bytes)
-                                ? (cur_disk_bytes_ - it->second.disk_bytes) : 0;
+                        if (it != index_.end() && remove_file_locked(it->second)) {
                             index_.erase(it);
                         }
                         remember_dropped_locked(DroppedRecord{
@@ -2027,8 +2054,8 @@ public:
         s.max_disk_bytes           = cfg_.max_bytes;
         {
             std::lock_guard<std::mutex> lk(index_mu_);
-            s.cur_disk_bytes = cur_disk_bytes_;
-            s.entry_count    = index_.size();
+            s.cur_disk_bytes = cur_disk_bytes_; // All managed revisions and layouts.
+            s.entry_count    = index_.size();   // Only the active model and layout.
         }
         return s;
     }
@@ -2040,12 +2067,9 @@ public:
         }
         flush();
         std::lock_guard<std::mutex> lk(index_mu_);
-        for (const auto& [_, ie] : index_) {
-            ::unlink(ie.path.c_str());
-        }
-        index_.clear();
+        std::erase_if(index_, [&](const auto& item) { return remove_file_locked(item.second); });
+        std::erase_if(inactive_, [&](const auto& file) { return remove_file_locked(file); });
         dropped_.clear();
-        cur_disk_bytes_ = 0;
     }
 };
 

@@ -733,6 +733,15 @@ static void test_source_identity() {
     };
     CHECK(indexed(identity("1")) == 1);
     CHECK(indexed(identity("0.5")) == 0);
+    for (const char* name : {"XE_HC_W8A8", "XE_LEGACY_W8A8_HC", "XE_BF16_HC", "XE_HC_FAST", "XE_HC_ROT_FUSE"}) {
+        const char* old = std::getenv(name);
+        const std::string saved = old ? old : "";
+        const bool present = old != nullptr;
+        CHECK(::setenv(name, saved == "1" ? "0" : "1", 1) == 0);
+        CHECK(indexed(identity("1")) == 0);
+        CHECK((present ? ::setenv(name, saved.c_str(), 1) : ::unsetenv(name)) == 0);
+        CHECK(indexed(identity("1")) == 1);
+    }
     for (const auto& file : {adapter, ple, weights}) {
         const auto before = identity("1");
         const auto stamp = fs::last_write_time(file);
@@ -747,7 +756,95 @@ static void test_source_identity() {
     CHECK(throws_with([&] { (void)identity("1"); }, "fingerprint"));
 }
 
-// 8. Strict CLI & environment validation
+// 8. All revisions and KV layouts share one budget, but only the current
+// identity can contribute lookup candidates or cache-miss diagnostics.
+static void test_shared_directory_quota() {
+    TempDir td("revisions");
+    NvmePrefixConfig cfg;
+    cfg.dir = td.str();
+    const auto tokens = make_tokens(400, 256);
+    auto prompt = tokens;
+    prompt.push_back(1);
+    const auto snap = make_rich_entry(tokens, cfg.kv_layout, GdnStateDtype::F32, false, false, 0, 1, 16384, 3);
+    const auto bytes = nvme_prefix_detail::estimate_entry_disk_bytes(*snap);
+    cfg.max_bytes = bytes;
+    fs::path previous;
+    for (const int revision : {1, 2, 3, 1}) {
+        cfg.model_identity_hash = revision;
+        NvmePrefixStore store(cfg);
+        CHECK(store.stats().entry_count == 0 && store.list_indexed_paths().empty());
+        CHECK(store.stats().cur_disk_bytes == (previous.empty() ? 0 : bytes));
+        CHECK(!store.find_and_load(prompt, false, false, 0, snap->images, GdnStateDtype::F32, 0));
+        CHECK(store.spill_sync(snap));
+        if (!previous.empty()) {
+            CHECK(!fs::exists(previous));
+            CHECK(store.stats().tier3_evictions == 1);
+        }
+        previous = store.entry_path_for_key(store.make_entry_key(*snap));
+        CHECK(fs::file_size(previous) == bytes);
+        CHECK(store.stats().cur_disk_bytes == bytes && store.stats().entry_count == 1);
+        uint64_t actual = 0;
+        for (const auto& file : fs::directory_iterator(store.config().dir))
+            if (file.path().extension() == ".xep3") actual += file.file_size();
+        CHECK(actual == bytes);
+    }
+
+    // Keep an older BF16 snapshot alongside a new INT8 one. A restart
+    // with a smaller budget must evict the oldest file even if it is active.
+    auto other = cfg;
+    other.kv_layout = Q4KvLayout::symmetric(Q4KvQuant::Int8);
+    const auto packed = make_rich_entry(tokens, other.kv_layout, GdnStateDtype::F32, false, false, 0, 1, 16384, 3);
+    const auto packed_bytes = nvme_prefix_detail::estimate_entry_disk_bytes(*packed);
+    other.max_bytes = packed_bytes + bytes;
+    fs::path packed_path;
+    {
+        NvmePrefixStore store(other);
+        CHECK(store.list_indexed_paths().empty() && store.stats().cur_disk_bytes == bytes);
+        int pos = -1;
+        std::string reason;
+        CHECK(!store.diagnose_miss(prompt, false, false, 0, snap->images, GdnStateDtype::F32, 0, pos, reason));
+        CHECK(store.spill_sync(packed));
+        CHECK(store.stats().cur_disk_bytes == other.max_bytes);
+        packed_path = store.entry_path_for_key(store.make_entry_key(*packed));
+        CHECK(fs::exists(previous) && fs::exists(packed_path));
+    }
+    fs::last_write_time(previous, fs::last_write_time(packed_path) - std::chrono::seconds(10));
+    cfg.max_bytes = packed_bytes;
+    {
+        NvmePrefixStore store(cfg);
+        CHECK(!fs::exists(previous) && fs::exists(packed_path));
+        CHECK(store.stats().tier3_evictions == 1 && store.stats().entry_count == 0);
+        CHECK(store.stats().cur_disk_bytes == packed_bytes);
+        // Make unlink fail even as root. The writer must refuse the next
+        // file while the previous bytes are still on disk.
+        const auto held = packed_path.parent_path() / "held";
+        fs::rename(packed_path, held);
+        fs::create_directory(packed_path);
+        CHECK(store.spill(snap));
+        store.flush();
+        CHECK(store.stats().tier3_spills == 0 && !fs::exists(previous));
+        CHECK(store.stats().cur_disk_bytes == packed_bytes && store.stats().tier3_evictions == 1);
+        store.clear();
+        CHECK(store.stats().cur_disk_bytes == packed_bytes);
+        fs::remove(packed_path);
+        fs::rename(held, packed_path);
+    }
+    // Normal clear removes managed snapshots across identities, preserving
+    // both unrelated names and lookalikes with no matching XEP3 header.
+    const auto lookalike = packed_path.parent_path() / "00000000deadbeef_256.xep3";
+    const auto notes = packed_path.parent_path() / "notes.xep3";
+    for (const auto& path : {lookalike, notes}) std::ofstream(path) << "keep";
+    cfg.max_bytes = other.max_bytes;
+    NvmePrefixStore store(cfg);
+    CHECK(store.spill_sync(snap));
+    CHECK(store.stats().cur_disk_bytes == cfg.max_bytes);
+    store.clear();
+    CHECK(!fs::exists(previous) && !fs::exists(packed_path));
+    CHECK(store.stats().entry_count == 0 && store.stats().cur_disk_bytes == 0);
+    CHECK(fs::file_size(lookalike) == 4 && fs::file_size(notes) == 4);
+}
+
+// 9. Strict CLI & environment validation
 static void test_cli_and_env_validation() {
     // Default OFF when unset.
     {
@@ -825,7 +922,8 @@ int main() {
     SECTION("LRU disk quota enforcement, oversized refusal & stale .tmp.* cleanup on startup",
             test_lru_quota_and_tmp_cleanup);
     SECTION("Scoped cleanup and exclusive writer lifetime", test_directory_isolation);
-    SECTION("Restart across LoRA, PLE and checkpoint changes", test_source_identity);
+    SECTION("Restart across LoRA, PLE, HC and checkpoint changes", test_source_identity);
+    SECTION("Shared directory quota across revisions and KV layouts", test_shared_directory_quota);
     SECTION("Strict CLI & env validation (--prefix-cache-nvme-dir / --prefix-cache-nvme-gb)",
             test_cli_and_env_validation);
 

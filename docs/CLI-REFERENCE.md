@@ -63,11 +63,13 @@ This reference covers the user-facing `xe-serve` command line. Values and defaul
 | `--prefix-cache` / `--no-prefix-cache` | default enabled | Enable or disable Tier-2 prefix caching (also enables Gemma-4 Tier-2 COW host cache by default when no drafter is active). |
 | `--prefix-cache-mb <0..262144>` | auto | Explicit host-memory cap in MiB. When at least `8 GiB` is available, auto means up to `4096 MiB`, capped at `25%` of `MemAvailable`; explicit values are also capped to `25%` of `MemAvailable`. Below `8 GiB` available, the Tier-2 host cache budget is `0`. |
 | `--prefix-cache-nvme-dir <dir>` | off | Qwen4 MoE Tier-3 NVMe prefix spillover. Each server needs its own directory. A locked `xe-serve-xep3-v1/` subdirectory holds snapshots (`XEP3 v1`, `O_DIRECT` with buffered fallback, dual CRC32C). Cannot combine with `--no-prefix-cache`. Env: `XE_PREFIX_CACHE_NVME_DIR`. |
-| `--prefix-cache-nvme-gb <1..4096>` | default `32` | Max disk quota in GiB for Tier-3 NVMe prefix cache. Env: `XE_PREFIX_CACHE_NVME_GB`. |
+| `--prefix-cache-nvme-gb <1..4096>` | default `32` | Shared GiB limit for all managed snapshots in the directory, across model revisions and KV layouts. Env: `XE_PREFIX_CACHE_NVME_GB`. |
 | `--vram-cap <GiB>` | uncapped | Simulate a smaller hard VRAM capacity for fit testing. Must be positive on the CLI. |
 | `--vram-reserve-mb <128..16384>` | default `1024` | Driver/runtime VRAM headroom used by allocation and auto-sizing; strict integer parsing. |
 
-**NVMe cache upgrades.** Files from older versions directly under the selected directory stay untouched and no longer load. On restart, reuse requires matching KV layout, state dtype and model identity. The identity includes input paths, Linux device and inode numbers, sizes, nanosecond change and modification times, and inference settings such as the LoRA scale. This avoids rereading the entire checkpoint. Use a fresh cache directory after restoring filesystems or changing inputs on storage that cannot reliably distinguish file revisions.
+**NVMe cache upgrades.** Files from older versions directly under the selected directory stay untouched and no longer load. On restart, reuse requires matching KV layout, state dtype and model identity. The identity includes input paths, Linux device and inode numbers, sizes, nanosecond change and modification times, and inference settings such as the LoRA scale and Hyper-Connection precision (`XE_HC_W8A8`, `XE_LEGACY_W8A8_HC`, `XE_BF16_HC`). This avoids rereading the entire checkpoint. Use a fresh cache directory after restoring filesystems or changing inputs on storage that cannot reliably distinguish file revisions.
+
+**Disk usage.** The server checks the shared limit on startup and before each spill. It orders snapshots by modification time on restart and updates recency on reuse during serving. Snapshots from other models or KV layouts count toward disk usage and can be evicted or cleared, even when the current model has zero indexed entries. Only files with valid XEP3 headers and matching names in the managed subdirectory join this pool. A change to the identity format causes a cold start.
 
 ## Speculative decoding
 
