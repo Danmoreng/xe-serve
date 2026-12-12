@@ -9,7 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Fixed
-- `tools/xe_release_bench.py` now counts streamed tokens from server usage, rejects incomplete streams and checks for prefill overlap and actual prefix hits. Public reports retain the measured machine's metadata, label VRAM-cap simulations, omit greedy throughput and exclude raw errors.
+- `tools/xe_release_bench.py` now counts streamed tokens from server usage, validates text and finish reasons and checks for prefill overlap and actual prefix hits. Missing server decode rates and unobserved SSE gaps stay unavailable. Public reports retain the measured machine's metadata, label VRAM-cap simulations, omit greedy throughput and exclude raw errors.
 
 ## [0.14.1] - 2026-12-11
 

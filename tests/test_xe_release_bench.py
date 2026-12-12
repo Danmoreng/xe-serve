@@ -75,17 +75,31 @@ def test_stream_usage_and_errors() -> None:
 
     text = {"choices": [{"delta": {"content": "answer"}}]}
     thought = {"choices": [{"delta": {"reasoning_content": "reasoning"}}]}
+    stop = {"choices": [{"delta": {}, "finish_reason": "stop"}]}
+    length = {"choices": [{"delta": {}, "finish_reason": "length"}]}
     usage = {"prompt_tokens": 34, "completion_tokens": 27, "prompt_tokens_details": {"cached_tokens": 33}}
     final = {"choices": [], "usage": usage, "timings": {"predicted_per_second": 120.5}}
     with patch.object(rb.time, "perf_counter", side_effect=[1.0, 1.1, 1.2, 1.3]):
-        r = request(thought, text, final, "[DONE]")
+        r = request(thought, text, stop, final, "[DONE]")
     assert r["ok"] and (r["prompt_tokens"], r["cached_tokens"], r["completion_tokens"]) == (34, 33, 27)
     assert r["decode_tps"] == 120.5 and r["ttft_ms"] == 100 and r["tbt_max_ms"] == 100
+    # A single coalesced delta followed 1 ms later by [DONE] gives no decode interval.
+    with patch.object(rb.time, "perf_counter", side_effect=[0, 1.1, 1.101]):
+        r = request(text, length, {"usage": dict(usage, completion_tokens=12)}, "[DONE]")
+    assert r["ok"] and r["ttft_ms"] == 1100 and r["decode_tps"] is None and r["tbt_max_ms"] is None
+    r = request(text, stop, final, "[DONE]")
+    assert r["decode_tps"] == 120.5 and r["tbt_p95_ms"] is None
+    r = request(thought, text, stop, dict(final, timings={"predicted_per_second": -1}), "[DONE]")
+    assert r["ok"] and r["decode_tps"] is None and r["tbt_max_ms"] is not None
     for events in (
-        (text, final), (text, "[DONE]"), (text, {"error": {"message": "failed"}}, final, "[DONE]"),
-        (text, "{", final, "[DONE]"), (text, final, final, "[DONE]"), (final, "[DONE]"),
-        (text, {"usage": dict(usage, completion_tokens=True)}, "[DONE]"),
-        (text, {"usage": dict(usage, prompt_tokens_details={"cached_tokens": 35})}, "[DONE]"),
+        (text, stop, final), (text, stop, "[DONE]"), (text, {"error": {"message": "failed"}}, stop, final, "[DONE]"),
+        (text, "{", stop, final, "[DONE]"), (text, stop, final, final, "[DONE]"), (stop, final, "[DONE]"),
+        (text, stop, {"usage": dict(usage, completion_tokens=True)}, "[DONE]"),
+        (text, stop, {"usage": dict(usage, prompt_tokens_details={"cached_tokens": 35})}, "[DONE]"),
+        (text, final, "[DONE]"), (text, stop, text, final, "[DONE]"), (text, stop, length, final, "[DONE]"),
+        (text, {"choices": [{"finish_reason": "error"}]}, final, "[DONE]"),
+        ({"choices": [{"delta": {"content": 42}}]}, stop, final, "[DONE]"),
+        (text, {"choices": [{"delta": {"reasoning_content": []}}]}, stop, final, "[DONE]"),
     ):
         failure = request(*events)
         assert not failure["ok"] and "decode_tps" not in failure, events
@@ -99,6 +113,11 @@ def test_http_scenarios_require_evidence() -> None:
             patch.object(rb, "stream_chat_request") as stream:
         stream.side_effect = [{"ok": True}, {"ok": False, "error": "stream failed"}]
         assert rb.run_serve_concurrent_scenario(*args, 1, 8, *sampling)["status"] == "error"
+        stream.side_effect = [{"ok": True}, {"ok": True, "completion_tokens": 8, "ttft_ms": 42,
+                                           "decode_tps": None, "tbt_p95_ms": None, "tbt_p99_ms": None}]
+        result = rb.run_serve_concurrent_scenario(*args, 1, 8, *sampling)
+        assert result["status"] == "ok" and result["total_tokens"] == 8 and result["aggregate_tps"] > 0
+        assert result["per_slot_tps_median"] is None and result["tbt_p95_ms"] is None
         stream.side_effect = lambda port, prompt, *rest: {
             "ok": True, "first_delta": 1.0, "last_delta": 2.0, "request_start": 3.0}
         assert rb.run_layer_slice_tbt_scenario(*args, 2, *sampling)["status"] == "error"
@@ -128,6 +147,7 @@ def test_comparison_markdown() -> None:
         "scenarios": {
             "S1_serial_sampled": {"status": "ok", "decode_tps_median": 124.2, "prefill_tps_median": 10500.0},
             "S3_dflash_sampled": {"status": "ok", "decode_tps_median": 355.3, "avg_tok_per_step": 4.7},
+            "S5a_serve_plain_concurrent": {"status": "ok", "aggregate_tps": 50.0, "tbt_p95_ms": None},
             "S6a_tbt_stall_default": {"status": "ok", "tbt_p99_ms": 136.2, "tbt_max_ms": 253.7},
             "S7_prefix_cache_return": {"status": "ok", "warm_ttft_ms": 420.0, "ttft_speedup_x": 3.5},
         },
@@ -138,6 +158,7 @@ def test_comparison_markdown() -> None:
     after["vram_and_capacity"]["nvme_prefix_cache_supported"] = True
     after["scenarios"]["S1_serial_sampled"]["decode_tps_median"] = 135.5
     after["scenarios"]["S3_dflash_sampled"]["decode_tps_median"] = 365.6
+    after["scenarios"]["S5a_serve_plain_concurrent"]["tbt_p95_ms"] = 0.0
     after["scenarios"]["S4b_long_k8v4_1m"] = {"status": "ok", "prefill_tps_median": 10260.7, "decode_tps_median": 118.4}
     after["scenarios"]["S6b_tbt_stall_layer_slice2"] = {"status": "ok", "tbt_p99_ms": 15.2, "tbt_max_ms": 71.7}
     after["scenarios"]["S7_prefix_cache_return"] = {"status": "ok", "warm_ttft_ms": 113.0, "ttft_speedup_x": 11.2}
@@ -146,6 +167,8 @@ def test_comparison_markdown() -> None:
     assert "`0.13.0` -> `0.14.0`" in md
     assert "Serial Decode (sampled)" in md
     assert "DFlash-2 Speculative (sampled)" in md
+    assert "p95 SSE gap n/a -> 0.0 ms" in md
+    assert "p95 SSE gap n/a" in rb.build_hardware_report_markdown(before)
     assert "1,048,576" in md
     assert "8.96x faster" in md
     assert "XEP3 v1" in md

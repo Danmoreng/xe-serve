@@ -97,6 +97,11 @@ def percentile(values: List[float], pct: float) -> float:
     return float(s[lo] + (s[hi] - s[lo]) * (k - lo))
 
 
+def fmt_sse_p95(row: Dict[str, Any]) -> str:
+    gap = row.get("tbt_p95_ms")
+    return f"{gap} ms" if gap is not None else "n/a"
+
+
 def parse_version(text: str) -> str:
     m = re.search(r"xe-serve\s+([0-9]+\.[0-9]+\.[0-9]+[^\s]*)", text)
     if m:
@@ -342,6 +347,7 @@ def stream_chat_request(
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout_s)
     status = 0
     chunk_times: List[float] = []
+    finished = False
     usage = None
     timings = {}
     try:
@@ -369,15 +375,27 @@ def stream_chat_request(
                 usage = obj["usage"]
                 timings = obj.get("timings") or {}
             choices = obj.get("choices", [])
-            if not isinstance(choices, list) or (choices and not isinstance(choices[0], dict)):
+            if not isinstance(choices, list) or len(choices) > 1 or (choices and not isinstance(choices[0], dict)):
                 raise ValueError("Invalid SSE choices")
             if choices:
-                delta = choices[0].get("delta") or {}
+                if finished:
+                    raise ValueError("SSE choice after finish")
+                reason = choices[0].get("finish_reason")
+                if reason is not None:
+                    if reason not in ("stop", "length"):
+                        raise ValueError(f"Unexpected SSE finish reason: {reason}")
+                    finished = True
+                delta = choices[0].get("delta", {})
                 if not isinstance(delta, dict):
                     raise ValueError("Invalid SSE delta")
-                if delta.get("content") or delta.get("reasoning_content"):
+                parts = (delta.get("content"), delta.get("reasoning_content"))
+                if any(part is not None and not isinstance(part, str) for part in parts):
+                    raise ValueError("Invalid SSE text")
+                if any(parts):
                     chunk_times.append(time.perf_counter())
         t_end = time.perf_counter()
+        if not finished:
+            raise ValueError("Missing SSE finish reason")
         if not chunk_times:
             raise ValueError("No text or reasoning deltas")
         if not usage or any(type(usage.get(k)) is not int or usage[k] <= 0
@@ -399,8 +417,9 @@ def stream_chat_request(
     # Keep v1 tbt_* field names for compatibility. SSE deltas can merge or hide tokens.
     tbts_ms = [(chunk_times[i] - chunk_times[i - 1]) * 1000.0 for i in range(1, len(chunk_times))]
     decode_tps = timings.get("predicted_per_second") if isinstance(timings, dict) else None
-    if type(decode_tps) not in (float, int) or not math.isfinite(decode_tps) or decode_tps < 0:
-        decode_tps = (comp_toks - 1) / max(1e-6, t_end - chunk_times[0])
+    # The first delta may contain multiple tokens. Only the server knows the decode interval.
+    if type(decode_tps) not in (float, int) or not 0 < decode_tps < math.inf:
+        decode_tps = None
     return {
         "ok": True,
         "status": 200,
@@ -412,11 +431,11 @@ def stream_chat_request(
         "completion_tokens": comp_toks,
         "ttft_ms": round(ttft_ms, 2),
         "total_ms": round((t_end - t_start) * 1000.0, 2),
-        "decode_tps": round(decode_tps, 2),
-        "tbt_p50_ms": round(percentile(tbts_ms, 50), 2),
-        "tbt_p95_ms": round(percentile(tbts_ms, 95), 2),
-        "tbt_p99_ms": round(percentile(tbts_ms, 99), 2),
-        "tbt_max_ms": round(max(tbts_ms), 2) if tbts_ms else 0.0,
+        "decode_tps": round(decode_tps, 2) if decode_tps is not None else None,
+        "tbt_p50_ms": round(percentile(tbts_ms, 50), 2) if tbts_ms else None,
+        "tbt_p95_ms": round(percentile(tbts_ms, 95), 2) if tbts_ms else None,
+        "tbt_p99_ms": round(percentile(tbts_ms, 99), 2) if tbts_ms else None,
+        "tbt_max_ms": round(max(tbts_ms), 2) if tbts_ms else None,
     }
 
 
@@ -571,17 +590,20 @@ def run_serve_concurrent_scenario(
     total_toks = sum(r["completion_tokens"] for r in ok)
     agg_tps = total_toks / wall_s
     parsed = parse_cli_metrics(srv_log)
+    # Keep aggregate throughput even when a slot lacks server timings or SSE gaps.
+    have_rates = all(r["decode_tps"] is not None for r in ok)
+    have_gaps = all(r["tbt_p95_ms"] is not None for r in ok)
     out = {
         "status": "ok",
         "concurrency": concurrency,
         "total_tokens": total_toks,
         "wall_s": round(wall_s, 2),
         "aggregate_tps": round(agg_tps, 2),
-        "per_slot_tps_median": round(statistics.median(r["decode_tps"] for r in ok), 2),
+        "per_slot_tps_median": round(statistics.median(r["decode_tps"] for r in ok), 2) if have_rates else None,
         "ttft_p50_ms": round(percentile([r["ttft_ms"] for r in ok], 50), 1),
         "ttft_p95_ms": round(percentile([r["ttft_ms"] for r in ok], 95), 1),
-        "tbt_p95_ms": round(percentile([r["tbt_p95_ms"] for r in ok], 95), 2),
-        "tbt_p99_ms": round(percentile([r["tbt_p99_ms"] for r in ok], 99), 2),
+        "tbt_p95_ms": round(percentile([r["tbt_p95_ms"] for r in ok], 95), 2) if have_gaps else None,
+        "tbt_p99_ms": round(percentile([r["tbt_p99_ms"] for r in ok], 99), 2) if have_gaps else None,
     }
     if "vram_allocated_gib" in parsed:
         out["vram_allocated_gib"] = parsed["vram_allocated_gib"]
@@ -905,7 +927,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             args.seed,
         )
         scenarios["S5a_serve_plain_concurrent"] = s5a
-        print(f"      -> agg={s5a.get('aggregate_tps')} tok/s | p95 SSE gap={s5a.get('tbt_p95_ms')} ms", flush=True)
+        print(f"      -> agg={s5a.get('aggregate_tps')} tok/s | p95 SSE gap={fmt_sse_p95(s5a)}", flush=True)
 
         if args.dflash and is_qwen4:
             df_c = 8 if (caps["dflash_c16"] and gpu_vram_gib >= 22.0) else (4 if gpu_vram_gib >= 20.0 else 2)
@@ -1110,7 +1132,7 @@ def build_comparison_markdown(before: Dict[str, Any], after: Dict[str, Any]) -> 
         "S5a_serve_plain_concurrent",
         "Concurrent Serve Plain (agg)",
         field="aggregate_tps",
-        note_fn=lambda b, a: f"C={a.get('concurrency', b.get('concurrency', '?'))}, p95 SSE gap {b.get('tbt_p95_ms', '?')} -> {a.get('tbt_p95_ms', '?')} ms",
+        note_fn=lambda b, a: f"C={a.get('concurrency', b.get('concurrency', '?'))}, p95 SSE gap {fmt_sse_p95(b)} -> {fmt_sse_p95(a)}",
     )
     add_tps_row(
         "S5b_serve_dflash_concurrent",
@@ -1455,7 +1477,7 @@ def build_hardware_report_markdown(receipt: Dict[str, Any]) -> str:
     _add_row("S4b_long_k8v4_1m", "Long-Context `k8v4`", "Prefill", "prefill_tps_median", "tok/s",
              lambda r: f"decode {r.get('decode_tps_median', 0):.1f} tok/s")
     _add_row("S5a_serve_plain_concurrent", "Concurrent Serve (Plain)", "Aggregate", "aggregate_tps", "tok/s",
-             lambda r: f"C={r.get('concurrency', '?')}, p95 SSE gap {r.get('tbt_p95_ms', '?')} ms")
+             lambda r: f"C={r.get('concurrency', '?')}, p95 SSE gap {fmt_sse_p95(r)}")
     _add_row("S5b_serve_dflash_concurrent", "Concurrent Serve (DFlash)", "Aggregate", "aggregate_tps", "tok/s",
              lambda r: f"C={r.get('concurrency', '?')}")
 
