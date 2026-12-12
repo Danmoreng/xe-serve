@@ -181,6 +181,7 @@ The [Stateful Responses](#stateful-responses) table lists the history and vision
 | `XE_VISION_MAX_PIXELS` | Override the vision image pixel cap, default `4194304`. Uses `atoi`; only values in `65536..16777216` apply, and malformed/out-of-range values are silently ignored. |
 | `XE_SERVE_MODEL` | Fallback model directory for `xe-serve agent` when `--model` is absent; empty is ignored. It is not a substitute for `--model` in the main inference command. |
 | `XE_SERVE_ADDONS` | Override the add-on installation root; empty is ignored. |
+| `XE_I8_DEC_M4` | Experimental Qwen4 per-row W8A16 decode for exactly four input rows, including a full single-request MTP K=3 verify. Unset or `0` keeps the standard kernels. Set `1` with a rebuilt kernel pack. Other values fail when the INT8 tier loads. Incompatible with pipelined INT8 decode. |
 | `XE_GDN_SSTATE` | Opt-in Qwen4 GDN recurrent state storage dtype: `fp32` (default) or `bf16` (halves state VRAM from `60` to `30 MiB/slot` while keeping FP32 recurrence accumulators). Any other non-empty value fails closed. |
 | `XE_PREFILL_LAYER_SLICE` | Alternative to `--prefill-layer-slice` (`0` = off, `1..40`); strict integer parsing. |
 | `XE_PREFIX_CACHE_NVME_DIR`, `XE_PREFIX_CACHE_NVME_GB` | Alternatives to `--prefix-cache-nvme-dir` and `--prefix-cache-nvme-gb` (`1..4096`, default `32`). |
@@ -194,3 +195,17 @@ The [Stateful Responses](#stateful-responses) table lists the history and vision
 | `XE_TP_NO_P2P`, `XE_PP_NO_P2P` | Force tensor-/pipeline-parallel traffic off direct P2P copies. Unset, empty, and `0` are off; any other value is on. |
 
 All other `XE_*` variables in `src/` are implementation, A/B, rollback, or diagnostics controls. Their meanings and defaults can change with kernel work; use them only when a bug report or release note explicitly asks for them.
+
+### Checking the optional four-row INT8 kernels
+
+The four-row kernels use DPAS.8x4 and convert signed INT8 weights exactly to BF16. For split-K, one subgroup per row reads the eight partial sums from shared local memory and adds them in the original order.
+
+The v0.14.0 pack supports the default path. For `XE_I8_DEC_M4=1`, rebuild both INT8 modules in a private copy of the complete kernel directory containing the matching source files and `build_all.sh`. Missing kernels fail at load time. Use the rebuilt directory for both sides of the comparison. Leave `XE_I8_DEC_PF` and `XE_I8_DEC_KS` unset.
+
+```bash
+ONLY_STEMS=qwen4_i8_tiers,qwen4_i8_tiers_decode128 bash "$PACK/build_all.sh"
+g++ -std=c++20 -O2 -Isrc tests/test_i8_m4_gpu.cpp src/l0_runtime.cpp -lze_loader -pthread -o test_m4
+./test_m4 "$PACK" 0
+```
+
+The test checks each output against the existing four-row launch and four one-row launches. It covers both reduction paths, irregular workgroup counts, different K dimensions and special BF16 inputs. For a live comparison restart the same binary with `--kernels "$PACK"` and switch `XE_I8_DEC_M4` between `0` and `1`. The weight layout, split-K policy and other row counts stay unchanged.

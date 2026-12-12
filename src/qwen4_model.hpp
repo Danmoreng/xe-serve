@@ -453,6 +453,8 @@ public:
     ze_kernel_handle_t k_i8_g128_dec_ = nullptr;   // qwen4_i8_g128_decode: int8_g128 dense, M = 1..16 (VNNI)
     ze_kernel_handle_t k_i8_row_dec_  = nullptr;   // qwen4_i8_row_decode:  int8_had128 dense, M = 1..16 (VNNI)
     ze_kernel_handle_t k_i8_row_dec_nosplit_ = nullptr; // qwen4_i8_row_decode_nosplit: N >= 4096, 0-SLM 0-barrier (128-GRF)
+    ze_kernel_handle_t k_i8_row_dec_m4_ = nullptr;
+    ze_kernel_handle_t k_i8_row_dec_nosplit_m4_ = nullptr;
     ze_kernel_handle_t k_i8_row_dec_pf_      = nullptr; // qwen4_i8_row_decode_pf: every N, pipelined KS-split + L1 prefetch (128-GRF)
     ze_kernel_handle_t k_i8_g128_pre_ = nullptr;   // qwen4_i8_g128_prefill: int8_g128 dense, M > 16 (VNNI)
     ze_kernel_handle_t k_i8_row_pre_  = nullptr;   // qwen4_i8_row_prefill:  int8_had128 dense, M > 16 (VNNI)

@@ -1600,6 +1600,11 @@ void Qwen4Engine::load_i8_tier_kernels() {
     k_i8_row_dec_  = l0_.get_kernel(mod_i8_tiers128_, "qwen4_i8_row_decode");
     k_i8_row_dec_nosplit_ = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_i8_row_decode_nosplit");
     k_i8_row_dec_pf_      = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_i8_row_decode_pf");
+    if (env_switch("XE_I8_DEC_M4", false)) {
+        if (i8_dec_ks_ > 0) throw std::runtime_error("XE_I8_DEC_M4 is incompatible with pipelined INT8 decode");
+        k_i8_row_dec_m4_ = l0_.get_kernel(mod_i8_tiers128_, "qwen4_i8_row_decode_m4");
+        k_i8_row_dec_nosplit_m4_ = l0_.get_kernel(mod_i8_tiers128_, "qwen4_i8_row_decode_nosplit_m4");
+    }
     k_i8_moe_dec_  = l0_.get_kernel(mod_i8_tiers128_, "qwen4_i8_moe_decode");
     k_i8_silu_had_ = l0_.get_kernel(mod_i8_tiers128_, "qwen4_i8_silu_mul_had128");
     k_i8_silu_had_actq8_ = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_i8_silu_mul_had128_actq8");
@@ -3822,10 +3827,18 @@ void Qwen4Engine::launch_i8_tier_linear(const Q4Linear& lin, void* x, void* out,
                            ks, i8_dec_pfd_);
             } else if (!no_i8_fast_dec && lin.N >= i8tiers::kDecWideN && k_i8_row_dec_nosplit_ != nullptr) {
                 const uint32_t gx = (uint32_t)((lin.N + 127) / 128);
-                l0_.launch(k_i8_row_dec_nosplit_, gx, gy, 1, 128, 1, 1, xr, lin.q_pack, lin.d_row, out, M, lin.N, lin.K);
+                if (M == 4 && k_i8_row_dec_nosplit_m4_) {
+                    l0_.launch(k_i8_row_dec_nosplit_m4_, gx, gy, 1, 128, 1, 1, xr, lin.q_pack, lin.d_row, out, M, lin.N, lin.K);
+                } else {
+                    l0_.launch(k_i8_row_dec_nosplit_, gx, gy, 1, 128, 1, 1, xr, lin.q_pack, lin.d_row, out, M, lin.N, lin.K);
+                }
             } else {
                 const uint32_t gx = (uint32_t)((lin.N + 15) / 16);
-                l0_.launch(k_i8_row_dec_, gx, gy, 1, 128, 1, 1, xr, lin.q_pack, lin.d_row, out, M, lin.N, lin.K);
+                if (M == 4 && k_i8_row_dec_m4_) {
+                    l0_.launch(k_i8_row_dec_m4_, gx, gy, 1, 128, 1, 1, xr, lin.q_pack, lin.d_row, out, M, lin.N, lin.K);
+                } else {
+                    l0_.launch(k_i8_row_dec_, gx, gy, 1, 128, 1, 1, xr, lin.q_pack, lin.d_row, out, M, lin.N, lin.K);
+                }
             }
         } else {
             const uint32_t gx = (uint32_t)((lin.N + 15) / 16);

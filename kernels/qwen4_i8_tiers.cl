@@ -410,6 +410,98 @@ kernel void qwen4_i8_row_decode_nosplit(
     }
 }
 
+// Four-row W8A16 verify uses four activation rows, DPAS.8x4 and native
+// BF16 conversion. Keep the 32-K VNNI tiles and FP32 accumulation order.
+// Grid y = 1, local size = (128, 1, 1).
+// Signed INT8 values are exactly representable in BF16.
+inline int8 q4t_m4_weights(const uint4 w) {
+    const ushort8 lo = intel_convert_bfloat168_as_ushort8(convert_float8(as_char8(w.lo)));
+    const ushort8 hi = intel_convert_bfloat168_as_ushort8(convert_float8(as_char8(w.hi)));
+    return as_int8((ushort16)(lo, hi));
+}
+
+inline float4 q4t_m4_mad(float4 acc, const ushort8 x, const uint8 w) {
+    acc = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short4(x.lo), q4t_m4_weights(w.lo), acc);
+    return intel_sub_group_bf16_bf16_matrix_mad_k16(as_short4(x.hi), q4t_m4_weights(w.hi), acc);
+}
+
+inline ushort8 q4t_m4_load(global const ushort* X, const int xb, const int k0) {
+    ushort ab[8];
+    intel_sub_group_2d_block_read_16b_4r16x2c((global void*)X, xb, 4, xb, (int2)(k0, 0), ab);
+    return vload8(0, ab);
+}
+
+// N < kDecWideN or nosplit disabled. The eight subgroups walk alternate
+// 64-K steps and reduce in order 0..7, exactly as qwen4_i8_row_decode.
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void qwen4_i8_row_decode_m4(
+    global const ushort* restrict X,
+    global const uint*   restrict W_vnni,
+    global const float*  restrict W_sc,
+    global ushort*       restrict Y,
+    const int M,
+    const int N,
+    const int K
+) {
+    const int nb = (int)get_group_id(0);
+    if (M != 4 || nb * 16 >= N) return;
+    const int sg = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    const int col = nb * 16 + lane;
+    global const uint* wt = W_vnni + (long)nb * (K >> 5) * 128;
+    float4 acc = (float4)(0.0f);
+    for (int t = sg; t < (K >> 6); t += 8) {
+        const uint8 w0 = intel_sub_group_block_read8(wt + (long)t * 256);
+        const uint8 w1 = intel_sub_group_block_read8(wt + (long)t * 256 + 128);
+        const ushort8 x0 = q4t_m4_load(X, K * 2, t << 6);
+        const ushort8 x1 = q4t_m4_load(X, K * 2, (t << 6) + 32);
+        acc = q4t_m4_mad(acc, x0, w0);
+        acc = q4t_m4_mad(acc, x1, w1);
+    }
+    // Place each row in a contiguous 8 x 16 tile so one subgroup block
+    // read retrieves its eight partial sums in reduction order.
+    local uint slm[4][8][16];
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) slm[r][sg][lane] = as_uint(acc[r]);
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg < 4) {
+        const float sc = W_sc[col];
+        const float8 p = as_float8(intel_sub_group_block_read8(&slm[sg][0][0]));
+        const float sum = p.s0 + p.s1 + p.s2 + p.s3 + p.s4 + p.s5 + p.s6 + p.s7;
+        Y[(long)sg * N + col] = q4t_f32_to_bf16(sum * sc);
+    }
+}
+
+// One subgroup per 16 columns. Reproduce qwen4_i8_row_decode_nosplit's
+// ascending K chain and issue the next weight read before each DPAS pair.
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void qwen4_i8_row_decode_nosplit_m4(
+    global const ushort* restrict X,
+    global const uint*   restrict W_vnni,
+    global const float*  restrict W_sc,
+    global ushort*       restrict Y,
+    const int M,
+    const int N,
+    const int K
+) {
+    const int nb = (int)get_group_id(0) * 8 + (int)get_sub_group_id();
+    if (M != 4 || nb * 16 >= N) return;
+    const int col = nb * 16 + (int)get_sub_group_local_id();
+    const int kb_tot = K >> 5;
+    global const uint* wt = W_vnni + (long)nb * kb_tot * 128;
+    const float sc = W_sc[col];
+    float4 acc = (float4)(0.0f);
+    uint8 w = intel_sub_group_block_read8(wt);
+    for (int kb = 0; kb < kb_tot; ++kb) {
+        const ushort8 x = q4t_m4_load(X, K * 2, kb << 5);
+        const uint8 next = intel_sub_group_block_read8(wt + (long)min(kb + 1, kb_tot - 1) * 128);
+        acc = q4t_m4_mad(acc, x, w);
+        w = next;
+    }
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) Y[(long)r * N + col] = q4t_f32_to_bf16(acc[r] * sc);
+}
+
 // -------------------------------------------------------------------------
 // 1c. Pipelined W8A16 Per-Row Decode, every N (int8_had128, 128-GRF, 0-spill, M-invariant M = 1..8)
 //   qwen4_i8_row_decode_pf: Local = 128 = (8 / KS) N-blocks x KS strided K-splits, KS in {1, 2, 4, 8}.
