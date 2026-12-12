@@ -385,14 +385,17 @@ Qwen3HybridEngine::Qwen3HybridEngine(L0Runtime& l0, const std::string& kernel_di
     greedy_mtp_vocab_ = (int)env_int("XE_Q3_MTP_DRAFT_VOCAB", 0, 0, INT32_MAX);
     gpu_mtp_commit_ = env_flag_on("XE_Q3_GPU_MTP_COMMIT");
     prune_mtp_catchup_ = env_flag_on("XE_Q3_MTP_PRUNE_CATCHUP");
-    if (verify_prerot_min_cols_ != 0 && !exact_verify_)
-        throw std::runtime_error("XE_Q3_VERIFY_PREROT_MIN_COLS requires XE_Q3_VERIFY_EXACT=1");
-    load_kernels(kernel_dir);
-    load_config_and_weights(model_dir, kernel_dir);
-    alloc_scratch_and_kv(prefill_chunk, auto_vram_bytes);
     const bool fuse_norm_rotate = env_flag_on("XE_Q3_VERIFY_FUSE_NORM_ROT");
     const bool save_m3_sums = env_flag_on("XE_Q3_VERIFY_M3_SAVED_SUMS");
     const bool narrow_verify_m4 = env_flag_on("XE_Q3_VERIFY_M4_NARROW");
+    q3_validate_prerotation(exact_verify_, verify_prerot_min_cols_, fuse_norm_rotate, save_m3_sums, narrow_verify_m4);
+    load_kernels(kernel_dir);
+    load_config_and_weights(model_dir, kernel_dir);
+    // Only the W8 drafter keeps the same projection arithmetic at M=1 and M=2..4.
+    const bool w8_catchup = mtp_layer_.attn_o_proj.bits == 8 && mtp_layer_.mlp_gate_up.bits == 8 &&
+                            mtp_layer_.mlp_down.bits == 8;
+    q3_validate_mtp_optimizations(gpu_mtp_commit_, prune_mtp_catchup_, cfg_.has_mtp, w8_catchup);
+    alloc_scratch_and_kv(prefill_chunk, auto_vram_bytes);
     if (verify_prerot_min_cols_ != 0) {
         k_verify_rotate_ = l0_.get_kernel(mod_dec_, "hf_moe_rotate_had128");
         k_verify_rotated_[0] = l0_.get_kernel(mod_dec_, "hf_decode_rotated_m3");
@@ -651,11 +654,12 @@ void Qwen3HybridEngine::load_config_and_weights(const std::string& model_dir,
     }
 
     if (shared_kv || paired_heads) {
+        const std::string flag = paired_heads ? "XE_Q3_VERIFY_SHARED_KV_2X2" : "XE_Q3_VERIFY_SHARED_KV";
         if (kv_quant_ != Q3KvQuant::Bf16 || shard_.size != 1) {
-            throw std::runtime_error("XE_Q3_VERIFY_SHARED_KV=1 requires BF16 KV on one GPU");
+            throw std::runtime_error(flag + "=1 requires BF16 KV on one GPU");
         }
         if ((cfg_.num_heads != 16 && cfg_.num_heads != 24) || cfg_.num_kv_heads != 4 || cfg_.head_dim != 256) {
-            throw std::runtime_error("XE_Q3_VERIFY_SHARED_KV=1 requires Q=16 or 24, KV=4, head_dim=256");
+            throw std::runtime_error(flag + "=1 requires Q=16 or 24, KV=4, head_dim=256");
         }
         try {
             auto module = l0_.load_module(kernel_dir, "qwen3_verify_shared_kv");
@@ -667,10 +671,10 @@ void Qwen3HybridEngine::load_config_and_weights(const std::string& model_dir,
             }
         } catch (const std::runtime_error& e) {
             throw std::runtime_error(
-                std::string("XE_Q3_VERIFY_SHARED_KV=1: ") + e.what() +
+                flag + "=1: " + e.what() +
                 "\nBuild the module with ONLY_STEMS=qwen3_verify_shared_kv bash kernels/build_all.sh.");
         }
-        std::printf("[qwen3_hybrid] Shared-KV Verify enabled (XE_Q3_VERIFY_SHARED_KV=1)\n");
+        std::printf("[qwen3_hybrid] Shared-KV Verify enabled (%s=1)\n", flag.c_str());
     }
 
     global_.H   = cfg_.hidden_size;
@@ -1344,7 +1348,7 @@ void Qwen3HybridEngine::launch_rotated_projection(ze_kernel_handle_t kernel, con
                                                    void* out) {
     uint32_t cols = 32;
     if (k_verify_rotated_m4_n16_ && kernel == k_verify_rotated_[1] &&
-        lin.N == 2560 && (lin.K == 4096 || lin.K == 9216)) {
+        lin.N == kQ3NarrowVerifyCols && (lin.K == 4096 || lin.K == 9216)) {
         cols = 16;
         kernel = k_verify_rotated_m4_n16_;
     }
@@ -2390,11 +2394,8 @@ void Qwen3HybridEngine::enqueue_mtp_body(int M, int num_splits, bool from_target
                d_q_, d_gate_, mtp_layer_.k_cache, mtp_layer_.v_cache, Hq, Hkv, cfg_.rms_norm_eps);
 
     // Every catchup row contributes K/V, but only the last hidden row seeds the next draft.
-    // The W8 drafter uses the same integer projection chain at M=1 and M<=4.
-    // Keep the original row count for W4 drafters, which select different matmul paths.
-    const bool exact_catchup = mtp_layer_.attn_o_proj.bits == 8 && mtp_layer_.mlp_gate_up.bits == 8 &&
-                               mtp_layer_.mlp_down.bits == 8;
-    const int first = prune_mtp_catchup_ && exact_catchup && from_target_h && compute_lm_head &&
+    // The constructor checks the W8 projection requirement before enabling pruning.
+    const int first = prune_mtp_catchup_ && from_target_h && compute_lm_head &&
                       M <= kMtpChainRows && M <= max_decode_batch_ ? M - 1 : 0;
     const void* query = row_ptr(d_q_, first, Hq * D);
     const void* gate = row_ptr(d_gate_, first, Hq * D);

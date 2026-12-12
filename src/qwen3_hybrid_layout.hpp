@@ -143,6 +143,31 @@ inline std::vector<Q3Range> q3_gate_up_cols(const Q3Dims& g, const Q3Dims& l, co
 // Largest batch the decode-class kernels take in one pass: the committed token plus 15 drafts.
 constexpr int kQ3MaxVerifyRows = 16;
 
+// Check static dependencies at startup. The row count and attention bucket
+// still vary per round, including shorter rounds at the end of a request.
+constexpr int kQ3NarrowVerifyCols = 2560;
+
+inline void q3_validate_prerotation(bool exact, int min_cols, bool fuse_norm, bool save_m3, bool narrow_m4) {
+    if (min_cols != 0 && !exact)
+        throw std::runtime_error("XE_Q3_VERIFY_PREROT_MIN_COLS requires XE_Q3_VERIFY_EXACT=1");
+    if (min_cols == 0 && (fuse_norm || save_m3 || narrow_m4)) {
+        const char* flag = fuse_norm ? "XE_Q3_VERIFY_FUSE_NORM_ROT" :
+                           save_m3 ? "XE_Q3_VERIFY_M3_SAVED_SUMS" : "XE_Q3_VERIFY_M4_NARROW";
+        throw std::runtime_error(std::string(flag) + " requires XE_Q3_VERIFY_PREROT_MIN_COLS > 0 and XE_Q3_VERIFY_EXACT=1");
+    }
+    if (narrow_m4 && min_cols > kQ3NarrowVerifyCols)
+        throw std::runtime_error("XE_Q3_VERIFY_M4_NARROW requires XE_Q3_VERIFY_PREROT_MIN_COLS <= 2560");
+}
+
+inline void q3_validate_mtp_optimizations(bool gpu_commit, bool prune_catchup, bool has_mtp, bool w8_catchup) {
+    if (!has_mtp && (gpu_commit || prune_catchup)) {
+        const char* flag = gpu_commit ? "XE_Q3_GPU_MTP_COMMIT" : "XE_Q3_MTP_PRUNE_CATCHUP";
+        throw std::runtime_error(std::string(flag) + " requires native MTP weights (embedded or --mtp-weights)");
+    }
+    if (prune_catchup && !w8_catchup)
+        throw std::runtime_error("XE_Q3_MTP_PRUNE_CATCHUP requires INT8 MTP output and MLP projections");
+}
+
 // How one [M, K] -> [M, N] projection is dispatched.
 enum class Q3Gemm {
     SimtPerRow, // FP32 SIMT decode kernel: M == 1, or a K too wide for the INT32 DPAS accumulator

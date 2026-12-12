@@ -9,7 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Performance
-- **Qwen3.5-4B XeBit4 MTP optimizations.** For single-GPU greedy decode, the recorded MTP chain can keep Verify, acceptance and commit on the GPU. An optional draft vocabulary prefix and final-row catchup reduce draft work. Both preserve target verification against the full vocabulary.
+- **[Qwen3.5-4B XeBit4 long-context MTP](docs/DRAFTING-ARCHITECTURE.md#qwen35-4b-single-request-native-mtp).** Sampled and greedy decode can prune catchup work with the native INT8 draft layer. Greedy decode can also keep Verify, acceptance and commit on the GPU and limit the draft vocabulary. Target verification always uses the full vocabulary. Startup rejects missing pre-rotation and MTP prerequisites.
 - **Serial-exact Qwen3.5-4B XeBit4 Verify.** `XE_Q3_VERIFY_EXACT=1` keeps the serial FP32 dot-product order, with optional FP32 Hadamard activation reuse and three-/four-row W4 tiles.
 - **Paired BF16 K/V reads during 4B Verify.** The optional shared-KV module supports Qwen3.5-4B with 16 query heads, 4 KV heads and head dimension 256 for 2–4 Verify rows.
 

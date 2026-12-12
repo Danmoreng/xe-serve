@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 xe-serve contributors
 
-// GPU-free CPU unit tests for Qwen3.8-27B TP=2 speculative decode (DFlash-2 & Native MTP),
+// GPU-free CPU unit tests for Qwen3.5-4B Verify options, Qwen3.8-27B TP=2 speculative decode (DFlash-2 & Native MTP),
 // Adaptive-K verify cost/policy convergence, and MTP config/geometry validation.
 //
 //   g++ -std=c++20 -O2 -Wall -Wextra -Isrc -o test_qwen3_speculative_cpu tests/test_qwen3_speculative_cpu.cpp && ./test_qwen3_speculative_cpu
@@ -112,6 +112,28 @@ int main() {
     float scores[4] = {2.0f, 1.0f, 0.0f, -1.0f};
     float tp1 = top_prob_t1(scores, 4);
     CHECK(tp1 > 0.60f && tp1 < 0.70f, "top_prob_t1 softmax peak %.4f", tp1);
+
+    // 7. A child option must never disappear because the pre-rotation path was disabled.
+    for (int mask = 0; mask < 8; ++mask) {
+        const auto check_rot = [mask](bool exact, int cols) {
+            return throws([&] { q3_validate_prerotation(exact, cols, mask & 1, mask & 2, mask & 4); });
+        };
+        CHECK(check_rot(false, 0) == (mask != 0), "default numerics, rotation mask %d", mask);
+        CHECK(check_rot(true, 0) == (mask != 0), "exact only, rotation mask %d", mask);
+        CHECK(check_rot(false, 1), "pre-rotation needs exact verify, mask %d", mask);
+        CHECK(!check_rot(true, 1), "long-context settings, mask %d", mask);
+        CHECK(!check_rot(true, 2560), "narrow M4 threshold is inclusive, mask %d", mask);
+        CHECK(check_rot(true, 2561) == ((mask & 4) != 0), "narrow M4 excluded, mask %d", mask);
+    }
+
+    // 8. Verify can run without native MTP. Only catchup pruning requires W8 projections.
+    q3_validate_mtp_optimizations(false, false, false, false);
+    q3_validate_mtp_optimizations(true, false, true, false);
+    q3_validate_mtp_optimizations(false, true, true, true);
+    q3_validate_mtp_optimizations(true, true, true, true);
+    CHECK(throws([] { q3_validate_mtp_optimizations(true, false, false, false); }), "GPU commit needs MTP");
+    CHECK(throws([] { q3_validate_mtp_optimizations(false, true, false, false); }), "catchup needs MTP");
+    CHECK(throws([] { q3_validate_mtp_optimizations(false, true, true, false); }), "reject pruned W4 catchup");
 
     std::printf("%s: %d checks, %d failed\n", g_failed ? "FAIL" : "PASS", g_checks, g_failed);
     return g_failed ? 1 : 0;

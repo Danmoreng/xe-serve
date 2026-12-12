@@ -79,7 +79,7 @@ This reference covers the user-facing `xe-serve` command line. Values and defaul
 | `--draft-k <1..15>` | default `7` | Draft depth for `--dflash2`; implementation and drafter geometry can cap it lower. |
 | `--suffix-draft <N>` | default `0` | Exact n-gram suffix drafting. General maximum is family-dependent: Inkling `<=13`, Qwen `<=15` (Qwen4 MoE requires `--dflash`), other supported dense families `<=7`. Mutually exclusive with DSpark and some family-specific drafters. |
 | `--dspark <1..7>` | default `0` | Inkling-2-Mini built-in DSpark drafting; rejected on other models. |
-| `--mtp-k <0..7>` | default `0` | Native MTP draft depth. Qwen4/Qwen3 use checkpoint or `--mtp-weights` support; Gemma-4 E4B requires `--mtp-model`. Mutually exclusive with DFlash and incompatible with `--pp > 1`. |
+| `--mtp-k <0..7>` | default `0` | Native MTP draft depth. Qwen4/Qwen3 use checkpoint or `--mtp-weights` support. See [Qwen3.5-4B sampled and greedy recipes](DRAFTING-ARCHITECTURE.md#qwen35-4b-single-request-native-mtp). Gemma-4 E4B requires `--mtp-model`. Mutually exclusive with DFlash and incompatible with `--pp > 1`. |
 | `--mtp-model <dir>` | none | Gemma-4 E4B Assistant MTP checkpoint directory. |
 | `--mtp-weights <file_or_dir>` | checkpoint default | Sidecar MTP weights for Qwen4 MoE or Qwen3.5/3.8 hybrid; cannot combine with `--no-mtp`, DFlash, or `--pp > 1`. |
 | `--no-mtp` | off | Disable checkpoint MTP support and save its memory. |
