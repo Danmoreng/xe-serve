@@ -300,6 +300,7 @@ With `--response-token-cache-mb` enabled, a stored response may retain the rende
 | `XE_EXL3_DENSE_I8` | `1` (default): unpack `>= 6 bpw` EXL3 spine to INT8 at load. `0`: keep native (makes `--tp 2` match 1 GPU token for token) |
 | `XE_EXL3_DENSE_STRIP` | `0` restores per-tile dense EXL3 prefill kernels (same-binary A/B) |
 | `XE_NO_EXL3_ROW_I8` | `1` disables pure-`int32` per-row INT8 L2-strip EXL3 prefill (`exl3_dp_gemm_i8_row`) and restores `g128` (`exl3_dp_gemm_i8`) |
+| `XE_EXL3_DP_STRIP_MB` | `1..40` overrides the dense L2-strip byte budget in MiB (`12` reproduces the legacy launch geometry exactly; unset keeps the 40 MiB workstation-card default) |
 | `XE_EXL3_NO_SK` | `1` (exact string): every engine runs EXL3 dense decode (`M <= 16`) with the single-pass kernel. Default: narrow projections split their K blocks over up to 8 work-groups (Split-K), chosen from the shape and the Xe core count only, never from `M`. Serial and speculative decoding stay token-identical either way; the two modes differ in FP32 summation order |
 | `XE_EXL3_MOE_PRE_TILE` | Qwen4 EXL3 MoE prefill tile: `auto`, `32`, `128` |
 | `XE_DSV41_GROUPED_MOE` | DeepSeek-V4.1 EXL3 routed experts at `<= 16` rows (decode, DSpark verify and drafter): `1` (default) runs all experts of a layer in 5 launches, `0` restores the per-expert path (same output bit for bit) |
