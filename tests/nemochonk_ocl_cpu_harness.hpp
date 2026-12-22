@@ -99,6 +99,8 @@ struct Cl {
     cl_context ctx = nullptr;
     cl_command_queue q = nullptr;
     cl_program prog = nullptr;
+    // Same options as the nemochonk_ops_decode128 module in kernels/build_all.sh; other programs set their own.
+    std::string opts = "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DNC_DECODE128_ONLY";
 
     ~Cl() {
         if (prog) clReleaseProgram(prog);
@@ -138,9 +140,7 @@ struct Cl {
         const size_t len = src.size();
         prog = clCreateProgramWithSource(ctx, 1, &s, &len, &e);
         CL_OK(e);
-        // Same options as the nemochonk_ops_decode128 module in kernels/build_all.sh.
-        const char* opts = "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DNC_DECODE128_ONLY";
-        if (clBuildProgram(prog, 1, &dev, opts, nullptr, nullptr) != CL_SUCCESS) {
+        if (clBuildProgram(prog, 1, &dev, opts.c_str(), nullptr, nullptr) != CL_SUCCESS) {
             size_t n = 0;
             clGetProgramBuildInfo(prog, dev, CL_PROGRAM_BUILD_LOG, 0, nullptr, &n);
             std::string log(n, '\0');
@@ -191,6 +191,8 @@ struct Mem {
 struct TabArg {
     cl_mem m;
 };
+// A null global pointer argument (kernels that test `ptr == 0`, e.g. an absent permutation).
+struct NullArg {};
 
 // A raw SVM address passed as a kernel pointer argument (an array inside a slot's range).
 struct SvmArg {
@@ -218,6 +220,10 @@ public:
 private:
     void set(cl_uint i, int v) { CL_OK(clSetKernelArg(k, i, sizeof(int), &v)); }
     void set(cl_uint i, const TabArg& t) { CL_OK(clSetKernelArg(k, i, sizeof(cl_mem), &t.m)); }
+    void set(cl_uint i, const NullArg&) {
+        const cl_mem z = nullptr;
+        CL_OK(clSetKernelArg(k, i, sizeof(cl_mem), &z));
+    }
     void set(cl_uint i, float v) { CL_OK(clSetKernelArg(k, i, sizeof(float), &v)); }
     void set(cl_uint i, uint32_t v) { CL_OK(clSetKernelArg(k, i, sizeof(uint32_t), &v)); }
     void set(cl_uint i, const SvmArg& a) { CL_OK(clSetKernelArgSVMPointer(k, i, a.p)); }
