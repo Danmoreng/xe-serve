@@ -116,16 +116,36 @@ public:
     }
 
     // Tokens match_and_prepare() could reuse, without changing anything.
-    int reusable_len(const std::vector<int>& prompt) const {
+    int reusable_len(const std::vector<int>& prompt, bool need_spec = false) const {
         if (!enabled_) return 0;
         const int n = (int)prompt.size();
         const int live = (int)live_tokens_.size();
-        if (live_valid_ && live > 0 && live < n && lcp_len(live_tokens_, prompt, live) == live) return live;
+        if (live_valid_ && (!need_spec || live_has_spec_) && live > 0 && live < n && lcp_len(live_tokens_, prompt, live) == live) return live;
+        return shareable(prompt, need_spec).len;
+    }
+
+    // Deepest checkpoint that is a strict prefix of `prompt`. The KV rows below `len` belong to this cache's slot, so
+    // another slot can only use the snapshot together with a copy of those rows. `snap` is valid until the next change.
+    struct Shareable {
+        int len = 0;
+        bool has_spec = false;
+        uint64_t bytes = 0;
+        const SnapshotT* snap = nullptr;
+    };
+    Shareable shareable(const std::vector<int>& prompt, bool need_spec) const {
+        if (!enabled_) return {};
         for (size_t i = checkpoints_.size(); i-- > 0;) {
-            const int len = (int)checkpoints_[i].tokens.size();
-            if (len < n && lcp_len(checkpoints_[i].tokens, prompt, len) == len) return len;
+            const Entry& c = checkpoints_[i];
+            const int len = (int)c.tokens.size();
+            if (len >= (int)prompt.size() || (need_spec && !c.has_spec)) continue;
+            if (lcp_len(c.tokens, prompt, len) == len) return {len, c.has_spec, c.bytes, &c.snap};
         }
-        return 0;
+        return {};
+    }
+
+    template <typename Fn>
+    void for_each_checkpoint(Fn&& fn) const {
+        for (const auto& c : checkpoints_) fn(c.snap, c.bytes);
     }
 
     // Longest sequence held here: what a prompt that does not continue it would push out.

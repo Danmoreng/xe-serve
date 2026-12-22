@@ -8240,6 +8240,21 @@ bool NemoChonkModel::reserve_slot_memory(int slot, int tokens) {
     return impl_->kv_fits(slot, std::min(opt_.max_seq_len, tokens + 16));  // kv_need's rounding
 }
 void NemoChonkModel::release_slot_memory(int slot) { impl_->kv_release(slot); }
+bool NemoChonkModel::slot_prefix_mapped(int slot, int tokens) const {
+    const auto& d = *impl_;
+    return slot >= 0 && slot < (int)d.kv_slots.size() && tokens > 0 && tokens <= d.kv_mapped[(size_t)slot];
+}
+void NemoChonkModel::copy_slot_prefix(int src, int dst, int tokens) {
+    auto& d = *impl_;
+    if (src == dst || !slot_prefix_mapped(src, tokens) || !slot_prefix_mapped(dst, tokens)) {
+        throw std::logic_error("NemoChonk: prefix copy between slots without memory for it");
+    }
+    // One range per slot in blocks of all arrays, so a prefix is one copy. Rows of the last block behind `tokens` come
+    // along unused: the destination writes a position before it reads it.
+    rt_->d2d(d.kv_slots[(size_t)dst].va, d.kv_slots[(size_t)src].va, d.kv_lay.bytes_for(tokens));
+    d.imm_dirty = true;
+    rt_->sync();
+}
 void NemoChonkModel::set_make_room(std::function<bool()> fn) { impl_->kv_make_room = std::move(fn); }
 int NemoChonkModel::slot_memory_tokens() const { return impl_->kv_pool_tokens; }
 
@@ -9315,6 +9330,14 @@ void NemoChonkPipeline::release_slot_memory(int slot) {
         return;
     }
     stages_[0]->release_slot_memory(slot);
+}
+
+bool NemoChonkPipeline::slot_prefix_mapped(int slot, int tokens) const {
+    return std::all_of(stages_.begin(), stages_.end(), [&](const auto& st) { return st->slot_prefix_mapped(slot, tokens); });
+}
+
+void NemoChonkPipeline::copy_slot_prefix(int src, int dst, int tokens) {
+    for (auto& st : stages_) st->copy_slot_prefix(src, dst, tokens);
 }
 
 void NemoChonkPipeline::set_make_room(std::function<bool()> fn) {
