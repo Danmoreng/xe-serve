@@ -649,11 +649,6 @@ void test_tp2_reduce(Cl& cl, bool p2p, int TK, int L, int E, int M, uint32_t see
     const auto all = run(cl, in0, in1, norm, M, TK, L);
     const char* what = p2p ? "nc_tp2_moe_reduce_ar_rmsnorm" : "latent reduce (ep) + ep2 latent sum";
     expect_same((std::string(what) + " rank 0 == rank 1").c_str(), all[0].data(), all[1].data(), all[0].size() * 2, M);
-    if (p2p) {  // a request alone on resident experts reduces in the fused kernel, a slot row in this one
-        const auto mix = run_tp2_mix_reduce(cl, in0, in1, norm, M, TK, L);
-        expect_same("nc_tp2_moe_reduce_ar_rmsnorm == nc_tp2_ar_mix_moe_wide_read_bf16", all[0].data(), mix[0].data(),
-                    all[0].size() * 2, M);
-    }
     for (int t = 0; t < M; ++t) {
         RankInputs a1, b1;
         a1.y.assign(in0.y.begin() + (long)t * TK * L, in0.y.begin() + (long)(t + 1) * TK * L);
@@ -667,6 +662,26 @@ void test_tp2_reduce(Cl& cl, bool p2p, int TK, int L, int E, int M, uint32_t see
         expect_same((std::string(what) + " row, rank 1").c_str(), one[1].data(), all[1].data() + (size_t)t * L, (size_t)L * 2, t);
     }
     if (!g_quiet) std::printf("  %s TK=%d L=%d M=%d: rows == alone, rank 0 == rank 1\n", what, TK, L, M);
+}
+
+// A request alone on resident experts reduces in the fused kernel, a slot row in nc_tp2_moe_reduce_ar_rmsnorm. A
+// different summation order moves the norm of few rows, so this needs many of them.
+void test_tp2_same_order(Cl& cl, int TK, int L, int E, int cases, uint32_t seed) {
+    const int M = 16;
+    for (int c = 0; c < cases; ++c) {
+        std::mt19937 rng(seed + (uint32_t)c);
+        RankInputs in0 = rand_rank_inputs(rng, M, TK, L, E);
+        RankInputs in1 = in0;
+        in1.y = rand_vec(rng, in0.y.size(), 1.0f, true);
+        const auto norm = rand_vec(rng, (size_t)L, 1.0f, false);
+        const auto one = run_tp2_p2p_reduce(cl, in0, in1, norm, M, TK, L);
+        const auto fused = run_tp2_mix_reduce(cl, in0, in1, norm, M, TK, L);
+        for (size_t r = 0; r < 2; ++r) {
+            expect_same("nc_tp2_moe_reduce_ar_rmsnorm == nc_tp2_ar_mix_moe_wide_read_bf16", one[r].data(), fused[r].data(),
+                        one[r].size() * 2, c);
+        }
+    }
+    if (!g_quiet) std::printf("  separate and fused P2P expert sums: same bytes in %d rows\n", cases * M);
 }
 
 std::string kernels_dir(int argc, char** argv) {
@@ -762,14 +777,14 @@ int main(int argc, char** argv) {
             test_tp2_reduce(cl_nc, true, TK, L, 512, M, 7000u + (uint32_t)M);
             test_tp2_reduce(cl_nc, false, TK, L, 512, M, 7100u + (uint32_t)M);
         }
+        test_tp2_same_order(cl_nc, TK, L, 512, 50, 7300u);
         negative_control(cl_nc, "P2P expert sum: local partial x(1+1e-7) when M > 1",
             mutate_kernel(nc_src, "nc_tp2_moe_reduce_ar_rmsnorm", "loc_slm[d] = acc;",
                           "loc_slm[d] = acc * ((get_num_groups(0) > 1) ? 1.0000001f : 1.0f);"),
             [&] { test_tp2_reduce(cl_nc, true, TK, L, 512, 4, 7200u); });
-        negative_control(cl_nc, "P2P expert sum: squares added one by one instead of four by four",
-            mutate_kernel(nc_src, "nc_tp2_moe_reduce_ar_rmsnorm", "sum2 += a0 * a0 + a1 * a1 + a2 * a2 + a3 * a3;",
-                          "sum2 += a0 * a0; sum2 += a1 * a1; sum2 += a2 * a2; sum2 += a3 * a3;"),
-            [&] { for (uint32_t sd = 0; sd < 40; ++sd) test_tp2_reduce(cl_nc, true, TK, L, 512, 16, 7300u + sd); });
+        negative_control(cl_nc, "P2P expert sum: one latent element per work-item, not four",
+            mutate_kernel(nc_src, "nc_tp2_moe_reduce_ar_rmsnorm", "if ((L & 3) == 0) {", "if ((L & 3) == 4) {"),
+            [&] { test_tp2_same_order(cl_nc, TK, L, 512, 50, 7300u); });
         cl_nc.build(nc_src);
     } catch (const std::exception& e) {
         std::printf("[FAIL] %s\n", e.what());
