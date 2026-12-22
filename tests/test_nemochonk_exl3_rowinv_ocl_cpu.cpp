@@ -548,6 +548,53 @@ std::array<std::vector<uint16_t>, 2> run_tp2_p2p_reduce(Cl& cl, const RankInputs
     return out;
 }
 
+// Latent output of nc_tp2_ar_mix_moe_wide_read_bf16, the kernel one request decodes with when every expert is resident
+// (M <= 4). Same two-rank order as run_tp2_p2p_reduce; the residual-stream half runs on zeros.
+std::array<std::vector<uint16_t>, 2> run_tp2_mix_reduce(Cl& cl, const RankInputs& in0, const RankInputs& in1,
+                                                        const std::vector<uint16_t>& norm, int M, int TK, int L) {
+    cl_kernel k = cl.kernel("nc_tp2_ar_mix_moe_wide_read_bf16");
+    const int D = 256, lat_off = (M * D * 2 + 63) & ~63;
+    const int slot_bytes = 16 * 1536 * 2 * 4;
+    SvmBuf recv0(cl, (size_t)2 * slot_bytes), recv1(cl, (size_t)2 * slot_bytes);
+    SvmBuf flags0(cl, 64), flags1(cl, 64);
+    const uint64_t bufs[2] = {(uint64_t)(uintptr_t)recv0.p, (uint64_t)(uintptr_t)recv1.p};
+    const uint64_t flgs[2] = {(uint64_t)(uintptr_t)flags0.p, (uint64_t)(uintptr_t)flags1.p};
+    Mem d_bufs(cl.buf(16, bufs)), d_flags(cl.buf(16, flgs));
+    Mem d_norm(cl.buf(norm.size() * 2, norm.data()));
+    const std::vector<uint16_t> zeros((size_t)M * D * 8, 0);
+    const RankInputs* in[2] = {&in0, &in1};
+    std::array<std::vector<uint16_t>, 2> out;
+    auto launch = [&](int rank) {
+        const RankInputs& r = *in[rank];
+        std::vector<uint32_t> sync(32, 0);
+        Mem d_sync(cl.buf(sync.size() * 4, sync.data()));
+        Mem d_streams(cl.buf(zeros.size() * 2, zeros.data())), d_mix(cl.buf(zeros.size() * 2, zeros.data()));
+        Mem d_wl(cl.buf(zeros.size() * 2, zeros.data())), d_rl(cl.buf(zeros.size() * 2, zeros.data()));
+        Mem d_fr(cl.buf(zeros.size() * 2, zeros.data())), d_fn(cl.buf(zeros.size() * 2, zeros.data()));
+        Mem d_x(cl.buf(zeros.size() * 2, zeros.data()));
+        Mem d_y(cl.buf(r.y.size() * 2, r.y.data())), d_w(cl.buf(r.w.size() * 4, r.w.data()));
+        Mem d_ids(cl.buf(r.ids.size() * 4, r.ids.data()));
+        Mem d_out(cl.buf((size_t)M * L * 2));
+        const uint32_t up = 1;
+        (rank == 0 ? flags0 : flags1).put(&up, 4, (size_t)(1 - rank) * 4);
+        Kern kk(k);
+        kk.args(d_streams, d_mix, d_wl, d_rl, d_fr, d_fn, d_x, d_y, d_w, d_ids, d_norm, d_out, TabArg{d_bufs.m},
+                TabArg{d_flags.m}, d_sync, rank, M, D, L, TK, slot_bytes, lat_off, 0.5f, 1e-5f);
+        kk.svm_ptrs({recv0.p, recv1.p, flags0.p, flags1.p});
+        kk.k = nullptr;
+        cl.run(k, (size_t)M, 1, 256);
+        out[(size_t)rank].resize((size_t)M * L);
+        cl.read(d_out.m, out[(size_t)rank].data(), out[(size_t)rank].size() * 2);
+        cl.read(d_sync.m, sync.data(), sync.size() * 4);
+        if (sync[16] != 0) throw std::runtime_error("nc_tp2_ar_mix_moe_wide_read_bf16: P2P wait bailed out");
+    };
+    launch(1);
+    launch(0);
+    launch(1);
+    clReleaseKernel(k);
+    return out;
+}
+
 // No P2P: nc_moe_latent_reduce_rmsnorm_bf16 (partial sum of the rank's experts, FP32) + host relay +
 // nc_ep2_latent_sum_rmsnorm_bf16.
 std::array<std::vector<uint16_t>, 2> run_tp2_relay_reduce(Cl& cl, const RankInputs& in0, const RankInputs& in1,
@@ -602,6 +649,11 @@ void test_tp2_reduce(Cl& cl, bool p2p, int TK, int L, int E, int M, uint32_t see
     const auto all = run(cl, in0, in1, norm, M, TK, L);
     const char* what = p2p ? "nc_tp2_moe_reduce_ar_rmsnorm" : "latent reduce (ep) + ep2 latent sum";
     expect_same((std::string(what) + " rank 0 == rank 1").c_str(), all[0].data(), all[1].data(), all[0].size() * 2, M);
+    if (p2p) {  // a request alone on resident experts reduces in the fused kernel, a slot row in this one
+        const auto mix = run_tp2_mix_reduce(cl, in0, in1, norm, M, TK, L);
+        expect_same("nc_tp2_moe_reduce_ar_rmsnorm == nc_tp2_ar_mix_moe_wide_read_bf16", all[0].data(), mix[0].data(),
+                    all[0].size() * 2, M);
+    }
     for (int t = 0; t < M; ++t) {
         RankInputs a1, b1;
         a1.y.assign(in0.y.begin() + (long)t * TK * L, in0.y.begin() + (long)(t + 1) * TK * L);
@@ -714,6 +766,10 @@ int main(int argc, char** argv) {
             mutate_kernel(nc_src, "nc_tp2_moe_reduce_ar_rmsnorm", "loc_slm[d] = acc;",
                           "loc_slm[d] = acc * ((get_num_groups(0) > 1) ? 1.0000001f : 1.0f);"),
             [&] { test_tp2_reduce(cl_nc, true, TK, L, 512, 4, 7200u); });
+        negative_control(cl_nc, "P2P expert sum: squares added one by one instead of four by four",
+            mutate_kernel(nc_src, "nc_tp2_moe_reduce_ar_rmsnorm", "sum2 += a0 * a0 + a1 * a1 + a2 * a2 + a3 * a3;",
+                          "sum2 += a0 * a0; sum2 += a1 * a1; sum2 += a2 * a2; sum2 += a3 * a3;"),
+            [&] { for (uint32_t sd = 0; sd < 40; ++sd) test_tp2_reduce(cl_nc, true, TK, L, 512, 16, 7300u + sd); });
         cl_nc.build(nc_src);
     } catch (const std::exception& e) {
         std::printf("[FAIL] %s\n", e.what());
