@@ -5869,9 +5869,9 @@ struct NemoChonkModel::Impl {
         }
         if (dflash) dflash->capture(be - 1, s_x, 0, M);
 
-        if (!can_replay_slots) {
-            update_slot_seq_states(false);
-        }
+        // A recorded step does this after it ran. can_replay_slots alone is not enough: the host relay and the expert tier
+        // (every EXL3 checkpoint) allow slot replay but run the step here.
+        if (recording_cl == nullptr) update_slot_seq_states(false);
         // Save recent target post-norm hidden states for MTP (and keep MTP KV synced during prefill!)
         if (mtp.loaded && !slot_rows) {
             const bool is_prefill_chunk = (M > 1) && (start_pos == 0 || mtp.synced_pos == start_pos - 1);
