@@ -9498,10 +9498,11 @@ int NemoChonkPipeline::prefill_from(const std::vector<int32_t>& prompt, int star
             std::vector<int32_t> slice(prompt.begin() + p, prompt.begin() + p + n);
             if (tp_mode_) {
                 if (!do_skip && logits != nullptr) logits->resize((size_t)config().vocab_size);
+                NcRankAbort both(abort_fn);
                 int tok0 = -1, tok1 = -1;
                 ep_parallel(
-                    [&] { tok0 = stages_[0]->forward_stage_wide_3tier(slice, p, psg.ptr0, do_skip ? nullptr : logits, do_skip, &abort_fn); },
-                    [&] { tok1 = stages_[1]->forward_stage_wide_3tier(slice, p, psg.ptr0, do_skip ? nullptr : logits, do_skip, &abort_fn); });
+                    [&] { tok0 = stages_[0]->forward_stage_wide_3tier(slice, p, psg.ptr0, do_skip ? nullptr : logits, do_skip, both.rank(0)); },
+                    [&] { tok1 = stages_[1]->forward_stage_wide_3tier(slice, p, psg.ptr0, do_skip ? nullptr : logits, do_skip, both.rank(1)); });
                 if (abort_fn && abort_fn()) return -1;
                 if (!do_skip) tok = (stages_[1]->last_argmax_val() > stages_[0]->last_argmax_val()) ? tok1 : tok0;
             } else {
@@ -9590,18 +9591,20 @@ int NemoChonkPipeline::prefill_from(const std::vector<int32_t>& prompt, int star
             if (!do_skip && logits != nullptr) {
                 logits->resize((size_t)config().vocab_size);
             }
+            NcRankAbort both(abort_fn);
             int tok0 = -1, tok1 = -1;
             ep_parallel(
-                [&] { tok0 = stages_[0]->forward_stage(slice, p, nullptr, do_skip ? nullptr : logits, false, do_skip, &abort_fn); },
-                [&] { tok1 = stages_[1]->forward_stage(slice, p, nullptr, do_skip ? nullptr : logits, false, do_skip, &abort_fn); });
+                [&] { tok0 = stages_[0]->forward_stage(slice, p, nullptr, do_skip ? nullptr : logits, false, do_skip, both.rank(0)); },
+                [&] { tok1 = stages_[1]->forward_stage(slice, p, nullptr, do_skip ? nullptr : logits, false, do_skip, both.rank(1)); });
             if (!do_skip) {
                 tok = (stages_[1]->last_argmax_val() > stages_[0]->last_argmax_val()) ? tok1 : tok0;
             }
         } else if (ep_mode_) {
+            NcRankAbort both(abort_fn);
             int tok0 = -1;
             ep_parallel(
-                [&] { tok0 = stages_[0]->forward_stage(slice, p, nullptr, do_skip ? nullptr : logits, false, do_skip, &abort_fn); },
-                [&] { (void)stages_[1]->forward_stage(slice, p, nullptr, nullptr, false, true, &abort_fn); });
+                [&] { tok0 = stages_[0]->forward_stage(slice, p, nullptr, do_skip ? nullptr : logits, false, do_skip, both.rank(0)); },
+                [&] { (void)stages_[1]->forward_stage(slice, p, nullptr, nullptr, false, true, both.rank(1)); });
             tok = tok0;
         } else if (stages_.size() == 1) {
             tok = stages_[0]->forward_stage(slice, p, nullptr, do_skip ? nullptr : logits, false, do_skip, &abort_fn);

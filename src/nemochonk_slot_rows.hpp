@@ -14,6 +14,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
+#include <mutex>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -412,6 +414,34 @@ inline bool nc_use_wide_prefill(bool every_stage_enabled, bool ep_mode, int rem_
     if (!every_stage_enabled || ep_mode || rem_toks <= kNcWideStrip) return false;
     return scratch_rows == 0 || scratch_rows >= kNcWideStrip;
 }
+
+// Cancellation of a forward that two ranks run in parallel. Both must leave at the same block: if each asked the client's
+// state itself, one could stop just before the other sees the cancel, and the other would wait in its next collective
+// for ever. The first rank to reach check number n asks; the other takes that answer.
+class NcRankAbort {
+public:
+    // Empty when there is nothing to ask, like the callback it wraps.
+    explicit NcRankAbort(const std::function<bool()>& ask) : ask_(ask) {
+        if (!ask_) return;
+        for (int r = 0; r < 2; ++r) rank_[r] = [this, r] { return check(r); };
+    }
+    NcRankAbort(const NcRankAbort&) = delete;
+    NcRankAbort& operator=(const NcRankAbort&) = delete;
+    const std::function<bool()>* rank(int r) const { return &rank_[r]; }
+
+private:
+    bool check(int r) {
+        std::lock_guard<std::mutex> lk(mu_);
+        const size_t n = next_[r]++;
+        if (n == answers_.size()) answers_.push_back(ask_());
+        return answers_[n];
+    }
+    const std::function<bool()>& ask_;
+    std::function<bool()> rank_[2];
+    std::mutex mu_;
+    std::vector<bool> answers_;
+    size_t next_[2] = {0, 0};
+};
 
 // Grows the KV memory of one slot on every rank before a parallel forward. `fits(rank)` maps the memory on that rank
 // (each rank must try, so no short-circuit), `make_room()` frees an idle slot on every rank and returns false when

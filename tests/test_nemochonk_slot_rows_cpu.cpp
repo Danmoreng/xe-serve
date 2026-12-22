@@ -14,9 +14,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace xe2;
@@ -662,6 +664,28 @@ static void test_share_prefix_random() {
     CHECK(shared > 1000 && kv.copies == shared);
 }
 
+// Two ranks that stop where they are told to always stop at the same block, whatever moment the client leaves.
+static void test_rank_abort() {
+    CHECK(!*NcRankAbort({}).rank(0) && !*NcRankAbort({}).rank(1));
+    int stopped = 0;
+    for (int round = 0; round < 2000; ++round) {
+        std::atomic<int> asked{0};
+        const int leave = 1 + round % 60;
+        const std::function<bool()> gone = [&] { return ++asked >= leave; }; // turns true between two questions
+        NcRankAbort both(gone);
+        int blocks[2] = {0, 0};
+        auto run = [&](int r) {
+            for (; blocks[r] < 40; ++blocks[r]) if ((*both.rank(r))()) return;
+        };
+        std::thread other([&] { run(1); });
+        run(0);
+        other.join();
+        CHECK(blocks[0] == blocks[1] && blocks[0] == std::min(leave - 1, 40));
+        stopped += blocks[0] < 40;
+    }
+    CHECK(stopped > 0);
+}
+
 static void test_reserve() {
     // The requester can be cancelled after just one TP rank mapped its KV.
     {
@@ -926,6 +950,7 @@ int main() {
     test_slot_reclaim();
     test_share_prefix();
     test_share_prefix_random();
+    test_rank_abort();
     test_reserve();
     test_kv_layout();
     if (g_fail) {
