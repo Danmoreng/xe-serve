@@ -417,7 +417,8 @@ inline bool nc_use_wide_prefill(bool every_stage_enabled, bool ep_mode, int rem_
 
 // Cancellation of a forward that two ranks run in parallel. Both must leave at the same block: if each asked the client's
 // state itself, one could stop just before the other sees the cancel, and the other would wait in its next collective
-// for ever. The first rank to reach check number n asks; the other takes that answer.
+// for ever. The first rank to reach check number n asks; the other takes that answer, so both ranks must make the same
+// checks in the same order.
 class NcRankAbort {
 public:
     // Empty when there is nothing to ask, like the callback it wraps.

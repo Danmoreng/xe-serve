@@ -6025,7 +6025,8 @@ struct NemoChonkModel::Impl {
         if (bb == 0) {
             if (tp_size() == 1 || tp_rank() == 0) {
                 for (int t0 = 0; t0 < M_wide; t0 += kStrip) {
-                    if (abort_fn && (*abort_fn) && (*abort_fn)()) { rt->sync(); return -1; }
+                    // Not with two ranks: only one runs this loop, and both must make the same checks (NcRankAbort).
+                    if (tp_size() == 1 && abort_fn && (*abort_fn) && (*abort_fn)()) { rt->sync(); return -1; }
                     const int n_s = std::min(kStrip, M_wide - t0);
                     std::vector<int32_t> sl(tokens.begin() + t0, tokens.begin() + t0 + n_s);
                     embed_tokens_to_dev(sl, s_emb, start_pos + t0);
@@ -6072,8 +6073,7 @@ struct NemoChonkModel::Impl {
             if (!use_bcs_streams || n_strips <= 1) {
                 for (int t0 = 0; t0 < M_wide; t0 += kStrip) {
                     if (abort_fn && (*abort_fn) && (*abort_fn)()) {
-                        if (tp_size() > 1 && opt.ep_peer != nullptr) opt.ep_peer->notify_failure();
-                        rt->sync();
+                        rt->sync(); // both ranks stop here (NcRankAbort): no failure to report to the peer
                         return false;
                     }
                     const int n_s = std::min(kStrip, M_wide - t0);
@@ -6103,7 +6103,6 @@ struct NemoChonkModel::Impl {
             rt->h2d_bcs(bufs[0], h_streams, (size_t)n0 * 3ULL * (size_t)D * sizeof(uint16_t), ev_h2d[0]);
             for (int si = 0; si < n_strips; ++si) {
                 if (abort_fn && (*abort_fn) && (*abort_fn)()) {
-                    if (tp_size() > 1 && opt.ep_peer != nullptr) opt.ep_peer->notify_failure();
                     s_streams = orig_s;
                     rt->sync();
                     rt->sync_bcs();

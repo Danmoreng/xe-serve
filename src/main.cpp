@@ -8062,14 +8062,15 @@ public:
                     return;
                 }
                 let_go_locked();
-                auto& leader = *p_.slots_[(size_t)src.wait];
-                ++leader.followers;
                 bool stop = false;
-                while (!stop && Slot::find_source(p_.slots_, slot_, key, need_spec).wait >= 0) {
+                for (int leader = src.wait; !stop && leader >= 0;
+                     leader = Slot::find_source(p_.slots_, slot_, key, need_spec).wait) {
+                    ++p_.slots_[(size_t)leader]->followers;
                     p_.cv_.wait_for(lk, std::chrono::milliseconds(50));
+                    --p_.slots_[(size_t)leader]->followers;
                     stop = aborted();
                 }
-                --leader.followers; // hold_locked() queues for the engine before it gives the lock away
+                // hold_locked() queues for the engine before it gives the lock away
                 p_.cv_.notify_all();
                 hold_locked(lk);
                 if (stop) return;
