@@ -10150,7 +10150,8 @@ static void print_usage() {
         "                                runs today; other ratios and auto fail closed before model load until per-rank sharding lands.\n"
         "  --tp-collective-dtype bf16|int8  Qwen4 MoE --tp 2: dtype of prefill (M > 32 rows) all-reduce and SP RS/AG collectives. int8 sends\n"
         "                                per-128-block INT8 + FP32 scales (~1.94x fewer bytes) and is approximate; decode and speculative verify\n"
-        "                                (M <= 32) always stay exact BF16. Default bf16. Env alias when the flag is absent: XE_TP_PREFILL_INT8=0|1.\n\n"
+        "                                (M <= 32) always stay exact BF16. Default bf16. Env alias when the flag is absent: XE_TP_PREFILL_INT8=0|1.\n"
+        "                                NemoChonk --tp 2 honours it too, but defaults to int8.\n\n"
         "Supported models (fail-closed DNR-014):\n"
         "  - Qwen3.5 / Qwen3.8 Hybrid (XeBit4, XeBit3.6m, XeBit3) + optional --dflash2\n"
         "  - Inkling-2-Mini (native NVFP4 / MXFP8) + built-in --dspark 1..7\n"
@@ -12930,6 +12931,9 @@ static int run_main(int argc, char** original_argv) {
         bool nc_vision_enabled = xe2::ncv::enable_vision_for_slots(
             po.model.slots, vision_explicit || vision_residency_flag, nc_vision_avail,
             po.tp, po.ep, po.pp, po.devices.size());
+        // --tp-collective-dtype bf16 makes the P2P prompt collectives exact (same bits as XE_TP_NO_P2P=1); without the
+        // flag NemoChonk keeps its INT8 prompt collectives.
+        if (po.tp > 1 && (tp_collective_dtype_arg || std::getenv("XE_TP_PREFILL_INT8") != nullptr)) po.model.tp_collective_i8 = tp_prefill_int8 ? 1 : 0;
         // Vision: reserve the encoder's peak VRAM before the expert tier sizes itself.
         if (nc_vision_avail && vision_residency_requested == xe2::VisionWeightResidency::Cpu) {
             throw std::runtime_error("Fail-closed: --vision-residency cpu is currently supported for Qwen4 Vision only, not NemoChonk");

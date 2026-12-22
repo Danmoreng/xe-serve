@@ -7758,8 +7758,12 @@ kernel void nc_tp2_moe_reduce_ar_rmsnorm(
     global const ulong*  restrict peer_bufs,  // [2]
     global const ulong*  restrict peer_flags, // [2]
     global uint*         restrict sync,       // [0] epoch, [8] arrival counter, [16] error flag
-    const int rank, const int top_k, const int L, const int slot_stride, const float eps
+    const int rank_mode, const int top_k, const int L, const int slot_stride, const float eps
 ) {
+    // rank_mode = rank | (mode << 8): 0 P2P exchange (peer store + flag wait), 1 and 2 the two halves of the same
+    // arithmetic around a host relay (XE_TP_NO_P2P=1), so both transports give the same bits.
+    const int rank = rank_mode & 1;
+    const int xmode = rank_mode >> 8;
     const int m = (int)get_group_id(0);
     const int lid = (int)get_local_id(0);
     const int peer = 1 - rank;
@@ -7783,11 +7787,13 @@ kernel void nc_tp2_moe_reduce_ar_rmsnorm(
             }
         }
         loc_slm[d] = acc;
-        pdst[d] = acc;
+        if (xmode != 2) pdst[d] = acc;
     }
 
     work_group_barrier(CLK_GLOBAL_MEM_FENCE, memory_scope_all_svm_devices);
-    if (lid == 0) {
+    if (xmode == 1) return;               // host relay, phase 1: the contribution is in peer_bufs[peer]
+    if (lid == 0 && xmode != 0) bail_slm = 0;  // phase 2: the peer's contribution is already in peer_bufs[rank]
+    if (lid == 0 && xmode == 0) {
         volatile global atomic_uint* cnt = (volatile global atomic_uint*)(sync + 8);
         const uint old = atomic_fetch_add_explicit(cnt, 1u, memory_order_acq_rel, memory_scope_device);
         if ((int)old == (int)get_num_groups(0) - 1) {
@@ -7994,13 +8000,17 @@ kernel void nc_fp8_smallk_gemv_bf16(
 // Lean cross-GPU P2P barrier for 256-thread NemoChonk TP2 all-reduce kernels.
 // Skips the redundant multi-WG arrival atomic/acq_rel fence when get_num_groups(0) == 1
 // and polls the local peer flag with relaxed ordering before a single WG-wide acquire fence.
+// Returns 0 when the caller must stop (peer timeout, or phase 1 of a host relay).
 inline int nc_tp2_barrier_256(
     global const ulong* restrict peer_flags,
     global uint*        restrict sync,
     const int rank, const int peer, const int lid, const uint ep,
-    local int* bail_slm
+    local int* bail_slm, const int xmode
 ) {
     work_group_barrier(CLK_GLOBAL_MEM_FENCE, memory_scope_all_svm_devices);
+    // Host relay: phase 1 stops here (its contribution is in peer_bufs[peer]); phase 2 goes on with no flags,
+    // the peer's contribution is already in peer_bufs[rank].
+    if (xmode != 0) return xmode == 2;
     if (lid == 0) {
         int is_last = 1;
         if (get_num_groups(0) == 1u) {
@@ -8051,9 +8061,13 @@ kernel void nc_tp2_ar_wide_write_read_rmsnorm_bf16(
     global const ulong*  restrict peer_bufs,    // [2]
     global const ulong*  restrict peer_flags,   // [2]
     global uint*         restrict sync,         // [0] epoch, [8] arrival counter, [16] error flag
-    const int rank, const int D, const int slot_stride,
+    const int rank_mode, const int D, const int slot_stride,
     const float max_forget, const float eps, const int has_extra
 ) {
+    // rank_mode = rank | (mode << 8): 0 P2P exchange (peer store + flag wait), 1 and 2 the two halves of the same
+    // arithmetic around a host relay (XE_TP_NO_P2P=1), so both transports give the same bits.
+    const int rank = rank_mode & 1;
+    const int xmode = rank_mode >> 8;
     const int m = (int)get_group_id(0);
     const int lid = (int)get_local_id(0);
     const int peer = 1 - rank;
@@ -8084,11 +8098,11 @@ kernel void nc_tp2_ar_wide_write_read_rmsnorm_bf16(
                 nc_f2bf(nc_bf2f(a.s4) + nc_bf2f(e.s4)), nc_f2bf(nc_bf2f(a.s5) + nc_bf2f(e.s5)),
                 nc_f2bf(nc_bf2f(a.s6) + nc_bf2f(e.s6)), nc_f2bf(nc_bf2f(a.s7) + nc_bf2f(e.s7)));
             const uint4 u = as_uint4(sum);
-            pdst[v] = u;
+            if (xmode != 2) pdst[v] = u;
             dst_v[v] = u;
         }
     } else {
-        for (int v = lid; v < n_vec; v += 256) pdst[v] = src_v[v];
+        if (xmode != 2) for (int v = lid; v < n_vec; v += 256) pdst[v] = src_v[v];
     }
 
     // Hoist scalar logits ahead of the P2P spin so exp()/sigmoid() hides inside peer wait.
@@ -8102,7 +8116,7 @@ kernel void nc_tp2_ar_wide_write_read_rmsnorm_bf16(
     const float f1 = nc_bfr(nc_sigmoid(nc_bf2f(read_logit[1])));
     const float f2 = nc_bfr(nc_sigmoid(nc_bf2f(read_logit[2])));
 
-    if (!nc_tp2_barrier_256(peer_flags, sync, rank, peer, lid, ep, &bail_slm)) return;
+    if (!nc_tp2_barrier_256(peer_flags, sync, rank, peer, lid, ep, &bail_slm, xmode)) return;
 
     global ushort* srow = streams + (long)m * 3L * D;
     global uint4* s0_v = (global uint4*)srow;
@@ -8185,9 +8199,13 @@ kernel void nc_tp2_ar_wide_write_read2_rmsnorm_bf16(
     global const ulong*  restrict peer_bufs,    // [2]
     global const ulong*  restrict peer_flags,   // [2]
     global uint*         restrict sync,         // [0] epoch, [8] arrival counter, [16] error flag
-    const int rank, const int D, const int slot_stride,
+    const int rank_mode, const int D, const int slot_stride,
     const float max_forget, const float eps, const int has_extra
 ) {
+    // rank_mode = rank | (mode << 8): 0 P2P exchange (peer store + flag wait), 1 and 2 the two halves of the same
+    // arithmetic around a host relay (XE_TP_NO_P2P=1), so both transports give the same bits.
+    const int rank = rank_mode & 1;
+    const int xmode = rank_mode >> 8;
     const int m = (int)get_group_id(0);
     const int lid = (int)get_local_id(0);
     const int peer = 1 - rank;
@@ -8220,11 +8238,11 @@ kernel void nc_tp2_ar_wide_write_read2_rmsnorm_bf16(
                 nc_f2bf(nc_bf2f(a.s4) + nc_bf2f(e.s4)), nc_f2bf(nc_bf2f(a.s5) + nc_bf2f(e.s5)),
                 nc_f2bf(nc_bf2f(a.s6) + nc_bf2f(e.s6)), nc_f2bf(nc_bf2f(a.s7) + nc_bf2f(e.s7)));
             const uint4 u = as_uint4(sum);
-            pdst[v] = u;
+            if (xmode != 2) pdst[v] = u;
             dst0_v[v] = u;
         }
     } else {
-        for (int v = lid; v < n_vec; v += 256) pdst[v] = src_v[v];
+        if (xmode != 2) for (int v = lid; v < n_vec; v += 256) pdst[v] = src_v[v];
     }
 
     const float w0 = 2.0f * nc_sigmoid(nc_bf2f(write_logit[0]));
@@ -8240,7 +8258,7 @@ kernel void nc_tp2_ar_wide_write_read2_rmsnorm_bf16(
     const float b1 = nc_bfr(nc_sigmoid(nc_bf2f(read_logit1[1])));
     const float b2 = nc_bfr(nc_sigmoid(nc_bf2f(read_logit1[2])));
 
-    if (!nc_tp2_barrier_256(peer_flags, sync, rank, peer, lid, ep, &bail_slm)) return;
+    if (!nc_tp2_barrier_256(peer_flags, sync, rank, peer, lid, ep, &bail_slm, xmode)) return;
 
     global ushort* srow = streams + (long)m * 3L * D;
     global uint4* s0_v = (global uint4*)srow;
@@ -8939,10 +8957,14 @@ kernel void nc_tp2_ar_mix_moe_wide_read_bf16(
     global const ulong*  restrict peer_bufs,    // [2]
     global const ulong*  restrict peer_flags,   // [2]
     global uint*         restrict sync,         // [0] epoch, [8] arrival counter, [16] error flag
-    const int rank, const int M, const int D, const int L, const int top_k,
+    const int rank_mode, const int M, const int D, const int L, const int top_k,
     const int slot_byte_stride, const int lat_byte_off,
     const float max_forget, const float eps
 ) {
+    // rank_mode = rank | (mode << 8): 0 P2P exchange (peer store + flag wait), 1 and 2 the two halves of the same
+    // arithmetic around a host relay (XE_TP_NO_P2P=1), so both transports give the same bits.
+    const int rank = rank_mode & 1;
+    const int xmode = rank_mode >> 8;
     const int m = (int)get_group_id(0);
     const int lid = (int)get_local_id(0);
     const int peer = 1 - rank;
@@ -8962,7 +8984,7 @@ kernel void nc_tp2_ar_mix_moe_wide_read_bf16(
     const long row_off_d = (long)m * (long)D;
     global const uint4* src_v = (global const uint4*)(mix_local + row_off_d);
     global uint4* pdst_d = (global uint4*)(((global uchar*)(uintptr_t)peer_bufs[peer]) + slot_boff + (size_t)row_off_d * 2u);
-    for (int v = lid; v < n_vec; v += 256) pdst_d[v] = src_v[v];
+    if (xmode != 2) for (int v = lid; v < n_vec; v += 256) pdst_d[v] = src_v[v];
 
     // 2. Reduce local routed MoE latent [m, 0..L-1] FP32 -> loc_slm + 16B float4 PCIe push to peer slot
     const long row_off_l = (long)m * (long)L;
@@ -8988,7 +9010,7 @@ kernel void nc_tp2_ar_mix_moe_wide_read_bf16(
             loc_slm[d0 + 1] = acc.s1;
             loc_slm[d0 + 2] = acc.s2;
             loc_slm[d0 + 3] = acc.s3;
-            pdst_l4[i] = acc;
+            if (xmode != 2) pdst_l4[i] = acc;
         }
     } else {
         for (int d = lid; d < L; d += 256) {
@@ -9000,7 +9022,7 @@ kernel void nc_tp2_ar_mix_moe_wide_read_bf16(
                 }
             }
             loc_slm[d] = acc;
-            pdst_l[d] = acc;
+            if (xmode != 2) pdst_l[d] = acc;
         }
     }
 
@@ -9016,7 +9038,7 @@ kernel void nc_tp2_ar_mix_moe_wide_read_bf16(
     const float f2 = nc_bfr(nc_sigmoid(nc_bf2f(read_logit[2])));
 
     // 3. SINGLE lean cross-GPU P2P barrier for BOTH payloads!
-    if (!nc_tp2_barrier_256(peer_flags, sync, rank, peer, lid, ep, &bail_slm)) return;
+    if (!nc_tp2_barrier_256(peer_flags, sync, rank, peer, lid, ep, &bail_slm, xmode)) return;
 
     // 4. Finish mixer wide_write + read_rmsnorm -> out_x_bf16 AND latent AR + RMSNorm -> out_lat_bf16
     global ushort* srow = streams + (long)m * 3L * D;

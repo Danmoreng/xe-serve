@@ -303,6 +303,17 @@ inline int nc_env_prefill_chunk() {
     return 0;
 }
 
+// --tp 2 collectives of more than 32 rows (prompt chunks) through P2P: INT8 (lossy, half the bytes) or BF16, which adds
+// in the same order and precision as the host relay (XE_TP_NO_P2P=1), so both transports give the same bits.
+// XE_NC_TP_I8_AR (0/off or anything else) wins; then --tp-collective-dtype (opt: 1 int8, 0 bf16); not given: INT8.
+inline bool nc_tp_i8_collectives(const char* env, int opt) {
+    if (env != nullptr && *env) {
+        const std::string v(env);
+        return v != "0" && v != "off";
+    }
+    return opt != 0;
+}
+
 // Rows the forward scratch must hold from load on with several slots, so that no request allocates device memory:
 // a prefill chunk, an MTP catch-up of `mtp_catchup_rows` hidden states, or a shared / verify step of `step_rows`.
 // With the wide sweep enabled (`wide_sweep`, see nc_wide_sweep_enabled) the wide prefill runs strips of kNcWideStrip
