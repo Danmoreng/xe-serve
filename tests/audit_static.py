@@ -1716,12 +1716,41 @@ def check_no_raw_ze_mem_free():
     print(f"[PASS] Raw zeMemFree / dispatch-cache invalidation gate ({len(files)} src files, 0 raw frees outside l0_runtime.*)")
 
 
+def check_subgroup_reqd_size():
+    """Every kernel using subgroup ops must declare intel_reqd_sub_group_size(...) so Xe3 IGC cannot silently pick SIMD32."""
+    bad = []
+    sg_op_pat = re.compile(r"\b(intel_sub_group_\w+|sub_group_\w+|get_sub_group_\w+)\b")
+    kern_pat = re.compile(r"\b(?:__)?kernel\s+void\s+(\w+)\s*\(")
+    cl_files = sorted(glob.glob(f"{ROOT}/kernels/*.cl"))
+    for path in cl_files:
+        raw = open(path).read()
+        nc = _blank_cpp_comments_and_strings(raw)
+        rel = os.path.relpath(path, ROOT)
+        for m in kern_pat.finditer(nc):
+            name = m.group(1)
+            pre = nc[max(0, m.start() - 300):m.start()]
+            if "intel_reqd_sub_group_size" in pre:
+                continue
+            bstart = nc.find("{", m.end())
+            if bstart < 0:
+                continue
+            body, _ = _extract_brace_block(nc, bstart)
+            op = sg_op_pat.search(body)
+            if op:
+                line_no = raw.count("\n", 0, m.start()) + 1
+                bad.append(f"{rel}:{line_no}: {name} uses {op.group(1)} without __attribute__((intel_reqd_sub_group_size(...)))")
+    if bad:
+        raise AssertionError("Subgroup kernel missing intel_reqd_sub_group_size:\n  " + "\n  ".join(bad[:30]))
+    print(f"[PASS] Subgroup intel_reqd_sub_group_size gate ({len(cl_files)} .cl files, 0 unannotated subgroup kernels)")
+
+
 if __name__ == "__main__":
     check_macro_self_shadowing()
     check_kernel_abi()
     check_qwen38_gpu_test_abi()
     check_duplicate_cl_kernels()
     check_decode128_spill_coverage()
+    check_subgroup_reqd_size()
     check_cpp_warnings()
     check_install_sh()
     check_privacy()

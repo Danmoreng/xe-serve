@@ -10373,7 +10373,8 @@ static std::vector<MainTopologyDevice> discover_topology_devices() {
             d.topo.vram_bytes = vram;
             d.topo.bandwidth_gbps = xe2::gpu_bandwidth_gbps(props.deviceId);
             d.device_id = props.deviceId;
-            d.arch_tag = xe2::doctor::battlemage_arch(props.deviceId);
+            d.arch_tag = xe2::battlemage_arch(props.deviceId);
+            if (d.arch_tag.empty()) d.arch_tag = xe2::integrated_xe_arch(props.deviceId);
             if (d.arch_tag.empty()) d.arch_tag = "spirv-jit";
             out.push_back(d);
             handles.push_back(dev);
@@ -10415,11 +10416,21 @@ static std::vector<xe2::TopologyGpu> topology_public_devices(const std::vector<M
 
 static std::vector<xe2::TopologyGpu> topology_battlemage_preferred_devices(const std::vector<MainTopologyDevice>& devices) {
     bool has_bmg = false;
-    for (const auto& d : devices) has_bmg = has_bmg || !xe2::doctor::battlemage_arch(d.device_id).empty();
+    bool has_xe_igpu = false;
+    for (const auto& d : devices) {
+        has_bmg = has_bmg || !xe2::battlemage_arch(d.device_id).empty();
+        has_xe_igpu = has_xe_igpu || !xe2::integrated_xe_arch(d.device_id).empty();
+    }
     std::vector<xe2::TopologyGpu> out;
     out.reserve(devices.size());
     for (const auto& d : devices) {
-        if (!has_bmg || !xe2::doctor::battlemage_arch(d.device_id).empty()) out.push_back(d.topo);
+        if (has_bmg) {
+            if (!xe2::battlemage_arch(d.device_id).empty()) out.push_back(d.topo);
+        } else if (has_xe_igpu) {
+            if (!xe2::integrated_xe_arch(d.device_id).empty()) out.push_back(d.topo);
+        } else {
+            out.push_back(d.topo);
+        }
     }
     return out;
 }
@@ -13683,13 +13694,12 @@ static int run_main(int argc, char** original_argv) {
         return cfg;
     };
 
-    // Only discrete Arc parts are supported: an empty arch tag means the device
-    // is either an integrated GPU or an unknown stepping, and both must not run
-    // kernels here (the fork's kernels are AOT per arch). --force-spirv is the
-    // explicit opt-in for portable testing.
+    // Supported Intel Arc parts are discrete Battlemage (bmg_g21/bmg_g31) and
+    // integrated Xe2/Xe3 (lnl_m/ptl) via portable SPIR-V JIT. --force-spirv is the
+    // explicit opt-in for other devices.
     auto check_supported_device = [&](const xe2::L0Runtime& l0) {
         if (l0.arch_tag_.empty() && !force_spirv) {
-            throw std::runtime_error("device " + std::to_string(device_idx) + " is not a supported discrete Intel Arc target (no AOT arch); integrated GPUs are refused - pick the Arc card with --device, or pass --force-spirv");
+            throw std::runtime_error("device " + std::to_string(device_idx) + " is not a supported Intel Arc target (no AOT arch or supported lnl_m/ptl iGPU); legacy integrated GPUs are refused - pick the Arc GPU with --device, or pass --force-spirv");
         }
     };
 

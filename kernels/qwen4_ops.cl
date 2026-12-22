@@ -4770,6 +4770,7 @@ kernel void qwen4_hc_comb_norm_actq8_inj_ar_bf16(
 // 16. Wave C2: 2D Parallel Causal GDN Conv1D + SiLU for Prefill (2048 WGs vs 32!)
 //     Grid: (ceil(C / 256), ceil(M / 16), 1), Local: (256, 1, 1)
 // =========================================================================
+__attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_gdn_conv_silu_prefill_bf16(
     global const ushort* restrict raw_in,    // [M_full, in_stride] BF16
     global const ushort* restrict conv_w,    // [C, 4] BF16

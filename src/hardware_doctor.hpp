@@ -332,17 +332,11 @@ struct GpuSysInfo {
     std::string driver;
     std::string arch;
     bool battlemage = false;
+    bool xe_igpu = false;
 };
 
-inline std::string battlemage_arch(uint32_t device) {
-    // Match L0Runtime device-ID classification (src/l0_runtime.cpp):
-    //   0xE20x / 0xE21x -> bmg_g21 (Arc B570 / B580 / Pro B50 / Pro B60)
-    //   0xE22x          -> bmg_g31 (Arc Pro B65 / B65 Super / Pro B70, incl. 0xE223)
-    const uint32_t masked = device & 0xFFF0u;
-    if (masked == 0xE200u || masked == 0xE210u) return "bmg_g21";
-    if (masked == 0xE220u) return "bmg_g31";
-    return {};
-}
+using xe2::battlemage_arch;
+using xe2::integrated_xe_arch;
 
 inline std::vector<GpuSysInfo> scan_intel_gpus(const std::string& sys_root) {
     std::vector<GpuSysInfo> out;
@@ -367,6 +361,10 @@ inline std::vector<GpuSysInfo> scan_intel_gpus(const std::string& sys_root) {
         if (!sl_ec) g.driver = driver.filename().string();
         g.arch = battlemage_arch(g.device);
         g.battlemage = !g.arch.empty();
+        if (!g.battlemage) {
+            g.arch = integrated_xe_arch(g.device);
+            g.xe_igpu = !g.arch.empty();
+        }
         out.push_back(std::move(g));
     }
     std::sort(out.begin(), out.end(), [](const GpuSysInfo& a, const GpuSysInfo& b) { return a.card < b.card; });
@@ -711,7 +709,7 @@ inline bool probe_odirect(const fs::path& dir, std::string& error) {
 inline hwpolicy::GpuTopology gpu_topology(const std::vector<GpuSysInfo>& gpus) {
     hwpolicy::GpuTopology t;
     for (const auto& g : gpus) {
-        if (!g.battlemage) continue;
+        if (!g.battlemage && !g.xe_igpu) continue;
         uint64_t vram = read_u64_file(g.device_path / "mem_info_vram_total");
         if (vram == 0) vram = read_u64_file(g.card_path / "mem_info_vram_total");
         if (vram == 0) vram = known_vram_bytes(g.device);   // the xe driver does not expose mem_info_vram_total
@@ -721,9 +719,7 @@ inline hwpolicy::GpuTopology gpu_topology(const std::vector<GpuSysInfo>& gpus) {
         }
         if (t.count == 0) {
             t.arch = g.arch;
-            const PcieLink link = read_pcie_link(g.device_path);
-            t.pcie_gt_s = parse_link_speed(link.cur_speed_s);
-            t.pcie_width = link.cur_width;
+            if (!g.xe_igpu) { const PcieLink l = read_pcie_link(g.device_path); t.pcie_gt_s = parse_link_speed(l.cur_speed_s); t.pcie_width = l.cur_width; }
         }
         ++t.count;
         if (vram > 0 && (t.vram_bytes == 0 || vram < t.vram_bytes)) t.vram_bytes = vram;
@@ -934,17 +930,25 @@ inline Report collect_report(const Options& input_opts) {
 
     const std::vector<GpuSysInfo> gpus = scan_intel_gpus(sys);
     int battlemage_count = 0;
-    for (const auto& g : gpus) if (g.battlemage) ++battlemage_count;
+    int xe_igpu_count = 0;
+    for (const auto& g : gpus) {
+        if (g.battlemage) ++battlemage_count;
+        if (g.xe_igpu) ++xe_igpu_count;
+    }
     if (gpus.empty()) {
         add_check(r, "gpu.intel", "gpu", Status::Fail,
                   "No Intel GPU found in sysfs",
                   "No PCI device with vendor 0x8086 was found under " + sys + "/class/drm.",
                   "Check `lspci -nnk | grep -A3 -E 'VGA|3D|Display'` and enable the Arc GPU in BIOS/firmware.");
-    } else if (battlemage_count == 0) {
+    } else if (battlemage_count == 0 && xe_igpu_count == 0) {
         add_check(r, "gpu.battlemage", "gpu", Status::Fail,
-                  "Intel display hardware is present, but no Arc Battlemage GPU was detected",
-                  "xe-serve supports Arc B570/B580 and Arc Pro B50/B60/B65/B70 Xe2 cards.",
-                  "Use a supported Battlemage card, or run xe-serve on the host that has it installed.");
+                  "Intel display hardware is present, but no supported Arc GPU was detected",
+                  "xe-serve supports Arc B570/B580, Arc Pro B50/B60/B65/B70 (Xe2), and Lunar Lake / Panther Lake Xe2/Xe3 iGPUs.",
+                  "Use a supported Intel Arc GPU, or run xe-serve on the host that has it installed.");
+    } else if (battlemage_count == 0) {
+        add_check(r, "gpu.xe_igpu", "gpu", Status::Pass,
+                  std::to_string(xe_igpu_count) + " Intel Arc Xe2/Xe3 integrated GPU" + (xe_igpu_count == 1 ? "" : "s") + " detected (SPIR-V JIT / UMA)",
+                  "Lunar Lake (lnl_m) / Panther Lake (ptl) PCI IDs are visible in sysfs; kernels compile via portable SPIR-V JIT.");
     } else {
         add_check(r, "gpu.battlemage", "gpu", Status::Pass,
                   std::to_string(battlemage_count) + " Intel Arc Battlemage GPU" + (battlemage_count == 1 ? "" : "s") + " detected",
@@ -960,7 +964,7 @@ inline Report collect_report(const Options& input_opts) {
     }
 
     for (const auto& g : gpus) {
-        if (!g.battlemage) continue;
+        if (!g.battlemage && !g.xe_igpu) continue;
         const std::string prefix = "gpu." + g.card;
         if (g.driver == "xe") {
             add_check(r, prefix + ".driver", "driver", Status::Pass,
@@ -996,6 +1000,8 @@ inline Report collect_report(const Options& input_opts) {
                       g.card + " has no connected display output",
                       "The inference GPU is not driving a monitor.");
         }
+
+        if (g.xe_igpu) continue;
 
         const PcieLink link = read_pcie_link(g.device_path);
         const std::string& cur_speed_s = link.cur_speed_s;

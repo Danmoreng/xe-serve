@@ -3671,7 +3671,8 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_qkv_gate_rope_= l0_.get_kernel(mod_gdn_, "qwen3_qkv_gate_norm_rope_store_bf16");
     k_qkv_gate_rope_i8_= l0_.try_get_kernel(mod_q4_128_, "qwen4_qkv_gate_norm_rope_store_i8");
     k_qkv_gate_rope_i8_v2_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_qkv_gate_norm_rope_store_i8_v2");
-    mod_vis_        = l0_.load_module(kdir, "qwen4_vision");
+    mod_vis_        = l0_.load_module(kdir, "qwen4_vision",
+                                      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
     k_qkv_gate_mrope_= l0_.get_kernel(mod_vis_, "qwen4_qkv_gate_norm_mrope_store_bf16");
     k_qkv_gate_mrope_i8_= l0_.try_get_kernel(mod_q4_128_, "qwen4_qkv_gate_norm_mrope_store_i8");
     k_idx_qk_mrope_ = l0_.get_kernel(mod_vis_, "qwen4_qsa_indexer_qk_mrope_bf16");

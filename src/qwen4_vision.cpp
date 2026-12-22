@@ -973,7 +973,8 @@ Qwen4VisionEncoder::Qwen4VisionEncoder(L0Runtime& l0,
     vision::check_supported_geometry(cfg_);
 
     if (residency_ != VisionWeightResidency::Cpu) {
-        mod_vis_   = l0_.load_module(kernel_dir, "qwen4_vision");
+        mod_vis_   = l0_.load_module(kernel_dir, "qwen4_vision",
+                                     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
         k_pos_add_ = l0_.get_kernel(mod_vis_, "vis_pos_embed_add_bf16");
         k_ln_      = l0_.get_kernel(mod_vis_, "vis_layernorm_bf16");
         k_gemm_    = l0_.get_kernel(mod_vis_, "vis_gemm_bf16_bias");

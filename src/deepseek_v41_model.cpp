@@ -1473,8 +1473,10 @@ void DeepseekV41Model::init(const std::string& model_dir) {
             topk32_enable_ = (es == "1");
         }
         topk32_min_tc_ = dsv41_parse_env_int("XE_DSV41_TOPK32_MIN_TC", std::getenv("XE_DSV41_TOPK32_MIN_TC"), 24576, 1024, 1 << 24);
-        mod_ = rt_->load_module(opt_.kernel_dir, "deepseek_v41_ops");
-        mod_128_ = rt_->load_module(opt_.kernel_dir, "deepseek_v41_ops_decode128");
+        mod_ = rt_->load_module(opt_.kernel_dir, "deepseek_v41_ops",
+                                "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
+        mod_128_ = rt_->load_module(opt_.kernel_dir, "deepseek_v41_ops_decode128",
+                                    "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt");
         k_sparse_attn16_ = rt_->get_kernel(mod_128_, "dsv41_sparse_attn");
         k_fp8_xmx_ = (decode128_enable_ && mod_128_) ? rt_->try_get_kernel(mod_128_, "dsv41_fp8_xmx_gemm") : nullptr;
         if (!k_fp8_xmx_) k_fp8_xmx_ = rt_->try_get_kernel(mod_, "dsv41_fp8_xmx_gemm");
