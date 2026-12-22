@@ -701,7 +701,6 @@ int main(int argc, char** argv) {
 
         // Cross-rank expert sums (nemochonk_ops.cl, nemochonk_ops_decode128 options).
         Cl cl_nc;
-        cl_nc.opts += " -I " + kdir;
         const std::string nc_src = read_file(kdir + "/nemochonk_ops.cl");
         if (!cl_nc.init(nc_src)) return skip_or_fail("no OpenCL CPU device");
         cl_device_svm_capabilities caps = 0;
