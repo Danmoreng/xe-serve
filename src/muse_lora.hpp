@@ -230,19 +230,36 @@ inline MuseLoraAdapter load_muse_lora_adapter(const std::string& adapter_dir,
 
     if (cfg.has("target_modules")) {
         const JsonVal& tm = cfg.at("target_modules");
-        auto check_tm = [](const std::string& s) {
-            if (!detail::is_muse_supported_target_name(s)) {
-                throw std::runtime_error("Fail-closed: unsupported Muse LoRA target module '" + s +
-                    "' (supported: q_proj, k_proj, v_proj, o_proj, gate_proj, output_gate_proj, up_proj, down_proj, lm_head)");
+        auto check_tm = [](const std::string& s, bool allow_regex) {
+            if (detail::is_muse_supported_target_name(s)) return;
+            if (allow_regex) {
+                // PEFT regex target_modules: validate it compiles and never matches embed_tokens / vision_tower.
+                // Every tensor key in adapter_model.safetensors is still strictly parsed & shape-checked below.
+                try {
+                    const std::regex re(s);
+                    static const char* kForbidden[] = {
+                        "model.language_model.embed_tokens",
+                        "model.vision_tower.layers.0.self_attn.q_proj",
+                        "embed_tokens",
+                    };
+                    for (const char* f : kForbidden) {
+                        if (std::regex_search(f, re)) {
+                            throw std::runtime_error("Fail-closed: Muse LoRA target_modules regex matches forbidden path '" + std::string(f) + "'");
+                        }
+                    }
+                    return;
+                } catch (const std::regex_error&) {}
             }
+            throw std::runtime_error("Fail-closed: unsupported Muse LoRA target module '" + s +
+                "' (supported: q_proj, k_proj, v_proj, o_proj, gate_proj, output_gate_proj, up_proj, down_proj, lm_head)");
         };
         if (tm.type == JsonVal::Array) {
             for (const auto& v : tm.arr) {
                 if (v.type != JsonVal::String) throw std::runtime_error("Fail-closed: target_modules entries must be strings");
-                check_tm(v.str);
+                check_tm(v.str, false);
             }
         } else if (tm.type == JsonVal::String) {
-            check_tm(tm.str);
+            check_tm(tm.str, true);
         }
     }
 
