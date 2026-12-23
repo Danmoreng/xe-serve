@@ -4,6 +4,7 @@
 #pragma once
 
 #include "adaptive_wait.hpp"
+#include "platform_compat.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -108,7 +109,7 @@ class HttpWorkerPool {
             {
                 std::lock_guard lock(mu_);
                 active_.erase(fd);
-                ::close(fd);
+                xe_close_socket(fd);
             }
         }
     }
@@ -144,7 +145,7 @@ public:
         {
             std::lock_guard lock(mu_);
             stopping_ = true;
-            for (int fd : pending_) ::close(fd);
+            for (int fd : pending_) xe_close_socket(fd);
             pending_.clear();
             for (int fd : active_) ::shutdown(fd, SHUT_RDWR);
         }

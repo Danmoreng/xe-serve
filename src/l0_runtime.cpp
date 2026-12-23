@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include "l0_runtime.hpp"
+#include "platform_compat.hpp"
 #include "l0_module_path.hpp"
 #include "env_num.hpp"
 #include "host_pin_budget.hpp"
@@ -31,6 +32,9 @@ static void ensure_neo_shader_cache_env() {
         if (std::getenv("NEO_CACHE_DIR") == nullptr) {
             const char* xdg = std::getenv("XDG_CACHE_HOME");
             const char* home = std::getenv("HOME");
+#if defined(_WIN32)
+            if (!home || !home[0]) home = std::getenv("USERPROFILE");
+#endif
             std::filesystem::path dir;
             if (xdg != nullptr && xdg[0] != '\0' && std::filesystem::path(xdg).is_absolute()) {
                 dir = std::filesystem::path(xdg) / "neo_compiler_cache";
@@ -41,10 +45,10 @@ static void ensure_neo_shader_cache_env() {
                 std::error_code ec;
                 std::filesystem::create_directories(dir, ec);
                 if (!ec) {
-                    ::setenv("NEO_CACHE_DIR", dir.c_str(), 0);
+                    ::setenv("NEO_CACHE_DIR", dir.string().c_str(), 0);
                 } else if (std::getenv("XE_SERVE_L0_DEBUG") != nullptr) {
                     std::fprintf(stderr, "[L0] debug: cannot create NEO shader cache dir %s: %s\n",
-                                 dir.c_str(), ec.message().c_str());
+                                 dir.string().c_str(), ec.message().c_str());
                 }
             }
         }
@@ -559,7 +563,7 @@ L0Runtime::~L0Runtime() {
             }
         }
         if (released) {
-            std::free(ip.first);
+            xe_aligned_free(ip.first);
             HostPinBudget::process().release(ip.second);
         }
     }
@@ -997,11 +1001,11 @@ void* L0Runtime::alloc_imported_host(size_t bytes) {
     for (size_t off = 0; off < alloc_bytes; off += 4096) p[off] = 0;
     const ze_result_t r = zex_import_ext_ptr_(driver_, ptr, alloc_bytes);
     if (r != ZE_RESULT_SUCCESS) {
-        std::free(ptr);
+        xe_aligned_free(ptr);
         return nullptr;
     }
     try { imported_host_allocs_.push_back({ptr, alloc_bytes}); } catch (...) {
-        if (zex_release_ext_ptr_(driver_, ptr) == ZE_RESULT_SUCCESS) std::free(ptr);
+        if (zex_release_ext_ptr_(driver_, ptr) == ZE_RESULT_SUCCESS) xe_aligned_free(ptr);
         throw;
     }
     pin.disarm();
@@ -1021,7 +1025,7 @@ void L0Runtime::free_imported_host(void* ptr, size_t bytes) {
     ze_check(zex_release_ext_ptr_(driver_, ptr), "zexDriverReleaseImportedPointer");
     kernel_dispatch_cache_.clear(); // prevent stale pointer-bit reuse across imported-host release
     imported_host_allocs_.erase(it);
-    std::free(ptr);
+    xe_aligned_free(ptr);
     HostPinBudget::process().release(alloc_bytes);
 }
 

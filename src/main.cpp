@@ -3807,8 +3807,18 @@ private:
         }
     }
 
+    struct DflashDraft {
+        int row = 0;
+        int k = 0;
+        int k_prop = 0;
+        int selector_k = 0;
+        std::array<int, xe2::kSwarmMaxDraftK * 64> ids;
+        std::array<float, xe2::kSwarmMaxDraftK * 64> probs;
+    };
+
+    template <bool Enabled = kBatchedDflash, std::enable_if_t<Enabled, int> = 0>
     bool run_dflash_round(std::vector<std::shared_ptr<Job>>& active, const std::vector<size_t>& indices,
-                          std::vector<int>& free_slots) requires kBatchedDflash {
+                          std::vector<int>& free_slots) {
         const int input_slots = (int)indices.size();
         if (input_slots < 1 || input_slots > xe2::kSwarmMaxSlots) return false;
         static const bool force_swarm_m32 = [] {
@@ -3852,8 +3862,10 @@ private:
         }
         const std::span<const size_t> round_indices(participant_storage.data(), participant_count);
         const int slots = (int)round_indices.size();
-        const int drafting_slots = (int)std::count_if(round_indices.begin(), round_indices.end(),
-                                                      [&](size_t i) { return active[i]->dflash != nullptr; });
+        int drafting_slots = 0;
+        for (size_t idx : round_indices) {
+            if (active[idx]->dflash != nullptr) ++drafting_slots;
+        }
         if (!drafting_slots) return false;
 
         const uint64_t rec0 = engine_.graph_records();
@@ -3862,15 +3874,7 @@ private:
         constexpr int max_rows = xe2::kMaxMultiSlotVerifyM;
         constexpr int max_draft_k = xe2::kSwarmMaxDraftK;
         constexpr int max_lanes = xe2::kSwarmMaxSlots;
-        struct Draft {
-            int row = 0;
-            int k = 0;
-            int k_prop = 0;
-            int selector_k = 0;
-            std::array<int, max_draft_k * 64> ids;
-            std::array<float, max_draft_k * 64> probs;
-        };
-        std::array<Draft, max_lanes> drafts;
+        std::array<DflashDraft, max_lanes> drafts;
         std::array<int, max_rows> slot_ids{}, tokens{}, positions{}, next{};
         std::array<int, max_rows * 64> topk_ids{};
         std::array<float, max_rows * 64> topk_vals{};
@@ -10864,7 +10868,10 @@ static int run_main(int argc, char** original_argv) {
         else if (a == "--log-requests") log_requests = true;
         else if (a == "--suffix-draft") suffix_k = parse_int(a, next_val(a, i));
         else if (a == "--dspark") { dspark_k = parse_int(a, next_val(a, i)); dspark_set = true; }
-        else if (a == "--dflash2") dflash2_dir = next_val(a, i);
+        else { goto cli_arg_group_2; }
+        continue;
+        cli_arg_group_2:
+        if (a == "--dflash2") dflash2_dir = next_val(a, i);
         else if (a == "--dflash2-lmhead") dflash2_lmhead_path = next_val(a, i);
         else if (a == "--dflash" || a == "--dflash-model") {
             want_dflash = true;
@@ -10942,7 +10949,10 @@ static int run_main(int argc, char** original_argv) {
         }
         else if (a == "--system") system_text = next_val(a, i);
         else if (a == "--bf16-hc") setenv("XE_BF16_HC", "1", 1);
-        else if (a == "--bf16-head") { setenv("XE_BF16_LMH", "1", 1); setenv("XE_BF16_HC", "1", 1); }
+        else { goto cli_arg_group_3; }
+        continue;
+        cli_arg_group_3:
+        if (a == "--bf16-head") { setenv("XE_BF16_LMH", "1", 1); setenv("XE_BF16_HC", "1", 1); }
         else if (a == "--no-bf16-hc") unsetenv("XE_BF16_HC");
         else if (a == "--bf16-lmh" || a == "--no-int8-lm-head") { setenv("XE_BF16_LMH", "1", 1); unsetenv("XE_INT8_LMH"); }
         else if (a == "--no-bf16-lmh") unsetenv("XE_BF16_LMH");
@@ -11014,7 +11024,10 @@ static int run_main(int argc, char** original_argv) {
             }
             cli_effort_medium = (k == "medium");
         }
-        else if (a == "--dump-logits") dump_logits_path = next_val(a, i);
+        else { goto cli_arg_group_4; }
+        continue;
+        cli_arg_group_4:
+        if (a == "--dump-logits") dump_logits_path = next_val(a, i);
         else if (a == "--dump-eats64") dump_eats64_path = next_val(a, i);
         else if (a == "--eval-seq-logits") {
             eval_seq_in = next_val(a, i);
@@ -14491,6 +14504,9 @@ static int run_main(int argc, char** original_argv) {
 }
 
 int main(int argc, char** argv) {
+#if defined(_WIN32)
+    xe_winsock_ensure();
+#endif
     try {
         return run_main(argc, argv);
     } catch (const std::exception& e) {

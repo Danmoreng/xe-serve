@@ -2956,18 +2956,18 @@ int run_openai_http_server(
         } else {
             if (res) ::freeaddrinfo(res);
             std::cerr << "[http] Invalid bind host IPv4 address: " << cfg.host << "\n";
-            ::close(srv_fd);
+            xe_close_socket(srv_fd);
             return 1;
         }
     }
     if (::bind(srv_fd, (sockaddr*)&addr, sizeof(addr)) < 0) {
         std::cerr << "[http] bind(" << cfg.host << ":" << cfg.port << ") failed: " << std::strerror(errno) << "\n";
-        ::close(srv_fd);
+        xe_close_socket(srv_fd);
         return 1;
     }
     if (::listen(srv_fd, 64) < 0) {
         std::cerr << "[http] listen() failed\n";
-        ::close(srv_fd);
+        xe_close_socket(srv_fd);
         return 1;
     }
 
@@ -3748,7 +3748,7 @@ int run_openai_http_server(
     try {
         pool = std::make_unique<xe2::HttpWorkerPool>(workers, workers, handle_client);
     } catch (const std::exception& e) {
-        ::close(srv_fd);
+        xe_close_socket(srv_fd);
         std::cerr << "[http] Cannot start worker pool: " << e.what() << '\n';
         return 1;
     }
@@ -3791,7 +3791,7 @@ int run_openai_http_server(
         int cfd = ::accept(srv_fd, (sockaddr*)&caddr, &clen);
         if (cfd < 0) continue;
         if (stop_requested()) {
-            ::close(cfd);
+            xe_close_socket(cfd);
             continue;
         }
 
@@ -3800,11 +3800,11 @@ int run_openai_http_server(
             ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &write_timeout, sizeof(write_timeout));
             send_http_error(cfd, 429, "Too Many Requests", "Server concurrency limit reached",
                             cfg.cors_origin, "rate_limit_error");
-            ::close(cfd);
+            xe_close_socket(cfd);
         }
     }
 
-    ::close(srv_fd);
+    xe_close_socket(srv_fd);
     gpu_gate.shutdown();
     pool->stop();
     std::cout << "\n[http] Shutdown complete.\n" << std::flush;

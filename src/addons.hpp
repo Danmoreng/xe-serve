@@ -201,6 +201,13 @@ inline uint64_t loop_fixed_bytes(int depth, int max_batch, int tp = 1) {
 // xe-serve addon list | path <name> [--depth 2|3] | install <name> | remove <name>   [--model <dir>]
 // ---------------------------------------------------------------------------------------------
 inline int run_hf_download(const AddonSpec& a, const fs::path& dest) {
+#if defined(_WIN32)
+    (void)a;
+    (void)dest;
+    std::fprintf(stderr, "addon install: run 'hf download %s --revision %s --local-dir %s' manually on Windows\n",
+                 a.repo, a.revision, dest.string().c_str());
+    return 2;
+#else
     for (const char* prog : {"hf", "huggingface-cli"}) {
         std::vector<std::string> args = {prog, "download", a.repo};
         for (const auto& f : a.files) args.push_back(f.path);
@@ -222,21 +229,22 @@ inline int run_hf_download(const AddonSpec& a, const fs::path& dest) {
     }
     std::fprintf(stderr, "addon install needs the Hugging Face CLI: pip install -U \"huggingface_hub[cli]\"\n");
     return 2;
+#endif
 }
 
 inline int install(const AddonSpec& a) {
     const fs::path dest = addons_root() / a.dir_name;
     fs::create_directories(dest);
-    std::printf("[addon] %s: %s@%.7s (license: %s) -> %s\n", a.name, a.repo, a.revision, a.license, dest.c_str());
+    std::printf("[addon] %s: %s@%.7s (license: %s) -> %s\n", a.name, a.repo, a.revision, a.license, dest.string().c_str());
     if (int rc = run_hf_download(a, dest); rc != 0) return rc;
     for (const auto& f : a.files) {
         const fs::path p = dest / f.path;
         if (!fs::is_regular_file(p)) {
-            std::fprintf(stderr, "[addon] missing after download: %s\n", p.c_str());
+            std::fprintf(stderr, "[addon] missing after download: %s\n", p.string().c_str());
             return 1;
         }
         if (f.sha256 && sha256_file_hex(p.string()) != f.sha256) {
-            std::fprintf(stderr, "[addon] SHA-256 mismatch on %s (expected %s); file removed\n", p.c_str(), f.sha256);
+            std::fprintf(stderr, "[addon] SHA-256 mismatch on %s (expected %s); file removed\n", p.string().c_str(), f.sha256);
             fs::remove(p);
             return 1;
         }

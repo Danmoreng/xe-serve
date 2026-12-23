@@ -268,6 +268,11 @@ public:
     }
 
     static size_t read_mem_available_bytes() {
+#if defined(_WIN32)
+        MEMORYSTATUSEX m{};
+        m.dwLength = sizeof(m);
+        return GlobalMemoryStatusEx(&m) ? static_cast<size_t>(m.ullAvailPhys) : 0;
+#else
         std::ifstream f("/proc/meminfo");
         std::string key;
         size_t val_kb = 0;
@@ -276,6 +281,7 @@ public:
             if (key == "MemAvailable:") return val_kb * 1024ULL;
         }
         return 0;
+#endif
     }
 
     static Qwen4NgramResidency parse_residency(const std::string& s) {
@@ -442,8 +448,13 @@ public:
         if (fd_ < 0) {
             throw std::runtime_error("Qwen4NgramTable: failed to open " + path);
         }
+#if defined(_WIN32)
+        struct _stat64 st{};
+        if (_fstat64(fd_, &st) != 0 || (size_t)st.st_size < kDataOffset) {
+#else
         struct stat st{};
         if (fstat(fd_, &st) != 0 || (size_t)st.st_size < kDataOffset) {
+#endif
             close();
             throw std::runtime_error("Qwen4NgramTable: file too small: " + path);
         }
@@ -967,7 +978,13 @@ private:
     // Result is < cache_slots_; a slot always maps to the same shard lock.
     size_t cache_slot(uint64_t row_id) const {
         const uint64_t h = row_id * 0x9E3779B97F4A7C15ULL;
+#if defined(_MSC_VER) && !defined(__clang__)
+        unsigned __int64 hi = 0;
+        (void)_umul128(h, static_cast<unsigned __int64>(cache_slots_), &hi);
+        return static_cast<size_t>(hi);
+#else
         return (size_t)(((__uint128_t)h * cache_slots_) >> 64);
+#endif
     }
 
     bool cache_decode(uint64_t row_id, uint16_t* dst) const {

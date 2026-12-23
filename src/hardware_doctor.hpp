@@ -6,6 +6,7 @@
 // Every Linux input root is injectable, so the complete diagnostic matrix is CPU-testable
 // against synthetic sysfs/procfs/dev fixtures without root, a GPU, or Level Zero.
 
+#include "platform_compat.hpp"
 #include "device_topology.hpp"
 #include "hardware_policy.hpp"
 #include "pcie_root_port_reader.hpp"
@@ -684,17 +685,17 @@ inline bool probe_odirect(const fs::path& dir, std::string& error) {
         return false;
     }
     std::memset(aligned, 0, 4096);
-    const int fd = ::open(probe.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_DIRECT, 0600);
+    const int fd = ::open(probe.string().c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_DIRECT, 0600);
     if (fd < 0) {
         error = std::strerror(errno);
-        std::free(aligned);
+        xe_aligned_free(aligned);
         return false;
     }
-    ::unlink(probe.c_str());
+    ::unlink(probe.string().c_str());
     const ssize_t n = ::write(fd, aligned, 4096);
     const int write_errno = errno;
     ::close(fd);
-    std::free(aligned);
+    xe_aligned_free(aligned);
     if (n != 4096) {
         error = n < 0 ? std::strerror(write_errno) : "short O_DIRECT write";
         return false;
@@ -1227,10 +1228,11 @@ inline Report collect_report(const Options& input_opts) {
         const auto source = mount_source_for_path(path, proc + "/mounts", &type);
         if (type != "zfs") return source;
         // st_blksize is an I/O hint, not a query of the dataset property.
-        struct stat st {};
-        uint64_t bytes = 0;
+        struct stat st {}; uint64_t bytes = 0;
         if (opt.block_size_probe) bytes = opt.block_size_probe(path);
+#if !defined(_WIN32)
         else if (::stat(path.c_str(), &st) == 0 && st.st_blksize > 0) bytes = st.st_blksize;
+#endif
         if (!bytes) return source;
         const bool large = bytes > 16384;
         add_check(r, id, "storage", large ? Status::Warn : Status::Pass,
@@ -1256,7 +1258,7 @@ inline Report collect_report(const Options& input_opts) {
             double free_gib = 0.0;
             if (opt.storage_free_probe) {
                 free_gib = static_cast<double>(opt.storage_free_probe(anc.string())) / 1073741824.0;
-            } else if (::statvfs(anc.c_str(), &vfs) == 0) {
+            } else if (::statvfs(anc.string().c_str(), &vfs) == 0) {
                 free_gib = static_cast<double>(vfs.f_bavail) * static_cast<double>(vfs.f_frsize) / 1073741824.0;
             }
             const std::string source = check_mount(anc.string(), "storage.zfs_recordsize");

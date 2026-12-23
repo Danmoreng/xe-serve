@@ -2,6 +2,8 @@
 // Copyright 2026 xe-serve contributors
 
 #include "nemochonk_model.hpp"
+#include "host_util.hpp"
+#include "platform_compat.hpp"
 #include "nc_dflash.hpp"
 #include "env_flag.hpp"
 #include "host_profile.hpp"
@@ -511,7 +513,7 @@ struct ExpertTierPool {
                     }
                 }
             }
-            if (raw_bounce) std::free(raw_bounce);
+            if (raw_bounce) xe_aligned_free(raw_bounce);
         }
         size_t w1_b_, w1s_b_, w2_b_, w2s_b_, total_b_;
         std::mutex mu_;
@@ -7785,11 +7787,7 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
         // local experts resident the host tier is unnecessary, so --moe-host-gb off stays valid.
         const uint64_t x3_host_b = x3 ? x3_plan.host_bytes : 0;
         if (x3 && x3_host_b > 0) {
-            uint64_t avail_kb = 0;
-            std::ifstream mi("/proc/meminfo");
-            for (std::string line; std::getline(mi, line);) {
-                if (line.rfind("MemAvailable:", 0) == 0) avail_kb = std::strtoull(line.c_str() + 13, nullptr, 10);
-            }
+            const uint64_t avail_kb = xe2::mem_available_bytes() >> 10;
             std::printf("[nemochonk] EXL3 experts (gpu%d blocks=%d..%d ep=%d/%d): %d of %.2f MiB; VRAM %d slots (%.2f GiB), RAM %.2f GiB pinned (available %.1f GiB)\n",
                         opt.device, d.bb, d.be, ep_rk, ep_sz, x3_plan.total_experts, one_exp_b / 1048576.0, slots,
                         (double)slots * one_exp_b / 1073741824.0, x3_host_b / 1073741824.0, avail_kb / 1048576.0);
