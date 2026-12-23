@@ -779,7 +779,7 @@ inline bool sync_agent_models_json(const std::string& harness, const std::string
         if (!ofs) { err = "Cannot write " + tmp.string(); return false; }
         ofs << json_stringify(root) << "\n";
     }
-    if (::rename(tmp.c_str(), file.c_str()) != 0) {
+    if (::rename(tmp.string().c_str(), file.string().c_str()) != 0) {
         err = "Failed to replace " + file.string() + ": " + std::strerror(errno);
         return false;
     }

@@ -114,6 +114,7 @@ All figures below use real model-card sampling (`T > 0`, thinking on); speculati
 | Orient in the repo, build rules, and engineering invariants | [`AGENTS.md`](AGENTS.md) · [`docs/INDEX.md`](docs/INDEX.md) |
 | Pick the right model, quant, and launch flags for an Arc rig | [`skills/xe-serve-rig-advisor/SKILL.md`](skills/xe-serve-rig-advisor/SKILL.md) |
 | Follow card-by-card setup guides (B570 to 2x B70, 16 GB RAM, DeepSeek) | [`docs/HARDWARE-SETUP-GUIDE.md`](docs/HARDWARE-SETUP-GUIDE.md) |
+| Run on a Lunar Lake / Panther Lake Linux laptop iGPU (UMA) | [`docs/LAPTOP-IGPU-GUIDE.md`](docs/LAPTOP-IGPU-GUIDE.md) |
 | Look up every CLI flag, environment variable, and HTTP endpoint | [`docs/CLI-REFERENCE.md`](docs/CLI-REFERENCE.md) |
 | Check full benchmark tables, context curves, and quality gates | [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) · [`docs/RELEASE-CONDITIONS.md`](docs/RELEASE-CONDITIONS.md) |
 | Map `src/` engines, kernels, and subsystem ownership | [`skills/xe-serve-architecture/SKILL.md`](skills/xe-serve-architecture/SKILL.md) |

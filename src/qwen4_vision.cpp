@@ -2,6 +2,8 @@
 // Copyright 2026 xe-serve contributors
 
 #include "qwen4_vision.hpp"
+#include "host_util.hpp"
+#include "platform_compat.hpp"
 #include <atomic>
 #include <exception>
 #include <mutex>
@@ -973,7 +975,8 @@ Qwen4VisionEncoder::Qwen4VisionEncoder(L0Runtime& l0,
     vision::check_supported_geometry(cfg_);
 
     if (residency_ != VisionWeightResidency::Cpu) {
-        mod_vis_   = l0_.load_module(kernel_dir, "qwen4_vision");
+        mod_vis_   = l0_.load_module(kernel_dir, "qwen4_vision",
+                                     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
         k_pos_add_ = l0_.get_kernel(mod_vis_, "vis_pos_embed_add_bf16");
         k_ln_      = l0_.get_kernel(mod_vis_, "vis_layernorm_bf16");
         k_gemm_    = l0_.get_kernel(mod_vis_, "vis_gemm_bf16_bias");
@@ -1073,12 +1076,7 @@ void Qwen4VisionEncoder::destroy_bcs_events() noexcept {
 
 // MemAvailable in bytes from /proc/meminfo, 0 when the host does not report it.
 static uint64_t host_mem_available_bytes() {
-    std::ifstream f("/proc/meminfo");
-    std::string line;
-    while (std::getline(f, line)) {
-        if (line.rfind("MemAvailable:", 0) == 0) return std::strtoull(line.c_str() + 13, nullptr, 10) * 1024ULL;
-    }
-    return 0;
+    return xe2::mem_available_bytes();
 }
 
 void Qwen4VisionEncoder::load_host_weights(const SafetensorsStore& st) {
@@ -1087,7 +1085,11 @@ void Qwen4VisionEncoder::load_host_weights(const SafetensorsStore& st) {
     const size_t bytes = host_layout_.total_bytes;
     if (residency_ == VisionWeightResidency::Cpu) {
         const size_t aligned_bytes = (bytes + 63u) & ~size_t(63u);
+#if defined(_WIN32)
+        host_weights_ = static_cast<uint8_t*>(_aligned_malloc(aligned_bytes ? aligned_bytes : 64u, 64u));
+#else
         host_weights_ = static_cast<uint8_t*>(std::aligned_alloc(64u, aligned_bytes));
+#endif
         if (!host_weights_) {
             throw std::runtime_error("Fail-closed: --vision-residency cpu could not allocate " +
                                      std::to_string(bytes >> 20) + " MiB of host RAM for vision weights");
@@ -1125,7 +1127,7 @@ void Qwen4VisionEncoder::free_host_weights() noexcept {
     if (!host_weights_) return;
     // Same drain rule as SafetensorsStore::H2DStream: after a failed sync the buffer stays with L0Runtime's teardown.
     try {
-        if (host_weights_malloc_) std::free(host_weights_);
+        if (host_weights_malloc_) xe_aligned_free(host_weights_);
         else if (host_weights_imported_) l0_.free_imported_host(host_weights_);
         else l0_.free_host(host_weights_);
         host_weights_ = nullptr;

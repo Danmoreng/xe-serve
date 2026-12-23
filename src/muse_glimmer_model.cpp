@@ -1197,7 +1197,8 @@ struct MuseGlimmerModel::Impl {
     size_t link_inbox_bytes = 0;
 
     void load_kernels() {
-        mod256 = rt->load_module(opt.kernel_dir, "muse_glimmer_ops");
+        mod256 = rt->load_module(opt.kernel_dir, "muse_glimmer_ops",
+                                 "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
         mod128 = rt->load_module(opt.kernel_dir, "muse_glimmer_ops_decode128",
                                  "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DMG_DECODE128_ONLY");
 
@@ -1329,7 +1330,8 @@ struct MuseGlimmerModel::Impl {
 
     void load_exl3_kernels() {
         if (exl3_ready) return;
-        mod_exl3     = rt->load_module(opt.kernel_dir, "qwen4_exl3");
+        mod_exl3     = rt->load_module(opt.kernel_dir, "qwen4_exl3",
+                                       "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread");
         mod_exl3_128 = rt->load_module(opt.kernel_dir, "qwen4_exl3_decode128",
                                        "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DEXL3_DECODE128_ONLY");
         k_exl3_in_f16 = rt->get_kernel(mod_exl3_128, "exl3_input_had128_bf16");

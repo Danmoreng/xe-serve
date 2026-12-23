@@ -701,8 +701,13 @@ void SafetensorsStore::open_dir(const std::string& model_dir) {
         for (size_t i = 0; i < shards.size(); ++i) {
             int fd = open(shards[i].c_str(), O_RDONLY);
             if (fd < 0) throw std::runtime_error("Cannot open safetensors shard: " + shards[i]);
+#if defined(_WIN32)
+            struct _stat64 st{};
+            if (_fstat64(fd, &st) != 0) { close(fd); throw std::runtime_error("fstat failed: " + shards[i]); }
+#else
             struct stat st{};
             if (fstat(fd, &st) != 0) { close(fd); throw std::runtime_error("fstat failed: " + shards[i]); }
+#endif
             if (st.st_size < 8) { close(fd); throw std::runtime_error("Truncated safetensors (<8 B): " + shards[i]); }
             size_t fsz = (size_t)st.st_size;
             void* base = mmap(nullptr, fsz, PROT_READ, MAP_PRIVATE, fd, 0);
@@ -791,8 +796,13 @@ void SafetensorsStore::open_file(const std::string& path) {
     {
         int fd = open(path.c_str(), O_RDONLY);
         if (fd < 0) throw std::runtime_error("Cannot open safetensors shard: " + path);
+#if defined(_WIN32)
+        struct _stat64 st{};
+        if (_fstat64(fd, &st) != 0) { close(fd); throw std::runtime_error("fstat failed: " + path); }
+#else
         struct stat st{};
         if (fstat(fd, &st) != 0) { close(fd); throw std::runtime_error("fstat failed: " + path); }
+#endif
         if (st.st_size < 8) { close(fd); throw std::runtime_error("Truncated safetensors (<8 B): " + path); }
         size_t fsz = (size_t)st.st_size;
         void* base = mmap(nullptr, fsz, PROT_READ, MAP_PRIVATE, fd, 0);

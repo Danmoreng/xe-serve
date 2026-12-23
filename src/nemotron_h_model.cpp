@@ -104,7 +104,8 @@ void NemotronHEngine::load(const std::string& kernel_dir, const std::string& mod
     // The EXL3 lm_head kernel writes every (padded) vocabulary column; a padded column would join the argmax.
     if (exl3_ && c.vocab_size % 128 != 0) nh_fail("exl3_mul1_lmhead_dec needs vocab_size to be a multiple of 128");
 
-    mod_xe2_ = l0_.load_module(kernel_dir, "xe2_ops");
+    mod_xe2_ = l0_.load_module(kernel_dir, "xe2_ops",
+                               "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
     mod_moe_ = l0_.load_module(kernel_dir, "qwen4_moe_kernels_decode128", "-cl-std=CL3.0 -cl-mad-enable");
     mod_moe_pre_ = l0_.load_module(kernel_dir, "qwen4_moe_kernels", "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread");
     mod_i8_ = l0_.load_module(kernel_dir, "qwen4_i8_tiers_decode128", "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt");

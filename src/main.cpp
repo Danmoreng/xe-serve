@@ -3807,8 +3807,18 @@ private:
         }
     }
 
+    struct DflashDraft {
+        int row = 0;
+        int k = 0;
+        int k_prop = 0;
+        int selector_k = 0;
+        std::array<int, xe2::kSwarmMaxDraftK * 64> ids;
+        std::array<float, xe2::kSwarmMaxDraftK * 64> probs;
+    };
+
+    template <bool Enabled = kBatchedDflash, std::enable_if_t<Enabled, int> = 0>
     bool run_dflash_round(std::vector<std::shared_ptr<Job>>& active, const std::vector<size_t>& indices,
-                          std::vector<int>& free_slots) requires kBatchedDflash {
+                          std::vector<int>& free_slots) {
         const int input_slots = (int)indices.size();
         if (input_slots < 1 || input_slots > xe2::kSwarmMaxSlots) return false;
         static const bool force_swarm_m32 = [] {
@@ -3852,8 +3862,10 @@ private:
         }
         const std::span<const size_t> round_indices(participant_storage.data(), participant_count);
         const int slots = (int)round_indices.size();
-        const int drafting_slots = (int)std::count_if(round_indices.begin(), round_indices.end(),
-                                                      [&](size_t i) { return active[i]->dflash != nullptr; });
+        int drafting_slots = 0;
+        for (size_t idx : round_indices) {
+            if (active[idx]->dflash != nullptr) ++drafting_slots;
+        }
         if (!drafting_slots) return false;
 
         const uint64_t rec0 = engine_.graph_records();
@@ -3862,15 +3874,7 @@ private:
         constexpr int max_rows = xe2::kMaxMultiSlotVerifyM;
         constexpr int max_draft_k = xe2::kSwarmMaxDraftK;
         constexpr int max_lanes = xe2::kSwarmMaxSlots;
-        struct Draft {
-            int row = 0;
-            int k = 0;
-            int k_prop = 0;
-            int selector_k = 0;
-            std::array<int, max_draft_k * 64> ids;
-            std::array<float, max_draft_k * 64> probs;
-        };
-        std::array<Draft, max_lanes> drafts;
+        std::array<DflashDraft, max_lanes> drafts;
         std::array<int, max_rows> slot_ids{}, tokens{}, positions{}, next{};
         std::array<int, max_rows * 64> topk_ids{};
         std::array<float, max_rows * 64> topk_vals{};
@@ -10444,7 +10448,8 @@ static std::vector<MainTopologyDevice> discover_topology_devices() {
             d.topo.vram_bytes = vram;
             d.topo.bandwidth_gbps = xe2::gpu_bandwidth_gbps(props.deviceId);
             d.device_id = props.deviceId;
-            d.arch_tag = xe2::doctor::battlemage_arch(props.deviceId);
+            d.arch_tag = xe2::battlemage_arch(props.deviceId);
+            if (d.arch_tag.empty()) d.arch_tag = xe2::integrated_xe_arch(props.deviceId);
             if (d.arch_tag.empty()) d.arch_tag = "spirv-jit";
             out.push_back(d);
             handles.push_back(dev);
@@ -10486,11 +10491,21 @@ static std::vector<xe2::TopologyGpu> topology_public_devices(const std::vector<M
 
 static std::vector<xe2::TopologyGpu> topology_battlemage_preferred_devices(const std::vector<MainTopologyDevice>& devices) {
     bool has_bmg = false;
-    for (const auto& d : devices) has_bmg = has_bmg || !xe2::doctor::battlemage_arch(d.device_id).empty();
+    bool has_xe_igpu = false;
+    for (const auto& d : devices) {
+        has_bmg = has_bmg || !xe2::battlemage_arch(d.device_id).empty();
+        has_xe_igpu = has_xe_igpu || !xe2::integrated_xe_arch(d.device_id).empty();
+    }
     std::vector<xe2::TopologyGpu> out;
     out.reserve(devices.size());
     for (const auto& d : devices) {
-        if (!has_bmg || !xe2::doctor::battlemage_arch(d.device_id).empty()) out.push_back(d.topo);
+        if (has_bmg) {
+            if (!xe2::battlemage_arch(d.device_id).empty()) out.push_back(d.topo);
+        } else if (has_xe_igpu) {
+            if (!xe2::integrated_xe_arch(d.device_id).empty()) out.push_back(d.topo);
+        } else {
+            out.push_back(d.topo);
+        }
     }
     return out;
 }
@@ -10924,7 +10939,10 @@ static int run_main(int argc, char** original_argv) {
         else if (a == "--log-requests") log_requests = true;
         else if (a == "--suffix-draft") suffix_k = parse_int(a, next_val(a, i));
         else if (a == "--dspark") { dspark_k = parse_int(a, next_val(a, i)); dspark_set = true; }
-        else if (a == "--dflash2") dflash2_dir = next_val(a, i);
+        else { goto cli_arg_group_2; }
+        continue;
+        cli_arg_group_2:
+        if (a == "--dflash2") dflash2_dir = next_val(a, i);
         else if (a == "--dflash2-lmhead") dflash2_lmhead_path = next_val(a, i);
         else if (a == "--dflash" || a == "--dflash-model") {
             want_dflash = true;
@@ -11002,7 +11020,10 @@ static int run_main(int argc, char** original_argv) {
         }
         else if (a == "--system") system_text = next_val(a, i);
         else if (a == "--bf16-hc") setenv("XE_BF16_HC", "1", 1);
-        else if (a == "--bf16-head") { setenv("XE_BF16_LMH", "1", 1); setenv("XE_BF16_HC", "1", 1); }
+        else { goto cli_arg_group_3; }
+        continue;
+        cli_arg_group_3:
+        if (a == "--bf16-head") { setenv("XE_BF16_LMH", "1", 1); setenv("XE_BF16_HC", "1", 1); }
         else if (a == "--no-bf16-hc") unsetenv("XE_BF16_HC");
         else if (a == "--bf16-lmh" || a == "--no-int8-lm-head") { setenv("XE_BF16_LMH", "1", 1); unsetenv("XE_INT8_LMH"); }
         else if (a == "--no-bf16-lmh") unsetenv("XE_BF16_LMH");
@@ -11074,7 +11095,10 @@ static int run_main(int argc, char** original_argv) {
             }
             cli_effort_medium = (k == "medium");
         }
-        else if (a == "--dump-logits") dump_logits_path = next_val(a, i);
+        else { goto cli_arg_group_4; }
+        continue;
+        cli_arg_group_4:
+        if (a == "--dump-logits") dump_logits_path = next_val(a, i);
         else if (a == "--dump-eats64") dump_eats64_path = next_val(a, i);
         else if (a == "--eval-seq-logits") {
             eval_seq_in = next_val(a, i);
@@ -13755,13 +13779,12 @@ static int run_main(int argc, char** original_argv) {
         return cfg;
     };
 
-    // Only discrete Arc parts are supported: an empty arch tag means the device
-    // is either an integrated GPU or an unknown stepping, and both must not run
-    // kernels here (the fork's kernels are AOT per arch). --force-spirv is the
-    // explicit opt-in for portable testing.
+    // Supported Intel Arc parts are discrete Battlemage (bmg_g21/bmg_g31) and
+    // integrated Xe2/Xe3 (lnl_m/ptl) via portable SPIR-V JIT. --force-spirv is the
+    // explicit opt-in for other devices.
     auto check_supported_device = [&](const xe2::L0Runtime& l0) {
         if (l0.arch_tag_.empty() && !force_spirv) {
-            throw std::runtime_error("device " + std::to_string(device_idx) + " is not a supported discrete Intel Arc target (no AOT arch); integrated GPUs are refused - pick the Arc card with --device, or pass --force-spirv");
+            throw std::runtime_error("device " + std::to_string(device_idx) + " is not a supported Intel Arc target (no AOT arch or supported lnl_m/ptl iGPU); legacy integrated GPUs are refused - pick the Arc GPU with --device, or pass --force-spirv");
         }
     };
 
@@ -14553,6 +14576,9 @@ static int run_main(int argc, char** original_argv) {
 }
 
 int main(int argc, char** argv) {
+#if defined(_WIN32)
+    xe_winsock_ensure();
+#endif
     try {
         return run_main(argc, argv);
     } catch (const std::exception& e) {

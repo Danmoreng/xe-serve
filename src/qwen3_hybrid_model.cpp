@@ -1043,7 +1043,8 @@ void Qwen3HybridEngine::load_config_and_weights(const std::string& model_dir,
             throw std::runtime_error("XE_Q3_VERIFY_SHARED_KV=1 requires Q=24, KV=4, head_dim=256");
         }
         try {
-            auto module = l0_.load_module(kernel_dir, "qwen3_verify_shared_kv");
+            auto module = l0_.load_module(kernel_dir, "qwen3_verify_shared_kv",
+                                          "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
             k_attn_verify_shared_kv_ = l0_.get_kernel(module, "q3_attn_verify_shared_kv");
         } catch (const std::runtime_error& e) {
             throw std::runtime_error(

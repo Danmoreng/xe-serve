@@ -155,7 +155,7 @@ inline StorageProbe probe_storage(const std::string& path, const std::string& pr
     const fs::path anc = detail::existing_ancestor(path);
     if (anc.empty()) return sp;
     struct statvfs st {};
-    if (::statvfs(anc.c_str(), &st) == 0) {
+    if (::statvfs(anc.string().c_str(), &st) == 0) {
         sp.disk_free_gb = static_cast<double>(st.f_bavail) * static_cast<double>(st.f_frsize) / 1073741824.0;
     }
     const std::string dev = mount_source_for_path(anc.string(), proc_mounts);

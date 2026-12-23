@@ -111,7 +111,11 @@ inline std::string find_install_script(const std::string& explicit_root = {}) {
 }
 
 inline std::string default_fetch(const std::string& url) {
+#if defined(_WIN32)
+    const std::string cmd = "curl -fsSL --max-time 15 -H \"Accept: application/vnd.github+json\" \"" + url + "\" 2>NUL";
+#else
     const std::string cmd = "curl -fsSL --max-time 15 -H \"Accept: application/vnd.github+json\" \"" + url + "\" 2>/dev/null";
+#endif
     FILE* fp = ::popen(cmd.c_str(), "r");
     if (!fp) return {};
     std::string body;

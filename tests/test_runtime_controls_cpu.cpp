@@ -136,6 +136,46 @@ void test_pin_budget_headroom_override() {
     }
 }
 
+void test_pin_budget_uma_default() {
+    constexpr uint64_t mib = 1ULL << 20;
+    constexpr uint64_t gib = 1ULL << 30;
+    static_assert(xe2::HostPinBudget::uma_headroom == 1024 * mib, "UMA default headroom is 1024 MiB");
+
+    assert(!xe2::is_host_pin_headroom_env_set(nullptr));
+    assert(!xe2::is_host_pin_headroom_env_set(""));
+    assert(xe2::is_host_pin_headroom_env_set("4096"));
+    assert(xe2::is_host_pin_headroom_env_set("0"));
+    assert(xe2::is_host_pin_headroom_env_set("bad"));
+
+    // Simulate a UMA laptop: 20 GiB MemAvailable at startup, then GPU weights reduce it to 3.5 GiB.
+    xe2::HostPinBudget uma(20 * gib, xe2::HostPinBudget::headroom, /*explicit_headroom=*/false);
+    const uint64_t tiny_alloc = (1536ULL << 10); // 1.5 MiB
+    const uint64_t avail_after_weights = 3 * gib + 512 * mib;
+    assert(!uma.try_acquire(tiny_alloc, avail_after_weights));
+    assert(uma.used() == 0);
+
+    // Lowering the unconfigured default headroom for UMA unblocks the 1.5 MiB alloc while keeping a 1 GiB floor.
+    assert(uma.apply_uma_default());
+    assert(!uma.apply_uma_default()); // idempotent
+    assert(uma.headroom_bytes() == xe2::HostPinBudget::uma_headroom);
+    assert(uma.remaining() == 19 * gib);
+    assert(uma.try_acquire(tiny_alloc, avail_after_weights));
+    assert(uma.used() == tiny_alloc);
+    assert(!uma.try_acquire(3 * gib, avail_after_weights));
+    uma.release(tiny_alloc);
+    assert(uma.used() == 0);
+
+    // An explicit XE_HOST_PIN_HEADROOM_MB override (even 4096 or 512 MiB) is never overwritten by UMA mode.
+    xe2::HostPinBudget explicit_high(20 * gib, 4 * gib, /*explicit_headroom=*/true);
+    assert(!explicit_high.apply_uma_default());
+    assert(explicit_high.headroom_bytes() == 4 * gib);
+    assert(!explicit_high.try_acquire(tiny_alloc, avail_after_weights));
+
+    xe2::HostPinBudget explicit_low(20 * gib, 512 * mib, /*explicit_headroom=*/true);
+    assert(!explicit_low.apply_uma_default());
+    assert(explicit_low.headroom_bytes() == 512 * mib);
+}
+
 void test_gate_strict_fifo() {
     xe2::GpuRequestGate gate;
     const int fd = test_fd();
@@ -249,6 +289,8 @@ int main() {
     std::puts("PASS: host pin budget enforces total/current headroom, concurrency, and refusal rollback");
     test_pin_budget_headroom_override();
     std::puts("PASS: host pin budget XE_HOST_PIN_HEADROOM_MB override parses fail-closed and enforces custom headroom");
+    test_pin_budget_uma_default();
+    std::puts("PASS: host pin budget lowers unconfigured headroom to 1024 MiB on UMA and preserves explicit overrides");
     test_gate_strict_fifo();
     std::puts("PASS: GPU request gate is strict FIFO and non-serialized requests bypass it");
     test_gate_aborted_waiter_advances();

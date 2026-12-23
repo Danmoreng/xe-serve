@@ -128,10 +128,16 @@ inline void check_for_updates_async(const std::string& current_ver, bool enabled
     }
 
     std::thread([current_ver, cache_file, cached_tag, now]() {
-        FILE* fp = popen(
-            "curl -fsSL --max-time 2 -H \"Accept: application/vnd.github+json\" "
-            "\"https://api.github.com/repos/SergiioB/xe-serve/releases/latest\" 2>/dev/null",
-            "r");
+#if defined(_WIN32)
+        constexpr const char* kNullDev = "NUL";
+#else
+        constexpr const char* kNullDev = "/dev/null";
+#endif
+        const std::string cmd =
+            std::string("curl -fsSL --max-time 2 -H \"Accept: application/vnd.github+json\" "
+                        "\"https://api.github.com/repos/SergiioB/xe-serve/releases/latest\" 2>") +
+            kNullDev;
+        FILE* fp = popen(cmd.c_str(), "r");
         if (!fp) return;
         std::string body;
         std::array<char, 512> buf{};

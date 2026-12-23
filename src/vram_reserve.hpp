@@ -12,6 +12,8 @@ namespace xe2 {
 
 inline constexpr uint64_t kVramReserveMinMb = 128;
 inline constexpr uint64_t kVramReserveDefaultMb = 1024;
+inline constexpr uint64_t kUmaVramReserveDefaultMb = 256;
+inline constexpr uint64_t kUmaOsHeadroomBytes = 2ULL << 30;
 inline constexpr uint64_t kVramReserveMaxMb = 16384;
 
 inline uint64_t& vram_reserve_bytes_storage() {
@@ -22,6 +24,11 @@ inline uint64_t& vram_reserve_bytes_storage() {
 inline bool& vram_reserve_configured_storage() {
     static bool configured = false;
     return configured;
+}
+
+inline bool& vram_reserve_uma_storage() {
+    static bool is_uma = false;
+    return is_uma;
 }
 
 inline void set_vram_reserve_bytes(uint64_t bytes, bool configured = true) {
@@ -37,8 +44,19 @@ inline bool vram_reserve_configured() {
     return vram_reserve_configured_storage();
 }
 
+inline bool vram_reserve_uma() {
+    return vram_reserve_uma_storage();
+}
+
+inline void set_vram_reserve_uma(bool is_uma) {
+    vram_reserve_uma_storage() = is_uma;
+    if (!vram_reserve_configured_storage()) {
+        vram_reserve_bytes_storage() = (is_uma ? kUmaVramReserveDefaultMb : kVramReserveDefaultMb) << 20;
+    }
+}
+
 inline uint64_t vram_reserve_kv_pool_bytes(uint64_t total_vram_bytes) {
-    if (!vram_reserve_configured() && total_vram_bytes < (16ULL << 30)) {
+    if (!vram_reserve_configured() && !vram_reserve_uma() && total_vram_bytes < (16ULL << 30)) {
         return std::min<uint64_t>(vram_reserve_bytes(), 512ULL << 20);
     }
     return vram_reserve_bytes();
@@ -46,6 +64,27 @@ inline uint64_t vram_reserve_kv_pool_bytes(uint64_t total_vram_bytes) {
 
 inline uint64_t vram_allocatable_bytes(uint64_t total_vram_bytes, uint64_t reserve_bytes) {
     return (total_vram_bytes > reserve_bytes) ? (total_vram_bytes - reserve_bytes) : 0ULL;
+}
+
+// Compute L0Runtime::total_vram_bytes_ on a UMA iGPU so subtracting `reserve_bytes` downstream
+// yields an effective allocatable limit of `mem_available - os_headroom` (or `mem_available / 2`
+// when `mem_available <= os_headroom`) without stacking the discrete VRAM reserve on top of OS
+// headroom. Explicit reserves larger than `os_headroom` remain effective because the cap never
+// exceeds `mem_available` or `l0_reported`.
+inline uint64_t uma_safe_total_vram_bytes(uint64_t l0_reported_bytes,
+                                          uint64_t mem_available_bytes,
+                                          uint64_t reserve_bytes,
+                                          uint64_t os_headroom_bytes = kUmaOsHeadroomBytes) {
+    if (mem_available_bytes == 0) return l0_reported_bytes;
+    const uint64_t target_allocatable = (mem_available_bytes > os_headroom_bytes)
+        ? (mem_available_bytes - os_headroom_bytes)
+        : (mem_available_bytes / 2);
+    const uint64_t with_reserve = (target_allocatable <= UINT64_MAX - reserve_bytes)
+        ? (target_allocatable + reserve_bytes)
+        : UINT64_MAX;
+    const uint64_t uma_cap = std::min(mem_available_bytes, with_reserve);
+    if (l0_reported_bytes == 0) return uma_cap;
+    return std::min(l0_reported_bytes, uma_cap);
 }
 
 // Detect Intel compute-runtime < 26.44 on Linux xe, which scales Level Zero totalSize to 95%

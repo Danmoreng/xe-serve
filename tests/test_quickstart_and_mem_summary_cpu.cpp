@@ -324,11 +324,113 @@ static void test_quickstart_probe_and_fail_closed() {
           "--help succeeds");
 }
 
+static void test_quickstart_igpu_laptop_profiles() {
+    std::string out, err;
+
+    // Lunar Lake 16 GB laptop (Arc 130V / 140V, PCI 0x64A0)
+    {
+        auto probe_lnl16 = []() -> std::vector<DetectedGpu> {
+            return {{"Intel Arc 140V (LNL)", gib(12.0), 0x64A0u, "lnl_m"}};
+        };
+        const int rc = run_qs({"xe-serve", "quickstart", "--ram-gb", "16", "--json"}, probe_lnl16, out, err);
+        check(rc == 0 && err.empty(), "lnl_m 16G quickstart --json succeeds");
+        JsonVal j;
+        check(JsonParser::try_parse_strict(out, j), "lnl_m 16G JSON parses strictly");
+        check(j.at("hardware").at("tier_id").as_str() == "lnl_m_16g", "lnl_m 16G tier_id");
+        check(j.at("hardware").at("arch").as_str() == "lnl_m", "lnl_m 16G arch");
+        check(j.at("hardware").at("bandwidth_gbs").as_int() == 136, "lnl_m 16G bandwidth 136 GB/s");
+        check(j.at("hardware").at("low_ram").as_bool() == true, "lnl_m 16G low_ram=true");
+        check(j.at("recommendation").at("model_repo").as_str() == "turboderp/gemma-4-12B-it-exl3", "lnl_m 16G recommends Gemma-4 12B EXL3");
+        check(j.at("recommendation").at("ple_file").as_str().empty(), "lnl_m 16G Gemma-4 omits PLE");
+        check(j.at("steps").at("download").arr.size() == 1, "lnl_m 16G emits 1 download cmd (no PLE)");
+        check(j.at("steps").at("serve").as_str().find("--prefill-chunk 512") != std::string::npos, "lnl_m 16G uses --prefill-chunk 512");
+        check(j.at("notes").arr.size() >= 2, "lnl_m 16G includes alternative/UMA notes");
+
+        // Human-readable output check
+        const int trc = run_qs({"xe-serve", "quickstart", "--ram-gb", "16"}, probe_lnl16, out, err);
+        check(trc == 0 && err.empty(), "lnl_m 16G text quickstart succeeds");
+        check(out.find("Intel Arc Hardware Quickstart Advisor") != std::string::npos, "text header covers Arc iGPUs");
+        check(out.find("PLE=none") != std::string::npos, "text output renders PLE=none when empty");
+        check(out.find("Inkling-2-Mini") != std::string::npos, "lnl_m 16G text mentions Inkling-2-Mini alternative");
+        check(out.find("keep desktop monitors on your iGPU") == std::string::npos, "lnl_m omits discrete display tip");
+    }
+
+    // Lunar Lake 32 GB laptop (Arc 140V, PCI 0x64AF, even if UMA reports < 6 GiB)
+    {
+        auto probe_lnl32 = []() -> std::vector<DetectedGpu> {
+            return {{"Intel Arc 140V (LNL)", gib(4.0), 0x64AFu, "lnl_m"}};
+        };
+        const int rc = run_qs({"xe-serve", "quickstart", "--ram-gb", "32", "--json"}, probe_lnl32, out, err);
+        check(rc == 0 && err.empty(), "lnl_m 32G quickstart --json succeeds");
+        JsonVal j;
+        check(JsonParser::try_parse_strict(out, j), "lnl_m 32G JSON parses strictly");
+        check(j.at("hardware").at("tier_id").as_str() == "lnl_m_32g", "lnl_m 32G tier_id");
+        check(j.at("recommendation").at("model_tier").as_str() == "EXL3 3.17", "lnl_m 32G recommends EXL3 3.17");
+        check(j.at("recommendation").at("ple_file").as_str() == "ngram_lm4_row128.bin", "lnl_m 32G uses LM4 PLE");
+        const std::string serve = j.at("steps").at("serve").as_str();
+        check(serve.find("--ngram-residency nvme") != std::string::npos, "lnl_m 32G keeps LM4 PLE on NVMe");
+        check(serve.find("--mtp-k 2") != std::string::npos, "lnl_m 32G enables 1207 MTP-K2");
+        check(serve.find("qwen4_mtp_1207_xebit4.safetensors") != std::string::npos, "lnl_m 32G references 1207 MTP weights");
+    }
+
+    // Panther Lake 32 GB laptop (Arc B390, PCI 0xB08F)
+    {
+        auto probe_ptl32 = []() -> std::vector<DetectedGpu> {
+            return {{"Intel Arc B390 (PTL)", gib(20.0), 0xB08Fu, "ptl"}};
+        };
+        const int rc = run_qs({"xe-serve", "quickstart", "--ram-gb", "32", "--json"}, probe_ptl32, out, err);
+        check(rc == 0 && err.empty(), "ptl 32G quickstart --json succeeds");
+        JsonVal j;
+        check(JsonParser::try_parse_strict(out, j), "ptl 32G JSON parses strictly");
+        check(j.at("hardware").at("tier_id").as_str() == "ptl_32g", "ptl 32G tier_id");
+        check(j.at("hardware").at("arch").as_str() == "ptl", "ptl 32G arch");
+        check(j.at("recommendation").at("model_tier").as_str() == "EXL3 3.65", "ptl 32G recommends EXL3 3.65");
+        check(j.at("recommendation").at("ple_file").as_str() == "ngram_lm4_row128.bin", "ptl 32G uses LM4 PLE");
+        const std::string serve = j.at("steps").at("serve").as_str();
+        check(serve.find("--prefill-chunk 8") != std::string::npos, "ptl 32G passes --prefill-chunk 8");
+        check(serve.find("--ngram-residency nvme") != std::string::npos, "ptl 32G keeps LM4 PLE on NVMe");
+        check(serve.find("--mtp-k 2") != std::string::npos, "ptl 32G enables 1207 MTP-K2");
+    }
+
+    // Panther Lake 64 GB laptop (Arc B390, PCI 0xB080)
+    {
+        auto probe_ptl64 = []() -> std::vector<DetectedGpu> {
+            return {{"Intel Arc B390 (PTL)", gib(48.0), 0xB080u, "ptl"}};
+        };
+        const int rc = run_qs({"xe-serve", "quickstart", "--ram-gb", "64", "--json"}, probe_ptl64, out, err);
+        check(rc == 0 && err.empty(), "ptl 64G quickstart --json succeeds");
+        JsonVal j;
+        check(JsonParser::try_parse_strict(out, j), "ptl 64G JSON parses strictly");
+        check(j.at("hardware").at("tier_id").as_str() == "ptl_64g", "ptl 64G tier_id");
+        check(j.at("recommendation").at("model_tier").as_str() == "EXL3 4.17", "ptl 64G recommends EXL3 4.17");
+        check(j.at("recommendation").at("max_seq").as_int() == 262144, "ptl 64G max_seq 256K");
+        const std::string serve = j.at("steps").at("serve").as_str();
+        check(serve.find("--prefill-chunk 8") != std::string::npos, "ptl 64G passes --prefill-chunk 8");
+        check(serve.find("--mtp-k 2") != std::string::npos, "ptl 64G enables 1207 MTP-K2");
+    }
+
+    // Mixed probe: discrete Battlemage still wins over lnl_m/ptl iGPU
+    {
+        auto probe_mixed = []() -> std::vector<DetectedGpu> {
+            return {
+                {"Intel Arc B390 (PTL)", gib(30.0), 0xB08Fu, "ptl"},
+                {"Intel Arc Pro B70", gib(30.30), 0xE220u, "bmg_g31"},
+            };
+        };
+        const int rc = run_qs({"xe-serve", "quickstart", "--ram-gb", "64", "--json"}, probe_mixed, out, err);
+        check(rc == 0, "mixed ptl + B70 quickstart succeeds");
+        JsonVal j;
+        check(JsonParser::try_parse_strict(out, j), "mixed ptl + B70 JSON parses");
+        check(j.at("hardware").at("tier_id").as_str() == "b70_32g", "discrete B70 preferred over ptl iGPU");
+    }
+}
+
 int main() {
     test_mem_summary_canonical_tree();
     test_mem_summary_offload_and_multigpu();
     test_quickstart_all_7_profiles();
     test_quickstart_probe_and_fail_closed();
+    test_quickstart_igpu_laptop_profiles();
     if (g_fail == 0) {
         std::printf("ALL QUICKSTART + MEM-SUMMARY CPU TESTS PASSED!\n");
         return 0;

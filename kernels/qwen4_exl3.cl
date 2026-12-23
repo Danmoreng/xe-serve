@@ -2132,25 +2132,25 @@ kernel void exl3_moe_weighted_reduce(
     } \
 }
 
-// --- b6 (rows_per_blk = 12, m8 + m4) ---
+// --- b6 (rows_per_blk = 12, 2 independent halves x 6 rows via m8; zero live carry between halves -> 0-spill on Xe2 & Xe3) ---
+#define EXL3_BLK_STEP_b6_PAIR(RA, RB, RC, P_IDX, TILE_FN, STEP_PAIR) { \
+    const uint _rax = sub_group_shuffle_xor((RA), 8); \
+    const uint _rbx = sub_group_shuffle_xor((RB), 8); \
+    uint _v0, _v1, _v2, _v3; \
+    exl3_b6_build_v4_from_w3(exl3_sel_lo((RA), _rax, ch), exl3_sel_hi((RA), _rax, ch), exl3_sel_lo((RB), _rbx, ch), ch, &_v0, &_v1, &_v2, &_v3); \
+    const int8 _b0 = TILE_FN(_v0, _v1, _v2, _v3, 13u, 10u, 7u, 4u); \
+    const uint _rcx = sub_group_shuffle_xor((RC), 8); \
+    exl3_b6_build_v4_from_w3(exl3_sel_hi((RB), _rbx, ch), exl3_sel_lo((RC), _rcx, ch), exl3_sel_hi((RC), _rcx, ch), ch, &_v0, &_v1, &_v2, &_v3); \
+    const int8 _b1 = TILE_FN(_v0, _v1, _v2, _v3, 13u, 10u, 7u, 4u); \
+    STEP_PAIR((P_IDX), _b0, _b1); \
+}
 #define EXL3_BLK_STEP_b6(W_PTR, TOT_R, BLK, TILE_FN, STEP_PAIR) { \
-    const uint8 _w0 = __builtin_IB_subgroup_block_read_flat_u32_m8k16v1( \
-        (long)(W_PTR), N * 4 - 1, (TOT_R) - 1, N * 4 - 1, (int2)(n0, (BLK) * 12)); \
-    const uint4 _w1 = __builtin_IB_subgroup_block_read_flat_u32_m4k16v1( \
-        (long)(W_PTR), N * 4 - 1, (TOT_R) - 1, N * 4 - 1, (int2)(n0, (BLK) * 12 + 8)); \
-    const uint _wr[12] = {_w0.s0, _w0.s1, _w0.s2, _w0.s3, _w0.s4, _w0.s5, _w0.s6, _w0.s7, _w1.s0, _w1.s1, _w1.s2, _w1.s3}; \
     _Pragma("unroll") \
-    for (int _p = 0; _p < 4; ++_p) { \
-        const uint _ra  = _wr[3 * _p + 0], _rb = _wr[3 * _p + 1], _rc = _wr[3 * _p + 2]; \
-        const uint _rax = sub_group_shuffle_xor(_ra, 8); \
-        const uint _rbx = sub_group_shuffle_xor(_rb, 8); \
-        const uint _rcx = sub_group_shuffle_xor(_rc, 8); \
-        uint _v0, _v1, _v2, _v3; \
-        exl3_b6_build_v4_from_w3(exl3_sel_lo(_ra, _rax, ch), exl3_sel_hi(_ra, _rax, ch), exl3_sel_lo(_rb, _rbx, ch), ch, &_v0, &_v1, &_v2, &_v3); \
-        const int8 _b0 = TILE_FN(_v0, _v1, _v2, _v3, 13u, 10u, 7u, 4u); \
-        exl3_b6_build_v4_from_w3(exl3_sel_hi(_rb, _rbx, ch), exl3_sel_lo(_rc, _rcx, ch), exl3_sel_hi(_rc, _rcx, ch), ch, &_v0, &_v1, &_v2, &_v3); \
-        const int8 _b1 = TILE_FN(_v0, _v1, _v2, _v3, 13u, 10u, 7u, 4u); \
-        STEP_PAIR(_p, _b0, _b1); \
+    for (int _hi = 0; _hi < 2; ++_hi) { \
+        const uint8 _w = __builtin_IB_subgroup_block_read_flat_u32_m8k16v1( \
+            (long)(W_PTR), N * 4 - 1, (TOT_R) - 1, N * 4 - 1, (int2)(n0, (BLK) * 12 + _hi * 6)); \
+        EXL3_BLK_STEP_b6_PAIR(_w.s0, _w.s1, _w.s2, _hi * 2 + 0, TILE_FN, STEP_PAIR); \
+        EXL3_BLK_STEP_b6_PAIR(_w.s3, _w.s4, _w.s5, _hi * 2 + 1, TILE_FN, STEP_PAIR); \
     } \
 }
 
@@ -2200,22 +2200,18 @@ kernel void exl3_moe_weighted_reduce(
     } \
 }
 
-// --- b8 (rows_per_blk = 16, 2 halves x 8 rows) ---
+// --- b8 (rows_per_blk = 16, 4 independent pairs x 4 rows via m4; saves 4 GRFs -> 0-spill on Xe2 & Xe3) ---
 #define EXL3_BLK_STEP_b8(W_PTR, TOT_R, BLK, TILE_FN, STEP_PAIR) { \
     _Pragma("unroll") \
-    for (int _hi = 0; _hi < 2; ++_hi) { \
-        const uint8 _w = __builtin_IB_subgroup_block_read_flat_u32_m8k16v1( \
-            (long)(W_PTR), N * 4 - 1, (TOT_R) - 1, N * 4 - 1, (int2)(n0, (BLK) * 16 + _hi * 8)); \
-        const uint _wr[8] = {_w.s0, _w.s1, _w.s2, _w.s3, _w.s4, _w.s5, _w.s6, _w.s7}; \
-        _Pragma("unroll") \
-        for (int _hp = 0; _hp < 2; ++_hp) { \
-            uint _v0, _v1, _v2, _v3; \
-            exl3_b8_build_v4(_wr[4 * _hp + 0], _wr[4 * _hp + 1], ch, &_v0, &_v1, &_v2, &_v3); \
-            const int8 _b0 = TILE_FN(_v0, _v1, _v2, _v3, 12u, 8u, 4u, 0u); \
-            exl3_b8_build_v4(_wr[4 * _hp + 2], _wr[4 * _hp + 3], ch, &_v0, &_v1, &_v2, &_v3); \
-            const int8 _b1 = TILE_FN(_v0, _v1, _v2, _v3, 12u, 8u, 4u, 0u); \
-            STEP_PAIR(_hi * 2 + _hp, _b0, _b1); \
-        } \
+    for (int _p = 0; _p < 4; ++_p) { \
+        const uint4 _w = __builtin_IB_subgroup_block_read_flat_u32_m4k16v1( \
+            (long)(W_PTR), N * 4 - 1, (TOT_R) - 1, N * 4 - 1, (int2)(n0, (BLK) * 16 + _p * 4)); \
+        uint _v0, _v1, _v2, _v3; \
+        exl3_b8_build_v4(_w.s0, _w.s1, ch, &_v0, &_v1, &_v2, &_v3); \
+        const int8 _b0 = TILE_FN(_v0, _v1, _v2, _v3, 12u, 8u, 4u, 0u); \
+        exl3_b8_build_v4(_w.s2, _w.s3, ch, &_v0, &_v1, &_v2, &_v3); \
+        const int8 _b1 = TILE_FN(_v0, _v1, _v2, _v3, 12u, 8u, 4u, 0u); \
+        STEP_PAIR(_p, _b0, _b1); \
     } \
 }
 

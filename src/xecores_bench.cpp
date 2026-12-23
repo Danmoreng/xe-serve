@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #include "xecores_bench.hpp"
+#include "platform_compat.hpp"
 #include "json_mini.hpp"
 #include "secret_args.hpp"
 #include "sha256.hpp"
@@ -214,7 +215,7 @@ int connect_tcp(const std::string& host, int port, double timeout_s) {
         int one = 1;
         ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
         if (::connect(fd, p->ai_addr, p->ai_addrlen) == 0) break;
-        ::close(fd);
+        xe_close_socket(fd);
         fd = -1;
     }
     ::freeaddrinfo(res);
@@ -238,7 +239,7 @@ struct SimpleHttpResp {
 
 SimpleHttpResp http_get_json(const ParsedHttpUrl& ep, const std::string& path, const std::string& api_key, double timeout_s = 5.0) {
     const int fd = connect_tcp(ep.host, ep.port, timeout_s);
-    struct FdGuard { int f; ~FdGuard() { if (f >= 0) ::close(f); } } guard{fd};
+    struct FdGuard { int f; ~FdGuard() { if (f >= 0) xe_close_socket(f); } } guard{fd};
 
     std::string req = "GET " + path + " HTTP/1.1\r\n"
                       "Host: " + ep.host + ":" + std::to_string(ep.port) + "\r\n"
@@ -336,7 +337,7 @@ BenchSample run_streaming_chat_request(
     const auto t0 = std::chrono::steady_clock::now();
     try {
         const int fd = connect_tcp(ep.host, ep.port, opt.timeout_s);
-        struct FdGuard { int f; ~FdGuard() { if (f >= 0) ::close(f); } } guard{fd};
+        struct FdGuard { int f; ~FdGuard() { if (f >= 0) xe_close_socket(f); } } guard{fd};
 
         char tbuf[32];
         std::snprintf(tbuf, sizeof(tbuf), "%.4f", opt.temperature);

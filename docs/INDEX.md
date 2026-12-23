@@ -12,6 +12,7 @@ Fastest way for humans and coding agents to find the exact doc or skill without 
 | **Pick a quant tier or convert a Hugging Face model to EXL3** | [`QUANTIZATION-TIERS.md`](QUANTIZATION-TIERS.md) · [`EXL3-CONVERSION-GUIDE.md`](EXL3-CONVERSION-GUIDE.md) |
 | **Check real-sampling benchmarks or release measurement rules** | [`BENCHMARKS.md`](BENCHMARKS.md) · [`RELEASE-CONDITIONS.md`](RELEASE-CONDITIONS.md) |
 | **Understand speculative decoding (MTP, DFlash-2, Glimpse, DSpark, SoloSpec)** | [`DRAFTING-ARCHITECTURE.md`](DRAFTING-ARCHITECTURE.md) · [`GLIMPSE-TRAINING-GUIDE.md`](GLIMPSE-TRAINING-GUIDE.md) |
+| **Run on a Lunar Lake / Panther Lake Linux laptop iGPU (UMA)** | [`LAPTOP-IGPU-GUIDE.md`](LAPTOP-IGPU-GUIDE.md) |
 | **Run multi-PC distributed inference or Windows / AI PC** | [`CASCADIA.md`](CASCADIA.md) |
 
 ---

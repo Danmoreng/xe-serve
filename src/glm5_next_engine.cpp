@@ -167,8 +167,10 @@ struct Exl3Kernels {
     Exl3DecSk sk;
 
     void load(L0Runtime& rt, const std::string& kernel_dir) {
-        mod = rt.load_module(kernel_dir, "qwen4_exl3");
-        mod128 = rt.load_module(kernel_dir, "qwen4_exl3_decode128");
+        mod = rt.load_module(kernel_dir, "qwen4_exl3",
+                             "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread");
+        mod128 = rt.load_module(kernel_dir, "qwen4_exl3_decode128",
+                                "-cl-std=CL3.0 -cl-mad-enable");
         for (size_t i = 0; i < dec.size(); ++i) {
             const std::string suf = std::to_string(kExl3AllBits2[i]);
             dec[i] = rt.try_get_kernel(mod128, "exl3_mul1_dense_dec_b" + suf);
@@ -3918,10 +3920,14 @@ struct Glm5NextModel::Impl {
         model_dir_ = model_dir;
         st.open_dir(model_dir);
         exl3 = cfg.quant == Glm5QuantKind::Exl3Mul1;
-        mod_glm = rt.load_module(opt.kernel_dir, "glm5_next_ops");
-        mod_glm128 = rt.load_module(opt.kernel_dir, "glm5_next_ops_decode128");
-        mod_ds = rt.load_module(opt.kernel_dir, "deepseek_v41_ops");
-        mod_ds128 = rt.load_module(opt.kernel_dir, "deepseek_v41_ops_decode128");
+        mod_glm = rt.load_module(opt.kernel_dir, "glm5_next_ops",
+                                 "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
+        mod_glm128 = rt.load_module(opt.kernel_dir, "glm5_next_ops_decode128",
+                                    "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt");
+        mod_ds = rt.load_module(opt.kernel_dir, "deepseek_v41_ops",
+                                "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
+        mod_ds128 = rt.load_module(opt.kernel_dir, "deepseek_v41_ops_decode128",
+                                   "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt");
         if (const char* pd = std::getenv("XE_EXL3_PREFILL_DTYPE")) {
             if (pd[0] != '\0') {
                 const std::string v(pd);

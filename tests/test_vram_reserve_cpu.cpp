@@ -77,6 +77,53 @@ int main() {
     check(xe2::nemochonk_effective_reserve_bytes(kNcScratch, 512ULL << 20, 1000ULL << 20) == (2856ULL << 20),
           "NemoChonk combines runtime reserve + extra vision reserve cleanly");
 
-    if (failures == 0) std::printf("27 passed, 0 failed\n");
+    // UMA reserve defaults and non-double-counted OS headroom cap
+    constexpr uint64_t mib = 1ULL << 20;
+    constexpr uint64_t gib = 1ULL << 30;
+    check(xe2::kUmaVramReserveDefaultMb == 256 && xe2::kUmaOsHeadroomBytes == 2 * gib,
+          "UMA defaults use 256 MiB runtime reserve and 2 GiB OS headroom");
+    xe2::set_vram_reserve_bytes(1024 * mib, false);
+    xe2::set_vram_reserve_uma(true);
+    check(xe2::vram_reserve_uma(), "UMA mode flag is enabled");
+    check(xe2::vram_reserve_bytes() == 256 * mib, "unconfigured UMA runtime reserve lowers to 256 MiB");
+    check(xe2::vram_reserve_kv_pool_bytes(12 * gib) == 256 * mib,
+          "unconfigured UMA KV pool reserve matches runtime reserve");
+    xe2::set_vram_reserve_bytes(768 * mib, true);
+    xe2::set_vram_reserve_uma(true);
+    check(xe2::vram_reserve_bytes() == 768 * mib, "explicit reserve is preserved in UMA mode");
+    xe2::set_vram_reserve_bytes(1024 * mib, false);
+    xe2::set_vram_reserve_uma(false);
+    check(xe2::vram_reserve_bytes() == 1024 * mib, "disabling UMA restores 1024 MiB default reserve");
+    check(xe2::vram_reserve_kv_pool_bytes(12 * gib) == 512 * mib,
+          "disabling UMA restores small-card 512 MiB KV pool allowance");
+
+    const uint64_t cap_uma_def = xe2::uma_safe_total_vram_bytes(32 * gib, 26 * gib, 256 * mib);
+    check(cap_uma_def == 24 * gib + 256 * mib, "UMA cap includes 256 MiB reserve without double-reserving");
+    check(xe2::vram_allocatable_bytes(cap_uma_def, 256 * mib) == 24 * gib,
+          "UMA allocatable equals MemAvailable - 2 GiB with 256 MiB reserve");
+
+    const uint64_t cap_uma_1g = xe2::uma_safe_total_vram_bytes(32 * gib, 26 * gib, 1024 * mib);
+    check(cap_uma_1g == 25 * gib, "UMA cap includes 1 GiB reserve without stacking on 2 GiB OS headroom");
+    check(xe2::vram_allocatable_bytes(cap_uma_1g, 1024 * mib) == 24 * gib,
+          "UMA allocatable equals MemAvailable - 2 GiB with 1 GiB reserve");
+
+    const uint64_t cap_uma_4g = xe2::uma_safe_total_vram_bytes(32 * gib, 26 * gib, 4 * gib);
+    check(cap_uma_4g == 26 * gib, "UMA cap never exceeds MemAvailable when explicit reserve > OS headroom");
+    check(xe2::vram_allocatable_bytes(cap_uma_4g, 4 * gib) == 22 * gib,
+          "explicit 4 GiB reserve on UMA is honored in full");
+
+    check(xe2::uma_safe_total_vram_bytes(16 * gib, 26 * gib, 256 * mib) == 16 * gib,
+          "UMA cap never exceeds L0 reported device limit");
+    check(xe2::uma_safe_total_vram_bytes(0ULL, 20 * gib, 256 * mib) == 18 * gib + 256 * mib,
+          "UMA cap works when L0 reports zero total VRAM");
+    check(xe2::uma_safe_total_vram_bytes(16 * gib, 0ULL, 256 * mib) == 16 * gib,
+          "UMA cap leaves L0 reported limit untouched when MemAvailable is unknown");
+    const uint64_t cap_low = xe2::uma_safe_total_vram_bytes(16 * gib, 1536 * mib, 256 * mib);
+    check(cap_low == 1024 * mib && xe2::vram_allocatable_bytes(cap_low, 256 * mib) == 768 * mib,
+          "low-memory UMA caps allocatable to MemAvailable / 2 without double-reserving");
+    check(xe2::uma_safe_total_vram_bytes(32 * gib, 20 * gib, UINT64_MAX - 1024ULL) == 20 * gib,
+          "UMA cap saturates without integer overflow on huge reserve");
+
+    if (failures == 0) std::printf("42 passed, 0 failed\n");
     return failures == 0 ? 0 : 1;
 }
