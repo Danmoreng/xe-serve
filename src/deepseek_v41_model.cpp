@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #include "deepseek_v41_model.hpp"
+#include "host_util.hpp"
 #include "dsv41_moe_prefill.hpp"
 #include "dsv41_repack.hpp"
 #include "dsv41_woa_group.hpp"
@@ -769,7 +770,11 @@ std::vector<int> ds_pack_expert_slots(const std::vector<DsPoolDemand>& pools, ui
             if (d.slot_bytes == 0) continue;
             const int room = std::max(0, d.total_experts - slots[(size_t)i]);
             const uint64_t pneed = d.slot_bytes * (uint64_t)room;
+#if defined(_MSC_VER) && !defined(__clang__)
+            const uint64_t share = (uint64_t)((double)extra_cap * ((double)pneed / (double)rem_need));
+#else
             const uint64_t share = (uint64_t)(((unsigned __int128)extra_cap * pneed) / rem_need);
+#endif
             const int add = (int)std::min<uint64_t>((uint64_t)room, share / d.slot_bytes);
             slots[(size_t)i] += add;
             used += (uint64_t)add * d.slot_bytes;
@@ -1473,8 +1478,10 @@ void DeepseekV41Model::init(const std::string& model_dir) {
             topk32_enable_ = (es == "1");
         }
         topk32_min_tc_ = dsv41_parse_env_int("XE_DSV41_TOPK32_MIN_TC", std::getenv("XE_DSV41_TOPK32_MIN_TC"), 24576, 1024, 1 << 24);
-        mod_ = rt_->load_module(opt_.kernel_dir, "deepseek_v41_ops");
-        mod_128_ = rt_->load_module(opt_.kernel_dir, "deepseek_v41_ops_decode128");
+        mod_ = rt_->load_module(opt_.kernel_dir, "deepseek_v41_ops",
+                                "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
+        mod_128_ = rt_->load_module(opt_.kernel_dir, "deepseek_v41_ops_decode128",
+                                    "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt");
         k_sparse_attn16_ = rt_->get_kernel(mod_128_, "dsv41_sparse_attn");
         k_fp8_xmx_ = (decode128_enable_ && mod_128_) ? rt_->try_get_kernel(mod_128_, "dsv41_fp8_xmx_gemm") : nullptr;
         if (!k_fp8_xmx_) k_fp8_xmx_ = rt_->try_get_kernel(mod_, "dsv41_fp8_xmx_gemm");
@@ -3771,6 +3778,7 @@ void DeepseekV41Model::ensure_resident(Layer& y, const std::vector<int>& experts
                         std::string ring_err;
                         const auto t_run0 = std::chrono::steady_clock::now();
                         if (!rtasks.empty()) {
+#ifdef DSV41_HAVE_LINUX_IO_URING
                             if (cold_uring_active()) {
                                 const size_t n_tasks = rtasks.size();
                                 const bool ran = cold_ring_->run(
@@ -3801,7 +3809,9 @@ void DeepseekV41Model::ensure_resident(Layer& y, const std::vector<int>& experts
                                         }
                                     }
                                 }
-                            } else {
+                            } else
+#endif
+                            {
                                 cold_uring_failed_ = true;
                                 for (size_t ti = 0; ti < rtasks.size(); ++ti) {
                                     try {
@@ -8065,13 +8075,9 @@ std::string DeepseekV41Model::tier_stats() const {
 // pipeline
 // ------------------------------------------------------------------------------------------------------------
 uint64_t ds_host_mem_available_bytes() {
-    std::ifstream f("/proc/meminfo");
-    std::string key;
-    uint64_t kb = 0;
-    std::string unit;
-    while (f >> key >> kb >> unit)
-        if (key == "MemAvailable:") return kb * 1024ull;
-    throw std::runtime_error("deepseek_v41: cannot read MemAvailable from /proc/meminfo");
+    const uint64_t avail = xe2::mem_available_bytes();
+    if (avail > 0) return avail;
+    throw std::runtime_error("deepseek_v41: cannot read host available memory");
 }
 
 void ds_yoco_check_stages(const DeepseekV41Config& c, const DsYocoOptions& o, const std::vector<int>& begin,
@@ -8708,7 +8714,11 @@ DeepseekV41Pipeline::DeepseekV41Pipeline(const std::string& model_dir, const Dee
         if (!o.host_tier_disabled && o.expert_host_slots < 0 && missing_sum > 0) {
             o.expert_host_bytes = use_entropy_split
                 ? stage_host_bytes[k]
+#if defined(_MSC_VER) && !defined(__clang__)
+                : (uint64_t)((double)host * ((double)missing[(size_t)k] / (double)missing_sum));
+#else
                 : (uint64_t)(((unsigned __int128)host * missing[(size_t)k]) / missing_sum);
+#endif
             // Zero is an actual stage budget here, not the standalone model's auto-size sentinel.
             o.host_tier_disabled = o.expert_host_bytes == 0;
         }

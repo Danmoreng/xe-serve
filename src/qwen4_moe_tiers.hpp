@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #pragma once
+#include "platform_compat.hpp"
 // Host tiers of the routed-expert cache (--moe-host-gb). Pure host code: no L0, no kernels, so a CPU test covers it.
 //
 //   tier 1  VRAM slots            (MoeResidency plans them)
@@ -1015,7 +1016,7 @@ private:
         auto probe_heap = [&](const std::string& bnote) -> bool {
             void* raw = nullptr;
             if (posix_memalign(&raw, kMoeIoAlign, len) != 0 || !raw) throw std::runtime_error("posix_memalign failed");
-            std::unique_ptr<void, decltype(&std::free)> heap(raw, &std::free);
+            std::unique_ptr<void, decltype(&xe_aligned_free)> heap(raw, &xe_aligned_free);
             ssize_t m = -1;
             do { m = ::pread(fd_dir_[row.file_idx], heap.get(), len, (off_t)(off - skew)); } while (m < 0 && errno == EINTR);
             if (m >= (ssize_t)(skew + row.per_expert)) {

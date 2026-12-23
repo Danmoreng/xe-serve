@@ -98,6 +98,11 @@ inline size_t llama_t2_select_budget_bytes(size_t avail_bytes, int64_t budget_mb
 }
 
 inline size_t llama_t2_mem_available_bytes() {
+#if defined(_WIN32)
+    MEMORYSTATUSEX m{};
+    m.dwLength = sizeof(m);
+    return GlobalMemoryStatusEx(&m) ? static_cast<size_t>(m.ullAvailPhys) : 0;
+#else
     std::ifstream f("/proc/meminfo");
     std::string line;
     while (std::getline(f, line)) {
@@ -108,6 +113,7 @@ inline size_t llama_t2_mem_available_bytes() {
         }
     }
     return 0;
+#endif
 }
 
 struct LlamaT2Block {

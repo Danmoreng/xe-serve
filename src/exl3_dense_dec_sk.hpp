@@ -29,13 +29,21 @@ namespace xe2 {
 // per Xe core with at least 32 K blocks to split; anything else stays single-pass. Measured on B70 over 21 projection
 // shapes (tests/test_exl3_dec_sk_gpu.cpp): the widest split is within 11% of the best split everywhere, and the
 // half-full grids with short K (N = 4096 at K = 1280 / 2048, N = 5120 at K = 2304) gain under 7%, not worth the
-// reduce launch. A K-split slice needs at least 4 blocks of 128 (one per in-work-group K lane), so sk is halved until
-// 4 * sk <= K / 128.
+// reduce launch. On 8-12 Xe-core iGPUs (target_wgs <= 24, LPDDR5X UMA), pick the smallest power-of-two split that
+// fills target_wgs instead of always splitting 8x, avoiding excess wave count and FP32 partial-sum bandwidth.
+// A K-split slice needs at least 4 blocks of 128 (one per in-work-group K lane), so sk is halved until 4 * sk <= K / 128.
 constexpr int exl3_dec_sk_split(int N, int K, int target_wgs) noexcept {
     const int n_wg = (N + 127) / 128;
     const int n_blk = K / 128;
     const bool split = 2 * n_wg < target_wgs || (n_wg < target_wgs && n_blk >= 32);
-    int sk = split ? 8 : 1;
+    int sk = 1;
+    if (split) {
+        sk = 8;
+        if (target_wgs <= 24) {
+            sk = 2;
+            while (sk < 8 && n_wg * sk < target_wgs) sk <<= 1;
+        }
+    }
     while (sk > 1 && 4 * sk > n_blk) sk >>= 1;
     return sk;
 }

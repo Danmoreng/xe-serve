@@ -67,7 +67,8 @@ public:
     std::string device_name_;
     uint32_t device_id_ = 0;
     uint32_t ip_version_ = 0;
-    std::string arch_tag_; // "bmg_g21" (B50/B60/B580), "bmg_g31" (B65/B70), or "" (SPIR-V JIT)
+    std::string arch_tag_; // "bmg_g21" (B50/B60/B580), "bmg_g31" (B65/B70), "lnl_m" (LNL), "ptl" (PTL), or "" (SPIR-V JIT)
+    bool is_integrated_ = false;
     bool force_spirv_ = false;
     // Optional owner-provided result, initially false. Must outlive this runtime.
     bool* teardown_confirmed_ = nullptr;
@@ -96,7 +97,7 @@ public:
         const int uncaught_;
     };
     mutable bool spirv_notified_ = false;
-    uint64_t total_vram_bytes_ = 0;
+    uint64_t total_vram_bytes_ = 0; // On UMA iGPUs, includes vram_reserve_bytes() so downstream subtraction avoids double-reserving OS headroom
     uint64_t kmd_usable_vram_bytes_ = 0;
     bool vram_capped_ = false;
     uint64_t max_alloc_bytes_ = 0;

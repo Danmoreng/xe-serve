@@ -140,7 +140,8 @@ header{position:sticky;top:0;z-index:10;display:flex;align-items:center;gap:12px
 .session.running{border-color:rgba(52,211,153,.45)}
 .session.starting{border-color:rgba(245,158,11,.45)}
 .session.error{border-color:rgba(248,113,113,.45)}
-.sess-top{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+)XE_UI"
+R"XE_UI(.sess-top{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
 .sess-title{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 .sess-title h2{margin:0;font-size:16px;font-weight:700}
 .sess-meta{display:flex;align-items:center;gap:8px 14px;flex-wrap:wrap;margin-top:4px;font-size:12.5px;color:var(--muted)}
@@ -255,7 +256,8 @@ button.part:hover:not(:disabled){border-color:var(--acc);background:var(--overla
   <linearGradient id="gem-g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#34d399"/><stop offset="1" stop-color="#0ea5e9"/></linearGradient>
   <linearGradient id="llm-g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#60a5fa"/><stop offset="1" stop-color="#3b82f6"/></linearGradient>
   <symbol id="logo-xs" viewBox="0 0 128 128"><g transform="scale(2) rotate(45 32 32)"><rect x="12" y="12" width="18.5" height="18.5" rx="3" fill="url(#xs-top)"/><rect x="13.4" y="13.4" width="15.7" height="15.7" rx="2.2" fill="none" stroke="#fff" stroke-opacity=".35" stroke-width=".6"/><rect x="33.5" y="12" width="18.5" height="18.5" rx="3" fill="url(#xs-side)"/><rect x="12" y="33.5" width="18.5" height="18.5" rx="3" fill="url(#xs-side)" opacity=".85"/><rect x="34.4" y="34.4" width="16.7" height="16.7" rx="2.4" fill="#3ad7ff" fill-opacity=".08" stroke="url(#xs-top)" stroke-width="1.8"/></g></symbol>
-  <symbol id="f-qwen" viewBox="0 0 24 24"><path fill="url(#qwen-g)" d="M12.6 1.34l1.17 2.08c.03.05.09.09.16.09h5.55c.17 0 .32.11.45.33l1.45 2.57c.19.34.24.48.02.84l-1.13 1.96c-.1.2-.22.28-.04.51l2.65 4.64c.17.3.11.49-.04.77l-1.33 2.34c-.16.27-.35.37-.68.37h-2.33a.1.1 0 00-.08.05l-2.7 4.74c-.17.29-.38.36-.73.36h-3.02a.54.54 0 01-.46-.27l-1.34-2.32a.09.09 0 00-.08-.05H4.98c-.29.03-.55 0-.8-.09L2.57 17.5a.54.54 0 010-.54l1.2-2.12a.2.2 0 000-.2L1.11 9.98c-.16-.31-.17-.5.1-.97L2.6 6.57c.13-.23.3-.33.58-.33h2.59a.12.12 0 00.11-.06l2.8-4.9a.49.49 0 01.42-.24l2.6-.01c.34 0 .72.03.9.34zm-3.43.4a.06.06 0 00-.05.03L6.25 6.79a.16.16 0 01-.13.08H3.25c-.06 0-.07.02-.04.07l5.81 10.16c.03.04.01.06-.03.06l-2.8.02a.22.22 0 00-.2.11l-1.32 2.31c-.04.08-.02.12.07.12l5.72.01c.04 0 .08.02.1.06l1.4 2.45c.05.08.09.08.14 0l5.79-10.14a.06.06 0 01.1 0l1.42 2.53c.02.04.06.06.11.06l2.76-.02c.04 0 .05-.03.03-.06l-2.9-5.09a.11.11 0 010-.11l1.41-2.48c.02-.04.01-.06-.03-.06H9.2c-.06 0-.07-.03-.04-.08l1.43-2.5a.11.11 0 000-.11L9.22 1.77a.06.06 0 00-.05-.03zm6.29 8.02c.05 0 .06.02.03.06l-3.44 6.05a.06.06 0 01-.1 0L8.5 9.84c-.02-.03-.01-.05.03-.05l6.93-.03z"/></symbol>
+)XE_UI"
+R"XE_UI(  <symbol id="f-qwen" viewBox="0 0 24 24"><path fill="url(#qwen-g)" d="M12.6 1.34l1.17 2.08c.03.05.09.09.16.09h5.55c.17 0 .32.11.45.33l1.45 2.57c.19.34.24.48.02.84l-1.13 1.96c-.1.2-.22.28-.04.51l2.65 4.64c.17.3.11.49-.04.77l-1.33 2.34c-.16.27-.35.37-.68.37h-2.33a.1.1 0 00-.08.05l-2.7 4.74c-.17.29-.38.36-.73.36h-3.02a.54.54 0 01-.46-.27l-1.34-2.32a.09.09 0 00-.08-.05H4.98c-.29.03-.55 0-.8-.09L2.57 17.5a.54.54 0 010-.54l1.2-2.12a.2.2 0 000-.2L1.11 9.98c-.16-.31-.17-.5.1-.97L2.6 6.57c.13-.23.3-.33.58-.33h2.59a.12.12 0 00.11-.06l2.8-4.9a.49.49 0 01.42-.24l2.6-.01c.34 0 .72.03.9.34zm-3.43.4a.06.06 0 00-.05.03L6.25 6.79a.16.16 0 01-.13.08H3.25c-.06 0-.07.02-.04.07l5.81 10.16c.03.04.01.06-.03.06l-2.8.02a.22.22 0 00-.2.11l-1.32 2.31c-.04.08-.02.12.07.12l5.72.01c.04 0 .08.02.1.06l1.4 2.45c.05.08.09.08.14 0l5.79-10.14a.06.06 0 01.1 0l1.42 2.53c.02.04.06.06.11.06l2.76-.02c.04 0 .05-.03.03-.06l-2.9-5.09a.11.11 0 010-.11l1.41-2.48c.02-.04.01-.06-.03-.06H9.2c-.06 0-.07-.03-.04-.08l1.43-2.5a.11.11 0 000-.11L9.22 1.77a.06.06 0 00-.05-.03zm6.29 8.02c.05 0 .06.02.03.06l-3.44 6.05a.06.06 0 01-.1 0L8.5 9.84c-.02-.03-.01-.05.03-.05l6.93-.03z"/></symbol>
   <symbol id="f-deepseek" viewBox="0 0 24 24"><path fill="url(#ds-g)" d="M4.2 14.5c.8-3.8 4.4-6.9 8.8-6.9 2.3 0 4.3.8 5.7 2.1.7-.9 1.6-1.5 2.6-1.7-.4 1.6-.9 2.9-1.7 3.9.4 1 .6 2.1.5 3.3-.4 3.4-3.7 5.8-8.1 5.8-4.7 0-8.6-2.5-7.8-6.5zm4.6-2.1a1.4 1.4 0 100 2.8 1.4 1.4 0 000-2.8z"/><path fill="none" stroke="url(#ds-g)" stroke-width="1.6" stroke-linecap="round" d="M2.5 11.5c1.5-4.3 5.7-7.2 10.6-7.2"/></symbol>
   <symbol id="f-gemma" viewBox="0 0 24 24"><path fill="url(#gem-g)" d="M12 2c.7 5.2 4.8 9.3 10 10-5.2.7-9.3 4.8-10 10-.7-5.2-4.8-9.3-10-10 5.2-.7 9.3-4.8 10-10z"/></symbol>
   <symbol id="f-llama" viewBox="0 0 24 24"><path fill="none" stroke="url(#llm-g)" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" d="M6.8 6C3.5 6 2 9.4 2 12.6c0 3 1.6 5.4 4.1 5.4 2.5 0 4.2-2.2 5.9-5.5 1.7-3.3 3.4-5.5 5.6-5.5 2.4 0 4.4 2.2 4.4 5.5 0 3.2-1.7 5.5-4.1 5.5-2.3 0-4.1-2-5.9-5.5C10.3 9 8.9 6 6.8 6z"/></symbol>
@@ -409,7 +411,8 @@ function renderHead(){
     const disk='<span class="chip">'+ic("disk")+'Disk <b>'+gb(h.disk_free_gb)+'</b> free'+(sk&&sk!=="unknown"?' <span class="ktag '+(/nvme/i.test(sk)?"ok":"warn")+'">'+esc(sk)+'</span>':'')+'</span>';
     $("#hw").innerHTML=gpu+ram+disk;
   }
-  let cls="",txt="Stopped";
+)XE_UI"
+R"XE_UI(  let cls="",txt="Stopped";
   if(offline)txt="Offline";
   else if(!ST)txt="Connecting…";
   else{const st=s.status;cls=st;txt=st==="running"?"Running :"+(s.port||ST.serve_port):st==="starting"?"Starting…":st==="error"?"Error":"Stopped"}
@@ -537,7 +540,8 @@ function renderWorkspace(){
   fields+='<div class="field"><label><span>Auto-compact threshold</span><span class="subh">Signals client before KV fills</span></label><input data-k="compact_threshold" type="number" min="0.1" max="1" step="0.05" value="'+esc(o.compact_threshold)+'"></div>';
   fields+='<div class="field"><label><span>Server port</span><span class="subh">OpenAI · Anthropic · Responses API</span></label><input data-k="port" type="number" min="1024" max="65535" step="1" value="'+esc(o.port)+'"></div>';
   fields+='<div class="field full"><label class="chkrow"><input data-k="expose_lan" type="checkbox"'+(o.expose_lan?" checked":"")+'><span>Expose server on LAN / Tailscale (<code class="mono">0.0.0.0</code>)</span></label></div>';
-  const step2='<div class="step"><div class="step-h"><span class="step-n">2</span><h3>Configuration</h3><span class="hint">Pre-tuned for your hardware</span></div><div class="fields" data-id="'+esc(r.id)+'">'+fields+'</div></div>';
+)XE_UI"
+R"XE_UI(  const step2='<div class="step"><div class="step-h"><span class="step-n">2</span><h3>Configuration</h3><span class="hint">Pre-tuned for your hardware</span></div><div class="fields" data-id="'+esc(r.id)+'">'+fields+'</div></div>';
 
   // Step 3: Guided Primary Action Bar
   let cta="",guide="";

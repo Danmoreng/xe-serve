@@ -590,9 +590,10 @@ inline double flash180_host_cap_gib(uint64_t ram_gib) {
 // skills/xe-serve-model-playbooks/large-moe-shared.md. VRAM is per card.
 inline Recommendation recommend(const Topology& t, const ModelProfile& m, const Decision& cold) {
     Recommendation r;
-    const uint64_t vram = gib(t.gpu.vram_bytes);
-    const int gpus = std::max(1, t.gpu.count);
     const uint64_t ram_gib = gib(t.mem.total ? t.mem.total : t.mem.budget);
+    const bool is_igpu = (t.gpu.arch == "lnl_m" || t.gpu.arch == "ptl");
+    const uint64_t vram = is_igpu ? ram_gib : gib(t.gpu.vram_bytes);
+    const int gpus = is_igpu ? 1 : std::max(1, t.gpu.count);
     const Engine eng = engine_from_model_type(m.model_type);
     std::string cc;
     if (cold.requested != CpuColdRequest::Off && cold.enabled) cc = " --moe-cpu-cold on";
@@ -778,7 +779,31 @@ inline Recommendation recommend(const Topology& t, const ModelProfile& m, const 
     // Qwen4-35B-A3B EXL3 (default family).
     r.model = "Qwen4-35B-A3B";
     std::string flags;
-    if (gpus >= 2) {
+    if (is_igpu && t.gpu.arch == "lnl_m") {
+        if (ram_gib <= 20) {
+            r.profile = "lnl-m-16gb";
+            r.quant = "EXL3 3.17 (tight; prefer Gemma-4 12B EXL3 4.00)";
+            flags = " --moe-cache-slots auto --moe-host-gb 2 --ngram-residency nvme --kv-quant int8 --max-seq 32768 --no-vision --no-mtp --prefill-chunk 512";
+            r.notes.push_back("16 GB Lunar Lake UMA is tight for Qwen4-35B-A3B; prefer Gemma-4 12B EXL3 4.00 bpw or Inkling-2-Mini EXL3.");
+        } else {
+            r.profile = "lnl-m-32gb";
+            r.quant = "EXL3 3.17";
+            flags = " --ngram-residency nvme --mtp-k 2 --kv-quant int8 --max-seq 65536 --no-vision --mtp-weights <mtp_1207_xebit4.safetensors>";
+            r.notes.push_back("Lunar Lake 32 GB UMA uses EXL3 3.17 + LM4 PLE (--ngram-residency nvme) + 1207 MTP-K2 via portable SPIR-V JIT.");
+        }
+    } else if (is_igpu && t.gpu.arch == "ptl") {
+        if (ram_gib <= 40) {
+            r.profile = "ptl-32gb";
+            r.quant = "EXL3 3.65";
+            flags = " --ngram-residency nvme --mtp-k 2 --kv-quant int8 --max-seq 65536 --prefill-chunk 8 --no-vision --mtp-weights <mtp_1207_xebit4.safetensors>";
+            r.notes.push_back("Panther Lake 32 GB UMA uses --prefill-chunk 8 for exact output under SPIR-V JIT.");
+        } else {
+            r.profile = "ptl-64gb";
+            r.quant = "EXL3 4.17";
+            flags = " --mtp-k 2 --kv-quant int8 --max-seq 262144 --prefill-chunk 8 --mtp-weights <mtp_1207_xebit4.safetensors>";
+            r.notes.push_back("Panther Lake 64 GB UMA uses EXL3 4.17 + LM4 PLE + 1207 MTP-K2 and --prefill-chunk 8 for exact output under SPIR-V JIT.");
+        }
+    } else if (gpus >= 2) {
         r.profile = "qwen4-2gpu-tp";
         r.quant = "EXL3 4.17";
         flags = " --tp 2 --tp-collective-dtype int8 --max-concurrent 4 --mtp-k 3 --max-seq 1048576";
@@ -808,7 +833,7 @@ inline Recommendation recommend(const Topology& t, const ModelProfile& m, const 
         flags += " --ngram-table <ngram_lm4_row128.bin> --prefix-cache-mb 1024";
         r.notes.push_back("16 GB-class RAM: LM4 PLE table keeps the N-gram engram at 9.54 GiB.");
     }
-    if (flags.find("--moe-cache-slots") != std::string::npos) flags += cc;
+    if (!is_igpu && flags.find("--moe-cache-slots") != std::string::npos) flags += cc;
     r.command = "xe-serve serve --model <model-dir>" + flags;
     if (t.cpu.isa == CpuIsa::Scalar && t.cpu.logical_cores > 0) r.notes.push_back("No AVX2+FMA detected: CPU-cold stays off and cold experts use PCIe BCS.");
     return r;

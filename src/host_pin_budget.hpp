@@ -43,22 +43,34 @@ inline uint64_t parse_host_pin_headroom_bytes(const char* raw) {
     return static_cast<uint64_t>(mb) << 20;
 }
 
+inline bool is_host_pin_headroom_env_set(const char* raw) {
+    return raw != nullptr && raw[0] != '\0';
+}
+
 inline uint64_t parse_host_pin_headroom_bytes() {
     return parse_host_pin_headroom_bytes(std::getenv("XE_HOST_PIN_HEADROOM_MB"));
 }
 
 // Process-wide budget for page-locked host memory. The initial MemAvailable reading caps lifetime pinned
-// bytes, and large allocations also check the current reading.
+// bytes, and large allocations also check the current reading. On UMA integrated GPUs (LNL/PTL), GPU
+// allocations also draw from system MemAvailable, so L0Runtime lowers the unconfigured default headroom
+// from 4 GiB to 1 GiB via apply_uma_default().
 class HostPinBudget {
 public:
     static constexpr uint64_t headroom = 4ULL << 30;
+    static constexpr uint64_t uma_headroom = 1ULL << 30;
 
-    explicit HostPinBudget(uint64_t available, uint64_t headroom_bytes = headroom)
-        : initial_available_(available), headroom_(headroom_bytes) {}
+    explicit HostPinBudget(uint64_t available, uint64_t headroom_bytes = headroom,
+                           bool explicit_headroom = true)
+        : initial_available_(available),
+          headroom_(headroom_bytes),
+          explicit_headroom_(explicit_headroom) {}
 
     static HostPinBudget& process() {
+        static const char* const raw = std::getenv("XE_HOST_PIN_HEADROOM_MB");
+        static const bool has_override = is_host_pin_headroom_env_set(raw);
         static const uint64_t hr = [] {
-            const uint64_t parsed = parse_host_pin_headroom_bytes();
+            const uint64_t parsed = parse_host_pin_headroom_bytes(raw);
             if (parsed < headroom) {
                 std::fprintf(stderr,
                              "[L0] warning: XE_HOST_PIN_HEADROOM_MB lowered pinned-host headroom to %.0f MiB "
@@ -68,11 +80,30 @@ public:
             }
             return parsed;
         }();
-        static HostPinBudget budget(mem_available_bytes(), hr);
+        static HostPinBudget budget(mem_available_bytes(), hr, has_override);
         return budget;
     }
 
-    uint64_t headroom_bytes() const { return headroom_; }
+    // Lower the default pinned-host headroom on UMA integrated GPUs unless XE_HOST_PIN_HEADROOM_MB
+    // was explicitly set. Idempotent and safe to call after process() has already been initialized.
+    bool apply_uma_default(uint64_t uma_bytes = uma_headroom) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (explicit_headroom_ || uma_applied_) return false;
+        uma_applied_ = true;
+        if (headroom_ <= uma_bytes) return false;
+        const uint64_t prev = headroom_;
+        headroom_ = uma_bytes;
+        std::fprintf(stderr,
+                     "[L0] UMA integrated GPU: lowering default pinned-host headroom %.0f -> %.0f MiB "
+                     "(override with XE_HOST_PIN_HEADROOM_MB=<MiB>)\n",
+                     prev / 1048576.0, uma_bytes / 1048576.0);
+        return true;
+    }
+
+    uint64_t headroom_bytes() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return headroom_;
+    }
 
     bool try_acquire(uint64_t bytes, uint64_t available = 0) {
         if (bytes == 0) return true;
@@ -118,7 +149,9 @@ public:
 
 private:
     const uint64_t initial_available_;
-    const uint64_t headroom_;
+    uint64_t headroom_;
+    const bool explicit_headroom_;
+    bool uma_applied_ = false;
     uint64_t used_ = 0;
     mutable std::mutex mu_;
 };

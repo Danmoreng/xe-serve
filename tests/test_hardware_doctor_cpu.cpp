@@ -517,12 +517,42 @@ static void test_battlemage_pci_ids() {
     check(battlemage_arch(0xE220u) == "bmg_g31", "0xE220 classified as bmg_g31");
     check(battlemage_arch(0xE223u) == "bmg_g31", "0xE223 (Arc Pro B70) classified as bmg_g31");
     check(battlemage_arch(0x56A0u).empty(), "Alchemist 0x56A0 not classified as Battlemage");
+    check(integrated_xe_arch(0x64A0u) == "lnl_m", "0x64A0 (Lunar Lake Arc 140V) classified as lnl_m");
+    check(integrated_xe_arch(0xB08Fu) == "ptl", "0xB08F (Panther Lake Arc B390) classified as ptl");
+    check(integrated_xe_arch(0xE220u).empty(), "discrete B70 not classified as integrated Xe");
+    check(integrated_xe_arch(0x56A0u).empty(), "Alchemist not classified as integrated Xe");
+}
+
+static void test_panther_lake_igpu_fixture() {
+    Fixture f("ptl_igpu");
+    GpuSpec ptl;
+    ptl.card = "card0";
+    ptl.bdf = "0000:00:02.0";
+    ptl.device_id = 0xB08Fu;
+    ptl.driver = "xe";
+    make_gpu(f, ptl);
+    make_host_proc(f, 30, 14, 8, 1048576);
+    make_groups(f);
+    make_render_nodes(f, 1);
+    make_kernel_pack(f);
+    make_mounts(f, "/dev/nvme0n1p2");
+    write_file(f.sys / "block" / "nvme0n1" / "queue" / "rotational", "0\n");
+
+    Options o = opts_for(f, 1);
+    const Report r = collect_report(o);
+    check(r.exit_code == 0, "Panther Lake iGPU fixture exits 0");
+    check(r.fail_count == 0, "Panther Lake iGPU fixture has zero FAIL checks");
+    expect_status(r, "gpu.xe_igpu", Status::Pass);
+    expect_status(r, "gpu.card0.driver", Status::Pass);
+    check(find_check(r, "gpu.card0.rebar") == nullptr && find_check(r, "gpu.card0.pcie") == nullptr,
+          "Panther Lake iGPU skips discrete PCIe/ReBAR checks");
 }
 
 int main() {
     test_zfs_recordsize();
     test_sha256_vector();
     test_battlemage_pci_ids();
+    test_panther_lake_igpu_fixture();
     test_healthy_dual_b70_nvme();
     test_trap_b580_fixture();
     test_kernel_sha_mismatch();

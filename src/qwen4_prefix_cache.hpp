@@ -946,6 +946,11 @@ public:
     }
 
     static size_t mem_available_bytes() {
+#if defined(_WIN32)
+        MEMORYSTATUSEX m{};
+        m.dwLength = sizeof(m);
+        return GlobalMemoryStatusEx(&m) ? static_cast<size_t>(m.ullAvailPhys) : 0;
+#else
         std::ifstream f("/proc/meminfo");
         std::string line;
         while (std::getline(f, line)) {
@@ -956,6 +961,7 @@ public:
             }
         }
         return 0;
+#endif
     }
 
     // avail_bytes: host RAM the budget is sized against (tests pass a fixed value).

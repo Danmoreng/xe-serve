@@ -217,6 +217,8 @@ def test_spv_selection_helper():
         for name, data in {
             "xe2_ops.spv": b"portable",
             "xe2_ops_bmg_g31.spv": b"stale-bmg",
+            "xe2_ops_lnl_m.spv": b"stale-lnl",
+            "xe2_ops_ptl.spv": b"stale-ptl",
             "xe2_ops_acm_g10.spv": b"acm",
         }.items():
             (pack_dir / name).write_bytes(data)
@@ -251,15 +253,98 @@ def test_spv_selection_helper():
         generic = str(pack_dir / "xe2_ops.spv")
         check(selected("bmg_g31") == generic, "stale BMG SPIR-V never overrides the portable artifact")
         check(selected("bmg_g21") == generic, "clean BMG selects the portable artifact")
+        check(selected("lnl_m") == generic, "stale LNL SPIR-V never overrides the portable artifact")
+        check(selected("ptl") == generic, "stale PTL SPIR-V never overrides the portable artifact")
         check(selected("acm_g10") == str(pack_dir / "xe2_ops_acm_g10.spv"),
               "DG2/Xe1 selects its arch-specific SPIR-V")
         (pack_dir / "xe2_ops_acm_g10.spv").unlink()
         check(selected("acm_g10") == generic, "missing DG2 SPIR-V falls back to portable")
 
 
+def test_igpu_targets_and_messages():
+    build_sh = (ROOT / "kernels" / "build_all.sh").read_text()
+    check("--igpu-targets" in build_sh and 'IGPU_DEVS = ("lnl_m", "ptl")' in build_sh,
+          "build_all.sh supports optional --igpu-targets for lnl_m and ptl")
+    check('def probe_ocloc_device(' in build_sh,
+          "build_all.sh probes host ocloc support before building optional iGPU targets")
+    check("SKIPPED iGPU TARGET(S)" in build_sh,
+          "build_all.sh summarizes skipped unsupported iGPU targets")
+
+    # Exercise build_all.sh probe/skip logic with a mock ocloc supporting only lnl_m (not ptl).
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        mock_ocloc = tmp / "mock_ocloc"
+        mock_ocloc.write_text(
+            "#!/usr/bin/env bash\n"
+            'if [ "$1" = "query" ]; then echo "mock-1.0"; exit 0; fi\n'
+            'dev=""\n'
+            'out_dir=""\n'
+            'out_name=""\n'
+            'while [ $# -gt 0 ]; do\n'
+            '  case "$1" in\n'
+            '    -device) dev="$2"; shift 2 ;;\n'
+            '    -out_dir) out_dir="$2"; shift 2 ;;\n'
+            '    -output) out_name="$2"; shift 2 ;;\n'
+            '    *) shift ;;\n'
+            '  esac\n'
+            'done\n'
+            'if [ "$dev" = "ptl" ]; then echo "Error: Invalid device ptl" >&2; exit 1; fi\n'
+            'if [ -n "$out_dir" ] && [ -n "$out_name" ]; then\n'
+            '  mkdir -p "$out_dir"\n'
+            '  : > "$out_dir/$out_name.bin"\n'
+            'fi\n'
+            'exit 0\n'
+        )
+        mock_ocloc.chmod(0o755)
+
+        start = build_sh.index('OCLOC_DEV = {"acm_g10":')
+        end = build_sh.index("missing = []")
+        probe_block = (
+            "import os, subprocess, tempfile\n"
+            "from pathlib import Path\n"
+            f"ocloc_bin = {str(mock_ocloc)!r}\n"
+            f"outdir = Path({str(tmp)!r})\n"
+            'IGPU_DEVS = ("lnl_m", "ptl")\n'
+            'DEVS = [d.strip() for d in os.environ["KERNEL_DEVS"].split(",") if d.strip()]\n'
+            + build_sh[start:end]
+            + '\nprint("FINAL_DEVS=" + ",".join(DEVS))\nprint("SKIPPED=" + ",".join(skipped_igpu))\n'
+        )
+        env = dict(os.environ, KERNEL_DEVS="lnl_m,ptl")
+        r = subprocess.run([sys.executable, "-c", probe_block], env=env, capture_output=True, text=True)
+        check(r.returncode == 0 and "FINAL_DEVS=lnl_m" in r.stdout and "SKIPPED=ptl" in r.stdout,
+              "build_all.sh skips unsupported ptl target while keeping supported lnl_m")
+
+        env_none = dict(os.environ, KERNEL_DEVS="ptl")
+        r_none = subprocess.run([sys.executable, "-c", probe_block], env=env_none, capture_output=True, text=True)
+        check(r_none.returncode != 0 and "portable SPIR-V JIT" in r_none.stderr,
+              "build_all.sh fails clearly when no requested iGPU target is supported by ocloc")
+
+    # Exercise report_gpu_detection() in install.sh for LNL, PTL, and discrete BMG.
+    fn_start = inst.index("report_gpu_detection()")
+    fn_end = inst.index("\nwhile [ $# -gt 0 ]", fn_start)
+    fn_body = inst[fn_start:fn_end]
+    with tempfile.TemporaryDirectory() as td:
+        for label, line, must_have in (
+            ("lnl_m", "  [0] Intel(R) Graphics [0x64a0] | pci=0x64a0 | ip=20.4.0 | arch=lnl_m | UMA=16.00 GiB (host MemAvailable=24.00 GiB)",
+             ("Lunar Lake", "Portable SPIR-V JIT", "KERNEL_DEVS=lnl_m,ptl")),
+            ("ptl", "  [0] Intel(R) Graphics [0xb080] | pci=0xb080 | ip=30.0.0 | arch=ptl | UMA=24.00 GiB (host MemAvailable=32.00 GiB)",
+             ("Panther Lake", "--prefill-chunk to 8", "KERNEL_DEVS=lnl_m,ptl")),
+            ("bmg_g31", "  [0] Intel Arc Pro B70 | pci=0xe220 | ip=20.2.0 | arch=bmg_g31 | VRAM=30.30 GiB",
+             ("discrete Intel Arc Battlemage",)),
+        ):
+            mock_bin = Path(td) / f"xe_{label}"
+            mock_bin.write_text(f"#!/usr/bin/env bash\necho '{line}'\n")
+            mock_bin.chmod(0o755)
+            r = subprocess.run(["bash", "-c", fn_body + f'\nreport_gpu_detection "{mock_bin}"\n'],
+                               capture_output=True, text=True, check=True)
+            check(all(tok in r.stdout for tok in must_have),
+                  f"install.sh report_gpu_detection() prints helpful output for {label}")
+
+
 test_symbol_gate()
 test_docker_uses_shared_gate()
 test_spv_selection_helper()
+test_igpu_targets_and_messages()
 
 print()
 if failures:

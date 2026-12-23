@@ -8,6 +8,7 @@
 // EOPNOTSUPP on tmpfs/FUSE), atomic crash-safe temp-file + rename writes, Castagnoli CRC32C over
 // header + payload, bounded LRU disk quota, single background writer thread with RAII join and
 // deterministic flush(), and strict fail-closed validation on reload.
+#include "platform_compat.hpp"
 #include "crc32c.hpp"
 #include "json_mini.hpp"
 #include "qwen4_gdn_state.hpp"
@@ -294,17 +295,24 @@ inline std::string q4_nvme_source_tag(const std::vector<std::string>& sources,
         add(std::to_string(files.size()));
         for (const auto& path : files) {
             struct stat st{};
-            if (::stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode))
+            if (::stat(path.string().c_str(), &st) != 0 || !S_ISREG(st.st_mode))
                 throw std::runtime_error("Cannot fingerprint XEP3 input: " + path.string());
             add(path.string());
             add(fs::canonical(path).string());
             add(std::to_string(st.st_dev));
             add(std::to_string(st.st_ino));
             add(std::to_string(st.st_size));
+#if defined(_WIN32)
+            add(std::to_string(st.st_mtime));
+            add("0");
+            add(std::to_string(st.st_ctime));
+            add("0");
+#else
             add(std::to_string(st.st_mtim.tv_sec));
             add(std::to_string(st.st_mtim.tv_nsec));
             add(std::to_string(st.st_ctim.tv_sec));
             add(std::to_string(st.st_ctim.tv_nsec));
+#endif
         }
     }
     return tag;
@@ -364,7 +372,7 @@ struct AlignedBuf {
     }
 
     void reset() noexcept {
-        if (ptr) std::free(ptr);
+        if (ptr) xe_aligned_free(ptr);
         ptr = nullptr;
         cap = 0;
     }
@@ -1297,8 +1305,12 @@ private:
             struct stat fst{};
             int64_t mtime_ns = 0;
             if (::stat(full.c_str(), &fst) == 0) {
+#if defined(_WIN32)
+                mtime_ns = static_cast<int64_t>(fst.st_mtime) * 1000000000LL;
+#else
                 mtime_ns = static_cast<int64_t>(fst.st_mtim.tv_sec) * 1000000000LL +
                            static_cast<int64_t>(fst.st_mtim.tv_nsec);
+#endif
             }
             IndexEntry ie;
             ie.key = name.substr(0, name.size() - 5);

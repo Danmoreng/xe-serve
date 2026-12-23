@@ -19,14 +19,36 @@ inline uint16_t f32_to_bf16_rn(float f) {
     return (uint16_t)((u + 0x7FFFu + lsb) >> 16);
 }
 
-// MemAvailable from /proc/meminfo, in bytes. 0 when the field is missing.
+// MemAvailable from /proc/meminfo (Linux) or GlobalMemoryStatusEx (Windows), in bytes. 0 when unavailable.
 inline uint64_t mem_available_bytes() {
+#if defined(_WIN32)
+    MEMORYSTATUSEX m{};
+    m.dwLength = sizeof(m);
+    return GlobalMemoryStatusEx(&m) ? static_cast<uint64_t>(m.ullAvailPhys) : 0;
+#else
     std::ifstream f("/proc/meminfo");
     std::string line;
     while (std::getline(f, line)) {
         if (line.rfind("MemAvailable:", 0) == 0) return std::strtoull(line.c_str() + 13, nullptr, 10) * 1024ULL;
     }
     return 0;
+#endif
+}
+
+// MemTotal from /proc/meminfo (Linux) or GlobalMemoryStatusEx (Windows), in bytes. 0 when unavailable.
+inline uint64_t mem_total_bytes() {
+#if defined(_WIN32)
+    MEMORYSTATUSEX m{};
+    m.dwLength = sizeof(m);
+    return GlobalMemoryStatusEx(&m) ? static_cast<uint64_t>(m.ullTotalPhys) : 0;
+#else
+    std::ifstream f("/proc/meminfo");
+    std::string line;
+    while (std::getline(f, line)) {
+        if (line.rfind("MemTotal:", 0) == 0) return std::strtoull(line.c_str() + 9, nullptr, 10) * 1024ULL;
+    }
+    return 0;
+#endif
 }
 
 } // namespace xe2

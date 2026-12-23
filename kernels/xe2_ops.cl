@@ -4584,14 +4584,12 @@ kernel void gemma4_attn_prefill_xmx_su_bf16_d512(
         intel_sub_group_block_write(_gvs + 768, as_uint((ushort2)(va0.s6, vb0.s6))); \
         intel_sub_group_block_write(_gvs + 896, as_uint((ushort2)(va0.s7, vb0.s7))); \
     }
-    #define G4SU_TILE(J, TOK, AM) { \
-        TOK = g4x_tile_token_dense((J), lane, k_end); \
-        AM  = g4x_tile_mask_dense((J), TOK, pr, pos_min); \
-    }
+    #define G4SU_TILE_TOK(J) g4x_tile_token_dense((J), lane, k_end)
 
-    int t0, t1, t2, t3;
-    uint am0, am1, am2, am3;
-    G4SU_TILE(0, t0, am0); G4SU_TILE(1, t1, am1); G4SU_TILE(2, t2, am2); G4SU_TILE(3, t3, am3);
+    const int t0 = G4SU_TILE_TOK(0);
+    const int t1 = G4SU_TILE_TOK(1);
+    int t2 = G4SU_TILE_TOK(2);
+    int t3 = G4SU_TILE_TOK(3);
     G4SU_LOAD_K(t0); G4SU_STORE_K(0);
     G4SU_LOAD_K(t1); G4SU_STORE_K(1);
     G4SU_LOAD_V(t0); G4SU_STORE_V(0);
@@ -4624,6 +4622,7 @@ kernel void gemma4_attn_prefill_xmx_su_bf16_d512(
         G4SU_STORE_V(cur ^ 1);
         G4SU_LOAD_V(t2);
         if (hvalid) {
+            const uint am0 = g4x_tile_mask_dense(i, G4SU_TILE_TOK(i), pr, pos_min);
             local const uint* xr = xrp + cur * G4X_XT;
             const float8 p0 = as_float8(intel_sub_group_block_read8(xr));
             const float8 p1 = as_float8(intel_sub_group_block_read8(xr + 128));
@@ -4658,11 +4657,10 @@ kernel void gemma4_attn_prefill_xmx_su_bf16_d512(
             G4SU_PV(0) G4SU_PV(1) G4SU_PV(2) G4SU_PV(3) G4SU_PV(4) G4SU_PV(5) G4SU_PV(6) G4SU_PV(7)
             #undef G4SU_PV
         }
-        am0 = am1; am1 = am2; am2 = am3;
         t2 = t3;
-        G4SU_TILE(i + 4, t3, am3);
+        t3 = G4SU_TILE_TOK(i + 4);
     }
-    #undef G4SU_TILE
+    #undef G4SU_TILE_TOK
     #undef G4SU_STORE_V
     #undef G4SU_STORE_K
     #undef G4SU_LOAD_V

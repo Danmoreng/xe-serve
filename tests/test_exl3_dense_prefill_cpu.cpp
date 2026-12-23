@@ -136,8 +136,10 @@ void test_strip_plan_geometry() {
                             {5120, 6144},  {128, 5120},   {256, 128},   {640, 17408}, {248320, 5120}};
     constexpr size_t MiB = 1u << 20;
     struct Device { int cores; size_t l2, budget; };
-    const Device devices[] = {{16, 4, 2}, {20, 18, 9}, {32, 24, 12}};
+    const Device devices[] = {{8, 8, 4}, {12, 8, 4}, {16, 4, 2}, {20, 18, 9}, {32, 24, 12}};
     check(exl3_dp_default_max_strip_bytes(0xE212, 0) == 2 * MiB, "B50 fallback");
+    for (auto id : {0x64A0, 0x64BF, 0xB080, 0xB08F, 0xB0BF})
+        check(exl3_dp_default_max_strip_bytes(id, 0) == 4 * MiB, "LNL/PTL iGPU fallback");
     for (auto id : {0xE20B, 0xE20C, 0xE211})
         check(exl3_dp_default_max_strip_bytes(id, 0) == 9 * MiB, "18 MiB fallback");
     for (auto id : {0, 0xE220, 0xE221, 0xE222, 0xE223})

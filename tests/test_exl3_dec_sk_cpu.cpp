@@ -51,7 +51,7 @@ int main() {
         const int sk = exl3_dec_sk_split(c.N, c.K, 64);
         CHECK(sk == c.sk, "%s N=%d K=%d: sk=%d, expected %d", c.tag, c.N, c.K, sk, c.sk);
     }
-    for (const int target : {40, 64}) {   // B580 / B60 (20 Xe cores), B70 (32 Xe cores)
+    for (const int target : {16, 24, 40, 64}) {   // LNL (8 Xe), PTL (12 Xe), B580 / B60 (20 Xe), B70 (32 Xe)
         int bad_lane = 0, bad_bytes = 0, bad_full = 0;
         for (int N = 128; N <= 4 * target * 128; N += 128) {
             for (int K = 128; K <= 16384; K += 128) {
@@ -65,6 +65,27 @@ int main() {
         CHECK(bad_lane == 0, "target=%d: %d splits leave a K lane without a block or are not 2/4/8", target, bad_lane);
         CHECK(bad_bytes == 0, "target=%d: %d shapes overflow the partial scratch", target, bad_bytes);
         CHECK(bad_full == 0, "target=%d: %d full grids were split", target, bad_full);
+    }
+    // 8-12 Xe-core iGPU UMA heuristic: smallest power-of-two split that fills target_wgs instead of blind 8x.
+    const Case igpu_ptl[] = {
+        {2048, 4096, 2, "PTL qwen4 o_proj / out_proj (16*2=32 >= 24)"},
+        {1024, 4096, 4, "PTL k/v_proj long-K (8*4=32 >= 24)"},
+        {512,  5120, 8, "PTL narrow long-K (4*8=32 >= 24)"},
+        {512,  2048, 4, "PTL qwen4 k/v_proj (16 K blocks cap split)"},
+    };
+    for (const Case& c : igpu_ptl) {
+        const int sk = exl3_dec_sk_split(c.N, c.K, 24);
+        CHECK(sk == c.sk, "%s N=%d K=%d: sk=%d, expected %d", c.tag, c.N, c.K, sk, c.sk);
+    }
+    const Case igpu_lnl[] = {
+        {2048, 4096, 1, "LNL qwen4 o_proj / out_proj (16 tiles fill wave)"},
+        {1024, 4096, 2, "LNL k/v_proj long-K (8*2=16 >= 16)"},
+        {512,  5120, 4, "LNL narrow long-K (4*4=16 >= 16)"},
+        {512,  2048, 4, "LNL qwen4 k/v_proj (4*4=16 >= 16)"},
+    };
+    for (const Case& c : igpu_lnl) {
+        const int sk = exl3_dec_sk_split(c.N, c.K, 16);
+        CHECK(sk == c.sk, "%s N=%d K=%d: sk=%d, expected %d", c.tag, c.N, c.K, sk, c.sk);
     }
     // Paired b10 decode: two-slice work-groups only where the four-slice grid leaves a partial last wave.
     CHECK(exl3_pair_ks2_fits(8192 + 4096, 64), "B70 qkv + z: 96 tiles run as one two-slice wave");

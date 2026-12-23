@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #include "deepseek_v41_engram.hpp"
+#include "platform_compat.hpp"
 #include "cpu_cache_info.hpp"
 #include "dsv41_engram_coalesce.hpp"
 
@@ -132,7 +133,7 @@ static size_t probe_direct_align(int fd) {
     if (posix_memalign(&buf, kMoeIoAlign, 512) != 0) return kMoeIoAlign;
     ssize_t n = -1;
     do { n = ::pread(fd, buf, 512, 0); } while (n < 0 && errno == EINTR);
-    std::free(buf);
+    xe_aligned_free(buf);
     return n == 512 ? 512 : kMoeIoAlign;
 }
 
@@ -258,8 +259,13 @@ DsEngramStore::DsEngramStore(const std::vector<const SafetensorsStore*>& stores,
             if (!have_lm4) throw std::runtime_error("Fail-closed: --engram-format lm4 but " + ds_engram_lm4_filename(L) + " is in none of the searched directories");
             t.fd_buf = open_or_throw(lm4, O_RDONLY, false);
             owned_fds_.push_back(t.fd_buf);
+#if defined(_WIN32)
+            struct _stat64 sb{};
+            if (::_fstat64(t.fd_buf, &sb) != 0) throw std::runtime_error("Engram: cannot stat " + lm4);
+#else
             struct stat sb{};
             if (::fstat(t.fd_buf, &sb) != 0) throw std::runtime_error("Engram: cannot stat " + lm4);
+#endif
             uint8_t hdr[sizeof(DsEngramLm4Header)];
             if (::pread(t.fd_buf, hdr, sizeof(hdr), 0) != (ssize_t)sizeof(hdr)) throw std::runtime_error("Fail-closed: LM4 Engram table " + lm4 + " is shorter than its header");
             const DsEngramLm4Header h = ds_engram_lm4_check_header(hdr, (uint64_t)sb.st_size, rows_per_layer[i], L, lm4);

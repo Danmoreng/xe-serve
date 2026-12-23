@@ -39,6 +39,7 @@ int main() {
     CHECK(gpu_bandwidth_gbps(0xE20B) == 456 && gpu_bandwidth_gbps(0xE211) == 456, "B580/B60 bandwidth");
     CHECK(gpu_bandwidth_gbps(0xE212) == 224, "B50 bandwidth");
     CHECK(gpu_bandwidth_gbps(0xE220) == 608 && gpu_bandwidth_gbps(0xE223) == 608, "B65/B70 bandwidth");
+    CHECK(gpu_bandwidth_gbps(0x64A0) == 136 && gpu_bandwidth_gbps(0xB08F) == 136, "LNL/PTL UMA bandwidth");
     CHECK(gpu_bandwidth_gbps(0x1234) == 0, "unknown PCI ID bandwidth");
 
     CHECK(parse_device_ids("2,01") == (std::vector<int>{2, 1}), "leading zero parses as its numeric ordinal");

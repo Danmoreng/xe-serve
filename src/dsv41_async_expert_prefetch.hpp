@@ -595,13 +595,16 @@ public:
                 stats_.io_uring = true;
             }
         }
-#endif
         if (uring_) {
             uring_thread_ = std::thread([this] { uring_loop(); });
         } else {
             workers_.reserve((size_t)cfg_.io_threads);
             for (int i = 0; i < cfg_.io_threads; ++i) workers_.emplace_back([this] { worker_loop(); });
         }
+#else
+        workers_.reserve((size_t)cfg_.io_threads);
+        for (int i = 0; i < cfg_.io_threads; ++i) workers_.emplace_back([this] { worker_loop(); });
+#endif
     }
     ~Dsv41AsyncExpertPrefetcher() {
         cancel();
@@ -610,7 +613,9 @@ public:
             stop_ = true;
         }
         work_cv_.notify_all();
+#ifdef DSV41_HAVE_LINUX_IO_URING
         if (uring_thread_.joinable()) uring_thread_.join();
+#endif
         for (auto& t : workers_)
             if (t.joinable()) t.join();
     }

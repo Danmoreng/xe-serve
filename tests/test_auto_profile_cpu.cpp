@@ -154,6 +154,56 @@ int main() {
         assert(!contains_arg(no_mtp_plan.applied_args, "--mtp-k"));
     }
 
+    // 7. Lunar Lake (lnl_m) and Panther Lake (ptl) UMA laptop profiles in run --auto
+    {
+        ModelProfile m;
+        m.model_type = "qwen4_moe";
+        m.moe = true;
+        m.expert_offload = true;
+
+        Topology lnl16;
+        lnl16.gpu.count = 1;
+        lnl16.gpu.arch = "lnl_m";
+        lnl16.mem.total = 16ULL << 30;
+        const auto r16 = recommend(lnl16, m, resolve_cpu_cold(CpuColdRequest::Off, lnl16, m));
+        const auto p16 = plan_from_recommendation(r16, {"xe-serve", "run", "--model", "/models/qwen4"});
+        assert(p16.profile == "lnl-m-16gb");
+        assert(contains_pair(p16.applied_args, "--moe-host-gb", "2"));
+        assert(contains_pair(p16.applied_args, "--ngram-residency", "nvme"));
+        assert(contains_pair(p16.applied_args, "--prefill-chunk", "512"));
+        assert(!contains_arg(p16.applied_args, "--moe-cpu-cold"));
+
+        Topology lnl32;
+        lnl32.gpu.count = 1;
+        lnl32.gpu.arch = "lnl_m";
+        lnl32.mem.total = 32ULL << 30;
+        const auto r32 = recommend(lnl32, m, resolve_cpu_cold(CpuColdRequest::Off, lnl32, m));
+        const auto p32 = plan_from_recommendation(r32, {"xe-serve", "run", "--model", "/models/qwen4"});
+        assert(p32.profile == "lnl-m-32gb");
+        assert(contains_pair(p32.applied_args, "--ngram-residency", "nvme"));
+        assert(contains_pair(p32.applied_args, "--mtp-k", "2"));
+
+        Topology ptl32;
+        ptl32.gpu.count = 1;
+        ptl32.gpu.arch = "ptl";
+        ptl32.mem.total = 32ULL << 30;
+        const auto rp32 = recommend(ptl32, m, resolve_cpu_cold(CpuColdRequest::Off, ptl32, m));
+        const auto pp32 = plan_from_recommendation(rp32, {"xe-serve", "run", "--model", "/models/qwen4"});
+        assert(pp32.profile == "ptl-32gb");
+        assert(contains_pair(pp32.applied_args, "--prefill-chunk", "8"));
+        assert(contains_pair(pp32.applied_args, "--ngram-residency", "nvme"));
+
+        Topology ptl64;
+        ptl64.gpu.count = 1;
+        ptl64.gpu.arch = "ptl";
+        ptl64.mem.total = 64ULL << 30;
+        const auto rp64 = recommend(ptl64, m, resolve_cpu_cold(CpuColdRequest::Off, ptl64, m));
+        const auto pp64 = plan_from_recommendation(rp64, {"xe-serve", "run", "--model", "/models/qwen4"});
+        assert(pp64.profile == "ptl-64gb");
+        assert(contains_pair(pp64.applied_args, "--prefill-chunk", "8"));
+        assert(contains_pair(pp64.applied_args, "--max-seq", "262144"));
+    }
+
     std::printf("test_auto_profile_cpu: ALL PASS\n");
     return 0;
 }
