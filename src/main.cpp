@@ -8227,6 +8227,16 @@ private:
             }
             pipe_.forward_slots_topk(rows, out);
             if (out.size() != rows.size()) throw std::logic_error("nemochonk: shared step returned the wrong number of rows");
+            if (!xe2::env_flag_on("XE_NC_NO_TOPK_WIDEN")) {
+                std::vector<xe2::NcRowSampling> how;
+                for (const auto* r : reqs) {
+                    const auto& o = *r->output;
+                    how.insert(how.end(), (size_t)(1 + r->drafts), {o.min_p, o.temperature, o.top_p, o.top_k});
+                }
+                xe2::nc_widen_topk_rows(out, how, xe2::NemoChonkTopKRow::kShardK, [&](float width, auto& wide) {
+                    pipe_.regather_topk((int)rows.size(), width, wide);
+                });
+            }
             bool any_nucleus = false;
             std::vector<float> nuc_temps(rows.size(), 0.0f);
             std::vector<size_t> req_row0(reqs.size(), 0);
@@ -8500,6 +8510,7 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
     if (gpu_topk_eligible) {
         step_output.top_k = sp.top_k;
         step_output.min_p = sp.min_p;
+        step_output.top_p = sp.top_p;
         step_output.temperature = sp.temperature;
     }
     auto& shared_rows = step_output.rows;
