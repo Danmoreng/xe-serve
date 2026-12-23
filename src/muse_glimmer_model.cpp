@@ -3,6 +3,7 @@
 
 #include <span>
 #include "muse_glimmer_model.hpp"
+#include "muse_lora.hpp"
 #include "muse_dflash_l2_head.hpp"
 #include "muse_swa_dma.hpp"
 #include "env_flag.hpp"
@@ -171,6 +172,17 @@ struct MuseLayerWeights {
     void* k_off = nullptr;
     void* v_sc = nullptr;
     void* v_off = nullptr;
+
+    struct LoraDevProj {
+        void* a = nullptr;  // FP32 [rank, in_dim]
+        void* bt = nullptr; // FP32 [rank, out_dim] (transposed B for coalesced q4_lora_b_add_bt_m8)
+        int rank = 0;
+        int in_dim = 0;
+        int out_dim = 0;
+        bool active() const { return a != nullptr && bt != nullptr && rank > 0; }
+    };
+    std::array<LoraDevProj, muse_lora_module_count()> lora{};
+    float lora_scale = 0.0f;
 };
 
 struct MuseDFlashConvWeights {
@@ -1099,6 +1111,18 @@ struct MuseGlimmerModel::Impl {
 
     // DFlash-2 assistant
     MuseDFlashRuntime df;
+    // Runtime PEFT LoRA (--lora, single-GPU, reuses q4_lora_* kernels from qwen4_ops)
+    ze_module_handle_t mod_q4_lora = nullptr;
+    ze_kernel_handle_t k_lora_a_proj = nullptr;
+    ze_kernel_handle_t k_lora_a_proj_m8 = nullptr;
+    ze_kernel_handle_t k_lora_b_add = nullptr;
+    ze_kernel_handle_t k_lora_b_add_bt_m8 = nullptr;
+    ze_kernel_handle_t k_lora_lmh_add = nullptr;
+    void* d_lora_h = nullptr;
+    int lora_h_cap_rows = 0;
+    int lora_max_rank = 0;
+    MuseLayerWeights::LoraDevProj lora_lmhead{};
+    float lora_lmhead_scale = 0.0f;
     // Target tap capture map: layer_idx -> tap index [0..4] (captured right BEFORE layer_idx runs)
     std::array<int, 5> tap_layer_ids{{-1, -1, -1, -1, -1}};
     int n_taps = 0;
@@ -1948,14 +1972,153 @@ struct MuseGlimmerModel::Impl {
                                           a_ptr, part.w_pack, part.svh, dst_ptr, nm, part.N, part.K, 1, true);
                 }
                 if (raw_dst != logits_out || out_mult != 1.0f || softcap > 0.0f) {
+                    if (lora_lmhead.active() && lora_lmhead_scale != 0.0f) {
+                        launch_lora_lmhead(x, raw_dst, M, part.N);
+                    }
                     rt->launch(k_logit_scale_softcap_f32, ceil_div_u32(N, 256), (uint32_t)M, 1u, 256u, 1u, 1u,
                                raw_dst, logits_out, M, N, part.N, out_mult, softcap);
+                } else if (lora_lmhead.active() && lora_lmhead_scale != 0.0f) {
+                    launch_lora_lmhead(x, logits_out, M, N);
                 }
             } else {
                 rt->launch(k_bf16_gemv_f32, ceil_div_u32(N, 8), 1, 1, 128, 1, 1,
                            x, lm_head.w_dev, logits_out, M, K, N, out_mult, softcap);
             }
+            if (lm_head.fmt != MuseQuantFormat::EXL3_MUL1 && lora_lmhead.active() && lora_lmhead_scale != 0.0f) {
+                launch_lora_lmhead(x, logits_out, M, N);
+            }
         });
+    }
+
+    void ensure_lora_scratch(int M) {
+        if (lora_max_rank <= 0 || M <= lora_h_cap_rows) return;
+        const int cap = std::max(M, std::max(64, lora_h_cap_rows * 2));
+        if (d_lora_h != nullptr) {
+            rt->sync();
+            rt->free_device(d_lora_h, (size_t)lora_h_cap_rows * (size_t)lora_max_rank * sizeof(float));
+        }
+        d_lora_h = rt->alloc_device((size_t)cap * (size_t)lora_max_rank * sizeof(float));
+        lora_h_cap_rows = cap;
+    }
+
+    void launch_lora_apply(const MuseLayerWeights::LoraDevProj& proj, const void* x, void* dst,
+                           int M, int dst_stride, int col_offset, float scale) {
+        if (!proj.active() || scale == 0.0f) return;
+        ensure_lora_scratch(M);
+        if (k_lora_a_proj_m8 != nullptr) {
+            rt->launch(k_lora_a_proj_m8, (uint32_t)proj.rank, (uint32_t)((M + 7) / 8), 1u, 64u, 1u, 1u,
+                       x, proj.a, d_lora_h, M, proj.in_dim, proj.rank);
+        } else {
+            rt->launch(k_lora_a_proj, (uint32_t)proj.rank, (uint32_t)M, 1u, 16u, 1u, 1u,
+                       x, proj.a, d_lora_h, M, proj.in_dim, proj.rank);
+        }
+        if (k_lora_b_add_bt_m8 != nullptr) {
+            rt->launch(k_lora_b_add_bt_m8, (uint32_t)((proj.out_dim + 255) / 256), (uint32_t)((M + 7) / 8), 1u, 256u, 1u, 1u,
+                       dst, proj.bt, d_lora_h, M, dst_stride, col_offset, proj.out_dim, proj.rank, scale);
+        } else {
+            rt->launch(k_lora_b_add, (uint32_t)((proj.out_dim + 255) / 256), (uint32_t)M, 1u, 256u, 1u, 1u,
+                       dst, proj.bt, d_lora_h, M, dst_stride, col_offset, proj.out_dim, proj.rank, scale);
+        }
+    }
+
+    void launch_lora_lmhead(const void* x, void* logits_f32, int M, int logit_stride) {
+        if (!lora_lmhead.active() || lora_lmhead_scale == 0.0f) return;
+        ensure_lora_scratch(M);
+        if (k_lora_a_proj_m8 != nullptr) {
+            rt->launch(k_lora_a_proj_m8, (uint32_t)lora_lmhead.rank, (uint32_t)((M + 7) / 8), 1u, 64u, 1u, 1u,
+                       x, lora_lmhead.a, d_lora_h, M, lora_lmhead.in_dim, lora_lmhead.rank);
+        } else {
+            rt->launch(k_lora_a_proj, (uint32_t)lora_lmhead.rank, (uint32_t)M, 1u, 16u, 1u, 1u,
+                       x, lora_lmhead.a, d_lora_h, M, lora_lmhead.in_dim, lora_lmhead.rank);
+        }
+        if (logit_stride == lora_lmhead.out_dim) {
+            rt->launch(k_lora_lmh_add, (uint32_t)((lora_lmhead.out_dim + 255) / 256), (uint32_t)M, 1u, 256u, 1u, 1u,
+                       logits_f32, lora_lmhead.bt, d_lora_h, M, lora_lmhead.out_dim, lora_lmhead.rank, lora_lmhead_scale);
+        } else {
+            for (int r = 0; r < M; ++r) {
+                auto* dst_r = static_cast<float*>(logits_f32) + (size_t)r * (size_t)logit_stride;
+                auto* h_r = static_cast<float*>(d_lora_h) + (size_t)r * (size_t)lora_lmhead.rank;
+                rt->launch(k_lora_lmh_add, (uint32_t)((lora_lmhead.out_dim + 255) / 256), 1u, 1u, 256u, 1u, 1u,
+                           dst_r, lora_lmhead.bt, h_r, 1, lora_lmhead.out_dim, lora_lmhead.rank, lora_lmhead_scale);
+            }
+        }
+    }
+
+    void load_lora_adapter_if_requested() {
+        const char* lora_dir_env = std::getenv("XE_LORA");
+        if (!lora_dir_env || lora_dir_env[0] == '\0') return;
+        if (opt.tp_size > 1 || lb != 0 || le != cfg.num_hidden_layers) {
+            throw std::runtime_error("Fail-closed: MuseGlimmer --lora currently supports single GPU only");
+        }
+        float user_scale = 1.0f;
+        if (const char* sc_env = std::getenv("XE_LORA_SCALE")) {
+            if (sc_env[0] != '\0') user_scale = std::stof(sc_env);
+        }
+        MuseLoraModelSpec spec;
+        spec.hidden_size = cfg.hidden_size;
+        spec.num_layers = cfg.num_hidden_layers;
+        spec.num_heads = cfg.num_attention_heads;
+        spec.num_kv_heads = cfg.num_key_value_heads;
+        spec.head_dim = cfg.head_dim;
+        spec.intermediate_size = cfg.intermediate_size;
+        spec.vocab_size = cfg.vocab_size;
+
+        const MuseLoraAdapter adapter = load_muse_lora_adapter(lora_dir_env, spec, user_scale);
+        mod_q4_lora = rt->load_module(opt.kernel_dir, "qwen4_ops",
+                                      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread");
+        k_lora_a_proj      = rt->try_get_kernel(mod_q4_lora, "q4_lora_a_proj_bf16_f32");
+        k_lora_a_proj_m8   = rt->try_get_kernel(mod_q4_lora, "q4_lora_a_proj_m8_bf16_f32");
+        k_lora_b_add       = rt->try_get_kernel(mod_q4_lora, "q4_lora_b_add_f32_bf16");
+        k_lora_b_add_bt_m8 = rt->try_get_kernel(mod_q4_lora, "q4_lora_b_add_bt_m8_f32_bf16");
+        k_lora_lmh_add     = rt->try_get_kernel(mod_q4_lora, "q4_lora_lmhead_add_f32");
+        if ((!k_lora_a_proj_m8 && !k_lora_a_proj) || (!k_lora_b_add_bt_m8 && !k_lora_b_add)) {
+            throw std::runtime_error("Fail-closed: --lora needs q4_lora_* kernels in qwen4_ops");
+        }
+        if (adapter.has_lm_head && !k_lora_lmh_add) {
+            throw std::runtime_error("Fail-closed: --lora with lm_head needs q4_lora_lmhead_add_f32 in qwen4_ops");
+        }
+        lora_max_rank = adapter.rank;
+        size_t lora_bytes = 0;
+        L0Runtime::DmaUnwindGuard guard(*rt);
+        std::vector<std::vector<float>> bt_hold;
+        bt_hold.reserve(adapter.projections.size() + (adapter.has_lm_head ? 1u : 0u));
+        for (const auto& p : adapter.projections) {
+            auto& lw = layers[(size_t)(p.layer - lb)];
+            auto& dst = lw.lora[(size_t)muse_lora_module_index(p.module)];
+            const size_t ab = p.a.size() * sizeof(float);
+            const size_t bb = p.b.size() * sizeof(float);
+            dst.a = rt->alloc_device(ab);
+            dst.bt = rt->alloc_device(bb);
+            dst.rank = p.rank;
+            dst.in_dim = p.in_dim;
+            dst.out_dim = p.out_dim;
+            bt_hold.push_back(qwen4_lora_transpose_b(p.b, p.out_dim, p.rank));
+            rt->h2d(dst.a, p.a.data(), ab); // h2d-batch-synced
+            rt->h2d(dst.bt, bt_hold.back().data(), bb); // h2d-batch-synced
+            lw.lora_scale = adapter.scale;
+            lora_bytes += ab + bb;
+        }
+        if (adapter.has_lm_head) {
+            const auto& p = adapter.lm_head;
+            const size_t ab = p.a.size() * sizeof(float);
+            const size_t bb = p.b.size() * sizeof(float);
+            lora_lmhead.a = rt->alloc_device(ab);
+            lora_lmhead.bt = rt->alloc_device(bb);
+            lora_lmhead.rank = p.rank;
+            lora_lmhead.in_dim = p.in_dim;
+            lora_lmhead.out_dim = p.out_dim;
+            lora_lmhead_scale = adapter.scale;
+            bt_hold.push_back(qwen4_lora_transpose_b(p.b, p.out_dim, p.rank));
+            rt->h2d(lora_lmhead.a, p.a.data(), ab); // h2d-batch-synced
+            rt->h2d(lora_lmhead.bt, bt_hold.back().data(), bb); // h2d-batch-synced
+            lora_bytes += ab + bb;
+        }
+        rt->sync();
+        weight_vram_bytes += lora_bytes;
+        std::fprintf(stderr, "[MuseLora] Loaded PEFT LoRA from %s (r=%d, alpha=%.1f, scale=%.4f, projs=%zu, lm_head=%s, %.2f MiB VRAM)\n",
+                     lora_dir_env, adapter.rank, adapter.lora_alpha, adapter.scale,
+                     adapter.projections.size(), adapter.has_lm_head ? "yes" : "no",
+                     (double)lora_bytes / (1024.0 * 1024.0));
     }
 
     // 2-stage parallel GPU Top-64 across all Xe-cores (32 partitions -> ~22 us vs 691 us single-WG!).
@@ -2207,6 +2370,7 @@ struct MuseGlimmerModel::Impl {
             }
         }
         st.drop_pages();
+        load_lora_adapter_if_requested();
     }
 
     void load_dflash_assistant(const std::string& draft_dir) {
@@ -2546,6 +2710,13 @@ struct MuseGlimmerModel::Impl {
             // 1. Attention Q/K/V/Gate projections (ONE shared matmul across ALL active slots!)
             if (lw.fused_qkvg) {
                 launch_linear_bf16(lw.qkvg_proj, d_h, d_qkvg, M, l, "qkvg_proj", h_i8_valid, target_allow_xmx);
+                if (lw.lora_scale != 0.0f) {
+                    const int kv_dim = hkv_local * HD;
+                    launch_lora_apply(lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::QProj)],        d_h, d_qkvg, M, qkvg_stride, 0,              lw.lora_scale);
+                    launch_lora_apply(lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::KProj)],        d_h, d_qkvg, M, qkvg_stride, q_dim,          lw.lora_scale);
+                    launch_lora_apply(lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::VProj)],        d_h, d_qkvg, M, qkvg_stride, q_dim + kv_dim, lw.lora_scale);
+                    launch_lora_apply(lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::AttnGateProj)], d_h, d_qkvg, M, qkvg_stride, gate_off,       lw.lora_scale);
+                }
                 h_i8_valid = false;
             } else {
                 const bool share_qkvg = (lw.q_proj.fmt == MuseQuantFormat::FRACTIONAL_Q4) && !use_xmx_bf16 &&
@@ -2575,6 +2746,13 @@ struct MuseGlimmerModel::Impl {
                 launch_linear_bf16(lw.v_proj,    d_h, d_v,    M, l, "v_proj",    share_qkvg, target_allow_xmx);
                 if (!did_qg_pair) {
                     launch_linear_bf16(lw.gate_proj, d_h, d_gate, M, l, "gate_proj", share_qkvg, target_allow_xmx);
+                }
+                if (lw.lora_scale != 0.0f) {
+                    const int kv_dim = hkv_local * HD;
+                    launch_lora_apply(lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::QProj)],        d_h, d_q,    M, q_dim,  0, lw.lora_scale);
+                    launch_lora_apply(lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::KProj)],        d_h, d_k,    M, kv_dim, 0, lw.lora_scale);
+                    launch_lora_apply(lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::VProj)],        d_h, d_v,    M, kv_dim, 0, lw.lora_scale);
+                    launch_lora_apply(lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::AttnGateProj)], d_h, d_gate, M, q_dim,  0, lw.lora_scale);
                 }
                 h_i8_valid = false;
             }
@@ -2766,6 +2944,9 @@ struct MuseGlimmerModel::Impl {
                            d_attn_o, d_gate, q_elems);
             }
             launch_linear_bf16(lw.o_proj, d_attn_o, d_sub_out, M, l, "o_proj", false, target_allow_xmx);
+            if (lw.lora_scale != 0.0f) {
+                launch_lora_apply(lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::OProj)], d_attn_o, d_sub_out, M, D, 0, lw.lora_scale);
+            }
             if (opt.tp_size > 1) tp2_allreduce_inplace(d_sub_out, M, D);
 
             // 5. Fused sandwich norm (+ L1-hot INT8 act_quant when MLP uses exact QAT INT8!)
@@ -2788,10 +2969,15 @@ struct MuseGlimmerModel::Impl {
             // 6. SwiGLU MLP: load-time fused [mlp_gate | mlp_up] + fused split-SwiGLU+act_quant -> mlp_down (0-ULP ndiff=0!)
             if (lw.fused_mlp_gu) {
                 launch_linear_bf16(lw.mlp_gu, d_h, d_mlp_g, M, l, "mlp_gu", h_i8_valid, target_allow_xmx);
+                if (lw.lora_scale != 0.0f) {
+                    launch_lora_apply(lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::MlpGateProj)], d_h, d_mlp_g, M, 2 * inter_local, 0,           lw.lora_scale);
+                    launch_lora_apply(lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::MlpUpProj)],   d_h, d_mlp_g, M, 2 * inter_local, inter_local, lw.lora_scale);
+                }
                 h_i8_valid = false;
                 const bool down_q4_i8 = !use_xmx_bf16 && !use_bf16_act &&
                                         lw.mlp_down.fmt == MuseQuantFormat::FRACTIONAL_Q4 &&
-                                        (inter_local % 256) == 0 && (D % 16) == 0;
+                                        (inter_local % 256) == 0 && (D % 16) == 0 &&
+                                        !(lw.lora_scale != 0.0f && lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::MlpDownProj)].active());
                 if (down_q4_i8) {
                     rt->launch((k_silu_mul_split_quant_i8_slm && M <= 16 && inter_local <= 20480)
                                    ? k_silu_mul_split_quant_i8_slm : k_silu_mul_split_quant_i8,
@@ -2826,8 +3012,14 @@ struct MuseGlimmerModel::Impl {
                     launch_linear_bf16(lw.mlp_gate, d_h, d_mlp_g, M, l, "mlp_gate", next_mlp_i8, target_allow_xmx);
                     launch_linear_bf16(lw.mlp_up,   d_h, d_mlp_u, M, l, "mlp_up",   next_mlp_i8, target_allow_xmx);
                 }
+                if (lw.lora_scale != 0.0f) {
+                    launch_lora_apply(lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::MlpGateProj)], d_h, d_mlp_g, M, inter_local, 0, lw.lora_scale);
+                    launch_lora_apply(lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::MlpUpProj)],   d_h, d_mlp_u, M, inter_local, 0, lw.lora_scale);
+                }
                 h_i8_valid = false;
+                const bool has_down_lora = (lw.lora_scale != 0.0f && lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::MlpDownProj)].active());
                 const bool fused_exl3_down =
+                    !has_down_lora &&
                     (lw.mlp_down.fmt == MuseQuantFormat::EXL3_MUL1) &&
                     target_allow_xmx && (M > 16) && exl3_dp_enabled &&
                     exl3_dp.row_i8_enabled &&
@@ -2863,6 +3055,9 @@ struct MuseGlimmerModel::Impl {
                                d_mlp_g, d_mlp_u, d_mlp_act, i_elems);
                     launch_linear_bf16(lw.mlp_down, d_mlp_act, d_sub_out, M, l, "mlp_down", false, target_allow_xmx);
                 }
+            }
+            if (lw.lora_scale != 0.0f) {
+                launch_lora_apply(lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::MlpDownProj)], d_mlp_act, d_sub_out, M, D, 0, lw.lora_scale);
             }
             if (opt.tp_size > 1) tp2_allreduce_inplace(d_sub_out, M, D);
 

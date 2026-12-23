@@ -12012,8 +12012,8 @@ static int run_main(int argc, char** original_argv) {
     }
     const char* lora_cli = std::getenv("XE_LORA");
     if (lora_cli && lora_cli[0] != '\0') {
-        if (!qwen4_moe_type) {
-            std::fprintf(stderr, "Error: --lora is only supported on Qwen4 MoE model types (got model_type=%s)\n", model_type.c_str());
+        if (!qwen4_moe_type && !muse_glimmer_type) {
+            std::fprintf(stderr, "Error: --lora is only supported on Qwen4 MoE and Muse Glimmer model types (got model_type=%s)\n", model_type.c_str());
             return 1;
         }
         if (tp_size > 1 || pp_size > 1) {
