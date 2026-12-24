@@ -841,9 +841,11 @@ kernel void exl3_moe_input_had128_slab_bf16(
     const int proj = (int)get_group_id(2);
     const int lane = (int)get_sub_group_local_id();
     if (pos >= P) return;
+    const int sl = PairSlot[pos];
+    if (sl < 0) return;
     const int k0  = blk * 128;
     const int row = (Rows != 0) ? Rows[pos] : pos;
-    global const half* Suh = (global const half*)(Slab + (ulong)PairSlot[pos] * slot_bytes + ((proj != 0) ? suh_off1 : suh_off0));
+    global const half* Suh = (global const half*)(Slab + (ulong)sl * slot_bytes + ((proj != 0) ? suh_off1 : suh_off0));
     global half* Out_f16 = (proj != 0) ? Out1_f16 : Out0_f16;
 
     const ushort8 xraw = intel_sub_group_block_read_us8(X_bf16 + (long)row * K + k0);
@@ -2368,9 +2370,11 @@ kernel void KNAME( \
 ) { \
     const int _u    = (int)get_group_id(1); \
     const int _proj = (int)get_group_id(2); \
+    const int _sl   = Grp[3 * _u]; \
     const int _row0 = Grp[3 * _u + 1]; \
     const int M     = Grp[3 * _u + 2]; \
-    global const uchar* _slot = Slab + (ulong)Grp[3 * _u] * slot_bytes; \
+    if (_sl < 0 || M <= 0) return; \
+    global const uchar* _slot = Slab + (ulong)_sl * slot_bytes; \
     global const half* restrict A_f16  = ((_proj != 0) ? A1_f16 : A0_f16) + (long)_row0 * K; \
     global const uint* restrict W_pack = (global const uint*)(_slot + ((_proj != 0) ? w_off1 : w_off0)); \
     global const half* restrict Svh    = (global const half*)(_slot + ((_proj != 0) ? svh_off1 : svh_off0)); \

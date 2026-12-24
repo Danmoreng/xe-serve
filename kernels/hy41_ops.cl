@@ -66,10 +66,47 @@ kernel void hy41_rmsnorm_bf16(const global ushort* x, const global ushort* w, gl
     const int lid = get_local_id(0);
     local float part[8];
     const global ushort* xr = x + (size_t)row * (size_t)x_stride;
+    global ushort* yr = y + (size_t)row * (size_t)y_stride;
+
+    if (((N | x_stride | y_stride) & 1) == 0 && N <= 4096) {
+        const int N2 = N >> 1;
+        const global uint* xr2 = (const global uint*)xr;
+        const global uint* wr2 = (const global uint*)w;
+        global uint* yr2 = (global uint*)yr;
+        uint xv[16];
+        float s = 0.0f;
+        int cnt = 0;
+        for (int i = lid; i < N2; i += 128) {
+            const uint u = xr2[i];
+            xv[cnt++] = u;
+            const float v0 = as_float(u << 16);
+            const float v1 = as_float(u & 0xFFFF0000u);
+            s = fma(v0, v0, fma(v1, v1, s));
+        }
+        s = sub_group_reduce_add(s);
+        if (get_sub_group_local_id() == 0) part[get_sub_group_id()] = s;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        float tot = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) tot += part[i];
+        const float r = rsqrt(tot / (float)N + eps);
+        cnt = 0;
+        for (int i = lid; i < N2; i += 128) {
+            const uint u = xv[cnt++];
+            const uint wu = wr2[i];
+            const float n0 = bfr(as_float(u << 16) * r);
+            const float n1 = bfr(as_float(u & 0xFFFF0000u) * r);
+            const ushort o0 = f2bf(as_float(wu << 16) * n0);
+            const ushort o1 = f2bf(as_float(wu & 0xFFFF0000u) * n1);
+            yr2[i] = (uint)o0 | ((uint)o1 << 16);
+        }
+        return;
+    }
+
     float s = 0.0f;
     for (int i = lid; i < N; i += 128) {
         float v = bf2f(xr[i]);
-        s += v * v;
+        s = fma(v, v, s);
     }
     s = sub_group_reduce_add(s);
     if (get_sub_group_local_id() == 0) part[get_sub_group_id()] = s;
@@ -77,7 +114,6 @@ kernel void hy41_rmsnorm_bf16(const global ushort* x, const global ushort* w, gl
     float tot = 0.0f;
     for (int i = 0; i < 8; ++i) tot += part[i];
     const float r = rsqrt(tot / (float)N + eps);
-    global ushort* yr = y + (size_t)row * (size_t)y_stride;
     for (int i = lid; i < N; i += 128) {
         float normed = bfr(bf2f(xr[i]) * r);
         yr[i] = f2bf(bf2f(w[i]) * normed);
@@ -992,7 +1028,11 @@ kernel void hy41_idx_topk_expand_i32(const global float* scores,
     local uint gt_total_s;
     local uint eq_emitted_s;
     local uint out_base_s;
-    local uint flags_s[128];
+    local uint sg_eq_s[8];
+    local uint sg_tk_s[8];
+
+    const int sg = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
 
     if (lid == 0) {
         prefix_s = 0u;
@@ -1018,27 +1058,36 @@ kernel void hy41_idx_topk_expand_i32(const global float* scores,
         }
         barrier(CLK_LOCAL_MEM_FENCE);
 
-        if (lid == 0) {
-            uint rem = rem_s;
-            uint chosen = 0u;
-            uint gt_add = 0u;
-            for (int b = 255; b >= 0; --b) {
-                const uint c = hist[b];
-                if (c >= rem) {
-                    chosen = (uint)b;
-                    break;
+        if (sg == 0) {
+            uint blk_sum = 0u;
+            const int b_hi = 255 - lane * 16;
+            #pragma unroll
+            for (int j = 0; j < 16; ++j) blk_sum += hist[b_hi - j];
+            const uint blk_pre = sub_group_scan_exclusive_add(blk_sum);
+            const uint rem0 = rem_s;
+            if (blk_pre < rem0 && blk_pre + blk_sum >= rem0) {
+                uint rem = rem0 - blk_pre;
+                uint gt_add = blk_pre;
+                uint chosen = 0u;
+                for (int j = 0; j < 16; ++j) {
+                    const int b = b_hi - j;
+                    const uint c = hist[b];
+                    if (c >= rem) {
+                        chosen = (uint)b;
+                        break;
+                    }
+                    rem -= c;
+                    gt_add += c;
                 }
-                rem -= c;
-                gt_add += c;
+                prefix_s = cur_pfx | (chosen << shift);
+                rem_s = rem;
+                gt_total_s += gt_add;
             }
-            prefix_s = cur_pfx | (chosen << shift);
-            rem_s = rem;
-            gt_total_s += gt_add;
         }
         barrier(CLK_LOCAL_MEM_FENCE);
     }
 
-    // Emit selected groups in exact ascending group-id order (matching CPU nth_element + sort + a < b tie-break)
+    // Parallel 128-thread emit in exact ascending group-id order (matching CPU nth_element + sort + a < b tie-break)
     const uint thresh = prefix_s;
     const uint eq_need = (uint)take - gt_total_s;
     if (lid == 0) {
@@ -1049,36 +1098,56 @@ kernel void hy41_idx_topk_expand_i32(const global float* scores,
 
     for (int base = 0; base < avail_g; base += 128) {
         const int g = base + lid;
-        uint f = 0u; // 1 = strictly greater, 2 = equal to thresh
+        uint is_gt = 0u;
+        uint is_eq = 0u;
         if (g < avail_g) {
             const uint k = hy41_f32_to_sort_u32(sc[g]);
-            if (k > thresh) f = 1u;
-            else if (k == thresh) f = 2u;
+            if (k > thresh) is_gt = 1u;
+            else if (k == thresh) is_eq = 1u;
         }
-        flags_s[lid] = f;
+
+        const uint sg_eq_pre = sub_group_scan_exclusive_add(is_eq);
+        const uint sg_eq_tot = sub_group_reduce_add(is_eq);
+        if (lane == 0) sg_eq_s[sg] = sg_eq_tot;
         barrier(CLK_LOCAL_MEM_FENCE);
 
-        if (lid == 0) {
-            uint out_p = out_base_s;
-            uint eq_e = eq_emitted_s;
-            const int lim = min(128, avail_g - base);
-            for (int i = 0; i < lim; ++i) {
-                const uint fi = flags_s[i];
-                bool take_i = (fi == 1u);
-                if (fi == 2u && eq_e < eq_need) {
-                    take_i = true;
-                    ++eq_e;
-                }
-                if (take_i) {
-                    const int gi = base + i;
-                    for (int o = 0; o < kpool; ++o) {
-                        dst[out_p * (uint)kpool + (uint)o] = gi * kpool + o;
-                    }
-                    ++out_p;
-                }
+        uint wg_eq_off = 0u;
+        #pragma unroll
+        for (int s = 0; s < 8; ++s) {
+            if (s < sg) wg_eq_off += sg_eq_s[s];
+        }
+        const uint eq_rank = eq_emitted_s + wg_eq_off + sg_eq_pre;
+        const uint take_me = is_gt | ((is_eq != 0u && eq_rank < eq_need) ? 1u : 0u);
+
+        const uint sg_tk_pre = sub_group_scan_exclusive_add(take_me);
+        const uint sg_tk_tot = sub_group_reduce_add(take_me);
+        if (lane == 0) sg_tk_s[sg] = sg_tk_tot;
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        uint wg_tk_off = 0u;
+        #pragma unroll
+        for (int s = 0; s < 8; ++s) {
+            if (s < sg) wg_tk_off += sg_tk_s[s];
+        }
+        if (take_me != 0u) {
+            const uint out_p = out_base_s + wg_tk_off + sg_tk_pre;
+            const int g0 = g * kpool;
+            if (kpool == 4) {
+                ((global int4*)dst)[out_p] = (int4)(g0, g0 + 1, g0 + 2, g0 + 3);
+            } else {
+                for (int o = 0; o < kpool; ++o) dst[out_p * (uint)kpool + (uint)o] = g0 + o;
             }
-            out_base_s = out_p;
-            eq_emitted_s = eq_e;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (lid == 0) {
+            uint add_tk = 0u, add_eq = 0u;
+            #pragma unroll
+            for (int s = 0; s < 8; ++s) {
+                add_tk += sg_tk_s[s];
+                add_eq += sg_eq_s[s];
+            }
+            out_base_s += add_tk;
+            eq_emitted_s = min(eq_need, eq_emitted_s + add_eq);
         }
         barrier(CLK_LOCAL_MEM_FENCE);
     }
@@ -1482,7 +1551,106 @@ kernel void hy41_engram_gate_add_bf16(const global ushort* key_proj,
     local float part_q[8];
     local float part_d[8];
 
-    // Step 1: RMS of val_proj[row]
+    const float inv_sqrt_h = rsqrt((float)H);
+    local uint s_mv[2048];
+    if ((H & 1) == 0 && H <= 4096) {
+        const int H2 = H >> 1;
+        const global uint* vr2 = (const global uint*)(val_proj + (size_t)row * (size_t)H);
+        const global uint* pg2 = (const global uint*)pre_gamma;
+        float vsq = 0.0f;
+        for (int j = lid; j < H2; j += 128) {
+            const uint vu = vr2[j];
+            s_mv[j] = vu;
+            const float v0 = as_float(vu << 16);
+            const float v1 = as_float(vu & 0xFFFF0000u);
+            vsq = fma(v0, v0, fma(v1, v1, vsq));
+        }
+        vsq = sub_group_reduce_add(vsq);
+        if (lane == 0) part_v[sg] = vsq;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        float vtot = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) vtot += part_v[i];
+        const float vr_inv = rsqrt(vtot / (float)H + 1e-6f);
+
+        for (int j = lid; j < H2; j += 128) {
+            const uint vu = s_mv[j];
+            const uint pgu = pg2[j];
+            const ushort m0 = f2bf(as_float(pgu << 16) * bfr(as_float(vu << 16) * vr_inv));
+            const ushort m1 = f2bf(as_float(pgu & 0xFFFF0000u) * bfr(as_float(vu & 0xFFFF0000u) * vr_inv));
+            s_mv[j] = (uint)m0 | ((uint)m1 << 16);
+        }
+
+        for (int s = 0; s < hc_mult; ++s) {
+            const global uint* kr2 = (const global uint*)(key_proj + ((size_t)row * (size_t)hc_mult + (size_t)s) * (size_t)H);
+            const global uint* nkw2 = (const global uint*)(norm_key_w + (size_t)s * (size_t)H);
+            const global uint* nqw2 = (const global uint*)(norm_query_w + (size_t)s * (size_t)H);
+            const global uint* hcs2 = (const global uint*)(hc_scales + (size_t)s * (size_t)H);
+            global uint* sr2 = (global uint*)(streams + ((size_t)row * (size_t)hc_mult + (size_t)s) * (size_t)H);
+
+            float ksq = 0.0f, qsq = 0.0f;
+            for (int j = lid; j < H2; j += 128) {
+                const uint kv = kr2[j];
+                const uint qv = sr2[j];
+                const float k0 = as_float(kv << 16), k1 = as_float(kv & 0xFFFF0000u);
+                const float q0 = as_float(qv << 16), q1 = as_float(qv & 0xFFFF0000u);
+                ksq = fma(k0, k0, fma(k1, k1, ksq));
+                qsq = fma(q0, q0, fma(q1, q1, qsq));
+            }
+            ksq = sub_group_reduce_add(ksq);
+            qsq = sub_group_reduce_add(qsq);
+            if (lane == 0) {
+                part_k[sg] = ksq;
+                part_q[sg] = qsq;
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+            float ktot = 0.0f, qtot = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                ktot += part_k[i];
+                qtot += part_q[i];
+            }
+            const float kr_inv = rsqrt(ktot / (float)H + 1e-6f);
+            const float qr_inv = rsqrt(qtot / (float)H + 1e-6f);
+
+            float dot = 0.0f;
+            for (int j = lid; j < H2; j += 128) {
+                const uint kv = kr2[j];
+                const uint qv = sr2[j];
+                const uint kw = nkw2[j];
+                const uint qw = nqw2[j];
+                const float kn0 = bfr(as_float(kv << 16) * kr_inv * as_float(kw << 16));
+                const float qn0 = bfr(as_float(qv << 16) * qr_inv * as_float(qw << 16));
+                const float kn1 = bfr(as_float(kv & 0xFFFF0000u) * kr_inv * as_float(kw & 0xFFFF0000u));
+                const float qn1 = bfr(as_float(qv & 0xFFFF0000u) * qr_inv * as_float(qw & 0xFFFF0000u));
+                dot = fma(kn0, qn0, fma(kn1, qn1, dot));
+            }
+            dot = sub_group_reduce_add(dot);
+            if (lane == 0) part_d[sg] = dot;
+            barrier(CLK_LOCAL_MEM_FENCE);
+            float dtot = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) dtot += part_d[i];
+            const float logit = dtot * inv_sqrt_h;
+            const float sgn = (logit > 0.0f) ? 1.0f : ((logit < 0.0f) ? -1.0f : 0.0f);
+            const float gate = sigmoid_f(sqrt(fmax(fabs(logit), 1e-6f)) * sgn);
+
+            for (int j = lid; j < H2; j += 128) {
+                const uint mv = s_mv[j];
+                const uint qv = sr2[j];
+                const uint hu = hcs2[j];
+                const float u0 = as_float(mv << 16) * (gate + as_float(hu << 16));
+                const float u1 = as_float(mv & 0xFFFF0000u) * (gate + as_float(hu & 0xFFFF0000u));
+                const ushort o0 = f2bf(as_float(qv << 16) + u0);
+                const ushort o1 = f2bf(as_float(qv & 0xFFFF0000u) + u1);
+                sr2[j] = (uint)o0 | ((uint)o1 << 16);
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        return;
+    }
+
+    // Step 1: RMS of val_proj[row] (generic fallback)
     const global ushort* vr = val_proj + (size_t)row * (size_t)H;
     float vsq = 0.0f;
     for (int j = lid; j < H; j += 128) {
@@ -1496,7 +1664,6 @@ kernel void hy41_engram_gate_add_bf16(const global ushort* key_proj,
     for (int i = 0; i < 8; ++i) vtot += part_v[i];
     const float vr_inv = rsqrt(vtot / (float)H + 1e-6f);
 
-    const float inv_sqrt_h = rsqrt((float)H);
     for (int s = 0; s < hc_mult; ++s) {
         const global ushort* kr = key_proj + ((size_t)row * (size_t)hc_mult + (size_t)s) * (size_t)H;
         const global ushort* nkw = norm_key_w + (size_t)s * (size_t)H;
@@ -1572,6 +1739,134 @@ kernel void hy41_zero_f32(global float* dst, const int total) {
     const int i = get_global_id(0);
     if (i >= total) return;
     dst[i] = 0.0f;
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// 23. Zero-sync GPU static-VRAM EXL3 slab planner (host_lru_ == nullptr, M <= 16, top_k <= 16, P <= 256).
+//     Works identically for 1x GPU and 2x GPU (--tp 2): filters by e2local[e] >= 0, stably sorts owned pairs
+//     by ascending expert id (bit-exact ndiff=0), builds slab groups {slot, first, cnt}, and pads unused
+//     pairs/groups with -1 so downstream slab kernels execute with ZERO host d2h/sync/h2d across all 41 layers!
+//     Grid: (1, 1, 1), Local: (128, 1, 1).
+// ------------------------------------------------------------------------------------------------------------
+__attribute__((reqd_work_group_size(128, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void hy41_exl3_plan_slab_small(const global int* topk_ids,
+                                      const global float* topk_w,
+                                      const global int* e2local,
+                                      global int* out_tok,
+                                      global float* out_pw,
+                                      global int* out_ord,
+                                      global int* out_slot,
+                                      global int* out_grp,
+                                      const int moe_base_slot,
+                                      const int M, const int top_k, const int E) {
+    const int P = M * top_k;
+    if (P <= 0 || P > 256 || M <= 0 || M > 16 || top_k <= 0 || top_k > 16) return;
+
+    const int lid = (int)get_local_id(0);
+    local int s_eid[256];
+    local int s_sl[256];
+    local int sorted_eid[256];
+    local int sorted_sl[256];
+    local int sorted_tok[256];
+    local int s_head[256];
+
+    for (int i = lid; i < 256; i += 128) {
+        int sl = -1;
+        int eid = 0x7FFFFFFF;
+        if (i < P) {
+            const int e = topk_ids[i];
+            if (e >= 0 && e < E) {
+                const int lsl = e2local[e];
+                if (lsl >= 0) {
+                    sl = moe_base_slot + lsl;
+                    eid = e;
+                }
+            }
+        }
+        s_eid[i] = eid;
+        s_sl[i] = sl;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    int owned_cnt = 0;
+    for (int p = 0; p < P; ++p) {
+        owned_cnt += (s_sl[p] >= 0) ? 1 : 0;
+    }
+
+    for (int i = lid; i < P; i += 128) {
+        const int sl = s_sl[i];
+        if (sl >= 0) {
+            const int my_eid = s_eid[i];
+            int rank = 0;
+            for (int p = 0; p < P; ++p) {
+                const int pe = s_eid[p];
+                if (pe < my_eid || (pe == my_eid && p < i)) ++rank;
+            }
+            const int t = i / top_k;
+            out_tok[rank] = t;
+            out_pw[rank] = topk_w[i];
+            out_slot[rank] = sl;
+            sorted_eid[rank] = my_eid;
+            sorted_sl[rank] = sl;
+            sorted_tok[rank] = t;
+        }
+    }
+    for (int i = lid; i < P; i += 128) {
+        if (i >= owned_cnt) {
+            out_tok[i] = 0;
+            out_pw[i] = 0.0f;
+            out_slot[i] = -1;
+            sorted_eid[i] = -1;
+            sorted_sl[i] = -1;
+            sorted_tok[i] = -1;
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    for (int i = lid; i < 256; i += 128) {
+        int h = 0;
+        if (i < owned_cnt) {
+            h = (i == 0 || sorted_eid[i] != sorted_eid[i - 1]) ? 1 : 0;
+        }
+        s_head[i] = h;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    int ng = 0;
+    for (int p = 0; p < owned_cnt; ++p) ng += s_head[p];
+
+    for (int i = lid; i < P; i += 128) {
+        if (i < owned_cnt && s_head[i] != 0) {
+            int g_idx = 0;
+            for (int p = 0; p < i; ++p) g_idx += s_head[p];
+            int end = i + 1;
+            const int eid = sorted_eid[i];
+            while (end < owned_cnt && sorted_eid[end] == eid) ++end;
+            out_grp[3 * g_idx + 0] = sorted_sl[i];
+            out_grp[3 * g_idx + 1] = i;
+            out_grp[3 * g_idx + 2] = end - i;
+        }
+    }
+    for (int i = lid; i < P; i += 128) {
+        if (i >= ng) {
+            out_grp[3 * i + 0] = -1;
+            out_grp[3 * i + 1] = 0;
+            out_grp[3 * i + 2] = 0;
+        }
+    }
+
+    if (lid < M) {
+        int j = 0;
+        for (int p = 0; p < owned_cnt; ++p) {
+            if (sorted_tok[p] == lid && j < top_k) {
+                out_ord[lid * top_k + j++] = p;
+            }
+        }
+        for (; j < top_k; ++j) {
+            out_ord[lid * top_k + j] = -1;
+        }
+    }
 }
 
 #ifndef HY41_DECODE128_ONLY

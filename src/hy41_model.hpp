@@ -21,6 +21,7 @@
 #include "hy41_moe_async.hpp"
 #include "hy41_tp.hpp"
 #include "l0_runtime.hpp"
+#include "qwen4_moe_hot_profile.hpp"
 #include "qwen4_moe_tiers.hpp"
 #include "safetensors.hpp"
 #include "sampler.hpp"
@@ -172,6 +173,7 @@ struct Hy41Options {
     int tp_rank = 0;
     int tp_size = 1;
     Hy41TpComm* tp_comm = nullptr;
+    std::string moe_hot_profile;    // optional persistent XEH1 hot-expert profile path (--moe-hot-profile)
 };
 
 class Hy41Engine {
@@ -185,6 +187,7 @@ public:
     int max_seq() const { return max_seq_; }
     int pos() const { return pos_; }
     void reset();
+    void save_hot_profile();
 
     void link_tp();
 
@@ -239,6 +242,7 @@ private:
     int sample_from_logits(const SamplingParams& sp, std::mt19937& rng, std::vector<float>* out_logits);
 
     L0Runtime& l0_;
+    std::string model_dir_;
     Hy41Config cfg_;
     Hy41Options opt_;
     Hy41TpPlan tp_plan_;
@@ -279,6 +283,7 @@ private:
     ze_kernel_handle_t k_idx_pool_ = nullptr;
     ze_kernel_handle_t k_idx_score_ = nullptr;
     ze_kernel_handle_t k_idx_topk_ = nullptr;
+    ze_kernel_handle_t k_exl3_plan_slab_small_ = nullptr;
     ze_kernel_handle_t k_fp8_linear_ = nullptr;
     ze_kernel_handle_t k_fp8_xmx_ = nullptr;
     ze_kernel_handle_t k_bf16_linear_ = nullptr;
@@ -357,9 +362,12 @@ private:
     int exl3_demote_base_ = 0;                         // BCS0 D2H victim staging start slot in d_expert_slab_ (16 slots)
     bool exl3_demote_live_ = false;
     bool exl3_bcs1_live_ = false;
+    bool exl3_bcs_bank1_live_ = false;
     std::vector<int> exl3_pending_evict_host_keys_;
     Dsv41MoePrefillBufs exl3_pre_bufs_;
     Dsv41MoePlan exl3_pre_plan_;
+    int32_t* h_exl3_topk_ids_ = nullptr;
+    float* h_exl3_topk_w_ = nullptr;
     int32_t* h_exl3_tok_ = nullptr;
     float* h_exl3_pw_ = nullptr;
     int32_t* h_exl3_ord_ = nullptr;
@@ -474,8 +482,22 @@ private:
     std::vector<float> h_idx_scores_;
     std::vector<int32_t> h_idx_table_;
     std::vector<int32_t> h_idx_lens_;
-    std::unordered_map<int, std::vector<int32_t>> last_dsa_idx_row_;
-    std::unordered_map<int, int> last_dsa_idx_len_;
+    // Zero-sync pinned host buffers for DFly2.1 DSA indexer table (filled via async D2H in run_attention)
+    int32_t* h_last_dsa_idx_row_ = nullptr;
+    int32_t* h_last_dsa_idx_len_ = nullptr;
+
+    // Persistent hot-expert profile (--moe-hot-profile) + reusable EXL3 slab scratch (zero per-token heap churn)
+    std::unique_ptr<MoeHotProfile> hot_profile_;
+    std::vector<int> exl3_e_count_;
+    std::vector<int> exl3_hit_lsl_;
+    std::vector<int> exl3_miss_lsl_;
+    std::vector<int> exl3_experts_;
+    std::vector<int> exl3_lsl_to_idx_;
+    std::vector<int> exl3_first_;
+    std::vector<int> exl3_cur_;
+    std::vector<int> exl3_hit_vslots_;
+    std::vector<int> exl3_miss_vslots_;
+    std::vector<std::pair<int, int>> exl3_tok_pairs_;
 };
 
 // 2-GPU Tensor Parallel + Expert Parallel (TP=2, EP=2) lockstep runner with P2P AllReduce & DFly2.1.
@@ -493,6 +515,7 @@ public:
     bool has_dfly() const { return ranks_[0]->has_dfly(); }
     Hy41DflyDrafter* dfly() { return ranks_[0]->dfly(); }
     void reset();
+    void save_hot_profile();
 
     int prefill(const int32_t* tokens, int n, const SamplingParams& sp, std::mt19937& rng,
                 bool sample_last = true, std::vector<float>* out_logits = nullptr);
@@ -552,6 +575,7 @@ public:
         return (stages_.size() == 1) ? stages_[0]->dfly() : nullptr;
     }
     void reset();
+    void save_hot_profile();
 
     int prefill(const int32_t* tokens, int n, const SamplingParams& sp, std::mt19937& rng,
                 bool sample_last = true, std::vector<float>* out_logits = nullptr);

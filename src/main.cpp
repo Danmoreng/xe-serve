@@ -11836,8 +11836,8 @@ static int run_main(int argc, char** original_argv) {
         if (!moe_cache.enabled) throw std::runtime_error("--moe-kv-lend needs --moe-cache-slots <N|auto>: it sizes the expert cache");
     }
     if (!moe_cache.hot_profile.empty()) {
-        if (!qwen4_moe_type && !dsv41_type && !nemochonk_type) {
-            throw std::runtime_error("--moe-hot-profile is Qwen4 MoE / DeepSeek-V4.1 / NemoChonk only (got model_type=" + model_type + ")");
+        if (!qwen4_moe_type && !dsv41_type && !nemochonk_type && !hy41_type) {
+            throw std::runtime_error("--moe-hot-profile is Qwen4 MoE / DeepSeek-V4.1 / NemoChonk / Hy4.1 only (got model_type=" + model_type + ")");
         }
         if (qwen4_moe_type && !moe_cache.enabled) {
             throw std::runtime_error("--moe-hot-profile on Qwen4 MoE needs --moe-cache-slots <N|auto>");
@@ -14480,6 +14480,7 @@ static int run_main(int argc, char** original_argv) {
         hopt.prefill_chunk = (prefill_chunk > 0) ? prefill_chunk : 2048;
         hopt.moe_host_gb = moe_host_off ? 0.0 : moe_cache.host_gb;
         hopt.expert_vram_slots = expert_vram_slots;
+        hopt.moe_hot_profile = moe_cache.hot_profile;
         hopt.disable_engram = xe2::env_flag_on("XE_HY41_NO_ENGRAM");
         hopt.int8_dense = !xe2::env_flag_on("XE_HY41_BF16_DENSE");
         hopt.prewarm_experts = !xe2::env_flag_on("XE_HY41_NO_PREWARM");
@@ -14511,12 +14512,14 @@ static int run_main(int argc, char** original_argv) {
                 GenerateStats st;
                 SessionIO io = make_server_io(req, std::move(cb), st);
                 run_hy41_session(engine, req.prompt_ids, req.max_tokens, req.stop_on_eos, eos_ids, req.sampling, "", io);
+                engine.save_hot_profile();
                 return st;
             });
         }
         Tokenizer::StreamDecoder* dec = nullptr;
         SessionIO io = make_cli_io(dec);
         int rc = run_hy41_session(engine, prompt, max_tokens, stop_on_eos, eos_ids, sp, dump_logits_path, io);
+        engine.save_hot_profile();
         finish_cli_io(dec);
         return rc;
     }
