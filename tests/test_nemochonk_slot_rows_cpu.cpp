@@ -339,29 +339,29 @@ static void test_draft_policy() {
     for (size_t w = 3; w <= 16; ++w) CHECK(!nc_slot_step_drafts(w));
 }
 
-static NcSlotsConfig cfg(int slots, int tp, int ep, bool exl3) {
+// The layout gate is the same for both checkpoints; what differs (EXL3 streams experts, the official checkpoint needs
+// them resident) is nc_slots_residency_error's job.
+static NcSlotsConfig cfg(int slots, int tp, int ep) {
     NcSlotsConfig c;
     c.slots = slots;
     c.tp_size = tp;
-    c.ep_size = ep;
+    c.ep_size = ep;  // the engine passes 1 with --tp 2 (the expert split inside --tp is not --ep)
     c.block_begin = 0;
     c.block_end = 40;
     c.num_blocks = 40;
-    c.exl3 = exl3;
     return c;
 }
 
 static void test_config_gate() {
-    CHECK(nc_slots_config_error(cfg(1, 2, 1, true)).empty());     // one slot: never gated here
-    CHECK(nc_slots_config_error(cfg(4, 1, 1, true)).empty());     // #225: EXL3 on one GPU
-    CHECK(nc_slots_config_error(cfg(16, 1, 1, true)).empty());
-    CHECK(nc_slots_config_error(cfg(16, 1, 1, false)).empty());   // non-EXL3 on one GPU (residency checked later)
-    CHECK(nc_slots_config_error(cfg(16, 2, 1, false)).empty());   // --tp 2, official checkpoint
-    CHECK(!nc_slots_config_error(cfg(17, 1, 1, false)).empty());
-    CHECK(!nc_slots_config_error(cfg(4, 2, 1, true)).empty());    // EXL3 stays single-GPU
-    CHECK(!nc_slots_config_error(cfg(4, 1, 2, false)).empty());   // --ep
-    CHECK(!nc_slots_config_error(cfg(4, 4, 1, false)).empty());
-    NcSlotsConfig pp = cfg(4, 1, 1, false);
+    CHECK(nc_slots_config_error(cfg(1, 2, 1)).empty());     // one slot: never gated here
+    CHECK(nc_slots_config_error(cfg(4, 1, 1)).empty());     // one GPU (#225)
+    CHECK(nc_slots_config_error(cfg(16, 1, 1)).empty());
+    CHECK(nc_slots_config_error(cfg(4, 2, 1)).empty());     // --tp 2: official checkpoint, or EXL3 (PR #245 split)
+    CHECK(nc_slots_config_error(cfg(16, 2, 1)).empty());    // ... with up to 16 rows
+    CHECK(!nc_slots_config_error(cfg(17, 1, 1)).empty());
+    CHECK(!nc_slots_config_error(cfg(4, 1, 2)).empty());    // pure --ep
+    CHECK(!nc_slots_config_error(cfg(4, 4, 1)).empty());    // beyond --tp 2
+    NcSlotsConfig pp = cfg(4, 1, 1);
     pp.block_end = 20;                                            // first stage of a --pp split
     CHECK(!nc_slots_config_error(pp).empty());
     pp.block_begin = 20;
@@ -578,6 +578,11 @@ static void test_scratch_sizing() {
     CHECK(nc_slot_scratch_rows(4096, 64, 16) == 4096);
     CHECK(nc_slot_scratch_rows(32, 64, 16) == 64);
     CHECK(nc_slot_scratch_rows(8, 0, 16) == 16);
+    // The wide sweep runs 2048-row strips even with --prefill-chunk 512 / XE_NC_PREFILL_CHUNK=256.
+    CHECK(nc_slot_scratch_rows(512, 64, 16, true) == kNcWideStrip);
+    CHECK(nc_slot_scratch_rows(256, 64, 16, true) == 2048);
+    CHECK(nc_slot_scratch_rows(4096, 64, 16, true) == 4096);
+    CHECK(nc_slot_scratch_rows(512, 64, 16, false) == 512);
     const uint64_t GiB = 1ULL << 30, MiB = 1ULL << 20;
     // Reserve after the experts: the driver margin once, plus the buffers the load allocates after the experts.
     CHECK(nc_slot_vram_reserve(GiB, 0) == GiB);
@@ -671,11 +676,46 @@ static void test_kv_layout() {
     CHECK(16 * nc_kv_slot_pages(lay, 32768, page) == 1616);          // 3.16 GiB: 448 MiB less
 }
 
+// The wide 3-tier prefill adds experts with float atomics (scheduling-dependent bits): it must not run when every
+// expert is in VRAM, so a serial run and a shared batch take the same chunked prefill.
+static void test_wide_prefill_gate() {
+    // nc_wide_sweep_enabled(tier_active, all_vram, slots, env_off, env_force)
+    CHECK(nc_wide_sweep_enabled(true, false, 1, false, false));     // one slot, experts stream: the sweep pays
+    CHECK(!nc_wide_sweep_enabled(true, true, 1, false, false));     // all in VRAM: chunked, exact
+    CHECK(!nc_wide_sweep_enabled(true, false, 2, false, false));    // several slots, even streaming: chunked, exact
+    CHECK(!nc_wide_sweep_enabled(true, false, 16, false, false));
+    CHECK(nc_wide_sweep_enabled(true, true, 1, false, true));       // XE_NC_WIDE_PREFILL=1 forces it
+    CHECK(nc_wide_sweep_enabled(true, false, 16, false, true));     // ... also with slots (no exactness then)
+    CHECK(!nc_wide_sweep_enabled(true, false, 1, true, false));     // XE_NC_NO_WIDE_PREFILL=1
+    CHECK(!nc_wide_sweep_enabled(true, false, 1, true, true));      // "never" wins over "force"
+    CHECK(!nc_wide_sweep_enabled(false, false, 1, false, true));    // no 3-tier pool
+
+    // EXL3 on one GPU reduces in router order: also with several slots, still not with every expert in VRAM.
+    CHECK(nc_wide_sweep_enabled(true, false, 16, false, false, NcWideReduce::Ordered));
+    CHECK(!nc_wide_sweep_enabled(true, true, 1, false, false, NcWideReduce::Ordered));
+    CHECK(!nc_wide_sweep_enabled(true, false, 16, true, false, NcWideReduce::Ordered));
+    // EXL3 across ranks has no reduction for the sweep: never, not even forced.
+    CHECK(!nc_wide_sweep_enabled(true, false, 1, false, false, NcWideReduce::None));
+    CHECK(!nc_wide_sweep_enabled(true, false, 1, false, true, NcWideReduce::None));
+
+    // nc_use_wide_prefill(every_stage_enabled, ep_mode, rem_toks, scratch_rows)
+    CHECK(nc_use_wide_prefill(true, false, 4096));
+    CHECK(!nc_use_wide_prefill(false, false, 4096));                // one stage disabled: no rank runs it
+    CHECK(!nc_use_wide_prefill(true, false, 2048));                 // short prompts: chunked
+    CHECK(nc_use_wide_prefill(true, false, 2049));
+    CHECK(!nc_use_wide_prefill(true, true, 32768));                 // pure --ep
+    // A frozen slot-mode scratch smaller than one 2048-row strip rules the sweep out, on every rank alike.
+    CHECK(nc_use_wide_prefill(true, false, 4096, 0));               // nothing frozen: grows on demand
+    CHECK(nc_use_wide_prefill(true, false, 4096, 2048));            // frozen with a whole strip
+    CHECK(!nc_use_wide_prefill(true, false, 4096, 512));            // --prefill-chunk 512 frozen
+}
+
 int main() {
     test_forward_replay_key();
     test_verify_chains();
     test_verify_gather();
     test_verify_slices();
+    test_wide_prefill_gate();
     test_exl3_wide_rows();
     test_scratch_sizing();
     test_chunks();

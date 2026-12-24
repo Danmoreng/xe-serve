@@ -439,6 +439,7 @@ EXCLUDED = {
     "test_qwen3_verify_kernels_ocl": "needs pyopencl and an Intel OpenCL runtime; prints SKIP and exits 0 without one",
     "test_nemochonk_rowinv_ocl_cpu": "needs the Intel OpenCL CPU runtime (libintelocl) and -lOpenCL, 5-9 min; XE_OCL_TEST_REQUIRE=1 fails instead of SKIP",
     "test_nemochonk_slots_ocl_cpu": "needs the Intel OpenCL CPU runtime (libintelocl, SVM buffers) and -lOpenCL, about 10 min; XE_OCL_TEST_REQUIRE=1 fails instead of SKIP",
+    "test_nemochonk_exl3_rowinv_ocl_cpu": "needs the Intel OpenCL CPU runtime (libintelocl, SVM buffers) and -lOpenCL, about 20 min; emulates the Xe DPAS / 2D block builtins on the CPU (XE_OCL_TEST_DEVICE=gpu runs them natively); XE_OCL_TEST_REQUIRE=1 fails instead of SKIP",
     "test_qwen4_qsa_g12_ocl": "needs pyopencl and an Intel Xe2 GPU (DPAS, 2D block reads); prints SKIP and exits 0 without one",
     "test_deepseek_v41_gpu": "needs a GPU and DeepSeek-V4.1 fixture (full forward GPU parity vs FP32 reference)",
     "test_dsv41_exl3_gpu": "needs a GPU (end-to-end synthetic DeepSeek-V4.1 EXL3 mul1 GPU parity + 3-tier + --pp 2 + YOCO prefill truncation)",

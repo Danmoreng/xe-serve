@@ -201,8 +201,8 @@ public:
     // Maps the slot memory a forward writing positions below `tokens` needs (same rounding as the forward's own check),
     // without the make-room callback. --tp 2 reserves this way on both ranks before a parallel forward.
     bool reserve_slot_memory(int slot, int tokens);
-    // With several slots (non-EXL3) the forward scratch is allocated once at load for this many rows and never grows;
-    // 0 = it grows on demand (one slot, or EXL3 whose 3-tier reserve covers it).
+    // With several slots the forward scratch is allocated once at load for this many rows and never grows;
+    // 0 = it grows on demand (one slot).
     int scratch_rows_reserved() const;
     // First MTP draft of several slots in one pass. ok[i] is false when the slot has no hidden state to draft from.
     void mtp_propose_slots(const std::vector<NemoChonkSlotDraft>& reqs, std::vector<NemoChonkTopKRow>& out_rows, std::vector<bool>& ok);
@@ -255,6 +255,8 @@ public:
     int block_end() const { return be_; }
     bool is_last_stage() const { return be_ == cfg_.num_blocks(); }
     bool is_3tier() const;
+    // This stage may run the wide 3-tier prefill sweep (nc_wide_sweep_enabled).
+    bool wide_sweep_enabled() const;
     void save_hot_profile() const;
     std::string describe() const;
     std::string tier_stats() const;

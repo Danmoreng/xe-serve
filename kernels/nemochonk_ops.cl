@@ -7811,10 +7811,26 @@ kernel void nc_tp2_moe_reduce_ar_rmsnorm(
 
     global const float* recv_f = ((global const float*)(uintptr_t)peer_bufs[rank]) + slot_off + row_off;
     float sum2 = 0.0f;
-    for (int d = lid; d < L; d += 256) {
-        float ab = nc_bfr((rank == 0) ? (loc_slm[d] + recv_f[d]) : (recv_f[d] + loc_slm[d]));
-        loc_slm[d] = ab;
-        sum2 += ab * ab;
+    // Same summation order as nc_tp2_ar_mix_moe_wide_read_bf16: a row keeps its bits whichever of the two kernels runs.
+    if ((L & 3) == 0) {
+        const int L4 = L >> 2;
+        global const float4* recv_f4 = (global const float4*)recv_f;
+        for (int i = lid; i < L4; i += 256) {
+            const float4 rf = recv_f4[i];
+            const int d0 = i << 2;
+            const float a0 = nc_bfr((rank == 0) ? (loc_slm[d0 + 0] + rf.s0) : (rf.s0 + loc_slm[d0 + 0]));
+            const float a1 = nc_bfr((rank == 0) ? (loc_slm[d0 + 1] + rf.s1) : (rf.s1 + loc_slm[d0 + 1]));
+            const float a2 = nc_bfr((rank == 0) ? (loc_slm[d0 + 2] + rf.s2) : (rf.s2 + loc_slm[d0 + 2]));
+            const float a3 = nc_bfr((rank == 0) ? (loc_slm[d0 + 3] + rf.s3) : (rf.s3 + loc_slm[d0 + 3]));
+            loc_slm[d0 + 0] = a0; loc_slm[d0 + 1] = a1; loc_slm[d0 + 2] = a2; loc_slm[d0 + 3] = a3;
+            sum2 += a0 * a0 + a1 * a1 + a2 * a2 + a3 * a3;
+        }
+    } else {
+        for (int d = lid; d < L; d += 256) {
+            const float ab = nc_bfr((rank == 0) ? (loc_slm[d] + recv_f[d]) : (recv_f[d] + loc_slm[d]));
+            loc_slm[d] = ab;
+            sum2 += ab * ab;
+        }
     }
     local float sg_red[16];
     float sgs = sub_group_reduce_add(sum2);

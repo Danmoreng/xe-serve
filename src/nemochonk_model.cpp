@@ -1349,8 +1349,8 @@ struct NemoChonkModel::Impl {
     ze_kernel_handle_t k_x3_dec[2] = {nullptr, nullptr};  // [w1, w2]
     ze_kernel_handle_t k_x3_pre[2] = {nullptr, nullptr};
     void* s_x3_ids = nullptr;       // [moe_subset_pairs_cap + 16] I32: slot of every sorted pair, then the tile count
-    int32_t* x3_ids_pinned = nullptr;
-    int x3_ids_cap = 0;
+    int32_t* x3_ids_pinned = nullptr;  // [2 banks][x3_ids_cap] I32 host staging, one bank per bank of tile descriptors
+    int x3_ids_cap = 0;                // elements of ONE bank
     void* x3_dec_dev = nullptr;     // [2 waves][x3_wave_ints()] I32: pair slots, then the expert groups
     int32_t* x3_dec_pinned = nullptr;
     void* x3_dec_a = nullptr;       // [x3_dec_pairs, L] FP16 rotated decode input
@@ -1658,6 +1658,18 @@ struct NemoChonkModel::Impl {
     int   emb_prefill_slot = 0;
     std::vector<std::pair<void*, size_t>> scratch_allocs;
     bool scratch_frozen = false;  // several slots: allocated once at load for the worst forward, never regrown
+    bool tier_all_vram = false;   // every local routed expert is loaded in VRAM (EXL3 preloads; not a capacity check)
+    bool wide_sweep_enabled() const {
+        const NcWideReduce red = !x3 ? NcWideReduce::Atomic
+                                     : (eff_ep_size() > 1 ? NcWideReduce::None : NcWideReduce::Ordered);
+        return nc_wide_sweep_enabled(tier.active, tier_all_vram, opt.slots, env_flag_on("XE_NC_NO_WIDE_PREFILL"),
+                                     env_flag_on("XE_NC_WIDE_PREFILL"), red);
+    }
+    size_t scratch_bytes() const {
+        size_t b = 0;
+        for (const auto& p : scratch_allocs) b += p.second;
+        return b;
+    }
 
     // P2P stage link & EP-2/TP-2 peer buffers (separate in/out events so 4x/8x PP chains support full GPU-Direct P2P!)
     NemoChonkModel* next_stage = nullptr;
@@ -2157,7 +2169,8 @@ struct NemoChonkModel::Impl {
 
         s_emb = alloc_scratch(M * D * 2);
         s_streams = alloc_scratch(M * 3 * D * 2);
-        s_streams_alt = (tier.active && want >= 1024) ? alloc_scratch(M * 3 * D * 2) : nullptr;
+        const bool wide_scratch = want >= 1024 && wide_sweep_enabled();  // only the wide sweep uses these two
+        s_streams_alt = wide_scratch ? alloc_scratch(M * 3 * D * 2) : nullptr;
         s_x = alloc_scratch(M * D * 2);
         s_sc_x = alloc_scratch(M * D * 2);
         s_mixer_out = alloc_scratch(M * D * 2);
@@ -2181,7 +2194,7 @@ struct NemoChonkModel::Impl {
 
         size_t wide_total_b = 0;
         wide_cap_rows = 0;
-        if (tier.active && want >= 1024) {
+        if (wide_scratch) {
             int wc = 32768;
             if (const char* ev = std::getenv("XE_NC_WIDE_MAX")) {
                 const int v = std::atoi(ev);
@@ -5871,9 +5884,9 @@ struct NemoChonkModel::Impl {
         }
         if (dflash) dflash->capture(be - 1, s_x, 0, M);
 
-        if (!can_replay_slots) {
-            update_slot_seq_states(false);
-        }
+        // A recorded step does this after it ran. can_replay_slots alone is not enough: the host relay and the expert tier
+        // (every EXL3 checkpoint) allow slot replay but run the step here.
+        if (recording_cl == nullptr) update_slot_seq_states(false);
         // Save recent target post-norm hidden states for MTP (and keep MTP KV synced during prefill!)
         if (mtp.loaded && !slot_rows) {
             const bool is_prefill_chunk = (M > 1) && (start_pos == 0 || mtp.synced_pos == start_pos - 1);
@@ -6667,8 +6680,9 @@ struct NemoChonkModel::Impl {
             const bool fuse_trailing = (bi + 1 < blocks.size());
             const bool fuse_direct_moe = (next_moe == bi + 1 && next_moe < blocks.size());
             if (x3) {
-                // EXL3 is single-rank. Use the same ordered reduction as ordinary
-                // prefill. do_norm=1 writes only s_wide_u, never the FP32 scratch.
+                // One rank only (nc_wide_sweep_enabled refuses EXL3 on --tp 2 / --ep 2): the same ordered reduction as
+                // the chunked prefill. do_norm=1 writes only s_wide_u, never the FP32 scratch.
+                if (ep_sz > 1) throw std::logic_error("NemoChonk EXL3: the wide sweep has no reduction across ranks");
                 rt->launch(k_moe_reduce_rmsnorm, (uint32_t)M_wide, 1, 1, 256, 1, 1,
                            s_wide_y, s_wide_w, s_wide_ids, moe.latent_norm_w, s_moe_lat_f32,
                            s_wide_u, TK, L, cfg.norm_eps, 0, 1, 1);
@@ -7062,6 +7076,7 @@ void NemoChonkModel::Impl::x3_load_experts(SafetensorsStore& st, bool with_mtp) 
     }
 
     const int nv = std::min<int>((int)all.size(), tier.main_slots), nh = (int)all.size() - nv;
+    tier_all_vram = (nh == 0);  // every local expert gets a VRAM slot below (VRAM first, RAM for the rest)
     if (nh > (int)tier.free_host_slots.size() || tier.stripe_cap <= 0) {
         throw std::runtime_error("NemoChonk EXL3: the RAM tier cannot hold the remaining experts (fail-closed)");
     }
@@ -7138,6 +7153,18 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
             throw std::runtime_error("NemoChonk: fail-closed --tp " + std::to_string(tp) +
                                      " requires tp==2 and even model dimensions");
         }
+    }
+
+    if (opt.slots > 1) {
+        NcSlotsConfig sc;
+        sc.slots = opt.slots;
+        sc.tp_size = d.tp_size();
+        sc.ep_size = (opt.tp_size > 1) ? 1 : opt.ep_size;
+        sc.block_begin = d.bb;
+        sc.block_end = d.be;
+        sc.num_blocks = cfg.num_blocks();
+        const std::string why = nc_slots_config_error(sc);
+        if (!why.empty()) throw std::runtime_error(why);
     }
 
     // 1. Load 0-spill Xe2 kernel packs (256-GRF for XMX GEMM/Attn, 128-GRF for decode/elementwise/GDP/DSA/MoE/TP2)
@@ -7559,23 +7586,14 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
     }
 
     if (opt.slots > 1) {
-        NcSlotsConfig sc;
-        sc.slots = opt.slots;
-        sc.tp_size = d.tp_size();
-        sc.ep_size = (opt.tp_size > 1) ? 1 : opt.ep_size;
-        sc.block_begin = d.bb;
-        sc.block_end = d.be;
-        sc.num_blocks = cfg.num_blocks();
-        sc.exl3 = cfg.exl3_mul1;
-        const std::string why = nc_slots_config_error(sc);
-        if (!why.empty()) throw std::runtime_error(why);
         d.alloc_slots();
         d.build_slot_tables();
         d.kv_pool_fill();
         if (!cfg.exl3_mul1) {
             // The scratch for the largest forward a request can run (prefill chunk, MTP catch-up, shared step) is taken
             // now, before the experts are sized around it, so no request allocates device memory later (a late
-            // allocation that fails on one --tp 2 rank leaves the group unusable). EXL3's 3-tier reserve covers it.
+            // allocation that fails on one --tp 2 rank leaves the group unusable). EXL3 does the same after its expert
+            // tier (step 10): its scratch layout depends on the tier, and the tier's reserve already budgets it.
             const int rows = nc_slot_scratch_rows(
                 nc_prefill_step(nc_env_prefill_chunk(), opt.prefill_chunk, /*is_3tier=*/false, d.tp_size() > 1),
                 MtpRuntime::kRecentHCap, NemoChonkModel::kMaxVerify);
@@ -7954,7 +7972,30 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
         d.argmax_tok_pinned = static_cast<int*>(rt.alloc_host((size_t)NemoChonkModel::kMaxVerify * sizeof(int)));
         d.argmax_val_pinned = static_cast<float*>(rt.alloc_host((size_t)NemoChonkModel::kMaxVerify * sizeof(float)));
     }
-    d.ensure_scratch(NemoChonkModel::kMaxVerify);
+    if (opt.slots > 1 && d.x3 && !d.scratch_frozen) {
+        // EXL3 with several slots (one GPU or --tp 2): the scratch for the largest forward a request can run (a 3-tier
+        // prefill chunk, an MTP catch-up, a shared step, a wide-sweep strip where the sweep is enabled) is taken now,
+        // out of the scratch share of the 3-tier reserve (tier_scratch above, on top of the driver reserve), so no
+        // request allocates device memory later. A rank that cannot hold it fails the load, not a request.
+        const bool wide = d.wide_sweep_enabled();
+        const int rows = nc_slot_scratch_rows(
+            std::min(4096, nc_prefill_step(nc_env_prefill_chunk(), opt.prefill_chunk, /*is_3tier=*/d.tier.active,  // prefill_from's cap
+                                           d.tp_size() > 1, /*exl3=*/true)),
+            MtpRuntime::kRecentHCap, NemoChonkModel::kMaxVerify, wide);
+        try {
+            d.ensure_scratch(rows);
+        } catch (const std::exception& e) {
+            throw std::runtime_error(std::string("NemoChonk EXL3: the slots' scratch for ") + std::to_string(rows) +
+                                     " rows does not fit (" + e.what() + "): " +
+                                     (wide ? "the wide prefill needs 2048 rows whatever the prefill chunk; set XE_NC_NO_WIDE_PREFILL=1, or "
+                                           : "") + kNcSlotsFitHint);
+        }
+        d.scratch_frozen = true;
+        std::fprintf(stderr, "[nemochonk] slots scratch: %d rows, %.0f MiB, frozen at load\n", rows,
+                     d.scratch_bytes() / 1048576.0);
+    } else {
+        d.ensure_scratch(NemoChonkModel::kMaxVerify);
+    }
     if (d.scratch_frozen && all_resident && rt.alloc_device_bytes_.load() > used_now + all_experts_bytes + slot_after_experts) {
         throw std::logic_error("NemoChonk: the slot-mode load allocated more device memory after the experts than its "
                                "reserve plans for (nc_slot_after_experts_bytes)");
@@ -8020,6 +8061,10 @@ int NemoChonkModel::forward_stage_wide_3tier(const std::vector<int32_t>& tokens,
 
 bool NemoChonkModel::is_3tier() const {
     return impl_->tier.active;
+}
+
+bool NemoChonkModel::wide_sweep_enabled() const {
+    return impl_->wide_sweep_enabled();
 }
 
 void NemoChonkModel::save_hot_profile() const {
@@ -9371,14 +9416,31 @@ int NemoChonkPipeline::prefill_from(const std::vector<int32_t>& prompt, int star
                                       [](const auto& s) { return s && s->is_3tier(); });
     const int env_chunk = nc_env_prefill_chunk();
     const int rem_toks = total - start_pos;
+    const bool wide_on = !stages_.empty() &&
+                         std::all_of(stages_.begin(), stages_.end(),
+                                     [](const auto& s) { return s && s->wide_sweep_enabled(); });
     // 1-Sweep Strip-Layered Wide Prefill for 3-tier Flash 422B (--pp 2 & --tp 2!) / 1x-GPU Nano 95B:
     // Reads all 512 experts per MoE layer ONCE across up to 32,768 tokens (parallel 256+256 on --tp 2 -> 1,000-1,800+ tok/s!).
+    // Outside EXL3 it adds the experts of a token with float atomics, so its bits depend on the GPU's scheduling: it runs
+    // only with one slot and streamed experts. EXL3 on one GPU reduces in router order and also runs with several slots;
+    // EXL3 on --tp 2 has no ordered reduction across ranks and always takes the chunked prefill (nc_wide_sweep_enabled).
+    // One decision for every rank: every stage must have it enabled, and the smallest scratch any of them froze at load
+    // must hold it.
+    int frozen_rows = 0;
+    for (const auto& s : stages_) {
+        const int r = s ? s->scratch_rows_reserved() : 0;
+        if (r > 0 && (frozen_rows == 0 || r < frozen_rows)) frozen_rows = r;
+    }
     int wide_max = 0;
     // DFlash2 consumes the five readouts together after each ordinary chunk.
     // A wide sweep would overwrite early rows before all taps are available.
-    if (is_3tier && !ep_mode_ && !has_dflash() && rem_toks > kNcWideStrip && !env_flag_on("XE_NC_NO_WIDE_PREFILL")) {
+    if (is_3tier && !has_dflash() && nc_use_wide_prefill(wide_on, ep_mode_, rem_toks, frozen_rows)) {
         if (config().exl3_mul1) {
-            wide_max = stages_.front()->prepare_exl3_wide_rows();
+            for (auto& st : stages_) {
+                const int r = st->prepare_exl3_wide_rows();
+                wide_max = (wide_max == 0) ? r : std::min(wide_max, r);
+                if (r == 0) { wide_max = 0; break; }
+            }
         } else {
             wide_max = 32768;
             if (const char* ev = std::getenv("XE_NC_WIDE_MAX")) {

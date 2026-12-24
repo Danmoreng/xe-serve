@@ -237,7 +237,6 @@ struct NcSlotsConfig {
     int block_begin = 0;
     int block_end = 0;
     int num_blocks = 0;
-    bool exl3 = false;
 };
 
 // Empty when the engine may hold several slots with this layout; otherwise the reason (fail-closed).
@@ -247,13 +246,15 @@ inline std::string nc_slots_config_error(const NcSlotsConfig& c) {
     if (c.block_begin != 0 || c.block_end != c.num_blocks) return "NemoChonk: several slots do not run with --pp";
     if (c.ep_size > 1) return "NemoChonk: several slots do not run with --ep";
     if (c.tp_size > 2) return "NemoChonk: several slots run on one GPU or --tp 2";
-    if (c.exl3 && c.tp_size > 1) return "NemoChonk: several slots on an EXL3 checkpoint need one GPU";
+    // EXL3 on --tp 2 (vocab-sharded head, experts e % 2 == rank in each rank's tier) runs a shared step through the
+    // per-row kernels of its serial decode: grouped EXL3 expert decode with 1..4 tokens per expert, the per-row
+    // cross-rank expert sum and the EXL3 head (tests/test_nemochonk_exl3_rowinv_ocl_cpu.cpp).
     return {};
 }
 
 // What a slot-mode load should lower when the memory does not fit.
 inline constexpr const char* kNcSlotsFitHint =
-    "lower --max-seq, XE_NC_KV_POOL_TOKENS, --max-concurrent or --prefill-chunk, or use --mtp-k 0";
+    "lower --max-seq, XE_NC_KV_POOL_TOKENS, --max-concurrent or --prefill-chunk / XE_NC_PREFILL_CHUNK, or use --mtp-k 0";
 
 // Checked once the expert tier is decided: the streamed (3-tier) expert path is validated only for EXL3.
 inline std::string nc_slots_residency_error(int slots, bool exl3, bool tier_active, double need_gib = 0.0,
@@ -304,10 +305,13 @@ inline int nc_env_prefill_chunk() {
 
 // Rows the forward scratch must hold from load on with several slots, so that no request allocates device memory:
 // a prefill chunk, an MTP catch-up of `mtp_catchup_rows` hidden states, or a shared / verify step of `step_rows`.
-inline int nc_slot_scratch_rows(int prefill_step, int mtp_catchup_rows, int step_rows) {
+// With the wide sweep enabled (`wide_sweep`, see nc_wide_sweep_enabled) the wide prefill runs strips of kNcWideStrip
+// rows whatever the prefill chunk, so the frozen scratch holds at least that many rows.
+inline int nc_slot_scratch_rows(int prefill_step, int mtp_catchup_rows, int step_rows, bool wide_sweep = false) {
     int r = prefill_step;
     if (mtp_catchup_rows > r) r = mtp_catchup_rows;
     if (step_rows > r) r = step_rows;
+    if (wide_sweep && kNcWideStrip > r) r = kNcWideStrip;
     return r;
 }
 
@@ -381,6 +385,32 @@ inline uint64_t nc_kv_pool_bytes(uint64_t pool_tokens, const NcKvLayout& l, int 
 // Pages that hold `tokens` tokens of one slot's range.
 inline uint64_t nc_kv_slot_pages(const NcKvLayout& l, int tokens, uint64_t page) {
     return (l.bytes_for(tokens) + page - 1) / page;
+}
+
+// How the wide sweep adds the experts of a token. Atomic: float atomics, the bits follow the GPU's scheduling. Ordered:
+// router order, exact (EXL3 with every expert of a layer on one rank). None: no reduction exists (EXL3 across ranks).
+enum class NcWideReduce { Atomic, Ordered, None };
+
+// Whether a stage may run the 1-sweep wide 3-tier prefill at all. The sweep reads every expert once across up to 32K
+// tokens, which pays when experts stream from RAM or disk (`all_vram` false: EXL3 has not loaded every local expert in
+// VRAM; the non-EXL3 pool always loads on demand). With atomic sums a request's logits depend on what else runs, so a
+// shared batch is no longer the serial run row by row: that sweep runs only with one slot. The ordered one runs with any
+// number of slots. Otherwise the chunked prefill runs (fixed reduction order, exact). XE_NC_WIDE_PREFILL=1 (`env_force`)
+// runs an existing sweep anyway; XE_NC_NO_WIDE_PREFILL=1 (`env_off`) never runs it. A stage with the sweep disabled
+// keeps no scratch for it (its phase arena and second stream buffer).
+inline bool nc_wide_sweep_enabled(bool tier_active, bool all_vram, int slots, bool env_off, bool env_force,
+                                  NcWideReduce reduce = NcWideReduce::Atomic) {
+    if (!tier_active || env_off || reduce == NcWideReduce::None) return false;
+    if (env_force) return true;
+    return !all_vram && (slots <= 1 || reduce == NcWideReduce::Ordered);
+}
+
+// Whether a prompt runs the wide sweep: every stage has it enabled (one decision for every rank), no pure --ep, more
+// than one strip left, and `scratch_rows`, the smallest scratch any rank froze at load (0: none frozen, the scratch
+// grows on demand), holds a whole strip.
+inline bool nc_use_wide_prefill(bool every_stage_enabled, bool ep_mode, int rem_toks, int scratch_rows = 0) {
+    if (!every_stage_enabled || ep_mode || rem_toks <= kNcWideStrip) return false;
+    return scratch_rows == 0 || scratch_rows >= kNcWideStrip;
 }
 
 // Grows the KV memory of one slot on every rank before a parallel forward. `fits(rank)` maps the memory on that rank

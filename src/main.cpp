@@ -10161,7 +10161,7 @@ static void print_usage() {
         "  --repo-grounding-root DIR     Enable descriptor-confined live-repository schema grounding (default: disabled)\n"
         "  --max-concurrent N           Qwen4 serve: continuous-batching slots (1..32). Llama/Qwen3 dense serve: batching up to 32\n"
         "                                (with live idle-slot prefix reuse); Inkling-2 serve: dense batching up to 32 with Live + Tier-2 host prefixes.\n"
-        "                                NemoChonk serve: shared decode steps up to 16 (one GPU, or --tp 2 with resident experts).\n"
+        "                                NemoChonk serve: shared decode steps up to 16 (one GPU or --tp 2; non-EXL3 needs resident experts).\n"
         "                                Dense multi mode disables suffix/DSpark drafting. Qwen4 unified KV uses rolling admission by\n"
         "                                default; XE_KV_ADMIT_STRICT=1 restores strict prompt+max_tokens admission.\n"
         "  --kv-unified / --no-kv-unified  Qwen4 MoE: hardware-MMU 2 MiB paged unified KV pool shared across all\n"
@@ -11873,7 +11873,9 @@ static int run_main(int argc, char** original_argv) {
     if (nemochonk_type && max_concurrent > 1 && (!serve_mode || max_concurrent > xe2::kNemoChonkSlotRowsMax)) {
         throw std::runtime_error("nemochonk: --max-concurrent must be 1..16 and needs serve mode");
     }
-    if (nemochonk_type && max_concurrent > 1 && (ep_size > 1 || (pp_set && pp_size > 1))) {
+    // The full layout check is nc_slots_config_error at the start of the engine load. Layouts the flags alone rule out
+    // fail here; an automatic --pp may still plan one GPU.
+    if (nemochonk_type && max_concurrent > 1 && (ep_size > 1 || tp_size > 2 || (pp_set && pp_size > 1))) {
         throw std::runtime_error("nemochonk: --max-concurrent > 1 runs on one GPU or --tp 2 (no --ep / --pp)");
     }
     if (max_concurrent > 1 && !qwen4_full_type && !dense_batch && !muse_batch_mode && !nemochonk_type &&
