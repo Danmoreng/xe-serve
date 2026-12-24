@@ -210,14 +210,14 @@ TARGETS = [
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DGLM5_DECODE128_ONLY",
      25, False, ("glm5_",)),
     # DeepSeek-V4.1-Flash: one source, two GRF budgets; every kernel must be spill-free in both builds.
-    # 62 executable kernels (incl. dsv41_fp8_xmx_gemm multi-row XMX FP8 and 4 32-WG radix top-k kernels).
+    # 64 executable kernels (incl. dsv41_fp8_xmx_gemm multi-row XMX FP8 and 4 32-WG radix top-k kernels).
     ("deepseek_v41_ops", "deepseek_v41_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     62, True, None),
+     64, True, None),
     # One 8-head group per subgroup on the narrower register file.
     ("deepseek_v41_ops_decode128", "deepseek_v41_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DDSV41_GRF128",
-     62, False, ("dsv41_",)),
+     64, False, ("dsv41_",)),
     # W8A16 INT8 tiers (XeBit4.9 / 5.5 / 6.2 / 8.3): one source, two GRF budgets. The prefill GEMMs are
     # dispatched from the 256-GRF build, the M-invariant decode kernels from the 128-GRF build.
     # 56 = 54 (PR #322 m32_n320) + 2 (PR #326 m16_n160_sk2, m32_n160_sk2).
