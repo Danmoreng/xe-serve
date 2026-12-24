@@ -5,6 +5,7 @@
 // Hy4.1-flash Engram: exact NumPy PCG64 hash multiplier derivation, n-gram hashing,
 // and zero-VRAM O_DIRECT / pread + LRU RAM row store over the BF16 multi-head embedding tables.
 
+#include "dsv41_engram_coalesce.hpp"
 #include "hy41_config.hpp"
 #include "qwen4_moe_tiers.hpp"
 #include "safetensors.hpp"
@@ -107,6 +108,10 @@ private:
     std::vector<uint8_t> bounce_raw_;
     uint8_t* bounce_aligned_ = nullptr;
     size_t bounce_cap_ = 0;
+#ifdef DSV41_HAVE_LINUX_IO_URING
+    std::unique_ptr<Dsv41IoUring> uring_;
+    Dsv41AlignedBuffer uring_bounce_;
+#endif
     uint64_t hits_ = 0;
     uint64_t misses_ = 0;
 };

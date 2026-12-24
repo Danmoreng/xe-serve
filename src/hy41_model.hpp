@@ -11,9 +11,12 @@
 // + 1x GPU, --pp N|auto, and --tp 2 (with EP=2 & P2P AllReduce).
 
 #include "hy41_config.hpp"
+#include "hy41_cpu_cold_moe.hpp"
 #include "hy41_dense_int8.hpp"
 #include "hy41_dfly.hpp"
 #include "hy41_engram.hpp"
+#include "hy41_exl3.hpp"
+#include "hy41_gpu_route.hpp"
 #include "hy41_moe_async.hpp"
 #include "hy41_tp.hpp"
 #include "l0_runtime.hpp"
@@ -270,6 +273,13 @@ private:
     ze_kernel_handle_t k_topk_s2_ = nullptr;
     ze_kernel_handle_t k_tp2_ar_p2p_ = nullptr;
     ze_kernel_handle_t k_tp2_barrier_ = nullptr;
+    ze_kernel_handle_t k_router_logits_ = nullptr;
+    ze_kernel_handle_t k_router_topk_fast_ = nullptr;
+    ze_kernel_handle_t k_ihc_dot_ = nullptr;
+    ze_kernel_handle_t k_ihc_apply_ = nullptr;
+    void* d_router_probs_ = nullptr;     // [M, E] f32
+    void* d_router_scores_ = nullptr;    // [M, E] f32
+    void* d_ihc_dots_ = nullptr;         // [M, 2*hc_mult + 1] f32
 
     // Global weights
     void* embed_tokens_ = nullptr;
@@ -314,6 +324,13 @@ private:
     std::vector<int> shard_fds_dir_;
     std::vector<size_t> shard_align_;
     std::unique_ptr<Hy41ColdExpertPool> cold_pool_;
+    std::unique_ptr<Hy41CpuColdMoePool> cpu_cold_pool_;
+    bool use_cpu_cold_ = true;
+    void* h_latent_in_ = nullptr;        // pinned BF16 [16, 1536] for CPU cold-expert input
+    void* h_latent_acc_ = nullptr;       // pinned F32  [16, 1536] for CPU cold-expert output
+    void* d_moe_cpu_acc_ = nullptr;      // device F32  [16, 1536]
+    Hy41GpuRouteKernels gpu_route_k_;
+    Hy41GpuRouteScratch gpu_route_scratch_;
     Hy41BcsExpertMover<L0Runtime> bcs_mover_;
     Hy41BcsExpertMover<L0Runtime> bcs_ring_[2];
     uint64_t moe_vram_hits_ = 0;

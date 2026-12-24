@@ -135,6 +135,9 @@ ENGINES = {
             "src/hy41_dense_int8.hpp",
             "src/hy41_moe_async.hpp",
             "src/hy41_tp.hpp",
+            "src/hy41_exl3.hpp",
+            "src/hy41_gpu_route.hpp",
+            "src/hy41_cpu_cold_moe.hpp",
         ),
         "sessions": ("run_hy41_session",),
         "tok_family": "hy_v4_flash",
@@ -181,10 +184,6 @@ WAIVERS = {
     ("inkling2", "tool_calling"): (
         "Tokenizer::supports_tool_calling() explicitly refuses inkling2/inkling2_loop "
         "fail-closed (no official tool-calling chat template)."
-    ),
-    ("hy41", "exl3_loader_or_native_mxfp4"): (
-        "Hy4.1-flash ships official compressed-tensors INT4 g128 + FP8 128x128 weights; "
-        "no public EXL3 checkpoint exists yet."
     ),
     ("hy41", "prefix_cache"): (
         "Hy4.1-flash bring-up phase 1; LineagePrefixCache wiring scheduled for phase 2."

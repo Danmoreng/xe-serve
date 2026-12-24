@@ -287,6 +287,12 @@ Hy41EngramStore::Hy41EngramStore(const SafetensorsStore& store, const Hy41Config
         }
         caches_[el].init((int)cache_rows_per_layer, hdim);
     }
+#ifdef DSV41_HAVE_LINUX_IO_URING
+    {
+        auto r = std::make_unique<Dsv41IoUring>(128u);
+        if (r->valid()) uring_ = std::move(r);
+    }
+#endif
 }
 
 Hy41EngramStore::~Hy41EngramStore() {
@@ -331,20 +337,115 @@ void Hy41EngramStore::fetch_rows(int el, const int64_t* row_ids, int count, uint
     const Table& t = tables_.at((size_t)el);
     LayerCache& c = caches_.at((size_t)el);
     const size_t hdim = (size_t)t.head_dim;
+
+    struct MissRef {
+        int out_idx;
+        int64_t row;
+        int slot;
+    };
+    std::vector<MissRef> misses;
+    std::unordered_map<int64_t, int> miss_slot_map;
+    misses.reserve((size_t)count);
+
     for (int i = 0; i < count; ++i) {
         const int64_t r = row_ids[i];
+        if (r < 0 || r >= t.num_rows) {
+            std::memset(dst + (size_t)i * hdim, 0, t.row_bytes);
+            continue;
+        }
         auto it = c.map.find(r);
         if (it != c.map.end()) {
             c.touch(it->second);
             std::memcpy(dst + (size_t)i * hdim, c.data.data() + (size_t)it->second * hdim, t.row_bytes);
             ++hits_;
         } else {
-            const int slot = c.alloc_or_evict(r);
-            uint16_t* slot_ptr = c.data.data() + (size_t)slot * hdim;
-            read_raw_row(t, r, slot_ptr);
-            std::memcpy(dst + (size_t)i * hdim, slot_ptr, t.row_bytes);
-            ++misses_;
+            auto mit = miss_slot_map.find(r);
+            if (mit != miss_slot_map.end()) {
+                misses.push_back({i, r, mit->second});
+            } else {
+                const int slot = c.alloc_or_evict(r);
+                miss_slot_map.emplace(r, slot);
+                misses.push_back({i, r, slot});
+                ++misses_;
+            }
         }
+    }
+    if (misses.empty()) return;
+
+    // Collect unique cache-miss slots to read in parallel via 128-QD io_uring
+    struct UniqueRead {
+        int64_t row;
+        int slot;
+        uint64_t aligned_off;
+        size_t skew;
+        size_t len;
+        size_t need;
+    };
+    std::vector<UniqueRead> ureads;
+    ureads.reserve(miss_slot_map.size());
+    for (const auto& kv : miss_slot_map) {
+        const int64_t r = kv.first;
+        const int slot = kv.second;
+        const uint64_t exact_off = t.base_off + (uint64_t)r * (uint64_t)t.row_bytes;
+        if (t.fd_dir >= 0) {
+            const uint64_t a = exact_off & ~(uint64_t)(t.align - 1);
+            const size_t skew = (size_t)(exact_off - a);
+            const size_t len = (skew + t.row_bytes + t.align - 1) & ~(t.align - 1);
+            ureads.push_back({r, slot, a, skew, len, skew + t.row_bytes});
+        } else {
+            ureads.push_back({r, slot, exact_off, 0, t.row_bytes, t.row_bytes});
+        }
+    }
+    std::sort(ureads.begin(), ureads.end(), [](const UniqueRead& a, const UniqueRead& b) {
+        return a.aligned_off < b.aligned_off;
+    });
+
+    size_t done = 0;
+#ifdef DSV41_HAVE_LINUX_IO_URING
+    if (uring_ && uring_->valid() && ureads.size() >= 2) {
+        std::vector<Dsv41ReadTask> utasks;
+        utasks.reserve(128);
+        while (done < ureads.size()) {
+            const size_t end = std::min(ureads.size(), done + (size_t)128);
+            size_t wave_bytes = 0;
+            for (size_t i = done; i < end; ++i) {
+                wave_bytes += (size_t)dsv41_align_up_u64(ureads[i].len, 4096);
+            }
+            if (uring_bounce_.size() < wave_bytes) uring_bounce_.reset(wave_bytes, 4096);
+            utasks.clear();
+            size_t boff = 0;
+            for (size_t i = done; i < end; ++i) {
+                const auto& u = ureads[i];
+                const bool direct = (t.fd_dir >= 0);
+                utasks.push_back({direct ? t.fd_dir : t.fd_buf, t.fd_buf, direct, (uint32_t)t.align,
+                                  u.aligned_off, u.len, u.need, uring_bounce_.data() + boff, true});
+                boff += (size_t)dsv41_align_up_u64(u.len, 4096);
+            }
+            std::string err;
+            const bool ran = uring_->run(
+                utasks,
+                [&](size_t li) {
+                    const auto& u = ureads[done + li];
+                    uint16_t* slot_ptr = c.data.data() + (size_t)u.slot * hdim;
+                    std::memcpy(slot_ptr, utasks[li].dst + u.skew, t.row_bytes);
+                },
+                nullptr, err);
+            if (!ran) {
+                uring_.reset();
+                break;
+            }
+            if (!err.empty()) throw std::runtime_error("Hy41EngramStore: " + err);
+            done = end;
+        }
+    }
+#endif
+    for (; done < ureads.size(); ++done) {
+        uint16_t* slot_ptr = c.data.data() + (size_t)ureads[done].slot * hdim;
+        read_raw_row(t, ureads[done].row, slot_ptr);
+    }
+
+    for (const auto& m : misses) {
+        std::memcpy(dst + (size_t)m.out_idx * hdim, c.data.data() + (size_t)m.slot * hdim, t.row_bytes);
     }
 }
 #endif  // XE_HY41_ENGRAM_HASH_ONLY

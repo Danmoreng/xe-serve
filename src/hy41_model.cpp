@@ -97,6 +97,10 @@ void Hy41Engine::free_all() {
     dfly_.reset();
     engram_prefetch_.reset();
     cold_pool_.reset();
+    cpu_cold_pool_.reset();
+    gpu_route_scratch_.reset();
+    if (h_latent_in_) { l0_.free_host(h_latent_in_); h_latent_in_ = nullptr; }
+    if (h_latent_acc_) { l0_.free_host(h_latent_acc_); h_latent_acc_ = nullptr; }
 
     if (tp_state_.recv_dev[0]) { l0_.free_device(tp_state_.recv_dev[0]); tp_state_.recv_dev[0] = nullptr; }
     if (tp_state_.flags_dev) { l0_.free_device(tp_state_.flags_dev); tp_state_.flags_dev = nullptr; }
@@ -206,9 +210,26 @@ void Hy41Engine::load_kernels(const std::string& kernel_dir) {
     k_argmax_s2_ = l0_.get_kernel(mod_xe2_, "argmax_reduce_stage2");
     k_topk_s1_ = l0_.get_kernel(mod_xe2_, "topk_f32_stage1");
     k_topk_s2_ = l0_.get_kernel(mod_xe2_, "topk_f32_stage2");
+
+    if (auto gk = Hy41GpuRouteKernels::try_load(l0_, kernel_dir)) {
+        gpu_route_k_ = *gk;
+        k_router_logits_ = gpu_route_k_.router_logits;
+        k_router_topk_fast_ = gpu_route_k_.router_topk;
+        k_ihc_dot_ = gpu_route_k_.ihc_dot;
+        k_ihc_apply_ = gpu_route_k_.ihc_apply;
+    }
 }
 
 void Hy41Engine::load_weights(const SafetensorsStore& store) {
+    // Fail-closed EXL3 (mul1) detection: rejects unsupported codebooks (e.g. mcg) or bitrates immediately.
+    const auto exl3_det = hy41_detect_exl3_checkpoint(store, cfg_);
+    if (exl3_det.is_exl3) {
+        const auto fit = Hy41Exl3FitPlan::build(cfg_, exl3_det.expert_bpw);
+        std::fprintf(stderr,
+                     "[Hy4.1-EXL3] Detected mul1 EXL3 checkpoint (%.1f bpw, fused=%d): 2x B70 expert GiB/GPU=%.2f\n",
+                     exl3_det.expert_bpw, exl3_det.scheme == Hy41Exl3ExpertScheme::FusedGateUpDown ? 1 : 0,
+                     (double)fit.dual_b70_tp2.expert_bytes_owned_per_gpu / (1024.0 * 1024.0 * 1024.0));
+    }
     SafetensorsStore::H2DStream stream(l0_);
 
     auto alloc_dev = [&](size_t bytes) -> void* {
@@ -613,6 +634,12 @@ void Hy41Engine::init_moe_tiers(const SafetensorsStore& store) {
     cold_pool_ = std::make_unique<Hy41ColdExpertPool>(
         std::move(cold_layers), expert_off_, expert_bytes_,
         shard_fds_buf_, shard_fds_dir_, shard_align_, 12, true);
+    use_cpu_cold_ = !env_flag_on("XE_HY41_NO_CPU_COLD");
+    if (use_cpu_cold_) {
+        const int hw = std::max(2, (int)std::thread::hardware_concurrency());
+        const int n_thr = std::max(2, std::min(12, hw / std::max(1, tp_plan_.tp_size)));
+        cpu_cold_pool_ = std::make_unique<Hy41CpuColdMoePool>(n_thr);
+    }
     if (!l0_.has_copy_engine()) (void)l0_.init_copy_engine(8);
     (void)bcs_mover_.init(l0_, true, 0);
     (void)bcs_ring_[0].init(l0_, true, 2);
@@ -738,10 +765,19 @@ void Hy41Engine::alloc_scratch() {
     d_moe_latent_in_ = alloc_dev((size_t)M * (size_t)cfg_.routed_expert_hidden_size * sizeof(uint16_t));
     d_moe_expert_h_ = alloc_dev((size_t)M * (size_t)cfg_.moe_intermediate_size * sizeof(uint16_t));
     d_moe_latent_acc_ = alloc_dev((size_t)M * (size_t)cfg_.routed_expert_hidden_size * sizeof(float));
+    d_moe_cpu_acc_ = alloc_dev((size_t)kHy41MaxVerifyK * (size_t)cfg_.routed_expert_hidden_size * sizeof(float));
+    h_latent_in_ = l0_.alloc_host((size_t)kHy41MaxVerifyK * (size_t)cfg_.routed_expert_hidden_size * sizeof(uint16_t), 64);
+    h_latent_acc_ = l0_.alloc_host((size_t)kHy41MaxVerifyK * (size_t)cfg_.routed_expert_hidden_size * sizeof(float), 64);
+    if (gpu_route_k_.ready()) {
+        gpu_route_scratch_.init(l0_, kHy41GpuRouteMaxActive, 64);
+    }
     d_moe_latent_out_ = alloc_dev((size_t)M * (size_t)cfg_.routed_expert_hidden_size * sizeof(uint16_t));
     d_moe_routed_ = alloc_dev((size_t)M * (size_t)H * sizeof(uint16_t));
     d_moe_topk_ids_ = alloc_dev((size_t)M * (size_t)cfg_.num_experts_per_tok * sizeof(int32_t));
     d_moe_topk_w_ = alloc_dev((size_t)M * (size_t)cfg_.num_experts_per_tok * sizeof(float));
+    d_router_probs_ = alloc_dev((size_t)M * (size_t)cfg_.n_routed_experts * sizeof(float));
+    d_router_scores_ = alloc_dev((size_t)M * (size_t)cfg_.n_routed_experts * sizeof(float));
+    d_ihc_dots_ = alloc_dev((size_t)M * (size_t)(2 * cfg_.hc_mult + 1) * sizeof(float));
     d_moe_grp_tids_ = alloc_dev((size_t)M * (size_t)cfg_.num_experts_per_tok * sizeof(int32_t));
     d_moe_grp_tw_ = alloc_dev((size_t)M * (size_t)cfg_.num_experts_per_tok * sizeof(float));
 
@@ -1167,11 +1203,27 @@ void Hy41Engine::run_moe(int layer_idx, int M) {
     const int inter = cfg_.moe_intermediate_size;
     const int latent = cfg_.routed_expert_hidden_size;
     const int top_k = cfg_.num_experts_per_tok;
+    const int lat_tot = M * latent;
 
-    // 1. Router top-16 selection & immediate D2H so CPU can prefetch missed experts while CCS runs shared expert
-    l0_.launch(k_router_topk_, (uint32_t)M, 1, 1, 128, 1, 1,
-               d_norm_, lw.router_w, lw.router_bias, d_moe_topk_ids_, d_moe_topk_w_,
-               H, cfg_.n_routed_experts, top_k, cfg_.routed_scaling_factor, cfg_.norm_topk_prob ? 1 : 0);
+    const bool can_cpu_cold = use_cpu_cold_ && cpu_cold_pool_ && host_lru_ && M <= kHy41MaxVerifyK;
+
+    // 1. Router top-16 (+ routed_down_proj when CPU cold-expert execution is active so x_latent is ready in 1 sync!)
+    if (k_router_logits_ && k_router_topk_fast_) {
+        l0_.launch(k_router_logits_, (uint32_t)((cfg_.n_routed_experts + 7) / 8), (uint32_t)M, 1, 128, 1, 1,
+                   d_norm_, lw.router_w, lw.router_bias, d_router_probs_, d_router_scores_,
+                   M, H, cfg_.n_routed_experts);
+        l0_.launch(k_router_topk_fast_, (uint32_t)M, 1, 1, 128, 1, 1,
+                   d_router_probs_, d_router_scores_, d_moe_topk_ids_, d_moe_topk_w_,
+                   cfg_.n_routed_experts, top_k, cfg_.routed_scaling_factor, cfg_.norm_topk_prob ? 1 : 0);
+    } else {
+        l0_.launch(k_router_topk_, (uint32_t)M, 1, 1, 128, 1, 1,
+                   d_norm_, lw.router_w, lw.router_bias, d_moe_topk_ids_, d_moe_topk_w_,
+                   H, cfg_.n_routed_experts, top_k, cfg_.routed_scaling_factor, cfg_.norm_topk_prob ? 1 : 0);
+    }
+    if (can_cpu_cold) {
+        launch_linear(lw.routed_down_proj, d_norm_, d_moe_latent_in_, M);
+        l0_.d2h(h_latent_in_, d_moe_latent_in_, (size_t)lat_tot * sizeof(uint16_t));
+    }
     l0_.d2h(h_topk_ids_.data(), d_moe_topk_ids_, (size_t)(M * top_k) * sizeof(int32_t));
     l0_.d2h(h_topk_w_.data(), d_moe_topk_w_, (size_t)(M * top_k) * sizeof(float));
     l0_.sync();
@@ -1180,20 +1232,10 @@ void Hy41Engine::run_moe(int layer_idx, int M) {
     for (int i = layer_start_; i < layer_idx; ++i) if (layers_[(size_t)i].is_moe) ++moe_layer_idx;
     const uint64_t epoch = ++step_epoch_;
 
-    // 2. Collect owned active experts & submit parallel O_DIRECT + BCS1 async H2D BEFORE shared expert compute
-    std::vector<int> unique_eids;
-    std::vector<int> vslots;
-    if (M == 1) {
-        unique_eids.reserve((size_t)top_k);
-        for (int k = 0; k < top_k; ++k) {
-            const int eid = h_topk_ids_[(size_t)k];
-            if (tp_plan_.owns_expert(eid)) unique_eids.push_back(eid);
-        }
-        prepare_layer_experts(moe_layer_idx, unique_eids, epoch, vslots, false);
+    // 2. Shared expert (+ routed_down_proj if not already run) queued on CCS so GPU stays busy while CPU works!
+    if (!can_cpu_cold) {
+        launch_linear(lw.routed_down_proj, d_norm_, d_moe_latent_in_, M);
     }
-
-    // 3. Latent down-projection + Shared expert (runs on CCS in parallel with BCS1 expert H2D!)
-    launch_linear(lw.routed_down_proj, d_norm_, d_moe_latent_in_, M);
     launch_linear(lw.shared_gate, d_norm_, d_dense_g_, M);
     launch_linear(lw.shared_up, d_norm_, d_dense_u_, M);
     const int sh_tot = M * tsp.shared_inter_local;
@@ -1201,29 +1243,124 @@ void Hy41Engine::run_moe(int layer_idx, int M) {
                d_dense_g_, d_dense_u_, d_dense_act_, sh_tot);
     launch_linear(lw.shared_down, d_dense_act_, d_sub_out_, M);
 
-    // 4. Routed experts (EP=2 when tp_size==2: each GPU executes only owned experts!)
-    const int lat_tot = M * latent;
-    if (M == 1) {
-        bcs_mover_.wait_ccs(l0_);
-        int owned_idx = 0;
+    // 3. Routed experts (EP=2 when tp_size==2: each GPU executes only owned experts!)
+    bool have_cpu_acc = false;
+    const int E = cfg_.n_routed_experts;
+    const bool all_in_vram_plus_ram = host_lru_ && (vram_slots_ + host_lru_->slots() >= (int)cold_pool_->num_moe_layers() * (E / tp_plan_.tp_size));
+
+    if (M == 1 && can_cpu_cold) {
+        // Hybrid GPU (2-launch fused VRAM hits) + CPU AVX2 (Host-RAM cold experts in DDR5, 0 PCIe expert copies!)
+        std::array<int32_t, kHy41GpuRouteMaxActive> v_ids{};
+        std::array<float, kHy41GpuRouteMaxActive> v_ws{};
+        int n_vram = 0;
+        std::vector<Hy41CpuExpertTask> cpu_tasks;
+        std::vector<Hy41ColdReadReq> cold_reqs;
+        cpu_tasks.reserve((size_t)top_k);
         for (int k = 0; k < top_k; ++k) {
             const int eid = h_topk_ids_[(size_t)k];
             if (!tp_plan_.owns_expert(eid)) continue;
             const float ew = h_topk_w_[(size_t)k];
-            const int vslot = vslots[(size_t)owned_idx];
-            uint8_t* ebase = (uint8_t*)d_expert_slab_ + (size_t)vslot * expert_slot_bytes_;
-            void* gu_p = ebase + expert_off_[0];
-            void* gu_s = ebase + expert_off_[1];
-            void* dn_p = ebase + expert_off_[2];
-            void* dn_s = ebase + expert_off_[3];
-
-            l0_.launch(k_moe_gate_up_, (uint32_t)((inter + 7) / 8), 1, 1, 128, 1, 1,
-                       d_moe_latent_in_, gu_p, gu_s, d_moe_expert_h_, inter, latent, cfg_.swiglu_limit);
-            l0_.launch(k_moe_down_, (uint32_t)((latent + 7) / 8), 1, 1, 128, 1, 1,
-                       d_moe_expert_h_, dn_p, dn_s, d_moe_latent_acc_, ew, latent, inter, owned_idx == 0 ? 1 : 0);
-            ++owned_idx;
+            const int key = moe_layer_idx * E + eid;
+            const int vslot = vram_lru_->lookup(key);
+            if (vslot >= 0) {
+                ++moe_vram_hits_;
+                v_ids[(size_t)n_vram] = vslot;
+                v_ws[(size_t)n_vram] = ew;
+                ++n_vram;
+            } else {
+                int hslot = host_lru_->lookup(key);
+                if (hslot >= 0) {
+                    host_lru_->touch(hslot);
+                    ++moe_ram_hits_;
+                    const uint8_t* hptr = (const uint8_t*)host_chunks_[(size_t)(hslot / slots_per_host_chunk_)] +
+                                          (size_t)(hslot % slots_per_host_chunk_) * expert_slot_bytes_;
+                    cpu_tasks.push_back(Hy41CpuExpertTask::from_slot(hptr, expert_off_, ew));
+                } else {
+                    int hev = -1;
+                    hslot = host_lru_->take_victim_lfu(epoch, 8, &hev);
+                    uint8_t* hptr = (uint8_t*)host_chunks_[(size_t)(hslot / slots_per_host_chunk_)] +
+                                    (size_t)(hslot % slots_per_host_chunk_) * expert_slot_bytes_;
+                    host_lru_->assign(hslot, key);
+                    host_lru_->pin(hslot, epoch);
+                    cold_reqs.push_back({moe_layer_idx, eid, hptr});
+                    cpu_tasks.push_back(Hy41CpuExpertTask::from_slot(hptr, expert_off_, ew));
+                }
+            }
         }
-        if (owned_idx == 0) {
+        // Launch all VRAM hits on GPU FIRST (2 launches total!) so GPU executes while CPU runs DDR5 AVX2!
+        if (n_vram > 0) {
+            if (gpu_route_k_.ready() && gpu_route_scratch_.ready()) {
+                const auto slab = Hy41ExpertSlabLayout::from_offsets(d_expert_slab_, expert_slot_bytes_, expert_off_);
+                run_hy41_moe_m1_batched(l0_, gpu_route_k_, gpu_route_scratch_, slab,
+                                        std::span<const int32_t>(v_ids.data(), (size_t)n_vram),
+                                        std::span<const float>(v_ws.data(), (size_t)n_vram),
+                                        d_moe_latent_in_, d_moe_expert_h_, d_moe_latent_acc_,
+                                        inter, latent, cfg_.swiglu_limit);
+            } else {
+                for (int i = 0; i < n_vram; ++i) {
+                    uint8_t* ebase = (uint8_t*)d_expert_slab_ + (size_t)v_ids[(size_t)i] * expert_slot_bytes_;
+                    l0_.launch(k_moe_gate_up_, (uint32_t)((inter + 7) / 8), 1, 1, 128, 1, 1,
+                               d_moe_latent_in_, ebase + expert_off_[0], ebase + expert_off_[1],
+                               d_moe_expert_h_, inter, latent, cfg_.swiglu_limit);
+                    l0_.launch(k_moe_down_, (uint32_t)((latent + 7) / 8), 1, 1, 128, 1, 1,
+                               d_moe_expert_h_, ebase + expert_off_[2], ebase + expert_off_[3],
+                               d_moe_latent_acc_, v_ws[(size_t)i], latent, inter, i == 0 ? 1 : 0);
+                }
+            }
+        } else {
+            l0_.launch(k_zero_f32_, (uint32_t)((lat_tot + 127) / 128), 1, 1, 128, 1, 1,
+                       d_moe_latent_acc_, lat_tot);
+        }
+        if (!cold_reqs.empty()) {
+            cold_pool_->read_batch(cold_reqs.data(), cold_reqs.size());
+            moe_nvme_reads_ += cold_reqs.size();
+        }
+        if (!cpu_tasks.empty()) {
+            std::memset(h_latent_acc_, 0, (size_t)lat_tot * sizeof(float));
+            cpu_cold_pool_->execute_m1(static_cast<const uint16_t*>(h_latent_in_),
+                                       cpu_tasks.data(), (int)cpu_tasks.size(),
+                                       static_cast<float*>(h_latent_acc_), latent, inter, cfg_.swiglu_limit);
+            l0_.h2d(d_moe_cpu_acc_, h_latent_acc_, (size_t)lat_tot * sizeof(float));
+            have_cpu_acc = true;
+        }
+    } else if (M == 1) {
+        std::vector<int> unique_eids;
+        std::vector<int> vslots;
+        unique_eids.reserve((size_t)top_k);
+        for (int k = 0; k < top_k; ++k) {
+            const int eid = h_topk_ids_[(size_t)k];
+            if (tp_plan_.owns_expert(eid)) unique_eids.push_back(eid);
+        }
+        prepare_layer_experts(moe_layer_idx, unique_eids, epoch, vslots, false);
+        bcs_mover_.wait_ccs(l0_);
+        std::array<int32_t, kHy41GpuRouteMaxActive> v_ids{};
+        std::array<float, kHy41GpuRouteMaxActive> v_ws{};
+        int n_vram = 0;
+        for (int k = 0; k < top_k; ++k) {
+            const int eid = h_topk_ids_[(size_t)k];
+            if (!tp_plan_.owns_expert(eid)) continue;
+            v_ids[(size_t)n_vram] = vslots[(size_t)n_vram];
+            v_ws[(size_t)n_vram] = h_topk_w_[(size_t)k];
+            ++n_vram;
+        }
+        if (n_vram > 0 && gpu_route_k_.ready() && gpu_route_scratch_.ready()) {
+            const auto slab = Hy41ExpertSlabLayout::from_offsets(d_expert_slab_, expert_slot_bytes_, expert_off_);
+            run_hy41_moe_m1_batched(l0_, gpu_route_k_, gpu_route_scratch_, slab,
+                                    std::span<const int32_t>(v_ids.data(), (size_t)n_vram),
+                                    std::span<const float>(v_ws.data(), (size_t)n_vram),
+                                    d_moe_latent_in_, d_moe_expert_h_, d_moe_latent_acc_,
+                                    inter, latent, cfg_.swiglu_limit);
+        } else if (n_vram > 0) {
+            for (int i = 0; i < n_vram; ++i) {
+                uint8_t* ebase = (uint8_t*)d_expert_slab_ + (size_t)v_ids[(size_t)i] * expert_slot_bytes_;
+                l0_.launch(k_moe_gate_up_, (uint32_t)((inter + 7) / 8), 1, 1, 128, 1, 1,
+                           d_moe_latent_in_, ebase + expert_off_[0], ebase + expert_off_[1],
+                           d_moe_expert_h_, inter, latent, cfg_.swiglu_limit);
+                l0_.launch(k_moe_down_, (uint32_t)((latent + 7) / 8), 1, 1, 128, 1, 1,
+                           d_moe_expert_h_, ebase + expert_off_[2], ebase + expert_off_[3],
+                           d_moe_latent_acc_, v_ws[(size_t)i], latent, inter, i == 0 ? 1 : 0);
+            }
+        } else {
             l0_.launch(k_zero_f32_, (uint32_t)((lat_tot + 127) / 128), 1, 1, 128, 1, 1,
                        d_moe_latent_acc_, lat_tot);
         }
@@ -1231,7 +1368,6 @@ void Hy41Engine::run_moe(int layer_idx, int M) {
         l0_.launch(k_zero_f32_, (uint32_t)((lat_tot + 127) / 128), 1, 1, 128, 1, 1,
                    d_moe_latent_acc_, lat_tot);
 
-        const int E = cfg_.n_routed_experts;
         std::vector<int> counts((size_t)E, 0);
         for (int i = 0; i < M * top_k; ++i) {
             const int eid = h_topk_ids_[(size_t)i];
@@ -1286,14 +1422,63 @@ void Hy41Engine::run_moe(int layer_idx, int M) {
                 }
             };
 
+            std::vector<int> unique_eids;
             unique_eids.reserve(256);
             for (int e = 0; e < E; ++e) if (counts[(size_t)e] > 0) unique_eids.push_back(e);
 
-            if (M > 16 && host_lru_ && d_stream_ring_) {
-                // Zero-thrash double-buffered BCS1 streaming prefill:
-                // 1) Launch all VRAM-resident experts immediately on CCS (zero eviction of hot VRAM cache!).
-                // 2) Load any NVMe misses into host_lru_ in one parallel wave, then double-buffer H2D through
-                //    d_stream_ring_[0..15] / [16..31] so BCS1 PCIe overlaps 100% with CCS XMX DPAS.
+            if (can_cpu_cold) {
+                // M = 2..16 (DFly2.1 verify): VRAM hits run on GPU while Host-RAM misses run on CPU AVX2 in DDR5!
+                std::vector<Hy41CpuBatchTask> cpu_tasks;
+                std::vector<Hy41ColdReadReq> cold_reqs;
+                cpu_tasks.reserve(unique_eids.size());
+                for (int eid : unique_eids) {
+                    const int key = moe_layer_idx * E + eid;
+                    const int vslot = vram_lru_->lookup(key);
+                    if (vslot >= 0) {
+                        ++moe_vram_hits_;
+                        launch_expert_prefill((uint8_t*)d_expert_slab_ + (size_t)vslot * expert_slot_bytes_, eid);
+                    } else {
+                        int hslot = host_lru_->lookup(key);
+                        const uint8_t* hptr = nullptr;
+                        if (hslot >= 0) {
+                            host_lru_->touch(hslot);
+                            ++moe_ram_hits_;
+                            hptr = (const uint8_t*)host_chunks_[(size_t)(hslot / slots_per_host_chunk_)] +
+                                   (size_t)(hslot % slots_per_host_chunk_) * expert_slot_bytes_;
+                        } else {
+                            int hev = -1;
+                            hslot = host_lru_->take_victim_lfu(epoch, 8, &hev);
+                            uint8_t* wptr = (uint8_t*)host_chunks_[(size_t)(hslot / slots_per_host_chunk_)] +
+                                            (size_t)(hslot % slots_per_host_chunk_) * expert_slot_bytes_;
+                            host_lru_->assign(hslot, key);
+                            host_lru_->pin(hslot, epoch);
+                            cold_reqs.push_back({moe_layer_idx, eid, wptr});
+                            hptr = wptr;
+                        }
+                        Hy41CpuBatchTask bt = Hy41CpuBatchTask::from_slot(hptr, expert_off_);
+                        const int base = offs[(size_t)eid];
+                        const int m_tok = counts[(size_t)eid];
+                        bt.count = std::min(m_tok, kHy41CpuMaxBatchToks);
+                        for (int j = 0; j < bt.count; ++j) {
+                            bt.tok_idx[j] = grp_tids[(size_t)(base + j)];
+                            bt.weights[j] = grp_tw[(size_t)(base + j)];
+                        }
+                        cpu_tasks.push_back(bt);
+                    }
+                }
+                if (!cold_reqs.empty()) {
+                    cold_pool_->read_batch(cold_reqs.data(), cold_reqs.size());
+                    moe_nvme_reads_ += cold_reqs.size();
+                }
+                if (!cpu_tasks.empty()) {
+                    std::memset(h_latent_acc_, 0, (size_t)lat_tot * sizeof(float));
+                    cpu_cold_pool_->execute_batch(static_cast<const uint16_t*>(h_latent_in_), M,
+                                                  cpu_tasks.data(), (int)cpu_tasks.size(),
+                                                  static_cast<float*>(h_latent_acc_), latent, inter, cfg_.swiglu_limit);
+                    l0_.h2d(d_moe_cpu_acc_, h_latent_acc_, (size_t)lat_tot * sizeof(float));
+                    have_cpu_acc = true;
+                }
+            } else if ((M > 16 || all_in_vram_plus_ram) && host_lru_ && d_stream_ring_) {
                 struct MissItem { int eid; const uint8_t* host_ptr; };
                 std::vector<MissItem> misses;
                 std::vector<Hy41ColdReadReq> cold_reqs;
@@ -1364,6 +1549,7 @@ void Hy41Engine::run_moe(int layer_idx, int M) {
                     }
                 }
             } else {
+                std::vector<int> vslots;
                 prepare_layer_experts(moe_layer_idx, unique_eids, epoch, vslots, true);
                 bcs_mover_.wait_ccs(l0_);
                 for (size_t ui = 0; ui < unique_eids.size(); ++ui) {
@@ -1373,9 +1559,15 @@ void Hy41Engine::run_moe(int layer_idx, int M) {
         }
     }
 
-    // 5. FP32 latent -> BF16 -> routed_up_proj -> add shared expert -> single TP=2/EP=2 AllReduce
+    // 4. FP32 latent -> BF16 (+ CPU cold-expert sum if any) -> routed_up_proj -> add shared expert -> single TP=2/EP=2 AllReduce
     l0_.launch(k_f32_to_bf16_, (uint32_t)((lat_tot + 127) / 128), 1, 1, 128, 1, 1,
                d_moe_latent_acc_, d_moe_latent_out_, lat_tot);
+    if (have_cpu_acc) {
+        l0_.launch(k_f32_to_bf16_, (uint32_t)((lat_tot + 127) / 128), 1, 1, 128, 1, 1,
+                   d_moe_cpu_acc_, d_moe_expert_h_, lat_tot);
+        l0_.launch(k_add_bf16_, (uint32_t)((lat_tot + 127) / 128), 1, 1, 128, 1, 1,
+                   d_moe_latent_out_, d_moe_expert_h_, d_moe_latent_out_, lat_tot);
+    }
     launch_linear(lw.routed_up_proj, d_moe_latent_out_, d_moe_routed_, M);
     const int h_tot = M * H;
     l0_.launch(k_add_bf16_, (uint32_t)((h_tot + 127) / 128), 1, 1, 128, 1, 1,
@@ -1395,10 +1587,22 @@ void Hy41Engine::run_layer(int layer_idx, int M, int start_pos, const int32_t* t
         run_engram(layer_idx, M, tok_ids, engram_rows);
     }
 
+    auto launch_ihc_collapse = [&](const Hy41HcWeights& hc) {
+        if (k_ihc_dot_ && k_ihc_apply_) {
+            l0_.launch(k_ihc_dot_, (uint32_t)(2 * cfg_.hc_mult), (uint32_t)M, 1, 128, 1, 1,
+                       d_streams_, hc.fn, d_ihc_dots_, H, cfg_.hc_mult);
+            l0_.launch(k_ihc_apply_, (uint32_t)((H + 127) / 128), (uint32_t)M, 1, 128, 1, 1,
+                       d_streams_, d_ihc_dots_, hc.base, hc.scale, d_post_, d_collapsed_,
+                       H, cfg_.hc_mult, cfg_.rms_norm_eps, cfg_.hc_eps, cfg_.hc_magnitude);
+        } else {
+            l0_.launch(k_ihc_collapse_, (uint32_t)M, 1, 1, 128, 1, 1,
+                       d_streams_, hc.fn, hc.base, hc.scale, d_post_, d_collapsed_,
+                       H, cfg_.hc_mult, cfg_.rms_norm_eps, cfg_.hc_eps, cfg_.hc_magnitude);
+        }
+    };
+
     // Attention sub-layer
-    l0_.launch(k_ihc_collapse_, (uint32_t)M, 1, 1, 128, 1, 1,
-               d_streams_, lw.hc_attn.fn, lw.hc_attn.base, lw.hc_attn.scale, d_post_, d_collapsed_,
-               H, cfg_.hc_mult, cfg_.rms_norm_eps, cfg_.hc_eps, cfg_.hc_magnitude);
+    launch_ihc_collapse(lw.hc_attn);
     l0_.launch(k_rmsnorm_, (uint32_t)M, 1, 1, 128, 1, 1,
                d_collapsed_, lw.input_layernorm, d_norm_, H, H, H, cfg_.rms_norm_eps);
 
@@ -1413,9 +1617,7 @@ void Hy41Engine::run_layer(int layer_idx, int M, int start_pos, const int32_t* t
     }
 
     // MLP sub-layer
-    l0_.launch(k_ihc_collapse_, (uint32_t)M, 1, 1, 128, 1, 1,
-               d_streams_, lw.hc_mlp.fn, lw.hc_mlp.base, lw.hc_mlp.scale, d_post_, d_collapsed_,
-               H, cfg_.hc_mult, cfg_.rms_norm_eps, cfg_.hc_eps, cfg_.hc_magnitude);
+    launch_ihc_collapse(lw.hc_mlp);
     l0_.launch(k_rmsnorm_, (uint32_t)M, 1, 1, 128, 1, 1,
                d_collapsed_, lw.post_attention_layernorm, d_norm_, H, H, H, cfg_.rms_norm_eps);
 
@@ -1564,8 +1766,80 @@ int Hy41Engine::run_stage_chunk(const int32_t* cur_toks, const uint16_t* in_stre
         l0_.sync();
     }
 
+    static const bool prof_on = env_flag_on("XE_HY41_PROFILE");
+    double t_attn_ms = 0.0, t_moe_ms = 0.0, t_other_ms = 0.0;
+    auto now_ms = []() {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    };
     for (int L = layer_start_; L < layer_end_; ++L) {
-        run_layer(L, chunk, cur_pos, cur_toks, h_engram_rows_.data());
+        if (!prof_on || chunk != 1) {
+            run_layer(L, chunk, cur_pos, cur_toks, h_engram_rows_.data());
+        } else {
+            const auto& lw = layers_[(size_t)L];
+            const auto& tsp = tp_plan_.layers[(size_t)L];
+            const int H2 = cfg_.hidden_size;
+            auto prof_ihc = [&](const Hy41HcWeights& hc) {
+                if (k_ihc_dot_ && k_ihc_apply_) {
+                    l0_.launch(k_ihc_dot_, (uint32_t)(2 * cfg_.hc_mult), (uint32_t)chunk, 1, 128, 1, 1,
+                               d_streams_, hc.fn, d_ihc_dots_, H2, cfg_.hc_mult);
+                    l0_.launch(k_ihc_apply_, (uint32_t)((H2 + 127) / 128), (uint32_t)chunk, 1, 128, 1, 1,
+                               d_streams_, d_ihc_dots_, hc.base, hc.scale, d_post_, d_collapsed_,
+                               H2, cfg_.hc_mult, cfg_.rms_norm_eps, cfg_.hc_eps, cfg_.hc_magnitude);
+                } else {
+                    l0_.launch(k_ihc_collapse_, (uint32_t)chunk, 1, 1, 128, 1, 1,
+                               d_streams_, hc.fn, hc.base, hc.scale, d_post_, d_collapsed_,
+                               H2, cfg_.hc_mult, cfg_.rms_norm_eps, cfg_.hc_eps, cfg_.hc_magnitude);
+                }
+            };
+            double t0 = now_ms();
+            if (lw.engram_idx >= 0 && !opt_.disable_engram) run_engram(L, chunk, cur_toks, h_engram_rows_.data());
+            prof_ihc(lw.hc_attn);
+            l0_.launch(k_rmsnorm_, (uint32_t)chunk, 1, 1, 128, 1, 1,
+                       d_collapsed_, lw.input_layernorm, d_norm_, H2, H2, H2, cfg_.rms_norm_eps);
+            l0_.sync();
+            double t1 = now_ms();
+            run_attention(L, chunk, cur_pos);
+            l0_.sync();
+            double t2 = now_ms();
+            l0_.launch(k_rmsnorm_, (uint32_t)chunk, 1, 1, 128, 1, 1,
+                       d_sub_out_, lw.post_proj_norm, d_sub_norm_, H2, H2, H2, cfg_.rms_norm_eps);
+            l0_.launch(k_ihc_expand_, (uint32_t)((chunk * H2 + 127) / 128), 1, 1, 128, 1, 1,
+                       d_post_, d_sub_norm_, d_streams_, H2, cfg_.hc_mult, chunk);
+            prof_ihc(lw.hc_mlp);
+            l0_.launch(k_rmsnorm_, (uint32_t)chunk, 1, 1, 128, 1, 1,
+                       d_collapsed_, lw.post_attention_layernorm, d_norm_, H2, H2, H2, cfg_.rms_norm_eps);
+            l0_.sync();
+            double t3 = now_ms();
+            if (!lw.is_moe) {
+                launch_linear(lw.dense_gate, d_norm_, d_dense_g_, chunk);
+                launch_linear(lw.dense_up, d_norm_, d_dense_u_, chunk);
+                const int tot = chunk * tsp.dense_inter_local;
+                l0_.launch(k_swiglu_, (uint32_t)((tot + 127) / 128), 1, 1, 128, 1, 1,
+                           d_dense_g_, d_dense_u_, d_dense_act_, tot);
+                launch_linear(lw.dense_down, d_dense_act_, d_sub_out_, chunk);
+                if (tp_plan_.tp_size > 1 && tp_comm_) {
+                    tp_comm_->allreduce_bf16_l0(l0_, tp_plan_.tp_rank, tp_state_, d_sub_out_, chunk, H2,
+                                                k_tp2_ar_p2p_, k_tp2_barrier_, k_add_bf16_);
+                }
+            } else {
+                run_moe(L, chunk);
+            }
+            l0_.sync();
+            double t4 = now_ms();
+            l0_.launch(k_rmsnorm_, (uint32_t)chunk, 1, 1, 128, 1, 1,
+                       d_sub_out_, lw.post_mlp_norm, d_sub_norm_, H2, H2, H2, cfg_.rms_norm_eps);
+            l0_.launch(k_ihc_expand_, (uint32_t)((chunk * H2 + 127) / 128), 1, 1, 128, 1, 1,
+                       d_post_, d_sub_norm_, d_streams_, H2, cfg_.hc_mult, chunk);
+            l0_.sync();
+            double t5 = now_ms();
+            t_other_ms += (t1 - t0) + (t3 - t2) + (t5 - t4);
+            t_attn_ms += (t2 - t1);
+            t_moe_ms += (t4 - t3);
+        }
+    }
+    if (prof_on && chunk == 1 && tp_plan_.tp_rank == 0) {
+        std::fprintf(stderr, "[Hy4.1-PROF] pos=%d attn=%.2fms moe=%.2fms ihc/norm/engram=%.2fms total=%.2fms\n",
+                     cur_pos, t_attn_ms, t_moe_ms, t_other_ms, t_attn_ms + t_moe_ms + t_other_ms);
     }
     if (engram_prefetch_active_ && engram_prefetch_) {
         engram_prefetch_->drain();

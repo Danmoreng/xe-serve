@@ -344,7 +344,7 @@ private:
         cur_tasks_ = tasks;
         cur_n_ = n_tasks;
         next_task_.store(0, std::memory_order_relaxed);
-        remaining_.store(n_tasks, std::memory_order_release);
+        remaining_.store((size_t)workers_.size(), std::memory_order_release);
         batch_err_ = nullptr;
         ++batch_gen_;
         work_cv_.notify_all();
@@ -384,10 +384,10 @@ private:
                     std::lock_guard<std::mutex> lk(pool_mu_);
                     if (!batch_err_) batch_err_ = std::current_exception();
                 }
-                if (remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                    std::lock_guard<std::mutex> lk(pool_mu_);
-                    done_cv_.notify_one();
-                }
+            }
+            if (remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                std::lock_guard<std::mutex> lk(pool_mu_);
+                done_cv_.notify_one();
             }
         }
     }
@@ -593,7 +593,6 @@ private:
                 lo = first_el_;
                 hi = last_el_;
             }
-            const size_t stride_tok = (size_t)n_heads_ * (size_t)head_dim_;
             for (int el = lo; el < hi; ++el) {
                 {
                     std::lock_guard<std::mutex> lk(mu_);
@@ -605,9 +604,16 @@ private:
                 uint16_t* dst_layer = bufs_[(size_t)el].data();
                 std::exception_ptr ex;
                 try {
-                    for (int t = 0; t < M; ++t) {
-                        const int64_t* rptr = rows_copy_.data() + ((size_t)t * (size_t)n_layers_ + (size_t)el) * (size_t)n_heads_;
-                        fetch_fn_(el, rptr, n_heads_, dst_layer + (size_t)t * stride_tok);
+                    if (M == 1) {
+                        const int64_t* rptr = rows_copy_.data() + (size_t)el * (size_t)n_heads_;
+                        fetch_fn_(el, rptr, n_heads_, dst_layer);
+                    } else {
+                        std::vector<int64_t> flat_rows((size_t)M * (size_t)n_heads_);
+                        for (int t = 0; t < M; ++t) {
+                            const int64_t* rptr = rows_copy_.data() + ((size_t)t * (size_t)n_layers_ + (size_t)el) * (size_t)n_heads_;
+                            std::memcpy(flat_rows.data() + (size_t)t * (size_t)n_heads_, rptr, (size_t)n_heads_ * sizeof(int64_t));
+                        }
+                        fetch_fn_(el, flat_rows.data(), M * n_heads_, dst_layer);
                     }
                 } catch (...) {
                     ex = std::current_exception();
