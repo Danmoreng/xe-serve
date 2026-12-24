@@ -1625,7 +1625,8 @@ kernel void exl3_dp_gemm_i8_row(
     global const uint* wt1 = wt0 + (long)kb_tot * 128;
 
     int8 c0 = (int8)(0), c1 = c0, c2 = c0, c3 = c0, d0 = c0, d1 = c0, d2 = c0, d3 = c0;
-    const int n_grp = K >> 7;
+    // A row tile past the last row of a short chunk has nothing to compute: leave its XMX time to the live tiles.
+    const int n_grp = rm0 < M ? K >> 7 : 0;
     const bool sx_full = (rm0 + 32 <= M);
 
     for (int g = 0; g < n_grp; ++g) {

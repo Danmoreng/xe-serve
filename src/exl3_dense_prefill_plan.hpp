@@ -67,6 +67,12 @@ enum class Exl3DpPath { Legacy = 0, StripInt8 = 1, StripFp16 = 2, StripInt4 = 3 
 inline constexpr int kExl3DpMinRowsInt4 = 256;
 inline constexpr int kExl3DpMinRowsInt8 = 256;
 inline constexpr int kExl3DpMinRowsFp16 = 1536;
+// INT8 on 16 Xe cores (Arc Pro B50, Muse Glimmer 30B EXL3 4.0 bpw): 120 rows 277 -> 303 ms, 146 rows 379 -> 344 ms,
+// 172 rows 414 -> 356 ms. The per-tile kernels step up at every 128 rows, so the strips start right after the first step.
+inline constexpr int kExl3DpMinRowsInt8Small = 129;
+inline constexpr int exl3_dp_min_rows_i8(int cores) noexcept {
+    return cores <= 16 ? kExl3DpMinRowsInt8Small : kExl3DpMinRowsInt8;
+}
 
 // Optimal 65536-state EXL3 MUL1 -> signed INT4 bridge constants (exact match with kernels/exl3_dense_prefill_l2.cl).
 inline constexpr float kExl3I4ScaleF32    = 0.311207248f;
@@ -125,7 +131,8 @@ inline constexpr int exl3_dp_min_rows(Exl3DpPath p) noexcept {
 }
 
 inline constexpr Exl3DpPath exl3_dp_choose(Exl3PrefillDtype policy, bool auto_int8, int bits2, int M, int N, int K,
-                                           bool is_lm_head = false) noexcept {
+                                           bool is_lm_head = false,
+                                           int min_rows_i8 = kExl3DpMinRowsInt8) noexcept {
     if (is_lm_head || !exl3_dp_shape_ok(N, K) || !exl3_valid_bits2(bits2)) return Exl3DpPath::Legacy;
     const bool i8_ok = bits2 <= 10;
     Exl3DpPath path = Exl3DpPath::StripFp16;
@@ -135,7 +142,8 @@ inline constexpr Exl3DpPath exl3_dp_choose(Exl3PrefillDtype policy, bool auto_in
         case Exl3PrefillDtype::Int4: if (i8_ok) path = Exl3DpPath::StripInt4; break;
         case Exl3PrefillDtype::Auto: if (auto_int8 && i8_ok) path = Exl3DpPath::StripInt8; break;
     }
-    return M >= exl3_dp_min_rows(path) ? path : Exl3DpPath::Legacy;
+    const int min_rows = path == Exl3DpPath::StripInt8 ? min_rows_i8 : exl3_dp_min_rows(path);
+    return M >= min_rows ? path : Exl3DpPath::Legacy;
 }
 
 // Opt-in selector unlocking StripInt4 (0.5 B/wt, 734 TOPS K=64 INT4xINT4 DPAS) while leaving Auto unchanged
