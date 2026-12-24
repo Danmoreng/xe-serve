@@ -1705,6 +1705,11 @@ struct MuseGlimmerModel::Impl {
                                 x, d_exl3_a_f16, exl3_a_f16_bytes, y, nullptr, M, 1)) {
             return;
         }
+        if (use_dec && lin.exl3_parts.size() == 1 && lin.exl3_parts[0].bits2 == 10 &&
+            exl3_b10_ha_launch(*rt, exl3_sk, lin.exl3_parts[0], nullptr,
+                               x, d_exl3_a_f16, exl3_a_f16_bytes, y, nullptr, M, 1)) {
+            return;
+        }
         for (const auto& part : lin.exl3_parts) {
             const int slot = exl3_bits2_index(part.bits2);
             if (slot < 0) {
@@ -1936,16 +1941,34 @@ struct MuseGlimmerModel::Impl {
                                              std::to_string(part.bits2) + " has no FP32 kernel");
                 }
                 void* raw_dst = (part.N != N && d_logits_exl3_pad != nullptr) ? d_logits_exl3_pad : logits_out;
-                rt->launch(k_exl3_in_f16, (uint32_t)(part.K / 128), (uint32_t)M, 1u, 16u, 1u, 1u,
-                           x, part.suh, d_exl3_a_f16, M, part.K);
-                for (int r0 = 0; r0 < M; r0 += 16) {
-                    const int nm = std::min(16, M - r0);
-                    const uint8_t* a_ptr = static_cast<const uint8_t*>(d_exl3_a_f16) +
-                                           (size_t)r0 * (size_t)part.K * sizeof(uint16_t);
-                    uint8_t* dst_ptr = static_cast<uint8_t*>(raw_dst) +
-                                       (size_t)r0 * (size_t)part.N * sizeof(float);
-                    exl3_dense_dec_launch(*rt, exl3_sk, k_exl3_lmhead_dec[(size_t)slot], part.bits2,
-                                          a_ptr, part.w_pack, part.svh, dst_ptr, nm, part.N, part.K, 1, true);
+                const bool use_lmh_ha = (part.bits2 == 12 && exl3_sk.pair_b8_enabled &&
+                                         exl3_sk.pair_rot_asum != nullptr && exl3_sk.lmhead_b12_ha != nullptr &&
+                                         exl3_sk.pair_asum != nullptr &&
+                                         (size_t)std::min(16, M) * (size_t)part.K * sizeof(uint16_t) <= exl3_a_f16_bytes);
+                if (use_lmh_ha) {
+                    for (int r0 = 0; r0 < M; r0 += 16) {
+                        const int nm = std::min(16, M - r0);
+                        const uint8_t* x_ptr = static_cast<const uint8_t*>(x) +
+                                               (size_t)r0 * (size_t)part.K * sizeof(uint16_t);
+                        uint8_t* dst_ptr = static_cast<uint8_t*>(raw_dst) +
+                                           (size_t)r0 * (size_t)part.N * sizeof(float);
+                        rt->launch(exl3_sk.pair_rot_asum, (uint32_t)nm, 1u, 1u, 512u, 1u, 1u,
+                                   x_ptr, part.suh, part.suh, d_exl3_a_f16, exl3_sk.pair_asum, nm, part.K);
+                        rt->launch(exl3_sk.lmhead_b12_ha, (uint32_t)((part.N + 127) / 128), 1u, 1u, 512u, 1u, 1u,
+                                   d_exl3_a_f16, exl3_sk.pair_asum, part.w_pack, part.svh, dst_ptr, nm, part.N, part.K, 1);
+                    }
+                } else {
+                    rt->launch(k_exl3_in_f16, (uint32_t)(part.K / 128), (uint32_t)M, 1u, 16u, 1u, 1u,
+                               x, part.suh, d_exl3_a_f16, M, part.K);
+                    for (int r0 = 0; r0 < M; r0 += 16) {
+                        const int nm = std::min(16, M - r0);
+                        const uint8_t* a_ptr = static_cast<const uint8_t*>(d_exl3_a_f16) +
+                                               (size_t)r0 * (size_t)part.K * sizeof(uint16_t);
+                        uint8_t* dst_ptr = static_cast<uint8_t*>(raw_dst) +
+                                           (size_t)r0 * (size_t)part.N * sizeof(float);
+                        exl3_dense_dec_launch(*rt, exl3_sk, k_exl3_lmhead_dec[(size_t)slot], part.bits2,
+                                              a_ptr, part.w_pack, part.svh, dst_ptr, nm, part.N, part.K, 1, true);
+                    }
                 }
                 if (raw_dst != logits_out || out_mult != 1.0f || softcap > 0.0f) {
                     rt->launch(k_logit_scale_softcap_f32, ceil_div_u32(N, 256), (uint32_t)M, 1u, 256u, 1u, 1u,
@@ -2571,8 +2594,19 @@ struct MuseGlimmerModel::Impl {
                 if (!did_qg_pair) {
                     launch_linear_bf16(lw.q_proj,    d_h, d_q,    M, l, "q_proj",    share_qkvg, target_allow_xmx);
                 }
-                launch_linear_bf16(lw.k_proj,    d_h, d_k,    M, l, "k_proj",    share_qkvg, target_allow_xmx);
-                launch_linear_bf16(lw.v_proj,    d_h, d_v,    M, l, "v_proj",    share_qkvg, target_allow_xmx);
+                bool did_kv_pair = false;
+                if (M <= 16 && lw.k_proj.fmt == MuseQuantFormat::EXL3_MUL1 && lw.v_proj.fmt == MuseQuantFormat::EXL3_MUL1 &&
+                    lw.k_proj.exl3_parts.size() == 1 && lw.v_proj.exl3_parts.size() == 1 &&
+                    lw.k_proj.exl3_parts[0].bits2 == 8 && lw.v_proj.exl3_parts[0].bits2 == 8) {
+                    rt->ts_project(M, l, "kv_proj", [&] { return lw.k_proj.weight_bytes + lw.v_proj.weight_bytes; }, [&] {
+                        did_kv_pair = exl3_pair_kv_sk_b8_launch(*rt, exl3_sk, lw.k_proj.exl3_parts[0], lw.v_proj.exl3_parts[0],
+                                                                d_h, d_k, d_v, M, 1);
+                    });
+                }
+                if (!did_kv_pair) {
+                    launch_linear_bf16(lw.k_proj,    d_h, d_k,    M, l, "k_proj",    share_qkvg, target_allow_xmx);
+                    launch_linear_bf16(lw.v_proj,    d_h, d_v,    M, l, "v_proj",    share_qkvg, target_allow_xmx);
+                }
                 if (!did_qg_pair) {
                     launch_linear_bf16(lw.gate_proj, d_h, d_gate, M, l, "gate_proj", share_qkvg, target_allow_xmx);
                 }
@@ -2858,10 +2892,21 @@ struct MuseGlimmerModel::Impl {
                         exl3_dp_launch_part(*rt, exl3_dp, exl3_dp_scratch, Exl3DpPath::StripInt8, dpp);
                     });
                 } else {
-                    const int i_elems = M * inter_local;
-                    rt->launch(k_silu_mul, ceil_div_u32(i_elems, 2048), 1, 1, 256, 1, 1,
-                               d_mlp_g, d_mlp_u, d_mlp_act, i_elems);
-                    launch_linear_bf16(lw.mlp_down, d_mlp_act, d_sub_out, M, l, "mlp_down", false, target_allow_xmx);
+                    bool did_silu_down = false;
+                    if (M <= 16 && lw.mlp_down.fmt == MuseQuantFormat::EXL3_MUL1 &&
+                        lw.mlp_down.exl3_parts.size() == 1 && lw.mlp_down.exl3_parts[0].bits2 == 8) {
+                        rt->ts_project(M, l, "mlp_down", [&] { return lw.mlp_down.weight_bytes; }, [&] {
+                            did_silu_down = exl3_silu_down_b8_launch(*rt, exl3_sk, lw.mlp_down.exl3_parts[0],
+                                                                     d_mlp_g, d_mlp_u, d_exl3_a_f16, exl3_a_f16_bytes,
+                                                                     d_sub_out, M, 1);
+                        });
+                    }
+                    if (!did_silu_down) {
+                        const int i_elems = M * inter_local;
+                        rt->launch(k_silu_mul, ceil_div_u32(i_elems, 2048), 1, 1, 256, 1, 1,
+                                   d_mlp_g, d_mlp_u, d_mlp_act, i_elems);
+                        launch_linear_bf16(lw.mlp_down, d_mlp_act, d_sub_out, M, l, "mlp_down", false, target_allow_xmx);
+                    }
                 }
             }
             if (opt.tp_size > 1) tp2_allreduce_inplace(d_sub_out, M, D);
@@ -3304,8 +3349,17 @@ struct MuseGlimmerModel::Impl {
                     rt->launch(k_act_quant_i8, (uint32_t)B, 1, 1, 256, 1, 1,
                                mlp_in, d_xi8, d_xsc, d_xgsum, B, D);
                 }
-                launch_linear_bf16(dl.mlp_gate, mlp_in, df.d_mlp_g, B, -1, "df_mlp_g", use_i8);
-                launch_linear_bf16(dl.mlp_up,   mlp_in, df.d_mlp_u, B, -1, "df_mlp_u", use_i8);
+                bool did_df_gu = false;
+                if (B <= 16 && dl.mlp_gate.fmt == MuseQuantFormat::EXL3_MUL1 && dl.mlp_up.fmt == MuseQuantFormat::EXL3_MUL1 &&
+                    dl.mlp_gate.exl3_parts.size() == 1 && dl.mlp_up.exl3_parts.size() == 1 &&
+                    dl.mlp_gate.exl3_parts[0].bits2 == 10 && dl.mlp_up.exl3_parts[0].bits2 == 10) {
+                    did_df_gu = exl3_b10_ha_launch(*rt, exl3_sk, dl.mlp_gate.exl3_parts[0], &dl.mlp_up.exl3_parts[0],
+                                                   mlp_in, d_exl3_a_f16, exl3_a_f16_bytes, df.d_mlp_g, df.d_mlp_u, B, 1);
+                }
+                if (!did_df_gu) {
+                    launch_linear_bf16(dl.mlp_gate, mlp_in, df.d_mlp_g, B, -1, "df_mlp_g", use_i8);
+                    launch_linear_bf16(dl.mlp_up,   mlp_in, df.d_mlp_u, B, -1, "df_mlp_u", use_i8);
+                }
                 rt->launch(k_silu_mul, ceil_div_u32(B * I, 2048), 1, 1, 256, 1, 1,
                            df.d_mlp_g, df.d_mlp_u, df.d_mlp_act, B * I);
                 launch_linear_bf16(dl.mlp_down, df.d_mlp_act, df.d_mlp_out, B, -1, "df_mlp_down", false);
