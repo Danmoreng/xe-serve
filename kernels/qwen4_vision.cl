@@ -254,6 +254,134 @@ kernel void vis_gemm_bf16_bias(
     }
 }
 
+// 3b. Hardware 2D-Block-Read 128x128 XMX BF16 DPAS GEMM + Bias + Epilogue (ZERO SLM, ZERO barriers!)
+//     Supports any K % 16 == 0 (incl. P=1536, D=1152, I=4304, M_in=4608).
+//     Grid: (ceil(N / 128), ceil(M / 128), 1), Local: (128, 1, 1) [8 SGs = 2m x 4n, 64x32 per SG]
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void vis_gemm_bf16_bias_2d(
+    global const ushort* restrict A,    // [M, K] BF16
+    global const ushort* restrict W,    // [N, K] BF16
+    global const ushort* restrict bias, // [N] BF16
+    global ushort*       restrict Y,    // [M, N] BF16
+    const int M,
+    const int N,
+    const int K,
+    const int epilogue
+) {
+    const int wg_x  = (int)get_group_id(0);
+    const int wg_y  = (int)get_group_id(1);
+    const int sg    = (int)get_sub_group_id();       // 0..7
+    const int lane  = (int)get_sub_group_local_id(); // 0..15
+    const int sg_n  = sg & 3;                        // 0..3 (32 cols each = 128)
+    const int sg_m  = sg >> 2;                       // 0..1 (64 rows each = 128)
+    const int n0    = wg_x * 128 + sg_n * 32;
+    const int m0    = wg_y * 128 + sg_m * 64;
+    if (n0 >= N || m0 >= M) return;
+
+    const bool live1 = (n0 + 16 < N);
+    const int  n1_s  = live1 ? (n0 + 16) : n0;
+    const int  k_main = K & ~31;
+
+    if (sg_n == 0 && k_main > 0) {
+        intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)A, K * 2, M, K * 2, (int2)(0, m0));
+        intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)A, K * 2, M, K * 2, (int2)(0, m0 + 32));
+        if (32 < k_main) {
+            intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)A, K * 2, M, K * 2, (int2)(32, m0));
+            intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)A, K * 2, M, K * 2, (int2)(32, m0 + 32));
+        }
+    }
+    if (sg_m == 0 && k_main > 0) {
+        intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)W, K * 2, N, K * 2, (int2)(0, n0));
+        if (live1) intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)W, K * 2, N, K * 2, (int2)(0, n0 + 16));
+        if (32 < k_main) {
+            intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)W, K * 2, N, K * 2, (int2)(16, n0));
+            if (live1) intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)W, K * 2, N, K * 2, (int2)(16, n0 + 16));
+        }
+    }
+
+    float8 c0 = (float8)(0.0f), c1 = (float8)(0.0f), c2 = (float8)(0.0f), c3 = (float8)(0.0f);
+    float8 c4 = (float8)(0.0f), c5 = (float8)(0.0f), c6 = (float8)(0.0f), c7 = (float8)(0.0f);
+    float8 d0 = (float8)(0.0f), d1 = (float8)(0.0f), d2 = (float8)(0.0f), d3 = (float8)(0.0f);
+    float8 d4 = (float8)(0.0f), d5 = (float8)(0.0f), d6 = (float8)(0.0f), d7 = (float8)(0.0f);
+
+    #define VG2_MM(AB, OFF, B0, B1, C, D) { \
+        const short8 _a = as_short8(vload8(0, &(AB)[(OFF)])); \
+        C = intel_sub_group_bf16_bf16_matrix_mad_k16(_a, B0, C); \
+        D = intel_sub_group_bf16_bf16_matrix_mad_k16(_a, B1, D); }
+    #define VG2_GRP(AB, KOFF, B0, B1, A0, A1, A2, A3, E0, E1, E2, E3) \
+        VG2_MM(AB, (KOFF) +  0, B0, B1, A0, E0); \
+        VG2_MM(AB, (KOFF) +  8, B0, B1, A1, E1); \
+        VG2_MM(AB, (KOFF) + 16, B0, B1, A2, E2); \
+        VG2_MM(AB, (KOFF) + 24, B0, B1, A3, E3);
+
+    __attribute__((opencl_unroll_hint(1)))
+    for (int k0 = 0; k0 < k_main; k0 += 32) {
+        if (k0 + 64 < k_main) {
+            if (sg_n == 0) {
+                intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)A, K * 2, M, K * 2, (int2)(k0 + 64, m0));
+                intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)A, K * 2, M, K * 2, (int2)(k0 + 64, m0 + 32));
+            }
+            if (sg_m == 0) {
+                intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)W, K * 2, N, K * 2, (int2)((k0 + 64) >> 1, n0));
+                if (live1) intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)W, K * 2, N, K * 2, (int2)((k0 + 64) >> 1, n0 + 16));
+            }
+        }
+        ushort a0[64], a1[64];
+        uint   w0a[8], w1a[8], w0b[8], w1b[8];
+        intel_sub_group_2d_block_read_16b_32r16x2c((global void*)A, K * 2, M, K * 2, (int2)(k0, m0),      a0);
+        intel_sub_group_2d_block_read_16b_32r16x2c((global void*)A, K * 2, M, K * 2, (int2)(k0, m0 + 32), a1);
+        intel_sub_group_2d_block_read_transpose_32b_16r8x1c((global void*)W, K * 2, N, K * 2, (int2)(k0 >> 1,       n0),   w0a);
+        intel_sub_group_2d_block_read_transpose_32b_16r8x1c((global void*)W, K * 2, N, K * 2, (int2)(k0 >> 1,       n1_s), w1a);
+        const int8 ba0 = as_int8(vload8(0, w0a)), ba1 = as_int8(vload8(0, w1a));
+        VG2_GRP(a0, 0, ba0, ba1, c0, c1, c2, c3, d0, d1, d2, d3);
+        intel_sub_group_2d_block_read_transpose_32b_16r8x1c((global void*)W, K * 2, N, K * 2, (int2)((k0 >> 1) + 8, n0),   w0b);
+        intel_sub_group_2d_block_read_transpose_32b_16r8x1c((global void*)W, K * 2, N, K * 2, (int2)((k0 >> 1) + 8, n1_s), w1b);
+        VG2_GRP(a1, 0, ba0, ba1, c4, c5, c6, c7, d4, d5, d6, d7);
+        const int8 bb0 = as_int8(vload8(0, w0b)), bb1 = as_int8(vload8(0, w1b));
+        VG2_GRP(a0, 32, bb0, bb1, c0, c1, c2, c3, d0, d1, d2, d3);
+        VG2_GRP(a1, 32, bb0, bb1, c4, c5, c6, c7, d4, d5, d6, d7);
+    }
+
+    if (k_main < K) {
+        ushort t0[16], t1[16], t2[16], t3[16];
+        uint   w0t[8], w1t[8];
+        intel_sub_group_2d_block_read_16b_16r16x1c((global void*)A, K * 2, M, K * 2, (int2)(k_main, m0 +  0), t0);
+        intel_sub_group_2d_block_read_16b_16r16x1c((global void*)A, K * 2, M, K * 2, (int2)(k_main, m0 + 16), t1);
+        intel_sub_group_2d_block_read_16b_16r16x1c((global void*)A, K * 2, M, K * 2, (int2)(k_main, m0 + 32), t2);
+        intel_sub_group_2d_block_read_16b_16r16x1c((global void*)A, K * 2, M, K * 2, (int2)(k_main, m0 + 48), t3);
+        intel_sub_group_2d_block_read_transpose_32b_16r8x1c((global void*)W, K * 2, N, K * 2, (int2)(k_main >> 1, n0),   w0t);
+        intel_sub_group_2d_block_read_transpose_32b_16r8x1c((global void*)W, K * 2, N, K * 2, (int2)(k_main >> 1, n1_s), w1t);
+        const int8 bt0 = as_int8(vload8(0, w0t)), bt1 = as_int8(vload8(0, w1t));
+        VG2_MM(t0, 0, bt0, bt1, c0, d0); VG2_MM(t0, 8, bt0, bt1, c1, d1);
+        VG2_MM(t1, 0, bt0, bt1, c2, d2); VG2_MM(t1, 8, bt0, bt1, c3, d3);
+        VG2_MM(t2, 0, bt0, bt1, c4, d4); VG2_MM(t2, 8, bt0, bt1, c5, d5);
+        VG2_MM(t3, 0, bt0, bt1, c6, d6); VG2_MM(t3, 8, bt0, bt1, c7, d7);
+    }
+    #undef VG2_GRP
+    #undef VG2_MM
+
+    const int col0 = n0 + lane;
+    const int col1 = n0 + 16 + lane;
+    const bool ok0 = (col0 < N);
+    const bool ok1 = (col1 < N);
+    const float bv0 = ok0 ? bf16_to_f32(bias[col0]) : 0.0f;
+    const float bv1 = ok1 ? bf16_to_f32(bias[col1]) : 0.0f;
+
+    #define VG2_ST(C, D, ROFF) { \
+        _Pragma("unroll") \
+        for (int _r = 0; _r < 8; ++_r) { \
+            const int _gm = m0 + (ROFF) + _r; \
+            if (_gm < M) { \
+                if (ok0) vis_gemm_store(Y + (long)_gm * N + col0, (C)[_r] + bv0, epilogue); \
+                if (ok1) vis_gemm_store(Y + (long)_gm * N + col1, (D)[_r] + bv1, epilogue); \
+            } \
+        } \
+    }
+    VG2_ST(c0, d0,  0); VG2_ST(c1, d1,  8); VG2_ST(c2, d2, 16); VG2_ST(c3, d3, 24);
+    VG2_ST(c4, d4, 32); VG2_ST(c5, d5, 40); VG2_ST(c6, d6, 48); VG2_ST(c7, d7, 56);
+    #undef VG2_ST
+}
+
 // 5. Axial 2D RoPE on Q and K + split QKV [N, 3, 16, 72] -> head-major Q, K, V [16, N, 72]
 //    Grid: (16, N, 1), Local: (64, 1, 1) (lanes 0..35 active: pair (lid, lid+36))
 __attribute__((intel_reqd_sub_group_size(16)))
@@ -415,13 +543,107 @@ kernel void vis_pv_xmx_bf16_single(global const ushort* probabilities, global co
     }
 }
 
-// 6b. Fused Single-Launch XMX Online-Softmax Bidirectional FlashAttention (D = 72, padded stride 96)
-//     Replaces 3 * ceil(N/64) host-looped launches per ViT block (5,184-20,736 launches/image) with
-//     1 single launch per block (27 launches/image), zero N x N DRAM score/prob traffic, ~10.2 KiB SLM,
-//     and <= 130 GRFs (0 B spill at 256-GRF on bmg_g21 & bmg_g31).
+// 6b. Fused Single-Launch XMX Online-Softmax Bidirectional FlashAttention (D = 72, padded stride 96, 64 queries/WG)
 //     Grid: (ceil(N / 64), heads, 1), Local: (128, 1, 1) [8 SGs x 8 query rows/SG = 64 queries/WG]
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void vis_sdpa_xmx_bf16(
+    global const ushort* restrict Q,
+    global const ushort* restrict K,
+    global const ushort* restrict V,
+    global ushort*       restrict out,
+    const int N,
+    const int padded_n,
+    const int heads
+) {
+    const int q_wg  = (int)get_group_id(0) * 64;
+    const int head  = (int)get_group_id(1);
+    const int sg    = (int)get_sub_group_id();
+    const int lane  = (int)get_sub_group_local_id();
+    const int q_sg  = q_wg + sg * 8;
+    if (q_sg >= N) return;
+
+    global const ushort* q_head = Q + (long)head * N * 96;
+    global const ushort* k_head = K + (long)head * N * 96;
+    global const ushort* v_head = V + (long)head * 96 * padded_n;
+
+    ushort qb0[8], qb1[8], qb2[8], qb3[8], qb4[8];
+    intel_sub_group_2d_block_read_16b_8r16x1c((global void*)q_head, 96 * 2, N, 96 * 2, (int2)( 0, q_sg), qb0);
+    intel_sub_group_2d_block_read_16b_8r16x1c((global void*)q_head, 96 * 2, N, 96 * 2, (int2)(16, q_sg), qb1);
+    intel_sub_group_2d_block_read_16b_8r16x1c((global void*)q_head, 96 * 2, N, 96 * 2, (int2)(32, q_sg), qb2);
+    intel_sub_group_2d_block_read_16b_8r16x1c((global void*)q_head, 96 * 2, N, 96 * 2, (int2)(48, q_sg), qb3);
+    intel_sub_group_2d_block_read_16b_8r16x1c((global void*)q_head, 96 * 2, N, 96 * 2, (int2)(64, q_sg), qb4);
+    const short8 qa0 = as_short8(vload8(0, qb0)), qa1 = as_short8(vload8(0, qb1));
+    const short8 qa2 = as_short8(vload8(0, qb2)), qa3 = as_short8(vload8(0, qb3));
+    const short8 qa4 = as_short8(vload8(0, qb4));
+
+    float8 o0 = (float8)(0.0f), o1 = (float8)(0.0f), o2 = (float8)(0.0f), o3 = (float8)(0.0f), o4 = (float8)(0.0f);
+    float8 mv = (float8)(-INFINITY), lv = (float8)(0.0f);
+    const float scale_log2 = 0.1178511301977579f * 1.4426950408889634f;
+    const int k_pitch = 96 * 2;
+    const int v_pitch = padded_n * 2;
+
+    __attribute__((opencl_unroll_hint(1)))
+    for (int k_base = 0; k_base < N; k_base += 16) {
+        float8 sv = (float8)(0.0f);
+        #define VIS_QK8(QA, DOFF_U32) do {                                                                             \
+            uint _k[8];                                                                                                \
+            intel_sub_group_2d_block_read_transpose_32b_16r8x1c((global void*)k_head, k_pitch, N, k_pitch,             \
+                                                                (int2)((DOFF_U32), k_base), _k);                       \
+            sv = intel_sub_group_bf16_bf16_matrix_mad_k16((QA), as_int8(vload8(0, _k)), sv);                           \
+        } while (0)
+        VIS_QK8(qa0, 0); VIS_QK8(qa1, 8); VIS_QK8(qa2, 16); VIS_QK8(qa3, 24); VIS_QK8(qa4, 32);
+        #undef VIS_QK8
+
+        const int valid = (k_base + lane) < N;
+        short8 pa;
+        #define VIS_SM8(COMP) do {                                                                       \
+            const float _s  = valid ? (sv.COMP * scale_log2) : -INFINITY;                                \
+            const float _rm = sub_group_reduce_max(_s);                                                  \
+            const float _mn = fmax(mv.COMP, _rm);                                                        \
+            const float _al = (mv.COMP > -1e30f) ? native_exp2(mv.COMP - _mn) : 0.0f;                    \
+            const float _p  = valid ? native_exp2(_s - _mn) : 0.0f;                                      \
+            lv.COMP = fma(lv.COMP, _al, sub_group_reduce_add(_p));                                       \
+            mv.COMP = _mn;                                                                               \
+            o0.COMP *= _al; o1.COMP *= _al; o2.COMP *= _al; o3.COMP *= _al; o4.COMP *= _al;              \
+            pa.COMP = (short)f32_to_bf16(_p);                                                            \
+        } while (0)
+        VIS_SM8(s0); VIS_SM8(s1); VIS_SM8(s2); VIS_SM8(s3);
+        VIS_SM8(s4); VIS_SM8(s5); VIS_SM8(s6); VIS_SM8(s7);
+        #undef VIS_SM8
+
+        const int kb_u32 = k_base >> 1;
+        #define VIS_PV8(OA, DOFF) do {                                                                                 \
+            uint _v[8];                                                                                                \
+            intel_sub_group_2d_block_read_transpose_32b_16r8x1c((global void*)v_head, v_pitch, 96, v_pitch,            \
+                                                                (int2)(kb_u32, (DOFF)), _v);                           \
+            (OA) = intel_sub_group_bf16_bf16_matrix_mad_k16(pa, as_int8(vload8(0, _v)), (OA));                         \
+        } while (0)
+        VIS_PV8(o0, 0); VIS_PV8(o1, 16); VIS_PV8(o2, 32); VIS_PV8(o3, 48); VIS_PV8(o4, 64);
+        #undef VIS_PV8
+    }
+
+    #define VIS_ST8(R_OFF, COMP) do {                                                                    \
+        const int _qr = q_sg + (R_OFF);                                                                  \
+        if (_qr < N) {                                                                                   \
+            const float _inv_l = 1.0f / lv.COMP;                                                         \
+            global ushort* _dst = out + ((long)_qr * heads + head) * 72;                                 \
+            _dst[0  + lane] = f32_to_bf16(o0.COMP * _inv_l);                                             \
+            _dst[16 + lane] = f32_to_bf16(o1.COMP * _inv_l);                                             \
+            _dst[32 + lane] = f32_to_bf16(o2.COMP * _inv_l);                                             \
+            _dst[48 + lane] = f32_to_bf16(o3.COMP * _inv_l);                                             \
+            if (lane < 8) _dst[64 + lane] = f32_to_bf16(o4.COMP * _inv_l);                               \
+        }                                                                                                \
+    } while (0)
+    VIS_ST8(0, s0); VIS_ST8(1, s1); VIS_ST8(2, s2); VIS_ST8(3, s3);
+    VIS_ST8(4, s4); VIS_ST8(5, s5); VIS_ST8(6, s6); VIS_ST8(7, s7);
+    #undef VIS_ST8
+}
+
+// 6c. Fused Single-Launch XMX Online-Softmax Bidirectional FlashAttention (D = 72, padded stride 96, 128 queries/WG)
+//     Zero-SLM, zero-barrier hardware 2D-block-read K/V + hardware native_exp2 SFU softmax + 16 Q-rows/SG (2x K/V reuse)!
+//     Grid: (ceil(N / 128), heads, 1), Local: (128, 1, 1) [8 SGs x 16 query rows/SG = 128 queries/WG]
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void vis_sdpa_xmx_q128_bf16(
     global const ushort* restrict Q,        // [heads, N, 96] BF16 (cols 72..95 zeroed)
     global const ushort* restrict K,        // [heads, N, 96] BF16 (cols 72..95 zeroed)
     global const ushort* restrict V,        // [heads, 96, padded_n] BF16 (k >= N zeroed)
@@ -430,187 +652,133 @@ kernel void vis_sdpa_xmx_bf16(
     const int padded_n,
     const int heads
 ) {
-    const int q_wg  = (int)get_group_id(0) * 64;
+    const int q_wg  = (int)get_group_id(0) * 128;
     const int head  = (int)get_group_id(1);
-    const int lid   = (int)get_local_id(0);  // 0..127
-    const int sg    = lid >> 4;              // 0..7
-    const int lane  = lid & 15;              // 0..15
-    const int q_sg  = q_wg + sg * 8;
+    const int sg    = (int)get_sub_group_id();       // 0..7
+    const int lane  = (int)get_sub_group_local_id(); // 0..15
+    const int q_sg0 = q_wg + sg * 16;
+    const int q_sg1 = q_sg0 + 8;
+    if (q_sg0 >= N) return;
 
     global const ushort* q_head = Q + (long)head * N * 96;
     global const ushort* k_head = K + (long)head * N * 96;
     global const ushort* v_head = V + (long)head * 96 * padded_n;
 
-    // Preload this SG's 8 query rows across D = 72 (5 x 16 = 80 cols; cols 72..79 are zero in Q)
-    #define VIS_LOAD_Q8(DST, KOFF) do {                                                          \
-        const int _c = (KOFF) + lane;                                                            \
-        (DST) = (short8)(                                                                        \
-            (q_sg + 0 < N) ? (short)q_head[(long)(q_sg + 0) * 96 + _c] : (short)0,               \
-            (q_sg + 1 < N) ? (short)q_head[(long)(q_sg + 1) * 96 + _c] : (short)0,               \
-            (q_sg + 2 < N) ? (short)q_head[(long)(q_sg + 2) * 96 + _c] : (short)0,               \
-            (q_sg + 3 < N) ? (short)q_head[(long)(q_sg + 3) * 96 + _c] : (short)0,               \
-            (q_sg + 4 < N) ? (short)q_head[(long)(q_sg + 4) * 96 + _c] : (short)0,               \
-            (q_sg + 5 < N) ? (short)q_head[(long)(q_sg + 5) * 96 + _c] : (short)0,               \
-            (q_sg + 6 < N) ? (short)q_head[(long)(q_sg + 6) * 96 + _c] : (short)0,               \
-            (q_sg + 7 < N) ? (short)q_head[(long)(q_sg + 7) * 96 + _c] : (short)0);              \
-    } while (0)
-    short8 qa0, qa1, qa2, qa3, qa4;
-    VIS_LOAD_Q8(qa0, 0);
-    VIS_LOAD_Q8(qa1, 16);
-    VIS_LOAD_Q8(qa2, 32);
-    VIS_LOAD_Q8(qa3, 48);
-    VIS_LOAD_Q8(qa4, 64);
-    #undef VIS_LOAD_Q8
+    float8 oa0 = (float8)(0.0f), oa1 = (float8)(0.0f), oa2 = (float8)(0.0f), oa3 = (float8)(0.0f), oa4 = (float8)(0.0f);
+    float8 ob0 = (float8)(0.0f), ob1 = (float8)(0.0f), ob2 = (float8)(0.0f), ob3 = (float8)(0.0f), ob4 = (float8)(0.0f);
+    float8 ma = (float8)(-INFINITY), mb = (float8)(-INFINITY);
+    float8 la = (float8)(0.0f),      lb = (float8)(0.0f);
 
-    // Bank-conflict-free SLM tiles for BK = 32 keys (~10.2 KiB total)
-    local uint K_slm[40][33]; // [40 BF16-pairs (80 dims)][32 keys + 1 pad]
-    local uint V_slm[16][81]; // [16 key-pairs (32 keys)][80 dims + 1 pad]
+    const float scale_log2 = 0.1178511301977579f * 1.4426950408889634f;
+    const int k_pitch = 96 * 2;
+    const int v_pitch = padded_n * 2;
 
-    float8 o0 = (float8)(0.0f), o1 = (float8)(0.0f), o2 = (float8)(0.0f), o3 = (float8)(0.0f), o4 = (float8)(0.0f);
-    float m0 = -INFINITY, m1 = -INFINITY, m2 = -INFINITY, m3 = -INFINITY;
-    float m4 = -INFINITY, m5 = -INFINITY, m6 = -INFINITY, m7 = -INFINITY;
-    float l0 = 0.0f, l1 = 0.0f, l2 = 0.0f, l3 = 0.0f;
-    float l4 = 0.0f, l5 = 0.0f, l6 = 0.0f, l7 = 0.0f;
-
-    const int k_loc  = lid >> 2; // 0..31
-    const int v_base = lid & 3;  // 0..3
-    const float inv_sqrt_d = 0.1178511301977579f;
-
-    for (int k_base = 0; k_base < N; k_base += 32) {
-        // Cooperative coalesced uint4 load of K[k_base..k_base+31, 0..79]
-        const int gk = k_base + k_loc;
-        global const uint4* krow = (global const uint4*)(k_head + (long)gk * 96);
-        #pragma unroll
-        for (int c = 0; c < 3; ++c) {
-            const int v4 = v_base + c * 4;
-            if (v4 < 10) {
-                const uint4 kv = (gk < N) ? krow[v4] : (uint4)(0u);
-                const int p = v4 * 4;
-                K_slm[p + 0][k_loc] = kv.x;
-                K_slm[p + 1][k_loc] = kv.y;
-                K_slm[p + 2][k_loc] = kv.z;
-                K_slm[p + 3][k_loc] = kv.w;
-            }
+    __attribute__((opencl_unroll_hint(1)))
+    for (int k_base = 0; k_base < N; k_base += 16) {
+        if (k_base + 32 < N) {
+            intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)k_head, k_pitch, N, k_pitch, (int2)(0, k_base + 32));
+            intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)k_head, k_pitch, N, k_pitch, (int2)(16, k_base + 32));
         }
-        // Cooperative coalesced uint4 load of V[0..79, k_base..k_base+31] (already VNNI-paired along K!)
-        #pragma unroll
-        for (int c = 0; c < 3; ++c) {
-            const int dd = k_loc + c * 32;
-            if (dd < 80) {
-                const uint4 vv = (dd < 72)
-                    ? ((global const uint4*)(v_head + (long)dd * padded_n + k_base))[v_base]
-                    : (uint4)(0u);
-                const int kp = v_base * 4;
-                V_slm[kp + 0][dd] = vv.x;
-                V_slm[kp + 1][dd] = vv.y;
-                V_slm[kp + 2][dd] = vv.z;
-                V_slm[kp + 3][dd] = vv.w;
-            }
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
 
-        // Q @ K^T via BF16 XMX DPAS -> s_lo (keys k_base+0..15), s_hi (keys k_base+16..31)
-        float8 s_lo = (float8)(0.0f);
-        float8 s_hi = (float8)(0.0f);
-        #define VIS_QK_STEP(QA, KB) do {                                                         \
-            const int _p = (KB) * 8;                                                             \
-            const int8 _bl = (int8)(                                                             \
-                as_int(K_slm[_p + 0][lane]),      as_int(K_slm[_p + 1][lane]),                   \
-                as_int(K_slm[_p + 2][lane]),      as_int(K_slm[_p + 3][lane]),                   \
-                as_int(K_slm[_p + 4][lane]),      as_int(K_slm[_p + 5][lane]),                   \
-                as_int(K_slm[_p + 6][lane]),      as_int(K_slm[_p + 7][lane]));                  \
-            s_lo = intel_sub_group_bf16_bf16_matrix_mad_k16((QA), _bl, s_lo);                    \
-            const int8 _bh = (int8)(                                                             \
-                as_int(K_slm[_p + 0][16 + lane]), as_int(K_slm[_p + 1][16 + lane]),              \
-                as_int(K_slm[_p + 2][16 + lane]), as_int(K_slm[_p + 3][16 + lane]),              \
-                as_int(K_slm[_p + 4][16 + lane]), as_int(K_slm[_p + 5][16 + lane]),              \
-                as_int(K_slm[_p + 6][16 + lane]), as_int(K_slm[_p + 7][16 + lane]));             \
-            s_hi = intel_sub_group_bf16_bf16_matrix_mad_k16((QA), _bh, s_hi);                    \
+        // Q[16x72] (L1-resident) @ K[16x72]^T -> sa (rows 0..7), sb (rows 8..15), reusing each K tile 2x!
+        float8 sa = (float8)(0.0f);
+        float8 sb = (float8)(0.0f);
+        #define VIS_QK16(DOFF_U16, DOFF_U32) do {                                                                      \
+            ushort _q[16];                                                                                             \
+            uint   _k[8];                                                                                              \
+            intel_sub_group_2d_block_read_16b_16r16x1c((global void*)q_head, k_pitch, N, k_pitch,                      \
+                                                       (int2)((DOFF_U16), q_sg0), _q);                                 \
+            intel_sub_group_2d_block_read_transpose_32b_16r8x1c((global void*)k_head, k_pitch, N, k_pitch,             \
+                                                                (int2)((DOFF_U32), k_base), _k);                       \
+            const int8 _bk = as_int8(vload8(0, _k));                                                                   \
+            sa = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, _q)), _bk, sa);                          \
+            sb = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(1, _q)), _bk, sb);                          \
         } while (0)
-        VIS_QK_STEP(qa0, 0);
-        VIS_QK_STEP(qa1, 1);
-        VIS_QK_STEP(qa2, 2);
-        VIS_QK_STEP(qa3, 3);
-        VIS_QK_STEP(qa4, 4);
-        #undef VIS_QK_STEP
+        VIS_QK16( 0,  0);
+        VIS_QK16(16,  8);
+        VIS_QK16(32, 16);
+        VIS_QK16(48, 24);
+        VIS_QK16(64, 32);
+        #undef VIS_QK16
 
-        // Online softmax update + rescale O + pack BF16 P tiles for P @ V DPAS
-        const int valid_lo = (k_base + lane) < N;
-        const int valid_hi = (k_base + 16 + lane) < N;
-        short8 pa_lo, pa_hi;
-        #define VIS_SOFTMAX_ROW(COMP, MVAR, LVAR) do {                                           \
-            const float _sl = valid_lo ? (s_lo.COMP * inv_sqrt_d) : -INFINITY;                   \
-            const float _sh = valid_hi ? (s_hi.COMP * inv_sqrt_d) : -INFINITY;                   \
-            const float _rm = fmax(sub_group_reduce_max(_sl), sub_group_reduce_max(_sh));        \
-            const float _mn = fmax((MVAR), _rm);                                                 \
-            const float _al = ((MVAR) > -1e30f) ? exp((MVAR) - _mn) : 0.0f;                      \
-            const float _pl = valid_lo ? exp(_sl - _mn) : 0.0f;                                  \
-            const float _ph = valid_hi ? exp(_sh - _mn) : 0.0f;                                  \
-            const float _tl = sub_group_reduce_add(_pl) + sub_group_reduce_add(_ph);             \
-            (LVAR) = fma((LVAR), _al, _tl);                                                      \
-            (MVAR) = _mn;                                                                        \
-            o0.COMP *= _al; o1.COMP *= _al; o2.COMP *= _al; o3.COMP *= _al; o4.COMP *= _al;      \
-            pa_lo.COMP = (short)f32_to_bf16(_pl);                                                \
-            pa_hi.COMP = (short)f32_to_bf16(_ph);                                                \
+        const int valid = (k_base + lane) < N;
+        short8 pa, pb;
+        #define VIS_SM16(COMP, SV, MV, LV, O0, O1, O2, O3, O4, PV) do {                                  \
+            const float _s  = valid ? ((SV).COMP * scale_log2) : -INFINITY;                              \
+            const float _rm = sub_group_reduce_max(_s);                                                  \
+            const float _mn = fmax((MV).COMP, _rm);                                                      \
+            const float _al = ((MV).COMP > -1e30f) ? native_exp2((MV).COMP - _mn) : 0.0f;                \
+            const float _p  = valid ? native_exp2(_s - _mn) : 0.0f;                                      \
+            (LV).COMP = fma((LV).COMP, _al, sub_group_reduce_add(_p));                                   \
+            (MV).COMP = _mn;                                                                             \
+            (O0).COMP *= _al; (O1).COMP *= _al; (O2).COMP *= _al; (O3).COMP *= _al; (O4).COMP *= _al;    \
+            (PV).COMP = (short)f32_to_bf16(_p);                                                          \
         } while (0)
-        VIS_SOFTMAX_ROW(s0, m0, l0);
-        VIS_SOFTMAX_ROW(s1, m1, l1);
-        VIS_SOFTMAX_ROW(s2, m2, l2);
-        VIS_SOFTMAX_ROW(s3, m3, l3);
-        VIS_SOFTMAX_ROW(s4, m4, l4);
-        VIS_SOFTMAX_ROW(s5, m5, l5);
-        VIS_SOFTMAX_ROW(s6, m6, l6);
-        VIS_SOFTMAX_ROW(s7, m7, l7);
-        #undef VIS_SOFTMAX_ROW
+        VIS_SM16(s0, sa, ma, la, oa0, oa1, oa2, oa3, oa4, pa);
+        VIS_SM16(s1, sa, ma, la, oa0, oa1, oa2, oa3, oa4, pa);
+        VIS_SM16(s2, sa, ma, la, oa0, oa1, oa2, oa3, oa4, pa);
+        VIS_SM16(s3, sa, ma, la, oa0, oa1, oa2, oa3, oa4, pa);
+        VIS_SM16(s4, sa, ma, la, oa0, oa1, oa2, oa3, oa4, pa);
+        VIS_SM16(s5, sa, ma, la, oa0, oa1, oa2, oa3, oa4, pa);
+        VIS_SM16(s6, sa, ma, la, oa0, oa1, oa2, oa3, oa4, pa);
+        VIS_SM16(s7, sa, ma, la, oa0, oa1, oa2, oa3, oa4, pa);
+        VIS_SM16(s0, sb, mb, lb, ob0, ob1, ob2, ob3, ob4, pb);
+        VIS_SM16(s1, sb, mb, lb, ob0, ob1, ob2, ob3, ob4, pb);
+        VIS_SM16(s2, sb, mb, lb, ob0, ob1, ob2, ob3, ob4, pb);
+        VIS_SM16(s3, sb, mb, lb, ob0, ob1, ob2, ob3, ob4, pb);
+        VIS_SM16(s4, sb, mb, lb, ob0, ob1, ob2, ob3, ob4, pb);
+        VIS_SM16(s5, sb, mb, lb, ob0, ob1, ob2, ob3, ob4, pb);
+        VIS_SM16(s6, sb, mb, lb, ob0, ob1, ob2, ob3, ob4, pb);
+        VIS_SM16(s7, sb, mb, lb, ob0, ob1, ob2, ob3, ob4, pb);
+        #undef VIS_SM16
 
-        // P @ V via BF16 XMX DPAS across 5 x 16 = 80 output columns
-        #define VIS_PV_STEP(OACC, DOFF) do {                                                     \
-            const int _d = (DOFF) + lane;                                                        \
-            const int8 _vl = (int8)(                                                             \
-                as_int(V_slm[0][_d]), as_int(V_slm[1][_d]),                                      \
-                as_int(V_slm[2][_d]), as_int(V_slm[3][_d]),                                      \
-                as_int(V_slm[4][_d]), as_int(V_slm[5][_d]),                                      \
-                as_int(V_slm[6][_d]), as_int(V_slm[7][_d]));                                     \
-            (OACC) = intel_sub_group_bf16_bf16_matrix_mad_k16(pa_lo, _vl, (OACC));               \
-            const int8 _vh = (int8)(                                                             \
-                as_int(V_slm[8][_d]),  as_int(V_slm[9][_d]),                                     \
-                as_int(V_slm[10][_d]), as_int(V_slm[11][_d]),                                    \
-                as_int(V_slm[12][_d]), as_int(V_slm[13][_d]),                                    \
-                as_int(V_slm[14][_d]), as_int(V_slm[15][_d]));                                   \
-            (OACC) = intel_sub_group_bf16_bf16_matrix_mad_k16(pa_hi, _vh, (OACC));               \
+        // P[16x16] @ V[16x72], reusing each V tile 2x!
+        const int kb_u32 = k_base >> 1;
+        #define VIS_PV16(OA, OB, DOFF) do {                                                                            \
+            uint _v[8];                                                                                                \
+            intel_sub_group_2d_block_read_transpose_32b_16r8x1c((global void*)v_head, v_pitch, 96, v_pitch,            \
+                                                                (int2)(kb_u32, (DOFF)), _v);                           \
+            const int8 _bv = as_int8(vload8(0, _v));                                                                   \
+            (OA) = intel_sub_group_bf16_bf16_matrix_mad_k16(pa, _bv, (OA));                                            \
+            (OB) = intel_sub_group_bf16_bf16_matrix_mad_k16(pb, _bv, (OB));                                            \
         } while (0)
-        VIS_PV_STEP(o0, 0);
-        VIS_PV_STEP(o1, 16);
-        VIS_PV_STEP(o2, 32);
-        VIS_PV_STEP(o3, 48);
-        VIS_PV_STEP(o4, 64);
-        #undef VIS_PV_STEP
-
-        barrier(CLK_LOCAL_MEM_FENCE);
+        VIS_PV16(oa0, ob0,  0);
+        VIS_PV16(oa1, ob1, 16);
+        VIS_PV16(oa2, ob2, 32);
+        VIS_PV16(oa3, ob3, 48);
+        VIS_PV16(oa4, ob4, 64);
+        #undef VIS_PV16
     }
 
-    // Final normalization and BF16 output store to out[q, head, 0..71]
-    #define VIS_STORE_ROW(R_OFF, COMP, LVAR) do {                                                \
-        const int _qr = q_sg + (R_OFF);                                                          \
+    #define VIS_STORE16(QBASE, R_OFF, COMP, LV, O0, O1, O2, O3, O4) do {                         \
+        const int _qr = (QBASE) + (R_OFF);                                                       \
         if (_qr < N) {                                                                           \
-            const float _inv_l = 1.0f / (LVAR);                                                  \
+            const float _inv_l = 1.0f / (LV).COMP;                                               \
             global ushort* _dst = out + ((long)_qr * heads + head) * 72;                         \
-            _dst[0  + lane] = f32_to_bf16(o0.COMP * _inv_l);                                     \
-            _dst[16 + lane] = f32_to_bf16(o1.COMP * _inv_l);                                     \
-            _dst[32 + lane] = f32_to_bf16(o2.COMP * _inv_l);                                     \
-            _dst[48 + lane] = f32_to_bf16(o3.COMP * _inv_l);                                     \
-            if (lane < 8) _dst[64 + lane] = f32_to_bf16(o4.COMP * _inv_l);                       \
+            _dst[0  + lane] = f32_to_bf16((O0).COMP * _inv_l);                                   \
+            _dst[16 + lane] = f32_to_bf16((O1).COMP * _inv_l);                                   \
+            _dst[32 + lane] = f32_to_bf16((O2).COMP * _inv_l);                                   \
+            _dst[48 + lane] = f32_to_bf16((O3).COMP * _inv_l);                                   \
+            if (lane < 8) _dst[64 + lane] = f32_to_bf16((O4).COMP * _inv_l);                     \
         }                                                                                        \
     } while (0)
-    VIS_STORE_ROW(0, s0, l0);
-    VIS_STORE_ROW(1, s1, l1);
-    VIS_STORE_ROW(2, s2, l2);
-    VIS_STORE_ROW(3, s3, l3);
-    VIS_STORE_ROW(4, s4, l4);
-    VIS_STORE_ROW(5, s5, l5);
-    VIS_STORE_ROW(6, s6, l6);
-    VIS_STORE_ROW(7, s7, l7);
-    #undef VIS_STORE_ROW
+    VIS_STORE16(q_sg0, 0, s0, la, oa0, oa1, oa2, oa3, oa4);
+    VIS_STORE16(q_sg0, 1, s1, la, oa0, oa1, oa2, oa3, oa4);
+    VIS_STORE16(q_sg0, 2, s2, la, oa0, oa1, oa2, oa3, oa4);
+    VIS_STORE16(q_sg0, 3, s3, la, oa0, oa1, oa2, oa3, oa4);
+    VIS_STORE16(q_sg0, 4, s4, la, oa0, oa1, oa2, oa3, oa4);
+    VIS_STORE16(q_sg0, 5, s5, la, oa0, oa1, oa2, oa3, oa4);
+    VIS_STORE16(q_sg0, 6, s6, la, oa0, oa1, oa2, oa3, oa4);
+    VIS_STORE16(q_sg0, 7, s7, la, oa0, oa1, oa2, oa3, oa4);
+    VIS_STORE16(q_sg1, 0, s0, lb, ob0, ob1, ob2, ob3, ob4);
+    VIS_STORE16(q_sg1, 1, s1, lb, ob0, ob1, ob2, ob3, ob4);
+    VIS_STORE16(q_sg1, 2, s2, lb, ob0, ob1, ob2, ob3, ob4);
+    VIS_STORE16(q_sg1, 3, s3, lb, ob0, ob1, ob2, ob3, ob4);
+    VIS_STORE16(q_sg1, 4, s4, lb, ob0, ob1, ob2, ob3, ob4);
+    VIS_STORE16(q_sg1, 5, s5, lb, ob0, ob1, ob2, ob3, ob4);
+    VIS_STORE16(q_sg1, 6, s6, lb, ob0, ob1, ob2, ob3, ob4);
+    VIS_STORE16(q_sg1, 7, s7, lb, ob0, ob1, ob2, ob3, ob4);
+    #undef VIS_STORE16
 }
 
 // 7. Qwen4 QSA FullAttn QKV+Gate split + (1+w) QK-RMSNorm + Interleaved 3D M-RoPE [11, 11, 10] + KV Store
@@ -837,4 +1005,267 @@ kernel void qwen4_qsa_indexer_pool_mrope_bf16(
     global ushort* dst = k_pool + (long)g * 128;
     dst[idx0] = f32_to_bf16(y0);
     dst[idx1] = f32_to_bf16(y1);
+}
+
+// =========================================================================
+// Fast CUA Vision Kernels: GPU Patchify, 32x32 Dirty-Tile Diff, Sparse ViT
+// =========================================================================
+
+// 9. GPU RGB24/RGBX32/BGRX32 -> [N, 1536] BF16 patch pack in exact 2x2 merger order.
+//    Bit-exact with CPU vision::build_vision_patches_bf16().
+//    fmt: 0 = RGB24 (3 Bpp), 1 = RGBX32 (4 Bpp), 2 = BGRX32 (4 Bpp).
+//    Grid: (N, 1, 1), Local: (256, 1, 1) [1 work-item per pixel in 16x16 patch]
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void vis_rgb_to_patches_bf16(
+    global const uchar* restrict img,
+    global ushort*      restrict out_patches, // [N, 1536] BF16
+    const int N,
+    const int grid_w,
+    const int stride_bytes,
+    const int fmt
+) {
+    const int p   = (int)get_group_id(0);
+    const int lid = (int)get_local_id(0); // 0..255
+    if (p >= N) return;
+
+    const int blocks_w = grid_w >> 1;
+    const int mw  = p & 1;
+    const int mh  = (p >> 1) & 1;
+    const int blk = p >> 2;
+    const int bw  = blk % blocks_w;
+    const int bh  = blk / blocks_w;
+    const int y0  = ((bh << 1) + mh) << 4;
+    const int x0  = ((bw << 1) + mw) << 4;
+
+    const int py = lid >> 4;
+    const int px = lid & 15;
+    const int ch = (fmt == 0) ? 3 : 4;
+    const long soff = (long)(y0 + py) * (long)stride_bytes + (long)(x0 + px) * (long)ch;
+
+    const uchar r = (fmt == 2) ? img[soff + 2] : img[soff + 0];
+    const uchar g = img[soff + 1];
+    const uchar b = (fmt == 2) ? img[soff + 0] : img[soff + 2];
+
+    const float inv255 = 1.0f / 255.0f;
+    const ushort br = f32_to_bf16(((float)r * inv255 - 0.5f) * 2.0f);
+    const ushort bg = f32_to_bf16(((float)g * inv255 - 0.5f) * 2.0f);
+    const ushort bb = f32_to_bf16(((float)b * inv255 - 0.5f) * 2.0f);
+
+    global ushort* dst = out_patches + (long)p * 1536;
+    const int pix = (py << 4) + px;
+    dst[0 * 256 + pix] = br;
+    dst[1 * 256 + pix] = br;
+    dst[2 * 256 + pix] = bg;
+    dst[3 * 256 + pix] = bg;
+    dst[4 * 256 + pix] = bb;
+    dst[5 * 256 + pix] = bb;
+}
+
+// 10. GPU 32x32 super-patch dirty-tile detector comparing cur_img vs prev_img.
+//     Writes tile_dirty[bh * blocks_w + bw] = 1 when L1 RGB sum across 1024 pixels > thresh_l1_sum.
+//     Grid: (blocks_w, blocks_h, 1), Local: (256, 1, 1)
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void vis_diff_tiles_32x32(
+    global const uchar* restrict cur_img,
+    global const uchar* restrict prev_img,
+    global uchar*       restrict tile_dirty, // [blocks_h * blocks_w]
+    const int blocks_w,
+    const int blocks_h,
+    const int stride_bytes,
+    const int fmt,
+    const int thresh_l1_sum
+) {
+    const int bw = (int)get_group_id(0);
+    const int bh = (int)get_group_id(1);
+    if (bw >= blocks_w || bh >= blocks_h) return;
+
+    const int lid  = (int)get_local_id(0); // 0..255
+    const int sg   = lid >> 4;             // 0..15
+    const int lane = lid & 15;             // 0..15
+    local uint sg_sum[16];
+
+    const int y0 = bh << 5;
+    const int x0 = bw << 5;
+    const int ch = (fmt == 0) ? 3 : 4;
+
+    uint acc = 0u;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int pix = lid + (k << 8); // 0..1023
+        const int py = pix >> 5;
+        const int px = pix & 31;
+        const long off = (long)(y0 + py) * (long)stride_bytes + (long)(x0 + px) * (long)ch;
+        const int d0 = (int)cur_img[off + 0] - (int)prev_img[off + 0];
+        const int d1 = (int)cur_img[off + 1] - (int)prev_img[off + 1];
+        const int d2 = (int)cur_img[off + 2] - (int)prev_img[off + 2];
+        acc += (uint)(d0 < 0 ? -d0 : d0) + (uint)(d1 < 0 ? -d1 : d1) + (uint)(d2 < 0 ? -d2 : d2);
+    }
+
+    acc = sub_group_reduce_add(acc);
+    if (lane == 0) sg_sum[sg] = acc;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg == 0) {
+        const uint total = sub_group_reduce_add(sg_sum[lane]);
+        if (lane == 0) {
+            tile_dirty[(long)bh * (long)blocks_w + bw] = (uchar)(total > (uint)thresh_l1_sum ? 1 : 0);
+        }
+    }
+}
+
+// 11. GPU sparse RGB -> [num_tiles * 4, 1536] BF16 patch pack + packed (row<<16|col) coords
+//     for selected 32x32 super-patch tile IDs.
+//     Grid: (num_tiles * 4, 1, 1), Local: (256, 1, 1)
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void vis_rgb_to_sparse_patches_bf16(
+    global const uchar* restrict img,
+    global const int*   restrict tile_ids,     // [num_tiles] (bh * blocks_w + bw)
+    global ushort*      restrict out_patches,  // [num_tiles * 4, 1536] BF16
+    global int*         restrict patch_coords, // [num_tiles * 4] (row << 16 | col)
+    const int num_tiles,
+    const int blocks_w,
+    const int stride_bytes,
+    const int fmt
+) {
+    const int p   = (int)get_group_id(0);
+    const int lid = (int)get_local_id(0);
+    if (p >= num_tiles * 4) return;
+
+    const int tile_slot = p >> 2;
+    const int mh = (p >> 1) & 1;
+    const int mw = p & 1;
+    const int tid = tile_ids[tile_slot];
+    const int bh = tid / blocks_w;
+    const int bw = tid % blocks_w;
+    const int row = (bh << 1) + mh;
+    const int col = (bw << 1) + mw;
+    if (lid == 0) {
+        patch_coords[p] = (row << 16) | (col & 0xFFFF);
+    }
+
+    const int y0 = row << 4;
+    const int x0 = col << 4;
+    const int py = lid >> 4;
+    const int px = lid & 15;
+    const int ch = (fmt == 0) ? 3 : 4;
+    const long soff = (long)(y0 + py) * (long)stride_bytes + (long)(x0 + px) * (long)ch;
+
+    const uchar r = (fmt == 2) ? img[soff + 2] : img[soff + 0];
+    const uchar g = img[soff + 1];
+    const uchar b = (fmt == 2) ? img[soff + 0] : img[soff + 2];
+
+    const float inv255 = 1.0f / 255.0f;
+    const ushort br = f32_to_bf16(((float)r * inv255 - 0.5f) * 2.0f);
+    const ushort bg = f32_to_bf16(((float)g * inv255 - 0.5f) * 2.0f);
+    const ushort bb = f32_to_bf16(((float)b * inv255 - 0.5f) * 2.0f);
+
+    global ushort* dst = out_patches + (long)p * 1536;
+    const int pix = (py << 4) + px;
+    dst[0 * 256 + pix] = br;
+    dst[1 * 256 + pix] = br;
+    dst[2 * 256 + pix] = bg;
+    dst[3 * 256 + pix] = bg;
+    dst[4 * 256 + pix] = bb;
+    dst[5 * 256 + pix] = bb;
+}
+
+// 12. Sparse bilinear pos_embed add using explicit full-frame patch_coords[p] = (row<<16 | col).
+//     Grid: (ceil(D / 128), N, 1), Local: (128, 1, 1)
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void vis_pos_embed_add_sparse_bf16(
+    global ushort*       restrict hidden,       // [N, D] BF16 (in-place += pos_embed)
+    global const ushort* restrict pos_table,    // [side*side, D] BF16
+    global const int*    restrict patch_coords, // [N] (row << 16 | col)
+    const int N,
+    const int D,
+    const int grid_h,
+    const int grid_w,
+    const int side
+) {
+    const int d = (int)get_global_id(0);
+    const int p = (int)get_group_id(1);
+    if (d >= D || p >= N) return;
+
+    const int coord = patch_coords[p];
+    const int row = coord >> 16;
+    const int col = coord & 0xFFFF;
+
+    const float src_h = (grid_h > 1) ? ((float)row * (float)(side - 1) / (float)(grid_h - 1)) : 0.0f;
+    const float src_w = (grid_w > 1) ? ((float)col * (float)(side - 1) / (float)(grid_w - 1)) : 0.0f;
+    const float fh = floor(src_h);
+    const float fw = floor(src_w);
+    const float dh = src_h - fh;
+    const float dw = src_w - fw;
+
+    const int h0 = clamp((int)fh, 0, side - 1);
+    const int h1 = clamp(h0 + 1,  0, side - 1);
+    const int w0 = clamp((int)fw, 0, side - 1);
+    const int w1 = clamp(w0 + 1,  0, side - 1);
+
+    const float wh0 = 1.0f - dh, wh1 = dh;
+    const float ww0 = 1.0f - dw, ww1 = dw;
+
+    const float v00 = bf16_to_f32(pos_table[(long)(h0 * side + w0) * D + d]);
+    const float v01 = bf16_to_f32(pos_table[(long)(h0 * side + w1) * D + d]);
+    const float v10 = bf16_to_f32(pos_table[(long)(h1 * side + w0) * D + d]);
+    const float v11 = bf16_to_f32(pos_table[(long)(h1 * side + w1) * D + d]);
+
+    const float pe = fma(wh0 * ww0, v00, fma(wh0 * ww1, v01, fma(wh1 * ww0, v10, (wh1 * ww1) * v11)));
+    const float pe_bf = bf16_to_f32(f32_to_bf16(pe));
+    const long off = (long)p * D + d;
+    hidden[off] = f32_to_bf16(bf16_to_f32(hidden[off]) + pe_bf);
+}
+
+// 13. Sparse Axial 2D RoPE on Q and K + split QKV using explicit patch_coords[p] = (row<<16 | col).
+//     Grid: (16, N, 1), Local: (64, 1, 1)
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void vis_rope_2d_sparse_bf16(
+    global const ushort* restrict qkv,          // [N, 3, 16, 72] BF16
+    global const float*  restrict inv_freq,     // [18] FP32
+    global const int*    restrict patch_coords, // [N] (row << 16 | col)
+    global ushort*       restrict q_out,        // [16, N, 96] BF16
+    global ushort*       restrict k_out,        // [16, N, 96] BF16
+    global ushort*       restrict v_out,        // [16, 96, padded_n] BF16
+    const int N,
+    const int padded_n
+) {
+    const int h   = (int)get_group_id(0); // 0..15
+    const int p   = (int)get_group_id(1); // 0..N-1
+    const int lid = (int)get_local_id(0); // 0..63
+    if (p >= N) return;
+    const long dst_off = ((long)h * N + p) * 96;
+    if (lid >= 36) {
+        if (lid < 60) {
+            q_out[dst_off + 72 + lid - 36] = 0;
+            k_out[dst_off + 72 + lid - 36] = 0;
+        }
+        return;
+    }
+
+    const int coord = patch_coords[p];
+    const int row = coord >> 16;
+    const int col = coord & 0xFFFF;
+
+    const int pos = (lid < 18) ? row : col;
+    const int fi  = (lid < 18) ? lid : (lid - 18);
+    const float angle = (float)pos * inv_freq[fi];
+    const float cs = cos(angle);
+    const float sn = sin(angle);
+
+    const long qkv_base = (long)p * 3456;
+    global const ushort* qs = qkv + qkv_base + (long)(0 * 16 + h) * 72;
+    global const ushort* ks = qkv + qkv_base + (long)(1 * 16 + h) * 72;
+    global const ushort* vs = qkv + qkv_base + (long)(2 * 16 + h) * 72;
+
+    const float q0 = bf16_to_f32(qs[lid]);
+    const float q1 = bf16_to_f32(qs[lid + 36]);
+    const float k0 = bf16_to_f32(ks[lid]);
+    const float k1 = bf16_to_f32(ks[lid + 36]);
+
+    q_out[dst_off + lid]      = f32_to_bf16(fma(q0, cs, -q1 * sn));
+    q_out[dst_off + lid + 36] = f32_to_bf16(fma(q1, cs,  q0 * sn));
+    k_out[dst_off + lid]      = f32_to_bf16(fma(k0, cs, -k1 * sn));
+    k_out[dst_off + lid + 36] = f32_to_bf16(fma(k1, cs,  k0 * sn));
+    const long v_head = (long)h * 96 * padded_n;
+    v_out[v_head + (long)lid * padded_n + p] = vs[lid];
+    v_out[v_head + (long)(lid + 36) * padded_n + p] = vs[lid + 36];
 }

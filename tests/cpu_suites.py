@@ -239,6 +239,8 @@ SUITES = [
     cpp("test_qwen4_vision_cpu", srcs=TOK + ["src/safetensors.cpp", "src/qwen4_vision.cpp", "src/l0_runtime.cpp"],
         flags=GC + PTHREAD),
     cpp("test_tp_collective_cpu"),
+    cpp("test_qwen4_cua_vision_cpu", srcs=TOK + STRUCT + ["src/safetensors.cpp", "src/qwen4_vision.cpp", "src/l0_runtime.cpp"],
+        flags=GC + PTHREAD),
     cpp("test_qwen4_tp_ctor", srcs=["src/qwen4_model.cpp", "src/qwen4_vision.cpp", "src/l0_runtime.cpp",
                                    "src/safetensors.cpp"],
         opt=["-O1", "-Wall", "-Wextra", "-Werror"], flags=GC + ["-lze_loader", "-pthread"]),
