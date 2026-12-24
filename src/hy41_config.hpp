@@ -53,6 +53,7 @@ struct Hy41DflyConfig {
     bool has_own_lm_head = false;
     bool enable_logit_correction = false;
     bool enable_confidence_head = false;
+    bool sample_from_anchor = false;
     std::vector<int> target_kv_layers;
 };
 
@@ -429,6 +430,7 @@ struct Hy41Config {
             c.dfly.has_own_lm_head = opt_bool(root, "dfly_has_own_lm_head", false);
             c.dfly.enable_logit_correction = opt_bool(root, "dfly_enable_logit_correction", false);
             c.dfly.enable_confidence_head = opt_bool(root, "dfly_enable_confidence_head", false);
+            c.dfly.sample_from_anchor = opt_bool(root, "dfly_sample_from_anchor", false);
             if (root.has("dfly_target_kv_layers") && root.at("dfly_target_kv_layers").type == JsonVal::Array) {
                 for (const auto& lv : root.at("dfly_target_kv_layers").arr) {
                     c.dfly.target_kv_layers.push_back((int)lv.req_int("dfly_target_kv_layers"));

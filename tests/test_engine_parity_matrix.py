@@ -130,6 +130,11 @@ ENGINES = {
             "src/hy41_config.hpp",
             "src/hy41_engram.cpp",
             "src/hy41_engram.hpp",
+            "src/hy41_dfly.cpp",
+            "src/hy41_dfly.hpp",
+            "src/hy41_dense_int8.hpp",
+            "src/hy41_moe_async.hpp",
+            "src/hy41_tp.hpp",
         ),
         "sessions": ("run_hy41_session",),
         "tok_family": "hy_v4_flash",
@@ -183,9 +188,6 @@ WAIVERS = {
     ),
     ("hy41", "prefix_cache"): (
         "Hy4.1-flash bring-up phase 1; LineagePrefixCache wiring scheduled for phase 2."
-    ),
-    ("hy41", "spec_clamp_or_driver"): (
-        "Hy4.1-flash bring-up phase 1; DFly2.1 speculative drafter scheduled for phase 2."
     ),
 }
 

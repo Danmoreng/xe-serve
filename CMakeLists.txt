@@ -179,6 +179,7 @@ add_executable(xe-serve
     src/lfm3_dflash2.cpp
     src/hy41_model.cpp
     src/hy41_engram.cpp
+    src/hy41_dfly.cpp
     src/qwen4_vision.cpp
     src/qwen4_dflash2.cpp
     src/deepseek_v41_engram.cpp

@@ -1,0 +1,325 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
+// Pure CPU unit tests for Hy4.1-flash async 3-tier MoE & Engram prefetch runtime (src/hy41_moe_async.hpp):
+//  1. Hy41ColdExpertPool parallel batch reads (both io_uring 128-QD when available and multi-threaded pread pool)
+//     across unaligned file offsets and multiple shards, verifying bit-exact payload reconstruction.
+//  2. prewarm_experts() exclusive VRAM + Host RAM startup pre-warming (round-robin + priority keys).
+//  3. Hy41BcsExpertMover batched BCS1 / BCS0 / ComputeList routing & event ordering (zero host sync on wait_ccs).
+//  4. Hy41EngramPrefetch concurrent background worker (condition_variable, zero races, cancel/drain/error propagation).
+
+#include "hy41_moe_async.hpp"
+
+#include <atomic>
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <fcntl.h>
+#include <string>
+#include <unistd.h>
+#include <vector>
+
+using namespace xe2;
+
+namespace {
+
+static std::vector<uint8_t> make_shard_bytes(size_t n, uint32_t seed) {
+    std::vector<uint8_t> buf(n);
+    uint32_t x = seed;
+    for (size_t i = 0; i < n; ++i) {
+        x = x * 1664525u + 1013904223u;
+        buf[i] = (uint8_t)(x >> 24);
+    }
+    return buf;
+}
+
+static int write_temp_file(const std::vector<uint8_t>& data, std::string& out_path) {
+    char tmpl[] = "/tmp/xe_hy41_async_test_XXXXXX";
+    int fd = ::mkstemp(tmpl);
+    assert(fd >= 0);
+    out_path = tmpl;
+    size_t pos = 0;
+    while (pos < data.size()) {
+        ssize_t w = ::write(fd, data.data() + pos, data.size() - pos);
+        assert(w > 0);
+        pos += (size_t)w;
+    }
+    ::close(fd);
+    int rfd = ::open(out_path.c_str(), O_RDONLY);
+    assert(rfd >= 0);
+    return rfd;
+}
+
+static size_t align_up(size_t v, size_t a) {
+    return (v + a - 1) & ~(a - 1);
+}
+
+static void test_cold_expert_pool_and_prewarm() {
+    // 2 MoE layers, 8 experts each, 4 tensors per expert with unaligned base offsets across 2 shards.
+    constexpr int L = 2;
+    constexpr int E = 8;
+    const std::array<size_t, 4> ebytes = {6144, 512, 3072, 256};
+    std::array<size_t, 4> eoff{};
+    size_t cur = 0;
+    for (int t = 0; t < 4; ++t) {
+        eoff[(size_t)t] = cur;
+        cur = align_up(cur + ebytes[(size_t)t], 256);
+    }
+    const size_t slot_bytes = align_up(cur, 4096);
+
+    const auto shard0 = make_shard_bytes(256 * 1024, 0x1111u);
+    const auto shard1 = make_shard_bytes(256 * 1024, 0x2222u);
+    std::string p0, p1;
+    int fd_buf0 = write_temp_file(shard0, p0);
+    int fd_buf1 = write_temp_file(shard1, p1);
+    int fd_dir0 = ::open(p0.c_str(), O_RDONLY | O_DIRECT);
+    int fd_dir1 = ::open(p1.c_str(), O_RDONLY | O_DIRECT);
+
+    std::vector<std::array<MoeColdRow, 4>> cold((size_t)L);
+    // Intentionally unaligned base offsets (e.g. 137, 777) to stress O_DIRECT skew handling.
+    cold[0][0] = MoeColdRow{0, 137, ebytes[0]};
+    cold[0][1] = MoeColdRow{0, 60000 + 73, ebytes[1]};
+    cold[0][2] = MoeColdRow{0, 80000 + 511, ebytes[2]};
+    cold[0][3] = MoeColdRow{0, 140000 + 19, ebytes[3]};
+
+    cold[1][0] = MoeColdRow{1, 333, ebytes[0]};
+    cold[1][1] = MoeColdRow{1, 65536 + 17, ebytes[1]};
+    cold[1][2] = MoeColdRow{1, 90000 + 4095, ebytes[2]};
+    cold[1][3] = MoeColdRow{1, 150000 + 255, ebytes[3]};
+
+    auto verify_expert = [&](int l, int e, const uint8_t* got) {
+        for (int t = 0; t < 4; ++t) {
+            const auto& cr = cold[(size_t)l][(size_t)t];
+            const auto& ref = (cr.file_idx == 0) ? shard0 : shard1;
+            const size_t off = (size_t)cr.base_off + (size_t)e * cr.per_expert;
+            assert(std::memcmp(got + eoff[(size_t)t], ref.data() + off, cr.per_expert) == 0);
+        }
+    };
+
+    // Test both io_uring (if kernel allows it) and forced worker-pool paths.
+    for (int mode = 0; mode < 2; ++mode) {
+        Hy41ColdExpertPool pool(cold, eoff, ebytes, {fd_buf0, fd_buf1}, {fd_dir0, fd_dir1}, {4096, 4096}, 8,
+                                /*use_io_uring=*/mode == 0);
+        if (mode == 1) pool.force_disable_io_uring();
+
+        // Batch read all 16 experts in reverse order
+        std::vector<uint8_t> out((size_t)(L * E) * slot_bytes, 0);
+        std::vector<Hy41ColdReadReq> reqs;
+        for (int l = L - 1; l >= 0; --l) {
+            for (int e = E - 1; e >= 0; --e) {
+                const size_t idx = (size_t)(l * E + e);
+                reqs.push_back({l, e, out.data() + idx * slot_bytes});
+            }
+        }
+        pool.read_batch(reqs.data(), reqs.size());
+        assert(pool.total_experts_read() == (uint64_t)(L * E));
+        for (int l = 0; l < L; ++l) {
+            for (int e = 0; e < E; ++e) {
+                verify_expert(l, e, out.data() + (size_t)(l * E + e) * slot_bytes);
+            }
+        }
+
+        // Prewarm: 6 VRAM slots + 6 Host RAM slots (2 chunks of 3 slots each), with priority keys {15, 7}.
+        MoeHostTier vram_lru(L * E, 6);
+        MoeHostTier host_lru(L * E, 6);
+        std::vector<uint8_t> mock_vram(6 * slot_bytes, 0);
+        std::vector<uint8_t> chunk0(3 * slot_bytes, 0);
+        std::vector<uint8_t> chunk1(3 * slot_bytes, 0);
+        std::vector<void*> chunks = {chunk0.data(), chunk1.data()};
+        int sync_calls = 0;
+        const std::array<int32_t, 2> prio = {15, 7};
+        auto res = pool.prewarm_experts(
+            E, &vram_lru, &host_lru, chunks, 3, slot_bytes,
+            [&](int vslot, const uint8_t* src, size_t bytes) {
+                std::memcpy(mock_vram.data() + (size_t)vslot * slot_bytes, src, bytes);
+            },
+            [&]() { ++sync_calls; }, prio, /*wave_size=*/4);
+
+        assert(res.vram_loaded == 6);
+        assert(res.host_loaded == 6);
+        assert(sync_calls >= 2);
+        assert(vram_lru.resident() == 6);
+        assert(host_lru.resident() == 6);
+        // Priority keys landed in VRAM
+        assert(vram_lru.lookup(15) >= 0);
+        assert(vram_lru.lookup(7) >= 0);
+        // Strict exclusivity between VRAM and Host RAM
+        for (int k = 0; k < L * E; ++k) {
+            const int vs = vram_lru.lookup(k);
+            const int hs = host_lru.lookup(k);
+            assert(!(vs >= 0 && hs >= 0));
+            if (vs >= 0) verify_expert(k / E, k % E, mock_vram.data() + (size_t)vs * slot_bytes);
+            if (hs >= 0) {
+                const uint8_t* hp = static_cast<const uint8_t*>(chunks[(size_t)(hs / 3)]) +
+                                    (size_t)(hs % 3) * slot_bytes;
+                verify_expert(k / E, k % E, hp);
+            }
+        }
+    }
+
+    ::close(fd_buf0);
+    ::close(fd_buf1);
+    if (fd_dir0 >= 0) ::close(fd_dir0);
+    if (fd_dir1 >= 0) ::close(fd_dir1);
+    ::unlink(p0.c_str());
+    ::unlink(p1.c_str());
+    std::printf("[PASS] Hy41ColdExpertPool + prewarm_experts (io_uring + worker pool)\n");
+}
+
+struct FakeL0 {
+    bool copy_eng = false;
+    bool dual_copy = false;
+    std::vector<std::string> log;
+    bool has_copy_engine() const { return copy_eng; }
+    bool has_dual_copy_engine() const { return copy_eng && dual_copy; }
+    bool init_copy_engine(uint32_t) { return copy_eng; }
+    void* copy_event(uint32_t i) const { return reinterpret_cast<void*>((uintptr_t)(i + 1u)); }
+    void event_host_reset(void* ev) { log.push_back("reset:" + std::to_string((uintptr_t)ev)); }
+    void ccs_barrier_signal(void* ev) { log.push_back("ccs_sig:" + std::to_string((uintptr_t)ev)); }
+    void bcs_wait(void* ev) { log.push_back("bcs0_wait:" + std::to_string((uintptr_t)ev)); }
+    void bcs2_wait(void* ev) { log.push_back("bcs1_wait:" + std::to_string((uintptr_t)ev)); }
+    void ccs_wait(void* ev) { log.push_back("ccs_wait:" + std::to_string((uintptr_t)ev)); }
+    void h2d(void* d, const void* s, size_t n) {
+        std::memcpy(d, s, n);
+        log.push_back("h2d_ccs");
+    }
+    void h2d_bcs(void* d, const void* s, size_t n, void* sig) {
+        std::memcpy(d, s, n);
+        log.push_back(sig ? "h2d_bcs0_sig" : "h2d_bcs0");
+    }
+    void h2d_bcs2(void* d, const void* s, size_t n, void* sig) {
+        std::memcpy(d, s, n);
+        log.push_back(sig ? "h2d_bcs1_sig" : "h2d_bcs1");
+    }
+};
+
+static void test_bcs_expert_mover() {
+    std::vector<uint8_t> src0 = {1, 2, 3, 4}, src1 = {5, 6, 7, 8};
+    std::vector<uint8_t> dst0(4, 0), dst1(4, 0);
+    const std::array<Hy41BcsTransfer, 2> xfers = {{
+        {dst0.data(), src0.data(), 4},
+        {dst1.data(), src1.data(), 4},
+    }};
+
+    // 1. Dual copy engine -> BCS1
+    {
+        FakeL0 rt{true, true, {}};
+        Hy41BcsExpertMover<FakeL0> mover;
+        assert(mover.init(rt, true, 0));
+        assert(mover.using_bcs1());
+        mover.submit_batch(rt, xfers.data(), xfers.size(), true);
+        assert(mover.pending());
+        mover.wait_ccs(rt);
+        assert(!mover.pending());
+        assert(dst0 == src0 && dst1 == src1);
+        const std::vector<std::string> expect = {
+            "reset:1", "reset:2", "ccs_sig:1", "bcs1_wait:1", "h2d_bcs1", "h2d_bcs1_sig", "ccs_wait:2",
+        };
+        assert(rt.log == expect);
+    }
+
+    // 2. Single copy engine -> BCS0
+    {
+        FakeL0 rt{true, false, {}};
+        Hy41BcsExpertMover<FakeL0> mover;
+        assert(mover.init(rt, true, 0));
+        assert(mover.active() && !mover.using_bcs1());
+        mover.submit_batch(rt, xfers.data(), xfers.size(), false);
+        mover.wait_ccs(rt);
+        const std::vector<std::string> expect = {"reset:1", "reset:2", "h2d_bcs0", "h2d_bcs0_sig", "ccs_wait:2"};
+        assert(rt.log == expect);
+    }
+
+    // 3. No copy engine -> ComputeList fallback
+    {
+        FakeL0 rt{false, false, {}};
+        Hy41BcsExpertMover<FakeL0> mover;
+        assert(!mover.init(rt, true, 0));
+        assert(!mover.active());
+        mover.submit_batch(rt, xfers.data(), xfers.size(), true);
+        assert(!mover.pending());
+        mover.wait_ccs(rt);
+        const std::vector<std::string> expect = {"h2d_ccs", "h2d_ccs"};
+        assert(rt.log == expect);
+    }
+    std::printf("[PASS] Hy41BcsExpertMover (BCS1, BCS0, ComputeList fallback)\n");
+}
+
+static void test_engram_prefetch_worker() {
+    constexpr int n_el = 4;
+    constexpr int n_heads = 16;
+    constexpr int hdim = 96;
+    std::atomic<int> calls{0};
+
+    Hy41EngramPrefetch pf(
+        [&](int el, const int64_t* rows, int count, uint16_t* dst) {
+            calls.fetch_add(1, std::memory_order_relaxed);
+            for (int h = 0; h < count; ++h) {
+                const uint16_t val = (uint16_t)((el * 1000 + rows[h]) & 0xFFFF);
+                for (int d = 0; d < hdim; ++d) {
+                    dst[(size_t)h * (size_t)hdim + (size_t)d] = (uint16_t)(val + d);
+                }
+            }
+        },
+        n_el, n_heads, hdim);
+
+    // Run 32 consecutive chunks (varying M) back-to-back to stress condition_variable handoff.
+    for (int iter = 0; iter < 32; ++iter) {
+        const int M = (iter % 4) + 1;
+        std::vector<int64_t> rows((size_t)M * (size_t)n_el * (size_t)n_heads);
+        for (size_t i = 0; i < rows.size(); ++i) rows[i] = (int64_t)(iter * 17 + (int)i);
+        pf.start_chunk(M, rows.data());
+        for (int el = 0; el < n_el; ++el) {
+            size_t elems = 0;
+            const uint16_t* got = pf.wait_layer(el, &elems);
+            assert(elems == (size_t)M * (size_t)n_heads * (size_t)hdim);
+            for (int t = 0; t < M; ++t) {
+                for (int h = 0; h < n_heads; ++h) {
+                    const int64_t r = rows[((size_t)t * (size_t)n_el + (size_t)el) * (size_t)n_heads + (size_t)h];
+                    const uint16_t val = (uint16_t)((el * 1000 + r) & 0xFFFF);
+                    const uint16_t* cell = got + ((size_t)t * (size_t)n_heads + (size_t)h) * (size_t)hdim;
+                    assert(cell[0] == val && cell[hdim - 1] == (uint16_t)(val + hdim - 1));
+                }
+            }
+        }
+    }
+    assert(pf.layers_prefetched() == 32u * (uint64_t)n_el);
+
+    // Verify cancel() and error propagation cleanly without deadlock.
+    {
+        std::vector<int64_t> rows((size_t)n_el * (size_t)n_heads, 42);
+        pf.start_chunk(1, rows.data());
+        pf.cancel();
+    }
+    {
+        Hy41EngramPrefetch err_pf(
+            [](int el, const int64_t*, int, uint16_t*) {
+                if (el == 2) throw std::runtime_error("simulated disk error");
+            },
+            n_el, n_heads, hdim);
+        std::vector<int64_t> rows((size_t)n_el * (size_t)n_heads, 1);
+        err_pf.start_chunk(1, rows.data());
+        assert(err_pf.wait_layer(0) != nullptr);
+        assert(err_pf.wait_layer(1) != nullptr);
+        bool caught = false;
+        try {
+            (void)err_pf.wait_layer(2);
+        } catch (const std::runtime_error& e) {
+            caught = std::string(e.what()).find("simulated disk error") != std::string::npos;
+        }
+        assert(caught);
+        err_pf.drain();
+    }
+    std::printf("[PASS] Hy41EngramPrefetch (32 chunks, cancel, error propagation, zero races)\n");
+}
+
+}  // namespace
+
+int main() {
+    test_cold_expert_pool_and_prewarm();
+    test_bcs_expert_mover();
+    test_engram_prefetch_worker();
+    std::printf("ALL HY4.1 ASYNC CPU TESTS PASSED\n");
+    return 0;
+}

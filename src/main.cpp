@@ -2489,6 +2489,7 @@ static int run_hy41_session(xe2::Hy41Pipeline& engine,
     }
     engine.reset();
     std::mt19937 rng(sp.seed == 0 ? 42u : sp.seed);
+    xe2::Sampler spec_sampler(sp.seed == 0 ? 42u : sp.seed);
     std::vector<float> logits;
     std::vector<float>* lp = dump_logits_path.empty() ? nullptr : &logits;
 
@@ -2502,7 +2503,14 @@ static int run_hy41_session(xe2::Hy41Pipeline& engine,
         lf.write(reinterpret_cast<const char*>(logits.data()), (std::streamsize)(logits.size() * sizeof(float)));
     }
 
+    const bool use_dfly = engine.has_dfly() && !io.structured && !sp.reports_logprobs() &&
+                          !xe2::env_flag_on("XE_HY41_NO_DFLY");
+    const bool is_greedy = (sp.temperature <= 0.0f);
     int gen = 0;
+    uint64_t dfly_proposed = 0, dfly_accepted = 0, dfly_steps = 0;
+    std::vector<float> verify_logits;
+    std::vector<int32_t> block_tokens;
+
     auto td0 = std::chrono::steady_clock::now();
     while (gen < max_tokens && engine.pos() < engine.max_seq()) {
         if (stop_on_eos && eos_ids.count(next_tok)) break;
@@ -2510,6 +2518,50 @@ static int run_hy41_session(xe2::Hy41Pipeline& engine,
         ++gen;
         if (io.on_token && !io.on_token(next_tok, nullptr)) break;
         if (gen >= max_tokens || engine.pos() >= engine.max_seq()) break;
+
+        if (use_dfly && engine.dfly() && !engine.dfly()->backoff().blocked() &&
+            engine.pos() + engine.dfly()->block_size() <= engine.max_seq()) {
+            const int start_pos = engine.pos();
+            auto drafts = engine.propose_dfly(next_tok);
+            const int n_drafts = (int)drafts.size();
+            if (n_drafts > 0) {
+                block_tokens.clear();
+                block_tokens.push_back(next_tok);
+                for (int32_t d : drafts) block_tokens.push_back(d);
+                const int K = (int)block_tokens.size();
+                engine.verify_block(block_tokens.data(), K, verify_logits);
+
+                const auto vr = xe2::verify_hy41_dfly_block(
+                    drafts.data(), n_drafts, verify_logits.data(), engine.config().vocab_size,
+                    sp, spec_sampler, is_greedy, gen, max_tokens, stop_on_eos, eos_ids);
+                dfly_proposed += (uint64_t)n_drafts;
+                dfly_accepted += (uint64_t)vr.accepted;
+                ++dfly_steps;
+                engine.dfly()->backoff().on_round(n_drafts, vr.accepted);
+
+                if (vr.n_commit <= 0) {
+                    engine.rollback_to(start_pos, -1);
+                    break;
+                }
+                engine.rollback_to(start_pos + vr.n_commit, vr.n_commit - 1);
+
+                // Emit accepted drafts [0..vr.accepted-1], then set next_tok = vr.bonus for next loop head
+                bool stopped = false;
+                for (int i = 0; i < vr.accepted; ++i) {
+                    const int32_t tok = drafts[(size_t)i];
+                    if (stop_on_eos && eos_ids.count(tok)) { stopped = true; break; }
+                    if (io.should_abort()) { stopped = true; break; }
+                    ++gen;
+                    if (io.on_token && !io.on_token(tok, nullptr)) { stopped = true; break; }
+                    if (gen >= max_tokens) { stopped = true; break; }
+                }
+                if (stopped) break;
+                next_tok = vr.bonus;
+                continue;
+            }
+        } else if (use_dfly && engine.dfly() && engine.dfly()->backoff().blocked()) {
+            engine.dfly()->backoff().tick();
+        }
         next_tok = engine.decode_step(next_tok, sp, rng, nullptr);
     }
     auto td1 = std::chrono::steady_clock::now();
@@ -2521,12 +2573,25 @@ static int run_hy41_session(xe2::Hy41Pipeline& engine,
         io.stats->prefill_ms = prefill_ms;
         io.stats->decode_ms = decode_ms;
     } else if (!io.quiet) {
-        std::fprintf(stderr, "\n[Hy4.1] prompt=%zu (%.1f tok/s) gen=%d (%.2f tok/s) | moe vram=%llu ram=%llu nvme=%llu\n",
-                     prompt.size(), prefill_ms > 0 ? prompt.size() * 1000.0 / prefill_ms : 0.0,
-                     gen, decode_ms > 0 ? gen * 1000.0 / decode_ms : 0.0,
-                     (unsigned long long)engine.moe_vram_hits(),
-                     (unsigned long long)engine.moe_ram_hits(),
-                     (unsigned long long)engine.moe_nvme_reads());
+        if (dfly_steps > 0) {
+            std::fprintf(stderr,
+                         "\n[Hy4.1] prompt=%zu (%.1f tok/s) gen=%d (%.2f tok/s) | dfly acc=%llu/%llu (%.1f%%, %.2f tok/step) | moe vram=%llu ram=%llu nvme=%llu\n",
+                         prompt.size(), prefill_ms > 0 ? prompt.size() * 1000.0 / prefill_ms : 0.0,
+                         gen, decode_ms > 0 ? gen * 1000.0 / decode_ms : 0.0,
+                         (unsigned long long)dfly_accepted, (unsigned long long)dfly_proposed,
+                         dfly_proposed > 0 ? 100.0 * (double)dfly_accepted / (double)dfly_proposed : 0.0,
+                         (double)(dfly_accepted + dfly_steps) / (double)dfly_steps,
+                         (unsigned long long)engine.moe_vram_hits(),
+                         (unsigned long long)engine.moe_ram_hits(),
+                         (unsigned long long)engine.moe_nvme_reads());
+        } else {
+            std::fprintf(stderr, "\n[Hy4.1] prompt=%zu (%.1f tok/s) gen=%d (%.2f tok/s) | moe vram=%llu ram=%llu nvme=%llu\n",
+                         prompt.size(), prefill_ms > 0 ? prompt.size() * 1000.0 / prefill_ms : 0.0,
+                         gen, decode_ms > 0 ? gen * 1000.0 / decode_ms : 0.0,
+                         (unsigned long long)engine.moe_vram_hits(),
+                         (unsigned long long)engine.moe_ram_hits(),
+                         (unsigned long long)engine.moe_nvme_reads());
+        }
     }
     return 0;
 }
@@ -13613,7 +13678,7 @@ static int run_main(int argc, char** original_argv) {
         return rc;
     };
 
-    if (tp_size > 1) {
+    if (tp_size > 1 && !hy41_type) {
         if (!qwen4_full_type && !qwen3_hybrid_type) {
             std::fprintf(stderr, "Error: --tp > 1 is currently supported on qwen4_moe and qwen3_5 (got %s)\n", model_type.c_str());
             return 1;
@@ -14407,8 +14472,8 @@ static int run_main(int argc, char** original_argv) {
 
 
     if (model_type == "hy_v4_flash") {
-        if (max_concurrent != 1 || tp_size != 1 || suffix_k > 0 || mtp_k > 0 || want_loop) {
-            throw std::runtime_error("Hy4.1-flash supports 1x GPU or --pp N|auto (no --tp/--loop/--max-concurrent > 1 yet)");
+        if (max_concurrent != 1 || (tp_size != 1 && tp_size != 2) || suffix_k > 0 || mtp_k > 0 || want_loop) {
+            throw std::runtime_error("Hy4.1-flash supports 1x GPU, --tp 2, or --pp N|auto (no --loop/--max-concurrent > 1 yet)");
         }
         xe2::Hy41Options hopt;
         hopt.max_seq = max_seq;
@@ -14416,28 +14481,31 @@ static int run_main(int argc, char** original_argv) {
         hopt.moe_host_gb = moe_host_off ? 0.0 : moe_cache.host_gb;
         hopt.expert_vram_slots = expert_vram_slots;
         hopt.disable_engram = xe2::env_flag_on("XE_HY41_NO_ENGRAM");
+        hopt.int8_dense = !xe2::env_flag_on("XE_HY41_BF16_DENSE");
+        hopt.prewarm_experts = !xe2::env_flag_on("XE_HY41_NO_PREWARM");
+        hopt.enable_dfly = !xe2::env_flag_on("XE_HY41_NO_DFLY");
         hopt.greedy = (sp.temperature <= 0.0f);
 
         std::vector<std::unique_ptr<xe2::L0Runtime>> extra_rts;
         std::vector<xe2::L0Runtime*> rts;
         rts.push_back(&l0);
-        const int want_pp = pp_auto ? (int)selected.size() : std::max(1, pp_size);
-        if (want_pp > 1) {
-            if ((int)selected.size() < want_pp) {
-                throw std::runtime_error("Hy4.1-flash --pp " + std::to_string(want_pp) + " needs at least " +
-                                         std::to_string(want_pp) + " visible GPUs");
+        const bool use_tp = (tp_size == 2);
+        const int want_gpus = use_tp ? 2 : (pp_auto ? (int)selected.size() : std::max(1, pp_size));
+        if (want_gpus > 1) {
+            if ((int)selected.size() < want_gpus) {
+                throw std::runtime_error("Hy4.1-flash needs at least " + std::to_string(want_gpus) + " visible GPUs");
             }
-            for (int i = 1; i < want_pp; ++i) {
+            for (int i = 1; i < want_gpus; ++i) {
                 auto rt = std::make_unique<xe2::L0Runtime>(selected[(size_t)i]);
                 rts.push_back(rt.get());
                 extra_rts.push_back(std::move(rt));
             }
         }
-        xe2::Hy41Pipeline engine(rts, model_dir, kernel_dir, hopt);
+        xe2::Hy41Pipeline engine(rts, model_dir, kernel_dir, hopt, use_tp);
         if (serve_mode) {
             auto hcfg = make_http_cfg(engine.max_seq());
             hcfg.prefix_cache = false;
-            hcfg.drafter = "none";
+            hcfg.drafter = engine.has_dfly() ? "dfly2.1" : "none";
             hcfg.thinking_budget_enforced = false;
             return serve_or_repl(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
                 GenerateStats st;

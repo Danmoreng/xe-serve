@@ -95,6 +95,8 @@ SUITES = [
     cpp("test_kv_int4_cpu"),
     cpp("test_lfm3_cpu"),
     cpp("test_hy41_cpu", srcs=["src/hy41_engram.cpp"], flags=["-DXE_HY41_ENGRAM_HASH_ONLY"]),
+    cpp("test_hy41_async_cpu", flags=PTHREAD),
+    cpp("test_hy41_tp_cpu", flags=PTHREAD),
     cpp("test_kv_pool_admission_cpu"),
     cpp("test_m16_single_pass_cpu"),
     cpp("test_manifold_kv_cpu"),
