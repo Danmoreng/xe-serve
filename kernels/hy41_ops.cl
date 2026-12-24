@@ -485,6 +485,271 @@ kernel void hy41_mla_attn_bf16(const global ushort* q_full,
 }
 
 // ------------------------------------------------------------------------------------------------------------
+// 9b. 8-Head Shared-KV Split-KV Absorbed MLA Attention (kv_lora=512, rope=64 -> kv_dim=576, packed uint T=8).
+//     Grid: (n_heads / 8, n_splits, M), Local: (128, 1, 1) -> 8 subgroups of 16 lanes.
+//     Each subgroup owns one head h = g_head * 8 + sg, sharing 8x fewer KV HBM/L2 reads via a 9 KiB SLM tile!
+//     Loads each 576-bf16 (1152 B, 64B-aligned) KV row in 3 subgroup block reads (8 + 8 + 2 uints).
+//     Block-online softmax over T=8 amortizes alpha rescale 8x and keeps peak GRFs ~60 (< 128 -> 0 B spill!).
+// ------------------------------------------------------------------------------------------------------------
+__attribute__((reqd_work_group_size(128, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void hy41_mla_attn_g8_split_bf16(const global ushort* q_full,
+                                        const global ushort* kv_cache,
+                                        const global int* idx_table,
+                                        const global int* idx_lens,
+                                        global float* split_meta,
+                                        global float* split_acc,
+                                        const int start_pos, const int M, const int n_heads,
+                                        const int ring_cap, const int window,
+                                        const int use_indices, const int idx_width,
+                                        const int n_splits, const float scale) {
+    const int g_head = (int)get_group_id(0);
+    const int split  = (int)get_group_id(1);
+    const int row    = (int)get_group_id(2);
+    const int sg     = (int)get_sub_group_id();
+    const int lane   = (int)get_sub_group_local_id();
+    const int h      = g_head * 8 + sg;
+    const int mh     = row * n_heads + h;
+    const int pos    = start_pos + row;
+
+    int n_keys = 0;
+    int key_start = 0;
+    if (use_indices) {
+        n_keys = idx_lens[row];
+    } else if (ring_cap > 0) {
+        key_start = (pos + 1 > window) ? (pos + 1 - window) : 0;
+        n_keys = pos - key_start + 1;
+    } else {
+        key_start = 0;
+        n_keys = pos + 1;
+    }
+
+    const int chunk = (n_keys + n_splits - 1) / n_splits;
+    const int k_beg = split * chunk;
+    const int k_end = (k_beg + chunk < n_keys) ? (k_beg + chunk) : n_keys;
+
+    const size_t ms_idx = (size_t)mh * (size_t)n_splits + (size_t)split;
+    if (k_beg >= k_end) {
+        if (lane == 0) {
+            split_meta[ms_idx * 2 + 0] = -1e30f;
+            split_meta[ms_idx * 2 + 1] = 0.0f;
+        }
+        return;
+    }
+
+    // Load this subgroup's Q row (576 bf16 = 288 uints = 18 uints/lane) via 3 coalesced block reads.
+    const global uint* qr = (const global uint*)(q_full + (size_t)mh * (size_t)576);
+    const uint8 qb0 = intel_sub_group_block_read8(qr);
+    const uint8 qb1 = intel_sub_group_block_read8(qr + 128);
+    const uint2 qb2 = intel_sub_group_block_read2(qr + 256);
+    uint q_u[18];
+    q_u[0]  = qb0.s0; q_u[1]  = qb0.s1; q_u[2]  = qb0.s2; q_u[3]  = qb0.s3;
+    q_u[4]  = qb0.s4; q_u[5]  = qb0.s5; q_u[6]  = qb0.s6; q_u[7]  = qb0.s7;
+    q_u[8]  = qb1.s0; q_u[9]  = qb1.s1; q_u[10] = qb1.s2; q_u[11] = qb1.s3;
+    q_u[12] = qb1.s4; q_u[13] = qb1.s5; q_u[14] = qb1.s6; q_u[15] = qb1.s7;
+    q_u[16] = qb2.s0; q_u[17] = qb2.s1;
+
+    float acc[32];
+    #pragma unroll
+    for (int j = 0; j < 32; ++j) acc[j] = 0.0f;
+    float max_l = -1e30f;
+    float sum_e = 0.0f;
+
+    local uint kv_sh[8 * 288];
+    local int valid_sh[8];
+    const global int* row_idx = use_indices ? (idx_table + (size_t)row * (size_t)idx_width) : 0;
+
+    for (int k0 = k_beg; k0 < k_end; k0 += 8) {
+        const int t_cnt = (k_end - k0 < 8) ? (k_end - k0) : 8;
+        // Cooperative load: subgroup sg loads KV token k0 + sg into kv_sh[sg * 288 ..].
+        if (sg < t_cnt) {
+            const int k = k0 + sg;
+            int slot;
+            if (use_indices) {
+                slot = row_idx[k];
+            } else if (ring_cap > 0) {
+                slot = (key_start + k) % ring_cap;
+            } else {
+                slot = key_start + k;
+            }
+            if (lane == 0) valid_sh[sg] = (slot >= 0) ? 1 : 0;
+            local uint* dst = kv_sh + sg * 288 + lane;
+            if (slot >= 0) {
+                const global uint* kr = (const global uint*)(kv_cache + (size_t)slot * (size_t)576);
+                const uint8 b0 = intel_sub_group_block_read8(kr);
+                const uint8 b1 = intel_sub_group_block_read8(kr + 128);
+                const uint2 b2 = intel_sub_group_block_read2(kr + 256);
+                dst[0  * 16] = b0.s0; dst[1  * 16] = b0.s1; dst[2  * 16] = b0.s2; dst[3  * 16] = b0.s3;
+                dst[4  * 16] = b0.s4; dst[5  * 16] = b0.s5; dst[6  * 16] = b0.s6; dst[7  * 16] = b0.s7;
+                dst[8  * 16] = b1.s0; dst[9  * 16] = b1.s1; dst[10 * 16] = b1.s2; dst[11 * 16] = b1.s3;
+                dst[12 * 16] = b1.s4; dst[13 * 16] = b1.s5; dst[14 * 16] = b1.s6; dst[15 * 16] = b1.s7;
+                dst[16 * 16] = b2.s0; dst[17 * 16] = b2.s1;
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 18; ++j) dst[j * 16] = 0u;
+            }
+        } else if (lane == 0) {
+            valid_sh[sg] = 0;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        if (t_cnt == 8) {
+            float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+            float d4 = 0.0f, d5 = 0.0f, d6 = 0.0f, d7 = 0.0f;
+            #pragma unroll 2
+            for (int j = 0; j < 18; ++j) {
+                const uint qu = q_u[j];
+                const float q0 = as_float(qu << 16);
+                const float q1 = as_float(qu & 0xFFFF0000u);
+                const int off = j * 16 + lane;
+                uint kv;
+                kv = kv_sh[0 * 288 + off]; d0 = fma(q0, as_float(kv << 16), fma(q1, as_float(kv & 0xFFFF0000u), d0));
+                kv = kv_sh[1 * 288 + off]; d1 = fma(q0, as_float(kv << 16), fma(q1, as_float(kv & 0xFFFF0000u), d1));
+                kv = kv_sh[2 * 288 + off]; d2 = fma(q0, as_float(kv << 16), fma(q1, as_float(kv & 0xFFFF0000u), d2));
+                kv = kv_sh[3 * 288 + off]; d3 = fma(q0, as_float(kv << 16), fma(q1, as_float(kv & 0xFFFF0000u), d3));
+                kv = kv_sh[4 * 288 + off]; d4 = fma(q0, as_float(kv << 16), fma(q1, as_float(kv & 0xFFFF0000u), d4));
+                kv = kv_sh[5 * 288 + off]; d5 = fma(q0, as_float(kv << 16), fma(q1, as_float(kv & 0xFFFF0000u), d5));
+                kv = kv_sh[6 * 288 + off]; d6 = fma(q0, as_float(kv << 16), fma(q1, as_float(kv & 0xFFFF0000u), d6));
+                kv = kv_sh[7 * 288 + off]; d7 = fma(q0, as_float(kv << 16), fma(q1, as_float(kv & 0xFFFF0000u), d7));
+            }
+            float sc[8];
+            sc[0] = sub_group_reduce_add(d0) * scale;
+            sc[1] = sub_group_reduce_add(d1) * scale;
+            sc[2] = sub_group_reduce_add(d2) * scale;
+            sc[3] = sub_group_reduce_add(d3) * scale;
+            sc[4] = sub_group_reduce_add(d4) * scale;
+            sc[5] = sub_group_reduce_add(d5) * scale;
+            sc[6] = sub_group_reduce_add(d6) * scale;
+            sc[7] = sub_group_reduce_add(d7) * scale;
+
+            float tile_max = -1e30f;
+            int any_valid = 0;
+            #pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                if (valid_sh[t]) {
+                    tile_max = fmax(tile_max, sc[t]);
+                    any_valid = 1;
+                }
+            }
+            if (any_valid) {
+                const float new_max = fmax(max_l, tile_max);
+                const float alpha = (sum_e > 0.0f) ? exp(max_l - new_max) : 0.0f;
+                float w0 = valid_sh[0] ? exp(sc[0] - new_max) : 0.0f;
+                float w1 = valid_sh[1] ? exp(sc[1] - new_max) : 0.0f;
+                float w2 = valid_sh[2] ? exp(sc[2] - new_max) : 0.0f;
+                float w3 = valid_sh[3] ? exp(sc[3] - new_max) : 0.0f;
+                float w4 = valid_sh[4] ? exp(sc[4] - new_max) : 0.0f;
+                float w5 = valid_sh[5] ? exp(sc[5] - new_max) : 0.0f;
+                float w6 = valid_sh[6] ? exp(sc[6] - new_max) : 0.0f;
+                float w7 = valid_sh[7] ? exp(sc[7] - new_max) : 0.0f;
+                sum_e = sum_e * alpha + ((w0 + w1) + (w2 + w3)) + ((w4 + w5) + (w6 + w7));
+                max_l = new_max;
+                #pragma unroll 2
+                for (int j = 0; j < 16; ++j) {
+                    float a0 = acc[2 * j] * alpha;
+                    float a1 = acc[2 * j + 1] * alpha;
+                    const int off = j * 16 + lane;
+                    uint kv;
+                    kv = kv_sh[0 * 288 + off]; a0 = fma(w0, as_float(kv << 16), a0); a1 = fma(w0, as_float(kv & 0xFFFF0000u), a1);
+                    kv = kv_sh[1 * 288 + off]; a0 = fma(w1, as_float(kv << 16), a0); a1 = fma(w1, as_float(kv & 0xFFFF0000u), a1);
+                    kv = kv_sh[2 * 288 + off]; a0 = fma(w2, as_float(kv << 16), a0); a1 = fma(w2, as_float(kv & 0xFFFF0000u), a1);
+                    kv = kv_sh[3 * 288 + off]; a0 = fma(w3, as_float(kv << 16), a0); a1 = fma(w3, as_float(kv & 0xFFFF0000u), a1);
+                    kv = kv_sh[4 * 288 + off]; a0 = fma(w4, as_float(kv << 16), a0); a1 = fma(w4, as_float(kv & 0xFFFF0000u), a1);
+                    kv = kv_sh[5 * 288 + off]; a0 = fma(w5, as_float(kv << 16), a0); a1 = fma(w5, as_float(kv & 0xFFFF0000u), a1);
+                    kv = kv_sh[6 * 288 + off]; a0 = fma(w6, as_float(kv << 16), a0); a1 = fma(w6, as_float(kv & 0xFFFF0000u), a1);
+                    kv = kv_sh[7 * 288 + off]; a0 = fma(w7, as_float(kv << 16), a0); a1 = fma(w7, as_float(kv & 0xFFFF0000u), a1);
+                    acc[2 * j]     = a0;
+                    acc[2 * j + 1] = a1;
+                }
+            }
+        } else {
+            for (int t = 0; t < t_cnt; ++t) {
+                if (!valid_sh[t]) continue;
+                const local uint* kr_sh = kv_sh + t * 288 + lane;
+                float dot = 0.0f;
+                #pragma unroll 2
+                for (int j = 0; j < 18; ++j) {
+                    const uint qu = q_u[j];
+                    const uint kv = kr_sh[j * 16];
+                    dot = fma(as_float(qu << 16), as_float(kv << 16), dot);
+                    dot = fma(as_float(qu & 0xFFFF0000u), as_float(kv & 0xFFFF0000u), dot);
+                }
+                const float l = sub_group_reduce_add(dot) * scale;
+                const float new_max = fmax(max_l, l);
+                const float alpha = (sum_e > 0.0f) ? exp(max_l - new_max) : 0.0f;
+                const float w = exp(l - new_max);
+                sum_e = sum_e * alpha + w;
+                max_l = new_max;
+                #pragma unroll 2
+                for (int j = 0; j < 16; ++j) {
+                    const uint kv = kr_sh[j * 16];
+                    acc[2 * j]     = fma(w, as_float(kv << 16), acc[2 * j] * alpha);
+                    acc[2 * j + 1] = fma(w, as_float(kv & 0xFFFF0000u), acc[2 * j + 1] * alpha);
+                }
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    if (lane == 0) {
+        split_meta[ms_idx * 2 + 0] = max_l;
+        split_meta[ms_idx * 2 + 1] = sum_e;
+    }
+    if (sum_e > 0.0f) {
+        global float2* dst2 = (global float2*)(split_acc + ms_idx * (size_t)512);
+        #pragma unroll 4
+        for (int j = 0; j < 16; ++j) {
+            dst2[j * 16 + lane] = (float2)(acc[2 * j], acc[2 * j + 1]);
+        }
+    }
+}
+
+// Final split-KV reduction with learnable sink logit.
+// Grid: (M * n_heads, 1, 1), Local: (128, 1, 1) -> each thread owns 4 of 512 channels.
+__attribute__((reqd_work_group_size(128, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void hy41_mla_attn_g8_reduce_bf16(const global float* split_meta,
+                                         const global float* split_acc,
+                                         const global float* sinks,
+                                         global ushort* out_latent,
+                                         const int n_heads, const int n_splits) {
+    const int mh  = (int)get_group_id(0);
+    const int h   = mh % n_heads;
+    const int lid = (int)get_local_id(0);
+
+    const size_t base = (size_t)mh * (size_t)n_splits;
+    const float sink_l = sinks[h];
+    float g_max = sink_l;
+    for (int s = 0; s < n_splits; ++s) {
+        const float ss = split_meta[(base + (size_t)s) * 2 + 1];
+        if (ss > 0.0f) {
+            g_max = fmax(g_max, split_meta[(base + (size_t)s) * 2 + 0]);
+        }
+    }
+    float g_sum = exp(sink_l - g_max);
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+    for (int s = 0; s < n_splits; ++s) {
+        const float ss = split_meta[(base + (size_t)s) * 2 + 1];
+        if (ss > 0.0f) {
+            const float sc = exp(split_meta[(base + (size_t)s) * 2 + 0] - g_max);
+            g_sum += ss * sc;
+            const global float* sa = split_acc + (base + (size_t)s) * (size_t)512;
+            o0 = fma(sc, sa[lid],       o0);
+            o1 = fma(sc, sa[lid + 128], o1);
+            o2 = fma(sc, sa[lid + 256], o2);
+            o3 = fma(sc, sa[lid + 384], o3);
+        }
+    }
+    const float inv_s = 1.0f / g_sum;
+    global ushort* yr = out_latent + (size_t)mh * (size_t)512;
+    yr[lid]       = f2bf(o0 * inv_s);
+    yr[lid + 128] = f2bf(o1 * inv_s);
+    yr[lid + 256] = f2bf(o2 * inv_s);
+    yr[lid + 384] = f2bf(o3 * inv_s);
+}
+
+
+// ------------------------------------------------------------------------------------------------------------
 // 10. Absorbed V up-projection + sigmoid output gate:
 //     out[row, h, v] = (sum_c out_latent[row, h, c] * W_v[h, v, c]) * sigmoid(gate[row, h, v])
 //     W_v[h, v, c] = kv_b_weight[(h * (nope_dim + v_dim) + nope_dim + v) * kv_lora + c].

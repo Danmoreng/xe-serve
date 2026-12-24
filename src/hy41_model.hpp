@@ -270,6 +270,8 @@ private:
     ze_kernel_handle_t k_kv_store_ = nullptr;
     ze_kernel_handle_t k_mla_absorb_q_ = nullptr;
     ze_kernel_handle_t k_mla_attn_ = nullptr;
+    ze_kernel_handle_t k_mla_attn_g8_split_ = nullptr;
+    ze_kernel_handle_t k_mla_attn_g8_reduce_ = nullptr;
     ze_kernel_handle_t k_mla_out_gate_ = nullptr;
     ze_kernel_handle_t k_mla_absorb_q_xmx_ = nullptr;
     ze_kernel_handle_t k_mla_attn_prefill_ = nullptr;
@@ -431,6 +433,8 @@ private:
     void* d_kv_norm_ = nullptr;          // [M, 512]
     void* d_attn_gate_ = nullptr;        // [M, max_local_heads * 256]
     void* d_attn_latent_ = nullptr;      // [M, max_local_heads * 512]
+    void* d_mla_split_meta_ = nullptr;   // [kHy41MaxVerifyK, max_head_splits] float2
+    void* d_mla_split_acc_ = nullptr;    // [kHy41MaxVerifyK, max_head_splits, 512] f32
     void* d_attn_out_ = nullptr;         // [M, max_local_heads * 256]
     void* d_sub_out_ = nullptr;          // [M, H]
     void* d_sub_norm_ = nullptr;         // [M, H]

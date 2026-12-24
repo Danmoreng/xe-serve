@@ -4,6 +4,7 @@
 #include "hy41_model.hpp"
 
 #include "host_pin_budget.hpp"
+#include "vram_reserve.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -83,15 +84,15 @@ Hy41Engine::Hy41Engine(L0Runtime& l0, const std::string& model_dir, const std::s
         }
     }
 
+    alloc_scratch();
+    if (tp_plan_.tp_size > 1 && tp_comm_) {
+        tp_comm_->init_rank_l0(l0_, tp_plan_.tp_rank, max_chunk_, cfg_.hidden_size, tp_state_);
+    }
+
     if (exl3_det_.is_exl3) {
         init_exl3_moe(store, kernel_dir);
     } else {
         init_moe_tiers(store);
-    }
-    alloc_scratch();
-
-    if (tp_plan_.tp_size > 1 && tp_comm_) {
-        tp_comm_->init_rank_l0(l0_, tp_plan_.tp_rank, max_chunk_, cfg_.hidden_size, tp_state_);
     }
     if (l0_.ts_enabled_) {
         l0_.ts_init(16384);
@@ -220,6 +221,8 @@ void Hy41Engine::load_kernels(const std::string& kernel_dir) {
     k_kv_store_ = l0_.get_kernel(mod_hy41_128_, "hy41_kv_rope_store_bf16");
     k_mla_absorb_q_ = l0_.get_kernel(mod_hy41_128_, "hy41_mla_absorb_q_bf16");
     k_mla_attn_ = l0_.get_kernel(mod_hy41_128_, "hy41_mla_attn_bf16");
+    k_mla_attn_g8_split_ = l0_.get_kernel(mod_hy41_128_, "hy41_mla_attn_g8_split_bf16");
+    k_mla_attn_g8_reduce_ = l0_.get_kernel(mod_hy41_128_, "hy41_mla_attn_g8_reduce_bf16");
     k_mla_out_gate_ = l0_.get_kernel(mod_hy41_128_, "hy41_mla_out_gate_bf16");
     k_idx_pool_ = l0_.get_kernel(mod_hy41_, "hy41_idx_pool_groups_bf16");
     k_idx_score_ = l0_.get_kernel(mod_hy41_128_, "hy41_idx_score_groups_f32");
@@ -1128,7 +1131,9 @@ void Hy41Engine::init_exl3_moe(const SafetensorsStore& store, const std::string&
 
         const uint64_t total_vram = l0_.total_vram_bytes_;
         const uint64_t used_vram = l0_.alloc_device_bytes_.load();
-        const uint64_t vram_headroom = (1500ull << 20) + (uint64_t)max_chunk_ * (360ull << 10);
+        // alloc_scratch(), KV caches, DFly2.1, TP comm, and EXL3 prefill buffers are already accounted for in used_vram;
+        // match L0Runtime's exact driver reserve (+64 MiB alignment cushion) so every spare MiB becomes an expert slot!
+        const uint64_t vram_headroom = vram_reserve_bytes() + (64ull << 20);
         const uint64_t avail_vram = (total_vram > used_vram + vram_headroom) ? (total_vram - used_vram - vram_headroom) : 0;
         const int total_keys = n_moe_stage * local_E;
         int raw_slots = (int)(avail_vram / expert_slot_bytes_);
@@ -1520,6 +1525,13 @@ void Hy41Engine::alloc_scratch() {
     d_kv_norm_ = alloc_dev((size_t)M * (size_t)cfg_.kv_lora_rank * sizeof(uint16_t));
     d_attn_gate_ = alloc_dev((size_t)M * (size_t)max_local_heads * (size_t)cfg_.v_head_dim * sizeof(uint16_t));
     d_attn_latent_ = alloc_dev((size_t)M * (size_t)max_local_heads * (size_t)cfg_.kv_lora_rank * sizeof(uint16_t));
+    {
+        const int swa_hs = (cfg_.swa_num_attention_heads / tp_plan_.tp_size) * 8;
+        const int dsa_hs = (cfg_.num_attention_heads / tp_plan_.tp_size) * 16;
+        const size_t max_hs = (size_t)std::max(1, std::max(swa_hs, dsa_hs));
+        d_mla_split_meta_ = alloc_dev((size_t)kHy41MaxVerifyK * max_hs * 2ULL * sizeof(float));
+        d_mla_split_acc_ = alloc_dev((size_t)kHy41MaxVerifyK * max_hs * (size_t)cfg_.kv_lora_rank * sizeof(float));
+    }
     d_attn_out_ = alloc_dev((size_t)M * (size_t)max_local_heads * (size_t)cfg_.v_head_dim * sizeof(uint16_t));
     d_sub_out_ = alloc_dev((size_t)M * (size_t)H * sizeof(uint16_t));
     d_sub_norm_ = alloc_dev((size_t)M * (size_t)H * sizeof(uint16_t));
@@ -1926,6 +1938,15 @@ void Hy41Engine::run_attention(int layer_idx, int M, int start_pos) {
                    d_q_full_, lw.kv_cache, lw.learnable_sink, d_idx_table_, d_idx_lens_, d_attn_latent_,
                    start_pos, M, n_heads, cfg_.kv_lora_rank, cfg_.qk_rope_head_dim,
                    ring_cap, cfg_.sliding_window, use_indices, cfg_.index_topk, attn_scale);
+    } else if (cfg_.kv_lora_rank == 512 && cfg_.qk_rope_head_dim == 64 && (n_heads % 8) == 0) {
+        const int n_splits = lw.is_swa ? 8 : 16;
+        l0_.launch(k_mla_attn_g8_split_, (uint32_t)(n_heads / 8), (uint32_t)n_splits, (uint32_t)M, 128, 1, 1,
+                   d_q_full_, lw.kv_cache, d_idx_table_, d_idx_lens_, d_mla_split_meta_, d_mla_split_acc_,
+                   start_pos, M, n_heads, ring_cap, cfg_.sliding_window, use_indices, cfg_.index_topk,
+                   n_splits, attn_scale);
+        l0_.launch(k_mla_attn_g8_reduce_, (uint32_t)(M * n_heads), 1, 1, 128, 1, 1,
+                   d_mla_split_meta_, d_mla_split_acc_, lw.learnable_sink, d_attn_latent_,
+                   n_heads, n_splits);
     } else {
         l0_.launch(k_mla_attn_, (uint32_t)(M * n_heads), 1, 1, 128, 1, 1,
                    d_q_full_, lw.kv_cache, lw.learnable_sink, d_idx_table_, d_idx_lens_, d_attn_latent_,
@@ -2158,7 +2179,7 @@ void Hy41Engine::run_moe_exl3_slab(int layer_idx, int M) {
                 launch_dec_wave(0, n_hit, hit_vslots);
                 moe_vram_hits_ += (uint64_t)n_hit;
             } else {
-                // Full-duplex BCS0 (D2H demote) + BCS1 (H2D promote) overlapped with Wave 0 CCS compute!
+                // DEC_PROMOTE=2 probation streaming + H2D-first BCS0 / full-duplex BCS1 overlapped with Wave 0 CCS!
                 constexpr int kDemoteCap = 16;
                 uint8_t* slab_u8 = static_cast<uint8_t*>(d_expert_slab_);
                 for (int mw0 = 0; mw0 < n_miss; mw0 += kDemoteCap) {
@@ -2185,6 +2206,9 @@ void Hy41Engine::run_moe_exl3_slab(int layer_idx, int M) {
                     // Fresh host_epoch per miss wave (prior wave's BCS0/BCS1 already synced above),
                     // while keeping `epoch` constant for vram_lru_ so Wave 0 VRAM hits stay pinned!
                     const uint64_t host_epoch = ++step_epoch_;
+                    const int ring_bank = (mw0 / kDemoteCap) & 1;
+                    int ring_used = 0;
+                    int demote_used = 0;
 
                     struct Xfer { void* dst; const void* src; size_t bytes; };
                     std::vector<Xfer> d2h_xfers, h2d_xfers;
@@ -2196,13 +2220,27 @@ void Hy41Engine::run_moe_exl3_slab(int layer_idx, int M) {
                         const int key = moe_idx * exl3_local_E_ + miss_lsl[(size_t)(mw0 + i)];
                         const int src_hs = host_lru_->lookup(key);
                         if (src_hs < 0) throw std::runtime_error("Hy41 EXL3 exclusive invariant violated: key missing from host_lru");
+
+                        // Frequency-gated admission (matches DeepSeek-V4.1):
+                        // - Cold untouched round-robin VRAM slots (freq == 0) are replaced immediately on 1st touch!
+                        // - Once VRAM holds warm experts (freq >= 1), 1-hit misses stream through the idle ring (0 D2H, 0 eviction)!
+                        const uint32_t f = std::min<uint32_t>(65000u, (uint32_t)vram_lru_->hit_freq(key) + 1u);
                         int evicted_k = -1;
-                        const int vs = vram_lru_->take_victim_lfu(epoch, 8, &evicted_k);
-                        if (vs < 0) throw std::runtime_error("Hy41 EXL3 vram_lru exhausted");
+                        const int vs = (exl3_ring_base_ > 0)
+                            ? vram_lru_->take_victim_lfu(epoch, 8, &evicted_k, nullptr, (uint16_t)(f - 1u))
+                            : vram_lru_->take_victim_lfu(epoch, 8, &evicted_k);
+                        if (vs < 0) {
+                            vram_lru_->note_hit(key);
+                            const int rslot = exl3_ring_base_ + ring_bank * kDemoteCap + ring_used++;
+                            h2d_xfers.push_back({slab_u8 + (size_t)rslot * sb, host_slot_ptr(src_hs), sb});
+                            host_lru_->pin(src_hs, host_epoch);
+                            miss_vslots[(size_t)i] = rslot;
+                            continue;
+                        }
                         if (evicted_k >= 0) {
                             const int dst_hs = host_lru_->take_free_unpinned(host_epoch);
                             if (dst_hs < 0) throw std::runtime_error("Hy41 EXL3 host_lru has no free unpinned slot");
-                            void* stage_ptr = slab_u8 + (size_t)(exl3_demote_base_ + i) * sb;
+                            void* stage_ptr = slab_u8 + (size_t)(exl3_demote_base_ + demote_used++) * sb;
                             l0_.d2d(stage_ptr, slab_u8 + (size_t)vs * sb, sb);
                             d2h_xfers.push_back({host_slot_ptr(dst_hs), stage_ptr, sb});
                             host_lru_->assign(dst_hs, evicted_k);
@@ -2224,38 +2262,47 @@ void Hy41Engine::run_moe_exl3_slab(int layer_idx, int M) {
                         l0_.event_host_reset(ev_ccs);
                         l0_.event_host_reset(ev_bcs0);
                         l0_.event_host_reset(ev_bcs1);
-                        // Signal CCS after d2d staging completes, BEFORE Wave 0 compute!
+                        // Signal CCS after d2d staging (and any prior wave reading ring) completes, BEFORE Wave 0!
                         l0_.ccs_barrier_signal(ev_ccs);
 
-                        // Launch Wave 0 (all VRAM hits) on CCS concurrently with BCS0/BCS1!
+                        // Launch Wave 0 (all VRAM hits) on CCS concurrently with BCS!
                         if (mw0 == 0 && n_hit > 0) launch_dec_wave(0, n_hit, hit_vslots);
 
-                        // Submit BCS0 D2H (demote victims) and BCS1 H2D (promote misses) in full-duplex!
-                        if (!d2h_xfers.empty()) {
-                            l0_.bcs_wait(ev_ccs);
-                            for (size_t i = 0; i < d2h_xfers.size(); ++i) {
-                                ze_event_handle_t sig = (i + 1 == d2h_xfers.size()) ? ev_bcs0 : nullptr;
-                                l0_.d2h_bcs(d2h_xfers[i].dst, d2h_xfers[i].src, d2h_xfers[i].bytes, sig);
-                            }
-                            exl3_demote_live_ = true;
-                        }
                         if (l0_.has_dual_copy_engine()) {
+                            if (!d2h_xfers.empty()) {
+                                l0_.bcs_wait(ev_ccs);
+                                for (size_t i = 0; i < d2h_xfers.size(); ++i) {
+                                    ze_event_handle_t sig = (i + 1 == d2h_xfers.size()) ? ev_bcs0 : nullptr;
+                                    l0_.d2h_bcs(d2h_xfers[i].dst, d2h_xfers[i].src, d2h_xfers[i].bytes, sig);
+                                }
+                                exl3_demote_live_ = true;
+                            }
                             l0_.bcs2_wait(ev_ccs);
                             for (size_t i = 0; i < h2d_xfers.size(); ++i) {
                                 ze_event_handle_t sig = (i + 1 == h2d_xfers.size()) ? ev_bcs1 : nullptr;
                                 l0_.h2d_bcs2(h2d_xfers[i].dst, h2d_xfers[i].src, h2d_xfers[i].bytes, sig);
                             }
+                            exl3_bcs1_live_ = true;
+                            l0_.ccs_wait(ev_bcs1);
+                            launch_dec_wave(n_hit + mw0, n_hit + mw1, miss_vslots);
                         } else {
-                            if (d2h_xfers.empty()) l0_.bcs_wait(ev_ccs);
+                            // Single BCS0 queue: run H2D FIRST to unblock CCS Wave 1 immediately, then hide D2H behind compute!
+                            l0_.bcs_wait(ev_ccs);
                             for (size_t i = 0; i < h2d_xfers.size(); ++i) {
                                 ze_event_handle_t sig = (i + 1 == h2d_xfers.size()) ? ev_bcs1 : nullptr;
                                 l0_.h2d_bcs(h2d_xfers[i].dst, h2d_xfers[i].src, h2d_xfers[i].bytes, sig);
                             }
+                            exl3_bcs1_live_ = true;
+                            l0_.ccs_wait(ev_bcs1);
+                            launch_dec_wave(n_hit + mw0, n_hit + mw1, miss_vslots);
+                            if (!d2h_xfers.empty()) {
+                                for (size_t i = 0; i < d2h_xfers.size(); ++i) {
+                                    ze_event_handle_t sig = (i + 1 == d2h_xfers.size()) ? ev_bcs0 : nullptr;
+                                    l0_.d2h_bcs(d2h_xfers[i].dst, d2h_xfers[i].src, d2h_xfers[i].bytes, sig);
+                                }
+                                exl3_demote_live_ = true;
+                            }
                         }
-                        exl3_bcs1_live_ = true;
-                        // Pure GPU-side wait on CCS before launching Wave 1!
-                        l0_.ccs_wait(ev_bcs1);
-                        launch_dec_wave(n_hit + mw0, n_hit + mw1, miss_vslots);
                     } else {
                         if (mw0 == 0 && n_hit > 0) launch_dec_wave(0, n_hit, hit_vslots);
                         for (const auto& x : d2h_xfers) l0_.d2h(x.dst, x.src, x.bytes);
