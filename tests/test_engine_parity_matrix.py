@@ -122,6 +122,18 @@ ENGINES = {
         "sessions": ("run_lfm3_session",),
         "tok_family": "lfm3",
     },
+    "hy41": {
+        "tus": ("src/hy41_model.cpp",),
+        "files": (
+            "src/hy41_model.cpp",
+            "src/hy41_model.hpp",
+            "src/hy41_config.hpp",
+            "src/hy41_engram.cpp",
+            "src/hy41_engram.hpp",
+        ),
+        "sessions": ("run_hy41_session",),
+        "tok_family": "hy_v4_flash",
+    },
     "llama": {
         "tus": ("src/llama_model.cpp",),
         "files": (
@@ -164,6 +176,16 @@ WAIVERS = {
     ("inkling2", "tool_calling"): (
         "Tokenizer::supports_tool_calling() explicitly refuses inkling2/inkling2_loop "
         "fail-closed (no official tool-calling chat template)."
+    ),
+    ("hy41", "exl3_loader_or_native_mxfp4"): (
+        "Hy4.1-flash ships official compressed-tensors INT4 g128 + FP8 128x128 weights; "
+        "no public EXL3 checkpoint exists yet."
+    ),
+    ("hy41", "prefix_cache"): (
+        "Hy4.1-flash bring-up phase 1; LineagePrefixCache wiring scheduled for phase 2."
+    ),
+    ("hy41", "spec_clamp_or_driver"): (
+        "Hy4.1-flash bring-up phase 1; DFly2.1 speculative drafter scheduled for phase 2."
     ),
 }
 

@@ -35,6 +35,7 @@
 #include "llama_model.hpp"
 #include "lfm3_model.hpp"
 #include "lfm3_dflash2.hpp"
+#include "hy41_model.hpp"
 #include "nc_dflash_layout.hpp"
 #include "mem_summary.hpp"
 #include "quickstart_advisor.hpp"
@@ -2475,6 +2476,60 @@ struct Lfm3LivePrefixGuard {
         if (live && !keep) live->clear();
     }
 };
+
+static int run_hy41_session(xe2::Hy41Pipeline& engine,
+                            const std::vector<int32_t>& prompt,
+                            int max_tokens, bool stop_on_eos,
+                            const std::set<int32_t>& eos_ids,
+                            const xe2::SamplingParams& sp,
+                            const std::string& dump_logits_path,
+                            SessionIO& io) {
+    if (prompt.empty() || (int)prompt.size() >= engine.max_seq()) {
+        throw std::runtime_error("hy_v4_flash: prompt must be 1.." + std::to_string(engine.max_seq() - 1) + " tokens");
+    }
+    engine.reset();
+    std::mt19937 rng(sp.seed == 0 ? 42u : sp.seed);
+    std::vector<float> logits;
+    std::vector<float>* lp = dump_logits_path.empty() ? nullptr : &logits;
+
+    auto t0 = std::chrono::steady_clock::now();
+    int32_t next_tok = engine.prefill(prompt.data(), (int)prompt.size(), sp, rng, true, lp);
+    auto t1 = std::chrono::steady_clock::now();
+    const double prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+    if (!dump_logits_path.empty() && !logits.empty()) {
+        std::ofstream lf(dump_logits_path, std::ios::binary);
+        lf.write(reinterpret_cast<const char*>(logits.data()), (std::streamsize)(logits.size() * sizeof(float)));
+    }
+
+    int gen = 0;
+    auto td0 = std::chrono::steady_clock::now();
+    while (gen < max_tokens && engine.pos() < engine.max_seq()) {
+        if (stop_on_eos && eos_ids.count(next_tok)) break;
+        if (io.should_abort()) break;
+        ++gen;
+        if (io.on_token && !io.on_token(next_tok, nullptr)) break;
+        if (gen >= max_tokens || engine.pos() >= engine.max_seq()) break;
+        next_tok = engine.decode_step(next_tok, sp, rng, nullptr);
+    }
+    auto td1 = std::chrono::steady_clock::now();
+    const double decode_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
+    if (io.stats) {
+        io.stats->prompt_tokens = (int)prompt.size();
+        io.stats->prefill_tokens = (int)prompt.size();
+        io.stats->completion_tokens = gen;
+        io.stats->prefill_ms = prefill_ms;
+        io.stats->decode_ms = decode_ms;
+    } else if (!io.quiet) {
+        std::fprintf(stderr, "\n[Hy4.1] prompt=%zu (%.1f tok/s) gen=%d (%.2f tok/s) | moe vram=%llu ram=%llu nvme=%llu\n",
+                     prompt.size(), prefill_ms > 0 ? prompt.size() * 1000.0 / prefill_ms : 0.0,
+                     gen, decode_ms > 0 ? gen * 1000.0 / decode_ms : 0.0,
+                     (unsigned long long)engine.moe_vram_hits(),
+                     (unsigned long long)engine.moe_ram_hits(),
+                     (unsigned long long)engine.moe_nvme_reads());
+    }
+    return 0;
+}
 
 static int run_lfm3_session(xe2::Lfm3Engine& engine,
                             xe2::Lfm3DFlash2Drafter* drafter,
@@ -11369,6 +11424,7 @@ static int run_main(int argc, char** original_argv) {
     const bool glm5_type = (model_type == "glm5_next" || model_type == "glm5_next_text");
     const bool nemochonk_type = (model_type == "nemochonk");
     const bool muse_glimmer_type = (model_type == "muse_glimmer" || model_type == "muse_glimmer_text");
+    const bool hy41_type = (model_type == "hy_v4_flash");
     // XE_GLM5_EP: GLM-5.3's env alias for --ep (XE_DSV41_EP still accepted; --ep flag wins over both).
     if (glm5_type && ep_arg.empty()) {
         const char* ge = std::getenv("XE_GLM5_EP");
@@ -11405,8 +11461,8 @@ static int run_main(int argc, char** original_argv) {
         }
         (void)xe2::dsv41_ep_validate(ep_size, pp_auto ? 2 : pp_size, tp_size, ep_nd, ep_explicit);
     }
-    if (!dsv41_type && !glm5_type && !nemochonk_type && (!engram_dirs.empty() || engram_format_arg != "auto" || expert_vram_slots != -1 || moe_cache_bias > 0.0f || moe_host_off)) {
-        throw std::runtime_error("--engram-dir / --engram-format / --expert-vram-slots / --moe-cache-bias / --moe-host-gb off are DeepSeek-V4.1/GLM-5.3/NemoChonk only (got model_type=" + model_type + ")");
+    if (!dsv41_type && !glm5_type && !nemochonk_type && !hy41_type && (!engram_dirs.empty() || engram_format_arg != "auto" || expert_vram_slots != -1 || moe_cache_bias > 0.0f || moe_host_off)) {
+        throw std::runtime_error("--engram-dir / --engram-format / --expert-vram-slots / --moe-cache-bias / --moe-host-gb off are DeepSeek-V4.1/GLM-5.3/NemoChonk/Hy4.1 only (got model_type=" + model_type + ")");
     }
     if ((glm5_type || nemochonk_type) && (!engram_dirs.empty() || engram_format_arg != "auto" || moe_cache_bias > 0.0f)) {
         throw std::runtime_error("--engram-dir / --engram-format / --moe-cache-bias are DeepSeek-V4.1 only");
@@ -11729,8 +11785,8 @@ static int run_main(int argc, char** original_argv) {
         if (!moe_host_arg.empty() && moe_host_arg != "auto") {
             throw std::runtime_error("--moe-host-gb is Qwen4 MoE only; Gemma-4 does not use the Qwen4 host expert tier");
         }
-    } else if (!qwen4_moe_type && !dsv41_type && !glm5_type && !nemochonk_type && moe_cache.host_gb >= 0.0) {
-        throw std::runtime_error("--moe-host-gb is Qwen4 MoE / DeepSeek-V4.1 / GLM-5.3 / NemoChonk only (got model_type=" + model_type + ")");
+    } else if (!qwen4_moe_type && !dsv41_type && !glm5_type && !nemochonk_type && !hy41_type && moe_cache.host_gb >= 0.0) {
+        throw std::runtime_error("--moe-host-gb is Qwen4 MoE / DeepSeek-V4.1 / GLM-5.3 / NemoChonk / Hy4.1 only (got model_type=" + model_type + ")");
     }
     const bool dense_batch = max_concurrent > 1 && xe2::dense_batch_model(model_type);
     if (dense_batch) {
@@ -11821,7 +11877,7 @@ static int run_main(int argc, char** original_argv) {
     if (muse_glimmer_type && prefill_chunk > 4096) {
         throw std::runtime_error("--prefill-chunk must be in 0..4096 on muse_glimmer (got " + std::to_string(prefill_chunk) + ")");
     }
-    if (!qwen4_moe_type && !qwen3_hybrid_type && !gemma4_chunk_type && !llama_dense_type && !dsv41_type && !glm5_type && !nemochonk_type && !muse_glimmer_type &&
+    if (!qwen4_moe_type && !qwen3_hybrid_type && !gemma4_chunk_type && !llama_dense_type && !dsv41_type && !glm5_type && !nemochonk_type && !muse_glimmer_type && !hy41_type &&
         model_type != "nemotron_h" && model_type != "inkling2_loop" && model_type != "lfm3" && prefill_chunk > 128) {
         // Gemma-4, Llama/Qwen3 and LFM3 validate the chunk in the engine (E4B up to 4096, Gemma-4/Llama EXL3/LFM3 up to 2048).
         throw std::runtime_error("--prefill-chunk > 128 is only supported on qwen4_moe, qwen3_5, nemotron_h, llama/qwen3, inkling2_loop, Gemma-4, deepseek_v41, glm53, nemochonk, muse_glimmer and lfm3");
@@ -14349,6 +14405,53 @@ static int run_main(int argc, char** original_argv) {
         return rc;
     }
 
+
+    if (model_type == "hy_v4_flash") {
+        if (max_concurrent != 1 || tp_size != 1 || suffix_k > 0 || mtp_k > 0 || want_loop) {
+            throw std::runtime_error("Hy4.1-flash supports 1x GPU or --pp N|auto (no --tp/--loop/--max-concurrent > 1 yet)");
+        }
+        xe2::Hy41Options hopt;
+        hopt.max_seq = max_seq;
+        hopt.prefill_chunk = (prefill_chunk > 0) ? prefill_chunk : 256;
+        hopt.moe_host_gb = moe_host_off ? 0.0 : moe_cache.host_gb;
+        hopt.expert_vram_slots = expert_vram_slots;
+        hopt.disable_engram = xe2::env_flag_on("XE_HY41_NO_ENGRAM");
+        hopt.greedy = (sp.temperature <= 0.0f);
+
+        std::vector<std::unique_ptr<xe2::L0Runtime>> extra_rts;
+        std::vector<xe2::L0Runtime*> rts;
+        rts.push_back(&l0);
+        const int want_pp = pp_auto ? (int)device_ids.size() : std::max(1, pp_size);
+        if (want_pp > 1) {
+            if ((int)device_ids.size() < want_pp) {
+                throw std::runtime_error("Hy4.1-flash --pp " + std::to_string(want_pp) + " needs at least " +
+                                         std::to_string(want_pp) + " visible GPUs");
+            }
+            for (int i = 1; i < want_pp; ++i) {
+                auto rt = std::make_unique<xe2::L0Runtime>(device_ids[(size_t)i]);
+                rts.push_back(rt.get());
+                extra_rts.push_back(std::move(rt));
+            }
+        }
+        xe2::Hy41Pipeline engine(rts, model_dir, kernel_dir, hopt);
+        if (serve_mode) {
+            auto hcfg = make_http_cfg(engine.max_seq());
+            hcfg.prefix_cache = false;
+            hcfg.drafter = "none";
+            hcfg.thinking_budget_enforced = false;
+            return serve_or_repl(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
+                GenerateStats st;
+                SessionIO io = make_server_io(req, std::move(cb), st);
+                run_hy41_session(engine, req.prompt_ids, req.max_tokens, req.stop_on_eos, eos_ids, req.sampling, "", io);
+                return st;
+            });
+        }
+        Tokenizer::StreamDecoder* dec = nullptr;
+        SessionIO io = make_cli_io(dec);
+        int rc = run_hy41_session(engine, prompt, max_tokens, stop_on_eos, eos_ids, sp, dump_logits_path, io);
+        finish_cli_io(dec);
+        return rc;
+    }
 
     if (model_type == "lfm3") {
         if (kv_dtype_str != "bf16" || kv_quant_explicit) {

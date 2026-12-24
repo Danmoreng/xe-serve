@@ -177,6 +177,8 @@ add_executable(xe-serve
     src/llama_model.cpp
     src/lfm3_model.cpp
     src/lfm3_dflash2.cpp
+    src/hy41_model.cpp
+    src/hy41_engram.cpp
     src/qwen4_vision.cpp
     src/qwen4_dflash2.cpp
     src/deepseek_v41_engram.cpp

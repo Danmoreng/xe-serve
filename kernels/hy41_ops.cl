@@ -1,0 +1,1211 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
+#pragma OPENCL FP_CONTRACT OFF
+#pragma OPENCL EXTENSION cl_intel_subgroups : enable
+#pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
+#pragma OPENCL EXTENSION cl_khr_fp16 : enable
+
+// ============================================================================================================
+// Hy4.1-flash (hy_v4_flash) Xe2 OpenCL kernels (bmg_g21 / bmg_g31 / portable SPIR-V, 0 B spill, zero FP64).
+// Implements:
+//   - Identity Hyper-Connections (iHC: 4 residual streams, no Sinkhorn)
+//   - Sandwich RMSNorm (exact reference cast-before-weight-mul)
+//   - Interleaved M-RoPE (trailing 64 channels)
+//   - Gated Absorbed MLA with Learnable Sink (SWA-512 64H + DSA-2048 32H)
+//   - Compressed Indexer (kpool=4 gated softmax pooling + deterministic top-511 group select)
+//   - FP8 E4M3 128x128 block-scaled linear (BF16 scales) & BF16 linear / FP32 lm_head
+//   - LatentMoE: FP32 sigmoid router top-16 + I32-packed INT4 g128 symmetric experts w/ clamped SwiGLU (limit=10)
+//   - Engram per-head norm, signed-sqrt sigmoid gate, and 4-stream injection
+// Sub-group size 16 everywhere.
+// ============================================================================================================
+
+#define SG 16
+
+inline float bf2f(ushort b) { return as_float(((uint)b) << 16); }
+inline ushort f2bf(float f) {
+    uint u = as_uint(f);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return (ushort)(u >> 16);
+}
+inline float bfr(float f) { return bf2f(f2bf(f)); }
+inline float e4m3_to_f(uint c) {
+    ushort h = (ushort)(((c & 0x7Fu) << 7) | ((c & 0x80u) << 8));
+    return convert_float(as_half(h)) * 256.0f;
+}
+inline float silu_f(float g) { return g / (1.0f + exp(-g)); }
+inline float sigmoid_f(float x) { return 1.0f / (1.0f + exp(-x)); }
+
+// ------------------------------------------------------------------------------------------------------------
+// 1. Token embedding lookup replicated across hc_mult streams: out[row, s, j] = embed[ids[row], j]
+// ------------------------------------------------------------------------------------------------------------
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void hy41_embed_replicate_bf16(const global int* ids, const global ushort* embed,
+                                      global ushort* streams, const int H, const int hc_mult, const int M) {
+    const int gid = get_global_id(0);
+    const int total = M * H;
+    if (gid >= total) return;
+    const int row = gid / H;
+    const int col = gid % H;
+    const int tok = ids[row];
+    const ushort v = embed[(size_t)tok * (size_t)H + (size_t)col];
+    for (int s = 0; s < hc_mult; ++s) {
+        streams[((size_t)row * (size_t)hc_mult + (size_t)s) * (size_t)H + (size_t)col] = v;
+    }
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// 2. HYV4FlashRMSNorm: normalize in FP32, cast to BF16, then multiply by BF16 weight (reference order).
+//    One WG (128 WI = 8 SGs) per row.
+// ------------------------------------------------------------------------------------------------------------
+__attribute__((reqd_work_group_size(128, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void hy41_rmsnorm_bf16(const global ushort* x, const global ushort* w, global ushort* y,
+                              const int N, const int x_stride, const int y_stride, const float eps) {
+    const int row = get_group_id(0);
+    const int lid = get_local_id(0);
+    local float part[8];
+    const global ushort* xr = x + (size_t)row * (size_t)x_stride;
+    float s = 0.0f;
+    for (int i = lid; i < N; i += 128) {
+        float v = bf2f(xr[i]);
+        s += v * v;
+    }
+    s = sub_group_reduce_add(s);
+    if (get_sub_group_local_id() == 0) part[get_sub_group_id()] = s;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float tot = 0.0f;
+    for (int i = 0; i < 8; ++i) tot += part[i];
+    const float r = rsqrt(tot / (float)N + eps);
+    global ushort* yr = y + (size_t)row * (size_t)y_stride;
+    for (int i = lid; i < N; i += 128) {
+        float normed = bfr(bf2f(xr[i]) * r);
+        yr[i] = f2bf(bf2f(w[i]) * normed);
+    }
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// 3. iHC collapse: streams [M, 4, H] -> post [M, 4] (fp32) & collapsed [M, H] (bf16).
+//    fn is fp32 [2*hc_mult, hc_mult*H], base is fp32 [2*hc_mult], scale is fp32 [2].
+//    One WG (128 WI) per row.
+// ------------------------------------------------------------------------------------------------------------
+__attribute__((reqd_work_group_size(128, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void hy41_ihc_collapse_bf16(const global ushort* streams,
+                                   const global float* fn,
+                                   const global float* base,
+                                   const global float* scale,
+                                   global float* post_out,
+                                   global ushort* collapsed_out,
+                                   const int H, const int hc_mult,
+                                   const float norm_eps, const float hc_eps, const float hc_mag) {
+    const int row = get_group_id(0);
+    const int lid = get_local_id(0);
+    const int sg = get_sub_group_id();
+    const int lane = get_sub_group_local_id();
+    const int flat_dim = hc_mult * H;
+    const global ushort* sr = streams + (size_t)row * (size_t)flat_dim;
+
+    local float part[8];
+    local float pre_w[8];
+    local float post_w[8];
+
+    // Pass 1: RMS over flat_dim + dot products with fn[0..2*hc_mult-1]
+    float sq = 0.0f;
+    float dot[8];
+    for (int k = 0; k < 8; ++k) dot[k] = 0.0f;
+    const int n_rows_fn = 2 * hc_mult;
+    for (int i = lid; i < flat_dim; i += 128) {
+        float v = bf2f(sr[i]);
+        sq += v * v;
+        for (int k = 0; k < n_rows_fn; ++k) {
+            dot[k] = fma(v, fn[(size_t)k * (size_t)flat_dim + (size_t)i], dot[k]);
+        }
+    }
+    sq = sub_group_reduce_add(sq);
+    if (lane == 0) part[sg] = sq;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float sq_tot = 0.0f;
+    for (int i = 0; i < 8; ++i) sq_tot += part[i];
+    const float r = rsqrt(sq_tot / (float)flat_dim + norm_eps);
+
+    for (int k = 0; k < n_rows_fn; ++k) {
+        float d = sub_group_reduce_add(dot[k]);
+        if (lane == 0) part[sg] = d;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (lid == 0) {
+            float dtot = 0.0f;
+            for (int i = 0; i < 8; ++i) dtot += part[i];
+            float mix = dtot * r;
+            if (k < hc_mult) {
+                pre_w[k] = sigmoid_f(mix * scale[0] + base[k]) + hc_eps;
+            } else {
+                int pk = k - hc_mult;
+                float pw = hc_mag * sigmoid_f(mix * scale[1] + base[k]) + hc_eps;
+                post_w[pk] = pw;
+                post_out[(size_t)row * (size_t)hc_mult + (size_t)pk] = pw;
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    global ushort* co = collapsed_out + (size_t)row * (size_t)H;
+    for (int j = lid; j < H; j += 128) {
+        float acc = 0.0f;
+        for (int s = 0; s < hc_mult; ++s) {
+            acc = fma(pre_w[s], bf2f(sr[(size_t)s * (size_t)H + (size_t)j]), acc);
+        }
+        co[j] = f2bf(acc);
+    }
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// 4. iHC expand: streams[row, s, j] = bf16(post[row, s] * output[row, j] + streams[row, s, j])
+// ------------------------------------------------------------------------------------------------------------
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void hy41_ihc_expand_bf16(const global float* post, const global ushort* output,
+                                 global ushort* streams, const int H, const int hc_mult, const int M) {
+    const int gid = get_global_id(0);
+    const int total = M * H;
+    if (gid >= total) return;
+    const int row = gid / H;
+    const int j = gid % H;
+    const float out_v = bf2f(output[(size_t)row * (size_t)H + (size_t)j]);
+    for (int s = 0; s < hc_mult; ++s) {
+        const size_t idx = ((size_t)row * (size_t)hc_mult + (size_t)s) * (size_t)H + (size_t)j;
+        const float pw = post[(size_t)row * (size_t)hc_mult + (size_t)s];
+        streams[idx] = f2bf(fma(pw, out_v, bf2f(streams[idx])));
+    }
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// 5. iHC head collapse: streams [M, hc_mult, H] -> out [M, H] (bf16).
+// ------------------------------------------------------------------------------------------------------------
+__attribute__((reqd_work_group_size(128, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void hy41_ihc_head_bf16(const global ushort* streams,
+                               const global float* hc_fn,
+                               const global float* hc_base,
+                               const global float* hc_scale,
+                               global ushort* out,
+                               const int H, const int hc_mult,
+                               const float norm_eps, const float hc_eps) {
+    const int row = get_group_id(0);
+    const int lid = get_local_id(0);
+    const int sg = get_sub_group_id();
+    const int lane = get_sub_group_local_id();
+    const int flat_dim = hc_mult * H;
+    const global ushort* sr = streams + (size_t)row * (size_t)flat_dim;
+
+    local float part[8];
+    local float pre_w[8];
+
+    float sq = 0.0f;
+    float dot[4];
+    for (int k = 0; k < 4; ++k) dot[k] = 0.0f;
+    for (int i = lid; i < flat_dim; i += 128) {
+        float v = bf2f(sr[i]);
+        sq += v * v;
+        for (int k = 0; k < hc_mult; ++k) {
+            dot[k] = fma(v, hc_fn[(size_t)k * (size_t)flat_dim + (size_t)i], dot[k]);
+        }
+    }
+    sq = sub_group_reduce_add(sq);
+    if (lane == 0) part[sg] = sq;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float sq_tot = 0.0f;
+    for (int i = 0; i < 8; ++i) sq_tot += part[i];
+    const float r = rsqrt(sq_tot / (float)flat_dim + norm_eps);
+
+    for (int k = 0; k < hc_mult; ++k) {
+        float d = sub_group_reduce_add(dot[k]);
+        if (lane == 0) part[sg] = d;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (lid == 0) {
+            float dtot = 0.0f;
+            for (int i = 0; i < 8; ++i) dtot += part[i];
+            pre_w[k] = sigmoid_f((dtot * r) * hc_scale[0] + hc_base[k]) + hc_eps;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    global ushort* yr = out + (size_t)row * (size_t)H;
+    for (int j = lid; j < H; j += 128) {
+        float acc = 0.0f;
+        for (int s = 0; s < hc_mult; ++s) {
+            acc = fma(pre_w[s], bf2f(sr[(size_t)s * (size_t)H + (size_t)j]), acc);
+        }
+        yr[j] = f2bf(acc);
+    }
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// 6. Interleaved RoPE on trailing rope_dim channels of a [M, n_heads, head_dim] tensor in-place.
+//    cos_sin_inv_freq is fp32 [rope_dim / 2]; positions is int [M] (or start_pos + row when pos_ptr == NULL).
+// ------------------------------------------------------------------------------------------------------------
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void hy41_interleaved_rope_bf16(global ushort* x, const global float* inv_freq,
+                                       const int start_pos, const int M, const int n_heads,
+                                       const int head_dim, const int nope_dim, const int rope_dim) {
+    const int half_r = rope_dim >> 1;
+    const int gid = get_global_id(0);
+    const int total = M * n_heads * half_r;
+    if (gid >= total) return;
+    const int pair = gid % half_r;
+    const int tmp = gid / half_r;
+    const int h = tmp % n_heads;
+    const int row = tmp / n_heads;
+    const float ang = (float)(start_pos + row) * inv_freq[pair];
+    const float c = cos(ang);
+    const float s = sin(ang);
+    const size_t base = ((size_t)row * (size_t)n_heads + (size_t)h) * (size_t)head_dim + (size_t)nope_dim + (size_t)(pair * 2);
+    const float e = bf2f(x[base]);
+    const float o = bf2f(x[base + 1]);
+    x[base]     = f2bf(e * c - o * s);
+    x[base + 1] = f2bf(o * c + e * s);
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// 7. Store latent KV (kv_normed [M, kv_lora] + k_rot [M, rope_dim] rotated in-place) into KV cache.
+//    For SWA (ring_cap > 0): slot = (start_pos + row) % ring_cap. For DSA (ring_cap == 0): slot = start_pos + row.
+// ------------------------------------------------------------------------------------------------------------
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void hy41_kv_rope_store_bf16(const global ushort* kv_latent_normed,
+                                    const global ushort* kv_a_raw,
+                                    const global float* inv_freq,
+                                    global ushort* kv_cache,
+                                    const int start_pos, const int M,
+                                    const int kv_lora, const int rope_dim, const int ring_cap) {
+    const int kv_dim = kv_lora + rope_dim;
+    const int gid = get_global_id(0);
+    const int total = M * kv_dim;
+    if (gid >= total) return;
+    const int row = gid / kv_dim;
+    const int col = gid % kv_dim;
+    const int pos = start_pos + row;
+    const int slot = (ring_cap > 0) ? (pos % ring_cap) : pos;
+    global ushort* dst = kv_cache + (size_t)slot * (size_t)kv_dim;
+    if (col < kv_lora) {
+        dst[col] = kv_latent_normed[(size_t)row * (size_t)kv_lora + (size_t)col];
+    } else {
+        const int r = col - kv_lora;
+        const int pair = r >> 1;
+        const float ang = (float)pos * inv_freq[pair];
+        const float c = cos(ang);
+        const float s = sin(ang);
+        const size_t src_base = (size_t)row * (size_t)kv_dim + (size_t)kv_lora + (size_t)(pair * 2);
+        const float e = bf2f(kv_a_raw[src_base]);
+        const float o = bf2f(kv_a_raw[src_base + 1]);
+        dst[col] = f2bf((r & 1) ? (o * c + e * s) : (e * c - o * s));
+    }
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// 8. Absorbed Q projection: q_nope [M, H, nope=192] @ W_k [H, nope=192, kv_lora=512] -> q_full [M, H, 576]
+//    (also copies q_rot [M, H, 64] into trailing 64 channels of q_full).
+//    W_k is stored as [H, nope + v_dim, kv_lora] (directly from kv_b_proj.weight [H*(nope+v_dim), kv_lora]!).
+//    Grid: (M * H, ceil(576 / 16)) * SG=16.
+// ------------------------------------------------------------------------------------------------------------
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void hy41_mla_absorb_q_bf16(const global ushort* q_b,
+                                   const global ushort* kv_b_weight,
+                                   global ushort* q_full,
+                                   const int M, const int n_heads,
+                                   const int nope_dim, const int rope_dim,
+                                   const int v_dim, const int kv_lora) {
+    const int mh = get_global_id(1);
+    const int col = get_global_id(0);
+    const int kv_dim = kv_lora + rope_dim;
+    if (mh >= M * n_heads || col >= kv_dim) return;
+    const int row = mh / n_heads;
+    const int h = mh % n_heads;
+    const int qk_dim = nope_dim + rope_dim;
+    const global ushort* qr = q_b + ((size_t)row * (size_t)n_heads + (size_t)h) * (size_t)qk_dim;
+    global ushort* dst = q_full + ((size_t)row * (size_t)n_heads + (size_t)h) * (size_t)kv_dim;
+    if (col >= kv_lora) {
+        dst[col] = qr[nope_dim + (col - kv_lora)];
+        return;
+    }
+    // W_k[h, d, col] = kv_b_weight[(h * (nope_dim + v_dim) + d) * kv_lora + col]
+    const size_t w_head_base = (size_t)h * (size_t)(nope_dim + v_dim) * (size_t)kv_lora + (size_t)col;
+    float acc = 0.0f;
+    for (int d = 0; d < nope_dim; ++d) {
+        acc = fma(bf2f(qr[d]), bf2f(kv_b_weight[w_head_base + (size_t)d * (size_t)kv_lora]), acc);
+    }
+    dst[col] = f2bf(acc);
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// 9. Absorbed MLA Attention with Learnable Sink (supports SWA ring buffer, DSA dense, and DSA sparse indices).
+//    One WG (128 WI = 8 SGs) per (row, head).
+//    q_full [M, n_heads, 576], kv_cache [cap, 576], sinks [n_heads] (fp32), out_latent [M, n_heads, 512].
+//    If use_indices != 0: reads key positions from idx_table[row * idx_width + k] (until -1 or idx_len[row]).
+//    Else if ring_cap > 0 (SWA): attends to [max(0, pos - window + 1) .. pos] mapped via % ring_cap.
+//    Else (DSA dense): attends to [0 .. pos].
+// ------------------------------------------------------------------------------------------------------------
+__attribute__((reqd_work_group_size(128, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void hy41_mla_attn_bf16(const global ushort* q_full,
+                               const global ushort* kv_cache,
+                               const global float* sinks,
+                               const global int* idx_table,
+                               const global int* idx_lens,
+                               global ushort* out_latent,
+                               const int start_pos, const int M, const int n_heads,
+                               const int kv_lora, const int rope_dim,
+                               const int ring_cap, const int window,
+                               const int use_indices, const int idx_width,
+                               const float scale) {
+    const int mh = get_group_id(0);
+    const int row = mh / n_heads;
+    const int h = mh % n_heads;
+    const int lid = get_local_id(0);
+    const int sg = get_sub_group_id();
+    const int lane = get_sub_group_local_id();
+    const int kv_dim = kv_lora + rope_dim;
+    const int pos = start_pos + row;
+
+    local float q_sh[576];
+    local float red[8];
+    const global ushort* qr = q_full + (size_t)mh * (size_t)kv_dim;
+    for (int d = lid; d < kv_dim; d += 128) q_sh[d] = bf2f(qr[d]);
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    int n_keys = 0;
+    int key_start = 0;
+    if (use_indices) {
+        n_keys = idx_lens[row];
+    } else if (ring_cap > 0) {
+        key_start = (pos + 1 > window) ? (pos + 1 - window) : 0;
+        n_keys = pos - key_start + 1;
+    } else {
+        key_start = 0;
+        n_keys = pos + 1;
+    }
+
+    // Online softmax initialized with the learnable sink logit (which contributes 0 to value sum).
+    float max_l = sinks[h];
+    float sum_e = 1.0f;
+    // Each of the 128 threads owns 4 output channels of kv_lora=512 (lid + k*128).
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+
+    const global int* row_idx = use_indices ? (idx_table + (size_t)row * (size_t)idx_width) : 0;
+    for (int k = 0; k < n_keys; ++k) {
+        int slot;
+        if (use_indices) {
+            slot = row_idx[k];
+            if (slot < 0) continue;
+        } else if (ring_cap > 0) {
+            slot = (key_start + k) % ring_cap;
+        } else {
+            slot = key_start + k;
+        }
+        const global ushort* kr = kv_cache + (size_t)slot * (size_t)kv_dim;
+        float dot = 0.0f;
+        for (int d = lid; d < kv_dim; d += 128) {
+            dot = fma(q_sh[d], bf2f(kr[d]), dot);
+        }
+        dot = sub_group_reduce_add(dot);
+        if (lane == 0) red[sg] = dot;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        float l = 0.0f;
+        for (int i = 0; i < 8; ++i) l += red[i];
+        l *= scale;
+
+        float new_max = fmax(max_l, l);
+        float alpha = exp(max_l - new_max);
+        float w = exp(l - new_max);
+        sum_e = sum_e * alpha + w;
+        max_l = new_max;
+
+        acc0 = fma(w, bf2f(kr[lid]), acc0 * alpha);
+        acc1 = fma(w, bf2f(kr[lid + 128]), acc1 * alpha);
+        acc2 = fma(w, bf2f(kr[lid + 256]), acc2 * alpha);
+        acc3 = fma(w, bf2f(kr[lid + 384]), acc3 * alpha);
+    }
+
+    const float inv_s = 1.0f / sum_e;
+    global ushort* yr = out_latent + (size_t)mh * (size_t)kv_lora;
+    yr[lid]       = f2bf(acc0 * inv_s);
+    yr[lid + 128] = f2bf(acc1 * inv_s);
+    yr[lid + 256] = f2bf(acc2 * inv_s);
+    yr[lid + 384] = f2bf(acc3 * inv_s);
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// 10. Absorbed V up-projection + sigmoid output gate:
+//     out[row, h, v] = (sum_c out_latent[row, h, c] * W_v[h, v, c]) * sigmoid(gate[row, h, v])
+//     W_v[h, v, c] = kv_b_weight[(h * (nope_dim + v_dim) + nope_dim + v) * kv_lora + c].
+//     Grid: (v_dim, M * n_heads), SG=16.
+// ------------------------------------------------------------------------------------------------------------
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void hy41_mla_out_gate_bf16(const global ushort* out_latent,
+                                   const global ushort* kv_b_weight,
+                                   const global ushort* gate_buf,
+                                   global ushort* out,
+                                   const int M, const int n_heads,
+                                   const int nope_dim, const int v_dim, const int kv_lora) {
+    const int mh = get_global_id(1);
+    const int v = get_global_id(0);
+    if (mh >= M * n_heads || v >= v_dim) return;
+    const int h = mh % n_heads;
+    const global ushort* ol = out_latent + (size_t)mh * (size_t)kv_lora;
+    const global ushort* wv = kv_b_weight + ((size_t)h * (size_t)(nope_dim + v_dim) + (size_t)(nope_dim + v)) * (size_t)kv_lora;
+    float acc = 0.0f;
+    for (int c = 0; c < kv_lora; ++c) {
+        acc = fma(bf2f(ol[c]), bf2f(wv[c]), acc);
+    }
+    const size_t idx = (size_t)mh * (size_t)v_dim + (size_t)v;
+    const float g = sigmoid_f(bf2f(gate_buf[idx]));
+    out[idx] = f2bf(bfr(acc) * g);
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// 11. Compressed Indexer: pool complete groups of kpool=4 normalized token keys -> group_keys [n_groups, 128]
+//     with key_norm + interleaved RoPE at group's first token position.
+//     One WG (128 WI) per group.
+// ------------------------------------------------------------------------------------------------------------
+__attribute__((reqd_work_group_size(128, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void hy41_idx_pool_groups_bf16(const global ushort* token_keys,
+                                      const global float* w_val,
+                                      const global float* w_gate,
+                                      const global float* ape,
+                                      const global float* key_norm_w,
+                                      const global float* inv_freq,
+                                      global ushort* group_keys_out,
+                                      const int first_group, const int kpool,
+                                      const int head_dim, const int rope_dim, const float eps) {
+    const int g = get_group_id(0);
+    const int gid = first_group + g;
+    const int d = get_local_id(0);
+    const int sg = get_sub_group_id();
+    const int lane = get_sub_group_local_id();
+
+    local float tk[4][128];
+    local float part[8];
+    local float pooled_sh[128];
+
+    const int base_tok = gid * kpool;
+    for (int t = 0; t < kpool; ++t) {
+        tk[t][d] = bf2f(token_keys[(size_t)(base_tok + t) * (size_t)head_dim + (size_t)d]);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    // Compute values[t, d] and gates[t, d] for this channel d
+    float val[4];
+    float gt[4];
+    float gmax = -1e30f;
+    for (int t = 0; t < kpool; ++t) {
+        float vv = 0.0f, gg = 0.0f;
+        for (int k = 0; k < head_dim; ++k) {
+            float xk = tk[t][k];
+            vv = fma(xk, w_val[(size_t)d * (size_t)head_dim + (size_t)k], vv);
+            gg = fma(xk, w_gate[(size_t)d * (size_t)head_dim + (size_t)k], gg);
+        }
+        val[t] = vv;
+        gt[t] = gg + ape[(size_t)t * (size_t)head_dim + (size_t)d];
+        gmax = fmax(gmax, gt[t]);
+    }
+    float gsum = 0.0f;
+    for (int t = 0; t < kpool; ++t) {
+        gt[t] = exp(gt[t] - gmax);
+        gsum += gt[t];
+    }
+    float p = 0.0f;
+    for (int t = 0; t < kpool; ++t) p = fma(val[t], gt[t] / gsum, p);
+
+    // RMSNorm over head_dim=128
+    float sq = sub_group_reduce_add(p * p);
+    if (lane == 0) part[sg] = sq;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float sq_tot = 0.0f;
+    for (int i = 0; i < 8; ++i) sq_tot += part[i];
+    float normed = p * rsqrt(sq_tot / (float)head_dim + eps) * key_norm_w[d];
+    pooled_sh[d] = bfr(normed);
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    // Interleaved RoPE on trailing rope_dim=64 at position base_tok
+    const int nope = head_dim - rope_dim;
+    float out_v = pooled_sh[d];
+    if (d >= nope) {
+        const int r = d - nope;
+        const int pair = r >> 1;
+        const float ang = (float)base_tok * inv_freq[pair];
+        const float c = cos(ang);
+        const float s = sin(ang);
+        const float e = pooled_sh[nope + pair * 2];
+        const float o = pooled_sh[nope + pair * 2 + 1];
+        out_v = (r & 1) ? (o * c + e * s) : (e * c - o * s);
+    }
+    group_keys_out[(size_t)gid * (size_t)head_dim + (size_t)d] = f2bf(out_v);
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// 12. Compressed Indexer score: compute fp32 score[row, g] = sum_h head_w[row, h] * relu(q[row, h] . gk[g])
+//     for g < own_group(row). Grid: (n_groups, M), SG=16.
+// ------------------------------------------------------------------------------------------------------------
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void hy41_idx_score_groups_f32(const global ushort* q_idx,
+                                      const global ushort* head_w,
+                                      const global ushort* group_keys,
+                                      global float* scores_out,
+                                      const int start_pos, const int M,
+                                      const int n_groups, const int kpool,
+                                      const int n_heads, const int head_dim) {
+    const int g = get_global_id(0);
+    const int row = get_global_id(1);
+    if (g >= n_groups || row >= M) return;
+    const int own_group = (start_pos + row) / kpool;
+    if (g >= own_group) {
+        scores_out[(size_t)row * (size_t)n_groups + (size_t)g] = -1e30f;
+        return;
+    }
+    const float wscale = rsqrt((float)n_heads * (float)head_dim);
+    const global ushort* gk = group_keys + (size_t)g * (size_t)head_dim;
+    const global ushort* hw = head_w + (size_t)row * (size_t)n_heads;
+    float total = 0.0f;
+    for (int h = 0; h < n_heads; ++h) {
+        const global ushort* qh = q_idx + ((size_t)row * (size_t)n_heads + (size_t)h) * (size_t)head_dim;
+        float dot = 0.0f;
+        for (int d = 0; d < head_dim; ++d) dot = fma(bf2f(qh[d]), bf2f(gk[d]), dot);
+        if (dot > 0.0f) total = fma(bf2f(hw[h]) * wscale, dot, total);
+    }
+    scores_out[(size_t)row * (size_t)n_groups + (size_t)g] = total;
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// 13. FP8 E4M3 128x128 block-scaled linear: Y[m, n] = sum_k X[m, k] * (e4m3(W[n, k]) * S[n/128, k/128]).
+//     Vectorized uint2 (8xFP8 = 128B/SG burst) + uint4 (8xBF16) loads for >= 88% MBU at M=1..16.
+//     One SG (16 lanes) computes 1 output element (m, n). Grid: (ceil(N/8), M), Local: (128, 1, 1).
+// ------------------------------------------------------------------------------------------------------------
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void hy41_fp8_b128_linear_bf16(const global ushort* x,
+                                      const global uchar* w,
+                                      const global ushort* w_scale,
+                                      global ushort* y,
+                                      const int M, const int N, const int K) {
+    const int n = get_global_id(0) / SG;
+    const int m = get_global_id(1);
+    const int lane = get_sub_group_local_id();
+    if (n >= N || m >= M) return;
+    const int k_blocks = (K + 127) >> 7;
+    const int nb = n >> 7;
+    const global ushort* xr = x + (size_t)m * (size_t)K;
+    const global uchar* wr = w + (size_t)n * (size_t)K;
+    const global ushort* sr = w_scale + (size_t)nb * (size_t)k_blocks;
+    float acc = 0.0f;
+    if ((K & 127) == 0) {
+        const global uint4* x4 = (const global uint4*)xr;
+        const global uint2* w2 = (const global uint2*)wr;
+        for (int kb = 0; kb < k_blocks; ++kb) {
+            const float sc = bf2f(sr[kb]);
+            const int idx = (kb << 4) + lane;  // 16 lanes x 8 elements = 128 elements per block
+            const uint4 xv = x4[idx];
+            const uint2 wv = w2[idx];
+            float blk = 0.0f;
+            blk = fma(bf2f((ushort)(xv.s0 & 0xFFFFu)), e4m3_to_f(wv.s0 & 0xFFu), blk);
+            blk = fma(bf2f((ushort)(xv.s0 >> 16)),     e4m3_to_f((wv.s0 >> 8) & 0xFFu), blk);
+            blk = fma(bf2f((ushort)(xv.s1 & 0xFFFFu)), e4m3_to_f((wv.s0 >> 16) & 0xFFu), blk);
+            blk = fma(bf2f((ushort)(xv.s1 >> 16)),     e4m3_to_f((wv.s0 >> 24) & 0xFFu), blk);
+            blk = fma(bf2f((ushort)(xv.s2 & 0xFFFFu)), e4m3_to_f(wv.s1 & 0xFFu), blk);
+            blk = fma(bf2f((ushort)(xv.s2 >> 16)),     e4m3_to_f((wv.s1 >> 8) & 0xFFu), blk);
+            blk = fma(bf2f((ushort)(xv.s3 & 0xFFFFu)), e4m3_to_f((wv.s1 >> 16) & 0xFFu), blk);
+            blk = fma(bf2f((ushort)(xv.s3 >> 16)),     e4m3_to_f((wv.s1 >> 24) & 0xFFu), blk);
+            acc = fma(blk, sc, acc);
+        }
+    } else {
+        for (int kb = 0; kb < k_blocks; ++kb) {
+            const float sc = bf2f(sr[kb]);
+            const int k0 = kb << 7;
+            const int kend = min(k0 + 128, K);
+            float blk = 0.0f;
+            for (int k = k0 + lane; k < kend; k += SG) {
+                blk = fma(bf2f(xr[k]), e4m3_to_f((uint)wr[k]), blk);
+            }
+            acc = fma(blk, sc, acc);
+        }
+    }
+    acc = sub_group_reduce_add(acc);
+    if (lane == 0) y[(size_t)m * (size_t)N + (size_t)n] = f2bf(acc);
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// 14. BF16 linear (optional BF16 bias): Y[m, n] = sum_k X[m, k] * W[n, k] (+ bias[n]).
+//     Vectorized uint4 (8xBF16 = 256B/SG burst) for >= 88% MBU at M=1..3.
+// ------------------------------------------------------------------------------------------------------------
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void hy41_bf16_linear_bf16(const global ushort* x,
+                                  const global ushort* w,
+                                  const global ushort* bias,
+                                  global ushort* y,
+                                  const int M, const int N, const int K, const int has_bias) {
+    const int n = get_global_id(0) / SG;
+    const int m = get_global_id(1);
+    const int lane = get_sub_group_local_id();
+    if (n >= N || m >= M) return;
+    const global ushort* xr = x + (size_t)m * (size_t)K;
+    const global ushort* wr = w + (size_t)n * (size_t)K;
+    float acc = 0.0f;
+    if ((K & 127) == 0) {
+        const global uint4* x4 = (const global uint4*)xr;
+        const global uint4* w4 = (const global uint4*)wr;
+        const int n_vec = K >> 3;
+        for (int v = lane; v < n_vec; v += SG) {
+            const uint4 xv = x4[v];
+            const uint4 wv = w4[v];
+            acc = fma(bf2f((ushort)(xv.s0 & 0xFFFFu)), bf2f((ushort)(wv.s0 & 0xFFFFu)), acc);
+            acc = fma(bf2f((ushort)(xv.s0 >> 16)),     bf2f((ushort)(wv.s0 >> 16)),     acc);
+            acc = fma(bf2f((ushort)(xv.s1 & 0xFFFFu)), bf2f((ushort)(wv.s1 & 0xFFFFu)), acc);
+            acc = fma(bf2f((ushort)(xv.s1 >> 16)),     bf2f((ushort)(wv.s1 >> 16)),     acc);
+            acc = fma(bf2f((ushort)(xv.s2 & 0xFFFFu)), bf2f((ushort)(wv.s2 & 0xFFFFu)), acc);
+            acc = fma(bf2f((ushort)(xv.s2 >> 16)),     bf2f((ushort)(wv.s2 >> 16)),     acc);
+            acc = fma(bf2f((ushort)(xv.s3 & 0xFFFFu)), bf2f((ushort)(wv.s3 & 0xFFFFu)), acc);
+            acc = fma(bf2f((ushort)(xv.s3 >> 16)),     bf2f((ushort)(wv.s3 >> 16)),     acc);
+        }
+    } else {
+        for (int k = lane; k < K; k += SG) {
+            acc = fma(bf2f(xr[k]), bf2f(wr[k]), acc);
+        }
+    }
+    acc = sub_group_reduce_add(acc);
+    if (lane == 0) {
+        if (has_bias) acc += bf2f(bias[n]);
+        y[(size_t)m * (size_t)N + (size_t)n] = f2bf(acc);
+    }
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// 15. BF16 lm_head -> FP32 logits: vectorized uint4 (8xBF16) for >= 90% MBU.
+// ------------------------------------------------------------------------------------------------------------
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void hy41_bf16_lm_head_f32(const global ushort* x,
+                                  const global ushort* w,
+                                  global float* logits,
+                                  const int M, const int N, const int K) {
+    const int n = get_global_id(0) / SG;
+    const int m = get_global_id(1);
+    const int lane = get_sub_group_local_id();
+    if (n >= N || m >= M) return;
+    const global ushort* xr = x + (size_t)m * (size_t)K;
+    const global ushort* wr = w + (size_t)n * (size_t)K;
+    float acc = 0.0f;
+    if ((K & 127) == 0) {
+        const global uint4* x4 = (const global uint4*)xr;
+        const global uint4* w4 = (const global uint4*)wr;
+        const int n_vec = K >> 3;
+        for (int v = lane; v < n_vec; v += SG) {
+            const uint4 xv = x4[v];
+            const uint4 wv = w4[v];
+            acc = fma(bf2f((ushort)(xv.s0 & 0xFFFFu)), bf2f((ushort)(wv.s0 & 0xFFFFu)), acc);
+            acc = fma(bf2f((ushort)(xv.s0 >> 16)),     bf2f((ushort)(wv.s0 >> 16)),     acc);
+            acc = fma(bf2f((ushort)(xv.s1 & 0xFFFFu)), bf2f((ushort)(wv.s1 & 0xFFFFu)), acc);
+            acc = fma(bf2f((ushort)(xv.s1 >> 16)),     bf2f((ushort)(wv.s1 >> 16)),     acc);
+            acc = fma(bf2f((ushort)(xv.s2 & 0xFFFFu)), bf2f((ushort)(wv.s2 & 0xFFFFu)), acc);
+            acc = fma(bf2f((ushort)(xv.s2 >> 16)),     bf2f((ushort)(wv.s2 >> 16)),     acc);
+            acc = fma(bf2f((ushort)(xv.s3 & 0xFFFFu)), bf2f((ushort)(wv.s3 & 0xFFFFu)), acc);
+            acc = fma(bf2f((ushort)(xv.s3 >> 16)),     bf2f((ushort)(wv.s3 >> 16)),     acc);
+        }
+    } else {
+        for (int k = lane; k < K; k += SG) {
+            acc = fma(bf2f(xr[k]), bf2f(wr[k]), acc);
+        }
+    }
+    acc = sub_group_reduce_add(acc);
+    if (lane == 0) logits[(size_t)m * (size_t)N + (size_t)n] = acc;
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// 16. Plain SwiGLU (for layer-0 dense MLP and shared expert, NO clamp).
+// ------------------------------------------------------------------------------------------------------------
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void hy41_swiglu_bf16(const global ushort* gate, const global ushort* up,
+                             global ushort* out, const int total) {
+    const int i = get_global_id(0);
+    if (i >= total) return;
+    out[i] = f2bf(silu_f(bf2f(gate[i])) * bf2f(up[i]));
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// 17. Router GEMV + Sigmoid + e_score_correction_bias + top-16 selection + normalize + routed_scaling_factor.
+//     One WG (128 WI = 8 SGs) per token row. Supports E <= 512, top_k <= 16.
+// ------------------------------------------------------------------------------------------------------------
+__attribute__((reqd_work_group_size(128, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void hy41_router_sigmoid_topk_f32(const global ushort* x,
+                                         const global ushort* w_gate,
+                                         const global float* e_bias,
+                                         global int* topk_ids,
+                                         global float* topk_weights,
+                                         const int H, const int E, const int top_k,
+                                         const float route_scale, const int norm_topk) {
+    const int row = get_group_id(0);
+    const int lid = get_local_id(0);
+    const int sg = get_sub_group_id();
+    const int lane = get_sub_group_local_id();
+
+    local float prob_sh[512];
+    local float score_sh[512];
+
+    const global ushort* xr = x + (size_t)row * (size_t)H;
+    // 8 SGs compute E=512 router logits (64 experts per SG)
+    for (int e = sg; e < E; e += 8) {
+        const global ushort* wr = w_gate + (size_t)e * (size_t)H;
+        float dot = 0.0f;
+        for (int k = lane; k < H; k += SG) {
+            dot = fma(bf2f(xr[k]), bf2f(wr[k]), dot);
+        }
+        dot = sub_group_reduce_add(dot);
+        if (lane == 0) {
+            float p = sigmoid_f(dot);
+            prob_sh[e] = p;
+            score_sh[e] = p + e_bias[e];
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (lid == 0) {
+        int sel_id[16];
+        float sel_w[16];
+        float wsum = 0.0f;
+        for (int k = 0; k < top_k; ++k) {
+            int best_e = 0;
+            float best_s = -1e30f;
+            for (int e = 0; e < E; ++e) {
+                float s = score_sh[e];
+                if (s > best_s) {
+                    best_s = s;
+                    best_e = e;
+                }
+            }
+            score_sh[best_e] = -1e30f;
+            sel_id[k] = best_e;
+            sel_w[k] = prob_sh[best_e];
+            wsum += sel_w[k];
+        }
+        const float denom = (norm_topk && wsum > 1e-20f) ? (route_scale / wsum) : route_scale;
+        global int* out_id = topk_ids + (size_t)row * (size_t)top_k;
+        global float* out_w = topk_weights + (size_t)row * (size_t)top_k;
+        for (int k = 0; k < top_k; ++k) {
+            out_id[k] = sel_id[k];
+            out_w[k] = sel_w[k] * denom;
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// 18. Routed LatentMoE INT4 g128 gate_up_proj + fused clamped SwiGLU (limit = 10.0).
+//     gate_up_packed: int32 [2*inter, K/8] (first inter rows = gate, next inter rows = up; 8 x 4-bit sym offset-8)
+//     gate_up_scale:  bf16  [2*inter, K/128]
+//     x_latent: bf16 [K=1536] -> h_out: bf16 [inter=1536].
+//     Grid: (inter * SG, 1).
+// ------------------------------------------------------------------------------------------------------------
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void hy41_int4_g128_moe_gate_up_swiglu_bf16(const global ushort* x_latent,
+                                                   const global uint* gate_up_packed,
+                                                   const global ushort* gate_up_scale,
+                                                   global ushort* h_out,
+                                                   const int inter, const int K,
+                                                   const float swiglu_limit) {
+    const int n = get_global_id(0) / SG;
+    const int lane = get_sub_group_local_id();
+    if (n >= inter) return;
+    const int k_words = K >> 3;
+    const int k_groups = K >> 7;  // group_size = 128 -> 16 uint32 words per group -> 1 uint32 per lane!
+    const global uint* gp = gate_up_packed + (size_t)n * (size_t)k_words;
+    const global uint* up = gate_up_packed + (size_t)(n + inter) * (size_t)k_words;
+    const global ushort* gs = gate_up_scale + (size_t)n * (size_t)k_groups;
+    const global ushort* us = gate_up_scale + (size_t)(n + inter) * (size_t)k_groups;
+
+    const global uint4* x4 = (const global uint4*)x_latent;
+    float g_acc = 0.0f;
+    float u_acc = 0.0f;
+    for (int g = 0; g < k_groups; ++g) {
+        const int widx = (g << 4) + lane;
+        const uint4 xv = x4[widx];
+        const uint gw = gp[widx];
+        const uint uw = up[widx];
+        float g_blk = 0.0f;
+        float u_blk = 0.0f;
+        const float x0 = bf2f((ushort)(xv.s0 & 0xFFFFu));
+        const float x1 = bf2f((ushort)(xv.s0 >> 16));
+        const float x2 = bf2f((ushort)(xv.s1 & 0xFFFFu));
+        const float x3 = bf2f((ushort)(xv.s1 >> 16));
+        const float x4f = bf2f((ushort)(xv.s2 & 0xFFFFu));
+        const float x5 = bf2f((ushort)(xv.s2 >> 16));
+        const float x6 = bf2f((ushort)(xv.s3 & 0xFFFFu));
+        const float x7 = bf2f((ushort)(xv.s3 >> 16));
+        g_blk = fma(x0, (float)((int)(gw & 0xFu) - 8), g_blk);
+        u_blk = fma(x0, (float)((int)(uw & 0xFu) - 8), u_blk);
+        g_blk = fma(x1, (float)((int)((gw >> 4) & 0xFu) - 8), g_blk);
+        u_blk = fma(x1, (float)((int)((uw >> 4) & 0xFu) - 8), u_blk);
+        g_blk = fma(x2, (float)((int)((gw >> 8) & 0xFu) - 8), g_blk);
+        u_blk = fma(x2, (float)((int)((uw >> 8) & 0xFu) - 8), u_blk);
+        g_blk = fma(x3, (float)((int)((gw >> 12) & 0xFu) - 8), g_blk);
+        u_blk = fma(x3, (float)((int)((uw >> 12) & 0xFu) - 8), u_blk);
+        g_blk = fma(x4f, (float)((int)((gw >> 16) & 0xFu) - 8), g_blk);
+        u_blk = fma(x4f, (float)((int)((uw >> 16) & 0xFu) - 8), u_blk);
+        g_blk = fma(x5, (float)((int)((gw >> 20) & 0xFu) - 8), g_blk);
+        u_blk = fma(x5, (float)((int)((uw >> 20) & 0xFu) - 8), u_blk);
+        g_blk = fma(x6, (float)((int)((gw >> 24) & 0xFu) - 8), g_blk);
+        u_blk = fma(x6, (float)((int)((uw >> 24) & 0xFu) - 8), u_blk);
+        g_blk = fma(x7, (float)((int)((gw >> 28) & 0xFu) - 8), g_blk);
+        u_blk = fma(x7, (float)((int)((uw >> 28) & 0xFu) - 8), u_blk);
+        g_acc = fma(g_blk, bf2f(gs[g]), g_acc);
+        u_acc = fma(u_blk, bf2f(us[g]), u_acc);
+    }
+    g_acc = sub_group_reduce_add(g_acc);
+    u_acc = sub_group_reduce_add(u_acc);
+    if (lane == 0) {
+        if (swiglu_limit > 0.0f) {
+            g_acc = fmin(g_acc, swiglu_limit);
+            u_acc = clamp(u_acc, -swiglu_limit, swiglu_limit);
+        }
+        h_out[n] = f2bf(silu_f(g_acc) * u_acc);
+    }
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// 19. Routed LatentMoE INT4 g128 down_proj + weighted accumulate into FP32 latent accumulator.
+//     down_packed: uint32 [latent=1536, inter/8=192], down_scale: bf16 [latent=1536, inter/128=12].
+//     Grid: (latent * SG, 1).
+// ------------------------------------------------------------------------------------------------------------
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void hy41_int4_g128_moe_down_accum_f32(const global ushort* h_in,
+                                              const global uint* down_packed,
+                                              const global ushort* down_scale,
+                                              global float* acc_out,
+                                              const float weight,
+                                              const int latent, const int inter,
+                                              const int zero_init) {
+    const int n = get_global_id(0) / SG;
+    const int lane = get_sub_group_local_id();
+    if (n >= latent) return;
+    const int k_words = inter >> 3;
+    const int k_groups = inter >> 7;
+    const global uint* dp = down_packed + (size_t)n * (size_t)k_words;
+    const global ushort* ds = down_scale + (size_t)n * (size_t)k_groups;
+
+    const global uint4* h4 = (const global uint4*)h_in;
+    float acc = 0.0f;
+    for (int g = 0; g < k_groups; ++g) {
+        const int widx = (g << 4) + lane;
+        const uint4 hv = h4[widx];
+        const uint dw = dp[widx];
+        float blk = 0.0f;
+        blk = fma(bf2f((ushort)(hv.s0 & 0xFFFFu)), (float)((int)(dw & 0xFu) - 8), blk);
+        blk = fma(bf2f((ushort)(hv.s0 >> 16)),     (float)((int)((dw >> 4) & 0xFu) - 8), blk);
+        blk = fma(bf2f((ushort)(hv.s1 & 0xFFFFu)), (float)((int)((dw >> 8) & 0xFu) - 8), blk);
+        blk = fma(bf2f((ushort)(hv.s1 >> 16)),     (float)((int)((dw >> 12) & 0xFu) - 8), blk);
+        blk = fma(bf2f((ushort)(hv.s2 & 0xFFFFu)), (float)((int)((dw >> 16) & 0xFu) - 8), blk);
+        blk = fma(bf2f((ushort)(hv.s2 >> 16)),     (float)((int)((dw >> 20) & 0xFu) - 8), blk);
+        blk = fma(bf2f((ushort)(hv.s3 & 0xFFFFu)), (float)((int)((dw >> 24) & 0xFu) - 8), blk);
+        blk = fma(bf2f((ushort)(hv.s3 >> 16)),     (float)((int)((dw >> 28) & 0xFu) - 8), blk);
+        acc = fma(blk, bf2f(ds[g]), acc);
+    }
+    acc = sub_group_reduce_add(acc);
+    if (lane == 0) {
+        acc_out[n] = (zero_init ? 0.0f : acc_out[n]) + acc * weight;
+    }
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// 20. Engram per-head weighted RMSNorm: x [M, n_heads, head_dim] -> out [M, n_heads * head_dim]
+//     Matches torch.nn.RMSNorm(eps=None -> 1e-6/bf16 eps, weight applied in fp32 then cast to bf16).
+//     One SG (16 lanes) per (row, head). Grid: (M * n_heads * SG, 1).
+// ------------------------------------------------------------------------------------------------------------
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void hy41_engram_head_rmsnorm_bf16(const global ushort* x,
+                                          const global ushort* weights,
+                                          global ushort* out,
+                                          const int M, const int n_heads, const int head_dim) {
+    const int mh = get_global_id(0) / SG;
+    const int lane = get_sub_group_local_id();
+    if (mh >= M * n_heads) return;
+    const int h = mh % n_heads;
+    const global ushort* xr = x + (size_t)mh * (size_t)head_dim;
+    const global ushort* wr = weights + (size_t)h * (size_t)head_dim;
+    float sq = 0.0f;
+    for (int d = lane; d < head_dim; d += SG) {
+        float v = bf2f(xr[d]);
+        sq = fma(v, v, sq);
+    }
+    sq = sub_group_reduce_add(sq);
+    const float r = rsqrt(sq / (float)head_dim + 1e-6f);
+    global ushort* yr = out + (size_t)mh * (size_t)head_dim;
+    for (int d = lane; d < head_dim; d += SG) {
+        yr[d] = f2bf(bf2f(xr[d]) * r * bf2f(wr[d]));
+    }
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// 21. Engram gate & injection into 4 residual streams:
+//     key_proj_out [M, 4, H], val_proj_out [M, H], streams [M, 4, H], mask [M] (1 = active, 0 = skip).
+//     Computes norm_key, norm_query, signed-sqrt sigmoid gate, unified_pre_gamma * rms_norm(val),
+//     streams[s] += mask ? (gate[s] * main + main * unified_per_hc_scales[s]) : 0.
+//     One WG (128 WI = 8 SGs) per row.
+// ------------------------------------------------------------------------------------------------------------
+__attribute__((reqd_work_group_size(128, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void hy41_engram_gate_add_bf16(const global ushort* key_proj,
+                                      const global ushort* val_proj,
+                                      const global ushort* norm_key_w,
+                                      const global ushort* norm_query_w,
+                                      const global ushort* pre_gamma,
+                                      const global ushort* hc_scales,
+                                      const global int* mask,
+                                      global ushort* streams,
+                                      const int H, const int hc_mult) {
+    const int row = get_group_id(0);
+    if (mask[row] == 0) return;
+    const int lid = get_local_id(0);
+    const int sg = get_sub_group_id();
+    const int lane = get_sub_group_local_id();
+    local float part[8];
+
+    // Step 1: RMS of val_proj[row]
+    const global ushort* vr = val_proj + (size_t)row * (size_t)H;
+    float vsq = 0.0f;
+    for (int j = lid; j < H; j += 128) {
+        float v = bf2f(vr[j]);
+        vsq = fma(v, v, vsq);
+    }
+    vsq = sub_group_reduce_add(vsq);
+    if (lane == 0) part[sg] = vsq;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float vtot = 0.0f;
+    for (int i = 0; i < 8; ++i) vtot += part[i];
+    const float vr_inv = rsqrt(vtot / (float)H + 1e-6f);
+
+    const float inv_sqrt_h = rsqrt((float)H);
+    for (int s = 0; s < hc_mult; ++s) {
+        const global ushort* kr = key_proj + ((size_t)row * (size_t)hc_mult + (size_t)s) * (size_t)H;
+        const global ushort* nkw = norm_key_w + (size_t)s * (size_t)H;
+        const global ushort* nqw = norm_query_w + (size_t)s * (size_t)H;
+        global ushort* sr = streams + ((size_t)row * (size_t)hc_mult + (size_t)s) * (size_t)H;
+
+        float ksq = 0.0f, qsq = 0.0f;
+        for (int j = lid; j < H; j += 128) {
+            float kv = bf2f(kr[j]);
+            float qv = bf2f(sr[j]);
+            ksq = fma(kv, kv, ksq);
+            qsq = fma(qv, qv, qsq);
+        }
+        ksq = sub_group_reduce_add(ksq);
+        if (lane == 0) part[sg] = ksq;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        float ktot = 0.0f;
+        for (int i = 0; i < 8; ++i) ktot += part[i];
+        const float kr_inv = rsqrt(ktot / (float)H + 1e-6f);
+
+        qsq = sub_group_reduce_add(qsq);
+        if (lane == 0) part[sg] = qsq;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        float qtot = 0.0f;
+        for (int i = 0; i < 8; ++i) qtot += part[i];
+        const float qr_inv = rsqrt(qtot / (float)H + 1e-6f);
+
+        float dot = 0.0f;
+        for (int j = lid; j < H; j += 128) {
+            float kn = bfr(bf2f(kr[j]) * kr_inv * bf2f(nkw[j]));
+            float qn = bfr(bf2f(sr[j]) * qr_inv * bf2f(nqw[j]));
+            dot = fma(kn, qn, dot);
+        }
+        dot = sub_group_reduce_add(dot);
+        if (lane == 0) part[sg] = dot;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        float dtot = 0.0f;
+        for (int i = 0; i < 8; ++i) dtot += part[i];
+        const float logit = dtot * inv_sqrt_h;
+        const float sgn = (logit > 0.0f) ? 1.0f : ((logit < 0.0f) ? -1.0f : 0.0f);
+        const float gate = sigmoid_f(sqrt(fmax(fabs(logit), 1e-6f)) * sgn);
+
+        const global ushort* hcs = hc_scales + (size_t)s * (size_t)H;
+        for (int j = lid; j < H; j += 128) {
+            float main_v = bfr(bf2f(pre_gamma[j]) * bfr(bf2f(vr[j]) * vr_inv));
+            float upd = main_v * (gate + bf2f(hcs[j]));
+            sr[j] = f2bf(bf2f(sr[j]) + upd);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// 22. Utility: add two bf16 vectors (out = a + b) and convert f32 -> bf16
+// ------------------------------------------------------------------------------------------------------------
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void hy41_add_bf16(const global ushort* a, const global ushort* b, global ushort* out, const int total) {
+    const int i = get_global_id(0);
+    if (i >= total) return;
+    out[i] = f2bf(bf2f(a[i]) + bf2f(b[i]));
+}
+
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void hy41_f32_to_bf16(const global float* src, global ushort* dst, const int total) {
+    const int i = get_global_id(0);
+    if (i >= total) return;
+    dst[i] = f2bf(src[i]);
+}
+
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void hy41_zero_f32(global float* dst, const int total) {
+    const int i = get_global_id(0);
+    if (i >= total) return;
+    dst[i] = 0.0f;
+}
+
+#ifndef HY41_DECODE128_ONLY
+// Helper: unpack 2 consecutive uint32 words (16 x 4-bit symmetric offset-8) -> 16 BF16 packed as int8 for Xe2 XMX DPAS k16
+inline int8 hy41_unpack16_i4_to_bf16_b(uint w0, uint w1) {
+    uint p[8];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        ushort b0 = f2bf((float)((int)((w0 >> (i * 8)) & 0xFu) - 8));
+        ushort b1 = f2bf((float)((int)((w0 >> (i * 8 + 4)) & 0xFu) - 8));
+        p[i] = (uint)b0 | ((uint)b1 << 16);
+    }
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        ushort b0 = f2bf((float)((int)((w1 >> (i * 8)) & 0xFu) - 8));
+        ushort b1 = f2bf((float)((int)((w1 >> (i * 8 + 4)) & 0xFu) - 8));
+        p[4 + i] = (uint)b0 | ((uint)b1 << 16);
+    }
+    return as_int8((uint8)(p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]));
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// 23. Batched XMX DPAS INT4 g128 LatentMoE gate_up_proj + fused clamped SwiGLU (prefill, 256-GRF).
+//     Grid: (ceil(inter / 16), ceil(M_tok / 8), 1), Local: (16, 1, 1) (1 SG per 8x16 tile, 0 B SLM, 0 B spill).
+// ------------------------------------------------------------------------------------------------------------
+__attribute__((reqd_work_group_size(16, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void hy41_int4_g128_xmx_gate_up_swiglu_bf16(const global ushort* x_latent,
+                                                   const global int* tok_ids,
+                                                   const global uint* gate_up_packed,
+                                                   const global ushort* gate_up_scale,
+                                                   global ushort* h_out,
+                                                   const int M_tok, const int inter, const int K,
+                                                   const float swiglu_limit) {
+    const int n0 = (int)get_group_id(0) * 16;
+    const int r0 = (int)get_group_id(1) * 8;
+    const int lane = (int)get_sub_group_local_id();
+    const int col = n0 + lane;
+    if (r0 >= M_tok || n0 >= inter) return;
+    const int wcol = min(col, inter - 1);
+
+    int rows[8];
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        rows[r] = (r0 + r < M_tok) ? tok_ids[r0 + r] : -1;
+    }
+
+    const int k_words = K >> 3;
+    const int k_groups = K >> 7;
+    const global uint* gp = gate_up_packed + (size_t)wcol * (size_t)k_words;
+    const global uint* up = gate_up_packed + (size_t)(wcol + inter) * (size_t)k_words;
+    const global ushort* gs = gate_up_scale + (size_t)wcol * (size_t)k_groups;
+    const global ushort* us = gate_up_scale + (size_t)(wcol + inter) * (size_t)k_groups;
+
+    float8 g_acc = (float8)(0.0f);
+    float8 u_acc = (float8)(0.0f);
+
+    for (int g = 0; g < k_groups; ++g) {
+        float8 g_blk = (float8)(0.0f);
+        float8 u_blk = (float8)(0.0f);
+        const int wbase = g << 4;
+        const int kbase = g << 7;
+        for (int s = 0; s < 8; ++s) {
+            const int k = kbase + (s << 4) + lane;
+            short8 a;
+            a.s0 = (rows[0] >= 0) ? (short)x_latent[(size_t)rows[0] * (size_t)K + (size_t)k] : (short)0;
+            a.s1 = (rows[1] >= 0) ? (short)x_latent[(size_t)rows[1] * (size_t)K + (size_t)k] : (short)0;
+            a.s2 = (rows[2] >= 0) ? (short)x_latent[(size_t)rows[2] * (size_t)K + (size_t)k] : (short)0;
+            a.s3 = (rows[3] >= 0) ? (short)x_latent[(size_t)rows[3] * (size_t)K + (size_t)k] : (short)0;
+            a.s4 = (rows[4] >= 0) ? (short)x_latent[(size_t)rows[4] * (size_t)K + (size_t)k] : (short)0;
+            a.s5 = (rows[5] >= 0) ? (short)x_latent[(size_t)rows[5] * (size_t)K + (size_t)k] : (short)0;
+            a.s6 = (rows[6] >= 0) ? (short)x_latent[(size_t)rows[6] * (size_t)K + (size_t)k] : (short)0;
+            a.s7 = (rows[7] >= 0) ? (short)x_latent[(size_t)rows[7] * (size_t)K + (size_t)k] : (short)0;
+
+            int8 bg = hy41_unpack16_i4_to_bf16_b(gp[wbase + s * 2], gp[wbase + s * 2 + 1]);
+            int8 bu = hy41_unpack16_i4_to_bf16_b(up[wbase + s * 2], up[wbase + s * 2 + 1]);
+            g_blk = intel_sub_group_bf16_bf16_matrix_mad_k16(a, bg, g_blk);
+            u_blk = intel_sub_group_bf16_bf16_matrix_mad_k16(a, bu, u_blk);
+        }
+        g_acc = fma(g_blk, (float8)(bf2f(gs[g])), g_acc);
+        u_acc = fma(u_blk, (float8)(bf2f(us[g])), u_acc);
+    }
+
+    if (col < inter) {
+        float ga[8] = {g_acc.s0, g_acc.s1, g_acc.s2, g_acc.s3, g_acc.s4, g_acc.s5, g_acc.s6, g_acc.s7};
+        float ua[8] = {u_acc.s0, u_acc.s1, u_acc.s2, u_acc.s3, u_acc.s4, u_acc.s5, u_acc.s6, u_acc.s7};
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (r0 + r < M_tok) {
+                float gv = (swiglu_limit > 0.0f) ? fmin(ga[r], swiglu_limit) : ga[r];
+                float uv = (swiglu_limit > 0.0f) ? clamp(ua[r], -swiglu_limit, swiglu_limit) : ua[r];
+                h_out[(size_t)(r0 + r) * (size_t)inter + (size_t)col] = f2bf(silu_f(gv) * uv);
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// 24. Batched XMX DPAS INT4 g128 LatentMoE down_proj + weighted scatter-add into FP32 latent accumulator.
+//     Grid: (ceil(latent / 16), ceil(M_tok / 8), 1), Local: (16, 1, 1).
+// ------------------------------------------------------------------------------------------------------------
+__attribute__((reqd_work_group_size(16, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void hy41_int4_g128_xmx_down_scatter_f32(const global ushort* h_in,
+                                                const global int* tok_ids,
+                                                const global float* tok_weights,
+                                                const global uint* down_packed,
+                                                const global ushort* down_scale,
+                                                global float* acc_out,
+                                                const int M_tok, const int latent, const int inter) {
+    const int n0 = (int)get_group_id(0) * 16;
+    const int r0 = (int)get_group_id(1) * 8;
+    const int lane = (int)get_sub_group_local_id();
+    const int col = n0 + lane;
+    if (r0 >= M_tok || n0 >= latent) return;
+    const int wcol = min(col, latent - 1);
+
+    const int k_words = inter >> 3;
+    const int k_groups = inter >> 7;
+    const global uint* dp = down_packed + (size_t)wcol * (size_t)k_words;
+    const global ushort* ds = down_scale + (size_t)wcol * (size_t)k_groups;
+
+    float8 acc = (float8)(0.0f);
+    for (int g = 0; g < k_groups; ++g) {
+        float8 blk = (float8)(0.0f);
+        const int wbase = g << 4;
+        const int kbase = g << 7;
+        for (int s = 0; s < 8; ++s) {
+            const int k = kbase + (s << 4) + lane;
+            short8 a;
+            a.s0 = (r0 + 0 < M_tok) ? (short)h_in[(size_t)(r0 + 0) * (size_t)inter + (size_t)k] : (short)0;
+            a.s1 = (r0 + 1 < M_tok) ? (short)h_in[(size_t)(r0 + 1) * (size_t)inter + (size_t)k] : (short)0;
+            a.s2 = (r0 + 2 < M_tok) ? (short)h_in[(size_t)(r0 + 2) * (size_t)inter + (size_t)k] : (short)0;
+            a.s3 = (r0 + 3 < M_tok) ? (short)h_in[(size_t)(r0 + 3) * (size_t)inter + (size_t)k] : (short)0;
+            a.s4 = (r0 + 4 < M_tok) ? (short)h_in[(size_t)(r0 + 4) * (size_t)inter + (size_t)k] : (short)0;
+            a.s5 = (r0 + 5 < M_tok) ? (short)h_in[(size_t)(r0 + 5) * (size_t)inter + (size_t)k] : (short)0;
+            a.s6 = (r0 + 6 < M_tok) ? (short)h_in[(size_t)(r0 + 6) * (size_t)inter + (size_t)k] : (short)0;
+            a.s7 = (r0 + 7 < M_tok) ? (short)h_in[(size_t)(r0 + 7) * (size_t)inter + (size_t)k] : (short)0;
+
+            int8 bd = hy41_unpack16_i4_to_bf16_b(dp[wbase + s * 2], dp[wbase + s * 2 + 1]);
+            blk = intel_sub_group_bf16_bf16_matrix_mad_k16(a, bd, blk);
+        }
+        acc = fma(blk, (float8)(bf2f(ds[g])), acc);
+    }
+
+    if (col < latent) {
+        float aa[8] = {acc.s0, acc.s1, acc.s2, acc.s3, acc.s4, acc.s5, acc.s6, acc.s7};
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (r0 + r < M_tok) {
+                const int tid = tok_ids[r0 + r];
+                acc_out[(size_t)tid * (size_t)latent + (size_t)col] += aa[r] * tok_weights[r0 + r];
+            }
+        }
+    }
+}
+#endif  // HY41_DECODE128_ONLY
