@@ -16,6 +16,8 @@
 #include <functional>
 #include <mutex>
 #include <set>
+#include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -83,6 +85,48 @@ bool wait_keepalive(int fd, const Stop& stop, double idle_seconds = 15.0) {
     return false;
 }
 
+// Target of the GET request waiting on fd, without its query string and without consuming a byte. Empty when the
+// peer has not sent "GET <target> " within wait_seconds, sent something else, or left.
+template <class Stop>
+std::string peek_get_target(int fd, const Stop& stop, double wait_seconds = 0.25) {
+    using namespace std::chrono;
+    constexpr std::string_view get = "GET ";
+    const auto deadline = steady_clock::now() + duration_cast<steady_clock::duration>(duration<double>(wait_seconds));
+    char buf[256];
+    ssize_t seen = 0;
+    for (;;) {
+        // Poll before every read: Windows has no MSG_DONTWAIT, so a read on an empty socket would block there.
+        pollfd pfd{fd, POLLIN | POLLRDHUP, 0};
+        const int ready = ::poll(&pfd, 1, 50);
+        if (ready < 0 && errno != EINTR) return {};
+        if (ready > 0) {
+            const ssize_t n = ::recv(fd, buf, sizeof(buf), MSG_PEEK | MSG_DONTWAIT);
+            if (n == 0) return {};
+            if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return {};
+            if (n > 0) {
+                const std::string_view head(buf, static_cast<size_t>(n));
+                if (head.substr(0, get.size()) != get.substr(0, head.size())) return {};
+                if (head.size() > get.size()) {
+                    const size_t end = head.find_first_of(" \r\n", get.size());
+                    if (end != std::string_view::npos) {
+                        if (head[end] != ' ') return {};
+                        const std::string_view target = head.substr(get.size(), end - get.size());
+                        return std::string(target.substr(0, target.find('?')));
+                    }
+                    if (head.size() == sizeof(buf)) return {};
+                }
+            }
+            // A partial line is readable all the time: wait for the rest on the hang-up event alone, without spinning.
+            if (n <= 0 || n == seen) {
+                pollfd gone{fd, POLLRDHUP, 0};
+                if (::poll(&gone, 1, 5) > 0) return {};
+            }
+            if (n > 0) seen = n;
+        }
+        if (stop() || steady_clock::now() >= deadline) return {};
+    }
+}
+
 class HttpWorkerPool {
     using Handle = std::function<void(int)>;
     std::mutex mu_;
@@ -139,6 +183,12 @@ public:
         }
         cv_.notify_one();
         return true;
+    }
+
+    // No worker is free for a new connection: it would wait in the queue.
+    bool saturated() {
+        std::lock_guard lock(mu_);
+        return pending_.size() + active_.size() >= threads_.size();
     }
 
     void stop() {

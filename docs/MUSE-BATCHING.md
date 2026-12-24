@@ -19,13 +19,17 @@ limit and slot count that fit the GPU.
 ```bash
 ./build/xe-serve serve --model "$MODEL" --kernels kernels \
   --served-model-name Muse-Glimmer-1.5-30B --host 127.0.0.1 --port 18189 \
-  --max-seq 32768 --kv-quant int4 --no-vision --no-prefix-cache \
+  --max-seq 32768 --kv-quant int4 --no-vision --prefix-cache \
   --max-concurrent 16 --dflash "$DRAFT"
 ```
 
 - The default of one slot keeps the existing server path. For multiple slots
   use one device, `--max-concurrent 2..32`, `--kv-quant int4|bf16`,
-  `--no-prefix-cache`, automatic prefill chunk size, and no TP or PP.
+  automatic prefill chunk size, and no TP or PP.
+- With the per-slot prefix cache, the scheduler prefers the free slot with
+  the longest reusable text prefix. It estimates prefill work from the
+  uncached suffix until the worker validates the cache hit. Use
+  `--no-prefix-cache` to disable reuse.
 - The context limit is **per slot**. KV memory grows with the configured slot
   count even if fewer clients arrive. Model weights are shared. For `5..16`
   slots the default SWA prefill chunk cap tightens to `2048` (`1024` for
@@ -40,8 +44,8 @@ limit and slot count that fit the GPU.
   existing speculative backoff can temporarily disable drafts after repeated
   rejections.
 - Use greedy decoding or sampling with top_k from 1 through 64.
-  For structured output, logprobs, penalties, logit bias, thinking budgets
-  or prefix caching, use the single-slot server. Enabling
+  For structured output, logprobs, penalties, logit bias, or thinking
+  budgets, use the single-slot server. Enabling
   `repetition_guard` or `max_generation_seconds` also requires one slot.
   The multi-slot server rejects these options at startup or with HTTP 400
   before a stream starts. Explicit false and zero remain valid.

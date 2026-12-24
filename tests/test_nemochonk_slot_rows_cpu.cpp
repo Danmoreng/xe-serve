@@ -14,9 +14,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace xe2;
@@ -538,6 +540,229 @@ static void test_slot_reclaim() {
     CHECK((pipe.freed == std::vector<int>{0, 0, 1, 0}));
 }
 
+// KV rows of several slots as token ids: row p of a slot is valid for a prompt when it holds that prompt's token p.
+struct FakeKv {
+    std::vector<std::vector<int>> rows;
+    std::vector<int> mapped;
+    int copies = 0;
+    FakeKv(int slots, int len) : rows((size_t)slots, std::vector<int>((size_t)len, -1)), mapped((size_t)slots, len) {}
+    bool tp2() const { return false; }
+    void release_slot_memory(int s) {
+        mapped[(size_t)s] = 0;
+        std::fill(rows[(size_t)s].begin(), rows[(size_t)s].end(), -1);
+    }
+    bool slot_prefix_mapped(int s, int n) const { return n <= mapped[(size_t)s]; }
+    void copy_slot_prefix(int src, int dst, int n) {
+        ++copies;
+        std::copy_n(rows[(size_t)src].begin(), n, rows[(size_t)dst].begin());
+    }
+    void write(int s, const std::vector<int>& key, int from, int to) {
+        for (int p = from; p < to; ++p) rows[(size_t)s][(size_t)p] = key[(size_t)p];
+    }
+    bool holds(int s, const std::vector<int>& key, int n) const {
+        return std::equal(key.begin(), key.begin() + n, rows[(size_t)s].begin());
+    }
+};
+
+static std::vector<int> prompt_of(int system_id, int system_len, int tail_id, int tail_len) {
+    std::vector<int> t((size_t)system_len, system_id);
+    t.insert(t.end(), (size_t)tail_len, tail_id);
+    return t;
+}
+
+static void test_share_prefix() {
+    CHECK(nc_share_prefix_enabled(nullptr) && nc_share_prefix_enabled("1") && nc_share_prefix_enabled("00"));
+    CHECK(!nc_share_prefix_enabled("0"));
+    auto make = [](int n) {
+        Slot::List l;
+        for (int i = 0; i < n; ++i) l.push_back(std::make_unique<Slot>(true, 64));
+        return l;
+    };
+    const auto A = prompt_of(7, 10, 1, 4), B = prompt_of(7, 10, 2, 4), other = prompt_of(8, 10, 3, 4);
+    const std::vector<int> sys(A.begin(), A.begin() + 10);
+    // A busy source serves another slot; the taker becomes a source itself.
+    {
+        auto l = make(3);
+        FakeKv kv(3, 32);
+        l[0]->reserve();
+        CHECK(Slot::find_source(l, 1, B, false).slot == -1);
+        kv.write(0, A, 0, 14);
+        l[0]->cache.record_checkpoint(sys, false, 8, 42);
+        const auto src = Slot::find_source(l, 1, B, false);
+        CHECK(src.slot == 0 && src.len == 10 && src.wait < 0);
+        CHECK(Slot::find_source(l, 1, B, true).slot == -1);        // checkpoint without MTP state
+        CHECK(Slot::find_source(l, 1, other, false).slot == -1);
+        CHECK(Slot::find_source(l, 1, sys, false).slot == -1);     // one token must remain to compute
+        CHECK(Slot::take_prefix(l, kv, 1, src, B, false) && kv.holds(1, B, 10));
+        int snap = 0;
+        const auto m = l[1]->cache.match_and_prepare(B, false, &snap);
+        CHECK(m.matched_len == 10 && snap == 42);
+        l[0]->cache.invalidate_all();
+        CHECK(Slot::find_source(l, 2, A, false).slot == 1);
+        CHECK(Slot::find_source(l, 1, B, false).slot == -1);       // own prefix is as long
+    }
+    // Refusals leave the slot's own prefix alone.
+    {
+        auto l = make(2);
+        FakeKv kv(2, 32);
+        l[0]->cache.record_checkpoint(sys, false, 8, 42);
+        l[1]->cache.record_checkpoint({7, 7}, false, 8, 5);
+        const auto src = Slot::find_source(l, 1, B, false);
+        for (int unmapped : {0, 1}) {
+            kv.mapped = {32, 32};
+            kv.mapped[(size_t)unmapped] = 9;
+            CHECK(!Slot::take_prefix(l, kv, 1, src, B, false));
+        }
+        kv.mapped = {32, 32};
+        l[0]->cache.invalidate_all();                              // source gone since the search
+        CHECK(!Slot::take_prefix(l, kv, 1, src, B, false));
+        CHECK(kv.copies == 0 && l[1]->cache.reusable_len(B) == 2);
+        Slot::List off;
+        off.push_back(std::make_unique<Slot>(true, 64));
+        off.push_back(std::make_unique<Slot>(false, 0));
+        off[0]->cache.record_checkpoint(sys, false, 8, 42);
+        CHECK(Slot::find_source(off, 1, B, false).slot == -1);     // cache off
+    }
+    // Same prefix in computation: wait, unless it is no use; a request that ends or gives up releases the others.
+    {
+        auto l = make(2);
+        uint64_t clock = 0;
+        l[0]->reserve();
+        l[0]->computing = sys;
+        CHECK(Slot::find_source(l, 1, B, false).wait == 0 && Slot::find_source(l, 0, A, false).wait < 0);
+        CHECK(Slot::find_source(l, 1, B, true).wait < 0 && Slot::find_source(l, 1, other, false).wait < 0);
+        CHECK(Slot::find_source(l, 1, sys, false).wait < 0);
+        l[0]->computing_spec = true;
+        CHECK(Slot::find_source(l, 1, B, true).wait == 0);
+        l[0]->finish(clock, true);
+        CHECK(Slot::find_source(l, 1, B, true).wait < 0);
+    }
+    // Slot choice: a shared system prompt is no reason to push a conversation out, its continuation still is.
+    {
+        auto l = make(2);
+        uint64_t clock = 0;
+        l[0]->cache.record_checkpoint(sys, false, 8, 1);
+        l[0]->cache.set_live(A, false);
+        l[0]->finish(clock, true);
+        auto next = A;
+        next.push_back(9);
+        CHECK(Slot::pick(l, B) == 0 && Slot::pick(l, B, 10) == 1);
+        CHECK(Slot::pick(l, next, 10) == 0);
+        CHECK(Slot::pick(l, next, 15) == 0);                       // breakpoint placed behind the last turn
+        l[1]->reserve();
+        CHECK(Slot::pick(l, B, 10) == 0);
+    }
+    // Memory: the source goes last, but it does go.
+    {
+        auto l = make(3);
+        FakeKv kv(3, 32);
+        uint64_t clock = 0;
+        for (int i = 0; i < 3; ++i) {
+            l[(size_t)i]->cache.set_live({i, i}, false);
+            l[(size_t)i]->finish(clock, true);
+        }
+        l[2]->reserve();
+        l[2]->awaiting_admission = false;
+        CHECK(Slot::reclaim(l, kv, 0) && kv.mapped[1] == 0 && kv.mapped[0] == 32);
+        CHECK(Slot::reclaim(l, kv, 0) && kv.mapped[0] == 0 && !Slot::reclaim(l, kv, 0));
+    }
+}
+
+// Requests that start, write, end, abort and lose their memory in random order: what a slot reuses, copied or its own,
+// is always its own prompt.
+static void test_share_prefix_random() {
+    constexpr int kSlots = 5, kLen = 64;
+    uint32_t x = 1;
+    auto rnd = [&](int n) {
+        x = x * 1664525u + 1013904223u;
+        return (int)((x >> 8) % (uint32_t)n);
+    };
+    Slot::List l;
+    for (int i = 0; i < kSlots; ++i) l.push_back(std::make_unique<Slot>(true, 24)); // three checkpoints
+    FakeKv kv(kSlots, kLen);
+    std::vector<std::vector<int>> run((size_t)kSlots);
+    uint64_t clock = 0;
+    long shared = 0, wrong = 0;
+    for (int it = 0; it < 200000; ++it) {
+        const int op = rnd(8);
+        if (op < 4) {
+            const int sys_len = 8 + 8 * rnd(3);
+            const auto key = prompt_of(rnd(3), sys_len, 10 + rnd(4), 1 + rnd(12));
+            const bool spec = rnd(4) == 0;
+            const int s = Slot::pick(l, key, sys_len);
+            if (s < 0) continue;
+            auto& me = *l[(size_t)s];
+            me.reserve();
+            me.awaiting_admission = false;
+            kv.mapped[(size_t)s] = kLen;
+            const auto src = Slot::find_source(l, s, key, spec);
+            if (src.slot >= 0) {
+                if (!Slot::take_prefix(l, kv, s, src, key, spec)) ++wrong;
+                ++shared;
+            }
+            int snap = 0;
+            const auto m = me.cache.match_and_prepare(key, spec, &snap);
+            if (src.slot >= 0 && m.matched_len != src.len) ++wrong;
+            if (!kv.holds(s, key, m.matched_len)) ++wrong;
+            if (m.kind == LineagePrefixCache<int>::MatchKind::Snapshot && snap != m.matched_len) ++wrong;
+            int at = m.matched_len;
+            const int stop = rnd(5) == 0 ? rnd(sys_len) : kLen;    // aborted while computing the system prompt
+            if (sys_len > at) {
+                kv.write(s, key, at, std::min(sys_len, std::max(at, stop)));
+                if (stop < sys_len) {
+                    me.cache.invalidate_all();
+                    me.finish(clock, true);
+                    continue;
+                }
+                me.cache.record_checkpoint(std::vector<int>(key.begin(), key.begin() + sys_len), spec, 8, sys_len);
+                at = sys_len;
+            }
+            kv.write(s, key, at, (int)key.size());
+            me.cache.record_checkpoint(key, spec, 8, (int)key.size());
+            run[(size_t)s] = key;
+        } else if (op < 7) {
+            const int s = rnd(kSlots);
+            auto& me = *l[(size_t)s];
+            if (!me.busy) continue;
+            auto& t = run[(size_t)s];
+            if ((int)t.size() < kLen && rnd(3)) {
+                t.push_back(20 + rnd(5));
+                kv.write(s, t, (int)t.size() - 1, (int)t.size());
+                continue;
+            }
+            if (rnd(4) == 0) me.cache.invalidate_all();
+            else me.cache.set_live(t, false);
+            me.finish(clock, true);
+        } else if (rnd(10) == 0) {
+            (void)Slot::reclaim(l, kv, rnd(kSlots + 1) - 1);
+        }
+    }
+    CHECK(wrong == 0);
+    CHECK(shared > 1000 && kv.copies == shared);
+}
+
+// Two ranks that stop where they are told to always stop at the same block, whatever moment the client leaves.
+static void test_rank_abort() {
+    CHECK(!*NcRankAbort({}).rank(0) && !*NcRankAbort({}).rank(1));
+    int stopped = 0;
+    for (int round = 0; round < 2000; ++round) {
+        std::atomic<int> asked{0};
+        const int leave = 1 + round % 60;
+        const std::function<bool()> gone = [&] { return ++asked >= leave; }; // turns true between two questions
+        NcRankAbort both(gone);
+        int blocks[2] = {0, 0};
+        auto run = [&](int r) {
+            for (; blocks[r] < 40; ++blocks[r]) if ((*both.rank(r))()) return;
+        };
+        std::thread other([&] { run(1); });
+        run(0);
+        other.join();
+        CHECK(blocks[0] == blocks[1] && blocks[0] == std::min(leave - 1, 40));
+        stopped += blocks[0] < 40;
+    }
+    CHECK(stopped > 0);
+}
+
 static void test_reserve() {
     // The requester can be cancelled after just one TP rank mapped its KV.
     {
@@ -801,6 +1026,9 @@ int main() {
     test_sampled_proposal_gate();
     test_config_gate();
     test_slot_reclaim();
+    test_share_prefix();
+    test_share_prefix_random();
+    test_rank_abort();
     test_reserve();
     test_kv_layout();
     if (g_fail) {

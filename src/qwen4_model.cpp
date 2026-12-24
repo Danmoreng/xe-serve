@@ -5477,6 +5477,13 @@ void Qwen4Engine::alloc_scratch_and_kv() {
                 break;
             }
         }
+        // The MTP layer stays EXL3 while the dense spine may be i8_had128, so its multi-part q/k/v and
+        // gate/up projections need the same staging buffer at M > 1.
+        if (!any_multi_part_exl3 && cfg_.has_mtp) {
+            any_multi_part_exl3 =
+                (mtp_layer_.qkv_gate_proj.is_exl3 && mtp_layer_.qkv_gate_proj.exl3_parts.size() > 1) ||
+                (mtp_layer_.sh_gate_up.is_exl3 && mtp_layer_.sh_gate_up.exl3_parts.size() > 1);
+        }
         exl3_a_f16_elems_ = a_f16_elems;
         exl3_sx_elems_   = sx_elems;
         d_exl3_a_f16_    = l0_.alloc_device(a_f16_elems * sizeof(uint16_t), 64);

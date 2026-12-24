@@ -190,6 +190,15 @@ public:
         is_o11y_flash_ = v;
         if (v) o11y_template_unknown_sha256_.clear();
     }
+    // Qwen3.8-Flash-Next (qwen4_exp) chat_template.jinja that the C++ renderer reproduces.
+    static constexpr const char* kQwen38FlashNextChatTemplateSha256 =
+        "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041";
+    bool is_qwen38_flash_template() const { return is_qwen38_flash_; }
+    const std::string& qwen38_template_unknown_sha256() const { return qwen38_template_unknown_sha256_; }
+    void set_qwen38_flash_template(bool v) {
+        is_qwen38_flash_ = v;
+        if (v) qwen38_template_unknown_sha256_.clear();
+    }
 
     // Message roles a request may carry. Anything else is refused by the HTTP layer before it can
     // reach a template: the role name is spliced into control-token scaffolding.
@@ -320,6 +329,8 @@ private:
     bool can_split_before_metaspace_ = false;
     bool is_o11y_flash_ = false;
     std::string o11y_template_unknown_sha256_;
+    bool is_qwen38_flash_ = false;
+    std::string qwen38_template_unknown_sha256_;
     int32_t bos_id_ = -1;
 
     std::vector<std::string> id_to_token_;

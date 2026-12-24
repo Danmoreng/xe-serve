@@ -27,7 +27,7 @@ class HttpMetricsRegistry {
 
     std::atomic<uint64_t> running_{0}, waiting_{0};
     std::atomic<uint64_t> live_generated_{0};
-    std::atomic<uint64_t> failed_{0};
+    std::atomic<uint64_t> failed_{0}, succeeded_{0};
     mutable std::mutex totals_mu_;
     Totals totals_;
     std::function<uint64_t()> cache_bytes_;
@@ -80,6 +80,12 @@ public:
         failed_.fetch_add(1, std::memory_order_relaxed);
     }
 
+    // Counterpart of record_failure(): a request that finished generation without a backend error
+    // (including one whose client disconnected mid-stream). total = succeeded + failed.
+    void record_success() {
+        succeeded_.fetch_add(1, std::memory_order_relaxed);
+    }
+
     void record(const GenerateStats& s) {
         const int prompt = std::max(0, s.prompt_tokens);
         const int cached = std::clamp(s.cached_tokens, 0, prompt);
@@ -124,6 +130,9 @@ public:
         append("xe_serve_num_requests_waiting", "gauge", "Generation requests waiting for a model slot.", waiting_.load());
         append("xe_serve_requests_failed_total", "counter", "Requests that ended with a backend error, including errors reported inside an SSE stream.",
                failed_.load(std::memory_order_relaxed));
+        append("xe_serve_requests_succeeded_total", "counter",
+               "Requests that finished generation without a backend error, including ones whose client disconnected mid-stream.",
+               succeeded_.load(std::memory_order_relaxed));
         append("xe_serve_prompt_tokens_total", "counter", "Prompt tokens in backend-accounted requests, including cache hits.", totals.prompt);
         append("xe_serve_cached_tokens_total", "counter", "Prompt tokens reused from the prefix cache.", totals.cached);
         append("xe_serve_prefill_tokens_total", "counter", "Prompt tokens computed in prefill, excluding cache hits.", totals.prefilled);

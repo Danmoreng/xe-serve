@@ -108,6 +108,7 @@ int main() {
     assert(has(text, "xe_serve_scheduler_queue_seconds_sum{reason=\"not_blocked\"} 0.001001\n"));
     assert(has(text, "xe_serve_scheduler_pending 7\n"));
     assert(has(text, "xe_serve_scheduler_free_slots 3\n"));
+    assert(has(text, "xe_serve_scheduler_parked 0\n") && has(text, "xe_serve_scheduler_parked_total 0\n"));
     assert(has(text, "xe_serve_scheduler_admission_blocked_iterations_total{reason=\"no_slot\"} 2\n"));
     assert(has(text, "xe_serve_scheduler_admission_blocked_iterations_total{reason=\"kv_pool_admit\"} 1\n"));
     // not_blocked is a histogram label only; the blocked counter has just the two real admission stops.
@@ -322,7 +323,22 @@ int main() {
         assert(std::stod(QueueWaitStats::kBoundLabels[i]) == b);
     }
 
-    // The six families: exact # TYPE line and a # HELP line for each.
+    // Parking: the gauge follows park and resume, the counter only grows, and an extra resume does not wrap the gauge.
+    {
+        QueueWaitStats p;
+        p.note_parked();
+        p.note_parked();
+        p.note_unparked();
+        assert(p.parked() == 1 && p.parked_total() == 2);
+        p.note_unparked();
+        p.note_unparked();
+        assert(p.parked() == 0 && p.parked_total() == 2);
+        std::ostringstream po;
+        p.append_prometheus(po);
+        assert(exposition_error(po.str()).empty());
+        assert(has(po.str(), "xe_serve_scheduler_parked 0\n") && has(po.str(), "xe_serve_scheduler_parked_total 2\n"));
+    }
+    // The eight families: exact # TYPE line and a # HELP line for each.
     {
         QueueWaitStats g;
         std::ostringstream go;
@@ -330,6 +346,7 @@ int main() {
         const std::string gt = go.str();
         const char* types[][2] = {{"xe_serve_scheduler_pending", "gauge"}, {"xe_serve_scheduler_free_slots", "gauge"},
                                   {"xe_serve_scheduler_starting", "gauge"}, {"xe_serve_scheduler_start_seconds_total", "counter"},
+                                  {"xe_serve_scheduler_parked", "gauge"}, {"xe_serve_scheduler_parked_total", "counter"},
                                   {"xe_serve_scheduler_admission_blocked_iterations_total", "counter"}, {"xe_serve_scheduler_queue_seconds", "histogram"}};
         for (const auto& ty : types) {
             assert(has(gt, std::string("# TYPE ") + ty[0] + " " + ty[1] + "\n"));
