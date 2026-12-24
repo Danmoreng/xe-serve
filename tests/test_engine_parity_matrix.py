@@ -136,6 +136,7 @@ ENGINES = {
             "src/hy41_moe_async.hpp",
             "src/hy41_tp.hpp",
             "src/hy41_exl3.hpp",
+            "src/hy41_exl3_runtime.hpp",
             "src/hy41_gpu_route.hpp",
             "src/hy41_cpu_cold_moe.hpp",
         ),

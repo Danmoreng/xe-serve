@@ -343,6 +343,7 @@ kernel void hy41_mla_absorb_q_bf16(const global ushort* q_b,
 //    Else if ring_cap > 0 (SWA): attends to [max(0, pos - window + 1) .. pos] mapped via % ring_cap.
 //    Else (DSA dense): attends to [0 .. pos].
 // ------------------------------------------------------------------------------------------------------------
+// 8-subgroup parallel FlashDecoding online-softmax MLA attention (0 barriers inside k-loop, 1 merge barrier at end).
 __attribute__((reqd_work_group_size(128, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(SG)))
 kernel void hy41_mla_attn_bf16(const global ushort* q_full,
@@ -366,7 +367,10 @@ kernel void hy41_mla_attn_bf16(const global ushort* q_full,
     const int pos = start_pos + row;
 
     local float q_sh[576];
-    local float red[8];
+    local float sg_max[8];
+    local float sg_sum[8];
+    local float sg_acc[8 * 512];
+
     const global ushort* qr = q_full + (size_t)mh * (size_t)kv_dim;
     for (int d = lid; d < kv_dim; d += 128) q_sh[d] = bf2f(qr[d]);
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -383,14 +387,15 @@ kernel void hy41_mla_attn_bf16(const global ushort* q_full,
         n_keys = pos + 1;
     }
 
-    // Online softmax initialized with the learnable sink logit (which contributes 0 to value sum).
-    float max_l = sinks[h];
-    float sum_e = 1.0f;
-    // Each of the 128 threads owns 4 output channels of kv_lora=512 (lid + k*128).
-    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    // Subgroup 0 initializes online softmax with learnable sink logit; subgroups 1..7 start empty.
+    float max_l = (sg == 0) ? sinks[h] : -1e30f;
+    float sum_e = (sg == 0) ? 1.0f : 0.0f;
+    float acc[32];
+    #pragma unroll
+    for (int j = 0; j < 32; ++j) acc[j] = 0.0f;
 
     const global int* row_idx = use_indices ? (idx_table + (size_t)row * (size_t)idx_width) : 0;
-    for (int k = 0; k < n_keys; ++k) {
+    for (int k = sg; k < n_keys; k += 8) {
         int slot;
         if (use_indices) {
             slot = row_idx[k];
@@ -402,34 +407,66 @@ kernel void hy41_mla_attn_bf16(const global ushort* q_full,
         }
         const global ushort* kr = kv_cache + (size_t)slot * (size_t)kv_dim;
         float dot = 0.0f;
-        for (int d = lid; d < kv_dim; d += 128) {
+        float kv_v[32];
+        #pragma unroll 4
+        for (int j = 0; j < 32; ++j) {
+            const int d = j * 16 + lane;
+            const float v = bf2f(kr[d]);
+            kv_v[j] = v;
+            dot = fma(q_sh[d], v, dot);
+        }
+        #pragma unroll
+        for (int d = kv_lora + lane; d < kv_dim; d += 16) {
             dot = fma(q_sh[d], bf2f(kr[d]), dot);
         }
-        dot = sub_group_reduce_add(dot);
-        if (lane == 0) red[sg] = dot;
-        barrier(CLK_LOCAL_MEM_FENCE);
-        float l = 0.0f;
-        for (int i = 0; i < 8; ++i) l += red[i];
-        l *= scale;
-
-        float new_max = fmax(max_l, l);
-        float alpha = exp(max_l - new_max);
-        float w = exp(l - new_max);
+        const float l = sub_group_reduce_add(dot) * scale;
+        const float new_max = fmax(max_l, l);
+        const float alpha = (sum_e > 0.0f) ? exp(max_l - new_max) : 0.0f;
+        const float w = exp(l - new_max);
         sum_e = sum_e * alpha + w;
         max_l = new_max;
-
-        acc0 = fma(w, bf2f(kr[lid]), acc0 * alpha);
-        acc1 = fma(w, bf2f(kr[lid + 128]), acc1 * alpha);
-        acc2 = fma(w, bf2f(kr[lid + 256]), acc2 * alpha);
-        acc3 = fma(w, bf2f(kr[lid + 384]), acc3 * alpha);
+        #pragma unroll 4
+        for (int j = 0; j < 32; ++j) {
+            acc[j] = fma(w, kv_v[j], acc[j] * alpha);
+        }
     }
 
-    const float inv_s = 1.0f / sum_e;
+    if (lane == 0) {
+        sg_max[sg] = max_l;
+        sg_sum[sg] = sum_e;
+    }
+    local float* my_acc = sg_acc + sg * 512;
+    #pragma unroll 4
+    for (int j = 0; j < 32; ++j) {
+        my_acc[j * 16 + lane] = acc[j];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    // Final merge across 8 subgroups: each of 128 threads owns 4 channels of kv_lora=512.
+    float g_max = sg_max[0];
+    #pragma unroll
+    for (int s = 1; s < 8; ++s) g_max = fmax(g_max, sg_max[s]);
+    float g_sum = 0.0f;
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+    #pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        const float ss = sg_sum[s];
+        if (ss > 0.0f) {
+            const float sc = exp(sg_max[s] - g_max);
+            g_sum += ss * sc;
+            const local float* sa = sg_acc + s * 512;
+            o0 = fma(sc, sa[lid], o0);
+            o1 = fma(sc, sa[lid + 128], o1);
+            o2 = fma(sc, sa[lid + 256], o2);
+            o3 = fma(sc, sa[lid + 384], o3);
+        }
+    }
+    const float inv_s = 1.0f / g_sum;
     global ushort* yr = out_latent + (size_t)mh * (size_t)kv_lora;
-    yr[lid]       = f2bf(acc0 * inv_s);
-    yr[lid + 128] = f2bf(acc1 * inv_s);
-    yr[lid + 256] = f2bf(acc2 * inv_s);
-    yr[lid + 384] = f2bf(acc3 * inv_s);
+    yr[lid]       = f2bf(o0 * inv_s);
+    yr[lid + 128] = f2bf(o1 * inv_s);
+    yr[lid + 256] = f2bf(o2 * inv_s);
+    yr[lid + 384] = f2bf(o3 * inv_s);
 }
 
 // ------------------------------------------------------------------------------------------------------------

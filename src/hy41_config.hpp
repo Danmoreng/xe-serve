@@ -23,6 +23,7 @@ namespace xe2 {
 enum class Hy41QuantMode {
     Bf16,
     CompressedTensorsInt4Fp8,
+    Exl3,
 };
 
 struct Hy41VisionConfig {
@@ -388,8 +389,10 @@ struct Hy41Config {
                     }
                     if (c.fp8_ignored_attn_layers.empty()) c.fp8_ignored_attn_layers.push_back(0);
                 }
+            } else if (qm == "exl3") {
+                c.quant_mode = Hy41QuantMode::Exl3;
             } else {
-                fail("unsupported quant_method '" + qm + "' (expected compressed-tensors INT4+FP8 or BF16)");
+                fail("unsupported quant_method '" + qm + "' (expected compressed-tensors INT4+FP8, exl3, or BF16)");
             }
         } else {
             c.quant_mode = Hy41QuantMode::Bf16;

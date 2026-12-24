@@ -57,17 +57,33 @@ Hy41Engine::Hy41Engine(L0Runtime& l0, const std::string& model_dir, const std::s
     load_weights(store);
 
     // Load DFly2.1 built-in drafter before MoE tier auto-sizing so VRAM accounting includes DFly2.1 (~1.0 GiB).
-    if (opt_.enable_dfly && cfg_.dfly.enabled && is_first_stage() && is_last_stage() && tp_plan_.tp_rank == 0) {
+    // Supports bundled drafter tensors or an external sidecar directory via XE_HY41_DFLY_DIR (for community EXL3 repos).
+    const char* dfly_dir_env = std::getenv("XE_HY41_DFLY_DIR");
+    const bool has_dfly_sidecar = (dfly_dir_env != nullptr && dfly_dir_env[0] != '\0');
+    if (opt_.enable_dfly && (cfg_.dfly.enabled || has_dfly_sidecar) &&
+        is_first_stage() && is_last_stage() && tp_plan_.tp_rank == 0) {
         try {
-            dfly_ = std::make_unique<Hy41DflyDrafter>(
-                l0_, cfg_, store, kernel_dir, embed_tokens_, lm_head_, d_inv_freq_dsa_, max_seq_);
+            if (has_dfly_sidecar && !store.has("draft_model.fc.weight")) {
+                const Hy41Config dcfg = Hy41Config::from_file(std::string(dfly_dir_env) + "/config.json");
+                SafetensorsStore dstore;
+                dstore.open_dir(dfly_dir_env);
+                dfly_ = std::make_unique<Hy41DflyDrafter>(
+                    l0_, dcfg, dstore, kernel_dir, embed_tokens_, lm_head_, d_inv_freq_dsa_, max_seq_);
+            } else {
+                dfly_ = std::make_unique<Hy41DflyDrafter>(
+                    l0_, cfg_, store, kernel_dir, embed_tokens_, lm_head_, d_inv_freq_dsa_, max_seq_);
+            }
         } catch (const std::exception& e) {
             std::fprintf(stderr, "[Hy4.1] DFly2.1 drafter disabled (%s)\n", e.what());
             dfly_.reset();
         }
     }
 
-    init_moe_tiers(store);
+    if (exl3_det_.is_exl3) {
+        init_exl3_moe(store, kernel_dir);
+    } else {
+        init_moe_tiers(store);
+    }
     alloc_scratch();
 
     if (tp_plan_.tp_size > 1 && tp_comm_) {
@@ -75,11 +91,11 @@ Hy41Engine::Hy41Engine(L0Runtime& l0, const std::string& model_dir, const std::s
     }
 
     std::fprintf(stderr,
-                 "[Hy4.1] rank=%d/%d stage=[%d..%d) ready: max_seq=%d int8_dense=%d dfly=%d "
+                 "[Hy4.1] rank=%d/%d stage=[%d..%d) ready: max_seq=%d int8_dense=%d dfly=%d exl3=%.1f "
                  "vram_slots=%d host_slots=%d bcs=%d\n",
                  tp_plan_.tp_rank, tp_plan_.tp_size, layer_start_, layer_end_, max_seq_,
-                 opt_.int8_dense ? 1 : 0, has_dfly() ? 1 : 0, vram_slots_,
-                 host_lru_ ? host_lru_->slots() : 0, bcs_mover_.active() ? 1 : 0);
+                 opt_.int8_dense ? 1 : 0, has_dfly() ? 1 : 0, exl3_moe_active_ ? exl3_det_.expert_bpw : 0.0,
+                 vram_slots_, host_lru_ ? host_lru_->slots() : 0, bcs_mover_.active() ? 1 : 0);
 }
 
 Hy41Engine::~Hy41Engine() {
@@ -95,6 +111,8 @@ void Hy41Engine::link_tp() {
 void Hy41Engine::free_all() {
     l0_.sync();
     dfly_.reset();
+    exl3_scratch_.reset();
+    exl3_k_.reset();
     engram_prefetch_.reset();
     cold_pool_.reset();
     cpu_cold_pool_.reset();
@@ -125,6 +143,10 @@ void Hy41Engine::free_all() {
         if (hc) l0_.free_host(hc);
     }
     host_chunks_.clear();
+    for (void* hp : exl3_host_ptrs_) {
+        if (hp) l0_.free_host(hp);
+    }
+    exl3_host_ptrs_.clear();
     if (h_staging_slab_) {
         l0_.free_host(h_staging_slab_);
         h_staging_slab_ = nullptr;
@@ -132,6 +154,10 @@ void Hy41Engine::free_all() {
     if (h_tok_ids_) {
         l0_.free_host(h_tok_ids_);
         h_tok_ids_ = nullptr;
+    }
+    if (h_embed_stage_) {
+        l0_.free_host(h_embed_stage_);
+        h_embed_stage_ = nullptr;
     }
     if (h_engram_pinned_) {
         l0_.free_host(h_engram_pinned_);
@@ -222,13 +248,12 @@ void Hy41Engine::load_kernels(const std::string& kernel_dir) {
 
 void Hy41Engine::load_weights(const SafetensorsStore& store) {
     // Fail-closed EXL3 (mul1) detection: rejects unsupported codebooks (e.g. mcg) or bitrates immediately.
-    const auto exl3_det = hy41_detect_exl3_checkpoint(store, cfg_);
-    if (exl3_det.is_exl3) {
-        const auto fit = Hy41Exl3FitPlan::build(cfg_, exl3_det.expert_bpw);
+    exl3_det_ = hy41_detect_exl3_checkpoint(store, cfg_);
+    if (exl3_det_.is_exl3) {
         std::fprintf(stderr,
-                     "[Hy4.1-EXL3] Detected mul1 EXL3 checkpoint (%.1f bpw, fused=%d): 2x B70 expert GiB/GPU=%.2f\n",
-                     exl3_det.expert_bpw, exl3_det.scheme == Hy41Exl3ExpertScheme::FusedGateUpDown ? 1 : 0,
-                     (double)fit.dual_b70_tp2.expert_bytes_owned_per_gpu / (1024.0 * 1024.0 * 1024.0));
+                     "[Hy4.1-EXL3] Detected mul1 EXL3 checkpoint (avg=%.2f bpw, g=%d/u=%d/d=%d bits2, fused=%d)\n",
+                     exl3_det_.expert_bpw, exl3_det_.gate_bits2, exl3_det_.up_bits2, exl3_det_.down_bits2,
+                     exl3_det_.scheme == Hy41Exl3ExpertScheme::FusedGateUpDown ? 1 : 0);
     }
     SafetensorsStore::H2DStream stream(l0_);
 
@@ -239,6 +264,16 @@ void Hy41Engine::load_weights(const SafetensorsStore& store) {
     };
     auto upload_tensor = [&](const std::string& name, const char* want_dtype = nullptr) -> void* {
         const auto& tv = store.get(name);
+        if (want_dtype && std::strcmp(want_dtype, "BF16") == 0 && tv.dtype == "F16") {
+            const size_t n = tv.nbytes / sizeof(uint16_t);
+            std::vector<uint16_t> buf(n);
+            store.read_tensor(tv, buf.data());
+            for (size_t i = 0; i < n; ++i) buf[i] = exl3_f32_to_bf16_rtne(exl3_f16_to_f32(buf[i]));
+            void* p = alloc_dev(tv.nbytes);
+            l0_.h2d(p, buf.data(), tv.nbytes);
+            l0_.sync();
+            return p;
+        }
         if (want_dtype && tv.dtype != want_dtype) {
             throw std::runtime_error("hy_v4_flash: tensor " + name + " expected dtype " + want_dtype +
                                      " got " + tv.dtype);
@@ -249,23 +284,60 @@ void Hy41Engine::load_weights(const SafetensorsStore& store) {
     };
     auto upload_row_slice_bf16 = [&](const std::string& name, int row_off, int row_cnt) -> void* {
         const auto& tv = store.get(name);
-        if (tv.dtype != "BF16" || tv.shape.size() != 2) {
-            throw std::runtime_error("hy_v4_flash: expected 2D BF16 at " + name);
+        if ((tv.dtype != "BF16" && tv.dtype != "F16") || tv.shape.size() != 2) {
+            throw std::runtime_error("hy_v4_flash: expected 2D BF16/F16 at " + name);
         }
         const int full_N = (int)tv.shape[0];
         const int K = (int)tv.shape[1];
-        if (row_off == 0 && row_cnt == full_N) {
+        if (tv.dtype == "BF16" && row_off == 0 && row_cnt == full_N) {
             void* p = alloc_dev(tv.nbytes);
             stream.upload(store, tv, p);
             return p;
         }
         std::vector<uint16_t> full((size_t)full_N * (size_t)K);
         store.read_tensor(tv, full.data());
+        if (tv.dtype == "F16") {
+            for (uint16_t& v : full) v = exl3_f32_to_bf16_rtne(exl3_f16_to_f32(v));
+        }
         const size_t bytes = (size_t)row_cnt * (size_t)K * sizeof(uint16_t);
         void* p = alloc_dev(bytes);
         l0_.h2d(p, full.data() + (size_t)row_off * (size_t)K, bytes);
         l0_.sync();
         return p;
+    };
+    auto unpack_exl3_to_bf16 = [&](const std::string& prefix, int crop_N, int crop_K,
+                                   int& out_N, int& out_K) -> std::vector<uint16_t> {
+        if (store.has(prefix + ".mul1")) {
+            const auto& mk = store.get(prefix + ".mul1");
+            std::vector<uint8_t> mk_b(mk.nbytes);
+            store.read_tensor(mk, mk_b.data());
+            hy41_exl3_check_mul1_marker(mk_b.data(), mk_b.size(), prefix);
+        }
+        const auto& tr = store.get(prefix + ".trellis");
+        const auto& su_tv = store.get(prefix + ".suh");
+        const auto& sv_tv = store.get(prefix + ".svh");
+        const int full_K = (int)tr.shape[0] * 16;
+        const int full_N = (int)tr.shape[1] * 16;
+        const int bits2 = (int)tr.shape[2] / 8;
+        out_K = (crop_K > 0) ? crop_K : full_K;
+        out_N = (crop_N > 0) ? crop_N : full_N;
+
+        std::vector<uint16_t> raw_tr(tr.nbytes / sizeof(uint16_t));
+        std::vector<uint16_t> su_u16((size_t)full_K);
+        std::vector<uint16_t> sv_u16((size_t)full_N);
+        store.read_tensor(tr, raw_tr.data());
+        store.read_tensor(su_tv, su_u16.data());
+        store.read_tensor(sv_tv, sv_u16.data());
+        std::vector<float> su_f32((size_t)full_K);
+        std::vector<float> sv_f32((size_t)full_N);
+        for (int i = 0; i < full_K; ++i) su_f32[(size_t)i] = exl3_f16_to_f32(su_u16[(size_t)i]);
+        for (int i = 0; i < full_N; ++i) sv_f32[(size_t)i] = exl3_f16_to_f32(sv_u16[(size_t)i]);
+
+        std::vector<uint16_t> out((size_t)out_N * (size_t)out_K);
+        const int n_thr = std::max(1, std::min(8, (int)std::thread::hardware_concurrency() / std::max(1, tp_plan_.tp_size)));
+        exl3_unpack_matrix_bf16_crop(raw_tr.data(), su_f32.data(), sv_f32.data(),
+                                     full_K, full_N, out_K, out_N, bits2, out.data(), n_thr);
+        return out;
     };
     auto upload_slice_f32 = [&](const std::string& name, int off, int cnt) -> void* {
         const auto& tv = store.get(name);
@@ -284,10 +356,123 @@ void Hy41Engine::load_weights(const SafetensorsStore& store) {
         return p;
     };
 
+    auto load_exl3_dense_linear = [&](const std::string& prefix, int row_off, int row_cnt,
+                                      int col_off, int col_cnt) -> Hy41Exl3DenseLinear {
+        if (store.has(prefix + ".mul1")) {
+            const auto& mk = store.get(prefix + ".mul1");
+            std::vector<uint8_t> mk_b(mk.nbytes);
+            store.read_tensor(mk, mk_b.data());
+            hy41_exl3_check_mul1_marker(mk_b.data(), mk_b.size(), prefix);
+        }
+        const auto& tr = store.get(prefix + ".trellis");
+        const auto& su_tv = store.get(prefix + ".suh");
+        const auto& sv_tv = store.get(prefix + ".svh");
+        const int full_K = (int)tr.shape[0] * 16;
+        const int full_N = (int)tr.shape[1] * 16;
+        const int bits2 = (int)tr.shape[2] / 8;
+        const int nw16 = 8 * bits2;
+        const int N = (row_cnt > 0) ? row_cnt : full_N;
+        const int K = (col_cnt > 0) ? col_cnt : full_K;
+        const bool is_sliced = (row_off != 0 || N != full_N || col_off != 0 || K != full_K);
+
+        std::vector<uint16_t> raw_full(tr.nbytes / sizeof(uint16_t));
+        store.read_tensor(tr, raw_full.data());
+        std::vector<uint16_t> raw_sub;
+        const uint16_t* tr_ptr = raw_full.data();
+        if (is_sliced) {
+            const int full_tn = full_N / 16;
+            const int sub_tk = K / 16;
+            const int sub_tn = N / 16;
+            const int kt0 = col_off / 16;
+            const int nt0 = row_off / 16;
+            raw_sub.resize((size_t)sub_tk * (size_t)sub_tn * (size_t)nw16);
+            for (int kt = 0; kt < sub_tk; ++kt) {
+                const size_t src_off = ((size_t)(kt0 + kt) * (size_t)full_tn + (size_t)nt0) * (size_t)nw16;
+                const size_t dst_off = (size_t)kt * (size_t)sub_tn * (size_t)nw16;
+                std::memcpy(raw_sub.data() + dst_off, raw_full.data() + src_off,
+                            (size_t)sub_tn * (size_t)nw16 * sizeof(uint16_t));
+            }
+            tr_ptr = raw_sub.data();
+        }
+
+        const size_t words = exl3_supertile_words(K, N, bits2);
+        std::vector<uint32_t> packed(words);
+        const int n_thr = std::max(1, std::min(8, (int)std::thread::hardware_concurrency() / std::max(1, tp_plan_.tp_size)));
+        exl3_pack_supertile_into(tr_ptr, K, N, bits2, packed.data(), n_thr);
+
+        std::vector<uint16_t> su_full((size_t)full_K);
+        std::vector<uint16_t> sv_full((size_t)full_N);
+        store.read_tensor(su_tv, su_full.data());
+        store.read_tensor(sv_tv, sv_full.data());
+
+        Hy41Exl3DenseLinear dl;
+        dl.N = N;
+        dl.K = K;
+        dl.bits2 = bits2;
+        dl.apply_h128 = 1;
+        dl.w_pack = alloc_dev(words * sizeof(uint32_t));
+        dl.suh = alloc_dev((size_t)K * sizeof(uint16_t));
+        dl.svh = alloc_dev((size_t)N * sizeof(uint16_t));
+        l0_.h2d(dl.w_pack, packed.data(), words * sizeof(uint32_t));
+        l0_.h2d(dl.suh, su_full.data() + col_off, (size_t)K * sizeof(uint16_t));
+        l0_.h2d(dl.svh, sv_full.data() + row_off, (size_t)N * sizeof(uint16_t));
+        l0_.sync();
+        return dl;
+    };
+
     auto load_linear = [&](const std::string& prefix, bool allow_fp8, bool load_bias = false,
                            bool allow_int8 = false, int row_off = 0, int row_cnt = -1,
-                           int col_off = 0, int col_cnt = -1) -> Hy41Linear {
+                           int col_off = 0, int col_cnt = -1, int expected_full_N = -1) -> Hy41Linear {
         Hy41Linear lin;
+        if (store.has(prefix + ".trellis")) {
+            const auto& tr = store.get(prefix + ".trellis");
+            const int full_K = (int)tr.shape[0] * 16;
+            const int full_N = (int)tr.shape[1] * 16;
+            const int N = (row_cnt > 0) ? row_cnt : ((expected_full_N > 0) ? expected_full_N : full_N);
+            const int K = (col_cnt > 0) ? col_cnt : full_K;
+            if (expected_full_N < 0 && !load_bias && (N % 128 == 0) && (K % 128 == 0) &&
+                (row_off % 128 == 0) && (col_off % 128 == 0)) {
+                lin.N = N;
+                lin.K = K;
+                lin.exl3 = load_exl3_dense_linear(prefix, row_off, row_cnt, col_off, col_cnt);
+                return lin;
+            }
+            int uN = 0, uK = 0;
+            std::vector<uint16_t> full_w = unpack_exl3_to_bf16(prefix, expected_full_N, -1, uN, uK);
+            const bool is_sliced = (row_off != 0 || N != uN || col_off != 0 || K != uK);
+            lin.N = N;
+            lin.K = K;
+            std::vector<uint16_t> sub_w;
+            const uint16_t* src_ptr = full_w.data();
+            if (is_sliced) {
+                sub_w.resize((size_t)N * (size_t)K);
+                for (int r = 0; r < N; ++r) {
+                    std::memcpy(sub_w.data() + (size_t)r * (size_t)K,
+                                full_w.data() + (size_t)(row_off + r) * (size_t)uK + (size_t)col_off,
+                                (size_t)K * sizeof(uint16_t));
+                }
+                src_ptr = sub_w.data();
+            }
+            const bool do_i8 = allow_int8 && opt_.int8_dense && (K % 128 == 0);
+            if (do_i8) {
+                lin.is_int8 = true;
+                lin.i8_group_size = 128;
+                const Hy41Int8Weight q = quantize_bf16_to_int8(src_ptr, N, K, 128);
+                lin.w = alloc_dev(q.weight_bytes());
+                lin.scale_f32 = alloc_dev(q.scale_bytes());
+                l0_.h2d(lin.w, q.data.data(), q.weight_bytes());
+                l0_.h2d(lin.scale_f32, q.scales.data(), q.scale_bytes());
+                l0_.sync();
+            } else {
+                lin.w = alloc_dev((size_t)N * (size_t)K * sizeof(uint16_t));
+                l0_.h2d(lin.w, src_ptr, (size_t)N * (size_t)K * sizeof(uint16_t));
+                l0_.sync();
+            }
+            if (load_bias && store.has(prefix + ".bias")) {
+                lin.bias = upload_tensor(prefix + ".bias", "BF16");
+            }
+            return lin;
+        }
         const auto& wtv = store.get(prefix + ".weight");
         if (wtv.shape.size() != 2) throw std::runtime_error("hy_v4_flash: linear " + prefix + " must be 2D");
         const int full_N = (int)wtv.shape[0];
@@ -353,14 +538,17 @@ void Hy41Engine::load_weights(const SafetensorsStore& store) {
                 l0_.h2d(lin.scale_f32, sub_sc_f32.data(), sub_sc_f32.size() * sizeof(float));
                 l0_.sync();
             }
-        } else if (wtv.dtype == "BF16") {
+        } else if (wtv.dtype == "BF16" || wtv.dtype == "F16") {
             const bool do_i8 = allow_int8 && opt_.int8_dense && (K % 128 == 0);
-            if (!is_sliced && !do_i8) {
+            if (wtv.dtype == "BF16" && !is_sliced && !do_i8) {
                 lin.w = alloc_dev(wtv.nbytes);
                 stream.upload(store, wtv, lin.w);
             } else {
                 std::vector<uint16_t> full_w((size_t)full_N * (size_t)full_K);
                 store.read_tensor(wtv, full_w.data());
+                if (wtv.dtype == "F16") {
+                    for (uint16_t& v : full_w) v = exl3_f32_to_bf16_rtne(exl3_f16_to_f32(v));
+                }
                 std::vector<uint16_t> sub_w;
                 const uint16_t* src_ptr = full_w.data();
                 if (is_sliced) {
@@ -397,7 +585,22 @@ void Hy41Engine::load_weights(const SafetensorsStore& store) {
     };
 
     if (is_first_stage()) {
-        embed_tokens_ = upload_tensor("model.embed_tokens.weight", "BF16");
+        const char* dfly_env = std::getenv("XE_HY41_DFLY_DIR");
+        const bool need_gpu_embed = opt_.enable_dfly && (cfg_.dfly.enabled || (dfly_env && dfly_env[0] != '\0')) &&
+                                    is_last_stage() && tp_plan_.tp_rank == 0;
+        const bool use_host_embed = (!need_gpu_embed && (exl3_det_.is_exl3 || env_flag_on("XE_HY41_HOST_EMBED")));
+        if (use_host_embed) {
+            const auto& etv = store.get("model.embed_tokens.weight");
+            h_embed_tokens_.resize(etv.nbytes / sizeof(uint16_t));
+            store.read_tensor(etv, h_embed_tokens_.data());
+            if (etv.dtype == "F16") {
+                for (uint16_t& v : h_embed_tokens_) v = exl3_f32_to_bf16_rtne(exl3_f16_to_f32(v));
+            }
+            std::fprintf(stderr, "[Hy4.1] rank=%d using host-RAM embed_tokens (saved %.2f GiB VRAM)\n",
+                         tp_plan_.tp_rank, (double)etv.nbytes / (1024.0 * 1024.0 * 1024.0));
+        } else {
+            embed_tokens_ = upload_tensor("model.embed_tokens.weight", "BF16");
+        }
     }
     if (is_last_stage()) {
         hc_head_.fn = upload_tensor("model.hc_head.hc_head_fn", "F32");
@@ -405,19 +608,45 @@ void Hy41Engine::load_weights(const SafetensorsStore& store) {
         hc_head_.scale = upload_tensor("model.hc_head.hc_head_scale", "F32");
         final_norm_ = upload_tensor("model.norm.weight", "BF16");
 
-        const auto& ltv = store.get("lm_head.weight");
-        if (opt_.int8_dense && (cfg_.hidden_size % 128 == 0)) {
-            std::vector<uint16_t> full_lm((size_t)cfg_.vocab_size * (size_t)cfg_.hidden_size);
-            store.read_tensor(ltv, full_lm.data());
-            const uint16_t* slice = full_lm.data() + (size_t)tp_plan_.vocab_offset * (size_t)cfg_.hidden_size;
-            const Hy41Int8Weight q = quantize_bf16_to_int8(slice, tp_plan_.local_vocab, cfg_.hidden_size, 128);
-            lm_head_i8_ = alloc_dev(q.weight_bytes());
-            lm_head_i8_scale_ = alloc_dev(q.scale_bytes());
-            l0_.h2d(lm_head_i8_, q.data.data(), q.weight_bytes());
-            l0_.h2d(lm_head_i8_scale_, q.scales.data(), q.scale_bytes());
-            l0_.sync();
+        if (store.has("lm_head.trellis")) {
+            if ((tp_plan_.vocab_offset % 128 == 0) && (tp_plan_.local_vocab % 128 == 0) && (cfg_.hidden_size % 128 == 0)) {
+                lm_head_exl3_ = load_exl3_dense_linear("lm_head", tp_plan_.vocab_offset, tp_plan_.local_vocab, 0, cfg_.hidden_size);
+            } else {
+                int lm_N = 0, lm_K = 0;
+                std::vector<uint16_t> full_lm = unpack_exl3_to_bf16("lm_head", cfg_.vocab_size, cfg_.hidden_size, lm_N, lm_K);
+                const uint16_t* slice = full_lm.data() + (size_t)tp_plan_.vocab_offset * (size_t)cfg_.hidden_size;
+                if (opt_.int8_dense && (cfg_.hidden_size % 128 == 0)) {
+                    const Hy41Int8Weight q = quantize_bf16_to_int8(slice, tp_plan_.local_vocab, cfg_.hidden_size, 128);
+                    lm_head_i8_ = alloc_dev(q.weight_bytes());
+                    lm_head_i8_scale_ = alloc_dev(q.scale_bytes());
+                    l0_.h2d(lm_head_i8_, q.data.data(), q.weight_bytes());
+                    l0_.h2d(lm_head_i8_scale_, q.scales.data(), q.scale_bytes());
+                    l0_.sync();
+                } else {
+                    const size_t bytes = (size_t)tp_plan_.local_vocab * (size_t)cfg_.hidden_size * sizeof(uint16_t);
+                    lm_head_ = alloc_dev(bytes);
+                    l0_.h2d(lm_head_, slice, bytes);
+                    l0_.sync();
+                }
+            }
         } else {
-            lm_head_ = upload_row_slice_bf16("lm_head.weight", tp_plan_.vocab_offset, tp_plan_.local_vocab);
+            const auto& ltv = store.get("lm_head.weight");
+            if (opt_.int8_dense && (cfg_.hidden_size % 128 == 0)) {
+                std::vector<uint16_t> full_lm((size_t)cfg_.vocab_size * (size_t)cfg_.hidden_size);
+                store.read_tensor(ltv, full_lm.data());
+                if (ltv.dtype == "F16") {
+                    for (uint16_t& v : full_lm) v = exl3_f32_to_bf16_rtne(exl3_f16_to_f32(v));
+                }
+                const uint16_t* slice = full_lm.data() + (size_t)tp_plan_.vocab_offset * (size_t)cfg_.hidden_size;
+                const Hy41Int8Weight q = quantize_bf16_to_int8(slice, tp_plan_.local_vocab, cfg_.hidden_size, 128);
+                lm_head_i8_ = alloc_dev(q.weight_bytes());
+                lm_head_i8_scale_ = alloc_dev(q.scale_bytes());
+                l0_.h2d(lm_head_i8_, q.data.data(), q.weight_bytes());
+                l0_.h2d(lm_head_i8_scale_, q.scales.data(), q.scale_bytes());
+                l0_.sync();
+            } else {
+                lm_head_ = upload_row_slice_bf16("lm_head.weight", tp_plan_.vocab_offset, tp_plan_.local_vocab);
+            }
         }
     }
     d_dummy_ = alloc_dev(256);
@@ -431,6 +660,28 @@ void Hy41Engine::load_weights(const SafetensorsStore& store) {
     l0_.sync();
 
     std::vector<std::vector<int32_t>> engram_luts(cfg_.engram_layer_indices.size());
+    SafetensorsStore engram_sidecar_store;
+    bool use_engram_sidecar = false;
+    if (!opt_.disable_engram && !cfg_.engram_layer_indices.empty()) {
+        const std::string probe = "model.layers." + std::to_string(cfg_.engram_layer_indices.front()) +
+                                  ".engram_layer.multi_head_embedding.embedding.weight";
+        if (!store.has(probe)) {
+            const char* edir = std::getenv("XE_HY41_ENGRAM_DIR");
+            if (edir && edir[0] != '\0') {
+                engram_sidecar_store.open_dir(edir);
+                if (engram_sidecar_store.has(probe)) {
+                    use_engram_sidecar = true;
+                    std::fprintf(stderr, "[Hy4.1] rank=%d using lossless Engram sidecar from %s\n",
+                                 tp_plan_.tp_rank, edir);
+                }
+            }
+            if (!use_engram_sidecar) {
+                std::fprintf(stderr, "[Hy4.1] EXL3/non-BF16 ngram_embedding detected; disabling Engram\n");
+                opt_.disable_engram = true;
+            }
+        }
+    }
+    const SafetensorsStore& estore = use_engram_sidecar ? engram_sidecar_store : store;
     layers_.resize((size_t)cfg_.num_hidden_layers);
 
     for (int L = 0; L < cfg_.num_hidden_layers; ++L) {
@@ -468,7 +719,8 @@ void Hy41Engine::load_weights(const SafetensorsStore& store) {
         lw.q_a_layernorm = upload_tensor(p + ".self_attn.q_a_layernorm.weight", "BF16");
         lw.q_b_proj = load_linear(p + ".self_attn.q_b_proj", fp8_ok, false, true,
                                   tsp.qb_row_off, tsp.qb_rows, 0, -1);
-        lw.kv_a_proj_with_mqa = load_linear(p + ".self_attn.kv_a_proj_with_mqa", false, false, true);
+        lw.kv_a_proj_with_mqa = load_linear(p + ".self_attn.kv_a_proj_with_mqa", false, false, true,
+                                            0, -1, 0, -1, cfg_.kv_latent_dim());
         lw.kv_a_layernorm = upload_tensor(p + ".self_attn.kv_a_layernorm.weight", "BF16");
         lw.kv_b_weight = upload_row_slice_bf16(p + ".self_attn.kv_b_proj.weight", tsp.kvb_row_off, tsp.kvb_rows);
         lw.linear_gate = load_linear(p + ".self_attn.linear_gate", fp8_ok, false, true,
@@ -500,27 +752,49 @@ void Hy41Engine::load_weights(const SafetensorsStore& store) {
             const int n_heads = (cfg_.engram_max_ngram_size - 1) * cfg_.engram_n_head_per_ngram;
             const int hdim = cfg_.engram_n_embed_per_ngram / cfg_.engram_n_head_per_ngram;
 
+            auto upload_bf16_from_e = [&](const std::string& name) -> void* {
+                const auto& tv = estore.get(name);
+                std::vector<uint16_t> buf(tv.nbytes / sizeof(uint16_t));
+                estore.read_tensor(tv, buf.data());
+                if (tv.dtype == "F16") {
+                    for (uint16_t& v : buf) v = exl3_f32_to_bf16_rtne(exl3_f16_to_f32(v));
+                }
+                void* ptr = alloc_dev(tv.nbytes);
+                l0_.h2d(ptr, buf.data(), tv.nbytes);
+                l0_.sync();
+                return ptr;
+            };
+            auto load_e_linear = [&](const std::string& pfx) -> Hy41Linear {
+                Hy41Linear lin;
+                const auto& wtv = estore.get(pfx + ".weight");
+                lin.N = (int)wtv.shape[0];
+                lin.K = (int)wtv.shape[1];
+                lin.w = upload_bf16_from_e(pfx + ".weight");
+                if (estore.has(pfx + ".bias")) lin.bias = upload_bf16_from_e(pfx + ".bias");
+                return lin;
+            };
+
             std::vector<uint16_t> stacked_hn((size_t)n_heads * (size_t)hdim);
             for (int h = 0; h < n_heads; ++h) {
-                store.read_tensor(store.get(ep + ".lookup_per_head_norms." + std::to_string(h) + ".weight"),
-                                  stacked_hn.data() + (size_t)h * (size_t)hdim);
+                estore.read_tensor(estore.get(ep + ".lookup_per_head_norms." + std::to_string(h) + ".weight"),
+                                   stacked_hn.data() + (size_t)h * (size_t)hdim);
             }
             lw.engram.lookup_per_head_norms = alloc_dev(stacked_hn.size() * sizeof(uint16_t));
             l0_.h2d(lw.engram.lookup_per_head_norms, stacked_hn.data(), stacked_hn.size() * sizeof(uint16_t));
             l0_.sync();
 
-            lw.engram.value_proj = load_linear(ep + ".value_proj", false, true, false);
+            lw.engram.value_proj = load_e_linear(ep + ".value_proj");
             std::vector<uint16_t> st_nk((size_t)cfg_.hc_mult * (size_t)cfg_.hidden_size);
             std::vector<uint16_t> st_nq((size_t)cfg_.hc_mult * (size_t)cfg_.hidden_size);
             std::vector<uint16_t> st_hs((size_t)cfg_.hc_mult * (size_t)cfg_.hidden_size);
             for (int s = 0; s < cfg_.hc_mult; ++s) {
-                lw.engram.key_projs[(size_t)s] = load_linear(ep + ".key_projs." + std::to_string(s), false, true, false);
-                store.read_tensor(store.get(ep + ".norm_key." + std::to_string(s) + ".weight"),
-                                  st_nk.data() + (size_t)s * (size_t)cfg_.hidden_size);
-                store.read_tensor(store.get(ep + ".norm_query." + std::to_string(s) + ".weight"),
-                                  st_nq.data() + (size_t)s * (size_t)cfg_.hidden_size);
-                store.read_tensor(store.get(ep + ".unified_per_hc_scales." + std::to_string(s)),
-                                  st_hs.data() + (size_t)s * (size_t)cfg_.hidden_size);
+                lw.engram.key_projs[(size_t)s] = load_e_linear(ep + ".key_projs." + std::to_string(s));
+                estore.read_tensor(estore.get(ep + ".norm_key." + std::to_string(s) + ".weight"),
+                                   st_nk.data() + (size_t)s * (size_t)cfg_.hidden_size);
+                estore.read_tensor(estore.get(ep + ".norm_query." + std::to_string(s) + ".weight"),
+                                   st_nq.data() + (size_t)s * (size_t)cfg_.hidden_size);
+                estore.read_tensor(estore.get(ep + ".unified_per_hc_scales." + std::to_string(s)),
+                                   st_hs.data() + (size_t)s * (size_t)cfg_.hidden_size);
             }
             lw.engram.norm_key = alloc_dev(st_nk.size() * sizeof(uint16_t));
             lw.engram.norm_query = alloc_dev(st_nq.size() * sizeof(uint16_t));
@@ -528,7 +802,7 @@ void Hy41Engine::load_weights(const SafetensorsStore& store) {
             l0_.h2d(lw.engram.norm_key, st_nk.data(), st_nk.size() * sizeof(uint16_t));
             l0_.h2d(lw.engram.norm_query, st_nq.data(), st_nq.size() * sizeof(uint16_t));
             l0_.h2d(lw.engram.hc_scales, st_hs.data(), st_hs.size() * sizeof(uint16_t));
-            lw.engram.pre_gamma = upload_tensor(ep + ".unified_pre_gamma", "BF16");
+            lw.engram.pre_gamma = upload_bf16_from_e(ep + ".unified_pre_gamma");
             l0_.sync();
         }
 
@@ -555,7 +829,7 @@ void Hy41Engine::load_weights(const SafetensorsStore& store) {
 
     if (!cfg_.engram_layer_indices.empty() && !opt_.disable_engram) {
         engram_hash_.init_from_config(cfg_, engram_luts);
-        engram_store_ = std::make_unique<Hy41EngramStore>(store, cfg_, opt_.engram_cache_rows);
+        engram_store_ = std::make_unique<Hy41EngramStore>(estore, cfg_, opt_.engram_cache_rows);
         const int n_heads = (cfg_.engram_max_ngram_size - 1) * cfg_.engram_n_head_per_ngram;
         engram_prefetch_ = Hy41EngramPrefetch::from_store(*engram_store_, n_heads);
     }
@@ -720,6 +994,266 @@ void Hy41Engine::init_moe_tiers(const SafetensorsStore& store) {
     }
 }
 
+void Hy41Engine::init_exl3_moe(const SafetensorsStore& store, const std::string& kernel_dir) {
+    int n_moe_stage = 0;
+    for (int L = layer_start_; L < layer_end_; ++L) {
+        if (layers_[(size_t)L].is_moe) ++n_moe_stage;
+    }
+    if (n_moe_stage == 0) return;
+
+    const auto t0 = std::chrono::steady_clock::now();
+    exl3_k_.load(l0_, kernel_dir, true);
+
+    const int E = cfg_.n_routed_experts;
+    const int Ldim = cfg_.routed_expert_hidden_size;
+    const int Idim = cfg_.moe_intermediate_size;
+    const bool is_fused = (exl3_det_.scheme == Hy41Exl3ExpertScheme::FusedGateUpDown);
+
+    std::vector<int32_t> slot_map((size_t)E, -1);
+    std::vector<int> owned_eids;
+    owned_eids.reserve((size_t)(E / tp_plan_.tp_size + 1));
+    for (int e = 0; e < E; ++e) {
+        if (tp_plan_.owns_expert(e)) {
+            slot_map[(size_t)e] = (int)owned_eids.size();
+            owned_eids.push_back(e);
+        }
+    }
+    const int local_E = (int)owned_eids.size();
+
+    auto alloc_dev = [&](size_t bytes) -> void* {
+        void* p = l0_.alloc_device(std::max<size_t>(bytes, 64), 256);
+        owned_dev_ptrs_.push_back(p);
+        return p;
+    };
+
+    d_exl3_slot_map_ = alloc_dev((size_t)E * sizeof(int32_t));
+    l0_.h2d(d_exl3_slot_map_, slot_map.data(), (size_t)E * sizeof(int32_t));
+    l0_.sync();
+
+    const int g_out_n = is_fused ? (2 * Idim) : Idim;
+    const std::string e0_pfx = "model.layers." + std::to_string(exl3_det_.first_moe_layer) + ".mlp.experts.0.";
+    const std::string fused_name = store.has(e0_pfx + "gate_up_proj.trellis") ? "gate_up_proj" : "gate_up";
+    const std::string down_name = store.has(e0_pfx + "down_proj.trellis") ? "down_proj" : "down";
+
+    // Reusable per-layer host staging buffers (resized per layer to support mixed per-layer EXL3 bitrates).
+    std::vector<uint32_t> h_gw;
+    std::vector<uint16_t> h_gsuh((size_t)local_E * (size_t)Ldim);
+    std::vector<uint16_t> h_gsvh((size_t)local_E * (size_t)g_out_n);
+    std::vector<uint32_t> h_uw;
+    std::vector<uint16_t> h_usuh(is_fused ? 0 : (size_t)local_E * (size_t)Ldim);
+    std::vector<uint16_t> h_usvh(is_fused ? 0 : (size_t)local_E * (size_t)Idim);
+    std::vector<uint32_t> h_dw;
+    std::vector<uint16_t> h_dsuh((size_t)local_E * (size_t)Idim);
+    std::vector<uint16_t> h_dsvh((size_t)local_E * (size_t)Ldim);
+
+    auto alloc_host_exl3 = [&](size_t bytes) -> void* {
+        void* p = l0_.alloc_host(std::max<size_t>(bytes, 64), 256);
+        exl3_host_ptrs_.push_back(p);
+        return p;
+    };
+
+    const int n_thr = std::max(1, std::min(16, (int)std::thread::hardware_concurrency() / std::max(1, tp_plan_.tp_size)));
+    const uint64_t total_vram = l0_.total_vram_bytes_;
+    const uint64_t vram_headroom = ((tp_plan_.tp_size > 1 ? 1500ull : 2200ull) << 20) + (uint64_t)max_chunk_ * (1024ull << 10);
+    int vram_layers = 0;
+    int host_layers = 0;
+    int max_host_g_b2 = 0, max_host_u_b2 = 0, max_host_d_b2 = 0;
+
+    for (int L = layer_start_; L < layer_end_; ++L) {
+        auto& lw = layers_[(size_t)L];
+        if (!lw.is_moe) continue;
+        const std::string ep = "model.layers." + std::to_string(L) + ".mlp.experts.";
+        const std::string e0 = ep + "0.";
+        const int lg_b2 = (int)store.get(e0 + (is_fused ? fused_name : "gate_proj") + ".trellis").shape[2] / 8;
+        const int lu_b2 = is_fused ? lg_b2 : ((int)store.get(e0 + "up_proj.trellis").shape[2] / 8);
+        const int ld_b2 = (int)store.get(e0 + down_name + ".trellis").shape[2] / 8;
+        hy41_exl3_check_bits2(lg_b2, ep + "gate");
+        hy41_exl3_check_bits2(lu_b2, ep + "up");
+        hy41_exl3_check_bits2(ld_b2, ep + "down");
+
+        const size_t g_w_words = exl3_supertile_words(Ldim, g_out_n, lg_b2);
+        const size_t u_w_words = is_fused ? 0 : exl3_supertile_words(Ldim, Idim, lu_b2);
+        const size_t d_w_words = exl3_supertile_words(Idim, Ldim, ld_b2);
+        const size_t g_w_bytes_e = g_w_words * sizeof(uint32_t);
+        const size_t u_w_bytes_e = u_w_words * sizeof(uint32_t);
+        const size_t d_w_bytes_e = d_w_words * sizeof(uint32_t);
+        h_gw.resize((size_t)local_E * g_w_words);
+        if (!is_fused) h_uw.resize((size_t)local_E * u_w_words);
+        h_dw.resize((size_t)local_E * d_w_words);
+
+        std::atomic<int> next_idx{0};
+        std::mutex err_mu;
+        std::exception_ptr err_ptr;
+        auto worker = [&]() {
+            std::vector<uint16_t> raw_g(g_w_bytes_e / sizeof(uint16_t));
+            std::vector<uint16_t> raw_u(is_fused ? 0 : (u_w_bytes_e / sizeof(uint16_t)));
+            std::vector<uint16_t> raw_d(d_w_bytes_e / sizeof(uint16_t));
+            try {
+                while (true) {
+                    const int slot = next_idx.fetch_add(1, std::memory_order_relaxed);
+                    if (slot >= local_E) break;
+                    const int eid = owned_eids[(size_t)slot];
+                    const std::string p = ep + std::to_string(eid) + ".";
+                    const std::string gp = is_fused ? (p + fused_name) : (p + "gate_proj");
+
+                    store.read_tensor(store.get(gp + ".trellis"), raw_g.data());
+                    exl3_pack_supertile_into(raw_g.data(), Ldim, g_out_n, lg_b2,
+                                             h_gw.data() + (size_t)slot * g_w_words, 1);
+                    store.read_tensor(store.get(gp + ".suh"), h_gsuh.data() + (size_t)slot * (size_t)Ldim);
+                    store.read_tensor(store.get(gp + ".svh"), h_gsvh.data() + (size_t)slot * (size_t)g_out_n);
+
+                    if (!is_fused) {
+                        const std::string up = p + "up_proj";
+                        store.read_tensor(store.get(up + ".trellis"), raw_u.data());
+                        exl3_pack_supertile_into(raw_u.data(), Ldim, Idim, lu_b2,
+                                                 h_uw.data() + (size_t)slot * u_w_words, 1);
+                        store.read_tensor(store.get(up + ".suh"), h_usuh.data() + (size_t)slot * (size_t)Ldim);
+                        store.read_tensor(store.get(up + ".svh"), h_usvh.data() + (size_t)slot * (size_t)Idim);
+                    }
+
+                    const std::string dp = p + down_name;
+                    store.read_tensor(store.get(dp + ".trellis"), raw_d.data());
+                    exl3_pack_supertile_into(raw_d.data(), Idim, Ldim, ld_b2,
+                                             h_dw.data() + (size_t)slot * d_w_words, 1);
+                    store.read_tensor(store.get(dp + ".suh"), h_dsuh.data() + (size_t)slot * (size_t)Idim);
+                    store.read_tensor(store.get(dp + ".svh"), h_dsvh.data() + (size_t)slot * (size_t)Ldim);
+                }
+            } catch (...) {
+                std::lock_guard<std::mutex> lk(err_mu);
+                if (!err_ptr) err_ptr = std::current_exception();
+            }
+        };
+
+        std::vector<std::thread> pool;
+        pool.reserve((size_t)n_thr);
+        for (int t = 0; t < n_thr; ++t) pool.emplace_back(worker);
+        for (auto& th : pool) th.join();
+        if (err_ptr) std::rethrow_exception(err_ptr);
+
+        const uint64_t layer_bytes =
+            (uint64_t)(h_gw.size() + h_uw.size() + h_dw.size()) * sizeof(uint32_t) +
+            (uint64_t)(h_gsuh.size() + h_gsvh.size() + h_usuh.size() + h_usvh.size() + h_dsuh.size() + h_dsvh.size()) * sizeof(uint16_t);
+        const uint64_t used_vram = l0_.alloc_device_bytes_.load();
+        const bool fits_vram = (used_vram + layer_bytes + vram_headroom <= total_vram);
+
+        if (fits_vram) {
+            auto& xm = lw.exl3_moe;
+            xm.fused_gate_up = is_fused;
+            xm.local_E = local_E;
+            xm.latent_dim = Ldim;
+            xm.moe_inter_dim = Idim;
+            xm.gate_bits2 = lg_b2;
+            xm.up_bits2 = lu_b2;
+            xm.down_bits2 = ld_b2;
+            xm.slot_map_dev = d_exl3_slot_map_;
+
+            xm.gate_w = alloc_dev(h_gw.size() * sizeof(uint32_t));
+            xm.gate_suh = alloc_dev(h_gsuh.size() * sizeof(uint16_t));
+            xm.gate_svh = alloc_dev(h_gsvh.size() * sizeof(uint16_t));
+            l0_.h2d(xm.gate_w, h_gw.data(), h_gw.size() * sizeof(uint32_t));
+            l0_.h2d(xm.gate_suh, h_gsuh.data(), h_gsuh.size() * sizeof(uint16_t));
+            l0_.h2d(xm.gate_svh, h_gsvh.data(), h_gsvh.size() * sizeof(uint16_t));
+            l0_.sync();
+
+            if (!is_fused) {
+                xm.up_w = alloc_dev(h_uw.size() * sizeof(uint32_t));
+                xm.up_suh = alloc_dev(h_usuh.size() * sizeof(uint16_t));
+                xm.up_svh = alloc_dev(h_usvh.size() * sizeof(uint16_t));
+                l0_.h2d(xm.up_w, h_uw.data(), h_uw.size() * sizeof(uint32_t));
+                l0_.h2d(xm.up_suh, h_usuh.data(), h_usuh.size() * sizeof(uint16_t));
+                l0_.h2d(xm.up_svh, h_usvh.data(), h_usvh.size() * sizeof(uint16_t));
+                l0_.sync();
+            }
+
+            xm.down_w = alloc_dev(h_dw.size() * sizeof(uint32_t));
+            xm.down_suh = alloc_dev(h_dsuh.size() * sizeof(uint16_t));
+            xm.down_svh = alloc_dev(h_dsvh.size() * sizeof(uint16_t));
+            l0_.h2d(xm.down_w, h_dw.data(), h_dw.size() * sizeof(uint32_t));
+            l0_.h2d(xm.down_suh, h_dsuh.data(), h_dsuh.size() * sizeof(uint16_t));
+            l0_.h2d(xm.down_svh, h_dsvh.data(), h_dsvh.size() * sizeof(uint16_t));
+            l0_.sync();
+            ++vram_layers;
+        } else {
+            auto& hm = lw.exl3_host_moe;
+            hm.fused_gate_up = is_fused;
+            hm.local_E = local_E;
+            hm.gate_bits2 = lg_b2;
+            hm.up_bits2 = lu_b2;
+            hm.down_bits2 = ld_b2;
+            hm.g_w_bytes_e = g_w_bytes_e;
+            hm.u_w_bytes_e = u_w_bytes_e;
+            hm.d_w_bytes_e = d_w_bytes_e;
+
+            hm.gate_w = alloc_host_exl3(h_gw.size() * sizeof(uint32_t));
+            hm.gate_suh = alloc_host_exl3(h_gsuh.size() * sizeof(uint16_t));
+            hm.gate_svh = alloc_host_exl3(h_gsvh.size() * sizeof(uint16_t));
+            std::memcpy(hm.gate_w, h_gw.data(), h_gw.size() * sizeof(uint32_t));
+            std::memcpy(hm.gate_suh, h_gsuh.data(), h_gsuh.size() * sizeof(uint16_t));
+            std::memcpy(hm.gate_svh, h_gsvh.data(), h_gsvh.size() * sizeof(uint16_t));
+            if (!is_fused) {
+                hm.up_w = alloc_host_exl3(h_uw.size() * sizeof(uint32_t));
+                hm.up_suh = alloc_host_exl3(h_usuh.size() * sizeof(uint16_t));
+                hm.up_svh = alloc_host_exl3(h_usvh.size() * sizeof(uint16_t));
+                std::memcpy(hm.up_w, h_uw.data(), h_uw.size() * sizeof(uint32_t));
+                std::memcpy(hm.up_suh, h_usuh.data(), h_usuh.size() * sizeof(uint16_t));
+                std::memcpy(hm.up_svh, h_usvh.data(), h_usvh.size() * sizeof(uint16_t));
+            }
+            hm.down_w = alloc_host_exl3(h_dw.size() * sizeof(uint32_t));
+            hm.down_suh = alloc_host_exl3(h_dsuh.size() * sizeof(uint16_t));
+            hm.down_svh = alloc_host_exl3(h_dsvh.size() * sizeof(uint16_t));
+            std::memcpy(hm.down_w, h_dw.data(), h_dw.size() * sizeof(uint32_t));
+            std::memcpy(hm.down_suh, h_dsuh.data(), h_dsuh.size() * sizeof(uint16_t));
+            std::memcpy(hm.down_svh, h_dsvh.data(), h_dsvh.size() * sizeof(uint16_t));
+            max_host_g_b2 = std::max(max_host_g_b2, lg_b2);
+            max_host_u_b2 = std::max(max_host_u_b2, lu_b2);
+            max_host_d_b2 = std::max(max_host_d_b2, ld_b2);
+            ++host_layers;
+        }
+    }
+
+    if (host_layers > 0) {
+        exl3_stream_cap_ = std::min(128, local_E);
+        d_exl3_stream_slot_map_ = alloc_dev((size_t)E * sizeof(int32_t));
+        exl3_stream_buf_.fused_gate_up = is_fused;
+        exl3_stream_buf_.local_E = exl3_stream_cap_;
+        exl3_stream_buf_.latent_dim = Ldim;
+        exl3_stream_buf_.moe_inter_dim = Idim;
+        exl3_stream_buf_.slot_map_dev = d_exl3_stream_slot_map_;
+        exl3_stream_buf_.gate_w = alloc_dev((size_t)exl3_stream_cap_ * exl3_supertile_words(Ldim, g_out_n, max_host_g_b2) * sizeof(uint32_t));
+        exl3_stream_buf_.gate_suh = alloc_dev((size_t)exl3_stream_cap_ * (size_t)Ldim * sizeof(uint16_t));
+        exl3_stream_buf_.gate_svh = alloc_dev((size_t)exl3_stream_cap_ * (size_t)g_out_n * sizeof(uint16_t));
+        if (!is_fused) {
+            exl3_stream_buf_.up_w = alloc_dev((size_t)exl3_stream_cap_ * exl3_supertile_words(Ldim, Idim, max_host_u_b2) * sizeof(uint32_t));
+            exl3_stream_buf_.up_suh = alloc_dev((size_t)exl3_stream_cap_ * (size_t)Ldim * sizeof(uint16_t));
+            exl3_stream_buf_.up_svh = alloc_dev((size_t)exl3_stream_cap_ * (size_t)Idim * sizeof(uint16_t));
+        }
+        exl3_stream_buf_.down_w = alloc_dev((size_t)exl3_stream_cap_ * exl3_supertile_words(Idim, Ldim, max_host_d_b2) * sizeof(uint32_t));
+        exl3_stream_buf_.down_suh = alloc_dev((size_t)exl3_stream_cap_ * (size_t)Idim * sizeof(uint16_t));
+        exl3_stream_buf_.down_svh = alloc_dev((size_t)exl3_stream_cap_ * (size_t)Ldim * sizeof(uint16_t));
+    }
+
+    const int max_rows = std::max(max_chunk_, kHy41MaxVerifyK);
+    const int max_pairs = std::max(kHy41Exl3MaxSmallPairs, max_rows * cfg_.num_experts_per_tok);
+    const int max_local_heads = std::max(cfg_.num_attention_heads, cfg_.swa_num_attention_heads) / tp_plan_.tp_size;
+    const int max_dense_k = std::max({cfg_.hidden_size, cfg_.intermediate_size / tp_plan_.tp_size,
+                                      max_local_heads * cfg_.v_head_dim, Ldim, Idim, 4096});
+    exl3_scratch_.init(l0_, max_rows, max_dense_k, max_pairs, Ldim, Idim, !is_fused);
+
+    const int max_tiles = max_pairs + local_E;
+    d_exl3_pair_slots_ = alloc_dev((size_t)max_pairs * sizeof(int32_t));
+    d_exl3_pair_tok_ = alloc_dev((size_t)max_pairs * sizeof(int32_t));
+    d_exl3_pair_mk_ = alloc_dev((size_t)max_pairs * sizeof(int32_t));
+    d_exl3_tiles_ = alloc_dev((size_t)max_tiles * 3ULL * sizeof(int32_t));
+    d_exl3_ntiles_ = alloc_dev(sizeof(int32_t));
+
+    exl3_moe_active_ = true;
+    vram_slots_ = vram_layers * local_E;
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::fprintf(stderr, "[Hy4.1-EXL3] rank=%d loaded %d VRAM layers + %d Host-RAM layers (%d/%d resident experts, avg=%.2f bpw, fused=%d) in %.1f ms (VRAM %.2f GiB)\n",
+                 tp_plan_.tp_rank, vram_layers, host_layers, vram_slots_, n_moe_stage * E, exl3_det_.expert_bpw, is_fused ? 1 : 0, ms,
+                 (double)l0_.alloc_device_bytes_.load() / (1024.0 * 1024.0 * 1024.0));
+}
+
 void Hy41Engine::alloc_scratch() {
     auto alloc_dev = [&](size_t bytes) -> void* {
         void* p = l0_.alloc_device(std::max<size_t>(bytes, 64));
@@ -732,6 +1266,9 @@ void Hy41Engine::alloc_scratch() {
     const int local_inter = cfg_.intermediate_size / tp_plan_.tp_size;
 
     h_tok_ids_ = l0_.alloc_host((size_t)std::max(max_seq_, M) * sizeof(int32_t), 64);
+    if (!embed_tokens_ && !h_embed_tokens_.empty()) {
+        h_embed_stage_ = l0_.alloc_host((size_t)M * (size_t)cfg_.hc_mult * (size_t)H * sizeof(uint16_t), 64);
+    }
     d_tok_ids_ = alloc_dev((size_t)std::max(max_seq_, M) * sizeof(int32_t));
 
     d_streams_ = alloc_dev((size_t)M * (size_t)cfg_.hc_mult * (size_t)H * sizeof(uint16_t));
@@ -812,8 +1349,12 @@ void Hy41Engine::reset() {
 }
 
 void Hy41Engine::launch_linear(const Hy41Linear& lin, void* x, void* y, int M) {
+    if (lin.exl3.valid()) {
+        hy41_exl3_dense_linear(l0_, exl3_k_, exl3_scratch_, lin.exl3, x, y, M, true);
+        return;
+    }
     if (lin.is_fp8) {
-        if (M >= 4 && lin.scale_f32) {
+        if (M > 8 && lin.scale_f32) {
             const uint32_t gx = (uint32_t)((lin.N + 63) / 64);
             const uint32_t gy = (uint32_t)((M + 31) / 32);
             const int out_f32 = 0;
@@ -828,7 +1369,7 @@ void Hy41Engine::launch_linear(const Hy41Linear& lin, void* x, void* y, int M) {
         void* bptr = lin.bias ? lin.bias : d_dummy_;
         const int is_g128 = (lin.i8_group_size == 128) ? 1 : 0;
         const int has_b = lin.bias ? 1 : 0;
-        if (M >= 4) {
+        if (M > 8) {
             const uint32_t gx = (uint32_t)((lin.N + 63) / 64);
             const uint32_t gy = (uint32_t)((M + 31) / 32);
             const int out_f32 = 0;
@@ -840,7 +1381,7 @@ void Hy41Engine::launch_linear(const Hy41Linear& lin, void* x, void* y, int M) {
                        x, lin.w, lin.scale_f32, bptr, y, M, lin.N, lin.K, is_g128, has_b);
         }
     } else {
-        if (M >= 4 && !lin.bias) {
+        if (M > 8 && !lin.bias) {
             const uint32_t gx = (uint32_t)((lin.N + 63) / 64);
             const uint32_t gy = (uint32_t)((M + 31) / 32);
             l0_.launch(k_bf16_xmx_, gx, gy, 1, 64, 1, 1,
@@ -862,6 +1403,10 @@ void Hy41Engine::launch_linear(const Hy41Linear& lin, void* x, void* y, int M) {
 void Hy41Engine::launch_lm_head(void* x, void* logits_out, int M) {
     const int V = tp_plan_.local_vocab;
     const int H = cfg_.hidden_size;
+    if (lm_head_exl3_.valid()) {
+        hy41_exl3_lm_head(l0_, exl3_k_, exl3_scratch_, lm_head_exl3_, x, logits_out, M);
+        return;
+    }
     if (lm_head_i8_) {
         const int is_g128 = 1;
         if (M >= 4) {
@@ -1204,6 +1749,229 @@ void Hy41Engine::run_moe(int layer_idx, int M) {
     const int latent = cfg_.routed_expert_hidden_size;
     const int top_k = cfg_.num_experts_per_tok;
     const int lat_tot = M * latent;
+
+    if (exl3_moe_active_ && (lw.exl3_moe.valid() || lw.exl3_host_moe.valid())) {
+        // 1. Router top-16 (zero host sync when VRAM-resident and M <= 8!)
+        if (k_router_logits_ && k_router_topk_fast_) {
+            l0_.launch(k_router_logits_, (uint32_t)((cfg_.n_routed_experts + 7) / 8), (uint32_t)M, 1, 128, 1, 1,
+                       d_norm_, lw.router_w, lw.router_bias, d_router_probs_, d_router_scores_,
+                       M, H, cfg_.n_routed_experts);
+            l0_.launch(k_router_topk_fast_, (uint32_t)M, 1, 1, 128, 1, 1,
+                       d_router_probs_, d_router_scores_, d_moe_topk_ids_, d_moe_topk_w_,
+                       cfg_.n_routed_experts, top_k, cfg_.routed_scaling_factor, cfg_.norm_topk_prob ? 1 : 0);
+        } else {
+            l0_.launch(k_router_topk_, (uint32_t)M, 1, 1, 128, 1, 1,
+                       d_norm_, lw.router_w, lw.router_bias, d_moe_topk_ids_, d_moe_topk_w_,
+                       H, cfg_.n_routed_experts, top_k, cfg_.routed_scaling_factor, cfg_.norm_topk_prob ? 1 : 0);
+        }
+        // 2. Latent down_proj + shared expert
+        launch_linear(lw.routed_down_proj, d_norm_, d_moe_latent_in_, M);
+        launch_linear(lw.shared_gate, d_norm_, d_dense_g_, M);
+        launch_linear(lw.shared_up, d_norm_, d_dense_u_, M);
+        const int sh_tot = M * tsp.shared_inter_local;
+        l0_.launch(k_swiglu_, (uint32_t)((sh_tot + 127) / 128), 1, 1, 128, 1, 1,
+                   d_dense_g_, d_dense_u_, d_dense_act_, sh_tot);
+        launch_linear(lw.shared_down, d_dense_act_, d_sub_out_, M);
+        l0_.launch(k_zero_f32_, (uint32_t)((lat_tot + 127) / 128), 1, 1, 128, 1, 1,
+                   d_moe_latent_acc_, lat_tot);
+
+        // 3. VRAM-resident or 2-tier Host-RAM streamed EXL3 (mul1) routed experts
+        if (lw.exl3_moe.valid()) {
+            if (M <= kHy41Exl3MaxSmallM) {
+                hy41_exl3_moe_decode_small(l0_, exl3_k_, exl3_scratch_, lw.exl3_moe,
+                                           d_moe_topk_ids_, d_moe_topk_w_, d_moe_latent_in_,
+                                           d_moe_latent_acc_, M, top_k, cfg_.n_routed_experts,
+                                           cfg_.swiglu_limit);
+                moe_vram_hits_ += (uint64_t)(M * top_k / tp_plan_.tp_size);
+            } else {
+                l0_.d2h(h_topk_ids_.data(), d_moe_topk_ids_, (size_t)(M * top_k) * sizeof(int32_t));
+                l0_.sync();
+                const int E = cfg_.n_routed_experts;
+                const int local_E = lw.exl3_moe.local_E;
+                std::vector<int> counts((size_t)local_E, 0);
+                std::vector<int> e2slot((size_t)E, -1);
+                int cur_sl = 0;
+                for (int e = 0; e < E; ++e) {
+                    if (tp_plan_.owns_expert(e)) e2slot[(size_t)e] = cur_sl++;
+                }
+                for (int i = 0; i < M * top_k; ++i) {
+                    const int sl = e2slot[(size_t)h_topk_ids_[(size_t)i]];
+                    if (sl >= 0) counts[(size_t)sl]++;
+                }
+                std::vector<int> offs((size_t)(local_E + 1), 0);
+                for (int sl = 0; sl < local_E; ++sl) offs[(size_t)(sl + 1)] = offs[(size_t)sl] + counts[(size_t)sl];
+                const int P = offs[(size_t)local_E];
+                if (P > 0) {
+                    std::vector<int32_t> p_slots((size_t)P);
+                    std::vector<int32_t> p_tok((size_t)P);
+                    std::vector<int32_t> p_mk((size_t)P);
+                    std::vector<int> cur = offs;
+                    for (int r = 0; r < M; ++r) {
+                        for (int k = 0; k < top_k; ++k) {
+                            const int mk = r * top_k + k;
+                            const int sl = e2slot[(size_t)h_topk_ids_[(size_t)mk]];
+                            if (sl < 0) continue;
+                            const int p = cur[(size_t)sl]++;
+                            p_slots[(size_t)p] = sl;
+                            p_tok[(size_t)p] = r;
+                            p_mk[(size_t)p] = mk;
+                        }
+                    }
+                    std::vector<int32_t> tiles;
+                    tiles.reserve((size_t)(local_E + P / 64) * 3ULL);
+                    int ntiles = 0;
+                    for (int sl = 0; sl < local_E; ++sl) {
+                        int rem = counts[(size_t)sl];
+                        int st = offs[(size_t)sl];
+                        while (rem > 0) {
+                            const int len = std::min(rem, 128);
+                            tiles.push_back(sl);
+                            tiles.push_back(st);
+                            tiles.push_back(len);
+                            st += len;
+                            rem -= len;
+                            ++ntiles;
+                        }
+                    }
+                    l0_.h2d(d_exl3_pair_slots_, p_slots.data(), p_slots.size() * sizeof(int32_t));
+                    l0_.h2d(d_exl3_pair_tok_, p_tok.data(), p_tok.size() * sizeof(int32_t));
+                    l0_.h2d(d_exl3_pair_mk_, p_mk.data(), p_mk.size() * sizeof(int32_t));
+                    l0_.h2d(d_exl3_tiles_, tiles.data(), tiles.size() * sizeof(int32_t));
+                    l0_.h2d(d_exl3_ntiles_, &ntiles, sizeof(int32_t));
+                    l0_.sync();
+                    hy41_exl3_moe_prefill_grouped(l0_, exl3_k_, exl3_scratch_, lw.exl3_moe,
+                                                  d_exl3_pair_slots_, d_exl3_pair_tok_, d_exl3_pair_mk_,
+                                                  d_exl3_tiles_, d_exl3_ntiles_, d_moe_topk_w_,
+                                                  d_moe_latent_in_, d_moe_latent_acc_, P, ntiles,
+                                                  cfg_.swiglu_limit);
+                    moe_vram_hits_ += (uint64_t)P;
+                }
+            }
+        } else {
+            // 2-tier Host-RAM EXL3 layer: stream active owned experts in waves of <= exl3_stream_cap_ into VRAM!
+            const auto& hm = lw.exl3_host_moe;
+            l0_.d2h(h_topk_ids_.data(), d_moe_topk_ids_, (size_t)(M * top_k) * sizeof(int32_t));
+            l0_.sync();
+            const int E = cfg_.n_routed_experts;
+            std::vector<int> e2hslot((size_t)E, -1);
+            int cur_hs = 0;
+            for (int e = 0; e < E; ++e) {
+                if (tp_plan_.owns_expert(e)) e2hslot[(size_t)e] = cur_hs++;
+            }
+            std::vector<int> active_eids;
+            std::vector<uint8_t> seen((size_t)E, 0);
+            for (int i = 0; i < M * top_k; ++i) {
+                const int e = h_topk_ids_[(size_t)i];
+                if (e >= 0 && e < E && e2hslot[(size_t)e] >= 0 && !seen[(size_t)e]) {
+                    seen[(size_t)e] = 1;
+                    active_eids.push_back(e);
+                }
+            }
+            const int Ldim = cfg_.routed_expert_hidden_size;
+            const int Idim = cfg_.moe_intermediate_size;
+            const int g_out_n = hm.fused_gate_up ? (2 * Idim) : Idim;
+            const size_t n_act_total = active_eids.size();
+            for (size_t w0 = 0; w0 < n_act_total; w0 += (size_t)exl3_stream_cap_) {
+                const int wn = (int)std::min<size_t>((size_t)exl3_stream_cap_, n_act_total - w0);
+                std::vector<int32_t> smap((size_t)E, -1);
+                for (int i = 0; i < wn; ++i) {
+                    const int e = active_eids[w0 + (size_t)i];
+                    const int hs = e2hslot[(size_t)e];
+                    smap[(size_t)e] = i;
+                    l0_.h2d((uint8_t*)exl3_stream_buf_.gate_w + (size_t)i * hm.g_w_bytes_e,
+                            (const uint8_t*)hm.gate_w + (size_t)hs * hm.g_w_bytes_e, hm.g_w_bytes_e);
+                    l0_.h2d((uint16_t*)exl3_stream_buf_.gate_suh + (size_t)i * (size_t)Ldim,
+                            (const uint16_t*)hm.gate_suh + (size_t)hs * (size_t)Ldim, (size_t)Ldim * sizeof(uint16_t));
+                    l0_.h2d((uint16_t*)exl3_stream_buf_.gate_svh + (size_t)i * (size_t)g_out_n,
+                            (const uint16_t*)hm.gate_svh + (size_t)hs * (size_t)g_out_n, (size_t)g_out_n * sizeof(uint16_t));
+                    if (!hm.fused_gate_up) {
+                        l0_.h2d((uint8_t*)exl3_stream_buf_.up_w + (size_t)i * hm.u_w_bytes_e,
+                                (const uint8_t*)hm.up_w + (size_t)hs * hm.u_w_bytes_e, hm.u_w_bytes_e);
+                        l0_.h2d((uint16_t*)exl3_stream_buf_.up_suh + (size_t)i * (size_t)Ldim,
+                                (const uint16_t*)hm.up_suh + (size_t)hs * (size_t)Ldim, (size_t)Ldim * sizeof(uint16_t));
+                        l0_.h2d((uint16_t*)exl3_stream_buf_.up_svh + (size_t)i * (size_t)Idim,
+                                (const uint16_t*)hm.up_svh + (size_t)hs * (size_t)Idim, (size_t)Idim * sizeof(uint16_t));
+                    }
+                    l0_.h2d((uint8_t*)exl3_stream_buf_.down_w + (size_t)i * hm.d_w_bytes_e,
+                            (const uint8_t*)hm.down_w + (size_t)hs * hm.d_w_bytes_e, hm.d_w_bytes_e);
+                    l0_.h2d((uint16_t*)exl3_stream_buf_.down_suh + (size_t)i * (size_t)Idim,
+                            (const uint16_t*)hm.down_suh + (size_t)hs * (size_t)Idim, (size_t)Idim * sizeof(uint16_t));
+                    l0_.h2d((uint16_t*)exl3_stream_buf_.down_svh + (size_t)i * (size_t)Ldim,
+                            (const uint16_t*)hm.down_svh + (size_t)hs * (size_t)Ldim, (size_t)Ldim * sizeof(uint16_t));
+                }
+                exl3_stream_buf_.local_E = wn;
+                exl3_stream_buf_.gate_bits2 = hm.gate_bits2;
+                exl3_stream_buf_.up_bits2 = hm.up_bits2;
+                exl3_stream_buf_.down_bits2 = hm.down_bits2;
+                if (M <= kHy41Exl3MaxSmallM) {
+                    l0_.h2d(d_exl3_stream_slot_map_, smap.data(), smap.size() * sizeof(int32_t));
+                    l0_.sync();
+                    hy41_exl3_moe_decode_small(l0_, exl3_k_, exl3_scratch_, exl3_stream_buf_,
+                                               d_moe_topk_ids_, d_moe_topk_w_, d_moe_latent_in_,
+                                               d_moe_latent_acc_, M, top_k, E, cfg_.swiglu_limit);
+                } else {
+                    std::vector<int> counts((size_t)wn, 0);
+                    for (int i = 0; i < M * top_k; ++i) {
+                        const int sl = smap[(size_t)h_topk_ids_[(size_t)i]];
+                        if (sl >= 0) counts[(size_t)sl]++;
+                    }
+                    std::vector<int> offs((size_t)(wn + 1), 0);
+                    for (int sl = 0; sl < wn; ++sl) offs[(size_t)(sl + 1)] = offs[(size_t)sl] + counts[(size_t)sl];
+                    const int P = offs[(size_t)wn];
+                    if (P > 0) {
+                        std::vector<int32_t> p_slots((size_t)P), p_tok((size_t)P), p_mk((size_t)P);
+                        std::vector<int> cur = offs;
+                        for (int r = 0; r < M; ++r) {
+                            for (int k = 0; k < top_k; ++k) {
+                                const int mk = r * top_k + k;
+                                const int sl = smap[(size_t)h_topk_ids_[(size_t)mk]];
+                                if (sl < 0) continue;
+                                const int p = cur[(size_t)sl]++;
+                                p_slots[(size_t)p] = sl;
+                                p_tok[(size_t)p] = r;
+                                p_mk[(size_t)p] = mk;
+                            }
+                        }
+                        std::vector<int32_t> tiles;
+                        int ntiles = 0;
+                        for (int sl = 0; sl < wn; ++sl) {
+                            int rem = counts[(size_t)sl], st = offs[(size_t)sl];
+                            while (rem > 0) {
+                                const int len = std::min(rem, 128);
+                                tiles.push_back(sl); tiles.push_back(st); tiles.push_back(len);
+                                st += len; rem -= len; ++ntiles;
+                            }
+                        }
+                        l0_.h2d(d_exl3_pair_slots_, p_slots.data(), p_slots.size() * sizeof(int32_t));
+                        l0_.h2d(d_exl3_pair_tok_, p_tok.data(), p_tok.size() * sizeof(int32_t));
+                        l0_.h2d(d_exl3_pair_mk_, p_mk.data(), p_mk.size() * sizeof(int32_t));
+                        l0_.h2d(d_exl3_tiles_, tiles.data(), tiles.size() * sizeof(int32_t));
+                        l0_.h2d(d_exl3_ntiles_, &ntiles, sizeof(int32_t));
+                        l0_.sync();
+                        hy41_exl3_moe_prefill_grouped(l0_, exl3_k_, exl3_scratch_, exl3_stream_buf_,
+                                                      d_exl3_pair_slots_, d_exl3_pair_tok_, d_exl3_pair_mk_,
+                                                      d_exl3_tiles_, d_exl3_ntiles_, d_moe_topk_w_,
+                                                      d_moe_latent_in_, d_moe_latent_acc_, P, ntiles,
+                                                      cfg_.swiglu_limit);
+                    }
+                }
+                moe_ram_hits_ += (uint64_t)wn;
+            }
+        }
+
+        // 4. FP32 latent -> BF16 -> routed_up_proj -> add shared -> TP=2/EP=2 AllReduce
+        l0_.launch(k_f32_to_bf16_, (uint32_t)((lat_tot + 127) / 128), 1, 1, 128, 1, 1,
+                   d_moe_latent_acc_, d_moe_latent_out_, lat_tot);
+        launch_linear(lw.routed_up_proj, d_moe_latent_out_, d_moe_routed_, M);
+        const int h_tot = M * H;
+        l0_.launch(k_add_bf16_, (uint32_t)((h_tot + 127) / 128), 1, 1, 128, 1, 1,
+                   d_sub_out_, d_moe_routed_, d_sub_out_, h_tot);
+        if (tp_plan_.tp_size > 1 && tp_comm_) {
+            tp_comm_->allreduce_bf16_l0(l0_, tp_plan_.tp_rank, tp_state_, d_sub_out_, M, H,
+                                        k_tp2_ar_p2p_, k_tp2_barrier_, k_add_bf16_);
+        }
+        return;
+    }
 
     const bool can_cpu_cold = use_cpu_cold_ && cpu_cold_pool_ && host_lru_ && M <= kHy41MaxVerifyK;
 
@@ -1758,9 +2526,22 @@ int Hy41Engine::run_stage_chunk(const int32_t* cur_toks, const uint16_t* in_stre
         int32_t* d_ptr = (int32_t*)d_tok_ids_ + cur_pos;
         std::memcpy(h_ptr, cur_toks, (size_t)chunk * sizeof(int32_t));
         l0_.h2d(d_ptr, h_ptr, (size_t)chunk * sizeof(int32_t));
-        const int emb_tot = chunk * H;
-        l0_.launch(k_embed_, (uint32_t)((emb_tot + 127) / 128), 1, 1, 128, 1, 1,
-                   d_ptr, embed_tokens_, d_streams_, H, cfg_.hc_mult, chunk);
+        if (embed_tokens_) {
+            const int emb_tot = chunk * H;
+            l0_.launch(k_embed_, (uint32_t)((emb_tot + 127) / 128), 1, 1, 128, 1, 1,
+                       d_ptr, embed_tokens_, d_streams_, H, cfg_.hc_mult, chunk);
+        } else {
+            uint16_t* dst = static_cast<uint16_t*>(h_embed_stage_);
+            for (int r = 0; r < chunk; ++r) {
+                const int tid = std::clamp(cur_toks[r], 0, cfg_.vocab_size - 1);
+                const uint16_t* src = h_embed_tokens_.data() + (size_t)tid * (size_t)H;
+                for (int s = 0; s < cfg_.hc_mult; ++s) {
+                    std::memcpy(dst + ((size_t)r * (size_t)cfg_.hc_mult + (size_t)s) * (size_t)H,
+                                src, (size_t)H * sizeof(uint16_t));
+                }
+            }
+            l0_.h2d(d_streams_, dst, (size_t)chunk * (size_t)cfg_.hc_mult * (size_t)H * sizeof(uint16_t));
+        }
     } else {
         l0_.h2d(d_streams_, in_streams_host, stream_bytes);
         l0_.sync();
@@ -1917,9 +2698,22 @@ void Hy41Engine::verify_block(const int32_t* block_tokens, int K, std::vector<fl
     int32_t* d_ptr = (int32_t*)d_tok_ids_ + cur_pos;
     std::memcpy(h_ptr, block_tokens, (size_t)K * sizeof(int32_t));
     l0_.h2d(d_ptr, h_ptr, (size_t)K * sizeof(int32_t));
-    const int emb_tot = K * H;
-    l0_.launch(k_embed_, (uint32_t)((emb_tot + 127) / 128), 1, 1, 128, 1, 1,
-               d_ptr, embed_tokens_, d_streams_, H, cfg_.hc_mult, K);
+    if (embed_tokens_) {
+        const int emb_tot = K * H;
+        l0_.launch(k_embed_, (uint32_t)((emb_tot + 127) / 128), 1, 1, 128, 1, 1,
+                   d_ptr, embed_tokens_, d_streams_, H, cfg_.hc_mult, K);
+    } else {
+        uint16_t* dst = static_cast<uint16_t*>(h_embed_stage_);
+        for (int r = 0; r < K; ++r) {
+            const int tid = std::clamp(block_tokens[r], 0, cfg_.vocab_size - 1);
+            const uint16_t* src = h_embed_tokens_.data() + (size_t)tid * (size_t)H;
+            for (int s = 0; s < cfg_.hc_mult; ++s) {
+                std::memcpy(dst + ((size_t)r * (size_t)cfg_.hc_mult + (size_t)s) * (size_t)H,
+                            src, (size_t)H * sizeof(uint16_t));
+            }
+        }
+        l0_.h2d(d_streams_, dst, (size_t)K * (size_t)cfg_.hc_mult * (size_t)H * sizeof(uint16_t));
+    }
 
     for (int L = layer_start_; L < layer_end_; ++L) {
         run_layer(L, K, cur_pos, block_tokens, h_engram_rows_.data());

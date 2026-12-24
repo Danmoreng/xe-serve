@@ -16,6 +16,7 @@
 #include "hy41_dfly.hpp"
 #include "hy41_engram.hpp"
 #include "hy41_exl3.hpp"
+#include "hy41_exl3_runtime.hpp"
 #include "hy41_gpu_route.hpp"
 #include "hy41_moe_async.hpp"
 #include "hy41_tp.hpp"
@@ -45,6 +46,7 @@ struct Hy41Linear {
     void* scale = nullptr;     // BF16 [ceil(N/128), ceil(K/128)] when is_fp8
     void* scale_f32 = nullptr; // F32  [ceil(N/128), ceil(K/128)] (FP8 XMX) or [N, ceil(K/128)] (INT8 g128)
     void* bias = nullptr;      // optional BF16 [N]
+    Hy41Exl3DenseLinear exl3;  // native EXL3 (mul1) dense weight when loaded from EXL3 checkpoint
     int N = 0;
     int K = 0;
     bool is_fp8 = false;
@@ -127,6 +129,31 @@ struct Hy41LayerWeights {
     // Tier-3 cold file coordinates for 4 tensors per routed expert:
     //   [0]=gate_up_packed, [1]=gate_up_scale, [2]=down_packed, [3]=down_scale
     std::array<MoeColdRow, 4> cold_rows;
+
+    // 100% VRAM-resident EXL3 (mul1) routed expert weights (when exl3_moe_active_)
+    Hy41Exl3MoeWeights exl3_moe;
+
+    // Pinned Host-RAM EXL3 (mul1) routed expert weights (for 2-tier 1x GPU overflow layers)
+    struct Exl3HostMoe {
+        bool fused_gate_up = false;
+        int local_E = 0;
+        int gate_bits2 = 0;
+        int up_bits2 = 0;
+        int down_bits2 = 0;
+        size_t g_w_bytes_e = 0;
+        size_t u_w_bytes_e = 0;
+        size_t d_w_bytes_e = 0;
+        void* gate_w = nullptr;
+        void* gate_suh = nullptr;
+        void* gate_svh = nullptr;
+        void* up_w = nullptr;
+        void* up_suh = nullptr;
+        void* up_svh = nullptr;
+        void* down_w = nullptr;
+        void* down_suh = nullptr;
+        void* down_svh = nullptr;
+        bool valid() const noexcept { return local_E > 0 && gate_w != nullptr && down_w != nullptr; }
+    } exl3_host_moe;
 };
 
 struct Hy41Options {
@@ -196,6 +223,7 @@ private:
     void load_kernels(const std::string& kernel_dir);
     void load_weights(const SafetensorsStore& store);
     void init_moe_tiers(const SafetensorsStore& store);
+    void init_exl3_moe(const SafetensorsStore& store, const std::string& kernel_dir);
     void alloc_scratch();
     void free_all();
 
@@ -283,11 +311,14 @@ private:
 
     // Global weights
     void* embed_tokens_ = nullptr;
+    std::vector<uint16_t> h_embed_tokens_; // optional host-RAM embed_tokens (saves 0.71 GiB VRAM/GPU)
+    void* h_embed_stage_ = nullptr;        // pinned staging [M, hc_mult, H] BF16 for host embed lookup
     Hy41HcWeights hc_head_;
     void* final_norm_ = nullptr;
     void* lm_head_ = nullptr;            // BF16 [local_vocab, H] (when !int8_dense)
     void* lm_head_i8_ = nullptr;         // INT8 [local_vocab, H] (when int8_dense)
     void* lm_head_i8_scale_ = nullptr;   // F32  [local_vocab, ceil(H/128)]
+    Hy41Exl3DenseLinear lm_head_exl3_;   // native EXL3 (mul1) lm_head when loaded from EXL3 checkpoint
     void* d_inv_freq_dsa_ = nullptr;
     void* d_inv_freq_swa_ = nullptr;
     void* d_dummy_ = nullptr;
@@ -305,6 +336,22 @@ private:
     bool engram_prefetch_active_ = false;
     void* h_engram_pinned_ = nullptr;    // pinned host buffer for zero-sync H2D
     void* h_engram_mask_pinned_ = nullptr;
+
+    // 100% VRAM-resident (or 2-tier VRAM+Host-RAM) EXL3 (mul1) routed MoE runtime
+    Hy41Exl3DetectResult exl3_det_;
+    bool exl3_moe_active_ = false;
+    Hy41Exl3Kernels exl3_k_;
+    Hy41Exl3Scratch exl3_scratch_;
+    Hy41Exl3MoeWeights exl3_stream_buf_;
+    int exl3_stream_cap_ = 0;
+    std::vector<void*> exl3_host_ptrs_;
+    void* d_exl3_slot_map_ = nullptr;
+    void* d_exl3_stream_slot_map_ = nullptr;
+    void* d_exl3_pair_slots_ = nullptr;
+    void* d_exl3_pair_tok_ = nullptr;
+    void* d_exl3_pair_mk_ = nullptr;
+    void* d_exl3_tiles_ = nullptr;
+    void* d_exl3_ntiles_ = nullptr;
 
     // 3-tier MoE expert slab (VRAM + pinned Host RAM + parallel O_DIRECT / io_uring + BCS1 mover)
     size_t expert_slot_bytes_ = 0;
