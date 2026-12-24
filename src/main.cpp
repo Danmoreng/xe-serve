@@ -7996,7 +7996,8 @@ using DsLineageCache = xe2::LineagePrefixCache<xe2::DeepseekV41Pipeline::PrefixS
 
 using Dsv41SlotPool = xe2::Dsv41SlotPool<xe2::DeepseekV41Pipeline>;
 
-using NcLineageCache = xe2::LineagePrefixCache<xe2::NemoChonkPipeline::PrefixSnap>;
+// Shared pointer: several slots can hold the same checkpoint.
+using NcLineageCache = xe2::LineagePrefixCache<std::shared_ptr<const xe2::NemoChonkPipeline::PrefixSnap>>;
 using NcVisionRequest = xe2::ncv::VisionRequest<xe2::NemoChonkEmbedSpan>;
 using MuseSnapPtr = std::shared_ptr<const xe2::MuseGlimmerPipeline::PrefixSnap>;
 using MuseLineageCache = xe2::LineagePrefixCache<MuseSnapPtr>;
@@ -8005,6 +8006,7 @@ using MuseParkingLot = xe2::LineageParkingLot<MuseSnapPtr, xe2::MuseGlimmerModel
 // Several NemoChonk requests on one engine (--max-concurrent N): every request gets a slot with its own KV, recurrent and
 // MTP state and its own prefix cache. Requests that write at the same time compute their next tokens in one shared step;
 // a request that writes alone uses MTP. Prompts hold the engine alone, in segments, and let the writers run in between.
+// A prompt that begins like another slot's checkpoint copies that slot's KV rows instead of computing them.
 class NemoChonkSlotPool {
 public:
     NemoChonkSlotPool(xe2::NemoChonkPipeline& pipe, int slots, bool cache_on, uint64_t cache_bytes_per_slot) : pipe_(pipe) {
@@ -8017,7 +8019,8 @@ public:
     // Holds slot and engine for one request.
     class Turn {
     public:
-        Turn(NemoChonkSlotPool& p, const std::vector<int>& prompt, int max_tokens, const std::function<bool()>& aborted) : p_(p) {
+        Turn(NemoChonkSlotPool& p, const std::vector<int>& prompt, int max_tokens, int system_prefix_tokens,
+             const std::function<bool()>& aborted) : p_(p) {
             std::unique_lock<std::mutex> lk(p_.mu_);
             const uint64_t t = p_.wait_next_++;
             auto mine = [&] { return t == p_.wait_serving_ && p_.free_slot_locked(); };
@@ -8025,7 +8028,7 @@ public:
                 p_.cv_.wait_for(lk, std::chrono::milliseconds(20));
                 if (!cancelled_ && aborted()) cancelled_ = true; // still passes the queue in order
             }
-            slot_ = Slot::pick(p_.slots_, prompt);
+            slot_ = Slot::pick(p_.slots_, prompt, p_.share_ ? system_prefix_tokens : 0);
             auto& slot = *p_.slots_[(size_t)slot_];
             slot.reserve();
             ++p_.wait_serving_;
@@ -8043,7 +8046,8 @@ public:
                 for (;;) {
                     if (aborted()) { cancelled_ = true; break; }
                     if (slot.try_map(p_.pipe_, slot_, need)) break;
-                    if (Slot::reclaim(p_.slots_, p_.pipe_)) continue;
+                    const int spare = p_.share_ ? Slot::find_source(p_.slots_, slot_, prompt, false).slot : -1;
+                    if (Slot::reclaim(p_.slots_, p_.pipe_, spare)) continue;
                     if (p_.busy_locked() <= p_.short_of_memory_) break; // nobody to wait for
                     slot.awaiting_admission = true;
                     let_go_locked();
@@ -8063,6 +8067,57 @@ public:
         }
         Turn(const Turn&) = delete;
         Turn& operator=(const Turn&) = delete;
+        // Changes to this slot's cache: other requests read it to share its prefixes.
+        template<class Fn>
+        auto with_cache(Fn&& fn) {
+            std::lock_guard<std::mutex> lk(p_.mu_);
+            return fn(p_.slots_[(size_t)slot_]->cache);
+        }
+        // Before this request looks its prompt up: brings the longest prefix another slot has into this slot. If another
+        // request is computing one, waits for it without the engine; when that request gives up, the next one computes.
+        void share_prefix(const std::vector<int>& key, bool need_spec, const std::function<bool()>& aborted) {
+            if (!p_.share_) return;
+            std::unique_lock<std::mutex> lk(p_.mu_);
+            for (;;) {
+                const auto src = Slot::find_source(p_.slots_, slot_, key, need_spec);
+                if (src.wait < 0) {
+                    if (src.slot >= 0) Slot::take_prefix(p_.slots_, p_.pipe_, slot_, src, key, need_spec);
+                    return;
+                }
+                let_go_locked();
+                bool stop = false;
+                for (int leader = src.wait; !stop && leader >= 0;
+                     leader = Slot::find_source(p_.slots_, slot_, key, need_spec).wait) {
+                    ++p_.slots_[(size_t)leader]->followers;
+                    p_.cv_.wait_for(lk, std::chrono::milliseconds(50));
+                    --p_.slots_[(size_t)leader]->followers;
+                    stop = aborted();
+                }
+                // hold_locked() queues for the engine before it gives the lock away
+                p_.cv_.notify_all();
+                hold_locked(lk);
+                if (stop) return;
+            }
+        }
+        // This request now computes key[0, len) and will checkpoint it. Call without releasing the engine since
+        // share_prefix(), so that two requests never both start on the same prefix.
+        void announce_prefix(const std::vector<int>& key, int len, bool has_spec) {
+            std::lock_guard<std::mutex> lk(p_.mu_);
+            auto& s = *p_.slots_[(size_t)slot_];
+            s.computing.assign(key.begin(), key.begin() + len);
+            s.computing_spec = has_spec;
+        }
+        // The checkpoint is there: the requests waiting for it copy it before this one goes on, so that it is not lost if
+        // this one is cancelled next.
+        void prefix_done() {
+            std::unique_lock<std::mutex> lk(p_.mu_);
+            auto& s = *p_.slots_[(size_t)slot_];
+            s.computing.clear();
+            if (s.followers == 0) return;
+            let_go_locked();
+            p_.cv_.wait_for(lk, std::chrono::milliseconds(200), [&] { return s.followers == 0; });
+            hold_locked(lk);
+        }
         // Lets every waiting request take its turn first. Only between whole engine calls.
         void yield() {
             std::unique_lock<std::mutex> lk(p_.mu_);
@@ -8193,7 +8248,10 @@ public:
     uint64_t cache_bytes() {
         std::lock_guard<std::mutex> lk(mu_);
         uint64_t b = 0;
-        for (auto& s : slots_) if (!s->busy) b += s->cache.cur_bytes();
+        std::set<const void*> seen; // a shared checkpoint counts once
+        for (auto& s : slots_) {
+            s->cache.for_each_checkpoint([&](const auto& snap, uint64_t bytes) { if (seen.insert(snap.get()).second) b += bytes; });
+        }
         return b;
     }
 
@@ -8325,6 +8383,7 @@ private:
     bool stepping_ = false;
     uint64_t rounds_ = 0;
     int short_of_memory_ = 0;
+    const bool share_ = xe2::nc_share_prefix_enabled(std::getenv("XE_NC_SHARED_PREFIX"));
     const std::chrono::microseconds rendezvous_wait_{xe2::nc_rendezvous_wait_us(std::getenv("XE_NC_RENDEZVOUS_US"))};
     const int adaptive_mtp_max_active_{xe2::nc_adaptive_mtp_max_active(std::getenv("XE_NC_ADAPTIVE_MTP_MAX_ACTIVE"))};
 };
@@ -8381,24 +8440,30 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
     std::string miss_reason;
     PrefixCacheResult pc_res = (prefix_cache && prefix_cache->enabled()) ? PrefixCacheResult::Miss : PrefixCacheResult::Disabled;
     bool cache_committed = false;
+    // With several slots other requests read this cache, so every change goes through the pool's lock.
+    auto with_cache = [&](auto&& fn) { return turn ? turn->with_cache(fn) : fn(*prefix_cache); };
     struct CacheFailClosed {
         NcLineageCache* pc;
         bool* ok;
+        NemoChonkSlotPool::Turn* turn;
         ~CacheFailClosed() {
-            if (pc && !(*ok)) pc->invalidate_all();
+            if (!pc || *ok) return;
+            if (turn) turn->with_cache([](NcLineageCache& c) { c.invalidate_all(); });
+            else pc->invalidate_all();
         }
-    } cache_guard{prefix_cache, &cache_committed};
+    } cache_guard{prefix_cache, &cache_committed, turn};
 
     if (prefix_cache && prefix_cache->enabled()) {
-        xe2::NemoChonkPipeline::PrefixSnap snap;
-        auto m = prefix_cache->match_and_prepare(ckey, want_mtp, &snap);
+        if (turn) turn->share_prefix(ckey, want_mtp, [&io] { return io.should_abort(); });
+        std::shared_ptr<const xe2::NemoChonkPipeline::PrefixSnap> snap;
+        auto m = with_cache([&](NcLineageCache& c) { return c.match_and_prepare(ckey, want_mtp, &snap); });
         cached_tokens = m.matched_len;
         miss_pos = m.miss_pos;
         miss_reason = m.miss_reason;
         if (m.kind == NcLineageCache::MatchKind::Live) {
             pc_res = PrefixCacheResult::Live;
         } else if (m.kind == NcLineageCache::MatchKind::Snapshot) {
-            pipe.restore_prefix_snapshot(snap);
+            pipe.restore_prefix_snapshot(*snap);
             pc_res = PrefixCacheResult::Snapshot;
         }
         if (io.cache_read_tokens) io.cache_read_tokens->store(cached_tokens, std::memory_order_release);
@@ -8433,22 +8498,30 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
         if (turn) turn->yield_prompt();
         return true;
     };
+    auto record_checkpoint = [&](int len) {
+        auto snap = std::make_shared<const xe2::NemoChonkPipeline::PrefixSnap>(pipe.capture_prefix_snapshot());
+        const uint64_t sb = snap->bytes();
+        with_cache([&](NcLineageCache& c) {
+            return c.record_checkpoint(std::vector<int>(ckey.begin(), ckey.begin() + len), want_mtp, sb, std::move(snap));
+        });
+    };
     auto run_checkpoint_seg = [&](int target_pos) -> bool {
         if (target_pos <= cur_pos) return true;
         if (!run_shared_segs(target_pos)) return false;
         std::vector<int32_t> sub(p32.begin(), p32.begin() + target_pos);
         const int rc = prefill_segment(sub, /*skip_output=*/true);
         if (rc < 0 && io.should_abort()) return false;
-        auto snap = pipe.capture_prefix_snapshot();
-        const uint64_t sb = snap.bytes();
-        prefix_cache->record_checkpoint(std::vector<int>(ckey.begin(), ckey.begin() + target_pos),
-                                        want_mtp, sb, std::move(snap));
+        record_checkpoint(target_pos);
         cur_pos = target_pos;
         return true;
     };
-    if (bp.system_pos > cur_pos && !run_checkpoint_seg(bp.system_pos)) {
-        prefill_aborted(io, cur_pos, n_prompt, t0, cached_tokens);
-        return 0;
+    if (bp.system_pos > cur_pos) {
+        if (turn && !io.should_abort()) turn->announce_prefix(ckey, bp.system_pos, want_mtp);
+        if (!run_checkpoint_seg(bp.system_pos)) {
+            prefill_aborted(io, cur_pos, n_prompt, t0, cached_tokens);
+            return 0;
+        }
+        if (turn) turn->prefix_done();
     }
     if (bp.history_think_pos > cur_pos && !run_checkpoint_seg(bp.history_think_pos)) {
         prefill_aborted(io, cur_pos, n_prompt, t0, cached_tokens);
@@ -8468,9 +8541,7 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
         return 0;
     }
     if (bp.capture_prompt_end) {
-        auto snap = pipe.capture_prefix_snapshot();
-        const uint64_t sb = snap.bytes();
-        prefix_cache->record_checkpoint(ckey, want_mtp, sb, std::move(snap));
+        record_checkpoint(n_prompt);
     }
     const int first_argmax = tok;
     auto pick_target = [&](int argmax) {
@@ -9039,7 +9110,7 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
     if (prefix_cache && prefix_cache->enabled() && !io.should_abort()) {
         // Keep the MTP-ready prompt checkpoints. A tool turn may have hit
         // draft backoff or ended in a partially emitted verify block.
-        prefix_cache->set_live(std::move(kv_tokens), want_mtp && !tool_tail);
+        with_cache([&](NcLineageCache& c) { c.set_live(std::move(kv_tokens), want_mtp && !tool_tail); });
         cache_committed = true;
     }
     const double dec_ms = xe2::core::xe_ms_since(t1);
@@ -13170,7 +13241,8 @@ static int run_main(int argc, char** original_argv) {
                     GenerateStats st;
                     SessionIO io = make_server_io(req, std::move(cb), st);
                     NcVisionRequest vision(req.prompt_ids, req.images, nc_vision.get(), nc_image_ids);
-                    NemoChonkSlotPool::Turn turn(slot_pool, vision.key(req.prompt_ids), req.max_tokens, [&io] { return io.should_abort(); });
+                    NemoChonkSlotPool::Turn turn(slot_pool, vision.key(req.prompt_ids), req.max_tokens, req.system_prefix_tokens,
+                                                 [&io] { return io.should_abort(); });
                     if (turn.cancelled() || io.should_abort()) return st;
                     if (req.on_start) req.on_start();
                     run_nemochonk_session(pipe, req.prompt_ids, vision, req.max_tokens, eff_mtp_k, prefill_chunk,

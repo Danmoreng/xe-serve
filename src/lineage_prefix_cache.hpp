@@ -171,6 +171,30 @@ public:
                                            prompt, need_spec) : 0;
     }
 
+    // Deepest checkpoint that is a strict prefix of `prompt`. The KV rows below `len` belong to this cache's slot, so
+    // another slot can only use the snapshot together with a copy of those rows. `snap` is valid until the next change.
+    struct Shareable {
+        int len = 0;
+        bool has_spec = false;
+        uint64_t bytes = 0;
+        const SnapshotT* snap = nullptr;
+    };
+    Shareable shareable(const std::vector<int>& prompt, bool need_spec) const {
+        if (!enabled_) return {};
+        for (size_t i = checkpoints_.size(); i-- > 0;) {
+            const Entry& c = checkpoints_[i];
+            const int len = (int)c.tokens.size();
+            if (len >= (int)prompt.size() || (need_spec && !c.has_spec)) continue;
+            if (lcp_len(c.tokens, prompt, len) == len) return {len, c.has_spec, c.bytes, &c.snap};
+        }
+        return {};
+    }
+
+    template <typename Fn>
+    void for_each_checkpoint(Fn&& fn) const {
+        for (const auto& c : checkpoints_) fn(c.snap, c.bytes);
+    }
+
     // Longest sequence held here: what a prompt that does not continue it would push out.
     int held_tokens() const {
         size_t n = live_valid_ ? live_tokens_.size() : 0;
