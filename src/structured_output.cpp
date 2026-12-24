@@ -23,6 +23,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -293,6 +294,7 @@ public:
     }
 
     int initial_state() const { return initial_state_; }
+    bool has_open_object() const { return has_open_object_; }
     StateFlags state_flags(int state) const;
     int consume(int state, std::string_view bytes) const;
     std::shared_ptr<const CachedMask> candidates(const std::shared_ptr<const StructuredVocabulary>& vocab, int state) const;
@@ -309,6 +311,7 @@ private:
 
     int any_, string_, number_, integer_, generic_object_, generic_array_, ws_, sp_;
     int initial_state_ = 0;
+    bool has_open_object_ = false;
     std::array<int, 256> chars_{};
     std::map<const JsonVal*, int> compiled_;
 
@@ -352,6 +355,15 @@ private:
     int transit_locked(int state, unsigned char byte) const;
     bool accepting_locked(int state) const {
         return !dfa_[state].stacks.empty() && dfa_[state].stacks.front().empty();
+    }
+    bool can_accept_byte_locked(int state, unsigned char byte) const {
+        for (const Rule& path : dfa_[state].stacks) {
+            if (!path.empty() && terms[-path.back() - 1].test(byte)) return true;
+        }
+        return false;
+    }
+    bool is_key_close_state_locked(int state) const {
+        return has_open_object_ && can_accept_byte_locked(state, ':') && !can_accept_byte_locked(state, 'a');
     }
     int consume_locked(int state, std::string_view bytes) const;
     bool free_string_locked(int state) const;
@@ -446,12 +458,16 @@ int JsonGrammar::compile_type(std::string_view type, const JsonVal& spec) {
     if (type == "number") return number_;
     if (type == "boolean") return node({{literal("true")}, {literal("false")}});
     if (type == "null") return literal("null");
-    if (type == "array") return spec.has("items")
-        ? node({{ch('['), list(compile(spec.at("items")), ch(']'))}}) : generic_array_;
+    if (type == "array") {
+        if (spec.has("items")) return node({{ch('['), list(compile(spec.at("items")), ch(']'))}});
+        has_open_object_ = true;
+        return generic_array_;
+    }
     const JsonVal* additional = spec.has("additionalProperties") ? &spec.at("additionalProperties") : nullptr;
     int empty = node({{ws_, ch('}')}});
     int nonempty = empty;
     if (!additional || additional->type != JsonVal::Bool || additional->b) {
+        has_open_object_ = true;
         const int val = additional ? compile(*additional) : any_;
         const int member = node({{string_, sp_, ch(':'), sp_, val}});
         empty = list(member, ch('}'));
@@ -512,7 +528,10 @@ int JsonGrammar::compile_type(std::string_view type, const JsonVal& spec) {
 }
 
 int JsonGrammar::compile(const JsonVal& spec) {
-    if (spec.type == JsonVal::Bool) return spec.b ? any_ : node();
+    if (spec.type == JsonVal::Bool) {
+        if (spec.b) has_open_object_ = true;
+        return spec.b ? any_ : node();
+    }
     if (const auto it = compiled_.find(&spec); it != compiled_.end()) return it->second;
     Rules alts;
     std::vector<const JsonVal*> literals;
@@ -536,6 +555,7 @@ int JsonGrammar::compile(const JsonVal& spec) {
     } else {
         const bool has_object_keywords = spec.has("properties") || spec.has("required") ||
                                          spec.has("additionalProperties");
+        if (!has_object_keywords || !spec.has("items")) has_open_object_ = true;
         alts = {{has_object_keywords ? compile_type("object", spec) : generic_object_},
                 {spec.has("items") ? compile_type("array", spec) : generic_array_},
                 {string_}, {number_}, {literal("true")}, {literal("false")}, {literal("null")}};
@@ -718,16 +738,34 @@ std::shared_ptr<const JsonGrammar::CachedMask> JsonGrammar::candidates_locked(
         vc.dense_mask_count = 0;
     }
     auto entry = std::make_shared<CachedMask>();
-    const auto mark = [&](int s) -> uint8_t {
-        return (!object_only && accepting_locked(s) && dfa_[s].stacks.size() == 1) ? 2 : 1;
+    const auto mark = [&](int s, bool saw_key_close) -> uint8_t {
+        if (!object_only && accepting_locked(s) && dfa_[s].stacks.size() == 1) return 2;
+        if (has_open_object_ && saw_key_close) return 3;
+        return 1;
     };
     if (free_string_locked(state)) {
         entry->kind = CachedMask::Kind::FreeString;
         const int closing = transit_locked(state, '"');
+        const bool closing_is_key = is_key_close_state_locked(closing);
         entry->entries.reserve(vocabulary.closing_strings.size());
         for (const auto& [token, tail] : vocabulary.closing_strings) {
-            const int next = consume_locked(closing, tail);
-            if (next >= 0) entry->entries.emplace_back(token, mark(next));
+            bool saw_key_close = closing_is_key;
+            int next = closing;
+            if (dfa_[next].stacks.empty()) {
+                next = -1;
+            } else {
+                for (const unsigned char byte : tail) {
+                    next = transit_locked(next, byte);
+                    if (dfa_[next].stacks.empty()) {
+                        next = -1;
+                        break;
+                    }
+                    if (!saw_key_close && byte == '"' && is_key_close_state_locked(next)) {
+                        saw_key_close = true;
+                    }
+                }
+            }
+            if (next >= 0) entry->entries.emplace_back(token, mark(next, saw_key_close));
         }
         return vc.mask_cache.emplace(state, std::move(entry)).first->second;
     }
@@ -735,12 +773,17 @@ std::shared_ptr<const JsonGrammar::CachedMask> JsonGrammar::candidates_locked(
     sparse.reserve(256);
     std::vector<uint8_t> dense;
     bool is_dense = false;
-    std::vector<std::pair<int, int>> pending_walk{{0, state}};
+    struct WalkStep {
+        int node;
+        int state;
+        bool saw_key_close;
+    };
+    std::vector<WalkStep> pending_walk{{0, state, false}};
     while (!pending_walk.empty()) {
-        const auto [n, s] = pending_walk.back();
+        const auto [n, s, saw_key_close] = pending_walk.back();
         pending_walk.pop_back();
         const auto& node = vocabulary.nodes[n];
-        const uint8_t status = mark(s);
+        const uint8_t status = mark(s, saw_key_close);
         for (int token : node.tokens) {
             if (!is_dense) {
                 if (sparse.size() < kSparseLimit) {
@@ -760,7 +803,10 @@ std::shared_ptr<const JsonGrammar::CachedMask> JsonGrammar::candidates_locked(
         for (int e = node.edge; e >= 0; e = vocabulary.edges[e].sibling) {
             const auto& edge = vocabulary.edges[e];
             const int next = transit_locked(s, edge.byte);
-            if (!dfa_[next].stacks.empty()) pending_walk.emplace_back(edge.next, next);
+            if (!dfa_[next].stacks.empty()) {
+                const bool next_kc = saw_key_close || (edge.byte == '"' && is_key_close_state_locked(next));
+                pending_walk.push_back({edge.next, next, next_kc});
+            }
         }
     }
     if (is_dense) {
@@ -780,7 +826,7 @@ std::shared_ptr<const JsonGrammar::CachedMask> JsonGrammar::candidates_locked(
         entry->packed.resize((entry->dense.size() + 31) / 32);
         for (int id = 0; id < (int)entry->dense.size(); ++id) {
             if (entry->dense[id] == 1) entry->packed[id >> 5] |= 1u << (id & 31);
-            if (entry->dense[id] == 2) entry->conditional.push_back(id);
+            if (entry->dense[id] >= 2) entry->conditional.push_back(id);
         }
         ++vc.dense_mask_count;
     } else {
@@ -1372,6 +1418,199 @@ struct LiveController {
 };
 
 
+// Tracks seen keys per active JSON object for json_schema grammars that contain open objects.
+// Rejects repeated keys at key-close time so strict unique_fields validation at '}' cannot deadlock.
+struct OpenObjectKeyTracker {
+    enum class Container : uint8_t { Object, Array };
+    enum class Expect : uint8_t { KeyOrClose, Key, Colon, Value, CommaOrClose };
+    struct Frame {
+        Container kind;
+        Expect expect;
+        std::unordered_set<std::string> keys;
+    };
+
+    std::vector<Frame> stack;
+    bool in_string = false;
+    bool string_is_key = false;
+    bool escape = false;
+    std::string key_raw;
+
+    void reset() {
+        stack.clear();
+        in_string = false;
+        string_is_key = false;
+        escape = false;
+        key_raw.clear();
+    }
+
+    static bool decode_key(std::string_view raw_quoted, std::string& out) {
+        if (raw_quoted.size() < 2 || raw_quoted.front() != '"' || raw_quoted.back() != '"') return false;
+        if (raw_quoted.find('\\') == std::string_view::npos) {
+            out.assign(raw_quoted.data() + 1, raw_quoted.size() - 2);
+            return true;
+        }
+        JsonVal parsed;
+        if (!JsonParser::try_parse_strict(std::string(raw_quoted), parsed) || parsed.type != JsonVal::String) {
+            return false;
+        }
+        out = std::move(parsed.str);
+        return true;
+    }
+
+    static bool is_ws(unsigned char c) {
+        return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+    }
+
+    bool allows(std::string_view bytes) const {
+        if (bytes.empty()) return true;
+        struct ProbeFrame {
+            Container kind;
+            Expect expect;
+            int base_index;
+            std::vector<std::string> added_keys;
+        };
+        std::vector<ProbeFrame> pstack;
+        pstack.reserve(stack.size() + 2);
+        for (int i = 0; i < (int)stack.size(); ++i) {
+            pstack.push_back({stack[i].kind, stack[i].expect, i, {}});
+        }
+        bool p_in_string = in_string;
+        bool p_string_is_key = string_is_key;
+        bool p_escape = escape;
+        std::string p_key_raw;
+        if (p_in_string && p_string_is_key) p_key_raw = key_raw;
+        std::string decoded;
+
+        for (const char ch_s : bytes) {
+            const auto c = static_cast<unsigned char>(ch_s);
+            if (p_in_string) {
+                if (p_string_is_key) p_key_raw.push_back(ch_s);
+                if (p_escape) {
+                    p_escape = false;
+                } else if (c == '\\') {
+                    p_escape = true;
+                } else if (c == '"') {
+                    p_in_string = false;
+                    if (p_string_is_key) {
+                        p_string_is_key = false;
+                        if (!decode_key(p_key_raw, decoded)) return false;
+                        if (!pstack.empty() && pstack.back().kind == Container::Object) {
+                            auto& top = pstack.back();
+                            if (top.base_index >= 0 && stack[top.base_index].keys.contains(decoded)) return false;
+                            for (const auto& k : top.added_keys) {
+                                if (k == decoded) return false;
+                            }
+                            top.added_keys.push_back(decoded);
+                            top.expect = Expect::Colon;
+                        }
+                        p_key_raw.clear();
+                    } else if (!pstack.empty()) {
+                        pstack.back().expect = Expect::CommaOrClose;
+                    }
+                }
+                continue;
+            }
+            if (is_ws(c)) continue;
+            if (c == '{') {
+                pstack.push_back({Container::Object, Expect::KeyOrClose, -1, {}});
+            } else if (c == '}') {
+                if (!pstack.empty()) pstack.pop_back();
+                if (!pstack.empty()) pstack.back().expect = Expect::CommaOrClose;
+            } else if (c == '[') {
+                pstack.push_back({Container::Array, Expect::Value, -1, {}});
+            } else if (c == ']') {
+                if (!pstack.empty()) pstack.pop_back();
+                if (!pstack.empty()) pstack.back().expect = Expect::CommaOrClose;
+            } else if (c == ':') {
+                if (!pstack.empty() && pstack.back().kind == Container::Object) pstack.back().expect = Expect::Value;
+            } else if (c == ',') {
+                if (!pstack.empty()) {
+                    pstack.back().expect =
+                        pstack.back().kind == Container::Object ? Expect::Key : Expect::Value;
+                }
+            } else if (c == '"') {
+                p_in_string = true;
+                p_escape = false;
+                p_string_is_key = !pstack.empty() && pstack.back().kind == Container::Object &&
+                                  (pstack.back().expect == Expect::KeyOrClose ||
+                                   pstack.back().expect == Expect::Key);
+                if (p_string_is_key) {
+                    p_key_raw.clear();
+                    p_key_raw.push_back('"');
+                }
+            } else {
+                if (!pstack.empty() && pstack.back().expect == Expect::Value) {
+                    pstack.back().expect = Expect::CommaOrClose;
+                }
+            }
+        }
+        return true;
+    }
+
+    bool consume(std::string_view bytes) {
+        std::string decoded;
+        for (const char ch_s : bytes) {
+            const auto c = static_cast<unsigned char>(ch_s);
+            if (in_string) {
+                if (string_is_key) key_raw.push_back(ch_s);
+                if (escape) {
+                    escape = false;
+                } else if (c == '\\') {
+                    escape = true;
+                } else if (c == '"') {
+                    in_string = false;
+                    if (string_is_key) {
+                        string_is_key = false;
+                        if (!decode_key(key_raw, decoded)) return false;
+                        if (!stack.empty() && stack.back().kind == Container::Object) {
+                            if (!stack.back().keys.insert(std::move(decoded)).second) return false;
+                            stack.back().expect = Expect::Colon;
+                        }
+                        key_raw.clear();
+                    } else if (!stack.empty()) {
+                        stack.back().expect = Expect::CommaOrClose;
+                    }
+                }
+                continue;
+            }
+            if (is_ws(c)) continue;
+            if (c == '{') {
+                stack.push_back({Container::Object, Expect::KeyOrClose, {}});
+            } else if (c == '}') {
+                if (!stack.empty()) stack.pop_back();
+                if (!stack.empty()) stack.back().expect = Expect::CommaOrClose;
+            } else if (c == '[') {
+                stack.push_back({Container::Array, Expect::Value, {}});
+            } else if (c == ']') {
+                if (!stack.empty()) stack.pop_back();
+                if (!stack.empty()) stack.back().expect = Expect::CommaOrClose;
+            } else if (c == ':') {
+                if (!stack.empty() && stack.back().kind == Container::Object) stack.back().expect = Expect::Value;
+            } else if (c == ',') {
+                if (!stack.empty()) {
+                    stack.back().expect =
+                        stack.back().kind == Container::Object ? Expect::Key : Expect::Value;
+                }
+            } else if (c == '"') {
+                in_string = true;
+                escape = false;
+                string_is_key = !stack.empty() && stack.back().kind == Container::Object &&
+                                (stack.back().expect == Expect::KeyOrClose ||
+                                 stack.back().expect == Expect::Key);
+                if (string_is_key) {
+                    key_raw.clear();
+                    key_raw.push_back('"');
+                }
+            } else {
+                if (!stack.empty() && stack.back().expect == Expect::Value) {
+                    stack.back().expect = Expect::CommaOrClose;
+                }
+            }
+        }
+        return true;
+    }
+};
+
 struct StructuredOutput::State {
     std::shared_ptr<const JsonGrammar> owner;
     const JsonGrammar& grammar;
@@ -1383,6 +1622,7 @@ struct StructuredOutput::State {
     std::string pending;
     std::string text;
     mutable std::string status2_scratch_;
+    OpenObjectKeyTracker key_tracker;
     int current;
     std::shared_ptr<LiveRepoConstraintRuntimeImpl> live_runtime;
     std::unique_ptr<LiveController> live;
@@ -1450,6 +1690,11 @@ struct StructuredOutput::State {
         return ok;
     }
 
+    bool status3_allows(int token) const {
+        if (!grammar.has_open_object()) return true;
+        return key_tracker.allows(vocabulary->raw_tokens[token]);
+    }
+
     // The single token mask() leaves finite in this state when it is not EOS, else -1. Mirrors mask() line by
     // line for a logits row of at least vocabulary size.
     int forced_token(const std::set<int>& eos) {
@@ -1467,6 +1712,7 @@ struct StructuredOutput::State {
         const auto visit = [&](int token, uint8_t status) {
             if (eos.contains(token)) return true;
             if (status == 2 && !status2_matches(token, doc_memo)) return true;
+            if (status == 3 && !status3_allows(token)) return true;
             found = token;
             return ++count < 2;
         };
@@ -1721,6 +1967,10 @@ void StructuredOutput::restore_state(const Checkpoint& checkpoint) {
     s.current = checkpoint.current;
     s.pending = checkpoint.pending;
     s.text = checkpoint.text;
+    if (s.grammar.has_open_object()) {
+        s.key_tracker.reset();
+        (void)s.key_tracker.consume(s.text);
+    }
     if (checkpoint.live_state && s.live) {
         const auto* copy = static_cast<const LiveController*>(checkpoint.live_state.get());
         *s.live = *copy;
@@ -1774,6 +2024,7 @@ bool StructuredOutput::prefix_is_valid(std::string_view bytes) {
     }
     const int next = s.grammar.consume(s.current, grammar_bytes);
     if (next < 0) return false;
+    if (s.grammar.has_open_object() && !s.key_tracker.allows(bytes)) return false;
     const auto flags = s.grammar.state_flags(next);
     return !flags.accepting || !flags.single_stack || s.grammar.documents_match(full_text);
 }
@@ -1833,7 +2084,9 @@ void StructuredOutput::mask(float* logits, int size, const std::set<int>& eos) {
         std::unordered_map<std::string_view, bool> doc_memo;
         for (const auto& [i, status] : cm->entries) {
             if (i >= known || !std::isfinite(logits[i])) continue;
-            if (i != s.thinking_start && status == 2 && !s.status2_matches(i, doc_memo)) continue;
+            if (i != s.thinking_start &&
+                ((status == 2 && !s.status2_matches(i, doc_memo)) ||
+                 (status == 3 && !s.status3_allows(i)))) continue;
             kept.emplace_back(i, logits[i]);
         }
         if (s.thinking_start >= 0 && s.thinking_start < known && std::isfinite(logits[s.thinking_start])) {
@@ -1863,7 +2116,9 @@ void StructuredOutput::mask(float* logits, int size, const std::set<int>& eos) {
         std::unordered_map<std::string_view, bool> doc_memo;
         for (const auto& [i, status] : cm->entries) {
             if (i >= known || !std::isfinite(logits[i])) continue;
-            if (i != s.thinking_start && status == 2 && !s.status2_matches(i, doc_memo)) continue;
+            if (i != s.thinking_start &&
+                ((status == 2 && !s.status2_matches(i, doc_memo)) ||
+                 (status == 3 && !s.status3_allows(i)))) continue;
             kept_closing.emplace_back(i, logits[i]);
         }
         for (int i : s.vocabulary->non_string_body_ids) {
@@ -1879,7 +2134,8 @@ void StructuredOutput::mask(float* logits, int size, const std::set<int>& eos) {
             const uint8_t status = cm->dense[i];
             if (status == 0) {
                 logits[i] = blocked;
-            } else if (status == 2 && std::isfinite(logits[i]) && !s.status2_matches(i, doc_memo)) {
+            } else if (((status == 2 && std::isfinite(logits[i]) && !s.status2_matches(i, doc_memo)) ||
+                        (status == 3 && std::isfinite(logits[i]) && !s.status3_allows(i)))) {
                 logits[i] = blocked;
             }
         }
@@ -1939,12 +2195,15 @@ GrammarGpuMaskView StructuredOutput::prepare_gpu_bitmask(const std::set<int>& eo
                 };
                 std::unordered_map<std::string_view, bool> doc_memo;
                 const auto allow = [&](int id, uint8_t status) {
-                    if (id < V && (status == 1 || id == s.thinking_start || s.status2_matches(id, doc_memo)))
+                    if (id >= V) return;
+                    if (status == 1 || id == s.thinking_start ||
+                        (status == 2 && s.status2_matches(id, doc_memo)) ||
+                        (status == 3 && s.status3_allows(id)))
                         put(s.gpu_base, id, true);
                 };
                 if (cm->kind == JsonGrammar::CachedMask::Kind::Dense) {
                     copy_base(cm->packed);
-                    for (int id : cm->conditional) allow(id, 2);
+                    for (int id : cm->conditional) allow(id, cm->dense[id]);
                 } else {
                     if (cm->kind == JsonGrammar::CachedMask::Kind::FreeString)
                         copy_base(s.vocabulary->string_body_words);
@@ -2060,6 +2319,9 @@ void StructuredOutput::accept(int token) {
         }
         const int next = s.grammar.consume(s.current, outer_bytes);
         if (next < 0) throw std::runtime_error("token is not a valid structured response continuation");
+        if (s.grammar.has_open_object() && !s.key_tracker.allows(bytes))
+            throw std::runtime_error("token is not a valid structured response continuation");
+        if (s.grammar.has_open_object()) (void)s.key_tracker.consume(bytes);
         *s.live = probe;
         s.current = next;
         s.text += bytes;
@@ -2067,6 +2329,9 @@ void StructuredOutput::accept(int token) {
     }
     const int next = s.grammar.consume(s.current, bytes);
     if (next < 0) throw std::runtime_error("token is not a valid structured response continuation");
+    if (s.grammar.has_open_object() && !s.key_tracker.allows(bytes))
+        throw std::runtime_error("token is not a valid structured response continuation");
+    if (s.grammar.has_open_object()) (void)s.key_tracker.consume(bytes);
     s.current = next;
     s.text += bytes;
 }

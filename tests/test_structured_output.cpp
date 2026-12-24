@@ -217,4 +217,169 @@ int main() {
         }
         assert(wide.complete());
     }
+
+    // Issue #421: a repeated key in an open json_schema object must be blocked at key-close time
+    // instead of letting the object enter a state that can never be closed with '}'.
+    {
+        const auto open_dir = std::filesystem::temp_directory_path() / ("xe-structured-open-" + std::to_string(getpid()));
+        std::filesystem::create_directory(open_dir);
+        // Compact vocab exercising char-by-char keys, whole-key tokens, multi-key tokens, and escapes.
+        std::ofstream(open_dir / "tokenizer.json") << R"({
+          "model":{"type":"BPE","vocab":{
+            "{":0,"}":1,":":2,",":3,"\"":4,"a":5,"b":6,"1":7,"2":8,"[":9,"]":10,
+            "\"a\"":11,",\"a\"":12,"\"a\":1":13,"\\":14,"u0061":15,"\\\"":16,
+            ",\"a\":1,\"b\":2,\"a\":1":17,"\"b\":2}":18,"\":1}":19
+          },"merges":[]},
+          "added_tokens":[{"id":20,"content":"<eos>","special":true}]
+        })";
+        Tokenizer open_tok;
+        assert(open_tok.load(open_dir.string()));
+        std::filesystem::remove_all(open_dir);
+        const auto open_vocab = build_structured_vocabulary(open_tok);
+        const std::set<int> open_eos{20};
+        const int V = open_tok.vocab_size();
+
+        const auto assert_mask_and_gpu_agree = [&](StructuredOutput& so) {
+            std::vector<float> logits(V, 0.0f);
+            so.mask(logits.data(), V, open_eos);
+            const auto gm = so.prepare_gpu_bitmask(open_eos, -1, V);
+            for (int id = 0; id < V; ++id) {
+                const bool cpu_ok = std::isfinite(logits[id]);
+                bool gpu_ok = false;
+                if (gm.kind == GrammarGpuMaskView::Kind::ForcedSingle) {
+                    gpu_ok = (id == gm.forced_token_id);
+                } else {
+                    gpu_ok = gm.bitmask_words && ((gm.bitmask_words[id >> 5] & (1u << (id & 31))) != 0);
+                }
+                assert(cpu_ok == gpu_ok);
+                if (!open_eos.contains(id)) {
+                    assert(cpu_ok == so.prefix_is_valid(open_tok.decode_token_raw(id, true)));
+                }
+            }
+            return logits;
+        };
+
+        // 1. Exact #421 reproducer: {"a":1,"a -> closing '"' and '":1}' must be blocked,
+        //    while extending to "aa" or "ab" succeeds and closes cleanly with '}'.
+        const auto open_obj = schema(R"({"type":"object"})");
+        StructuredOutput so(open_obj, open_tok, open_vocab, false);
+        for (int t : {0, 4, 5, 4, 2, 7, 3, 4, 5}) { // {"a":1,"a
+            const auto logits = assert_mask_and_gpu_agree(so);
+            assert(std::isfinite(logits[t]));
+            so.accept(t);
+        }
+        {
+            const auto logits = assert_mask_and_gpu_agree(so);
+            assert(!std::isfinite(logits[4]));  // closing '"' would duplicate "a"
+            assert(!std::isfinite(logits[19])); // '":1}' would duplicate "a" and finish
+            assert(std::isfinite(logits[5]));   // extending to "aa" is still valid
+            assert(std::isfinite(logits[6]));   // extending to "ab" is still valid
+            bool rejected_dup = false;
+            try { so.accept(4); } catch (const std::runtime_error&) { rejected_dup = true; }
+            assert(rejected_dup);
+        }
+        // Checkpoint before finishing, then finish as {"a":1,"ab":2}
+        const auto cp = so.save_state();
+        for (int t : {6, 4, 2, 8, 1}) { // b":2}
+            const auto logits = assert_mask_and_gpu_agree(so);
+            assert(std::isfinite(logits[t]));
+            so.accept(t);
+        }
+        assert(so.complete());
+
+        // Restore checkpoint: "ab" was rolled back, so "ab" is allowed again (and "a" still blocked).
+        so.restore_state(cp);
+        {
+            const auto logits = assert_mask_and_gpu_agree(so);
+            assert(!std::isfinite(logits[4]));
+            assert(std::isfinite(logits[6]));
+        }
+        for (int t : {6, 4, 2, 8, 1}) so.accept(t);
+        assert(so.complete());
+
+        // 2. Whole-key and multi-key tokens blocked at Sparse boundary after {"a":1
+        StructuredOutput so_whole(open_obj, open_tok, open_vocab, false);
+        for (int t : {0, 13}) so_whole.accept(t); // {"a":1
+        {
+            const auto logits = assert_mask_and_gpu_agree(so_whole);
+            assert(!std::isfinite(logits[12])); // ,"a" duplicates "a"
+            assert(!std::isfinite(logits[17])); // ,"a":1,"b":2,"a":1 duplicates "a"
+            assert(std::isfinite(logits[1]));   // '}' closes cleanly
+            assert(std::isfinite(logits[3]));   // ',' allows fresh keys
+        }
+        so_whole.accept(3); // {"a":1,
+        {
+            const auto logits = assert_mask_and_gpu_agree(so_whole);
+            assert(!std::isfinite(logits[11])); // "a" duplicates "a"
+            assert(!std::isfinite(logits[13])); // "a":1 duplicates "a"
+            assert(std::isfinite(logits[18]));  // "b":2} is valid and closes cleanly
+        }
+        so_whole.accept(18);
+        assert(so_whole.complete());
+
+        // 3. Unicode-escaped duplicate keys: {"a":1,"\u0061 -> '"' blocked, and {"\u0061":1,"a -> '"' blocked.
+        StructuredOutput so_esc1(open_obj, open_tok, open_vocab, false);
+        for (int t : {0, 13, 3, 4, 14, 15}) so_esc1.accept(t); // {"a":1,"\u0061
+        {
+            const auto logits = assert_mask_and_gpu_agree(so_esc1);
+            assert(!std::isfinite(logits[4]));
+            assert(std::isfinite(logits[6]));
+        }
+        StructuredOutput so_esc2(open_obj, open_tok, open_vocab, false);
+        for (int t : {0, 4, 14, 15, 4, 2, 7, 3, 4, 5}) so_esc2.accept(t); // {"\u0061":1,"a
+        {
+            const auto logits = assert_mask_and_gpu_agree(so_esc2);
+            assert(!std::isfinite(logits[4]));
+            assert(std::isfinite(logits[6]));
+        }
+
+        // 4. Escaped quote inside key: {"a\"b":1,"a\"b -> '"' blocked.
+        StructuredOutput so_q(open_obj, open_tok, open_vocab, false);
+        for (int t : {0, 4, 5, 16, 6, 4, 2, 7, 3, 4, 5, 16, 6}) so_q.accept(t); // {"a\"b":1,"a\"b
+        {
+            const auto logits = assert_mask_and_gpu_agree(so_q);
+            assert(!std::isfinite(logits[4]));
+            assert(std::isfinite(logits[5]));
+        }
+
+        // 5. Nested objects and arrays of objects have independent key scopes.
+        StructuredOutput so_nest(open_obj, open_tok, open_vocab, false);
+        assert(so_nest.prefix_is_valid(R"({"a":{"a":1},"b":2})"));
+        assert(!so_nest.prefix_is_valid(R"({"a":{"a":1,"a")"));
+        assert(so_nest.prefix_is_valid(R"({"a":[{"a":1},{"a":2}]})"));
+        assert(!so_nest.prefix_is_valid(R"({"a":[{"a":1,"a")"));
+
+        // 6. Open object with properties + additionalProperties blocks repeating a declared property.
+        const auto mixed_obj = schema(
+            R"({"type":"object","properties":{"a":{"type":"integer"}},"additionalProperties":{"type":"string"}})");
+        StructuredOutput so_mixed(mixed_obj, open_tok, open_vocab, false);
+        for (int t : {0, 13, 3, 4, 5}) so_mixed.accept(t); // {"a":1,"a
+        {
+            const auto logits = assert_mask_and_gpu_agree(so_mixed);
+            assert(!std::isfinite(logits[4]));
+            assert(std::isfinite(logits[6]));
+        }
+
+        // 7. json_object mode (object_only) stays permissive and unaffected.
+        const auto obj_only = parse_response_format(JsonParser::parse(R"({"response_format":{"type":"json_object"}})"));
+        StructuredOutput so_permissive(obj_only, open_tok, open_vocab, false);
+        assert(so_permissive.prefix_is_valid(R"({"a":1,"a":2})"));
+
+        // 8. probe_forced_run respects status-3 blocking (when only '}' remains after blocking dup token).
+        const auto tiny_dir = std::filesystem::temp_directory_path() / ("xe-structured-forced-" + std::to_string(getpid()));
+        std::filesystem::create_directory(tiny_dir);
+        std::ofstream(tiny_dir / "tokenizer.json") << R"({
+          "model":{"type":"BPE","vocab":{"{\"a\":1":0,",\"a\"":1,"}":2},"merges":[]},
+          "added_tokens":[{"id":3,"content":"<eos>","special":true}]
+        })";
+        Tokenizer tiny_tok;
+        assert(tiny_tok.load(tiny_dir.string()));
+        std::filesystem::remove_all(tiny_dir);
+        StructuredOutput so_forced(open_obj, tiny_tok, build_structured_vocabulary(tiny_tok), false);
+        so_forced.accept(0); // {"a":1 -> only ,"a" (blocked dup) and } remain, so } is forced!
+        const auto run = so_forced.probe_forced_run(4, {3});
+        assert(run.size() == 1 && run[0] == 2);
+        so_forced.commit_forced_run(run, {3});
+        assert(so_forced.complete());
+    }
 }
