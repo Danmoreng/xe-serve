@@ -30,6 +30,7 @@
 
 #include <array>
 #include <functional>
+#include <memory>
 
 namespace {
 
@@ -684,6 +685,197 @@ void test_tp2_same_order(Cl& cl, int TK, int L, int E, int cases, uint32_t seed)
     if (!g_quiet) std::printf("  separate and fused P2P expert sums: same bytes in %d rows\n", cases * M);
 }
 
+// --- host relay through the fused kernels' two phases == P2P (XE_TP_NO_P2P=1 gives the P2P bits) ------------------
+// launch(rank, bufs_tab, flags_tab, sync, rank_mode, svm_ptrs) runs one launch and returns the output bytes the
+// comparison covers. Phase 2 runs on the buffers phase 1 of the same rank left behind, as in the engine; every other
+// launch starts from fresh inputs (see phase_state).
+using FusedLaunch = std::function<std::vector<uint8_t>(int, const Mem&, const Mem&, const Mem&, int, const std::vector<void*>&)>;
+
+// The device buffers of one launch: `make()` builds them, except for phase 2, which keeps those of the rank's phase 1.
+template <class State, class Make>
+State& phase_state(std::array<std::unique_ptr<State>, 2>& st, int rank, int rank_mode, Make&& make) {
+    auto& s = st[(size_t)rank];
+    if ((rank_mode >> 8) != 2 || !s) s = make();
+    return *s;
+}
+
+struct FusedRun {
+    std::array<std::vector<uint8_t>, 2> p2p, relay;
+};
+
+FusedRun run_fused_both(Cl& cl, size_t slot_bytes, const FusedLaunch& launch) {
+    FusedRun res;
+    std::vector<uint32_t> zero_sync(32, 0);
+    {   // P2P: rank 1 delivers its contribution, rank 0 reads it, rank 1 runs again to read rank 0's
+        SvmBuf recv0(cl, 2 * slot_bytes), recv1(cl, 2 * slot_bytes), flags0(cl, 64), flags1(cl, 64);
+        const uint64_t bufs[2] = {(uint64_t)(uintptr_t)recv0.p, (uint64_t)(uintptr_t)recv1.p};
+        const uint64_t flgs[2] = {(uint64_t)(uintptr_t)flags0.p, (uint64_t)(uintptr_t)flags1.p};
+        Mem d_bufs(cl.buf(16, bufs)), d_flags(cl.buf(16, flgs));
+        const std::vector<void*> svm = {recv0.p, recv1.p, flags0.p, flags1.p};
+        const uint32_t up = 1;
+        flags0.put(&up, 4, 4);
+        flags1.put(&up, 4, 0);
+        for (int rank : {1, 0, 1}) {
+            Mem d_sync(cl.buf(zero_sync.size() * 4, zero_sync.data()));
+            res.p2p[(size_t)rank] = launch(rank, d_bufs, d_flags, d_sync, rank, svm);
+        }
+    }
+    {   // host relay: phase 1 on both ranks, swap the slot-1 contributions, phase 2 on both ranks. As in the engine
+        // (tp2_fused), the outbox is the second half of the rank's own receive slot.
+        SvmBuf recv0(cl, 2 * slot_bytes), recv1(cl, 2 * slot_bytes), flags(cl, 64);
+        const size_t half = slot_bytes / 2;
+        const uint64_t tab0[2] = {(uint64_t)(uintptr_t)recv0.p, (uint64_t)(uintptr_t)recv0.p + half};  // [rank] in, [peer] out
+        const uint64_t tab1[2] = {(uint64_t)(uintptr_t)recv1.p + half, (uint64_t)(uintptr_t)recv1.p};
+        const uint64_t flgs[2] = {(uint64_t)(uintptr_t)flags.p, (uint64_t)(uintptr_t)flags.p};
+        Mem d_tab0(cl.buf(16, tab0)), d_tab1(cl.buf(16, tab1)), d_flags(cl.buf(16, flgs));
+        const std::vector<void*> svm = {recv0.p, recv1.p, flags.p};
+        for (int rank : {0, 1}) {
+            Mem d_sync(cl.buf(zero_sync.size() * 4, zero_sync.data()));
+            (void)launch(rank, rank ? d_tab1 : d_tab0, d_flags, d_sync, rank | (1 << 8), svm);
+        }
+        std::vector<uint8_t> tmp(half);
+        CL_OK(clEnqueueSVMMemcpy(cl.q, CL_TRUE, tmp.data(), static_cast<uint8_t*>(recv1.p) + slot_bytes + half, half, 0, nullptr, nullptr));
+        recv0.put(tmp.data(), half, slot_bytes);
+        CL_OK(clEnqueueSVMMemcpy(cl.q, CL_TRUE, tmp.data(), static_cast<uint8_t*>(recv0.p) + slot_bytes + half, half, 0, nullptr, nullptr));
+        recv1.put(tmp.data(), half, slot_bytes);
+        for (int rank : {0, 1}) {
+            Mem d_sync(cl.buf(zero_sync.size() * 4, zero_sync.data()));
+            res.relay[(size_t)rank] = launch(rank, rank ? d_tab1 : d_tab0, d_flags, d_sync, rank | (2 << 8), svm);
+        }
+    }
+    return res;
+}
+
+void expect_fused(const char* what, const FusedRun& r, int M) {
+    expect_same((std::string(what) + " relay == P2P, rank 0").c_str(), r.p2p[0].data(), r.relay[0].data(), r.p2p[0].size(), M);
+    expect_same((std::string(what) + " relay == P2P, rank 1").c_str(), r.p2p[1].data(), r.relay[1].data(), r.p2p[1].size(), M);
+    expect_same((std::string(what) + " rank 0 == rank 1").c_str(), r.p2p[0].data(), r.p2p[1].data(), r.p2p[0].size(), M);
+}
+
+void test_relay_moe_reduce(Cl& cl, int TK, int L, int M, uint32_t seed) {
+    std::mt19937 rng(seed);
+    RankInputs in0 = rand_rank_inputs(rng, M, TK, L, 512);
+    RankInputs in1 = in0;
+    in1.y = rand_vec(rng, in0.y.size(), 1.0f, true);
+    const auto norm = rand_vec(rng, (size_t)L, 1.0f, false);
+    const int slot_stride = 2 * 32 * 1536;  // floats; a contribution fills at most half a slot
+    cl_kernel k = cl.kernel("nc_tp2_moe_reduce_ar_rmsnorm");
+    const RankInputs* in[2] = {&in0, &in1};
+    struct State { Mem y, w, ids, norm, out; };
+    std::array<std::unique_ptr<State>, 2> states;
+    auto launch = [&](int rank, const Mem& bufs, const Mem& flags, const Mem& sync, int rank_mode, const std::vector<void*>& svm) {
+        const RankInputs& r = *in[rank];
+        State& s = phase_state(states, rank, rank_mode, [&] {
+            return std::unique_ptr<State>(new State{Mem(cl.buf(r.y.size() * 2, r.y.data())), Mem(cl.buf(r.w.size() * 4, r.w.data())),
+                                                    Mem(cl.buf(r.ids.size() * 4, r.ids.data())), Mem(cl.buf(norm.size() * 2, norm.data())),
+                                                    Mem(cl.buf((size_t)M * L * 2))});
+        });
+        Kern kk(k);
+        kk.args(s.y, s.w, s.ids, s.norm, s.out, TabArg{bufs.m}, TabArg{flags.m}, sync, rank_mode, TK, L, slot_stride, 1e-5f);
+        kk.svm_ptrs(svm);
+        kk.k = nullptr;
+        cl.run(k, (size_t)M, 1, 256);
+        std::vector<uint8_t> o((size_t)M * L * 2);
+        cl.read(s.out.m, o.data(), o.size());
+        return o;
+    };
+    expect_fused("nc_tp2_moe_reduce_ar_rmsnorm", run_fused_both(cl, (size_t)slot_stride * 4, launch), M);
+    clReleaseKernel(k);
+    if (!g_quiet) std::printf("  nc_tp2_moe_reduce_ar_rmsnorm M=%d: host relay (phases 1+2) == P2P, rank 0 == rank 1\n", M);
+}
+
+// read2 = 0: nc_tp2_ar_wide_write_read_rmsnorm_bf16, 1: nc_tp2_ar_wide_write_read2_rmsnorm_bf16.
+void test_relay_wide(Cl& cl, int read2, int D, int M, int has_extra, uint32_t seed) {
+    std::mt19937 rng(seed);
+    const auto streams = rand_vec(rng, (size_t)M * 3 * D, 1.0f, false);
+    std::vector<uint16_t> upd[2], ext[2];
+    for (int r = 0; r < 2; ++r) {
+        upd[r] = rand_vec(rng, (size_t)M * D, 0.5f, true);
+        ext[r] = rand_vec(rng, (size_t)M * D, 0.5f, true);
+    }
+    const auto logits3 = rand_vec(rng, 12, 1.0f, false);  // write, ret, read0, read1
+    const auto norm0 = rand_vec(rng, (size_t)D, 1.0f, false), norm1 = rand_vec(rng, (size_t)D, 1.0f, false);
+    const int slot_stride = 2 * 32 * 3072;  // ushorts; a contribution fills at most half a slot
+    struct State { Mem s, u, e, wl, rl, r0, r1, n0, n1, o0, o1; };
+    std::array<std::unique_ptr<State>, 2> states;
+    const char* name = read2 ? "nc_tp2_ar_wide_write_read2_rmsnorm_bf16" : "nc_tp2_ar_wide_write_read_rmsnorm_bf16";
+    cl_kernel k = cl.kernel(name);
+    auto launch = [&](int rank, const Mem& bufs, const Mem& flags, const Mem& sync, int rank_mode, const std::vector<void*>& svm) {
+        State& st = phase_state(states, rank, rank_mode, [&] {
+            return std::unique_ptr<State>(new State{
+                Mem(cl.buf(streams.size() * 2, streams.data())), Mem(cl.buf(upd[rank].size() * 2, upd[rank].data())),
+                Mem(cl.buf(ext[rank].size() * 2, ext[rank].data())), Mem(cl.buf(6, logits3.data())),
+                Mem(cl.buf(6, logits3.data() + 3)), Mem(cl.buf(6, logits3.data() + 6)), Mem(cl.buf(6, logits3.data() + 9)),
+                Mem(cl.buf(norm0.size() * 2, norm0.data())), Mem(cl.buf(norm1.size() * 2, norm1.data())),
+                Mem(cl.buf((size_t)M * D * 2)), Mem(cl.buf((size_t)M * D * 2))});
+        });
+        Kern kk(k);
+        if (read2) {
+            kk.args(st.s, st.u, st.e, st.wl, st.rl, st.r0, st.n0, st.o0, st.r1, st.n1, st.o1, TabArg{bufs.m}, TabArg{flags.m}, sync,
+                    rank_mode, D, slot_stride, 0.1f, 1e-5f, has_extra);
+        } else {
+            kk.args(st.s, st.u, st.e, st.wl, st.rl, st.r0, st.n0, st.o0, TabArg{bufs.m}, TabArg{flags.m}, sync,
+                    rank_mode, D, slot_stride, 0.1f, 1e-5f, has_extra);
+        }
+        kk.svm_ptrs(svm);
+        kk.k = nullptr;
+        cl.run(k, (size_t)M, 1, 256);
+        std::vector<uint8_t> o(((size_t)M * 3 * D + (size_t)M * D * (read2 ? 2 : 1)) * 2);
+        cl.read(st.s.m, o.data(), (size_t)M * 3 * D * 2);
+        cl.read(st.o0.m, o.data() + (size_t)M * 3 * D * 2, (size_t)M * D * 2);
+        if (read2) cl.read(st.o1.m, o.data() + (size_t)M * 4 * D * 2, (size_t)M * D * 2);
+        return o;
+    };
+    expect_fused(name, run_fused_both(cl, (size_t)slot_stride * 2, launch), M);
+    clReleaseKernel(k);
+    if (!g_quiet) std::printf("  %s M=%d extra=%d: host relay (phases 1+2) == P2P, rank 0 == rank 1\n", name, M, has_extra);
+}
+
+// The single-barrier block: mixer output [M, D] and routed latent [M, L] in one exchange.
+void test_relay_mix_moe(Cl& cl, int TK, int L, int D, int M, uint32_t seed) {
+    std::mt19937 rng(seed);
+    RankInputs in0 = rand_rank_inputs(rng, M, TK, L, 512);
+    RankInputs in1 = in0;
+    in1.y = rand_vec(rng, in0.y.size(), 1.0f, true);
+    const RankInputs* in[2] = {&in0, &in1};
+    const auto streams = rand_vec(rng, (size_t)M * 3 * D, 1.0f, false);
+    const std::vector<uint16_t> mix[2] = {rand_vec(rng, (size_t)M * D, 0.5f, true), rand_vec(rng, (size_t)M * D, 0.5f, true)};
+    const auto logits3 = rand_vec(rng, 9, 1.0f, false);  // write, ret, read
+    const auto norm = rand_vec(rng, (size_t)D, 1.0f, false), lat_norm = rand_vec(rng, (size_t)L, 1.0f, false);
+    const int lat_off = (int)(((size_t)M * D * 2 + 63) & ~(size_t)63);
+    const int slot_bytes = 2 * 32 * (3072 * 2 + 1536 * 4);
+    cl_kernel k = cl.kernel("nc_tp2_ar_mix_moe_wide_read_bf16");
+    struct State { Mem s, mix, wl, rl, rd, n, x, y, w, ids, ln, lat; };
+    std::array<std::unique_ptr<State>, 2> states;
+    auto launch = [&](int rank, const Mem& bufs, const Mem& flags, const Mem& sync, int rank_mode, const std::vector<void*>& svm) {
+        const RankInputs& r = *in[rank];
+        State& st = phase_state(states, rank, rank_mode, [&] {
+            return std::unique_ptr<State>(new State{
+                Mem(cl.buf(streams.size() * 2, streams.data())), Mem(cl.buf(mix[rank].size() * 2, mix[rank].data())),
+                Mem(cl.buf(6, logits3.data())), Mem(cl.buf(6, logits3.data() + 3)), Mem(cl.buf(6, logits3.data() + 6)),
+                Mem(cl.buf(norm.size() * 2, norm.data())), Mem(cl.buf((size_t)M * D * 2)),
+                Mem(cl.buf(r.y.size() * 2, r.y.data())), Mem(cl.buf(r.w.size() * 4, r.w.data())),
+                Mem(cl.buf(r.ids.size() * 4, r.ids.data())), Mem(cl.buf(lat_norm.size() * 2, lat_norm.data())),
+                Mem(cl.buf((size_t)M * L * 2))});
+        });
+        Kern kk(k);
+        kk.args(st.s, st.mix, st.wl, st.rl, st.rd, st.n, st.x, st.y, st.w, st.ids, st.ln, st.lat, TabArg{bufs.m},
+                TabArg{flags.m}, sync, rank_mode, M, D, L, TK, slot_bytes, lat_off, 0.1f, 1e-5f);
+        kk.svm_ptrs(svm);
+        kk.k = nullptr;
+        cl.run(k, (size_t)M, 1, 256);
+        const size_t nb_s = (size_t)M * 3 * D * 2, nb_x = (size_t)M * D * 2, nb_l = (size_t)M * L * 2;
+        std::vector<uint8_t> o(nb_s + nb_x + nb_l);
+        cl.read(st.s.m, o.data(), nb_s);
+        cl.read(st.x.m, o.data() + nb_s, nb_x);
+        cl.read(st.lat.m, o.data() + nb_s + nb_x, nb_l);
+        return o;
+    };
+    expect_fused("nc_tp2_ar_mix_moe_wide_read_bf16", run_fused_both(cl, (size_t)slot_bytes, launch), M);
+    clReleaseKernel(k);
+    if (!g_quiet) std::printf("  nc_tp2_ar_mix_moe_wide_read_bf16 M=%d: host relay (phases 1+2) == P2P, rank 0 == rank 1\n", M);
+}
+
 std::string kernels_dir(int argc, char** argv) {
     std::string d = (argc > 1) ? argv[1] : "kernels";
     if (!std::filesystem::exists(d + "/qwen4_exl3.cl")) {
@@ -778,6 +970,19 @@ int main(int argc, char** argv) {
             test_tp2_reduce(cl_nc, false, TK, L, 512, M, 7100u + (uint32_t)M);
         }
         test_tp2_same_order(cl_nc, TK, L, 512, 50, 7300u);
+        for (int M : {1, 2, 4, 5, 16, 31, 32}) {
+            test_relay_moe_reduce(cl_nc, TK, L, M, 7300u + (uint32_t)M);
+            test_relay_mix_moe(cl_nc, TK, L, 3072, M, 7700u + (uint32_t)M);
+            for (int extra : {0, 1}) {
+                test_relay_wide(cl_nc, 0, 3072, M, extra, 7400u + (uint32_t)(M * 2 + extra));
+                test_relay_wide(cl_nc, 1, 3072, M, extra, 7500u + (uint32_t)(M * 2 + extra));
+            }
+        }
+        negative_control(cl_nc, "host relay phase 2 reads the peer row of the next row",
+            mutate_kernel(nc_src, "nc_tp2_ar_wide_write_read_rmsnorm_bf16",
+                          "const ushort8 bv = as_ushort8(recv_v[v]);",
+                          "const ushort8 bv = as_ushort8(recv_v[v + ((xmode == 2) ? n_vec : 0)]);"),
+            [&] { test_relay_wide(cl_nc, 0, 3072, 4, 1, 7600u); });
         negative_control(cl_nc, "P2P expert sum: local partial x(1+1e-7) when M > 1",
             mutate_kernel(nc_src, "nc_tp2_moe_reduce_ar_rmsnorm", "loc_slm[d] = acc;",
                           "loc_slm[d] = acc * ((get_num_groups(0) > 1) ? 1.0000001f : 1.0f);"),

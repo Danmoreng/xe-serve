@@ -49,6 +49,7 @@ struct NemoChonkOptions {
     int slots = 1;                             // independent sequences (KV, recurrent and MTP state each); see activate_slot()
     int prefill_chunk = 0;                     // --prefill-chunk the pipeline prefills with (sizes the slot-mode scratch)
     bool mtp_disable = false;                  // --no-mtp: skip loading built-in MTP block
+    int tp_collective_i8 = -1;                 // --tp-collective-dtype: 1 int8, 0 bf16 (exact), -1 not given (int8)
     bool use_fp8_dense = true;                 // quantize qscale_weight BF16 linears to FP8 1x32 UE8M0 on load
     std::string moe_hot_profile;               // --moe-hot-profile: preload/save hottest VRAM+RAM experts (.nchp)
     bool verbose = false;

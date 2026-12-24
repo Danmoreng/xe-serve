@@ -1012,12 +1012,24 @@ static void test_wide_prefill_gate() {
     CHECK(!nc_use_wide_prefill(true, false, 4096, 512));            // --prefill-chunk 512 frozen
 }
 
+// INT8 P2P prompt collectives only when asked (or by default without the flag); BF16 matches the host relay.
+static void test_tp_collective_dtype() {
+    CHECK(nc_tp_i8_collectives(nullptr, -1));   // no flag, no env: INT8 as before
+    CHECK(!nc_tp_i8_collectives(nullptr, 0));   // --tp-collective-dtype bf16
+    CHECK(nc_tp_i8_collectives(nullptr, 1));    // --tp-collective-dtype int8
+    CHECK(nc_tp_i8_collectives("", 0) == false);
+    CHECK(!nc_tp_i8_collectives("0", 1));       // XE_NC_TP_I8_AR wins
+    CHECK(!nc_tp_i8_collectives("off", -1));
+    CHECK(nc_tp_i8_collectives("1", 0));
+}
+
 int main() {
     test_forward_replay_key();
     test_verify_chains();
     test_verify_gather();
     test_widen_topk_rows();
     test_verify_slices();
+    test_tp_collective_dtype();
     test_wide_prefill_gate();
     test_exl3_wide_rows();
     test_scratch_sizing();

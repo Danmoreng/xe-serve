@@ -1686,13 +1686,53 @@ struct NemoChonkModel::Impl {
     void* tp_pack_local_dev = nullptr;  // [tp_slot_bytes] local INT8 pack buffer for hardware DMA P2P copy!
     void* tp_flags_dev = nullptr;       // [64 B] peer-written uint32[2] epoch flags
     void* tp_sync_dev = nullptr;        // [128 B] local [0]=epoch, [8]=arrival, [16]=err
-    void* tp_peer_bufs_dev = nullptr;   // [2 * uint64]
+    void* tp_peer_bufs_dev = nullptr;   // [2 * uint64] P2P: both ranks' tp_recv_dev; --tp 2 host relay: see tp2_fused()
     void* tp_peer_flags_dev = nullptr;  // [2 * uint64]
     void* tp_host_buf = nullptr;        // [tp_slot_bytes] host-USM relay for XE_TP_NO_P2P=1
     uint32_t tp_epoch = 0;
 
     // A longer verification window is restricted to a single sequence on one device.
     int gdp_slots() const { return opt.rollback ? std::max(GdpWeights::kStateRingSlots, opt.verify_rows + 1) : 1; }
+
+    // --tp 2 host relay through the fused P2P kernels' arithmetic (default; XE_NC_TP_RELAY_UNFUSED=1 restores the
+    // separate relay kernels, whose reductions run in another order).
+    bool tp2_relay_fused() const {
+        return tp_size() > 1 && opt.ep_peer != nullptr && !opt.ep_peer->p2p &&
+               !env_flag_on("XE_NC_TP_RELAY_UNFUSED");
+    }
+    // One fused --tp 2 collective. P2P: one launch that exchanges through the peer's memory. Host relay: phase 1 of the
+    // same kernel writes this rank's contribution to its outbox, the host swaps the two contributions, phase 2 finishes
+    // with the peer's one: the same arithmetic, so XE_TP_NO_P2P=1 and P2P give the same bits. The kernels take
+    // rank | (mode << 8). In relay mode nothing advances their epoch (sync[0] stays 0), so they use slot 1 of tp_recv_dev:
+    // its first half receives the peer's contribution, its second half is the outbox (tp_peer_bufs_dev[peer] points half a
+    // slot further). A contribution has at most kDsv41EpSmallMaxRows rows, far below half a slot, so the relay needs no
+    // device memory beyond what P2P takes.
+    // Both ranks must run the same collectives in the same order. Each rank decides on its own whether its experts fit in
+    // VRAM, so the relay takes the single-barrier block only when both do; else both keep the two separate exchanges.
+    bool tp2_single_barrier_ok() const {
+        return opt.ep_peer->p2p || (opt.ep_peer->experts_resident[0] && opt.ep_peer->experts_resident[1]);
+    }
+    size_t tp2_relay_outbox_off() const { return tp_slot_bytes / 2; }
+    template <class Launch>
+    void tp2_fused(int rank, size_t contrib_bytes, Launch&& launch) {
+        Dsv41EpPeer* peer = opt.ep_peer;
+        if (peer->p2p) {
+            ++tp_epoch;
+            launch(rank);
+            return;
+        }
+        if (contrib_bytes > tp2_relay_outbox_off()) throw std::logic_error("NemoChonk: relay contribution exceeds its slot");
+        uint8_t* inbox = static_cast<uint8_t*>(tp_recv_dev) + tp_slot_bytes;
+        launch(rank | (1 << 8));
+        rt->d2h(tp_host_buf, inbox + tp2_relay_outbox_off(), contrib_bytes);
+        rt->sync();
+        peer->host_barrier(2);
+        rt->h2d(inbox, peer->rank_host[1 - rank], contrib_bytes);
+        launch(rank | (2 << 8));
+        rt->sync();
+        peer->host_barrier(2);  // the peer has read our host buffer before either rank writes it again
+    }
+
     int cur_pos = 0;
     int bak_pos = 0;
     int verify_len = 0;
@@ -3005,9 +3045,7 @@ struct NemoChonkModel::Impl {
                            rank, M, H, slot_bf16_stride);
                 return;
             }
-            const char* i8_env = std::getenv("XE_NC_TP_I8_AR");
-            const bool use_i8_ar = ((i8_env == nullptr || !*i8_env) ? true : (std::string(i8_env) != "0" && std::string(i8_env) != "off"))
-                                && (H % 4 == 0);
+            const bool use_i8_ar = nc_tp_i8_collectives(std::getenv("XE_NC_TP_I8_AR"), opt.tp_collective_i8) && (H % 4 == 0);
             for (int r0 = 0; r0 < M; r0 += kTpArMaxRows) {
                 const int nr = std::min(kTpArMaxRows, M - r0);
                 const size_t elems = (size_t)nr * (size_t)H;
@@ -3317,9 +3355,7 @@ struct NemoChonkModel::Impl {
                            rank, L, slot_f32_stride, cfg.norm_eps);
                 return;
             }
-            const char* i8_env = std::getenv("XE_NC_TP_I8_AR");
-            const bool use_i8_ar = ((i8_env == nullptr || !*i8_env) ? true : (std::string(i8_env) != "0" && std::string(i8_env) != "off"))
-                                && (L % 4 == 0);
+            const bool use_i8_ar = nc_tp_i8_collectives(std::getenv("XE_NC_TP_I8_AR"), opt.tp_collective_i8) && (L % 4 == 0);
             for (int r0 = 0; r0 < M; r0 += kTpArMaxRows) {
                 const int nr = std::min(kTpArMaxRows, M - r0);
                 const size_t bytes = (size_t)nr * (size_t)L * sizeof(float);
@@ -4248,13 +4284,15 @@ struct NemoChonkModel::Impl {
         }
 
         // 5. Weighted reduce over top-k (+ EP-2/TP-2 zero-CPU-sync P2P AllReduce) + latent RMSNorm
-        if (ep_sz == 2 && opt.ep_peer != nullptr && opt.ep_peer->p2p && M <= kDsv41EpSmallMaxRows && L <= 1536) {
-            ++tp_epoch;
+        if (ep_sz == 2 && opt.ep_peer != nullptr && (opt.ep_peer->p2p || tp2_relay_fused()) &&
+            M <= kDsv41EpSmallMaxRows && L <= 1536) {
             const int slot_f32_stride = (int)(tp_slot_bytes / sizeof(float));
-            rt->launch(k_tp2_moe_reduce_ar_rmsnorm, (uint32_t)M, 1, 1, 256, 1, 1,
-                       s_moe_y, s_moe_w, s_moe_ids, moe.latent_norm_w, s_moe_lat_bf16,
-                       tp_peer_bufs_dev, tp_peer_flags_dev, tp_sync_dev,
-                       ep_rk, TK, L, slot_f32_stride, cfg.norm_eps);
+            tp2_fused(ep_rk, (size_t)M * (size_t)L * sizeof(float), [&](int rk_mode) {
+                rt->launch(k_tp2_moe_reduce_ar_rmsnorm, (uint32_t)M, 1, 1, 256, 1, 1,
+                           s_moe_y, s_moe_w, s_moe_ids, moe.latent_norm_w, s_moe_lat_bf16,
+                           tp_peer_bufs_dev, tp_peer_flags_dev, tp_sync_dev,
+                           rk_mode, TK, L, slot_f32_stride, cfg.norm_eps);
+            });
         } else {
             const int do_norm = (ep_sz == 1) ? 1 : 0;
             rt->launch(k_moe_reduce_rmsnorm, (uint32_t)M, 1, 1, 256, 1, 1,
@@ -5232,7 +5270,7 @@ struct NemoChonkModel::Impl {
         // AND fused TP2 P2P AllReduce + Wide Residual (-72 launches/tok on decode/verify, 100% bit-exact ndiff=0)!
         bool next_inputs_ready = false;
         const bool use_wy_gdp = (M >= 32) && !do_verify_snap && (s_wy_w != nullptr) && !env_flag_on("XE_NC_SCALAR_GDP");
-        const bool fuse_tp2_wide = (tp_size() > 1 && opt.ep_peer != nullptr && opt.ep_peer->p2p &&
+        const bool fuse_tp2_wide = (tp_size() > 1 && opt.ep_peer != nullptr && (opt.ep_peer->p2p || tp2_relay_fused()) &&
                                     M <= kDsv41EpSmallMaxRows && (D % 8 == 0) && be == cfg.num_blocks());
         const int tp_slot_bf16_stride = (int)(tp_slot_bytes / sizeof(uint16_t));
         for (size_t bi = 0; bi < blocks.size(); ++bi) {
@@ -5284,8 +5322,7 @@ struct NemoChonkModel::Impl {
                 rt->ccs_barrier_signal(rt->copy_event(2));
             }
 
-            const char* i8_env_ov = std::getenv("XE_NC_TP_I8_AR");
-            const bool i8_ar_on = (i8_env_ov == nullptr || !*i8_env_ov) ? true : (std::string(i8_env_ov) != "0" && std::string(i8_env_ov) != "off");
+            const bool i8_ar_on = nc_tp_i8_collectives(std::getenv("XE_NC_TP_I8_AR"), opt.tp_collective_i8);
             const bool overlap_bcs_ar = (sp.ffn == NemoChonkFfnKind::ShortcutMoe) && !fuse_tp2_wide && i8_ar_on &&
                                         tp_size() > 1 && opt.ep_peer != nullptr && opt.ep_peer->p2p &&
                                         b.moe.resident && b.moe.local_E <= 512 && rt->has_copy_engine() &&
@@ -5434,14 +5471,15 @@ struct NemoChonkModel::Impl {
                     auto& nb = blocks[bi + 1];
                     if (nb.spec.ffn == NemoChonkFfnKind::ShortcutMoe) {
                         if (fuse_tp2_wide) {
-                            ++tp_epoch;
-                            rt->launch(k_tp2_ar_wide_write_read2_rmsnorm, (uint32_t)M, 1, 1, 256, 1, 1,
-                                       s_streams, upd, ext, w_logit, ret_logit,
-                                       nb.attn_read_logit, nb.attn_norm_w, s_x,
-                                       nb.moe.sc_read_logit, nb.moe.sc_pre_norm_w, s_sc_x,
-                                       tp_peer_bufs_dev, tp_peer_flags_dev, tp_sync_dev,
-                                       tp_rank(), D, tp_slot_bf16_stride,
-                                       cfg.wide_residual_max_forget, cfg.norm_eps, has_ext);
+                            tp2_fused(tp_rank(), (size_t)M * (size_t)D * 2, [&](int rk_mode) {
+                                rt->launch(k_tp2_ar_wide_write_read2_rmsnorm, (uint32_t)M, 1, 1, 256, 1, 1,
+                                           s_streams, upd, ext, w_logit, ret_logit,
+                                           nb.attn_read_logit, nb.attn_norm_w, s_x,
+                                           nb.moe.sc_read_logit, nb.moe.sc_pre_norm_w, s_sc_x,
+                                           tp_peer_bufs_dev, tp_peer_flags_dev, tp_sync_dev,
+                                           rk_mode, D, tp_slot_bf16_stride,
+                                           cfg.wide_residual_max_forget, cfg.norm_eps, has_ext);
+                            });
                         } else {
                             rt->launch(k_wide_write_read2_rmsnorm, (uint32_t)M, 1, 1, 256, 1, 1,
                                        s_streams, upd, ext, w_logit, ret_logit,
@@ -5451,13 +5489,14 @@ struct NemoChonkModel::Impl {
                         }
                     } else {
                         if (fuse_tp2_wide) {
-                            ++tp_epoch;
-                            rt->launch(k_tp2_ar_wide_write_read_rmsnorm, (uint32_t)M, 1, 1, 256, 1, 1,
-                                       s_streams, upd, ext, w_logit, ret_logit,
-                                       nb.attn_read_logit, nb.attn_norm_w, s_x,
-                                       tp_peer_bufs_dev, tp_peer_flags_dev, tp_sync_dev,
-                                       tp_rank(), D, tp_slot_bf16_stride,
-                                       cfg.wide_residual_max_forget, cfg.norm_eps, has_ext);
+                            tp2_fused(tp_rank(), (size_t)M * (size_t)D * 2, [&](int rk_mode) {
+                                rt->launch(k_tp2_ar_wide_write_read_rmsnorm, (uint32_t)M, 1, 1, 256, 1, 1,
+                                           s_streams, upd, ext, w_logit, ret_logit,
+                                           nb.attn_read_logit, nb.attn_norm_w, s_x,
+                                           tp_peer_bufs_dev, tp_peer_flags_dev, tp_sync_dev,
+                                           rk_mode, D, tp_slot_bf16_stride,
+                                           cfg.wide_residual_max_forget, cfg.norm_eps, has_ext);
+                            });
                         } else {
                             rt->launch(k_wide_write_read_rmsnorm, (uint32_t)M, 1, 1, 256, 1, 1,
                                        s_streams, upd, ext, w_logit, ret_logit,
@@ -5468,13 +5507,14 @@ struct NemoChonkModel::Impl {
                     next_inputs_ready = true;
                 } else if (be == cfg.num_blocks()) {
                     if (fuse_tp2_wide) {
-                        ++tp_epoch;
-                        rt->launch(k_tp2_ar_wide_write_read_rmsnorm, (uint32_t)M, 1, 1, 256, 1, 1,
-                                   s_streams, upd, ext, w_logit, ret_logit,
-                                   final_read_logit, final_norm_w, s_x,
-                                   tp_peer_bufs_dev, tp_peer_flags_dev, tp_sync_dev,
-                                   tp_rank(), D, tp_slot_bf16_stride,
-                                   cfg.wide_residual_max_forget, cfg.norm_eps, has_ext);
+                        tp2_fused(tp_rank(), (size_t)M * (size_t)D * 2, [&](int rk_mode) {
+                            rt->launch(k_tp2_ar_wide_write_read_rmsnorm, (uint32_t)M, 1, 1, 256, 1, 1,
+                                       s_streams, upd, ext, w_logit, ret_logit,
+                                       final_read_logit, final_norm_w, s_x,
+                                       tp_peer_bufs_dev, tp_peer_flags_dev, tp_sync_dev,
+                                       rk_mode, D, tp_slot_bf16_stride,
+                                       cfg.wide_residual_max_forget, cfg.norm_eps, has_ext);
+                        });
                     } else {
                         rt->launch(k_wide_write_read_rmsnorm, (uint32_t)M, 1, 1, 256, 1, 1,
                                    s_streams, upd, ext, w_logit, ret_logit,
@@ -5495,14 +5535,15 @@ struct NemoChonkModel::Impl {
                 emit_block_end_write(s_mixer_out, s_mixer_out, b.attn_write_logit, b.attn_ret_logit, 0);
             } else if (sp.ffn == NemoChonkFfnKind::Dense) {
                 if (fuse_tp2_wide) {
-                    ++tp_epoch;
-                    rt->launch(k_tp2_ar_wide_write_read_rmsnorm, (uint32_t)M, 1, 1, 256, 1, 1,
-                               s_streams, s_mixer_out, s_mixer_out,
-                               b.attn_write_logit, b.attn_ret_logit,
-                               b.dense_ffn.ffn_read_logit, b.dense_ffn.ffn_norm_w, s_x,
-                               tp_peer_bufs_dev, tp_peer_flags_dev, tp_sync_dev,
-                               tp_rank(), D, tp_slot_bf16_stride,
-                               cfg.wide_residual_max_forget, cfg.norm_eps, 0);
+                    tp2_fused(tp_rank(), (size_t)M * (size_t)D * 2, [&](int rk_mode) {
+                        rt->launch(k_tp2_ar_wide_write_read_rmsnorm, (uint32_t)M, 1, 1, 256, 1, 1,
+                                   s_streams, s_mixer_out, s_mixer_out,
+                                   b.attn_write_logit, b.attn_ret_logit,
+                                   b.dense_ffn.ffn_read_logit, b.dense_ffn.ffn_norm_w, s_x,
+                                   tp_peer_bufs_dev, tp_peer_flags_dev, tp_sync_dev,
+                                   rk_mode, D, tp_slot_bf16_stride,
+                                   cfg.wide_residual_max_forget, cfg.norm_eps, 0);
+                    });
                 } else {
                     rt->launch(k_wide_write_read_rmsnorm, (uint32_t)M, 1, 1, 256, 1, 1,
                                s_streams, s_mixer_out, s_mixer_out,
@@ -5715,7 +5756,8 @@ struct NemoChonkModel::Impl {
                     tp2_allreduce_bf16(M, D, s_ffn_out);
                     emit_block_end_write(s_ffn_out, s_shared_out, moe.ffn_write_logit, moe.ffn_ret_logit, 0);
                 }
-            } else if (fuse_tp2_wide && b.moe.resident && M <= kDsv41EpSmallMaxRows && (!x3 || M <= 4) &&
+            } else if (fuse_tp2_wide && tp2_single_barrier_ok() && b.moe.resident && M <= kDsv41EpSmallMaxRows &&
+                       (!x3 || M <= 4) &&
                        k_tp2_ar_mix_moe_wide_read != nullptr && !env_flag_on("XE_NC_NO_SINGLE_BARRIER_MOE")) {
                 // SINGLE-BARRIER COMBINED MIXER + SHORTCUT-MoE DECODE/VERIFY (100% bit-exact ndiff=0!):
                 // Runs routed MoE (s_sc_x -> y_k) BEFORE any P2P barrier, then exchanges BOTH s_mixer_out [M, D]
@@ -5762,16 +5804,17 @@ struct NemoChonkModel::Impl {
                     });
 
                 // ONE SINGLE P2P BARRIER for BOTH s_mixer_out [M, D] AND s_moe_lat [M, L]!
-                ++tp_epoch;
                 const int lat_boff = (int)((((size_t)M * (size_t)D * 2ULL) + 63ULL) & ~63ULL);
-                rt->launch(k_tp2_ar_mix_moe_wide_read, (uint32_t)M, 1, 1, 256, 1, 1,
-                           s_streams, s_mixer_out,
-                           b.attn_write_logit, b.attn_ret_logit,
-                           moe.ffn_read_logit, moe.ffn_norm_w, s_x,
-                           s_moe_y, s_moe_w, s_moe_ids, moe.latent_norm_w, s_moe_lat_bf16,
-                           tp_peer_bufs_dev, tp_peer_flags_dev, tp_sync_dev,
-                           rk, M, D, L, TK, (int)tp_slot_bytes, lat_boff,
-                           cfg.wide_residual_max_forget, cfg.norm_eps);
+                tp2_fused(rk, (size_t)lat_boff + (size_t)M * (size_t)L * sizeof(float), [&](int rk_mode) {
+                    rt->launch(k_tp2_ar_mix_moe_wide_read, (uint32_t)M, 1, 1, 256, 1, 1,
+                               s_streams, s_mixer_out,
+                               b.attn_write_logit, b.attn_ret_logit,
+                               moe.ffn_read_logit, moe.ffn_norm_w, s_x,
+                               s_moe_y, s_moe_w, s_moe_ids, moe.latent_norm_w, s_moe_lat_bf16,
+                               tp_peer_bufs_dev, tp_peer_flags_dev, tp_sync_dev,
+                               rk_mode, M, D, L, TK, (int)tp_slot_bytes, lat_boff,
+                               cfg.wide_residual_max_forget, cfg.norm_eps);
+                });
 
                 // Shared expert (from s_x) + up_proj (from s_moe_lat_bf16) -> 1 final fused P2P barrier!
                 run_linear(moe.shared_w1, s_x, s_shared_h, M, D, I_sh, 0, false, sp.block_idx, "moe_sh_w1");
@@ -5786,14 +5829,15 @@ struct NemoChonkModel::Impl {
                 emit_block_end_write(s_ffn_out, s_shared_out, moe.ffn_write_logit, moe.ffn_ret_logit, 1);
             } else {
                 if (fuse_tp2_wide) {
-                    ++tp_epoch;
-                    rt->launch(k_tp2_ar_wide_write_read_rmsnorm, (uint32_t)M, 1, 1, 256, 1, 1,
-                               s_streams, s_mixer_out, s_mixer_out,
-                               b.attn_write_logit, b.attn_ret_logit,
-                               b.moe.ffn_read_logit, b.moe.ffn_norm_w, s_x,
-                               tp_peer_bufs_dev, tp_peer_flags_dev, tp_sync_dev,
-                               tp_rank(), D, tp_slot_bf16_stride,
-                               cfg.wide_residual_max_forget, cfg.norm_eps, 0);
+                    tp2_fused(tp_rank(), (size_t)M * (size_t)D * 2, [&](int rk_mode) {
+                        rt->launch(k_tp2_ar_wide_write_read_rmsnorm, (uint32_t)M, 1, 1, 256, 1, 1,
+                                   s_streams, s_mixer_out, s_mixer_out,
+                                   b.attn_write_logit, b.attn_ret_logit,
+                                   b.moe.ffn_read_logit, b.moe.ffn_norm_w, s_x,
+                                   tp_peer_bufs_dev, tp_peer_flags_dev, tp_sync_dev,
+                                   rk_mode, D, tp_slot_bf16_stride,
+                                   cfg.wide_residual_max_forget, cfg.norm_eps, 0);
+                    });
                 } else {
                     rt->launch(k_wide_write_read_rmsnorm, (uint32_t)M, 1, 1, 256, 1, 1,
                                s_streams, s_mixer_out, s_mixer_out,
@@ -7983,10 +8027,19 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
         d.tp_epoch = 0;
         if (!opt.ep_peer->p2p) {
             d.tp_host_buf = rt.alloc_host(d.tp_slot_bytes, 4096);
+            if (tp > 1) {
+                uint64_t tab[2];
+                tab[ep_rk] = reinterpret_cast<uint64_t>(d.tp_recv_dev);
+                tab[1 - ep_rk] = reinterpret_cast<uint64_t>(d.tp_recv_dev) + d.tp2_relay_outbox_off();
+                L0Runtime::DmaUnwindGuard guard(rt);
+                rt.h2d(d.tp_peer_bufs_dev, tab, sizeof(tab));
+                rt.sync();
+            }
         }
         opt.ep_peer->rank_recv[ep_rk] = d.tp_recv_dev;
         opt.ep_peer->rank_flags[ep_rk] = d.tp_flags_dev;
         opt.ep_peer->rank_host[ep_rk] = d.tp_host_buf;
+        opt.ep_peer->experts_resident[ep_rk] = all_resident;
     }
 
     // 10. Allocate baseline decode/verify scratch & pinned embed/pos/readback staging
