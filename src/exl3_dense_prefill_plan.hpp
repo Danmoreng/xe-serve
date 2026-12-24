@@ -44,6 +44,9 @@ inline constexpr size_t kExl3DpStripBytesMax = 40u << 20;
 
 inline constexpr size_t exl3_dp_default_max_strip_bytes(uint32_t device_id, size_t l2_cache_bytes) noexcept {
     if (!l2_cache_bytes) {
+        if ((device_id & 0xFFE0u) == 0x64A0u || (device_id & 0xFFC0u) == 0xB080u) {
+            return 4u << 20;  // Lunar Lake / Panther Lake iGPU conservative fallback (when NEO reports no L2)
+        }
         switch (device_id) {
             case 0xE212: return 2u << 20;  // B50
             case 0xE20B: case 0xE20C: case 0xE211: return 9u << 20;  // B570/B580/B60

@@ -6,7 +6,7 @@
 //   qwen4_fwht128_bf16 (K = H) -> nh_moe_x4_up_relu2_prerot -> qwen4_fwht128_bf16 (K = Ip) -> qwen4_moe_x4_down_red_prerot
 // and the prompt-chunk chain (pairs sorted by expert into 16-pair tiles; sorted rows checked in pair order via InvPerm):
 //   qwen4_moe_bucket_slm_hist/scatter -> nh_pf_moe_x4_up_relu2_xmx_t64 -> qwen4_fwht128_bf16 -> nh_pf_moe_x4_down_xmx_t64
-//   -> nh_moe_reduce_sorted_bf16
+//   -> nh_moe_reduce_rows128_bf16
 // Synthetic random weights, no checkpoint needed. Each kernel is checked on its own GPU input against a double-precision
 // CPU reference. The FP32 accumulation on the GPU is allowed to differ from the double value by at most
 // 1e-5 x the absolute-term sum of that dot product; every output must be the BF16 rounding of some value in that
@@ -153,7 +153,7 @@ int main(int argc, char** argv) {
     auto mod_pf = rt.load_module(kdir, "qwen4_moe_kernels");  // 256-GRF build: the prompt-chunk expert tiles
     ze_kernel_handle_t k_up_t = rt.get_kernel(mod_pf, "nh_pf_moe_x4_up_relu2_xmx_t64");
     ze_kernel_handle_t k_down_t = rt.get_kernel(mod_pf, "nh_pf_moe_x4_down_xmx_t64");
-    ze_kernel_handle_t k_red = rt.get_kernel(mod, "nh_moe_reduce_sorted_bf16");
+    ze_kernel_handle_t k_red = rt.get_kernel(mod, "nh_moe_reduce_rows128_bf16");
     std::printf("device %d, kernels from %s\n", dev, kdir.c_str());
 
     constexpr int H = 2688, I = 1856, Ip = 1920, E = 128, TOPK = 6, MMAX = 16;
@@ -245,7 +245,7 @@ int main(int argc, char** argv) {
         rt.launch(k_fwht, (uint32_t)(Ip / 128), (uint32_t)P, 1u, 16u, 1u, 1u, dAct, dSIp, dActR, Ip);
         rt.launch(k_down_t, (uint32_t)((H + 255) / 256), (uint32_t)(P / kTile + E + 1), 1u, 64u, 1u, 1u, dActR, dWd, dUd, dDd,
                   dTiles, dNT, dY, H, Ip, E);
-        rt.launch(k_red, (uint32_t)((H + 255) / 256), (uint32_t)M, 1u, 256u, 1u, 1u, dY, dInv, dIds, dW, dSh, dOnes, dOut,
+        rt.launch(k_red, (uint32_t)((H + 1023) / 1024), (uint32_t)M, 1u, 128u, 1u, 1u, dY, dInv, dIds, dW, dSh, dOnes, dOut,
                   H, TOPK, E);
         Run r;
         r.xr = d.down<uint16_t>(dXr, (size_t)M * H);
@@ -353,6 +353,70 @@ int main(int argc, char** argv) {
         const Run g0 = run_grouped(2, std::vector<int>(ids.begin(), ids.begin() + 2 * TOPK));
         CHECK(gi.out == g0.out, "grouped: invalid expert ids must contribute exactly zero");
         rt.h2d(dW, wts.data(), wts.size() * 4); rt.sync();
+    }
+
+    // 4c. W4A8 prompt chain (INT8 activations): fused_fwht128_actq -> qwen4_moe_gather_i8 -> qwen4_moe_w4a8_dpas_tile256
+    //     -> nh_moe_relu2_had128_actq8 -> tile256 -> reduce, over 128-pair tiles.
+    {
+        auto mod_hf = rt.load_module(kdir, "hf_int4_kernels_decode128");
+        ze_kernel_handle_t k_actq = rt.get_kernel(mod_hf, "fused_fwht128_actq");
+        ze_kernel_handle_t k_gather = rt.get_kernel(mod, "qwen4_moe_gather_i8");
+        ze_kernel_handle_t k_t256 = rt.get_kernel(mod_pf, "qwen4_moe_w4a8_dpas_tile256_bf16");
+        ze_kernel_handle_t k_rq = rt.get_kernel(mod, "nh_moe_relu2_had128_actq8");
+        ze_kernel_handle_t k_relu2 = rt.get_kernel(rt.load_module(kdir, "xe2_ops"), "nh_relu2_bf16");
+        void* none = nullptr;
+        void* dXi = d.alloc((size_t)MMAX * H); void* dSx = d.alloc(MMAX * 4);
+        void* dGi = d.alloc((size_t)P * H); void* dGs = d.alloc(P * 4);
+        void* dUp = d.alloc((size_t)P * I * 2); void* dAi = d.alloc((size_t)P * Ip); void* dAs = d.alloc(P * 4);
+        const uint32_t tiles = (uint32_t)(P / 128 + E + 1);
+        rt.h2d(dIds, ids.data(), (size_t)P * 4); rt.sync();
+        rt.launch(k_hist, 1u, 1u, 1u, 256u, 1u, 1u, dIds, dCnt, E, P);
+        rt.launch(k_scat, 1u, 1u, 1u, 256u, 1u, 1u, dIds, dCnt, dTiles, dNT, dPerm, dInv, E, P, 128);
+        rt.launch(k_actq, (uint32_t)MMAX, 1u, 1u, 256u, 1u, 1u, dX, dSH, dXi, dSx, H);
+        rt.launch(k_gather, (uint32_t)P, 1u, 1u, 16u, 1u, 1u, dXi, dSx, dPerm, dGi, dGs, H, TOPK);
+        rt.launch(k_t256, tiles * (uint32_t)((I + 255) / 256), 1u, 1u, 256u, 1u, 1u, dGi, dGs, dWu, dUu, dDu, none, none, dTiles, dNT,
+                  dUp, P, I, H, E);
+        rt.launch(k_rq, (uint32_t)P, 1u, 1u, 256u, 1u, 1u, dUp, dSIp, dAi, dAs, I, Ip);
+        rt.launch(k_t256, tiles * (uint32_t)((H + 255) / 256), 1u, 1u, 256u, 1u, 1u, dAi, dAs, dWd, dUd, dDd, none, none, dTiles, dNT,
+                  dY, P, H, Ip, E);
+        rt.launch(k_red, (uint32_t)((H + 1023) / 1024), (uint32_t)MMAX, 1u, 128u, 1u, 1u, dY, dInv, dIds, dW, dSh, dOnes, dOut,
+                  H, TOPK, E);
+        const auto xi = d.down<int8_t>(dXi, (size_t)MMAX * H);
+        const auto sx = d.down<float>(dSx, MMAX), as = d.down<float>(dAs, P);
+        const auto upo = d.down<uint16_t>(dUp, (size_t)P * I), yo = d.down<uint16_t>(dY, (size_t)P * H), out = d.down<uint16_t>(dOut, (size_t)MMAX * H);
+        const auto ai = d.down<int8_t>(dAi, (size_t)P * Ip);
+        const auto inv = d.down<int>(dInv, (size_t)P);
+        // Integer reference: the dot products are exact int32, so only the two scales and the BF16 rounding remain.
+        int bad_up = 0, bad_dn = 0;
+        for (int p = 0; p < P; ++p) {
+            const int e = ids[(size_t)p], q = inv[(size_t)p], m = p / TOPK;
+            for (int n = 0; n < I; ++n) {
+                int64_t t = 0;
+                for (int k = 0; k < H; ++k) t += (int64_t)xi[(size_t)m * H + k] * up.code(e, k, n);
+                const double r = (double)t * sx[(size_t)m] * up.d[(size_t)e * I + n], tau = 1e-6 * std::fabs(r);
+                bad_up += !bf16_in(bf2f(upo[(size_t)q * I + n]), r - tau, r + tau);
+            }
+            for (int n = 0; n < H; ++n) {
+                int64_t t = 0;
+                for (int k = 0; k < Ip; ++k) t += (int64_t)ai[(size_t)q * Ip + k] * dn.code(e, k, n);
+                const double r = (double)t * as[(size_t)q] * dn.d[(size_t)e * H + n], tau = 1e-6 * std::fabs(r);
+                bad_dn += !bf16_in(bf2f(yo[(size_t)q * H + n]), r - tau, r + tau);
+            }
+        }
+        CHECK(bad_up == 0, "w4a8 up: %d of %d outputs differ from the integer reference", bad_up, P * I);
+        CHECK(bad_dn == 0, "w4a8 down: %d of %d outputs differ from the integer reference", bad_dn, P * H);
+        // relu2 + pad + rotation + quantization: same bytes as nh_relu2_bf16 on host-padded rows -> fused_fwht128_actq.
+        std::vector<uint16_t> padded((size_t)P * Ip, 0);
+        for (int p = 0; p < P; ++p) std::copy_n(upo.begin() + (size_t)p * I, I, padded.begin() + (size_t)p * Ip);
+        void* dPad = d.up(padded); void* dRl = d.alloc((size_t)P * Ip * 2); void* dAi2 = d.alloc((size_t)P * Ip); void* dAs2 = d.alloc(P * 4);
+        rt.launch(k_relu2, (uint32_t)((Ip + 255) / 256), (uint32_t)P, 1u, 256u, 1u, 1u, dPad, dRl, Ip);
+        rt.launch(k_actq, (uint32_t)P, 1u, 1u, 256u, 1u, 1u, dRl, dSIp, dAi2, dAs2, Ip);
+        CHECK(ai == d.down<int8_t>(dAi2, (size_t)P * Ip) && as == d.down<float>(dAs2, P), "relu2 actq differs from the two-kernel chain");
+        double se = 0.0, sr = 0.0;
+        for (size_t i = 0; i < out.size(); ++i) { const double a = bf2f(out[i]), b = bf2f(big.out[i]); se += (a - b) * (a - b); sr += b * b; }
+        const double rel = std::sqrt(se / sr);
+        CHECK(rel > 0.0 && rel < 0.02, "w4a8 chain rel_l2 %.5f vs the BF16 chain", rel);
+        std::printf("  w4a8 chain P=%d: up/down equal the integer reference, rel_l2 %.5f vs the BF16 chain\n", P, rel);
     }
 
     // 5. Exact-row rule: every M in 1..16 reproduces the first M rows of the M = 16 batch bit for bit.

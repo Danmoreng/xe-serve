@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #include "nemochonk_vision.hpp"
+#include "nemochonk_exl3.hpp"
 #include "l0_runtime.hpp"
 #include "safetensors.hpp"
 #include "webp_dynload.hpp"
@@ -32,21 +33,42 @@ namespace {
 
 constexpr const char* kPatchConvKey = "vision_encoder.patch_conv.weight";
 
+constexpr const char* kHfPatchConvKey = "model.vision_tower.patch_conv.weight";
+
+// Convert one layer at a time into the existing BF16 upload buffers. The
+// text loader's virtual tensors retain views only while the store is alive.
+void add_exl3_vision(SafetensorsStore& st, const NcVisionConfig& c) {
+    const int D = c.hidden_size, I = c.intermediate_size, P = c.patch_size, T = c.text_dim;
+    auto plain = [&](const std::string& name, const std::string& hf, const std::vector<int64_t>& shape) {
+        if (st.get(hf).shape != shape) nc_exl3_fail("unexpected shape for " + hf);
+        nc_exl3_add_plain(st, name, hf, shape);
+    };
+    plain(kPatchConvKey, kHfPatchConvKey, {D, 3, P, P});
+    plain("vision_encoder.ln_pre.weight", "model.vision_tower.ln_pre.weight", {D});
+    const std::string proj = "model.multi_modal_projector.";
+    plain("pre_mm_projector_norm.weight", proj + "pre_mm_projector_norm.weight", {D});
+    plain("patch_merger.merging_layer.weight", proj + "patch_merger.weight", {D, 4 * D});
+    nc_exl3_add_linear(st, "vision_language_adapter.w_in", proj + "w_in", T, D);
+    nc_exl3_add_linear(st, "vision_language_adapter.w_out", proj + "w_out", T, T);
+    for (int l = 0; l < c.num_hidden_layers; ++l) {
+        const auto suffix = std::to_string(l) + ".";
+        const auto src = "model.vision_tower.layers." + suffix;
+        const auto dst = "vision_encoder.transformer.layers." + suffix;
+        for (const auto* norm : {"attention_norm.weight", "ffn_norm.weight"}) plain(dst + norm, src + norm, {D});
+        for (char q : std::string("qkvo")) {
+            nc_exl3_add_linear(st, dst + "attention.w" + q, src + "attention." + q + "_proj", D, D);
+        }
+        for (const auto* w : {"feed_forward.w1", "feed_forward.w3"}) nc_exl3_add_linear(st, dst + w, src + w, I, D);
+        nc_exl3_add_linear(st, dst + "feed_forward.w2", src + "feed_forward.w2", D, I);
+    }
+}
+
 uint32_t cdiv(int64_t a, int64_t b) { return (uint32_t)((a + b - 1) / b); }
 
 size_t num_elems(const TensorView& tv) {
     size_t n = 1;
     for (int64_t d : tv.shape) n *= (size_t)d;
     return n;
-}
-
-uint64_t fnv1a64(const uint8_t* p, size_t n) {
-    uint64_t h = 1469598103934665603ULL;
-    for (size_t i = 0; i < n; ++i) {
-        h ^= p[i];
-        h *= 1099511628211ULL;
-    }
-    return h;
 }
 
 struct DevBuf {
@@ -345,18 +367,26 @@ struct NemoChonkVisionEncoder::Impl {
 };
 
 bool NemoChonkVisionEncoder::has_vision_weights(const std::string& model_dir) {
-    if (!NcVisionConfig::declared_in(model_dir)) return false;
-    JsonVal idx;
-    if (NcVisionConfig::read_json(model_dir + "/consolidated.safetensors.index.json", idx) && idx.has("weight_map")) {
-        return idx.at("weight_map").has(kPatchConvKey);
+    JsonVal config, idx;
+    bool exl3;
+    if (!NcVisionConfig::read_config(model_dir, config, exl3)) return false;
+    const auto* key = exl3 ? kHfPatchConvKey : kPatchConvKey;
+    if (NcVisionConfig::read_json(model_dir + (exl3 ? "/model.safetensors.index.json" : "/consolidated.safetensors.index.json"), idx) && idx.has("weight_map")) {
+        return idx.at("weight_map").has(key);
     }
     try {
         SafetensorsStore st;
         st.open_dir(model_dir);
-        return st.has(kPatchConvKey);
+        return st.has(key);
     } catch (...) {
         return false;
     }
+}
+
+void NemoChonkVisionEncoder::validate_exl3(const std::string& model_dir, const NcVisionConfig& cfg) {
+    SafetensorsStore st;
+    st.open_dir(model_dir);
+    add_exl3_vision(st, cfg);
 }
 
 bool NemoChonkVisionEncoder::kernels_present(const std::string& kernel_dir) {
@@ -405,6 +435,7 @@ NemoChonkVisionEncoder::NemoChonkVisionEncoder(L0Runtime& rt, const std::string&
 
     SafetensorsStore st;
     st.open_dir(model_dir);
+    if (c.exl3) add_exl3_vision(st, c);
     const int64_t D = c.hidden_size, T = c.text_dim, P = c.patch_size;
 
     // Patch conv [D, 3, P, P] -> zero-padded [D, pad_k] for the XMX GEMM.
@@ -506,10 +537,7 @@ bool NemoChonkVisionEncoder::probe_image(const uint8_t* bytes, size_t len, int& 
                                          std::string& err) const {
     int w = 0, h = 0;
     if (!image_dims(bytes, len, w, h, err)) return false;
-    const auto [cols, rows] = ncv::image_token_grid(w, h, impl_->cfg);
-    grid_h = rows * impl_->cfg.spatial_merge_size;
-    grid_w = cols * impl_->cfg.spatial_merge_size;
-    num_tokens = rows * cols;
+    ncv::request_grid(w, h, impl_->cfg, grid_h, grid_w, num_tokens);
     return true;
 }
 
@@ -520,7 +548,6 @@ Qwen4ImageCache::Stats NemoChonkVisionEncoder::image_cache_stats() const {
 NcImageEmbeds NemoChonkVisionEncoder::encode_image(const uint8_t* bytes, size_t len) {
     if (!bytes || len == 0 || len > (size_t)INT32_MAX) throw std::runtime_error("NemoChonkVision: empty image buffer");
     const auto digest = sha256_bytes({bytes, len});
-    const auto hash = fnv1a64(bytes, len); // Preserve the existing prefix-cache identity.
     auto reuse = [&](Qwen4ImageCache::Embeddings embeds) {
         int w = 0, h = 0;
         std::string err;
@@ -529,7 +556,7 @@ NcImageEmbeds NemoChonkVisionEncoder::encode_image(const uint8_t* bytes, size_t 
         if (embeds->size() != (size_t)rows * cols * impl_->cfg.text_dim) {
             throw std::runtime_error("NemoChonkVision: inconsistent cached image geometry");
         }
-        return NcImageEmbeds{cols, rows, hash, std::move(embeds)};
+        return NcImageEmbeds{cols, rows, std::move(embeds)};
     };
     if (auto hit = impl_->cache.find(digest)) return reuse(std::move(hit));
 
@@ -544,7 +571,7 @@ NcImageEmbeds NemoChonkVisionEncoder::encode_image(const uint8_t* bytes, size_t 
     auto embeds = std::make_shared<std::vector<uint16_t>>();
     impl_->forward(pp, *embeds);
     impl_->cache.remember(digest, embeds);
-    return {pp.cols, pp.rows, hash, std::move(embeds)};
+    return {pp.cols, pp.rows, std::move(embeds)};
 }
 
 } // namespace xe2

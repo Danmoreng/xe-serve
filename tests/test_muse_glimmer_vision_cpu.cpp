@@ -8,10 +8,14 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <numeric>
 #include <stdexcept>
 #include <utility>
 #include <vector>
+
+#include <unistd.h>
 
 using namespace xe2;
 
@@ -469,7 +473,82 @@ static void test_reference_dequant_and_pixel_shuffle() {
     std::printf("[PASS] reference int4_affine / int8_symmetric dequant & 2x2 pixel_shuffle\n");
 }
 
+static void test_cache_key_prompt() {
+    using xe2::muse_vision::cache_key_prompt;
+    constexpr int P = 7;  // <|patch|>
+    // text(3) + image A(4 patches) + text(2) + image B(3 patches) + text(1)
+    const std::vector<int> prompt = {11, 12, 13, P, P, P, P, 21, 22, P, P, P, 31};
+    const std::vector<std::pair<int, int>> spans = {{3, 4}, {9, 3}};
+    const uint64_t hA = 0x0123456789abcdefULL, hB = 0xfedcba9876543210ULL, hC = 0x0123456789abcdeeULL;
+
+    const auto k1 = cache_key_prompt(prompt, spans, {hA, hB});
+    const auto k2 = cache_key_prompt(prompt, spans, {hA, hB});
+    assert(k1 == k2);  // deterministic
+    assert(k1.size() == prompt.size());
+    // Text IDs kept, image IDs negative.
+    for (int i : {0, 1, 2, 7, 8, 12}) assert(k1[(size_t)i] == prompt[(size_t)i]);
+    for (int i : {3, 4, 5, 6, 9, 10, 11}) assert(k1[(size_t)i] < 0);
+    // Patch index is part of the key.
+    assert(k1[3] != k1[4] && k1[4] != k1[5] && k1[5] != k1[6]);
+
+    // A different image diverges at its first patch.
+    const auto k3 = cache_key_prompt(prompt, spans, {hC, hB});
+    size_t lcp = 0;
+    while (lcp < k1.size() && k1[lcp] == k3[lcp]) ++lcp;
+    assert(lcp == 3);
+    // Changing the second image keeps the first reusable.
+    const auto k4 = cache_key_prompt(prompt, spans, {hA, hC});
+    lcp = 0;
+    while (lcp < k1.size() && k1[lcp] == k4[lcp]) ++lcp;
+    assert(lcp == 9);
+    // Swapped images give a different key.
+    assert(cache_key_prompt(prompt, spans, {hB, hA}) != k1);
+
+    // No images: key == prompt.
+    assert(cache_key_prompt({1, 2, 3}, {}, {}) == std::vector<int>({1, 2, 3}));
+
+    // Fail closed on bad inputs.
+    bool threw = false;
+    try { (void)cache_key_prompt(prompt, spans, {hA}); } catch (const std::invalid_argument&) { threw = true; }
+    assert(threw);
+    threw = false;
+    try { (void)cache_key_prompt(prompt, {{11, 4}}, {hA}); } catch (const std::invalid_argument&) { threw = true; }
+    assert(threw);
+
+    std::printf("[PASS] image-keyed prefix-cache identity (cache_key_prompt)\n");
+}
+
 } // namespace
+
+static void test_vision_weight_formats() {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / ("xe_muse_vision_" + std::to_string(::getpid()));
+    fs::create_directories(dir);
+    const std::string q = "model.vision_tower.layers.0.attn.q_proj";
+    auto detected = [&](const std::vector<std::string>& qproj_suffixes, bool text_only = false) {
+        std::ofstream(dir / "config.json") << "{\"language_model_only\": " << (text_only ? "true" : "false")
+                                           << ", \"vision_config\": {}}";
+        std::string map = "\"model.vision_tower.patch_embedder.patch_embedding.weight\": \"a.safetensors\"";
+        for (const auto& x : qproj_suffixes) map += ", \"" + q + x + "\": \"a.safetensors\"";
+        std::ofstream(dir / "model.safetensors.index.json") << "{\"weight_map\": {" << map << "}}";
+        return MuseGlimmerVisionEncoder::has_vision_weights(dir.string());
+    };
+    const bool ok = detected({".weight"}) && detected({".weight_packed"}) &&
+                    detected({".trellis", ".suh", ".svh", ".mul1"}) &&
+                    !detected({".trellis", ".suh", ".svh", ".mcg"}) && // unsupported codebook: text-only
+                    !detected({}) && !detected({".weight"}, /*text_only=*/true);
+    fs::remove_all(dir);
+    if (!ok) throw std::runtime_error("vision weight format detection");
+
+    VisionResidencyInput in;
+    in.weights_found = in.model_supports_vision = true;
+    in.model_type = "muse_glimmer";
+    if (resolve_vision_residency(in) != VisionWeightResidency::Auto) throw std::runtime_error("default residency");
+    in.flag_given = true;
+    in.flag_value = "ram";
+    if (resolve_vision_residency(in) != VisionWeightResidency::HostRam) throw std::runtime_error("ram residency");
+    std::printf("[PASS] vision weight formats (BF16, INT4, EXL3 mul1) & residency\n");
+}
 
 int main() {
     test_public_types_and_fnv1a();
@@ -480,6 +559,8 @@ int main() {
     test_window_index();
     test_vision_rope_cos_sin();
     test_reference_dequant_and_pixel_shuffle();
+    test_cache_key_prompt();
+    test_vision_weight_formats();
     std::printf("ALL MUSE GLIMMER VISION CPU TESTS PASSED!\n");
     return 0;
 }

@@ -167,8 +167,10 @@ struct Exl3Kernels {
     Exl3DecSk sk;
 
     void load(L0Runtime& rt, const std::string& kernel_dir) {
-        mod = rt.load_module(kernel_dir, "qwen4_exl3");
-        mod128 = rt.load_module(kernel_dir, "qwen4_exl3_decode128");
+        mod = rt.load_module(kernel_dir, "qwen4_exl3",
+                             "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread");
+        mod128 = rt.load_module(kernel_dir, "qwen4_exl3_decode128",
+                                "-cl-std=CL3.0 -cl-mad-enable");
         for (size_t i = 0; i < dec.size(); ++i) {
             const std::string suf = std::to_string(kExl3AllBits2[i]);
             dec[i] = rt.try_get_kernel(mod128, "exl3_mul1_dense_dec_b" + suf);
@@ -666,6 +668,9 @@ struct Glm5NextModel::Impl {
         ze_kernel_handle_t fp8_linear_small = nullptr;
         ze_kernel_handle_t fp8_linear = nullptr;
         ze_kernel_handle_t fp8_xmx = nullptr;
+        ze_kernel_handle_t fp8_xmx_grouped = nullptr;
+        ze_kernel_handle_t gather_rows = nullptr;
+        ze_kernel_handle_t moe_accum_pair_rows = nullptr;
         ze_kernel_handle_t router_topk_small = nullptr;
         ze_kernel_handle_t router_topk = nullptr;
         ze_kernel_handle_t router_topk_par_small = nullptr;
@@ -1044,6 +1049,7 @@ struct Glm5NextModel::Impl {
     bool log_stats = false;
     bool decode128_enable_ = true;
     bool fp8_xmx_enable_ = true;
+    bool fp8_grouped_enable_ = true;
     int fp8_xmx_min_m_ = 17;
     int mla_xmx_min_m_ = kGlm5MlaXmxDefaultMinM;
     uint32_t arg_rebind_mask_ = 0;
@@ -1333,6 +1339,9 @@ struct Glm5NextModel::Impl {
         k_.fp8_linear_small = kg128("glm5_fp8w128_linear_bf16");
         k_.fp8_linear = kg("glm5_fp8w128_linear_bf16");
         k_.fp8_xmx = kg128_try("glm5_fp8w128_xmx_bf16");
+        k_.fp8_xmx_grouped = kg128_try("glm5_fp8w128_xmx_grouped_bf16");
+        k_.gather_rows = kd128("dsv41_gather_rows_bf16");
+        k_.moe_accum_pair_rows = kg128_try("glm5_moe_accum_pair_rows_bf16");
         k_.router_topk_small = kg128("glm5_router_topk_sigmoid");
         k_.router_topk = kg("glm5_router_topk_sigmoid");
         k_.router_topk_par_small = kg128_try("glm5_router_topk_sigmoid_par");
@@ -3533,7 +3542,9 @@ struct Glm5NextModel::Impl {
                                          cfg.attention_heads * cfg.qk_head_dim});
         // EXL3 projections are only ever launched for at most a strip of rows (whole-chunk calls are BF16).
         exl3_a_elems = (size_t)std::min(M, kLayerStripRows) * (size_t)max_exl3_k;
-        pre_wq_bytes = grouped ? (size_t)moe_strip_item_cap() * (size_t)H * (size_t)cfg.moe_intermediate : 0;
+        pre_wq_bytes = grouped ? (exl3 ? (size_t)moe_strip_item_cap() * (size_t)H * (size_t)cfg.moe_intermediate
+                                       : (size_t)kMoeMaxPairs * (size_t)H * 2)
+                               : 0;
         pre_tab_dev_cap_ = grouped ? prefill_tab_cap(M) : 0;
         pre_pairs_cap_ = grouped ? (size_t)M * (size_t)cfg.experts_per_token : 0;
         x_hc_bytes_ = plan.regions[kGabXhc].bytes;
@@ -3909,10 +3920,14 @@ struct Glm5NextModel::Impl {
         model_dir_ = model_dir;
         st.open_dir(model_dir);
         exl3 = cfg.quant == Glm5QuantKind::Exl3Mul1;
-        mod_glm = rt.load_module(opt.kernel_dir, "glm5_next_ops");
-        mod_glm128 = rt.load_module(opt.kernel_dir, "glm5_next_ops_decode128");
-        mod_ds = rt.load_module(opt.kernel_dir, "deepseek_v41_ops");
-        mod_ds128 = rt.load_module(opt.kernel_dir, "deepseek_v41_ops_decode128");
+        mod_glm = rt.load_module(opt.kernel_dir, "glm5_next_ops",
+                                 "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
+        mod_glm128 = rt.load_module(opt.kernel_dir, "glm5_next_ops_decode128",
+                                    "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt");
+        mod_ds = rt.load_module(opt.kernel_dir, "deepseek_v41_ops",
+                                "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
+        mod_ds128 = rt.load_module(opt.kernel_dir, "deepseek_v41_ops_decode128",
+                                   "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt");
         if (const char* pd = std::getenv("XE_EXL3_PREFILL_DTYPE")) {
             if (pd[0] != '\0') {
                 const std::string v(pd);
@@ -3949,6 +3964,7 @@ struct Glm5NextModel::Impl {
         mla_vnni_enable_ = env_flag("XE_GLM5_MLA_VNNI", true);
         decode128_enable_ = env_flag("XE_GLM5_DECODE128", true);
         fp8_xmx_enable_ = env_flag("XE_GLM5_FP8_XMX", true);
+        fp8_grouped_enable_ = env_flag("XE_GLM5_FP8_GROUPED", true);
         auto env_int_range = [](const char* name, int def, int lo, int hi) {
             const char* v = std::getenv(name);
             if (!v || v[0] == '\0') return def;
@@ -4018,6 +4034,13 @@ struct Glm5NextModel::Impl {
             if (all_ok && k_.swiglu && k_.moe_accum_block && k_.moe_finish_bf16) {
                 grouped_prefill_ok_ = true;
             }
+        } else if (!exl3 && fp8_xmx_enable_ && fp8_grouped_enable_ &&
+                   (cfg.hidden % 128 == 0) && (cfg.moe_intermediate % 128 == 0) &&
+                   k_.fp8_xmx_grouped && k_.gather_rows && k_.moe_accum_pair_rows &&
+                   k_.swiglu && k_.moe_finish_shared) {
+            // pre_wq is FP8-dead scratch in this path; the grouped arena sizes it as the
+            // [kMoeMaxPairs,H] BF16 down-projection output slab.
+            grouped_prefill_ok_ = true;
         }
         // Compact-arena safety net: verify up front that every sparse layer of this stage runs the grouped path for
         // ANY router output, so the aliased Compact arena can never drop into the per-expert path mid-call (whose
@@ -4701,6 +4724,186 @@ struct Glm5NextModel::Impl {
         return true;
     }
 
+    // Grouped routed-expert compute for native FP8 checkpoints. Pairs are counting-sorted once on the host,
+    // their token rows are gathered on the GPU into contiguous pair-major scratch, and every projection runs as
+    // one multi-tile XMX launch per slab batch. The FP8 path keeps the router weight in the final accumulation
+    // (unlike the EXL3 rotated-input path), so the small helper remains exactly the same elementwise swiglu.
+    bool sparse_mlp_grouped_fp8(int layer, const void* x, void* out, int M, const int32_t* ids_h, const float* w_h) {
+        if (exl3 || !grouped_prefill_ok_ || !scratch_has_grouped_ || pre_q8 == nullptr || pre_gp == nullptr ||
+            pre_up == nullptr || pre_a_g == nullptr || pre_wq == nullptr || pre_tok == nullptr || pre_pw == nullptr ||
+            pre_tab == nullptr) {
+            return false;
+        }
+        const int topk = cfg.experts_per_token;
+        const int P = M * topk;
+        const int E = cfg.routed_experts;
+        const int H = cfg.hidden, I = cfg.moe_intermediate;
+        if ((size_t)P > pre_pairs_cap_ || pre_tok_h == nullptr || pre_pw_h == nullptr || pre_tab_h == nullptr) {
+            return false;
+        }
+
+        moe_cnt_.assign((size_t)E, 0);
+        moe_flat_.resize((size_t)P);
+        for (int p = 0; p < P; ++p) {
+            const int e = ids_h[p];
+            need(e >= 0 && e < E, "router id outside expert range");
+            if (ep_layer() && !dsv41_ep_owns(e, ep_rank_, ep_size_)) continue;
+            ++moe_cnt_[(size_t)e];
+        }
+        moe_off_.resize((size_t)E + 1);
+        moe_off_[0] = 0;
+        for (int e = 0; e < E; ++e) moe_off_[(size_t)e + 1] = moe_off_[(size_t)e] + moe_cnt_[(size_t)e];
+        moe_cur_.resize((size_t)E);
+        for (int e = 0; e < E; ++e) moe_cur_[(size_t)e] = moe_off_[(size_t)e];
+        for (int p = 0; p < P; ++p) {
+            const int e = ids_h[p];
+            if (ep_layer() && !dsv41_ep_owns(e, ep_rank_, ep_size_)) continue;
+            moe_flat_[(size_t)moe_cur_[(size_t)e]++] = p;
+        }
+        const int P_local = moe_off_[(size_t)E];
+        if (P_local == 0) {
+            need(ep_layer(), "router selected no experts");
+            rt.memset_zero(moe_acc, (size_t)M * (size_t)H * 4);
+            ep_allreduce_routed(moe_acc, x4, out, M);
+            return true;
+        }
+
+        std::vector<int> sorted_e((size_t)P_local);
+        int32_t* nt = static_cast<int32_t*>(pre_tok_h);
+        float* npw = static_cast<float*>(pre_pw_h);
+        int q = 0;
+        for (int e = 0; e < E; ++e) {
+            for (int idx = moe_off_[(size_t)e]; idx < moe_off_[(size_t)e + 1]; ++idx) {
+                const int p_orig = moe_flat_[(size_t)idx];
+                sorted_e[(size_t)q] = e;
+                nt[q] = p_orig / topk;
+                npw[q] = w_h[p_orig];
+                ++q;
+            }
+        }
+        need(q == P_local, "grouped FP8 MoE pair count mismatch");
+        rt.h2d(pre_tok, nt, (size_t)P_local * 4);
+        rt.h2d(pre_pw, npw, (size_t)P_local * 4);
+        rt.memset_zero(moe_acc, (size_t)M * (size_t)H * 4);
+
+        struct Seg {
+            int e = 0;
+            int first = 0;
+            int last = 0;
+        };
+        const int slot_cap = std::max(1, slab_cap_slots - loan_slots_);
+        size_t tab_words_used = 0;
+        for (int block0 = 0; block0 < P_local; block0 += kMoeMaxPairs) {
+            const int block1 = std::min(P_local, block0 + kMoeMaxPairs);
+            const int nb = block1 - block0;
+            rt.launch(k_.gather_rows, (uint32_t)((H + 255) / 256), (uint32_t)nb, 1u, 256u, 1u, 1u,
+                      x, (uint8_t*)pre_tok + (size_t)block0 * 4, pre_q8, nb, H);
+
+            std::vector<Seg> segs;
+            segs.reserve((size_t)std::min(nb, E));
+            for (int pos = block0; pos < block1;) {
+                const int e = sorted_e[(size_t)pos];
+                int last = pos + 1;
+                while (last < block1 && sorted_e[(size_t)last] == e) ++last;
+                segs.push_back({e, pos, last});
+                pos = last;
+            }
+
+            for (size_t s0 = 0; s0 < segs.size();) {
+                const size_t s1 = std::min(segs.size(), s0 + (size_t)slot_cap);
+                moe_ordered_.clear();
+                moe_ordered_.reserve(s1 - s0);
+                for (size_t si = s0; si < s1; ++si) moe_ordered_.push_back(segs[si].e);
+                ++gpu_dispatch_epoch;
+                prepare_expert_batch(layer, moe_ordered_, moe_miss_slots_);
+
+                int32_t* tab_h = static_cast<int32_t*>(pre_tab_h) + tab_words_used;
+                void* tab_d = (uint8_t*)pre_tab + tab_words_used * 4;
+                struct SmallTile {
+                    int slot = 0;
+                    int row = 0;
+                    int rows = 0;
+                };
+                std::vector<SmallTile> small_tiles;
+                int n_tiles = 0;
+                for (size_t si = s0; si < s1; ++si) {
+                    const Seg& sg = segs[si];
+                    const int slot = moe_miss_slots_[si - s0];
+                    for (int pos = sg.first; pos < sg.last; pos += 32) {
+                        const int rows = std::min(32, sg.last - pos);
+                        const int row = pos - block0;
+                        // Per-expert rollback chooses XMX per kLayerStripRows slice of the expert's
+                        // token-ordered row list, not from the expert's total row count.
+                        const int ord = pos - moe_off_[(size_t)sg.e];
+                        const int strip0 = (ord / kLayerStripRows) * kLayerStripRows;
+                        const int strip_rows = std::min(kLayerStripRows, moe_cnt_[(size_t)sg.e] - strip0);
+                        if (strip_rows >= fp8_xmx_min_m_) {
+                            tab_h[3 * n_tiles + 0] = slot;
+                            tab_h[3 * n_tiles + 1] = row;
+                            tab_h[3 * n_tiles + 2] = rows;
+                            ++n_tiles;
+                        } else {
+                            small_tiles.push_back({slot, row, rows});
+                        }
+                    }
+                }
+                tab_words_used += (size_t)3 * (size_t)n_tiles;
+                need(tab_words_used <= pre_tab_dev_cap_, "grouped FP8 prefill tile table overflow");
+                rt.h2d(tab_d, tab_h, (size_t)3 * (size_t)n_tiles * 4);
+
+                // Experts below XE_GLM5_FP8_XMX_MIN_M total rows keep the exact scalar projection of the per-expert
+                // path; the grouped XMX launch covers every tile of an expert launch_linear would have given to XMX.
+                const long sb = (long)slab_slot_stride;
+                auto fp8_project = [&](const void*xin, void* yout, long woff, long soff, int N, int K) {
+                    if (n_tiles > 0) {
+                        rt.launch(k_.fp8_xmx_grouped, (uint32_t)((N + 63) / 64), (uint32_t)n_tiles, 1u,
+                                  128u, 1u, 1u, xin, expert_slab, tab_d, yout,
+                                  sb, woff, soff, N, K, 0);
+                    }
+                    for (const SmallTile& t : small_tiles) {
+                        uint8_t* base = (uint8_t*)expert_slab + (size_t)t.slot * (size_t)sb;
+                        void* xt = (uint8_t*)xin + (size_t)t.row * (size_t)K * 2;
+                        void* yt = (uint8_t*)yout + (size_t)t.row * (size_t)N * 2;
+                        rt.launch(t.rows <= 16 ? k_.fp8_linear_small : k_.fp8_linear,
+                                  (uint32_t)((N + 7) / 8), (uint32_t)t.rows, 1u, 128u, 1u, 1u,
+                                  xt, base + woff, base + soff, yt, t.rows, N, K, 0);
+                    }
+                };
+                fp8_project(pre_q8, pre_gp, (long)slab_off_g_w, (long)slab_off_g_aux, I, H);
+                fp8_project(pre_q8, pre_up, (long)slab_off_u_w, (long)slab_off_u_aux, I, H);
+
+                const int brow0 = segs[s0].first - block0;
+                const int brow1 = segs[s1 - 1].last - block0;
+                const int brows = brow1 - brow0;
+                uint8_t* gp_b = (uint8_t*)pre_gp + (size_t)brow0 * (size_t)I * 2;
+                uint8_t* up_b = (uint8_t*)pre_up + (size_t)brow0 * (size_t)I * 2;
+                // Keep the activation in the EXL3-dead pre_a_g scratch: restrict-qualified elementwise
+                // kernels must never alias their input, and the gathered-x rows still live in pre_q8.
+                swiglu(gp_b, up_b, (uint8_t*)pre_a_g + (size_t)brow0 * (size_t)I * 2, brows, I);
+
+                fp8_project(pre_a_g, pre_wq, (long)slab_off_d_w, (long)slab_off_d_aux, H, I);
+                for (size_t si = s0; si < s1; ++si) {
+                    const int row0 = segs[si].first - block0;
+                    const int rows = segs[si].last - segs[si].first;
+                    rt.launch(k_.moe_accum_pair_rows, (uint32_t)((H + 255) / 256), (uint32_t)rows, 1u,
+                              256u, 1u, 1u, moe_acc, pre_wq,
+                              (uint8_t*)pre_tok + (size_t)block0 * 4,
+                              (uint8_t*)pre_pw + (size_t)block0 * 4,
+                              row0, rows, H);
+                }
+                s0 = s1;
+            }
+        }
+
+        if (ep_layer()) {
+            ep_allreduce_routed(moe_acc, x4, out, M);
+        } else {
+            rt.launch(k_.moe_finish_shared, (uint32_t)((M * H + 255) / 256), 1u, 1u,
+                      256u, 1u, 1u, moe_acc, x4, out, M * H);
+        }
+        return true;
+    }
+
     void sparse_mlp(int layer, const LayerW& lw, const void* x, void* out, int M) {
         const int topk = cfg.experts_per_token;
         const int P = M * topk;
@@ -5118,7 +5321,8 @@ struct Glm5NextModel::Impl {
 
         if (M > kSmallRows) {
             prof_begin(M);
-            const bool grouped_ok = sparse_mlp_grouped(layer, x, out, M, ids_p, w_p);
+            const bool grouped_ok = exl3 ? sparse_mlp_grouped(layer, x, out, M, ids_p, w_p)
+                                     : sparse_mlp_grouped_fp8(layer, x, out, M, ids_p, w_p);
             prof_end(kPhMoeGrouped, M);
             if (grouped_ok) return;
             // The Compact arena overlays the per-expert staging/accumulator scratch with projection scratch that
@@ -7098,8 +7302,10 @@ std::string Glm5NextModel::tier_stats() const {
 }
 
 std::string Glm5NextModel::prefill_features() const {
-    return std::string("kda=") + (impl_->kda_chunk_enable_ ? "chunkwise" : "serial") +
-           " mhc=" + (impl_->hc_xmx_enable_ ? "xmx" : "scalar");
+    std::string out = std::string("kda=") + (impl_->kda_chunk_enable_ ? "chunkwise" : "serial") +
+                      " mhc=" + (impl_->hc_xmx_enable_ ? "xmx" : "scalar");
+    if (!impl_->exl3) out += std::string(" fp8moe=") + (impl_->grouped_prefill_ok_ ? "grouped" : "per-expert");
+    return out;
 }
 
 // Persistent two-rank worker pool for --ep 2: one reusable std::thread per rank, so a decode/verify step or prefill

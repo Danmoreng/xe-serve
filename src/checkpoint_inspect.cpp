@@ -237,7 +237,7 @@ Vram estimate(const JsonVal& text, bool qwen4, double weights, unsigned context,
     if (text.has("layer_types") && text.at("layer_types").type == JsonVal::Array && !text.at("layer_types").arr.empty()) {
         double non_linear = 0;
         for (const auto& lt : text.at("layer_types").arr) {
-            if (lt.type == JsonVal::String && lt.str != "linear_attention") non_linear += 1.0;
+            if (lt.type == JsonVal::String && lt.str != "linear_attention" && lt.str != "conv") non_linear += 1.0;
         }
         attn_layers = non_linear;
     }
@@ -366,6 +366,22 @@ void inspect_checkpoint(const std::string& model_dir, bool verify_hashes, bool j
             out << "KV geometry: " << muse_cfg.num_attention_heads << " Q heads, "
                 << muse_cfg.num_key_value_heads << " KV heads, head_dim=" << muse_cfg.head_dim << '\n';
             out << "Vision tower: " << (muse_cfg.has_vision ? "present" : "absent") << '\n';
+        }
+        if (type.str == "lfm3") {
+            int conv_layers = 0, full_layers = 0, sliding_layers = 0;
+            if (text.has("layer_types") && text.at("layer_types").type == JsonVal::Array) {
+                for (const auto& lt : text.at("layer_types").arr) {
+                    if (lt.type != JsonVal::String) continue;
+                    conv_layers += lt.str == "conv";
+                    full_layers += lt.str == "full_attention";
+                    sliding_layers += lt.str == "sliding_attention";
+                }
+            }
+            out << "LFM3 layers: " << size_field(text, "num_hidden_layers") << " total (" << conv_layers
+                << " conv, " << full_layers << " full attention, " << sliding_layers << " sliding attention [window="
+                << size_field(text, "sliding_window") << "])\n";
+            out << "KV geometry: " << size_field(text, "num_attention_heads") << " Q heads, "
+                << size_field(text, "num_key_value_heads") << " KV heads, head_dim=" << size_field(text, "head_dim") << '\n';
         }
         out << "\nFormat\tTensors\tGiB\n";
     }

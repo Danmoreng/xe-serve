@@ -36,6 +36,7 @@ struct Exl3DpKernels {
     ze_kernel_handle_t prep_i8_row           = nullptr;  // exl3_input_had128_actq_row (128-GRF) or exl3_dp_actq_i8_row
     ze_kernel_handle_t prep_silu_i8_row      = nullptr;  // exl3_dp_silu_mul_actq_i8_row (256-GRF fallback)
     ze_kernel_handle_t prep_silu_i8_row_128  = nullptr;  // exl3_input_had128_silu_mul_actq_row (128-GRF + Scratch_f16)
+    ze_kernel_handle_t prep_silu_gu_i8_row   = nullptr;  // exl3_dp_silu_mul_actq_i8_row_gu_reg (register-cached fused [M, 2K] layout)
     ze_kernel_handle_t prep_f16              = nullptr;  // exl3_input_had128_bf16
     ze_kernel_handle_t prep_i8               = nullptr;  // exl3_input_had128_actq_g128
     bool int4_enabled   = false;                // opt-in via XE_EXL3_DP_INT4=1 or want_i4
@@ -142,6 +143,9 @@ inline Exl3DpKernels exl3_dp_load_kernels(L0Runtime& l0, const std::string& kern
                 k.row_i8_enabled = true;
                 if (ze_kernel_handle_t sr = l0.try_get_kernel(k.module, "exl3_dp_silu_mul_actq_i8_row")) {
                     k.prep_silu_i8_row = zero_spill(sr, "exl3_dp_silu_mul_actq_i8_row");
+                }
+                if (ze_kernel_handle_t sg = l0.try_get_kernel(k.module, "exl3_dp_silu_mul_actq_i8_row_gu_reg")) {
+                    k.prep_silu_gu_i8_row = zero_spill(sg, "exl3_dp_silu_mul_actq_i8_row_gu_reg");
                 }
             }
         }

@@ -198,6 +198,9 @@ def parse_cli_metrics(output: str) -> Dict[str, Any]:
         dec_line = output[m_dec.start(): len(output) if line_end < 0 else line_end]
         spec = re.search(r"drafted=(\d+)\s+accepted=(\d+)\s+accept_rate=([0-9.]+)%", dec_line)
         if spec:
+            label = re.search(r"\[(mtp|dflash)2?(?:-[a-z0-9]+)?-K\d+: $", dec_line[:spec.start()])
+            if label:
+                res["drafter"] = label.group(1)
             res["spec_drafted"] = int(spec.group(1))
             res["spec_accepted"] = int(spec.group(2))
             res["accept_rate_pct"] = float(spec.group(3))
@@ -209,6 +212,7 @@ def parse_cli_metrics(output: str) -> Dict[str, Any]:
                 next_line,
             )
             if spec_df2:
+                res["drafter"] = "dflash"
                 res["spec_drafted"] = int(spec_df2.group(1))
                 res["spec_accepted"] = int(spec_df2.group(2))
                 res["accept_rate_pct"] = float(spec_df2.group(3))
@@ -570,6 +574,53 @@ def token_sha256(tokens: List[int]) -> str:
     return hashlib.sha256((" ".join(str(x) for x in tokens)).encode("utf-8")).hexdigest()
 
 
+def greedy_parity(serial: dict, arms: Dict[str, dict], repeats: int) -> dict:
+    """Keep agreement of surviving rows distinct from proof of speculative execution."""
+    if not arms:
+        return {"status": "skipped", "skipped_reason": "no speculative arm requested"}
+    result = {"status": "unverified", "requested_repeats": repeats, "comparisons": [],
+              "token_rows_complete": True}
+    refs = serial.get("_token_ids_runs") or []
+    ref = refs[0] if refs else []
+    incomplete = []
+    repeat_ndiff = 0
+    for mode, scenario in {"serial": serial, **arms}.items():
+        rows = scenario.get("_token_ids_runs") or []
+        counts = scenario.get("gen_tokens_runs") or []
+        drafts = scenario.get("spec_drafted_runs") or []
+        rows_complete = (len(rows) == len(counts) == repeats
+                         and all(row and len(row) == n + 1 for row, n in zip(rows, counts)))
+        result["token_rows_complete"] &= rows_complete
+        valid_drafts = all(n == 0 for n in drafts) if mode == "serial" else all(n > 0 for n in drafts)
+        if (scenario.get("status") != "ok" or scenario.get("failed_runs") or not rows_complete
+                or scenario.get("repeats") != repeats or len(drafts) != repeats or not valid_drafts):
+            incomplete.append(mode)
+        if not rows or not rows[0]:
+            continue
+        repeat_ndiff = max(repeat_ndiff, max(token_ndiff(rows[0], row) for row in rows))
+        if mode != "serial" and ref:
+            result["comparisons"].append({
+                "scenario": "S2_mtp_sampled" if mode == "mtp" else "S3_dflash_sampled",
+                "mode": mode, "ndiff": token_ndiff(ref, rows[0]), "token_count": len(rows[0]),
+                "sha256_match": token_sha256(ref) == token_sha256(rows[0]),
+            })
+    result["evidence_complete"] = not incomplete
+    result["repeat_ndiff"] = repeat_ndiff
+    if ref:
+        result.update(token_count=len(ref), serial_sha256=token_sha256(ref))
+    if result["comparisons"] or repeat_ndiff:
+        result["ndiff"] = max([repeat_ndiff] + [c["ndiff"] for c in result["comparisons"]])
+    if incomplete:
+        result["unverified_modes"] = ", ".join(incomplete)
+    if result.get("ndiff"):
+        result.update(status="error", error="greedy token mismatch across modes or repeats")
+    elif incomplete:
+        result["error"] = "incomplete repeats, token rows or draft evidence: " + ", ".join(incomplete)
+    else:
+        result["status"] = "ok"
+    return result
+
+
 def run_cli_scenario(
     bin_path: str,
     base_args: List[str],
@@ -635,7 +686,10 @@ def run_cli_scenario(
         "prompt_tokens": ref.get("prompt_tokens", 0),
         "gen_tokens": ref.get("gen_tokens", 0),
     }
-    out["spec_drafted_runs"] = [int(r.get("spec_drafted") or 0) for r in ok_runs]
+    expected = "dflash" if "--dflash" in extra_args else "mtp" if "--mtp-k" in extra_args else None
+    out["spec_drafted_runs"] = [int(r.get("spec_drafted") or 0)
+                                if not expected or r.get("drafter") == expected else 0 for r in ok_runs]
+    out["gen_tokens_runs"] = [r["gen_tokens"] for r in ok_runs]
     ok_run_ids = {id(r) for r in ok_runs}
     ok_token_runs = [tok for r, tok in zip(runs, token_runs) if id(r) in ok_run_ids]
     if ok_token_runs and all(x is not None for x in ok_token_runs):
@@ -1114,10 +1168,10 @@ def mtp_scenario_result(s2: Dict[str, Any], explicit_weights: bool = False) -> D
             and "requires native MTP weights" in str(s2.get("error", ""))):
         # xe-serve found no MTP tensors although config.json declares a head (e.g. no shard index to check).
         return {"status": "unsupported", "note": "checkpoint has no native MTP weights; pass --mtp-weights"}
-    if s2.get("status") != "ok" or (drafted and min(drafted) > 0):
+    if s2.get("status") != "ok" or (drafted and min(drafted) > 0 and not s2.get("failed_runs")):
         return s2
     out: Dict[str, Any] = {"status": "error", "spec_drafted_runs": drafted,
-                           "error": "MTP run reported no drafted tokens in at least one repeat (MTP head not active?)"}
+                           "error": "MTP repeat failed or reported no drafted tokens"}
     if "failed_runs" in s2:
         out["failed_runs"] = s2["failed_runs"]
         out["run_error"] = s2.get("error", "")
@@ -1575,6 +1629,9 @@ def cmd_run(args: argparse.Namespace) -> int:
     print(f"Model: {model_info['model_name']} ({model_info['model_type']}) | Caps: {caps}", flush=True)
 
     scenarios: Dict[str, Any] = {}
+    parity_arms = {}
+    if (mtp_k_explicit and args.mtp_k > 0) or mtp_weights:
+        parity_arms["mtp"] = {}
     gpu_vram_gib = 0.0
     weights_gib = 0.0
     gpu_name = "unknown"
@@ -1683,6 +1740,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 repeats=repeats,
             )
             # Every measured repeat must have drafted, or the medians would mix MTP and non-MTP runs.
+            parity_arms["mtp"] = s2
             s2 = mtp_scenario_result(s2, explicit_weights=bool(mtp_weights))
             scenarios["S2_mtp_sampled"] = s2
             print(f"     -> dec={s2.get('decode_tps_median')} tok/s | avg_tok/step={s2.get('avg_tok_per_step')} "
@@ -1700,6 +1758,11 @@ def cmd_run(args: argparse.Namespace) -> int:
             sampling_args,
             repeats=repeats,
         )
+        parity_arms["dflash"] = s3
+        if s3.get("status") == "ok" and (s3.get("failed_runs") or s3.get("repeats") != repeats
+                                         or min(s3.get("spec_drafted_runs", []), default=0) <= 0):
+            s3 = {"status": "error", "error": "DFlash repeat failed or reported no drafted tokens",
+                  "failed_runs": s3.get("failed_runs", 0), "spec_drafted_runs": s3.get("spec_drafted_runs", [])}
         scenarios["S3_dflash_sampled"] = s3
         print(f"     -> dec={s3.get('decode_tps_median')} tok/s | avg_tok/step={s3.get('avg_tok_per_step')}", flush=True)
     elif mtp_weights:
@@ -1939,58 +2002,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         }
 
     if sampling == "greedy":
-        serial = scenarios.get("S1_serial_sampled") or {}
-        serial_runs = serial.get("_token_ids_runs") or []
-        arms = []
-        missing_token_rows = []
-        for key, label in (("S2_mtp_sampled", "mtp"), ("S3_dflash_sampled", "dflash")):
-            sc = scenarios.get(key) or {}
-            if sc.get("status") != "ok":
-                continue
-            runs = sc.get("_token_ids_runs") or []
-            if runs:
-                arms.append((key, label, sc, runs))
-            else:
-                missing_token_rows.append(key)
-        if not arms and not missing_token_rows:
-            parity = {"status": "skipped", "skipped_reason": "no speculative arm ran in greedy mode"}
-        elif not serial_runs or not serial_runs[0] or missing_token_rows:
-            missing = (["S1_serial_sampled"] if not serial_runs or not serial_runs[0] else []) + missing_token_rows
-            parity = {
-                "status": "error",
-                "error": "missing numeric --print-tokens output for greedy parity: " + ", ".join(missing),
-            }
-        else:
-            repeat_ndiff = max([int(serial.get("output_repeat_ndiff") or 0)]
-                               + [int(sc.get("output_repeat_ndiff") or 0) for _key, _label, sc, _runs in arms])
-            comparisons = []
-            for key, label, sc, runs in arms:
-                ndiff = token_ndiff(serial_runs[0], runs[0])
-                comparisons.append({
-                    "scenario": key,
-                    "mode": label,
-                    "ndiff": ndiff,
-                    "token_count": len(runs[0]),
-                    "sha256_match": serial.get("output_token_sha256") == sc.get("output_token_sha256"),
-                })
-            worst_ndiff = max([repeat_ndiff] + [c["ndiff"] for c in comparisons])
-            complete_rows = (len(serial_runs[0]) == int(serial.get("gen_tokens") or -2) + 1
-                             and all(len(runs[0]) == int(sc.get("gen_tokens") or -2) + 1
-                                     for _key, _label, sc, runs in arms))
-            parity = {
-                "status": "ok" if worst_ndiff == 0 and complete_rows else "error",
-                "ndiff": worst_ndiff,
-                "repeat_ndiff": repeat_ndiff,
-                "token_count": len(serial_runs[0]),
-                "token_rows_complete": complete_rows,
-                "serial_sha256": token_sha256(serial_runs[0]),
-                "comparisons": comparisons,
-            }
-            if worst_ndiff:
-                parity["error"] = "greedy speculative output differs from serial output"
-            elif not complete_rows:
-                parity["error"] = "numeric token row count does not match the decoded-token count"
-        scenarios["S0_greedy_speculative_parity"] = parity
+        scenarios["S0_greedy_speculative_parity"] = greedy_parity(
+            scenarios.get("S1_serial_sampled", {}), parity_arms, repeats)
 
     for sc in scenarios.values():
         if isinstance(sc, dict):
@@ -2609,9 +2622,12 @@ def sanitize_receipt_for_public(receipt: Dict[str, Any]) -> Dict[str, Any]:
                 "interfering_ttft_ms cached_tokens cold_ttft_ms warm_ttft_ms ttft_speedup_x")))
         clean["scenarios"][name] = result
     parity = (receipt.get("scenarios") or {}).get("S0_greedy_speculative_parity")
-    if isinstance(parity, dict) and parity.get("status") in ("ok", "error", "skipped"):
-        row = {"status": parity["status"], **fields(parity, "skipped_reason serial_sha256",
-                                                   "ndiff repeat_ndiff token_count token_rows_complete")}
+    if isinstance(parity, dict) and parity.get("status") in ("ok", "error", "skipped", "unverified"):
+        row = {"status": parity["status"], **fields(parity, "skipped_reason serial_sha256 unverified_modes",
+                                                   "ndiff repeat_ndiff token_count token_rows_complete "
+                                                   "evidence_complete requested_repeats")}
+        if row["status"] == "ok" and parity.get("evidence_complete") is not True:
+            row["status"] = "unverified"
         comparisons = []
         for comp in parity.get("comparisons") if isinstance(parity.get("comparisons"), list) else []:
             if isinstance(comp, dict):
@@ -2712,6 +2728,11 @@ def build_hardware_report_markdown(receipt: Dict[str, Any]) -> str:
                                  f"tokens `{comp.get('token_count', '?')}`")
             else:
                 lines.append(f"Serial/speculative token parity: `{parity.get('status')}`")
+                if parity.get("ndiff"):
+                    lines.append(f"Greedy token mismatch: **ndiff = {parity['ndiff']}** "
+                                 f"(within repeats: {parity.get('repeat_ndiff', 0)}).")
+                if parity.get("unverified_modes"):
+                    lines.append(f"Missing repeat, token or draft evidence: {parity['unverified_modes']}.")
         lines += ["", f"Throughput omitted. Reporting speed requires {SAMPLING_REQUIREMENTS}.", ""]
         return "\n".join(lines)
     lines += [

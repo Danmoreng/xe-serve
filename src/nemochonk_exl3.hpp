@@ -11,10 +11,12 @@
 // record per expert: [w1 pack | w1 suh, svh | w2 pack | w2 suh, svh].
 // Pure C++20 without Level-Zero dependencies.
 
+#include "dsv41_ep.hpp"
 #include "nemochonk_config.hpp"
 #include "qwen4_exl3.hpp"
 #include "safetensors.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -251,6 +253,99 @@ inline void nc_exl3_pack_expert(const SafetensorsStore& st, const NemoChonkConfi
     std::memcpy(w1s + (size_t)L * 2, a.svh, (size_t)I * 2);
     std::memcpy(w2s, d.suh, (size_t)I * 2);
     std::memcpy(w2s + (size_t)I * 2, d.svh, (size_t)L * 2);
+}
+
+// Host uploads of adjacent EXL3 prefill stripes can overlap even for a
+// 5..16-row prompt. Each bank holds every pair ID and the final tile count.
+template <typename Runtime>
+inline void nc_exl3_ensure_id_banks(Runtime& rt, int required, int32_t*& ids, int& bank_cap) {
+    if (required <= bank_cap) return;
+    auto* next = static_cast<int32_t*>(rt.alloc_host_cached(2ULL * required * sizeof(int32_t), 4096));
+    if (ids) rt.free_host(ids);
+    ids = next;
+    bank_cap = required;
+}
+
+// 96 probation slots hold all experts of a verify step beside the previous ones, plus two 48-expert prefill stripes.
+inline constexpr int kNcExl3ProbSlots = 96;
+inline constexpr int kNcExl3SpareHostSlots = 64;
+
+struct NcExl3StageLayer {
+    int layer_tag = 0;       // block_idx, or 9999 for the built-in MTP block
+    std::string hf_prefix;   // e.g. "model.language_model.layers.3.ffn." or "mtp.layers.0.ffn."
+};
+
+// MoE layers owned by pipeline stage [block_begin, block_end). MTP (when loaded) lives only on the last stage and is
+// listed first so its experts receive first pick of VRAM slots when no usage profile is present.
+inline std::vector<NcExl3StageLayer> nc_exl3_stage_moe_layers(const NemoChonkConfig& c, int block_begin, int block_end,
+                                                              bool load_mtp) {
+    std::vector<NcExl3StageLayer> layers;
+    if (load_mtp && block_end == c.num_blocks()) {
+        layers.push_back({9999, "mtp.layers.0.ffn."});
+    }
+    const int lo = std::max(0, block_begin);
+    const int hi = std::min(c.num_blocks(), block_end);
+    for (int bi = lo; bi < hi; ++bi) {
+        const auto& b = c.blocks[(size_t)bi];
+        if (b.ffn != NemoChonkFfnKind::ShortcutMoe) continue;
+        layers.push_back({b.block_idx, nc_exl3_block_prefix(b.block_idx) + "ffn."});
+    }
+    return layers;
+}
+
+inline std::vector<int> nc_exl3_owned_experts(int num_experts, int ep_rank, int ep_size) {
+    std::vector<int> out;
+    const int local_e = dsv41_ep_local_count(num_experts, ep_rank, ep_size);
+    out.reserve((size_t)local_e);
+    for (int e = 0; e < num_experts; ++e) {
+        if (dsv41_ep_owns(e, ep_rank, ep_size)) out.push_back(e);
+    }
+    return out;
+}
+
+struct NcExl3TierPlan {
+    int local_experts_per_layer = 0;
+    int total_experts = 0;
+    int vram_slots = 0;
+    int prob_slots = 0;
+    int main_slots = 0;
+    int stripe_cap = 0;
+    int vram_experts = 0;
+    int ram_experts = 0;
+    int host_slots = 0;
+    uint64_t host_bytes = 0;
+};
+
+// Sizes the exclusive VRAM + pinned-RAM tiers for one stage/rank of an EXL3 NemoChonk model.
+// When every local expert fits in VRAM (ram_experts == 0), host_tier_disabled omits the spare swap slots so
+// --moe-host-gb off remains valid.
+inline NcExl3TierPlan nc_exl3_plan_tiers(int stage_moe_layers, int num_experts, int ep_rank, int ep_size,
+                                         size_t one_exp_bytes, size_t host_slot_bytes, uint64_t avail_vram_bytes,
+                                         int opt_vram_slots, int num_experts_per_tok,
+                                         bool host_tier_disabled = false, int verify_rows = 0) {
+    NcExl3TierPlan p;
+    p.local_experts_per_layer = dsv41_ep_local_count(num_experts, ep_rank, ep_size);
+    p.total_experts = std::max(0, stage_moe_layers) * p.local_experts_per_layer;
+    if (p.total_experts <= 0 || one_exp_bytes == 0) return p;
+
+    int slots = (opt_vram_slots > 0)
+                    ? opt_vram_slots
+                    : (int)((avail_vram_bytes > one_exp_bytes ? avail_vram_bytes - one_exp_bytes : avail_vram_bytes) /
+                            one_exp_bytes);
+    slots = std::max(slots, num_experts_per_tok * 4);
+    // Reserve room for a verification wave of distinct cold experts before
+    // deriving the main tier and its complementary host allocation.
+    p.prob_slots = std::max(kNcExl3ProbSlots, verify_rows * num_experts_per_tok);
+    slots = std::min(std::max(slots, 4 * kNcExl3ProbSlots), p.total_experts + p.prob_slots);
+    p.vram_slots = slots;
+    p.main_slots = slots - p.prob_slots;
+    p.stripe_cap = (p.prob_slots >= 32) ? std::min(48, p.prob_slots / 2) : 0;
+    p.vram_experts = std::min(p.total_experts, p.main_slots);
+    p.ram_experts = p.total_experts - p.vram_experts;
+    const int spare = (host_tier_disabled && p.ram_experts == 0) ? 0 : kNcExl3SpareHostSlots;
+    p.host_slots = p.ram_experts + spare;
+    p.host_bytes = (uint64_t)p.host_slots * (uint64_t)host_slot_bytes;
+    return p;
 }
 
 }  // namespace xe2

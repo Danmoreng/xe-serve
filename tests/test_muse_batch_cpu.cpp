@@ -19,6 +19,7 @@ struct Events {
     void stalled() const noexcept {
         if (!stalled_once.try_wait()) stalled_once.count_down();
     }
+    void pending_pushed() const noexcept {}
 };
 struct Fake {
     std::function<void(const xe2::MuseGlimmerVisionContext*)> on_vision;
@@ -26,13 +27,19 @@ struct Fake {
     std::function<void(Model::Span)> on_prefill;
     std::vector<Model::Span> layout_rows;
     std::vector<int> committed;
+    std::vector<std::vector<int>> commit_history;
     std::vector<int> slot_positions = std::vector<int>(32, 0);
     std::vector<int> prefill_starts;
     std::vector<int> prefill_slots;
     int captures = 0, restores = 0, resets = 0;
     int token = 7;
+    bool forward_extend = false;
+    std::vector<std::vector<int>> forward_script;
+    size_t forward_call = 0;
     int chunk_limit() const { return 64; }
     int slot_pos(int slot) const { return slot_positions.at((size_t)slot); }
+    bool kv_zc_enabled() const { return false; }
+    void zc_release_slot(int) {}
     void reset_slot_kv(int slot) {
         slot_positions.at((size_t)slot) = 0;
         ++resets;
@@ -73,7 +80,17 @@ struct Fake {
     void layout(const std::vector<Model::Span>& spans) { layout_rows = spans; }
     void forward_topk(const std::vector<int>& tokens, int, void*, bool, std::vector<Row>& out) {
         if (on_forward) on_forward();
-        out.assign(tokens.size(), row());
+        out.clear();
+        out.reserve(tokens.size());
+        const std::vector<int>* scripted = nullptr;
+        if (forward_call < forward_script.size()) scripted = &forward_script[forward_call];
+        ++forward_call;
+        for (size_t i = 0; i < tokens.size(); ++i) {
+            Row r = row();
+            if (scripted && i < scripted->size()) r.idx[0] = (*scripted)[i];
+            else if (forward_extend) r.idx[0] = tokens[i] + 1;
+            out.push_back(r);
+        }
     }
     void commit_batch(const std::vector<int>& counts) {
         assert(counts.size() == layout_rows.size());
@@ -82,8 +99,20 @@ struct Fake {
             slot_positions.at((size_t)layout_rows[i].slot) += counts[i];
         }
         committed = counts;
+        commit_history.push_back(counts);
     }
 };
+
+struct ZcFake : Fake {
+    int release_calls = 0;
+    bool throw_on_release = false;
+    bool kv_zc_enabled() const { return true; }
+    void zc_release_slot(int) {
+        ++release_calls;
+        if (throw_on_release) throw std::runtime_error("injected zc release failure");
+    }
+};
+
 GenerateRequest request(int n) {
     GenerateRequest req;
     req.prompt_ids = {42};
@@ -447,6 +476,75 @@ void test_idle_wakeup() {
     }, events);
 }
 
+void test_spec_partial_wrong_and_terminal_eos() {
+    Fake model;
+    model.token = 8;
+    model.forward_script = {{8, 10, 10}, {9, 9, 9}};
+    HttpServerConfig cfg;
+    cfg.max_concurrent = 2;
+    cfg.max_seq = 4096;
+    xe2::muse_batch::PrefixCacheOptions pc;
+    pc.enabled = true;
+    pc.total_budget_bytes = 0;
+    xe2::muse_batch::run(model, cfg, {9}, 2, false, [&](auto submit) {
+        std::vector<int> emitted;
+        auto st = submit(request(10), [&](int t, auto*) {
+            if (t >= 0) emitted.push_back(t);
+            return true;
+        });
+        assert(st.completion_tokens == 4 && st.finish_reason == "stop");
+        assert(st.spec_rounds == 2 && st.spec_drafted == 4 && st.spec_accepted == 1);
+
+        // Only the first speculative round was committed before the terminal EOS step.
+        // The committed prefix is prompt + exactly the first two emitted tokens, so a
+        // follow-up extending that prefix must hit the live cache at that length.
+        assert(emitted.size() >= 2);
+        GenerateRequest ext;
+        ext.prompt_ids = {42, emitted[0], emitted[1], 31};
+        ext.max_tokens = 1;
+        auto st_ext = submit(ext, [](int, auto*) { return true; });
+        assert(st_ext.cached_tokens == 3 && st_ext.prefix_result == PrefixCacheResult::Live);
+        return 0;
+    }, xe2::muse_batch::NoEvents{}, pc);
+    assert(model.commit_history.size() >= 2);
+    assert((model.commit_history[0] == std::vector<int>{2}));
+    assert((model.commit_history[1] == std::vector<int>{0}));
+}
+
+void run_committed_prefix_scenario(int probe_token, int expected_cached, PrefixCacheResult expected) {
+    Fake model;
+    model.forward_extend = true;
+    HttpServerConfig cfg;
+    cfg.max_concurrent = 2;
+    cfg.max_seq = 4096;
+    xe2::muse_batch::PrefixCacheOptions pc;
+    pc.enabled = true;
+    pc.total_budget_bytes = 0;
+    xe2::muse_batch::run(model, cfg, {}, 0, false, [&](auto submit) {
+        GenerateRequest first;
+        first.prompt_ids.assign(16, 10);
+        first.max_tokens = 3;
+        auto st0 = submit(first, [](int, auto*) { return true; });
+        assert(st0.completion_tokens == 3);
+
+        // History is prompt + [7,8,9]. A probe of P+7+31 matches exactly the seventeen
+        // committed tokens P+7 before the divergence; P+8+31 diverges immediately.
+        GenerateRequest probe;
+        probe.prompt_ids.assign(16, 10);
+        probe.prompt_ids.push_back(probe_token);
+        probe.prompt_ids.push_back(31);
+        probe.max_tokens = 3;
+        auto st = submit(probe, [](int, auto*) { return true; });
+        assert(st.cached_tokens == expected_cached && st.prefix_result == expected);
+        return 0;
+    }, xe2::muse_batch::NoEvents{}, pc);
+}
+
+void test_committed_tokens_live_prefix() {
+    run_committed_prefix_scenario(7, 17, PrefixCacheResult::Live);
+    run_committed_prefix_scenario(8, 0, PrefixCacheResult::Miss);
+}
+
 void test_disconnect_during_decode() {
     Fake model;
     Events events;
@@ -473,6 +571,62 @@ void test_disconnect_during_decode() {
     }, events);
     // Inspect after worker join, before any other job can overwrite the count.
     assert(rounds == 2 && model.committed == std::vector<int>{0});
+}
+
+struct QueuedEvents {
+    mutable std::latch pushes{2};
+    auto window_now() const noexcept { return xe2::muse_batch::Clock::now(); }
+    void cancelled() const noexcept {}
+    void stalled() const noexcept {}
+    void pending_pushed() const noexcept {
+        if (!pushes.try_wait()) pushes.count_down();
+    }
+};
+
+void test_zc_release_failure_fails_all(bool use_abort_probe) {
+    ZcFake model;
+    model.throw_on_release = true;
+    HttpServerConfig cfg;
+    cfg.max_concurrent = 2;
+    cfg.max_seq = 4096;
+    std::latch entered(1), open_prefill(1);
+    model.on_prefill = [&](auto) {
+        entered.count_down();
+        open_prefill.wait();
+    };
+    std::string active_err, peer_err;
+    const auto begin = std::chrono::steady_clock::now();
+    QueuedEvents events;
+    xe2::muse_batch::run(model, cfg, {}, 0, false, [&](auto submit) {
+        auto client = [&](int tokens, bool probe) {
+            try {
+                auto req = request(tokens);
+                if (probe) req.abort_probe = [] { return false; };
+                (void)submit(req, emit);
+                return std::string("unexpected success");
+            } catch (const std::runtime_error& e) {
+                return std::string(e.what());
+            }
+        };
+        auto active = std::async(std::launch::async, client, 1, false);
+        entered.wait();
+        // The peer is deterministically inside the pending queue before the active job
+        // can reach its throwing completion: the events hook fires after pending.push_back.
+        auto peer = std::async(std::launch::async, client, 4, use_abort_probe);
+        events.pushes.wait();
+        open_prefill.count_down();
+        assert(active.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        assert(peer.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        active_err = active.get();
+        peer_err = peer.get();
+        return 0;
+    }, events);
+    const double elapsed_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - begin).count();
+    assert(active_err == "injected zc release failure");
+    assert(peer_err == "injected zc release failure");
+    assert(model.release_calls == 1);
+    assert(elapsed_ms < 3000.0);
 }
 
 void test_failed_worker(bool vision) {
@@ -643,6 +797,28 @@ void test_high_concurrency_slots() {
             while (sz > prev && !max_batch.compare_exchange_weak(prev, sz)) {}
             for (const auto& sp : model.layout_rows) slot_mask.fetch_or(1u << sp.slot);
         };
+        // Batch overlap must not depend on submission timing: hold the first prefill until
+        // every client sits in the pending queue, so admissions cannot lag a fast decoder.
+        std::latch prefill_entered(1), all_queued(1);
+        std::atomic<int> pushes{0};
+        model.on_prefill = [&](auto) {
+            if (!prefill_entered.try_wait()) {
+                prefill_entered.count_down();
+                all_queued.wait();
+            }
+        };
+        struct HeldEvents {
+            std::atomic<int>* pushes;
+            std::latch* all_queued;
+            int total;
+            auto window_now() const noexcept { return xe2::muse_batch::Clock::now(); }
+            void cancelled() const noexcept {}
+            void stalled() const noexcept {}
+            void pending_pushed() const noexcept {
+                if (pushes->fetch_add(1, std::memory_order_relaxed) + 1 >= total)
+                    if (!all_queued->try_wait()) all_queued->count_down();
+            }
+        } events{&pushes, &all_queued, 16};
         HttpServerConfig cfg;
         cfg.max_concurrent = 16;
         cfg.max_seq = 4096;
@@ -658,7 +834,7 @@ void test_high_concurrency_slots() {
                 assert(st.completion_tokens == 12 && st.finish_reason == "length");
             }
             return 0;
-        });
+        }, events);
         assert(max_batch.load() >= 2);
         assert(slot_mask.load() != 0);
     }
@@ -684,9 +860,56 @@ void test_high_concurrency_slots() {
         });
     }
 }
+// Keep the clock fixed and queue both follow-ups before the next scheduling
+// decision. Only real prefill work should keep the second decoder waiting.
+void test_cached_admission(int suffix) {
+    Fake m;
+    HttpServerConfig cfg;
+    cfg.max_concurrent = 2;
+    cfg.max_seq = 131072;
+    xe2::muse_batch::PrefixCacheOptions pc;
+    pc.enabled = true;
+    pc.total_budget_bytes = 4096;
+    struct AdmissionEvents : Events {
+        mutable std::latch submissions{4};
+        void pending_pushed() const noexcept { submissions.count_down(); }
+    } events;
+    std::latch first(1);
+    xe2::muse_batch::run(m, cfg, {}, 0, false, [&](auto submit) {
+        auto a = request(1), b = request(1);
+        a.prompt_ids.assign(32768, 10);
+        b.prompt_ids.assign(32768, 20);
+        for (auto *r : {&a, &b}) {
+            auto initial = submit(*r, emit);
+            assert(initial.prefill_tokens == 32768 && !initial.cached_tokens);
+            r->prompt_ids.insert(r->prompt_ids.end(), suffix, 30);
+            r->max_tokens = 8;
+        }
+        m.on_prefill = [&](auto) {
+            if (!first.try_wait()) {
+                first.count_down();
+                events.submissions.wait();
+            }
+        };
+        auto x = std::async(std::launch::async, [&] { return submit(a, emit); });
+        first.wait();
+        auto y = submit(b, emit);
+        auto z = x.get();
+        for (auto *r : {&y, &z}) {
+            assert(r->cached_tokens == 32768 && r->prefill_tokens == suffix);
+            assert(r->completion_tokens == 8);
+        }
+        return 0;
+    }, events, pc);
+    bool joint = false;
+    for (const auto &row : m.commit_history) joint |= row.size() == 2;
+    assert(joint == (suffix <= m.chunk_limit()));
+}
 } // namespace
 
 int main() {
+    test_cached_admission(1);
+    test_cached_admission(32768);
     using xe2::muse_batch::prefill_rows;
     assert(prefill_rows(4096, 0, 8192, false) == 4096);
     assert(prefill_rows(4096, 0, 8192, true) == 2048);
@@ -702,11 +925,15 @@ int main() {
     test_priority(PriorityCase::TwoShort);
     test_priority(PriorityCase::WindowExpiry);
     test_idle_wakeup();
+    test_spec_partial_wrong_and_terminal_eos();
+    test_committed_tokens_live_prefix();
     test_disconnect_during_decode();
     test_short_decoder();
     test_scheduler();
     test_cancel_vision(false);
     test_cancel_vision(true);
+    test_zc_release_failure_fails_all(false);
+    test_zc_release_failure_fails_all(true);
     test_failed_worker(false);
     test_failed_worker(true);
     test_prefill(false);
@@ -766,8 +993,11 @@ int main() {
     eos.tokens = {7, -1};
     eos.finish();
     int emitted = 0;
-    auto stats = eos.consume([&](int t, auto*) { ++emitted; return t == 7; }, [](bool) {});
-    assert(emitted == 1 && stats.completion_tokens == 2 && reported == 3);
+    int eos_cancels = 0;
+    auto stats = eos.consume([&](int t, auto*) { ++emitted; return t == 7; },
+                             [&](bool cancel) { eos_cancels += cancel; });
+    assert(emitted == 1 && stats.completion_tokens == 2 && stats.finish_reason == "stop" && reported == 3);
+    assert(!eos.cancelled && eos_cancels == 0);
 
     // Per-slot lineage prefix cache: live hit, slot affinity, checkpoint restore, and vision isolation.
     {

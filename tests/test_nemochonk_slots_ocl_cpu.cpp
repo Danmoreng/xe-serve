@@ -263,6 +263,83 @@ void test_gdp(Cl& cl, int n_heads, int num_slots, int steps, uint32_t seed, bool
                 pad ? 1 : 0, checked_rows);
 }
 
+// The pending token is row 0. Start each serial child from its own parent's
+// post-state, independent of the order in which the tree kernel visits rows.
+// Compare all snapshots, including the original live slot and unused entries.
+void test_gdp_tree(Cl& cl, int capacity, int first, const std::vector<int>& parents, bool has_lb, uint32_t seed) {
+    constexpr int heads = 2, C = heads * (128 + 384 + 192), in_stride = C + 24;
+    constexpr int db_off = 5, db_stride = db_off + heads * 4 + 3;
+    constexpr size_t c_elems = 3 * C, s_elems = heads * 64 * 128, out_elems = heads * 64;
+    constexpr float lb = -0.5f;
+    const int M = (int)parents.size(), live = (first + capacity - 1) % capacity;
+    if (M < 1 || M > 16 || M >= capacity || first < 0 || first >= capacity || parents[0] != -1)
+        throw std::logic_error("Invalid GDP test tree");
+    std::mt19937 rng(seed);
+    auto ring = rand_vec(rng, (size_t)capacity * c_elems, 1.f, true);
+    std::vector<float> state((size_t)capacity * s_elems);
+    std::uniform_real_distribution<float> us(-0.05f, 0.05f);
+    for (float& x : state) x = us(rng);
+    SlotPool cr(cl, 1, ring.size() * 2, seed), sr(cl, 1, state.size() * 4, seed);
+    cr.write(0, ring.data(), ring.size() * 2);
+    sr.write(0, state.data(), state.size() * 4);
+    const auto in = rand_vec(rng, (size_t)M * in_stride, 1.f, true);
+    const auto db = rand_vec(rng, (size_t)M * db_stride, 2.f, false);
+    const auto w = rand_vec(rng, C * 4, 0.5f, false);
+    const auto a = rand_vec(rng, heads, 1.f, false);
+    const auto bias = rand_vec(rng, heads, 1.f, false);
+    Mem dw(cl.buf(w.size() * 2, w.data())), da(cl.buf(a.size() * 2, a.data())), dbias(cl.buf(bias.size() * 2, bias.data()));
+    Kern conv1(cl.kernel("nc_gdp_conv_silu_bf16")), recur1(cl.kernel("nc_gdp_recur_h3_bf16"));
+    Mem ci(cl.buf(in_stride * 2)), di(cl.buf(db_stride * 2)), co(cl.buf(C * 2)), ro(cl.buf(out_elems * 2));
+    Mem c1(cl.buf(c_elems * 2)), s1(cl.buf(s_elems * 4));
+    std::vector<uint16_t> ref_c((size_t)M * C), ref_o((size_t)M * out_elems);
+    std::vector<uint32_t> masks((size_t)M);
+    for (int r = 0; r < M; ++r) {
+        const int p = parents[r];
+        if (r && (p < 0 || p >= r)) throw std::logic_error("Invalid GDP test parent");
+        masks[r] = (1u << r) | (r ? masks[p] : 0u);
+        const size_t src = r ? (first + p) % capacity : live;
+        const size_t dst = (first + r) % capacity;
+        cl.write(c1.m, ring.data() + src * c_elems, c_elems * 2);
+        cl.write(s1.m, state.data() + src * s_elems, s_elems * 4);
+        cl.write(ci.m, in.data() + r * in_stride, in_stride * 2);
+        cl.write(di.m, db.data() + r * db_stride, db_stride * 2);
+        conv1.args(ci, dw, c1, c1, co, 1, C, in_stride, 1, 1, 0);
+        cl.run(conv1.k, (C + 255) / 256, 1, 256);
+        recur1.args(co, di, da, dbias, s1, s1, ro, 1, heads, db_stride, db_off, (int)has_lb, lb, 1, 0);
+        cl.run(recur1.k, heads * 8, 1, 32);
+        cl.read(c1.m, ring.data() + dst * c_elems, c_elems * 2);
+        cl.read(s1.m, state.data() + dst * s_elems, s_elems * 4);
+        cl.read(co.m, ref_c.data() + r * C, C * 2);
+        cl.read(ro.m, ref_o.data() + r * out_elems, out_elems * 2);
+    }
+
+    Mem dm(cl.buf(masks.size() * 4, masks.data()));
+    Mem din(cl.buf(in.size() * 2, in.data())), ddb(cl.buf(db.size() * 2, db.data()));
+    Mem dc(cl.buf(ref_c.size() * 2)), dout(cl.buf(ref_o.size() * 2));
+    Kern conv(cl.kernel("nc_gdp_conv_tree_bf16")), recur(cl.kernel("nc_gdp_recur_tree_bf16"));
+    conv.args(din, dw, SvmArg{cr.slot_ptr(0, live * c_elems * 2)}, SvmArg{cr.slot_ptr(0)}, dc,
+              M, C, in_stride, first, capacity, dm);
+    cl.run(conv.k, (C + 255) / 256, 1, 256);
+    recur.args(dc, ddb, da, dbias, SvmArg{sr.slot_ptr(0, live * s_elems * 4)}, SvmArg{sr.slot_ptr(0)}, dout,
+               M, heads, db_stride, db_off, (int)has_lb, lb, first, capacity, dm);
+    cl.run(recur.k, heads * 8, 1, 32);
+    std::vector<uint16_t> got_c(ref_c.size()), got_o(ref_o.size()), got_ring(ring.size());
+    std::vector<float> got_s(state.size());
+    cl.read(dc.m, got_c.data(), got_c.size() * 2);
+    cl.read(dout.m, got_o.data(), got_o.size() * 2);
+    cr.read(0, got_ring.data(), got_ring.size() * 2);
+    sr.read(0, got_s.data(), got_s.size() * 4);
+    expect_same("tree conv rows", ref_c.data(), got_c.data(), ref_c.size() * 2, M);
+    expect_same("tree recur rows", ref_o.data(), got_o.data(), ref_o.size() * 2, M);
+    expect_same("tree conv snapshots", ring.data(), got_ring.data(), ring.size() * 2, M);
+    expect_same("tree recur snapshots", state.data(), got_s.data(), state.size() * 4, M);
+    if (cr.gap_damage() || sr.gap_damage()) {
+        std::printf("  [FAIL] GDP tree wrote outside the ring\n");
+        ++g_fail;
+    }
+    std::printf("  gdp tree rows=%d capacity=%d first=%d lb=%d\n", M, capacity, first, (int)has_lb);
+}
+
 // Sanity of the reference itself: the CPU runtime's conv output must match a scalar C++ evaluation closely.
 void test_conv_matches_scalar(Cl& cl) {
     std::mt19937 rng(7);
@@ -937,6 +1014,10 @@ int main(int argc, char** argv) {
             return g_fail ? 1 : 0;
         }
         test_conv_matches_scalar(cl);
+        test_gdp_tree(cl, 5, 0, {-1, 0, 0, 1}, true, 71u);
+        test_gdp_tree(cl, 9, 8, {-1, 0, 1, 0, 3, 2, 1, 6}, false, 72u);
+        test_gdp_tree(cl, 17, 15, {-1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 10, 4, 13}, true, 73u);
+        test_gdp_tree(cl, 17, 11, {-1, 0, 1, 2, 3, 4, 5, 6, 2, 0, 9}, false, 74u);
         test_gdp(cl, 2, 5, 6, 11u, true);
         test_gdp(cl, 2, 16, 5, 12u, false, /*pad=*/true);
         test_gdp(cl, 3, 1, 3, 13u, true);      // one slot: degenerates to the serial kernel

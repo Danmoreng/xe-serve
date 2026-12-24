@@ -13,6 +13,7 @@
 
 #include "../src/qwen4_kv_block_table.hpp"
 
+#include <algorithm>
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
@@ -63,6 +64,28 @@ struct CpuBackend final : Q4KvBlockPool::Backend {
     void d2h(void* dst, const void* src, size_t bytes) override {
         std::memcpy(dst, src, bytes);
     }
+    void* alloc_host_block(size_t bytes) override {
+        if (fail_host_after >= 0 && static_cast<int>(host_alloc_count) >= fail_host_after) {
+            throw std::runtime_error("simulated HostPinBudget exhaustion");
+        }
+        auto a = std::make_unique<Alloc>();
+        a->data.assign(bytes, 0);
+        void* p = a->data.data();
+        live_host.emplace(p, std::move(a));
+        ++host_alloc_count;
+        return p;
+    }
+    void free_host_block(void* ptr, size_t bytes) noexcept override {
+        auto it = live_host.find(ptr);
+        assert(it != live_host.end());
+        assert(it->second->data.size() == bytes);
+        live_host.erase(it);
+        ++host_free_count;
+    }
+    std::map<void*, std::unique_ptr<Alloc>> live_host;
+    size_t host_alloc_count = 0;
+    size_t host_free_count = 0;
+    int fail_host_after = -1;
     void sync() override { ++sync_count; }
 };
 
@@ -219,6 +242,90 @@ void test_cow_detach_on_unaligned_write() {
     std::printf("[PASS] COW detach on unaligned write\n");
 }
 
+void test_prepare_restore_partial_and_full_miss() {
+    CpuBackend be;
+    const auto g = make_geom(3, 2);
+    auto toks_a = make_tokens(2048, 1000);
+    auto toks_partial = make_tokens(3072, 1000);
+    auto toks_miss = make_tokens(2048, 9000);
+    for (size_t i = 1024; i < toks_partial.size(); ++i) toks_partial[i] += 20000;
+    const Q4KvBlockPool::KeyContext ctx{1024, 0x0202, 0, 4242ULL};
+
+    {
+        Q4KvBlockPool pool(be, g, 2, 8, 8);
+        assert(pool.prepare_slot_write(0, 0, 2048));
+        const int32_t a0 = pool.slot_phys_id(0, 0);
+        const int32_t a1 = pool.slot_phys_id(0, 1);
+        for (int layer = 0; layer < g.num_qsa_layers; ++layer) {
+            std::memset(pool.block_layer_ptr(a0, layer), 0x50 + layer, g.layer_block_bytes());
+            std::memset(pool.block_layer_ptr(a1, layer), 0x70 + layer, g.layer_block_bytes());
+        }
+        assert(pool.publish_prefix_blocks(0, ctx, toks_a.data(), toks_a.size()) == 2);
+
+        // A restores into the second slot as two shared blocks.
+        assert(pool.prepare_restore(1, ctx, toks_a.data(), toks_a.size()) == 2);
+        assert(pool.slot_phys_id(1, 0) == a0 && pool.slot_phys_id(1, 1) == a1);
+        assert(pool.phys_refcount(a0) == 3 && pool.phys_refcount(a1) == 3);
+
+        // Partial B keeps only block zero shared and allocates the missing tail.
+        assert(pool.prepare_restore(1, ctx, toks_partial.data(), toks_partial.size()) == 1);
+        assert(pool.slot_num_blocks(1) == 3);
+        assert(pool.slot_phys_id(1, 0) == a0);
+        assert(pool.slot_phys_id(1, 1) != a1);
+        assert(pool.phys_refcount(a0) == 3);
+        assert(pool.phys_refcount(a1) == 2);
+        for (size_t b = 1; b < 3; ++b) {
+            const int32_t pid = pool.slot_phys_id(1, static_cast<int>(b));
+            for (int layer = 0; layer < g.num_qsa_layers; ++layer)
+                std::memset(pool.block_layer_ptr(pid, layer), static_cast<int>(0x90 + b + layer), g.layer_block_bytes());
+        }
+
+        // Reattaching A must not disturb either published A plane.
+        assert(pool.prepare_restore(1, ctx, toks_a.data(), toks_a.size()) == 2);
+        for (int layer = 0; layer < g.num_qsa_layers; ++layer) {
+            const auto* p0 = static_cast<const uint8_t*>(pool.block_layer_ptr(a0, layer));
+            const auto* p1 = static_cast<const uint8_t*>(pool.block_layer_ptr(a1, layer));
+            assert(std::all_of(p0, p0 + g.layer_block_bytes(),
+                               [&](uint8_t v) { return v == uint8_t(0x50 + layer); }));
+            assert(std::all_of(p1, p1 + g.layer_block_bytes(),
+                               [&](uint8_t v) { return v == uint8_t(0x70 + layer); }));
+        }
+
+        // A sub-block prompt (17 tokens) can never attach a 1024-token block: it is a full
+        // miss, releases the old attachment and allocates exactly one private block.
+        auto toks_sub = make_tokens(17, 1000);
+        assert(pool.prepare_restore(1, ctx, toks_sub.data(), toks_sub.size()) == 0);
+        assert(pool.slot_num_blocks(1) == 1);
+        assert(pool.slot_phys_id(1, 0) != a0);
+        assert(pool.phys_refcount(a0) == 2 && pool.phys_refcount(a1) == 2);
+
+        // A full miss releases the old attachment before allocating replacement blocks.
+        assert(pool.prepare_restore(1, ctx, toks_miss.data(), toks_miss.size()) == 0);
+        assert(pool.slot_num_blocks(1) == 2);
+        assert(pool.slot_phys_id(1, 0) != a0 && pool.slot_phys_id(1, 1) != a1);
+        assert(pool.phys_refcount(a0) == 2 && pool.phys_refcount(a1) == 2);
+        for (size_t b = 0; b < 2; ++b) {
+            const int32_t pid = pool.slot_phys_id(1, static_cast<int>(b));
+            for (int layer = 0; layer < g.num_qsa_layers; ++layer)
+                std::memset(pool.block_layer_ptr(pid, layer), 0xB0 + layer, g.layer_block_bytes());
+        }
+        assert(pool.prepare_restore(1, ctx, toks_a.data(), toks_a.size()) == 2);
+        for (int layer = 0; layer < g.num_qsa_layers; ++layer) {
+            const auto* p0 = static_cast<const uint8_t*>(pool.block_layer_ptr(a0, layer));
+            const auto* p1 = static_cast<const uint8_t*>(pool.block_layer_ptr(a1, layer));
+            assert(std::all_of(p0, p0 + g.layer_block_bytes(),
+                               [&](uint8_t v) { return v == uint8_t(0x50 + layer); }));
+            assert(std::all_of(p1, p1 + g.layer_block_bytes(),
+                               [&](uint8_t v) { return v == uint8_t(0x70 + layer); }));
+        }
+        pool.release_slot(0);
+        pool.release_slot(1);
+    }
+    assert(be.live.empty());
+    assert(be.alloc_count == be.free_count);
+    std::printf("[PASS] prepare_restore partial/full miss and shared-plane preservation\n");
+}
+
 void test_eviction_safety_and_collision_witness() {
     CpuBackend be;
     const auto g = make_geom(2, 2);
@@ -252,13 +359,94 @@ void test_eviction_safety_and_collision_witness() {
     std::printf("[PASS] eviction safety & collision witness\n");
 }
 
+void test_streaming_vram_bound_and_rollback() {
+    CpuBackend be;
+    const auto g = make_geom(2, 2);
+    const int kResBlocks = 24;
+    const size_t n_lay = static_cast<size_t>(g.num_qsa_layers);
+
+    // 1. Cold single-jump write 0 -> 64K must never allocate > kResBlocks VRAM blocks.
+    {
+        Q4KvBlockPool pool(be, g, 1, 128, 0);
+        const int end_pos = 64 * 1024;
+        const int end_blk = (end_pos - 1) >> Q4KvBlockGeom::kBlockShift;
+        (void)pool.demote_cold_blocks(0, kResBlocks, end_blk, 1);
+        assert(pool.ensure_slot_blocks_streaming(0, end_pos, kResBlocks, 1));
+        assert(!pool.prepare_slot_write(0, 0, end_pos));
+        assert(pool.slot_num_blocks(0) == 64);
+        assert(pool.stats().vram_allocated_blocks == static_cast<size_t>(kResBlocks));
+        assert(pool.stats().host_allocated_blocks == 40);
+        assert(be.alloc_count == static_cast<size_t>(kResBlocks) * n_lay);
+        assert(be.host_alloc_count == 40u * n_lay);
+        assert(!pool.is_host_block(pool.slot_phys_id(0, 0)));  // sink pinned in VRAM
+        for (int b = 1; b < 41; ++b) assert(pool.is_host_block(pool.slot_phys_id(0, b)));
+        for (int b = 41; b < 64; ++b) assert(!pool.is_host_block(pool.slot_phys_id(0, b)));
+        pool.release_slot(0);
+    }
+    assert(be.live.empty() && be.live_host.empty());
+    assert(be.alloc_count == be.free_count);
+    assert(be.host_alloc_count == be.host_free_count);
+
+    // 2. Incremental growth 24K -> 46K -> 64K reuses demoted VRAM blocks without overshoot.
+    {
+        const size_t vram_base = be.alloc_count;
+        Q4KvBlockPool pool(be, g, 1, 128, 0);
+        auto step_write = [&](int s, int e) {
+            const int end_blk = (e - 1) >> Q4KvBlockGeom::kBlockShift;
+            (void)pool.demote_cold_blocks(0, kResBlocks, end_blk, 1);
+            (void)pool.ensure_slot_blocks_streaming(0, e, kResBlocks, 1);
+            (void)pool.prepare_slot_write(0, s, e);
+            assert(pool.stats().vram_allocated_blocks <= static_cast<size_t>(kResBlocks));
+            assert((be.alloc_count - vram_base) <= static_cast<size_t>(kResBlocks) * n_lay);
+        };
+        step_write(0, 24 * 1024);
+        assert(pool.stats().host_allocated_blocks == 0);
+        step_write(24 * 1024, 46 * 1024);
+        assert(pool.count_slot_host_blocks(0) == 22);
+        step_write(46 * 1024, 64 * 1024);
+        assert(pool.count_slot_host_blocks(0) == 40);
+        assert(pool.stats().vram_allocated_blocks == static_cast<size_t>(kResBlocks));
+        pool.release_slot(0);
+    }
+    assert(be.live.empty() && be.live_host.empty());
+
+    // 3. Mid-loop alloc_host_block failure in demote_cold_blocks rolls back cleanly with sync().
+    {
+        Q4KvBlockPool pool(be, g, 1, 64, 0);
+        assert(pool.ensure_slot_blocks_streaming(0, 24 * 1024, kResBlocks, 1));
+        const size_t sync_before = be.sync_count;
+        // Allow exactly 1 host block (n_lay allocs), fail on the 2nd.
+        be.fail_host_after = static_cast<int>(be.host_alloc_count + n_lay);
+        bool threw = false;
+        try {
+            (void)pool.demote_cold_blocks(0, kResBlocks, 30, 1);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        be.fail_host_after = -1;
+        assert(threw);
+        assert(be.sync_count > sync_before);
+        // No block was switched to host and the rolled-back host block is reusable.
+        assert(pool.count_slot_host_blocks(0) == 0);
+        assert(pool.demote_cold_blocks(0, kResBlocks, 30, 1) == 7);
+        assert(pool.count_slot_host_blocks(0) == 7);
+        pool.release_slot(0);
+    }
+    assert(be.live.empty() && be.live_host.empty());
+    assert(be.alloc_count == be.free_count);
+    assert(be.host_alloc_count == be.host_free_count);
+    std::printf("[PASS] streaming VRAM bound, incremental growth, and demote rollback\n");
+}
+
 } // namespace
 
 int main() {
     test_geometry();
     test_zerocopy_c8_32k_sharing();
     test_cow_detach_on_unaligned_write();
+    test_prepare_restore_partial_and_full_miss();
     test_eviction_safety_and_collision_witness();
+    test_streaming_vram_bound_and_rollback();
     std::printf("[ALL PASS] test_qwen4_kv_block_table_cpu\n");
     return 0;
 }

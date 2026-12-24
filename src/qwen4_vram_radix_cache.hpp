@@ -624,7 +624,12 @@ template<class Engine, class Upload = std::nullptr_t>
 void q4_restore_cached_prefix(Q4PrefixCache& host, Engine& engine,
                               const std::shared_ptr<const Q4PrefixEntry>& entry, Upload* pending = nullptr) {
     if constexpr (requires { engine.zc_try_restore_prefix(*entry); }) {
-        if (engine.kv_zc_enabled() && engine.zc_try_restore_prefix(*entry)) return;
+        if (engine.kv_zc_enabled()) {
+            // Paged engines have no contiguous KV buffers for a fallback upload.
+            if (!engine.zc_try_restore_prefix(*entry))
+                throw std::runtime_error("Qwen4 paged prefix restore rejected");
+            return;
+        }
     }
     bool restored = false;
     if constexpr (requires { engine.l0_; engine.state_layer(0); }) {

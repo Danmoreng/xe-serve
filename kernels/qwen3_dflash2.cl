@@ -398,3 +398,60 @@ kernel void dflash2_remap_ids(
     if (i >= N) return;
     ids[i] = id_map[ids[i]];
 }
+
+// NemoChonk Nano uses two dynamic, four-tap convolutions per sublayer.
+// One work item owns one (row, channel). Round base and dynamic updates
+// separately, and never read across a block boundary or from a future row.
+kernel void dflash2_grouped_conv4_bf16(
+    global const ushort* restrict x,
+    global const ushort* restrict coeff,
+    global const ushort* restrict base,
+    global ushort* restrict out,
+    const int width, const int side
+) {
+    const int c = (int)get_global_id(0);
+    const int row = (int)get_group_id(1);
+    if (c >= width) return;
+    const int groups = width / 16;
+    float sum = 0.0f;
+    for (int j = 0; j < 4 && j <= (row & 15); ++j) {
+        const float input = bf16_to_f32(x[(row - j) * width + c]);
+        const float w = bf16_to_f32(base[(4 * side + j) * width + c]);
+        const float d = bf16_to_f32(coeff[(8 * row + 4 * side + j) * groups + c / 16]);
+        const float term = bf16_to_f32(f32_to_bf16(input * w));
+        sum = bf16_to_f32(f32_to_bf16(sum + term));
+        sum = bf16_to_f32(f32_to_bf16(fma(input, d, sum)));
+    }
+    out[row * width + c] = f32_to_bf16(sum);
+}
+
+// Tree rows are stored in topological order after the common prefix. Keep
+// scores in physical order so the target's stable tie-break still holds.
+__attribute__((reqd_work_group_size(16, 1, 1)))
+kernel void dflash2_tree_mask_scores(
+    global float* restrict scores, global const uint* restrict ancestors,
+    const int prefix, const int stride, const int first_row
+) {
+    const int col = get_local_id(0);
+    const int row = get_group_id(1);
+    if (prefix + col < stride && !(ancestors[first_row + row] & (1u << col)))
+        scores[(size_t)row * stride + prefix + col] = -INFINITY;
+}
+
+// For a dense row (also when the batch straddles the sparse cutoff), compact
+// the ancestor positions before split-K. Holes would change the reduction order.
+__attribute__((reqd_work_group_size(128, 1, 1)))
+kernel void dflash2_tree_dense_indices(
+    global int* restrict indices, global const uint* restrict ancestors,
+    const int prefix, const int stride
+) {
+    const int row = get_group_id(1), col = get_global_id(0);
+    uint mask = ancestors[row];
+    if (col >= stride || prefix + (int)popcount(mask) > stride) return;
+    int pos = col;
+    if (col >= prefix) {
+        for (int j = prefix; j < col && mask; ++j) mask &= mask - 1;
+        pos = mask ? prefix + (int)ctz(mask) : -1;
+    }
+    indices[(size_t)row * stride + col] = pos;
+}

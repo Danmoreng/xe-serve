@@ -50,6 +50,13 @@ inline int moe_lend_slot_cap(const std::vector<uint64_t>& per_expert, uint64_t l
     return (int)cap;
 }
 
+// Class that borrows KV pages. Mixed-bitrate checkpoints have one residency class per expert shape; the class with the
+// most layers benefits most from extra slots. The first one wins a tie.
+inline size_t moe_lend_class_index(const std::vector<size_t>& layers_per_class) {
+    if (layers_per_class.empty()) throw std::invalid_argument("moe_lend_class_index: no residency class");
+    return (size_t)(std::max_element(layers_per_class.begin(), layers_per_class.end()) - layers_per_class.begin());
+}
+
 // Slab geometry of one elastic residency class. Tensor t's slot s lives at [s * pe_t, (s + 1) * pe_t) of its range.
 struct MoeLendGeometry {
     int s_base = 0;                    // slots on fixed pages (always mapped)

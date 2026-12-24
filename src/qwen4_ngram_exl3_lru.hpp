@@ -124,7 +124,13 @@ private:
 
     size_t set_index(uint64_t key) const noexcept {
         const uint64_t h = key * 0x9E3779B97F4A7C15ULL;
+#if defined(_MSC_VER) && !defined(__clang__)
+        unsigned __int64 hi = 0;
+        (void)_umul128(h, static_cast<unsigned __int64>(num_sets_), &hi);
+        return static_cast<size_t>(hi);
+#else
         return (size_t)(((__uint128_t)h * num_sets_) >> 64);
+#endif
     }
 
     void promote_locked(size_t base, size_t w) const noexcept {

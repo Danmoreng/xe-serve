@@ -192,6 +192,71 @@ int main(int argc, char** argv) {
         }
         CHECK(bad == 0, "gated rmsnorm: %d of %d outside tolerance", bad, M * I);
         std::printf("  gated rmsnorm M=%d I=%d GS=%d: %d/%d exact\n", M, I, GS, exact, M * I);
+
+        // The fused prompt kernel gives the bytes of gated rmsnorm -> nh_fwht128_actq8_g128, and the per-block-scale W8A8
+        // GEMM equals the integer reference on those rows.
+        std::vector<int8_t> sg((size_t)I);
+        for (auto& v : sg) v = (rng() & 1) ? 1 : -1;
+        ze_kernel_handle_t k_fused = rt.get_kernel(mod, "nh_gated_rmsnorm_had128_actq8_g128");
+        ze_kernel_handle_t k_actq = rt.get_kernel(mod, "nh_fwht128_actq8_g128");
+        void* dsg = d.up(sg); void* dq0 = d.alloc((size_t)M * I); void* dq1 = d.alloc((size_t)M * I);
+        const size_t ns = (size_t)M * (I / 128);
+        void* ds0 = d.alloc(ns * 4); void* ds1 = d.alloc(ns * 4);
+        for (int gs : {256, 512, 1024}) {
+            rt.launch(k_gnorm, (uint32_t)(I / gs), (uint32_t)M, 1u, 256u, 1u, 1u, dy, dz, dw, dout, I, ZS, gs, eps);
+            rt.launch(k_actq, (uint32_t)M, 1u, 1u, 256u, 1u, 1u, dout, dsg, dq0, ds0, I, M);
+            rt.launch(k_fused, (uint32_t)M, 1u, 1u, (uint32_t)(32 * (I / gs)), 1u, 1u, dy, dz, dw, dsg, dq1, ds1, I, ZS, gs, M, eps);
+            const auto q0 = d.down<int8_t>(dq0, (size_t)M * I), q1 = d.down<int8_t>(dq1, (size_t)M * I);
+            const auto nz = std::count_if(q0.begin(), q0.end(), [](int8_t v) { return v != 0; });
+            CHECK(q0 == q1 && nz > M * I / 2, "fused gated rmsnorm GS=%d: INT8 rows differ", gs);
+            CHECK(d.down<float>(ds0, ns) == d.down<float>(ds1, ns), "fused gated rmsnorm GS=%d: scales differ", gs);
+        }
+        {  // relu^2 -> quantization, same bytes as the two kernels
+            ze_kernel_handle_t k_r = rt.get_kernel(mod, "nh_relu2_bf16"), k_rq = rt.get_kernel(mod, "nh_relu2_had128_actq8_g128");
+            rt.launch(k_r, (uint32_t)((I + 255) / 256), (uint32_t)M, 1u, 256u, 1u, 1u, dy, dout, I);
+            rt.launch(k_actq, (uint32_t)M, 1u, 1u, 256u, 1u, 1u, dout, dsg, dq0, ds0, I, M);
+            rt.launch(k_rq, (uint32_t)M, 1u, 1u, 256u, 1u, 1u, dy, dsg, dq1, ds1, I, M);
+            CHECK(d.down<int8_t>(dq0, (size_t)M * I) == d.down<int8_t>(dq1, (size_t)M * I) && d.down<float>(ds0, ns) == d.down<float>(ds1, ns),
+                  "fused relu2 quantization differs from the two-kernel chain");
+        }
+    }
+
+    // ---- W8A8 GEMM with per-128-block activation scales against exact int32 block dots: row tails, a 16-column tail,
+    //      both work-group sizes, and block scales spread over 2^10.
+    {
+        ze_kernel_handle_t k_g128 = rt.get_kernel(rt.load_module(argv[1], "qwen4_i8_tiers"), "qwen4_i8_row_w8a8_g128_prefill");
+        const int K = 512, N = 304;
+        for (int M : {17, 64, 77, 131, 256}) {
+            std::vector<int8_t> x((size_t)M * K), wt((size_t)N * K);
+            for (auto& v : x) v = (int8_t)((int)(rng() % 255u) - 127);
+            for (auto& v : wt) v = (int8_t)((int)(rng() % 255u) - 127);
+            std::vector<float> sx((size_t)(K / 128) * M), sc((size_t)N);
+            for (auto& v : sx) v = std::ldexp(1.0f + (float)(rng() % 1000u) / 1000.0f, -(int)(rng() % 10u) - 4);
+            for (auto& v : sc) v = 1e-3f * (1.0f + (float)(rng() % 1000u) / 1000.0f);
+            std::vector<int8_t> vnni((size_t)N * K);  // [N/16, K/32, 8, 16 lanes, 4 bytes]
+            for (int n = 0; n < N; ++n)
+                for (int k = 0; k < K; ++k)
+                    vnni[(((size_t)(n / 16) * (K / 32) + k / 32) * 8 + (k % 32) / 4) * 64 + (size_t)(n % 16) * 4 + k % 4] = wt[(size_t)n * K + k];
+            void* dxi = d.up(x); void* dsx = d.up(sx); void* dwt = d.up(vnni); void* dsc = d.up(sc); void* dyo = d.alloc((size_t)M * N * 2);
+            const int tile = M > 64 ? 128 : 64;
+            rt.launch(k_g128, (uint32_t)((N + 255) / 256), (uint32_t)((M + tile - 1) / tile), 1u, (uint32_t)(4 * tile), 1u, 1u, dxi, dsx,
+                      dwt, dsc, dyo, M, N, K);
+            const auto yo = d.down<uint16_t>(dyo, (size_t)M * N);
+            int bad = 0;
+            for (int m = 0; m < M; ++m)
+                for (int n = 0; n < N; ++n) {
+                    double r = 0.0, l1 = 0.0;
+                    for (int g = 0; g < K / 128; ++g) {
+                        int t = 0;
+                        for (int k = g * 128; k < (g + 1) * 128; ++k) t += (int)x[(size_t)m * K + k] * wt[(size_t)n * K + k];
+                        const double v = (double)t * sx[(size_t)g * M + m] * sc[(size_t)n];
+                        r += v; l1 += std::fabs(v);
+                    }
+                    bad += !bf16_in(bf2f(yo[(size_t)m * N + n]), r - 1e-6 * l1, r + 1e-6 * l1);
+                }
+            CHECK(bad == 0, "w8a8 g128 gemm M=%d: %d of %d outputs outside tolerance", M, bad, M * N);
+        }
+        std::printf("  w8a8 g128 gemm: checked against the int32 reference\n");
     }
 
     // ---- relu^2 (exact: one FP32 multiply of a BF16 value, then BF16 rounding).

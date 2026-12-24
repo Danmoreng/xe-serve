@@ -1496,6 +1496,107 @@ kernel void exl3_dp_silu_mul_actq_i8_row(
     }
 }
 
+// Fused SwiGLU silu(gate) * up + H128 rotation + per-row INT8 quantization for a fused gate_up
+// activation buffer [M, 2K] (gate columns first, then up). Register-caching the rotated row avoids
+// both the BF16 activation round trip and the second gate_up read of a two-pass fused kernel.
+// Bit-exact contract with silu_mul_bf16 + exl3_dp_actq_i8_row: the SwiGLU result is rounded to
+// BF16 before the suh multiply; pass 1 uses the unrounded FWHT values for the row maximum; pass 2
+// uses the same half-rounded values as the SLM cache for K <= 8192 and the unrounded FWHT values
+// for K > 8192. K <= 18432 gives at most nine 128-wide blocks to each of the 16 sub-groups, so the
+// complete rotated row stays in registers (9 * 8 = 72 FP32 values per lane).
+// Grid: (M, 1, 1), Local: (256, 1, 1)
+#define EXL3_GU_REG_NSG 16
+#define EXL3_GU_REG_MAXITER 9
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(256, 1, 1)))
+kernel void exl3_dp_silu_mul_actq_i8_row_gu_reg(
+    global const ushort* restrict Gu_bf16,
+    global const half*   restrict Suh,
+    global char*         restrict Out_i8,
+    global float*        restrict Sx,
+    global float*        restrict Xhat_sum,
+    const int M, const int K
+) {
+    local float slm_red[EXL3_GU_REG_NSG];
+    const int m     = (int)get_group_id(0);
+    const int sg    = (int)get_sub_group_id();
+    const int lane  = (int)get_sub_group_local_id();
+    if (m >= M) return;
+    const int n_blk = K >> 7;
+    const bool half_cache = (K <= 8192);
+
+    global const ushort* gp = Gu_bf16 + (long)m * (2 * K);
+    global const ushort* up = gp + K;
+    global char*         op = Out_i8 + (long)m * K;
+
+    float rot[EXL3_GU_REG_MAXITER][8];
+    float sg_max = 0.0f;
+    #pragma unroll
+    for (int bi = 0; bi < EXL3_GU_REG_MAXITER; ++bi) {
+        const int blk = sg + bi * EXL3_GU_REG_NSG;
+        if (blk < n_blk) {
+            const int k0 = blk * 128;
+            const ushort8 graw = intel_sub_group_block_read_us8(gp + k0);
+            const ushort8 uraw = intel_sub_group_block_read_us8(up + k0);
+            const ushort8 sraw = intel_sub_group_block_read_us8((global const ushort*)(Suh + k0));
+            float v[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float gv = intel_convert_as_bfloat16_float(graw[j]);
+                const float uv = intel_convert_as_bfloat16_float(uraw[j]);
+                const float a  = (gv / (1.0f + exp(-gv))) * uv;
+                const float ab = intel_convert_as_bfloat16_float(intel_convert_bfloat16_as_ushort(a));
+                v[j] = ab * (float)as_half(sraw[j]);
+            }
+            xe2_fwht128_sg16(v, lane);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                sg_max = fmax(sg_max, fabs(v[j]));
+                rot[bi][j] = half_cache ? (float)as_half(as_ushort((half)v[j])) : v[j];
+            }
+        }
+    }
+    sg_max = sub_group_reduce_max(sg_max);
+    if (lane == 0) slm_red[sg] = sg_max;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float rmax = 0.0f;
+    #pragma unroll
+    for (int s_i = 0; s_i < EXL3_GU_REG_NSG; ++s_i) rmax = fmax(rmax, slm_red[s_i]);
+    const float scale = fmax(rmax / 127.0f, 1e-12f);
+    const float inv_s = (rmax > 1e-12f) ? (127.0f / rmax) : 0.0f;
+
+    int sg_qsum = 0;
+    #pragma unroll
+    for (int bi = 0; bi < EXL3_GU_REG_MAXITER; ++bi) {
+        const int blk = sg + bi * EXL3_GU_REG_NSG;
+        if (blk < n_blk) {
+            const int k0 = blk * 128;
+            uchar8 q_vec;
+            int gsum = 0;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int q = clamp((int)rint(rot[bi][j] * inv_s), -127, 127);
+                q_vec[j] = (uchar)(char)q;
+                gsum += q;
+            }
+            intel_sub_group_block_write_uc8((global uchar*)(op + k0), q_vec);
+            sg_qsum += sub_group_reduce_add(gsum);
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lane == 0) slm_red[sg] = (float)sg_qsum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg == 0 && lane == 0) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int s_i = 0; s_i < EXL3_GU_REG_NSG; ++s_i) tot += slm_red[s_i];
+        Sx[m] = scale;
+        Xhat_sum[m] = scale * tot;
+    }
+}
+#undef EXL3_GU_REG_MAXITER
+#undef EXL3_GU_REG_NSG
+
 __attribute__((intel_reqd_sub_group_size(16)))
 __attribute__((reqd_work_group_size(16 * EXL3_DP_NSG, 1, 1)))
 kernel void exl3_dp_gemm_i8_row(

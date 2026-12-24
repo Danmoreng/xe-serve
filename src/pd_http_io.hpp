@@ -5,6 +5,7 @@
 // POSIX socket, scatter/gather send, and HTTP chunked-response helpers shared by
 // the P4DX transport bridge. No engine or GPU dependencies.
 
+#include "platform_compat.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -45,7 +46,7 @@ public:
     int get() const noexcept { return fd_; }
     explicit operator bool() const noexcept { return fd_ >= 0; }
     int release() noexcept { int f = fd_; fd_ = -1; return f; }
-    void reset(int next = -1) noexcept { if (fd_ >= 0) ::close(fd_); fd_ = next; }
+    void reset(int next = -1) noexcept { if (fd_ >= 0) xe_close_socket(fd_); fd_ = next; }
 };
 
 inline void set_sock_timeouts(int fd, uint32_t io_ms) noexcept {

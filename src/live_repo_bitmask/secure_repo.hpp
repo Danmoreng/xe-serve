@@ -172,6 +172,14 @@ public:
 
     explicit RepoGroundingRoot(const std::filesystem::path& root) {
         if (root.empty()) throw std::runtime_error("repo grounding root is empty");
+#if defined(_WIN32)
+        std::error_code ec;
+        root_ = std::filesystem::canonical(root, ec);
+        if (ec || !std::filesystem::is_directory(root_, ec)) {
+            throw std::runtime_error("repo grounding root cannot be opened: " + ec.message());
+        }
+        root_fd_ = -1;
+#else
         const int fd = ::open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         if (fd < 0) {
             throw std::runtime_error("repo grounding root cannot be opened: " + std::string(std::strerror(errno)));
@@ -202,6 +210,7 @@ public:
             detail::close_fd(root_fd_);
             throw std::runtime_error("repo grounding root is not absolute");
         }
+#endif
     }
 
     RepoGroundingRoot(const RepoGroundingRoot& other) : root_(other.root_) {

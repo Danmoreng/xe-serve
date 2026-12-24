@@ -2137,6 +2137,7 @@ struct LlamaT2KvDev {
         }
     }
     void flush() { l0.sync(); }
+    void poison() noexcept { l0.dma_fault_poisoned_ = true; }
 };
 } // namespace
 

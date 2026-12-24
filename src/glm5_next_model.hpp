@@ -370,10 +370,15 @@ inline Glm5ArenaPlan glm5_plan_arena(const Glm5ArenaGeo& g, size_t dev_budget) {
         const size_t a8d = mq * I;
         const size_t sxd = mq * (I / 128) * 4;
         const size_t xhd = mq * 4;
-        const size_t ag = md * (size_t)H * 2;
+        // pre_a_g is EXL3-only decode-row scratch; the FP8 grouped path reuses it as the
+        // [pair, I] BF16 SwiGLU activation slab.
+        const size_t ag = g.exl3 ? md * (size_t)H * 2 : mnp * I * 2;
         const size_t au = md * (size_t)H * 2;
         const size_t ad = md * I * 2;
-        const size_t wq = (size_t)g.strip_item_cap * (size_t)H * I;
+        // EXL3 uses pre_wq as the dequantized weight-strip cache; the FP8 grouped path reuses the
+        // same region as the [pair, H] BF16 down-projection slab, which is far smaller.
+        const size_t wq = g.exl3 ? (size_t)g.strip_item_cap * (size_t)H * I
+                                 : (size_t)g.moe_max_pairs * (size_t)H * 2;
         set(kGabPreQ8, "pre_q8", q8, kGalRouted, true);
         set(kGabPreSx, "pre_sx", sx, kGalRouted, true);
         set(kGabPreXh, "pre_xh", xh, kGalRouted, true);

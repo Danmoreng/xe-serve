@@ -11,9 +11,9 @@ Core philosophy: **fail closed** (never guess quant/geometry from filenames or s
 
 ## 1. Zero-spill & portable SPIR-V kernel gate (build-time + load-time)
 
-- **Dual-SKU `0 B` spill & zero-FP64 SPIR-V (`./kernels/build_all.sh`):** every dispatched kernel must compile with `0 B` spill on both `bmg_g21` and `bmg_g31`, and every `.spv` (`40/40`) must declare zero `OpCapability Float64` (guard AOT-only `double` paths behind `#ifndef XE2_PORTABLE_SPV`). `parse_stats()` fails closed directly on `.ze_info` schema drift (`per_thread_scratch_size` without `spill_size:` or missing `execution_environment`/`simd_size`).
+- **Dual-SKU `0 B` spill & zero-FP64 SPIR-V (`./kernels/build_all.sh`):** every dispatched kernel must compile with `0 B` spill on both `bmg_g21` and `bmg_g31`, and every `.spv` (`47/47`) must declare zero `OpCapability Float64` (guard AOT-only `double` paths behind `#ifndef XE2_PORTABLE_SPV`). `parse_stats()` fails closed directly on `.ze_info` schema drift (`per_thread_scratch_size` without `spill_size:` or missing `execution_environment`/`simd_size`).
 - **Lean `_decode128` twins (`VER-019`):** prune prefill-only kernels with `-D<MOD>_DECODE128_ONLY`; list every decode-dispatched prefix in `build_all.sh` (never narrow a filter to hide a spill).
-- **Manifest & load-time gate:** keep `install.sh` (`KERNEL_STEMS` `37` required / `OPTIONAL_KERNEL_STEMS` `3` optional = `111` required / `120` total files) synced with `src/hardware_doctor.hpp` (`tests/test_kernel_manifest.py`), grep `src/` + `tests/` before pruning kernels, and keep `L0Runtime` `zeKernelGetProperties().spillMemSize == 0` active (`XE_ALLOW_KERNEL_SPILLS=1` is diagnostic-only).
+- **Manifest & load-time gate:** keep `install.sh` (`KERNEL_STEMS` `38` required / `OPTIONAL_KERNEL_STEMS` `9` optional = `47` modules, `114` required / `141` total files, `1,280` unique kernels) synced with `src/hardware_doctor.hpp` (`tests/test_kernel_manifest.py`), grep `src/` + `tests/` before pruning kernels, and keep `L0Runtime` `zeKernelGetProperties().spillMemSize == 0` active (`XE_ALLOW_KERNEL_SPILLS=1` is diagnostic-only).
 
 ## 2. Strict wire, cache, and manifest contracts
 
@@ -33,12 +33,14 @@ Core philosophy: **fail closed** (never guess quant/geometry from filenames or s
   - Any scope-exit destructor that dispatches GPU work or can throw (guarded by `std::uncaught_exceptions() == entry`) **MUST** be `~Guard() noexcept(false)` (implicit `noexcept(true)` crashes the server via `std::terminate()`).
   - Wrap `dlopen`/C heap allocations (e.g. `WebPDecodeRGB`) in RAII *before* `std::vector::assign()`.
 - **Cross-engine enum audit:** adding a value to a shared policy enum (`Exl3PrefillDtype::Int4`, `Q4KvFormat::ManifoldS4d2b`) requires auditing every `switch`/`==` across all 10 engines (`src/*_{model,engine}.cpp`) so scratch + kernels are allocated everywhere accepted, or rejected fail-closed.
+- **EXL3 Multi-GPU Parity Rule:** any new EXL3 engine or loader must wire `--pp` stage slicing and `--tp`/`--ep` sharding (matching the engine's non-EXL3 multi-GPU topology) or document an explicit architectural waiver in `tests/test_engine_parity_matrix.py` instead of leaving a silent or forgotten single-GPU guard.
 
 ## 4. Differential exactness & speculative parity
 
 - **Exact kernels:** verify `>= 3` seeds, NaN/Inf/signed-zero/subnormals, unaligned tails, `M` and depth boundaries, and unchanged subgroup/reduction order.
 - **Lossy formats & QAT contract rule:** prove (a) KL/`rel_l2` vs BF16 (`tests/quality_gate_suite.py` + `--nc2-known-bad`) and (b) `ndiff = 0` vs CPU/FP32 reference of the same format. **Never** lower activation precision below a checkpoint's QAT contract (discard uncalibrated `W4A4` on `W4A8`/BF16 models immediately if coherence degrades).
 - **Speculative greedy parity (`ndiff = 0`):** `--mtp-k`, `--dflash`, `--dspark`, `--suffix-draft`, `qwen4_tree`, and SoloSpec must match serial greedy (`XE_G4DF_BATCH_VERIFY=1` and `XE_MOE_CPU_COLD=1|fast` sit outside). Always call `clamp_spec_accepted_tokens()` BEFORE committing KV/state/taps (`#189`), check `eos.count(drafts[d])` **before** `++acc` in sampled loops, and keep `SpecAdaptiveBackoff` history-only.
+- **Speculative Accepted-Draft-EOS Contract:** every speculative loop MUST break immediately on an accepted draft EOS (never emit a trailing draft or phantom bonus token), keep KV `pos` and prefix-cache `history` strictly equal to committed KV tokens (never record an uncommitted bonus EOS), and invalidate live prefix-cache state cleanly on any mid-span non-EOS callback/stop-string/guard stop (`tests/test_spec_eos_contract_cpu.cpp`).
 
 ## 5. Static audit (`19` gates) & `G1–G8` matrix
 
@@ -60,6 +62,7 @@ Core philosophy: **fail closed** (never guess quant/geometry from filenames or s
 Per `docs/RELEASE-CONDITIONS.md`:
 - **Zero `--greedy` speed headlines (HARD RULE):** `--greedy` (`temp=0`) is strictly for `ndiff = 0`. Publish real model-card sampling (`n >= 3` median) across full context curves (`4K -> 256K+`, `prefix_cache_hits == 0`) via `tools/xe_release_bench.py`.
 - **Provenance & channels:** label `--vram-cap` runs `VRAM-cap sim on B70` (never native `bmg_g21`). Stable `v0.X.0` moves `:latest`/`:0.X`; patches `v0.X.1..N` reuse unchanged kernel packs; `-rc.N`/`-alpha.N` tag `:v0.X.Y-<pre>` only.
+- **Anti-Flag-Sprawl Rule (HARD RULE):** strict lossless wins (speed, stability, prefix caching, XMX dispatch) MUST be **ON by default** or auto-wired into `xe-serve run` / `xe-serve quickstart` (`--auto`). Never require users to memorize `XE_*` environment variables for mainstream features — reserve `XE_*` strictly for rollback/diagnostics or narrow opt-in overrides with explicit memory/quality trade-offs.
 - **Purple `Merged` PR rule (HARD RULE):** never close an included community PR as `closed` after cherry-picking; merge via `pull_request_merge` or preserve its exact `refs/pull/<N>/head` parent so GitHub marks it purple `Merged`.
 
 ## 7. Peak-silicon roofline gate (new model families)

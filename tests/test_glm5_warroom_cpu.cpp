@@ -1108,6 +1108,16 @@ void test_warroom_scratch_arena() {
             "batched-decode and per-expert chunk scratch are absent from the Compact arena");
     require(plan.regions[kGabPreTok].bytes == 993024ull,
             "grouped prefill pair tables are sized by M (31030 * 8 * 4, aligned), not kMaxPrefill");
+    auto fp8_geo = geo;
+    fp8_geo.exl3 = false;
+    const Glm5ArenaPlan fp8_plan = glm5_plan_arena(fp8_geo, kBudget);
+    require(fp8_plan.regions[kGabPreAG].bytes == 4194304ull,
+            "FP8 grouped prefill SwiGLU activation slab covers kMoeMaxPairs rows");
+    require(fp8_plan.regions[kGabPreWq].bytes == 8388608ull,
+            "FP8 grouped prefill down-projection slab covers kMoeMaxPairs rows");
+    require(plan.regions[kGabPreAG].bytes == 2097152ull &&
+                plan.regions[kGabPreWq].bytes == 8388608ull,
+            "EXL3 grouped prefill scratch sizes are unchanged");
 
     // With unlimited device memory the whole aliased layout fits one pool.
     const Glm5ArenaPlan full = glm5_plan_arena(geo, (size_t)-1);

@@ -26,6 +26,7 @@
 //   void flush();  // every queued read/write is complete; host buffers may be released after it
 // with slot ranges that never wrap (the cache splits ring ranges at the wrap point).
 #include "host_page_alloc.hpp"
+#include "prefix_dma.hpp"
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -278,7 +279,8 @@ public:
     // Snapshots the device KV of positions [0, tokens.size()). Returns false when not stored (too short,
     // over budget). Blocks already held by the entry sharing the longest token prefix are reused, not read.
     template <class Dev>
-    bool capture(Dev& dev, const std::vector<int>& tokens) {
+    bool capture(Dev& dev, const std::vector<int>& tokens, bool dflash_ready = false) {
+        if (id_.drafter_fingerprint != 0 && !dflash_ready) return refuse_capture();
         const int len = (int)tokens.size();
         if (len < min_capture_) return false;
         for (const auto& e : entries_) {
@@ -299,7 +301,7 @@ public:
             }
         }
 
-        auto entry = std::make_shared<Gemma4T2Entry>();
+        auto entry = std::make_unique<Gemma4T2Entry>();
         entry->tokens = tokens;
         entry->id = id_;
         entry->owners.resize(id_.owners.size());
@@ -336,16 +338,20 @@ public:
         for (auto& [oi, blk] : fresh) {
             const auto& o = id_.owners[oi];
             blk->bytes.resize((size_t)blk->rows * o.position_bytes());
-            size_t off = 0;
-            for (int p = 0; p < kGemma4T2Planes; ++p) {
-                if (!o.row_bytes[p]) continue;
-                for_each_segment(o, blk->row0, blk->rows, [&](int slot0, int rows, int row_off) {
-                    dev.read_rows(oi, p, slot0, rows, blk->bytes.data() + off + (size_t)row_off * o.row_bytes[p]);
-                });
-                off += (size_t)blk->rows * o.row_bytes[p];
-            }
         }
-        dev.flush();
+        read_prefix_blocks(dev, entry, [&] {
+            for (auto& [oi, blk] : fresh) {
+                const auto& o = id_.owners[oi];
+                size_t off = 0;
+                for (int p = 0; p < kGemma4T2Planes; ++p) {
+                    if (!o.row_bytes[p]) continue;
+                    for_each_segment(o, blk->row0, blk->rows, [&](int slot0, int rows, int row_off) {
+                        dev.read_rows(oi, p, slot0, rows, blk->bytes.data() + off + (size_t)row_off * o.row_bytes[p]);
+                    });
+                    off += (size_t)blk->rows * o.row_bytes[p];
+                }
+            }
+        });
         for (auto& [oi, blk] : fresh) {
             blk->checksum = gemma4_t2_checksum(blk->bytes.data(), blk->bytes.size());
             stats_.d2h_bytes += blk->bytes.size();

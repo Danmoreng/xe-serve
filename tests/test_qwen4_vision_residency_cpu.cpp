@@ -55,12 +55,16 @@ void test_parser() {
           "parser: vram selects device residency");
     check(xe2::parse_vision_residency("ram", "--vision-residency") == VisionWeightResidency::HostRam,
           "parser: ram selects host-RAM residency");
+    check(xe2::parse_vision_residency("cpu", "--vision-residency") == VisionWeightResidency::Cpu,
+          "parser: cpu selects CPU residency");
+    check(std::string(xe2::vision_residency_name(VisionWeightResidency::Cpu)) == "cpu",
+          "parser: cpu name round-trip");
     check(std::string(xe2::vision_residency_name(VisionWeightResidency::Device)) == "vram" &&
               std::string(xe2::vision_residency_name(VisionWeightResidency::HostRam)) == "ram" &&
               std::string(xe2::vision_residency_name(VisionWeightResidency::Auto)) == "auto",
           "parser: residency names round-trip to the accepted spellings");
     for (const char* bad : {"", "VRAM", "RAM", "AUTO", " ram", "ram ", "host", "pinned", "nvme", "vram,ram"}) {
-        check(throws_saying([&] { xe2::parse_vision_residency(bad, "--vision-residency"); }, "--vision-residency must be auto, vram or ram"),
+        check(throws_saying([&] { xe2::parse_vision_residency(bad, "--vision-residency"); }, "--vision-residency must be auto, vram, ram or cpu"),
               std::string("parser fail-closed: rejects '") + bad + "'");
     }
     check(throws_saying([] { xe2::parse_vision_residency("nvme", "--vision-residency"); }, "(got 'nvme')"),
@@ -129,10 +133,10 @@ void test_resolver() {
         in.flag_value = "ram";
         in.model_supports_vision = false;
         in.model_type = "gemma4";
-        check(throws_saying([&] { resolve_raw(in); }, "needs a Qwen4 or NemoChonk vision checkpoint (got model_type=gemma4)"),
+        check(throws_saying([&] { resolve_raw(in); }, "needs a Qwen4, NemoChonk or Muse Glimmer vision checkpoint (got model_type=gemma4)"),
               "resolver fail-closed: the flag on a model that cannot host vision names the model type");
         in.weights_found = false;
-        check(throws_saying([&] { resolve_raw(in); }, "needs a Qwen4 or NemoChonk vision checkpoint"),
+        check(throws_saying([&] { resolve_raw(in); }, "needs a Qwen4, NemoChonk or Muse Glimmer vision checkpoint"),
               "resolver fail-closed: an unsupported model is reported before missing weights");
     }
     {
@@ -147,14 +151,14 @@ void test_resolver() {
         xe2::VisionResidencyInput in = supported();
         in.flag_given = true;
         in.flag_value = "nvme";
-        check(throws_saying([&] { resolve_raw(in); }, "--vision-residency must be auto, vram or ram (got 'nvme')"),
+        check(throws_saying([&] { resolve_raw(in); }, "--vision-residency must be auto, vram, ram or cpu (got 'nvme')"),
               "resolver fail-closed: an unknown flag value is rejected");
     }
     {
         // The environment is a default, not a request: it is ignored where vision cannot load.
         xe2::VisionResidencyInput in = supported();
         in.env = "nvme";
-        check(throws_saying([&] { resolve_raw(in); }, "XE_VISION_RESIDENCY must be auto, vram or ram (got 'nvme')"),
+        check(throws_saying([&] { resolve_raw(in); }, "XE_VISION_RESIDENCY must be auto, vram, ram or cpu (got 'nvme')"),
               "resolver fail-closed: an unknown environment value is rejected when vision is on");
         in.no_vision = true;
         check(resolve(in) == VisionWeightResidency::Device,

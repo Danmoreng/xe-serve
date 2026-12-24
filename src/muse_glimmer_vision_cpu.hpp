@@ -296,5 +296,30 @@ inline void build_vision_rope_cos_sin(int grid_h, int grid_w, const std::vector<
     }
 }
 
+// Prefix-cache key: replaces each image's <|patch|> run with negative IDs from its digest and patch index.
+// spans[i] = {prompt_pos, num_tokens}.
+inline std::vector<int> cache_key_prompt(const std::vector<int>& prompt,
+                                         const std::vector<std::pair<int, int>>& spans,
+                                         const std::vector<uint64_t>& image_digests) {
+    if (spans.size() != image_digests.size()) {
+        throw std::invalid_argument("muse_vision::cache_key_prompt: span/digest count mismatch");
+    }
+    std::vector<int> key = prompt;
+    for (size_t i = 0; i < spans.size(); ++i) {
+        const auto [pos, count] = spans[i];
+        if (pos < 0 || count < 0 || (size_t)pos + (size_t)count > prompt.size()) {
+            throw std::invalid_argument("muse_vision::cache_key_prompt: image span outside prompt");
+        }
+        for (int k = 0; k < count; ++k) {
+            uint64_t x = image_digests[i] ^ (0x9E3779B97F4A7C15ULL * (uint64_t)(k + 1));
+            x ^= x >> 33;
+            x *= 0xff51afd7ed558ccdULL;
+            x ^= x >> 33;
+            key[(size_t)pos + (size_t)k] = -1 - (int)(x & 0x3FFFFFFFULL);
+        }
+    }
+    return key;
+}
+
 } // namespace muse_vision
 } // namespace xe2

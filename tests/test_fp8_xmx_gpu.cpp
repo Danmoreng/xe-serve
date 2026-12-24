@@ -60,6 +60,40 @@ uint8_t f32_to_e4m3_host(float x) {
     return static_cast<uint8_t>(sign | code);
 }
 
+
+float e4m3_raw_to_f32_host(uint8_t c) {
+    const int exp = (c >> 3) & 0xF;
+    const int mant = c & 7;
+    float v = (exp == 0) ? std::ldexp(static_cast<float>(mant) / 8.0f, -6)
+                         : std::ldexp(1.0f + static_cast<float>(mant) / 8.0f, exp - 7);
+    v = std::ldexp(v, -8);  // the kernel bit-casts E4M3 as FP16 (2^-256 scale) and scales each 128-block back up
+    return (c & 0x80u) ? -v : v;
+}
+
+// Bit-exact host model of glm5_fp8w128_xmx_bf16 for one output element: DPAS k16 slices are accumulated
+// in ascending order inside each 128-wide scale block, then the block sum is FMA-scaled into the FP32 total.
+uint16_t fp8_xmx_ref_bf16_host(const std::vector<uint16_t>& x, const std::vector<uint8_t>& w,
+                               const std::vector<float>& scales, int row, int col, int K) {
+    const int ksb = (K + 127) / 128;
+    float acc = 0.0f;
+    for (int kb = 0; kb < ksb; ++kb) {
+        float blk = 0.0f;
+        for (int k16 = 0; k16 < 8; ++k16) {
+            float part = blk;
+            for (int kk = 0; kk < 16; ++kk) {
+                const int k = kb * 128 + k16 * 16 + kk;
+                const float a = bf16_to_f32_host(x[static_cast<size_t>(row) * K + k]);
+                const float b = e4m3_raw_to_f32_host(w[static_cast<size_t>(col) * K + k]);
+                part += a * b;
+            }
+            blk = part;
+        }
+        const float sc = scales[static_cast<size_t>(col / 128) * ksb + kb] * 256.0f;
+        acc = std::fma(blk, sc, acc);
+    }
+    return f32_to_bf16_host(acc);
+}
+
 struct DevBuf {
     L0Runtime* rt = nullptr;
     void* ptr = nullptr;
@@ -205,6 +239,7 @@ int main(int argc, char** argv) {
 
     ze_kernel_handle_t k_glm_fp8_ref    = l0.get_kernel(mod_glm128, "glm5_fp8w128_linear_bf16");
     ze_kernel_handle_t k_glm_fp8_xmx128 = l0.get_kernel(mod_glm128, "glm5_fp8w128_xmx_bf16");
+    ze_kernel_handle_t k_glm_fp8_grouped256 = l0.get_kernel(mod_glm256, "glm5_fp8w128_xmx_grouped_bf16");
     ze_kernel_handle_t k_glm_fp8_xmx256 = l0.get_kernel(mod_glm256, "glm5_fp8w128_xmx_bf16");
     ze_kernel_handle_t k_glm_qb_ref     = l0.get_kernel(mod_glm128, "glm5_mla_qback_bf16");
     ze_kernel_handle_t k_glm_qb_xmx128  = l0.get_kernel(mod_glm128, "glm5_mla_qback_xmx_bf16");
@@ -220,6 +255,7 @@ int main(int argc, char** argv) {
 
     std::printf("\n--- 1. Load-Time zeKernelGetProperties 0-Spill Gate ---\n");
     verify_zero_spill_props(k_glm_fp8_xmx128, "glm5_fp8w128_xmx_bf16 (128-GRF)");
+    verify_zero_spill_props(k_glm_fp8_grouped256, "glm5_fp8w128_xmx_grouped_bf16 (256-GRF)");
     verify_zero_spill_props(k_glm_fp8_xmx256, "glm5_fp8w128_xmx_bf16 (256-GRF)");
     verify_zero_spill_props(k_glm_qb_xmx128,  "glm5_mla_qback_xmx_bf16 (128-GRF)");
     verify_zero_spill_props(k_glm_vp_xmx128,  "glm5_mla_vproj_xmx_bf16 (128-GRF)");
@@ -372,6 +408,81 @@ int main(int argc, char** argv) {
                         sh.tag, M, us_ref, tflops_ref, us_128, tflops_128, us_ref / us_128,
                         us_256, tflops_256, rep.max_abs, rep.cosine, rep.top1_ndiff);
         }
+    }
+
+    // Grouped multi-expert FP8 XMX: bit-identical tiles vs the single-expert dense kernel. The synthetic
+    // slab uses the same weight/scale_inv layout as the engine's FP8 expert slot image.
+    {
+        const int N = 256, K = 256;
+        const size_t w_bytes = static_cast<size_t>(N) * K;
+        const size_t scale_bytes = static_cast<size_t>((N / 128) * (K / 128)) * 4;
+        const long off_w = 0;
+        const long off_scale = static_cast<long>((w_bytes + 255u) / 256u * 256u);
+        const long slot_stride = static_cast<long>((off_scale + (long)scale_bytes + 255u) / 256u * 256u);
+        const int slots = 3;
+        std::vector<int> tiles = {
+            0, 0, 1,    1, 1, 16,   2, 17, 17,
+            0, 34, 32,  1, 66, 7,   2, 73, 32,  0, 105, 1
+        };
+        const int n_tiles = (int)tiles.size() / 3;
+        const int P = 106;
+        std::vector<uint16_t> hx(static_cast<size_t>(P) * K);
+        std::vector<uint8_t> hs((size_t)slots * (size_t)slot_stride, 0);
+        for (auto& v : hx) v = f32_to_bf16_host(ndist(rng));
+        for (int sl = 0; sl < slots; ++sl) {
+            uint8_t* base = hs.data() + (size_t)sl * (size_t)slot_stride;
+            for (size_t i = 0; i < w_bytes; ++i) base[off_w + i] = f32_to_e4m3_host(ndist(rng) * 40.0f);
+            float* sc = reinterpret_cast<float*>(base + off_scale);
+            for (size_t i = 0; i < scale_bytes / 4; ++i) sc[i] = 0.008f + 0.004f * std::fabs(ndist(rng));
+        }
+        DevBuf dx(l0, hx.size() * 2), dslab(l0, hs.size()), dtile(l0, tiles.size() * 4);
+        DevBuf dyr(l0, static_cast<size_t>(P) * N * 2), dyg(l0, static_cast<size_t>(P) * N * 2);
+        l0.h2d(dx.ptr, hx.data(), hx.size() * 2);
+        l0.h2d(dslab.ptr, hs.data(), hs.size());
+        l0.h2d(dtile.ptr, tiles.data(), tiles.size() * 4);
+        l0.sync();
+        l0.launch(k_glm_fp8_grouped256, static_cast<uint32_t>((N + 63) / 64), static_cast<uint32_t>(n_tiles), 1u,
+                  128u, 1u, 1u, dx.ptr, dslab.ptr, dtile.ptr, dyg.ptr,
+                  slot_stride, off_w, off_scale, N, K, 0);
+        for (int t = 0; t < n_tiles; ++t) {
+            const int sl = tiles[3 * t], row0 = tiles[3 * t + 1], rows = tiles[3 * t + 2];
+            void* xptr = static_cast<uint8_t*>(dx.ptr) + (size_t)row0 * K * 2;
+            void* wptr = static_cast<uint8_t*>(dslab.ptr) + (size_t)sl * (size_t)slot_stride + (size_t)off_w;
+            void* sptr = static_cast<uint8_t*>(dslab.ptr) + (size_t)sl * (size_t)slot_stride + (size_t)off_scale;
+            void* yptr = static_cast<uint8_t*>(dyr.ptr) + (size_t)row0 * N * 2;
+            l0.launch(k_glm_fp8_xmx128, static_cast<uint32_t>((N + 63) / 64), static_cast<uint32_t>((rows + 31) / 32), 1u,
+                      128u, 1u, 1u, xptr, wptr, sptr, yptr, rows, N, K, 0);
+        }
+        std::vector<uint16_t> yr(static_cast<size_t>(P) * N), yg(static_cast<size_t>(P) * N);
+        l0.d2h(yr.data(), dyr.ptr, yr.size() * 2);
+        l0.d2h(yg.data(), dyg.ptr, yg.size() * 2);
+        l0.sync();
+        size_t ndiff = 0;
+        for (size_t i = 0; i < yr.size(); ++i) ndiff += (yr[i] != yg[i]);
+        if (ndiff != 0) throw std::runtime_error("FAIL grouped FP8 XMX bitwise parity: ndiff=" + std::to_string(ndiff));
+        size_t cpu_ndiff = 0;
+        float cpu_max_abs = 0.0f;
+        for (int t = 0; t < n_tiles; ++t) {
+            const int sl = tiles[3 * t], row0 = tiles[3 * t + 1], rows = tiles[3 * t + 2];
+            const uint8_t* sbase = hs.data() + static_cast<size_t>(sl) * static_cast<size_t>(slot_stride);
+            std::vector<uint8_t> wone(w_bytes);
+            std::vector<float> scone(scale_bytes / 4);
+            std::memcpy(wone.data(), sbase + off_w, w_bytes);
+            std::memcpy(scone.data(), sbase + off_scale, scale_bytes);
+            for (int r = 0; r < rows; ++r) {
+                for (int c = 0; c < N; ++c) {
+                    const uint16_t ref = fp8_xmx_ref_bf16_host(hx, wone, scone, row0 + r, c, K);
+                    const uint16_t got = yg[static_cast<size_t>(row0 + r) * N + c];
+                    cpu_ndiff += (ref != got);
+                    cpu_max_abs = std::max(cpu_max_abs, std::fabs(bf16_to_f32_host(ref) - bf16_to_f32_host(got)));
+                }
+            }
+        }
+        if (cpu_ndiff != 0 || cpu_max_abs != 0.0f) {
+            throw std::runtime_error("FAIL grouped FP8 XMX GPU/CPU differential: ndiff=" + std::to_string(cpu_ndiff));
+        }
+        std::printf("  [PASS] GLM grouped multi-expert FP8 XMX: %d tiles, dense-ndiff=%zu, cpu-ndiff=%zu, cpu-max-abs=%.1e\n",
+                    n_tiles, ndiff, cpu_ndiff, cpu_max_abs);
     }
 
     // -------------------------------------------------------------------------

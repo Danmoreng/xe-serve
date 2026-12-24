@@ -169,6 +169,134 @@ kernel void qwen4_pg_qkv_rope_store_i8(
     }
 }
 
+
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void qwen4_pg_qkv_mrope_store_i8(
+    global const ushort* restrict qkv_gate_in, // [M, Hq*512 + 2*Hkv*256]
+    global const int*    restrict positions,   // [M]
+    global const int*    restrict mrope_pos,   // [M, 3]
+    global const float*  restrict inv_freq,    // [32]
+    global const ushort* restrict q_norm_w,    // [256] (1+w)
+    global const ushort* restrict k_norm_w,    // [256] (1+w)
+    global const ulong*  restrict blk_tbl,     // [max_slots, max_blocks] base ptrs
+    global ushort*       restrict q_out,       // [M, Hq, 256]
+    global ushort*       restrict gate_out,    // [M, Hq, 256]
+    const int Hq,
+    const int Hkv,
+    const int max_blocks,
+    const int use_sids,
+    const ulong sid0, const ulong sid1, const ulong sid2, const ulong sid3,
+    const float eps
+) {
+    const int h    = (int)get_group_id(0);
+    const int m    = (int)get_group_id(1);
+    const int lid  = (int)get_local_id(0);
+    const int sg   = lid >> 4;
+    const int lane = lid & 15;
+    local float sg_sq[8];
+    local float sg_kmax[8];
+    local float sg_vmax[8];
+
+    const int pos = positions[m];
+    const long row_stride = (long)Hq * 512 + (long)2 * Hkv * 256;
+    global const ushort* row = qkv_gate_in + (long)m * row_stride;
+
+    const int is_q = (h < Hq);
+    const int hk   = h - Hq;
+    global const ushort* src = is_q ? (row + (long)h * 512)
+                                    : (row + (long)Hq * 512 + (long)hk * 256);
+
+    const int idx0 = (lid < 32) ? lid : (64 + (lid - 32) * 2);
+    const int idx1 = (lid < 32) ? (lid + 32) : (idx0 + 1);
+
+    float x0 = pg_bf16_to_f32(src[idx0]);
+    float x1 = pg_bf16_to_f32(src[idx1]);
+
+    float sq = sub_group_reduce_add(fma(x0, x0, x1 * x1));
+    if (lane == 0) sg_sq[sg] = sq;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg == 0) {
+        float t = (lane < 8) ? sg_sq[lane] : 0.0f;
+        t = sub_group_reduce_add(t);
+        if (lane == 0) sg_sq[0] = rsqrt(t / 256.0f + eps);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const float inv_r = sg_sq[0];
+
+    global const ushort* nw = is_q ? q_norm_w : k_norm_w;
+    x0 = pg_bf16_to_f32(pg_f32_to_bf16(x0 * inv_r * (1.0f + pg_bf16_to_f32(nw[idx0]))));
+    x1 = pg_bf16_to_f32(pg_f32_to_bf16(x1 * inv_r * (1.0f + pg_bf16_to_f32(nw[idx1]))));
+
+    float y0 = x0, y1 = x1;
+    if (lid < 32) {
+        const int dim_idx = lid % 3;
+        const int rope_pos = mrope_pos[m * 3 + dim_idx];
+        const float angle = (float)rope_pos * inv_freq[lid];
+        const float cs = cos(angle);
+        const float sn = sin(angle);
+        y0 = fma(x0, cs, -x1 * sn);
+        y1 = fma(x1, cs,  x0 * sn);
+    }
+
+    if (is_q) {
+        global ushort* qd = q_out + ((long)m * Hq + h) * 256;
+        qd[idx0] = pg_f32_to_bf16(y0);
+        qd[idx1] = pg_f32_to_bf16(y1);
+        global const ushort* gs = row + (long)h * 512 + 256;
+        global ushort* gd = gate_out + ((long)m * Hq + h) * 256;
+        gd[idx0] = gs[idx0];
+        gd[idx1] = gs[idx1];
+    } else {
+        const int slot = pg_slot_of(m, use_sids, sid0, sid1, sid2, sid3);
+        const int blk  = pos >> 10;
+        const int in_b = pos & 1023;
+        global uchar* base = (global uchar*)(ulong)blk_tbl[(long)slot * max_blocks + blk];
+        global char*  k_cache = (global char*)(base);
+        global char*  v_cache = (global char*)(base + PG_V_OFF(Hkv));
+        global float* k_scale = (global float*)(base + PG_KS_OFF(Hkv));
+        global float* v_scale = (global float*)(base + PG_VS_OFF(Hkv));
+
+        const long kv_off = ((long)in_b * Hkv + hk) * 256;
+        global const ushort* vs = row + (long)Hq * 512 + (long)(Hkv + hk) * 256;
+        const float v0 = pg_bf16_to_f32(vs[idx0]);
+        const float v1 = pg_bf16_to_f32(vs[idx1]);
+
+        float kmax = sub_group_reduce_max(fmax(fabs(y0), fabs(y1)));
+        float vmax = sub_group_reduce_max(fmax(fabs(v0), fabs(v1)));
+        if (lane == 0) {
+            sg_kmax[sg] = kmax;
+            sg_vmax[sg] = vmax;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (sg == 0) {
+            float kt = (lane < 8) ? sg_kmax[lane] : 0.0f;
+            float vt = (lane < 8) ? sg_vmax[lane] : 0.0f;
+            kt = sub_group_reduce_max(kt);
+            vt = sub_group_reduce_max(vt);
+            if (lane == 0) {
+                sg_kmax[0] = kt;
+                sg_vmax[0] = vt;
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        const float k_amax = sg_kmax[0];
+        const float v_amax = sg_vmax[0];
+        const float ks = k_amax / 127.0f;
+        const float ki = (k_amax > 0.0f) ? (127.0f / k_amax) : 0.0f;
+        const float vs_sc = v_amax / 127.0f;
+        const float vi = (v_amax > 0.0f) ? (127.0f / v_amax) : 0.0f;
+        if (lid == 0) {
+            k_scale[(long)in_b * Hkv + hk] = ks;
+            v_scale[(long)in_b * Hkv + hk] = vs_sc;
+        }
+        k_cache[kv_off + idx0] = (char)clamp(rint(y0 * ki), -127.0f, 127.0f);
+        k_cache[kv_off + idx1] = (char)clamp(rint(y1 * ki), -127.0f, 127.0f);
+        v_cache[kv_off + idx0] = (char)clamp(rint(v0 * vi), -127.0f, 127.0f);
+        v_cache[kv_off + idx1] = (char)clamp(rint(v1 * vi), -127.0f, 127.0f);
+    }
+}
+
+
 // -------------------------------------------------------------------------
 // 2. Paged QSA Indexer Pool (prefill: many completed 4-token groups)
 //    Grid: (ceil(M / 4), 1, 1), Local: (64, 1, 1)

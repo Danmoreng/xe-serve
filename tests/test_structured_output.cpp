@@ -175,4 +175,46 @@ int main() {
     assert(!ws_out.prefix_is_valid("{\n                 \"a\": 1, \"b\": \"hi\"}")); // 17 spaces after newline: blocked
     assert(!ws_out.prefix_is_valid(R"({"a":  1})"));                  // 2+ inline spaces: blocked
     assert(!ws_out.prefix_is_valid("{\n\n\"a\": 1}"));                // repeated blank lines: blocked
+    assert(ws_out.prefix_is_valid(R"({"a" : 1 ,"b" : "hi"})"));       // one space around ':' and before ',': OK
+    assert(!ws_out.prefix_is_valid("{\"a\":\n1"));                    // line break after ':': blocked
+    assert(!ws_out.prefix_is_valid("{\"a\"\n:"));                     // line break before ':': blocked
+    assert(!ws_out.prefix_is_valid("{\"a\":1\n,"));                   // line break before ',': blocked
+
+    // Bounded whitespace must not cost wide schemas their state budget: a pretty-printed document under a
+    // 400-property schema completes, as it did with unbounded ws*. Driven token by token because the DFA
+    // states are created by mask().
+    {
+        const auto wide_dir = std::filesystem::temp_directory_path() / ("xe-structured-wide-" + std::to_string(getpid()));
+        std::filesystem::create_directory(wide_dir);
+        std::ofstream(wide_dir / "tokenizer.json") << R"({
+          "model":{"type":"BPE","vocab":{"{":0,"}":1,",":2,"\"f":3,"\":":4,"0":5,"1":6,"2":7,"3":8,"4":9,"5":10,
+            "6":11,"7":12,"8":13,"9":14,"true":15," ":16,"\n":17,"  ":18},"merges":[]},
+          "added_tokens":[{"id":19,"content":"<eos>","special":true}]
+        })";
+        Tokenizer wide_tok;
+        assert(wide_tok.load(wide_dir.string()));
+        std::filesystem::remove_all(wide_dir);
+        std::string props, required;
+        std::vector<int> document{0};
+        for (int i = 0; i < 400; ++i) {
+            const std::string key = "\"f" + std::to_string(i / 100) + std::to_string(i / 10 % 10) + std::to_string(i % 10) + "\"";
+            props += (i ? "," : "") + key + R"(:{"type":"boolean"})";
+            required += (i ? "," : "") + key;
+            if (i) document.push_back(2);
+            for (const int token : {17, 18, 3, 5 + i / 100, 5 + i / 10 % 10, 5 + i % 10, 4, 16, 15}) document.push_back(token);
+        }
+        document.push_back(17);
+        document.push_back(1);
+        const auto wide_schema = schema(R"({"type":"object","properties":{)" + props + R"(},"required":[)" + required +
+                                        R"(],"additionalProperties":false})");
+        StructuredOutput wide(wide_schema, wide_tok, build_structured_vocabulary(wide_tok), false);
+        std::vector<float> row(wide_tok.vocab_size());
+        for (const int token : document) {
+            std::ranges::fill(row, 0.0f);
+            wide.mask(row.data(), row.size(), {19});
+            assert(std::isfinite(row[token]));
+            wide.accept(token);
+        }
+        assert(wide.complete());
+    }
 }

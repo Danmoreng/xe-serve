@@ -219,6 +219,20 @@ void test_backoff_high_low_probe_and_env() {
         unsetenv("XE_SPEC_NO_BACKOFF");
     }
 
+    // 5. Break-even settings: ordinary text with long zero runs keeps drafting, a dead drafter still cools down.
+    {
+        SpecAdaptiveBackoff bo(break_even_backoff_config(15, 0.35));
+        const int pattern[] = {1, 0, 0, 0, 0, 0, 0, 2, 0, 0, 1, 0, 3, 0, 0, 0, 0, 0, 6, 1};
+        for (int round = 0; round < 200; ++round) bo.on_round(15, pattern[round % 20]);
+        check(bo.cooldowns() == 0, "0.7 accepted drafts per round stay above break-even");
+        int rounds = 0;
+        while (!bo.blocked() && rounds < 40) { bo.on_round(15, 0); ++rounds; }
+        check(bo.blocked() && rounds <= 12, "a drafter without hits cools down");
+        while (bo.blocked()) bo.tick();
+        bo.on_round(15, 1);
+        check(!bo.blocked() && bo.recoveries() == 1, "one accepted draft ends the cooldown");
+    }
+
     if (g_failed == before) pass("SpecAdaptiveBackoff schedule (high-K, zero/low collapse, periodic probe recovery, env opt-out)");
 }
 

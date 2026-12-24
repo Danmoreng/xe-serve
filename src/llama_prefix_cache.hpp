@@ -20,6 +20,7 @@
 // Rows [pos0, pos0 + rows) never wrap (the cache has no sliding window).
 #include "host_page_alloc.hpp"
 #include "host_util.hpp"
+#include "prefix_dma.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -97,6 +98,11 @@ inline size_t llama_t2_select_budget_bytes(size_t avail_bytes, int64_t budget_mb
 }
 
 inline size_t llama_t2_mem_available_bytes() {
+#if defined(_WIN32)
+    MEMORYSTATUSEX m{};
+    m.dwLength = sizeof(m);
+    return GlobalMemoryStatusEx(&m) ? static_cast<size_t>(m.ullAvailPhys) : 0;
+#else
     std::ifstream f("/proc/meminfo");
     std::string line;
     while (std::getline(f, line)) {
@@ -107,6 +113,7 @@ inline size_t llama_t2_mem_available_bytes() {
         }
     }
     return 0;
+#endif
 }
 
 struct LlamaT2Block {
@@ -237,7 +244,7 @@ public:
         }
         if ((size_t)len * bytes_per_position() > budget_) return refuse_capture();
 
-        auto entry = std::make_shared<LlamaT2Entry>();
+        auto entry = std::make_unique<LlamaT2Entry>();
         entry->tokens = tokens;
         entry->id = id_;
         std::vector<LlamaT2Block*> fresh;
@@ -258,19 +265,20 @@ public:
             fresh.push_back(blk.get());
             entry->blocks.push_back(std::move(blk));
         }
-        for (LlamaT2Block* blk : fresh) {
-            size_t off = 0;
-            for (uint32_t l = 0; l < id_.num_layers; ++l) {
-                for (int p = 0; p < kLlamaT2Planes; ++p) {
-                    const size_t row_bytes = plane_row_bytes(id_, p);
-                    if (row_bytes == 0) continue;
-                    const size_t bytes = (size_t)blk->rows * row_bytes;
-                    dev.read_rows((int)l, p, slot, blk->row0, blk->rows, blk->bytes.data() + off);
-                    off += bytes;
+        read_prefix_blocks(dev, entry, [&] {
+            for (LlamaT2Block* blk : fresh) {
+                size_t off = 0;
+                for (uint32_t l = 0; l < id_.num_layers; ++l) {
+                    for (int p = 0; p < kLlamaT2Planes; ++p) {
+                        const size_t row_bytes = plane_row_bytes(id_, p);
+                        if (row_bytes == 0) continue;
+                        const size_t bytes = (size_t)blk->rows * row_bytes;
+                        dev.read_rows((int)l, p, slot, blk->row0, blk->rows, blk->bytes.data() + off);
+                        off += bytes;
+                    }
                 }
             }
-        }
-        dev.flush();
+        });
         for (LlamaT2Block* blk : fresh) {
             blk->checksum = llama_t2_checksum(blk->bytes.data(), blk->bytes.size());
             stats_.d2h_bytes += blk->bytes.size();

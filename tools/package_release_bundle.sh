@@ -3,7 +3,7 @@
 # Copyright 2026 xe-serve contributors
 
 # Reproducible release bundle packer for xe-serve.
-# Packages build/xe-serve + all 78 verified Xe2 kernel binaries (26 required modules)
+# Packages build/xe-serve + required and available optional Xe2 kernel triples
 # + LICENSE + NOTICE + SHA256SUMS into xe-serve-v<VER>-linux-x86_64.tar.gz
 # with deterministic permissions, deterministic tar metadata, and zero symlinks (tar -h).
 
@@ -26,7 +26,7 @@ Packages a self-contained Linux x86_64 prebuilt release bundle:
   xe-serve-v<VER>-linux-x86_64.tar.gz
 containing:
   bin/xe-serve          (0755)
-  kernels/*.{spv,bin}   (78 files across 26 required modules, 0644)
+  kernels/*.{spv,bin}   (complete module triples, 0644)
   LICENSE, NOTICE       (0644)
   SHA256SUMS            (0644, verified before archiving)
 
@@ -77,7 +77,7 @@ else
   VERSION="v${VERSION#v}"
 fi
 
-# Parse required KERNEL_STEMS directly from install.sh (single source of truth).
+# Parse both module lists directly from install.sh (single source of truth).
 KERNEL_STEMS="$(sed -n 's/^KERNEL_STEMS="\([^"]\+\)".*/\1/p' "${REPO_ROOT}/install.sh" | head -n 1)"
 if [ -z "$KERNEL_STEMS" ]; then
   echo "Error: could not parse KERNEL_STEMS from install.sh" >&2
@@ -87,6 +87,18 @@ fi
 expected_kernels=()
 for stem in $KERNEL_STEMS; do
   expected_kernels+=("${stem}.spv" "${stem}_bmg_g21.bin" "${stem}_bmg_g31.bin")
+done
+# Preserve optional modules (including NemoChonk Vision) in binary installs.
+# A partially built module must not silently produce a device-specific bundle.
+OPTIONAL_KERNEL_STEMS="$(sed -n 's/^OPTIONAL_KERNEL_STEMS="\([^"]\+\)".*/\1/p' "${REPO_ROOT}/install.sh" | head -n 1)"
+for stem in $OPTIONAL_KERNEL_STEMS; do
+  triple=("${stem}.spv" "${stem}_bmg_g21.bin" "${stem}_bmg_g31.bin")
+  for file in "${triple[@]}"; do
+    if [ -f "${KERNELS_DIR}/${file}" ]; then
+      expected_kernels+=("${triple[@]}")
+      break
+    fi
+  done
 done
 total_expected_kernels="${#expected_kernels[@]}"
 if [ "$total_expected_kernels" -le 0 ] || [ $((total_expected_kernels % 3)) -ne 0 ]; then
@@ -113,7 +125,7 @@ fi
 present_kernels=0
 missing_kernels=()
 for kf in "${expected_kernels[@]}"; do
-  if [ -f "${KERNELS_DIR}/${kf}" ]; then
+  if [ -f "${KERNELS_DIR}/${kf}" ] && [ -s "${KERNELS_DIR}/${kf}" ]; then
     present_kernels=$((present_kernels + 1))
   else
     missing_kernels+=("$kf")
@@ -128,7 +140,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
   echo "  binary:      ${BINARY_PATH} ($([ "$binary_ok" -eq 1 ] && echo "ready, mode 0755" || echo "MISSING"))"
   echo "  kernels:     ${present_kernels}/${total_expected_kernels} present in ${KERNELS_DIR} (mode 0644)"
   echo "  legal:       LICENSE, NOTICE (present, mode 0644)"
-  echo "  manifest:    SHA256SUMS (mode 0644, 81 entries)"
+  echo "  manifest:    SHA256SUMS (mode 0644, $((total_expected_kernels + 3)) entries)"
   echo "  archive:     tar -h (zero symlinks, deterministic owner/mtime/sort, gzip -n -9)"
   if [ "${#missing_kernels[@]}" -gt 0 ]; then
     echo "  missing_k:   first missing: ${missing_kernels[0]} (${#missing_kernels[@]} total missing)"
@@ -143,10 +155,12 @@ if [ "$binary_ok" -ne 1 ]; then
 fi
 
 if [ "${#missing_kernels[@]}" -gt 0 ]; then
-  echo "Error: missing ${#missing_kernels[@]}/${total_expected_kernels} required kernel files in ${KERNELS_DIR} (first: ${missing_kernels[0]})" >&2
+  echo "Error: missing or empty ${#missing_kernels[@]}/${total_expected_kernels} kernel files in ${KERNELS_DIR} (first: ${missing_kernels[0]})" >&2
   echo "Build or fetch the verified kernel pack first via ./install.sh or bash kernels/build_all.sh." >&2
   exit 1
 fi
+
+bash "$REPO_ROOT/install.sh" --verify-kernel-dir "$KERNELS_DIR"
 
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT

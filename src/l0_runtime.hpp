@@ -67,7 +67,8 @@ public:
     std::string device_name_;
     uint32_t device_id_ = 0;
     uint32_t ip_version_ = 0;
-    std::string arch_tag_; // "bmg_g21" (B50/B60/B580), "bmg_g31" (B65/B70), or "" (SPIR-V JIT)
+    std::string arch_tag_; // "bmg_g21" (B50/B60/B580), "bmg_g31" (B65/B70), "lnl_m" (LNL), "ptl" (PTL), or "" (SPIR-V JIT)
+    bool is_integrated_ = false;
     bool force_spirv_ = false;
     // Optional owner-provided result, initially false. Must outlive this runtime.
     bool* teardown_confirmed_ = nullptr;
@@ -96,7 +97,7 @@ public:
         const int uncaught_;
     };
     mutable bool spirv_notified_ = false;
-    uint64_t total_vram_bytes_ = 0;
+    uint64_t total_vram_bytes_ = 0; // On UMA iGPUs, includes vram_reserve_bytes() so downstream subtraction avoids double-reserving OS headroom
     uint64_t kmd_usable_vram_bytes_ = 0;
     bool vram_capped_ = false;
     uint64_t max_alloc_bytes_ = 0;
@@ -348,7 +349,7 @@ public:
     void* alloc_host_cached(size_t bytes, size_t align = 64);
     void* alloc_host_wc(size_t bytes, size_t align = 64);
     void free_host(void* ptr);
-    void free_device(void* ptr, size_t bytes);   // returns a device allocation (and its bytes in alloc_device_bytes_) made by alloc_device*
+    void free_device(void* ptr, size_t bytes = 0); // returns a device allocation (and its bytes in alloc_device_bytes_) made by alloc_device*
     void* alloc_imported_host(size_t bytes);
     void  free_imported_host(void* ptr, size_t bytes = 0);
 
@@ -431,6 +432,8 @@ public:
     bool arg_cache_enabled_ = !env_flag_on("XE_L0_NO_ARG_CACHE");
     uint64_t arg_cache_hits_ = 0;
     uint64_t arg_cache_misses_ = 0;
+    void clear_dispatch_cache() noexcept { kernel_dispatch_cache_.clear(); }
+    size_t dispatch_cache_size() const noexcept { return kernel_dispatch_cache_.size(); }
     std::optional<HostScope> record_phase_; // XE_SERVE_HOST_PROFILE "record", open from begin_record* to the end
     // Drops a recording that failed: later appends go to the immediate list again.
     void abort_record() noexcept { active_cl_ = cmdlist_; record_phase_.reset(); }

@@ -739,6 +739,188 @@ kernel void glm5_fp8w128_xmx_bf16(
 }
 
 
+// Grouped multi-expert variant of glm5_fp8w128_xmx_bf16: one y-group per <=32-row expert tile.
+// Grid: (ceil(N/64), n_tiles, 1), Local: (128, 1, 1). Prefill-only: keep the lean decode128 twin free of it.
+#ifndef GLM5_DECODE128_ONLY
+__attribute__((reqd_work_group_size(128, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void glm5_fp8w128_xmx_grouped_bf16(
+    global const ushort* restrict x,     // [P,K] BF16 pair rows
+    global const uchar* restrict slab,   // expert slab base
+    global const int* restrict tiles,    // [n_tiles,3] slot,row0,rows (rows <= 32)
+    global ushort* restrict y,           // [P,N] BF16 (or F32 when out_f32)
+    const long slot_stride, const long weight_off, const long scale_off,
+    const int N, const int K, const int out_f32
+) {
+    const int tile = (int)get_group_id(1);
+    const int slot = tiles[tile * 3 + 0];
+    const int row0 = tiles[tile * 3 + 1];
+    const int M = tiles[tile * 3 + 2];
+    if (M <= 0) return;
+    x += (size_t)row0 * (size_t)K;
+    y = (global ushort*)((global uchar*)y + (size_t)row0 * (size_t)N * (out_f32 ? 4u : 2u));
+    global const uchar* w = slab + (ulong)slot * (ulong)slot_stride + (ulong)weight_off;
+    global const float* scales = (global const float*)(slab + (ulong)slot * (ulong)slot_stride + (ulong)scale_off);
+    const int n_base = (int)get_group_id(0) << 6;
+    const int m_base = 0;
+    if (n_base >= N) return;
+
+    local ushort a_slm[2][32][34];
+    local uint b_slm[2][4][16][17];
+
+    const int lid = (int)get_local_id(0);
+    const int sg = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    const int sg_n = sg >> 1;
+    const int sg_m = sg & 1;
+    const bool two_m = (M - m_base) > 16;
+    const int r0 = two_m ? (sg_m << 4) : (sg_m << 3);
+
+    const int ar = lid >> 2;
+    const int ac = (lid & 3) << 3;
+    const int gm = m_base + ar;
+
+    const int br = lid >> 1;
+    const int bh = lid & 1;
+    const int gn = n_base + br;
+    const int bsg = br >> 4;
+    const int blane = br & 15;
+    const int bp0 = bh << 3;
+
+    const int ksb = (K + 127) >> 7;
+    const global float* sc_row = scales + (long)(n_base >> 7) * ksb;
+
+    float8 acc0 = (float8)(0.0f);
+    float8 acc1 = (float8)(0.0f);
+    int step = 0;
+
+    for (int kb = 0; kb < ksb; ++kb) {
+        const int k_base = kb << 7;
+        float8 blk0 = (float8)(0.0f);
+        float8 blk1 = (float8)(0.0f);
+
+        for (int ks = 0; ks < 4; ++ks) {
+            const int k0 = k_base + (ks << 5);
+            if (k0 >= K) break;
+            const int bank = step & 1;
+            ++step;
+
+            if (gm < M && k0 + ac + 8 <= K) {
+                const ushort8 av = vload8(0, x + (size_t)gm * (size_t)K + (size_t)(k0 + ac));
+                a_slm[bank][ar][ac + 0] = av.s0;
+                a_slm[bank][ar][ac + 1] = av.s1;
+                a_slm[bank][ar][ac + 2] = av.s2;
+                a_slm[bank][ar][ac + 3] = av.s3;
+                a_slm[bank][ar][ac + 4] = av.s4;
+                a_slm[bank][ar][ac + 5] = av.s5;
+                a_slm[bank][ar][ac + 6] = av.s6;
+                a_slm[bank][ar][ac + 7] = av.s7;
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const int kk = k0 + ac + j;
+                    a_slm[bank][ar][ac + j] = (gm < M && kk < K) ? x[(size_t)gm * (size_t)K + (size_t)kk] : (ushort)0;
+                }
+            }
+
+            const int wk0 = k0 + (bh << 4);
+            if (gn < N && wk0 + 16 <= K) {
+                const uchar16 wv = vload16(0, w + (size_t)gn * (size_t)K + (size_t)wk0);
+                const uchar wb[16] = {
+                    wv.s0, wv.s1, wv.s2, wv.s3, wv.s4, wv.s5, wv.s6, wv.s7,
+                    wv.s8, wv.s9, wv.sa, wv.sb, wv.sc, wv.sd, wv.se, wv.sf
+                };
+                #pragma unroll
+                for (int p = 0; p < 8; ++p) {
+                    const uint lo = (uint)g5_e4m3_raw_bf16((uint)wb[2 * p]);
+                    const uint hi = (uint)g5_e4m3_raw_bf16((uint)wb[2 * p + 1]);
+                    b_slm[bank][bsg][bp0 + p][blane] = lo | (hi << 16);
+                }
+            } else {
+                #pragma unroll
+                for (int p = 0; p < 8; ++p) {
+                    const int kk0 = wk0 + 2 * p;
+                    const uint lo = (gn < N && kk0 < K) ? (uint)g5_e4m3_raw_bf16((uint)w[(size_t)gn * (size_t)K + (size_t)kk0]) : 0u;
+                    const uint hi = (gn < N && kk0 + 1 < K) ? (uint)g5_e4m3_raw_bf16((uint)w[(size_t)gn * (size_t)K + (size_t)(kk0 + 1)]) : 0u;
+                    b_slm[bank][bsg][bp0 + p][blane] = lo | (hi << 16);
+                }
+            }
+
+            barrier(CLK_LOCAL_MEM_FENCE);
+
+            const int8 b0 = (int8)(
+                (int)b_slm[bank][sg_n][0][lane], (int)b_slm[bank][sg_n][1][lane],
+                (int)b_slm[bank][sg_n][2][lane], (int)b_slm[bank][sg_n][3][lane],
+                (int)b_slm[bank][sg_n][4][lane], (int)b_slm[bank][sg_n][5][lane],
+                (int)b_slm[bank][sg_n][6][lane], (int)b_slm[bank][sg_n][7][lane]);
+            const int8 b1 = (int8)(
+                (int)b_slm[bank][sg_n][8][lane],  (int)b_slm[bank][sg_n][9][lane],
+                (int)b_slm[bank][sg_n][10][lane], (int)b_slm[bank][sg_n][11][lane],
+                (int)b_slm[bank][sg_n][12][lane], (int)b_slm[bank][sg_n][13][lane],
+                (int)b_slm[bank][sg_n][14][lane], (int)b_slm[bank][sg_n][15][lane]);
+
+            const short8 a00 = (short8)(
+                (short)a_slm[bank][r0 + 0][lane], (short)a_slm[bank][r0 + 1][lane],
+                (short)a_slm[bank][r0 + 2][lane], (short)a_slm[bank][r0 + 3][lane],
+                (short)a_slm[bank][r0 + 4][lane], (short)a_slm[bank][r0 + 5][lane],
+                (short)a_slm[bank][r0 + 6][lane], (short)a_slm[bank][r0 + 7][lane]);
+            const short8 a01 = (short8)(
+                (short)a_slm[bank][r0 + 0][16 + lane], (short)a_slm[bank][r0 + 1][16 + lane],
+                (short)a_slm[bank][r0 + 2][16 + lane], (short)a_slm[bank][r0 + 3][16 + lane],
+                (short)a_slm[bank][r0 + 4][16 + lane], (short)a_slm[bank][r0 + 5][16 + lane],
+                (short)a_slm[bank][r0 + 6][16 + lane], (short)a_slm[bank][r0 + 7][16 + lane]);
+            blk0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a00, b0, blk0);
+            blk0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a01, b1, blk0);
+
+            if (two_m) {
+                const int r1 = r0 + 8;
+                const short8 a10 = (short8)(
+                    (short)a_slm[bank][r1 + 0][lane], (short)a_slm[bank][r1 + 1][lane],
+                    (short)a_slm[bank][r1 + 2][lane], (short)a_slm[bank][r1 + 3][lane],
+                    (short)a_slm[bank][r1 + 4][lane], (short)a_slm[bank][r1 + 5][lane],
+                    (short)a_slm[bank][r1 + 6][lane], (short)a_slm[bank][r1 + 7][lane]);
+                const short8 a11 = (short8)(
+                    (short)a_slm[bank][r1 + 0][16 + lane], (short)a_slm[bank][r1 + 1][16 + lane],
+                    (short)a_slm[bank][r1 + 2][16 + lane], (short)a_slm[bank][r1 + 3][16 + lane],
+                    (short)a_slm[bank][r1 + 4][16 + lane], (short)a_slm[bank][r1 + 5][16 + lane],
+                    (short)a_slm[bank][r1 + 6][16 + lane], (short)a_slm[bank][r1 + 7][16 + lane]);
+                blk1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a10, b0, blk1);
+                blk1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a11, b1, blk1);
+            }
+        }
+
+        const float sc = sc_row[kb] * 256.0f;
+        acc0 = fma(blk0, (float8)(sc), acc0);
+        if (two_m) acc1 = fma(blk1, (float8)(sc), acc1);
+    }
+
+    const int col = n_base + (sg_n << 4) + lane;
+    if (col < N) {
+        const float v0[8] = {acc0.s0, acc0.s1, acc0.s2, acc0.s3, acc0.s4, acc0.s5, acc0.s6, acc0.s7};
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const int row = m_base + r0 + r;
+            if (row < M) {
+                if (out_f32) ((global float*)y)[(size_t)row * (size_t)N + (size_t)col] = v0[r];
+                else y[(size_t)row * (size_t)N + (size_t)col] = g5_f2bf(v0[r]);
+            }
+        }
+        if (two_m) {
+            const float v1[8] = {acc1.s0, acc1.s1, acc1.s2, acc1.s3, acc1.s4, acc1.s5, acc1.s6, acc1.s7};
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const int row = m_base + r0 + 8 + r;
+                if (row < M) {
+                    if (out_f32) ((global float*)y)[(size_t)row * (size_t)N + (size_t)col] = v1[r];
+                    else y[(size_t)row * (size_t)N + (size_t)col] = g5_f2bf(v1[r]);
+                }
+            }
+        }
+    }
+}
+#endif  // GLM5_DECODE128_ONLY
+
+
 // sigmoid/noaux_tc router top-k. logits are raw router GEMM outputs [S,E] BF16 or F32; bias is F32 [E].
 // Selection uses sigmoid(logit)+bias, while the weight is the un-biased sigmoid normalized over top-k and scaled.
 __attribute__((reqd_work_group_size(256,1,1)))
@@ -863,6 +1045,25 @@ kernel void glm5_router_topk_sigmoid_par(
         }
     }
 }
+
+// Accumulate one contiguous pair-row run of one expert. One expert appears at most once in each token's
+// top-k, so the rows of this launch never race on an accumulator row. Prefill-only like the grouped producer.
+#ifndef GLM5_DECODE128_ONLY
+kernel void glm5_moe_accum_pair_rows_bf16(
+    global float* restrict acc,          // [S,H]
+    global const ushort* restrict y,     // [P,H] contiguous pair rows
+    global const int* restrict toks,     // [P] token row of each pair
+    global const float* restrict weights,// [P] router weight of each pair
+    const int row0, const int rows, const int H
+) {
+    const int i = (int)get_global_id(0);
+    const int r = (int)get_group_id(1);
+    if (i >= H || r >= rows) return;
+    const int q = row0 + r;
+    const int t = toks[q];
+    acc[(long)t * H + i] += weights[q] * g5_bf2f(y[(size_t)q * (size_t)H + (size_t)i]);
+}
+#endif  // GLM5_DECODE128_ONLY
 
 // Add the weighted output of one routed expert into an FP32 accumulator when that expert is selected.
 kernel void glm5_moe_acc_expert_bf16(

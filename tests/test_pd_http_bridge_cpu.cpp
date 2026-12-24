@@ -12,6 +12,8 @@
 #include <cstring>
 #include <map>
 #include <netinet/in.h>
+#include <future>
+#include <latch>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -625,6 +627,65 @@ int main() {
         for (auto& t : clients) t.join();
         check("clean stop() teardown under 4 concurrent streams (< 2000 ms, 0 commits)",
               in_handler.load() == 4 && !srv.running() && stop_ms < 2000.0 && commits.load() == 0 && failed.load() == 4);
+    }
+
+    // 7. Worker completion racing server stop: the worker itself uses the production
+    // request_stop seam, finishes, and the accept loop must never admit another client.
+    {
+        xe2::pd::PdDisaggConfig scfg;
+        scfg.role = xe2::pd::PdRole::Prefill;
+        scfg.bind_host = "127.0.0.1";
+        scfg.bind_port = 0;
+        scfg.io_timeout_ms = 1000;
+        // The second client connects into the listen backlog while the first handler is
+        // still parked. The handler then requests stop and completes, so the accept loop
+        // picks the queued connection up exactly while shutdown is in flight: the admission
+        // gate must close it without ever spawning a second worker.
+        xe2::pd::PdPrefillWorkerServer* srv_ptr = nullptr;
+        std::atomic<int> handler_calls{0};
+        std::latch handler_parked(1), release_handler(1);
+        xe2::pd::PdPrefillWorkerServer srv(scfg, exp,
+            [&](const xe2::pd::PdPrefillRequest& req, xe2::pd::PdFrameWriter& w, std::string&) {
+                handler_calls.fetch_add(1, std::memory_order_relaxed);
+                handler_parked.count_down();
+                release_handler.wait();
+                srv_ptr->request_stop();
+                return w.send_snapshot(orig, req.request_id, req.slot_epoch);
+            });
+        srv_ptr = &srv;
+        std::string err;
+        check("overlap stop server started", srv.start(err));
+        xe2::pd::PdDisaggConfig ccfg;
+        ccfg.role = xe2::pd::PdRole::Decode;
+        ccfg.prefill_peer = peer_of(srv.bound_port());
+        ccfg.io_timeout_ms = 1000;
+        auto first_future = std::async(std::launch::async, [&] {
+            return xe2::pd::PdPrefillClient(ccfg, exp).request_prefill(
+                make_req(3001u, 1u, model_hash, m4, ""));
+        });
+        handler_parked.wait();
+        // Queue the second connection in the accept backlog before the stop race begins.
+        const int raw = ::socket(AF_INET, SOCK_STREAM, 0);
+        check("raw overlap socket created", raw >= 0);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons((uint16_t)srv.bound_port());
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        const bool connected = ::connect(raw, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0;
+        check("second connection queued in accept backlog before stop", connected);
+        release_handler.count_down();
+        const auto first = first_future.get();
+        (void)first;
+        srv.stop();
+        const auto stopped_at = std::chrono::steady_clock::now();
+        if (raw >= 0) ::close(raw);
+        const auto second = xe2::pd::PdPrefillClient(ccfg, exp).request_prefill(
+            make_req(3002u, 1u, model_hash, m4, ""));
+        const double retry_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - stopped_at).count();
+        check("worker completion overlapping request_stop joins and admits no second request",
+              handler_calls.load(std::memory_order_relaxed) == 1 && !srv.running() &&
+              !second.ok && retry_ms < 2000.0);
     }
 
     // 10. Pre-200 vocab bounds check (HTTP 400) + asymmetric k8v4 expected_v_dtype check

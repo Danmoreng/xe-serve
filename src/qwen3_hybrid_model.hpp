@@ -105,6 +105,18 @@ struct Q3LayerWeights {
     Q3PackedLinear mlp_down;
 };
 
+template<class Engine>
+inline void q3_slot_input_norm(Engine& e, int layer, int rows, int H, void* weight, float eps) {
+    if (layer == 0) {
+        e.l0_.launch(e.k_rmsnorm_1pw_, (uint32_t)rows, 1, 1, 256, 1, 1,
+                     e.d_hidden_, weight, e.d_norm_, H, eps);
+    } else {
+        // The post-attention norm already added the attention projection.
+        e.l0_.launch(e.k_add_rmsnorm_1pw_, (uint32_t)rows, 1, 1, 256, 1, 1,
+                     e.d_hidden_, e.d_mlp_out_, weight, e.d_norm_, H, eps);
+    }
+}
+
 // Qwen3.5 / Qwen3.6 / Qwen3.8 Hybrid GDN + Full-Attention XeBit4 Engine (ADR-006).
 class Qwen3HybridEngine {
 public:

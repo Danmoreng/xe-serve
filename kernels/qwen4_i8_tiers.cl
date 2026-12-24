@@ -956,6 +956,120 @@ kernel void qwen4_i8_row_w8a8_prefill(
         #undef Q4T_W8_ST2_TAIL
     }
 }
+
+// -------------------------------------------------------------------------
+// 3c. qwen4_i8_row_w8a8_prefill with one activation scale per 128-wide rotated block: Sx [K/128, M]. The int32 dots
+//     of each block are rescaled into an FP32 accumulator, so a block with large activations does not coarsen the
+//     quantization step of the other blocks of its row. 32 rows x 32 columns per sub-group (int32 + FP32
+//     accumulators of a 64-row tile would not fit the register file).
+//     Grid: (ceil(N / 256), ceil(M / (Local / 4)), 1), Local: (256 or 512, 1, 1). K % 128 == 0, N % 16 == 0.
+// -------------------------------------------------------------------------
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void qwen4_i8_row_w8a8_g128_prefill(
+    global const char*   restrict Xi8,    // [M, K] INT8 (FWHT-128 rotated, quantized per 128-block)
+    global const float*  restrict Sx,     // [K/128, M] FP32
+    global const uint*   restrict W_vnni, // [N/16, K/32, 128] uint32 VNNI
+    global const float*  restrict W_sc,   // [N] FP32 per-row weight scale
+    global ushort*       restrict Y,      // [M, N] BF16
+    const int M,
+    const int N,
+    const int K
+) {
+    const int gx_tot = (int)get_num_groups(0);
+    const int gy_tot = (int)get_num_groups(1);
+    const int lin_wg = (int)get_group_id(1) * gx_tot + (int)get_group_id(0);
+    const int panel_n = 8;
+    const int wg_per_panel = panel_n * gy_tot;
+    const int panel_id = lin_wg / wg_per_panel;
+    const int rem      = lin_wg - panel_id * wg_per_panel;
+    const int first_nx = panel_id * panel_n;
+    const int pn_w     = min(panel_n, gx_tot - first_nx);
+    const int wg_y     = rem / pn_w;
+    const int wg_x     = first_nx + (rem - wg_y * pn_w);
+
+    const int sg     = (int)get_sub_group_id();
+    const int lane   = (int)get_sub_group_local_id();
+    const int m_tile = (int)(get_local_size(0) >> 2);
+    const int rm0    = wg_y * m_tile + (sg >> 3) * 32;
+    const int nb0    = wg_x * 16 + (sg & 7) * 2;
+    const int nb1    = nb0 + 1;
+    const int rn0    = nb0 * 16 + lane;
+    const int rn1    = nb1 * 16 + lane;
+    const bool live1 = (nb1 * 16 < N);
+    if (nb0 * 16 >= N || rm0 >= M) return;
+
+    const int kb_tot = K >> 5;
+    global const uint* wt0 = W_vnni + (long)nb0 * kb_tot * 128;
+    global const uint* wt1 = live1 ? (W_vnni + (long)nb1 * kb_tot * 128) : wt0;
+
+    float8 f0 = (float8)(0.0f), f1 = f0, f2 = f0, f3 = f0;   // col block 0, rows 0..31
+    float8 g0 = f0, g1 = f0, g2 = f0, g3 = f0;               // col block 1
+
+    #define W8G_LDB(WT, KB) as_int8(intel_sub_group_block_read8((WT) + (long)(KB) * 128))
+    #define W8G_PF(KB) { \
+        if ((sg & 7) == 0) \
+            intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)Xi8, K, M, K, (int2)((KB) * 16, rm0)); \
+        if ((sg >> 3) == 0) { \
+            intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)wt0, 64, kb_tot * 8, 64, (int2)(0, (KB) * 8)); \
+            intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)wt1, 64, kb_tot * 8, 64, (int2)(0, (KB) * 8)); \
+        } \
+    }
+    #define W8G_MM(XB, RB, B0, B1, C, D) { \
+        const short8 _a = as_short8(__builtin_shufflevector(XB, XB, 8 * (RB), 8 * (RB) + 1, 8 * (RB) + 2, \
+                                    8 * (RB) + 3, 8 * (RB) + 4, 8 * (RB) + 5, 8 * (RB) + 6, 8 * (RB) + 7)); \
+        C = intel_sub_group_i8_i8_matrix_mad_k32(_a, B0, C); \
+        D = intel_sub_group_i8_i8_matrix_mad_k32(_a, B1, D); }
+    #define W8G_GRP(XB, RB0, B0, B1) \
+        W8G_MM(XB, (RB0) + 0, B0, B1, c0, d0); W8G_MM(XB, (RB0) + 1, B0, B1, c1, d1); \
+        W8G_MM(XB, (RB0) + 2, B0, B1, c2, d2); W8G_MM(XB, (RB0) + 3, B0, B1, c3, d3);
+
+    W8G_PF(0) W8G_PF(2)
+    for (int kb = 0; kb < kb_tot; kb += 4) {
+        if (kb + 4 < kb_tot) { W8G_PF(kb + 4) W8G_PF(kb + 6) }
+        int8 c0 = (int8)(0), c1 = c0, c2 = c0, c3 = c0, d0 = c0, d1 = c0, d2 = c0, d3 = c0;
+        #pragma unroll
+        for (int h = 0; h < 4; h += 2) {
+            const q4t_ushort64 x = __builtin_IB_subgroup_block_read_flat_u16_m32k16v2((long)Xi8, K - 1, M - 1, K - 1, (int2)((kb + h) * 16, rm0));
+            const int8 ba0 = W8G_LDB(wt0, kb + h), ba1 = W8G_LDB(wt1, kb + h);
+            W8G_GRP(x, 0, ba0, ba1);
+            const int8 bb0 = W8G_LDB(wt0, kb + h + 1), bb1 = W8G_LDB(wt1, kb + h + 1);
+            W8G_GRP(x, 4, bb0, bb1);
+        }
+        global const float* sxg = Sx + (long)(kb >> 2) * M + rm0;
+        const float8 s0 = vload8(0, sxg);
+        const float8 s1 = (rm0 +  8 < M) ? vload8(1, sxg) : (float8)(0.0f);
+        const float8 s2 = (rm0 + 16 < M) ? vload8(2, sxg) : (float8)(0.0f);
+        const float8 s3 = (rm0 + 24 < M) ? vload8(3, sxg) : (float8)(0.0f);
+        f0 = fma(convert_float8(c0), s0, f0); f1 = fma(convert_float8(c1), s1, f1);
+        f2 = fma(convert_float8(c2), s2, f2); f3 = fma(convert_float8(c3), s3, f3);
+        g0 = fma(convert_float8(d0), s0, g0); g1 = fma(convert_float8(d1), s1, g1);
+        g2 = fma(convert_float8(d2), s2, g2); g3 = fma(convert_float8(d3), s3, g3);
+    }
+    #undef W8G_GRP
+    #undef W8G_MM
+    #undef W8G_PF
+    #undef W8G_LDB
+
+    const float sc0 = W_sc[rn0];
+    const float sc1 = live1 ? W_sc[rn1] : 0.0f;
+    const int yb = N * 2;
+    #define W8G_ST(F, G, ROFF) if (rm0 + (ROFF) < M) { \
+        ushort _o0[8], _o1[8]; \
+        vstore8(intel_convert_bfloat168_as_ushort8((F) * sc0), 0, _o0); \
+        vstore8(intel_convert_bfloat168_as_ushort8((G) * sc1), 0, _o1); \
+        if (rm0 + (ROFF) + 8 <= M) { \
+            intel_sub_group_2d_block_write_16b_8r16x1c((global void*)Y, yb, M, yb, (int2)(nb0 * 16, rm0 + (ROFF)), _o0); \
+            if (live1) intel_sub_group_2d_block_write_16b_8r16x1c((global void*)Y, yb, M, yb, (int2)(nb1 * 16, rm0 + (ROFF)), _o1); \
+        } else { \
+            for (int _r = 0; _r < 8; ++_r) { \
+                const int _gm = rm0 + (ROFF) + _r; \
+                if (_gm < M) { Y[(long)_gm * N + rn0] = _o0[_r]; if (live1) Y[(long)_gm * N + rn1] = _o1[_r]; } \
+            } \
+        } \
+    }
+    W8G_ST(f0, g0, 0) W8G_ST(f1, g1, 8) W8G_ST(f2, g2, 16) W8G_ST(f3, g3, 24)
+    #undef W8G_ST
+}
 #endif // !XE_TARGET_DG2 && !QWEN4_I8_TIERS_DECODE128_ONLY
 #undef DEFINE_Q4T_I8_PREFILL
 

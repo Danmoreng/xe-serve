@@ -110,6 +110,42 @@ int main() {
     c = q4_choose_live_slot({0}, synced, prompt, false, false, images, dt, false);
     check("a request without MTP takes it under the full rule", c.index == 0 && c.mtp_in_sync);
 
+    // --- paged Tier-2/Tier-3 fail-closed policy. Even when A/B/A resends the same
+    // conversation and the stale entry carries an exactly matching lookahead token, an
+    // MTP-flagged non-live snapshot is not a restorable paged state and must miss.
+    Q4PrefixEntry snap_a;
+    snap_a.tokens = {11, 12, 13, 14, 15, 16};
+    snap_a.has_mtp = true;
+    snap_a.mtp_next_token = 21;
+    check("an A/B/A snapshot hit with identical MTP lookahead still misses on paged KV",
+          !q4_paged_snapshot_hit_allowed(true, snap_a));
+    check("the same entry remains an ordinary MTP hit without paged KV",
+          q4_paged_snapshot_hit_allowed(false, snap_a) && snap_a.matches_mtp(prompt));
+    snap_a.has_mtp = false;
+    check("paged KV keeps snapshots that carry no MTP state", q4_paged_snapshot_hit_allowed(true, snap_a));
+    check("snapshot lookup is skipped only for a paged request that wants MTP",
+          q4_paged_skip_snapshot_lookup(true, true) && !q4_paged_skip_snapshot_lookup(true, false) &&
+          !q4_paged_skip_snapshot_lookup(false, true));
+
+    // Multi-rank entries can carry per-rank MTP state even when the entry flag is clear
+    // (PP holds MTP on the last rank): the paged gate inspects every rank.
+    Q4PrefixEntry ranked;
+    ranked.tokens = {11, 12, 13, 14, 15, 16};
+    ranked.has_mtp = false;
+    ranked.ranks.resize(2);
+    ranked.ranks[0].has_mtp = true;
+    ranked.ranks[1].has_mtp = false;
+    check("entry.has_mtp=false with ranks[0].has_mtp=true still misses on paged KV",
+          !q4_paged_snapshot_hit_allowed(true, ranked));
+    check("the same rank-divergent entry is allowed without paged KV",
+          q4_paged_snapshot_hit_allowed(false, ranked));
+    ranked.ranks[0].has_mtp = false;
+    check("no entry flag and no rank MTP state is a clean paged snapshot",
+          q4_paged_snapshot_hit_allowed(true, ranked));
+    ranked.ranks[1].has_mtp = true;
+    check("MTP state on any later rank (PP last rank) also misses on paged KV",
+          !q4_paged_snapshot_hit_allowed(true, ranked));
+
     std::printf("%s\n", g_failed ? "FAILED" : "all passed");
     return g_failed ? 1 : 0;
 }

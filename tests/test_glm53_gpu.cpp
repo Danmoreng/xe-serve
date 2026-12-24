@@ -52,18 +52,19 @@ struct RunOut {
 };
 
 static RunOut run_model(const std::string& dir, const std::string& kernel_dir, int pp,
-                        const std::vector<int>& devices, uint64_t host_bytes, int slots, int chunk) {
+                        const std::vector<int>& devices, uint64_t host_bytes, int slots, int chunk,
+                        int prompt_rows = 37) {
     Glm5NextPipelineOptions po;
     po.pp = pp;
     po.devices = devices;
     po.host_budget_bytes = host_bytes;
     po.model.kernel_dir = kernel_dir;
-    po.model.max_seq_len = 256;
+    po.model.max_seq_len = std::max(256, prompt_rows + 16);
     po.model.expert_vram_slots = slots;
     po.model.expert_host_bytes = host_bytes;
     Glm5NextPipeline pipe(dir, po);
     std::vector<int32_t> prompt;
-    for (int i = 0; i < 37; ++i) prompt.push_back((17 + i * 11) % 499 + 1);
+    for (int i = 0; i < prompt_rows; ++i) prompt.push_back((17 + i * 11) % 499 + 1);
     std::vector<float> logits;
     int tok = pipe.prefill(prompt, chunk, &logits);
     RunOut out;
@@ -303,6 +304,61 @@ int main(int argc, char** argv) {
         CHECK(tok_nd == 0, "prefill chunk token ndiff=%d", tok_nd);
         CHECK(log_nd == 0, "prefill chunk logits bit ndiff=%d maxabs=%.3e", log_nd, max_abs_logits(c7.logits, c1.logits));
         std::printf("  chunk7 vs chunk1: token ndiff=%d logits bit ndiff=%d\n", tok_nd, log_nd);
+
+        std::printf("[glm5_next gpu] grouped FP8 MoE rollback parity (S=192)\n");
+        setenv("XE_GLM5_FP8_GROUPED", "0", 1);
+        RunOut fp8_off = run_model(fp8_dir, kernel_dir, 1, {0}, 64ull << 20, 8, 0, 192);
+        setenv("XE_GLM5_FP8_GROUPED", "1", 1);
+        RunOut fp8_on = run_model(fp8_dir, kernel_dir, 1, {0}, 64ull << 20, 8, 0, 192);
+        unsetenv("XE_GLM5_FP8_GROUPED");
+        CHECK(fp8_off.describe.find("fp8moe=per-expert") != std::string::npos,
+              "rollback describe lacks fp8moe=per-expert: %s", fp8_off.describe.c_str());
+        CHECK(fp8_on.describe.find("fp8moe=grouped") != std::string::npos,
+              "grouped describe lacks fp8moe=grouped: %s", fp8_on.describe.c_str());
+        const int gr_tok_nd = ndiff_tokens(fp8_off.tokens, fp8_on.tokens);
+        const int gr_log_nd = ndiff_logits_bits(fp8_off.logits, fp8_on.logits);
+        const int gr_pre_nd = ndiff_logits_bits(fp8_off.prefill_logits, fp8_on.prefill_logits);
+        CHECK(gr_tok_nd == 0, "grouped FP8 rollback token ndiff=%d", gr_tok_nd);
+        CHECK(gr_log_nd == 0, "grouped FP8 rollback logits bit ndiff=%d", gr_log_nd);
+        CHECK(gr_pre_nd == 0, "grouped FP8 rollback prefill logits bit ndiff=%d", gr_pre_nd);
+        std::printf("  grouped vs per-expert rollback: token ndiff=%d logits bit ndiff=%d prefill bit ndiff=%d\n",
+                    gr_tok_nd, gr_log_nd, gr_pre_nd);
+
+        std::printf("[glm5_next gpu] grouped FP8 scalar-small-tile rollback parity (S=192)\n");
+        setenv("XE_GLM5_FP8_XMX_MIN_M", "4096", 1);
+        setenv("XE_GLM5_FP8_GROUPED", "0", 1);
+        RunOut fp8_small_off = run_model(fp8_dir, kernel_dir, 1, {0}, 64ull << 20, 8, 0, 192);
+        setenv("XE_GLM5_FP8_GROUPED", "1", 1);
+        RunOut fp8_small_on = run_model(fp8_dir, kernel_dir, 1, {0}, 64ull << 20, 8, 0, 192);
+        unsetenv("XE_GLM5_FP8_GROUPED");
+        unsetenv("XE_GLM5_FP8_XMX_MIN_M");
+        CHECK(fp8_small_on.describe.find("fp8moe=grouped") != std::string::npos,
+              "scalar-small grouped describe lacks fp8moe=grouped: %s", fp8_small_on.describe.c_str());
+        const int small_tok_nd = ndiff_tokens(fp8_small_off.tokens, fp8_small_on.tokens);
+        const int small_log_nd = ndiff_logits_bits(fp8_small_off.logits, fp8_small_on.logits);
+        const int small_pre_nd = ndiff_logits_bits(fp8_small_off.prefill_logits, fp8_small_on.prefill_logits);
+        CHECK(small_tok_nd == 0, "scalar-small grouped FP8 rollback token ndiff=%d", small_tok_nd);
+        CHECK(small_log_nd == 0, "scalar-small grouped FP8 rollback logits bit ndiff=%d", small_log_nd);
+        CHECK(small_pre_nd == 0, "scalar-small grouped FP8 rollback prefill logits bit ndiff=%d", small_pre_nd);
+        std::printf("  scalar-small grouped vs rollback: token ndiff=%d logits bit ndiff=%d prefill bit ndiff=%d\n",
+                    small_tok_nd, small_log_nd, small_pre_nd);
+
+        std::printf("[glm5_next gpu] grouped FP8 mixed-threshold rollback parity (S=2049)\n");
+        setenv("XE_GLM5_FP8_XMX_MIN_M", "512", 1);
+        setenv("XE_GLM5_FP8_GROUPED", "0", 1);
+        RunOut fp8_wide_off = run_model(fp8_dir, kernel_dir, 1, {0}, 64ull << 20, 8, 0, 2049);
+        setenv("XE_GLM5_FP8_GROUPED", "1", 1);
+        RunOut fp8_wide_on = run_model(fp8_dir, kernel_dir, 1, {0}, 64ull << 20, 8, 0, 2049);
+        unsetenv("XE_GLM5_FP8_GROUPED");
+        unsetenv("XE_GLM5_FP8_XMX_MIN_M");
+        const int wide_tok_nd = ndiff_tokens(fp8_wide_off.tokens, fp8_wide_on.tokens);
+        const int wide_log_nd = ndiff_logits_bits(fp8_wide_off.logits, fp8_wide_on.logits);
+        const int wide_pre_nd = ndiff_logits_bits(fp8_wide_off.prefill_logits, fp8_wide_on.prefill_logits);
+        CHECK(wide_tok_nd == 0, "mixed-threshold grouped FP8 rollback token ndiff=%d", wide_tok_nd);
+        CHECK(wide_log_nd == 0, "mixed-threshold grouped FP8 rollback logits bit ndiff=%d", wide_log_nd);
+        CHECK(wide_pre_nd == 0, "mixed-threshold grouped FP8 rollback prefill logits bit ndiff=%d", wide_pre_nd);
+        std::printf("  mixed-threshold grouped vs rollback: token ndiff=%d logits bit ndiff=%d prefill bit ndiff=%d\n",
+                    wide_tok_nd, wide_log_nd, wide_pre_nd);
 
         std::printf("[glm5_next gpu] 3-tier expert residency parity\n");
         RunOut hot = run_model(fp8_dir, kernel_dir, 1, {0}, 64ull << 20, 16, 7);

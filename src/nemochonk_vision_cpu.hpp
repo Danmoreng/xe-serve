@@ -3,13 +3,14 @@
 
 #pragma once
 // GPU-free pieces of the Mistral 5 / NemoChonk Pixtral vision path (tested in tests/test_nemochonk_vision_cpu.cpp):
-//   * NcVisionConfig from params.json "vision_encoder" + tekken.json "image"
+//   * NcVisionConfig from params.json "vision_encoder" or EXL3 config.json "vision_config" + tekken.json "image"
 //   * mistral-common ImageEncoder geometry (token grid, resize target) and preprocessing
 //     (RGBA over white, OpenCV INTER_CUBIC float resize, CLIP mean/std normalization)
 //   * patchify for the 14x14 patch conv, Pixtral 2D RoPE tables
 //   * [IMG] x cols + [IMG_BREAK] per row, [IMG_END] last, layout and its alignment against a rendered prompt.
 
 #include "json_mini.hpp"
+#include "nemochonk_config.hpp"
 
 #include <algorithm>
 #include <cfenv>
@@ -26,6 +27,7 @@
 namespace xe2 {
 
 struct NcVisionConfig {
+    bool exl3 = false;
     int hidden_size = 2048;
     int num_hidden_layers = 30;
     int num_attention_heads = 16;
@@ -59,25 +61,52 @@ struct NcVisionConfig {
         return JsonParser::try_parse_strict(txt, out) && out.type == JsonVal::Object;
     }
 
-    // True when params.json declares a Pixtral vision_encoder with the patch_merge projector this engine supports.
+    // Match the text loader's format selection. A native params.json takes
+    // precedence even when a Transformers config is also present.
+    static bool read_config(const std::string& dir, JsonVal& p, bool& exl3) {
+        exl3 = !std::ifstream(dir + "/params.json");
+        if (!read_json(dir + (exl3 ? "/config.json" : "/params.json"), p)) return false;
+        if (exl3 && !NemoChonkConfig::is_hf_exl3_config(p)) return false;
+        const char* key = exl3 ? "vision_config" : "vision_encoder";
+        return p.has(key) && p.at(key).type == JsonVal::Object;
+    }
+
     static bool declared_in(const std::string& model_dir) {
         JsonVal p;
-        if (!read_json(model_dir + "/params.json", p) || !p.has("vision_encoder")) return false;
-        const JsonVal& v = p.at("vision_encoder");
-        return v.type == JsonVal::Object;
+        bool exl3;
+        return read_config(model_dir, p, exl3);
     }
 
     static NcVisionConfig from_dir(const std::string& model_dir) {
         JsonVal p;
-        if (!read_json(model_dir + "/params.json", p)) {
-            throw std::runtime_error("NemoChonkVision: missing or malformed params.json in " + model_dir);
-        }
-        if (!p.has("vision_encoder") || p.at("vision_encoder").type != JsonVal::Object) {
-            throw std::runtime_error("NemoChonkVision: params.json has no vision_encoder block");
-        }
-        const JsonVal& v = p.at("vision_encoder");
         NcVisionConfig c;
+        if (!read_config(model_dir, p, c.exl3)) {
+            throw std::runtime_error("NemoChonkVision: missing vision configuration in " + model_dir);
+        }
+        const JsonVal& v = p.at(c.exl3 ? "vision_config" : "vision_encoder");
+        if (c.exl3) {
+            // A standalone --vision directory has not passed the text loader's checks.
+            const auto& q = p.at("quantization_config");
+            if (!q.has("codebook") || q.at("codebook").as_str() != "mul1" ||
+                p.at("text_config").type != JsonVal::Object) {
+                throw std::runtime_error("NemoChonkVision: expected EXL3 mul1 and text_config");
+            }
+            for (const char* key : {"hidden_size", "num_hidden_layers", "num_attention_heads", "intermediate_size",
+                                    "num_channels", "image_size", "head_dim", "patch_size"}) {
+                v.at(key).req_int(key);
+            }
+            for (const char* key : {"image_token_id", "image_break_token_id", "image_end_token_id", "spatial_merge_size"}) {
+                p.at(key).req_int(key);
+            }
+            if (v.at("image_size").as_int() != 1540 || v.at("rope_theta").as_double() != 10000.0)
+                throw std::runtime_error("NemoChonkVision: unsupported Nano image size or RoPE base");
+        }
         auto gi = [&](const JsonVal& o, const char* k, int def) {
+            if (c.exl3 && o.has(k)) {
+                const auto n = o.at(k).req_int(k);
+                if (n <= 0 || n > INT32_MAX) throw std::runtime_error(std::string("NemoChonkVision: invalid ") + k);
+                return (int)n;
+            }
             return o.has(k) && o.at(k).type == JsonVal::Number ? (int)o.at(k).as_int(def) : def;
         };
         auto gb = [&](const JsonVal& o, const char* k, bool def) {
@@ -92,17 +121,33 @@ struct NcVisionConfig {
         c.spatial_merge_size = gi(v, "spatial_merge_size", c.spatial_merge_size);
         c.max_image_size = gi(v, "max_image_size", gi(v, "image_size", c.max_image_size));
         if (v.has("rope_theta") && v.at("rope_theta").type == JsonVal::Number) c.rope_theta = v.at("rope_theta").num;
-        c.pre_mm_projector_norm = gb(v, "add_pre_mm_projector_layer_norm", false);
-        c.gelu_tanh = gb(v, "projector_gelu_tanh_approximate", false);
-        c.image_token_id = gi(v, "image_token_id", c.image_token_id);
-        c.image_break_token_id = gi(v, "image_break_token_id", c.image_break_token_id);
-        c.image_end_token_id = gi(v, "image_end_token_id", c.image_end_token_id);
-        c.text_dim = gi(p, "dim", c.text_dim);
-        const std::string proj = v.has("mm_projector_id") ? v.at("mm_projector_id").as_str() : "";
-        if (proj != "patch_merge") {
-            throw std::runtime_error("NemoChonkVision: unsupported mm_projector_id '" + proj + "' (patch_merge only)");
+        const auto& adapter = c.exl3 ? p : v;
+        c.pre_mm_projector_norm = gb(adapter, "add_pre_mm_projector_layer_norm", false);
+        c.image_token_id = gi(adapter, "image_token_id", c.image_token_id);
+        c.image_break_token_id = gi(adapter, "image_break_token_id", c.image_break_token_id);
+        c.image_end_token_id = gi(adapter, "image_end_token_id", c.image_end_token_id);
+        if (c.exl3) {
+            c.text_dim = gi(p.at("text_config"), "hidden_size", 0);
+            c.spatial_merge_size = gi(p, "spatial_merge_size", 0);
+            c.gelu_tanh = p.has("projector_hidden_act") && p.at("projector_hidden_act").as_str() == "gelu_pytorch_tanh";
+            if (!v.has("model_type") || v.at("model_type").as_str() != "nemochonk_vision" ||
+                !v.has("hidden_act") || v.at("hidden_act").as_str() != "silu" ||
+                !v.has("rms_norm_eps") || v.at("rms_norm_eps").type != JsonVal::Number ||
+                (float)v.at("rms_norm_eps").num != c.norm_eps ||
+                !c.gelu_tanh || !c.pre_mm_projector_norm || c.spatial_merge_size != 2 ||
+                gi(v, "head_dim", 0) != 128 || gi(v, "patch_size", 0) != 14 ||
+                c.image_token_id != 10 || c.image_break_token_id != 12 || c.image_end_token_id != 13) {
+                throw std::runtime_error("NemoChonkVision: unsupported EXL3 projector or image configuration");
+            }
+        } else {
+            c.text_dim = gi(p, "dim", c.text_dim);
+            c.gelu_tanh = gb(v, "projector_gelu_tanh_approximate", false);
+            const std::string proj = v.has("mm_projector_id") ? v.at("mm_projector_id").as_str() : "";
+            if (proj != "patch_merge") {
+                throw std::runtime_error("NemoChonkVision: unsupported mm_projector_id '" + proj + "' (patch_merge only)");
+            }
         }
-        if (gb(v, "adapter_bias", false)) {
+        if (gb(adapter, "adapter_bias", false)) {
             throw std::runtime_error("NemoChonkVision: adapter_bias=true is not supported");
         }
         // tekken.json "image" (mistral-common ImageConfig) is what the tokenizer uses: it wins when present.
@@ -113,12 +158,18 @@ struct NcVisionConfig {
             c.max_image_size = gi(im, "max_image_size", c.max_image_size);
             c.spatial_merge_size = gi(im, "spatial_merge_size", c.spatial_merge_size);
         }
-        if (c.hidden_size % c.num_attention_heads != 0 || c.head_dim() != 128) {
+        if (c.exl3 && (c.patch_size != 14 || c.max_image_size != 1540 ||
+                       c.hidden_size != 2048 || c.intermediate_size != 6144 || c.num_hidden_layers != 30 ||
+                       c.num_attention_heads != 16 || c.text_dim != 3072 || c.rope_theta != 10000.0)) {
+            throw std::runtime_error("NemoChonkVision: unsupported Nano EXL3 geometry");
+        }
+        if (c.num_attention_heads <= 0 || c.hidden_size % c.num_attention_heads != 0 || c.head_dim() != 128) {
             throw std::runtime_error("NemoChonkVision: head_dim must be 128 (got hidden " +
                                      std::to_string(c.hidden_size) + " / heads " +
                                      std::to_string(c.num_attention_heads) + ")");
         }
-        if (c.spatial_merge_size != 2 || c.num_channels != 3 || c.hidden_size % 32 != 0 ||
+        if (c.text_dim <= 0 || c.intermediate_size <= 0 || c.num_hidden_layers <= 0 ||
+            c.patch_size <= 0 || c.max_image_size <= 0 || c.spatial_merge_size != 2 || c.num_channels != 3 || c.hidden_size % 32 != 0 ||
             c.intermediate_size % 32 != 0 || c.text_dim % 32 != 0) {
             throw std::runtime_error("NemoChonkVision: unsupported vision geometry");
         }
@@ -141,6 +192,16 @@ inline std::pair<int, int> image_token_grid(int w, int h, const NcVisionConfig& 
     }
     const int tp = c.token_px();
     return {(wi - 1) / tp + 1, (hi - 1) / tp + 1};
+}
+
+// RequestImage stores the patch grid before merging. Tekken renders one row
+// of merged tokens at a time, so return its column count for the CLI template.
+inline int request_grid(int w, int h, const NcVisionConfig& c, int& grid_h, int& grid_w, int& num_tokens) {
+    const auto [cols, rows] = image_token_grid(w, h, c);
+    grid_h = rows * c.spatial_merge_size;
+    grid_w = cols * c.spatial_merge_size;
+    num_tokens = rows * cols;
+    return cols;
 }
 
 // PIL paste of RGBA over an opaque white canvas, then RGB: c' = (c * a + 255 * (255 - a)) / 255 (PIL rounding).
@@ -339,20 +400,15 @@ inline std::vector<NcImageRowSpan> align_image_rows(const std::vector<int>& prom
     return spans;
 }
 
-// Prefix-cache identity for a multimodal prompt: [IMG] positions get negative ids derived from the image
-// content hash and patch index, so two prompts that differ only in image pixels never share cached state.
+// Keep the exact prompt length and all text and separator tokens. Each image gets one
+// negative ID, unique within this engine, including images with just one [IMG] token.
 inline std::vector<int> cache_key_prompt(const std::vector<int>& prompt, const std::vector<NcImageRowSpan>& spans,
-                                         const std::vector<uint64_t>& image_hashes) {
+                                         const std::vector<int>& image_ids) {
     std::vector<int> key = prompt;
     for (const auto& s : spans) {
-        const uint64_t h = image_hashes.at((size_t)s.image);
-        for (int k = 0; k < s.count; ++k) {
-            uint64_t x = h ^ (0x9E3779B97F4A7C15ULL * (uint64_t)((int64_t)s.row * 65536 + k + 1));
-            x ^= x >> 33;
-            x *= 0xff51afd7ed558ccdULL;
-            x ^= x >> 33;
-            key[(size_t)s.pos + (size_t)k] = -1 - (int)(x & 0x3FFFFFFFULL);
-        }
+        const int id = image_ids.at((size_t)s.image);
+        if (id >= 0) throw std::runtime_error("NemoChonk vision: invalid image prefix ID");
+        std::fill_n(key.begin() + s.pos, s.count, id);
     }
     return key;
 }

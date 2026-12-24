@@ -24,6 +24,8 @@ Catches:
 17. Concise evergreen README.md, translations, docs/CASCADIA.md & issue-template onboarding hygiene.
 18. Intel IGC dot_acc_sat non-uniform uchar4 constant miscompile hazard.
 19. Intel IGC intel_sub_group_2d_block_{write,read} vector-pointer cast miscompile hazard (libigc2 2.28.4 / ze_info 1.73).
+20. Raw host sleep gate across src/** (sleep_for/sleep_until/usleep/nanosleep outside the audited pidfd fallback).
+21. Raw zeMemFree / zeMemAllocDevice gate across src/** (must route through L0Runtime so kernel_dispatch_cache_ is always invalidated).
 """
 import ast
 import glob
@@ -820,6 +822,7 @@ def check_hot_decode_no_sync():
     recorded_step_bodies = (
         ("gemma4_model.cpp", "Gemma4Engine::enqueue_step_body"),
         ("inkling2_model.cpp", "Inkling2Engine::encode_forward"),
+        ("lfm3_model.cpp", "Lfm3Engine::enqueue_step_body"),
         ("llama_model.cpp", "LlamaDenseEngine::enqueue_step_body"),
         ("nemochonk_model.cpp", "void run_mtp_forward"),
         ("nemotron_h_model.cpp", "NemotronHEngine::step_body"),
@@ -887,6 +890,30 @@ def check_hot_decode_no_sync():
     print(
         f"[PASS] G2 zero-sync decode hot-path gate ({checked_fns} recorded step bodies + {annotated_regions} annotated regions, 0 unguarded syncs)"
     )
+
+
+def check_hot_path_no_raw_sleep():
+    """Ban raw host sleeps in inference/runtime sources; adaptive_wait's non-pidfd process-wait fallback is the one cold-path exception."""
+    sleep_pat = re.compile(r"\b(?:(?:std::)?this_thread::)?sleep_(?:for|until)\s*\(|\busleep\s*\(|\bnanosleep\s*\(")
+    bad = []
+    allowed_fallback = 0
+    files = sorted(glob.glob(f"{ROOT}/src/**/*.cpp", recursive=True) + glob.glob(f"{ROOT}/src/**/*.hpp", recursive=True))
+    for path in files:
+        raw = open(path).read()
+        nc = _blank_cpp_comments_and_strings(raw)
+        bn = os.path.basename(path)
+        for m in sleep_pat.finditer(nc):
+            line_no = raw.count("\n", 0, m.start()) + 1
+            line = raw.splitlines()[line_no - 1].strip()
+            if bn == "adaptive_wait.hpp" and "std::this_thread::sleep_for" in line:
+                allowed_fallback += 1
+                continue
+            bad.append(f"{bn}:{line_no}: raw host sleep in src hot-path surface: {line[:120]}")
+    if allowed_fallback != 1:
+        bad.append(f"adaptive_wait.hpp: expected exactly one audited pidfd-unavailable sleep_for fallback, found {allowed_fallback}")
+    if bad:
+        raise AssertionError("Raw host sleep gate violation(s):\n  " + "\n  ".join(bad[:30]))
+    print(f"[PASS] Raw host sleep gate ({len(files)} src files recursively, 0 sleep_for/sleep_until/usleep/nanosleep outside the pidfd fallback)")
 
 
 def check_header_modularity_budget():
@@ -1138,7 +1165,7 @@ def check_spdx_headers():
 
 XE_CORE_COLD_HEADERS = {"manifest_v2.hpp"}  # load-time only: may use std::string
 XE_CORE_HOT_BANNED = re.compile(r"#include\s*<(?:string|iostream|mutex|unordered_map|functional)>")
-XE_CORE_MODEL_IDENT = re.compile(r"\b(?:Q4\w*|Q3\w*|Qwen\w*|Gemma\w*|Inkling\w*|Llama\w*)\b")
+XE_CORE_MODEL_IDENT = re.compile(r"\b(?:Q4\w*|Q3\w*|Qwen\w*|Gemma\w*|Inkling\w*|Llama\w*|Lfm\w*)\b")
 
 
 def check_xe_core_contract():
@@ -1660,17 +1687,77 @@ def check_slm_reduction_result_slot():
         raise AssertionError("SLM reduction memory rewritten before a barrier:\n  " + "\n  ".join(bad))
     print("[PASS] SLM reduction reuse gate (no result slot or partials rewritten before the next barrier)")
 
+def check_no_raw_ze_mem_free():
+    """Ban raw zeMemFree / zeMemAllocDevice outside l0_runtime.* so kernel_dispatch_cache_ is never left stale (#389)."""
+    raw_ze_pat = re.compile(r"\b(?:zeMemFree|zeMemAllocDevice)\s*\(")
+    bad = []
+    files = sorted(glob.glob(f"{ROOT}/src/**/*.cpp", recursive=True) + glob.glob(f"{ROOT}/src/**/*.hpp", recursive=True))
+    for path in files:
+        bn = os.path.basename(path)
+        if bn in ("l0_runtime.cpp", "l0_runtime.hpp"):
+            continue
+        raw = open(path).read()
+        nc = _blank_cpp_comments_and_strings(raw)
+        for m in raw_ze_pat.finditer(nc):
+            line_no = raw.count("\n", 0, m.start()) + 1
+            line = raw.splitlines()[line_no - 1].strip()
+            bad.append(f"{bn}:{line_no}: raw {m.group(0).rstrip('(').strip()} bypasses L0Runtime tracking & dispatch-cache invalidation: {line[:120]}")
+    l0_cpp = _blank_cpp_comments_and_strings(open(f"{ROOT}/src/l0_runtime.cpp").read())
+    for fn_name in ("free_device", "free_host", "free_imported_host"):
+        m = re.search(rf"\bL0Runtime::{fn_name}\s*\([^)]*\)\s*\{{", l0_cpp)
+        if not m:
+            bad.append(f"l0_runtime.cpp: L0Runtime::{fn_name} definition not found")
+            continue
+        body, _ = _extract_brace_block(l0_cpp, m.end() - 1)
+        if "kernel_dispatch_cache_.clear()" not in body:
+            bad.append(f"l0_runtime.cpp: L0Runtime::{fn_name} must clear kernel_dispatch_cache_ on free")
+    if bad:
+        raise AssertionError("Raw zeMemFree / dispatch-cache invalidation gate failed:\n  " + "\n  ".join(bad[:30]))
+    print(f"[PASS] Raw zeMemFree / dispatch-cache invalidation gate ({len(files)} src files, 0 raw frees outside l0_runtime.*)")
+
+
+def check_subgroup_reqd_size():
+    """Every kernel using subgroup ops must declare intel_reqd_sub_group_size(...) so Xe3 IGC cannot silently pick SIMD32."""
+    bad = []
+    sg_op_pat = re.compile(r"\b(intel_sub_group_\w+|sub_group_\w+|get_sub_group_\w+)\b")
+    kern_pat = re.compile(r"\b(?:__)?kernel\s+void\s+(\w+)\s*\(")
+    cl_files = sorted(glob.glob(f"{ROOT}/kernels/*.cl"))
+    for path in cl_files:
+        raw = open(path).read()
+        nc = _blank_cpp_comments_and_strings(raw)
+        rel = os.path.relpath(path, ROOT)
+        for m in kern_pat.finditer(nc):
+            name = m.group(1)
+            pre = nc[max(0, m.start() - 300):m.start()]
+            if "intel_reqd_sub_group_size" in pre:
+                continue
+            bstart = nc.find("{", m.end())
+            if bstart < 0:
+                continue
+            body, _ = _extract_brace_block(nc, bstart)
+            op = sg_op_pat.search(body)
+            if op:
+                line_no = raw.count("\n", 0, m.start()) + 1
+                bad.append(f"{rel}:{line_no}: {name} uses {op.group(1)} without __attribute__((intel_reqd_sub_group_size(...)))")
+    if bad:
+        raise AssertionError("Subgroup kernel missing intel_reqd_sub_group_size:\n  " + "\n  ".join(bad[:30]))
+    print(f"[PASS] Subgroup intel_reqd_sub_group_size gate ({len(cl_files)} .cl files, 0 unannotated subgroup kernels)")
+
+
 if __name__ == "__main__":
     check_macro_self_shadowing()
     check_kernel_abi()
     check_qwen38_gpu_test_abi()
     check_duplicate_cl_kernels()
     check_decode128_spill_coverage()
+    check_subgroup_reqd_size()
     check_cpp_warnings()
     check_install_sh()
     check_privacy()
     check_h2d_lifetimes()
     check_hot_decode_no_sync()
+    check_hot_path_no_raw_sleep()
+    check_no_raw_ze_mem_free()
     check_header_modularity_budget()
     check_docker_and_release_parity()
     check_tests_wired_into_ci()

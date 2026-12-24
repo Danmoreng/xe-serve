@@ -612,6 +612,7 @@ struct Gemma4T2L0Device {
         l0.h2d(at(o, p, slot0), src, (size_t)rows * owners[o].row_bytes[(size_t)p]);
     }
     void flush() { l0.sync(); }
+    void poison() noexcept { l0.dma_fault_poisoned_ = true; }
 };
 } // namespace
 
@@ -666,6 +667,9 @@ void Gemma4Engine::attach_t2_drafter_owners(const std::vector<Gemma4T2OwnerLayou
                                             const std::vector<std::array<void*, kGemma4T2Planes>>& d_planes,
                                             uint64_t drafter_fp) {
     if (!t2_enabled_ || t2_budget_bytes_ == 0 || d_owners.empty()) return;
+    if (drafter_fp == 0) {
+        throw std::runtime_error("Fail-closed: gemma4_t2 drafter attachment requires a nonzero fingerprint");
+    }
     if (d_owners.size() != d_planes.size()) {
         throw std::runtime_error("Fail-closed: gemma4_t2 drafter owner/plane count mismatch");
     }
@@ -708,10 +712,10 @@ Gemma4T2Hit Gemma4Engine::t2_restore(const std::vector<int>& prompt, int min_len
     return hit;
 }
 
-void Gemma4Engine::t2_capture(const std::vector<int>& tokens) {
+void Gemma4Engine::t2_capture(const std::vector<int>& tokens, bool dflash_ready) {
     if (!t2_cache_) return;
     Gemma4T2L0Device dev{l0_, t2_cache_->identity().owners, t2_planes_};
-    t2_cache_->capture(dev, tokens);
+    t2_cache_->capture(dev, tokens, dflash_ready);
 }
 
 std::string Gemma4Engine::moe_cache_summary() const {
@@ -2158,9 +2162,8 @@ void Gemma4Engine::init_moe_cache() {
     const uint64_t used = l0_.alloc_device_bytes_;
     const uint64_t margin = vram_reserve_bytes() + moe_opt_.reserve_bytes + (64ULL << 20);
     const uint64_t free_bytes = (total > used + margin) ? (total - used - margin) : 0;
-    int K = moe_opt_.slots;
     const bool full_fits = free_bytes >= pinned_store_bytes;
-    if (K == 0) K = full_fits ? E : (int)std::min<uint64_t>((uint64_t)(E - 1), free_bytes / bytes_per_expert_all_layers);
+    const int K = gemma4_moe_cache_slots(moe_opt_.slots, E, num_slots_, free_bytes, bytes_per_expert_all_layers);
 
     if (K >= E) {
         if (!full_fits) {
@@ -2724,20 +2727,7 @@ void Gemma4Engine::enqueue_step_body(int M, int ns_sliding, int ns_full,
                    embed_tokens_, d_tok_ids_, d_hidden_, H, emb_scale);
     }
     const int P = cfg_.per_layer_input;
-    if (P) {
-        const int width = cfg_.num_layers * P;
-        launch_ple_project(d_hidden_, ple_model_projection_, d_ple_projected_, M, H, width, 1.0f / std::sqrt((float)H));
-        if (ple_dtype_ == Gemma4PleDtype::Int8) {
-            l0_.launch(k_ple_inputs_i8_, (uint32_t)cfg_.num_layers, (uint32_t)M, 1, 256, 1, 1,
-                       d_ple_projected_, ple_projection_norm_, ple_embeddings_[0], ple_embeddings_[1],
-                       ple_scales_[0], ple_scales_[1], d_tok_ids_,
-                       d_ple_inputs_, cfg_.num_layers, cfg_.vocab_size / 2, cfg_.rms_norm_eps);
-        } else {
-            l0_.launch(k_ple_inputs_, (uint32_t)cfg_.num_layers, (uint32_t)M, 1, 256, 1, 1,
-                       d_ple_projected_, ple_projection_norm_, ple_embeddings_[0], ple_embeddings_[1], d_tok_ids_,
-                       d_ple_inputs_, cfg_.num_layers, cfg_.vocab_size / 2, cfg_.rms_norm_eps);
-        }
-    }
+    if (P) gemma4_prepare_ple(*this, M);
 
     auto tap = [&](int l) {
         if (n_taps_ > 0 && tap_slot_[l] >= 0) {
@@ -3044,13 +3034,7 @@ void Gemma4Engine::enqueue_slots_body(int n, const int* slot_ids, int ns_sliding
                    embed_tokens_, d_tok_ids_, d_hidden_, H, emb_scale);
     }
     const int P = cfg_.per_layer_input;
-    if (P) {
-        const int width = cfg_.num_layers * P;
-        launch_ple_project(d_hidden_, ple_model_projection_, d_ple_projected_, n, H, width, 1.0f / std::sqrt((float)H));
-        l0_.launch(k_ple_inputs_, (uint32_t)cfg_.num_layers, (uint32_t)n, 1, 256, 1, 1,
-                   d_ple_projected_, ple_projection_norm_, ple_embeddings_[0], ple_embeddings_[1], d_tok_ids_,
-                   d_ple_inputs_, cfg_.num_layers, cfg_.vocab_size / 2, cfg_.rms_norm_eps);
-    }
+    if (P) gemma4_prepare_ple(*this, n);
     const bool fuse_dec = gemma4_use_decode_fusions(cfg_, dec_fuse_, dec_w4a8_, n, max_decode_slots_, false);
     auto fusable = [&](const Gemma4LayerWeights& w) {
         return !is_exl3_ && fuse_dec && w.qkv_proj.had_block == 128 && w.mlp_gate_up.had_block == 128 &&

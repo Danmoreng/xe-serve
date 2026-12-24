@@ -136,8 +136,10 @@ void test_strip_plan_geometry() {
                             {5120, 6144},  {128, 5120},   {256, 128},   {640, 17408}, {248320, 5120}};
     constexpr size_t MiB = 1u << 20;
     struct Device { int cores; size_t l2, budget; };
-    const Device devices[] = {{16, 4, 2}, {20, 18, 9}, {32, 24, 40}};
+    const Device devices[] = {{8, 8, 4}, {12, 8, 4}, {16, 4, 2}, {20, 18, 9}, {32, 24, 40}};
     check(exl3_dp_default_max_strip_bytes(0xE212, 0) == 2 * MiB, "B50 fallback");
+    for (auto id : {0x64A0, 0x64BF, 0xB080, 0xB08F, 0xB0BF})
+        check(exl3_dp_default_max_strip_bytes(id, 0) == 4 * MiB, "LNL/PTL iGPU fallback");
     for (auto id : {0xE20B, 0xE20C, 0xE211})
         check(exl3_dp_default_max_strip_bytes(id, 0) == 9 * MiB, "18 MiB fallback");
     for (auto id : {0, 0xE220, 0xE221, 0xE222, 0xE223})
@@ -286,6 +288,18 @@ void test_kernel_source_parity() {
     }
     check(i8_inst == kExl3NumI8Bitrates, "six INT8 strip kernels are instantiated (b4..b10)");
     check(f16_inst == kExl3NumAllBitrates, "nine exact FP16 strip kernels are instantiated (b4..b16)");
+
+    // The fused gate_up SwiGLU prep keeps one whole rotated row in registers. The C++ K gate must exactly match
+    // the compile-time subgroup/iteration geometry; a larger K would index past the register cache.
+    const int gu_nsg = define_value(cl, "EXL3_GU_REG_NSG");
+    const int gu_iter = define_value(cl, "EXL3_GU_REG_MAXITER");
+    const int gu_max_k = gu_nsg * gu_iter * 128;
+    check(gu_nsg == 16 && gu_iter == 9 && gu_max_k == 18432, "fused gate_up register-cache geometry is 16 x 9 x 128");
+    check(cl.find("reqd_work_group_size(256, 1, 1)") != std::string::npos, "fused gate_up prep uses 256 work-items");
+    check(hdr.find("exl3_dp_silu_mul_actq_i8_row_gu_reg") != std::string::npos, "wrapper loads fused gate_up prep by name");
+    const std::string q3 = slurp("src/qwen3_hybrid_model.cpp");
+    check(q3.find("part.K == I && part.K <= " + std::to_string(gu_max_k) + " &&") != std::string::npos,
+          "Qwen3 hybrid fused gate_up K gate matches the kernel register geometry");
 }
 
 }  // namespace

@@ -694,6 +694,20 @@ void test_visit_vram_blocks() {
     auto& cache = *host.vram.blocks;
     const auto snapshot = std::make_shared<const xe2::Q4PrefixEntry>(entry);
     std::shared_ptr<const xe2::Q4PrefixEntry> pending;
+    struct PagedEngine : FakeEngine {
+        bool accept = false;
+        bool kv_zc_enabled() const { return true; }
+        bool zc_try_restore_prefix(const xe2::Q4PrefixEntry&) { return accept; }
+        void zc_publish_prefix(const std::vector<int32_t>&, int) { assert(false); }
+    } paged;
+    xe2::Q4PrefixCache paged_host(true, 32, 16ULL << 30);
+    bool paged_rejected = false;
+    try { xe2::q4_restore_cached_prefix(paged_host, paged, snapshot, &pending); }
+    catch (const std::runtime_error&) { paged_rejected = true; }
+    assert(paged_rejected && !pending && paged.upload_calls == 0 && paged.restore_calls == 0);
+    paged.accept = true;
+    xe2::q4_restore_cached_prefix(paged_host, paged, snapshot, &pending);
+    assert(!pending && paged.upload_calls == 0 && paged.restore_calls == 0);
     xe2::q4_restore_cached_prefix(host, engine, snapshot, &pending);
     assert(pending == snapshot && engine.upload_calls == 1 && cache.size() == 0 && engine.restore_calls == 0);
     // Simulated worker completion: the existing patterned device bytes are now ready.

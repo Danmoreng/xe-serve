@@ -160,6 +160,10 @@ struct NemoChonkConfig {
     static bool is_hf_exl3_json(const std::string& json_text) {
         JsonVal j;
         if (!JsonParser::try_parse_strict(json_text, j) || j.type != JsonVal::Object) return false;
+        return is_hf_exl3_config(j);
+    }
+
+    static bool is_hf_exl3_config(const JsonVal& j) {
         return j.has("model_type") && j.at("model_type").type == JsonVal::String && j.at("model_type").str == "nemochonk" &&
                j.has("text_config") && j.has("quantization_config") &&
                j.at("quantization_config").type == JsonVal::Object && j.at("quantization_config").has("quant_method") &&

@@ -8,6 +8,7 @@
 // then emits a copy-paste 3-step ready-to-run recipe (or `--json`).
 // Pure GPU-free header so every hardware profile and CLI branch is unit-tested on CPU.
 
+#include "device_topology.hpp"
 #include "json_mini.hpp"
 #include "mem_summary.hpp"
 #include "proto_common.hpp"
@@ -78,13 +79,34 @@ struct QuickstartPlan {
 };
 
 struct SingleCardClass {
-    std::string id;          // "b570_10g", "b580_12g", "b50_16g", "b60_24g", "b70_32g"
+    std::string id;          // "b570_10g", ..., "lnl_m_16g", "lnl_m_32g", "ptl_32g", "ptl_64g"
     std::string card_name;   // "Intel Arc B570 (10 GB)", etc.
-    std::string arch;        // "bmg_g21" or "bmg_g31"
+    std::string arch;        // "bmg_g21", "bmg_g31", "lnl_m", or "ptl"
     int bandwidth_gbs = 0;
 };
 
-inline SingleCardClass classify_single_card(double vram_gb, uint32_t pci_id = 0) {
+inline bool is_xe_igpu_arch(const std::string& arch) {
+    return arch == "lnl_m" || arch == "ptl";
+}
+
+inline SingleCardClass classify_single_card(double vram_gb, uint32_t pci_id = 0, double host_ram_gb = 0.0) {
+    // Recognize integrated Xe2/Xe3 laptops (Lunar Lake Arc 130V/140V, Panther Lake Arc B390) via UMA RAM tier.
+    const std::string igpu_arch = xe2::integrated_xe_arch(pci_id);
+    if (!igpu_arch.empty()) {
+        const double mem_gb = (host_ram_gb > 0.0) ? host_ram_gb : vram_gb;
+        const int bw = xe2::gpu_bandwidth_gbps(pci_id);
+        if (igpu_arch == "lnl_m") {
+            if (mem_gb <= 20.0) {
+                return {"lnl_m_16g", "Intel Arc 130V / 140V (Lunar Lake, 16 GB UMA)", "lnl_m", bw};
+            }
+            return {"lnl_m_32g", "Intel Arc 130V / 140V (Lunar Lake, 32 GB UMA)", "lnl_m", bw};
+        }
+        if (mem_gb <= 40.0) {
+            return {"ptl_32g", "Intel Arc B390 (Panther Lake, 32 GB UMA)", "ptl", bw};
+        }
+        return {"ptl_64g", "Intel Arc B390 (Panther Lake, 64 GB UMA)", "ptl", bw};
+    }
+
     // Prefer exact known Battlemage PCI IDs when VRAM is consistent with the SKU.
     if (pci_id == 0xE20Cu && vram_gb < 11.5) {
         return {"b570_10g", "Intel Arc B570 (10 GB)", "bmg_g21", 380};
@@ -101,7 +123,7 @@ inline SingleCardClass classify_single_card(double vram_gb, uint32_t pci_id = 0)
     if (pci_id == 0xE222u && vram_gb >= 28.0) {
         return {"b70_32g", "Intel Arc Pro B65 (32 GB)", "bmg_g31", 608};
     }
-    if ((pci_id == 0xE220u || pci_id == 0xE221u) && vram_gb >= 28.0) {
+    if ((pci_id == 0xE220u || pci_id == 0xE221u || pci_id == 0xE223u) && vram_gb >= 28.0) {
         return {"b70_32g", "Intel Arc Pro B70 (32 GB)", "bmg_g31", 608};
     }
 
@@ -131,14 +153,102 @@ inline QuickstartPlan build_quickstart_plan(const HardwareInput& in) {
     p.ram_tier_label = p.low_ram ? "16 GB host RAM (3-tier NVMe)" : "32+ GB host RAM";
     p.detected_devices = in.detected_devices;
 
-    const SingleCardClass card = classify_single_card(p.per_gpu_vram_gb, in.primary_device_id);
+    const SingleCardClass card = classify_single_card(p.per_gpu_vram_gb, in.primary_device_id, p.host_ram_gb);
+    const bool is_igpu = is_xe_igpu_arch(card.arch);
     p.arch = card.arch;
     p.bandwidth_gbs = card.bandwidth_gbs;
+    if (is_igpu) {
+        p.gpus = 1;
+        p.total_vram_gb = p.per_gpu_vram_gb;
+        if (card.id == "lnl_m_16g") p.ram_tier_label = "16 GB UMA laptop";
+        else if (card.id == "lnl_m_32g" || card.id == "ptl_32g") p.ram_tier_label = "32 GB UMA laptop";
+        else p.ram_tier_label = "64 GB UMA laptop";
+    }
 
     const std::string nvme_prefix_flags =
         " --prefix-cache-mb 1024 --prefix-cache-nvme-dir ~/cache/xe-nvme --prefix-cache-nvme-gb 32";
 
-    if (p.gpus >= 2) {
+    if (is_igpu) {
+        p.tp = 1;
+        p.moe_cache = false;
+        p.kv_quant = "int8";
+        if (card.id == "lnl_m_16g") {
+            p.tier_id = "lnl_m_16g";
+            p.tier_label = card.card_name;
+            p.model_tier = "EXL3 4.00";
+            p.model_repo = "turboderp/gemma-4-12B-it-exl3";
+            p.model_dir = "~/models/gemma-4-12B-it-exl3";
+            p.ple_repo.clear();
+            p.ple_file.clear();
+            p.max_seq = 32768;
+            p.download_cmds.push_back(
+                "hf download turboderp/gemma-4-12B-it-exl3 --revision 4.00bpw_mul1 --local-dir " + p.model_dir);
+            p.serve_cmd =
+                "xe-serve serve --model " + p.model_dir +
+                " --kv-quant int8 --max-seq 32768 --prefill-chunk 512 --port 8000";
+            p.notes.push_back("Gemma-4 12B EXL3 4.00 bpw (6.95 GiB) fits comfortably in 16 GB LPDDR5X UMA with OS headroom.");
+            p.notes.push_back("Compact alternatives: Inkling-2-Mini EXL3, or Qwen4-35B-A3B EXL3 3.17 + LM4 PLE (ngram_lm4_row128.bin, --ngram-residency nvme --moe-cache-slots auto --moe-host-gb 2 --no-vision --no-mtp).");
+        } else if (card.id == "lnl_m_32g") {
+            p.tier_id = "lnl_m_32g";
+            p.tier_label = card.card_name;
+            p.model_tier = "EXL3 3.17";
+            p.model_repo = "turboderp/Qwen4-35B-A3B-exl3";
+            p.model_dir = "~/models/Qwen4-35B-A3B-exl3-3.17";
+            p.ple_file = "ngram_lm4_row128.bin";
+            p.max_seq = 65536;
+            p.download_cmds.push_back(
+                "hf download turboderp/Qwen4-35B-A3B-exl3 --revision 3.17bpw_h4_ng8 --exclude ngram_embedding.safetensors --local-dir " + p.model_dir);
+            p.download_cmds.push_back(
+                "hf download " + p.ple_repo + " --include " + p.ple_file + " --include qwen4_mtp_1207_xebit4.safetensors --local-dir ~/models/Qwen4-35B-A3B-PLE");
+            p.serve_cmd =
+                "xe-serve serve --model " + p.model_dir +
+                " --ngram-table ~/models/Qwen4-35B-A3B-PLE/" + p.ple_file +
+                " --ngram-residency nvme"
+                " --mtp-weights ~/models/Qwen4-35B-A3B-PLE/qwen4_mtp_1207_xebit4.safetensors --mtp-k 2"
+                " --kv-quant int8 --max-seq 65536 --no-vision --port 8000";
+            p.notes.push_back("EXL3 3.17 (13.40 GiB) + 1207 MTP-K2 (~0.5 GiB) fits in 32 GB UMA while --ngram-residency nvme keeps the 9.54 GiB LM4 PLE table out of pinned RAM.");
+            p.notes.push_back("Faster/smaller alternatives: Gemma-4 12B EXL3 4.00 bpw (turboderp/gemma-4-12B-it-exl3) or Inkling-2-Mini EXL3.");
+        } else if (card.id == "ptl_32g") {
+            p.tier_id = "ptl_32g";
+            p.tier_label = card.card_name;
+            p.model_tier = "EXL3 3.65";
+            p.model_repo = "turboderp/Qwen4-35B-A3B-exl3";
+            p.model_dir = "~/models/Qwen4-35B-A3B-exl3-3.65";
+            p.ple_file = "ngram_lm4_row128.bin";
+            p.max_seq = 65536;
+            p.download_cmds.push_back(
+                "hf download turboderp/Qwen4-35B-A3B-exl3 --revision 3.65bpw_h5_ng8 --exclude ngram_embedding.safetensors --local-dir " + p.model_dir);
+            p.download_cmds.push_back(
+                "hf download " + p.ple_repo + " --include " + p.ple_file + " --include qwen4_mtp_1207_xebit4.safetensors --local-dir ~/models/Qwen4-35B-A3B-PLE");
+            p.serve_cmd =
+                "xe-serve serve --model " + p.model_dir +
+                " --ngram-table ~/models/Qwen4-35B-A3B-PLE/" + p.ple_file +
+                " --ngram-residency nvme"
+                " --mtp-weights ~/models/Qwen4-35B-A3B-PLE/qwen4_mtp_1207_xebit4.safetensors --mtp-k 2"
+                " --kv-quant int8 --max-seq 65536 --prefill-chunk 8 --no-vision --port 8000";
+            p.notes.push_back("--prefill-chunk 8 preserves exact output under Panther Lake SPIR-V JIT (also defaulted automatically when omitted).");
+            p.notes.push_back("Faster/smaller alternatives: Gemma-4 12B EXL3 4.00 bpw (turboderp/gemma-4-12B-it-exl3) or Inkling-2-Mini EXL3.");
+        } else {
+            p.tier_id = "ptl_64g";
+            p.tier_label = card.card_name;
+            p.model_tier = "EXL3 4.17";
+            p.model_repo = "turboderp/Qwen4-35B-A3B-exl3";
+            p.model_dir = "~/models/Qwen4-35B-A3B-exl3-4.17";
+            p.ple_file = "ngram_lm4_row128.bin";
+            p.max_seq = 262144;
+            p.download_cmds.push_back(
+                "hf download turboderp/Qwen4-35B-A3B-exl3 --revision 4.17bpw_h5_ng8 --exclude ngram_embedding.safetensors --local-dir " + p.model_dir);
+            p.download_cmds.push_back(
+                "hf download " + p.ple_repo + " --include " + p.ple_file + " --include qwen4_mtp_1207_xebit4.safetensors --local-dir ~/models/Qwen4-35B-A3B-PLE");
+            p.serve_cmd =
+                "xe-serve serve --model " + p.model_dir +
+                " --ngram-table ~/models/Qwen4-35B-A3B-PLE/" + p.ple_file +
+                " --mtp-weights ~/models/Qwen4-35B-A3B-PLE/qwen4_mtp_1207_xebit4.safetensors --mtp-k 2"
+                " --kv-quant int8 --max-seq 262144 --prefill-chunk 8 --port 8000";
+            p.notes.push_back("64 GB UMA holds EXL3 4.17 (17.19 GiB) + LM4 PLE (9.54 GiB) + 1207 MTP-K2 + 256K INT8 KV with headroom; swap to ngram_int8_row128.bin (19.37 GiB) for higher PLE fidelity.");
+            p.notes.push_back("--prefill-chunk 8 preserves exact output under Panther Lake SPIR-V JIT; compact alternatives: Gemma-4 12B EXL3 4.00 bpw or Inkling-2-Mini EXL3.");
+        }
+    } else if (p.gpus >= 2) {
         p.tp = 2;
         p.moe_cache = false;
         p.ple_file = p.low_ram ? "ngram_lm4_row128.bin" : "ngram_int8_row128.bin";
@@ -329,10 +439,14 @@ inline QuickstartPlan build_quickstart_plan(const HardwareInput& in) {
         p.notes.push_back("Alternative 100% VRAM-resident model on 10 GB B570: Gemma-4 12B Dense XeBit4 (8.82 GiB @ 32K with --kv-dtype bf16-shared).");
     }
 
-    p.download_cmds.push_back("hf download " + p.model_repo + " --local-dir " + p.model_dir);
-    p.download_cmds.push_back("hf download " + p.ple_repo + " --include " + p.ple_file + " --local-dir ~/models/Qwen4-35B-A3B-PLE");
-    if (!p.drafter_addon.empty()) {
-        p.download_cmds.push_back("xe-serve addon install " + p.drafter_addon);
+    if (p.download_cmds.empty()) {
+        p.download_cmds.push_back("hf download " + p.model_repo + " --local-dir " + p.model_dir);
+        if (!p.ple_file.empty()) {
+            p.download_cmds.push_back("hf download " + p.ple_repo + " --include " + p.ple_file + " --local-dir ~/models/Qwen4-35B-A3B-PLE");
+        }
+        if (!p.drafter_addon.empty()) {
+            p.download_cmds.push_back("xe-serve addon install " + p.drafter_addon);
+        }
     }
 
     p.agent_claude_cmd   = "xe-serve agent claude --model " + p.model_dir;
@@ -340,13 +454,18 @@ inline QuickstartPlan build_quickstart_plan(const HardwareInput& in) {
     p.agent_pi_cmd       = "xe-serve agent pi --model " + p.model_dir;
     p.agent_opencode_cmd = "xe-serve agent opencode --model " + p.model_dir;
 
-    p.notes.push_back("Tip: keep desktop monitors on your iGPU when possible (compositor load on the inference Arc card can reduce decode speed).");
+    if (is_igpu) {
+        p.notes.push_back("Lunar Lake (lnl_m) and Panther Lake (ptl) iGPUs share LPDDR5X UMA memory and compile kernels via portable SPIR-V JIT (first compile takes a few seconds).");
+    } else {
+        p.notes.push_back("Tip: keep desktop monitors on your iGPU when possible (compositor load on the inference Arc card can reduce decode speed).");
+    }
     return p;
 }
 
 inline std::string format_quickstart_text(const QuickstartPlan& p) {
     std::ostringstream oss;
     char hw_line[512];
+    const std::string ple_label = p.ple_file.empty() ? "none" : p.ple_file;
     std::snprintf(hw_line, sizeof(hw_line),
                   "  Tier:     %s (%s, %d GB/s)\n"
                   "  VRAM:     %dx %.1f GiB (%.1f GiB total)\n"
@@ -355,10 +474,10 @@ inline std::string format_quickstart_text(const QuickstartPlan& p) {
                   p.tier_label.c_str(), p.arch.c_str(), p.bandwidth_gbs,
                   p.gpus, p.per_gpu_vram_gb, p.total_vram_gb,
                   p.host_ram_gb, p.ram_tier_label.c_str(),
-                  p.model_repo.c_str(), p.model_tier.c_str(), p.ple_file.c_str(),
+                  p.model_repo.c_str(), p.model_tier.c_str(), ple_label.c_str(),
                   p.max_seq, p.kv_quant.c_str());
 
-    oss << "xe-serve " << XE_SERVE_VERSION << " — Battlemage Hardware Quickstart Advisor\n\n"
+    oss << "xe-serve " << XE_SERVE_VERSION << " — Intel Arc Hardware Quickstart Advisor\n\n"
         << "Detected profile:\n" << hw_line << "\n"
         << "Step 1 — Download optimal model & PLE table:\n";
     for (const auto& cmd : p.download_cmds) {
@@ -452,7 +571,7 @@ inline std::string format_quickstart_json(const QuickstartPlan& p) {
     return json_stringify(root) + "\n";
 }
 
-// Select discrete Battlemage GPUs over integrated GPUs when multiple devices are visible.
+// Prefer discrete Battlemage GPUs, then Lunar Lake / Panther Lake Xe2/Xe3 iGPUs.
 inline std::vector<DetectedGpu> select_primary_gpus(const std::vector<DetectedGpu>& all) {
     std::vector<DetectedGpu> bmg;
     for (const auto& d : all) {
@@ -461,6 +580,13 @@ inline std::vector<DetectedGpu> select_primary_gpus(const std::vector<DetectedGp
         }
     }
     if (!bmg.empty()) return bmg;
+    std::vector<DetectedGpu> xe_igpu;
+    for (const auto& d : all) {
+        if (is_xe_igpu_arch(d.arch_tag) || !xe2::integrated_xe_arch(d.device_id).empty()) {
+            xe_igpu.push_back(d);
+        }
+    }
+    if (!xe_igpu.empty()) return xe_igpu;
     std::vector<DetectedGpu> discrete;
     for (const auto& d : all) {
         if (d.vram_bytes >= (6ULL << 30)) discrete.push_back(d);

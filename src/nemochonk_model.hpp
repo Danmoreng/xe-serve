@@ -12,6 +12,7 @@
 #include "nemochonk_config.hpp"
 #include "nemochonk_slot_rows.hpp"
 #include "sampler.hpp"
+#include "nc_dflash_tree.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -33,6 +34,7 @@ struct NemoChonkEmbedSpan {
 };
 
 struct NemoChonkOptions {
+    std::string dflash2_dir;
     std::string kernel_dir = "kernels";
     int device = 0;
     int max_seq_len = 8192;
@@ -42,7 +44,8 @@ struct NemoChonkOptions {
     int block_begin = 0;
     int block_end = -1;                        // half-open block range [block_begin, block_end); -1 = all blocks
     uint64_t vram_reserve_bytes = 0;
-    bool rollback = false;                     // allocate GDP/conv verify snapshots for MTP rollback()
+    bool rollback = false;                     // allocate GDP/conv verify snapshots for rollback()
+    int verify_rows = kNemoChonkMtpMaxK + 1;   // pending token plus proposal rows, at most 16
     int slots = 1;                             // independent sequences (KV, recurrent and MTP state each); see activate_slot()
     int prefill_chunk = 0;                     // --prefill-chunk the pipeline prefills with (sizes the slot-mode scratch)
     bool mtp_disable = false;                  // --no-mtp: skip loading built-in MTP block
@@ -152,6 +155,8 @@ public:
     int forward_stage(const std::vector<int32_t>& tokens, int start_pos, NemoChonkStageState* io,
                       std::vector<float>* logits, bool all_logits = false, bool skip_logits = false,
                       const std::function<bool()>* abort_fn = nullptr);
+    // Prepare the standard mixer scratch and return its safe deterministic EXL3 sweep width.
+    int prepare_exl3_wide_rows();
     int forward_stage_wide_3tier(const std::vector<int32_t>& tokens, int start_pos, uint16_t* h_streams,
                                  std::vector<float>* logits, bool skip_logits = false,
                                  const std::function<bool()>* abort_fn = nullptr);
@@ -210,6 +215,14 @@ public:
     void reset();
 
     // Built-in Depth-3 MoE MTP (last stage; no-op elsewhere).
+    bool has_dflash() const;
+    void dflash_sampling(float temperature, float min_p);
+    void dflash_commit(int pos, int count);
+    int dflash_propose(int anchor, int pos, int k, std::vector<int32_t>& out);
+    NcDFlashTree dflash_plan(int anchor, int pos, int k, bool branch, float temperature,
+                             const NcDFlashDraw& draw = {});
+    void tree_forward(int anchor, int pos, const NcDFlashTree& plan, std::vector<NemoChonkTopKRow>& rows);
+    void tree_commit(int pos, const NcDFlashTree& plan, int last);
     bool has_mtp() const;
     void mtp_begin(int n_prompt);
     void mtp_catchup(const std::vector<int32_t>& hist, int up_to_pos);
@@ -264,6 +277,7 @@ struct NemoChonkPipelineOptions {
     bool force_spirv = false;
     uint64_t host_budget_bytes = 0;
     bool host_tier_disabled = false;
+    uint64_t primary_vram_reserve_bytes = 0;  // vision encoder reserve, charged to the first/primary GPU only
     NemoChonkOptions model;
 };
 
@@ -323,6 +337,18 @@ public:
     const NemoChonkConfig& config() const;
     int max_seq_len() const;
     int num_stages() const { return (int)stages_.size(); }
+    bool has_dflash() const;
+    void dflash_sampling(float temperature, float min_p) { stages_[0]->dflash_sampling(temperature, min_p); }
+    void dflash_commit(int pos, int count);
+    int dflash_propose(int anchor, int pos, int k, std::vector<int32_t>& out);
+    NcDFlashTree dflash_plan(int anchor, int pos, int k, bool branch, float temperature,
+                             const NcDFlashDraw& draw = {}) {
+        return stages_[0]->dflash_plan(anchor, pos, k, branch, temperature, draw);
+    }
+    void tree_forward(int anchor, int pos, const NcDFlashTree& plan, std::vector<NemoChonkTopKRow>& rows) {
+        stages_[0]->tree_forward(anchor, pos, plan, rows);
+    }
+    void tree_commit(int pos, const NcDFlashTree& plan, int last) { stages_[0]->tree_commit(pos, plan, last); }
     bool has_mtp() const;
     int mtp_propose(const std::vector<int32_t>& hist, int pos, int k, std::vector<int32_t>& out_drafts);
     int mtp_propose_sampled(const std::vector<int32_t>& hist, int pos, int k, const NemoChonkModel::MtpSampleFn& sample_fn,

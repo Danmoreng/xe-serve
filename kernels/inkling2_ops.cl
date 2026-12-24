@@ -6,6 +6,7 @@
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
 
+#include "xe2_common.h"
 // DG2/Xe1: no LSC 2-D block reads; the header shims the builtins.
 #include "dg2_block_io.h"
 #include "dg2_dpas.h"
@@ -85,18 +86,7 @@ inline float ink2_e2m1_dot16(uint2 pk, float8 xa, float8 xb) {
     return ink2_dot16w(ink2_e2m1_dec16(pk), xa, xb);
 }
 
-inline float8 unpack_e4m3_8(uint2 w) {
-    ushort8 b = (ushort8)(
-        (ushort)((( w.x        & 0x7Fu) << 7) | (( w.x        & 0x80u) << 8)),
-        (ushort)((((w.x >>  8) & 0x7Fu) << 7) | (((w.x >>  8) & 0x80u) << 8)),
-        (ushort)((((w.x >> 16) & 0x7Fu) << 7) | (((w.x >> 16) & 0x80u) << 8)),
-        (ushort)((((w.x >> 24) & 0x7Fu) << 7) | (((w.x >> 24) & 0x80u) << 8)),
-        (ushort)((( w.y        & 0x7Fu) << 7) | (( w.y        & 0x80u) << 8)),
-        (ushort)((((w.y >>  8) & 0x7Fu) << 7) | (((w.y >>  8) & 0x80u) << 8)),
-        (ushort)((((w.y >> 16) & 0x7Fu) << 7) | (((w.y >> 16) & 0x80u) << 8)),
-        (ushort)((((w.y >> 24) & 0x7Fu) << 7) | (((w.y >> 24) & 0x80u) << 8)));
-    return convert_float8(as_half8(b));
-}
+inline float8 unpack_e4m3_8(uint2 w) { return convert_float8(xe2_e4m3_u32x2_to_h8(w.x, w.y)); }
 
 inline float8 unpack_bf16_8(uint4 v) {
     uint8 u = (uint8)(

@@ -19,6 +19,7 @@
 // expert, misses come from a pinned host tier (LRU of whole experts) and then from the checkpoint (pread, O_DIRECT
 // where possible). A layer whose routed experts exceed the pool runs in waves of at most `slots` experts.
 #include "deepseek_v41_engram.hpp"
+#include "deepseek_v41_slots.hpp"
 #include "dsv41_async_expert_prefetch.hpp"
 #include "dsv41_ep.hpp"
 #include "dsv41_decode_residency.hpp"
@@ -237,47 +238,15 @@ struct DeepseekV41Options {
     int ep_size = 1;
     int ep_rank = 0;
     Dsv41EpPeer* ep_peer = nullptr;
-};
-
-// What crosses a pipeline stage boundary (host copies): the residual stream and pre-mix of the last finished layer,
-// plus the shared attention state of the newest compressed-KV / index-key / top-k / candidate sources.
-struct DsStageState {
-    int start_pos = 0;
-    // First row of the call that h, pm, topk and keep hold. 0 unless YOCO prefill truncation lets the next stage skip
-    // the leading rows; S when it skips the whole call (the cache rows below still move on).
-    int row0 = 0;
-    std::vector<uint16_t> h;      // [S - row0, hc * H] bf16
-    std::vector<float> pm;        // [S - row0, hc] fp32
-    int cmp_owner = -1, cmp_ratio = 0, cmp_from = 0, cmp_to = 0;
-    std::vector<uint16_t> cmp_kv; // rows [cmp_from, cmp_to) x head_dim
-    int idx_owner = -1, idx_ratio = 0, idx_from = 0, idx_to = 0;
-    std::vector<uint16_t> idx_k;  // rows [idx_from, idx_to) x index_head_dim
-    int nc = 0;
-    std::vector<int32_t> topk;    // [S - row0, nc]
-    int keep_tc = 0;
-    int keep_nb = 0;
-    std::vector<uint8_t> keep;    // [S - row0, keep_nb] block-level mask
-    // Pinned prefill hand-off storage (export_shared/import_shared for S > kMaxVerify): when pinned is true the six
-    // buffers above live at these offsets inside pin_base instead of pageable std::vectors. pin_base is owned by the
-    // source model's double-buffered pinned arena and stays valid until that model exports two calls later.
-    bool pinned = false;
-    const uint8_t* pin_base = nullptr;
-    size_t pin_h_off = 0, pin_pm_off = 0, pin_cmp_off = 0, pin_idx_off = 0, pin_topk_off = 0, pin_keep_off = 0;
-    size_t h_elems = 0, pm_elems = 0, cmp_elems = 0, idx_elems = 0, topk_elems = 0, keep_elems = 0;
-    // Optional DSpark target-layer taps [target_idx] -> [S_tail, H] bf16 if a target layer sits on an earlier stage
-    int dspark_tail = 0;
-    std::vector<std::vector<uint16_t>> dspark_taps;
-    // Linked hand-off (DeepseekV41Pipeline::forward_ex, stages run one after another, S <= kMaxVerify): use_link lets a
-    // stage with a link write the payload straight into the next stage's inbox (peer copy, or one pinned host buffer)
-    // instead of the vectors above; it then sets on_device, and dspark_link_mask has bit i set when target i's tap is there.
-    bool use_link = false;
-    bool on_device = false;
-    uint32_t dspark_link_mask = 0;
+    // Multi-user batched decode slots (1..DeepseekV41Model::kMaxSlots; 1 = legacy single-sequence path).
+    int slots = 1;
 };
 
 class DeepseekV41Model {
 public:
     static constexpr int kMaxVerify = 16;
+    static constexpr int kMaxSlots = kDsMaxSlots;
+    static_assert(kMaxSlots <= kMaxVerify);
     // Decode, verify and DSpark blocks must share one sparse attention arithmetic (speculative ndiff = 0).
     static_assert(kDsv41SaSplitMaxRows == kMaxVerify);
     DeepseekV41Model(const std::string& model_dir, const DeepseekV41Options& opt);    // owns a runtime on opt.device
@@ -302,31 +271,22 @@ public:
     int forward_stage_ex(const std::vector<int32_t>& tokens, int start_pos, DsStageState* io, std::vector<float>* logits,
                          DsExecPhase phase, DsOutputMode out_mode, const std::vector<int>* layer_from = nullptr,
                          const std::function<bool()>* abort_fn = nullptr);
-    // Compact host-RAM checkpoint of the stage's non-KV-table state (sliding-window rings, partial compressor
-    // accumulators, DSpark window rings, Engram token history, exported row counts) at `pos_`. Large compressed KV
-    // and indexer key tables stay in VRAM at 0..pos_/r-1 and are reused in place along the same token lineage.
-    struct StagePrefixSnap {
-        int pos = 0;
-        int lb = 0, le = 0;
-        bool has_dspark = false;
-        std::vector<uint8_t> win_kv;       // [(le - lb), window, head_dim] bf16
-        struct CompState {
-            int layer = 0;
-            std::vector<uint8_t> kv;       // [ratio, head_dim] fp32
-            std::vector<uint8_t> sc;       // [ratio, head_dim] fp32
-        };
-        std::vector<CompState> comp;
-        std::vector<uint8_t> dspark_win_kv; // [dspark_n_layers, window, head_dim] bf16
-        std::vector<int64_t> ehash_history;
-        std::unordered_map<int, int> exported;
-        uint64_t bytes() const {
-            uint64_t b = win_kv.size() + dspark_win_kv.size() + ehash_history.size() * sizeof(int64_t);
-            for (const auto& c : comp) b += c.kv.size() + c.sc.size();
-            return b;
-        }
-    };
+    using StagePrefixSnap = DsStagePrefixSnap;
     StagePrefixSnap capture_prefix_snapshot();
     void restore_prefix_snapshot(const StagePrefixSnap& snap);
+    int num_slots() const { return num_slots_; }
+    int active_slot() const { return active_slot_; }
+    int slot_pos(int slot) const;
+    void bind_slot(int slot);
+    void reset_slot(int slot);
+    StagePrefixSnap capture_slot_snapshot(int slot);
+    void restore_slot_snapshot(int slot, const StagePrefixSnap& snap);
+    void rollback_slot(int slot, int keep_pos);
+    // Batched 1-token decode across C distinct prefilled slots (1 <= C <= num_slots_). Runs per-slot attention on
+    // each slot's KV ring/compressed cache, then batched Engram, mHC, router, shared expert, unioned routed MoE
+    // (reading each cold NVMe/RAM expert once per step across all C users), and final lm_head.
+    // Returns greedy argmax token per entry; when logits != nullptr, writes [C * vocab] fp32 logits.
+    std::vector<int32_t> forward_slots(const std::vector<DsSlotStep>& active, std::vector<float>* logits = nullptr);
     int pos() const { return pos_; }
     // Lossless rollback after a multi-token verify call at last_verify_start_pos_ to keep_pos.
     void rollback(int keep_pos);
@@ -471,13 +431,18 @@ private:
         DsLin sw1, sw2, sw3;
         // engram
         DsLin e_wkv; void* e_wqk = nullptr;
-        // caches
+        // caches (active slot slice pointers; base + stride back all num_slots_ slices)
         void* win_kv = nullptr;          // [window, 512] bf16 ring
+        void* win_kv_base = nullptr;     size_t win_kv_stride = 0;
         void* win_kv_bak = nullptr;      // [kMaxVerify, 512] bf16 rollback backup
         void* cmp_kv = nullptr;          // kv source: [max_seq / ratio, 512] bf16
+        void* cmp_kv_base = nullptr;     size_t cmp_kv_stride = 0;
         void* idx_k = nullptr;           // index-key owner: [max_seq / ratio, 128] bf16
+        void* idx_k_base = nullptr;      size_t idx_k_stride = 0;
         void* c_state_kv = nullptr;      // ratio > 1: [ratio, 512] fp32
+        void* c_state_kv_base = nullptr; size_t c_state_kv_stride = 0;
         void* c_state_sc = nullptr;
+        void* c_state_sc_base = nullptr; size_t c_state_sc_stride = 0;
         void* c_state_kv_bak = nullptr;  // ratio > 1: [ratio, 512] fp32 rollback backup
         void* c_state_sc_bak = nullptr;
         void* c_verify_kv = nullptr;     // ratio > 1: [kMaxVerify, 512] fp32 rollback tail
@@ -531,14 +496,7 @@ private:
     // barrier + reduce kernels for larger prefill calls; host-USM staging fallback when peer access is unavailable.
     void ep_allreduce_routed(void* acc, int S);
 
-    struct SharedAttn {   // newest source of each shared attention input (layers run in order)
-        void* cmp_kv = nullptr; int cmp_owner = -1, cmp_ratio = 0;
-        void* idx_k = nullptr;  int idx_owner = -1, idx_ratio = 0;
-        // topk / keep hold one row per query of their source layer, from position topk_pos0 / keep_pos0 on. A layer
-        // that runs fewer rows (YOCO prefill truncation) reads from its own first position.
-        void* topk = nullptr;   int nc = 0, topk_pos0 = 0;
-        void* keep = nullptr;   int keep_tc = 0, keep_nb = 0, keep_pos0 = 0;
-    };
+    using SharedAttn = DsSharedAttn;
     SharedAttn sh_;
     // keys are owner layer * 2 + kind (0 = compressed KV, 1 = index keys)
     std::unordered_map<int, int> exported_;     // cache rows already sent to the next stage
@@ -612,6 +570,8 @@ private:
     // dsv41_hc_mix_sinkhorn). The split keeps the reference lane and sub-group reduction order, so pre, post and comb
     // are bit-identical.
     bool hc_split_ = true;
+    // XE_MOE_HOST_META (0|1, default 1): keep small router token/expert metadata in host USM.
+    bool moe_host_meta_ = true;
     // XE_DSV41_XMX_SMALL (0|1, default 0): opt-in XMX for M=1..16; default keeps M=1..16 M-invariant scalar, XMX at M>16.
     bool xmx_small_ = false;
     std::vector<int32_t> last_row_argmax_;   // dsv41_argmax_rows output of the last All-logits call
@@ -889,6 +849,7 @@ private:
     // engram
     DsEngramHash ehash_;
     std::vector<int64_t> erows_;   // Engram rows of the current call (ehash_.hash output); read by its prefetch
+    std::vector<int64_t> erows_one_;   // single-slot scratch for forward_slots() Engram hashing
     std::unique_ptr<DsEngramStore> estore_;
     // Pinned host staging for the Engram rows of one forward call (per engram layer), filled by the background
     // prefetch started at the top of forward_stage_ex. e_stage_h2d_live_ records that a copy from the staging was
@@ -898,9 +859,10 @@ private:
     bool e_stage_h2d_live_ = false;
 
     // per-call state. A lent buffer lives in the slab loan below and is never freed on its own.
-    struct ScratchBuf { void* p = nullptr; size_t bytes = 0; bool lent = false; };
+    struct ScratchBuf { void* p = nullptr; size_t bytes = 0; bool lent = false; size_t needed = 0; };
     std::unordered_map<std::string, ScratchBuf> scratch_;   // a regrow updates its entry in place: buf_fast_ stays valid
     std::unordered_map<const char*, ScratchBuf*> buf_fast_;
+    size_t scratch_growth_slop_ = 0;   // sum of geometric-growth bytes beyond the exact request, capped by buf()
     // Slots [slot0, slot0 + n_slots) of expert pool `pool`, held out of its cache and bump-allocated by buf().
     struct SlabLoan {
         int pool = -1, slot0 = 0, n_slots = 0;
@@ -927,6 +889,10 @@ private:
     void dbg_row(const std::string& key, const void* x, int row, int n);
     bool dbg_attn_ = false;
     int pos_ = 0;   // next position
+    int num_slots_ = 1;
+    int active_slot_ = 0;
+    using SlotState = DsSlotState;
+    std::vector<SlotState> slots_;
 
     void init(const std::string& model_dir);
     void finish_report();
@@ -1020,7 +986,15 @@ private:
     // the first row a decoder layer runs). idx_win holds one row of nw window indices per query row. n_a is where
     // compressed-KV ids start in the index space of the call: top-k ids are stored as id + n_a, so every layer of a
     // call uses the same value.
-    struct AttnQuery { int first = 0; bool fresh = false; void* idx_win = nullptr; int nw = 0; int n_a = 0; };
+    struct AttnQuery {
+        int first = 0;
+        bool fresh = false;
+        void* idx_win = nullptr;
+        int nw = 0;
+        int n_a = 0;
+        void* topk_out = nullptr;   // optional per-slot output override (forward_slots)
+        void* keep_out = nullptr;   // optional per-slot candidate-mask override (forward_slots)
+    };
     void attention(int l, const void* x, void* out, int S, int start_pos, const AttnQuery& q, bool for_verify = false);
     // kv_out (optional): a copy of the block's B rows of window KV (chained DSpark blocks patch them into the ring).
     void dspark_attention(Layer& y, const void* x, void* out, int B, int pos_next, void* idx_win, int nw,
@@ -1103,23 +1077,25 @@ public:
     int forward(const std::vector<int32_t>& tokens, int start_pos, std::vector<float>* logits, bool all_logits = false);
     int forward_ex(const std::vector<int32_t>& tokens, int start_pos, std::vector<float>* logits,
                    DsExecPhase phase, DsOutputMode out_mode);
-    struct PrefixSnap {
-        int pos = 0;
-        bool has_dspark = false;
-        std::vector<DeepseekV41Model::StagePrefixSnap> stages;
-        uint64_t bytes() const {
-            uint64_t b = 0;
-            for (const auto& s : stages) b += s.bytes();
-            return b;
-        }
-    };
+    using PrefixSnap = DsPipelinePrefixSnap;
     int prefill(const std::vector<int32_t>& prompt, int chunk_size, std::vector<float>* logits,
                 bool seed_dspark = false, std::function<bool()> should_abort = nullptr);
     int prefill_from(const std::vector<int32_t>& prompt, int start_pos, int chunk_size, std::vector<float>* logits,
                      bool seed_dspark = false, std::function<bool()> should_abort = nullptr,
                      bool skip_output = false);
+    int num_slots() const { return stages_.empty() ? 1 : stages_.front()->num_slots(); }
+    int slot_pos(int slot) const { return stages_.front()->slot_pos(slot); }
+    void bind_slot(int slot);
+    void reset_slot(int slot);
+    int prefill_slot_from(int slot, const std::vector<int32_t>& prompt, int start_pos, int chunk_size,
+                          std::vector<float>* logits, bool seed_dspark = false,
+                          std::function<bool()> should_abort = nullptr, bool skip_output = false);
+    std::vector<int32_t> forward_slots(const std::vector<DsSlotStep>& active, std::vector<float>* logits = nullptr);
     PrefixSnap capture_prefix_snapshot();
     void restore_prefix_snapshot(const PrefixSnap& snap);
+    PrefixSnap capture_slot_snapshot(int slot);
+    void restore_slot_snapshot(int slot, const PrefixSnap& snap);
+    void rollback_slot(int slot, int keep_pos);
     bool yoco_compact() const { return yoco_.keep > 0 && yoco_.mode == DsYocoMode::Compact; }
     void rollback(int keep_pos);
     bool ep2() const { return ep_mode_; }

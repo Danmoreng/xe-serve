@@ -88,6 +88,18 @@ inline HostMemInfo read_host_meminfo_from_text(const std::string& meminfo_text) 
 }
 
 inline HostMemInfo read_host_meminfo(const char* path = "/proc/meminfo") {
+#if defined(_WIN32)
+    if (path && std::strcmp(path, "/proc/meminfo") == 0) {
+        HostMemInfo info{};
+        MEMORYSTATUSEX m{};
+        m.dwLength = sizeof(m);
+        if (GlobalMemoryStatusEx(&m)) {
+            info.total_bytes = static_cast<uint64_t>(m.ullTotalPhys);
+            info.available_bytes = static_cast<uint64_t>(m.ullAvailPhys);
+        }
+        return info;
+    }
+#endif
     std::ifstream ifs(path);
     if (!ifs) return {};
     std::string text((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());

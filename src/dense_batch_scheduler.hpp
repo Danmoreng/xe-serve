@@ -192,16 +192,24 @@ class DenseBatchScheduler {
 
     // Worker-thread completion. No callback runs here.
     void finish_job(std::shared_ptr<Job> j, std::exception_ptr error = {}) {
-        if (!error && j && !j->cancelled.load(std::memory_order_relaxed) && j->slot >= 0 &&
-            (size_t)j->slot < active_.size() && active_[(size_t)j->slot] == j) {
-            dense_scheduler_t2_capture(engine_, prefix_cache_enabled_, prefixes_[(size_t)j->slot].tokens, j->slot);
-            // Tier-2: snapshot long conversations as they finish so the next turn can skip re-prefill
-            // even after the slot is handed to a different conversation (worker thread owns the engine).
-            if (tier2_ != nullptr && prefix_cache_enabled_ &&
-                j->pos >= kTier2MinTokens && j->pos <= engine_.max_seq_) {
-                double capture_ms = 0.0;
-                const int64_t stored = tier2_->capture(j->slot, j->pos, prefixes_[(size_t)j->slot].tokens, &capture_ms);
-                if (stored > 0) j->stats.tier2_capture_ms = capture_ms;
+        if (!j || j->slot < 0 || (size_t)j->slot >= active_.size() || active_[(size_t)j->slot] != j) return;
+        if (!error && !j->cancelled.load(std::memory_order_relaxed)) {
+            try {
+                dense_scheduler_t2_capture(engine_, prefix_cache_enabled_, prefixes_[(size_t)j->slot].tokens, j->slot);
+                // Tier-2: snapshot long conversations as they finish so the next turn can skip re-prefill
+                // even after the slot is handed to a different conversation (worker thread owns the engine).
+                if (tier2_ != nullptr && prefix_cache_enabled_ &&
+                    j->pos >= kTier2MinTokens && j->pos <= engine_.max_seq_) {
+                    double capture_ms = 0.0;
+                    const int64_t stored = tier2_->capture(j->slot, j->pos, prefixes_[(size_t)j->slot].tokens, &capture_ms);
+                    if (stored > 0) j->stats.tier2_capture_ms = capture_ms;
+                }
+            } catch (const std::exception& e) {
+                // The worker thread must never finish a job twice or die because a caller-provided
+                // logger threw; report on stderr, which cannot throw back into the scheduler.
+                std::fprintf(stderr, "[dense-sched] tier2 capture failed: %s\n", e.what());
+            } catch (...) {
+                std::fprintf(stderr, "[dense-sched] tier2 capture failed\n");
             }
         }
         release_slot_locked(j, error != nullptr);
@@ -646,7 +654,7 @@ class DenseBatchScheduler {
 
         std::lock_guard<std::mutex> lk(mu_);
         while (!pending_.empty()) {
-            finish_job(pending_.front(), std::make_exception_ptr(std::runtime_error("dense scheduler stopped")));
+            mark_done_locked_job(pending_.front(), std::make_exception_ptr(std::runtime_error("dense scheduler stopped")));
             pending_.pop_front();
         }
         for (auto& j : active_) {

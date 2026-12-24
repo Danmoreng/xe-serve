@@ -331,6 +331,7 @@ private:
     vision::HostWeightLayout host_layout_;
     uint8_t* host_weights_ = nullptr;
     bool host_weights_imported_ = false; // alloc_imported_host() memory, released through free_imported_host()
+    bool host_weights_malloc_ = false;   // std::aligned_alloc() buffer for CPU-only vision (0 Level-Zero allocations)
     bool converted_weights_ = false;     // true when any F16/F32/EXL3 vision tensor was converted to BF16 at load
     std::vector<float> inv_freq_;
     void* d_arena_ = nullptr;
@@ -378,6 +379,9 @@ private:
     void encode_patches_impl(const uint16_t* patches_bf16, int grid_h, int grid_w,
                              std::vector<uint16_t>& out_embeds_bf16,
                              std::vector<float>* dbg_after_pe, std::vector<float>* dbg_after_b0);
+    void encode_patches_cpu(const uint16_t* patches_bf16, int grid_h, int grid_w,
+                            std::vector<uint16_t>& out_embeds_bf16,
+                            std::vector<float>* dbg_after_pe, std::vector<float>* dbg_after_b0);
     enum class Epilogue { Projection = 0, GeluTanh = 1, GeluErf = 2, Residual = 3 };
     void launch_gemm(void* A, void* W, void* bias, void* Y, int M, int N, int K,
                      Epilogue epilogue = Epilogue::Projection);

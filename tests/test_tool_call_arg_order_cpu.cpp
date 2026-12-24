@@ -49,6 +49,18 @@ void check(bool ok, const std::string& what) {
 
 bool has(const std::string& hay, const std::string& needle) { return hay.find(needle) != std::string::npos; }
 
+// The partial_json pieces of an Anthropic SSE body, joined.
+std::string joined_partial_json(const std::string& sse) {
+    std::string joined;
+    for (size_t at = sse.find("data: "); at != std::string::npos; at = sse.find("data: ", at)) {
+        const size_t end = sse.find('\n', at);
+        const JsonVal ev = JsonParser::parse(sse.substr(at + 6, end - at - 6));
+        at = end;
+        if (ev.has("delta") && ev.at("delta").has("partial_json")) joined += ev.at("delta").at("partial_json").str;
+    }
+    return joined;
+}
+
 // The <parameter=NAME> names of a rendered or generated body, in order.
 std::vector<std::string> param_names(const std::string& text) {
     std::vector<std::string> out;
@@ -379,7 +391,8 @@ void test_http_handlers_keep_order() {
         std::string r = generate("/v1/chat/completions", R"({"model":"m","max_tokens":200,)" + st + "," + chat_tools + R"(,"messages":[{"role":"user","content":"hi"}]})");
         check(has(r, esc) && !has(r, sorted_esc), "generate: chat completions returns the arguments in generated order" + tag);
         r = generate("/v1/messages", R"({"model":"m","max_tokens":200,)" + st + R"(,"tools":[{"name":"draw","input_schema":)" + schema + R"(}],"messages":[{"role":"user","content":"hi"}]})");
-        const bool anthropic_ok = std::string(stream) == "true" ? (has(r, esc) && !has(r, sorted_esc))
+        // A streamed tool_use input arrives as input_json_delta pieces: join them as a client does.
+        const bool anthropic_ok = std::string(stream) == "true" ? joined_partial_json(r) == R"({"color":"red","x1":1,"y1":2,"x2":3})"
                                   : (has(r, R"("input":{"color":"red","x1":1,"y1":2,"x2":3})"));
         check(anthropic_ok, "generate: Anthropic Messages returns the input in generated order" + tag);
         r = generate("/v1/responses", R"({"model":"m","max_output_tokens":200,)" + st + R"(,"tools":[{"type":"function","name":"draw","parameters":)" + schema + R"(}],"input":"hi"})");

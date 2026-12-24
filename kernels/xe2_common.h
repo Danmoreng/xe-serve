@@ -7,7 +7,27 @@
 #ifndef XE2_COMMON_H
 #define XE2_COMMON_H
 
+// OCP E2M1 (MXFP4 / NVFP4) and E4M3 -> FP16 bits, exact for every code. Each lane moves its code to the top of a
+// signed 16-bit lane; one arithmetic shift places the exponent and mantissa while it keeps the sign, one mask clears
+// the sign copies. Values stay scaled: E2M1 by 2^-14, E4M3 by 2^-8. Shared with the host exhaustive test.
+// Use these where codes were widened one at a time. Unpackers that already mask two codes per 32-bit operation
+// (ink2_e2m1_pairs, fp4_dot_tile) are as fast or faster as they are.
+#define XE2_E2M1_F16_SHIFT 3
+#define XE2_E2M1_F16_MASK  0x8E00
+#define XE2_E4M3_F16_SHIFT 1
+#define XE2_E4M3_F16_MASK  0xBF80
+#define XE2_E2M1_LANES8(w) (short)((w) << 12), (short)((w) << 8), (short)((w) << 4), (short)(w), \
+                           (short)((w) >> 4), (short)((w) >> 8), (short)((w) >> 12), (short)((w) >> 16)
+#define XE2_E4M3_LANES4(w) (short)((w) << 8), (short)(w), (short)((w) >> 8), (short)((w) >> 16)
+
 #ifdef __OPENCL_VERSION__
+
+inline half8 xe2_e2m1_u32_to_h8(const uint w) {
+    return as_half8(((short8)(XE2_E2M1_LANES8(w)) >> (short8)XE2_E2M1_F16_SHIFT) & (short8)(short)XE2_E2M1_F16_MASK);
+}
+inline half8 xe2_e4m3_u32x2_to_h8(const uint w0, const uint w1) {
+    return as_half8(((short8)(XE2_E4M3_LANES4(w0), XE2_E4M3_LANES4(w1)) >> (short8)XE2_E4M3_F16_SHIFT) & (short8)(short)XE2_E4M3_F16_MASK);
+}
 
 // Hardware FP32 -> BF16 round-to-nearest-even (0-spill, single Xe2 instruction).
 // Define XE2_USE_IB_FTOBF to call __builtin_IB_ftobf_1 directly; defaults to intel_convert_bfloat16_as_ushort.

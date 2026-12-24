@@ -662,6 +662,35 @@ public:
         return out;
     }
 
+    // A tool_use block streamed while the call decodes: tool_start opens it once the name is known and sends the empty
+    // input_json_delta Anthropic's stream opens with, tool_args sends each piece of the input's JSON, tool_end closes it.
+    // ARGS_JSON is the input the block records for message_json(); it equals the pieces joined.
+    std::string tool_start(const std::string& call_id, const std::string& name) {
+        std::string out = close_open();
+        lead_ws_.clear();
+        open_ = Open::Tool;
+        tool_id_ = to_tool_use_id(call_id);
+        tool_name_ = name;
+        out += proto::sse_event("content_block_start",
+            "{\"type\":\"content_block_start\",\"index\":" + std::to_string(index_) +
+            ",\"content_block\":{\"type\":\"tool_use\",\"id\":" + json_escape(tool_id_) + ",\"name\":" + json_escape(name) +
+            ",\"input\":{}}}");
+        out += delta("input_json_delta", "partial_json", "");
+        return out;
+    }
+
+    std::string tool_args(const std::string& piece) {
+        if (open_ != Open::Tool || piece.empty()) return "";
+        buf_ += piece;
+        return delta("input_json_delta", "partial_json", piece);
+    }
+
+    std::string tool_end(const std::string& args_json = std::string()) {
+        if (open_ != Open::Tool) return "";
+        tool_input_ = args_json;
+        return close_open();
+    }
+
     int tool_call_count() const { return tool_calls_; }
 
     // Closes any open block and emits message_delta + message_stop.
@@ -703,7 +732,7 @@ public:
     }
 
 private:
-    enum class Open { None, Thinking, Text };
+    enum class Open { None, Thinking, Text, Tool };
 
     std::string delta(const char* dtype, const char* field, const std::string& t) const {
         return proto::sse_event("content_block_delta",
@@ -722,6 +751,14 @@ private:
         } else if (open_ == Open::Text) {
             blocks_.push_back("{\"type\":\"text\",\"text\":" + json_escape(buf_) + "}");
             tail_ws_.clear();
+        } else if (open_ == Open::Tool) {
+            const std::string raw = !tool_input_.empty() ? tool_input_ : buf_.empty() ? std::string("{}") : buf_;
+            JsonVal input;
+            if (!JsonParser::try_parse_strict(raw, input, false, JsonParser::Order::All) || input.type != JsonVal::Object) input = jv_obj();
+            blocks_.push_back("{\"type\":\"tool_use\",\"id\":" + json_escape(tool_id_) + ",\"name\":" + json_escape(tool_name_) +
+                              ",\"input\":" + json_stringify_ordered(input) + "}");
+            tool_input_.clear();
+            ++tool_calls_;
         } else {
             return out;
         }
@@ -742,6 +779,7 @@ private:
     std::string lead_ws_;
     std::string tail_ws_;
     std::vector<std::string> blocks_;
+    std::string tool_id_, tool_name_, tool_input_; // the streamed tool_use block that is open
 };
 
 } // namespace xe2::anthropic

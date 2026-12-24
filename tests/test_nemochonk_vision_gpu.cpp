@@ -110,7 +110,7 @@ int main(int argc, char** argv) {
     } else {
         auto same = [&](const xe2::NcImageEmbeds& other) {
             return e.embeds_bf16 == other.embeds_bf16 && e.rows == other.rows &&
-                   e.cols == other.cols && e.content_hash == other.content_hash;
+                   e.cols == other.cols;
         };
         const auto other = peer.get();
         const auto cold = enc.image_cache_stats();

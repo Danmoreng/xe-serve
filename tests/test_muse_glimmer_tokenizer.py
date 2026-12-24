@@ -298,6 +298,8 @@ def render_muse_oracle(case: dict) -> str:
             out.append(" to=")
         elif thinking_off and not tools and tc_mode != "required":
             out.append(" to=user<|message|>")
+        elif thinking_off and tools:
+            out.append(" to=self<|message|><|eom|>")
     return "".join(out)
 
 
@@ -483,13 +485,15 @@ TEST_CASES = [
         "add_generation_prompt": True,
         "xe_extension": True,
     },
-    # 13: Thinking explicitly OFF with declared tools (must NOT prefill to=user so tool routing still works!)
+    # 13: Thinking explicitly OFF with declared tools (xe-serve extension: close an empty to=self block;
+    #     a to=user prefill would end the turn before tool routing)
     {
         "name": "thinking_off_with_tools",
         "messages": [{"role": "user", "content": "Weather in Paris?"}],
         "tools": [WEATHER_TOOL],
         "reasoning_effort": "off",
         "add_generation_prompt": True,
+        "xe_extension": True,
     },
     # 14: tool_choice "required" with thinking on keeps the plain generation prompt (to=self stays reachable)
     {

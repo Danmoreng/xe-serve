@@ -110,6 +110,7 @@ RUN --mount=type=cache,id=xe-serve-kernel-apt,target=/var/cache/apt,sharing=lock
     && dpkg-query -W > /kernel-packages.tsv
 
 WORKDIR /src
+COPY install.sh ./
 COPY kernels/*.cl kernels/*.h kernels/build_all.sh ./kernels/
 
 RUN set -eux; \
@@ -129,6 +130,7 @@ RUN set -eux; \
             echo local > /kernel-source.txt ;; \
         *) echo "Use BUILD_KERNELS=auto, pack or local" >&2; exit 1 ;; \
     esac; \
+    bash install.sh --verify-kernel-dir kernels; \
     count="$(ls -1 kernels/*.bin kernels/*.spv 2>/dev/null | wc -l)"; \
     test "${count}" -ge 114
 

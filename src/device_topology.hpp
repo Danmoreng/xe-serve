@@ -24,11 +24,30 @@ struct TopologyGpu {
     std::vector<int> peers{};         // ordinals reachable in both directions
 };
 
+inline std::string battlemage_arch(uint32_t device) {
+    //   0xE20x / 0xE21x -> bmg_g21 (Arc B570 / B580 / Pro B50 / Pro B60)
+    //   0xE22x          -> bmg_g31 (Arc Pro B65 / B65 Super / Pro B70, incl. 0xE223)
+    const uint32_t masked = device & 0xFFF0u;
+    if (masked == 0xE200u || masked == 0xE210u) return "bmg_g21";
+    if (masked == 0xE220u) return "bmg_g31";
+    return {};
+}
+
+inline std::string integrated_xe_arch(uint32_t device) {
+    //   0x64A0..0x64BF -> lnl_m (Lunar Lake Xe2-LPG, Arc 130V / 140V)
+    //   0xB080..0xB0BF -> ptl   (Panther Lake Xe3-LPG, Arc B390)
+    if ((device & 0xFFE0u) == 0x64A0u) return "lnl_m";
+    if ((device & 0xFFC0u) == 0xB080u) return "ptl";
+    return {};
+}
+
 inline int gpu_bandwidth_gbps(uint32_t pci) {
     if ((pci & 0xFFF0u) == 0xE220u) return 608;   // Arc Pro B65 / B65 Super / B70
     if (pci == 0xE20Cu) return 380;               // Arc B570
     if (pci == 0xE20Bu || pci == 0xE211u) return 456; // Arc B580 / Arc Pro B60
     if (pci == 0xE212u) return 224;               // Arc Pro B50
+    if ((pci & 0xFFE0u) == 0x64A0u) return 136;   // Lunar Lake Xe2-LPG iGPU (LPDDR5X UMA)
+    if ((pci & 0xFFC0u) == 0xB080u) return 136;   // Panther Lake Xe3-LPG iGPU (LPDDR5X UMA)
     return 0;
 }
 

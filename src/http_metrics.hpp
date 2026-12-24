@@ -27,13 +27,14 @@ class HttpMetricsRegistry {
 
     std::atomic<uint64_t> running_{0}, waiting_{0};
     std::atomic<uint64_t> live_generated_{0};
-    std::atomic<uint64_t> failed_{0};
+    std::atomic<uint64_t> failed_{0}, succeeded_{0};
     mutable std::mutex totals_mu_;
     Totals totals_;
     std::function<uint64_t()> cache_bytes_;
     std::function<Q4CaptureRefusalStats()> cache_refusals_;
     std::function<uint64_t()> kv_pool_exhausted_;
     std::shared_ptr<const QueueWaitStats> queue_wait_;
+    std::function<HttpServerConfig::MoeMetricsSnapshot()> moe_metrics_;
 
     static double seconds(double milliseconds) {
         return std::isfinite(milliseconds) && milliseconds > 0 ? milliseconds / 1000.0 : 0.0;
@@ -43,9 +44,11 @@ public:
     explicit HttpMetricsRegistry(std::function<uint64_t()> cache_bytes = {},
                                  std::function<Q4CaptureRefusalStats()> cache_refusals = {},
                                  std::function<uint64_t()> kv_pool_exhausted = {},
-                                 std::shared_ptr<const QueueWaitStats> queue_wait = {})
+                                 std::shared_ptr<const QueueWaitStats> queue_wait = {},
+                                 std::function<HttpServerConfig::MoeMetricsSnapshot()> moe_metrics = {})
         : cache_bytes_(std::move(cache_bytes)), cache_refusals_(std::move(cache_refusals)),
-          kv_pool_exhausted_(std::move(kv_pool_exhausted)), queue_wait_(std::move(queue_wait)) {}
+          kv_pool_exhausted_(std::move(kv_pool_exhausted)), queue_wait_(std::move(queue_wait)),
+          moe_metrics_(std::move(moe_metrics)) {}
 
     class Request {
         std::shared_ptr<HttpMetricsRegistry> metrics_;
@@ -75,6 +78,12 @@ public:
     // already answered 200). Counted so a failure that a stream hides from the status code is still visible.
     void record_failure() {
         failed_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    // Counterpart of record_failure(): a request that finished generation without a backend error
+    // (including one whose client disconnected mid-stream). total = succeeded + failed.
+    void record_success() {
+        succeeded_.fetch_add(1, std::memory_order_relaxed);
     }
 
     void record(const GenerateStats& s) {
@@ -121,6 +130,9 @@ public:
         append("xe_serve_num_requests_waiting", "gauge", "Generation requests waiting for a model slot.", waiting_.load());
         append("xe_serve_requests_failed_total", "counter", "Requests that ended with a backend error, including errors reported inside an SSE stream.",
                failed_.load(std::memory_order_relaxed));
+        append("xe_serve_requests_succeeded_total", "counter",
+               "Requests that finished generation without a backend error, including ones whose client disconnected mid-stream.",
+               succeeded_.load(std::memory_order_relaxed));
         append("xe_serve_prompt_tokens_total", "counter", "Prompt tokens in backend-accounted requests, including cache hits.", totals.prompt);
         append("xe_serve_cached_tokens_total", "counter", "Prompt tokens reused from the prefix cache.", totals.cached);
         append("xe_serve_prefill_tokens_total", "counter", "Prompt tokens computed in prefill, excluding cache hits.", totals.prefilled);
@@ -141,6 +153,15 @@ public:
         append("xe_serve_prefix_cache_bytes", "gauge", "Bytes currently held in host prefix snapshots.", cache_bytes_ ? cache_bytes_() : 0);
         append("xe_serve_kv_pool_exhausted_total", "counter", "Unified KV-pool exhaustion events handled by the batch scheduler.",
                kv_pool_exhausted_ ? kv_pool_exhausted_() : 0);
+        if (moe_metrics_) {
+            const auto ms = moe_metrics_();
+            append("xe_serve_moe_decode_hits_total", "counter", "MoE routed-expert VRAM cache hits during decode/verify.", ms.decode_hits);
+            append("xe_serve_moe_decode_misses_total", "counter", "MoE routed-expert VRAM cache misses during decode/verify.", ms.decode_misses);
+            append("xe_serve_moe_prefill_hits_total", "counter", "MoE routed-expert VRAM cache hits during prefill.", ms.prefill_hits);
+            append("xe_serve_moe_prefill_misses_total", "counter", "MoE routed-expert VRAM cache misses during prefill.", ms.prefill_misses);
+            append("xe_serve_moe_active_slots", "gauge", "Currently active MoE VRAM cache slots.", ms.active_slots);
+            append("xe_serve_moe_total_slots", "gauge", "Configured MoE VRAM cache slot capacity.", ms.total_slots);
+        }
         if (queue_wait_) queue_wait_->append_prometheus(out);
         if (cache_refusals_) {
             const Q4CaptureRefusalStats r = cache_refusals_();

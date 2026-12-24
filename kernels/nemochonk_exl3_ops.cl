@@ -7,6 +7,9 @@
 #pragma OPENCL EXTENSION cl_ext_float_atomics : enable
 #endif
 #pragma OPENCL EXTENSION cl_intel_bfloat16_conversions : enable
+#pragma OPENCL EXTENSION cl_khr_fp16 : enable
+#pragma OPENCL EXTENSION cl_intel_subgroups : enable
+#pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
 
 inline void ncx3_atomic_add_f32(global float* addr, float val) {
 #if defined(__opencl_c_ext_fp32_global_atomic_add)
@@ -35,4 +38,150 @@ kernel void nc_exl3_accum_lat_f32(
     if (p >= P || col >= L) return;
     const float v = W[PairMk[p]] * intel_convert_as_bfloat16_float(Y[(long)p * L + col]);
     ncx3_atomic_add_f32(Lat + (long)PairTok[p] * L + col, v);
+}
+
+inline float ncx3_bf2f(ushort b) { return as_float(((uint)b) << 16); }
+inline ushort ncx3_f2bf(float f) {
+    uint u = as_uint(f);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return (ushort)(u >> 16);
+}
+
+// Same arithmetic as nc_clamped_relu2_fast (nemochonk_ops.cl), result widened back to FP32.
+inline float ncx3_clamped_relu2(float v, float clamp_scale, float inv_clamp_scale) {
+    const float z = fmin(fmax(v, 0.0f) * inv_clamp_scale, 9.0f);
+    const float t = 1.0f - 2.0f * native_recip(native_exp2(2.8853900818f * z) + 1.0f);
+    const float c = ncx3_bf2f(ncx3_f2bf(clamp_scale * t));
+    return ncx3_bf2f(ncx3_f2bf(c * c));
+}
+
+inline float ncx3_fwht16(float x, const int lane) {
+    float o;
+    o = sub_group_shuffle_xor(x, 1); x = (lane & 1) ? (o - x) : (x + o);
+    o = sub_group_shuffle_xor(x, 2); x = (lane & 2) ? (o - x) : (x + o);
+    o = sub_group_shuffle_xor(x, 4); x = (lane & 4) ? (o - x) : (x + o);
+    o = sub_group_shuffle_xor(x, 8); x = (lane & 8) ? (o - x) : (x + o);
+    return x;
+}
+
+// Decode / verify plan (M * top_k <= 64) for the grouped exl3_mul1_moe_dec_b* kernels, without a host round trip.
+// ids[p]: slot of pair p, -1 when this rank does not own the expert. grp: [P] slot, [P] token mask, [P] 4-bit pair ranks,
+// one entry per distinct expert in order of first use; unused entries hold slot -1.
+// Grid: (1, 1, 1), Local: (64, 1, 1)
+__attribute__((reqd_work_group_size(64, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void nc_exl3_plan_small(
+    global const int* restrict topk_ids,  // [M * top_k]
+    global const int* restrict slot_map,  // [num_experts] -> slot or -1
+    global int*       restrict ids,       // [P]
+    global int*       restrict grp,       // [3 * P]
+    const int M, const int top_k, const int E
+) {
+    local int slots[64];
+    local int heads[64];
+    const int lid = (int)get_local_id(0);
+    const int P = M * top_k;
+    int sl = -1;
+    if (lid < P) {
+        const int e = topk_ids[lid];
+        sl = (e >= 0 && e < E) ? slot_map[e] : -1;
+        ids[lid] = sl;
+    }
+    slots[lid] = sl;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    int head = (sl >= 0) ? 1 : 0;
+    uint mask = 0u, rank = 0u;
+    if (sl >= 0) {
+        for (int p = 0; p < P; ++p) {
+            if (slots[p] != sl) continue;
+            if (p < lid) head = 0;
+            const int t = p / top_k;
+            mask |= 1u << t;
+            rank |= (uint)(p - t * top_k) << (4 * t);
+        }
+    }
+    heads[lid] = head;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lid >= P) return;
+    int before = 0, total = 0;
+    for (int p = 0; p < P; ++p) {
+        if (p < lid) before += heads[p];
+        total += heads[p];
+    }
+    if (head) {
+        grp[before] = sl;
+        grp[P + before] = (int)mask;
+        grp[2 * P + before] = (int)rank;
+    }
+    if (lid >= total) {
+        grp[lid] = -1;
+        grp[P + lid] = 0;
+        grp[2 * P + lid] = 0;
+    }
+}
+
+// Slot of every sorted prefill pair of nc_moe_group_prefill_plan; -1 behind the last pair this rank owns.
+// Grid: (ceil(P / 256), 1, 1), Local: (256, 1, 1)
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void nc_exl3_pair_slots(
+    global const int* restrict topk_ids,
+    global const int* restrict slot_map,
+    global const int* restrict pair_mk,
+    global const int* restrict meta,      // [0] = pairs
+    global int*       restrict ids,       // [P]
+    const int P
+) {
+    const int p = (int)get_global_id(0);
+    if (p >= P) return;
+    ids[p] = (p < meta[0]) ? slot_map[topk_ids[pair_mk[p]]] : -1;
+}
+
+// Input rotation of one EXL3 expert projection, fused with what runs before it: the gather of the pair's token row
+// (pair_row != 0) and the clamped ReLU^2 of the previous projection (clamp_scale > 0). In place when out_f16 == x.
+// Grid: (K / 128, P, 1), Local: (16, 1, 1)
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void nc_exl3_expert_rot_f16(
+    global const ushort* x_bf16,
+    global const int*    pair_row,        // [P] or 0 (row = pair / in_div)
+    global const half*   suh,             // [slots, K]
+    global const int*    ids,             // [P] slot or -1
+    global half*         out_f16,         // [P, K]
+    const int P, const int K, const int in_div, const float clamp_scale, const float inv_clamp_scale
+) {
+    const int k0 = (int)get_group_id(0) * 128;
+    const int p = (int)get_group_id(1);
+    const int lane = (int)get_sub_group_local_id();
+    if (p >= P) return;
+    const int sl = ids[p];
+    if (sl < 0) return;
+    const int row = (pair_row != 0) ? pair_row[p] : p / in_div;
+    const ushort8 xraw = intel_sub_group_block_read_us8(x_bf16 + (long)row * K + k0);
+    const ushort8 sraw = intel_sub_group_block_read_us8((global const ushort*)(suh + (long)sl * K + k0));
+    float v[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        float xf = ncx3_bf2f(xraw[j]);
+        if (clamp_scale > 0.0f) xf = ncx3_clamped_relu2(xf, clamp_scale, inv_clamp_scale);
+        v[j] = ncx3_fwht16(xf * (float)as_half(sraw[j]), lane);
+    }
+    #pragma unroll
+    for (int j = 0; j < 8; j += 2) {
+        const float a = v[j], b = v[j + 1];
+        v[j] = a + b; v[j + 1] = a - b;
+    }
+    #pragma unroll
+    for (int j = 0; j < 8; j += 4) {
+        const float a0 = v[j], a1 = v[j + 1], b0 = v[j + 2], b1 = v[j + 3];
+        v[j] = a0 + b0; v[j + 2] = a0 - b0;
+        v[j + 1] = a1 + b1; v[j + 3] = a1 - b1;
+    }
+    ushort8 o;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float a = v[j], b = v[j + 4];
+        o[j] = as_ushort((half)((a + b) * 0.08838834764831845f));
+        o[j + 4] = as_ushort((half)((a - b) * 0.08838834764831845f));
+    }
+    intel_sub_group_block_write_us8((global ushort*)(out_f16 + (long)p * K + k0), o);
 }

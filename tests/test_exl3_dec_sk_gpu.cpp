@@ -169,6 +169,12 @@ int main(int argc, char** argv) {
                 auto* actual = static_cast<uint16_t*>(d_out) + 2 * N;
                 CHECK(exl3_dec_pair_m1(rt, sk_on, a, z, buf, actual, N + z.N), "pair not dispatched");
                 CHECK(down(actual, N + z.N) == expected, "paired projection differs from independent launches");
+                if (sk_on.pair_dec_ks2 != nullptr) {
+                    Exl3DecSk four_slice = sk_on;
+                    four_slice.pair_dec_ks2 = nullptr;
+                    CHECK(exl3_dec_pair_m1(rt, four_slice, a, z, buf, actual, N + z.N), "four-slice pair not dispatched");
+                    CHECK(down(actual, N + z.N) == expected, "two-slice and four-slice pair kernels differ");
+                }
                 CHECK(!exl3_dec_pair_m1(rt, sk_on, z, a, buf, actual, N + z.N), "reversed offsets accepted");
                 rt.h2d(dw[1], hw.data(), w_bytes);
                 rt.sync();

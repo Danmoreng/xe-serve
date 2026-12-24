@@ -447,6 +447,9 @@ struct Q4MoeTierExt {
     bool bcs1 = false;
     bool pre_cold_on = false;
     bool demote_pending = false;
+    bool union_on = false;              // union residency (qwen4_moe_union.hpp)
+    bool union_covers = false;          // VRAM + tier-2 slots hold every expert
+    uint64_t union_evictions_seen = UINT64_MAX;
     void* d_demote_stage = nullptr;
     size_t demote_slot_bytes = 0;
     int demote_stage_cap = 0;

@@ -155,7 +155,7 @@ inline StorageProbe probe_storage(const std::string& path, const std::string& pr
     const fs::path anc = detail::existing_ancestor(path);
     if (anc.empty()) return sp;
     struct statvfs st {};
-    if (::statvfs(anc.c_str(), &st) == 0) {
+    if (::statvfs(anc.string().c_str(), &st) == 0) {
         sp.disk_free_gb = static_cast<double>(st.f_bavail) * static_cast<double>(st.f_frsize) / 1073741824.0;
     }
     const std::string dev = mount_source_for_path(anc.string(), proc_mounts);
@@ -177,6 +177,19 @@ struct HardwareState {
     double host_ram_avail_gb = 0.0;
     StorageProbe storage;
 };
+
+// Fills the GPU fields from the Level Zero device list. Recipes are built for the cards quickstart picks: an integrated
+// GPU that Level Zero lists next to a Battlemage card is not a second card, and the shared system RAM it reports as VRAM
+// is not the size of the smallest card (#353).
+inline void set_detected_gpus(HardwareState& hw, const std::vector<quickstart::DetectedGpu>& detected) {
+    hw.devices = quickstart::select_primary_gpus(detected);
+    hw.gpus = hw.devices.empty() ? 1 : static_cast<int>(hw.devices.size());
+    uint64_t min_vram = 0;
+    for (const auto& d : hw.devices) {
+        if (d.vram_bytes > 0 && (min_vram == 0 || d.vram_bytes < min_vram)) min_vram = d.vram_bytes;
+    }
+    if (min_vram > 0) hw.per_gpu_vram_gb = static_cast<double>(min_vram) / 1073741824.0;
+}
 
 struct DownloadPart {
     std::string id;

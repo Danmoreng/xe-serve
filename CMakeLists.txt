@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(xe_serve VERSION 0.18.0 LANGUAGES CXX)
+project(xe_serve VERSION 0.19.0 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
@@ -112,13 +112,42 @@ set(XE_SERVE_PCH_HEADERS
     <json_mini.hpp>
 )
 
+if(WIN32)
+    set(XE_LEVEL_ZERO_INCLUDE_DIR "" CACHE PATH "Directory containing level_zero/ze_api.h")
+    set(XE_LEVEL_ZERO_LIB "" CACHE FILEPATH "Path to ze_loader.lib")
+    if(NOT XE_LEVEL_ZERO_INCLUDE_DIR AND DEFINED ENV{ONEAPI_ROOT})
+        if(EXISTS "$ENV{ONEAPI_ROOT}/compiler/latest/include/level_zero/ze_api.h")
+            set(XE_LEVEL_ZERO_INCLUDE_DIR "$ENV{ONEAPI_ROOT}/compiler/latest/include")
+        endif()
+    endif()
+    if(NOT XE_LEVEL_ZERO_LIB AND DEFINED ENV{ONEAPI_ROOT})
+        if(EXISTS "$ENV{ONEAPI_ROOT}/compiler/latest/lib/ze_loader.lib")
+            set(XE_LEVEL_ZERO_LIB "$ENV{ONEAPI_ROOT}/compiler/latest/lib/ze_loader.lib")
+        endif()
+    endif()
+    if(NOT XE_LEVEL_ZERO_LIB)
+        set(XE_LEVEL_ZERO_LIB "ze_loader")
+    endif()
+    set(XE_WIN32_INC "${CMAKE_CURRENT_SOURCE_DIR}/src/win32_compat")
+    set(XE_WIN32_FI "/FI${CMAKE_CURRENT_SOURCE_DIR}/src/platform_compat.hpp")
+    set(XE_CLI_FLAGS /O2 /EHsc /utf-8 /bigobj /arch:AVX2 /Zc:lambda /W2 /DNOMINMAX /DWIN32_LEAN_AND_MEAN /D_CRT_SECURE_NO_WARNINGS /D_CRT_RAND_S ${XE_WIN32_FI})
+    set(XE_HTTP_FLAGS /O2 /EHsc /utf-8 /bigobj /arch:AVX2 /Zc:lambda /W2 /DNOMINMAX /DWIN32_LEAN_AND_MEAN /D_CRT_SECURE_NO_WARNINGS /D_CRT_RAND_S ${XE_WIN32_FI})
+    set(XE_ENGINE_FLAGS /O2 /EHsc /utf-8 /bigobj /arch:AVX2 /Zc:lambda /W2 /DNOMINMAX /DWIN32_LEAN_AND_MEAN /D_CRT_SECURE_NO_WARNINGS /D_CRT_RAND_S ${XE_WIN32_FI})
+    set(XE_LINK_LIBS ${XE_LEVEL_ZERO_LIB} ws2_32 Threads::Threads)
+else()
+    set(XE_CLI_FLAGS -Os -Wall -Wextra ${XE_LTO_FLAG} ${XE_PIPE_FLAG})
+    set(XE_HTTP_FLAGS -O2 -Wall -Wextra ${XE_LTO_FLAG} ${XE_PIPE_FLAG})
+    set(XE_ENGINE_FLAGS -O3 -Wall -Wextra ${XE_LTO_FLAG} ${XE_PIPE_FLAG})
+    set(XE_LINK_LIBS ze_loader Threads::Threads)
+endif()
+
 # Dedicated -O2 and -Os object libraries give large CLI/HTTP/launcher glue TUs their own
 # matching precompiled headers (zero flag-mismatch overhead and no SKIP_PRECOMPILE_HEADERS).
 add_library(xe_serve_cli_os OBJECT
     src/main.cpp
 )
-target_include_directories(xe_serve_cli_os PRIVATE src)
-target_compile_options(xe_serve_cli_os PRIVATE -Os -Wall -Wextra ${XE_LTO_FLAG} ${XE_PIPE_FLAG})
+target_include_directories(xe_serve_cli_os PRIVATE src ${XE_WIN32_INC} ${XE_LEVEL_ZERO_INCLUDE_DIR})
+target_compile_options(xe_serve_cli_os PRIVATE ${XE_CLI_FLAGS})
 
 add_library(xe_serve_http_o2 OBJECT
     src/http_server.cpp
@@ -126,8 +155,8 @@ add_library(xe_serve_http_o2 OBJECT
     src/checkpoint_inspect.cpp
     src/xecores_bench.cpp
 )
-target_include_directories(xe_serve_http_o2 PRIVATE src)
-target_compile_options(xe_serve_http_o2 PRIVATE -O2 -Wall -Wextra ${XE_LTO_FLAG} ${XE_PIPE_FLAG})
+target_include_directories(xe_serve_http_o2 PRIVATE src ${XE_WIN32_INC} ${XE_LEVEL_ZERO_INCLUDE_DIR})
+target_compile_options(xe_serve_http_o2 PRIVATE ${XE_HTTP_FLAGS})
 
 # Longest TUs are listed first so parallel builds schedule the critical path at t=0.
 add_executable(xe-serve
@@ -146,6 +175,8 @@ add_executable(xe-serve
     src/nemotron_h_model.cpp
     src/inkling2_model.cpp
     src/llama_model.cpp
+    src/lfm3_model.cpp
+    src/lfm3_dflash2.cpp
     src/qwen4_vision.cpp
     src/qwen4_dflash2.cpp
     src/deepseek_v41_engram.cpp
@@ -160,20 +191,20 @@ add_executable(xe-serve
     src/safetensors.cpp
     src/l0_runtime.cpp
 )
-target_include_directories(xe-serve PRIVATE src)
-target_compile_options(xe-serve PRIVATE -O3 -Wall -Wextra ${XE_LTO_FLAG} ${XE_PIPE_FLAG})
-target_link_libraries(xe-serve PRIVATE ze_loader Threads::Threads)
-if(XE_FAST_LINKER_FLAG)
+target_include_directories(xe-serve PRIVATE src ${XE_WIN32_INC} ${XE_LEVEL_ZERO_INCLUDE_DIR})
+target_compile_options(xe-serve PRIVATE ${XE_ENGINE_FLAGS})
+target_link_libraries(xe-serve PRIVATE ${XE_LINK_LIBS})
+if(XE_FAST_LINKER_FLAG AND NOT WIN32)
     target_link_options(xe-serve PRIVATE ${XE_FAST_LINKER_FLAG})
 endif()
-if(XE_LTO_FLAG)
+if(XE_LTO_FLAG AND NOT WIN32)
     target_link_options(xe-serve PRIVATE ${XE_LTO_FLAG})
 endif()
 
 # Hot inference engine TUs share the -O3 PCH; CLI (-Os) and HTTP/launcher (-O2) glue TUs
 # each get a matching PCH so incremental rebuilds of src/main.cpp and src/http_server.cpp
 # skip reparsing STL and Level-Zero headers.
-if(XE_SERVE_PCH_ENABLED)
+if(XE_SERVE_PCH_ENABLED AND NOT WIN32)
     target_precompile_headers(xe-serve PRIVATE ${XE_SERVE_PCH_HEADERS})
     target_precompile_headers(xe_serve_cli_os PRIVATE ${XE_SERVE_PCH_HEADERS})
     target_precompile_headers(xe_serve_http_o2 PRIVATE ${XE_SERVE_PCH_HEADERS})
@@ -204,6 +235,18 @@ if(XE_SERVE_FAULT_INJECT)
     foreach(_xe_tgt xe-serve xe_serve_cli_os xe_serve_http_o2)
         target_compile_definitions(${_xe_tgt} PRIVATE XE_SERVE_FAULT_INJECT)
     endforeach()
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_muse_prefix_gpu.cpp")
+    add_executable(test_muse_prefix_gpu EXCLUDE_FROM_ALL
+        tests/test_muse_prefix_gpu.cpp
+        src/muse_glimmer_model.cpp
+        src/l0_runtime.cpp
+        src/safetensors.cpp
+    )
+    target_include_directories(test_muse_prefix_gpu PRIVATE src)
+    target_compile_options(test_muse_prefix_gpu PRIVATE -O2 -Wall -Wextra -Werror)
+    target_link_libraries(test_muse_prefix_gpu PRIVATE ze_loader Threads::Threads)
 endif()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_qwen3_tp_gpu.cpp")

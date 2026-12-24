@@ -612,7 +612,7 @@ static Run serial_run(const Setup& s) {
 }
 
 static Run spec_run(const Setup& s, const Glm5SpecPlan& plan, MockBlock* blk, const std::vector<int>* ref_full,
-                    std::function<bool()> abort = {}) {
+                    std::function<bool()> abort = {}, bool short_backoff = false) {
     MockTarget tg;
     tg.lm = &s.lm;
     tg.max_seq = s.max_seq;
@@ -641,6 +641,7 @@ static Run spec_run(const Setup& s, const Glm5SpecPlan& plan, MockBlock* blk, co
     std::set<int> eos{kEos};
     Glm5SpecConfig cfg;
     cfg.plan = plan;
+    if (short_backoff) cfg.mtp_backoff = Glm5SpecBackoff(5, 2, 4);
     cfg.max_tokens = s.max_tokens;
     cfg.max_seq = s.max_seq;
     cfg.vocab = V;
@@ -648,9 +649,16 @@ static Run spec_run(const Setup& s, const Glm5SpecPlan& plan, MockBlock* blk, co
     cfg.eos = &eos;
     cfg.abort = abort;
     cfg.clock_ms = [&] { return tg.clock; };
+    int committed = (int)s.prompt.size();
+    cfg.commit_rows = [&](int pos, int rows) {
+        check(pos == committed && tg.last_pos == pos && rows > 0, "drafter sees a contiguous prefix of the last forward");
+        committed += rows;
+        check(committed == (int)tg.toks.size(), "drafter only ingests rows retained after target rollback");
+    };
     Glm5NoMtp none;
     if (blk) r.st = glm5_spec_decode(tg, *blk, pick, emit, cfg, s.prompt, r.gen, hit_eos, argmax0);
     else r.st = glm5_spec_decode(tg, none, pick, emit, cfg, s.prompt, r.gen, hit_eos, argmax0);
+    check(committed == (int)tg.toks.size(), "drafter caught up on all serial and speculative steps");
     r.draws = pick.draws;
     r.toks = tg.toks;
     r.ph = tg.ph;
@@ -1129,6 +1137,13 @@ static void test_hybrid() {
                 rows0 += got.verify_rows;
                 g0 += (long long)got.gen.size();
                 skips0 += got.st.mtp_backoff_skips;
+                MockBlock retry(64, 16);
+                retry.acc_pct = 0;
+                retry.set_ref(full);
+                const Run shorter = spec_run(s, plan, &retry, &full, {}, true);
+                same_as_serial(shorter, ref, "short back-off preserves the serial stream");
+                check(shorter.st.mtp_backoff_skips > 0 && shorter.st.mtp_backoff_skips < got.st.mtp_backoff_skips,
+                      "short back-off retries earlier after repeated rejections");
                 check(got.st.mtp_accepted == 0 || got.st.mtp_accepted * 8 < got.st.mtp_drafted + 8, "0% drafter is rejected");
             }
         }

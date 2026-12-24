@@ -5,6 +5,7 @@
 
 #include "adaptive_wait.hpp"
 #include "json_mini.hpp"
+#include "platform_compat.hpp"
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -1022,7 +1023,7 @@ void LauncherServer::shutdown_all() {
     cancel_download_and_join();
     if (browser_thread_.joinable()) browser_thread_.join();
     if (listen_fd_ >= 0) {
-        ::close(listen_fd_);
+        xe_close_socket(listen_fd_);
         listen_fd_ = -1;
     }
 }

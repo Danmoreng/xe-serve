@@ -6,9 +6,13 @@
 // and pidfd-backed process exit waits with progressive-backoff fallbacks.
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cerrno>
 #include <cstdint>
+#include <cstdlib>
+#include <stdexcept>
+#include <string>
 #include <thread>
 
 #include <poll.h>
@@ -35,28 +39,84 @@ inline void cpu_pause_hint() noexcept {
 #endif
 }
 
-// Polls pred() until true: pauses in batches of `Batch` before sampling steady_clock (cutting
-// clock_gettime overhead ~32x vs per-poll checks), then yields once per batch after `spin_us`
+// Waits until query() stops returning `busy`: polls with a CPU pause for `spin`, then yields between polls until
+// `limit`, then calls block(). Returns what query() or block() returned.
+template <class Clock = std::chrono::steady_clock, class R, class Query, class Block>
+R spin_then_block(R busy, std::chrono::microseconds spin, std::chrono::microseconds limit, Query&& query,
+                  Block&& block) {
+    const auto t0 = Clock::now();
+    for (;;) {
+        const R r = query();
+        if (r != busy) return r;
+        const auto waited = Clock::now() - t0;
+        if (waited >= limit) return block();
+        if (waited >= spin) {
+            std::this_thread::yield();
+            continue;
+        }
+        cpu_pause_hint();
+    }
+}
+
+// Batched variant: checks Clock::now() every `Batch` polls to cut clock_gettime overhead ~32x on hot GPU waits.
+template <class Clock = std::chrono::steady_clock, int Batch = 32, class R, class Query, class Block>
+R spin_then_block_batched(R busy, std::chrono::microseconds spin, std::chrono::microseconds limit,
+                          Query&& query, Block&& block) {
+    if (spin.count() <= 0 && limit.count() <= 0) return block();
+    const auto t0 = Clock::now();
+    for (;;) {
+        for (int i = 0; i < Batch; ++i) {
+            const R r = query();
+            if (r != busy) return r;
+            if (i + 1 < Batch) cpu_pause_hint();
+        }
+        const auto waited = Clock::now() - t0;
+        if (waited >= limit) return block();
+        if (waited >= spin) {
+            std::this_thread::yield();
+            continue;
+        }
+        cpu_pause_hint();
+    }
+}
+
+// Polls pred() until true: uses the same bounded pause->yield core as GPU waits, then keeps yielding
 // so oversubscribed CPUs never dead-spin at 100% CPU.
 template <class Clock = std::chrono::steady_clock, int Batch = 32, class Pred>
 inline void spin_until_bounded(Pred&& pred, uint32_t spin_us = 50u) noexcept(noexcept(pred())) {
-    if (pred()) return;
     if (spin_us == 0u) {
         while (!pred()) std::this_thread::yield();
         return;
     }
-    const auto t0 = Clock::now();
-    const auto spin_lim = std::chrono::microseconds(spin_us);
-    for (;;) {
-        for (int i = 0; i < Batch; ++i) {
-            cpu_pause_hint();
-            if (pred()) return;
-        }
-        if (Clock::now() - t0 >= spin_lim) {
-            while (!pred()) std::this_thread::yield();
-            return;
-        }
+    Pred& ref = pred;
+    (void)spin_then_block_batched<Clock, Batch, bool>(false, std::chrono::microseconds(spin_us),
+                                                      std::chrono::microseconds(spin_us),
+                                                      [&] { return ref(); }, [&] {
+        while (!ref()) std::this_thread::yield();
+        return true;
+    });
+}
+
+// Fail-closed parser for bounded microsecond wait budgets from environment variables.
+inline uint32_t parse_wait_us_env(const char* name, const char* val, uint32_t default_us, uint32_t max_us) {
+    if (!val || !*val) return default_us;
+    if (!std::isdigit(static_cast<unsigned char>(val[0]))) {
+        throw std::runtime_error(std::string("Fail-closed: ") + name + " must be an integer in [0, " +
+                                 std::to_string(max_us) + "] (got '" + val + "')");
     }
+    char* end = nullptr;
+    errno = 0;
+    const unsigned long long parsed = std::strtoull(val, &end, 10);
+    if (errno != 0 || end == val || *end != '\0' || parsed > max_us) {
+        throw std::runtime_error(std::string("Fail-closed: ") + name + " must be an integer in [0, " +
+                                 std::to_string(max_us) + "] (got '" + val + "')");
+    }
+    return static_cast<uint32_t>(parsed);
+}
+
+// NemoChonk multi-writer rendezvous cap (default 500 us; 0 dispatches immediately; 5000 restores legacy wait).
+inline uint32_t nc_rendezvous_wait_us(const char* val) {
+    return parse_wait_us_env("XE_NC_RENDEZVOUS_US", val, 500u, 20000u);
 }
 
 // Async-signal-safe write to a non-blocking eventfd descriptor.

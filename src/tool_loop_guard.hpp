@@ -149,6 +149,15 @@ public:
         return {};
     }
 
+    // Whether a complete call named NAME could be the one that triggers: a streaming adapter holds such a call back
+    // until it is whole, since observe() only judges whole calls.
+    bool may_trigger(std::string_view name) const noexcept {
+        if (!enabled()) return false;
+        const size_t threshold = static_cast<size_t>(threshold_);
+        if (last_ && last_->first == name && repeats_ + 1 >= threshold) return true;
+        return prev_ && prev_->first == name && osc_len_ + 1 >= 2 * threshold;
+    }
+
     void reset_turn() noexcept {
         prev_.reset();
         last_.reset();

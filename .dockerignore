@@ -5,6 +5,7 @@
 **
 !Dockerfile
 !CMakeLists.txt
+!install.sh
 !LICENSE
 !NOTICE
 !src/

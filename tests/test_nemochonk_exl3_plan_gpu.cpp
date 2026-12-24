@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
+// GPU-planned NemoChonk EXL3 experts (kernels/nemochonk_exl3_ops.cl) against the host plan and the separate kernels
+// of the RAM-tier path:
+//   nc_exl3_plan_small       == the expert groups NemoChonkModel builds on the host for M = 1..4
+//   nc_exl3_pair_slots       == slot_map of every sorted pair, -1 behind the last owned pair
+//   nc_exl3_expert_rot_f16   == (gather | clamped ReLU^2) + exl3_moe_input_had128_bf16, byte for byte
+// Usage: test_nemochonk_exl3_plan_gpu <kernel_dir> [device]
+
+#include "../src/l0_runtime.hpp"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <string>
+#include <vector>
+
+using namespace xe2;
+
+static int g_fail = 0;
+static void check(bool ok, const std::string& what) {
+    if (!ok) { std::printf("[FAIL] %s\n", what.c_str()); ++g_fail; }
+}
+
+int main(int argc, char** argv) {
+    if (argc < 2) { std::printf("usage: %s <kernel_dir> [device]\n", argv[0]); return 2; }
+    const std::string kd = argv[1];
+    L0Runtime rt(argc > 2 ? std::atoi(argv[2]) : 0);
+    ze_module_handle_t glue = rt.load_module(kd, "nemochonk_exl3_ops", "-cl-std=CL3.0");
+    ze_module_handle_t x3 = rt.load_module(kd, "qwen4_exl3_decode128", "-cl-std=CL3.0 -cl-mad-enable");
+    ze_module_handle_t nc = rt.load_module(kd, "nemochonk_ops_decode128",
+                                           "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DNC_DECODE128_ONLY");
+    auto k_plan = rt.get_kernel(glue, "nc_exl3_plan_small");
+    auto k_slots = rt.get_kernel(glue, "nc_exl3_pair_slots");
+    auto k_rot = rt.get_kernel(glue, "nc_exl3_expert_rot_f16");
+    auto k_ref_rot = rt.get_kernel(x3, "exl3_moe_input_had128_bf16");
+    auto k_relu2 = rt.get_kernel(nc, "nc_clamped_relu2_bf16");
+    const int E = 512, TK = 10;
+    std::vector<std::pair<void*, size_t>> mem;
+    auto dev = [&](size_t n) { void* p = rt.alloc_device(n); mem.push_back({p, n}); return p; };
+    auto up = [&](const void* src, size_t n) { void* p = dev(n); rt.h2d(p, src, n); rt.sync(); return p; };
+    auto down = [&](const void* src, size_t n) { std::vector<uint8_t> v(n); rt.d2h(v.data(), src, n); rt.sync(); return v; };
+
+    for (int seed = 1; seed <= 6; ++seed) {
+        std::mt19937 rng((unsigned)seed);
+        for (int ep : {1, 2}) {
+            std::vector<int32_t> smap((size_t)E, -1);
+            for (int e = 0; e < E; ++e) if (e % ep == ep - 1) smap[(size_t)e] = e / ep;
+            void* d_smap = up(smap.data(), smap.size() * 4);
+            for (int M = 1; M <= 4; ++M) {
+                const int P = M * TK;
+                std::vector<int32_t> ids((size_t)P);
+                const int span = seed == 1 ? 12 : seed == 2 ? 24 : E;  // small spans: rows share most of their experts
+                for (int t = 0; t < M; ++t) {
+                    std::vector<int> pool((size_t)span);
+                    for (int i = 0; i < span; ++i) pool[(size_t)i] = i;
+                    std::shuffle(pool.begin(), pool.end(), rng);
+                    for (int k = 0; k < TK; ++k) ids[(size_t)(t * TK + k)] = pool[(size_t)k];
+                }
+                std::vector<int32_t> want_ids((size_t)P), want((size_t)(3 * P), 0);
+                for (int p = 0; p < P; ++p) want[(size_t)p] = -1;
+                int gs = 0;
+                for (int p = 0; p < P; ++p) {
+                    const int sl = smap[(size_t)ids[(size_t)p]];
+                    want_ids[(size_t)p] = sl;
+                    if (sl < 0) continue;
+                    int u = 0;
+                    while (u < gs && want[(size_t)u] != sl) ++u;
+                    if (u == gs) want[(size_t)gs++] = sl;
+                    want[(size_t)(P + u)] |= 1 << (p / TK);
+                    want[(size_t)(2 * P + u)] |= (p % TK) << (4 * (p / TK));
+                }
+                void* d_ids = up(ids.data(), ids.size() * 4);
+                std::vector<int32_t> junk((size_t)(3 * P), 0x5A5A5A5A);
+                void* d_out = up(junk.data(), (size_t)P * 4);
+                void* d_grp = up(junk.data(), junk.size() * 4);
+                rt.launch(k_plan, 1, 1, 1, 64, 1, 1, d_ids, d_smap, d_out, d_grp, M, TK, E);
+                const std::string tag = "seed " + std::to_string(seed) + " ep " + std::to_string(ep) + " M " + std::to_string(M);
+                check(std::memcmp(down(d_out, (size_t)P * 4).data(), want_ids.data(), (size_t)P * 4) == 0, "plan ids " + tag);
+                check(std::memcmp(down(d_grp, want.size() * 4).data(), want.data(), want.size() * 4) == 0, "plan groups " + tag);
+            }
+            const int P = 700, n_own = 431;
+            std::vector<int32_t> topk((size_t)P), pmk((size_t)P);
+            for (int p = 0; p < P; ++p) {
+                topk[(size_t)p] = (int)(rng() % (unsigned)(E / ep)) * ep + (ep - 1);
+                pmk[(size_t)p] = p;
+            }
+            std::shuffle(pmk.begin(), pmk.end(), rng);
+            const int32_t meta[2] = {n_own, 9};
+            void* d_out = dev((size_t)P * 4);
+            rt.launch(k_slots, (P + 255) / 256, 1, 1, 256, 1, 1, up(topk.data(), topk.size() * 4), d_smap,
+                      up(pmk.data(), pmk.size() * 4), up(meta, sizeof meta), d_out, P);
+            const auto raw = down(d_out, (size_t)P * 4);
+            const auto* got = reinterpret_cast<const int32_t*>(raw.data());
+            bool ok = true;
+            for (int p = 0; p < P; ++p) ok &= got[p] == (p < n_own ? smap[(size_t)topk[(size_t)pmk[(size_t)p]]] : -1);
+            check(ok, "pair slots seed " + std::to_string(seed) + " ep " + std::to_string(ep));
+        }
+
+        // Rotation: K = 768 gathers token rows, K = 4096 applies the clamped ReLU^2 in place.
+        for (int K : {768, 4096}) {
+            const int P = 96, S = 7, rows = 24;
+            const bool relu = K == 4096;
+            std::uniform_real_distribution<float> u(-3.0f, 3.0f);
+            auto bf16 = [](float f) { uint32_t b; std::memcpy(&b, &f, 4); return (uint16_t)((b + 0x7FFFu + ((b >> 16) & 1u)) >> 16); };
+            const int xr = relu ? P : rows;
+            std::vector<uint16_t> x((size_t)xr * K), suh((size_t)S * K);
+            for (auto& v : x) {
+                const unsigned r = rng() % 256;
+                v = r == 0 ? 0x0000 : r == 1 ? 0x8000 : r == 2 ? 0x0003 : r == 3 ? bf16(200.0f) : r == 4 ? bf16(-200.0f) : bf16(u(rng));
+            }
+            for (auto& v : suh) v = (uint16_t)(((rng() & 1u) << 15) | (0x3800u + rng() % 0x0800u));
+            std::vector<int32_t> ids((size_t)P), row((size_t)P);
+            for (int p = 0; p < P; ++p) {
+                ids[(size_t)p] = (int)(rng() % (unsigned)S);
+                row[(size_t)p] = relu ? p : (int)(rng() % (unsigned)rows);
+            }
+            std::vector<uint16_t> gathered((size_t)P * K);
+            for (int p = 0; p < P; ++p) std::memcpy(&gathered[(size_t)p * K], &x[(size_t)row[(size_t)p] * K], (size_t)K * 2);
+            void* d_suh = up(suh.data(), suh.size() * 2);
+            void* d_ids = up(ids.data(), ids.size() * 4);
+            void* d_ref = up(gathered.data(), gathered.size() * 2);
+            void* none = nullptr;
+            const float cs = 16.0f;
+            const int64_t tot = (int64_t)P * K;
+            if (relu) rt.launch(k_relu2, (uint32_t)(((tot + 7) / 8 + 255) / 256), 1, 1, 256, 1, 1, d_ref, d_ref, tot, cs, 1.0f / cs);
+            rt.launch(k_ref_rot, (uint32_t)(K / 128), (uint32_t)P, 1, 16, 1, 1, d_ref, d_suh, d_ids, none, d_ref, P, K, S, 1);
+            void* d_x = up(x.data(), x.size() * 2);
+            void* d_new = relu ? d_x : dev((size_t)P * K * 2);
+            void* d_row = relu ? nullptr : up(row.data(), row.size() * 4);
+            rt.launch(k_rot, (uint32_t)(K / 128), (uint32_t)P, 1, 16, 1, 1, d_x, d_row, d_suh, d_ids, d_new, P, K, 1,
+                      relu ? cs : 0.0f, relu ? 1.0f / cs : 0.0f);
+            const auto a = down(d_ref, (size_t)tot * 2), b = down(d_new, (size_t)tot * 2);
+            size_t nd = 0;
+            for (size_t i = 0; i < a.size(); i += 2) nd += (a[i] != b[i] || a[i + 1] != b[i + 1]);
+            check(nd == 0, "rotation K " + std::to_string(K) + " seed " + std::to_string(seed) + ": " + std::to_string(nd) + " values differ");
+        }
+        for (auto& m : mem) rt.free_device(m.first, m.second);
+        mem.clear();
+    }
+    std::printf("%s test_nemochonk_exl3_plan_gpu\n", g_fail ? "FAIL" : "PASS");
+    return g_fail ? 1 : 0;
+}

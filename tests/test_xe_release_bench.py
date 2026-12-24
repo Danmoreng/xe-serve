@@ -648,7 +648,10 @@ if argv and argv[0] == "serve":
     HTTPServer(("127.0.0.1", port), H).serve_forever()
 print("[L0] Device 2: Intel(R) Graphics [0xe223] (pci=0xe223, ip=20.2.0, arch=bmg_g31, VRAM=30.30 GiB)")
 print("[prefill] 301 tokens in 100.00 ms (3010.0 tok/s), first_tok=1")
-if mtp:
+if "--dflash" in argv and not os.environ.get("STUB_NO_DRAFT"):
+    print("\n[decode] 255 tokens (90 steps) in 3500.00 ms -> 72.86 tok/s "
+          "[dflash2-K7: drafted=270 accepted=165 accept_rate=61.1%]")
+elif mtp:
     print("\n[decode] 255 tokens (90 steps) in 3500.00 ms -> 72.86 tok/s [mtp-K3: drafted=270 accepted=165 "
           "accept_rate=61.1% avg_tok_per_step=2.83 | draft=1.00ms verify=2.00ms commit=0.10ms | by_d: d0=85%]")
 else:
@@ -952,6 +955,54 @@ def test_cmd_run_greedy_ndiff_parity() -> None:
                 assert "token parity: **ndiff = 0**" in report
             calls = [line for line in argv_log.read_text().splitlines() if "--chat" in line]
             assert calls and all("--print-tokens" in line for line in calls)
+
+
+def test_greedy_requires_every_requested_drafter_and_repeat() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        stub, model, log = _stub_env(td)
+        out = Path(td) / "greedy.json"
+        args = ["run", "--bin", str(stub), "--model", str(model), "--profile", "quick",
+                "--sampling", "greedy", "--repeats", "2", "--dflash", "draft", "--out", str(out)]
+        env = {"STUB_ARGV_LOG": str(log)}
+        for extra, fail in (([], {"STUB_NO_DRAFT": "1"}), (["--mtp-k", "2"], {"STUB_NO_MTP_HEAD": "1"}),
+                            ([], {})):
+            assert _run_main(args + extra, {**env, **fail}) == 0
+            receipt = json.loads(out.read_text())
+            p = receipt["scenarios"]["S0_greedy_speculative_parity"]
+            assert p["status"] == ("unverified" if fail else "ok"), p
+            assert p["ndiff"] == 0  # surviving rows agree, even in the two invalid cases
+            assert ("**ndiff = 0**" in rb.build_hardware_report_markdown(receipt)) == (not fail)
+            if not fail:
+                del p["evidence_complete"]
+                assert "**ndiff = 0**" not in rb.build_hardware_report_markdown(receipt)
+
+    serial = {"status": "ok", "repeats": 2, "_token_ids_runs": [[101, 102, 103]] * 2,
+              "gen_tokens_runs": [2, 2], "spec_drafted_runs": [0, 0]}
+    draft = {**serial, "spec_drafted_runs": [2, 1]}
+    for invalid in ({"failed_runs": 1}, {"repeats": 1}, {"gen_tokens_runs": [1, 2]},
+                    {"_token_ids_runs": [[101, 102, 103]]}, {"spec_drafted_runs": [2, 0]},
+                    {"spec_drafted_runs": [1]}, {"status": "error"}):
+        p = rb.greedy_parity(serial, {"dflash": {**draft, **invalid}}, 2)
+        assert p["status"] == "unverified" and p["ndiff"] == 0, p
+    assert rb.greedy_parity({**serial, "failed_runs": 1}, {"mtp": draft}, 2)["status"] == "unverified"
+    assert rb.greedy_parity(serial, {"mtp": draft, "dflash": {}}, 2)["status"] == "unverified"
+    assert rb.greedy_parity(serial, {"mtp": draft, "dflash": draft}, 2)["status"] == "ok"
+
+    different = [101, 102, 104]
+    failed = {**draft, "_token_ids_runs": [different], "repeats": 1, "failed_runs": 1,
+              "gen_tokens_runs": [2], "spec_drafted_runs": [2]}
+    for arm in (failed, {**draft, "_token_ids_runs": [different] * 2, "spec_drafted_runs": [2, 0]}):
+        p = rb.greedy_parity(serial, {"dflash": arm}, 2)
+        assert p["status"] == "error" and p["ndiff"] == 1 and not p["evidence_complete"], p
+        assert p["unverified_modes"] == "dflash"
+        receipt["scenarios"]["S0_greedy_speculative_parity"] = p
+        report = rb.build_hardware_report_markdown(receipt)
+        assert "**ndiff = 1**" in report and "draft evidence: dflash" in report
+
+    unstable = {**serial, "_token_ids_runs": [[101, 102, 103], different]}
+    p = rb.greedy_parity(unstable, {"dflash": {}}, 2)
+    assert p["status"] == "error" and p["repeat_ndiff"] == p["ndiff"] == 1, p
+    assert not p["comparisons"] and not p["evidence_complete"]
 
 
 def test_cmd_run_standard_profile_without_mtp_drafts() -> None:
@@ -1269,6 +1320,7 @@ if __name__ == "__main__":
     test_cmd_run_qwen4_exp_ep_contract()
     test_cmd_run_qwen4_exp_ngram_repeats()
     test_cmd_run_greedy_ndiff_parity()
+    test_greedy_requires_every_requested_drafter_and_repeat()
     test_cmd_run_standard_profile_without_mtp_drafts()
     test_cmd_run_external_mtp_weights()
     test_cli_repeats_keep_draft_counts_and_failures()

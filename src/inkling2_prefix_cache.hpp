@@ -143,6 +143,11 @@ private:
     using Clock = std::chrono::steady_clock;
 
     static size_t mem_available_bytes() {
+#if defined(_WIN32)
+        MEMORYSTATUSEX m{};
+        m.dwLength = sizeof(m);
+        return GlobalMemoryStatusEx(&m) ? static_cast<size_t>(m.ullAvailPhys) : 0;
+#else
         std::FILE* f = std::fopen("/proc/meminfo", "r");
         if (f == nullptr) return 0;
         char line[256];
@@ -156,6 +161,7 @@ private:
         }
         std::fclose(f);
         return avail;
+#endif
     }
 
     struct Entry {

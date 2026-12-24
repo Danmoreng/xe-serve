@@ -160,6 +160,35 @@ void test_xe2_common_bf16() {
     check((qnan & 0x7FFFu) > 0x7F80u && (qnan & 0x0040u) != 0, "bf16 quietens signaling NaN");
 }
 
+// Exhaustive E2M1 / E4M3 -> FP16 lane decode: every code in every lane, using the lane lists the kernels compile.
+void test_xe2_common_mxfp4_unpack() {
+    const auto asr_mask = [](short t, int sh, unsigned mask) { return (uint16_t)((uint16_t)(t >> sh) & mask); };
+    const auto e2m1_ref = [](unsigned c) { return (uint16_t)(((c & 7u) << 9) | ((c & 8u) << 12)); };
+    const auto e4m3_ref = [](unsigned c) { return (uint16_t)(((c & 0x7Fu) << 7) | ((c & 0x80u) << 8)); };
+    bool ok = true;
+    for (unsigned bg : {0u, 0xFFFFFFFFu, 0xA5C39671u}) {
+        for (int lane = 0; lane < 8; ++lane)
+            for (unsigned c = 0; c < 16; ++c) {
+                const uint32_t w = (bg & ~(15u << (4 * lane))) | (c << (4 * lane));
+                const short t[8] = {XE2_E2M1_LANES8(w)};
+                for (int i = 0; i < 8; ++i) {
+                    const uint16_t ref = e2m1_ref((w >> (4 * i)) & 15u);
+                    ok &= asr_mask(t[i], XE2_E2M1_F16_SHIFT, XE2_E2M1_F16_MASK) == ref;
+                }
+            }
+        for (int lane = 0; lane < 4; ++lane)
+            for (unsigned c = 0; c < 256; ++c) {
+                const uint32_t w = (bg & ~(255u << (8 * lane))) | (c << (8 * lane));
+                const short t[4] = {XE2_E4M3_LANES4(w)};
+                for (int i = 0; i < 4; ++i) {
+                    const uint16_t ref = e4m3_ref((w >> (8 * i)) & 255u);
+                    ok &= asr_mask(t[i], XE2_E4M3_F16_SHIFT, XE2_E4M3_F16_MASK) == ref;
+                }
+            }
+    }
+    check(ok, "E2M1 / E4M3 -> FP16 lane decode is exact for every code and lane");
+}
+
 // -----------------------------------------------------------------------------
 // 2. NemoChonk top-K sorting, tie-breaking, NaN handling & clamping
 // -----------------------------------------------------------------------------
@@ -802,6 +831,7 @@ void test_source_wiring() {
 
 int main() {
     test_xe2_common_bf16();
+    test_xe2_common_mxfp4_unpack();
     test_nemochonk_topk_sort();
     test_llama_split_bucket_alignment();
     test_exl3_int4_dpas_plan_and_math();

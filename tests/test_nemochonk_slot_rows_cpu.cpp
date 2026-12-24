@@ -5,10 +5,15 @@
 // slot configuration gate and the --tp 2 KV reservation on both ranks.
 
 #include "../src/nemochonk_slot_rows.hpp"
+#include "../src/nc_dflash_tree.hpp"
+#include "../src/sampler.hpp"
+#include <cmath>
 #include "../src/nemochonk_slot_policy.hpp"
 #include "../src/lineage_prefix_cache.hpp"
+#include "../src/sampler.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -27,6 +32,155 @@ static int g_fail = 0;
 
 static_assert(kNemoChonkRowChunk == 4, "row-invariant GEMV / MoE decode kernels cover M <= 4");
 static_assert(kNemoChonkSlotRowsMax == 16, "forward scratch and pinned top-K readback hold kMaxVerify = 16 rows");
+
+static void test_forward_replay_key() {
+    // All single-request states must be distinct, especially 0, 8 and 16.
+    for (int rows = 1; rows <= 16; ++rows) {
+        auto key = [&](int slot, bool shared) {
+            return nc_forward_replay_key(rows, slot, true, false, false, shared, 4, 1, 0);
+        };
+        for (int slot = 0; slot <= 16; ++slot) {
+            CHECK(key(slot, true) == key(0, true));
+            CHECK(key(slot, false) != key(0, true));
+            CHECK((key(slot, false) & 31) == (uint64_t)rows);
+            for (int prev = 0; prev < slot; ++prev) CHECK(key(prev, false) != key(slot, false));
+        }
+    }
+}
+
+static void test_verify_chains() {
+    CHECK(nc_dflash_gather_margin(1.f, .005f) == 5.5f);
+    CHECK(nc_dflash_gather_margin(1.2f, .005f) == 8.f);
+    CHECK(nc_dflash_gather_margin(1.f, .004f) == 8.f);
+    CHECK(nc_dflash_gather_margin(0.f, .005f) == 8.f);
+    CHECK(nc_dflash_gather_margin(1.f, 0.f) == 8.f);
+    CHECK(!nc_verify_is_chain(0, 0));
+    CHECK(!nc_verify_is_chain(17, 0x1ffffu));
+    CHECK(!nc_verify_is_chain(32, 0xffffffffu));
+    for (int n = 0; n <= NcDFlashTree::capacity; ++n) {
+        // Check the chain and all single forks, including interior forks
+        // followed by a chain whose last two rows are adjacent.
+        for (int fork = 0; fork < std::max(n, 1); ++fork) {
+            for (int parent = -1; parent < std::max(fork - 1, 0); ++parent) {
+                NcDFlashTree tree;
+                tree.count = n;
+                for (int i = 0; i < n; ++i) {
+                    tree.tokens[i] = i;
+                    const int p = i == fork ? parent : i - 1;
+                    tree.parents[i] = p;
+                    tree.depths[i] = p < 0 ? 1 : tree.depths[p] + 1;
+                }
+                const auto masks = tree.masks();
+                CHECK(nc_verify_is_chain(n + 1, masks[n]) == (fork == 0));
+            }
+        }
+    }
+}
+
+static void test_verify_gather() {
+    // At T=1 the first four scores survive Min-P=.005. The tight gather
+    // must keep the score at equality and preserve the sampled law.
+    constexpr float mx = 4.f;
+    struct Row {
+        int count = 5;
+        float val[7] = {mx, mx, 0.f, mx + std::log(.005f), mx - kNcTightGatherMargin, -2.f, -3.5f};
+        float tail_bound = mx - kNcTightGatherMargin;
+    } row;
+    CHECK(nc_row_certified(row, .005f, 1.f));
+    CHECK(!nc_row_certified(row, .005f, 1.1f));
+    CHECK(!nc_row_certified(row, .003f, 1.f));
+    CHECK(!nc_row_certified(row, .005f, 0.f));
+    CHECK(!nc_row_certified(row, 0.f, 1.f));
+    const auto tail = row.tail_bound;
+    row.tail_bound = mx + std::log(.005f);
+    CHECK(!nc_row_certified(row, .005f, 1.f));
+    row.tail_bound = tail;
+    SamplingParams sp{};
+    sp.temperature = 1.f;
+    sp.min_p = .005f;
+    sp.top_p = 1.f;
+    sp.top_k = 0;
+    const int ids[] = {1, 2, 0, 3, 5, 6, 4};
+    for (int seed : {42, 143, 244}) {
+        Sampler wide(seed), tight(seed);
+        std::vector<int> wi, ti;
+        std::vector<float> wp, tp;
+        const int a = wide.sample_topk_with_probs(row.val, ids, 7, sp, wi, wp);
+        const int b = tight.sample_topk_with_probs(row.val, ids, row.count, sp, ti, tp);
+        CHECK(a == b && wi.size() == 4 && wi == ti && wp == tp);
+    }
+    // A real Min-P boundary: 64 survivors, with an optional 65th score
+    // inside only the wide window. A retry preserves the baseline sampler.
+    std::array<float, 65> logits;
+    logits.fill(-1.f);
+    logits[63] = 0.f;
+    for (float last : {-6.f, -20.f}) {
+        logits[64] = last;
+        int counts[2] = {1, 0}, calls = 0;
+        const float width = nc_verify_gather(5.5f, counts, 2, 64, [&](float w) {
+            ++calls;
+            counts[1] = (int)std::count_if(logits.begin(), logits.end(), [w](float x) { return x >= -w; });
+        });
+        CHECK(width == 8.f && calls == 2 && counts[1] == (last == -6.f ? 65 : 64));
+    }
+    for (int count : {63, 65}) {
+        int calls = 0;
+        CHECK(nc_verify_gather(5.5f, &count, 1, 64, [&](float) { ++calls; }) == 5.5f && calls == 1);
+    }
+    int full = 64, calls = 0;
+    CHECK(nc_verify_gather(8.f, &full, 1, 64, [&](float) { ++calls; }) == 8.f && calls == 1);
+}
+
+static void test_verify_slices() {
+    // A non-commutative recurrence plus the last three inputs exercise the
+    // two histories kept by GDP. Every prefix, including zero and all rows,
+    // must survive for a possible rollback before the next forward.
+    struct State {
+        uint32_t s = 7;
+        std::array<int, 3> c = {-2, -1, 0};
+        void step(int t) {
+            s = 31u * s + (uint32_t)(c[0] + 3 * c[1] + 5 * c[2] + t);
+            c = {c[1], c[2], t};
+        }
+    };
+    for (int slots = 5; slots <= 17; ++slots) {
+        for (int start = 0; start < slots; ++start) {
+            for (int rows = 1; rows < slots; ++rows) {
+                State ring[17];
+                int visited = 0;
+                nc_verify_slices(slots, start, rows, [&](int first, int n, int live, int dst) {
+                    CHECK(first == visited && n > 0 && n <= 5);
+                    CHECK(live == (start + first) % slots);
+                    CHECK(dst == (live + 1) % slots && dst + n <= slots);
+                    State st = ring[live];
+                    for (int i = 0; i < n; ++i) {
+                        CHECK(dst + i != start);
+                        st.step(++visited);
+                        ring[dst + i] = st;
+                    }
+                });
+                CHECK(visited == rows);
+                State serial;
+                for (int keep = 0; keep <= rows; ++keep) {
+                    const State& actual = ring[(start + keep) % slots];
+                    CHECK(actual.s == serial.s && actual.c == serial.c);
+                    serial.step(keep + 1);
+                }
+            }
+        }
+    }
+    auto invalid = [](int slots, int live, int rows) {
+        try { nc_verify_slices(slots, live, rows, [](int, int, int, int) {}); }
+        catch (const std::logic_error&) { return true; }
+        return false;
+    };
+    CHECK(invalid(4, 0, 3));
+    CHECK(invalid(18, 0, 16));
+    CHECK(invalid(9, -1, 1));
+    CHECK(invalid(9, 9, 1));
+    CHECK(invalid(9, 1, 0));
+    CHECK(invalid(9, 1, 9));
+}
 
 static void test_chunks() {
     CHECK(nc_row_chunks(0).empty());
@@ -48,7 +202,137 @@ static void test_chunks() {
     CHECK(c13.size() == 4 && c13[3].r0 == 12 && c13[3].n == 1);
 }
 
+// A token-conditioned gate would yield 60/40 here even though p is uniform.
+// Draw from q=(0.8, 0.2) with the actual sampler and verify against p=(0.5, 0.5).
+static void test_sampled_proposal_gate() {
+    CHECK(nc_confident_proposal({0.8f, 0.2f}, 0.5f));
+    CHECK(nc_confident_proposal({0.2f, 0.8f}, 0.5f));
+    CHECK(nc_confident_proposal({0.5f, 0.5f}, 0.5f));
+    CHECK(!nc_confident_proposal({0.3f, 0.4f, 0.3f}, 0.5f));
+    CHECK(!nc_confident_proposal({}, 0.f));
+
+    SamplingParams sp{};
+    sp.temperature = 1.f;
+    sp.min_p = 0.f;
+    sp.top_p = 1.f;
+    sp.top_k = 2;
+    const int ids[] = {0, 1};
+    const float proposal[] = {std::log(4.f), 0.f}, target[] = {0.f, 0.f};
+    constexpr int n = 50000;
+    Sampler sampler(42);
+    int zeroes = 0;
+    std::vector<int> qi;
+    std::vector<float> q;
+    for (int i = 0; i < n; ++i) {
+        const int draft = sampler.sample_topk_with_probs(proposal, ids, 2, sp, qi, q);
+        int next = -1;
+        if (!nc_confident_proposal(q, .5f)) {
+            next = sampler.sample_from_topk(target, ids, 2, sp);
+        } else if (sampler.verify_draft_token_dist_topk(target, ids, 2, draft, qi.data(), q.data(), (int)q.size(), sp, next)) {
+            next = draft;
+        }
+        CHECK(next == 0 || next == 1);
+        zeroes += next == 0;
+    }
+    CHECK(std::abs(zeroes - n / 2) < n / 50);
+
+    // Continue only after a high-probability accepted first draw. Both
+    // positions must still follow the uniform target, including after rejection.
+    int joint[4] = {};
+    for (int i = 0; i < n; ++i) {
+        int first = -1, second = -1;
+        const int d0 = sampler.sample_with_probs(proposal, 2, sp, qi, q);
+        const bool more = d0 == 0;  // q(0) = .8 passes the continuation threshold
+        const bool ok = sampler.verify_draft_token_dist(target, 2, d0, qi.data(), q.data(), (int)q.size(), sp, first);
+        if (ok) first = d0;
+        if (ok && more) {
+            const int d1 = sampler.sample_with_probs(proposal, 2, sp, qi, q);
+            if (sampler.verify_draft_token_dist(target, 2, d1, qi.data(), q.data(), (int)q.size(), sp, second)) second = d1;
+        } else {
+            second = sampler.sample_one(target, 2, sp);
+        }
+        CHECK((first == 0 || first == 1) && (second == 0 || second == 1));
+        ++joint[2 * first + second];
+    }
+    for (int count : joint) CHECK(std::abs(count - n / 4) < n / 50);
+}
+
 static void test_draft_policy() {
+    struct Row {
+        int count = 2;
+        float val[2] = {-0.5f, 0.0f};
+        float tail_bound = -8.0f;
+    } row;
+    CHECK(nc_row_certified(row, .005f, 1.f));
+    row.tail_bound = std::log(.005f);
+    CHECK(!nc_row_certified(row, .005f, 1.f));
+    row.tail_bound = std::nextafter(row.tail_bound, -INFINITY);
+    CHECK(nc_row_certified(row, .005f, 1.f));
+    CHECK(!nc_row_certified(row, .005f, 2.f));
+    CHECK(!nc_row_certified(row, 0.f, 1.f));
+    row.tail_bound = NAN;
+    CHECK(!nc_row_certified(row, .005f, 1.f));
+    row.count = 3;
+    row.tail_bound = -8.0f;
+    CHECK(!nc_row_certified(row, .005f, 1.f));
+    row.count = 0;
+    CHECK(!nc_row_certified(row, .005f, 1.f));
+
+    // Two requests with one draft each. The second request's target and
+    // bonus occupy global rows 2 and 3. Never reuse their logits on a later step.
+    std::vector<Row> batch(4);
+    batch[0].tail_bound = batch[2].tail_bound = batch[3].tail_bound = 0.f;
+    NcStepOutput<Row> left, right;
+    right.min_p = .005f;
+    std::vector<int> reads;
+    auto read = [&](int id, std::vector<float>& out) {
+        reads.push_back(id);
+        out.assign(1, (float)id);
+    };
+    left.capture(batch, 0, 1, read);   // non-Min-P sibling
+    right.capture(batch, 2, 1, read);
+    CHECK((reads == std::vector<int>{2, 3}));
+    CHECK(right.full[0] == std::vector<float>{2.f});
+    CHECK(right.full[1] == std::vector<float>{3.f});
+    right.capture(batch, 1, 0, read);
+    CHECK(right.full[0].empty() && right.full[1].empty());
+    CHECK(right.shared == 2 && right.draft_rows == 1 && right.fallbacks == 2);
+    bool rejected = false;
+    try { right.capture(batch, 3, 1, read); }
+    catch (const std::logic_error&) { rejected = true; }
+    CHECK(rejected && reads.size() == 2);
+    batch[2].tail_bound = -8.f;
+    right.capture(batch, 2, 1, read);
+    CHECK(right.full[0].empty() && right.full[1] == std::vector<float>{3.f});
+    CHECK((reads == std::vector<int>{2, 3, 3}));
+
+    // T=2 admits -8.5 below the GPU gather margin of 8, even with Min-P .005.
+    batch[0].count = 1;
+    batch[0].val[0] = 0.f;
+    batch[0].tail_bound = -8.f;
+    CHECK(!nc_row_certified(batch[0], 0.f, 2.f, 40));
+    CHECK(!nc_row_certified(batch[0], .005f, 2.f, 40));
+    CHECK(nc_row_certified(batch[0], .005f, 1.f, 40));
+    CHECK(nc_row_certified(batch[0], 0.f, 2.f, 1));
+    left.top_k = 40;
+    left.temperature = 2.f;
+    left.capture(batch, 0, 0, read);
+    CHECK(left.full[0] == std::vector<float>{0.f});
+    batch[0].count = 2;
+    batch[0].val[1] = -8.f;
+    CHECK(!nc_row_certified(batch[0], 0.f, 2.f, 2));
+    batch[0].val[1] = -7.f;
+    CHECK(nc_row_certified(batch[0], 0.f, 2.f, 2));
+
+    // Distinct logits can tie after FP32 exp. The full sampler breaks
+    // ties by token ID, so a lower ID outside the compact row could win.
+    batch[0].val[1] = batch[0].tail_bound = -1.e-8f;
+    CHECK(std::exp(-2.e-8f) == 1.f);
+    CHECK(!nc_row_certified(batch[0], 0.f, 1.f, 1));
+    CHECK(!nc_row_certified(batch[0], .005f, 1.f, 1));
+    batch[0].tail_bound = -1.f;
+    CHECK(nc_row_certified(batch[0], 0.f, 1.f, 1));
+
     CHECK(!nc_slot_step_drafts(0));
     CHECK(nc_slot_step_drafts(1));
     CHECK(nc_slot_step_drafts(2));     // 2 writers x (token + draft) = 4 rows, one chunk (as in #225)
@@ -253,12 +537,39 @@ static void test_reserve() {
     }
 }
 
+static void test_exl3_wide_rows() {
+    // Nano 95B at the default strip size. The old 32K sweep held a single
+    // accumulator per token. Ordered reduction needs all ten BF16 outputs.
+    constexpr size_t arena = 256782336;  // 2048-row GDP projection, convolution and WY scratch
+    constexpr size_t latent_rows = 2048 * 10;
+    constexpr size_t per_row = 10 * (768 * 2 + 4 + 4);
+    CHECK(nc_exl3_wide_rows(32768, arena, latent_rows, 768, 10) == 16384);
+    CHECK(nc_exl3_wide_rows(8192, arena, latent_rows, 768, 10) == 8192);
+    CHECK(nc_exl3_wide_rows(8191, arena, latent_rows, 768, 10) == 6144);
+    CHECK(nc_exl3_wide_rows(32768, 8192 * per_row, 8192, 768, 10) == 8192);
+    CHECK(nc_exl3_wide_rows(32768, 8192 * per_row - 1, 8192, 768, 10) == 6144);
+    CHECK(nc_exl3_wide_rows(32768, 8192 * per_row, 8191, 768, 10) == 6144);
+    CHECK(nc_exl3_wide_rows(32768, 2048 * per_row - 1, 8192, 768, 10) == 0);
+    CHECK(nc_exl3_wide_rows(32768, arena, 2047, 768, 10) == 0);
+    CHECK(nc_exl3_wide_rows(32768, arena, latent_rows, 0, 10) == 0);
+    CHECK(nc_exl3_wide_rows(32768, arena, latent_rows, 768, 0) == 0);
+    CHECK(nc_exl3_wide_rows(2048, arena, latent_rows, 768, 32) == 2048);
+    CHECK(nc_exl3_wide_rows(2047, arena, latent_rows, 768, 10) == 0);
+    bool rejected = false;
+    try { (void)nc_exl3_wide_rows(32768, arena, latent_rows, 768, 33); }
+    catch (const std::runtime_error&) { rejected = true; }
+    CHECK(rejected);  // the existing kernel owns at most 32 routes
+}
+
 // Slot-mode scratch: sized at load for the largest forward a request can run, never grown later.
 static void test_scratch_sizing() {
     // Same rule as the pipeline's prefill step.
     CHECK(nc_prefill_step(0, 0, false, false) == 1024);
     CHECK(nc_prefill_step(0, 0, false, true) == 4096);
     CHECK(nc_prefill_step(0, 0, true, true) == 2048);
+    CHECK(nc_prefill_step(0, 0, false, false, /*exl3=*/true) == 2048);  // resident EXL3 on one GPU or --pp
+    CHECK(nc_prefill_step(0, 0, false, true, true) == 4096);
+    CHECK(nc_prefill_step(0, 512, false, false, true) == 512);
     CHECK(nc_prefill_step(0, 512, false, true) == 512);
     CHECK(nc_prefill_step(0, 8192, false, true) == 4096);
     CHECK(nc_prefill_step(0, 8192, true, false) == 2048);
@@ -361,9 +672,15 @@ static void test_kv_layout() {
 }
 
 int main() {
+    test_forward_replay_key();
+    test_verify_chains();
+    test_verify_gather();
+    test_verify_slices();
+    test_exl3_wide_rows();
     test_scratch_sizing();
     test_chunks();
     test_draft_policy();
+    test_sampled_proposal_gate();
     test_config_gate();
     test_slot_reclaim();
     test_reserve();

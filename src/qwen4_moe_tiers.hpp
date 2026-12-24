@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #pragma once
+#include "platform_compat.hpp"
 // Host tiers of the routed-expert cache (--moe-host-gb). Pure host code: no L0, no kernels, so a CPU test covers it.
 //
 //   tier 1  VRAM slots            (MoeResidency plans them)
@@ -14,6 +15,7 @@
 // in every I/O mode and the H2D copy needs no alignment.
 #include "qwen4_moe_iouring_policy.hpp"
 #include "qwen4_moe_tiers_raw.hpp"
+#include "qwen4_moe_union.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -36,9 +38,6 @@
 #include <vector>
 
 namespace xe2 {
-
-constexpr size_t kMoeIoAlign = 4096;
-inline size_t moe_align_up(size_t v, size_t a = kMoeIoAlign) { return (v + a - 1) / a * a; }
 
 // Exact 4 KiB-aligned capacity of one tensor row region: tight over every file-offset skew in [0, 4 KiB).
 inline size_t moe_row_region_bytes(size_t per_expert) {
@@ -166,6 +165,7 @@ public:
         if (h == 0) throw std::logic_error("MoeHostTier::release_hold: hold underflow");
         --h;
     }
+    bool busy(int slot, uint64_t epoch) const { return pin_.at(slot) == epoch || hold_.at(slot) > 0; }
     uint32_t hold_count(int slot) const { return hold_.at(slot); }
     // Oldest slot not pinned by `epoch` and not externally held; its previous key is unmapped. -1 when every slot is pinned/held.
     int take_victim(uint64_t epoch) {
@@ -214,10 +214,15 @@ public:
     }
     int resident() const { return resident_; }
     int free_count() const { return slots() - resident_; }
+    int unheld_free() const {
+        int n = 0;
+        for (int s = 0; s < slots(); ++s) n += key_of_slot_[s] < 0 && hold_[s] == 0;
+        return n;
+    }
     int take_free() {
         if (resident_ >= slots()) return -1;
         for (int s = head_; s >= 0; s = next_[s]) {
-            if (key_of_slot_[s] < 0) return s;
+            if (key_of_slot_[s] < 0 && hold_[s] == 0) return s;
         }
         return -1;
     }
@@ -355,151 +360,6 @@ inline void moe_pread_range_exact(int fd_dir, int fd_buf, uint64_t file_off, siz
     }
     if (got < min_bytes) throw std::runtime_error("short pread: got " + std::to_string(got) + " of " + std::to_string(min_bytes) + " bytes");
 }
-
-// A fixed set of worker threads that run preads (and the bounce memcpy). Workers never touch Level Zero.
-class MoePreadPool {
-public:
-    using Job = MoeReadJobDesc;
-    explicit MoePreadPool(int threads) {
-        for (int i = 0; i < threads; ++i) {
-            try { workers_.emplace_back([this] { loop(); }); } catch (...) {
-                { std::lock_guard<std::mutex> g(m_); stop_ = true; }
-                cv_.notify_all();
-                for (auto& t : workers_) if (t.joinable()) t.join();
-                throw;
-            }
-        }
-    }
-    ~MoePreadPool() {
-        drain_noexcept();
-        { std::lock_guard<std::mutex> g(m_); stop_ = true; }
-        cv_.notify_all();
-        for (auto& t : workers_) t.join();
-    }
-    MoePreadPool(const MoePreadPool&) = delete;
-    MoePreadPool& operator=(const MoePreadPool&) = delete;
-
-    // Starts a batch and returns immediately. `jobs` must stay valid until wait() or drain_noexcept().
-    void start(const Job* jobs, size_t n_jobs) {
-        if (n_jobs == 0) return;
-        if (jobs == nullptr) throw std::invalid_argument("MoePreadPool::start: null jobs");
-        {
-            std::lock_guard<std::mutex> g(m_);
-            if (active_) throw std::logic_error("MoePreadPool::start: previous batch still active");
-            jobs_ = jobs;
-            n_jobs_ = n_jobs;
-            next_ = 0;
-            pending_ = n_jobs;
-            active_ = true;
-            error_.clear();
-        }
-        cv_.notify_all();
-    }
-    void wait() {
-        std::string err;
-        {
-            std::unique_lock<std::mutex> lk(m_);
-            if (!active_) return;
-            done_cv_.wait(lk, [this] { return pending_ == 0; });
-            jobs_ = nullptr;
-            n_jobs_ = 0;
-            active_ = false;
-            err = std::move(error_);
-            error_.clear();
-        }
-        if (!err.empty()) throw std::runtime_error(err);
-    }
-    void drain_noexcept() noexcept {
-        std::unique_lock<std::mutex> lk(m_);
-        if (!active_) return;
-        done_cv_.wait(lk, [this] { return pending_ == 0; });
-        jobs_ = nullptr;
-        n_jobs_ = 0;
-        active_ = false;
-        error_.clear();
-    }
-    void run(const Job* jobs, size_t n_jobs) {
-        start(jobs, n_jobs);
-        wait();
-    }
-    void run(const std::vector<Job>& jobs) { run(jobs.data(), jobs.size()); }
-
-private:
-    std::vector<std::thread> workers_;
-    std::mutex m_;
-    std::condition_variable cv_, done_cv_;
-    const Job* jobs_ = nullptr;
-    size_t n_jobs_ = 0;
-    size_t next_ = 0, pending_ = 0;
-    bool active_ = false;
-    bool stop_ = false;
-    std::string error_;
-
-    struct Bounce {
-        void* p = nullptr; size_t cap = 0;
-        ~Bounce() { std::free(p); }
-        uint8_t* get(size_t n) {
-            if (n > cap) { std::free(p); p = nullptr; if (posix_memalign(&p, kMoeIoAlign, n) != 0) throw std::runtime_error("posix_memalign failed"); cap = n; }
-            return static_cast<uint8_t*>(p);
-        }
-    };
-    static void do_job(const Job& j, Bounce& b) {
-        if (j.need == 0) return;
-        uint8_t* target = j.dst ? j.dst : b.get(j.len);
-        const size_t min_bytes = j.skew + j.need;
-        size_t got = 0;
-        bool fallback_buf = false;
-        // Stop as soon as the requested expert bytes are present. The aligned tail beyond them may end in the
-        // final partial file block; a second O_DIRECT pread of that unaligned remainder fails with EINVAL.
-        while (got < min_bytes) {
-            if (j.direct && got > 0 && ((got % kMoeIoAlign) != 0 || ((j.len - got) % kMoeIoAlign) != 0)) {
-                if (j.fd_buf >= 0) fallback_buf = true;
-                break;
-            }
-            const ssize_t n = ::pread(j.fd, target + got, j.len - got, (off_t)(j.off + got));
-            if (n < 0) {
-                if (errno == EINTR) continue;
-                if (j.direct && errno == EINVAL && j.fd_buf >= 0) { fallback_buf = true; break; }
-                throw std::runtime_error(std::string("pread failed: ") + std::strerror(errno));
-            }
-            if (n == 0) break;   // EOF: the aligned superset may run past the end of the last tensor
-            got += (size_t)n;
-        }
-        if (fallback_buf) {
-            const size_t start = std::max(got, j.skew);
-            size_t pos = start;
-            while (pos < min_bytes) {
-                const ssize_t n = ::pread(j.fd_buf, target + pos, min_bytes - pos, (off_t)(j.off + pos));
-                if (n < 0) {
-                    if (errno == EINTR) continue;
-                    throw std::runtime_error(std::string("pread failed: ") + std::strerror(errno));
-                }
-                if (n == 0) break;
-                pos += (size_t)n;
-            }
-            if (pos > start) ::posix_fadvise(j.fd_buf, (off_t)(j.off + start), (off_t)(pos - start), POSIX_FADV_DONTNEED);
-            got = pos;
-        }
-        if (got < min_bytes) throw std::runtime_error("short pread: got " + std::to_string(got) + " of " + std::to_string(min_bytes) + " bytes");
-        if (!j.dst) std::memcpy(j.copy_to + j.skew, target + j.skew, j.need);
-        if (j.drop_cache) ::posix_fadvise(j.fd, (off_t)j.off, (off_t)j.len, POSIX_FADV_DONTNEED);
-    }
-    void loop() {
-        Bounce bounce;
-        std::unique_lock<std::mutex> lk(m_);
-        for (;;) {
-            cv_.wait(lk, [this] { return stop_ || (active_ && jobs_ != nullptr && next_ < n_jobs_); });
-            if (stop_) return;
-            const Job j = jobs_[next_++];   // by value: wait() may release the batch while this job still runs
-            lk.unlock();
-            std::string err;
-            try { do_job(j, bounce); } catch (const std::exception& ex) { err = ex.what(); }
-            lk.lock();
-            if (!err.empty() && error_.empty()) error_ = err;
-            if (--pending_ == 0) done_cv_.notify_all();
-        }
-    }
-};
 
 struct MoeTierStats {
     uint64_t t2_hits = 0, t2_admits = 0, t3_reads = 0, t3_bytes = 0;   // tier-2 hits/admissions; experts read from tier 3
@@ -669,6 +529,7 @@ public:
     }
     ~MoeTierStore() {
         drain_io_noexcept();
+        backfill_.reset();   // its workers write into the host slots
         for (const auto& b : imported_bufs_) {
             try { if (free_imported_) free_imported_(b.first, b.second); } catch (...) {}
         }
@@ -740,6 +601,7 @@ public:
     }
     void reset() {
         drain_io_noexcept();
+        if (backfill_) backfill_->clear_noexcept();
         host_.reset();
         epoch_ = 0;
     }
@@ -806,6 +668,7 @@ public:
                 int s = -1;
                 if (count_hits) {
                     s = exclusive ? host_.take_victim_exclusive(epoch_, 0, in_l1) : host_.take_victim_lfu(epoch_, 32);
+                    if (s < 0 && backfill_ && (s = backfill_->cancel_newest()) >= 0) host_.release_hold(s);
                     if (s < 0) throw std::runtime_error("Fail-closed: every tier-2 host slot is pinned by this decode step");
                 } else {
                     const uint16_t f = host_.hit_freq(key);
@@ -949,6 +812,7 @@ public:
         const size_t experts = pending_experts_;
         const size_t bytes = pending_bytes_;
         const auto t0 = pending_t0_;
+        if (backfill_) backfill_->set_demand(false);
         try {
             if (io_using_uring_) uring_.wait(); else pool_.wait();
         } catch (...) {
@@ -961,8 +825,40 @@ public:
         }
         io_pending_ = false; io_using_uring_ = false; pending_st_ = nullptr; pending_experts_ = 0; pending_bytes_ = 0;
     }
+    // Union residency (qwen4_moe_union.hpp): asynchronous tier-3 reads that keep tier 2 the complement of VRAM.
+    void enable_backfill(int threads) { if (!backfill_) backfill_ = std::make_unique<MoeBackfill>(threads); }
+    MoeBackfill* backfill() const { return backfill_.get(); }
+    uint64_t epoch() const { return epoch_; }
+    void reset_stats() { dec_ = pre_ = pst_ = MoeTierStats{}; }
+    // Maps every finished read. Rethrows a worker's I/O error; the caller rolls the cache back.
+    void backfill_commit() {
+        if (backfill_) backfill_->reap([&](int key, int slot) { host_.release_hold(slot); host_.assign(slot, key); });
+    }
+    // Before a planner looks up `experts`: a read that is running lands first, one still queued is dropped (the demand
+    // path reads it at once).
+    void backfill_settle(int layer, const int* experts, int n) {
+        if (!backfill_ || backfill_->empty()) return;
+        for (int i = 0; i < n; ++i) {
+            const int slot = backfill_->cancel_or_wait(layer * E_ + experts[i]);
+            if (slot >= 0) host_.release_hold(slot);
+        }
+        backfill_commit();
+    }
+    // Queues the read of `key` into `slot` (unmapped, not read by any queued copy).
+    void backfill_queue(int key, int slot) {
+        std::vector<MoeReadJobDesc> jobs;
+        add_jobs(jobs, key / E_, key % E_, slot_base(slot));
+        host_.acquire_hold(slot);
+        backfill_->submit(key, slot, std::move(jobs));
+    }
+    // Unmaps `key` so its slot can take a hole. Fails for a slot this step reads.
+    int backfill_release_slot(int key) {
+        const int s = host_.lookup(key);
+        return s < 0 || host_.busy(s, epoch_) ? -1 : host_.evict_key(key);
+    }
     void drain_io_noexcept() noexcept {
         if (io_using_uring_) uring_.drain_noexcept(); else pool_.drain_noexcept();
+        if (backfill_) backfill_->set_demand(false);
         io_pending_ = false; io_using_uring_ = false; pending_st_ = nullptr; pending_experts_ = 0; pending_bytes_ = 0;
     }
     void run_decode_io(const MoeIoPlan& io, int first, int last) { if (start_decode_io(io, first, last)) finish_io(); }
@@ -1003,6 +899,7 @@ private:
     int ring_slots_;
     MoePreadPool pool_;
     MoeIoUringBackend uring_;
+    std::unique_ptr<MoeBackfill> backfill_;
     size_t slot_bytes_ = 0;
     int chunk_slots_ = kChunk;
     std::vector<int> fd_buf_, fd_dir_;
@@ -1084,6 +981,7 @@ private:
         pending_t0_ = std::chrono::steady_clock::now();
         io_pending_ = true;
         io_using_uring_ = false;
+        if (backfill_) backfill_->set_demand(true);
         try {
             if (uring_.start(io.jobs.data() + jb, je - jb)) io_using_uring_ = true;
             else pool_.start(io.jobs.data() + jb, je - jb);
@@ -1118,7 +1016,7 @@ private:
         auto probe_heap = [&](const std::string& bnote) -> bool {
             void* raw = nullptr;
             if (posix_memalign(&raw, kMoeIoAlign, len) != 0 || !raw) throw std::runtime_error("posix_memalign failed");
-            std::unique_ptr<void, decltype(&std::free)> heap(raw, &std::free);
+            std::unique_ptr<void, decltype(&xe_aligned_free)> heap(raw, &xe_aligned_free);
             ssize_t m = -1;
             do { m = ::pread(fd_dir_[row.file_idx], heap.get(), len, (off_t)(off - skew)); } while (m < 0 && errno == EINTR);
             if (m >= (ssize_t)(skew + row.per_expert)) {

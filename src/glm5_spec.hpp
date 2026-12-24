@@ -228,10 +228,13 @@ struct Glm5SpecConfig {
     std::function<bool(const float*, int, const int*, const float*, int, int&)> verify_dist;
     // Optional zero-full-vocab-D2H fast hooks (GPU multi-row argmax for greedy; GPU top-K for sampled):
     std::function<void(const std::vector<int32_t>&, int, std::vector<int>&)> forward_argmax_rows;
+    // A block drafter consumes only committed rows, including single-token backoff steps.
+    std::function<void(int, int)> commit_rows;
     std::function<int(const std::vector<int32_t>&, int)> serial_sample_fast;
     std::function<void(const std::vector<int32_t>&, int, const int*, int,
                        const std::vector<std::vector<int>>&, const std::vector<std::vector<float>>&,
                        int& out_acc, int& out_bonus)> verify_dist_fast;
+    Glm5SpecBackoff mtp_backoff{5, 4, 32};  // copied per decode, independent of the SoloSpec gate
 };
 
 namespace glm5_spec_detail {
@@ -283,7 +286,7 @@ Glm5SpecStats glm5_spec_decode(Target& target, Mtp& mtp, Pick&& pick, Emit&& emi
     // require 5 consecutive zero-accept rounds before cooling off so a healthy drafter stays active while a
     // broken 0% drafter still backs off promptly.
     Glm5SpecBackoff solo_bo;
-    Glm5SpecBackoff mtp_bo(5, 4, 32);
+    auto mtp_bo = cfg.mtp_backoff;
 
     std::vector<int32_t> hist(prompt.begin(), prompt.end());  // committed tokens 0..pos, the pending token last
     hist.push_back(gen[0]);
@@ -386,6 +389,7 @@ Glm5SpecStats glm5_spec_decode(Target& target, Mtp& mtp, Pick&& pick, Emit&& emi
                 solo->observe_step(argmax, emitted);
                 solo->observe_ms(1, ms);
             }
+            if (cfg.commit_rows) cfg.commit_rows(pos, 1);
             ++pos;
             tok = emitted;
             gen.push_back(emitted);
@@ -471,6 +475,7 @@ Glm5SpecStats glm5_spec_decode(Target& target, Mtp& mtp, Pick&& pick, Emit&& emi
         const int next_pos = pos + emitted;
         tok = gen.back();
         if (next_pos < pos + k + 1) target.rollback(next_pos);
+        if (cfg.commit_rows) cfg.commit_rows(pos, emitted);
         pos = next_pos;
 
         if (solo) {
@@ -479,20 +484,22 @@ Glm5SpecStats glm5_spec_decode(Target& target, Mtp& mtp, Pick&& pick, Emit&& emi
             solo->observe_ms(1 + k, verify_ms);
             if (!use_solo) solo->observe_alt(emitted, mtp_ms + verify_ms);
         }
+        // Never count verified drafts that were rolled back past an early stop (non-EOS stop, client abort, max_tokens).
+        const int committed_acc = std::min(acc, emitted);
         ++st.rounds;
         st.drafted += k;
-        st.accepted += acc;
+        st.accepted += committed_acc;
         st.verify_rows += 1 + k;
         if (use_solo) {
             ++st.solo_rounds;
             st.solo_drafted += k;
-            st.solo_accepted += acc;
-            solo_bo.on_round(acc);
+            st.solo_accepted += committed_acc;
+            solo_bo.on_round(committed_acc);
         } else {
             ++st.mtp_rounds;
         }
         if (!m.empty()) {
-            const int graded = std::min(acc, (int)m.size());
+            const int graded = std::min(committed_acc, (int)m.size());
             st.mtp_drafted += (long long)m.size();
             st.mtp_accepted += graded;
             mtp_bo.on_round(graded);

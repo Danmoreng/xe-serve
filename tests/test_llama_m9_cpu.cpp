@@ -17,6 +17,7 @@
 #include <cstring>
 #include <fstream>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -36,6 +37,11 @@ struct FakeKvDev {
     std::vector<std::vector<uint8_t>> data;
     std::vector<uint8_t> row_bytes;
     int flushes = 0;
+    bool throw_on_second_read = false;
+    bool flush_fail_once = false;
+    int reads = 0;
+    uint8_t* retained_dst = nullptr;
+    uint8_t retained_marker = 0;
 
     explicit FakeKvDev(const LlamaT2Identity& identity, int slot_count = 1)
         : id(identity), slots(slot_count) {
@@ -52,6 +58,9 @@ struct FakeKvDev {
     }
     void read_rows(int layer, int plane, int slot, int pos0, int rows, uint8_t* dst) {
         if (row_bytes[(size_t)plane] == 0) return;
+        ++reads;
+        if (throw_on_second_read && reads == 1) retained_dst = dst;
+        if (throw_on_second_read && reads == 2) throw std::runtime_error("injected llama read failure");
         const auto& buf = data[(size_t)layer * 4 + plane];
         const size_t off = offset(layer, plane, slot, pos0);
         std::memcpy(dst, buf.data() + off, (size_t)rows * row_bytes[(size_t)plane]);
@@ -62,7 +71,14 @@ struct FakeKvDev {
         const size_t off = offset(layer, plane, slot, pos0);
         std::memcpy(buf.data() + off, src, (size_t)rows * row_bytes[(size_t)plane]);
     }
-    void flush() { ++flushes; }
+    void flush() {
+        ++flushes;
+        if (retained_dst) { *retained_dst = 0xA5u; retained_marker = *retained_dst; }
+        if (flush_fail_once) {
+            flush_fail_once = false;
+            throw std::runtime_error("injected llama flush failure");
+        }
+    }
 
     void fill_slot(int slot, uint32_t seed) {
         for (uint32_t l = 0; l < id.num_layers; ++l) {
@@ -211,6 +227,61 @@ static void test_capture_restore_and_cow() {
     CHECK(!tight.capture(dev, toks, 0));
     CHECK(tight.num_entries() == 0 && tight.stats().capture_refusals == 1);
     CHECK(dev.flushes == flushes_before);
+}
+
+static void test_capture_dma_failure_safety() {
+    const auto id = tiny_identity();
+    const auto toks = token_seq(2048);
+
+    // A read enqueue throws after an earlier read was queued: capture must still drain once before the
+    // temporary host blocks can be released, then publish nothing and admit a clean retry.
+    {
+        FakeKvDev dev(id, 1);
+        LlamaPrefixCache cache(id, 8ULL << 20);
+        dev.throw_on_second_read = true;
+        bool saw_read_error = false;
+        try {
+            (void)cache.capture(dev, toks, 0);
+        } catch (const std::runtime_error& e) {
+            saw_read_error = std::string(e.what()) == "injected llama read failure";
+        }
+        CHECK(saw_read_error);
+        CHECK(dev.flushes == 1);
+        CHECK(dev.retained_dst != nullptr && dev.retained_marker == 0xA5u);
+        CHECK(cache.num_entries() == 0);
+        dev.throw_on_second_read = false;
+        dev.retained_dst = nullptr;
+        dev.retained_marker = 0;
+        CHECK(cache.capture(dev, toks, 0));
+        CHECK(cache.num_entries() == 1);
+    }
+
+    // A transient first flush failure is retried inside the capture guard; when the retry succeeds the
+    // original flush exception escapes, nothing is published, and a later capture succeeds.
+    {
+        FakeKvDev dev(id, 1);
+        LlamaPrefixCache cache(id, 8ULL << 20);
+        dev.flush_fail_once = true;
+        bool saw_flush_error = false;
+        try {
+            (void)cache.capture(dev, toks, 0);
+        } catch (const std::runtime_error& e) {
+            saw_flush_error = std::string(e.what()) == "injected llama flush failure";
+        }
+        CHECK(saw_flush_error);
+        CHECK(dev.flushes == 2);
+        CHECK(cache.num_entries() == 0);
+        CHECK(cache.capture(dev, toks, 0));
+        CHECK(cache.num_entries() == 1);
+    }
+
+    // Normal capture keeps exactly one flush.
+    {
+        FakeKvDev dev(id, 1);
+        LlamaPrefixCache cache(id, 8ULL << 20);
+        CHECK(cache.capture(dev, toks, 0));
+        CHECK(dev.flushes == 1);
+    }
 }
 
 static void test_checksum_refusal_and_no_writes() {
@@ -389,6 +460,7 @@ static void test_source_contracts() {
 int main() {
     test_budget_and_chunk_helpers();
     test_capture_restore_and_cow();
+    test_capture_dma_failure_safety();
     test_checksum_refusal_and_no_writes();
     test_lru_eviction_and_shared_lifetime();
     test_int8_scale_planes();

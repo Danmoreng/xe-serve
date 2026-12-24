@@ -4,6 +4,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -37,10 +38,12 @@ inline LineageBreakpoints plan_lineage_breakpoints(const std::vector<int>& promp
     const int n = (int)prompt.size();
     if (n < 2) return bp;
 
-    // System+tools boundary: only split if large enough to be worth a segment boundary.
+    // System+tools boundary: split whenever the suffix leaves at least one token to evaluate.
+    // A short user turn still benefits: the next session restores the system snapshot instead of
+    // re-prefilling it.
     if (system_prefix_tokens > matched_len &&
         system_prefix_tokens >= 1024 &&
-        n - system_prefix_tokens >= 256) {
+        n - system_prefix_tokens >= 1) {
         bp.system_pos = system_prefix_tokens;
     }
 
@@ -94,7 +97,7 @@ public:
 
     bool enabled() const { return enabled_; }
     uint64_t max_bytes() const { return max_bytes_; }
-    uint64_t cur_bytes() const { return cur_bytes_; }
+    uint64_t cur_bytes() const { return byte_counter().load(std::memory_order_relaxed); }
     size_t num_checkpoints() const { return checkpoints_.size(); }
     bool live_valid() const { return live_valid_; }
     int live_len() const { return (int)live_tokens_.size(); }
@@ -112,17 +115,60 @@ public:
         return i;
     }
 
-    // Tokens match_and_prepare() could reuse, without changing anything.
-    int reusable_len(const std::vector<int>& prompt) const {
-        if (!enabled_) return 0;
-        const int n = (int)prompt.size();
-        const int live = (int)live_tokens_.size();
-        if (live_valid_ && live > 0 && live < n && lcp_len(live_tokens_, prompt, live) == live) return live;
-        for (size_t i = checkpoints_.size(); i-- > 0;) {
-            const int len = (int)checkpoints_[i].tokens.size();
-            if (len < n && lcp_len(checkpoints_[i].tokens, prompt, len) == len) return len;
+    // One conversation: its checkpoints and the live tokens. LineageParkingLot moves it out of the cache and back.
+    struct Entry {
+        std::vector<int> tokens;
+        bool has_spec = false;
+        uint64_t bytes = 0;
+        SnapshotT snap;
+    };
+    struct Lineage {
+        std::vector<Entry> checkpoints;
+        std::vector<int> live_tokens;
+        bool live_has_spec = false;
+        bool live_valid = false;
+        uint64_t bytes() const {
+            uint64_t b = 0;
+            for (const auto& c : checkpoints) b += c.bytes;
+            return b;
         }
-        return 0;
+        int reusable_len(const std::vector<int>& prompt, bool need_spec) const {
+            return LineagePrefixCache::longest_reusable(checkpoints, live_tokens, live_valid && (!need_spec || live_has_spec),
+                                                        prompt, need_spec);
+        }
+    };
+
+    // Moves the whole lineage out and leaves the cache empty.
+    Lineage take_lineage() {
+        Lineage l{std::move(checkpoints_), std::move(live_tokens_), live_has_spec_, live_valid_};
+        clear();
+        return l;
+    }
+    void put_lineage(Lineage l) {
+        clear();
+        if (!enabled_) return;
+        checkpoints_ = std::move(l.checkpoints);
+        live_tokens_ = std::move(l.live_tokens);
+        live_has_spec_ = l.live_has_spec;
+        live_valid_ = l.live_valid;
+        uint64_t b = 0;
+        for (const auto& c : checkpoints_) b += c.bytes;
+        byte_counter().store(b, std::memory_order_relaxed);
+    }
+    // Copy of the checkpoints of at most `max_len` tokens: the part another conversation shares with this one.
+    Lineage shared_prefix(int max_len) const {
+        Lineage l;
+        for (const auto& c : checkpoints_)
+            if ((int)c.tokens.size() <= max_len) l.checkpoints.push_back(c);
+        return l;
+    }
+    const std::vector<int>& live_tokens() const { return live_tokens_; }
+    bool live_has_spec() const { return live_has_spec_; }
+
+    // Tokens match_and_prepare() could reuse, without changing anything.
+    int reusable_len(const std::vector<int>& prompt, bool need_spec = false) const {
+        return enabled_ ? longest_reusable(checkpoints_, live_tokens_, live_valid_ && (!need_spec || live_has_spec_),
+                                           prompt, need_spec) : 0;
     }
 
     // Longest sequence held here: what a prompt that does not continue it would push out.
@@ -219,15 +265,15 @@ public:
 
         // Enforce checkpoint count & byte budget; prefer keeping the earliest (system) checkpoint when evicting.
         while (!checkpoints_.empty() &&
-               (checkpoints_.size() >= max_checkpoints_ || cur_bytes_ + bytes > max_bytes_)) {
+               (checkpoints_.size() >= max_checkpoints_ || cur_bytes() + bytes > max_bytes_)) {
             const size_t victim = (checkpoints_.size() >= 2) ? 1 : 0;
-            cur_bytes_ -= checkpoints_[victim].bytes;
+            byte_counter().fetch_sub(checkpoints_[victim].bytes, std::memory_order_relaxed);
             checkpoints_.erase(checkpoints_.begin() + (ptrdiff_t)victim);
         }
-        if (cur_bytes_ + bytes > max_bytes_) return false;
+        if (cur_bytes() + bytes > max_bytes_) return false;
 
         checkpoints_.push_back(Entry{tokens_prefix, has_spec, bytes, std::move(snap)});
-        cur_bytes_ += bytes;
+        byte_counter().fetch_add(bytes, std::memory_order_relaxed);
         return true;
     }
 
@@ -243,7 +289,7 @@ public:
             ++keep;
         }
         while (checkpoints_.size() > keep) {
-            cur_bytes_ -= checkpoints_.back().bytes;
+            byte_counter().fetch_sub(checkpoints_.back().bytes, std::memory_order_relaxed);
             checkpoints_.pop_back();
         }
         live_tokens_ = std::move(tokens);
@@ -256,23 +302,31 @@ public:
 
     void clear() {
         checkpoints_.clear();
-        cur_bytes_ = 0;
+        byte_counter().store(0, std::memory_order_relaxed);
         live_tokens_.clear();
         live_has_spec_ = false;
         live_valid_ = false;
     }
 
 private:
-    struct Entry {
-        std::vector<int> tokens;
-        bool has_spec = false;
-        uint64_t bytes = 0;
-        SnapshotT snap;
-    };
+    // Same rule as match_and_prepare(): the live tokens first, then the deepest checkpoint that is a strict prefix.
+    static int longest_reusable(const std::vector<Entry>& checkpoints, const std::vector<int>& live, bool live_ok,
+                                const std::vector<int>& prompt, bool need_spec) {
+        const int n = (int)prompt.size(), n_live = (int)live.size();
+        if (live_ok && n_live > 0 && n_live < n && lcp_len(live, prompt, n_live) == n_live) return n_live;
+        for (size_t i = checkpoints.size(); i-- > 0;) {
+            const int len = (int)checkpoints[i].tokens.size();
+            if ((!need_spec || checkpoints[i].has_spec) && len < n && lcp_len(checkpoints[i].tokens, prompt, len) == len)
+                return len;
+        }
+        return 0;
+    }
+
+    std::atomic_ref<uint64_t> byte_counter() const noexcept { return std::atomic_ref<uint64_t>(cur_bytes_); }
 
     void truncate_after(int max_len) {
         while (!checkpoints_.empty() && (int)checkpoints_.back().tokens.size() > max_len) {
-            cur_bytes_ -= checkpoints_.back().bytes;
+            byte_counter().fetch_sub(checkpoints_.back().bytes, std::memory_order_relaxed);
             checkpoints_.pop_back();
         }
     }
@@ -280,7 +334,8 @@ private:
     bool enabled_ = true;
     uint64_t max_bytes_ = 512ULL << 20;
     size_t max_checkpoints_ = 4;
-    uint64_t cur_bytes_ = 0;
+    // Only this gauge is thread-safe for concurrent readers; the owner remains the sole writer of the cache.
+    alignas(std::atomic_ref<uint64_t>::required_alignment) mutable uint64_t cur_bytes_ = 0;
     std::vector<Entry> checkpoints_;
     std::vector<int> live_tokens_;
     bool live_has_spec_ = false;

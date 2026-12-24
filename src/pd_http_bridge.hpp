@@ -430,6 +430,14 @@ private:
         std::atomic<bool> done{false};
     };
 
+    // Admission-time reap: refuse to scan or admit once stop was requested, so a connection
+    // accepted concurrently with shutdown is closed instead of being assigned a worker.
+    bool reap_for_admission_locked(std::vector<std::unique_ptr<WorkerSlot>>& out) {
+        if (stopping_.load(std::memory_order_acquire)) return false;
+        reap_finished_workers_locked(out);
+        return true;
+    }
+
     void reap_finished_workers_locked(std::vector<std::unique_ptr<WorkerSlot>>& out) {
         for (auto it = workers_.begin(); it != workers_.end();) {
             if (!*it || (*it)->done.load(std::memory_order_acquire)) {
@@ -464,8 +472,7 @@ private:
             accepted_connections_.fetch_add(1, std::memory_order_relaxed);
             {
                 std::lock_guard<std::mutex> lk(mu_);
-                reap_finished_workers_locked(reaped);
-                if (stopping_.load(std::memory_order_acquire)) { ::close(cfd); break; }
+                if (!reap_for_admission_locked(reaped)) { ::close(cfd); break; }
                 if (active_workers_ >= cfg_.max_concurrent_workers) {
                     detail::set_sock_timeouts(cfd, 1000);
                     (void)detail::send_http_error(cfd, 503, "Service Unavailable", "PD worker saturated");

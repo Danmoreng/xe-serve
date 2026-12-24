@@ -241,6 +241,23 @@ int main(int argc, char** argv) {
     std::string rendered_off = tok.apply_chat_template("nemochonk", {{"user", "Hi"}}, off_opt);
     assert(rendered_off.ends_with("[INST]Hi[/INST][THINK][/THINK]"));
 
+    // 3c. tool_choice=required: final user turn carries the forced-call note, prompt opens [TOOL_CALLS].
+    ChatTemplateOptions req_opt;
+    req_opt.add_generation_prompt = true;
+    req_opt.enable_thinking = false;
+    req_opt.effort = ThinkEffort::Off;
+    req_opt.tools_json = {R"({"type": "function", "function": {"name": "get_weather", "parameters": {}}})"};
+    req_opt.tool_choice_mode = "required";
+    const std::string rendered_req =
+        tok.apply_chat_template("nemochonk", {{"user", "Tell me about Madrid."}}, req_opt);
+    const std::string expected_req =
+        "<s>"
+        R"([AVAILABLE_TOOLS][{"type": "function", "function": {"name": "get_weather", "parameters": {}}}][/AVAILABLE_TOOLS])"
+        R"([MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS])"
+        "[INST]Tell me about Madrid.\n\nYou MUST call at least one of the provided functions in your response.[/INST]"
+        "[TOOL_CALLS]";
+    assert(rendered_req == expected_req);
+
     // 4. ReasoningSplitter with [THINK] / [/THINK] (and verify special-token decode preserves tags for HTTP splitter)
     assert(tok.is_special_token(34) && tok.decode_token_raw(34) == "[THINK]");
     assert(tok.is_special_token(35) && tok.decode_token_raw(35) == "[/THINK]");

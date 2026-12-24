@@ -12,9 +12,11 @@
 #include "safetensors.hpp"
 #include "sampler.hpp"
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
-#include <string>
 #include <memory>
+#include <stdexcept>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -69,6 +71,13 @@ inline int gemma4_moe_lfu_victim(const std::vector<uint64_t>& stamp, const std::
         if (best < 0 || gemma4_moe_lfu_colder(s, best, stamp, expert_of, freq)) best = s;
     }
     return best;
+}
+
+inline int gemma4_moe_cache_slots(int requested, int experts, int num_slots, uint64_t free_bytes, uint64_t bytes_per_expert) {
+    const int k = requested ? requested : (int)std::min<uint64_t>(experts, free_bytes / bytes_per_expert);
+    if (num_slots > 1 && k < experts)
+        throw std::runtime_error("Fail-closed: Gemma-4 partial MoE cache requires --max-concurrent 1; multi-slot decode needs all experts resident");
+    return k;
 }
 
 // Split-K partial scratch only needs the split count of the deepest bucket reachable up to max_seq (sliding layers
@@ -156,6 +165,25 @@ struct Gemma4LayerWeights {
     int kv_cap = 0;
     int ring_cap = 0; // >0 for sliding ring buffer, 0 for linear full cache
 };
+
+template<class Engine>
+inline void gemma4_prepare_ple(Engine& e, int M) {
+    const int H = e.cfg_.hidden_size;
+    const int width = e.cfg_.num_layers * e.cfg_.per_layer_input;
+    e.launch_ple_project(e.d_hidden_, e.ple_model_projection_, e.d_ple_projected_, M, H, width,
+                         1.0f / std::sqrt((float)H));
+    if (e.ple_dtype_ == Gemma4PleDtype::Int8) {
+        e.l0_.launch(e.k_ple_inputs_i8_, (uint32_t)e.cfg_.num_layers, (uint32_t)M, 1, 256, 1, 1,
+                     e.d_ple_projected_, e.ple_projection_norm_, e.ple_embeddings_[0], e.ple_embeddings_[1],
+                     e.ple_scales_[0], e.ple_scales_[1], e.d_tok_ids_,
+                     e.d_ple_inputs_, e.cfg_.num_layers, e.cfg_.vocab_size / 2, e.cfg_.rms_norm_eps);
+    } else {
+        e.l0_.launch(e.k_ple_inputs_, (uint32_t)e.cfg_.num_layers, (uint32_t)M, 1, 256, 1, 1,
+                     e.d_ple_projected_, e.ple_projection_norm_, e.ple_embeddings_[0], e.ple_embeddings_[1],
+                     e.d_tok_ids_, e.d_ple_inputs_, e.cfg_.num_layers, e.cfg_.vocab_size / 2,
+                     e.cfg_.rms_norm_eps);
+    }
+}
 
 class Gemma4Engine {
 public:
@@ -487,7 +515,7 @@ public:
     // (the prefix Tier-1 already holds). Returns {0, 0} when nothing was restored.
     Gemma4T2Hit t2_restore(const std::vector<int>& prompt, int min_len);
     // Snapshots the KV of positions [0, tokens.size()) right after `tokens` were prefilled.
-    void t2_capture(const std::vector<int>& tokens);
+    void t2_capture(const std::vector<int>& tokens, bool dflash_ready = false);
 
     Gemma4Engine(L0Runtime& l0, const std::string& kernel_dir, const std::string& model_dir,
                  int max_seq = 32768, KvDtype kv_dtype = KvDtype::BF16,

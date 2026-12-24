@@ -227,7 +227,7 @@ int main() {
           "launcher fail-closed: --vision-residency next to --no-vision is rejected");
     // An explicit --max-seq skips the sizing step, so these two must be caught by the argument checks alone.
     check(throws_saying({"claude", "--model", g_model_dir, "--dry-run", "--port", p, "--max-seq", "4096", "--vision-residency", "nvme"},
-                        "--vision-residency must be auto, vram or ram (got 'nvme')").empty(),
+                        "--vision-residency must be auto, vram, ram or cpu (got 'nvme')").empty(),
           "launcher fail-closed: an unknown value is rejected");
     check(throws_saying({"claude", "--model", g_model_dir, "--dry-run", "--port", p, "--vision-residency"},
                         "Missing value for --vision-residency").empty(), "launcher fail-closed: a missing value is rejected");
@@ -238,7 +238,7 @@ int main() {
     check(!env_ignored.threw && env_ignored.rc == 0, "launcher: a bad environment value is ignored without vision weights");
     const Captured env_bad = run_agent({"claude", "--model", g_model_dir, "--dry-run", "--port", p}, kFakeVram);
     ::unsetenv("XE_VISION_RESIDENCY");
-    check(env_bad.threw && env_bad.error.find("XE_VISION_RESIDENCY must be auto, vram or ram (got 'nvme')") != std::string::npos,
+    check(env_bad.threw && env_bad.error.find("XE_VISION_RESIDENCY must be auto, vram, ram or cpu (got 'nvme')") != std::string::npos,
           "launcher fail-closed: a bad environment value is rejected with vision weights");
     ::setenv("XE_VISION_RESIDENCY", "ram", 1);
     const Captured flag_wins = run_agent({"claude", "--model", g_model_dir, "--dry-run", "--port", p, "--vision-residency", "vram"}, kFakeVram);

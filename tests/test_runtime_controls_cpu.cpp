@@ -11,8 +11,10 @@
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 #include <fcntl.h>
@@ -66,6 +68,112 @@ void test_pin_budget() {
     for (auto& th : threads) th.join();
     assert(!bad.load(std::memory_order_relaxed));
     assert(budget.used() == 0);
+}
+
+void test_pin_budget_headroom_override() {
+    constexpr uint64_t mib = 1ULL << 20;
+    constexpr uint64_t gib = 1ULL << 30;
+    constexpr uint64_t def = xe2::HostPinBudget::headroom;
+    static_assert(def == 4ULL << 30, "default headroom stays 4 GiB");
+
+    // Default / empty / valid string parsing.
+    assert(xe2::parse_host_pin_headroom_bytes(nullptr) == def);
+    assert(xe2::parse_host_pin_headroom_bytes("") == def);
+    assert(xe2::parse_host_pin_headroom_bytes("0") == 0);
+    assert(xe2::parse_host_pin_headroom_bytes("1024") == 1024 * mib);
+    assert(xe2::parse_host_pin_headroom_bytes("4096") == 4096 * mib);
+    assert(xe2::parse_host_pin_headroom_bytes("65536") == 65536 * mib);
+
+    // Invalid / negative / out-of-range values fail closed to 4096 MiB default.
+    assert(xe2::parse_host_pin_headroom_bytes("-1") == def);
+    assert(xe2::parse_host_pin_headroom_bytes("-4096") == def);
+    assert(xe2::parse_host_pin_headroom_bytes("+1024") == def);
+    assert(xe2::parse_host_pin_headroom_bytes("65537") == def);
+    assert(xe2::parse_host_pin_headroom_bytes("99999999999999999999999999") == def);
+    assert(xe2::parse_host_pin_headroom_bytes("abc") == def);
+    assert(xe2::parse_host_pin_headroom_bytes("1024mb") == def);
+    assert(xe2::parse_host_pin_headroom_bytes(" 1024") == def);
+    assert(xe2::parse_host_pin_headroom_bytes("1024 ") == def);
+    assert(xe2::parse_host_pin_headroom_bytes("0x400") == def);
+
+    // Custom headroom enforced for both total and current MemAvailable bounds.
+    xe2::HostPinBudget lowered(8 * gib, 1 * gib);
+    assert(lowered.headroom_bytes() == 1 * gib);
+    assert(lowered.remaining() == 7 * gib);
+    assert(lowered.try_acquire(6 * gib, 8 * gib));
+    assert(lowered.remaining() == 1 * gib);
+    assert(!lowered.try_acquire(1 * gib + 1, 8 * gib));
+    assert(!lowered.try_acquire(1 * gib, 1 * gib + 512 * mib));
+    assert(lowered.try_acquire(512 * mib, 1 * gib + 512 * mib));
+    lowered.release(6 * gib + 512 * mib);
+    assert(lowered.used() == 0);
+
+    // Zero headroom allows pinning up to full MemAvailable.
+    xe2::HostPinBudget zero_floor(4 * gib, 0);
+    assert(zero_floor.headroom_bytes() == 0);
+    assert(zero_floor.remaining() == 4 * gib);
+    assert(zero_floor.try_acquire(4 * gib, 4 * gib));
+    assert(!zero_floor.try_acquire(1, 4 * gib));
+    zero_floor.release(4 * gib);
+
+    // Env variable integration + process() singleton override.
+    const char* prev_env = std::getenv("XE_HOST_PIN_HEADROOM_MB");
+    const std::string saved_env = prev_env ? std::string(prev_env) : std::string();
+    const bool had_env = prev_env != nullptr;
+
+    assert(::unsetenv("XE_HOST_PIN_HEADROOM_MB") == 0);
+    assert(xe2::parse_host_pin_headroom_bytes() == def);
+    assert(::setenv("XE_HOST_PIN_HEADROOM_MB", "bad", 1) == 0);
+    assert(xe2::parse_host_pin_headroom_bytes() == def);
+    assert(::setenv("XE_HOST_PIN_HEADROOM_MB", "1536", 1) == 0);
+    assert(xe2::parse_host_pin_headroom_bytes() == 1536 * mib);
+    assert(xe2::HostPinBudget::process().headroom_bytes() == 1536 * mib);
+
+    if (had_env) {
+        assert(::setenv("XE_HOST_PIN_HEADROOM_MB", saved_env.c_str(), 1) == 0);
+    } else {
+        assert(::unsetenv("XE_HOST_PIN_HEADROOM_MB") == 0);
+    }
+}
+
+void test_pin_budget_uma_default() {
+    constexpr uint64_t mib = 1ULL << 20;
+    constexpr uint64_t gib = 1ULL << 30;
+    static_assert(xe2::HostPinBudget::uma_headroom == 1024 * mib, "UMA default headroom is 1024 MiB");
+
+    assert(!xe2::is_host_pin_headroom_env_set(nullptr));
+    assert(!xe2::is_host_pin_headroom_env_set(""));
+    assert(xe2::is_host_pin_headroom_env_set("4096"));
+    assert(xe2::is_host_pin_headroom_env_set("0"));
+    assert(xe2::is_host_pin_headroom_env_set("bad"));
+
+    // Simulate a UMA laptop: 20 GiB MemAvailable at startup, then GPU weights reduce it to 3.5 GiB.
+    xe2::HostPinBudget uma(20 * gib, xe2::HostPinBudget::headroom, /*explicit_headroom=*/false);
+    const uint64_t tiny_alloc = (1536ULL << 10); // 1.5 MiB
+    const uint64_t avail_after_weights = 3 * gib + 512 * mib;
+    assert(!uma.try_acquire(tiny_alloc, avail_after_weights));
+    assert(uma.used() == 0);
+
+    // Lowering the unconfigured default headroom for UMA unblocks the 1.5 MiB alloc while keeping a 1 GiB floor.
+    assert(uma.apply_uma_default());
+    assert(!uma.apply_uma_default()); // idempotent
+    assert(uma.headroom_bytes() == xe2::HostPinBudget::uma_headroom);
+    assert(uma.remaining() == 19 * gib);
+    assert(uma.try_acquire(tiny_alloc, avail_after_weights));
+    assert(uma.used() == tiny_alloc);
+    assert(!uma.try_acquire(3 * gib, avail_after_weights));
+    uma.release(tiny_alloc);
+    assert(uma.used() == 0);
+
+    // An explicit XE_HOST_PIN_HEADROOM_MB override (even 4096 or 512 MiB) is never overwritten by UMA mode.
+    xe2::HostPinBudget explicit_high(20 * gib, 4 * gib, /*explicit_headroom=*/true);
+    assert(!explicit_high.apply_uma_default());
+    assert(explicit_high.headroom_bytes() == 4 * gib);
+    assert(!explicit_high.try_acquire(tiny_alloc, avail_after_weights));
+
+    xe2::HostPinBudget explicit_low(20 * gib, 512 * mib, /*explicit_headroom=*/true);
+    assert(!explicit_low.apply_uma_default());
+    assert(explicit_low.headroom_bytes() == 512 * mib);
 }
 
 void test_gate_strict_fifo() {
@@ -179,6 +287,10 @@ int main() {
     std::puts("PASS: SIGINT and SIGTERM set and reset the shared serve stop flag");
     test_pin_budget();
     std::puts("PASS: host pin budget enforces total/current headroom, concurrency, and refusal rollback");
+    test_pin_budget_headroom_override();
+    std::puts("PASS: host pin budget XE_HOST_PIN_HEADROOM_MB override parses fail-closed and enforces custom headroom");
+    test_pin_budget_uma_default();
+    std::puts("PASS: host pin budget lowers unconfigured headroom to 1024 MiB on UMA and preserves explicit overrides");
     test_gate_strict_fifo();
     std::puts("PASS: GPU request gate is strict FIFO and non-serialized requests bypass it");
     test_gate_aborted_waiter_advances();

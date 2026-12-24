@@ -37,6 +37,7 @@
 #include "qwen4_ep.hpp"
 #include "qwen4_pp_split.hpp"
 #include "qwen4_prefix_cache.hpp"
+#include "qwen4_prefix_upload_runs.hpp"
 #include "qwen4_tp_int8.hpp"
 #include "qwen4_step_graph.hpp"
 #include "qwen4_tp_pipeline.hpp"
@@ -341,7 +342,6 @@ class Qwen4DFlash2Drafter;
 // A prefix snapshot on its way into an admitted slot. The worker owns copies and error until state leaves Busy; entry keeps the sources alive.
 struct Q4PrefixUpload {
     enum : int { Busy, Done, Failed, Undrained };
-    struct Copy { uint8_t* dst; const uint8_t* src; size_t bytes; };
     // Shared wake handle installed by the scheduler; the worker notifies without retaining a raw scheduler pointer.
     struct Notifier {
         std::mutex mu;
@@ -350,7 +350,7 @@ struct Q4PrefixUpload {
         std::function<void()> on_done;
     };
     std::shared_ptr<const Q4PrefixEntry> entry;
-    std::vector<Copy> copies;
+    std::vector<Q4UploadCopy> copies;
     std::atomic<int> state{Busy};
     std::exception_ptr error;
     std::shared_ptr<Notifier> notifier;
@@ -415,6 +415,8 @@ public:
     size_t mid_slots_ = 0;             // capacity of d_mid_o_ / d_mid_ml_ in (row, head, split) slots
     bool kv_unified_ = false;          // Hardware-MMU unified paged KV pool (--kv-unified, RFC #25)
     bool kv_zc_enabled_ = false;       // Zero-copy shared-prefix paged KV block table (XE_KV_ZEROCOPY_PREFIX=1)
+    bool kv_host_stream_ = false;      // Host-RAM cold-KV streaming (--kv-resident / XE_KV_HOST_RESIDENT_TOKENS)
+    int  kv_resident_blocks_ = 0;      // Max QSA KV blocks (1024 tok each) kept resident in VRAM
     std::unique_ptr<Q4ZcKvState> zc_;  // Allocated only when kv_zc_enabled_ is true
     size_t kv_pool_bytes_ = 0;         // Explicit physical KV pool budget in bytes (0 = auto from free VRAM)
     std::vector<KvRangeShape> kv_slot_shapes_; // one slot's pooled ranges on this rank, in slot_kv_range_ids order
@@ -1394,13 +1396,25 @@ public:
     };
     struct MoeWave { int rows0 = 0, rows1 = 0, tiles0 = 0, tiles1 = 0, fence = -1; std::vector<MoeLoad> loads; };
     struct MoeStats {
-        uint64_t hits = 0, misses = 0;           // unique (layer, step, expert) lookups
+        std::atomic<uint64_t> hits{0}, misses{0};           // unique (layer, step, expert) lookups
         uint64_t dec_steps = 0, dec_tokens = 0;  // decode / verify steps (M <= max_decode_batch_) seen by layer 0
-        uint64_t pre_hits = 0, pre_misses = 0, pre_waves = 0, pre_chunks = 0;
+        std::atomic<uint64_t> pre_hits{0}, pre_misses{0};
+        uint64_t pre_waves = 0, pre_chunks = 0;
         uint64_t bytes_h2d = 0, bytes_h2d_pre = 0; // all copies / the prefill share
         double   stage_ms = 0.0, route_ms = 0.0; // planning+copy issue; router D2H wait (decode+prefill)
         double   route_dec_ms = 0.0, route_plan_ms = 0.0, route_issue_ms = 0.0, route_slot_h2d_ms = 0.0; // decode breakdown
         uint64_t route_syncs = 0, route_overlapped = 0, copy_cmds = 0;
+
+        void reset() noexcept {
+            hits.store(0, std::memory_order_relaxed);
+            misses.store(0, std::memory_order_relaxed);
+            pre_hits.store(0, std::memory_order_relaxed);
+            pre_misses.store(0, std::memory_order_relaxed);
+            dec_steps = dec_tokens = pre_waves = pre_chunks = 0;
+            bytes_h2d = bytes_h2d_pre = 0;
+            stage_ms = route_ms = route_dec_ms = route_plan_ms = route_issue_ms = route_slot_h2d_ms = 0.0;
+            route_syncs = route_overlapped = copy_cmds = 0;
+        }
     };
     // MoE cache state (moe_slots_ == 0: every expert resident)
     MoeCacheOptions moe_opt_;
@@ -1460,7 +1474,8 @@ public:
     int*  h_moe_nt_ = nullptr;            // pinned [64] prefill: tiles per wave
     std::vector<MoeWave> moe_waves_;
     MoeRouteDump moe_route_dump_;         // XE_MOE_ROUTE_DUMP=<path>: router ids per decode step and layer (off: one bool test per layer)
-    // --moe-kv-lend: class 0's slab is elastic; the lender sizes the slots borrowed from the unified KV pool.
+    // --moe-kv-lend: the slab of class moe_lend_class_ is elastic; the lender sizes the slots borrowed from the unified KV pool.
+    size_t moe_lend_class_ = 0;               // residency class with the most layers (moe_lend_class_index)
     std::optional<MoeLendGeometry> moe_lend_geom_;
     std::unique_ptr<MoeKvLender> moe_lend_;   // built at the first forward call, once the KV pool cap is final
     // --moe-hot-profile: router counts, saved on shutdown and every kMoeHotSaveSeconds; warm start + tier-2 pre-staging at init.
@@ -1602,6 +1617,11 @@ public:
     void attach_loop_adapter(const std::string& kernel_dir, const std::string& loop_dir, int loop_depth);
     void warmup_graphs(int max_verify_m, bool include_topk);
     bool has_loop_adapter() const { return loop_.enabled; }
+    struct MoeMetrics {
+        uint64_t decode_hits = 0, decode_misses = 0, prefill_hits = 0, prefill_misses = 0;
+        uint64_t active_slots = 0, total_slots = 0;
+    };
+    MoeMetrics moe_metrics_snapshot() const noexcept;
     int loop_depth() const { return loop_.num_passes; }
     const std::string& loop_sha256() const { return loop_.sha256; }
     bool loop_zero_gates() const { return loop_.zero_gates; }
@@ -1916,6 +1936,9 @@ private:
     void moe_kv_lend_reclaim(uint64_t need_chunks);
     void moe_hot_init(const std::vector<std::string>& layer_sigs);
     void moe_hot_save(const char* when) noexcept;
+    void moe_union_init(const std::vector<int32_t>& ranked);
+    void moe_union_tick(bool prefill);
+    void moe_union_make_room(int layer, const MoePrefillPlan& plan);
     bool moe_canary(std::string& why);
     void moe_cache_prefill(const Q4LayerWeights& lw, void* x, int M, int I, bool use_t128);
     bool try_launch_exl3_moe_wave_i8u8(const Q4LayerWeights& lw, void* x, void* slot_ids,

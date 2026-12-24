@@ -3,16 +3,57 @@
 
 #include <algorithm>
 #include "l0_runtime.hpp"
+#include "platform_compat.hpp"
+#include "l0_module_path.hpp"
 #include "env_num.hpp"
 #include "host_pin_budget.hpp"
 #include "vram_reserve.hpp"
 #include "spin_wait.hpp"
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 
 namespace xe2 {
+
+// Ensure Intel NEO/IGC persistent on-disk compiler cache is enabled (without overriding explicit user
+// env vars) so 2nd-boot portable SPIR-V JIT on LNL/PTL iGPUs and --force-spirv runs is fast.
+static void ensure_neo_shader_cache_env() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        const char* persist_env = std::getenv("NEO_CACHE_PERSISTENT");
+        if (persist_env != nullptr && persist_env[0] == '0' && persist_env[1] == '\0') {
+            return;
+        }
+        if (persist_env == nullptr) {
+            ::setenv("NEO_CACHE_PERSISTENT", "1", 0);
+        }
+        if (std::getenv("NEO_CACHE_DIR") == nullptr) {
+            const char* xdg = std::getenv("XDG_CACHE_HOME");
+            const char* home = std::getenv("HOME");
+#if defined(_WIN32)
+            if (!home || !home[0]) home = std::getenv("USERPROFILE");
+#endif
+            std::filesystem::path dir;
+            if (xdg != nullptr && xdg[0] != '\0' && std::filesystem::path(xdg).is_absolute()) {
+                dir = std::filesystem::path(xdg) / "neo_compiler_cache";
+            } else if (home != nullptr && home[0] != '\0' && std::filesystem::path(home).is_absolute()) {
+                dir = std::filesystem::path(home) / ".cache" / "neo_compiler_cache";
+            }
+            if (!dir.empty()) {
+                std::error_code ec;
+                std::filesystem::create_directories(dir, ec);
+                if (!ec) {
+                    ::setenv("NEO_CACHE_DIR", dir.string().c_str(), 0);
+                } else if (std::getenv("XE_SERVE_L0_DEBUG") != nullptr) {
+                    std::fprintf(stderr, "[L0] debug: cannot create NEO shader cache dir %s: %s\n",
+                                 dir.string().c_str(), ec.message().c_str());
+                }
+            }
+        }
+    });
+}
 
 static uint64_t query_device_vram_bytes(ze_device_handle_t dev, uint64_t* out_kmd_usable = nullptr,
                                         uint32_t* out_mem_cnt = nullptr) {
@@ -62,6 +103,29 @@ static uint64_t query_device_vram_bytes(ze_device_handle_t dev, uint64_t* out_km
     return total;
 }
 
+static std::string classify_intel_gpu_arch(uint32_t ip_major, uint32_t ip_minor, uint32_t device_id) {
+    if ((ip_major == 20 && ip_minor == 1) || (device_id & 0xFFF0u) == 0xE200u || (device_id & 0xFFF0u) == 0xE210u) {
+        return "bmg_g21"; // Intel Arc Pro B50 / B60 / Arc B580 / B570
+    }
+    if ((ip_major == 20 && ip_minor == 2) || (device_id & 0xFFF0u) == 0xE220u) {
+        return "bmg_g31"; // Intel Arc Pro B65 / B70
+    }
+    if ((ip_major == 20 && ip_minor == 4) || (device_id & 0xFFE0u) == 0x64A0u) {
+        return "lnl_m"; // Intel Lunar Lake Xe2-LPG iGPU (Arc 130V / 140V)
+    }
+    if (ip_major == 30 || (device_id & 0xFFC0u) == 0xB080u) {
+        return "ptl"; // Intel Panther Lake Xe3-LPG iGPU (Arc B390)
+    }
+    if (ip_major == 12 && (ip_minor == 55 || ip_minor == 56 || ip_minor == 57)) {
+        return "acm_g10"; // DG2 / Xe1: A770, A770M, A750, A580 (DG2 fork target)
+    }
+    return {};
+}
+
+static bool is_supported_xe_igpu_arch(const std::string& arch) {
+    return arch == "lnl_m" || arch == "ptl";
+}
+
 void L0Runtime::list_devices() {
     ze_result_t zr = zeInit(ZE_INIT_FLAG_GPU_ONLY);
     if (zr != ZE_RESULT_SUCCESS) {
@@ -92,13 +156,18 @@ void L0Runtime::list_devices() {
             if (props.type != ZE_DEVICE_TYPE_GPU) continue;
             uint32_t ip_major = (ip_ext.ipVersion >> 22) & 0x3FFu;
             uint32_t ip_minor = (ip_ext.ipVersion >> 14) & 0xFFu;
-            const char* arch = "spirv-jit";
-            if ((ip_major == 20 && ip_minor == 1) || (props.deviceId & 0xFFF0u) == 0xE200u || (props.deviceId & 0xFFF0u) == 0xE210u) arch = "bmg_g21";
-            else if (ip_major == 12 && (ip_minor == 55 || ip_minor == 56 || ip_minor == 57)) arch = "acm_g10";
-            else if ((ip_major == 20 && ip_minor == 2) || (props.deviceId & 0xFFF0u) == 0xE220u) arch = "bmg_g31";
+            const std::string arch_str = classify_intel_gpu_arch(ip_major, ip_minor, props.deviceId);
+            const char* arch = arch_str.empty() ? "spirv-jit" : arch_str.c_str();
+            const bool integrated = (props.flags & ZE_DEVICE_PROPERTY_FLAG_INTEGRATED) != 0;
             uint64_t kmd_usable = 0;
             uint64_t vram = query_device_vram_bytes(dev, &kmd_usable);
-            if (kmd_usable > vram) {
+            if (integrated) {
+                const uint64_t avail = mem_available_bytes();
+                std::printf("  [%d] %s | pci=0x%04x | ip=%u.%u.%u | arch=%s | UMA=%.2f GiB (host MemAvailable=%.2f GiB)\n",
+                            idx++, props.name, props.deviceId,
+                            ip_major, ip_minor, ip_ext.ipVersion & 0x3FFFu,
+                            arch, vram / 1073741824.0, avail / 1073741824.0);
+            } else if (kmd_usable > vram) {
                 std::printf("  [%d] %s | pci=0x%04x | ip=%u.%u.%u | arch=%s | VRAM=%.2f GiB (KMD usable=%.2f GiB)\n",
                             idx++, props.name, props.deviceId,
                             ip_major, ip_minor, ip_ext.ipVersion & 0x3FFFu,
@@ -109,7 +178,7 @@ void L0Runtime::list_devices() {
                             ip_major, ip_minor, ip_ext.ipVersion & 0x3FFFu,
                             arch, vram / 1073741824.0);
             }
-            if (is_legacy_95pct_neo_runtime(vram, kmd_usable, props.deviceId)) {
+            if (!integrated && is_legacy_95pct_neo_runtime(vram, kmd_usable, props.deviceId)) {
                 const uint64_t rec = estimated_98pct_recovery_bytes(vram, kmd_usable);
                 std::printf("      Hint: Level Zero reports ~95%% of VRAM (Intel compute-runtime < 26.44). "
                             "Upgrade intel-compute-runtime >= 26.44.40734.8 to recover ~%.2f GiB.\n",
@@ -144,10 +213,8 @@ std::vector<L0Runtime::GpuDeviceInfo> L0Runtime::probe_devices() {
             if (props.type != ZE_DEVICE_TYPE_GPU) continue;
             uint32_t ip_major = (ip_ext.ipVersion >> 22) & 0x3FFu;
             uint32_t ip_minor = (ip_ext.ipVersion >> 14) & 0xFFu;
-            std::string arch = "spirv-jit";
-            if ((ip_major == 20 && ip_minor == 1) || (props.deviceId & 0xFFF0u) == 0xE200u || (props.deviceId & 0xFFF0u) == 0xE210u) arch = "bmg_g21";
-            else if (ip_major == 12 && (ip_minor == 55 || ip_minor == 56 || ip_minor == 57)) arch = "acm_g10";
-            else if ((ip_major == 20 && ip_minor == 2) || (props.deviceId & 0xFFF0u) == 0xE220u) arch = "bmg_g31";
+            std::string arch = classify_intel_gpu_arch(ip_major, ip_minor, props.deviceId);
+            if (arch.empty()) arch = "spirv-jit";
             uint64_t vram = query_device_vram_bytes(dev);
             out.push_back(GpuDeviceInfo{props.name, vram, props.deviceId, arch});
         }
@@ -164,6 +231,7 @@ bool L0Runtime::can_access_peer(const L0Runtime& a, const L0Runtime& b) {
 
 L0Runtime::L0Runtime(int device_idx, ze_context_handle_t shared_ctx) {
     allow_kernel_spills_ = kernel_spill_override_enabled(std::getenv("XE_ALLOW_KERNEL_SPILLS"));
+    ensure_neo_shader_cache_env();
     ze_result_t zr = zeInit(ZE_INIT_FLAG_GPU_ONLY);
     if (zr != ZE_RESULT_SUCCESS) {
         throw std::runtime_error(
@@ -243,37 +311,42 @@ L0Runtime::L0Runtime(int device_idx, ze_context_handle_t shared_ctx) {
     }
     ts_mask_ = (props.kernelTimestampValidBits >= 64) ? UINT64_MAX : ((1ULL << props.kernelTimestampValidBits) - 1ULL);
 
-    // This engine never drives integrated GPUs: the kernels are written for
-    // discrete Arc parts (Xe2 BMG or, in the DG2 fork, Xe1 ACM). Refusing here
-    // keeps an iGPU (for example an Alder Lake Iris Xe sitting at index 0 next
-    // to the Arc card) from being selected by a default `--device 0`.
-#if defined(ZE_DEVICE_PROPERTY_FLAG_INTEGRATED)
-    if (props.flags & ZE_DEVICE_PROPERTY_FLAG_INTEGRATED) {
-        throw std::runtime_error(
-            "device " + std::to_string(device_idx) + " (" + std::string(props.name) +
-            ") is an integrated GPU; xe-serve only runs on discrete Intel Arc cards "
-            "(use --list-devices and pass --device <index of the Arc card>)");
-    }
-#endif
-
     ip_version_ = ip_ext.ipVersion;
     uint32_t ip_major = (ip_version_ >> 22) & 0x3FFu;
     uint32_t ip_minor = (ip_version_ >> 14) & 0xFFu;
-    if (ip_major == 20 && ip_minor == 1) {
-        arch_tag_ = "bmg_g21"; // Intel Arc Pro B50 / B60 / Arc B580 / B570
-    } else if (ip_major == 20 && ip_minor == 2) {
-        arch_tag_ = "bmg_g31"; // Intel Arc Pro B65 / B70
-    } else if ((device_id_ & 0xFFF0u) == 0xE200u || (device_id_ & 0xFFF0u) == 0xE210u) {
-        arch_tag_ = "bmg_g21";
-    } else if ((device_id_ & 0xFFF0u) == 0xE220u) {
-        arch_tag_ = "bmg_g31";
-    } else if (ip_major == 12 && (ip_minor == 55 || ip_minor == 56 || ip_minor == 57)) {
-        arch_tag_ = "acm_g10"; // DG2 / Xe1: A770, A770M, A750, A580 (DG2 fork target)
-    } else {
-        arch_tag_.clear(); // Unknown Intel Xe stepping -> portable SPIR-V JIT fallback
+    arch_tag_ = classify_intel_gpu_arch(ip_major, ip_minor, device_id_);
+
+    // Allow Xe2/Xe3 integrated GPUs (Lunar Lake lnl_m, Panther Lake ptl) via portable
+    // SPIR-V JIT while still refusing legacy non-Xe2 iGPUs (e.g. Alder Lake Iris Xe
+    // sitting at index 0 next to a discrete Arc card).
+    is_integrated_ = (props.flags & ZE_DEVICE_PROPERTY_FLAG_INTEGRATED) != 0;
+    if (is_integrated_ && !is_supported_xe_igpu_arch(arch_tag_)) {
+        throw std::runtime_error(
+            "device " + std::to_string(device_idx) + " (" + std::string(props.name) +
+            ") is an unsupported integrated GPU; xe-serve supports discrete Intel Arc cards "
+            "and Lunar Lake / Panther Lake Xe2/Xe3 iGPUs "
+            "(use --list-devices and pass --device <index>)");
     }
 
     total_vram_bytes_ = query_device_vram_bytes(device_, &kmd_usable_vram_bytes_);
+    uint64_t uma_mem_avail = 0;
+    if (is_integrated_) {
+        set_vram_reserve_uma(true);
+        (void)HostPinBudget::process().apply_uma_default();
+        uma_mem_avail = mem_available_bytes();
+        const uint64_t reserve = vram_reserve_bytes();
+        const uint64_t l0_reported = total_vram_bytes_;
+        const uint64_t uma_cap = uma_safe_total_vram_bytes(l0_reported, uma_mem_avail, reserve, kUmaOsHeadroomBytes);
+        if (uma_mem_avail > 0 && (l0_reported == 0 || uma_cap < l0_reported)) {
+            const uint64_t allocatable = vram_allocatable_bytes(uma_cap, reserve);
+            std::printf("[L0] Device %d: UMA integrated GPU -> capping allocatable memory to %.2f GiB "
+                        "(cap=%.2f GiB, reserve=%.2f GiB, L0 reported %.2f GiB, host MemAvailable %.2f GiB, OS headroom %.2f GiB)\n",
+                        device_idx, allocatable / 1073741824.0, uma_cap / 1073741824.0,
+                        reserve / 1073741824.0, l0_reported / 1073741824.0,
+                        uma_mem_avail / 1073741824.0, kUmaOsHeadroomBytes / 1073741824.0);
+            total_vram_bytes_ = uma_cap;
+        }
+    }
     // Strict cap parsing: a set-but-empty or unparsable XE_VRAM_CAP_GIB stops startup instead of silently
     // leaving VRAM uncapped (the old atof() turned "", "abc" and "nan" into 0.0 and "8x" into 8.0, and
     // an out-of-range value such as "1e30" was an out-of-range float->uint64 conversion).
@@ -297,7 +370,16 @@ L0Runtime::L0Runtime(int device_idx, ze_context_handle_t shared_ctx) {
     if (!vram_capped_ && total_vram_bytes_ > 0) {
         const uint64_t reserve = vram_reserve_bytes();
         const uint64_t allocatable = vram_allocatable_bytes(total_vram_bytes_, reserve);
-        if (kmd_usable_vram_bytes_ > total_vram_bytes_) {
+        if (is_integrated_ && uma_mem_avail > 0) {
+            std::printf("[L0] Device %d: UMA accounting: cap=%.2f GiB, host MemAvailable=%.2f GiB, "
+                        "maxAlloc=%.2f GiB, xe-serve reserve=%.2f GiB -> %.2f GiB allocatable\n",
+                        device_idx,
+                        total_vram_bytes_ / 1073741824.0,
+                        uma_mem_avail / 1073741824.0,
+                        max_alloc_bytes_ / 1073741824.0,
+                        reserve / 1073741824.0,
+                        allocatable / 1073741824.0);
+        } else if (kmd_usable_vram_bytes_ > total_vram_bytes_) {
             const double pct = 100.0 * static_cast<double>(total_vram_bytes_) /
                                static_cast<double>(kmd_usable_vram_bytes_);
             std::printf("[L0] Device %d: VRAM accounting: KMD usable=%.2f GiB, L0 reported=%.2f GiB (%.1f%%), "
@@ -310,7 +392,7 @@ L0Runtime::L0Runtime(int device_idx, ze_context_handle_t shared_ctx) {
                         reserve / 1073741824.0,
                         allocatable / 1073741824.0);
         }
-        if (is_legacy_95pct_neo_runtime(total_vram_bytes_, kmd_usable_vram_bytes_, device_id_)) {
+        if (!is_integrated_ && is_legacy_95pct_neo_runtime(total_vram_bytes_, kmd_usable_vram_bytes_, device_id_)) {
             const uint64_t rec = estimated_98pct_recovery_bytes(total_vram_bytes_, kmd_usable_vram_bytes_);
             std::printf("[L0] Device %d: Hint: Level Zero reports ~95%% of VRAM (Intel compute-runtime < 26.44). "
                         "Upgrade intel-compute-runtime >= 26.44.40734.8 to recover ~%.2f GiB.\n",
@@ -481,7 +563,7 @@ L0Runtime::~L0Runtime() {
             }
         }
         if (released) {
-            std::free(ip.first);
+            xe_aligned_free(ip.first);
             HostPinBudget::process().release(ip.second);
         }
     }
@@ -571,12 +653,26 @@ ze_module_handle_t L0Runtime::load_spirv(const std::string& path, const std::str
     std::vector<uint8_t> spv(sz);
     ifs.read(reinterpret_cast<char*>(spv.data()), (std::streamsize)sz);
 
+    // Level Zero zeModuleCreate(IL_SPIRV) uses -ze-opt-large-register-file for 256-GRF mode,
+    // whereas ocloc OpenCL C callers pass -cl-intel-256-GRF-per-thread. Translate it so
+    // SPIR-V JIT modules on Xe2/Xe3 GPUs (e.g. LNL/PTL) compile with 256 GRF and 0 spills.
+    std::string effective_flags = build_flags;
+    {
+        const std::string ocl_256 = "-cl-intel-256-GRF-per-thread";
+        const std::string ze_256 = "-ze-opt-large-register-file";
+        size_t pos = effective_flags.find(ocl_256);
+        while (pos != std::string::npos) {
+            effective_flags.replace(pos, ocl_256.size(), ze_256);
+            pos = effective_flags.find(ocl_256, pos + ze_256.size());
+        }
+    }
+
     ze_module_desc_t mdesc{};
     mdesc.stype = ZE_STRUCTURE_TYPE_MODULE_DESC;
     mdesc.format = ZE_MODULE_FORMAT_IL_SPIRV;
     mdesc.inputSize = spv.size();
     mdesc.pInputModule = spv.data();
-    mdesc.pBuildFlags = build_flags.empty() ? nullptr : build_flags.c_str();
+    mdesc.pBuildFlags = effective_flags.empty() ? nullptr : effective_flags.c_str();
     ze_module_handle_t mod = nullptr;
     ze_module_build_log_handle_t log = nullptr;
     ze_result_t r = zeModuleCreate(context_, device_, &mdesc, &mod, &log);
@@ -609,22 +705,31 @@ ze_module_handle_t L0Runtime::load_module(const std::string& kernel_dir, const s
             std::fprintf(stderr, "[L0] no native module %s\n", aot.c_str());
         }
     }
-    std::string spv = kernel_dir + "/" + stem + ".spv";
-    if (!arch_tag_.empty()) {
-        // Prefer the SPIR-V emitted for this GPU arch (ocloc's SPIR-V is per-device);
-        // <stem>.spv is the portable fallback built for the default Xe2 target.
-        std::string arch_spv = kernel_dir + "/" + stem + "_" + arch_tag_ + ".spv";
-        if (std::ifstream(arch_spv, std::ios::binary).good()) spv = arch_spv;
-    }
+    // DG2/Xe1 is the only arch-specific SPIR-V consumer. Battlemage uses the
+    // validated portable SPIR-V rather than a stale arch-specific artifact.
+    std::string spv = l0_select_spv_path(kernel_dir, stem, arch_tag_);
     {
         std::ifstream test(spv, std::ios::binary);
         if (test.good()) {
             if (!spirv_notified_) {
-                std::printf("[L0] Notice: using portable SPIR-V JIT (%s); first compile takes a few seconds.\n",
-                            force_spirv_ ? "--force-spirv requested" : "no prebuilt AOT for this GPU arch");
+                const char* persist_env = std::getenv("NEO_CACHE_PERSISTENT");
+                const bool cache_on = !(persist_env != nullptr && persist_env[0] == '0' && persist_env[1] == '\0');
+                const char* cache_dir = std::getenv("NEO_CACHE_DIR");
+                if (cache_on) {
+                    std::printf("[L0] Notice: using portable SPIR-V JIT (%s); first compile takes a few seconds "
+                                "(persistent NEO cache enabled%s%s).\n",
+                                force_spirv_ ? "--force-spirv requested" : "no prebuilt AOT for this GPU arch",
+                                (cache_dir && cache_dir[0] != '\0') ? ": " : "",
+                                (cache_dir && cache_dir[0] != '\0') ? cache_dir : "");
+                } else {
+                    std::printf("[L0] Notice: using portable SPIR-V JIT (%s); first compile takes a few seconds "
+                                "(persistent NEO cache disabled).\n",
+                                force_spirv_ ? "--force-spirv requested" : "no prebuilt AOT for this GPU arch");
+                }
                 spirv_notified_ = true;
             }
-            ze_module_handle_t mod = load_spirv(spv, jit_build_flags);
+            const std::string spv_flags = l0_resolve_spirv_build_flags(stem, jit_build_flags);
+            ze_module_handle_t mod = load_spirv(spv, spv_flags);
             if (l0_debug) std::fprintf(stderr, "[L0] loaded SPIR-V module %s\n", spv.c_str());
             return mod;
         }
@@ -819,8 +924,12 @@ void L0Runtime::free_device(void* ptr, size_t bytes) {
 void* L0Runtime::alloc_host_impl(size_t bytes, size_t align, uint32_t flags) {
     if (bytes == 0) bytes = 64;
     if (!HostPinBudget::process().try_acquire(bytes, pin_current_available(bytes))) {
+        const uint64_t hr = HostPinBudget::process().headroom_bytes();
+        char hr_buf[64];
+        std::snprintf(hr_buf, sizeof(hr_buf), "%.0f MiB (%.2f GiB)", hr / 1048576.0, hr / 1073741824.0);
         throw std::runtime_error("pinned host allocation of " + std::to_string(bytes) +
-                                 " bytes refused: host memory budget requires 4 GiB of MemAvailable headroom");
+                                 " bytes refused: host memory budget requires " + std::string(hr_buf) +
+                                 " of MemAvailable headroom (override with XE_HOST_PIN_HEADROOM_MB=<MiB>)");
     }
     HostPinReservation pin(bytes);
     ze_host_mem_alloc_desc_t hdesc{}; hdesc.stype = ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC;
@@ -892,11 +1001,11 @@ void* L0Runtime::alloc_imported_host(size_t bytes) {
     for (size_t off = 0; off < alloc_bytes; off += 4096) p[off] = 0;
     const ze_result_t r = zex_import_ext_ptr_(driver_, ptr, alloc_bytes);
     if (r != ZE_RESULT_SUCCESS) {
-        std::free(ptr);
+        xe_aligned_free(ptr);
         return nullptr;
     }
     try { imported_host_allocs_.push_back({ptr, alloc_bytes}); } catch (...) {
-        if (zex_release_ext_ptr_(driver_, ptr) == ZE_RESULT_SUCCESS) std::free(ptr);
+        if (zex_release_ext_ptr_(driver_, ptr) == ZE_RESULT_SUCCESS) xe_aligned_free(ptr);
         throw;
     }
     pin.disarm();
@@ -916,7 +1025,7 @@ void L0Runtime::free_imported_host(void* ptr, size_t bytes) {
     ze_check(zex_release_ext_ptr_(driver_, ptr), "zexDriverReleaseImportedPointer");
     kernel_dispatch_cache_.clear(); // prevent stale pointer-bit reuse across imported-host release
     imported_host_allocs_.erase(it);
-    std::free(ptr);
+    xe_aligned_free(ptr);
     HostPinBudget::process().release(alloc_bytes);
 }
 
@@ -1341,6 +1450,35 @@ void L0Runtime::ts_dump(const char* tag, double wall_ms) {
         std::fprintf(stderr, "[TS-MBU] event pool full; omitting potentially truncated ranges\n");
     } else {
         for (const auto& r : ts_mbu_) r.print(stderr, launch_us, ts_mbu_gbps_);
+    }
+    if (const char* ge = std::getenv("XE_SERVE_TS_GAPS"); ge && ge[0] == '1') {
+        std::unordered_map<std::string, Stat> gagg;
+        uint64_t prev_end = 0;
+        std::string prev_name;
+        for (size_t i = 0; i < ts_cursor_; ++i) {
+            ze_kernel_timestamp_result_t tr{};
+            if (zeEventQueryKernelTimestamp(ts_events_[i], &tr) == ZE_RESULT_SUCCESS) {
+                if (prev_end != 0 && tr.global.kernelStart > prev_end) {
+                    const uint64_t gdt = (tr.global.kernelStart - prev_end) & ts_mask_;
+                    const double gms = static_cast<double>(gdt) * ts_ns_per_tick_ * 1e-6;
+                    if (gms < 50.0) {
+                        auto& gs = gagg[prev_name + " -> " + ts_launch_names_[i]];
+                        gs.count += 1;
+                        gs.ms += gms;
+                    }
+                }
+                prev_end = tr.global.kernelEnd;
+                prev_name = ts_launch_names_[i];
+            }
+        }
+        std::vector<std::pair<std::string, Stat>> grows(gagg.begin(), gagg.end());
+        std::sort(grows.begin(), grows.end(), [](const auto& a, const auto& b) { return a.second.ms > b.second.ms; });
+        std::fprintf(stderr, "  --- TOP GAPS ---\n");
+        for (size_t i = 0; i < std::min<size_t>(18, grows.size()); ++i) {
+            std::fprintf(stderr, "  GAP %-66s x%4d  %8.3f ms  avg=%6.1f us\n",
+                         grows[i].first.c_str(), grows[i].second.count, grows[i].second.ms,
+                         grows[i].second.ms * 1000.0 / grows[i].second.count);
+        }
     }
 }
 

@@ -183,7 +183,65 @@ static std::pair<int, int> misreported_q(Sampler& r, const SamplingParams& p, st
     return {t1, r.sample_one(l2.data(), V, p)};
 }
 
+// A rare draft outside the target support must be rejected even when
+// the larger proposal weights have rounded up to the full target mass.
+static void check_rounded_residuals() {
+    for (int n : {2, 17}) {
+        SamplingParams sp;
+        sp.temperature = 1.f;
+        sp.suppressed_token_id = 1;
+        Sampler sampler(42);
+        std::vector<float> logits(n, -25.f);
+        std::vector<int> ids(n);
+        for (int i = 0; i < n; ++i) ids[i] = i;
+        logits[0] = 0.f;
+        logits[1] = -19.f;
+        std::vector<int> qi;
+        std::vector<float> q;
+        // The small proposal sampler sees raw candidate scores. Force the
+        // rare second candidate, rather than waiting millions of draws.
+        sampler.sample_topk_with_probs(logits.data(), ids.data(), n, sp, qi, q);
+        if ((int)q.size() != n || (int)qi.size() != n) {
+            std::printf("[FAIL] rounded residual proposal size, n_q=%d\n", n);
+            ++g_failed;
+            continue;
+        }
+        bool ok = q[0] == 1.f && qi[1] == 1 && q[1] > 0.f;
+        auto verify = [&](float tail, int expected) {
+            std::vector<float> target(n + 1, -100.f);
+            target[0] = target[1] = 0.f; // full sampler must apply the veto
+            target[n] = tail;
+            const float vals[] = {0.f, tail};
+            const int idxs[] = {0, n};
+            int full = -1, compact = -1;
+            const bool a = sampler.verify_draft_token_dist(target.data(), n + 1, 1, qi.data(), q.data(), n, sp, full);
+            const bool b = sampler.verify_draft_token_dist_topk(vals, idxs, 2, 1, qi.data(), q.data(), n, sp, compact);
+            return !a && !b && full == expected && compact == expected;
+        };
+        ok &= verify(-100.f, 0); // P=[1], raw residual zero
+        const auto original = q;
+        std::fill(q.begin() + 1, q.end(), 0.f);
+        q[1] = 1.e-20f;
+        ok &= verify(-100.f, 0); // too small even for double summation
+        q[1] = std::exp(-29.f);
+        ok &= verify(-29.f, n);  // equal totals, positive residual below 1e-12
+        q = original;
+        if (n == 17) {
+            // Normalization reveals a residual only on ID 0. Drawing from
+            // the unmodified target instead would also produce ID n.
+            qi[2] = n;
+            q[0] = .5f;
+            q[2] = std::nextafter(.5f, 1.f);
+            for (int i = 0; i < 32; ++i) ok &= verify(0.f, 0);
+        }
+        const char* result = ok ? "PASS" : "FAIL";
+        std::printf("[%s] rounded and tiny residuals, full and compact targets, n_q=%d\n", result, n);
+        if (!ok) ++g_failed;
+    }
+}
+
 int main() {
+    check_rounded_residuals();
     struct Case {
         const char* name;
         SamplingParams p;

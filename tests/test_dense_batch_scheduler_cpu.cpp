@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdio>
 #include <future>
+#include <latch>
 #include <limits>
 #include <mutex>
 #include <numeric>
@@ -704,6 +705,80 @@ void test_tier2_prefix_cache_restore_capture() {
     assert(eng.capture_calls == 3);
 }
 
+struct FakeDensePair {
+    struct Cfg { int vocab_size = 128; } cfg_;
+    int max_seq_ = 4096;
+    int num_slots_ = 2;
+    bool use_graph_replay_ = false;
+
+    void prefill_slot(int, const int* ids, const int*, int m, int* out, bool, float* logits) {
+        if (out) out[0] = (ids[m - 1] + 1) % cfg_.vocab_size;
+        if (logits) {
+            for (int i = 0; i < cfg_.vocab_size; ++i) logits[i] = -1000.0f;
+            logits[out ? out[0] : 0] = 1000.0f;
+        }
+    }
+    void decode_slots(int n, const int*, const int* toks, const int*, int* out, float*) {
+        for (int i = 0; i < n; ++i) if (out) out[i] = (toks[i] + 1) % cfg_.vocab_size;
+    }
+};
+
+struct ThrowingTier2 final : xe2::DensePrefixTier2 {
+    std::atomic<int> captures{0};
+    std::function<void()> on_restore;
+    int restore(int, const std::vector<int32_t>&, double*) override {
+        if (on_restore) on_restore();
+        return 0;
+    }
+    int64_t capture(int, int, const std::vector<int32_t>&, double* ms) override {
+        if (ms) *ms = 0.0;
+        if (captures.fetch_add(1, std::memory_order_relaxed) == 1)
+            throw std::runtime_error("injected tier2 capture failure");
+        return 64;
+    }
+    size_t entries() const override { return 0; }
+    size_t bytes() const override { return 0; }
+};
+
+// Two jobs can finish in one batched decode. A throwing optional Tier-2 capture
+// on the second job is contained to that completion path and cannot strand the first consumer.
+void test_tier2_capture_throw_isolated() {
+    FakeDensePair eng;
+    ThrowingTier2 tier2;
+    std::latch restore_entered(1), both_pending(1);
+    tier2.on_restore = [&] {
+        if (!restore_entered.try_wait()) {
+            restore_entered.count_down();
+            both_pending.wait();
+        }
+    };
+    // The sink throws on any use: request logging is disabled, so the only way it could run is the
+    // worker's capture-failure path, which must report on stderr instead and never throw there.
+    xe2::DenseBatchScheduler sched(eng, 4096, {127}, 1, true, false,
+                                   [](const std::string&) { throw std::runtime_error("sink must be unused"); }, &tier2);
+    std::vector<int32_t> prompt(2040, 9);
+    auto run = [&] {
+        return sched.submit(req(prompt, 10), [](int32_t, const xe2::TokenLogprobInfo*) { return true; });
+    };
+    auto first = std::async(std::launch::async, run);
+    // The first admission blocks inside the tier2 restore seam until the second job is in the
+    // pending queue, so both are admitted in one pass and finish in the same decode batch.
+    restore_entered.wait();
+    auto second = std::async(std::launch::async, run);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (sched.pending_count() == 0) {
+        assert(std::chrono::steady_clock::now() < deadline);
+        std::this_thread::yield();
+    }
+    both_pending.count_down();
+    assert(first.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    assert(second.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    const auto s1 = first.get();
+    const auto s2 = second.get();
+    assert(s1.completion_tokens == 10 && s2.completion_tokens == 10);
+    assert(tier2.captures.load(std::memory_order_relaxed) == 2);
+}
+
 // A finished job must not stay referenced by the scheduler: its request carries the HTTP metrics handle (in
 // on_start), and a held reference kept xe_serve_num_requests_running above 0 while the server was idle.
 void test_finished_job_released() {
@@ -734,6 +809,7 @@ int main() {
     test_graph_cache_inkling();
     test_nucleus_and_mixed_top64();
     test_tier2_prefix_cache_restore_capture();
+    test_tier2_capture_throw_isolated();
     test_finished_job_released();
     std::puts("test_dense_batch_scheduler_cpu: PASS");
     return 0;

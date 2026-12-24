@@ -1,54 +1,60 @@
 ---
 name: xe-serve-kernel-pr
-description: Write, modify, or benchmark OpenCL C kernels in kernels/*.cl — Battlemage GRF/ALU laws, -D*_DECODE128_ONLY lean twins, 0-spill .ze_info gates, ONLY_STEMS scratch builds, AB/BA benchmarking, and differential parity.
+description: Write, modify, or benchmark OpenCL C kernels in kernels/*.cl — step-share measurement, GRF and work-group limits, IGC traps, -D*_DECODE128_ONLY twins, 0-spill .ze_info gates, ONLY_STEMS scratch builds, byte-parity checks, and AB/BA benchmarking.
 ---
 
 # xe-serve kernel PR recipe
 
-> **Jump:** §1 Measure step share · §2 Xe2 microarchitecture laws · §3 Lean `_decode128` & manifest gates · §4 Reusable Xe2 patterns · §5 `ONLY_STEMS` & AB/BA · §6 Correctness
+> **Jump:** §1 Measure share · §2 Write · §3 Build and gate · §4 Prove equality · §5 Benchmark · §6 Ship
 
-Pair with `xe-serve-xe2-xmx-playbooks` (levers & dead ends), `xe-serve-contracts` (pre-merge gates), and `xe-serve-catch-up` (when rebasing/modernizing stale kernel PRs).
+Which optimization to try, and which already failed: `xe-serve-xe2-xmx-playbooks`. Pre-merge rules: `xe-serve-contracts`. Rebasing an old kernel PR: `xe-serve-catch-up`.
 
-## 1. Measure real step-time share first
+## 1. Measure the kernel's share first
 
-1. Capture a baseline on the exact model, quant, context depth, concurrency, drafter, and **real model-card sampling** (never `--greedy` for speed).
-2. Attribute GPU kernel time & `% MBU` with `XE_SERVE_TS_PROFILE=1 XE_SERVE_TS_MBU_GBPS=<bw>` (`src/ts_mbu.hpp`) and host phases with `XE_SERVE_HOST_PROFILE=1`. TS profiling disables graph replay — measure production wall time separately with TS OFF (never use `XE_SERVE_PROFILE=1`, which injects forced `sync()` barriers).
-3. Compute FLOPs/bytes before coding (`python3 skills/xe-serve-kernel-pr/scripts/qwen4_flops_bytes.py <dir>/config.json --mode prefill|decode ...`; test `tests/test_qwen4_flops_bytes.py`) and state the Amdahl ceiling `step_ms_without_kernel / step_ms_total`.
+1. Take a baseline on the exact model, quant, depth, concurrency and drafter.
+2. Attribute GPU time and MBU with `XE_SERVE_TS_PROFILE=1 XE_SERVE_TS_MBU_GBPS=<bw>`, host time with `XE_SERVE_HOST_PROFILE=1`. TS profiling turns graph replay off, so its wall time is not production wall time. `XE_SERVE_PROFILE=1` adds `sync()` calls: do not time with it.
+3. State the ceiling: `step_ms / (step_ms - kernel_ms)`. For Qwen4, `scripts/qwen4_flops_bytes.py <dir>/config.json --mode prefill|decode` in this skill counts FLOPs and bytes.
 
-## 2. Battlemage Xe2 microarchitecture & ABI laws
+Done when you can name the kernel's ms per step and the largest end-to-end gain it can give. A 15% faster kernel that takes 20% of the step gives about 3%.
 
-| Law | Numbers & hard rule |
-|---|---|
-| **XMX DPAS peaks (B70)** | **`183.5 TFLOPS` BF16** (`K=16`) · **`367 TOPS` INT8 / W4A8** (`K=32`, `i8×u8` zero-bias) · **`734 TOPS` `INT4×INT4`** (`K=64`, opt-in dense `M >= 453` GDDR6 / `M >= 64` L2 break-even). |
-| **GRF occupancy (Little's Law)** | **`128-GRF`** (`*_decode128`) = **`2,048` threads/Xe-core** (`M <= 16` decode/verify latency hiding). **`256-GRF`** = **`1,024` threads/Xe-core** (tall prefill GEMM/attention tiles). Pareto-filter per kernel via `[TS-PROFILE]`. |
-| **Decode `ALU1` budget** | **Pro B60** (`bmg_g21`, `20 Xe @ 2.40 GHz`, `456 GB/s`) allows `3.37` pin / `3.92` sustained `ALU1` ops/wt at `2.0 bpw` (B70: `4.72`/`5.46`). Use `ushort` (`16×32`) `mul`, 1-cycle `dp4a` (`dot_acc_sat`), zero SLM LUTs; on `256-GRF` INT8 XMX prefer `128M×16N/SG` (`4.00 ops/wt` budget) over `64M×32N/SG`. |
-| **IGC compiler traps** | Gate 18 bans non-uniform `uchar4` `dot_acc_sat`; **Gate 19 bans `(private ushort*)&vec` / OpenCL vector arguments on `intel_sub_group_2d_block_{write,read}*`** (`libigc2 2.28.4 / ze_info 1.73` silently miscompiles vector-pointer layout at `M >= 32` into `[0, 0, ...]` / NaN — always pass scalar `ushort arr[8]`!); never read one base pointer through mixed-width casts (`ushort*` + `uchar*`) in one function; add `__attribute__((opencl_unroll_hint(1)))` on tight `256-GRF` loops across IGC upgrades. |
-| **Shared header & exactness** | Put shared helpers in `kernels/xe2_common.h` (`xe2_f32_to_bf16_rne`, `xe2_fwht128_sg16`, `xe2_dpas_s4_s4_8x8_k64`; hashed by `install.sh`). Keep subgroup size, signature, and reduction order fixed (`NemotronH` `add_rmsnorm_bf16` sum order; `-cl-fp32-correctly-rounded-divide-sqrt` on fused TP INT8 quant; 64-bit `((long)c_hi << 8) + (long)c_lo` above `K > 1024`). |
+## 2. Write the kernel
 
-## 3. Lean `-D<MOD>_DECODE128_ONLY` twins & dynamic manifest
+- **GRF:** 128-GRF runs `64` threads per Xe-core, 256-GRF runs `32`. Start decode and verify at 128, tall DPAS tiles at 256, then let the profile decide per kernel.
+- **Work-group size:** at SIMD16 keep 256-GRF groups at `<= 512` work-items. A larger one builds cleanly and fails only at `zeKernelCreate` (`0x78000013`), so load the kernel on a GPU before you trust the build.
+- **Order is part of the contract:** keep subgroup size, reduction order and FP32 accumulation order. Keep the module's build flags, `-cl-fp32-correctly-rounded-divide-sqrt` included.
+- **Shared helpers** go in `kernels/xe2_common.h`. Before you write a decoder or converter, look there; before you change one, list every module that includes it and rebuild them all.
+- **IGC traps** (gates 18 and 19 in `tests/audit_static.py`): `dot_acc_sat` with a non-uniform `uchar4` constant, and vector-pointer casts passed to `intel_sub_group_2d_block_{read,write}*`, are miscompiled without a warning. Pass a scalar `ushort arr[]`. Do not read one base pointer through casts of different widths in one function.
+- **Pointer tables:** kernels that dereference device pointers need `ZE_KERNEL_INDIRECT_ACCESS_FLAG_DEVICE`.
 
-Source of truth: **`install.sh` (`KERNEL_STEMS` / `OPTIONAL_KERNEL_STEMS`)** (`37` required + `3` optional modules = `111` required / `120` total files in `v0.17.0`+), synced with `src/hardware_doctor.hpp` and `kernels/build_all.sh`:
-
-- **Fail-closed `0 B` spill & `.ze_info` gate:** `kernels/build_all.sh` `parse_stats()` enforces exact kernel counts, `0 B` spill on both `bmg_g21` and `bmg_g31`, and `.ze_info` schema presence (`spill_size:` or `execution_environment`+`simd_size`); `L0Runtime` enforces `spillMemSize == 0` at load.
-- **Lean twins & optional stems:** prune prefill-only kernels from `*_decode128` with `-D<MOD>_DECODE128_ONLY`. Optional stems (including `*_kernels.cl` stems like `qwen4_tree`) stay excluded from `install.sh` `SRC_SHA`, copy conditionally in `install_prebuilt`/`download_kernels`, and load via `try_get_kernel` with fallback (`kernels/.src_sha256` stays gitignored).
-- **Pointer tables & pruning:** set `ZE_KERNEL_INDIRECT_ACCESS_FLAG_DEVICE` on kernels dereferencing device pointer tables (`k_ptrs`/`v_ptrs`); grep both `src/` and `tests/` before deleting kernels; wire every new `tests/test_*.{cpp,py}` into `tests/cpu_suites.py`.
-
-## 4. Verified Xe2 kernel patterns to reuse
-
-- **Hardware 2D block reads** (value-returning builtins inside consuming loop; never scalar `uint4` B-tiles) & **`CLK_LOCAL_MEM_FENCE`** on SLM-local loops.
-- **Cooperative SLM FlashDecoding** (`attn_gqa_slm_{bf16,i8}_d{128,256,512}` in `xe2_ops_decode128`) & **single-launch ViT XMX FlashAttention** (`vis_sdpa_xmx_bf16`, `20,736 -> 27` launches/image).
-- **Zero-stall INT8 / `k8v4` QSA XMX prefill** (`qwen4_qsa_xmx_prefill_v2_{i8,ki8_vmf4}`), **single-pass `M=9..16` INT8 DPAS** (`q4df_i8_dpas_m16_*`), **32-row multislot `lm_head`** (`qwen4_ms_lm_head_row_w8a16`), **64-WG folded router** (`qwen4_router_gemv_topk8_m1`), and **SKU-capped L2-Strip EXL3 prefill** (`exl3_dense_prefill_l2`).
-
-## 5. Fast `ONLY_STEMS` scratch build & AB/BA protocol
+## 3. Build and gate
 
 ```bash
-cp <official-pack>/* "$SCRATCH"/ && cp kernels/*.cl kernels/*.h kernels/build_all.sh "$SCRATCH"/
+cp <full-pack>/* "$SCRATCH"/ && cp kernels/*.cl kernels/*.h kernels/build_all.sh "$SCRATCH"/
 chmod u+w "$SCRATCH"/* && (cd "$SCRATCH" && ONLY_STEMS=qwen4_ops,qwen4_ops_decode128 ./build_all.sh)
 xe-serve ... --kernels "$SCRATCH"
 ```
 
-Keep a `XE_NO_<FEATURE>=1` rollback toggle; run interleaved **AB/BA** blocks (`n >= 3` median + spread, canary drift check) in one exclusive session (`flock` GPU locks; clean up test servers strictly by recorded PID, never `pkill xe-serve`) with TS profiling OFF and real model-card sampling; label `--vram-cap` runs `VRAM-cap sim on B70`.
+- Build **every** module that compiles the changed code, both GRF twins included. A helper change that is only built in the 128-GRF twin is unproven in the 256-GRF one.
+- `build_all.sh` fails on a wrong kernel count, on spill for `bmg_g21` or `bmg_g31`, and on `Float64` in the SPIR-V. `L0Runtime` checks spill again at load.
+- In a `*_decode128` twin the spill check covers only the prefixes listed in `build_all.sh`. List every kernel that decode dispatches, and prune prefill-only kernels with `-D<MOD>_DECODE128_ONLY`.
+- Module lists live in `install.sh` (`KERNEL_STEMS`, `OPTIONAL_KERNEL_STEMS`) and must match `src/hardware_doctor.hpp`. `python3 tests/test_kernel_manifest.py` checks both and prints the current counts. Load optional modules with `try_get_kernel` and a fallback.
+- Search `src/` and `tests/` before you delete a kernel. Add every new test to `tests/cpu_suites.py`.
 
-## 6. Differential correctness & PR gates
+## 4. Prove equality
 
-Test `>= 3` seeds (normal, extreme, NaN/Inf/signed-zero/subnormal, unaligned tails, `M` and depth boundaries `128 / 2051 / 8K / 32K / 64K`). Prove batch-invariant bit equality on lossless paths, KL/`rel_l2` vs BF16 + `ndiff = 0` vs CPU format reference on lossy formats, and run the canonical verification ladder in **`xe-serve-contracts §8`**.
+- **Lossless change:** run old and new kernels on the same inputs and compare **output bytes**, with the output buffer filled with a sentinel first so a missing store shows. Cover each `M` branch, partial tiles, at least 3 seeds, and for decoders every code in every lane.
+- **Lossy change:** KL or `rel_l2` against BF16, plus `ndiff = 0` against a CPU reference of the same format.
+- **Model level:** greedy token IDs against `main`, serial and with each drafter that dispatches the kernel, and once after a long prompt. Compare IDs, not text.
+
+## 5. Benchmark
+
+- **Kernel timing:** use GPU timestamps, weights that are not in L2 (rotate through more data than the cache holds), old and new alternating in one process, median and range.
+- **Model timing:** real model-card sampling, TS profiling off, same seed in both arms so both generate the same tokens. Run `A B B A` per seed for at least 3 seeds, under the GPU lock.
+- **Discard one run per seed first.** On one host the second run of a seed was about 2% faster in serial decode and 6% faster with MTP, whichever arm it was. That is larger than many kernel gains.
+- **Report both levels.** Microbenchmarks overstate: a `b8` expert gain of `4 us` alone was about `1 us` in a live step. If the ranges overlap, say so.
+- Label `--vram-cap` runs `VRAM-cap sim on B70`. A compile on `bmg_g21` is not a `bmg_g21` measurement.
+- Stop test servers by recorded PID.
+
+## 6. Ship
+
+Keep a rollback: an env toggle when the host chooses between kernels, `git revert` when a bit-exact rewrite replaces one in place. In the PR, give the measurement shape, medians with ranges, parity evidence, spill result on both SKUs and an explicit "not tested" line. Then run `xe-serve-contracts` §8.

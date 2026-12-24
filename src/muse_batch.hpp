@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <climits>
 #include <condition_variable>
 #include <deque>
 #include <cstdio>
@@ -64,6 +65,7 @@ struct Job {
     GenerateStats consume(TokenCallback emit, QueueEvent&& queue_event) {
         exception_ptr failure;
         int observed = 0;
+        bool stopped = false;
         bool notified = false;
         unique_lock lock(output_mu);
         while (true) {
@@ -87,11 +89,13 @@ struct Job {
             lock.unlock();
             if (resumed) queue_event(false);
             try {
-                if (!cancelled) {
+                if (!cancelled && !stopped) {
                     if (has) {
                         ++observed;
                         if (req.on_generated_token) req.on_generated_token();
-                        if (t < 0 || !emit(t, nullptr))
+                        if (t < 0)
+                            stopped = true;
+                        else if (!emit(t, nullptr))
                             cancelled = true;
                     } else if (req.abort_probe && req.abort_probe())
                         cancelled = true;
@@ -113,7 +117,7 @@ struct Job {
         if (error[0])
             throw runtime_error(error.data());
         // EOS counts as a generated token under the server contract.
-        if (cancelled && observed < req.max_tokens) stats.finish_reason = "stop";
+        if (stopped || (cancelled && observed < req.max_tokens)) stats.finish_reason = "stop";
         stats.completion_tokens = observed;
         return stats;
     }
@@ -140,6 +144,8 @@ struct Job {
     LineageBreakpoints bp{};
     vector<int> committed_tokens;
     bool encoding() const { return req.muse_vision && req.muse_vision->pending(); }
+    // Hint for scheduling only. The prefix cache still validates the actual restore.
+    int admission_reuse = 0;
     int next = 0, pos = 0;
     Clock::time_point start, decode;
     Job(const GenerateRequest &r, int k) : req(r), sampler(r.sampling, r.prompt_ids), backoff(config(k)) {}
@@ -209,6 +215,7 @@ struct NoEvents {
     Clock::time_point window_now() const noexcept { return Clock::now(); }
     void cancelled() const noexcept {}
     void stalled() const noexcept {}
+    void pending_pushed() const noexcept {}
 };
 struct PrefixCacheOptions {
     bool enabled = false;
@@ -224,12 +231,14 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
         (adaptive && K == 0) || (!adaptive && K > 0 && (1 + K) * cfg.max_concurrent > 64))
         throw invalid_argument("invalid Muse slot or draft budget");
     const int n_slots = cfg.max_concurrent;
+    const bool zc_pc = pc_opt.enabled && model.kv_zc_enabled();
+    const bool lineage_pc = pc_opt.enabled && !model.kv_zc_enabled();
     const size_t max_pending = size_t(max(16, n_slots * 2));
-    const uint64_t per_slot_budget = pc_opt.enabled ? (pc_opt.total_budget_bytes / uint64_t(n_slots)) : 0;
+    const uint64_t per_slot_budget = lineage_pc ? (pc_opt.total_budget_bytes / uint64_t(n_slots)) : 0;
     vector<LineagePrefixCache<Model::StagePrefixSnap>> slot_pc;
     slot_pc.reserve((size_t)n_slots);
     for (int s = 0; s < n_slots; ++s) {
-        slot_pc.emplace_back(pc_opt.enabled, per_slot_budget);
+        slot_pc.emplace_back(lineage_pc, per_slot_budget);
     }
     mutex mu;
     condition_variable wake;
@@ -239,24 +248,27 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
         vector<shared_ptr<Job>> slots(n_slots);
 
         auto complete = [&](int i, const char* err = nullptr) {
-            auto j = exchange(slots[i], nullptr);
-            if (pc_opt.enabled) {
-                if (err == nullptr && j->prefill_done && j->pc_active &&
+            auto j = slots[i];
+            if (!j) return;
+            if (model.kv_zc_enabled()) model.zc_release_slot(i);
+            if (lineage_pc) {
+                if (err == nullptr && !j->cancelled && j->prefill_done && j->pc_active &&
                     j->committed_tokens.size() == (size_t)model.slot_pos(i)) {
                     slot_pc[(size_t)i].set_live(move(j->committed_tokens), K > 0);
-                } else if (err != nullptr || !j->prefill_done) {
+                } else {
                     slot_pc[(size_t)i].invalidate_all();
                 }
             }
             if (j->stats.completion_tokens > 0)
                 j->stats.decode_ms = since(j->decode);
+            slots[i].reset();
             j->finish(err);
         };
         auto fail_all = [&](const char* message) {
-            // Caller holds mu. Failure reporting must not allocate on the worker.
+            // Caller holds mu. Failure reporting must not allocate on the worker or touch the device.
             done = true;
-            for (int i = 0; i < cfg.max_concurrent; ++i)
-                if (slots[i]) complete(i, message);
+            for (auto& job : slots)
+                if (job) job->finish(message);
             for (auto& j : pending) j->finish(message);
             pending.clear();
         };
@@ -304,7 +316,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                     const bool has_vis = !next_req.images.empty();
                     for (int l = 0; l < cfg.max_concurrent; l++) {
                         if (slots[l]) continue;
-                        if (!pc_opt.enabled) {
+                        if (!lineage_pc) {
                             best = l;
                             break;
                         }
@@ -318,6 +330,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                     }
                     if (best < 0) break;
                     slots[best] = pending.front();
+                    slots[best]->admission_reuse = max(0, best_hit);
                     pending.pop_front();
                 }
             }
@@ -341,10 +354,12 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                         continue;
                     }
                     if (j.pos < (int)j.req.prompt_ids.size()) {
-                        backlog += int(j.req.prompt_ids.size()) - j.pos;
+                        const int size = int(j.req.prompt_ids.size());
+                        const int reused = j.pc_checked ? 0 : j.admission_reuse;
+                        backlog += size - max(j.pos, reused);
                         if (pre < 0)
                             pre = i;
-                        if (short_job < 0 && int(j.req.prompt_ids.size()) <= model.chunk_limit() &&
+                        if (short_job < 0 && size - reused <= model.chunk_limit() &&
                             (!j.encoding() || (j.req.images.size() == 1 && j.req.images[0].num_tokens <= 512)))
                             short_job = i;
                     } else if (j.writable()) {
@@ -376,8 +391,22 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                             r.on_start();
                         j.start = Clock::now();
                         j.stats.prompt_tokens = r.prompt_ids.size();
+                        if constexpr (requires { model.zc_try_attach_prefix(0, r.prompt_ids, 0); }) {
+                            if (zc_pc && r.images.empty()) {
+                                const size_t hit = model.zc_try_attach_prefix(pre, r.prompt_ids, r.system_prefix_tokens);
+                                if (hit > 0) {
+                                    j.pos = static_cast<int>(hit);
+                                    j.stats.cached_tokens = static_cast<int>(hit);
+                                    j.stats.prefix_result = PrefixCacheResult::Snapshot;
+                                } else {
+                                    j.stats.prefix_result = PrefixCacheResult::Miss;
+                                }
+                                report_cache_read_tokens(r, j.pos);
+                            }
+                        }
                     }
                     int n = 0;
+                    const int prev_pos = j.pos;
                     if (j.encoding()) {
                         r.muse_vision->advance();
                         r.muse_vision->attach_cached();
@@ -386,22 +415,25 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                             j.pc_checked = true;
                             if (!r.images.empty()) {
                                 slot_pc[(size_t)pre].invalidate_all();
-                                if (pc_opt.enabled) model.reset_slot_kv(pre);
+                                if (lineage_pc) model.reset_slot_kv(pre);
                                 j.pc_active = false;
-                            } else if (pc_opt.enabled) {
+                            } else if (lineage_pc) {
                                 Model::StagePrefixSnap snap;
                                 auto m = slot_pc[(size_t)pre].match_and_prepare(r.prompt_ids, K > 0, &snap);
                                 if (m.kind == LineagePrefixCache<Model::StagePrefixSnap>::MatchKind::Live &&
                                     m.matched_len == model.slot_pos(pre)) {
                                     j.pos = m.matched_len;
+                                    j.stats.prefix_result = PrefixCacheResult::Live;
                                 } else if (m.kind == LineagePrefixCache<Model::StagePrefixSnap>::MatchKind::Snapshot) {
                                     model.restore_slot_prefix_snapshot(pre, snap);
                                     j.pos = m.matched_len;
+                                    j.stats.prefix_result = PrefixCacheResult::Snapshot;
                                 } else {
                                     if (m.kind == LineagePrefixCache<Model::StagePrefixSnap>::MatchKind::Live)
                                         slot_pc[(size_t)pre].invalidate_all();
                                     model.reset_slot_kv(pre);
                                     j.pos = 0;
+                                    j.stats.prefix_result = PrefixCacheResult::Miss;
                                 }
                                 j.pc_active = true;
                                 j.stats.cached_tokens = j.pos;
@@ -446,6 +478,20 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                         }
                     }
                     bool last = j.pos == (int)r.prompt_ids.size();
+                    if constexpr (requires { model.zc_publish_prefix(0, r.prompt_ids, 0); }) {
+                        if (zc_pc && r.images.empty() && n > 0) {
+                            const int sys_full = (r.system_prefix_tokens >= 1024)
+                                                     ? (r.system_prefix_tokens / 1024) * 1024
+                                                     : 0;
+                            if (sys_full >= 1024 && prev_pos < sys_full && j.pos >= sys_full) {
+                                model.zc_publish_prefix(pre, r.prompt_ids, sys_full);
+                            }
+                            if (last && j.pos >= 1024) {
+                                const int full_end = (j.pos / 1024) * 1024;
+                                if (full_end != sys_full) model.zc_publish_prefix(pre, r.prompt_ids, full_end);
+                            }
+                        }
+                    }
                     gave_priority = bypass;
                     if (last && r.max_tokens > 1)
                         remaining = min(remaining, r.max_tokens - 1);
@@ -514,6 +560,12 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                     input.insert(input.end(), j.drafts.begin(), j.drafts.end());
                 }
                 if (!input.empty()) {
+                    if constexpr (requires { model.zc_prepare_slot_write(0, 0, 0); }) {
+                        if (model.kv_zc_enabled()) {
+                            for (const auto& span : spans)
+                                model.zc_prepare_slot_write(span.slot, span.position, span.position + span.rows);
+                        }
+                    }
                     model.layout(spans);
                     model.forward_topk(input, 0, nullptr, true, rows);
                     vector<int> counts;
@@ -559,14 +611,18 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                             send(i, token);
                         }
                         // Never retain an ended or disconnected request's assistant history.
-                        if (!slots[i])
-                            counts.back() = 0;
-                        else if (j.pc_active) {
-                            for (int t = 0; t < count; ++t)
-                                j.committed_tokens.push_back(t < accepted ? j.drafts[t] : bonus);
-                        }
+                        if (!slots[i]) counts.back() = 0;
                     }
                     model.commit_batch(counts);
+                    size_t start = 0;
+                    for (size_t n = 0; n < spans.size(); ++n) {
+                        auto& job = slots[spans[n].slot];
+                        if (job && job->pc_active)
+                            job->committed_tokens.insert(job->committed_tokens.end(),
+                                                         input.begin() + start,
+                                                         input.begin() + start + counts[n]);
+                        start += spans[n].rows;
+                    }
                 }
             } catch (...) {
                 // A failed shared GPU operation invalidates the device state. Fail closed.
@@ -617,6 +673,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
             if (done || pending.size() >= max_pending)
                 throw runtime_error("scheduler unavailable");
             pending.push_back(j);
+            events.pending_pushed();
         }
         wake.notify_one();
         return j->consume(move(cb), queue_event);

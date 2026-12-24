@@ -4584,14 +4584,12 @@ kernel void gemma4_attn_prefill_xmx_su_bf16_d512(
         intel_sub_group_block_write(_gvs + 768, as_uint((ushort2)(va0.s6, vb0.s6))); \
         intel_sub_group_block_write(_gvs + 896, as_uint((ushort2)(va0.s7, vb0.s7))); \
     }
-    #define G4SU_TILE(J, TOK, AM) { \
-        TOK = g4x_tile_token_dense((J), lane, k_end); \
-        AM  = g4x_tile_mask_dense((J), TOK, pr, pos_min); \
-    }
+    #define G4SU_TILE_TOK(J) g4x_tile_token_dense((J), lane, k_end)
 
-    int t0, t1, t2, t3;
-    uint am0, am1, am2, am3;
-    G4SU_TILE(0, t0, am0); G4SU_TILE(1, t1, am1); G4SU_TILE(2, t2, am2); G4SU_TILE(3, t3, am3);
+    const int t0 = G4SU_TILE_TOK(0);
+    const int t1 = G4SU_TILE_TOK(1);
+    int t2 = G4SU_TILE_TOK(2);
+    int t3 = G4SU_TILE_TOK(3);
     G4SU_LOAD_K(t0); G4SU_STORE_K(0);
     G4SU_LOAD_K(t1); G4SU_STORE_K(1);
     G4SU_LOAD_V(t0); G4SU_STORE_V(0);
@@ -4624,6 +4622,7 @@ kernel void gemma4_attn_prefill_xmx_su_bf16_d512(
         G4SU_STORE_V(cur ^ 1);
         G4SU_LOAD_V(t2);
         if (hvalid) {
+            const uint am0 = g4x_tile_mask_dense(i, G4SU_TILE_TOK(i), pr, pos_min);
             local const uint* xr = xrp + cur * G4X_XT;
             const float8 p0 = as_float8(intel_sub_group_block_read8(xr));
             const float8 p1 = as_float8(intel_sub_group_block_read8(xr + 128));
@@ -4658,11 +4657,10 @@ kernel void gemma4_attn_prefill_xmx_su_bf16_d512(
             G4SU_PV(0) G4SU_PV(1) G4SU_PV(2) G4SU_PV(3) G4SU_PV(4) G4SU_PV(5) G4SU_PV(6) G4SU_PV(7)
             #undef G4SU_PV
         }
-        am0 = am1; am1 = am2; am2 = am3;
         t2 = t3;
-        G4SU_TILE(i + 4, t3, am3);
+        t3 = G4SU_TILE_TOK(i + 4);
     }
-    #undef G4SU_TILE
+    #undef G4SU_TILE_TOK
     #undef G4SU_STORE_V
     #undef G4SU_STORE_K
     #undef G4SU_LOAD_V
@@ -6296,6 +6294,128 @@ kernel void nh_gated_rmsnorm_bf16(
     for (int j = 0; j < per; ++j) {
         const long i = base + lid + (j << 8);
         out[(long)m * I + i] = f32_to_bf16(gv[j] * r * bf16_to_f32(w[i]));
+    }
+}
+
+// FWHT128 rotation + INT8 quantization with one scale per 128-block, the input of qwen4_i8_row_w8a8_g128_prefill.
+// Q[m, k] = rint(v * 127 / max|v|) over the block, Sx[k / 128, m] = max|v| / 127. V: rotated-to-be float[8] of one block.
+inline void nh_actq8_g128_block(float v[8], const int lane, global char* q, global float* sx) {
+    g4_fwht128_sg16(v, lane);
+    float mx = 1e-12f;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) mx = fmax(mx, fabs(v[j]));
+    mx = sub_group_reduce_max(mx);
+    const float inv = 127.0f / mx;
+    uchar8 o;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) o[j] = (uchar)(char)(int)clamp(rint(v[j] * inv), -127.0f, 127.0f);
+    intel_sub_group_block_write_uc8((global uchar*)q, o);
+    if (lane == 0) *sx = mx / 127.0f;
+}
+
+// Grid: (M, 1, 1), Local: (256, 1, 1). K % 128 == 0.
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void nh_fwht128_actq8_g128(
+    global const ushort* restrict X,     // [M, K] BF16
+    global const char*   restrict Signs, // [K] int8
+    global char*         restrict Xi8,   // [M, K] INT8
+    global float*        restrict Sx,    // [K/128, M] FP32
+    const int K, const int M
+) {
+    const int m = (int)get_group_id(0), lane = (int)get_sub_group_local_id();
+    for (int b = (int)get_sub_group_id(); b < (K >> 7); b += (int)get_num_sub_groups()) {
+        const long at = (long)m * K + (b << 7);
+        const ushort8 xq = intel_sub_group_block_read_us8(X + at);
+        const char8 sgn = as_char8(intel_sub_group_block_read_uc8((global const uchar*)Signs + (b << 7)));
+        float v[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) v[j] = bf16_to_f32(xq[j]) * (float)sgn[j];
+        nh_actq8_g128_block(v, lane, Xi8 + at, Sx + (long)b * M + m);
+    }
+}
+
+// nh_relu2_bf16 -> nh_fwht128_actq8_g128 in one launch per row (the shared expert's down_proj input), byte for byte.
+// Grid: (M, 1, 1), Local: (256, 1, 1). K % 128 == 0.
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void nh_relu2_had128_actq8_g128(
+    global const ushort* restrict X,     // [M, K] BF16
+    global const char*   restrict Signs, // [K] int8
+    global char*         restrict Xi8,   // [M, K] INT8
+    global float*        restrict Sx,    // [K/128, M] FP32
+    const int K, const int M
+) {
+    const int m = (int)get_group_id(0), lane = (int)get_sub_group_local_id();
+    for (int b = (int)get_sub_group_id(); b < (K >> 7); b += (int)get_num_sub_groups()) {
+        const long at = (long)m * K + (b << 7);
+        const ushort8 xq = intel_sub_group_block_read_us8(X + at);
+        const char8 sgn = as_char8(intel_sub_group_block_read_uc8((global const uchar*)Signs + (b << 7)));
+        float v[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float u = fmax(bf16_to_f32(xq[j]), 0.0f);
+            v[j] = bf16_to_f32(f32_to_bf16(u * u)) * (float)sgn[j];
+        }
+        nh_actq8_g128_block(v, lane, Xi8 + at, Sx + (long)b * M + m);
+    }
+}
+
+// nh_gated_rmsnorm_bf16 -> nh_fwht128_actq8_g128 in one launch per row (the W8A8 input of the Mamba out_proj), byte for
+// byte: the same group sums in the same order and the same BF16 rounding of the normalized value, without the [M, I]
+// BF16 round trip. Sub-group sg owns the 128-blocks 2 j + (sg & 1) of group sg / 2, i.e. the partial sums
+// 8 (sg & 1) .. +7 of that group's 16.
+// Grid: (M, 1, 1), Local: (32 * I / GS, 1, 1). GS % 256 == 0, GS / 256 <= 4, I / GS <= 16.
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void nh_gated_rmsnorm_had128_actq8_g128(
+    global const ushort* restrict y,     // [M, I] BF16
+    global const ushort* restrict z,     // [M, z_stride] BF16 (first I columns used)
+    global const ushort* restrict w,     // [I] BF16
+    global const char*   restrict Signs, // [I] int8
+    global char*         restrict Xi8,   // [M, I] INT8
+    global float*        restrict Sx,    // [I/128, M] FP32
+    const int I, const int z_stride, const int GS, const int M, const float eps
+) {
+    local float sums[16 * 16];
+    const int m = (int)get_group_id(0);
+    const int sg = (int)get_sub_group_id(), lane = (int)get_sub_group_local_id();
+    const int grp = sg >> 1, half_i = sg & 1, per = GS >> 8;
+    const int base = grp * GS + 128 * half_i;
+    global const ushort* yr = y + (long)m * I + base;
+    global const ushort* zr = z + (long)m * z_stride + base;
+    float gv[4][8], ss[8];
+    #pragma unroll
+    for (int v = 0; v < 8; ++v) ss[v] = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        if (j < per) {
+            const ushort8 yq = intel_sub_group_block_read_us8(yr + (j << 8));
+            const ushort8 zq = intel_sub_group_block_read_us8(zr + (j << 8));
+            #pragma unroll
+            for (int v = 0; v < 8; ++v) {
+                const float zv = bf16_to_f32(zq[v]);
+                const float g = bf16_to_f32(yq[v]) * (zv / (1.0f + exp(-zv)));
+                gv[j][v] = g;
+                ss[v] = fma(g, g, ss[v]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int v = 0; v < 8; ++v) {
+        const float t = sub_group_reduce_add(ss[v]);
+        if (lane == 0) sums[16 * grp + 8 * half_i + v] = t;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const float r = rsqrt(sub_group_reduce_add(sums[16 * grp + lane]) / (float)GS + eps);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        if (j < per) {
+            const int k0 = base + (j << 8);
+            const ushort8 wq = intel_sub_group_block_read_us8(w + k0);
+            const char8 sgn = as_char8(intel_sub_group_block_read_uc8((global const uchar*)Signs + k0));
+            #pragma unroll
+            for (int v = 0; v < 8; ++v)
+                gv[j][v] = bf16_to_f32(f32_to_bf16(gv[j][v] * r * bf16_to_f32(wq[v]))) * (float)sgn[v];
+            nh_actq8_g128_block(gv[j], lane, Xi8 + (long)m * I + k0, Sx + (long)(k0 >> 7) * M + m);
+        }
     }
 }
 

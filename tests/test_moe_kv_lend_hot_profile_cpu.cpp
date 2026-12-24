@@ -57,6 +57,15 @@ static void test_parser() {
     std::puts("parser: 0/1/unset accepted, 8 malformed values fail closed");
 }
 
+static void test_lend_class_index() {
+    CHECK(moe_lend_class_index({40}) == 0);
+    CHECK(moe_lend_class_index({5, 35}) == 1);   // mixed 5/4-bit checkpoint whose first layer is in the small class
+    CHECK(moe_lend_class_index({35, 5}) == 0);
+    CHECK(moe_lend_class_index({20, 20}) == 0);  // the first class wins a tie
+    CHECK(throws_with([] { (void)moe_lend_class_index({}); }, "no residency class"));
+    std::puts("lend class: the class with the most layers borrows");
+}
+
 // ---- 2. geometry: hand-computed page counts ----------------------------------------------------------------------
 static void test_geometry() {
     // chunk 100 B, two tensors of 30 B and 7 B per slot, 10 fixed slots, capacity 20.
@@ -407,6 +416,23 @@ static void test_warm_start() {
         MoeResidency r2(L, E, 200, W, true);
         CHECK(throws_with([&] { const int32_t dup[] = {5, 6, 5}; r2.warm_start(dup, mc); }, "duplicate"));
     }
+    // warm start puts hottest keys in lowest physical slots and refill=true refills freed tail slots only.
+    {
+        const int S = 64 + 32 + 64 + 64;
+        MoeResidency r(L, E, S, W, true);
+        uint64_t min_clock = 0;
+        const auto first = r.warm_start(ranked, min_clock);
+        CHECK(!first.empty() && first.back().key == ranked[0] && first.back().slot == 0);
+        CHECK(first.front().slot == (int)first.size() - 1);
+        const int shrunk = (int)first.size() - 16;
+        (void)r.set_active_slots(shrunk);
+        r.set_active_slots(S);
+        uint64_t rw_clock = min_clock + 10;
+        const auto refilled = r.warm_start(ranked, rw_clock, /*refill=*/true);
+        CHECK(refilled.size() == 16 && rw_clock == min_clock + 10);
+        for (const auto& ld : refilled) CHECK(ld.slot >= shrunk && ld.slot < shrunk + 16);
+        r.check_invariants();
+    }
     std::puts("warm start: hottest S-F keys resident at token 0, coldest warm key evicted first, used keys outlive warm ones");
 }
 
@@ -605,6 +631,7 @@ int main() {
         g_dir = made;
     }
     test_parser();
+    test_lend_class_index();
     test_geometry();
     for (uint64_t seed : {1, 2, 3, 4}) test_lender_pool(seed);
     test_lender_reserve_edge();

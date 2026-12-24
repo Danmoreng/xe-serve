@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #include "deepseek_v41_model.hpp"
+#include "host_util.hpp"
 #include "dsv41_moe_prefill.hpp"
 #include "dsv41_repack.hpp"
 #include "dsv41_woa_group.hpp"
@@ -35,8 +36,10 @@ namespace xe2 {
 
 // Split-D mHC mixes (dsv41_hc_mix_split_p1/p2): G = 32 work-groups fills all 32 Xe2 cores even at 1 row.
 constexpr uint32_t kDsHcSplitG = 32;
+constexpr uint32_t kDsHcSplitMaxG = 64;
 constexpr int kDsHcMixVals = 25;
 constexpr int kDsHcSplitMaxRows = 16;
+constexpr size_t kDsScratchGrowthBudgetBytes = 64ull << 20;
 
 namespace fs = std::filesystem;
 
@@ -461,7 +464,11 @@ void* DeepseekV41Model::buf(const char* name, size_t bytes, bool lendable) {
         buf_fast_[name] = &it->second;
         return it->second.p;
     }
+    size_t old_bytes = 0;
     if (it != scratch_.end()) {
+        old_bytes = it->second.bytes;
+        const size_t old_needed = std::min(it->second.needed, it->second.bytes);
+        scratch_growth_slop_ -= std::min(scratch_growth_slop_, it->second.bytes - old_needed);
         if (use_bcs_) rt_->sync_bcs();
         rt_->sync();
         exl3_prep_ = Exl3PrepState{};   // the rotated-input scratch may be the buffer replaced here
@@ -488,7 +495,16 @@ void* DeepseekV41Model::buf(const char* name, size_t bytes, bool lendable) {
         }
         it->second = ScratchBuf{};   // keep entry in place so buf_fast_ pointers stay valid
     }
-    ScratchBuf b{nullptr, bytes, false};
+    size_t alloc_bytes = bytes;
+    if (!lendable && old_bytes > 0) {
+        // Grow geometrically to avoid a sync+realloc on every one-row/token size bump, but keep the aggregate
+        // over-allocation explicitly bounded so prefill_scratch_bytes() remains a real upper bound.
+        const size_t want = std::max(bytes, std::min<size_t>(old_bytes * 2u, bytes + (size_t)(4u << 20)));
+        const size_t spare = kDsScratchGrowthBudgetBytes - std::min(scratch_growth_slop_, kDsScratchGrowthBudgetBytes);
+        alloc_bytes = bytes + std::min(want - bytes, spare);
+    }
+    scratch_growth_slop_ += alloc_bytes - bytes;
+    ScratchBuf b{nullptr, alloc_bytes, false, bytes};
     if (lendable && loan_.base) {
         for (size_t hi = 0; hi < loan_.holes.size(); ++hi) {
             const size_t h_off = loan_.holes[hi].first, h_end = h_off + loan_.holes[hi].second;
@@ -518,7 +534,7 @@ void* DeepseekV41Model::buf(const char* name, size_t bytes, bool lendable) {
             }
         }
     }
-    if (!b.p) b.p = rt_->alloc_device(bytes, 256);   // freed on regrow, by drop_scratch() and in the destructor
+    if (!b.p) b.p = rt_->alloc_device(b.bytes, 256);   // freed on regrow, by drop_scratch() and in the destructor
     vram_hwm_ = std::max<uint64_t>(vram_hwm_, rt_->alloc_device_bytes_);
     ScratchBuf& slot = scratch_[name];   // in place: front-cache pointers to this entry stay valid
     slot = b;
@@ -538,9 +554,11 @@ void DeepseekV41Model::drop_scratch() {
     }
     scratch_.clear();
     buf_fast_.clear();
+    scratch_growth_slop_ = 0;
     // per-call pointers into the scratch
     exl3_prep_ = Exl3PrepState{};
     sh_.topk = sh_.keep = nullptr;
+    for (auto& sl : slots_) sl.sh.topk = sl.sh.keep = nullptr;
     dspark_.d_main_hidden = nullptr;
     dspark_.main_hidden_cap = 0;
     dspark_.main_hidden_rows = 0;
@@ -627,8 +645,8 @@ uint64_t ds_scratch_bound_bytes(const DsScratchParams& p) {
     // stream state: ids, pm_a/pm_b, h (updated in place), window index, mHC mixes, x_a/x_n/x_sub
     b += s * (4 + hc * 8 + hc * H * 2 + win * 4 + 176 + 3 * H * 2);
     // Split-D mHC partials [16, 32, 25] FP32 (verify/backbone) + [8, 32, 25] FP32 (DSpark block).
-    b += (uint64_t)kDsHcSplitMaxRows * kDsHcSplitG * (uint64_t)kDsHcMixVals * 4 +
-         (uint64_t)8 * kDsHcSplitG * (uint64_t)kDsHcMixVals * 4;
+    b += (uint64_t)kDsHcSplitMaxRows * kDsHcSplitMaxG * (uint64_t)kDsHcMixVals * 4 +
+         (uint64_t)8 * kDsHcSplitMaxG * (uint64_t)kDsHcMixVals * 4;
     // A later prefill chunk may hold both window tables: layers that continue their ring, and decoder layers a YOCO row
     // plan starts inside it. Not at verify size: the non-loan headroom stays as it was, and two tables of at most
     // kMaxVerify rows fit the slack below.
@@ -694,6 +712,10 @@ uint64_t ds_scratch_bound_bytes(const DsScratchParams& p) {
             b += (uint64_t)G * slot + dsv41_woa_table_capacity(G);
         }
     }
+    // Multi-slot batched decode per-slot top-k / candidate-mask slices (forward_slots). forward_slots is a
+    // decode-only path capped at kMaxVerify rows; large prefill chunks never allocate these per-slot slices.
+    if (s > 1 && s <= (uint64_t)DeepseekV41Model::kMaxVerify && c.idx_topk > 0)
+        b += s * ((uint64_t)std::max(1, c.idx_topk) * 4 + cand_nb + 128);
     // Output head (one row; verify adds the extra rows in ds_scratch_headroom_bytes).
     b += (uint64_t)c.vocab * 4 + (uint64_t)c.vocab * 2;
     // DSpark taps and seed / draft / propose scratch.
@@ -713,7 +735,7 @@ uint64_t ds_scratch_bound_bytes(const DsScratchParams& p) {
         }
     }
     b += 1ull << 20;   // alignment slack across buf() names
-    return b + b / 10;
+    return b + b / 10 + kDsScratchGrowthBudgetBytes;   // bounded geometric-regrowth slack in buf()
 }
 
 uint64_t ds_scratch_headroom_bytes(const DsScratchParams& p, int max_verify_rows) {
@@ -764,7 +786,11 @@ std::vector<int> ds_pack_expert_slots(const std::vector<DsPoolDemand>& pools, ui
             if (d.slot_bytes == 0) continue;
             const int room = std::max(0, d.total_experts - slots[(size_t)i]);
             const uint64_t pneed = d.slot_bytes * (uint64_t)room;
+#if defined(_MSC_VER) && !defined(__clang__)
+            const uint64_t share = (uint64_t)((double)extra_cap * ((double)pneed / (double)rem_need));
+#else
             const uint64_t share = (uint64_t)(((unsigned __int128)extra_cap * pneed) / rem_need);
+#endif
             const int add = (int)std::min<uint64_t>((uint64_t)room, share / d.slot_bytes);
             slots[(size_t)i] += add;
             used += (uint64_t)add * d.slot_bytes;
@@ -1416,6 +1442,16 @@ void DeepseekV41Model::init(const std::string& model_dir) {
         throw std::runtime_error("Fail-closed: deepseek_v41 --ep 2 runs the full layer stack on every rank (got layers [" +
                                  std::to_string(lb_) + ", " + std::to_string(le_) + "))");
     }
+    if (opt_.slots < 1 || opt_.slots > kMaxSlots) {
+        throw std::runtime_error("Fail-closed: deepseek_v41 slots must be in 1.." + std::to_string(kMaxSlots) +
+                                 " (got " + std::to_string(opt_.slots) + ")");
+    }
+    if (opt_.slots > 1 && (ep_size_ > 1 || lb_ != 0 || le_ != cfg_.n_layers)) {
+        throw std::runtime_error("Fail-closed: deepseek_v41 multi-slot batching requires a single full-stack GPU (--pp 1, no --ep)");
+    }
+    num_slots_ = opt_.slots;
+    active_slot_ = 0;
+    slots_.assign((size_t)num_slots_, SlotState{});
     st_.open_dir(model_dir);
     // every tensor must belong to a known family (formats are checked when each one is loaded)
     static const std::regex known(R"(^(layers\.\d+\..+|embed\.weight|head\.(weight|suh|svh|mul1|trellis)|norm\.weight|engram\..+|mtp\..+|vision\..+|aligner\..+|image_(start|end|newline))$)");
@@ -1458,8 +1494,10 @@ void DeepseekV41Model::init(const std::string& model_dir) {
             topk32_enable_ = (es == "1");
         }
         topk32_min_tc_ = dsv41_parse_env_int("XE_DSV41_TOPK32_MIN_TC", std::getenv("XE_DSV41_TOPK32_MIN_TC"), 24576, 1024, 1 << 24);
-        mod_ = rt_->load_module(opt_.kernel_dir, "deepseek_v41_ops");
-        mod_128_ = rt_->load_module(opt_.kernel_dir, "deepseek_v41_ops_decode128");
+        mod_ = rt_->load_module(opt_.kernel_dir, "deepseek_v41_ops",
+                                "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
+        mod_128_ = rt_->load_module(opt_.kernel_dir, "deepseek_v41_ops_decode128",
+                                    "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt");
         k_sparse_attn16_ = rt_->get_kernel(mod_128_, "dsv41_sparse_attn");
         k_fp8_xmx_ = (decode128_enable_ && mod_128_) ? rt_->try_get_kernel(mod_128_, "dsv41_fp8_xmx_gemm") : nullptr;
         if (!k_fp8_xmx_) k_fp8_xmx_ = rt_->try_get_kernel(mod_, "dsv41_fp8_xmx_gemm");
@@ -1488,6 +1526,7 @@ void DeepseekV41Model::init(const std::string& model_dir) {
             const bool p2 = try_K("dsv41_hc_mix_split_p2") != nullptr;
             hc_split_ = p1 && p2;
         }
+        moe_host_meta_ = !(std::getenv("XE_MOE_HOST_META") && std::string(std::getenv("XE_MOE_HOST_META")) == "0");
         if (cfg_.is_exl3) load_exl3_kernels();
         use_bcs_ = rt_->init_copy_engine(kCopyEvents);
         {
@@ -2011,11 +2050,19 @@ void DeepseekV41Model::load_weights() {
             }
             y.c_norm = upload_tensor_bf16_or_f16(p + "attn.compressor.norm.weight", {c.head_dim});
             const size_t rows = (size_t)opt_.max_seq_len / (size_t)y.ratio;
-            y.cmp_kv = dalloc(rows * c.head_dim * 2);
-            dzero(y.cmp_kv, rows * c.head_dim * 2);
+            y.cmp_kv_stride = rows * c.head_dim * 2;
+            y.cmp_kv_base = dalloc(y.cmp_kv_stride * (size_t)num_slots_);
+            dzero(y.cmp_kv_base, y.cmp_kv_stride * (size_t)num_slots_);
+            y.cmp_kv = y.cmp_kv_base;
             if (y.ratio > 1) {
-                y.c_state_kv = dalloc((size_t)y.ratio * c.head_dim * 4);
-                y.c_state_sc = dalloc((size_t)y.ratio * c.head_dim * 4);
+                y.c_state_kv_stride = (size_t)y.ratio * c.head_dim * 4;
+                y.c_state_sc_stride = (size_t)y.ratio * c.head_dim * 4;
+                y.c_state_kv_base = dalloc(y.c_state_kv_stride * (size_t)num_slots_);
+                y.c_state_sc_base = dalloc(y.c_state_sc_stride * (size_t)num_slots_);
+                dzero(y.c_state_kv_base, y.c_state_kv_stride * (size_t)num_slots_);
+                dzero(y.c_state_sc_base, y.c_state_sc_stride * (size_t)num_slots_);
+                y.c_state_kv = y.c_state_kv_base;
+                y.c_state_sc = y.c_state_sc_base;
                 y.c_state_kv_bak = dalloc((size_t)y.ratio * c.head_dim * 4);
                 y.c_state_sc_bak = dalloc((size_t)y.ratio * c.head_dim * 4);
                 y.c_verify_kv = dalloc((size_t)kMaxVerify * c.head_dim * 4);
@@ -2030,14 +2077,18 @@ void DeepseekV41Model::load_weights() {
                 y.i_wk = upload_tensor_bf16_or_f16(p + "attn.indexer.wk.weight", {c.idx_dim, c.head_dim});
                 y.i_knorm = upload_tensor_bf16_or_f16(p + "attn.indexer.k_norm.weight", {c.idx_dim});
                 const size_t rows = (size_t)opt_.max_seq_len / (size_t)y.ratio;
-                y.idx_k = dalloc(rows * c.idx_dim * 2);
-                dzero(y.idx_k, rows * c.idx_dim * 2);
+                y.idx_k_stride = rows * c.idx_dim * 2;
+                y.idx_k_base = dalloc(y.idx_k_stride * (size_t)num_slots_);
+                dzero(y.idx_k_base, y.idx_k_stride * (size_t)num_slots_);
+                y.idx_k = y.idx_k_base;
             }
         } else if (st_.has(p + "attn.indexer.wq_b.weight") || st_.has(p + "attn.indexer.wq_b.trellis")) {
             throw std::runtime_error("Fail-closed: layer " + std::to_string(l) + " has indexer weights but is not an index source");
         }
-        y.win_kv = dalloc((size_t)c.window * c.head_dim * 2);
-        dzero(y.win_kv, (size_t)c.window * c.head_dim * 2);
+        y.win_kv_stride = (size_t)c.window * c.head_dim * 2;
+        y.win_kv_base = dalloc(y.win_kv_stride * (size_t)num_slots_);
+        dzero(y.win_kv_base, y.win_kv_stride * (size_t)num_slots_);
+        y.win_kv = y.win_kv_base;
         y.win_kv_bak = dalloc((size_t)kMaxVerify * c.head_dim * 2);
         y.gate_w = upload_tensor_bf16_or_f16(p + "ffn.gate.weight", {c.E, H});
         y.gate_b = upload_tensor_f32_or_f16(p + "ffn.gate.bias", {c.E});
@@ -3744,6 +3795,7 @@ void DeepseekV41Model::ensure_resident(Layer& y, const std::vector<int>& experts
                         std::string ring_err;
                         const auto t_run0 = std::chrono::steady_clock::now();
                         if (!rtasks.empty()) {
+#ifdef DSV41_HAVE_LINUX_IO_URING
                             if (cold_uring_active()) {
                                 const size_t n_tasks = rtasks.size();
                                 const bool ran = cold_ring_->run(
@@ -3774,7 +3826,9 @@ void DeepseekV41Model::ensure_resident(Layer& y, const std::vector<int>& experts
                                         }
                                     }
                                 }
-                            } else {
+                            } else
+#endif
+                            {
                                 cold_uring_failed_ = true;
                                 for (size_t ti = 0; ti < rtasks.size(); ++ti) {
                                     try {
@@ -4119,11 +4173,36 @@ void DeepseekV41Model::ds_linear_bf16in(const void* x, const DsLin& w, void* y, 
     }
 }
 void DeepseekV41Model::bf16_linear(const void* x, const void* w, void* y, int M, int N, int Kd, bool out_f32) {
+    static const bool use_bf16_sm8 = ds_parse_switch("XE_BF16_SM8", std::getenv("XE_BF16_SM8"), false);
+    // Experimental opt-in: dsv41_bf16_linear_sm8 uses a different FP32 reduction order, so it is not bit-identical
+    // to the stock path even though each row is M-invariant. Keep it off by default; FP32 output always uses the
+    // stock path. XE_BF16_SM8=1 is for performance study only, not a stock-output compatibility mode.
+    if (use_bf16_sm8 && !out_f32 && M >= 1 && M <= kMaxVerify && N <= 512 && (Kd % 4 == 0)) {
+        if (auto k = rt_->try_get_kernel(mod_, "dsv41_bf16_linear_sm8")) {
+            for (int r0 = 0; r0 < M; r0 += 8) {
+                const int rm = std::min(8, M - r0);
+                const void* xr = static_cast<const uint8_t*>(x) + (size_t)r0 * (size_t)Kd * 2u;
+                void* yr = static_cast<uint8_t*>(y) + (size_t)r0 * (size_t)N * 2u;
+                rt_->launch(k, (uint32_t)N, 1u, 1u, 256u, 1u, 1u, xr, w, yr, rm, N, Kd, Kd, 0);
+            }
+            return;
+        }
+    }
     // M = 1..kMaxVerify (16) stays on M-invariant dsv41_bf16_linear_r4 by default (ndiff = 0 for --dspark 0..15);
     // dsv41_bf16_linear_xmx is gated strictly at M > kMaxVerify (unless opt-in XE_DSV41_XMX_SMALL=1).
     if (dsv41_pick_bf16_linear(M, Kd, xmx_small_) == Dsv41Bf16LinKind::Xmx) {
-        rt_->launch(K("dsv41_bf16_linear_xmx"), (uint32_t)((N + 31) / 32), (uint32_t)((M + 31) / 32), 1u,
-                    128u, 1u, 1u, x, w, y, M, N, Kd, Kd, out_f32 ? 1 : 0);
+        // dsv41_bf16_linear_xmx_blk is bit-identical to dsv41_bf16_linear_xmx (same ascending 16-wide DPAS K
+        // steps in FP32, same output rounding; bitwise parity in tests/test_dsv41_gemm_gpu.cpp) but reads every
+        // 128-column weight panel once instead of re-streaming both operands per 32x32 work-group: 1.1x-12x at
+        // M = 1..512 on bmg_g31. Requires K % 32 == 0 (the 32x32 tile only needs K % 16 == 0).
+        if ((Kd % 32) == 0) {
+            const int mg = (M + 31) / 32, ng = (N + 127) / 128;
+            rt_->launch(K("dsv41_bf16_linear_xmx_blk"), (uint32_t)(mg * ng), 1u, 1u, 128u, 1u, 1u,
+                        x, w, y, M, N, Kd, Kd, out_f32 ? 1 : 0);
+        } else {
+            rt_->launch(K("dsv41_bf16_linear_xmx"), (uint32_t)((N + 31) / 32), (uint32_t)((M + 31) / 32), 1u,
+                        128u, 1u, 1u, x, w, y, M, N, Kd, Kd, out_f32 ? 1 : 0);
+        }
         return;
     }
     // 4 output rows per sub-group share the activation loads (M <= 8 per y-group); M-invariant per row.
@@ -4533,12 +4612,12 @@ void DeepseekV41Model::attention(int l, const void* x, void* out, int S, int sta
                     throw std::runtime_error("Fail-closed: active idx_k owner ratio mismatch at layer " + std::to_string(l));
                 }
                 const int k = std::min(c.idx_topk, clen);
-                sh_.topk = buf("ix_topk", (size_t)Sq * (size_t)std::max(k, 1) * 4);
+                sh_.topk = aq.topk_out ? aq.topk_out : buf("ix_topk", (size_t)Sq * (size_t)std::max(k, 1) * 4);
                 sh_.nc = k;
                 sh_.topk_pos0 = q_pos0;
                 if (y.cand_src) {
                     cand_nb = (clen + c.cand_bs - 1) / c.cand_bs;
-                    sh_.keep = buf("ix_keep", (size_t)Sq * (size_t)cand_nb);
+                    sh_.keep = aq.keep_out ? aq.keep_out : buf("ix_keep", (size_t)Sq * (size_t)cand_nb);
                     sh_.keep_tc = clen;
                     sh_.keep_nb = cand_nb;
                     sh_.keep_pos0 = q_pos0;
@@ -4761,12 +4840,13 @@ void DeepseekV41Model::moe(Layer& y, int l_dbg, const void* x, void* out, int S,
     const auto tm0 = pclock::now();
     const TierCounters tc0 = tc_;
 
-    void* d_idx = buf("moe_idx", n_fetch * 4);
-    void* d_w = buf("moe_w", n_fetch * 4);
+    const bool host_meta = moe_host_meta_ && S <= 16 && phase != DsExecPhase::Prefill;
+    void* d_idx = host_meta ? static_cast<void*>(h_router_idx_) : buf("moe_idx", n_fetch * 4);
+    void* d_w = host_meta ? static_cast<void*>(h_router_w_) : buf("moe_w", n_fetch * 4);
     // Logits kernel + top-k kernel (RTR_TK = 8 tokens per work-group); both pairs are bit-identical to
     // dsv41_router. Prefill (S > 16): RTR_M = 8 tokens, 64 experts per work-group, x chunk staged in local memory.
-    // Decode, verify and DSpark drafts (S <= 16): one sub-group per expert, 4 experts per work-group, every gate
-    // row read once for all S tokens (dsv41_router ran one work-group per token: S work-groups for the 3.9 MiB gate).
+    // Decode, verify and DSpark drafts (S <= 16): 1 subgroup per expert. The 4-way K-split
+    // changed the FP32 reduction order, so this path stays on dsv41_router_sm_logits.
     void* d_score = buf("moe_router_score", (size_t)S * (size_t)E * 4);
     if (dsv41_pick_router(S) == Dsv41RouterKind::MtLogits) {
         rt_->launch(K("dsv41_router_mt_logits"), (uint32_t)((E + 63) / 64), (uint32_t)((S + 7) / 8), 1, 256, 1, 1,
@@ -4778,12 +4858,14 @@ void DeepseekV41Model::moe(Layer& y, int l_dbg, const void* x, void* out, int S,
     rt_->launch(K("dsv41_router_mt_topk"), (uint32_t)((S + 7) / 8), 1, 1, 128, 1, 1, d_score, y.gate_b,
                 d_idx, d_w, S, E, k_fetch, use_cache_route ? 0 : (c.norm_topk ? 1 : 0),
                 use_cache_route ? 1.0f : c.route_scale);
-    // In-order CCS: the router kernels finish before the D2H, and the D2H before the barrier that signals router_ev_.
+    // In-order CCS: the router kernels finish before the D2H (or direct Host-USM write), before signaling router_ev_.
     // The host waits for that event, not for the list, so the shared expert queued behind the barrier runs on the GPU
     // while the host wakes up, groups the pairs and makes the experts resident. Every command queued before the barrier
     // has finished when it signals, which also retires the pinned pair tables of the previous layer.
-    rt_->d2h(h_router_idx_, d_idx, n_fetch * 4);
-    rt_->d2h(h_router_w_, d_w, n_fetch * 4);
+    if (!host_meta) {
+        rt_->d2h(h_router_idx_, d_idx, n_fetch * 4);
+        rt_->d2h(h_router_w_, d_w, n_fetch * 4);
+    }
     const bool cpu_cold_eligible =
         cpu_cold_pool_ != nullptr && is_layer_exl3 && ep.vram_idx && ep.host_idx &&
         phase != DsExecPhase::Prefill && S <= kExl3CpuColdMaxTokens && S <= kGroupedMoeMaxRows &&
@@ -5413,15 +5495,17 @@ void DeepseekV41Model::moe(Layer& y, int l_dbg, const void* x, void* out, int S,
             h_moe_pw_[i] = 0.0f;
         }
     }
-    void* d_tok = (!is_layer_exl3 || S > 1 || grouped) ? buf("moe_tok", (size_t)P * 4) : nullptr;
-    void* d_pid = !is_layer_exl3 ? buf("moe_pid", (size_t)P * 4) : nullptr;
-    void* d_pw = buf("moe_pw", (size_t)P * 4);
-    void* d_ord = (!is_layer_exl3 || grouped || grouped_pre) ? buf("moe_ord", (size_t)P * 4) : nullptr;
-    // Persistent pinned host buffers -> safe async H2D without rt_->sync(), overlapping shared_expert & NVMe!
-    if (d_tok) rt_->h2d(d_tok, h_moe_tok_, (size_t)P * 4);
-    if (d_pid) rt_->h2d(d_pid, h_moe_pid_, (size_t)P * 4);
-    rt_->h2d(d_pw, h_moe_pw_, (size_t)P * 4);
-    if (d_ord) rt_->h2d(d_ord, h_moe_ord_, (size_t)P * 4);
+    void* d_tok = (!is_layer_exl3 || S > 1 || grouped) ? (host_meta ? static_cast<void*>(h_moe_tok_) : buf("moe_tok", (size_t)P * 4)) : nullptr;
+    void* d_pid = !is_layer_exl3 ? (host_meta ? static_cast<void*>(h_moe_pid_) : buf("moe_pid", (size_t)P * 4)) : nullptr;
+    void* d_pw = host_meta ? static_cast<void*>(h_moe_pw_) : buf("moe_pw", (size_t)P * 4);
+    void* d_ord = (!is_layer_exl3 || grouped || grouped_pre) ? (host_meta ? static_cast<void*>(h_moe_ord_) : buf("moe_ord", (size_t)P * 4)) : nullptr;
+    // Persistent pinned host buffers -> safe async H2D (or direct Host-USM pointer when host_meta is active).
+    if (!host_meta) {
+        if (d_tok) rt_->h2d(d_tok, h_moe_tok_, (size_t)P * 4);
+        if (d_pid) rt_->h2d(d_pid, h_moe_pid_, (size_t)P * 4);
+        rt_->h2d(d_pw, h_moe_pw_, (size_t)P * 4);
+        if (d_ord) rt_->h2d(d_ord, h_moe_ord_, (size_t)P * 4);
+    }
 
     if (prof_) prof_acc_.group += pms(tg0);
     std::vector<int>& slots = moe_slots_;
@@ -5447,10 +5531,10 @@ void DeepseekV41Model::moe(Layer& y, int l_dbg, const void* x, void* out, int S,
             void* gp = buf("moe_gp", (size_t)P * I * 2);
             void* up = buf("moe_up", (size_t)P * I * 2);
             void* a_d = buf("moe_a_d", (size_t)P * I * 2);
-            void* d_slot = buf("moe_pslot", (size_t)P * 4);
-            void* d_grp = buf("moe_grp", (size_t)P * 3 * 4);
             int32_t* h_slot = h_moe_grp_;
             int32_t* h_grp = h_moe_grp_ + P;
+            void* d_slot = host_meta ? static_cast<void*>(h_slot) : buf("moe_pslot", (size_t)P * 4);
+            void* d_grp = host_meta ? static_cast<void*>(h_grp) : buf("moe_grp", (size_t)P * 3 * 4);
             int split_wi = 0;
             for (size_t w0 = 0; w0 < experts.size();) {
                 const size_t w1 = (n_split_waves > 0 && split_wi < n_split_waves)
@@ -5482,8 +5566,10 @@ void DeepseekV41Model::moe(Layer& y, int l_dbg, const void* x, void* out, int S,
                 }
                 void* d_slot_w = (uint8_t*)d_slot + (size_t)pa * 4;
                 void* d_grp_w = (uint8_t*)d_grp + 3 * w0 * 4;
-                rt_->h2d(d_slot_w, h_slot + pa, (size_t)np * 4);
-                rt_->h2d(d_grp_w, h_grp + 3 * w0, (size_t)ng * 3 * 4);
+                if (!host_meta) {
+                    rt_->h2d(d_slot_w, h_slot + pa, (size_t)np * 4);
+                    rt_->h2d(d_grp_w, h_grp + 3 * w0, (size_t)ng * 3 * 4);
+                }
                 void* a_g_w = (uint8_t*)a_g + (size_t)pa * H * 2;
                 void* a_u_w = (uint8_t*)a_u + (size_t)pa * H * 2;
                 const size_t routed_begin = rt_->ts_cursor_;
@@ -6157,6 +6243,311 @@ void DeepseekV41Model::restore_prefix_snapshot(const StagePrefixSnap& snap) {
     exported_ = snap.exported;
 }
 
+void dsv41_validate_slot_steps(const std::vector<DsSlotStep>& active, int num_slots, int vocab) {
+    if (active.empty()) throw std::runtime_error("Fail-closed: deepseek_v41 forward_slots requires at least 1 active slot");
+    if (num_slots < 1 || num_slots > DeepseekV41Model::kMaxSlots) {
+        throw std::runtime_error("Fail-closed: deepseek_v41 invalid num_slots=" + std::to_string(num_slots));
+    }
+    if ((int)active.size() > num_slots || (int)active.size() > DeepseekV41Model::kMaxVerify) {
+        throw std::runtime_error("Fail-closed: deepseek_v41 forward_slots batch size " +
+                                 std::to_string(active.size()) + " exceeds limit " + std::to_string(num_slots));
+    }
+    uint32_t seen = 0u;
+    for (const auto& st : active) {
+        if (st.slot < 0 || st.slot >= num_slots) {
+            throw std::runtime_error("Fail-closed: deepseek_v41 forward_slots slot " + std::to_string(st.slot) +
+                                     " out of range [0, " + std::to_string(num_slots) + ")");
+        }
+        const uint32_t bit = 1u << (uint32_t)st.slot;
+        if (seen & bit) {
+            throw std::runtime_error("Fail-closed: deepseek_v41 forward_slots duplicate slot " + std::to_string(st.slot));
+        }
+        seen |= bit;
+        if (vocab > 0 && (st.token < 0 || st.token >= vocab)) {
+            throw std::runtime_error("Fail-closed: deepseek_v41 forward_slots token id out of range");
+        }
+    }
+}
+
+void dsv41_slot_win_indices(int slot_pos, int win, int32_t* out) {
+    if (slot_pos < 0 || win <= 0) throw std::runtime_error("Fail-closed: deepseek_v41 invalid window index args");
+    std::fill(out, out + win, -1);
+    const int p0 = std::max(0, slot_pos - win + 1);
+    int col = 0;
+    for (int p = p0; p <= slot_pos; ++p, ++col) out[col] = p % win;
+}
+
+uint64_t dsv41_slot_kv_bytes(const DeepseekV41Config& c, int max_seq_len, int lb, int le) {
+    uint64_t total = 0;
+    const int lo = std::max(0, lb), hi = std::min(c.n_layers, le);
+    for (int l = lo; l < hi; ++l) {
+        total += (uint64_t)c.window * (uint64_t)c.head_dim * 2u;
+        const int r = (l < (int)c.compress_ratios.size()) ? c.compress_ratios[(size_t)l] : 0;
+        if (r > 0 && c.is_kv_src(l)) {
+            const uint64_t rows = (uint64_t)max_seq_len / (uint64_t)r;
+            total += rows * (uint64_t)c.head_dim * 2u;
+            if (r > 1) total += 2u * (uint64_t)r * (uint64_t)c.head_dim * 4u;
+            if (c.is_idx_src(l)) total += rows * (uint64_t)c.idx_dim * 2u;
+        }
+    }
+    return total;
+}
+
+int DeepseekV41Model::slot_pos(int slot) const {
+    if (slot < 0 || slot >= num_slots_) {
+        throw std::runtime_error("Fail-closed: deepseek_v41 slot_pos index out of range");
+    }
+    return (slot == active_slot_) ? pos_ : slots_[(size_t)slot].pos;
+}
+
+void DeepseekV41Model::bind_slot(int slot) {
+    if (slot < 0 || slot >= num_slots_) {
+        throw std::runtime_error("Fail-closed: deepseek_v41 bind_slot index out of range (" +
+                                 std::to_string(slot) + "/" + std::to_string(num_slots_) + ")");
+    }
+    if (slot == active_slot_) return;
+    if (route_journal_live_) commit_route_journal(0xFFFFFFFFu);
+    SlotState& cur = slots_[(size_t)active_slot_];
+    cur.pos = pos_;
+    cur.last_verify_start_pos = last_verify_start_pos_;
+    cur.last_verify_len = last_verify_len_;
+    cur.ehash_history.swap(ehash_.history);
+    cur.exported.swap(exported_);
+    cur.sh = sh_;
+
+    active_slot_ = slot;
+    SlotState& nxt = slots_[(size_t)slot];
+    pos_ = nxt.pos;
+    last_verify_start_pos_ = nxt.last_verify_start_pos;
+    last_verify_len_ = nxt.last_verify_len;
+    ehash_.history.swap(nxt.ehash_history);
+    exported_.swap(nxt.exported);
+    sh_ = nxt.sh;
+
+    const size_t s = (size_t)slot;
+    for (int l = lb_; l < le_; ++l) {
+        Layer& y = L_[(size_t)l];
+        y.win_kv = (uint8_t*)y.win_kv_base + s * y.win_kv_stride;
+        if (y.cmp_kv_base) y.cmp_kv = (uint8_t*)y.cmp_kv_base + s * y.cmp_kv_stride;
+        if (y.idx_k_base) y.idx_k = (uint8_t*)y.idx_k_base + s * y.idx_k_stride;
+        if (y.c_state_kv_base) y.c_state_kv = (uint8_t*)y.c_state_kv_base + s * y.c_state_kv_stride;
+        if (y.c_state_sc_base) y.c_state_sc = (uint8_t*)y.c_state_sc_base + s * y.c_state_sc_stride;
+    }
+}
+
+void DeepseekV41Model::reset_slot(int slot) {
+    bind_slot(slot);
+    reset();
+}
+
+DeepseekV41Model::StagePrefixSnap DeepseekV41Model::capture_slot_snapshot(int slot) {
+    bind_slot(slot);
+    return capture_prefix_snapshot();
+}
+
+void DeepseekV41Model::restore_slot_snapshot(int slot, const StagePrefixSnap& snap) {
+    bind_slot(slot);
+    restore_prefix_snapshot(snap);
+}
+
+void DeepseekV41Model::rollback_slot(int slot, int keep_pos) {
+    bind_slot(slot);
+    rollback(keep_pos);
+}
+
+std::vector<int32_t> DeepseekV41Model::forward_slots(const std::vector<DsSlotStep>& active, std::vector<float>* logits) {
+    const auto& c = cfg_;
+    if (lb_ != 0 || le_ != c.n_layers || ep_size_ != 1) {
+        throw std::runtime_error("Fail-closed: deepseek_v41 forward_slots requires a single full-stack GPU");
+    }
+    dsv41_validate_slot_steps(active, num_slots_, c.vocab);
+    if (route_journal_live_) commit_route_journal(0xFFFFFFFFu);
+
+    const int C = (int)active.size();
+    const int H = c.H, hcH = c.hc * H, win = c.window;
+    call_phase_ = DsExecPhase::Decode;
+    struct ArgCacheGuard {
+        L0Runtime* r;
+        bool saved;
+        ~ArgCacheGuard() { if (r) r->arg_cache_enabled_ = saved; }
+    } ds_arg_guard{rt_, rt_ ? rt_->arg_cache_enabled_ : false};
+    if (rt_) rt_->arg_cache_enabled_ = false;
+    last_row_argmax_.clear();
+
+    using pclock = std::chrono::steady_clock;
+    const auto tcall0 = pclock::now();
+    prof_acc_ = ProfAcc{};
+    struct CallTally {
+        DsDecodeStageStats* d;
+        pclock::time_point t0;
+        int rows;
+        ~CallTally() {
+            if (!d) return;
+            ++d->calls;
+            d->rows += (uint64_t)rows;
+            d->call_ms += std::chrono::duration<double, std::milli>(pclock::now() - t0).count();
+        }
+    } call_tally{&dec_, tcall0, C};
+
+    std::array<int, kMaxSlots> slot_pos{};
+    std::array<int32_t, kMaxSlots> toks{};
+    for (int r = 0; r < C; ++r) {
+        const auto& st = active[(size_t)r];
+        bind_slot(st.slot);
+        if (pos_ < 1 || pos_ >= opt_.max_seq_len) {
+            throw std::runtime_error("Fail-closed: deepseek_v41 forward_slots slot " + std::to_string(st.slot) +
+                                     " has invalid pos_=" + std::to_string(pos_));
+        }
+        if (st.start_pos >= 0 && st.start_pos != pos_) {
+            throw std::runtime_error("Fail-closed: deepseek_v41 forward_slots slot " + std::to_string(st.slot) +
+                                     " expected start_pos=" + std::to_string(pos_) +
+                                     " got " + std::to_string(st.start_pos));
+        }
+        slot_pos[(size_t)r] = pos_;
+        toks[(size_t)r] = st.token;
+    }
+
+    // Per-slot Engram hashing concatenated into [C * n_engram_layers * cols] so one prefetch covers all C users.
+    std::unique_ptr<DsEngramPrefetch> epref;
+    if (estore_) {
+        const size_t per_tok = (size_t)ehash_.n_layers * (size_t)ehash_.cols();
+        erows_.assign((size_t)C * per_tok, 0);
+        for (int r = 0; r < C; ++r) {
+            bind_slot(active[(size_t)r].slot);
+            ehash_.hash(&toks[(size_t)r], 1, slot_pos[(size_t)r], erows_one_);
+            std::memcpy(erows_.data() + (size_t)r * per_tok, erows_one_.data(), per_tok * sizeof(int64_t));
+        }
+        epref = start_engram_prefetch(erows_, C);
+    }
+
+    auto al = [](size_t x) { return (x + 63) & ~(size_t)63; };
+    const size_t ids_b = (size_t)C * 4u;
+    const size_t pm0_b = (size_t)C * (size_t)c.hc * 4u;
+    const size_t iw_b = (size_t)C * (size_t)win * 4u;
+    const size_t o_pm0 = al(ids_b), o_iw = o_pm0 + al(pm0_b);
+    uint8_t* hs = call_stage(o_iw + iw_b);
+    std::memcpy(hs, toks.data(), ids_b);
+    float* pm0 = reinterpret_cast<float*>(hs + o_pm0);
+    std::fill(pm0, pm0 + (size_t)C * (size_t)c.hc, 0.0f);
+    for (int r = 0; r < C; ++r) pm0[(size_t)r * (size_t)c.hc] = 1.0f;
+    int32_t* iw = reinterpret_cast<int32_t*>(hs + o_iw);
+    for (int r = 0; r < C; ++r) dsv41_slot_win_indices(slot_pos[(size_t)r], win, iw + (size_t)r * (size_t)win);
+
+    void* d_ids = buf("ids", ids_b);
+    void* pm = buf("pm_a", pm0_b);
+    void* pm_next = buf("pm_b", pm0_b);
+    void* h = buf("h_a", (size_t)C * (size_t)hcH * 2u);
+    void* d_iw = buf("idx_win", iw_b);
+    rt_->h2d(d_ids, hs, ids_b);
+    rt_->h2d(pm, hs + o_pm0, pm0_b);
+    rt_->h2d(d_iw, iw, iw_b);
+
+    if (embed_tv_ != nullptr && embed_ == nullptr) {
+        const size_t row_b = (size_t)H * 2u;
+        for (int r = 0; r < C; ++r) {
+            const uint8_t* src = embed_tv_->data + (size_t)toks[(size_t)r] * row_b;
+            uint16_t* dst = h_embed_stage_ + (size_t)r * (size_t)H;
+            if (embed_tv_->dtype == "BF16") {
+                std::memcpy(dst, src, row_b);
+            } else {
+                const auto* f16 = reinterpret_cast<const uint16_t*>(src);
+                for (int j = 0; j < H; ++j) dst[j] = exl3_f32_to_bf16_rtne(exl3_f16_to_f32(f16[j]));
+            }
+        }
+        rt_->h2d(d_embed_stage_, h_embed_stage_, (size_t)C * row_b);
+        rt_->launch(K("dsv41_embed_expand"), (uint32_t)(H / 16), (uint32_t)C, 1u, 16u, 1u, 1u,
+                    d_embed_seq_ids_, d_embed_stage_, h, H);
+    } else {
+        rt_->launch(K("dsv41_embed_expand"), (uint32_t)(H / 16), (uint32_t)C, 1u, 16u, 1u, 1u, d_ids, embed_, h, H);
+    }
+
+    const size_t n_in = (size_t)C;
+    void* pre_a = buf("pre_a", n_in * 16u);
+    void* post_a = buf("post_a", n_in * 16u);
+    void* comb_a = buf("comb_a", n_in * 64u);
+    void* post_f = buf("post_f", n_in * 16u);
+    void* comb_f = buf("comb_f", n_in * 64u);
+    void* xa = buf("x_a", n_in * (size_t)H * 2u);
+    void* xn = buf("x_n", n_in * (size_t)H * 2u);
+    void* sub = buf("x_sub", n_in * (size_t)H * 2u);
+    void* hc_part = hc_split_ ? buf("hc_split", (size_t)kDsHcSplitMaxRows * kDsHcSplitG * kDsHcMixVals * 4u) : nullptr;
+
+    const size_t topk_stride = al((size_t)std::max(1, c.idx_topk) * 4u);
+    void* d_topk_all = (c.idx_topk > 0) ? buf("ms_ix_topk", n_in * topk_stride) : nullptr;
+    const size_t keep_stride = (c.cand_bs > 0) ? al((size_t)((opt_.max_seq_len + c.cand_bs - 1) / c.cand_bs)) : 0u;
+    void* d_keep_all = (keep_stride > 0) ? buf("ms_ix_keep", n_in * keep_stride) : nullptr;
+
+    auto mix = [&](void* fn, void* scale, void* base, void* pre, void* post, void* comb) {
+        const Dsv41HcMixKind mk = dsv41_pick_hc_mix(C, hc_split_);
+        if (mk == Dsv41HcMixKind::Split) {
+            rt_->launch(K("dsv41_hc_mix_split_p1"), kDsHcSplitG, (uint32_t)C, 1u, 256u, 1u, 1u,
+                        h, fn, hc_part, hcH, (int)kDsHcSplitG);
+            rt_->launch(K("dsv41_hc_mix_split_p2"), (uint32_t)C, 1u, 1u, 32u, 1u, 1u,
+                        hc_part, scale, base, pre, post, comb, hcH, c.norm_eps, c.hc_eps, c.sinkhorn, (int)kDsHcSplitG);
+        } else {
+            rt_->launch(K("dsv41_hc_mix_sinkhorn"), (uint32_t)C, 1u, 1u, 256u, 1u, 1u,
+                        h, fn, scale, base, pre, post, comb, hcH, c.norm_eps, c.hc_eps, c.sinkhorn);
+        }
+    };
+
+    for (int l = 0; l < c.n_layers; ++l) {
+        Layer& y = L_[(size_t)l];
+        if (y.engram >= 0) engram(y.engram, h, C, erows_, epref.get());
+        mix(y.hc_attn_fn, y.hc_attn_scale, y.hc_attn_base, pre_a, post_a, comb_a);
+        rt_->launch(K("dsv41_hc_pre"), (uint32_t)(H / 16), (uint32_t)C, 1u, 16u, 1u, 1u, h, pm, xa, H);
+        rmsnorm(xa, y.attn_norm, xn, C, H);
+        for (int r = 0; r < C; ++r) {
+            bind_slot(active[(size_t)r].slot);
+            AttnQuery aq;
+            aq.first = 0;
+            aq.fresh = false;
+            aq.idx_win = (uint8_t*)d_iw + (size_t)r * (size_t)win * 4u;
+            aq.nw = win;
+            aq.n_a = win;
+            aq.topk_out = d_topk_all ? (uint8_t*)d_topk_all + (size_t)r * topk_stride : nullptr;
+            aq.keep_out = d_keep_all ? (uint8_t*)d_keep_all + (size_t)r * keep_stride : nullptr;
+            attention(l, (const uint8_t*)xn + (size_t)r * (size_t)H * 2u,
+                      (uint8_t*)sub + (size_t)r * (size_t)H * 2u,
+                      /*S=*/1, slot_pos[(size_t)r], aq, /*for_verify=*/false);
+        }
+        rt_->launch(K("dsv41_hc_post"), (uint32_t)(H / 16), (uint32_t)C, 1u, 16u, 1u, 1u, sub, h, post_a, comb_a, h, H);
+        mix(y.hc_ffn_fn, y.hc_ffn_scale, y.hc_ffn_base, pm_next, post_f, comb_f);
+        rt_->launch(K("dsv41_hc_pre"), (uint32_t)(H / 16), (uint32_t)C, 1u, 16u, 1u, 1u, h, pre_a, xa, H);
+        rmsnorm(xa, y.ffn_norm, xn, C, H);
+        // Batched MoE across all C active users: router, shared expert, and every cold expert read ONCE per step.
+        moe(y, l, xn, sub, C, DsExecPhase::Decode);
+        rt_->launch(K("dsv41_hc_post"), (uint32_t)(H / 16), (uint32_t)C, 1u, 16u, 1u, 1u, sub, h, post_f, comb_f, h, H);
+        std::swap(pm, pm_next);
+    }
+
+    void* last = buf("last", n_in * (size_t)H * 2u);
+    void* lastn = buf("lastn", n_in * (size_t)H * 2u);
+    rt_->launch(K("dsv41_hc_pre"), (uint32_t)(H / 16), (uint32_t)C, 1u, 16u, 1u, 1u, h, pm, last, H);
+    rmsnorm(last, final_norm_, lastn, C, H);
+    void* lg = buf("logits", n_in * (size_t)c.vocab * 4u);
+    if (head_exl3_.w_pack != nullptr) {
+        exl3_linear_raw(lastn, head_exl3_.w_pack, head_exl3_.suh, head_exl3_.svh, lg, C, c.vocab, H, head_exl3_.bits2, true);
+    } else {
+        bf16_linear(lastn, head_, lg, C, c.vocab, H, true);
+    }
+    void* d_tok = buf("argmax", n_in * 4u);
+    rt_->launch(K("dsv41_argmax_rows"), (uint32_t)C, 1u, 1u, 256u, 1u, 1u, lg, d_tok, c.vocab);
+    last_row_argmax_.resize((size_t)C);
+    rt_->d2h(last_row_argmax_.data(), d_tok, n_in * 4u);
+    if (logits) {
+        logits->resize(n_in * (size_t)c.vocab);
+        rt_->d2h(logits->data(), lg, n_in * (size_t)c.vocab * 4u);
+    }
+    rt_->sync();
+    for (int r = 0; r < C; ++r) {
+        bind_slot(active[(size_t)r].slot);
+        pos_ = slot_pos[(size_t)r] + 1;
+        last_verify_start_pos_ = -1;
+        last_verify_len_ = 0;
+    }
+    return last_row_argmax_;
+}
+
 int DeepseekV41Model::forward(const std::vector<int32_t>& tokens, int start_pos, std::vector<float>* logits, bool all_logits) {
     if (lb_ != 0 || le_ != cfg_.n_layers) throw std::runtime_error("deepseek_v41: forward() needs every layer; use a pipeline for stages");
     return forward_stage(tokens, start_pos, nullptr, logits, all_logits);
@@ -6783,10 +7174,7 @@ int DeepseekV41Model::forward_stage_ex(const std::vector<int32_t>& tokens, int s
     if (iwc_b + iwf_b > 0) {
         int32_t* iw = (int32_t*)(hs + o_iwc);
         if (cont_rows > 0 && S == 1) {
-            std::fill(iw, iw + nw, -1);
-            const int p0 = std::max(0, start_pos - win + 1);
-            int col = 0;
-            for (int p = p0; p <= start_pos; ++p, ++col) iw[col] = p % win;
+            dsv41_slot_win_indices(start_pos, win, iw);
         } else if (cont_rows > 0) {
             std::fill(iw, iw + (size_t)S * nw, -1);
             for (int t = 0; t < S; ++t) {
@@ -6814,7 +7202,7 @@ int DeepseekV41Model::forward_stage_ex(const std::vector<int32_t>& tokens, int s
     void* xn = buf("x_n", n_in * H * 2);
     void* sub = buf("x_sub", n_in * H * 2);
     // Split-D mHC partials [rows, 32, 25] FP32 for the <= 16-row decode / verify split path (51.2 KiB).
-    void* hc_part = hc_split_ ? buf("hc_split", (size_t)kDsHcSplitMaxRows * kDsHcSplitG * kDsHcMixVals * 4) : nullptr;
+    void* hc_part = hc_split_ ? buf("hc_split", (size_t)kDsHcSplitMaxRows * kDsHcSplitMaxG * kDsHcMixVals * 4) : nullptr;
 
     void* d_mean_pm = nullptr;
     void* d_mean_tmp = nullptr;
@@ -6957,8 +7345,25 @@ int DeepseekV41Model::forward_stage_ex(const std::vector<int32_t>& tokens, int s
             const Dsv41HcMixKind mk = dsv41_pick_hc_mix(Sq, hc_split_);
             if (mk == Dsv41HcMixKind::Split) {
                 // All decode, verify and DSpark row counts (1..16): split across all 32 Xe2 cores, bit-exact.
-                rt_->launch(K("dsv41_hc_mix_split_p1"), kDsHcSplitG, (uint32_t)Sq, 1, 256, 1, 1,
-                            h_q, fn, hc_part, hcH, (int)kDsHcSplitG);
+                static const bool use_hc_b8 = ds_parse_switch("XE_HC_BATCH", std::getenv("XE_HC_BATCH"), false);
+                bool launched_b8 = false;
+                if (use_hc_b8 && (hcH % 4 == 0)) {
+                    if (auto kb8 = rt_->try_get_kernel(mod_, "dsv41_hc_mix_split_p1_b8")) {
+                        constexpr int hg = (int)kDsHcSplitG;
+                        for (int t0 = 0; t0 < Sq; t0 += 8) {
+                            const int tr = std::min(8, Sq - t0);
+                            const void* h_qr = static_cast<const uint8_t*>(h_q) + (size_t)t0 * (size_t)hcH * 2u;
+                            void* part_r = static_cast<uint8_t*>(hc_part) + (size_t)t0 * (size_t)hg * (size_t)kDsHcMixVals * 4u;
+                            rt_->launch(kb8, (uint32_t)hg, 1u, 1u, 256u, 1u, 1u,
+                                        h_qr, fn, part_r, hcH, hg, tr);
+                        }
+                        launched_b8 = true;
+                    }
+                }
+                if (!launched_b8) {
+                    rt_->launch(K("dsv41_hc_mix_split_p1"), kDsHcSplitG, (uint32_t)Sq, 1, 256, 1, 1,
+                                h_q, fn, hc_part, hcH, (int)kDsHcSplitG);
+                }
                 rt_->launch(K("dsv41_hc_mix_split_p2"), (uint32_t)Sq, 1, 1, 32, 1, 1,
                             hc_part, scale, base, pre, post, comb, hcH, c.norm_eps, c.hc_eps, c.sinkhorn, (int)kDsHcSplitG);
             } else if (mk == Dsv41HcMixKind::SinkhornX4) {
@@ -7242,6 +7647,7 @@ static void read_tensor_row_bf16(const TensorView* tv, int row, int cols, uint16
 
 void DeepseekV41Model::dspark_seed_prefill(int prompt_len) {
     if (!dspark_.loaded) return;
+    if (num_slots_ > 1 || active_slot_ != 0) throw std::runtime_error("Fail-closed: DSpark requires single-slot mode");
     const auto& c = cfg_;
     const int H = c.H, hd = c.head_dim, win = c.window;
     const int n_rows = dspark_.main_hidden_rows;
@@ -7275,6 +7681,7 @@ void DeepseekV41Model::dspark_seed_prefill(int prompt_len) {
 
 void DeepseekV41Model::dspark_ingest_hidden(int n_acc, int acc_start_pos) {
     if (!dspark_.loaded || n_acc <= 0) return;
+    if (num_slots_ > 1 || active_slot_ != 0) throw std::runtime_error("Fail-closed: DSpark requires single-slot mode");
     const auto& c = cfg_;
     const int H = c.H, hd = c.head_dim, win = c.window;
     if (n_acc > dspark_.main_hidden_rows || acc_start_pos != dspark_.main_hidden_pos0) {
@@ -7309,6 +7716,7 @@ void DeepseekV41Model::dspark_propose(int next_tok, int n_acc, int acc_start_pos
                                       std::vector<std::vector<int>>& out_q_ids,
                                       std::vector<std::vector<float>>& out_q_probs) {
     if (!dspark_.loaded) throw std::runtime_error("deepseek_v41: dspark_propose called without loaded DSpark weights");
+    if (num_slots_ > 1 || active_slot_ != 0) throw std::runtime_error("Fail-closed: DSpark requires single-slot mode");
     const auto& c = cfg_;
     const int B = c.dspark_block_size;
     const int K_out = std::max(1, std::min(draft_k, B));   // block 0; chained blocks add up to kDsDsparkMaxK in all
@@ -7388,14 +7796,32 @@ void DeepseekV41Model::dspark_propose(int next_tok, int n_acc, int acc_start_pos
     void* lg = buf("ds_logits", (size_t)B * V * 4);
     // Split-D mHC partials for the draft block rows (all 32 Xe2 cores, bit-exact).
     void* hc_part = (hc_split_ && B > 0 && B <= kDsHcSplitMaxRows)
-        ? buf("ds_hc_split", (size_t)B * kDsHcSplitG * kDsHcMixVals * 4) : nullptr;
+        ? buf("ds_hc_split", (size_t)B * kDsHcSplitMaxG * kDsHcMixVals * 4) : nullptr;
     void* d_conf_out = read_conf ? buf("ds_xcol_dot", (size_t)B * 4) : nullptr;
     auto mix = [&](void* hcur, void* fn_, void* scale_, void* base_, void* pre_, void* post_, void* comb_) {
         if (hc_split_ && B > 0 && B <= kDsHcSplitMaxRows) {
-            rt_->launch(K("dsv41_hc_mix_split_p1"), kDsHcSplitG, (uint32_t)B, 1, 256, 1, 1,
-                        hcur, fn_, hc_part, hcH, (int)kDsHcSplitG);
+            static const bool use_hc_b8 = ds_parse_switch("XE_HC_BATCH", std::getenv("XE_HC_BATCH"), false);
+            int hc_g = (int)kDsHcSplitG;
+            if (use_hc_b8 && (hcH % 4 == 0)) {
+                if (auto kb8 = rt_->try_get_kernel(mod_, "dsv41_hc_mix_split_p1_b8")) {
+                    hc_g = (int)kDsHcSplitG;
+                    for (int t0 = 0; t0 < B; t0 += 8) {
+                        const int tr = std::min(8, B - t0);
+                        const void* h_qr = static_cast<const uint8_t*>(hcur) + (size_t)t0 * (size_t)hcH * 2u;
+                        void* part_r = static_cast<uint8_t*>(hc_part) + (size_t)t0 * (size_t)hc_g * (size_t)kDsHcMixVals * 4u;
+                        rt_->launch(kb8, (uint32_t)hc_g, 1u, 1u, 256u, 1u, 1u,
+                                    h_qr, fn_, part_r, hcH, hc_g, tr);
+                    }
+                } else {
+                    rt_->launch(K("dsv41_hc_mix_split_p1"), kDsHcSplitG, (uint32_t)B, 1, 256, 1, 1,
+                                hcur, fn_, hc_part, hcH, (int)kDsHcSplitG);
+                }
+            } else {
+                rt_->launch(K("dsv41_hc_mix_split_p1"), kDsHcSplitG, (uint32_t)B, 1, 256, 1, 1,
+                            hcur, fn_, hc_part, hcH, (int)kDsHcSplitG);
+            }
             rt_->launch(K("dsv41_hc_mix_split_p2"), (uint32_t)B, 1, 1, 32, 1, 1,
-                        hc_part, scale_, base_, pre_, post_, comb_, hcH, c.norm_eps, c.hc_eps, c.sinkhorn, (int)kDsHcSplitG);
+                        hc_part, scale_, base_, pre_, post_, comb_, hcH, c.norm_eps, c.hc_eps, c.sinkhorn, hc_g);
         } else {
             rt_->launch(K("dsv41_hc_mix_sinkhorn"), (uint32_t)B, 1, 1, 256, 1, 1,
                         hcur, fn_, scale_, base_, pre_, post_, comb_, hcH, c.norm_eps, c.hc_eps, c.sinkhorn);
@@ -7685,9 +8111,13 @@ std::string DeepseekV41Model::describe() const {
     const std::string prob = tot_prob > 0 ? " + " + std::to_string(tot_prob) + " decode probation (promote>=" +
                                                 std::to_string(dec_promote_) + ", cold>=" + std::to_string(dec_cold_promote_) +
                                                 ")" : std::string();
-    std::snprintf(b, sizeof(b), "DeepSeek-V4.1 H=%d L=%d [%d,%d) heads=%dx%d E=%d top%d I=%d | experts: %d VRAM slots%s (%s, %s), host tier %d slots%s | %s",
+    const std::string slot_desc = num_slots_ > 1
+        ? (" | slots=" + std::to_string(num_slots_) + " (KV " +
+           std::to_string((dsv41_slot_kv_bytes(c, opt_.max_seq_len, lb_, le_) * (uint64_t)num_slots_) >> 20) + " MiB)")
+        : std::string();
+    std::snprintf(b, sizeof(b), "DeepSeek-V4.1 H=%d L=%d [%d,%d) heads=%dx%d E=%d top%d I=%d | experts: %d VRAM slots%s (%s, %s), host tier %d slots%s%s | %s",
                   c.H, c.n_layers, lb_, le_, c.n_heads, c.head_dim, c.E, c.top_k, c.inter, tot_vram, prob.c_str(), pdesc.c_str(),
-                  any_off ? "LRU offload" : "all resident", tot_host,
+                  any_off ? "LRU offload" : "all resident", tot_host, slot_desc.c_str(),
                   dspark_.loaded ? " | DSpark mtp" : "",
                   estore_ ? estore_->describe().c_str() : "no engram");
     return b;
@@ -7719,13 +8149,9 @@ std::string DeepseekV41Model::tier_stats() const {
 // pipeline
 // ------------------------------------------------------------------------------------------------------------
 uint64_t ds_host_mem_available_bytes() {
-    std::ifstream f("/proc/meminfo");
-    std::string key;
-    uint64_t kb = 0;
-    std::string unit;
-    while (f >> key >> kb >> unit)
-        if (key == "MemAvailable:") return kb * 1024ull;
-    throw std::runtime_error("deepseek_v41: cannot read MemAvailable from /proc/meminfo");
+    const uint64_t avail = xe2::mem_available_bytes();
+    if (avail > 0) return avail;
+    throw std::runtime_error("deepseek_v41: cannot read host available memory");
 }
 
 void ds_yoco_check_stages(const DeepseekV41Config& c, const DsYocoOptions& o, const std::vector<int>& begin,
@@ -8362,7 +8788,11 @@ DeepseekV41Pipeline::DeepseekV41Pipeline(const std::string& model_dir, const Dee
         if (!o.host_tier_disabled && o.expert_host_slots < 0 && missing_sum > 0) {
             o.expert_host_bytes = use_entropy_split
                 ? stage_host_bytes[k]
+#if defined(_MSC_VER) && !defined(__clang__)
+                : (uint64_t)((double)host * ((double)missing[(size_t)k] / (double)missing_sum));
+#else
                 : (uint64_t)(((unsigned __int128)host * missing[(size_t)k]) / missing_sum);
+#endif
             // Zero is an actual stage budget here, not the standalone model's auto-size sentinel.
             o.host_tier_disabled = o.expert_host_bytes == 0;
         }
@@ -8618,6 +9048,50 @@ int DeepseekV41Pipeline::prefill_from(const std::vector<int32_t>& prompt, int st
     }
     for (auto& s : stages_) s->end_prefill_loan(/*rehydrate=*/true);
     return tok;
+}
+
+void DeepseekV41Pipeline::bind_slot(int slot) {
+    if (ep_mode_ || stages_.size() != 1) throw std::runtime_error("Fail-closed: deepseek_v41 multi-slot requires single GPU (--pp 1, no --ep)");
+    stages_.front()->bind_slot(slot);
+}
+
+void DeepseekV41Pipeline::reset_slot(int slot) {
+    if (ep_mode_ || stages_.size() != 1) throw std::runtime_error("Fail-closed: deepseek_v41 multi-slot requires single GPU (--pp 1, no --ep)");
+    stages_.front()->reset_slot(slot);
+}
+
+int DeepseekV41Pipeline::prefill_slot_from(int slot, const std::vector<int32_t>& prompt, int start_pos, int chunk_size,
+                                           std::vector<float>* logits, bool seed_dspark,
+                                           std::function<bool()> should_abort, bool skip_output) {
+    bind_slot(slot);
+    return prefill_from(prompt, start_pos, chunk_size, logits, seed_dspark, std::move(should_abort), skip_output);
+}
+
+std::vector<int32_t> DeepseekV41Pipeline::forward_slots(const std::vector<DsSlotStep>& active, std::vector<float>* logits) {
+    if (ep_mode_ || stages_.size() != 1) throw std::runtime_error("Fail-closed: deepseek_v41 forward_slots requires single GPU (--pp 1, no --ep)");
+    const auto t0 = std::chrono::steady_clock::now();
+    const std::vector<DsDecodeStageStats> before = dec_stats_ >= 2 ? dec_stage_stats() : std::vector<DsDecodeStageStats>{};
+    std::vector<int32_t> out = stages_.front()->forward_slots(active, logits);
+    if (dec_stats_ >= 1) {
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        dec_step_end(0, (int)active.size(), ms, before);
+    }
+    return out;
+}
+
+DeepseekV41Pipeline::PrefixSnap DeepseekV41Pipeline::capture_slot_snapshot(int slot) {
+    bind_slot(slot);
+    return capture_prefix_snapshot();
+}
+
+void DeepseekV41Pipeline::restore_slot_snapshot(int slot, const PrefixSnap& snap) {
+    bind_slot(slot);
+    restore_prefix_snapshot(snap);
+}
+
+void DeepseekV41Pipeline::rollback_slot(int slot, int keep_pos) {
+    bind_slot(slot);
+    rollback(keep_pos);
 }
 
 DeepseekV41Pipeline::PrefixSnap DeepseekV41Pipeline::capture_prefix_snapshot() {

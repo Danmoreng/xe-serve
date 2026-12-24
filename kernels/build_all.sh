@@ -5,11 +5,16 @@
 # Build ALL xe-serve OpenCL kernels for:
 #   - bmg_g21 (Intel Arc Pro B50 / B60 / Arc B580 / B570)
 #   - bmg_g31 (Intel Arc Pro B65 / B70)
+#   - lnl_m (Intel Lunar Lake Xe2-LPG iGPU — Arc 130V / 140V, optional)
+#   - ptl (Intel Panther Lake Xe3-LPG iGPU — Arc B390, optional)
 #   - acm_g10 (Intel Arc A770 / A750 / A580 / A770M — DG2/Xe1, DG2 fork)
 #   - Portable SPIR-V (.spv) fallback for any other Intel Xe GPU
 # Enforces hard 0-spill + exact kernel count gate via .ze_info on the Xe2 targets.
 # With KERNEL_DEVS=...,acm_g10 the DG2 target is built too; GATE_FREE_DEVS and
 # ALLOW_MISSING_KERNELS relax the gates for bring-up (see docs/DG2.md).
+# With --igpu-targets (or KERNEL_DEVS=lnl_m,ptl), native iGPU AOT binaries are
+# built when supported by the host ocloc toolchain (default release pack stays
+# bmg_g21 + bmg_g31 + portable SPIR-V).
 set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p build
@@ -42,7 +47,7 @@ TARGETS = [
     # 94 = 87 + 7 Llama M9 multi-slot / m32 kernels.
     ("xe2_ops", "xe2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     94, True, None),
+     97, True, None),
     ("xe2_ops_decode128", "xe2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DXE2_OPS_DECODE128_ONLY",
      14, False, ("attn_gqa_slm_", "qwen3_gdn_decode_core_m1", "xe2_logit_")),
@@ -64,10 +69,13 @@ TARGETS = [
     ("qwen3_gdn", "qwen3_gdn.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      15, True, None),
-    # 9 = 12 - 3 dead pre-shared-DFlash prototypes (dflash2_qkv_norm_rope_bf16, block_attn_bf16, score_all_edges_f32).
+    # 9 original DFlash kernels plus Nano convolution and two tree masks.
     ("qwen3_dflash2", "qwen3_dflash2.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     9, True, None),
+     12, True, None),
+    ("lfm3_ops", "lfm3_ops.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
+     5, True, None),
     ("qwen3_verify_shared_kv", "qwen3_verify_shared_kv.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      1, True, None),
@@ -177,10 +185,10 @@ TARGETS = [
     # 88 = 86 (v0.16.1 pruned) + 2 (grouped M=2..8 XeBit3 MoE verify kernels, #145).
     ("qwen4_moe_kernels", "qwen4_moe_kernels.cl",
      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
-     88, True, None),
+     89, True, None),
     ("qwen4_moe_kernels_decode128", "qwen4_moe_kernels.cl",
      "-cl-std=CL3.0 -cl-mad-enable -DQWEN4_MOE_DECODE128_ONLY",
-     71, False, (
+     72, False, (
          "qwen4_moe_x4_", "qwen4_moe_x3_", "qwen4_moe_xebit3_", "qwen4_fwht128_", "qwen4_x4_dec_prerot_",
          "qwen4_moe_group_", "qwen4_moe_bucket_slm", "qwen4_moe_gather_bf16", "qwen4_silu_mul_vec_bf16",
          "qwen4_moe_gather_i8", "qwen4_moe_silu_actq8_had128", "qwen4_moe_bucket_scan_par",
@@ -193,28 +201,29 @@ TARGETS = [
     # Intel_Symbol_Table_Void_Program.
     # 28 = 26 + 2 (glm5_topk64_mass_s1, glm5_topk64_mass_s2 certified GPU top-64 + mass reduction).
     # 30 = 28 + 2 (glm5_mla_qback_vnni_bf16, glm5_mla_vproj_vnni_bf16 VNNI-packed MLA + single-pass M=9..16).
+    # 32 = 30 + 2 (grouped multi-expert FP8 XMX prefill + pair-row weighted accumulation).
     ("glm5_next_ops", "glm5_next_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     30, True, None),
+     32, True, None),
     # Same source without the prefill-only kernels (GLM5_DECODE128_ONLY): the decode and verify kernels at 128 GRF.
     ("glm5_next_ops_decode128", "glm5_next_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DGLM5_DECODE128_ONLY",
      25, False, ("glm5_",)),
     # DeepSeek-V4.1-Flash: one source, two GRF budgets; every kernel must be spill-free in both builds.
-    # 62 executable kernels (incl. dsv41_fp8_xmx_gemm multi-row XMX FP8 and 4 32-WG radix top-k kernels).
+    # 64 executable kernels (incl. dsv41_fp8_xmx_gemm multi-row XMX FP8 and 4 32-WG radix top-k kernels).
     ("deepseek_v41_ops", "deepseek_v41_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     62, True, None),
+     64, True, None),
     # One 8-head group per subgroup on the narrower register file.
     ("deepseek_v41_ops_decode128", "deepseek_v41_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DDSV41_GRF128",
-     62, False, ("dsv41_",)),
+     64, False, ("dsv41_",)),
     # W8A16 INT8 tiers (XeBit4.9 / 5.5 / 6.2 / 8.3): one source, two GRF budgets. The prefill GEMMs are
     # dispatched from the 256-GRF build, the M-invariant decode kernels from the 128-GRF build.
     # 56 = 54 (PR #322 m32_n320) + 2 (PR #326 m16_n160_sk2, m32_n160_sk2).
     ("qwen4_i8_tiers", "qwen4_i8_tiers.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread -ze-opt-large-register-file",
-     56, True, None),
+     57, True, None),
     ("qwen4_i8_tiers_decode128", "qwen4_i8_tiers.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DQWEN4_I8_TIERS_DECODE128_ONLY",
      39, False, (
@@ -242,42 +251,47 @@ TARGETS = [
      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
      191, True, None),
     # 83 = 82 (main #324) + 1 (exl3_moe_input_had128_pos_f16).
+    # 84 = 83 + 1 (exl3_pair_dec_b10_ks2 single-wave qkv + z decode).
+    # 86 = 84 + 2 (b8 LM-head rotation and projection with four hoisted sums).
+    # 90 = 88 + 2 (exl3_pair_dec_b10_m16 + exl3_mul1_dense_dec_sk_b10_ha).
     ("qwen4_exl3_decode128", "qwen4_exl3.cl",
      "-cl-std=CL3.0 -cl-mad-enable -DEXL3_DECODE128_ONLY",
-     83, False, (
-         "exl3_pair_", "exl3_sh_",
+     90, False, (
+         "exl3_pair_", "exl3_sh_", "exl3_silu_mul_",
          "exl3_input_had128_", "exl3_moe_input_had128_", "exl3_moe_silu_mul_had128_", "exl3_moe_weighted_reduce",
          "exl3_mul1_dense_dec_", "exl3_mul1_lmhead_dec_", "exl3_mul1_moe_dec_", "exl3_mul1_moe_pre32_f16_",
      )),
     # L2-strip dequant-once dense EXL3 prefill (kernels/exl3_dense_prefill_l2.cl): decode a 128-multiple column strip of the
     # trellis weights into an L2-resident VNNI scratch once, then run a pure XMX GEMM with a fused H128/svh/bias epilogue.
-    # 35 = 6 INT4 strip dequant (b4..b10) + 6 INT8 strip dequant (b4..b10) + 9 exact FP16 strip dequant (b4..b16)
-    #    + INT8 g128 GEMM + INT8 row actq + fused SwiGLU INT8 row actq + INT8 row pure-int32 GEMM + FP16 GEMM
-    #    + INT4 g64 actq + INT4 K=64 DPAS GEMM + 6 expert-slab INT8 strip dequant + grouped INT8 GEMM.
+    # 36 = 6 INT4 strip dequant (b4..b10) + 6 INT8 strip dequant (b4..b10) + 9 exact FP16 strip dequant (b4..b16)
+    #    + INT8 g128 GEMM + INT8 row actq + fused SwiGLU INT8 row actq + register-cached fused-layout SwiGLU INT8 row actq
+    #    + INT8 row pure-int32 GEMM + FP16 GEMM + INT4 g64 actq + INT4 K=64 DPAS GEMM
+    #    + 6 expert-slab INT8 strip dequant + grouped INT8 GEMM.
     ("exl3_dense_prefill_l2", "exl3_dense_prefill_l2.cl",
      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
-     35, True, None),
+     36, True, None),
     # Mistral 5 / NemoChonk (Nano 95B-A7B & Flash 422B-A24B): Wide Residual, GDP H=3, Shortcut Latent MXFP4 MoE,
     # FP8 1x32 UE8M0 & BF16 XMX linear, DSA MQA (528B FP8 KV + BF16 MTP KV + FP8 indexer + radix top-k).
     ("nemochonk_ops", "nemochonk_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     107, True, None),
+     109, True, None),
     ("nemochonk_ops_decode128", "nemochonk_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DNC_DECODE128_ONLY",
-     73, False, ("nc_",)),
+     76, False, ("nc_",)),
     # NemoChonk EXL3 experts: weighted accumulation for the wide prefill (the projections run in qwen4_exl3).
+    # 4 = 1 + 3 (nc_exl3_plan_small, nc_exl3_pair_slots, nc_exl3_expert_rot_f16: GPU-planned experts without the RAM tier).
     ("nemochonk_exl3_ops", "nemochonk_exl3_ops.cl",
      "-cl-std=CL3.0",
-     1, True, None),
+     4, True, None),
     # Muse Glimmer 1.5 (30B) + DFlash-2 Assistant + Native ViT-G/14 Vision Encoder: fractional_q4 (gs=256), NVFP4 (gs=16),
     # BF16, int4_affine/int8_symmetric (gs=32) vision, centered sandwich RMSNorm, QAT fractional_q4 (gs=32) global KV,
     # cooperative 128-GRF SLM FlashDecoding, DFlash-2 grouped conv + bidirectional attn, and 256-GRF Xe2 XMX DPAS prefill.
     ("muse_glimmer_ops", "muse_glimmer_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     84, True, None),
+     96, True, None),  # 96 = 94 + 2 (mg_vis_attn_xmx_d96_bf16, mg_bf16_gemm_xmx_wide_bf16)
     ("muse_glimmer_ops_decode128", "muse_glimmer_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DMG_DECODE128_ONLY",
-     72, False, ("mg_",)),
+     79, False, ("mg_",)),
     # 8 = Mistral 5 / NemoChonk Pixtral vision tower helpers (RMSNorm, 2D RoPE, scalar + XMX D128 attention,
     # SwiGLU, add, 2x2 patch merge, GELU-tanh); GEMMs reuse nemochonk_ops' nc_bf16_xmx_gemm_nt. 256-GRF, 0-spill gated.
     ("nemochonk_vision", "nemochonk_vision.cl",
@@ -294,7 +308,11 @@ TARGETS = [
     # Optional zero-copy shared-prefix paged KV kernels (XE_KV_ZEROCOPY_PREFIX=1): INT8 KV, 0-spill gated.
     ("qwen4_paged_kv", "qwen4_paged_kv.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     8, True, None),
+     9, True, None),
+    # Optional zero-copy shared-prefix paged BF16 global KV kernels for Muse Glimmer (XE_MUSE_KV_ZEROCOPY=1): 0-spill gated.
+    ("muse_paged_kv", "muse_paged_kv.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
+     4, True, None),
     # Optional XeDraft-v2 L2-resident 16K INT4 g128 shortlist draft head (kernels/xedraft_v2_l2_head.cl): pure 128-GRF, 0-spill gated.
     ("xedraft_v2_l2_head", "xedraft_v2_l2_head.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
@@ -336,12 +354,60 @@ only = {x.strip() for x in os.environ.get("ONLY_STEMS", "").split(",") if x.stri
 DEVS = [d.strip() for d in os.environ.get("KERNEL_DEVS", "bmg_g21,bmg_g31").split(",") if d.strip()]
 GATE_FREE = {d.strip() for d in os.environ.get("KERNEL_GATE_FREE_DEVS", "").split(",") if d.strip()}
 ALLOW_MISSING = os.environ.get("ALLOW_MISSING_KERNELS", "") not in ("", "0")
+IGPU_DEVS = ("lnl_m", "ptl")
 FORCE = "--force" in sys.argv[1:]
-unknown_args = [a for a in sys.argv[1:] if a != "--force"]
+IGPU_TARGETS = "--igpu-targets" in sys.argv[1:]
+unknown_args = [a for a in sys.argv[1:] if a not in ("--force", "--igpu-targets")]
 if unknown_args:
-    raise SystemExit(f"Unknown build_all.sh argument(s): {unknown_args} (supported: --force)")
+    raise SystemExit(f"Unknown build_all.sh argument(s): {unknown_args} (supported: --force, --igpu-targets)")
+if IGPU_TARGETS:
+    for ig in IGPU_DEVS:
+        if ig not in DEVS:
+            DEVS.append(ig)
 if not DEVS:
     raise SystemExit("KERNEL_DEVS is empty")
+# ocloc device string per target: the A770 family (PCI 0x5690-0x569x) is
+# DG2 G12, not the desktop G10; using the wrong stepping makes
+# zeModuleCreate reject the binary at load time.
+OCLOC_DEV = {"acm_g10": os.environ.get("XE_DG2_OCLOC_DEVICE", "0x5690")}
+
+def probe_ocloc_device(dev: str) -> tuple[bool, str]:
+    ocloc_dev = OCLOC_DEV.get(dev, dev)
+    with tempfile.TemporaryDirectory(prefix=f"ocloc-probe-{dev}-", dir=outdir) as td:
+        probe_cl = Path(td) / "probe.cl"
+        probe_cl.write_text("__kernel void xe_probe(void) {}\n")
+        try:
+            r = subprocess.run(
+                [ocloc_bin, "compile", "-file", str(probe_cl), "-device", ocloc_dev,
+                 "-64", "--format", "zebin", "-output", "probe", "-output_no_suffix",
+                 "-out_dir", td],
+                capture_output=True, text=True, timeout=30,
+            )
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return False, str(e)
+        if r.returncode == 0:
+            return True, ""
+        lines = [ln.strip() for ln in (r.stderr or r.stdout or "").splitlines() if ln.strip()]
+        errs = [ln for ln in lines if "error" in ln.lower() or "invalid" in ln.lower() or "unknown" in ln.lower()]
+        return False, (errs[0] if errs else (lines[0] if lines else f"rc={r.returncode}"))[:160]
+
+skipped_igpu = []
+if any(d in IGPU_DEVS for d in DEVS):
+    supported_devs = []
+    for dev in DEVS:
+        if dev in IGPU_DEVS:
+            ok, reason = probe_ocloc_device(dev)
+            if not ok:
+                skipped_igpu.append(dev)
+                print(f"  [SKIP] iGPU target '{dev}' unsupported by host ocloc ({reason}); '{dev}' will use portable SPIR-V JIT")
+                continue
+        supported_devs.append(dev)
+    DEVS = supported_devs
+    if not DEVS:
+        raise SystemExit(
+            f"No requested KERNEL_DEVS are supported by host ocloc (skipped: {', '.join(skipped_igpu)}); "
+            "LNL/PTL GPUs can still run via portable SPIR-V JIT."
+        )
 missing = []
 unknown = only - {t[0] for t in TARGETS}
 if unknown:
@@ -645,10 +711,6 @@ def build_job(job):
         finally:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
-# ocloc device string per target: the A770 family (PCI 0x5690-0x569x) is
-# DG2 G12, not the desktop G10; using the wrong stepping makes
-# zeModuleCreate reject the binary at load time.
-OCLOC_DEV = {"acm_g10": os.environ.get("XE_DG2_OCLOC_DEVICE", "0x5690")}
 jobs = []
 for stem, cl_file, opts, kernel_count, check_all, dec_prefixes in selected:
     for dev in DEVS:
@@ -711,11 +773,11 @@ for stem, cl_file, opts, *_ in selected:
         spv_cache = spv_res["cache"]
     for dev, res in aot_results:
         shutil.copy2(res["outputs"]["bin"], root / f"{stem}_{dev}.bin")
-        # Arch-specific SPIR-V: ocloc's SPIR-V is emitted for the device it was
-        # compiled for, so keep <stem>_<dev>.spv next to the AOT binary (the
-        # portable <stem>.spv below stays the first target's unless the source
-        # requires the FP32-only portable variant).
-        shutil.copy2(res["outputs"]["spv"], root / f"{stem}_{dev}.spv")
+        # Only the separate DG2/Xe1 fork consumes arch-specific SPIR-V. Battlemage
+        # uses the validated portable fallback, so stale bmg_* SPIR-V is never published.
+        if dev == "acm_g10":
+            validate_spv(res["outputs"]["spv"], f"{stem} ({dev})")
+            shutil.copy2(res["outputs"]["spv"], root / f"{stem}_{dev}.spv")
         if not spv_saved:
             shutil.copy2(res["outputs"]["spv"], root / f"{stem}.spv")
             spv_saved = True
@@ -737,6 +799,8 @@ print(
 )
 if FORCE:
     print("CACHE: --force used; every selected module/target pair was recompiled and re-gated")
+if skipped_igpu:
+    print(f"SKIPPED iGPU TARGET(S): {', '.join(skipped_igpu)} (unsupported by host ocloc; portable SPIR-V JIT available)")
 if missing:
     print(f"UNPORTED: {len(missing)} module/target pairs failed to compile (see [SKIP] above)")
 INNER_PY

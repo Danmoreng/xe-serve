@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #pragma once
+#include "platform_compat.hpp"
 // DeepSeek-V4.1 Engram coalesced row I/O (CPU-only, header-only) + the shared aligned pread/io_uring backend.
 //
 // An Engram fetch hashes every token into many row ids (49K tokens x 2 layers x ~24 hashes ~= 2.36M rows). Reading
@@ -91,7 +92,7 @@ public:
         size_ = bytes;
     }
     void reset() noexcept {
-        if (ptr_ != nullptr) std::free(ptr_);
+        if (ptr_ != nullptr) xe_aligned_free(ptr_);
         ptr_ = nullptr;
         size_ = 0;
     }
