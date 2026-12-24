@@ -502,7 +502,7 @@ void Hy41DflyDrafter::run_layer(int layer_idx, int B, int pos, void* target_kv_c
     }
 
     launch_linear(lw.linear_gate, d_norm_, d_attn_gate_, B);
-    l0_.launch(k_mla_absorb_q_, (uint32_t)((kv_dim + 15) / 16), (uint32_t)(B * n_heads), 1, 16, 1, 1,
+    l0_.launch(k_mla_absorb_q_, (uint32_t)((kv_dim + 127) / 128), (uint32_t)(B * n_heads), 1, 128, 1, 1,
                d_q_b_, lw.kv_b_weight, d_q_full_, B, n_heads,
                cfg_.qk_nope_head_dim, cfg_.qk_rope_head_dim, cfg_.v_head_dim, cfg_.kv_lora_rank);
 
@@ -512,7 +512,7 @@ void Hy41DflyDrafter::run_layer(int layer_idx, int B, int pos, void* target_kv_c
                pos, B, n_heads, cfg_.kv_lora_rank, cfg_.qk_rope_head_dim,
                0, cfg_.sliding_window, use_indices, cfg_.dfly.target_index_topk, attn_scale);
 
-    l0_.launch(k_mla_out_gate_, (uint32_t)((cfg_.v_head_dim + 15) / 16), (uint32_t)(B * n_heads), 1, 16, 1, 1,
+    l0_.launch(k_mla_out_gate_, (uint32_t)((cfg_.v_head_dim + 7) / 8), (uint32_t)(B * n_heads), 1, 128, 1, 1,
                d_attn_latent_, lw.kv_b_weight, d_attn_gate_, d_attn_out_,
                B, n_heads, cfg_.qk_nope_head_dim, cfg_.v_head_dim, cfg_.kv_lora_rank);
     launch_linear(lw.o_proj, d_attn_out_, d_sub_out_, B);

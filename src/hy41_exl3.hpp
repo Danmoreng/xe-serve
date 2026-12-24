@@ -391,7 +391,9 @@ inline uint64_t hy41_estimate_kv_bytes_per_gpu(const Hy41Config& cfg, const Hy41
     hy41_count_layer_kinds(cfg, n_dsa, n_swa, n_moe);
     const uint64_t kv_elem = opt.int8_kv ? 1ULL : 2ULL;
     const uint64_t seq = static_cast<uint64_t>(std::max(1, opt.max_seq));
-    const uint64_t swa = static_cast<uint64_t>(n_swa) * cfg.sliding_window * cfg.kv_latent_dim() * kv_elem;
+    const uint64_t swa_cap = std::min(
+        seq, static_cast<uint64_t>(cfg.sliding_window) + static_cast<uint64_t>(std::max(16, opt.prefill_chunk)));
+    const uint64_t swa = static_cast<uint64_t>(n_swa) * swa_cap * cfg.kv_latent_dim() * kv_elem;
     const uint64_t dsa_kv = static_cast<uint64_t>(n_dsa) * seq * cfg.kv_latent_dim() * kv_elem;
     const uint64_t dsa_idx = static_cast<uint64_t>(n_dsa) *
                              (seq * cfg.index_head_dim * 2ULL +

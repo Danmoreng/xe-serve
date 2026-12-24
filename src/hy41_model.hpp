@@ -233,6 +233,7 @@ private:
     void run_engram(int layer_idx, int M, const int32_t* tok_ids, const int64_t* engram_rows);
     void run_attention(int layer_idx, int M, int start_pos);
     void run_moe(int layer_idx, int M);
+    void run_moe_exl3_slab(int layer_idx, int M);
     void prepare_layer_experts(int moe_layer_idx, const std::vector<int>& unique_eids, uint64_t epoch,
                                std::vector<int>& out_vslots, bool wait_ccs_first);
     int sample_from_logits(const SamplingParams& sp, std::mt19937& rng, std::vector<float>* out_logits);
@@ -245,6 +246,7 @@ private:
     Hy41TpComm::RankState tp_state_;
     int max_seq_ = 32768;
     int max_chunk_ = 256;
+    int swa_ring_cap_ = 512;
     int layer_start_ = 0;
     int layer_end_ = 0;
     int pos_ = 0;
@@ -274,6 +276,7 @@ private:
     ze_kernel_handle_t k_mla_out_gate_xmx_ = nullptr;
     ze_kernel_handle_t k_idx_pool_ = nullptr;
     ze_kernel_handle_t k_idx_score_ = nullptr;
+    ze_kernel_handle_t k_idx_topk_ = nullptr;
     ze_kernel_handle_t k_fp8_linear_ = nullptr;
     ze_kernel_handle_t k_fp8_xmx_ = nullptr;
     ze_kernel_handle_t k_bf16_linear_ = nullptr;
@@ -337,11 +340,40 @@ private:
     void* h_engram_pinned_ = nullptr;    // pinned host buffer for zero-sync H2D
     void* h_engram_mask_pinned_ = nullptr;
 
-    // 100% VRAM-resident (or 2-tier VRAM+Host-RAM) EXL3 (mul1) routed MoE runtime
+    // 100% VRAM-resident or exclusive global-LRU VRAM+Host-RAM EXL3 (mul1) routed MoE runtime
     Hy41Exl3DetectResult exl3_det_;
     bool exl3_moe_active_ = false;
+    bool exl3_slab_active_ = false;
     Hy41Exl3Kernels exl3_k_;
     Hy41Exl3Scratch exl3_scratch_;
+    Hy41Exl3ExpertLayout exl3_slab_layout_;
+    std::array<uint64_t, 9> exl3_slab_off_{};
+    std::vector<std::array<int, 3>> exl3_layer_bits2_; // [num_hidden_layers] -> {g_b2, u_b2, d_b2}
+    std::vector<int> exl3_e2local_;                    // [E] -> [0, exl3_local_E_) or -1
+    int exl3_local_E_ = 0;
+    int exl3_ring_base_ = 0;                           // ping-pong prefill ring start slot in d_expert_slab_ (32 slots)
+    int exl3_demote_base_ = 0;                         // BCS0 D2H victim staging start slot in d_expert_slab_ (16 slots)
+    bool exl3_demote_live_ = false;
+    bool exl3_bcs1_live_ = false;
+    std::vector<int> exl3_pending_evict_host_keys_;
+    Dsv41MoePrefillBufs exl3_pre_bufs_;
+    Dsv41MoePlan exl3_pre_plan_;
+    int32_t* h_exl3_tok_ = nullptr;
+    float* h_exl3_pw_ = nullptr;
+    int32_t* h_exl3_ord_ = nullptr;
+    int32_t* h_exl3_slot_ = nullptr;
+    int32_t* h_exl3_grp_ = nullptr;
+    std::array<int32_t*, 2> h_exl3_ptab_{nullptr, nullptr};
+    std::array<size_t, 2> h_exl3_ptab_cap_{0, 0};
+    std::array<void*, 2> d_exl3_ptab_{nullptr, nullptr};
+    std::array<bool, 2> exl3_ptab_live_{false, false};
+    int exl3_ptab_lane_ = 0;
+    void* d_exl3_tok_ = nullptr;
+    void* d_exl3_pw_ = nullptr;
+    void* d_exl3_ord_ = nullptr;
+    void* d_exl3_slot_ = nullptr;
+    void* d_exl3_grp_ = nullptr;
+    void* d_exl3_all_toks_ = nullptr;
     Hy41Exl3MoeWeights exl3_stream_buf_;
     int exl3_stream_cap_ = 0;
     std::vector<void*> exl3_host_ptrs_;

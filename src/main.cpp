@@ -14477,7 +14477,7 @@ static int run_main(int argc, char** original_argv) {
         }
         xe2::Hy41Options hopt;
         hopt.max_seq = max_seq;
-        hopt.prefill_chunk = (prefill_chunk > 0) ? prefill_chunk : 256;
+        hopt.prefill_chunk = (prefill_chunk > 0) ? prefill_chunk : 2048;
         hopt.moe_host_gb = moe_host_off ? 0.0 : moe_cache.host_gb;
         hopt.expert_vram_slots = expert_vram_slots;
         hopt.disable_engram = xe2::env_flag_on("XE_HY41_NO_ENGRAM");
