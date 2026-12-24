@@ -53,6 +53,12 @@ struct SamplingParams {
         return it != logit_bias.end() && it->first == id && it->second <= -100.0f;
     }
     bool needs_cpu_selection() const { return temperature > 0.0f || has_penalties() || reports_logprobs(); }
+    // Penalties that can only lower a logit: a token outside a GPU top-K list then stays at or below the list's last
+    // raw value, so the penalized row can be certified from the list alone (PenalizedTopK).
+    bool penalties_only_lower() const {
+        return has_history_penalties() && logit_bias.empty() && presence_penalty >= 0.0f && frequency_penalty >= 0.0f &&
+               repetition_penalty >= 1.0f;
+    }
     bool uses_gpu_topk() const {
         return temperature > 0.0f && !has_penalties() && !reports_logprobs() && top_k > 0 && top_k <= 64;
     }
@@ -87,14 +93,25 @@ public:
         recent_[oldest_recent_] = token;
         if (++oldest_recent_ == recent_.size()) oldest_recent_ = 0;
     }
+    static float penalized(float logit, int count, const SamplingParams& p) {
+        if (!std::isfinite(logit)) return logit;
+        double v = logit;
+        v = v > 0.0 ? v / p.repetition_penalty : v * p.repetition_penalty;
+        if (count > 0) v -= p.presence_penalty + (double)p.frequency_penalty * count;
+        constexpr double limit = std::numeric_limits<float>::max();
+        return (float)std::clamp(v, -limit, limit);
+    }
+    // One token's logit after the history penalties: the value apply_to_logits() writes for it (logit_bias excluded).
+    float penalized_logit(int token, float logit, const SamplingParams& p) const {
+        const auto it = gen_counts_.find(token);
+        if (it != gen_counts_.end()) return penalized(logit, it->second, p);
+        if (p.repetition_penalty != 1.0f && repetition_seen_.contains(token)) return penalized(logit, 0, p);
+        return logit;
+    }
     void apply_to_logits(float* logits, int vocab, const SamplingParams& p) const {
         const auto adjust = [&](int token, int count) {
-            if (token < 0 || token >= vocab || !std::isfinite(logits[token])) return;
-            double v = logits[token];
-            v = v > 0.0 ? v / p.repetition_penalty : v * p.repetition_penalty;
-            if (count > 0) v -= p.presence_penalty + (double)p.frequency_penalty * count;
-            constexpr double limit = std::numeric_limits<float>::max();
-            logits[token] = (float)std::clamp(v, -limit, limit);
+            if (token < 0 || token >= vocab) return;
+            logits[token] = penalized(logits[token], count, p);
         };
         for (const auto& [token, count] : gen_counts_) adjust(token, count);
         if (p.repetition_penalty != 1.0f) {

@@ -144,6 +144,8 @@ struct Job {
     LineageBreakpoints bp{};
     vector<int> committed_tokens;
     bool encoding() const { return req.muse_vision && req.muse_vision->pending(); }
+    // Hint for scheduling only. The prefix cache still validates the actual restore.
+    int admission_reuse = 0;
     int next = 0, pos = 0;
     Clock::time_point start, decode;
     Job(const GenerateRequest &r, int k) : req(r), sampler(r.sampling, r.prompt_ids), backoff(config(k)) {}
@@ -328,6 +330,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                     }
                     if (best < 0) break;
                     slots[best] = pending.front();
+                    slots[best]->admission_reuse = max(0, best_hit);
                     pending.pop_front();
                 }
             }
@@ -351,10 +354,12 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                         continue;
                     }
                     if (j.pos < (int)j.req.prompt_ids.size()) {
-                        backlog += int(j.req.prompt_ids.size()) - j.pos;
+                        const int size = int(j.req.prompt_ids.size());
+                        const int reused = j.pc_checked ? 0 : j.admission_reuse;
+                        backlog += size - max(j.pos, reused);
                         if (pre < 0)
                             pre = i;
-                        if (short_job < 0 && int(j.req.prompt_ids.size()) <= model.chunk_limit() &&
+                        if (short_job < 0 && size - reused <= model.chunk_limit() &&
                             (!j.encoding() || (j.req.images.size() == 1 && j.req.images[0].num_tokens <= 512)))
                             short_job = i;
                     } else if (j.writable()) {

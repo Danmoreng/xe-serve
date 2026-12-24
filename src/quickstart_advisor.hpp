@@ -123,7 +123,7 @@ inline SingleCardClass classify_single_card(double vram_gb, uint32_t pci_id = 0,
     if (pci_id == 0xE222u && vram_gb >= 28.0) {
         return {"b70_32g", "Intel Arc Pro B65 (32 GB)", "bmg_g31", 608};
     }
-    if ((pci_id == 0xE220u || pci_id == 0xE221u) && vram_gb >= 28.0) {
+    if ((pci_id == 0xE220u || pci_id == 0xE221u || pci_id == 0xE223u) && vram_gb >= 28.0) {
         return {"b70_32g", "Intel Arc Pro B70 (32 GB)", "bmg_g31", 608};
     }
 
