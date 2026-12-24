@@ -25,9 +25,9 @@ struct SpatialPatchPolicy {
     // Default 3072 corresponds to mean L1 delta of 1.0/channel/pixel (filters subpixel shimmer).
     int l1_threshold_per_tile = 3072;
     // Maximum fraction of tiles (dirty + halo) allowed on the Sparse ViT path before triggering a full refresh.
-    // Empirically calibrated on real pretrained Qwen4-VL desktop grounding: localized edits (<= 8% tiles)
-    // preserve exact button/field coordinates, while newly-opened panels (> 8%) trigger full global ViT.
-    double sparse_vit_max_ratio = 0.08;
+    // With Global Anchor-Context Sparse ViT (8x6 read-only anchors), localized edits & small panels up to 15%
+    // preserve sub-3px coordinate grounding while major tab/page switches (> 15%) trigger full global ViT.
+    double sparse_vit_max_ratio = 0.15;
     // Periodic full-frame refresh cadence to guard against global ViT self-attention drift.
     int max_turns_before_refresh = 16;
     // 8-neighbor spatial halo radius around dirty tiles included in Sparse ViT for local context.
