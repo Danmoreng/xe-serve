@@ -165,6 +165,7 @@ SUITES = [
     cpp("test_sampler_partial_sort_cpu"),
     cpp("test_sampler_nucleus_topk_cpu"),
     cpp("test_sampler_unit"),
+    cpp("test_sampler_penalized_topk_cpu"),
     cpp("test_sampled_suffix_verify_cpu"),
     cpp("test_sampling_topk_need_cpu"),
     cpp("test_repetition_guard_cpu", opt=["-O3", "-Wall", "-Wextra", "-Werror"]),
@@ -180,6 +181,7 @@ SUITES = [
     cpp("test_glm5_spec_cpu", opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"]),
     cpp("test_glm5_spec_asan_cpu",
         opt=["-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-Wall", "-Wextra", "-Werror"]),
+    cpp("test_muse_spec_policy_cpu"),
     cpp("test_spec_adaptive_backoff_cpu", opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"]),
     cpp("test_spec_commit_clamp_cpu"),
     cpp("test_spec_eos_contract_cpu", opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"]),
@@ -200,6 +202,7 @@ SUITES = [
     cpp("test_unicode_number_cpu"),
     cpp("test_structured_output", srcs=TOK + STRUCT),
     cpp("test_structured_output_cpu", srcs=TOK + STRUCT, flags=PTHREAD),
+    cpp("test_mistral_tool_constraint_cpu", srcs=TOK + STRUCT),
     cpp("test_structured_speculative_cpu", srcs=TOK + STRUCT),
     cpp("test_hot_path_zero_alloc_cpu", srcs=TOK + STRUCT, flags=PTHREAD),
     cpp("test_live_repo_bitmask", srcs=TOK + STRUCT, flags=PTHREAD),
@@ -229,6 +232,7 @@ SUITES = [
     cpp("test_dense_batch_scheduler_cpu", srcs=TOK + STRUCT, flags=CPU_ONLY + GC + PTHREAD),
     cpp("test_runtime_controls_cpu", flags=PTHREAD),
     cpp("test_qwen4_lora_cpu", srcs=["src/safetensors.cpp"], flags=CPU_ONLY),
+    cpp("test_muse_lora_cpu", srcs=["src/safetensors.cpp"], flags=CPU_ONLY),
     cpp("test_qwen4_vision_cpu", srcs=TOK + ["src/safetensors.cpp", "src/qwen4_vision.cpp", "src/l0_runtime.cpp"],
         flags=GC + PTHREAD),
     cpp("test_qwen4_tp_ctor", srcs=["src/qwen4_model.cpp", "src/qwen4_vision.cpp", "src/l0_runtime.cpp",
@@ -240,7 +244,7 @@ SUITES = [
     cpp("test_moe_route_order_cpu"),
     cpp("test_moe_route_dump_cpu"),
     cpp("test_cli_validation_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
-    cpp("test_http_frame_sse_cpu", flags=GC + PTHREAD),
+    cpp("test_http_frame_sse_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_ngram_header_bounds_cpu"),
     cpp("test_safetensors_header_cpu", srcs=["src/safetensors.cpp"], flags=CPU_ONLY),
     cpp("test_vision_config_cpu", srcs=VIS + TOK + ["src/safetensors.cpp", "src/l0_runtime.cpp"], flags=GC + PTHREAD),
@@ -259,6 +263,8 @@ SUITES = [
     cpp("test_llama_m9_cpu"),
     cpp("test_gemma4_prefix_cache_cpu"),
     cpp("test_lineage_prefix_cache_cpu", flags=PTHREAD),
+    cpp("test_lineage_parking_cpu", flags=PTHREAD),
+    cpp("test_muse_q4_strip_cpu"),
     cpp("test_xe_core_cpu"),
     cpp("test_xe_core_phase1_cpu", opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"]),
     cpp("test_xe_core_concepts_cpu"),
@@ -284,7 +290,8 @@ SUITES = [
     cpp("test_muse_glimmer_cpu", srcs=["src/checkpoint_inspect.cpp", "src/safetensors.cpp"] + TOK,
         flags=CPU_ONLY + ["-ffp-contract=off"]),
     cpp("test_muse_batch_cpu", flags=PTHREAD),
-    cpp("test_muse_glimmer_vision_cpu"),
+    cpp("test_muse_glimmer_vision_cpu", srcs=["src/muse_glimmer_vision.cpp", "src/safetensors.cpp"],
+        flags=CPU_ONLY + GC + PTHREAD),
     py("test_muse_glimmer_tokenizer"),
     cpp("test_dsv41_pp_plan",
         srcs=["src/deepseek_v41_model.cpp", "src/deepseek_v41_engram.cpp", "src/l0_runtime.cpp", "src/safetensors.cpp"],
@@ -345,7 +352,9 @@ SUITES = [
     # Python, standard library only.
     py("test_qwen4_flops_bytes"),  # skills/ FLOPs and weight-bytes calculator
     py("test_http_auth"),  # builds tests/http_mock_server.cpp itself; startup checks skip without build/xe-serve
+    py("test_http_probe_lane"),  # builds tests/http_mock_server.cpp itself
     py("test_secret_argv_mask"),  # compiles a driver that proves --api-key/--hf-token are masked in /proc cmdline
+    py("test_moe_hot_profile_startup"),  # family check of --moe-hot-profile on the real binary; skips without build/xe-serve
     py("test_xe_census"),
     py("test_xe_exl3_allocate"),
     py("test_xe_moe_profile_xeh1"),
@@ -373,7 +382,11 @@ SUITES = [
 # Suites that are in tests/ but are not run here, each with the reason. A reason that starts with KNOWN FAILING
 # means the suite is broken today and the gap is open; the runner prints those lines on every run.
 EXCLUDED = {
+    "test_muse_q4_attn_gpu": "needs an Intel GPU and compiled kernel modules (Muse Q4 global KV attention, CPU reference, M-invariance)",
+    "test_muse_vision_attn_gpu": "needs an Intel GPU and compiled kernel modules (Muse vision attention and weight GEMM)",
     "test_muse_prefix_gpu": "needs an Intel GPU, matching kernels and a Muse checkpoint for cold and seeded token traces",
+    "test_muse_kv_tiles_gpu": "needs an Intel GPU and compiled kernel modules (Muse BF16 KV attention, linear vs ring cache, byte parity)",
+    "test_muse_q4_t16_gpu": "needs an Intel GPU and compiled kernel modules (tiled vs row-major Muse INT4 projection kernels, byte parity)",
     "test_qwen4_hc_grouped_gpu": "needs an Intel GPU and compiled kernel modules",
     "test_i8_m4_gpu": "needs a GPU and the four-row Qwen4 INT8 kernels",
     "test_qwen4_router_m4_gpu": "needs a GPU (four-row fused MoE router)",

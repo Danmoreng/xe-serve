@@ -1142,6 +1142,8 @@ bool Tokenizer::load(const std::string& model_dir) {
     gemma4_native_thinking_ = false;
     is_o11y_flash_ = false;
     o11y_template_unknown_sha256_.clear();
+    is_qwen38_flash_ = false;
+    qwen38_template_unknown_sha256_.clear();
     {
         // The O11y-1 Flash renderer is a C++ copy of one template revision: select it by the template's SHA-256.
         // A template that carries the O11y markers but another hash is refused at render time (fail-closed) instead
@@ -1158,13 +1160,21 @@ bool Tokenizer::load(const std::string& model_dir) {
                 tmpl = tc.at("chat_template").str;
             }
         }
-        const bool marked = tmpl.find("O11y-1 Flash") != std::string::npos ||
-                            tmpl.find("PromQL, LogQL or TraceQL") != std::string::npos;
-        if (marked) {
+        const bool marked_o11y = tmpl.find("O11y-1 Flash") != std::string::npos ||
+                                 tmpl.find("PromQL, LogQL or TraceQL") != std::string::npos;
+        const bool marked_qwen38 =
+            tmpl.find("Supported types are xhigh (default), medium, and low.") != std::string::npos ||
+            tmpl.find("Qwen3.8-Flash-Next") != std::string::npos;
+        if (marked_o11y || marked_qwen38) {
             const std::string got = xe2::sha256_hex(xe2::sha256_bytes(std::span<const uint8_t>(
                 reinterpret_cast<const uint8_t*>(tmpl.data()), tmpl.size())));
-            if (got == kO11yFlashChatTemplateSha256) is_o11y_flash_ = true;
-            else o11y_template_unknown_sha256_ = got;
+            if (marked_o11y) {
+                if (got == kO11yFlashChatTemplateSha256) is_o11y_flash_ = true;
+                else o11y_template_unknown_sha256_ = got;
+            } else {
+                if (got == kQwen38FlashNextChatTemplateSha256) is_qwen38_flash_ = true;
+                else qwen38_template_unknown_sha256_ = got;
+            }
         }
     }
     std::ifstream config_file(model_dir + "/config.json");
@@ -3293,7 +3303,13 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
         return;
     }
 
-    if (model_family == "qwen4_moe" || model_family == "qwen4_moe_text" || model_family == "qwen4_exp" || model_family == "qwen4_exp_text" || model_family == "qwen4") {
+    const bool qwen4_family = model_family == "qwen4_moe" || model_family == "qwen4_moe_text" ||
+                              model_family == "qwen4_exp" || model_family == "qwen4_exp_text" ||
+                              model_family == "qwen4";
+    const bool qwen38_template_family =
+        (model_family == "qwen4_exp" || model_family == "qwen4_exp_text") &&
+        (is_qwen38_flash_ || !qwen38_template_unknown_sha256_.empty());
+    if (qwen4_family && !qwen38_template_family) {
         // Matches Qwen/Qwen4-35B-A3B chat_template.jinja & encoding_qwen4.py byte-for-byte
         const char* effort_word = !thinking ? "off"
                                : (opt.effort == ThinkEffort::Low)   ? "low"
@@ -3481,13 +3497,24 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
         sp("<|im_end|>\n");
     };
 
-    if (model_family == "qwen3_5" || model_family == "qwen3_5_text" || model_family == "qwen3_next") {
-        if (!o11y_template_unknown_sha256_.empty()) {
+    const bool o11y_family = model_family == "qwen3_5" || model_family == "qwen3_5_text" ||
+                             model_family == "qwen3_next";
+    if (o11y_family || qwen38_template_family) {
+        if (o11y_family && !o11y_template_unknown_sha256_.empty()) {
             throw std::invalid_argument("O11y-1 Flash chat template with SHA-256 " + o11y_template_unknown_sha256_ +
                                         " is not the supported revision " + kO11yFlashChatTemplateSha256 +
                                         "; refusing to render a possibly different prompt format (fail-closed)");
         }
-        if (is_o11y_flash_) {
+        if (qwen38_template_family && !qwen38_template_unknown_sha256_.empty()) {
+            throw std::invalid_argument("Qwen3.8-Flash-Next chat template with SHA-256 " +
+                                        qwen38_template_unknown_sha256_ + " is not the supported revision " +
+                                        kQwen38FlashNextChatTemplateSha256 +
+                                        "; refusing to render a possibly different prompt format (fail-closed)");
+        }
+        const bool use_o11y = o11y_family && is_o11y_flash_;
+        const bool use_qwen38 = qwen38_template_family && is_qwen38_flash_;
+        if (use_o11y || use_qwen38) {
+            const bool qwen38 = use_qwen38;
             // grafanalabs/o11y-1-flash chat_template.jinja (selected by the template's SHA-256). Token-level parity with
             // the template rendered by transformers is pinned in tests/test_qwen3_i8_and_o11y_cpu.cpp:
             //   - Qwen3.8 XML <function=...><parameter=...> tool preamble & calls
@@ -3584,32 +3611,51 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
 
             size_t num_sys = 0;
             std::string merged_system;
-            for (size_t i = 0; i < messages.size(); ++i) {
-                if (num_sys == i && (messages[i].role == "system" || messages[i].role == "developer")) {
-                    const bool has_img = std::ranges::any_of(messages[i].parts, [](const ChatContentPart& p) {
+            if (qwen38) {
+                // The checkpoint template only reads messages[0] as the system turn; later ones are rejected below.
+                if (!messages.empty() && messages[0].role == "system") {
+                    const bool has_img = std::ranges::any_of(messages[0].parts, [](const ChatContentPart& p) {
                         return p.kind == ChatContentPart::Kind::Image;
                     });
                     if (has_img) throw std::invalid_argument("System message cannot contain images.");
-                    const std::string sys_c = preview_trimmed(messages[i]);
-                    if (!sys_c.empty()) {
-                        if (!merged_system.empty()) merged_system.push_back('\n');
-                        merged_system += sys_c;
+                    merged_system = preview_trimmed(messages[0]);
+                    num_sys = 1;
+                }
+            } else {
+                for (size_t i = 0; i < messages.size(); ++i) {
+                    if (num_sys == i && (messages[i].role == "system" || messages[i].role == "developer")) {
+                        const bool has_img = std::ranges::any_of(messages[i].parts, [](const ChatContentPart& p) {
+                            return p.kind == ChatContentPart::Kind::Image;
+                        });
+                        if (has_img) throw std::invalid_argument("System message cannot contain images.");
+                        const std::string sys_c = preview_trimmed(messages[i]);
+                        if (!sys_c.empty()) {
+                            if (!merged_system.empty()) merged_system.push_back('\n');
+                            merged_system += sys_c;
+                        }
+                        ++num_sys;
                     }
-                    ++num_sys;
                 }
             }
 
             std::string reasoning_instructions;
             std::string o11y_instructions_block;
             if (thinking) {
-                o11y_instructions_block = kO11yFlashInstructions;
-                if (opt.effort == ThinkEffort::Low) {
-                    reasoning_instructions = kO11yLowSentence;
-                } else if (opt.effort == ThinkEffort::XHigh ||
-                           (opt.effort == ThinkEffort::High && opt.effort_explicit && !opt.is_medium_effort)) {
-                    reasoning_instructions = kQwen35XHighSentence;
+                if (qwen38) {
+                    // Qwen3.8 template: default xhigh, low, and medium (empty); API "high" aliases xhigh.
+                    if (opt.effort == ThinkEffort::Low) reasoning_instructions = kO11yLowSentence;
+                    else if (!(opt.effort == ThinkEffort::High && opt.is_medium_effort))
+                        reasoning_instructions = kQwen35XHighSentence;
+                } else {
+                    o11y_instructions_block = kO11yFlashInstructions;
+                    if (opt.effort == ThinkEffort::Low) {
+                        reasoning_instructions = kO11yLowSentence;
+                    } else if (opt.effort == ThinkEffort::XHigh ||
+                               (opt.effort == ThinkEffort::High && opt.effort_explicit && !opt.is_medium_effort)) {
+                        reasoning_instructions = kQwen35XHighSentence;
+                    }
+                    // Default (unspecified effort or explicit "medium") -> reasoning_instructions stays empty.
                 }
-                // Default (unspecified effort or explicit "medium") -> reasoning_instructions stays empty.
             }
 
             if (!opt.tools_json.empty()) {
@@ -3673,6 +3719,7 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
             }
 
             int last_query_index = (int)messages.size() - 1;
+            bool found_user_query = false;
             for (size_t rev = messages.size(); rev-- > 0;) {
                 if (messages[rev].role == "user") {
                     const std::string c = preview_trimmed(messages[rev]);
@@ -3681,14 +3728,19 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
                                        c.compare(c.size() - 16, 16, "</tool_response>") == 0;
                     if (!is_tr) {
                         last_query_index = (int)rev;
+                        found_user_query = true;
                         break;
                     }
                 }
             }
+            // Prefix-cache helpers render the system/tools head alone (add_generation_prompt=false).
+            if (qwen38 && !found_user_query && opt.add_generation_prompt) {
+                throw std::invalid_argument("No user query found in messages.");
+            }
 
             for (size_t i = num_sys; i < messages.size(); ++i) {
                 const auto& m = messages[i];
-                if (m.role == "system" || m.role == "developer") {
+                if (m.role == "system" || (!qwen38 && m.role == "developer")) {
                     throw std::invalid_argument("System message must be at the beginning.");
                 } else if (m.role == "user") {
                     sp("<|im_start|>user\n");

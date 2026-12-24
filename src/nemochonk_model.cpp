@@ -4821,6 +4821,42 @@ struct NemoChonkModel::Impl {
         }
     }
 
+    // The candidates of the last step's rows again, within `width` of each row's best logit (nc_widen_topk_rows).
+    // False without the threshold gather. The logits and row maxima of the step are still on the GPU.
+    bool regather_topk(int n, float width, std::vector<NemoChonkTopKRow>& out_rows) {
+        constexpr int K = NemoChonkTopKRow::kShardK;
+        const int V_loc = lm_head.N, v_off = vocab_off();
+        if (n < 1 || n > kMaxVerify || !use_fast_minp_gather(V_loc, n)) return false;
+        const size_t n_el = (size_t)n * (size_t)K;
+        rt->memset_zero(s_minp_cnt, (size_t)n * sizeof(int));
+        rt->launch(k_minp_gather, 32, (uint32_t)n, 1, 256, 1, 1,
+                   s_logits, s_argmax_val, s_topk_ov, s_topk_oi, s_minp_cnt, V_loc, K, width);
+        rt->d2h(minp_cnt_pinned, s_minp_cnt, (size_t)n * sizeof(int));
+        rt->d2h(argmax_val_pinned, s_argmax_val, (size_t)n * sizeof(float));
+        rt->d2h(topk_val_pinned, s_topk_ov, n_el * sizeof(float));
+        rt->d2h(topk_idx_pinned, s_topk_oi, n_el * sizeof(int));
+        rt->sync();
+        out_rows.assign((size_t)n, {});
+        int over[kMaxVerify], n_over = 0;
+        for (int r = 0; r < n; ++r) {
+            const int cnt = minp_cnt_pinned[r];
+            if (cnt <= 0 || cnt > K) {
+                over[n_over++] = r;
+                continue;
+            }
+            auto& dst = out_rows[(size_t)r];
+            dst.count = cnt;
+            for (int i = 0; i < cnt; ++i) {
+                dst.val[i] = topk_val_pinned[(size_t)r * (size_t)K + (size_t)i];
+                dst.idx[i] = topk_idx_pinned[(size_t)r * (size_t)K + (size_t)i] + v_off;
+            }
+            nc_sort_topk_row(dst);
+            dst.tail_bound = argmax_val_pinned[r] - width;
+        }
+        if (n_over > 0) run_topk64_overflow_rows(V_loc, v_off, over, n_over, out_rows);
+        return true;
+    }
+
     void run_topk64_overflow_rows(int V_loc, int v_off, const int* rows, int n_over,
                                   std::vector<NemoChonkTopKRow>& out_rows) {
         constexpr int K = NemoChonkTopKRow::kShardK;
@@ -6071,7 +6107,8 @@ struct NemoChonkModel::Impl {
         if (bb == 0) {
             if (tp_size() == 1 || tp_rank() == 0) {
                 for (int t0 = 0; t0 < M_wide; t0 += kStrip) {
-                    if (abort_fn && (*abort_fn) && (*abort_fn)()) { rt->sync(); return -1; }
+                    // Not with two ranks: only one runs this loop, and both must make the same checks (NcRankAbort).
+                    if (tp_size() == 1 && abort_fn && (*abort_fn) && (*abort_fn)()) { rt->sync(); return -1; }
                     const int n_s = std::min(kStrip, M_wide - t0);
                     std::vector<int32_t> sl(tokens.begin() + t0, tokens.begin() + t0 + n_s);
                     embed_tokens_to_dev(sl, s_emb, start_pos + t0);
@@ -6118,8 +6155,7 @@ struct NemoChonkModel::Impl {
             if (!use_bcs_streams || n_strips <= 1) {
                 for (int t0 = 0; t0 < M_wide; t0 += kStrip) {
                     if (abort_fn && (*abort_fn) && (*abort_fn)()) {
-                        if (tp_size() > 1 && opt.ep_peer != nullptr) opt.ep_peer->notify_failure();
-                        rt->sync();
+                        rt->sync(); // both ranks stop here (NcRankAbort): no failure to report to the peer
                         return false;
                     }
                     const int n_s = std::min(kStrip, M_wide - t0);
@@ -6149,7 +6185,6 @@ struct NemoChonkModel::Impl {
             rt->h2d_bcs(bufs[0], h_streams, (size_t)n0 * 3ULL * (size_t)D * sizeof(uint16_t), ev_h2d[0]);
             for (int si = 0; si < n_strips; ++si) {
                 if (abort_fn && (*abort_fn) && (*abort_fn)()) {
-                    if (tp_size() > 1 && opt.ep_peer != nullptr) opt.ep_peer->notify_failure();
                     s_streams = orig_s;
                     rt->sync();
                     rt->sync_bcs();
@@ -8146,6 +8181,10 @@ void NemoChonkModel::forward_slots_topk(const std::vector<NemoChonkSlotRow>& row
     impl_->forward_slots(rows, out_rows);
 }
 
+bool NemoChonkModel::regather_topk(int rows, float width, std::vector<NemoChonkTopKRow>& out_rows) {
+    return impl_->regather_topk(rows, width, out_rows);
+}
+
 void NemoChonkModel::read_last_logits_row(int row, float* dst_shard) {
     impl_->read_last_logits_row(row, dst_shard);
 }
@@ -8291,6 +8330,21 @@ bool NemoChonkModel::reserve_slot_memory(int slot, int tokens) {
     return impl_->kv_fits(slot, std::min(opt_.max_seq_len, tokens + 16));  // kv_need's rounding
 }
 void NemoChonkModel::release_slot_memory(int slot) { impl_->kv_release(slot); }
+bool NemoChonkModel::slot_prefix_mapped(int slot, int tokens) const {
+    const auto& d = *impl_;
+    return slot >= 0 && slot < (int)d.kv_slots.size() && tokens > 0 && tokens <= d.kv_mapped[(size_t)slot];
+}
+void NemoChonkModel::copy_slot_prefix(int src, int dst, int tokens) {
+    auto& d = *impl_;
+    if (src == dst || !slot_prefix_mapped(src, tokens) || !slot_prefix_mapped(dst, tokens)) {
+        throw std::logic_error("NemoChonk: prefix copy between slots without memory for it");
+    }
+    // One range per slot in blocks of all arrays, so a prefix is one copy. Rows of the last block behind `tokens` come
+    // along unused: the destination writes a position before it reads it.
+    rt_->d2d(d.kv_slots[(size_t)dst].va, d.kv_slots[(size_t)src].va, d.kv_lay.bytes_for(tokens));
+    d.imm_dirty = true;
+    rt_->sync();
+}
 void NemoChonkModel::set_make_room(std::function<bool()> fn) { impl_->kv_make_room = std::move(fn); }
 int NemoChonkModel::slot_memory_tokens() const { return impl_->kv_pool_tokens; }
 
@@ -9368,6 +9422,14 @@ void NemoChonkPipeline::release_slot_memory(int slot) {
     stages_[0]->release_slot_memory(slot);
 }
 
+bool NemoChonkPipeline::slot_prefix_mapped(int slot, int tokens) const {
+    return std::all_of(stages_.begin(), stages_.end(), [&](const auto& st) { return st->slot_prefix_mapped(slot, tokens); });
+}
+
+void NemoChonkPipeline::copy_slot_prefix(int src, int dst, int tokens) {
+    for (auto& st : stages_) st->copy_slot_prefix(src, dst, tokens);
+}
+
 void NemoChonkPipeline::set_make_room(std::function<bool()> fn) {
     if (tp_mode_) {
         make_room_ = std::move(fn);
@@ -9401,6 +9463,22 @@ void NemoChonkPipeline::tp_reserve_slot(int slot, int tokens) {
         throw std::runtime_error("NemoChonk: the shared KV memory (" + std::to_string(slot_memory_tokens()) +
                                  " tokens for all requests) is used up");
     }
+}
+
+void NemoChonkPipeline::regather_topk(int rows, float width, std::vector<NemoChonkTopKRow>& out_rows) {
+    bool ok0 = false, ok1 = true;
+    if (tp_mode_) {
+        std::vector<NemoChonkTopKRow> r0, r1;
+        ep_parallel([&] { ok0 = stages_[0]->regather_topk(rows, width, r0); },
+                    [&] { ok1 = stages_[1]->regather_topk(rows, width, r1); });
+        if (ok0 && ok1) {
+            out_rows.resize((size_t)rows);
+            for (size_t i = 0; i < out_rows.size(); ++i) out_rows[i] = merge_tp2_topk_row(r0[i], r1[i]);
+        }
+    } else {
+        ok0 = stages_[0]->regather_topk(rows, width, out_rows);
+    }
+    if (!ok0 || !ok1) out_rows.assign((size_t)rows, {});  // empty rows are never certified
 }
 
 void NemoChonkPipeline::read_last_logits_row(int row, std::vector<float>& out_row) {
@@ -9526,10 +9604,11 @@ int NemoChonkPipeline::prefill_from(const std::vector<int32_t>& prompt, int star
             std::vector<int32_t> slice(prompt.begin() + p, prompt.begin() + p + n);
             if (tp_mode_) {
                 if (!do_skip && logits != nullptr) logits->resize((size_t)config().vocab_size);
+                NcRankAbort both(abort_fn);
                 int tok0 = -1, tok1 = -1;
                 ep_parallel(
-                    [&] { tok0 = stages_[0]->forward_stage_wide_3tier(slice, p, psg.ptr0, do_skip ? nullptr : logits, do_skip, &abort_fn); },
-                    [&] { tok1 = stages_[1]->forward_stage_wide_3tier(slice, p, psg.ptr0, do_skip ? nullptr : logits, do_skip, &abort_fn); });
+                    [&] { tok0 = stages_[0]->forward_stage_wide_3tier(slice, p, psg.ptr0, do_skip ? nullptr : logits, do_skip, both.rank(0)); },
+                    [&] { tok1 = stages_[1]->forward_stage_wide_3tier(slice, p, psg.ptr0, do_skip ? nullptr : logits, do_skip, both.rank(1)); });
                 if (abort_fn && abort_fn()) return -1;
                 if (!do_skip) tok = (stages_[1]->last_argmax_val() > stages_[0]->last_argmax_val()) ? tok1 : tok0;
             } else {
@@ -9618,18 +9697,20 @@ int NemoChonkPipeline::prefill_from(const std::vector<int32_t>& prompt, int star
             if (!do_skip && logits != nullptr) {
                 logits->resize((size_t)config().vocab_size);
             }
+            NcRankAbort both(abort_fn);
             int tok0 = -1, tok1 = -1;
             ep_parallel(
-                [&] { tok0 = stages_[0]->forward_stage(slice, p, nullptr, do_skip ? nullptr : logits, false, do_skip, &abort_fn); },
-                [&] { tok1 = stages_[1]->forward_stage(slice, p, nullptr, do_skip ? nullptr : logits, false, do_skip, &abort_fn); });
+                [&] { tok0 = stages_[0]->forward_stage(slice, p, nullptr, do_skip ? nullptr : logits, false, do_skip, both.rank(0)); },
+                [&] { tok1 = stages_[1]->forward_stage(slice, p, nullptr, do_skip ? nullptr : logits, false, do_skip, both.rank(1)); });
             if (!do_skip) {
                 tok = (stages_[1]->last_argmax_val() > stages_[0]->last_argmax_val()) ? tok1 : tok0;
             }
         } else if (ep_mode_) {
+            NcRankAbort both(abort_fn);
             int tok0 = -1;
             ep_parallel(
-                [&] { tok0 = stages_[0]->forward_stage(slice, p, nullptr, do_skip ? nullptr : logits, false, do_skip, &abort_fn); },
-                [&] { (void)stages_[1]->forward_stage(slice, p, nullptr, nullptr, false, true, &abort_fn); });
+                [&] { tok0 = stages_[0]->forward_stage(slice, p, nullptr, do_skip ? nullptr : logits, false, do_skip, both.rank(0)); },
+                [&] { (void)stages_[1]->forward_stage(slice, p, nullptr, nullptr, false, true, both.rank(1)); });
             tok = tok0;
         } else if (stages_.size() == 1) {
             tok = stages_[0]->forward_stage(slice, p, nullptr, do_skip ? nullptr : logits, false, do_skip, &abort_fn);

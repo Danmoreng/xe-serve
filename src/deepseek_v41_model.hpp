@@ -570,6 +570,8 @@ private:
     // dsv41_hc_mix_sinkhorn). The split keeps the reference lane and sub-group reduction order, so pre, post and comb
     // are bit-identical.
     bool hc_split_ = true;
+    // XE_MOE_HOST_META (0|1, default 1): keep small router token/expert metadata in host USM.
+    bool moe_host_meta_ = true;
     // XE_DSV41_XMX_SMALL (0|1, default 0): opt-in XMX for M=1..16; default keeps M=1..16 M-invariant scalar, XMX at M>16.
     bool xmx_small_ = false;
     std::vector<int32_t> last_row_argmax_;   // dsv41_argmax_rows output of the last All-logits call
@@ -857,9 +859,10 @@ private:
     bool e_stage_h2d_live_ = false;
 
     // per-call state. A lent buffer lives in the slab loan below and is never freed on its own.
-    struct ScratchBuf { void* p = nullptr; size_t bytes = 0; bool lent = false; };
+    struct ScratchBuf { void* p = nullptr; size_t bytes = 0; bool lent = false; size_t needed = 0; };
     std::unordered_map<std::string, ScratchBuf> scratch_;   // a regrow updates its entry in place: buf_fast_ stays valid
     std::unordered_map<const char*, ScratchBuf*> buf_fast_;
+    size_t scratch_growth_slop_ = 0;   // sum of geometric-growth bytes beyond the exact request, capped by buf()
     // Slots [slot0, slot0 + n_slots) of expert pool `pool`, held out of its cache and bump-allocated by buf().
     struct SlabLoan {
         int pool = -1, slot0 = 0, n_slots = 0;

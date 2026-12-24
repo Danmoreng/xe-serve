@@ -167,6 +167,7 @@ public:
     void forward_slots_topk(const std::vector<NemoChonkSlotRow>& rows, std::vector<NemoChonkTopKRow>& out_rows);
     void forward_topk(const std::vector<int32_t>& tokens, int start_pos, NemoChonkStageState* io,
                       bool all_rows, std::vector<NemoChonkTopKRow>& out_rows);
+    bool regather_topk(int rows, float width, std::vector<NemoChonkTopKRow>& out_rows);
     void read_last_logits_row(int row, float* dst_shard);
     void read_top64_and_mass_rows(int rows, const float* temperatures, GpuTop64Mass* out);
     // Input-embedding overrides for prompt positions this stage embeds (sorted, non-overlapping spans).
@@ -209,6 +210,11 @@ public:
     void mtp_propose_slots(const std::vector<NemoChonkSlotDraft>& reqs, std::vector<NemoChonkTopKRow>& out_rows, std::vector<bool>& ok);
     void rollback_slot(int slot, int keep_pos);
     void release_slot_memory(int slot);
+    // Whether the slot has memory for the KV rows of positions [0, tokens).
+    bool slot_prefix_mapped(int slot, int tokens) const;
+    // Copies those rows (every DSA layer and MTP: FP8 rows, indexer keys, key scales) to another slot on this GPU. The
+    // recurrent state is not part of it: restore a snapshot taken at `tokens` in the destination afterwards.
+    void copy_slot_prefix(int src, int dst, int tokens);
     void set_make_room(std::function<bool()> fn);
     int slot_memory_tokens() const;
     void restore_prefix_snapshot(const StagePrefixSnap& snap);
@@ -317,6 +323,7 @@ public:
     void forward_slots_topk(const std::vector<NemoChonkSlotRow>& rows, std::vector<NemoChonkTopKRow>& out_rows);
     void forward_topk(const std::vector<int32_t>& tokens, int pos, bool all_rows,
                       std::vector<NemoChonkTopKRow>& out_rows);
+    void regather_topk(int rows, float width, std::vector<NemoChonkTopKRow>& out_rows);
     void read_last_logits_row(int row, std::vector<float>& out_row);
     void read_top64_and_mass_rows(int rows, const float* temperatures, NemoChonkTop64MassRow* out);
     // Vision: replace the input embeddings of prompt positions (applied on every stage that embeds tokens).
@@ -332,6 +339,9 @@ public:
     void rollback_slot(int slot, int keep_pos);
     bool slot_memory_fits(int slot, int tokens);
     void release_slot_memory(int slot);
+    // On every rank; see NemoChonkModel. The caller holds the engine and checks both slots before copying.
+    bool slot_prefix_mapped(int slot, int tokens) const;
+    void copy_slot_prefix(int src, int dst, int tokens);
     // --tp 2 keeps the callback here and reserves on both ranks before every parallel forward: freeing a slot from
     // inside a rank's forward would synchronise the other rank's runtime mid-step.
     void set_make_room(std::function<bool()> fn);

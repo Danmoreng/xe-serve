@@ -178,6 +178,19 @@ struct HardwareState {
     StorageProbe storage;
 };
 
+// Fills the GPU fields from the Level Zero device list. Recipes are built for the cards quickstart picks: an integrated
+// GPU that Level Zero lists next to a Battlemage card is not a second card, and the shared system RAM it reports as VRAM
+// is not the size of the smallest card (#353).
+inline void set_detected_gpus(HardwareState& hw, const std::vector<quickstart::DetectedGpu>& detected) {
+    hw.devices = quickstart::select_primary_gpus(detected);
+    hw.gpus = hw.devices.empty() ? 1 : static_cast<int>(hw.devices.size());
+    uint64_t min_vram = 0;
+    for (const auto& d : hw.devices) {
+        if (d.vram_bytes > 0 && (min_vram == 0 || d.vram_bytes < min_vram)) min_vram = d.vram_bytes;
+    }
+    if (min_vram > 0) hw.per_gpu_vram_gb = static_cast<double>(min_vram) / 1073741824.0;
+}
+
 struct DownloadPart {
     std::string id;
     std::string label;

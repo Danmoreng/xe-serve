@@ -20,6 +20,8 @@
 #include <string>
 #include <vector>
 
+namespace xe2 { class MistralToolConstraint; }
+
 struct RequestImage {
     std::vector<uint8_t> bytes;
     int grid_h = 0;
@@ -38,6 +40,7 @@ struct GenerateRequest {
     bool max_tokens_defaulted = false; // the client sent no max_tokens / max_completion_tokens (observability only)
     xe2::SamplingParams sampling;
     std::shared_ptr<xe2::StructuredOutput> structured;
+    std::shared_ptr<xe2::MistralToolConstraint> mistral_tools;
     std::vector<std::string> stop_strings;
     bool stop_on_eos = true;
     // Optional xe-serve scheduling hint parsed from x_priority. 1.0 is the
@@ -180,6 +183,7 @@ struct HttpServerConfig {
     // via X-Xe-Compact-Recommended and preflight endpoints (0.0 = disabled, default 0.85, range [0, 1]).
     double compact_threshold = 0.85;
     bool vision = false;
+    bool constrain_mistral_tools = false;
     int vision_vram_mib = 0;
     int loop_depth = 1;
     std::string loop_sha256;
