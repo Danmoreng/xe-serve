@@ -293,8 +293,17 @@ void test_ril_grammar() {
     check(accepts_whole(spec, "\xc2\xab" "scroll!511,413,-3" "\xc2\xbb"), "RIL accepts «scroll!511,413,-3»");
     check(accepts_whole(spec, "\xc2\xab" "type!\"Hello\"" "\xc2\xbb"), "RIL accepts «type!\"Hello\"»");
     check(accepts_whole(spec, "\xc2\xab" "wait!500" "\xc2\xbb"), "RIL accepts «wait!500»");
+    check(accepts_whole(spec, "\xc2\xab" "noop!" "\xc2\xbb"), "RIL accepts «noop!»");
     check(accepts_whole(spec, "\xc2\xab" "done!" "\xc2\xbb"), "RIL accepts «done!»");
     check(accepts_whole(spec, "\xc2\xab" "done!\"ok\"" "\xc2\xbb"), "RIL accepts «done!\"ok\"»");
+
+    // Inline '>' chaining for multi-action guillemet RIL
+    JsonVal body_chain = JsonParser::parse("{\"response_format\":{\"type\":\"ril\",\"max_actions\":4}}");
+    auto spec_chain = xe2::parse_response_format(body_chain);
+    check(accepts_whole(spec_chain, "\xc2\xab" "click!10,20>type!\"Hi\">key!\"Return\"" "\xc2\xbb"),
+          "RIL accepts inline '>' chained multi-action");
+    check(accepts_whole(spec_chain, "\xc2\xab" "click!10,20" "\xc2\xbb" "\xc2\xab" "type!\"Hi\"" "\xc2\xbb"),
+          "RIL accepts adjacent multi-action blocks");
 
     // Reject invalid strings
     check(!accepts_whole(spec, "\xc2\xab" "click!01,2" "\xc2\xbb"), "RIL rejects leading zero coordinate");

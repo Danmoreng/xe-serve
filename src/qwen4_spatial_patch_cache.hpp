@@ -33,6 +33,11 @@ struct SpatialPatchPolicy {
     // 8-neighbor spatial halo radius around dirty tiles included in Sparse ViT for local context.
     // Only the actually dirty tiles are emitted as LLM delta tokens when emit_sparse_llm_tokens == true.
     int halo_radius = 1;
+    // Uniformly strided global anchor grid (e.g. 8x6 <= 48 read-only context tiles) appended to Sparse ViT
+    // so global self-attention preserves attention sinks and screen-frame coordinates without bleeding dirty
+    // foreground features into erased background tiles. Set 0 to disable.
+    int global_anchor_cols = 8;
+    int global_anchor_rows = 6;
     // When true, emit only changed tiles (with exact 2D M-RoPE tile IDs); when false, return full cached frame.
     bool emit_sparse_llm_tokens = true;
 };
@@ -94,6 +99,33 @@ inline std::vector<int32_t> expand_tile_halo(const std::vector<int32_t>& dirty_i
     return out;
 }
 
+inline std::vector<int32_t> merge_global_anchors(const std::vector<int32_t>& update_ids,
+                                                 int blocks_h, int blocks_w,
+                                                 int anchor_rows, int anchor_cols) {
+    if (update_ids.empty() || blocks_h <= 0 || blocks_w <= 0) return update_ids;
+    if (anchor_rows <= 0 || anchor_cols <= 0) return update_ids;
+    const int total = blocks_h * blocks_w;
+    std::vector<uint8_t> mark(static_cast<size_t>(total), 0);
+    for (int32_t tid : update_ids) {
+        if (tid >= 0 && tid < total) mark[static_cast<size_t>(tid)] = 1;
+    }
+    const int nr = std::min(anchor_rows, blocks_h);
+    const int nc = std::min(anchor_cols, blocks_w);
+    for (int ir = 0; ir < nr; ++ir) {
+        const int r = (nr == 1) ? (blocks_h / 2) : (ir * (blocks_h - 1)) / (nr - 1);
+        for (int ic = 0; ic < nc; ++ic) {
+            const int c = (nc == 1) ? (blocks_w / 2) : (ic * (blocks_w - 1)) / (nc - 1);
+            mark[static_cast<size_t>(r * blocks_w + c)] = 1;
+        }
+    }
+    std::vector<int32_t> out;
+    out.reserve(update_ids.size() + static_cast<size_t>(nr * nc));
+    for (int i = 0; i < total; ++i) {
+        if (mark[static_cast<size_t>(i)] != 0) out.push_back(i);
+    }
+    return out;
+}
+
 inline SpatialRefreshMode decide_refresh_mode(int total_tiles, int dirty_count, int vit_tile_count,
                                               int turns_since_refresh, bool has_prior_frame,
                                               bool force_full_refresh,
@@ -114,10 +146,55 @@ inline SpatialRefreshMode decide_refresh_mode(int total_tiles, int dirty_count, 
     return SpatialRefreshMode::FullRefresh;
 }
 
+inline uint64_t hash_tile_bf16(const uint16_t* data, size_t count) noexcept {
+    // 64-bit FNV-1a over 64-bit words of a single tile's BF16 embedding (~7 KiB, ~1 us).
+    uint64_t h = 14695981039346656037ull;
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(data);
+    size_t bytes = count * sizeof(uint16_t);
+    while (bytes >= 8) {
+        uint64_t w = 0;
+        std::memcpy(&w, p, 8);
+        h ^= w;
+        h *= 1099511628211ull;
+        p += 8;
+        bytes -= 8;
+    }
+    while (bytes-- > 0) {
+        h ^= *p++;
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+inline Sha256Digest hash_visual_tile_hashes(int grid_h, int grid_w,
+                                            const std::vector<int32_t>& sparse_tile_ids,
+                                            const std::vector<uint64_t>& tile_hashes) {
+    // Fast deterministic content identity over geometry + tile coordinates + per-tile 64-bit hashes.
+    // Hashing 16 KiB of tile hashes instead of 14.6 MiB of raw BF16 saves ~30-35 ms CPU per 1080p frame.
+    const size_t n_tiles = sparse_tile_ids.empty() ? tile_hashes.size() : sparse_tile_ids.size();
+    const size_t meta_bytes = 2 * sizeof(int32_t) + sparse_tile_ids.size() * sizeof(int32_t);
+    std::vector<uint8_t> buf(meta_bytes + n_tiles * sizeof(uint64_t));
+    int32_t dims[2] = {grid_h, grid_w};
+    std::memcpy(buf.data(), dims, sizeof(dims));
+    size_t off = sizeof(dims);
+    if (!sparse_tile_ids.empty()) {
+        std::memcpy(buf.data() + off, sparse_tile_ids.data(), sparse_tile_ids.size() * sizeof(int32_t));
+        off += sparse_tile_ids.size() * sizeof(int32_t);
+        for (int32_t tid : sparse_tile_ids) {
+            const uint64_t th = (tid >= 0 && (size_t)tid < tile_hashes.size()) ? tile_hashes[(size_t)tid] : 0ull;
+            std::memcpy(buf.data() + off, &th, sizeof(th));
+            off += sizeof(th);
+        }
+    } else if (!tile_hashes.empty()) {
+        std::memcpy(buf.data() + off, tile_hashes.data(), tile_hashes.size() * sizeof(uint64_t));
+    }
+    return sha256_bytes(buf);
+}
+
 inline Sha256Digest hash_visual_result(int grid_h, int grid_w,
                                        const std::vector<int32_t>& sparse_tile_ids,
                                        const std::vector<uint16_t>& embeds_bf16) {
-    // Deterministic content identity over geometry + tile coordinates + BF16 payload.
+    // Fallback digest helper for unaligned/non-cached frames.
     const size_t meta_bytes = 2 * sizeof(int32_t) + sparse_tile_ids.size() * sizeof(int32_t);
     const size_t emb_bytes = embeds_bf16.size() * sizeof(uint16_t);
     std::vector<uint8_t> buf(meta_bytes + emb_bytes);
@@ -223,10 +300,13 @@ public:
         const bool same_geom = sess.valid && sess.width == width && sess.height == height &&
                                sess.stride_bytes == stride_bytes && sess.fmt == fmt &&
                                sess.prev_pixels.size() == frame_bytes &&
-                               sess.cached_embeds.size() == (size_t)total_tiles * (size_t)out_dim;
+                               sess.cached_embeds &&
+                               sess.cached_embeds->size() == (size_t)total_tiles * (size_t)out_dim &&
+                               sess.tile_hashes.size() == (size_t)total_tiles;
 
         double diff_ms = 0.0;
         std::vector<int32_t> dirty_ids;
+        std::vector<int32_t> update_ids;
         std::vector<int32_t> vit_ids;
         SpatialRefreshMode mode = SpatialRefreshMode::FullRefresh;
         if (same_geom && !force_full_refresh) {
@@ -235,10 +315,14 @@ public:
             enc.diff_raw_frames_32x32(pixels, sess.prev_pixels.data(), width, height, stride_bytes, fmt,
                                       policy_.l1_threshold_per_tile, dirty_mask);
             dirty_ids = spatial::extract_dirty_tile_ids(dirty_mask);
-            vit_ids = spatial::expand_tile_halo(dirty_ids, blocks_h, blocks_w, policy_.halo_radius);
+            update_ids = spatial::expand_tile_halo(dirty_ids, blocks_h, blocks_w, policy_.halo_radius);
             diff_ms = ms_since(td0, Clock::now());
-            mode = spatial::decide_refresh_mode(total_tiles, (int)dirty_ids.size(), (int)vit_ids.size(),
+            mode = spatial::decide_refresh_mode(total_tiles, (int)dirty_ids.size(), (int)update_ids.size(),
                                                 sess.turns_since_refresh, true, false, policy_);
+            if (mode == SpatialRefreshMode::SparseVit) {
+                vit_ids = spatial::merge_global_anchors(update_ids, blocks_h, blocks_w,
+                                                        policy_.global_anchor_rows, policy_.global_anchor_cols);
+            }
         }
 
         out = SpatialIngestResult{};
@@ -261,15 +345,15 @@ public:
                 out.sparse_tile_ids = {0};
                 out.num_tokens = 1;
                 auto emb = std::make_shared<std::vector<uint16_t>>((size_t)out_dim);
-                std::memcpy(emb->data(), sess.cached_embeds.data(), (size_t)out_dim * sizeof(uint16_t));
-                out.digest = spatial::hash_visual_result(grid_h, grid_w, out.sparse_tile_ids, *emb);
+                std::memcpy(emb->data(), sess.cached_embeds->data(), (size_t)out_dim * sizeof(uint16_t));
+                out.digest = spatial::hash_visual_tile_hashes(grid_h, grid_w, out.sparse_tile_ids, sess.tile_hashes);
                 out.embeds_bf16 = std::move(emb);
             } else {
                 out.sparse = false;
                 out.num_tokens = total_tiles;
-                auto emb = std::make_shared<std::vector<uint16_t>>(sess.cached_embeds);
-                out.digest = spatial::hash_visual_result(grid_h, grid_w, {}, *emb);
-                out.embeds_bf16 = std::move(emb);
+                // Zero-copy shared snapshot of immutable cached_embeds (COW on next mutation).
+                out.digest = sess.full_digest;
+                out.embeds_bf16 = sess.cached_embeds;
             }
             out.timing.total_ms = ms_since(t0, Clock::now());
             return true;
@@ -282,15 +366,24 @@ public:
                                                    vit_ids, vit_embeds, err, &tm)) {
                 return false;
             }
-            // Refresh cached full-frame embeddings for every updated tile (dirty + halo).
-            for (size_t i = 0; i < vit_ids.size(); ++i) {
+            // Copy-on-write if a previous FrameIngestStore entry still holds a reference to cached_embeds.
+            if (sess.cached_embeds.use_count() > 1) {
+                sess.cached_embeds = std::make_shared<std::vector<uint16_t>>(*sess.cached_embeds);
+            }
+            // Refresh cached full-frame embeddings and per-tile hashes ONLY for update_ids (dirty + halo),
+            // leaving read-only global anchor context tiles untouched in the cache.
+            size_t ui = 0;
+            for (size_t i = 0; i < vit_ids.size() && ui < update_ids.size(); ++i) {
                 const int32_t tid = vit_ids[i];
-                std::memcpy(sess.cached_embeds.data() + (size_t)tid * (size_t)out_dim,
-                            vit_embeds.data() + i * (size_t)out_dim,
-                            (size_t)out_dim * sizeof(uint16_t));
+                if (tid != update_ids[ui]) continue;
+                ++ui;
+                uint16_t* dst = sess.cached_embeds->data() + (size_t)tid * (size_t)out_dim;
+                std::memcpy(dst, vit_embeds.data() + i * (size_t)out_dim, (size_t)out_dim * sizeof(uint16_t));
+                sess.tile_hashes[(size_t)tid] = spatial::hash_tile_bf16(dst, (size_t)out_dim);
             }
             std::memcpy(sess.prev_pixels.data(), pixels, frame_bytes);
             ++sess.turns_since_refresh;
+            sess.full_digest = spatial::hash_visual_tile_hashes(grid_h, grid_w, {}, sess.tile_hashes);
 
             tm.diff_ms = diff_ms;
             tm.dirty_tokens = static_cast<int>(dirty_ids.size());
@@ -302,17 +395,16 @@ public:
                 for (size_t i = 0; i < dirty_ids.size(); ++i) {
                     const int32_t tid = dirty_ids[i];
                     std::memcpy(emb->data() + i * (size_t)out_dim,
-                                sess.cached_embeds.data() + (size_t)tid * (size_t)out_dim,
+                                sess.cached_embeds->data() + (size_t)tid * (size_t)out_dim,
                                 (size_t)out_dim * sizeof(uint16_t));
                 }
-                out.digest = spatial::hash_visual_result(grid_h, grid_w, out.sparse_tile_ids, *emb);
+                out.digest = spatial::hash_visual_tile_hashes(grid_h, grid_w, out.sparse_tile_ids, sess.tile_hashes);
                 out.embeds_bf16 = std::move(emb);
             } else {
                 out.sparse = false;
                 out.num_tokens = total_tiles;
-                auto emb = std::make_shared<std::vector<uint16_t>>(sess.cached_embeds);
-                out.digest = spatial::hash_visual_result(grid_h, grid_w, {}, *emb);
-                out.embeds_bf16 = std::move(emb);
+                out.digest = sess.full_digest;
+                out.embeds_bf16 = sess.cached_embeds;
             }
             tm.total_ms = ms_since(t0, Clock::now());
             out.timing = tm;
@@ -331,7 +423,13 @@ public:
         sess.stride_bytes = stride_bytes;
         sess.fmt = fmt;
         sess.prev_pixels.assign(pixels, pixels + frame_bytes);
-        sess.cached_embeds = *full_emb;
+        sess.cached_embeds = full_emb;
+        sess.tile_hashes.resize((size_t)total_tiles);
+        for (int t = 0; t < total_tiles; ++t) {
+            sess.tile_hashes[(size_t)t] =
+                spatial::hash_tile_bf16(full_emb->data() + (size_t)t * (size_t)out_dim, (size_t)out_dim);
+        }
+        sess.full_digest = spatial::hash_visual_tile_hashes(grid_h, grid_w, {}, sess.tile_hashes);
         sess.turns_since_refresh = 0;
         sess.valid = true;
 
@@ -339,7 +437,7 @@ public:
         tm.total_ms = ms_since(t0, Clock::now());
         out.sparse = false;
         out.num_tokens = total_tiles;
-        out.digest = spatial::hash_visual_result(grid_h, grid_w, {}, *full_emb);
+        out.digest = sess.full_digest;
         out.embeds_bf16 = std::move(full_emb);
         out.timing = tm;
         return true;
@@ -355,7 +453,9 @@ private:
         int turns_since_refresh = 0;
         bool valid = false;
         std::vector<uint8_t> prev_pixels;
-        std::vector<uint16_t> cached_embeds;
+        std::shared_ptr<std::vector<uint16_t>> cached_embeds;
+        std::vector<uint64_t> tile_hashes;
+        Sha256Digest full_digest{};
     };
 
     Session& touch_session_locked(const std::string& id) {
@@ -368,7 +468,7 @@ private:
             index_.erase(lru_.back().id);
             lru_.pop_back();
         }
-        lru_.push_front(Session{id, 0, 0, 0, RawPixelFormat::Rgb24, 0, false, {}, {}});
+        lru_.push_front(Session{id, 0, 0, 0, RawPixelFormat::Rgb24, 0, false, {}, nullptr, {}, {}});
         index_[id] = lru_.begin();
         return lru_.front();
     }

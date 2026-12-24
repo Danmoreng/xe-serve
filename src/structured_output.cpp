@@ -500,18 +500,33 @@ JsonGrammar::JsonGrammar(RilSpec ril) : object_only(false), ril_mode(true) {
     });
     const int opt_str = node({{}, {string_}});
 
-    const int action = node({
-        {open, xy_verb, bang, ucoord, comma, ucoord, close},
-        {open, literal("drag"), bang, ucoord, comma, ucoord, comma, ucoord, comma, ucoord, close},
-        {open, literal("scroll"), bang, ucoord, comma, ucoord, comma, scoord, close},
-        {open, str_verb, bang, string_, close},
-        {open, literal("wait"), bang, ucoord, close},
-        {open, literal("done"), bang, opt_str, close},
+    const int body = node({
+        {xy_verb, bang, ucoord, comma, ucoord},
+        {literal("drag"), bang, ucoord, comma, ucoord, comma, ucoord, comma, ucoord},
+        {literal("scroll"), bang, ucoord, comma, ucoord, comma, scoord},
+        {str_verb, bang, string_},
+        {literal("wait"), bang, ucoord},
+        {literal("noop"), bang},
+        {literal("done"), bang, opt_str},
     });
+
+    const int max_n = std::clamp(ril.max_actions, 1, 16);
+    // Guillemet mode supports both FlashCUA-style '>' inline chaining («click!x,y>type!"hi">key!"Return"»)
+    // and separate «...» blocks up to max_actions; ASCII mode uses separate <...> blocks to avoid '>' ambiguity.
+    int action = 0;
+    if (!ril.ascii_delimiters && max_n > 1) {
+        int chain_tail = node({{}});
+        const int chain_sep = ch('>');
+        for (int i = 1; i < max_n; ++i) {
+            chain_tail = node({{}, {chain_sep, body, chain_tail}});
+        }
+        action = node({{open, body, chain_tail, close}});
+    } else {
+        action = node({{open, body, close}});
+    }
 
     const int sep = node({{}, {ch(' ')}, {ch('\n')}});
     int tail = node({{}});
-    const int max_n = std::clamp(ril.max_actions, 1, 16);
     for (int i = 1; i < max_n; ++i) {
         tail = node({{}, {sep, action, tail}});
     }
