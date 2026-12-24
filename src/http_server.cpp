@@ -2927,16 +2927,23 @@ std::string build_capabilities_json(const HttpServerConfig& cfg, const Tokenizer
     // O11y-1 Flash: the template knows low, medium (its default) and xhigh; "high" renders as xhigh.
     const bool is_o11y = tok.is_o11y_flash_template() &&
                          (cfg.model_family == "qwen3_5" || cfg.model_family == "qwen3_5_text" || cfg.model_family == "qwen3_next");
+    // Qwen3.8-Flash-Next: xhigh (template default), medium, and low; "high" renders as xhigh.
+    const bool is_qwen38 = tok.is_qwen38_flash_template() &&
+                           (cfg.model_family == "qwen4_exp" || cfg.model_family == "qwen4_exp_text");
     const bool is_glm5 = cfg.model_family == "glm5_next" || cfg.model_family == "glm5_next_text";
     const std::string efforts_json = !reasoning ? "[]"
         : (is_glm5 || is_nemochonk) ? "[\"off\",\"low\",\"high\",\"max\"]"
-        : (is_o11y || is_muse) ? "[\"off\",\"low\",\"medium\",\"high\",\"xhigh\"]"
+        : (is_o11y || is_qwen38 || is_muse) ? "[\"off\",\"low\",\"medium\",\"high\",\"xhigh\"]"
         : multi_effort ? "[\"off\",\"low\",\"high\",\"xhigh\"]"
                        : "[\"off\",\"high\"]";
     const ThinkEffort eff_def = (!reasoning || !cfg.default_thinking) ? ThinkEffort::Off : cfg.default_reasoning_effort;
-    // Without an explicit --reasoning-effort: O11y renders medium, GLM renders Max, Muse Glimmer renders xhigh, NemoChonk renders High.
+    // Without an explicit --reasoning-effort: O11y renders medium, Qwen3.8/Muse render xhigh, GLM renders Max, NemoChonk renders High.
     const std::string eff_def_name = (is_o11y && eff_def != ThinkEffort::Off &&
                                       (!cfg.default_effort_explicit || cfg.default_effort_medium))
+                                         ? std::string("medium")
+                                     : (is_qwen38 && eff_def != ThinkEffort::Off && !cfg.default_effort_explicit)
+                                         ? std::string("xhigh")
+                                     : (is_qwen38 && eff_def != ThinkEffort::Off && cfg.default_effort_medium)
                                          ? std::string("medium")
                                      : (is_muse && eff_def != ThinkEffort::Off && !cfg.default_effort_explicit)
                                          ? std::string("xhigh")

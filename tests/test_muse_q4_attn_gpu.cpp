@@ -5,7 +5,8 @@
 //   1. Every output row is compared with a double-precision CPU reference over the unrounded Q4 values.
 //   2. A verify row must have the same bytes for any M, any row offset and both work-group shapes (serial = verify).
 //   3. Rows past the last position hold NaN scales and must not show up.
-//   4. With --time, GPU timestamps of the old scalar and the new kernels at several depths.
+//   4. Tiny softmax weights must contribute even at 32K context.
+//   5. With --time, wall time per attention call, averaged over four calls per sync.
 //
 // g++ -std=c++20 -O2 -Isrc tests/test_muse_q4_attn_gpu.cpp src/l0_runtime.cpp -lze_loader -pthread -o check_muse_q4_attn
 // ./check_muse_q4_attn <kernel_directory> [device_index] [--time]
@@ -27,6 +28,7 @@ using namespace xe2;
 
 namespace {
 constexpr int kHq = 32, kHkv = 2, kHd = 128, kGqa = kHq / kHkv;
+constexpr int kLongContext = 32768;
 constexpr float kScale = 0.08838834764831845f; // 1 / sqrt(128)
 
 uint16_t bf16(float f) { // round to nearest even
@@ -96,6 +98,11 @@ int main(int argc, char** argv) {
         s->off.resize(rows * 4);
         for (auto& x : s->sc) x = half_bits(0.05f + 0.25f * uni(rng));
         for (auto& x : s->off) x = half_bits(-7.5f + 2.0f * (uni(rng) - 0.5f));
+        // Keep the original random samples, then make room for the long-context case.
+        const size_t capacity = std::max(rows, size_t(kLongContext) * kHkv);
+        s->q.resize(capacity * 64);
+        s->sc.resize(capacity * 4);
+        s->off.resize(capacity * 4);
         s->dq = static_cast<uint8_t*>(rt.alloc_device(s->q.size(), 64));
         s->dsc = static_cast<uint16_t*>(rt.alloc_device(s->sc.size() * 2, 64));
         s->doff = static_cast<uint16_t*>(rt.alloc_device(s->off.size() * 2, 64));
@@ -247,6 +254,44 @@ int main(int argc, char** argv) {
             worst_new = std::max(worst_new, e);
             expect(e < 6e-3, "prefill error", M, pos, e);
             expect(a == b, "prefill work-group shapes differ", M, pos, 0);
+        }
+    }
+    // One K=1 in the first tile of each round-robin split, K=0 elsewhere.
+    // The resulting score gap (~17.85) makes each nonpeak weight round to
+    // zero in unscaled FP16. Even V dimensions isolate their combined mass,
+    // odd ones isolate the peaks. All inputs are exactly representable.
+    constexpr int peaks = 32;
+    std::fill(qh.begin(), qh.end(), bf16(1.578125f));
+    for (Side* s : {&K, &V}) {
+        std::fill(s->sc.begin(), s->sc.end(), half_bits(1.f));
+        std::fill(s->off.begin(), s->off.end(), half_bits(0.f));
+    }
+    for (int t = 0; t < kLongContext; ++t) {
+        const bool peak = t % 16 == 0 && t / 16 < peaks;
+        const size_t off = size_t(t) * kHkv * 64;
+        std::fill_n(K.q.begin() + off, kHkv * 64, peak ? 0x11 : 0x00);
+        std::fill_n(V.q.begin() + off, kHkv * 64, peak ? 0x10 : 0x01);
+    }
+    rt.h2d(q, qh.data(), qh.size() * 2);
+    for (Side* s : {&K, &V}) rt.h2d(s->dq, s->q.data(), s->q.size());
+    rt.sync();
+    limit(kLongContext);
+    const double gap = double(from_bf16(qh[0])) * kHd * kScale;
+    for (int M : {1, 16}) {
+        const int pos = kLongContext - M;
+        for (auto [kind, name] : {std::pair{Pre8, "tail prefill r8"}, {Pre16, "tail prefill r16"},
+                                 {Ver8, "tail verify r8"}, {Ver16, "tail verify r16"}}) {
+            const auto out = run(kind, 0, M, pos);
+            double worst = 0;
+            for (int m = 0; m < M; ++m) {
+                const double tail = (pos + m + 1 - peaks) * std::exp(-gap);
+                for (int i = 0; i < kHq * kHd; ++i) {
+                    const double ref = (i % 2 ? peaks : tail) / (peaks + tail);
+                    const double got = from_bf16(out[size_t(m) * kHq * kHd + i]);
+                    worst = std::max(worst, std::isfinite(got) ? std::abs(got / ref - 1) : 1e9);
+                }
+            }
+            expect(worst < 6e-3, name, M, pos, worst);
         }
     }
     std::printf("worst relative row error: new %.2e, old scalar verify %.2e\n", worst_new, worst_old);

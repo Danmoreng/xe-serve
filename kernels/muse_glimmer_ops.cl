@@ -7059,16 +7059,22 @@ inline mgx_q4_raw mgx_q4_fetch(
 inline uint8 mgx_q4_k_tile(const mgx_q4_raw r) {
     return (uint8)(mg_q4_u32_to_bf16x8(r.d0, r.sc, r.bi), mg_q4_u32_to_bf16x8(r.d1, r.sc, r.bi));
 }
-// V as FP16: rows = token pairs, lane = dim. Dwords, scale and bias of one token are uniform (broadcast from its lane).
+// Every lane must execute both broadcasts, including the lane supplying the token.
+inline uint mgx_q4_v_bits(const mgx_q4_raw r, const int lane, const uint token) {
+    const uint lo = sub_group_broadcast(r.d0, token);
+    const uint hi = sub_group_broadcast(r.d1, token);
+    const uint word = lane < 8 ? lo : hi;
+    const uint code = (word >> ((lane & 7) * 4)) & 15u;
+    return (uint)as_ushort(convert_half(fma((float)code, sub_group_broadcast(r.sc, token),
+                                                        sub_group_broadcast(r.bi, token))));
+}
+
+// V as FP16: rows = token pairs, lane = dim.
 inline uint8 mgx_q4_v_tile(const mgx_q4_raw r, const int lane) {
-    const uint sh = (uint)(lane & 7) * 4u;
     uint8 v;
-    #define MGX_V1(T) (uint)as_ushort(convert_half(fma((float)((((lane < 8) ? sub_group_broadcast(r.d0, T) : sub_group_broadcast(r.d1, T)) >> sh) & 15u), \
-                                        sub_group_broadcast(r.sc, T), sub_group_broadcast(r.bi, T))))
-    #define MGX_V2(P) v.s##P = MGX_V1(2 * P) | (MGX_V1(2 * P + 1) << 16);
+    #define MGX_V2(P) v.s##P = mgx_q4_v_bits(r, lane, 2 * P) | (mgx_q4_v_bits(r, lane, 2 * P + 1) << 16);
     MGX_V2(0) MGX_V2(1) MGX_V2(2) MGX_V2(3) MGX_V2(4) MGX_V2(5) MGX_V2(6) MGX_V2(7)
     #undef MGX_V2
-    #undef MGX_V1
     return v;
 }
 
@@ -7182,9 +7188,10 @@ void mgx_q4_attn(
         }
         const float8 p = native_exp2(sc - m_max);
         lp += p;
-        // p <= 1 in FP16: 2^-12 relative rounding, 2^-25 absolute below 2^-14. That is under the rounding of the BF16 result,
-        // so one DPAS pass is enough (the BF16 KV kernels split p into two BF16 halves and need two).
-        const short8 ph = as_short8(convert_half8(p));
+        // Tiny weights can add up over long contexts. Since p <= 1, scaling
+        // by 2^14 before the FP16 conversion keeps p >= 2^-28 normal.
+        // The softmax denominator stays in FP32 at its original scale.
+        const short8 ph = as_short8(convert_half8(p * 0x1.0p14f));
         local const uint* vb_ = v_slm + cur * MGX_VT;
         #define MGX_PV(N) { const int8 _nvb = as_int8(intel_sub_group_block_read8(vb_ + 128 * N)); \
             o##N = intel_sub_group_f16_f16_matrix_mad_k16(ph, _nvb, o##N); }
@@ -7197,6 +7204,9 @@ void mgx_q4_attn(
     #undef MGX_T0
 
     if (!hvalid) return;
+    // Undo the common scale once on the FP32 numerator for both output paths.
+    o0 *= 0x1.0p-14f; o1 *= 0x1.0p-14f; o2 *= 0x1.0p-14f; o3 *= 0x1.0p-14f;
+    o4 *= 0x1.0p-14f; o5 *= 0x1.0p-14f; o6 *= 0x1.0p-14f; o7 *= 0x1.0p-14f;
     if (n_splits > 0) {
         // m is kept in the log2 domain here; mg_gqa_splitkv_s2_bf16 expects natural-log units.
         #define MGX_STORE_PART(R) if ((R) < q_cnt) { \
