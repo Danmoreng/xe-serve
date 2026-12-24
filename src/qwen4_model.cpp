@@ -16565,6 +16565,11 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
 }
 
 void Qwen4Engine::enable_dflash_taps(const std::vector<int>& target_layer_ids) {
+    if (kv_zc_enabled_ && !kv_host_stream_) {
+        throw std::runtime_error(
+            "Fail-closed: XE_KV_ZEROCOPY_PREFIX=1 is not compatible with --dflash "
+            "(unset XE_KV_ZEROCOPY_PREFIX or omit --dflash)");
+    }
     if (dflash_taps_ != nullptr) throw std::runtime_error("DFlash taps are already enabled");
     // Step graphs recorded before this call hold no tap copies: refuse rather than replay them.
     bool recorded = !graph_step_.empty() || !graph_offload_replay_.empty();
@@ -17090,6 +17095,7 @@ void Qwen4Engine::prefill_chunk_layer_slice(const int* tok_ids, const int* posit
         const int pos_max = positions[M - 1];
         if (pos_max >= max_seq_) throw std::runtime_error("Position exceeds max_seq");
         ensure_prefill_slice_stash();
+        if (kv_zc_enabled_) zc_prepare_slot_write(active_slot_, positions[0], pos_max + 1);
         ensure_slot_kv_capacity(active_slot_, pos_max + 1);
         invalidate_prefill_prefetch();
         eval_prefill_rows_ = 0;

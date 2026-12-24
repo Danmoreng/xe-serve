@@ -11973,6 +11973,8 @@ static int run_main(int argc, char** original_argv) {
         (!qwen4_full_type || !serve_mode || max_concurrent < 2 || mtp_k != 3 || tp_size != 1 || pp_size != 1 || pp_auto))
         throw std::runtime_error("XE_MTP_ADAPTIVE_K requires single-GPU Qwen4 serve with --max-concurrent >= 2 and --mtp-k 3");
     xe2::q4_check_prefill_layer_slice_supported(prefill_layer_slice, tp_size, pp_size, pp_auto, want_loop, qwen4_full_type);
+    xe2::q4_check_kv_zerocopy_prefix_supported(xe2::env_flag_on("XE_KV_ZEROCOPY_PREFIX"), qwen4_full_type,
+                                               want_dflash || !dflash_dir.empty(), mtp_k, max_concurrent);
     const bool qwen3_hybrid_type = (model_type == "qwen3_5" || model_type == "qwen3_5_text");
     const bool llama_dense_type = (model_type == "llama" || model_type == "qwen3");
     const bool gemma4_chunk_type = (model_type == "gemma4" || model_type == "gemma4_text");
