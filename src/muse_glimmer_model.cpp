@@ -1461,6 +1461,82 @@ struct MuseGlimmerModel::Impl {
         h_tok_ring_stride = 0;
     }
 
+    void ensure_exl3_a_f16(size_t need) {
+        if (need <= exl3_a_f16_bytes) return;
+        if (d_exl3_a_f16) {
+            rt->sync();
+            rt->free_device(d_exl3_a_f16, exl3_a_f16_bytes);
+            d_exl3_a_f16 = exl3_dp_scratch.a_f16 = nullptr;
+            exl3_a_f16_bytes = 0;
+        }
+        d_exl3_a_f16 = rt->alloc_device(need);
+        exl3_a_f16_bytes = need;
+        exl3_dp_scratch.a_f16 = d_exl3_a_f16;
+    }
+
+    void alloc_scratch_rows(int cap, int max_k, bool fused_qkvg, size_t xi8_bytes) {
+        const int D = cfg.hidden_size;
+        const int Q = hq_local * cfg.head_dim;
+        const int KV = hkv_local * cfg.head_dim;
+        const int I = inter_local;
+        d_tok_ids = rt->alloc_device((size_t)cap * sizeof(int32_t));
+        const int need_tok_cap = std::max(opt.max_seq_len, cap);
+        if (!h_tok_ids || h_tok_ids_cap < need_tok_cap) {
+            if (h_tok_ids) rt->free_host(h_tok_ids);
+            h_tok_ids = static_cast<int*>(rt->alloc_host((size_t)need_tok_cap * sizeof(int32_t)));
+            h_tok_ids_cap = need_tok_cap;
+        }
+        d_res     = rt->alloc_device((size_t)cap * (size_t)D * sizeof(uint16_t));
+        d_h       = rt->alloc_device((size_t)cap * (size_t)D * sizeof(uint16_t));
+        d_q       = rt->alloc_device((size_t)cap * (size_t)Q * sizeof(uint16_t));
+        d_k       = rt->alloc_device((size_t)cap * (size_t)KV * sizeof(uint16_t));
+        d_v       = rt->alloc_device((size_t)cap * (size_t)KV * sizeof(uint16_t));
+        d_gate    = rt->alloc_device((size_t)cap * (size_t)Q * sizeof(uint16_t));
+        if (fused_qkvg) d_qkvg = rt->alloc_device((size_t)cap * (size_t)(2 * Q + 2 * KV) * sizeof(uint16_t));
+        d_attn_o  = rt->alloc_device((size_t)cap * (size_t)Q * sizeof(uint16_t));
+        d_sub_out = rt->alloc_device((size_t)cap * (size_t)D * sizeof(uint16_t));
+        d_mlp_g   = rt->alloc_device((size_t)cap * (size_t)(2 * I) * sizeof(uint16_t));
+        d_mlp_u   = static_cast<uint8_t*>(d_mlp_g) + (size_t)cap * (size_t)I * sizeof(uint16_t);
+        d_mlp_act = rt->alloc_device((size_t)cap * (size_t)I * sizeof(uint16_t));
+        d_xi8     = rt->alloc_device(xi8_bytes);
+        d_xsc     = rt->alloc_device((size_t)cap * sizeof(uint16_t));
+        d_xgsum   = rt->alloc_device((size_t)cap * (size_t)(max_k / 256 + 1) * sizeof(float));
+        // An EXL3 target with an EXL3 drafter has no INT4 projection.
+        if (!d_q4_strip && (cfg.quant_format != MuseQuantFormat::EXL3_MUL1 ||
+                            (df.loaded && df.cfg.quant_format != MuseQuantFormat::EXL3_MUL1))) {
+            d_q4_strip = rt->alloc_device(q4_strip_cap_bytes, 64);
+        }
+        if (!d_skv_m) {
+            skv_cap_rows = (slots > 1) ? std::max({kMaxVerify, slots, 32}) : kMaxVerify;
+            const size_t skv_n = (size_t)skv_cap_rows * (size_t)hq_local * (size_t)kMaxSkvSplits;
+            d_skv_m = rt->alloc_device(skv_n * sizeof(float));
+            d_skv_l = rt->alloc_device(skv_n * sizeof(float));
+            d_skv_o = rt->alloc_device(skv_n * 128ULL * sizeof(float));
+        }
+        if (exl3_ready) {
+            // INT8 strips never touch the FP16 input, so it only has to hold the chunks below their minimum row count.
+            // A part that does need more rows in FP16 grows it (ensure_exl3_a_f16).
+            const int rows_f16 = exl3_dp_enabled ? std::min(cap, exl3_dp_min_rows_i8(exl3_dp.cores)) : cap;
+            ensure_exl3_a_f16((size_t)rows_f16 * (size_t)max_k * sizeof(uint16_t));
+            if (exl3_dp_enabled) {
+                if (!exl3_dp_scratch.strip) exl3_dp_scratch.strip = rt->alloc_device(exl3_dp_scratch_bytes(), 64);
+                exl3_dp_scratch.a_f16 = d_exl3_a_f16;
+                exl3_dp_scratch.a_i8  = d_xi8;
+                exl3_dp_scratch.sx    = rt->alloc_device((size_t)(max_k / 128 + 1) * (size_t)cap * sizeof(float));
+                exl3_dp_scratch.xhat  = rt->alloc_device((size_t)cap * sizeof(float));
+            }
+        }
+        if (df.loaded && cap > df.max_tap_rows) {
+            const size_t old = (size_t)df.max_tap_rows;
+            df.max_tap_rows = cap;
+            for (int t = 0; t < n_taps; ++t) {
+                if (df.d_taps[t]) rt->free_device(df.d_taps[t], old * (size_t)D * sizeof(uint16_t));
+                df.d_taps[t] = nullptr;
+            }
+            for (int t = 0; t < n_taps; ++t) df.d_taps[t] = rt->alloc_device((size_t)cap * (size_t)D * sizeof(uint16_t));
+        }
+    }
+
     void ensure_scratch(int M) {
         if (M <= scratch_rows) return;
         const int cap = slots > 1 ? std::max(M, prefill_chunk_cap) : std::max(M, std::min(prefill_chunk_cap, std::max(64, M)));
@@ -1469,10 +1545,13 @@ struct MuseGlimmerModel::Impl {
         const int KV = hkv_local * cfg.head_dim;
         const int I = inter_local;
         const int max_k = std::max({D, I, Q, df.loaded ? (int)df.cfg.target_layer_ids.size() * D : D});
-        if (scratch_rows > 0) {
-            // Re-alloc larger scratch if a batch exceeds the initial 256-row decode/verify allocation.
-            rt->sync();
-            const size_t old = (size_t)scratch_rows;
+        // The drafter's 5 x D wide fc input arrives in chunks of kMaxCtxChunk rows, not in whole prefill chunks.
+        const int target_k = std::max({D, I, Q});
+        const auto xi8_bytes = [&](size_t rows) {
+            return std::max(rows * (size_t)target_k, std::min(rows, (size_t)MuseDFlashRuntime::kMaxCtxChunk) * (size_t)max_k);
+        };
+        const bool fused_qkvg = std::any_of(layers.begin(), layers.end(), [](const auto& l) { return l.fused_qkvg; });
+        const auto release = [&](size_t old) {
             auto rel = [&](void*& p, size_t b) {
                 if (p) { rt->free_device(p, b); p = nullptr; }
             };
@@ -1489,71 +1568,29 @@ struct MuseGlimmerModel::Impl {
             rel(d_mlp_g,   old * (size_t)(2 * I) * sizeof(uint16_t));
             d_mlp_u = nullptr;
             rel(d_mlp_act, old * (size_t)I * sizeof(uint16_t));
-            rel(d_xi8,     old * (size_t)max_k * sizeof(int8_t));
+            rel(d_xi8,     xi8_bytes(old));
             rel(d_xsc,     old * sizeof(uint16_t));
             rel(d_xgsum,   old * (size_t)(max_k / 256 + 1) * sizeof(float));
             if (exl3_ready && exl3_dp_enabled) {
                 rel(exl3_dp_scratch.sx,   (size_t)(max_k / 128 + 1) * old * sizeof(float));
                 rel(exl3_dp_scratch.xhat, old * sizeof(float));
             }
+            for (void*& p : df.d_taps) rel(p, (size_t)df.max_tap_rows * (size_t)D * sizeof(uint16_t));
+            df.max_tap_rows = 0;
+            scratch_rows = 0;
+        };
+        if (scratch_rows > 0) {
+            // Re-alloc larger scratch if a batch exceeds the initial 256-row decode/verify allocation.
+            rt->sync();
+            release((size_t)scratch_rows);
         }
-
-        d_tok_ids = rt->alloc_device((size_t)cap * sizeof(int32_t));
-        const int need_tok_cap = std::max(opt.max_seq_len, cap);
-        if (!h_tok_ids || h_tok_ids_cap < need_tok_cap) {
-            if (h_tok_ids) rt->free_host(h_tok_ids);
-            h_tok_ids = static_cast<int*>(rt->alloc_host((size_t)need_tok_cap * sizeof(int32_t)));
-            h_tok_ids_cap = need_tok_cap;
-        }
-        d_res     = rt->alloc_device((size_t)cap * (size_t)D * sizeof(uint16_t));
-        d_h       = rt->alloc_device((size_t)cap * (size_t)D * sizeof(uint16_t));
-        d_q       = rt->alloc_device((size_t)cap * (size_t)Q * sizeof(uint16_t));
-        d_k       = rt->alloc_device((size_t)cap * (size_t)KV * sizeof(uint16_t));
-        d_v       = rt->alloc_device((size_t)cap * (size_t)KV * sizeof(uint16_t));
-        d_gate    = rt->alloc_device((size_t)cap * (size_t)Q * sizeof(uint16_t));
-        d_qkvg    = rt->alloc_device((size_t)cap * (size_t)(2 * Q + 2 * KV) * sizeof(uint16_t));
-        d_attn_o  = rt->alloc_device((size_t)cap * (size_t)Q * sizeof(uint16_t));
-        d_sub_out = rt->alloc_device((size_t)cap * (size_t)D * sizeof(uint16_t));
-        d_mlp_g   = rt->alloc_device((size_t)cap * (size_t)(2 * I) * sizeof(uint16_t));
-        d_mlp_u   = static_cast<uint8_t*>(d_mlp_g) + (size_t)cap * (size_t)I * sizeof(uint16_t);
-        d_mlp_act = rt->alloc_device((size_t)cap * (size_t)I * sizeof(uint16_t));
-        d_xi8     = rt->alloc_device((size_t)cap * (size_t)max_k * sizeof(int8_t));
-        d_xsc     = rt->alloc_device((size_t)cap * sizeof(uint16_t));
-        d_xgsum   = rt->alloc_device((size_t)cap * (size_t)(max_k / 256 + 1) * sizeof(float));
-        if (!d_q4_strip) d_q4_strip = rt->alloc_device(q4_strip_cap_bytes, 64);
-        if (!d_skv_m) {
-            skv_cap_rows = (slots > 1) ? std::max({kMaxVerify, slots, 32}) : kMaxVerify;
-            const size_t skv_n = (size_t)skv_cap_rows * (size_t)hq_local * (size_t)kMaxSkvSplits;
-            d_skv_m = rt->alloc_device(skv_n * sizeof(float));
-            d_skv_l = rt->alloc_device(skv_n * sizeof(float));
-            d_skv_o = rt->alloc_device(skv_n * 128ULL * sizeof(float));
-        }
-        if (exl3_ready) {
-            const size_t need_a = (size_t)cap * (size_t)max_k * sizeof(uint16_t);
-            if (need_a > exl3_a_f16_bytes) {
-                if (d_exl3_a_f16) rt->free_device(d_exl3_a_f16, exl3_a_f16_bytes);
-                d_exl3_a_f16 = rt->alloc_device(need_a);
-                exl3_a_f16_bytes = need_a;
-            }
-            if (exl3_dp_enabled) {
-                if (!exl3_dp_scratch.strip) exl3_dp_scratch.strip = rt->alloc_device(exl3_dp_scratch_bytes(), 64);
-                exl3_dp_scratch.a_f16 = d_exl3_a_f16;
-                exl3_dp_scratch.a_i8  = d_xi8;
-                exl3_dp_scratch.sx    = rt->alloc_device((size_t)(max_k / 128 + 1) * (size_t)cap * sizeof(float));
-                exl3_dp_scratch.xhat  = rt->alloc_device((size_t)cap * sizeof(float));
-            }
+        try {
+            alloc_scratch_rows(cap, max_k, fused_qkvg, xi8_bytes((size_t)cap));
+        } catch (...) { // out of VRAM: leave no half-sized set behind, so that a smaller request still runs
+            release((size_t)cap);
+            throw;
         }
         scratch_rows = cap;
-
-        if (df.loaded && cap > df.max_tap_rows) {
-            for (int t = 0; t < n_taps; ++t) {
-                if (df.d_taps[t]) {
-                    rt->free_device(df.d_taps[t], (size_t)df.max_tap_rows * (size_t)D * sizeof(uint16_t));
-                }
-                df.d_taps[t] = rt->alloc_device((size_t)cap * (size_t)D * sizeof(uint16_t));
-            }
-            df.max_tap_rows = cap;
-        }
     }
 
     void ensure_batch_scratch(int need_rows) {
@@ -1775,8 +1812,10 @@ struct MuseGlimmerModel::Impl {
             }
             if (!use_dec && exl3_dp_enabled) {
                 const Exl3DpPath dp = exl3_dp_choose(exl3_prefill_dtype, /*auto_int8=*/true,
-                                                     part.bits2, M, part.N, part.K);
+                                                     part.bits2, M, part.N, part.K, /*is_lm_head=*/false,
+                                                     exl3_dp_min_rows_i8(exl3_dp.cores));
                 if (dp != Exl3DpPath::Legacy) {
+                    if (dp == Exl3DpPath::StripFp16) ensure_exl3_a_f16((size_t)M * (size_t)part.K * sizeof(uint16_t));
                     Exl3DpPart dpp;
                     dpp.x = x; dpp.suh = part.suh; dpp.w_pack = part.w_pack; dpp.svh = part.svh; dpp.out = y;
                     dpp.M = M; dpp.N = part.N; dpp.K = part.K; dpp.bits2 = part.bits2;
@@ -1785,6 +1824,7 @@ struct MuseGlimmerModel::Impl {
                     continue;
                 }
             }
+            ensure_exl3_a_f16((size_t)M * (size_t)part.K * sizeof(uint16_t));
             rt->launch(k_exl3_in_f16, (uint32_t)(part.K / 128), (uint32_t)M, 1u, 16u, 1u, 1u,
                        x, part.suh, d_exl3_a_f16, M, part.K);
             if (use_dec) {
@@ -1803,6 +1843,7 @@ struct MuseGlimmerModel::Impl {
     // L2-Strip Dequant-Once helper for FRACTIONAL_Q4 exact QAT INT8 (367 TOPS, M > xmx_m32_max).
     // muse_q4_strip_columns() picks the strip width that fills whole rounds of work-groups on this GPU.
     void launch_q4_l2strip_bf16(const MuseLinear& lin, void* x, void* y, int M, bool reuse_act) {
+        if (!d_q4_strip) d_q4_strip = rt->alloc_device(q4_strip_cap_bytes, 64);
         const int K = lin.K;
         const int N = lin.N;
         if (!reuse_act) {
@@ -2979,7 +3020,8 @@ struct MuseGlimmerModel::Impl {
                     lw.mlp_down.exl3_parts[0].K <= 65536 &&
                     exl3_dp_choose(exl3_prefill_dtype, /*auto_int8=*/true,
                                    lw.mlp_down.exl3_parts[0].bits2, M,
-                                   lw.mlp_down.exl3_parts[0].N, lw.mlp_down.exl3_parts[0].K) == Exl3DpPath::StripInt8;
+                                   lw.mlp_down.exl3_parts[0].N, lw.mlp_down.exl3_parts[0].K, /*is_lm_head=*/false,
+                                   exl3_dp_min_rows_i8(exl3_dp.cores)) == Exl3DpPath::StripInt8;
                 if (fused_exl3_down) {
                     const auto& part = lw.mlp_down.exl3_parts[0];
                     rt->ts_project(M, l, "mlp_down", [&] { return lw.mlp_down.weight_bytes; }, [&] {
