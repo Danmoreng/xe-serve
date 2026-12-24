@@ -21,6 +21,7 @@
 #include <unistd.h>
 inline void xe_aligned_free(void* p) noexcept { std::free(p); }
 inline int xe_close_socket(int fd) noexcept { return ::close(fd); }
+inline int xe_dup_socket(int fd) noexcept { return ::dup(fd); }
 
 #else // _WIN32
 
@@ -530,6 +531,13 @@ inline ssize_t sendmsg(SOCKET s, const struct msghdr* msg, int flags) {
 #define send xe_win_send
 #define recv xe_win_recv
 inline int xe_close_socket(int fd) noexcept { return ::closesocket(static_cast<SOCKET>(fd)); }
+// A socket is not a CRT descriptor, so _dup() cannot copy it.
+inline int xe_dup_socket(int fd) noexcept {
+    WSAPROTOCOL_INFOW info{};
+    if (::WSADuplicateSocketW(static_cast<SOCKET>(fd), ::GetCurrentProcessId(), &info) != 0) return -1;
+    const SOCKET copy = ::WSASocketW(FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, &info, 0, WSA_FLAG_OVERLAPPED);
+    return copy == INVALID_SOCKET ? -1 : static_cast<int>(copy);
+}
 inline ssize_t readlink(const char*, char*, size_t) { errno = ENOSYS; return -1; }
 inline pid_t setsid() { return _getpid(); }
 inline int getgroups(int, gid_t*) { return 0; }

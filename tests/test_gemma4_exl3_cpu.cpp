@@ -356,10 +356,10 @@ void test_gemma4_l2strip_policy_and_contracts() {
     const int shapes[][2] = {{8192, 3840}, {4608, 3840}, {3840, 4096}, {30720, 3840}, {3840, 15360}};
     for (const auto& sh : shapes) {
         const auto pf = exl3_dp_plan_strips(sh[0], sh[1], Exl3DpPath::StripFp16, 2048);
-        check(pf.num_strips >= 1 && pf.strip_cols >= 128 && (pf.strip_cols % 128) == 0 && pf.strip_bytes <= kExl3DpStripBytes,
+        check(pf.num_strips >= 1 && pf.strip_cols >= 128 && (pf.strip_cols % 128) == 0 && pf.strip_bytes <= kExl3DpStripBytesMax,
               "Gemma-4 12B StripFp16 plan valid");
         const auto pi = exl3_dp_plan_strips(sh[0], sh[1], Exl3DpPath::StripInt8, 1024);
-        check(pi.num_strips >= 1 && pi.strip_cols >= 128 && (pi.strip_cols % 128) == 0 && pi.strip_bytes <= kExl3DpStripBytes,
+        check(pi.num_strips >= 1 && pi.strip_cols >= 128 && (pi.strip_cols % 128) == 0 && pi.strip_bytes <= kExl3DpStripBytesMax,
               "Gemma-4 12B StripInt8 plan valid");
     }
 

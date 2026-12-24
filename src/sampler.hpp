@@ -4,6 +4,7 @@
 #pragma once
 #include "sampling_params.hpp"
 #include "sampler_logprobs.hpp"
+#include "sampler_topk.hpp"
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -20,44 +21,22 @@
 
 namespace xe2 {
 
-
-// What an engine's GPU top-p readback returns: the topk kernels plus kernels/xe2_ops.cl logit_mass_f32_stage1/2.
-struct GpuTop64Mass {
-    static constexpr int K = 64;
-    static constexpr int kMassWorkGroups = 128;  // logit_mass_f32_stage1 grid (256 lanes each); see logit_mass_rel_bound
-    float val[K];           // the K largest logits, value descending, ties by lower id
-    int idx[K];
-    float mass = 0.0f;         // float sum of exp((v - max) / T) over finite v > max - 30 T
-    bool row_has_nan = false;  // the top-k order is then not trusted
-};
-
-// Bound on |M_ref - M_gpu| / M_gpu, where M_ref is the double sum sample_one forms (weights by CPU expf, descending
-// order) and M_gpu the float GpuTop64Mass::mass of the same row. Every weight is positive, so a float sum along any
-// binary tree in which no term passes more than d roundings is within gamma_d = d u / (1 - d u) of its exact value
-// (u = 2^-24). The kernels give d = (L - 1) + 15 + 15 (stage 1: L = ceil(V / (num_wg * 256)) terms per lane in
-// order, then two 16-value sub-group sums, each at most 15 roundings deep in any order) + (L2 - 1) + 15 + 15
-// (stage 2, L2 = ceil(num_wg / 256)). Each GPU weight differs from the CPU expf weight by at most 4 ulp <= 8u
-// relative (OpenCL exp <= 3 ulp, glibc expf < 1 ulp; the argument (v - max) * (1 / T) rounds identically). A
-// contracted cutoff may move terms of weight < 1e-13 in or out, and M >= 1 (the maximum contributes exp(0) = 1):
-// V * 1e-13 relative. The double reference sum adds V * 2^-53. Second-order terms are covered by the 1.01 factor.
-inline double logit_mass_rel_bound(int V, int num_wg = GpuTop64Mass::kMassWorkGroups) {
-    const double u = 0x1p-24;
-    const long lanes = (long)num_wg * 256;
-    const long L = (V + lanes - 1) / lanes, L2 = (num_wg + 255) / 256;
-    const double d = (double)((L - 1) + 30 + (L2 - 1) + 30);
-    const double gamma = d * u / (1.0 - d * u);
-    return 1.01 * (gamma + 8.0 * u + (double)V * 1e-13 + (double)V * 0x1p-53);
-}
-
 class Sampler {
     std::mt19937_64 rng_;
     std::vector<std::pair<int, float>> active_;
     std::vector<uint32_t> keys_, keys_tmp_;  // keep_nucleus scratch
     std::vector<float> q_dense_;             // O(1) draft-prob lookup scratch for reject_sample_active
-
     TokenPenaltyState penalties_;
     std::vector<float> adjusted_logits_;
+    PenalizedTopK penalized_topk_;
     TokenLogprobInfo report_;
+
+    bool build_penalized_topk(const float* vals, const int* idxs, int K, float tail_bound, const SamplingParams& p) {
+        if (!penalized_topk_.build(penalties_, vals, idxs, K, tail_bound, p)) return false;
+        if (p.temperature <= 0.0f) active_.assign(1, {idxs[penalized_topk_.best], 1.0f});
+        else build_dist_from_topk(penalized_topk_.val.data(), idxs, K, p);
+        return true;
+    }
 
     const float* adjusted(const float* logits, int vocab, const SamplingParams& p, int* out_suppress_id = nullptr) {
         if (out_suppress_id) *out_suppress_id = -1;
@@ -795,6 +774,30 @@ public:
         return reject_sample_active(draft_tok, q_ids, q_probs, n_q, replacement_tok, [&] {
             build_dist_from_topk(vals, idxs, K, p);
         });
+    }
+
+    // Penalized target row from the GPU top-K list. false: not proven (no draw, no history update), use the full row.
+    bool sample_penalized_topk(const float* vals, const int* idxs, int K, float tail_bound, const SamplingParams& p,
+                               int& out_token) {
+        if (!build_penalized_topk(vals, idxs, K, tail_bound, p)) return false;
+        out_token = record(p.temperature <= 0.0f ? active_[0].first : draw_from_active(), p);
+        return true;
+    }
+    // Same decision as verify_draft_token_dist on the full row.
+    bool verify_penalized_topk(const float* vals, const int* idxs, int K, float tail_bound, int draft_tok,
+                               const int* q_ids, const float* q_probs, int n_q, const SamplingParams& p,
+                               bool& accepted, int& replacement_tok) {
+        if (!build_penalized_topk(vals, idxs, K, tail_bound, p)) return false;
+        if (p.temperature <= 0.0f) {
+            replacement_tok = record(active_[0].first, p);
+            accepted = replacement_tok == draft_tok;
+            return true;
+        }
+        accepted = reject_sample_active(draft_tok, q_ids, q_probs, n_q, replacement_tok, [&] {
+            (void)build_penalized_topk(vals, idxs, K, tail_bound, p);
+        });
+        record(accepted ? draft_tok : replacement_tok, p);
+        return true;
     }
 
     // Sample a token from a small candidate score vector (e.g. 16 DFlash-2 candidates) and

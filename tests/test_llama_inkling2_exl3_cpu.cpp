@@ -167,10 +167,10 @@ void test_dense_prefill_policy() {
     const int shapes[][2] = {{6144, 4096}, {4096, 4096}, {28672, 4096}, {4096, 14336}};
     for (const auto& sh : shapes) {
         const auto pi = exl3_dp_plan_strips(sh[0], sh[1], Exl3DpPath::StripInt8, 2048);
-        check(pi.num_strips >= 1 && pi.strip_cols >= 128 && (pi.strip_cols % 128) == 0 && pi.strip_bytes <= kExl3DpStripBytes,
+        check(pi.num_strips >= 1 && pi.strip_cols >= 128 && (pi.strip_cols % 128) == 0 && pi.strip_bytes <= kExl3DpStripBytesMax,
               "Llama-3.1 8B StripInt8 plan valid");
         const auto pf = exl3_dp_plan_strips(sh[0], sh[1], Exl3DpPath::StripFp16, 2048);
-        check(pf.num_strips >= 1 && pf.strip_cols >= 128 && (pf.strip_cols % 128) == 0 && pf.strip_bytes <= kExl3DpStripBytes,
+        check(pf.num_strips >= 1 && pf.strip_cols >= 128 && (pf.strip_cols % 128) == 0 && pf.strip_bytes <= kExl3DpStripBytesMax,
               "Llama-3.1 8B StripFp16 plan valid");
     }
 }
@@ -319,10 +319,10 @@ void test_inkling2_prefill_policies() {
     const int shapes[][2] = {{6528, 2304}, {1024, 2304}, {2304, 3072}};
     for (const auto& sh : shapes) {
         const auto pi = exl3_dp_plan_strips(sh[0], sh[1], Exl3DpPath::StripInt8, 2048);
-        check(pi.num_strips >= 1 && pi.strip_cols >= 128 && (pi.strip_cols % 128) == 0 && pi.strip_bytes <= kExl3DpStripBytes,
+        check(pi.num_strips >= 1 && pi.strip_cols >= 128 && (pi.strip_cols % 128) == 0 && pi.strip_bytes <= kExl3DpStripBytesMax,
               "Inkling-2 projection StripInt8 plan valid");
         const auto pf = exl3_dp_plan_strips(sh[0], sh[1], Exl3DpPath::StripFp16, 2048);
-        check(pf.num_strips >= 1 && pf.strip_cols >= 128 && (pf.strip_cols % 128) == 0 && pf.strip_bytes <= kExl3DpStripBytes,
+        check(pf.num_strips >= 1 && pf.strip_cols >= 128 && (pf.strip_cols % 128) == 0 && pf.strip_bytes <= kExl3DpStripBytesMax,
               "Inkling-2 projection StripFp16 plan valid");
     }
 

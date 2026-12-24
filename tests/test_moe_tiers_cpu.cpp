@@ -6,12 +6,14 @@
 //   XE_TIER_TEST_DIR=<dir on a real disk> ./test_moe_tiers_cpu     (default: the current directory; tmpfs has no O_DIRECT)
 #include "../src/qwen4_moe_tiers.hpp"
 
+#include <atomic>
 #include <cassert>
 #include <fstream>
 #include <map>
 #include <new>
 #include <random>
 #include <set>
+#include <sys/syscall.h>
 
 using namespace xe2;
 
@@ -890,6 +892,58 @@ static void test_mirror_hint() {
     CHECK(moe_mirror_hint(13 * GiB + GiB / 2, 1.0, 12.0, 24 * GiB).find("--moe-host-gb 13.5 ") != std::string::npos);
 }
 
+// Makes pread() on one descriptor fail (errno g_pread_fail_errno) once g_pread_fail_skip calls went through.
+static std::atomic<int> g_pread_fail_fd{-1}, g_pread_fail_errno{0}, g_pread_fail_skip{0}, g_pread_failed{0};
+
+extern "C" ssize_t pread(int fd, void* buf, size_t n, off_t off) {
+    if (fd == g_pread_fail_fd.load() && g_pread_fail_skip.fetch_sub(1) <= 0) {
+        ++g_pread_failed;
+        errno = g_pread_fail_errno.load();
+        return -1;
+    }
+    return (ssize_t)::syscall(SYS_pread64, fd, buf, n, off);
+}
+
+// An O_DIRECT read that the kernel refuses for this destination is retried through the buffered descriptor.
+static void test_pread_pool_direct_refusal(const std::string& dir) {
+    const std::string path = dir + "/moe_pread_refusal.bin";
+    std::vector<uint8_t> want(5 * kMoeIoAlign);
+    for (size_t i = 0; i < want.size(); ++i) want[i] = (uint8_t)(i * 31 + (i >> 8));
+    std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(want.data()), (std::streamsize)want.size());
+    // The injected descriptor stands in for the O_DIRECT one, so this also runs where O_DIRECT is unavailable.
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC), fd_buf = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    CHECK(fd >= 0 && fd_buf >= 0);
+    void* raw = nullptr;
+    CHECK(posix_memalign(&raw, kMoeIoAlign, want.size()) == 0);
+    std::unique_ptr<void, decltype(&std::free)> mem(raw, &std::free);
+    uint8_t* dst = static_cast<uint8_t*>(raw);
+    MoePreadPool::Job j{};
+    j.fd = fd; j.fd_buf = fd_buf; j.direct = true;
+    j.off = kMoeIoAlign; j.skew = 100; j.need = 2 * kMoeIoAlign + 7; j.len = moe_align_up(j.skew + j.need);
+    const auto run = [&](int err, bool bounce) {
+        std::memset(dst, 0, want.size());
+        j.dst = bounce ? nullptr : dst;
+        j.copy_to = bounce ? dst : nullptr;
+        g_pread_fail_errno = err; g_pread_fail_skip = 0; g_pread_failed = 0; g_pread_fail_fd = fd;
+        std::string what;
+        try { MoePreadPool::Bounce b; MoePreadPool::do_job(j, b); } catch (const std::exception& ex) { what = ex.what(); }
+        g_pread_fail_fd = -1;
+        CHECK(g_pread_failed.load() == 1);
+        return what;
+    };
+    for (const int err : {EINVAL, EFAULT})
+        for (const bool bounce : {false, true}) {
+            CHECK(run(err, bounce).empty());
+            CHECK(std::memcmp(dst + j.skew, want.data() + j.off + j.skew, j.need) == 0);
+        }
+    CHECK(run(EIO, false).find("pread failed") != std::string::npos);      // a real I/O error is not retried
+    j.fd_buf = -1;
+    CHECK(run(EFAULT, false).find("pread failed") != std::string::npos);   // no buffered descriptor: fail closed
+    ::close(fd); ::close(fd_buf);
+    std::remove(path.c_str());
+    std::puts("pread pool: refused O_DIRECT destination falls back to the buffered descriptor");
+}
+
 int main() {
     const char* d = std::getenv("XE_TIER_TEST_DIR");
     const std::string dir = d && *d ? d : ".";
@@ -904,6 +958,7 @@ int main() {
     test_mode(dir, "buffered", false);
     if (direct) { test_mode(dir, "direct", true); test_mode(dir, "direct", false); test_mode(dir, "bounce", true); test_mode(dir, "bounce", false); }
     test_probe_and_failures(dir);
+    test_pread_pool_direct_refusal(dir);
     test_unaligned_direct_and_eof(dir, direct);
     test_io_plan_pipelining_and_rollback(dir, direct);
     test_fault_injection_rollback(dir);

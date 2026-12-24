@@ -726,6 +726,82 @@ kernel void dsv41_hc_mix_split_p1(const global ushort* x, const global float* fn
     }
 }
 
+// Batched (1..8 rows) split-D mHC phase-1. Same G = 32 half-subgroup partition, lane
+// order, multiply-add and subgroup reduction as dsv41_hc_mix_split_p1. Each FP32 weight
+// is read once and applied to every row in the chunk, so each row stays bit-identical
+// to the per-token kernel and batch-invariant across Sq = 1..16 (8-row chunks).
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void dsv41_hc_mix_split_p1_b8(const global ushort* x, const global float* fn, global float* partials,
+                                     const int D, const int G, const int rows) {
+    const int g = (int)get_group_id(0);
+    const int sg = (int)get_sub_group_id();
+    const int r = (int)get_sub_group_local_id();
+    const int j0 = sg;
+    const int j1 = sg + 16;
+    const int sref = (G == 32) ? (g >> 1) : g;
+    const int half_idx = (G == 32) ? (g & 1) : 0;
+    const int base = sref * 16 + half_idx * 8 + r;
+    const bool active = (G != 32) || (r < 8);
+    float acc0[8];
+    float acc1[8];
+    #pragma unroll
+    for (int t = 0; t < 8; ++t) { acc0[t] = 0.0f; acc1[t] = 0.0f; }
+    if (active) {
+        if (j1 <= MIX) {
+            if (j1 == MIX) {
+                for (int i = base; i < D; i += 256) {
+                    const float w0 = fn[(size_t)j0 * (size_t)D + (size_t)i];
+                    #pragma unroll
+                    for (int t = 0; t < 8; ++t) {
+                        if (t < rows) {
+                            const float v = bf2f(x[(size_t)t * (size_t)D + (size_t)i]);
+                            acc0[t] += v * w0;
+                            acc1[t] += v * v;
+                        }
+                    }
+                }
+            } else {
+                for (int i = base; i < D; i += 256) {
+                    const float w0 = fn[(size_t)j0 * (size_t)D + (size_t)i];
+                    const float w1 = fn[(size_t)j1 * (size_t)D + (size_t)i];
+                    #pragma unroll
+                    for (int t = 0; t < 8; ++t) {
+                        if (t < rows) {
+                            const float v = bf2f(x[(size_t)t * (size_t)D + (size_t)i]);
+                            acc0[t] += v * w0;
+                            acc1[t] += v * w1;
+                        }
+                    }
+                }
+            }
+        } else {
+            for (int i = base; i < D; i += 256) {
+                const float w0 = fn[(size_t)j0 * (size_t)D + (size_t)i];
+                #pragma unroll
+                for (int t = 0; t < 8; ++t) {
+                    if (t < rows) {
+                        const float v = bf2f(x[(size_t)t * (size_t)D + (size_t)i]);
+                        acc0[t] += v * w0;
+                    }
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < 8; ++t) {
+        if (t < rows) {
+            const float s0 = sub_group_reduce_add(acc0[t]);
+            const float s1 = sub_group_reduce_add(acc1[t]);
+            if (r == 0) {
+                global float* out = partials + ((size_t)t * (size_t)G + (size_t)g) * (MIX + 1);
+                out[j0] = s0;
+                if (j1 <= MIX) out[j1] = s1;
+            }
+        }
+    }
+}
+
 __attribute__((reqd_work_group_size(32, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(SG)))
 kernel void dsv41_hc_mix_split_p2(const global float* partials, const global float* hc_scale,
@@ -2106,6 +2182,58 @@ kernel void dsv41_moe_finish_bf16(const global float* acc, const global ushort* 
 // XMX BF16-weight linear: y[M, N] = x[M, K] @ w[N, K]^T (out_f32=1 -> fp32, out_f32=0 -> bf16).
 // 8 subgroups (128 threads) compute a 32x32 output tile (4 M-blocks x 2 N-blocks of 8x16 DPAS).
 // Accelerates Engram e_wkv [25600, 6144] and indexer i_wproj/i_wk by ~15-25x during prefill.
+// Small-M (1..8, chunked across M <= 16), small-N (<= 512) BF16 linear:
+// 1 WG (256 threads, ushort4 K-split, zero inner barriers) per output column; fixed 16-SG reduction order.
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void dsv41_bf16_linear_sm8(const global ushort* x, const global ushort* w, global void* y,
+                                  const int M, const int N, const int K, const int x_stride, const int out_f32) {
+    const int n = (int)get_group_id(0);
+    if (n >= N) return;
+    const int lid = (int)get_local_id(0);
+    const int sg = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    const global ushort* wrow = w + (size_t)n * (size_t)K;
+    const int K4 = K >> 2;
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (int k4 = lid; k4 < K4; k4 += 256) {
+        const size_t ko = (size_t)k4 << 2;
+        const ushort4 wv = vload4(0, wrow + ko);
+        const float w0 = bf2f(wv.s0);
+        const float w1 = bf2f(wv.s1);
+        const float w2 = bf2f(wv.s2);
+        const float w3 = bf2f(wv.s3);
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (r < M) {
+                const ushort4 xv = vload4(0, x + (size_t)r * (size_t)x_stride + ko);
+                float a = acc[r];
+                a = fma(bf2f(xv.s0), w0, a);
+                a = fma(bf2f(xv.s1), w1, a);
+                a = fma(bf2f(xv.s2), w2, a);
+                a = fma(bf2f(xv.s3), w3, a);
+                acc[r] = a;
+            }
+        }
+    }
+    local float sm[16][8];
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        if (r < M) {
+            const float s = sub_group_reduce_add(acc[r]);
+            if (lane == 0) sm[sg][r] = s;
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg == 0 && lane < M) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int s = 0; s < 16; ++s) tot += sm[s][lane];
+        if (out_f32) ((global float*)y)[(size_t)lane * (size_t)N + (size_t)n] = tot;
+        else ((global ushort*)y)[(size_t)lane * (size_t)N + (size_t)n] = f2bf(tot);
+    }
+}
+
 __attribute__((reqd_work_group_size(128, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(SG)))
 kernel void dsv41_bf16_linear_xmx(const global ushort* x, const global ushort* w, global void* y,

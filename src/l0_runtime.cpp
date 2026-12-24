@@ -1451,6 +1451,35 @@ void L0Runtime::ts_dump(const char* tag, double wall_ms) {
     } else {
         for (const auto& r : ts_mbu_) r.print(stderr, launch_us, ts_mbu_gbps_);
     }
+    if (const char* ge = std::getenv("XE_SERVE_TS_GAPS"); ge && ge[0] == '1') {
+        std::unordered_map<std::string, Stat> gagg;
+        uint64_t prev_end = 0;
+        std::string prev_name;
+        for (size_t i = 0; i < ts_cursor_; ++i) {
+            ze_kernel_timestamp_result_t tr{};
+            if (zeEventQueryKernelTimestamp(ts_events_[i], &tr) == ZE_RESULT_SUCCESS) {
+                if (prev_end != 0 && tr.global.kernelStart > prev_end) {
+                    const uint64_t gdt = (tr.global.kernelStart - prev_end) & ts_mask_;
+                    const double gms = static_cast<double>(gdt) * ts_ns_per_tick_ * 1e-6;
+                    if (gms < 50.0) {
+                        auto& gs = gagg[prev_name + " -> " + ts_launch_names_[i]];
+                        gs.count += 1;
+                        gs.ms += gms;
+                    }
+                }
+                prev_end = tr.global.kernelEnd;
+                prev_name = ts_launch_names_[i];
+            }
+        }
+        std::vector<std::pair<std::string, Stat>> grows(gagg.begin(), gagg.end());
+        std::sort(grows.begin(), grows.end(), [](const auto& a, const auto& b) { return a.second.ms > b.second.ms; });
+        std::fprintf(stderr, "  --- TOP GAPS ---\n");
+        for (size_t i = 0; i < std::min<size_t>(18, grows.size()); ++i) {
+            std::fprintf(stderr, "  GAP %-66s x%4d  %8.3f ms  avg=%6.1f us\n",
+                         grows[i].first.c_str(), grows[i].second.count, grows[i].second.ms,
+                         grows[i].second.ms * 1000.0 / grows[i].second.count);
+        }
+    }
 }
 
 ze_result_t L0Runtime::vmem_result(const char* op, ze_result_t result) noexcept {

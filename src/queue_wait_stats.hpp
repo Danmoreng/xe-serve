@@ -95,6 +95,20 @@ public:
         start_us_.fetch_add((uint64_t)std::llround(seconds * 1e6), std::memory_order_relaxed);
     }
     uint64_t starting() const { return starting_.load(std::memory_order_relaxed); }
+
+    // A decoding request was parked: the unified KV pool could not hold the growth of every running request, so its
+    // state went to host memory and it waits, slot kept, until the others are done. note_unparked() when it resumes
+    // or ends without resuming.
+    void note_parked() {
+        parked_.fetch_add(1, std::memory_order_relaxed);
+        parked_total_.fetch_add(1, std::memory_order_relaxed);
+    }
+    void note_unparked() {
+        uint64_t n = parked_.load(std::memory_order_relaxed);
+        while (n > 0 && !parked_.compare_exchange_weak(n, n - 1, std::memory_order_relaxed)) {}
+    }
+    uint64_t parked() const { return parked_.load(std::memory_order_relaxed); }
+    uint64_t parked_total() const { return parked_total_.load(std::memory_order_relaxed); }
     uint64_t admitted(QueueWaitReason r) const {
         uint64_t n = 0;
         for (const auto& c : counts_[(size_t)r]) n += c.load(std::memory_order_relaxed);
@@ -108,6 +122,14 @@ public:
             << "# HELP xe_serve_scheduler_free_slots Serving slots not occupied by a request.\n"
             << "# TYPE xe_serve_scheduler_free_slots gauge\n"
             << "xe_serve_scheduler_free_slots " << free_slots() << '\n'
+            << "# HELP xe_serve_scheduler_parked Requests that were decoding and now wait with their state in host memory, "
+               "because the unified KV pool cannot hold the growth of every running request. They keep their slot and resume "
+               "when the other requests are done.\n"
+            << "# TYPE xe_serve_scheduler_parked gauge\n"
+            << "xe_serve_scheduler_parked " << parked() << '\n'
+            << "# HELP xe_serve_scheduler_parked_total Times a decoding request was parked under unified KV-pool pressure.\n"
+            << "# TYPE xe_serve_scheduler_parked_total counter\n"
+            << "xe_serve_scheduler_parked_total " << parked_total() << '\n'
             << "# HELP xe_serve_scheduler_starting Requests given a slot whose setup (among other work: draining deferred work, "
                "restoring a prefix snapshot into the slot, cache-miss diagnosis, drafter and vision preparation) has not "
                "finished; xe_serve_num_requests_waiting still counts them and xe_serve_num_requests_running does not yet. "
@@ -156,6 +178,7 @@ public:
 
 private:
     std::atomic<uint64_t> pending_{0}, free_slots_{0}, starting_{0}, start_us_{0};
+    std::atomic<uint64_t> parked_{0}, parked_total_{0};
     std::array<std::atomic<uint64_t>, kQueueWaitReasons> blocked_{};
     std::array<std::array<std::atomic<uint64_t>, kBounds.size() + 1>, kQueueWaitReasons> counts_{};
     std::array<std::atomic<uint64_t>, kQueueWaitReasons> sum_us_{};

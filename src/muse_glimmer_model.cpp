@@ -3,7 +3,11 @@
 
 #include <span>
 #include "muse_glimmer_model.hpp"
+#include "muse_lora.hpp"
+#include "muse_q4_strip.hpp"
 #include "muse_dflash_l2_head.hpp"
+#include "muse_spec_policy.hpp"
+#include "qwen4_adaptive_k.hpp"
 #include "muse_swa_dma.hpp"
 #include "env_flag.hpp"
 #include "exl3_dense_dec_sk.hpp"
@@ -127,6 +131,7 @@ struct MuseLinear {
     size_t sc_bytes = 0;
     size_t off_bytes = 0;
     size_t weight_bytes = 0;
+    bool q4_t16 = false;        // Q4 Wp holds 16-row tiles [N/16, K/32, 4, 16] uint32 instead of rows
     std::vector<Q4Exl3Part> exl3_parts; // EXL3 mul1 super-tile parts (when fmt == EXL3_MUL1)
 };
 
@@ -171,6 +176,17 @@ struct MuseLayerWeights {
     void* k_off = nullptr;
     void* v_sc = nullptr;
     void* v_off = nullptr;
+
+    struct LoraDevProj {
+        void* a = nullptr;  // FP32 [rank, in_dim]
+        void* bt = nullptr; // FP32 [rank, out_dim] (transposed B for coalesced q4_lora_b_add_bt_m8)
+        int rank = 0;
+        int in_dim = 0;
+        int out_dim = 0;
+        bool active() const { return a != nullptr && bt != nullptr && rank > 0; }
+    };
+    std::array<LoraDevProj, muse_lora_module_count()> lora{};
+    float lora_scale = 0.0f;
 };
 
 struct MuseDFlashConvWeights {
@@ -888,6 +904,11 @@ struct MuseGlimmerModel::Impl {
     ze_kernel_handle_t k_q4_xmx_m32_sk8_i8_bf16 = nullptr;
     ze_kernel_handle_t k_q4_xmx_m32_sk4_i8_f32 = nullptr;
     ze_kernel_handle_t k_q4_strip_dequant_i8 = nullptr;
+    ze_kernel_handle_t k_q4_t16_repack = nullptr;
+    ze_kernel_handle_t k_q4_t16_gemv_i8_bf16 = nullptr;
+    ze_kernel_handle_t k_q4_t16_xmx_m8x2_i8_bf16 = nullptr;
+    ze_kernel_handle_t k_q4_t16_xmx_m16_i8_bf16 = nullptr;
+    ze_kernel_handle_t k_q4_t16_strip_dequant_i8 = nullptr;
     ze_kernel_handle_t k_silu_mul = nullptr;
     ze_kernel_handle_t k_silu_mul_split = nullptr;
     ze_kernel_handle_t k_silu_mul_split_quant_i8 = nullptr;
@@ -1071,6 +1092,10 @@ struct MuseGlimmerModel::Impl {
     ze_kernel_handle_t k_gqa_splitkv_xmx = nullptr; // XMX split-KV verify attention (BF16 KV, M <= 16); null on older packs
     bool use_xmx_verify_attn = false;
     ze_kernel_handle_t k_gqa_prefill_q4_xmx = nullptr;
+    ze_kernel_handle_t k_gqa_prefill_q4_xmx_r16 = nullptr; // 16 query rows per work-group; null on older packs
+    ze_kernel_handle_t k_gqa_splitkv_q4_xmx = nullptr;     // XMX split-KV verify attention (Q4 KV, M <= 8); null on older packs
+    ze_kernel_handle_t k_gqa_splitkv_q4_xmx_r16 = nullptr; // same rows, 9 <= M <= 16
+    bool use_xmx_verify_attn_q4 = false;
 
     // Shared EXL3 (mul1) modules & runtime (loaded lazily when cfg.quant_format == EXL3_MUL1)
     bool exl3_ready = false;
@@ -1099,6 +1124,18 @@ struct MuseGlimmerModel::Impl {
 
     // DFlash-2 assistant
     MuseDFlashRuntime df;
+    // Runtime PEFT LoRA (--lora, single-GPU, reuses q4_lora_* kernels from qwen4_ops)
+    ze_module_handle_t mod_q4_lora = nullptr;
+    ze_kernel_handle_t k_lora_a_proj = nullptr;
+    ze_kernel_handle_t k_lora_a_proj_m8 = nullptr;
+    ze_kernel_handle_t k_lora_b_add = nullptr;
+    ze_kernel_handle_t k_lora_b_add_bt_m8 = nullptr;
+    ze_kernel_handle_t k_lora_lmh_add = nullptr;
+    void* d_lora_h = nullptr;
+    int lora_h_cap_rows = 0;
+    int lora_max_rank = 0;
+    MuseLayerWeights::LoraDevProj lora_lmhead{};
+    float lora_lmhead_scale = 0.0f;
     // Target tap capture map: layer_idx -> tap index [0..4] (captured right BEFORE layer_idx runs)
     std::array<int, 5> tap_layer_ids{{-1, -1, -1, -1, -1}};
     int n_taps = 0;
@@ -1221,6 +1258,12 @@ struct MuseGlimmerModel::Impl {
         k_q4_xmx_m32_sk8_i8_bf16     = rt->get_kernel(mod128, "mg_q4_xmx_m32_sk8_i8_bf16");
         k_q4_xmx_m32_sk4_i8_f32      = rt->get_kernel(mod128, "mg_q4_xmx_m32_sk4_i8_f32");
         k_q4_strip_dequant_i8        = rt->get_kernel(mod128, "mg_q4_strip_dequant_i8");
+        // Tiled single-slot INT4 path: all five kernels or none, so an older pack keeps the row-major layout.
+        k_q4_t16_repack              = rt->try_get_kernel(mod128, "mg_q4_repack_t16");
+        k_q4_t16_gemv_i8_bf16        = rt->try_get_kernel(mod128, "mg_q4_t16_gemv_i8_bf16");
+        k_q4_t16_xmx_m8x2_i8_bf16    = rt->try_get_kernel(mod128, "mg_q4_t16_xmx_m8x2_i8_bf16");
+        k_q4_t16_xmx_m16_i8_bf16     = rt->try_get_kernel(mod128, "mg_q4_t16_xmx_m16_i8_bf16");
+        k_q4_t16_strip_dequant_i8    = rt->try_get_kernel(mod128, "mg_q4_t16_strip_dequant_i8");
         k_silu_mul                   = rt->get_kernel(mod128, "mg_silu_mul_bf16");
         k_silu_mul_split             = rt->get_kernel(mod128, "mg_silu_mul_split_bf16");
         k_silu_mul_split_quant_i8    = rt->get_kernel(mod128, "mg_silu_mul_split_quant_i8_bf16");
@@ -1280,6 +1323,11 @@ struct MuseGlimmerModel::Impl {
         { const char* e = std::getenv("XE_MG_XMX_DRAFT_ATTN"); use_xmx_draft_attn = k_df_bidir_attn_xmx && !(e && e[0] == '0' && e[1] == 0); }
         { const char* e = std::getenv("XE_MG_XMX_VERIFY_ATTN"); use_xmx_verify_attn = k_gqa_splitkv_xmx && !(e && e[0] == '0' && e[1] == 0); }
         k_gqa_prefill_q4_xmx        = rt->get_kernel(mod256, "mg_gqa_prefill_q4_xmx_d128");
+        k_gqa_prefill_q4_xmx_r16    = rt->try_get_kernel(mod256, "mg_gqa_prefill_q4_xmx_r16_d128");
+        k_gqa_splitkv_q4_xmx        = rt->try_get_kernel(mod256, "mg_gqa_splitkv_q4_xmx_d128");
+        k_gqa_splitkv_q4_xmx_r16    = rt->try_get_kernel(mod256, "mg_gqa_splitkv_q4_xmx_r16_d128");
+        { const char* e = std::getenv("XE_MG_XMX_VERIFY_ATTN");
+          use_xmx_verify_attn_q4 = k_gqa_splitkv_q4_xmx && k_gqa_splitkv_q4_xmx_r16 && !(e && e[0] == '0' && e[1] == 0); }
 
         // Query SKU Xe-core count and L2 cache size for SKU-safe L2-strip sizing (B50..B70).
         ze_device_properties_t props{};
@@ -1326,6 +1374,42 @@ struct MuseGlimmerModel::Impl {
         // and avoids extra WG/SLM overhead on 20-Xe-core SKUs (e.g. Arc Pro B65 at DFlash K=7).
         // Multi-slot batches on >=24 Xe-core SKUs (e.g. Arc Pro B70) enable split-K for DRAM/L2 concurrency.
         return slots > 1 && gpu_xe_cores >= 24;
+    }
+
+    // Single-slot fractional_q4 projections use 16-row tiles (XE_MG_Q4_T16=0 keeps the row-major layout). Batched slots
+    // stay row-major for their split-K kernels, and so do the BF16-activation rollbacks and an explicit split-K choice.
+    bool use_q4_t16() const {
+        const char* e = std::getenv("XE_MG_Q4_T16");
+        return !(e && std::strcmp(e, "0") == 0) && slots == 1 && xmx_splitk_override <= 0 && !use_xmx_bf16 && !use_bf16_act &&
+               k_q4_t16_repack && k_q4_t16_gemv_i8_bf16 && k_q4_t16_xmx_m8x2_i8_bf16 &&
+               k_q4_t16_xmx_m16_i8_bf16 && k_q4_t16_strip_dequant_i8;
+    }
+
+    // Reorder the given projections in place after load. A tile holds the same bytes as its 16 rows, so a bounded bounce
+    // buffer is enough and the weights take no extra VRAM.
+    void tile_q4_linears(std::initializer_list<MuseLinear*> lins) {
+        if (!use_q4_t16()) return;
+        constexpr size_t kBounce = size_t(32) << 20;
+        void* tmp = nullptr;
+        for (MuseLinear* lin : lins) {
+            if (lin->fmt != MuseQuantFormat::FRACTIONAL_Q4 || !lin->w_dev || lin->q4_t16 ||
+                lin->N % 32 != 0 || lin->K % 256 != 0) continue;
+            const size_t tile_b = (size_t)16 * (size_t)(lin->K / 2);
+            const size_t step = kBounce / tile_b; // tiles per bounce
+            if (step == 0) continue;
+            if (!tmp) tmp = rt->alloc_device(kBounce, 64);
+            const size_t tiles = (size_t)(lin->N / 16);
+            for (size_t t = 0; t < tiles; t += step) {
+                const size_t nt = std::min(step, tiles - t);
+                uint8_t* w = static_cast<uint8_t*>(lin->w_dev) + t * tile_b;
+                rt->launch(k_q4_t16_repack, (uint32_t)nt, (uint32_t)(lin->K / 128), 1, 16, 1, 1, w, tmp, lin->K);
+                rt->d2d(w, tmp, nt * tile_b);
+            }
+            lin->q4_t16 = true;
+        }
+        if (!tmp) return;
+        rt->sync();
+        rt->free_device(tmp, kBounce);
     }
 
     void load_exl3_kernels() {
@@ -1403,6 +1487,82 @@ struct MuseGlimmerModel::Impl {
         h_tok_ring_stride = 0;
     }
 
+    void ensure_exl3_a_f16(size_t need) {
+        if (need <= exl3_a_f16_bytes) return;
+        if (d_exl3_a_f16) {
+            rt->sync();
+            rt->free_device(d_exl3_a_f16, exl3_a_f16_bytes);
+            d_exl3_a_f16 = exl3_dp_scratch.a_f16 = nullptr;
+            exl3_a_f16_bytes = 0;
+        }
+        d_exl3_a_f16 = rt->alloc_device(need);
+        exl3_a_f16_bytes = need;
+        exl3_dp_scratch.a_f16 = d_exl3_a_f16;
+    }
+
+    void alloc_scratch_rows(int cap, int max_k, bool fused_qkvg, size_t xi8_bytes) {
+        const int D = cfg.hidden_size;
+        const int Q = hq_local * cfg.head_dim;
+        const int KV = hkv_local * cfg.head_dim;
+        const int I = inter_local;
+        d_tok_ids = rt->alloc_device((size_t)cap * sizeof(int32_t));
+        const int need_tok_cap = std::max(opt.max_seq_len, cap);
+        if (!h_tok_ids || h_tok_ids_cap < need_tok_cap) {
+            if (h_tok_ids) rt->free_host(h_tok_ids);
+            h_tok_ids = static_cast<int*>(rt->alloc_host((size_t)need_tok_cap * sizeof(int32_t)));
+            h_tok_ids_cap = need_tok_cap;
+        }
+        d_res     = rt->alloc_device((size_t)cap * (size_t)D * sizeof(uint16_t));
+        d_h       = rt->alloc_device((size_t)cap * (size_t)D * sizeof(uint16_t));
+        d_q       = rt->alloc_device((size_t)cap * (size_t)Q * sizeof(uint16_t));
+        d_k       = rt->alloc_device((size_t)cap * (size_t)KV * sizeof(uint16_t));
+        d_v       = rt->alloc_device((size_t)cap * (size_t)KV * sizeof(uint16_t));
+        d_gate    = rt->alloc_device((size_t)cap * (size_t)Q * sizeof(uint16_t));
+        if (fused_qkvg) d_qkvg = rt->alloc_device((size_t)cap * (size_t)(2 * Q + 2 * KV) * sizeof(uint16_t));
+        d_attn_o  = rt->alloc_device((size_t)cap * (size_t)Q * sizeof(uint16_t));
+        d_sub_out = rt->alloc_device((size_t)cap * (size_t)D * sizeof(uint16_t));
+        d_mlp_g   = rt->alloc_device((size_t)cap * (size_t)(2 * I) * sizeof(uint16_t));
+        d_mlp_u   = static_cast<uint8_t*>(d_mlp_g) + (size_t)cap * (size_t)I * sizeof(uint16_t);
+        d_mlp_act = rt->alloc_device((size_t)cap * (size_t)I * sizeof(uint16_t));
+        d_xi8     = rt->alloc_device(xi8_bytes);
+        d_xsc     = rt->alloc_device((size_t)cap * sizeof(uint16_t));
+        d_xgsum   = rt->alloc_device((size_t)cap * (size_t)(max_k / 256 + 1) * sizeof(float));
+        // An EXL3 target with an EXL3 drafter has no INT4 projection.
+        if (!d_q4_strip && (cfg.quant_format != MuseQuantFormat::EXL3_MUL1 ||
+                            (df.loaded && df.cfg.quant_format != MuseQuantFormat::EXL3_MUL1))) {
+            d_q4_strip = rt->alloc_device(q4_strip_cap_bytes, 64);
+        }
+        if (!d_skv_m) {
+            skv_cap_rows = (slots > 1) ? std::max({kMaxVerify, slots, 32}) : kMaxVerify;
+            const size_t skv_n = (size_t)skv_cap_rows * (size_t)hq_local * (size_t)kMaxSkvSplits;
+            d_skv_m = rt->alloc_device(skv_n * sizeof(float));
+            d_skv_l = rt->alloc_device(skv_n * sizeof(float));
+            d_skv_o = rt->alloc_device(skv_n * 128ULL * sizeof(float));
+        }
+        if (exl3_ready) {
+            // INT8 strips never touch the FP16 input, so it only has to hold the chunks below their minimum row count.
+            // A part that does need more rows in FP16 grows it (ensure_exl3_a_f16).
+            const int rows_f16 = exl3_dp_enabled ? std::min(cap, exl3_dp_min_rows_i8(exl3_dp.cores)) : cap;
+            ensure_exl3_a_f16((size_t)rows_f16 * (size_t)max_k * sizeof(uint16_t));
+            if (exl3_dp_enabled) {
+                if (!exl3_dp_scratch.strip) exl3_dp_scratch.strip = rt->alloc_device(exl3_dp_scratch_bytes(), 64);
+                exl3_dp_scratch.a_f16 = d_exl3_a_f16;
+                exl3_dp_scratch.a_i8  = d_xi8;
+                exl3_dp_scratch.sx    = rt->alloc_device((size_t)(max_k / 128 + 1) * (size_t)cap * sizeof(float));
+                exl3_dp_scratch.xhat  = rt->alloc_device((size_t)cap * sizeof(float));
+            }
+        }
+        if (df.loaded && cap > df.max_tap_rows) {
+            const size_t old = (size_t)df.max_tap_rows;
+            df.max_tap_rows = cap;
+            for (int t = 0; t < n_taps; ++t) {
+                if (df.d_taps[t]) rt->free_device(df.d_taps[t], old * (size_t)D * sizeof(uint16_t));
+                df.d_taps[t] = nullptr;
+            }
+            for (int t = 0; t < n_taps; ++t) df.d_taps[t] = rt->alloc_device((size_t)cap * (size_t)D * sizeof(uint16_t));
+        }
+    }
+
     void ensure_scratch(int M) {
         if (M <= scratch_rows) return;
         const int cap = slots > 1 ? std::max(M, prefill_chunk_cap) : std::max(M, std::min(prefill_chunk_cap, std::max(64, M)));
@@ -1411,10 +1571,13 @@ struct MuseGlimmerModel::Impl {
         const int KV = hkv_local * cfg.head_dim;
         const int I = inter_local;
         const int max_k = std::max({D, I, Q, df.loaded ? (int)df.cfg.target_layer_ids.size() * D : D});
-        if (scratch_rows > 0) {
-            // Re-alloc larger scratch if a batch exceeds the initial 256-row decode/verify allocation.
-            rt->sync();
-            const size_t old = (size_t)scratch_rows;
+        // The drafter's 5 x D wide fc input arrives in chunks of kMaxCtxChunk rows, not in whole prefill chunks.
+        const int target_k = std::max({D, I, Q});
+        const auto xi8_bytes = [&](size_t rows) {
+            return std::max(rows * (size_t)target_k, std::min(rows, (size_t)MuseDFlashRuntime::kMaxCtxChunk) * (size_t)max_k);
+        };
+        const bool fused_qkvg = std::any_of(layers.begin(), layers.end(), [](const auto& l) { return l.fused_qkvg; });
+        const auto release = [&](size_t old) {
             auto rel = [&](void*& p, size_t b) {
                 if (p) { rt->free_device(p, b); p = nullptr; }
             };
@@ -1431,71 +1594,29 @@ struct MuseGlimmerModel::Impl {
             rel(d_mlp_g,   old * (size_t)(2 * I) * sizeof(uint16_t));
             d_mlp_u = nullptr;
             rel(d_mlp_act, old * (size_t)I * sizeof(uint16_t));
-            rel(d_xi8,     old * (size_t)max_k * sizeof(int8_t));
+            rel(d_xi8,     xi8_bytes(old));
             rel(d_xsc,     old * sizeof(uint16_t));
             rel(d_xgsum,   old * (size_t)(max_k / 256 + 1) * sizeof(float));
             if (exl3_ready && exl3_dp_enabled) {
                 rel(exl3_dp_scratch.sx,   (size_t)(max_k / 128 + 1) * old * sizeof(float));
                 rel(exl3_dp_scratch.xhat, old * sizeof(float));
             }
+            for (void*& p : df.d_taps) rel(p, (size_t)df.max_tap_rows * (size_t)D * sizeof(uint16_t));
+            df.max_tap_rows = 0;
+            scratch_rows = 0;
+        };
+        if (scratch_rows > 0) {
+            // Re-alloc larger scratch if a batch exceeds the initial 256-row decode/verify allocation.
+            rt->sync();
+            release((size_t)scratch_rows);
         }
-
-        d_tok_ids = rt->alloc_device((size_t)cap * sizeof(int32_t));
-        const int need_tok_cap = std::max(opt.max_seq_len, cap);
-        if (!h_tok_ids || h_tok_ids_cap < need_tok_cap) {
-            if (h_tok_ids) rt->free_host(h_tok_ids);
-            h_tok_ids = static_cast<int*>(rt->alloc_host((size_t)need_tok_cap * sizeof(int32_t)));
-            h_tok_ids_cap = need_tok_cap;
-        }
-        d_res     = rt->alloc_device((size_t)cap * (size_t)D * sizeof(uint16_t));
-        d_h       = rt->alloc_device((size_t)cap * (size_t)D * sizeof(uint16_t));
-        d_q       = rt->alloc_device((size_t)cap * (size_t)Q * sizeof(uint16_t));
-        d_k       = rt->alloc_device((size_t)cap * (size_t)KV * sizeof(uint16_t));
-        d_v       = rt->alloc_device((size_t)cap * (size_t)KV * sizeof(uint16_t));
-        d_gate    = rt->alloc_device((size_t)cap * (size_t)Q * sizeof(uint16_t));
-        d_qkvg    = rt->alloc_device((size_t)cap * (size_t)(2 * Q + 2 * KV) * sizeof(uint16_t));
-        d_attn_o  = rt->alloc_device((size_t)cap * (size_t)Q * sizeof(uint16_t));
-        d_sub_out = rt->alloc_device((size_t)cap * (size_t)D * sizeof(uint16_t));
-        d_mlp_g   = rt->alloc_device((size_t)cap * (size_t)(2 * I) * sizeof(uint16_t));
-        d_mlp_u   = static_cast<uint8_t*>(d_mlp_g) + (size_t)cap * (size_t)I * sizeof(uint16_t);
-        d_mlp_act = rt->alloc_device((size_t)cap * (size_t)I * sizeof(uint16_t));
-        d_xi8     = rt->alloc_device((size_t)cap * (size_t)max_k * sizeof(int8_t));
-        d_xsc     = rt->alloc_device((size_t)cap * sizeof(uint16_t));
-        d_xgsum   = rt->alloc_device((size_t)cap * (size_t)(max_k / 256 + 1) * sizeof(float));
-        if (!d_q4_strip) d_q4_strip = rt->alloc_device(q4_strip_cap_bytes, 64);
-        if (!d_skv_m) {
-            skv_cap_rows = (slots > 1) ? std::max({kMaxVerify, slots, 32}) : kMaxVerify;
-            const size_t skv_n = (size_t)skv_cap_rows * (size_t)hq_local * (size_t)kMaxSkvSplits;
-            d_skv_m = rt->alloc_device(skv_n * sizeof(float));
-            d_skv_l = rt->alloc_device(skv_n * sizeof(float));
-            d_skv_o = rt->alloc_device(skv_n * 128ULL * sizeof(float));
-        }
-        if (exl3_ready) {
-            const size_t need_a = (size_t)cap * (size_t)max_k * sizeof(uint16_t);
-            if (need_a > exl3_a_f16_bytes) {
-                if (d_exl3_a_f16) rt->free_device(d_exl3_a_f16, exl3_a_f16_bytes);
-                d_exl3_a_f16 = rt->alloc_device(need_a);
-                exl3_a_f16_bytes = need_a;
-            }
-            if (exl3_dp_enabled) {
-                if (!exl3_dp_scratch.strip) exl3_dp_scratch.strip = rt->alloc_device(exl3_dp_scratch_bytes(), 64);
-                exl3_dp_scratch.a_f16 = d_exl3_a_f16;
-                exl3_dp_scratch.a_i8  = d_xi8;
-                exl3_dp_scratch.sx    = rt->alloc_device((size_t)(max_k / 128 + 1) * (size_t)cap * sizeof(float));
-                exl3_dp_scratch.xhat  = rt->alloc_device((size_t)cap * sizeof(float));
-            }
+        try {
+            alloc_scratch_rows(cap, max_k, fused_qkvg, xi8_bytes((size_t)cap));
+        } catch (...) { // out of VRAM: leave no half-sized set behind, so that a smaller request still runs
+            release((size_t)cap);
+            throw;
         }
         scratch_rows = cap;
-
-        if (df.loaded && cap > df.max_tap_rows) {
-            for (int t = 0; t < n_taps; ++t) {
-                if (df.d_taps[t]) {
-                    rt->free_device(df.d_taps[t], (size_t)df.max_tap_rows * (size_t)D * sizeof(uint16_t));
-                }
-                df.d_taps[t] = rt->alloc_device((size_t)cap * (size_t)D * sizeof(uint16_t));
-            }
-            df.max_tap_rows = cap;
-        }
     }
 
     void ensure_batch_scratch(int need_rows) {
@@ -1717,8 +1838,10 @@ struct MuseGlimmerModel::Impl {
             }
             if (!use_dec && exl3_dp_enabled) {
                 const Exl3DpPath dp = exl3_dp_choose(exl3_prefill_dtype, /*auto_int8=*/true,
-                                                     part.bits2, M, part.N, part.K);
+                                                     part.bits2, M, part.N, part.K, /*is_lm_head=*/false,
+                                                     exl3_dp_min_rows_i8(exl3_dp.cores));
                 if (dp != Exl3DpPath::Legacy) {
+                    if (dp == Exl3DpPath::StripFp16) ensure_exl3_a_f16((size_t)M * (size_t)part.K * sizeof(uint16_t));
                     Exl3DpPart dpp;
                     dpp.x = x; dpp.suh = part.suh; dpp.w_pack = part.w_pack; dpp.svh = part.svh; dpp.out = y;
                     dpp.M = M; dpp.N = part.N; dpp.K = part.K; dpp.bits2 = part.bits2;
@@ -1727,6 +1850,7 @@ struct MuseGlimmerModel::Impl {
                     continue;
                 }
             }
+            ensure_exl3_a_f16((size_t)M * (size_t)part.K * sizeof(uint16_t));
             rt->launch(k_exl3_in_f16, (uint32_t)(part.K / 128), (uint32_t)M, 1u, 16u, 1u, 1u,
                        x, part.suh, d_exl3_a_f16, M, part.K);
             if (use_dec) {
@@ -1743,25 +1867,27 @@ struct MuseGlimmerModel::Impl {
     }
 
     // L2-Strip Dequant-Once helper for FRACTIONAL_Q4 exact QAT INT8 (367 TOPS, M > xmx_m32_max).
-    // Dynamically scales strip size against A_i8 bytes within SKU L2 budget and uses 64x128 mg_dp_gemm_i8_sm for small-M/narrow strips.
+    // muse_q4_strip_columns() picks the strip width that fills whole rounds of work-groups on this GPU.
     void launch_q4_l2strip_bf16(const MuseLinear& lin, void* x, void* y, int M, bool reuse_act) {
+        if (!d_q4_strip) d_q4_strip = rt->alloc_device(q4_strip_cap_bytes, 64);
         const int K = lin.K;
         const int N = lin.N;
         if (!reuse_act) {
             rt->launch(k_act_quant_i8, (uint32_t)M, 1, 1, 256, 1, 1,
                        x, d_xi8, d_xsc, d_xgsum, M, K);
         }
-        const size_t a_i8_bytes = (size_t)M * (size_t)K;
-        const size_t avail = (q4_l2_target_bytes > a_i8_bytes) ? (q4_l2_target_bytes - a_i8_bytes) : q4_strip_min_bytes;
-        const size_t strip_budget = std::max(q4_strip_min_bytes, std::min(q4_strip_cap_bytes, avail));
-        int strip_n = (int)(strip_budget / (size_t)K);
-        strip_n = std::max(128, (strip_n / 128) * 128);
+        const int strip_n = muse_q4_strip_columns(M, N, K, gpu_xe_cores, q4_strip_cap_bytes);
         const uint32_t gy_dq = (uint32_t)(K / 256);
         for (int nb = 0; nb < N; nb += strip_n) {
             const int nc = std::min(strip_n, N - nb);
-            rt->launch(k_q4_strip_dequant_i8, ceil_div_u32(nc, 64), gy_dq, 1, 64, 1, 1,
-                       lin.w_dev, d_q4_strip, nb, nc, K);
-            if (M <= 768 && nc <= 768) {
+            if (lin.q4_t16) {
+                rt->launch(k_q4_t16_strip_dequant_i8, ceil_div_u32(nc, 64), gy_dq, 1, 64, 1, 1,
+                           lin.w_dev, d_q4_strip, nb, nc, K);
+            } else {
+                rt->launch(k_q4_strip_dequant_i8, ceil_div_u32(nc, 64), gy_dq, 1, 64, 1, 1,
+                           lin.w_dev, d_q4_strip, nb, nc, K);
+            }
+            if (muse_q4_strip_small_groups(M, nc, gpu_xe_cores)) {
                 rt->launch(k_dp_gemm_i8_sm, ceil_div_u32(nc, 128), ceil_div_u32(M, 64), 1, 128, 1, 1,
                            d_xi8, d_xsc, d_xgsum, d_q4_strip, lin.sc_dev, lin.off_dev, y, M, nc, K, N, nb);
             } else {
@@ -1801,6 +1927,8 @@ struct MuseGlimmerModel::Impl {
     //   M == 1   -> mg_q4_gemv_2r_i8_bf16 (2 rows/SG, ~95-98% MBU, exact int32 group dot)
     //   M = 2..16-> mg_q4_xmx_m16_i8_bf16 (1-launch 128-GRF register-unpack XMX, 0 SLM, 0-ULP exact with M=1!)
     //   M > 16   -> 16 MiB L2-Strip exact QAT INT8 mg_dp_gemm_i8
+    // Tiled weights (lin.q4_t16, single slot) take mg_q4_t16_gemv_i8_bf16 (M = 1), mg_q4_t16_xmx_m8x2_i8_bf16 (M <= 16),
+    // mg_q4_t16_xmx_m16_i8_bf16 (M <= xmx_m32_max) and the tiled strip dequant above that: same integer dots, same FP32 order, same output bits.
     void launch_linear_bf16(const MuseLinear& lin, void* x, void* y, int M,
                             int layer_idx, const char* prof_name,
                             bool reuse_act_i8 = false, bool allow_xmx = true) {
@@ -1811,7 +1939,26 @@ struct MuseGlimmerModel::Impl {
             if (lin.fmt == MuseQuantFormat::EXL3_MUL1) {
                 launch_exl3_linear_bf16(lin, x, y, M, allow_xmx);
             } else if (lin.fmt == MuseQuantFormat::FRACTIONAL_Q4) {
-                if (!use_xmx_bf16 && !use_bf16_act && (K % 256) == 0 && (N % 16) == 0) {
+                if (lin.q4_t16) {
+                    if (M > xmx_m32_max) {
+                        launch_q4_l2strip_bf16(lin, x, y, M, reuse_act_i8);
+                        return;
+                    }
+                    if (!reuse_act_i8) {
+                        rt->launch(k_act_quant_i8, (uint32_t)M, 1, 1, 256, 1, 1,
+                                   x, d_xi8, d_xsc, d_xgsum, M, K);
+                    }
+                    if (M == 1 && K <= 32768) {
+                        rt->launch(k_q4_t16_gemv_i8_bf16, ceil_div_u32(N, 16), 1, 1, 128, 1, 1,
+                                   d_xi8, d_xsc, d_xgsum, lin.w_dev, lin.sc_dev, lin.off_dev, y, M, K, N);
+                    } else if (M > 16) {
+                        rt->launch(k_q4_t16_xmx_m16_i8_bf16, ceil_div_u32(N, 64), ceil_div_u32(M, 16), 1, 64, 1, 1,
+                                   d_xi8, d_xsc, d_xgsum, lin.w_dev, lin.sc_dev, lin.off_dev, y, M, K, N);
+                    } else {
+                        rt->launch(k_q4_t16_xmx_m8x2_i8_bf16, ceil_div_u32(N, 32), 1, 1, 64, 1, 1,
+                                   d_xi8, d_xsc, d_xgsum, lin.w_dev, lin.sc_dev, lin.off_dev, y, M, K, N);
+                    }
+                } else if (!use_xmx_bf16 && !use_bf16_act && (K % 256) == 0 && (N % 16) == 0) {
                     if (M == 1) {
                         if (!reuse_act_i8) {
                             rt->launch(k_act_quant_i8, 1, 1, 1, 256, 1, 1,
@@ -1958,6 +2105,7 @@ struct MuseGlimmerModel::Impl {
                                    d_exl3_a_f16, exl3_sk.pair_asum, part.w_pack, part.svh, dst_ptr, nm, part.N, part.K, 1);
                     }
                 } else {
+                    ensure_exl3_a_f16((size_t)M * (size_t)part.K * sizeof(uint16_t));
                     rt->launch(k_exl3_in_f16, (uint32_t)(part.K / 128), (uint32_t)M, 1u, 16u, 1u, 1u,
                                x, part.suh, d_exl3_a_f16, M, part.K);
                     for (int r0 = 0; r0 < M; r0 += 16) {
@@ -1971,14 +2119,153 @@ struct MuseGlimmerModel::Impl {
                     }
                 }
                 if (raw_dst != logits_out || out_mult != 1.0f || softcap > 0.0f) {
+                    if (lora_lmhead.active() && lora_lmhead_scale != 0.0f) {
+                        launch_lora_lmhead(x, raw_dst, M, part.N);
+                    }
                     rt->launch(k_logit_scale_softcap_f32, ceil_div_u32(N, 256), (uint32_t)M, 1u, 256u, 1u, 1u,
                                raw_dst, logits_out, M, N, part.N, out_mult, softcap);
+                } else if (lora_lmhead.active() && lora_lmhead_scale != 0.0f) {
+                    launch_lora_lmhead(x, logits_out, M, N);
                 }
             } else {
                 rt->launch(k_bf16_gemv_f32, ceil_div_u32(N, 8), 1, 1, 128, 1, 1,
                            x, lm_head.w_dev, logits_out, M, K, N, out_mult, softcap);
             }
+            if (lm_head.fmt != MuseQuantFormat::EXL3_MUL1 && lora_lmhead.active() && lora_lmhead_scale != 0.0f) {
+                launch_lora_lmhead(x, logits_out, M, N);
+            }
         });
+    }
+
+    void ensure_lora_scratch(int M) {
+        if (lora_max_rank <= 0 || M <= lora_h_cap_rows) return;
+        const int cap = std::max(M, std::max(64, lora_h_cap_rows * 2));
+        if (d_lora_h != nullptr) {
+            rt->sync();
+            rt->free_device(d_lora_h, (size_t)lora_h_cap_rows * (size_t)lora_max_rank * sizeof(float));
+        }
+        d_lora_h = rt->alloc_device((size_t)cap * (size_t)lora_max_rank * sizeof(float));
+        lora_h_cap_rows = cap;
+    }
+
+    void launch_lora_apply(const MuseLayerWeights::LoraDevProj& proj, const void* x, void* dst,
+                           int M, int dst_stride, int col_offset, float scale) {
+        if (!proj.active() || scale == 0.0f) return;
+        ensure_lora_scratch(M);
+        if (k_lora_a_proj_m8 != nullptr) {
+            rt->launch(k_lora_a_proj_m8, (uint32_t)proj.rank, (uint32_t)((M + 7) / 8), 1u, 64u, 1u, 1u,
+                       x, proj.a, d_lora_h, M, proj.in_dim, proj.rank);
+        } else {
+            rt->launch(k_lora_a_proj, (uint32_t)proj.rank, (uint32_t)M, 1u, 16u, 1u, 1u,
+                       x, proj.a, d_lora_h, M, proj.in_dim, proj.rank);
+        }
+        if (k_lora_b_add_bt_m8 != nullptr) {
+            rt->launch(k_lora_b_add_bt_m8, (uint32_t)((proj.out_dim + 255) / 256), (uint32_t)((M + 7) / 8), 1u, 256u, 1u, 1u,
+                       dst, proj.bt, d_lora_h, M, dst_stride, col_offset, proj.out_dim, proj.rank, scale);
+        } else {
+            rt->launch(k_lora_b_add, (uint32_t)((proj.out_dim + 255) / 256), (uint32_t)M, 1u, 256u, 1u, 1u,
+                       dst, proj.bt, d_lora_h, M, dst_stride, col_offset, proj.out_dim, proj.rank, scale);
+        }
+    }
+
+    void launch_lora_lmhead(const void* x, void* logits_f32, int M, int logit_stride) {
+        if (!lora_lmhead.active() || lora_lmhead_scale == 0.0f) return;
+        ensure_lora_scratch(M);
+        if (k_lora_a_proj_m8 != nullptr) {
+            rt->launch(k_lora_a_proj_m8, (uint32_t)lora_lmhead.rank, (uint32_t)((M + 7) / 8), 1u, 64u, 1u, 1u,
+                       x, lora_lmhead.a, d_lora_h, M, lora_lmhead.in_dim, lora_lmhead.rank);
+        } else {
+            rt->launch(k_lora_a_proj, (uint32_t)lora_lmhead.rank, (uint32_t)M, 1u, 16u, 1u, 1u,
+                       x, lora_lmhead.a, d_lora_h, M, lora_lmhead.in_dim, lora_lmhead.rank);
+        }
+        if (logit_stride == lora_lmhead.out_dim) {
+            rt->launch(k_lora_lmh_add, (uint32_t)((lora_lmhead.out_dim + 255) / 256), (uint32_t)M, 1u, 256u, 1u, 1u,
+                       logits_f32, lora_lmhead.bt, d_lora_h, M, lora_lmhead.out_dim, lora_lmhead.rank, lora_lmhead_scale);
+        } else {
+            for (int r = 0; r < M; ++r) {
+                auto* dst_r = static_cast<float*>(logits_f32) + (size_t)r * (size_t)logit_stride;
+                auto* h_r = static_cast<float*>(d_lora_h) + (size_t)r * (size_t)lora_lmhead.rank;
+                rt->launch(k_lora_lmh_add, (uint32_t)((lora_lmhead.out_dim + 255) / 256), 1u, 1u, 256u, 1u, 1u,
+                           dst_r, lora_lmhead.bt, h_r, 1, lora_lmhead.out_dim, lora_lmhead.rank, lora_lmhead_scale);
+            }
+        }
+    }
+
+    void load_lora_adapter_if_requested() {
+        const char* lora_dir_env = std::getenv("XE_LORA");
+        if (!lora_dir_env || lora_dir_env[0] == '\0') return;
+        if (opt.tp_size > 1 || lb != 0 || le != cfg.num_hidden_layers) {
+            throw std::runtime_error("Fail-closed: MuseGlimmer --lora currently supports single GPU only");
+        }
+        float user_scale = 1.0f;
+        if (const char* sc_env = std::getenv("XE_LORA_SCALE")) {
+            if (sc_env[0] != '\0') user_scale = std::stof(sc_env);
+        }
+        MuseLoraModelSpec spec;
+        spec.hidden_size = cfg.hidden_size;
+        spec.num_layers = cfg.num_hidden_layers;
+        spec.num_heads = cfg.num_attention_heads;
+        spec.num_kv_heads = cfg.num_key_value_heads;
+        spec.head_dim = cfg.head_dim;
+        spec.intermediate_size = cfg.intermediate_size;
+        spec.vocab_size = cfg.vocab_size;
+
+        const MuseLoraAdapter adapter = load_muse_lora_adapter(lora_dir_env, spec, user_scale);
+        mod_q4_lora = rt->load_module(opt.kernel_dir, "qwen4_ops",
+                                      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread");
+        k_lora_a_proj      = rt->try_get_kernel(mod_q4_lora, "q4_lora_a_proj_bf16_f32");
+        k_lora_a_proj_m8   = rt->try_get_kernel(mod_q4_lora, "q4_lora_a_proj_m8_bf16_f32");
+        k_lora_b_add       = rt->try_get_kernel(mod_q4_lora, "q4_lora_b_add_f32_bf16");
+        k_lora_b_add_bt_m8 = rt->try_get_kernel(mod_q4_lora, "q4_lora_b_add_bt_m8_f32_bf16");
+        k_lora_lmh_add     = rt->try_get_kernel(mod_q4_lora, "q4_lora_lmhead_add_f32");
+        if ((!k_lora_a_proj_m8 && !k_lora_a_proj) || (!k_lora_b_add_bt_m8 && !k_lora_b_add)) {
+            throw std::runtime_error("Fail-closed: --lora needs q4_lora_* kernels in qwen4_ops");
+        }
+        if (adapter.has_lm_head && !k_lora_lmh_add) {
+            throw std::runtime_error("Fail-closed: --lora with lm_head needs q4_lora_lmhead_add_f32 in qwen4_ops");
+        }
+        lora_max_rank = adapter.rank;
+        size_t lora_bytes = 0;
+        L0Runtime::DmaUnwindGuard guard(*rt);
+        std::vector<std::vector<float>> bt_hold;
+        bt_hold.reserve(adapter.projections.size() + (adapter.has_lm_head ? 1u : 0u));
+        for (const auto& p : adapter.projections) {
+            auto& lw = layers[(size_t)(p.layer - lb)];
+            auto& dst = lw.lora[(size_t)muse_lora_module_index(p.module)];
+            const size_t ab = p.a.size() * sizeof(float);
+            const size_t bb = p.b.size() * sizeof(float);
+            dst.a = rt->alloc_device(ab);
+            dst.bt = rt->alloc_device(bb);
+            dst.rank = p.rank;
+            dst.in_dim = p.in_dim;
+            dst.out_dim = p.out_dim;
+            bt_hold.push_back(qwen4_lora_transpose_b(p.b, p.out_dim, p.rank));
+            rt->h2d(dst.a, p.a.data(), ab); // h2d-batch-synced
+            rt->h2d(dst.bt, bt_hold.back().data(), bb); // h2d-batch-synced
+            lw.lora_scale = adapter.scale;
+            lora_bytes += ab + bb;
+        }
+        if (adapter.has_lm_head) {
+            const auto& p = adapter.lm_head;
+            const size_t ab = p.a.size() * sizeof(float);
+            const size_t bb = p.b.size() * sizeof(float);
+            lora_lmhead.a = rt->alloc_device(ab);
+            lora_lmhead.bt = rt->alloc_device(bb);
+            lora_lmhead.rank = p.rank;
+            lora_lmhead.in_dim = p.in_dim;
+            lora_lmhead.out_dim = p.out_dim;
+            lora_lmhead_scale = adapter.scale;
+            bt_hold.push_back(qwen4_lora_transpose_b(p.b, p.out_dim, p.rank));
+            rt->h2d(lora_lmhead.a, p.a.data(), ab); // h2d-batch-synced
+            rt->h2d(lora_lmhead.bt, bt_hold.back().data(), bb); // h2d-batch-synced
+            lora_bytes += ab + bb;
+        }
+        rt->sync();
+        weight_vram_bytes += lora_bytes;
+        std::fprintf(stderr, "[MuseLora] Loaded PEFT LoRA from %s (r=%d, alpha=%.1f, scale=%.4f, projs=%zu, lm_head=%s, %.2f MiB VRAM)\n",
+                     lora_dir_env, adapter.rank, adapter.lora_alpha, adapter.scale,
+                     adapter.projections.size(), adapter.has_lm_head ? "yes" : "no",
+                     (double)lora_bytes / (1024.0 * 1024.0));
     }
 
     // 2-stage parallel GPU Top-64 across all Xe-cores (32 partitions -> ~22 us vs 691 us single-WG!).
@@ -2164,6 +2451,8 @@ struct MuseGlimmerModel::Impl {
             lw.fused_mlp_gu = try_fuse_mlp_gu_linear(*rt, lw.mlp_gate, lw.mlp_up, lw.mlp_gu);
             lw.mlp_down = load_muse_linear(*rt, st, stream, lp + "mlp.down_proj", cfg.quant_format,
                                            D, I, 0, D, inter_off, inter_local, weight_vram_bytes, ec);
+            tile_q4_linears({&lw.q_proj, &lw.k_proj, &lw.v_proj, &lw.gate_proj, &lw.qkvg_proj, &lw.o_proj,
+                             &lw.mlp_gate, &lw.mlp_up, &lw.mlp_gu, &lw.mlp_down});
 
             // Allocate KV cache (contiguous across slots; slot 0 sits at offset 0)
             if (!lw.is_global) {
@@ -2230,6 +2519,20 @@ struct MuseGlimmerModel::Impl {
             }
         }
         st.drop_pages();
+        load_lora_adapter_if_requested();
+    }
+
+    // Every device buffer that holds linear global KV (row = position), with its bytes per row.
+    template <typename F> void for_each_global_kv(F&& f) const {
+        const size_t vals = (size_t)hkv_local * (size_t)cfg.head_dim;
+        for (const auto& lw : layers) {
+            if (!lw.is_global) continue;
+            const size_t kv_b = lw.kv_q4 ? vals / 2 : vals * sizeof(uint16_t);
+            f(lw.k_cache, kv_b);
+            f(lw.v_cache, kv_b);
+            if (!lw.kv_q4) continue;
+            for (void* sc : {lw.k_sc, lw.k_off, lw.v_sc, lw.v_off}) f(sc, vals / 32 * sizeof(uint16_t));
+        }
     }
 
     void load_dflash_assistant(const std::string& draft_dir) {
@@ -2289,6 +2592,7 @@ struct MuseGlimmerModel::Impl {
         const std::string fc_base = resolve_base({"fc", "model.fc", "encoder.fc"});
         df.fc = load_muse_linear(*rt, st, stream, fc_base, df.cfg.quant_format,
                                  D, n_taps * D, 0, D, 0, n_taps * D, weight_vram_bytes, df_ec);
+        tile_q4_linears({&df.fc});
 
         const TensorView* tv_hn = find_any_tensor(st, {"hidden_norm.weight", "model.hidden_norm.weight", "encoder.output_norm_enc.weight"});
         const TensorView* tv_fn = find_any_tensor(st, {"norm.weight", "model.norm.weight"});
@@ -2357,6 +2661,8 @@ struct MuseGlimmerModel::Impl {
             dl.fused_mlp_gu = try_fuse_mlp_gu_linear(*rt, dl.mlp_gate, dl.mlp_up, dl.mlp_gu);
             dl.mlp_down = load_muse_linear(*rt, st, stream, lp + "mlp.down_proj", df.cfg.quant_format,
                                            D, I, 0, D, 0, I, weight_vram_bytes, df_ec);
+            tile_q4_linears({&dl.q_proj, &dl.k_proj, &dl.v_proj, &dl.qkv_proj, &dl.o_proj,
+                             &dl.mlp_gate, &dl.mlp_up, &dl.mlp_gu, &dl.mlp_down});
 
             const size_t kv_b = slots * (size_t)df.ring_cap * (size_t)Hkv * (size_t)HD * sizeof(uint16_t);
             dl.k_cache = rt->alloc_device(kv_b);
@@ -2569,6 +2875,13 @@ struct MuseGlimmerModel::Impl {
             // 1. Attention Q/K/V/Gate projections (ONE shared matmul across ALL active slots!)
             if (lw.fused_qkvg) {
                 launch_linear_bf16(lw.qkvg_proj, d_h, d_qkvg, M, l, "qkvg_proj", h_i8_valid, target_allow_xmx);
+                if (lw.lora_scale != 0.0f) {
+                    const int kv_dim = hkv_local * HD;
+                    launch_lora_apply(lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::QProj)],        d_h, d_qkvg, M, qkvg_stride, 0,              lw.lora_scale);
+                    launch_lora_apply(lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::KProj)],        d_h, d_qkvg, M, qkvg_stride, q_dim,          lw.lora_scale);
+                    launch_lora_apply(lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::VProj)],        d_h, d_qkvg, M, qkvg_stride, q_dim + kv_dim, lw.lora_scale);
+                    launch_lora_apply(lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::AttnGateProj)], d_h, d_qkvg, M, qkvg_stride, gate_off,       lw.lora_scale);
+                }
                 h_i8_valid = false;
             } else {
                 const bool share_qkvg = (lw.q_proj.fmt == MuseQuantFormat::FRACTIONAL_Q4) && !use_xmx_bf16 &&
@@ -2609,6 +2922,13 @@ struct MuseGlimmerModel::Impl {
                 }
                 if (!did_qg_pair) {
                     launch_linear_bf16(lw.gate_proj, d_h, d_gate, M, l, "gate_proj", share_qkvg, target_allow_xmx);
+                }
+                if (lw.lora_scale != 0.0f) {
+                    const int kv_dim = hkv_local * HD;
+                    launch_lora_apply(lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::QProj)],        d_h, d_q,    M, q_dim,  0, lw.lora_scale);
+                    launch_lora_apply(lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::KProj)],        d_h, d_k,    M, kv_dim, 0, lw.lora_scale);
+                    launch_lora_apply(lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::VProj)],        d_h, d_v,    M, kv_dim, 0, lw.lora_scale);
+                    launch_lora_apply(lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::AttnGateProj)], d_h, d_gate, M, q_dim,  0, lw.lora_scale);
                 }
                 h_i8_valid = false;
             }
@@ -2749,7 +3069,16 @@ struct MuseGlimmerModel::Impl {
                 }
 
                 if (lw.kv_q4) {
-                    if (M == 1) {
+                    if (M <= kMaxVerify && use_xmx_verify_attn_q4) {
+                        // Both work-group shapes give the same bytes per row, so M=1 matches any verify batch.
+                        const bool r16 = M > 8;
+                        rt->launch(r16 ? k_gqa_splitkv_q4_xmx_r16 : k_gqa_splitkv_q4_xmx, ceil_div_u32(M, r16 ? 16 : 8),
+                                   (uint32_t)hkv_local, (uint32_t)n_splits, r16 ? 512u : 256u, 1, 1,
+                                   d_q, kc, ks, ko, vc, vs, vo,
+                                   d_skv_m, d_skv_l, d_skv_o, M, hq_local, hkv_local, sp_pos, attn_scale, n_splits);
+                        rt->launch(k_gqa_splitkv_s2, (uint32_t)hq_local, (uint32_t)M, 1, 16, 1, 1,
+                                   d_skv_m, d_skv_l, d_skv_o, d_attn_o, M, hq_local, n_splits);
+                    } else if (M == 1) {
                         rt->launch(k_gqa_splitkv_s1_q4, (uint32_t)hkv_local, (uint32_t)n_splits, 1u, 256, 1, 1,
                                    d_q, kc, ks, ko, vc, vs, vo,
                                    d_skv_m, d_skv_l, d_skv_o, 1, hq_local, hkv_local, sp_pos, attn_scale, n_splits);
@@ -2762,7 +3091,9 @@ struct MuseGlimmerModel::Impl {
                         rt->launch(k_gqa_splitkv_s2, (uint32_t)hq_local, (uint32_t)M, 1, 16, 1, 1,
                                    d_skv_m, d_skv_l, d_skv_o, d_attn_o, M, hq_local, n_splits);
                     } else {
-                        rt->launch(k_gqa_prefill_q4_xmx, ceil_div_u32(M, 8), (uint32_t)hkv_local, 1, 256, 1, 1,
+                        const bool r16 = k_gqa_prefill_q4_xmx_r16 != nullptr;
+                        rt->launch(r16 ? k_gqa_prefill_q4_xmx_r16 : k_gqa_prefill_q4_xmx, ceil_div_u32(M, r16 ? 16 : 8),
+                                   (uint32_t)hkv_local, 1, r16 ? 512u : 256u, 1, 1,
                                    d_q, kc, ks, ko, vc, vs, vo, d_attn_o,
                                    M, hq_local, hkv_local, sp_pos, attn_scale);
                     }
@@ -2800,6 +3131,9 @@ struct MuseGlimmerModel::Impl {
                            d_attn_o, d_gate, q_elems);
             }
             launch_linear_bf16(lw.o_proj, d_attn_o, d_sub_out, M, l, "o_proj", false, target_allow_xmx);
+            if (lw.lora_scale != 0.0f) {
+                launch_lora_apply(lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::OProj)], d_attn_o, d_sub_out, M, D, 0, lw.lora_scale);
+            }
             if (opt.tp_size > 1) tp2_allreduce_inplace(d_sub_out, M, D);
 
             // 5. Fused sandwich norm (+ L1-hot INT8 act_quant when MLP uses exact QAT INT8!)
@@ -2822,10 +3156,15 @@ struct MuseGlimmerModel::Impl {
             // 6. SwiGLU MLP: load-time fused [mlp_gate | mlp_up] + fused split-SwiGLU+act_quant -> mlp_down (0-ULP ndiff=0!)
             if (lw.fused_mlp_gu) {
                 launch_linear_bf16(lw.mlp_gu, d_h, d_mlp_g, M, l, "mlp_gu", h_i8_valid, target_allow_xmx);
+                if (lw.lora_scale != 0.0f) {
+                    launch_lora_apply(lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::MlpGateProj)], d_h, d_mlp_g, M, 2 * inter_local, 0,           lw.lora_scale);
+                    launch_lora_apply(lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::MlpUpProj)],   d_h, d_mlp_g, M, 2 * inter_local, inter_local, lw.lora_scale);
+                }
                 h_i8_valid = false;
                 const bool down_q4_i8 = !use_xmx_bf16 && !use_bf16_act &&
                                         lw.mlp_down.fmt == MuseQuantFormat::FRACTIONAL_Q4 &&
-                                        (inter_local % 256) == 0 && (D % 16) == 0;
+                                        (inter_local % 256) == 0 && (D % 16) == 0 &&
+                                        !(lw.lora_scale != 0.0f && lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::MlpDownProj)].active());
                 if (down_q4_i8) {
                     rt->launch((k_silu_mul_split_quant_i8_slm && M <= 16 && inter_local <= 20480)
                                    ? k_silu_mul_split_quant_i8_slm : k_silu_mul_split_quant_i8,
@@ -2860,8 +3199,14 @@ struct MuseGlimmerModel::Impl {
                     launch_linear_bf16(lw.mlp_gate, d_h, d_mlp_g, M, l, "mlp_gate", next_mlp_i8, target_allow_xmx);
                     launch_linear_bf16(lw.mlp_up,   d_h, d_mlp_u, M, l, "mlp_up",   next_mlp_i8, target_allow_xmx);
                 }
+                if (lw.lora_scale != 0.0f) {
+                    launch_lora_apply(lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::MlpGateProj)], d_h, d_mlp_g, M, inter_local, 0, lw.lora_scale);
+                    launch_lora_apply(lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::MlpUpProj)],   d_h, d_mlp_u, M, inter_local, 0, lw.lora_scale);
+                }
                 h_i8_valid = false;
+                const bool has_down_lora = (lw.lora_scale != 0.0f && lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::MlpDownProj)].active());
                 const bool fused_exl3_down =
+                    !has_down_lora &&
                     (lw.mlp_down.fmt == MuseQuantFormat::EXL3_MUL1) &&
                     target_allow_xmx && (M > 16) && exl3_dp_enabled &&
                     exl3_dp.row_i8_enabled &&
@@ -2870,7 +3215,8 @@ struct MuseGlimmerModel::Impl {
                     lw.mlp_down.exl3_parts[0].K <= 65536 &&
                     exl3_dp_choose(exl3_prefill_dtype, /*auto_int8=*/true,
                                    lw.mlp_down.exl3_parts[0].bits2, M,
-                                   lw.mlp_down.exl3_parts[0].N, lw.mlp_down.exl3_parts[0].K) == Exl3DpPath::StripInt8;
+                                   lw.mlp_down.exl3_parts[0].N, lw.mlp_down.exl3_parts[0].K, /*is_lm_head=*/false,
+                                   exl3_dp_min_rows_i8(exl3_dp.cores)) == Exl3DpPath::StripInt8;
                 if (fused_exl3_down) {
                     const auto& part = lw.mlp_down.exl3_parts[0];
                     rt->ts_project(M, l, "mlp_down", [&] { return lw.mlp_down.weight_bytes; }, [&] {
@@ -2893,7 +3239,7 @@ struct MuseGlimmerModel::Impl {
                     });
                 } else {
                     bool did_silu_down = false;
-                    if (M <= 16 && lw.mlp_down.fmt == MuseQuantFormat::EXL3_MUL1 &&
+                    if (!has_down_lora && M <= 16 && lw.mlp_down.fmt == MuseQuantFormat::EXL3_MUL1 &&
                         lw.mlp_down.exl3_parts.size() == 1 && lw.mlp_down.exl3_parts[0].bits2 == 8) {
                         rt->ts_project(M, l, "mlp_down", [&] { return lw.mlp_down.weight_bytes; }, [&] {
                             did_silu_down = exl3_silu_down_b8_launch(*rt, exl3_sk, lw.mlp_down.exl3_parts[0],
@@ -2908,6 +3254,9 @@ struct MuseGlimmerModel::Impl {
                         launch_linear_bf16(lw.mlp_down, d_mlp_act, d_sub_out, M, l, "mlp_down", false, target_allow_xmx);
                     }
                 }
+            }
+            if (lw.lora_scale != 0.0f) {
+                launch_lora_apply(lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::MlpDownProj)], d_mlp_act, d_sub_out, M, D, 0, lw.lora_scale);
             }
             if (opt.tp_size > 1) tp2_allreduce_inplace(d_sub_out, M, D);
 
@@ -3449,7 +3798,8 @@ struct MuseGlimmerModel::Impl {
                                std::vector<int32_t>& out_drafts,
                                const SamplingParams* sp, Sampler* sampler,
                                std::vector<std::vector<int>>* out_q_ids,
-                               std::vector<std::vector<float>>* out_q_probs) {
+                               std::vector<std::vector<float>>* out_q_probs,
+                               std::vector<float>* out_conf = nullptr) {
         const int top_k = std::min(df.cfg.selector_top_k, 64);
         const int rank = df.cfg.selector_rank;
         const int V = df.cfg.vocab_size;
@@ -3479,6 +3829,7 @@ struct MuseGlimmerModel::Impl {
         out_drafts.reserve((size_t)k);
         if (out_q_ids) { out_q_ids->clear(); out_q_ids->reserve((size_t)k); }
         if (out_q_probs) { out_q_probs->clear(); out_q_probs->reserve((size_t)k); }
+        if (out_conf) { out_conf->clear(); out_conf->reserve((size_t)k); }
 
         std::vector<float> ph((size_t)rank);
         std::vector<float> row_scores((size_t)top_k);
@@ -3509,6 +3860,8 @@ struct MuseGlimmerModel::Impl {
                 }
                 row_scores[(size_t)c] = unary[(size_t)e * (size_t)top_k + (size_t)c] + dot;
             }
+
+            if (out_conf) out_conf->push_back(top_prob_t1(row_scores.data(), top_k)); // fixed before the draw below
 
             int chosen = 0;
             if (greedy) {
@@ -4073,6 +4426,45 @@ void MuseGlimmerModel::decode_verify_block(const std::vector<int32_t>& tokens, i
     if (d.slots > 1) d.last = std::move(completed);
 }
 
+uint64_t MuseGlimmerModel::global_kv_row_bytes() const {
+    if (impl_->slots > 1 || impl_->zc) return 0;
+    uint64_t b = 0;
+    impl_->for_each_global_kv([&](void*, size_t row_b) { b += row_b; });
+    return b;
+}
+
+MuseGlimmerModel::GlobalKvRows MuseGlimmerModel::read_global_kv_rows(int first, int last) {
+    if (global_kv_row_bytes() == 0 || first < 0 || last <= first || last > opt_.max_seq_len)
+        throw std::logic_error("MuseGlimmer: invalid global KV row range");
+    GlobalKvRows r;
+    r.first = first;
+    r.last = last;
+    const size_t n = (size_t)(last - first);
+    r.data.reset(new uint8_t[n * global_kv_row_bytes()]);
+    uint8_t* dst = r.data.get();
+    L0Runtime::DmaUnwindGuard guard(*rt_);
+    impl_->for_each_global_kv([&](void* buf, size_t row_b) {
+        rt_->d2h(dst, static_cast<const uint8_t*>(buf) + (size_t)first * row_b, n * row_b);
+        dst += n * row_b;
+    });
+    rt_->sync();
+    return r;
+}
+
+void MuseGlimmerModel::write_global_kv_rows(const GlobalKvRows& r, int limit) {
+    if (global_kv_row_bytes() == 0 || !r.data) throw std::logic_error("MuseGlimmer: no global KV rows to restore");
+    const size_t n = (size_t)(r.last - r.first);
+    const int last = std::min(r.last, limit);
+    if (last <= r.first) return;
+    const uint8_t* src = r.data.get();
+    L0Runtime::DmaUnwindGuard guard(*rt_);
+    impl_->for_each_global_kv([&](void* buf, size_t row_b) {
+        rt_->h2d(static_cast<uint8_t*>(buf) + (size_t)r.first * row_b, src, (size_t)(last - r.first) * row_b); // h2d-batch-synced
+        src += n * row_b;
+    });
+    rt_->sync();
+}
+
 MuseGlimmerModel::StagePrefixSnap MuseGlimmerModel::capture_prefix_snapshot() {
     if (impl_->slots > 1) throw std::logic_error("batched snapshots unsupported; use capture_slot_prefix_snapshot");
     return capture_slot_prefix_snapshot(0);
@@ -4324,22 +4716,24 @@ int MuseGlimmerModel::dflash_finish_selector(int anchor_tok, int k,
                                              std::vector<int32_t>& out_drafts,
                                              const SamplingParams* sp, Sampler* sampler,
                                              std::vector<std::vector<int>>* out_q_ids,
-                                             std::vector<std::vector<float>>* out_q_probs) {
+                                             std::vector<std::vector<float>>* out_q_probs,
+                                     std::vector<float>* out_conf) {
     return impl_->dflash_finish_selector(anchor_tok, k, merged_unary, mask_hidden,
-                                         out_drafts, sp, sampler, out_q_ids, out_q_probs);
+                                         out_drafts, sp, sampler, out_q_ids, out_q_probs, out_conf);
 }
 
 int MuseGlimmerModel::dflash_propose(int anchor_tok, int anchor_pos, int k, std::vector<int32_t>& out_drafts,
                                      const SamplingParams* sp, Sampler* sampler,
                                      std::vector<std::vector<int>>* out_q_ids,
-                                     std::vector<std::vector<float>>* out_q_probs) {
+                                     std::vector<std::vector<float>>* out_q_probs,
+                                     std::vector<float>* out_conf) {
     std::vector<MuseGlimmerTopKRow> unary;
     std::vector<uint16_t> sel_h;
     {
         MuseDraftTs ts(rt_, "draft_propose");
         impl_->dflash_propose_shard(anchor_tok, anchor_pos, k, unary, sel_h);
     }
-    return impl_->dflash_finish_selector(anchor_tok, k, unary, sel_h, out_drafts, sp, sampler, out_q_ids, out_q_probs);
+    return impl_->dflash_finish_selector(anchor_tok, k, unary, sel_h, out_drafts, sp, sampler, out_q_ids, out_q_probs, out_conf);
 }
 
 std::string MuseGlimmerModel::dflash_stats() const {
@@ -5062,7 +5456,8 @@ void MuseGlimmerPipeline::dflash_ingest_committed(int pos0, int n_rows, int row_
 int MuseGlimmerPipeline::dflash_propose(int anchor_tok, int anchor_pos, int k, std::vector<int32_t>& out_drafts,
                                         const SamplingParams* sp, Sampler* sampler,
                                         std::vector<std::vector<int>>* out_q_ids,
-                                        std::vector<std::vector<float>>* out_q_probs) {
+                                        std::vector<std::vector<float>>* out_q_probs,
+                                        std::vector<float>* out_conf) {
     if (!has_dflash() || k <= 0) return 0;
     const int k_clamped = std::min(k, std::min(dflash_max_k(), max_seq_len() - anchor_pos - 2));
     if (k_clamped <= 0) return 0;
@@ -5076,20 +5471,34 @@ int MuseGlimmerPipeline::dflash_propose(int anchor_tok, int anchor_pos, int k, s
         std::vector<MuseGlimmerTopKRow> merged((size_t)k_clamped);
         for (int e = 0; e < k_clamped; ++e) merged[(size_t)e] = merge_tp2_topk_row(u0[(size_t)e], u1[(size_t)e]);
         return stages_[0]->dflash_finish_selector(anchor_tok, k_clamped, merged, sel_h0,
-                                                  out_drafts, sp, sampler, out_q_ids, out_q_probs);
+                                                  out_drafts, sp, sampler, out_q_ids, out_q_probs, out_conf);
     }
     return stages_.back()->dflash_propose(anchor_tok, anchor_pos, k_clamped, out_drafts,
-                                          sp, sampler, out_q_ids, out_q_probs);
+                                          sp, sampler, out_q_ids, out_q_probs, out_conf);
 }
 
 MuseSpecStepResult MuseGlimmerPipeline::dflash_spec_step(int anchor_tok, int anchor_pos, int k_cap,
                                                          int emitted_so_far, int max_tokens,
                                                          bool stop_on_eos, const std::set<int>& eos_ids,
                                                          const SamplingParams& sp, Sampler& sampler,
-                                                         SpecAdaptiveBackoff& backoff) {
+                                                         SpecAdaptiveBackoff& backoff,
+                                                         MuseSpecPolicy* policy) {
     MuseSpecStepResult res;
     const bool greedy = !sp.needs_cpu_selection();
-    const int k_eff = has_dflash() ? backoff.choose_k(std::min(k_cap, dflash_max_k())) : 0;
+    // Penalties with temperature 0 still pick one argmax per row: propose the argmax chain, verify the penalized row.
+    const bool sample_drafts = sp.temperature > 0.0f;
+    const bool penalized_topk = PenalizedTopK::eligible(sp);
+
+    // 0. A context copy needs no drafter pass, so it also runs while DFlash-2 cools down.
+    std::vector<int32_t> drafts;
+    if (policy && has_dflash()) {
+        const int cap = std::min({MuseGlimmerModel::kMaxVerify - 1, max_tokens - emitted_so_far - 1,
+                                  max_seq_len() - anchor_pos - 2});
+        policy->propose_copy(cap, drafts);
+        res.copied = !drafts.empty();
+    }
+    const int k_eff = res.copied ? (int)drafts.size()
+                    : has_dflash() ? backoff.choose_k(std::min(k_cap, dflash_max_k())) : 0;
 
     // Cooldown or no drafter -> 1-token serial step (bit-exact!)
     if (k_eff <= 0 || anchor_pos + 2 >= max_seq_len()) {
@@ -5105,6 +5514,14 @@ MuseSpecStepResult MuseGlimmerPipeline::dflash_spec_step(int anchor_tok, int anc
                 std::vector<MuseGlimmerTopKRow> rows;
                 forward_topk({anchor_tok}, anchor_pos, false, rows);
                 next_tok = sampler.sample_from_topk(rows[0].val, rows[0].idx, rows[0].count, sp);
+            } else if (penalized_topk) {
+                std::vector<MuseGlimmerTopKRow> rows;
+                forward_topk({anchor_tok}, anchor_pos, false, rows);
+                if (!sampler.sample_penalized_topk(rows[0].val, rows[0].idx, rows[0].count, rows[0].tail_bound, sp, next_tok)) {
+                    std::vector<float> row;
+                    read_last_logits_row(0, row);
+                    next_tok = sampler.sample_one(row.data(), config().vocab_size, sp);
+                }
             } else {
                 std::vector<float> logits;
                 (void)decode_step(anchor_tok, anchor_pos, &logits);
@@ -5122,12 +5539,28 @@ MuseSpecStepResult MuseGlimmerPipeline::dflash_spec_step(int anchor_tok, int anc
     }
 
     // 1. Propose K drafts via DFlash-2
-    std::vector<int32_t> drafts;
     std::vector<std::vector<int>> q_ids;
     std::vector<std::vector<float>> q_probs;
-    const int k = dflash_propose(anchor_tok, anchor_pos, k_eff, drafts,
-                                 greedy ? nullptr : &sp, greedy ? nullptr : &sampler,
-                                 greedy ? nullptr : &q_ids, greedy ? nullptr : &q_probs);
+    std::vector<float> conf;
+    int k = k_eff;
+    if (res.copied) {
+        if (sample_drafts) { // a draft that is a function of history is a point mass
+            for (int32_t t : drafts) {
+                q_ids.push_back({(int)t});
+                q_probs.push_back({1.0f});
+            }
+        }
+    } else {
+        k = dflash_propose(anchor_tok, anchor_pos, k_eff, drafts,
+                           sample_drafts ? &sp : nullptr, sample_drafts ? &sampler : nullptr,
+                           sample_drafts ? &q_ids : nullptr, sample_drafts ? &q_probs : nullptr,
+                           policy ? &conf : nullptr);
+        if (policy && k > 0) k = policy->verify_len(conf.data(), k);
+    }
+    if (!sample_drafts) { // verify_*() ignores q at temperature 0
+        q_ids.resize((size_t)std::max(k, 0));
+        q_probs.resize((size_t)std::max(k, 0));
+    }
     if (k <= 0) {
         return dflash_spec_step(anchor_tok, anchor_pos, 0, emitted_so_far, max_tokens,
                                 stop_on_eos, eos_ids, sp, sampler, backoff);
@@ -5174,6 +5607,38 @@ MuseSpecStepResult MuseGlimmerPipeline::dflash_spec_step(int anchor_tok, int anc
             if (!rejected) {
                 bonus = sampler.sample_from_topk(rows[(size_t)k].val, rows[(size_t)k].idx, rows[(size_t)k].count, sp);
             }
+        } else if (penalized_topk) {
+            // The top-64 list usually proves the penalized row; only rows it cannot prove are read back in full.
+            std::vector<MuseGlimmerTopKRow> rows;
+            std::vector<float> full;
+            forward_topk(v_toks, anchor_pos, true, rows);
+            bool rejected = false;
+            for (int d = 0; d < k && !rejected; ++d) {
+                const auto& r = rows[(size_t)d];
+                const auto& qi = q_ids[(size_t)d];
+                const auto& qp = q_probs[(size_t)d];
+                int repl = 0;
+                bool ok = false;
+                if (!sampler.verify_penalized_topk(r.val, r.idx, r.count, r.tail_bound, drafts[(size_t)d],
+                                                   qi.data(), qp.data(), (int)qi.size(), sp, ok, repl)) {
+                    read_last_logits_row(d, full);
+                    ok = sampler.verify_draft_token_dist(full.data(), V, drafts[(size_t)d], qi.data(), qp.data(),
+                                                         (int)qi.size(), sp, repl);
+                }
+                if (ok) {
+                    ++n_acc;
+                } else {
+                    bonus = repl;
+                    rejected = true;
+                }
+            }
+            if (!rejected) {
+                const auto& r = rows[(size_t)k];
+                if (!sampler.sample_penalized_topk(r.val, r.idx, r.count, r.tail_bound, sp, bonus)) {
+                    read_last_logits_row(k, full);
+                    bonus = sampler.sample_one(full.data(), V, sp);
+                }
+            }
         } else {
             std::vector<float> all_logits;
             (void)forward(v_toks, anchor_pos, &all_logits, /*all_logits=*/true, /*skip_logits=*/false);
@@ -5199,7 +5664,11 @@ MuseSpecStepResult MuseGlimmerPipeline::dflash_spec_step(int anchor_tok, int anc
     }
 
     // 3. History-only backoff update + #189 post-EOS / max_tokens over-commit clamping BEFORE KV/DFlash commit!
-    backoff.on_round(k, n_acc);
+    if (!res.copied) backoff.on_round(k, n_acc);
+    if (policy) {
+        if (res.copied) policy->on_copy_round(k, n_acc);
+        else policy->on_draft_round(conf.data(), k, n_acc);
+    }
     const int n_commit = clamp_spec_accepted_tokens(drafts.data(), n_acc, bonus,
                                                     emitted_so_far, max_tokens, stop_on_eos, eos_ids);
     rollback_kv(anchor_pos + n_commit);

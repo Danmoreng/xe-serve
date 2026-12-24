@@ -3,6 +3,7 @@
 #pragma once
 
 #include "qwen4_image_cache.hpp"
+#include "qwen4_vision_residency.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -61,7 +62,8 @@ public:
     static bool has_vision_weights(const std::string& model_dir);
 
     MuseGlimmerVisionEncoder(L0Runtime& rt, const std::string& kernel_dir, const std::string& model_dir,
-                              size_t cache_bytes = Qwen4ImageCache::default_capacity_bytes);
+                              size_t cache_bytes = Qwen4ImageCache::default_capacity_bytes,
+                              VisionWeightResidency residency = VisionWeightResidency::Auto);
     ~MuseGlimmerVisionEncoder();
     MuseGlimmerVisionEncoder(const MuseGlimmerVisionEncoder&) = delete;
     MuseGlimmerVisionEncoder& operator=(const MuseGlimmerVisionEncoder&) = delete;
@@ -76,6 +78,7 @@ public:
     MuseGlimmerImageInput encode_image_file(const std::string& path);
 
     size_t weight_vram_bytes() const;
+    size_t weight_host_bytes() const; // pinned host RAM (residency ram)
     int out_hidden_size() const;
     int image_token_id() const;
 

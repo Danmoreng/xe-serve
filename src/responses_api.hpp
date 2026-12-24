@@ -508,14 +508,16 @@ public:
         return out;
     }
 
-    std::string failed(const std::string& message) {
+    std::string failed(const std::string& message, const std::string& code = "") {
         std::string out = close_open();
+        store_ = false;
         std::string r = response_json("failed", nullptr, false);
         // Splice the error object in place of the null error field.
         const std::string needle = "\"error\":null";
         size_t p = r.find(needle);
         if (p != std::string::npos) {
-            r.replace(p, needle.size(), "\"error\":{\"code\":\"server_error\",\"message\":" + json_escape(message) + "}");
+            r.replace(p, needle.size(), "\"error\":{\"code\":" + json_escape(code.empty() ? "server_error" : code) +
+                                        ",\"message\":" + json_escape(message) + "}");
         }
         out += ev("response.failed", "\"response\":" + r);
         return out;

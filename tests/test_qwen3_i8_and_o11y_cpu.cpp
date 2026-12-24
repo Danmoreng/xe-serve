@@ -41,10 +41,11 @@ void check(bool ok, const std::string& what) {
     else ++g_fail;
 }
 
-Tokenizer make_qwen_tokenizer(bool with_o11y_marker) {
+Tokenizer make_qwen_tokenizer(bool with_o11y_marker, const std::string* template_text = nullptr,
+                              const char* tag = "") {
     namespace fs = std::filesystem;
     const auto dir = fs::temp_directory_path() /
-                     ("xe-o11y-tok-" + std::to_string(getpid()) + "-" + (with_o11y_marker ? "1" : "0"));
+                     ("xe-o11y-tok-" + std::to_string(getpid()) + "-" + (with_o11y_marker ? "1" : "0") + tag);
     fs::create_directories(dir);
     std::string vocab_json = "{\"\\n\":0";
     int next_id = 1;
@@ -74,7 +75,9 @@ Tokenizer make_qwen_tokenizer(bool with_o11y_marker) {
         {"id":248061,"content":"</tool_response>","special":true}
       ]
     })";
-    if (with_o11y_marker) {
+    if (template_text) {
+        std::ofstream(dir / "chat_template.jinja") << *template_text;
+    } else if (with_o11y_marker) {
         std::ofstream(dir / "chat_template.jinja") << "{#- O11y-1 Flash chat template. -#}\n";
     }
     Tokenizer tok;
@@ -779,6 +782,81 @@ void test_o11y_template_oracle() {
     check(n >= 20, "the O11y oracle covers system, tools, tool calls and reasoning (" + std::to_string(n) + " cases)");
 }
 
+// Qwen3.8-Flash-Next (qwen4_exp): the checkpoint's own chat_template.jinja is the XML <tool_response> format,
+// not Qwen4-35B-A3B's ChatML tool format. Pin the server's rendered prompts against the template oracle.
+void test_qwen38_flash_template_oracle() {
+    std::ifstream tmpl_in("tests/fixtures/qwen38_flash_chat/chat_template.jinja", std::ios::binary);
+    std::ifstream oracle_in("tests/fixtures/qwen38_flash_chat/oracle.json", std::ios::binary);
+    check(tmpl_in.good() && oracle_in.good(), "Qwen3.8 template fixture and oracle are readable");
+    if (!tmpl_in || !oracle_in) return;
+    const std::string tmpl((std::istreambuf_iterator<char>(tmpl_in)), std::istreambuf_iterator<char>());
+    const std::string raw((std::istreambuf_iterator<char>(oracle_in)), std::istreambuf_iterator<char>());
+    const JsonVal oracle = JsonParser::parse(raw);
+    check(oracle.at("template_sha256").str == "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041",
+          "the Qwen3.8 oracle was written from the checkpoint template revision");
+    Tokenizer tok = make_qwen_tokenizer(false, &tmpl, "-qwen38");
+    HttpServerConfig cfg;
+    cfg.model_family = "qwen4_exp";
+    cfg.max_seq = 262144;
+    size_t n = 0;
+    for (const JsonVal& c : oracle.at("cases").arr) {
+        const std::string& name = c.at("name").str;
+        const std::string& want = c.at("text").str;
+        PreparedChat p;
+        PrepError e;
+        bool ok = false;
+        try {
+            const JsonVal body =
+                JsonParser::parse_document(c.at("request").str, false, JsonParser::Order::Arguments);
+            ok = prepare_openai_request(cfg, tok, body, true, false, p, e);
+        } catch (const std::exception& ex) {
+            e.message = ex.what();
+        }
+        const std::string got = ok ? tok.decode(p.greq.prompt_ids, false) : std::string();
+        check(tok.decode(tok.encode(want, false), false) == want, "fixture vocabulary round-trips " + name);
+        size_t at = 0;
+        while (at < got.size() && at < want.size() && got[at] == want[at]) ++at;
+        check(ok && got == want, "Qwen3.8 prompt equals the template's (" + name + ")" +
+                                     (ok ? (got == want ? "" : ", first difference at byte " + std::to_string(at))
+                                         : ": " + e.message));
+        ++n;
+    }
+    check(n >= 20, "the Qwen3.8 oracle covers system, tools, tool calls and reasoning (" + std::to_string(n) + " cases)");
+}
+
+void test_qwen38_capabilities_and_fail_closed() {
+    std::ifstream tmpl_in("tests/fixtures/qwen38_flash_chat/chat_template.jinja", std::ios::binary);
+    if (!tmpl_in) return;
+    const std::string tmpl((std::istreambuf_iterator<char>(tmpl_in)), std::istreambuf_iterator<char>());
+    Tokenizer tok = make_qwen_tokenizer(false, &tmpl, "-qwen38-caps");
+    HttpServerConfig cfg;
+    cfg.model_family = "qwen4_exp";
+    const std::string caps = build_capabilities_json(cfg, tok);
+    check(caps.find(R"("reasoning_efforts":["off","low","medium","high","xhigh"])") != std::string::npos &&
+              caps.find(R"("default_reasoning_effort":"xhigh")") != std::string::npos,
+          "Qwen3.8 capabilities list low/medium/high/xhigh with the template's xhigh default");
+
+    const std::string unknown =
+        "{#- Qwen3.8-Flash-Next template. Supported types are xhigh (default), medium, and low. -#}";
+    Tokenizer bad = make_qwen_tokenizer(false, &unknown, "-qwen38-unknown");
+    ChatTemplateOptions opt;
+    bool refused = false;
+    try {
+        (void)bad.apply_chat_template("qwen4_exp", {{"user", "hi"}}, opt);
+    } catch (const std::invalid_argument& e) {
+        refused = std::string(e.what()).find("not the supported revision") != std::string::npos;
+    }
+    check(refused, "unknown Qwen3.8 template revision is refused at render time");
+
+    bool no_user_refused = false;
+    try {
+        (void)tok.apply_chat_template("qwen4_exp", {{"tool", "R1"}}, opt);
+    } catch (const std::invalid_argument& e) {
+        no_user_refused = std::string(e.what()).find("No user query found") != std::string::npos;
+    }
+    check(no_user_refused, "Qwen3.8 template refuses messages with no user query (template parity)");
+}
+
 int main() {
     test_o11y_flash_template();
     test_o11y_token_spans();
@@ -787,6 +865,8 @@ int main() {
     test_o11y_tool_choice_note_is_data();
     test_o11y_capabilities();
     test_o11y_template_oracle();
+    test_qwen38_flash_template_oracle();
+    test_qwen38_capabilities_and_fail_closed();
     test_qwen3_i8_tp2_and_inspect();
     std::printf("\nSummary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
