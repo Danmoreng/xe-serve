@@ -79,6 +79,83 @@ static void test_verify_chains() {
     }
 }
 
+// Top-K rows of a confident model: the default window holds fewer than top_k candidates. Gathering wider must certify
+// them, and every row it hands to the sampler must give the seeded draw of the full logits. Two vocabulary shards.
+static void test_widen_topk_rows() {
+    constexpr int V = 4096, K = 64;
+    struct Row {
+        int count = 0;
+        int idx[2 * K];
+        float val[2 * K];
+        float tail_bound = 0.f;
+    };
+    std::mt19937 rng(17);
+    int replaced = 0, kept = 0, not_best = 0, no_topp = 0, short_cut = 0, passes_total = 0;
+    for (int trial = 0; trial < 1200; ++trial) {
+        std::normal_distribution<float> body(-14.f, 3.f);
+        std::vector<float> logits(V);
+        for (auto& x : logits) x = body(rng);
+        if (trial % 4 == 0) for (auto& x : logits) x = std::round(x);  // ties
+        const int peak = (int)(rng() % V);
+        logits[peak] = 4.f + (float)(trial % 9);
+        // A few rivals close to the best token, so the order of the candidates decides the draw.
+        for (int i = 0; i < trial % 6; ++i) logits[rng() % V] = logits[peak] - .5f * (float)i;
+        auto gathered = [&](float width) {
+            Row m;
+            float bound[2];
+            for (int s = 0; s < 2; ++s) {
+                const float* l = logits.data() + s * V / 2;
+                const float mx = *std::max_element(l, l + V / 2);
+                std::vector<int> in;
+                for (int i = 0; i < V / 2; ++i) if (l[i] >= mx - width) in.push_back(i);
+                bound[s] = mx - width;
+                if ((int)in.size() > K) {  // the exact Top-64 of an overflowed gather
+                    std::partial_sort(in.begin(), in.begin() + K, in.end(), [&](int a, int b) { return l[a] > l[b]; });
+                    in.resize(K);
+                    bound[s] = l[in.back()];
+                }
+                for (int i : in) { m.idx[m.count] = i + s * V / 2; m.val[m.count++] = l[i]; }
+            }
+            m.tail_bound = std::max(bound[0], bound[1]);
+            return m;
+        };
+        SamplingParams sp{};
+        sp.temperature = std::array{.2f, .3f, .4f, .5f, .7f, 1.f, 2.f}[trial % 7];
+        sp.top_p = trial % 3 ? 1.f : .95f;
+        sp.top_k = 1 + trial % 45;
+        sp.min_p = trial % 5 ? 0.f : 1e-5f;
+        std::vector<Row> rows{gathered(8.f)};
+        const bool before = nc_row_certified(rows[0], sp.min_p, sp.temperature, sp.top_k);
+        const float tail = rows[0].tail_bound;
+        const int passes = nc_widen_topk_rows(rows, {{sp.min_p, sp.temperature, sp.top_p, sp.top_k}}, K,
+                                              [&](float width, std::vector<Row>& wide) { wide = {gathered(width)}; });
+        passes_total += passes;
+        CHECK(!before || passes == 0);
+        if (before) continue;
+        if (rows[0].tail_bound == tail) {  // not replaced: still uncertified, so the caller reads the full logits
+            CHECK(passes == 2 && !nc_row_certified(rows[0], sp.min_p, sp.temperature, sp.top_k));
+            ++kept;
+            continue;
+        }
+        ++replaced;
+        no_topp += sp.top_p >= 1.f;
+        short_cut += sp.temperature <= .5f;
+        CHECK(nc_row_certified(rows[0], sp.min_p, sp.temperature, sp.top_k));
+        for (int seed = 0; seed < 8; ++seed) {
+            Sampler a(1000 + seed), b(1000 + seed);
+            const int tok = b.sample_one(logits.data(), V, sp);
+            CHECK(a.sample_from_topk(rows[0].val, rows[0].idx, rows[0].count, sp) == tok);
+            not_best += tok != peak;
+        }
+    }
+    std::printf("widen: replaced=%d (top_p=1: %d, T<=0.5: %d) kept=%d passes=%d not_best=%d\n", replaced, no_topp, short_cut, kept, passes_total, not_best);
+    CHECK(replaced > 300 && no_topp > 100 && short_cut > 50 && kept > 10 && not_best > 500);
+    // Other requests never gather again.
+    std::vector<Row> none(3);
+    const std::vector<NcRowSampling> how{{0.f, .7f, 1.f, 0}, {0.f, .7f, 1.f, K}, {0.f, 0.f, 1.f, 20}};
+    CHECK(nc_widen_topk_rows(none, how, K, [](float, std::vector<Row>&) { CHECK(false); }) == 0);
+}
+
 static void test_verify_gather() {
     // At T=1 the first four scores survive Min-P=.005. The tight gather
     // must keep the score at equality and preserve the sampled law.
@@ -939,6 +1016,7 @@ int main() {
     test_forward_replay_key();
     test_verify_chains();
     test_verify_gather();
+    test_widen_topk_rows();
     test_verify_slices();
     test_wide_prefill_gate();
     test_exl3_wide_rows();

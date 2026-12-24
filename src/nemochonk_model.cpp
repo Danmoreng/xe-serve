@@ -4783,6 +4783,42 @@ struct NemoChonkModel::Impl {
         }
     }
 
+    // The candidates of the last step's rows again, within `width` of each row's best logit (nc_widen_topk_rows).
+    // False without the threshold gather. The logits and row maxima of the step are still on the GPU.
+    bool regather_topk(int n, float width, std::vector<NemoChonkTopKRow>& out_rows) {
+        constexpr int K = NemoChonkTopKRow::kShardK;
+        const int V_loc = lm_head.N, v_off = vocab_off();
+        if (n < 1 || n > kMaxVerify || !use_fast_minp_gather(V_loc, n)) return false;
+        const size_t n_el = (size_t)n * (size_t)K;
+        rt->memset_zero(s_minp_cnt, (size_t)n * sizeof(int));
+        rt->launch(k_minp_gather, 32, (uint32_t)n, 1, 256, 1, 1,
+                   s_logits, s_argmax_val, s_topk_ov, s_topk_oi, s_minp_cnt, V_loc, K, width);
+        rt->d2h(minp_cnt_pinned, s_minp_cnt, (size_t)n * sizeof(int));
+        rt->d2h(argmax_val_pinned, s_argmax_val, (size_t)n * sizeof(float));
+        rt->d2h(topk_val_pinned, s_topk_ov, n_el * sizeof(float));
+        rt->d2h(topk_idx_pinned, s_topk_oi, n_el * sizeof(int));
+        rt->sync();
+        out_rows.assign((size_t)n, {});
+        int over[kMaxVerify], n_over = 0;
+        for (int r = 0; r < n; ++r) {
+            const int cnt = minp_cnt_pinned[r];
+            if (cnt <= 0 || cnt > K) {
+                over[n_over++] = r;
+                continue;
+            }
+            auto& dst = out_rows[(size_t)r];
+            dst.count = cnt;
+            for (int i = 0; i < cnt; ++i) {
+                dst.val[i] = topk_val_pinned[(size_t)r * (size_t)K + (size_t)i];
+                dst.idx[i] = topk_idx_pinned[(size_t)r * (size_t)K + (size_t)i] + v_off;
+            }
+            nc_sort_topk_row(dst);
+            dst.tail_bound = argmax_val_pinned[r] - width;
+        }
+        if (n_over > 0) run_topk64_overflow_rows(V_loc, v_off, over, n_over, out_rows);
+        return true;
+    }
+
     void run_topk64_overflow_rows(int V_loc, int v_off, const int* rows, int n_over,
                                   std::vector<NemoChonkTopKRow>& out_rows) {
         constexpr int K = NemoChonkTopKRow::kShardK;
@@ -8092,6 +8128,10 @@ void NemoChonkModel::forward_slots_topk(const std::vector<NemoChonkSlotRow>& row
     impl_->forward_slots(rows, out_rows);
 }
 
+bool NemoChonkModel::regather_topk(int rows, float width, std::vector<NemoChonkTopKRow>& out_rows) {
+    return impl_->regather_topk(rows, width, out_rows);
+}
+
 void NemoChonkModel::read_last_logits_row(int row, float* dst_shard) {
     impl_->read_last_logits_row(row, dst_shard);
 }
@@ -9370,6 +9410,22 @@ void NemoChonkPipeline::tp_reserve_slot(int slot, int tokens) {
         throw std::runtime_error("NemoChonk: the shared KV memory (" + std::to_string(slot_memory_tokens()) +
                                  " tokens for all requests) is used up");
     }
+}
+
+void NemoChonkPipeline::regather_topk(int rows, float width, std::vector<NemoChonkTopKRow>& out_rows) {
+    bool ok0 = false, ok1 = true;
+    if (tp_mode_) {
+        std::vector<NemoChonkTopKRow> r0, r1;
+        ep_parallel([&] { ok0 = stages_[0]->regather_topk(rows, width, r0); },
+                    [&] { ok1 = stages_[1]->regather_topk(rows, width, r1); });
+        if (ok0 && ok1) {
+            out_rows.resize((size_t)rows);
+            for (size_t i = 0; i < out_rows.size(); ++i) out_rows[i] = merge_tp2_topk_row(r0[i], r1[i]);
+        }
+    } else {
+        ok0 = stages_[0]->regather_topk(rows, width, out_rows);
+    }
+    if (!ok0 || !ok1) out_rows.assign((size_t)rows, {});  // empty rows are never certified
 }
 
 void NemoChonkPipeline::read_last_logits_row(int row, std::vector<float>& out_row) {

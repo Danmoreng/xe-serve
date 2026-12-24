@@ -153,6 +153,59 @@ inline bool nc_row_certified(const Row& row, float min_p, float temperature, int
     return false;
 }
 
+// The gather of a shared step keeps the logits within 8 of the best one. With Top-K and no Min-P a confident row holds
+// fewer than top_k of them and is not certified, which costs a read of its full logits. These rows gather again, wider,
+// from the logits still on the GPU.
+inline constexpr float kNcWiderGathers[] = {16.f, 32.f};
+
+// Whether sampling the certified candidates draws the same token as the full logits. Sampler::build_dist keeps token-ID
+// order when Top-P is off and no more than top_k tokens pass the cutoff; sample_from_topk always sorts by weight.
+template<class Row>
+inline bool nc_topk_draw_matches_full(const Row& row, float min_p, float temperature, float top_p, int top_k) {
+    if (top_p < 1.f) return true;
+    float mx = -INFINITY;
+    for (int i = 0; i < row.count; ++i) if (std::isfinite(row.val[i])) mx = std::max(mx, row.val[i]);
+    const float cutoff = mx - 30.f * temperature;
+    const float threshold = min_p > 0.f ? std::max(cutoff, mx + temperature * std::log(min_p)) : cutoff;
+    int pass = 0;
+    for (int i = 0; i < row.count; ++i) pass += std::isfinite(row.val[i]) && row.val[i] > threshold;
+    return pass > top_k;
+}
+
+struct NcRowSampling {
+    float min_p = 0.f, temperature = 1.f, top_p = 1.f;
+    int top_k = 0;  // 0: never gathers again
+};
+
+// Replaces the rows of a finished step that Top-K could not certify. `gather(width, wide)` returns every row of the step
+// for a wider window, merged over the ranks. A row that still does not qualify is left as it was, for the full read.
+template<class Row, class Gather>
+inline int nc_widen_topk_rows(std::vector<Row>& rows, const std::vector<NcRowSampling>& how, int capacity, Gather gather) {
+    if (rows.size() != how.size()) throw std::logic_error("nemochonk: one sampling entry per shared row");
+    std::vector<size_t> open;
+    for (size_t i = 0; i < rows.size(); ++i) {
+        const auto& h = how[i];
+        if (h.top_k > 0 && h.top_k < capacity && h.temperature > 0.f &&
+            !nc_row_certified(rows[i], h.min_p, h.temperature, h.top_k)) open.push_back(i);
+    }
+    int passes = 0;
+    std::vector<Row> wide;
+    for (const float width : kNcWiderGathers) {
+        if (open.empty()) break;
+        gather(width, wide);
+        if (wide.size() != rows.size()) throw std::logic_error("nemochonk: wrong number of gathered rows");
+        ++passes;
+        std::erase_if(open, [&](size_t i) {
+            const auto& h = how[i];
+            if (!nc_row_certified(wide[i], h.min_p, h.temperature, h.top_k) ||
+                !nc_topk_draw_matches_full(wide[i], h.min_p, h.temperature, h.top_p, h.top_k)) return false;
+            rows[i] = wide[i];
+            return true;
+        });
+    }
+    return passes;
+}
+
 // A request owns its pending row and optional bonus row. Capture full logits
 // by global batch index while the engine is still held. The next step can
 // overwrite the device buffer before this writer gets to sample its rows.
@@ -160,7 +213,7 @@ template<class Row>
 struct NcStepOutput {
     std::array<Row, 2> rows;
     std::array<std::vector<float>, 2> full;
-    float min_p = 0.0f, temperature = 1.0f;
+    float min_p = 0.0f, temperature = 1.0f, top_p = 1.0f;
     int top_k = 0;
     int shared = 0, draft_rows = 0, fallbacks = 0;
 
