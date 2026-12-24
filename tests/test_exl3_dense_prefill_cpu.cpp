@@ -136,21 +136,21 @@ void test_strip_plan_geometry() {
                             {5120, 6144},  {128, 5120},   {256, 128},   {640, 17408}, {248320, 5120}};
     constexpr size_t MiB = 1u << 20;
     struct Device { int cores; size_t l2, budget; };
-    const Device devices[] = {{8, 8, 4}, {12, 8, 4}, {16, 4, 2}, {20, 18, 9}, {32, 24, 12}};
+    const Device devices[] = {{8, 8, 4}, {12, 8, 4}, {16, 4, 2}, {20, 18, 9}, {32, 24, 40}};
     check(exl3_dp_default_max_strip_bytes(0xE212, 0) == 2 * MiB, "B50 fallback");
     for (auto id : {0x64A0, 0x64BF, 0xB080, 0xB08F, 0xB0BF})
         check(exl3_dp_default_max_strip_bytes(id, 0) == 4 * MiB, "LNL/PTL iGPU fallback");
     for (auto id : {0xE20B, 0xE20C, 0xE211})
         check(exl3_dp_default_max_strip_bytes(id, 0) == 9 * MiB, "18 MiB fallback");
     for (auto id : {0, 0xE220, 0xE221, 0xE222, 0xE223})
-        check(exl3_dp_default_max_strip_bytes(id, 0) == kExl3DpStripBytes, "default fallback");
-    check(exl3_dp_default_max_strip_bytes(0, 64 * MiB) == kExl3DpStripBytes, "scratch ceiling");
+        check(exl3_dp_default_max_strip_bytes(id, 0) == kExl3DpStripBytesMax, "default fallback");
+    check(exl3_dp_default_max_strip_bytes(0, 64 * MiB) == kExl3DpStripBytesMax, "scratch ceiling");
     const int rows_list[]  = {256, 512, 1024, 1536, 2048};
     for (Exl3DpPath path : {Exl3DpPath::StripInt8, Exl3DpPath::StripFp16}) {
         for (const Shape& s : shapes) {
             for (auto [cores, l2, budget] : devices) {
                 const size_t bytes = exl3_dp_default_max_strip_bytes(0, l2 * MiB);
-                check(bytes == budget * MiB, "half of reported L2");
+                check(bytes == budget * MiB, "device-class strip budget of reported L2");
                 for (int M : rows_list) {
                     const Exl3DpStripPlan p = exl3_dp_plan_strips(s.N, s.K, path, M, cores, bytes);
                     check(p.strip_cols > 0 && p.strip_cols % kExl3DpStripAlign == 0, "strip width is a whole number of H128 groups");
@@ -173,15 +173,24 @@ void test_strip_plan_geometry() {
     // Pinned Qwen3.8-27B 2048-row plans on 32 cores (the numbers quoted in the release notes).
     {
         const Exl3DpStripPlan p = exl3_dp_plan_strips(17408, 5120, Exl3DpPath::StripInt8, 2048, 32);
-        check(p.strip_cols == 2048 && p.num_strips == 9 && p.waves == 34, "gate/up INT8: 8 x 2048 + 1024, 34 waves (lower bound)");
+        check(p.strip_cols == 8192 && p.num_strips == 3 && p.waves == 34, "gate/up INT8: 2 x 8192 + 1024, 34 waves (lower bound)");
     }
     {
         const Exl3DpStripPlan p = exl3_dp_plan_strips(5120, 17408, Exl3DpPath::StripInt8, 2048, 32);
-        check(p.strip_cols == 512 && p.num_strips == 10 && p.waves == 10, "down INT8: 10 x 512, 10 waves (lower bound)");
+        check(p.strip_cols == 2048 && p.num_strips == 3 && p.waves == 10, "down INT8: 2 x 2048 + 1024, 10 waves (lower bound)");
     }
     {
         const Exl3DpStripPlan p = exl3_dp_plan_strips(17408, 5120, Exl3DpPath::StripFp16, 2048, 32);
-        check(p.strip_cols == 1024 && p.num_strips == 17 && p.waves == 34, "gate/up FP16: 17 x 1024, 34 waves (lower bound)");
+        check(p.strip_cols == 4096 && p.num_strips == 5 && p.waves == 34, "gate/up FP16: 4 x 4096 + 1024, 34 waves (lower bound)");
+    }
+    // The 12 MiB budget (XE_EXL3_DP_STRIP_MB=12 rollback) reproduces the legacy geometry exactly.
+    {
+        const Exl3DpStripPlan p = exl3_dp_plan_strips(5120, 17408, Exl3DpPath::StripInt8, 2048, 32, 12u << 20);
+        check(p.strip_cols == 512 && p.num_strips == 10 && p.waves == 10, "legacy 12 MiB: down INT8 back to 10 x 512");
+    }
+    {
+        const Exl3DpStripPlan p = exl3_dp_plan_strips(17408, 5120, Exl3DpPath::StripInt8, 2048, 32, 12u << 20);
+        check(p.strip_cols == 2048 && p.num_strips == 9 && p.waves == 34, "legacy 12 MiB: gate/up INT8 back to 8 x 2048 + 1024");
     }
     // Legacy and bad shapes plan nothing.
     check(exl3_dp_plan_strips(17408, 5120, Exl3DpPath::Legacy).num_strips == 0, "legacy has no strips");
@@ -279,6 +288,18 @@ void test_kernel_source_parity() {
     }
     check(i8_inst == kExl3NumI8Bitrates, "six INT8 strip kernels are instantiated (b4..b10)");
     check(f16_inst == kExl3NumAllBitrates, "nine exact FP16 strip kernels are instantiated (b4..b16)");
+
+    // The fused gate_up SwiGLU prep keeps one whole rotated row in registers. The C++ K gate must exactly match
+    // the compile-time subgroup/iteration geometry; a larger K would index past the register cache.
+    const int gu_nsg = define_value(cl, "EXL3_GU_REG_NSG");
+    const int gu_iter = define_value(cl, "EXL3_GU_REG_MAXITER");
+    const int gu_max_k = gu_nsg * gu_iter * 128;
+    check(gu_nsg == 16 && gu_iter == 9 && gu_max_k == 18432, "fused gate_up register-cache geometry is 16 x 9 x 128");
+    check(cl.find("reqd_work_group_size(256, 1, 1)") != std::string::npos, "fused gate_up prep uses 256 work-items");
+    check(hdr.find("exl3_dp_silu_mul_actq_i8_row_gu_reg") != std::string::npos, "wrapper loads fused gate_up prep by name");
+    const std::string q3 = slurp("src/qwen3_hybrid_model.cpp");
+    check(q3.find("part.K == I && part.K <= " + std::to_string(gu_max_k) + " &&") != std::string::npos,
+          "Qwen3 hybrid fused gate_up K gate matches the kernel register geometry");
 }
 
 }  // namespace

@@ -3699,6 +3699,178 @@ kernel void mg_q4_t16_xmx_m16_i8_bf16(
     }
 }
 
+// W5.2d. Half-row tiled projection: 0-ULP identical to mg_q4_xmx_m16_i8_bf16 and mg_q4_t16_xmx_m16_i8_bf16.
+//        Each subgroup takes 8 of the 16 rows, so narrow projections (N = 6656) keep twice as many hardware threads
+//        busy, and the freed registers hold the four weight blocks of a 256-column group in flight at once. The two
+//        subgroups of a tile read the same weights from L2. Group order and FP32 accumulation order are unchanged.
+// Grid: (N / 32, ceil(M / 16), 1), Local: (64, 1, 1)  (requires N % 32 == 0, K % 256 == 0)
+__attribute__((reqd_work_group_size(64, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(MG_SG)))
+kernel void mg_q4_t16_xmx_m8x2_i8_bf16(
+    const global char*  restrict A_i8,
+    const global half*  restrict A_sc,
+    const global float* restrict A_gsum_T,
+    const global uint*  restrict Wp_t16,
+    const global half*  restrict Wsc_T,
+    const global half*  restrict Woff_T,
+    global ushort*      restrict C,
+    const int M, const int K, const int N
+) {
+    const int sg   = (int)get_sub_group_id();       // 0..3 = 2 tiles x 2 row halves
+    const int lane = (int)get_sub_group_local_id(); // 0..15
+    const int n0   = (int)get_group_id(0) * 32 + (sg >> 1) * 16;
+    const int rm0  = (int)get_group_id(1) * 16 + (sg & 1) * 8;
+    if (rm0 >= M || n0 >= N) return;
+
+    const int col = n0 + lane;
+    const int G   = K >> 8;
+    const global uint* wtile = Wp_t16 + (size_t)(n0 >> 4) * (size_t)(K >> 5) * 64ULL;
+    const float8 sa = mg_load_half8_bounded(A_sc + rm0, M - rm0);
+    float8 f = (float8)(0.0f);
+
+    for (int g = 0; g < G; ++g) {
+        uint8 wq[4];
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) wq[s] = intel_sub_group_block_read8(wtile + (size_t)((g << 3) + (s << 1)) * 64ULL);
+        int8 c = (int8)(0);
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const int k0 = (g << 8) + (s << 6);
+            ushort ab[16];
+            intel_sub_group_2d_block_read_16b_8r16x2c((global void*)A_i8, K, M, K, (int2)(k0 >> 1, rm0), ab);
+            {
+                const uint2 p0 = mg_q4_u32_to_i8x8(wq[s].s0), p1 = mg_q4_u32_to_i8x8(wq[s].s1);
+                const uint2 p2 = mg_q4_u32_to_i8x8(wq[s].s2), p3 = mg_q4_u32_to_i8x8(wq[s].s3);
+                const int8 b0 = as_int8((uint8)(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y));
+                c = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[0])), b0, c);
+            }
+            {
+                const uint2 p0 = mg_q4_u32_to_i8x8(wq[s].s4), p1 = mg_q4_u32_to_i8x8(wq[s].s5);
+                const uint2 p2 = mg_q4_u32_to_i8x8(wq[s].s6), p3 = mg_q4_u32_to_i8x8(wq[s].s7);
+                const int8 b1 = as_int8((uint8)(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y));
+                c = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[8])), b1, c);
+            }
+        }
+        const size_t gn    = (size_t)g * (size_t)N + (size_t)col;
+        const float sc_w   = (float)Wsc_T[gn];
+        const float sc_off = sc_w * (float)Woff_T[gn];
+        const float8 gs = mg_load_f8_bounded(A_gsum_T + (size_t)g * (size_t)M + (size_t)rm0, M - rm0);
+        f = fma(convert_float8(c) * sc_w, sa, fma(gs, (float8)(sc_off), f));
+    }
+
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        if (rm0 + r < M) C[(size_t)(rm0 + r) * (size_t)N + (size_t)col] = mg_f2bf(f[r]);
+    }
+}
+
+// W5.2d1. Single-row tiled projection: 0-ULP identical to mg_q4_gemv_2r_i8_bf16. Eight subgroups compute the exact int32
+//         dots of their own 256-column groups in parallel; subgroup 0 then folds all groups in ascending order, so the
+//         FP32 order never changes. s_v holds [dot * scale] and [scale * offset] per group and lane.
+// Grid: (N / 16, 1, 1), Local: (128, 1, 1) -> 16 KiB SLM  (requires M == 1, N % 16 == 0, K % 256 == 0, K <= 32768)
+__attribute__((reqd_work_group_size(128, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(MG_SG)))
+kernel void mg_q4_t16_gemv_i8_bf16(
+    const global char*  restrict A_i8,
+    const global half*  restrict A_sc,
+    const global float* restrict A_gsum_T,
+    const global uint*  restrict Wp_t16,
+    const global half*  restrict Wsc_T,
+    const global half*  restrict Woff_T,
+    global ushort*      restrict y,
+    const int M, const int K, const int N
+) {
+    local float s_v[128][2][16];
+    const int sg   = (int)get_sub_group_id();       // 0..7
+    const int lane = (int)get_sub_group_local_id(); // 0..15
+    const int n0   = (int)get_group_id(0) * 16;
+    const int G    = K >> 8;
+    if (M != 1 || n0 >= N || G > 128) return;
+
+    const global uint* wtile = Wp_t16 + (size_t)(n0 >> 4) * (size_t)(K >> 5) * 64ULL;
+    const int g_begin = (G * sg) >> 3;
+    const int g_end   = (G * (sg + 1)) >> 3;
+    for (int g = g_begin; g < g_end; ++g) {
+        uint8 wq[4];
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) wq[s] = intel_sub_group_block_read8(wtile + (size_t)((g << 3) + (s << 1)) * 64ULL);
+        const ushort8 a = intel_sub_group_block_read_us8((const global ushort*)(A_i8 + ((size_t)g << 8)));
+        int c = 0;
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            {
+                const uint2 p0 = mg_q4_u32_to_i8x8(wq[s].s0), p1 = mg_q4_u32_to_i8x8(wq[s].s1);
+                const uint2 p2 = mg_q4_u32_to_i8x8(wq[s].s2), p3 = mg_q4_u32_to_i8x8(wq[s].s3);
+                const int8 b0 = as_int8((uint8)(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y));
+                c = intel_sub_group_i8_i8_matrix_mad_k32(as_short(a[s * 2]), b0, c);
+            }
+            {
+                const uint2 p0 = mg_q4_u32_to_i8x8(wq[s].s4), p1 = mg_q4_u32_to_i8x8(wq[s].s5);
+                const uint2 p2 = mg_q4_u32_to_i8x8(wq[s].s6), p3 = mg_q4_u32_to_i8x8(wq[s].s7);
+                const int8 b1 = as_int8((uint8)(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y));
+                c = intel_sub_group_i8_i8_matrix_mad_k32(as_short(a[s * 2 + 1]), b1, c);
+            }
+        }
+        const size_t gn  = (size_t)g * (size_t)N + (size_t)(n0 + lane);
+        const float sc_w = (float)Wsc_T[gn];
+        s_v[g][0][lane] = (float)c * sc_w;
+        s_v[g][1][lane] = sc_w * (float)Woff_T[gn];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg == 0) {
+        const float sa = (float)A_sc[0];
+        float acc = 0.0f;
+        #pragma unroll 1
+        for (int g = 0; g < G; ++g) acc = fma(s_v[g][0][lane], sa, fma(A_gsum_T[g], s_v[g][1][lane], acc));
+        y[n0 + lane] = mg_f2bf(acc);
+    }
+}
+
+// W5.2e. Row-major fractional_q4 [16 rows, K/8] uint32 -> 16-row tile [K/32, 4, 16] uint32 (load time, lossless).
+//        Rows are addressed from 0 in both buffers; n_cnt % 16 == 0, K % 32 == 0.
+// Grid: (n_cnt / 16, K / 128, 1), Local: (16, 1, 1)
+__attribute__((reqd_work_group_size(16, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(MG_SG)))
+kernel void mg_q4_repack_t16(
+    const global uint* restrict Wp,
+    global uint*       restrict Wp_t16,
+    const int K
+) {
+    const int lane = (int)get_sub_group_local_id();
+    const int nt   = (int)get_group_id(0);
+    const int w0   = (int)get_group_id(1) * 16;
+    const size_t words = (size_t)(K >> 3);
+    const global uint* row = Wp + ((size_t)nt * 16 + (size_t)lane) * words + (size_t)w0;
+    global uint*       out = Wp_t16 + ((size_t)nt * words + (size_t)w0) * 16;
+    const uint16 v = vload16(0, row);
+    intel_sub_group_block_write8(out, v.lo);
+    intel_sub_group_block_write8(out + 128, v.hi);
+}
+
+// W5.2f. mg_q4_strip_dequant_i8 for 16-row tiles: same Wq_strip bytes, no SLM transpose.
+// Grid: (ceil(n_cnt / 64), K / 256, 1), Local: (64, 1, 1)
+__attribute__((reqd_work_group_size(64, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(MG_SG)))
+kernel void mg_q4_t16_strip_dequant_i8(
+    const global uint* restrict Wp_t16,
+    global uint*       restrict Wq_strip,
+    const int n_begin, const int n_cnt, const int K
+) {
+    const int nt = (int)get_group_id(0) * 4 + (int)get_sub_group_id();
+    if (nt >= (n_cnt >> 4)) return;
+    const size_t kb_tot = (size_t)(K >> 5);
+    const size_t kb0    = (size_t)get_group_id(1) * 8;
+    const global uint* src = Wp_t16 + ((size_t)((n_begin >> 4) + nt) * kb_tot + kb0) * 64;
+    global uint*       dst = Wq_strip + ((size_t)nt * kb_tot + kb0) * 128;
+    #pragma unroll
+    for (int kb = 0; kb < 8; ++kb) {
+        const uint4 w = intel_sub_group_block_read4(src + kb * 64);
+        const uint2 p0 = mg_q4_u32_to_i8x8(w.x), p1 = mg_q4_u32_to_i8x8(w.y);
+        const uint2 p2 = mg_q4_u32_to_i8x8(w.z), p3 = mg_q4_u32_to_i8x8(w.w);
+        intel_sub_group_block_write8(dst + kb * 128, (uint8)(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y));
+    }
+}
+
 // W5.2b. Single-Launch Direct Register-Unpack M<=16 XMX INT8 LM-Head Verify GEMM -> FP32 + softcap (0 B SLM, 0 barriers!).
 // Grid: (ceil(N / 64), ceil(M / 16), 1), Local: (64, 1, 1)
 __attribute__((reqd_work_group_size(64, 1, 1)))
@@ -6156,11 +6328,198 @@ kernel void mg_bf16_gemm_xmx_bf16(
     }
 }
 
+// 27b. Same product for many rows: one 256 x 128 tile per work-group (8 x 4 sub-groups of 32 x 32), so a weight tile is
+//      read from L2 once per 256 rows instead of once per 32. Every operand arrives by 2D block messages in DPAS layout.
+//      A, B, C must be 64-byte aligned, K % 32 == 0, N % 32 == 0. Bytes of a row do not depend on M.
+// Grid: (ceil(N / 128), ceil(M / 256), 1), Local: (512, 1, 1)
+__attribute__((reqd_work_group_size(512, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(MG_SG)))
+kernel void mg_bf16_gemm_xmx_wide_bf16(
+    const global ushort* restrict A,
+    const global ushort* restrict B,
+    global ushort*       restrict C,
+    const int M, const int K, const int N
+) {
+    const int sg = (int)get_sub_group_id();
+    const int m0 = (int)get_group_id(1) * 256 + (sg >> 2) * 32;
+    const int n0 = (int)get_group_id(0) * 128 + (sg & 3) * 32;
+    if (m0 >= M || n0 >= N) return;
+    const int pitch = K * 2;
+
+    float8 c0 = (float8)(0.0f), c1 = c0, c2 = c0, c3 = c0, d0 = c0, d1 = c0, d2 = c0, d3 = c0;
+    for (int k0 = 0; k0 < K; k0 += 32) {
+        const mg_ushort64 x = __builtin_IB_subgroup_block_read_flat_u16_m32k16v2(
+            (long)A, pitch - 1, M - 1, pitch - 1, (int2)(k0, m0));
+        uint t[8];
+        #define MGW_STEP(ACC, H, DN) { \
+            intel_sub_group_2d_block_read_transpose_32b_16r8x1c((global void*)B, pitch, N, pitch, (int2)((k0 >> 1) + 8 * (H), n0 + (DN)), t); \
+            const int8 _b = as_int8(vload8(0, t)); \
+            ACC##0 = intel_sub_group_bf16_bf16_matrix_mad_k16(MG_AROW(x, 0 + 4 * (H)), _b, ACC##0); \
+            ACC##1 = intel_sub_group_bf16_bf16_matrix_mad_k16(MG_AROW(x, 1 + 4 * (H)), _b, ACC##1); \
+            ACC##2 = intel_sub_group_bf16_bf16_matrix_mad_k16(MG_AROW(x, 2 + 4 * (H)), _b, ACC##2); \
+            ACC##3 = intel_sub_group_bf16_bf16_matrix_mad_k16(MG_AROW(x, 3 + 4 * (H)), _b, ACC##3); }
+        MGW_STEP(c, 0, 0)
+        MGW_STEP(c, 1, 0)
+        MGW_STEP(d, 0, 16)
+        MGW_STEP(d, 1, 16)
+        #undef MGW_STEP
+    }
+    // Rows and columns outside C are dropped by the 2D write.
+    #define MGW_STORE(V, DM, DN) { ushort _o[8]; vstore8(intel_convert_bfloat168_as_ushort8(V), 0, _o); \
+        intel_sub_group_2d_block_write_16b_8r16x1c((global void*)C, N * 2, M, N * 2, (int2)(n0 + (DN), m0 + (DM)), _o); }
+    MGW_STORE(c0, 0, 0)  MGW_STORE(c1, 8, 0)  MGW_STORE(c2, 16, 0)  MGW_STORE(c3, 24, 0)
+    MGW_STORE(d0, 0, 16) MGW_STORE(d1, 8, 16) MGW_STORE(d2, 16, 16) MGW_STORE(d3, 24, 16)
+    #undef MGW_STORE
+}
+
+// V8x. XMX form of mg_vis_attn_bf16 (256-GRF module): one sub-group owns 16 query rows of one head and walks the 16-token
+//      tiles of its segment. Each tile is read once, by 2D block messages that deliver the DPAS layout, and serves both
+//      8-row halves. No SLM and no barrier: neighbouring sub-groups hit the same tiles in L1.
+//      p is applied in BF16 and l sums the same rounded p, so the weights of a row add up to one.
+// Grid: (ceil(N_p / 128), H, 1), Local: (128, 1, 1)
+#define MGV_READ_K(N) intel_sub_group_2d_block_read_transpose_32b_16r8x1c((global void*)K, pitch, N_p, pitch, (int2)(h * 48 + 8 * (N), t0), t)
+#define MGV_READ_V(N) intel_sub_group_2d_block_read_transform_16b_16r16x1c((global void*)V, pitch, N_p, pitch, (int2)(h * 96 + 16 * (N), t0), t)
+#define MGV_READ_Q(DST, R0, N) { ushort _q[8]; \
+    intel_sub_group_2d_block_read_16b_8r16x1c((global void*)Q, pitch, N_p, pitch, (int2)(h * 96 + 16 * (N), (R0)), _q); \
+    DST = (short8)((short)_q[0], (short)_q[1], (short)_q[2], (short)_q[3], (short)_q[4], (short)_q[5], (short)_q[6], (short)_q[7]); }
+#define MGV_TILE (int8)((int)t[0], (int)t[1], (int)t[2], (int)t[3], (int)t[4], (int)t[5], (int)t[6], (int)t[7])
+
+// Raises the running maximum of 8 rows to cover the scores of this tile. Returns the factor for the older sums.
+inline float8 mgv_raise_max(const float8 sc, float8* m_max) {
+    float8 nm;
+    #define MGV_NM(R) nm.s##R = fmax((*m_max).s##R, sub_group_reduce_max(sc.s##R));
+    MGV_NM(0) MGV_NM(1) MGV_NM(2) MGV_NM(3) MGV_NM(4) MGV_NM(5) MGV_NM(6) MGV_NM(7)
+    #undef MGV_NM
+    const float8 al = select((float8)(1.0f), native_exp2(*m_max - nm), isgreater(nm, *m_max));
+    *m_max = nm;
+    return al;
+}
+inline int mgv_any_above(const float8 sc, const float8 m) {
+    const int8 g = isgreater(sc, m);
+    const int4 a = g.lo | g.hi;
+    const int2 b = a.lo | a.hi;
+    return sub_group_ballot((b.x | b.y) != 0).x != 0u;
+}
+
+__attribute__((reqd_work_group_size(128, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(MG_SG)))
+kernel void mg_vis_attn_xmx_d96_bf16(
+    const global ushort* restrict Q,
+    const global ushort* restrict K,
+    const global ushort* restrict V,
+    const global int*    restrict cu_seqlens,
+    global ushort*       restrict O,
+    const int n_segs, const int N_p, const int H, const int D, const float scale
+) {
+    const int lane = (int)get_sub_group_local_id();
+    const int q0   = ((int)get_group_id(0) * 8 + (int)get_sub_group_id()) * 16;
+    const int h    = (int)get_group_id(1);
+    if (q0 >= N_p || h >= H || D != 96) return;
+    const int pitch = H * 192;
+    const float qk_scale = scale * MG_LOG2E;
+
+    // Segment of the first row; the following rows step forward from there. Lane r holds the bounds of row q0 + r.
+    int lo = 0, hi = n_segs - 1;
+    while (lo < hi) {
+        const int mid = (lo + hi + 1) >> 1;
+        if (cu_seqlens[mid] <= q0) lo = mid;
+        else hi = mid - 1;
+    }
+    const int row = min(q0 + lane, N_p - 1);
+    while (cu_seqlens[lo + 1] <= row) ++lo;
+    const int r_lo = cu_seqlens[lo], r_hi = cu_seqlens[lo + 1];
+    const int all_lo = sub_group_reduce_max(r_lo), all_hi = sub_group_reduce_min(r_hi);
+    const int any_lo = sub_group_reduce_min(r_lo), any_hi = sub_group_reduce_max(r_hi);
+
+    short8 qa0, qa1, qa2, qa3, qa4, qa5, qb0, qb1, qb2, qb3, qb4, qb5;
+    MGV_READ_Q(qa0, q0, 0) MGV_READ_Q(qa1, q0, 1) MGV_READ_Q(qa2, q0, 2) MGV_READ_Q(qa3, q0, 3) MGV_READ_Q(qa4, q0, 4) MGV_READ_Q(qa5, q0, 5)
+    MGV_READ_Q(qb0, q0 + 8, 0) MGV_READ_Q(qb1, q0 + 8, 1) MGV_READ_Q(qb2, q0 + 8, 2) MGV_READ_Q(qb3, q0 + 8, 3) MGV_READ_Q(qb4, q0 + 8, 4) MGV_READ_Q(qb5, q0 + 8, 5)
+
+    float8 oa0 = (float8)(0.0f), oa1 = oa0, oa2 = oa0, oa3 = oa0, oa4 = oa0, oa5 = oa0;
+    float8 ob0 = oa0, ob1 = oa0, ob2 = oa0, ob3 = oa0, ob4 = oa0, ob5 = oa0;
+    float8 la = oa0, lb = oa0, ma = (float8)(-1e29f), mb = ma;
+
+    for (int t0 = any_lo & ~15; t0 < any_hi; t0 += 16) {
+        uint t[8];
+        float8 sa = (float8)(0.0f), sb = (float8)(0.0f);
+        #define MGV_QK(N) { MGV_READ_K(N); const int8 _t = MGV_TILE; \
+            sa = intel_sub_group_bf16_bf16_matrix_mad_k16(qa##N, _t, sa); \
+            sb = intel_sub_group_bf16_bf16_matrix_mad_k16(qb##N, _t, sb); }
+        MGV_QK(0) MGV_QK(1) MGV_QK(2) MGV_QK(3) MGV_QK(4) MGV_QK(5)
+        #undef MGV_QK
+        sa *= qk_scale;
+        sb *= qk_scale;
+        if (t0 < all_lo || t0 + 16 > all_hi) {
+            const int tok = t0 + lane;
+            #define MGV_MASK(S, R, L) if (tok < sub_group_broadcast(r_lo, L) || tok >= sub_group_broadcast(r_hi, L)) S.s##R = -1e30f;
+            MGV_MASK(sa, 0, 0) MGV_MASK(sa, 1, 1) MGV_MASK(sa, 2,  2) MGV_MASK(sa, 3,  3) MGV_MASK(sa, 4,  4) MGV_MASK(sa, 5,  5) MGV_MASK(sa, 6,  6) MGV_MASK(sa, 7,  7)
+            MGV_MASK(sb, 0, 8) MGV_MASK(sb, 1, 9) MGV_MASK(sb, 2, 10) MGV_MASK(sb, 3, 11) MGV_MASK(sb, 4, 12) MGV_MASK(sb, 5, 13) MGV_MASK(sb, 6, 14) MGV_MASK(sb, 7, 15)
+            #undef MGV_MASK
+        }
+        if (mgv_any_above(sa, ma)) {
+            const float8 al = mgv_raise_max(sa, &ma);
+            oa0 *= al; oa1 *= al; oa2 *= al; oa3 *= al; oa4 *= al; oa5 *= al; la *= al;
+        }
+        if (mgv_any_above(sb, mb)) {
+            const float8 al = mgv_raise_max(sb, &mb);
+            ob0 *= al; ob1 *= al; ob2 *= al; ob3 *= al; ob4 *= al; ob5 *= al; lb *= al;
+        }
+        const ushort8 pa = intel_convert_bfloat168_as_ushort8(native_exp2(sa - ma));
+        const ushort8 pb = intel_convert_bfloat168_as_ushort8(native_exp2(sb - mb));
+        la += as_float8(convert_uint8(pa) << 16);
+        lb += as_float8(convert_uint8(pb) << 16);
+        #define MGV_PV(N) { MGV_READ_V(N); const int8 _t = MGV_TILE; \
+            oa##N = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(pa), _t, oa##N); \
+            ob##N = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(pb), _t, ob##N); }
+        MGV_PV(0) MGV_PV(1) MGV_PV(2) MGV_PV(3) MGV_PV(4) MGV_PV(5)
+        #undef MGV_PV
+    }
+
+    #define MGV_OUT(X, R) mg_f2bf((X).s##R * _i)
+    #define MGV_STORE(P, L, R, R0) if (q0 + (R0) + (R) < N_p) { \
+        const float _l = sub_group_reduce_add(L.s##R); \
+        const float _i = (_l > 0.0f) ? (1.0f / _l) : 0.0f; \
+        global ushort* _o = O + ((size_t)(q0 + (R0) + (R)) * (size_t)H + (size_t)h) * 96ULL + (size_t)lane; \
+        _o[ 0] = MGV_OUT(P##0, R); _o[16] = MGV_OUT(P##1, R); _o[32] = MGV_OUT(P##2, R); \
+        _o[48] = MGV_OUT(P##3, R); _o[64] = MGV_OUT(P##4, R); _o[80] = MGV_OUT(P##5, R); }
+    MGV_STORE(oa, la, 0, 0) MGV_STORE(oa, la, 1, 0) MGV_STORE(oa, la, 2, 0) MGV_STORE(oa, la, 3, 0)
+    MGV_STORE(oa, la, 4, 0) MGV_STORE(oa, la, 5, 0) MGV_STORE(oa, la, 6, 0) MGV_STORE(oa, la, 7, 0)
+    MGV_STORE(ob, lb, 0, 8) MGV_STORE(ob, lb, 1, 8) MGV_STORE(ob, lb, 2, 8) MGV_STORE(ob, lb, 3, 8)
+    MGV_STORE(ob, lb, 4, 8) MGV_STORE(ob, lb, 5, 8) MGV_STORE(ob, lb, 6, 8) MGV_STORE(ob, lb, 7, 8)
+    #undef MGV_STORE
+    #undef MGV_OUT
+}
+
 // 28. Xe2 XMX DPAS Causal GQA Prefill (D=128, up to 16:1 GQA = all 16 SGs active!, BF16 KV, SWA + Global + Ring).
 //     Double-buffered 16 KiB SLM (1 barrier/tile), split-BF16 P=hi+lo for ~2^-17 PV precision, reverse WG scheduling.
 // Grid: (ceil(M / 8), H_kv, 1), Local: (256, 1, 1)
 #define MGX_KT 1024
 #define MGX_VT 1024
+
+// KV tile loads: one 2D message per sub-group fetches 16 tokens x 16 dims. Sub-groups 8..15 read K transposed (dword
+// columns = VNNI rows), 0..7 read V VNNI-packed. y = cache row of the tile's first token, rows = readable cache rows;
+// rows past the surface read as 0. A tile that wraps at the ring end takes its second part from a read at y - ring_cap.
+inline uint8 mgx_read_k16(const global ushort* c, const int pitch, const int rows, const int x, const int y) {
+    uint d[8];
+    intel_sub_group_2d_block_read_transpose_32b_16r8x1c((global void*)c, pitch, rows, pitch, (int2)(x >> 1, y), d);
+    return vload8(0, d);
+}
+inline uint8 mgx_read_v16(const global ushort* c, const int pitch, const int rows, const int x, const int y) {
+    uint d[8];
+    intel_sub_group_2d_block_read_transform_16b_16r16x1c((global void*)c, pitch, rows, pitch, (int2)(x, y), d);
+    return vload8(0, d);
+}
+#define MGX_LOAD_TILE(FN, R, C, SL) { \
+    const int _y = sub_group_broadcast((SL), 0); \
+    if (_y >= 0) { \
+        R = FN(C, kv_pitch, kv_rows, kv_x, _y); \
+        if (ring_cap > 0 && _y + 16 > ring_cap) R |= FN(C, kv_pitch, kv_rows, kv_x, _y - ring_cap); \
+    } \
+}
+#define MGX_LOAD_K(SL) if (sg >= 8) MGX_LOAD_TILE(mgx_read_k16, kr, K_cache, SL)
+#define MGX_LOAD_V(SL) if (sg <  8) MGX_LOAD_TILE(mgx_read_v16, vr, V_cache, SL)
+#define MGX_STORE_K(B) if (sg >= 8) intel_sub_group_block_write8(k_slm + (B) * MGX_KT + (sg & 7) * 128, kr);
+#define MGX_STORE_V(B) if (sg <  8) intel_sub_group_block_write8(v_slm + (B) * MGX_VT + (sg & 7) * 128, vr);
 
 inline int mgx_tile_slot(const int J, const int lane, const int k_start, const int k_end, const int ring_cap) {
     const int k_pos = k_start + J * 16 + lane;
@@ -6209,9 +6568,6 @@ kernel void mg_gqa_prefill_xmx_d128(
     const int m0    = wg_q * 8;
     if (m0 >= M || hk >= H_kv) return;
     const int q_cnt = min(8, M - m0);
-    const ulong kv_tok = (ulong)H_kv * 128ULL;
-    const int vp    = sg & 7;
-    const int vh    = sg >> 3;
     const float qk_scale = attn_scale * MG_LOG2E;
 
     const int pos_first = pos0 + m0;
@@ -6234,28 +6590,11 @@ kernel void mg_gqa_prefill_xmx_d128(
         #undef MGX_LOAD_Q_ROW
     }
 
-    uint4   kr = (uint4)(0u);
-    ushort4 va = (ushort4)(0), vb = (ushort4)(0);
-    const global ushort* kc = K_cache + (size_t)hk * 128ULL + (size_t)sg * 8ULL;
-    const global ushort* vc = V_cache + (size_t)hk * 128ULL + (size_t)vh * 64ULL;
+    uint8 kr = (uint8)(0u), vr = (uint8)(0u);
+    const int kv_pitch = H_kv * 256;
+    const int kv_rows  = (ring_cap > 0) ? min(ring_cap, k_end) : k_end;
+    const int kv_x     = hk * 128 + (sg & 7) * 16;
 
-    #define MGX_LOAD_K(SL) { \
-        if ((SL) >= 0) kr = vload4(0, (const global uint*)(kc + (ulong)(uint)(SL) * kv_tok)); \
-    }
-    #define MGX_LOAD_V(SL) { \
-        const int _nta = sub_group_broadcast((SL), 2 * vp); \
-        const int _ntb = sub_group_broadcast((SL), 2 * vp + 1); \
-        va = (_nta >= 0) ? intel_sub_group_block_read_us4(vc + (ulong)(uint)_nta * kv_tok) : (ushort4)(0); \
-        vb = (_ntb >= 0) ? intel_sub_group_block_read_us4(vc + (ulong)(uint)_ntb * kv_tok) : (ushort4)(0); \
-    }
-    #define MGX_STORE_K(B) intel_sub_group_block_write4(k_slm + (B) * MGX_KT + sg * 64, kr);
-    #define MGX_STORE_V(B) { \
-        local uint* _nvs = v_slm + (B) * MGX_VT + vh * 512 + vp * 16; \
-        intel_sub_group_block_write(_nvs +   0, as_uint((ushort2)(va.s0, vb.s0))); \
-        intel_sub_group_block_write(_nvs + 128, as_uint((ushort2)(va.s1, vb.s1))); \
-        intel_sub_group_block_write(_nvs + 256, as_uint((ushort2)(va.s2, vb.s2))); \
-        intel_sub_group_block_write(_nvs + 384, as_uint((ushort2)(va.s3, vb.s3))); \
-    }
     #define MGX_TILE(J, SL, AM) { \
         SL = mgx_tile_slot((J), lane, k_start, k_end, ring_cap); \
         AM = mgx_tile_mask((J), lane, k_start, k_end, pos_first, q_cnt, swa_window); \
@@ -6332,10 +6671,6 @@ kernel void mg_gqa_prefill_xmx_d128(
         MGX_TILE(i + 4, s3, am3);
     }
     #undef MGX_TILE
-    #undef MGX_STORE_V
-    #undef MGX_STORE_K
-    #undef MGX_LOAD_V
-    #undef MGX_LOAD_K
 
     if (hvalid) {
         #define MGX_STORE_ROW(R) if ((R) < q_cnt) { \
@@ -6386,9 +6721,6 @@ kernel void mg_gqa_splitkv_xmx_d128(
     const int m0    = wg_q * 8;
     if (m0 >= M || hk >= H_kv || sp >= n_splits) return;
     const int q_cnt = min(8, M - m0);
-    const ulong kv_tok = (ulong)H_kv * 128ULL;
-    const int vp    = sg & 7;
-    const int vh    = sg >> 3;
     const float qk_scale = attn_scale * MG_LOG2E;
 
     const int pos_first = pos0 + m0;
@@ -6414,28 +6746,11 @@ kernel void mg_gqa_splitkv_xmx_d128(
         #undef MGX_LOAD_Q_ROW
     }
 
-    uint4   kr = (uint4)(0u);
-    ushort4 va = (ushort4)(0), vb = (ushort4)(0);
-    const global ushort* kc = K_cache + (size_t)hk * 128ULL + (size_t)sg * 8ULL;
-    const global ushort* vc = V_cache + (size_t)hk * 128ULL + (size_t)vh * 64ULL;
+    uint8 kr = (uint8)(0u), vr = (uint8)(0u);
+    const int kv_pitch = H_kv * 256;
+    const int kv_rows  = (ring_cap > 0) ? min(ring_cap, k_end) : k_end;
+    const int kv_x     = hk * 128 + (sg & 7) * 16;
 
-    #define MGX_LOAD_K(SL) { \
-        if ((SL) >= 0) kr = vload4(0, (const global uint*)(kc + (ulong)(uint)(SL) * kv_tok)); \
-    }
-    #define MGX_LOAD_V(SL) { \
-        const int _nta = sub_group_broadcast((SL), 2 * vp); \
-        const int _ntb = sub_group_broadcast((SL), 2 * vp + 1); \
-        va = (_nta >= 0) ? intel_sub_group_block_read_us4(vc + (ulong)(uint)_nta * kv_tok) : (ushort4)(0); \
-        vb = (_ntb >= 0) ? intel_sub_group_block_read_us4(vc + (ulong)(uint)_ntb * kv_tok) : (ushort4)(0); \
-    }
-    #define MGX_STORE_K(B) intel_sub_group_block_write4(k_slm + (B) * MGX_KT + sg * 64, kr);
-    #define MGX_STORE_V(B) { \
-        local uint* _nvs = v_slm + (B) * MGX_VT + vh * 512 + vp * 16; \
-        intel_sub_group_block_write(_nvs +   0, as_uint((ushort2)(va.s0, vb.s0))); \
-        intel_sub_group_block_write(_nvs + 128, as_uint((ushort2)(va.s1, vb.s1))); \
-        intel_sub_group_block_write(_nvs + 256, as_uint((ushort2)(va.s2, vb.s2))); \
-        intel_sub_group_block_write(_nvs + 384, as_uint((ushort2)(va.s3, vb.s3))); \
-    }
     #define MGX_TILE(J, SL, AM) { \
         const int _nt0 = (a0 + (J) * n_splits) << 4; \
         SL = mgx_tile_slot(0, lane, _nt0, k_end, ring_cap); \
@@ -6515,10 +6830,6 @@ kernel void mg_gqa_splitkv_xmx_d128(
         }
     }
     #undef MGX_TILE
-    #undef MGX_STORE_V
-    #undef MGX_STORE_K
-    #undef MGX_LOAD_V
-    #undef MGX_LOAD_K
 
     if (hvalid) {
         // m is kept in the log2 domain here; mg_gqa_splitkv_s2_bf16 expects natural-log units (exp2((m_i - m_g) * log2e)).
@@ -6721,75 +7032,92 @@ kernel void mg_dflash_bidir_attn_xmx_d128(
     }
 }
 
-inline ushort4 mgx_load_v_q4(
-    const global uchar* V_q4, const global half* V_sc, const global half* V_off,
-    const int sl, const int hk, const int H_kv, const int vh, const int lane
+// Q4 KV tile, first half: raw registers. One transposed 2D message per sub-group brings two dwords (16 dims) of 16 tokens
+// (lane = token), plus the gs=32 scale and bias of those tokens. Tokens past the last row become 0.
+typedef struct { uint d0, d1; float sc, bi; } mgx_q4_raw;
+
+inline mgx_q4_raw mgx_q4_fetch(
+    const global uchar* q4, const global half* scale, const global half* off,
+    const int x16, const int hk, const int H_kv, const int t0, const int t_end, const int lane
 ) {
-    if (sl < 0) return (ushort4)(0);
-    const size_t q4_base = ((size_t)sl * (size_t)H_kv + (size_t)hk) * 64ULL + (size_t)vh * 32ULL;
-    const size_t sc_base = ((size_t)sl * (size_t)H_kv + (size_t)hk) * 4ULL  + (size_t)vh * 2ULL;
-    const float sc0 = (float)V_sc[sc_base + 0];
-    const float bi0 = (float)V_off[sc_base + 0] * sc0;
-    const float sc1 = (float)V_sc[sc_base + 1];
-    const float bi1 = (float)V_off[sc_base + 1] * sc1;
-    const int hb = lane >> 1;
-    const int sh = (lane & 1) << 2;
-    const uint q0 = ((uint)V_q4[q4_base +  0 + hb] >> sh) & 15u;
-    const uint q1 = ((uint)V_q4[q4_base +  8 + hb] >> sh) & 15u;
-    const uint q2 = ((uint)V_q4[q4_base + 16 + hb] >> sh) & 15u;
-    const uint q3 = ((uint)V_q4[q4_base + 24 + hb] >> sh) & 15u;
-    return (ushort4)(
-        mg_f2bf(fma((float)q0, sc0, bi0)),
-        mg_f2bf(fma((float)q1, sc0, bi0)),
-        mg_f2bf(fma((float)q2, sc1, bi1)),
-        mg_f2bf(fma((float)q3, sc1, bi1))
-    );
+    mgx_q4_raw r;
+    uint d[8];
+    const int pitch = H_kv * 64;
+    intel_sub_group_2d_block_read_transpose_32b_16r8x1c((global void*)q4, pitch, t_end, pitch, (int2)(hk * 16 + x16 * 2, t0), d);
+    r.d0 = d[0];
+    r.d1 = d[1];
+    const int tok = t0 + lane;
+    const size_t so = ((size_t)min(tok, t_end - 1) * (size_t)H_kv + (size_t)hk) * 4ULL + (size_t)(x16 >> 1);
+    const float sc = (float)scale[so];
+    const float bi = (float)off[so] * sc;
+    r.sc = (tok < t_end) ? sc : 0.0f;
+    r.bi = (tok < t_end) ? bi : 0.0f;
+    return r;
 }
 
-// 28b. Xe2 XMX DPAS Causal GQA Prefill for Global QAT fractional_q4 (gs=32) KV (D=128, up to 16:1 GQA = all 16 SGs active!).
-//      Unpacks each 16-row Q4 KV tile ONCE into double-buffered 16 KiB SLM, then executes identical XMX DPAS Q@K^T + P@V.
-// Grid: (ceil(M / 8), H_kv, 1), Local: (256, 1, 1)
-__attribute__((reqd_work_group_size(256, 1, 1)))
-__attribute__((intel_reqd_sub_group_size(MG_SG)))
-kernel void mg_gqa_prefill_q4_xmx_d128(
-    const global ushort* restrict Q,
-    const global uchar*  restrict K_q4,
-    const global half*   restrict K_sc,
-    const global half*   restrict K_off,
-    const global uchar*  restrict V_q4,
-    const global half*   restrict V_sc,
-    const global half*   restrict V_off,
-    global ushort*       restrict O,
-    const int M, const int H_q, const int H_kv,
-    const int pos0, const float attn_scale
-) {
-    local uint k_slm[2 * MGX_KT] __attribute__((aligned(64)));
-    local uint v_slm[2 * MGX_VT] __attribute__((aligned(64)));
+// Q4 KV tile, second half: BF16 VNNI rows for DPAS. K: rows = dim pairs, lane = token.
+inline uint8 mgx_q4_k_tile(const mgx_q4_raw r) {
+    return (uint8)(mg_q4_u32_to_bf16x8(r.d0, r.sc, r.bi), mg_q4_u32_to_bf16x8(r.d1, r.sc, r.bi));
+}
+// Every lane must execute both broadcasts, including the lane supplying the token.
+inline uint mgx_q4_v_bits(const mgx_q4_raw r, const int lane, const uint token) {
+    const uint lo = sub_group_broadcast(r.d0, token);
+    const uint hi = sub_group_broadcast(r.d1, token);
+    const uint word = lane < 8 ? lo : hi;
+    const uint code = (word >> ((lane & 7) * 4)) & 15u;
+    return (uint)as_ushort(convert_half(fma((float)code, sub_group_broadcast(r.sc, token),
+                                                        sub_group_broadcast(r.bi, token))));
+}
 
-    const int wg_q  = (int)get_num_groups(0) - 1 - (int)get_group_id(0);
-    const int hk    = (int)get_group_id(1);
+// V as FP16: rows = token pairs, lane = dim.
+inline uint8 mgx_q4_v_tile(const mgx_q4_raw r, const int lane) {
+    uint8 v;
+    #define MGX_V2(P) v.s##P = mgx_q4_v_bits(r, lane, 2 * P) | (mgx_q4_v_bits(r, lane, 2 * P + 1) << 16);
+    MGX_V2(0) MGX_V2(1) MGX_V2(2) MGX_V2(3) MGX_V2(4) MGX_V2(5) MGX_V2(6) MGX_V2(7)
+    #undef MGX_V2
+    return v;
+}
+
+// Shared body of the Q4 (gs=32) global KV attention kernels, D=128, up to 16:1 GQA.
+//   nsg = 16: 8 query rows per work-group; nsg = 32: 16 rows, so two row blocks share one unpacked tile.
+//   n_splits = 0: whole KV range, normalised BF16 rows to O (prefill).
+//   n_splits > 0: this work-group owns the absolute 16-token tiles with (tile % n_splits) == sp and writes (m, l, o)
+//                 partials for mg_gqa_splitkv_s2_bf16. The tile sequence of a row does not depend on M: M=1 = M=2..16.
+// Sub-groups 0..7 unpack V, 8..15 unpack K of a tile, once per work-group into double-buffered SLM.
+__attribute__((always_inline))
+void mgx_q4_attn(
+    const global ushort* restrict Q,
+    const global uchar* restrict K_q4, const global half* restrict K_sc, const global half* restrict K_off,
+    const global uchar* restrict V_q4, const global half* restrict V_sc, const global half* restrict V_off,
+    global ushort* restrict O,
+    global float* restrict part_m, global float* restrict part_l, global float* restrict part_o,
+    const int M, const int H_q, const int H_kv, const int pos0, const float attn_scale,
+    const int n_splits, const int wg_q, const int hk, const int sp, const int nsg,
+    local uint* k_slm, local uint* v_slm
+) {
+    const int wg_rows = nsg >> 1;
+    const int m_wg    = wg_q * wg_rows;
+    if (m_wg >= M || hk >= H_kv || (n_splits > 0 && sp >= n_splits)) return;
     const int sg    = (int)get_sub_group_id();
     const int lane  = (int)get_sub_group_local_id();
     const int gqa_n = H_q / H_kv;
-    const int hvalid = (sg < gqa_n);
-    const int hq    = hk * gqa_n + sg;
-    const int m0    = wg_q * 8;
-    if (m0 >= M || hk >= H_kv) return;
-    const int q_cnt = min(8, M - m0);
-    const int vp    = sg & 7;
-    const int vh    = sg >> 3;
-    const int k_grp = sg >> 2;
+    const int m0    = m_wg + (sg >> 4) * 8;
+    const int q_cnt = clamp(M - m0, 0, 8);
+    const int hvalid = ((sg & 15) < gqa_n) && (q_cnt > 0);
+    const int hq    = hk * gqa_n + (sg & 15);
     const float qk_scale = attn_scale * MG_LOG2E;
 
     const int pos_first = pos0 + m0;
-    const int pos_last  = pos_first + q_cnt - 1;
-    const int k_end     = pos_last + 1;
-    const int n_tiles   = (k_end > 0) ? ((k_end + 15) >> 4) : 0;
+    const int k_end     = pos0 + min(M, m_wg + wg_rows);
+    const int t_hi      = (k_end - 1) >> 4;
+    const int step      = (n_splits > 0) ? n_splits : 1;
+    const int a0        = (n_splits > 0) ? sp : 0;
+    const int n_tiles   = (a0 <= t_hi) ? ((t_hi - a0) / step + 1) : 0;
     const uint inv_rows = (0xFFu << q_cnt) & 0xFFu;
 
     short8 q0 = (short8)(0), q1 = (short8)(0), q2 = (short8)(0), q3 = (short8)(0);
     short8 q4 = (short8)(0), q5 = (short8)(0), q6 = (short8)(0), q7 = (short8)(0);
-    if (hvalid) {
+    if (hvalid && n_tiles > 0) {
         #define MGX_LOAD_Q_ROW(R) if ((R) < q_cnt) { \
             const ushort8 _nv = intel_sub_group_block_read_us8(Q + ((size_t)(m0 + (R)) * (size_t)H_q + (size_t)hq) * 128ULL); \
             q0.s##R = (short)_nv.s0; q1.s##R = (short)_nv.s1; q2.s##R = (short)_nv.s2; q3.s##R = (short)_nv.s3; \
@@ -6800,114 +7128,99 @@ kernel void mg_gqa_prefill_q4_xmx_d128(
         #undef MGX_LOAD_Q_ROW
     }
 
-    uint4   kr = (uint4)(0u);
-    ushort4 va = (ushort4)(0), vb = (ushort4)(0);
-
-    #define MGX_LOAD_KQ4(SL) { \
-        if ((SL) >= 0) { \
-            const size_t _qo = ((size_t)(uint)(SL) * (size_t)H_kv + (size_t)hk) * 64ULL; \
-            const size_t _so = ((size_t)(uint)(SL) * (size_t)H_kv + (size_t)hk) * 4ULL + (size_t)k_grp; \
-            const uint _ku = ((const global uint*)(K_q4 + _qo))[sg]; \
-            const float _ksc = (float)K_sc[_so]; \
-            kr = mg_q4_u32_to_bf16x8(_ku, _ksc, (float)K_off[_so] * _ksc); \
-        } else { kr = (uint4)(0u); } \
+    // nsg = 16: every sub-group unpacks a part of every tile. nsg = 32: row block 0 takes the even tiles, 1 the odd ones.
+    const int nb   = nsg >> 4;
+    const int x16  = sg & 7;
+    const int is_k = (sg >> 3) & 1;
+    const int mine = sg >> 4;
+    mgx_q4_raw raw = {0u, 0u, 0.0f, 0.0f};
+    #define MGX_T0(J)    ((a0 + (J) * step) << 4)
+    #define MGX_OWN(J)   ((nb == 1) || (((J) & 1) == mine))
+    #define MGX_FETCH(J) if ((J) < n_tiles && MGX_OWN(J)) { \
+        if (is_k) raw = mgx_q4_fetch(K_q4, K_sc, K_off, x16, hk, H_kv, MGX_T0(J), k_end, lane); \
+        else      raw = mgx_q4_fetch(V_q4, V_sc, V_off, x16, hk, H_kv, MGX_T0(J), k_end, lane); \
     }
-    #define MGX_LOAD_VQ4(SL) { \
-        const int _nta = sub_group_broadcast((SL), 2 * vp); \
-        const int _ntb = sub_group_broadcast((SL), 2 * vp + 1); \
-        va = mgx_load_v_q4(V_q4, V_sc, V_off, _nta, hk, H_kv, vh, lane); \
-        vb = mgx_load_v_q4(V_q4, V_sc, V_off, _ntb, hk, H_kv, vh, lane); \
+    #define MGX_PUT(J) if ((J) < n_tiles && MGX_OWN(J)) { \
+        if (is_k) intel_sub_group_block_write8(k_slm + ((J) & 1) * MGX_KT + x16 * 128, mgx_q4_k_tile(raw)); \
+        else      intel_sub_group_block_write8(v_slm + ((J) & 1) * MGX_VT + x16 * 128, mgx_q4_v_tile(raw, lane)); \
     }
-    #define MGX_STORE_K(B) intel_sub_group_block_write4(k_slm + (B) * MGX_KT + sg * 64, kr);
-    #define MGX_STORE_V(B) { \
-        local uint* _nvs = v_slm + (B) * MGX_VT + vh * 512 + vp * 16; \
-        intel_sub_group_block_write(_nvs +   0, as_uint((ushort2)(va.s0, vb.s0))); \
-        intel_sub_group_block_write(_nvs + 128, as_uint((ushort2)(va.s1, vb.s1))); \
-        intel_sub_group_block_write(_nvs + 256, as_uint((ushort2)(va.s2, vb.s2))); \
-        intel_sub_group_block_write(_nvs + 384, as_uint((ushort2)(va.s3, vb.s3))); \
-    }
-    #define MGX_TILE(J, SL, AM) { \
-        SL = mgx_tile_slot((J), lane, 0, k_end, 0); \
-        AM = mgx_tile_mask((J), lane, 0, k_end, pos_first, q_cnt, 0); \
-    }
-
-    int s0, s1, s2, s3;
-    uint am0, am1, am2, am3;
-    MGX_TILE(0, s0, am0);
-    MGX_TILE(1, s1, am1);
-    MGX_TILE(2, s2, am2);
-    MGX_TILE(3, s3, am3);
-    MGX_LOAD_KQ4(s0); MGX_STORE_K(0);
-    MGX_LOAD_KQ4(s1); MGX_STORE_K(1);
-    MGX_LOAD_VQ4(s0); MGX_STORE_V(0);
-    MGX_LOAD_KQ4(s2);
-    MGX_LOAD_VQ4(s1);
-    barrier(CLK_LOCAL_MEM_FENCE);
 
     float8 o0 = (float8)(0.0f), o1 = (float8)(0.0f), o2 = (float8)(0.0f), o3 = (float8)(0.0f);
     float8 o4 = (float8)(0.0f), o5 = (float8)(0.0f), o6 = (float8)(0.0f), o7 = (float8)(0.0f);
     float8 lp    = (float8)(0.0f);
     float8 m_max = (float8)(-1e29f);
 
+    // Tile i is read from SLM buffer i & 1 while tile i + 1 is written to the other one: one barrier per tile.
+    MGX_FETCH(0) MGX_PUT(0)
+    MGX_FETCH(1)
     for (int i = 0; i < n_tiles; ++i) {
-        const int cur = i & 1;
-        float8 sc = (float8)(0.0f);
-        if (hvalid) {
-            local const uint* kb = k_slm + cur * MGX_KT;
-            #define MGX_QK(N) sc = intel_sub_group_bf16_bf16_matrix_mad_k16(q##N, as_int8(intel_sub_group_block_read8(kb + 128 * N)), sc);
-            MGX_QK(0) MGX_QK(1) MGX_QK(2) MGX_QK(3) MGX_QK(4) MGX_QK(5) MGX_QK(6) MGX_QK(7)
-            #undef MGX_QK
-        }
         barrier(CLK_LOCAL_MEM_FENCE);
-        MGX_STORE_K(cur);
-        MGX_LOAD_KQ4(s3);
-        MGX_STORE_V(cur ^ 1);
-        MGX_LOAD_VQ4(s2);
-        if (hvalid) {
-            sc *= qk_scale;
-            if (sub_group_ballot((am0 | inv_rows) != 0xFFu).x != 0u) {
-                #define MGX_MASK_ROW(R) sc.s##R = ((am0 >> (R)) & 1u) ? sc.s##R : -1e30f;
-                MGX_MASK_ROW(0) MGX_MASK_ROW(1) MGX_MASK_ROW(2) MGX_MASK_ROW(3)
-                MGX_MASK_ROW(4) MGX_MASK_ROW(5) MGX_MASK_ROW(6) MGX_MASK_ROW(7)
-                #undef MGX_MASK_ROW
-            }
-            const int inc = (sc.s0 > m_max.s0) | (sc.s1 > m_max.s1) | (sc.s2 > m_max.s2) | (sc.s3 > m_max.s3) |
-                            (sc.s4 > m_max.s4) | (sc.s5 > m_max.s5) | (sc.s6 > m_max.s6) | (sc.s7 > m_max.s7);
-            if (sub_group_ballot(inc != 0).x != 0u) {
-                float8 nm;
-                nm.s0 = fmax(m_max.s0, sub_group_reduce_max(sc.s0)); nm.s1 = fmax(m_max.s1, sub_group_reduce_max(sc.s1));
-                nm.s2 = fmax(m_max.s2, sub_group_reduce_max(sc.s2)); nm.s3 = fmax(m_max.s3, sub_group_reduce_max(sc.s3));
-                nm.s4 = fmax(m_max.s4, sub_group_reduce_max(sc.s4)); nm.s5 = fmax(m_max.s5, sub_group_reduce_max(sc.s5));
-                nm.s6 = fmax(m_max.s6, sub_group_reduce_max(sc.s6)); nm.s7 = fmax(m_max.s7, sub_group_reduce_max(sc.s7));
-                const float8 al = select((float8)(1.0f), native_exp2(m_max - nm), isgreater(nm, m_max));
-                m_max = nm;
-                o0 *= al; o1 *= al; o2 *= al; o3 *= al;
-                o4 *= al; o5 *= al; o6 *= al; o7 *= al;
-                lp *= al;
-            }
-            const float8 p = native_exp2(sc - m_max);
-            lp += p;
-            const ushort8 ph = intel_convert_bfloat168_as_ushort8(p);
-            const short8 pb = as_short8(ph);
-            const short8 pl = as_short8(intel_convert_bfloat168_as_ushort8(p - as_float8(convert_uint8(ph) << 16)));
-            local const uint* vb_ = v_slm + cur * MGX_VT;
-            #define MGX_PV(N) { const int8 _nvb = as_int8(intel_sub_group_block_read8(vb_ + 128 * N)); \
-                o##N = intel_sub_group_bf16_bf16_matrix_mad_k16(pb, _nvb, o##N); \
-                o##N = intel_sub_group_bf16_bf16_matrix_mad_k16(pl, _nvb, o##N); }
-            MGX_PV(0) MGX_PV(1) MGX_PV(2) MGX_PV(3) MGX_PV(4) MGX_PV(5) MGX_PV(6) MGX_PV(7)
-            #undef MGX_PV
+        MGX_PUT(i + 1)
+        MGX_FETCH(i + 2)
+        if (!hvalid) continue;
+        const int cur = i & 1;
+        const uint am = mgx_tile_mask(0, lane, MGX_T0(i), k_end, pos_first, q_cnt, 0);
+        float8 sc = (float8)(0.0f);
+        local const uint* kb = k_slm + cur * MGX_KT;
+        #define MGX_QK(N) sc = intel_sub_group_bf16_bf16_matrix_mad_k16(q##N, as_int8(intel_sub_group_block_read8(kb + 128 * N)), sc);
+        MGX_QK(0) MGX_QK(1) MGX_QK(2) MGX_QK(3) MGX_QK(4) MGX_QK(5) MGX_QK(6) MGX_QK(7)
+        #undef MGX_QK
+        sc *= qk_scale;
+        if (sub_group_ballot((am | inv_rows) != 0xFFu).x != 0u) {
+            #define MGX_MASK_ROW(R) sc.s##R = ((am >> (R)) & 1u) ? sc.s##R : -1e30f;
+            MGX_MASK_ROW(0) MGX_MASK_ROW(1) MGX_MASK_ROW(2) MGX_MASK_ROW(3)
+            MGX_MASK_ROW(4) MGX_MASK_ROW(5) MGX_MASK_ROW(6) MGX_MASK_ROW(7)
+            #undef MGX_MASK_ROW
         }
-        am0 = am1; am1 = am2; am2 = am3;
-        s2 = s3;
-        MGX_TILE(i + 4, s3, am3);
+        const int inc = (sc.s0 > m_max.s0) | (sc.s1 > m_max.s1) | (sc.s2 > m_max.s2) | (sc.s3 > m_max.s3) |
+                        (sc.s4 > m_max.s4) | (sc.s5 > m_max.s5) | (sc.s6 > m_max.s6) | (sc.s7 > m_max.s7);
+        if (sub_group_ballot(inc != 0).x != 0u) {
+            float8 nm;
+            nm.s0 = fmax(m_max.s0, sub_group_reduce_max(sc.s0)); nm.s1 = fmax(m_max.s1, sub_group_reduce_max(sc.s1));
+            nm.s2 = fmax(m_max.s2, sub_group_reduce_max(sc.s2)); nm.s3 = fmax(m_max.s3, sub_group_reduce_max(sc.s3));
+            nm.s4 = fmax(m_max.s4, sub_group_reduce_max(sc.s4)); nm.s5 = fmax(m_max.s5, sub_group_reduce_max(sc.s5));
+            nm.s6 = fmax(m_max.s6, sub_group_reduce_max(sc.s6)); nm.s7 = fmax(m_max.s7, sub_group_reduce_max(sc.s7));
+            const float8 al = select((float8)(1.0f), native_exp2(m_max - nm), isgreater(nm, m_max));
+            m_max = nm;
+            o0 *= al; o1 *= al; o2 *= al; o3 *= al;
+            o4 *= al; o5 *= al; o6 *= al; o7 *= al;
+            lp *= al;
+        }
+        const float8 p = native_exp2(sc - m_max);
+        lp += p;
+        // Tiny weights can add up over long contexts. Since p <= 1, scaling
+        // by 2^14 before the FP16 conversion keeps p >= 2^-28 normal.
+        // The softmax denominator stays in FP32 at its original scale.
+        const short8 ph = as_short8(convert_half8(p * 0x1.0p14f));
+        local const uint* vb_ = v_slm + cur * MGX_VT;
+        #define MGX_PV(N) { const int8 _nvb = as_int8(intel_sub_group_block_read8(vb_ + 128 * N)); \
+            o##N = intel_sub_group_f16_f16_matrix_mad_k16(ph, _nvb, o##N); }
+        MGX_PV(0) MGX_PV(1) MGX_PV(2) MGX_PV(3) MGX_PV(4) MGX_PV(5) MGX_PV(6) MGX_PV(7)
+        #undef MGX_PV
     }
-    #undef MGX_TILE
-    #undef MGX_STORE_V
-    #undef MGX_STORE_K
-    #undef MGX_LOAD_VQ4
-    #undef MGX_LOAD_KQ4
+    #undef MGX_PUT
+    #undef MGX_FETCH
+    #undef MGX_OWN
+    #undef MGX_T0
 
-    if (hvalid) {
+    if (!hvalid) return;
+    // Undo the common scale once on the FP32 numerator for both output paths.
+    o0 *= 0x1.0p-14f; o1 *= 0x1.0p-14f; o2 *= 0x1.0p-14f; o3 *= 0x1.0p-14f;
+    o4 *= 0x1.0p-14f; o5 *= 0x1.0p-14f; o6 *= 0x1.0p-14f; o7 *= 0x1.0p-14f;
+    if (n_splits > 0) {
+        // m is kept in the log2 domain here; mg_gqa_splitkv_s2_bf16 expects natural-log units.
+        #define MGX_STORE_PART(R) if ((R) < q_cnt) { \
+            const float _nl = sub_group_reduce_add(lp.s##R); \
+            const size_t _ps = ((size_t)(m0 + (R)) * (size_t)H_q + (size_t)hq) * (size_t)n_splits + (size_t)sp; \
+            if (lane == 0) { part_m[_ps] = m_max.s##R * 0.6931471805599453f; part_l[_ps] = _nl; } \
+            global float* _po = part_o + _ps * 128ULL + (size_t)lane; \
+            _po[  0] = o0.s##R; _po[ 16] = o1.s##R; _po[ 32] = o2.s##R; _po[ 48] = o3.s##R; \
+            _po[ 64] = o4.s##R; _po[ 80] = o5.s##R; _po[ 96] = o6.s##R; _po[112] = o7.s##R; \
+        }
+        MGX_STORE_PART(0) MGX_STORE_PART(1) MGX_STORE_PART(2) MGX_STORE_PART(3)
+        MGX_STORE_PART(4) MGX_STORE_PART(5) MGX_STORE_PART(6) MGX_STORE_PART(7)
+        #undef MGX_STORE_PART
+    } else {
         #define MGX_STORE_ROW(R) if ((R) < q_cnt) { \
             const float _nl = sub_group_reduce_add(lp.s##R); \
             const float _ni = (_nl > 0.0f) ? (1.0f / _nl) : 0.0f; \
@@ -6920,6 +7233,48 @@ kernel void mg_gqa_prefill_q4_xmx_d128(
         #undef MGX_STORE_ROW
     }
 }
+
+// 28b. Causal GQA prefill over the Q4 global KV. Reverse work-group order: the longest rows start first.
+// mg_gqa_prefill_q4_xmx_d128:    grid (ceil(M / 8),  H_kv, 1), local (256, 1, 1)
+// mg_gqa_prefill_q4_xmx_r16_d128: grid (ceil(M / 16), H_kv, 1), local (512, 1, 1)
+#define MGX_DEFINE_PREFILL_Q4(KNAME, WGS) \
+__attribute__((reqd_work_group_size(WGS, 1, 1))) \
+__attribute__((intel_reqd_sub_group_size(MG_SG))) \
+kernel void KNAME( \
+    const global ushort* restrict Q, \
+    const global uchar*  restrict K_q4, const global half* restrict K_sc, const global half* restrict K_off, \
+    const global uchar*  restrict V_q4, const global half* restrict V_sc, const global half* restrict V_off, \
+    global ushort*       restrict O, \
+    const int M, const int H_q, const int H_kv, const int pos0, const float attn_scale \
+) { \
+    local uint k_slm[2 * MGX_KT] __attribute__((aligned(64))); \
+    local uint v_slm[2 * MGX_VT] __attribute__((aligned(64))); \
+    mgx_q4_attn(Q, K_q4, K_sc, K_off, V_q4, V_sc, V_off, O, 0, 0, 0, M, H_q, H_kv, pos0, attn_scale, 0, \
+                (int)get_num_groups(0) - 1 - (int)get_group_id(0), (int)get_group_id(1), 0, (WGS) >> 4, k_slm, v_slm); \
+}
+MGX_DEFINE_PREFILL_Q4(mg_gqa_prefill_q4_xmx_d128, 256)
+MGX_DEFINE_PREFILL_Q4(mg_gqa_prefill_q4_xmx_r16_d128, 512)
+
+// 28d. Split-KV verify attention over the Q4 global KV, M <= 16; replaces the scalar mg_gqa_splitkv_s1_q4_{,m4_}d128.
+// mg_gqa_splitkv_q4_xmx_d128:     grid (ceil(M / 8),  H_kv, n_splits), local (256, 1, 1)
+// mg_gqa_splitkv_q4_xmx_r16_d128: grid (ceil(M / 16), H_kv, n_splits), local (512, 1, 1)
+#define MGX_DEFINE_SPLITKV_Q4(KNAME, WGS) \
+__attribute__((reqd_work_group_size(WGS, 1, 1))) \
+__attribute__((intel_reqd_sub_group_size(MG_SG))) \
+kernel void KNAME( \
+    const global ushort* restrict Q, \
+    const global uchar*  restrict K_q4, const global half* restrict K_sc, const global half* restrict K_off, \
+    const global uchar*  restrict V_q4, const global half* restrict V_sc, const global half* restrict V_off, \
+    global float*        restrict part_m, global float* restrict part_l, global float* restrict part_o, \
+    const int M, const int H_q, const int H_kv, const int pos0, const float attn_scale, const int n_splits \
+) { \
+    local uint k_slm[2 * MGX_KT] __attribute__((aligned(64))); \
+    local uint v_slm[2 * MGX_VT] __attribute__((aligned(64))); \
+    mgx_q4_attn(Q, K_q4, K_sc, K_off, V_q4, V_sc, V_off, 0, part_m, part_l, part_o, M, H_q, H_kv, pos0, attn_scale, n_splits, \
+                (int)get_group_id(0), (int)get_group_id(1), (int)get_group_id(2), (WGS) >> 4, k_slm, v_slm); \
+}
+MGX_DEFINE_SPLITKV_Q4(mg_gqa_splitkv_q4_xmx_d128, 256)
+MGX_DEFINE_SPLITKV_Q4(mg_gqa_splitkv_q4_xmx_r16_d128, 512)
 
 // ============================================================================================================
 // 28. Wave 4/6 (256-GRF): L2-Strip Dequant-Once XMX Prefill GEMM (0 SLM, 0 barriers, 100% coalesced scales!)
