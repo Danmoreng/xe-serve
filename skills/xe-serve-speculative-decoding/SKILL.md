@@ -32,6 +32,10 @@ Speculation is strictly proposal-only: greedy verification must match serial gre
    - **Physical vs logical KV extent:** `positions` holds logical depths (`positions[M-1] = pos0 + 2` on a 2-tok fork), while KV kernels write physical slots `pos0 .. pos0 + M - 1`. Always size `ensure_slot_kv_capacity`, `max_seq`, and `depth_bucket` from physical **`pos0 + M - 1`** (using `positions[M-1]` faults into unmapped VMEM across `2 MiB` boundaries!).
    - **Dense-only regime (`pos0 + M - 1 < first_sparse_pos = 2051`):** gate both scheduler (`use_tree_step`) and engine below `2051` so sparse QSA never falls through and reads spine KV (`positions[m]`) for fork nodes.
    - **Zero concurrent WG sidecar races:** index only spine rows (`M - 2`) into `idx_raw_k_ring`/`idx_k_pool` during verify, stash fork `iqk` in `d_tree_fork_iqk_`, and repair accepted fork rows exclusively in `promote_tree_fork()`.
+7. **Batched selector, adaptive-K & small-VRAM `M`-invariance laws (`#441`, `#455`, `#457`):**
+   - **Single selector walk:** run `dflash_finish_selector()` **once** per step (never once inside `dflash_propose_shard()` and again in `propose_batch()`, which advances the RNG twice).
+   - **Paired cost hooks, span bounds & row cap:** always pair `verify_cost.note_submit()` with `note_finish()` (otherwise `drafting_slots()` never resets and disables per-slot `choose()` after step 1); pass `std::span<const float>` for per-slot confidences (a slot's `conf` vector shrinks to the prior step's `k < K` and over-reads under raw `const float*`); enforce `sum(k_s + 1) <= 64` in joint-admission policies.
+   - **Small-VRAM `M`-invariance & startup gating:** verify `ndiff = 0` when small-VRAM budgets alter `exl3_dec_sk_max_part_bytes` K-splits at `M=16` (`#455`), and fail closed at startup on incompatible KV/prefix flags (`XE_KV_ZEROCOPY_PREFIX=1` + `--dflash`, `#457`).
 
 ## 3. Replay, compact heads & `--tp 2` swarm
 
