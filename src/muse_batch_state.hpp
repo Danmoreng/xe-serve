@@ -218,6 +218,10 @@ struct Job {
     vector<int32_t> drafts;
     vector<vector<int>> ids;
     vector<vector<float>> probs;
+    // XE_MUSE_ADAPTIVE_K: per-step drafter confidence (top_prob_t1 of each scored
+    // row), written by the selector walk via Proposal::conf and consumed by the
+    // adaptive-K stopping rule. Empty when adaptive-K is off.
+    vector<float> conf;
     static SpecBackoffConfig config(int depth) {
         if (depth >= 4) return break_even_backoff_config(depth, 0.35);
         return SpecAdaptiveBackoff::default_config();

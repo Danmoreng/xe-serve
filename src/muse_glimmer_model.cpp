@@ -12,6 +12,7 @@
 #include "qwen4_adaptive_k.hpp"
 #include "muse_swa_dma.hpp"
 #include "env_flag.hpp"
+#include "qwen4_adaptive_k.hpp" // top_prob_t1 (XE_MUSE_ADAPTIVE_K confidence signal)
 #include "exl3_dense_dec_sk.hpp"
 #include "llama_inkling2_exl3_helpers.hpp"
 #include "safetensors.hpp"
@@ -2113,7 +2114,17 @@ struct MuseGlimmerModel::Impl {
         void* recv_slab = rt->alloc_device_peer(2 * tp_epoch_bytes, 4096);
         tp_recv_dev[0] = recv_slab;
         tp_recv_dev[1] = static_cast<uint8_t*>(recv_slab) + tp_epoch_bytes;
-        void* host_slab = nullptr;
+        // MUSE_TP2_BATCH FIX: host slabs are allocated unconditionally. Under P2P the
+        // drafter top-64 shard exchange in dflash_propose_shard publishes rank 1's shard
+        // into rank 0's rank_host[0] slab; when this was null under P2P the exchange was
+        // a silent no-op and the selector only ever saw rank 0's half-vocab top-64
+        // (half-blind drafts). Cost is host RAM only; the P2P allreduce fast path is
+        // unaffected (tp_host_buf is only used by the non-P2P relay).
+        // Stride is tp_epoch_bytes (not tp_slot_bytes) so tp_host_buf[1] matches
+        // tp_peer_host[1] and the device recv slab (see #439).
+        void* host_slab = rt->alloc_host(2 * tp_epoch_bytes);
+        tp_host_buf[0] = host_slab;
+        tp_host_buf[1] = static_cast<uint8_t*>(host_slab) + tp_epoch_bytes;
         if (opt.tp_peer->p2p) {
             tp_pack_local_bytes = pack_b_max;
             tp_pack_local_dev = rt->alloc_device_peer(pack_b_max, 4096);
@@ -2123,14 +2134,6 @@ struct MuseGlimmerModel::Impl {
             tp_peer_flags_dev = rt->alloc_device_peer(2 * sizeof(uint64_t), 64);
             rt->memset_zero(tp_flags_dev, 64);
             rt->memset_zero(tp_sync_dev, 256);
-        } else {
-            // Non-P2P relay moves bf16 only (bytes = nr * D * 2 <= tp_slot_bytes),
-            // but the host slab must use the same per-epoch stride as the device
-            // recv slab and tp_peer_host[] (tp_epoch_bytes), or odd epochs read
-            // past the slab end / from the wrong offset.
-            host_slab = rt->alloc_host(2 * tp_epoch_bytes);
-            tp_host_buf[0] = host_slab;
-            tp_host_buf[1] = static_cast<uint8_t*>(host_slab) + tp_epoch_bytes;
         }
         opt.tp_peer->publish_rank(opt.tp_rank, recv_slab, tp_flags_dev, host_slab,
                                   2 * tp_epoch_bytes, tp_max_rows,
@@ -6374,7 +6377,7 @@ struct MuseGlimmerModel::Impl {
         if (k < 1 || k > max_k) {
             throw std::runtime_error("MuseDFlash: k=" + std::to_string(k) + " out of range [1.." + std::to_string(max_k) + "]");
         }
-        const Proposal single{{0, std::min(anchor_pos, df.ctx_pos), k+1}, anchor_tok, nullptr, nullptr, nullptr, nullptr, nullptr};
+        const Proposal single{{0, std::min(anchor_pos, df.ctx_pos), k+1}, anchor_tok, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
         const bool serial = jobs.empty();
         if (slots > 1 && serial) throw std::logic_error("use propose_batch for multiple slots");
         const int single_anchor = anchor_pos;
@@ -6829,9 +6832,74 @@ struct MuseGlimmerModel::Impl {
         if (opt.tp_rank == 0) {
             out_sel_h.assign(df.h_sel_h, df.h_sel_h + (size_t)k * (size_t)rank);
         }
+
+        // MUSE_TP2_BATCH: batched proposals under TP=2. Both ranks produced per-rank
+        // top-64 unary shards above (vocab-split lm_head). Rank 1 publishes its shard
+        // (+ selector hidden rows when present) into the peer's host slab and waits;
+        // rank 0 merges the shards (merge_tp2_topk_row -> full-vocab rows, identical
+        // to the serial pipeline's dflash_propose merge) and runs the exact
+        // candidate-selector walk per job chunk, writing drafts into the shared jobs.
+        //
+        // Gated on !serial: this in-shard merge+selector only applies to genuine BATCHED
+        // jobs (propose_batch passes real Proposal jobs with valid drafts). The single-slot
+        // pipeline path (MuseGlimmerPipeline::dflash_propose) calls the shard with empty
+        // jobs, which become the synthetic {&single,1} job whose drafts/ids/probs are null
+        // — that path merges the per-rank shards itself (merge_tp2_topk_row over u0/u1) and
+        // runs dflash_finish_selector externally, so it must NOT enter this block (entering
+        // it dereferenced the null single.drafts and double-merged). serial == jobs.empty()
+        // captured before the synthetic job is injected, so it cleanly separates the two.
+        if (opt.tp_size > 1 && !serial && opt.tp_peer != nullptr) {
+            const size_t shard_b = out_unary_shards.size() * sizeof(MuseGlimmerTopKRow);
+            const size_t sel_b = (size_t)k * (size_t)rank * sizeof(uint16_t);
+            if (shard_b + sel_b > 2 * tp_slot_bytes)
+                throw std::runtime_error("MuseDFlash TP batch: shard exceeds peer staging slab");
+            if (opt.tp_rank == 1) {
+                // Publish shard + sel_h (empty on rank 1: sel_hidden_proj is rank-0 only)
+                // into rank 0's host slab, then wait for the merge to finish reading.
+                // Host slabs are now allocated unconditionally (init_tp2_buffers), so
+                // this exchange works under both P2P and non-P2P paths.
+                if (opt.tp_peer->rank_host[0] == nullptr) {
+                    throw std::runtime_error("MuseDFlash TP batch: peer rank_host slab missing");
+                }
+                std::memcpy(opt.tp_peer->rank_host[0], out_unary_shards.data(), shard_b);
+                std::memcpy(static_cast<uint8_t*>(opt.tp_peer->rank_host[0]) + shard_b,
+                            df.h_sel_h, sel_b);
+                std::atomic_thread_fence(std::memory_order_release);
+                opt.tp_peer->host_barrier(2);
+                opt.tp_peer->host_barrier(2);
+            } else {
+                // Rank 0: wait for rank 1's publish, merge, run the selector walk.
+                opt.tp_peer->host_barrier(2);
+                std::vector<MuseGlimmerTopKRow> peer_shard(out_unary_shards.size());
+                if (opt.tp_peer->rank_host[0] == nullptr) {
+                    throw std::runtime_error("MuseDFlash TP batch: own rank_host slab missing");
+                }
+                std::memcpy(peer_shard.data(), opt.tp_peer->rank_host[0], shard_b);
+                std::vector<MuseGlimmerTopKRow> merged(out_unary_shards.size());
+                for (size_t e = 0; e < out_unary_shards.size(); ++e)
+                    merged[e] = merge_tp2_topk_row(out_unary_shards[e], peer_shard[e]);
+                out_unary_shards = std::move(merged);
+                // Rank 0's own sel_h rows are the selector input (rank 1 never computes
+                // them — sel_hidden_proj is rank-0 only).
+                out_sel_h.assign(df.h_sel_h, df.h_sel_h + (size_t)k * (size_t)rank);
+                size_t off = 0;
+                for (const auto& job : jobs) {
+                    const int kj = job.span.rows - 1;
+                    dflash_finish_selector(job.anchor, kj,
+                                           std::span<const MuseGlimmerTopKRow>(out_unary_shards).subspan(off, (size_t)kj),
+                                           std::span<const uint16_t>(out_sel_h).subspan((size_t)off * (size_t)rank, (size_t)kj * (size_t)rank),
+                                           *job.drafts, job.sampling, job.sampler, job.ids, job.probs, job.conf);
+                    off += (size_t)kj;
+                }
+                // Release rank 1 (it may reuse the slab for the next proposal round).
+                opt.tp_peer->host_barrier(2);
+            }
+        }
     }
 
     // Exact CandidateSelector lattice scoring + path walk (matches sglang_dflash.py lines 2019-2172 bit-for-bit!).
+    // XE_MUSE_ADAPTIVE_K: out_conf (optional) receives top_prob_t1 of each step's scored row — the
+    // drafter's own confidence in that step (one entry per draft). Null = disabled (zero cost).
     int dflash_finish_selector(int anchor_tok, int k,
                                std::span<const MuseGlimmerTopKRow> merged_unary,
                                std::span<const uint16_t> sel_h_bf16,
@@ -6901,7 +6969,10 @@ struct MuseGlimmerModel::Impl {
                 row_scores[(size_t)c] = unary[(size_t)e * (size_t)top_k + (size_t)c] + dot;
             }
 
-            if (out_conf) out_conf->push_back(top_prob_t1(row_scores.data(), top_k)); // fixed before the draw below
+            // XE_MUSE_ADAPTIVE_K: the drafter's own confidence in this step = T=1 softmax
+            // probability of the best-scored candidate. History-only (a function of drafts
+            // 0..e-1), so it is safe to feed the exact adaptive-K stopping rule.
+            if (out_conf) out_conf->push_back(top_prob_t1(row_scores.data(), top_k));
 
             int chosen = 0;
             if (greedy) {
@@ -7003,6 +7074,8 @@ MuseGlimmerModel::MuseGlimmerModel(const std::string& model_dir, const MuseGlimm
     d.opt = opt_;
     d.model_dir = model_dir;
     d.slots = opt_.batch_slots;
+    // MUSE_TP2_BATCH: batching runs on 1 GPU or TP2 (both ranks hold the full layer
+    // stack with per-rank KV/vocab shards; the pipeline facade drives both ranks).
     if (d.slots < 1 || d.slots > Impl::kMaxBatchSlots ||
         (d.slots > 1 && ((opt_.tp_size != 1 && opt_.tp_size != 2) || opt_.layer_begin != 0 || le_ != cfg_.num_hidden_layers)))
         throw std::invalid_argument("batching requires a full GPU model (1x GPU or TP=2) and 2..32 slots");
@@ -7086,6 +7159,8 @@ MuseGlimmerModel::MuseGlimmerModel(L0Runtime& rt, const std::string& model_dir, 
     d.opt = opt_;
     d.model_dir = model_dir;
     d.slots = opt_.batch_slots;
+    // MUSE_TP2_BATCH: batching runs on 1 GPU or TP2 (both ranks hold the full layer
+    // stack with per-rank KV/vocab shards; the pipeline facade drives both ranks).
     if (d.slots < 1 || d.slots > Impl::kMaxBatchSlots ||
         (d.slots > 1 && ((opt_.tp_size != 1 && opt_.tp_size != 2) || opt_.layer_begin != 0 || le_ != cfg_.num_hidden_layers)))
         throw std::invalid_argument("batching requires a full GPU model (1x GPU or TP=2) and 2..32 slots");
@@ -10348,6 +10423,133 @@ MuseSpecStepResult MuseGlimmerPipeline::dflash_spec_step(int anchor_tok, int anc
 
 const MuseGlimmerConfig& MuseGlimmerPipeline::config() const { return stages_.front()->config(); }
 int MuseGlimmerPipeline::max_seq_len() const { return stages_.front()->max_seq_len(); }
+
+// ============================================================================================================
+// MUSE_TP2_BATCH: TP2 multi-slot batch facade.
+//
+// Under --tp 2 both ranks hold the full layer stack with per-rank KV (hkv_local)
+// and vocab (v_off) shards, and run_layers already TP-allreduces internally, so
+// each rank can independently execute a multi-slot batch given identical layout
+// spans. These facade methods fan every scheduler call out to both ranks via
+// tp_parallel and merge the per-rank top-64 readback shards into full-vocab rows.
+// Single-GPU (and PP) configurations forward straight to the owning stage.
+// ============================================================================================================
+void MuseGlimmerPipeline::layout(std::vector<MuseGlimmerModel::Span> spans) {
+    if (tp_mode_) {
+        tp_parallel([&] { stages_[0]->layout(spans); }, [&] { stages_[1]->layout(spans); });
+        return;
+    }
+    stages_.front()->layout(std::move(spans));
+}
+
+void MuseGlimmerPipeline::propose_batch(const std::vector<MuseGlimmerModel::Proposal>& jobs) {
+    if (jobs.empty()) return;
+    if (tp_mode_) {
+        // The drafter is replicated (full weights on both ranks). Under TP the shard
+        // run merges per-rank top-64 unary shards on rank 0 and executes the exact
+        // candidate-selector walk there, writing drafts into the shared job vectors;
+        // rank 1 returns after publishing its shard. Both ranks run propose_batch so
+        // per-rank drafter KV rings stay in sync (ingest happens in commit_batch).
+        tp_parallel([&] { stages_[0]->propose_batch(jobs); },
+                    [&] { stages_[1]->propose_batch(jobs); });
+        return;
+    }
+    stages_.front()->propose_batch(jobs);
+}
+
+void MuseGlimmerPipeline::commit_batch(const std::vector<int>& counts) {
+    if (tp_mode_) {
+        tp_parallel([&] { stages_[0]->commit_batch(counts); },
+                    [&] { stages_[1]->commit_batch(counts); });
+        return;
+    }
+    stages_.front()->commit_batch(counts);
+}
+
+void MuseGlimmerPipeline::prefill_batch(MuseGlimmerModel::Span span, const std::vector<int32_t>& tokens, int prompt_size,
+                                        std::vector<MuseGlimmerTopKRow>& rows,
+                                        const MuseGlimmerVisionContext* vision,
+                                        bool capture_dflash_full) {
+    if (tp_mode_) {
+        std::vector<MuseGlimmerTopKRow> r0, r1;
+        tp_parallel(
+            [&] { stages_[0]->prefill_batch(span, tokens, prompt_size, r0, vision, capture_dflash_full); },
+            [&] { stages_[1]->prefill_batch(span, tokens, prompt_size, r1, vision, capture_dflash_full); });
+        rows.resize(r0.size());
+        for (size_t i = 0; i < r0.size(); ++i) rows[i] = merge_tp2_topk_row(r0[i], r1[i]);
+        return;
+    }
+    stages_.front()->prefill_batch(span, tokens, prompt_size, rows, vision, capture_dflash_full);
+}
+
+int MuseGlimmerPipeline::chunk_limit() const {
+    return tp_mode_ ? stages_[0]->chunk_limit() : stages_.front()->chunk_limit();
+}
+
+int MuseGlimmerPipeline::slot_pos(int slot) const {
+    return tp_mode_ ? stages_[0]->slot_pos(slot) : stages_.front()->slot_pos(slot);
+}
+
+void MuseGlimmerPipeline::reset_slot_kv(int slot) {
+    if (tp_mode_) {
+        tp_parallel([&] { stages_[0]->reset_slot_kv(slot); }, [&] { stages_[1]->reset_slot_kv(slot); });
+        return;
+    }
+    stages_.front()->reset_slot_kv(slot);
+}
+
+bool MuseGlimmerPipeline::kv_zc_enabled() const {
+    // Zero-copy paged global KV is TP1-only (fail-closed at load); under TP2 always false.
+    return !tp_mode_ && stages_.front()->kv_zc_enabled();
+}
+
+void MuseGlimmerPipeline::zc_release_slot(int slot) {
+    // No-op under TP2 (kv_zc_enabled() is false there so the scheduler never
+    // relies on this); forwards on the single-GPU path.
+    if (tp_mode_) {
+        (void)slot;
+        return;
+    }
+    stages_.front()->zc_release_slot(slot);
+}
+
+void MuseGlimmerPipeline::forward_topk(const std::vector<int32_t>& tokens, int start_pos,
+                                       MuseGlimmerStageState* io, bool all_rows,
+                                       std::vector<MuseGlimmerTopKRow>& out_rows,
+                                       const MuseGlimmerVisionContext* vision) {
+    if (tp_mode_) {
+        std::vector<MuseGlimmerTopKRow> r0, r1;
+        tp_parallel(
+            [&] { stages_[0]->forward_topk(tokens, start_pos, io, all_rows, r0, vision); },
+            [&] { stages_[1]->forward_topk(tokens, start_pos, io, all_rows, r1, vision); });
+        out_rows.resize(r0.size());
+        for (size_t i = 0; i < r0.size(); ++i) out_rows[i] = merge_tp2_topk_row(r0[i], r1[i]);
+        return;
+    }
+    stages_.front()->forward_topk(tokens, start_pos, io, all_rows, out_rows, vision);
+}
+
+MuseGlimmerModel::StagePrefixSnap MuseGlimmerPipeline::capture_slot_prefix_snapshot(int slot) {
+    if (tp_mode_) {
+        MuseGlimmerModel::StagePrefixSnap s0, s1;
+        tp_parallel([&] { s0 = stages_[0]->capture_slot_prefix_snapshot(slot); },
+                    [&] { s1 = stages_[1]->capture_slot_prefix_snapshot(slot); });
+        // Per-rank KV shards differ (hkv_local rows each): the snapshot stores rank 0's
+        // rings; rank 1's byte size rides along for host-budget accounting only.
+        s0.bytes_extra = s1.bytes();
+        return s0;
+    }
+    return stages_.front()->capture_slot_prefix_snapshot(slot);
+}
+
+void MuseGlimmerPipeline::restore_slot_prefix_snapshot(int slot, const MuseGlimmerModel::StagePrefixSnap& snap) {
+    if (tp_mode_) {
+        tp_parallel([&] { stages_[0]->restore_slot_prefix_snapshot(slot, snap); },
+                    [&] { stages_[1]->restore_slot_prefix_snapshot(slot, snap); });
+        return;
+    }
+    stages_.front()->restore_slot_prefix_snapshot(slot, snap);
+}
 
 std::string MuseGlimmerPipeline::describe() const {
     std::string s = tp_mode_ ? "MuseGlimmer(TP=2): " : ("MuseGlimmer(PP=" + std::to_string(stages_.size()) + "): ");

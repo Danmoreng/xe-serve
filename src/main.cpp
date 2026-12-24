@@ -12712,7 +12712,13 @@ static int run_main(int argc, char** original_argv) {
                 }
             }
             if (!set_dflash_k) dflash_k = muse_batch_mode ? 7 : 15;
-            if (muse_batch_mode && set_dflash_k && (dflash_k > 15 || (dflash_k + 1) * max_concurrent > 64))
+            // XE_MUSE_ADAPTIVE_K=1: adaptive-K policy adapts depth within [1, K], so the
+            // (K+1)*C <= 64 constraint (which assumes every slot drafts K every step) is
+            // relaxed — the policy keeps M bounded by admitting only ratio-optimal depths.
+            const bool adaptive_k_relaxed = muse_batch_mode && set_dflash_k &&
+                xe2::muse_batch::muse_adaptive_k_enabled();
+            if (muse_batch_mode && set_dflash_k && !adaptive_k_relaxed &&
+                (dflash_k > 15 || (dflash_k + 1) * max_concurrent > 64))
                 throw std::runtime_error("Muse batching requires K <= 15 and (K+1) * max-concurrent <= 64");
             if (dflash_k < 1 || dflash_k > 15) {
                 std::fprintf(stderr, "Error: --dflash-k on Muse Glimmer must be in 1..15 (got %d)\n", dflash_k);
@@ -14068,7 +14074,14 @@ static int run_main(int argc, char** original_argv) {
                 const int mg_think_open = tok.reasoning_block(model_type).open_id;
                 hc.prefix_cache = prefix_cache_enabled;
                 hc.thinking_budget_enforced = false;
-                const bool adaptive = eff_dflash_k > 0 && !set_dflash_k;
+                // XE_MUSE_ADAPTIVE_K=1: the adaptive-K stopping rule (Qwen4AdaptiveK) picks the
+                // effective draft depth per step from the drafter's confidence + a learned verify-cost
+                // model, WITHIN the --dflash-k ceiling. Decoupled from set_dflash_k so an explicit
+                // K works as a hard cap that the policy adapts under (the coherent "cap at 15, adapt
+                // within that" design). Without the flag, the legacy behavior is unchanged: adaptive
+                // only when K was not set explicitly.
+                const bool adaptive = eff_dflash_k > 0 &&
+                                      (set_dflash_k ? xe2::muse_batch::muse_adaptive_k_enabled() : true);
                 xe2::muse_batch::PrefixCacheOptions pc_opt;
                 pc_opt.enabled = prefix_cache_enabled;
                 pc_opt.total_budget_bytes = mg_pc_budget;

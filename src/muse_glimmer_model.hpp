@@ -134,6 +134,11 @@ public:
         std::vector<int32_t>* drafts;
         std::vector<std::vector<int>>* ids;
         std::vector<std::vector<float>>* probs;
+        // XE_MUSE_ADAPTIVE_K: optional out-param. When non-null, the selector walk
+        // writes top_prob_t1 of each step's scored row here (one entry per draft,
+        // length = span.rows - 1). This is the drafter's own confidence in each
+        // step and is the input to the adaptive-K stopping rule. Null = disabled.
+        std::vector<float>* conf;
     };
     void propose_batch(const std::vector<Proposal>& jobs);
     // Each count commits a prefix of the corresponding most recent target span.
@@ -241,11 +246,12 @@ public:
         std::vector<SwaRingSnap> swa_rings;
         std::vector<SwaRingSnap> df_rings;
         int df_ctx_pos = 0;
+        uint64_t bytes_extra = 0; // MUSE_TP2_BATCH: peer-rank ring bytes (TP2 budget accounting)
         uint64_t bytes() const {
             uint64_t b = 0;
             for (const auto& s : swa_rings) b += s.k_ring.size() + s.v_ring.size();
             for (const auto& s : df_rings) b += s.k_ring.size() + s.v_ring.size();
-            return b;
+            return b + bytes_extra;
         }
     };
 
@@ -491,11 +497,38 @@ public:
     }
     int max_seq_len() const;
     MuseGlimmerModel& batch_model() {
-        if (stages_.size() != 1 || tp_mode_ || opt_.model.batch_slots < 2)
-            throw std::logic_error("Muse batching requires a single GPU with multiple slots");
+        if (stages_.size() != 1 || (!tp_mode_ && opt_.model.batch_slots < 2))
+            throw std::logic_error("Muse batching requires a single GPU or TP2 with multiple slots");
         return *stages_.front();
     }
     MuseGlimmerModel* single_model() { return (stages_.size() == 1 && !tp_mode_) ? stages_.front().get() : nullptr; }
+    // MUSE_TP2_BATCH: TP2 multi-slot batch facade. Under --tp 2 the pipeline itself
+    // acts as the muse_batch::run Device: every batch call fans out to both ranks
+    // via tp_parallel and merges per-rank top-64 shards (merge_tp2_topk_row).
+    // Single-GPU paths forward straight to the owning stage.
+    void layout(std::vector<MuseGlimmerModel::Span> spans);
+    void propose_batch(const std::vector<MuseGlimmerModel::Proposal>& jobs);
+    void commit_batch(const std::vector<int>& counts);
+    void prefill_batch(MuseGlimmerModel::Span span, const std::vector<int32_t>& tokens, int prompt_size,
+                       std::vector<MuseGlimmerTopKRow>& rows,
+                       const MuseGlimmerVisionContext* vision = nullptr,
+                       bool capture_dflash_full = false);
+    int chunk_limit() const;
+    int slot_pos(int slot) const;
+    void reset_slot_kv(int slot);
+    bool kv_zc_enabled() const;
+    // zc_* exist on the facade so the scheduler's unguarded zc_release_slot call
+    // compiles for this Device (kv_zc_enabled() is false under TP2, so they no-op).
+    void zc_release_slot(int slot);
+    MuseGlimmerModel::StagePrefixSnap capture_slot_prefix_snapshot(int slot);
+    void restore_slot_prefix_snapshot(int slot, const MuseGlimmerModel::StagePrefixSnap& snap);
+    // Batch-shaped verify forward (the scheduler's decode loop calls this exact
+    // overload with a null StageState; the serial pipeline's 4-arg forward_topk
+    // does not match). Fans out to both ranks under TP2 and merges top-k shards.
+    void forward_topk(const std::vector<int32_t>& tokens, int start_pos,
+                      MuseGlimmerStageState* io, bool all_rows,
+                      std::vector<MuseGlimmerTopKRow>& out_rows,
+                      const MuseGlimmerVisionContext* vision = nullptr);
     int num_stages() const { return (int)stages_.size(); }
     bool tp2() const { return tp_mode_; }
     std::string describe() const;

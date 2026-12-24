@@ -3,6 +3,7 @@
 
 #pragma once
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -11,6 +12,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace xe2 {
 
@@ -83,6 +85,22 @@ inline UeBitmapSummary ue_bitmap_popcount_and_clear(uint32_t* bitmap, int num_la
     }
     out.min_u = (out.active_layers > 0u) ? umin : 0u;
     return out;
+}
+
+// XE_MUSE_ADAPTIVE_K_CALIB: conservative recalibration of the drafter's self-confidence.
+// Measured on Muse Glimmer INT4 TP2 (2026-12-22, 11295 telemetry samples): the selector's
+// top_prob_t1 is weakly correlated with target acceptance (pearson r=0.31) but ~3x
+// OVERCONFIDENT — a position marked conf=0.99 is accepted only ~0.31-0.43 of the time
+// (lower under batch load). Fitted logistic: logit(p) = 3.58*conf - 4.45. Mapping raw conf
+// through a conservative version of this curve before it enters the policy blend stops the
+// policy from over-drafting the high-conf/low-accept tail. Deliberately CONSERVATIVE (errs
+// toward under-drafting): one curve is safe across the small set of GPUs xe-serve targets,
+// so we do not need per-GPU / per-load precision. a<1 would compress; here a=3.58 with a
+// large negative intercept, which maps high conf DOWN to its true (low) acceptance.
+inline double adaptive_k_calibrate_conf(double conf, double a, double b) {
+    if (!(conf >= 0.0)) return 0.0; // NaN
+    const double z = a * conf + b;
+    return 1.0 / (1.0 + std::exp(-z));
 }
 
 // T = 1 softmax probability of the best finite score in a DFlash-2 selector row: the drafter's own
@@ -299,6 +317,16 @@ public:
     }
     bool expert_union() const { return u_experts_ > 0; }
 
+    // --- Confidence handling (additive; defaults preserve the validated behaviour) ---
+    // Weight of the drafter's self-confidence in the policy blend. Default 0.45 (the historical
+    // value). Lowering it (e.g. XE_MUSE_ADAPTIVE_K_CONF_W=0.2) down-weights conf relative to the
+    // acceptance EMA — the "down-weight" lever.
+    void set_conf_weight(double w) { if (w >= 0.0 && w <= 1.0) conf_w_ = w; }
+    // XE_MUSE_ADAPTIVE_K_CALIB=1: map raw conf through the conservative logistic recalibration
+    // (adaptive_k_calibrate_conf) before blending — the "conservative curve" lever. Off by
+    // default, so Qwen4/Qwen3/generic DFlash2 paths are byte-for-byte unchanged.
+    void set_calibrate(bool on) { calib_ = on; }
+
     // Locality of one finished verify step of m_ver rows, from VerifyFeedback::unique_experts (mean over layers).
     // Returns the step's clamped rho, or 0 when the sample carries no information (off, M < 2, no telemetry).
     double observe_experts(int m_ver, int unique_experts) {
@@ -312,7 +340,10 @@ public:
     int rho_samples() const { return rho_n_; }
 
     // conf[0..k_cap-1]: top_prob_t1 of each step's selector row (propose's conf_out). Returns k in [1, k_cap].
-    int choose(const float* conf, int k_cap, const Qwen4VerifyCost& cost) {
+    // Template over the cost model (additive): Qwen4VerifyCost callers are unchanged; Muse
+    // passes MuseVerifyCost (runtime-sized) so the per-slot path can learn from C>1 samples.
+    template <typename CostModel>
+    int choose(const float* conf, int k_cap, const CostModel& cost) {
         k_cap = std::clamp(k_cap, 1, kMaxK);
         const int step = steps_++;
         if (step < kWarmupSteps || cost.drafting_slots() > 1) return k_cap;
@@ -337,9 +368,9 @@ public:
             int seen = 0; // p[0..seen] include this step's confidence
             for (unsigned m = avail & (avail - 1); m; m &= m - 1) {
                 while (seen < k) { ++seen; p[seen] = blend(ema_acc_[seen], conf[seen]); }
-                const double stop = score(p, k, cost);
+                const double stop = score_t(p, k, cost);
                 double cont = 0.0;
-                for (unsigned a = m; a; a &= a - 1) cont = std::max(cont, score(p, std::countr_zero(a), cost));
+                for (unsigned a = m; a; a &= a - 1) cont = std::max(cont, score_t(p, std::countr_zero(a), cost));
                 if (!(cont > stop)) break; // ties stop: the shorter verify
                 k = std::countr_zero(m);
             }
@@ -351,14 +382,116 @@ public:
         if (cand & ~avail) {
             double p[kMaxK];
             for (int d = 0; d < k_cap; ++d) p[d] = blend(ema_acc_[d], conf[d]);
-            const double rate = score(p, k, cost);
+            const double rate = score_t(p, k, cost);
             for (unsigned m = cand & ~avail; m; m &= m - 1) {
                 const int a = std::countr_zero(m);
-                const double ms = cost.fixed_ms() + ver(cost, a + 1);
+                const double ms = cost.fixed_ms() + joint_ver(cost, a + 1);
                 saved_ms_[a] += std::max(0.0, expected_tokens(p, a) / rate - ms);
             }
         }
         return k;
+    }
+
+    // XE_MUSE_ADAPTIVE_K joint admission (Option C, vLLM-faithful). Unlike choose(), this runs
+    // at ANY concurrency: it decides the depth of EVERY slot in one batched decision instead of
+    // per slot, so slots compete across requests (a confident request's deep position can outrank
+    // a doubtful request's shallow one) under the shared batched-verify cost V(M_total).
+    //
+    // conf[s] points to slot s's k_cap per-position confidences (top_prob_t1). Returns each slot's
+    // depth in [1, k_cap] (>= 1: a slot that is decoding always verifies at least its bonus token).
+    //
+    // Algorithm: greedy marginal-gain admission. Start every slot at depth 1 (the mandatory bonus
+    // row). Repeatedly add the single depth-increment (slot s, k_s -> k_s+1) with the highest
+    // marginal expected-tokens-per-marginal-ms, while it improves the batch score
+    //     sum_s E_tok(k_s) / (fixed_ms + V(sum_s (k_s + 1))).
+    // M_total = sum_s (k_s + 1) rows; V is the cost model's verify curve at M_total. The marginal
+    // gain of slot s going k_s -> k_s+1 is (E_tok(k_s+1) - E_tok(k_s)) expected tokens for the
+    // extra row's share of the batched verify cost. Greedy is near-optimal here because E_tok is
+    // concave in k (survival probabilities < 1) and V is convex-ish in M; exhaustive (k_cap+1)^C
+    // is unnecessary. Template over the cost model so MuseVerifyCost (runtime-sized) drops in
+    // without touching choose() or any existing signature.
+    template <typename CostModel>
+    std::vector<int> choose_joint(const std::vector<const float*>& conf, int k_cap, const CostModel& cost) {
+        const int C = (int)conf.size();
+        std::vector<int> k(size_t(C), 1); // every decoding slot verifies >= 1 row (its bonus token)
+        if (C == 0 || k_cap < 1) return k;
+        k_cap = std::clamp(k_cap, 1, kMaxK);
+        const int step = steps_++;
+        if (step < kWarmupSteps) return std::vector<int>(size_t(C), k_cap); // warmup: full depth, gather data
+
+        // Per-slot per-position survival probabilities (blend of acceptance EMA + conf).
+        // A slot that has not drafted yet has an empty conf (Job::conf fills after the first
+        // propose): its data() may be null and its length 0. Read defensively — a missing
+        // confidence contributes 0.0 (the blend then falls back to the acceptance EMA), which
+        // is the honest prior for a slot with no history. (Segfault fix, core.3003621:
+        // conf[s][d] was read unconditionally for d < k_cap.)
+        std::vector<std::array<double, 16>> prob{};
+        prob.resize(size_t(C));
+        for (int s = 0; s < C; ++s) {
+            const int have = conf[size_t(s)] != nullptr ? kMaxK : 0; // null => no conf yet
+            for (int d = 0; d < k_cap; ++d) {
+                const double cf = d < have ? (double)conf[size_t(s)][d] : 0.0;
+                prob[size_t(s)][size_t(d)] = blend(ema_acc_[d], cf);
+            }
+        }
+        auto e_tok = [&](int s, int kk) {
+            double reach = 1.0, e = 1.0;
+            for (int j = 0; j < kk; ++j) { reach *= prob[size_t(s)][size_t(j)]; e += reach; }
+            return e;
+        };
+        auto m_total = [&]() {
+            int m = 0;
+            for (int s = 0; s < C; ++s) m += k[size_t(s)] + 1;
+            return m;
+        };
+        auto batch_score = [&](const CostModel& c) {
+            double e = 0.0;
+            for (int s = 0; s < C; ++s) e += e_tok(s, k[size_t(s)]);
+            return e / (c.fixed_ms() + joint_ver(c, m_total()));
+        };
+
+        // Greedy: add the best marginal increment while it improves the batch score.
+        //
+        // The score is a RATIO (expected tokens / ms), so greedy-on-ratio is not globally
+        // optimal: a low-yield slot can show a positive ratio gain while starving a
+        // high-yield slot (marginal ms is shared through V(M_total)). The fix is the
+        // Dinkelbach-style transform: with the current ratio r, the value of a candidate
+        // allocation is E(allocation) - r * ms(allocation); the allocation maximizing it
+        // is the ratio-optimal one when the value reaches 0. So each round we price every
+        // marginal increment at the CURRENT ratio r (marginal tokens - r * marginal ms)
+        // and take the single best positive one. When no increment has positive value at
+        // r, the allocation is ratio-optimal. This keeps confident slots' deep positions
+        // outranking doubtful slots' shallow ones under a shared budget.
+        double r = batch_score(cost);
+        for (;;) {
+            int best_s = -1;
+            double best_val = 1e-9; // strictly positive value only
+            for (int s = 0; s < C; ++s) {
+                if (k[size_t(s)] >= k_cap) continue;
+                const double de = e_tok(s, k[size_t(s)] + 1) - e_tok(s, k[size_t(s)]);
+                const int saved = k[size_t(s)];
+                k[size_t(s)] = saved + 1;
+                const double dms = joint_ver(cost, m_total()) - joint_ver(cost, m_total() - 1);
+                k[size_t(s)] = saved;
+                const double val = de - r * dms; // value of this increment at the current ratio
+                if (val > best_val) { best_val = val; best_s = s; }
+            }
+            if (best_s < 0) break; // no increment pays for itself at r: ratio-optimal
+            k[size_t(best_s)] += 1;
+            r = batch_score(cost); // re-price at the new allocation's ratio (Dinkelbach iterate)
+        }
+        return k;
+    }
+
+    // Template verify-curve accessor: expert-union pricing when enabled, plain ver_ms otherwise.
+    // Mirrors ver()/score() but over any cost model exposing ver_ms / ver_ms_at / fixed_ms.
+    template <typename CostModel>
+    double joint_ver(const CostModel& cost, int m) const {
+        return expert_union() ? cost.ver_ms_at(m, rho_) : cost.ver_ms(m);
+    }
+    template <typename CostModel>
+    double score_t(const double* p, int k, const CostModel& cost) const {
+        return expected_tokens(p, k) / (cost.fixed_ms() + joint_ver(cost, k + 1));
     }
 
     // Exact stopping-rule decision for 2-Block Chained DFlash-2: given Block 1 confidences conf_b1[0..k1-1]
@@ -467,10 +600,47 @@ public:
         }
     }
 
+    // XE_MUSE_JOINT_ADMIT full-coverage variant (Muse-gated; observe() above is unchanged for
+    // Qwen4/Qwen3/generic). The base observe() only samples depths 0..n_acc — depths at or
+    // beyond the rejection get NO evidence, so with k=15, n_acc=1 only ema_acc_[0] ever moves
+    // and ema_acc_[1..14] stay frozen at the 0.78 prior. Measured on Muse Glimmer INT4 TP2
+    // (core-run telemetry, 2026-12-22): depth-0 conf 0.769 -> accept 0.755 (honest), but
+    // depth-5 conf 0.652 -> accept 0.088 (7x overconfident) — and the frozen prior made the
+    // joint policy believe every deep position paid ~0.72, so it drafted everyone to k_cap.
+    //
+    // Correct semantics (vLLM's online estimator): position d's acceptance estimate takes a
+    // sample whenever d was VERIFIED (d < k), with outcome (d < n_acc). A rejection at depth
+    // d is evidence that d accepts at a low rate — the base observe() throws that away.
+    //
+    // Asymmetric EMA (XE_MUSE_JOINT_ADMIT): rejections move the estimate FAST (kAccAlphaFast),
+    // acceptances move it SLOW (kAccAlpha). Measured need (2026-12-22): an easy wave (71%
+    // accept) raised the deep EMAs, then a hard wave (13.7%) needed ~15-20 samples at the
+    // symmetric alpha=0.12 to fall back — the bench ended mid-convergence and the policy
+    // over-drafted on hard content. Fast-on-rejection closes that lag: the estimate drops
+    // within a few hard samples, so the policy stops over-drafting quickly. Slow-on-rise is
+    // the conservative half: a brief easy burst cannot spike the estimate into over-drafting.
+    // The early-decay prior term (1/(kAccPriorN+n+1)) still dominates the first few samples.
+    void observe_full(int k, int n_acc) {
+        const int last = std::min(k, kMaxK); // every VERIFIED depth, not just accepted ones
+        for (int d = 0; d < last; ++d) {
+            const bool accepted = d < n_acc;
+            // Fast on rejection, slow on acceptance; the prior-decay term floors the early samples.
+            const double alpha = accepted ? kAccAlpha : kAccAlphaFast;
+            const double w = std::max(alpha, 1.0 / (kAccPriorN + n_obs_[d] + 1));
+            ema_acc_[d] += w * ((accepted ? 1.0 : 0.0) - ema_acc_[d]);
+            ++n_obs_[d];
+        }
+    }
+
     double ema_acc(int d) const { return ema_acc_[d]; }
 
 private:
     static constexpr double kAccPrior = 0.78, kAccPriorN = 4.0, kAccAlpha = 0.12, kRhoAlpha = 0.25;
+    // Asymmetric rejection alpha (observe_full only): ~3x the acceptance alpha so hard content
+    // collapses the estimate within a few samples instead of ~15-20. Tuned conservatively:
+    // fast enough to stop over-drafting on a difficulty swing, slow enough that a single
+    // unlucky step cannot whipsaw the estimate.
+    static constexpr double kAccAlphaFast = 0.35;
 
     static unsigned upto(int k) { return ((2u << k) - 1u) & ~1u; } // bits 1..k
     static int highest(unsigned m) { return std::bit_width(m) - 1; }
@@ -487,10 +657,20 @@ private:
         return expected_tokens(p, k) / (cost.fixed_ms() + ver(cost, k + 1));
     }
 
-    static double blend(double acc, double conf) {
+    double blend(double acc, double conf) const {
         if (!(conf >= 0.0)) conf = 0.0; // NaN
-        return std::clamp(0.55 * acc + 0.45 * conf, 0.05, 0.98);
+        // Conservative recalibration lever (off by default): map raw conf through the fitted
+        // logistic so the policy does not over-draft the high-conf/low-accept tail.
+        if (calib_) conf = adaptive_k_calibrate_conf(conf, kCalibA, kCalibB);
+        // Down-weight lever: conf_w_ defaults to 0.45 (historical); the acceptance EMA takes
+        // (1 - conf_w_). Both levers default to the validated behaviour.
+        return std::clamp((1.0 - conf_w_) * acc + conf_w_ * conf, 0.05, 0.98);
     }
+
+    // Conservative recalibration of the drafter's self-confidence (fitted on Muse Glimmer INT4
+    // TP2 telemetry, 2026-12-22). Deliberately conservative: errs toward under-drafting.
+    static constexpr double kCalibA = 3.58;
+    static constexpr double kCalibB = -4.45;
 
     double ema_acc_[kMaxK] = {};
     int n_obs_[kMaxK] = {};
@@ -498,6 +678,8 @@ private:
     int steps_ = 0;
     int u_experts_ = 0, u_top_k_ = 0; // > 0: XE_ADAPTIVE_K_U=1
     double rho_ = 1.0;
+    double conf_w_ = 0.45;            // weight of self-confidence in the blend (down-weight lever)
+    bool calib_ = false;              // XE_MUSE_ADAPTIVE_K_CALIB: conservative conf recalibration
     int rho_n_ = 0;
 };
 
